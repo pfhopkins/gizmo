@@ -1505,6 +1505,12 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type) {for(k = 0; k < SGCHEM_NUM_TRACKED_SPECIES; k++) {*fp++ = (MyOutputFloat) CellP[pindex].TracAbund[k];} n++;}
+            break;
+#endif
         case IO_SINK_ACCRETION_DEFICIT:
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
             for(n = 0; n < pc; pindex++)
@@ -1997,7 +2003,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_DUST_TEMP:
-#if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+#if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && GALSF_FB_FIRE_STELLAREVOLUTION > 2) || defined(SGCHEM_ACTS_ON_GAS)
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
@@ -2419,6 +2425,11 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
                 bytes_per_blockelement = sizeof(MyOutputFloat);
             break;
 
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            bytes_per_blockelement = SGCHEM_NUM_TRACKED_SPECIES * (mode ? sizeof(MyInputFloat) : sizeof(MyOutputFloat));
+            break;
+#endif
         case IO_SINK_ACCRETION_DEFICIT:
         case IO_DAMAGE_POROSITY_FLAWSPERMASS:
             bytes_per_blockelement = sizeof(double); /* written and read in double precision always */
@@ -2836,6 +2847,11 @@ int get_values_per_blockelement(enum iofields blocknr)
     int values = 0;
     switch (blocknr)
     {
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            values = SGCHEM_NUM_TRACKED_SPECIES;
+            break;
+#endif
 #ifdef GENERAL_RELATIVITY
         case IO_RHO0:
             values = 1;
@@ -3260,6 +3276,9 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_RAD_TEMP:
         case IO_DUST_TEMP:
         case IO_RAD_FLUX:
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+#endif
         case IO_TREECOL_DUST_COLUMN:
         case IO_EDDINGTON_TENSOR:
         case IO_SPAWNED_EJECTA_ORIGIN:
@@ -3527,7 +3546,7 @@ int blockpresent(enum iofields blocknr)
             break;
 
         case IO_DUST_TEMP:
-#if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2))
+#if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2)) || defined(SGCHEM_ACTS_ON_GAS)
             return 1;
 #endif
             break;
@@ -3999,6 +4018,10 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            return 1;
+#endif
         case IO_SINK_ACCRETION_DEFICIT:
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
             return 1;
@@ -4568,6 +4591,11 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_SINK_FORM_MASS:
             strncpy(label, "SMAS", 4);
             break;	    
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            strncpy(label, "CCTA", 4);
+            break;
+#endif
         case IO_SINK_ACCRETION_DEFICIT:
             strncpy(label, "SADF", 4);
             break;
@@ -5104,6 +5132,11 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_SINK_FORM_MASS:
             strcpy(buf, "Sink_InitialMass");
             break;	    
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            strcpy(buf, "SGChemTracAbund");
+            break;
+#endif
         case IO_SINK_ACCRETION_DEFICIT:
             strcpy(buf, "Sink_AccretionDeficit");
             break;

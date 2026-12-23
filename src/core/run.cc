@@ -423,7 +423,7 @@ void run(void)
            no longer there. */
         if(TreeReconstructFlag) {TreeReconstructFlag_local = 1;}
         MPI_Allreduce(&TreeReconstructFlag_local, &TreeReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD); // if one process reconstructs the tree then everbody has to
-#ifdef MHD_MODIFIED_GRADIENT
+#if defined(MHD_MODIFIED_GRADIENT) || defined(HYDRO_EXACT_FACE_CLOSURE)
         /* A global MG div(B)=0 solve drifts every inactive local gas cell to All.Ti_Current inside
          * hydro_corridor (moving Pos and rescaling KernelRadius AFTER force_update_hmax() ran on
          * active cells only) and then issues an all-gas symmetric ghost exchange that relies on
@@ -434,14 +434,24 @@ void run(void)
          * cell and node band current before hydro runs. Placed after the TreeReconstructFlag
          * Allreduce so every input in the outer guard is rank-uniform and steps that already
          * rebuild (or cannot reach the MG threshold) skip the extra collective. */
-        if(!TreeReconstructFlag && All.TotN_gas > 0 && All.ActiveFractionForMGSweep <= 1.0 &&
-           (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * All.ActiveFractionForMGSweep * (double)All.TotN_gas)
+        /* HYDRO_EXACT_FACE_CLOSURE drifts all gas and exchanges it the same way on the steps its global projection runs (hydro_corridor.cc decide_mg_step) */
+        double mg_sweep_frac = 2.0, fc_sweep_frac = 2.0; /* above 1: never */
+#ifdef MHD_MODIFIED_GRADIENT
+        if(All.ActiveFractionForMGSweep <= 1.0) {mg_sweep_frac = All.ActiveFractionForMGSweep;}
+#endif
+#ifdef HYDRO_EXACT_FACE_CLOSURE /* same gate as decide_mg_step, which drifts all gas in every dimension */
+        fc_sweep_frac = (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC);
+#endif
+        const double all_gas_sweep_frac = DMIN(mg_sweep_frac, fc_sweep_frac);
+        if(!TreeReconstructFlag && All.TotN_gas > 0 && all_gas_sweep_frac <= 1.0 &&
+           (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * all_gas_sweep_frac * (double)All.TotN_gas)
         {
             long long active_gas_loc = 0, active_gas_glob = 0;
             for(int b = 0; b < TIMEBINS; b++) {if(TimeBinActive[b]) {active_gas_loc += TimeBinCountGas[b];}}
             if(NTask > 1) {MPI_Allreduce(&active_gas_loc, &active_gas_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);}
             else {active_gas_glob = active_gas_loc;}
-            if(active_gas_glob > 0 && ((double)active_gas_glob / (double)All.TotN_gas) >= All.ActiveFractionForMGSweep)
+            const double active_gas_frac = (double)active_gas_glob / (double)All.TotN_gas;
+            if(active_gas_glob > 0 && (active_gas_frac >= mg_sweep_frac || (active_gas_frac >= fc_sweep_frac && active_gas_glob < (long long)All.TotN_gas))) /* the closure drifts all gas only when some is inactive */
             {
                 TreeReconstructFlag = 1;
             }
@@ -609,6 +619,7 @@ void run(void)
 #ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
         mechanical_fb_this_step = mechanical_fb_this_step && (All.Dt_Since_LastFBCalc_Gyr >= All.Dt_Min_Between_FBCalc_Gyr); /* the cadence decision compute_stellar_feedback made this step */
 #endif
+        LEDGER_STEP("pre_mech_feedback");
         if(mechanical_fb_this_step)
         {
             mechanical_fb_calc_toplevel();
@@ -617,9 +628,11 @@ void run(void)
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         single_star_feedback_finish(mechanical_fb_this_step || All.TotN_gas == 0); /* deaths done or still pending, the step's rows */
 #endif
+        LEDGER_STEP("post_mech_feedback"); /* after the finish, which empties a star that leaves nothing */
 #endif
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */
+        LEDGER_STEP("step_end");
 
 #ifdef HERMITE_INTEGRATION // we do a prediction step using the saved "old" pos, accel and jerk from the beginning of the timestep. Then we recompute accel and jerk and do the correction
         do_hermite_prediction();
@@ -935,7 +948,9 @@ void calculate_non_standard_physics(void)
     grain_promotion_parent_routine();
 #endif
 #ifdef GALSF /* star/sink particle formation */
+    LEDGER_STEP("pre_star_formation");
     star_formation_parent_routine(); // top-level star formation routine (because this involves common particle conversions, want to keep this at end of this subroutine) //
+    LEDGER_STEP("post_star_formation");
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
 #endif
 

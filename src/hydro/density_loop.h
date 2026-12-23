@@ -43,6 +43,9 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../mesh/neighbor_loop_runner.h"
+#ifdef HYDRO_REGULAR_GRID
+#include "regular_grid_hydro.h"
+#endif
 #include "../mesh/mode_b_local_walker.h"   /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
 #include "../gravity/ags_functions.h"      /* ags_density_isactive_P */
@@ -228,6 +231,9 @@ struct DensityCallScalars {
 #ifdef SINK_PARTICLES
     double       sink_ngb_factor;            /* All.SinkNgbFactor */
     double       sink_max_accretion_radius;  /* All.SinkMaxAccretionRadius */
+#endif
+#if HYDRO_REGULAR_GRID_STATIC
+    double       regular_grid_kernel_radius; /* All.RegularGridKernelRadius */
 #endif
 };
 
@@ -987,6 +993,18 @@ struct DensitySpec {
          * directly; we compute new_h_search locally and return via
          * IterResult. min/max kernel flags are per-iter scratch (not
          * IterScratch fields). ---- */
+    #if HYDRO_REGULAR_GRID_STATIC
+        if ((ptype == 0) && (cs.regular_grid_kernel_radius > 0.0)) {
+            if (fabs(h - cs.regular_grid_kernel_radius) > 1.0e-12 * cs.regular_grid_kernel_radius) {
+                scratch.iter_count = iter + 1;
+                return IterResult{IterStatus::AdjustRadius, cs.regular_grid_kernel_radius};
+            }
+            scratch.converged = true;
+            scratch.condition_number_current = ConditionNumber;
+            stash_nvt_cache();
+            return IterResult{IterStatus::Converged, h};
+        }
+    #endif
         int redo_particle = 0;
         int particle_set_to_minrkern_flag = 0;
         int particle_set_to_maxrkern_flag = 0;
