@@ -6887,11 +6887,11 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
 /* KETJU (ketju_coupling.cc, ketju_refresh_partner_copies): overwrite this task's imported copy of a region member, a single-particle
    leaf made at the last tree build, with the state the integration gave the member for this time, in the node arrays, the host walk's
    compact copy and the device mirror. The copies are found by the identity the leaves carry (LET_FOREIGN_LEAF_IDS, let_leaf_identity): an index of the
-   imported star leaves, made once per tree build and extended by the leaves a patch adds. Returns 1 if the copy was overwritten. */
+   imported star leaves, made once per tree build and extended by the leaves a patch adds. */
 static std::unordered_map<MyIDType, int> KetjuForeignLeaf; /* identity -> node; -1: more than one leaf with it */
 static long KetjuForeignLeafGeneration = -1;
 static int KetjuForeignLeafScanned = 0;
-int let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double pos[3], const double vel[3], double mass)
+void let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double pos[3], const double vel[3], double mass)
 {
     const MyIDType key = let_ketju_leaf_key(id, child);
     const int base = All.TreeNodeIndexBase + MaxNodes;
@@ -6906,7 +6906,7 @@ int let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double pos
     }
     if(Numforeignnodes > KetjuForeignLeafScanned) {KetjuForeignLeafScanned = Numforeignnodes;}
     auto it = KetjuForeignLeaf.find(key);
-    if(it == KetjuForeignLeaf.end() || it->second < 0) {return 0;}
+    if(it == KetjuForeignLeaf.end() || it->second < 0) {return;}
     const int no = it->second, slot = no - base;
     struct NODE &n = Nodes[no]; struct extNODE &e = Extnodes[no];
     for(int k = 0; k < 3; k++) {n.center[k] = pos[k]; n.u.d.s[k] = pos[k]; e.vs[k] = vel[k]; e.dp[k] = 0;}
@@ -6919,6 +6919,5 @@ int let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double pos
     struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
     if(mirror) {gpu_mirror_publish_imported_node(mirror, no, &rec);}
     grav_host_tree_sync_node(no);
-    return 1;
 }
 #endif
