@@ -226,7 +226,7 @@ constexpr Field catalogue[] = {
 #endif
     C_FIELD(recent_refinement_flag, "refinement status", Pending, Discrete, "awaiting density finalization"),
 #if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
-    C_FIELD(CoolingIsOperatorSplitThisTimestep, "cooling integration mode", Pending, Discrete, "selected by the kick for the cooling solve"),
+    C_FIELD(CoolingIsOperatorSplitThisTimestep, "cooling integration mode", Primary, Discrete, "persistent mode used by kicks and cooling"),
 #endif
 #ifdef COOL_MOLECFRAC_NONEQM
     C_FIELD(MolecularMassFraction_perNeutralH, "fraction of neutral hydrogen in molecules", Primary, Intensive, "last explicit molecular chemistry update"),
