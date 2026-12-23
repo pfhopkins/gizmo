@@ -617,21 +617,20 @@ static bool ml_ss_evolve_disk_vert_slab_host(
                                  double &A, double &B, double &C, double &D,
                                  double &Amin, double &Bmin) -> bool {
             if(!(dt_seg > 1.0e-30)) {return true;}
-            const double om_loc0 = sqrt(om*om + ML_SS_GAS_GAMMA*gam1*std::max(u, u_irr)/(H*H) +
-                                        3.0*sw_H02/(H*H*H*H));
-            const double om_ref  = (om_loc0 > om && std::isfinite(om_loc0)) ? om_loc0 : om;
-            const double req_d   = ceil(40.0 * om_ref * dt_seg);
-            if(!std::isfinite(req_d) || req_d > (double)(MAX_SLAB_STEPS - steps_used)) {
-                return false; /* Never clamp step count into instability! */
-            }
-            int nst = (int)req_d;
-            if(nst < 200) {nst = 200;}
-            if(nst > MAX_SLAB_STEPS - steps_used) {return false;}
-            const double ds = dt_seg / (double)nst;
-            const double inv_c = (beta_on && beta_v > 0.0) ? (ds * om / beta_v) : 0.0;
-            const double ec    = (inv_c > 0.0) ? exp(-inv_c) : 1.0;
-            const double em1   = ec - 1.0;
-            for(int s = 0; s < nst; s++) {
+            double t_s = 0.0;
+            const double h_max = dt_seg / 200.0;
+            while(t_s < dt_seg - 1.0e-15 * dt_seg) {
+                if(steps_used >= MAX_SLAB_STEPS) {return false;} /* Never clamp step count into instability! */
+                const double om_loc2 = om*om + ML_SS_GAS_GAMMA*gam1*std::max(u, u_irr)/(H*H) +
+                                       3.0*sw_H02/(H*H*H*H);
+                if(!std::isfinite(om_loc2) || !(om_loc2 > 0.0)) {return false;}
+                double ds = 0.025 / sqrt(om_loc2);
+                if(ds > h_max) {ds = h_max;}
+                if(ds > dt_seg - t_s) {ds = dt_seg - t_s;}
+                if(!(ds > 0.0) || !std::isfinite(ds)) {return false;}
+                const double inv_c = (beta_on && beta_v > 0.0) ? (ds * om / beta_v) : 0.0;
+                const double ec    = (inv_c > 0.0) ? exp(-inv_c) : 1.0;
+                const double em1   = ec - 1.0;
                 const double acc0 = -om*om*H + gam1*u / H + sw_H02 / (H*H*H);
                 vH += 0.5 * ds * acc0;
                 const double H_old = H;
@@ -650,13 +649,14 @@ static bool ml_ss_evolve_disk_vert_slab_host(
                 if(A * u0s + B < Amin * u0s + Bmin) {Amin = A; Bmin = B;}
                 const double acc1 = -om*om*H + gam1*u / H + sw_H02 / (H*H*H);
                 vH += 0.5 * ds * acc1;
-                /* Runtime Verlet stability check at every step (limit is 2.0 -> 8x safety margin 0.25!) */
-                const double om_loc2 = om*om + ML_SS_GAS_GAMMA*gam1*u/(H*H) + 3.0*sw_H02/(H*H*H*H);
-                if(!std::isfinite(om_loc2) || (ds * ds * om_loc2 > 0.0625) || !std::isfinite(u) || !std::isfinite(vH)) {
+                /* Post-step Verlet stability check (limit is 2.0 -> 8x safety margin 0.25!) */
+                const double om_post2 = om*om + ML_SS_GAS_GAMMA*gam1*u/(H*H) + 3.0*sw_H02/(H*H*H*H);
+                if(!std::isfinite(om_post2) || (ds * ds * om_post2 > 0.0625) || !std::isfinite(u) || !std::isfinite(vH)) {
                     return false;
                 }
+                t_s += ds;
+                steps_used++;
             }
-            steps_used += nst;
             return true;
         };
 
@@ -669,7 +669,6 @@ static bool ml_ss_evolve_disk_vert_slab_host(
             const double E_eq  = 0.5 * sw_H02 / (H_eq * H_eq) + 0.5 * om * om * H_eq * H_eq + u_irr;
             double t_rem = dt_w;
             const double dt_chunk = 50.0 / om;
-            bool damped_attractor = false;
             while(t_rem > 1.0e-30) {
                 const double dt_s = (t_rem > dt_chunk) ? dt_chunk : t_rem;
                 if(!step_interval(dt_s, H, vH, u, A, B, C, D, Amin, Bmin)) {
@@ -697,11 +696,9 @@ static bool ml_ss_evolve_disk_vert_slab_host(
                         if(u < u_min) {u = u_min;}
                         if(A * u0s + B < Amin * u0s + Bmin) {Amin = A; Bmin = B;}
                         t_rem = 0.0;
-                        damped_attractor = true;
                     }
                 }
             }
-            (void)damped_attractor;
         } else if(om * dt_w > 60.0) {
             /* Adiabatic periodic folding: detect exact fixed point or certified period T_H! */
             const double acc_init = -om*om*H0 + gam1*u0s/H0 + sw_H02/(H0*H0*H0);
