@@ -689,6 +689,17 @@ private:
     std::vector<long> block_start;
 };
 void gizmo_size_memory_arena(void);   /* sets All.WorkingMemoryPoolSize from what will draw on the pool, unless the parameter file asked for a size; call once, before mymalloc_init */
+#ifdef HYDRO_DIFFERENTIABLE
+void gizmo_diff_init_and_capture_ic(void);
+void gizmo_diff_after_initial_forces(void);
+void gizmo_diff_before_forward_step(int step_idx);
+void gizmo_diff_after_forward_step(int step_idx);
+void gizmo_diff_before_hydro_final_hook(void);
+void gizmo_diff_corridor_adjoint_hook(void);
+void gizmo_diff_run_adjoint_sweep(void (*run_one_step_fn)(void));
+void gizmo_diff_finalize(void);
+int  gizmo_diff_is_replaying(void);
+#endif
 #ifdef PMGRID
 /* Arena bytes the long-range mesh will want, for startup sizing, split into what it holds for the
    whole run and what one force computation needs on top of that. */

@@ -3418,6 +3418,29 @@ void read_parameter_file(char *fname)
 #ifdef KETJU_REGULARIZATION
       nt = ketju_register_params(tag, addr, id, nt, MAXTAGS, REAL, INT);
 #endif
+#ifdef HYDRO_DIFFERENTIABLE
+      strcpy(tag[nt], "DiffRevolveSnapshots");
+      addr[nt] = &All.DiffRevolveSnapshots;
+      id[nt++] = INT;
+
+      strcpy(tag[nt], "DiffObjectiveMode");
+      addr[nt] = &All.DiffObjectiveMode;
+      id[nt++] = INT;
+
+      strcpy(tag[nt], "DiffDensityTol");
+      addr[nt] = &All.DiffDensityTol;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "DiffAdjointSeedFile");
+      addr[nt] = All.DiffAdjointSeedFile;
+      strcap[nt] = sizeof(All.DiffAdjointSeedFile);
+      id[nt++] = STRING;
+
+      strcpy(tag[nt], "DiffAdjointGradFile");
+      addr[nt] = All.DiffAdjointGradFile;
+      strcap[nt] = sizeof(All.DiffAdjointGradFile);
+      id[nt++] = STRING;
+#endif
 
         if(nt > MAXTAGS) {printf("Parameter registry overflow: %d tags for room for %d (raise MAXTAGS in begrun.cc)\n", nt, MAXTAGS); errorFlag = 1;}
 
@@ -3867,6 +3890,13 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef KETJU_REGULARIZATION
                 if(ketju_param_default(tag[i])) {continue;}
+#endif
+#ifdef HYDRO_DIFFERENTIABLE
+                if(strcmp("DiffRevolveSnapshots",tag[i])==0) {*((int *)addr[i])=16; continue;} /* default: 16 Revolve checkpoint slots */
+                if(strcmp("DiffObjectiveMode",tag[i])==0) {*((int *)addr[i])=0; continue;} /* default: read DiffAdjointSeedFile (or skip if empty) */
+                if(strcmp("DiffDensityTol",tag[i])==0) {*((double *)addr[i])=1.0e-11; continue;} /* default: tight 1e-11 relative density tolerance for exact FD parity (set e.g. 1e-6 for faster optimization) */
+                if(strcmp("DiffAdjointSeedFile",tag[i])==0) {strcpy((char *)addr[i], ""); continue;} /* default: empty (no seed file) */
+                if(strcmp("DiffAdjointGradFile",tag[i])==0) {strcpy((char *)addr[i], ""); continue;} /* default: empty (write to OutputDir/adjoint_grad.hdf5 if active) */
 #endif
 #ifdef DEVELOPER_MODE
                 if(RestartFlag == 1 && strcmp(tag[i], "MaxNumNgbDeviation") == 0) {continue;}

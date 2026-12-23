@@ -1339,6 +1339,9 @@ endif
 ifeq (OUTPUT_ENERGY_STEP_TRACE,$(findstring OUTPUT_ENERGY_STEP_TRACE,$(CONFIGVARS)))
 GPU_OBJS += system/energy_step_trace.o
 endif
+ifeq (HYDRO_DIFFERENTIABLE,$(findstring HYDRO_DIFFERENTIABLE,$(CONFIGVARS)))
+GPU_OBJS += hydro/differentiable_hydro_mhd.o
+endif
 ifeq (OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS,$(findstring OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS,$(CONFIGVARS)))
 GPU_OBJS += system/mass_balance_steps.o
 endif
@@ -1530,6 +1533,8 @@ galaxy_sf/sfr_collect_gas.o: galaxy_sf/sfr_collect_gas.cc $(INCL) $(CONFIG) comp
 hydro/density_gpu.o: hydro/density_gpu.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/mg_gradient_correction.o: hydro/mg_gradient_correction.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+hydro/differentiable_hydro_mhd.o: hydro/differentiable_hydro_mhd.cc hydro/differentiable_hydro_mhd.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/face_closure_projection.o: hydro/face_closure_projection.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
