@@ -14674,15 +14674,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                          * same ~14 orbits MUST be rejected by secular gravity impulse! */
                         const double r_hi = 0.05, v_hi = sqrt(G_t * m_bh_t / r_hi), dt_hi = 1.0;
                         MlSsMonopoleSpline sp_hi{};
-                        sp_hi.n_knots = ML_SS_SPLINE_N; sp_hi.r_min = 0.005; sp_hi.r_max = 1.2;
-                        sp_hi.M_c = m_bh_t; sp_hi.eps_c = 1.0e-4; sp_hi.G_const = G_t;
-                        sp_hi.ln_r0 = log(sp_hi.r_min);
-                        sp_hi.inv_dlnr = (double)(ML_SS_SPLINE_N - 1) / (log(sp_hi.r_max) - sp_hi.ln_r0);
-                        for(int i = 0; i < ML_SS_SPLINE_N; i++) {
-                            const double rr = exp(sp_hi.ln_r0 + (double)i / sp_hi.inv_dlnr);
-                            sp_hi.phi[i] = -G_t * m_bh_t / rr;
-                            sp_hi.dphi_dlnr[i] = G_t * m_bh_t / rr;
-                        }
+                        if(!ml_ss_spline_build_ex(m_bh_t, 0.0, 0.005, 1.5, zero_k, sp_hi)) {ok = 0;}
                         hk_sym(0,0)= r_hi; hk_sym(0,1)=0.0; hk_sym(0,2)=0.0; hk_sym(0,3)=0.0; hk_sym(0,4)= v_hi; hk_sym(0,5)=0.0; hk_sym(0,6)=1.0e-4; hk_sym(0,7)=1.0e-4; hk_sym(0,8)=0.0;
                         hk_sym(1,0)=-r_hi; hk_sym(1,1)=0.0; hk_sym(1,2)=0.0; hk_sym(1,3)=0.0; hk_sym(1,4)=-v_hi; hk_sym(1,5)=0.0; hk_sym(1,6)=1.0e-4; hk_sym(1,7)=1.0e-4; hk_sym(1,8)=0.0;
                         Kokkos::deep_copy(exec_t, dk_sym, hk_sym);
