@@ -1001,6 +1001,9 @@ static void poll_cooling_stop_and_charge([[maybe_unused]] bool after_cooling = f
 #endif
     const double t1 = time_poll ? MPI_Wtime() : 0.0;
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");
+#ifdef COOLING
+    cooling_scoped_finish_scatter();
+#endif
     const double t2 = time_poll ? MPI_Wtime() : 0.0;
     OTH_SPLIT_FINISH();
     if(time_poll) {
@@ -1142,6 +1145,8 @@ void calculate_non_standard_physics(void)
 #endif
         cooling_parent_routine();
     }
+    /* Keep adjacent to cooling_parent_routine(): async cool_sc_scatter overlaps run:after_cooling_sfr
+     * and drains inside poll_cooling_stop_and_charge() before any subsequent P[]/CellP[] consumer. */
     poll_cooling_stop_and_charge(true);
 #endif
 
@@ -1184,6 +1189,7 @@ void calculate_non_standard_physics(void)
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
+    /* Keep adjacent to cooling_parent_routine(): async cool_sc_scatter drains inside this poll. */
     poll_cooling_stop_and_charge(true); // finish time calc for SFR+cooling
 #endif
 #ifdef COOL_DISK_BETA

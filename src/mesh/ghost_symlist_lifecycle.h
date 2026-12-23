@@ -225,6 +225,13 @@ static inline void gizmo_hydro_density_import_ghosts_fresh_no_drift(double safet
     cpu_charge_child(CPU_GHOSTIMPORT, cpu_minus_children(timediff(t0, my_second()), child0_gi));
 }
 
+static inline bool gizmo_sym_has_native_query_rows(const gpu_neighbor_list_t *device, int count, double scale)
+{
+    return count > 0 && scale == 1.0 && device && device->num_active == count
+        && device->d_active && device->d_radii && gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_is_host_backend();
+}
+
 /* Corridor/subcycle-INTERNAL shared-topology build (no direct consumer
    callers: gizmo_hydro_corridor_begin owns the per-step call, the corridor
    refresh full path rebuilds through the epilogue below, and
@@ -248,12 +255,22 @@ static inline void gizmo_hydro_density_import_ghosts_fresh_no_drift(double safet
    here; only the active-index list is built. */
 static inline void gizmo_gradients_prep_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
                                                 gpu_neighbor_list_t *keep_device,   /* the list's device copy, for device consumers; or NULL */
-                                                int copy_host_neighbors = 1, std::vector<double> *raw_radii = nullptr)
+                                                int copy_host_neighbors = 1, std::vector<double> *raw_radii = nullptr,
+                                                int **deferred_rows = nullptr)
 {
     struct ActiveGasLease {
         const int *ids = nullptr;
         ~ActiveGasLease() {if(ids) {gpu_sym_release_active_gas();}}
     } gas_device;
+    const auto alloc_rows = [keep_for_substeps](size_t count) -> int * {
+        const size_t bytes = (count > 0 ? count : 1) * sizeof(int);
+        int *rows = keep_for_substeps ? (int *)malloc(bytes) : nullptr;
+        gizmo_sym_active_indices_on_heap = rows != nullptr;
+        gizmo_sym_active_heap_bytes = rows ? bytes : 0;
+        if(rows) {gizmo_kept_list_grow((long long)bytes);}
+        return rows ? rows : (int *)mymalloc("sym_active", bytes);
+    };
+    bool defer_host_rows = false;
     /* active-index allocation (persists across gradients + hydro; used by the
        request-driven Mode B walkers as their active list) */
     {
@@ -264,20 +281,19 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
         int n_gas_gpu = 0;
         int *gpu_tmp = nullptr;
         bool filtered_on_gpu = false;
-        const auto alloc_rows = [keep_for_substeps](size_t count) -> int * {
-            const size_t bytes = (count > 0 ? count : 1) * sizeof(int);
-            int *rows = keep_for_substeps ? (int *)malloc(bytes) : nullptr;
-            gizmo_sym_active_indices_on_heap = rows != nullptr;
-            gizmo_sym_active_heap_bytes = rows ? bytes : 0;
-            if(rows) {gizmo_kept_list_grow((long long)bytes);}
-            return rows ? rows : (int *)mymalloc("sym_active", bytes);
-        };
         if(native && gpu_sym_filter_active_gas(active.ids, active.count, &gas_device.ids,
                                                 &gizmo_sym_num_active, &gizmo_sym_all_active_gas_eligible)) {
-            gizmo_sym_active_indices = alloc_rows((size_t)gizmo_sym_num_active);
-            filtered_on_gpu = gizmo_sym_num_active == 0 ||
+            if(deferred_rows && !is_mode_b && keep_device && !copy_host_neighbors
+               && search_fac == 1.0 && gizmo_sym_num_active > 0) {
+                *deferred_rows = static_cast<int *>(malloc((size_t)gizmo_sym_num_active * sizeof(int)));
+                defer_host_rows = *deferred_rows != nullptr;
+            }
+            gizmo_sym_active_indices = defer_host_rows ? nullptr : alloc_rows((size_t)gizmo_sym_num_active);
+            filtered_on_gpu = defer_host_rows || gizmo_sym_num_active == 0 ||
                 gizmo_gpu_copy_from_device_staged(gizmo_sym_active_indices, gas_device.ids,
                                                   (size_t)gizmo_sym_num_active * sizeof(int));
+            OTH_HOST_ACQ_IF(filtered_on_gpu && !defer_host_rows && gizmo_sym_num_active > 0);
+            OTH_HOT_DEP_IF(filtered_on_gpu && !defer_host_rows && gizmo_sym_num_active > 0);
             if(!filtered_on_gpu) {
                 /* The staged copy requested a controlled stop. Leave a valid empty local list. */
                 gizmo_sym_num_active = 0;
@@ -321,11 +337,15 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
         }
     }
 
+    double import_start = 0, import_children = 0;
+    const bool preflight_handled = deferred_rows && NTask > 1
+        && gizmo_hydro_corridor_import_preflight(safety, gizmo_sym_num_active, gas_device.ids,
+                                                gizmo_sym_any_active_global, import_start, import_children);
     /* Whether any rank has active gas: decides, identically on every rank, the
        collective ghost refresh below and refresh's matching skip. A flag, not a
        summed count: nothing needs the magnitude, and a 32-bit sum wraps above
        2^31 active cells. */
-    {
+    if(!preflight_handled) {
         int any_local = (gizmo_sym_num_active > 0) ? 1 : 0;
         if(NTask > 1) {
             MPI_Allreduce(&any_local, &gizmo_sym_any_active_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -345,31 +365,59 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
         return;
     }
 
-    /* When no rank has active gas, skip the collective ghost refresh
-       (otherwise pure overhead — ~1-2s/step on 2-rank tiny-N). The symlist
-       build still runs with num_active=0; it allocates the size-1 backstop
-       offsets/neighbors that downstream gradient_evaluate_gpu requires (a
-       NULL backing buffer there causes a segfault even though pairs=0). */
+    /* With no active gas anywhere the CSR still needs one writable offset.
+       The native corridor can lease an empty offset from its pool; other
+       builds retain the standard backstop. */
     if(gizmo_sym_any_active_global && NTask > 1) {
-        double t_refresh = my_second();
-        ghost_exchange_cleanup();
-        const double t_gi_symm = my_second(); const double child0_gi_symm = CPU_ChildCharged;
-        gizmo_hydro_corridor_import_gas_ghosts(safety, /*allow_compact=*/1); /* active gas, or all gas on an MG step */
+        double t_refresh = import_start;
+        if(!preflight_handled) {
+            t_refresh = my_second();
+            ghost_exchange_cleanup();
+            import_start = my_second();
+            import_children = CPU_ChildCharged;
+            gizmo_hydro_corridor_import_gas_ghosts(safety, /*allow_compact=*/1);
+        }
         /* Corridor SYMMETRIC import. Charged to its own import sub-row: leaving it
          * in the caller's residual hid it in misc_hydro, which is where the
          * `ghost import` row lost most of its meaning.  The charge starts after the
          * teardown of the previous import so both corridor sites measure the same
          * span. */
-        cpu_charge_child(CPU_GHOSTIMPORT_SYMM, cpu_minus_children(timediff(t_gi_symm, my_second()), child0_gi_symm));
+        cpu_charge_child(CPU_GHOSTIMPORT_SYMM, cpu_minus_children(timediff(import_start, my_second()), import_children));
         if(ThisTask == 0) {PRINT_STATUS("Ghost refresh before gradients (%.4f s)", timediff(t_refresh, my_second()));}
     }
 
     /* build the symmetric CSR list (max(h_i,h_j) search radius) */
     double t_sym = my_second();
-    if(raw_radii) {raw_radii->resize((size_t)gizmo_sym_num_active);}
+    if(raw_radii) {raw_radii->resize(defer_host_rows ? 0 : (size_t)gizmo_sym_num_active);}
     gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
                                       keep_for_substeps, keep_device, copy_host_neighbors,
-                                      raw_radii ? raw_radii->data() : nullptr, gas_device.ids);
+                                      raw_radii && !defer_host_rows ? raw_radii->data() : nullptr, gas_device.ids);
+    /* Ghost capacity growth can replace device-preferred particle storage
+     * with host-preferred storage. Check the actual publication contract. */
+    if(defer_host_rows && !gizmo_sym_has_native_query_rows(keep_device, gizmo_sym_num_active, search_fac)) {
+        gizmo_sym_active_indices = *deferred_rows;
+        *deferred_rows = nullptr;
+        gizmo_sym_active_indices_on_heap = 1;
+        gizmo_sym_active_heap_bytes = (size_t)gizmo_sym_num_active * sizeof(int);
+        gizmo_kept_list_grow((long long)gizmo_sym_active_heap_bytes);
+        const bool copied = gizmo_gpu_copy_from_device_staged(gizmo_sym_active_indices, gas_device.ids,
+                                                              gizmo_sym_active_heap_bytes);
+        if(!copied) {
+            /* Preserve the reservation for the transport vote. The failed
+             * copy already requested a stop, so expose no usable rows. */
+            gizmo_sym_num_active = 0;
+            gizmo_sym_csr_free();
+        } else {
+            OTH_HOST_ACQ_IF(gizmo_sym_active_heap_bytes > 0);
+            OTH_HOT_DEP_IF(gizmo_sym_active_heap_bytes > 0);
+            if(raw_radii) {
+                raw_radii->resize((size_t)gizmo_sym_num_active);
+                for(int aa = 0; aa < gizmo_sym_num_active; ++aa) {
+                    (*raw_radii)[aa] = (double)P[gizmo_sym_active_indices[aa]].KernelRadius;
+                }
+            }
+        }
+    }
     if(ThisTask == 0) {PRINT_STATUS("Symmetric neighbor list: %d active, %lld pairs (%.4f s)",
                                     gizmo_sym_num_active, (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_sym, my_second()));}
 }
@@ -412,6 +460,7 @@ static inline void gizmo_gradients_refresh_symlist(double safety, double search_
 static inline void gizmo_hydro_cleanup_symlist_and_ghosts(void)
 {
 #ifdef TRANSPORT_SUBCYCLE
+    gizmo_hydro_corridor_prepare_transport_rows();
     if(transport_subcycle_keep_topology()) {return;}   /* the transport sub-steps take the list, device CSR, and pool over */
 #endif
     gizmo_sym_neighbor_list_free();

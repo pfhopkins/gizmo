@@ -2113,12 +2113,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 
         neighbor_loop_args args = nlr_default_args();
         args.aux = &aux;
-        const nlr_external_csr *corridor_csr = gizmo_hydro_corridor_external_csr();
+        const nlr_external_csr *corridor_csr = gizmo_hydro_corridor_external_csr(!in_place);
         if(corridor_csr != nullptr) {
-            args.active_list       = corridor_csr->active_indices;
-            args.num_active        = corridor_csr->num_active;
-            args.external_csr      = corridor_csr;
-            args.dispatch_override = NlrForceMode::A;
+            gizmo_hydro_corridor_bind_rows(args, *corridor_csr);
         } else {
             args.active_list       = gizmo_sym_active_indices;
             args.num_active        = gizmo_sym_num_active;
@@ -2266,7 +2263,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 "mhd_cg_iter", cg_async ? &mhd_cg_rec_async : &mhd_cg_rec_sync);
             cg_fence_deferred = false;
             if(in_place) {
-                d_act = select_device_rows(gizmo_hydro_corridor_external_csr());
+                d_act = select_device_rows(gizmo_hydro_corridor_external_csr(false));
             }
             gizmo_exit_bad_stop_if_requested("gradients:mhd_cg_gpu_row_staging");
         }
@@ -2825,7 +2822,7 @@ void hydro_gradient_calc(void)
      * ghosts, no CSR). Mode A WITHOUT a published view and with active gas
      * is a corridor sequencing bug — fail loudly, never quietly rebuild. */
     const GizmoHydroCorridorMode   corridor_mode = gizmo_hydro_corridor_get_mode();
-    const bool corridor_built_csr = (gizmo_hydro_corridor_external_csr() != nullptr);
+    const bool corridor_built_csr = (gizmo_hydro_corridor_external_csr(false) != nullptr);
     if(corridor_built_csr) {
 #if defined(HYDRO_VOLUME_CORRECTIONS) || defined(TURB_DIFF_DYNAMIC)
         gizmo_hydro_corridor_refresh_ghost_values("pre_gradients");
@@ -2853,9 +2850,9 @@ void hydro_gradient_calc(void)
        && gizmo_sym_any_active_global
        && !gizmo_gpu_default_space_is_host()
        && !gizmo_hydro_corridor_mg_step()) {
-        const nlr_external_csr *corridor_csr_init = corridor_built_csr ? gizmo_hydro_corridor_external_csr() : nullptr;
-        const int n_act = (corridor_csr_init != nullptr) ? corridor_csr_init->num_active : 0;
         const bool in_place = (gizmo_particle_storage_device_reads_in_place() != 0);
+        const nlr_external_csr *corridor_csr_init = corridor_built_csr ? gizmo_hydro_corridor_external_csr(!in_place) : nullptr;
+        const int n_act = (corridor_csr_init != nullptr) ? corridor_csr_init->num_active : 0;
         int local_ready = (corridor_built_csr && corridor_csr_init != nullptr) ? 1 : 0;
         /* On coherent CPU+GPU machines (GH200/GB200) running in host system-memory (ATS) mode,
          * device gradient kernels would read/write host-resident P[]/CellP[] across NVLink-C2C

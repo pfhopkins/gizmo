@@ -1694,6 +1694,7 @@ struct nlr_external_csr {
     unsigned long long     pool_epoch;             /* ghost_provenance_epoch() it was built against */
     const int *device_active_indices = nullptr;   /* Identity row-to-caller mapping for this view. */
     particle_arena::LayoutStamp layout{};
+    uint64_t row_order = 0;      /* Nonzero for an ordered hydro corridor publication. */
     const gpu_neighbor_list_t *device = nullptr;
                                  /* optional: the same CSR already in device memory. Borrowed, read
                                   * in place and never freed by the runner; nullptr => the runner
@@ -1716,6 +1717,7 @@ struct neighbor_loop_args {
     const int *active_call_slot;
     const int *device_active_list = nullptr; /* Same layout and order as active_list. */
     particle_arena::LayoutStamp active_layout{};
+    uint64_t active_row_order = 0;  /* Explicit native borrow from external_csr. */
     void  *aux;                  /* spec-defined POD for per-active side arrays;
                                   * recover the typed pointer with nlr_aux<Spec>(args). */
     const struct ghost_compact_record *extra_ghost_record = nullptr;

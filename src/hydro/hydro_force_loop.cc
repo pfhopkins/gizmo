@@ -969,7 +969,7 @@ int hydro_force_preloop_gpu(void)
     if(!gizmo_particle_storage_device_reads_in_place() || gizmo_gpu_default_space_is_host()) {return 0;}
     StepActiveDeviceView step_active;
     const bool native = step_borrow_active_device(step_active);
-    const auto *csr = gizmo_hydro_corridor_external_csr();
+    const auto *csr = gizmo_hydro_corridor_external_csr(false);
     const bool borrowed = !native && csr && csr->device && csr->device->d_active && gizmo_sym_all_active_gas_eligible;
     const bool resident_rows = native || borrowed;
     if(!resident_rows) {step_materialize_active();}
@@ -1358,7 +1358,7 @@ int hydro_force_final_gpu(void)
     if(!gizmo_particle_storage_device_reads_in_place() || gizmo_gpu_default_space_is_host()) {return 0;}
     StepActiveDeviceView step_active;
     const bool native = step_borrow_active_device(step_active);
-    const auto *csr = gizmo_hydro_corridor_external_csr();
+    const auto *csr = gizmo_hydro_corridor_external_csr(false);
     const bool borrowed = !native && csr && csr->device && csr->device->d_active;
     const bool resident_rows = native || borrowed;
     if(!resident_rows) {step_materialize_active();}
@@ -2228,7 +2228,7 @@ static int pre_hydro_force_ghost_unpack_device(const int *d_slots, const char *d
             });
         device_end(phase);
 #if !defined(GIZMO_GPU_ARENA_DEBUG) && !defined(GHOST_WRITE_DETECTOR) && !defined(GALSF_ISMDUSTCHEM_MODEL)
-        const nlr_external_csr *pre_hf_csr = gizmo_hydro_corridor_external_csr();
+        const nlr_external_csr *pre_hf_csr = gizmo_hydro_corridor_external_csr(false);
         const bool native_gpu_downstream = hf_uses_native_reverse()
             && !gizmo_gpu_is_host_backend() && gizmo_particle_storage_device_reads_in_place()
             && pre_hf_csr != nullptr && pre_hf_csr->device != nullptr && pre_hf_csr->device->d_active != nullptr
@@ -2309,7 +2309,7 @@ void hydro_force(void)
 #ifdef OTH_P0_SCOREBOARD
     const double hf_t_nlr0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
 #endif
-    const nlr_external_csr        *corridor_csr  = gizmo_hydro_corridor_external_csr();
+    const nlr_external_csr        *corridor_csr  = gizmo_hydro_corridor_external_csr(false);
     const GizmoHydroCorridorMode   corridor_mode = gizmo_hydro_corridor_get_mode();
 
     const bool nothing_to_do =
@@ -2318,10 +2318,7 @@ void hydro_force(void)
     if(!nothing_to_do) {
         neighbor_loop_args args = nlr_default_args();
         if(corridor_csr != nullptr) {
-            args.active_list       = corridor_csr->active_indices;
-            args.num_active        = corridor_csr->num_active;
-            args.external_csr      = corridor_csr;
-            args.dispatch_override = NlrForceMode::A;
+            gizmo_hydro_corridor_bind_rows(args, *corridor_csr);
         } else {
             /* Mode B (request-driven, no corridor CSR): corridor-built
              * active list. Mode A always publishes a view when there is
@@ -2347,6 +2344,9 @@ void hydro_force(void)
 #endif
     /* Model 2 requests authoritative shock endpoints to estimate crossing
      * balances. The closing kick and cooling pay them from applied heat. */
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    (void)gizmo_hydro_corridor_external_csr();
+#endif
     cr_shock_surface_reconstruction();
 
     double t_postloop_start = my_second();

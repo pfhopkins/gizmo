@@ -53,4 +53,5 @@ struct CoolingRankTotals {
 
 extern "C" void cooling_set_step_start(double step_start);
 extern "C" void cooling_get_rank_totals(CoolingRankTotals *totals);
+void cooling_scoped_finish_scatter(void);
 #endif

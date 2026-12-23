@@ -101,6 +101,8 @@ bool gizmo_hydro_corridor_mg_needs_all_gas(void);
  * import goes through here, the fail-closed re-import included, so a re-import can
  * never shrink the MG graph. Requires no ghosts materialized (callers clean up first). */
 void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact = 0);
+bool gizmo_hydro_corridor_import_preflight(double safety, int local_gas, const int *device_gas_ids,
+                                          int &any_global, double &import_start, double &import_children);
 struct ghost_exchange_spec_t;
 void ghost_exchange_hydro_all_gas(double safety_factor);
 void ghost_exchange_hydro_full(const ghost_exchange_spec_t *spec);
@@ -206,7 +208,12 @@ void gizmo_hydro_corridor_revalidate_ghost_pool(const char *stage);
  * is a sequencing bug the consumers abort on (the quiet rebuild-your-own
  * fallback is retired). */
 struct nlr_external_csr;
-const nlr_external_csr * gizmo_hydro_corridor_external_csr(void);
+struct neighbor_loop_args;
+const nlr_external_csr * gizmo_hydro_corridor_external_csr(bool need_host_rows = true);
+void gizmo_hydro_corridor_bind_rows(neighbor_loop_args &args, const nlr_external_csr &csr);
+int *gizmo_hydro_corridor_host_rows_for_csr(const nlr_external_csr *csr, uint64_t row_order,
+                                          const char *site);
+void gizmo_hydro_corridor_prepare_transport_rows(void);
 
 /* The shared symmetric gas list (gizmo_sym_*) as a caller-built list for the runner; the corridor
  * publishes one, the transport sub-steps build their own. query_radii is resized and filled here. */

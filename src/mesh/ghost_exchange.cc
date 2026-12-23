@@ -104,6 +104,8 @@ struct GxCorridorDiag {
     long long fb3_indexed_rows = 0;
     long long fb3_reasons[4] = {};
     long long hybrid_direct_ok = 0;
+    long long preflight_accepted = 0, preflight_declined = 0;
+    long long preflight_receive_only = 0, preflight_discarded_build = 0;
     long long sender_captured_envelopes = 0, sender_capture_overflows = 0;
     long long gpu_sender_flat_ok = 0;
     long long fullrec_win_ok = 0, fullrec_rounds = 0, lazy_prov_skips = 0;
@@ -180,7 +182,7 @@ static void gx_corridor_diag_report()
         d.sender_retry, d.sender_retry_reach,
         d.sender_captured_envelopes, d.sender_capture_overflows,
         d.fb3_reasons[0], d.fb3_reasons[1], d.fb3_reasons[2], d.fb3_reasons[3],
-        d.hybrid_direct_ok};
+        d.hybrid_direct_ok, d.preflight_receive_only, d.preflight_discarded_build};
     long long global_sender[sizeof(local_sender) / sizeof(local_sender[0])] = {};
     double sum_times[4], max_times[4];
     long long max_counts[5];
@@ -246,6 +248,8 @@ static void gx_corridor_diag_report()
            global_sender[4], global_sender[5], global_sender[6], global_sender[7], d.fb3_indexed_rows,
            global_sender[10], global_sender[11], global_sender[12], global_sender[13], global_sender[14],
            global_sender[8], global_sender[9]);
+    printf("..gi_corridor_preflight (cum): accepted=%lld declined=%lld receive_only_rank_steps=%lld discarded_query_builds=%lld\n",
+           d.preflight_accepted, d.preflight_declined, global_sender[15], global_sender[16]);
     fflush(stdout);
 }
 /* The largest ghost import this rank has completed, over the epoch running now and the one before
@@ -742,9 +746,16 @@ enum ghost_exchange_result {
     GHOST_EXCHANGE_COUNT_RANGE_EXCEEDED
 };
 
+struct GxPreparedCompactQueries {
+    const gx_query_t *device_queries = nullptr;
+    int count = 0;
+    double build_seconds = 0;
+};
+
 static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec,
                                                                 const struct ghost_compact_record *import_rec = NULL,
-                                                                bool all_gas = false);
+                                                                bool all_gas = false,
+                                                                const GxPreparedCompactQueries *prepared = nullptr);
 
 /* Every spec uses the walk-export routed producer (sender fine-tree export +
  * bounded receiver walk).  Kept as a named predicate because the two search
@@ -777,7 +788,8 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
 }
 
 static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec,
-                                const struct ghost_compact_record *import_rec = NULL, bool all_gas = false)
+                                const struct ghost_compact_record *import_rec = NULL, bool all_gas = false,
+                                const GxPreparedCompactQueries *prepared = nullptr)
 {
     /* Tiny-N corridor counter: increments on API entry, before any
      * dispatch. Mode B paths in run_neighbor_loop must NOT enter this
@@ -792,7 +804,7 @@ static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec,
      * mode: ONEWAY opens on the query's own radius, SYMMETRIC on the per-type
      * node band that bounds any radius policy.  Neither is a property of a
      * specific loop, so there is nothing here to key on. */
-    ghost_exchange_request_driven_impl(spec, import_rec, all_gas);
+    ghost_exchange_request_driven_impl(spec, import_rec, all_gas, prepared);
 }
 
 /* Public entry for new-style callers that build their own spec literal at
@@ -4036,9 +4048,35 @@ static inline int gx_query_nonfinite(double v) {
     return (((b >> 52) & 0x7ffULL) == 0x7ffULL);
 }
 
+static bool gx_discrete_query_storage()
+{
+    return gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
+}
+
+static bool gx_symmetric_device_query_ready(const ghost_exchange_spec_t &spec, int active_count)
+{
+    if(!gx_discrete_query_storage() || spec.request_type_mask != GHOST_TYPE_0
+       || spec.search_mode != NGB_SEARCH_SYMMETRIC) {return false;}
+    const double reach = spec.j_radius_scale * spec.safety_factor;
+    return (source_reach_map_is_valid_for_gpu_sender(spec.supply_type_mask, reach)
+            && gx_sender_admit_discrete_hbm_sym(active_count, spec.supply_type_mask, reach))
+        || (!source_reach_map_is_active() && !source_reach_map_can_build_now()
+            && gx_sender_admit_flat_sym(active_count));
+}
+
+static bool gx_sender_queries_prepared(const ghost_exchange_spec_t &spec, int active_count,
+                                       bool symmetric_device_ready)
+{
+    return symmetric_device_ready
+        || source_reach_map_split_prep_is_cached(spec.supply_type_mask, spec.j_radius_scale * spec.safety_factor)
+        || (active_count >= 4096 && (long long)active_count * 16LL >= (long long)NTopleaves);
+}
+
 static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec,
                                                                 const struct ghost_compact_record *import_rec,
-                                                                bool all_gas)
+                                                                bool all_gas,
+                                                                const GxPreparedCompactQueries *prepared)
 {
     if(NTask <= 1) return GHOST_EXCHANGE_COMPLETED;
     const double safety_factor = spec->safety_factor;
@@ -4078,7 +4116,11 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     if(all_gas && N_gas > 0) {
         device_queries = gx_sender_build_active_queries(nullptr, N_gas, safety_factor, &n_local_queries, true);
     }
-    if(all_gas) {
+    if(prepared) {
+        device_queries = prepared->device_queries;
+        n_local_queries = prepared->count;
+        OTH_HOT_DEP_IF(n_local_queries > 0);
+    } else if(all_gas) {
         if(N_gas > 0 && !device_queries) {
             OTH_HOST_ACQ_IF(N_gas > 0);
             OTH_HOT_DEP_IF(N_gas > 0);
@@ -4131,16 +4173,8 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         std::vector<GxTopFilterNode> top_filter;
         int n_top_filter = 0;
         double srm_root_half = 0.0;
-        const bool discrete_hbm_q = gizmo_particle_storage_device_reads_in_place()
-            && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
-        const double q_jscale = spec->j_radius_scale * safety_factor;
         const int n_active_q_cap = (n_active > (size_t)INT_MAX) ? INT_MAX : (int)n_active;
-        const bool srm_gpu_q_ready = discrete_hbm_q && request_mask == GHOST_TYPE_0
-            && search_mode == NGB_SEARCH_SYMMETRIC
-            && ((source_reach_map_is_valid_for_gpu_sender(supply_mask, q_jscale)
-                 && gx_sender_admit_discrete_hbm_sym(n_active_q_cap, supply_mask, q_jscale))
-                || (!source_reach_map_is_active() && !source_reach_map_can_build_now()
-                    && gx_sender_admit_flat_sym(n_active_q_cap)));
+        const bool srm_gpu_q_ready = gx_symmetric_device_query_ready(*spec, n_active_q_cap);
         if(gizmo_particle_storage_is_device_resident() && n_active >= 4096u
            && !(borrow_active && !gizmo_gpu_memory_is_host_coherent()
                 && ((import_rec && import_rec->native_hydro) || srm_gpu_q_ready))) {
@@ -4153,9 +4187,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
             if(active.count == 0) {
                 gpu_q_ok = 1;
             } else {
-                const bool sender_prep_ready = srm_gpu_q_ready
-                    || source_reach_map_split_prep_is_cached(supply_mask, spec->j_radius_scale * safety_factor)
-                    || (active.count >= 4096 && (long long)active.count * 16LL >= (long long)NTopleaves);
+                const bool sender_prep_ready = gx_sender_queries_prepared(*spec, active.count, srm_gpu_q_ready);
                 if(n_top_filter == 0 && request_mask == GHOST_TYPE_0 && search_mode == NGB_SEARCH_SYMMETRIC
                    && sender_prep_ready) {
                     device_queries = gx_sender_build_active_queries(active.ids, active.count, safety_factor,
@@ -4229,8 +4261,10 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
                local_queries[q_bad].pos[0], local_queries[q_bad].pos[1], local_queries[q_bad].pos[2], local_queries[q_bad].h);
         gizmo_request_controlled_stop(7708, "ghost_exchange (request-driven): non-finite query position or radius", __FILE__, __LINE__, __FUNCTION__);
     }
-    gizmo_exit_bad_stop_if_requested("ghost_exchange:query_finite");
-    g_gx_corridor_diag.query_build += MPI_Wtime() - query_build_t0;
+    /* Only the all-rank preflight path has already checked exact device
+     * queries and pending stops. It enters with no old pool to drain. */
+    if(!prepared) {gizmo_exit_bad_stop_if_requested("ghost_exchange:query_finite");}
+    g_gx_corridor_diag.query_build += MPI_Wtime() - query_build_t0 + (prepared ? prepared->build_seconds : 0.);
 
     /* The routed walk-export producer (sender export + bounded receiver walk,
      * collective-safe) fills the send set. Membership comes from the SSOT accept
@@ -4540,7 +4574,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
      * before pack — provides direct A/B vs the legacy tile-overlap waste). */
 
     g_gx_corridor_diag.post_pay += MPI_Wtime() - post_pay_t0;
-    g_gx_corridor_diag.caller_s[caller_class] += MPI_Wtime() - caller_t0;
+    g_gx_corridor_diag.caller_s[caller_class] += MPI_Wtime() - caller_t0 + (prepared ? prepared->build_seconds : 0.);
     free(send_home_idx);
     free(local_queries);
     bool need_ghost_prefetch = (NumGhostParticles > 0 && !unpacked_on_device);
@@ -4614,12 +4648,78 @@ void ghost_exchange_hydro(double safety_factor)
     ghost_exchange_impl(&sp);
 #endif
 }
+static ghost_exchange_spec_t gx_compact_hydro_spec(double safety_factor)
+{
+    return {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety_factor, "hydro_symmetric_compact",
+            -1, nullptr, nullptr, MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
+}
+
 void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compact_record *import_rec)
 {
-    struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety_factor, "hydro_symmetric_compact", -1, NULL, NULL,
-                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
+    const auto sp = gx_compact_hydro_spec(safety_factor);
     ghost_exchange_impl(&sp, import_rec);
 }
+
+/* Only the globally selected ordinary Mode-A compact corridor calls here.
+ * The readiness vote replaces its separate any-gas vote even if some rank
+ * declined speculative device query preparation. */
+bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_compact_record *import_rec,
+                                            int local_eligible_gas, const int *device_gas_ids,
+                                            int &any_global, double &import_t0, double &import_child0)
+{
+    if(NTask <= 1 || !import_rec || !import_rec->native_hydro) {return false;}
+    const auto sp = gx_compact_hydro_spec(safety_factor);
+    GxPreparedCompactQueries prepared;
+    StepActiveDeviceView active;
+    bool local_ready = !ghost_pool_is_live() && !gizmo_controlled_stop_local_reason()
+        && gx_discrete_query_storage() && step_borrow_active_device(active)
+        && active.is_discrete_device() && active.count >= 0;
+    if(local_ready && active.count > 0) {
+        /* A successful native filter retains a device lease even if it
+         * selected no gas. That proves an empty query set on receive-only
+         * ranks that still have active stars or dark matter. */
+        local_ready = device_gas_ids && local_eligible_gas >= 0 && local_eligible_gas <= active.count
+            && (local_eligible_gas == 0
+                || gx_sender_queries_prepared(sp, active.count, gx_symmetric_device_query_ready(sp, active.count)));
+        if(local_ready && local_eligible_gas > 0) {
+            const double query_t0 = MPI_Wtime();
+            const double prep_child0 = CPU_ChildCharged;
+            /* The typed filter preserves eligible order. Keep stock's full
+             * active-list capacity admission even though only gas is read. */
+            prepared.device_queries = gx_sender_build_active_queries(device_gas_ids, local_eligible_gas,
+                safety_factor, &prepared.count, false, active.count);
+            prepared.build_seconds = MPI_Wtime() - query_t0;
+            cpu_charge_child(CPU_GHOSTIMPORT_SYMM, cpu_minus_children(prepared.build_seconds, prep_child0));
+            local_ready = prepared.device_queries && prepared.count == local_eligible_gas;
+        }
+    } else if(local_ready) {
+        local_ready = local_eligible_gas == 0;
+    }
+
+    StepControlReduction readiness{};
+    readiness.max[0] = local_eligible_gas > 0;
+    readiness.max[1] = !local_ready;
+    gizmo_reduce_step_control(readiness);
+    any_global = readiness.max[0] != 0;
+    if(!any_global) {return true;}
+
+    /* Cleanup is a no-op on the accepted path. If any rank had a live pool
+     * or requested a stop, enter the original import and query-finite poll. */
+    ghost_exchange_cleanup();
+    import_t0 = my_second();
+    import_child0 = CPU_ChildCharged;
+    const bool use_prepared = readiness.max[1] == 0 && readiness.stop == 0;
+    if(use_prepared) {
+        ++g_gx_corridor_diag.preflight_accepted;
+        if(active.count > 0 && local_eligible_gas == 0) {++g_gx_corridor_diag.preflight_receive_only;}
+    } else {
+        ++g_gx_corridor_diag.preflight_declined;
+        if(local_eligible_gas > 0 && local_ready) {++g_gx_corridor_diag.preflight_discarded_build;}
+    }
+    ghost_exchange_impl(&sp, import_rec, false, use_prepared ? &prepared : nullptr);
+    return true;
+}
+
 void ghost_exchange_hydro_oneway(double safety_factor)
 {
     /* ONEWAY opens on the query's own radius; the supply side bounds nothing here. */

@@ -40,6 +40,7 @@ struct gpu_neighbor_list_t {
     int row_capacity = 0;
     int64_t pair_capacity = 0;
     double *d_radii = nullptr;  /* Raw symmetric query radii, in SharedSpace. */
+    bool host_only_empty_offsets = false; /* Empty corridor sentinel. No device reads or writes. */
 };
 
 
@@ -514,7 +515,8 @@ bool gx_device_sender_merge_hybrid_window(const struct gx_export_envelope_t *gpu
                                           long tot_gpu, long tot_fb,
                                           long dst_cap, long gpu_cap);
 const struct gx_query_t *gx_sender_build_active_queries(const int *device_active, int n_active,
-                                                         double safety, int *n_queries, bool all_gas = false);
+                                                         double safety, int *n_queries, bool all_gas = false,
+                                                         int reserve_for = 0);
 int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,
                           unsigned int supply_mask, int search_mode,
                           mode_b_radius_policy_t radius_policy,

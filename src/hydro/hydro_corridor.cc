@@ -145,7 +145,36 @@ static void corridor_import_unpack(int index, const char *src)
     memcpy(&rec, src, sizeof(rec));
     corridor_import_unpack_one(P, CellP, All.MaxPartGas, index, rec);
 }
+
+static const ghost_compact_record corridor_import_record = {
+    corridor_import_record_bytes(),
+    corridor_import_pack,
+    corridor_import_unpack,
+    NULL, NULL,
+    corridor_import_pack_device,
+    corridor_import_unpack_device,
+    true
+};
+
+bool ghost_exchange_hydro_compact_preflight(double safety, const ghost_compact_record *record,
+                                            int local_gas, const int *device_gas_ids, int &any_global,
+                                            double &import_start, double &import_children);
 #endif /* HYDRO_CORRIDOR_COMPACT_IMPORT */
+
+bool gizmo_hydro_corridor_import_preflight(double safety, int local_gas, const int *device_gas_ids,
+                                          int &any_global, double &import_start, double &import_children)
+{
+#ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
+    if(g_mg_needs_all_gas) {return false;}
+    OTH_SPLIT_REGION(OTH_CORRIDOR);
+    return ghost_exchange_hydro_compact_preflight(safety, &corridor_import_record, local_gas,
+                                                   device_gas_ids, any_global, import_start, import_children);
+#else
+    (void)safety; (void)local_gas; (void)device_gas_ids;
+    (void)any_global; (void)import_start; (void)import_children;
+    return false;
+#endif
+}
 
 void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
 {
@@ -153,16 +182,7 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
     if(!g_mg_needs_all_gas) {
 #ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
         if(allow_compact) {
-            static const struct ghost_compact_record corridor_rec = {
-                corridor_import_record_bytes(),
-                corridor_import_pack,
-                corridor_import_unpack,
-                NULL, NULL,
-                corridor_import_pack_device,
-                corridor_import_unpack_device,
-                true
-            };
-            ghost_exchange_hydro_compact(safety, &corridor_rec);
+            ghost_exchange_hydro_compact(safety, &corridor_import_record);
             return;
         }
 #else
@@ -228,6 +248,13 @@ GizmoHydroCorridorMode gizmo_hydro_corridor_get_mode(void)
  * gizmo_hydro_cleanup_symlist_and_ghosts() after hydro_force(). */
 static nlr_external_csr g_corridor_csr;
 static bool             g_corridor_csr_valid = false;
+static uint64_t         g_corridor_row_order = 0;
+static int             *g_corridor_deferred_rows = nullptr;
+#ifdef OTH_P0_SCOREBOARD
+static uint64_t g_corridor_native_publications = 0;
+static uint64_t g_corridor_host_row_bytes = 0;
+static uint64_t g_corridor_row_reads[4] = {};
+#endif
 /* Each row's search radius in the published list (the contract on struct
  * nlr_external_csr): the ghost safety factor times the row's KernelRadius,
  * frozen for the corridor span. */
@@ -284,7 +311,8 @@ void gizmo_hydro_corridor_begin(void)
     g_corridor_keep_for_substeps = transport_subcycle_keep_wanted();
 #endif
     gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
-                                 &gizmo_sym_neighbor_list_device, 0, &g_corridor_unscaled_radii);
+                                 &gizmo_sym_neighbor_list_device, 0, &g_corridor_unscaled_radii,
+                                 g_mg_step ? nullptr : &g_corridor_deferred_rows);
 
     /* Publish the corridor's view ONLY when the runner's caller-owned-pool
      * contract can be satisfied: at NTask>1 that requires a LIVE ghost pool
@@ -298,6 +326,10 @@ void gizmo_hydro_corridor_begin(void)
      * symmetric, gas only, the default radius policy, both radii scaled by the
      * ghost safety factor); each consumer is checked against it. */
     gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro", &gizmo_sym_neighbor_list_device, gizmo_sym_num_active, &g_corridor_unscaled_radii);
+    if(g_corridor_csr.device_active_indices) {g_corridor_csr.row_order = ++g_corridor_row_order;}
+#ifdef OTH_P0_SCOREBOARD
+    if(g_corridor_deferred_rows) {++g_corridor_native_publications;}
+#endif
     g_corridor_csr_valid                 = true;
     g_corridor_pool_epoch                = g_corridor_csr.pool_epoch;
     if(NTask > 1) {corridor_plan_build_for_corridor();}
@@ -314,9 +346,7 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
                                  std::vector<double> *unscaled_radii)
 {
     const double gsl_safety = gizmo_ghost_safety_factor();
-    const bool native_rows = n_rows > 0 && gsl_safety == 1.0 && device && device->num_active == n_rows
-        && device->d_active && device->d_radii && gizmo_particle_storage_device_reads_in_place()
-        && !gizmo_gpu_is_host_backend();
+    const bool native_rows = gizmo_sym_has_native_query_rows(device, n_rows, gsl_safety);
     query_radii.resize(native_rows ? 0 : (size_t)n_rows);
     const double *unscaled_ptr = nullptr;
     if(native_rows) {
@@ -344,20 +374,98 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
     csr->query_radii           = native_rows ? nullptr : query_radii.data();
     csr->device_active_indices = native_rows ? device->d_active : nullptr;
     csr->layout                = particle_arena::layout_stamp();
+    csr->row_order             = 0;
     csr->unscaled_radii        = unscaled_ptr;
     csr->device                = device;
     csr->pool_epoch            = ghost_provenance_epoch();
 }
 
-const nlr_external_csr * gizmo_hydro_corridor_external_csr(void)
+static size_t corridor_take_reserved_rows()
 {
-    return g_corridor_csr_valid ? &g_corridor_csr : nullptr;
+    gizmo_sym_active_indices = g_corridor_deferred_rows;
+    g_corridor_deferred_rows = nullptr;
+    gizmo_sym_active_indices_on_heap = 1;
+    const size_t bytes = (size_t)gizmo_sym_num_active * sizeof(int);
+    gizmo_sym_active_heap_bytes = bytes;
+    gizmo_kept_list_grow((long long)bytes);
+    return bytes;
+}
+
+int *gizmo_hydro_corridor_host_rows_for_csr(const nlr_external_csr *csr, uint64_t row_order,
+                                           const char *site)
+{
+    if(csr != &g_corridor_csr || !g_corridor_csr_valid || !row_order || row_order != csr->row_order) {
+        gizmo_request_controlled_stop(7302, "hydro corridor host rows requested from an expired publication",
+                                       __FILE__, __LINE__, __FUNCTION__);
+        return nullptr;
+    }
+    if(!g_corridor_deferred_rows) {return csr->active_indices;}
+    const size_t bytes = corridor_take_reserved_rows();
+    const bool current_layout = csr->layout.generation == particle_arena::layout_stamp().generation;
+    if(!current_layout) {
+        gizmo_request_controlled_stop(7302, "hydro corridor host rows requested after layout invalidation",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    if(!current_layout || !gizmo_gpu_copy_from_device_staged(gizmo_sym_active_indices, csr->device_active_indices, bytes)) {
+        /* Keep the reservation for transport's vote. Subsequent readers
+         * see no rows until the existing stop poll drains the error. */
+        gizmo_sym_num_active = 0;
+        g_corridor_csr.num_active = 0;
+        g_corridor_csr.total_pairs = 0;
+        return nullptr;
+    }
+    OTH_HOST_ACQ_IF(bytes > 0);
+    OTH_HOT_DEP_IF(bytes > 0);
+    g_corridor_csr.active_indices = gizmo_sym_active_indices;
+#ifdef OTH_P0_SCOREBOARD
+    const int reader = strcmp(site, "compatibility") == 0 ? 0 : strcmp(site, "transport") == 0 ? 1
+        : strcmp(site, "refresh") == 0 ? 2 : 3;
+    ++g_corridor_row_reads[reader];
+    g_corridor_host_row_bytes += bytes;
+#else
+    (void)site;
+#endif
+    return gizmo_sym_active_indices;
+}
+
+void gizmo_hydro_corridor_prepare_transport_rows(void)
+{
+    if(!g_corridor_keep_for_substeps) {return;}
+    if(g_corridor_deferred_rows && !gizmo_controlled_stop_local_reason()) {
+        (void)gizmo_hydro_corridor_host_rows_for_csr(&g_corridor_csr, g_corridor_csr.row_order, "transport");
+    }
+    if(gizmo_controlled_stop_local_reason()) {
+        if(g_corridor_deferred_rows) {(void)corridor_take_reserved_rows();}
+        /* The legacy keep routine reaches its rank-uniform vote with a
+         * non-null row buffer, but rejects a list with no usable CSR. */
+        gizmo_sym_csr_free();
+    }
+}
+
+const nlr_external_csr * gizmo_hydro_corridor_external_csr(bool need_host_rows)
+{
+    if(!g_corridor_csr_valid) {return nullptr;}
+    if(need_host_rows && g_corridor_deferred_rows) {
+        (void)gizmo_hydro_corridor_host_rows_for_csr(&g_corridor_csr, g_corridor_csr.row_order, "compatibility");
+    }
+    return &g_corridor_csr;
+}
+
+void gizmo_hydro_corridor_bind_rows(neighbor_loop_args &args, const nlr_external_csr &csr)
+{
+    args.external_csr = &csr;
+    args.dispatch_override = NlrForceMode::A;
+    args.num_active = csr.num_active;
+    args.active_list = csr.active_indices;
+    args.device_active_list = csr.device_active_indices;
+    args.active_layout = csr.layout;
+    args.active_row_order = csr.row_order;
 }
 
 bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_t **offsets, const int **neighbors,
                                      const struct gpu_neighbor_list_t **device)
 {
-    if(!g_corridor_csr_valid) {return false;}
+    if(!gizmo_hydro_corridor_external_csr()) {return false;}
     *rows = g_corridor_csr.active_indices; *n_rows = g_corridor_csr.num_active;
     *offsets = g_corridor_csr.offsets; *neighbors = gizmo_sym_neighbor_list.neighbors;
     *device = g_corridor_csr.device;
@@ -455,10 +563,17 @@ static void corridor_refresh(const char *stage, bool values_current,
      * maintained here. */
     OTH_SPLIT_FINISH();
     const double gsl_safety = gizmo_ghost_safety_factor();
+    if(g_corridor_deferred_rows) {
+        /* The full re-import below retains its collective query-finite
+         * bad-stop poll before the rebuild consumes the host row view. */
+        (void)gizmo_hydro_corridor_host_rows_for_csr(&g_corridor_csr, g_corridor_csr.row_order, "refresh");
+    }
+    g_corridor_unscaled_radii.resize((size_t)gizmo_sym_num_active);
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
                                     &gizmo_sym_neighbor_list_device, 0, g_corridor_unscaled_radii.data());
     gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro",
                                 &gizmo_sym_neighbor_list_device, gizmo_sym_num_active, &g_corridor_unscaled_radii);
+    if(g_corridor_csr.device_active_indices) {g_corridor_csr.row_order = ++g_corridor_row_order;}
     g_corridor_pool_epoch = g_corridor_csr.pool_epoch;
     if(NTask > 1 && ghost_pool_is_live()) {corridor_plan_build_for_corridor();}
 
@@ -467,6 +582,16 @@ static void corridor_refresh(const char *stage, bool values_current,
 void gizmo_hydro_corridor_end(void)
 {
     nlr_mode_a_hbm_mirror_release();
+    free(g_corridor_deferred_rows);
+    g_corridor_deferred_rows = nullptr;
+#ifdef OTH_P0_SCOREBOARD
+    if(ThisTask == 0 && All.NumCurrentTiStep % 100 == 0) {
+        printf("..corridor_rows (rank0, cum): native=%llu host_compat=%llu host_transport=%llu host_refresh=%llu host_runner=%llu host_bytes=%llu\n",
+               (unsigned long long)g_corridor_native_publications, (unsigned long long)g_corridor_row_reads[0],
+               (unsigned long long)g_corridor_row_reads[1], (unsigned long long)g_corridor_row_reads[2],
+               (unsigned long long)g_corridor_row_reads[3], (unsigned long long)g_corridor_host_row_bytes);
+    }
+#endif
     g_corridor_mode      = GizmoHydroCorridorMode::UNSET;
     g_corridor_csr_valid = false;
     g_mg_step            = false;

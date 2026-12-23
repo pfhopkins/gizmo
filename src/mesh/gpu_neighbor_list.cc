@@ -2947,16 +2947,18 @@ static bool gx_sender_reserve_queries(int n_queries)
     return true;
 }
 
-const gx_query_t *gx_sender_build_active_queries(const int *active, int n_active, double safety, int *n_queries, bool all_gas)
+const gx_query_t *gx_sender_build_active_queries(const int *active, int n_active, double safety, int *n_queries,
+                                                bool all_gas, int reserve_for)
 {
     *n_queries = 0;
     const bool discrete_hbm = !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent()
         && gizmo_particle_storage_device_reads_in_place();
     const int min_q = discrete_hbm ? 1 : GX_SENDER_MIN_QUERIES;
+    const int reserve_count = std::max(n_active, reserve_for);
     if((!active && !all_gas) || n_active < min_q
        || !gizmo_particle_storage_device_reads_in_place()
-       || gizmo_gpu_default_space_is_host() || (size_t)n_active > GX_SENDER_QUERY_BYTES_LIMIT / sizeof(gx_query_t)
-       || !gx_sender_reserve_queries(n_active)) {return nullptr;}
+       || gizmo_gpu_default_space_is_host() || (size_t)reserve_count > GX_SENDER_QUERY_BYTES_LIMIT / sizeof(gx_query_t)
+       || !gx_sender_reserve_queries(reserve_count)) {return nullptr;}
 
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const auto *particles = P;
@@ -6611,7 +6613,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total, int *a
                            const char *caller_label, double j_kernel_radius_scale, mode_b_radius_policy_t radius_policy,
                            int64_t max_pairs, int *fit_sources, bool recycle_csr = false, bool canonical_query_rows = false,
                            const int *device_ids = nullptr, const double *device_radii = nullptr,
-                           bool raw_query_kernel_radius = false);
+                           bool raw_query_kernel_radius = false, bool host_only_empty_offsets = false);
 /* =========================================================================
  * Persistent device scratch/query pool for ngl_build_impl() (GPU NGL builds).
  *
@@ -7487,7 +7489,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                            mode_b_radius_policy_t radius_policy,
                            int64_t max_pairs,
                            int *fit_sources, bool recycle_csr, bool canonical_query_rows,
-                           const int *device_ids, const double *device_radii, bool raw_query_kernel_radius)
+                           const int *device_ids, const double *device_radii, bool raw_query_kernel_radius,
+                           bool host_only_empty_offsets)
 {
     if(fit_sources) {*fit_sources = num_active;}
 
@@ -7544,15 +7547,14 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         ngl_leave_csr_empty(gnl, num_active);
         return;
     }
-    /* Early-out: with no active particles there is nothing to search.
-     * Skip GIZMO_GPU_ENSURE_ALL_FRESH(), the SIDX build/refresh, and all kernel launches.
-     * Only offsets[0]=0 is allocated (neighbors stays NULL since total_pairs==0 and every
-     * consumer/free checks total_pairs>0 / neighbors!=NULL), avoiding per-step device stub
-     * alloc/free fences on zero-active ranks. */
+    /* The empty corridor has no device CSR consumers. Keep its writable host
+     * offset leased from SharedSpace while the list is live, including parking.
+     * Other empty lists retain the normal allocation and fence contract. */
     if(num_active == 0) {
-        gnl->d_active  = NULL;
-        gnl->offsets   = (int64_t *) ngl_alloc_shared(sizeof(int64_t), "ngl_pairs_offsets_stub");
-        gnl->neighbors = NULL;
+        const char *label = "ngl_pairs_offsets_stub";
+        gnl->offsets = static_cast<int64_t *>(host_only_empty_offsets
+            ? ngl_shared_pool_acquire(sizeof(int64_t), label)
+            : ngl_alloc_shared(sizeof(int64_t), label));
         if(!gnl->offsets) {
             ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL,
                                   "the empty-list placeholders", sizeof(int64_t));
@@ -7560,7 +7562,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             return;
         }
         gnl->offsets[0] = 0;
-        gnl->total_pairs = 0;
+        gnl->host_only_empty_offsets = host_only_empty_offsets;
         cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
         return;
     }
@@ -10962,6 +10964,11 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
 
 void gpu_ngb_list_free(gpu_neighbor_list_t *gnl)
 {
+    if(gnl->host_only_empty_offsets && gnl->num_active == 0 && gnl->total_pairs == 0
+       && gnl->offsets && !gnl->neighbors && !gnl->d_active && !gnl->d_radii) {
+        gpu_ngb_list_free_unfenced(*gnl);
+        return;
+    }
     if(gnl->neighbors || gnl->offsets || gnl->d_active) {Kokkos::fence("gpu_ngb_list_free");}
     if(gnl->row_capacity > 0 && gnl->pair_capacity > 0 && gpu_ngb_list_storage_bytes(*gnl) <= NGL_CSR_RETAIN_CAP) {
         const std::lock_guard<std::mutex> lock(g_ngl_idle_csr_mutex);
@@ -11442,7 +11449,8 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
                    NGB_SEARCH_SYMMETRIC, 1, &gpu_nl, gpu_step_sidx_ptr(),
                    search_radius_factor, nullptr, nullptr, "symlist",
                    search_radius_factor, MODE_B_RADIUS_DEFAULT, -1, nullptr, keep_device != nullptr,
-                   canonical_query_rows, device_active_indices, nullptr, true);
+                   canonical_query_rows, device_active_indices, nullptr, true,
+                   device_only && keep_device == &gizmo_sym_neighbor_list_device);
     if(raw_radii_out && (!canonical_query_rows || !gpu_nl.d_radii || search_radius_factor != 1.0)) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, num_active))

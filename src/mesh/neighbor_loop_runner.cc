@@ -3714,7 +3714,8 @@ nlr_external_csr_has_valid_device_backing(const nlr_external_csr *ec)
 template <typename Spec>
 static const char *
 nlr_external_csr_mismatch(const nlr_external_csr *ec, const int *rows, int n,
-                          const double *radii, unsigned int type_mask, int *code)
+                          const double *radii, unsigned int type_mask, int *code,
+                          uint64_t row_order = 0, const int *device_rows = nullptr)
 {
     constexpr bool wider_ok = nlr_spec_accepts_wider_neighbor_list_v<Spec>;
     const double scale = nlr_spec_symmetric_j_radius_scale<Spec>();
@@ -3726,11 +3727,13 @@ nlr_external_csr_mismatch(const nlr_external_csr *ec, const int *rows, int n,
     if(wider_ok ? !(ec->neighbor_radius_scale >= scale)
                 : !(ec->neighbor_radius_scale == scale)) {return "built with another neighbour-radius scale";}
     if(ec->num_active != n)                           {*code = 7301; return "num_active mismatch";}
-    if(!ec->active_indices)                           {*code = 7302; return "null active_indices";}
     if(!ec->query_radii && n > 0 && ec->device_active_indices) {
+        const bool exact_order = row_order
+            ? row_order == ec->row_order && device_rows == ec->device_active_indices
+            : ec->active_indices && rows == ec->active_indices;
         if(ec->layout.generation != particle_arena::layout_stamp().generation
            || !nlr_external_csr_has_valid_device_backing(ec)
-           || ec->device_active_indices != ec->device->d_active || rows != ec->active_indices
+           || ec->device_active_indices != ec->device->d_active || !exact_order
            || !nlr_spec_search_radius_is_kernel_radius_v<Spec> || radii != ec->device->d_radii
            || (wider_ok ? ec->neighbor_radius_scale < 1.0 : ec->neighbor_radius_scale != 1.0)) {
             *code = 7302; return "invalid device CSR query view";
@@ -3740,6 +3743,7 @@ nlr_external_csr_mismatch(const nlr_external_csr *ec, const int *rows, int n,
         }
         return nullptr;
     }
+    if(!ec->active_indices || (n > 0 && !rows))        {*code = 7302; return "null active_indices";}
     if(!ec->query_radii)                              {*code = 7302; return "null query_radii";}
     if(!ec->offsets)                                  {*code = 7303; return "null offsets";}
     if(ec->total_pairs < 0)                           {*code = 7304; return "negative total_pairs";}
@@ -4755,7 +4759,7 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
 }
 
 template <typename Spec>
-static void run_mode_a(const neighbor_loop_args& args, const double *radii)
+static void run_mode_a(neighbor_loop_args& args, const double *radii)
 {
     using ActiveData   = typename Spec::ActiveData;
     using AccumData    = typename Spec::AccumData;
@@ -4827,7 +4831,8 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         int         csr_code = 0;
         const char *csr_err  = nlr_external_csr_mismatch<Spec>(
             ec, args.active_list, N, radii,
-            nlr_effective_neighbor_type_mask(args, Spec::neighbor_type_mask), &csr_code);
+            nlr_effective_neighbor_type_mask(args, Spec::neighbor_type_mask), &csr_code,
+            args.active_row_order, args.device_active_list);
         if(csr_err != nullptr) {
             fprintf(stderr, "[neighbor_loop_runner rank=%d caller=%s] external-CSR contract violation: %s\n",
                     ThisTask, Spec::loop_name, csr_err);
@@ -4968,7 +4973,13 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             }
         }
     }
-    if(d_actives == NULL || d_accums == NULL) {
+    const bool need_host_rows = d_actives && d_accums && !use_device_writeback
+        && args.active_row_order && !args.active_list;
+    if(need_host_rows) {
+        args.active_list = gizmo_hydro_corridor_host_rows_for_csr(
+            external, args.active_row_order, Spec::loop_name);
+    }
+    if(d_actives == NULL || d_accums == NULL || (need_host_rows && !args.active_list)) {
         if(d_accums) {
             if(use_device_writeback) {
                 gizmo_gpu_free_device_unfenced(d_accums);
@@ -4985,11 +4996,13 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         release_radii();
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
-        gizmo_request_controlled_stop(7710,
-            "run_mode_a: Mode-A per-active staging out of memory (modea_active_data is device-resident, "
-            "modea_accum_data is host-visible) -- reduce the active set; note that adding ranks per node "
-            "does NOT relieve device memory, since the ranks on a node share it",
-            __FILE__, __LINE__, __FUNCTION__);
+        if(!need_host_rows) {
+            gizmo_request_controlled_stop(7710,
+                "run_mode_a: Mode-A per-active staging out of memory (modea_active_data is device-resident, "
+                "modea_accum_data is host-visible) -- reduce the active set; note that adding ranks per node "
+                "does NOT relieve device memory, since the ranks on a node share it",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
         return;
     }
 
@@ -5112,7 +5125,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                 const bool corridor_gas_csr = in_corridor && gnl_borrowed &&
                     (Spec::neighbor_type_mask == (1u << 0)) &&
                     (args.external_csr != nullptr) &&
-                    (args.external_csr == gizmo_hydro_corridor_external_csr());
+                    (args.external_csr == gizmo_hydro_corridor_external_csr(false));
                 int hole_hit = 0;
                 try {
                     if(!copy_contiguous && !corridor_gas_csr) {
@@ -7422,13 +7435,21 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
            && plan.path == NeighborLoopPlan::Path::ModeA_GpuNgl
            && args.external_csr->unscaled_radii != nullptr
            && args.external_csr->num_active == args.num_active
-           && args.external_csr->active_indices == args.active_list)
+           && (args.active_row_order
+               ? args.active_row_order == args.external_csr->row_order
+                 && args.device_active_list == args.external_csr->device_active_indices
+               : args.external_csr->active_indices == args.active_list))
         {
             radii_ptr = args.external_csr->unscaled_radii;
             reuse_csr_radii = true;
         }
     }
     if(!reuse_csr_radii) {
+        if(args.active_row_order && args.num_active > 0 && !args.active_list) {
+            args.active_list = gizmo_hydro_corridor_host_rows_for_csr(
+                args.external_csr, args.active_row_order, Spec::loop_name);
+            if(!args.active_list) {args.num_active = 0;}
+        }
         radii.resize((size_t) args.num_active);
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) args.num_active))
