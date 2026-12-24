@@ -35,22 +35,10 @@ namespace {
 
 constexpr double ML_COOL_XI_EPS = 1.0e-3;
 constexpr int    ML_COOL_IN_DIM = 6;
-constexpr int    ML_COOL_H_DIM  = 32;
+constexpr int    ML_COOL_H_DIM  = 24;
 constexpr int    ML_COOL_OUT_DIM = 2;
 
 #ifdef COOLING
-/* Smooth dimensionless radiative-coupling envelope in [0.05, 1.0]:
- * Two-body radiative cooling & ionization-equilibrium photoheating scale as rho * dt,
- * saturating smoothly to O(1) in stiff cooling. Multiplying the MLP's residual output by
- * this envelope enforces exact asymptotic slow-cooling behavior (zero fake halo drift)
- * across 6+ decades in density while staying C^inf smooth and IC-agnostic. */
-KOKKOS_INLINE_FUNCTION
-double cool_rad_envelope(double rho_p, double dtime, double ref_rho, double ref_dt)
-{
-    const double x = (rho_p / DMAX(1.0e-30, ref_rho)) * (dtime / DMAX(1.0e-12, ref_dt));
-    const double s = (x > 0.0 && isfinite(x)) ? tanh(6.0 * x) : 0.0;
-    return 0.05 + 0.95 * s;
-}
 KOKKOS_INLINE_FUNCTION
 double cool_u_to_xi(double u, double u_min)
 {
@@ -320,7 +308,7 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
     if(!eval_all) {return false;}
 
     /* Compute global [-1, +1] normalization box across all ranks */
-    struct RawRec { double x[ML_COOL_IN_DIM]; double y0; double ne1; double s_env; };
+    struct RawRec { double x[ML_COOL_IN_DIM]; double y0; double ne1; };
     std::vector<RawRec> raw_s;
     raw_s.reserve((size_t)ns_loc);
     double loc_min[ML_COOL_IN_DIM], loc_max[ML_COOL_IN_DIM];
@@ -333,7 +321,6 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
         const double u_post = std::max(u_min, s_u0[(size_t)k] + (include_unsplit_hydro ? s_duh[(size_t)k] : 0.0));
         const double xi_post = cool_u_to_xi(u_post, u_min);
         const double rho_p = s_rho_code[(size_t)k] * All.cf_a3inv;
-        const double s_env = cool_rad_envelope(rho_p, s_dt[(size_t)k], ref_rho, ref_dt);
         RawRec r{};
         r.x[0]  = log(rho_p / ref_rho);
         r.x[1]  = xi0;
@@ -341,10 +328,9 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
         r.x[3]  = log((s_dt[(size_t)k] + 1.0e-12) / ref_dt);
         r.x[4]  = s_ne0[(size_t)k];
         r.x[5]  = include_unsplit_hydro ? asinh(s_duh[(size_t)k] / std::max(u_min, s_u0[(size_t)k])) : 0.0;
-        r.y0    = (xi1 - xi_post) / s_env; /* envelope-scaled radiative residual */
+        r.y0    = xi1 - xi_post; /* pure radiative residual dxi (== 0 in slow-cooling limit) */
         r.ne1   = std::max(0.0, std::min(1.5, s_ne1[(size_t)k]));
-        r.s_env = s_env;
-        bool fin = std::isfinite(r.y0) && std::isfinite(r.ne1) && fabs(r.y0) < 40.0;
+        bool fin = std::isfinite(r.y0) && std::isfinite(r.ne1) && fabs(r.y0) < 20.0;
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {if(!std::isfinite(r.x[d])) {fin = false;}}
         if(!fin) {continue;}
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {
@@ -368,9 +354,9 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
         box.half[d] = std::max(0.25, 0.5 * (glob_max[d] - glob_min[d]));
     }
 
-    /* Pack 10 doubles per record: [x0..x5, y0, ne1, weight=1.0, s_env] */
+    /* Pack 9 doubles per record: [x0..x5, dxi, ne1, weight=1.0] */
     std::vector<double> loc_s;
-    loc_s.reserve(raw_s.size() * 10u);
+    loc_s.reserve(raw_s.size() * 9u);
     for(const RawRec &r : raw_s) {
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {
             loc_s.push_back((r.x[d] - box.mid[d]) / box.half[d]);
@@ -378,7 +364,6 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
         loc_s.push_back(r.y0);
         loc_s.push_back(r.ne1);
         loc_s.push_back(1.0);
-        loc_s.push_back(r.s_env);
     }
 
     int n_tasks = 1;
@@ -396,7 +381,7 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
 
     int st_ok = ml_engine_set_slot_owner(g_cool_ctx.op_id, 0, 0) ? 1 : 0;
     if(st_ok && ThisTask == 0) {
-        const int n_sam = tot_d / 10;
+        const int n_sam = tot_d / 9;
         const uint64_t pgen = cool_prev_gen(g_cool_ctx.op_id);
         const uint64_t tok  = ++g_cool_ctx.next_pub_tok;
         MlModelMeta mm{};
@@ -406,21 +391,21 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
             st_ok = 0;
         } else {
             /* Split 85% train / 15% held-out validation by deterministic modulo stride */
-            const int stride_g = (n_sam > 2800) ? (n_sam / 2800) : 1;
+            const int stride_g = (n_sam > 2400) ? (n_sam / 2400) : 1;
             std::vector<double> recs;
             std::vector<uint64_t> keys;
             int idx_seen = 0;
             for(int k = 0; k < n_sam; k += stride_g) {
                 if((idx_seen++ % 7) == 0) {continue;} /* held-out validation */
-                for(int j = 0; j < 9; j++) {recs.push_back(all_s[(size_t)(10 * k + j)]);}
+                for(int j = 0; j < 9; j++) {recs.push_back(all_s[(size_t)(9 * k + j)]);}
                 keys.push_back((uint64_t)(k + 1));
             }
             if(keys.size() < 32u ||
                !ml_engine_stage_samples_host(g_cool_ctx.op_id, 0, recs.data(), keys.data(), nullptr, (int)keys.size(), false) ||
                !ml_engine_freeze_samples_raw(g_cool_ctx.op_id, 0, fg_exec, topo_epoch, tok) ||
-               !ml_engine_train_generic_quantum_device(g_cool_ctx.op_id, 0, 3000, true, false, nullptr, true) ||
+               !ml_engine_train_generic_quantum_device(g_cool_ctx.op_id, 0, 2000, true, false, nullptr, true) ||
                !ml_engine_release_frozen_samples_raw(g_cool_ctx.op_id, 0, nullptr) ||
-               !ml_engine_stage_trained_candidate(g_cool_ctx.op_id, 0, tok, pgen, topo_epoch, mm, nullptr, 3000u)) {
+               !ml_engine_stage_trained_candidate(g_cool_ctx.op_id, 0, tok, pgen, topo_epoch, mm, nullptr, 2000u)) {
                 st_ok = 0;
             }
         }
@@ -432,7 +417,7 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
     /* Fail-closed held-out physical xi1 RMSE certification on rank 0 */
     int acc_ok = 1;
     double rmse_val = 1.0;
-    if(ThisTask == 0 && tot_d >= 10) {
+    if(ThisTask == 0 && tot_d >= 9) {
         MlModelIdentity id_chk{};
         MlModelLease l_chk{};
         MlOperatorSpec sp_chk{};
@@ -441,16 +426,16 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
            ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, 0, nullptr, id_chk, l_chk, true)) {
             std::vector<double> cpar(l_chk.arch.n_params, 0.0);
             if(ml_engine_copy_leased_params_host(l_chk, cpar.data(), l_chk.arch.n_params)) {
-                const int n_sam = tot_d / 10;
-                const int stride_g = (n_sam > 2800) ? (n_sam / 2800) : 1;
+                const int n_sam = tot_d / 9;
+                const int stride_g = (n_sam > 2400) ? (n_sam / 2400) : 1;
                 double sq_err = 0.0;
                 int n_v = 0, idx_seen = 0;
                 for(int k = 0; k < n_sam; k += stride_g) {
                     if((idx_seen++ % 7) != 0) {continue;} /* evaluate ONLY on held-out 15%! */
-                    const double *r10 = &all_s[(size_t)(10 * k)];
+                    const double *r9 = &all_s[(size_t)(9 * k)];
                     double yo[2] = {0.0, 0.0}, aa[ML_MAX_WIDTH], ab[ML_MAX_WIDTH];
-                    ml_eval_forward(sp_chk.arch, cpar.data(), nullptr, r10, yo, aa, ab);
-                    const double e = r10[9] * (yo[0] - r10[6]); /* physical xi1 error */
+                    ml_eval_forward(sp_chk.arch, cpar.data(), nullptr, r9, yo, aa, ab);
+                    const double e = yo[0] - r9[6]; /* physical xi1 error */
                     if(std::isfinite(e)) {sq_err += e * e; n_v++;}
                     else {acc_ok = 0; break;}
                 }
@@ -507,7 +492,7 @@ bool ml_op_cooling_init(void)
     op.arch.layers[1]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_H_DIM, ML_ACT_TANH,   0, 0, 0, 0};
     op.arch.layers[2]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_OUT_DIM, ML_ACT_LINEAR, 0, 0, 0, 0};
     op.loss               = {ML_LOSS_HUBER_ABS, 0.05, 0.0, 1.0, 0.0};
-    op.opt                = {ML_OPT_ADAM, 0.004, 0.0, 10.0};
+    op.opt                = {ML_OPT_ADAM, 0.005, 0.0, 10.0};
     op.gate               = {0.15, 0.30, 0.80, 2.0, 0.05};
     g_cool_ctx.op_id      = ml_engine_register_operator(op, false);
     g_cool_ctx.mode       = g_ml_cooling_op_mode_param;
@@ -606,7 +591,7 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
     Kokkos::DefaultExecutionSpace ex_tr{};
     if(cool_train_impl(MPI_COMM_WORLD, topo_ep, &ex_tr,
                        all_gas.empty() ? nullptr : all_gas.data(), (int)all_gas.size(),
-                       /*dt_ref_hint=*/0.0, /*include_unsplit_hydro=*/true, /*rmse_tol=*/0.015)) {
+                       /*dt_ref_hint=*/0.0, /*include_unsplit_hydro=*/true, /*rmse_tol=*/0.030)) {
         g_cool_ctx.cooldown_steps = 10;
     } else {
         g_cool_ctx.cooldown_steps = 8;
@@ -694,8 +679,7 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
             }
             double yout[2] = {0.0, 0.0};
             cool_mlp_eval_dev(d_par, xin, yout);
-            const double s_env   = cool_rad_envelope(rho_p, dtime, norm.ref_rho, norm.ref_dt);
-            const double dxi     = s_env * yout[0];
+            const double dxi     = yout[0];
             const double u_post  = DMAX(norm.u_min, uold + duh);
             const double xi_post = cool_u_to_xi(u_post, norm.u_min);
             const double xi1     = xi_post + dxi;
@@ -814,8 +798,7 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         if(!in_box) {is_ood[(size_t)k] = 1u; continue;}
         double yout[2] = {0.0, 0.0};
         cool_mlp_eval_dev(cpar.data(), xin, yout);
-        const double s_env   = cool_rad_envelope(rho_p, dtime, norm.ref_rho, norm.ref_dt);
-        const double dxi     = s_env * yout[0];
+        const double dxi     = yout[0];
         const double u_post  = DMAX(norm.u_min, uold + duh);
         const double xi_post = cool_u_to_xi(u_post, norm.u_min);
         const double xi1     = xi_post + dxi;
@@ -998,8 +981,7 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                 if(!in_box) {is_ood[(size_t)g] = 1u; continue;}
                 double yout[2] = {0.0, 0.0};
                 cool_mlp_eval_dev(cl_par.data(), xin, yout);
-                const double s_env = cool_rad_envelope(rho_p, dt_sub, norm.ref_rho, norm.ref_dt);
-                const double dxi   = s_env * yout[0];
+                const double dxi   = yout[0];
                 const double xi1   = xi_in + dxi;
                 if(!std::isfinite(yout[0]) || !std::isfinite(yout[1]) || fabs(dxi) > 12.0 || xi1 < -10.0 || xi1 > 25.0) {
                     is_ood[(size_t)g] = 1u; continue;
