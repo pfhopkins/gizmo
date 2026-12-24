@@ -1121,9 +1121,25 @@ static bool rt_schur_picard_pcg_band(int kf,
 
     std::vector<double> V((size_t)n_tot, 1.0);
     std::vector<double> u_n((size_t)n_tot, 0.0);
+    double e_band_tot = 0.0;
     for(int i = 0; i < n_tot; i++) {
         V[(size_t)i] = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density)) / All.cf_a3inv;
-        u_n[(size_t)i] = std::max(0.0, (double)C_sub[i].Rad_E_gamma[kf]) / V[(size_t)i];
+        const double ei = std::max(0.0, (double)C_sub[i].Rad_E_gamma[kf]);
+        u_n[(size_t)i] = ei / V[(size_t)i];
+        e_band_tot += ei;
+        if(i < n_core) {e_band_tot += dt_macro * std::max(0.0, src_e_rate[(size_t)i]);}
+    }
+    if(!(e_band_tot > 1.0e-25)) {
+        /* Empty band (zero photons and zero sources): exact zero flux, zero residual, skip PCG! */
+        for(int i = 0; i < n_core; i++) {
+            C_sub[i].Dt_Rad_E_gamma[kf] = 0;
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+            C_sub[i].Dt_Rad_Flux[kf] = {};
+#endif
+        }
+        picard_used = 0;
+        rel_res_out = 0.0;
+        return true;
     }
 
     /* Precompute symmetric MFM edge geometry: area_eff, r_ij, n_hat_ij on every CSR edge */
@@ -2024,7 +2040,13 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 
             /* Classify optically thin active-front bands vs stiff/diffusive bands (P1-3) */
             bool all_bands_ok = true;
-            const int K_macro = 2;
+            double max_c_dt_h = 0.0;
+            for(int i = 0; i < n_core_glob; i++) {
+                const double hi = std::max(1.0e-30, (double)P_sub[i].Get_Particle_Size() * All.cf_atime);
+                const double ratio = C_LIGHT_CODE_REDUCED * dt_seg / hi;
+                if(ratio > max_c_dt_h) {max_c_dt_h = ratio;}
+            }
+            const int K_macro = (max_c_dt_h > 20.0) ? 4 : 2;
             const double dt_m = dt_seg / (double)K_macro;
             std::vector<uint8_t> all_act((size_t)n_core_glob, 1u);
             std::vector<double>  all_dt((size_t)n_core_glob, dt_m);
@@ -2168,7 +2190,9 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                             const size_t row = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
                             const double u1 = std::max(1.0e-30, (double)C_sub[i].Rad_E_gamma[kf]) / V_i;
-                            const double dlog_u = std::max(-10.0, std::min(10.0, log((u1 + 1.0e-30) / (seg_u0[row] + 1.0e-30))));
+                            const double u0 = seg_u0[row];
+                            if(std::max(u0, u1) <= 1.0e-18) {continue;} /* skip empty floor-noise bands */
+                            const double dlog_u = std::max(-10.0, std::min(10.0, log((u1 + 1.0e-30) / (u0 + 1.0e-30))));
                             for(int f = 0; f < ML_RT_NN_IN; f++) {
                                 teach_X.push_back(seg_X_pre[row * (size_t)ML_RT_NN_IN + (size_t)f]);
                             }
