@@ -2605,6 +2605,10 @@ static COOLING_NOINLINE_FUNCTION double CoolingRate_cached(double logT, double r
 static COOLING_NOINLINE_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
 #endif
 
+#if defined(ML_SUPERSTEP) && !defined(__CUDA_ARCH__)
+static thread_local int g_ml_cooling_nonfatal_probe = 0;
+#endif
+
 /* returns new internal energy per unit mass.
  * Arguments are passed in code units, density is proper density.
  */
@@ -2943,7 +2947,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     else {
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
             if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
-                if(target < 0) {return -1.0;}
+#if defined(ML_SUPERSTEP) && !defined(__CUDA_ARCH__)
+                if(g_ml_cooling_nonfatal_probe) {return -1.0;}
+#endif
                 PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
                 endrun(10);
                 return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
@@ -2968,7 +2974,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 
             /* crash condition */
             if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
-                if(target < 0) {return -1.0;}
+#if defined(ML_SUPERSTEP) && !defined(__CUDA_ARCH__)
+                if(g_ml_cooling_nonfatal_probe) {return -1.0;}
+#endif
                 if(!gizmo_gpu_device_has_error()) {
                     printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
                 }
@@ -8830,7 +8838,9 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
             CoolingShockDebit sd{};
             double unew = u0;
             if(dt_k > 0.0) {
-                unew = DoCooling(u0, rho_phys, dt_k, ne_g, &ne_eval, -1, &p_tmp, &c_tmp, sd, nullptr);
+                g_ml_cooling_nonfatal_probe = 1;
+                unew = DoCooling(u0, rho_phys, dt_k, ne_g, &ne_eval, 0, &p_tmp, &c_tmp, sd, nullptr);
+                g_ml_cooling_nonfatal_probe = 0;
             }
             if(!isfinite(unew) || !(unew > 0.0)) {
                 ok_all = 0;
