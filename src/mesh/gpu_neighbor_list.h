@@ -280,7 +280,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 // Rows and radii are ordered device inputs. The returned CSR owns its row IDs.
 void gpu_ngb_list_build_device_rows(particle_data *p, int num_total, const int *ids, const double *radii,
                                     int count, int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl,
-                                    gpu_spatial_index_t *index, const char *caller, mode_b_radius_policy_t policy);
+                                    gpu_spatial_index_t *index, const char *caller, mode_b_radius_policy_t policy,
+                                    double j_kernel_radius_scale = 1.0);
 
 /* Release or recycle the list's storage and clear the handle.  Safe on a list that was never
    built, or built empty.  The spatial index is not the list's to free. */
@@ -517,6 +518,12 @@ bool gx_device_sender_merge_hybrid_window(const struct gx_export_envelope_t *gpu
 const struct gx_query_t *gx_sender_build_active_queries(const int *device_active, int n_active,
                                                          double safety, int *n_queries, bool all_gas = false,
                                                          int reserve_for = 0);
+/* Exact ordered sources for a caller-explicit import; no gas or mass filter.
+ * The sender workspace is borrowed through a synchronous import and its retries.
+ * reserve_for must cover any larger query workspace required by that import. */
+const struct gx_query_t *gx_sender_build_ordered_queries(const int *device_ids, const double *raw_radii,
+                                                           int count, double safety, uint64_t layout_generation,
+                                                           int reserve_for = 0);
 int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,
                           unsigned int supply_mask, int search_mode,
                           mode_b_radius_policy_t radius_policy,

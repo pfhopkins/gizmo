@@ -4802,8 +4802,48 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
     }
 }
 
+/* Own one compact publication for the whole synchronous noniterative call.
+ * The caller retains the original host order and sidecars for writeback. */
+struct NlrOrderedSourceRows {
+    double *radii = nullptr;
+    int *ids = nullptr;
+    int count = 0;
+    particle_arena::LayoutStamp layout{};
+
+    NlrOrderedSourceRows() = default;
+    NlrOrderedSourceRows(const NlrOrderedSourceRows &) = delete;
+    NlrOrderedSourceRows &operator=(const NlrOrderedSourceRows &) = delete;
+    ~NlrOrderedSourceRows() {if(radii) {gizmo_gpu_free_device_unfenced(radii);}}
+
+    void publish(const neighbor_loop_args &args, const double *host_radii)
+    {
+        if(!args.active_list || !host_radii || args.num_active <= 0
+           || gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_device_reads_in_place()
+           || gizmo_controlled_stop_local_reason()) {return;}
+        const size_t n = (size_t)args.num_active;
+        const size_t bytes = n * (sizeof(double) + sizeof(int));
+        if(bytes > NLR_MODE_A_STAGING_BYTES_CAP || !gizmo_device_has_room(bytes, 0.5)) {return;}
+        layout = particle_arena::layout_stamp();
+        radii = static_cast<double *>(gizmo_gpu_alloc_device(bytes, "nlr_ordered_source_rows"));
+        if(!radii) {return;}
+        ids = reinterpret_cast<int *>(radii + n);
+        const gizmo_gpu_copy_region buffers[] = {
+            {radii, host_radii, n * sizeof(double)},
+            {ids, args.active_list, n * sizeof(int)},
+        };
+        if(gizmo_gpu_copy_to_device_staged_batch(buffers, 2)) {count = args.num_active;}
+    }
+
+    bool usable(const neighbor_loop_args &args) const
+    {
+        return count > 0 && count == args.num_active
+            && layout.generation == particle_arena::layout_stamp().generation
+            && gizmo_particle_storage_device_reads_in_place();
+    }
+};
+
 template <typename Spec>
-static void run_mode_a(neighbor_loop_args& args, const double *radii)
+static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrOrderedSourceRows &source_rows)
 {
     using ActiveData   = typename Spec::ActiveData;
     using AccumData    = typename Spec::AccumData;
@@ -4832,16 +4872,18 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii)
     const auto *external = args.external_csr;
     const bool borrow_radii = external && nlr_external_csr_has_valid_device_backing(external)
                             && external->device->d_radii && radii == external->device->d_radii;
+    const bool use_published_rows = !external && source_rows.usable(args);
     bool radii_uvm_pooled = false;
     double *radii_uvm = borrow_radii ? external->device->d_radii
-                                    : nlr_modea_acquire_radii_uvm(radii_uvm_bytes, &radii_uvm_pooled);
+                         : use_published_rows ? source_rows.radii
+                         : nlr_modea_acquire_radii_uvm(radii_uvm_bytes, &radii_uvm_pooled);
     if(!radii_uvm) {
         nlr_stop_no_staging_memory(Spec::loop_name, "the per-active search radii", radii_uvm_bytes);
         return;
     }
-    if(!borrow_radii) {memcpy(radii_uvm, radii, radii_uvm_bytes);}
+    if(!borrow_radii && !use_published_rows) {memcpy(radii_uvm, radii, radii_uvm_bytes);}
     const auto release_radii = [&]() {
-        if(!borrow_radii) {nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);}
+        if(!borrow_radii && !use_published_rows) {nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);}
     };
 
     /* (2) Host, pre-arena: capture per-call scalar globals into a POD. */
@@ -4895,6 +4937,12 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii)
             gpu_particles_arena_release();
             return;
         }
+    } else if(use_published_rows) {
+        gpu_ngb_list_build_device_rows(P_gpu, args.num_total, source_rows.ids, source_rows.radii, N,
+                                       Spec::search_mode,
+                                       (int)nlr_effective_neighbor_type_mask(args, Spec::neighbor_type_mask),
+                                       &gnl, sidx, Spec::loop_name, Spec::radius_policy,
+                                       nlr_spec_symmetric_j_radius_scale<Spec>());
     } else {
         gpu_ngb_list_build(P_gpu, args.num_total,
                            args.active_list, N,
@@ -7574,6 +7622,19 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
         }
     }
 
+    // While import consumes the host record, publish only after the import has
+    // finished changing storage. The raw radii still come from the same frozen
+    // caller rows used by the import and will also drive the pair source pack.
+    NlrOrderedSourceRows source_rows;
+#ifdef SINK_PARTICLES
+    if constexpr (std::is_same_v<Spec, SinkEnv1Spec> || std::is_same_v<Spec, SinkFeedSpec>
+                  || std::is_same_v<Spec, SinkSwkSpec>) {
+        if(!args.external_csr && plan.path == NeighborLoopPlan::Path::ModeA_GpuNgl) {
+            source_rows.publish(args, radii_ptr);
+        }
+    }
+#endif
+
     /* ---- Spec lifecycle hooks (begin) ---- */
     /* Mode A imported-ghost ordering invariant (two channels: detector +
      * writeback). The Spec's writeback_begin/_end body is the per-flag
@@ -7602,7 +7663,7 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     const double split_t0 = measure_split ? MPI_Wtime() : 0.0;
     switch(plan.path) {
         case NeighborLoopPlan::Path::ModeA_GpuNgl:
-            run_mode_a<Spec>(args, radii_ptr);
+            run_mode_a<Spec>(args, radii_ptr, source_rows);
             break;
         case NeighborLoopPlan::Path::ModeB_Local:
             run_mode_b_local<Spec>(args, radii_ptr);

@@ -2995,6 +2995,52 @@ const gx_query_t *gx_sender_build_active_queries(const int *active, int n_active
     return queries;
 }
 
+const gx_query_t *gx_sender_build_ordered_queries(const int *device_ids, const double *raw_radii,
+                                                  int count, double safety, uint64_t layout_generation,
+                                                  int reserve_for)
+{
+    using namespace particle_arena;
+    const int capacity = std::max(count, reserve_for);
+    if(!device_ids || !raw_radii || count <= 0 || !std::isfinite(safety)
+       || gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_device_reads_in_place()
+       || layout_generation != layout_stamp().generation || gizmo_controlled_stop_local_reason()
+       || (size_t)capacity > GX_SENDER_QUERY_BYTES_LIMIT / sizeof(gx_query_t)
+       || !gx_sender_reserve_queries(capacity)) {return nullptr;}
+
+    auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN), 0, "gx_sender_ordered_queries");
+    const auto *particles = phase.p;
+    const int num_local = ghost_get_num_local();
+    const integertime now = All.Ti_Current;
+    auto *queries = g_gx_sender_ws.queries_d;
+    const Kokkos::DefaultExecutionSpace exec;
+    int invalid = 0;
+    try {
+        Kokkos::parallel_reduce("gx_sender_ordered_queries", Kokkos::RangePolicy<>(exec, 0, count),
+            KOKKOS_LAMBDA(int row, int &bad) {
+                const int id = device_ids[row];
+                if(id < 0 || id >= num_local || particles[id].Ti_current != now) {++bad; return;}
+                gx_query_t q{};
+                for(int axis = 0; axis < 3; ++axis) {q.pos[axis] = (double)particles[id].Pos[axis];}
+                q.h = raw_radii[row] * safety;
+                q.type = -1;  // Same schema as the caller-explicit host queries.
+                if(gx_sender_nonfinite(q.h) || gx_sender_nonfinite(q.pos[0])
+                   || gx_sender_nonfinite(q.pos[1]) || gx_sender_nonfinite(q.pos[2])) {++bad; return;}
+                queries[row] = q;
+            }, invalid);
+    } catch(...) {
+        try {exec.fence("gx_sender_ordered_queries_recover");}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "ordered ghost query recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        invalid = 1;
+    }
+    const int device_error = gizmo_gpu_check_last_error("gx_sender_ordered_queries", count);
+    device_end(phase);
+    if(invalid || device_error || gizmo_controlled_stop_local_reason()) {return nullptr;}
+    return queries;
+}
+
 static bool gx_sender_prepare_routing(const GxDeviceTreeView &tree, int count)
 {
     auto &ws = g_gx_sender_ws;
@@ -7470,10 +7516,12 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 
 void gpu_ngb_list_build_device_rows(particle_data *p, int num_total, const int *ids, const double *radii,
                                     int count, int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl,
-                                    gpu_spatial_index_t *index, const char *caller, mode_b_radius_policy_t policy)
+                                    gpu_spatial_index_t *index, const char *caller, mode_b_radius_policy_t policy,
+                                    double j_kernel_radius_scale)
 {
     ngl_build_impl(p, num_total, nullptr, count, search_mode, type_bitmask, gnl, index,
-                   1.0, nullptr, nullptr, caller, 1.0, policy, -1, nullptr, false, true, ids, radii);
+                   1.0, nullptr, nullptr, caller, j_kernel_radius_scale, policy,
+                   -1, nullptr, false, true, ids, radii);
 }
 
 static void ngl_build_impl(struct particle_data *P_shared, int num_total,
