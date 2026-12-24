@@ -2605,8 +2605,8 @@ static COOLING_NOINLINE_FUNCTION double CoolingRate_cached(double logT, double r
 static COOLING_NOINLINE_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
 #endif
 
-#if defined(ML_SUPERSTEP) && !defined(__CUDA_ARCH__)
-static thread_local int g_ml_cooling_nonfatal_probe = 0;
+#ifdef ML_SUPERSTEP
+static int g_ml_cooling_nonfatal_probe = 0;
 #endif
 
 /* returns new internal energy per unit mass.
@@ -8805,6 +8805,7 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
     if(n_cells <= 0) {return true;}
     if(!p_idx || !u_in || !rho_in) {return false;}
     int ok_all = 1;
+    g_ml_cooling_nonfatal_probe = 1;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16) reduction(&:ok_all) if(n_cells >= 32)
 #endif
@@ -8838,9 +8839,7 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
             CoolingShockDebit sd{};
             double unew = u0;
             if(dt_k > 0.0) {
-                g_ml_cooling_nonfatal_probe = 1;
                 unew = DoCooling(u0, rho_phys, dt_k, ne_g, &ne_eval, 0, &p_tmp, &c_tmp, sd, nullptr);
-                g_ml_cooling_nonfatal_probe = 0;
             }
             if(!isfinite(unew) || !(unew > 0.0)) {
                 ok_all = 0;
@@ -8874,6 +8873,7 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
             }
         }
     }
+    g_ml_cooling_nonfatal_probe = 0;
     return ok_all != 0;
 #endif
 }
