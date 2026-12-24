@@ -218,6 +218,7 @@ void find_timesteps(void)
      * over ActiveParticleList, then apply the existing incremental timebin relinking so
      * within-bin encounter order stays identical across thread counts. */
 #ifdef ML_SUPERSTEP
+    ml_superstep_intercept_core_wakeups();
     const bool ml_ss_two_pass = ml_superstep_should_vote_this_step();
     if(ml_ss_two_pass) {ml_superstep_pre_timestep_layout();}
 #endif
@@ -941,6 +942,13 @@ void process_wake_ups(void)
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 	    if(P[idx_p].Type == 5 && ml_fewbody_is_inflight_member(idx_p)) {
+		P[idx_p].wakeup = 0;
+		if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
+		return;
+	    }
+#endif
+#ifdef ML_SUPERSTEP
+	    if(ml_superstep_is_inflight_member(idx_p)) {
 		P[idx_p].wakeup = 0;
 		if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
 		return;
