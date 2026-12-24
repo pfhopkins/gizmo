@@ -58,7 +58,7 @@
 
 namespace {
 
-/* Hard memory & iteration caps (fail-closed veto, never silent truncation — P2-2, P2-4) */
+/* Hard memory & iteration caps (fail-closed veto, never silent truncation) */
 constexpr int    ML_RT_MAX_CORE_GAS   = 32768;
 constexpr int    ML_RT_MAX_GHOST_GAS  = 8192;
 constexpr int    ML_RT_MAX_SOURCES    = 4096;
@@ -185,7 +185,7 @@ struct MlRtNormBox {
 struct MlOpRtCtx {
     int       op_id           = -1;
     int       published       = 0;
-    int       validated_xwin  = 0; /* P2-D: cross-window validated on Window 1 before deploying on w >= 2 */
+    int       validated_xwin  = 0; /* cross-window validated on Window 1 before deploying on w >= 2 */
     int       windows_seen    = 0;
     int       finalized       = 0;
     uint64_t  next_pub_tok    = 850000ULL;
@@ -385,7 +385,7 @@ static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, in
     }
 }
 
-/* Recompute native compact-graph Density and NV_T on moved geometry segments (P1-D: zero rho interp!) */
+/* Recompute native compact-graph Density and NV_T on moved geometry segments (exact density, zero interpolation) */
 ML_RT_NOINLINE
 static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
                                              struct gas_cell_data *C_sub,
@@ -436,8 +436,8 @@ static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
     });
 }
 
-/* Recompute native NV_T least-squares RT gradients + slope limiters on compact CSR graph
- * matching gradient_functions.h:319,348,1441-1466 (P2-A). */
+/* Recompute NV_T least-squares RT gradients, OTVET/FLD flux limiters, and slope limiters
+ * on compact CSR graph matching gradient_transport_finalize_rt_impl() in gradient_functions.h. */
 ML_RT_NOINLINE
 static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
                                          struct gas_cell_data *C_sub,
@@ -450,13 +450,16 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
         if(!(P_sub[i].Mass > 0.0) || !(C_sub[i].Density > 0.0)) {return;}
         const double V_i_inv = (double)C_sub[i].Density / (double)P_sub[i].Mass;
         const double hi = std::max(1.0e-30, (double)P_sub[i].KernelRadius);
+        const double psize = std::max(1.0e-30, (double)P_sub[i].Get_Particle_Size());
         double hinv = 0.0, hinv3 = 0.0, hinv4 = 0.0;
         kernel_hinv(hi, &hinv, &hinv3, &hinv4);
 
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
             const double ei = (double)C_sub[i].Rad_E_gamma_Pred[kf] * V_i_inv;
-            SymmetricTensor2<double> dET_sum = {};
             Vec3<double> dE_sum = {};
+#ifdef RT_OTVET
+            Vec3<double> divET_sum = {};
+#endif
             double e_min = ei, e_max = ei;
             double dr_max = 0.0;
 #ifdef RT_M1_SECONDORDER
@@ -487,26 +490,17 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
                 const double dE = ej - ei;
                 const Vec3<double> dp_vec = rt_make_vec3(dx, dy, dz);
                 dE_sum += (wk * dE) * dp_vec;
-                /* Exact gradient_functions.h:319: dnET = (E_j/V_j)*ET_j - (E_i/V_i)*ET_i */
-                SymmetricTensor2<double> dnET;
-                for(int q = 0; q < 6; q++) {
-                    dnET.data[q] = ej * (double)C_sub[j].ET[kf].data[q] - ei * (double)C_sub[i].ET[kf].data[q];
-                }
-                for(int k2 = 0; k2 < 3; k2++) {
-                    const double wk_x = wk * dp_vec[k2];
-                    for(int q = 0; q < 6; q++) {
-                        /* accumulate weighted tensor gradient via NV_T below */
-                        (void)wk_x; (void)q;
-                    }
-                }
-                /* Project NV_T * (wk * dp) directly for tensor divergence (exact linear algebra identity) */
+#ifdef RT_OTVET
+                /* Tensor divergence div((E/V)*ET) = sum_b d_b ((E/V)*ET_{ab}) via w_grad = NV_T * (wk * dp) */
                 const Vec3<double> w_grad = C_sub[i].NV_T.matvec(wk * dp_vec);
-                dET_sum.data[0] += w_grad[0] * dnET.data[0]; /* xx */
-                dET_sum.data[1] += w_grad[1] * dnET.data[1]; /* yy */
-                dET_sum.data[2] += w_grad[2] * dnET.data[2]; /* zz */
-                dET_sum.data[3] += w_grad[1] * dnET.data[3] + w_grad[0] * dnET.data[3]; /* xy */
-                dET_sum.data[4] += w_grad[2] * dnET.data[4] + w_grad[1] * dnET.data[4]; /* yz */
-                dET_sum.data[5] += w_grad[2] * dnET.data[5] + w_grad[0] * dnET.data[5]; /* xz */
+                double dnET[6];
+                for(int q = 0; q < 6; q++) {
+                    dnET[q] = ej * (double)C_sub[j].ET[kf].data[q] - ei * (double)C_sub[i].ET[kf].data[q];
+                }
+                divET_sum[0] += w_grad[0] * dnET[0] + w_grad[1] * dnET[3] + w_grad[2] * dnET[5];
+                divET_sum[1] += w_grad[0] * dnET[3] + w_grad[1] * dnET[1] + w_grad[2] * dnET[4];
+                divET_sum[2] += w_grad[0] * dnET[5] + w_grad[1] * dnET[4] + w_grad[2] * dnET[2];
+#endif
 #ifdef RT_M1_SECONDORDER
                 for(int d = 0; d < 3; d++) {
                     const double fj = (double)C_sub[j].Rad_Flux_Pred[kf][d] * V_j_inv;
@@ -516,18 +510,47 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
                 }
 #endif
             }
-            /* Compute scalar gradient g_E = NV_T * dE_sum and slope-limit (matching gradient_functions.h:1441-1450) */
             Vec3<double> gE = C_sub[i].NV_T.matvec(dE_sum);
-            const double gE_mag = sqrt(gE.norm_sq());
-            if(gE_mag > 0.0 && dr_max > 0.0) {
-                const double lim_hi = std::max(0.0, e_max - ei);
-                const double lim_lo = std::max(0.0, ei - e_min);
-                const double lim = std::min(lim_hi, lim_lo);
-                const double max_d = gE_mag * dr_max;
-                if(max_d > lim && max_d > 0.0) {gE *= (lim / max_d);}
+            Vec3<double> grad_et;
+#ifdef RT_OTVET
+            grad_et = divET_sum;
+#else
+            grad_et = C_sub[i].ET[kf].matvec(gE);
+#endif
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+            {
+                double lambda = 1.0;
+                const double e_pred = (double)C_sub[i].Rad_E_gamma_Pred[kf];
+                if(e_pred > 0.0) {
+                    double R_ET = sqrt(grad_et.norm_sq()) / (MIN_REAL_NUMBER + ei);
+                    R_ET = 3.0 * std::max(R_ET, 1.0e-6 / psize)
+                           / (1.0e-55 + All.cf_atime * (double)C_sub[i].Rad_Kappa[kf] * ((double)C_sub[i].Density * All.cf_a3inv));
+                    lambda = std::min(1.0, std::max(3.0 * (2.0 + R_ET) / (6.0 + 3.0 * R_ET + R_ET * R_ET), (double)MIN_REAL_NUMBER));
+#ifdef RT_OTVET
+                    const double chi = std::max(1.0 / 3.0, std::min(1.0, (3.0 + 4.0 * lambda * lambda)
+                                       / (5.0 + 2.0 * sqrt(std::max(0.0, 4.0 - 3.0 * lambda * lambda)))));
+                    const double chifac_iso = 1.5 * (1.0 - chi);
+                    const double chifac_ot  = 0.5 * (3.0 * chi - 1.0);
+                    grad_et = chifac_ot * grad_et + (chifac_iso / 3.0) * gE;
+#endif
+                }
+                C_sub[i].Rad_Flux_Limiter[kf] = (MyFloat)lambda;
             }
-            /* Standard M1 / FLD Eddington-tensor gradient: ET . grad(E) matching gradient_functions.h:1441 */
-            const Vec3<double> grad_et = C_sub[i].ET[kf].matvec(gE);
+#endif
+            auto limit_vec = [&](Vec3<double> &gv, double vc, double vmin, double vmax) {
+                const double gmag = sqrt(gv.norm_sq());
+                if(gmag > 0.0 && dr_max > 0.0) {
+                    const double lim = std::min(std::max(0.0, vmax - vc), std::max(0.0, vc - vmin));
+                    const double max_d = gmag * dr_max;
+                    if(max_d > lim && max_d > 0.0) {gv *= (lim / max_d);}
+                }
+            };
+            limit_vec(gE, ei, e_min, e_max);
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
+            limit_vec(grad_et, ei, e_min, e_max);
+#elif !defined(RT_OTVET)
+            grad_et = C_sub[i].ET[kf].matvec(gE);
+#endif
             for(int d = 0; d < 3; d++) {
                 C_sub[i].Gradients.Rad_E_gamma_ET[kf][d] = (MyFloat)grad_et[d];
 #ifdef RT_M1_SECONDORDER
@@ -538,21 +561,15 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
             for(int d = 0; d < 3; d++) {
                 Vec3<double> gF = C_sub[i].NV_T.matvec(dF_sum[d]);
                 const double fi = (double)C_sub[i].Rad_Flux_Pred[kf][d] * V_i_inv;
-                const double gF_mag = sqrt(gF.norm_sq());
-                if(gF_mag > 0.0 && dr_max > 0.0) {
-                    const double lim = std::min(std::max(0.0, f_max[d] - fi), std::max(0.0, fi - f_min[d]));
-                    const double max_d = gF_mag * dr_max;
-                    if(max_d > lim && max_d > 0.0) {gF *= (lim / max_d);}
-                }
+                limit_vec(gF, fi, f_min[d], f_max[d]);
                 for(int k3 = 0; k3 < 3; k3++) {C_sub[i].Gradients.Rad_Flux_Grad[kf][d][k3] = (MyFloat)gF[k3];}
             }
 #endif
-            (void)dET_sum;
         }
     });
 }
 
-/* Recompute native KernelSum_Around_RT_Source over compact core neighbors (P1-C: exact normalization!) */
+/* Recompute native KernelSum_Around_RT_Source over compact core neighbors (exact normalization) */
 static void rt_recompute_source_kernel_sums(const struct particle_data *P_sub,
                                             const struct gas_cell_data *C_sub,
                                             int n_core,
@@ -588,7 +605,7 @@ static void rt_recompute_source_kernel_sums(const struct particle_data *P_sub,
 }
 
 /* Deterministic per-cell gather over compact interior sources invoking native
- * rt_source_injection_pair_body() in fixed global-ID order (zero atomics — P0-3, P1-B, P1-E). */
+ * rt_source_injection_pair_body() in fixed global-ID order (zero atomics, deterministic order). */
 ML_RT_NOINLINE
 static void rt_apply_compact_source_injection(struct particle_data *P_sub,
                                               struct gas_cell_data *C_sub,
@@ -699,54 +716,70 @@ static inline void rt_pack_pair_local(int i, const struct particle_data *P_sub,
 #endif
 }
 
-/* Deterministic CSR gather-only M1/FLD flux pass calling GIZMO's EXACT
- * compute_finitevol_faces() + rt_diffusion_explicit_compute_pair_impl() (P0-1, P1-4).
- * Also accumulates Sync Mode A conservative exterior ghost return `ghost_dE[g_idx * B + b]`. */
+/* Zero-atomic deterministic conservative per-edge flux-register pass calling GIZMO's
+ * compute_finitevol_faces() + rt_diffusion_explicit_compute_pair_impl().
+ * Every undirected interior edge {a, b} (a < b) fires on (step % min(stride[a], stride[b])) == 0
+ * in canonical order (a, b) with dt_edge = min(stride[a], stride[b]) * dt_base, depositing
+ * +F_ab * dt_edge on a and -F_ab * dt_edge on b -> exact machine-precision conservation
+ * across arbitrary multi-level stride interfaces with zero atomics! */
 ML_RT_NOINLINE
-static void rt_eval_compact_flux_pass(struct particle_data *P_sub,
-                                      struct gas_cell_data *C_sub,
-                                      const MlRtCsrGraph &g,
-                                      const std::vector<uint8_t> &active_mask,
-                                      const std::vector<double> &cell_dt,
-                                      bool track_ghost_return,
-                                      std::vector<double> &ghost_dE)
+static void rt_eval_compact_flux_register_step(struct particle_data *P_sub,
+                                               struct gas_cell_data *C_sub,
+                                               const MlRtCsrGraph &g,
+                                               const std::vector<int> &stride,
+                                               int step, double dt_base,
+                                               std::vector<double> &reg_dE,
+                                               std::vector<double> &reg_dF,
+                                               std::vector<double> &reg_dE_irT,
+                                               bool track_ghost_return,
+                                               std::vector<double> &ghost_dE)
 {
     const int n_core = g.n_core;
     const int n_ghost = g.n_tot - n_core;
-    const double cnumcrit2 = 100.0; /* standard GIZMO ConditionNumber^2 threshold */
-    /* Per-core thread-safe accumulation of ghost return: write into core-indexed buffer then reduce deterministically */
-    std::vector<double> core_ghost_edge_dE;
-    if(track_ghost_return && n_ghost > 0) {
-        core_ghost_edge_dE.assign((size_t)n_ghost * (size_t)N_RT_FREQ_BINS, 0.0);
+    const int n_edges = (int)g.col_idx.size();
+    std::vector<double> edge_ghost_dE;
+    if(track_ghost_return && n_ghost > 0 && n_edges > 0) {
+        edge_ghost_dE.assign((size_t)n_edges * (size_t)N_RT_FREQ_BINS, 0.0);
     }
 
     rt_host_par_for(n_core, [&](int i) {
-        if(!active_mask[(size_t)i]) {return;}
         if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0) || !(C_sub[i].Density > 0.0)) {return;}
-        const double dt_i = cell_dt[(size_t)i];
-        if(!(dt_i > 0.0)) {return;}
-
-        MlRtPairLocal loc{};
-        rt_pack_pair_local(i, P_sub, C_sub, loc);
-        MlRtPairOut out{};
-        std::memset(&out, 0, sizeof(out));
-
-        const double V_i = (double)P_sub[i].Mass / (double)C_sub[i].Density;
-        const double Particle_Size_i = P_sub[i].Get_Particle_Size();
-        const double hi = std::max(1.0e-30, (double)P_sub[i].KernelRadius);
-        double hinv_i = 0.0, hinv3_i = 0.0, hinv4_i = 0.0;
-        kernel_hinv(hi, &hinv_i, &hinv3_i, &hinv4_i);
-        double tau_c_i[N_RT_FREQ_BINS];
-        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-            tau_c_i[kf] = Particle_Size_i * (double)C_sub[i].Rad_Kappa[kf] * (double)C_sub[i].Density * All.cf_a3inv;
-        }
+        const int si = stride[(size_t)i];
 
         for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
             const int j = g.col_idx[(size_t)p];
             if(P_sub[j].Type != 0 || !(P_sub[j].Mass > 0.0) || !(C_sub[j].Density > 0.0)) {continue;}
-            double dx = (double)P_sub[i].Pos[0] - (double)P_sub[j].Pos[0];
-            double dy = (double)P_sub[i].Pos[1] - (double)P_sub[j].Pos[1];
-            double dz = (double)P_sub[i].Pos[2] - (double)P_sub[j].Pos[2];
+            const int sj = (j < n_core) ? stride[(size_t)j] : si;
+            const int edge_s = (si < sj) ? si : sj;
+            if((step % edge_s) != 0) {continue;}
+            const double dt_edge = (double)edge_s * dt_base;
+
+            /* Evaluate canonical pair (a, b) with a = min(i, j) so both endpoints compute bit-identical F_ab */
+            const bool i_is_a = (j >= n_core) || (i < j);
+            const int a = i_is_a ? i : j;
+            const int b = i_is_a ? j : i;
+            const double sgn = i_is_a ? 1.0 : -1.0;
+
+            MlRtPairLocal loc{};
+            rt_pack_pair_local(a, P_sub, C_sub, loc);
+            const double cnumcrit2 = ((double)CONDITION_NUMBER_DANGER) * ((double)CONDITION_NUMBER_DANGER)
+                                   - (double)loc.ConditionNumber * (double)loc.ConditionNumber;
+            MlRtPairOut out{};
+            std::memset(&out, 0, sizeof(out));
+
+            const double V_a = (double)P_sub[a].Mass / (double)C_sub[a].Density;
+            const double Particle_Size_a = P_sub[a].Get_Particle_Size();
+            const double ha = std::max(1.0e-30, (double)P_sub[a].KernelRadius);
+            double hinv_a = 0.0, hinv3_a = 0.0, hinv4_a = 0.0;
+            kernel_hinv(ha, &hinv_a, &hinv3_a, &hinv4_a);
+            double tau_c_a[N_RT_FREQ_BINS];
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                tau_c_a[kf] = Particle_Size_a * (double)C_sub[a].Rad_Kappa[kf] * (double)C_sub[a].Density * All.cf_a3inv;
+            }
+
+            double dx = (double)P_sub[a].Pos[0] - (double)P_sub[b].Pos[0];
+            double dy = (double)P_sub[a].Pos[1] - (double)P_sub[b].Pos[1];
+            double dz = (double)P_sub[a].Pos[2] - (double)P_sub[b].Pos[2];
             rt_wrap_delta(dx, dy, dz);
             const double r2 = dx*dx + dy*dy + dz*dz;
             if(!(r2 > 0.0)) {continue;}
@@ -756,72 +789,81 @@ static void rt_eval_compact_flux_pass(struct particle_data *P_sub,
             struct kernel_hydra kern{};
             kern.r = r;
             kern.dp = rt_make_vec3(dx, dy, dz);
-            const double u_i = r * hinv_i;
-            if(u_i < 1.0) {kernel_main(u_i, hinv3_i, hinv4_i, &kern.wk_i, &kern.dwk_i, 0);}
+            const double u_a = r * hinv_a;
+            if(u_a < 1.0) {kernel_main(u_a, hinv3_a, hinv4_a, &kern.wk_i, &kern.dwk_i, 0);}
             else {kern.wk_i = 0.0; kern.dwk_i = 0.0;}
 
-            const double hj = std::max(1.0e-30, (double)P_sub[j].KernelRadius);
-            double hinv_j = 0.0, hinv3_j = 0.0, hinv4_j = 0.0;
-            kernel_hinv(hj, &hinv_j, &hinv3_j, &hinv4_j);
-            const double u_j = r * hinv_j;
-            if(u_j < 1.0) {kernel_main(u_j, hinv3_j, hinv4_j, &kern.wk_j, &kern.dwk_j, 0);}
+            const double hb = std::max(1.0e-30, (double)P_sub[b].KernelRadius);
+            double hinv_b = 0.0, hinv3_b = 0.0, hinv4_b = 0.0;
+            kernel_hinv(hb, &hinv_b, &hinv3_b, &hinv4_b);
+            const double u_b = r * hinv_b;
+            if(u_b < 1.0) {kernel_main(u_b, hinv3_b, hinv4_b, &kern.wk_j, &kern.dwk_j, 0);}
             else {kern.wk_j = 0.0; kern.dwk_j = 0.0;}
             if(kern.wk_i == 0.0 && kern.wk_j == 0.0) {continue;}
 
-            const double V_j = (double)P_sub[j].Mass / (double)C_sub[j].Density;
-            const double Particle_Size_j = P_sub[j].Get_Particle_Size();
+            const double V_b = (double)P_sub[b].Mass / (double)C_sub[b].Density;
+            const double Particle_Size_b = P_sub[b].Get_Particle_Size();
             Vec3<double> Face_Area_Vec = {};
-            double Face_Area_Norm = 0.0, Vi_corr = 1.0, Vj_corr = 1.0;
-            compute_finitevol_faces(loc, C_sub[j], kern, rinv, r2, V_i, V_j,
-                                    Particle_Size_i, Particle_Size_j, cnumcrit2,
-                                    Face_Area_Vec, Face_Area_Norm, Vi_corr, Vj_corr);
+            double Face_Area_Norm = 0.0, Va_corr = 1.0, Vb_corr = 1.0;
+            compute_finitevol_faces(loc, C_sub[b], kern, rinv, r2, V_a, V_b,
+                                    Particle_Size_a, Particle_Size_b, cnumcrit2,
+                                    Face_Area_Vec, Face_Area_Norm, Va_corr, Vb_corr);
             if(!(Face_Area_Norm > 0.0)) {continue;}
             Face_Area_Norm = sqrt(Face_Area_Norm);
 
-            const Vec3<MyDouble> VelPred_j = rt_make_vec3<MyDouble>(C_sub[j].VelPred[0], C_sub[j].VelPred[1], C_sub[j].VelPred[2]);
-            const Vec3<MyDouble> ParticleVel_j = rt_make_vec3<MyDouble>(P_sub[j].Vel[0], P_sub[j].Vel[1], P_sub[j].Vel[2]);
-            const double dv_r = ((double)(loc.Vel[0] - VelPred_j[0]) * dx +
-                                 (double)(loc.Vel[1] - VelPred_j[1]) * dy +
-                                 (double)(loc.Vel[2] - VelPred_j[2]) * dz) * rinv / All.cf_atime;
+            const Vec3<MyDouble> VelPred_b = rt_make_vec3<MyDouble>(C_sub[b].VelPred[0], C_sub[b].VelPred[1], C_sub[b].VelPred[2]);
+            const Vec3<MyDouble> ParticleVel_b = rt_make_vec3<MyDouble>(P_sub[b].Vel[0], P_sub[b].Vel[1], P_sub[b].Vel[2]);
+            const double dv_r = ((double)(loc.Vel[0] - VelPred_b[0]) * dx +
+                                 (double)(loc.Vel[1] - VelPred_b[1]) * dy +
+                                 (double)(loc.Vel[2] - VelPred_b[2]) * dz) * rinv / All.cf_atime;
             kern.vsig = 0.5 * std::fabs(dv_r);
 
-            double prev_e[N_RT_FREQ_BINS];
-            if(track_ghost_return && j >= n_core) {
-                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {prev_e[kf] = (double)out.Dt_Rad_E_gamma[kf];}
-            }
             rt_diffusion_explicit_compute_pair_impl(
-                loc, j, P_sub, C_sub, VelPred_j, ParticleVel_j,
+                loc, b, P_sub, C_sub, VelPred_b, ParticleVel_b,
                 &kern, rinv, Face_Area_Vec, Face_Area_Norm,
-                V_i, V_j, Particle_Size_i, Particle_Size_j,
-                0.5 * std::fabs(dv_r), tau_c_i, dt_i, out, nullptr);
+                V_a, V_b, Particle_Size_a, Particle_Size_b,
+                0.5 * std::fabs(dv_r), tau_c_a, dt_edge, out, nullptr);
 
-            if(track_ghost_return && j >= n_core) {
-                const int gj = j - n_core;
-                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                    const double d_flux = ((double)out.Dt_Rad_E_gamma[kf] - prev_e[kf]) * dt_i;
-                    Kokkos::atomic_add(&core_ghost_edge_dE[(size_t)gj * (size_t)N_RT_FREQ_BINS + (size_t)kf], -d_flux);
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                const double dE = sgn * (double)out.Dt_Rad_E_gamma[kf] * dt_edge;
+                reg_dE[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] += dE;
+                if(track_ghost_return && j >= n_core) {
+                    edge_ghost_dE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf] = -dE;
+                }
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                for(int d = 0; d < 3; d++) {
+                    reg_dF[((size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + (size_t)d]
+                        += sgn * (double)out.Dt_Rad_Flux[kf][d] * dt_edge;
+                }
+#endif
+            }
+#ifdef RT_INFRARED
+            reg_dE_irT[(size_t)i] += sgn * (double)out.Dt_Rad_E_gamma_T_weighted_IR * dt_edge;
+#endif
+        }
+    });
+
+    /* Deterministic fixed-order reduction of exterior ghost return (zero atomics!) */
+    if(track_ghost_return && n_ghost > 0 && !edge_ghost_dE.empty()) {
+        if((int)ghost_dE.size() != n_ghost * N_RT_FREQ_BINS) {
+            ghost_dE.assign((size_t)n_ghost * (size_t)N_RT_FREQ_BINS, 0.0);
+        }
+        for(int i = 0; i < n_core; i++) {
+            for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
+                const int j = g.col_idx[(size_t)p];
+                if(j >= n_core) {
+                    const int gj = j - n_core;
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        ghost_dE[(size_t)gj * (size_t)N_RT_FREQ_BINS + (size_t)kf]
+                            += edge_ghost_dE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+                    }
                 }
             }
         }
-
-        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-            C_sub[i].Dt_Rad_E_gamma[kf] = (MyFloat)out.Dt_Rad_E_gamma[kf];
-#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-            for(int d = 0; d < 3; d++) {C_sub[i].Dt_Rad_Flux[kf][d] = (MyFloat)out.Dt_Rad_Flux[kf][d];}
-#endif
-        }
-#ifdef RT_INFRARED
-        C_sub[i].Dt_Rad_E_gamma_T_weighted_IR = (MyFloat)out.Dt_Rad_E_gamma_T_weighted_IR;
-#endif
-    });
-
-    if(track_ghost_return && n_ghost > 0) {
-        if(ghost_dE.size() != core_ghost_edge_dE.size()) {ghost_dE.assign(core_ghost_edge_dE.size(), 0.0);}
-        for(size_t q = 0; q < core_ghost_edge_dE.size(); q++) {ghost_dE[q] += core_ghost_edge_dE[q];}
     }
 }
 
-/* Native kick + Eddington + kappa refresh sequence (matching run.cc / kick_functions.h / cooling.cc:5515-5523, P1-2) */
+/* Native kick + Eddington + kappa refresh sequence (zero atomics, deterministic floor tally) */
 ML_RT_NOINLINE
 static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
                                               struct gas_cell_data *C_sub,
@@ -832,14 +874,17 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
                                               double *dv_rad_accum,
                                               double *floor_added_band)
 {
-    double loc_floor[N_RT_FREQ_BINS] = {0.0};
+    std::vector<double> cell_floor;
+    if(floor_added_band && n_core > 0) {
+        cell_floor.assign((size_t)n_core * (size_t)N_RT_FREQ_BINS, 0.0);
+    }
     rt_host_par_for(n_core, [&](int i) {
         if(!active_mask[(size_t)i]) {return;}
         if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0)) {return;}
         const double dt_i = cell_dt[(size_t)i];
         if(!(dt_i > 0.0)) {return;}
 
-        /* Exact native RP & radiation-gas work term (P1-3 SSOT): isolate rad-work cleanly
+        /* Exact native RP & radiation-gas work term: isolate rad-work cleanly
          * from stale opening hydro DtInternalEnergy before applying and zeroing. */
         const Vec3<MyDouble> a_before = C_sub[i].HydroAccel;
         C_sub[i].DtInternalEnergy = 0;
@@ -862,7 +907,7 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
         double e_pre[N_RT_FREQ_BINS];
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {e_pre[kf] = (double)C_sub[i].Rad_E_gamma[kf];}
 
-        /* Exact native driftkick + kappa refresh (both branches from cooling.cc:5515-5523, P1-2) */
+        /* Exact native driftkick + kappa refresh (matching cooling.cc driftkick branches) */
 #if defined(RT_INFRARED)
         if(!refresh_all_kappas) {
             C_sub[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = (MyFloat)rt_update_driftkick_and_ir_kappa(i, dt_i, P_sub, C_sub);
@@ -882,8 +927,8 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
             double e_val = (double)C_sub[i].Rad_E_gamma[kf];
             if(!std::isfinite(e_val) || e_val < (double)MIN_REAL_NUMBER) {
                 const double add = (double)MIN_REAL_NUMBER - (std::isfinite(e_val) ? e_val : 0.0);
-                if(add > 0.0) {
-                    Kokkos::atomic_add(&loc_floor[kf], add);
+                if(add > 0.0 && !cell_floor.empty()) {
+                    cell_floor[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] = add;
                 }
                 e_val = (double)MIN_REAL_NUMBER;
                 C_sub[i].Rad_E_gamma[kf] = (MyFloat)e_val;
@@ -899,12 +944,16 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
         }
         (void)e_pre;
     });
-    if(floor_added_band) {
-        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {floor_added_band[kf] += loc_floor[kf];}
+    if(floor_added_band && !cell_floor.empty()) {
+        for(int i = 0; i < n_core; i++) {
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                floor_added_band[kf] += cell_floor[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+            }
+        }
     }
 }
 
-/* Compute exact native per-cell RT timestep using timestep_radiation_courant() (P1-A) */
+/* Compute exact native per-cell RT timestep using timestep_radiation_courant() */
 static double rt_cell_native_dt(int i, struct particle_data *P_sub, struct gas_cell_data *C_sub)
 {
     const double L_p = std::max(1.0e-30, (double)P_sub[i].Get_Particle_Size());
@@ -921,7 +970,7 @@ static double rt_cell_native_dt(int i, struct particle_data *P_sub, struct gas_c
 
 /* C2a: Exact native per-cell-level compact-graph explicit M1 sub-stepper over dt_seg.
  * Assigns power-of-2 local levels smoothed <= 2x across CSR neighbors (matching
- * TRANSPORT_SUBCYCLE_CELL_LEVELS, P0-5, P1-A). Returns substep count or -1 on fail-closed cap. */
+ * TRANSPORT_SUBCYCLE_CELL_LEVELS). Returns substep count or -1 on fail-closed cap. */
 ML_RT_NOINLINE
 static int rt_run_c2a_segment(struct particle_data *P_sub,
                               struct gas_cell_data *C_sub,
@@ -948,13 +997,13 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
     if(n_sub < 1) {n_sub = 1;}
     if(n_sub > ML_RT_MAX_SUBSTEPS) {return -1;}
 
-    /* Round n_sub up to clean power of 2 for exact per-cell local level synchronization */
+    /* Round n_sub up to clean power of 2 for exact per-cell local level synchronization; fail closed if > cap */
     int n_pow2 = 1;
-    while(n_pow2 < n_sub && n_pow2 < ML_RT_MAX_SUBSTEPS) {n_pow2 <<= 1;}
-    if(n_pow2 > ML_RT_MAX_SUBSTEPS) {n_pow2 = n_sub;}
+    while(n_pow2 < n_sub && n_pow2 <= ML_RT_MAX_SUBSTEPS) {n_pow2 <<= 1;}
+    if(n_pow2 > ML_RT_MAX_SUBSTEPS) {return -1;}
     const double dt_base = dt_seg / (double)n_pow2;
 
-    /* Assign per-cell strides (power of 2) smoothed to <= 2x across CSR neighbors */
+    /* Assign per-cell strides (power of 2 dividing n_pow2) smoothed to <= 2x across CSR neighbors */
     std::vector<int> stride((size_t)n_core, 1);
     for(int i = 0; i < n_core; i++) {
         int s = 1;
@@ -979,26 +1028,54 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
     std::vector<uint8_t> act((size_t)n_core, 0u);
     std::vector<double>  cdt((size_t)n_core, 0.0);
     std::vector<double>  cool_dt((size_t)n_core, 0.0);
+    std::vector<double>  reg_dE((size_t)n_core * (size_t)N_RT_FREQ_BINS, 0.0);
+    std::vector<double>  reg_dF((size_t)n_core * (size_t)N_RT_FREQ_BINS * 3u, 0.0);
+    std::vector<double>  reg_dE_irT((size_t)n_core, 0.0);
+#ifdef COOLING
+    std::vector<double>  v_pre_cool((size_t)n_core * 3u, 0.0);
+#endif
 
     for(int step = 0; step < n_pow2; step++) {
+        /* Refresh gradients at the start of each cell's stride interval */
+        for(int i = 0; i < n_core; i++) {act[(size_t)i] = ((step % stride[(size_t)i]) == 0) ? 1u : 0u;}
+        rt_refresh_compact_gradients(P_sub, C_sub, g, &act);
+
+        /* Conservative per-edge flux register accumulation (fires every edge at min(stride[i], stride[j])) */
+        rt_eval_compact_flux_register_step(P_sub, C_sub, g, stride, step, dt_base,
+                                           reg_dE, reg_dF, reg_dE_irT, track_ghost_return, ghost_dE);
+
+        /* Flush & kick cells finishing their stride interval at (step + 1) % stride[i] == 0
+         * (guarantees 100% of registers flush by step == n_pow2 - 1!) */
         for(int i = 0; i < n_core; i++) {
-            if((step % stride[(size_t)i]) == 0) {
+            if(((step + 1) % stride[(size_t)i]) == 0) {
                 act[(size_t)i] = 1u;
-                cdt[(size_t)i] = (double)stride[(size_t)i] * dt_base;
+                const double dt_i = (double)stride[(size_t)i] * dt_base;
+                cdt[(size_t)i] = dt_i;
+                const double inv_dt_i = 1.0 / dt_i;
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    C_sub[i].Dt_Rad_E_gamma[kf] = (MyFloat)(reg_dE[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] * inv_dt_i);
+                    reg_dE[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] = 0.0;
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    for(int d = 0; d < 3; d++) {
+                        C_sub[i].Dt_Rad_Flux[kf][d] = (MyFloat)(reg_dF[((size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + (size_t)d] * inv_dt_i);
+                        reg_dF[((size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + (size_t)d] = 0.0;
+                    }
+#endif
+                }
+#ifdef RT_INFRARED
+                C_sub[i].Dt_Rad_E_gamma_T_weighted_IR = (MyFloat)(reg_dE_irT[(size_t)i] * inv_dt_i);
+                reg_dE_irT[(size_t)i] = 0.0;
+#endif
             } else {
                 act[(size_t)i] = 0u;
                 cdt[(size_t)i] = 0.0;
             }
         }
-        rt_refresh_compact_gradients(P_sub, C_sub, g, &act);
-        rt_eval_compact_flux_pass(P_sub, C_sub, g, act, cdt, track_ghost_return, ghost_dE);
 
         const bool do_cool_now = (((step + 1) % cool_stride) == 0) || (step == n_pow2 - 1);
         rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, cdt, do_cool_now,
                                           dv_rad_accum, floor_added_band);
-        /* Match native run.cc:1113 -> 1219 order: inject fresh source photons AFTER absorption kick
-         * and BEFORE cooling/photoionization so H0 photons ionize neutral gas instead of being
-         * wiped out by neutral kappa_H0 before cooling ever sees them! */
+        /* Match native run.cc order: inject fresh source photons after absorption kick and before cooling */
         rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
         for(int i = 0; i < n_core; i++) {
             if(!act[(size_t)i]) {continue;}
@@ -1017,12 +1094,11 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             const double dt_c = (double)steps_covered * dt_base;
             std::fill(cool_dt.begin(), cool_dt.end(), dt_c);
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
-            /* Exact native guard from src/core/run.cc:1118: never double-run rt_update_chemistry
-             * when native COOLING already evolves HI/HII/Ne inside cooling_parent_routine()! */
-            (void)ml_rt_chem_step_scratch_cells(n_core, P_sub, C_sub, cool_dt.data());
+            if(!ml_rt_chem_step_scratch_cells(n_core, P_sub, C_sub, cool_dt.data())) {return -1;}
 #endif
 #ifdef COOLING
             for(int i = 0; i < n_core; i++) {
+                for(int d = 0; d < 3; d++) {v_pre_cool[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
                 C_sub[i].DtInternalEnergy = (i < (int)du_hydro_rate.size()) ? (MyFloat)du_hydro_rate[(size_t)i] : (MyFloat)0;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 C_sub[i].GravWorkTerm = {};
@@ -1031,11 +1107,26 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
                 C_sub[i].CoolingIsOperatorSplitThisTimestep = 0;
 #endif
             }
-            (void)ml_cooling_step_scratch_cells(n_core, P_sub, C_sub, cool_dt.data());
+            if(!ml_cooling_step_scratch_cells(n_core, P_sub, C_sub, cool_dt.data())) {return -1;}
             for(int i = 0; i < n_core; i++) {
+                if(dv_rad_accum) {
+                    for(int d = 0; d < 3; d++) {
+                        dv_rad_accum[(size_t)i * 3u + (size_t)d] += (double)P_sub[i].Vel[d] - v_pre_cool[(size_t)i * 3u + (size_t)d];
+                    }
+                }
                 C_sub[i].DtInternalEnergy = 0;
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                     C_sub[i].Rad_Kappa[kf] = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
+                }
+            }
+#else
+            /* Adiabatic RT-only build (!COOLING): explicitly advance hydro PdV/shock work so it is never dropped */
+            for(int i = 0; i < n_core; i++) {
+                if(i < (int)du_hydro_rate.size()) {
+                    const double u_next = std::max((double)All.MinEgySpec,
+                                                   (double)C_sub[i].InternalEnergy + du_hydro_rate[(size_t)i] * dt_c);
+                    C_sub[i].InternalEnergy     = (MyFloat)u_next;
+                    C_sub[i].InternalEnergyPred = (MyFloat)u_next;
                 }
             }
 #endif
@@ -1105,14 +1196,14 @@ static void rt_extract_nn_features(int i, int kf,
 #endif
 }
 
-/* Schur-complement asymptotic-preserving Picard-PCG macro-step for ONE band `kf` (P0-1, P0-2):
+/* Schur-complement asymptotic-preserving Picard-PCG macro-step for ONE band `kf`:
  *   Eliminates F^{n+1} = (F^n/dt - c^2 grad.(D E^{n+1})) / (1/dt + c kappa rho)
  *   -> SPD M-matrix system on u_i = E_i / V_i:
  *      (V_i + dt*V_i*alpha_i) u_i + dt * sum_j G_ij (u_i - u_j) = E_i^n + dt*S_i - dt*div_F0_i
  *   with strictly symmetric non-negative Schur conductance G_ij = G_ji >= 0.
  *   Commits strictly via ONE antisymmetric edge-flux pass into C_sub[i].Dt_Rad_E_gamma[kf]
  *   so native rt_update_driftkick() remains the single owner of absorption, IR re-emission,
- *   T_dust/T_rad, flux damping, and causality (P0-2, P1-4)! */
+ *   T_dust/T_rad, flux damping, and causality. */
 /* Precomputed band-independent MFM face geometry on CSR edges (computed ONCE per geometry segment!) */
 struct MlRtCsrEdgeGeom {
     std::vector<double> edge_A;
@@ -1272,11 +1363,11 @@ static bool rt_schur_picard_pcg_band(int kf,
                 const double rho_j = std::max(1.0e-30, (double)C_sub[j].Density * All.cf_a3inv);
                 const double kap_j = std::max(0.0, (double)C_sub[j].Rad_Kappa[kf]);
                 const double sig_ij = 0.5 * (kap_i * rho_i + kap_j * rho_j);
-                /* Symmetrized Eddington projection n_hat . D_sym . n_hat (clamped >= 1/3 min-iso floor if needed) */
+                /* Symmetrized Eddington projection n_hat . D_sym . n_hat (clamped >= 1/12 = 0.25 * 1/3 floor) */
                 const Vec3<double> nh = rt_make_vec3(edge_nx[(size_t)p], edge_ny[(size_t)p], edge_nz[(size_t)p]);
                 const double d_ii = dot(nh, C_sub[i].ET[kf].matvec(nh));
                 const double d_jj = dot(nh, C_sub[j].ET[kf].matvec(nh));
-                const double D_nn = std::max(1.0 / 3.0 * 0.25, 0.5 * (d_ii + d_jj));
+                const double D_nn = std::max(1.0 / 12.0, 0.5 * (d_ii + d_jj));
                 const double G_ij = A_ij * (c2 * D_nn * edge_inv_r[(size_t)p]) / (inv_dt + c_r * sig_ij);
                 edge_G[(size_t)p] = (std::isfinite(G_ij) && G_ij > 0.0) ? G_ij : 0.0;
 
@@ -1368,13 +1459,13 @@ static bool rt_schur_picard_pcg_band(int kf,
         }
     }
 
-    /* Mandatory antisymmetric flux-form final commit into C_sub[i].Dt_Rad_E_gamma[kf] (P0-2!):
+    /* Mandatory antisymmetric flux-form final commit into C_sub[i].Dt_Rad_E_gamma[kf]:
      *   Phi^sym_{ij} = G_ij * (u*_j - u*_i) - damp * A_ij * 0.5*(F_i/V_i + F_j/V_j).n_hat
      *   Strictly satisfies Phi^sym_{ji} == -Phi^sym_{ij} so sum_{i in core} Dt_Rad_E_gamma[kf] == 0
      *   over interior edges! Native rt_update_driftkick() then owns absorption, IR re-emission,
-     *   T_dust/T_rad, flux damping, and causality! */
-    std::vector<double> g_ret;
-    if(track_ghost_return && n_ghost > 0) {g_ret.assign((size_t)n_ghost, 0.0);}
+     *   T_dust/T_rad, flux damping, and causality. */
+    std::vector<double> edge_g_ret;
+    if(track_ghost_return && n_ghost > 0 && !g.col_idx.empty()) {edge_g_ret.assign(g.col_idx.size(), 0.0);}
 
     /* Precompute per-cell outgoing flux positivity scale s_i in (0, 1] so min(s_i, s_j) preserves antisymmetry! */
     std::vector<double> out_sum((size_t)n_core, 0.0);
@@ -1441,8 +1532,8 @@ static bool rt_schur_picard_pcg_band(int kf,
             const double sc = std::min(scale_out[(size_t)i], sj); /* strictly symmetric scaling! */
             const double phi_sym = sc * phi_in;
             dt_e_tot += phi_sym;
-            if(track_ghost_return && j >= n_core) {
-                Kokkos::atomic_add(&g_ret[(size_t)(j - n_core)], -phi_sym * dt_macro);
+            if(track_ghost_return && j >= n_core && !edge_g_ret.empty()) {
+                edge_g_ret[(size_t)p] = -phi_sym * dt_macro;
             }
         }
         C_sub[i].Dt_Rad_E_gamma[kf] = (MyFloat)dt_e_tot;
@@ -1487,12 +1578,17 @@ static bool rt_schur_picard_pcg_band(int kf,
 #endif
     });
 
-    if(track_ghost_return && n_ghost > 0) {
+    if(track_ghost_return && n_ghost > 0 && !edge_g_ret.empty()) {
         if((int)ghost_dE.size() != n_ghost * N_RT_FREQ_BINS) {
             ghost_dE.assign((size_t)n_ghost * (size_t)N_RT_FREQ_BINS, 0.0);
         }
-        for(int gj = 0; gj < n_ghost; gj++) {
-            ghost_dE[(size_t)gj * (size_t)N_RT_FREQ_BINS + (size_t)kf] += g_ret[(size_t)gj];
+        for(int i = 0; i < n_core; i++) {
+            for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
+                const int j = g.col_idx[(size_t)p];
+                if(j >= n_core) {
+                    ghost_dE[(size_t)(j - n_core) * (size_t)N_RT_FREQ_BINS + (size_t)kf] += edge_g_ret[(size_t)p];
+                }
+            }
         }
     }
     return converged;
@@ -1617,7 +1713,7 @@ static bool rt_train_neural_macro_op(MPI_Comm comm, uint64_t topo_epoch,
 
     g_rt_ctx.norm = nb;
     g_rt_ctx.published = 1;
-    g_rt_ctx.validated_xwin = 0; /* require independent Window-1 cross-window validation (P2-D)! */
+    g_rt_ctx.validated_xwin = 0; /* require independent Window-1 cross-window validation. */
     return true;
 }
 
@@ -1753,7 +1849,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
     const double max_disp_over_h     = glob_scalars[1];
     const double max_rad_disp_over_h = glob_scalars[2];
 
-    /* P1-D displacement gate:
+    /* Displacement gate:
      *  - General 3D motion (max_disp_over_h <= 4.0): use K_geo moving-mesh segments.
      *  - Pure orbital rotation (max_disp_over_h > 4.0 && max_rad_disp_over_h <= 4.0):
      *    solve on the Eulerian co-spatial mesh (K_geo = 1) and rotate Rad_Flux from r_hat_0 -> r_hat_end.
@@ -1801,7 +1897,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         }
         if(!(lum_sum > 0.0)) {continue;}
 
-        /* Veto straddling interior sources whose KernelRadius reaches past R_CUT (P0-3) */
+        /* Veto straddling interior sources whose KernelRadius reaches past R_CUT */
         double dx = (double)P[i].Pos[0] - x_cut[0];
         double dy = (double)P[i].Pos[1] - x_cut[1];
         double dz = (double)P[i].Pos[2] - x_cut[2];
@@ -1815,7 +1911,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 #ifdef SINK_PARTICLES
         if(P[i].Type == 5 && P[i].Sink_Mass > 0.0 &&
            (dt_w * std::fabs((double)P[i].Sink_Mdot) / (double)P[i].Sink_Mass) > 0.05) {
-            loc_veto_flag = 1; /* P1-7: rapidly fluctuating AGN accretion luminosity */
+            loc_veto_flag = 1; /* Veto rapidly fluctuating AGN accretion luminosity */
         }
 #endif
         MlRtSrcWire sw{};
@@ -1841,7 +1937,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         loc_srcs.push_back(sw);
     }
 
-    /* 3. Collective cap & veto check (P2-2: hard fail-closed veto, zero silent truncation!) */
+    /* 3. Collective cap & veto check (hard fail-closed veto, zero silent truncation) */
     int loc_cnts[4]  = {n_core_gas_loc, (int)ext_ghost_local.size(), (int)loc_srcs.size(), loc_veto_flag};
     int glob_cnts[4] = {0, 0, 0, 0};
     MPI_Allreduce(loc_cnts, glob_cnts, 4, MPI_INT, MPI_SUM, comm);
@@ -1954,7 +2050,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         }
     }
 
-    /* 5. Geometry segments (P1-D: K_geo <= 8 for general 3D motion; K_geo = 1 for co-spatial Eulerian rotation) */
+    /* 5. Geometry segments (K_geo <= 8 for general 3D motion; K_geo = 1 for co-spatial Eulerian rotation) */
     const int K_geo = (!use_eulerian_rot_mesh && max_disp_over_h > 0.5)
                     ? std::max(1, std::min(ML_RT_MAX_GEO_SEGS, (int)std::ceil(max_disp_over_h / 0.5)))
                     : 1;
@@ -2057,7 +2153,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         compute_cell_src_rates(src_rates);
 
         if(want_picard_pcg) {
-            /* Precompute band-independent CSR MFM face geometry ONCE for this segment (5x-20x speedup!) */
+            /* Precompute band-independent CSR MFM face geometry ONCE for this segment */
             MlRtCsrEdgeGeom edge_geom{};
             rt_precompute_csr_edge_geom(P_sub, C_sub, graph, edge_geom);
 
@@ -2085,7 +2181,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 }
             }
 
-            /* Classify optically thin active-front bands vs stiff/diffusive bands (P1-3) */
+            /* Classify optically thin active-front bands vs stiff/diffusive bands */
             bool all_bands_ok = true;
             double max_c_dt_h = 0.0;
             for(int i = 0; i < n_core_glob; i++) {
@@ -2101,12 +2197,15 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 
             for(int km = 0; km < K_macro && all_bands_ok; km++) {
                 rt_refresh_compact_gradients(P_sub, C_sub, graph);
-                /* Strang-split source injection (0.5*dt_m pre-transport + 0.5*dt_m post-kick before cooling):
-                 * preserves exact 1.0*dt_m conservation while letting cooling/photoionization see fresh H0 photons
-                 * just like native run.cc:1113 -> 1219! */
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
+                /* Strang-split discrete photon injection: 0.5*dt_m pre-transport + 0.5*dt_m post-kick before cooling */
                 rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, 0.5 * dt_m);
+#else
+                /* Continuous Rad_Je injection rate (consumed during transport & kick; no post-kick duplicate) */
+                rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, dt_m);
+#endif
 
-                /* Solve non-IR bands first, IR band last (exact native band ordering, P0-2!) */
+                /* Solve non-IR bands first, IR band last (native band ordering) */
                 std::vector<int> band_order;
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
 #ifdef RT_INFRARED
@@ -2220,10 +2319,11 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 }
 
                 if(all_bands_ok) {
-                    /* Native single-owner absorption, IR re-emission, flux damping & Eddington update (P0-2) */
+                    /* Native single-owner absorption, IR re-emission, flux damping & Eddington update */
                     rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core_glob, all_act, all_dt,
                                                       /*refresh_all_kappas=*/true, dv_rad.data(), floor_added);
-                    /* Second half of Strang-split source injection before photoionization/cooling */
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
+                    /* Second half of Strang-split discrete source injection before photoionization/cooling */
                     rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, 0.5 * dt_m);
                     for(int i = 0; i < n_core_glob; i++) {
                         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -2233,11 +2333,16 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 #endif
                         }
                     }
+#endif
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
-                    (void)ml_rt_chem_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data());
+                    if(!ml_rt_chem_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data())) {
+                        all_bands_ok = false; break;
+                    }
 #endif
 #ifdef COOLING
+                    std::vector<double> v_pre_cool((size_t)n_core_glob * 3u, 0.0);
                     for(int i = 0; i < n_core_glob; i++) {
+                        for(int d = 0; d < 3; d++) {v_pre_cool[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
                         C_sub[i].DtInternalEnergy = (MyFloat)du_hydro_rate[(size_t)i];
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                         C_sub[i].GravWorkTerm = {};
@@ -2246,18 +2351,31 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                         C_sub[i].CoolingIsOperatorSplitThisTimestep = 0;
 #endif
                     }
-                    (void)ml_cooling_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data());
+                    if(!ml_cooling_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data())) {
+                        all_bands_ok = false; break;
+                    }
                     for(int i = 0; i < n_core_glob; i++) {
+                        for(int d = 0; d < 3; d++) {
+                            dv_rad[(size_t)i * 3u + (size_t)d] += (double)P_sub[i].Vel[d] - v_pre_cool[(size_t)i * 3u + (size_t)d];
+                        }
                         C_sub[i].DtInternalEnergy = 0;
                         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                             C_sub[i].Rad_Kappa[kf] = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
                         }
                     }
+#else
+                    /* Adiabatic RT-only build (!COOLING): explicitly advance hydro PdV/shock work */
+                    for(int i = 0; i < n_core_glob; i++) {
+                        const double u_next = std::max((double)All.MinEgySpec,
+                                                       (double)C_sub[i].InternalEnergy + du_hydro_rate[(size_t)i] * dt_m);
+                        C_sub[i].InternalEnergy     = (MyFloat)u_next;
+                        C_sub[i].InternalEnergyPred = (MyFloat)u_next;
+                    }
 #endif
                 }
             }
 
-            /* Collective accuracy guard: check residual + floor budget across ALL ranks (P1-B, P1-6) */
+            /* Collective accuracy guard: check residual + floor budget across ALL ranks */
             double max_fl_frac = 0.0;
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                 double e_tot_b = 0.0;
@@ -2269,16 +2387,22 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             int glob_guard_ok = 0;
             MPI_Allreduce(&loc_guard_ok, &glob_guard_ok, 1, MPI_INT, MPI_LAND, comm);
             if(!glob_guard_ok) {
-                /* Fail-closed fallback to exact C2a and invalidate stale neural weights! */
                 g_rt_ctx.stat_guard_fallbacks++;
-                if(used_neural) {g_rt_ctx.published = 0; g_rt_ctx.validated_xwin = 0;}
-                used_neural = false;
-                std::memcpy(P_sub, P_bak.data(), (size_t)n_core_glob * sizeof(struct particle_data));
-                std::memcpy(C_sub, C_bak.data(), (size_t)n_core_glob * sizeof(struct gas_cell_data));
-                ghost_dE = ghost_bak;
-                const int ns = rt_run_c2a_segment(P_sub, C_sub, graph, glob_srcs, du_hydro_rate, dt_seg,
-                                                  track_ghost, ghost_dE, dv_rad.data(), floor_added);
-                if(ns < 0) {solver_ok = false;} else {total_substeps += ns;}
+                if(mode == 3) {
+                    /* Cold-start implicit classical control (mode 3): fail closed rather than silently
+                     * falling back to mode 2 so mode 3 benchmarks remain uncontaminated! */
+                    solver_ok = false;
+                } else {
+                    /* Neural warm-start (mode 1): invalidate stale weights and fall back to conservative sub-stepper */
+                    if(used_neural) {g_rt_ctx.published = 0; g_rt_ctx.validated_xwin = 0;}
+                    used_neural = false;
+                    std::memcpy(P_sub, P_bak.data(), (size_t)n_core_glob * sizeof(struct particle_data));
+                    std::memcpy(C_sub, C_bak.data(), (size_t)n_core_glob * sizeof(struct gas_cell_data));
+                    ghost_dE = ghost_bak;
+                    const int ns = rt_run_c2a_segment(P_sub, C_sub, graph, glob_srcs, du_hydro_rate, dt_seg,
+                                                      track_ghost, ghost_dE, dv_rad.data(), floor_added);
+                    if(ns < 0) {solver_ok = false;} else {total_substeps += ns;}
+                }
             }
         } else {
             /* C2a exact native per-cell-level sub-stepper (also Window 0 teacher & Window 1 cross-validator!) */
@@ -2342,7 +2466,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
     MPI_Allreduce(&loc_ok, &glob_ok, 1, MPI_INT, MPI_LAND, comm);
     if(!glob_ok) {return false;}
 
-    /* 6. Mode B boundary-ring cut-flux consistency gate (P1-G / P2-1: exact 5% energy shift metric) */
+    /* 6. Mode B boundary-ring cut-flux consistency gate (5% boundary energy shift gate) */
     double bndry_rel_max = 0.0;
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
         double e0_ring = 0.0, e1_ring = 0.0;
@@ -2363,7 +2487,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         return false;
     }
 
-    /* 7. Window-0 Engine 1 training OR Window-1 independent cross-window validation (P2-D) */
+    /* 7. Window-0 Engine 1 training OR Window-1 independent cross-window validation */
     if(mode == 1 && !teach_X.empty()) {
         const int n_sam = (int)(teach_Y.size() / (size_t)ML_RT_NN_OUT);
         if(!g_rt_ctx.published) {
@@ -2408,6 +2532,11 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
     res_out.rad_kappa.assign((size_t)n_core_gas_loc * (size_t)N_RT_FREQ_BINS, 0.0);
     res_out.t_dust.assign((size_t)n_core_gas_loc, 0.0);
     res_out.t_rad.assign((size_t)n_core_gas_loc, 0.0);
+    res_out.ir_pending.assign((size_t)n_core_gas_loc, 0.0);
+    res_out.sink_e_pend.assign((size_t)n_core_gas_loc, 0.0);
+    res_out.delay_hii.assign((size_t)n_core_gas_loc, 0.0);
+    res_out.f_mol.assign((size_t)n_core_gas_loc, 0.0);
+    res_out.f_mol_nh.assign((size_t)n_core_gas_loc, 0.0);
     res_out.u_new.assign((size_t)n_core_gas_loc, 0.0);
     res_out.du_rt_cool.assign((size_t)n_core_gas_loc, 0.0);
     res_out.ne_new.assign((size_t)n_core_gas_loc, 0.0);
@@ -2452,8 +2581,21 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 #endif
         }
 #ifdef RT_INFRARED
-        res_out.t_dust[(size_t)g_slot] = (double)C_sub[i].Dust_Temperature;
-        res_out.t_rad[(size_t)g_slot]  = (double)C_sub[i].Radiation_Temperature;
+        res_out.t_dust[(size_t)g_slot]     = (double)C_sub[i].Dust_Temperature;
+        res_out.t_rad[(size_t)g_slot]      = (double)C_sub[i].Radiation_Temperature;
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+        res_out.ir_pending[(size_t)g_slot] = (double)C_sub[i].InternalEnergy_FromIR_Pending;
+#endif
+#endif
+#ifdef SINK_THERMALFEEDBACK
+        res_out.sink_e_pend[(size_t)g_slot] = (double)C_sub[i].Injected_Sink_Energy;
+#endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+        res_out.delay_hii[(size_t)g_slot]   = (double)C_sub[i].DelayTimeHII;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+        res_out.f_mol[(size_t)g_slot]       = (double)C_sub[i].MolecularMassFraction;
+        res_out.f_mol_nh[(size_t)g_slot]    = (double)C_sub[i].MolecularMassFraction_perNeutralH;
 #endif
         res_out.u_new[(size_t)g_slot]      = (double)C_sub[i].InternalEnergy;
         res_out.du_rt_cool[(size_t)g_slot] = (double)C_sub[i].InternalEnergy - u_open[(size_t)i];
@@ -2610,6 +2752,27 @@ bool ml_op_rt_apply_window_commit(const int *p_idx, int ng,
             CellP[i].Dust_Temperature      = (MyFloat)rt_res->t_dust[(size_t)g];
             CellP[i].Radiation_Temperature = (MyFloat)rt_res->t_rad[(size_t)g];
             CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+            if(g < (int)rt_res->ir_pending.size()) {
+                CellP[i].InternalEnergy_FromIR_Pending = (MyFloat)rt_res->ir_pending[(size_t)g];
+            }
+#endif
+        }
+#endif
+#ifdef SINK_THERMALFEEDBACK
+        if(has_rt && g < (int)rt_res->sink_e_pend.size()) {
+            CellP[i].Injected_Sink_Energy = (MyFloat)rt_res->sink_e_pend[(size_t)g];
+        }
+#endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+        if(has_rt && g < (int)rt_res->delay_hii.size()) {
+            CellP[i].DelayTimeHII = (MyFloat)rt_res->delay_hii[(size_t)g];
+        }
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+        if(has_rt && g < (int)rt_res->f_mol.size() && g < (int)rt_res->f_mol_nh.size()) {
+            CellP[i].MolecularMassFraction             = (MyFloat)rt_res->f_mol[(size_t)g];
+            CellP[i].MolecularMassFraction_perNeutralH = (MyFloat)rt_res->f_mol_nh[(size_t)g];
         }
 #endif
 #ifdef RT_CHEM_PHOTOION
@@ -2722,7 +2885,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         }
     }
 
-    /* Test B: Pre-kick negative cross-cut feasibility guard MUST reject overdraft (Stage 4.2 P2-1) */
+    /* Test B: Pre-kick negative cross-cut feasibility guard MUST reject overdraft */
     {
         double cc_bad[N_RT_FREQ_BINS] = {0.0};
         double e_av[N_RT_FREQ_BINS]   = {0.0};
@@ -2737,7 +2900,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         }
     }
 
-    /* Test C: Corrupted warm-start + forced tight residual guard MUST fail and trigger fallback (P1-6) */
+    /* Test C: Corrupted warm-start + forced tight residual guard MUST fail and trigger fallback */
     {
         const int nc = 32;
         struct particle_data *Ps = g_rt_ctx.P_sub;
@@ -2756,6 +2919,52 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         if(!guard_caught) {all_ok = false;}
         if(rank == 0) {
             printf("ML_OP_RT_UNIT_GUARD_REJECT ok=%d r_res=%.3e\n", guard_caught ? 1 : 0, r_res);
+        }
+    }
+
+    /* Test D: Multi-level per-edge flux-register exact conservation across a 4x stride interface */
+    {
+        const int nc = 64;
+        struct particle_data *Ps = g_rt_ctx.P_sub;
+        struct gas_cell_data *Cs = g_rt_ctx.C_sub;
+        std::memset(Ps, 0, (size_t)nc * sizeof(struct particle_data));
+        std::memset(Cs, 0, (size_t)nc * sizeof(struct gas_cell_data));
+        std::vector<int> strides((size_t)nc, 1);
+        for(int i = 0; i < nc; i++) {
+            const int ix = i % 4, iy = (i / 4) % 4, iz = i / 16;
+            Ps[i].Type = 0; Ps[i].ID = (MyIDType)(2000 + i); Ps[i].Mass = 1.0e-4;
+            Ps[i].Pos[0] = 0.01 * (double)ix; Ps[i].Pos[1] = 0.01 * (double)iy; Ps[i].Pos[2] = 0.01 * (double)iz;
+            Ps[i].KernelRadius = 0.025;
+            Cs[i].Density = 100.0; Cs[i].InternalEnergy = 50.0; Cs[i].ConditionNumber = 1.0;
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                Cs[i].Rad_E_gamma[kf]      = (ix == 0) ? 5.0 : 0.2;
+                Cs[i].Rad_E_gamma_Pred[kf] = Cs[i].Rad_E_gamma[kf];
+                Cs[i].Rad_Kappa[kf]        = 1.0;
+                Cs[i].ET[kf].set_isotropic(1.0 / 3.0);
+            }
+            strides[(size_t)i] = (ix < 2) ? 1 : 4; /* sharp 4x stride interface across ix=1|2 */
+        }
+        MlRtCsrGraph gr{};
+        rt_build_csr_graph(Ps, nc, nc, gr);
+        rt_recompute_compact_density_nvt(Ps, Cs, gr);
+        rt_refresh_compact_gradients(Ps, Cs, gr);
+        std::vector<double> reg_dE((size_t)nc * (size_t)N_RT_FREQ_BINS, 0.0);
+        std::vector<double> reg_dF((size_t)nc * (size_t)N_RT_FREQ_BINS * 3u, 0.0);
+        std::vector<double> reg_irT((size_t)nc, 0.0), dummy_g;
+        for(int s = 0; s < 4; s++) {
+            rt_eval_compact_flux_register_step(Ps, Cs, gr, strides, s, 2.5e-7,
+                                               reg_dE, reg_dF, reg_irT, false, dummy_g);
+        }
+        double sum_dE = 0.0, e_tot_ml = 0.0;
+        for(int i = 0; i < nc; i++) {
+            sum_dE   += reg_dE[(size_t)i * (size_t)N_RT_FREQ_BINS + 0u];
+            e_tot_ml += (double)Cs[i].Rad_E_gamma[0];
+        }
+        const double rel_ml = std::fabs(sum_dE) / std::max(1.0e-30, e_tot_ml);
+        const bool ml_ok = (rel_ml < 1.0e-14);
+        if(!ml_ok) {all_ok = false;}
+        if(rank == 0) {
+            printf("ML_OP_RT_UNIT_C2A_MULTILEVEL ok=%d rel_dE=%.3e\n", ml_ok ? 1 : 0, rel_ml);
         }
     }
 

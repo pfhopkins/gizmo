@@ -3,24 +3,26 @@
  * Operator (`src/ml/ml_op_rt.{h,cc}`)
  *
  * Strictly geometry- and IC-agnostic, 0 bytes added to P[]/CellP[], compiled
- * as GPU_OBJ (CUDA / HIP / OpenMP). Reuses GIZMO's exact native
- * KOKKOS_INLINE_FUNCTION kernels as single source of truth:
- *   - compute_finitevol_faces()                 (exact MFM Face_Area_Vec)
- *   - rt_diffusion_explicit_compute_pair_impl() (exact M1/FLD pair flux)
- *   - rt_source_injection_pair_body()           (exact source injection)
- *   - rt_apply_radpressure_work_cell()          (exact RP + PdV work)
- *   - rt_update_driftkick[_and_ir_kappa]()      (exact absorption, IR, T_dust)
- *   - rt_eddington_update_calculation()         (exact M1 Eddington tensor)
- *   - timestep_radiation_courant()              (exact M1 CFL levels)
- *   - ml_rt_chem_step_scratch_cells()           (exact photoionization chem)
- *   - ml_cooling_step_scratch_cells()           (exact do_the_cooling_for_particle)
+ * as GPU_OBJ (CUDA / HIP / OpenMP). Executes compact-graph M1 transport on
+ * portable multi-threaded host Kokkos (`Kokkos::DefaultHostExecutionSpace`)
+ * alongside GPU-resident `ml_superstep` / Engine 1 training, reusing GIZMO's
+ * native KOKKOS_INLINE_FUNCTION kernels as single source of truth:
+ *   - compute_finitevol_faces()                 (MFM Face_Area_Vec)
+ *   - rt_diffusion_explicit_compute_pair_impl() (M1/FLD pair flux)
+ *   - rt_source_injection_pair_body()           (source injection)
+ *   - rt_apply_radpressure_work_cell()          (RP + PdV work)
+ *   - rt_update_driftkick[_and_ir_kappa]()      (absorption, IR, T_dust)
+ *   - rt_eddington_update_calculation()         (M1 Eddington tensor)
+ *   - timestep_radiation_courant()              (M1 CFL levels)
+ *   - ml_rt_chem_step_scratch_cells()           (photoionization chemistry)
+ *   - ml_cooling_step_scratch_cells()           (do_the_cooling_for_particle)
  *
- * Supports three solver arms on the exact same compact GPU CSR graph:
- *   - C2a (mode=2): Exact native per-cell-level compact-graph M1 sub-stepper
- *   - C2b (mode=3): Cold-start Schur-complement Picard-PCG + flux-form commit
- *   - M1  (mode=1): Engine 1 neural warm-start + Schur-complement Picard-PCG
- *                   defect-correction + antisymmetric flux-form commit +
- *                   native rt_update_driftkick + collective accuracy guard
+ * Supports three solver arms on the same compact CSR neighbor graph:
+ *   - mode=2: Conservative per-cell-level compact-graph M1 sub-stepper
+ *   - mode=3: Cold-start Schur-complement Picard-PCG + flux-form commit
+ *   - mode=1: Engine 1 neural warm-start + Schur-complement Picard-PCG
+ *             defect-correction + antisymmetric flux-form commit +
+ *             native rt_update_driftkick + collective accuracy guard
  * ============================================================================ */
 
 #ifndef GIZMO_ML_OP_RT_H
@@ -53,6 +55,11 @@ struct MlRtWindowResult {
     std::vector<double> rad_kappa;    /* [g * n_bands + b] */
     std::vector<double> t_dust;       /* [g] */
     std::vector<double> t_rad;        /* [g] */
+    std::vector<double> ir_pending;   /* [g] InternalEnergy_FromIR_Pending (RT_INFRARED) */
+    std::vector<double> sink_e_pend;  /* [g] Injected_Sink_Energy (SINK_THERMALFEEDBACK) */
+    std::vector<double> delay_hii;    /* [g] DelayTimeHII (GALSF_FB_FIRE_RT_HIIHEATING) */
+    std::vector<double> f_mol;        /* [g] MolecularMassFraction (COOL_MOLECFRAC_NONEQM) */
+    std::vector<double> f_mol_nh;     /* [g] MolecularMassFraction_perNeutralH (COOL_MOLECFRAC_NONEQM) */
     std::vector<double> u_new;        /* [g] */
     std::vector<double> du_rt_cool;   /* [g] net thermal delta from coupled RT + cooling */
     std::vector<double> ne_new;       /* [g] */
@@ -86,7 +93,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                                       const int *core_src_idx, int n_core_src_loc,
                                       MlRtWindowResult &res_out);
 
-/* Pre-kick feasibility check for Mode B cross-cut radiation energy credits (Stage 4.2 P2-1).
+/* Pre-kick feasibility check for Mode B cross-cut radiation energy credits.
  * Returns false if any negative per-band credit exceeds available committed core energy. */
 bool ml_op_rt_check_crosscut_feasible(int n_bands,
                                       const double *rad_e_cross_band_glob,
