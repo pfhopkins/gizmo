@@ -961,12 +961,14 @@ static inline bool self_test_all(MPI_Comm comm)
                        z3, z3, z3, z3, ew_sep, /*axisym_z=*/false, 0.001, comm, /*allow_kinetic_closure=*/true)) {ok = 0;}
 
                 /* |fac2 - 1| > 1% rejection even when rel_e <= 0.5% (cold low-T_rel system: T_rel=0.05, |E0|=5.0, dE=-0.002 -> rel_e=0.04% but |fac2-1|=4% > 1% -> VETO!) */
+                const double x_lo[2][3]  = {{1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0}};
+                const double duc_lo[2]   = {0.0, 0.0};
                 const double v0_lo[2][3] = {{0, 0.22360679775, 0}, {0, -0.22360679775, 0}};
                 double v1_lo[2][3]       = {{0, 0.22803508502, 0}, {0, -0.22803508502, 0}};
                 const double w_lo[2] = {-2.5, -2.5}, u_lo0[2] = {0.00125, 0.00125};
                 double u_lo1[2] = {0.00125, 0.00125};
                 if(project_collective_conservation_core(
-                       2, m_c, g_c, bh_c, x_sgn, v0_lo, u_lo0, w_lo, x_sgn, v1_lo, u_lo1, w_lo, duc_z2,
+                       2, m_c, g_c, bh_c, x_lo, v0_lo, u_lo0, w_lo, x_lo, v1_lo, u_lo1, w_lo, duc_lo,
                        z3, z3, z3, z3, 0.0, /*axisym_z=*/false, 0.001, comm, /*allow_kinetic_closure=*/true)) {ok = 0;}
             }
             /* Signed |E0| test: T0=2.0, W0=-2.2, U0=0.4 -> E0=+0.2 (|E0|=0.2, sum=4.6); dE_res=-0.01 (5% of |E0|, 0.2% of sum) -> VETO! */
