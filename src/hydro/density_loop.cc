@@ -2335,17 +2335,36 @@ void density(void)
 #if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1) && !defined(HYDRO_VOLUME_CORRECTIONS)
     {
         /* Make admission collective across MPI_COMM_WORLD before the volume-sum Allreduce so a
-         * rank-local failure in density_finalize_post_runner (or device-residency mismatch)
-         * cannot leave some ranks entering MPI_Allreduce while others skip it. */
-        int swept_vol_ok = (runner_completed && finalize_ok && !gizmo_particle_storage_is_device_resident()) ? 1 : 0;
+         * rank-local failure in density_finalize_post_runner cannot leave some ranks entering
+         * MPI_Allreduce while others skip it. Where particle storage is device-resident, the sum
+         * and the rescale run on the device (a host sweep would page all of CellP back every
+         * step); the start-up step, which also resets the explicit volumes and the EOS state
+         * through host-only routines, runs on the host on every rank (the shared storage is host
+         * accessible, and it happens once). So a GPU run starts from, and keeps, the same
+         * normalised volumes as a host run. Placement is per rank, so the choice is per rank. */
+        int swept_vol_ok = (runner_completed && finalize_ok) ? 1 : 0;
         if (NTask > 1) {
             MPI_Allreduce(MPI_IN_PLACE, &swept_vol_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         }
         if (swept_vol_ok) {
+            const bool init_step = (host_all->Time == host_all->TimeBegin && RestartFlag != 2);
+            const bool on_device = !init_step && gizmo_particle_storage_is_device_resident();
+            const Kokkos::DefaultExecutionSpace exec;
             double local_vsum = 0.0;
-            for (int i = 0; i < N_gas; i++) {
-                if (P[i].Type == 0 && P[i].Mass > 0 && CellP[i].Volume_Target > 0) {
-                    local_vsum += (double)CellP[i].Volume_Target;
+            if (on_device) {
+                const struct particle_data *kp = P;
+                const struct gas_cell_data *kc = CellP;
+                exec.fence("density_swept_vol_sum_pre");
+                Kokkos::parallel_reduce("density_swept_vol_sum", Kokkos::RangePolicy<>(exec, 0, N_gas),
+                    KOKKOS_LAMBDA(const int i, double &s) {
+                        if (kp[i].Type == 0 && kp[i].Mass > 0 && kc[i].Volume_Target > 0) {s += (double)kc[i].Volume_Target;}
+                    }, local_vsum);
+                exec.fence("density_swept_vol_sum");
+            } else {
+                for (int i = 0; i < N_gas; i++) {
+                    if (P[i].Type == 0 && P[i].Mass > 0 && CellP[i].Volume_Target > 0) {
+                        local_vsum += (double)CellP[i].Volume_Target;
+                    }
                 }
             }
             double global_vsum = 0.0;
@@ -2365,7 +2384,15 @@ void density(void)
             if (fabs(v_scale - 1.0) > 5.0e-3) {
                 v_scale = 1.0;
             }
-            const bool init_step = (host_all->Time == host_all->TimeBegin && RestartFlag != 2);
+            if (on_device) {
+                const struct particle_data *kp = P;
+                struct gas_cell_data *kc = CellP;
+                Kokkos::parallel_for("density_swept_vol_scale", Kokkos::RangePolicy<>(exec, 0, N_gas),
+                    KOKKOS_LAMBDA(const int i) {
+                        if (kp[i].Type == 0 && kp[i].Mass > 0 && kc[i].Volume_Target > 0) {kc[i].Volume_Target *= v_scale;}
+                    });
+                exec.fence("density_swept_vol_scale");
+            } else {
             for (int i = 0; i < N_gas; i++) {
                 if (P[i].Type == 0 && P[i].Mass > 0 && CellP[i].Volume_Target > 0) {
                     CellP[i].Volume_Target *= v_scale;
@@ -2378,6 +2405,7 @@ void density(void)
                     }
 #endif
                 }
+            }
             }
             gpu_particles_arena_refresh_from_host(NumPart, P, CellP, "density_swept_vol_from_host");
         }
