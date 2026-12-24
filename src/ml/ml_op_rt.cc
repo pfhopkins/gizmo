@@ -75,7 +75,7 @@ constexpr double ML_RT_MODEB_CUT_TOL  = 0.05;
  *          log_c_dt_h, f_red_i, log_src_ratio, log_rho_i, xi_u_gas, band_frac, is_ir]
  * Outputs: [dlog_u_rad, dlog_f_scale] */
 constexpr int ML_RT_NN_IN  = 12;
-constexpr int ML_RT_NN_H   = 32;
+constexpr int ML_RT_NN_H   = 24;
 constexpr int ML_RT_NN_OUT = 2;
 
 template <typename T>
