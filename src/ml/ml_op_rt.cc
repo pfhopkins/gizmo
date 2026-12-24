@@ -1364,7 +1364,7 @@ static bool rt_schur_picard_pcg_band(int kf,
 
     /* Precompute per-cell outgoing flux positivity scale s_i in (0, 1] so min(s_i, s_j) preserves antisymmetry! */
     std::vector<double> out_sum((size_t)n_core, 0.0);
-    for(int i = 0; i < n_core; i++) {
+    rt_host_par_for(n_core, [&](int i) {
         const double rho_i = std::max(1.0e-30, (double)C_sub[i].Density * All.cf_a3inv);
         const double kap_i = std::max(0.0, (double)C_sub[i].Rad_Kappa[kf]);
         double pos_out = 0.0;
@@ -1390,7 +1390,7 @@ static bool rt_schur_picard_pcg_band(int kf,
             if(phi_in < 0.0) {pos_out += (-phi_in) * dt_macro;}
         }
         out_sum[(size_t)i] = pos_out;
-    }
+    });
 
     std::vector<double> scale_out((size_t)n_core, 1.0);
     for(int i = 0; i < n_core; i++) {
@@ -1400,7 +1400,7 @@ static bool rt_schur_picard_pcg_band(int kf,
         }
     }
 
-    for(int i = 0; i < n_core; i++) {
+    rt_host_par_for(n_core, [&](int i) {
         const double rho_i = std::max(1.0e-30, (double)C_sub[i].Density * All.cf_a3inv);
         const double kap_i = std::max(0.0, (double)C_sub[i].Rad_Kappa[kf]);
         double dt_e_tot = 0.0;
@@ -1428,7 +1428,7 @@ static bool rt_schur_picard_pcg_band(int kf,
             const double phi_sym = sc * phi_in;
             dt_e_tot += phi_sym;
             if(track_ghost_return && j >= n_core) {
-                g_ret[(size_t)(j - n_core)] -= phi_sym * dt_macro;
+                Kokkos::atomic_add(&g_ret[(size_t)(j - n_core)], -phi_sym * dt_macro);
             }
         }
         C_sub[i].Dt_Rad_E_gamma[kf] = (MyFloat)dt_e_tot;
@@ -1471,7 +1471,7 @@ static bool rt_schur_picard_pcg_band(int kf,
             }
         }
 #endif
-    }
+    });
 
     if(track_ghost_return && n_ghost > 0) {
         if((int)ghost_dE.size() != n_ghost * N_RT_FREQ_BINS) {
@@ -2079,7 +2079,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 const double ratio = C_LIGHT_CODE_REDUCED * dt_seg / hi;
                 if(ratio > max_c_dt_h) {max_c_dt_h = ratio;}
             }
-            const int K_macro = (max_c_dt_h > 20.0) ? 4 : 2;
+            const int K_macro = (!nn_par && max_c_dt_h > 40.0) ? 4 : 2;
             const double dt_m = dt_seg / (double)K_macro;
             std::vector<uint8_t> all_act((size_t)n_core_glob, 1u);
             std::vector<double>  all_dt((size_t)n_core_glob, dt_m);
@@ -2102,11 +2102,26 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 #endif
 
                 for(int kf : band_order) {
-                    /* Build neural warm-start vector if lease acquired */
+                    /* Skip empty bands before neural feature extraction */
+                    double eb_chk = 0.0;
+                    for(int i = 0; i < n_core_glob; i++) {
+                        eb_chk += std::max(0.0, (double)C_sub[i].Rad_E_gamma[kf])
+                                + dt_m * std::max(0.0, src_rates[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf]);
+                    }
+                    if(!(eb_chk > 1.0e-25)) {
+                        for(int i = 0; i < n_core_glob; i++) {
+                            C_sub[i].Dt_Rad_E_gamma[kf] = 0;
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                            C_sub[i].Dt_Rad_Flux[kf] = {};
+#endif
+                        }
+                        continue;
+                    }
+                    /* Build neural warm-start vector in parallel if lease acquired */
                     std::vector<double> warm_u;
                     if(nn_par) {
                         warm_u.resize((size_t)n_core_glob, 0.0);
-                        for(int i = 0; i < n_core_glob; i++) {
+                        rt_host_par_for(n_core_glob, [&](int i) {
                             double xf[ML_RT_NN_IN], xn[ML_RT_NN_IN], yo[ML_RT_NN_OUT];
                             rt_extract_nn_features(i, kf, P_sub, C_sub, graph, src_rates, dt_m, xf);
                             for(int f = 0; f < ML_RT_NN_IN; f++) {
@@ -2117,7 +2132,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                             const double V_i = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density)) / All.cf_a3inv;
                             const double u0 = std::max(1.0e-30, (double)C_sub[i].Rad_E_gamma[kf]) / V_i;
                             warm_u[(size_t)i] = u0 * exp(dlog_u);
-                        }
+                        });
                     }
 
                     std::vector<double> band_src((size_t)n_core_glob, 0.0);

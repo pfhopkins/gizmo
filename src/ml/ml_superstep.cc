@@ -7305,7 +7305,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             const double cs = (P[i].Type == 0) ? (double)CellP[i].effective_soundspeed() : 0.0;
             const double v_sig = sqrt(vx*vx + vy*vy + vz*vz) + cs;
             if(v_sig > 1.0e-30) {
-                const double dth = 0.34 * hi / v_sig;
+                const double dth = 0.25 * hi / v_sig;
                 if(dth < loc_dt_cap) {loc_dt_cap = dth;}
             }
             double ax = (double)P[i].GravAccel[0] - a_com[0];
@@ -7321,7 +7321,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
             const double amag = sqrt(ax*ax + ay*ay + az*az);
             if(amag > 1.0e-30) {
-                const double dta = sqrt(0.14 * hi / amag);
+                const double dta = sqrt(0.04 * hi / amag);
                 if(dta < loc_dt_cap) {loc_dt_cap = dta;}
             }
         }
@@ -9719,9 +9719,14 @@ void ml_superstep_before_closing_kick(void)
 
 int ml_superstep_maybe_promote_bin(int i, int native_bin)
 {
-    if(!g_ss_ctx.window_open || g_ss_ctx.pending_b_cut <= native_bin) {return 0;}
+    if(!g_ss_ctx.window_open || g_ss_ctx.pending_b_cut <= 0) {return 0;}
     if(i < 0 || i >= (int)g_ss_ctx.is_opening_suppressed.size()) {return 0;}
-    return g_ss_ctx.is_opening_suppressed[(size_t)i] ? g_ss_ctx.pending_b_cut : 0;
+    if(!g_ss_ctx.is_opening_suppressed[(size_t)i]) {return 0;}
+    /* For synchronous Mode A gas cohorts (!window_is_modeb && window_has_gas), ALL admitted core
+     * members must share pending_b_cut (clamping outer-core members with native_bin > pending_b_cut
+     * so the entire core wakes up synchronously at t_1 without leaving asleep members inside R_CUT!). */
+    if(g_ss_ctx.pending_b_cut <= native_bin && !(g_ss_ctx.window_has_gas && !g_ss_ctx.window_is_modeb)) {return 0;}
+    return g_ss_ctx.pending_b_cut;
 }
 
 void ml_superstep_arm_drift_after_opening_kick(void)
