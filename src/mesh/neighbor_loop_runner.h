@@ -959,6 +959,32 @@ struct nlr_spec_has_device_writeback<
 template <typename Spec>
 constexpr bool nlr_spec_has_device_writeback_v = nlr_spec_has_device_writeback<Spec>::value;
 
+/* Optional Spec in-place active staging hook:
+ *
+ *   static KOKKOS_INLINE_FUNCTION void load_active_into(
+ *       ActiveData& dst, const DeviceContext& ctx, int active_slot, int i,
+ *       double h_search, const CallScalars& scalars);
+ *
+ * Writes ActiveData directly into d_actives[k] for small/medium Mode-A batches
+ * (<= NLR_STAGE_INPLACE_MAX_N, tuned on gfx90a to stay at 0 B private scratch
+ * and avoid HSA_SCRATCH_SINGLE_LIMIT reclaim stalls), while larger batches use
+ * value-return load_active() for coalesced 16-byte bulk stores. */
+constexpr int NLR_STAGE_INPLACE_MAX_N = 4096;
+
+template <typename Spec, typename = void>
+struct nlr_spec_has_load_active_into : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_load_active_into<
+    Spec,
+    std::void_t<decltype(Spec::load_active_into(
+        std::declval<typename Spec::ActiveData&>(),
+        std::declval<const typename Spec::DeviceContext&>(),
+        0, 0, 0.0,
+        std::declval<const typename Spec::CallScalars&>()))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_load_active_into_v = nlr_spec_has_load_active_into<Spec>::value;
+
 /* Optional Spec device-direct iterative writeback hook for Mode D:
  *
  *   static bool device_iterative_writeback_enabled(const neighbor_loop_args& args, int num_active);

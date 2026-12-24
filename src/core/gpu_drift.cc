@@ -461,7 +461,8 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
         }
         const int cap_n = n_idx;
         launched = true;
-        Kokkos::parallel_for("drift_particles_unique_inplace", Kokkos::RangePolicy<>(exec, 0, launch_n),
+        using DriftUniquePolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
+        Kokkos::parallel_for("drift_particles_unique_inplace", DriftUniquePolicy(exec, 0, launch_n),
             KOKKOS_LAMBDA(int tid) {
                 const int n_live_raw = count_dev ? *count_dev : cap_n;
                 const int n_live = (n_live_raw < cap_n) ? n_live_raw : cap_n;
@@ -2066,7 +2067,7 @@ bool step_drift_candidates(integertime time)
         // order, exactly as gather_bin_members does, and drifts each once in its final pass.
         int *outside = step_drift_outside;
         *outside = 0;  // the previous drift's fence retired every device use of it
-        Kokkos::parallel_scan("step_drift_compacted", bin_rows, KOKKOS_LAMBDA(int row, int &sum, bool final) {
+        Kokkos::parallel_scan("step_drift_compacted", DriftPolicy(0, bin_rows), KOKKOS_LAMBDA(int row, int &sum, bool final) {
             const int b = rows.bin(row);
             const int i = bins.entries[bins.index(b, row - rows.offset[b])];
             if(i < 0) {return;}
@@ -2178,6 +2179,9 @@ struct DeviceWakeSummary {
     TimestepBinState bins;
     int incoming[TIMEBINS], outside, bad_timestep;
     int moved_count, appended_pages = -1;
+    int append_old[TIMEBINS];
+    int append_observed[TIMEBINS];
+    int append_cursor[TIMEBINS];
 };
 
 DeviceWakeSummary *wake_summary = nullptr;
@@ -2200,24 +2204,26 @@ static constexpr int wake_append_fallback = -1;
 static constexpr int wake_append_invalid = -2;
 
 KOKKOS_INLINE_FUNCTION
-static int append_woken_bins(const BinPages &bins, const BinSizes &old_sizes, const int *free_pages,
-                             int free_count, const DeviceWakeSummary &summary,
+static int append_woken_bins(const BinPages &bins, const int *free_pages,
+                             int free_count, DeviceWakeSummary &summary,
                              const int *ids, const particle_data *p, int nlocal)
 {
     const int count = summary.moved_count;
     if(count < 0 || count > nlocal) {return wake_append_invalid;}
     if(count == 0 || count > wake_append_limit || gizmo_gpu_device_has_error()) {return wake_append_fallback;}
-    BinSizes final_sizes{}, observed{};
     int pages = 0;
     for(int b = 0; b < TIMEBINS; ++b) {
+        const int old_sz = summary.append_old[b];
         const int incoming = summary.incoming[b];
         const int live = summary.bins.count[b] - incoming;
-        if(incoming < 0 || incoming > count || live < 0 || live > old_sizes.size[b]) {return wake_append_invalid;}
-        if(old_sizes.size[b] > 2LL * live || old_sizes.size[b] > INT_MAX - incoming) {return wake_append_fallback;}
-        final_sizes.size[b] = old_sizes.size[b] + incoming;
-        const int final_pages = bin_page_count(final_sizes.size[b]);
+        if(incoming < 0 || incoming > count || live < 0 || live > old_sz) {return wake_append_invalid;}
+        if(old_sz > 2LL * live || old_sz > INT_MAX - incoming) {return wake_append_fallback;}
+        const int final_sz = old_sz + incoming;
+        const int final_pages = bin_page_count(final_sz);
         if(final_pages > bins.stride) {return wake_append_fallback;}
-        pages += final_pages - bin_page_count(old_sizes.size[b]);
+        pages += final_pages - bin_page_count(old_sz);
+        summary.append_observed[b] = 0;
+        summary.append_cursor[b] = old_sz;
     }
     if(pages > free_count) {return wake_append_fallback;}
     for(int k = 0; k < count; ++k) {
@@ -2225,24 +2231,24 @@ static int append_woken_bins(const BinPages &bins, const BinSizes &old_sizes, co
         if(i < 0 || i >= nlocal) {return wake_append_invalid;}
         const int bin = p[i].TimeBin;
         if(bin < 0 || bin >= TIMEBINS) {return wake_append_invalid;}
-        ++observed.size[bin];
+        ++summary.append_observed[bin];
     }
     for(int b = 0; b < TIMEBINS; ++b) {
-        if(observed.size[b] != summary.incoming[b]) {return wake_append_invalid;}
+        if(summary.append_observed[b] != summary.incoming[b]) {return wake_append_invalid;}
     }
 
     int next_page = free_count - pages;
     for(int b = 0; b < TIMEBINS; ++b) {
-        const int before = bin_page_count(old_sizes.size[b]);
-        const int after = bin_page_count(final_sizes.size[b]);
+        const int old_sz = summary.append_old[b];
+        const int before = bin_page_count(old_sz);
+        const int after = bin_page_count(old_sz + summary.incoming[b]);
         for(int page = before; page < after; ++page) {
             bins.directory[size_t(b) * bins.stride + page] = free_pages[next_page++];
         }
     }
-    BinSizes appended = old_sizes;
     for(int k = 0; k < count; ++k) {
         const int i = ids[k], bin = p[i].TimeBin;
-        bins.put(bin, appended.size[bin]++, i);
+        bins.put(bin, summary.append_cursor[bin]++, i);
     }
     return pages;
 }
@@ -2378,8 +2384,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
     const int available_pages = bin_free_count;
     const bool admit_append = available_pages >= std::min(max_moved, wake_append_limit);
     const int shadow_bound = std::min(max_moved, wake_append_limit);
-    BinSizes old_sizes{};
-    if(admit_append) {std::copy_n(bin_sizes, TIMEBINS, old_sizes.size);}
+    if(admit_append) {std::copy_n(bin_sizes, TIMEBINS, summary->append_old);}
     const int *free_pages = bin_free_pages;
     const integertime now = All.Ti_Current;
     const int nlocal = NumPart;
@@ -2450,7 +2455,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
         });
         if(admit_append) {
             Kokkos::parallel_for("step_wake_append", 1, KOKKOS_LAMBDA(int) {
-                summary->appended_pages = append_woken_bins(bins, old_sizes, free_pages, available_pages,
+                summary->appended_pages = append_woken_bins(bins, free_pages, available_pages,
                                                            *summary, output, p, nlocal);
             });
         }

@@ -5478,11 +5478,32 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
             }
         }
         try {
-            Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
-                const int aa = c0 + kk;
-                d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
-                                                  radii_uvm[aa], cs);
-            });
+            /* On small/medium batches (<= NLR_STAGE_INPLACE_MAX_N), write ActiveData in-place
+             * (0 B private scratch, avoiding gfx90a HSA_SCRATCH_SINGLE_LIMIT reclaim stalls on
+             * tiny-N steps like M13). On large batches (> NLR_STAGE_INPLACE_MAX_N, e.g. 16N CAAR),
+             * value-return staging emits coalesced 16-byte global_store_dwordx4 bulk copies
+             * instead of uncoalesced 4-byte strided field writes (~1.26 s faster on 16N CAAR). */
+            if constexpr (nlr_spec_has_load_active_into_v<Spec>) {
+                if(n <= NLR_STAGE_INPLACE_MAX_N) {
+                    Kokkos::parallel_for("nlr_stage_active_inplace", n, KOKKOS_LAMBDA(int kk) {
+                        const int aa = c0 + kk;
+                        Spec::load_active_into(d_actives[kk], ctx, aa, d_active_idx[aa],
+                                               radii_uvm[aa], cs);
+                    });
+                } else {
+                    Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
+                        const int aa = c0 + kk;
+                        d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
+                                                          radii_uvm[aa], cs);
+                    });
+                }
+            } else {
+                Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
+                    const int aa = c0 + kk;
+                    d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
+                                                      radii_uvm[aa], cs);
+                });
+            }
 
             /* pair-kernel over [c0, c0+n) — generic over Spec.
              *

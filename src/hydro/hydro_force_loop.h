@@ -238,20 +238,23 @@ struct HydroForceSpec
         for(size_t b = 0; b < sizeof(accum); b++) ((char*)&accum)[b] = 0;
     }
 
-    /* Build ActiveData per active i. Byte-exact reconstruction of the
+    /* Build ActiveData per active i directly in-place (avoids large stack
+     * temporary in device staging kernels). Byte-exact reconstruction of the
      * particle2in-equivalent block from hydro/density_gpu.cc:209-357. */
     KOKKOS_INLINE_FUNCTION
-    static ActiveData load_active(const DeviceContext& ctx,
-                                   int active_slot, int i,
-                                   double h_search,
-                                   const CallScalars& /*scalars*/)
+    static void load_active_into(ActiveData& active,
+                                 const DeviceContext& ctx,
+                                 int active_slot, int i,
+                                 double h_search,
+                                 const CallScalars& /*scalars*/)
     {
-        ActiveData active;
-        for(size_t b = 0; b < sizeof(active); b++) ((char*)&active)[b] = 0;
-
         struct hydro_data_in &local = active.local;
-        struct particle_data *kp    = ctx.P;
-        struct gas_cell_data *kc    = ctx.CellP;
+        /* kp/kc are read-only particle arrays and never alias active (staging buffer or local).
+         * Every field of ActiveData read by HydroForceSpec::pair_kernel is assigned explicitly
+         * below (avoiding a full-struct memset that would double uncoalesced HBM store traffic
+         * on large-N CAAR staging kernels). */
+        struct particle_data * __restrict__ kp    = ctx.P;
+        struct gas_cell_data * __restrict__ kc    = ctx.CellP;
 
         active.pos             = kp[i].Pos;
         active.h_search        = h_search;
@@ -438,6 +441,7 @@ struct HydroForceSpec
 #endif
 #ifdef CHIMES_TURB_DIFF_IONS
         for(int k = 0; k < All.ChimesNumSpecies; k++) { local.ChimesNIons[k] = kc[i].ChimesNIons[k]; }
+        for(int k = All.ChimesNumSpecies; k < CHIMES_TOTSIZE; k++) { local.ChimesNIons[k] = 0; }
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
         for(int k = 0; k < N_RT_FREQ_BINS; k++) { local.Gradients.Rad_E_gamma_ET[k] = kc[i].Gradients.Rad_E_gamma_ET[k]; }
@@ -500,7 +504,20 @@ struct HydroForceSpec
 #endif
         if(active.enabled) {
             active.precomp = hydro_row_precomp_init(local);
+        } else {
+            active.precomp = {};
         }
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static ActiveData load_active(const DeviceContext& ctx,
+                                  int active_slot, int i,
+                                  double h_search,
+                                  const CallScalars& scalars)
+    {
+        /* Value-init active here so Mode B remote MPI byte serialization has deterministic padding. */
+        ActiveData active{};
+        load_active_into(active, ctx, active_slot, i, h_search, scalars);
         return active;
     }
 

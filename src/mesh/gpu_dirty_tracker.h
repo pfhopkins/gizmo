@@ -108,9 +108,13 @@ GpuDirtyDeviceTargets gpu_dirty_tracker_device_targets(unsigned fields);
 
 #ifdef KOKKOS_VERSION
 KOKKOS_INLINE_FUNCTION
-void gpu_dirty_mark_device(GpuDirtyDeviceTargets targets, int j)
+void gpu_dirty_mark_device(const GpuDirtyDeviceTargets &targets, int j)
 {
-    for(int h = 0; h < targets.size; ++h) {
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+    for(int h = 0; h < GPU_DIRTY_MAX_CACHES; ++h) {
+        if(h >= targets.size) {break;}
         const auto &target = targets.targets[h];
         const int row = j - target.base;
         if(row < 0 || row >= target.count) {continue;}
