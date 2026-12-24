@@ -20,6 +20,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../mesh/kernel.h"
 #include "../gravity/forcetree.h"
 #endif
 
@@ -417,8 +418,8 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     const MlSsMonopoleSpline &sp_gas,  const MlSsPot3dShells &sh_gas,
     int has_gas_pot, int max_picard,
     MlSsAnchorTraj &traj_out,
-    double r_cut_cert = 1.0,
-    bool force_kdk_mode = false)
+    double r_cut_cert,
+    bool force_kdk_mode)
 {
     traj_out = MlSsAnchorTraj{};
     if(!(m_bh > 0.0) || !(dt_w >= 0.0) || !std::isfinite(dt_w) || !std::isfinite(m_bh)) {return false;}
@@ -2647,7 +2648,7 @@ void ml_ss_launch_neural_gas_propose_kernel(
     double ac0_0, double ac0_1, double ac0_2,
     int beta_on, double beta_v, double u_irr, double u_min,
     const MlSsAnchorTraj &anc_traj,
-    int *d_path_out = nullptr)
+    int *d_path_out)
 {
     Kokkos::parallel_for("ml_ss_neural_gas_propose",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_local),
@@ -3261,7 +3262,7 @@ void ml_ss_launch_neural_propose_kernel(
 
 #endif /* !GIZMO_ML_STANDALONE_TEST */
 
-static constexpr int ML_SS_ANC_SUM_COLS = 18;
+/* 18 columns per knot: [dp_x,dp_y,dp_z, dv_x,dv_y,dv_z, g_x,g_y,g_z, J_x,J_y,J_z, D_x,D_y,D_z, Q_x,Q_y,Q_z] */
 
 /* Cancellation-free binary-doubling complex geometric sums (R13 P0-1):
  *   S0 = sum_{j=0}^{K-1} w^j

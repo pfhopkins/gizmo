@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <vector>
 #include "ml_superstep.h"
+#include "ml_superstep_mp.h"
 
 /* ============================================================================
  * Device-Callable Natural Cubic Spline (+ Central Plummer/Kepler Core),
@@ -1178,6 +1179,7 @@ static inline bool ss_layer_a_tier2_gas_cell_violated(double r_now, double d_min
  * trajectory (r_bh(t), v_bh(t)) over [0, dt_span], plus the exact 32-segment composite-trapezoid
  * self-excluded gravitational work integral evaluated along the live coupled trajectory! */
 static constexpr int ML_SS_ANC_KNOTS = 33;
+static constexpr int ML_SS_ANC_SUM_COLS = 18;
 struct MlSsAnchorTraj
 {
     int    active       = 0;
