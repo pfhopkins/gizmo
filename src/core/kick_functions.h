@@ -226,11 +226,11 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                       const int *timebin_active,
                       const struct DriftKickTableView *tables,
                       const struct EosTableView *eos_tables,
-                      bool regular_closing_kick = false
 #if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
-                      , unsigned long long *swept_volume_limiter_counts_ptr = NULL
+                      bool regular_closing_kick = false, unsigned long long *swept_volume_limiter_counts_ptr = NULL)
+#else
+                      bool regular_closing_kick = false)
 #endif
-                      )
 {
     (void)tcurrent;
     (void)regular_closing_kick;

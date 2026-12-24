@@ -884,11 +884,11 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
             const integertime ti_step = kp[i].integertime_step();
             const integertime tstart = (kmode == 0) ? kp[i].Ti_begstep : (kp[i].Ti_begstep + ti_step / 2);
             const integertime tend   = (kmode == 0) ? (kp[i].Ti_begstep + ti_step / 2) : (kp[i].Ti_begstep + ti_step);
-            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing
 #if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
-                             , ksv_counts
+            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing, ksv_counts);
+#else
+            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing);
 #endif
-                             );
             if(kmode != 0) {
                 set_predicted_quantities_for_extra_physics_impl(i, kp, kc, &eos_tables);
             }
