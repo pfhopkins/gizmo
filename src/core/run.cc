@@ -1345,6 +1345,11 @@ void find_next_sync_point_and_drift(void)
 
   while(ti_next_kick_global >= All.Ti_nextoutput && All.Ti_nextoutput >= 0)
     {
+#ifdef ML_SUPERSTEP
+        /* Defer final TIMEBASE snapshot until after ml_superstep Phase E2 commits at the end of
+         * this step (run.cc:401 writes the exact post-commit snapshot when Ti_lastoutput != TIMEBASE). */
+        if(All.Ti_nextoutput == TIMEBASE && ml_superstep_is_window_open()) {break;}
+#endif
         All.Ti_Current = All.Ti_nextoutput;
 
         if(All.ComovingIntegrationOn) {All.Time = All.TimeBegin * exp(All.Ti_Current * All.Timebase_interval);}
