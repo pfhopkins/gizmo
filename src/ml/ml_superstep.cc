@@ -6383,6 +6383,9 @@ struct MlSsLiveCtx
     ml_boundary::Ledger      mp_pe_ledger{};
     ml_boundary::Window      mp_pe_win{};
     int                      mp_pe_open = 0;
+    int                      mp_pe_prepared = 0;
+    double                   rec_pe_loc[4] = {0.0, 0.0, 0.0, 0.0};
+    int                      rec_pe_valid = 0;
     std::vector<ml_boundary::Channel> mp_pe_channels;
     std::vector<ml_boundary::Entry>   mp_pe_entries;
     std::vector<double>               mp_pe_values;
@@ -6393,6 +6396,8 @@ struct MlSsLiveCtx
     int                      cc_keys_cnt = 0;
     double                  *cc_pe_uvm   = nullptr;
     uint64_t                 stat_pe_harvested = 0ULL;
+    double                   stat_pe_dp_sum    = 0.0;
+    double                   stat_pe_dE_sum    = 0.0;
     std::vector<double>      open_props_ne1;
     std::vector<double>      rec_ne1_local;
     uint64_t                 stat_metal_harvested   = 0ULL;
@@ -6484,7 +6489,7 @@ static MlSsLiveCtx g_ss_ctx;
 #ifndef GIZMO_ML_STANDALONE_TEST
 static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, bool is_commit);
 static void ss_mp_sum_crosscut_pe_ledger(MlSsLiveCtx *c, int64_t ti_cutoff, double dp_out[3], double &dE_out);
-static void ss_mp_close_crosscut_pe_ledger(MlSsLiveCtx *c, bool is_commit);
+static void ss_mp_close_crosscut_pe_ledger(MlSsLiveCtx *c, bool is_commit, int64_t ti_cutoff);
 #ifdef COOLING
 static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
                                            const int *gas_slots, int ng,
@@ -8222,7 +8227,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     }
     /* Stage 4.2B: exact-once cross-cut metal ledger replay + thermo refresh (100% MPI-free!) */
     ss_mp_close_metal_ledger_replay(c, c->open_ti_end, /*is_commit=*/true);
-    ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/true);
+    ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/true, c->open_ti_end);
     if(c->window_has_gas) {
 #ifdef COOLING
         if(!committed_gas_idx.empty()) {
@@ -8605,9 +8610,9 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                 c->has_closing_supp_global = 1;
                 if(c->window_has_gas) {c->cooling_suppressed_this_step = 1;}
             }
-            /* Exact-once replay of Prefix::Included cross-cut metal exchanges on recovery */
+            /* Exact-once replay of Prefix::Included cross-cut metal & momentum-energy exchanges on recovery */
             ss_mp_close_metal_ledger_replay(c, (int64_t)All.Ti_Current, /*is_commit=*/false);
-            ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/false);
+            ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/false, (int64_t)All.Ti_Current);
 #ifdef COOLING
             if(c->window_has_gas) {
                 std::vector<int> rec_gas_idx;
@@ -8628,15 +8633,15 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
             c->has_closing_supp_global = 1;
             if(c->window_has_gas) {c->cooling_suppressed_this_step = 1;}
             ss_mp_close_metal_ledger_replay(c, (int64_t)All.Ti_Current, /*is_commit=*/false);
-            ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/false);
+            ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/false, (int64_t)All.Ti_Current);
         } else {
             /* Unconditional replay on late pre-drift restore even when open_sp.valid == 0 */
             ss_mp_close_metal_ledger_replay(c, (int64_t)All.Ti_Current, /*is_commit=*/false);
-            ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/false);
+            ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/false, (int64_t)All.Ti_Current);
         }
     } else if(c->pass2_assigned) {
         ss_mp_close_metal_ledger_replay(c, (int64_t)All.Ti_Current, /*is_commit=*/false);
-        ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/false);
+        ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/false, (int64_t)All.Ti_Current);
         /* Cancel at t_0 AFTER find_timesteps() Pass 2 assigned promoted bins: restore resolved native schedule! */
         for(int k = 0; k < n_local; k++) {
             const int i = src[k].p_idx;
@@ -9394,8 +9399,12 @@ static bool measure_and_gate_live_disk_vert_slab(
         const double aH_live = glob_p2[b * 3 + 1] / (Mb * Hb) + vs.sw0_sq[b] / Hb;
         const double aH_mod  = -omb*omb*Hb + gam1*vs.u0_s[b]/Hb + vs.sw0_sq[b]/Hb;
         const double aH_grav = omb * omb * Hb;
+#ifdef COOLING
         const bool vert_veto_b = (fabs(aH_live) > 0.35 * aH_grav && fabs(aH_mod) > 0.35 * aH_grav &&
-                                  (aH_live * aH_mod < 0.0));
+                                  (aH_live * aH_mod <= 0.0));
+#else
+        const bool vert_veto_b = (fabs(aH_live) > 0.35 * aH_grav && (aH_live * aH_mod <= 0.0));
+#endif
         if(vert_veto_b) {
             if(ThisTask == 0) {
                 printf("ML_SUPERSTEP GAS_VERT_THICKNESS_VETO shell=%d aH_live=%.4e aH_mod=%.4e aH_grav=%.4e\n",
@@ -9963,7 +9972,10 @@ static void ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_
     st.value_capacity  = cap * width;
     st.order           = c->mp_pe_order.data();
     st.order_capacity  = cap;
-    c->mp_pe_seq  = 0ULL;
+    c->mp_pe_seq      = 0ULL;
+    c->mp_pe_prepared = 0;
+    c->rec_pe_valid   = 0;
+    for(int q = 0; q < 4; q++) {c->rec_pe_loc[q] = 0.0;}
     c->mp_pe_open = c->mp_pe_ledger.begin(c->mp_pe_win, c->mp_pe_channels.data(), width, st) ? 1 : 0;
 }
 
@@ -9972,39 +9984,80 @@ static void ss_mp_sum_crosscut_pe_ledger(MlSsLiveCtx *c, int64_t ti_cutoff, doub
     dp_out[0] = dp_out[1] = dp_out[2] = 0.0;
     dE_out = 0.0;
     double loc_pe[4] = {0.0, 0.0, 0.0, 0.0}, glob_pe[4] = {0.0, 0.0, 0.0, 0.0};
-    auto val_ok = [](const ml_boundary::Entry &, const double *, size_t, void *) noexcept -> bool { return true; };
-    if(c && c->mp_pe_open && ti_cutoff > (int64_t)c->mp_pe_win.ticks.begin &&
-       c->mp_pe_ledger.prepare(c->mp_pe_win, val_ok, nullptr)) {
-        const size_t n_rec = c->mp_pe_ledger.prepared_count();
-        const ml_boundary::Tick cut_tick = (ml_boundary::Tick)std::max<int64_t>(0, ti_cutoff) + 1ULL;
-        for(size_t ord = 0; ord < n_rec; ord++) {
-            const double *vals = nullptr;
-            const ml_boundary::Entry *e = c->mp_pe_ledger.prepared_entry(ord, vals);
-            if(!e || !vals) {continue;}
-            if(ml_boundary::classify_prefix(e->ticks, cut_tick) != ml_boundary::Prefix::Included) {continue;}
-            for(int q = 0; q < 4; q++) {loc_pe[q] += vals[q];}
+    if(c && c->rec_pe_valid) {
+        /* Recovery path: Included prefix was already summed locally before ledger rollback in ss_restore_snapshot */
+        for(int q = 0; q < 4; q++) {loc_pe[q] = c->rec_pe_loc[q]; c->rec_pe_loc[q] = 0.0;}
+        c->rec_pe_valid = 0;
+    } else if(c && c->mp_pe_open && ti_cutoff > (int64_t)c->mp_pe_win.ticks.begin) {
+        auto val_ok = [](const ml_boundary::Entry &, const double *, size_t, void *) noexcept -> bool { return true; };
+        if(!c->mp_pe_prepared) {
+            if(c->mp_pe_ledger.prepare(c->mp_pe_win, val_ok, nullptr)) {c->mp_pe_prepared = 1;}
+        }
+        if(c->mp_pe_prepared) {
+            const size_t n_rec = c->mp_pe_ledger.prepared_count();
+            const ml_boundary::Tick cut_tick = (ml_boundary::Tick)std::max<int64_t>(0, ti_cutoff) + 1ULL;
+            for(size_t ord = 0; ord < n_rec; ord++) {
+                const double *vals = nullptr;
+                const ml_boundary::Entry *e = c->mp_pe_ledger.prepared_entry(ord, vals);
+                if(!e || !vals) {continue;}
+                if(ml_boundary::classify_prefix(e->ticks, cut_tick) != ml_boundary::Prefix::Included) {continue;}
+                for(int q = 0; q < 4; q++) {loc_pe[q] += vals[q];}
+            }
         }
     }
     MPI_Allreduce(loc_pe, glob_pe, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     dp_out[0] = glob_pe[0]; dp_out[1] = glob_pe[1]; dp_out[2] = glob_pe[2];
     dE_out    = glob_pe[3];
+    if(c && ThisTask == 0) {
+        c->stat_pe_dp_sum += sqrt(dp_out[0]*dp_out[0] + dp_out[1]*dp_out[1] + dp_out[2]*dp_out[2]);
+        c->stat_pe_dE_sum += dE_out;
+    }
 }
 
-static void ss_mp_close_crosscut_pe_ledger(MlSsLiveCtx *c, bool is_commit)
+static void ss_mp_close_crosscut_pe_ledger(MlSsLiveCtx *c, bool is_commit, int64_t ti_cutoff)
 {
     if(!c || !c->mp_pe_open) {return;}
+    auto val_ok = [](const ml_boundary::Entry &, const double *, size_t, void *) noexcept -> bool { return true; };
     auto pub_noop = [](const ml_boundary::Ledger &, void *) noexcept {};
     if(is_commit) {
-        auto val_ok = [](const ml_boundary::Entry &, const double *, size_t, void *) noexcept -> bool { return true; };
-        if(c->mp_pe_ledger.prepare(c->mp_pe_win, val_ok, nullptr)) {
+        if(!c->mp_pe_prepared) {
+            if(c->mp_pe_ledger.prepare(c->mp_pe_win, val_ok, nullptr)) {c->mp_pe_prepared = 1;}
+        }
+        if(c->mp_pe_prepared) {
             (void)c->mp_pe_ledger.commit(c->mp_pe_win, pub_noop, nullptr);
         } else {
             (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
         }
     } else {
-        (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
+        /* Recovery path: sum Included prefix locally BEFORE closing/rolling back so post-restore
+         * collective conservation projection receives the exact prefix momentum & energy flux! */
+        for(int q = 0; q < 4; q++) {c->rec_pe_loc[q] = 0.0;}
+        c->rec_pe_valid = 0;
+        if(ti_cutoff > (int64_t)c->mp_pe_win.ticks.begin) {
+            if(!c->mp_pe_prepared) {
+                if(c->mp_pe_ledger.prepare(c->mp_pe_win, val_ok, nullptr)) {c->mp_pe_prepared = 1;}
+            }
+            if(c->mp_pe_prepared) {
+                const size_t n_rec = c->mp_pe_ledger.prepared_count();
+                const ml_boundary::Tick cut_tick = (ml_boundary::Tick)std::max<int64_t>(0, ti_cutoff) + 1ULL;
+                for(size_t ord = 0; ord < n_rec; ord++) {
+                    const double *vals = nullptr;
+                    const ml_boundary::Entry *e = c->mp_pe_ledger.prepared_entry(ord, vals);
+                    if(!e || !vals) {continue;}
+                    if(ml_boundary::classify_prefix(e->ticks, cut_tick) != ml_boundary::Prefix::Included) {continue;}
+                    for(int q = 0; q < 4; q++) {c->rec_pe_loc[q] += vals[q];}
+                }
+                c->rec_pe_valid = 1;
+                (void)c->mp_pe_ledger.commit(c->mp_pe_win, pub_noop, nullptr);
+            } else {
+                (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
+            }
+        } else {
+            (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
+        }
     }
-    c->mp_pe_open = 0;
+    c->mp_pe_open     = 0;
+    c->mp_pe_prepared = 0;
     if(c->cc_pe_uvm) {for(int q = 0; q < 4; q++) {c->cc_pe_uvm[q] = 0.0;}}
 }
 
@@ -11602,7 +11655,8 @@ MlCrossCutFluxView ml_superstep_get_crosscut_flux_view(void)
         v.xc[0]    = g_ss_ctx.open_cert_center[0];
         v.xc[1]    = g_ss_ctx.open_cert_center[1];
         v.xc[2]    = g_ss_ctx.open_cert_center[2];
-        const double rb = g_ss_ctx.open_r_cut + 4.0 * std::max(g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max);
+        const double rb = std::max(g_ss_ctx.open_r_cut, g_ss_ctx.open_r_mem_max_win) +
+                          4.0 * std::max(g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max);
         v.rb2      = rb * rb;
         v.pe_accum = g_ss_ctx.cc_pe_uvm;
     }
@@ -11670,6 +11724,9 @@ void ml_superstep_intercept_core_wakeups(void)
     int loc_core_wk = 0;
     for(int i : g_ss_ctx.member_indices) {
         if(i >= 0 && i < NumPart && P[i].wakeup != 0) {
+#ifndef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+            if(P[i].Type != 0) {continue;}
+#endif
             loc_core_wk = 1;
             WokenMember wm{};
             wm.key  = make_particle_key(i);
@@ -13784,7 +13841,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
         if(g_ss_ctx.mp_pe_open) {
             (void)g_ss_ctx.mp_pe_ledger.rollback(g_ss_ctx.mp_pe_win);
-            g_ss_ctx.mp_pe_open = 0;
+            g_ss_ctx.mp_pe_open     = 0;
+            g_ss_ctx.mp_pe_prepared = 0;
+            g_ss_ctx.rec_pe_valid   = 0;
         }
     };
 
@@ -16421,7 +16480,7 @@ void ml_superstep_finalize(void)
             printf("ML_SUPERSTEP summary: mode=%d pot=%d windows=%llu modeb=%llu committed=%llu rejected=%llu "
                    "tier2_int=%llu tier1_ho=%llu ood_veto=%llu retrains=%llu "
                    "promoted_parts=%llu max_jump_bins=%d baro_rms=%.4f disk_kz=%.4f vert_slab=%d q_cool=%.6e q_cool_rec=%.6e q_cool_nat=%.6e e_work=%.6e "
-                   "metal_harv=%llu pe_harv=%llu wk_int=%llu ti_veto=%llu "
+                   "metal_harv=%llu pe_harv=%llu pe_dp=%.3e pe_dE=%.3e wk_int=%llu ti_veto=%llu "
                    "train_maxrank_ms=%.2f propose_maxrank_ms=%.2f\n",
                    g_ss_ctx.mode, g_ss_ctx.pot_kind,
                    (unsigned long long)g_ss_ctx.stat_windows,
@@ -16436,6 +16495,7 @@ void ml_superstep_finalize(void)
                    glob_q3[0], glob_q3[1], glob_q3[2], g_ss_ctx.stat_e_work_tot,
                    (unsigned long long)g_ss_ctx.stat_metal_harvested,
                    (unsigned long long)g_ss_ctx.stat_pe_harvested,
+                   g_ss_ctx.stat_pe_dp_sum, g_ss_ctx.stat_pe_dE_sum,
                    (unsigned long long)g_ss_ctx.stat_wakeup_interrupts,
                    (unsigned long long)g_ss_ctx.stat_cool_ti_vetoes,
                    max_train_ms, max_prop_ms);
