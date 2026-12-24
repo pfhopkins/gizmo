@@ -33,6 +33,7 @@
 #include "../cooling/cooling.h"
 #endif
 #include "ml_op_cooling.h"
+#include "ml_op_rt.h"
 #include "../mesh/kernel.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "../system/gpu_particles_arena.h"
@@ -261,7 +262,13 @@ struct MlSsLiveCtx
     int                      cc_keys_cap = 0;
     int                      cc_keys_cnt = 0;
     double                  *cc_pe_uvm   = nullptr;
+    double                  *cc_rad_uvm  = nullptr;
+    int                      cc_rad_bins = 0;
+    double                   cc_rad_accum_tot[16] = {0.0};
     uint64_t                 stat_pe_harvested = 0ULL;
+    uint64_t                 stat_rad_harvested = 0ULL;
+    uint64_t                 stat_events_bypassed = 0ULL;
+    uint64_t                 stat_events_interrupted = 0ULL;
     double                   stat_pe_dp_sum    = 0.0;
     double                   stat_pe_dE_sum    = 0.0;
     std::vector<double>      open_props_ne1;
@@ -2095,6 +2102,17 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     ss_mp_close_metal_ledger_replay(c, c->open_ti_end, /*is_commit=*/true);
     ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/true, c->open_ti_end);
     if(c->window_has_gas) {
+#ifdef RADTRANSFER
+        if(!committed_gas_idx.empty()) {
+            double rad_glob[16] = {0.0};
+#if defined(RT_EVOLVE_ENERGY)
+            const int nb = (N_RT_FREQ_BINS <= 16) ? N_RT_FREQ_BINS : 16;
+            for(int b = 0; b < nb; b++) {rad_glob[b] = c->cc_rad_accum_tot[b]; c->cc_rad_accum_tot[b] = 0.0;}
+#endif
+            (void)ml_op_rt_eval_superstep_batch(committed_gas_idx.data(), (int)committed_gas_idx.size(),
+                                                c->open_dt_phys, rad_glob, nullptr);
+        }
+#endif
 #ifdef COOLING
         if(!committed_gas_idx.empty()) {
             ml_cooling_refresh_cells((int)committed_gas_idx.size(), committed_gas_idx.data());
@@ -3797,6 +3815,14 @@ static void ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_
         if(!c->cc_pe_uvm) {
             c->cc_pe_uvm = (double *)gizmo_gpu_alloc_shared(4u * sizeof(double), "ml_ss_cc_pe");
         }
+#if defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
+        if(!c->cc_rad_uvm && N_RT_FREQ_BINS > 0) {
+            c->cc_rad_uvm = (double *)gizmo_gpu_alloc_shared((size_t)N_RT_FREQ_BINS * sizeof(double), "ml_ss_cc_rad");
+            if(c->cc_rad_uvm) {c->cc_rad_bins = N_RT_FREQ_BINS;}
+        }
+        if(c->cc_rad_uvm) {for(int b = 0; b < c->cc_rad_bins; b++) {c->cc_rad_uvm[b] = 0.0;}}
+        for(int b = 0; b < 16; b++) {c->cc_rad_accum_tot[b] = 0.0;}
+#endif
         if(c->cc_keys_uvm && c->cc_pe_uvm) {
             MPI_Allgatherv(loc_k.empty() ? nullptr : loc_k.data(), b_loc, MPI_BYTE,
                            c->cc_keys_uvm, rcnt.data(), rdsp.data(), MPI_BYTE, MPI_COMM_WORLD);
@@ -3926,6 +3952,7 @@ static void ss_mp_close_crosscut_pe_ledger(MlSsLiveCtx *c, bool is_commit, int64
     c->mp_pe_open     = 0;
     c->mp_pe_prepared = 0;
     if(c->cc_pe_uvm) {for(int q = 0; q < 4; q++) {c->cc_pe_uvm[q] = 0.0;}}
+    if(c->cc_rad_uvm) {for(int b = 0; b < c->cc_rad_bins; b++) {c->cc_rad_uvm[b] = 0.0;}}
 }
 
 #ifdef COOLING
@@ -5130,6 +5157,8 @@ MlCrossCutFluxView ml_superstep_get_crosscut_flux_view(void)
                           4.0 * std::max(g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max);
         v.rb2      = rb * rb;
         v.pe_accum = g_ss_ctx.cc_pe_uvm;
+        v.rad_e_accum = g_ss_ctx.cc_rad_uvm;
+        v.n_rad_bins  = g_ss_ctx.cc_rad_bins;
     }
 #endif
     return v;
@@ -5145,6 +5174,19 @@ void ml_superstep_harvest_crosscut_hydro_flux(void)
        g_ss_ctx.in_source_free_hydro_refresh || !g_ss_ctx.mp_pe_open) {return;}
     bool any_nz = false;
     for(int q = 0; q < 4; q++) {if(pe[q] != 0.0 && std::isfinite(pe[q])) {any_nz = true;}}
+    if(g_ss_ctx.cc_rad_uvm && g_ss_ctx.cc_rad_bins > 0) {
+        const int nb = (g_ss_ctx.cc_rad_bins <= 16) ? g_ss_ctx.cc_rad_bins : 16;
+        bool any_rad = false;
+        for(int b = 0; b < nb; b++) {
+            const double val = g_ss_ctx.cc_rad_uvm[b];
+            g_ss_ctx.cc_rad_uvm[b] = 0.0;
+            if(val != 0.0 && std::isfinite(val)) {
+                g_ss_ctx.cc_rad_accum_tot[b] += val;
+                any_rad = true;
+            }
+        }
+        if(any_rad) {g_ss_ctx.stat_rad_harvested++;}
+    }
     if(!any_nz) {return;}
 
     ml_boundary::Entry e{};
@@ -6919,6 +6961,14 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(glob_n_in <= 0 || glob_min_in_bin >= TIMEBINS - 1) {return;}
 
     const bool snap_in_run = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE);
+    integertime ti_cap_eff = ti_cap;
+    bool has_hard_cap = snap_in_run;
+#ifdef PMGRID
+    /* Stage 4.2C periodic PMGRID alignment: never let a super-step window span past All.PM_Ti_endstep! */
+    const int64_t ti_pm_cap = ml_ss_mp::clamp_window_end_for_pmgrid(
+        (int64_t)All.Ti_Current, (int64_t)ti_cap_eff, (int64_t)All.PM_Ti_endstep, allow_modeb);
+    if(ti_pm_cap < (int64_t)ti_cap_eff) {ti_cap_eff = (integertime)ti_pm_cap; has_hard_cap = true;}
+#endif
     int max_target_bin = allow_modeb
         ? std::min(TIMEBINS - 1, glob_min_in_bin + g_ml_superstep_max_jump_param)
         : std::min(glob_min_ext_bin, std::min(TIMEBINS - 1, glob_min_in_bin + g_ml_superstep_max_jump_param));
@@ -6932,7 +6982,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         const integertime ts = GET_INTEGERTIME_FROM_TIMEBIN(b);
         const double dt_try = (double)ts * All.Timebase_interval;
         if(All.MaxSizeTimestep > 0.0 && dt_try > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
-        const bool fits_cap = snap_in_run ? (All.Ti_Current + ts < ti_cap) : (All.Ti_Current + ts <= TIMEBASE);
+        const bool fits_cap = has_hard_cap ? (All.Ti_Current + ts <= ti_cap_eff && (!snap_in_run || All.Ti_Current + ts < ti_cap)) : (All.Ti_Current + ts <= TIMEBASE);
         if(ts > 0 && fits_cap) {
             b_cut = b;
             break;
@@ -9325,6 +9375,97 @@ void ml_superstep_close_due_windows(void)
 #endif
 }
 
+void ml_superstep_before_discrete_event(int event_kind)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    /* Constant-time 1-branch idle bypass when no super-step window is open. */
+    if(!g_ss_ctx.window_open) {return;}
+
+    /* Conservative collective overlap scan between active discrete event candidates and the open
+     * super-step core: Path A (distant non-overlapping exterior event) leaves the open window
+     * undisturbed; Path B (overlapping event) cleanly drains/recovers the window to exact native
+     * state BEFORE the native operator mutates any source, gas cell, or particle Type! */
+    const double r_win = std::max(g_ss_ctx.open_r_cut, g_ss_ctx.open_r_mem_max_win) +
+                         2.0 * std::max(g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max);
+    int loc_overlap = 0;
+
+    if(event_kind == ML_SS_EVENT_STARFORM) {
+#ifdef GALSF
+        /* Any interior gas member eligible for star formation -> drain before Type 0->4 conversion */
+        for(int i : g_ss_ctx.member_indices) {
+            if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+            if((double)CellP[i].Density * All.cf_a3inv >= 0.5 * (double)All.PhysDensThresh) {
+                loc_overlap = 1;
+                break;
+            }
+        }
+#endif
+    } else {
+        /* Mechanical feedback (stars), sink accretion (sinks), or RT source injection (stars/sinks):
+         * check active sources against both direct core membership and 3D interaction sphere overlap. */
+        for(int i : ActiveParticleList) {
+            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+            bool is_src = false;
+            if(event_kind == ML_SS_EVENT_MECH_FB)          {is_src = (P[i].Type == 4);}
+            else if(event_kind == ML_SS_EVENT_SINK_SWALLOW) {is_src = (P[i].Type == 5);}
+            else if(event_kind == ML_SS_EVENT_RT_INJECT)    {is_src = (P[i].Type == 4 || P[i].Type == 5);}
+            else                                            {is_src = true;}
+            if(!is_src) {continue;}
+            if((size_t)i < g_ss_ctx.is_inflight.size() && g_ss_ctx.is_inflight[(size_t)i]) {
+                loc_overlap = 1;
+                break;
+            }
+            const double x_ev[3] = {(double)P[i].Pos[0], (double)P[i].Pos[1], (double)P[i].Pos[2]};
+            const double r_ev    = 2.0 * std::max((double)P[i].KernelRadius, (double)ForceSoftening_KernelRadius(i));
+            if(ml_ss_mp::discrete_event_overlaps_window(x_ev, r_ev, g_ss_ctx.open_cert_center, r_win)) {
+                loc_overlap = 1;
+                break;
+            }
+        }
+    }
+
+    int glob_overlap = 0;
+    MPI_Allreduce(&loc_overlap, &glob_overlap, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(!glob_overlap) {
+        /* Path A: distant exterior event does not intersect open core -> stay open undisturbed! */
+        g_ss_ctx.stat_events_bypassed++;
+        return;
+    }
+
+    /* Path B: overlapping discrete event -> interrupt & recover/drain cleanly BEFORE native apply! */
+    g_ss_ctx.stat_events_interrupted++;
+    g_ss_ctx.cross_cut_contact = 1;
+    ml_deploy_signal_interrupt(g_ss_ctx.region_id, ML_DEPLOY_INT_USER);
+    uint64_t gint_ev = 0ULL;
+    const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
+        MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/false, &gint_ev);
+    if(po == ML_DEPLOY_POLL_FATAL_RECOVERY || po == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+        gizmo_request_controlled_stop(7897, "ml_superstep: fatal recovery in discrete event pre-operator fence",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:event_fence");
+        endrun(7897);
+        return;
+    }
+    if(po == ML_DEPLOY_POLL_ROLLED_BACK) {
+        if(!ss_project_recovered_state_collective(g_ss_ctx.rec_was_modeb != 0)) {
+            gizmo_request_controlled_stop(7897, "ml_superstep: conservation projection failed in event pre-operator drain",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:event_fence_proj");
+            endrun(7897);
+            return;
+        }
+        wakeup_sidecar_invalidate();
+        gpu_particles_arena_invalidate();
+        gpu_step_sidx_invalidate();
+        nlr_mode_b_sym_step_cache_invalidate();
+        reconstruct_timebins();
+        make_list_of_active_particles();
+    }
+#else
+    (void)event_kind;
+#endif
+}
+
 void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -9951,7 +10092,7 @@ void ml_superstep_finalize(void)
             printf("ML_SUPERSTEP summary: mode=%d pot=%d windows=%llu modeb=%llu committed=%llu rejected=%llu "
                    "tier2_int=%llu tier1_ho=%llu ood_veto=%llu retrains=%llu "
                    "promoted_parts=%llu max_jump_bins=%d baro_rms=%.4f disk_kz=%.4f vert_slab=%d q_cool=%.6e q_cool_rec=%.6e q_cool_nat=%.6e e_work=%.6e "
-                   "metal_harv=%llu pe_harv=%llu pe_dp=%.3e pe_dE=%.3e wk_int=%llu ti_veto=%llu "
+                   "metal_harv=%llu pe_harv=%llu pe_dp=%.3e pe_dE=%.3e rad_harv=%llu ev_bypass=%llu ev_int=%llu wk_int=%llu ti_veto=%llu "
                    "train_maxrank_ms=%.2f propose_maxrank_ms=%.2f\n",
                    g_ss_ctx.mode, g_ss_ctx.pot_kind,
                    (unsigned long long)g_ss_ctx.stat_windows,
@@ -9967,6 +10108,9 @@ void ml_superstep_finalize(void)
                    (unsigned long long)g_ss_ctx.stat_metal_harvested,
                    (unsigned long long)g_ss_ctx.stat_pe_harvested,
                    g_ss_ctx.stat_pe_dp_sum, g_ss_ctx.stat_pe_dE_sum,
+                   (unsigned long long)g_ss_ctx.stat_rad_harvested,
+                   (unsigned long long)g_ss_ctx.stat_events_bypassed,
+                   (unsigned long long)g_ss_ctx.stat_events_interrupted,
                    (unsigned long long)g_ss_ctx.stat_wakeup_interrupts,
                    (unsigned long long)g_ss_ctx.stat_cool_ti_vetoes,
                    max_train_ms, max_prop_ms);
@@ -9978,6 +10122,7 @@ void ml_superstep_finalize(void)
     }
     if(g_ss_ctx.cc_keys_uvm) {gizmo_gpu_free_shared(g_ss_ctx.cc_keys_uvm); g_ss_ctx.cc_keys_uvm = nullptr; g_ss_ctx.cc_keys_cap = 0; g_ss_ctx.cc_keys_cnt = 0;}
     if(g_ss_ctx.cc_pe_uvm)   {gizmo_gpu_free_shared(g_ss_ctx.cc_pe_uvm);   g_ss_ctx.cc_pe_uvm   = nullptr;}
+    if(g_ss_ctx.cc_rad_uvm)  {gizmo_gpu_free_shared(g_ss_ctx.cc_rad_uvm);  g_ss_ctx.cc_rad_uvm  = nullptr; g_ss_ctx.cc_rad_bins = 0;}
     g_ss_ctx.d_source_mask_ptr.reset();
     g_ss_ctx.fg_exec_ptr.reset();
 #endif

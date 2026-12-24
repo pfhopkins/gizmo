@@ -78,8 +78,7 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     defined(CHIMES) || defined(COOL_GRACKLE) || defined(COOL_MOLECFRAC_NONEQM)
     f.unowned_thermal = true;
 #endif
-#if defined(MAGNETIC) || defined(RADTRANSFER) || defined(GALSF) || \
-    defined(SINK_PARTICLES) || defined(TURB_DRIVING) || defined(COSMIC_RAY_FLUID) || \
+#if defined(MAGNETIC) || defined(TURB_DRIVING) || defined(COSMIC_RAY_FLUID) || \
     defined(COSMIC_RAYS)
     f.unowned_mhd_rt_fb = true;
 #endif
@@ -94,8 +93,7 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     defined(BOX_SHEARING) || defined(TRANSPORT_SUBCYCLE) || defined(CBE_INTEGRATOR)
     f.unowned_ags_solid_sub = true;
 #endif
-#if defined(PMGRID) || defined(PERIODIC) || (defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) || \
-    defined(FREEZE_HYDRO) || defined(GRAVITY_ANALYTIC) || defined(HERMITE_INTEGRATION) || \
+#if defined(FREEZE_HYDRO) || defined(GRAVITY_ANALYTIC) || defined(HERMITE_INTEGRATION) || \
     defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(STELLAR_DILATION_LOCAL_FRAME) || \
     defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || \
     (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) || \
@@ -474,6 +472,8 @@ static inline bool project_collective_conservation_core(
         return false;
     }
     if(allow_kinetic_closure) {
+        /* Uniform velocity scaling would break exact L_z closure from Step B -> enforce mutual exclusion! */
+        if(axisym_z) {return false;}
         /* Radiatively cooled continuous-cut regime (U1 << |E0|): require intra-core mechanical
          * residual |dE_res - Ew| <= 2e-3 |E0| AND total |dE_res| <= 5e-3 |E0| AND |fac2 - 1| <= 1e-2
          * (<= 0.5% velocity adjustment) so real cross-cut energy flux Ew is conserved without
@@ -679,6 +679,34 @@ static inline PreKickBranch select_pre_kick_branch(int pending_recovery_unmask_g
     if(!window_open_modeb)           {return PREKICK_BRANCH_NONE;}
     if(pending_modeb_e2_close)       {return PREKICK_BRANCH_A_ENDPOINT;}
     return PREKICK_BRANCH_B_INTERMED;
+}
+
+/* ============================================================================
+ * 8b. Periodic PMGRID Alignment & Discrete Event Pre-Operator Overlap Contract
+ * ============================================================================ */
+
+/* Clamp candidate window end tick against All.PM_Ti_endstep so a super-step window
+ * never spans past a long-range PM mesh force update (Mode A: <= PM_Ti_endstep;
+ * Mode B: strictly < PM_Ti_endstep when PM_Ti_endstep > ti_cur). */
+static inline int64_t clamp_window_end_for_pmgrid(int64_t ti_cur, int64_t ti_end_cand,
+                                                  int64_t pm_ti_endstep, bool is_mode_b)
+{
+    if(pm_ti_endstep <= ti_cur) {return ti_end_cand;}
+    const int64_t pm_lim = is_mode_b ? (pm_ti_endstep - 1) : pm_ti_endstep;
+    return (ti_end_cand > pm_lim) ? pm_lim : ti_end_cand;
+}
+
+/* Conservative 3D sphere overlap test between a discrete event source/candidate at x_ev
+ * (with interaction/search radius r_ev >= 0) and an open super-step core centered at x_win
+ * with bounding radius r_win >= 0. Returns true iff the event could touch the open core. */
+static inline bool discrete_event_overlaps_window(const double x_ev[3], double r_ev,
+                                                  const double x_win[3], double r_win)
+{
+    const double dx = x_ev[0] - x_win[0];
+    const double dy = x_ev[1] - x_win[1];
+    const double dz = x_ev[2] - x_win[2];
+    const double r_sum = ((r_ev > 0.0) ? r_ev : 0.0) + ((r_win > 0.0) ? r_win : 0.0);
+    return (dx * dx + dy * dy + dz * dz) <= (r_sum * r_sum);
 }
 
 /* ============================================================================
@@ -893,8 +921,9 @@ static inline bool self_test_all(MPI_Comm comm)
             if(project_collective_conservation_core(
                    4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_d, u1_d, w0_d, duc_d,
                    z3, z3, z3, z3, 0.0, /*axisym_z=*/true, 0.001, comm)) {ok = 0;}
-            /* (b2) Cooled kinetic closure: rejects >0.2% mechanical error (0.77% -> VETO),
-             * and closes <=0.2% quadrature-level residual (~0.09%) while preserving cold u1! */
+            /* (b2) Cooled kinetic closure: verifies >0.2% mechanical error rejection, <=0.2% exact
+             * energy closure preserving cold u1, nonzero Ew separation of rel_mech vs rel_e,
+             * |fac2-1|>1% rejection, and axisym_z mutual exclusion! */
             {
                 double v1_big[4][3] = {{0, 1.422, 0}, {0, -1.422, 0}, {0, 0.705, 0}, {0, -0.705, 0}};
                 double u1_big[4]    = {0.00125, 0.00125, 0.00125, 0.00125};
@@ -902,12 +931,43 @@ static inline bool self_test_all(MPI_Comm comm)
                        4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_big, u1_big, w0_d, duc_d,
                        z3, z3, z3, z3, 0.0, /*axisym_z=*/false, 0.001, comm, /*allow_kinetic_closure=*/true)) {ok = 0;}
 
+                /* Mutual exclusion: axisym_z=true + allow_kinetic_closure=true MUST reject */
+                double v1_ax[4][3] = {{0, 1.4150, 0}, {0, -1.4150, 0}, {0, 0.70710678, 0}, {0, -0.70710678, 0}};
+                double u1_ax[4]    = {0.00125, 0.00125, 0.00125, 0.00125};
+                if(project_collective_conservation_core(
+                       4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_ax, u1_ax, w0_d, duc_d,
+                       z3, z3, z3, z3, 0.0, /*axisym_z=*/true, 0.001, comm, /*allow_kinetic_closure=*/true)) {ok = 0;}
+
+                /* Positive case: closes exact total energy to 1e-12 while leaving cold u1 unchanged */
                 double v1_k[4][3] = {{0, 1.4150, 0}, {0, -1.4150, 0}, {0, 0.70710678, 0}, {0, -0.70710678, 0}};
                 double u1_k[4]    = {0.00125, 0.00125, 0.00125, 0.00125};
                 if(!project_collective_conservation_core(
                        4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_k, u1_k, w0_d, duc_d,
                        z3, z3, z3, z3, 0.0, /*axisym_z=*/false, 0.001, comm, /*allow_kinetic_closure=*/true)) {ok = 0;}
                 if(fabs(u1_k[0] - 0.00125) > 1.0e-15) {ok = 0;}
+                double e0_k = 0.0, e1_k = 0.0;
+                for(int q = 0; q < 4; q++) {
+                    e0_k += m_d[q] * (0.5 * (v0_d[q][0]*v0_d[q][0] + v0_d[q][1]*v0_d[q][1]) + w0_d[q] + u0_d[q]);
+                    e1_k += m_d[q] * (0.5 * (v1_k[q][0]*v1_k[q][0] + v1_k[q][1]*v1_k[q][1]) + w0_d[q] + u1_k[q]);
+                }
+                if(fabs(e1_k - e0_k) > 1.0e-12) {ok = 0;}
+
+                /* Nonzero Ew separating rel_mech (0.09% <= 0.2%) from rel_e (0.35% <= 0.5%) -> MUST PASS */
+                double v1_ew[4][3] = {{0, 1.4150, 0}, {0, -1.4150, 0}, {0, 0.70710678, 0}, {0, -0.70710678, 0}};
+                double u1_ew[4]    = {0.00125, 0.00125, 0.00125, 0.00125};
+                const double ew_sep = -0.006 * (double)n_ranks;
+                if(!project_collective_conservation_core(
+                       4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_ew, u1_ew, w0_d, duc_d,
+                       z3, z3, z3, z3, ew_sep, /*axisym_z=*/false, 0.001, comm, /*allow_kinetic_closure=*/true)) {ok = 0;}
+
+                /* |fac2 - 1| > 1% rejection even when rel_e <= 0.5% (cold low-T_rel system: T_rel=0.05, |E0|=5.0, dE=-0.002 -> rel_e=0.04% but |fac2-1|=4% > 1% -> VETO!) */
+                const double v0_lo[2][3] = {{0, 0.22360679775, 0}, {0, -0.22360679775, 0}};
+                double v1_lo[2][3]       = {{0, 0.22803508502, 0}, {0, -0.22803508502, 0}};
+                const double w_lo[2] = {-2.5, -2.5}, u_lo0[2] = {0.00125, 0.00125};
+                double u_lo1[2] = {0.00125, 0.00125};
+                if(project_collective_conservation_core(
+                       2, m_c, g_c, bh_c, x_sgn, v0_lo, u_lo0, w_lo, x_sgn, v1_lo, u_lo1, w_lo, duc_z2,
+                       z3, z3, z3, z3, 0.0, /*axisym_z=*/false, 0.001, comm, /*allow_kinetic_closure=*/true)) {ok = 0;}
             }
             /* Signed |E0| test: T0=2.0, W0=-2.2, U0=0.4 -> E0=+0.2 (|E0|=0.2, sum=4.6); dE_res=-0.01 (5% of |E0|, 0.2% of sum) -> VETO! */
             const double w_sgn[2] = {-1.1, -1.1}, u_sgn0[2] = {0.2, 0.2};
@@ -1034,6 +1094,31 @@ static inline bool self_test_all(MPI_Comm comm)
         if(select_pre_kick_branch(1, 0, 0) != PREKICK_BRANCH_R_RECOVERY) {ok = 0;}
         if(select_pre_kick_branch(0, 1, 1) != PREKICK_BRANCH_A_ENDPOINT) {ok = 0;}
         if(select_pre_kick_branch(0, 0, 1) != PREKICK_BRANCH_B_INTERMED) {ok = 0;}
+    }
+
+    /* Test 8: Periodic PMGRID window alignment contract (Mode A: ti_end <= PM_Ti_endstep;
+     * Mode B: ti_end < PM_Ti_endstep when PM_Ti_endstep > ti_cur so PM mesh rebuild never sees stale open window). */
+    {
+        if(clamp_window_end_for_pmgrid(1000, 5000, 3000, /*is_mode_b=*/false) != 3000) {ok = 0;}
+        if(clamp_window_end_for_pmgrid(1000, 5000, 3000, /*is_mode_b=*/true)  != 2999) {ok = 0;}
+        if(clamp_window_end_for_pmgrid(1000, 2000, 3000, /*is_mode_b=*/true)  != 2000) {ok = 0;}
+        if(clamp_window_end_for_pmgrid(3000, 5000, 3000, /*is_mode_b=*/true)  != 5000) {ok = 0;}
+    }
+
+    /* Test 9: Discrete event pre-operator overlap fence (Path A distant exterior SN bypass vs
+     * Path B overlapping SN / interior star-formation pre-mutation drain). */
+    {
+        const double xc[3] = {10.0, 20.0, 30.0};
+        const double r_win = 1.5;
+        /* Path A: distant SN at r=12.0 with influence radius 2.0 -> 12.0 > 1.5 + 2.0 -> bypass (false) */
+        const double x_far[3] = {22.0, 20.0, 30.0};
+        if(discrete_event_overlaps_window(x_far, 2.0, xc, r_win)) {ok = 0;}
+        /* Path B: overlapping SN at r=3.0 with influence radius 2.0 -> 3.0 <= 1.5 + 2.0 -> interrupt (true) */
+        const double x_near[3] = {13.0, 20.0, 30.0};
+        if(!discrete_event_overlaps_window(x_near, 2.0, xc, r_win)) {ok = 0;}
+        /* Path B: interior SF cell at r=0.5 -> interrupt (true) */
+        const double x_in[3] = {10.5, 20.0, 30.0};
+        if(!discrete_event_overlaps_window(x_in, 0.0, xc, r_win)) {ok = 0;}
     }
 
     int all_ok = 0;

@@ -201,11 +201,21 @@ struct MlCrossCutKey {
 };
 
 struct MlCrossCutFluxView {
-    const MlCrossCutKey *keys;     /* sorted global core member keys (shared/UVM) */
+    const MlCrossCutKey *keys;        /* sorted global core member keys (shared/UVM) */
     int                  n_keys;
-    double               xc[3];    /* open core center */
-    double               rb2;      /* fast spatial prefilter radius^2 */
-    double              *pe_accum; /* 4 doubles [dp_x, dp_y, dp_z, dE] (shared/UVM), nullptr if idle */
+    double               xc[3];       /* open core center */
+    double               rb2;         /* fast spatial prefilter radius^2 */
+    double              *pe_accum;    /* 4 doubles [dp_x, dp_y, dp_z, dE] (shared/UVM), nullptr if idle */
+    double              *rad_e_accum; /* N_RT_FREQ_BINS doubles [dE_rad_band] (shared/UVM), nullptr if idle/!RT */
+    int                  n_rad_bins;
+};
+
+enum MlSsEventKind : int {
+    ML_SS_EVENT_MECH_FB      = 1,
+    ML_SS_EVENT_STARFORM     = 2,
+    ML_SS_EVENT_SINK_SWALLOW = 3,
+    ML_SS_EVENT_RT_INJECT    = 4,
+    ML_SS_EVENT_MERGE_SPLIT  = 5
 };
 
 #ifdef KOKKOS_INLINE_FUNCTION
@@ -243,6 +253,7 @@ void ml_superstep_clear_closing_suppression(void);
 void ml_superstep_before_opening_kick(void);
 void ml_superstep_arm_drift_after_opening_kick(void);
 void ml_superstep_before_closing_kick(void);
+void ml_superstep_before_discrete_event(int event_kind);
 void ml_superstep_end_of_step(void);
 
 /* Stage 4.1 Layer-B density trial-radius & pre/post-density separation hooks (0 overhead when inactive). */

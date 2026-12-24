@@ -33,6 +33,7 @@
 #include "../ml/ml_engine.h"
 #include "../ml/ml_deploy_engine.h"
 #include "../ml/ml_op_cooling.h"
+#include "../ml/ml_op_rt.h"
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
@@ -154,6 +155,7 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
     ml_superstep_finalize();
 #endif
     ml_op_cooling_finalize();
+    ml_op_rt_finalize();
     ml_engine_release_device_pools();
 #endif
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
@@ -867,6 +869,9 @@ void run(void)
         LEDGER_STEP("pre_mech_feedback");
         if(mechanical_fb_this_step)
         {
+#ifdef ML_SUPERSTEP
+            ml_superstep_before_discrete_event(ML_SS_EVENT_MECH_FB);
+#endif
             mechanical_fb_calc_toplevel();
             gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb"); cpu_charge(CPU_SNIIHEATING, measure_time());
         }
@@ -1055,6 +1060,9 @@ void calculate_non_standard_physics(void)
     if(All.Dt_Since_LastFBCalc_Gyr >= All.Dt_Min_Between_FBCalc_Gyr)
 #endif
     {
+#ifdef ML_SUPERSTEP
+        ml_superstep_before_discrete_event(ML_SS_EVENT_SINK_SWALLOW);
+#endif
         sink_accretion();
 #ifdef SINK_WIND_SPAWN
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
@@ -1097,7 +1105,12 @@ void calculate_non_standard_physics(void)
         flag = Flag_FullStep; /* for continous injection, requires all sources and gas be active synchronously or else 2x-counts */
 #endif
 #if !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)
-        if(flag) {rt_source_injection();} /* source injection into neighbor gas particles (only on full timesteps, if using non-discrete scheme) */
+        if(flag) {
+#ifdef ML_SUPERSTEP
+            ml_superstep_before_discrete_event(ML_SS_EVENT_RT_INJECT);
+#endif
+            rt_source_injection();
+        } /* source injection into neighbor gas particles (only on full timesteps, if using non-discrete scheme) */
 #endif
     }
 #endif
@@ -1237,7 +1250,12 @@ void calculate_non_standard_physics(void)
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
         flag = Flag_FullStep;
 #endif
-        if(flag) {rt_source_injection();}
+        if(flag) {
+#ifdef ML_SUPERSTEP
+            ml_superstep_before_discrete_event(ML_SS_EVENT_RT_INJECT);
+#endif
+            rt_source_injection();
+        }
     }
     gizmo_exit_bad_stop_if_requested("run:after_rt_source_injection"); cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif
@@ -1248,6 +1266,9 @@ void calculate_non_standard_physics(void)
 #endif
 #ifdef GALSF /* star/sink particle formation */
     LEDGER_STEP("pre_star_formation");
+#ifdef ML_SUPERSTEP
+    ml_superstep_before_discrete_event(ML_SS_EVENT_STARFORM);
+#endif
     star_formation_parent_routine(); // top-level star formation routine (because this involves common particle conversions, want to keep this at end of this subroutine) //
     LEDGER_STEP("post_star_formation");
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling

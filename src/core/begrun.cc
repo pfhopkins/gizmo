@@ -21,6 +21,7 @@
 #include "../ml/ml_engine.h"
 #include "../ml/ml_deploy_engine.h"
 #include "../ml/ml_op_cooling.h"
+#include "../ml/ml_op_rt.h"
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
@@ -377,6 +378,14 @@ void begrun(void)
                                     __FILE__, __LINE__, __FUNCTION__);
     }
   ml_op_cooling_set_mode(g_ml_cooling_op_mode_param);
+#ifdef COOLING
+  if(g_ml_cooling_op_mode_param != 0 && !ml_op_cooling_standalone_enabled() && ThisTask == 0)
+    {
+      printf("WARNING: MLCoolingOpMode=%d requested, but standalone ML cooling is unsupported for this compile/comoving configuration; running exact Native cooling.\n",
+             g_ml_cooling_op_mode_param);
+      fflush(stdout);
+    }
+#endif
   bool need_ml_cool_op = (g_ml_cooling_op_mode_param != 0);
 #ifdef ML_SUPERSTEP
   if(g_ml_superstep_mode_param == 1) {need_ml_cool_op = true;}
@@ -384,6 +393,20 @@ void begrun(void)
   if(need_ml_cool_op && !ml_op_cooling_init())
     {
       gizmo_request_controlled_stop(7888, "begrun: failed to register ML_OP_COOLING operator",
+                                    __FILE__, __LINE__, __FUNCTION__);
+    }
+  ml_op_rt_set_mode(g_ml_rt_op_mode_param);
+#ifdef RADTRANSFER
+  if(g_ml_rt_op_mode_param != 0 && !ml_op_rt_standalone_enabled() && ThisTask == 0)
+    {
+      printf("WARNING: MLRtOpMode=%d requested, but standalone ML RT chemistry is unsupported for this compile configuration; running exact Native RT.\n",
+             g_ml_rt_op_mode_param);
+      fflush(stdout);
+    }
+#endif
+  if(g_ml_rt_op_mode_param != 0 && !ml_op_rt_init())
+    {
+      gizmo_request_controlled_stop(7888, "begrun: failed to register ML_OP_RT operator",
                                     __FILE__, __LINE__, __FUNCTION__);
     }
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
@@ -2005,6 +2028,9 @@ void read_parameter_file(char *fname)
 #ifdef ML_NEURAL_POTENTIAL
       strcpy(tag[nt], "MLCoolingOpMode");
       addr[nt] = &g_ml_cooling_op_mode_param;
+      id[nt++] = INT;
+      strcpy(tag[nt], "MLRtOpMode");
+      addr[nt] = &g_ml_rt_op_mode_param;
       id[nt++] = INT;
 #endif
 #ifdef ML_SUPERSTEP
@@ -3780,6 +3806,7 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef ML_NEURAL_POTENTIAL
                 if(strcmp("MLCoolingOpMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to Native GIZMO cooling (=%d; 0=Native, 1=Engine 1 on-the-fly thermochemistry) \n",tag[i],alternate_tag[i],g_ml_cooling_op_mode_param); continue;}
+                if(strcmp("MLRtOpMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to Native GIZMO RT chemistry (=%d; 0=Native, 1=Engine 1 on-the-fly RT operator) \n",tag[i],alternate_tag[i],g_ml_rt_op_mode_param); continue;}
 #endif
 #ifdef ML_SUPERSTEP
                 if(strcmp("MLSuperstepMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to Native GIZMO (=%d; 0=Native, 1=Neural, 2=Classical KDK, 3=Classical Fast Map) \n",tag[i],alternate_tag[i],g_ml_superstep_mode_param); continue;}
@@ -4070,6 +4097,7 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef ML_NEURAL_POTENTIAL
     MPI_Bcast(&g_ml_cooling_op_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&g_ml_rt_op_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
 #endif
 #ifdef ML_SUPERSTEP
     MPI_Bcast(&g_ml_superstep_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
