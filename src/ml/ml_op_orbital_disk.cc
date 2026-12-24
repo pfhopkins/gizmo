@@ -42,7 +42,7 @@ bool ml_ss_evolve_disk_vert_slab_host(
     if(!vs.valid || vs.n_shells <= 0) {return false;}
     vs.dt_solved = dt_w;
     const double gam1 = ML_SS_GAS_GAMMA - 1.0;
-    constexpr int MAX_SLAB_STEPS = 80000;
+    constexpr int MAX_SLAB_STEPS = 400000;
     for(int b = 0; b < vs.n_shells; b++) {
         const double H0   = vs.H0[b];
         const double vH0  = vs.vH0[b];
