@@ -718,36 +718,30 @@ bool ml_op_rt_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out
 
 bool ml_op_rt_eval_superstep_batch(const int *p_idx, int ng, double dt_w,
                                    const double *rad_e_cross_band,
+                                   double m_gas_glob,
                                    double *du_rad_out)
 {
     if(ng <= 0) {return true;}
     if(!(dt_w > 0.0) || !std::isfinite(dt_w)) {return false;}
 
     /* 1. Distribute any cross-cut per-band photon energy ledger credits conservatively
-     *    across interior gas cells weighted by cell mass (preserving global per-band energy). */
+     *    across interior gas cells weighted by cell mass (strictly MPI-free!). */
 #if defined(RT_EVOLVE_ENERGY)
-    if(rad_e_cross_band != nullptr) {
-        double m_loc = 0.0, m_glob = 0.0;
+    if(rad_e_cross_band != nullptr && m_gas_glob > 1.0e-30) {
         for(int g = 0; g < ng; g++) {
             const int i = p_idx[g];
-            if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0) {m_loc += (double)P[i].Mass;}
-        }
-        MPI_Allreduce(&m_loc, &m_glob, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        if(m_glob > 1.0e-30) {
-            for(int g = 0; g < ng; g++) {
-                const int i = p_idx[g];
-                if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
-                const double w = (double)P[i].Mass / m_glob;
-                for(int b = 0; b < N_RT_FREQ_BINS; b++) {
-                    const double e_new = std::max(0.0, (double)CellP[i].Rad_E_gamma[b] + w * rad_e_cross_band[b]);
-                    CellP[i].Rad_E_gamma[b]      = (MyFloat)e_new;
-                    CellP[i].Rad_E_gamma_Pred[b] = (MyFloat)e_new;
-                }
+            if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+            const double w = (double)P[i].Mass / m_gas_glob;
+            for(int b = 0; b < N_RT_FREQ_BINS; b++) {
+                const double e_new = std::max(0.0, (double)CellP[i].Rad_E_gamma[b] + w * rad_e_cross_band[b]);
+                CellP[i].Rad_E_gamma[b]      = (MyFloat)e_new;
+                CellP[i].Rad_E_gamma_Pred[b] = (MyFloat)e_new;
             }
         }
     }
 #else
     (void)rad_e_cross_band;
+    (void)m_gas_glob;
 #endif
 
     /* 2. Advance local multi-band radiation absorption/re-emission & Eddington tensor over dt_w

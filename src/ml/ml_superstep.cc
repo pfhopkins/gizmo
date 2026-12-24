@@ -186,6 +186,7 @@ struct MlSsLiveCtx
     double                   open_dt_phys  = 0.0;
     double                   open_r_cut    = 1.0;
     double                   open_m_core   = 1.0;
+    double                   open_m_gas_core = 0.0;
     double                   open_eps_core = 1.0e-3;
     double                   open_x_com[3] = {0.0, 0.0, 0.0};
     double                   open_v_com[3] = {0.0, 0.0, 0.0};
@@ -2110,7 +2111,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             for(int b = 0; b < nb; b++) {rad_glob[b] = c->cc_rad_accum_tot[b]; c->cc_rad_accum_tot[b] = 0.0;}
 #endif
             (void)ml_op_rt_eval_superstep_batch(committed_gas_idx.data(), (int)committed_gas_idx.size(),
-                                                c->open_dt_phys, rad_glob, nullptr);
+                                                c->open_dt_phys, rad_glob, c->open_m_gas_core, nullptr);
         }
 #endif
 #ifdef COOLING
@@ -6718,8 +6719,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             R_CUT = 0.25;
         }
 
-        /* 2. Exact mass-weighted core COM (X_COM, V_COM, A_COM, M_core) over all particles in r <= R_CUT */
-        double loc_mom[10] = {0.0}, glob_mom[10] = {0.0};
+        /* 2. Exact mass-weighted core COM (X_COM, V_COM, A_COM, M_core, M_gas_core) over all particles in r <= R_CUT */
+        double loc_mom[11] = {0.0}, glob_mom[11] = {0.0};
         int loc_min_in = TIMEBINS, loc_min_ext = TIMEBINS, loc_n_in = 0, loc_n_ext = 0, loc_in_inactive = 0;
         for(int i = 0; i < NumPart; i++) {
             const double dx = P[i].Pos[0] - anc_pos[0], dy = P[i].Pos[1] - anc_pos[1], dz = P[i].Pos[2] - anc_pos[2];
@@ -6728,6 +6729,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             if(r2 <= R_CUT * R_CUT) {
                 const double m = (double)P[i].Mass;
                 loc_mom[0] += m;
+                if(P[i].Type == 0) {loc_mom[10] += m;}
                 loc_mom[1] += m * P[i].Pos[0]; loc_mom[2] += m * P[i].Pos[1]; loc_mom[3] += m * P[i].Pos[2];
                 loc_mom[4] += m * P[i].Vel[0]; loc_mom[5] += m * P[i].Vel[1]; loc_mom[6] += m * P[i].Vel[2];
                 loc_mom[7] += m * (P[i].GravAccel[0]
@@ -6758,7 +6760,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 loc_n_ext++;
             }
         }
-        MPI_Allreduce(loc_mom, glob_mom, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_mom, glob_mom, 11, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_min_in,      &glob_min_in_bin,  1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_min_ext,     &glob_min_ext_bin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_n_in,        &glob_n_in,        1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -6768,6 +6770,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         if(!(glob_mom[0] > 0.0) || glob_n_in < 32 || (has_clean_gap && glob_in_inactive > 0)) {return;}
 
         m_core = glob_mom[0];
+        g_ss_ctx.open_m_gas_core = glob_mom[10];
         g_ss_ctx.open_anchor_n_other = anc_is_bh ? std::max(0, glob_n_in - 1) : glob_n_in;
         g_ss_ctx.open_anchor_m_other = anc_is_bh ? std::max(0.0, m_core - g_ss_ctx.open_anchor_mass) : m_core;
         for(int d = 0; d < 3; d++) {
