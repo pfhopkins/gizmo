@@ -22,9 +22,6 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
-#ifdef ML_NEURAL_POTENTIAL
-#include "../ml/ml_op_rt.h"
-#endif
 
 
 #ifdef RT_CHEM_PHOTOION
@@ -312,13 +309,6 @@ void rt_chem_gpu_buffers_release(void)
 void rt_update_chemistry(void)
 {
     const int n_active = (int) ActiveParticleList.size();
-#ifdef ML_NEURAL_POTENTIAL
-    /* Collective pre-step training/audit hook MUST run before any rank-local bad_alloc or
-     * n_active==0 early return to guarantee zero MPI deadlock. */
-    if(ml_op_rt_standalone_enabled()) {
-        ml_op_rt_prepare_standalone_step(nullptr, n_active);
-    }
-#endif
     const size_t index_bytes = (size_t) n_active * sizeof(int);
     const bool in_place = gpu_domain_takes(n_active);
     bool in_place_done = false;
@@ -329,24 +319,13 @@ void rt_update_chemistry(void)
         {
             if(gizmo_gpu_copy_to_device_staged(indices, ActiveParticleList.data(), index_bytes))
             {
-                int n_run = n_active;
-#ifdef ML_NEURAL_POTENTIAL
-                if(ml_op_rt_standalone_enabled() && n_run > 0) {
-                    int n_ood = n_run;
-                    if(ml_op_rt_apply_standalone_device(indices, n_run, &n_ood)) {
-                        n_run = n_ood;
-                    }
-                }
-#endif
                 particle_data *pp = P;
                 gas_cell_data *cell = CellP;
                 try {
                     GIZMO_GPU_ENSURE_ALL_FRESH();
-                    if(n_run > 0) {
-                        gizmo_gpu_kernel_launch("rt_chem_in_place", n_run, KOKKOS_LAMBDA(int j) {
-                            rt_update_chemistry_for_particle(indices[j], pp, cell);
-                        });
-                    }
+                    gizmo_gpu_kernel_launch("rt_chem_in_place", n_active, KOKKOS_LAMBDA(int j) {
+                        rt_update_chemistry_for_particle(indices[j], pp, cell);
+                    });
                     in_place_done = true;
                 } catch(...) {
                     try {Kokkos::fence("rt_chem_in_place_recover");}
@@ -417,15 +396,6 @@ void rt_update_chemistry(void)
         for(int i : ActiveParticleList) {if(P[i].Type == 0) chem_indices.push_back(i);}
     }
     int N_active = (int) chem_indices.size();
-#ifdef ML_NEURAL_POTENTIAL
-    if(ml_op_rt_standalone_enabled() && N_active > 0) {
-        int n_ood = N_active;
-        if(ml_op_rt_apply_standalone_host(chem_indices.data(), N_active, &n_ood)) {
-            chem_indices.resize((size_t)n_ood);
-            N_active = n_ood;
-        }
-    }
-#endif
     if(N_active == 0) return;
 
     if(!in_place_done && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active))

@@ -497,89 +497,101 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
 }
 
 /* Periodic exact in-place spot-check audit: evaluates exact native DoCooling on a stratified
- * sample of live gas cells and retires the standalone model if unmodeled drift occurs. */
+ * sample of live gas cells and retires the standalone model if unmodeled drift occurs.
+ * Strictly collective: EVERY rank reaches MPI_Allreduce (zero rank-local early-return deadlock)
+ * and fails closed on any lease/param/exact-eval error or insufficient sample count. */
 static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
 {
-    if(!g_cool_ctx.published_sa || g_cool_ctx.op_id < 0) {return false;}
-    MlModelIdentity id_cl{};
-    MlModelLease l_cl{};
-    if(!ml_engine_get_published_identity(g_cool_ctx.op_id, 0, id_cl) ||
-       !ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, 0, nullptr, id_cl, l_cl, true)) {
-        return false;
-    }
-    std::vector<double> cpar(l_cl.arch.n_params, 0.0);
-    const bool got_p = ml_engine_copy_leased_params_host(l_cl, cpar.data(), l_cl.arch.n_params);
-    (void)ml_engine_release_lease_raw(l_cl, nullptr);
-    if(!got_p) {return false;}
+    double loc_err[4] = {0.0, 0.0, 0.0, 0.0}; /* [sum_e_xi2, sum_e_ne2, count, fail_flag] */
+    double glob_err[4] = {0.0, 0.0, 0.0, 0.0};
 
-    const MlCoolNormBox norm = g_cool_ctx.norm_sa;
-    std::vector<int> idx;
-    std::vector<double> u0v, rhov, dtv, ne0v, duhv, u1_ml, ne1_ml;
-    const int step = std::max(1, N_gas / 32);
-    for(int i = 0; i < N_gas && (int)idx.size() < 32; i += step) {
-        if(P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
-        const double dtime = get_particle_timestep_in_physical(i, P);
-        if(!(dtime > 0.0)) {continue;}
-        const double uold  = DMAX(norm.u_min, (double)CellP[i].InternalEnergy);
-        const double rho_p = (double)CellP[i].Density * All.cf_a3inv;
-        const double duh   = cool_compute_unsplit_du_hydro(i, P, CellP, dtime);
-        if(!(rho_p > 0.0) || !std::isfinite(duh) || fabs(duh) > 2.0 * uold) {continue;}
-#ifdef METALS
-        const double z0 = DMAX(0.0, (double)P[i].Metallicity[0]);
-#else
-        const double z0 = 0.02;
-#endif
-        const double ne0 = DMAX(0.0, DMIN(2.0, (double)CellP[i].Ne));
-        const double xraw[ML_COOL_IN_DIM] = {
-            log(rho_p / norm.ref_rho),
-            cool_u_to_xi(uold, norm.u_min),
-            log((z0 + 1.0e-4) / 0.02),
-            log((dtime + 1.0e-12) / norm.ref_dt),
-            ne0,
-            asinh(duh / uold)
-        };
-        double xin[ML_COOL_IN_DIM];
-        bool in_box = true;
-        for(int d = 0; d < ML_COOL_IN_DIM; d++) {
-            xin[d] = (xraw[d] - norm.mid[d]) / norm.half[d];
-            if(!std::isfinite(xin[d]) || fabs(xin[d]) > norm.ood_box) {in_box = false; break;}
+    std::vector<double> cpar;
+    bool ready = (g_cool_ctx.published_sa != 0 && g_cool_ctx.op_id >= 0);
+    if(ready) {
+        MlModelIdentity id_cl{};
+        MlModelLease l_cl{};
+        if(ml_engine_get_published_identity(g_cool_ctx.op_id, 0, id_cl) &&
+           ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, 0, nullptr, id_cl, l_cl, true)) {
+            cpar.assign(l_cl.arch.n_params, 0.0);
+            ready = ml_engine_copy_leased_params_host(l_cl, cpar.data(), l_cl.arch.n_params);
+            (void)ml_engine_release_lease_raw(l_cl, nullptr);
+        } else {
+            ready = false;
         }
-        if(!in_box) {continue;}
-        double yout[2] = {0.0, 0.0};
-        cool_mlp_eval_dev(cpar.data(), xin, yout);
-        const double u_post = DMAX(norm.u_min, uold + duh);
-        const double xi1    = cool_u_to_xi(u_post, norm.u_min) + yout[0];
-        if(!std::isfinite(xi1) || !std::isfinite(yout[1])) {continue;}
-        idx.push_back(i);
-        u0v.push_back(uold);
-        rhov.push_back((double)CellP[i].Density);
-        dtv.push_back(dtime);
-        ne0v.push_back(ne0);
-        duhv.push_back(duh);
-        u1_ml.push_back(cool_xi_to_u(xi1, norm.u_min));
-        ne1_ml.push_back(DMAX(0.0, DMIN(1.5, yout[1])));
     }
-    const int n_chk = (int)idx.size();
-    double loc_err[3] = {0.0, 0.0, 0.0}, glob_err[3] = {0.0, 0.0, 0.0};
-    if(n_chk > 0) {
-        std::vector<double> u1_ex((size_t)n_chk, 0.0), ne1_ex((size_t)n_chk, 0.0);
-        if(ml_cooling_eval_exact_batch(n_chk, idx.data(), u0v.data(), rhov.data(),
-                                       dtv.data(), ne0v.data(), u1_ex.data(), ne1_ex.data(),
-                                       nullptr, nullptr, duhv.data())) {
-            for(int q = 0; q < n_chk; q++) {
-                const double e_xi = cool_u_to_xi(u1_ml[(size_t)q], norm.u_min) -
-                                    cool_u_to_xi(u1_ex[(size_t)q], norm.u_min);
-                const double e_ne = ne1_ml[(size_t)q] - ne1_ex[(size_t)q];
-                if(std::isfinite(e_xi) && std::isfinite(e_ne)) {
-                    loc_err[0] += e_xi * e_xi;
-                    loc_err[1] += e_ne * e_ne;
-                    loc_err[2] += 1.0;
+    if(!ready) {
+        loc_err[3] = 1.0;
+    } else {
+        const MlCoolNormBox norm = g_cool_ctx.norm_sa;
+        std::vector<int> idx;
+        std::vector<double> u0v, rhov, dtv, ne0v, duhv, u1_ml, ne1_ml;
+        const int step = std::max(1, N_gas / 32);
+        for(int i = 0; i < N_gas && (int)idx.size() < 32; i += step) {
+            if(P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+            const double dtime = get_particle_timestep_in_physical(i, P);
+            if(!(dtime > 0.0)) {continue;}
+            const double uold  = DMAX(norm.u_min, (double)CellP[i].InternalEnergy);
+            const double rho_p = (double)CellP[i].Density * All.cf_a3inv;
+            const double duh   = cool_compute_unsplit_du_hydro(i, P, CellP, dtime);
+            if(!(rho_p > 0.0) || !std::isfinite(duh) || fabs(duh) > 2.0 * uold) {continue;}
+#ifdef METALS
+            const double z0 = DMAX(0.0, (double)P[i].Metallicity[0]);
+#else
+            const double z0 = 0.02;
+#endif
+            const double ne0 = DMAX(0.0, DMIN(2.0, (double)CellP[i].Ne));
+            const double xraw[ML_COOL_IN_DIM] = {
+                log(rho_p / norm.ref_rho),
+                cool_u_to_xi(uold, norm.u_min),
+                log((z0 + 1.0e-4) / 0.02),
+                log((dtime + 1.0e-12) / norm.ref_dt),
+                ne0,
+                asinh(duh / uold)
+            };
+            double xin[ML_COOL_IN_DIM];
+            bool in_box = true;
+            for(int d = 0; d < ML_COOL_IN_DIM; d++) {
+                xin[d] = (xraw[d] - norm.mid[d]) / norm.half[d];
+                if(!std::isfinite(xin[d]) || fabs(xin[d]) > norm.ood_box) {in_box = false; break;}
+            }
+            if(!in_box) {continue;}
+            double yout[2] = {0.0, 0.0};
+            cool_mlp_eval_dev(cpar.data(), xin, yout);
+            const double u_post = DMAX(norm.u_min, uold + duh);
+            const double xi1    = cool_u_to_xi(u_post, norm.u_min) + yout[0];
+            if(!std::isfinite(xi1) || !std::isfinite(yout[1])) {continue;}
+            idx.push_back(i);
+            u0v.push_back(uold);
+            rhov.push_back((double)CellP[i].Density);
+            dtv.push_back(dtime);
+            ne0v.push_back(ne0);
+            duhv.push_back(duh);
+            u1_ml.push_back(cool_xi_to_u(xi1, norm.u_min));
+            ne1_ml.push_back(DMAX(0.0, DMIN(1.5, yout[1])));
+        }
+        const int n_chk = (int)idx.size();
+        if(n_chk > 0) {
+            std::vector<double> u1_ex((size_t)n_chk, 0.0), ne1_ex((size_t)n_chk, 0.0);
+            if(ml_cooling_eval_exact_batch(n_chk, idx.data(), u0v.data(), rhov.data(),
+                                           dtv.data(), ne0v.data(), u1_ex.data(), ne1_ex.data(),
+                                           nullptr, nullptr, duhv.data())) {
+                for(int q = 0; q < n_chk; q++) {
+                    const double e_xi = cool_u_to_xi(u1_ml[(size_t)q], norm.u_min) -
+                                        cool_u_to_xi(u1_ex[(size_t)q], norm.u_min);
+                    const double e_ne = ne1_ml[(size_t)q] - ne1_ex[(size_t)q];
+                    if(std::isfinite(e_xi) && std::isfinite(e_ne)) {
+                        loc_err[0] += e_xi * e_xi;
+                        loc_err[1] += e_ne * e_ne;
+                        loc_err[2] += 1.0;
+                    }
                 }
+            } else {
+                loc_err[3] = 1.0;
             }
         }
     }
-    MPI_Allreduce(loc_err, glob_err, 3, MPI_DOUBLE, MPI_SUM, comm);
-    if(!(glob_err[2] >= 4.0)) {return true;}
+    MPI_Allreduce(loc_err, glob_err, 4, MPI_DOUBLE, MPI_SUM, comm);
+    if(glob_err[3] > 0.0 || !(glob_err[2] >= 4.0)) {return false;}
     const double rmse_x = sqrt(glob_err[0] / glob_err[2]);
     const double rmse_n = sqrt(glob_err[1] / glob_err[2]);
     return (rmse_x <= 1.5 * rmse_tol) && (rmse_n <= 0.08);
@@ -844,9 +856,6 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
             kc[i].Ne                  = (MyFloat)ne1;
             kc[i].MeanMolecularWeight = (MyFloat)mu_n;
             kc[i].HI                  = (MyFloat)nH0_n;
-#ifdef RT_CHEM_PHOTOION
-            kc[i].HII                 = (MyFloat)(1.0 - nH0_n);
-#endif
             kc[i].Temperature         = (MyFloat)kc[i].gas_temperature_from_u(unew);
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
             kc[i].u_anchor = (MyFloat)unew;
@@ -966,9 +975,6 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         CellP[i].Ne                  = (MyFloat)ne1;
         CellP[i].MeanMolecularWeight = (MyFloat)mu_n;
         CellP[i].HI                  = (MyFloat)nH0_n;
-#ifdef RT_CHEM_PHOTOION
-        CellP[i].HII                 = (MyFloat)(1.0 - nH0_n);
-#endif
         CellP[i].Temperature         = (MyFloat)CellP[i].gas_temperature_from_u(unew);
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
         CellP[i].u_anchor = (MyFloat)unew;
