@@ -1086,6 +1086,29 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
     rt_refresh_compact_gradients(P_sub, C_sub, g, nullptr);
 
     for(int step = 0; step < n_pow2; step++) {
+        /* Match native run.cc order (rt_source_injection -> transport -> driftkick_absorption -> cooling):
+         * inject fresh source photons at the start of each cell's stride interval so transport and
+         * driftkick absorption always process them before cooling/photoionization runs! */
+        for(int i = 0; i < n_core; i++) {
+            if((step % stride[(size_t)i]) == 0) {
+                act[(size_t)i] = 1u;
+                cdt[(size_t)i] = (double)stride[(size_t)i] * dt_base;
+            } else {
+                act[(size_t)i] = 0u;
+                cdt[(size_t)i] = 0.0;
+            }
+        }
+        rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
+        for(int i = 0; i < n_core; i++) {
+            if(!act[(size_t)i]) {continue;}
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+#ifdef RT_EVOLVE_FLUX
+                C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
+#endif
+            }
+        }
+
         /* Conservative per-edge flux register accumulation (fires every edge at min(stride[i], stride[j])) */
         rt_eval_compact_flux_register_step(P_sub, C_sub, g, stride, step, dt_base,
                                            reg_dE, reg_dF, reg_dE_irT, track_ghost_return, ghost_dE
@@ -1133,8 +1156,6 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
 #endif
         rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, cdt, do_cool_now,
                                           dv_rad_accum, floor_added_band);
-        /* Match native run.cc order: inject fresh source photons after absorption kick and before cooling */
-        rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
         for(int i = 0; i < n_core; i++) {
             if(act[(size_t)i]) {
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
