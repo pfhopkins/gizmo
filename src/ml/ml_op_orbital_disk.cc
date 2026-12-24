@@ -20,6 +20,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/timestep_functions.h"
 #include "../mesh/kernel.h"
 #include "../gravity/forcetree.h"
 #endif
