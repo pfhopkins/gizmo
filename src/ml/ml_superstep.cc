@@ -10049,13 +10049,18 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
         base_ne0.push_back(ne0); base_r.push_back(r); base_z.push_back(z0);
         base_dt_mid.push_back(0.5 * dt_ref);
     }
-    /* Advance base cells once to 0.5*dt_ref so training spans BOTH initial hot AND post-cooling regimes! */
+    /* Advance base cells to 0.5*dt_ref AND 2.0*dt_ref so training spans hot, intermediate, AND equilibrium plateau! */
     const int nb_loc = (int)base_idx.size();
     std::vector<double> mid_u((size_t)nb_loc, 0.0), mid_ne((size_t)nb_loc, 0.0);
+    std::vector<double> eq_u((size_t)nb_loc, 0.0), eq_ne((size_t)nb_loc, 0.0);
+    std::vector<double> base_dt_eq((size_t)nb_loc, 2.0 * dt_ref);
     int pre_ok = 1;
     if(nb_loc > 0) {
         if(!ml_cooling_eval_exact_batch(nb_loc, base_idx.data(), base_u0.data(), base_rho.data(),
                                         base_dt_mid.data(), base_ne0.data(), mid_u.data(), mid_ne.data(),
+                                        nullptr, nullptr) ||
+           !ml_cooling_eval_exact_batch(nb_loc, base_idx.data(), mid_u.data(), base_rho.data(),
+                                        base_dt_eq.data(), mid_ne.data(), eq_u.data(), eq_ne.data(),
                                         nullptr, nullptr)) {
             pre_ok = 0;
         }
@@ -10068,9 +10073,9 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
     std::vector<double> s_u0, s_rho, s_dt, s_ne0, s_r, s_z;
     const double h_mult[3] = {0.125, 0.25, 0.5};
     for(int q = 0; q < nb_loc; q++) {
-        for(int stage = 0; stage < 2; stage++) {
-            const double u_st  = (stage == 0) ? base_u0[(size_t)q] : mid_u[(size_t)q];
-            const double ne_st = (stage == 0) ? base_ne0[(size_t)q] : mid_ne[(size_t)q];
+        for(int stage = 0; stage < 3; stage++) {
+            const double u_st  = (stage == 0) ? base_u0[(size_t)q] : ((stage == 1) ? mid_u[(size_t)q] : eq_u[(size_t)q]);
+            const double ne_st = (stage == 0) ? base_ne0[(size_t)q] : ((stage == 1) ? mid_ne[(size_t)q] : eq_ne[(size_t)q]);
             for(int h = 0; h < 3; h++) {
                 s_idx.push_back(base_idx[(size_t)q]);
                 s_u0.push_back(u_st);
@@ -10096,9 +10101,10 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
     MPI_Allreduce(&eval_ok, &eval_all, 1, MPI_INT, MPI_LAND, comm);
     if(!eval_all) {return false;}
 
-    /* Pass 1: gather raw 6D inputs across all ranks to compute exact [-1, +1] normalization! */
+    /* Pass 1: gather raw 6D inputs across all ranks to compute exact [-1, +1] normalization!
+     * Target is directly xi1 (equilibrium-preserving: repeated substeps contract onto xi_eq without cumulative drift). */
     const double u_min = std::max(1.0e-30, (double)All.MinEgySpec);
-    struct CoolRawRec { double x[6]; double dxi; double ne1; };
+    struct CoolRawRec { double x[6]; double xi1; double ne1; };
     std::vector<CoolRawRec> raw_s;
     raw_s.reserve((size_t)ns_loc);
     double loc_min[6], loc_max[6], glob_min[6], glob_max[6];
@@ -10113,9 +10119,9 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
         r.x[3] = log((s_dt[(size_t)k] + 1.0e-12) / dt_ref);
         r.x[4] = 0.0;
         r.x[5] = log(s_r[(size_t)k] / std::max(r_cut, 1.0e-6));
-        r.dxi  = xi1 - xi0;
+        r.xi1  = xi1;
         r.ne1  = std::max(0.0, std::min(1.5, s_ne1[(size_t)k]));
-        bool fin = std::isfinite(r.dxi) && std::isfinite(r.ne1);
+        bool fin = std::isfinite(r.xi1) && std::isfinite(r.ne1);
         for(int d = 0; d < 6; d++) {if(!std::isfinite(r.x[d])) {fin = false;}}
         if(!fin) {continue;}
         for(int d = 0; d < 6; d++) {
@@ -10138,7 +10144,7 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
         for(int d = 0; d < 6; d++) {
             loc_s.push_back((r.x[d] - g_ss_ctx.cool_in_mid[d]) / g_ss_ctx.cool_in_half[d]);
         }
-        loc_s.push_back(r.dxi);
+        loc_s.push_back(r.xi1);
         loc_s.push_back(r.ne1);
         loc_s.push_back(1.0);
     }
@@ -10209,8 +10215,8 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
                     else {acc_ok = 0; break;}
                 }
                 const double rmse = (n_v > 0) ? sqrt(sq_err / (double)n_v) : 1.0;
-                if(!(rmse <= 0.08)) {acc_ok = 0;}
-                printf("ML_SUPERSTEP ss_mp_cool_3d trained n_sam=%d rmse_dxi=%.4f ok=%d\n", n_sam, rmse, acc_ok);
+                if(!(rmse <= 0.05)) {acc_ok = 0;}
+                printf("ML_SUPERSTEP ss_mp_cool_3d trained n_sam=%d rmse_xi1=%.4f ok=%d\n", n_sam, rmse, acc_ok);
                 fflush(stdout);
             } else {acc_ok = 0;}
             (void)ml_engine_release_lease_raw(l_chk, nullptr);
@@ -10248,21 +10254,25 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
     }
 
     if(!use_neural) {
-        /* Classical M2: 8-substep Strang-split exact native DoCooling() + adiabatic PdV */
+        /* Classical M2: 8-substep multiplicative Strang-split exact native DoCooling() + adiabatic PdV
+         * (d ln u|_adiab = -(gamma-1) div(v) dt -> multiplicative scaling preserves positivity under fast cooling!) */
         const int n_csub = 8;
         const double dt_sub = dt_w / (double)n_csub;
         std::vector<double> u_cur((size_t)ng), ne_cur = ne0, rho_mid((size_t)ng), dt_v((size_t)ng, dt_sub);
-        std::vector<double> u_nxt((size_t)ng), ne_nxt((size_t)ng), du_pdv_sub((size_t)ng);
+        std::vector<double> u_nxt((size_t)ng), ne_nxt((size_t)ng), f_pdv_half((size_t)ng), ratio_v((size_t)ng);
         for(int g = 0; g < ng; g++) {
-            u_cur[(size_t)g] = std::max(u_min, u0_g[g]);
-            du_pdv_sub[(size_t)g] = (u_adiab_g[g] - u0_g[g]) / (double)n_csub;
+            const double u0s = std::max(u_min, u0_g[g]);
+            const double uas = std::max(u_min, u_adiab_g[g]);
+            const double ratio = std::max(0.1, std::min(10.0, uas / u0s));
+            u_cur[(size_t)g]      = u0s;
+            ratio_v[(size_t)g]    = ratio;
+            f_pdv_half[(size_t)g] = pow(ratio, 0.5 / (double)n_csub);
         }
         for(int s = 0; s < n_csub; s++) {
             const double frac = ((double)s + 0.5) / (double)n_csub;
             for(int g = 0; g < ng; g++) {
-                u_cur[(size_t)g] = std::max(u_min, u_cur[(size_t)g] + 0.5 * du_pdv_sub[(size_t)g]);
-                const double ratio = std::max(0.1, std::min(10.0, u_adiab_g[g] / std::max(u_min, u0_g[g])));
-                rho_mid[(size_t)g] = rho0[(size_t)g] * pow(ratio, frac * inv_gam1);
+                u_cur[(size_t)g] = std::max(u_min, u_cur[(size_t)g] * f_pdv_half[(size_t)g]);
+                rho_mid[(size_t)g] = rho0[(size_t)g] * pow(ratio_v[(size_t)g], frac * inv_gam1);
             }
             if(!ml_cooling_eval_exact_batch(ng, p_idx.data(), u_cur.data(), rho_mid.data(),
                                             dt_v.data(), ne_cur.data(), u_nxt.data(), ne_nxt.data(),
@@ -10270,7 +10280,7 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
                 return false;
             }
             for(int g = 0; g < ng; g++) {
-                u_cur[(size_t)g]  = std::max(u_min, u_nxt[(size_t)g] + 0.5 * du_pdv_sub[(size_t)g]);
+                u_cur[(size_t)g]  = std::max(u_min, u_nxt[(size_t)g] * f_pdv_half[(size_t)g]);
                 ne_cur[(size_t)g] = ne_nxt[(size_t)g];
             }
         }
@@ -10282,7 +10292,7 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
         return true;
     }
 
-    /* Neural M1: 4-substep Strang-split O(1) Engine 1 `ss_mp_cool_3d` forward evaluation + per-cell OOD fallback */
+    /* Neural M1: 4-substep multiplicative Strang-split O(1) Engine 1 `ss_mp_cool_3d` forward evaluation + per-cell OOD fallback */
     MlModelIdentity id_cl{};
     MlModelLease l_cl{};
     MlOperatorSpec sp_cl{};
@@ -10301,11 +10311,15 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
     const double dt_sub = dt_w / (double)n_nsub;
     const double l_dt = log((dt_sub + 1.0e-12) / std::max(1.0e-12, c->cool_ref_dt));
     const double r_cut_s = std::max(1.0e-6, c->open_r_cut);
-    std::vector<double> u_cur((size_t)ng), ne_cur((size_t)ng), du_pdv_sub((size_t)ng);
+    std::vector<double> u_cur((size_t)ng), ne_cur((size_t)ng), f_pdv_half((size_t)ng), ratio_v((size_t)ng);
     for(int g = 0; g < ng; g++) {
-        u_cur[(size_t)g]      = std::max(u_min, u0_g[g]);
+        const double u0s = std::max(u_min, u0_g[g]);
+        const double uas = std::max(u_min, u_adiab_g[g]);
+        const double ratio = std::max(0.1, std::min(10.0, uas / u0s));
+        u_cur[(size_t)g]      = u0s;
         ne_cur[(size_t)g]     = ne0[(size_t)g];
-        du_pdv_sub[(size_t)g] = (u_adiab_g[g] - u0_g[g]) / (double)n_nsub;
+        ratio_v[(size_t)g]    = ratio;
+        f_pdv_half[(size_t)g] = pow(ratio, 0.5 / (double)n_nsub);
     }
 
     for(int sub = 0; sub < n_nsub; sub++) {
@@ -10313,9 +10327,8 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
         std::vector<uint8_t> is_ood((size_t)ng, 0u);
         std::vector<double> u_half((size_t)ng), rho_m((size_t)ng);
         for(int g = 0; g < ng; g++) {
-            u_half[(size_t)g] = std::max(u_min, u_cur[(size_t)g] + 0.5 * du_pdv_sub[(size_t)g]);
-            const double ratio = std::max(0.1, std::min(10.0, u_adiab_g[g] / std::max(u_min, u0_g[g])));
-            rho_m[(size_t)g] = rho0[(size_t)g] * pow(ratio, frac * inv_gam1);
+            u_half[(size_t)g] = std::max(u_min, u_cur[(size_t)g] * f_pdv_half[(size_t)g]);
+            rho_m[(size_t)g]  = rho0[(size_t)g] * pow(ratio_v[(size_t)g], frac * inv_gam1);
         }
         if(has_cl && !cl_par.empty()) {
 #ifdef _OPENMP
@@ -10348,11 +10361,11 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
                 if(!in_box) {is_ood[(size_t)g] = 1u; continue;}
                 double yout[2] = {0.0, 0.0}, aa[ML_MAX_WIDTH], ab[ML_MAX_WIDTH];
                 ml_eval_forward(sp_cl.arch, cl_par.data(), nullptr, xin, yout, aa, ab);
-                if(!std::isfinite(yout[0]) || !std::isfinite(yout[1]) || fabs(yout[0]) > 15.0) {
+                if(!std::isfinite(yout[0]) || !std::isfinite(yout[1]) || yout[0] < -10.0 || yout[0] > 25.0) {
                     is_ood[(size_t)g] = 1u; continue;
                 }
-                const double u_cooled = ml_ss_mp::mp_cool_xi_to_u(xi_in + yout[0], u_min);
-                u_cur[(size_t)g]  = std::max(u_min, u_cooled + 0.5 * du_pdv_sub[(size_t)g]);
+                const double u_cooled = ml_ss_mp::mp_cool_xi_to_u(yout[0], u_min);
+                u_cur[(size_t)g]  = std::max(u_min, u_cooled * f_pdv_half[(size_t)g]);
                 ne_cur[(size_t)g] = std::max(0.0, std::min(1.5, yout[1]));
             }
         } else {
@@ -10379,7 +10392,7 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
             }
             for(int q = 0; q < no; q++) {
                 const int g = ood_g[(size_t)q];
-                u_cur[(size_t)g]  = std::max(u_min, ou1[(size_t)q] + 0.5 * du_pdv_sub[(size_t)g]);
+                u_cur[(size_t)g]  = std::max(u_min, ou1[(size_t)q] * f_pdv_half[(size_t)g]);
                 ne_cur[(size_t)g] = one1[(size_t)q];
             }
         }
