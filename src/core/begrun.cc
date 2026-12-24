@@ -4078,7 +4078,6 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef ML_NEURAL_POTENTIAL
     MPI_Bcast(&g_ml_cooling_op_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(&g_ml_rt_op_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
 #endif
 #ifdef ML_SUPERSTEP
     MPI_Bcast(&g_ml_superstep_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);

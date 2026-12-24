@@ -89,7 +89,9 @@ bool ml_op_rt_eval_superstep_batch(const int *p_idx, int ng,
 #ifdef RT_EVOLVE_FLUX
             for(int d = 0; d < 3; d++) {
                 CellP[i].Rad_Flux_Pred[b][d] = CellP[i].Rad_Flux[b][d];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
                 CellP[i].Dt_Rad_Flux[b][d]   = 0;
+#endif
             }
 #endif
         }
