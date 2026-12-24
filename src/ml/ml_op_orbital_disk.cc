@@ -26,6 +26,7 @@
 #include "ml_superstep.h"
 #include "ml_op_orbital_disk.h"
 
+/* Exact O(1)-in-L symplectic KDK + Strang COOL_DISK_BETA integrator for the 24-shell Vertical
  * Hydrostatic Virial Slab (R16 P0-2 + R17 fail-closed stability & attractor certification):
  *   H'' = -om^2 * H + (gamma - 1) * u / H + sw0_sq * H0^2 / H^3
  *   u'  = -(gamma - 1) * u * (H'/H) - (u - u_irr) * (om / beta)

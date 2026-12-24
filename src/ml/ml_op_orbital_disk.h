@@ -590,8 +590,6 @@ static double ml_ss_eval_vert_slab_floor_lb_dev(const MlSsDiskVertSlab &vs, doub
     return (lb_0 < lb_1) ? lb_0 : lb_1;
 }
 
-/* Exact O(1)-in-L symplectic KDK + Strang COOL_DISK_BETA integrator for the 24-shell Vertical
-
 /* Total learned 3D potential & conservative force: Phi_mono(r) + Phi_3d(x),
  * or (when sh.gas_disk_vert != 0) exact conservative cylindrical-spherical hydrostatic potential
  * Phi_eff(R,z) = Phi_mono(r) + h_z(R,z). */
@@ -2354,4 +2352,5 @@ bool ml_ss_certify_stationary_anchor_knots(
     double r_ref, double r_cut, const double r0_bh[3], const double v0_bh[3],
     MlSsAnchorTraj &tr_out);
 
+#endif /* ML_SUPERSTEP */
 #endif /* GIZMO_ML_OP_ORBITAL_DISK_H */

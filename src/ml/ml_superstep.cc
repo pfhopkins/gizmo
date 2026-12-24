@@ -58,6 +58,7 @@ int g_ml_superstep_max_jump_param = ML_SS_MAX_JUMP_DEF;
 
 #include "ml_op_orbital_disk.h"
 
+#ifdef ML_SUPERSTEP
 /* ============================================================================
  * Engine 1 Operator Registration & Engine 2 Super-Step Runtime
  * ============================================================================ */
