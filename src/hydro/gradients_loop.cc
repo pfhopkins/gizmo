@@ -753,6 +753,9 @@ struct GradCompactIn {
     Vec3<MyDouble> VelPred;
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
     MyFloat NumNgb;
+#if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION) && defined(SPECIAL_GAS_TREATMENT_IN_HIGHRESREGION)
+    Vec3<MyDouble> Pos;   /* the zeta gate's high-res PM softening clamp depends on position */
+#endif
 #endif
 #if defined(DOGRAD_INTERNAL_ENERGY) || defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
     MyDouble InternalEnergyPred;
@@ -1766,6 +1769,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             in.VelPred         = CellP[i].VelPred;
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
             in.NumNgb          = P[i].NumNgb;
+#if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION) && defined(SPECIAL_GAS_TREATMENT_IN_HIGHRESREGION)
+            in.Pos             = P[i].Pos;
+#endif
 #endif
 #if defined(DOGRAD_INTERNAL_ENERGY) || defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
             in.InternalEnergyPred = CellP[i].InternalEnergyPred;
@@ -2198,7 +2204,12 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 {
                     const double numngb_i = ip ? (double)P_canon[i].NumNgb : (double)d_in[aa].NumNgb;
                     MyFloat &ags_z = ip ? P_canon[i].AGS_zeta : d_out[aa].AGS_zeta;
-                    gradient_finalize_ags_zeta_impl(ags_z, numngb_i, h_i, mass_i, drk_i);
+#if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION) && defined(SPECIAL_GAS_TREATMENT_IN_HIGHRESREGION)
+                    const Vec3<double> pos_i = ip ? P_canon[i].Pos : d_in[aa].Pos;   /* the high-res PM clamp depends on position */
+#else
+                    const Vec3<double> pos_i = {};   /* the softening limits do not depend on position in this build */
+#endif
+                    gradient_finalize_ags_zeta_impl(ags_z, numngb_i, h_i, mass_i, drk_i, pos_i);
                 }
 #endif
 
@@ -3185,7 +3196,7 @@ void hydro_gradient_calc(void)
 #endif
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
-        gradient_finalize_ags_zeta_impl(P[i].AGS_zeta, P[i].NumNgb, P[i].KernelRadius, P[i].Mass, P[i].DrkernNgbFactor);
+        gradient_finalize_ags_zeta_impl(P[i].AGS_zeta, P[i].NumNgb, P[i].KernelRadius, P[i].Mass, P[i].DrkernNgbFactor, P[i].Pos);
         host_walk_shadow_update_particle(i);
 #endif
 
