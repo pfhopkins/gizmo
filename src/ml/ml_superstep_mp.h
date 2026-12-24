@@ -893,9 +893,16 @@ static inline bool self_test_all(MPI_Comm comm)
             if(project_collective_conservation_core(
                    4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_d, u1_d, w0_d, duc_d,
                    z3, z3, z3, z3, 0.0, /*axisym_z=*/true, 0.001, comm)) {ok = 0;}
-            /* (b2) Cooled kinetic closure preserves P_tgt, E_tgt, and cold u1 when enabled! */
+            /* (b2) Cooled kinetic closure: rejects >0.2% mechanical error (0.77% -> VETO),
+             * and closes <=0.2% quadrature-level residual (~0.09%) while preserving cold u1! */
             {
-                double v1_k[4][3] = {{0, 1.422, 0}, {0, -1.422, 0}, {0, 0.705, 0}, {0, -0.705, 0}};
+                double v1_big[4][3] = {{0, 1.422, 0}, {0, -1.422, 0}, {0, 0.705, 0}, {0, -0.705, 0}};
+                double u1_big[4]    = {0.00125, 0.00125, 0.00125, 0.00125};
+                if(project_collective_conservation_core(
+                       4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_big, u1_big, w0_d, duc_d,
+                       z3, z3, z3, z3, 0.0, /*axisym_z=*/false, 0.001, comm, /*allow_kinetic_closure=*/true)) {ok = 0;}
+
+                double v1_k[4][3] = {{0, 1.4150, 0}, {0, -1.4150, 0}, {0, 0.70710678, 0}, {0, -0.70710678, 0}};
                 double u1_k[4]    = {0.00125, 0.00125, 0.00125, 0.00125};
                 if(!project_collective_conservation_core(
                        4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_k, u1_k, w0_d, duc_d,
