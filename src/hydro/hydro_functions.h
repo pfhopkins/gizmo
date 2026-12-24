@@ -849,11 +849,17 @@ void hydro_accumulate_neighbor(
     }
     }
 #endif
-#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1) && !defined(FREEZE_HYDRO)
     /* Pairwise conservative swept-volume transfer across unequal timestep bins:
        when dt_i < dt_j, i advances on a smaller bin while j is inactive, so transfer
-       the strictly antisymmetric volume change -dV_ij to j via atomic add + ghost writeback. */
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+       the strictly antisymmetric volume change -dV_ij to j via atomic add + ghost writeback.
+       Frozen hydro accumulates no volume change on the i side either, and a boundary cell
+       (BOX_BND_PARTICLES, ID 0) never takes one: its own dVolume is zeroed after its force pass. */
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS
+#ifdef BOX_BND_PARTICLES
+       && P[j].ID != 0
+#endif
+      ) {
         const double dt_hydrostep_j_vol = get_particle_timestep_in_physical(j, P);
         if(local.dt_hydrostep_i < dt_hydrostep_j_vol) {
             hydro_swept_volume_pair_in sv_in = {};
