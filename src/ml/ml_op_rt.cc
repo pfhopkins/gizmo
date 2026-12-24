@@ -566,6 +566,17 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
 
         const struct gradient_slope_limiter_settings lim =
             gradient_slope_limiter_settings_for_vals(hi, (double)C_sub[i].ConditionNumber, dr_max);
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && defined(RT_EVOLVE_FLUX) && !defined(RT_M1_SECONDORDER)
+        /* On compact truncated CSR graphs, cut-boundary/cavity cells can have partial neighborhoods
+         * even when ConditionNumber < CONDITION_NUMBER_DANGER; apply native local_slopelimiter_impl()
+         * before ET.matvec() so M1 pressure-tensor gradients remain TVD-bounded. */
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+            const double val_cen_rt = (double)C_sub[i].Rad_E_gamma_Pred[kf] * V_i_inv;
+            local_slopelimiter_impl(pass.Gradients_Rad_E_gamma[kf],
+                                    pass.Maxima.Rad_E_gamma[kf], pass.Minima.Rad_E_gamma[kf],
+                                    lim.a_limiter, lim.h_lim, lim.stol, 1, lim.d_max, val_cen_rt);
+        }
+#endif
 #if defined(RT_EVOLVE_FLUX)
         const auto &rad_flux_ref = C_sub[i].Rad_Flux_Pred;
 #else
