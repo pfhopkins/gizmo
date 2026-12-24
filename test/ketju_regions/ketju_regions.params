@@ -1,0 +1,52 @@
+InitCondFile                       ketju_regions_ics
+OutputDir                          output
+
+% periods of the four binaries: 2.56e-7, 8.50e-7, 6.47e-8, 3.66e-7; the run covers 15.6, 4.7, 61.8 and 10.9 of them
+TimeBegin                          0
+TimeMax                            4e-6
+TimeBetSnapshot                    3.3e-7
+TimeOfFirstSnapshot                0
+TimeBetStatistics                  4e-6
+MaxSizeTimestep                    2.5e-7
+MinSizeTimestep                    1e-14
+BoxSize                            1
+
+UnitLength_in_cm                   3.085678e21
+UnitMass_in_g                      1.989e43
+UnitVelocity_in_cm_per_s           1e5
+HubbleParam                        1
+
+% stars: 100 AU, of the order of the orbits (20 to 120 AU): the tree's force between the two stars of a pair is softened but not
+% small, and the steps the tree gives the pairs differ, from a tenth of an orbit to a whole one
+Softening_Type0                    1e-3
+Softening_Type1                    1e-3
+Softening_Type2                    1e-3
+Softening_Type3                    1e-3
+Softening_Type4                    4.848e-7
+Softening_Type5                    1e-3
+Softening_Type0_MaxPhysLimit       1e-3
+Softening_Type1_MaxPhysLimit       1e-3
+Softening_Type2_MaxPhysLimit       1e-3
+Softening_Type3_MaxPhysLimit       1e-3
+Softening_Type4_MaxPhysLimit       4.848e-7
+Softening_Type5_MaxPhysLimit       1e-3
+
+% 206 AU: above every semi-major axis, far below the 1e5 AU between the binaries; every star is a centre
+KetjuRegionRadius                  1e-6
+KetjuMinStarMass                   1e-11
+KetjuIntegrationTolerance          1e-12
+
+% the tree and the domains are rebuilt once in the run, not at every step: in between, a task sees the stars of the others through the copies it holds
+TreeDomainUpdateFrequency          10
+
+ErrTolIntAccuracy                  0.005
+ErrTolTheta                        0.5
+ErrTolForceAcc                     0.0025
+CourantFac                         0.4
+MaxRMSDisplacementFac              0.125
+DesNumNgb                          32
+MaxNumNgbDeviation                 1
+PartAllocFactor                    2.5
+CpuTimeBetRestartFile              1e6
+ResubmitOn                         0
+ResubmitCommand                    none
