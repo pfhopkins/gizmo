@@ -1489,17 +1489,24 @@ static bool rt_schur_picard_pcg_band(int kf,
         };
 
         apply_A(x, Ap);
-        double rz_old = 0.0, res_norm2 = 0.0;
+        double rz_old = 0.0, res_norm2 = 0.0, pt_rel = 0.0;
         for(int i = 0; i < n_core; i++) {
             r_v[(size_t)i] = rhs[(size_t)i] - Ap[(size_t)i];
             z_v[(size_t)i] = r_v[(size_t)i] / diag[(size_t)i];
             p_v[(size_t)i] = z_v[(size_t)i];
             rz_old += r_v[(size_t)i] * z_v[(size_t)i];
             res_norm2 += r_v[(size_t)i] * r_v[(size_t)i];
+            const double denom_i = std::fabs(rhs[(size_t)i]) + diag[(size_t)i] * std::fabs(x[(size_t)i]);
+            if(denom_i > 1.0e-20 * rhs_norm) {
+                const double pr = std::fabs(r_v[(size_t)i]) / denom_i;
+                if(pr > pt_rel) {pt_rel = pr;}
+            }
         }
         double pcg_rel = sqrt(res_norm2) / rhs_norm;
 
-        for(int it = 0; it < ML_RT_PCG_MAX_IT && pcg_rel > ML_RT_PCG_REL_TOL; it++) {
+        /* Require BOTH global L2 convergence AND pointwise local balance across high dynamic range
+         * so a warm-start overshoot in shielded dark cells (1e-10 of peak) is always relaxed out! */
+        for(int it = 0; it < ML_RT_PCG_MAX_IT && (pcg_rel > ML_RT_PCG_REL_TOL || pt_rel > 1.0e-3); it++) {
             apply_A(p_v, Ap);
             double pAp = 0.0;
             for(int i = 0; i < n_core; i++) {pAp += p_v[(size_t)i] * Ap[(size_t)i];}
@@ -1507,12 +1514,18 @@ static bool rt_schur_picard_pcg_band(int kf,
             const double alpha_cg = rz_old / pAp;
             double rz_new = 0.0;
             res_norm2 = 0.0;
+            pt_rel = 0.0;
             for(int i = 0; i < n_core; i++) {
                 x[(size_t)i] += alpha_cg * p_v[(size_t)i];
                 r_v[(size_t)i] -= alpha_cg * Ap[(size_t)i];
                 z_v[(size_t)i] = r_v[(size_t)i] / diag[(size_t)i];
                 rz_new += r_v[(size_t)i] * z_v[(size_t)i];
                 res_norm2 += r_v[(size_t)i] * r_v[(size_t)i];
+                const double denom_i = std::fabs(rhs[(size_t)i]) + diag[(size_t)i] * std::fabs(x[(size_t)i]);
+                if(denom_i > 1.0e-20 * rhs_norm) {
+                    const double pr = std::fabs(r_v[(size_t)i]) / denom_i;
+                    if(pr > pt_rel) {pt_rel = pr;}
+                }
             }
             pcg_rel = sqrt(res_norm2) / rhs_norm;
             if(!(rz_old > 1.0e-30)) {break;}
@@ -2384,8 +2397,13 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                                 xn[f] = std::max(-4.0, std::min(4.0, (xf[f] - g_rt_ctx.norm.mid[f]) / g_rt_ctx.norm.half[f]));
                             }
                             rt_mlp_eval_dev(nn_par, xn, yo);
-                            const double dlog_u = std::max(-10.0, std::min(10.0, yo[0] * g_rt_ctx.norm.y_scale[0]));
-                            warm_u[(size_t)i] = (u_i * All.cf_a3inv) * exp(dlog_u);
+                            const double dlog_u = std::max(-4.0, std::min(4.0, yo[0] * g_rt_ctx.norm.y_scale[0]));
+                            double wu = (u_i * All.cf_a3inv) * exp(dlog_u);
+                            if(!(src_r > 0.0)) {
+                                const double u_ngb_cap = exp(max_lu) * All.cf_a3inv;
+                                if(wu > u_ngb_cap) {wu = u_ngb_cap;}
+                            }
+                            warm_u[(size_t)i] = wu;
                         });
                     }
 
@@ -3065,11 +3083,11 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                 /* Place peak photon energy directly on the ix=2|3 2:1 stride interface so Test D's
                  * negative control (broken one-sided gather) produces a clear >1e-4 conservation break. */
-                Cs[i].Rad_E_gamma[kf]      = (i < nc && (i % 4) == 2) ? (5.0 + (double)kf) : (0.1 + 0.05 * (double)kf);
+                Cs[i].Rad_E_gamma[kf]      = (i < nc && (i % 4) == 2) ? (10.0 + (double)kf) : (0.05 + 0.02 * (double)kf);
                 Cs[i].Rad_E_gamma_Pred[kf] = Cs[i].Rad_E_gamma[kf];
                 Cs[i].Rad_Kappa[kf]        = 0.0; /* pure transport (zero absorption) for exact conservation test */
 #ifdef RT_EVOLVE_FLUX
-                Cs[i].Rad_Flux[kf][0]      = (MyFloat)(0.5 * C_LIGHT_CODE_REDUCED * (double)Cs[i].Rad_E_gamma[kf]);
+                Cs[i].Rad_Flux[kf][0]      = (MyFloat)(0.9 * C_LIGHT_CODE_REDUCED * (double)Cs[i].Rad_E_gamma[kf]);
                 Cs[i].Rad_Flux_Pred[kf][0] = Cs[i].Rad_Flux[kf][0];
 #endif
 #ifdef RT_FLUXLIMITER
