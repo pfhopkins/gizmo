@@ -49,12 +49,13 @@ bool ml_op_rt_apply_standalone_device(int *d_map, int n_active, int *n_ood_out);
 /* Rank-local host OpenMP evaluation + OOD compaction into h_indices[0..*n_ood_out-1]. */
 bool ml_op_rt_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out);
 
-/* Composable super-step multi-band M1 radiation-matter update across dt_w:
+/* Composable super-step multi-band M1 radiation-matter update across dt_w (strictly MPI-free!):
  * applies cross-cut per-band photon ledger credits (rad_e_cross_band[N_RT_FREQ_BINS])
- * conservatively across interior gas cells and advances local absorption/emission/Eddington
- * state via Strang substeps. */
+ * conservatively across interior gas cells using pre-reduced global core gas mass m_gas_glob,
+ * and advances local absorption/emission/Eddington state via Strang substeps. */
 bool ml_op_rt_eval_superstep_batch(const int *p_idx, int ng, double dt_w,
                                    const double *rad_e_cross_band,
+                                   double m_gas_glob,
                                    double *du_rad_out);
 #endif /* RADTRANSFER */
 
