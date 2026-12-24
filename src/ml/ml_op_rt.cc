@@ -271,6 +271,21 @@ struct MlRtCsrGraph {
 #define ML_RT_NOINLINE
 #endif
 
+/* Portable host parallel-for via Kokkos::DefaultHostExecutionSpace (avoids nvc++ OpenMP
+ * outlining stack-capture codegen bugs with `const int n_core = g.n_core` across NVHPC 26.x). */
+template <typename Fn>
+static inline void rt_host_par_for(int n, Fn &&fn)
+{
+    if(n <= 0) {return;}
+    if(n < 64) {
+        for(int i = 0; i < n; i++) {fn(i);}
+    } else {
+        Kokkos::parallel_for("ml_op_rt_host",
+                             Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n),
+                             [&fn](const int i) { fn(i); });
+    }
+}
+
 /* Build full periodic-aware symmetric CSR neighbor list via 3D spatial hash (zero 32-cap). */
 ML_RT_NOINLINE
 static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, int n_tot,
@@ -328,12 +343,9 @@ static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, in
         head[(size_t)b] = i;
     }
 
-    /* Collect ALL symmetric neighbors j != i with r_ij <= max(h_i, h_j) per row (OpenMP parallel) */
+    /* Collect ALL symmetric neighbors j != i with r_ij <= max(h_i, h_j) per row */
     std::vector<std::vector<int>> adj((size_t)n_tot);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 32) if(n_core >= 128)
-#endif
-    for(int i = 0; i < n_core; i++) {
+    rt_host_par_for(n_core, [&](int i) {
         auto &row = adj[(size_t)i];
         row.reserve(48);
         const int ix0 = std::max(0, cix[(size_t)i] - 1), ix1 = std::min(nx - 1, cix[(size_t)i] + 1);
@@ -356,7 +368,7 @@ static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, in
             }
         }
         std::sort(row.begin(), row.end());
-    }
+    });
 
     size_t nnz = 0;
     for(int i = 0; i < n_tot; i++) {
@@ -380,10 +392,7 @@ static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
                                              const MlRtCsrGraph &g)
 {
     const int n_core = g.n_core;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_core >= 64)
-#endif
-    for(int i = 0; i < n_core; i++) {
+    rt_host_par_for(n_core, [&](int i) {
         const double hi = std::max(1.0e-30, (double)P_sub[i].KernelRadius);
         double hinv = 0.0, hinv3 = 0.0, hinv4 = 0.0;
         kernel_hinv(hi, &hinv, &hinv3, &hinv4);
@@ -424,7 +433,7 @@ static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
             C_sub[i].NV_T[1][2] = (MyFloat)((E[0][2]*E[1][0] - E[0][0]*E[1][2]) * inv_det);
             C_sub[i].NV_T[2][2] = (MyFloat)((E[0][0]*E[1][1] - E[0][1]*E[1][0]) * inv_det);
         }
-    }
+    });
 }
 
 /* Recompute native NV_T least-squares RT gradients + slope limiters on compact CSR graph
@@ -436,12 +445,9 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
                                          const std::vector<uint8_t> *active_mask = nullptr)
 {
     const int n_core = g.n_core;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_core >= 64)
-#endif
-    for(int i = 0; i < n_core; i++) {
-        if(active_mask && !(*active_mask)[(size_t)i]) {continue;}
-        if(!(P_sub[i].Mass > 0.0) || !(C_sub[i].Density > 0.0)) {continue;}
+    rt_host_par_for(n_core, [&](int i) {
+        if(active_mask && !(*active_mask)[(size_t)i]) {return;}
+        if(!(P_sub[i].Mass > 0.0) || !(C_sub[i].Density > 0.0)) {return;}
         const double V_i_inv = (double)C_sub[i].Density / (double)P_sub[i].Mass;
         const double hi = std::max(1.0e-30, (double)P_sub[i].KernelRadius);
         double hinv = 0.0, hinv3 = 0.0, hinv4 = 0.0;
@@ -543,7 +549,7 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
 #endif
             (void)dET_sum;
         }
-    }
+    });
 }
 
 /* Recompute native KernelSum_Around_RT_Source over compact core neighbors (P1-C: exact normalization!) */
@@ -623,14 +629,11 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
     }
 
     /* Deterministic per-cell loop: cell j is owned exclusively by one thread, summing sources in ID order */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_core >= 64)
-#endif
-    for(int j = 0; j < n_core; j++) {
-        if(active_mask && !(*active_mask)[(size_t)j]) {continue;}
-        if(P_sub[j].Type != 0 || !(P_sub[j].Mass > 0.0)) {continue;}
+    rt_host_par_for(n_core, [&](int j) {
+        if(active_mask && !(*active_mask)[(size_t)j]) {return;}
+        if(P_sub[j].Type != 0 || !(P_sub[j].Mass > 0.0)) {return;}
         const double dt_j = cell_dt ? (*cell_dt)[(size_t)j] : dt_sub;
-        if(!(dt_j > 0.0)) {continue;}
+        if(!(dt_j > 0.0)) {return;}
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
         for(int k = 0; k < N_RT_FREQ_BINS; k++) {C_sub[j].Rad_Je[k] = 0;}
 #endif
@@ -652,7 +655,7 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
             const Vec3<double> dp = rt_make_vec3(dx, dy, dz);
             (void)rt_source_injection_pair_body(loc, P_sub[j], C_sub[j], r2, dp);
         }
-    }
+    });
 #else
     (void)P_sub; (void)C_sub; (void)n_core; (void)srcs; (void)dt_sub; (void)active_mask; (void)cell_dt;
 #endif
@@ -717,14 +720,11 @@ static void rt_eval_compact_flux_pass(struct particle_data *P_sub,
         core_ghost_edge_dE.assign((size_t)n_ghost * (size_t)N_RT_FREQ_BINS, 0.0);
     }
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16) if(n_core >= 64)
-#endif
-    for(int i = 0; i < n_core; i++) {
-        if(!active_mask[(size_t)i]) {continue;}
-        if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0) || !(C_sub[i].Density > 0.0)) {continue;}
+    rt_host_par_for(n_core, [&](int i) {
+        if(!active_mask[(size_t)i]) {return;}
+        if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0) || !(C_sub[i].Density > 0.0)) {return;}
         const double dt_i = cell_dt[(size_t)i];
-        if(!(dt_i > 0.0)) {continue;}
+        if(!(dt_i > 0.0)) {return;}
 
         MlRtPairLocal loc{};
         rt_pack_pair_local(i, P_sub, C_sub, loc);
@@ -799,10 +799,7 @@ static void rt_eval_compact_flux_pass(struct particle_data *P_sub,
                 const int gj = j - n_core;
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                     const double d_flux = ((double)out.Dt_Rad_E_gamma[kf] - prev_e[kf]) * dt_i;
-#ifdef _OPENMP
-#pragma omp atomic
-#endif
-                    core_ghost_edge_dE[(size_t)gj * (size_t)N_RT_FREQ_BINS + (size_t)kf] -= d_flux;
+                    Kokkos::atomic_add(&core_ghost_edge_dE[(size_t)gj * (size_t)N_RT_FREQ_BINS + (size_t)kf], -d_flux);
                 }
             }
         }
@@ -816,7 +813,7 @@ static void rt_eval_compact_flux_pass(struct particle_data *P_sub,
 #ifdef RT_INFRARED
         C_sub[i].Dt_Rad_E_gamma_T_weighted_IR = (MyFloat)out.Dt_Rad_E_gamma_T_weighted_IR;
 #endif
-    }
+    });
 
     if(track_ghost_return && n_ghost > 0) {
         if(ghost_dE.size() != core_ghost_edge_dE.size()) {ghost_dE.assign(core_ghost_edge_dE.size(), 0.0);}
@@ -836,14 +833,11 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
                                               double *floor_added_band)
 {
     double loc_floor[N_RT_FREQ_BINS] = {0.0};
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_core >= 64)
-#endif
-    for(int i = 0; i < n_core; i++) {
-        if(!active_mask[(size_t)i]) {continue;}
-        if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0)) {continue;}
+    rt_host_par_for(n_core, [&](int i) {
+        if(!active_mask[(size_t)i]) {return;}
+        if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0)) {return;}
         const double dt_i = cell_dt[(size_t)i];
-        if(!(dt_i > 0.0)) {continue;}
+        if(!(dt_i > 0.0)) {return;}
 
         /* Exact native RP & radiation-gas work term (P1-3 SSOT): isolate rad-work cleanly
          * from stale opening hydro DtInternalEnergy before applying and zeroing. */
@@ -889,10 +883,7 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
             if(!std::isfinite(e_val) || e_val < (double)MIN_REAL_NUMBER) {
                 const double add = (double)MIN_REAL_NUMBER - (std::isfinite(e_val) ? e_val : 0.0);
                 if(add > 0.0) {
-#ifdef _OPENMP
-#pragma omp atomic
-#endif
-                    loc_floor[kf] += add;
+                    Kokkos::atomic_add(&loc_floor[kf], add);
                 }
                 e_val = (double)MIN_REAL_NUMBER;
                 C_sub[i].Rad_E_gamma[kf] = (MyFloat)e_val;
@@ -907,7 +898,7 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
 #endif
         }
         (void)e_pre;
-    }
+    });
     if(floor_added_band) {
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {floor_added_band[kf] += loc_floor[kf];}
     }
@@ -1142,10 +1133,7 @@ static bool rt_schur_picard_pcg_band(int kf,
     std::vector<double> edge_inv_r(nnz, 0.0);
     std::vector<double> edge_nx(nnz, 0.0), edge_ny(nnz, 0.0), edge_nz(nnz, 0.0);
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_core >= 64)
-#endif
-    for(int i = 0; i < n_core; i++) {
+    rt_host_par_for(n_core, [&](int i) {
         MlRtPairLocal loc{};
         rt_pack_pair_local(i, P_sub, C_sub, loc);
         const double V_i_c = (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density);
@@ -1190,7 +1178,7 @@ static bool rt_schur_picard_pcg_band(int kf,
             edge_ny[(size_t)p] = -dy * rinv;
             edge_nz[(size_t)p] = -dz * rinv;
         }
-    }
+    });
 
     /* Initialize iterate u_cur (warm-start from Neural M1 if provided, else cold-start u_n) */
     std::vector<double> u_cur = u_n;
@@ -1214,10 +1202,7 @@ static bool rt_schur_picard_pcg_band(int kf,
         picard_used = pic + 1;
 
         /* Assemble symmetric non-negative Schur-complement edge conductance G_ij = G_ji >= 0 */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_core >= 64)
-#endif
-        for(int i = 0; i < n_core; i++) {
+        rt_host_par_for(n_core, [&](int i) {
             const double rho_i = std::max(1.0e-30, (double)C_sub[i].Density * All.cf_a3inv);
             const double kap_i = std::max(0.0, (double)C_sub[i].Rad_Kappa[kf]);
             const double alpha_i = std::max(0.0, rt_absorption_rate(i, kf, P_sub, C_sub));
@@ -1259,7 +1244,7 @@ static bool rt_schur_picard_pcg_band(int kf,
             diag[(size_t)i] = std::max(1.0e-30, d_sum);
             rhs[(size_t)i]  = std::max(0.0, rhs_i);
             x[(size_t)i]    = u_cur[(size_t)i];
-        }
+        });
 
         /* Jacobi-Preconditioned Conjugate Gradient (SPD M-matrix) */
         double rhs_norm2 = 0.0;
@@ -1267,17 +1252,14 @@ static bool rt_schur_picard_pcg_band(int kf,
         const double rhs_norm = sqrt(rhs_norm2) + 1.0e-30;
 
         auto apply_A = [&](const std::vector<double> &vin, std::vector<double> &vout) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_core >= 64)
-#endif
-            for(int i = 0; i < n_core; i++) {
+            rt_host_par_for(n_core, [&](int i) {
                 double s = diag[(size_t)i] * vin[(size_t)i];
                 for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
                     const int j = g.col_idx[(size_t)p];
                     if(j < n_core) {s -= dt_macro * edge_G[(size_t)p] * vin[(size_t)j];}
                 }
                 vout[(size_t)i] = s;
-            }
+            });
         };
 
         apply_A(x, Ap);
@@ -2435,12 +2417,9 @@ bool ml_op_rt_apply_window_commit(const int *p_idx, int ng,
     }
 
     /* Pass 2: atomically apply evolved interior RT state + cross-cut credits + Eddington refresh */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(ng >= 64)
-#endif
-    for(int g = 0; g < ng; g++) {
+    rt_host_par_for(ng, [&](int g) {
         const int i = p_idx[g];
-        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {return;}
         const double wm = any_pos ? ((double)P[i].Mass / m_gas_committed_glob) : 0.0;
         for(int b = 0; b < N_RT_FREQ_BINS; b++) {
             const double e0 = has_rt ? rt_res->rad_e[(size_t)g * (size_t)N_RT_FREQ_BINS + (size_t)b]
@@ -2485,7 +2464,7 @@ bool ml_op_rt_apply_window_commit(const int *p_idx, int ng,
         }
 #endif
         rt_eddington_update_calculation(i, P, CellP);
-    }
+    });
 
     /* Apply Sync Mode A conservative exterior 1-ring ghost photon exchange */
     if(has_rt && !rt_res->ext_ghost_idx.empty()) {
