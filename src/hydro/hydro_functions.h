@@ -718,7 +718,11 @@ void hydro_accumulate_neighbor(
         sv_in.riemann_P_M       = (double)Riemann_out.P_M;
         sv_in.riemann_S_M       = (double)Riemann_out.S_M;
 #if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF)
+#ifdef MAGNETIC
+        sv_in.kernel_vsig       = magneticspeed_i + magneticspeed_j; /* kernel.vsig holds the signed contact speed here; the regulariser needs a symmetric speed: the fast magnetosonic speeds along the pair */
+#else
         sv_in.kernel_vsig       = kernel.sound_i + kernel.sound_j; /* kernel.vsig holds the signed contact speed here; the regulariser needs a symmetric speed */
+#endif
 #else
         sv_in.kernel_vsig       = kernel.vsig;
 #endif
@@ -870,7 +874,11 @@ void hydro_accumulate_neighbor(
             sv_in.riemann_P_M       = (double)Riemann_out.P_M;
             sv_in.riemann_S_M       = (double)Riemann_out.S_M;
 #if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF)
+#ifdef MAGNETIC
+            sv_in.kernel_vsig       = magneticspeed_i + magneticspeed_j; /* as on the i side: the fast magnetosonic speeds along the pair */
+#else
             sv_in.kernel_vsig       = kernel.sound_i + kernel.sound_j; /* kernel.vsig holds the signed contact speed here; the regulariser needs a symmetric speed */
+#endif
 #else
             sv_in.kernel_vsig       = kernel.vsig;
 #endif
