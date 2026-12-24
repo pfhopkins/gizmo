@@ -6559,6 +6559,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     double glob_m_ext_all = 0.0, a_ext_cap_all = 0.0;
     double min_d_ext = 1.0e30, a_tide_tot = 0.0;
     bool allow_modeb = false;
+    bool allow_sync_modea_gas_elig = false;
     bool has_continuous_gas_collar = false;
     int glob_min_ext_gas_bin_adm = TIMEBINS;
     int glob_min_in_bin = TIMEBINS, glob_min_ext_bin = TIMEBINS, glob_n_in = 0, glob_n_ext = 0;
@@ -6984,6 +6985,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #else
         allow_modeb = false;
 #endif
+        allow_sync_modea_gas_elig =
+            has_clean_gap && !has_continuous_gas_collar && far_field_ok &&
+            (All.ComovingIntegrationOn == 0) && gas_stage41_ok &&
+            (glob_bad_soft == 0) && (glob_bad_dil == 0);
         if(glob_any_gas && !gas_stage41_ok) {return;}
     }
 
@@ -7110,8 +7115,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                       (g_ss_ctx.has_gas_core ? (b_cut >= glob_min_ext_bin) : (b_cut > glob_min_ext_bin));
     const bool allow_sync_modea_gas =
         (g_ss_ctx.pot_kind == 0) && g_ss_ctx.has_gas_core && !want_modeb &&
-        has_clean_gap && !has_continuous_gas_collar && far_field_ok &&
-        (b_cut <= glob_min_ext_bin) && (All.ComovingIntegrationOn == 0) && gas_stage41_ok;
+        allow_sync_modea_gas_elig && (b_cut <= glob_min_ext_bin);
     if(g_ss_ctx.has_gas_core && !want_modeb && !allow_sync_modea_gas) {
         g_ss_ctx.stat_ood_vetoes++;
         return;
