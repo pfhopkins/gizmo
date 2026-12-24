@@ -2267,6 +2267,11 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     ss_mp_close_metal_ledger_replay(c, c->open_ti_end, /*is_commit=*/true);
     ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/true, c->open_ti_end);
     if(c->window_has_gas) {
+#ifdef COOLING
+        if(!committed_gas_idx.empty()) {
+            ml_cooling_refresh_cells((int)committed_gas_idx.size(), committed_gas_idx.data());
+        }
+#endif
 #ifdef RADTRANSFER
         if(!committed_gas_idx.empty()) {
             const double *rad_g = c->cc_rad_glob.empty() ? nullptr : c->cc_rad_glob.data();
@@ -2279,11 +2284,6 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             std::fill(c->cc_rad_glob.begin(), c->cc_rad_glob.end(), 0.0);
             c->cc_rad_prepared = 0;
             c->open_rt_res = MlRtWindowResult{};
-        }
-#endif
-#ifdef COOLING
-        if(!committed_gas_idx.empty()) {
-            ml_cooling_refresh_cells((int)committed_gas_idx.size(), committed_gas_idx.data());
         }
 #endif
     }

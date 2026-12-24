@@ -2614,9 +2614,18 @@ bool ml_op_rt_apply_window_commit(const int *p_idx, int ng,
 #endif
 #ifdef RT_CHEM_PHOTOION
         if(has_rt) {
+            const double ne_new = rt_res->ne_new[(size_t)g];
             CellP[i].HII = (MyFloat)rt_res->hii_new[(size_t)g];
             CellP[i].HI  = (MyFloat)rt_res->hi_new[(size_t)g];
-            CellP[i].Ne  = (MyFloat)rt_res->ne_new[(size_t)g];
+            CellP[i].Ne  = (MyFloat)ne_new;
+#ifdef COOLING
+            const double mu_old = std::max(1.0e-6, (double)CellP[i].MeanMolecularWeight);
+            const double mu_new = 4.0 / (1.0 + 3.0 * HYDROGEN_MASSFRAC + 4.0 * HYDROGEN_MASSFRAC * std::max(0.0, ne_new));
+            if(std::isfinite(mu_new) && mu_new > 0.0) {
+                CellP[i].MeanMolecularWeight = (MyFloat)mu_new;
+                CellP[i].Temperature         = (MyFloat)((double)CellP[i].Temperature * (mu_new / mu_old));
+            }
+#endif
         }
 #endif
         rt_eddington_update_calculation(i, P, CellP);
