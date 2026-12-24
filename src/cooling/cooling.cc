@@ -2227,7 +2227,7 @@ void cooling_parent_routine(void)
 
 /* subroutine which actually sends the particle data to the cooling routine and updates the entropies */
 COOLING_SOLVE_FUNCTION
-void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
+void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     cell[i].CRShockCoolingPayment = 0.;
@@ -2246,9 +2246,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         return;
     }
 #endif
-    double unew, dtime = get_particle_timestep_in_physical(i, pp), ne_in, ne_out;
+    double unew, dtime = (dtime_override >= 0.0) ? dtime_override : get_particle_timestep_in_physical(i, pp), ne_in, ne_out;
 #ifdef TRANSPORT_SUBCYCLE_COOLING
-    dtime *= All.Transport_Subcycle_dt_fraction; /* cooling is called N times in the subcycle loop, each with dt/N */
+    if(dtime_override < 0.0) {dtime *= All.Transport_Subcycle_dt_fraction;} /* cooling is called N times in the subcycle loop, each with dt/N */
 #endif
 
     if((dtime>0)&&(cell[i].Mass>0)&&(pp[i].Type==0))  // upon start-up, need to protect against dt==0 //
@@ -2589,6 +2589,12 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                               dtime*UNIT_TIME_IN_CGS, pp, cell);
 #endif
     } // closes if((dt>0)&&(cell[i].Mass>0)&&(pp[i].Type==0)) check
+}
+
+COOLING_SOLVE_FUNCTION
+void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    do_the_cooling_for_particle_dt(i, -1.0, pp, cell);
 }
 
 
@@ -8950,6 +8956,31 @@ void ml_cooling_refresh_cells(int n_cells, const int *p_idx)
         if(isfinite(T_cur) && T_cur > 0.0) {CellP[i].Temperature = T_cur;}
         set_eos_pressure(i, P, CellP);
     }
+#endif
+}
+
+/* Host-side scratch batch entry point calling native do_the_cooling_for_particle_dt()
+ * directly on compact scratch (P_sub, C_sub) arrays (GPU A.4 compliant: stays inside cooling.cc;
+ * preserves full Lambda_RadiativeCooling_toRHDBins[b], IR heating, and dust/rad temperature updates). */
+bool ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
+                                   struct gas_cell_data *C_sub, const double *dt_phys)
+{
+#if defined(CHIMES) || defined(COOL_GRACKLE)
+    (void)n_cells; (void)P_sub; (void)C_sub; (void)dt_phys;
+    return false;
+#else
+    if(n_cells <= 0) {return true;}
+    if(!P_sub || !C_sub || !dt_phys) {return false;}
+    g_ml_cooling_nonfatal_probe = 1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) if(n_cells >= 32)
+#endif
+    for(int i = 0; i < n_cells; i++) {
+        if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0) || !(dt_phys[i] > 0.0)) {continue;}
+        do_the_cooling_for_particle_dt(i, dt_phys[i], P_sub, C_sub);
+    }
+    g_ml_cooling_nonfatal_probe = 0;
+    return !gizmo_gpu_device_has_error();
 #endif
 }
 #endif /* ML_NEURAL_POTENTIAL && COOLING */

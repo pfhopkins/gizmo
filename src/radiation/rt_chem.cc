@@ -22,6 +22,9 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 
 #ifdef RT_CHEM_PHOTOION
@@ -43,12 +46,12 @@ double rt_photoion_chem_return_temperature(int i, double internal_energy, struct
  * and multi-freq paths via compile-time #ifdef RT_PHOTOION_MULTIFREQUENCY.
  * Operates on compact arrays pp[i] and cell[i] (not global P/CellP). */
 KOKKOS_FUNCTION
-void rt_update_chemistry_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
+void rt_update_chemistry_for_particle_dt(int i, double dtime_override, struct particle_data *pp, struct gas_cell_data *cell)
 {
     if(pp[i].Type != 0) return;
-    double dtime = get_particle_timestep_in_physical(i, pp);
+    double dtime = (dtime_override >= 0.0) ? dtime_override : get_particle_timestep_in_physical(i, pp);
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
-    dtime *= All.Transport_Subcycle_dt_fraction; /* called N times in the subcycle loop, each with dt/N, as cooling is */
+    if(dtime_override < 0.0) {dtime *= All.Transport_Subcycle_dt_fraction;} /* called N times in the subcycle loop, each with dt/N, as cooling is */
 #endif
     if(dtime <= 0 || cell[i].Mass <= 0) return;
 
@@ -160,6 +163,12 @@ void rt_update_chemistry_for_particle(int i, struct particle_data *pp, struct ga
     if(cell[i].HeI < 0) {cell[i].HeI = 0.0;}
     if(cell[i].HeI > y_fac) {cell[i].HeI = y_fac;}
 #endif
+}
+
+KOKKOS_FUNCTION
+void rt_update_chemistry_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    rt_update_chemistry_for_particle_dt(i, -1.0, pp, cell);
 }
 
 
@@ -308,9 +317,14 @@ void rt_chem_gpu_buffers_release(void)
  * OpenMP tiles; small-N/CPU path runs in place with OpenMP. */
 void rt_update_chemistry(void)
 {
+#ifdef ML_SUPERSTEP
+    const bool ml_ss_supp = ml_superstep_is_window_open() || ml_superstep_has_cooling_suppression();
+#else
+    const bool ml_ss_supp = false;
+#endif
     const int n_active = (int) ActiveParticleList.size();
     const size_t index_bytes = (size_t) n_active * sizeof(int);
-    const bool in_place = gpu_domain_takes(n_active);
+    const bool in_place = (!ml_ss_supp) && gpu_domain_takes(n_active);
     bool in_place_done = false;
     if(in_place && gizmo_device_has_room(index_bytes, 0.5))
     {
@@ -369,7 +383,11 @@ void rt_update_chemistry(void)
             size_t w = 0;
             for(size_t k = b0; k < b1; k++) {
                 const int i = act_ptr[k];
-                if(P[i].Type == 0) ci_ptr[b0 + w++] = i;
+                if(P[i].Type == 0
+#ifdef ML_SUPERSTEP
+                   && !(ml_ss_supp && (ml_superstep_is_inflight_member(i) || ml_superstep_is_cooling_suppressed(i)))
+#endif
+                ) ci_ptr[b0 + w++] = i;
             }
             thr_cnt[(size_t) t] = w;
         }
@@ -393,7 +411,13 @@ void rt_update_chemistry(void)
                                           __FILE__, __LINE__, __FUNCTION__);
             return;
         }
-        for(int i : ActiveParticleList) {if(P[i].Type == 0) chem_indices.push_back(i);}
+        for(int i : ActiveParticleList) {
+            if(P[i].Type == 0
+#ifdef ML_SUPERSTEP
+               && !(ml_ss_supp && (ml_superstep_is_inflight_member(i) || ml_superstep_is_cooling_suppressed(i)))
+#endif
+            ) chem_indices.push_back(i);
+        }
     }
     int N_active = (int) chem_indices.size();
     if(N_active == 0) return;
@@ -607,6 +631,25 @@ void rt_write_chemistry_stats(void)
 #endif
 }
 
+
+#ifdef ML_NEURAL_POTENTIAL
+/* Host-side scratch batch entry point calling native rt_update_chemistry_for_particle_dt()
+ * directly on compact scratch (P_sub, C_sub) arrays (GPU A.4 compliant: stays inside rt_chem.cc). */
+bool ml_rt_chem_step_scratch_cells(int n_cells, struct particle_data *P_sub,
+                                   struct gas_cell_data *C_sub, const double *dt_phys)
+{
+    if(n_cells <= 0) {return true;}
+    if(!P_sub || !C_sub || !dt_phys) {return false;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_cells >= 64)
+#endif
+    for(int i = 0; i < n_cells; i++) {
+        if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0) || !(dt_phys[i] > 0.0)) {continue;}
+        rt_update_chemistry_for_particle_dt(i, dt_phys[i], P_sub, C_sub);
+    }
+    return true;
+}
+#endif /* ML_NEURAL_POTENTIAL */
 
 /* Per-TU init function: sets this TU's All_ptr to the shared UVM allocation */
 

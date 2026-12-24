@@ -48,4 +48,6 @@ bool   ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
                                    double *net_cool_rate_out, double *dlnL_dlnT_out,
                                    const double *du_hydro_in = nullptr);
 void   ml_cooling_refresh_cells(int n_cells, const int *p_idx);
+bool   ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
+                                     struct gas_cell_data *C_sub, const double *dt_phys);
 #endif
