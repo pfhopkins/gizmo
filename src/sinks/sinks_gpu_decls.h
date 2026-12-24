@@ -42,7 +42,7 @@
 struct sink_env_gpu_out {
     MyFloat Sink_SurroudingGasInternalEnergy;
     MyFloat Mgas_in_Kernel;
-#ifdef CHO_JET
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD)
     MyDouble Gas_CoolingRate_in_Kernel;
 #endif
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)

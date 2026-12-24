@@ -726,12 +726,14 @@
 #RT_ILIEV_TEST1                         # test problem (Iliev et al. 2006 test 1, test/iliev_test1): type-4 sources emit 5e48 ionizing photons/s (single-band H0) and the photoionization chemistry uses rates at a fixed 1e4 K
 # --------------------
 # ----- Sink particle/sink particle special options
-#SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z  # set poloidal, toroidal and uniform vertical fields for spawned particles. Cite Su et al., arXiv:2102.02206, for the poloidal and toroidal profiles.
+#SINK_WIND_SPAWN_SET_BFIELD_POLTOR  # set poloidal, toroidal and uniform vertical fields for spawned particles. Cite Su et al., arXiv:2102.02206, for the poloidal and toroidal profiles.
 #SINK_WIND_SPAWN_SET_JET_PRECESSION # manually set precession in parameter file (does not work for cosmological simulations).  Cite Su et al., arXiv:2102.02206, for methods.
 #SINK_RIAF_SUBEDDINGTON_MODEL=(0.01) # modular low-Eddington radiative-efficiency and jet/outflow prescription; the value is the transition in mdot/mdot_crit. Cite Hopkins et al., arXiv:2611.38339, for the resolved low-Eddington regime; the sub-grid prescription remains specialized.
-#CHO_JET                         # CPP spin-dependent accretion and wind/jet profiles; enables the fixed 0.01 RIAF transition
-#END_AT_OVERHEAT=(0.5)            # CHO stop diagnostic: physical speed and specific-energy thresholds
-#SINK_SPIN_IN_PARAMS              # Read Sink_spin; store Sink_Spin on sinks
+#CHO_JET                         # Spin-dependent BH accretion and mechanical feedback (under development; replaces much of the RIAF prescription)
+#CHO_SEPARATE_HOT_COLD           # Unresolved CHO_JET accretion: Bondi for hot gas, gravitational torque for cold gas. If off, gravitational torque only.
+#CHO_STRICTER_TIMESTEP_TEST      # With CHO_JET, tighten BH accretion, wind production, step growth and launch crossing-time limits.
+#END_AT_OVERHEAT=(0.5)           # Stop if a gas cell's physical speed exceeds 0.5 c or its specific internal energy exceeds 0.5 c^2.
+#SINK_SPIN_IN_PARAMS             # Set the BH spin magnitude at seeding with Sink_spin (0 to 1). No spin evolution yet.
 #SINK_TEST_WIND_MIXED_FASTSLOW=(1.e5) # specialized mixed slow-wind/fast-jet model: each fast cell has 1/100 the mass of a slow cell and this speed in km/s. Cite Hopkins et al., arXiv:2611.38339, for resolved multi-regime outflows.
 #SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS # rescale the cell spawning mass criterion to scale with the initial sink mass for any sink and sink feedback model (instead of setting the spawning mass to a fixed universal constant in code units).
 #SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA # modifies SINK_SEED_FROM_LOCALGAS to require that the local acceleration scale (including all mass/gravity sources) exceeds the critical value defined in arXiv:2103.10444. cite that paper for implementation

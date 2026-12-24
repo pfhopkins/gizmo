@@ -548,7 +548,6 @@ void star_formation_parent_routine(void)
                         P[i].unspawned_wind_mass = 0;
 #ifdef CHO_JET
                         P[i].unspawned_wind_kappa=0;
-                        P[i].unspawned_wind_over=0;
                         P[i].BH_kappa=0;
                         P[i].BH_tospawn_bin=0;
 #endif

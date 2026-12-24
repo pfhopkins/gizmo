@@ -2891,9 +2891,9 @@ The remaining flags in this section all turn on/off additional (optional) output
 
 **OUTPUT\_TIMESTEP**: Add particle timestep dt to snapshots (HDF5 "TimeStep")
 
-**OUTPUT\_COOLRATE**: Add particle cooling rate to snapshots (HDF5 "CoolingRate"). Enabling **OUTPUT\_COOLRATE\_DETAIL** in addition produces many additional details.
+**OUTPUT\_COOLRATE**: Writes the net specific cooling rate as `CoolingRate` in gas snapshots. Positive values indicate net cooling and negative values net heating.
 
-**OUTPUT\_COOLRATE\_DETAIL**: Outputs cooling rate term by term (saves all individually to snapshot) -- this separates things like metal-line cooling, molecular, dust, hydrodynamic work, etc, useful for detailed modeling and diagnosis.
+**OUTPUT\_COOLRATE\_DETAIL**: Saves individual cooling and heating terms. The total cooling coefficient is called `CoolingRateCoefficient` when `OUTPUT_COOLRATE` is also enabled, and `CoolingRate` otherwise.
 
 **OUTPUT\_POWERSPEC**: Compute and output cosmological matter power spectra. Requires BOX_PERIODIC and PMGRID.
 
@@ -3038,9 +3038,14 @@ These are miscellaneous flags for de-bugging and special purpose behaviors. If y
 #RT_REINJECT_ACCRETED_PHOTONS      # when sink particles are used, photons lost when a gas cell is accreted are reinjected into the lowest-energy frequency bin on the following photon injection from that sink
 # --------------------
 # ----- sink particle/black hole/star special options
-#SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z  # set poloidal, toroidal and uniform vertical fields for spawned particles. Cite Su et al., arXiv:2102.02206, for the poloidal and toroidal profiles.
+#SINK_WIND_SPAWN_SET_BFIELD_POLTOR  # set poloidal, toroidal and uniform vertical fields for spawned particles. Cite Su et al., arXiv:2102.02206, for the poloidal and toroidal profiles.
 #SINK_WIND_SPAWN_SET_JET_PRECESSION # manually set precession in parameter file (does not work for cosmological simulations).  Cite Su et al., arXiv:2102.02206, for methods.
 #SINK_RIAF_SUBEDDINGTON_MODEL=(0.01) # modular low-Eddington radiative-efficiency and jet/outflow prescription; the value is the transition in mdot/mdot_crit. Cite Hopkins et al., arXiv:2611.38339, for the resolved low-Eddington regime; the sub-grid prescription remains specialized.
+#CHO_JET                         # Spin-dependent BH accretion and mechanical feedback (under development; replaces much of the RIAF prescription)
+#CHO_SEPARATE_HOT_COLD           # Unresolved CHO_JET accretion: Bondi for hot gas, gravitational torque for cold gas. If off, gravitational torque only.
+#CHO_STRICTER_TIMESTEP_TEST      # Stricter timesteps for CHO_JET (currently being tested).
+#END_AT_OVERHEAT=(0.5)           # Stop if a gas cell's physical speed exceeds 0.5 c or its specific internal energy exceeds 0.5 c^2.
+#SINK_SPIN_IN_PARAMS             # Set the BH spin magnitude at seeding with Sink_spin (0 to 1). No spin evolution yet.
 #SINK_TEST_WIND_MIXED_FASTSLOW=(1.e5) # specialized mixed slow-wind/fast-jet model: each fast cell has 1/100 the mass of a slow cell and this speed in km/s. Cite Hopkins et al., arXiv:2611.38339, for resolved multi-regime outflows.
 #SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS # rescale the cell spawning mass criterion to scale with the initial sink mass for any sink and sink feedback model (instead of setting the spawning mass to a fixed universal constant in code units).
 #SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA # modifies SINK_SEED_FROM_LOCALGAS to require that the local acceleration scale (including all mass/gravity sources) exceeds the critical value defined in arXiv:2103.10444. cite that paper for implementation
@@ -3203,11 +3208,21 @@ These are miscellaneous flags for de-bugging and special purpose behaviors. If y
 <a name="config-debug-sinks"></a>
 ### _Black Hole/Sink Particle Special Options_ 
 
-**SINK\_WIND\_SPAWN\_SET\_BFIELD\_POLTOR**: Set the poloridal and toroidal magnetic field for spawned jet cells (should work for all cell spawning). Cite Su et al., arXiv:2102.02206, for methods.
+**SINK\_WIND\_SPAWN\_SET\_BFIELD\_POLTOR**: Set the poloidal, toroidal, and optional uniform vertical magnetic field components for spawned cells. Cite Su et al., arXiv:2102.02206, for methods.
 
 **SINK\_WIND\_SPAWN\_SET\_JET\_PRECESSION**: Manually set jet precession in parameter file (does not work for cosmological simulations). Will make the jet direction precess according to a user-specified precession angle and period. Cite Su et al., arXiv:2102.02206, for methods.
 
 **SINK\_RIAF\_SUBEDDINGTON\_MODEL**: Specialized sink prescription for changing radiative efficiency with the Eddington ratio and other black-hole properties. The flag value sets the transition Eddington ratio. Adapt `evaluate_sink_radiative_efficiency_core` in `src/sinks/sink_functions.h` for a different model. Cite Hopkins et al., arXiv:2611.38339, for the resolved low-Eddington regime.
+
+**CHO\_JET**: Spin-dependent BH accretion and mechanical feedback based on Cho et al. ([2023](https://arxiv.org/abs/2310.19135), [2024](https://arxiv.org/abs/2405.13887), [2025](https://arxiv.org/abs/2507.17818), [2026](https://arxiv.org/abs/2602.15560)). **Under development.** Currently replaces much of the RIAF prescription, but may be integrated differently in future versions. Partially tested in the *Bridging Scales* simulations of Su et al. ([2025](https://arxiv.org/abs/2410.13235), [2026a](https://arxiv.org/abs/2511.08668), [2026b](https://arxiv.org/abs/2610.40784)).
+
+**CHO\_SEPARATE\_HOT\_COLD**: For unresolved accretion with `CHO_JET`, use Bondi accretion for hot gas and gravitational torque for cold gas. With this flag off, use gravitational torque only.
+
+**CHO\_STRICTER\_TIMESTEP\_TEST**: Stricter timesteps for `CHO_JET` (currently being tested).
+
+**SINK\_SPIN\_IN\_PARAMS**: Set the BH spin magnitude at seeding with `Sink_spin`. No spin evolution yet.
+
+**END\_AT\_OVERHEAT**: With `END_AT_OVERHEAT=(0.5)`, stop if a gas cell's physical speed exceeds $0.5c$ or its specific internal energy exceeds $0.5c^2$.
 
 **SINK\_TEST\_WIND\_MIXED\_FASTSLOW**: Test module for `SINK_WIND_SPAWN` from BH/sink (type 5) particles, which launches a mixed slow outflow and fast jet. Spawned cells are launched in pairs. For each pair there is a 10% chance it is a collimated jet pair, with cells of 1/100 the mass of the other cells, launched at this value (in km/s; default $10^{5}$). Otherwise the pair is the usual broad-angle wind at the standard launch velocity. Cell masses are normalized so the total spawned mass is unchanged. With `SINK_COSMIC_RAYS`, CR energy is carried only by the jet cells, boosted by the mass ratio to keep the total. A specialized sink prescription. Cite Hopkins et al., arXiv:2611.38339, for the resolved outflow regimes.
 
@@ -3964,6 +3979,7 @@ These parameters control the live ISM dust-evolution model enabled by `GALSF_ISM
     SinkNgbFactor           3.0	    % multiplier for kernel neighbors for BH 
     SinkMaxAccretionRadius  0.02	    % max radius for BH neighbor search/accretion (code units)
     SinkRadiativeEfficiency 0.1        % radiative efficiency (for accretion and feedback)
+    Sink_spin               0.3        % BH seed spin (0 to 1; SINK_SPIN_IN_PARAMS)
     %--- feedback 
     SinkFeedbackFactor      1.0	    % generic feedback strength multiplier 
     Sink_Rad_MomentumFactor 1.0	    % multiply radiation pressure (SINK_PHOTONMOMENTUM) 
@@ -3973,10 +3989,10 @@ These parameters control the live ISM dust-evolution model enabled by `GALSF_ISM
     Sink_outflow_particlemass 1.e-10     % mass of 'virtual wind particles' in code units (SINK_WIND_SPAWN; use Cell_Spawn_Mass_ratio if SINGLE_STAR or SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS is active)
     Sink_CosmicRay_Injection_Efficiency 0.1   % fraction of accretion energy into cosmic rays (SINK_COSMIC_RAYS; alt name Sink_CosmicRay_Injection_Efficiency)
     Sink_outflow_jetlaunchvelscaling 0.3      % jet launch speed in units of the Keplerian speed at the protostellar radius (SINGLE_STAR_FB_JETS; alt name Sink_f_launch_v)
-    Sink_spawn_injection_radius 0.01         % physical length for timestep limits; caps launch distance only with SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z on and CHO_JET off
-    Sink_spawn_poloidal_B   1.e-6            % poloidal B amplitude of spawned cells, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
-    Sink_spawn_toroidal_B   1.e-6            % toroidal B amplitude of spawned cells, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
-    Sink_spawn_z_B          0.               % uniform field along the launch axis, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
+    Sink_spawn_injection_radius 0.01         % physical scale of the poloidal and toroidal fields
+    Sink_spawn_poloidal_B   1.e-6            % poloidal B amplitude of spawned cells, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+    Sink_spawn_toroidal_B   1.e-6            % toroidal B amplitude of spawned cells, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+    Sink_spawn_z_B          0.               % optional uniform field along the launch axis, default 0, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
     Sink_jet_precession_degree 10            % jet tilt angle (degrees) from the jet axis (SINK_WIND_SPAWN_SET_JET_PRECESSION)
     Sink_jet_precession_period 0.001         % jet precession period in Gyr (SINK_WIND_SPAWN_SET_JET_PRECESSION)
 
@@ -3999,13 +4015,15 @@ These parameters control the sub-grid models for super-massive black hole partic
 
 **SinkAccretionFactor**: Multiplies the accretion rate relative to the 'default' for whatever chosen accretion model is given by the compile-time choices. It can always be set =0 to prevent BH accretion.
 
-**SinkEddingtonFactor**: Fraction of the Eddington limit at which to cap the maximum BH accretion rate. Set to some arbitrarily large value to effectively remove the Eddington limit. 
+**SinkEddingtonFactor**: Maximum BH accretion rate in units of the Eddington rate. Set a large value to effectively remove this limit.
 
 **SinkNgbFactor**: The BH particle searches for neighbors to determine things like its accretion, BH-BH mergers, some feedback calculations. Depending on the fueling/feedback model (which may require estimating things like whether the gas is in a disk), you may want the number of neighbors to be several times larger than the 'default' kernel search. This multiplies DesNumNgb, specifically for the search around the BH particles.
 
 **SinkMaxAccretionRadius**: This sets a hard maximum radius (in physical code units) out to which the BH particle will search. This is included to prevent cases where a poorly-resolved, gas-poor galaxy has a BH which then searches out to some very large distance until it finds gas (potentially leading to unphysical accretion or mergers from very large separations).
 
 **SinkRadiativeEfficiency**: Radiative efficiency of the BH (defined in the standard manner, $L =$ SinkRadiativeEfficiency $*\,(dM/dt) * c^{2}$). Used to calculate luminosities for feedback, eddington accretion rates, and correct the actual accreted mass. With `SINK_RIAF_SUBEDDINGTON_MODEL` this is instead set by the model (a canonical value of 0.1, modified as a function of the Eddington ratio).
+
+**Sink\_spin**: Dimensionless BH spin magnitude (0 to 1) for `SINK_SPIN_IN_PARAMS`. **This is the seed value and remains fixed. No spin evolution yet.** The `CHO_JET` feedback efficiency depends on this value.
 
 **SinkFeedbackFactor**: Multiplier for the strength of all BH feedback mechanisms (whatever is enabled, the energy/momentum will be scaled by this factor relative to its 'default' which corresponds to values =1). You can set this =0 to turn off BH feedback.
 
@@ -4019,7 +4037,7 @@ These parameters control the sub-grid models for super-massive black hole partic
 
 **Sink\_outflow\_jetlaunchvelscaling** (or `Sink_f_launch_v`): If `SINGLE_STAR_FB_JETS` is on, the launch speed of spawned jet cells is this factor times the Keplerian speed $\sqrt{G\,M_{\rm sink}/R_{\ast}}$ at the protostellar radius $R_{\ast}$ (from the protostellar evolution model if `SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION` is on, otherwise a fixed $10\,R_{\odot}$). For jets this replaces `Sink_outflow_velocity`. Default =0.3.
 
-**Sink\_spawn\_injection\_radius**/**Sink\_spawn\_poloidal\_B**/**Sink\_spawn\_toroidal\_B**/**Sink\_spawn\_z\_B**: With `SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z`, the poloidal and toroidal profiles use `Sink_spawn_injection_radius` as their radial scale. `Sink_spawn_z_B` adds a constant signed field along the local launch axis, identical for both members of a pair. All three amplitudes use `UnitMagneticField_in_gauss`. Set `Sink_spawn_z_B` to zero for the original profiles, or set both other amplitudes to zero for a purely vertical field. `Sink_spawn_injection_radius` is a physical length in code units. It caps the launch distance only when `SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z` is enabled and `CHO_JET` is disabled. With either option enabled, the radius is required and enters the timestep limits for sinks and newly spawned wind cells. With `SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z`, all three field amplitudes are required and the radius can be changed when resuming from a restart file.
+**Sink\_spawn\_injection\_radius**/**Sink\_spawn\_poloidal\_B**/**Sink\_spawn\_toroidal\_B**/**Sink\_spawn\_z\_B**: If `SINK_WIND_SPAWN_SET_BFIELD_POLTOR` is on, spawned cells are given a magnetic field with poloidal and toroidal components set in the frame of the launch axis. Each component has a Gaussian radial profile of scale `Sink_spawn_injection_radius`, normalized to its amplitude at that radius. The amplitudes `Sink_spawn_poloidal_B` and `Sink_spawn_toroidal_B` are in the same units as the initial-condition magnetic fields (`UnitMagneticField_in_gauss`). `Sink_spawn_z_B` adds a uniform field along the launch axis in the same units (default = 0). `Sink_spawn_injection_radius` is in physical code length units. It also caps the distance from the sink at which cells are spawned, and limits the timestep of the sink and spawned cells to `Sink_spawn_injection_radius`/`Sink_outflow_velocity`. The first three parameters are required (no defaults); the radius can be changed on restart.
 
 **Sink\_jet\_precession\_degree**/**Sink\_jet\_precession\_period**: If `SINK_WIND_SPAWN_SET_JET_PRECESSION` is on, the launch axis of spawned jets is tilted by `Sink_jet_precession_degree` (degrees) and rotated about the $z$-axis with period `Sink_jet_precession_period` (in Gyr). The phase is $2\pi\,t/P$ with $t$ the simulation time, so this is not meaningful for cosmological runs. Both are required (no defaults).
 
@@ -4727,7 +4745,9 @@ Note: to convert internal energy to TEMPERATURE, use something like the followin
 
 **NeutralHydrogenAbundance** (P['nh']): [N]-element array (only included if `Flag_Cooling>0`): neutral hydrogen fraction (between 0 and 1). With Grackle chemistry (`COOL_GRACKLE_CHEMISTRY>0`) this is instead the HI mass fraction of all gas (smaller than the neutral fraction per hydrogen by the hydrogen mass fraction).
 
-If `OUTPUT_COOLRATE_DETAIL` is set together with `COOLING`, the individual terms of the cooling function are saved for each gas element (Type=0). They are the values left by the last evaluation of the cooling function for that element. All of them are in cgs units of erg cm$^{3}$ s$^{-1}$: each is a volumetric rate divided by $n_{\rm H}^{2}$, the same normalization used internally for $\Lambda$. Multiply by $n_{\rm H}^{2}$ (in cm$^{-3}$) to get erg cm$^{-3}$ s$^{-1}$. (The total, **CoolingRate**, is written under the same flag.)
+If `OUTPUT_COOLRATE_DETAIL` is set together with `COOLING`, the individual terms of the cooling function are saved for each gas element (Type=0). They are the values left by the last evaluation of the cooling function for that element. All of them are in cgs units of erg cm$^{3}$ s$^{-1}$: each is a volumetric rate divided by $n_{\rm H}^{2}$, the same normalization used internally for $\Lambda$. Multiply by $n_{\rm H}^{2}$ (in cm$^{-3}$) to get erg cm$^{-3}$ s$^{-1}$.
+
+**CoolingRateCoefficient** (or **CoolingRate** when `OUTPUT_COOLRATE` is off): [N]-array of total cooling coefficients before subtracting heating.
 
 **HeatingRate**: [N]-array: total heating rate $\Gamma$ (sum of all heating terms), positive for heating.
 
@@ -4877,6 +4897,8 @@ Some quantities are also specific to sink particle particles (Type=5), including
 
 **Sink\_Mdot** (P['mdot']):[N]-array; the accretion rate of the BH evaluated at this instant (in code units MASS/TIME)
 
+**Sink\_Spin**: [N]-array (with `SINK_SPIN_IN_PARAMS`): dimensionless BH spin magnitude at seeding.
+
 **Sink\_Mass\_Reservoir**: [N]-array (only included if `SINK_ALPHADISK_ACCRETION` is active); the mass in the sub-grid viscous accretion disk (legacy name `BH_Mass_AlphaDisk`).
 
 **Sink\_AccretionDeficit**: [N]-array (HDF5 only, with `SINK_SWALLOWGAS` enabled and `SINK_GRAVCAPTURE_GAS` disabled). The signed difference between accumulated target gas accretion and actual gas swallowing, stored in double precision in code mass units. Reading an older HDF5 snapshot that lacks this field initializes the deficit to zero and emits a warning.
@@ -4896,6 +4918,12 @@ Some quantities are also specific to sink particle particles (Type=5), including
 **Sink\_Distance**: [N]-array (only included if `SINK_CALC_DISTANCES` and `OUTPUT_SINK_DISTANCES` are set; written for *every* particle type, not just sinks): the distance from the particle to the nearest sink particle, from the gravity tree walk, in code length units.
 
 **Unspawned\_Wind\_Mass**: [N]-array (if `SINK_WIND_SPAWN`): mass already removed from the sink for winds or jets that has not yet been spawned as new gas cells (code units). This is evolving state, so it is always written when the flag is set, and it is read back on restart.
+
+**BH\_KAPPA**: [N]-array (if `CHO_JET` and `SINK_WIND_SPAWN`): fraction of the inflow reaching the BH.
+
+**Unspawned\_Wind\_KAPPA**: [N]-array (if `CHO_JET` and `SINK_WIND_SPAWN`): pending wind mass times its mass-weighted mean accretion fraction (code mass units).
+
+**BH\_tospawn\_bin**: [N]-array (if `CHO_JET` and `SINK_WIND_SPAWN`): cosine of the sampled polar angle relative to the launch axis.
 
 **Unspawned\_Jet\_Mass**: [N]-array (if `SINK_WIND_SPAWN` and `SINGLE_STAR_FB_JETS`): the separate reservoir of jet mass awaiting spawning (code units). Once the star reaches ProtoStellarStage 6, this reservoir is moved into **Unspawned\_Wind\_Mass**.
 

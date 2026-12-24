@@ -1219,7 +1219,7 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
  * before the integer-timeline checks. Keep their full host assignment. */
 #if !defined(FORCE_EQUAL_TIMESTEPS) \
     && !defined(CBE_INTEGRATOR_OWN_MESH) \
-    && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) && !defined(CHO_JET) \
+    && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) \
     && !defined(SPECIAL_POINT_WEIGHTED_MOTION)
 #define GIZMO_TIMESTEP_DEVICE_SUPPORTED
 #endif
@@ -2440,10 +2440,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             dt_accr *= DMAX(0.1, All.Sink_accreted_fraction);
 #endif
 #else
-#ifndef CHO_JET
-            dt_accr = 0.1 * DMIN(pp[p].Sink_Mass, All.MaxMassForParticleSplit) / pp[p].Sink_Mdot;
-#else
+#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP_TEST)
             dt_accr = 0.01 * DMIN(pp[p].Sink_Mass, All.MaxMassForParticleSplit) / pp[p].Sink_Mdot;
+#else
+            dt_accr = 0.1 * DMIN(pp[p].Sink_Mass, All.MaxMassForParticleSplit) / pp[p].Sink_Mdot;
 #endif
 #endif
 #ifdef SINGLE_STAR_FB_JETS
@@ -2515,9 +2515,22 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         }
 #endif
 #endif
+#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP_TEST)
+        const auto& bh = pp[p];
+        if(bh.Sink_Mass > 0 && bh.KernelRadius > 0 && (bh.unspawned_wind_mass > 0 || bh.Sink_Mdot_ROI > bh.Sink_Mdot)) {
+            const double kappa = (bh.unspawned_wind_mass > 0) ? bh.unspawned_wind_kappa / bh.unspawned_wind_mass : bh.BH_kappa;
+            if(kappa > 0 && kappa < 1) {
+                const double mdot = bh.Sink_Mdot / sink_eddington_mdot(bh.Sink_Mass);
+                const double eta = (0.38 * bh.Sink_Spin * bh.Sink_Spin + 0.011) * ((mdot > 0.01 && mdot < 1.) ? 0.33 * 0.33 : 1.);
+                const double x0 = sqrt(2. * eta * kappa / (1. - kappa));
+                const double v0 = C_LIGHT_CODE * DMIN(0.3, DMAX(0.001, x0));
+                dt = DMIN(dt, 0.25 * KERNEL_CORE_SIZE * bh.KernelRadius * All.cf_atime / v0);
+            }
+        }
+#endif
     } // if(pp[p].Type == 5)
 
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) && !defined(CHO_JET)
     if(pp[p].Type == 5)
     {
         if(All.Sink_spawn_injectionradius > 0 &&
@@ -2528,21 +2541,15 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             dt = All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;
         }
     }
+#endif
+#endif // SINK_PARTICLES && GIZMO_TIMESTEP_ASSIGN_HOST
 
+#if defined(SINK_PARTICLES) && (defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) || defined(CHO_JET))
     if(pp[p].Type == 0 && pp[p].ID == All.SpawnedWindCellID && cell[p].IniDen < 0)
     {
-        const double v_spawn = -cell[p].IniDen;
-
-        if(All.Sink_spawn_injectionradius > 0 &&
-           v_spawn > MIN_REAL_NUMBER &&
-           isfinite(v_spawn) &&
-           dt > All.Sink_spawn_injectionradius/v_spawn)
-        {
-            dt = All.Sink_spawn_injectionradius/v_spawn;
-        }
+        dt = DMIN(dt, -cell[p].IniDen);
     }
 #endif
-#endif // SINK_PARTICLES
 
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     if(CBE_INTEGRATOR_RAD_DOES_TYPE(pp[p].Type))
@@ -2559,7 +2566,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     if(pp[p].Type == 5) {
         const double wind_mdot = sink_bh_wind_mdot(pp[p]);
         if(wind_mdot > 0.) {
-#ifdef CHO_JET
+#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP_TEST)
             const double packet_mass = 0.5 * sink_bh_wind_packet_size() * target_mass_for_wind_spawning(p);
 #else
             // Accrue approximately one STARFORGE-style launch packet per step.
@@ -2665,7 +2672,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     ti_step = (integertime) (dt_timeline / All.Timebase_interval);
 #ifdef CHO_JET
     if(cho_ti_step_old > 0) {
+#ifdef CHO_STRICTER_TIMESTEP_TEST
         if(pp[p].Type == 5 && ti_step > 2 * cho_ti_step_old) ti_step = 2 * cho_ti_step_old;
+#endif
         if(pp[p].Type == 0 && pp[p].ID == All.SpawnedWindCellID && cell[p].IniDen < 0 && ti_step > cho_ti_step_old) ti_step = cho_ti_step_old;
     }
 #endif

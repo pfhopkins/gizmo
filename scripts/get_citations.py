@@ -128,7 +128,7 @@ tags_from_keywords = {
     "SINK_SUBGRIDBHVARIABILITY": ["Hopkins2011"],
     "SINK_THERMALFEEDBACK": ["Springel2005", "Wellons2023"],
     "SINK_WIND_KICK": ["AnglesAlcazar2016"],
-    "SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z": ["Su2021"],
+    "SINK_WIND_SPAWN_SET_BFIELD_POLTOR": ["Su2021"],
     "SINK_WIND_SPAWN_SET_JET_PRECESSION": ["Su2021"],
     "SUBFIND": ["Springel2001", "Weinberger2020"],
     "SUBFIND_ADDIO_BARYONS": ["Springel2001", "Weinberger2020"],

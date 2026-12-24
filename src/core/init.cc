@@ -618,7 +618,6 @@ void init(void)
                 P[i].Sink_Mdot=0;
 #ifdef CHO_JET
                 P[i].unspawned_wind_kappa=0;
-                P[i].unspawned_wind_over=0;
                 P[i].BH_kappa=0;
                 P[i].BH_tospawn_bin=0;
 #endif
@@ -1342,7 +1341,7 @@ void init(void)
         CellP[i].SubGrid_CosmicRayEnergyDensity = 0;
 #endif
 
-#if defined(CHO_JET) && defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD) && defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
         if(RestartFlag == 2 && CellP[i].CoolingRate == -1.)
         {
             CellP[i].CoolingRate = 0.;

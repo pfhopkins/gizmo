@@ -706,10 +706,9 @@
 #endif
 #endif // FIRE_BHS
 #if defined(CHO_JET)
-#ifndef END_AT_OVERHEAT
-#define END_AT_OVERHEAT (0.5)
-#endif
+#if defined(CHO_SEPARATE_HOT_COLD) && !defined(OUTPUT_COOLRATE_DETAIL)
 #define OUTPUT_COOLRATE_DETAIL
+#endif
 #ifndef SINK_WIND_SPAWN
 #define SINK_WIND_SPAWN (2)
 #endif
@@ -2128,7 +2127,10 @@
 
 #ifdef SINK_PARTICLES
 #define SINK_COUNTPROGS /* carries a counter for each BH that gives the total number of seeds that merged into it */
+/* An Eddington cap can drive CHO kappa arbitrarily low, pushing x0 below the fitted range of the wind mass normalization. */
+#ifndef CHO_JET
 #define SINK_ENFORCE_EDDINGTON_LIMIT /* put a hard limit on the maximum accretion rate (set SinkEddingtonFactor>>1 to allow super-eddington) */
+#endif
 #if defined(SINK_PHOTONMOMENTUM) || defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
 #define SINK_CALC_LOCAL_ANGLEWEIGHTS
 #endif

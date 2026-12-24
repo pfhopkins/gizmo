@@ -680,7 +680,6 @@ enum iofields
   IO_HeII,
   IO_UNSPMASS,
 #ifdef CHO_JET
-  IO_UNSPOVER,
   IO_UNSPKAPPA,
   IO_TOSP,
   IO_KAPPA,

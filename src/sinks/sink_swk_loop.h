@@ -102,7 +102,6 @@ struct SinkSwallowOut {
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
     MyDouble accreted_unspawned_wind_mass;
     MyDouble accreted_unspawned_wind_kappa;
-    MyDouble accreted_unspawned_wind_over;
 #elif defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
     MyDouble accreted_unfunded_wind_mass;
 #endif
@@ -422,7 +421,6 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
             out.accreted_unspawned_wind_mass += (double)neighbor_particle.unspawned_wind_mass;
             out.accreted_unspawned_wind_kappa += (double)neighbor_particle.unspawned_wind_kappa;
-            out.accreted_unspawned_wind_over += (double)neighbor_particle.unspawned_wind_over;
 #else
 #ifdef SINK_WIND_SPAWN
 #ifdef SINGLE_STAR_FB_JETS
@@ -463,7 +461,6 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
             Kokkos::atomic_store(&neighbor_particle.unspawned_wind_mass, (MyFloat)0);
             Kokkos::atomic_store(&neighbor_particle.unspawned_wind_kappa, (MyFloat)0);
-            Kokkos::atomic_store(&neighbor_particle.unspawned_wind_over, (MyFloat)0);
 #endif
             Kokkos::atomic_store(&neighbor_particle.Sink_Mdot, (MyFloat)0);
             Kokkos::atomic_store(&neighbor_particle.Sink_Mass, (MyFloat)0);
@@ -850,7 +847,6 @@ struct SinkSwkSpec {
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
         ACCUM_ADD(accreted_unspawned_wind_mass)
         ACCUM_ADD(accreted_unspawned_wind_kappa)
-        ACCUM_ADD(accreted_unspawned_wind_over)
 #elif defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
         ACCUM_ADD(accreted_unfunded_wind_mass)
 #endif

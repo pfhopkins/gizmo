@@ -171,7 +171,6 @@ struct SinkSwkSnap {
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
     MyFloat  unspawned_wind_mass;
     MyFloat  unspawned_wind_kappa;
-    MyFloat  unspawned_wind_over;
 #endif
     MyDouble Mass;
     MyDouble Vel[3];
@@ -206,7 +205,6 @@ struct SinkSwkDelta {
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
     MyFloat  dunspawned_wind_mass;
     MyFloat  dunspawned_wind_kappa;
-    MyFloat  dunspawned_wind_over;
 #endif
     int      home_index;
     MyDouble dMass;
@@ -261,7 +259,6 @@ static void snapshot_fn(void *vctx, int num_ghosts, int num_local)
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
         s.unspawned_wind_mass  = P[j].unspawned_wind_mass;
         s.unspawned_wind_kappa = P[j].unspawned_wind_kappa;
-        s.unspawned_wind_over  = P[j].unspawned_wind_over;
 #endif
 #ifdef SINK_ALPHADISK_ACCRETION
         s.Sink_Mass_Reservoir = P[j].Sink_Mass_Reservoir;
@@ -349,7 +346,6 @@ static void pack_fn(void *vctx, int g, int num_local, void *out_delta)
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
     d->dunspawned_wind_mass  = P[j].unspawned_wind_mass  - s.unspawned_wind_mass;
     d->dunspawned_wind_kappa = P[j].unspawned_wind_kappa - s.unspawned_wind_kappa;
-    d->dunspawned_wind_over  = P[j].unspawned_wind_over  - s.unspawned_wind_over;
 #endif
 #ifdef SINK_ALPHADISK_ACCRETION
     d->dSink_Mass_Reservoir = P[j].Sink_Mass_Reservoir - s.Sink_Mass_Reservoir;
@@ -399,7 +395,6 @@ static void apply_fn(void *vctx, const void *in_delta)
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
     P[idx].unspawned_wind_mass  += d->dunspawned_wind_mass;
     P[idx].unspawned_wind_kappa += d->dunspawned_wind_kappa;
-    P[idx].unspawned_wind_over  += d->dunspawned_wind_over;
 #endif
 #ifdef SINK_ALPHADISK_ACCRETION
     P[idx].Sink_Mass_Reservoir += d->dSink_Mass_Reservoir;

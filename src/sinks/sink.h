@@ -17,7 +17,7 @@ extern struct sink_temp_particle_data       // sinkdata_topass
     MyIDType index;
     MyFloat Sink_SurroudingGasInternalEnergy;
     MyFloat Mgas_in_Kernel;
-#ifdef CHO_JET
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD)
     MyDouble Gas_CoolingRate_in_Kernel;
 #endif
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
@@ -35,7 +35,6 @@ extern struct sink_temp_particle_data       // sinkdata_topass
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
     MyDouble accreted_unspawned_wind_mass;
     MyDouble accreted_unspawned_wind_kappa;
-    MyDouble accreted_unspawned_wind_over;
 #elif defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
     MyDouble accreted_unfunded_wind_mass;
 #endif

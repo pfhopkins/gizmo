@@ -165,18 +165,22 @@ void set_sink_mdot(int i, int n, double dt)
 
 
 #ifdef CHO_JET
+    const double r_kernel = DMAX(P[n].KernelRadius, ForceSoftening_KernelRadius(n)) * All.cf_atime;
+    double m_kernel = SinkTempInfo[i].Malt_in_Kernel + P[n].Mass;
+    double m_sink = P[n].Sink_Mass;
+    double r_bondi = 0;
+    double suppression_fac = 0;
+    int ROI_hot = 0;
+
+#ifdef CHO_SEPARATE_HOT_COLD
     double Egas_kernel = SinkTempInfo[i].Sink_SurroudingGasInternalEnergy * SinkTempInfo[i].Mgas_in_Kernel;
     double Lcool_kernel = SinkTempInfo[i].Gas_CoolingRate_in_Kernel;
     double tcool_kernel = 0;
     if(Lcool_kernel > 0) {tcool_kernel = Egas_kernel / Lcool_kernel;}
 
-    const double r_kernel = DMAX(P[n].KernelRadius, ForceSoftening_KernelRadius(n)) * All.cf_atime;
-    double m_kernel = SinkTempInfo[i].Malt_in_Kernel + P[n].Mass;
-    double m_sink = P[n].Sink_Mass;
     double t_ff = 0;
-    double r_bondi=0;
     if(m_kernel > 0) {t_ff = sqrt((r_kernel*r_kernel*r_kernel)/(All.G * m_kernel));}
-    int ROI_hot = 0;
+#endif
 #endif
 
 #ifdef SINK_GRAVACCRETION
@@ -290,7 +294,7 @@ void set_sink_mdot(int i, int n, double dt)
     } // if(SinkTempInfo[i].Mgas_in_Kernel > 0)
     mdot *= All.SinkAccretionFactor; // this is a pure normalization multiplier here
 
-#if ((SINK_GRAVACCRETION >= 9) && (SINK_GRAVACCRETION <= 11)) || defined(CHO_JET) /* Bondi candidate for the CHO hot branch */
+#if (defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD)) || (!defined(CHO_JET) && (SINK_GRAVACCRETION >= 9) && (SINK_GRAVACCRETION <= 11))
 #ifdef CHO_JET
     double bhvel2 = 0, rho = P[n].DensityAroundParticle * All.cf_a3inv; /* we want all quantities in physical units */
 #else
@@ -408,10 +412,14 @@ void set_sink_mdot(int i, int n, double dt)
             double omega_enc = sqrt(All.G * m_kernel / (r_kernel*r_kernel*r_kernel));
             if(ROI_hot) {
                 mdot_ROI = 0.5 * mgas_enc * omega_enc;
+#ifndef SINK_GRAVCAPTURE_GAS
                 SinkTempInfo[i].mdot_reservoir = 0.5 * SinkTempInfo[i].Mgas_in_Kernel * omega_enc;
+#endif
             } else {
                 mdot_ROI = psi_magdisk * mgas_enc * omega_enc;
+#ifndef SINK_GRAVCAPTURE_GAS
                 SinkTempInfo[i].mdot_reservoir = psi_magdisk * SinkTempInfo[i].Mgas_in_Kernel * omega_enc;
+#endif
             }
             r_effective = r_kernel;
 #else
@@ -444,7 +452,6 @@ void set_sink_mdot(int i, int n, double dt)
         double mdot_Edd = sink_eddington_mdot(m_sink);
 #ifdef CHO_JET
         mdot = 0;
-        double suppression_fac = 0;
         double mdot_crit_BH = 0.01 * mdot_Edd;
 
         double suppression_fac_sub = DMIN((4.7 - 3.*P[n].Sink_Spin) * pow(r_grav/r_effective, 0.5), 1.);
@@ -472,7 +479,7 @@ void set_sink_mdot(int i, int n, double dt)
             suppression_fac = sqrt(suppression_fac_sub * suppression_fac_sup);
         }
 
-        suppression_fac = DMIN(DMAX(suppression_fac, 5.e-5), 0.9);
+        suppression_fac = DMIN(suppression_fac, 0.9);
         mdot = suppression_fac * mdot_ROI;
 #else
         double mdot_crit_ROI = (2.*psi_magdisk) * mdot_Edd;
@@ -514,9 +521,10 @@ void set_sink_mdot(int i, int n, double dt)
 
         double cho_x0_BH = (cho_kappa_to_BH > 0 && cho_kappa_to_BH < 1) ? sqrt(2. * cho_eta_eff * cho_kappa_to_BH / (1. - cho_kappa_to_BH)) : -1.;
         double cho_x0_spawn = (cho_kappa_to_spawn > 0 && cho_kappa_to_spawn < 1) ? sqrt(2. * cho_eta_eff * cho_kappa_to_spawn / (1. - cho_kappa_to_spawn)) : -1.;
-        double cho_veff_over_c = sqrt(soundspeed2 + bhvel2) / C_LIGHT_CODE;
         double cho_rmax_for_accrate = P[n].KernelRadius * All.cf_atime;
 
+#ifdef CHO_SEPARATE_HOT_COLD
+        double cho_veff_over_c = sqrt(soundspeed2 + bhvel2) / C_LIGHT_CODE;
         fprintf(FdSinksDetails,
                 "CHO_MDOT_DETAIL "
                 "time=%.16g Ti_Current=%lld Task=%d i=%d n=%d ID=%llu "
@@ -537,7 +545,7 @@ void set_sink_mdot(int i, int n, double dt)
                 "soundspeed2=%g bhvel2=%g veff_over_c=%g "
                 "tcool_kernel=%g tff_kernel=%g Egas_kernel=%g Lcool_kernel=%g "
                 "Sink_Spin=%g eta_raw=%g eta_eff=%g x0_BH=%g x0_spawn=%g "
-                "unspawned_wind_mass=%g unspawned_wind_kappa=%g unspawned_wind_over=%g\n",
+                "unspawned_wind_mass=%g unspawned_wind_kappa=%g\n",
                 All.Time, (long long)All.Ti_Current, ThisTask, i, n, (unsigned long long)P[n].ID,
                 P[n].Mass, P[n].Sink_Mass, P[n].Sink_Mass_Reservoir, mdot, SinkTempInfo[i].mdot_reservoir, dt,
                 P[n].DensityAroundParticle*All.cf_a3inv, SinkTempInfo[i].Sink_SurroudingGasInternalEnergy, SinkTempInfo[i].Sfr_in_Kernel,
@@ -556,7 +564,45 @@ void set_sink_mdot(int i, int n, double dt)
                 soundspeed2, bhvel2, cho_veff_over_c,
                 tcool_kernel, t_ff, Egas_kernel, Lcool_kernel,
                 P[n].Sink_Spin, cho_eta_raw, cho_eta_eff, cho_x0_BH, cho_x0_spawn,
-                P[n].unspawned_wind_mass, P[n].unspawned_wind_kappa, P[n].unspawned_wind_over);
+                P[n].unspawned_wind_mass, P[n].unspawned_wind_kappa);
+#else
+        fprintf(FdSinksDetails,
+                "CHO_MDOT_DETAIL "
+                "time=%.16g Ti_Current=%lld Task=%d i=%d n=%d ID=%llu "
+                "mtot=%g msink=%g mdisk=%g sink_mdot=%g mdot_disk=%g dtime=%g "
+                "ngb_density=%g ngb_internalenergy=%g sfr_kernel=%g "
+                "mgas_kernel=%g mstar_kernel=%g malt_kernel=%g "
+                "r_kernel=%g rmax_for_accrate=%g "
+                "pos=%2.16g %2.16g %2.16g vel=%2.16g %2.16g %2.16g "
+                "angmomgas_kernel=%g %g %g "
+                "angmomstar_kernel=%g %g %g "
+                "angmomalt_kernel=%g %g %g "
+                "mode_resolved=%d mode=cold_%s "
+                "mdot_ROI=%g mdot_Edd=%g lambda_BH=%g lambda_ROI=%g "
+                "kappa_to_BH=%g kappa_to_spawn=%g "
+                "suppression_fac_sub=%g suppression_fac_sup=%g "
+                "mdot_BH_sub=%g mdot_BH_sup=%g mdot_crit_BH=%g "
+                "r_effective=%g r_grav=%g r_roi=%g "
+                "Sink_Spin=%g eta_raw=%g eta_eff=%g x0_BH=%g x0_spawn=%g "
+                "unspawned_wind_mass=%g unspawned_wind_kappa=%g\n",
+                All.Time, (long long)All.Ti_Current, ThisTask, i, n, (unsigned long long)P[n].ID,
+                P[n].Mass, P[n].Sink_Mass, P[n].Sink_Mass_Reservoir, mdot, SinkTempInfo[i].mdot_reservoir, dt,
+                P[n].DensityAroundParticle*All.cf_a3inv, SinkTempInfo[i].Sink_SurroudingGasInternalEnergy, SinkTempInfo[i].Sfr_in_Kernel,
+                SinkTempInfo[i].Mgas_in_Kernel, SinkTempInfo[i].Mstar_in_Kernel, SinkTempInfo[i].Malt_in_Kernel,
+                r_kernel, cho_rmax_for_accrate,
+                P[n].Pos[0], P[n].Pos[1], P[n].Pos[2], P[n].Vel[0], P[n].Vel[1], P[n].Vel[2],
+                SinkTempInfo[i].Jgas_in_Kernel[0], SinkTempInfo[i].Jgas_in_Kernel[1], SinkTempInfo[i].Jgas_in_Kernel[2],
+                SinkTempInfo[i].Jstar_in_Kernel[0], SinkTempInfo[i].Jstar_in_Kernel[1], SinkTempInfo[i].Jstar_in_Kernel[2],
+                SinkTempInfo[i].Jalt_in_Kernel[0], SinkTempInfo[i].Jalt_in_Kernel[1], SinkTempInfo[i].Jalt_in_Kernel[2],
+                ROI_resolved, ROI_resolved ? "resolved" : "unresolved",
+                mdot_ROI, mdot_Edd, cho_lambda_BH, cho_lambda_ROI,
+                cho_kappa_to_BH, cho_kappa_to_spawn,
+                suppression_fac_sub, suppression_fac_sup,
+                mdot_BH_sub, mdot_BH_sup, mdot_crit_BH,
+                r_effective, r_grav, r_roi,
+                P[n].Sink_Spin, cho_eta_raw, cho_eta_eff, cho_x0_BH, cho_x0_spawn,
+                P[n].unspawned_wind_mass, P[n].unspawned_wind_kappa);
+#endif
         fflush(FdSinksDetails);
 #endif
 #endif
@@ -591,6 +637,10 @@ void set_sink_mdot(int i, int n, double dt)
                 time_var_subgridvar=fac*pow(omega_ri*dt,-((float)jsub)/n0_sgrid_elements) + 2.*M_PI*varsg1;
                 mdot *= exp( norm_subgrid*cos(time_var_subgridvar)*varsg2 );
             }}
+#if defined(CHO_JET) && defined(SINK_ALPHADISK_ACCRETION)
+        double mdot_max = P[n].Sink_Mass_Reservoir/dt + SinkTempInfo[i].mdot_reservoir;
+        if(mdot > mdot_max) {mdot = mdot_max;}
+#endif
     } // if(mdot > 0)
 #endif
 
@@ -601,7 +651,7 @@ void set_sink_mdot(int i, int n, double dt)
     if(dt>0)
     {
 #if defined(SINK_WIND_SPAWN)
-#ifndef SINK_RIAF_SUBEDDINGTON_MODEL
+#ifndef CHO_JET
         if(dt>0 && mdot > P[n].Sink_Mass_Reservoir/dt*All.Sink_accreted_fraction) mdot = P[n].Sink_Mass_Reservoir/dt*All.Sink_accreted_fraction;
 #endif
 #else
@@ -639,8 +689,8 @@ void set_sink_mdot(int i, int n, double dt)
     if(isnan(mdot)) {mdot=0;}
     P[n].Sink_Mdot = DMAX(mdot,0);
 #ifdef CHO_JET
-    P[n].BH_kappa = (P[n].Sink_Mdot_ROI > 0) ? P[n].Sink_Mdot/P[n].Sink_Mdot_ROI : 0.;
-    P[n].BH_kappa = DMIN(DMAX(P[n].BH_kappa,5.e-5),0.9);
+    P[n].BH_kappa = (P[n].Sink_Mdot_ROI > 0) ? P[n].Sink_Mdot/P[n].Sink_Mdot_ROI : suppression_fac;
+    P[n].BH_kappa = DMIN(P[n].BH_kappa, 0.9);
     if(P[n].unspawned_wind_mass > 0 && P[n].unspawned_wind_kappa <= 0)
     {
         P[n].unspawned_wind_kappa = P[n].BH_kappa * P[n].unspawned_wind_mass;
@@ -866,7 +916,7 @@ void sink_final_operations(void)
         {
             if((SinkTempInfo[i].accreted_Mass>0)||(SinkTempInfo[i].accreted_Sink_Mass>0)||(SinkTempInfo[i].accreted_Sink_Mass_reservoir>0)) { update_sink_moments = 1;}
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
-            if(SinkTempInfo[i].accreted_unspawned_wind_mass>0 || SinkTempInfo[i].accreted_unspawned_wind_kappa>0 || SinkTempInfo[i].accreted_unspawned_wind_over>0) {update_sink_moments=1;}
+            if(SinkTempInfo[i].accreted_unspawned_wind_mass>0 || SinkTempInfo[i].accreted_unspawned_wind_kappa>0) {update_sink_moments=1;}
 #endif
 #ifdef SINK_FOLLOW_ACCRETED_ANGMOM
             for(k=0; k<3; k++) {if(SinkTempInfo[i].accreted_J[k] != 0) {update_sink_moments = 1;}}
@@ -927,22 +977,6 @@ void sink_final_operations(void)
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
             P[n].unspawned_wind_mass += SinkTempInfo[i].accreted_unspawned_wind_mass;
             P[n].unspawned_wind_kappa += SinkTempInfo[i].accreted_unspawned_wind_kappa;
-            P[n].unspawned_wind_over += SinkTempInfo[i].accreted_unspawned_wind_over;
-            if(P[n].unspawned_wind_mass > 0 && P[n].unspawned_wind_over > 0)
-            {
-                if(P[n].unspawned_wind_mass > P[n].unspawned_wind_over)
-                {
-                    P[n].unspawned_wind_kappa *= (P[n].unspawned_wind_mass - P[n].unspawned_wind_over) / P[n].unspawned_wind_mass;
-                    P[n].unspawned_wind_mass -= P[n].unspawned_wind_over;
-                    P[n].unspawned_wind_over = 0;
-                }
-                else
-                {
-                    P[n].unspawned_wind_over -= P[n].unspawned_wind_mass;
-                    P[n].unspawned_wind_mass = 0;
-                    P[n].unspawned_wind_kappa = 0;
-                }
-            }
 #endif
 #ifdef GRAIN_FLUID
             P[n].Sink_Dust_Mass += SinkTempInfo[i].accreted_dust_Mass;
@@ -1056,20 +1090,9 @@ void sink_final_operations(void)
         if(P[n].ProtoStellarStage >= 6) {P[n].unspawned_wind_mass += P[n].unspawned_jet_mass; P[n].unspawned_jet_mass = 0;}
 #endif
 #endif
-#ifdef CHO_JET
-        if (P[n].unspawned_wind_over>0)
-        { double mass_remaining=DMAX(dm_wind-P[n].unspawned_wind_over,0);
-          P[n].unspawned_wind_mass  += mass_remaining;
-          P[n].unspawned_wind_over  = DMAX(P[n].unspawned_wind_over-dm_wind,0);
-          P[n].unspawned_wind_kappa += mass_remaining*P[n].BH_kappa;
-        }
-        else
-       { P[n].unspawned_wind_mass  += dm_wind;
-         P[n].unspawned_wind_kappa +=dm_wind*P[n].BH_kappa;
-         P[n].unspawned_wind_over =0;
-       }
-#else
         P[n].unspawned_wind_mass += dm_wind;
+#ifdef CHO_JET
+        P[n].unspawned_wind_kappa += dm_wind * P[n].BH_kappa;
 #endif
         const double spendable_mass = sink_spawnable_wind_mass(n);
         const double wind_threshold = sink_wind_spawn_threshold(n, spendable_mass);

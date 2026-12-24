@@ -502,11 +502,6 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 #endif
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
-        case IO_UNSPOVER:
-            for(n=0;n<pc;pindex++) {
-                if(P[pindex].Type==type) {*fp++=(MyOutputFloat)P[pindex].unspawned_wind_over; n++;}
-            }
-            break;
         case IO_UNSPKAPPA:
             for(n=0;n<pc;pindex++) {
                 if(P[pindex].Type==type) {*fp++=(MyOutputFloat)P[pindex].unspawned_wind_kappa; n++;}
@@ -2463,7 +2458,6 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_SINKSPIN:
 #endif
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
-        case IO_UNSPOVER:
         case IO_UNSPKAPPA:
         case IO_TOSP:
         case IO_KAPPA:
@@ -2917,7 +2911,6 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_SINKSPIN:
 #endif
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
-        case IO_UNSPOVER:
         case IO_UNSPKAPPA:
         case IO_TOSP:
         case IO_KAPPA:
@@ -3471,7 +3464,6 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_SINKSPIN:
 #endif
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
-        case IO_UNSPOVER:
         case IO_UNSPKAPPA:
         case IO_TOSP:
         case IO_KAPPA:
@@ -3797,7 +3789,6 @@ int blockpresent(enum iofields blocknr)
         case IO_SINKSPIN: return 1;
 #endif
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
-        case IO_UNSPOVER: return 1;
         case IO_UNSPKAPPA: return 1;
         case IO_TOSP: return 1;
         case IO_KAPPA: return 1;
@@ -4374,7 +4365,6 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_SINKSPIN: strncpy(label,"BHSP",4); break;
 #endif
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
-        case IO_UNSPOVER: strncpy(label,"USPO",4); break;
         case IO_UNSPKAPPA: strncpy(label,"USPK",4); break;
         case IO_TOSP: strncpy(label,"TOSP",4); break;
         case IO_KAPPA: strncpy(label,"BKAP",4); break;
@@ -4919,7 +4909,6 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_SINKSPIN: strcpy(buf,"Sink_Spin"); break;
 #endif
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
-        case IO_UNSPOVER: strcpy(buf,"Unspawned_Wind_Over"); break;
         case IO_UNSPKAPPA: strcpy(buf,"Unspawned_Wind_KAPPA"); break;
         case IO_TOSP: strcpy(buf,"BH_tospawn_bin"); break;
         case IO_KAPPA: strcpy(buf,"BH_KAPPA"); break;

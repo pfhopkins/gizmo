@@ -1676,7 +1676,6 @@ void fof_make_sink_particles(void)
         P[import_indices[n]].unspawned_wind_mass = 0;
 #ifdef CHO_JET
         P[import_indices[n]].unspawned_wind_kappa=0;
-        P[import_indices[n]].unspawned_wind_over=0;
         P[import_indices[n]].BH_kappa=0;
         P[import_indices[n]].BH_tospawn_bin=0;
 #endif

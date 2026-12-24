@@ -203,7 +203,7 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
         }
 #endif
         if(neighbor_cell) { accum.Sink_SurroudingGasInternalEnergy += wt * neighbor_cell->InternalEnergy; }
-#ifdef CHO_JET
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD)
         if(neighbor_cell) {
             const double rho_cgs = neighbor_cell->Density * scalars.common.cf_a3inv * UNIT_DENSITY_IN_CGS;
             const double nHcgs = HYDROGEN_MASSFRAC * rho_cgs / PROTONMASS_CGS;
@@ -404,7 +404,7 @@ struct SinkEnv1Spec {
 #endif
         struct Gas {
             MyDouble InternalEnergy;
-#ifdef CHO_JET
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD)
             MyFloat CoolingRate;
             MyDouble Density;
 #endif
@@ -594,7 +594,7 @@ struct SinkEnv1Spec {
         if(entry.has_gas) {
             const auto& cj = ctx.CellP[j];
             entry.gas.InternalEnergy = cj.InternalEnergy;
-#ifdef CHO_JET
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD)
             entry.gas.CoolingRate = cj.CoolingRate;
             entry.gas.Density = cj.Density;
 #endif
@@ -691,7 +691,7 @@ struct SinkEnv1Spec {
 
         ACCUM_ADD(Sink_SurroudingGasInternalEnergy)
         ACCUM_ADD(Mgas_in_Kernel)
-#ifdef CHO_JET
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD)
         ACCUM_ADD(Gas_CoolingRate_in_Kernel)
 #endif
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)

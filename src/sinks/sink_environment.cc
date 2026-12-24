@@ -75,7 +75,7 @@ static void sink_env1_scatter_to_temp_info(const int *active_list,
 
         SCATTER_ADD(Sink_SurroudingGasInternalEnergy)
         SCATTER_ADD(Mgas_in_Kernel)
-#ifdef CHO_JET
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD)
         SCATTER_ADD(Gas_CoolingRate_in_Kernel)
 #endif
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)

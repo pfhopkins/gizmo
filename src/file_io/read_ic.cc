@@ -1078,9 +1078,6 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 #endif
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
-        case IO_UNSPOVER:
-            for(n=0;n<pc;n++) {P[offset+n].unspawned_wind_over=*fp++;}
-            break;
         case IO_UNSPKAPPA:
             for(n=0;n<pc;n++) {P[offset+n].unspawned_wind_kappa=*fp++;}
             break;
@@ -1305,7 +1302,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 
 
         case IO_CRATE:
-#if defined(CHO_JET) && defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD) && defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
             if(RestartFlag == 2)
             {
                 for(n = 0; n < pc; n++) {CellP[offset + n].CoolingRate = *fp++;}
@@ -2179,7 +2176,7 @@ int read_file(char *fname, int readTask, int lastTask)
                                         /* Optional HDF5 dataset absent: zero CommBuffer so empty_read_buffer's
                                          * dispatch defaults the field rather than reading stale buffer contents. */
                                         memset(CommBuffer, 0, bytes_per_blockelement * pc);
-#if defined(CHO_JET) && defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD) && defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
                                         if(RestartFlag == 2 && blocknr == IO_CRATE)
                                         {
                                             for(long long k = 0; k < pc; k++) {((double *) CommBuffer)[k] = -1.;}
