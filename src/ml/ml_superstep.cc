@@ -1338,7 +1338,10 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             ss_wrap_pos_into_box(pr.x1);
             if(P[i].Type == 0) {
                 const double u0 = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
-                const double du_h = std::max(-0.5 * u0, std::min(1.0 * u0, (double)CellP[i].DtInternalEnergy * window_dt));
+                /* Exact adiabatic PdV work from Particle_DivVel (always in physical code units;
+                 * never contaminated by cooling.cc's post-step CGS overwrite of DtInternalEnergy!) */
+                const double du_pdv_rate = -(ML_SS_GAS_GAMMA - 1.0) * u0 * ((double)P[i].Particle_DivVel * All.cf_a2inv);
+                const double du_h = std::max(-0.5 * u0, std::min(1.0 * u0, du_pdv_rate * window_dt));
                 pr.u0 = u0;
                 pr.u1 = std::max((double)All.MinEgySpec, u0 + (std::isfinite(du_h) ? du_h : 0.0));
                 pr.du_cool_signed = 0.0;
@@ -8026,9 +8029,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 MlSsMemberProp &pr = g_ss_ctx.open_props_local[k];
                 const double u_rt = g_ss_ctx.open_rt_res.u_new[g];
                 if(std::isfinite(u_rt) && u_rt > 0.0) {
-                    const double u_open_i = std::max((double)All.MinEgySpec, (double)CellP[core_gas_idx[g]].InternalEnergy);
+                    /* Separate pure radiative cooling/photoheating (u_rt - u_hyd_end) from hydro PdV
+                     * compression work (u_hyd_end - u_open) so conservation projection T+W+U-Qc == E0
+                     * never double-counts PdV work! */
+                    const double u_hyd_i = std::max((double)All.MinEgySpec,
+                                                    (g < core_u_end.size()) ? core_u_end[g] : pr.u1);
                     pr.u1 = std::max((double)All.MinEgySpec, u_rt);
-                    pr.du_cool_signed = pr.u1 - u_open_i;
+                    pr.du_cool_signed = pr.u1 - u_hyd_i;
                 }
                 if(k < g_ss_ctx.open_props_ne1.size()) {
                     g_ss_ctx.open_props_ne1[k] = g_ss_ctx.open_rt_res.ne_new[g];
