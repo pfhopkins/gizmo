@@ -1352,8 +1352,8 @@ GPU_OBJS += system/timing_breakdown.o
 # Device-resident asynchronous Kokkos ML engine (gated strictly on real ML flags)
 ifneq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 OBJS     += ml/ml_state_registry.o ml/ml_boundary_ledger.o
-GPU_OBJS += ml/ml_engine.o ml/ml_deploy_engine.o ml/ml_op_cooling.o
-INCL     += ml/ml_engine.h ml/ml_deploy_engine.h ml/ml_op_cooling.h ml/ml_solvers.h ml/ml_backend.h ml/ml_device_arena.h
+GPU_OBJS += ml/ml_engine.o ml/ml_deploy_engine.o ml/ml_op_cooling.o ml/ml_op_rt.o
+INCL     += ml/ml_engine.h ml/ml_deploy_engine.h ml/ml_op_cooling.h ml/ml_op_rt.h ml/ml_solvers.h ml/ml_backend.h ml/ml_device_arena.h
 endif
 
 # Epoch 3 deep-hierarchy super-stepping adapter built natively on Engine 1 + Engine 2 (requires ML_NEURAL_POTENTIAL)
@@ -1680,6 +1680,8 @@ ml/ml_engine.o: ml/ml_engine.cc $(INCL) $(CONFIG) compile_time_info.cc
 ml/ml_deploy_engine.o: ml/ml_deploy_engine.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_op_cooling.o: ml/ml_op_cooling.cc ml/ml_op_cooling.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/ml_op_rt.o: ml/ml_op_rt.cc ml/ml_op_rt.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_state_registry.o: ml/ml_state_registry.cc ml/ml_state_registry.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(CXX) $(CFLAGS) -c $< -o $@

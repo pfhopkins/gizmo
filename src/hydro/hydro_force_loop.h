@@ -607,6 +607,14 @@ struct HydroForceSpec
         struct Conserved_var_Riemann Fluxes;
 #ifdef ML_SUPERSTEP
         Fluxes.rho = 0; Fluxes.p = 0; Fluxes.v[0] = Fluxes.v[1] = Fluxes.v[2] = 0;
+#if defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
+        double prev_rad_e[N_RT_FREQ_BINS];
+        const bool track_cc_rad = (neighbor.ml_crosscut.rad_e_accum != nullptr &&
+                                   neighbor.ml_crosscut.n_rad_bins == N_RT_FREQ_BINS);
+        if(track_cc_rad) {
+            for(int b = 0; b < N_RT_FREQ_BINS; b++) {prev_rad_e[b] = (double)accum.Dt_Rad_E_gamma[b];}
+        }
+#endif
 #endif
 
         hydro_accumulate_neighbor(
@@ -620,21 +628,45 @@ struct HydroForceSpec
             active.precomp, nullptr, neighbor.P_write);
 
 #ifdef ML_SUPERSTEP
-        if(neighbor.ml_crosscut.pe_accum != nullptr &&
-           (Fluxes.p != 0.0 || Fluxes.v[0] != 0.0 || Fluxes.v[1] != 0.0 || Fluxes.v[2] != 0.0)) {
-            const double rjx = neighbor.P[neighbor.j].Pos[0] - neighbor.ml_crosscut.xc[0];
-            const double rjy = neighbor.P[neighbor.j].Pos[1] - neighbor.ml_crosscut.xc[1];
-            const double rjz = neighbor.P[neighbor.j].Pos[2] - neighbor.ml_crosscut.xc[2];
-            if(rjx*rjx + rjy*rjy + rjz*rjz <= neighbor.ml_crosscut.rb2) {
-                if(ml_ss_crosscut_key_hit(neighbor.ml_crosscut.keys, neighbor.ml_crosscut.n_keys,
-                                          (uint64_t)neighbor.P[neighbor.j].ID,
-                                          (uint64_t)neighbor.P[neighbor.j].ID_child_number,
-                                          (uint64_t)neighbor.P[neighbor.j].ID_generation)) {
-                    const double dt_f = active.local.dt_hydrostep_i;
-                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[0], (double)(-Fluxes.v[0] * dt_f));
-                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[1], (double)(-Fluxes.v[1] * dt_f));
-                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[2], (double)(-Fluxes.v[2] * dt_f));
-                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[3], (double)(-Fluxes.p    * dt_f));
+        if(neighbor.ml_crosscut.pe_accum != nullptr) {
+            const bool any_pe = (Fluxes.p != 0.0 || Fluxes.v[0] != 0.0 || Fluxes.v[1] != 0.0 || Fluxes.v[2] != 0.0);
+#if defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
+            bool any_rad = false;
+            if(track_cc_rad) {
+                for(int b = 0; b < N_RT_FREQ_BINS; b++) {
+                    if((double)accum.Dt_Rad_E_gamma[b] != prev_rad_e[b]) {any_rad = true; break;}
+                }
+            }
+#else
+            const bool any_rad = false;
+#endif
+            if(any_pe || any_rad) {
+                const double rjx = neighbor.P[neighbor.j].Pos[0] - neighbor.ml_crosscut.xc[0];
+                const double rjy = neighbor.P[neighbor.j].Pos[1] - neighbor.ml_crosscut.xc[1];
+                const double rjz = neighbor.P[neighbor.j].Pos[2] - neighbor.ml_crosscut.xc[2];
+                if(rjx*rjx + rjy*rjy + rjz*rjz <= neighbor.ml_crosscut.rb2) {
+                    if(ml_ss_crosscut_key_hit(neighbor.ml_crosscut.keys, neighbor.ml_crosscut.n_keys,
+                                              (uint64_t)neighbor.P[neighbor.j].ID,
+                                              (uint64_t)neighbor.P[neighbor.j].ID_child_number,
+                                              (uint64_t)neighbor.P[neighbor.j].ID_generation)) {
+                        const double dt_f = active.local.dt_hydrostep_i;
+                        if(any_pe) {
+                            HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[0], (double)(-Fluxes.v[0] * dt_f));
+                            HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[1], (double)(-Fluxes.v[1] * dt_f));
+                            HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[2], (double)(-Fluxes.v[2] * dt_f));
+                            HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[3], (double)(-Fluxes.p    * dt_f));
+                        }
+#if defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
+                        if(any_rad) {
+                            for(int b = 0; b < N_RT_FREQ_BINS; b++) {
+                                const double d_rad = (double)accum.Dt_Rad_E_gamma[b] - prev_rad_e[b];
+                                if(d_rad != 0.0 && isfinite(d_rad)) {
+                                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.rad_e_accum[b], (double)(-d_rad * dt_f));
+                                }
+                            }
+                        }
+#endif
+                    }
                 }
             }
         }
