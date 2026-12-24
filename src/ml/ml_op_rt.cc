@@ -265,7 +265,14 @@ struct MlRtCsrGraph {
     std::vector<int> col_idx; /* [nnz], deterministic ascending j per row */
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+#define ML_RT_NOINLINE __attribute__((noinline))
+#else
+#define ML_RT_NOINLINE
+#endif
+
 /* Build full periodic-aware symmetric CSR neighbor list via 3D spatial hash (zero 32-cap). */
+ML_RT_NOINLINE
 static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, int n_tot,
                                MlRtCsrGraph &g)
 {
@@ -367,6 +374,7 @@ static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, in
 }
 
 /* Recompute native compact-graph Density and NV_T on moved geometry segments (P1-D: zero rho interp!) */
+ML_RT_NOINLINE
 static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
                                              struct gas_cell_data *C_sub,
                                              const MlRtCsrGraph &g)
@@ -421,6 +429,7 @@ static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
 
 /* Recompute native NV_T least-squares RT gradients + slope limiters on compact CSR graph
  * matching gradient_functions.h:319,348,1441-1466 (P2-A). */
+ML_RT_NOINLINE
 static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
                                          struct gas_cell_data *C_sub,
                                          const MlRtCsrGraph &g,
@@ -574,6 +583,7 @@ static void rt_recompute_source_kernel_sums(const struct particle_data *P_sub,
 
 /* Deterministic per-cell gather over compact interior sources invoking native
  * rt_source_injection_pair_body() in fixed global-ID order (zero atomics — P0-3, P1-B, P1-E). */
+ML_RT_NOINLINE
 static void rt_apply_compact_source_injection(struct particle_data *P_sub,
                                               struct gas_cell_data *C_sub,
                                               int n_core,
@@ -689,6 +699,7 @@ static inline void rt_pack_pair_local(int i, const struct particle_data *P_sub,
 /* Deterministic CSR gather-only M1/FLD flux pass calling GIZMO's EXACT
  * compute_finitevol_faces() + rt_diffusion_explicit_compute_pair_impl() (P0-1, P1-4).
  * Also accumulates Sync Mode A conservative exterior ghost return `ghost_dE[g_idx * B + b]`. */
+ML_RT_NOINLINE
 static void rt_eval_compact_flux_pass(struct particle_data *P_sub,
                                       struct gas_cell_data *C_sub,
                                       const MlRtCsrGraph &g,
@@ -814,6 +825,7 @@ static void rt_eval_compact_flux_pass(struct particle_data *P_sub,
 }
 
 /* Native kick + Eddington + kappa refresh sequence (matching run.cc / kick_functions.h / cooling.cc:5515-5523, P1-2) */
+ML_RT_NOINLINE
 static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
                                               struct gas_cell_data *C_sub,
                                               int n_core,
@@ -833,9 +845,18 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
         const double dt_i = cell_dt[(size_t)i];
         if(!(dt_i > 0.0)) {continue;}
 
-        /* Exact native RP & radiation-gas work term (P1-3 SSOT) */
+        /* Exact native RP & radiation-gas work term (P1-3 SSOT): isolate rad-work cleanly
+         * from stale opening hydro DtInternalEnergy before applying and zeroing. */
         const Vec3<MyDouble> a_before = C_sub[i].HydroAccel;
+        C_sub[i].DtInternalEnergy = 0;
         rt_apply_radpressure_work_cell(i, dt_i, P_sub, C_sub);
+        const double du_rw = (double)C_sub[i].DtInternalEnergy * dt_i;
+        if(std::isfinite(du_rw) && du_rw != 0.0) {
+            const double u_rw = std::max((double)All.MinEgySpec, (double)C_sub[i].InternalEnergy + du_rw);
+            C_sub[i].InternalEnergy     = (MyFloat)u_rw;
+            C_sub[i].InternalEnergyPred = (MyFloat)u_rw;
+        }
+        C_sub[i].DtInternalEnergy = 0;
         if(dv_rad_accum) {
 #ifdef RT_RAD_PRESSURE_OUTPUT
             for(int d = 0; d < 3; d++) {dv_rad_accum[i * 3 + d] += (double)C_sub[i].Rad_Accel[d] * dt_i;}
@@ -910,6 +931,7 @@ static double rt_cell_native_dt(int i, struct particle_data *P_sub, struct gas_c
 /* C2a: Exact native per-cell-level compact-graph explicit M1 sub-stepper over dt_seg.
  * Assigns power-of-2 local levels smoothed <= 2x across CSR neighbors (matching
  * TRANSPORT_SUBCYCLE_CELL_LEVELS, P0-5, P1-A). Returns substep count or -1 on fail-closed cap. */
+ML_RT_NOINLINE
 static int rt_run_c2a_segment(struct particle_data *P_sub,
                               struct gas_cell_data *C_sub,
                               const MlRtCsrGraph &g,
@@ -994,8 +1016,18 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             (void)ml_rt_chem_step_scratch_cells(n_core, P_sub, C_sub, cool_dt.data());
 #endif
 #ifdef COOLING
+            for(int i = 0; i < n_core; i++) {
+                C_sub[i].DtInternalEnergy = 0;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+                C_sub[i].GravWorkTerm = {};
+#endif
+#ifndef COOLING_OPERATOR_SPLIT
+                C_sub[i].CoolingIsOperatorSplitThisTimestep = 0;
+#endif
+            }
             (void)ml_cooling_step_scratch_cells(n_core, P_sub, C_sub, cool_dt.data());
             for(int i = 0; i < n_core; i++) {
+                C_sub[i].DtInternalEnergy = 0;
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                     C_sub[i].Rad_Kappa[kf] = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
                 }
@@ -1075,6 +1107,7 @@ static void rt_extract_nn_features(int i, int kf,
  *   Commits strictly via ONE antisymmetric edge-flux pass into C_sub[i].Dt_Rad_E_gamma[kf]
  *   so native rt_update_driftkick() remains the single owner of absorption, IR re-emission,
  *   T_dust/T_rad, flux damping, and causality (P0-2, P1-4)! */
+ML_RT_NOINLINE
 static bool rt_schur_picard_pcg_band(int kf,
                                      struct particle_data *P_sub,
                                      struct gas_cell_data *C_sub,
@@ -1375,6 +1408,45 @@ static bool rt_schur_picard_pcg_band(int kf,
             }
         }
         C_sub[i].Dt_Rad_E_gamma[kf] = (MyFloat)dt_e_tot;
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        /* Schur-consistent radiative pressure gradient driving Dt_Rad_Flux = -c^2 * V_i * ET * grad(u*) */
+        {
+            const double hi = std::max(1.0e-30, (double)P_sub[i].KernelRadius);
+            double hinv = 0.0, hinv3 = 0.0, hinv4 = 0.0;
+            kernel_hinv(hi, &hinv, &hinv3, &hinv4);
+            Vec3<double> du_sum = {};
+            double u_min = u_cur[(size_t)i], u_max = u_cur[(size_t)i], dr_max = 0.0;
+            for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
+                const int j = g.col_idx[(size_t)p];
+                double dx = (double)P_sub[j].Pos[0] - (double)P_sub[i].Pos[0];
+                double dy = (double)P_sub[j].Pos[1] - (double)P_sub[i].Pos[1];
+                double dz = (double)P_sub[j].Pos[2] - (double)P_sub[i].Pos[2];
+                rt_wrap_delta(dx, dy, dz);
+                const double r = sqrt(dx*dx + dy*dy + dz*dz);
+                const double uu = r * hinv;
+                if(uu >= 1.0) {continue;}
+                if(r > dr_max) {dr_max = r;}
+                double wk = 0.0, dwk = 0.0;
+                kernel_main(uu, hinv3, hinv4, &wk, &dwk, 0);
+                const double uj = (j < n_core) ? u_cur[(size_t)j] : u_n[(size_t)j];
+                if(uj < u_min) {u_min = uj;}
+                if(uj > u_max) {u_max = uj;}
+                du_sum += (wk * (uj - u_cur[(size_t)i])) * rt_make_vec3(dx, dy, dz);
+            }
+            Vec3<double> gU = C_sub[i].NV_T.matvec(du_sum);
+            const double gU_mag = sqrt(gU.norm_sq());
+            if(gU_mag > 0.0 && dr_max > 0.0) {
+                const double lim = std::min(std::max(0.0, u_max - u_cur[(size_t)i]),
+                                            std::max(0.0, u_cur[(size_t)i] - u_min));
+                if(gU_mag * dr_max > lim) {gU *= (lim / (gU_mag * dr_max));}
+            }
+            const Vec3<double> et_gU = C_sub[i].ET[kf].matvec(gU);
+            const double fl_fac = -c2 * V[(size_t)i] / All.cf_atime;
+            for(int d = 0; d < 3; d++) {
+                C_sub[i].Dt_Rad_Flux[kf][d] = (MyFloat)(fl_fac * et_gU[d]);
+            }
+        }
+#endif
     }
 
     if(track_ghost_return && n_ghost > 0) {
@@ -1389,6 +1461,7 @@ static bool rt_schur_picard_pcg_band(int kf,
 }
 
 /* Train Engine 1 neural RT macro-operator ON GPU via exact Engine 1 pipeline (same pattern as ml_op_cooling.cc) */
+ML_RT_NOINLINE
 static bool rt_train_neural_macro_op(MPI_Comm comm, uint64_t topo_epoch,
                                      const std::vector<double> &X_raw,
                                      const std::vector<double> &Y_raw,
@@ -2038,8 +2111,18 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                     (void)ml_rt_chem_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data());
 #endif
 #ifdef COOLING
+                    for(int i = 0; i < n_core_glob; i++) {
+                        C_sub[i].DtInternalEnergy = 0;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+                        C_sub[i].GravWorkTerm = {};
+#endif
+#ifndef COOLING_OPERATOR_SPLIT
+                        C_sub[i].CoolingIsOperatorSplitThisTimestep = 0;
+#endif
+                    }
                     (void)ml_cooling_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data());
                     for(int i = 0; i < n_core_glob; i++) {
+                        C_sub[i].DtInternalEnergy = 0;
                         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                             C_sub[i].Rad_Kappa[kf] = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
                         }
