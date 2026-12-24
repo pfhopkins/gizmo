@@ -1304,6 +1304,15 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
 
+        case IO_CRATE:
+#if defined(CHO_JET) && defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
+            if(RestartFlag == 2)
+            {
+                for(n = 0; n < pc; n++) {CellP[offset + n].CoolingRate = *fp++;}
+            }
+#endif
+            break;
+
         /* the other input fields (if present) are not needed to define the
              initial conditions of the code */
 
@@ -1319,7 +1328,6 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_HYDROACCEL:
         case IO_DTENTR:
         case IO_RAD_ACCEL:
-        case IO_CRATE:
         case IO_HRATE:
         case IO_NHRATE:
         case IO_HHRATE:
@@ -2171,6 +2179,12 @@ int read_file(char *fname, int readTask, int lastTask)
                                         /* Optional HDF5 dataset absent: zero CommBuffer so empty_read_buffer's
                                          * dispatch defaults the field rather than reading stale buffer contents. */
                                         memset(CommBuffer, 0, bytes_per_blockelement * pc);
+#if defined(CHO_JET) && defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
+                                        if(RestartFlag == 2 && blocknr == IO_CRATE)
+                                        {
+                                            for(long long k = 0; k < pc; k++) {((double *) CommBuffer)[k] = -1.;}
+                                        }
+#endif
 #ifdef EOS_ELASTIC_MELT
                                         if(blocknr == IO_EOS_STRENGTH_FRACTION) /* absent: the file's stress is taken as at the cold modulus (a present block is used as it is, zero included) */
                                         {

@@ -641,6 +641,10 @@ void set_sink_mdot(int i, int n, double dt)
 #ifdef CHO_JET
     P[n].BH_kappa = (P[n].Sink_Mdot_ROI > 0) ? P[n].Sink_Mdot/P[n].Sink_Mdot_ROI : 0.;
     P[n].BH_kappa = DMIN(DMAX(P[n].BH_kappa,5.e-5),0.9);
+    if(P[n].unspawned_wind_mass > 0 && P[n].unspawned_wind_kappa <= 0)
+    {
+        P[n].unspawned_wind_kappa = P[n].BH_kappa * P[n].unspawned_wind_mass;
+    }
 #endif
 }
 

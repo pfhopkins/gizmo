@@ -2517,31 +2517,30 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
     } // if(pp[p].Type == 5)
 
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)/* KYSu: here for de-bugging jet injection model right now */
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
     if(pp[p].Type == 5)
-{
-    if(dt > All.Sink_spawn_injectionradius/All.Sink_outflow_velocity &&
-       All.Sink_spawn_injectionradius > 0 &&
-       All.Sink_outflow_velocity > 0)
     {
-        dt = All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;
+        if(All.Sink_spawn_injectionradius > 0 &&
+           All.Sink_outflow_velocity > 0 &&
+           isfinite(All.Sink_outflow_velocity) &&
+           dt > All.Sink_spawn_injectionradius/All.Sink_outflow_velocity)
+        {
+            dt = All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;
+        }
     }
-}
 
-if(pp[p].Type == 0 && pp[p].ID == All.SpawnedWindCellID && cell[p].IniDen < 0)
-{
-    double v_spawn = sqrt(pp[p].Vel[0]*pp[p].Vel[0] +
-                          pp[p].Vel[1]*pp[p].Vel[1] +
-                          pp[p].Vel[2]*pp[p].Vel[2]) / All.cf_atime;
-
-    if(dt > All.Sink_spawn_injectionradius/v_spawn &&
-       All.Sink_spawn_injectionradius > 0 &&
-       v_spawn > 0 &&
-       isfinite(v_spawn))
+    if(pp[p].Type == 0 && pp[p].ID == All.SpawnedWindCellID && cell[p].IniDen < 0)
     {
-        dt = All.Sink_spawn_injectionradius/v_spawn;
+        const double v_spawn = -cell[p].IniDen;
+
+        if(All.Sink_spawn_injectionradius > 0 &&
+           v_spawn > MIN_REAL_NUMBER &&
+           isfinite(v_spawn) &&
+           dt > All.Sink_spawn_injectionradius/v_spawn)
+        {
+            dt = All.Sink_spawn_injectionradius/v_spawn;
+        }
     }
-}
 #endif
 #endif // SINK_PARTICLES
 

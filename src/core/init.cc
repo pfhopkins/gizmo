@@ -1341,6 +1341,20 @@ void init(void)
 #if defined(COSMIC_RAY_SUBGRID_LEBRON)
         CellP[i].SubGrid_CosmicRayEnergyDensity = 0;
 #endif
+
+#if defined(CHO_JET) && defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
+        if(RestartFlag == 2 && CellP[i].CoolingRate == -1.)
+        {
+            CellP[i].CoolingRate = 0.;
+            if(P[i].Mass > 0 && CellP[i].Density > 0 && isfinite(CellP[i].Density))
+            {
+                double ne_out = CellP[i].Ne;
+                GetNetCoolingRate(CellP[i].InternalEnergyPred,
+                                  CellP[i].Density * All.cf_a3inv,
+                                  CellP[i].Ne, &ne_out, i, P, CellP);
+            }
+        }
+#endif
         
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2)
         if(RestartFlag != 1) {if(P[i].ID == All.SpawnedWindCellID) {P[i].ID += 1;}} // reset any of these so can obey desired merge-split rules

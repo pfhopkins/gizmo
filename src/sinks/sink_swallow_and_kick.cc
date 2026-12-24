@@ -498,7 +498,6 @@ void spawn_sink_wind_feedback(void)
                 {
                     n_particles_split += sink_spawn_particle_wind_shell( i , dummy_gas_tag, n_particles_split);
                 }
-                else {TreeReconstructFlag=1;}
             }
         }
     }
@@ -1536,7 +1535,8 @@ BH_tospawn_bin_prev=P[i].BH_tospawn_bin;
         CellP[j].MeanMolecularWeight = MEAN_MOLECULAR_WEIGHT_DEFAULT; CellP[j].Gamma = GAMMA_DEFAULT; /* the ionized ideal gas assumed when the energy above was set from a desired temperature */
         CellP[j].Temperature = CellP[j].gas_temperature_from_u(CellP[j].InternalEnergy);
 #if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
-        CellP[j].IniDen = -1. * CellP[j].Density; /* this is essentially acting like a bitflag, to signal to the code that the density needs to be recalculated because a spawn event just occurred */
+        /* Negative marks a freshly spawned cell; magnitude stores the physical launch speed relative to the sink. */
+        CellP[j].IniDen = (v_magnitude_physical > 0 && isfinite(v_magnitude_physical)) ? -v_magnitude_physical : -MIN_REAL_NUMBER;
 #endif
 #ifdef MAGNETIC
         get_wind_spawn_magnetic_field(j, dummy_cell_i_to_clone, mode, jy, jz, dpdir, d_r);
