@@ -285,6 +285,9 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             cell[i].dMass = 0;
             cell[i].dHydroMomentum = {};
             cell[i].dHydroEnergy = 0;
+#ifdef METALS
+            for(int k_z = 0; k_z < NUM_METAL_SPECIES; k_z++) {cell[i].dMetalMass[k_z] = 0;}
+#endif
         }
         else
 #endif
@@ -300,6 +303,9 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                                     || (cell[i].dHydroMomentum[1] != 0)
                                     || (cell[i].dHydroMomentum[2] != 0)
                                     || (cell[i].dHydroEnergy != 0);
+#ifdef METALS
+            for(int k_z = 0; k_z < NUM_METAL_SPECIES; k_z++) {if(cell[i].dMetalMass[k_z] != 0) {has_cons_flux = 1;}}
+#endif
             if(has_cons_flux)
             {
                 double m_upd = cell[i].MassTrue, u_upd = cell[i].InternalEnergy, rho_upd = cell[i].Density;
@@ -329,6 +335,16 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                 cell[i].dMass = 0;
                 cell[i].dHydroMomentum = {};
                 cell[i].dHydroEnergy = 0;
+#ifdef METALS
+                /* metal mass of the cell plus what crossed its faces, over the new mass: exactly conservative, and a uniform
+                   metallicity stays uniform to round-off (the metal and mass increments carry the same weights) */
+                for(int k_z = 0; k_z < NUM_METAL_SPECIES; k_z++) {
+                    double z_upd = ((double)pp[i].Metallicity[k_z] * (double)cell[i].MassTrue + (double)cell[i].dMetalMass[k_z]) / m_upd;
+                    if(!(z_upd >= 0)) {z_upd = 0;} /* round-off below zero (an outflow-limited cell); never expected otherwise */
+                    pp[i].Metallicity[k_z] = (MyFloat)z_upd;
+                    cell[i].dMetalMass[k_z] = 0;
+                }
+#endif
 
                 cell[i].MassTrue = m_upd;
                 pp[i].Mass       = m_upd;

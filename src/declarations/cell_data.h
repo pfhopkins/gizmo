@@ -33,6 +33,9 @@ extern struct gas_cell_data
     Vec3<MyDouble> dHydroMomentum;  /*!< pairwise-antisymmetric conserved momentum exchange (physical units) */
     MyDouble dHydroEnergy;          /*!< pairwise-antisymmetric conserved total energy exchange (physical units) */
 #endif
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && defined(METALS)
+    MyDouble dMetalMass[NUM_METAL_SPECIES]; /*!< pending metal mass exchange across the faces, booked from both cells like dMass */
+#endif
 #endif
     
     MyDouble Pressure;              /*!< current pressure */
