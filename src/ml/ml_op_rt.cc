@@ -1141,22 +1141,26 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
 #endif
                 }
             } else {
-                /* Mid-interval deferred coarse cell: update predicted state to reflect accumulated
-                 * flux-register balance E + reg_dE (leaving conserved Rad_E_gamma untouched until
-                 * flush) so fine neighbors on 2:1 stride interfaces never double-drain a coarse cell
-                 * past its true remaining energy and trigger donor clamping inside driftkick! */
+                /* Mid-interval deferred coarse cell: clamp predicted energy DOWNWARD only when
+                 * accumulated flux-register reg_dE < 0 (donor drain), leaving conserved Rad_E_gamma
+                 * untouched until flush. Never raise Rad_E_gamma_Pred for reg_dE > 0 before native
+                 * driftkick absorption runs (raising Pred on optically thick receivers would bypass
+                 * slabfac absorption and leak ionizing/PE photons through shielded gas!). */
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                    const double e_pred = std::max((double)MIN_REAL_NUMBER,
-                        (double)C_sub[i].Rad_E_gamma[kf] + reg_dE[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf]);
-                    C_sub[i].Rad_E_gamma_Pred[kf] = (MyFloat)e_pred;
+                    const double reg_val = reg_dE[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+                    if(reg_val < 0.0) {
+                        const double e_pred = std::max((double)MIN_REAL_NUMBER,
+                            (double)C_sub[i].Rad_E_gamma[kf] + reg_val);
+                        C_sub[i].Rad_E_gamma_Pred[kf] = (MyFloat)e_pred;
 #ifdef RT_EVOLVE_FLUX
-                    const double fmag = sqrt((double)C_sub[i].Rad_Flux_Pred[kf].norm_sq());
-                    const double fmax = C_LIGHT_CODE_REDUCED * e_pred;
-                    if(fmag > fmax && fmag > 0.0) {
-                        const double sc = fmax / fmag;
-                        for(int d = 0; d < 3; d++) {C_sub[i].Rad_Flux_Pred[kf][d] = (MyFloat)((double)C_sub[i].Rad_Flux_Pred[kf][d] * sc);}
-                    }
+                        const double fmag = sqrt((double)C_sub[i].Rad_Flux_Pred[kf].norm_sq());
+                        const double fmax = C_LIGHT_CODE_REDUCED * e_pred;
+                        if(fmag > fmax && fmag > 0.0) {
+                            const double sc = fmax / fmag;
+                            for(int d = 0; d < 3; d++) {C_sub[i].Rad_Flux_Pred[kf][d] = (MyFloat)((double)C_sub[i].Rad_Flux_Pred[kf][d] * sc);}
+                        }
 #endif
+                    }
                 }
             }
         }
@@ -3059,7 +3063,9 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             Cs[i].Dust_Temperature      = 2.73;
 #endif
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                Cs[i].Rad_E_gamma[kf]      = (i < nc && (i % 4) <= 2) ? (5.0 + (double)kf) : (0.2 + 0.1 * (double)kf);
+                /* Place peak photon energy directly on the ix=2|3 2:1 stride interface so Test D's
+                 * negative control (broken one-sided gather) produces a clear >1e-4 conservation break. */
+                Cs[i].Rad_E_gamma[kf]      = (i < nc && (i % 4) == 2) ? (5.0 + (double)kf) : (0.1 + 0.05 * (double)kf);
                 Cs[i].Rad_E_gamma_Pred[kf] = Cs[i].Rad_E_gamma[kf];
                 Cs[i].Rad_Kappa[kf]        = 0.0; /* pure transport (zero absorption) for exact conservation test */
 #ifdef RT_EVOLVE_FLUX
