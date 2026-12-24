@@ -79,7 +79,10 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     f.unowned_thermal = true;
 #endif
 #if defined(MAGNETIC) || defined(TURB_DRIVING) || defined(COSMIC_RAY_FLUID) || \
-    defined(COSMIC_RAYS)
+    defined(COSMIC_RAYS) || defined(GALSF_FB_FIRE_RT_LOCALRP) || \
+    defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || \
+    defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) || defined(SINK_WIND_KICK) || \
+    defined(SINK_THERMALFEEDBACK) || defined(SINK_WIND_SPAWN) || defined(SINK_PHOTONMOMENTUM)
     f.unowned_mhd_rt_fb = true;
 #endif
 #if defined(TURB_DIFF_ENERGY) || defined(TURB_DIFF_VELOCITY) || defined(TURB_DIFF_MASS) || \

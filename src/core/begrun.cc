@@ -399,7 +399,7 @@ void begrun(void)
 #ifdef RADTRANSFER
   if(g_ml_rt_op_mode_param != 0 && !ml_op_rt_standalone_enabled() && ThisTask == 0)
     {
-      printf("WARNING: MLRtOpMode=%d requested, but standalone ML RT chemistry is unsupported for this compile configuration; running exact Native RT.\n",
+      printf("WARNING: MLRtOpMode=%d requested, but standalone ML RT chemistry is reserved for multi-group/non-equilibrium RT (closed-form rt_chem runs natively); running exact Native RT.\n",
              g_ml_rt_op_mode_param);
       fflush(stdout);
     }
