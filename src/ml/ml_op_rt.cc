@@ -2840,6 +2840,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             Ps[i].Pos[1] = 0.01 * ((double)iy + 0.05 * ((i * 11) % 5));
             Ps[i].Pos[2] = 0.01 * ((double)iz + 0.05 * ((i * 13) % 5));
             Ps[i].KernelRadius = 0.025;
+            Ps[i].NumNgb = 32.0;
             Cs[i].Density = 100.0;
             Cs[i].InternalEnergy = 50.0;
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -2929,6 +2930,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                 Ps[i].Pos[2] = 0.01 * (double)iz;
                 /* 4x KernelRadius contrast across ix=1|2 induces a sharp multi-level stride interface inside rt_run_c2a_segment() */
                 Ps[i].KernelRadius = (ix < 2) ? 0.014 : 0.056;
+                Ps[i].NumNgb = 32.0;
                 Cs[i].Density = (ix < 2) ? 400.0 : 6.25;
             } else {
                 const int gidx = i - nc;
@@ -2936,9 +2938,14 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                 Ps[i].Pos[1] = 0.01 * (double)(gidx % 4);
                 Ps[i].Pos[2] = 0.01 * (double)(gidx / 4);
                 Ps[i].KernelRadius = 0.056;
+                Ps[i].NumNgb = 32.0;
                 Cs[i].Density = 6.25;
             }
             Cs[i].InternalEnergy = 50.0; Cs[i].InternalEnergyPred = 50.0; Cs[i].ConditionNumber = 1.0;
+#ifdef RT_INFRARED
+            Cs[i].Radiation_Temperature = 2.73;
+            Cs[i].Dust_Temperature      = 2.73;
+#endif
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                 Cs[i].Rad_E_gamma[kf]      = (i < nc && (i % 4) == 0) ? (5.0 + (double)kf) : (0.2 + 0.1 * (double)kf);
                 Cs[i].Rad_E_gamma_Pred[kf] = Cs[i].Rad_E_gamma[kf];
