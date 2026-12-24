@@ -2922,7 +2922,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         std::memset(Ps, 0, (size_t)ntot * sizeof(struct particle_data));
         std::memset(Cs, 0, (size_t)ntot * sizeof(struct gas_cell_data));
         for(int i = 0; i < ntot; i++) {
-            Ps[i].Type = 0; Ps[i].ID = (MyIDType)(2000 + i); Ps[i].Mass = 1.0e-4;
+            Ps[i].Type = 0; Ps[i].ID = (MyIDType)(2000 + i); Ps[i].Mass = 1.0e-16;
             if(i < nc) {
                 const int ix = i % 4, iy = (i / 4) % 4, iz = i / 16;
                 Ps[i].Pos[0] = 0.01 * (double)ix;
@@ -2931,7 +2931,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                 /* 4x KernelRadius contrast across ix=1|2 induces a sharp multi-level stride interface inside rt_run_c2a_segment() */
                 Ps[i].KernelRadius = (ix < 2) ? 0.014 : 0.056;
                 Ps[i].NumNgb = 32.0;
-                Cs[i].Density = (ix < 2) ? 400.0 : 6.25;
+                Cs[i].Density = (ix < 2) ? 4.0e-10 : 6.25e-12; /* optically thin -> pure-transport conservation check */
             } else {
                 const int gidx = i - nc;
                 Ps[i].Pos[0] = 0.04;
@@ -2939,7 +2939,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                 Ps[i].Pos[2] = 0.01 * (double)(gidx / 4);
                 Ps[i].KernelRadius = 0.056;
                 Ps[i].NumNgb = 32.0;
-                Cs[i].Density = 6.25;
+                Cs[i].Density = 6.25e-12;
             }
             Cs[i].InternalEnergy = 50.0; Cs[i].InternalEnergyPred = 50.0; Cs[i].ConditionNumber = 1.0;
 #ifdef RT_INFRARED
@@ -2950,6 +2950,9 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                 Cs[i].Rad_E_gamma[kf]      = (i < nc && (i % 4) == 0) ? (5.0 + (double)kf) : (0.2 + 0.1 * (double)kf);
                 Cs[i].Rad_E_gamma_Pred[kf] = Cs[i].Rad_E_gamma[kf];
                 Cs[i].Rad_Kappa[kf]        = 0.0; /* pure transport (zero absorption) for exact conservation test */
+#ifdef RT_FLUXLIMITER
+                Cs[i].Rad_Flux_Limiter[kf] = 1.0;
+#endif
                 Cs[i].ET[kf].set_isotropic(1.0 / 3.0);
             }
         }
