@@ -6559,6 +6559,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     double glob_m_ext_all = 0.0, a_ext_cap_all = 0.0;
     double min_d_ext = 1.0e30, a_tide_tot = 0.0;
     bool allow_modeb = false;
+    bool allow_sync_modea_gas_elig = false;
     bool has_continuous_gas_collar = false;
     int glob_min_ext_gas_bin_adm = TIMEBINS;
     int glob_min_in_bin = TIMEBINS, glob_min_ext_bin = TIMEBINS, glob_n_in = 0, glob_n_ext = 0;
@@ -6624,7 +6625,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 for(int d = 0; d < 3; d++) {
                     loc_anc_state[0 + d] = pi_pos[d];
                     loc_anc_state[3 + d] = P[i].Vel[d];
-                    loc_anc_state[6 + d] = P[i].GravAccel[d];
+                    loc_anc_state[6 + d] = P[i].GravAccel[d]
+#ifdef PMGRID
+                                         + P[i].GravPM[d]
+#endif
+                    ;
                 }
                 loc_anc_state[9]  = (double)P[i].Mass;
                 loc_anc_state[10] = (double)ForceSoftening_KernelRadius(i);
@@ -6662,12 +6667,14 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
          * vs continuous collisionless cusp (544k anchor). */
         int loc_cnts[6] = {0, 0, 0, 0, 0, 0}, glob_cnts[6] = {0, 0, 0, 0, 0, 0};
         int loc_min_t1 = TIMEBINS, loc_min_t4 = TIMEBINS;
+        double loc_rmax_in1 = 0.0;
         for(int i = 0; i < NumPart; i++) {
             const double dx = P[i].Pos[0] - anc_pos[0], dy = P[i].Pos[1] - anc_pos[1], dz = P[i].Pos[2] - anc_pos[2];
             const double r = sqrt(dx*dx + dy*dy + dz*dz);
             const int b = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
             if(r <= 1.0) {
                 loc_cnts[0]++;
+                if(r > loc_rmax_in1) {loc_rmax_in1 = r;}
                 if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_cnts[5]++;}
             }
             else if(r < 2.0) {
@@ -6680,14 +6687,19 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
         MPI_Allreduce(loc_cnts, glob_cnts, 6, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         int glob_min_t1 = TIMEBINS, glob_min_t4 = TIMEBINS;
-        MPI_Allreduce(&loc_min_t1, &glob_min_t1, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_min_t4, &glob_min_t4, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        double glob_rmax_in1 = 0.0;
+        MPI_Allreduce(&loc_min_t1,   &glob_min_t1,   1, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_min_t4,   &glob_min_t4,   1, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_rmax_in1, &glob_rmax_in1, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         const bool has_clean_nongas_gap = (glob_cnts[0] >= 64 && glob_cnts[3] == 0);
         has_continuous_gas_collar       = has_clean_nongas_gap && (glob_cnts[4] > 0) && (glob_cnts[5] > 0);
         const bool has_clean_gap        = has_clean_nongas_gap;
         const bool modeb_gap_clean      = has_clean_nongas_gap && (glob_cnts[1] == 0);
         if(has_clean_gap) {
-            R_CUT = 1.0;
+            /* Scale-invariant core radius: equals 1.0 identically when core spans r ~ 1.0 (Rung 2/3,
+             * Stage 4.1, MP-3), and shrinks cleanly to 1.12 * R_core_max for compact nuclear zoom-ins
+             * (e.g. pc-scale SMBH disks in kpc galactic boxes) so far-field tidal checks remain physical! */
+            R_CUT = has_continuous_gas_collar ? 1.0 : std::min(1.0, std::max(0.05, 1.12 * glob_rmax_in1));
         } else if(glob_min_t1 < TIMEBINS && glob_min_t4 < glob_min_t1) {
             /* Continuous cusp (e.g. 544k halo): size R_CUT to enclose the deep-bin core (b < glob_min_t1)! */
             double loc_rmax_deep = 0.25;
@@ -6718,7 +6730,21 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 loc_mom[0] += m;
                 loc_mom[1] += m * P[i].Pos[0]; loc_mom[2] += m * P[i].Pos[1]; loc_mom[3] += m * P[i].Pos[2];
                 loc_mom[4] += m * P[i].Vel[0]; loc_mom[5] += m * P[i].Vel[1]; loc_mom[6] += m * P[i].Vel[2];
-                loc_mom[7] += m * P[i].GravAccel[0]; loc_mom[8] += m * P[i].GravAccel[1]; loc_mom[9] += m * P[i].GravAccel[2];
+                loc_mom[7] += m * (P[i].GravAccel[0]
+#ifdef PMGRID
+                                   + P[i].GravPM[0]
+#endif
+                );
+                loc_mom[8] += m * (P[i].GravAccel[1]
+#ifdef PMGRID
+                                   + P[i].GravPM[1]
+#endif
+                );
+                loc_mom[9] += m * (P[i].GravAccel[2]
+#ifdef PMGRID
+                                   + P[i].GravPM[2]
+#endif
+                );
                 if(act_bin_by_p[(size_t)i] >= 0) {
                     if(b < loc_min_in) {loc_min_in = b;}
                     loc_n_in++;
@@ -6772,7 +6798,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                         for(int d = 0; d < 3; d++) {
                             loc_in_m[1 + d] += m * P[i].Pos[d];
                             loc_in_m[4 + d] += m * P[i].Vel[d];
-                            loc_in_m[7 + d] += m * P[i].GravAccel[d];
+                            loc_in_m[7 + d] += m * (P[i].GravAccel[d]
+#ifdef PMGRID
+                                                    + P[i].GravPM[d]
+#endif
+                            );
                         }
                     }
                 }
@@ -6955,6 +6985,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #else
         allow_modeb = false;
 #endif
+        allow_sync_modea_gas_elig =
+            has_clean_gap && !has_continuous_gas_collar && far_field_ok &&
+            (All.ComovingIntegrationOn == 0) && gas_stage41_ok &&
+            (glob_bad_soft == 0) && (glob_bad_dil == 0);
         if(glob_any_gas && !gas_stage41_ok) {return;}
     }
 
@@ -7072,12 +7106,20 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
     }
 
-    /* Stage 4.1 gas windows MUST run in certified Mode B (exact paired monopole + reciprocal gravity
-     * budget) — allow Mode B for b_cut >= glob_min_ext_bin when gas is present and VETO any non-Mode-B
-     * gas window cleanly at admission (P0-2: zero un-paired Gas Mode A windows!). */
+    /* Stage 4.1 gas windows run in certified Mode B when exterior steps occur during the window
+     * (paired monopole + reciprocal gravity budget). Under periodic PMGRID (where allow_modeb=false),
+     * Certified Synchronous Mode A with Gas is admissible strictly when b_cut <= glob_min_ext_bin
+     * (ZERO exterior particles step during [t_0, t_1]), has_clean_gap && !has_continuous_gas_collar
+     * (ZERO cross-cut hydro contact), far_field_ok, and ti_end <= All.PM_Ti_endstep! */
     bool want_modeb = (g_ss_ctx.pot_kind == 0) && allow_modeb &&
                       (g_ss_ctx.has_gas_core ? (b_cut >= glob_min_ext_bin) : (b_cut > glob_min_ext_bin));
-    if(g_ss_ctx.has_gas_core && !want_modeb) {g_ss_ctx.stat_ood_vetoes++; return;}
+    const bool allow_sync_modea_gas =
+        (g_ss_ctx.pot_kind == 0) && g_ss_ctx.has_gas_core && !want_modeb &&
+        allow_sync_modea_gas_elig && (b_cut <= glob_min_ext_bin);
+    if(g_ss_ctx.has_gas_core && !want_modeb && !allow_sync_modea_gas) {
+        g_ss_ctx.stat_ood_vetoes++;
+        return;
+    }
 
     /* Single canonical member set used identically for admission, Tier-1 certification,
      * member capture, and Mode B source masking (zero predicate disagreement!). */

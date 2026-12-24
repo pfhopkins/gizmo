@@ -837,15 +837,17 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
             }
             kc[i].InternalEnergy     = (MyFloat)unew;
             kc[i].InternalEnergyPred = (MyFloat)unew;
-            /* Native ThermalProperties solve for exact mu, HI, Ne, and Temperature parity */
-            double mu_n = (double)kc[i].MeanMolecularWeight;
-            double ne_n = ne1;
-            double nH0_n = (double)kc[i].HI, nHp_n = 0.0;
-            const double T_n = ThermalProperties(unew, rho_p, i, &mu_n, &ne_n, &nH0_n, &nHp_n, kp, kc);
-            kc[i].Ne                  = (MyFloat)ne_n;
+            /* Consistent ionization, neutral fraction, mean molecular weight, and temperature from predicted ne1 */
+            const double yh_n  = yhelium(i, kp);
+            const double mu_n  = (1.0 + 4.0 * yh_n) / (1.0 + yh_n + ne1);
+            const double nH0_n = DMAX(0.0, DMIN(1.0, 1.0 - ne1));
+            kc[i].Ne                  = (MyFloat)ne1;
             kc[i].MeanMolecularWeight = (MyFloat)mu_n;
             kc[i].HI                  = (MyFloat)nH0_n;
-            kc[i].Temperature         = (MyFloat)T_n;
+#ifdef RT_CHEM_PHOTOION
+            kc[i].HII                 = (MyFloat)(1.0 - nH0_n);
+#endif
+            kc[i].Temperature         = (MyFloat)kc[i].gas_temperature_from_u(unew);
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
             kc[i].u_anchor = (MyFloat)unew;
 #endif
@@ -958,14 +960,16 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         }
         CellP[i].InternalEnergy     = (MyFloat)unew;
         CellP[i].InternalEnergyPred = (MyFloat)unew;
-        double mu_n = (double)CellP[i].MeanMolecularWeight;
-        double ne_n = ne1;
-        double nH0_n = (double)CellP[i].HI, nHp_n = 0.0;
-        const double T_n = ThermalProperties(unew, rho_p, i, &mu_n, &ne_n, &nH0_n, &nHp_n, P, CellP);
-        CellP[i].Ne                  = (MyFloat)ne_n;
+        const double yh_n  = yhelium(i, P);
+        const double mu_n  = (1.0 + 4.0 * yh_n) / (1.0 + yh_n + ne1);
+        const double nH0_n = DMAX(0.0, DMIN(1.0, 1.0 - ne1));
+        CellP[i].Ne                  = (MyFloat)ne1;
         CellP[i].MeanMolecularWeight = (MyFloat)mu_n;
         CellP[i].HI                  = (MyFloat)nH0_n;
-        CellP[i].Temperature         = (MyFloat)T_n;
+#ifdef RT_CHEM_PHOTOION
+        CellP[i].HII                 = (MyFloat)(1.0 - nH0_n);
+#endif
+        CellP[i].Temperature         = (MyFloat)CellP[i].gas_temperature_from_u(unew);
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
         CellP[i].u_anchor = (MyFloat)unew;
 #endif
