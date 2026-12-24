@@ -26,6 +26,7 @@
 #endif
 #include "hydro_pair_types.h"
 #include "compute_finitevol_faces_functions.h"
+#include "../gravity/pm_highres_region.h"   /* gas_adaptive_softening_upper_limit: the zeta gate uses the softening's own limits */
 
 #ifndef MINMAX_CHECK
 #define MINMAX_CHECK(x,xmin,xmax) ((x<xmin)?(xmin=x):((x>xmax)?(xmax=x):(1)))
@@ -1223,13 +1224,12 @@ gradient_construct_core_grads_impl(GradStruct& G, double cnum_i, double rho_i,
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
 static KOKKOS_INLINE_FUNCTION void
-gradient_finalize_ags_zeta_impl(MyFloat& ags_z, double numngb_i, double h_i, double mass_i, double drk_i)
+gradient_finalize_ags_zeta_impl(MyFloat& ags_z, double numngb_i, double h_i, double mass_i, double drk_i, const Vec3<double>& pos_i)
 {
     const double ngb_eff = pow(numngb_i, NUMDIMS);
-    int softening_is_free = (h_i > All.ForceSoftening[0]);
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && defined(ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT)
-    if(h_i >= ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT / All.cf_atime) { softening_is_free = 0; }
-#endif
+    /* zeta carries dh/dn: it vanishes where the softening is held at the floor or at an upper limit (the hard limit or the
+       PM split scale, gas_adaptive_softening_upper_limit) instead of following the kernel radius */
+    volatile int softening_is_free = (h_i > All.ForceSoftening[0]) && (h_i < gas_adaptive_softening_upper_limit(pos_i));   /* volatile: a runtime gate in device code */
     if((fabs(ngb_eff - All.DesNumNgb) / All.DesNumNgb < 0.05)
        && (h_i > 1.001 * All.MinKernelRadius)
        && (h_i < 0.999 * All.MaxKernelRadius) && softening_is_free) {
