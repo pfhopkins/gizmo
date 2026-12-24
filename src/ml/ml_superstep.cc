@@ -10028,15 +10028,13 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
     g_ss_ctx.cool_ref_u   = std::max((double)All.MinEgySpec, glob_ref[1] / glob_ref[2]);
     g_ss_ctx.cool_ref_dt  = dt_ref;
 
-    const int max_loc = 384;
+    const int max_loc = 192;
     const int n_cg = (int)core_gas.size();
     const int stride = (n_cg > max_loc) ? (n_cg / max_loc) : 1;
     std::vector<int> base_idx;
-    std::vector<double> base_u0, base_rho, base_ne0, base_r, base_z, base_dt_mid;
+    std::vector<double> base_u0, base_rho, base_ne0, base_z, base_dt_mid;
     for(int k = 0; k < n_cg; k += stride) {
         const int i = core_gas[(size_t)k];
-        const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
-        const double r = std::max(1.0e-8, sqrt(dx*dx + dy*dy + dz*dz));
         const double u0 = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
         const double rho0 = std::max(1.0e-30, (double)CellP[i].Density);
         const double ne0 = std::max(0.0, std::min(2.0, (double)CellP[i].Ne));
@@ -10046,7 +10044,7 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
         const double z0 = 0.02;
 #endif
         base_idx.push_back(i); base_u0.push_back(u0); base_rho.push_back(rho0);
-        base_ne0.push_back(ne0); base_r.push_back(r); base_z.push_back(z0);
+        base_ne0.push_back(ne0); base_z.push_back(z0);
         base_dt_mid.push_back(0.5 * dt_ref);
     }
     /* Advance base cells to 0.5*dt_ref AND 2.0*dt_ref so training spans hot, intermediate, AND equilibrium plateau! */
@@ -10069,21 +10067,25 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
     MPI_Allreduce(&pre_ok, &pre_all, 1, MPI_INT, MPI_LAND, comm);
     if(!pre_all) {return false;}
 
+    /* Purely local thermochemistry sampling (ZERO spatial coordinates / ZERO disk assumptions):
+     * perturb local density across {0.5x, 1x, 6x} to cover adiabatic compression & rarefaction! */
     std::vector<int> s_idx;
-    std::vector<double> s_u0, s_rho, s_dt, s_ne0, s_r, s_z;
-    const double h_mult[3] = {0.125, 0.25, 0.5};
+    std::vector<double> s_u0, s_rho, s_dt, s_ne0, s_z;
+    const double h_mult[2]   = {0.25, 0.5};
+    const double rho_mult[3] = {0.5, 1.0, 6.0};
     for(int q = 0; q < nb_loc; q++) {
         for(int stage = 0; stage < 3; stage++) {
             const double u_st  = (stage == 0) ? base_u0[(size_t)q] : ((stage == 1) ? mid_u[(size_t)q] : eq_u[(size_t)q]);
             const double ne_st = (stage == 0) ? base_ne0[(size_t)q] : ((stage == 1) ? mid_ne[(size_t)q] : eq_ne[(size_t)q]);
-            for(int h = 0; h < 3; h++) {
-                s_idx.push_back(base_idx[(size_t)q]);
-                s_u0.push_back(u_st);
-                s_rho.push_back(base_rho[(size_t)q]);
-                s_dt.push_back(h_mult[h] * dt_ref);
-                s_ne0.push_back(ne_st);
-                s_r.push_back(base_r[(size_t)q]);
-                s_z.push_back(base_z[(size_t)q]);
+            for(int rm = 0; rm < 3; rm++) {
+                for(int h = 0; h < 2; h++) {
+                    s_idx.push_back(base_idx[(size_t)q]);
+                    s_u0.push_back(u_st);
+                    s_rho.push_back(base_rho[(size_t)q] * rho_mult[rm]);
+                    s_dt.push_back(h_mult[h] * dt_ref);
+                    s_ne0.push_back(ne_st);
+                    s_z.push_back(base_z[(size_t)q]);
+                }
             }
         }
     }
@@ -10101,8 +10103,8 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
     MPI_Allreduce(&eval_ok, &eval_all, 1, MPI_INT, MPI_LAND, comm);
     if(!eval_all) {return false;}
 
-    /* Pass 1: gather raw 6D inputs across all ranks to compute exact [-1, +1] normalization!
-     * Target is directly xi1 (equilibrium-preserving: repeated substeps contract onto xi_eq without cumulative drift). */
+    /* Pass 1: gather purely local thermodynamic inputs across all ranks to compute [-1, +1] normalization.
+     * Target is directly xi1 (equilibrium-preserving: repeated substeps contract onto xi_eq without drift). */
     const double u_min = std::max(1.0e-30, (double)All.MinEgySpec);
     struct CoolRawRec { double x[6]; double xi1; double ne1; };
     std::vector<CoolRawRec> raw_s;
@@ -10117,8 +10119,8 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
         r.x[1] = xi0;
         r.x[2] = log((s_z[(size_t)k] + 1.0e-4) / 0.02);
         r.x[3] = log((s_dt[(size_t)k] + 1.0e-12) / dt_ref);
-        r.x[4] = 0.0;
-        r.x[5] = log(s_r[(size_t)k] / std::max(r_cut, 1.0e-6));
+        r.x[4] = s_ne0[(size_t)k];
+        r.x[5] = 0.0; /* Reserved for local radiation/heating field in Phase 4.2C (no spatial coordinates!) */
         r.xi1  = xi1;
         r.ne1  = std::max(0.0, std::min(1.5, s_ne1[(size_t)k]));
         bool fin = std::isfinite(r.xi1) && std::isfinite(r.ne1);
@@ -10182,9 +10184,9 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
             }
             if(!ml_engine_stage_samples_host(g_ss_op_cool, 0, recs.data(), keys.data(), nullptr, (int)keys.size(), false) ||
                !ml_engine_freeze_samples_raw(g_ss_op_cool, 0, fg_exec, topo_epoch, tok) ||
-               !ml_engine_train_generic_quantum_device(g_ss_op_cool, 0, 1500, true, false, nullptr, true) ||
+               !ml_engine_train_generic_quantum_device(g_ss_op_cool, 0, 2000, true, false, nullptr, true) ||
                !ml_engine_release_frozen_samples_raw(g_ss_op_cool, 0, nullptr) ||
-               !ml_engine_stage_trained_candidate(g_ss_op_cool, 0, tok, pgen, topo_epoch, mm, nullptr, 1500u)) {
+               !ml_engine_stage_trained_candidate(g_ss_op_cool, 0, tok, pgen, topo_epoch, mm, nullptr, 2000u)) {
                 st_ok = 0;
             }
         }
@@ -10310,7 +10312,7 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
     const int n_nsub = 4;
     const double dt_sub = dt_w / (double)n_nsub;
     const double l_dt = log((dt_sub + 1.0e-12) / std::max(1.0e-12, c->cool_ref_dt));
-    const double r_cut_s = std::max(1.0e-6, c->open_r_cut);
+    (void)r0_g;
     std::vector<double> u_cur((size_t)ng), ne_cur((size_t)ng), f_pdv_half((size_t)ng), ratio_v((size_t)ng);
     for(int g = 0; g < ng; g++) {
         const double u0s = std::max(u_min, u0_g[g]);
@@ -10347,8 +10349,8 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
                     xi_in,
                     log((z0 + 1.0e-4) / 0.02),
                     l_dt,
-                    0.0,
-                    log(std::max(1.0e-8, r0_g[g]) / r_cut_s)
+                    ne_cur[(size_t)g],
+                    0.0
                 };
                 double xin[6];
                 bool in_box = true;
