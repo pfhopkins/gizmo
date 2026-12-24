@@ -1,0 +1,50 @@
+InitCondFile                       ketju_tide_ics
+OutputDir                          output
+
+% the pair's period is 2.045e-6 (2000 yr); the run covers 10 of them. The test sets MaxSizeTimestep.
+TimeBegin                          0
+TimeMax                            2.045e-5
+TimeBetSnapshot                    2.045e-6
+TimeOfFirstSnapshot                0
+TimeBetStatistics                  2.045e-5
+MaxSizeTimestep                    6.4e-8
+MinSizeTimestep                    1e-14
+BoxSize                            1
+
+UnitLength_in_cm                   3.085678e21
+UnitMass_in_g                      1.989e43
+UnitVelocity_in_cm_per_s           1e5
+HubbleParam                        1
+
+% stars: 206 AU, of the size of the pair's orbit (100 to 300 AU), and far below the 5000 AU to the third star, whose force is not softened
+Softening_Type0                    1e-3
+Softening_Type1                    1e-3
+Softening_Type2                    1e-3
+Softening_Type3                    1e-3
+Softening_Type4                    1e-6
+Softening_Type5                    1e-3
+Softening_Type0_MaxPhysLimit       1e-3
+Softening_Type1_MaxPhysLimit       1e-3
+Softening_Type2_MaxPhysLimit       1e-3
+Softening_Type3_MaxPhysLimit       1e-3
+Softening_Type4_MaxPhysLimit       1e-6
+Softening_Type5_MaxPhysLimit       1e-3
+
+% 1000 AU: the pair is a region, the third star is not in it
+KetjuRegionRadius                  4.85e-6
+KetjuMinStarMass                   1e-11
+KetjuIntegrationTolerance          1e-12
+
+% the steps are those of MaxSizeTimestep: the criterion of the acceleration would give the pair steps of a thousandth of its period
+ErrTolIntAccuracy                  1000
+ErrTolTheta                        0.5
+ErrTolForceAcc                     0.0025
+CourantFac                         0.4
+MaxRMSDisplacementFac              0.125
+TreeDomainUpdateFrequency          0.1
+DesNumNgb                          32
+MaxNumNgbDeviation                 1
+PartAllocFactor                    2.5
+CpuTimeBetRestartFile              1e6
+ResubmitOn                         0
+ResubmitCommand                    none

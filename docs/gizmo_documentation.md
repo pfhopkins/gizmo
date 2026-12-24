@@ -5838,6 +5838,8 @@ Pure-gravity collisionless and few-body problems, complementing the hydro-plus-g
 
 **KETJU Star Collision** (`test/ketju_star_collision`): Two stars (1.0 and 0.5 Msun) approach on a hyperbolic orbit with `KETJU_MERGE_STARS` and `KETJU_MERGER_FILE`. Aimed at a pericentre of 0 or 0.99 contact distances (the sum of the two radii) they must merge, once, into the heavier star, with the sum of the masses exact to round-off, the total momentum and the centre of mass of all stars conserved to $10^{-11}$, and one row in the merger file; aimed at 1.01 contact distances they must not merge, and must keep their hyperbolic orbit to $10^{-10}$ in energy and angular momentum. With a third star 600 AU away, on 2 tasks, the merger must come at the time at which the two-body orbit reaches contact, to $10^{-4}$ of the time of approach. For the two stars alone the same requirement, to $10^{-6}$, is an expected failure: MSTAR books the collision at the end of its own step that contains the contact, up to 0.8 per cent of the time of approach late. The tests are skipped where MSTAR is not installed.
 
+**KETJU Tide** (`test/ketju_tide`): A 1 + 1 Msun binary (a = 200 AU, e = 0.5) that is a region, and a 20 Msun star 5000 AU away that is not, over ten periods of the binary, in which the tide of the third star turns the binary's eccentricity vector and angular momentum by 4 per cent. The reference is a direct integration of the three bodies. The elements of the binary in snapshots inside the steps must agree with it to a few times the tide over half a step, $(m_3/M)(a/d)^3\,\pi h/P$ ($4\times10^{-5}$ with 51 steps per period), and the error must halve with the step. The tests are skipped where MSTAR is not installed.
+
 
 
 
