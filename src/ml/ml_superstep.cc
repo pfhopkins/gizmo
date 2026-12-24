@@ -7134,7 +7134,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     cand_keys.reserve((size_t)n_act);
     for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
         const int i = ActiveParticleList[(size_t)k];
-        if(native_bins[k] >= b_cut && !want_modeb) {continue;}
+        if(native_bins[k] >= b_cut && !want_modeb && !allow_sync_modea_gas) {continue;}
         double pi_pos[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
         if(P[i].Ti_current != All.Ti_Current) {
             const double df_l = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
