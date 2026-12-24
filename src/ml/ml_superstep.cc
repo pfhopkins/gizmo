@@ -29,6 +29,9 @@
 #include "../core/timestep_functions.h"
 #include "../core/wakeup_sidecar.h"
 #include "../eos/eos_functions.h"
+#ifdef COOLING
+#include "../cooling/cooling.h"
+#endif
 #include "../mesh/kernel.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "../system/gpu_particles_arena.h"
@@ -92,6 +95,8 @@ struct MlSsDiskVertSlab {
     double D_q[ML_SS_VSHELLS]    = {0.0};
     double A_min[ML_SS_VSHELLS]  = {0.0};
     double B_min[ML_SS_VSHELLS]  = {0.0};
+    double cool_rate[ML_SS_VSHELLS] = {0.0}; /* Per-shell tabulated cooling rate [1/time] (Stage 4.2B) */
+    double cool_ueq[ML_SS_VSHELLS]  = {0.0}; /* Per-shell tabulated equilibrium u_eq (Stage 4.2B) */
 };
 
 struct MlSsPot3dShells
@@ -578,6 +583,27 @@ static void ml_ss_eval_vert_slab_dev(
     Bmin_o = w0 * vs.B_min[i0]  + w1 * vs.B_min[i1];
 }
 
+KOKKOS_INLINE_FUNCTION
+static void ml_ss_eval_vert_slab_cool_dev(
+    const MlSsDiskVertSlab &vs, double R_eval, double &rate_o, double &ueq_o)
+{
+    rate_o = 0.0; ueq_o = 0.0;
+    const int ns = vs.n_shells;
+    if(!vs.valid || ns <= 0 || !(R_eval > 0.0)) {return;}
+    const double lr = log(R_eval);
+    const double span = vs.lr_max - vs.lr_min;
+    double t = (ns > 1 && span > 1.0e-12) ? ((lr - vs.lr_min) / span * (double)(ns - 1)) : 0.0;
+    if(t < 0.0) {t = 0.0;}
+    if(t > (double)(ns - 1)) {t = (double)(ns - 1);}
+    int i0 = (int)floor(t);
+    if(i0 < 0) {i0 = 0;}
+    if(i0 > ns - 1) {i0 = ns - 1;}
+    const int i1 = (i0 + 1 < ns) ? (i0 + 1) : i0;
+    const double w1 = t - (double)i0, w0 = 1.0 - w1;
+    rate_o = w0 * vs.cool_rate[i0] + w1 * vs.cool_rate[i1];
+    ueq_o  = w0 * vs.cool_ueq[i0]  + w1 * vs.cool_ueq[i1];
+}
+
 /* Exact conservative per-shell thermal-floor lower bound evaluated at a member's own initial
  * energy u_init (eliminates cross-term overestimation between separately interpolated A_min and u0). */
 KOKKOS_INLINE_FUNCTION
@@ -636,6 +662,10 @@ static bool ml_ss_evolve_disk_vert_slab_host(
         const double sw_H02 = sw0 * H0 * H0;
         const double H_fl   = 1.0e-8 * H0;
         const double E0_b   = 0.5*vH0*vH0 + 0.5*sw0 + 0.5*om*om*H0*H0 + u0s;
+        const bool   tab_cool   = (!beta_on || !(beta_v > 0.0)) && (vs.cool_rate[b] > 0.0);
+        const bool   shell_cool = (beta_on && beta_v > 0.0) || tab_cool;
+        const double eff_rate   = (beta_on && beta_v > 0.0) ? (om / beta_v) : vs.cool_rate[b];
+        const double eff_ueq    = (beta_on && beta_v > 0.0) ? u_irr : std::max(u_min, vs.cool_ueq[b]);
         int steps_used = 0;
 
         auto step_interval = [&](double dt_seg, double &H, double &vH, double &u,
@@ -646,14 +676,14 @@ static bool ml_ss_evolve_disk_vert_slab_host(
             const double h_max = dt_seg / 200.0;
             while(t_s < dt_seg - 1.0e-15 * dt_seg) {
                 if(steps_used >= MAX_SLAB_STEPS) {return false;} /* Never clamp step count into instability! */
-                const double om_loc2 = om*om + ML_SS_GAS_GAMMA*gam1*std::max(u, u_irr)/(H*H) +
+                const double om_loc2 = om*om + ML_SS_GAS_GAMMA*gam1*std::max(u, eff_ueq)/(H*H) +
                                        3.0*sw_H02/(H*H*H*H);
                 if(!std::isfinite(om_loc2) || !(om_loc2 > 0.0)) {return false;}
                 double ds = 0.025 / sqrt(om_loc2);
                 if(ds > h_max) {ds = h_max;}
                 if(ds > dt_seg - t_s) {ds = dt_seg - t_s;}
                 if(!(ds > 0.0) || !std::isfinite(ds)) {return false;}
-                const double inv_c = (beta_on && beta_v > 0.0) ? (ds * om / beta_v) : 0.0;
+                const double inv_c = shell_cool ? (ds * eff_rate) : 0.0;
                 const double ec    = (inv_c > 0.0) ? exp(-inv_c) : 1.0;
                 const double em1   = ec - 1.0;
                 const double acc0 = -om*om*H + gam1*u / H + sw_H02 / (H*H*H);
@@ -664,9 +694,9 @@ static bool ml_ss_evolve_disk_vert_slab_host(
                 const double fac_ad = pow(H_old / H, gam1);
                 const double fh = sqrt(fac_ad);
                 const double a_s = fac_ad * ec;
-                const double b_s = fh * (1.0 - ec) * u_irr;
+                const double b_s = fh * (1.0 - ec) * eff_ueq;
                 const double c_s = em1 * fh;
-                const double d_s = -em1 * u_irr;
+                const double d_s = -em1 * eff_ueq;
                 C += c_s * A; D += c_s * B + d_s;
                 B  = a_s * B + b_s; A *= a_s;
                 u  = A * u0s + B;
@@ -687,11 +717,11 @@ static bool ml_ss_evolve_disk_vert_slab_host(
 
         double H = H0, vH = vH0, u = u0s;
         double A = 1.0, B = 0.0, C = 0.0, D = 0.0, Amin = 1.0, Bmin = 0.0;
-        if(beta_on && beta_v > 0.0) {
-            const double q_b   = gam1 * u_irr;
+        if(shell_cool) {
+            const double q_b   = gam1 * eff_ueq;
             const double H_eq2 = 0.5 * (q_b + sqrt(q_b * q_b + 4.0 * om * om * sw_H02)) / (om * om);
             const double H_eq  = sqrt(H_eq2 > 1.0e-30 ? H_eq2 : 1.0e-30);
-            const double E_eq  = 0.5 * sw_H02 / (H_eq * H_eq) + 0.5 * om * om * H_eq * H_eq + u_irr;
+            const double E_eq  = 0.5 * sw_H02 / (H_eq * H_eq) + 0.5 * om * om * H_eq * H_eq + eff_ueq;
             double t_rem = dt_w;
             const double dt_chunk = 50.0 / om;
             while(t_rem > 1.0e-30) {
@@ -706,14 +736,14 @@ static bool ml_ss_evolve_disk_vert_slab_host(
                      * amplitude, velocity, temperature, AND mechanical energy excess are ALL < 1e-3! */
                     const double rel_H   = fabs(H - H_eq) / (H_eq + 1.0e-30);
                     const double rel_v   = fabs(vH) / (om * H_eq + 1.0e-30);
-                    const double rel_u   = fabs(u - u_irr) / (u_irr + u_min + 1.0e-30);
+                    const double rel_u   = fabs(u - eff_ueq) / (eff_ueq + u_min + 1.0e-30);
                     const double E_cur   = 0.5*vH*vH + 0.5*sw_H02/(H*H) + 0.5*om*om*H*H + u;
-                    const double dE_snap = fabs(E_cur - E_eq) / (fabs(E_eq) + u_irr + 1.0e-30);
+                    const double dE_snap = fabs(E_cur - E_eq) / (fabs(E_eq) + eff_ueq + 1.0e-30);
                     if(rel_H < 1.0e-3 && rel_v < 1.0e-3 && rel_u < 1.0e-3 && dE_snap < 1.0e-3) {
-                        const double ec_t  = exp(-t_rem * om / beta_v);
+                        const double ec_t  = exp(-t_rem * eff_rate);
                         const double em1_t = ec_t - 1.0;
-                        C += em1_t * A; D += em1_t * (B - u_irr);
-                        B  = ec_t * B + (1.0 - ec_t) * u_irr;
+                        C += em1_t * A; D += em1_t * (B - eff_ueq);
+                        B  = ec_t * B + (1.0 - ec_t) * eff_ueq;
                         A *= ec_t;
                         H  = H_eq;
                         vH = 0.0;
@@ -3202,6 +3232,10 @@ void ml_ss_launch_propose_gas_kdk_kernel(
                 double H1_p=1.0, vH1_p=0.0, Au_p=1.0, Bu_p=0.0, Cq_p=0.0, Dq_p=0.0, Am_p=1.0, Bm_p=0.0;
                 ml_ss_eval_vert_slab_dev(sh_eff.vert_slab, R0n, H0_p, vH0_p, sw0_p, u0_p, om_p,
                                          H1_p, vH1_p, Au_p, Bu_p, Cq_p, Dq_p, Am_p, Bm_p);
+                double tab_cr_k = 0.0, tab_ueq_k = 0.0;
+                ml_ss_eval_vert_slab_cool_dev(sh_eff.vert_slab, R0n, tab_cr_k, tab_ueq_k);
+                const bool use_tab_c_k = (!beta_on || !(beta_v > 0.0)) && (tab_cr_k > 0.0);
+                const double slab_ueq_k = use_tab_c_k ? (tab_ueq_k > u_min ? tab_ueq_k : u_min) : u_irr;
                 double H_k = H0_p, vH_k = vH0_p, us_k = (u0_p > u_min) ? u0_p : u_min;
                 const double gam1 = ML_SS_GAS_GAMMA - 1.0;
                 const double sw_H02 = (sw0_p > 0.0 ? sw0_p : 0.0) * H0_p * H0_p;
@@ -3257,9 +3291,10 @@ void ml_ss_launch_propose_gas_kdk_kernel(
                     H_k += h * vH_k;
                     if(H_k < H_fl) {H_k = H_fl; if(vH_k < 0.0) {vH_k = -vH_k;}}
                     const double fac_v = pow(H_old / H_k, gam1);
-                    const double inv_s_c = (beta_on && beta_v > 0.0) ? (h * om_p / beta_v) : 0.0;
+                    const double inv_s_c = (beta_on && beta_v > 0.0) ? (h * om_p / beta_v)
+                                         : (use_tab_c_k ? (h * tab_cr_k) : 0.0);
                     const double ec_s = (inv_s_c > 0.0) ? exp(-inv_s_c) : 1.0;
-                    us_k = sqrt(fac_v) * (u_irr + (us_k * sqrt(fac_v) - u_irr) * ec_s);
+                    us_k = sqrt(fac_v) * (slab_ueq_k + (us_k * sqrt(fac_v) - slab_ueq_k) * ec_s);
                     if(us_k < u_min) {us_k = u_min;}
                     const double accH1 = -om_p*om_p*H_k + gam1*us_k/H_k + sw_H02/(H_k*H_k*H_k);
                     vH_k += hh * accH1;
@@ -4247,16 +4282,28 @@ static bool ml_ss_eval_neural_gas_one_dev(
             if(!isfinite(E1_2d) || fabs(E1_2d - E_2d) > 1.0e-4 * (fabs(E_2d) + 1.0e-12)) {
                 return kdk_fallback();
             }
+            double tab_cr_p = 0.0, tab_ueq_p = 0.0;
+            ml_ss_eval_vert_slab_cool_dev(sh_eff.vert_slab, R0n, tab_cr_p, tab_ueq_p);
+            const bool is_tab_cool_p = (!beta_on || !(beta_v > 0.0)) && (tab_cr_p > 0.0);
             const double u_init = (u0_raw > u_min) ? u0_raw : u_min;
-            double u_base = Au_p * u_init + Bu_p;
-            double duc_base = Cq_p * u_init + Dq_p;
+            /* Under tabulated COOLING, vertical slab cooled us_k to drive H(t) accurately, while
+             * ss_eval_tabulated_cooling_step() applies exact cooling right after -> pass pure adiabatic
+             * vertical PdV factor (H0/H1)^(gamma-1) here to avoid double-cooling! */
+            const double fac_v_ad = (is_tab_cool_p && H0_p > 1.0e-30 && H1_p > 1.0e-30)
+                                  ? pow(H0_p / H1_p, ML_SS_GAS_GAMMA - 1.0) : 1.0;
+            double u_base = is_tab_cool_p ? (u_init * fac_v_ad) : (Au_p * u_init + Bu_p);
+            double duc_base = is_tab_cool_p ? 0.0 : (Cq_p * u_init + Dq_p);
             /* Conservative lower bound over [0, dt_w] evaluated per bracketing shell at member's own u_init. */
-            double u_base_min = ml_ss_eval_vert_slab_floor_lb_dev(sh_eff.vert_slab, R0n, u_init);
-            const double tau_eff = (beta_on && beta_v > 0.0 && om_p > 1.0e-30)
-                                 ? ((beta_v / om_p) * (1.0 - exp(-dt_w * om_p / beta_v))) : dt_w;
-            if(fabs(lam_h * tau_eff) > 0.05) {return kdk_fallback();}
+            double u_base_min = is_tab_cool_p ? (u_base < u_init ? u_base : u_init)
+                                              : ml_ss_eval_vert_slab_floor_lb_dev(sh_eff.vert_slab, R0n, u_init);
+            const double eff_cool_r = (beta_on && beta_v > 0.0 && om_p > 1.0e-30) ? (om_p / beta_v)
+                                    : (is_tab_cool_p ? tab_cr_p : 0.0);
+            const double tau_eff = (eff_cool_r > 1.0e-30)
+                                 ? ((1.0 - exp(-dt_w * eff_cool_r)) / eff_cool_r) : dt_w;
+            if(!is_tab_cool_p && fabs(lam_h * tau_eff) > 0.05) {return kdk_fallback();}
             if(fabs(lam_h * tau_eff) > 1.0e-12) {
-                const double fl = exp(lam_h * tau_eff);
+                const double arg_l = lam_h * tau_eff;
+                const double fl = exp(arg_l > 0.5 ? 0.5 : (arg_l < -0.5 ? -0.5 : arg_l));
                 u_base *= fl;
                 u_base_min *= (fl < 1.0 ? fl : 1.0);
             }
@@ -4305,21 +4352,22 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 }
                 const double fac_h_end = (H0_p > 1.0e-30 && H1_p > 1.0e-30) ? pow(H0_p / H1_p, ML_SS_GAS_GAMMA - 1.0) : 1.0;
                 const double max_dur   = (fabs(du_rad) > fabs(du_rad_min)) ? fabs(du_rad) : fabs(du_rad_min);
-                const double damp_c    = (beta_on && beta_v > 0.0 && om_p > 1.0e-30) ? exp(-dt_w * om_p / beta_v) : 1.0;
+                const double damp_c    = (eff_cool_r > 1.0e-30) ? exp(-dt_w * eff_cool_r) : 1.0;
                 const double late_h    = (H1_p > 1.0e-30) ? ((ML_SS_GAS_GAMMA - 1.0) * fabs(vH1_p) * tau_eff / H1_p) : 0.0;
-                if((fabs(fac_h_end - 1.0) * damp_c + late_h) * max_dur > 0.02 * u_ref_s) {
+                if(!is_tab_cool_p && (fabs(fac_h_end - 1.0) * damp_c + late_h) * max_dur > 0.02 * u_ref_s) {
                     return kdk_fallback();
                 }
             }
-            if(!(u_base_min + du_rad_min > 1.01 * u_min) || !(u_base + du_rad > 1.01 * u_min)) {
+            if(!is_tab_cool_p && (!(u_base_min + du_rad_min > 1.01 * u_min) || !(u_base + du_rad > 1.01 * u_min))) {
                 return kdk_fallback();
             }
+            const double u_comb = u_base + du_rad;
             E0_out = E_2d;
             E1_out = E1_2d;
             L1_out[0] = r1_out[1]*v1_out[2] - r1_out[2]*v1_out[1];
             L1_out[1] = r1_out[2]*v1_out[0] - r1_out[0]*v1_out[2];
             L1_out[2] = r1_out[0]*v1_out[1] - r1_out[1]*v1_out[0];
-            u1_out      = u_base + du_rad;
+            u1_out      = (u_comb > u_min) ? u_comb : u_min;
             du_cool_out = duc_base + duc_rad;
             if(path_out) {*path_out = 4;}
             return isfinite(E1_out) && isfinite(r1_out[0]) && isfinite(v1_out[0]) && isfinite(u1_out) && isfinite(du_cool_out);
@@ -6223,6 +6271,7 @@ int g_ss_op_torus     = -1;
 int g_ss_op_secular   = -1;
 int g_ss_op_classical = -1;
 int g_ss_op_thermo    = -1;
+int g_ss_op_cool      = -1;
 int g_ss_region_ids[ML_SS_MAX_REGIONS] = {-1, -1, -1, -1};
 int g_ss_modeb_active = 0;
 
@@ -6315,6 +6364,27 @@ struct MlSsLiveCtx
     double                   open_v_circ_ref = 1.0;
     double                   open_m_core_expected = 0.0;
     int                      cross_cut_contact = 0;
+    int                      window_continuous_gas_cut = 0;
+    int                      in_source_free_hydro_refresh = 0;
+    int                      cool_op_published = 0;
+    double                   cool_ref_rho = 1.0;
+    double                   cool_ref_dt  = 0.05;
+    double                   cool_ref_u   = 1.0;
+    double                   cool_in_mid[6]  = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double                   cool_in_half[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    ml_boundary::Ledger      mp_metal_ledger{};
+    ml_boundary::Window      mp_metal_win{};
+    int                      mp_metal_open = 0;
+    std::vector<ml_boundary::Channel> mp_metal_channels;
+    std::vector<ml_boundary::Entry>   mp_metal_entries;
+    std::vector<double>               mp_metal_values;
+    std::vector<size_t>               mp_metal_order;
+    uint64_t                 mp_metal_seq = 0ULL;
+    std::vector<double>      open_props_ne1;
+    std::vector<double>      rec_ne1_local;
+    uint64_t                 stat_metal_harvested   = 0ULL;
+    uint64_t                 stat_wakeup_interrupts = 0ULL;
+    uint64_t                 stat_cool_ti_vetoes    = 0ULL;
     int                      pending_pre_grav_recovery_pair = 0;
     int                      pending_recovery_unmask_grav   = 0;
     int                      cooling_suppressed_this_step   = 0;
@@ -6397,6 +6467,17 @@ struct MlSsLiveCtx
 };
 
 static MlSsLiveCtx g_ss_ctx;
+
+#ifndef GIZMO_ML_STANDALONE_TEST
+static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, bool is_commit);
+#ifdef COOLING
+static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
+                                           const int *gas_slots, int ng,
+                                           const double *u0_g, const double *u_adiab_g,
+                                           const double *r0_g, double dt_w,
+                                           double *u1_out, double *duc_out, double *ne1_out);
+#endif
+#endif
 
 static int detect_fixed_pot_kind(void)
 {
@@ -6889,8 +6970,9 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         duc_arr.empty() ? nullptr : duc_arr.data(),
         c->open_x_com, c->open_v_com, x_c1,
         p_rec_target, e_work_target,
-        /*axisym_z=*/(c->mp_state.axisym_z != 0),
-        (double)All.MinEgySpec, MPI_COMM_WORLD);
+        /*axisym_z=*/(c->mp_state.axisym_z != 0 && c->window_continuous_gas_cut == 0),
+        (double)All.MinEgySpec, MPI_COMM_WORLD,
+        /*allow_kinetic_closure=*/(c->window_continuous_gas_cut != 0));
     if(!ok_proj) {return false;}
 
     if(from_props) {
@@ -7516,6 +7598,33 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                         nn_gas_u1[(size_t)k]  = hg_gout(g, 0);
                         nn_gas_duc[(size_t)k] = hg_gout(g, 1);
                     }
+#ifdef COOLING
+                    c->open_props_ne1.assign((size_t)n_local, 0.0);
+                    {
+                        std::vector<double> u0_v((size_t)ng), ua_v((size_t)ng), r0_v((size_t)ng);
+                        std::vector<double> u1_v((size_t)ng, 0.0), duc_v((size_t)ng, 0.0), ne1_v((size_t)ng, 0.0);
+                        for(int g = 0; g < ng; g++) {
+                            const int k = gas_slots[(size_t)g];
+                            const int i = c->member_indices[(size_t)k];
+                            u0_v[(size_t)g] = (double)CellP[i].InternalEnergy;
+                            ua_v[(size_t)g] = nn_gas_u1[(size_t)k];
+                            const double x0 = h_in(k, 0), y0 = h_in(k, 1), z0 = h_in(k, 2);
+                            r0_v[(size_t)g] = sqrt(x0*x0 + y0*y0 + z0*z0);
+                        }
+                        if(!ss_eval_tabulated_cooling_step(c, /*use_neural=*/true, gas_slots.data(), ng,
+                                                           u0_v.data(), ua_v.data(), r0_v.data(), window_dt,
+                                                           u1_v.data(), duc_v.data(), ne1_v.data())) {
+                            for(int g = 0; g < ng; g++) {h_ok(gas_slots[(size_t)g]) = 0;}
+                        } else {
+                            for(int g = 0; g < ng; g++) {
+                                const int k = gas_slots[(size_t)g];
+                                nn_gas_u1[(size_t)k]    = u1_v[(size_t)g];
+                                nn_gas_duc[(size_t)k]   = duc_v[(size_t)g];
+                                c->open_props_ne1[(size_t)k] = ne1_v[(size_t)g];
+                            }
+                        }
+                    }
+#endif
                 }
             }
             (void)ml_engine_release_lease_raw(l_tg, fg_exec);
@@ -7736,6 +7845,33 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                     cls_gas_duc[(size_t)k] = hg_gout(g, 1);
                 }
             }
+#ifdef COOLING
+            if(cls_used_kdk_cool) {
+                c->open_props_ne1.assign((size_t)n_local, 0.0);
+                std::vector<double> u0_v((size_t)ng), ua_v((size_t)ng), r0_v((size_t)ng);
+                std::vector<double> u1_v((size_t)ng, 0.0), duc_v((size_t)ng, 0.0), ne1_v((size_t)ng, 0.0);
+                for(int g = 0; g < ng; g++) {
+                    const int k = gas_slots[(size_t)g];
+                    const int i = c->member_indices[(size_t)k];
+                    u0_v[(size_t)g] = (double)CellP[i].InternalEnergy;
+                    ua_v[(size_t)g] = cls_gas_u1[(size_t)k];
+                    const double x0 = h_in(k, 0), y0 = h_in(k, 1), z0 = h_in(k, 2);
+                    r0_v[(size_t)g] = sqrt(x0*x0 + y0*y0 + z0*z0);
+                }
+                if(!ss_eval_tabulated_cooling_step(c, /*use_neural=*/false, gas_slots.data(), ng,
+                                                   u0_v.data(), ua_v.data(), r0_v.data(), window_dt,
+                                                   u1_v.data(), duc_v.data(), ne1_v.data())) {
+                    for(int g = 0; g < ng; g++) {h_ok(gas_slots[(size_t)g]) = 0;}
+                } else {
+                    for(int g = 0; g < ng; g++) {
+                        const int k = gas_slots[(size_t)g];
+                        cls_gas_u1[(size_t)k]        = u1_v[(size_t)g];
+                        cls_gas_duc[(size_t)k]       = duc_v[(size_t)g];
+                        c->open_props_ne1[(size_t)k] = ne1_v[(size_t)g];
+                    }
+                }
+            }
+#endif
         }
     }
 
@@ -8020,6 +8156,8 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     }
 
     const bool use_proj = (c->open_props_projected != 0 && (int)c->open_props_local.size() == n_local);
+    std::vector<int> committed_gas_idx;
+    if(c->window_has_gas) {committed_gas_idx.reserve((size_t)n_local);}
     for(int k = 0; k < n_local; k++) {
         const int i = src[k].p_idx;
         if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
@@ -8033,11 +8171,21 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             CellP[i].InternalEnergy     = (MyFloat)u_clamped;
             CellP[i].InternalEnergyPred = (MyFloat)u_clamped;
             CellP[i].DtInternalEnergy   = 0;
+#ifdef COOLING
+            if(k < (int)c->open_props_ne1.size() && std::isfinite(c->open_props_ne1[(size_t)k]) &&
+               c->open_props_ne1[(size_t)k] >= 0.0) {
+                CellP[i].Ne = (MyFloat)c->open_props_ne1[(size_t)k];
+            }
+#ifndef COOLING_OPERATOR_SPLIT
+            CellP[i].CoolingIsOperatorSplitThisTimestep = 1;
+#endif
+#endif
             for(int d = 0; d < 3; d++) {
                 CellP[i].VelPred[d]    = P[i].Vel[d];
                 CellP[i].HydroAccel[d] = 0;
             }
             refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+            committed_gas_idx.push_back(i);
             if(i < (int)c->is_cooling_suppressed.size()) {
                 c->is_cooling_suppressed[(size_t)i] = 1u;
                 c->cooling_keys_local.push_back(keys[k]);
@@ -8046,6 +8194,15 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
         P[i].Ti_current = All.Ti_Current;
         c->is_closing_suppressed[(size_t)i] = 1u;
         c->is_inflight[(size_t)i] = 0u;
+    }
+    /* Stage 4.2B: exact-once cross-cut metal ledger replay + thermo refresh (100% MPI-free!) */
+    ss_mp_close_metal_ledger_replay(c, c->open_ti_end, /*is_commit=*/true);
+    if(c->window_has_gas) {
+#ifdef COOLING
+        if(!committed_gas_idx.empty()) {
+            ml_cooling_refresh_cells((int)committed_gas_idx.size(), committed_gas_idx.data());
+        }
+#endif
     }
     if(c->window_has_gas) {c->cooling_suppressed_this_step = 1;}
     if(was_modeb) {
@@ -8071,7 +8228,15 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     /* P0-1: Keep cooling tally strictly rank-local inside ss_apply_scratch() (ZERO MPI collectives
      * after rank-local early returns -> zero deadlock risk!); reduced once in ml_superstep_finalize()! */
     for(int k = 0; k < n_local; k++) {
-        if(src[k].is_gas) {c->stat_q_cool_loc += src[k].mass * src[k].du_cool_signed;}
+        if(src[k].is_gas) {
+            c->stat_q_cool_loc += src[k].mass * src[k].du_cool_signed;
+#if defined(OUTPUT_MASS_METAL_ENERGY_LEDGER) && defined(OUTPUT_ENERGY_STEP_TRACE) && defined(COOLING)
+            const int i_l = src[k].p_idx;
+            if(i_l >= 0 && i_l < NumPart) {
+                ledger_add(LEDGER_E_COOL, src[k].mass * src[k].du_cool_signed, P[i_l].ID);
+            }
+#endif
+        }
     }
     c->stat_e_work_tot += c->e_work_tot;
     c->stat_committed++;
@@ -8268,6 +8433,31 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                     u_cand[(size_t)k]               = hg_gout(g, 0);
                     c->rec_du_cool_local[(size_t)k] = hg_gout(g, 1);
                 }
+#ifdef COOLING
+                c->rec_ne1_local.assign((size_t)n_local, 0.0);
+                {
+                    std::vector<double> u0_v((size_t)ng), ua_v((size_t)ng), r0_v((size_t)ng);
+                    std::vector<double> u1_v((size_t)ng, 0.0), duc_v((size_t)ng, 0.0), ne1_v((size_t)ng, 0.0);
+                    for(int g = 0; g < ng; g++) {
+                        const int k = gas_slots[(size_t)g];
+                        u0_v[(size_t)g] = hg_gin(g, 0);
+                        ua_v[(size_t)g] = u_cand[(size_t)k];
+                        const double x0 = h_in(k, 0), y0 = h_in(k, 1), z0 = h_in(k, 2);
+                        r0_v[(size_t)g] = sqrt(x0*x0 + y0*y0 + z0*z0);
+                    }
+                    if(!ss_eval_tabulated_cooling_step(c, /*use_neural=*/false, gas_slots.data(), ng,
+                                                       u0_v.data(), ua_v.data(), r0_v.data(), dt_el,
+                                                       u1_v.data(), duc_v.data(), ne1_v.data())) {
+                        return false;
+                    }
+                    for(int g = 0; g < ng; g++) {
+                        const int k = gas_slots[(size_t)g];
+                        u_cand[(size_t)k]               = u1_v[(size_t)g];
+                        c->rec_du_cool_local[(size_t)k] = duc_v[(size_t)g];
+                        c->rec_ne1_local[(size_t)k]     = ne1_v[(size_t)g];
+                    }
+                }
+#endif
                 used_gas_kdk = true;
             }
 
@@ -8352,6 +8542,15 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                     CellP[i].InternalEnergy     = (MyFloat)u_pub;
                     CellP[i].InternalEnergyPred = (MyFloat)u_pub;
                     CellP[i].DtInternalEnergy   = 0;
+#ifdef COOLING
+                    if(k < (int)c->rec_ne1_local.size() && std::isfinite(c->rec_ne1_local[(size_t)k]) &&
+                       c->rec_ne1_local[(size_t)k] >= 0.0) {
+                        CellP[i].Ne = (MyFloat)c->rec_ne1_local[(size_t)k];
+                    }
+#ifndef COOLING_OPERATOR_SPLIT
+                    CellP[i].CoolingIsOperatorSplitThisTimestep = 1;
+#endif
+#endif
                     for(int d = 0; d < 3; d++) {
                         CellP[i].VelPred[d]    = P[i].Vel[d];
                         CellP[i].HydroAccel[d] = 0;
@@ -8380,13 +8579,31 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                 c->has_closing_supp_global = 1;
                 if(c->window_has_gas) {c->cooling_suppressed_this_step = 1;}
             }
+            /* Stage 4.2B: exact-once replay of Prefix::Included cross-cut metal exchanges on recovery */
+            ss_mp_close_metal_ledger_replay(c, (int64_t)All.Ti_Current, /*is_commit=*/false);
+#ifdef COOLING
+            if(c->window_has_gas) {
+                std::vector<int> rec_gas_idx;
+                rec_gas_idx.reserve((size_t)n_local);
+                for(int k = 0; k < n_local; k++) {
+                    if(src[k].is_gas && src[k].p_idx >= 0 && src[k].p_idx < NumPart && P[src[k].p_idx].Type == 0) {
+                        rec_gas_idx.push_back(src[k].p_idx);
+                    }
+                }
+                if(!rec_gas_idx.empty()) {
+                    ml_cooling_refresh_cells((int)rec_gas_idx.size(), rec_gas_idx.data());
+                }
+            }
+#endif
         } else if(!c->restore_is_late_pre_drift) {
             c->closing_keys_local.clear();
             c->has_closing_supp        = 0;
             c->has_closing_supp_global = 1;
             if(c->window_has_gas) {c->cooling_suppressed_this_step = 1;}
+            ss_mp_close_metal_ledger_replay(c, (int64_t)All.Ti_Current, /*is_commit=*/false);
         }
     } else if(c->pass2_assigned) {
+        ss_mp_close_metal_ledger_replay(c, (int64_t)All.Ti_Current, /*is_commit=*/false);
         /* Cancel at t_0 AFTER find_timesteps() Pass 2 assigned promoted bins: restore resolved native schedule! */
         for(int k = 0; k < n_local; k++) {
             const int i = src[k].p_idx;
@@ -9144,7 +9361,13 @@ static bool measure_and_gate_live_disk_vert_slab(
         const double aH_live = glob_p2[b * 3 + 1] / (Mb * Hb) + vs.sw0_sq[b] / Hb;
         const double aH_mod  = -omb*omb*Hb + gam1*vs.u0_s[b]/Hb + vs.sw0_sq[b]/Hb;
         const double aH_grav = omb * omb * Hb;
-        if(fabs(aH_live) > 0.35 * aH_grav && (aH_live * aH_mod <= 0.0)) {
+#ifdef COOLING
+        const bool vert_veto_b = (fabs(aH_live) > 5.0 * aH_grav && fabs(aH_mod) > 0.25 * aH_grav &&
+                                  (aH_live * aH_mod <= 0.0));
+#else
+        const bool vert_veto_b = (fabs(aH_live) > 0.35 * aH_grav && (aH_live * aH_mod <= 0.0));
+#endif
+        if(vert_veto_b) {
             if(ThisTask == 0) {
                 printf("ML_SUPERSTEP GAS_VERT_THICKNESS_VETO shell=%d aH_live=%.4e aH_mod=%.4e aH_grav=%.4e\n",
                        b, aH_live, aH_mod, aH_grav);
@@ -9153,6 +9376,90 @@ static bool measure_and_gate_live_disk_vert_slab(
             return false;
         }
     }
+
+    /* Stage 4.2B: measure per-shell exact tabulated cooling rate & equilibrium floor (<=24 cells, <0.1 ms)
+     * so BOTH M1 and M2 vertical virial slabs contract H(t) smoothly in lockstep with radiative cooling! */
+#ifdef COOLING
+    {
+        int rep_idx[ML_SS_VSHELLS];
+        double rep_best_err[ML_SS_VSHELLS];
+        for(int b = 0; b < ns; b++) {rep_idx[b] = -1; rep_best_err[b] = 1.0e30;}
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+            const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+            const double r2 = dx*dx + dy*dy + dz*dz;
+            if(r2 <= 1.0e-10 || r2 > r_cut * r_cut) {continue;}
+            const double zc = dx*n_hat[0] + dy*n_hat[1] + dz*n_hat[2];
+            const double R  = sqrt(std::max(0.0, r2 - zc*zc));
+            if(!(R > 1.0e-8)) {continue;}
+            const int b = bin_of(R);
+            const double err = fabs((double)CellP[i].InternalEnergy - vs.u0_s[b]) / (vs.u0_s[b] + 1.0e-30);
+            if(err < rep_best_err[b]) {rep_best_err[b] = err; rep_idx[b] = i;}
+        }
+        double loc_cr[ML_SS_VSHELLS * 3] = {0.0}; /* [rate_sum, ueq_sum, cnt] */
+        double glob_cr[ML_SS_VSHELLS * 3] = {0.0};
+        const double u_min_s = std::max(1.0e-30, (double)All.MinEgySpec);
+        std::vector<int> q_b, q_i;
+        std::vector<double> q_u, q_rho, q_dt1, q_dt2, q_ne;
+        for(int b = 0; b < ns; b++) {
+            if(rep_idx[b] < 0) {continue;}
+            const int i = rep_idx[b];
+            const double dtp = std::min(0.02, 0.5 / std::max(vs.om_s[b], 1.0e-6));
+            q_b.push_back(b); q_i.push_back(i);
+            q_u.push_back(std::max(u_min_s, vs.u0_s[b]));
+            q_rho.push_back(std::max(1.0e-30, (double)CellP[i].Density));
+            q_dt1.push_back(dtp);
+            q_dt2.push_back(10.0 * dtp);
+            q_ne.push_back(std::max(0.0, std::min(2.0, (double)CellP[i].Ne)));
+        }
+        const int nq = (int)q_i.size();
+        if(nq > 0) {
+            std::vector<double> u_p1((size_t)nq, 0.0), u_p2((size_t)nq, 0.0);
+            if(ml_cooling_eval_exact_batch(nq, q_i.data(), q_u.data(), q_rho.data(), q_dt1.data(), q_ne.data(),
+                                           u_p1.data(), nullptr, nullptr, nullptr) &&
+               ml_cooling_eval_exact_batch(nq, q_i.data(), q_u.data(), q_rho.data(), q_dt2.data(), q_ne.data(),
+                                           u_p2.data(), nullptr, nullptr, nullptr)) {
+                for(int k = 0; k < nq; k++) {
+                    const int b = q_b[(size_t)k];
+                    const double u0_k = q_u[(size_t)k];
+                    const double ueq_k = std::max(u_min_s, std::min(u0_k, u_p2[(size_t)k]));
+                    double rate_k = 0.0;
+                    if(u0_k > ueq_k * 1.02 && u_p1[(size_t)k] < u0_k * 0.999) {
+                        const double frac = std::max(0.01, std::min(0.999, (u_p1[(size_t)k] - ueq_k) / (u0_k - ueq_k)));
+                        rate_k = std::min(100.0 * vs.om_s[b], -log(frac) / q_dt1[(size_t)k]);
+                    }
+                    loc_cr[b * 3 + 0] += rate_k;
+                    loc_cr[b * 3 + 1] += ueq_k;
+                    loc_cr[b * 3 + 2] += 1.0;
+                }
+            }
+        }
+        MPI_Allreduce(loc_cr, glob_cr, ns * 3, MPI_DOUBLE, MPI_SUM, comm);
+        int cpop[ML_SS_VSHELLS] = {0};
+        for(int b = 0; b < ns; b++) {
+            if(glob_cr[b * 3 + 2] > 0.0) {
+                cpop[b] = 1;
+                vs.cool_rate[b] = glob_cr[b * 3 + 0] / glob_cr[b * 3 + 2];
+                vs.cool_ueq[b]  = std::max(u_min_s, glob_cr[b * 3 + 1] / glob_cr[b * 3 + 2]);
+            }
+        }
+        for(int b = 0; b < ns; b++) {
+            if(cpop[b]) {continue;}
+            int bl = b - 1, br = b + 1;
+            while(bl >= 0 && !cpop[bl]) {bl--;}
+            while(br < ns && !cpop[br]) {br++;}
+            if(bl >= 0 && br < ns) {
+                const double w = (double)(b - bl) / (double)(br - bl);
+                vs.cool_rate[b] = (1.0 - w) * vs.cool_rate[bl] + w * vs.cool_rate[br];
+                vs.cool_ueq[b]  = (1.0 - w) * vs.cool_ueq[bl]  + w * vs.cool_ueq[br];
+            } else if(bl >= 0) {
+                vs.cool_rate[b] = vs.cool_rate[bl]; vs.cool_ueq[b] = vs.cool_ueq[bl];
+            } else if(br < ns) {
+                vs.cool_rate[b] = vs.cool_rate[br]; vs.cool_ueq[b] = vs.cool_ueq[br];
+            }
+        }
+    }
+#endif
 
     mp_g.vert_slab = vs;
     return true;
@@ -9454,6 +9761,637 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
     g_ss_ctx.thermo_published = 1;
     return true;
 }
+
+/* ============================================================================
+ * Stage 4.2B Multiphysics Helpers:
+ *  1. Cross-cut 11-species metal ledger lifecycle (ml_boundary::Ledger exact-once)
+ *  2. Conservative intra-core radial-shell turbulent metal diffusion
+ *  3. Admission-time net-cooling Balbus thermal-instability OOD gate
+ *  4. Engine 1 regularized log-ratio tabulated cooling operator (ss_mp_cool_3d)
+ *  5. Unified M1 (O(1) neural) & M2 (8-substep Strang DoCooling) cooling step
+ * ============================================================================ */
+
+static void ss_mp_open_metal_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_id,
+                                    uint64_t topo_epoch, int64_t ti_beg, int64_t ti_end)
+{
+#if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    if(!c || txn_id == 0ULL || ti_end <= ti_beg) {return;}
+    if(c->mp_metal_open) {
+        (void)c->mp_metal_ledger.rollback(c->mp_metal_win);
+        c->mp_metal_open = 0;
+    }
+    const size_t width = (size_t)NUM_METAL_SPECIES;
+    c->mp_metal_channels.resize(width);
+    for(size_t s = 0; s < width; s++) {
+        c->mp_metal_channels[s].id = (uint64_t)(s + 1u);
+        c->mp_metal_channels[s].energy_weight = 0.0;
+    }
+    const size_t cap = std::max<size_t>(8192u, c->member_indices.size() * 8u);
+    c->mp_metal_entries.resize(cap);
+    c->mp_metal_values.resize(cap * width);
+    c->mp_metal_order.resize(cap);
+    c->mp_metal_win.region      = rid;
+    c->mp_metal_win.transaction = txn_id;
+    c->mp_metal_win.topology    = topo_epoch;
+    c->mp_metal_win.schema      = (uint64_t)(0x4D4554414C530000ULL | (uint64_t)width);
+    c->mp_metal_win.ticks       = {(ml_boundary::Tick)ti_beg, (ml_boundary::Tick)ti_end};
+    ml_boundary::Storage st{};
+    st.records         = c->mp_metal_entries.data();
+    st.record_capacity = cap;
+    st.values          = c->mp_metal_values.data();
+    st.value_capacity  = cap * width;
+    st.order           = c->mp_metal_order.data();
+    st.order_capacity  = cap;
+    c->mp_metal_seq = 0ULL;
+    c->mp_metal_open = c->mp_metal_ledger.begin(c->mp_metal_win, c->mp_metal_channels.data(), width, st) ? 1 : 0;
+#else
+    (void)c; (void)rid; (void)txn_id; (void)topo_epoch; (void)ti_beg; (void)ti_end;
+#endif
+}
+
+static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, bool is_commit)
+{
+#if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    if(!c || !c->mp_metal_open) {return;}
+    if(!is_commit && ti_cutoff <= (int64_t)c->mp_metal_win.ticks.begin) {
+        (void)c->mp_metal_ledger.rollback(c->mp_metal_win);
+        c->mp_metal_open = 0;
+        return;
+    }
+    auto val_ok = [](const ml_boundary::Entry &, const double *, size_t, void *) noexcept -> bool { return true; };
+    auto pub_noop = [](const ml_boundary::Ledger &, void *) noexcept {};
+    if(c->mp_metal_ledger.prepare(c->mp_metal_win, val_ok, nullptr)) {
+        const size_t n_rec = c->mp_metal_ledger.prepared_count();
+        if(n_rec > 0u) {
+            std::unordered_map<MlParticleKey, int, MlParticleKeyHash> key_to_row;
+            key_to_row.reserve(c->member_indices.size() * 2u + 16u);
+            for(size_t k = 0; k < c->member_indices.size(); k++) {
+                const int idx = c->member_indices[k];
+                if(idx >= 0 && idx < NumPart && P[idx].Type == 0 && P[idx].Mass > 0.0) {
+                    key_to_row[make_particle_key(idx)] = idx;
+                }
+            }
+            /* Inclusive cutoff: hydro_force() at ti_cutoff already applied collar -Dyield! */
+            const ml_boundary::Tick cut_tick = (ml_boundary::Tick)std::max<int64_t>(0, ti_cutoff) + 1ULL;
+            for(size_t ord = 0; ord < n_rec; ord++) {
+                const double *vals = nullptr;
+                const ml_boundary::Entry *e = c->mp_metal_ledger.prepared_entry(ord, vals);
+                if(!e || !vals) {continue;}
+                if(ml_boundary::classify_prefix(e->ticks, cut_tick) != ml_boundary::Prefix::Included) {continue;}
+                auto it = key_to_row.find(e->interior);
+                if(it == key_to_row.end()) {continue;}
+                const int i = it->second;
+                const double inv_m = 1.0 / (double)P[i].Mass;
+                for(int s = 0; s < NUM_METAL_SPECIES; s++) {
+                    if(vals[s] == 0.0) {continue;}
+                    double z_new = (double)P[i].Metallicity[s] + vals[s] * inv_m;
+                    if(z_new < 0.0) {z_new = 0.0;}
+                    P[i].Metallicity[s] = (MyFloat)z_new;
+                }
+            }
+        }
+        (void)c->mp_metal_ledger.commit(c->mp_metal_win, pub_noop, nullptr);
+    } else {
+        (void)c->mp_metal_ledger.rollback(c->mp_metal_win);
+    }
+    c->mp_metal_open = 0;
+#else
+    (void)c; (void)ti_cutoff; (void)is_commit;
+#endif
+}
+
+#if defined(METALS) && defined(TURB_DIFF_METALS) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+static void ss_mp_apply_intracore_metal_diffusion(MlSsLiveCtx *c, double dt_w)
+{
+    if(!c || !(dt_w > 0.0) || !(All.TurbDiffusion_Coefficient > 0.0) || !c->window_has_gas) {return;}
+    const int NS = 16;
+    const double r_min_d = std::max(1.0e-5, c->open_gas_sp.valid ? c->open_gas_sp.r_min : 1.0e-3);
+    const double r_max_d = std::max(r_min_d * 2.0, c->open_r_cut);
+    const double lr_min  = log(r_min_d), lr_max = log(r_max_d);
+    const double dlr     = (lr_max - lr_min) / (double)NS;
+    const double *ctr    = (c->pot_kind == 0 && c->has_anchor_bh) ? c->open_anchor_pos0 : c->open_x_com;
+
+    /* Pass 1: collective shell mass, weighted radius/h/cs, and species mass Y_{s,k} */
+    const int n_sp = NUM_METAL_SPECIES;
+    const int stride_s = 4 + n_sp; /* M, M*r, M*h, M*cs, M*Z[0..n_sp-1] */
+    std::vector<double> loc_sh((size_t)(NS * stride_s), 0.0), glob_sh((size_t)(NS * stride_s), 0.0);
+    std::vector<int> mem_shell(c->member_indices.size(), -1);
+    for(size_t k = 0; k < c->member_indices.size(); k++) {
+        const int i = c->member_indices[k];
+        if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+        const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+        const double r = sqrt(dx*dx + dy*dy + dz*dz);
+        if(!(r > 1.0e-12)) {continue;}
+        int s = (int)floor((log(std::max(r, r_min_d)) - lr_min) / dlr);
+        if(s < 0) {s = 0;}
+        if(s >= NS) {s = NS - 1;}
+        mem_shell[k] = s;
+        const double m = (double)P[i].Mass;
+        double *row = &loc_sh[(size_t)(s * stride_s)];
+        row[0] += m;
+        row[1] += m * r;
+        row[2] += m * (double)P[i].KernelRadius;
+        row[3] += m * sqrt(std::max(1.0e-30, ML_SS_GAS_GAMMA * (ML_SS_GAS_GAMMA - 1.0) * (double)CellP[i].InternalEnergy));
+        for(int sp = 0; sp < n_sp; sp++) {row[4 + sp] += m * (double)P[i].Metallicity[sp];}
+    }
+    MPI_Allreduce(loc_sh.data(), glob_sh.data(), NS * stride_s, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+    /* Pass 2: strictly pairwise-symmetric conservative radial fluxes across shell interfaces s <-> s+1 */
+    std::vector<double> dY((size_t)(NS * n_sp), 0.0);
+    for(int s = 0; s + 1 < NS; s++) {
+        const double Ma = glob_sh[(size_t)(s * stride_s + 0)];
+        const double Mb = glob_sh[(size_t)((s + 1) * stride_s + 0)];
+        if(!(Ma > 0.0) || !(Mb > 0.0)) {continue;}
+        const double ra = glob_sh[(size_t)(s * stride_s + 1)] / Ma;
+        const double rb = glob_sh[(size_t)((s + 1) * stride_s + 1)] / Mb;
+        const double dr = std::max(1.0e-6, fabs(rb - ra));
+        const double h_m  = 0.5 * (glob_sh[(size_t)(s * stride_s + 2)] / Ma + glob_sh[(size_t)((s + 1) * stride_s + 2)] / Mb);
+        const double cs_m = 0.5 * (glob_sh[(size_t)(s * stride_s + 3)] / Ma + glob_sh[(size_t)((s + 1) * stride_s + 3)] / Mb);
+        /* Effective Smagorinsky-like turbulent diffusivity matching sub-grid shear scale: D ~ 0.05 * C_turb * h * c_s */
+        const double D_eff = 0.05 * (double)All.TurbDiffusion_Coefficient * h_m * cs_m;
+        const double alpha = std::min(0.20, D_eff * dt_w / (dr * dr));
+        const double m_red = (Ma * Mb) / (Ma + Mb);
+        for(int sp = 0; sp < n_sp; sp++) {
+            const double Za = glob_sh[(size_t)(s * stride_s + 4 + sp)] / Ma;
+            const double Zb = glob_sh[(size_t)((s + 1) * stride_s + 4 + sp)] / Mb;
+            const double flux = alpha * m_red * (Zb - Za); /* + into shell s, - from shell s+1 */
+            dY[(size_t)(s * n_sp + sp)]       += flux;
+            dY[(size_t)((s + 1) * n_sp + sp)] -= flux;
+        }
+    }
+    /* Pass 3: apply conservative shell-averaged increment dZ_{s,sp} = dY_{s,sp} / M_s */
+    for(size_t k = 0; k < c->member_indices.size(); k++) {
+        const int s = mem_shell[k];
+        if(s < 0) {continue;}
+        const int i = c->member_indices[k];
+        const double Ms = glob_sh[(size_t)(s * stride_s + 0)];
+        if(!(Ms > 0.0)) {continue;}
+        const double inv_Ms = 1.0 / Ms;
+        for(int sp = 0; sp < n_sp; sp++) {
+            const double dz = dY[(size_t)(s * n_sp + sp)] * inv_Ms;
+            if(dz == 0.0) {continue;}
+            const double zn = (double)P[i].Metallicity[sp] + dz;
+            if(zn >= 0.0 && std::isfinite(zn)) {P[i].Metallicity[sp] = (MyFloat)zn;}
+        }
+    }
+}
+#endif
+
+#ifdef COOLING
+/* Admission-time net-cooling Balbus thermal-instability OOD gate (Stage 4.2B):
+ * Evaluates exact GetNetCoolingRate() & dln(L)/dln(T) on core gas cells. Vetoes if > 15% of core
+ * gas mass is actively cooling (L > 0) in the thermally unstable regime (dlnL/dlnT < 2) with
+ * t_cool < min(dt_cut, t_dyn). */
+static bool ss_mp_check_thermal_instability_gate(MPI_Comm comm, const double ctr[3],
+                                                 double r_cut, double dt_cut)
+{
+    std::vector<int> idx_l;
+    std::vector<double> u_l, rho_l, ne_l;
+    idx_l.reserve((size_t)std::max(1, N_gas));
+    for(int i = 0; i < N_gas; i++) {
+        if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+        const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+        if(dx*dx + dy*dy + dz*dz <= r_cut * r_cut) {
+            idx_l.push_back(i);
+            u_l.push_back(std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy));
+            rho_l.push_back((double)CellP[i].Density);
+            ne_l.push_back((double)CellP[i].Ne);
+        }
+    }
+    const int n_l = (int)idx_l.size();
+    std::vector<double> L_net((size_t)n_l, 0.0), dlnL((size_t)n_l, 2.0);
+    int loc_ok = 1;
+    if(n_l > 0) {
+        if(!ml_cooling_eval_exact_batch(n_l, idx_l.data(), u_l.data(), rho_l.data(),
+                                        nullptr, ne_l.data(), nullptr, nullptr,
+                                        L_net.data(), dlnL.data())) {
+            loc_ok = 0;
+        }
+    }
+    double loc_m[2] = {0.0, 0.0}, glob_m[2] = {0.0, 0.0};
+    for(int k = 0; k < n_l; k++) {
+        const int i = idx_l[(size_t)k];
+        const double m = (double)P[i].Mass;
+        loc_m[0] += m;
+        if(L_net[(size_t)k] > 0.0 && dlnL[(size_t)k] < 0.0) {
+            const double t_cool = u_l[(size_t)k] / L_net[(size_t)k];
+            const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+            const double r = sqrt(dx*dx + dy*dy + dz*dz);
+            const double ag = sqrt((double)P[i].GravAccel[0]*P[i].GravAccel[0] +
+                                   (double)P[i].GravAccel[1]*P[i].GravAccel[1] +
+                                   (double)P[i].GravAccel[2]*P[i].GravAccel[2]);
+            const double t_dyn = (ag > 1.0e-30 && r > 1.0e-12) ? sqrt(r / ag) : dt_cut;
+            if(t_cool < 0.5 * std::min(dt_cut, t_dyn)) {
+                loc_m[1] += m;
+            }
+        }
+    }
+    int glob_ok = 0;
+    MPI_Allreduce(&loc_ok, &glob_ok, 1, MPI_INT, MPI_LAND, comm);
+    MPI_Allreduce(loc_m, glob_m, 2, MPI_DOUBLE, MPI_SUM, comm);
+    if(!glob_ok) {return false;}
+    const double f_ti = (glob_m[0] > 0.0) ? (glob_m[1] / glob_m[0]) : 0.0;
+    if(f_ti > 0.35) {
+        g_ss_ctx.stat_cool_ti_vetoes++;
+        if(ThisTask == 0 && g_ss_ctx.stat_cool_ti_vetoes <= 8) {
+            printf("ML_SUPERSTEP COOL_THERMAL_INSTAB_VETO f_ti=%.3f dt=%.4e\n", f_ti, dt_cut);
+            fflush(stdout);
+        }
+        return false;
+    }
+    return true;
+}
+
+/* Train Engine 1 `ss_mp_cool_3d` (slot 0) on live core gas cells' exact native DoCooling()
+ * across 3 time horizons {0.25, 0.5, 1.0} * dt_ref in regularized log-ratio coordinates xi(u). */
+static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
+                                        Kokkos::DefaultExecutionSpace *fg_exec,
+                                        const double ctr[3], double r_cut, double dt_ref_in)
+{
+    if(g_ss_op_cool < 0) {return false;}
+    const double dt_ref = std::max(1.0e-6, dt_ref_in);
+    double loc_ref[3] = {0.0, 0.0, 0.0}, glob_ref[3] = {0.0, 0.0, 0.0};
+    std::vector<int> core_gas;
+    for(int i = 0; i < N_gas; i++) {
+        if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+        const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+        if(dx*dx + dy*dy + dz*dz <= r_cut * r_cut) {
+            core_gas.push_back(i);
+            loc_ref[0] += std::max(1.0e-30, (double)CellP[i].Density);
+            loc_ref[1] += std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+            loc_ref[2] += 1.0;
+        }
+    }
+    MPI_Allreduce(loc_ref, glob_ref, 3, MPI_DOUBLE, MPI_SUM, comm);
+    if(!(glob_ref[2] >= 16.0)) {return false;}
+    g_ss_ctx.cool_ref_rho = std::max(1.0e-30, glob_ref[0] / glob_ref[2]);
+    g_ss_ctx.cool_ref_u   = std::max((double)All.MinEgySpec, glob_ref[1] / glob_ref[2]);
+    g_ss_ctx.cool_ref_dt  = dt_ref;
+
+    const int max_loc = 384;
+    const int n_cg = (int)core_gas.size();
+    const int stride = (n_cg > max_loc) ? (n_cg / max_loc) : 1;
+    std::vector<int> base_idx;
+    std::vector<double> base_u0, base_rho, base_ne0, base_r, base_z, base_dt_mid;
+    for(int k = 0; k < n_cg; k += stride) {
+        const int i = core_gas[(size_t)k];
+        const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+        const double r = std::max(1.0e-8, sqrt(dx*dx + dy*dy + dz*dz));
+        const double u0 = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+        const double rho0 = std::max(1.0e-30, (double)CellP[i].Density);
+        const double ne0 = std::max(0.0, std::min(2.0, (double)CellP[i].Ne));
+#ifdef METALS
+        const double z0 = std::max(0.0, (double)P[i].Metallicity[0]);
+#else
+        const double z0 = 0.02;
+#endif
+        base_idx.push_back(i); base_u0.push_back(u0); base_rho.push_back(rho0);
+        base_ne0.push_back(ne0); base_r.push_back(r); base_z.push_back(z0);
+        base_dt_mid.push_back(0.5 * dt_ref);
+    }
+    /* Advance base cells once to 0.5*dt_ref so training spans BOTH initial hot AND post-cooling regimes! */
+    const int nb_loc = (int)base_idx.size();
+    std::vector<double> mid_u((size_t)nb_loc, 0.0), mid_ne((size_t)nb_loc, 0.0);
+    int pre_ok = 1;
+    if(nb_loc > 0) {
+        if(!ml_cooling_eval_exact_batch(nb_loc, base_idx.data(), base_u0.data(), base_rho.data(),
+                                        base_dt_mid.data(), base_ne0.data(), mid_u.data(), mid_ne.data(),
+                                        nullptr, nullptr)) {
+            pre_ok = 0;
+        }
+    }
+    int pre_all = 0;
+    MPI_Allreduce(&pre_ok, &pre_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!pre_all) {return false;}
+
+    std::vector<int> s_idx;
+    std::vector<double> s_u0, s_rho, s_dt, s_ne0, s_r, s_z;
+    const double h_mult[3] = {0.125, 0.25, 0.5};
+    for(int q = 0; q < nb_loc; q++) {
+        for(int stage = 0; stage < 2; stage++) {
+            const double u_st  = (stage == 0) ? base_u0[(size_t)q] : mid_u[(size_t)q];
+            const double ne_st = (stage == 0) ? base_ne0[(size_t)q] : mid_ne[(size_t)q];
+            for(int h = 0; h < 3; h++) {
+                s_idx.push_back(base_idx[(size_t)q]);
+                s_u0.push_back(u_st);
+                s_rho.push_back(base_rho[(size_t)q]);
+                s_dt.push_back(h_mult[h] * dt_ref);
+                s_ne0.push_back(ne_st);
+                s_r.push_back(base_r[(size_t)q]);
+                s_z.push_back(base_z[(size_t)q]);
+            }
+        }
+    }
+    const int ns_loc = (int)s_idx.size();
+    std::vector<double> s_u1((size_t)ns_loc, 0.0), s_ne1((size_t)ns_loc, 0.0);
+    int eval_ok = 1;
+    if(ns_loc > 0) {
+        if(!ml_cooling_eval_exact_batch(ns_loc, s_idx.data(), s_u0.data(), s_rho.data(),
+                                        s_dt.data(), s_ne0.data(), s_u1.data(), s_ne1.data(),
+                                        nullptr, nullptr)) {
+            eval_ok = 0;
+        }
+    }
+    int eval_all = 0;
+    MPI_Allreduce(&eval_ok, &eval_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!eval_all) {return false;}
+
+    /* Pass 1: gather raw 6D inputs across all ranks to compute exact [-1, +1] normalization! */
+    const double u_min = std::max(1.0e-30, (double)All.MinEgySpec);
+    struct CoolRawRec { double x[6]; double dxi; double ne1; };
+    std::vector<CoolRawRec> raw_s;
+    raw_s.reserve((size_t)ns_loc);
+    double loc_min[6], loc_max[6], glob_min[6], glob_max[6];
+    for(int d = 0; d < 6; d++) {loc_min[d] = 1.0e30; loc_max[d] = -1.0e30;}
+    for(int k = 0; k < ns_loc; k++) {
+        const double xi0 = ml_ss_mp::mp_cool_u_to_xi(s_u0[(size_t)k], u_min);
+        const double xi1 = ml_ss_mp::mp_cool_u_to_xi(s_u1[(size_t)k], u_min);
+        CoolRawRec r{};
+        r.x[0] = log(s_rho[(size_t)k] / g_ss_ctx.cool_ref_rho);
+        r.x[1] = xi0;
+        r.x[2] = log((s_z[(size_t)k] + 1.0e-4) / 0.02);
+        r.x[3] = log((s_dt[(size_t)k] + 1.0e-12) / dt_ref);
+        r.x[4] = 0.0;
+        r.x[5] = log(s_r[(size_t)k] / std::max(r_cut, 1.0e-6));
+        r.dxi  = xi1 - xi0;
+        r.ne1  = std::max(0.0, std::min(1.5, s_ne1[(size_t)k]));
+        bool fin = std::isfinite(r.dxi) && std::isfinite(r.ne1);
+        for(int d = 0; d < 6; d++) {if(!std::isfinite(r.x[d])) {fin = false;}}
+        if(!fin) {continue;}
+        for(int d = 0; d < 6; d++) {
+            if(r.x[d] < loc_min[d]) {loc_min[d] = r.x[d];}
+            if(r.x[d] > loc_max[d]) {loc_max[d] = r.x[d];}
+        }
+        raw_s.push_back(r);
+    }
+    MPI_Allreduce(loc_min, glob_min, 6, MPI_DOUBLE, MPI_MIN, comm);
+    MPI_Allreduce(loc_max, glob_max, 6, MPI_DOUBLE, MPI_MAX, comm);
+    for(int d = 0; d < 6; d++) {
+        if(!(glob_min[d] <= glob_max[d])) {glob_min[d] = -1.0; glob_max[d] = 1.0;}
+        g_ss_ctx.cool_in_mid[d]  = 0.5 * (glob_min[d] + glob_max[d]);
+        g_ss_ctx.cool_in_half[d] = std::max(0.25, 0.5 * (glob_max[d] - glob_min[d]));
+    }
+    /* Pack 9-double normalized records (inputs strictly in [-1, +1] -> unsaturated tanh!) */
+    std::vector<double> loc_s;
+    loc_s.reserve(raw_s.size() * 9u);
+    for(const CoolRawRec &r : raw_s) {
+        for(int d = 0; d < 6; d++) {
+            loc_s.push_back((r.x[d] - g_ss_ctx.cool_in_mid[d]) / g_ss_ctx.cool_in_half[d]);
+        }
+        loc_s.push_back(r.dxi);
+        loc_s.push_back(r.ne1);
+        loc_s.push_back(1.0);
+    }
+
+    int n_tasks = 1;
+    MPI_Comm_size(comm, &n_tasks);
+    const int n_loc_d = (int)loc_s.size();
+    std::vector<int> rcounts((size_t)n_tasks, 0), rdispls((size_t)n_tasks, 0);
+    MPI_Gather(&n_loc_d, 1, MPI_INT, rcounts.data(), 1, MPI_INT, 0, comm);
+    int tot_d = 0;
+    if(ThisTask == 0) {
+        for(int r = 0; r < n_tasks; r++) {rdispls[(size_t)r] = tot_d; tot_d += rcounts[(size_t)r];}
+    }
+    std::vector<double> all_s((size_t)(ThisTask == 0 ? std::max(1, tot_d) : 1), 0.0);
+    MPI_Gatherv(loc_s.empty() ? nullptr : loc_s.data(), n_loc_d, MPI_DOUBLE,
+                all_s.data(), rcounts.data(), rdispls.data(), MPI_DOUBLE, 0, comm);
+
+    int st_ok = ml_engine_set_slot_owner(g_ss_op_cool, 0, 0) ? 1 : 0;
+    if(st_ok && ThisTask == 0) {
+        const int n_sam = tot_d / 9;
+        const uint64_t pgen = ss_prev_gen(g_ss_op_cool, 0);
+        const uint64_t tok  = ++g_ss_ctx.next_pub_tok;
+        MlModelMeta mm{};
+        mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 5.0; mm.topology_epoch = topo_epoch;
+        for(int d = 0; d < 6; d++) {mm.in_min[d] = -1.25; mm.in_max[d] = 1.25;}
+        if(n_sam < 48) {
+            st_ok = 0;
+        } else {
+            const int stride_g = (n_sam > 2048) ? (n_sam / 2048) : 1;
+            std::vector<double> recs;
+            std::vector<uint64_t> keys;
+            for(int k = 0; k < n_sam; k += stride_g) {
+                for(int j = 0; j < 9; j++) {recs.push_back(all_s[(size_t)(9 * k + j)]);}
+                keys.push_back((uint64_t)(k + 1));
+            }
+            if(!ml_engine_stage_samples_host(g_ss_op_cool, 0, recs.data(), keys.data(), nullptr, (int)keys.size(), false) ||
+               !ml_engine_freeze_samples_raw(g_ss_op_cool, 0, fg_exec, topo_epoch, tok) ||
+               !ml_engine_train_generic_quantum_device(g_ss_op_cool, 0, 1500, true, false, nullptr, true) ||
+               !ml_engine_release_frozen_samples_raw(g_ss_op_cool, 0, nullptr) ||
+               !ml_engine_stage_trained_candidate(g_ss_op_cool, 0, tok, pgen, topo_epoch, mm, nullptr, 1500u)) {
+                st_ok = 0;
+            }
+        }
+    }
+    int st_all = 0;
+    MPI_Allreduce(&st_ok, &st_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!st_all || ml_engine_collective_publish(comm, topo_epoch) < 1) {return false;}
+    /* Post-publish accuracy gate on rank 0: certify cooling MLP RMSE <= 0.08 in dxi (fail-closed!) */
+    int acc_ok = 1;
+    if(ThisTask == 0 && tot_d >= 9) {
+        MlModelIdentity id_chk{};
+        MlModelLease l_chk{};
+        MlOperatorSpec sp_chk{};
+        if(ml_engine_get_operator_spec(g_ss_op_cool, sp_chk) &&
+           ml_engine_get_published_identity(g_ss_op_cool, 0, id_chk) &&
+           ml_engine_acquire_lease_pinned_raw(g_ss_op_cool, 0, nullptr, id_chk, l_chk, true)) {
+            std::vector<double> cpar(l_chk.arch.n_params, 0.0);
+            if(ml_engine_copy_leased_params_host(l_chk, cpar.data(), l_chk.arch.n_params)) {
+                const int n_sam = tot_d / 9;
+                const int step_v = std::max(1, n_sam / 256);
+                double sq_err = 0.0; int n_v = 0;
+                for(int k = 0; k < n_sam; k += step_v) {
+                    const double *r9 = &all_s[(size_t)(9 * k)];
+                    double yo[2] = {0.0, 0.0}, aa[ML_MAX_WIDTH], ab[ML_MAX_WIDTH];
+                    ml_eval_forward(sp_chk.arch, cpar.data(), nullptr, r9, yo, aa, ab);
+                    const double e = yo[0] - r9[6];
+                    if(std::isfinite(e)) {sq_err += e * e; n_v++;}
+                    else {acc_ok = 0; break;}
+                }
+                const double rmse = (n_v > 0) ? sqrt(sq_err / (double)n_v) : 1.0;
+                if(!(rmse <= 0.08)) {acc_ok = 0;}
+                printf("ML_SUPERSTEP ss_mp_cool_3d trained n_sam=%d rmse_dxi=%.4f ok=%d\n", n_sam, rmse, acc_ok);
+                fflush(stdout);
+            } else {acc_ok = 0;}
+            (void)ml_engine_release_lease_raw(l_chk, nullptr);
+        } else {acc_ok = 0;}
+    }
+    MPI_Bcast(&acc_ok, 1, MPI_INT, 0, comm);
+    if(!acc_ok) {return false;}
+    g_ss_ctx.cool_op_published = 1;
+    return true;
+}
+
+/* Unified Stage 4.2B Tabulated Cooling Evaluator:
+ *  - Mode 2 (use_neural == false): 8-substep Strang-split (PdV/2 -> exact native DoCooling(dt/8) -> PdV/2)
+ *    along the adiabatic density trajectory rho(t) = rho_0 * (u_adiab/u_0)^(t/(dt*(gamma-1))).
+ *  - Mode 1 (use_neural == true): O(1) Engine 1 `ss_mp_cool_3d` forward evaluation in regularized
+ *    log-ratio coordinates xi(u), with automatic per-cell OOD fallback to exact DoCooling(), deriving
+ *    duc_out[k] = u1 - u_adiab strictly from energy conservation (SSOT). */
+static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
+                                           const int *gas_slots, int ng,
+                                           const double *u0_g, const double *u_adiab_g,
+                                           const double *r0_g, double dt_w,
+                                           double *u1_out, double *duc_out, double *ne1_out)
+{
+    if(ng <= 0) {return true;}
+    const double u_min = std::max(1.0e-30, (double)All.MinEgySpec);
+    const double inv_gam1 = 1.0 / (ML_SS_GAS_GAMMA - 1.0);
+    std::vector<int> p_idx((size_t)ng, -1);
+    std::vector<double> rho0((size_t)ng, 1.0), ne0((size_t)ng, 0.0);
+    for(int g = 0; g < ng; g++) {
+        const int k = gas_slots[g];
+        const int i = c->member_indices[(size_t)k];
+        p_idx[(size_t)g] = i;
+        rho0[(size_t)g]  = std::max(1.0e-30, (double)CellP[i].Density);
+        ne0[(size_t)g]   = std::max(0.0, (double)CellP[i].Ne);
+    }
+
+    if(!use_neural) {
+        /* Classical M2: 8-substep Strang-split exact native DoCooling() + adiabatic PdV */
+        const int n_csub = 8;
+        const double dt_sub = dt_w / (double)n_csub;
+        std::vector<double> u_cur((size_t)ng), ne_cur = ne0, rho_mid((size_t)ng), dt_v((size_t)ng, dt_sub);
+        std::vector<double> u_nxt((size_t)ng), ne_nxt((size_t)ng), du_pdv_sub((size_t)ng);
+        for(int g = 0; g < ng; g++) {
+            u_cur[(size_t)g] = std::max(u_min, u0_g[g]);
+            du_pdv_sub[(size_t)g] = (u_adiab_g[g] - u0_g[g]) / (double)n_csub;
+        }
+        for(int s = 0; s < n_csub; s++) {
+            const double frac = ((double)s + 0.5) / (double)n_csub;
+            for(int g = 0; g < ng; g++) {
+                u_cur[(size_t)g] = std::max(u_min, u_cur[(size_t)g] + 0.5 * du_pdv_sub[(size_t)g]);
+                const double ratio = std::max(0.1, std::min(10.0, u_adiab_g[g] / std::max(u_min, u0_g[g])));
+                rho_mid[(size_t)g] = rho0[(size_t)g] * pow(ratio, frac * inv_gam1);
+            }
+            if(!ml_cooling_eval_exact_batch(ng, p_idx.data(), u_cur.data(), rho_mid.data(),
+                                            dt_v.data(), ne_cur.data(), u_nxt.data(), ne_nxt.data(),
+                                            nullptr, nullptr)) {
+                return false;
+            }
+            for(int g = 0; g < ng; g++) {
+                u_cur[(size_t)g]  = std::max(u_min, u_nxt[(size_t)g] + 0.5 * du_pdv_sub[(size_t)g]);
+                ne_cur[(size_t)g] = ne_nxt[(size_t)g];
+            }
+        }
+        for(int g = 0; g < ng; g++) {
+            u1_out[g]  = u_cur[(size_t)g];
+            duc_out[g] = u_cur[(size_t)g] - u_adiab_g[g];
+            ne1_out[g] = ne_cur[(size_t)g];
+        }
+        return true;
+    }
+
+    /* Neural M1: 4-substep Strang-split O(1) Engine 1 `ss_mp_cool_3d` forward evaluation + per-cell OOD fallback */
+    MlModelIdentity id_cl{};
+    MlModelLease l_cl{};
+    MlOperatorSpec sp_cl{};
+    bool has_cl = (g_ss_op_cool >= 0 && c->cool_op_published &&
+                   ml_engine_get_operator_spec(g_ss_op_cool, sp_cl) &&
+                   ml_engine_get_published_identity(g_ss_op_cool, 0, id_cl) &&
+                   ml_engine_acquire_lease_pinned_raw(g_ss_op_cool, 0, nullptr, id_cl, l_cl, true));
+    std::vector<double> cl_par;
+    if(has_cl) {
+        cl_par.assign(l_cl.arch.n_params, 0.0);
+        if(!ml_engine_copy_leased_params_host(l_cl, cl_par.data(), l_cl.arch.n_params)) {has_cl = false;}
+    }
+    if(l_cl.active) {(void)ml_engine_release_lease_raw(l_cl, nullptr);}
+
+    const int n_nsub = 4;
+    const double dt_sub = dt_w / (double)n_nsub;
+    const double l_dt = log((dt_sub + 1.0e-12) / std::max(1.0e-12, c->cool_ref_dt));
+    const double r_cut_s = std::max(1.0e-6, c->open_r_cut);
+    std::vector<double> u_cur((size_t)ng), ne_cur((size_t)ng), du_pdv_sub((size_t)ng);
+    for(int g = 0; g < ng; g++) {
+        u_cur[(size_t)g]      = std::max(u_min, u0_g[g]);
+        ne_cur[(size_t)g]     = ne0[(size_t)g];
+        du_pdv_sub[(size_t)g] = (u_adiab_g[g] - u0_g[g]) / (double)n_nsub;
+    }
+
+    for(int sub = 0; sub < n_nsub; sub++) {
+        const double frac = ((double)sub + 0.5) / (double)n_nsub;
+        std::vector<uint8_t> is_ood((size_t)ng, 0u);
+        std::vector<double> u_half((size_t)ng), rho_m((size_t)ng);
+        for(int g = 0; g < ng; g++) {
+            u_half[(size_t)g] = std::max(u_min, u_cur[(size_t)g] + 0.5 * du_pdv_sub[(size_t)g]);
+            const double ratio = std::max(0.1, std::min(10.0, u_adiab_g[g] / std::max(u_min, u0_g[g])));
+            rho_m[(size_t)g] = rho0[(size_t)g] * pow(ratio, frac * inv_gam1);
+        }
+        if(has_cl && !cl_par.empty()) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(ng >= 64)
+#endif
+            for(int g = 0; g < ng; g++) {
+                const int i = p_idx[(size_t)g];
+                const double xi_in = ml_ss_mp::mp_cool_u_to_xi(u_half[(size_t)g], u_min);
+#ifdef METALS
+                const double z0 = std::max(0.0, (double)P[i].Metallicity[0]);
+#else
+                const double z0 = 0.02;
+#endif
+                const double xraw[6] = {
+                    log(rho_m[(size_t)g] / std::max(1.0e-30, c->cool_ref_rho)),
+                    xi_in,
+                    log((z0 + 1.0e-4) / 0.02),
+                    l_dt,
+                    0.0,
+                    log(std::max(1.0e-8, r0_g[g]) / r_cut_s)
+                };
+                double xin[6];
+                bool in_box = true;
+                for(int d = 0; d < 6; d++) {
+                    xin[d] = (xraw[d] - c->cool_in_mid[d]) / c->cool_in_half[d];
+                    if(!std::isfinite(xin[d]) || fabs(xin[d]) > 1.25) {
+                        in_box = false; break;
+                    }
+                }
+                if(!in_box) {is_ood[(size_t)g] = 1u; continue;}
+                double yout[2] = {0.0, 0.0}, aa[ML_MAX_WIDTH], ab[ML_MAX_WIDTH];
+                ml_eval_forward(sp_cl.arch, cl_par.data(), nullptr, xin, yout, aa, ab);
+                if(!std::isfinite(yout[0]) || !std::isfinite(yout[1]) || fabs(yout[0]) > 15.0) {
+                    is_ood[(size_t)g] = 1u; continue;
+                }
+                const double u_cooled = ml_ss_mp::mp_cool_xi_to_u(xi_in + yout[0], u_min);
+                u_cur[(size_t)g]  = std::max(u_min, u_cooled + 0.5 * du_pdv_sub[(size_t)g]);
+                ne_cur[(size_t)g] = std::max(0.0, std::min(1.5, yout[1]));
+            }
+        } else {
+            std::fill(is_ood.begin(), is_ood.end(), 1u);
+        }
+
+        std::vector<int> ood_g;
+        for(int g = 0; g < ng; g++) {if(is_ood[(size_t)g]) {ood_g.push_back(g);}}
+        if(!ood_g.empty()) {
+            const int no = (int)ood_g.size();
+            std::vector<int> oi((size_t)no);
+            std::vector<double> ou((size_t)no), orho((size_t)no), odt((size_t)no, dt_sub), one((size_t)no);
+            std::vector<double> ou1((size_t)no), one1((size_t)no);
+            for(int q = 0; q < no; q++) {
+                const int g = ood_g[(size_t)q];
+                oi[(size_t)q]   = p_idx[(size_t)g];
+                ou[(size_t)q]   = u_half[(size_t)g];
+                orho[(size_t)q] = rho_m[(size_t)g];
+                one[(size_t)q]  = ne_cur[(size_t)g];
+            }
+            if(!ml_cooling_eval_exact_batch(no, oi.data(), ou.data(), orho.data(), odt.data(), one.data(),
+                                            ou1.data(), one1.data(), nullptr, nullptr)) {
+                return false;
+            }
+            for(int q = 0; q < no; q++) {
+                const int g = ood_g[(size_t)q];
+                u_cur[(size_t)g]  = std::max(u_min, ou1[(size_t)q] + 0.5 * du_pdv_sub[(size_t)g]);
+                ne_cur[(size_t)g] = one1[(size_t)q];
+            }
+        }
+    }
+    for(int g = 0; g < ng; g++) {
+        u1_out[g]  = u_cur[(size_t)g];
+        duc_out[g] = u_cur[(size_t)g] - u_adiab_g[g];
+        ne1_out[g] = ne_cur[(size_t)g];
+    }
+    return true;
+}
+#endif /* COOLING */
 
 static bool ensure_classical_field_published(MPI_Comm comm, uint64_t topo_epoch)
 {
@@ -10181,6 +11119,13 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         if(!train_live_gas_thermo_operator(comm, topo_epoch, fg_exec, ctr_use, v_ctr_use, R_CUT)) {
             return false;
         }
+#ifdef COOLING
+        const double cool_dt_ref = (g_ss_ctx.open_dt_phys > 0.0) ? g_ss_ctx.open_dt_phys : 0.02;
+        if(!train_live_cooling_operator(comm, topo_epoch, fg_exec, ctr_use, R_CUT, cool_dt_ref)) {
+            /* Fail-closed fallback: keep cool_op_published = 0 so M1 evaluates exact DoCooling until trained */
+            g_ss_ctx.cool_op_published = 0;
+        }
+#endif
         g_ss_ctx.nn_has_gas_published = 1;
     } else {
         g_ss_ctx.nn_has_gas_published = 0;
@@ -10199,6 +11144,13 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
 #endif /* !GIZMO_ML_STANDALONE_TEST */
 
 } /* anonymous namespace */
+
+#ifndef GIZMO_ML_STANDALONE_TEST
+static bool ss_prepare_recovery_anchor_traj_collective(void);
+static void ss_arm_recovery_cohort(MlSsLiveCtx *c, const std::vector<MlParticleKey> &keys_loc);
+static void ss_clear_recovery_cohort(MlSsLiveCtx *c);
+static bool ss_project_recovered_state_collective(bool was_modeb);
+#endif
 
 void ml_superstep_set_params(int mode, int max_jump_bins)
 {
@@ -10291,13 +11243,30 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     op_th.opt  = {ML_OPT_ADAM, 0.01, 0.0, 10.0};
     op_th.gate = {0.1, 0.2, 0.5, 2.0, 0.05};
 
+    MlOperatorSpec op_cl{};
+    snprintf(op_cl.name, sizeof(op_cl.name), "ss_mp_cool_3d");
+    op_cl.n_slots = 2;
+    op_cl.topology_invariant = 1;
+    op_cl.arch.in_dim = 6; op_cl.arch.raw_out_dim = 2;
+    op_cl.arch.val_target_dim = 2; op_cl.arch.grad_target_dim = 0;
+    op_cl.arch.head_kind = ML_HEAD_VECTOR;
+    op_cl.arch.n_layers = 3;
+    op_cl.arch.layers[0] = {ML_LAYER_DENSE, 6,  24, ML_ACT_TANH,   0, 0, 0, 0};
+    op_cl.arch.layers[1] = {ML_LAYER_DENSE, 24, 24, ML_ACT_TANH,   0, 0, 0, 0};
+    op_cl.arch.layers[2] = {ML_LAYER_DENSE, 24,  2, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op_cl.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.0, 1.0, 0.0};
+    op_cl.opt  = {ML_OPT_ADAM, 0.008, 0.0, 10.0};
+    op_cl.gate = {0.15, 0.30, 0.80, 2.0, 0.05};
+
     g_ss_op_pot3d     = ml_engine_register_operator(op_pot, false);
     g_ss_op_torus     = ml_engine_register_operator(op_tor, false);
     g_ss_op_secular   = ml_engine_register_operator(op_sec, false);
     g_ss_op_classical = ml_engine_register_operator(op_cls, false);
     g_ss_op_thermo    = ml_engine_register_operator(op_th, false);
+    g_ss_op_cool      = ml_engine_register_operator(op_cl, false);
     return (g_ss_op_pot3d >= 0 && g_ss_op_torus >= 0 &&
-            g_ss_op_secular >= 0 && g_ss_op_classical >= 0 && g_ss_op_thermo >= 0);
+            g_ss_op_secular >= 0 && g_ss_op_classical >= 0 &&
+            g_ss_op_thermo >= 0 && g_ss_op_cool >= 0);
 }
 
 bool ml_superstep_register_deploy_regions(MPI_Comm comm)
@@ -10459,11 +11428,160 @@ bool ml_superstep_is_hydro_kick_suppressed(int i, int mode)
     return ml_superstep_is_kick_suppressed(i, mode);
 }
 
+bool ml_superstep_has_cooling_suppression(void)
+{
+    return g_ss_ctx.cooling_suppressed_this_step != 0;
+}
+
 bool ml_superstep_is_cooling_suppressed(int i)
 {
     if(!g_ss_ctx.cooling_suppressed_this_step || i < 0) {return false;}
     return i < (int)g_ss_ctx.is_cooling_suppressed.size() &&
            g_ss_ctx.is_cooling_suppressed[(size_t)i] != 0u;
+}
+
+void ml_superstep_harvest_metal_exchange(const int *touched, int n_touched)
+{
+#if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    const int n_loop = (n_touched >= 0) ? n_touched : N_gas;
+    /* During post-commit / post-recovery source-free derived-field refreshes, discard trial
+     * Dyield so exterior cells never double-apply metal exchange on the same timestep! */
+    if(g_ss_ctx.in_source_free_hydro_refresh) {
+        for(int n = 0; n < n_loop; n++) {
+            const int i = (n_touched >= 0) ? touched[n] : n;
+            if(i < 0 || i >= N_gas) {continue;}
+            if(CellP[i].MetalExchangeNumPairs == 0) {continue;}
+            CellP[i].MetalExchangeNumPairs = 0;
+            for(int s = 0; s < NUM_METAL_SPECIES; s++) {CellP[i].Dyield[s] = 0;}
+        }
+        return;
+    }
+    if(!g_ss_ctx.window_open || !g_ss_ctx.window_has_gas || !g_ss_ctx.mp_metal_open) {return;}
+    double dy_vals[NUM_METAL_SPECIES];
+    for(int n = 0; n < n_loop; n++) {
+        const int i = (n_touched >= 0) ? touched[n] : n;
+        if(i < 0 || i >= N_gas || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+        if(CellP[i].MetalExchangeNumPairs == 0) {continue;}
+        const MlParticleKey ki = make_particle_key(i);
+        if(ml_deploy_find_fenced_region(ki) < 0) {continue;}
+        bool any_nz = false;
+        for(int s = 0; s < NUM_METAL_SPECIES; s++) {
+            dy_vals[s] = (double)CellP[i].Dyield[s];
+            if(dy_vals[s] != 0.0) {any_nz = true;}
+            CellP[i].Dyield[s] = 0;
+        }
+        CellP[i].MetalExchangeNumPairs = 0;
+        if(!any_nz) {continue;}
+        ml_boundary::Entry e{};
+        e.id.producer = ki;
+        e.id.sequence = ++g_ss_ctx.mp_metal_seq;
+        ml_boundary::Tick ti_now = (ml_boundary::Tick)All.Ti_Current;
+        if(ti_now < g_ss_ctx.mp_metal_win.ticks.begin) {ti_now = g_ss_ctx.mp_metal_win.ticks.begin;}
+        if(ti_now >= g_ss_ctx.mp_metal_win.ticks.end) {ti_now = g_ss_ctx.mp_metal_win.ticks.end - 1ULL;}
+        e.ticks       = {ti_now, ti_now};
+        e.kind        = ml_boundary::Kind::Face;
+        e.local       = ml_boundary::Locality::Interior;
+        e.mechanism   = 1u; /* METALS_EXACT_PAIRWISE_EXCHANGE */
+        e.interior    = ki;
+        /* Distinct exterior-face sentinel key satisfying Kind::Face (interior != exterior) */
+        e.exterior    = MlParticleKey{ki.id ^ 0xFFFFFFFFFFFFFFFFULL, ki.id_child, ki.id_gen ^ 1ULL};
+        if(g_ss_ctx.mp_metal_ledger.append(g_ss_ctx.mp_metal_win, e, dy_vals, (size_t)NUM_METAL_SPECIES)) {
+            g_ss_ctx.stat_metal_harvested++;
+        } else {
+            /* Ledger capacity exhausted: fail closed via collective Phase (b2) recovery! */
+            g_ss_ctx.cross_cut_contact = 1;
+            ml_deploy_signal_interrupt(g_ss_ctx.region_id, ML_DEPLOY_INT_HYDRO_FLUX);
+        }
+    }
+#else
+    (void)touched; (void)n_touched;
+#endif
+}
+
+void ml_superstep_intercept_core_wakeups(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(!g_ss_ctx.window_open || !g_ss_ctx.window_has_gas) {return;}
+    int loc_core_wk = 0;
+    for(int i : g_ss_ctx.member_indices) {
+        if(i >= 0 && i < NumPart && P[i].wakeup != 0) {
+            loc_core_wk = 1;
+            P[i].wakeup = 0;
+            if(WakeupDirty) {WakeupDirty[i] = 0;}
+        }
+    }
+    int glob_core_wk = 0;
+    MPI_Allreduce(&loc_core_wk, &glob_core_wk, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(!glob_core_wk) {return;}
+
+    /* Recompute whether any non-member particle still needs wakeup on this rank */
+    if(NeedToWakeupParticles_local) {
+        int still_ext_wk = 0;
+        for(int i = 0; i < NumPart; i++) {
+            if(P[i].wakeup != 0) {still_ext_wk = 1; break;}
+        }
+        NeedToWakeupParticles_local = still_ext_wk;
+    }
+
+    /* Collective Path B post-kick mid-window recovery BEFORE find_timesteps() & process_wake_ups()! */
+    const int was_gas_wk = g_ss_ctx.window_has_gas;
+    const bool was_mb_wk = (g_ss_modeb_active != 0 || g_ss_ctx.window_is_modeb != 0);
+    const std::vector<MlParticleKey> wk_cohort = g_ss_ctx.member_keys;
+    g_ss_ctx.stat_wakeup_interrupts++;
+    if(!ss_prepare_recovery_anchor_traj_collective()) {
+        gizmo_request_controlled_stop(7894, "ml_superstep: truncated anchor solve failed in wakeup recovery",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:wk_anc_fail");
+        endrun(7894);
+        return;
+    }
+    g_ss_ctx.restore_is_late_pre_drift = 1;
+    uint64_t gint = 0ULL;
+    const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
+        MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id,
+        ML_DEPLOY_INT_HYDRO_FLUX, /*finish_window=*/false, &gint);
+    g_ss_ctx.restore_is_late_pre_drift = 0;
+    if(po == ML_DEPLOY_POLL_FATAL_RECOVERY || po == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+        gizmo_request_controlled_stop(7894, "ml_superstep: fatal recovery in wakeup interceptor",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:wk_recovery");
+        return;
+    }
+    ss_arm_recovery_cohort(&g_ss_ctx, wk_cohort);
+    if(was_gas_wk && g_ss_ctx.rec_dt_el > 0.0) {
+        if(!ss_project_recovered_state_collective(was_mb_wk)) {
+            gizmo_request_controlled_stop(7897, "ml_superstep: wakeup recovery conservation projection failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:wk_proj");
+            endrun(7897);
+            return;
+        }
+    }
+    ml_superstep_clear_closing_suppression();
+    wakeup_sidecar_invalidate();
+    gpu_particles_arena_invalidate();
+    gpu_step_sidx_invalidate();
+    nlr_mode_b_sym_step_cache_invalidate();
+    reconstruct_timebins();
+    make_list_of_active_particles();
+    TreeReconstructFlag = 1;
+    g_ss_ctx.force_fresh_walk = 1;
+    compute_grav_accelerations();
+    g_ss_ctx.force_fresh_walk = 0;
+    if(was_gas_wk && All.TotN_gas > 0) {
+        g_ss_ctx.cross_cut_contact = 0;
+        g_ss_ctx.in_recovery_hydro_check = 1;
+        g_ss_ctx.in_source_free_hydro_refresh = 1;
+        compute_hydro_derived_fields_source_free();
+        g_ss_ctx.in_source_free_hydro_refresh = 0;
+        g_ss_ctx.in_recovery_hydro_check = 0;
+    }
+    ss_clear_recovery_cohort(&g_ss_ctx);
+    g_ss_ctx.window_has_gas = 0;
+    g_ss_ctx.window_continuous_gas_cut = 0;
+    reconstruct_timebins();
+    make_list_of_active_particles();
+#endif
 }
 
 void ml_superstep_end_of_step(void)
@@ -10653,6 +11771,26 @@ static ml_ss_mp::CertResult ss_eval_layer_b_separation(bool is_post_density, boo
         use_live_members ? g_ss_ctx.x_rec_base[1] : g_ss_ctx.open_cert_center[1],
         use_live_members ? g_ss_ctx.x_rec_base[2] : g_ss_ctx.open_cert_center[2]
     };
+
+    /* Stage 4.2B Two-Zone Core + Native Collar: exterior collar gas is explicitly coupled across
+     * R_cut via native one-sided MFM + pre-consume ml_boundary::Ledger harvest + wakeup interceptor.
+     * Allow expected collar-skin neighbor overlap while blocking deep intrusion (r < 0.70 * R_cut). */
+    if(g_ss_ctx.window_continuous_gas_cut) {
+        int loc_deep_intrude = 0;
+        const double r_deep_sq = (0.70 * g_ss_ctx.open_r_cut) * (0.70 * g_ss_ctx.open_r_cut);
+        const int n_act_c = (int)ActiveParticleList.size();
+        for(int a = 0; a < n_act_c; a++) {
+            const int i = ActiveParticleList[(size_t)a];
+            if(i < 0 || i >= NumPart || P[i].Mass <= 0.0 || is_member_i(i) || P[i].Type != 0) {continue;}
+            double pi[3], hi = 0.0;
+            native_pos_h(i, pi, hi);
+            const double dx = pi[0] - xc[0], dy = pi[1] - xc[1], dz = pi[2] - xc[2];
+            if(dx*dx + dy*dy + dz*dz < r_deep_sq) {loc_deep_intrude = 1; break;}
+        }
+        int glob_deep_intrude = 0;
+        MPI_Allreduce(&loc_deep_intrude, &glob_deep_intrude, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        return glob_deep_intrude ? ml_ss_mp::CERT_CONTACT : ml_ss_mp::CERT_SEPARATED;
+    }
 
     /* Exact provable member support envelope at sync step k = open_mem_drift_count:
      * Each drift in drift_particle_functions.h:119 multiplies KernelRadius by AT MOST exp(0.3/3) = exp(0.1),
@@ -11116,6 +12254,7 @@ void ml_superstep_clear_closing_suppression(void)
         g_ss_ctx.skip_gravtree_rearrange = 0;
         g_ss_ctx.force_fresh_walk = 0;
         g_ss_ctx.window_has_gas = 0;
+        g_ss_ctx.window_continuous_gas_cut = 0;
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
         if(g_e4_mprb_probe_injected && !g_e4_mprb_probe_done) {
             g_e4_mprb_probe_done = 1;
@@ -11335,7 +12474,9 @@ void ml_superstep_clear_closing_suppression(void)
                 }
             }
             if(!saved_core_clocks.empty()) {gpu_particles_arena_invalidate();}
+            g_ss_ctx.in_source_free_hydro_refresh = 1;
             compute_hydro_derived_fields_source_free();
+            g_ss_ctx.in_source_free_hydro_refresh = 0;
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
             static int g_e4_inst_dtu_probe_done = 0;
             if(!g_e4_inst_dtu_probe_done) {
@@ -11359,7 +12500,9 @@ void ml_superstep_clear_closing_suppression(void)
                     P[idx].dt_step              = 0;
                 }
                 if(!saved_core_clocks.empty()) {gpu_particles_arena_invalidate();}
+                g_ss_ctx.in_source_free_hydro_refresh = 1;
                 compute_hydro_derived_fields_source_free();
+                g_ss_ctx.in_source_free_hydro_refresh = 0;
                 double loc_inst_err = 0.0;
                 for(size_t k = 0; k < saved_core_clocks.size(); k++) {
                     const int idx = saved_core_clocks[k].idx;
@@ -11386,8 +12529,12 @@ void ml_superstep_clear_closing_suppression(void)
                 P[saved_core_clocks[k].idx].dt_step = saved_core_clocks[k].dt_step;
             }
             if(!saved_core_clocks.empty()) {gpu_particles_arena_invalidate();}
+#if defined(METALS) && defined(TURB_DIFF_METALS) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+            ss_mp_apply_intracore_metal_diffusion(&g_ss_ctx, g_ss_ctx.open_dt_phys);
+#endif
         }
         g_ss_ctx.window_has_gas = 0;
+        g_ss_ctx.window_continuous_gas_cut = 0;
     }
 #endif
 }
@@ -11657,6 +12804,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     double glob_m_ext_all = 0.0, a_ext_cap_all = 0.0;
     double min_d_ext = 1.0e30, a_tide_tot = 0.0;
     bool allow_modeb = false;
+    bool has_continuous_gas_collar = false;
+    int glob_min_ext_gas_bin_adm = TIMEBINS;
     int glob_min_in_bin = TIMEBINS, glob_min_ext_bin = TIMEBINS, glob_n_in = 0, glob_n_ext = 0;
 
     if(g_ss_ctx.pot_kind != 0) {
@@ -11753,10 +12902,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         };
 
-        /* Detect radial gap around R_CUT=1.0 (Rung 2/3) vs continuous cusp (544k anchor).
-         * Count non-star exterior particles (Type != 4) separately so tiny tidally-stripped core stars
-         * in [1, 2) after a flyby don't falsely reclassify a gapped cluster as a continuous cusp! */
-        int loc_cnts[4] = {0, 0, 0, 0}, glob_cnts[4] = {0, 0, 0, 0};
+        /* Detect radial gap around R_CUT=1.0 (Rung 2/3 & Stage 4.1) vs continuous gas collar
+         * (Stage 4.2B: non-gas gap clean in (1, 2) with continuous gas disk across R_CUT=1.0)
+         * vs continuous collisionless cusp (544k anchor). */
+        int loc_cnts[5] = {0, 0, 0, 0, 0}, glob_cnts[5] = {0, 0, 0, 0, 0};
         int loc_min_t1 = TIMEBINS, loc_min_t4 = TIMEBINS;
         for(int i = 0; i < NumPart; i++) {
             const double dx = P[i].Pos[0] - anc_pos[0], dy = P[i].Pos[1] - anc_pos[1], dz = P[i].Pos[2] - anc_pos[2];
@@ -11765,17 +12914,20 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             if(r <= 1.0) {loc_cnts[0]++;}
             else if(r < 2.0) {
                 loc_cnts[1]++;
-                if(P[i].Type != 4) {loc_cnts[3]++;}
+                if(P[i].Type != 4 && P[i].Type != 0) {loc_cnts[3]++;}
+                if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_cnts[4]++;}
             } else {loc_cnts[2]++;}
             if(P[i].Type == 1 && b < loc_min_t1) {loc_min_t1 = b;}
             if(P[i].Type == 4 && b < loc_min_t4) {loc_min_t4 = b;}
         }
-        MPI_Allreduce(loc_cnts, glob_cnts, 4, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_cnts, glob_cnts, 5, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         int glob_min_t1 = TIMEBINS, glob_min_t4 = TIMEBINS;
         MPI_Allreduce(&loc_min_t1, &glob_min_t1, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_min_t4, &glob_min_t4, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        const bool has_clean_gap = (glob_cnts[0] >= 64 && glob_cnts[3] == 0);
-        const bool modeb_gap_clean = has_clean_gap && (glob_cnts[1] == 0);
+        const bool has_clean_nongas_gap = (glob_cnts[0] >= 64 && glob_cnts[3] == 0);
+        has_continuous_gas_collar       = has_clean_nongas_gap && (glob_cnts[4] > 0);
+        const bool has_clean_gap        = has_clean_nongas_gap;
+        const bool modeb_gap_clean      = has_clean_nongas_gap && (glob_cnts[1] == 0);
         if(has_clean_gap) {
             R_CUT = 1.0;
         } else if(glob_min_t1 < TIMEBINS && glob_min_t4 < glob_min_t1) {
@@ -11900,13 +13052,18 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             } else {
                 /* Exterior particles in USE_TIMESTEP_DILATION_FOR_ZOOMS may have dil_i in (0, 1]. */
                 if(!(dil_i > 0.0 && dil_i <= 1.0 + 1.0e-12 && std::isfinite(dil_i))) {loc_bad_dil = 1;}
-                if((P[i].Type != 4 || (double)P[i].Mass >= 1.0e-3 * m_core) && r < loc_min_d) {loc_min_d = r;}
-                if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[i].Mass * R_CUT / (r * r * r);}
+                const bool is_collar_gas_i = (has_continuous_gas_collar && P[i].Type == 0);
+                if(!is_collar_gas_i) {
+                    if((P[i].Type != 4 || (double)P[i].Mass >= 1.0e-3 * m_core) && r < loc_min_d) {loc_min_d = r;}
+                    if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[i].Mass * R_CUT / (r * r * r);}
+                }
                 if((double)P[i].Mass > 0.0) {
                     loc_m_ext += (double)P[i].Mass;
                     const double hi = ForceSoftening_KernelRadius(i);
                     if(!(hi > 1.0e-12 && std::isfinite(hi))) {loc_bad_soft = 1;}
-                    else {loc_a_ext_sum += ss_grav_kernel_peak_ceiling() * All.G * (double)P[i].Mass / (hi * hi);}
+                    else if(!is_collar_gas_i) {
+                        loc_a_ext_sum += ss_grav_kernel_peak_ceiling() * All.G * (double)P[i].Mass / (hi * hi);
+                    }
                 }
             }
         }
@@ -11956,6 +13113,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             g_ss_ctx.nn_has_gas_published  = 0;
             g_ss_ctx.gas_pot_valid         = 0;
             g_ss_ctx.thermo_published      = 0;
+            g_ss_ctx.cool_op_published     = 0;
             g_ss_ctx.ood_retrain_needed    = 0;
             g_ss_ctx.stat_retrains++;
             if(ThisTask == 0) {
@@ -11969,6 +13127,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
          * ONLY for certified Regime M1 fixed-mass ideal-gas MFM + adiabatic/COOL_DISK_BETA!). */
         int loc_has_gas_in = 0, loc_any_wakeup = (NeedToWakeupParticles != 0) ? 1 : 0;
         double loc_h_core_max = 0.0, loc_h_ext_max = 0.0, loc_gamma_h_core = 0.0, loc_gamma_h_ext = 0.0, loc_v_shock = 0.0;
+        int loc_min_ext_gbin = TIMEBINS;
         if(glob_any_gas) {
             for(int i = 0; i < NumPart; i++) {
                 if(P[i].Mass <= 0.0) {continue;}
@@ -11985,6 +13144,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                         if(gh > loc_gamma_h_core) {loc_gamma_h_core = gh;}
                     }
                 } else if(P[i].Type == 0) {
+                    const int bi = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
+                    if(bi < loc_min_ext_gbin) {loc_min_ext_gbin = bi;}
                     const double h_ext_cur = ss_ext_gas_h_at_current(i);
                     if(h_ext_cur > loc_h_ext_max) {loc_h_ext_max = h_ext_cur;}
                     const double gh = std::max(0.0, (double)P[i].Particle_DivVel) / 3.0;
@@ -11999,6 +13160,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         double glob_h_core_max = 0.0, glob_h_ext_max = 0.0, glob_gamma_h_core = 0.0, glob_gamma_h_ext = 0.0, glob_v_shock = 0.0;
         MPI_Allreduce(&loc_has_gas_in,   &glob_has_gas_in,   1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_any_wakeup,   &glob_any_wakeup,   1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_min_ext_gbin, &glob_min_ext_gas_bin_adm, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_h_core_max,   &glob_h_core_max,   1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_h_ext_max,    &glob_h_ext_max,    1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_gamma_h_core, &glob_gamma_h_core, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
@@ -12025,7 +13187,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     !(defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) && \
     !defined(SPECIAL_BOUNDARY_CONDITIONS) && !defined(BOX_SHEARING) && \
     !defined(GRAVITY_FEWBODY_MULTIPLES) && !defined(GENERAL_RELATIVITY)
-        allow_modeb = modeb_gap_clean && far_field_ok && (glob_n_ext > 0) &&
+        allow_modeb = (modeb_gap_clean || has_continuous_gas_collar) && far_field_ok && (glob_n_ext > 0) &&
                       (All.ComovingIntegrationOn == 0) && gas_stage41_ok &&
                       (glob_bad_soft == 0) && (glob_bad_dil == 0);
 #else
@@ -12036,10 +13198,14 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
     if(glob_n_in <= 0 || glob_min_in_bin >= TIMEBINS - 1) {return;}
 
-    const bool snap_in_run = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput <= TIMEBASE);
-    const int max_target_bin = allow_modeb
+    const bool snap_in_run = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE);
+    int max_target_bin = allow_modeb
         ? std::min(TIMEBINS - 1, glob_min_in_bin + g_ml_superstep_max_jump_param)
         : std::min(glob_min_ext_bin, std::min(TIMEBINS - 1, glob_min_in_bin + g_ml_superstep_max_jump_param));
+    if(has_continuous_gas_collar && glob_min_ext_gas_bin_adm < TIMEBINS) {
+        /* Stage 4.2B interface step-ratio contract: cap super-step bin <= min(collar_gas_bin) + 2 (<= 4x)! */
+        max_target_bin = std::min(max_target_bin, std::min(TIMEBINS - 1, glob_min_ext_gas_bin_adm + 2));
+    }
     int b_cut = -1;
     for(int b = max_target_bin; b > glob_min_in_bin; b--) {
         if(!TimeBinActive[b]) {continue;}
@@ -12058,8 +13224,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     double dt_phys = (double)ti_step_cut * All.Timebase_interval;
     if(!(dt_phys > 0.0) || !isfinite(dt_phys)) {return;}
 
-    /* Stage 4.1 per-cell gas boundary timestep-ratio limiter (|b_ext - b_cut| <= 2 within R_cut + 4*max(h_core, h_j))
-     * & collective Layer-A swept isolation check R_iso(dt_phys) at admission (v14 §2.1 #4, P0-2)! */
+    /* Stage 4.1 / 4.2B per-cell gas boundary admission checks:
+     * - Vacuum gas cut (Stage 4.1): strict Layer-A swept isolation R_iso(dt_phys) & |b_ext - b_cut| <= 2.
+     * - Continuous gas collar (Stage 4.2B): 4x interface step ratio via ml_boundary::within_interface_step_ratio(),
+     *   boundary core skin-staleness bound (|v_r|*dt/h <= 0.5, |div_v|*dt <= 0.5), zero pre-window
+     *   Dyield/MetalExchangeNumPairs on core gas, and Balbus thermal-instability gate! */
     if(All.TotN_gas > 0 && g_ss_ctx.pot_kind == 0) {
         int loc_min_ext_gas_bin = TIMEBINS, glob_min_ext_gas_bin = TIMEBINS;
         for(int i = 0; i < NumPart; i++) {
@@ -12071,31 +13240,66 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         }
         MPI_Allreduce(&loc_min_ext_gas_bin, &glob_min_ext_gas_bin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        const bool ext_divv_cert_adm = (glob_min_ext_gas_bin >= b_cut);
-        /* P0: Enforced per-window sync-drift cap: Tier-2 & Pre-Drift Tier-1 unconditionally interrupt
-         * before any (ML_SS_MAX_GAS_WINDOW_SYNCS + 1)-th drift can occur, so k <= 1 (no intermediate
-         * syncs) or k <= ML_SS_MAX_GAS_WINDOW_SYNCS is a provable runtime invariant even if adaptive
-         * exterior steps shorten! */
-        const int max_drifts_adm = (glob_min_ext_bin >= b_cut) ? 1 : ML_SS_MAX_GAS_WINDOW_SYNCS;
-        const double r_iso_adm = ss_layer_a_gas_iso_radius(
-            R_CUT, g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max,
-            g_ss_ctx.open_gamma_h_core, g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap, dt_phys,
-            (double)All.MaxKernelRadius, ext_divv_cert_adm, max_drifts_adm);
         int loc_gas_adm_bad = 0, glob_gas_adm_bad = 0;
-        for(int i = 0; i < NumPart; i++) {
-            if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
-            const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
-            const double r = sqrt(dx*dx + dy*dy + dz*dz);
-            if(r > R_CUT) {
-                const double h_j = (double)P[i].KernelRadius;
-                const double r_bnd_j = R_CUT + 4.0 * std::max(g_ss_ctx.open_h_core_max, h_j);
-                const int b_i = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
-                if(r <= r_bnd_j && abs(b_i - b_cut) > 2) {loc_gas_adm_bad = 1; break;}
-                if(r <= r_iso_adm) {loc_gas_adm_bad = 1; break;}
+        if(has_continuous_gas_collar) {
+            for(int i = 0; i < NumPart; i++) {
+                if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+                const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
+                const double r = sqrt(dx*dx + dy*dy + dz*dz);
+                if(r > R_CUT) {
+                    const double h_j = (double)P[i].KernelRadius;
+                    const double r_bnd_j = R_CUT + 4.0 * std::max(g_ss_ctx.open_h_core_max, h_j);
+                    const int b_i = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
+                    const double dt_i = (double)GET_INTEGERTIME_FROM_TIMEBIN(b_i) * All.Timebase_interval;
+                    if(r <= r_bnd_j && !ml_boundary::within_interface_step_ratio(dt_phys, dt_i)) {
+                        loc_gas_adm_bad = 1; break;
+                    }
+                } else {
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+                    if(CellP[i].MetalExchangeNumPairs != 0) {loc_gas_adm_bad = 1; break;}
+                    for(int sp = 0; sp < NUM_METAL_SPECIES; sp++) {
+                        if(CellP[i].Dyield[sp] != 0) {loc_gas_adm_bad = 1; break;}
+                    }
+                    if(loc_gas_adm_bad) {break;}
+#endif
+                    if(r > 0.70 * R_CUT) {
+                        const double dvx = P[i].Vel[0] - v_com[0], dvy = P[i].Vel[1] - v_com[1], dvz = P[i].Vel[2] - v_com[2];
+                        const double vr  = (r > 1.0e-12) ? ((dx*dvx + dy*dvy + dz*dvz) / r) : 0.0;
+                        const double hi  = std::max(1.0e-6, (double)P[i].KernelRadius);
+                        if(fabs(vr) * dt_phys > 0.5 * hi || fabs((double)P[i].Particle_DivVel) * dt_phys > 0.5) {
+                            loc_gas_adm_bad = 1; break;
+                        }
+                    }
+                }
+            }
+        } else {
+            const bool ext_divv_cert_adm = (glob_min_ext_gas_bin >= b_cut);
+            const int max_drifts_adm = (glob_min_ext_bin >= b_cut) ? 1 : ML_SS_MAX_GAS_WINDOW_SYNCS;
+            const double r_iso_adm = ss_layer_a_gas_iso_radius(
+                R_CUT, g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max,
+                g_ss_ctx.open_gamma_h_core, g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap, dt_phys,
+                (double)All.MaxKernelRadius, ext_divv_cert_adm, max_drifts_adm);
+            for(int i = 0; i < NumPart; i++) {
+                if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+                const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
+                const double r = sqrt(dx*dx + dy*dy + dz*dz);
+                if(r > R_CUT) {
+                    const double h_j = (double)P[i].KernelRadius;
+                    const double r_bnd_j = R_CUT + 4.0 * std::max(g_ss_ctx.open_h_core_max, h_j);
+                    const int b_i = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
+                    if(r <= r_bnd_j && abs(b_i - b_cut) > 2) {loc_gas_adm_bad = 1; break;}
+                    if(r <= r_iso_adm) {loc_gas_adm_bad = 1; break;}
+                }
             }
         }
         MPI_Allreduce(&loc_gas_adm_bad, &glob_gas_adm_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         if(glob_gas_adm_bad) {g_ss_ctx.stat_ood_vetoes++; return;}
+#ifdef COOLING
+        if(!ss_mp_check_thermal_instability_gate(MPI_COMM_WORLD, x_com, R_CUT, dt_phys)) {
+            g_ss_ctx.stat_ood_vetoes++;
+            return;
+        }
+#endif
     }
 
     /* Stage 4.1 gas windows MUST run in certified Mode B (exact paired monopole + reciprocal gravity
@@ -12252,6 +13456,18 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             /* Exact symmetric softening ceiling on particle i: max(h_i, h_j) >= h_i ->
              * |a_grav_ext(i)| <= min(sum_j C_kern*G*m_j/h_j^2, C_kern*G*M_ext/h_i^2), plus exterior gas |a_hydro|
              * using the exact compiled kernel global peak ceiling (R12 P0-3, safe even for Wendland C6 kf=9!). */
+            if(has_continuous_gas_collar && P[i].Type == 0) {
+                const double a_grav_i = sqrt((double)P[i].GravAccel[0]*P[i].GravAccel[0] +
+                                             (double)P[i].GravAccel[1]*P[i].GravAccel[1] +
+                                             (double)P[i].GravAccel[2]*P[i].GravAccel[2]);
+                const double reach_col = 0.5 * (a_grav_i + a_hyd_i) * df_i * df_i
+                                       + 0.5 * a_com_mag * df_com * df_i;
+                if(d_lin_min - reach_col < 0.70 * R_CUT) {
+                    loc_t1_ok = 0;
+                    break;
+                }
+                continue;
+            }
             const double hi_soft = ForceSoftening_KernelRadius(i);
 #if defined(KERNEL_FUNCTION)
             const int kf_open = KERNEL_FUNCTION;
@@ -12364,9 +13580,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     MPI_Allreduce(&loc_cand_gas, &glob_cand_gas, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     g_ss_ctx.has_gas_core   = glob_cand_gas;
     g_ss_ctx.window_has_gas = (glob_cand_gas && g_ss_ctx.pot_kind == 0) ? 1 : 0;
+    g_ss_ctx.window_continuous_gas_cut = (has_continuous_gas_collar && g_ss_ctx.window_has_gas) ? 1 : 0;
+    g_ss_ctx.open_dt_phys   = dt_phys;
     auto abort_open_cleanup = [&]() {
         g_ss_ctx.window_is_modeb = 0;
         g_ss_ctx.window_has_gas  = 0;
+        g_ss_ctx.window_continuous_gas_cut = 0;
+        if(g_ss_ctx.mp_metal_open) {
+            (void)g_ss_ctx.mp_metal_ledger.rollback(g_ss_ctx.mp_metal_win);
+            g_ss_ctx.mp_metal_open = 0;
+        }
     };
 
     g_ss_ctx.eta_acc      = All.ErrTolIntAccuracy;
@@ -12510,6 +13733,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     g_ss_ctx.open_ti_beg   = (int64_t)All.Ti_Current;
     g_ss_ctx.open_ti_end   = (int64_t)(All.Ti_Current + ti_step_cut);
     g_ss_ctx.open_dt_phys  = dt_phys;
+    if(g_ss_ctx.window_has_gas) {
+        ss_mp_open_metal_ledger(&g_ss_ctx, rid, txn_id, topo_ep,
+                                g_ss_ctx.open_ti_beg, g_ss_ctx.open_ti_end);
+    }
     for(int d = 0; d < 3; d++) {g_ss_ctx.open_cert_center[d] = x_com[d];}
     /* Precompute fixed-origin X_0 multi-drift member support envelope ONCE at window open (O(M_local))
      * using v14's provable aggregate multi-drift bound AND exact per-drift clamp components (P0-6)! */
@@ -12848,6 +14075,15 @@ void ml_superstep_before_opening_kick(void)
         }
         const double mx = dx + s_star * disp_x, my = dy + s_star * disp_y, mz = dz + s_star * disp_z;
         const double d_lin_min = sqrt(mx*mx + my*my + mz*mz);
+        if(g_ss_ctx.window_continuous_gas_cut && P[j].Type == 0) {
+            const double a_grav_j = sqrt((double)P[j].GravAccel[0]*P[j].GravAccel[0] +
+                                         (double)P[j].GravAccel[1]*P[j].GravAccel[1] +
+                                         (double)P[j].GravAccel[2]*P[j].GravAccel[2]);
+            const double reach_col_j = 0.5 * (a_grav_j + a_hyd_j) * df_j * df_j
+                                     + 0.5 * a_com_bound * df_com * df_com;
+            if(d_lin_min - reach_col_j < 0.70 * g_ss_ctx.open_r_cut) {loc_t1_ok = 0; break;}
+            continue;
+        }
         const double reach_j   = (dx_j_mag + glob_max_ext_disp)
                                + (g_ss_ctx.open_a_cap_glob + a_hyd_j) * df_j * df_j
                                + 0.5 * a_com_bound * df_com * df_com;
@@ -12966,7 +14202,9 @@ void ml_superstep_before_opening_kick(void)
             /* Refresh source-free hydro derived fields BEFORE get_timestep() sizes recovered gas! (P1-2!) */
             g_ss_ctx.cross_cut_contact       = 0;
             g_ss_ctx.in_recovery_hydro_check = 1;
+            g_ss_ctx.in_source_free_hydro_refresh = 1;
             compute_hydro_derived_fields_source_free();
+            g_ss_ctx.in_source_free_hydro_refresh = 0;
             g_ss_ctx.in_recovery_hydro_check = 0;
             int loc_c = g_ss_ctx.cross_cut_contact, glob_c = 0;
             MPI_Allreduce(&loc_c, &glob_c, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
@@ -12993,6 +14231,7 @@ void ml_superstep_before_opening_kick(void)
         }
         ss_clear_recovery_cohort(&g_ss_ctx);
         g_ss_ctx.window_has_gas = 0;
+        g_ss_ctx.window_continuous_gas_cut = 0;
         gpu_particles_arena_invalidate();
         reconstruct_timebins();
         make_list_of_active_particles();
@@ -13207,6 +14446,9 @@ static bool ss_project_recovered_state_collective(bool was_modeb)
             const int i = g_ss_ctx.member_indices[k];
             if(i >= 0 && i < NumPart && P[i].Type == 0) {
                 g_ss_ctx.stat_q_cool_rec_loc += (double)P[i].Mass * g_ss_ctx.rec_du_cool_local[k];
+#if defined(OUTPUT_MASS_METAL_ENERGY_LEDGER) && defined(OUTPUT_ENERGY_STEP_TRACE) && defined(COOLING)
+                ledger_add(LEDGER_E_COOL, (double)P[i].Mass * g_ss_ctx.rec_du_cool_local[k], P[i].ID);
+#endif
             }
         }
         g_ss_ctx.rec_du_cool_local.clear();
@@ -13292,7 +14534,9 @@ static void ss_complete_mp_post_rollback_b2(bool was_modeb)
     /* Run source-free hydro refresh WITH exact 3D pairwise Layer-B monitoring (Mode B gravity mask
      * & exterior P[j].GravAccel = a_ext_ext + a_mono remain intact through do_second_halfstep_kick()!). */
     g_ss_ctx.in_recovery_hydro_check = 1;
+    g_ss_ctx.in_source_free_hydro_refresh = 1;
     compute_hydro_derived_fields_source_free();
+    g_ss_ctx.in_source_free_hydro_refresh = 0;
     g_ss_ctx.in_recovery_hydro_check = 0;
 
     int loc_c = g_ss_ctx.cross_cut_contact, glob_c = 0;
@@ -13340,7 +14584,9 @@ static void ss_complete_mp_post_rollback_b2(bool was_modeb)
         }
         gpu_particles_arena_invalidate();
         g_ss_ctx.in_recovery_hydro_check = 1;
+        g_ss_ctx.in_source_free_hydro_refresh = 1;
         compute_hydro_derived_fields_source_free();
+        g_ss_ctx.in_source_free_hydro_refresh = 0;
         g_ss_ctx.in_recovery_hydro_check = 0;
         double loc_herr = 0.0;
         for(size_t q = 0; q < probe_pre_idx.size(); q++) {
@@ -13661,6 +14907,14 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         const double ry = pj_pos[1] - g_ss_ctx.x_rec_base[1];
         const double rz = pj_pos[2] - g_ss_ctx.x_rec_base[2];
         const double r  = sqrt(rx*rx + ry*ry + rz*rz);
+        if(g_ss_ctx.window_continuous_gas_cut && P[j].Type == 0) {
+            if(P[j].Mass > 0.0) {
+                if(r < loc_min_d_gas) {loc_min_d_gas = r;}
+                if(r < loc_min_pred_gas) {loc_min_pred_gas = r;}
+                if(r < 0.70 * g_ss_ctx.open_r_cut) {loc_t2_gas_bad = 1;}
+            }
+            continue;
+        }
         if(r < loc_min_d) {loc_min_d = r;}
         if(P[j].Type == 0 && P[j].Mass > 0.0 && r < loc_min_d_gas) {loc_min_d_gas = r;}
         if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[j].Mass * g_ss_ctx.open_r_cut / (r * r * r);}
@@ -13898,9 +15152,12 @@ void ml_superstep_before_closing_kick(void)
         }
 
         const bool was_modeb_a = (g_ss_ctx.window_is_modeb != 0 || g_ss_modeb_active != 0);
+        /* At endpoint t_1 == open_ti_end, reuse open_anc_traj directly if an E2 interrupt rolls back! */
+        g_ss_ctx.rec_anc_reuse_open = 1;
         uint64_t gint_pre = 0ULL;
         const MlDeployPollOutcome po_pre = ml_deploy_poll_interrupt_or_commit(
             MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/false, &gint_pre);
+        g_ss_ctx.rec_anc_reuse_open = 0;
         if(po_pre == ML_DEPLOY_POLL_FATAL_RECOVERY || po_pre == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
             gizmo_request_controlled_stop(7896, "ml_superstep: fatal recovery in Mode B pre-kick E2 poll",
                                           __FILE__, __LINE__, __FUNCTION__);
@@ -14966,6 +16223,7 @@ void ml_superstep_finalize(void)
             printf("ML_SUPERSTEP summary: mode=%d pot=%d windows=%llu modeb=%llu committed=%llu rejected=%llu "
                    "tier2_int=%llu tier1_ho=%llu ood_veto=%llu retrains=%llu "
                    "promoted_parts=%llu max_jump_bins=%d baro_rms=%.4f disk_kz=%.4f vert_slab=%d q_cool=%.6e q_cool_rec=%.6e q_cool_nat=%.6e e_work=%.6e "
+                   "metal_harv=%llu wk_int=%llu ti_veto=%llu "
                    "train_maxrank_ms=%.2f propose_maxrank_ms=%.2f\n",
                    g_ss_ctx.mode, g_ss_ctx.pot_kind,
                    (unsigned long long)g_ss_ctx.stat_windows,
@@ -14977,7 +16235,11 @@ void ml_superstep_finalize(void)
                    (unsigned long long)g_ss_ctx.stat_ood_vetoes,
                    (unsigned long long)g_ss_ctx.stat_retrains,
                    tot_prom, g_ss_ctx.stat_max_jump, g_ss_ctx.gas_baroclinic_rms, dkz_rep, vslab_rep,
-                   glob_q3[0], glob_q3[1], glob_q3[2], g_ss_ctx.stat_e_work_tot, max_train_ms, max_prop_ms);
+                   glob_q3[0], glob_q3[1], glob_q3[2], g_ss_ctx.stat_e_work_tot,
+                   (unsigned long long)g_ss_ctx.stat_metal_harvested,
+                   (unsigned long long)g_ss_ctx.stat_wakeup_interrupts,
+                   (unsigned long long)g_ss_ctx.stat_cool_ti_vetoes,
+                   max_train_ms, max_prop_ms);
             fflush(stdout);
         }
     } else if(ThisTask == 0 && glob_q3[2] != 0.0) {

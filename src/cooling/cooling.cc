@@ -18,6 +18,9 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
 #endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 #ifdef HYDRO_MULTIFLUID_DM_COOLING
 /* DMCoolTables OWNER (mirrors the CoolTables pattern below at line ~94 for
@@ -1057,6 +1060,9 @@ void cooling_parent_routine(void)
     int cool_map_on_device = 0;
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && !defined(GALSF_FB_TURNOFF_COOLING)
     if(n_act_all > 0
+#ifdef ML_SUPERSTEP
+       && !ml_superstep_has_cooling_suppression()
+#endif
        && gizmo_particle_storage_device_reads_in_place()
        && !gizmo_gpu_default_space_is_host()
        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_act_all))
@@ -1139,6 +1145,14 @@ void cooling_parent_routine(void)
             for(size_t k = b0; k < b1; k++) {
                 const int i = act_ptr[k];
                 if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+#ifdef ML_SUPERSTEP
+                if(ml_superstep_is_cooling_suppressed(i)) {
+#ifndef COOLING_OPERATOR_SPLIT
+                    CellP[i].CoolingIsOperatorSplitThisTimestep = 1;
+#endif
+                    continue;
+                }
+#endif
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
                 if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;}
 #endif
@@ -1172,6 +1186,14 @@ void cooling_parent_routine(void)
         for (int i : ActiveParticleList)
         {
             if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+#ifdef ML_SUPERSTEP
+            if(ml_superstep_is_cooling_suppressed(i)) {
+#ifndef COOLING_OPERATOR_SPLIT
+                CellP[i].CoolingIsOperatorSplitThisTimestep = 1;
+#endif
+                continue;
+            }
+#endif
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
             if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
 #endif
@@ -8746,3 +8768,120 @@ int transport_substep_kick_prepare_round(int, int, int, const struct transport_s
 #else
 extern "C" int transport_substep_kick_pool_trim_if_idle(void) {return 0;}
 #endif /* TRANSPORT_SUBCYCLE */
+
+#if defined(ML_SUPERSTEP) && defined(COOLING)
+bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
+                                 const double *u_in, const double *rho_in,
+                                 const double *dt_in, const double *ne_in,
+                                 double *u_out, double *ne_out,
+                                 double *net_cool_rate_out, double *dlnL_dlnT_out)
+{
+#if defined(CHIMES) || defined(COOL_GRACKLE)
+    (void)n_cells; (void)p_idx; (void)u_in; (void)rho_in; (void)dt_in; (void)ne_in;
+    (void)u_out; (void)ne_out; (void)net_cool_rate_out; (void)dlnL_dlnT_out;
+    return false;
+#else
+    if(n_cells <= 0) {return true;}
+    if(!p_idx || !u_in || !rho_in) {return false;}
+    int ok_all = 1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) reduction(&:ok_all) if(n_cells >= 32)
+#endif
+    for(int k = 0; k < n_cells; k++) {
+        const int i = p_idx[k];
+        if(i < 0 || i >= N_gas || P[i].Type != 0 || P[i].Mass <= 0.0) {
+            ok_all = 0;
+            continue;
+        }
+        struct particle_data p_tmp = P[i];
+        struct gas_cell_data c_tmp = CellP[i];
+        const double u0 = DMAX((double)All.MinEgySpec, u_in[k]);
+        const double rho_phys = rho_in[k] * All.cf_a3inv;
+        const double dt_k = dt_in ? dt_in[k] : 0.0;
+        const double ne_g = ne_in ? ne_in[k] : (double)c_tmp.Ne;
+        if(!isfinite(u0) || !isfinite(rho_phys) || !(rho_phys > 0.0) ||
+           !isfinite(dt_k) || dt_k < 0.0 || !isfinite(ne_g)) {
+            ok_all = 0;
+            continue;
+        }
+        c_tmp.InternalEnergy = u0;
+        c_tmp.InternalEnergyPred = u0;
+        c_tmp.Density = rho_in[k];
+        c_tmp.DtInternalEnergy = 0.0;
+        c_tmp.Ne = ne_g;
+#ifndef COOLING_OPERATOR_SPLIT
+        c_tmp.CoolingIsOperatorSplitThisTimestep = 1;
+#endif
+        double ne_eval = ne_g;
+        if(u_out) {
+            CoolingShockDebit sd{};
+            double unew = u0;
+            if(dt_k > 0.0) {
+                unew = DoCooling(u0, rho_phys, dt_k, ne_g, &ne_eval, 0, &p_tmp, &c_tmp, sd, nullptr);
+            }
+            if(!isfinite(unew) || !(unew > 0.0)) {
+                ok_all = 0;
+                continue;
+            }
+            u_out[k] = DMAX((double)All.MinEgySpec, unew);
+        }
+        if(ne_out) {
+            ne_out[k] = isfinite(ne_eval) ? ne_eval : ne_g;
+        }
+        if(net_cool_rate_out || dlnL_dlnT_out) {
+            double ne_r = ne_g;
+            const double L0 = GetNetCoolingRate(u0, rho_phys, ne_g, &ne_r, 0, &p_tmp, &c_tmp);
+            if(net_cool_rate_out) {net_cool_rate_out[k] = isfinite(L0) ? L0 : 0.0;}
+            if(dlnL_dlnT_out) {
+                double slope = 2.0; /* stable default when not net cooling */
+                if(isfinite(L0) && L0 > 0.0) {
+                    const double eps_u = 0.05;
+                    const double u_lo = DMAX((double)All.MinEgySpec, u0 * (1.0 - eps_u));
+                    const double u_hi = u0 * (1.0 + eps_u);
+                    if(u_hi > u_lo * (1.0 + 1.0e-6)) {
+                        double ne_lo = ne_r, ne_hi = ne_r;
+                        const double L_lo = GetNetCoolingRate(u_lo, rho_phys, ne_r, &ne_lo, 0, &p_tmp, &c_tmp);
+                        const double L_hi = GetNetCoolingRate(u_hi, rho_phys, ne_r, &ne_hi, 0, &p_tmp, &c_tmp);
+                        if(isfinite(L_lo) && isfinite(L_hi) && L_lo > 0.0 && L_hi > 0.0) {
+                            slope = log(L_hi / L_lo) / log(u_hi / u_lo);
+                        }
+                    }
+                }
+                dlnL_dlnT_out[k] = isfinite(slope) ? slope : 2.0;
+            }
+        }
+    }
+    return ok_all != 0;
+#endif
+}
+
+void ml_cooling_refresh_cells(int n_cells, const int *p_idx)
+{
+#if defined(CHIMES) || defined(COOL_GRACKLE)
+    (void)n_cells; (void)p_idx;
+#else
+    if(n_cells <= 0 || !p_idx) {return;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_cells >= 64)
+#endif
+    for(int k = 0; k < n_cells; k++) {
+        const int i = p_idx[k];
+        if(i < 0 || i >= N_gas || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+        const double u_cur = DMAX((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+        CellP[i].InternalEnergy = u_cur;
+        CellP[i].InternalEnergyPred = u_cur;
+#ifndef COOLING_OPERATOR_SPLIT
+        CellP[i].CoolingIsOperatorSplitThisTimestep = 1;
+#endif
+        double mu_g = 1.0, ne_g = (double)CellP[i].Ne, nH0_g = 0.0, nHp_g = 0.0;
+        const double T_cur = ThermalProperties(u_cur, CellP[i].Density * All.cf_a3inv, i,
+                                               &mu_g, &ne_g, &nH0_g, &nHp_g, P, CellP);
+        if(isfinite(ne_g) && ne_g >= 0.0) {CellP[i].Ne = ne_g;}
+        if(isfinite(nH0_g) && nH0_g >= 0.0) {CellP[i].HI = nH0_g;}
+        if(isfinite(mu_g) && mu_g > 0.0) {CellP[i].MeanMolecularWeight = mu_g;}
+        if(isfinite(T_cur) && T_cur > 0.0) {CellP[i].Temperature = T_cur;}
+        set_eos_pressure(i, P, CellP);
+    }
+#endif
+}
+#endif /* ML_SUPERSTEP && COOLING */

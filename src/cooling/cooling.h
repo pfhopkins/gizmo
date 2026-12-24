@@ -39,3 +39,11 @@ void   MakeCoolingTable(void);
 void   ReadIonizeParams(const char *fname);
 void   SetZeroIonization(void);
 #endif
+#if defined(ML_SUPERSTEP) && defined(COOLING)
+bool   ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
+                                   const double *u_in, const double *rho_in,
+                                   const double *dt_in, const double *ne_in,
+                                   double *u_out, double *ne_out,
+                                   double *net_cool_rate_out, double *dlnL_dlnT_out);
+void   ml_cooling_refresh_cells(int n_cells, const int *p_idx);
+#endif

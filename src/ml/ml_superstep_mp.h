@@ -47,6 +47,8 @@ struct Stage41ConfigFlags
     bool unowned_ags_solid_sub  = false; /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE, EOS_TYPES_DEFAULTGAS_AND_SOLIDS, BOX_SHEARING, TRANSPORT_SUBCYCLE */
     bool unowned_grav_domain    = false; /* PMGRID, PERIODIC, FREEZE_HYDRO, GRAVITY_ANALYTIC, SINGLE_STAR_TIMESTEPPING, GENERAL_RELATIVITY, SPECIAL_BOUNDARY_CONDITIONS, HERMITE, FEWBODY */
     bool cool_disk_beta         = false;
+    bool cool_tabulated         = false; /* COOLING + COOL_METAL_LINES_BY_SPECIES (owned in Stage 4.2B) */
+    bool metals_turb_diff       = false; /* METALS + TURB_DIFF_METALS + METALS_EXACT_PAIRWISE_EXCHANGE (owned in Stage 4.2B) */
     bool comoving               = false;
     bool any_wakeup             = false;
     int  max_boundary_db        = 0;
@@ -71,8 +73,9 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
 #if defined(EOS_GENERAL)
     f.eos_general = true;
 #endif
-#if defined(DM_HEATING) || defined(COOLING) || defined(COOL_PLANET_HEATING) || \
-    defined(NUCLEAR_NETWORK) || defined(CBE_INTEGRATOR_COLLISIONS)
+#if defined(DM_HEATING) || defined(COOL_PLANET_HEATING) || \
+    defined(NUCLEAR_NETWORK) || defined(CBE_INTEGRATOR_COLLISIONS) || \
+    defined(CHIMES) || defined(COOL_GRACKLE) || defined(COOL_MOLECFRAC_NONEQM)
     f.unowned_thermal = true;
 #endif
 #if defined(MAGNETIC) || defined(RADTRANSFER) || defined(GALSF) || \
@@ -80,9 +83,9 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     defined(COSMIC_RAYS)
     f.unowned_mhd_rt_fb = true;
 #endif
-#if defined(METALS) || defined(TURB_DIFF_METALS) || defined(TURB_DIFF_ENERGY) || \
-    defined(TURB_DIFF_VELOCITY) || defined(TURB_DIFF_MASS) || defined(TURB_DIFFUSION) || \
-    defined(TURB_DIFF_DYNAMIC) || defined(CONDUCTION) || defined(VISCOSITY)
+#if defined(TURB_DIFF_ENERGY) || defined(TURB_DIFF_VELOCITY) || defined(TURB_DIFF_MASS) || \
+    (defined(TURB_DIFFUSION) && !defined(TURB_DIFF_METALS)) || defined(TURB_DIFF_DYNAMIC) || \
+    defined(CONDUCTION) || defined(VISCOSITY) || defined(METALS_NON_LOCAL_EXCHANGE)
     f.unowned_diff_metals = true;
 #endif
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) || defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS) || \
@@ -101,7 +104,33 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
 #ifdef COOL_DISK_BETA
     f.cool_disk_beta = true;
 #endif
+#ifdef COOLING
+    f.cool_tabulated = true;
+#endif
+#if defined(METALS) || defined(TURB_DIFF_METALS) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    f.metals_turb_diff = true;
+#endif
     return f;
+}
+
+/* Regularized log-ratio thermal coordinate xi(u) = ln((max(u, u_min) - u_min + eps*u_min) / u_min)
+ * (strictly finite at u == u_min and asymptotically log(u/u_min) at large u; Stage 4.2B SSOT). */
+constexpr double MP_COOL_XI_EPS = 1.0e-3;
+
+static inline double mp_cool_u_to_xi(double u, double u_min)
+{
+    const double u_fl = (u_min > 1.0e-30 && std::isfinite(u_min)) ? u_min : 1.0e-30;
+    const double u_c  = (std::isfinite(u) && u > u_fl) ? u : u_fl;
+    return log((u_c - u_fl + MP_COOL_XI_EPS * u_fl) / u_fl);
+}
+
+static inline double mp_cool_xi_to_u(double xi, double u_min)
+{
+    const double u_fl = (u_min > 1.0e-30 && std::isfinite(u_min)) ? u_min : 1.0e-30;
+    if(!std::isfinite(xi)) {return u_fl;}
+    const double xi_c = std::max(-20.0, std::min(40.0, xi));
+    const double u = u_fl * (exp(xi_c) + 1.0 - MP_COOL_XI_EPS);
+    return (std::isfinite(u) && u > u_fl) ? u : u_fl;
 }
 
 /* ============================================================================
@@ -287,7 +316,8 @@ static inline bool project_collective_conservation_core(
     const double (*x1)[3], double (*v1)[3], double *u1, const double *w1_grav, const double *du_cool,
     const double x_c0[3], const double v_c0[3], const double x_c1[3],
     const double p_rec_target[3], double e_work_target,
-    bool axisym_z, double u_min, MPI_Comm comm)
+    bool axisym_z, double u_min, MPI_Comm comm,
+    bool allow_kinetic_closure = false)
 {
     int loc_fin = (std::isfinite(p_rec_target[0]) && std::isfinite(p_rec_target[1]) &&
                    std::isfinite(p_rec_target[2]) && std::isfinite(e_work_target) &&
@@ -440,6 +470,27 @@ static inline bool project_collective_conservation_core(
             fflush(stdout);
         }
         return false;
+    }
+    if(allow_kinetic_closure) {
+        /* Radiatively cooled continuous-cut regime (U1 << |E0|): absorb small mechanical residual
+         * (strictly <= 2% of |E0|) via COM-frame velocity scaling v1 = V_c1 + alpha*(v1 - V_c1),
+         * conserving P_tgt and E_tgt to machine precision WITHOUT corrupting cold gas u1! */
+        double loc_trel = 0.0, glob_trel = 0.0;
+        for(int k = 0; k < n_local; k++) {
+            const double rx = v1[k][0] - V_c1[0], ry = v1[k][1] - V_c1[1], rz = v1[k][2] - V_c1[2];
+            loc_trel += 0.5 * m_arr[k] * (rx*rx + ry*ry + rz*rz);
+        }
+        MPI_Allreduce(&loc_trel, &glob_trel, 1, MPI_DOUBLE, MPI_SUM, comm);
+        const double fac2 = (glob_trel > 1.0e-30) ? (1.0 + dE_res / glob_trel) : -1.0;
+        if(fac2 > 0.85 && fac2 < 1.15 && std::isfinite(fac2)) {
+            const double alpha = sqrt(fac2);
+            for(int k = 0; k < n_local; k++) {
+                for(int d = 0; d < 3; d++) {
+                    v1[k][d] = V_c1[d] + alpha * (v1[k][d] - V_c1[d]);
+                }
+            }
+            return true;
+        }
     }
     const bool ok_slack = project_gas_energy_slack(
         u1, m_arr, is_gas, n_local, dE_res, u_min, E0_abs, comm);
@@ -643,6 +694,10 @@ static inline bool self_test_all(MPI_Comm comm)
         if(!stage41_admission_allowed(f)) {ok = 0;}
         f.cool_disk_beta = true;
         if(!stage41_admission_allowed(f)) {ok = 0;}
+        /* Stage 4.2B MP-3 tabulated COOLING + METALS + TURB_DIFF_METALS allowed */
+        f.cool_tabulated = true;
+        f.metals_turb_diff = true;
+        if(!stage41_admission_allowed(f)) {ok = 0;}
         /* Boundary db <= 2 allowed, db == 3 vetoed */
         f.max_boundary_db = 2;
         if(!stage41_admission_allowed(f)) {ok = 0;}
@@ -653,16 +708,24 @@ static inline bool self_test_all(MPI_Comm comm)
         f.any_wakeup = true;
         if(stage41_admission_allowed(f)) {ok = 0;}
         f.any_wakeup = false;
-        /* Static metal diffusion (METALS + TURB_DIFF_METALS in adiabatic MFM) MUST veto! */
+        /* Unowned diffusion (CONDUCTION / TURB_DIFF_ENERGY) MUST still veto! */
         f.unowned_diff_metals = true;
         if(stage41_admission_allowed(f)) {ok = 0;}
         f.unowned_diff_metals = false;
-        /* Unowned thermal (DM_HEATING) & TRANSPORT_SUBCYCLE MUST veto! */
+        /* Unowned thermal (DM_HEATING / CHIMES) & TRANSPORT_SUBCYCLE MUST veto! */
         f.unowned_thermal = true;
         if(stage41_admission_allowed(f)) {ok = 0;}
         f.unowned_thermal = false;
         f.unowned_ags_solid_sub = true;
         if(stage41_admission_allowed(f)) {ok = 0;}
+        /* Regularized log-ratio thermal coordinate round-trip & floor finiteness check */
+        const double umin_t = 1.0e-4;
+        const double xi_fl = mp_cool_u_to_xi(umin_t, umin_t);
+        const double u_fl_rt = mp_cool_xi_to_u(xi_fl, umin_t);
+        const double xi_hi = mp_cool_u_to_xi(12.345, umin_t);
+        const double u_hi_rt = mp_cool_xi_to_u(xi_hi, umin_t);
+        if(!std::isfinite(xi_fl) || fabs(u_fl_rt - umin_t) > 1.0e-12 * umin_t ||
+           !std::isfinite(xi_hi) || fabs(u_hi_rt - 12.345) / 12.345 > 1.0e-12) {ok = 0;}
     }
 
     /* Test 3: Native kernel_radius_drift_factor vs wrong e^-0.5 on strong compression AND
@@ -816,6 +879,15 @@ static inline bool self_test_all(MPI_Comm comm)
             if(project_collective_conservation_core(
                    4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_d, u1_d, w0_d, duc_d,
                    z3, z3, z3, z3, 0.0, /*axisym_z=*/true, 0.001, comm)) {ok = 0;}
+            /* (b2) Cooled kinetic closure preserves P_tgt, E_tgt, and cold u1 when enabled! */
+            {
+                double v1_k[4][3] = {{0, 1.422, 0}, {0, -1.422, 0}, {0, 0.705, 0}, {0, -0.705, 0}};
+                double u1_k[4]    = {0.00125, 0.00125, 0.00125, 0.00125};
+                if(!project_collective_conservation_core(
+                       4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_k, u1_k, w0_d, duc_d,
+                       z3, z3, z3, z3, 0.0, /*axisym_z=*/false, 0.001, comm, /*allow_kinetic_closure=*/true)) {ok = 0;}
+                if(fabs(u1_k[0] - 0.00125) > 1.0e-15) {ok = 0;}
+            }
             /* Signed |E0| test: T0=2.0, W0=-2.2, U0=0.4 -> E0=+0.2 (|E0|=0.2, sum=4.6); dE_res=-0.01 (5% of |E0|, 0.2% of sum) -> VETO! */
             const double w_sgn[2] = {-1.1, -1.1}, u_sgn0[2] = {0.2, 0.2};
             double v_sgn1[2][3] = {{0.0, 1.4142135623730951, 0.0}, {0.0, -1.4142135623730951, 0.0}};

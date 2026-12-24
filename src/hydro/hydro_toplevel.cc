@@ -19,6 +19,9 @@
 #include "../mesh/neighbor_list.h"
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 /*! \file hydro_toplevel.c
  *  \brief This contains the "primary" hydro loop, where the hydro fluxes are computed.
@@ -469,6 +472,9 @@ void hydro_final_operations_and_cleanup(void)
     static long long n_floored = 0; static double mass_floored = 0; /* since the last report */
     long long n_fl = 0; double m_fl = 0;
     const int *touched = NULL; const int n_touched = metal_exchange_take_touched(&touched), n_loop = (n_touched >= 0) ? n_touched : N_gas;
+#ifdef ML_SUPERSTEP
+    ml_superstep_harvest_metal_exchange(touched, n_touched);
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:n_fl,m_fl)
 #endif
