@@ -19,6 +19,7 @@
  * ============================================================================ */
 
 #include <Kokkos_Core.hpp>
+#include <mpi.h>
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -422,13 +423,15 @@ static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
  * matching gradient_functions.h:319,348,1441-1466 (P2-A). */
 static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
                                          struct gas_cell_data *C_sub,
-                                         const MlRtCsrGraph &g)
+                                         const MlRtCsrGraph &g,
+                                         const std::vector<uint8_t> *active_mask = nullptr)
 {
     const int n_core = g.n_core;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(n_core >= 64)
 #endif
     for(int i = 0; i < n_core; i++) {
+        if(active_mask && !(*active_mask)[(size_t)i]) {continue;}
         if(!(P_sub[i].Mass > 0.0) || !(C_sub[i].Density > 0.0)) {continue;}
         const double V_i_inv = (double)C_sub[i].Density / (double)P_sub[i].Mass;
         const double hi = std::max(1.0e-30, (double)P_sub[i].KernelRadius);
@@ -575,7 +578,9 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
                                               struct gas_cell_data *C_sub,
                                               int n_core,
                                               const std::vector<MlRtSrcWire> &srcs,
-                                              double dt_sub)
+                                              double dt_sub,
+                                              const std::vector<uint8_t> *active_mask = nullptr,
+                                              const std::vector<double> *cell_dt = nullptr)
 {
 #ifdef RT_SOURCE_INJECTION
     const int n_src = (int)srcs.size();
@@ -591,11 +596,7 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
         loc.KernelRadius = (MyFloat)srcs[(size_t)s].h;
         loc.KernelSum_Around_RT_Source = (MyFloat)srcs[(size_t)s].h_sum;
         for(int k = 0; k < N_RT_FREQ_BINS; k++) {
-#ifdef RT_INJECT_PHOTONS_DISCRETELY
-            loc.Luminosity[k] = (MyFloat)(srcs[(size_t)s].lum_rate[k] * dt_sub);
-#else
             loc.Luminosity[k] = (MyFloat)(srcs[(size_t)s].lum_rate[k]);
-#endif
         }
 #ifdef RT_EVOLVE_FLUX
         loc.Vel = rt_make_vec3<MyFloat>((MyFloat)srcs[(size_t)s].vel[0],
@@ -616,12 +617,15 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
 #pragma omp parallel for schedule(static) if(n_core >= 64)
 #endif
     for(int j = 0; j < n_core; j++) {
+        if(active_mask && !(*active_mask)[(size_t)j]) {continue;}
         if(P_sub[j].Type != 0 || !(P_sub[j].Mass > 0.0)) {continue;}
+        const double dt_j = cell_dt ? (*cell_dt)[(size_t)j] : dt_sub;
+        if(!(dt_j > 0.0)) {continue;}
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
         for(int k = 0; k < N_RT_FREQ_BINS; k++) {C_sub[j].Rad_Je[k] = 0;}
 #endif
         for(int s = 0; s < n_src; s++) {
-            const RtSrcLocalIn &loc = locals[(size_t)s];
+            RtSrcLocalIn loc = locals[(size_t)s];
             if(!(loc.KernelSum_Around_RT_Source > 0.0) || !(loc.KernelRadius > 0.0)) {continue;}
             double dx = (double)loc.Pos[0] - (double)P_sub[j].Pos[0];
             double dy = (double)loc.Pos[1] - (double)P_sub[j].Pos[1];
@@ -629,12 +633,18 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
             rt_wrap_delta(dx, dy, dz);
             const double r2 = dx*dx + dy*dy + dz*dz;
             if(r2 >= (double)loc.KernelRadius * (double)loc.KernelRadius || r2 <= 0.0) {continue;}
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
+            for(int k = 0; k < N_RT_FREQ_BINS; k++) {loc.Luminosity[k] = (MyFloat)(srcs[(size_t)s].lum_rate[k] * dt_j);}
+#endif
+#if defined(RT_REPROCESS_INJECTED_PHOTONS) && defined(RT_CHEM_PHOTOION)
+            loc.Dt = dt_j;
+#endif
             const Vec3<double> dp = rt_make_vec3(dx, dy, dz);
             (void)rt_source_injection_pair_body(loc, P_sub[j], C_sub[j], r2, dp);
         }
     }
 #else
-    (void)P_sub; (void)C_sub; (void)n_core; (void)srcs; (void)dt_sub;
+    (void)P_sub; (void)C_sub; (void)n_core; (void)srcs; (void)dt_sub; (void)active_mask; (void)cell_dt;
 #endif
 }
 
@@ -966,8 +976,8 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
                 cdt[(size_t)i] = 0.0;
             }
         }
-        rt_refresh_compact_gradients(P_sub, C_sub, g);
-        rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base);
+        rt_refresh_compact_gradients(P_sub, C_sub, g, &act);
+        rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
         rt_eval_compact_flux_pass(P_sub, C_sub, g, act, cdt, track_ghost_return, ghost_dE);
 
         const bool do_cool_now = (((step + 1) % cool_stride) == 0) || (step == n_pow2 - 1);
@@ -1600,6 +1610,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
     std::vector<int> ext_ghost_local;
     double h_cut_max_loc = 0.0;
     double max_disp_over_h_loc = 0.0;
+    double max_rad_disp_over_h_loc = 0.0;
     std::vector<uint8_t> is_core_local((size_t)std::max(1, N_gas), 0u);
     for(int g = 0; g < n_core_gas_loc; g++) {
         const int i = core_gas_idx[g];
@@ -1614,17 +1625,38 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             rt_wrap_delta(dx, dy, dz);
             const double disp_h = sqrt(dx*dx + dy*dy + dz*dz) / hi;
             if(disp_h > max_disp_over_h_loc) {max_disp_over_h_loc = disp_h;}
+            /* Radial displacement relative to x_cut distinguishes pure orbital rotation from collapse/expansion */
+            double rx0 = (double)P[i].Pos[0] - x_cut[0], ry0 = (double)P[i].Pos[1] - x_cut[1], rz0 = (double)P[i].Pos[2] - x_cut[2];
+            double rx1 = core_pos_end[g * 3 + 0] - x_cut[0], ry1 = core_pos_end[g * 3 + 1] - x_cut[1], rz1 = core_pos_end[g * 3 + 2] - x_cut[2];
+            rt_wrap_delta(rx0, ry0, rz0);
+            rt_wrap_delta(rx1, ry1, rz1);
+            const double dr_h = std::fabs(sqrt(rx1*rx1 + ry1*ry1 + rz1*rz1) - sqrt(rx0*rx0 + ry0*ry0 + rz0*rz0)) / hi;
+            if(dr_h > max_rad_disp_over_h_loc) {max_rad_disp_over_h_loc = dr_h;}
         }
     }
 
-    double glob_scalars[2] = {0.0, 0.0};
-    double loc_scalars[2]  = {h_cut_max_loc, max_disp_over_h_loc};
-    MPI_Allreduce(loc_scalars, glob_scalars, 2, MPI_DOUBLE, MPI_MAX, comm);
-    const double h_cut_max       = glob_scalars[0];
-    const double max_disp_over_h = glob_scalars[1];
+    double glob_scalars[3] = {0.0, 0.0, 0.0};
+    double loc_scalars[3]  = {h_cut_max_loc, max_disp_over_h_loc, max_rad_disp_over_h_loc};
+    MPI_Allreduce(loc_scalars, glob_scalars, 3, MPI_DOUBLE, MPI_MAX, comm);
+    const double h_cut_max           = glob_scalars[0];
+    const double max_disp_over_h     = glob_scalars[1];
+    const double max_rad_disp_over_h = glob_scalars[2];
 
-    /* P1-D fail-closed displacement cap (> 4.0 * h exceeds K_geo = 8 segments) */
-    if(max_disp_over_h > 4.0) {return false;}
+    /* P1-D displacement gate:
+     *  - General 3D motion (max_disp_over_h <= 4.0): use K_geo moving-mesh segments.
+     *  - Pure orbital rotation (max_disp_over_h > 4.0 && max_rad_disp_over_h <= 4.0):
+     *    solve on the Eulerian co-spatial mesh (K_geo = 1) and rotate Rad_Flux from r_hat_0 -> r_hat_end.
+     *  - True radial collapse/explosion (max_rad_disp_over_h > 4.0): fail-closed veto! */
+    const bool use_eulerian_rot_mesh = (max_disp_over_h > 4.0 && max_rad_disp_over_h <= 4.0);
+    if(max_disp_over_h > 4.0 && !use_eulerian_rot_mesh) {
+        if(rank == 0 && g_rt_ctx.stat_cap_vetoes < 6) {
+            printf("ML_OP_RT VETO reason=radial_disp max_disp_h=%.2f max_rad_disp_h=%.2f\n",
+                   max_disp_over_h, max_rad_disp_over_h);
+            fflush(stdout);
+        }
+        g_rt_ctx.stat_cap_vetoes++;
+        return false;
+    }
 
     if(!is_modeb) {
         const double r_ghost_max = r_cut + 2.0 * h_cut_max;
@@ -1808,8 +1840,8 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         }
     }
 
-    /* 5. Geometry segments (P1-D: K_geo <= 8; rebuild CSR + Density/NV_T + KernelSum on moved segments) */
-    const int K_geo = (max_disp_over_h > 0.5)
+    /* 5. Geometry segments (P1-D: K_geo <= 8 for general 3D motion; K_geo = 1 for co-spatial Eulerian rotation) */
+    const int K_geo = (!use_eulerian_rot_mesh && max_disp_over_h > 0.5)
                     ? std::max(1, std::min(ML_RT_MAX_GEO_SEGS, (int)std::ceil(max_disp_over_h / 0.5)))
                     : 1;
     const double dt_seg = dt_w / (double)K_geo;
@@ -2170,10 +2202,32 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             res_out.rad_e[(size_t)g_slot * (size_t)N_RT_FREQ_BINS + (size_t)kf]     = (double)C_sub[i].Rad_E_gamma[kf];
             res_out.rad_kappa[(size_t)g_slot * (size_t)N_RT_FREQ_BINS + (size_t)kf] = (double)C_sub[i].Rad_Kappa[kf];
 #ifdef RT_EVOLVE_FLUX
-            for(int d = 0; d < 3; d++) {
-                res_out.rad_flux[((size_t)g_slot * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + (size_t)d] =
-                    (double)C_sub[i].Rad_Flux[kf][d];
+            double fx = (double)C_sub[i].Rad_Flux[kf][0];
+            double fy = (double)C_sub[i].Rad_Flux[kf][1];
+            double fz = (double)C_sub[i].Rad_Flux[kf][2];
+            if(use_eulerian_rot_mesh) {
+                /* Rotate radial-azimuthal flux cleanly from opening angle phi_0 to closing angle phi_1 */
+                double rx0 = (double)glob_core[(size_t)i].p_row.Pos[0] - x_cut[0];
+                double ry0 = (double)glob_core[(size_t)i].p_row.Pos[1] - x_cut[1];
+                double rz0 = (double)glob_core[(size_t)i].p_row.Pos[2] - x_cut[2];
+                double rx1 = glob_core[(size_t)i].pos_end[0] - x_cut[0];
+                double ry1 = glob_core[(size_t)i].pos_end[1] - x_cut[1];
+                double rz1 = glob_core[(size_t)i].pos_end[2] - x_cut[2];
+                rt_wrap_delta(rx0, ry0, rz0);
+                rt_wrap_delta(rx1, ry1, rz1);
+                const double R0 = sqrt(rx0*rx0 + ry0*ry0), R1 = sqrt(rx1*rx1 + ry1*ry1);
+                if(R0 > 1.0e-30 && R1 > 1.0e-30) {
+                    const double c0 = rx0 / R0, s0 = ry0 / R0;
+                    const double c1 = rx1 / R1, s1 = ry1 / R1;
+                    const double f_r =  c0 * fx + s0 * fy;
+                    const double f_p = -s0 * fx + c0 * fy;
+                    fx = c1 * f_r - s1 * f_p;
+                    fy = s1 * f_r + c1 * f_p;
+                }
             }
+            res_out.rad_flux[((size_t)g_slot * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + 0u] = fx;
+            res_out.rad_flux[((size_t)g_slot * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + 1u] = fy;
+            res_out.rad_flux[((size_t)g_slot * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + 2u] = fz;
 #endif
         }
 #ifdef RT_INFRARED
