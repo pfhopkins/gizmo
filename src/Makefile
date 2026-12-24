@@ -1361,7 +1361,7 @@ ifneq (,$(filter ML_SUPERSTEP,$(CONFIGVARS)))
 ifeq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 $(error ML_SUPERSTEP requires ML_NEURAL_POTENTIAL)
 endif
-GPU_OBJS += ml/ml_superstep.o
+GPU_OBJS += ml/ml_superstep.o ml/ml_op_orbital_disk.o
 INCL     += ml/ml_superstep.h
 endif
 
@@ -1685,7 +1685,9 @@ ml/ml_state_registry.o: ml/ml_state_registry.cc ml/ml_state_registry.h $(INCL) $
 	$(CXX) $(CFLAGS) -c $< -o $@
 ml/ml_boundary_ledger.o: ml/ml_boundary_ledger.cc ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(CXX) $(CFLAGS) -c $< -o $@
-ml/ml_superstep.o: ml/ml_superstep.cc ml/ml_superstep_mp.h ml/ml_state_registry.h ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
+ml/ml_op_orbital_disk.o: ml/ml_op_orbital_disk.cc ml/ml_op_orbital_disk.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/ml_superstep.o: ml/ml_superstep.cc ml/ml_op_orbital_disk.h ml/ml_superstep_mp.h ml/ml_state_registry.h ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_halo_surrogate.o: ml/ml_halo_surrogate.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
