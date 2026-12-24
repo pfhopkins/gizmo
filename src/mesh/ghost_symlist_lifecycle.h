@@ -273,8 +273,11 @@ static inline bool gizmo_sym_has_native_query_rows(const gpu_neighbor_list_t *de
 static inline void gizmo_gradients_prep_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
                                                 gpu_neighbor_list_t *keep_device,   /* the list's device copy, for device consumers; or NULL */
                                                 int copy_host_neighbors = 1, std::vector<double> *raw_radii = nullptr,
-                                                int **deferred_rows = nullptr)
+                                                int **deferred_rows = nullptr,
+                                                bool defer_forward_stop_poll = false)
 {
+    defer_forward_stop_poll = defer_forward_stop_poll && (NTask > 1) && (keep_device != nullptr)
+        && !copy_host_neighbors && !gizmo_gpu_is_host_backend();
     struct ActiveGasLease {
         const int *ids = nullptr;
         ~ActiveGasLease() {if(ids) {gpu_sym_release_active_gas();}}
@@ -359,7 +362,8 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
     double import_start = 0, import_children = 0;
     const bool preflight_handled = deferred_rows && NTask > 1
         && gizmo_hydro_corridor_import_preflight(safety, gizmo_sym_num_active, gas_device.ids,
-                                                gizmo_sym_any_active_global, import_start, import_children);
+                                                gizmo_sym_any_active_global, import_start, import_children,
+                                                defer_forward_stop_poll);
     /* Whether any rank has active gas: decides, identically on every rank, the
        collective ghost refresh below and refresh's matching skip. A flag, not a
        summed count: nothing needs the magnitude, and a 32-bit sum wraps above
@@ -394,7 +398,7 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
             ghost_exchange_cleanup();
             import_start = my_second();
             import_children = CPU_ChildCharged;
-            gizmo_hydro_corridor_import_gas_ghosts(safety, /*allow_compact=*/1);
+            gizmo_hydro_corridor_import_gas_ghosts(safety, /*allow_compact=*/1, defer_forward_stop_poll);
         }
         /* Corridor SYMMETRIC import. Charged to its own import sub-row: leaving it
          * in the caller's residual hid it in misc_hydro, which is where the
@@ -407,6 +411,16 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
 
     /* build the symmetric CSR list (max(h_i,h_j) search radius) */
     double t_sym = my_second();
+    if(defer_forward_stop_poll && gizmo_sym_any_active_global && gizmo_controlled_stop_local_reason() != NULL) {
+        /* A deferred forward_exchange failure withheld ghost publication on this rank;
+         * skip rank-local device-only ngb build and let corridor_plan_build_for_corridor()
+         * drain the stop collectively across all ranks. */
+        if(raw_radii) {raw_radii->clear();}
+        gizmo_sym_num_active = 0;
+        gizmo_sym_csr_free();
+        if(keep_device) {gpu_ngb_list_free(keep_device);}
+        return;
+    }
     if(raw_radii) {raw_radii->resize(defer_host_rows ? 0 : (size_t)gizmo_sym_num_active);}
     gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
                                       keep_for_substeps, keep_device, copy_host_neighbors,

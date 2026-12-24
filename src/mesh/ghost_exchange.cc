@@ -382,6 +382,7 @@ static int *ghost_send_home_idx = NULL;     /* [ghost_send_home_count] exported 
 static int  ghost_send_home_count = 0;      /* == total_send at last import */
 static ghost_send_set_t ghost_send_home_set = {NULL, 0u, NULL, 0, 0, 0}; /* lazy O(n_exported) membership set for compact HBM transport */
 static unsigned long long g_ghost_provenance_epoch = 0; /* import counter (see above) */
+static bool g_ghost_forward_stop_poll_deferred = false;
 static void ghost_active_peers_clear(void);
 static void ghost_active_peers_rebuild_from_counts(void);
 
@@ -761,7 +762,8 @@ struct GxPreparedCompactQueries {
 static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec,
                                                                 const struct ghost_compact_record *import_rec = NULL,
                                                                 bool all_gas = false,
-                                                                const GxPreparedCompactQueries *prepared = nullptr);
+                                                                const GxPreparedCompactQueries *prepared = nullptr,
+                                                                bool defer_forward_stop_poll = false);
 
 /* Every spec uses the walk-export routed producer (sender fine-tree export +
  * bounded receiver walk).  Kept as a named predicate because the two search
@@ -795,7 +797,8 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
 
 static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec,
                                 const struct ghost_compact_record *import_rec = NULL, bool all_gas = false,
-                                const GxPreparedCompactQueries *prepared = nullptr)
+                                const GxPreparedCompactQueries *prepared = nullptr,
+                                bool defer_forward_stop_poll = false)
 {
     /* Tiny-N corridor counter: increments on API entry, before any
      * dispatch. Mode B paths in run_neighbor_loop must NOT enter this
@@ -810,7 +813,7 @@ static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec,
      * mode: ONEWAY opens on the query's own radius, SYMMETRIC on the per-type
      * node band that bounds any radius policy.  Neither is a property of a
      * specific loop, so there is nothing here to key on. */
-    ghost_exchange_request_driven_impl(spec, import_rec, all_gas, prepared);
+    ghost_exchange_request_driven_impl(spec, import_rec, all_gas, prepared, defer_forward_stop_poll);
 }
 
 /* Public entry for new-style callers that build their own spec literal at
@@ -2450,6 +2453,12 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     if(!gizmo_gpu_copy_from_device_staged(send_rec, d_sbuf, (size_t)staged * rb)) {
                         use_dev_send = false; pack_aborted = true; local_exchange_ok = false;
                         memset(send_rec, 0, staging_slots * rb);
+                        if(piggyback_home) {
+                            const int invalid_owner = INT_MIN;
+                            for(size_t k = 0; k < staging_slots; ++k) {
+                                memcpy(send_rec + k * rb + home_off, &invalid_owner, sizeof(int));
+                            }
+                        }
                         if(gizmo_controlled_stop_local_reason() == NULL) {gizmo_request_controlled_stop(90009001, "gx_pack_and_forward_particle_exchange: coherent staging copy failed", __FILE__, __LINE__, __FUNCTION__);}
                     }
                 } else if(pack_aborted || !local_exchange_ok) {
@@ -4094,7 +4103,8 @@ static bool gx_sender_queries_prepared(const ghost_exchange_spec_t &spec, int ac
 static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec,
                                                                 const struct ghost_compact_record *import_rec,
                                                                 bool all_gas,
-                                                                const GxPreparedCompactQueries *prepared)
+                                                                const GxPreparedCompactQueries *prepared,
+                                                                bool defer_forward_stop_poll)
 {
     if(NTask <= 1) return GHOST_EXCHANGE_COMPLETED;
     const double safety_factor = spec->safety_factor;
@@ -4526,68 +4536,93 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
             __FILE__, __LINE__, __FUNCTION__);
     }
     /* Drain any rank-local GPU pack/unpack/D2H/fence failure collectively BEFORE publishing
-     * NumPart or stamping g_ghost_pool_current_ti so zero-filled/stale ghost slots never go live. */
+     * NumPart or stamping g_ghost_pool_current_ti so zero-filled/stale ghost slots never go live.
+     * On GPU Mode-A compact corridor begin, the caller folds this 1-bit stop vote into
+     * ghost_corridor_plan_build()'s existing MPI_Allreduce immediately after rank-local
+     * device-only ngb build; a locally stopped rank withholds publication and joins the
+     * common exit (including periodic gx_corridor_diag_report collectives). */
+    bool defer_local_stop = false;
     if(import_rec != NULL) {
-        gizmo_exit_bad_stop_if_requested("ghost_exchange:forward_exchange");
+        if(defer_forward_stop_poll) {
+            g_ghost_forward_stop_poll_deferred = true;
+            defer_local_stop = (gizmo_controlled_stop_local_reason() != NULL);
+        } else {
+            gizmo_exit_bad_stop_if_requested("ghost_exchange:forward_exchange");
+        }
     }
 
-    /* Update counts now so home_idx receive can land at &P[NumPart_before_ghost+...] */
-    NumGhostParticles = total_recv;
-    NumPart += total_recv;
+    if(defer_local_stop) {
+        free(recv_home_idx);
+        free(comm_runs);
+        if(device_send_home) {
+            try { Kokkos::fence("gx_defer_stop_release_send_slots"); } catch(...) {}
+            gx_recv_release_send_slots(device_send_home);
+            device_send_home = nullptr;
+        }
+        NumPart_before_ghost = -1;
+        N_gas_before_ghost = -1;
+        NumGhostParticles = 0;
+        g_ghost_pool_current_ti = -1;
+        ghost_corridor_plan_clear();
+    } else {
+        /* Update counts now so home_idx receive can land at &P[NumPart_before_ghost+...] */
+        NumGhostParticles = total_recv;
+        NumPart += total_recv;
 
-    /* Every rank advanced its outgoing slots to this same All.Ti_Current above,
-       and the exchange is collective, so the pool just installed is current at
-       that time -- but only if that advance actually happened. */
-    if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
+        /* Every rank advanced its outgoing slots to this same All.Ti_Current above,
+           and the exchange is collective, so the pool just installed is current at
+           that time -- but only if that advance actually happened. */
+        if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
 
-    /* Compact peer runs are already the rank map. Expand them only if requested. */
-    if(piggyback_import_home && g_ghost_home_dev_complete) {
-        g_gx_corridor_diag.lazy_prov_skips++;
-    }
-    ghost_home_index_map = recv_home_idx;
-    ghost_wb_recv_count = comm_runs;
-    ghost_wb_recv_disp = ghost_wb_recv_count + NTask;
-    ghost_wb_send_count = ghost_wb_recv_disp + NTask;
-    ghost_wb_send_disp = ghost_wb_send_count + NTask;
-    memcpy(ghost_wb_recv_count, recv_count, NTask * sizeof(int));
-    memcpy(ghost_wb_recv_disp,  recv_disp,  NTask * sizeof(int));
-    memcpy(ghost_wb_send_count, send_count, NTask * sizeof(int));
-    memcpy(ghost_wb_send_disp,  send_disp,  NTask * sizeof(int));
-    ghost_active_peers_rebuild_from_counts();
+        /* Compact peer runs are already the rank map. Expand them only if requested. */
+        if(piggyback_import_home && g_ghost_home_dev_complete) {
+            g_gx_corridor_diag.lazy_prov_skips++;
+        }
+        ghost_home_index_map = recv_home_idx;
+        ghost_wb_recv_count = comm_runs;
+        ghost_wb_recv_disp = ghost_wb_recv_count + NTask;
+        ghost_wb_send_count = ghost_wb_recv_disp + NTask;
+        ghost_wb_send_disp = ghost_wb_send_count + NTask;
+        memcpy(ghost_wb_recv_count, recv_count, NTask * sizeof(int));
+        memcpy(ghost_wb_recv_disp,  recv_disp,  NTask * sizeof(int));
+        memcpy(ghost_wb_send_count, send_count, NTask * sizeof(int));
+        memcpy(ghost_wb_send_disp,  send_disp,  NTask * sizeof(int));
+        ghost_active_peers_rebuild_from_counts();
 
-    /* Preserve send-side provenance for ghost_refresh_values() (take ownership
-       of send_home_idx; the free() below then no-ops on NULL). */
-    if(ghost_send_home_idx) free(ghost_send_home_idx);
-    ghost_send_set_free(&ghost_send_home_set);
-    gx_release_send_slots_device();
-    if(device_send_home) {free(send_home_idx); send_home_idx = nullptr;}
-    g_ghost_send_home_dev = device_send_home;
-    ghost_send_home_idx   = send_home_idx;
-    ghost_send_home_count = total_send;
-    send_home_idx         = NULL;
-    g_ghost_provenance_epoch++;
-    /* The device owner indices are this pool's only when the transport delivered every one of them there. */
-    g_ghost_home_dev_epoch = (piggyback_import_home && g_ghost_home_dev_complete) ? g_ghost_provenance_epoch : 0;
-    ghost_corridor_plan_clear();
+        /* Preserve send-side provenance for ghost_refresh_values() (take ownership
+           of send_home_idx; the free() below then no-ops on NULL). */
+        if(ghost_send_home_idx) free(ghost_send_home_idx);
+        ghost_send_set_free(&ghost_send_home_set);
+        gx_release_send_slots_device();
+        if(device_send_home) {free(send_home_idx); send_home_idx = nullptr;}
+        g_ghost_send_home_dev = device_send_home;
+        ghost_send_home_idx   = send_home_idx;
+        ghost_send_home_count = total_send;
+        send_home_idx         = NULL;
+        g_ghost_provenance_epoch++;
+        /* The device owner indices are this pool's only when the transport delivered every one of them there. */
+        g_ghost_home_dev_epoch = (piggyback_import_home && g_ghost_home_dev_complete) ? g_ghost_provenance_epoch : 0;
+        ghost_corridor_plan_clear();
 
-    double t_ghost_total = timediff(t_ghost_start, my_second());
+        double t_ghost_total = timediff(t_ghost_start, my_second());
 
 
-    if(ThisTask == 0) {
-        /* Every count below belongs to rank 0 alone. There is no global total to hand at this
-           point and reducing one for a log line would cost a collective on a hot path, so the
-           line says whose numbers these are: a quiet line means rank 0 asked for nothing, NOT
-           that the exchange did no work. The discovery walk and its per-peer bookkeeping run
-           over the supply pool whatever any one rank asked for.
-           The all-rank query total exists only on the broadcast path, where the queries are
-           gathered; it is reported when it is real and omitted when it is not, rather than
-           printed as a placeholder. */
-        PRINT_STATUS("Ghost exchange (request-driven, %s, %s): rank 0 holds %d local + %d ghost "
-                     "from %d queries; supply slots %d  [%.4f s]",
-                     (spec->caller_name ? spec->caller_name : "?"),
-                     (search_mode == NGB_SEARCH_ONEWAY ? "ONEWAY" : "SYMMETRIC"),
-                     NumPart_before_ghost, NumGhostParticles,
-                     n_local_queries, num_pool, t_ghost_total);
+        if(ThisTask == 0) {
+            /* Every count below belongs to rank 0 alone. There is no global total to hand at this
+               point and reducing one for a log line would cost a collective on a hot path, so the
+               line says whose numbers these are: a quiet line means rank 0 asked for nothing, NOT
+               that the exchange did no work. The discovery walk and its per-peer bookkeeping run
+               over the supply pool whatever any one rank asked for.
+               The all-rank query total exists only on the broadcast path, where the queries are
+               gathered; it is reported when it is real and omitted when it is not, rather than
+               printed as a placeholder. */
+            PRINT_STATUS("Ghost exchange (request-driven, %s, %s): rank 0 holds %d local + %d ghost "
+                         "from %d queries; supply slots %d  [%.4f s]",
+                         (spec->caller_name ? spec->caller_name : "?"),
+                         (search_mode == NGB_SEARCH_ONEWAY ? "ONEWAY" : "SYMMETRIC"),
+                         NumPart_before_ghost, NumGhostParticles,
+                         n_local_queries, num_pool, t_ghost_total);
+        }
     }
     /* Diagnostic: ghost composition + import-waste ratio (should be ~0% for
      * the request-driven path by construction since per-particle accept ran
@@ -4597,8 +4632,8 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     g_gx_corridor_diag.caller_s[caller_class] += MPI_Wtime() - caller_t0 + (prepared ? prepared->build_seconds : 0.);
     free(send_home_idx);
     free(local_queries);
-    bool need_ghost_prefetch = (NumGhostParticles > 0 && !unpacked_on_device);
-    if(NumGhostParticles > 0 && unpacked_on_device && gizmo_gpu_memory_is_host_coherent()) {
+    bool need_ghost_prefetch = (!defer_local_stop && NumGhostParticles > 0 && !unpacked_on_device);
+    if(!defer_local_stop && NumGhostParticles > 0 && unpacked_on_device && gizmo_gpu_memory_is_host_coherent()) {
         /* When device HBM is heavily occupied (free < 50% or canonical P+CellP >= 1/3 of HBM,
          * e.g., ~95-100 GB particle arrays on 180 GB HBM3e), UVM ghost-tail pages can be evicted
          * between steps; bulk-prefetch the active ghost range so downstream hydro_force/gradients
@@ -4674,10 +4709,11 @@ static ghost_exchange_spec_t gx_compact_hydro_spec(double safety_factor)
             -1, nullptr, nullptr, MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
 }
 
-void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compact_record *import_rec)
+void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compact_record *import_rec,
+                                  bool defer_forward_stop_poll)
 {
     const auto sp = gx_compact_hydro_spec(safety_factor);
-    ghost_exchange_impl(&sp, import_rec);
+    ghost_exchange_impl(&sp, import_rec, false, nullptr, defer_forward_stop_poll);
 }
 
 /* Only the globally selected ordinary Mode-A compact corridor calls here.
@@ -4685,7 +4721,8 @@ void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compa
  * declined speculative device query preparation. */
 bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_compact_record *import_rec,
                                             int local_eligible_gas, const int *device_gas_ids,
-                                            int &any_global, double &import_t0, double &import_child0)
+                                            int &any_global, double &import_t0, double &import_child0,
+                                            bool defer_forward_stop_poll)
 {
     if(NTask <= 1 || !import_rec || !import_rec->native_hydro) {return false;}
     const auto sp = gx_compact_hydro_spec(safety_factor);
@@ -4752,7 +4789,7 @@ bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_co
             else {++g_gx_corridor_diag.preflight_discarded_build;}
         }
     }
-    ghost_exchange_impl(&sp, import_rec, false, retain_local ? &prepared : nullptr);
+    ghost_exchange_impl(&sp, import_rec, false, retain_local ? &prepared : nullptr, defer_forward_stop_poll);
     return true;
 }
 
@@ -4773,6 +4810,7 @@ void ghost_exchange_hydro_oneway(double safety_factor)
  */
 void ghost_exchange_cleanup(void)
 {
+    g_ghost_forward_stop_poll_deferred = false;
     if(NumPart_before_ghost < 0) return;
     g_ghost_home_dev_epoch = 0;   /* the device owner indices leave with the pool */
     /* Ghost slots are about to leave scope (NumPart shrinks back to local): the
@@ -8093,26 +8131,39 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
     if(ghost_corridor_plan_is_valid() && g_corridor_plan.max_rec_bytes >= max_rec_bytes) {return 1;}
     ghost_corridor_plan_clear();
     if(NTask <= 1) {return 0;}
-    int local_ok = 1;
-    if(max_rec_bytes == 0 || NumPart_before_ghost < 0 || (!ghost_send_home_idx && !g_ghost_send_home_dev)
+    const int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
+    int local_ok = local_stop ? 0 : 1;
+    if(local_ok && (max_rec_bytes == 0 || NumPart_before_ghost < 0 || (!ghost_send_home_idx && !g_ghost_send_home_dev)
        || !ghost_wb_send_count || !ghost_wb_send_disp
        || !ghost_wb_recv_count || !ghost_wb_recv_disp
-       || g_ghost_pool_current_ti != All.Ti_Current) {
+       || g_ghost_pool_current_ti != All.Ti_Current)) {
         local_ok = 0;
-    } else if(NumPart != NumPart_before_ghost + NumGhostParticles) {
+    } else if(local_ok && NumPart != NumPart_before_ghost + NumGhostParticles) {
         local_ok = 0;
     }
 
     if(gizmo_mpi_gpu_direct_enabled()) {
-        if((ghost_send_home_count || NumGhostParticles) && !gizmo_particle_storage_device_reads_in_place()) {local_ok = 0;}
-        if(max_rec_bytes > INT_MAX || (size_t)ghost_send_home_count > SIZE_MAX / std::max(max_rec_bytes, size_t{1})
-           || (size_t)NumGhostParticles > SIZE_MAX / std::max(max_rec_bytes, size_t{1})) {local_ok = 0;}
-        try {
-            if(local_ok) {local_ok = gx_corridor_admit_device_maps(g_corridor_plan, g_corridor_bufs, max_rec_bytes);}
-        } catch(const std::bad_alloc &) {local_ok = 0;}
-        int all_ok = 0;
-        MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(!all_ok) {ghost_corridor_plan_clear(); return 0;}
+        if(local_ok) {
+            if((ghost_send_home_count || NumGhostParticles) && !gizmo_particle_storage_device_reads_in_place()) {local_ok = 0;}
+            if(max_rec_bytes > INT_MAX || (size_t)ghost_send_home_count > SIZE_MAX / std::max(max_rec_bytes, size_t{1})
+               || (size_t)NumGhostParticles > SIZE_MAX / std::max(max_rec_bytes, size_t{1})) {local_ok = 0;}
+            try {
+                if(local_ok) {local_ok = gx_corridor_admit_device_maps(g_corridor_plan, g_corridor_bufs, max_rec_bytes);}
+            } catch(const std::bad_alloc &) {local_ok = 0;}
+        }
+        int vote_in[2]  = { local_ok ? 0 : 1, local_stop };
+        int vote_out[2] = { 0, 0 };
+        MPI_Allreduce(vote_in, vote_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        const bool had_deferred_stop = g_ghost_forward_stop_poll_deferred;
+        g_ghost_forward_stop_poll_deferred = false;
+        if(vote_out[1] != 0) {
+            ghost_corridor_plan_clear();
+            /* Terminates MPI cleanly on all ranks once any stop is collected. */
+            gizmo_exit_bad_stop_if_requested(had_deferred_stop ? "ghost_exchange:forward_exchange"
+                                                               : "ghost_corridor_plan_build");
+            return 0;
+        }
+        if(vote_out[0] != 0) {ghost_corridor_plan_clear(); return 0;}
         g_corridor_plan.valid = 1;
         g_corridor_plan.device_maps = true;
         g_corridor_plan.n_classes = 3;
@@ -8296,9 +8347,19 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
         }
     }
 
-    int all_ok = 0;
-    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!all_ok) {
+    int vote_in[2]  = { local_ok ? 0 : 1, local_stop };
+    int vote_out[2] = { 0, 0 };
+    MPI_Allreduce(vote_in, vote_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    const bool had_deferred_stop = g_ghost_forward_stop_poll_deferred;
+    g_ghost_forward_stop_poll_deferred = false;
+    if(vote_out[1] != 0) {
+        ghost_corridor_plan_clear();
+        /* Terminates MPI cleanly on all ranks once any stop is collected. */
+        gizmo_exit_bad_stop_if_requested(had_deferred_stop ? "ghost_exchange:forward_exchange"
+                                                           : "ghost_corridor_plan_build");
+        return 0;
+    }
+    if(vote_out[0] != 0) {
         ghost_corridor_plan_clear();
         return 0;
     }

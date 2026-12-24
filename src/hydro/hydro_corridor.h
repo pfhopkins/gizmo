@@ -100,9 +100,10 @@ bool gizmo_hydro_corridor_mg_needs_all_gas(void);
  * every local gas cell when gizmo_hydro_corridor_mg_needs_all_gas(). Every corridor
  * import goes through here, the fail-closed re-import included, so a re-import can
  * never shrink the MG graph. Requires no ghosts materialized (callers clean up first). */
-void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact = 0);
+void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact = 0, bool defer_forward_stop_poll = false);
 bool gizmo_hydro_corridor_import_preflight(double safety, int local_gas, const int *device_gas_ids,
-                                          int &any_global, double &import_start, double &import_children);
+                                          int &any_global, double &import_start, double &import_children,
+                                          bool defer_forward_stop_poll = false);
 struct ghost_exchange_spec_t;
 void ghost_exchange_hydro_all_gas(double safety_factor);
 void ghost_exchange_hydro_full(const ghost_exchange_spec_t *spec);

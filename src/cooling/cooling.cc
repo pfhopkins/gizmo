@@ -1625,8 +1625,13 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
     const char *tail_tag = "post_cooling_tail";
 #endif
     /* CR and the final tail observe the completed thermal state in stream order. */
+#if defined(KOKKOS_ENABLE_HIP) && defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+    using CoolingTailPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
+    using CoolingTailPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
+#endif
     try {
-        Kokkos::parallel_for(tail_tag, Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
+        Kokkos::parallel_for(tail_tag, CoolingTailPolicy(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
             if((packed_count && jslot >= *packed_count) || (eligible && !eligible[jslot]) || gizmo_gpu_device_has_error()) {return;}
             const int j = kmap ? kmap[jslot] : jslot;
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)

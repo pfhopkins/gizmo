@@ -14123,7 +14123,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             }
 
             bool dfs_fanout_launched = false;
-            if(!gizmo_gpu_default_space_is_host() && nb <= 2048) {
+            if(!gizmo_gpu_default_space_is_host() && nb <= 16384) {
                 using ExecSpace = Kokkos::DefaultExecutionSpace;
                 using ScratchI = Kokkos::View<int *, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                 using TeamMember = Kokkos::TeamPolicy<ExecSpace>::member_type;

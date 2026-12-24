@@ -1333,7 +1333,8 @@ integertime gizmo_full_drift_ti(void);
 struct ghost_compact_record;
 void ghost_exchange(double safety_factor);
 void ghost_exchange_hydro(double safety_factor);
-void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compact_record *import_rec);
+void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compact_record *import_rec,
+                                  bool defer_forward_stop_poll = false);
 void ghost_exchange_hydro_oneway(double safety_factor);
 struct ghost_exchange_spec_t;
 struct ghost_compact_record;

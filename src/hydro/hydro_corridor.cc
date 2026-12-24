@@ -158,40 +158,43 @@ static const ghost_compact_record corridor_import_record = {
 
 bool ghost_exchange_hydro_compact_preflight(double safety, const ghost_compact_record *record,
                                             int local_gas, const int *device_gas_ids, int &any_global,
-                                            double &import_start, double &import_children);
+                                            double &import_start, double &import_children,
+                                            bool defer_forward_stop_poll = false);
 #endif /* HYDRO_CORRIDOR_COMPACT_IMPORT */
 
 bool gizmo_hydro_corridor_import_preflight(double safety, int local_gas, const int *device_gas_ids,
-                                          int &any_global, double &import_start, double &import_children)
+                                          int &any_global, double &import_start, double &import_children,
+                                          bool defer_forward_stop_poll)
 {
 #ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
     if(g_mg_needs_all_gas) {return false;}
     OTH_SPLIT_REGION(OTH_CORRIDOR);
     return ghost_exchange_hydro_compact_preflight(safety, &corridor_import_record, local_gas,
-                                                   device_gas_ids, any_global, import_start, import_children);
+                                                   device_gas_ids, any_global, import_start, import_children,
+                                                   defer_forward_stop_poll);
 #else
     (void)safety; (void)local_gas; (void)device_gas_ids;
-    (void)any_global; (void)import_start; (void)import_children;
+    (void)any_global; (void)import_start; (void)import_children; (void)defer_forward_stop_poll;
     return false;
 #endif
 }
 
-void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
+void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact, bool defer_forward_stop_poll)
 {
     OTH_SPLIT_REGION(OTH_CORRIDOR);
     if(!g_mg_needs_all_gas) {
 #ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
         if(allow_compact) {
-            ghost_exchange_hydro_compact(safety, &corridor_import_record);
+            ghost_exchange_hydro_compact(safety, &corridor_import_record, defer_forward_stop_poll);
             return;
         }
 #else
-        (void)allow_compact;
+        (void)allow_compact; (void)defer_forward_stop_poll;
 #endif
         ghost_exchange_hydro(safety);
         return;
     }
-    (void)allow_compact;
+    (void)allow_compact; (void)defer_forward_stop_poll;
     drift_local_gas_to_current_time();
     ghost_exchange_hydro_all_gas(safety);
 }
@@ -310,9 +313,21 @@ void gizmo_hydro_corridor_begin(void)
 #ifdef TRANSPORT_SUBCYCLE
     g_corridor_keep_for_substeps = transport_subcycle_keep_wanted();
 #endif
+    /* On GPU builds (!gizmo_gpu_is_host_backend()), copy_host_neighbors==0 and
+     * keep_device!=NULL make gpu_build_symmetric_neighbor_list strictly device-only (zero MPI),
+     * so we can safely defer ghost_exchange:forward_exchange's stop poll into
+     * corridor_plan_build_for_corridor()'s existing MPI_Allreduce right below. */
+    const bool defer_fwd_stop = (NTask > 1 && !gizmo_gpu_is_host_backend());
     gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
                                  &gizmo_sym_neighbor_list_device, 0, &g_corridor_unscaled_radii,
-                                 g_mg_step ? nullptr : &g_corridor_deferred_rows);
+                                 g_mg_step ? nullptr : &g_corridor_deferred_rows, defer_fwd_stop);
+
+    /* Gate corridor_plan_build_for_corridor() on rank-uniform gizmo_sym_any_active_global
+     * BEFORE !ghost_pool_is_live() or publishing g_corridor_csr_valid so every rank enters the
+     * collective vote and drains any deferred forward_exchange or ngb-build stop together. */
+    if(NTask > 1 && gizmo_sym_any_active_global) {
+        corridor_plan_build_for_corridor();
+    }
 
     /* Publish the corridor's view ONLY when the runner's caller-owned-pool
      * contract can be satisfied: at NTask>1 that requires a LIVE ghost pool
@@ -332,7 +347,6 @@ void gizmo_hydro_corridor_begin(void)
 #endif
     g_corridor_csr_valid                 = true;
     g_corridor_pool_epoch                = g_corridor_csr.pool_epoch;
-    if(NTask > 1) {corridor_plan_build_for_corridor();}
 }
 
 /* A view of the shared symmetric gas list (gizmo_sym_*) as the runner's caller-built list:
