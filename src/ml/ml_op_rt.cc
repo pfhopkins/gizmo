@@ -402,6 +402,8 @@ static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
         double wk0 = 0.0, dwk0 = 0.0;
         kernel_main(0.0, hinv3, hinv4, &wk0, &dwk0, 0);
         double rho = (double)P_sub[i].Mass * wk0;
+        double ngb_sum = wk0;
+        double drkern_sum = -((double)NUMDIMS) * hinv * wk0;
         double E[3][3] = {{0.0}};
         for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
             const int j = g.col_idx[(size_t)p];
@@ -415,6 +417,8 @@ static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
                 double wk = 0.0, dwk = 0.0;
                 kernel_main(u, hinv3, hinv4, &wk, &dwk, 0);
                 rho += (double)P_sub[j].Mass * wk;
+                ngb_sum += wk;
+                drkern_sum += -((double)NUMDIMS * hinv * wk + u * dwk);
                 const double d[3] = {dx, dy, dz};
                 for(int a = 0; a < 3; a++) {
                     for(int b = 0; b < 3; b++) {E[a][b] += wk * d[a] * d[b];}
@@ -422,6 +426,10 @@ static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
             }
         }
         if(std::isfinite(rho) && rho > 1.0e-30) {C_sub[i].Density = (MyFloat)rho;}
+        /* Exact native DrkernNgbFactor (matching density_loop.h:1620 + density_loop.cc:750-772) */
+        double drk_eff = (ngb_sum > 0.0) ? (drkern_sum * hi / ((double)NUMDIMS * ngb_sum)) : 0.0;
+        drk_eff = (drk_eff > -0.9) ? (1.0 / (1.0 + drk_eff)) : 1.0;
+        P_sub[i].DrkernNgbFactor = (MyFloat)drk_eff;
         /* Exact native NV_T Tikhonov conditioning & ConditionNumber (matching density_compute_nvt_and_closure) */
         const double dim_norm = std::max(1.0e-30, pow(hi, (double)(2 - NUMDIMS)));
         double NV_loc[3][3] = {{0.0}};
@@ -485,8 +493,7 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
         const double psize = std::max(1.0e-30, (double)P_sub[i].Get_Particle_Size());
         const double cnum_i = (double)C_sub[i].ConditionNumber;
         const int sph_grad = SHOULD_I_USE_SPH_GRADIENTS(cnum_i);
-        const double drk_i = (P_sub[i].DrkernNgbFactor > 0.0 && std::isfinite((double)P_sub[i].DrkernNgbFactor))
-                           ? (double)P_sub[i].DrkernNgbFactor : 1.0;
+        const double drk_i = (double)P_sub[i].DrkernNgbFactor;
         double hinv = 0.0, hinv3 = 0.0, hinv4 = 0.0;
         kernel_hinv(hi, &hinv, &hinv3, &hinv4);
 
@@ -530,10 +537,8 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
                 const Vec3<double> dp_vec = rt_make_vec3(dx, dy, dz);
                 dE_sum += (wk_g * dE) * dp_vec;
 #ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
-                /* Native gradient_functions.h:319 tensor divergence div((E/V)*ET) for OTVET & RT_FLUXLIMITER */
-                const Vec3<double> w_grad = sph_grad
-                    ? ((drk_i / (double)C_sub[i].Density) * (wk_g * dp_vec))
-                    : C_sub[i].NV_T.matvec(wk_g * dp_vec);
+                /* Native gradients_loop.cc:1362-1368 & density_gpu.cc:7827-7838 always multiply by NV_T */
+                const Vec3<double> w_grad = C_sub[i].NV_T.matvec(wk_g * dp_vec);
                 double dnET[6];
                 for(int q = 0; q < 6; q++) {
                     dnET[q] = ej * (double)C_sub[j].ET[kf].data[q] - ei * (double)C_sub[i].ET[kf].data[q];
@@ -566,17 +571,6 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
 
         const struct gradient_slope_limiter_settings lim =
             gradient_slope_limiter_settings_for_vals(hi, (double)C_sub[i].ConditionNumber, dr_max);
-#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && defined(RT_EVOLVE_FLUX) && !defined(RT_M1_SECONDORDER)
-        /* On compact truncated CSR graphs, cut-boundary/cavity cells can have partial neighborhoods
-         * even when ConditionNumber < CONDITION_NUMBER_DANGER; apply native local_slopelimiter_impl()
-         * before ET.matvec() so M1 pressure-tensor gradients remain TVD-bounded. */
-        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-            const double val_cen_rt = (double)C_sub[i].Rad_E_gamma_Pred[kf] * V_i_inv;
-            local_slopelimiter_impl(pass.Gradients_Rad_E_gamma[kf],
-                                    pass.Maxima.Rad_E_gamma[kf], pass.Minima.Rad_E_gamma[kf],
-                                    lim.a_limiter, lim.h_lim, lim.stol, 1, lim.d_max, val_cen_rt);
-        }
-#endif
 #if defined(RT_EVOLVE_FLUX)
         const auto &rad_flux_ref = C_sub[i].Rad_Flux_Pred;
 #else
@@ -757,7 +751,11 @@ static void rt_eval_compact_flux_register_step(struct particle_data *P_sub,
                                                std::vector<double> &reg_dF,
                                                std::vector<double> &reg_dE_irT,
                                                bool track_ghost_return,
-                                               std::vector<double> &ghost_dE)
+                                               std::vector<double> &ghost_dE
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+                                               , bool test_unpaired_gather = false
+#endif
+                                               )
 {
     const int n_core = g.n_core;
     const int n_ghost = g.n_tot - n_core;
@@ -776,8 +774,19 @@ static void rt_eval_compact_flux_register_step(struct particle_data *P_sub,
             if(P_sub[j].Type != 0 || !(P_sub[j].Mass > 0.0) || !(C_sub[j].Density > 0.0)) {continue;}
             const int sj = (j < n_core) ? stride[(size_t)j] : si;
             const int edge_s = (si < sj) ? si : sj;
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+            if(test_unpaired_gather) {
+                /* Deliberately broken one-sided gather (only fires on i's own stride, dropping
+                 * fine->coarse cross-interface return) used solely by Test D negative control. */
+                if((step % si) != 0) {continue;}
+            } else
+#endif
             if((step % edge_s) != 0) {continue;}
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+            const double dt_edge = (double)(test_unpaired_gather ? si : edge_s) * dt_base;
+#else
             const double dt_edge = (double)edge_s * dt_base;
+#endif
 
             /* Evaluate canonical pair (a, b) with a = min(i, j) (global-ID sorted order) so both
              * endpoints compute bit-identical F_ab (+F_ab on a, -F_ab on b) with zero atomics.
@@ -1007,8 +1016,12 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
                               bool track_ghost_return,
                               std::vector<double> &ghost_dE,
                               double *dv_rad_accum,
-                              double *floor_added_band,
-                              bool enable_cooling = true)
+                              double *floor_added_band
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+                              , bool enable_cooling = true,
+                              bool test_unpaired_gather = false
+#endif
+                              )
 {
     const int n_core = g.n_core;
     if(n_core <= 0 || !(dt_seg > 0.0)) {return 0;}
@@ -1069,7 +1082,11 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
 
         /* Conservative per-edge flux register accumulation (fires every edge at min(stride[i], stride[j])) */
         rt_eval_compact_flux_register_step(P_sub, C_sub, g, stride, step, dt_base,
-                                           reg_dE, reg_dF, reg_dE_irT, track_ghost_return, ghost_dE);
+                                           reg_dE, reg_dF, reg_dE_irT, track_ghost_return, ghost_dE
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+                                           , test_unpaired_gather
+#endif
+                                           );
 
         /* Flush & kick cells finishing their stride interval at (step + 1) % stride[i] == 0
          * (guarantees 100% of registers flush by step == n_pow2 - 1!) */
@@ -1099,7 +1116,11 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             }
         }
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
         const bool do_cool_now = enable_cooling && ((((step + 1) % cool_stride) == 0) || (step == n_pow2 - 1));
+#else
+        const bool do_cool_now = (((step + 1) % cool_stride) == 0) || (step == n_pow2 - 1);
+#endif
         rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, cdt, do_cool_now,
                                           dv_rad_accum, floor_added_band);
         /* Match native run.cc order: inject fresh source photons after absorption kick and before cooling */
@@ -1841,9 +1862,10 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &n_ranks);
 
-    /* 1. Local core + 1-ring exterior ghost shell discovery (Sync Mode A only) */
+    /* 1. Local core + full symmetric kernel-support exterior ghost shell discovery */
     std::vector<int> ext_ghost_local;
-    double h_cut_max_loc = 0.0;
+    double r_core_max_loc = r_cut;
+    double r_core_h_max_loc = r_cut;
     double max_disp_over_h_loc = 0.0;
     double max_rad_disp_over_h_loc = 0.0;
     std::vector<uint8_t> is_core_local((size_t)std::max(1, N_gas), 0u);
@@ -1852,7 +1874,13 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
         is_core_local[(size_t)i] = 1u;
         const double hi = std::max(1.0e-30, (double)P[i].KernelRadius);
-        if(hi > h_cut_max_loc) {h_cut_max_loc = hi;}
+        double rx_c = (double)P[i].Pos[0] - x_cut[0];
+        double ry_c = (double)P[i].Pos[1] - x_cut[1];
+        double rz_c = (double)P[i].Pos[2] - x_cut[2];
+        rt_wrap_delta(rx_c, ry_c, rz_c);
+        const double r_c = sqrt(rx_c*rx_c + ry_c*ry_c + rz_c*rz_c);
+        if(r_c > r_core_max_loc) {r_core_max_loc = r_c;}
+        if(r_c + hi > r_core_h_max_loc) {r_core_h_max_loc = r_c + hi;}
         if(core_pos_end) {
             double dx = core_pos_end[g * 3 + 0] - (double)P[i].Pos[0];
             double dy = core_pos_end[g * 3 + 1] - (double)P[i].Pos[1];
@@ -1861,21 +1889,20 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             const double disp_h = sqrt(dx*dx + dy*dy + dz*dz) / hi;
             if(disp_h > max_disp_over_h_loc) {max_disp_over_h_loc = disp_h;}
             /* Radial displacement relative to x_cut distinguishes pure orbital rotation from collapse/expansion */
-            double rx0 = (double)P[i].Pos[0] - x_cut[0], ry0 = (double)P[i].Pos[1] - x_cut[1], rz0 = (double)P[i].Pos[2] - x_cut[2];
             double rx1 = core_pos_end[g * 3 + 0] - x_cut[0], ry1 = core_pos_end[g * 3 + 1] - x_cut[1], rz1 = core_pos_end[g * 3 + 2] - x_cut[2];
-            rt_wrap_delta(rx0, ry0, rz0);
             rt_wrap_delta(rx1, ry1, rz1);
-            const double dr_h = std::fabs(sqrt(rx1*rx1 + ry1*ry1 + rz1*rz1) - sqrt(rx0*rx0 + ry0*ry0 + rz0*rz0)) / hi;
+            const double dr_h = std::fabs(sqrt(rx1*rx1 + ry1*ry1 + rz1*rz1) - r_c) / hi;
             if(dr_h > max_rad_disp_over_h_loc) {max_rad_disp_over_h_loc = dr_h;}
         }
     }
 
-    double glob_scalars[3] = {0.0, 0.0, 0.0};
-    double loc_scalars[3]  = {h_cut_max_loc, max_disp_over_h_loc, max_rad_disp_over_h_loc};
-    MPI_Allreduce(loc_scalars, glob_scalars, 3, MPI_DOUBLE, MPI_MAX, comm);
-    const double h_cut_max           = glob_scalars[0];
-    const double max_disp_over_h     = glob_scalars[1];
-    const double max_rad_disp_over_h = glob_scalars[2];
+    double glob_scalars[4] = {0.0, 0.0, 0.0, 0.0};
+    double loc_scalars[4]  = {r_core_max_loc, r_core_h_max_loc, max_disp_over_h_loc, max_rad_disp_over_h_loc};
+    MPI_Allreduce(loc_scalars, glob_scalars, 4, MPI_DOUBLE, MPI_MAX, comm);
+    const double r_core_max          = glob_scalars[0];
+    const double r_core_h_max        = glob_scalars[1];
+    const double max_disp_over_h     = glob_scalars[2];
+    const double max_rad_disp_over_h = glob_scalars[3];
 
     /* Displacement gate:
      *  - General 3D motion (max_disp_over_h <= 4.0): use K_geo moving-mesh segments.
@@ -1893,16 +1920,18 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         return false;
     }
 
-    if(!is_modeb) {
-        const double r_ghost_max = r_cut + 2.0 * h_cut_max;
-        for(int i = 0; i < N_gas; i++) {
-            if(is_core_local[(size_t)i] || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
-            double dx = (double)P[i].Pos[0] - x_cut[0];
-            double dy = (double)P[i].Pos[1] - x_cut[1];
-            double dz = (double)P[i].Pos[2] - x_cut[2];
-            rt_wrap_delta(dx, dy, dz);
-            const double r = sqrt(dx*dx + dy*dy + dz*dz);
-            if(r <= r_ghost_max) {ext_ghost_local.push_back(i);}
+    /* Include EVERY exterior gas cell overlapping any core cell's symmetric kernel support
+     * (r_j <= max(r_i + h_i) OR r_j - h_j <= max(r_i)) so compact-CSR gradients see complete
+     * native neighborhoods (failing closed below if n_ghost_glob > ML_RT_MAX_GHOST_GAS). */
+    for(int i = 0; i < N_gas; i++) {
+        if(is_core_local[(size_t)i] || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+        double dx = (double)P[i].Pos[0] - x_cut[0];
+        double dy = (double)P[i].Pos[1] - x_cut[1];
+        double dz = (double)P[i].Pos[2] - x_cut[2];
+        rt_wrap_delta(dx, dy, dz);
+        const double r = sqrt(dx*dx + dy*dy + dz*dz);
+        if(r <= r_core_h_max || (r - (double)P[i].KernelRadius) <= r_core_max) {
+            ext_ghost_local.push_back(i);
         }
     }
 
@@ -2883,6 +2912,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             Ps[i].Pos[2] = 0.01 * ((double)iz + 0.05 * ((i * 13) % 5));
             Ps[i].KernelRadius = 0.025;
             Ps[i].NumNgb = 32.0;
+            Ps[i].DrkernNgbFactor = 1.0;
             Cs[i].Mass = Ps[i].Mass;
             Cs[i].Density = 100.0;
             Cs[i].InternalEnergy = 50.0;
@@ -2974,6 +3004,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                 /* 4x KernelRadius contrast across ix=1|2 induces a sharp multi-level stride interface inside rt_run_c2a_segment() */
                 Ps[i].KernelRadius = (ix < 2) ? 0.014 : 0.056;
                 Ps[i].NumNgb = 32.0;
+                Ps[i].DrkernNgbFactor = 1.0;
                 Cs[i].Density = (ix < 2) ? 4.0e-10 : 6.25e-12; /* optically thin -> pure-transport conservation check */
             } else {
                 const int gidx = i - nc;
@@ -2982,6 +3013,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                 Ps[i].Pos[2] = 0.01 * (double)(gidx / 4);
                 Ps[i].KernelRadius = 0.056;
                 Ps[i].NumNgb = 32.0;
+                Ps[i].DrkernNgbFactor = 1.0;
                 Cs[i].Density = 6.25e-12;
             }
             Cs[i].Mass = Ps[i].Mass;
@@ -3049,24 +3081,33 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             if(rel > max_rel_pos) {max_rel_pos = rel;}
         }
 
-        /* Negative regression control: deliberately fire only cell i's side on a 4x stride interface
-         * (simulating non-conservative one-sided gather) and confirm conservation check catches it (> 1e-4)! */
+        /* Negative regression control: run the EXACT same rt_run_c2a_segment() + conservation
+         * metric with a deliberately broken one-sided gather (firing only on cell i's own stride,
+         * dropping cross-interface return) and verify the exact same check FAILS (> 1e-4)! */
         std::memcpy(Ps, P_init.data(), (size_t)ntot * sizeof(struct particle_data));
         std::memcpy(Cs, C_init.data(), (size_t)ntot * sizeof(struct gas_cell_data));
-        std::vector<int> s_asym((size_t)nc, 1);
-        for(int i = 0; i < nc; i++) {s_asym[(size_t)i] = ((i % 4) < 2) ? 1 : 4;}
-        std::vector<double> reg_good((size_t)nc * (size_t)N_RT_FREQ_BINS, 0.0);
-        std::vector<double> reg_df((size_t)nc * (size_t)N_RT_FREQ_BINS * 3u, 0.0), reg_ir((size_t)nc, 0.0), g_tmp;
-        const double dt_neg = (ns > 0) ? (dt_seg_test / (double)ns) : dt_min_fine;
-        rt_eval_compact_flux_register_step(Ps, Cs, gr, s_asym, 0, dt_neg, reg_good, reg_df, reg_ir, false, g_tmp);
-        /* Deliberately drop coarse-cell side of cross-interface flux (mimicking old one-sided gather on step 1) */
-        double sum_unpaired = 0.0;
-        for(int i = 0; i < nc; i++) {
-            if(s_asym[(size_t)i] == 1) {sum_unpaired += reg_good[(size_t)i * (size_t)N_RT_FREQ_BINS + 0u];}
+        std::vector<double> ghost_neg, dv_neg((size_t)nc * 3u, 0.0);
+        double fl_neg[N_RT_FREQ_BINS] = {0.0};
+        if(!(All.CourantFac > 0.0)) {All.CourantFac = 0.4;}
+        const int ns_neg = rt_run_c2a_segment(Ps, Cs, gr, no_srcs, zero_du, dt_seg_test, true, ghost_neg,
+                                              dv_neg.data(), fl_neg, /*enable_cooling=*/false,
+                                              /*test_unpaired_gather=*/true);
+        All.CourantFac = saved_cfl;
+        double rel_neg = 0.0;
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+#ifdef RT_INFRARED
+            if(kf == RT_FREQ_BIN_INFRARED) {continue;}
+#endif
+            double e1 = 0.0, g_sum = 0.0;
+            for(int i = 0; i < nc; i++) {e1 += (double)Cs[i].Rad_E_gamma[kf];}
+            if((int)ghost_neg.size() == ng * N_RT_FREQ_BINS) {
+                for(int k = 0; k < ng; k++) {g_sum += ghost_neg[(size_t)k * (size_t)N_RT_FREQ_BINS + (size_t)kf];}
+            }
+            const double rel = std::fabs((e1 + g_sum - e0_band[kf]) - fl_neg[kf]) / std::max(1.0e-30, e0_band[kf]);
+            if(rel > rel_neg) {rel_neg = rel;}
         }
-        const double rel_neg = std::fabs(sum_unpaired) / std::max(1.0e-30, e0_band[0]);
 
-        const bool ml_ok = (ns >= 4) && (dt_max_coarse > 2.5 * dt_min_fine) &&
+        const bool ml_ok = (ns >= 4) && (ns_neg == ns) && (dt_max_coarse > 2.5 * dt_min_fine) &&
                            (max_rel_pos < 1.0e-13) && (max_ghost_abs > 0.0) && (rel_neg > 1.0e-4);
         if(!ml_ok) {all_ok = false;}
         if(rank == 0) {
