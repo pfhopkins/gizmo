@@ -735,12 +735,28 @@ static inline void rt_pack_pair_local(int i, const struct particle_data *P_sub,
 #endif
 }
 
+/* Reusable zero-atomic scratch workspace for symmetric Zalesak FCT edge positivity scaling */
+struct MlRtFluxScratch {
+    std::vector<uint8_t> edge_act;
+    std::vector<double>  edge_dE;
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    std::vector<double>  edge_dF;
+#endif
+#ifdef RT_INFRARED
+    std::vector<double>  edge_irT;
+#endif
+    std::vector<double>  cell_scale;
+    std::vector<double>  edge_ghost_dE;
+};
+
 /* Zero-atomic deterministic conservative per-edge flux-register pass calling GIZMO's
  * compute_finitevol_faces() + rt_diffusion_explicit_compute_pair_impl().
  * Every undirected interior edge {a, b} (a < b) fires on (step % min(stride[a], stride[b])) == 0
  * in canonical order (a, b) with dt_edge = min(stride[a], stride[b]) * dt_base, depositing
- * +F_ab * dt_edge on a and -F_ab * dt_edge on b -> exact machine-precision conservation
- * across arbitrary multi-level stride interfaces with zero atomics! */
+ * +s_ab * F_ab * dt_edge on a and -s_ab * F_ab * dt_edge on b where s_ab = min(s_a, s_b) in (0,1]
+ * is the symmetric Zalesak positivity scale guaranteeing E_i + reg_dE_i >= 0.10 * E_i (preventing
+ * non-conservative donor-clamping inside rt_update_driftkick while preserving exact machine-precision
+ * conservation across arbitrary multi-level stride interfaces with zero atomics!). */
 ML_RT_NOINLINE
 static void rt_eval_compact_flux_register_step(struct particle_data *P_sub,
                                                struct gas_cell_data *C_sub,
@@ -751,7 +767,8 @@ static void rt_eval_compact_flux_register_step(struct particle_data *P_sub,
                                                std::vector<double> &reg_dF,
                                                std::vector<double> &reg_dE_irT,
                                                bool track_ghost_return,
-                                               std::vector<double> &ghost_dE
+                                               std::vector<double> &ghost_dE,
+                                               MlRtFluxScratch &ws
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
                                                , bool test_unpaired_gather = false
 #endif
@@ -760,16 +777,42 @@ static void rt_eval_compact_flux_register_step(struct particle_data *P_sub,
     const int n_core = g.n_core;
     const int n_ghost = g.n_tot - n_core;
     const int n_edges = (int)g.col_idx.size();
-    std::vector<double> edge_ghost_dE;
+    const size_t n_eb = (size_t)n_edges * (size_t)N_RT_FREQ_BINS;
+    const size_t n_cb = (size_t)n_core  * (size_t)N_RT_FREQ_BINS;
+    if(ws.edge_act.size() < (size_t)n_edges) {ws.edge_act.resize((size_t)n_edges, 0u);}
+    if(ws.edge_dE.size()  < n_eb)            {ws.edge_dE.resize(n_eb, 0.0);}
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    if(ws.edge_dF.size()  < n_eb * 3u)       {ws.edge_dF.resize(n_eb * 3u, 0.0);}
+#else
+    (void)reg_dF;
+#endif
+#ifdef RT_INFRARED
+    if(ws.edge_irT.size() < (size_t)n_edges) {ws.edge_irT.resize((size_t)n_edges, 0.0);}
+#else
+    (void)reg_dE_irT;
+#endif
+    if(ws.cell_scale.size() < n_cb)          {ws.cell_scale.resize(n_cb, 1.0);}
     if(track_ghost_return && n_ghost > 0 && n_edges > 0) {
-        edge_ghost_dE.assign((size_t)n_edges * (size_t)N_RT_FREQ_BINS, 0.0);
+        if(ws.edge_ghost_dE.size() < n_eb) {ws.edge_ghost_dE.resize(n_eb, 0.0);}
     }
 
+    /* Pass 1: Evaluate canonical pair fluxes per active edge & compute per-cell positivity scale s_i */
     rt_host_par_for(n_core, [&](int i) {
-        if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0) || !(C_sub[i].Density > 0.0)) {return;}
+        double out_sum[N_RT_FREQ_BINS];
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+            out_sum[kf] = 0.0;
+            ws.cell_scale[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] = 1.0;
+        }
+        const int p0 = g.row_ptr[(size_t)i];
+        const int p1 = g.row_ptr[(size_t)(i + 1)];
+        if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0) || !(C_sub[i].Density > 0.0)) {
+            for(int p = p0; p < p1; p++) {ws.edge_act[(size_t)p] = 0u;}
+            return;
+        }
         const int si = stride[(size_t)i];
 
-        for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
+        for(int p = p0; p < p1; p++) {
+            ws.edge_act[(size_t)p] = 0u;
             const int j = g.col_idx[(size_t)p];
             if(P_sub[j].Type != 0 || !(P_sub[j].Mass > 0.0) || !(C_sub[j].Density > 0.0)) {continue;}
             const int sj = (j < n_core) ? stride[(size_t)j] : si;
@@ -859,38 +902,82 @@ static void rt_eval_compact_flux_register_step(struct particle_data *P_sub,
                 V_a, V_b, Particle_Size_a, Particle_Size_b,
                 0.5 * std::fabs(dv_r), tau_c_a, dt_edge, out, nullptr);
 
+            ws.edge_act[(size_t)p] = 1u;
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                 const double dE = sgn * (double)out.Dt_Rad_E_gamma[kf] * dt_edge;
-                reg_dE[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] += dE;
-                if(track_ghost_return && j >= n_core) {
-                    edge_ghost_dE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf] = -dE;
-                }
+                ws.edge_dE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf] = dE;
+                if(dE < 0.0) {out_sum[kf] += -dE;}
 #if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
                 for(int d = 0; d < 3; d++) {
-                    reg_dF[((size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + (size_t)d]
-                        += sgn * (double)out.Dt_Rad_Flux[kf][d] * dt_edge;
+                    ws.edge_dF[((size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + (size_t)d]
+                        = sgn * (double)out.Dt_Rad_Flux[kf][d] * dt_edge;
                 }
 #endif
             }
 #ifdef RT_INFRARED
-            reg_dE_irT[(size_t)i] += sgn * (double)out.Dt_Rad_E_gamma_T_weighted_IR * dt_edge;
+            ws.edge_irT[(size_t)p] = sgn * (double)out.Dt_Rad_E_gamma_T_weighted_IR * dt_edge;
+#endif
+        }
+
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+            const double avail = 0.90 * std::max(0.0,
+                (double)C_sub[i].Rad_E_gamma[kf] + reg_dE[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf]);
+            if(out_sum[kf] > avail && out_sum[kf] > 1.0e-30) {
+                ws.cell_scale[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] = avail / out_sum[kf];
+            }
+        }
+    });
+
+    /* Pass 2: Commit symmetrically scaled fluxes s_ab = min(s_a, s_b) into registers (zero atomics!) */
+    rt_host_par_for(n_core, [&](int i) {
+        const int p0 = g.row_ptr[(size_t)i];
+        const int p1 = g.row_ptr[(size_t)(i + 1)];
+        for(int p = p0; p < p1; p++) {
+            if(!ws.edge_act[(size_t)p]) {continue;}
+            const int j = g.col_idx[(size_t)p];
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                double s_ij = ws.cell_scale[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+                if(j < n_core) {
+                    const double sj = ws.cell_scale[(size_t)j * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+                    if(sj < s_ij) {s_ij = sj;}
+                }
+                const double dE = s_ij * ws.edge_dE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+                reg_dE[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] += dE;
+                if(track_ghost_return && j >= n_core) {
+                    ws.edge_ghost_dE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf] = -dE;
+                }
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                for(int d = 0; d < 3; d++) {
+                    reg_dF[((size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + (size_t)d]
+                        += s_ij * ws.edge_dF[((size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf) * 3u + (size_t)d];
+                }
+#endif
+            }
+#ifdef RT_INFRARED
+            double s_ir = ws.cell_scale[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)RT_FREQ_BIN_INFRARED];
+            if(j < n_core) {
+                const double sj_ir = ws.cell_scale[(size_t)j * (size_t)N_RT_FREQ_BINS + (size_t)RT_FREQ_BIN_INFRARED];
+                if(sj_ir < s_ir) {s_ir = sj_ir;}
+            }
+            reg_dE_irT[(size_t)i] += s_ir * ws.edge_irT[(size_t)p];
 #endif
         }
     });
 
     /* Deterministic fixed-order reduction of exterior ghost return (zero atomics!) */
-    if(track_ghost_return && n_ghost > 0 && !edge_ghost_dE.empty()) {
+    if(track_ghost_return && n_ghost > 0 && !ws.edge_ghost_dE.empty()) {
         if((int)ghost_dE.size() != n_ghost * N_RT_FREQ_BINS) {
             ghost_dE.assign((size_t)n_ghost * (size_t)N_RT_FREQ_BINS, 0.0);
         }
         for(int i = 0; i < n_core; i++) {
             for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
+                if(!ws.edge_act[(size_t)p]) {continue;}
                 const int j = g.col_idx[(size_t)p];
                 if(j >= n_core) {
                     const int gj = j - n_core;
                     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                         ghost_dE[(size_t)gj * (size_t)N_RT_FREQ_BINS + (size_t)kf]
-                            += edge_ghost_dE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+                            += ws.edge_ghost_dE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf];
                     }
                 }
             }
@@ -1081,6 +1168,7 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
     std::vector<double>  reg_dE((size_t)n_core * (size_t)N_RT_FREQ_BINS, 0.0);
     std::vector<double>  reg_dF((size_t)n_core * (size_t)N_RT_FREQ_BINS * 3u, 0.0);
     std::vector<double>  reg_dE_irT((size_t)n_core, 0.0);
+    MlRtFluxScratch      flux_ws{};
 #ifdef COOLING
     std::vector<double>  v_pre_cool((size_t)n_core * 3u, 0.0);
 #endif
@@ -1111,7 +1199,7 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
 
         /* Conservative per-edge flux register accumulation (fires every edge at min(stride[i], stride[j])) */
         rt_eval_compact_flux_register_step(P_sub, C_sub, g, stride, step, dt_base,
-                                           reg_dE, reg_dF, reg_dE_irT, track_ghost_return, ghost_dE
+                                           reg_dE, reg_dF, reg_dE_irT, track_ghost_return, ghost_dE, flux_ws
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
                                            , test_unpaired_gather
 #endif
