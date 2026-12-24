@@ -25,6 +25,8 @@
 
 #if defined(ML_NEURAL_POTENTIAL) && defined(RADTRANSFER)
 
+#define GIZMO_TIMESTEP_ASSIGN_HOST
+#include "../core/timestep_functions.h"
 #include "../mesh/kernel.h"
 #include "../hydro/hydro_structs.h"
 #include "../hydro/hydro_pair_types.h"
@@ -36,7 +38,6 @@
 #include "../radiation/rt_source_injection_local_in.h"
 #include "../radiation/rt_source_injection_loop.h"
 #endif
-#include "../core/timestep_functions.h"
 #ifdef COOLING
 #include "../cooling/cooling.h"
 #endif
@@ -75,6 +76,15 @@ constexpr double ML_RT_MODEB_CUT_TOL  = 0.05;
 constexpr int ML_RT_NN_IN  = 12;
 constexpr int ML_RT_NN_H   = 32;
 constexpr int ML_RT_NN_OUT = 2;
+
+template <typename T>
+KOKKOS_INLINE_FUNCTION
+Vec3<T> rt_make_vec3(T x, T y, T z)
+{
+    Vec3<T> v = {};
+    v[0] = x; v[1] = y; v[2] = z;
+    return v;
+}
 
 KOKKOS_INLINE_FUNCTION
 void rt_wrap_delta(double &dx, double &dy, double &dz)
@@ -456,7 +466,7 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
                 if(ej < e_min) {e_min = ej;}
                 if(ej > e_max) {e_max = ej;}
                 const double dE = ej - ei;
-                const Vec3<double> dp_vec(dx, dy, dz);
+                const Vec3<double> dp_vec = rt_make_vec3(dx, dy, dz);
                 dE_sum += (wk * dE) * dp_vec;
                 /* Exact gradient_functions.h:319: dnET = (E_j/V_j)*ET_j - (E_i/V_i)*ET_i */
                 SymmetricTensor2<double> dnET;
@@ -574,7 +584,9 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
     for(int s = 0; s < n_src; s++) {
         RtSrcLocalIn &loc = locals[(size_t)s];
         std::memset(&loc, 0, sizeof(RtSrcLocalIn));
-        loc.Pos = Vec3<MyDouble>(srcs[(size_t)s].pos[0], srcs[(size_t)s].pos[1], srcs[(size_t)s].pos[2]);
+        loc.Pos = rt_make_vec3<MyDouble>((MyDouble)srcs[(size_t)s].pos[0],
+                                         (MyDouble)srcs[(size_t)s].pos[1],
+                                         (MyDouble)srcs[(size_t)s].pos[2]);
         loc.KernelRadius = (MyFloat)srcs[(size_t)s].h;
         loc.KernelSum_Around_RT_Source = (MyFloat)srcs[(size_t)s].h_sum;
         for(int k = 0; k < N_RT_FREQ_BINS; k++) {
@@ -585,9 +597,9 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
 #endif
         }
 #ifdef RT_EVOLVE_FLUX
-        loc.Vel = Vec3<MyFloat>((MyFloat)srcs[(size_t)s].vel[0],
-                                (MyFloat)srcs[(size_t)s].vel[1],
-                                (MyFloat)srcs[(size_t)s].vel[2]);
+        loc.Vel = rt_make_vec3<MyFloat>((MyFloat)srcs[(size_t)s].vel[0],
+                                        (MyFloat)srcs[(size_t)s].vel[1],
+                                        (MyFloat)srcs[(size_t)s].vel[2]);
 #endif
 #ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
         loc.Is_Sink = srcs[(size_t)s].is_sink;
@@ -616,7 +628,7 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
             rt_wrap_delta(dx, dy, dz);
             const double r2 = dx*dx + dy*dy + dz*dz;
             if(r2 >= (double)loc.KernelRadius * (double)loc.KernelRadius || r2 <= 0.0) {continue;}
-            const Vec3<double> dp(dx, dy, dz);
+            const Vec3<double> dp = rt_make_vec3(dx, dy, dz);
             (void)rt_source_injection_pair_body(loc, P_sub[j], C_sub[j], r2, dp);
         }
     }
@@ -632,9 +644,9 @@ static inline void rt_pack_pair_local(int i, const struct particle_data *P_sub,
     loc.Mass = P_sub[i].Mass;
     loc.Density = C_sub[i].Density;
     loc.ConditionNumber = C_sub[i].ConditionNumber;
-    loc.Vel = Vec3<MyDouble>(C_sub[i].VelPred[0], C_sub[i].VelPred[1], C_sub[i].VelPred[2]);
+    loc.Vel = rt_make_vec3<MyDouble>(C_sub[i].VelPred[0], C_sub[i].VelPred[1], C_sub[i].VelPred[2]);
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    loc.ParticleVel = Vec3<MyDouble>(P_sub[i].Vel[0], P_sub[i].Vel[1], P_sub[i].Vel[2]);
+    loc.ParticleVel = rt_make_vec3<MyDouble>(P_sub[i].Vel[0], P_sub[i].Vel[1], P_sub[i].Vel[2]);
 #endif
     loc.NV_T = C_sub[i].NV_T;
 #if defined(KERNEL_CRK_FACES)
@@ -645,9 +657,9 @@ static inline void rt_pack_pair_local(int i, const struct particle_data *P_sub,
         loc.Rad_Kappa[kf]   = C_sub[i].Rad_Kappa[kf];
         loc.RT_DiffusionCoeff[kf] = rt_diffusion_coefficient(i, kf, const_cast<struct gas_cell_data *>(C_sub));
 #ifdef RT_EVOLVE_FLUX
-        loc.Rad_Flux[kf] = Vec3<MyDouble>(C_sub[i].Rad_Flux_Pred[kf][0],
-                                          C_sub[i].Rad_Flux_Pred[kf][1],
-                                          C_sub[i].Rad_Flux_Pred[kf][2]);
+        loc.Rad_Flux[kf] = rt_make_vec3<MyDouble>(C_sub[i].Rad_Flux_Pred[kf][0],
+                                                  C_sub[i].Rad_Flux_Pred[kf][1],
+                                                  C_sub[i].Rad_Flux_Pred[kf][2]);
 #endif
         loc.ET[kf] = C_sub[i].ET[kf];
         loc.Gradients.Rad_E_gamma_ET[kf] = C_sub[i].Gradients.Rad_E_gamma_ET[kf];
@@ -721,7 +733,7 @@ static void rt_eval_compact_flux_pass(struct particle_data *P_sub,
 
             struct kernel_hydra kern{};
             kern.r = r;
-            kern.dp = Vec3<double>(dx, dy, dz);
+            kern.dp = rt_make_vec3(dx, dy, dz);
             const double u_i = r * hinv_i;
             if(u_i < 1.0) {kernel_main(u_i, hinv3_i, hinv4_i, &kern.wk_i, &kern.dwk_i, 0);}
             else {kern.wk_i = 0.0; kern.dwk_i = 0.0;}
@@ -744,8 +756,8 @@ static void rt_eval_compact_flux_pass(struct particle_data *P_sub,
             if(!(Face_Area_Norm > 0.0)) {continue;}
             Face_Area_Norm = sqrt(Face_Area_Norm);
 
-            const Vec3<MyDouble> VelPred_j(C_sub[j].VelPred[0], C_sub[j].VelPred[1], C_sub[j].VelPred[2]);
-            const Vec3<MyDouble> ParticleVel_j(P_sub[j].Vel[0], P_sub[j].Vel[1], P_sub[j].Vel[2]);
+            const Vec3<MyDouble> VelPred_j = rt_make_vec3<MyDouble>(C_sub[j].VelPred[0], C_sub[j].VelPred[1], C_sub[j].VelPred[2]);
+            const Vec3<MyDouble> ParticleVel_j = rt_make_vec3<MyDouble>(P_sub[j].Vel[0], P_sub[j].Vel[1], P_sub[j].Vel[2]);
             const double dv_r = ((double)(loc.Vel[0] - VelPred_j[0]) * dx +
                                  (double)(loc.Vel[1] - VelPred_j[1]) * dy +
                                  (double)(loc.Vel[2] - VelPred_j[2]) * dz) * rinv / All.cf_atime;
@@ -1109,7 +1121,7 @@ static bool rt_schur_picard_pcg_band(int kf,
             const double r = sqrt(r2);
             const double rinv = 1.0 / r;
             struct kernel_hydra kern{};
-            kern.r = r; kern.dp = Vec3<double>(dx, dy, dz);
+            kern.r = r; kern.dp = rt_make_vec3(dx, dy, dz);
             const double u_i = r * hinv_i;
             if(u_i < 1.0) {kernel_main(u_i, hinv3_i, hinv4_i, &kern.wk_i, &kern.dwk_i, 0);}
             const double hj = std::max(1.0e-30, (double)P_sub[j].KernelRadius);
@@ -1176,7 +1188,7 @@ static bool rt_schur_picard_pcg_band(int kf,
                 const double kap_j = std::max(0.0, (double)C_sub[j].Rad_Kappa[kf]);
                 const double sig_ij = 0.5 * (kap_i * rho_i + kap_j * rho_j);
                 /* Symmetrized Eddington projection n_hat . D_sym . n_hat (clamped >= 1/3 min-iso floor if needed) */
-                const Vec3<double> nh(edge_nx[(size_t)p], edge_ny[(size_t)p], edge_nz[(size_t)p]);
+                const Vec3<double> nh = rt_make_vec3(edge_nx[(size_t)p], edge_ny[(size_t)p], edge_nz[(size_t)p]);
                 const double d_ii = dot(nh, C_sub[i].ET[kf].matvec(nh));
                 const double d_jj = dot(nh, C_sub[j].ET[kf].matvec(nh));
                 const double D_nn = std::max(1.0 / 3.0 * 0.25, 0.5 * (d_ii + d_jj));
@@ -1432,12 +1444,7 @@ static bool rt_train_neural_macro_op(MPI_Comm comm, uint64_t topo_epoch,
         const uint64_t pgen = ml_engine_get_published_identity(g_rt_ctx.op_id, 0, prev_id) ? prev_id.generation : 0ULL;
         const uint64_t tok  = g_rt_ctx.next_pub_tok++;
         MlModelMeta mm{};
-        mm.n_aux = 28;
-        for(int f = 0; f < ML_RT_NN_IN; f++) {mm.aux[f] = nb.mid[f]; mm.aux[ML_RT_NN_IN + f] = nb.half[f];}
-        mm.aux[24] = nb.y_scale[0];
-        mm.aux[25] = nb.y_scale[1];
-        mm.aux[26] = nb.train_lum_tot;
-        mm.aux[27] = nb.train_dt_macro;
+        mm.ood_max_norm = 4.0;
 
         if(tr_keys.size() < 32u ||
            !ml_engine_stage_samples_host(g_rt_ctx.op_id, 0, tr_recs.data(), tr_keys.data(), nullptr, (int)tr_keys.size(), false) ||
@@ -1511,7 +1518,7 @@ bool ml_op_rt_init(void)
     sp.arch.grad_target_dim = 0;
     sp.arch.head_kind       = ML_HEAD_VECTOR;
     sp.arch.n_layers        = 3;
-    sp.arch.n_aux           = 28;
+    sp.arch.n_aux           = 0;
     sp.arch.layers[0]       = {ML_LAYER_DENSE, ML_RT_NN_IN, ML_RT_NN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp.arch.layers[1]       = {ML_LAYER_DENSE, ML_RT_NN_H,  ML_RT_NN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp.arch.layers[2]       = {ML_LAYER_DENSE, ML_RT_NN_H,  ML_RT_NN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
@@ -1679,7 +1686,11 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         sw.h_sum   = 1.0;
 #endif
         sw.mass    = (double)P[i].Mass;
-        sw.density = (double)P[i].DensAroundStar;
+#if defined(RT_REPROCESS_INJECTED_PHOTONS) && defined(RT_CHEM_PHOTOION)
+        sw.density = (P[i].Type > 0) ? (double)P[i].DensityAroundParticle : (double)CellP[i].Density;
+#else
+        sw.density = 0.0;
+#endif
         sw.is_sink = (P[i].Type == 5) ? 1 : 0;
         sw.type    = P[i].Type;
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {sw.lum_rate[kf] = lum[kf];}
