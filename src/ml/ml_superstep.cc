@@ -661,8 +661,9 @@ static inline double ss_apply_native_entropy_switch_dtu(int i, double dtu_raw,
     return std::isfinite(dtu) ? dtu : 0.0;
 }
 
-/* Capture pre-cooling hydro DtInternalEnergy for active gas cells BEFORE disk_betacool_parent_routine()
- * zeroes CellP[i].DtInternalEnergy (O(1) bounded migration-aware hash map, 0 bytes on CellP[] — P1-1/P1-2!). */
+/* Capture pre-cooling hydro DtInternalEnergy for active gas cells BEFORE cooling_parent_routine()
+ * (or disk_betacool_parent_routine()) overwrites/zeroes CellP[i].DtInternalEnergy (O(1) bounded
+ * migration-aware hash map, 0 bytes on CellP[] — P1-1/P1-2!). */
 static void ss_capture_pre_cool_hydro_dtu(void)
 {
     if(g_ss_ctx.mode == 0 || All.TotN_gas <= 0) {return;}
@@ -673,7 +674,6 @@ static void ss_capture_pre_cool_hydro_dtu(void)
     for(int a = 0; a < n_act; a++) {
         const int i = ActiveParticleList[(size_t)a];
         if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
-        if(ml_superstep_is_kick_suppressed(i, 1)) {continue;}
         const double ga[3] = {(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
         const double dtu = ss_apply_native_entropy_switch_dtu(
             i, (double)CellP[i].DtInternalEnergy, ga, (double)P[i].Particle_DivVel,
@@ -686,6 +686,21 @@ static void ss_capture_pre_cool_hydro_dtu(void)
 static double ss_lookup_pre_cool_hydro_dtu(int i)
 {
     if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
+    /* Check cached pre-cooling code-unit hydro DtInternalEnergy FIRST (general COOLING overwrites
+     * CellP[i].DtInternalEnergy with CGS rates during cooling_parent_routine()!). */
+    if(!g_ss_ctx.cached_hydro_dtu.empty()) {
+        auto it = g_ss_ctx.cached_hydro_dtu.find(make_particle_key(i));
+        if(it != g_ss_ctx.cached_hydro_dtu.end() && std::isfinite(it->second)) {
+            return it->second;
+        }
+    }
+#if defined(COOLING) && !defined(COOL_DISK_BETA)
+    /* Fallback if not in cache under general COOLING: use physical code-unit adiabatic PdV rate,
+     * never touching post-cooling CGS-contaminated CellP[i].DtInternalEnergy. */
+    const double u0 = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+    const double pdv = -(ML_SS_GAS_GAMMA - 1.0) * u0 * ((double)P[i].Particle_DivVel * All.cf_a2inv);
+    return std::isfinite(pdv) ? pdv : 0.0;
+#else
     const double live_raw = (double)CellP[i].DtInternalEnergy;
     if(std::isfinite(live_raw) && fabs(live_raw) > 1.0e-30) {
         const double ga[3] = {(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
@@ -694,13 +709,8 @@ static double ss_lookup_pre_cool_hydro_dtu(int i)
             (double)CellP[i].InternalEnergy, (double)CellP[i].Pressure,
             (double)CellP[i].Density, (double)CellP[i].Gamma, (double)CellP[i].InternalEnergyPred);
     }
-    if(!g_ss_ctx.cached_hydro_dtu.empty()) {
-        auto it = g_ss_ctx.cached_hydro_dtu.find(make_particle_key(i));
-        if(it != g_ss_ctx.cached_hydro_dtu.end() && std::isfinite(it->second)) {
-            return it->second;
-        }
-    }
     return 0.0;
+#endif
 }
 
 /* Exact interior-only self-gravity potential energy per unit mass U_int_self over the resolved
@@ -1338,10 +1348,10 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             ss_wrap_pos_into_box(pr.x1);
             if(P[i].Type == 0) {
                 const double u0 = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
-                /* Exact adiabatic PdV work from Particle_DivVel (always in physical code units;
-                 * never contaminated by cooling.cc's post-step CGS overwrite of DtInternalEnergy!) */
-                const double du_pdv_rate = -(ML_SS_GAS_GAMMA - 1.0) * u0 * ((double)P[i].Particle_DivVel * All.cf_a2inv);
-                const double du_h = std::max(-0.5 * u0, std::min(1.0 * u0, du_pdv_rate * window_dt));
+                /* Exact pre-cooling code-unit MFM hydro rate (PdV + Riemann shock dissipation,
+                 * captured before cooling_parent_routine() overwrites DtInternalEnergy with CGS). */
+                const double dtu_h = ss_lookup_pre_cool_hydro_dtu(i);
+                const double du_h = std::max(-0.5 * u0, std::min(100.0 * u0, dtu_h * window_dt));
                 pr.u0 = u0;
                 pr.u1 = std::max((double)All.MinEgySpec, u0 + (std::isfinite(du_h) ? du_h : 0.0));
                 pr.du_cool_signed = 0.0;
@@ -9430,6 +9440,13 @@ void ml_superstep_after_gravity_before_closing_kick(void)
     }
     /* Tier 2 passed -> leave staged_dp_close staged; booked exact-once in ml_superstep_before_closing_kick()
      * AFTER compute_hydro_densities_and_forces() passes Layer-B! */
+#endif
+}
+
+void ml_superstep_capture_pre_cool_hydro(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    ss_capture_pre_cool_hydro_dtu();
 #endif
 }
 

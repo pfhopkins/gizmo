@@ -291,6 +291,9 @@ void run(void)
         compute_initial_accelerations(); /* GR: seed HydroAccel/DtInternalEnergy from the initial fluxes (a first kick over a nominal step) */
 #endif
 
+#ifdef ML_SUPERSTEP
+        ml_superstep_capture_pre_cool_hydro();
+#endif
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion */
 #ifdef GRAVITY_HYBRID_OPENING_CRIT
         /* The first step's single Barnes-Hut pass (accel.cc) leaves the relative criterion without a scale: OldAcc is
