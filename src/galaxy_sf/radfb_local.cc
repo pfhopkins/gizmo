@@ -39,6 +39,7 @@
 #include "../gravity/gpu_gravity_tree.h"
 #include "../mesh/neighbor_loop_runner.h"
 #include "../system/gpu_particles_arena.h"
+#include "galsf_gpu_decls.h"
 #endif
 
 /* radiation_pressure_winds_consolidated moved → radfb_rp_loop.cc (see
@@ -618,10 +619,21 @@ static int hii_greedy_ionize_source(const HIISourcePrep& src,
  * body through hii_greedy_ionize_source; behavior otherwise unchanged.
  * Redundant-ghost-import drop deferred pending periodic-wrap candidate-counter
  * pre-validation. */
-static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
-                         double uion,
-                         HIIStats& s)
+enum HiiGpuPhase { HiiGpuInputs, HiiGpuGeometry, HiiGpuRawTransfer, HiiGpuHostIonization, HiiGpuCleanup, HiiGpuPhaseCount };
+
+static void hii_gpu_path(const std::vector<HIISourcePrep>& src, double uion, HIIStats& s,
+                         double *phase_seconds)
 {
+    double phase_start = phase_seconds ? my_second() : 0.0;
+    HiiGpuPhase current_phase = HiiGpuInputs;
+    auto next_phase = [&](HiiGpuPhase phase) {
+        if(phase_seconds) {
+            const double now = my_second();
+            phase_seconds[current_phase] += timediff(phase_start, now);
+            phase_start = now;
+            current_phase = phase;
+        }
+    };
     const int num_src = (int)src.size();
     if(num_src == 0) {return;}
 
@@ -664,6 +676,7 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
             src_pos_flat.push_back((double)src[aa].pos[2]);
         }
 
+        next_phase(HiiGpuGeometry);
         std::vector<int> gnl_neighbors_host;
         if(num_src > 0) {
             gpu_particles_arena_acquire(num_all, P, CellP);
@@ -693,6 +706,7 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
                 }
             }
         }
+        next_phase(HiiGpuRawTransfer);
         const int64_t *cand_offsets = used_gpu_filter ? hii_filtered.offsets : gnl.offsets;
         int64_t        cand_total   = used_gpu_filter ? hii_filtered.total_cands : gnl.total_pairs;
         if(!used_gpu_filter && cand_total > 0) {
@@ -716,6 +730,7 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
          * flat arenas (avoiding num_src heap allocations), then run the sequential greedy
          * ionization sweep in exact source order. Sources with equal-density ties, non-finite
          * densities, or allocation fallback execute hii_greedy_ionize_source on their raw slice. */
+        next_phase(HiiGpuHostIonization);
         if(cand_total > 0 && cand_offsets) {
             std::vector<int> cand_buf;
             std::unordered_set<int> ionized;
@@ -814,6 +829,7 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
                                       __FILE__, __LINE__, __FUNCTION__);
     }
 
+    next_phase(HiiGpuCleanup);
     try {
         gpu_ngb_filter_hii_free(&hii_filtered);
         gpu_ngb_list_free(&gnl);
@@ -822,6 +838,7 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
                                       __FILE__, __LINE__, __FUNCTION__);
     }
     if(arena_acquired) {gpu_particles_arena_invalidate();}
+    next_phase(HiiGpuPhaseCount);
     /* No ghost import (singledomain) -> nothing to clean up here. */
 }
 
@@ -987,21 +1004,29 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
     }
 }
 
-void HII_heating_singledomain(void)    /* this version of the HII routine only communicates with particles on the same processor */
+bool HII_heating_singledomain(void)    /* true when this call has collectively checked STOP */
 {
 #ifdef RT_CHEM_PHOTOION
-    return; // the work here is done in the actual RT routines if this switch is enabled //
+    return false; // the work here is done in the actual RT routines if this switch is enabled //
 #endif
-    if(All.HIIRegion_fLum_Coupled<=0) {return;}
-    if(All.Time<=0) {return;}
+    if(All.HIIRegion_fLum_Coupled<=0) {return false;}
+    if(All.Time<=0) {return false;}
     PRINT_STATUS("Local HII-Region photo-heating/ionization calculation");
 #ifdef OTH_P0_SCOREBOARD
     const double t_hii_0 = my_second();
 #endif
     double uion = HIIRegion_Temp / (MEAN_MOLECULAR_WEIGHT_IONIZED * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS); /* assume fully-ionized gas with gamma=5/3 */
 
+    const int threshold = gizmo_nlr_modeb_threshold_sum_for("hii", /*spec_default=*/256);
+    const bool native_provider = step_discrete_particle_storage()
+        && gizmo_gpu_offload_min_count(GPU_OFFLOAD_PARTICLE_LOOP) != INT_MAX
+        && threshold != INT_MAX;
     HIIStats stats = {};
     std::vector<HIISourcePrep> src;
+#ifdef OTH_P0_SCOREBOARD
+    double hii_gpu_phases[HiiGpuPhaseCount] = {};
+    double device_source_calls = 0.0, device_source_rows = 0.0;
+#endif
 
     /* Pre-pass: identify candidate sources, accumulate census diagnostics for
      * ALL ionizing candidates (preserves total_N_ionizing_part semantics as a
@@ -1011,11 +1036,30 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
      * across OpenMP threads with per-thread buffers merged in deterministic
      * thread order so source ordering and census sums are reproducible. */
     try {
-        step_materialize_active();
-        const size_t n_act = ActiveParticleList.size();
-        const int *act_data = ActiveParticleList.data();
+        size_t n_act = 0;
+        const int *act_data = nullptr;
+        bool device_candidates = false;
+#ifndef CHIMES_HII_REGIONS
+        if(native_provider && !gizmo_controlled_stop_local_reason()) {device_candidates = hii_borrow_device_candidates(act_data, n_act);}
+#endif
+#ifdef OTH_P0_SCOREBOARD
+        if(device_candidates) {
+            device_source_calls = 1.0;
+            device_source_rows = (double)n_act;
+            static bool reported_candidates = false;
+            if(n_act > 0 && !reported_candidates) {
+                printf("..hii_device_candidates rank=%d rows=%zu\n", ThisTask, n_act);
+                reported_candidates = true;
+            }
+        }
+#endif
+        if(!device_candidates && !gizmo_controlled_stop_local_reason()) {
+            step_materialize_active();
+            n_act = ActiveParticleList.size();
+            act_data = ActiveParticleList.data();
+        }
         int shadow_n = 0;
-        const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+        const HostWalkShadowParticle *walk_shadow = device_candidates ? nullptr : host_walk_shadow_ptr(&shadow_n);
         const int comoving_on = All.ComovingIntegrationOn;
         auto hii_type_eligible = [&](int ip) -> bool {
             const int tp = (walk_shadow && ip >= 0 && ip < shadow_n) ? (int)walk_shadow[ip].Type : (int)P[ip].Type;
@@ -1056,7 +1100,7 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
 #endif
                 for(size_t k = 0; k < n_act; k++) {
                     const int ip = act_data[k];
-                    if(!hii_type_eligible(ip)) continue;
+                    if(!device_candidates && !hii_type_eligible(ip)) continue;
                     if(P[ip].Mass <= 0 || !isfinite(P[ip].Mass)) continue;
                     double dt_i = get_particle_feedback_timestep_in_physical(ip, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
@@ -1100,7 +1144,7 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
         } else {
             for(size_t k = 0; k < n_act; k++) {
                 const int ip = act_data[k];
-                if(!hii_type_eligible(ip)) continue;
+                if(!device_candidates && !hii_type_eligible(ip)) continue;
                 if(P[ip].Mass <= 0 || !isfinite(P[ip].Mass)) continue;
                 double dt_i = get_particle_feedback_timestep_in_physical(ip, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
@@ -1131,46 +1175,57 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
                                       __FILE__, __LINE__, __FUNCTION__);
     }
 
-    /* Collective dispatch + pre-work census in one Allreduce: all ranks agree
-     * on global_num_src (exact in IEEE-754 double up to 2^53), and on quiet
-     * steps with zero firing sources the post-work diagnostic Reduce is skipped
-     * because total_m_ionized / total_N_ionized / avg_RHII are identically 0. */
-    const double loc_pre[3] = {(double)src.size(), stats.total_N_ionizing_part, stats.total_Ndot_ionizing};
-    double glob_pre[3] = {0.0, 0.0, 0.0};
 #ifdef OTH_P0_SCOREBOARD
     const double t_hii_pre = my_second();
-#endif
-    MPI_Allreduce(loc_pre, glob_pre, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-#ifdef OTH_P0_SCOREBOARD
-    const double t_hii_allred = my_second();
     double hii_local_s = 0.0, hii_gpu_s = 0.0, hii_postred_s = 0.0;
+    double *gpu_provider_timing = hii_gpu_phases;
+#else
+    double *gpu_provider_timing = nullptr;
 #endif
-    const long long global_num_src = (long long)glob_pre[0];
+    auto run_provider = [&](bool use_gpu) {
+        const double start = my_second();
+        if(use_gpu) {hii_gpu_path(src, uion, stats, gpu_provider_timing);}
+        else {hii_local_path(src, uion, stats);}
+        const double elapsed = timediff(start, my_second());
+        gizmo_particle_storage_note_consumer_time(0, elapsed);
+#ifdef OTH_P0_SCOREBOARD
+        if(use_gpu) {hii_gpu_s += elapsed;}
+        else {hii_local_s += elapsed;}
+#endif
+    };
 
-    double totMPI_N_ionizing_part = glob_pre[1], totMPI_Ndot_ionizing = glob_pre[2];
-    double totMPI_m_ionized = 0.0, totMPI_N_ionized = 0.0, totMPI_avg_RHII = 0.0;
-    if(global_num_src > 0) {
-        int threshold = gizmo_nlr_modeb_threshold_sum_for("hii", /*spec_default=*/256);
-        const bool discrete_hii_gpu = step_discrete_particle_storage()
-            && gizmo_gpu_offload_min_count(GPU_OFFLOAD_PARTICLE_LOOP) != INT_MAX
-            && threshold != INT_MAX;
-        if(!src.empty()) {
-            const double t_hii_adapt0 = my_second();
-            if(!discrete_hii_gpu && global_num_src <= threshold) {
-                hii_local_path(src, uion, stats);
+    /* The native provider has no MPI or cross-rank dependencies. Placement can
+     * differ by rank, so every rank enters the same census and completion vote.
+     * A rank that needs the global threshold contributes a deferred-work flag. */
+    if(native_provider && !src.empty() && !gizmo_controlled_stop_local_reason()) {run_provider(true);}
+    enum HiiVote { SourceCount, IonizingCount, PhotonRate, IonizedMass, IonizedCount,
+                   MassWeightedRadius, Stop, DeferredProvider, VoteSize };
+    const double local[VoteSize] = {
+        (double)src.size(), stats.total_N_ionizing_part, stats.total_Ndot_ionizing,
+        stats.total_m_ionized, stats.total_N_ionized, stats.avg_RHII,
+        gizmo_controlled_stop_local_reason() ? 1.0 : 0.0,
+        !native_provider && !src.empty() ? 1.0 : 0.0
+    };
+    double global[VoteSize] = {};
 #ifdef OTH_P0_SCOREBOARD
-                hii_local_s = timediff(t_hii_adapt0, my_second());
+    const double t_hii_vote0 = my_second();
 #endif
-            } else {
-                hii_gpu_path(src, uion, stats);
+    MPI_Allreduce(local, global, VoteSize, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 #ifdef OTH_P0_SCOREBOARD
-                hii_gpu_s = timediff(t_hii_adapt0, my_second());
+    const double hii_vote_s = timediff(t_hii_vote0, my_second());
 #endif
-            }
-            gizmo_particle_storage_note_consumer_time(0, timediff(t_hii_adapt0, my_second()));
-        }
-        double loc_post[3] = {stats.total_m_ionized, stats.total_N_ionized, stats.avg_RHII};
-        double glob_post[3] = {0.0, 0.0, 0.0};
+    if(global[Stop] > 0) {
+        /* The usual MAX vote retains the rank-local first reason and exit path. */
+        gizmo_exit_bad_stop_if_requested("accel:after_hii_heating");
+        return true;
+    }
+
+    double totMPI_m_ionized = global[IonizedMass], totMPI_N_ionized = global[IonizedCount],
+           totMPI_avg_RHII = global[MassWeightedRadius];
+    if(global[DeferredProvider] > 0) {
+        if(!native_provider && !src.empty()) {run_provider(global[SourceCount] > threshold);}
+        const double loc_post[3] = {stats.total_m_ionized, stats.total_N_ionized, stats.avg_RHII};
+        double glob_post[3] = {};
 #ifdef OTH_P0_SCOREBOARD
         const double t_hii_post0 = my_second();
 #endif
@@ -1182,6 +1237,7 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
         totMPI_N_ionized = glob_post[1];
         totMPI_avg_RHII  = glob_post[2];
     }
+    const double totMPI_N_ionizing_part = global[IonizingCount], totMPI_Ndot_ionizing = global[PhotonRate];
 
     if(ThisTask == 0)
     {
@@ -1195,31 +1251,56 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
     } // ThisTask == 0
 #ifdef OTH_P0_SCOREBOARD
     {
-        static long long hii_split_calls = 0, hii_active_calls = 0;
-        static double hii_cum[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        static bool reported_route[2] = {};
+        const bool deferred = global[DeferredProvider] > 0;
+        if(ThisTask == 0 && global[SourceCount] > 0 && !reported_route[deferred]) {
+            printf("..hii_route deferred=%d sources=%.0f ionized=%.0f\n", (int)deferred,
+                   global[SourceCount], totMPI_N_ionized);
+            reported_route[deferred] = true;
+        }
+        static long long hii_split_calls = 0, hii_active_calls = 0, hii_deferred_calls = 0;
+        constexpr int gpu_first = 6;
+        constexpr int device_calls_index = gpu_first + HiiGpuPhaseCount;
+        constexpr int device_rows_index = device_calls_index + 1;
+        constexpr int split_size = device_rows_index + 1;
+        static double hii_cum[split_size] = {};
         hii_cum[0] += timediff(t_hii_0, t_hii_pre);
-        hii_cum[1] += timediff(t_hii_pre, t_hii_allred);
+        hii_cum[1] += hii_vote_s;
         hii_cum[2] += hii_local_s;
         hii_cum[3] += hii_gpu_s;
         hii_cum[4] += hii_postred_s;
-        if(global_num_src > 0) {++hii_active_calls;}
+        for(int k = 0; k < HiiGpuPhaseCount; ++k) {hii_cum[gpu_first + k] += hii_gpu_phases[k];}
+        hii_cum[device_calls_index] += device_source_calls;
+        hii_cum[device_rows_index] += device_source_rows;
+        if(global[SourceCount] > 0) {++hii_active_calls;}
+        if(global[DeferredProvider] > 0) {++hii_deferred_calls;}
         if(++hii_split_calls % 500 == 0) {
-            double mean_s[5] = {0.0, 0.0, 0.0, 0.0, 0.0}, max_s[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-            MPI_Reduce(hii_cum, mean_s, 5, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-            MPI_Reduce(hii_cum, max_s,  5, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+            double mean_s[split_size] = {}, max_s[split_size] = {};
+            const double diag_begin = my_second();
+            MPI_Reduce(hii_cum, mean_s, split_size, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+            MPI_Reduce(hii_cum, max_s,  split_size, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+            const double latest_diag_s = timediff(diag_begin, my_second());
+            hii_cum[5] += latest_diag_s;
             if(ThisTask == 0) {
-                for(int k = 0; k < 5; ++k) {mean_s[k] /= NTask;}
-                printf("..hii_split (calls=%lld active=%lld) [mean/max s] pre_scan=%.4f/%.4f glob_pre=%.4f/%.4f local_work=%.4f/%.4f gpu_work=%.4f/%.4f post_reduce=%.4f/%.4f\n",
+                for(double &value : mean_s) {value /= NTask;}
+                printf("..hii_split (calls=%lld active=%lld) [mean/max s] pre_scan=%.4f/%.4f glob_pre=%.4f/%.4f local_work=%.4f/%.4f gpu_work=%.4f/%.4f post_reduce=%.4f/%.4f diag_reduce_prior=%.4f/%.4f diag_latest_rank0=%.6f deferred=%lld\n",
                        hii_split_calls, hii_active_calls,
                        mean_s[0], max_s[0], mean_s[1], max_s[1],
                        mean_s[2], max_s[2], mean_s[3], max_s[3],
-                       mean_s[4], max_s[4]);
+                       mean_s[4], max_s[4], mean_s[5], max_s[5],
+                       latest_diag_s, hii_deferred_calls);
+                printf("..hii_provider (calls=%lld) [mean s] inputs=%.4f ngl_filter=%.4f raw_transfer=%.4f host_ionization=%.4f cleanup=%.4f candidate_device_calls=%.0f candidate_host_rows=%.0f\n",
+                       hii_split_calls, mean_s[gpu_first + HiiGpuInputs], mean_s[gpu_first + HiiGpuGeometry],
+                       mean_s[gpu_first + HiiGpuRawTransfer], mean_s[gpu_first + HiiGpuHostIonization],
+                       mean_s[gpu_first + HiiGpuCleanup], mean_s[device_calls_index] * NTask,
+                       mean_s[device_rows_index] * NTask);
             }
         }
     }
 #endif
     cpu_charge(CPU_HIIHEATING, measure_time());
-} // void HII_heating_singledomain(void)
+    return global[DeferredProvider] == 0;
+} // HII_heating_singledomain
 
 
 

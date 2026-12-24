@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <vector>
 
@@ -179,6 +180,82 @@ void gizmo_reduce_step_control(StepControlReduction &values)
     MPI_Allreduce(MPI_IN_PLACE, &values, 1, type, op, MPI_COMM_WORLD);
     ControlledStop_GlobalCode = values.stop;
 }
+namespace {
+using TimebinLogHistogram = std::array<long long, 2 * TIMEBINS>;
+
+TimebinLogHistogram read_timebin_log_histogram()
+{
+    TimebinLogHistogram histogram{};
+    for(int b = 0; b < TIMEBINS; ++b) {
+        histogram[b] = TimeBinCount[b];
+        histogram[b + TIMEBINS] = TimeBinCountGas[b];
+    }
+    return histogram;
+}
+
+struct SyncPointLogReceipt {
+    long long step = -1;
+    integertime tick = -1;
+    TimebinLogHistogram local{};
+    TimebinLogHistogram global{};
+};
+
+struct SyncPointBinVote {
+    StepControlReduction control;
+    TimebinLogHistogram histogram;
+};
+
+SyncPointLogReceipt sync_point_log_receipt;
+
+void write_timebin_log(const TimebinLogHistogram &histogram);
+
+void output_sync_point_log()
+{
+    const auto &receipt = sync_point_log_receipt;
+    if(receipt.step != All.NumCurrentTiStep || receipt.tick != All.Ti_Current
+       || receipt.local != read_timebin_log_histogram()) {
+        gizmo_fatal_fast_exit(90001001, "time-bin histogram changed after the sync-point vote");
+    }
+    write_timebin_log(receipt.global);
+}
+
+void reduce_sync_point_bins(StepControlReduction &values)
+{
+    static MPI_Datatype type = MPI_DATATYPE_NULL;
+    static MPI_Op op = MPI_OP_NULL;
+    constexpr int words = 5 + 2 * TIMEBINS;
+    static_assert(sizeof(SyncPointBinVote) == words * sizeof(long long), "sync-point bin vote layout");
+    if(type == MPI_DATATYPE_NULL) {
+        MPI_Type_contiguous(words, MPI_LONG_LONG, &type);
+        MPI_Type_commit(&type);
+        MPI_Op_create([](void *in, void *inout, int *len, MPI_Datatype *) {
+            const auto *src = static_cast<const SyncPointBinVote *>(in);
+            auto *dst = static_cast<SyncPointBinVote *>(inout);
+            for(int i = 0; i < *len; ++i) {
+                auto &control = dst[i].control;
+                const auto &other = src[i].control;
+                control.sum += other.sum;
+                for(int j = 0; j < 3; ++j) {control.max[j] = std::max(control.max[j], other.max[j]);}
+                control.stop = std::max(control.stop, other.stop);
+                for(int b = 0; b < 2 * TIMEBINS; ++b) {dst[i].histogram[b] += src[i].histogram[b];}
+            }
+        }, 1, &op);
+    }
+
+    /* Candidate drift below changes geometry and keeps this membership epoch. */
+    auto &receipt = sync_point_log_receipt;
+    receipt.step = All.NumCurrentTiStep;
+    receipt.tick = All.Ti_Current;
+    receipt.local = read_timebin_log_histogram();
+    SyncPointBinVote vote{values, receipt.local};
+    vote.control.stop = ControlledStop_LocalCode.load();
+    MPI_Allreduce(MPI_IN_PLACE, &vote, 1, type, op, MPI_COMM_WORLD);
+    values = vote.control;
+    ControlledStop_GlobalCode = values.stop;
+    receipt.global = vote.histogram;
+}
+} // namespace
+
 #ifdef KETJU_REGULARIZATION
 int gizmo_collect_controlled_stop_and_max(int value)
 {
@@ -562,7 +639,7 @@ void run(void)
             cpu_charge_child(CPU_SIDX_REFRESH,
                              cpu_minus_children(timediff(t_sidx_start, my_second()), child0_sidx));
         }
-        output_log_messages();	/* write some info to log-files */
+        output_sync_point_log();	/* write this sync point using the bin vote */
         cpu_charge(CPU_LOGMSG, measure_time());
 
         set_non_standard_physics_for_current_time();	/* update auxiliary physics for current time */
@@ -1378,7 +1455,7 @@ void find_next_sync_point_and_drift(integertime ti_next_kick_global)
 
   StepControlReduction bins{NumForceUpdate,
                             {highest_active_bin, highest_occupied_bin, -lowest_occupied_bin}, 0};
-  gizmo_reduce_step_control(bins);
+  reduce_sync_point_bins(bins);
   GlobNumForceUpdate = bins.sum;
   All.NumForcesSinceLastTreeBuild += GlobNumForceUpdate;
   All.HighestActiveTimeBin = bins.max[0];
@@ -1614,6 +1691,15 @@ integertime find_next_outputtime(integertime ti_curr)
  */
 void output_log_messages(void)
 {
+  const auto local = read_timebin_log_histogram();
+  TimebinLogHistogram global{};
+  MPI_Allreduce(local.data(), global.data(), 2 * TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  write_timebin_log(global);
+}
+
+namespace {
+void write_timebin_log(const TimebinLogHistogram &histogram)
+{
   double z;
   int i, j;
   long long tot, tot_gas;
@@ -1623,14 +1709,8 @@ void output_log_messages(void)
   double weight, corr_weight;   /* 2^(bins below the highest occupied): beyond an int after 31 bins */
   double sum, avg_CPU_TimeBin[TIMEBINS], frac_CPU_TimeBin[TIMEBINS];
 
-  long long local[2 * TIMEBINS], global[2 * TIMEBINS] = {};
-  for(int b = 0; b < TIMEBINS; ++b) {
-      local[b] = TimeBinCount[b];
-      local[b + TIMEBINS] = TimeBinCountGas[b];
-  }
-  MPI_Allreduce(local, global, 2 * TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-  std::copy_n(global, TIMEBINS, tot_count);
-  std::copy_n(global + TIMEBINS, TIMEBINS, tot_count_gas);
+  std::copy_n(histogram.data(), TIMEBINS, tot_count);
+  std::copy_n(histogram.data() + TIMEBINS, TIMEBINS, tot_count_gas);
 
 #if defined(IO_SUPPRESS_TIMEBIN_STDOUT)
     if((ThisTask == 0) && (All.HighestActiveTimeBin>=(TIMEBINS-IO_SUPPRESS_TIMEBIN_STDOUT)))
@@ -1732,7 +1812,7 @@ void output_log_messages(void)
 
   output_extra_log_messages();
 }
-
+} // namespace
 
 
 

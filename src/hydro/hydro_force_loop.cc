@@ -2345,7 +2345,7 @@ void hydro_force(void)
     /* Model 2 requests authoritative shock endpoints to estimate crossing
      * balances. The closing kick and cooling pay them from applied heat. */
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
-    (void)gizmo_hydro_corridor_external_csr();
+    (void)nlr_corridor_compat_csr(true, NlrCorridorReadSite::ForceShock);
 #endif
     cr_shock_surface_reconstruction();
 
@@ -2358,6 +2358,9 @@ void hydro_force(void)
     const double hf_t_clean0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
 #endif
     gizmo_hydro_cleanup_symlist_and_ghosts();
+#ifdef OTH_P0_SCOREBOARD
+    if(ThisTask == 0 && All.NumCurrentTiStep % 100 == 0) {nlr_corridor_print_read_sites();}
+#endif
     if(g_hf_final_pending) {
         if(gizmo_gpu_stream_event_query(g_hf_final_done) != 1 && gizmo_gpu_stream_event_sync(g_hf_final_done) != 0) {
             gizmo_gpu_fence_device();

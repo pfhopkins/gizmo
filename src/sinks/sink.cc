@@ -47,9 +47,10 @@ void sink_accretion(void)
     ghost_exchange_cleanup();
     sink_start();              /* allocates and cleans SinkTempInfo struct */
 
-    int any_active_sink_local = (N_active_loc_Sink > 0) ? 1 : 0;
+    int any_active_sink_local = gizmo_controlled_stop_local_reason() ? 2 : (N_active_loc_Sink > 0);
     int any_active_sink_global = 0;
     MPI_Allreduce(&any_active_sink_local, &any_active_sink_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(any_active_sink_global == 2) {gizmo_exit_bad_stop_if_requested("sink:after_start"); return;}
     if(!any_active_sink_global)
     {
         /* No rank has an active sink this step: keep active-bin summary totals
@@ -626,13 +627,7 @@ void set_sink_long_range_rp(int i, int n) /* pre-set quantities needed for long-
 /* determine if a sink is active to execute the neighbor loops above */
 int sink_isactive(int i)
 {
-    if(P[i].Type != 5) {return 0;} // only sinks
-    if(P[i].KernelRadius <= 0) {return 0;} // only H>0, i.e. found neighbors
-    if(P[i].Mass <= 0) {return 0;} // only mass>0, i.e. not already marked for deletion
-#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-    if(!P[i].do_gas_search_this_timestep) {return 0;} // only do loops if we have actually done the density pass
-#endif
-    return 1; // otherwise yes, we are active
+    return sink_stage_source_active(SinkStage::Environment, P[i]);
 }
 
 

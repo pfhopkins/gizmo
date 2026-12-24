@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <algorithm>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../core/timestep_control.h"
@@ -26,13 +27,28 @@
 
 #ifdef SINK_PARTICLES // top-level flag [needs to be here to prevent compiler breaking when this is not active] //
 
+struct SinkCohortRow {int particle, row;};
+static SinkCohortRow *sink_cohort_lookup = nullptr;
+
+static void sink_build_cohort_lookup()
+{
+    if(N_active_loc_Sink <= 1) {return;}
+    sink_cohort_lookup = static_cast<SinkCohortRow *>(
+        mymalloc("sink_cohort_lookup", size_t(N_active_loc_Sink) * sizeof(SinkCohortRow)));
+    for(int row = 0; row < N_active_loc_Sink; ++row) {
+        sink_cohort_lookup[row] = {static_cast<int>(SinkTempInfo[row].index), row};
+    }
+    std::sort(sink_cohort_lookup, sink_cohort_lookup + N_active_loc_Sink,
+              [](const SinkCohortRow &a, const SinkCohortRow &b) {return a.particle < b.particle;});
+}
+
 /* function for allocating temp BH data struc needed for feedback routines*/
 void sink_start(void)
 {
     StepActiveDeviceView sink_active;
     const bool sink_resident = step_borrow_active_device(sink_active);
     if(!sink_resident) {step_materialize_active();}
-    const long n_act = sink_resident ? (long)sink_active.count : (long)ActiveParticleList.size();
+    long n_act = sink_resident ? (long)sink_active.count : (long)ActiveParticleList.size();
     const int *act = sink_resident ? NULL : ActiveParticleList.data();
     int *gpu_sinks = NULL;
     int gpu_n_sinks = 0;
@@ -43,20 +59,18 @@ void sink_start(void)
         N_active_loc_Sink = gpu_n_sinks;
         SinkTempInfo = (struct sink_temp_particle_data *) mymalloc("SinkTempInfo", (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data));
         memset( &SinkTempInfo[0], 0, (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data) );
-        for(int out = 0; out < N_active_loc_Sink; out++)
-        {
-            const int i = gpu_sinks[out];
-            P[i].IndexMapToTempStruc = out;
-            SinkTempInfo[out].index = i;
-        }
+        for(int out = 0; out < N_active_loc_Sink; out++) {SinkTempInfo[out].index = gpu_sinks[out];}
         free(gpu_sinks);
+        sink_build_cohort_lookup();
         return;
     }
 
     if(sink_resident) {
         step_materialize_active();
         act = ActiveParticleList.data();
+        n_act = (long)ActiveParticleList.size();
     }
+    if(gizmo_controlled_stop_local_reason()) {n_act = 0;}
     auto is_act_sink = [act](long k) { return sink_isactive(act[k]) != 0; };
     GizmoOrderedSelection sel;
     N_active_loc_Sink = (int) sel.count(n_act, HOST_THREAD_BOOKKEEPING, is_act_sink);
@@ -70,12 +84,11 @@ void sink_start(void)
     if(N_active_loc_Sink > 0)
     {
         sel.fill(is_act_sink, [act](long k, long out) {
-            const int i = act[k];
-            P[i].IndexMapToTempStruc = (int) out; /* allows access via SinkTempInfo[P[i].IndexMapToTempStruc] */
-            SinkTempInfo[out].index = i;          /* only meaningful field set here */
+            SinkTempInfo[out].index = act[k];
             return false;
         });
     }
+    sink_build_cohort_lookup();
 
     /* all future loops can now take the following form:
      for(i=0; i<N_active_loc_Sink; i++)
@@ -87,49 +100,70 @@ void sink_start(void)
 
 }
 
-/* Filter active sinks directly from SinkTempInfo[0..N_active_loc_Sink-1] (already built in
- * ActiveParticleList order by sink_start()) rather than rescanning all of ActiveParticleList
- * on the host CPU twice per sink neighbor loop. */
-bool sink_build_active_list(bool (*is_active)(int), int **list_out,
+/* The environment passes share the cohort already admitted by sink_accretion.
+ * Feed and swallow read current eligibility once, after the prior stage's writes. */
+bool sink_build_active_list(SinkStage stage, int **list_out,
                             int *num_local_active_out, const char *malloc_label)
 {
-    int num_local = 0;
-    for(int t = 0; t < N_active_loc_Sink; t++) {
-        const int i = (int) SinkTempInfo[t].index;
-        if(is_active(i)) {num_local++;}
+    int *active = static_cast<int *>(mymalloc(malloc_label, size_t(std::max(1, N_active_loc_Sink)) * sizeof(int)));
+    int count = 0;
+    const bool environment = stage == SinkStage::Environment || stage == SinkStage::EnvironmentSecond;
+    const bool inspect_host_rows = !environment && !gizmo_controlled_stop_local_reason();
+    if(environment || inspect_host_rows) {
+        for(int t = 0; t < N_active_loc_Sink; t++) {
+            const int i = (int) SinkTempInfo[t].index;
+            if(environment || sink_stage_source_active(stage, P[i])) {active[count++] = i;}
+        }
     }
-    int any_local = (num_local > 0) ? 1 : 0, any_global = 0;
-    MPI_Allreduce(&any_local, &any_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    *num_local_active_out = num_local;
-    if(!any_global) { *list_out = nullptr; return false; }
-
-    int alloc_n = (num_local > 0) ? num_local : 1;
-    *list_out = (int *) mymalloc(malloc_label, alloc_n * sizeof(int));
-    int slot = 0;
-    for(int t = 0; t < N_active_loc_Sink; t++) {
-        const int i = (int) SinkTempInfo[t].index;
-        if(is_active(i)) { (*list_out)[slot++] = i; }
+    int stage_global = 1;
+    if(!environment) {
+        int stage_local = gizmo_controlled_stop_local_reason() ? 2 : (count > 0);
+        MPI_Allreduce(&stage_local, &stage_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(stage_global == 2) {gizmo_exit_bad_stop_if_requested("sink:after_stage_selection");}
     }
+    *num_local_active_out = count;
+#ifdef OTH_P0_SCOREBOARD
+    struct StageCalls {
+        unsigned long long calls, cohort, selected, host_rows, votes;
+    };
+    static StageCalls stats[4]{};
+    StageCalls &c = stats[static_cast<int>(stage)];
+    ++c.calls;
+    c.cohort += N_active_loc_Sink;
+    c.selected += count;
+    if(inspect_host_rows) {c.host_rows += N_active_loc_Sink;}
+    c.votes += !environment;
+    if((c.calls == 1 && ThisTask == 0) || c.calls % 512 == 0) {
+        printf("[SINK_STAGE_SOURCES] rank=%d step=%lld stage=%s calls=%llu cohort=%llu selected=%llu host_rows=%llu votes=%llu\n",
+               ThisTask, (long long)All.NumCurrentTiStep, malloc_label, c.calls, c.cohort, c.selected,
+               c.host_rows, c.votes);
+    }
+#endif
+    if(stage_global != 1) {
+        myfree(active);
+        *list_out = nullptr;
+        return false;
+    }
+    *list_out = active;
     return true;
 }
 
-/* P[i].IndexMapToTempStruc, checked against this step's SinkTempInfo. sink_start() assigns the index only to
-   sinks passing sink_isactive(); a consumer that selects sinks by any other predicate can hold an index left
-   over from an earlier step, which points past the end of SinkTempInfo or at another sink's row. Either way
-   the row's own index no longer names this sink. endrun only requests a stop and returns, so the caller is
-   then handed the spare row sink_start allocates past the active ones: its accesses stay in bounds and leave
-   every active sink's row untouched until the stop. */
+/* The temporary mapping stays in host memory alongside the temporary sink rows.
+ * An unset index takes the spare row and requests STOP before any active row is touched. */
 int sink_tempinfo_index(int i, const char *caller)
 {
-    int t = P[i].IndexMapToTempStruc;
-    if(t < 0 || t >= N_active_loc_Sink || SinkTempInfo[t].index != (MyIDType) i)
-    {
-        printf("%s: task %d sink slot %d (ID %llu, TimeBin %d) has IndexMapToTempStruc=%d, not its row in [0,%d): selected by a predicate other than sink_isactive()\n",
-               caller, ThisTask, i, (unsigned long long) P[i].ID, (int) P[i].TimeBin, t, N_active_loc_Sink);
-        endrun(787201);
-        return N_active_loc_Sink;
+    if(sink_cohort_lookup) {
+        const SinkCohortRow *end = sink_cohort_lookup + N_active_loc_Sink;
+        const auto *entry = std::lower_bound(static_cast<const SinkCohortRow *>(sink_cohort_lookup), end, i,
+            [](const SinkCohortRow &row, int particle) {return row.particle < particle;});
+        if(entry != end && entry->particle == i) {return entry->row;}
+    } else if(N_active_loc_Sink == 1 && SinkTempInfo[0].index == (MyIDType)i) {
+        return 0;
     }
-    return t;
+    printf("%s: task %d sink slot %d is outside this step's %d-row sink cohort\n",
+           caller, ThisTask, i, N_active_loc_Sink);
+    endrun(787201);
+    return N_active_loc_Sink;
 }
 
 
@@ -187,6 +221,10 @@ void sink_end(void)
 #endif
 #endif
 #endif
+    }
+    if(sink_cohort_lookup) {
+        myfree(sink_cohort_lookup);
+        sink_cohort_lookup = nullptr;
     }
     myfree(SinkTempInfo);
 }

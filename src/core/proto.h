@@ -1780,7 +1780,7 @@ double particle_ionizing_luminosity_in_cgs(long i);
 #endif
 
 #ifdef GALSF_FB_FIRE_RT_HIIHEATING
-void HII_heating_singledomain(void);
+bool HII_heating_singledomain(void);
 int do_the_local_ionization(int target, double dt, int source);
 #endif
 

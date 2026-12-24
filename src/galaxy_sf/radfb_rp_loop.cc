@@ -50,6 +50,105 @@
 #include "../mesh/ghost_symlist_lifecycle.h"   /* gizmo_ghost_safety_factor */
 #include "radfb_rp_loop.h"
 
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#include <climits>
+#include "../core/timestep_control.h"
+#include "../declarations/gpu_error_check.h"
+
+namespace {
+/* One bounded prefix transfer. Below twice this size the host path avoids an
+ * extra selector launch and the device copy would save little bandwidth. */
+constexpr int hii_candidate_capacity = 256;
+int *hii_candidate_device = nullptr;
+int *hii_candidate_pinned = nullptr;
+
+void release_hii_candidate_scratch()
+{
+    if(hii_candidate_device) {gizmo_gpu_free_device_unfenced(hii_candidate_device);}
+    if(hii_candidate_pinned) {gizmo_gpu_free_pinned_host(hii_candidate_pinned);}
+    hii_candidate_device = hii_candidate_pinned = nullptr;
+}
+}
+
+bool hii_borrow_device_candidates(const int *&selected, size_t &count)
+{
+    StepActiveDeviceView active;
+    if(!step_borrow_active_device(active) || !active.is_discrete_device()
+       || active.count <= 2 * hii_candidate_capacity
+       || !step_discrete_particle_storage()
+       || gizmo_gpu_offload_min_count(GPU_OFFLOAD_PARTICLE_LOOP) == INT_MAX) {return false;}
+
+    if(!hii_candidate_device) {
+        constexpr size_t bytes = (hii_candidate_capacity + 1) * sizeof(int);
+        hii_candidate_device = static_cast<int *>(gizmo_gpu_alloc_device(bytes, "hii_candidate_ids"));
+        if(hii_candidate_device) {
+            hii_candidate_pinned = static_cast<int *>(gizmo_gpu_alloc_pinned_host(bytes, "hii_candidate_ids_host"));
+        }
+        if(!hii_candidate_device || !hii_candidate_pinned) {
+            release_hii_candidate_scratch();
+            return false;
+        }
+        try {Kokkos::push_finalize_hook(release_hii_candidate_scratch);}
+        catch(const std::bad_alloc &) {
+            release_hii_candidate_scratch();
+            return false;
+        }
+    }
+
+    using namespace particle_arena;
+    using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    using DeviceRows = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>;
+    using PinnedRows = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged>;
+    auto phase = device_begin(fields(FG_GEOM), 0, "hii_candidate_types");
+    const auto *particles = phase.p;
+    const int comoving = All.ComovingIntegrationOn;
+    const int n_active = active.count;
+    const int *ids = active.ids;
+    int *out = hii_candidate_device;
+    const Kokkos::DefaultExecutionSpace exec;
+    bool completed = false;
+    try {
+        Kokkos::parallel_scan("hii_candidate_types", Kokkos::RangePolicy<>(exec, 0, n_active),
+            KOKKOS_LAMBDA(int k, int &prefix, bool final) {
+                const int i = ids[k];
+                const int type = particles[i].Type;
+                const bool keep = is_galsf_stellar_candidate_type(type, comoving)
+#ifdef SINK_HII_HEATING
+                    || type == 5
+#endif
+                    ;
+                if(final && keep && prefix < hii_candidate_capacity) {out[1 + prefix] = i;}
+                prefix += keep;
+                if(final && k == n_active - 1) {out[0] = prefix;}
+            });
+        constexpr int transfer_rows = 1 + hii_candidate_capacity;
+        Kokkos::deep_copy(exec, PinnedRows(hii_candidate_pinned, transfer_rows), DeviceRows(out, transfer_rows));
+        exec.fence("hii_candidate_types");
+        completed = !gizmo_gpu_check_last_error("hii_candidate_types", active.count);
+    } catch(...) {
+        try {exec.fence("hii_candidate_types_recover");}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90001021, "H II candidate selection failed to drain",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90001021, "H II candidate selection failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
+    device_end(phase);
+    if(!completed) {return false;}
+    const int selected_count = hii_candidate_pinned[0];
+    if(selected_count < 0 || selected_count > n_active) {
+        gizmo_request_controlled_stop(90001021, "H II candidate count exceeds active publication",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return false;
+    }
+    if(selected_count > hii_candidate_capacity) {return false;}
+    selected = hii_candidate_pinned + 1;
+    count = static_cast<size_t>(selected_count);
+    return true;
+}
+#endif
+
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
 
 /* ============================================================================

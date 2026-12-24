@@ -213,7 +213,9 @@ const nlr_external_csr * gizmo_hydro_corridor_external_csr(bool need_host_rows =
 void gizmo_hydro_corridor_bind_rows(neighbor_loop_args &args, const nlr_external_csr &csr);
 int *gizmo_hydro_corridor_host_rows_for_csr(const nlr_external_csr *csr, uint64_t row_order,
                                           const char *site);
-void gizmo_hydro_corridor_prepare_transport_rows(void);
+/* A transport keep can take the reserved host backing after its all-rank vote. */
+uint64_t gizmo_hydro_corridor_deferred_transport_order(void);
+int *gizmo_hydro_corridor_take_transport_row_reserve(void);
 
 /* The shared symmetric gas list (gizmo_sym_*) as a caller-built list for the runner; the corridor
  * publishes one, the transport sub-steps build their own. query_radii is resized and filled here. */

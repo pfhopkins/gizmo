@@ -94,7 +94,7 @@ extern struct sink_temp_particle_data       // sinkdata_topass
 
 /* sink_utils.c */
 void sink_start(void);
-int sink_tempinfo_index(int i, const char *caller);   /* checked P[i].IndexMapToTempStruc */
+int sink_tempinfo_index(int i, const char *caller);   /* checked against the current sink cohort */
 void sink_end(void);
 void sink_properties_loop(void);
 double sink_eddington_mdot(double sink_mass);
@@ -108,7 +108,20 @@ double evaluate_sink_jet_efficiency(double mdot, double mass);
 /* sinks.c */
 void sink_final_operations(void);
 int sink_isactive(int i);
-bool sink_build_active_list(bool (*is_active)(int), int **list_out,
+enum class SinkStage { Environment, EnvironmentSecond, Feed, Swallow };
+inline
+bool sink_stage_source_active(SinkStage stage, const particle_data &p)
+{
+    if(p.Type != 5 || p.KernelRadius <= 0 || p.Mass <= 0) {return false;}
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+    if(!p.do_gas_search_this_timestep) {return false;}
+#endif
+    if(stage == SinkStage::Feed) {return p.TimeBin >= 0;}
+    if(stage == SinkStage::Swallow) {return p.SwallowID == 0;}
+    return true;
+}
+
+bool sink_build_active_list(SinkStage stage, int **list_out,
                             int *num_local_active_out, const char *malloc_label);
 
 /* sink_environment.c */

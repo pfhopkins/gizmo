@@ -1701,6 +1701,13 @@ struct nlr_external_csr {
                                   * uploads the host arrays above for the call. */
 };
 
+enum class NlrCorridorReadSite { GradientInit, GradientIteration, GradientHost, GradientCbe, ForceShock, Count };
+const nlr_external_csr *nlr_corridor_compat_csr(bool need_host_rows, NlrCorridorReadSite site);
+#ifdef OTH_P0_SCOREBOARD
+void nlr_note_tiny_resident_gradients(bool below_cutoff, bool zero_mass_host, int device_shadow_rows);
+void nlr_corridor_print_read_sites();
+#endif
+
 struct neighbor_loop_args {
     struct particle_data *P;
     struct gas_cell_data *CellP;

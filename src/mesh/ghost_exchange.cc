@@ -105,7 +105,8 @@ struct GxCorridorDiag {
     long long fb3_reasons[4] = {};
     long long hybrid_direct_ok = 0;
     long long preflight_accepted = 0, preflight_declined = 0;
-    long long preflight_receive_only = 0, preflight_discarded_build = 0;
+    long long preflight_receive_only = 0, preflight_discarded_build = 0, preflight_reused_declined = 0;
+    long long preflight_live_pool = 0, preflight_no_backing = 0, preflight_query_shape = 0, preflight_query_build = 0;
     long long sender_captured_envelopes = 0, sender_capture_overflows = 0;
     long long gpu_sender_flat_ok = 0;
     long long fullrec_win_ok = 0, fullrec_rounds = 0, lazy_prov_skips = 0;
@@ -182,7 +183,8 @@ static void gx_corridor_diag_report()
         d.sender_retry, d.sender_retry_reach,
         d.sender_captured_envelopes, d.sender_capture_overflows,
         d.fb3_reasons[0], d.fb3_reasons[1], d.fb3_reasons[2], d.fb3_reasons[3],
-        d.hybrid_direct_ok, d.preflight_receive_only, d.preflight_discarded_build};
+        d.hybrid_direct_ok, d.preflight_receive_only, d.preflight_discarded_build, d.preflight_reused_declined,
+        d.preflight_live_pool, d.preflight_no_backing, d.preflight_query_shape, d.preflight_query_build};
     long long global_sender[sizeof(local_sender) / sizeof(local_sender[0])] = {};
     double sum_times[4], max_times[4];
     long long max_counts[5];
@@ -248,8 +250,11 @@ static void gx_corridor_diag_report()
            global_sender[4], global_sender[5], global_sender[6], global_sender[7], d.fb3_indexed_rows,
            global_sender[10], global_sender[11], global_sender[12], global_sender[13], global_sender[14],
            global_sender[8], global_sender[9]);
-    printf("..gi_corridor_preflight (cum): accepted=%lld declined=%lld receive_only_rank_steps=%lld discarded_query_builds=%lld\n",
-           d.preflight_accepted, d.preflight_declined, global_sender[15], global_sender[16]);
+    printf("..gi_corridor_preflight (cum): accepted=%lld declined=%lld receive_only_rank_steps=%lld "
+           "discarded_query_builds=%lld reused_after_decline=%lld "
+           "declined_rank_steps[pool/backing/shape/build]=%lld/%lld/%lld/%lld\n",
+           d.preflight_accepted, d.preflight_declined, global_sender[15], global_sender[16], global_sender[17],
+           global_sender[18], global_sender[19], global_sender[20], global_sender[21]);
     fflush(stdout);
 }
 /* The largest ghost import this rank has completed, over the epoch running now and the one before
@@ -750,6 +755,7 @@ struct GxPreparedCompactQueries {
     const gx_query_t *device_queries = nullptr;
     int count = 0;
     double build_seconds = 0;
+    long long global_count = -1;
 };
 
 static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec,
@@ -3031,18 +3037,13 @@ static bool gx_prepare_dense_supply_pool()
     return true;
 }
 
-void source_reach_map_measure_decay(const long long *vote, const char *caller,
-                                    unsigned int radius_policy, unsigned int supply_mask,
-                                    double reach_scale, long long local_queries,
-                                    long long max_sent, long long max_received);
-
 static void gx_walk_export_discover(
     const struct ghost_exchange_spec_t *spec,
     gx_query_t *&local_queries, const gx_query_t *device_queries, int n_local_queries,
     unsigned int supply_mask, int search_mode,
     struct ghost_send_set *send_set,
     struct gx_walk_export_result *res,
-    bool allow_resident, int allow_cold_probe = 1)
+    bool allow_resident, long long known_global_queries, int allow_cold_probe = 1)
 {
     const double walk_pro_t0 = MPI_Wtime();
     if(res) memset(res, 0, sizeof(*res));
@@ -3658,7 +3659,8 @@ static void gx_walk_export_discover(
             if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] <= -2) {g_gx_corridor_diag.vol_aborts++;}
             source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
             source_reach_map_build_if_due();
-            gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries, supply_mask, search_mode, send_set, res, allow_resident, /*allow_cold_probe=*/0);
+            gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries, supply_mask, search_mode,
+                                    send_set, res, allow_resident, known_global_queries, /*allow_cold_probe=*/0);
             return;
         }
         if(!range_probe_all[0]) {
@@ -4017,7 +4019,8 @@ static void gx_walk_export_discover(
     source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
     if(receiver_ok_all && search_mode == NGB_SEARCH_SYMMETRIC && gate_all[1 + SOURCE_REACH_GATE_STOPPED] == 0) {
         source_reach_map_measure_decay(gate_all + 1, spec->caller_name, spec->radius_policy, supply_mask,
-                                       walker_j_reach_scale, n_local_queries, -gate_all[sent_vote], -gate_all[received_vote]);
+                                       walker_j_reach_scale, n_local_queries, -gate_all[sent_vote],
+                                       -gate_all[received_vote], known_global_queries);
     }
     if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] < 0) {
         if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] <= -2) {g_gx_corridor_diag.vol_aborts++;}
@@ -4027,7 +4030,8 @@ static void gx_walk_export_discover(
         release_resident();
         if(receiver_ok) {gx_send_set_abandon(send_set);}
         source_reach_map_build_if_due();
-        gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries, supply_mask, search_mode, send_set, res, allow_resident, /*allow_cold_probe=*/0);
+        gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries, supply_mask, search_mode,
+                                send_set, res, allow_resident, known_global_queries, /*allow_cold_probe=*/0);
         return;
     }
     if(!receiver_ok_all) {
@@ -4113,14 +4117,14 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     struct gx_query_t *local_queries = NULL;
     const gx_query_t *device_queries = nullptr;
     int q_bad = -1;   /* first query index with a non-finite pos/h; -1 = all finite */
-    if(all_gas && N_gas > 0) {
-        device_queries = gx_sender_build_active_queries(nullptr, N_gas, safety_factor, &n_local_queries, true);
-    }
     if(prepared) {
         device_queries = prepared->device_queries;
         n_local_queries = prepared->count;
         OTH_HOT_DEP_IF(n_local_queries > 0);
     } else if(all_gas) {
+        if(N_gas > 0) {
+            device_queries = gx_sender_build_active_queries(nullptr, N_gas, safety_factor, &n_local_queries, true);
+        }
         if(N_gas > 0 && !device_queries) {
             OTH_HOST_ACQ_IF(N_gas > 0);
             OTH_HOT_DEP_IF(N_gas > 0);
@@ -4261,9 +4265,10 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
                local_queries[q_bad].pos[0], local_queries[q_bad].pos[1], local_queries[q_bad].pos[2], local_queries[q_bad].h);
         gizmo_request_controlled_stop(7708, "ghost_exchange (request-driven): non-finite query position or radius", __FILE__, __LINE__, __FUNCTION__);
     }
-    /* Only the all-rank preflight path has already checked exact device
-     * queries and pending stops. It enters with no old pool to drain. */
-    if(!prepared) {gizmo_exit_bad_stop_if_requested("ghost_exchange:query_finite");}
+    /* A locally prepared batch may survive a peer's decline. Only the
+     * all-rank count receipt authorizes omitting the collective stop poll. */
+    const long long known_global_queries = prepared ? prepared->global_count : -1;
+    if(known_global_queries < 0) {gizmo_exit_bad_stop_if_requested("ghost_exchange:query_finite");}
     g_gx_corridor_diag.query_build += MPI_Wtime() - query_build_t0 + (prepared ? prepared->build_seconds : 0.);
 
     /* The routed walk-export producer (sender export + bounded receiver walk,
@@ -4285,7 +4290,8 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     struct gx_walk_export_result walk_export_res;
     gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries,
                             supply_mask, search_mode, send_set, &walk_export_res,
-                            import_rec && import_rec->native_hydro && gizmo_mpi_gpu_direct_enabled());
+                            import_rec && import_rec->native_hydro && gizmo_mpi_gpu_direct_enabled(),
+                            known_global_queries);
     int *device_send_home = walk_export_res.device_send_slots;
     const int *h_pool = send_set->j_to_pool && !device_send_home ? g_glt_cache.pool : nullptr;
     const int num_pool = send_set->num_pool;
@@ -4671,9 +4677,12 @@ bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_co
     const auto sp = gx_compact_hydro_spec(safety_factor);
     GxPreparedCompactQueries prepared;
     StepActiveDeviceView active;
-    bool local_ready = !ghost_pool_is_live() && !gizmo_controlled_stop_local_reason()
+    const bool live_pool = ghost_pool_is_live();
+    const bool backing_ready = !live_pool && !gizmo_controlled_stop_local_reason()
         && gx_discrete_query_storage() && step_borrow_active_device(active)
         && active.is_discrete_device() && active.count >= 0;
+    bool local_ready = backing_ready;
+    bool attempted_build = false;
     if(local_ready && active.count > 0) {
         /* A successful native filter retains a device lease even if it
          * selected no gas. That proves an empty query set on receive-only
@@ -4682,6 +4691,7 @@ bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_co
             && (local_eligible_gas == 0
                 || gx_sender_queries_prepared(sp, active.count, gx_symmetric_device_query_ready(sp, active.count)));
         if(local_ready && local_eligible_gas > 0) {
+            attempted_build = true;
             const double query_t0 = MPI_Wtime();
             const double prep_child0 = CPU_ChildCharged;
             /* The typed filter preserves eligible order. Keep stock's full
@@ -4697,26 +4707,38 @@ bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_co
     }
 
     StepControlReduction readiness{};
+    readiness.sum = prepared.count;
     readiness.max[0] = local_eligible_gas > 0;
     readiness.max[1] = !local_ready;
     gizmo_reduce_step_control(readiness);
     any_global = readiness.max[0] != 0;
     if(!any_global) {return true;}
 
-    /* Cleanup is a no-op on the accepted path. If any rank had a live pool
-     * or requested a stop, enter the original import and query-finite poll. */
+    /* Cleanup is a no-op on ranks with a valid prepared batch. A peer's
+     * decline retains the collective query-finite poll on every rank. */
     ghost_exchange_cleanup();
     import_t0 = my_second();
     import_child0 = CPU_ChildCharged;
-    const bool use_prepared = readiness.max[1] == 0 && readiness.stop == 0;
-    if(use_prepared) {
+    const bool accepted = readiness.max[1] == 0 && readiness.stop == 0;
+    const bool retain_local = local_ready && readiness.stop == 0;
+    if(accepted) {
+        prepared.global_count = readiness.sum;
         ++g_gx_corridor_diag.preflight_accepted;
         if(active.count > 0 && local_eligible_gas == 0) {++g_gx_corridor_diag.preflight_receive_only;}
     } else {
         ++g_gx_corridor_diag.preflight_declined;
-        if(local_eligible_gas > 0 && local_ready) {++g_gx_corridor_diag.preflight_discarded_build;}
+        if(!local_ready) {
+            if(live_pool) {++g_gx_corridor_diag.preflight_live_pool;}
+            else if(!backing_ready) {++g_gx_corridor_diag.preflight_no_backing;}
+            else if(attempted_build) {++g_gx_corridor_diag.preflight_query_build;}
+            else {++g_gx_corridor_diag.preflight_query_shape;}
+        }
+        if(local_eligible_gas > 0 && local_ready) {
+            if(retain_local) {++g_gx_corridor_diag.preflight_reused_declined;}
+            else {++g_gx_corridor_diag.preflight_discarded_build;}
+        }
     }
-    ghost_exchange_impl(&sp, import_rec, false, use_prepared ? &prepared : nullptr);
+    ghost_exchange_impl(&sp, import_rec, false, retain_local ? &prepared : nullptr);
     return true;
 }
 

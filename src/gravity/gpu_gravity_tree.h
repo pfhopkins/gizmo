@@ -438,6 +438,7 @@ int  gpu_device_node_list_publish(const int *list, int n, int base, int cap);
  * 0 = taken (done, or stopped through endrun with nothing to send: the caller still joins the exchange); 1 = not taken
  * (no node has changed; the caller runs the host form).  The release, after the exchange, publishes the drifted nodes'
  * mirrors and frees the list. */
+enum { GPU_HMAX_CLAIM_OVERFLOW = 2 };
 int gpu_force_update_hmax_local(void);
 int gpu_force_hmax_reach_changed(int no);
 int gpu_force_hmax_reach_changed_slot(int slot, int no);

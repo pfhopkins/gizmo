@@ -283,12 +283,14 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
         bool filtered_on_gpu = false;
         if(native && gpu_sym_filter_active_gas(active.ids, active.count, &gas_device.ids,
                                                 &gizmo_sym_num_active, &gizmo_sym_all_active_gas_eligible)) {
-            if(deferred_rows && !is_mode_b && keep_device && !copy_host_neighbors
-               && search_fac == 1.0 && gizmo_sym_num_active > 0) {
+            const bool native_handoff = deferred_rows && !is_mode_b && keep_device && !copy_host_neighbors
+                && search_fac == 1.0;
+            if(native_handoff && gizmo_sym_num_active > 0) {
                 *deferred_rows = static_cast<int *>(malloc((size_t)gizmo_sym_num_active * sizeof(int)));
                 defer_host_rows = *deferred_rows != nullptr;
             }
-            gizmo_sym_active_indices = defer_host_rows ? nullptr : alloc_rows((size_t)gizmo_sym_num_active);
+            const bool empty_native = native_handoff && gizmo_sym_num_active == 0;
+            gizmo_sym_active_indices = (defer_host_rows || empty_native) ? nullptr : alloc_rows((size_t)gizmo_sym_num_active);
             filtered_on_gpu = defer_host_rows || gizmo_sym_num_active == 0 ||
                 gizmo_gpu_copy_from_device_staged(gizmo_sym_active_indices, gas_device.ids,
                                                   (size_t)gizmo_sym_num_active * sizeof(int));
@@ -460,7 +462,6 @@ static inline void gizmo_gradients_refresh_symlist(double safety, double search_
 static inline void gizmo_hydro_cleanup_symlist_and_ghosts(void)
 {
 #ifdef TRANSPORT_SUBCYCLE
-    gizmo_hydro_corridor_prepare_transport_rows();
     if(transport_subcycle_keep_topology()) {return;}   /* the transport sub-steps take the list, device CSR, and pool over */
 #endif
     gizmo_sym_neighbor_list_free();

@@ -3064,7 +3064,8 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
 void source_reach_map_measure_decay(const long long *a, const char *caller,
                                     unsigned int radius_policy, unsigned int supply_mask,
                                     double reach_scale, long long local_queries,
-                                    long long max_sent, long long max_received)
+                                    long long max_sent, long long max_received,
+                                    long long known_global_queries)
 {
     if(!g_map_this_tree || !g_valid) {return;}
     constexpr long long min_queries = 4096;
@@ -3072,8 +3073,10 @@ void source_reach_map_measure_decay(const long long *a, const char *caller,
     if(GlobNumForceUpdate < min_activity ||
        -a[5] * NTask < std::max(min_queries, min_activity)) {return;}
 
-    long long global_queries = 0;
-    MPI_Allreduce(&local_queries, &global_queries, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    long long global_queries = known_global_queries;
+    if(global_queries < 0) {
+        MPI_Allreduce(&local_queries, &global_queries, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    }
     if(global_queries < std::max(min_queries, min_activity) || !caller) {return;}
 
     /* The caller name, policy, and reach scale are collective inputs. A fixed

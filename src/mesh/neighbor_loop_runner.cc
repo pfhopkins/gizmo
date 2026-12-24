@@ -139,6 +139,50 @@
 #include "../radiation/rt_source_injection_loop.h"
 #endif
 
+#ifdef OTH_P0_SCOREBOARD
+static unsigned long long nlr_corridor_first_reads[static_cast<int>(NlrCorridorReadSite::Count)];
+static unsigned long long nlr_tiny_gradient_calls;
+static unsigned long long nlr_tiny_gradient_below_cutoff;
+static unsigned long long nlr_tiny_gradient_zero_mass_host;
+static unsigned long long nlr_tiny_gradient_shadow_rows;
+
+void nlr_note_tiny_resident_gradients(bool below_cutoff, bool zero_mass_host, int device_shadow_rows)
+{
+    if(ThisTask != 0) {return;}
+    ++nlr_tiny_gradient_calls;
+    nlr_tiny_gradient_below_cutoff += below_cutoff;
+    nlr_tiny_gradient_zero_mass_host += zero_mass_host;
+    nlr_tiny_gradient_shadow_rows += device_shadow_rows;
+}
+
+void nlr_corridor_print_read_sites()
+{
+    printf("..corridor_read_sites (rank0, cum): grad_init=%llu grad_iter=%llu grad_host=%llu grad_cbe=%llu"
+           " force_shock=%llu grad_tiny=%llu grad_tiny_below_cutoff=%llu grad_tiny_zero_mass_host=%llu"
+           " grad_tiny_shadow_rows_requested=%llu\n",
+           nlr_corridor_first_reads[0], nlr_corridor_first_reads[1], nlr_corridor_first_reads[2],
+           nlr_corridor_first_reads[3], nlr_corridor_first_reads[4], nlr_tiny_gradient_calls,
+           nlr_tiny_gradient_below_cutoff, nlr_tiny_gradient_zero_mass_host, nlr_tiny_gradient_shadow_rows);
+}
+#endif
+
+const nlr_external_csr *nlr_corridor_compat_csr(bool need_host_rows, NlrCorridorReadSite site)
+{
+#ifdef OTH_P0_SCOREBOARD
+    if(!need_host_rows || ThisTask != 0) {return gizmo_hydro_corridor_external_csr(need_host_rows);}
+    const auto *before = gizmo_hydro_corridor_external_csr(false);
+    const bool first = before && before->num_active > 0 && !before->active_indices;
+    const auto *csr = gizmo_hydro_corridor_external_csr();
+    if(first && csr && csr->num_active > 0 && csr->active_indices) {
+        ++nlr_corridor_first_reads[static_cast<int>(site)];
+    }
+    return csr;
+#else
+    (void)site;
+    return gizmo_hydro_corridor_external_csr(need_host_rows);
+#endif
+}
+
 /* ============================================================================
  * Shared NLR utility helpers (used by env-config and threshold blocks below).
  * File-scope static; TU-local linkage. Defined here so the threshold helpers

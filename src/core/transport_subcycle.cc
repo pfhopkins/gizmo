@@ -93,13 +93,16 @@ extern int transport_level_gpu_copy_needs(int *);
 extern int transport_level_gpu_init_strides(int, int, int);
 static int g_tsub_tdt_precomputed_in_restore = 0;
 static double transport_level_own_step(int i, double dt_i);
-extern int transport_level_gpu_export_strides(const int *, int *, bool, bool);
+extern int transport_level_gpu_export_strides(const int *, int *, bool, bool, int *exported_rows = nullptr);
 extern int transport_level_gpu_smooth(int *, const int *, int *, bool, bool);
 extern void transport_level_gpu_end(const int *, int64_t);
 extern bool transport_level_gpu_sort_rows(const int *, int, int *, int64_t *, int64_t *);
 #endif
 extern void transport_subcycle_gpu_finish_setup(void);
 extern void transport_substep_async_drain(const char *);
+#if defined(OTH_P0_SCOREBOARD) && defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE) && defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
+void transport_gradient_cr_small_route_report();
+#endif
 extern void transport_substep_kick_init_causal_trace(void);
 extern void transport_substep_kick_note_causal_round(void);
 extern void transport_substep_kick_report_causal_window(unsigned long long topo_calls);
@@ -233,8 +236,73 @@ static struct {
     long tree, hmax;
     const int *kept_d_active;
     int kept_count;
+    uint64_t row_order;
     bool all_gas_eligible;
 } g_kept_native_rows = {};
+
+/* The kept CSR owns the device rows. This lease owns only the optional host
+ * reservation and identifies the exact row ordering it can materialize. */
+static struct {
+    int *reserved;
+    size_t bytes;
+    const int *device_rows;
+    int count;
+    uint64_t order;
+} g_transport_rows = {};
+
+enum class TransportHostRows {Subsequence, Timestep, Prune, Refresh, LevelHost, LevelSchedule, Count};
+static uint64_t g_transport_host_reads[(int)TransportHostRows::Count] = {};
+static uint64_t g_transport_host_bytes = 0;
+static uint64_t g_transport_device_keeps = 0, g_transport_empty_keeps = 0;
+
+static void transport_release_symmetric_list()
+{
+    free(g_transport_rows.reserved);
+    g_transport_rows = {};
+    gizmo_sym_neighbor_list_free();
+}
+
+static bool transport_row_lease_matches(const gpu_neighbor_list_t &csr, uint64_t order)
+{
+    return order && g_transport_rows.order == order && csr.d_active && csr.d_active == g_transport_rows.device_rows
+        && csr.num_active == g_transport_rows.count && csr.num_active == gizmo_sym_num_active;
+}
+
+static int *transport_host_row_reserve()
+{
+    const auto &csr = gizmo_sym_neighbor_list_device;
+    if(!g_transport_rows.reserved || !transport_row_lease_matches(csr, g_transport_rows.order)
+       || (size_t)csr.num_active * sizeof(int) > g_transport_rows.bytes) {
+        gizmo_request_controlled_stop(7302, "transport host rows lost their retained device owner",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return nullptr;
+    }
+    return g_transport_rows.reserved;
+}
+
+static void transport_publish_host_rows(TransportHostRows site)
+{
+    const size_t bytes = (size_t)gizmo_sym_num_active * sizeof(int);
+    gizmo_sym_active_indices = g_transport_rows.reserved;
+    g_transport_rows.reserved = nullptr;
+    gizmo_sym_active_indices_on_heap = 1;
+    gizmo_sym_active_heap_bytes = g_transport_rows.bytes;
+    gizmo_kept_list_grow((long long)gizmo_sym_active_heap_bytes);
+    OTH_HOST_ACQ_IF(bytes > 0);
+    OTH_HOT_DEP_IF(bytes > 0);
+    ++g_transport_host_reads[(int)site];
+    g_transport_host_bytes += bytes;
+}
+
+static bool transport_require_host_rows(TransportHostRows site)
+{
+    if(gizmo_sym_num_active == 0 || gizmo_sym_active_indices) {return true;}
+    int *rows = transport_host_row_reserve();
+    if(!rows || !gizmo_gpu_copy_from_device_staged(rows, g_transport_rows.device_rows,
+                                                 (size_t)gizmo_sym_num_active * sizeof(int))) {return false;}
+    transport_publish_host_rows(site);
+    return true;
+}
 
 /* Logical CSR offsets index pair caches. The optional row starts index the
  * unchanged canonical neighbor array. */
@@ -424,7 +492,7 @@ static int *transport_device_csr_neighbors()
  * Collective (every rank reaches the hydro epilogue). Returns 1 if kept. */
 int transport_subcycle_keep_topology(void)
 {
-    if(!transport_subcycle_keep_allowed() || !gizmo_sym_active_indices) {return 0;}
+    if(!transport_subcycle_keep_allowed()) {return 0;}
     /* Lazy lists own their offsets and pairs in the device CSR. Eager fallback
      * lists must have made the collective heap admission at build time. */
     const auto &dev = gizmo_sym_neighbor_list_device;
@@ -445,25 +513,37 @@ int transport_subcycle_keep_topology(void)
     }
     const bool device_fits = gpu_ngb_list_storage_bytes(dev) <= csr_keep_cap;
     const int need_pool = (NTask > 1 && gizmo_sym_any_active_global) ? 1 : 0;
-    const size_t active_bytes = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(int);
-    int *active_heap = gizmo_sym_active_indices_on_heap ? gizmo_sym_active_indices : (int *)malloc(active_bytes);
-    const int got = active_heap && device_fits && (lazy || gizmo_sym_neighbor_list.on_heap)
+    const size_t active_bytes = (size_t)gizmo_sym_num_active * sizeof(int);
+    const uint64_t row_order = gizmo_hydro_corridor_deferred_transport_order();
+    const bool deferred = row_order && lazy && dev.d_active && dev.num_active == gizmo_sym_num_active;
+    const bool heap_copy_needed = active_bytes && !deferred && gizmo_sym_active_indices && !gizmo_sym_active_indices_on_heap;
+    int *active_heap = heap_copy_needed ? (int *)malloc(active_bytes) : gizmo_sym_active_indices;
+    const bool got = (deferred || !active_bytes || active_heap) && device_fits && (lazy || gizmo_sym_neighbor_list.on_heap)
                    && (!need_pool || ghost_pool_is_live());
-    int all_got = 0;
-    MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!all_got) {
-        if(!gizmo_sym_active_indices_on_heap) {free(active_heap);}
+    StepControlReduction keep{};
+    keep.max[0] = !got;
+    gizmo_reduce_step_control(keep);
+    if(keep.max[0] || keep.stop) {
+        if(heap_copy_needed) {free(active_heap);}
         gizmo_kept_list_note_refused((long long)active_bytes);
         return 0;
     }
-    if(!gizmo_sym_active_indices_on_heap) {
-        if(gizmo_sym_num_active > 0) {memcpy(active_heap, gizmo_sym_active_indices, active_bytes);}
+    if(deferred) {
+        g_transport_rows = {gizmo_hydro_corridor_take_transport_row_reserve(), active_bytes,
+                            dev.d_active, gizmo_sym_num_active, row_order};
+        ++g_transport_device_keeps;
+    } else if(heap_copy_needed) {
+        memcpy(active_heap, gizmo_sym_active_indices, active_bytes);
         myfree(gizmo_sym_active_indices);
         gizmo_sym_active_indices = active_heap;
         gizmo_sym_active_indices_on_heap = 1;
         gizmo_sym_active_heap_bytes = active_bytes;
         gizmo_kept_list_grow((long long)active_bytes);
+    } else if(!active_bytes && gizmo_sym_active_indices && !gizmo_sym_active_indices_on_heap) {
+        myfree(gizmo_sym_active_indices);
+        gizmo_sym_active_indices = nullptr;
     }
+    if(!active_bytes && !gizmo_sym_active_indices) {++g_transport_empty_keeps;}
     if(need_pool && !ghost_pool_park()) {
         gizmo_fatal_hard_exit_reviewed(90009004,
             "transport_subcycle_keep_topology: ghost_pool_park failed after collective admission",
@@ -481,6 +561,7 @@ int transport_subcycle_keep_topology(void)
     if(dev.num_active == gizmo_sym_num_active && (gizmo_sym_num_active == 0 || dev.d_active)) {
         g_kept_native_rows.kept_d_active = dev.d_active;
         g_kept_native_rows.kept_count = gizmo_sym_num_active;
+        g_kept_native_rows.row_order = deferred ? row_order : 0;
         g_kept_native_rows.all_gas_eligible = eligibility_proven;
     } else {
         g_kept_native_rows = {};
@@ -528,6 +609,7 @@ static int transport_subcycle_reuse_kept_topology(void)
     const auto native_kept = g_kept_native_rows;
     g_kept_host_rows = {};
     g_kept_native_rows = {};
+    if(g_transport_rows.reserved && !transport_row_lease_matches(device_csr, native_kept.row_order)) {ok = 0;}
     const bool checked_host = ok && !native_active && host.active
         && host.active == ActiveParticleList.data() && host.count == ActiveParticleList.size()
         && host.step == All.NumCurrentTiStep && host.layout == particle_arena::layout_stamp().generation
@@ -567,7 +649,9 @@ static int transport_subcycle_reuse_kept_topology(void)
             && device_csr.num_active == gizmo_sym_num_active
             && transport_subcycle_check_resident_active_subseq(active.ids, active.count, device_csr.d_active,
                                                                gizmo_sym_num_active, ok, local_pruned));
-    if(ok && !checked_host && !checked_resident && !gizmo_controlled_stop_local_reason()) {
+    const bool needs_host_subsequence = ok && !checked_host && !checked_resident && !gizmo_controlled_stop_local_reason();
+    if(needs_host_subsequence && !transport_require_host_rows(TransportHostRows::Subsequence)) {ok = 0;}
+    if(needs_host_subsequence && ok) {
         /* Surviving active gas must be an exact subsequence of the kept rows. */
         step_materialize_active();
         const long n_act_list = (long)ActiveParticleList.size();
@@ -637,7 +721,7 @@ static int transport_subcycle_reuse_kept_topology(void)
             n_pre, gizmo_sym_neighbor_list.total_pairs, All.Transport_Subcycle_N);
         const int pre_rc = (prefer_gpu_pre && dcsr.d_active && dcsr.num_active == n_pre)
             ? transport_level_precompute_own_tdt_gpu(dcsr.d_active, n_pre) : 0;
-        if(pre_rc < 0) {
+        if(pre_rc < 0 || (pre_rc == 0 && !transport_require_host_rows(TransportHostRows::Timestep))) {
             rejected |= 1u << TSUB_REJECT_SETUP_STOP;
         } else {
             if(pre_rc == 0 && n_pre > 0) {
@@ -931,7 +1015,7 @@ static int transport_subcycle_reuse_kept_topology(void)
         if(flags[rejection] == 0) {g_tsub_reuse_diag.refresh_failed++;}
         g_substep_ghosts_compact_only = 0;
         if(restored) {ghost_exchange_cleanup();} else {ghost_pool_discard_parked();}
-        gizmo_sym_neighbor_list_free();
+        transport_release_symmetric_list();
         return 0;
     }
     if(any_elig_changed) {
@@ -963,11 +1047,15 @@ static int transport_subcycle_reuse_kept_topology(void)
             int64_t new_pairs = 0;
             int64_t *offsets = gizmo_sym_csr_offsets();
             int *neighbors = gizmo_sym_neighbor_list.neighbors;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+            if(tdt_pre_gpu_pending) {transport_subcycle_gpu_finish_setup();}
+#endif
             int pruned_gpu_or_fast = transport_subcycle_prune_csr_gpu(
                 NumPart, old_n_act, old_pairs, gizmo_sym_active_indices, offsets, neighbors,
                 &gizmo_sym_neighbor_list_device, &new_n_act, &new_pairs);
             if(!pruned_gpu_or_fast) {
-                prune_ok = !gizmo_controlled_stop_local_reason() && gizmo_sym_ensure_host_csr();
+                prune_ok = !gizmo_controlled_stop_local_reason()
+                    && transport_require_host_rows(TransportHostRows::Prune) && gizmo_sym_ensure_host_csr();
             }
             if(!pruned_gpu_or_fast && prune_ok) {
                 transport_subcycle_gpu_finish_setup();
@@ -1005,6 +1093,11 @@ static int transport_subcycle_reuse_kept_topology(void)
             gizmo_sym_num_active = new_n_act;
             gizmo_sym_neighbor_list.num_active = new_n_act;
             gizmo_sym_neighbor_list.total_pairs = new_pairs;
+            if(prune_ok && g_transport_rows.reserved) {
+                g_transport_rows.device_rows = gizmo_sym_neighbor_list_device.d_active;
+                g_transport_rows.count = new_n_act;
+                ++g_transport_rows.order;
+            }
         }
         const int prune_flags[2] = {new_n_act > 0, !prune_ok || gizmo_controlled_stop_local_reason() != nullptr};
         int all_prune_flags[2] = {};
@@ -1019,7 +1112,7 @@ static int transport_subcycle_reuse_kept_topology(void)
             g_tsub_reuse_diag.prune_failed++;
             g_substep_ghosts_compact_only = 0;
             ghost_exchange_cleanup();
-            gizmo_sym_neighbor_list_free();
+            transport_release_symmetric_list();
             gizmo_request_controlled_stop(7724, "Transport CSR eligibility pruning failed", __FILE__, __LINE__, __FUNCTION__);
             return 0;
         }
@@ -1073,6 +1166,8 @@ void transport_subcycle_prepare_topology(void)
     g_tsub_topo_diag.symlist += timediff(topo_start, my_second());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     if(gizmo_controlled_stop_local_reason() == NULL) {transport_level_assign();}
+#else
+    (void)transport_require_host_rows(TransportHostRows::LevelHost);
 #endif
     transport_subcycle_gpu_finish_setup();
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
@@ -1088,10 +1183,25 @@ void transport_subcycle_finish_topology(void)
     tsub_hbm_mirror_invalidate();
     g_transport_pair_starts.clear();
     hydro_substep_dev_cache_clear_uploaded_csr();
-    gizmo_sym_neighbor_list_free();
+    transport_release_symmetric_list();
     ghost_exchange_cleanup();
     g_tsub_topo_diag.finish += timediff(finish_start, my_second());
     transport_subcycle_topo_diag_print();
+#if defined(OTH_P0_SCOREBOARD) && defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE) && defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
+    if(ThisTask == 0 && g_tsub_diag_topo_calls % 100 == 0) {transport_gradient_cr_small_route_report();}
+#endif
+    if(ThisTask == 0 && g_tsub_diag_topo_calls % 100 == 0) {
+        printf("..tsub_host_rows (rank0, cum): device_keeps=%llu empty_keeps=%llu subsequence=%llu "
+               "timestep=%llu prune=%llu refresh=%llu level_host=%llu level_schedule=%llu bytes=%llu\n",
+               (unsigned long long)g_transport_device_keeps, (unsigned long long)g_transport_empty_keeps,
+               (unsigned long long)g_transport_host_reads[(int)TransportHostRows::Subsequence],
+               (unsigned long long)g_transport_host_reads[(int)TransportHostRows::Timestep],
+               (unsigned long long)g_transport_host_reads[(int)TransportHostRows::Prune],
+               (unsigned long long)g_transport_host_reads[(int)TransportHostRows::Refresh],
+               (unsigned long long)g_transport_host_reads[(int)TransportHostRows::LevelHost],
+               (unsigned long long)g_transport_host_reads[(int)TransportHostRows::LevelSchedule],
+               (unsigned long long)g_transport_host_bytes);
+    }
     ghost_refresh_stride_plan_print_diag(g_tsub_diag_topo_calls, g_tsub_diag_topo_smooth_rounds);
     ghost_refresh_stride_plan_report_balance_window();
     transport_substep_kick_report_causal_window(g_tsub_diag_topo_calls);
@@ -1449,8 +1559,10 @@ static void transport_substep_vsig_acquire(void)
  *  1) g_substep_geom (48 B/pair RT-only, 64 B/pair under COSMIC_RAY_FLUID) under
  *     HYDRO_PAIR_SUBSTEP_CACHED_GEOM, falling back collectively to g_substep_vsig
  *     under GALSF if any rank lacks room;
- *  2) g_substep_grad_weights (24 B/pair) under TRANSPORT_GRADIENTS_DIRECT_FASTPATH
- *     (optional acceleration; direct kernel computes weights on the fly if NULL). */
+ *  2) g_substep_grad_weights (24 B/pair) under TRANSPORT_GRADIENTS_DIRECT_FASTPATH.
+ *     The eligible CR device pipeline treats these weights as rank-local scratch.
+ *     With no weights, the direct gradient kernel recomputes them. Both paths
+ *     publish the same gradient record over the same scheduled row prefix. */
 static void transport_substep_cache_acquire(void)
 {
     transport_substep_cache_release();
@@ -1661,7 +1773,7 @@ static void transport_substep_cache_acquire(void)
     && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU) && (N_CR_PARTICLE_BINS >= 4)
         /* On GPU CR steps, opportunistically cache pair weights for all sub-step-0 pairs
          * so flat (row, CR_bin) gradient accumulation never recomputes kernels per bin.
-         * If full expansion fails locally, fall back to n_pairs_later before Allreduce. */
+         * If full expansion fails locally, fall back to n_pairs_later. */
         if(!g_substep_run_on_host && gizmo_sym_neighbor_list.total_pairs > n_pairs_grad_req) {
             const int64_t full_pairs = gizmo_sym_neighbor_list.total_pairs;
             if(full_pairs <= (int64_t)max_pairs_w) {
@@ -1729,9 +1841,11 @@ static void transport_substep_cache_acquire(void)
                 nbytes = try_bytes;
             }
         }
-        int all_got = 0;
-        MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(all_got) {
+        int use_grad_weights = got;
+#ifndef TSUB_CR_GPU_PIPELINE_ELIGIBLE
+        MPI_Allreduce(&got, &use_grad_weights, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+        if(use_grad_weights) {
             g_substep_grad_weight_pairs = n_pairs_grad_req;
             if(!g_substep_run_on_host) {prior_cache_bytes += nbytes;}
         } else {
@@ -1836,6 +1950,7 @@ static void transport_substep_rebuild_topology(void)
     /* Flush any GPU-resident HBM kick state into P/CellP BEFORE re-importing ghosts,
      * and poll collectively so a flush failure stops cleanly before exporting partial state. */
     if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
+    (void)transport_require_host_rows(TransportHostRows::Refresh);
     gizmo_exit_bad_stop_if_requested("transport_substep:after_kick_flush");
     const double gsl_safety = gizmo_ghost_safety_factor();
     const int run_on_host = g_substep_run_on_host;
@@ -1958,6 +2073,27 @@ static int transport_level_rows_at(int transport_sub)
     if(g_level_rows.n_classes <= 0 || transport_sub <= 0) {return gizmo_sym_num_active;}
     const int c = transport_level_floor_log2(transport_sub & (-transport_sub));
     return (c < g_level_rows.n_classes) ? g_level_rows.row_end[c] : gizmo_sym_num_active;
+}
+
+/* Freeze the value and gradient schedules for this round. The value wire
+ * carries the previous update prefix, the gradient wire their union. */
+struct TransportRoundRefresh {
+    int now;
+    int previous;
+    int value_class;
+    int gradient_class;
+    int active_rows;
+    int gradient_rows;
+};
+
+static TransportRoundRefresh transport_round_refresh(int now)
+{
+    const int previous = now > 0 ? now - g_level_round_step : -1;
+    const int current_class = transport_level_stride_class_for_round(now);
+    const int value_class = previous >= 0 ? transport_level_stride_class_for_round(previous) : -1;
+    const int rows = transport_level_rows_at(now);
+    const int gradient_rows = previous >= 0 ? IMAX(rows, transport_level_rows_at(previous)) : rows;
+    return {now, previous, value_class, IMAX(current_class, value_class), rows, gradient_rows};
 }
 
 /* the row table for sub-step s (how many sub-steps each row's update covers) */
@@ -2210,7 +2346,8 @@ static void transport_level_assign(void)
             &gizmo_sym_neighbor_list_device, tdt_precomputed);
     }
     std::vector<double> own_step, hydro_dt;
-    if(!gpu_levels) {
+    const bool host_rows_ready = gpu_levels || transport_require_host_rows(TransportHostRows::LevelHost);
+    if(!gpu_levels && host_rows_ready) {
         /* Drain any pending async restore unpack before host level work or receive-only
          * host tdt unpack can read P[ghost].Type on the CPU. */
         transport_subcycle_gpu_finish_setup();
@@ -2263,7 +2400,7 @@ static void transport_level_assign(void)
     std::vector<int> need;
     int need_max_local = 1;
     int need_min_local = INT_MAX;
-    int need_failed = 0;
+    int need_failed = !host_rows_ready;
     if(gpu_levels && same_topology) {
         need_failed = !transport_level_gpu_needs(TRANSPORT_SUBCYCLE, &need_max_local, &need_min_local, tdt_precomputed);
     } else {
@@ -2323,6 +2460,7 @@ static void transport_level_assign(void)
     const int n_sub = All.Transport_Subcycle_N;
     if(n_sub <= 1 || need_out[2]) {
         g_level_touched_rows.clear();
+        (void)transport_require_host_rows(TransportHostRows::LevelHost);
         transport_level_gpu_end(keep_gpu_csr ? (transport_device_csr_neighbors() ? transport_device_csr_neighbors() : gizmo_sym_neighbor_list.neighbors) : nullptr, n_pairs);
         if(need_out[2] && n_sub > 1 && ThisTask == 0) {
             printf("Transport sub-step levels: touched-row scratch OOM; every cell takes every sub-step this step\n");
@@ -2331,8 +2469,10 @@ static void transport_level_assign(void)
     }
     transport_level_fit_slots();
     int sentinel = 1, n_classes = 1; while(sentinel < n_sub && n_classes < TRANSPORT_LEVEL_MAX_CLASSES) {sentinel <<= 1; n_classes++;}   /* a cell needing one update takes it at s = 0 only */
-    if(n_rows > 0) {
+    bool touched_rows_ready = n_rows == 0;
+    if(n_rows > 0 && gizmo_sym_active_indices) {
         std::copy_n(gizmo_sym_active_indices, n_rows, g_level_touched_rows.data());
+        touched_rows_ready = true;
     }
     g_level_ghost_begin = ghost_get_num_local();
     g_level_ghost_end = g_level_ghost_begin + ghost_get_num_ghosts();
@@ -2345,6 +2485,11 @@ static void transport_level_assign(void)
             catch(const std::bad_alloc &) {fb_ok = 0; need.clear();}
             if(fb_ok && n_rows > 0 && !transport_level_gpu_copy_needs(need.data())) {fb_ok = 0;}
             if(fb_ok && n_rows > 0 && !gizmo_sym_ensure_host_csr()) {fb_ok = 0;}
+            if(fb_ok && !transport_require_host_rows(TransportHostRows::LevelHost)) {fb_ok = 0;}
+            if(fb_ok && !touched_rows_ready) {
+                std::copy_n(gizmo_sym_active_indices, n_rows, g_level_touched_rows.data());
+                touched_rows_ready = true;
+            }
             transport_level_gpu_end(nullptr, 0);
             gpu_levels = 0;
             g_level_gpu_active_host = 0;
@@ -2354,7 +2499,7 @@ static void transport_level_assign(void)
             }
         }
     }
-    if(!gpu_levels) {
+    if(!gpu_levels && !gizmo_controlled_stop_local_reason()) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
@@ -2456,6 +2601,7 @@ static void transport_level_assign(void)
             free(next_stride);
             g_level_gpu_active_host = 0;
             transport_level_gpu_end(nullptr, 0);
+            if(!gizmo_sym_active_indices) {g_level_touched_rows.clear();}
             transport_level_clear_strides();
             return;
         }
@@ -2469,8 +2615,17 @@ static void transport_level_assign(void)
     int stride_download_ok = 1;
     if(gpu_levels && strides_ok && converged) {
         const bool ghosts_already_on_host = (g_level_host_ghosts_dirty.exchange(0, std::memory_order_relaxed) != 0);
-        stride_download_ok = transport_level_gpu_export_strides(gizmo_sym_active_indices,
-                                                               g_level_slot_stride.data(), true, !ghosts_already_on_host);
+        const bool deferred = gizmo_sym_num_active > 0 && !gizmo_sym_active_indices;
+        int *reserve = deferred ? transport_host_row_reserve() : nullptr;
+        stride_download_ok = (!deferred || reserve) &&
+            transport_level_gpu_export_strides(gizmo_sym_active_indices, g_level_slot_stride.data(),
+                                              true, !ghosts_already_on_host, reserve);
+        if(stride_download_ok && reserve) {transport_publish_host_rows(TransportHostRows::LevelSchedule);}
+    } else if(!gizmo_controlled_stop_local_reason()) {
+        stride_download_ok = transport_require_host_rows(TransportHostRows::LevelHost);
+    }
+    if(!touched_rows_ready && gizmo_sym_active_indices) {
+        std::copy_n(gizmo_sym_active_indices, gizmo_sym_num_active, g_level_touched_rows.data());
     }
     g_level_gpu_active_host = 0;
     int sort_alloc_ok = stride_download_ok;
@@ -2551,7 +2706,7 @@ static void transport_level_assign(void)
     int min_in[2 + TRANSPORT_LEVEL_MAX_CLASSES];
     int min_out[2 + TRANSPORT_LEVEL_MAX_CLASSES];
     min_in[0] = k_min_local;
-    min_in[1] = sort_alloc_ok;
+    min_in[1] = gizmo_controlled_stop_local_reason() ? -1 : sort_alloc_ok;
     {
         int cum = 0;
         for(int c = 0; c < n_classes; c++) {
@@ -2566,6 +2721,12 @@ static void transport_level_assign(void)
     for(int c = 0; c < n_classes; c++) {min_out[2 + c] = 0;}
     MPI_Allreduce(min_in, min_out, 2 + n_classes, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     const int all_sort_ok = min_out[1];
+    if(all_sort_ok < 0) {
+        transport_level_gpu_end(nullptr, 0);
+        if(!gizmo_sym_active_indices) {g_level_touched_rows.clear();}
+        transport_level_clear_strides();
+        return;
+    }
     if(!strides_ok || !converged || !all_sort_ok) {   /* pool re-imported, no convergence, or sort OOM (agreed globally): every cell updates on every sub-step */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
@@ -2676,8 +2837,9 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     int substep_mode = HYDRO_PAIR_SUBSTEP_FIRST, later_ok = 0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     /* the cells updating at this sub-step; the gradient refresh also covers the cells that updated at the previous one */
-    const int n_rows_now = transport_level_rows_at(transport_sub);
-    const int n_rows_grad = (transport_sub == 0) ? n_rows_now : IMAX(n_rows_now, transport_level_rows_at(transport_sub - g_level_round_step));
+    const auto refresh = transport_round_refresh(transport_sub);
+    const int n_rows_now = refresh.active_rows;
+    const int n_rows_grad = refresh.gradient_rows;
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
 #else
     const int n_rows_now = gizmo_sym_num_active, n_rows_grad = gizmo_sym_num_active;
@@ -2738,14 +2900,12 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         if(transport_record.bytes > 0) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
-                const int s_prev = transport_sub - g_level_round_step;
-                const int c_max = transport_level_stride_class_for_round(s_prev);
-                if(ghost_refresh_stride_plan_run(&transport_record, c_max)) {
+                if(ghost_refresh_stride_plan_run(&transport_record, refresh.value_class)) {
                     refreshed = GHOST_REFRESH_OK;
                 } else {
                     transport_substep_async_drain("tsub_ghost_compact_filtered_fb");
                     if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
-                    const struct transport_level_ghost_filter_ctx fctx = {s_prev, -1};
+                    const struct transport_level_ghost_filter_ctx fctx = {refresh.previous, -1};
                     refreshed = ghost_refresh_values_compact_filtered(&transport_record, transport_level_ghost_filter, &fctx);
                 }
             } else {
@@ -2798,18 +2958,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             int grad_refreshed = GHOST_REFRESH_OK;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
-                const int s_prev = (transport_sub > 0) ? (transport_sub - g_level_round_step) : -1;
-                const int c_a = (transport_sub <= 0) ? (g_level_rows.n_classes - 1)
-                                                     : transport_level_floor_log2(transport_sub & (-transport_sub));
-                const int c_b = (s_prev < 0) ? -1
-                              : ((s_prev == 0) ? (g_level_rows.n_classes - 1)
-                                               : transport_level_floor_log2(s_prev & (-s_prev)));
-                const int c_max = (c_a > c_b) ? c_a : c_b;
-                if(ghost_refresh_stride_plan_run(&gradient_record, c_max)) {
+                if(ghost_refresh_stride_plan_run(&gradient_record, refresh.gradient_class)) {
                     grad_refreshed = GHOST_REFRESH_OK;
                 } else {
                     transport_substep_async_drain("tsub_grad_compact_filtered_fb");
-                    const struct transport_level_ghost_filter_ctx fctx = {transport_sub, s_prev};
+                    const struct transport_level_ghost_filter_ctx fctx = {refresh.now, refresh.previous};
                     grad_refreshed = ghost_refresh_values_compact_filtered(&gradient_record, transport_level_ghost_filter, &fctx);
                 }
             } else {
@@ -2966,10 +3119,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             const int gh_filt_ok = (g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) ? 1 : 0;
             const int *gh_strides = gh_filt_ok ? g_level_slot_stride.data() : NULL;
             const int gh_stride_len = gh_filt_ok ? (int)g_level_slot_stride.size() : 0;
-            const int gh_s_a = transport_sub - g_level_round_step;
+            const int gh_s_a = refresh.previous;
             const int gh_s_b =
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
-                transport_sub;
+                refresh.now;
 #else
                 -1;
 #endif

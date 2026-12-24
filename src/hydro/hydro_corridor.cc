@@ -428,18 +428,20 @@ int *gizmo_hydro_corridor_host_rows_for_csr(const nlr_external_csr *csr, uint64_
     return gizmo_sym_active_indices;
 }
 
-void gizmo_hydro_corridor_prepare_transport_rows(void)
+uint64_t gizmo_hydro_corridor_deferred_transport_order(void)
 {
-    if(!g_corridor_keep_for_substeps) {return;}
-    if(g_corridor_deferred_rows && !gizmo_controlled_stop_local_reason()) {
-        (void)gizmo_hydro_corridor_host_rows_for_csr(&g_corridor_csr, g_corridor_csr.row_order, "transport");
-    }
-    if(gizmo_controlled_stop_local_reason()) {
-        if(g_corridor_deferred_rows) {(void)corridor_take_reserved_rows();}
-        /* The legacy keep routine reaches its rank-uniform vote with a
-         * non-null row buffer, but rejects a list with no usable CSR. */
-        gizmo_sym_csr_free();
-    }
+    return g_corridor_csr_valid && g_corridor_deferred_rows
+        && g_corridor_csr.layout.generation == particle_arena::layout_stamp().generation
+        && g_corridor_csr.device_active_indices == gizmo_sym_neighbor_list_device.d_active
+        && g_corridor_csr.num_active == gizmo_sym_neighbor_list_device.num_active
+        ? g_corridor_csr.row_order : 0;
+}
+
+int *gizmo_hydro_corridor_take_transport_row_reserve(void)
+{
+    int *rows = g_corridor_deferred_rows;
+    g_corridor_deferred_rows = nullptr;
+    return rows;
 }
 
 const nlr_external_csr * gizmo_hydro_corridor_external_csr(bool need_host_rows)

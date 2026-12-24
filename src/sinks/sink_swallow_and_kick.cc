@@ -202,7 +202,7 @@ void sink_swallow_and_kick_loop(void)
     /* engine: build active list */
     int *active_list = nullptr;
     int  num_active = 0;
-    if(!sink_build_active_list(SinkSwkSpec::is_active,
+    if(!sink_build_active_list(SinkStage::Swallow,
                                &active_list, &num_active,
                                "sinkswk_active_list")) {
         cpu_charge(CPU_SINK_FEEDSWK, measure_time());

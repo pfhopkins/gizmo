@@ -751,8 +751,7 @@ void GradientsIterSpec::apply_active_writeback(const neighbor_loop_args& args,
  *     inputs/outputs through double-buffered pinned H2D/D2H tiles.
  *   - Coherent/unified GPUs (`device_reads_in_place() == 1`): zero-copy
  *     in-place device reads/writes directly on canonical P_canon / CellP_canon.
- *   - Host-space backends or small active counts below the configured
- *     `GPUParticleLoopOffloadMinCount` threshold: standard host path.
+ *   - Host-space backends and small staged active sets: standard host path.
  * ========================================================================== */
 #if GIZMO_GRADIENTS_GPU_PIPELINE
 
@@ -2113,7 +2112,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 
         neighbor_loop_args args = nlr_default_args();
         args.aux = &aux;
-        const nlr_external_csr *corridor_csr = gizmo_hydro_corridor_external_csr(!in_place);
+        const nlr_external_csr *corridor_csr = nlr_corridor_compat_csr(!in_place, NlrCorridorReadSite::GradientIteration);
         if(corridor_csr != nullptr) {
             gizmo_hydro_corridor_bind_rows(args, *corridor_csr);
         } else {
@@ -2851,7 +2850,8 @@ void hydro_gradient_calc(void)
        && !gizmo_gpu_default_space_is_host()
        && !gizmo_hydro_corridor_mg_step()) {
         const bool in_place = (gizmo_particle_storage_device_reads_in_place() != 0);
-        const nlr_external_csr *corridor_csr_init = corridor_built_csr ? gizmo_hydro_corridor_external_csr(!in_place) : nullptr;
+        const nlr_external_csr *corridor_csr_init = corridor_built_csr
+            ? nlr_corridor_compat_csr(!in_place, NlrCorridorReadSite::GradientInit) : nullptr;
         const int n_act = (corridor_csr_init != nullptr) ? corridor_csr_init->num_active : 0;
         int local_ready = (corridor_built_csr && corridor_csr_init != nullptr) ? 1 : 0;
         /* On coherent CPU+GPU machines (GH200/GB200) running in host system-memory (ATS) mode,
@@ -2882,15 +2882,23 @@ void hydro_gradient_calc(void)
                 && corridor_csr_init->device->d_active
                 && corridor_csr_init->device->num_active == n_act
                 && corridor_csr_init->layout.generation == particle_arena::layout_stamp().generation));
-        int gate_in[3]  = { local_ready, -n_act, resident_csr ? 1 : 0 };
-        int gate_out[3] = { local_ready, -n_act, resident_csr ? 1 : 0 };
+        /* Ordered device rows let admitted small batches update the host walk shadow
+         * from device indices. Empty ranks join the same readiness vote. */
+        const bool ordered_device_rows = resident_csr && (n_act == 0
+            || (corridor_csr_init->row_order != 0
+                && corridor_csr_init->device_active_indices == corridor_csr_init->device->d_active));
+        const int row_readiness = ordered_device_rows ? 2 : (resident_csr ? 1 : 0);
+        int gate_in[3]  = { local_ready, -n_act, row_readiness };
+        int gate_out[3] = { local_ready, -n_act, row_readiness };
         if(NTask > 1) {
             MPI_Allreduce(gate_in, gate_out, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         }
         const int all_ready = gate_out[0];
         const int max_n_act = -gate_out[1];
+        const int offload_min = gizmo_gpu_offload_min_count(GPU_OFFLOAD_PARTICLE_LOOP);
         if(all_ready && max_n_act > 0
-           && ((gate_out[2] && max_n_act >= 256) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, max_n_act))) {
+           && ((gate_out[2] && max_n_act >= 256) || max_n_act >= offload_min)) {
+                [[maybe_unused]] const bool ordered_small_rows = gate_out[2] == 2 && max_n_act < 256;
                 std::vector<int> zero_mass_gas;
                 /* The corridor's ordered selection already checked every active gas mass. */
                 bool zm_done_gpu = gizmo_sym_all_active_gas_eligible;
@@ -2991,9 +2999,26 @@ void hydro_gradient_calc(void)
                     }
                 }
                 hydro_gradient_calc_gpu_pipeline(corridor_csr_init, n_act, in_place, lease, zero_mass_gas);
+#ifdef OTH_P0_SCOREBOARD
+                int device_shadow_rows = 0;
+#endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
-                step_materialize_active();
-                host_walk_shadow_update_indices(ActiveParticleList.data(), n_active_list);
+                StepActiveDeviceView shadow_active;
+                if(ordered_small_rows && step_borrow_active_device(shadow_active)) {
+                    host_walk_shadow_update_device_indices(shadow_active.ids, shadow_active.count);
+#ifdef OTH_P0_SCOREBOARD
+                    device_shadow_rows = shadow_active.count;
+#endif
+                } else {
+                    step_materialize_active();
+                    host_walk_shadow_update_indices(ActiveParticleList.data(), n_active_list);
+                }
+#endif
+#ifdef OTH_P0_SCOREBOARD
+                if(ordered_small_rows) {
+                    // This gate admits small batches only at the configured cutoff.
+                    nlr_note_tiny_resident_gradients(/*below_cutoff=*/false, !zm_done_gpu, device_shadow_rows);
+                }
 #endif
                 double t1 = my_second();
                 cpu_chain_sync(t1);
@@ -3194,7 +3219,7 @@ void hydro_gradient_calc(void)
         neighbor_loop_args args = nlr_default_args();
         args.aux = &aux;
 
-        const nlr_external_csr *corridor_csr = gizmo_hydro_corridor_external_csr();
+        const nlr_external_csr *corridor_csr = nlr_corridor_compat_csr(true, NlrCorridorReadSite::GradientHost);
         if(!passer_base) {
             /* Host scratch OOM on this rank (controlled stop 7711 already requested):
              * pass an empty active list while preserving corridor_csr ownership so
@@ -3240,7 +3265,7 @@ void hydro_gradient_calc(void)
 
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
         if(grad_iter == 0) {
-            const nlr_external_csr *cbe_csr = gizmo_hydro_corridor_external_csr();
+            const nlr_external_csr *cbe_csr = nlr_corridor_compat_csr(true, NlrCorridorReadSite::GradientCbe);
             if(cbe_csr != nullptr) {
                 args.external_csr = cbe_csr;
                 args.active_list  = passer_base ? cbe_csr->active_indices : nullptr;

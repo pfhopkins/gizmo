@@ -61,6 +61,12 @@ void mechfb_eventrates_release(void);
  * thin-wrapper retired in the radfb_local cleanup commit. ---- */
 void radfb_rp_release_persistent_buffers(void);
 
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#include <cstddef>
+/* Ordered Type-only candidates. The host view is borrowed until the next call. */
+bool hii_borrow_device_candidates(const int *&selected, std::size_t &count);
+#endif
+
 
 /* ---- dm_dispersion (GALSF_SUBGRID_WINDS, scaling==2) ----
  * Legacy dispdens_gpu_out / disp_density_evaluate_gpu retired by

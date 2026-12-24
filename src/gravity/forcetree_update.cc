@@ -377,12 +377,15 @@ void force_update_tree(void)
     const int cutoff = wave65a && g_tree_update_host_below_omitted
                        ? FORCE_UPDATE_DEVICE_DEFAULT : All.TreeUpdateHostBelowActive;
     const bool device_backend = gpu_force_update_backend_is_device();
-    const bool tiny_yield = wave65a && gpu_gravity_tree_mirror_canonical()
+    const bool mirror = wave65a && gpu_gravity_tree_mirror_canonical();
+    const bool native_retired_tree = mirror && has_prev_dev && prev_view.is_discrete_device()
+        && (g_tree_update_host_below_omitted || All.TreeUpdateHostBelowActive == 0);
+    const bool tiny_yield = mirror && !native_retired_tree
                             && force_update_discrete_tiny_yield_host(n_kicks, 0);
     /* Host AoS retired: W65A updates the canonical mirror at every size; the host route below would first
      * have to materialize the whole tree, which no step size repays.  An explicit host-only setting
      * (TreeUpdateHostBelowActive = INT_MAX, begrun) is still honoured: the host route materializes the AoS. */
-    const bool in_mirror = wave65a && gpu_gravity_tree_mirror_canonical() && !tiny_yield;
+    const bool in_mirror = mirror && !tiny_yield;
     const bool prev_dev_eligible = has_prev_dev && prev_view.is_discrete_device() && wave65a
                                    && n_kicks >= 256 && g_tree_update_host_below_omitted
                                    && (in_mirror || (!gpu_gravity_tree_host_aos_stale()
@@ -2006,7 +2009,8 @@ static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_ou
 {
   const ModeBTopleafMap &map = mode_b_topleaf_map_current();
   *topleaf_map_out = &map;
-  if(gpu_force_update_hmax_local() != 0) {return 1;}
+  const int result = gpu_force_update_hmax_local();
+  if(result != 0) {return result;}
   for(int k = 0; k < DomainNumChanged; ++k) {
       const int no = DomainList[k];
       if(gpu_force_hmax_reach_changed_slot(k, no)) {source_reach_map_mark_stale(map.topleaf_of(no, All.TreeNodeIndexBase));}
@@ -2017,36 +2021,63 @@ static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_ou
 /* Where the local part runs: on the device unless the build has none or the coming step is below the size the device
  * update is worth (TreeUpdateHostBelowActive, or GPU_OFFLOAD_PARTICLE_LOOP when HBM-in-place particles decouple
  * hmaxupdate from the host-tree INT_MAX default). */
-static int force_update_hmax_on_device(void)
+enum class HmaxRoute {
+  Native, DensityDevice, DensityInPlace, Empty, Unavailable, TinyPolicy,
+  NoncanonicalTree, Declined, ClaimOverflow, Stop, Count
+};
+
+static void hmax_count_route(HmaxRoute route)
 {
-  if(!gpu_force_update_hmax_available()) {return 0;}
-  StepActiveDeviceView active;
-  const bool resident = step_borrow_active_device(active);
+#ifdef OTH_P0_SCOREBOARD
+  static unsigned long long calls[static_cast<int>(HmaxRoute::Count)] = {};
+  ++calls[static_cast<int>(route)];
+  if(All.NumCurrentTiStep % 100 != 0) {return;}
+  printf("[HMAX_ROUTES] rank=%d step=%lld native=%llu density_device=%llu density_in_place=%llu "
+         "empty=%llu unavailable=%llu tiny_policy=%llu noncanonical_tree=%llu "
+         "declined=%llu claim_overflow=%llu stop=%llu\n",
+         ThisTask, (long long)All.NumCurrentTiStep,
+         calls[0], calls[1], calls[2], calls[3], calls[4], calls[5], calls[6], calls[7], calls[8], calls[9]);
+  memset(calls, 0, sizeof(calls));
+#else
+  (void)route;
+#endif
+}
+
+static HmaxRoute force_update_hmax_route(const StepActiveDeviceView &active, bool resident, bool canonical)
+{
+  if(!gpu_force_update_hmax_available()) {return HmaxRoute::Unavailable;}
   const long long n_act = resident ? active.count : step_active_iteration_count();
-  if(n_act == 0) {return 0;}
-  const bool canonical = gpu_gravity_tree_mirror_canonical();
+  if(n_act == 0) {return HmaxRoute::Empty;}
 #ifndef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
   if(All.TotN_gas > 0 && resident && step_discrete_particle_storage()
-     && (g_tree_update_host_below_omitted || All.TreeUpdateHostBelowActive == 0)
-     && (canonical || gpu_gravity_tree_nodes_current_at(All.Ti_Current))
-     && density_output_is_device_current()) {return 1;}
+     && (g_tree_update_host_below_omitted || All.TreeUpdateHostBelowActive == 0)) {
+      if((canonical || gpu_gravity_tree_nodes_current_at(All.Ti_Current))
+         && density_output_is_device_current()) {return HmaxRoute::DensityDevice;}
+      /* accel() already drained density finalization on every rank. Host and mixed
+       * finalizers publish in-place P[] radii before this call, as required by the
+       * existing >=256 route. Keeping the retired mirror avoids a tree-wide lease
+       * solely because some particle rows finished on the host. */
+      if(canonical && active.is_discrete_device()) {return HmaxRoute::DensityInPlace;}
+  }
 #endif
   if(resident && step_discrete_particle_storage() && n_act >= 256
      && (All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted)
-     && (canonical || gpu_gravity_tree_nodes_current_at(All.Ti_Current))) {return 1;}
+     && (canonical || gpu_gravity_tree_nodes_current_at(All.Ti_Current))) {return HmaxRoute::Native;}
   if(canonical) {
-      if(force_update_discrete_tiny_yield_host(n_act, 1)) {return 0;}
-      return All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted;
+      if(force_update_discrete_tiny_yield_host(n_act, 1)) {return HmaxRoute::TinyPolicy;}
+      return All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted
+          ? HmaxRoute::Native : HmaxRoute::TinyPolicy;
   }
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
   /* Avoid preparing the device reach records for a lazy tree the device path cannot raise. */
-  if(!gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {return 0;}
+  if(!gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {return HmaxRoute::NoncanonicalTree;}
   if(gizmo_particle_storage_device_reads_in_place() && g_tree_update_host_below_omitted && All.TreeUpdateHostBelowActive == INT_MAX)
   {
-    return gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act) ? 1 : 0;
+    return gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act) ? HmaxRoute::Native : HmaxRoute::TinyPolicy;
   }
 #endif
-  return !(All.TreeUpdateHostBelowActive > 0 && n_act < All.TreeUpdateHostBelowActive);
+  return All.TreeUpdateHostBelowActive > 0 && n_act < All.TreeUpdateHostBelowActive
+      ? HmaxRoute::TinyPolicy : HmaxRoute::Native;
 }
 
 /*! This function updates the hmax-values in tree nodes that hold gas cells. These values are needed to find all neighbors in the
@@ -2066,11 +2097,19 @@ void force_update_hmax(void)
 
   const ModeBTopleafMap *topleaf_map_p = NULL;
   StepActiveDeviceView active;
-  const bool no_local_work = gpu_gravity_tree_mirror_canonical() &&
-      (step_borrow_active_device(active) ? active.count : step_active_iteration_count()) == 0;
+  const bool resident = step_borrow_active_device(active);
+  const bool canonical = gpu_gravity_tree_mirror_canonical();
+  const bool no_local_work = canonical && (resident ? active.count : step_active_iteration_count()) == 0;
   if(no_local_work) {topleaf_map_p = &mode_b_topleaf_map_current();}
-  const int try_device = !no_local_work && force_update_hmax_on_device();
-  const int on_device = no_local_work || (try_device && force_update_hmax_local_device(&topleaf_map_p) == 0);
+  HmaxRoute route = no_local_work ? HmaxRoute::Empty : force_update_hmax_route(active, resident, canonical);
+  const bool try_device = route == HmaxRoute::Native || route == HmaxRoute::DensityDevice
+      || route == HmaxRoute::DensityInPlace;
+  const int device_result = try_device ? force_update_hmax_local_device(&topleaf_map_p) : 0;
+  const bool on_device = no_local_work || (try_device && device_result == 0);
+  if(device_result != 0) {
+    route = device_result == GPU_HMAX_CLAIM_OVERFLOW ? HmaxRoute::ClaimOverflow : HmaxRoute::Declined;
+  }
+  hmax_count_route(gizmo_controlled_stop_local_reason() ? HmaxRoute::Stop : route);
   bool tree_readable = true;
   if(!on_device)
   {

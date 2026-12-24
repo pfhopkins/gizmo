@@ -114,6 +114,11 @@ void host_walk_shadow_ensure_built(void);
 void host_walk_shadow_mark_dirty_epoch(void);
 void host_walk_shadow_ensure_current(void);
 void host_walk_shadow_update_device_indices(const int *idx, int n);
+/* The caller owns current P[] and index rows on the default execution instance.
+ * Drain and check it before finishing, reading the shadow or retrying. With a
+ * device count larger than n, use the synchronous helper after that drain. */
+bool host_walk_shadow_enqueue_device_indices(const int *idx, int n, const int *device_count = nullptr);
+void host_walk_shadow_finish_enqueued(int n);
 /* At a quiescent layout change, new_n_local includes the entire initialized tail. */
 void host_walk_shadow_update_or_grow_indices(const int *idx, int n, int new_n_local);
 

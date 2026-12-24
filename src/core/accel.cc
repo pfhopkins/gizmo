@@ -298,8 +298,22 @@ void compute_stellar_feedback(void)
 #endif
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
-    HII_heating_singledomain(); /* local photo-ionization heating */
-    gizmo_exit_bad_stop_if_requested("accel:after_hii_heating"); cpu_charge(CPU_HIIHEATING, measure_time()); /* collect timings and reset clock for next timing */
+    if(!HII_heating_singledomain()) {
+#ifdef OTH_P0_SCOREBOARD
+        const double hii_stop_begin = my_second();
+#endif
+        gizmo_exit_bad_stop_if_requested("accel:after_hii_heating");
+#ifdef OTH_P0_SCOREBOARD
+        static unsigned long long hii_legacy_polls = 0;
+        static double hii_legacy_stop_s = 0.0;
+        hii_legacy_stop_s += timediff(hii_stop_begin, my_second());
+        if(++hii_legacy_polls % 500 == 0 && ThisTask == 0) {
+            printf("..hii_caller_stop rank=%d polls=%llu cumulative_s=%.6f\n",
+                   ThisTask, hii_legacy_polls, hii_legacy_stop_s);
+        }
+#endif
+    }
+    cpu_charge(CPU_HIIHEATING, measure_time());
 #endif
 
 #ifdef GALSF_FB_FIRE_RT_LOCALRP

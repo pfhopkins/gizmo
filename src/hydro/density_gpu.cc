@@ -4979,8 +4979,7 @@ extern "C" int transport_subcycle_prune_csr_gpu(
 {
     if(new_n_act_out) {*new_n_act_out = old_n_act;}
     if(new_pairs_out) {*new_pairs_out = old_pairs;}
-    if(num_part < 0 || old_n_act < 0 || old_pairs < 0 || !new_n_act_out || !new_pairs_out
-       || (old_n_act > 0 && !host_active_indices)) {return 0;}
+    if(num_part < 0 || old_n_act < 0 || old_pairs < 0 || !new_n_act_out || !new_pairs_out) {return 0;}
 
     const bool gpu_path = dev_csr && dev_csr->neighbors && dev_csr->offsets && dev_csr->d_active
         && dev_csr->num_active == old_n_act && dev_csr->total_pairs == old_pairs
@@ -4989,7 +4988,7 @@ extern "C" int transport_subcycle_prune_csr_gpu(
 
     if(!gpu_path) {
         transport_subcycle_gpu_finish_setup();
-        if(!host_offsets || (old_pairs > 0 && !host_neighbors)) {return 0;}
+        if(!host_offsets || (old_pairs > 0 && !host_neighbors) || (old_n_act > 0 && !host_active_indices)) {return 0;}
         int new_n = 0;
         int64_t new_pairs = 0;
         for(int aa = 0; aa < old_n_act; aa++) {
@@ -5130,7 +5129,7 @@ extern "C" int transport_subcycle_prune_csr_gpu(
 
     /* All device work and any host copy have completed. Publish both copies
      * before releasing the original arrays, including the lazy offset alias. */
-    if(replacement.num_active > 0) {
+    if(host_active_indices && replacement.num_active > 0) {
         memcpy(host_active_indices, replacement.d_active, (size_t)replacement.num_active * sizeof(int));
     }
     if(host_offsets && host_offsets != dev_csr->offsets) {
@@ -6508,6 +6507,7 @@ static struct {
     bool stride_pending = false;
     bool sorted_rows = false;
     bool borrowed_send_slots = false;
+    bool export_active_rows = false;
     const int *neighbors = nullptr;
     const int *active = nullptr;
     const int64_t *offsets = nullptr;
@@ -6609,6 +6609,7 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
         return 0;
     }
     g_level_device.rows = rows;
+    g_level_device.export_active_rows = !active && have_dev_csr;
     g_level_device.pairs = pairs;
     g_level_device.slots = slots;
     g_level_device.sends = 0;
@@ -6929,7 +6930,8 @@ int transport_level_gpu_init_strides(int n_sub, int sentinel, int sweeps)
         g_substep_level_stride_scratch = fresh;
         g_substep_level_stride_scratch_cap = stride_scratch_bytes;
     }
-    const size_t host_count = std::max(export_count, (size_t)sends + 1);
+    const size_t row_export_count = g_level_device.export_active_rows ? (size_t)rows * 2 + ghosts : 0;
+    const size_t host_count = std::max(std::max(export_count, (size_t)sends + 1), row_export_count);
     if(!transport_level_reserve_host_result(host_count)) {return 0;}
 
     char *sptr = g_substep_level_stride_scratch;
@@ -7094,13 +7096,15 @@ int transport_level_stride_unpack_device(const int *d_slots, const char *d_buf, 
     return 1;
 }
 
-int transport_level_gpu_export_strides(const int *slots, int *host_strides, bool all_rows, bool include_ghosts)
+int transport_level_gpu_export_strides(const int *slots, int *host_strides, bool all_rows, bool include_ghosts,
+                                       int *exported_rows)
 {
     const int n = all_rows ? g_level_device.rows : g_level_device.sends;
     const int ng = (all_rows && include_ghosts) ? g_level_device.ghosts : 0;
     const int gb = g_level_device.ghost_base;
     if(n == 0 && ng == 0) {return 1;}
-    if(n > 0 && !slots) {
+    const bool export_rows = n > 0 && !slots && exported_rows && all_rows && g_level_device.export_active_rows;
+    if(n > 0 && !slots && !export_rows) {
         gizmo_request_controlled_stop(90009004, "transport_level_gpu_export_strides: missing host slot list",
                                       __FILE__, __LINE__, __FUNCTION__);
         return 0;
@@ -7123,10 +7127,19 @@ int transport_level_gpu_export_strides(const int *slots, int *host_strides, bool
                 out[q] = (tagged >> 32) == (stamp >> 32) ? (uint32_t)tagged : 0;
             });
         Kokkos::deep_copy(exec, Host(host, (size_t)(n + ng)), Device(out, (size_t)(n + ng)));
+        if(export_rows) {
+            /* Keep the host schedule's row order in the existing stride
+             * publication. Both copies complete at the same fence. */
+            Kokkos::deep_copy(exec, Host(host + n + ng, (size_t)n), Device(d_slots, (size_t)n));
+        }
         exec.fence("tsub_level_publish_stride");
         g_level_device.stride_pending = false;
         ghost_plan_device_recv_fenced();
     } catch(...) {return transport_level_gpu_error("transport level stride export failed");}
+    if(export_rows) {
+        memcpy(exported_rows, host + n + ng, (size_t)n * sizeof(int));
+        slots = exported_rows;
+    }
     if(n > 0) {
         /* Export provenance can repeat a sending slot once per peer. */
         for(int q = 0; q < n; q++) {
@@ -11263,6 +11276,26 @@ struct TransportGradCrDiffFallbackRows {
 #endif
 #endif /* TSUB_CR_BIN_GRAD_GPU */
 
+#if defined(OTH_P0_SCOREBOARD) && defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE) && defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
+static unsigned long long cr_small_grad_cached_stream = 0, cr_small_grad_cached_fenced = 0;
+static unsigned long long cr_small_grad_uncached_stream = 0, cr_small_grad_uncached_other = 0;
+
+void transport_gradient_cr_small_route_report()
+{
+    printf("..tsub_cr_grad_small (rank0, cum calls with 0<rows<100000): cached_stream=%llu"
+           " cached_fenced=%llu uncached_stream=%llu uncached_other=%llu\n",
+           cr_small_grad_cached_stream, cr_small_grad_cached_fenced,
+           cr_small_grad_uncached_stream, cr_small_grad_uncached_other);
+}
+
+static void note_cr_small_gradient(bool cached, bool stream)
+{
+    auto &count = cached ? (stream ? cr_small_grad_cached_stream : cr_small_grad_cached_fenced)
+                         : (stream ? cr_small_grad_uncached_stream : cr_small_grad_uncached_other);
+    if(++count == 1) {transport_gradient_cr_small_route_report();}
+}
+#endif
+
 /* Direct fused Kokkos kernel for transported-fields-only gradient refresh
  * (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS when neither slope-limiter extrema nor
  * in-loop Eddington-tensor differencing is active). Replaces Mode-A ActiveData /
@@ -11377,7 +11410,39 @@ bool transport_gradients_evaluate_gpu(
 #endif
 
 #ifdef TSUB_CR_BIN_GRAD_GPU
+        const bool grad_caller_has_host_postloop =
+#if defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)
+            (!device_opacity) ||
+#endif
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
+            true ||
+#endif
+            false;
+        /* A missing weight cache changes the kernel, not which phase owns the
+         * rows. Both device paths can publish on the same ordered stream. */
+        const bool can_defer_grad_fence = !grad_caller_has_host_postloop
+            && !exec_on_host && !host_zero_copy && use_dev_csr
+            && gizmo_particle_storage_device_reads_in_place() && P_gpu == P_host && CellP_gpu == CellP_host
+#ifdef KOKKOS_ENABLE_CUDA
+            && (kp == P_gpu && kc == CellP_gpu)
+#endif
+            ;
+        auto fail_grad_launch = [](const char *message) {
+            try { Kokkos::fence("transport_grad_cr_recover"); }
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "transport_gradients_evaluate_gpu: CR gradient recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(90009001, message, __FILE__, __LINE__, __FUNCTION__);
+        };
+#if defined(OTH_P0_SCOREBOARD) && defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE)
+        const bool log_small = ThisTask == 0 && num_active < 100000;
+#endif
         if(!exec_on_host && !host_zero_copy && kweights != nullptr && csr_total_pairs <= kweight_pairs) {
+#if defined(OTH_P0_SCOREBOARD) && defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE)
+            if(log_small) {note_cr_small_gradient(true, can_defer_grad_fence);}
+#endif
             const int64_t n_flat = (int64_t)num_active * N_CR_PARTICLE_BINS;
             try {
                 Kokkos::DefaultExecutionSpace exec;
@@ -11433,21 +11498,6 @@ bool transport_gradients_evaluate_gpu(
                 Kokkos::parallel_for("transport_grad_cr_diff_kernel",
                     Kokkos::RangePolicy<>(exec, 0, num_active), diff_body);
 #endif
-                const bool grad_caller_has_host_postloop =
-#if defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)
-                    (!device_opacity) ||
-#endif
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
-                    true ||
-#endif
-                    false;
-                const bool can_defer_grad_fence = !grad_caller_has_host_postloop
-                    && use_dev_csr && gizmo_particle_storage_device_reads_in_place()
-                    && P_gpu == P_host && CellP_gpu == CellP_host
-#ifdef KOKKOS_ENABLE_CUDA
-                    && (kp == P_gpu && kc == CellP_gpu)
-#endif
-                    ;
                 if(can_defer_grad_fence) {
                     (void)tsub_check_launch_error_unfenced("transport_grad_cr_bin_kernel", num_active);
                     transport_substep_async_note_pending();
@@ -11457,19 +11507,14 @@ bool transport_gradients_evaluate_gpu(
                     gizmo_gpu_check_last_error("transport_grad_cr_bin_kernel", num_active, -1);
                 }
             } catch(...) {
-                try { Kokkos::fence("transport_grad_cr_bin_recover"); }
-                catch(...) {
-                    gizmo_fatal_hard_exit_reviewed(90009003,
-                        "transport_gradients_evaluate_gpu: transport_grad_cr_bin recovery fence failed",
-                        __FILE__, __LINE__, __FUNCTION__);
-                }
-                gizmo_request_controlled_stop(90009001,
-                    "transport_gradients_evaluate_gpu: transport_grad_cr_bin kernel failed",
-                    __FILE__, __LINE__, __FUNCTION__);
+                fail_grad_launch("transport_gradients_evaluate_gpu: transport_grad_cr_bin kernel failed");
             }
         } else
 #endif
         {
+#if defined(OTH_P0_SCOREBOARD) && defined(TSUB_CR_BIN_GRAD_GPU) && defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE)
+        if(log_small) {note_cr_small_gradient(false, can_defer_grad_fence);}
+#endif
         const bool host_dynamic = (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)num_active) != 0);
         auto grad_body = KOKKOS_LAMBDA(int aa) {
             const int i = active[aa];
@@ -11637,6 +11682,17 @@ bool transport_gradients_evaluate_gpu(
 #pragma omp parallel for schedule(dynamic, 4) if(host_dynamic)
 #endif
             for(int aa = 0; aa < num_active; aa++) {grad_body(aa);}
+#ifdef TSUB_CR_BIN_GRAD_GPU
+        } else if(can_defer_grad_fence) {
+            try {
+                const Kokkos::DefaultExecutionSpace exec;
+                Kokkos::parallel_for("transport_grad_direct_kernel", Kokkos::RangePolicy<>(exec, 0, num_active), grad_body);
+                (void)tsub_check_launch_error_unfenced("transport_grad_direct_kernel", num_active);
+                transport_substep_async_note_pending();
+            } catch(...) {
+                fail_grad_launch("transport_gradients_evaluate_gpu: transport_grad_direct_kernel failed");
+            }
+#endif
         } else {
             gizmo_gpu_kernel_launch_host_dynamic("transport_grad_direct_kernel", num_active, host_dynamic, grad_body);
         }

@@ -124,10 +124,10 @@ void sink_environment_loop(void)
 {
     cpu_charge(CPU_SINK_ENV, measure_time());
 
-    /* ---------- engine: build active list (count + Allreduce + skip-if-empty + fill) ---------- */
+    /* The caller already admitted this cohort collectively. */
     int *active_list = nullptr;
     int  num_active = 0;
-    if(!sink_build_active_list(SinkEnv1Spec::is_active,
+    if(!sink_build_active_list(SinkStage::Environment,
                                &active_list, &num_active,
                                "sinkenv_active_list")) {
         cpu_charge(CPU_SINK_ENV, measure_time());
@@ -209,7 +209,7 @@ void sink_environment_second_loop(void)
     /* ---------- engine: build active list ---------- */
     int *active_list = nullptr;
     int  num_active = 0;
-    if(!sink_build_active_list(SinkEnv2Spec::is_active,
+    if(!sink_build_active_list(SinkStage::EnvironmentSecond,
                                &active_list, &num_active,
                                "sinkenv2_active_list")) {
         cpu_charge(CPU_SINK_ENV, measure_time());

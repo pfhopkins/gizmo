@@ -132,6 +132,26 @@ void pack_walk_shadow_host_row(int i)
     __atomic_store_n(&dst.Ti_current, P[i].Ti_current, __ATOMIC_RELEASE);
 }
 
+void enqueue_walk_shadow_pack(const Kokkos::DefaultExecutionSpace &exec, const int *indices, int n,
+                              int bound, const int *device_count)
+{
+    HostWalkShadowParticle *dst = walk_shadow_data;
+    particle_data *particles = P;
+    const int comoving = All.ComovingIntegrationOn;
+    Kokkos::parallel_for("host_walk_shadow_pack", Kokkos::RangePolicy<>(exec, 0, n),
+        KOKKOS_LAMBDA(int k) {
+            if(device_count) {
+                const int count = *device_count;
+                if(k >= count || count > n || count >= bound / 2) {return;}
+            }
+            const int i = indices ? indices[k] : k;
+            if(i >= 0 && i < bound) {
+                pack_walk_shadow_fields(dst[i], particles, i, comoving);
+                dst[i].Ti_current = particles[i].Ti_current;
+            }
+        });
+}
+
 bool pack_walk_shadow_device(const int *indices, int n, int bound)
 {
     if(n <= 0) {return true;}
@@ -175,14 +195,7 @@ bool pack_walk_shadow_device(const int *indices, int n, int bound)
                     return gizmo_gpu_check_last_error("host_walk_shadow_pack_tile", n, 0) == 0;
                 }
             }
-            Kokkos::parallel_for("host_walk_shadow_pack", Kokkos::RangePolicy<Exec>(exec, 0, n),
-                KOKKOS_LAMBDA(int k) {
-                    const int i = indices ? indices[k] : k;
-                    if(i >= 0 && i < bound) {
-                        pack_walk_shadow_fields(dst[i], particles, i, comoving);
-                        dst[i].Ti_current = particles[i].Ti_current;
-                    }
-                });
+            enqueue_walk_shadow_pack(exec, indices, n, bound, nullptr);
             exec.fence("host_walk_shadow_pack");
             return gizmo_gpu_check_last_error("host_walk_shadow_pack", n, 0) == 0;
         } catch(...) {
@@ -364,6 +377,26 @@ void host_walk_shadow_update_device_indices(const int *idx, int n)
     if(!pack_walk_shadow_device(idx, n, walk_shadow_count)) {
         host_walk_shadow_invalidate();
     }
+}
+
+bool host_walk_shadow_enqueue_device_indices(const int *idx, int n, const int *device_count)
+{
+    if(!walk_shadow_count || n <= 0 || (!device_count && n >= walk_shadow_count / 2)) {return true;}
+    using Exec = Kokkos::DefaultExecutionSpace;
+    if constexpr (Kokkos::SpaceAccessibility<Exec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        try {
+            enqueue_walk_shadow_pack(Exec{}, idx, n, walk_shadow_count, device_count);
+            return true;
+        } catch(...) {
+            // The caller drains the same stream before reading or retrying.
+        }
+    }
+    return false;
+}
+
+void host_walk_shadow_finish_enqueued(int n)
+{
+    if(walk_shadow_count && n > 0 && n >= walk_shadow_count / 2) {host_walk_shadow_invalidate();}
 }
 
 void host_walk_shadow_update_indices(const int *idx, int n)

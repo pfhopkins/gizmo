@@ -1640,16 +1640,23 @@ struct ActiveBins {
 
 namespace {
 
-TimestepCommitSummary *timestep_summary_device = nullptr;
-
-} // namespace
-
-static char *acquire_gather_dev_buf(size_t need_bytes, bool &transient, const char *label);
-
 struct TimestepProposalException {
     int slot;
     int id;
 };
+
+constexpr int timestep_inline_exception_cap = 32;
+
+struct TimestepDeviceSummary {
+    TimestepCommitSummary commit;
+    TimestepProposalException inline_exceptions[timestep_inline_exception_cap];
+};
+
+TimestepDeviceSummary *timestep_summary_device = nullptr;
+
+} // namespace
+
+static char *acquire_gather_dev_buf(size_t need_bytes, bool &transient, const char *label);
 
 struct TimestepProposalOverride {
     TimestepBinEntry proposal;
@@ -1688,8 +1695,8 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     auto *proposals = reinterpret_cast<TimestepBinEntry *>(scratch);
     auto *exception_slots = reinterpret_cast<TimestepProposalException *>(scratch + proposal_bytes);
     if(!timestep_summary_device) {
-        timestep_summary_device = static_cast<TimestepCommitSummary *>(
-            gizmo_gpu_alloc_shared(sizeof(TimestepCommitSummary), "step_timestep_summary"));
+        timestep_summary_device = static_cast<TimestepDeviceSummary *>(
+            gizmo_gpu_alloc_shared(sizeof(TimestepDeviceSummary), "step_timestep_summary"));
     }
     if(!timestep_summary_device) {
         if(transient) {gpu_force_update_safe_free_device(scratch);}
@@ -1700,7 +1707,8 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
         if(transient) {gpu_force_update_safe_free_device(scratch);}
         return false;
     }
-    auto *result = timestep_summary_device;
+    auto *result = &timestep_summary_device->commit;
+    auto *inline_exceptions = timestep_summary_device->inline_exceptions;
     *result = summary;
     static_assert(TIMEBINS <= 64, "active time bins must fit the device mask");
     ActiveBins active_bins{0};
@@ -1790,7 +1798,10 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
 #endif
                                                                            );
             if(raw < 0) {
-                exception_slots[Kokkos::atomic_fetch_add(&result->host_proposals, 1)] = {j, i};
+                const int slot = Kokkos::atomic_fetch_add(&result->host_proposals, 1);
+                const TimestepProposalException exception{j, i};
+                exception_slots[slot] = exception;
+                if(slot < timestep_inline_exception_cap) {inline_exceptions[slot] = exception;}
                 return;
             }
             if(gas) {
@@ -1824,7 +1835,12 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
         try {
             std::vector<TimestepProposalException> exceptions(result->host_proposals);
             std::vector<TimestepProposalOverride> overrides(result->host_proposals);
-            ok = gizmo_gpu_copy_from_device_staged(exceptions.data(), exception_slots, exceptions.size() * sizeof(TimestepProposalException));
+            if(result->host_proposals <= timestep_inline_exception_cap) {
+                std::copy_n(inline_exceptions, exceptions.size(), exceptions.begin());
+            } else {
+                ok = gizmo_gpu_copy_from_device_staged(exceptions.data(), exception_slots,
+                                                       exceptions.size() * sizeof(TimestepProposalException));
+            }
             if(ok) {
                 std::sort(exceptions.begin(), exceptions.end(),
                           [](const auto &a, const auto &b) {return a.slot < b.slot;});
@@ -2850,7 +2866,7 @@ extern "C" int gpu_force_update_hmax_local(void)
         }
         claim_count_h = dev_scratch_mode ? g_hmax_counters_pin[0] : flags_dev[0];
         claim_ovf_h   = dev_scratch_mode ? g_hmax_counters_pin[1] : flags_dev[1];
-        if(claim_ovf_h) {DomainList = NULL; return 1;}   /* nothing has changed yet; keep persistent scratch */
+        if(claim_ovf_h) {DomainList = NULL; return GPU_HMAX_CLAIM_OVERFLOW;}
         const int n_claimed = claim_count_h;
 
         if(n_claimed > 0) {
@@ -2912,6 +2928,8 @@ extern "C" int gpu_force_update_hmax_local(void)
         }
         const int top_count = NTopnodes;
         const double max_kernel_radius = (double) All.MaxKernelRadius;
+        // Each active row can append once while raising a top leaf and once for reach invalidation.
+        const int export_cap = static_cast<int>(std::min(size_t(ntop), 2u * size_t(n_active)));
         bool raise_ok = false;
         try {
             Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<>(exec, 0, n_active),
@@ -2975,6 +2993,21 @@ extern "C" int gpu_force_update_hmax_local(void)
                 }
             });
             if(dev_scratch_mode) {
+                if(hmax_tested_reach) {
+                    Kokkos::parallel_for("gpu_hmax_gather_reach_flags", Kokkos::RangePolicy<>(exec, 0, export_cap),
+                        KOKKOS_LAMBDA(const int k) {
+                            if(k >= *dcount) {return;}
+                            const int off = dlist[k] - base;
+                            reach_flags_dev[k] = (off >= 0 && off < top_count && reach_stamps[off] == reach_stamp)
+                                ? (unsigned char)1 : (unsigned char)0;
+                        });
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<unsigned char *, PinSp, Unm>(g_hmax_reach_flags_pin, size_t(export_cap)),
+                        Kokkos::View<const unsigned char *, DevSp, Unm>(reach_flags_dev, size_t(export_cap)));
+                }
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int *, PinSp, Unm>(g_hmax_domain_list_pin, size_t(export_cap)),
+                    Kokkos::View<const int *, DevSp, Unm>(dlist, size_t(export_cap)));
                 Kokkos::deep_copy(exec,
                     Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin + 2, 3u),
                     Kokkos::View<const int *, DevSp, Unm>(domain_count_dev, 3u));
@@ -2999,39 +3032,12 @@ extern "C" int gpu_force_update_hmax_local(void)
         domain_count_h = dev_scratch_mode ? g_hmax_counters_pin[2] : domain_count_dev[0];
         raised_count_h = dev_scratch_mode ? g_hmax_counters_pin[3] : raised_flags_dev[0];
         raised_ovf_h   = dev_scratch_mode ? g_hmax_counters_pin[4] : raised_flags_dev[1];
-        if(dev_scratch_mode && domain_count_h > 0) {
-            const int n_export = (domain_count_h < ntop) ? domain_count_h : ntop;
-            try {
-                if(hmax_tested_reach) {
-                    Kokkos::parallel_for("gpu_hmax_gather_reach_flags", Kokkos::RangePolicy<>(exec, 0, n_export),
-                        KOKKOS_LAMBDA(const int k) {
-                            const int off = dlist[k] - base;
-                            reach_flags_dev[k] = (off >= 0 && off < top_count && reach_stamps[off] == reach_stamp)
-                                ? (unsigned char)1 : (unsigned char)0;
-                        });
-                    Kokkos::deep_copy(exec,
-                        Kokkos::View<unsigned char *, PinSp, Unm>(g_hmax_reach_flags_pin, (size_t)n_export),
-                        Kokkos::View<const unsigned char *, DevSp, Unm>(reach_flags_dev, (size_t)n_export));
-                }
-                Kokkos::deep_copy(exec,
-                    Kokkos::View<int *, PinSp, Unm>(g_hmax_domain_list_pin, (size_t)n_export),
-                    Kokkos::View<const int *, DevSp, Unm>(dlist, (size_t)n_export));
-                exec.fence("gpu_hmax_export_domain_list");
-                if(gizmo_gpu_check_last_error("gpu_hmax_export_domain_list", n_export)) {
-                    DomainList = NULL;
-                    DomainNumChanged = 0;
-                    return 0;
-                }
-            } catch(...) {
-                try { exec.fence("gpu_hmax_export_domain_list_recover"); } catch(...) {}
-                if(gizmo_controlled_stop_local_reason() == NULL) {
-                    gizmo_request_controlled_stop(929714, "gpu_force_update_hmax_local: domain export threw",
-                                                  __FILE__, __LINE__, __FUNCTION__);
-                }
-                DomainList = NULL;
-                DomainNumChanged = 0;
-                return 0;
-            }
+        if(dev_scratch_mode && (domain_count_h < 0 || domain_count_h > export_cap)) {
+            gizmo_request_controlled_stop(929714, "gpu_force_update_hmax_local: out-of-range top-leaf export count",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            DomainList = NULL;
+            DomainNumChanged = 0;
+            return 0;
         }
     }
     hmax_phase.end();
