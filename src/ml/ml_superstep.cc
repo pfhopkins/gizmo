@@ -267,6 +267,7 @@ struct MlSsLiveCtx
     int                      cc_rad_bins = 0;
     double                   cc_rad_accum_tot[16] = {0.0};
     double                   cc_rad_glob[16]      = {0.0};
+    double                   open_erad_committed[16] = {0.0};
     uint64_t                 stat_pe_harvested = 0ULL;
     uint64_t                 stat_rad_harvested = 0ULL;
     uint64_t                 stat_events_bypassed = 0ULL;
@@ -1135,30 +1136,43 @@ static bool ss_eval_gas_thermo_step(const MlSsLiveCtx *c, const MlSsPot3dShells 
         (double)All.MinEgySpec, u1_out, du_cool_out, 0.0, du_pdv_arr, 1.0);
 }
 
-/* Minimum-image displacement helper under BOX_PERIODIC / PERIODIC (exact identity for non-periodic). */
+/* Minimum-image displacement helper using canonical NEAREST_XYZ under BOX_PERIODIC
+ * (respecting BOX_LONG_X/Y/Z; exact no-op for non-periodic builds). */
 static inline void ss_wrap_delta(double &dx, double &dy, double &dz)
 {
-#if (defined(BOX_PERIODIC) || defined(PERIODIC)) && !defined(GIZMO_ML_STANDALONE_TEST)
-    const double L = (double)All.BoxSize;
-    if(L > 0.0) {
-        const double hL = 0.5 * L;
-        if(dx >  hL) {dx -= L;} else if(dx < -hL) {dx += L;}
-        if(dy >  hL) {dy -= L;} else if(dy < -hL) {dy += L;}
-        if(dz >  hL) {dz -= L;} else if(dz < -hL) {dz += L;}
-    }
+#if defined(BOX_PERIODIC) && !defined(GIZMO_ML_STANDALONE_TEST)
+    NEAREST_XYZ(dx, dy, dz, -1);
 #else
     (void)dx; (void)dy; (void)dz;
 #endif
 }
 
-/* Collectively reduce cross-cut per-band M1 radiation energy credits and exact committed
- * core gas mass ONCE right before finish_window=true commit, keeping ss_apply_scratch()
- * strictly MPI-free while guaranteeing sum_all_ranks(w_i) == 1.0 (P0-2). */
-static void ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
+/* Wrap a coordinate back into [0, boxSize_{X,Y,Z}) under BOX_PERIODIC. */
+static inline void ss_wrap_pos_into_box(double pos[3])
+{
+#if defined(BOX_PERIODIC) && !defined(GIZMO_ML_STANDALONE_TEST)
+    const double L[3] = {(double)boxSize_X, (double)boxSize_Y, (double)boxSize_Z};
+    for(int d = 0; d < 3; d++) {
+        if(L[d] > 0.0) {
+            while(pos[d] < 0.0)   {pos[d] += L[d];}
+            while(pos[d] >= L[d]) {pos[d] -= L[d];}
+        }
+    }
+#else
+    (void)pos;
+#endif
+}
+
+/* Collectively reduce cross-cut per-band M1 radiation energy credits, exact committed
+ * core gas mass, and committed core per-band photon energies ONCE right before a closing
+ * commit poll, keeping ss_apply_scratch() strictly MPI-free. Returns false if any band's
+ * net negative credit exceeds the core's total photon energy (so caller can signal a clean
+ * rollback before polling instead of failing fatally inside apply_scratch). */
+static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
 {
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
-    double loc_buf[17] = {0.0};
-    double glob_buf[17] = {0.0};
+    double loc_buf[33] = {0.0};
+    double glob_buf[33] = {0.0};
 #if defined(RT_EVOLVE_ENERGY)
     const int nb = (N_RT_FREQ_BINS <= 16) ? N_RT_FREQ_BINS : 16;
     for(int b = 0; b < nb; b++) {
@@ -1168,14 +1182,38 @@ static void ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
 #endif
     double m_gas_loc = 0.0;
     for(int i : c->member_indices) {
-        if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0) {m_gas_loc += (double)P[i].Mass;}
+        if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0) {
+            m_gas_loc += (double)P[i].Mass;
+#if defined(RT_EVOLVE_ENERGY)
+            for(int b = 0; b < nb; b++) {
+                loc_buf[17 + b] += std::max(0.0, (double)CellP[i].Rad_E_gamma[b]);
+            }
+#endif
+        }
     }
     loc_buf[16] = m_gas_loc;
-    MPI_Allreduce(loc_buf, glob_buf, 17, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    for(int b = 0; b < 16; b++) {c->cc_rad_glob[b] = glob_buf[b];}
+    MPI_Allreduce(loc_buf, glob_buf, 33, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    bool feasible = true;
+    for(int b = 0; b < 16; b++) {
+        c->cc_rad_glob[b]         = glob_buf[b];
+        c->open_erad_committed[b] = glob_buf[17 + b];
+#if defined(RT_EVOLVE_ENERGY)
+        if(b < nb) {
+            if(!std::isfinite(c->cc_rad_glob[b]) || !std::isfinite(c->open_erad_committed[b])) {
+                feasible = false;
+            } else if(c->cc_rad_glob[b] < 0.0 &&
+                      (!(c->open_erad_committed[b] > 1.0e-30) ||
+                       (c->open_erad_committed[b] + c->cc_rad_glob[b] < 0.0))) {
+                feasible = false;
+            }
+        }
+#endif
+    }
     c->open_m_gas_committed = glob_buf[16];
+    return feasible;
 #else
     (void)c;
+    return true;
 #endif
 }
 
@@ -2156,7 +2194,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             for(int b = 0; b < nb; b++) {rad_glob[b] = c->cc_rad_glob[b]; c->cc_rad_glob[b] = 0.0;}
 #endif
             if(!ml_op_rt_eval_superstep_batch(committed_gas_idx.data(), (int)committed_gas_idx.size(),
-                                              c->open_dt_phys, rad_glob, c->open_m_gas_committed)) {
+                                              rad_glob, c->open_m_gas_committed, c->open_erad_committed)) {
                 return false;
             }
         }
@@ -6178,7 +6216,14 @@ void ml_superstep_clear_closing_suppression(void)
          * so this interval is strictly non-rollbackable: ANY failure or unexpected late interrupt aborts
          * fatally via endrun(7896) BEFORE deferred writes or further consumers can run! */
         g_ss_ctx.pending_modeb_e2_close = 0;
-        ss_prepare_crosscut_rad_commit_collective(&g_ss_ctx);
+        if(!ss_prepare_crosscut_rad_commit_collective(&g_ss_ctx)) {
+            /* Infeasible negative cross-cut radiation credit: already past pre-kick point of no return. */
+            gizmo_request_controlled_stop(7896, "ml_superstep: infeasible cross-cut radiation credit at Mode B E2 close",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:modeb_e2_rad");
+            endrun(7896);
+            return;
+        }
         uint64_t gint = 0ULL;
         const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
             MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/true, &gint);
@@ -6372,9 +6417,13 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
     auto h_mem = Kokkos::create_mirror_view(d_mem);
     for(int q = 0; q < n_other; q++) {
         const int i = other_idx[(size_t)q];
-        h_mem(q, 0) = (double)P[i].Pos[0] - g_ss_ctx.open_x_com[0];
-        h_mem(q, 1) = (double)P[i].Pos[1] - g_ss_ctx.open_x_com[1];
-        h_mem(q, 2) = (double)P[i].Pos[2] - g_ss_ctx.open_x_com[2];
+        double dx = (double)P[i].Pos[0] - g_ss_ctx.open_x_com[0];
+        double dy = (double)P[i].Pos[1] - g_ss_ctx.open_x_com[1];
+        double dz = (double)P[i].Pos[2] - g_ss_ctx.open_x_com[2];
+        ss_wrap_delta(dx, dy, dz);
+        h_mem(q, 0) = dx;
+        h_mem(q, 1) = dy;
+        h_mem(q, 2) = dz;
         h_mem(q, 3) = (double)P[i].Vel[0] - g_ss_ctx.open_v_com[0];
         h_mem(q, 4) = (double)P[i].Vel[1] - g_ss_ctx.open_v_com[1];
         h_mem(q, 5) = (double)P[i].Vel[2] - g_ss_ctx.open_v_com[2];
@@ -6384,11 +6433,11 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
     }
     if(n_other > 0) {Kokkos::deep_copy(exec, d_mem, h_mem);}
 
-    const double r0_bh[3] = {
-        g_ss_ctx.open_anchor_pos0[0] - g_ss_ctx.open_x_com[0],
-        g_ss_ctx.open_anchor_pos0[1] - g_ss_ctx.open_x_com[1],
-        g_ss_ctx.open_anchor_pos0[2] - g_ss_ctx.open_x_com[2]
-    };
+    double bh_dx = g_ss_ctx.open_anchor_pos0[0] - g_ss_ctx.open_x_com[0];
+    double bh_dy = g_ss_ctx.open_anchor_pos0[1] - g_ss_ctx.open_x_com[1];
+    double bh_dz = g_ss_ctx.open_anchor_pos0[2] - g_ss_ctx.open_x_com[2];
+    ss_wrap_delta(bh_dx, bh_dy, bh_dz);
+    const double r0_bh[3] = {bh_dx, bh_dy, bh_dz};
     const double v0_bh[3] = {
         g_ss_ctx.open_anchor_vel0[0] - g_ss_ctx.open_v_com[0],
         g_ss_ctx.open_anchor_vel0[1] - g_ss_ctx.open_v_com[1],
@@ -6531,9 +6580,13 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
         const int i = sn.p_idx;
         const double mi = (i >= 0 && i < NumPart) ? (double)P[i].Mass : 0.0;
         const double hi = (i >= 0 && i < NumPart) ? (double)ForceSoftening_KernelRadius(i) : 0.0;
-        h_mem(q, 0) = sn.pos[0] - g_ss_ctx.open_x_com[0];
-        h_mem(q, 1) = sn.pos[1] - g_ss_ctx.open_x_com[1];
-        h_mem(q, 2) = sn.pos[2] - g_ss_ctx.open_x_com[2];
+        double dx = sn.pos[0] - g_ss_ctx.open_x_com[0];
+        double dy = sn.pos[1] - g_ss_ctx.open_x_com[1];
+        double dz = sn.pos[2] - g_ss_ctx.open_x_com[2];
+        ss_wrap_delta(dx, dy, dz);
+        h_mem(q, 0) = dx;
+        h_mem(q, 1) = dy;
+        h_mem(q, 2) = dz;
         h_mem(q, 3) = sn.vel[0] - g_ss_ctx.open_v_com[0];
         h_mem(q, 4) = sn.vel[1] - g_ss_ctx.open_v_com[1];
         h_mem(q, 5) = sn.vel[2] - g_ss_ctx.open_v_com[2];
@@ -6542,11 +6595,11 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
         h_mem(q, 8) = sn.is_gas ? 1.0 : 0.0;
     }
     if(n_other > 0) {Kokkos::deep_copy(exec, d_mem, h_mem);}
-    const double r0_bh[3] = {
-        g_ss_ctx.open_anchor_pos0[0] - g_ss_ctx.open_x_com[0],
-        g_ss_ctx.open_anchor_pos0[1] - g_ss_ctx.open_x_com[1],
-        g_ss_ctx.open_anchor_pos0[2] - g_ss_ctx.open_x_com[2]
-    };
+    double rbh_dx = g_ss_ctx.open_anchor_pos0[0] - g_ss_ctx.open_x_com[0];
+    double rbh_dy = g_ss_ctx.open_anchor_pos0[1] - g_ss_ctx.open_x_com[1];
+    double rbh_dz = g_ss_ctx.open_anchor_pos0[2] - g_ss_ctx.open_x_com[2];
+    ss_wrap_delta(rbh_dx, rbh_dy, rbh_dz);
+    const double r0_bh[3] = {rbh_dx, rbh_dy, rbh_dz};
     const double v0_bh[3] = {
         g_ss_ctx.open_anchor_vel0[0] - g_ss_ctx.open_v_com[0],
         g_ss_ctx.open_anchor_vel0[1] - g_ss_ctx.open_v_com[1],
@@ -6748,9 +6801,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         const bool has_clean_gap        = has_clean_nongas_gap;
         const bool modeb_gap_clean      = has_clean_nongas_gap && (glob_cnts[1] == 0);
         if(has_clean_gap) {
-            /* Compact-core radius within the r <= 1.0 discovery shell: preserves R_CUT = 1.0 on
-             * unit-scale cores (Rung 2/3, Stage 4.1, MP-3) while tightening R_CUT to 1.12 * glob_rmax_in1
-             * (floored at 0.05) for sub-unit cores (e.g. pc-scale nuclear disks in kpc boxes). */
+            /* Compact-core radius within the r <= 1.0 discovery shell: preserves R_CUT = 1.0 for
+             * unit-scale cores while tightening R_CUT to 1.12 * glob_rmax_in1 (floored at 0.05)
+             * for sub-unit compact cores (e.g. pc-scale nuclear disks in kpc galactic boxes). */
             R_CUT = has_continuous_gas_collar ? 1.0 : std::min(1.0, std::max(0.05, 1.12 * glob_rmax_in1));
         } else if(glob_min_t1 < TIMEBINS && glob_min_t4 < glob_min_t1) {
             /* Continuous cusp (e.g. 544k halo): size R_CUT to enclose the deep-bin core (b < glob_min_t1)! */
@@ -6770,10 +6823,19 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         } else {
             R_CUT = 0.25;
         }
-#if defined(BOX_PERIODIC) || defined(PERIODIC)
-        /* Under periodic BCs, require the core + 12*R_CUT far-field envelope to sit cleanly inside
-         * a single non-wrapping periodic image (zero box-edge split). */
-        if(All.BoxSize > 0.0 && R_CUT >= 0.04 * (double)All.BoxSize) {return;}
+#ifdef BOX_PERIODIC
+        /* Under periodic BCs, require the core anchor and its entire 12*R_CUT far-field envelope
+         * to sit strictly inside [12*R_CUT, boxSize_d - 12*R_CUT] on all 3 axes so neither the core
+         * nor any near-cut neighbor can straddle a periodic box face. */
+        {
+            const double margin = 12.0 * R_CUT;
+            const double Lbox[3] = {(double)boxSize_X, (double)boxSize_Y, (double)boxSize_Z};
+            for(int d = 0; d < 3; d++) {
+                if(!(Lbox[d] > 2.0 * margin) || anc_pos[d] < margin || anc_pos[d] > Lbox[d] - margin) {
+                    return;
+                }
+            }
+        }
 #endif
 
         /* 2. Exact mass-weighted core COM (anchor-relative wrapped dx so BOX_PERIODIC never averages across edges!) */
@@ -6834,6 +6896,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             v_com[d] = glob_mom[4 + d] / m_core;
             a_com[d] = glob_mom[7 + d] / m_core;
         }
+        ss_wrap_pos_into_box(x_com);
         /* When a central SMBH (Type 5) exists and the cluster is slightly offset from COM (e.g. post-flyby
          * tidal distortion in Mode A), anchor the internal potential frame to the SMBH so -M_c/r stays exact!
          * On a continuous cusp without BH (e.g. 544k), anchor to the inner cusp COM (r <= 0.25) so outer DM noise
@@ -7409,7 +7472,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
                 const int i = ActiveParticleList[(size_t)k];
                 if(native_bins[k] >= b_cut) {continue;}
-                const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
+                double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
+                ss_wrap_delta(dx, dy, dz);
                 if(dx*dx + dy*dy + dz*dz <= R_CUT * R_CUT) {
                     is_member_cand[(size_t)i] = 1u;
                     int nb = native_bins[k];
@@ -7640,15 +7704,17 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                && !(P[i].KernelRadius > 0.0)
 #endif
                ) {continue;}
-            const double dx0 = (double)P[i].Pos[0] - x_com[0];
-            const double dy0 = (double)P[i].Pos[1] - x_com[1];
-            const double dz0 = (double)P[i].Pos[2] - x_com[2];
+            double dx0 = (double)P[i].Pos[0] - x_com[0];
+            double dy0 = (double)P[i].Pos[1] - x_com[1];
+            double dz0 = (double)P[i].Pos[2] - x_com[2];
+            ss_wrap_delta(dx0, dy0, dz0);
             const double r0  = sqrt(dx0*dx0 + dy0*dy0 + dz0*dz0);
             double r1 = r0;
             if(k < g_ss_ctx.open_props_local.size()) {
-                const double dx1 = g_ss_ctx.open_props_local[k].x1[0] - x_com[0];
-                const double dy1 = g_ss_ctx.open_props_local[k].x1[1] - x_com[1];
-                const double dz1 = g_ss_ctx.open_props_local[k].x1[2] - x_com[2];
+                double dx1 = g_ss_ctx.open_props_local[k].x1[0] - x_com[0];
+                double dy1 = g_ss_ctx.open_props_local[k].x1[1] - x_com[1];
+                double dz1 = g_ss_ctx.open_props_local[k].x1[2] - x_com[2];
+                ss_wrap_delta(dx1, dy1, dz1);
                 r1 = sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1);
             }
             const double r_pos = std::max(r0, r1);
@@ -9466,7 +9532,10 @@ void ml_superstep_close_due_windows(void)
         return;
     }
 
-    ss_prepare_crosscut_rad_commit_collective(&g_ss_ctx);
+    if(!ss_prepare_crosscut_rad_commit_collective(&g_ss_ctx)) {
+        /* Infeasible negative cross-cut radiation credit: signal clean rollback before polling! */
+        ml_deploy_signal_interrupt(g_ss_ctx.region_id, ML_DEPLOY_INT_USER);
+    }
     uint64_t gint = 0ULL;
     const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
         MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/true, &gint);
@@ -9549,9 +9618,18 @@ void ml_superstep_before_discrete_event(int event_kind)
         return;
     }
 
-    /* Path B: overlapping discrete event -> interrupt & recover/drain cleanly BEFORE native apply! */
+    /* Path B: overlapping discrete event -> prepare fresh recovery anchor trajectory, interrupt,
+     * and execute post-kick rollback completion (clearing all recovery/suppression flags immediately
+     * since discrete event hooks in run.cc fire AFTER do_second_halfstep_kick()). */
     const bool was_gas_ev   = (g_ss_ctx.window_has_gas != 0);
     const bool was_modeb_ev = (g_ss_ctx.window_is_modeb != 0 || g_ss_modeb_active != 0);
+    if(!ss_prepare_recovery_anchor_traj_collective()) {
+        gizmo_request_controlled_stop(7898, "ml_superstep: failed to prepare recovery anchor trajectory in event fence",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:event_fence_anc");
+        endrun(7898);
+        return;
+    }
     g_ss_ctx.stat_events_interrupted++;
     g_ss_ctx.cross_cut_contact = 1;
     ml_deploy_signal_interrupt(g_ss_ctx.region_id, ML_DEPLOY_INT_USER);
@@ -9566,12 +9644,6 @@ void ml_superstep_before_discrete_event(int event_kind)
         endrun(7898);
         return;
     }
-    if(was_gas_ev) {
-        /* Route gas rollback through the exact same Phase (b2) conservation + tree + hydro refresh
-         * path used by mid-window hydro/E2 interrupts so recovered cells have fresh forces & EOS! */
-        ss_complete_mp_post_rollback_b2(was_modeb_ev);
-        return;
-    }
     if(!ss_project_recovered_state_collective(was_modeb_ev)) {
         gizmo_request_controlled_stop(7898, "ml_superstep: conservation projection failed in event pre-operator drain",
                                       __FILE__, __LINE__, __FUNCTION__);
@@ -9579,12 +9651,57 @@ void ml_superstep_before_discrete_event(int event_kind)
         endrun(7898);
         return;
     }
+    /* Clear all window/recovery/suppression flags immediately (post-kick: clear_closing_suppression
+     * already ran this step, so nothing may stay deferred to the next step!). */
+    ss_clear_modeb_mask(&g_ss_ctx);
+    g_ss_ctx.pending_modeb_e2_close       = 0;
+    g_ss_ctx.pending_modeb_e2_refresh     = 0;
+    g_ss_ctx.e2_commit_point_of_no_return = 0;
+    g_ss_ctx.pending_recovery_unmask_grav = 0;
+    g_ss_ctx.cross_cut_contact            = 0;
+    g_ss_ctx.has_closing_supp             = 0;
+    g_ss_ctx.has_closing_supp_global      = 0;
+    if(!g_ss_ctx.is_closing_suppressed.empty()) {
+        std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
+    }
+    g_ss_ctx.closing_keys_local.clear();
+
     wakeup_sidecar_invalidate();
     gpu_particles_arena_invalidate();
     gpu_step_sidx_invalidate();
     nlr_mode_b_sym_step_cache_invalidate();
     reconstruct_timebins();
     make_list_of_active_particles();
+
+    /* Refresh unmasked gravity and (for gas) source-free hydro/EOS so the native discrete event
+     * operator sees exact recovered positions, densities, and accelerations. */
+    TreeReconstructFlag = 1;
+    g_ss_ctx.force_fresh_walk = 1;
+    g_ss_ctx.skip_gravtree_rearrange = 1;
+    compute_grav_accelerations();
+    g_ss_ctx.skip_gravtree_rearrange = 0;
+    g_ss_ctx.force_fresh_walk = 0;
+    if(was_gas_ev && All.TotN_gas > 0) {
+        struct SavedEvClock { int idx; int bin; integertime dt_step; };
+        std::vector<SavedEvClock> saved_ev;
+        saved_ev.reserve(g_ss_ctx.member_indices.size());
+        for(int idx : g_ss_ctx.member_indices) {
+            if(idx >= 0 && idx < NumPart && P[idx].Type == 0) {
+                saved_ev.push_back({idx, (int)P[idx].TimeBin, P[idx].dt_step});
+                P[idx].TimeBin = 0;
+                P[idx].dt_step = 0;
+            }
+        }
+        if(!saved_ev.empty()) {gpu_particles_arena_invalidate();}
+        g_ss_ctx.in_source_free_hydro_refresh = 1;
+        compute_hydro_derived_fields_source_free();
+        g_ss_ctx.in_source_free_hydro_refresh = 0;
+        for(const auto &sc : saved_ev) {
+            P[sc.idx].TimeBin = (short int)sc.bin;
+            P[sc.idx].dt_step = sc.dt_step;
+        }
+        if(!saved_ev.empty()) {gpu_particles_arena_invalidate();}
+    }
 #else
     (void)event_kind;
 #endif
