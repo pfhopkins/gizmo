@@ -1063,6 +1063,13 @@ void cooling_parent_routine(void)
     std::vector<int> cool_act_host;
     const int *cool_act_src = ActiveParticleList.data();
     int n_act_dev = (int)n_act_all;
+#ifdef ML_NEURAL_POTENTIAL
+    /* Collective pre-step training/audit hook MUST run before any rank-local bad_alloc or
+     * N_active==0 early return to guarantee zero MPI deadlock (P1-1). */
+    if(ml_op_cooling_standalone_enabled()) {
+        ml_op_cooling_prepare_standalone_step(nullptr, nullptr, n_act_dev);
+    }
+#endif
 #ifdef ML_SUPERSTEP
     if(n_act_all > 0 && ml_superstep_has_cooling_suppression()) {
         cool_act_host.reserve(n_act_all);
@@ -1233,22 +1240,16 @@ void cooling_parent_routine(void)
     N_active = (int) cool_indices.size();
     } /* end !cool_map_on_device */
 #ifdef ML_NEURAL_POTENTIAL
-    if(ml_op_cooling_standalone_enabled()) {
-        ml_op_cooling_prepare_standalone_step(
-            cool_map_on_device ? g_cool_map_buf : nullptr,
-            cool_map_on_device ? nullptr : (cool_indices.empty() ? nullptr : cool_indices.data()),
-            N_active);
-        if(N_active > 0) {
-            int n_ood = N_active;
-            if(cool_map_on_device) {
-                if(ml_op_cooling_apply_standalone_device(g_cool_map_buf, N_active, &n_ood)) {
-                    N_active = n_ood;
-                }
-            } else if(!cool_indices.empty()) {
-                if(ml_op_cooling_apply_standalone_host(cool_indices.data(), N_active, &n_ood)) {
-                    cool_indices.resize((size_t)n_ood);
-                    N_active = n_ood;
-                }
+    if(ml_op_cooling_standalone_enabled() && N_active > 0) {
+        int n_ood = N_active;
+        if(cool_map_on_device) {
+            if(ml_op_cooling_apply_standalone_device(g_cool_map_buf, N_active, &n_ood)) {
+                N_active = n_ood;
+            }
+        } else if(!cool_indices.empty()) {
+            if(ml_op_cooling_apply_standalone_host(cool_indices.data(), N_active, &n_ood)) {
+                cool_indices.resize((size_t)n_ood);
+                N_active = n_ood;
             }
         }
     }
@@ -8946,4 +8947,4 @@ void ml_cooling_refresh_cells(int n_cells, const int *p_idx)
     }
 #endif
 }
-#endif /* ML_SUPERSTEP && COOLING */
+#endif /* ML_NEURAL_POTENTIAL && COOLING */

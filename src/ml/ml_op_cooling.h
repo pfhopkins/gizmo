@@ -13,8 +13,8 @@
  *     x[4] = ne0                            (initial electron fraction per H)
  *     x[5] = asinh(du_hydro / max(u0, u_min)) (unsplit hydro work over dt, or 0)
  *
- *   Outputs (2D, equilibrium-preserving):
- *     y[0] = xi1 = xi(u1, u_min)
+ *   Outputs (2D, radiative-residual parameterization):
+ *     y[0] = dxi = xi(u1, u_min) - xi(max(u_min, u0 + du_hydro), u_min)
  *     y[1] = ne1
  *
  * Two composable modes via ONE single source of truth:
