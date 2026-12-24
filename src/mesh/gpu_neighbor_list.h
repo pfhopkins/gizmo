@@ -492,6 +492,7 @@ struct gx_walk_export_device_result {
     long captured_envelopes;
     bool capture_overflow;
     unsigned char *fallback_pin;
+    struct gx_query_t *fallback_queries_pin;
     int fallback_queries;
     int anomaly;
     int decline_reason;

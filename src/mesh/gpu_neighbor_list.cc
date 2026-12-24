@@ -607,6 +607,10 @@ struct GxSenderWorkspace {
     int64_t envelopes_pin_cap = 0;
     unsigned char *fallback_pin = nullptr;
     int fallback_pin_cap = 0;
+    gx_query_t *fb_queries_d = nullptr;
+    gx_query_t *fb_queries_pin = nullptr;
+    int fb_queries_cap = 0;
+    int fb_queries_pin_cap = 0;
     GxSenderMirror mirror{};
     GxFlatRemoteCache flat{};
     GxSenderRoutingNode *routing = nullptr;
@@ -691,6 +695,7 @@ static void gx_sender_workspace_release()
     gx_sender_mirror_release();
     gx_sender_flat_release();
     gx_sender_free_ptr(g_gx_sender_ws.routing);
+    gx_sender_free_ptr(g_gx_sender_ws.fb_queries_d);
     gx_sender_free_ptr(g_gx_sender_ws.queries_d);
     gx_sender_free_ptr(g_gx_sender_ws.env_count_d);
     gx_sender_free_ptr(g_gx_sender_ws.fallback_d);
@@ -712,6 +717,7 @@ static void gx_sender_workspace_release()
     gizmo_gpu_free_pinned_host(g_gx_sender_ws.send_counts_pin);
     gizmo_gpu_free_pinned_host(g_gx_sender_ws.send_displs_pin);
     gizmo_gpu_free_pinned_host(g_gx_sender_ws.fallback_pin);
+    gizmo_gpu_free_pinned_host(g_gx_sender_ws.fb_queries_pin);
     g_gx_sender_ws = GxSenderWorkspace{};
 }
 
@@ -1905,13 +1911,17 @@ static bool gx_sender_mirror_static_same(const GxSenderMirror &m, const SourceRe
            m.n_leaf == s.n_leaf_to_own_slot && m.n_recv == (int)s.n_recv && m.n_remote == s.n_remote;
 }
 
+/* Compact top-trees (<=32k leaves) keep per-step remote-leaf bound refresh (<25 us)
+ * and dual flat+SRM cache residency (<2 MiB) cheap enough that flat_sym remains the
+ * preferred O(n_queries * NTopleaves) device path even while SRM is active. */
+static constexpr int GX_SENDER_COMPACT_TOPLEAVES_MAX = 32768;
+
 bool gx_sender_admit_discrete_hbm_sym(int n_queries, unsigned int supply_mask, double j_reach_scale)
 {
     if(gx_sender_mirror_is_current(supply_mask, j_reach_scale)) {return true;}
     if(n_queries >= 64 && (long long)n_queries * 16LL >= (long long)NTopleaves) {return true;}
     const bool dev_tree = gpu_tree_node_arrays_on_device() || gpu_gravity_tree_host_aos_stale();
     if(!dev_tree || n_queries < 1 || NTopleaves <= 0) {return false;}
-    constexpr int GX_SENDER_COMPACT_TOPLEAVES_MAX = 32768;
     constexpr int GX_SENDER_LARGE_TOPLEAVES_MAX   = 262144;
     constexpr int GX_SENDER_LARGE_COLD_MIN_Q      = 256;
     constexpr int GX_SENDER_LARGE_WARM_MIN_Q      = 16;
@@ -1942,7 +1952,7 @@ bool gx_sender_admit_flat_sym(int n_queries)
        || NTopnodes <= 0 || NTopnodes > Numnodestree) {return false;}
     if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()
        || !gizmo_particle_storage_device_reads_in_place()) {return false;}
-    if(source_reach_map_is_active()) {return false;}
+    if(source_reach_map_is_active() && NTopleaves > GX_SENDER_COMPACT_TOPLEAVES_MAX) {return false;}
     const bool tree_ok = gpu_tree_node_arrays_on_device() || gpu_gravity_tree_host_aos_stale()
         || mode_b_host_tree_view_if_ready() != nullptr || (Nodes_base != nullptr && Extnodes_base != nullptr);
     if(!tree_ok) {return false;}
@@ -3091,12 +3101,17 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
     if(NTopnodes <= 0 || (!discrete_hbm_sym && (long long)n_queries * 16 < NTopnodes)) {return decline(GX_SENDER_TREE_VIEW);}
     try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {return decline(GX_SENDER_SETUP);}
     const double jscale = j_radius_scale * safety_factor;
-    if(allow_flat_sym && search_mode == MODE_B_SEARCH_SYMMETRIC && !source_reach_map_is_active()) {
+    if(allow_flat_sym && search_mode == MODE_B_SEARCH_SYMMETRIC) {
         (void)radius_policy;
-        return gx_device_sender_walk_flat_sym(h_queries, n_queries, supply_mask, jscale,
-                                              out, queries_device, send_window, window_records);
+        const int flat_rc = gx_device_sender_walk_flat_sym(h_queries, n_queries, supply_mask, jscale,
+                                                           out, queries_device, send_window, window_records);
+        if(flat_rc != GX_SENDER_DECLINED || !source_reach_map_is_valid_for_gpu_sender(supply_mask, jscale)) {
+            return flat_rc;
+        }
+        /* Flat path declined while SRM is valid: fall through to SRM device walk instead of host. */
+        *out = gx_walk_export_device_result{};
     }
-    if(source_reach_map_is_active() && g_gx_sender_ws.flat.remote_d) {
+    if(source_reach_map_is_active() && NTopleaves > GX_SENDER_COMPACT_TOPLEAVES_MAX && g_gx_sender_ws.flat.remote_d) {
         Kokkos::fence("gx_flat_release_for_srm");
         gx_sender_flat_release();
     }
@@ -3377,16 +3392,62 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
             }
             host_envelopes = staged.data();
         }
+        gx_query_t *compacted_fb_pin = nullptr;
         if(fb_cnt > 0) {
-            if(g_gx_sender_ws.fallback_pin_cap < n_queries) {
-                gizmo_gpu_free_pinned_host(g_gx_sender_ws.fallback_pin);
-                g_gx_sender_ws.fallback_pin = (unsigned char *)gizmo_gpu_alloc_pinned_host((size_t)n_queries, "gx_sender_fallback_pin");
-                g_gx_sender_ws.fallback_pin_cap = g_gx_sender_ws.fallback_pin ? n_queries : 0;
+            /* Compact only the fb_cnt fallback queries on device (O(N_fb) D2H instead of
+             * downloading all n_queries + fallback mask on rare host fallbacks). */
+            constexpr size_t kFbQueriesPinBudgetBytes = 16u * 1024u * 1024u;
+            const int need_fb = std::max(fb_cnt, 256);
+            const size_t need_fb_bytes = (size_t)need_fb * sizeof(gx_query_t);
+            if(need_fb_bytes <= kFbQueriesPinBudgetBytes && g_gx_sender_ws.fb_queries_cap < fb_cnt &&
+               gizmo_device_has_room(need_fb_bytes, 0.5)) {
+                gx_sender_free_ptr(g_gx_sender_ws.fb_queries_d);
+                g_gx_sender_ws.fb_queries_d = (gx_query_t *)gizmo_gpu_alloc_device(
+                    need_fb_bytes, "gx_sender_fb_queries");
+                g_gx_sender_ws.fb_queries_cap = g_gx_sender_ws.fb_queries_d ? need_fb : 0;
             }
-            if(!g_gx_sender_ws.fallback_pin
-               || !gizmo_gpu_copy_from_device_staged(g_gx_sender_ws.fallback_pin, fbd, (size_t)n_queries)) {
-                std::vector<gx_export_envelope_t>().swap(g_gx_sender_ws.envelopes_host);
-                return decline(GX_SENDER_SETUP);
+            if(need_fb_bytes <= kFbQueriesPinBudgetBytes && g_gx_sender_ws.fb_queries_d &&
+               g_gx_sender_ws.fb_queries_pin_cap < fb_cnt) {
+                gizmo_gpu_free_pinned_host(g_gx_sender_ws.fb_queries_pin);
+                g_gx_sender_ws.fb_queries_pin = (gx_query_t *)gizmo_gpu_alloc_pinned_host(
+                    need_fb_bytes, "gx_sender_fb_queries_pin");
+                g_gx_sender_ws.fb_queries_pin_cap = g_gx_sender_ws.fb_queries_pin ? need_fb : 0;
+            }
+            if(g_gx_sender_ws.fb_queries_d && g_gx_sender_ws.fb_queries_pin &&
+               g_gx_sender_ws.fb_queries_cap >= fb_cnt && g_gx_sender_ws.fb_queries_pin_cap >= fb_cnt) {
+                gx_query_t *fb_qd = g_gx_sender_ws.fb_queries_d;
+                Kokkos::deep_copy(exec, Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(statusd + 1, 1), 0);
+                Kokkos::parallel_for("gx_sender_compact_fb", Kokkos::RangePolicy<Exec>(exec, 0, n_queries),
+                    KOKKOS_LAMBDA(const int qi) {
+                        if(fbd[qi]) {
+                            const int idx = Kokkos::atomic_fetch_add(statusd + 1, 1);
+                            if(idx < fb_cnt) {fb_qd[idx] = qd[qi];}
+                        }
+                    });
+                Kokkos::deep_copy(exec, Kokkos::View<gx_query_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(
+                                      g_gx_sender_ws.fb_queries_pin, (size_t)fb_cnt),
+                                  Kokkos::View<const gx_query_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(
+                                      fb_qd, (size_t)fb_cnt));
+                Kokkos::deep_copy(exec, Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(
+                                      g_gx_sender_ws.status_pin + 1, 1),
+                                  Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(statusd + 1, 1));
+                exec.fence("gx_sender_compact_fb");
+                if(gizmo_gpu_check_last_error("gx_sender_compact_fb", fb_cnt) == 0 &&
+                   g_gx_sender_ws.status_pin[1] == fb_cnt) {
+                    compacted_fb_pin = g_gx_sender_ws.fb_queries_pin;
+                }
+            }
+            if(!compacted_fb_pin) {
+                if(g_gx_sender_ws.fallback_pin_cap < n_queries) {
+                    gizmo_gpu_free_pinned_host(g_gx_sender_ws.fallback_pin);
+                    g_gx_sender_ws.fallback_pin = (unsigned char *)gizmo_gpu_alloc_pinned_host((size_t)n_queries, "gx_sender_fallback_pin");
+                    g_gx_sender_ws.fallback_pin_cap = g_gx_sender_ws.fallback_pin ? n_queries : 0;
+                }
+                if(!g_gx_sender_ws.fallback_pin
+                   || !gizmo_gpu_copy_from_device_staged(g_gx_sender_ws.fallback_pin, fbd, (size_t)n_queries)) {
+                    std::vector<gx_export_envelope_t>().swap(g_gx_sender_ws.envelopes_host);
+                    return decline(GX_SENDER_SETUP);
+                }
             }
         }
         out->capture_overflow = capture_overflow;
@@ -3401,7 +3462,8 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
         out->fallback_queries = fb_cnt;
         out->send_counts_pin = g_gx_sender_ws.send_counts_pin;
         out->send_displs_pin = g_gx_sender_ws.send_displs_pin;
-        out->fallback_pin = fb_cnt > 0 ? g_gx_sender_ws.fallback_pin : nullptr;
+        out->fallback_queries_pin = compacted_fb_pin;
+        out->fallback_pin = (fb_cnt > 0 && !compacted_fb_pin) ? g_gx_sender_ws.fallback_pin : nullptr;
     } catch(...) {
         try { Kokkos::fence("gx_sender_recover"); }
         catch(...) {

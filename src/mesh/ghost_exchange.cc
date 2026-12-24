@@ -3182,7 +3182,7 @@ static void gx_walk_export_discover(
         && source_reach_map_is_valid_for_gpu_sender(supply_mask, walker_j_reach_scale);
     const bool srm_work_ok = gx_sender_admit_discrete_hbm_sym(n_local_queries, supply_mask, walker_j_reach_scale);
     const bool flat_sym_ok = !vol_probe_armed && (search_mode == NGB_SEARCH_SYMMETRIC)
-        && !source_reach_map_is_active() && gx_sender_admit_flat_sym(n_local_queries);
+        && gx_sender_admit_flat_sym(n_local_queries);
     const bool try_gpu_sender = walk_alloc_ok && map_ptr && probe_budget <= 0.0 &&
         ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0
           && ((srm_gpu_ready && srm_work_ok) || flat_sym_ok))
@@ -3206,12 +3206,13 @@ static void gx_walk_export_discover(
             g_gx_corridor_diag.sender_captured_envelopes += device_sender_result.captured_envelopes;
             g_gx_corridor_diag.sender_capture_overflows += device_sender_result.capture_overflow;
             device_sender_done = 1;
-            if(device_sender_result.fallback_pin != nullptr) {
+            if(device_sender_result.fallback_queries_pin != nullptr || device_sender_result.fallback_pin != nullptr) {
                 prepare_host_sender();
                 g_gx_corridor_diag.gpu_sender_fb_q += device_sender_result.fallback_queries;
                 if(device_sender_result.envelopes_device != nullptr && envelope_windows.send[1] != nullptr) {
                     /* Hybrid GPU-direct path: keep GPU-emitted envelopes resident in send[0] and
-                     * walk only the fallback_pin[qi] rows on host, then splice on device into send[1]. */
+                     * walk only the compacted fallback_queries_pin[0..fallback_queries) rows
+                     * (or masked fallback_pin[qi] rows on OOM) on host, then splice into send[1]. */
                     hybrid_gpu_in_window = true;
                 } else if(device_sender_result.envelopes_device != nullptr) {
                     /* Fail-closed: envelopes live on device without a second window slab; stage to host. */
@@ -3270,22 +3271,27 @@ static void gx_walk_export_discover(
            / (long long)sizeof(struct gx_export_envelope_t))
         : LLONG_MAX;
     std::atomic<long long> vol_env_accum(0);
-    const bool need_cpu_walk = !device_sender_done || (device_sender_result.fallback_pin != nullptr);
+    const bool device_has_fallback = device_sender_done &&
+        (device_sender_result.fallback_queries_pin != nullptr || device_sender_result.fallback_pin != nullptr);
+    const bool compact_fb_walk = device_sender_done && (device_sender_result.fallback_queries_pin != nullptr);
+    const bool need_cpu_walk = !device_sender_done || device_has_fallback;
     if(need_cpu_walk) {
         prepare_host_sender();
-        if(walk_alloc_ok && n_local_queries > 0 && device_queries && !local_queries) {
+        if(!compact_fb_walk && walk_alloc_ok && n_local_queries > 0 && device_queries && !local_queries) {
             const size_t bytes = (size_t)n_local_queries * sizeof(gx_query_t);
             local_queries = (gx_query_t *)malloc(bytes);
             walk_alloc_ok = local_queries && gizmo_gpu_copy_from_device_staged(local_queries, device_queries, bytes);
             if(!walk_alloc_ok && local_queries) {free(local_queries); local_queries = nullptr;}
         }
     }
-    if(walk_alloc_ok && need_cpu_walk && map_ptr && n_local_queries > 0) {
+    const gx_query_t *walk_queries = compact_fb_walk ? device_sender_result.fallback_queries_pin : local_queries;
+    const int n_walk_queries = compact_fb_walk ? device_sender_result.fallback_queries : n_local_queries;
+    if(walk_alloc_ok && need_cpu_walk && map_ptr && n_walk_queries > 0 && walk_queries != nullptr) {
         /* Build CPU split_prep only on host fallback (GPU sender computes remote bounds on GPU). */
         try {
             if(search_mode != NGB_SEARCH_ONEWAY &&
                (source_reach_map_split_prep_is_cached(supply_mask, walker_j_reach_scale) ||
-                (n_local_queries >= 4096 && (long long) n_local_queries * 16LL >= (long long) NTopleaves))) {
+                (n_walk_queries >= 4096 && (long long) n_walk_queries * 16LL >= (long long) NTopleaves))) {
                 const SourceReachSplitPrep &cached = source_reach_map_get_split_prep(supply_mask, walker_j_reach_scale);
                 if(cached.valid) {split_prep_ptr = &cached;}
             }
@@ -3296,12 +3302,12 @@ static void gx_walk_export_discover(
         const ModeBTopleafMap &map = *map_ptr;
         auto &tsink = s_tsink;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16) num_threads(nthr) if(nthr > 1)
+#pragma omp parallel for schedule(dynamic, 16) num_threads(nthr) if(nthr > 1 && n_walk_queries > 1)
 #endif
-        for(int qi = 0; qi < n_local_queries; qi++) {
+        for(int qi = 0; qi < n_walk_queries; qi++) {
             if((vol_probe_armed || probe_budget > 0.0) && __atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
             if(!__atomic_load_n(&walk_alloc_ok, __ATOMIC_RELAXED)) {continue;}
-            if(device_sender_done && device_sender_result.fallback_pin && !device_sender_result.fallback_pin[qi]) {continue;}
+            if(!compact_fb_walk && device_sender_done && device_sender_result.fallback_pin && !device_sender_result.fallback_pin[qi]) {continue;}
             if(probe_budget > 0.0 && (qi & 63) == 0 && gx_probe_elapsed() > probe_budget) {
                 int running = 0;
                 /* Keep a concurrent volume stop (2) for the collective gate. */
@@ -3317,11 +3323,11 @@ static void gx_walk_export_discover(
                 ModeBExportSink &sink = tsink[(size_t)tid];
                 sink.clear_all();
                 if(split_prep_ptr && split_prep_ptr->valid) {
-                    mode_b_walk_and_export_split(local_queries[qi].pos, local_queries[qi].h,
+                    mode_b_walk_and_export_split(walk_queries[qi].pos, walk_queries[qi].h,
                                                  supply_mask, search_mode, spec->radius_policy,
                                                  map, *split_prep_ptr, s_tleaves[(size_t)tid], sink, walker_j_reach_scale);
                 } else {
-                    mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
+                    mode_b_walk_and_export(walk_queries[qi].pos, walk_queries[qi].h,
                                            supply_mask, search_mode, spec->radius_policy,
                                            /*cand_out=*/NULL, map, sink, walker_j_reach_scale);
                 }
@@ -3344,10 +3350,10 @@ static void gx_walk_export_discover(
                     const std::vector<int> &nl = sink.nodes_per_peer[t];
                     for(long base = 0; base < nn; base += NODELISTLENGTH) {
                         struct gx_export_envelope_t e;
-                        e.pos[0] = local_queries[qi].pos[0];
-                        e.pos[1] = local_queries[qi].pos[1];
-                        e.pos[2] = local_queries[qi].pos[2];
-                        e.h = local_queries[qi].h;
+                        e.pos[0] = walk_queries[qi].pos[0];
+                        e.pos[1] = walk_queries[qi].pos[1];
+                        e.pos[2] = walk_queries[qi].pos[2];
+                        e.h = walk_queries[qi].h;
                         e.n_nodes = (int)((nn - base < NODELISTLENGTH) ? (nn - base) : NODELISTLENGTH);
                         for(int k = 0; k < e.n_nodes; k++) e.nodes[k] = nl[base + k];
                         e._pad = 0;
@@ -3461,7 +3467,7 @@ static void gx_walk_export_discover(
     }
     const double env_prep_t0 = MPI_Wtime();
     const bool direct_device_send = device_sender_done
-        && (device_sender_result.fallback_pin == nullptr || hybrid_direct_ok);
+        && (!device_has_fallback || hybrid_direct_ok);
     /* Keep two int words per peer. The second word is zero on scratch failure,
      * negative for the ordinary agreement, and max_peer_send + 1 when the
      * sender and receive capacity have both been secured. */
@@ -4065,7 +4071,7 @@ static bool gx_symmetric_device_query_ready(const ghost_exchange_spec_t &spec, i
     const double reach = spec.j_radius_scale * spec.safety_factor;
     return (source_reach_map_is_valid_for_gpu_sender(spec.supply_type_mask, reach)
             && gx_sender_admit_discrete_hbm_sym(active_count, spec.supply_type_mask, reach))
-        || (!source_reach_map_is_active() && !source_reach_map_can_build_now()
+        || (!source_reach_map_can_build_now()
             && gx_sender_admit_flat_sym(active_count));
 }
 
