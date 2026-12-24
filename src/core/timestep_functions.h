@@ -1387,7 +1387,7 @@ static KOKKOS_INLINE_FUNCTION double timestep_gas_courant(int p, double L_partic
     courant_fac = DMIN(courant_fac, ELASTIC_IMPEDANCE_COURANT_MAX); /* the solids' explicit face impedance dissipation is unstable above ~0.27 (constants.h) */
 #endif
     double dt_courant = courant_fac * (L_particle*All.cf_atime) / csnd;
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0) && !defined(GENERAL_RELATIVITY) /* GR keeps the relativistic signal-speed step above: |v|+c_s from the coordinate velocity is not a bound there */
     if(All.RegularGridDx[0] > 0.0) {
         const double inv_a = 1.0 / All.cf_atime;
         const Vec3<double> v_phys{(double)pp[p].Vel[0] * inv_a,
