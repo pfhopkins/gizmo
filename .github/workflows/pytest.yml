@@ -2,7 +2,8 @@
 # simulation for minutes to hours on many cores; the real runs happen on the clusters.
 # What a runner CAN do cheaply is prove the suite is intact: every Python file compiles,
 # every test module imports and pytest can enumerate the tests (--collect-only builds and
-# runs nothing), and the header-only C++ unit tests in test/unit compile and pass (seconds).
+# runs nothing), and the standalone C++ module tests (one compiler call each, no GIZMO
+# build, no HDF5, no data files) compile and pass (about a minute).
 # Same idea as starforge_dev's pytest.yml, for the branch that had no CI.
 
 name: pytest
@@ -40,5 +41,10 @@ jobs:
       run: python -m compileall -q test analysis initial_conditions
     - name: Collect the test suite (builds and runs nothing)
       run: pytest --collect-only -q test/
-    - name: C++ unit tests (test/unit)
-      run: pytest -q test/unit
+    - name: Install the MPI compiler wrapper (the standalone tests compile with mpicxx)
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq libopenmpi-dev openmpi-bin
+    # the module tests that need only a compiler: no GIZMO build, no HDF5, no data files
+    - name: C++ module tests
+      run: >
+        pytest -q test/unit test/kernel_unit test/jutzi_crush_unit test/cbe_frame_transform
+        test/sgchem_one_zone test/pic_mhd_unit test/grain_drag_unit
