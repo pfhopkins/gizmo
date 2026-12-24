@@ -794,8 +794,7 @@ static void rt_eval_compact_flux_register_step(struct particle_data *P_sub,
             compute_finitevol_faces(loc, C_sub[b], kern, rinv, r2, V_a, V_b,
                                     Particle_Size_a, Particle_Size_b, cnumcrit2,
                                     Face_Area_Vec, Face_Area_Norm, Va_corr, Vb_corr);
-            if(!(Face_Area_Norm > 0.0)) {continue;}
-            Face_Area_Norm = sqrt(Face_Area_Norm);
+            if(!(Face_Area_Norm > 0.0) || !std::isfinite(Face_Area_Norm)) {continue;}
 
             const Vec3<MyDouble> VelPred_b = rt_make_vec3<MyDouble>(C_sub[b].VelPred[0], C_sub[b].VelPred[1], C_sub[b].VelPred[2]);
             const Vec3<MyDouble> ParticleVel_b = rt_make_vec3<MyDouble>(P_sub[b].Vel[0], P_sub[b].Vel[1], P_sub[b].Vel[2]);
@@ -1245,12 +1244,13 @@ static void rt_precompute_csr_edge_geom(const struct particle_data *P_sub,
             const double V_j_c = (double)P_sub[j].Mass / std::max(1.0e-30, (double)C_sub[j].Density);
             Vec3<double> Face_Area_Vec = {};
             double Face_Area_Norm = 0.0, vc1 = 1.0, vc2 = 1.0;
+            const double cnumcrit2 = ((double)CONDITION_NUMBER_DANGER) * ((double)CONDITION_NUMBER_DANGER)
+                                   - (double)loc.ConditionNumber * (double)loc.ConditionNumber;
             compute_finitevol_faces(loc, C_sub[j], kern, rinv, r2, V_i_c, V_j_c,
-                                    L_i, P_sub[j].Get_Particle_Size(), 100.0,
+                                    L_i, P_sub[j].Get_Particle_Size(), cnumcrit2,
                                     Face_Area_Vec, Face_Area_Norm, vc1, vc2);
-            if(!(Face_Area_Norm > 0.0)) {continue;}
-            const double A_norm = sqrt(Face_Area_Norm);
-            eg.edge_A[(size_t)p] = A_norm;
+            if(!(Face_Area_Norm > 0.0) || !std::isfinite(Face_Area_Norm)) {continue;}
+            eg.edge_A[(size_t)p] = Face_Area_Norm;
             eg.edge_inv_r[(size_t)p] = 1.0 / (r * All.cf_atime);
             /* Unit vector pointing i -> j: (-dx, -dy, -dz) / r */
             eg.edge_nx[(size_t)p] = -dx * rinv;
@@ -2841,6 +2841,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             Ps[i].Pos[2] = 0.01 * ((double)iz + 0.05 * ((i * 13) % 5));
             Ps[i].KernelRadius = 0.025;
             Ps[i].NumNgb = 32.0;
+            Cs[i].Mass = Ps[i].Mass;
             Cs[i].Density = 100.0;
             Cs[i].InternalEnergy = 50.0;
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -2941,6 +2942,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                 Ps[i].NumNgb = 32.0;
                 Cs[i].Density = 6.25e-12;
             }
+            Cs[i].Mass = Ps[i].Mass;
             Cs[i].InternalEnergy = 50.0; Cs[i].InternalEnergyPred = 50.0; Cs[i].ConditionNumber = 1.0;
 #ifdef RT_INFRARED
             Cs[i].Radiation_Temperature = 2.73;
@@ -2950,6 +2952,10 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                 Cs[i].Rad_E_gamma[kf]      = (i < nc && (i % 4) == 0) ? (5.0 + (double)kf) : (0.2 + 0.1 * (double)kf);
                 Cs[i].Rad_E_gamma_Pred[kf] = Cs[i].Rad_E_gamma[kf];
                 Cs[i].Rad_Kappa[kf]        = 0.0; /* pure transport (zero absorption) for exact conservation test */
+#ifdef RT_EVOLVE_FLUX
+                Cs[i].Rad_Flux[kf][0]      = (MyFloat)(0.5 * C_LIGHT_CODE_REDUCED * (double)Cs[i].Rad_E_gamma[kf]);
+                Cs[i].Rad_Flux_Pred[kf][0] = Cs[i].Rad_Flux[kf][0];
+#endif
 #ifdef RT_FLUXLIMITER
                 Cs[i].Rad_Flux_Limiter[kf] = 1.0;
 #endif
