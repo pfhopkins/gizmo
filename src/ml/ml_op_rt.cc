@@ -939,9 +939,6 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
 #endif
         }
 
-        double e_pre[N_RT_FREQ_BINS];
-        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {e_pre[kf] = (double)C_sub[i].Rad_E_gamma[kf];}
-
         /* Exact native driftkick + kappa refresh (matching cooling.cc driftkick branches) */
 #if defined(RT_INFRARED)
         if(!refresh_all_kappas) {
@@ -977,7 +974,6 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
 #endif
 #endif
         }
-        (void)e_pre;
     });
     if(floor_added_band && !cell_floor.empty()) {
         for(int i = 0; i < n_core; i++) {
@@ -1043,11 +1039,22 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
     if(n_pow2 > ML_RT_MAX_SUBSTEPS) {return -1;}
     const double dt_base = dt_seg / (double)n_pow2;
 
-    /* Assign per-cell strides (power of 2 dividing n_pow2) smoothed to <= 2x across CSR neighbors */
+    /* Match native transport_level_assign (transport_subcycle.cc:1344-1356): each cell's effective
+     * transport step is min(own_dt, min_{j in N(i)} own_dt[j]) so coarse cells sharing a face with
+     * smaller neighbors respect the pair crossing CFL, followed by 2:1 smoothing across CSR edges. */
+    std::vector<double> dt_eff((size_t)n_core, dt_seg);
+    for(int i = 0; i < n_core; i++) {
+        double d_i = dt_cfl[(size_t)i];
+        for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
+            const int j = g.col_idx[(size_t)p];
+            if(j < n_core && dt_cfl[(size_t)j] < d_i) {d_i = dt_cfl[(size_t)j];}
+        }
+        dt_eff[(size_t)i] = d_i;
+    }
     std::vector<int> stride((size_t)n_core, 1);
     for(int i = 0; i < n_core; i++) {
         int s = 1;
-        while((s << 1) <= n_pow2 && (double)(s << 1) * dt_base <= dt_cfl[(size_t)i] * 1.001) {s <<= 1;}
+        while((s << 1) <= n_pow2 && (double)(s << 1) * dt_base <= dt_eff[(size_t)i]) {s <<= 1;}
         stride[(size_t)i] = s;
     }
     for(int pass = 0; pass < 4; pass++) {
@@ -1126,12 +1133,31 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
         /* Match native run.cc order: inject fresh source photons after absorption kick and before cooling */
         rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
         for(int i = 0; i < n_core; i++) {
-            if(!act[(size_t)i]) {continue;}
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+            if(act[(size_t)i]) {
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
 #ifdef RT_EVOLVE_FLUX
-                C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
+                    C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
 #endif
+                }
+            } else {
+                /* Mid-interval deferred coarse cell: update predicted state to reflect accumulated
+                 * flux-register balance E + reg_dE (leaving conserved Rad_E_gamma untouched until
+                 * flush) so fine neighbors on 2:1 stride interfaces never double-drain a coarse cell
+                 * past its true remaining energy and trigger donor clamping inside driftkick! */
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    const double e_pred = std::max((double)MIN_REAL_NUMBER,
+                        (double)C_sub[i].Rad_E_gamma[kf] + reg_dE[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf]);
+                    C_sub[i].Rad_E_gamma_Pred[kf] = (MyFloat)e_pred;
+#ifdef RT_EVOLVE_FLUX
+                    const double fmag = sqrt((double)C_sub[i].Rad_Flux_Pred[kf].norm_sq());
+                    const double fmax = C_LIGHT_CODE_REDUCED * e_pred;
+                    if(fmag > fmax && fmag > 0.0) {
+                        const double sc = fmax / fmag;
+                        for(int d = 0; d < 3; d++) {C_sub[i].Rad_Flux_Pred[kf][d] = (MyFloat)((double)C_sub[i].Rad_Flux_Pred[kf][d] * sc);}
+                    }
+#endif
+                }
             }
         }
 
@@ -2469,7 +2495,14 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             std::vector<double> seg_X_pre;
             std::vector<double> seg_u0;
             if(collect_teacher) {
-                const double dt_m_teach = dt_seg / 2.0;
+                double max_c_dt_h_t = 0.0;
+                for(int i = 0; i < n_core_glob; i++) {
+                    const double hi = std::max(1.0e-30, (double)P_sub[i].Get_Particle_Size() * All.cf_atime);
+                    const double ratio = C_LIGHT_CODE_REDUCED * dt_seg / hi;
+                    if(ratio > max_c_dt_h_t) {max_c_dt_h_t = ratio;}
+                }
+                const int K_macro_t = (max_c_dt_h_t > 40.0) ? 4 : 2;
+                const double dt_m_teach = dt_seg / (double)K_macro_t;
                 seg_X_pre.resize((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS * (size_t)ML_RT_NN_IN);
                 seg_u0.resize((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS);
                 for(int i = 0; i < n_core_glob; i++) {
@@ -2747,11 +2780,10 @@ bool ml_op_rt_apply_window_commit(const int *p_idx, int ng,
         return false;
     }
 
-    bool any_pos = false, any_neg = false;
+    bool any_pos = false;
     if(has_credit) {
         for(int b = 0; b < N_RT_FREQ_BINS; b++) {
             if(rad_e_cross_band_glob[b] > 0.0) {any_pos = true;}
-            else if(rad_e_cross_band_glob[b] < 0.0) {any_neg = true;}
         }
     }
 
@@ -2994,21 +3026,25 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         struct gas_cell_data *Cs = g_rt_ctx.C_sub;
         std::memset(Ps, 0, (size_t)ntot * sizeof(struct particle_data));
         std::memset(Cs, 0, (size_t)ntot * sizeof(struct gas_cell_data));
+        static const double x_grid[4] = {0.00, 0.01, 0.032, 0.075};
+        static const double h_grid[4] = {0.014, 0.014, 0.028, 0.056};
+        static const double r_grid[4] = {4.0e-10, 4.0e-10, 5.0e-11, 6.25e-12};
         for(int i = 0; i < ntot; i++) {
             Ps[i].Type = 0; Ps[i].ID = (MyIDType)(2000 + i); Ps[i].Mass = 1.0e-16;
             if(i < nc) {
                 const int ix = i % 4, iy = (i / 4) % 4, iz = i / 16;
-                Ps[i].Pos[0] = 0.01 * (double)ix;
+                Ps[i].Pos[0] = x_grid[ix];
                 Ps[i].Pos[1] = 0.01 * (double)iy;
                 Ps[i].Pos[2] = 0.01 * (double)iz;
-                /* 4x KernelRadius contrast across ix=1|2 induces a sharp multi-level stride interface inside rt_run_c2a_segment() */
-                Ps[i].KernelRadius = (ix < 2) ? 0.014 : 0.056;
+                /* Graded 1x -> 2x -> 4x KernelRadius induces a resolved 2:1 multi-level stride interface
+                 * under native transport_level_assign (ix=0,1,2 -> s=1; ix=3 -> s=2) inside rt_run_c2a_segment() */
+                Ps[i].KernelRadius = h_grid[ix];
                 Ps[i].NumNgb = 32.0;
                 Ps[i].DrkernNgbFactor = 1.0;
-                Cs[i].Density = (ix < 2) ? 4.0e-10 : 6.25e-12; /* optically thin -> pure-transport conservation check */
+                Cs[i].Density = r_grid[ix]; /* optically thin -> pure-transport conservation check */
             } else {
                 const int gidx = i - nc;
-                Ps[i].Pos[0] = 0.04;
+                Ps[i].Pos[0] = 0.115;
                 Ps[i].Pos[1] = 0.01 * (double)(gidx % 4);
                 Ps[i].Pos[2] = 0.01 * (double)(gidx / 4);
                 Ps[i].KernelRadius = 0.056;
@@ -3023,7 +3059,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             Cs[i].Dust_Temperature      = 2.73;
 #endif
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                Cs[i].Rad_E_gamma[kf]      = (i < nc && (i % 4) == 0) ? (5.0 + (double)kf) : (0.2 + 0.1 * (double)kf);
+                Cs[i].Rad_E_gamma[kf]      = (i < nc && (i % 4) <= 2) ? (5.0 + (double)kf) : (0.2 + 0.1 * (double)kf);
                 Cs[i].Rad_E_gamma_Pred[kf] = Cs[i].Rad_E_gamma[kf];
                 Cs[i].Rad_Kappa[kf]        = 0.0; /* pure transport (zero absorption) for exact conservation test */
 #ifdef RT_EVOLVE_FLUX
