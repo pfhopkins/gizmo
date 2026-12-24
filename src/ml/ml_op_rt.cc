@@ -2320,14 +2320,19 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 #endif
 
             for(int km = 0; km < K_macro && all_bands_ok; km++) {
-                rt_refresh_compact_gradients(P_sub, C_sub, graph);
-#ifdef RT_INJECT_PHOTONS_DISCRETELY
-                /* Strang-split discrete photon injection: 0.5*dt_m pre-transport + 0.5*dt_m post-kick before cooling */
-                rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, 0.5 * dt_m);
-#else
-                /* Continuous Rad_Je injection rate (consumed during transport & kick; no post-kick duplicate) */
+                /* Match native run.cc order (rt_source_injection -> gradients -> transport -> driftkick -> cooling):
+                 * deposit full dt_m source photons BEFORE transport and absorption kick so cooling never sees
+                 * an un-absorbed post-kick photon spike in optically thick shielded cores! */
                 rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, dt_m);
+                for(int i = 0; i < n_core_glob; i++) {
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+#ifdef RT_EVOLVE_FLUX
+                        C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
 #endif
+                    }
+                }
+                rt_refresh_compact_gradients(P_sub, C_sub, graph);
 
                 /* Solve non-IR bands first, IR band last (native band ordering) */
                 std::vector<int> band_order;
@@ -2451,18 +2456,6 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                     /* Native single-owner absorption, IR re-emission, flux damping & Eddington update */
                     rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core_glob, all_act, all_dt,
                                                       /*refresh_all_kappas=*/true, dv_rad.data(), floor_added);
-#ifdef RT_INJECT_PHOTONS_DISCRETELY
-                    /* Second half of Strang-split discrete source injection before photoionization/cooling */
-                    rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, 0.5 * dt_m);
-                    for(int i = 0; i < n_core_glob; i++) {
-                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                            C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
-#ifdef RT_EVOLVE_FLUX
-                            C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
-#endif
-                        }
-                    }
-#endif
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
                     if(!ml_rt_chem_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data())) {
                         all_bands_ok = false; break;
@@ -3137,7 +3130,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             if(dti < dt_min_fine)   {dt_min_fine = dti;}
             if(dti > dt_max_coarse) {dt_max_coarse = dti;}
         }
-        const double dt_seg_test = 6.0 * dt_min_fine; /* guarantees n_pow2=8 and multi-level strides 1/2/4! */
+        const double dt_seg_test = 64.0 * dt_min_fine; /* guarantees n_pow2=64 and clear multi-level 2:1 flux */
 
         std::vector<MlRtSrcWire> no_srcs;
         std::vector<double> zero_du((size_t)nc, 0.0), ghost_dE, dv_r((size_t)nc * 3u, 0.0);
