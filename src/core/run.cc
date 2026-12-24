@@ -32,6 +32,7 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
 #include "../ml/ml_deploy_engine.h"
+#include "../ml/ml_op_cooling.h"
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
@@ -152,6 +153,7 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 #ifdef ML_SUPERSTEP
     ml_superstep_finalize();
 #endif
+    ml_op_cooling_finalize();
     ml_engine_release_device_pools();
 #endif
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */

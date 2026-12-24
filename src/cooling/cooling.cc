@@ -17,6 +17,7 @@
 #include "../declarations/multifluid_helpers.h"
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
+#include "../ml/ml_op_cooling.h"
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
@@ -1231,6 +1232,27 @@ void cooling_parent_routine(void)
     }
     N_active = (int) cool_indices.size();
     } /* end !cool_map_on_device */
+#ifdef ML_NEURAL_POTENTIAL
+    if(ml_op_cooling_standalone_enabled()) {
+        ml_op_cooling_prepare_standalone_step(
+            cool_map_on_device ? g_cool_map_buf : nullptr,
+            cool_map_on_device ? nullptr : (cool_indices.empty() ? nullptr : cool_indices.data()),
+            N_active);
+        if(N_active > 0) {
+            int n_ood = N_active;
+            if(cool_map_on_device) {
+                if(ml_op_cooling_apply_standalone_device(g_cool_map_buf, N_active, &n_ood)) {
+                    N_active = n_ood;
+                }
+            } else if(!cool_indices.empty()) {
+                if(ml_op_cooling_apply_standalone_host(cool_indices.data(), N_active, &n_ood)) {
+                    cool_indices.resize((size_t)n_ood);
+                    N_active = n_ood;
+                }
+            }
+        }
+    }
+#endif
     if(N_active == 0) {
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
         cooling_trim_oversized_idx_buffers();
@@ -2613,7 +2635,7 @@ static COOLING_NOINLINE_FUNCTION double CoolingRate_cached(double logT, double r
 static COOLING_NOINLINE_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
 #endif
 
-#ifdef ML_SUPERSTEP
+#ifdef ML_NEURAL_POTENTIAL
 static int g_ml_cooling_nonfatal_probe = 0;
 #endif
 
@@ -2955,8 +2977,8 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     else {
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
             if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
-#ifdef ML_SUPERSTEP
-                KOKKOS_IF_ON_HOST((if(g_ml_cooling_nonfatal_probe) {return -1.0;}))
+#ifdef ML_NEURAL_POTENTIAL
+                KOKKOS_IF_ON_HOST((if(g_ml_cooling_nonfatal_probe && !gizmo_gpu_device_has_error()) {return -1.0;}))
 #endif
                 PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
                 endrun(10);
@@ -2982,7 +3004,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 
             /* crash condition */
             if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
-#ifdef ML_SUPERSTEP
+#ifdef ML_NEURAL_POTENTIAL
                 KOKKOS_IF_ON_HOST((if(g_ml_cooling_nonfatal_probe && !gizmo_gpu_device_has_error()) {return -1.0;}))
 #endif
                 if(!gizmo_gpu_device_has_error()) {
@@ -8798,16 +8820,17 @@ int transport_substep_kick_prepare_round(int, int, int, const struct transport_s
 extern "C" int transport_substep_kick_pool_trim_if_idle(void) {return 0;}
 #endif /* TRANSPORT_SUBCYCLE */
 
-#if defined(ML_SUPERSTEP) && defined(COOLING)
+#if defined(ML_NEURAL_POTENTIAL) && defined(COOLING)
 bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
                                  const double *u_in, const double *rho_in,
                                  const double *dt_in, const double *ne_in,
                                  double *u_out, double *ne_out,
-                                 double *net_cool_rate_out, double *dlnL_dlnT_out)
+                                 double *net_cool_rate_out, double *dlnL_dlnT_out,
+                                 const double *du_hydro_in)
 {
 #if defined(CHIMES) || defined(COOL_GRACKLE)
     (void)n_cells; (void)p_idx; (void)u_in; (void)rho_in; (void)dt_in; (void)ne_in;
-    (void)u_out; (void)ne_out; (void)net_cool_rate_out; (void)dlnL_dlnT_out;
+    (void)u_out; (void)ne_out; (void)net_cool_rate_out; (void)dlnL_dlnT_out; (void)du_hydro_in;
     return false;
 #else
     if(n_cells <= 0) {return true;}
@@ -8840,7 +8863,15 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
         c_tmp.DtInternalEnergy = 0.0;
         c_tmp.Ne = ne_g;
 #ifndef COOLING_OPERATOR_SPLIT
-        c_tmp.CoolingIsOperatorSplitThisTimestep = 1;
+        if(du_hydro_in && dt_k > 0.0) {
+            const double heating_rate_conversion = (UNIT_SPECEGY_IN_CGS / UNIT_TIME_IN_CGS) * (PROTONMASS_CGS / HYDROGEN_MASSFRAC);
+            c_tmp.CoolingIsOperatorSplitThisTimestep = 0;
+            c_tmp.DtInternalEnergy = (du_hydro_in[k] / dt_k) * heating_rate_conversion;
+        } else {
+            c_tmp.CoolingIsOperatorSplitThisTimestep = 1;
+        }
+#else
+        (void)du_hydro_in;
 #endif
         double ne_eval = ne_g;
         if(u_out) {
