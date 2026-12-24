@@ -9939,25 +9939,22 @@ static void ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_
         c->cc_keys_cnt = 0;
     }
 
-    c->mp_pe_win.region_id      = rid;
-    c->mp_pe_win.txn_id         = txn_id;
-    c->mp_pe_win.topology_epoch = topo_epoch;
-    c->mp_pe_win.ticks.begin    = (ml_boundary::Tick)std::max<int64_t>(0, ti_beg);
-    c->mp_pe_win.ticks.end      = (ml_boundary::Tick)std::max<int64_t>(ti_beg + 1, ti_end);
     constexpr size_t width = 4u; /* dp_x, dp_y, dp_z, dE */
     c->mp_pe_channels.resize(width);
-    static const char *kPeNames[4] = {"dp_x", "dp_y", "dp_z", "dE"};
     for(size_t s = 0; s < width; s++) {
-        c->mp_pe_channels[s].id = (uint16_t)s;
-        c->mp_pe_channels[s].name = kPeNames[s];
-        c->mp_pe_channels[s].extensive = true;
-        c->mp_pe_channels[s].include_in_energy = (s == 3u);
-        c->mp_pe_channels[s].radiation = false;
+        c->mp_pe_channels[s].id = (uint64_t)(s + 1u);
+        c->mp_pe_channels[s].energy_weight = (s == 3u) ? 1.0 : 0.0;
     }
     const size_t cap = 4096u;
     c->mp_pe_entries.resize(cap);
     c->mp_pe_values.resize(cap * width);
     c->mp_pe_order.resize(cap);
+    c->mp_pe_win.region      = rid;
+    c->mp_pe_win.transaction = txn_id;
+    c->mp_pe_win.topology    = topo_epoch;
+    c->mp_pe_win.schema      = 0x485944524F504504ULL;
+    c->mp_pe_win.ticks       = {(ml_boundary::Tick)std::max<int64_t>(0, ti_beg),
+                                (ml_boundary::Tick)std::max<int64_t>(ti_beg + 1, ti_end)};
     ml_boundary::Storage st{};
     st.records         = c->mp_pe_entries.data();
     st.record_capacity = cap;
@@ -11619,10 +11616,8 @@ void ml_superstep_harvest_crosscut_hydro_flux(void)
     if(!any_nz) {return;}
 
     ml_boundary::Entry e{};
-    e.producer.id       = (uint64_t)(ThisTask + 1);
-    e.producer.id_child = 2ULL;
-    e.producer.id_gen   = 0ULL;
-    e.sequence          = ++g_ss_ctx.mp_pe_seq;
+    e.id.producer = MlParticleKey{(uint64_t)(ThisTask + 1), 2ULL, 0ULL};
+    e.id.sequence = ++g_ss_ctx.mp_pe_seq;
     ml_boundary::Tick ti_now = (ml_boundary::Tick)std::max<int64_t>(0, (int64_t)All.Ti_Current);
     if(ti_now < g_ss_ctx.mp_pe_win.ticks.begin) {ti_now = g_ss_ctx.mp_pe_win.ticks.begin;}
     if(ti_now >= g_ss_ctx.mp_pe_win.ticks.end)  {ti_now = g_ss_ctx.mp_pe_win.ticks.end - 1ULL;}
@@ -11663,13 +11658,16 @@ void ml_superstep_intercept_core_wakeups(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(!g_ss_ctx.window_open) {return;}
-    struct WokenMember { MlParticleKey key; short flag; };
+    struct WokenMember { MlParticleKey key; int flag; };
     std::vector<WokenMember> woken_local;
     int loc_core_wk = 0;
     for(int i : g_ss_ctx.member_indices) {
         if(i >= 0 && i < NumPart && P[i].wakeup != 0) {
             loc_core_wk = 1;
-            woken_local.push_back({make_particle_key(i), P[i].wakeup});
+            WokenMember wm{};
+            wm.key  = make_particle_key(i);
+            wm.flag = (int)P[i].wakeup;
+            woken_local.push_back(wm);
             P[i].wakeup = 0;
             if(WakeupDirty) {WakeupDirty[i] = 0;}
         }
@@ -11725,7 +11723,7 @@ void ml_superstep_intercept_core_wakeups(void)
     /* Restore native wakeup flags on the now-native recovered members so process_wake_ups()
      * shortens their bins natively according to the waking neighbor's exact bin! */
     if(!woken_local.empty()) {
-        std::unordered_map<MlParticleKey, short, MlParticleKeyHash> wmap;
+        std::unordered_map<MlParticleKey, int, MlParticleKeyHash> wmap;
         wmap.reserve(woken_local.size() * 2u + 8u);
         for(const WokenMember &wm : woken_local) {
             auto it = wmap.find(wm.key);
@@ -11734,7 +11732,7 @@ void ml_superstep_intercept_core_wakeups(void)
         for(int i = 0; i < NumPart; i++) {
             auto it = wmap.find(make_particle_key(i));
             if(it != wmap.end()) {
-                if(it->second > P[i].wakeup) {P[i].wakeup = it->second;}
+                if(it->second > (int)P[i].wakeup) {P[i].wakeup = it->second;}
                 if(WakeupDirty) {WakeupDirty[i] = 1;}
                 NeedToWakeupParticles_local = 1;
                 NeedToWakeupParticles = 1;
