@@ -41,11 +41,11 @@ struct Stage41ConfigFlags
 {
     bool mfv_or_sph             = false;
     bool eos_general            = false;
-    bool unowned_thermal        = false; /* DM_HEATING, COOLING, COOL_PLANET_HEATING, NUCLEAR_NETWORK, CBE_INTEGRATOR_COLLISIONS */
-    bool unowned_mhd_rt_fb      = false; /* MAGNETIC, RADTRANSFER, GALSF, SINK_PARTICLES, TURB_DRIVING, COSMIC_RAY_FLUID */
-    bool unowned_diff_metals    = false; /* METALS, TURB_DIFF_METALS, TURB_DIFF_ENERGY/VELOCITY/MASS, TURB_DIFFUSION, TURB_DIFF_DYNAMIC, CONDUCTION, VISCOSITY */
+    bool unowned_thermal        = false; /* DM_HEATING, COOL_PLANET_HEATING, NUCLEAR_NETWORK, CHIMES, COOL_GRACKLE, COOL_MOLECFRAC_NONEQM */
+    bool unowned_mhd_rt_fb      = false; /* MAGNETIC, non-explicit/unsupported RADTRANSFER, TURB_DRIVING, COSMIC_RAY_FLUID, unfenced FIRE-RT/sink feedback */
+    bool unowned_diff_metals    = false; /* TURB_DIFF_ENERGY/VELOCITY/MASS, CONDUCTION, VISCOSITY, METALS_NON_LOCAL_EXCHANGE */
     bool unowned_ags_solid_sub  = false; /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE, EOS_TYPES_DEFAULTGAS_AND_SOLIDS, BOX_SHEARING, TRANSPORT_SUBCYCLE */
-    bool unowned_grav_domain    = false; /* PMGRID, PERIODIC, FREEZE_HYDRO, GRAVITY_ANALYTIC, SINGLE_STAR_TIMESTEPPING, GENERAL_RELATIVITY, SPECIAL_BOUNDARY_CONDITIONS, HERMITE, FEWBODY */
+    bool unowned_grav_domain    = false; /* FREEZE_HYDRO, GRAVITY_ANALYTIC, SINGLE_STAR_TIMESTEPPING, GENERAL_RELATIVITY, SPECIAL_BOUNDARY_CONDITIONS, HERMITE, FEWBODY */
     bool cool_disk_beta         = false;
     bool cool_tabulated         = false; /* COOLING + COOL_METAL_LINES_BY_SPECIES (owned in Stage 4.2B) */
     bool metals_turb_diff       = false; /* METALS + TURB_DIFF_METALS + METALS_EXACT_PAIRWISE_EXCHANGE (owned in Stage 4.2B) */
@@ -78,8 +78,11 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     defined(CHIMES) || defined(COOL_GRACKLE) || defined(COOL_MOLECFRAC_NONEQM)
     f.unowned_thermal = true;
 #endif
-#if defined(MAGNETIC) || defined(RADTRANSFER) || defined(TURB_DRIVING) || \
+#if defined(MAGNETIC) || defined(TURB_DRIVING) || \
     defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAYS) || \
+    (defined(RADTRANSFER) && (!defined(RT_SOLVER_EXPLICIT) || !defined(RT_EVOLVE_ENERGY) || \
+     defined(RT_EVOLVE_INTENSITIES) || defined(RT_OTVET) || defined(CBE_INTEGRATOR_RADIATION) || \
+     defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL))) || \
     defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || \
     defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) || \
     defined(SINK_WIND_KICK) || defined(SINK_THERMALFEEDBACK) || \

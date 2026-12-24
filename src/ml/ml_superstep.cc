@@ -265,9 +265,13 @@ struct MlSsLiveCtx
     double                  *cc_pe_uvm   = nullptr;
     double                  *cc_rad_uvm  = nullptr;
     int                      cc_rad_bins = 0;
-    double                   cc_rad_accum_tot[16] = {0.0};
-    double                   cc_rad_glob[16]      = {0.0};
-    double                   open_erad_committed[16] = {0.0};
+    int                      cc_rad_prepared = 0;
+    std::vector<double>      cc_rad_accum_tot;
+    std::vector<double>      cc_rad_glob;
+    std::vector<double>      open_erad_committed;
+#if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+    MlRtWindowResult         open_rt_res{};
+#endif
     uint64_t                 stat_pe_harvested = 0ULL;
     uint64_t                 stat_rad_harvested = 0ULL;
     uint64_t                 stat_events_bypassed = 0ULL;
@@ -1171,46 +1175,49 @@ static inline void ss_wrap_pos_into_box(double pos[3])
 static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
 {
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
-    double loc_buf[33] = {0.0};
-    double glob_buf[33] = {0.0};
 #if defined(RT_EVOLVE_ENERGY)
-    const int nb = (N_RT_FREQ_BINS <= 16) ? N_RT_FREQ_BINS : 16;
-    for(int b = 0; b < nb; b++) {
-        loc_buf[b] = c->cc_rad_accum_tot[b];
-        c->cc_rad_accum_tot[b] = 0.0;
-    }
+    const int nb = (N_RT_FREQ_BINS > 0) ? N_RT_FREQ_BINS : 0;
+#else
+    const int nb = 0;
 #endif
+    if(nb <= 0) {c->cc_rad_prepared = 1; return true;}
+    std::vector<double> loc_buf((size_t)(2 * nb + 1), 0.0);
+    std::vector<double> glob_buf((size_t)(2 * nb + 1), 0.0);
+    if((int)c->cc_rad_accum_tot.size() < nb) {c->cc_rad_accum_tot.assign((size_t)nb, 0.0);}
+    if((int)c->cc_rad_glob.size() < nb)      {c->cc_rad_glob.assign((size_t)nb, 0.0);}
+    if((int)c->open_erad_committed.size() < nb) {c->open_erad_committed.assign((size_t)nb, 0.0);}
+    for(int b = 0; b < nb; b++) {
+        loc_buf[(size_t)b] = c->cc_rad_accum_tot[(size_t)b];
+        c->cc_rad_accum_tot[(size_t)b] = 0.0;
+    }
     double m_gas_loc = 0.0;
+    const bool has_rt_res = (c->open_rt_res.valid && c->open_rt_res.n_bands == nb);
+    int g_slot = 0;
     for(int i : c->member_indices) {
         if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0) {
             m_gas_loc += (double)P[i].Mass;
 #if defined(RT_EVOLVE_ENERGY)
             for(int b = 0; b < nb; b++) {
-                loc_buf[17 + b] += std::max(0.0, (double)CellP[i].Rad_E_gamma[b]);
+                const double e_b = (has_rt_res && g_slot < c->open_rt_res.n_local_gas)
+                                 ? c->open_rt_res.rad_e[(size_t)g_slot * (size_t)nb + (size_t)b]
+                                 : (double)CellP[i].Rad_E_gamma[b];
+                loc_buf[(size_t)(nb + 1 + b)] += std::max(0.0, e_b);
             }
 #endif
+            g_slot++;
         }
     }
-    loc_buf[16] = m_gas_loc;
-    MPI_Allreduce(loc_buf, glob_buf, 33, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    bool feasible = true;
-    for(int b = 0; b < 16; b++) {
-        c->cc_rad_glob[b]         = glob_buf[b];
-        c->open_erad_committed[b] = glob_buf[17 + b];
-#if defined(RT_EVOLVE_ENERGY)
-        if(b < nb) {
-            if(!std::isfinite(c->cc_rad_glob[b]) || !std::isfinite(c->open_erad_committed[b])) {
-                feasible = false;
-            } else if(c->cc_rad_glob[b] < 0.0 &&
-                      (!(c->open_erad_committed[b] > 1.0e-30) ||
-                       (c->open_erad_committed[b] + c->cc_rad_glob[b] < 0.0))) {
-                feasible = false;
-            }
-        }
-#endif
+    loc_buf[(size_t)nb] = m_gas_loc;
+    MPI_Allreduce(loc_buf.data(), glob_buf.data(), 2 * nb + 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    for(int b = 0; b < nb; b++) {
+        c->cc_rad_glob[(size_t)b]         = glob_buf[(size_t)b];
+        c->open_erad_committed[(size_t)b] = glob_buf[(size_t)(nb + 1 + b)];
     }
-    c->open_m_gas_committed = glob_buf[16];
-    return feasible;
+    c->open_m_gas_committed = glob_buf[(size_t)nb];
+    c->cc_rad_prepared = 1;
+    return ml_op_rt_check_crosscut_feasible(nb, c->cc_rad_glob.data(),
+                                            c->open_m_gas_committed,
+                                            c->open_erad_committed.data());
 #else
     (void)c;
     return true;
@@ -1720,7 +1727,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
     sh_cls.nn_nonzero  = 0;
     sh_cls.any_nonzero = sh_cls.mp_has_quad;
     const double kdk_fac = sqrt(2.0 * c->eta_acc * c->eps_soft_kdk);
-    ml_ss_launch_propose_kernel(exec, d_in, d_out, d_ok, n_local, c->mode, c->pot_kind, window_dt, kdk_fac, sp, sh_cls, c->open_anc_traj);
+    ml_ss_launch_propose_kernel(exec, d_in, d_out, d_ok, n_local, (c->mode == 3) ? 2 : c->mode, c->pot_kind, window_dt, kdk_fac, sp, sh_cls, c->open_anc_traj);
 
     Kokkos::deep_copy(exec, h_out, d_out);
     Kokkos::deep_copy(exec, h_ok, d_ok);
@@ -1791,7 +1798,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             const double beta_v = 0.0;
             const double u_irr  = 0.0;
 #endif
-            if(c->mode == 2) {
+            if(c->mode == 2 || c->mode == 3) {
                 /* Classical KDK integrates its own vertical slab directly from the opening shell fit
                  * and validates finiteness/conservation via d_ok and collective projection. Validate
                  * opening shell parameters here without calling the unused host affine fast-map. */
@@ -2188,15 +2195,16 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     if(c->window_has_gas) {
 #ifdef RADTRANSFER
         if(!committed_gas_idx.empty()) {
-            double rad_glob[16] = {0.0};
-#if defined(RT_EVOLVE_ENERGY)
-            const int nb = (N_RT_FREQ_BINS <= 16) ? N_RT_FREQ_BINS : 16;
-            for(int b = 0; b < nb; b++) {rad_glob[b] = c->cc_rad_glob[b]; c->cc_rad_glob[b] = 0.0;}
-#endif
-            if(!ml_op_rt_eval_superstep_batch(committed_gas_idx.data(), (int)committed_gas_idx.size(),
-                                              rad_glob, c->open_m_gas_committed, c->open_erad_committed)) {
+            const double *rad_g = c->cc_rad_glob.empty() ? nullptr : c->cc_rad_glob.data();
+            const double *er_c  = c->open_erad_committed.empty() ? nullptr : c->open_erad_committed.data();
+            if(!ml_op_rt_apply_window_commit(committed_gas_idx.data(), (int)committed_gas_idx.size(),
+                                             c->open_rt_res.valid ? &c->open_rt_res : nullptr,
+                                             rad_g, c->open_m_gas_committed, er_c)) {
                 return false;
             }
+            std::fill(c->cc_rad_glob.begin(), c->cc_rad_glob.end(), 0.0);
+            c->cc_rad_prepared = 0;
+            c->open_rt_res = MlRtWindowResult{};
         }
 #endif
 #ifdef COOLING
@@ -3907,7 +3915,10 @@ static void ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_
             if(c->cc_rad_uvm) {c->cc_rad_bins = N_RT_FREQ_BINS;}
         }
         if(c->cc_rad_uvm) {for(int b = 0; b < c->cc_rad_bins; b++) {c->cc_rad_uvm[b] = 0.0;}}
-        for(int b = 0; b < 16; b++) {c->cc_rad_accum_tot[b] = 0.0;}
+        c->cc_rad_accum_tot.assign((size_t)std::max(0, N_RT_FREQ_BINS), 0.0);
+        c->cc_rad_glob.assign((size_t)std::max(0, N_RT_FREQ_BINS), 0.0);
+        c->open_erad_committed.assign((size_t)std::max(0, N_RT_FREQ_BINS), 0.0);
+        c->cc_rad_prepared = 0;
 #endif
         if(c->cc_keys_uvm && c->cc_pe_uvm) {
             MPI_Allgatherv(loc_k.empty() ? nullptr : loc_k.data(), b_loc, MPI_BYTE,
@@ -4995,6 +5006,9 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     g_ss_op_secular   = ml_engine_register_operator(op_sec, false);
     g_ss_op_classical = ml_engine_register_operator(op_cls, false);
     g_ss_op_thermo    = ml_engine_register_operator(op_th, false);
+#if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(!ml_op_rt_init()) {return false;}
+#endif
     return (g_ss_op_pot3d >= 0 && g_ss_op_torus >= 0 &&
             g_ss_op_secular >= 0 && g_ss_op_classical >= 0 &&
             g_ss_op_thermo >= 0);
@@ -5263,13 +5277,14 @@ void ml_superstep_harvest_crosscut_hydro_flux(void)
     bool any_nz = false;
     for(int q = 0; q < 4; q++) {if(pe[q] != 0.0 && std::isfinite(pe[q])) {any_nz = true;}}
     if(g_ss_ctx.cc_rad_uvm && g_ss_ctx.cc_rad_bins > 0) {
-        const int nb = (g_ss_ctx.cc_rad_bins <= 16) ? g_ss_ctx.cc_rad_bins : 16;
+        const int nb = g_ss_ctx.cc_rad_bins;
+        if((int)g_ss_ctx.cc_rad_accum_tot.size() < nb) {g_ss_ctx.cc_rad_accum_tot.assign((size_t)nb, 0.0);}
         bool any_rad = false;
         for(int b = 0; b < nb; b++) {
             const double val = g_ss_ctx.cc_rad_uvm[b];
             g_ss_ctx.cc_rad_uvm[b] = 0.0;
             if(val != 0.0 && std::isfinite(val)) {
-                g_ss_ctx.cc_rad_accum_tot[b] += val;
+                g_ss_ctx.cc_rad_accum_tot[(size_t)b] += val;
                 any_rad = true;
             }
         }
@@ -6216,7 +6231,7 @@ void ml_superstep_clear_closing_suppression(void)
          * so this interval is strictly non-rollbackable: ANY failure or unexpected late interrupt aborts
          * fatally via endrun(7896) BEFORE deferred writes or further consumers can run! */
         g_ss_ctx.pending_modeb_e2_close = 0;
-        if(!ss_prepare_crosscut_rad_commit_collective(&g_ss_ctx)) {
+        if(!g_ss_ctx.cc_rad_prepared && !ss_prepare_crosscut_rad_commit_collective(&g_ss_ctx)) {
             /* Infeasible negative cross-cut radiation credit: already past pre-kick point of no return. */
             gizmo_request_controlled_stop(7896, "ml_superstep: infeasible cross-cut radiation credit at Mode B E2 close",
                                           __FILE__, __LINE__, __FUNCTION__);
@@ -7633,6 +7648,79 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
 
     if(g_ss_ctx.window_has_gas) {
+#if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+        /* Stage 4.3: Pre-projection collective multi-group M1 RT + coupled thermochemistry solve!
+         * Runs BEFORE Engine 2 energy/momentum projection so coupled RT heating/cooling and RP
+         * momentum enter the conservation projection cleanly, and any fail-closed cap/source/cut
+         * veto cleanly rolls back at t_0 (dt_el == 0 -> bitwise restore). */
+        {
+            g_ss_ctx.open_rt_res = MlRtWindowResult{};
+            std::vector<int> core_gas_idx, core_src_idx, core_gas_prop_k;
+            std::vector<double> core_pos_end, core_vel_end, core_u_end;
+            const size_t n_mem = g_ss_ctx.member_indices.size();
+            for(size_t k = 0; k < n_mem; k++) {
+                const int i = g_ss_ctx.member_indices[k];
+                if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+                if(P[i].Type == 0) {
+                    core_gas_idx.push_back(i);
+                    core_gas_prop_k.push_back((int)k);
+                    for(int d = 0; d < 3; d++) {
+                        core_pos_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].x1[d] : (double)P[i].Pos[d]);
+                        core_vel_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].v1[d] : (double)P[i].Vel[d]);
+                    }
+                    core_u_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].u1 : (double)CellP[i].InternalEnergy);
+                } else {
+                    core_src_idx.push_back(i);
+                }
+            }
+            const bool rt_ok = ml_op_rt_solve_window_collective(
+                MPI_COMM_WORLD, topo_ep, g_ss_ctx.mode, want_modeb, dt_phys,
+                x_com, R_CUT,
+                core_gas_idx.empty() ? nullptr : core_gas_idx.data(), (int)core_gas_idx.size(),
+                core_pos_end.empty() ? nullptr : core_pos_end.data(),
+                core_vel_end.empty() ? nullptr : core_vel_end.data(),
+                core_u_end.empty()   ? nullptr : core_u_end.data(),
+                core_src_idx.empty() ? nullptr : core_src_idx.data(), (int)core_src_idx.size(),
+                g_ss_ctx.open_rt_res);
+            if(!rt_ok) {
+                g_ss_ctx.open_rt_res = MlRtWindowResult{};
+                g_ss_ctx.open_ti_beg = (int64_t)All.Ti_Current;
+                g_ss_ctx.e2_commit_point_of_no_return = 0;
+                ml_deploy_signal_interrupt(rid, ML_DEPLOY_INT_USER);
+                uint64_t gint_rt = 0ULL;
+                const MlDeployPollOutcome po_rt = ml_deploy_poll_interrupt_or_commit(
+                    MPI_COMM_WORLD, rid, txn_id, 0ULL, /*finish_window=*/false, &gint_rt);
+                abort_open_cleanup();
+                if(po_rt == ML_DEPLOY_POLL_FATAL_RECOVERY || po_rt == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+                    gizmo_request_controlled_stop(7891, "ml_superstep: fatal recovery in t0 pre-open RT veto",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    gizmo_exit_bad_stop_if_requested("ml_superstep:pre_open_rt");
+                    return;
+                }
+                g_ss_ctx.stat_ood_vetoes++;
+                return;
+            }
+            /* Fold coupled RT+cooling thermal state & RP velocity increment into open_props_local BEFORE projection! */
+            for(size_t g = 0; g < core_gas_prop_k.size(); g++) {
+                const size_t k = (size_t)core_gas_prop_k[g];
+                if(k >= g_ss_ctx.open_props_local.size()) {continue;}
+                MlSsMemberProp &pr = g_ss_ctx.open_props_local[k];
+                const double u_rt = g_ss_ctx.open_rt_res.u_new[g];
+                if(std::isfinite(u_rt) && u_rt > 0.0) {
+                    const double u_open_i = std::max((double)All.MinEgySpec, (double)CellP[core_gas_idx[g]].InternalEnergy);
+                    pr.u1 = std::max((double)All.MinEgySpec, u_rt);
+                    pr.du_cool_signed = pr.u1 - u_open_i;
+                }
+                if(k < g_ss_ctx.open_props_ne1.size()) {
+                    g_ss_ctx.open_props_ne1[k] = g_ss_ctx.open_rt_res.ne_new[g];
+                }
+                for(int d = 0; d < 3; d++) {
+                    const double dv_r = g_ss_ctx.open_rt_res.dv_rad[g * 3u + (size_t)d];
+                    if(std::isfinite(dv_r)) {pr.v1[d] += dv_r;}
+                }
+            }
+        }
+#endif
         /* Pre-open collective conservation feasibility gate at t_0 (BEFORE activating Mode B or
          * suppressing the core!): verifies on a scratch copy of open_props_local that the proposed
          * gas candidate satisfies the 2% energy and above-floor slack contracts. If infeasible (e.g.,
@@ -9281,6 +9369,13 @@ void ml_superstep_before_closing_kick(void)
                 glob_inc_ok = 0;
             }
         }
+        /* Stage 4.2 P2-1: check cross-cut radiation credit feasibility BEFORE entering point of no return
+         * so an infeasible negative credit cleanly rolls back instead of aborting fatally post-kick! */
+        if(glob_inc_ok && g_ss_ctx.window_has_gas) {
+            if(!ss_prepare_crosscut_rad_commit_collective(&g_ss_ctx)) {
+                glob_inc_ok = 0;
+            }
+        }
 
         if(!glob_inc_ok) {
             if(g_ss_ctx.window_has_gas) {
@@ -9589,7 +9684,17 @@ void ml_superstep_before_discrete_event(int event_kind)
             bool is_src = false;
             if(event_kind == ML_SS_EVENT_MECH_FB)          {is_src = (P[i].Type == 4);}
             else if(event_kind == ML_SS_EVENT_SINK_SWALLOW) {is_src = (P[i].Type == 5);}
-            else if(event_kind == ML_SS_EVENT_RT_INJECT)    {is_src = (P[i].Type == 4 || P[i].Type == 5);}
+            else if(event_kind == ML_SS_EVENT_RT_INJECT)    {
+#ifdef RT_SOURCES
+                is_src = (P[i].Type != 0) && (((1 << P[i].Type) & (RT_SOURCES)) != 0);
+#else
+                is_src = (P[i].Type == 4 || P[i].Type == 5);
+#endif
+                /* Interior sources are owned by ml_op_rt across the window; only exterior sources overlap! */
+                if(is_src && (size_t)i < g_ss_ctx.is_inflight.size() && g_ss_ctx.is_inflight[(size_t)i]) {
+                    continue;
+                }
+            }
             else                                            {is_src = true;}
             if(!is_src) {continue;}
             if((size_t)i < g_ss_ctx.is_inflight.size() && g_ss_ctx.is_inflight[(size_t)i]) {
@@ -10364,6 +10469,9 @@ void ml_superstep_finalize(void)
     if(g_ss_ctx.cc_keys_uvm) {gizmo_gpu_free_shared(g_ss_ctx.cc_keys_uvm); g_ss_ctx.cc_keys_uvm = nullptr; g_ss_ctx.cc_keys_cap = 0; g_ss_ctx.cc_keys_cnt = 0;}
     if(g_ss_ctx.cc_pe_uvm)   {gizmo_gpu_free_shared(g_ss_ctx.cc_pe_uvm);   g_ss_ctx.cc_pe_uvm   = nullptr;}
     if(g_ss_ctx.cc_rad_uvm)  {gizmo_gpu_free_shared(g_ss_ctx.cc_rad_uvm);  g_ss_ctx.cc_rad_uvm  = nullptr; g_ss_ctx.cc_rad_bins = 0;}
+#if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+    ml_op_rt_finalize();
+#endif
     g_ss_ctx.d_source_mask_ptr.reset();
     g_ss_ctx.fg_exec_ptr.reset();
 #endif
@@ -12901,6 +13009,9 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
      * kick-centered work + gas-slack projection, common-center + 128 KB-streaming 3D pair check,
      * refinement split/merge tracker, and exclusive Branch R priority)! */
     if(!ml_ss_mp::self_test_all(comm)) {ok = 0;}
+#if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(!ml_op_rt_self_test_all(comm)) {ok = 0;}
+#endif
 
     int all_ok = 0;
     MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
