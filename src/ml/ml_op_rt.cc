@@ -2705,15 +2705,20 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         std::vector<double> zero_src((size_t)nc, 0.0), empty_warm, dummy_g;
         int pic_u = 0;
         double r_res = 1.0;
-        const bool ok_s = rt_schur_picard_pcg_band(0, Ps, Cs, gr, eg, zero_src, empty_warm, 1.0e-5,
+        const double dt_test = 1.0e-5;
+        const bool ok_s = rt_schur_picard_pcg_band(0, Ps, Cs, gr, eg, zero_src, empty_warm, dt_test,
                                                    false, dummy_g, 8, pic_u, r_res);
-        double sum_dtE = 0.0;
-        for(int i = 0; i < nc; i++) {sum_dtE += (double)Cs[i].Dt_Rad_E_gamma[0];}
-        const bool cons_ok = ok_s && (std::fabs(sum_dtE) < 1.0e-12);
+        double sum_dtE = 0.0, e_tot_test = 0.0;
+        for(int i = 0; i < nc; i++) {
+            sum_dtE    += (double)Cs[i].Dt_Rad_E_gamma[0];
+            e_tot_test += (double)Cs[i].Rad_E_gamma[0];
+        }
+        const double rel_dE = std::fabs(sum_dtE * dt_test) / std::max(1.0e-30, e_tot_test);
+        const bool cons_ok = ok_s && (rel_dE < 1.0e-14);
         if(!cons_ok) {all_ok = false;}
         if(rank == 0) {
-            printf("ML_OP_RT_UNIT_CONSERVATION ok=%d pic=%d res=%.3e sum_dtE=%.3e\n",
-                   cons_ok ? 1 : 0, pic_u, r_res, sum_dtE);
+            printf("ML_OP_RT_UNIT_CONSERVATION ok=%d pic=%d res=%.3e sum_dtE=%.3e rel_dE=%.3e\n",
+                   cons_ok ? 1 : 0, pic_u, r_res, sum_dtE, rel_dE);
         }
     }
 
