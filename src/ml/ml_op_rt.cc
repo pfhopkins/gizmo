@@ -1054,7 +1054,10 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
     std::vector<int> stride((size_t)n_core, 1);
     for(int i = 0; i < n_core; i++) {
         int s = 1;
-        while((s << 1) <= n_pow2 && (double)(s << 1) * dt_base <= dt_eff[(size_t)i]) {s <<= 1;}
+        /* Deferred multi-level cells (s > 1) accumulate 2 fine-neighbor sub-fluxes before kicking
+         * Rad_Flux, so require s * dt_base <= 0.25 * dt_eff[i] to stay strictly inside the explicit
+         * M1 donor-stability bound without altering n_pow2 or adding any non-native slope limiter. */
+        while((s << 1) <= n_pow2 && (double)(s << 1) * dt_base <= 0.25 * dt_eff[(size_t)i]) {s <<= 1;}
         stride[(size_t)i] = s;
     }
     for(int pass = 0; pass < 4; pass++) {
@@ -1082,13 +1085,9 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
     std::vector<double>  v_pre_cool((size_t)n_core * 3u, 0.0);
 #endif
 
-    /* Initialize opening gradients once before substep 0 (needed by FLD/OTVET/M1_SECONDORDER flux pass) */
-    rt_refresh_compact_gradients(P_sub, C_sub, g, nullptr);
-
     for(int step = 0; step < n_pow2; step++) {
-        /* Match native run.cc order (rt_source_injection -> transport -> driftkick_absorption -> cooling):
-         * inject fresh source photons at the start of each cell's stride interval so transport and
-         * driftkick absorption always process them before cooling/photoionization runs! */
+        /* Match native run.cc order (rt_source_injection -> gradients -> transport -> driftkick -> cooling):
+         * inject fresh source photons and refresh gradients at the start of each cell's stride interval! */
         for(int i = 0; i < n_core; i++) {
             if((step % stride[(size_t)i]) == 0) {
                 act[(size_t)i] = 1u;
@@ -1108,6 +1107,7 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
 #endif
             }
         }
+        rt_refresh_compact_gradients(P_sub, C_sub, g, &act);
 
         /* Conservative per-edge flux register accumulation (fires every edge at min(stride[i], stride[j])) */
         rt_eval_compact_flux_register_step(P_sub, C_sub, g, stride, step, dt_base,
@@ -1144,10 +1144,6 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
                 cdt[(size_t)i] = 0.0;
             }
         }
-
-        /* Refresh gradients right before kick on the EXACT active cells kicking now (zero phase lag
-         * between Gradients.Rad_E_gamma_ET and rt_update_driftkick across multi-level strides!). */
-        rt_refresh_compact_gradients(P_sub, C_sub, g, &act);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
         const bool do_cool_now = enable_cooling && ((((step + 1) % cool_stride) == 0) || (step == n_pow2 - 1));
@@ -3072,9 +3068,9 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         struct gas_cell_data *Cs = g_rt_ctx.C_sub;
         std::memset(Ps, 0, (size_t)ntot * sizeof(struct particle_data));
         std::memset(Cs, 0, (size_t)ntot * sizeof(struct gas_cell_data));
-        static const double x_grid[4] = {0.00, 0.01, 0.032, 0.075};
-        static const double h_grid[4] = {0.014, 0.014, 0.028, 0.056};
-        static const double r_grid[4] = {4.0e-10, 4.0e-10, 5.0e-11, 6.25e-12};
+        static const double x_grid[4] = {0.00, 0.01, 0.09, 0.25};
+        static const double h_grid[4] = {0.014, 0.014, 0.112, 0.224};
+        static const double r_grid[4] = {4.0e-10, 4.0e-10, 7.8e-13, 9.75e-14};
         for(int i = 0; i < ntot; i++) {
             Ps[i].Type = 0; Ps[i].ID = (MyIDType)(2000 + i); Ps[i].Mass = 1.0e-16;
             if(i < nc) {
@@ -3082,21 +3078,21 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                 Ps[i].Pos[0] = x_grid[ix];
                 Ps[i].Pos[1] = 0.01 * (double)iy;
                 Ps[i].Pos[2] = 0.01 * (double)iz;
-                /* Graded 1x -> 2x -> 4x KernelRadius induces a resolved 2:1 multi-level stride interface
-                 * under native transport_level_assign (ix=0,1,2 -> s=1; ix=3 -> s=2) inside rt_run_c2a_segment() */
+                /* Graded 1x -> 8x -> 16x KernelRadius induces a resolved 2:1 multi-level stride interface
+                 * under deferred-stride CFL (ix=0,1,2 -> s=1; ix=3 -> s=2) inside rt_run_c2a_segment() */
                 Ps[i].KernelRadius = h_grid[ix];
                 Ps[i].NumNgb = 32.0;
                 Ps[i].DrkernNgbFactor = 1.0;
                 Cs[i].Density = r_grid[ix]; /* optically thin -> pure-transport conservation check */
             } else {
                 const int gidx = i - nc;
-                Ps[i].Pos[0] = 0.115;
+                Ps[i].Pos[0] = 0.40;
                 Ps[i].Pos[1] = 0.01 * (double)(gidx % 4);
                 Ps[i].Pos[2] = 0.01 * (double)(gidx / 4);
-                Ps[i].KernelRadius = 0.056;
+                Ps[i].KernelRadius = 0.224;
                 Ps[i].NumNgb = 32.0;
                 Ps[i].DrkernNgbFactor = 1.0;
-                Cs[i].Density = 6.25e-12;
+                Cs[i].Density = 9.75e-14;
             }
             Cs[i].Mass = Ps[i].Mass;
             Cs[i].InternalEnergy = 50.0; Cs[i].InternalEnergyPred = 50.0; Cs[i].ConditionNumber = 1.0;
