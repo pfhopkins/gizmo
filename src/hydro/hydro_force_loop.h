@@ -33,6 +33,9 @@
 #include "../mesh/mode_b_local_walker.h"      /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
 #include "../core/timestep_functions.h"       /* get_particle_timestep_in_physical */
 #include "hydro_structs.h"                    /* hydro_data_in / hydro_data_out */
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
 #include "../sidm/cbe_integrator_flux_functions.h"
 #endif
@@ -112,6 +115,9 @@ struct HydroForceNeighborData
     int                  *TimeBinActive_ptr;    /* evaluating ctx UVM */
     int                  *need_wakeup_ptr;      /* evaluating ctx UVM */
     WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar */
+#ifdef ML_SUPERSTEP
+    MlCrossCutFluxView    ml_crosscut;          /* cross-cut MFM momentum/energy flux ledger (pe_accum==nullptr when idle) */
+#endif
 };
 
 /* DeviceContext extension. UVM pointers backing the per-call scratch the
@@ -123,6 +129,9 @@ struct HydroForceDeviceContext : NeighborLoopDeviceContextBase
     int  *TimeBinActive_uvm;   /* UVM int[TIMEBINS]; populate copies from host */
     int  *need_wakeup_uvm;     /* UVM int[1]; populate inits to 0 */
     WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar (global UVM) */
+#ifdef ML_SUPERSTEP
+    MlCrossCutFluxView    ml_crosscut;          /* cross-cut MFM momentum/energy flux ledger (pe_accum==nullptr when idle) */
+#endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     /* UVM double[num_active * NUM_ISMDUSTCHEM_PASSIVE_SCALARS]; host-precomputed
      * per-active passive scalars (legacy density_gpu.cc:169-188). nullptr when
@@ -556,6 +565,9 @@ struct HydroForceSpec
         nb.TimeBinActive_ptr  = ctx.TimeBinActive_uvm;
         nb.need_wakeup_ptr    = ctx.need_wakeup_uvm;
         nb.wakeup_dirty       = ctx.wakeup_dirty;
+#ifdef ML_SUPERSTEP
+        nb.ml_crosscut        = ctx.ml_crosscut;
+#endif
         return nb;
     }
 
@@ -593,6 +605,9 @@ struct HydroForceSpec
         if(accum.MaxSignalVel < kernel.sound_i) { accum.MaxSignalVel = kernel.sound_i; }
 
         struct Conserved_var_Riemann Fluxes;
+#ifdef ML_SUPERSTEP
+        Fluxes.rho = 0; Fluxes.p = 0; Fluxes.v[0] = Fluxes.v[1] = Fluxes.v[2] = 0;
+#endif
 
         hydro_accumulate_neighbor(
             const_cast<struct hydro_data_in&>(active.local),
@@ -603,6 +618,27 @@ struct HydroForceSpec
             neighbor.need_wakeup_ptr,
             neighbor.wakeup_dirty, HYDRO_PAIR_HYDRO_PASS, nullptr,
             active.precomp, nullptr, neighbor.P_write);
+
+#ifdef ML_SUPERSTEP
+        if(neighbor.ml_crosscut.pe_accum != nullptr &&
+           (Fluxes.p != 0.0 || Fluxes.v[0] != 0.0 || Fluxes.v[1] != 0.0 || Fluxes.v[2] != 0.0)) {
+            const double rjx = neighbor.P[neighbor.j].Pos[0] - neighbor.ml_crosscut.xc[0];
+            const double rjy = neighbor.P[neighbor.j].Pos[1] - neighbor.ml_crosscut.xc[1];
+            const double rjz = neighbor.P[neighbor.j].Pos[2] - neighbor.ml_crosscut.xc[2];
+            if(rjx*rjx + rjy*rjy + rjz*rjz <= neighbor.ml_crosscut.rb2) {
+                if(ml_ss_crosscut_key_hit(neighbor.ml_crosscut.keys, neighbor.ml_crosscut.n_keys,
+                                          (uint64_t)neighbor.P[neighbor.j].ID,
+                                          (uint64_t)neighbor.P[neighbor.j].ID_child_number,
+                                          (uint64_t)neighbor.P[neighbor.j].ID_generation)) {
+                    const double dt_f = active.local.dt_hydrostep_i;
+                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[0], (double)(-Fluxes.v[0] * dt_f));
+                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[1], (double)(-Fluxes.v[1] * dt_f));
+                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[2], (double)(-Fluxes.v[2] * dt_f));
+                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[3], (double)(-Fluxes.p    * dt_f));
+                }
+            }
+        }
+#endif
     }
 
     /* Host writebacks (post-dispatch). Body in hydro_force_loop.cc.

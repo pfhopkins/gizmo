@@ -192,11 +192,53 @@ int  ml_superstep_maybe_promote_bin(int i, int native_bin);
 bool ml_superstep_has_kick_suppression(int mode);
 bool ml_superstep_is_kick_suppressed(int i, int mode);
 bool ml_superstep_is_hydro_kick_suppressed(int i, int mode);
+/* Cross-cut pairwise MFM momentum & total-energy flux accumulator view (0 bytes in P/CellP;
+ * ml_cc_pe == nullptr when no continuous-cut gas window is open -> 1-branch bypass). */
+struct MlCrossCutKey {
+    uint64_t id;
+    uint64_t child;
+    uint64_t gen;
+};
+
+struct MlCrossCutFluxView {
+    const MlCrossCutKey *keys;     /* sorted global core member keys (shared/UVM) */
+    int                  n_keys;
+    double               xc[3];    /* open core center */
+    double               rb2;      /* fast spatial prefilter radius^2 */
+    double              *pe_accum; /* 4 doubles [dp_x, dp_y, dp_z, dE] (shared/UVM), nullptr if idle */
+};
+
+#ifdef KOKKOS_INLINE_FUNCTION
+KOKKOS_INLINE_FUNCTION
+#else
+inline
+#endif
+bool ml_ss_crosscut_key_hit(const MlCrossCutKey *keys, int n_keys,
+                            uint64_t id, uint64_t child, uint64_t gen)
+{
+    int lo = 0, hi = n_keys;
+    while(lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        const MlCrossCutKey &k = keys[mid];
+        if(k.id < id || (k.id == id && (k.child < child || (k.child == child && k.gen < gen)))) {
+            lo = mid + 1;
+        } else if(k.id == id && k.child == child && k.gen == gen) {
+            return true;
+        } else {
+            hi = mid;
+        }
+    }
+    return false;
+}
+
 bool ml_superstep_has_cooling_suppression(void);
 bool ml_superstep_is_cooling_suppressed(int i);
 void ml_superstep_note_native_betacool_dq(double dq_loc);
 void ml_superstep_harvest_metal_exchange(const int *touched, int n_touched);
+MlCrossCutFluxView ml_superstep_get_crosscut_flux_view(void);
+void ml_superstep_harvest_crosscut_hydro_flux(void);
 void ml_superstep_intercept_core_wakeups(void);
+void ml_superstep_handle_unexpected_wakeup(int idx_p);
 void ml_superstep_clear_closing_suppression(void);
 void ml_superstep_before_opening_kick(void);
 void ml_superstep_arm_drift_after_opening_kick(void);
