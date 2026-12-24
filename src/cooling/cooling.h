@@ -1,3 +1,4 @@
+#pragma once
 #ifndef INLINE_FUNC
 #ifdef INLINE
 #define INLINE_FUNC inline
