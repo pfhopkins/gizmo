@@ -1082,11 +1082,10 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
     std::vector<double>  v_pre_cool((size_t)n_core * 3u, 0.0);
 #endif
 
-    for(int step = 0; step < n_pow2; step++) {
-        /* Refresh gradients at the start of each cell's stride interval */
-        for(int i = 0; i < n_core; i++) {act[(size_t)i] = ((step % stride[(size_t)i]) == 0) ? 1u : 0u;}
-        rt_refresh_compact_gradients(P_sub, C_sub, g, &act);
+    /* Initialize opening gradients once before substep 0 (needed by FLD/OTVET/M1_SECONDORDER flux pass) */
+    rt_refresh_compact_gradients(P_sub, C_sub, g, nullptr);
 
+    for(int step = 0; step < n_pow2; step++) {
         /* Conservative per-edge flux register accumulation (fires every edge at min(stride[i], stride[j])) */
         rt_eval_compact_flux_register_step(P_sub, C_sub, g, stride, step, dt_base,
                                            reg_dE, reg_dF, reg_dE_irT, track_ghost_return, ghost_dE
@@ -1122,6 +1121,10 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
                 cdt[(size_t)i] = 0.0;
             }
         }
+
+        /* Refresh gradients right before kick on the EXACT active cells kicking now (zero phase lag
+         * between Gradients.Rad_E_gamma_ET and rt_update_driftkick across multi-level strides!). */
+        rt_refresh_compact_gradients(P_sub, C_sub, g, &act);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
         const bool do_cool_now = enable_cooling && ((((step + 1) % cool_stride) == 0) || (step == n_pow2 - 1));
