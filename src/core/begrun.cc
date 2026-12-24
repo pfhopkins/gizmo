@@ -167,6 +167,10 @@ void begrun(void)
    * the arena; return drains to main()'s post-begrun finalize. */
   if(gizmo_poll_controlled_stop()) return;
 
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+  (void) swept_volume_limiter_counts(); /* allocate the limiter counters here, on one thread: the kicks that count into them run inside OpenMP loops */
+#endif
+
 #ifdef GR_TABULATED_COSMOLOGY
 #ifdef GR_TABULATED_COSMOLOGY_W
   fwa_init();
