@@ -688,7 +688,9 @@
 #endif
 #define OUTPUT_POTENTIAL
 #define OUTPUT_ADDITIONAL_RUNINFO /* output additional run information */
-#define IO_COMPRESS_HDF5 /* enable HDF5 compression for I/O, reducing file sizes at the cost of some CPU overhead -- works on almost every machine we use, but disable if this causes problems */
+#if !defined(IO_COMPRESS_HDF5)
+#define IO_COMPRESS_HDF5 /* enable HDF5 compression for I/O, reducing file sizes; set IO_COMPRESS_HDF5=0 to disable, =1 lossless, =2 default, =3 aggressive */
+#endif
 #define IO_REPAIR_COINCIDENT_POSITIONS /* repair coincident particle positions during I/O, on initial startup or snapshot restart */
 #define GALSF_SFR_CRITERION (0+1+2+64) // 0=density threshold, 1=virial criterion (strict), 2=convergent flow, 4=local extremum, 8=no sink in kernel, 16=not falling into sink, 32=hill (tidal) criterion, 64=Jeans criterion, 128=converging flow along all principle axes, 256=self-shielding/molecular, 512=multi-free-fall (smooth dependence on virial), 1024='catch' for un-resolvable densities
 #define GALSF_SFR_IMF_SAMPLING /* use the IMF-sampling discrete number of O-star scheme, no penalty at low mass-res */
@@ -2714,4 +2716,23 @@
 
 #if defined(HYDRO_EXACT_FACE_CLOSURE) && !defined(HYDRO_FACE_CLOSURE_ACTIVE_FRAC)
 #define HYDRO_FACE_CLOSURE_ACTIVE_FRAC 0.05 /* run.cc and hydro_corridor.cc read it */
+#endif
+
+/* Normalize IO_COMPRESS_HDF5 into IO_COMPRESS_HDF5_LEVEL:
+   - unset or IO_COMPRESS_HDF5=0 : IO_COMPRESS_HDF5_LEVEL 0 (uncompressed HDF5)
+   - IO_COMPRESS_HDF5=1          : IO_COMPRESS_HDF5_LEVEL 1 (lossless shuffle+deflate(1), no rounding)
+   - bare IO_COMPRESS_HDF5 or =2 : IO_COMPRESS_HDF5_LEVEL 2 (default: shuffle+deflate(1), 10b Metallicity,
+                                                             7b non-restart diagnostic/closure blocks;
+                                                             all other evolved state stays lossless)
+   - IO_COMPRESS_HDF5=3          : IO_COMPRESS_HDF5_LEVEL 3 (opt-in aggressive ~2 sig-fig float32 rounding) */
+#ifdef IO_COMPRESS_HDF5
+#if (~(~IO_COMPRESS_HDF5 + 0) == 0) && (~(~IO_COMPRESS_HDF5 + 1) == 1)
+#define IO_COMPRESS_HDF5_LEVEL 2
+#elif (IO_COMPRESS_HDF5 == 0) || (IO_COMPRESS_HDF5 == 1) || (IO_COMPRESS_HDF5 == 2) || (IO_COMPRESS_HDF5 == 3)
+#define IO_COMPRESS_HDF5_LEVEL (IO_COMPRESS_HDF5)
+#else
+#error "IO_COMPRESS_HDF5 must be set bare (default = 2), =0 (off), =1 (lossless), =2 (restart-safe default), or =3 (aggressive)"
+#endif
+#else
+#define IO_COMPRESS_HDF5_LEVEL 0
 #endif

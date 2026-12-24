@@ -622,7 +622,7 @@
 #INPUT_READ_KERNELRADIUS        # force reading rkern from IC file (instead of re-computing them; in general this is redundant but useful if special guesses needed)
 #INPUT_READ_SINKPROPS           # force reading sink properties including sink radius, zams mass, luminosity, age, etc, from ICs file if it includes sink particles and the IC is designed for use with the single-star modules
 #OUTPUT_TWOPOINT_ENABLED        # allows user to calculate mass 2-point function by enabling and setting restartflag=5
-#IO_COMPRESS_HDF5     		    # write HDF5 in compressed form (will slow down snapshot I/O and may cause issues on old machines, but reduce snapshots 2x; float32 Metallicity keeps about 3 significant digits)
+#IO_COMPRESS_HDF5               # write HDF5 snapshots with shuffle+deflate(1) compression and unbiased float32 mantissa bit-rounding (bare or =2 default: 10b Metallicity + 7b non-restart diagnostic/closure blocks such as TidalTensor, EddingtonTensor, CosmicRayDiffusivity, gradients & rates, leaving all other evolved state lossless; =1 lossless shuffle+deflate only; =3 opt-in aggressive ~2 sig-fig rounding including evolved CR/RT/hydro float32 fields; =0 disables compression even under FIRE_PHYSICS_DEFAULTS; no rounding under OUTPUT_IN_DOUBLEPRECISION)
 #IO_SUPPRESS_TIMEBIN_STDOUT=10  # only prints timebin-list to log file if highest active timebin index is within N (value set) of the highest timebin (dt_bin=2^(-N)*dt_bin,max)
 #IO_SUBFIND_READFOF_FROMIC      # try read already existing FOF files associated with a run instead of recomputing them: not de-bugged
 #OUTPUT_TURB_DIFF_DYNAMIC_ERROR # save error terms from localized dynamic Smagorinsky model to snapshots
