@@ -2079,7 +2079,8 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 const double ratio = C_LIGHT_CODE_REDUCED * dt_seg / hi;
                 if(ratio > max_c_dt_h) {max_c_dt_h = ratio;}
             }
-            const int K_macro = (!nn_par && max_c_dt_h > 40.0) ? 4 : 2;
+            const int K_macro = nn_par ? ((max_c_dt_h > 30.0) ? 2 : 1)
+                                       : ((max_c_dt_h > 40.0) ? 4 : 2);
             const double dt_m = dt_seg / (double)K_macro;
             std::vector<uint8_t> all_act((size_t)n_core_glob, 1u);
             std::vector<double>  all_dt((size_t)n_core_glob, dt_m);
@@ -2117,21 +2118,68 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                         }
                         continue;
                     }
-                    /* Build neural warm-start vector in parallel if lease acquired */
+                    /* Build neural warm-start vector in parallel using O(N) precomputed per-cell log_u & tau */
                     std::vector<double> warm_u;
                     if(nn_par) {
+                        const int n_t = graph.n_tot;
+                        std::vector<double> cell_lu((size_t)n_t, 0.0), cell_tau((size_t)n_t, 0.0);
+                        rt_host_par_for(n_t, [&](int j) {
+                            const double Vj = std::max(1.0e-30, (double)P_sub[j].Mass / std::max(1.0e-30, (double)C_sub[j].Density));
+                            const double hj = std::max(1.0e-30, (double)P_sub[j].Get_Particle_Size() * All.cf_atime);
+                            const double rj = std::max(1.0e-30, (double)C_sub[j].Density * All.cf_a3inv);
+                            cell_lu[(size_t)j]  = log(std::max(1.0e-30, (double)C_sub[j].Rad_E_gamma[kf]) / Vj + 1.0e-30);
+                            cell_tau[(size_t)j] = hj * std::max(0.0, (double)C_sub[j].Rad_Kappa[kf]) * rj;
+                        });
                         warm_u.resize((size_t)n_core_glob, 0.0);
                         rt_host_par_for(n_core_glob, [&](int i) {
-                            double xf[ML_RT_NN_IN], xn[ML_RT_NN_IN], yo[ML_RT_NN_OUT];
-                            rt_extract_nn_features(i, kf, P_sub, C_sub, graph, src_rates, dt_m, xf);
+                            const double V_i = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density));
+                            const double h_i = std::max(1.0e-30, (double)P_sub[i].Get_Particle_Size() * All.cf_atime);
+                            const double rho_i = std::max(1.0e-30, (double)C_sub[i].Density * All.cf_a3inv);
+                            const double e_i = std::max(1.0e-30, (double)C_sub[i].Rad_E_gamma[kf]);
+                            const double u_i = e_i / V_i;
+                            const double lu_i = cell_lu[(size_t)i];
+                            const double tau_i = cell_tau[(size_t)i];
+                            double sum_lu = 0.0, max_lu = lu_i, sum_tau = 0.0;
+                            int cnt = 0;
+                            for(int p = graph.row_ptr[(size_t)i]; p < graph.row_ptr[(size_t)(i + 1)]; p++) {
+                                const int j = graph.col_idx[(size_t)p];
+                                const double luj = cell_lu[(size_t)j];
+                                sum_lu += luj;
+                                if(luj > max_lu) {max_lu = luj;}
+                                sum_tau += cell_tau[(size_t)j];
+                                cnt++;
+                            }
+                            double f_red = 0.0;
+#ifdef RT_EVOLVE_FLUX
+                            f_red = std::min(1.0, sqrt((double)C_sub[i].Rad_Flux[kf].norm_sq()) / (C_LIGHT_CODE_REDUCED * e_i + 1.0e-30));
+#endif
+                            const double src_r = (src_rates[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] * dt_m) / (e_i + 1.0e-30);
+                            const double u_fl  = std::max(1.0e-30, (double)All.MinEgySpec);
+                            double xf[ML_RT_NN_IN] = {
+                                lu_i,
+                                (cnt > 0) ? (sum_lu / (double)cnt) : lu_i,
+                                max_lu,
+                                log(1.0 + tau_i),
+                                log(1.0 + ((cnt > 0) ? (sum_tau / (double)cnt) : tau_i)),
+                                log(std::max(1.0e-12, C_LIGHT_CODE_REDUCED * dt_m / h_i)),
+                                f_red,
+                                log(1.0 + std::max(0.0, src_r)),
+                                log(rho_i + 1.0e-30),
+                                log((std::max((double)C_sub[i].InternalEnergy, u_fl) - u_fl + 1.0e-3 * u_fl) / u_fl),
+                                (N_RT_FREQ_BINS > 1) ? ((double)kf / (double)(N_RT_FREQ_BINS - 1)) : 0.0,
+#ifdef RT_INFRARED
+                                (kf == RT_FREQ_BIN_INFRARED) ? 1.0 : 0.0
+#else
+                                0.0
+#endif
+                            };
+                            double xn[ML_RT_NN_IN], yo[ML_RT_NN_OUT];
                             for(int f = 0; f < ML_RT_NN_IN; f++) {
                                 xn[f] = std::max(-4.0, std::min(4.0, (xf[f] - g_rt_ctx.norm.mid[f]) / g_rt_ctx.norm.half[f]));
                             }
                             rt_mlp_eval_dev(nn_par, xn, yo);
                             const double dlog_u = std::max(-10.0, std::min(10.0, yo[0] * g_rt_ctx.norm.y_scale[0]));
-                            const double V_i = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density)) / All.cf_a3inv;
-                            const double u0 = std::max(1.0e-30, (double)C_sub[i].Rad_E_gamma[kf]) / V_i;
-                            warm_u[(size_t)i] = u0 * exp(dlog_u);
+                            warm_u[(size_t)i] = (u_i * All.cf_a3inv) * exp(dlog_u);
                         });
                     }
 

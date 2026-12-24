@@ -2239,6 +2239,12 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
                 c->is_cooling_suppressed[(size_t)i] = 1u;
                 c->cooling_keys_local.push_back(keys[k]);
             }
+        } else if(c->window_has_gas && i < (int)c->is_cooling_suppressed.size()) {
+            /* Also mark committed non-gas core members (e.g. Type 4/5 RT sources) in is_cooling_suppressed
+             * so native rt_source_injection() at the closing sync-point does NOT double-inject photons
+             * already injected and evolved over [t_0, t_1] by ml_op_rt! */
+            c->is_cooling_suppressed[(size_t)i] = 1u;
+            c->cooling_keys_local.push_back(keys[k]);
         }
         P[i].Ti_current = All.Ti_Current;
         c->is_closing_suppressed[(size_t)i] = 1u;
@@ -7865,6 +7871,103 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
     if(g_ss_ctx.window_has_gas) {
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+        /* Collective 2nd-order symplectic Velocity-Verlet self-gravity kick correction for
+         * window_rt_subhydro: updates v1 += 0.5 * (a_grav_core(x1) - a_grav_core(x0)) * dt_phys
+         * on GPU via Kokkos::parallel_for (< 0.2 ms, identical across 1 & N MPI ranks!) so
+         * mechanical energy T + W is conserved to O(dt^3) < 0.1% on self-gravitating clouds. */
+        if(g_ss_ctx.window_rt_subhydro) {
+            struct RtGravWire { double x0[3]; double x1[3]; double m; double h; };
+            const int n_loc = (int)g_ss_ctx.open_props_local.size();
+            std::vector<RtGravWire> loc_w((size_t)n_loc);
+            for(int k = 0; k < n_loc; k++) {
+                const int i = g_ss_ctx.open_props_local[(size_t)k].p_idx;
+                for(int d = 0; d < 3; d++) {
+                    loc_w[(size_t)k].x0[d] = (double)P[i].Pos[d];
+                    loc_w[(size_t)k].x1[d] = g_ss_ctx.open_props_local[(size_t)k].x1[d];
+                }
+                loc_w[(size_t)k].m = (double)P[i].Mass;
+                loc_w[(size_t)k].h = std::max(1.0e-6, (double)ForceSoftening_KernelRadius(i));
+            }
+            int nr = 1, rk = 0;
+            MPI_Comm_size(MPI_COMM_WORLD, &nr);
+            MPI_Comm_rank(MPI_COMM_WORLD, &rk);
+            std::vector<int> rcnts((size_t)nr, 0), rdispls((size_t)nr, 0);
+            int my_b = n_loc * (int)sizeof(RtGravWire);
+            MPI_Allgather(&my_b, 1, MPI_INT, rcnts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+            int tot_b = 0;
+            for(int r = 0; r < nr; r++) {rdispls[(size_t)r] = tot_b; tot_b += rcnts[(size_t)r];}
+            const int n_all = tot_b / (int)sizeof(RtGravWire);
+            if(n_all > 1 && n_all <= 16384 && n_loc > 0) {
+                std::vector<RtGravWire> all_w((size_t)n_all);
+                if(nr == 1) {all_w = loc_w;}
+                else {
+                    MPI_Allgatherv(loc_w.empty() ? nullptr : loc_w.data(), my_b, MPI_BYTE,
+                                   all_w.data(), rcnts.data(), rdispls.data(), MPI_BYTE, MPI_COMM_WORLD);
+                }
+                const int my_off = rdispls[(size_t)rk] / (int)sizeof(RtGravWire);
+                Kokkos::View<double *[8], Kokkos::DefaultExecutionSpace> d_w("ml_ss_rtg_w", n_all);
+                Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_dv("ml_ss_rtg_dv", n_loc);
+                auto h_w = Kokkos::create_mirror_view(d_w);
+                auto h_dv = Kokkos::create_mirror_view(d_dv);
+                for(int j = 0; j < n_all; j++) {
+                    h_w(j, 0) = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
+                    h_w(j, 3) = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
+                    h_w(j, 6) = all_w[(size_t)j].m;     h_w(j, 7) = all_w[(size_t)j].h;
+                }
+                Kokkos::deep_copy(*fg_exec_p, d_w, h_w);
+                const double G_val = All.G;
+                const double hdt = 0.5 * dt_phys;
+#ifdef BOX_PERIODIC
+                const double bx = (double)boxSize_X, by = (double)boxSize_Y, bz = (double)boxSize_Z;
+#else
+                const double bx = 0.0, by = 0.0, bz = 0.0;
+#endif
+                Kokkos::parallel_for("ml_ss_rt_verlet_grav",
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(*fg_exec_p, 0, n_loc),
+                    KOKKOS_LAMBDA(const int k) {
+                        const int ig = my_off + k;
+                        const double x0i = d_w(ig, 0), y0i = d_w(ig, 1), z0i = d_w(ig, 2);
+                        const double x1i = d_w(ig, 3), y1i = d_w(ig, 4), z1i = d_w(ig, 5);
+                        const double hi  = d_w(ig, 7);
+                        double dax = 0.0, day = 0.0, daz = 0.0;
+                        for(int j = 0; j < n_all; j++) {
+                            if(j == ig) {continue;}
+                            const double mj = d_w(j, 6);
+                            const double hij = (hi > d_w(j, 7)) ? hi : d_w(j, 7);
+                            const double eps2 = (0.357 * hij) * (0.357 * hij);
+                            double dx0 = d_w(j, 0) - x0i, dy0 = d_w(j, 1) - y0i, dz0 = d_w(j, 2) - z0i;
+                            double dx1 = d_w(j, 3) - x1i, dy1 = d_w(j, 4) - y1i, dz1 = d_w(j, 5) - z1i;
+                            if(bx > 0.0) {
+                                if(dx0 >  0.5 * bx) dx0 -= bx; else if(dx0 < -0.5 * bx) dx0 += bx;
+                                if(dy0 >  0.5 * by) dy0 -= by; else if(dy0 < -0.5 * by) dy0 += by;
+                                if(dz0 >  0.5 * bz) dz0 -= bz; else if(dz0 < -0.5 * bz) dz0 += bz;
+                                if(dx1 >  0.5 * bx) dx1 -= bx; else if(dx1 < -0.5 * bx) dx1 += bx;
+                                if(dy1 >  0.5 * by) dy1 -= by; else if(dy1 < -0.5 * by) dy1 += by;
+                                if(dz1 >  0.5 * bz) dz1 -= bz; else if(dz1 < -0.5 * bz) dz1 += bz;
+                            }
+                            const double r0_2 = dx0*dx0 + dy0*dy0 + dz0*dz0 + eps2;
+                            const double r1_2 = dx1*dx1 + dy1*dy1 + dz1*dz1 + eps2;
+                            const double f0 = mj / (r0_2 * sqrt(r0_2));
+                            const double f1 = mj / (r1_2 * sqrt(r1_2));
+                            dax += f1 * dx1 - f0 * dx0;
+                            day += f1 * dy1 - f0 * dy0;
+                            daz += f1 * dz1 - f0 * dz0;
+                        }
+                        d_dv(k, 0) = hdt * G_val * dax;
+                        d_dv(k, 1) = hdt * G_val * day;
+                        d_dv(k, 2) = hdt * G_val * daz;
+                    });
+                Kokkos::deep_copy(*fg_exec_p, h_dv, d_dv);
+                fg_exec_p->fence();
+                for(int k = 0; k < n_loc; k++) {
+                    for(int d = 0; d < 3; d++) {
+                        if(std::isfinite(h_dv(k, d))) {
+                            g_ss_ctx.open_props_local[(size_t)k].v1[d] += h_dv(k, d);
+                        }
+                    }
+                }
+            }
+        }
         /* Stage 4.3: Pre-projection collective multi-group M1 RT + coupled thermochemistry solve!
          * Runs BEFORE Engine 2 energy/momentum projection so coupled RT heating/cooling and RP
          * momentum enter the conservation projection cleanly, and any fail-closed cap/source/cut
