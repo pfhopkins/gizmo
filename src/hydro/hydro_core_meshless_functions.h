@@ -703,7 +703,14 @@ void hydro_core_meshless_compute_pair(
         const double half_dt_pair = (dt_pair > 0.0) ? (0.5 * dt_pair) : 0.0;
         const double inv_a = 1.0 / All.cf_atime, a2inv = All.cf_a2inv, a3inv = All.cf_a3inv;
         const double g_fac = a3inv * inv_a;
+#ifdef EOS_GENERAL
+        /* the predictor advances the pressure with rho c_s^2 div(v): for a general (tabulated, barotropic, ...) EOS that is not
+           gamma P, so each side takes the index rho c_s^2 / P from its own sound speed (the one its Riemann state carries) */
+        double gamma_rg = (P_i > 0 && rho_i > 0) ? (rho_i * (double)kernel.sound_i * (double)kernel.sound_i / P_i) : 0.0;
+        if(!(gamma_rg > 0.0) || !isfinite(gamma_rg)) {gamma_rg = (local.GammaEos > 1.0001) ? (double)local.GammaEos : (double)GAMMA_DEFAULT;}
+#else
         const double gamma_rg = (local.GammaEos > 1.0001) ? (double)local.GammaEos : (double)GAMMA_DEFAULT;
+#endif
 
         gizmo_regular_grid::PrimState W_i_rg{
             rho_i * a3inv,
@@ -732,7 +739,12 @@ void hydro_core_meshless_compute_pair(
                                 (double)CellP[j].Gradients.Pressure[2] * g_fac};
         const auto Wh_i = gizmo_regular_grid::muscl_hancock_predict(W_i_rg, grho_i, gv_i, gP_i, gamma_rg, half_dt_pair, NUMDIMS);
         const double gamma_eos_j = (double)CellP[j].gamma_eos_value();
+#ifdef EOS_GENERAL
+        double gamma_rg_j = (P_j > 0 && rho_j > 0) ? (rho_j * (double)kernel.sound_j * (double)kernel.sound_j / P_j) : 0.0; /* as for side i */
+        if(!(gamma_rg_j > 0.0) || !isfinite(gamma_rg_j)) {gamma_rg_j = (gamma_eos_j > 1.0001) ? gamma_eos_j : (double)GAMMA_DEFAULT;}
+#else
         const double gamma_rg_j = (gamma_eos_j > 1.0001) ? gamma_eos_j : (double)GAMMA_DEFAULT; /* each side with its own index */
+#endif
         const auto Wh_j = gizmo_regular_grid::muscl_hancock_predict(W_j_rg, grho_j, gv_j, gP_j, gamma_rg_j, half_dt_pair, NUMDIMS);
         const Vec3<double> off_i_phys = Vec3<double>{distance_from_i[0], distance_from_i[1], distance_from_i[2]} * All.cf_atime;
         const Vec3<double> off_j_phys = Vec3<double>{distance_from_j[0], distance_from_j[1], distance_from_j[2]} * All.cf_atime;
