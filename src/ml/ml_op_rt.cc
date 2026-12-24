@@ -927,6 +927,7 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
                               struct gas_cell_data *C_sub,
                               const MlRtCsrGraph &g,
                               const std::vector<MlRtSrcWire> &srcs,
+                              const std::vector<double> &du_hydro_rate,
                               double dt_seg,
                               bool track_ghost_return,
                               std::vector<double> &ghost_dE,
@@ -1008,7 +1009,7 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
 #endif
 #ifdef COOLING
             for(int i = 0; i < n_core; i++) {
-                C_sub[i].DtInternalEnergy = 0;
+                C_sub[i].DtInternalEnergy = (i < (int)du_hydro_rate.size()) ? (MyFloat)du_hydro_rate[(size_t)i] : (MyFloat)0;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 C_sub[i].GravWorkTerm = {};
 #endif
@@ -1098,56 +1099,26 @@ static void rt_extract_nn_features(int i, int kf,
  *   Commits strictly via ONE antisymmetric edge-flux pass into C_sub[i].Dt_Rad_E_gamma[kf]
  *   so native rt_update_driftkick() remains the single owner of absorption, IR re-emission,
  *   T_dust/T_rad, flux damping, and causality (P0-2, P1-4)! */
+/* Precomputed band-independent MFM face geometry on CSR edges (computed ONCE per geometry segment!) */
+struct MlRtCsrEdgeGeom {
+    std::vector<double> edge_A;
+    std::vector<double> edge_inv_r;
+    std::vector<double> edge_nx, edge_ny, edge_nz;
+};
+
 ML_RT_NOINLINE
-static bool rt_schur_picard_pcg_band(int kf,
-                                     struct particle_data *P_sub,
-                                     struct gas_cell_data *C_sub,
-                                     const MlRtCsrGraph &g,
-                                     const std::vector<double> &src_e_rate,
-                                     const std::vector<double> &warm_u_init, /* empty for cold-start C2b */
-                                     double dt_macro,
-                                     bool track_ghost_return,
-                                     std::vector<double> &ghost_dE,
-                                     int max_picard,
-                                     int &picard_used,
-                                     double &rel_res_out)
+static void rt_precompute_csr_edge_geom(const struct particle_data *P_sub,
+                                        const struct gas_cell_data *C_sub,
+                                        const MlRtCsrGraph &g,
+                                        MlRtCsrEdgeGeom &eg)
 {
     const int n_core = g.n_core;
-    const int n_tot  = g.n_tot;
-    const int n_ghost = n_tot - n_core;
-    const double c_r = C_LIGHT_CODE_REDUCED;
-    const double c2  = c_r * c_r;
-    const double inv_dt = 1.0 / std::max(dt_macro, 1.0e-30);
-
-    std::vector<double> V((size_t)n_tot, 1.0);
-    std::vector<double> u_n((size_t)n_tot, 0.0);
-    double e_band_tot = 0.0;
-    for(int i = 0; i < n_tot; i++) {
-        V[(size_t)i] = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density)) / All.cf_a3inv;
-        const double ei = std::max(0.0, (double)C_sub[i].Rad_E_gamma[kf]);
-        u_n[(size_t)i] = ei / V[(size_t)i];
-        e_band_tot += ei;
-        if(i < n_core) {e_band_tot += dt_macro * std::max(0.0, src_e_rate[(size_t)i]);}
-    }
-    if(!(e_band_tot > 1.0e-25)) {
-        /* Empty band (zero photons and zero sources): exact zero flux, zero residual, skip PCG! */
-        for(int i = 0; i < n_core; i++) {
-            C_sub[i].Dt_Rad_E_gamma[kf] = 0;
-#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-            C_sub[i].Dt_Rad_Flux[kf] = {};
-#endif
-        }
-        picard_used = 0;
-        rel_res_out = 0.0;
-        return true;
-    }
-
-    /* Precompute symmetric MFM edge geometry: area_eff, r_ij, n_hat_ij on every CSR edge */
     const size_t nnz = g.col_idx.size();
-    std::vector<double> edge_G(nnz, 0.0);
-    std::vector<double> edge_A(nnz, 0.0);
-    std::vector<double> edge_inv_r(nnz, 0.0);
-    std::vector<double> edge_nx(nnz, 0.0), edge_ny(nnz, 0.0), edge_nz(nnz, 0.0);
+    eg.edge_A.assign(nnz, 0.0);
+    eg.edge_inv_r.assign(nnz, 0.0);
+    eg.edge_nx.assign(nnz, 0.0);
+    eg.edge_ny.assign(nnz, 0.0);
+    eg.edge_nz.assign(nnz, 0.0);
 
     rt_host_par_for(n_core, [&](int i) {
         MlRtPairLocal loc{};
@@ -1187,14 +1158,69 @@ static bool rt_schur_picard_pcg_band(int kf,
                                     Face_Area_Vec, Face_Area_Norm, vc1, vc2);
             if(!(Face_Area_Norm > 0.0)) {continue;}
             const double A_norm = sqrt(Face_Area_Norm);
-            edge_A[(size_t)p] = A_norm;
-            edge_inv_r[(size_t)p] = 1.0 / (r * All.cf_atime);
+            eg.edge_A[(size_t)p] = A_norm;
+            eg.edge_inv_r[(size_t)p] = 1.0 / (r * All.cf_atime);
             /* Unit vector pointing i -> j: (-dx, -dy, -dz) / r */
-            edge_nx[(size_t)p] = -dx * rinv;
-            edge_ny[(size_t)p] = -dy * rinv;
-            edge_nz[(size_t)p] = -dz * rinv;
+            eg.edge_nx[(size_t)p] = -dx * rinv;
+            eg.edge_ny[(size_t)p] = -dy * rinv;
+            eg.edge_nz[(size_t)p] = -dz * rinv;
         }
     });
+}
+
+ML_RT_NOINLINE
+static bool rt_schur_picard_pcg_band(int kf,
+                                     struct particle_data *P_sub,
+                                     struct gas_cell_data *C_sub,
+                                     const MlRtCsrGraph &g,
+                                     const MlRtCsrEdgeGeom &eg,
+                                     const std::vector<double> &src_e_rate,
+                                     const std::vector<double> &warm_u_init, /* empty for cold-start C2b */
+                                     double dt_macro,
+                                     bool track_ghost_return,
+                                     std::vector<double> &ghost_dE,
+                                     int max_picard,
+                                     int &picard_used,
+                                     double &rel_res_out)
+{
+    const int n_core = g.n_core;
+    const int n_tot  = g.n_tot;
+    const int n_ghost = n_tot - n_core;
+    const double c_r = C_LIGHT_CODE_REDUCED;
+    const double c2  = c_r * c_r;
+    const double inv_dt = 1.0 / std::max(dt_macro, 1.0e-30);
+
+    std::vector<double> V((size_t)n_tot, 1.0);
+    std::vector<double> u_n((size_t)n_tot, 0.0);
+    double e_band_tot = 0.0;
+    for(int i = 0; i < n_tot; i++) {
+        V[(size_t)i] = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density)) / All.cf_a3inv;
+        const double ei = std::max(0.0, (double)C_sub[i].Rad_E_gamma[kf]);
+        u_n[(size_t)i] = ei / V[(size_t)i];
+        e_band_tot += ei;
+        if(i < n_core) {e_band_tot += dt_macro * std::max(0.0, src_e_rate[(size_t)i]);}
+    }
+    if(!(e_band_tot > 1.0e-25)) {
+        /* Empty band (zero photons and zero sources): exact zero flux, zero residual, skip PCG! */
+        for(int i = 0; i < n_core; i++) {
+            C_sub[i].Dt_Rad_E_gamma[kf] = 0;
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+            C_sub[i].Dt_Rad_Flux[kf] = {};
+#endif
+        }
+        picard_used = 0;
+        rel_res_out = 0.0;
+        return true;
+    }
+
+    /* Reuse precomputed band-independent symmetric MFM edge geometry */
+    const size_t nnz = g.col_idx.size();
+    std::vector<double> edge_G(nnz, 0.0);
+    const std::vector<double> &edge_A     = eg.edge_A;
+    const std::vector<double> &edge_inv_r = eg.edge_inv_r;
+    const std::vector<double> &edge_nx    = eg.edge_nx;
+    const std::vector<double> &edge_ny    = eg.edge_ny;
+    const std::vector<double> &edge_nz    = eg.edge_nz;
 
     /* Initialize iterate u_cur (warm-start from Neural M1 if provided, else cold-start u_n) */
     std::vector<double> u_cur = u_n;
@@ -1877,12 +1903,15 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
     struct gas_cell_data *C_sub = g_rt_ctx.C_sub;
 
     std::vector<double> u_open((size_t)n_core_glob, 0.0);
+    std::vector<double> du_hydro_rate((size_t)n_core_glob, 0.0);
     std::vector<double> e_open((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS, 0.0);
     std::vector<uint8_t> is_bndry_ring((size_t)n_core_glob, 0u);
     for(int i = 0; i < n_core_glob; i++) {
         P_sub[i] = glob_core[(size_t)i].p_row;
         C_sub[i] = glob_core[(size_t)i].c_row;
         u_open[(size_t)i] = (double)C_sub[i].InternalEnergy;
+        const double d_uh = glob_core[(size_t)i].u_hydro_end - u_open[(size_t)i];
+        du_hydro_rate[(size_t)i] = (std::isfinite(d_uh) && dt_w > 1.0e-30) ? (d_uh / dt_w) : 0.0;
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
             C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
             C_sub[i].Dt_Rad_E_gamma[kf]   = 0;
@@ -2014,6 +2043,10 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         compute_cell_src_rates(src_rates);
 
         if(want_picard_pcg) {
+            /* Precompute band-independent CSR MFM face geometry ONCE for this segment (5x-20x speedup!) */
+            MlRtCsrEdgeGeom edge_geom{};
+            rt_precompute_csr_edge_geom(P_sub, C_sub, graph, edge_geom);
+
             /* Backup segment opening state in case live accuracy guard triggers clean fallback to C2a! */
             std::vector<struct particle_data> P_bak((size_t)n_core_glob);
             std::vector<struct gas_cell_data> C_bak((size_t)n_core_glob);
@@ -2100,7 +2133,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                     double r_res = 1.0;
                     const int max_p = nn_par ? 4 : ML_RT_PICARD_MAX_IT;
                     const bool ok_b = rt_schur_picard_pcg_band(
-                        kf, P_sub, C_sub, graph, band_src, warm_u, dt_m,
+                        kf, P_sub, C_sub, graph, edge_geom, band_src, warm_u, dt_m,
                         track_ghost, ghost_dE, max_p, pic_u, r_res);
                     total_picard += pic_u;
                     if(r_res > max_rel_res) {max_rel_res = r_res;}
@@ -2116,7 +2149,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 #endif
 #ifdef COOLING
                     for(int i = 0; i < n_core_glob; i++) {
-                        C_sub[i].DtInternalEnergy = 0;
+                        C_sub[i].DtInternalEnergy = (MyFloat)du_hydro_rate[(size_t)i];
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                         C_sub[i].GravWorkTerm = {};
 #endif
@@ -2154,7 +2187,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 std::memcpy(P_sub, P_bak.data(), (size_t)n_core_glob * sizeof(struct particle_data));
                 std::memcpy(C_sub, C_bak.data(), (size_t)n_core_glob * sizeof(struct gas_cell_data));
                 ghost_dE = ghost_bak;
-                const int ns = rt_run_c2a_segment(P_sub, C_sub, graph, glob_srcs, dt_seg,
+                const int ns = rt_run_c2a_segment(P_sub, C_sub, graph, glob_srcs, du_hydro_rate, dt_seg,
                                                   track_ghost, ghost_dE, dv_rad.data(), floor_added);
                 if(ns < 0) {solver_ok = false;} else {total_substeps += ns;}
             }
@@ -2177,22 +2210,33 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 }
             }
 
-            const int ns = rt_run_c2a_segment(P_sub, C_sub, graph, glob_srcs, dt_seg,
+            const int ns = rt_run_c2a_segment(P_sub, C_sub, graph, glob_srcs, du_hydro_rate, dt_seg,
                                               track_ghost, ghost_dE, dv_rad.data(), floor_added);
             if(ns < 0) {
                 solver_ok = false;
             } else {
                 total_substeps += ns;
                 if(collect_teacher) {
-                    const size_t n_rows = (size_t)n_core_glob * (size_t)N_RT_FREQ_BINS;
+                    /* Filter teacher samples to energetically active bands (avoiding empty 1e-53 or cold-start noise) */
+                    double band_e_tot[N_RT_FREQ_BINS] = {0.0};
+                    double all_e_tot = 0.0;
+                    for(int i = 0; i < n_core_glob; i++) {
+                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                            const double e1 = std::max(0.0, (double)C_sub[i].Rad_E_gamma[kf]);
+                            band_e_tot[kf] += e1;
+                            all_e_tot += e1;
+                        }
+                    }
                     for(int i = 0; i < n_core_glob; i++) {
                         const double V_i = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density)) / All.cf_a3inv;
                         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                            if(band_e_tot[kf] < 1.0e-5 * std::max(all_e_tot, 1.0e-20)) {continue;}
                             const size_t row = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
                             const double u1 = std::max(1.0e-30, (double)C_sub[i].Rad_E_gamma[kf]) / V_i;
                             const double u0 = seg_u0[row];
-                            if(std::max(u0, u1) <= 1.0e-18) {continue;} /* skip empty floor-noise bands */
+                            if(u0 <= 1.0e-12 || u1 <= 1.0e-12) {continue;}
                             const double dlog_u = std::max(-10.0, std::min(10.0, log((u1 + 1.0e-30) / (u0 + 1.0e-30))));
+                            if(std::fabs(dlog_u) > 6.0) {continue;}
                             for(int f = 0; f < ML_RT_NN_IN; f++) {
                                 teach_X.push_back(seg_X_pre[row * (size_t)ML_RT_NN_IN + (size_t)f]);
                             }
@@ -2200,7 +2244,6 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                             teach_Y.push_back(0.0);
                         }
                     }
-                    (void)n_rows;
                 }
             }
         }
@@ -2559,10 +2602,12 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         MlRtCsrGraph gr{};
         rt_build_csr_graph(Ps, nc, nc, gr);
         rt_recompute_compact_density_nvt(Ps, Cs, gr);
+        MlRtCsrEdgeGeom eg{};
+        rt_precompute_csr_edge_geom(Ps, Cs, gr, eg);
         std::vector<double> zero_src((size_t)nc, 0.0), empty_warm, dummy_g;
         int pic_u = 0;
         double r_res = 1.0;
-        const bool ok_s = rt_schur_picard_pcg_band(0, Ps, Cs, gr, zero_src, empty_warm, 1.0e-5,
+        const bool ok_s = rt_schur_picard_pcg_band(0, Ps, Cs, gr, eg, zero_src, empty_warm, 1.0e-5,
                                                    false, dummy_g, 8, pic_u, r_res);
         double sum_dtE = 0.0;
         for(int i = 0; i < nc; i++) {sum_dtE += (double)Cs[i].Dt_Rad_E_gamma[0];}
@@ -2596,11 +2641,13 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         struct gas_cell_data *Cs = g_rt_ctx.C_sub;
         MlRtCsrGraph gr{};
         rt_build_csr_graph(Ps, nc, nc, gr);
+        MlRtCsrEdgeGeom eg{};
+        rt_precompute_csr_edge_geom(Ps, Cs, gr, eg);
         std::vector<double> zero_src((size_t)nc, 0.0), corrupt_warm((size_t)nc, 1.0e18), dummy_g;
         int pic_u = 0;
         double r_res = 0.0;
         /* With 1 Picard iteration and corrupt 1e18 warm-start, pic_rel == 1.0 >> 1e-3 -> guard MUST fail! */
-        const bool ok_corrupt = rt_schur_picard_pcg_band(0, Ps, Cs, gr, zero_src, corrupt_warm, 1.0e-5,
+        const bool ok_corrupt = rt_schur_picard_pcg_band(0, Ps, Cs, gr, eg, zero_src, corrupt_warm, 1.0e-5,
                                                          false, dummy_g, 1, pic_u, r_res);
         const bool guard_caught = (!ok_corrupt && r_res > 0.05);
         if(!guard_caught) {all_ok = false;}

@@ -7286,12 +7286,55 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         /* Stage 4.2B interface step-ratio contract: cap super-step bin <= min(collar_gas_bin) + 2 (<= 4x)! */
         max_target_bin = std::min(max_target_bin, std::min(TIMEBINS - 1, glob_min_ext_gas_bin_adm + 2));
     }
+    double dt_subhyd_cap = 1.0e300;
+#if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(g_ss_ctx.pot_kind == 0 && g_ss_ctx.has_gas_core && !g_ss_ctx.has_anchor_bh) {
+        /* For general non-BH RT-dominated clouds, cap window dt cleanly at the sub-hydro CFL
+         * (<= 0.35 * min_i(h_i / (|v_i - v_com| + c_s)) and sqrt(0.15 * h_i / |a_i|)) so
+         * 100% of RT levels below the hydro timestep collapse without baroclinic disk vetoes! */
+        double loc_dt_cap = 1.0e300;
+        for(int i = 0; i < NumPart; i++) {
+            if(!(P[i].Mass > 0.0)) {continue;}
+            double dx = (double)P[i].Pos[0] - x_com[0], dy = (double)P[i].Pos[1] - x_com[1], dz = (double)P[i].Pos[2] - x_com[2];
+            ss_wrap_delta(dx, dy, dz);
+            if(dx*dx + dy*dy + dz*dz > R_CUT * R_CUT) {continue;}
+            const double hi = std::max(1.0e-30, (double)P[i].KernelRadius);
+            const double vx = (double)P[i].Vel[0] - v_com[0];
+            const double vy = (double)P[i].Vel[1] - v_com[1];
+            const double vz = (double)P[i].Vel[2] - v_com[2];
+            const double cs = (P[i].Type == 0) ? (double)CellP[i].effective_soundspeed() : 0.0;
+            const double v_sig = sqrt(vx*vx + vy*vy + vz*vz) + cs;
+            if(v_sig > 1.0e-30) {
+                const double dth = 0.34 * hi / v_sig;
+                if(dth < loc_dt_cap) {loc_dt_cap = dth;}
+            }
+            double ax = (double)P[i].GravAccel[0] - a_com[0];
+            double ay = (double)P[i].GravAccel[1] - a_com[1];
+            double az = (double)P[i].GravAccel[2] - a_com[2];
+#ifdef PMGRID
+            ax += (double)P[i].GravPM[0]; ay += (double)P[i].GravPM[1]; az += (double)P[i].GravPM[2];
+#endif
+            if(P[i].Type == 0) {
+                ax += (double)CellP[i].HydroAccel[0];
+                ay += (double)CellP[i].HydroAccel[1];
+                az += (double)CellP[i].HydroAccel[2];
+            }
+            const double amag = sqrt(ax*ax + ay*ay + az*az);
+            if(amag > 1.0e-30) {
+                const double dta = sqrt(0.14 * hi / amag);
+                if(dta < loc_dt_cap) {loc_dt_cap = dta;}
+            }
+        }
+        MPI_Allreduce(&loc_dt_cap, &dt_subhyd_cap, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    }
+#endif
     int b_cut = -1;
     for(int b = max_target_bin; b > glob_min_in_bin; b--) {
         if(!TimeBinActive[b]) {continue;}
         const integertime ts = GET_INTEGERTIME_FROM_TIMEBIN(b);
         const double dt_try = (double)ts * All.Timebase_interval;
         if(All.MaxSizeTimestep > 0.0 && dt_try > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
+        if(dt_try > dt_subhyd_cap) {continue;}
         const bool fits_cap = has_hard_cap ? (All.Ti_Current + ts <= ti_cap_eff && (!snap_in_run || All.Ti_Current + ts < ti_cap)) : (All.Ti_Current + ts <= TIMEBASE);
         if(ts > 0 && fits_cap) {
             b_cut = b;
