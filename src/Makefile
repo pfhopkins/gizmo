@@ -1389,6 +1389,12 @@ GPU_OBJS += galaxy_sf/stella_radpressure.o
 INCL     += galaxy_sf/stella_radpressure_loop.h
 endif
 
+# periodic Cartesian pseudospectral Euler hydrodynamics (HYDRO_PSEUDOSPECTRAL): Kokkos pencil FFTs + RK4 kernels
+ifneq (,$(filter HYDRO_PSEUDOSPECTRAL,$(CONFIGVARS)))
+GPU_OBJS += hydro/pseudospectral_hydro.o
+INCL     += hydro/pseudospectral_hydro.h
+endif
+
 # nuclear reaction network — nuclear.o is GPU-compiled; physics functions are header-only
 # (nuclear_physics_functions.h, included by nuclear.cc) so no separate physics .o is needed.
 ifeq (NUCLEAR_NETWORK,$(findstring NUCLEAR_NETWORK,$(CONFIGVARS)))
@@ -1564,6 +1570,8 @@ hydro/cellcorrections_loop.o: hydro/cellcorrections_loop.cc $(INCL) $(CONFIG) co
 hydro/gradients_loop.o: hydro/gradients_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/hydro_force_loop.o: hydro/hydro_force_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+hydro/pseudospectral_hydro.o: hydro/pseudospectral_hydro.cc hydro/pseudospectral_hydro.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/ags_force_loop.o: gravity/ags_force_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

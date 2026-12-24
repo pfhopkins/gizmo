@@ -709,11 +709,11 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         {
             do_kick_for_extra_physics_impl(i, tstart, tend, dt_entr, pp, cell);
 
-#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE || defined(HYDRO_PSEUDOSPECTRAL)
             if(mode == 0)
             {
                 /* Keep VelPred in sync with post-opening-gravity-kick Vel for
-                 * Strang-split gravity + MUSCL-Hancock hydro. */
+                 * Strang-split gravity + MUSCL-Hancock hydro (or the spectral RK step). */
                 cell[i].VelPred = pp[i].Vel;
             }
 #endif

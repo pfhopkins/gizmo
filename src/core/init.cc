@@ -1170,11 +1170,15 @@ void init(void)
 
     All.Ti_Current = 0;
 
+#ifdef HYDRO_PSEUDOSPECTRAL
+    gizmo_pseudospectral_init(); /* the pseudospectral solver owns the static grid: its own lattice check, spacing, cell volume and kernel radius */
+#else
 #ifdef HYDRO_REGULAR_GRID
     init_regular_grid_geometry();
 #endif
 
     if(RestartFlag != 3 && RestartFlag != 5) {setup_smoothinglengths();}
+#endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
     if(RestartFlag != 3 && RestartFlag != 5) {ags_setup_smoothinglengths();}
@@ -1266,10 +1270,12 @@ void init(void)
 
 
 
+#ifndef HYDRO_PSEUDOSPECTRAL
     /* density() handles its own ghost prep/redo internally via ghost_symlist_lifecycle.
        Here we only need the post-density cleanup since no gradients/hydro follow. */
     density();
     if(NTask > 1) {ghost_exchange_cleanup();}
+#endif
 
     /* Seed the per-particle ForceSoftening cache for ALL particles loaded from
      * the IC.  This populates the single-source-of-truth value read by both CPU
@@ -1838,10 +1844,12 @@ void setup_smoothinglengths(void)
     }
 #endif
 
+#ifndef HYDRO_PSEUDOSPECTRAL
     /* density() handles its own ghost prep/redo internally via ghost_symlist_lifecycle.
        Here we only need the post-density cleanup since no gradients/hydro follow. */
     density();
     if(NTask > 1) {ghost_exchange_cleanup();}
+#endif
 }
 
 

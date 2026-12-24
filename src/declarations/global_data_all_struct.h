@@ -857,6 +857,17 @@ struct global_data_all_processes
     double RegularGridCellVol;       /* exact Cartesian cell volume in code units */
     double RegularGridKernelRadius;  /* compact kernel support radius in code units */
 #endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+    int         PseudospectralN[3];
+    double      PseudospectralOrigin[3];
+    double      PseudospectralBoxLen[3];
+    double      PseudospectralDx[3];
+    double      PseudospectralCellVol;
+    double      PseudospectralRho0;
+    double      PseudospectralP0Mean;
+    integertime Pseudospectral_Ti_Current;
+    int         PseudospectralIncompressibleInitialized;
+#endif
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_global_fields.h"
 #endif

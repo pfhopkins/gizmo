@@ -170,7 +170,10 @@ void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
             gr_predict_impl(i, dt_hydrokick, pp, cell); /* predicts VelPred/InternalEnergyPred from the conserved variables (and zeroes HydroAccel/DtInternalEnergy) */
 #endif
             
-#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+#ifdef HYDRO_PSEUDOSPECTRAL
+            /* Static periodic pseudospectral grid: VelPred tracks post-kick Vel; hydro RK4 updates state directly. */
+            cell[i].VelPred = pp[i].Vel + cell[i].HydroAccel * (dt_hydrokick * All.cf_atime);
+#elif HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             /* Static regular Cartesian grid (conserved update): VelPred was already
              * synced to the post-opening-gravity-kick Vel in do_first_halfstep_kick,
              * while MUSCL-Hancock handles the half-step hydrodynamic predictor inside
@@ -203,7 +206,16 @@ void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
             const double gr_volume_before_drift = pp[i].Mass / cell[i].Density;
             const double gr_log_volume_change = cell[i].DtVolume * dt_hydrokick / gr_volume_before_drift;
 #endif
-#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+#ifdef HYDRO_PSEUDOSPECTRAL
+            cell[i].MassTrue = pp[i].Mass;
+            cell[i].Mass     = pp[i].Mass;
+            if(All.PseudospectralCellVol > 0.0) {
+                cell[i].Density = pp[i].Mass / All.PseudospectralCellVol;
+            }
+            (void)dt_gravkick;
+            (void)dt_gravkick_pm;
+            (void)divv_fac;
+#elif HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             pp[i].Mass = cell[i].MassTrue;
             cell[i].Mass = pp[i].Mass;
             if(All.RegularGridCellVol > 0.0) {
@@ -251,7 +263,7 @@ void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
 #endif
             cell[i].Density *= exp(-divv_fac_density);
 #endif
-#endif /* HYDRO_REGULAR_GRID_CONSERVED_UPDATE */
+#endif /* HYDRO_PSEUDOSPECTRAL / HYDRO_REGULAR_GRID_CONSERVED_UPDATE */
             double etmp = cell[i].InternalEnergyPred + cell[i].DtInternalEnergy * dt_entr;
             double u_floor = 0; /* the lowest energy the material's equation of state is valid at (0: none), at the predicted density */
 #ifdef EOS_ANEOS

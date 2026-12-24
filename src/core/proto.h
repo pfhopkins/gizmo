@@ -2186,6 +2186,15 @@ void gizmo_kokkos_finalize(void);
 void gizmo_kokkos_fence(void);   /* best-effort device drain for normal (non-fatal) sync points */
 int  gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes);   /* advisory free/total device memory; 0 = unknown */
 void gizmo_gpu_sync_all(void);
+#ifdef HYDRO_PSEUDOSPECTRAL
+void gizmo_pseudospectral_init(void);
+void gizmo_pseudospectral_hydro_forces(void);
+void gizmo_pseudospectral_advance_to_ti(integertime target_ti);
+void gizmo_pseudospectral_before_first_kick(void);
+void gizmo_pseudospectral_prepare_midstep_snapshot(integertime snap_ti, integertime step_end_ti);
+void gizmo_pseudospectral_restore_after_midstep_snapshot(void);
+void gizmo_pseudospectral_release(void);
+#endif
 #ifdef SUBFIND_HBT /* structure/hbt/hbt_subfind.cc: where SUBFIND_HBT enters begrun, init, run, read_ic and fof */
 void hbt_check_parameters(void);
 void hbt_restart_parameters(double time_between_catalogues);

@@ -573,6 +573,9 @@ Vec3<double> particle_drift_velocity(int i, const struct particle_data *pp, cons
     (void)i; (void)pp; (void)cell;
     return Vec3<double>{0, 0, 0};
 #else
+#ifdef HYDRO_PSEUDOSPECTRAL
+    if(pp[i].Type == 0) {return Vec3<double>{0, 0, 0};}
+#endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME)
     if(pp[i].Type == 0) {return Vec3<double>{(double)cell[i].ParticleVel[0], (double)cell[i].ParticleVel[1], (double)cell[i].ParticleVel[2]};}
 #else
@@ -1158,6 +1161,10 @@ void particle_position_step(Motion &a, double dt_drift, Vec3<double> &fewbody_ki
     }
     else
 #endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+    if(a.stored().Type==0) { /* static Cartesian pseudospectral grid: zero position drift */ }
+    else
+#endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME)
     if(a.stored().Type==0) {advect_mesh_point_body(a, dt_drift);}
     else
@@ -1387,7 +1394,38 @@ static KOKKOS_INLINE_FUNCTION double timestep_gas_courant(int p, double L_partic
     courant_fac = DMIN(courant_fac, ELASTIC_IMPEDANCE_COURANT_MAX); /* the solids' explicit face impedance dissipation is unstable above ~0.27 (constants.h) */
 #endif
     double dt_courant = courant_fac * (L_particle*All.cf_atime) / csnd;
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#ifdef HYDRO_PSEUDOSPECTRAL
+    if(All.PseudospectralDx[0] > 0.0) {
+        const double inv_a = 1.0 / All.cf_atime;
+        const Vec3<double> v_phys{(double)pp[p].Vel[0] * inv_a,
+                                  (double)pp[p].Vel[1] * inv_a,
+                                  (double)pp[p].Vel[2] * inv_a};
+#ifdef HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE
+        double dx_min_phys = MAX_REAL_NUMBER;
+        for(int d = 0; d < NUMDIMS; ++d) {
+            if(All.PseudospectralN[d] > 1 && All.PseudospectralDx[d] > 0.0) {
+                dx_min_phys = DMIN(dx_min_phys, All.PseudospectralDx[d] * All.cf_atime);
+            }
+        }
+        const double vmag = DMAX(sqrt(v_phys.norm_sq()), 1.0e-14);
+        if(dx_min_phys < MAX_REAL_NUMBER) {
+            dt_courant = courant_fac * dx_min_phys / vmag;
+        }
+#else
+        const double cs_eff = cell[p].effective_soundspeed();
+        double rate_sum = 0.0;
+        for(int d = 0; d < NUMDIMS; ++d) {
+            if(All.PseudospectralN[d] > 1 && All.PseudospectralDx[d] > 0.0) {
+                const double dx_phys = All.PseudospectralDx[d] * All.cf_atime;
+                rate_sum += (fabs(v_phys[d]) + cs_eff) / dx_phys;
+            }
+        }
+        if(rate_sum > 0.0) {
+            dt_courant = courant_fac / rate_sum;
+        }
+#endif
+    }
+#elif defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
     if(All.RegularGridDx[0] > 0.0) {
         const double inv_a = 1.0 / All.cf_atime;
         const Vec3<double> v_phys{(double)pp[p].Vel[0] * inv_a,
