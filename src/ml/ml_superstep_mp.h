@@ -84,7 +84,9 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     f.unowned_mhd_rt_fb = true;
 #endif
 #if defined(TURB_DIFF_ENERGY) || defined(TURB_DIFF_VELOCITY) || defined(TURB_DIFF_MASS) || \
-    (defined(TURB_DIFFUSION) && !defined(TURB_DIFF_METALS)) || defined(TURB_DIFF_DYNAMIC) || \
+    (defined(TURB_DIFFUSION) && !defined(TURB_DIFF_METALS)) || \
+    (defined(TURB_DIFF_METALS) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE)) || \
+    defined(TURB_DIFF_DYNAMIC) || \
     defined(CONDUCTION) || defined(VISCOSITY) || defined(METALS_NON_LOCAL_EXCHANGE)
     f.unowned_diff_metals = true;
 #endif
@@ -472,25 +474,35 @@ static inline bool project_collective_conservation_core(
         return false;
     }
     if(allow_kinetic_closure) {
-        /* Radiatively cooled continuous-cut regime (U1 << |E0|): absorb small mechanical residual
-         * (strictly <= 2% of |E0|) via COM-frame velocity scaling v1 = V_c1 + alpha*(v1 - V_c1),
-         * conserving P_tgt and E_tgt to machine precision WITHOUT corrupting cold gas u1! */
-        double loc_trel = 0.0, glob_trel = 0.0;
-        for(int k = 0; k < n_local; k++) {
-            const double rx = v1[k][0] - V_c1[0], ry = v1[k][1] - V_c1[1], rz = v1[k][2] - V_c1[2];
-            loc_trel += 0.5 * m_arr[k] * (rx*rx + ry*ry + rz*rz);
-        }
-        MPI_Allreduce(&loc_trel, &glob_trel, 1, MPI_DOUBLE, MPI_SUM, comm);
-        const double fac2 = (glob_trel > 1.0e-30) ? (1.0 + dE_res / glob_trel) : -1.0;
-        if(fac2 > 0.85 && fac2 < 1.15 && std::isfinite(fac2)) {
-            const double alpha = sqrt(fac2);
+        /* Radiatively cooled continuous-cut regime (U1 << |E0|): permit ONLY tiny quadrature-level
+         * COM-frame mechanical closure (|dE_res| <= 1e-3 |E0| and |fac2 - 1| <= 2e-3, i.e. <= 0.1%
+         * velocity adjustment) so cold gas u1 is not corrupted while NEVER rescuing large errors! */
+        const double rel_e = fabs(dE_res) / (E0_abs + 1.0e-30);
+        if(rel_e <= 1.0e-3) {
+            double loc_trel = 0.0, glob_trel = 0.0;
             for(int k = 0; k < n_local; k++) {
-                for(int d = 0; d < 3; d++) {
-                    v1[k][d] = V_c1[d] + alpha * (v1[k][d] - V_c1[d]);
-                }
+                const double rx = v1[k][0] - V_c1[0], ry = v1[k][1] - V_c1[1], rz = v1[k][2] - V_c1[2];
+                loc_trel += 0.5 * m_arr[k] * (rx*rx + ry*ry + rz*rz);
             }
-            return true;
+            MPI_Allreduce(&loc_trel, &glob_trel, 1, MPI_DOUBLE, MPI_SUM, comm);
+            const double fac2 = (glob_trel > 1.0e-30) ? (1.0 + dE_res / glob_trel) : -1.0;
+            if(fabs(fac2 - 1.0) <= 2.0e-3 && std::isfinite(fac2)) {
+                const double alpha = sqrt(fac2);
+                for(int k = 0; k < n_local; k++) {
+                    for(int d = 0; d < 3; d++) {
+                        v1[k][d] = V_c1[d] + alpha * (v1[k][d] - V_c1[d]);
+                    }
+                }
+                return true;
+            }
         }
+        if(rank_diag == 0) {
+            printf("ML_SS_PROJ_FAIL reason=kin_tol dE_res=%.4e E0=%.4e rel=%.4e T0=%.4e W0=%.4e U0=%.4e T1=%.4e W1=%.4e U1=%.4e Qc=%.4e Ew=%.4e\n",
+                   dE_res, E0, rel_e,
+                   glob_e[0], glob_e[1], glob_e[2], glob_e[3], glob_e[4], glob_e[5], glob_e[6], e_work_target);
+            fflush(stdout);
+        }
+        return false;
     }
     const bool ok_slack = project_gas_energy_slack(
         u1, m_arr, is_gas, n_local, dE_res, u_min, E0_abs, comm);

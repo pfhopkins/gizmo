@@ -949,8 +949,7 @@ void process_wake_ups(void)
 #endif
 #ifdef ML_SUPERSTEP
 	    if(ml_superstep_is_inflight_member(idx_p)) {
-		P[idx_p].wakeup = 0;
-		if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
+		ml_superstep_handle_unexpected_wakeup(idx_p);
 		return;
 	    }
 #endif

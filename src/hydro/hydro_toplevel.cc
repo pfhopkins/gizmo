@@ -468,6 +468,10 @@ void hydro_final_operations_and_cleanup(void)
     } // for (loop over active particles) //
     } // if (!hydro_force_final_gpu())
 
+#ifdef ML_SUPERSTEP
+    ml_superstep_harvest_crosscut_hydro_flux();
+#endif
+
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE /* owners wrote to inactive neighbours too: apply the exchange of every cell touched, then clear it */
     static long long n_floored = 0; static double mass_floored = 0; /* since the last report */
     long long n_fl = 0; double m_fl = 0;

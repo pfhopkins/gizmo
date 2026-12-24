@@ -146,6 +146,9 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
     ctx.ismdc_uvm = nullptr;
 #endif
     ctx.wakeup_dirty = wakeup_sidecar_device_view();   /* global UVM sidecar; kernel marks on wakeup */
+#ifdef ML_SUPERSTEP
+    ctx.ml_crosscut = ml_superstep_get_crosscut_flux_view();
+#endif
     if(ctx.host_only) {
         ctx.TimeBinActive_uvm = new (std::nothrow) int[TIMEBINS];
         ctx.need_wakeup_uvm = new (std::nothrow) int[1];

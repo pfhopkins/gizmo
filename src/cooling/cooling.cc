@@ -1059,15 +1059,26 @@ void cooling_parent_routine(void)
     int N_active = 0;
     int cool_map_on_device = 0;
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && !defined(GALSF_FB_TURNOFF_COOLING)
-    if(n_act_all > 0
+    std::vector<int> cool_act_host;
+    const int *cool_act_src = ActiveParticleList.data();
+    int n_act_dev = (int)n_act_all;
 #ifdef ML_SUPERSTEP
-       && !ml_superstep_has_cooling_suppression()
+    if(n_act_all > 0 && ml_superstep_has_cooling_suppression()) {
+        cool_act_host.reserve(n_act_all);
+        for(size_t k = 0; k < n_act_all; k++) {
+            const int idx_k = ActiveParticleList[k];
+            if(!ml_superstep_is_cooling_suppressed(idx_k)) {cool_act_host.push_back(idx_k);}
+        }
+        cool_act_src = cool_act_host.empty() ? nullptr : cool_act_host.data();
+        n_act_dev    = (int)cool_act_host.size();
+    }
 #endif
+    if(n_act_dev > 0
        && gizmo_particle_storage_device_reads_in_place()
        && !gizmo_gpu_default_space_is_host()
-       && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_act_all))
+       && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_act_dev))
     {
-        const int n_all = (int)n_act_all;
+        const int n_all = n_act_dev;
         if(n_all > g_cool_act_cap) {
             int *nb = (int *) gizmo_gpu_alloc_device((size_t)n_all * sizeof(int), "cool_act_dev");
             if(nb) {
@@ -1088,7 +1099,7 @@ void cooling_parent_routine(void)
             using UmDevInt  = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
             using UmHostCInt = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
             try {
-                Kokkos::deep_copy(ex_f, UmDevInt(g_cool_act_dev, (size_t)n_all), UmHostCInt(ActiveParticleList.data(), (size_t)n_all));
+                Kokkos::deep_copy(ex_f, UmDevInt(g_cool_act_dev, (size_t)n_all), UmHostCInt(cool_act_src, (size_t)n_all));
                 const int *d_act = g_cool_act_dev;
                 int *d_map = g_cool_map_buf;
                 struct particle_data *kp_f = P;
@@ -2932,6 +2943,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     else {
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
             if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
+                if(target < 0) {return -1.0;}
                 PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
                 endrun(10);
                 return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
@@ -2956,6 +2968,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 
             /* crash condition */
             if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
+                if(target < 0) {return -1.0;}
                 if(!gizmo_gpu_device_has_error()) {
                     printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
                 }
@@ -8817,7 +8830,7 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
             CoolingShockDebit sd{};
             double unew = u0;
             if(dt_k > 0.0) {
-                unew = DoCooling(u0, rho_phys, dt_k, ne_g, &ne_eval, 0, &p_tmp, &c_tmp, sd, nullptr);
+                unew = DoCooling(u0, rho_phys, dt_k, ne_g, &ne_eval, -1, &p_tmp, &c_tmp, sd, nullptr);
             }
             if(!isfinite(unew) || !(unew > 0.0)) {
                 ok_all = 0;
