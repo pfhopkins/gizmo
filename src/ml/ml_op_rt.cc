@@ -991,12 +991,24 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             }
         }
         rt_refresh_compact_gradients(P_sub, C_sub, g, &act);
-        rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
         rt_eval_compact_flux_pass(P_sub, C_sub, g, act, cdt, track_ghost_return, ghost_dE);
 
         const bool do_cool_now = (((step + 1) % cool_stride) == 0) || (step == n_pow2 - 1);
         rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, cdt, do_cool_now,
                                           dv_rad_accum, floor_added_band);
+        /* Match native run.cc:1113 -> 1219 order: inject fresh source photons AFTER absorption kick
+         * and BEFORE cooling/photoionization so H0 photons ionize neutral gas instead of being
+         * wiped out by neutral kappa_H0 before cooling ever sees them! */
+        rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
+        for(int i = 0; i < n_core; i++) {
+            if(!act[(size_t)i]) {continue;}
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+#ifdef RT_EVOLVE_FLUX
+                C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
+#endif
+            }
+        }
 
         if(do_cool_now) {
             const int steps_covered = (step == n_pow2 - 1)
@@ -1004,7 +1016,9 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
                                     : cool_stride;
             const double dt_c = (double)steps_covered * dt_base;
             std::fill(cool_dt.begin(), cool_dt.end(), dt_c);
-#ifdef RT_CHEM_PHOTOION
+#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
+            /* Exact native guard from src/core/run.cc:1118: never double-run rt_update_chemistry
+             * when native COOLING already evolves HI/HII/Ne inside cooling_parent_routine()! */
             (void)ml_rt_chem_step_scratch_cells(n_core, P_sub, C_sub, cool_dt.data());
 #endif
 #ifdef COOLING
@@ -2087,8 +2101,10 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 
             for(int km = 0; km < K_macro && all_bands_ok; km++) {
                 rt_refresh_compact_gradients(P_sub, C_sub, graph);
-                /* Apply source injection for macro-step */
-                rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, dt_m);
+                /* Strang-split source injection (0.5*dt_m pre-transport + 0.5*dt_m post-kick before cooling):
+                 * preserves exact 1.0*dt_m conservation while letting cooling/photoionization see fresh H0 photons
+                 * just like native run.cc:1113 -> 1219! */
+                rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, 0.5 * dt_m);
 
                 /* Solve non-IR bands first, IR band last (exact native band ordering, P0-2!) */
                 std::vector<int> band_order;
@@ -2207,7 +2223,17 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                     /* Native single-owner absorption, IR re-emission, flux damping & Eddington update (P0-2) */
                     rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core_glob, all_act, all_dt,
                                                       /*refresh_all_kappas=*/true, dv_rad.data(), floor_added);
-#ifdef RT_CHEM_PHOTOION
+                    /* Second half of Strang-split source injection before photoionization/cooling */
+                    rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, 0.5 * dt_m);
+                    for(int i = 0; i < n_core_glob; i++) {
+                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                            C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+#ifdef RT_EVOLVE_FLUX
+                            C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
+#endif
+                        }
+                    }
+#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
                     (void)ml_rt_chem_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data());
 #endif
 #ifdef COOLING
