@@ -113,9 +113,10 @@ inline bool collective_check_exception(
     return false;
 }
 
-// Compute exact per-rank host and device memory footprint for a replicated
-// Nx x Ny x Nz pseudospectral grid (CK45 stepper + runtime views + host MPI
-// gather staging buffers). Returns false on 64-bit integer overflow.
+// Compute the per-rank host and device memory footprint for a replicated
+// Nx x Ny x Nz pseudospectral grid (CK45 stepper + runtime views + FFT plans +
+// host MPI gather staging buffers + pre-kick and mid-step snapshot backups).
+// Returns false on 64-bit integer overflow.
 bool estimate_pseudospectral_memory_bytes(
     int nx,
     int ny,
@@ -151,6 +152,22 @@ bool estimate_pseudospectral_memory_bytes(
     if (!mul_u64_checked(n_hat,  kCplxViews * sizeof(Kokkos::complex<double>), dev_cplx)) { return false; }
     if (!add_u64_checked(dev_real, dev_cplx, dev_total)) { return false; }
 
+    // FFT plans and grid wavenumber tables, per axis of length N (M = N, or the Bluestein
+    // length, the next power of two >= 2N-1): bit reversal M ints, twiddles M/2 complex,
+    // Bluestein chirp N and kernel M complex, and the k / spectral-derivative / filter
+    // tables, three doubles per mode. Small next to the field views, counted for completeness.
+    {
+        const int n_axis[3] = {nx, ny, nz};
+        for (int d = 0; d < 3; ++d) {
+            const uint64_t N = static_cast<uint64_t>(n_axis[d]);
+            const bool pow2 = ps::detail::is_power_of_two(n_axis[d]);
+            const uint64_t M = pow2 ? N : static_cast<uint64_t>(ps::detail::next_power_of_two(2 * n_axis[d] - 1));
+            uint64_t plan_bytes = M * sizeof(int) + std::max<uint64_t>(1ULL, M / 2) * sizeof(Kokkos::complex<double>) + 3ULL * N * sizeof(double);
+            if (!pow2) { plan_bytes += (N + M) * sizeof(Kokkos::complex<double>); }
+            if (!add_u64_checked(dev_total, plan_bytes, dev_total)) { return false; }
+        }
+    }
+
     // Host staging buffers in gather_global_fields_from_particles + host mirror views:
     //   glob_grid: kGatherComp * n_phys * sizeof(double)
     //   all_vals (NTask > 1): kGatherComp * n_phys * sizeof(double)
@@ -170,6 +187,12 @@ bool estimate_pseudospectral_memory_bytes(
     const uint64_t ngas_u64 = (N_gas > 0) ? static_cast<uint64_t>(N_gas) : 0ULL;
     if (!mul_u64_checked(ngas_u64, kGatherComp * sizeof(double) + sizeof(long long), loc_stage)) { return false; }
     if (!add_u64_checked(host_stage, loc_stage, host_stage)) { return false; }
+
+    // Per-cell host backups: the pre-kick velocities (3 doubles, kept through every step)
+    // and the mid-step snapshot backup of mass, velocity and internal energy (5 doubles).
+    uint64_t backup_stage = 0;
+    if (!mul_u64_checked(ngas_u64, 8ULL * sizeof(double), backup_stage)) { return false; }
+    if (!add_u64_checked(host_stage, backup_stage, host_stage)) { return false; }
 
     if (kExecIsHostSpace) {
         uint64_t host_total = 0;
@@ -1238,6 +1261,8 @@ void gizmo_pseudospectral_prepare_midstep_snapshot(integertime snap_ti, integert
 
     // Scale the full-step first half-kick (dv_kick1 = v_kicked - v0) down to the
     // snapshot sub-interval [t0, snap_ti]: alpha = (snap_ti - t0) / (step_end_ti - t0).
+    // Both partial kicks use the force from the start of the step (no force is evaluated
+    // at snap_ti); this is for output only, the main step is restored afterwards.
     // At snap_ti == t0 (e.g. snapshot 0 at t=0), alpha = 0 so snapshot gets exact v0.
     const double alpha = static_cast<double>(snap_ti - t0) / static_cast<double>(step_end_ti - t0);
     if (have_pre_kick) {

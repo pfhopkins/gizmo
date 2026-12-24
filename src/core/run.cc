@@ -476,6 +476,12 @@ void run(void)
            global, so folding this in here rather than testing it below costs nothing and keeps one
            flag, reduced once, as the single statement of whether a tree is wanted this step. */
         if(GlobNumForceUpdate > All.TreeRebuild_ActiveFraction * All.TotNumPart) {TreeReconstructFlag_local = 1;}
+#if defined(HYDRO_PSEUDOSPECTRAL) && !defined(SELFGRAVITY_OFF)
+        /* The spectral advance above changed every gas cell's mass; a reused tree would keep node masses
+           from before it, so the gravity tree is rebuilt every step (with synchronous timesteps every
+           particle is active, and the default TreeRebuild_ActiveFraction rebuilds it every step anyway). */
+        TreeReconstructFlag_local = 1;
+#endif
         /* Pick up a rebuild raised since the local copy was taken above. The drift/output in between
            can discard the tree (group finding on a snapshot does), and the reduce below overwrites
            the flag with that older copy, which would leave the reuse branch updating a tree that is
