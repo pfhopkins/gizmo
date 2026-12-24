@@ -134,7 +134,7 @@ static uint64_t cool_prev_gen(int op_id)
 {
     MlModelIdentity id{};
     if(op_id >= 0 && ml_engine_get_published_identity(op_id, 0, id)) {
-        return id.model_gen;
+        return id.generation;
     }
     return 0ULL;
 }
@@ -458,9 +458,6 @@ int ml_op_cooling_get_mode(void)
 bool ml_op_cooling_init(void)
 {
     if(g_cool_ctx.op_id >= 0) {return true;}
-    if(!ml_engine_is_initialized()) {
-        if(!ml_engine_init(MPI_COMM_WORLD)) {return false;}
-    }
     MlOperatorSpec op{};
     snprintf(op.name, sizeof(op.name), "ml_op_cooling_6d");
     op.n_slots            = 2;

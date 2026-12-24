@@ -377,7 +377,11 @@ void begrun(void)
                                     __FILE__, __LINE__, __FUNCTION__);
     }
   ml_op_cooling_set_mode(g_ml_cooling_op_mode_param);
-  if(!ml_op_cooling_init())
+  bool need_ml_cool_op = (g_ml_cooling_op_mode_param != 0);
+#ifdef ML_SUPERSTEP
+  if(g_ml_superstep_mode_param == 1) {need_ml_cool_op = true;}
+#endif
+  if(need_ml_cool_op && !ml_op_cooling_init())
     {
       gizmo_request_controlled_stop(7888, "begrun: failed to register ML_OP_COOLING operator",
                                     __FILE__, __LINE__, __FUNCTION__);
