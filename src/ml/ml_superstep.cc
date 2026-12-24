@@ -6961,11 +6961,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(glob_n_in <= 0 || glob_min_in_bin >= TIMEBINS - 1) {return;}
 
     const bool snap_in_run = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE);
+    integertime ti_cap_eff = ti_cap;
+    bool has_hard_cap = snap_in_run;
 #ifdef PMGRID
     /* Stage 4.2C periodic PMGRID alignment: never let a super-step window span past All.PM_Ti_endstep! */
     const int64_t ti_pm_cap = ml_ss_mp::clamp_window_end_for_pmgrid(
-        (int64_t)All.Ti_Current, (int64_t)ti_cap, (int64_t)All.PM_Ti_endstep, allow_modeb);
-    if(ti_pm_cap < (int64_t)ti_cap) {ti_cap = (integertime)ti_pm_cap;}
+        (int64_t)All.Ti_Current, (int64_t)ti_cap_eff, (int64_t)All.PM_Ti_endstep, allow_modeb);
+    if(ti_pm_cap < (int64_t)ti_cap_eff) {ti_cap_eff = (integertime)ti_pm_cap; has_hard_cap = true;}
 #endif
     int max_target_bin = allow_modeb
         ? std::min(TIMEBINS - 1, glob_min_in_bin + g_ml_superstep_max_jump_param)
@@ -6980,7 +6982,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         const integertime ts = GET_INTEGERTIME_FROM_TIMEBIN(b);
         const double dt_try = (double)ts * All.Timebase_interval;
         if(All.MaxSizeTimestep > 0.0 && dt_try > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
-        const bool fits_cap = snap_in_run ? (All.Ti_Current + ts < ti_cap) : (All.Ti_Current + ts <= TIMEBASE);
+        const bool fits_cap = has_hard_cap ? (All.Ti_Current + ts <= ti_cap_eff && (!snap_in_run || All.Ti_Current + ts < ti_cap)) : (All.Ti_Current + ts <= TIMEBASE);
         if(ts > 0 && fits_cap) {
             b_cut = b;
             break;
@@ -9444,7 +9446,7 @@ void ml_superstep_before_discrete_event(int event_kind)
         endrun(7897);
         return;
     }
-    if(po == ML_DEPLOY_POLL_INTERRUPTED) {
+    if(po == ML_DEPLOY_POLL_ROLLED_BACK) {
         if(!ss_project_recovered_state_collective(g_ss_ctx.rec_was_modeb != 0)) {
             gizmo_request_controlled_stop(7897, "ml_superstep: conservation projection failed in event pre-operator drain",
                                           __FILE__, __LINE__, __FUNCTION__);
