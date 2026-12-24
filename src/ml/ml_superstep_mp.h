@@ -474,11 +474,13 @@ static inline bool project_collective_conservation_core(
         return false;
     }
     if(allow_kinetic_closure) {
-        /* Radiatively cooled continuous-cut regime (U1 << |E0|): permit ONLY tiny quadrature-level
-         * COM-frame mechanical closure (|dE_res| <= 1e-3 |E0| and |fac2 - 1| <= 2e-3, i.e. <= 0.1%
-         * velocity adjustment) so cold gas u1 is not corrupted while NEVER rescuing large errors! */
-        const double rel_e = fabs(dE_res) / (E0_abs + 1.0e-30);
-        if(rel_e <= 1.0e-3) {
+        /* Radiatively cooled continuous-cut regime (U1 << |E0|): require intra-core mechanical
+         * residual |dE_res - Ew| <= 2e-3 |E0| AND total |dE_res| <= 5e-3 |E0| AND |fac2 - 1| <= 1e-2
+         * (<= 0.5% velocity adjustment) so real cross-cut energy flux Ew is conserved without
+         * corrupting cold gas u1 or masking large mechanical errors! */
+        const double rel_e    = fabs(dE_res) / (E0_abs + 1.0e-30);
+        const double rel_mech = fabs(dE_res - e_work_target) / (E0_abs + 1.0e-30);
+        if(rel_mech <= 2.0e-3 && rel_e <= 5.0e-3) {
             double loc_trel = 0.0, glob_trel = 0.0;
             for(int k = 0; k < n_local; k++) {
                 const double rx = v1[k][0] - V_c1[0], ry = v1[k][1] - V_c1[1], rz = v1[k][2] - V_c1[2];
@@ -486,7 +488,7 @@ static inline bool project_collective_conservation_core(
             }
             MPI_Allreduce(&loc_trel, &glob_trel, 1, MPI_DOUBLE, MPI_SUM, comm);
             const double fac2 = (glob_trel > 1.0e-30) ? (1.0 + dE_res / glob_trel) : -1.0;
-            if(fabs(fac2 - 1.0) <= 2.0e-3 && std::isfinite(fac2)) {
+            if(fabs(fac2 - 1.0) <= 1.0e-2 && std::isfinite(fac2)) {
                 const double alpha = sqrt(fac2);
                 for(int k = 0; k < n_local; k++) {
                     for(int d = 0; d < 3; d++) {
@@ -497,8 +499,8 @@ static inline bool project_collective_conservation_core(
             }
         }
         if(rank_diag == 0) {
-            printf("ML_SS_PROJ_FAIL reason=kin_tol dE_res=%.4e E0=%.4e rel=%.4e T0=%.4e W0=%.4e U0=%.4e T1=%.4e W1=%.4e U1=%.4e Qc=%.4e Ew=%.4e\n",
-                   dE_res, E0, rel_e,
+            printf("ML_SS_PROJ_FAIL reason=kin_tol dE_res=%.4e E0=%.4e rel=%.4e rel_mech=%.4e T0=%.4e W0=%.4e U0=%.4e T1=%.4e W1=%.4e U1=%.4e Qc=%.4e Ew=%.4e\n",
+                   dE_res, E0, rel_e, rel_mech,
                    glob_e[0], glob_e[1], glob_e[2], glob_e[3], glob_e[4], glob_e[5], glob_e[6], e_work_target);
             fflush(stdout);
         }

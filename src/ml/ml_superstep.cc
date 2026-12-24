@@ -9394,7 +9394,8 @@ static bool measure_and_gate_live_disk_vert_slab(
         const double aH_live = glob_p2[b * 3 + 1] / (Mb * Hb) + vs.sw0_sq[b] / Hb;
         const double aH_mod  = -omb*omb*Hb + gam1*vs.u0_s[b]/Hb + vs.sw0_sq[b]/Hb;
         const double aH_grav = omb * omb * Hb;
-        const bool vert_veto_b = (fabs(aH_live) > 0.35 * aH_grav && (aH_live * aH_mod <= 0.0));
+        const bool vert_veto_b = (fabs(aH_live) > 0.35 * aH_grav && fabs(aH_mod) > 0.35 * aH_grav &&
+                                  (aH_live * aH_mod < 0.0));
         if(vert_veto_b) {
             if(ThisTask == 0) {
                 printf("ML_SUPERSTEP GAS_VERT_THICKNESS_VETO shell=%d aH_live=%.4e aH_mod=%.4e aH_grav=%.4e\n",
@@ -10332,6 +10333,7 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
         const double dt_sub = dt_w / (double)n_csub;
         std::vector<double> u_cur((size_t)ng), ne_cur = ne0, rho_mid((size_t)ng), dt_v((size_t)ng, dt_sub);
         std::vector<double> u_nxt((size_t)ng), ne_nxt((size_t)ng), f_pdv_half((size_t)ng), ratio_v((size_t)ng);
+        std::vector<double> dq_cool((size_t)ng, 0.0);
         for(int g = 0; g < ng; g++) {
             const double u0s = std::max(u_min, u0_g[g]);
             const double uas = std::max(u_min, u_adiab_g[g]);
@@ -10352,13 +10354,15 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
                 return false;
             }
             for(int g = 0; g < ng; g++) {
+                /* Exact radiated cooling energy on this Strang substep (u_cooled - u_half) */
+                dq_cool[(size_t)g] += (u_nxt[(size_t)g] - u_cur[(size_t)g]);
                 u_cur[(size_t)g]  = std::max(u_min, u_nxt[(size_t)g] * f_pdv_half[(size_t)g]);
                 ne_cur[(size_t)g] = ne_nxt[(size_t)g];
             }
         }
         for(int g = 0; g < ng; g++) {
             u1_out[g]  = u_cur[(size_t)g];
-            duc_out[g] = u_cur[(size_t)g] - u_adiab_g[g];
+            duc_out[g] = dq_cool[(size_t)g];
             ne1_out[g] = ne_cur[(size_t)g];
         }
         return true;
@@ -10384,6 +10388,7 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
     const double l_dt = log((dt_sub + 1.0e-12) / std::max(1.0e-12, c->cool_ref_dt));
     (void)r0_g;
     std::vector<double> u_cur((size_t)ng), ne_cur((size_t)ng), f_pdv_half((size_t)ng), ratio_v((size_t)ng);
+    std::vector<double> dq_cool((size_t)ng, 0.0);
     for(int g = 0; g < ng; g++) {
         const double u0s = std::max(u_min, u0_g[g]);
         const double uas = std::max(u_min, u_adiab_g[g]);
@@ -10437,6 +10442,7 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
                     is_ood[(size_t)g] = 1u; continue;
                 }
                 const double u_cooled = ml_ss_mp::mp_cool_xi_to_u(yout[0], u_min);
+                dq_cool[(size_t)g] += (u_cooled - u_half[(size_t)g]);
                 u_cur[(size_t)g]  = std::max(u_min, u_cooled * f_pdv_half[(size_t)g]);
                 ne_cur[(size_t)g] = std::max(0.0, std::min(1.5, yout[1]));
             }
@@ -10464,6 +10470,7 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
             }
             for(int q = 0; q < no; q++) {
                 const int g = ood_g[(size_t)q];
+                dq_cool[(size_t)g] += (ou1[(size_t)q] - u_half[(size_t)g]);
                 u_cur[(size_t)g]  = std::max(u_min, ou1[(size_t)q] * f_pdv_half[(size_t)g]);
                 ne_cur[(size_t)g] = one1[(size_t)q];
             }
@@ -10471,7 +10478,7 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
     }
     for(int g = 0; g < ng; g++) {
         u1_out[g]  = u_cur[(size_t)g];
-        duc_out[g] = u_cur[(size_t)g] - u_adiab_g[g];
+        duc_out[g] = dq_cool[(size_t)g];
         ne1_out[g] = ne_cur[(size_t)g];
     }
     return true;
