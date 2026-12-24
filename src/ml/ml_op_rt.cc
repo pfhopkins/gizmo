@@ -967,7 +967,8 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
                               bool track_ghost_return,
                               std::vector<double> &ghost_dE,
                               double *dv_rad_accum,
-                              double *floor_added_band)
+                              double *floor_added_band,
+                              bool enable_cooling = true)
 {
     const int n_core = g.n_core;
     if(n_core <= 0 || !(dt_seg > 0.0)) {return 0;}
@@ -1058,7 +1059,7 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             }
         }
 
-        const bool do_cool_now = (((step + 1) % cool_stride) == 0) || (step == n_pow2 - 1);
+        const bool do_cool_now = enable_cooling && ((((step + 1) % cool_stride) == 0) || (step == n_pow2 - 1));
         rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, cdt, do_cool_now,
                                           dv_rad_accum, floor_added_band);
         /* Match native run.cc order: inject fresh source photons after absorption kick and before cooling */
@@ -2958,10 +2959,22 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {e0_band[kf] += (double)Cs[i].Rad_E_gamma[kf];}
         }
 
+        const double saved_cfl = All.CourantFac;
+        if(!(All.CourantFac > 0.0)) {All.CourantFac = 0.4;}
+        double dt_min_fine = 1.0e30, dt_max_coarse = 0.0;
+        for(int i = 0; i < nc; i++) {
+            const double dti = rt_cell_native_dt(i, Ps, Cs);
+            if(dti < dt_min_fine)   {dt_min_fine = dti;}
+            if(dti > dt_max_coarse) {dt_max_coarse = dti;}
+        }
+        const double dt_seg_test = 6.0 * dt_min_fine; /* guarantees n_pow2=8 and multi-level strides 1/2/4! */
+
         std::vector<MlRtSrcWire> no_srcs;
         std::vector<double> zero_du((size_t)nc, 0.0), ghost_dE, dv_r((size_t)nc * 3u, 0.0);
         double fl_add[N_RT_FREQ_BINS] = {0.0};
-        const int ns = rt_run_c2a_segment(Ps, Cs, gr, no_srcs, zero_du, 5.0e-6, true, ghost_dE, dv_r.data(), fl_add);
+        const int ns = rt_run_c2a_segment(Ps, Cs, gr, no_srcs, zero_du, dt_seg_test, true, ghost_dE,
+                                          dv_r.data(), fl_add, /*enable_cooling=*/false);
+        All.CourantFac = saved_cfl;
 
         double max_rel_pos = 0.0, max_ghost_abs = 0.0;
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -2986,7 +2999,8 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         for(int i = 0; i < nc; i++) {s_asym[(size_t)i] = ((i % 4) < 2) ? 1 : 4;}
         std::vector<double> reg_good((size_t)nc * (size_t)N_RT_FREQ_BINS, 0.0);
         std::vector<double> reg_df((size_t)nc * (size_t)N_RT_FREQ_BINS * 3u, 0.0), reg_ir((size_t)nc, 0.0), g_tmp;
-        rt_eval_compact_flux_register_step(Ps, Cs, gr, s_asym, 0, 2.5e-7, reg_good, reg_df, reg_ir, false, g_tmp);
+        const double dt_neg = (ns > 0) ? (dt_seg_test / (double)ns) : dt_min_fine;
+        rt_eval_compact_flux_register_step(Ps, Cs, gr, s_asym, 0, dt_neg, reg_good, reg_df, reg_ir, false, g_tmp);
         /* Deliberately drop coarse-cell side of cross-interface flux (mimicking old one-sided gather on step 1) */
         double sum_unpaired = 0.0;
         for(int i = 0; i < nc; i++) {
@@ -2994,11 +3008,12 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         }
         const double rel_neg = std::fabs(sum_unpaired) / std::max(1.0e-30, e0_band[0]);
 
-        const bool ml_ok = (ns >= 2) && (max_rel_pos < 1.0e-13) && (max_ghost_abs > 0.0) && (rel_neg > 1.0e-4);
+        const bool ml_ok = (ns >= 4) && (dt_max_coarse > 2.5 * dt_min_fine) &&
+                           (max_rel_pos < 1.0e-13) && (max_ghost_abs > 0.0) && (rel_neg > 1.0e-4);
         if(!ml_ok) {all_ok = false;}
         if(rank == 0) {
-            printf("ML_OP_RT_UNIT_C2A_MULTILEVEL ok=%d ns=%d max_rel_dE=%.3e ghost_flux=%.3e neg_unpaired_rel=%.3e\n",
-                   ml_ok ? 1 : 0, ns, max_rel_pos, max_ghost_abs, rel_neg);
+            printf("ML_OP_RT_UNIT_C2A_MULTILEVEL ok=%d ns=%d dt_ratio=%.2f max_rel_dE=%.3e ghost_flux=%.3e neg_unpaired_rel=%.3e\n",
+                   ml_ok ? 1 : 0, ns, dt_max_coarse / std::max(1.0e-30, dt_min_fine), max_rel_pos, max_ghost_abs, rel_neg);
         }
     }
 
