@@ -507,6 +507,7 @@ KOKKOS_INLINE_FUNCTION double srm_device_grown_reach(double grown)
 struct SrmBuildLeaf {
     int node, owner;
     float widen, growth;
+    int excluded = 0;
 };
 
 KOKKOS_INLINE_FUNCTION float srm_device_round(double x, bool up)
@@ -561,6 +562,93 @@ struct SrmDeviceMember {
     double test;
     float reach;
 };
+
+struct SrmContributionMember {
+    MyIDType id = 0, child = 0;
+    decltype(particle_data::ID_generation) generation = 0;
+    int leaf = -1, type = -1;
+    double pos[3] = {}, test = -1.;
+    float reach = -1.;
+};
+
+KOKKOS_INLINE_FUNCTION bool srm_same_contribution_member(const SrmContributionMember &a,
+                                                         const SrmContributionMember &b)
+{
+    if(a.leaf != b.leaf) {return false;}
+    if(a.leaf < 0) {return true;}
+    return a.id == b.id && a.child == b.child && a.generation == b.generation && a.type == b.type
+        && a.pos[0] == b.pos[0] && a.pos[1] == b.pos[1] && a.pos[2] == b.pos[2]
+        && a.test == b.test && a.reach == b.reach;
+}
+
+KOKKOS_INLINE_FUNCTION bool srm_same_contribution_top(const TopTreeWalkNode &a, const TopTreeWalkNode &b)
+{
+    return a.center[0] == b.center[0] && a.center[1] == b.center[1] && a.center[2] == b.center[2]
+        && a.half_len == b.half_len && a.half_enclose == b.half_enclose
+        && a.leaf == b.leaf && a.next_rel == b.next_rel && a.sib_rel == b.sib_rel;
+}
+
+KOKKOS_INLINE_FUNCTION void srm_update_contribution_member(SrmContributionMember *proof, int *dirty,
+                                                           int p, const SrmContributionMember &current)
+{
+    if(dirty) {
+        const auto old = proof[p];
+        if(!srm_same_contribution_member(old, current)) {
+            if(old.leaf >= 0) {Kokkos::atomic_exchange(&dirty[old.leaf], 1);}
+            if(current.leaf >= 0 && current.leaf != old.leaf) {Kokkos::atomic_exchange(&dirty[current.leaf], 1);}
+        }
+    }
+    proof[p] = current;
+}
+
+static constexpr size_t SRM_CONTRIBUTION_CACHE_CAP_BYTES = 128ULL * 1024 * 1024;
+
+struct SrmContributionCache {
+    SrmBuildBuffer<SrmContributionMember> members;
+    SrmBuildBuffer<TopTreeWalkNode> top;
+    SrmBuildBuffer<SourceReachEntry> entries;
+    std::vector<SrmBuildLeaf> leaves;
+    uint64_t layout = 0;
+    integertime tick = -1;
+    int n_members = 0, n_top = 0, n_entries = 0;
+    bool resident_top = false;
+    bool valid = false, packed = false;
+
+    void release()
+    {
+        valid = packed = false;
+        members.release();
+        top.release();
+        entries.release();
+        std::vector<SrmBuildLeaf>().swap(leaves);
+        n_entries = 0;
+    }
+
+    bool fits(int np, int ntop, int records) const
+    {
+        if(GizmoRanksPerGpu <= 0) {return false;}
+        const size_t bytes = std::max((size_t)np, members.capacity) * sizeof(SrmContributionMember)
+                           + std::max((size_t)ntop, top.capacity) * sizeof(TopTreeWalkNode)
+                           + std::max((size_t)records, entries.capacity) * sizeof(SourceReachEntry);
+        return bytes <= SRM_CONTRIBUTION_CACHE_CAP_BYTES / (size_t)GizmoRanksPerGpu && gizmo_gpu_let_hbm_fits(0);
+    }
+};
+
+static SrmContributionCache g_srm_contributions;
+
+template<class EntryAt>
+KOKKOS_INLINE_FUNCTION int srm_contribution_lower_bound(int n, uint64_t key,
+                                                       const SrmDeviceCandidates &walk, const EntryAt &at)
+{
+    int first = 0;
+    while(first < n) {
+        const int mid = first + (n - first) / 2;
+        const auto &e = at(mid);
+        if(walk.key(e.t_leaf, e.u_leaf) < key) {first = mid + 1;}
+        else {n = mid;}
+    }
+    return first;
+}
 
 KOKKOS_INLINE_FUNCTION int srm_device_source(uint64_t key) {return (key >> SRM_DEVICE_KEY_BITS) & SRM_DEVICE_KEY_MASK;}
 KOKKOS_INLINE_FUNCTION int srm_device_dest(uint64_t key) {return key & SRM_DEVICE_KEY_MASK;}
@@ -1037,10 +1125,26 @@ enum SrmDeviceListDecline : unsigned {
     SRM_DEC_WIDE        = 1u << 11,
 };
 
+struct SrmDeviceListTiming {
+    double gather_cover = 0., candidate_enum = 0., route_index = 0., d2h_counts = 0.;
+    int reused = 0;
+    bool reuse_probed = false, reuse_declined = false;
+    bool seed_offered = false, seed_saved = false;
+
+    void finish(double &part, double &from)
+    {
+        const double now = MPI_Wtime();
+        part += now - from;
+        from = now;
+    }
+};
+
 unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> &send_offsets,
                                std::vector<int> &aborted_ids, const SourceReachEntry *&device_outgoing,
-                               double deadline, const TopTreeWalkNode *resident_top, long long &n_pairs)
+                               double deadline, const TopTreeWalkNode *resident_top, long long &n_pairs,
+                               SrmDeviceListTiming &timing, bool cache_admitted)
 {
+    double part_start = MPI_Wtime();
     if(!srm_device_build_available()) {return SRM_DEC_UNAVAILABLE;}
     ForcePublishedGpuTree tree{};
     if(!force_tree_published_gpu_view(tree)) {return SRM_DEC_TREE_VIEW;}
@@ -1066,7 +1170,8 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
     SrmWideScratch wide_scratch;
     SrmBuildBuffer<uint64_t> pairs;
     SrmBuildBuffer<long long> tile_offsets;
-    SrmBuildBuffer<SourceReachEntry> bounds;
+    SrmBuildBuffer<SourceReachEntry> bounds, retained;
+    SrmBuildBuffer<int> dirty_flags, combined_order;
     const SrmBuildCompletion complete{exec, deadline};
     unsigned stage = SRM_DEC_INIT;
     const auto decline = [&]() -> unsigned {return complete.expired() ? SRM_DEC_DEADLINE : stage;};
@@ -1082,6 +1187,30 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             const int off = DomainNodeIndex[t] - All.TreeNodeIndexBase;
             if(off < 0 || off >= ntop) {return SRM_DEC_TREE_VIEW;}
             leaf_host[t] = {off, DomainTask[t], g_widen_allowed[t], g_growth_allowed[t]};
+        }
+        auto &cache = g_srm_contributions;
+        const auto layout = particle_arena::layout_stamp().generation;
+        const auto tick = All.Ti_Current;
+        bool reuse = cache_admitted && cache.resident_top == (resident_top != nullptr);
+        timing.reuse_probed = cache_admitted;
+        cache.valid = cache.packed = false;
+        for(int t = 0; reuse && t < nl; ++t) {
+            reuse = cache.leaves[t].node == leaf_host[t].node && cache.leaves[t].owner == leaf_host[t].owner;
+        }
+        // A same-tick refresh is only considered for a substantial active
+        // population. Once its one-shot check is consumed, keep no new seed.
+        const bool may_seed = g_tree_ti == tick && All.TotNumPart > 0
+            && (long long) GlobNumForceUpdate * SRM_STALE_REFRESH_ACTIVE_INV_FRAC >= (long long) All.TotNumPart;
+        timing.seed_offered = may_seed;
+        const bool capture = (reuse || may_seed) && cache.fits(np, ntop, reuse ? cache.n_entries : 0)
+            && cache.members.reserve(np, "srm_contribution_members")
+            && cache.top.reserve(ntop, "srm_contribution_top");
+        if(!capture) {cache.release();}
+        reuse = reuse && capture && dirty_flags.reserve((size_t)nl + 1, "srm_contribution_dirty")
+            && retained.reserve(cache.n_entries, "srm_contribution_retained");
+        timing.reuse_declined = cache_admitted && !reuse;
+        if(reuse) {
+            for(int t = 0; t < nl; ++t) {leaf_host[t].excluded = cache.leaves[t].excluded;}
         }
         if((!resident_top && !gizmo_gpu_copy_to_device_staged(top.data, g_top_walk.data(), size_t(ntop) * sizeof(TopTreeWalkNode)))
            || !gizmo_gpu_copy_to_device_staged(leaves.data, leaf_host.data(), size_t(nl) * sizeof(SrmBuildLeaf))) {return decline();}
@@ -1101,13 +1230,30 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         const auto *pp = P;
         const integertime ti = All.Ti_Current;
         const double max_radius = All.MaxKernelRadius, scale = g_scale_max;
+        auto *proof = capture ? cache.members.data : nullptr;
+        int *dirty = reuse ? dirty_flags.data : nullptr;
+        if(reuse) {
+            Kokkos::deep_copy(exec, SrmBuildView<int>(dirty, (size_t)nl + 1), 0);
+            const auto *prior_top = cache.top.data;
+            Kokkos::parallel_for("srm_validate_contribution_top", SrmRange(exec, 0, ntop), KOKKOS_LAMBDA(int node) {
+                if(!srm_same_contribution_top(prior_top[node], walk.top[node])) {
+                    Kokkos::atomic_exchange(&dirty[nl], 1);
+                }
+            });
+            Kokkos::parallel_for("srm_excluded_contributions", SrmRange(exec, 0, nl), KOKKOS_LAMBDA(int leaf) {
+                dirty[leaf] = leaf_data[leaf].excluded;
+            });
+        }
         Kokkos::deep_copy(exec, SrmBuildView<int>(d_error, 1), 0);
         Kokkos::deep_copy(exec, SrmBuildView<int>(d_rank_counts, nranks), 0);
         Kokkos::deep_copy(exec, SrmBuildView<double>(d_max, nl), -1.0);
         Kokkos::parallel_for("srm_member_inputs", SrmRange(exec, 0, np), KOKKOS_LAMBDA(int p) {
             covered[p] = -1.0f;
             d_mem[p].test = -1.0;
-            if(father[p] < 0 || !(pp[p].Mass > 0)) {return;}
+            if(father[p] < 0 || !(pp[p].Mass > 0)) {
+                if(proof) {srm_update_contribution_member(proof, dirty, p, {});}
+                return;
+            }
             const int t = membership[p], type = pp[p].Type;
             /* Whole-tree publication requires owned attachments for live local members. */
             if(t < 0 || t >= nl || type < 0 || type >= 6 || leaf_data[t].owner != rank) {
@@ -1130,11 +1276,39 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             }
             covered[p] = srm_device_round(h, false);
             d_mem[p] = {test, srm_device_round(h, true)};
+            if(proof) {
+                const auto &part = pp[p];
+                const SrmContributionMember current{part.ID, part.ID_child_number, part.ID_generation, t, type,
+                    {(double)part.Pos[0], (double)part.Pos[1], (double)part.Pos[2]}, test, d_mem[p].reach};
+                srm_update_contribution_member(proof, dirty, p, current);
+            }
             Kokkos::atomic_max(&d_max[t], test);
         });
+        // Host phase boundaries add no device wait. Any queued work is
+        // charged at the next existing completion boundary.
+        int n_retained = 0;
+        if(reuse) {
+            const auto *previous = cache.entries.data;
+            auto *selected = retained.data;
+            Kokkos::parallel_scan("srm_filter_contribution_cache", SrmRange(exec, 0, cache.n_entries),
+                KOKKOS_LAMBDA(int i, int &sum, bool final) {
+                    const auto &e = previous[i];
+                    if(dirty[nl] || dirty[e.t_leaf]) {return;}
+                    if(final) {selected[sum] = e;}
+                    ++sum;
+                }, n_retained);
+            if(!complete("srm_filter_contribution_cache", cache.n_entries)) {return decline();}
+            if(!n_retained || 2LL * n_retained < cache.n_entries) {
+                timing.reuse_declined = true;
+                n_retained = 0;
+            }
+        }
+        timing.reused = n_retained;
+        timing.finish(timing.gather_cover, part_start);
         Kokkos::parallel_for("srm_count_candidates", SrmRange(exec, 0, nl), KOKKOS_LAMBDA(int t) {
             d_counts[t] = 0;
             d_wide[t] = 0;
+            if(n_retained && !dirty[t]) {return;}
             const int count = walk.walk(t, nullptr);
             if(count < 0 || (count > 0 && (counts[t] <= 0 || starts[t] < 0 || starts[t] > np - counts[t]))) {
                 Kokkos::atomic_exchange(d_error, 1);
@@ -1159,9 +1333,10 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         int error = 0;
         if(!complete("srm_count_candidates", nl) ||
            !gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error)) || error) {return decline();}
+        timing.finish(timing.candidate_enum, part_start);
         if(n_pairs > INT_MAX) {return SRM_DEC_PAIRS_CAP;}
         if(complete.expired()) {return SRM_DEC_DEADLINE;}
-        if(n_normal == 0 && n_wide == 0) {
+        if(n_normal == 0 && n_wide == 0 && n_retained == 0) {
             device_outgoing = nullptr;
             return 0;
         }
@@ -1267,7 +1442,9 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             if(!built || n_normal > INT_MAX - wide_bounds.size) {return decline();}
         }
         const int n_wide_bounds = wide_bounds.size;
-        const int n_bounds = n_normal + n_wide_bounds;
+        const int n_fresh = n_normal + n_wide_bounds;
+        if(n_retained > INT_MAX - n_fresh) {return SRM_DEC_PAIRS_CAP;}
+        const int n_bounds = n_fresh + n_retained;
         if(n_bounds == 0) {
             if(!gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error)) || error) {return decline();}
             device_outgoing = nullptr;
@@ -1276,13 +1453,13 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         const auto *d_wide_bounds = wide_bounds.bounds.data;
         auto *d_order = merge_order.data;
         if(n_normal > 0 && n_wide_bounds > 0) {
-            if(!merge_order.reserve(n_bounds, "srm_merge_order")) {return decline();}
+            if(!merge_order.reserve(n_fresh, "srm_merge_order")) {return decline();}
             d_order = merge_order.data;
             const auto *wide_keys = wide_bounds.keys.data;
             /* The streams have disjoint source leaves. Each row's merged
              * position is its own index plus the number of smaller keys
              * in the other stream. Preserve rank/source/destination order. */
-            Kokkos::parallel_for("srm_merge_bounds", SrmRange(exec, 0, n_bounds), KOKKOS_LAMBDA(int i) {
+            Kokkos::parallel_for("srm_merge_bounds", SrmRange(exec, 0, n_fresh), KOKKOS_LAMBDA(int i) {
                 if(i < n_normal) {
                     d_order[i + srm_lower_bound(wide_keys, n_wide_bounds, d_pairs[i])] = i;
                 } else {
@@ -1291,9 +1468,32 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                 }
             });
         }
-        const auto bound_at = KOKKOS_LAMBDA(int i) -> const SourceReachEntry & {
+        const auto fresh_at = KOKKOS_LAMBDA(int i) -> const SourceReachEntry & {
             const int j = d_order ? d_order[i] : i;
             return j < n_normal ? d_bounds[j] : d_wide_bounds[j - n_normal];
+        };
+        const auto *cached = retained.data;
+        const auto cached_at = KOKKOS_LAMBDA(int i) -> const SourceReachEntry & {return cached[i];};
+        int *combined = nullptr;
+        if(n_fresh && n_retained) {
+            if(!combined_order.reserve(n_bounds, "srm_contribution_merge")) {return decline();}
+            combined = combined_order.data;
+            Kokkos::parallel_for("srm_merge_contributions", SrmRange(exec, 0, n_bounds), KOKKOS_LAMBDA(int i) {
+                if(i < n_fresh) {
+                    const auto &e = fresh_at(i);
+                    const int before = srm_contribution_lower_bound(n_retained, walk.key(e.t_leaf, e.u_leaf), walk, cached_at);
+                    combined[i + before] = i;
+                } else {
+                    const int j = i - n_fresh;
+                    const auto &e = cached_at(j);
+                    const int before = srm_contribution_lower_bound(n_fresh, walk.key(e.t_leaf, e.u_leaf), walk, fresh_at);
+                    combined[j + before] = i;
+                }
+            });
+        }
+        const auto bound_at = KOKKOS_LAMBDA(int i) -> const SourceReachEntry & {
+            const int j = combined ? combined[i] : i;
+            return j < n_fresh ? fresh_at(j) : cached_at(j - n_fresh);
         };
         /* Exact post-filter surviving destination counts per source leaf: abort ONLY
          * leaves whose true surviving hit count exceeds SRM_BUILD_MAX_DESTS_PER_LEAF,
@@ -1319,9 +1519,11 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         }, n_entries);
         if(!complete("srm_scan_outgoing", n_bounds) ||
            !gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error)) || error) {return decline();}
+        timing.finish(timing.route_index, part_start);
         stage = SRM_DEC_OUTPUT;
         std::vector<int> hit_counts(nl);
         if(!gizmo_gpu_copy_from_device_staged(hit_counts.data(), d_counts, size_t(nl) * sizeof(int))) {return decline();}
+        timing.finish(timing.d2h_counts, part_start);
         for(const auto &own : g_own) {
             if(hit_counts[own.leaf] > SRM_BUILD_MAX_DESTS_PER_LEAF) {aborted_ids.push_back(own.leaf);}
         }
@@ -1333,16 +1535,42 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             if(off >= 0) {out[off] = bound_at(i);}
         });
 
-        if(!complete("srm_pack_outgoing", n_entries) ||
-           !gizmo_gpu_copy_from_device_staged(send_counts.data(), d_rank_counts, size_t(nranks) * sizeof(int))) {return decline();}
+        // Do not snapshot into the MPI-direct allocation. The previous cache
+        // has already been filtered into retained scratch before this reserve.
+        const bool save = may_seed && capture && n_entries > 0 && cache.fits(np, ntop, n_entries)
+            && cache.entries.reserve(n_entries, "srm_contribution_entries");
+        if(save) {
+            Kokkos::deep_copy(exec, SrmBuildView<TopTreeWalkNode>(cache.top.data, ntop),
+                SrmBuildView<const TopTreeWalkNode>(walk.top, ntop));
+            Kokkos::deep_copy(exec, SrmBuildView<SourceReachEntry>(cache.entries.data, n_entries),
+                SrmBuildView<const SourceReachEntry>(out, n_entries));
+        }
+        if(!complete("srm_pack_outgoing", n_entries)) {return decline();}
+        timing.finish(timing.route_index, part_start);
+        if(!gizmo_gpu_copy_from_device_staged(send_counts.data(), d_rank_counts, size_t(nranks) * sizeof(int))) {return decline();}
+        timing.finish(timing.d2h_counts, part_start);
         int byte_offset = 0;
         for(int r = 0; r < nranks; ++r) {
             send_offsets[r] = byte_offset;
             send_counts[r] *= (int) sizeof(SourceReachEntry);
             byte_offset += send_counts[r];
         }
+        if(complete.expired()) {return SRM_DEC_DEADLINE;}
+        if(save) {
+            for(auto &leaf : leaf_host) {leaf.excluded = 0;}
+            for(const int leaf : aborted_ids) {leaf_host[leaf].excluded = 1;}
+            cache.leaves = std::move(leaf_host);
+            cache.tick = tick;
+            cache.layout = layout;
+            cache.resident_top = resident_top != nullptr;
+            cache.n_members = np;
+            cache.n_top = ntop;
+            cache.n_entries = n_entries;
+            cache.packed = true;
+            timing.seed_saved = true;
+        }
         device_outgoing = out;
-        return complete.expired() ? SRM_DEC_DEADLINE : 0u;
+        return 0;
     } catch(...) {
         try {exec.fence("srm device build recovery");} catch(...) {
             gizmo_fatal_fast_exit(90009201, "SRM envelope build recovery fence failed");
@@ -2226,6 +2454,7 @@ void release_all(void)
  * the map is off until the corridor imbalance again exceeds both that cost and the imbalance it was wanted at. */
 void build_failed(int vote, double t_call, unsigned dec_mask = 0)
 {
+    g_srm_contributions.release();
     if(dec_mask && ThisTask == 0) {
         printf("..srm_build_split build_failed dec_mask=0x%03x\n", dec_mask);
     }
@@ -2244,7 +2473,7 @@ void build_failed(int vote, double t_call, unsigned dec_mask = 0)
 inline long long vote_us(double t) {return (t > 0) ? (long long) (t * 1.0e6) : 0;}
 
 /* Build the map now at All.Ti_Current (collective; caller already verified g_wanted). */
-void build_now(int usable)
+void build_now(int usable, bool try_contributions = false)
 {
     /* Retain only addresses that may be registered in an MPI IPC cache. */
     struct UnexposedWireCleanup {
@@ -2261,7 +2490,8 @@ void build_now(int usable)
     g_recv_host_ready.store(true, std::memory_order_relaxed);
     const double t_call = MPI_Wtime();
     const double t_wall0 = wall_seconds();
-    double t_lists_start = 0.0, t_device_attempt = 0.0;
+    double t_lists_start = 0.0, t_device_attempt = 0.0, t_decline_vote = 0.0;
+    SrmDeviceListTiming device_timing;
     double t_stage_done = 0.0, t_lists_done = 0.0, t_top_done = 0.0, t_cov_done = 0.0;
     /* each vote: 2 = go on, 1 = not possible on this tree, 0 = failed (build_failed); MPI_MIN takes the worst */
     int ok = (usable && NTopleaves > 0 && All.TreeNodeIndexBase > 0 && Nodes != NULL && Nextnode != NULL) ? 2 : 1;
@@ -2273,8 +2503,15 @@ void build_now(int usable)
     const ModeBHostTreeView *hv = ok == 2 ? mode_b_host_tree_view_if_ready() : nullptr;
     const double t_view_done = MPI_Wtime();
     double top_host_view = 0, lists_host_view = 0;
-    int ok_all = 0;
-    MPI_Allreduce(&ok, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    const auto &cache = g_srm_contributions;
+    const bool can_reuse = try_contributions && cache.valid && cache.tick == All.Ti_Current
+        && cache.layout == particle_arena::layout_stamp().generation
+        && cache.n_members == NumPart && cache.n_top == NTopnodes && cache.leaves.size() == (size_t)NTopleaves
+        && cache.n_entries > 0;
+    const int admission[2] = {ok, can_reuse};
+    int all_admission[2] = {};
+    MPI_Allreduce(admission, all_admission, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    int ok_all = all_admission[0];
     if(ok_all < 2) {build_failed(ok_all, t_call); return;}
 
     tree_lifetime_ensure();   /* collective, rank-uniform here: run before any fallible local setup */
@@ -2438,17 +2675,21 @@ void build_now(int usable)
             const double deadline = g_off_vol_censored ? t_wall0 + DMAX(4.0 * g_tb_local, 5.0) : -1.0;
             local_decline = srm_device_build_lists(send_counts, send_offsets, aborted_ids,
                                                    device_outgoing, deadline, top_resident ? device_top.walk : nullptr,
-                                                   local_pairs);
+                                                   local_pairs, device_timing, all_admission[1] != 0);
         } catch(const std::bad_alloc &) {}
+        t_device_attempt = MPI_Wtime() - t_lists_start;
     }
     device_top.release();
     t_lists_done = MPI_Wtime();
-    t_device_attempt = t_lists_done - t_lists_start;
     if(device_backend) {
         MPI_Allreduce(&local_decline, &dec_mask, 1, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
+        t_decline_vote = MPI_Wtime() - t_lists_done;
         device_lists = dec_mask == 0;
     }
-    if(!device_lists) {g_srm_device_outgoing.release_unexposed();}
+    if(!device_lists) {
+        g_srm_device_outgoing.release_unexposed();
+        g_srm_contributions.release();
+    }
     try {
         if(!device_lists && ok == 2) {
             aborted_ids.clear();
@@ -2531,6 +2772,7 @@ void build_now(int usable)
 
     /* every rank agrees before any data moves: one rank that could not build its lists turns the map off everywhere; the
        same vote carries the largest count of leaves a rank left on the node bound for their fan-out */
+    const double t_pre_count = MPI_Wtime();
     const int n_aborted = (int) aborted_ids.size();
     {
         int vote[2] = {ok, -n_aborted}, vote_all[2] = {0, 0};
@@ -2541,7 +2783,9 @@ void build_now(int usable)
     }
     long long ab_total = 0;
     for(int r = 0; r < NTask; r++) {ab_offsets[r] = (ab_total < (long long) INT_MAX) ? (int) ab_total : INT_MAX; ab_total += ab_counts[r];}
+    const double t_count_start = MPI_Wtime();
     MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    const double t_count_end = MPI_Wtime();
     long long recv_bytes = 0;
     for(int r = 0; r < NTask; r++) {
         recv_offsets[r] = (int) recv_bytes;
@@ -2781,29 +3025,70 @@ void build_now(int usable)
     g_decay_use_seq = 0;
     const double t_build = MPI_Wtime() - t_call;
     g_b_local = g_map_this_tree ? g_b_local + t_build : t_build;   /* every map build of this tree (moment refreshes too) */
-    const double list_work = device_lists ? 0.0 : t_device_attempt + t_lists_done - t_stage_done;
-    double times[5] = {g_b_local, list_work, -list_work, t_exchange_done - t_counts_done, (double) local_pairs}, maxima[5];
-    MPI_Allreduce(times, maxima, 5, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    const double list_work = device_lists ? 0.0 : t_lists_done - t_stage_done;
+    const double times[] = {g_b_local, list_work, -list_work, t_exchange_done - t_counts_done,
+                            (double) local_pairs, t_device_attempt, -t_device_attempt,
+                            device_timing.reuse_declined ? 1. : 0., (double) device_timing.reused};
+    double maxima[sizeof(times) / sizeof(times[0])];
+    MPI_Allreduce(times, maxima, (int)(sizeof(times) / sizeof(times[0])), MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     g_B_all = maxima[0];
     g_b_dirty = 0;
     g_map_this_tree = 1;
+    // The wire is exact on every rank, with or without cached work. After a
+    // geometry or coverage decline, cold-start the cache uniformly next time.
+    if(!g_srm_contributions.packed || maxima[7] > 0.) {g_srm_contributions.release();}
+    else {
+        g_srm_contributions.valid = true;
+        g_srm_contributions.packed = false;
+    }
     if(ThisTask == 0) {
         static unsigned long long builds = 0;
         static double view_ensure = 0, vote = 0, cov_reset = 0, top_walk = 0;
         static double stage_p = 0, own_lists = 0, counts = 0, exchange = 0, install = 0;
         static double lists_skew = 0, exchange_max = 0, max_pairs = 0;
+        static SrmDeviceListTiming device_parts;
+        static double device_attempt = 0, device_max = 0, device_min = 0;
+        static double decline_vote = 0, pre_count_admit = 0, count_alltoall = 0, recv_admit = 0;
+        static double host_pack = 0, list_setup = 0;
+        static unsigned long long seeds_offered = 0, seeds_saved = 0;
+        static unsigned long long cache_probes = 0, cache_declines = 0, cache_rows = 0, cache_peak_rows = 0;
         static unsigned long long gpu_lists = 0, gpu_direct = 0, gpu_install = 0;
         gpu_lists += device_lists;
         gpu_direct += direct_all;
         gpu_install += device_installed;
         ++builds;
+        cache_probes += device_timing.reuse_probed;
+        seeds_offered += device_timing.seed_offered;
+        seeds_saved += device_timing.seed_saved;
+        cache_declines += maxima[7] > 0.;
+        cache_rows += (unsigned long long)device_timing.reused;
+        cache_peak_rows += (unsigned long long)maxima[8];
         view_ensure += t_view_done - t_call + top_host_view + lists_host_view;
         vote += t_vote_done - t_view_done;
         cov_reset += t_cov_done - t_vote_done;
         top_walk += t_top_done - t_cov_done - top_host_view;
         stage_p += t_stage_done - t_lists_start;
         own_lists += list_work;
-        counts += t_counts_done - t_top_done - list_work - (t_stage_done - t_lists_start) - lists_host_view;
+        const double host_stage_s = t_stage_done - t_lists_start;
+        const double host_pack_s = device_lists ? 0. : t_pre_count - t_lists_done;
+        host_pack += host_pack_s;
+        list_setup += t_pre_count - t_top_done - t_device_attempt - t_decline_vote
+                    - host_stage_s - list_work - host_pack_s - lists_host_view;
+        const double pre_count_s = t_count_start - t_pre_count;
+        const double count_alltoall_s = t_count_end - t_count_start;
+        const double recv_admit_s = t_counts_done - t_count_end;
+        counts += pre_count_s + count_alltoall_s + recv_admit_s;
+        pre_count_admit += pre_count_s;
+        count_alltoall += count_alltoall_s;
+        recv_admit += recv_admit_s;
+        device_attempt += t_device_attempt;
+        device_max += maxima[5];
+        device_min -= maxima[6];
+        decline_vote += t_decline_vote;
+        device_parts.gather_cover += device_timing.gather_cover;
+        device_parts.candidate_enum += device_timing.candidate_enum;
+        device_parts.route_index += device_timing.route_index;
+        device_parts.d2h_counts += device_timing.d2h_counts;
         lists_skew += maxima[1] + maxima[2];
         exchange_max += maxima[3];
         max_pairs = std::max(max_pairs, maxima[4]);
@@ -2815,6 +3100,16 @@ void build_now(int usable)
                    "lists_skew=%.6f exchange_max=%.6f gpu_lists=%llu gpu_direct=%llu gpu_install=%llu dec_mask=0x%03x max_pairs=%.0f (cumulative seconds)\n",
                    builds, view_ensure, vote, cov_reset, top_walk, stage_p, own_lists, counts, exchange, install,
                    lists_skew, exchange_max, gpu_lists, gpu_direct, gpu_install, dec_mask, max_pairs);
+            printf("..srm_device_split builds=%llu attempt_r0=%.6f attempt_max=%.6f attempt_min=%.6f "
+                   "gather_cover=%.6f candidate_enum=%.6f route_index=%.6f d2h_counts=%.6f "
+                   "decline_vote=%.6f pre_count_admit=%.6f count_alltoall=%.6f recv_admit=%.6f "
+                   "list_setup=%.6f host_pack=%.6f (cumulative seconds)\n",
+                   builds, device_attempt, device_max, device_min, device_parts.gather_cover,
+                   device_parts.candidate_enum, device_parts.route_index, device_parts.d2h_counts,
+                   decline_vote, pre_count_admit, count_alltoall, recv_admit, list_setup, host_pack);
+            printf("..srm_contribution_cache builds=%llu seeds_offered_r0=%llu seeds_saved_r0=%llu "
+                   "probes_r0=%llu declines_any=%llu reused_r0=%llu reused_max_sum=%llu\n",
+                   builds, seeds_offered, seeds_saved, cache_probes, cache_declines, cache_rows, cache_peak_rows);
         }
     }
 }
@@ -2824,6 +3119,7 @@ void build_now(int usable)
 /* a tree build starts here, or the tree is freed: only a completed build or moment refresh re-arms the deferred build */
 void source_reach_map_invalidate(void)
 {
+    g_srm_contributions.release();
     gx_sender_invalidate_srm_recv();
     g_valid = 0;
     g_build_gen++;
@@ -2928,6 +3224,7 @@ void source_reach_map_build(int usable)
         g_last_tree_gen = tree_gen;
     }
     g_tree_ti = All.Ti_Current; g_tree_usable = usable;
+    if(!g_wanted || g_srm_contributions.tick != All.Ti_Current) {g_srm_contributions.release();}
     /* Defer the map build until the first SYMMETRIC discovery (or end of hydro at this
      * All.Ti_Current): density() is ONEWAY and force_update_hmax() updates KernelRadius
      * and divVmax right after, so building pre-density would both waste a build and
@@ -2954,6 +3251,7 @@ void source_reach_map_build_if_due(void)
     if(All.TotNumPart <= 0 ||
        (long long) GlobNumForceUpdate * SRM_STALE_REFRESH_ACTIVE_INV_FRAC < (long long) All.TotNumPart) {
         g_tree_ti = -1;
+        g_srm_contributions.release();
         return;
     }
     const double t_srm = my_second();
@@ -2965,13 +3263,18 @@ void source_reach_map_build_if_due(void)
     /* Every rank normally holds the full stale set after the hmax exchange; MPI_MAX guarantees a
      * rank-uniform decision in the device-cap corner case (defensive path if built pre-density). */
     if(NTopleaves > 0 && (long long) stale_any * SRM_STALE_REFRESH_INV_FRAC >= (long long) NTopleaves) {
-        build_now(g_tree_usable);
+        // Use the existing world stale vote to avoid a cache attempt when
+        // most leaves need fresh work. Native and host list votes are unchanged.
+        build_now(g_tree_usable, 2LL * stale_any <= NTopleaves);
+    } else {
+        g_srm_contributions.release();
     }
     cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_srm, my_second()), child0_srm));
 }
 
 void source_reach_map_drop(void)
 {
+    g_srm_contributions.release();
     /* Drop any cached map and disarm deferred builds at All.Ti_Current without altering
      * the open tree's timing/gate account (e.g. after Hermite corrector rewrites P[i].Pos). */
     release_all();
@@ -2985,8 +3288,9 @@ void source_reach_map_build_if_due_no_discovery(void)
     /* End-of-hydro fallback: skip when an unmapped tree already ran discoveries (which may have
      * just turned g_wanted on) so we do not build right before tree close with zero mapped
      * discoveries; a mapped tree that just refreshed moments still rebuilds. */
-    if(!g_map_this_tree && g_n_tree > 0) {return;}
-    source_reach_map_build_if_due();
+    if(g_map_this_tree || g_n_tree == 0) {source_reach_map_build_if_due();}
+    // No later hydro refresh needs this proof. Retain only the published map.
+    g_srm_contributions.release();
 }
 
 double source_reach_map_cold_budget(void)
@@ -3821,6 +4125,7 @@ SourceReachCoverage source_reach_map_coverage()
 
 void source_reach_map_release()
 {
+    g_srm_contributions.release();
     release_all();
     g_build_gen++;
     g_split_prep_cache.valid = 0;

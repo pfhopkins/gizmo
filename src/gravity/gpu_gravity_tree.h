@@ -427,6 +427,42 @@ int  gpu_device_node_list_bring_current(const int *list, int n, int base, int ca
  * Returns 1 for a preflight refusal and 2 for invalid state or a device error. */
 int gpu_device_node_list_bring_current_device(const int *list, int n, integertime time1,
                                               unsigned char *drifted, bool certified, bool &canonical_apply_started);
+#ifdef KOKKOS_VERSION
+/* Bounded local sparse kick. The host reads the same gate after the receipt fence. */
+struct ForceKickClaims {
+    int count, top_count, invalid, overflow, rows, validated, drifted, drift_failed;
+    int modeb_counts[2];
+
+    KOKKOS_INLINE_FUNCTION bool claimed(int nactive) const
+    {
+        return !invalid && !overflow && rows == nactive;
+    }
+
+    KOKKOS_INLINE_FUNCTION bool ready(int nactive) const
+    {
+        return claimed(nactive) && validated == count;
+    }
+};
+
+struct DriftKickTableView;
+bool gpu_force_kick_prepare_sparse_drift(struct DriftKickTableView &tables, bool certified);
+int gpu_force_kick_peek_launch_error(const char *tag, int n);
+int gpu_force_kick_enqueue_sparse_drift(const Kokkos::DefaultExecutionSpace &exec,
+    const struct gpu_gravity_tree_soa_t &mirror, const int *list, const int *pending, int cap,
+    int base, int nodes, int nactive, integertime ti, unsigned char *drifted, bool certified,
+    struct DriftKickTableView tables, double max_radius, struct ForceKickClaims *claims,
+    bool &canonical_apply_started);
+#endif
+/* Device-only preflight and drift for the bounded local hmax receipt.
+ * The caller drains this execution instance before accepting the status. */
+struct GpuHmaxTinyGuard {
+    int count, overflow, invalid, drift_failed, validated, drifted;
+};
+#ifdef KOKKOS_VERSION
+bool gpu_hmax_enqueue_tiny_claim_drift(const Kokkos::DefaultExecutionSpace &exec, const int *active, int nactive,
+                                       const struct particle_data *particles, int *claimed, int cap, int depth,
+                                       int stamp, integertime ti, struct GpuHmaxTinyGuard *status);
+#endif
 /* Publish the listed nodes' mirrors again from their canonical state, without drifting: for a caller that changed the
  * canonical fields of a list it brought current above.  0 = done, 1 = no mirror or an index outside it. */
 int  gpu_device_node_list_publish(const int *list, int n, int base, int cap);
@@ -440,6 +476,8 @@ int  gpu_device_node_list_publish(const int *list, int n, int base, int cap);
  * mirrors and frees the list. */
 enum { GPU_HMAX_CLAIM_OVERFLOW = 2 };
 int gpu_force_update_hmax_local(void);
+/* A completed local tiny receipt reports its record count, or -1 if absent. */
+int gpu_force_hmax_tiny_receipt_records(void);
 int gpu_force_hmax_reach_changed(int no);
 int gpu_force_hmax_reach_changed_slot(int slot, int no);
 int  gpu_force_update_hmax_available(void);   /* 1 when the local part runs on the device (GPU_TREE_PASSES_ON_DEVICE, not a host backend) */

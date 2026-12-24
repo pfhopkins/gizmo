@@ -106,6 +106,10 @@ void transport_gradient_cr_small_route_report();
 extern void transport_substep_kick_init_causal_trace(void);
 extern void transport_substep_kick_note_causal_round(void);
 extern void transport_substep_kick_report_causal_window(unsigned long long topo_calls);
+#if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+extern bool transport_substep_wire_census_enabled(void);
+extern void transport_substep_note_skipped_wire_producer(int n_act, bool stop, bool host_path);
+#endif
 extern int  transport_substep_kick_hbm_is_active(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int, unsigned);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int, int overlap_c_max = -1);
@@ -3143,8 +3147,16 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }
         bool queued_with_kick = false;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE)
-        if(!g_transport_substep_flush_failed && substep_mode == HYDRO_PAIR_SUBSTEP_LATER
-           && direct_substep_out && !g_substep_run_on_host) {
+        const bool try_kick_pipeline = !g_transport_substep_flush_failed
+            && substep_mode == HYDRO_PAIR_SUBSTEP_LATER && direct_substep_out && !g_substep_run_on_host;
+#if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+        if(!try_kick_pipeline && transport_substep_wire_census_enabled()
+           && substep_mode == HYDRO_PAIR_SUBSTEP_LATER && transport_level_overlap_class(transport_sub) >= 0) {
+            transport_substep_note_skipped_wire_producer(n_rows_now, g_transport_substep_flush_failed,
+                                                        g_substep_run_on_host || g_substep_kick_run_on_host);
+        }
+#endif
+        if(try_kick_pipeline) {
             queued_with_kick = transport_substep_kick_prepare_round(n_rows_now,
                 transport_level_overlap_class(transport_sub), transport_subcycle_last_round(transport_sub),
                 g_substep_geom, g_substep_geom_pairs);

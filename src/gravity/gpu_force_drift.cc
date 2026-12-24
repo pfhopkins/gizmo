@@ -1156,6 +1156,106 @@ extern "C" int gpu_device_node_list_bring_current(const int *list, int n, int ba
 
 /* The list and drift mask may live in HIPSpace. The device reads the current
  * refinement centers through this translation unit's All mirror. */
+extern "C" bool gpu_hmax_enqueue_tiny_claim_drift(const Kokkos::DefaultExecutionSpace &exec,
+    const int *active, int nactive, const struct particle_data *particles, int *claimed, int cap, int depth,
+    int stamp, integertime ti, GpuHmaxTinyGuard *status)
+{
+    const auto *soa = gpu_gravity_tree_soa();
+    if(!soa || !mirror_is_canonical(soa) || !soa->father || !soa->ti_lastkicked || !soa->flag ||
+       Numnodestree <= 0 || Numnodestree > gpu_gravity_tree_capacity()) {return false;}
+    const auto tree = *soa;
+    const bool current = gpu_gravity_tree_nodes_current_at(ti);
+    DriftKickTableView tables;
+    if(!current && drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables, false) != 0) {return false;}
+    const int base = All.TreeNodeIndexBase, nodes = Numnodestree, particles_count = NumPart;
+    const double max_radius = All.MaxKernelRadius;
+    const int *father = Father;
+
+    /* Inspect every potential raise ancestor, even when another row already
+     * claimed it or it already stands at ti. Only scratch stamps change here. */
+    Kokkos::parallel_for("gpu_hmax_tiny_claim_validate", Kokkos::RangePolicy<>(exec, 0, nactive),
+        KOKKOS_LAMBDA(int idx) {
+            const int i = active[idx];
+            if(i < 0 || i >= particles_count) {Kokkos::atomic_store(&status->invalid, 1); return;}
+            if(!(particles[i].Mass > 0)) {
+                Kokkos::atomic_inc(&status->validated);
+                return;
+            }
+            int node = father[i];
+            bool claim_stale_prefix = true;
+            for(int visited = 0; node >= 0; ++visited) {
+                if(visited == depth) {Kokkos::atomic_store(&status->overflow, 1); return;}
+                const int off = node - base;
+                if(off < 0 || off >= nodes || tree.node_ti[off] < 0 || !mirror_kick_time_valid(tree, off, ti) ||
+                   (current && tree.node_ti[off] != ti)) {
+                    Kokkos::atomic_store(&status->invalid, 1);
+                    return;
+                }
+                if(tree.node_ti[off] == ti) {claim_stale_prefix = false;}
+                if(claim_stale_prefix && Kokkos::atomic_exchange(&tree.flag[off], stamp) != stamp) {
+                    const int slot = Kokkos::atomic_fetch_add(&status->count, 1);
+                    if(slot < cap) {claimed[slot] = node;}
+                    else {Kokkos::atomic_store(&status->overflow, 1);}
+                }
+                node = tree.father[off];
+            }
+            Kokkos::atomic_inc(&status->validated);
+        });
+    if(!current) {
+        Kokkos::parallel_for("gpu_hmax_tiny_drift", Kokkos::RangePolicy<>(exec, 0, cap),
+            KOKKOS_LAMBDA(int idx) {
+                if(status->invalid || status->overflow || status->validated != nactive || idx >= status->count) {return;}
+                if(mirror_node_bring_current(tree, claimed[idx] - base, ti, tables, max_radius, false)) {
+                    Kokkos::atomic_store(&status->drift_failed, 1);
+                } else {
+                    Kokkos::atomic_inc(&status->drifted);
+                }
+            });
+    }
+    return true;
+}
+
+extern "C" bool gpu_force_kick_prepare_sparse_drift(DriftKickTableView &tables, bool certified)
+{
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    return certified || drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables, false) == 0;
+}
+
+extern "C" int gpu_force_kick_enqueue_sparse_drift(const Kokkos::DefaultExecutionSpace &exec,
+    const gpu_gravity_tree_soa_t &mirror, const int *list, const int *pending, int cap,
+    int base, int nodes, int nactive, integertime ti, unsigned char *drifted, bool certified,
+    DriftKickTableView tables, double max_radius, ForceKickClaims *claims, bool &canonical_apply_started)
+{
+    Kokkos::parallel_for("gpu_force_kick_sparse_validate", Kokkos::RangePolicy<>(exec, 0, cap),
+        KOKKOS_LAMBDA(int i) {
+            if(claims->overflow || claims->rows != nactive || i >= claims->count) {return;}
+            const int k = list[i] - base;
+            if(k < 0 || k >= nodes || pending[k] != 0 || !mirror_kick_time_valid(mirror, k, ti) ||
+               (certified && mirror.node_ti[k] != ti)) {
+                Kokkos::atomic_store(&claims->invalid, 1);
+                return;
+            }
+            Kokkos::atomic_inc(&claims->validated);
+        });
+    if(gpu_force_kick_peek_launch_error("gpu_force_kick_sparse_validate", cap)) {
+        return 1;
+    }
+    if(certified) {return 0;}
+    canonical_apply_started = true;
+    Kokkos::parallel_for("gpu_force_kick_sparse_drift", Kokkos::RangePolicy<>(exec, 0, cap),
+        KOKKOS_LAMBDA(int i) {
+            if(!claims->ready(nactive) || i >= claims->count) {return;}
+            const int k = list[i] - base;
+            if(drifted) {drifted[i] = mirror.node_ti[k] != ti;}
+            if(mirror_node_bring_current(mirror, k, ti, tables, max_radius, false)) {
+                Kokkos::atomic_store(&claims->drift_failed, 1);
+            } else {
+                Kokkos::atomic_inc(&claims->drifted);
+            }
+        });
+    return gpu_force_kick_peek_launch_error("gpu_force_kick_sparse_drift", cap);
+}
+
 extern "C" int gpu_device_node_list_bring_current_device(const int *list, int n, integertime time1,
                                                         unsigned char *drifted, bool certified, bool &canonical_apply_started)
 {

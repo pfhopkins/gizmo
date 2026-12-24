@@ -8150,6 +8150,32 @@ static inline bool tsub_causal_trace_enabled()
 #endif
 }
 
+enum class TsubWireStage : int { SplitOffer, Kick, Count };
+enum class TsubWireProbe : int {
+    Host, NoRows, Cache, Geometry, RowMap, Fanout, Plan, Fused, Ordinary, ClassMismatch, Stop, Count
+};
+static constexpr int TSUB_WIRE_STAGE_COUNT = static_cast<int>(TsubWireStage::Count);
+static constexpr int TSUB_WIRE_PROBE_COUNT = static_cast<int>(TsubWireProbe::Count);
+static double g_tsub_wire_probes[TSUB_WIRE_STAGE_COUNT][TSUB_WIRE_PROBE_COUNT] = {};
+
+static void transport_substep_note_wire_probe(TsubWireStage stage, TsubWireProbe outcome)
+{
+    if(tsub_causal_trace_enabled()) {
+        ++g_tsub_wire_probes[static_cast<int>(stage)][static_cast<int>(outcome)];
+    }
+}
+
+bool transport_substep_wire_census_enabled(void) {return tsub_causal_trace_enabled();}
+
+/* Observe skipped split offers separately from attempts made by the kick. */
+void transport_substep_note_skipped_wire_producer(int n_act, bool stop, bool host_path)
+{
+    const auto stage = TsubWireStage::SplitOffer;
+    if(stop) {transport_substep_note_wire_probe(stage, TsubWireProbe::Stop);}
+    else if(n_act == 0) {transport_substep_note_wire_probe(stage, TsubWireProbe::NoRows);}
+    else {transport_substep_note_wire_probe(stage, host_path ? TsubWireProbe::Host : TsubWireProbe::Cache);}
+}
+
 struct TransportKickSplitTimer {
     GizmoGpuEvent events[4];
     GizmoGpuEvent int_events[2];
@@ -8326,14 +8352,20 @@ void transport_substep_kick_report_causal_window(unsigned long long topo_calls)
     if(!tsub_causal_trace_enabled() || topo_calls == 0ULL || (topo_calls % 100ULL) != 0ULL) {return;}
     g_tsub_kick_split.collect_interior_if_pending(/*force_fence=*/true);
     const auto &s = g_tsub_kick_split;
-    static constexpr size_t CAUSAL_N = 15U;
-    const double loc[CAUSAL_N] = {
+    static constexpr size_t TIMING_N = 15U;
+    static constexpr size_t CAUSAL_N = TIMING_N + TSUB_WIRE_STAGE_COUNT * TSUB_WIRE_PROBE_COUNT;
+    double loc[CAUSAL_N] = {
         s.win_samples, s.win_halo_fence_s, s.win_backlog_s,
         s.win_flux_s, s.win_kick_s, s.win_pack_s,
         s.win_int_samples, s.win_int_gpu_s,
         s.win_b_rows, s.win_int_rows, s.win_send_slots,
         s.win_b_edges, s.win_int_edges, s.win_max_b_deg, s.win_enq_s
     };
+    for(int stage = 0; stage < TSUB_WIRE_STAGE_COUNT; ++stage) {
+        std::copy_n(g_tsub_wire_probes[stage], TSUB_WIRE_PROBE_COUNT,
+                    loc + TIMING_N + stage * TSUB_WIRE_PROBE_COUNT);
+        std::fill_n(g_tsub_wire_probes[stage], TSUB_WIRE_PROBE_COUNT, 0.);
+    }
     std::vector<double> all_buf;
     int gather_ok = 1;
     if(ThisTask == 0) {
@@ -8350,8 +8382,14 @@ void transport_substep_kick_report_causal_window(unsigned long long topo_calls)
         double sum_int_ms = 0.;
         int int_ranks = 0;
         double max_deg_mean_sum = 0.;
+        double wire_probes[TSUB_WIRE_STAGE_COUNT][TSUB_WIRE_PROBE_COUNT] = {};
         for(int r = 0; r < NTask; r++) {
             const double *v = &all_buf[(size_t)r * CAUSAL_N];
+            for(int stage = 0; stage < TSUB_WIRE_STAGE_COUNT; ++stage) {
+                for(int gate = 0; gate < TSUB_WIRE_PROBE_COUNT; ++gate) {
+                    wire_probes[stage][gate] += v[TIMING_N + stage * TSUB_WIRE_PROBE_COUNT + gate];
+                }
+            }
             if(v[0] <= 0.) {continue;}
             active_ranks++;
             const double inv = 1.0 / v[0];
@@ -8373,6 +8411,14 @@ void transport_substep_kick_report_causal_window(unsigned long long topo_calls)
                 int_ranks++;
                 sum_int_ms += (v[7] / v[6]) * 1000.0;
             }
+        }
+        for(int stage = 0; stage < TSUB_WIRE_STAGE_COUNT; ++stage) {
+            const auto &v = wire_probes[stage];
+            printf("..tsub_wire_probes (topo=%llu, stage=%s, rank-local probes summed): "
+                   "host=%.0f no_rows=%.0f cache=%.0f geometry=%.0f row_map=%.0f fanout=%.0f "
+                   "plan=%.0f fused_prepared=%.0f ordinary_prepared=%.0f class_mismatch=%.0f stop_latched=%.0f\n",
+                   topo_calls, stage == static_cast<int>(TsubWireStage::SplitOffer) ? "split_offer" : "kick",
+                   v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
         }
         if(active_ranks > 0 && rmax >= 0) {
             const double *m = &all_buf[(size_t)rmax * CAUSAL_N];
@@ -11003,25 +11049,42 @@ static int transport_substep_kick_export_count(int n_act, int is_last_round)
 
 #if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
 static int transport_substep_kick_overlap_interior_count(int n_act, int n_exp, int c_max,
-                                                         int is_last_round, bool split_flux)
+                                                         int is_last_round, bool split_flux, TsubWireStage stage)
 {
-    if(!g_kick_hbm_active || is_last_round || c_max < 0 || NTask <= 1 || n_act <= 0
-       || n_act > g_kick_hbm_rows || !hydro_substep_dev_cache_can_pack_ghosts_device()) {return -1;}
+    if(is_last_round || c_max < 0 || NTask <= 1) {return -1;}
+    if(n_act <= 0) {
+        transport_substep_note_wire_probe(stage, TsubWireProbe::NoRows);
+        return -1;
+    }
+    if(!g_kick_hbm_active || n_act > g_kick_hbm_rows || !hydro_substep_dev_cache_can_pack_ghosts_device()) {
+        transport_substep_note_wire_probe(stage, TsubWireProbe::Cache);
+        return -1;
+    }
     /* Every updating row is an export. Use the contiguous prefix and send
      * immediately, even though this rank has no interior work to overlap. */
     if(n_exp == n_act) {return 0;}
     // With no exporting rows in this prefix, the interior uses the original row order.
     if(n_exp == 0) {return n_act;}
     if(!g_kick_row_maps_valid || !g_kick_dev_int_rows
-       || (n_exp > 0 && (!g_kick_dev_exp_rows || n_exp > g_kick_dev_exp_rows_cap))) {return -1;}
+       || (n_exp > 0 && (!g_kick_dev_exp_rows || n_exp > g_kick_dev_exp_rows_cap))) {
+        transport_substep_note_wire_probe(stage, TsubWireProbe::RowMap);
+        return -1;
+    }
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-    if(split_flux && n_exp > 0 && !g_kick_wire_map_ready) {return -1;}
+    if(split_flux && n_exp > 0 && !g_kick_wire_map_ready) {
+        transport_substep_note_wire_probe(stage, TsubWireProbe::Fanout);
+        return -1;
+    }
 #else
     (void)split_flux;
 #endif
     const int n_int = (int)(std::lower_bound(g_kick_interior_rows.begin(), g_kick_interior_rows.end(), n_act)
                             - g_kick_interior_rows.begin());
-    return (n_int + n_exp == n_act && n_int <= g_kick_dev_int_rows_cap) ? n_int : -1;
+    if(n_int + n_exp != n_act || n_int > g_kick_dev_int_rows_cap) {
+        transport_substep_note_wire_probe(stage, TsubWireProbe::RowMap);
+        return -1;
+    }
+    return n_int;
 }
 #endif
 
@@ -11029,14 +11092,26 @@ static int transport_substep_kick_overlap_interior_count(int n_act, int n_exp, i
 int transport_substep_kick_prepare_round(int n_act, int c_max, int is_last_round,
                                         const struct transport_substep_pair_geom *geom, int64_t geom_pairs)
 {
+    const auto stage = TsubWireStage::SplitOffer;
     const int n_exp = transport_substep_kick_export_count(n_act, is_last_round);
-    if(!geom || transport_substep_kick_overlap_interior_count(n_act, n_exp, c_max, is_last_round, true) < 0) {return 0;}
+    if(!geom) {
+        if(c_max >= 0) {transport_substep_note_wire_probe(stage, TsubWireProbe::Geometry);}
+        return 0;
+    }
+    if(transport_substep_kick_overlap_interior_count(n_act, n_exp, c_max, is_last_round, true, stage) < 0) {return 0;}
 #ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
-    if(n_exp < n_act && n_exp > 0 && !ghost_refresh_stride_plan_kick_send(c_max, n_exp, g_kick_pipeline.fanout)) {return 0;}
+    if(n_exp < n_act && n_exp > 0 && !ghost_refresh_stride_plan_kick_send(c_max, n_exp, g_kick_pipeline.fanout)) {
+        transport_substep_note_wire_probe(stage, TsubWireProbe::Fanout);
+        return 0;
+    }
 #endif
     if(!ghost_refresh_stride_plan_async_prepare_send(c_max, TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES,
                                                      &g_kick_pipeline.send_slots, &g_kick_pipeline.send_buf,
-                                                     &g_kick_pipeline.send_count)) {return 0;}
+                                                     &g_kick_pipeline.send_count)) {
+        transport_substep_note_wire_probe(stage, gizmo_controlled_stop_local_reason() ? TsubWireProbe::Stop : TsubWireProbe::Plan);
+        return 0;
+    }
+    transport_substep_note_wire_probe(stage, TsubWireProbe::Fused);
     g_kick_pipeline.geom = geom;
     g_kick_pipeline.geom_pairs = geom_pairs;
     g_kick_pipeline.c_max = c_max;
@@ -11179,8 +11254,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
      * writeback. Later cached rounds can keep compact inputs immutable until
      * both flux slices finish, exporting the boundary kick's separate output. */
 #if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    const auto stage = TsubWireStage::Kick;
     const int n_int_now = transport_substep_kick_overlap_interior_count(n_act, n_exp_now, overlap_c_max,
-                                                                       is_last_round, split_flux);
+                                                                       is_last_round, split_flux, stage);
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+    if(n_int_now >= 0 && split_flux && pipeline.c_max != overlap_c_max) {
+        transport_substep_note_wire_probe(stage, TsubWireProbe::ClassMismatch);
+    }
+#endif
     if(n_int_now >= 0
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
        && (!split_flux || pipeline.c_max == overlap_c_max)
@@ -11197,8 +11278,15 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             tot_send = pipeline.send_count;
         }
 #endif
-        if(split_flux || ghost_refresh_stride_plan_async_prepare_send(overlap_c_max, wire_rb,
-                                                                      &d_send_slots, &d_send_buf, &tot_send)) {
+        const bool wire_prepared = split_flux || ghost_refresh_stride_plan_async_prepare_send(
+            overlap_c_max, wire_rb, &d_send_slots, &d_send_buf, &tot_send);
+        if(wire_prepared) {
+            transport_substep_note_wire_probe(stage, split_flux ? TsubWireProbe::Fused : TsubWireProbe::Ordinary);
+        } else {
+            transport_substep_note_wire_probe(stage, gizmo_controlled_stop_local_reason()
+                ? TsubWireProbe::Stop : TsubWireProbe::Plan);
+        }
+        if(wire_prepared) {
             Kokkos::DefaultExecutionSpace exec;
             const int *halo_rows = n_int_now == 0 ? nullptr : g_kick_dev_exp_rows;
             const int *interior_rows = n_exp_now == 0 ? nullptr : g_kick_dev_int_rows;

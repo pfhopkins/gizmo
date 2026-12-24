@@ -153,6 +153,14 @@ static int *g_hmax_domain_list_dev_active = nullptr;
 static int g_hmax_domain_list_dev_count = 0;
 static bool g_hmax_dev_mode_active = false;
 static int g_hmax_dev_in_use = 0;
+/* Published only after the bounded claim, raise and pack complete together. */
+static constexpr int hmax_tiny_active_cap = 256;
+static constexpr int hmax_tiny_record_cap = 2 * hmax_tiny_active_cap;
+static DomainHmaxPacked *g_hmax_tiny_records = nullptr;
+static DomainHmaxPacked *g_hmax_tiny_receipt = nullptr;
+static int g_hmax_tiny_count = 0;
+static bool g_hmax_tiny_ready = false;
+
 
 static char *g_top_bounds_dev = nullptr;
 static size_t g_top_bounds_dev_cap = 0;
@@ -237,10 +245,7 @@ struct ForceKickChildren {
     unsigned int epoch;
 };
 
-struct ForceKickClaims {
-    int count, top_count, invalid;
-};
-static_assert(sizeof(ForceKickClaims) == 12, "unexpected kick claim transfer size");
+static_assert(std::is_trivially_copyable<ForceKickClaims>::value, "sparse kick receipt must be copyable");
 
 struct ForceKickModeB {
     int *counts = nullptr;
@@ -327,6 +332,9 @@ static_assert(std::is_trivially_copyable<DomainKickPacked>::value, "MPI kick rec
 static struct {
     long long gpu_calls, legacy_gpu_calls, host_calls, host_lazy_refusals, stage3_gpu_calls;
     long long wave65a_attempts, wave65a_local_applies, sparse_table_miss;
+#ifdef OTH_W50B_KICK_TRACE
+    long long sparse_receipts, sparse_receipt_exports, sparse_receipt_retries;
+#endif
     double stage1_s, drift_s, kern_a_s, kern_b_s, kern_c_s, modeb_s, stage3_apply_s;
     size_t hbm_bytes;
 } kick_diag;
@@ -356,6 +364,10 @@ void gpu_force_update_diag(bool on_gpu, bool legacy_gpu, bool host_lazy_refusal)
            kick_diag.stage1_s, kick_diag.drift_s, kick_diag.kern_a_s, kick_diag.kern_b_s,
            kick_diag.kern_c_s, kick_diag.modeb_s, kick_diag.stage3_gpu_calls,
            kick_diag.stage3_apply_s, (double)kick_diag.hbm_bytes / 1.e6);
+#ifdef OTH_W50B_KICK_TRACE
+    printf("[KICK_SPARSE_RECEIPT] rank=%d receipts=%lld exports=%lld overflow_retries=%lld\n",
+           ThisTask, kick_diag.sparse_receipts, kick_diag.sparse_receipt_exports, kick_diag.sparse_receipt_retries);
+#endif
 }
 
 static void force_kick_hbm_high_water()
@@ -381,7 +393,7 @@ static bool force_kick_recover(const char *phase)
 
 /* Async-safe runtime launch check: avoids touching the managed device error sentinel
  * while kernels are still in flight (required on CUDA builds with concurrentManagedAccess == 0). */
-static int force_kick_peek_launch_error(const char *tag, int n)
+extern "C" int gpu_force_kick_peek_launch_error(const char *tag, int n)
 {
 #if defined(__CUDACC__)
     cudaError_t err = cudaGetLastError();
@@ -415,7 +427,7 @@ static ForceKickModeB force_kick_modeb_prepare(int n, bool drift)
             if(drift) {out.drifted = kick_modeb.data + patch_bytes + index_bytes;}
             using Counters = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
             Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(), Counters(out.counts, 2), 0);
-            if(!force_kick_peek_launch_error("force_kick_modeb_prepare", n)) {return out;}
+            if(!gpu_force_kick_peek_launch_error("force_kick_modeb_prepare", n)) {return out;}
         }
     } catch(...) {
         (void) force_kick_recover("force_kick_modeb_prepare");
@@ -636,9 +648,9 @@ void gpu_force_kick_prepare_treebuild()
     }
 }
 
-bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
+static bool force_update_tree_wave65a(const StepActiveDeviceView *previous, bool allow_receipt,
+                                      bool &retry_stock)
 {
-    kick_diag.wave65a_attempts++;
     const int n = Numnodestree, ntop = NTopnodes, base = All.TreeNodeIndexBase;
     const int np = NumPart;
     const int nactive = previous ? previous->count : step_active_iteration_count();
@@ -651,6 +663,7 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
     ForceKickTrim trim{true};
     int modeb_counts[2] = {};
     bool canonical_apply_started = false;
+    bool receipt = false;
     bool local_ok = false;
     const char *failure = "force kick device preflight failed";
     DomainNumChanged = 0;
@@ -692,6 +705,19 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
             if(!force_kick_prepare_children(base, n, ntop, parents, nodes,
                                             in_mirror ? soa->bitflags : nullptr, generation)) {return false;}
         }
+        const bool certified = gpu_gravity_tree_nodes_current_at(ti);
+        DriftKickTableView sparse_tables{};
+#ifndef RT_SEPARATELY_TRACK_LUMPOS
+        receipt = allow_receipt && sparse && in_mirror && previous && previous->is_discrete_device() &&
+                  children_ready && kick_claim_epoch != UINT_MAX &&
+                  mirror.len && mirror.node_ti && mirror.s && mirror.node_vs && mirror.hmax &&
+                  gpu_force_kick_prepare_sparse_drift(sparse_tables, certified);
+#else
+        (void) allow_receipt;
+#endif
+        /* Scratch budgeted by previous rows. Deeper cuts can retry the stock sparse path. */
+        constexpr int nodes_per_row_budget = 48;
+        const int claim_capacity = receipt ? std::min(n, nactive * nodes_per_row_budget) : n;
         auto *children = kick_children.data;
         int *direct = kick_work.data;
         int *touched = direct + n;
@@ -701,21 +727,37 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
         int nuniq = 0, nsend = 0;
         unsigned int epoch = 0;
         const Kokkos::DefaultExecutionSpace exec;
+        using Raw = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        if(sparse && !kick_claims.reserve(1, "force_kick_claims")) {return false;}
+        auto *claims = kick_claims.data;
+        if(sparse && !kick_claims_host) {
+            kick_claims_host = static_cast<ForceKickClaims *>(
+                gizmo_gpu_alloc_pinned_host(sizeof(ForceKickClaims), "force_kick_claims_host"));
+            if(!kick_claims_host) {return false;}
+        }
+        ForceArenaPhaseGuard kick_phase;
+        const auto begin_kick_phase = [&]() {
+            using namespace particle_arena;
+            FieldMask kick_reads = fields(FG_GEOM) | fields(FG_TIMEBIN);
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) || defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY)
+            kick_reads |= fields(FG_COLD_ALL);
+#endif
+            kick_phase.begin(kick_reads, fields(FG_GEOM), "gpu_force_update_tree_wave65a");
+            particles = kick_phase.phase.p;
+            cells = kick_phase.phase.cell;
+        };
+        ForceKickModeB publication;
+        if(receipt) {
+            begin_kick_phase();
+            publication = force_kick_modeb_prepare(claim_capacity, !certified);
+        }
         if(sparse) {
-            if(!kick_claims.reserve(1, "force_kick_claims")) {return false;}
-            if(!kick_claims_host) {
-                kick_claims_host = static_cast<ForceKickClaims *>(
-                    gizmo_gpu_alloc_pinned_host(sizeof(ForceKickClaims), "force_kick_claims_host"));
-                if(!kick_claims_host) {return false;}
-            }
             if(kick_claim_epoch == UINT_MAX) {
                 Kokkos::parallel_for("gpu_force_kick_recycle_epochs", Kokkos::RangePolicy<>(exec, 0, n),
                                      KOKKOS_LAMBDA(int k) {children[k].epoch = 0;});
                 kick_claim_epoch = 0;
             }
             epoch = ++kick_claim_epoch;
-            auto *claims = kick_claims.data;
-            using Raw = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
             const Kokkos::View<char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Raw> host_claims(
                 reinterpret_cast<char *>(kick_claims_host), sizeof(ForceKickClaims));
             const Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Raw> device_claims(
@@ -728,24 +770,38 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
                 const int p = ids[i];
                 if(p < 0 || p >= np) {Kokkos::atomic_store(&claims->invalid, 1); return;}
                 const int f = father[p];
-                if(f < 0) {return;}
-                if(f < base || f - base >= n) {Kokkos::atomic_store(&claims->invalid, 1); return;}
-                int k = f - base;
-                while(Kokkos::atomic_exchange(&children[k].epoch, epoch) != epoch) {
-                    list[Kokkos::atomic_fetch_add(&claims->count, 1)] = base + k;
-                    if(k < ntop) {
-                        direct[k] = Kokkos::atomic_fetch_add(&claims->top_count, 1);
-                        break;
+                if(f >= 0) {
+                    if(f < base || f - base >= n) {Kokkos::atomic_store(&claims->invalid, 1); return;}
+                    int k = f - base;
+                    while(Kokkos::atomic_exchange(&children[k].epoch, epoch) != epoch) {
+                        const int slot = Kokkos::atomic_fetch_add(&claims->count, 1);
+                        if(slot < claim_capacity) {list[slot] = base + k;}
+                        else {Kokkos::atomic_store(&claims->overflow, 1);}
+                        if(k < ntop) {
+                            const int top_slot = Kokkos::atomic_fetch_add(&claims->top_count, 1);
+                            if(top_slot < send_capacity) {direct[k] = top_slot;}
+                            else {Kokkos::atomic_store(&claims->overflow, 1);}
+                            break;
+                        }
+                        k = parents[k] - base;
                     }
-                    k = parents[k] - base;
                 }
+                if(receipt) {Kokkos::atomic_inc(&claims->rows);}
             });
-            Kokkos::deep_copy(exec, host_claims, device_claims);
-            exec.fence("gpu_force_kick_claim_active_ancestors");
-            if(gizmo_gpu_check_last_error("gpu_force_kick_claim_active_ancestors", nactive, -1, false) != 0 ||
-               kick_claims_host->invalid) {throw std::runtime_error("invalid active index or direct father");}
-            nuniq = kick_claims_host->count;
-            nsend = kick_claims_host->top_count;
+            if(receipt) {
+                if(gpu_force_kick_peek_launch_error("gpu_force_kick_claim_active_ancestors", nactive)) {
+                    throw std::runtime_error("sparse kick claim launch failed");
+                }
+            } else {
+                Kokkos::deep_copy(exec, host_claims, device_claims);
+                exec.fence("gpu_force_kick_claim_active_ancestors");
+                if(gizmo_gpu_check_last_error("gpu_force_kick_claim_active_ancestors", nactive, -1, false) != 0 ||
+                   kick_claims_host->invalid || kick_claims_host->overflow) {
+                    throw std::runtime_error("invalid active index, direct father or sparse claim extent");
+                }
+                nuniq = kick_claims_host->count;
+                nsend = kick_claims_host->top_count;
+            }
         } else {
             Kokkos::parallel_for("gpu_force_kick_reset", n, KOKKOS_LAMBDA(int k) {
                 direct[k] = 0;
@@ -788,7 +844,6 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
 
         }
 
-        const bool certified = gpu_gravity_tree_nodes_current_at(ti);
         const bool sweep = !certified && nuniq > 0 && fraction >= All.TreeUpdateFullSweep_ActiveFraction;
 
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
@@ -813,20 +868,14 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
         }
         gizmo_gpu_copy_to_device(rt, rt_host.data(), nactive);
 #endif
-        ForceArenaPhaseGuard kick_phase;
-        {
-            using namespace particle_arena;
-            FieldMask kick_reads = fields(FG_GEOM) | fields(FG_TIMEBIN);
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) || defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY)
-            kick_reads |= fields(FG_COLD_ALL);
-#endif
-            kick_phase.begin(kick_reads, fields(FG_GEOM), "gpu_force_update_tree_wave65a");
-            particles = kick_phase.phase.p;
-            cells = kick_phase.phase.cell;
+        if(!receipt) {
+            begin_kick_phase();
+            if(!sweep) {publication = force_kick_modeb_prepare(nuniq, !certified);}
         }
-        const ForceKickModeB publication = sweep ? ForceKickModeB{} : force_kick_modeb_prepare(nuniq, !certified);
+        const int node_limit = receipt ? claim_capacity : nuniq;
         force_kick_hbm_high_water();
-        Kokkos::parallel_for("gpu_force_kick_prepare_reduction", nuniq, KOKKOS_LAMBDA(int i) {
+        Kokkos::parallel_for("gpu_force_kick_prepare_reduction", Kokkos::RangePolicy<>(exec, 0, node_limit), KOKKOS_LAMBDA(int i) {
+            if(receipt && (!claims->claimed(nactive) || i >= claims->count)) {return;}
             const int k = list[i] - base;
             payload[k] = {};
             int count = 1;
@@ -837,10 +886,14 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
             }
             pending[k] = count;
         });
+        if(receipt && gpu_force_kick_peek_launch_error("gpu_force_kick_prepare_reduction", node_limit)) {
+            throw std::runtime_error("sparse kick reduction preparation launch failed");
+        }
         const double a_start = my_second();
         kick_diag.stage1_s += timediff(start, a_start);
         failure = "direct-father kick accumulation failed";
-        Kokkos::parallel_for("gpu_force_kick_accumulate_direct", nactive, KOKKOS_LAMBDA(int i) {
+        Kokkos::parallel_for("gpu_force_kick_accumulate_direct", Kokkos::RangePolicy<>(exec, 0, nactive), KOKKOS_LAMBDA(int i) {
+            if(receipt && !claims->claimed(nactive)) {return;}
             const int p = ids[i];
             const auto dp = particles[p].dp;
             const int f = father[p];
@@ -861,11 +914,15 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
 #endif
             Kokkos::atomic_max(&dst.vmax, vmax);
         });
+        if(receipt && gpu_force_kick_peek_launch_error("gpu_force_kick_accumulate_direct", nactive)) {
+            throw std::runtime_error(failure);
+        }
         const double b_start = my_second();
         kick_diag.kern_a_s += timediff(a_start, b_start);
 
         failure = "bottom-up kick reduction failed";
-        Kokkos::parallel_for("gpu_force_kick_reduce_bottom_up", nuniq, KOKKOS_LAMBDA(int i) {
+        Kokkos::parallel_for("gpu_force_kick_reduce_bottom_up", Kokkos::RangePolicy<>(exec, 0, node_limit), KOKKOS_LAMBDA(int i) {
+            if(receipt && (!claims->claimed(nactive) || i >= claims->count)) {return;}
             int k = list[i] - base;
             while(Kokkos::atomic_fetch_sub(&pending[k], 1) == 1) {
                 Kokkos::memory_fence();  /* Acquire the payloads published by the children. */
@@ -884,10 +941,10 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
         // The touched-node validation below waits on this same default stream.
         // A full sweep can mutate the tree before that validation; only touch the
         // managed error sentinel once fenced (async launch check otherwise).
-        if(sweep || nuniq == 0) {
+        if(sweep || (!receipt && nuniq == 0)) {
             exec.fence("gpu_force_kick_reduce_bottom_up");
             if(gizmo_gpu_check_last_error("gpu_force_kick_reduce_bottom_up", nuniq, -1, false) != 0) {throw std::runtime_error(failure);}
-        } else if(force_kick_peek_launch_error("gpu_force_kick_reduce_bottom_up", nuniq) != 0) {
+        } else if(gpu_force_kick_peek_launch_error("gpu_force_kick_reduce_bottom_up", node_limit) != 0) {
             throw std::runtime_error(failure);
         }
         const double drift_start = my_second();
@@ -899,8 +956,12 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
         if(sweep && gpu_force_drift_nodes_ex(ti, 0, &canonical_apply_started) != 0) {
             throw std::runtime_error("full sweep failed");
         }
-        if(gpu_device_node_list_bring_current_device(list, nuniq, ti, publication.drifted,
-                                                     certified || sweep, canonical_apply_started) != 0) {
+        if(receipt) {
+            if(gpu_force_kick_enqueue_sparse_drift(exec, mirror, list, pending, node_limit, base, n,
+                   nactive, ti, publication.drifted, certified, sparse_tables, All.MaxKernelRadius,
+                   claims, canonical_apply_started) != 0) {throw std::runtime_error(failure);}
+        } else if(gpu_device_node_list_bring_current_device(list, nuniq, ti, publication.drifted,
+                                                            certified || sweep, canonical_apply_started) != 0) {
             throw std::runtime_error("touched-node drift failed");
         }
         const double c_start = my_second();
@@ -909,10 +970,12 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
         failure = "unique-node kick apply or output transfer failed";
         auto *send = kick_send.data;
         canonical_apply_started = true;
-        const int apply_count = std::max(nuniq, nactive);
+        const int apply_count = std::max(node_limit, nactive);
         Kokkos::parallel_for("gpu_force_kick_apply_pack", Kokkos::RangePolicy<>(exec, 0, apply_count),
                              KOKKOS_LAMBDA(int i) {
-            if(i < nuniq) {
+            if(receipt && (!claims->ready(nactive) || claims->drift_failed ||
+                           (!certified && claims->drifted != claims->count))) {return;}
+            if(i < (receipt ? claims->count : nuniq)) {
                 const int no = list[i], k = no - base;
                 if(in_mirror) {
                     force_kick_apply_one_mirror(i, no, k, payload[k], mirror, ti, publication, k < ntop ? &send[direct[k]] : nullptr);
@@ -923,16 +986,59 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
             }
             if(i < nactive) {particles[ids[i]].dp = {};}
         });
-        if(nsend > 0) {
-            using Raw = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-            const size_t bytes = (size_t)nsend * sizeof(DomainKickPacked);
+        if(receipt && gpu_force_kick_peek_launch_error("gpu_force_kick_apply_pack", apply_count)) {
+            throw std::runtime_error(failure);
+        }
+        const int send_copy_count = receipt ? send_capacity : nsend;
+        if(send_copy_count > 0) {
+            const size_t bytes = (size_t)send_copy_count * sizeof(DomainKickPacked);
             Kokkos::deep_copy(exec, Kokkos::View<char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Raw>((char *)kick_send_host, bytes),
                                     Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Raw>((const char *)send, bytes));
         }
-        publication.copy_counts(exec, modeb_counts);
+        if(receipt) {
+            if(publication.counts) {
+                Kokkos::parallel_for("gpu_force_kick_sparse_pack_counts", Kokkos::RangePolicy<>(exec, 0, 1),
+                    KOKKOS_LAMBDA(int) {
+                        claims->modeb_counts[0] = publication.counts[0];
+                        claims->modeb_counts[1] = publication.counts[1];
+                    });
+                if(gpu_force_kick_peek_launch_error("gpu_force_kick_sparse_pack_counts", 1)) {
+                    throw std::runtime_error(failure);
+                }
+            }
+            const Kokkos::View<char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Raw> host_claims(
+                reinterpret_cast<char *>(kick_claims_host), sizeof(ForceKickClaims));
+            const Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Raw> device_claims(
+                reinterpret_cast<const char *>(claims), sizeof(ForceKickClaims));
+            Kokkos::deep_copy(exec, host_claims, device_claims);
+        } else {
+            publication.copy_counts(exec, modeb_counts);
+        }
         exec.fence("gpu_force_kick_apply_pack");
         kick_phase.end();
         if(gizmo_gpu_check_last_error("gpu_force_kick_apply_pack", apply_count) != 0) {throw std::runtime_error(failure);}
+        if(receipt) {
+            const auto &completed = *kick_claims_host;
+            if(!completed.ready(nactive)) {
+                canonical_apply_started = false;
+                retry_stock = completed.overflow && !completed.invalid;
+#ifdef OTH_W50B_KICK_TRACE
+                kick_diag.sparse_receipt_retries += retry_stock;
+#endif
+                return false;
+            }
+            if(completed.drift_failed || (!certified && completed.drifted != completed.count)) {
+                throw std::runtime_error("sparse kick drift did not complete");
+            }
+            nuniq = completed.count;
+            nsend = completed.top_count;
+            modeb_counts[0] = completed.modeb_counts[0];
+            modeb_counts[1] = completed.modeb_counts[1];
+#ifdef OTH_W50B_KICK_TRACE
+            kick_diag.sparse_receipts++;
+            kick_diag.sparse_receipt_exports += nsend;
+#endif
+        }
         kick_diag.wave65a_local_applies++;
         if(nsend > 0) {
             /* Match the dense top-node scan's wire order, including where
@@ -946,7 +1052,9 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
         local_ok = true;
         const double modeb_start = my_second();
         kick_diag.kern_c_s += timediff(c_start, modeb_start);
-        force_kick_modeb_publish(publication, modeb_counts, sweep, nullptr, nuniq);
+        if(!receipt || nuniq > 0) {
+            force_kick_modeb_publish(publication, modeb_counts, sweep, nullptr, nuniq);
+        }
         if(grav_host_tree_is_active()) {
             if(sweep || in_mirror) {grav_host_tree_invalidate();}
             else if(nuniq > 0) {grav_host_tree_sync_nodes_from_device(list, nuniq, nullptr);}
@@ -957,13 +1065,27 @@ bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
     } catch(...) {
         trim.drained = force_kick_device_failure(canonical_apply_started, failure);
     }
+    if(receipt && !trim.drained && !canonical_apply_started) {
+        canonical_apply_started = true;
+        gizmo_request_controlled_stop(929703, "sparse kick stream could not drain",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
     if(!canonical_apply_started) {return false;}
     force_finish_kick_nodes(kick_send_host, local_ok);
     return true;
 }
 
+bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
+{
+    ++kick_diag.wave65a_attempts;
+    bool retry_stock = false;
+    const bool handled = force_update_tree_wave65a(previous, true, retry_stock);
+    return retry_stock ? force_update_tree_wave65a(previous, false, retry_stock) : handled;
+}
+
 void gpu_force_update_release(void)
 {
+    Kokkos::fence("gpu_force_update_release_kick");
     kick_claims.release();
     if(kick_claims_host) {gizmo_gpu_free_pinned_host(kick_claims_host); kick_claims_host = nullptr;}
     kick_work.release();
@@ -2248,6 +2370,17 @@ extern "C" void gpu_force_update_hmax_scratch_release(void)
     if(g_hmax_dev_scratch) {gizmo_gpu_free_device_unfenced(g_hmax_dev_scratch); g_hmax_dev_scratch = nullptr;}
     if(g_hmax_reach_stamps_dev) {gizmo_gpu_free_device_unfenced(g_hmax_reach_stamps_dev); g_hmax_reach_stamps_dev = nullptr;}
     if(g_hmax_counters_pin) {gizmo_gpu_free_pinned_host(g_hmax_counters_pin); g_hmax_counters_pin = nullptr;}
+    if(g_hmax_tiny_records) {
+        gizmo_gpu_free_device_unfenced(g_hmax_tiny_records);
+        g_hmax_tiny_records = nullptr;
+    }
+    if(g_hmax_tiny_receipt) {
+        gizmo_gpu_free_pinned_host(g_hmax_tiny_receipt);
+        g_hmax_tiny_receipt = nullptr;
+    }
+    g_hmax_tiny_count = 0;
+    g_hmax_tiny_ready = false;
+
     if(g_hmax_domain_list_pin) {gizmo_gpu_free_pinned_host(g_hmax_domain_list_pin); g_hmax_domain_list_pin = nullptr;}
     if(g_hmax_reach_flags_pin) {gizmo_gpu_free_pinned_host(g_hmax_reach_flags_pin); g_hmax_reach_flags_pin = nullptr;}
     if(g_top_bounds_dev) {gizmo_gpu_free_device_unfenced(g_top_bounds_dev); g_top_bounds_dev = nullptr;}
@@ -2275,6 +2408,8 @@ extern "C" void gpu_force_update_hmax_scratch_release(void)
 extern "C" void gpu_force_update_hmax_release(void)
 {
     DomainList = NULL;
+    g_hmax_tiny_count = 0;
+    g_hmax_tiny_ready = false;
     g_hmax_domain_list_dev_active = nullptr;
     g_hmax_domain_list_dev_count = 0;
     g_hmax_dev_mode_active = false;
@@ -2564,9 +2699,14 @@ bool gpu_raise_tree_radius_growth_from_host(const int *ids, int count)
 }
 #endif
 
-extern "C" int gpu_force_update_hmax_local(void)
+namespace {
+constexpr int hmax_tiny_retry_stock = 3;
+
+int gpu_force_update_hmax_local_impl(bool allow_tiny)
 {
     hmax_tested_reach = false;
+    g_hmax_tiny_count = 0;
+    g_hmax_tiny_ready = false;
     g_hmax_dev_mode_active = false;
     g_hmax_domain_list_dev_active = nullptr;
     g_hmax_domain_list_dev_count = 0;
@@ -2598,7 +2738,6 @@ extern "C" int gpu_force_update_hmax_local(void)
     size_t claim_cap = (size_t)n_active * claim_depth;
     if(claim_cap > (size_t) Numnodestree) {claim_cap = (size_t) Numnodestree;}
     if(claim_cap < 1) {claim_cap = 1;}
-    const size_t raised_cap = claim_cap;
     const auto coverage = source_reach_map_coverage();
 
     struct HmaxUseGuard {
@@ -2608,6 +2747,28 @@ extern "C" int gpu_force_update_hmax_local(void)
     } use_guard(g_hmax_dev_in_use);
 
     const bool dev_scratch_mode = mirror && !gizmo_gpu_memory_is_host_coherent();
+    bool tiny = allow_tiny && dev_scratch_mode && resident && active.is_discrete_device() &&
+        n_active <= hmax_tiny_active_cap && (!coverage.radius ||
+            (g_hmax_reach_stamps_dev && g_hmax_reach_dev_cap >= NTopnodes && g_hmax_reach_dev_stamp < INT_MAX));
+    if(tiny) {
+        const size_t bytes = hmax_tiny_record_cap * sizeof(DomainHmaxPacked);
+        if(!g_hmax_tiny_records && gizmo_gpu_let_hbm_fits(bytes) && gizmo_device_has_room(bytes, 0.5)) {
+            g_hmax_tiny_records = static_cast<DomainHmaxPacked *>(gizmo_gpu_alloc_device(bytes, "hmax_tiny_records"));
+        }
+        if(g_hmax_tiny_records && !g_hmax_tiny_receipt) {
+            g_hmax_tiny_receipt = static_cast<DomainHmaxPacked *>(gizmo_gpu_alloc_pinned_host(bytes, "hmax_tiny_receipt"));
+        }
+        tiny = g_hmax_tiny_records && g_hmax_tiny_receipt;
+    }
+    const int export_cap = static_cast<int>(std::min(size_t(ntop), 2u * size_t(n_active)));
+    const int list_cap = tiny ? export_cap : ntop;
+    /* Distinct claims fit in Numnodestree. Several active rows may each
+     * raise the same ancestor, so bound tiny raised entries by path visits. */
+    const size_t raised_cap = tiny ? (size_t)n_active * claim_depth : claim_cap;
+    constexpr size_t tiny_words = sizeof(GpuHmaxTinyGuard) / sizeof(int);
+    static_assert(sizeof(GpuHmaxTinyGuard) == 6 * sizeof(int), "hmax guard packing");
+    const size_t counter_words = tiny ? 5 + tiny_words : 5;
+    GpuHmaxTinyGuard *tiny_status = nullptr;
     const Kokkos::DefaultExecutionSpace exec;
     using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
     using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
@@ -2626,8 +2787,8 @@ extern "C" int gpu_force_update_hmax_local(void)
          * in device-local HBM, with pinned host staging ONLY for the 5 scalar counters and
          * the compact changed top-leaf export list. Zero UVM page faults and zero host
          * dereferences of device memory (non-mirror routes remain on SharedSpace below). */
-        const size_t int_words = (size_t)ntop + 5u + claim_cap + raised_cap;
-        const size_t reach_bytes = (size_t)ntop * sizeof(unsigned char);
+        const size_t int_words = (size_t)list_cap + counter_words + claim_cap + raised_cap;
+        const size_t reach_bytes = (size_t)list_cap * sizeof(unsigned char);
         const size_t need_bytes = int_words * sizeof(int) + reach_bytes;
         auto fail_dev_runtime = [&](const char *msg, const char *rec_lbl) -> int {
             try {
@@ -2675,23 +2836,23 @@ extern "C" int gpu_force_update_hmax_local(void)
             g_hmax_dev_scratch_cap = need_bytes;
         }
         if(!g_hmax_counters_pin) {
-            g_hmax_counters_pin = (int *)gizmo_gpu_alloc_pinned_host(5u * sizeof(int), "hmax_counters_pin");
+            g_hmax_counters_pin = (int *)gizmo_gpu_alloc_pinned_host((5 + tiny_words) * sizeof(int), "hmax_counters_pin");
             if(!g_hmax_counters_pin) {return decline_dev_setup();}
         }
-        if(ntop > g_hmax_domain_list_pin_cap || !g_hmax_domain_list_pin) {
-            int *fresh = (int *)gizmo_gpu_alloc_pinned_host((size_t)ntop * sizeof(int), "hmax_domain_list_pin");
+        if(list_cap > g_hmax_domain_list_pin_cap || !g_hmax_domain_list_pin) {
+            int *fresh = (int *)gizmo_gpu_alloc_pinned_host((size_t)list_cap * sizeof(int), "hmax_domain_list_pin");
             if(!fresh) {return decline_dev_setup();}
             if(g_hmax_domain_list_pin) {gizmo_gpu_free_pinned_host(g_hmax_domain_list_pin);}
             g_hmax_domain_list_pin = fresh;
-            g_hmax_domain_list_pin_cap = ntop;
+            g_hmax_domain_list_pin_cap = list_cap;
         }
         if(coverage.radius) {
-            if(ntop > g_hmax_reach_flags_pin_cap || !g_hmax_reach_flags_pin) {
-                unsigned char *fresh = (unsigned char *)gizmo_gpu_alloc_pinned_host((size_t)ntop * sizeof(unsigned char), "hmax_reach_flags_pin");
+            if(list_cap > g_hmax_reach_flags_pin_cap || !g_hmax_reach_flags_pin) {
+                unsigned char *fresh = (unsigned char *)gizmo_gpu_alloc_pinned_host((size_t)list_cap * sizeof(unsigned char), "hmax_reach_flags_pin");
                 if(!fresh) {return decline_dev_setup();}
                 if(g_hmax_reach_flags_pin) {gizmo_gpu_free_pinned_host(g_hmax_reach_flags_pin);}
                 g_hmax_reach_flags_pin = fresh;
-                g_hmax_reach_flags_pin_cap = ntop;
+                g_hmax_reach_flags_pin_cap = list_cap;
             }
             if(NTopnodes > g_hmax_reach_dev_cap || !g_hmax_reach_stamps_dev) {
                 const size_t st_bytes = (size_t)NTopnodes * sizeof(int);
@@ -2726,12 +2887,13 @@ extern "C" int gpu_force_update_hmax_local(void)
         flags_dev        = base_i;              /* [0..1] */
         domain_count_dev = base_i + 2;          /* [2] */
         raised_flags_dev = base_i + 3;          /* [3..4] */
-        domain_list_dev  = base_i + 5;
-        claim_list_dev   = domain_list_dev + ntop;
+        if(tiny) {tiny_status = reinterpret_cast<GpuHmaxTinyGuard *>(base_i + 5);}
+        domain_list_dev  = base_i + counter_words;
+        claim_list_dev   = domain_list_dev + list_cap;
         raised_list_dev  = claim_list_dev + claim_cap;
         reach_flags_dev  = reinterpret_cast<unsigned char *>(raised_list_dev + raised_cap);
         try {
-            Kokkos::deep_copy(exec, Kokkos::View<int *, DevSp, Unm>(flags_dev, 5u), 0);
+            Kokkos::deep_copy(exec, Kokkos::View<int *, DevSp, Unm>(flags_dev, counter_words), 0);
         } catch(...) {
             return fail_dev_runtime("gpu_force_update_hmax_local: counter zero failed",
                                     "hmax_counters_zero_recover");
@@ -2814,7 +2976,27 @@ extern "C" int gpu_force_update_hmax_local(void)
      * certified current at ti_now, where every node's Ti_current == ti_now and mirror is fresh). */
     DomainList = dev_scratch_mode ? g_hmax_domain_list_pin : domain_list_dev;
     DomainNumChanged = 0;
-    if(!gpu_gravity_tree_nodes_current_at(ti_now) && n_active > 0)
+    if(tiny) {
+        GlobFlag++;
+        try {
+            if(!gpu_hmax_enqueue_tiny_claim_drift(exec, active_dev, n_active, Pp, claim_list_dev,
+                                                int(claim_cap), int(claim_depth), GlobFlag, ti_now, tiny_status)) {
+                exec.fence("hmax_tiny_setup_decline");
+                if(gizmo_controlled_stop_local_reason()) {DomainList = nullptr; return 0;}
+                return hmax_tiny_retry_stock;
+            }
+        } catch(...) {
+            try {exec.fence("hmax_tiny_claim_recover");}
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(929714, "tiny hmax claim drain failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(929714, "tiny hmax claim launch failed", __FILE__, __LINE__, __FUNCTION__);
+            DomainList = nullptr;
+            return 0;
+        }
+    }
+    else if(!gpu_gravity_tree_nodes_current_at(ti_now) && n_active > 0)
     {
         GlobFlag++;
         const int gclaim = GlobFlag;
@@ -2884,6 +3066,7 @@ extern "C" int gpu_force_update_hmax_local(void)
     GlobFlag++;
     const int gband = GlobFlag;
     int domain_count_h = 0, raised_count_h = 0, raised_ovf_h = 0;
+    int tiny_drifted = 0;
     {
         const int *act = active_dev;
         int *dlist = domain_list_dev, *dcount = domain_count_dev;
@@ -2928,12 +3111,12 @@ extern "C" int gpu_force_update_hmax_local(void)
         }
         const int top_count = NTopnodes;
         const double max_kernel_radius = (double) All.MaxKernelRadius;
-        // Each active row can append once while raising a top leaf and once for reach invalidation.
-        const int export_cap = static_cast<int>(std::min(size_t(ntop), 2u * size_t(n_active)));
         bool raise_ok = false;
         try {
             Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<>(exec, 0, n_active),
                                  KOKKOS_LAMBDA(const int idx) {
+                if(tiny_status && (tiny_status->invalid || tiny_status->overflow || tiny_status->drift_failed ||
+                                   tiny_status->validated != n_active || tiny_status->drifted != tiny_status->count)) {return;}
                 const int i = act[idx];
                 const GpuHmaxParticle p = hmax_particle(i, Pp, max_kernel_radius);
                 if(p.type < 0) {return;}
@@ -2961,7 +3144,7 @@ extern "C" int gpu_force_update_hmax_local(void)
                     if((mirror ? tree.bitflags[off] : No[no].u.d.bitflags) & (1 << BITFLAG_TOPLEVEL)) {
                         if(Kokkos::atomic_exchange(mirror ? &tree.flag[off] : &Ex[no].Flag, gband) != gband) {
                             const int slot = Kokkos::atomic_fetch_add(dcount, 1);
-                            if(slot < ntop) {dlist[slot] = no;}
+                            if(slot < list_cap) {dlist[slot] = no;}
                         }
                         break;
                     }
@@ -2987,12 +3170,33 @@ extern "C" int gpu_force_update_hmax_local(void)
                         Kokkos::atomic_store(reach_stamps + offset, reach_stamp);
                         if(Kokkos::atomic_exchange(mirror ? &tree.flag[offset] : &Ex[leaf].Flag, gband) != gband) {
                             const int slot = Kokkos::atomic_fetch_add(dcount, 1);
-                            if(slot < ntop) {dlist[slot] = leaf;}
+                            if(slot < list_cap) {dlist[slot] = leaf;}
                         }
                     }
                 }
             });
-            if(dev_scratch_mode) {
+            if(tiny) {
+                auto *packed = g_hmax_tiny_records;
+                Kokkos::parallel_for("gpu_hmax_tiny_pack", Kokkos::RangePolicy<>(exec, 0, export_cap),
+                    KOKKOS_LAMBDA(int k) {
+                        if(tiny_status->invalid || tiny_status->overflow || tiny_status->drift_failed ||
+                           tiny_status->validated != n_active || tiny_status->drifted != tiny_status->count || *raised_overflow || *dcount > export_cap || k >= *dcount) {return;}
+                        const int node = dlist[k], off = node - base;
+                        DomainHmaxPacked record = {};
+                        record.node = node;
+                        record.reach_map_stale = reach_stamps && off < top_count && reach_stamps[off] == reach_stamp;
+                        record.hmax = tree.hmax[off];
+                        record.divVmax = tree.divVmax[off];
+                        for(int t = 0; t < 6; ++t) {record.hmax_per_type[t] = tree.hmax_per_type[size_t(off) * 6 + t];}
+                        packed[k] = record;
+                    });
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<DomainHmaxPacked *, PinSp, Unm>(g_hmax_tiny_receipt, export_cap),
+                    Kokkos::View<const DomainHmaxPacked *, DevSp, Unm>(packed, export_cap));
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin, counter_words),
+                    Kokkos::View<const int *, DevSp, Unm>(flags_dev, counter_words));
+            } else if(dev_scratch_mode) {
                 if(hmax_tested_reach) {
                     Kokkos::parallel_for("gpu_hmax_gather_reach_flags", Kokkos::RangePolicy<>(exec, 0, export_cap),
                         KOKKOS_LAMBDA(const int k) {
@@ -3032,6 +3236,24 @@ extern "C" int gpu_force_update_hmax_local(void)
         domain_count_h = dev_scratch_mode ? g_hmax_counters_pin[2] : domain_count_dev[0];
         raised_count_h = dev_scratch_mode ? g_hmax_counters_pin[3] : raised_flags_dev[0];
         raised_ovf_h   = dev_scratch_mode ? g_hmax_counters_pin[4] : raised_flags_dev[1];
+        if(tiny) {
+            GpuHmaxTinyGuard ready;
+            memcpy(&ready, g_hmax_counters_pin + 5, sizeof(ready));
+            if(!ready.invalid && ready.overflow && !gizmo_controlled_stop_local_reason()) {
+                DomainList = nullptr;
+                return hmax_tiny_retry_stock;
+            }
+            if(ready.invalid || ready.drift_failed || ready.validated != n_active || ready.drifted != ready.count ||
+               raised_ovf_h || gizmo_controlled_stop_local_reason()) {
+                if(!gizmo_controlled_stop_local_reason()) {
+                    gizmo_request_controlled_stop(929714, "tiny hmax receipt validation failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                DomainList = nullptr;
+                return 0;
+            }
+            tiny_drifted = ready.drifted;
+        }
         if(dev_scratch_mode && (domain_count_h < 0 || domain_count_h > export_cap)) {
             gizmo_request_controlled_stop(929714, "gpu_force_update_hmax_local: out-of-range top-leaf export count",
                                           __FILE__, __LINE__, __FUNCTION__);
@@ -3041,6 +3263,11 @@ extern "C" int gpu_force_update_hmax_local(void)
         }
     }
     hmax_phase.end();
+    if(tiny_drifted > 0) {
+        /* The stock claim path publishes drifted geometry to both host
+         * walker shadows, including nodes whose hmax bands did not grow. */
+        mode_b_host_tree_sync_nodes_from_device(claim_list_dev, tiny_drifted, nullptr);
+    }
     {
         const int n_raised = (raised_count_h < (int) raised_cap) ? raised_count_h : (int) raised_cap;
         if(raised_ovf_h) {
@@ -3061,12 +3288,34 @@ extern "C" int gpu_force_update_hmax_local(void)
         DomainNumChanged = ntop;
         endrun(929713);
     }
+    if(tiny) {
+        g_hmax_tiny_count = DomainNumChanged;
+        g_hmax_tiny_ready = true;
+        for(int k = 0; k < g_hmax_tiny_count; ++k) {
+            g_hmax_domain_list_pin[k] = g_hmax_tiny_receipt[k].node;
+            if(hmax_tested_reach) {g_hmax_reach_flags_pin[k] = g_hmax_tiny_receipt[k].reach_map_stale;}
+        }
+    }
     if(dev_scratch_mode) {
         g_hmax_dev_mode_active = true;
         g_hmax_domain_list_dev_active = domain_list_dev;
         g_hmax_domain_list_dev_count = DomainNumChanged;
     }
     return 0;
+}
+
+
+} // namespace
+
+extern "C" int gpu_force_hmax_tiny_receipt_records(void)
+{
+    return g_hmax_tiny_ready ? g_hmax_tiny_count : -1;
+}
+
+extern "C" int gpu_force_update_hmax_local(void)
+{
+    const int result = gpu_force_update_hmax_local_impl(true);
+    return result == hmax_tiny_retry_stock ? gpu_force_update_hmax_local_impl(false) : result;
 }
 
 static void top_bounds_trim_oversize_unfenced(void)
@@ -3157,6 +3406,10 @@ static bool top_bounds_ensure_changed(size_t ints)
 bool gpu_hmax_pack_top_bounds(DomainHmaxPacked *host, const int *nodes, int count)
 {
     if(!count) {return true;}
+    if(g_hmax_tiny_ready && host && nodes == g_hmax_domain_list_pin && count == g_hmax_tiny_count) {
+        std::copy_n(g_hmax_tiny_receipt, count, host);
+        return true;
+    }
     struct HmaxUseGuard {
         int &flag;
         explicit HmaxUseGuard(int &f) : flag(f) { flag = 1; }

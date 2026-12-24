@@ -2026,20 +2026,27 @@ enum class HmaxRoute {
   NoncanonicalTree, Declined, ClaimOverflow, Stop, Count
 };
 
-static void hmax_count_route(HmaxRoute route)
+static void hmax_count_route(HmaxRoute route, int tiny_records)
 {
-#ifdef OTH_P0_SCOREBOARD
+#if defined(OTH_P0_SCOREBOARD) || defined(OTH_W50A_HMAX_TRACE)
   static unsigned long long calls[static_cast<int>(HmaxRoute::Count)] = {};
+  static unsigned long long tiny_receipts = 0, tiny_exports = 0;
   ++calls[static_cast<int>(route)];
+  if(tiny_records >= 0) {
+    ++tiny_receipts;
+    tiny_exports += tiny_records;
+  }
   if(All.NumCurrentTiStep % 100 != 0) {return;}
   printf("[HMAX_ROUTES] rank=%d step=%lld native=%llu density_device=%llu density_in_place=%llu "
          "empty=%llu unavailable=%llu tiny_policy=%llu noncanonical_tree=%llu "
-         "declined=%llu claim_overflow=%llu stop=%llu\n",
+         "declined=%llu claim_overflow=%llu stop=%llu tiny_receipts=%llu tiny_exports=%llu\n",
          ThisTask, (long long)All.NumCurrentTiStep,
-         calls[0], calls[1], calls[2], calls[3], calls[4], calls[5], calls[6], calls[7], calls[8], calls[9]);
+         calls[0], calls[1], calls[2], calls[3], calls[4], calls[5], calls[6], calls[7], calls[8], calls[9], tiny_receipts, tiny_exports);
   memset(calls, 0, sizeof(calls));
+  tiny_receipts = tiny_exports = 0;
 #else
   (void)route;
+  (void)tiny_records;
 #endif
 }
 
@@ -2109,7 +2116,8 @@ void force_update_hmax(void)
   if(device_result != 0) {
     route = device_result == GPU_HMAX_CLAIM_OVERFLOW ? HmaxRoute::ClaimOverflow : HmaxRoute::Declined;
   }
-  hmax_count_route(gizmo_controlled_stop_local_reason() ? HmaxRoute::Stop : route);
+  hmax_count_route(gizmo_controlled_stop_local_reason() ? HmaxRoute::Stop : route,
+                   try_device ? gpu_force_hmax_tiny_receipt_records() : -1);
   bool tree_readable = true;
   if(!on_device)
   {
