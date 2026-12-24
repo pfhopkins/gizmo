@@ -2217,8 +2217,9 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 const double ratio = C_LIGHT_CODE_REDUCED * dt_seg / hi;
                 if(ratio > max_c_dt_h) {max_c_dt_h = ratio;}
             }
-            const int K_macro = nn_par ? ((max_c_dt_h > 30.0) ? 2 : 1)
-                                       : ((max_c_dt_h > 40.0) ? 4 : 2);
+            /* Match K_macro across C2b and Neural M1 so neural warm-start accelerates PCG at the
+             * exact trained macro-step dt_m without halving Strang-split temporal resolution! */
+            const int K_macro = (max_c_dt_h > 40.0) ? 4 : 2;
             const double dt_m = dt_seg / (double)K_macro;
             std::vector<uint8_t> all_act((size_t)n_core_glob, 1u);
             std::vector<double>  all_dt((size_t)n_core_glob, dt_m);
