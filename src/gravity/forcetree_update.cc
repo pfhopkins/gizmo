@@ -1615,7 +1615,7 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
         if(father_slot >= 0) {kick_accumulate(acc[father_slot], acc[k]);}
       }
 
-    if(!gpu_force_finish_kick_apply(uniq, acc, nuniq, All.Ti_Current))
+    if(nuniq > 0 && !gpu_force_finish_kick_apply(uniq, acc, nuniq, All.Ti_Current))
       {
         if(gpu_gravity_tree_ensure_host_aos("force_finish_kick_nodes_apply")) {   /* before the threaded host apply */
 #ifdef _OPENMP

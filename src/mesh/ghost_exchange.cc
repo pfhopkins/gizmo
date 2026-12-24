@@ -823,6 +823,14 @@ extern "C" void ghost_exchange_run(const struct ghost_exchange_spec_t *spec)
     ghost_exchange_impl(spec);
 }
 
+extern "C" void ghost_exchange_nlr_prepared(const ghost_exchange_spec_t *spec,
+    const ghost_compact_record *record, const gx_query_t *device_queries,
+    int local_count, long long global_count, double build_seconds)
+{
+    const GxPreparedCompactQueries prepared{device_queries, local_count, build_seconds, global_count};
+    ghost_exchange_impl(spec, record, false, &prepared);
+}
+
 static inline int ghost_particle_slots_fit(long long required)
 {
     if(required > (long long)All.MaxPart) {return 0;}

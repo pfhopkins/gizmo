@@ -462,6 +462,11 @@ struct GpuHmaxTinyGuard {
 bool gpu_hmax_enqueue_tiny_claim_drift(const Kokkos::DefaultExecutionSpace &exec, const int *active, int nactive,
                                        const struct particle_data *particles, int *claimed, int cap, int depth,
                                        int stamp, integertime ti, struct GpuHmaxTinyGuard *status);
+int gpu_hmax_enqueue_remote_claim_drift(const Kokkos::DefaultExecutionSpace &exec,
+    const struct gpu_gravity_tree_soa_t &tree, const struct DomainHmaxPacked *records, int count,
+    int *claimed, int cap, int depth, int base, int ntop, int stamp, integertime ti,
+    bool certified, struct DriftKickTableView tables, double max_radius, struct GpuHmaxTinyGuard *status,
+    bool &canonical_apply_started);
 #endif
 /* Publish the listed nodes' mirrors again from their canonical state, without drifting: for a caller that changed the
  * canonical fields of a list it brought current above.  0 = done, 1 = no mirror or an index outside it. */

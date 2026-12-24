@@ -3051,6 +3051,12 @@ const gx_query_t *gx_sender_build_ordered_queries(const int *device_ids, const d
     return queries;
 }
 
+bool gx_sender_ordered_queries_current(const gx_query_t *device_queries, int count)
+{
+    return device_queries && device_queries == g_gx_sender_ws.queries_d
+        && count > 0 && count <= g_gx_sender_ws.cap_queries;
+}
+
 static bool gx_sender_prepare_routing(const GxDeviceTreeView &tree, int count)
 {
     auto &ws = g_gx_sender_ws;

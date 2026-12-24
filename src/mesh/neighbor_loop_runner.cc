@@ -4813,10 +4813,20 @@ struct NlrOrderedSourceRows {
     NlrOrderedSourceRows() = default;
     NlrOrderedSourceRows(const NlrOrderedSourceRows &) = delete;
     NlrOrderedSourceRows &operator=(const NlrOrderedSourceRows &) = delete;
-    ~NlrOrderedSourceRows() {if(radii) {gizmo_gpu_free_device_unfenced(radii);}}
+    ~NlrOrderedSourceRows() {release();}
+
+    void release()
+    {
+        if(radii) {gizmo_gpu_free_device_unfenced(radii);}
+        radii = nullptr;
+        ids = nullptr;
+        count = 0;
+    }
 
     void publish(const neighbor_loop_args &args, const double *host_radii)
     {
+        if(usable(args)) {return;}
+        release();
         if(!args.active_list || !host_radii || args.num_active <= 0
            || gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_device_reads_in_place()
            || gizmo_controlled_stop_local_reason()) {return;}
@@ -4841,6 +4851,55 @@ struct NlrOrderedSourceRows {
             && gizmo_particle_storage_device_reads_in_place();
     }
 };
+
+#ifdef SINK_PARTICLES
+template <typename Spec>
+constexpr bool nlr_sink_ordered_import_v = std::is_same_v<Spec, SinkEnv1Spec> ||
+    std::is_same_v<Spec, SinkFeedSpec> || std::is_same_v<Spec, SinkSwkSpec>;
+
+struct NlrPreparedImport {
+    const neighbor_loop_args &args;
+    const double *radii;
+    NlrOrderedSourceRows &rows;
+    bool device_path;
+};
+
+static bool nlr_try_prepared_import(const ghost_exchange_spec_t &spec, void *context)
+{
+    auto &prep = *static_cast<NlrPreparedImport *>(context);
+    const int count = prep.args.num_active;
+    const gx_query_t *queries = nullptr;
+    const double begin = my_second();
+    if(count > 0 && prep.device_path) {
+        prep.rows.publish(prep.args, prep.radii);
+        if(prep.rows.usable(prep.args)) {
+            queries = gx_sender_build_ordered_queries(prep.rows.ids, prep.rows.radii, count,
+                                                       spec.safety_factor, prep.rows.layout.generation);
+        }
+    }
+    const double build_seconds = timediff(begin, my_second());
+    const long long local[3] = {
+        count,
+        count > 0 && !gx_sender_ordered_queries_current(queries, count),
+        gizmo_controlled_stop_local_reason() != nullptr
+    };
+    long long agreed[3] = {};
+    MPI_Allreduce(local, agreed, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(agreed[2]) {
+        gizmo_exit_bad_stop_if_requested("nlr_prepared_import");
+        return true;
+    }
+    if(agreed[1]) {return false;}
+
+    ghost_exchange_nlr_prepared(&spec, nullptr, queries, count, agreed[0], build_seconds);
+#ifdef OTH_W43B2_PREPARED_TRACE
+    if(ThisTask == 0) {
+        printf("[NLR_PREPARED_GHOST] caller=%s local=%d global=%lld\n", spec.caller_name, count, agreed[0]);
+    }
+#endif
+    return true;
+}
+#endif
 
 template <typename Spec>
 static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrOrderedSourceRows &source_rows)
@@ -7600,10 +7659,22 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
         fflush(stderr);
         endrun(7312);
     }
+    NlrOrderedSourceRows source_rows;
     if(nlr_path_uses_imported_ghosts(plan.path)) {
         if(nlr_caller_owns_ghost_pool(args)) {
             nlr_check_caller_owned_ghost_pool(args, Spec::loop_name);
         } else {
+            GizmoPreparedGhostImport try_prepared = nullptr;
+            void *prepared_context = nullptr;
+#ifdef SINK_PARTICLES
+            NlrPreparedImport prep{args, radii_ptr, source_rows, plan.path == NeighborLoopPlan::Path::ModeA_GpuNgl};
+            if constexpr (nlr_sink_ordered_import_v<Spec>) {
+                if(NTask > 1 && !gizmo_gpu_default_space_is_host()) {
+                    try_prepared = nlr_try_prepared_import;
+                    prepared_context = &prep;
+                }
+            }
+#endif
             gizmo_request_filtered_ghost_import_fresh(Spec::loop_name,
                                                        Spec::search_mode,
                                                        nlr_effective_neighbor_type_mask(args, Spec::neighbor_type_mask),
@@ -7612,7 +7683,9 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
                                                        radii_ptr,
                                                        args.ghost_safety_factor,
                                                        Spec::radius_policy,
-                                                       nlr_spec_symmetric_j_radius_scale<Spec>());
+                                                       nlr_spec_symmetric_j_radius_scale<Spec>(),
+                                                       try_prepared,
+                                                       prepared_context);
             /* Ghost import grew NumPart and may have realloc'd P/CellP. Refresh
              * the runner's data view; only paths that imported ghosts read this
              * extended view (Mode B paths use the original args via copy). */
@@ -7622,15 +7695,20 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
         }
     }
 
-    // While import consumes the host record, publish only after the import has
-    // finished changing storage. The raw radii still come from the same frozen
-    // caller rows used by the import and will also drive the pair source pack.
-    NlrOrderedSourceRows source_rows;
+    // Reuse ordered rows only while the post-import local layout matches their lease.
 #ifdef SINK_PARTICLES
-    if constexpr (std::is_same_v<Spec, SinkEnv1Spec> || std::is_same_v<Spec, SinkFeedSpec>
-                  || std::is_same_v<Spec, SinkSwkSpec>) {
+    if constexpr (nlr_sink_ordered_import_v<Spec>) {
         if(!args.external_csr && plan.path == NeighborLoopPlan::Path::ModeA_GpuNgl) {
+#ifdef OTH_W43B2_PREPARED_TRACE
+            const bool reused = source_rows.usable(args);
+#endif
             source_rows.publish(args, radii_ptr);
+#ifdef OTH_W43B2_PREPARED_TRACE
+            if(ThisTask == 0 && source_rows.usable(args)) {
+                printf("[NLR_ORDERED_SOURCE_ROWS] caller=%s count=%d reused=%d\n",
+                       Spec::loop_name, source_rows.count, reused ? 1 : 0);
+            }
+#endif
         }
     }
 #endif

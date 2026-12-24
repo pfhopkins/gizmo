@@ -525,6 +525,7 @@ const struct gx_query_t *gx_sender_build_active_queries(const int *device_active
 const struct gx_query_t *gx_sender_build_ordered_queries(const int *device_ids, const double *raw_radii,
                                                            int count, double safety, uint64_t layout_generation,
                                                            int reserve_for = 0);
+bool gx_sender_ordered_queries_current(const struct gx_query_t *device_queries, int count);
 int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,
                           unsigned int supply_mask, int search_mode,
                           mode_b_radius_policy_t radius_policy,

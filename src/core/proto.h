@@ -1336,7 +1336,13 @@ void ghost_exchange_hydro(double safety_factor);
 void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compact_record *import_rec);
 void ghost_exchange_hydro_oneway(double safety_factor);
 struct ghost_exchange_spec_t;
+struct ghost_compact_record;
+struct gx_query_t;
 extern "C" void ghost_exchange_run(const struct ghost_exchange_spec_t *spec);
+/* All ranks admitted the exact query batch and agreed its global count and STOP status. */
+extern "C" void ghost_exchange_nlr_prepared(const struct ghost_exchange_spec_t *spec,
+    const struct ghost_compact_record *record, const struct gx_query_t *device_queries,
+    int local_count, long long global_count, double build_seconds);
 void ghost_exchange_cleanup(void);
 /* True iff a ghost import is live (pool materialized, between import and cleanup);
  * do not infer liveness from ghost_get_num_ghosts()==0, which also holds for a live

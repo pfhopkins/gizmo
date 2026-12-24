@@ -1215,6 +1215,59 @@ extern "C" bool gpu_hmax_enqueue_tiny_claim_drift(const Kokkos::DefaultExecution
     return true;
 }
 
+extern "C" int gpu_hmax_enqueue_remote_claim_drift(const Kokkos::DefaultExecutionSpace &exec,
+    const gpu_gravity_tree_soa_t &tree, const DomainHmaxPacked *records, int count,
+    int *claimed, int cap, int depth, int base, int ntop, int stamp, integertime ti,
+    bool certified, DriftKickTableView tables, double max_radius, GpuHmaxTinyGuard *status,
+    bool &canonical_apply_started)
+{
+    Kokkos::parallel_for("gpu_hmax_remote_claim_validate", Kokkos::RangePolicy<>(exec, 0, count),
+        KOKKOS_LAMBDA(int i) {
+            int node = records[i].node;
+            if(node < base || node - base >= ntop) {Kokkos::atomic_store(&status->invalid, 1); return;}
+            if(tree.bitflags[node - base] & (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {
+                node = tree.father[node - base];
+            }
+            bool stale_prefix = !certified;
+            for(int visited = 0; node >= 0; ++visited) {
+                if(visited == depth) {Kokkos::atomic_store(&status->overflow, 1); return;}
+                if(node < base || node - base >= ntop) {Kokkos::atomic_store(&status->invalid, 1); return;}
+                const int k = node - base;
+                if(tree.node_ti[k] < 0 || !mirror_kick_time_valid(tree, k, ti) ||
+                   (certified && tree.node_ti[k] != ti)) {
+                    Kokkos::atomic_store(&status->invalid, 1);
+                    return;
+                }
+                /* The original claim stops at the first current or claimed node.
+                 * Validation continues because the subsequent raise can go farther. */
+                if(stale_prefix) {
+                    if(tree.node_ti[k] == ti || Kokkos::atomic_exchange(&tree.flag[k], stamp) == stamp) {
+                        stale_prefix = false;
+                    } else {
+                        const int slot = Kokkos::atomic_fetch_add(&status->count, 1);
+                        if(slot < cap) {claimed[slot] = node;}
+                        else {Kokkos::atomic_store(&status->overflow, 1);}
+                    }
+                }
+                node = tree.father[k];
+            }
+            Kokkos::atomic_inc(&status->validated);
+        });
+    if(gpu_force_kick_peek_launch_error("gpu_hmax_remote_claim_validate", count)) {return 1;}
+    if(certified) {return 0;}
+    canonical_apply_started = true;
+    Kokkos::parallel_for("gpu_hmax_remote_drift", Kokkos::RangePolicy<>(exec, 0, cap),
+        KOKKOS_LAMBDA(int i) {
+            if(status->invalid || status->overflow || status->validated != count || i >= status->count) {return;}
+            if(mirror_node_bring_current(tree, claimed[i] - base, ti, tables, max_radius, false)) {
+                Kokkos::atomic_store(&status->drift_failed, 1);
+            } else {
+                Kokkos::atomic_inc(&status->drifted);
+            }
+        });
+    return gpu_force_kick_peek_launch_error("gpu_hmax_remote_drift", cap);
+}
+
 extern "C" bool gpu_force_kick_prepare_sparse_drift(DriftKickTableView &tables, bool certified)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1229,8 +1282,13 @@ extern "C" int gpu_force_kick_enqueue_sparse_drift(const Kokkos::DefaultExecutio
     Kokkos::parallel_for("gpu_force_kick_sparse_validate", Kokkos::RangePolicy<>(exec, 0, cap),
         KOKKOS_LAMBDA(int i) {
             if(claims->overflow || claims->rows != nactive || i >= claims->count) {return;}
-            const int k = list[i] - base;
-            if(k < 0 || k >= nodes || pending[k] != 0 || !mirror_kick_time_valid(mirror, k, ti) ||
+            const int no = list[i];
+            if(no < base || no - base >= nodes) {
+                Kokkos::atomic_store(&claims->invalid, 1);
+                return;
+            }
+            const int k = no - base;
+            if((pending && pending[k] != 0) || !mirror_kick_time_valid(mirror, k, ti) ||
                (certified && mirror.node_ti[k] != ti)) {
                 Kokkos::atomic_store(&claims->invalid, 1);
                 return;

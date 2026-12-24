@@ -100,6 +100,10 @@ static inline void gizmo_density_prep_ghosts(double safety)
  * legacy non-runner callers explicitly pass MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES
  * + 1.0 to preserve their pre-policy behavior byte-for-byte.  Compiler enforces
  * explicit-thread at every call site (no silent LEGACY fallback default). */
+/* The callback runs after the shared drift, before any host query capture.
+ * Returning true means the collective import was handled by the callback. */
+using GizmoPreparedGhostImport = bool (*)(const ghost_exchange_spec_t &, void *);
+
 static inline void gizmo_request_filtered_ghost_import(const char *caller_name,
                                                        int search_mode,
                                                        unsigned int supply_type_mask,
@@ -108,12 +112,34 @@ static inline void gizmo_request_filtered_ghost_import(const char *caller_name,
                                                        const double *active_radii,
                                                        double safety,
                                                        mode_b_radius_policy_t radius_policy,
-                                                       double j_radius_scale)
+                                                       double j_radius_scale,
+                                                       GizmoPreparedGhostImport try_prepared = nullptr,
+                                                       void *prepared_context = nullptr)
 {
     double t0 = my_second();
     move_particles(gizmo_host_ti_current());
     double t_drift = timediff(t0, my_second());
     cpu_charge_child(CPU_DENSMISC, t_drift);   /* charged when its span ends (see cpu_charge) */
+
+    struct ghost_exchange_spec_t sp = {
+        0u,
+        supply_type_mask,
+        search_mode,
+        safety,
+        caller_name,
+        num_active,
+        nullptr,
+        nullptr,
+        radius_policy,
+        j_radius_scale
+    };
+
+    if(try_prepared) {
+        const double prepare_t0 = my_second(), child_before = CPU_ChildCharged;
+        const bool handled = try_prepared(sp, prepared_context);
+        cpu_charge_child(CPU_GHOSTIMPORT, cpu_minus_children(timediff(prepare_t0, my_second()), child_before));
+        if(handled) {return;}
+    }
 
     int alloc_n = (num_active > 0 ? num_active : 1);
     double (*qpos)[3] = (double (*)[3]) malloc((size_t)alloc_n * sizeof(double[3]));
@@ -125,19 +151,8 @@ static inline void gizmo_request_filtered_ghost_import(const char *caller_name,
         qpos[a][2] = P[i].Pos[2];
         qh[a] = active_radii[a];
     }
-
-    struct ghost_exchange_spec_t sp = {
-        0u,
-        supply_type_mask,
-        search_mode,
-        safety,
-        caller_name,
-        num_active,
-        (const double (*)[3]) qpos,
-        (const double *) qh,
-        radius_policy,
-        j_radius_scale
-    };
+    sp.query_pos = qpos;
+    sp.query_h = qh;
 
     double t1 = my_second(); double child0_gi = CPU_ChildCharged;
     ghost_exchange_run(&sp);
@@ -169,12 +184,14 @@ static inline int gizmo_request_filtered_ghost_import_fresh(const char *caller_n
                                                            const double *active_radii,
                                                            double safety,
                                                            mode_b_radius_policy_t radius_policy,
-                                                           double j_radius_scale)
+                                                           double j_radius_scale,
+                                                           GizmoPreparedGhostImport try_prepared = nullptr,
+                                                           void *prepared_context = nullptr)
 {
     ghost_exchange_cleanup();
     gizmo_request_filtered_ghost_import(caller_name, search_mode, supply_type_mask,
                                         active_indices, num_active, active_radii, safety,
-                                        radius_policy, j_radius_scale);
+                                        radius_policy, j_radius_scale, try_prepared, prepared_context);
     return 1;
 }
 
