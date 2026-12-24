@@ -1353,7 +1353,7 @@ GPU_OBJS += system/timing_breakdown.o
 ifneq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 OBJS     += ml/ml_state_registry.o ml/ml_boundary_ledger.o
 GPU_OBJS += ml/ml_engine.o ml/ml_deploy_engine.o
-INCL     += ml/ml_engine.h ml/ml_deploy_engine.h ml/ml_state_registry.h ml/ml_boundary_ledger.h ml/ml_solvers.h ml/ml_backend.h ml/ml_device_arena.h
+INCL     += ml/ml_engine.h ml/ml_deploy_engine.h ml/ml_solvers.h ml/ml_backend.h ml/ml_device_arena.h
 endif
 
 # Epoch 3 deep-hierarchy super-stepping adapter built natively on Engine 1 + Engine 2 (requires ML_NEURAL_POTENTIAL)
@@ -1362,7 +1362,7 @@ ifeq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 $(error ML_SUPERSTEP requires ML_NEURAL_POTENTIAL)
 endif
 GPU_OBJS += ml/ml_superstep.o
-INCL     += ml/ml_superstep.h ml/ml_superstep_mp.h
+INCL     += ml/ml_superstep.h
 endif
 
 # classical shared softened-field spatial patches (GRAVITY_SHARED_FIELD_PATCHES or GRAVITY_NBODY_ACCELERATION)
@@ -1679,7 +1679,11 @@ ml/ml_engine.o: ml/ml_engine.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_deploy_engine.o: ml/ml_deploy_engine.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-ml/ml_superstep.o: ml/ml_superstep.cc $(INCL) $(CONFIG) compile_time_info.cc
+ml/ml_state_registry.o: ml/ml_state_registry.cc ml/ml_state_registry.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(CXX) $(CFLAGS) -c $< -o $@
+ml/ml_boundary_ledger.o: ml/ml_boundary_ledger.cc ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(CXX) $(CFLAGS) -c $< -o $@
+ml/ml_superstep.o: ml/ml_superstep.cc ml/ml_superstep_mp.h ml/ml_state_registry.h ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_halo_surrogate.o: ml/ml_halo_surrogate.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

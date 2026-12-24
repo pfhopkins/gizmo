@@ -6812,7 +6812,10 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
     }
     int glob_valid = 0;
     MPI_Allreduce(&loc_valid, &glob_valid, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    if(!glob_valid) {return false;}
+    if(!glob_valid) {
+        if(ThisTask == 0) {printf("ML_SS_PROJ_FAIL reason=loc_valid from_props=%d n_loc=%zu snaps=%zu keys=%zu\n", (int)from_props, n_local, c->open_snaps_local.size(), c->member_keys.size()); fflush(stdout);}
+        return false;
+    }
 
     std::vector<double> m_arr(n_local, 0.0), h0_arr(n_local, 0.0), h1_arr(n_local, 0.0);
     std::vector<double> u0_arr(n_local, 0.0), u1_arr(n_local, 0.0);
@@ -6866,6 +6869,7 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
                                               h1_arr.empty() ? nullptr : h1_arr.data(),
                                               pt_arr.empty() ? nullptr : pt_arr.data(),
                                               (int)n_local, w1_arr)) {
+        if(ThisTask == 0) {printf("ML_SS_PROJ_FAIL reason=self_grav\n"); fflush(stdout);}
         return false;
     }
 

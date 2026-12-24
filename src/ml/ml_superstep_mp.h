@@ -247,7 +247,11 @@ static inline bool project_gas_energy_slack(double *u_arr, const double *m_arr, 
     }
     int glob_fin = 0;
     MPI_Allreduce(&loc_fin, &glob_fin, 1, MPI_INT, MPI_LAND, comm);
-    if(!glob_fin) {return false;}
+    if(!glob_fin) {
+        int r0 = 0; MPI_Comm_rank(comm, &r0);
+        if(r0 == 0) {printf("ML_SS_PROJ_FAIL reason=nonfinite\n"); fflush(stdout);}
+        return false;
+    }
 
     double S_tot = 0.0;
     MPI_Allreduce(&loc_slack, &S_tot, 1, MPI_DOUBLE, MPI_SUM, comm);
@@ -309,7 +313,11 @@ static inline bool project_collective_conservation_core(
     }
     int glob_fin = 0;
     MPI_Allreduce(&loc_fin, &glob_fin, 1, MPI_INT, MPI_LAND, comm);
-    if(!glob_fin) {return false;}
+    if(!glob_fin) {
+        int r0 = 0; MPI_Comm_rank(comm, &r0);
+        if(r0 == 0) {printf("ML_SS_PROJ_FAIL reason=nonfinite\n"); fflush(stdout);}
+        return false;
+    }
 
     double glob_p[7] = {0.0};
     MPI_Allreduce(loc_p, glob_p, 7, MPI_DOUBLE, MPI_SUM, comm);
@@ -363,7 +371,11 @@ static inline bool project_collective_conservation_core(
     MPI_Allreduce(loc_l, glob_l, 3, MPI_DOUBLE, MPI_SUM, comm);
     const double Lz0 = glob_l[0], Lz1 = glob_l[1], Iz1_nonbh = glob_l[2];
     if(axisym_z && Iz1_nonbh > 1.0e-20 && fabs(Lz0) > 1.0e-20) {
-        if(fabs(Lz1 - Lz0) / (fabs(Lz0) + 1.0e-30) > 0.05) {return false;}
+        if(fabs(Lz1 - Lz0) / (fabs(Lz0) + 1.0e-30) > 0.05) {
+            int r0 = 0; MPI_Comm_rank(comm, &r0);
+            if(r0 == 0) {printf("ML_SS_PROJ_FAIL reason=Lz Lz0=%.4e Lz1=%.4e rel=%.4e\n", Lz0, Lz1, fabs(Lz1-Lz0)/(fabs(Lz0)+1.0e-30)); fflush(stdout);}
+            return false;
+        }
         const double d_om = (Lz0 - Lz1) / Iz1_nonbh;
         double loc_p2[3] = {0.0, 0.0, 0.0}, glob_p2[3] = {0.0, 0.0, 0.0};
         for(int k = 0; k < n_local; k++) {
