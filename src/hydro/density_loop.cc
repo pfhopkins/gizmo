@@ -693,6 +693,9 @@ struct DensityNvtFailRecord {
     int    failed;
     int    particle_idx;
     double trace_initial;
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    unsigned long long *swept_volume_limiter_counts; /* host- and device-accessible; set when the record is staged */
+#endif
 };
 
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
@@ -1087,10 +1090,12 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
                     v_use = v_clamp_lo;
                     kc[i].Volume_Pred = v_use;
                     kc[i].Volume_ExplicitInt = v_use;
+                    swept_volume_limiter_count(d_fail ? d_fail->swept_volume_limiter_counts : nullptr, SWEPT_VOLUME_LIMITER_CLAMP_LOW);
                 } else if (v_use > v_clamp_hi) {
                     v_use = v_clamp_hi;
                     kc[i].Volume_Pred = v_use;
                     kc[i].Volume_ExplicitInt = v_use;
+                    swept_volume_limiter_count(d_fail ? d_fail->swept_volume_limiter_counts : nullptr, SWEPT_VOLUME_LIMITER_CLAMP_HIGH);
                 }
             }
             kc[i].Density = (MyFloat)((double)kp[i].Mass / v_use);
@@ -1245,7 +1250,11 @@ int DensitySpec::apply_active_writeback_iterative_device(
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const Kokkos::DefaultExecutionSpace exec;
     const struct EosTableView eos_tables = eos_tables_view();
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    const DensityNvtFailRecord zero_fail = {0, -1, 0.0, swept_volume_limiter_counts()};
+#else
     const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
+#endif
     bool stage_ok = false;
     try {
         Kokkos::View<const DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_zero(&zero_fail);
@@ -1452,7 +1461,11 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             GIZMO_GPU_ENSURE_ALL_FRESH();
             const Kokkos::DefaultExecutionSpace exec;
             const struct EosTableView eos_tables = eos_tables_view();
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+            const DensityNvtFailRecord zero_fail = {0, -1, 0.0, swept_volume_limiter_counts()};
+#else
             const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
+#endif
             bool stage_ok = false;
             try {
                 Kokkos::deep_copy(exec,
@@ -1963,10 +1976,12 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                         v_use = v_clamp_lo;
                         CellP[i].Volume_Pred = v_use;
                         CellP[i].Volume_ExplicitInt = v_use;
+                        swept_volume_limiter_count(swept_volume_limiter_counts(), SWEPT_VOLUME_LIMITER_CLAMP_LOW);
                     } else if (v_use > v_clamp_hi) {
                         v_use = v_clamp_hi;
                         CellP[i].Volume_Pred = v_use;
                         CellP[i].Volume_ExplicitInt = v_use;
+                        swept_volume_limiter_count(swept_volume_limiter_counts(), SWEPT_VOLUME_LIMITER_CLAMP_HIGH);
                     }
                 }
                 CellP[i].Density = (MyFloat)((double)P[i].Mass / v_use);
