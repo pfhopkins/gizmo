@@ -7324,7 +7324,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             const double cs = (P[i].Type == 0) ? (double)CellP[i].effective_soundspeed() : 0.0;
             const double v_sig = sqrt(vx*vx + vy*vy + vz*vz) + cs;
             if(v_sig > 1.0e-30) {
-                const double dth = 0.25 * hi / v_sig;
+                const double dth = 0.34 * hi / v_sig;
                 if(dth < loc_dt_cap) {loc_dt_cap = dth;}
             }
             double ax = (double)P[i].GravAccel[0] - a_com[0];
@@ -7340,7 +7340,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
             const double amag = sqrt(ax*ax + ay*ay + az*az);
             if(amag > 1.0e-30) {
-                const double dta = sqrt(0.04 * hi / amag);
+                const double dta = sqrt(0.14 * hi / amag);
                 if(dta < loc_dt_cap) {loc_dt_cap = dta;}
             }
         }

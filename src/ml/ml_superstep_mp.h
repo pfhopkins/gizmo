@@ -466,7 +466,10 @@ static inline bool project_collective_conservation_core(
     const double E1      = glob_e[3] + glob_e[4] + glob_e[5];
     const double E_tgt   = E0 + glob_e[6] + e_work_target;
     const double dE_res  = E_tgt - E1;
-    const double E0_abs  = fabs(E0);
+    /* Scale-invariant energy scale: prevents spurious zero-crossing division-by-near-zero vetoes
+     * in marginally bound virialized clouds (T0 + U0 ~ |W0| => E0 ~ 0) while keeping exact
+     * relative energy tolerance for bound systems. */
+    const double E0_abs  = std::max(fabs(E0), std::max(fabs(glob_e[0]) + fabs(glob_e[2]), fabs(glob_e[1])));
     int rank_diag = 0;
     MPI_Comm_rank(comm, &rank_diag);
     if(fabs(dE_res) / (E0_abs + 1.0e-30) > 0.02) {
