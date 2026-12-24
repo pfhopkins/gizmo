@@ -2710,8 +2710,8 @@
  * Supported physics (replicated small-box solver on a static periodic 1D/2D/3D Cartesian mesh):
  *   - Compressible ideal-gas Euler hydrodynamics with constant adiabatic index EOS_GAMMA > 1
  *     (or Leray-projected constant-density incompressible Euler with HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE)
- *   - Optional operator-split Newtonian gravity (self-gravity, PMGRID, GRAVITY_ANALYTIC)
- *   - Optional operator-split turbulent driving (TURB_DRIVING)
+ *   - Optional operator-split Newtonian gravity (self-gravity, PMGRID, GRAVITY_ANALYTIC), compressible mode only
+ *   - Optional operator-split turbulent driving (TURB_DRIVING), purely solenoidal in incompressible mode
  *   - Optional operator-split primordial cooling (COOLING) in compressible mode only
  *
  * HYDRO_PSEUDOSPECTRAL bypasses GIZMO's neighbor-loop density, gradient, Riemann-flux,
@@ -2756,6 +2756,18 @@
 #endif
 #if defined(GRAIN_FLUID) || defined(PIC_MHD) || defined(CBE_INTEGRATOR) || defined(DM_FUZZY) || defined(DM_HEATING) || defined(DM_SIDM)
 #error "HYDRO_PSEUDOSPECTRAL is incompatible with GRAIN_FLUID, PIC_MHD, CBE_INTEGRATOR, DM_FUZZY, DM_HEATING, and DM_SIDM"
+#endif
+#if defined(FOF) || defined(SUBFIND)
+#error "HYDRO_PSEUDOSPECTRAL cannot run the group finder (FOF, SUBFIND): it runs inside savepositions() while a mid-step snapshot's temporary state is installed and can move particles between slots, and the state is restored by slot afterwards"
+#endif
+/* Incompressible mode: the velocity is Leray-projected inside the spectral advance, but the gravity and driving
+ * half-kicks around it add the raw force, so a force with a gradient part would leave a divergent velocity at
+ * every sync point (snapshots and restart files), and the recovered pressure would miss the balancing term.
+ * Self-gravity of a constant-density periodic box vanishes, and an analytic potential only adds a hydrostatic
+ * pressure, so these are refused. TURB_DRIVING is allowed only with purely solenoidal driving
+ * (ST_SolWeight = 1), checked at start-up in gizmo_pseudospectral_init. */
+#if defined(HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE) && (!defined(SELFGRAVITY_OFF) || defined(GRAVITY_ANALYTIC) || defined(PMGRID))
+#error "HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE requires SELFGRAVITY_OFF and no GRAVITY_ANALYTIC or PMGRID: the gravity kicks are not projected and would leave a divergent velocity"
 #endif
 #elif defined(HYDRO_PSEUDOSPECTRAL_SPLIT) || defined(HYDRO_PSEUDOSPECTRAL_FILTER) || defined(HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE)
 #error "HYDRO_PSEUDOSPECTRAL_SPLIT, HYDRO_PSEUDOSPECTRAL_FILTER, and HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE require HYDRO_PSEUDOSPECTRAL"

@@ -807,6 +807,23 @@ void gizmo_pseudospectral_init(void)
         return;
     }
 
+#if defined(HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE) && defined(TURB_DRIVING)
+    // The driving half-kicks around the projected spectral advance add TurbAccel unprojected
+    // (precompiler_logic.h): only a purely solenoidal driving field keeps the velocity
+    // divergence-free at the sync points written to snapshots and restart files.
+    if (All.TurbDriving_Global_SolenoidalFraction != 1.0) {
+        if (ThisTask == 0) {
+            std::printf("HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE error: TURB_DRIVING must be purely solenoidal "
+                        "(ST_SolWeight = 1, got %g); a compressive driving component is not projected and would "
+                        "leave a divergent velocity.\n", All.TurbDriving_Global_SolenoidalFraction);
+            std::fflush(stdout);
+        }
+        endrun(918209);
+        gizmo_exit_bad_stop_if_requested("pseudospectral_init:incompressible_driving");
+        return;
+    }
+#endif
+
     if (!(configured_gamma() > 1.0)) {
         if (ThisTask == 0) {
             std::printf("HYDRO_PSEUDOSPECTRAL error: ideal-gas adiabatic index EOS_GAMMA=%g must be > 1.\n",
