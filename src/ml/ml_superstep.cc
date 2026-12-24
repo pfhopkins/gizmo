@@ -894,7 +894,8 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         p_rec_eff, e_work_eff,
         /*axisym_z=*/(c->mp_state.axisym_z != 0 && c->window_continuous_gas_cut == 0),
         (double)All.MinEgySpec, MPI_COMM_WORLD,
-        /*allow_kinetic_closure=*/(c->window_continuous_gas_cut != 0));
+        /*allow_kinetic_closure=*/(c->window_continuous_gas_cut != 0),
+        /*use_virial_e_scale=*/(c->window_rt_subhydro != 0));
     if(!ok_proj) {return false;}
 
     if(from_props) {
