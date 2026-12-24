@@ -422,19 +422,40 @@ static void rt_recompute_compact_density_nvt(struct particle_data *P_sub,
             }
         }
         if(std::isfinite(rho) && rho > 1.0e-30) {C_sub[i].Density = (MyFloat)rho;}
-        /* Invert 3x3 symmetric E -> NV_T (exact match to density_functions.h) */
-        const double det = E[0][0]*(E[1][1]*E[2][2] - E[1][2]*E[2][1])
-                         - E[0][1]*(E[1][0]*E[2][2] - E[1][2]*E[2][0])
-                         + E[0][2]*(E[1][0]*E[2][1] - E[1][1]*E[2][0]);
-        const double tr = E[0][0] + E[1][1] + E[2][2];
-        if(std::isfinite(det) && std::fabs(det) > 1.0e-24 * tr * tr * tr && tr > 0.0) {
-            const double inv_det = 1.0 / det;
-            C_sub[i].NV_T[0][0] = (MyFloat)((E[1][1]*E[2][2] - E[1][2]*E[2][1]) * inv_det);
-            C_sub[i].NV_T[0][1] = (MyFloat)((E[0][2]*E[2][1] - E[0][1]*E[2][2]) * inv_det);
-            C_sub[i].NV_T[0][2] = (MyFloat)((E[0][1]*E[1][2] - E[0][2]*E[1][1]) * inv_det);
-            C_sub[i].NV_T[1][1] = (MyFloat)((E[0][0]*E[2][2] - E[0][2]*E[2][0]) * inv_det);
-            C_sub[i].NV_T[1][2] = (MyFloat)((E[0][2]*E[1][0] - E[0][0]*E[1][2]) * inv_det);
-            C_sub[i].NV_T[2][2] = (MyFloat)((E[0][0]*E[1][1] - E[0][1]*E[1][0]) * inv_det);
+        /* Exact native NV_T Tikhonov conditioning & ConditionNumber (matching density_compute_nvt_and_closure) */
+        const double dim_norm = std::max(1.0e-30, pow(hi, (double)(2 - NUMDIMS)));
+        double NV_loc[3][3] = {{0.0}};
+        for(int a = 0; a < 3; a++) {
+            for(int b = 0; b < 3; b++) {NV_loc[a][b] = E[a][b] / dim_norm;}
+        }
+        const double cnum_thresh = 10.0 * (double)CONDITION_NUMBER_DANGER;
+        const double tr_init = NV_loc[0][0] + NV_loc[1][1] + NV_loc[2][2];
+        double cond_add = 1.05 * (tr_init / (double)NUMDIMS) / cnum_thresh;
+        double Tinv[3][3] = {{0.0}};
+        double cnum = cnum_thresh;
+        bool conditioned = false;
+        for(int it = 0; it < 200; it++) {
+            cnum = matrix_invert_ndims(NV_loc, Tinv);
+            if(std::isfinite(cnum) && cnum < cnum_thresh) {conditioned = true; break;}
+            if(!(cond_add > 0.0) || !std::isfinite(cond_add)) {break;}
+            for(int a = 0; a < NUMDIMS; a++) {NV_loc[a][a] += cond_add;}
+            cond_add *= 1.2;
+        }
+        if(!conditioned) {
+            cnum = matrix_invert_ndims(NV_loc, Tinv);
+            if(std::isfinite(cnum) && cnum < cnum_thresh) {conditioned = true;}
+        }
+        if(conditioned) {
+            C_sub[i].NV_T[0][0] = (MyFloat)(Tinv[0][0] / dim_norm);
+            C_sub[i].NV_T[0][1] = (MyFloat)(Tinv[0][1] / dim_norm);
+            C_sub[i].NV_T[0][2] = (MyFloat)(Tinv[0][2] / dim_norm);
+            C_sub[i].NV_T[1][1] = (MyFloat)(Tinv[1][1] / dim_norm);
+            C_sub[i].NV_T[1][2] = (MyFloat)(Tinv[1][2] / dim_norm);
+            C_sub[i].NV_T[2][2] = (MyFloat)(Tinv[2][2] / dim_norm);
+            C_sub[i].ConditionNumber = (MyFloat)cnum;
+        } else {
+            C_sub[i].NV_T = {};
+            C_sub[i].ConditionNumber = (MyFloat)cnum_thresh;
         }
     });
 }
@@ -462,6 +483,10 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
         const double V_i_inv = (double)C_sub[i].Density / (double)P_sub[i].Mass;
         const double hi = std::max(1.0e-30, (double)P_sub[i].KernelRadius);
         const double psize = std::max(1.0e-30, (double)P_sub[i].Get_Particle_Size());
+        const double cnum_i = (double)C_sub[i].ConditionNumber;
+        const int sph_grad = SHOULD_I_USE_SPH_GRADIENTS(cnum_i);
+        const double drk_i = (P_sub[i].DrkernNgbFactor > 0.0 && std::isfinite((double)P_sub[i].DrkernNgbFactor))
+                           ? (double)P_sub[i].DrkernNgbFactor : 1.0;
         double hinv = 0.0, hinv3 = 0.0, hinv4 = 0.0;
         kernel_hinv(hi, &hinv, &hinv3, &hinv4);
 
@@ -496,15 +521,19 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
                 if(r > dr_max) {dr_max = r;}
                 double wk = 0.0, dwk = 0.0;
                 kernel_main(u, hinv3, hinv4, &wk, &dwk, 0);
+                /* Exact native gradient_pair_weight() (matrix weight normally, SPH weight on ill-conditioned cells) */
+                const double wk_g = (sph_grad && r > 0.0) ? (-dwk / r * (double)P_sub[j].Mass) : wk;
                 const double V_j_inv = (double)C_sub[j].Density / (double)P_sub[j].Mass;
                 const double ej = (double)C_sub[j].Rad_E_gamma_Pred[kf] * V_j_inv;
                 const double dE = ej - ei;
                 MINMAX_CHECK(dE, pass.Minima.Rad_E_gamma[kf], pass.Maxima.Rad_E_gamma[kf]);
                 const Vec3<double> dp_vec = rt_make_vec3(dx, dy, dz);
-                dE_sum += (wk * dE) * dp_vec;
+                dE_sum += (wk_g * dE) * dp_vec;
 #ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
                 /* Native gradient_functions.h:319 tensor divergence div((E/V)*ET) for OTVET & RT_FLUXLIMITER */
-                const Vec3<double> w_grad = C_sub[i].NV_T.matvec(wk * dp_vec);
+                const Vec3<double> w_grad = sph_grad
+                    ? ((drk_i / (double)C_sub[i].Density) * (wk_g * dp_vec))
+                    : C_sub[i].NV_T.matvec(wk_g * dp_vec);
                 double dnET[6];
                 for(int q = 0; q < 6; q++) {
                     dnET[q] = ej * (double)C_sub[j].ET[kf].data[q] - ei * (double)C_sub[i].ET[kf].data[q];
@@ -517,19 +546,20 @@ static void rt_refresh_compact_gradients(const struct particle_data *P_sub,
                 for(int d = 0; d < 3; d++) {
                     const double dF = (double)C_sub[j].Rad_Flux_Pred[kf][d] * V_j_inv - fi_c[d];
                     MINMAX_CHECK(dF, pass.Minima.Rad_Flux[kf][d], pass.Maxima.Rad_Flux[kf][d]);
-                    dF_sum[d] += (wk * dF) * dp_vec;
+                    dF_sum[d] += (wk_g * dF) * dp_vec;
                 }
 #endif
             }
-            const Vec3<double> gE = C_sub[i].NV_T.matvec(dE_sum);
-            pass.Gradients_Rad_E_gamma[kf] = rt_make_vec3<MyDouble>((MyDouble)gE[0], (MyDouble)gE[1], (MyDouble)gE[2]);
+            pass.Gradients_Rad_E_gamma[kf] = rt_make_vec3<MyDouble>((MyDouble)dE_sum[0], (MyDouble)dE_sum[1], (MyDouble)dE_sum[2]);
+            construct_gradient_impl(pass.Gradients_Rad_E_gamma[kf], cnum_i, (double)C_sub[i].Density, drk_i, C_sub[i].NV_T);
 #ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
             for(int d = 0; d < 3; d++) {C_sub[i].Gradients.Rad_E_gamma_ET[kf][d] = (MyFloat)divET_sum[d];}
 #endif
 #if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
             for(int d = 0; d < 3; d++) {
-                const Vec3<double> gF = C_sub[i].NV_T.matvec(dF_sum[d]);
-                for(int k3 = 0; k3 < 3; k3++) {C_sub[i].Gradients.Rad_Flux_Grad[kf][d][k3] = (MyFloat)gF[k3];}
+                MyFloat gF[3] = {(MyFloat)dF_sum[d][0], (MyFloat)dF_sum[d][1], (MyFloat)dF_sum[d][2]};
+                construct_gradient_3_impl(gF, cnum_i, (double)C_sub[i].Density, drk_i, C_sub[i].NV_T);
+                for(int k3 = 0; k3 < 3; k3++) {C_sub[i].Gradients.Rad_Flux_Grad[kf][d][k3] = gF[k3];}
             }
 #endif
         }
