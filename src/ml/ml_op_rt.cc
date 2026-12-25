@@ -66,7 +66,7 @@ namespace {
 using RtExecSpace = Kokkos::DefaultExecutionSpace;
 using RtMemSpace  = RtExecSpace::memory_space;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-using RtTeamPolicy = Kokkos::TeamPolicy<RtExecSpace, Kokkos::LaunchBounds<256, 1>>;
+using RtTeamPolicy = Kokkos::TeamPolicy<RtExecSpace, Kokkos::LaunchBounds<512, 1>>;
 #else
 using RtTeamPolicy = Kokkos::TeamPolicy<RtExecSpace>;
 #endif
@@ -79,7 +79,7 @@ constexpr int    ML_RT_MAX_SOURCES    = 4096;
 constexpr int    ML_RT_MAX_SUBSTEPS   = 65536;
 constexpr int    ML_RT_MAX_GEO_SEGS   = 8;
 constexpr int    ML_RT_PCG_MAX_IT     = 128;
-constexpr double ML_RT_PCG_REL_TOL    = 1.0e-6;
+constexpr double ML_RT_PCG_REL_TOL    = 1.0e-5;
 constexpr double ML_RT_FLOOR_MAX_FRAC = 1.0e-4;
 constexpr double ML_RT_MODEB_CUT_TOL  = 0.05;
 
@@ -1015,10 +1015,24 @@ static void rt_apply_compact_source_injection_dev(struct particle_data *d_P,
                                                   double dt_sub,
                                                   const uint8_t *d_act,
                                                   const double *d_cdt,
-                                                  double *d_dv_rad)
+                                                  double *d_dv_rad,
+                                                  bool as_continuous_je = false,
+                                                  double *d_band_src = nullptr)
 {
 #ifdef RT_SOURCE_INJECTION
-    if(n_core <= 0 || n_src <= 0 || !(dt_sub > 0.0)) {return;}
+    if(n_core <= 0 || !(dt_sub > 0.0)) {return;}
+    if(n_src <= 0) {
+        if(as_continuous_je) {
+            Kokkos::parallel_for("ml_rt_src_zero_je", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
+                KOKKOS_LAMBDA(const int j) {
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        d_C[j].Rad_Je[kf] = 0;
+                        if(d_band_src) {d_band_src[(size_t)kf * (size_t)n_core + (size_t)j] = 0.0;}
+                    }
+                });
+        }
+        return;
+    }
     Kokkos::parallel_for("ml_rt_src_pack", Kokkos::RangePolicy<RtExecSpace>(0, n_src),
         KOKKOS_LAMBDA(const int s) {
             RtSrcLocalIn loc = {};
@@ -1052,9 +1066,11 @@ static void rt_apply_compact_source_injection_dev(struct particle_data *d_P,
             const double vx0 = (double)d_P[j].Vel[0];
             const double vy0 = (double)d_P[j].Vel[1];
             const double vz0 = (double)d_P[j].Vel[2];
-#if !defined(RT_INJECT_PHOTONS_DISCRETELY)
-            for(int k = 0; k < N_RT_FREQ_BINS; k++) {d_C[j].Rad_Je[k] = 0;}
-#endif
+            double e_pre_src[N_RT_FREQ_BINS];
+            for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                e_pre_src[k] = (double)d_C[j].Rad_E_gamma[k];
+                d_C[j].Rad_Je[k] = 0;
+            }
             for(int s = 0; s < n_src; s++) {
                 RtSrcLocalIn loc = d_src_locs[s];
                 if(!(loc.KernelSum_Around_RT_Source > 0.0) || !(loc.KernelRadius > 0.0)) {continue;}
@@ -1079,6 +1095,20 @@ static void rt_apply_compact_source_injection_dev(struct particle_data *d_P,
                 d_dv_rad[j * 3 + 2] += (double)d_P[j].Vel[2] - vz0;
             }
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                if(as_continuous_je) {
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
+                    /* Route post-reprocessing discrete deposit into continuous Rad_Je rate so coarse
+                     * macro-steps (alpha*dt_m >= 1) integrate dE/dt = (Rad_Je + Dt_E) - alpha*E
+                     * analytically inside rt_update_driftkick instead of decaying a t=0 delta dump! */
+                    const double dE_inj = (double)d_C[j].Rad_E_gamma[kf] - e_pre_src[kf];
+                    const double je_rate = (dE_inj > 0.0) ? (dE_inj / dt_j) : 0.0;
+                    d_C[j].Rad_E_gamma[kf] = (MyFloat)e_pre_src[kf];
+                    d_C[j].Rad_Je[kf]      = (MyFloat)je_rate;
+                    if(d_band_src) {d_band_src[(size_t)kf * (size_t)n_core + (size_t)j] = je_rate;}
+#else
+                    if(d_band_src) {d_band_src[(size_t)kf * (size_t)n_core + (size_t)j] = (double)d_C[j].Rad_Je[kf];}
+#endif
+                }
                 d_C[j].Rad_E_gamma_Pred[kf] = d_C[j].Rad_E_gamma[kf];
 #ifdef RT_EVOLVE_FLUX
                 d_C[j].Rad_Flux_Pred[kf]    = d_C[j].Rad_Flux[kf];
@@ -1086,7 +1116,7 @@ static void rt_apply_compact_source_injection_dev(struct particle_data *d_P,
             }
         });
 #else
-    (void)d_P; (void)d_C; (void)n_core; (void)d_srcs; (void)n_src; (void)dt_sub; (void)d_act; (void)d_cdt; (void)d_dv_rad;
+    (void)d_P; (void)d_C; (void)n_core; (void)d_srcs; (void)n_src; (void)dt_sub; (void)d_act; (void)d_cdt; (void)d_dv_rad; (void)as_continuous_je; (void)d_band_src;
 #endif
 }
 
@@ -1161,6 +1191,7 @@ static void rt_apply_compact_kick_and_refresh_dev(struct particle_data *d_P,
                 }
                 d_C[i].Rad_E_gamma_Pred[kf] = d_C[i].Rad_E_gamma[kf];
                 d_C[i].Dt_Rad_E_gamma[kf]   = 0;
+                d_C[i].Rad_Je[kf]           = 0;
                 if(d_e_bar) {
                     d_e_bar[i * N_RT_FREQ_BINS + kf] = (isfinite(eb_loc[kf]) && eb_loc[kf] >= 0.0) ? eb_loc[kf] : e_val;
                 }
@@ -1203,24 +1234,28 @@ static bool rt_kick_and_coupled_cooling_step_dev(struct particle_data *d_P,
                                                  double *d_e_bar,
                                                  double *d_cell_floor,
                                                  int *d_fail_flag,
-                                                 double *floor_added_band)
+                                                 double *floor_added_band,
+                                                 bool use_ebar = true)
 {
     if(n_core <= 0) {return true;}
     rt_apply_compact_kick_and_refresh_dev(d_P, d_C, n_core, d_act, d_cdt, /*refresh_all_kappas=*/false,
-                                          d_dv_rad, d_e_bar, d_cell_floor, floor_added_band);
+                                          d_dv_rad, use_ebar ? d_e_bar : nullptr, d_cell_floor, floor_added_band);
 
-    /* Expose kick-consistent e_bar on non-IR bands (IR gas heating already tracked via InternalEnergy_FromIR_Pending) */
-    Kokkos::parallel_for("ml_rt_expose_ebar", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
-        KOKKOS_LAMBDA(const int i) {
-            if(d_act && !d_act[i]) {return;}
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+    /* Expose kick-consistent e_bar on non-IR bands for coarse macro-steps (C2b/Neural M1);
+     * native-dt explicit sub-steps (C2a) pass exact native post-kick Rad_E_gamma directly! */
+    if(use_ebar) {
+        Kokkos::parallel_for("ml_rt_expose_ebar", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
+            KOKKOS_LAMBDA(const int i) {
+                if(d_act && !d_act[i]) {return;}
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
 #ifdef RT_INFRARED
-                if(kf == RT_FREQ_BIN_INFRARED) {continue;}
+                    if(kf == RT_FREQ_BIN_INFRARED) {continue;}
 #endif
-                const double eb = d_e_bar[i * N_RT_FREQ_BINS + kf];
-                if(isfinite(eb) && eb >= 0.0) {d_C[i].Rad_E_gamma_Pred[kf] = (MyFloat)eb;}
-            }
-        });
+                    const double eb = d_e_bar[i * N_RT_FREQ_BINS + kf];
+                    if(isfinite(eb) && eb >= 0.0) {d_C[i].Rad_E_gamma_Pred[kf] = (MyFloat)eb;}
+                }
+            });
+    }
 
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
     if(!ml_rt_chem_step_scratch_cells_dev(n_core, d_P, d_C, d_cdt)) {return false;}
@@ -1702,7 +1737,8 @@ static int rt_run_c2a_segment_dev(MlRtDevWs &ws,
 
         if(!rt_kick_and_coupled_cooling_step_dev(d_P, d_C, n_core, d_act, d_cdt, ws.d_du_hydro,
                                                  ws.d_dv_rad, ws.d_v_pre, ws.d_e_bar,
-                                                 ws.d_cell_floor, ws.d_kick_lim_hits, floor_added_band)) {
+                                                 ws.d_cell_floor, ws.d_kick_lim_hits, floor_added_band,
+                                                 /*use_ebar=*/false)) {
             return -1;
         }
     }
@@ -1873,7 +1909,11 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
         });
 
     /* ONE persistent TeamPolicy launch solving ALL N_RT_FREQ_BINS bands in parallel */
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    RtTeamPolicy tp(N_RT_FREQ_BINS, 512);
+#else
     RtTeamPolicy tp(N_RT_FREQ_BINS, Kokkos::AUTO);
+#endif
     Kokkos::parallel_for("ml_rt_pcg_all_bands", tp,
         KOKKOS_LAMBDA(const RtTeamMember &team) {
             const int kf = team.league_rank();
@@ -2033,7 +2073,7 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
 
             /* 5. Persistent Jacobi-PCG iterations (0 kernel launches, 0 host syncs!) */
             int iters_done = 0;
-            for(int it = 0; it < max_pcg_it && (pcg_rel > ML_RT_PCG_REL_TOL || pt_rel > 1.0e-3); it++) {
+            for(int it = 0; it < max_pcg_it && (pcg_rel > ML_RT_PCG_REL_TOL || pt_rel > 2.0e-3); it++) {
                 iters_done = it + 1;
                 double pAp = 0.0;
                 Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_core),
@@ -2131,7 +2171,7 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
                             const double e_abs_0 = (x_i < 1.0e-5) ? (1.0 - x_i) : exp(-x_i);
                             const double sf_i    = (x_i < 1.0e-5) ? (1.0 - 0.5 * x_i) : ((1.0 - e_abs_0) / x_i);
                             const double kick_avail = 0.95 * (e0_i * e_abs_0 / rt_fmax(1.0e-30, sf_i))
-                                                    + dt_macro * rt_fmax(0.0, src_b[i]);
+                                                    + 0.99 * dt_macro * rt_fmax(0.0, src_b[i]);
                             const double budget = (pass < 3) ? (kick_avail + in_scaled) : kick_avail;
                             if(scale_out[i] * out_raw > budget) {
                                 const double s_new = rt_fmax(0.0, budget / out_raw);
@@ -2447,8 +2487,8 @@ static int rt_choose_k_macro(const struct particle_data *h_P, int n_core, double
     const size_t idx99 = std::min(ratios.size() - 1u, (size_t)(0.99 * (double)ratios.size()));
     std::nth_element(ratios.begin(), ratios.begin() + (ptrdiff_t)idx99, ratios.end());
     const double p99 = ratios[idx99];
-    const int km = (int)std::ceil(p99 / 2.0);
-    return std::max(4, std::min(12, km));
+    const int km = (int)std::ceil(p99 / 4.0);
+    return std::max(4, std::min(6, km));
 }
 
 } /* anonymous namespace */
@@ -2901,14 +2941,16 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 
             bool all_bands_ok = true;
             for(int km = 0; km < K_macro && all_bands_ok; km++) {
+                const bool sample_km = collect_teacher && (km == 0 || km == K_macro - 1);
                 rt_apply_compact_source_injection_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs,
 #ifdef RT_SOURCE_INJECTION
                                                       ws.d_src_locs,
 #endif
-                                                      n_src_glob, dt_m, ws.d_act, ws.d_cdt, ws.d_dv_rad);
+                                                      n_src_glob, dt_m, ws.d_act, ws.d_cdt, ws.d_dv_rad,
+                                                      /*as_continuous_je=*/true, ws.d_band_src);
                 rt_refresh_compact_gradients_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx, nullptr);
 
-                if(collect_teacher) {
+                if(sample_km) {
                     rt_copy_d2h(h_P, ws.d_P_sub, (size_t)n_tot);
                     rt_copy_d2h(h_C, ws.d_C_sub, (size_t)n_tot);
                     rt_host_par_for(n_core_glob, [&](int i) {
@@ -2935,13 +2977,14 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 if(r_res_km > max_rel_res) {max_rel_res = r_res_km;}
                 if(!ok_km) {all_bands_ok = false; break;}
 
-                if(collect_teacher) {
+                if(sample_km) {
                     rt_copy_d2h(h_C, ws.d_C_sub, (size_t)n_core_glob);
                     double band_e_tot[N_RT_FREQ_BINS] = {0.0};
                     double all_e_tot = 0.0;
                     for(int i = 0; i < n_core_glob; i++) {
                         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                            const double e1 = std::max(0.0, (double)h_C[i].Rad_E_gamma[kf] + (double)h_C[i].Dt_Rad_E_gamma[kf] * dt_m);
+                            const double e1 = std::max(0.0, (double)h_C[i].Rad_E_gamma[kf]
+                                                          + ((double)h_C[i].Dt_Rad_E_gamma[kf] + (double)h_C[i].Rad_Je[kf]) * dt_m);
                             band_e_tot[kf] += e1;
                             all_e_tot += e1;
                         }
@@ -2951,7 +2994,8 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                             if(band_e_tot[kf] < 1.0e-5 * std::max(all_e_tot, 1.0e-20)) {continue;}
                             const size_t row = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
-                            const double e_star = std::max(1.0e-30, (double)h_C[i].Rad_E_gamma[kf] + (double)h_C[i].Dt_Rad_E_gamma[kf] * dt_m);
+                            const double e_star = std::max(1.0e-30, (double)h_C[i].Rad_E_gamma[kf]
+                                                                  + ((double)h_C[i].Dt_Rad_E_gamma[kf] + (double)h_C[i].Rad_Je[kf]) * dt_m);
                             const double u1 = e_star / V_i;
                             const double u0 = km_u0[row];
                             if(u0 <= 1.0e-12 || u1 <= 1.0e-12) {continue;}
@@ -2966,7 +3010,8 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 
                 if(!rt_kick_and_coupled_cooling_step_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_act, ws.d_cdt,
                                                          ws.d_du_hydro, ws.d_dv_rad, ws.d_v_pre, ws.d_e_bar,
-                                                         ws.d_cell_floor, ws.d_kick_lim_hits, floor_added)) {
+                                                         ws.d_cell_floor, ws.d_kick_lim_hits, floor_added,
+                                                         /*use_ebar=*/true)) {
                     all_bands_ok = false;
                     break;
                 }
@@ -3277,6 +3322,7 @@ bool ml_op_rt_apply_window_commit(const int *p_idx, int ng,
             CellP[i].Rad_E_gamma[b]      = (MyFloat)e_new;
             CellP[i].Rad_E_gamma_Pred[b] = (MyFloat)e_new;
             CellP[i].Dt_Rad_E_gamma[b]   = 0;
+            CellP[i].Rad_Je[b]           = 0;
             if(has_rt) {CellP[i].Rad_Kappa[b] = (MyFloat)rt_res->rad_kappa[(size_t)g * (size_t)N_RT_FREQ_BINS + (size_t)b];}
 #ifdef RT_EVOLVE_FLUX
             for(int d = 0; d < 3; d++) {
