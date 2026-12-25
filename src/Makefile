@@ -1369,8 +1369,8 @@ ifneq (,$(filter ML_SUPERSTEP,$(CONFIGVARS)))
 ifeq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 $(error ML_SUPERSTEP requires ML_NEURAL_POTENTIAL)
 endif
-GPU_OBJS += ml/ml_superstep.o ml/ml_op_orbital_disk.o ml/ml_mhd_substep.o
-INCL     += ml/ml_superstep.h ml/ml_mhd_substep.h
+GPU_OBJS += ml/ml_superstep.o ml/ml_op_orbital_disk.o ml/ml_mhd_substep.o ml/ml_op_cr.o
+INCL     += ml/ml_superstep.h
 endif
 
 # classical shared softened-field spatial patches (GRAVITY_SHARED_FIELD_PATCHES or GRAVITY_NBODY_ACCELERATION)
@@ -1701,7 +1701,9 @@ ml/ml_op_orbital_disk.o: ml/ml_op_orbital_disk.cc ml/ml_op_orbital_disk.h $(INCL
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_mhd_substep.o: ml/ml_mhd_substep.cc ml/ml_mhd_substep.h ml/ml_op_orbital_disk.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-ml/ml_superstep.o: ml/ml_superstep.cc ml/ml_op_orbital_disk.h ml/ml_mhd_substep.h ml/ml_superstep_mp.h ml/ml_state_registry.h ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
+ml/ml_op_cr.o: ml/ml_op_cr.cc ml/ml_op_cr.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/ml_superstep.o: ml/ml_superstep.cc ml/ml_op_orbital_disk.h ml/ml_mhd_substep.h ml/ml_op_cr.h ml/ml_superstep_mp.h ml/ml_state_registry.h ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_halo_surrogate.o: ml/ml_halo_surrogate.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

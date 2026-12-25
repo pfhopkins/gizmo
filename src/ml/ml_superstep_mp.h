@@ -72,11 +72,11 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     f.mfv_or_sph = true;
 #endif
 #if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_HELMHOLTZ) || \
-    defined(EOS_ANEOS) || defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON) || \
+    defined(EOS_ANEOS) || defined(COSMIC_RAY_SUBGRID_LEBRON) || \
     defined(RT_RADPRESSURE_IN_HYDRO) || defined(EOS_TRUELOVE_PRESSURE) || \
     defined(TRUELOVE_CRITERION_PRESSURE) || defined(EOS_GMC_BAROTROPIC) || \
     defined(HYDRO_MULTIFLUID) || defined(EOS_SUBSTELLAR_ISM) || defined(EOS_CHEMISTRY_PROVIDES_GAMMA) || \
-    (defined(EOS_GENERAL) && !defined(COOL_MOLECFRAC_NONEQM))
+    (defined(EOS_GENERAL) && !defined(COOL_MOLECFRAC_NONEQM) && !defined(COSMIC_RAY_FLUID))
     f.eos_general = true;
 #endif
 #if defined(DM_HEATING) || defined(COOL_PLANET_HEATING) || \
@@ -90,7 +90,7 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
      defined(MHD_ALTERNATIVE_LEAPFROG_SCHEME) || \
      (defined(MHD_CONSTRAINED_GRADIENT) && !defined(MHD_MODIFIED_GRADIENT)))) || \
     defined(TURB_DRIVING) || \
-    defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAYS) || \
+    (defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SCATTERINGWAVES)) || defined(COSMIC_RAYS) || \
     (defined(RADTRANSFER) && (!defined(RT_SOLVER_EXPLICIT) || !defined(RT_EVOLVE_ENERGY) || \
      defined(RT_EVOLVE_INTENSITIES) || defined(RT_OTVET) || defined(CBE_INTEGRATOR_RADIATION) || \
      defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL))) || \
@@ -106,7 +106,7 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
 #endif
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) || defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS) || \
     defined(BOX_SHEARING) || defined(CBE_INTEGRATOR) || \
-    (defined(TRANSPORT_SUBCYCLE) && !(defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(COSMIC_RAY_FLUID)))
+    (defined(TRANSPORT_SUBCYCLE) && !(defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE)) && !defined(COSMIC_RAY_FLUID))
     f.unowned_ags_solid_sub = true;
 #endif
 #if defined(FREEZE_HYDRO) || defined(GRAVITY_ANALYTIC) || defined(HERMITE_INTEGRATION) || \

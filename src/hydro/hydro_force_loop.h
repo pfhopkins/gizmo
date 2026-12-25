@@ -630,6 +630,14 @@ struct HydroForceSpec
             prev_dtb[2] = (double)accum.DtB[2];
         }
 #endif
+#ifdef COSMIC_RAY_FLUID
+        double prev_cr_e[N_CR_PARTICLE_BINS];
+        const bool track_cc_cr = (neighbor.ml_crosscut.cr_e_accum != nullptr &&
+                                  neighbor.ml_crosscut.n_cr_bins == N_CR_PARTICLE_BINS);
+        if(track_cc_cr) {
+            for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {prev_cr_e[b] = (double)accum.DtCosmicRayEnergy[b];}
+        }
+#endif
 #endif
 
         hydro_accumulate_neighbor(
@@ -665,7 +673,17 @@ struct HydroForceSpec
 #else
             const bool any_mhd = false;
 #endif
-            if(any_pe || any_rad || any_mhd) {
+#ifdef COSMIC_RAY_FLUID
+            bool any_cr = false;
+            if(track_cc_cr) {
+                for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+                    if((double)accum.DtCosmicRayEnergy[b] != prev_cr_e[b]) {any_cr = true; break;}
+                }
+            }
+#else
+            const bool any_cr = false;
+#endif
+            if(any_pe || any_rad || any_mhd || any_cr) {
                 const double rjx = neighbor.P[neighbor.j].Pos[0] - neighbor.ml_crosscut.xc[0];
                 const double rjy = neighbor.P[neighbor.j].Pos[1] - neighbor.ml_crosscut.xc[1];
                 const double rjz = neighbor.P[neighbor.j].Pos[2] - neighbor.ml_crosscut.xc[2];
@@ -698,6 +716,16 @@ struct HydroForceSpec
                                 const double d_tb = (double)accum.DtB[d_b] - prev_dtb[d_b];
                                 if(d_tb != 0.0 && isfinite(d_tb)) {
                                     HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[d_b], (double)(-d_tb * dt_f));
+                                }
+                            }
+                        }
+#endif
+#ifdef COSMIC_RAY_FLUID
+                        if(any_cr) {
+                            for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+                                const double d_cr = (double)accum.DtCosmicRayEnergy[b] - prev_cr_e[b];
+                                if(d_cr != 0.0 && isfinite(d_cr)) {
+                                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.cr_e_accum[b], (double)(-d_cr * dt_f));
                                 }
                             }
                         }
