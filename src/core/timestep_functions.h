@@ -1387,6 +1387,30 @@ static KOKKOS_INLINE_FUNCTION double timestep_gas_courant(int p, double L_partic
     courant_fac = DMIN(courant_fac, ELASTIC_IMPEDANCE_COURANT_MAX); /* the solids' explicit face impedance dissipation is unstable above ~0.27 (constants.h) */
 #endif
     double dt_courant = courant_fac * (L_particle*All.cf_atime) / csnd;
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+    if(All.RegularGridDx[0] > 0.0) {
+        const double inv_a = 1.0 / All.cf_atime;
+        const Vec3<double> v_phys{(double)pp[p].Vel[0] * inv_a,
+                                  (double)pp[p].Vel[1] * inv_a,
+                                  (double)pp[p].Vel[2] * inv_a};
+        const double cs_eff = cell[p].effective_soundspeed();
+        double rate_sum = 0.0;
+        for(int d = 0; d < NUMDIMS; ++d) {
+            const double dx_phys = All.RegularGridDx[d] * All.cf_atime;
+            if(dx_phys > 0.0) {
+                rate_sum += (fabs(v_phys[d]) + cs_eff) / dx_phys;
+            }
+        }
+        if(rate_sum > 0.0) {
+            const double dt_luna = courant_fac / rate_sum;
+#ifdef MAGNETIC
+            dt_courant = DMIN(dt_courant, dt_luna);
+#else
+            dt_courant = dt_luna;
+#endif
+        }
+    }
+#endif
 #if defined(SINK_WIND_SPAWN) && !defined(SINK_RIAF_SUBEDDINGTON_MODEL)
     if(pp[p].ID == All.SpawnedWindCellID) {dt_courant *= 0.5;} // be more careful if this is a spawned-in gas cell
 #endif
@@ -2232,12 +2256,16 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
 
             /* make sure that the velocity divergence does not imply a too large change of density or kernel length in the step */
+#if !(defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0))
             double divVel = pp[p].Particle_DivVel;
             if(divVel != 0)
             {
                 dt_divv = 1.5 / fabs(All.cf_a2inv * divVel);
                 if(dt_divv < dt) {dt = dt_divv;}
             }
+#else
+            (void)dt_divv;
+#endif
 
 
 #if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)

@@ -52,10 +52,11 @@ free "$PREV" || ours "$PREV" || die "$PREV is in the way and was not made by thi
 mkdir -p "$(dirname "$KETJU_PATH")"; WORK="$(mktemp -d "$KETJU_PATH.work.XXXXXX")"
 git clone -q --depth 1 --branch "$KETJU_BRANCH" "$KETJU_REPO" "$WORK/src" > "$WORK/clone.log" 2>&1 || die "cannot clone $KETJU_REPO, see $WORK/clone.log"
 COMMIT="$(git -C "$WORK/src" rev-parse HEAD)"
+# only the library: its example programs are not installed, and would need the link flags (e.g. the OpenMP runtime) that GIZMO passes itself
 echo "get_ketju: building MSTAR $COMMIT with $KETJU_CXX against Kokkos $KETJU_KOKKOS"
 { cmake -S "$WORK/src" -B "$WORK/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$KETJU_CXX" -DKokkos_ROOT="$KETJU_KOKKOS" \
       -DMSTAR_ENABLE_MPI=ON -DMSTAR_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$WORK/new" -DCMAKE_INSTALL_LIBDIR=lib \
-  && cmake --build "$WORK/build" -j 8 && cmake --install "$WORK/build"; } > "$WORK/build.log" 2>&1 || die "MSTAR build failed, see $WORK/build.log"
+  && cmake --build "$WORK/build" --target mstar -j 8 && cmake --install "$WORK/build"; } > "$WORK/build.log" 2>&1 || die "MSTAR build failed, see $WORK/build.log"
 { echo "commit: $COMMIT"; echo "branch: $KETJU_BRANCH"; echo "repository: $KETJU_REPO"; echo "kokkos: $KETJU_KOKKOS"; echo "tools: $TOOLS"
   echo "installer: get_ketju.sh"; } > "$WORK/new/ketju.stamp"
 # the new install is complete before it takes the name, so an interrupted run never leaves a partial one there

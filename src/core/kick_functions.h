@@ -39,6 +39,9 @@
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
 #include "../hydro/nonideal_mhd_functions.h"
 #endif
+#ifdef HYDRO_REGULAR_GRID
+#include "../hydro/regular_grid_hydro.h"
+#endif
 
 
 KOKKOS_INLINE_FUNCTION
@@ -272,7 +275,75 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
     double mass_old, mass_pred, mass_new;
     mass_old = mass_pred = mass_new = pp[i].Mass;
 
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+    if(pp[i].Type == 0)
+    {
+#ifdef BOX_BND_PARTICLES
+        if(pp[i].ID == 0)
+        {
+            /* Frozen boundary cells never apply or accumulate conserved increments. */
+            cell[i].dMass = 0;
+            cell[i].dHydroMomentum = {};
+            cell[i].dHydroEnergy = 0;
+        }
+        else
+#endif
+        /* In closing kick (mode != 0), commit accumulated pairwise-antisymmetric
+         * conserved (dMass, dHydroMomentum, dHydroEnergy) updates only when this
+         * cell finishes its own timestep (timebin_active). Inactive coarser-bin
+         * neighbors retain their pending face increments until their own closing
+         * kick so they never suffer unbalanced one-sided flux jumps mid-step. */
+        if(mode != 0 && regular_closing_kick && timebin_active[pp[i].TimeBin])
+        {
+            volatile int has_cons_flux = (cell[i].dMass != 0)
+                                    || (cell[i].dHydroMomentum[0] != 0)
+                                    || (cell[i].dHydroMomentum[1] != 0)
+                                    || (cell[i].dHydroMomentum[2] != 0)
+                                    || (cell[i].dHydroEnergy != 0);
+            if(has_cons_flux)
+            {
+                double m_upd = cell[i].MassTrue, u_upd = cell[i].InternalEnergy, rho_upd = cell[i].Density;
+                Vec3<double> v_upd{(double)pp[i].Vel[0], (double)pp[i].Vel[1], (double)pp[i].Vel[2]};
+                const Vec3<double> dmom_in{(double)cell[i].dHydroMomentum[0],
+                                           (double)cell[i].dHydroMomentum[1],
+                                           (double)cell[i].dHydroMomentum[2]};
+                const bool mass_ok = gizmo_regular_grid::apply_conserved_cell_update(
+                    (double)cell[i].MassTrue,
+                    v_upd,
+                    (double)cell[i].InternalEnergy,
+                    (double)cell[i].dMass,
+                    dmom_in,
+                    (double)cell[i].dHydroEnergy,
+                    All.RegularGridCellVol,
+                    All.cf_atime,
+                    All.MinEgySpec,
+                    m_upd, v_upd, u_upd, rho_upd);
+                if(!mass_ok)
+                {   /* device: endrun records the code and the host turns it into a controlled stop */
+                    PRINT_WARNING("HYDRO_REGULAR_GRID: non-positive or non-finite cell mass in conserved update "
+                                  "(i=%d, MassTrue=%g, dMass=%g, dt_bin=%d); stopping instead of inventing mass.\n",
+                                  i, (double)cell[i].MassTrue, (double)cell[i].dMass, (int)pp[i].TimeBin);
+                    endrun(91801);
+                }
+
+                cell[i].dMass = 0;
+                cell[i].dHydroMomentum = {};
+                cell[i].dHydroEnergy = 0;
+
+                cell[i].MassTrue = m_upd;
+                pp[i].Mass       = m_upd;
+                cell[i].Mass     = m_upd;
+                if(rho_upd > 0.0) { cell[i].Density = rho_upd; }
+                pp[i].Vel              = v_upd;
+                cell[i].VelPred        = v_upd;
+                cell[i].InternalEnergy = u_upd;
+                cell[i].enforce_temperature_floor();
+                cell[i].InternalEnergyPred = cell[i].InternalEnergy;
+                mass_old = mass_pred = mass_new = m_upd;
+            }
+        }
+    }
+#elif defined(HYDRO_MESHLESS_FINITE_VOLUME)
     if(pp[i].Type == 0)
     {
         if(cell[i].dMass != 0)
@@ -295,6 +366,33 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             if(mass_old > 0 && mass_new > 0 && cell[i].Density_ExplicitInt > 0) {cell[i].Density_ExplicitInt *= mass_new / mass_old;}
 #endif
             if(mode == 0) {cell[i].dMass = 0;}
+        }
+    }
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    if(pp[i].Type == 0 && cell[i].dVolume != 0 && cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt))
+    {
+        double dv_kick = 0;
+        if(mode != 0)
+        {
+            if(regular_closing_kick)
+            {
+                dv_kick = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtVolume * All.cf_a3inv;
+                if(dv_kick * cell[i].dVolume < 0) {dv_kick = 0;}
+                if(fabs(dv_kick) > fabs(cell[i].dVolume)) {dv_kick = cell[i].dVolume;}
+                cell[i].dVolume -= dv_kick;
+            }
+        } else {
+            dv_kick = cell[i].dVolume;
+            cell[i].dVolume = 0;
+        }
+        const double v_old = cell[i].Volume_ExplicitInt;
+        double v_kicked = v_old + dv_kick;
+        if(v_kicked <= 0.1 * v_old) {v_kicked = v_old * exp(DMAX(-2.0, dv_kick / v_old));}
+        cell[i].Volume_ExplicitInt = v_kicked;
+        if(!timebin_active[pp[i].TimeBin]) {
+            cell[i].Volume_Pred = v_kicked;
+            if(pp[i].Mass > 0 && v_kicked > 0) {cell[i].Density = pp[i].Mass / v_kicked;}
         }
     }
 #endif
@@ -386,7 +484,7 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             bool can_pay_cr_shock = can_close_cr_shock && cell[i].CRShock.available(All.Ti_Current) > 0.;
 #endif
 
-#ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
+#if defined(ENERGY_ENTROPY_SWITCH_IS_ACTIVE) && !HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             double e_thermal, e_kinetic, e_potential;
             e_potential = grav_acc.norm_sq();
             e_potential = pp[i].Mass * sqrt(e_potential) * (pp[i].Get_Particle_Size() * All.cf_atime);
@@ -611,6 +709,14 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         {
             do_kick_for_extra_physics_impl(i, tstart, tend, dt_entr, pp, cell);
 
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+            if(mode == 0)
+            {
+                /* Keep VelPred in sync with post-opening-gravity-kick Vel for
+                 * Strang-split gravity + MUSCL-Hancock hydro. */
+                cell[i].VelPred = pp[i].Vel;
+            }
+#endif
             if(mode == 1)
             {
                 cell[i].VelPred = pp[i].Vel;
@@ -630,6 +736,12 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 #endif
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
                 cell[i].Density = cell[i].Density_ExplicitInt;
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+                if(cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt)) {
+                    cell[i].Volume_Pred = cell[i].Volume_ExplicitInt;
+                    cell[i].Density = pp[i].Mass / cell[i].Volume_ExplicitInt;
+                }
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
                 if(cr_shock_work > 0. && cr_shock_thermal_donor(pp[i], cell[i])) {

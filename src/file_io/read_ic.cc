@@ -967,7 +967,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
         case IO_DUST_TEMP:
-#if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2))
+#if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2)) || defined(SGCHEM_ACTS_ON_GAS)
             for(n = 0; n < pc; n++) {CellP[offset + n].Dust_Temperature = *fp++;}
 #endif
             break;
@@ -1118,6 +1118,12 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;	    
             
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            for(n = 0; n < pc; n++) {for(k = 0; k < SGCHEM_NUM_TRACKED_SPECIES; k++) {CellP[offset + n].TracAbund[k] = *fp++;}}
+            break;
+#endif
+
         case IO_MOLECULARFRACTION:
 #if defined(COOL_MOLECFRAC_NONEQM) & !defined(IO_MOLECFRAC_NOT_IN_ICFILE)
             for (n = 0; n < pc; n++) {CellP[offset + n].MolecularMassFraction_perNeutralH = *fp++;}
@@ -1714,6 +1720,9 @@ int read_file(char *fname, int readTask, int lastTask)
 #ifdef INPUT_READ_KERNELRADIUS
                    && blocknr != IO_KERNELRADIUS
 #endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && defined(INPUT_READ_IC_DENSITY)
+                   && blocknr != IO_RHO
+#endif
 #ifdef INPUT_READ_EOSTEMP
                    && blocknr != IO_EOSTEMP
 #endif
@@ -1877,7 +1886,7 @@ int read_file(char *fname, int readTask, int lastTask)
 #if !(defined(RT_INFRARED) && defined(RADTRANSFER))
             if(RestartFlag == 2 && blocknr == IO_RAD_TEMP) {continue;}
 #endif
-#if !(defined(RT_INFRARED) && defined(RADTRANSFER))
+#if !(defined(RT_INFRARED) && defined(RADTRANSFER)) && !defined(SGCHEM_ACTS_ON_GAS) /* SGChem: the dust temperature of the snapshot is the solver's first guess */
             if(RestartFlag == 2 && blocknr == IO_DUST_TEMP) {continue;}
 #endif
 #if !(defined(OUTPUT_RT_RAD_FLUX) && defined(RT_EVOLVE_FLUX) && defined(RADTRANSFER))
@@ -2586,6 +2595,17 @@ int read_header_attributes_in_hdf5(char *fname, int check_units)
         hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Mean_Gas_Cell_Mass_Of_Initial_Conditions");
         H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MeanGasParticleMass); H5Aclose(hdf5_attribute);}
 #endif
+
+    if(check_units && RestartFlag == 2 && ThisTask == 0 && H5Aexists(hdf5_headergrp, "IO_Compress_Level") > 0)
+    {
+        int io_compress_lvl = 0;
+        hdf5_attribute = H5Aopen_name(hdf5_headergrp, "IO_Compress_Level");
+        H5Aread(hdf5_attribute, H5T_NATIVE_INT, &io_compress_lvl); H5Aclose(hdf5_attribute);
+        if(io_compress_lvl >= 3)
+        {
+            printf("WARNING: Snapshot '%s' was written with IO_COMPRESS_HDF5=%d (lossy rounding of evolved float32 fields); prefer binary restart.* files or IO_COMPRESS_HDF5<=2 for RestartFlag=2.\n", fname, io_compress_lvl);
+        }
+    }
 
     int unit_mismatch_stop = 0;
     if(check_units)

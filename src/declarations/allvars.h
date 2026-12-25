@@ -811,6 +811,9 @@ enum iofields
 #endif
   IO_SPAWNED_EJECTA_ORIGIN,
   IO_SINK_ACCRETION_DEFICIT,
+#ifdef SGCHEM_ACTS_ON_GAS
+  IO_SGCHEM_TRACABUND,          /* last, so that the other blocks keep their numbers */
+#endif
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 

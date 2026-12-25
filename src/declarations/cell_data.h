@@ -29,6 +29,10 @@ extern struct gas_cell_data
     MyDouble DtMass;                /*!< rate-of-change of particle masses (for drifting) */
     Vec3<MyDouble> GravWorkTerm;    /*!< MFV: sum over faces of the transferred mass flux times the pair separation, per unit cell mass; dot with the gravitational acceleration gives the specific heating rate that repays the potential energy of the exchanged mass */
     Vec3<MyDouble> ParticleVel;     /*!< actual velocity of the mesh-generating points */
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+    Vec3<MyDouble> dHydroMomentum;  /*!< pairwise-antisymmetric conserved momentum exchange (physical units) */
+    MyDouble dHydroEnergy;          /*!< pairwise-antisymmetric conserved total energy exchange (physical units) */
+#endif
 #endif
     
     MyDouble Pressure;              /*!< current pressure */
@@ -100,6 +104,15 @@ extern struct gas_cell_data
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
     MyDouble Density_ExplicitInt;   /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */
     MyDouble KernelDensityForVolumeRelaxation; /*!< kernel (surface-corrected, if enabled) density from the last density pass: the value Density_ExplicitInt relaxes toward */
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    MyDouble Volume_ExplicitInt;    /*!< explicitly integrated (kicked) cell volume following the discrete geometric conservation law (DGCL) */
+    MyDouble Volume_Pred;           /*!< drifted/predicted cell volume at current evaluation time */
+    MyDouble Volume_Target;         /*!< normalized kernel/PU target cell volume (sum_i Volume_Target == V_box) for pairwise volume-error diffusion */
+    MyDouble dVolume;               /*!< pairwise-exchanged swept cell volume increment across active/inactive timestep bins */
+#ifndef GENERAL_RELATIVITY
+    MyDouble DtVolume;              /*!< pairwise-antisymmetric swept face-volume rate dV/dt = -sum_j A_ij . v_eff_ij */
+#endif
 #endif
     
 #ifdef HYDRO_VOLUME_CORRECTIONS
@@ -262,6 +275,13 @@ extern struct gas_cell_data
     Vec3<MyDouble> NV_T_face_weights; /*!< weighted first moments sum(wk*dp[k]); used for face area estimation */
     MyDouble ConditionNumber;   /*!< condition number of the gradient matrix: needed to ensure stability */
     MyDouble FaceClosureError;      /*!< dimensionless measure of face closure */
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+    MyDouble FaceClosurePhi[3];     /*!< vector potential for conservative 0th-order face closure */
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+    MyDouble FaceClosureG[3][3];    /*!< box-compatible 3x3 affine normalization for 1st-order moment */
+    MyDouble FaceClosureLambda[3][3]; /*!< tensor potential for 1st-order shared face centroid closure */
+#endif
+#endif
 #ifdef GENERAL_RELATIVITY
     struct gr_metric gr;            /*!< metric coefficients at the cell position */
     MyDouble DtEnergy;              /*!< rate of change of the conserved energy (tau) from the hydro step */
@@ -343,6 +363,14 @@ extern struct gas_cell_data
     MyFloat HI;  /*!< neutral hydrogen fraction (neutral H nuclei per H nucleus), saved by the cooling solver so other modules can read it instead of re-solving the chemistry */
 #if defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES) && !defined(RT_CHEM_PHOTOION)
     MyFloat HII;  /*!< ionized hydrogen fraction (ionized H nuclei per H nucleus), saved by a chemistry library that tracks it as a species (with RT_CHEM_PHOTOION the radiation module declares it) */
+#endif
+#if defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2) && !(defined(RADTRANSFER) && defined(RT_INFRARED)) && !defined(SGCHEM_ACTS_ON_GAS) \
+    && !(defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(RADTRANSFER) && !defined(RT_INFRARED)) /* those builds declare it in the ISM dust block (restart layout) */
+    MyFloat Dust_Temperature;  /*!< dust temperature from the cooling step [K], for output (with RADTRANSFER + RT_INFRARED, or SGChem, declared there) */
+#endif
+#ifdef SGCHEM_ACTS_ON_GAS
+    MyFloat TracAbund[SGCHEM_NUM_TRACKED_SPECIES]; /*!< SGChem species H2, H+, CO per hydrogen nucleus (cooling/sgchem/sgchem_consts.h) */
+    MyFloat Dust_Temperature;  /*!< dust temperature of the last chemistry solve [K] */
 #endif
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
     MyFloat u_anchor;  /*!< the internal energy Temperature was last computed at. The u->T read is
