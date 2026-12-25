@@ -9056,57 +9056,86 @@ double ml_cooling_uvb_gJH0(void)
 
 #if (defined(COOL_MOLECFRAC_NONEQM) || defined(OUTPUT_MOLECULAR_FRACTION)) && !defined(CHIMES) && !defined(COOL_GRACKLE)
 KOKKOS_INLINE_FUNCTION
-static void ml_cooling_update_fmol_single_cell(int i, struct particle_data *kp, struct gas_cell_data *kc)
+static struct CoolingFinalState ml_cooling_build_fmol_state(int i, double T_i, double ne_i, double hi_i,
+                                                            struct particle_data *kp)
 {
-    const double dtime = get_particle_timestep_in_physical(i, kp);
-    if(!(dtime > 0.0) || !(kc[i].Mass > 0.0) || kp[i].Type != 0) {return;}
-    const double T_i  = (double)kc[i].Temperature;
-    const double hi_i = DMAX(0.0, DMIN(1.0, (double)kc[i].HI));
-#ifdef COOL_MOLECFRAC_NONEQM
-    if(T_i > 3.0e5 || hi_i <= MIN_REAL_NUMBER) {
-        kc[i].MolecularMassFraction_perNeutralH = 0;
-        kc[i].MolecularMassFraction             = 0;
-        return;
-    }
-    const double ne_i  = DMAX(0.0, DMIN(2.0, (double)kc[i].Ne));
-    const double nHII  = DMAX(0.0, 1.0 - hi_i);
-    const double yHe   = yhelium(i, kp);
-    const double ne_He = DMAX(0.0, ne_i - nHII);
+    const double hi_c   = DMAX(0.0, DMIN(1.0, hi_i));
+    const double ne_c   = DMAX(0.0, DMIN(2.0, ne_i));
+    const double nHII   = DMAX(0.0, 1.0 - hi_c);
+    const double yHe    = yhelium(i, kp);
+    const double ne_He  = DMAX(0.0, ne_c - nHII);
     const double nHeIII = DMAX(0.0, DMIN(yHe, ne_He - yHe));
     const double nHeII  = DMAX(0.0, DMIN(yHe - nHeIII, ne_He - 2.0 * nHeIII));
     const double nHeI   = DMAX(0.0, yHe - nHeII - nHeIII);
     struct CoolingFinalState fs{};
     fs.temperature = T_i;
-    fs.ne          = ne_i;
-    fs.nHI         = hi_i;
+    fs.ne          = ne_c;
+    fs.nHI         = hi_c;
     fs.nHII        = nHII;
     fs.nHeI        = nHeI;
     fs.nHeII       = nHeII;
     fs.nHeIII      = nHeIII;
     fs.lgm         = -1.0;
     fs.valid       = 1;
-    update_explicit_molecular_fraction_impl(i, dtime * UNIT_TIME_IN_CGS, kp, kc, &fs);
+    return fs;
+}
+
+KOKKOS_INLINE_FUNCTION
+static void ml_cooling_update_fmol_single_cell(int i, int slot_k, const double *pre_tnh,
+                                               struct particle_data *kp, struct gas_cell_data *kc)
+{
+    const double dtime = get_particle_timestep_in_physical(i, kp);
+    if(!(dtime > 0.0) || !(kc[i].Mass > 0.0) || kp[i].Type != 0) {return;}
+    const double T_post  = (double)kc[i].Temperature;
+    const double hi_post = DMAX(0.0, DMIN(1.0, (double)kc[i].HI));
+#ifdef COOL_MOLECFRAC_NONEQM
+    /* Reproduce native Strang-split two-half-step H2 update (0.5*dt at pre-cooling state +
+     * 0.5*dt at post-cooling state, matching do_the_cooling_for_particle_dt). */
+    const double dt_half_cgs = 0.5 * dtime * UNIT_TIME_IN_CGS;
+    if(pre_tnh) {
+        const double T_pre  = pre_tnh[3 * slot_k + 0];
+        const double ne_pre = pre_tnh[3 * slot_k + 1];
+        const double hi_pre = pre_tnh[3 * slot_k + 2];
+        if(T_pre > 3.0e5 || hi_pre <= MIN_REAL_NUMBER) {
+            kc[i].MolecularMassFraction_perNeutralH = 0;
+            kc[i].MolecularMassFraction             = 0;
+        } else {
+            const struct CoolingFinalState fs_pre = ml_cooling_build_fmol_state(i, T_pre, ne_pre, hi_pre, kp);
+            update_explicit_molecular_fraction_impl(i, dt_half_cgs, kp, kc, &fs_pre);
+        }
+    }
+    if(T_post > 3.0e5 || hi_post <= MIN_REAL_NUMBER) {
+        kc[i].MolecularMassFraction_perNeutralH = 0;
+        kc[i].MolecularMassFraction             = 0;
+        return;
+    }
+    const struct CoolingFinalState fs_post =
+        ml_cooling_build_fmol_state(i, T_post, (double)kc[i].Ne, hi_post, kp);
+    update_explicit_molecular_fraction_impl(i, pre_tnh ? dt_half_cgs : (dtime * UNIT_TIME_IN_CGS), kp, kc, &fs_post);
 #else
-    if(T_i > 3.0e5 || hi_i <= MIN_REAL_NUMBER) {
+    (void)slot_k; (void)pre_tnh;
+    if(T_post > 3.0e5 || hi_post <= MIN_REAL_NUMBER) {
         kc[i].MolecularMassFraction = 0;
         return;
     }
     const double ne_i    = DMAX(0.0, DMIN(2.0, (double)kc[i].Ne));
     const double nHcgs   = kc[i].nHcgs();
-    const double logT    = log10(DMAX(1.0, T_i));
+    const double logT    = log10(DMAX(1.0, T_post));
     const double lgm     = return_local_gammamultiplier(i, kc);
     const double shield  = return_uvb_shieldfac(i, lgm * CoolTables.gJH0 / 1.0e-12, nHcgs, logT, kc);
     kc[i].MolecularMassFraction = Get_Gas_Molecular_Mass_Fraction(
-        i, T_i, hi_i, ne_i, sqrt(DMAX(0.0, shield)) * (CoolTables.gJH0 / 2.29e-10), kp, kc);
+        i, T_post, hi_post, ne_i, sqrt(DMAX(0.0, shield)) * (CoolTables.gJH0 / 2.29e-10), kp, kc);
 #endif
 }
 #endif
 
 void ml_cooling_update_fmol_accepted_dev(const void *exec_opaque, int n_active,
-                                         const int *d_map, const uint8_t *d_ood)
+                                         const int *d_map, const uint8_t *d_ood,
+                                         const double *d_pre_tnh)
 {
 #if (defined(COOL_MOLECFRAC_NONEQM) || defined(OUTPUT_MOLECULAR_FRACTION)) && !defined(CHIMES) && !defined(COOL_GRACKLE)
     if(n_active <= 0 || !d_map || !d_ood) {return;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     const Kokkos::DefaultExecutionSpace exec = exec_opaque
         ? *static_cast<const Kokkos::DefaultExecutionSpace *>(exec_opaque)
         : Kokkos::DefaultExecutionSpace{};
@@ -9115,15 +9144,16 @@ void ml_cooling_update_fmol_accepted_dev(const void *exec_opaque, int n_active,
     Kokkos::parallel_for("ml_op_cooling_fmol_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
         KOKKOS_LAMBDA(const int k) {
             if(d_ood[k] != 0u) {return;}
-            ml_cooling_update_fmol_single_cell(d_map[k], kp, kc);
+            ml_cooling_update_fmol_single_cell(d_map[k], k, d_pre_tnh, kp, kc);
         });
 #else
-    (void)exec_opaque; (void)n_active; (void)d_map; (void)d_ood;
+    (void)exec_opaque; (void)n_active; (void)d_map; (void)d_ood; (void)d_pre_tnh;
 #endif
 }
 
 void ml_cooling_update_fmol_accepted_host(int n_active, const int *h_indices,
-                                          const uint8_t *is_ood)
+                                          const uint8_t *is_ood,
+                                          const double *h_pre_tnh)
 {
 #if (defined(COOL_MOLECFRAC_NONEQM) || defined(OUTPUT_MOLECULAR_FRACTION)) && !defined(CHIMES) && !defined(COOL_GRACKLE)
     if(n_active <= 0 || !h_indices || !is_ood) {return;}
@@ -9132,10 +9162,10 @@ void ml_cooling_update_fmol_accepted_host(int n_active, const int *h_indices,
 #endif
     for(int k = 0; k < n_active; k++) {
         if(is_ood[k] != 0u) {continue;}
-        ml_cooling_update_fmol_single_cell(h_indices[k], P, CellP);
+        ml_cooling_update_fmol_single_cell(h_indices[k], k, h_pre_tnh, P, CellP);
     }
 #else
-    (void)n_active; (void)h_indices; (void)is_ood;
+    (void)n_active; (void)h_indices; (void)is_ood; (void)h_pre_tnh;
 #endif
 }
 #endif /* ML_NEURAL_POTENTIAL && COOLING */

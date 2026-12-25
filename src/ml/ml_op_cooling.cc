@@ -33,10 +33,10 @@ int g_ml_cooling_op_mode_param = 0;
 
 namespace {
 
-constexpr int    ML_COOL_IN_DIM     = 8;
-constexpr int    ML_COOL_H_DIM      = 26; /* 8->26->26->3 = 1,017 params -> fits 24 KB Engine 1 L1 smem coop-warp fast path! */
+constexpr int    ML_COOL_IN_DIM     = 9;
+constexpr int    ML_COOL_H_DIM      = 26; /* 9->26->26->3 = 1,043 params -> fits 24 KB Engine 1 L1 smem coop-warp fast path */
 constexpr int    ML_COOL_OUT_DIM    = 3;
-constexpr int    ML_COOL_REC_STRIDE = ML_COOL_IN_DIM + ML_COOL_OUT_DIM + 1; /* 12 <= ML_MAX_ONLINE_SAMPLE_STRIDE (16) */
+constexpr int    ML_COOL_REC_STRIDE = ML_COOL_IN_DIM + ML_COOL_OUT_DIM + 1; /* 13 <= ML_MAX_ONLINE_SAMPLE_STRIDE (16) */
 
 #ifdef COOLING
 constexpr double ML_COOL_XI_EPS = 1.0e-3;
@@ -58,11 +58,11 @@ double cool_xi_to_u(double xi, double u_min)
     return (isfinite(u) && u > u_fl) ? u : u_fl;
 }
 
-/* Inline register-only 8->32->32->3 (1,443 params) tanh-tanh-linear forward evaluation matching ml_eval_forward() */
+/* Inline register-only 9->26->26->3 (1,043 params) tanh-tanh-linear forward evaluation matching ml_eval_forward() */
 KOKKOS_INLINE_FUNCTION
 void cool_mlp_eval_dev(const double *par, const double xin[ML_COOL_IN_DIM], double yout[ML_COOL_OUT_DIM])
 {
-    /* Layer 0: W0 [32 x 8] + b0 [32] = 288 params */
+    /* Layer 0: W0 [26 x 9] + b0 [26] = 260 params */
     double h0[ML_COOL_H_DIM];
     const double *w0 = par;
     const double *b0 = w0 + ML_COOL_H_DIM * ML_COOL_IN_DIM;
@@ -72,7 +72,7 @@ void cool_mlp_eval_dev(const double *par, const double xin[ML_COOL_IN_DIM], doub
         for(int k = 0; k < ML_COOL_IN_DIM; k++) {s += row[k] * xin[k];}
         h0[o] = tanh(s);
     }
-    /* Layer 1: W1 [32 x 32] + b1 [32] = 1,056 params */
+    /* Layer 1: W1 [26 x 26] + b1 [26] = 702 params */
     double h1[ML_COOL_H_DIM];
     const double *w1 = b0 + ML_COOL_H_DIM;
     const double *b1 = w1 + ML_COOL_H_DIM * ML_COOL_H_DIM;
@@ -82,7 +82,7 @@ void cool_mlp_eval_dev(const double *par, const double xin[ML_COOL_IN_DIM], doub
         for(int k = 0; k < ML_COOL_H_DIM; k++) {s += row[k] * h0[k];}
         h1[o] = tanh(s);
     }
-    /* Layer 2: W2 [3 x 32] + b2 [3] = 99 params (total = 1,443 <= ML_MAX_ONLINE_PARAMS) */
+    /* Layer 2: W2 [3 x 26] + b2 [3] = 81 params (total = 1,043 <= ML_MAX_ONLINE_PARAMS) */
     const double *w2 = b1 + ML_COOL_H_DIM;
     const double *b2 = w2 + ML_COOL_OUT_DIM * ML_COOL_H_DIM;
     for(int o = 0; o < ML_COOL_OUT_DIM; o++) {
@@ -93,7 +93,10 @@ void cool_mlp_eval_dev(const double *par, const double xin[ML_COOL_IN_DIM], doub
     }
 }
 
-/* Magnetic synchrotron energy density feature: log(U_mag_ev + 1e-20), matching cooling.cc:4864 */
+/* Magnetic synchrotron energy density feature: log(U_mag_ev + 1e-20), matching cooling.cc:4864.
+ * When ml_cooling_eval_exact_batch() perturbs c_tmp.Density by rho_scale at fixed c_tmp.BPred,
+ * Bfield_microGauss() = BPred * Density / Mass scales linearly with rho_scale; passing rho_scale
+ * keeps the training feature exact with respect to what DoCooling() evaluates. */
 KOKKOS_INLINE_FUNCTION
 double cool_feat_log_umag(int i, const struct gas_cell_data *kc, double rho_scale = 1.0)
 {
@@ -107,13 +110,25 @@ double cool_feat_log_umag(int i, const struct gas_cell_data *kc, double rho_scal
 #endif
 }
 
-/* Long-range FIRE-3 stellar UV/EUV flux feature: log(Rad_Flux_UV + Rad_Flux_EUV + 1e-20) */
+/* Long-range FIRE-3 stellar FUV (photoelectric) and EUV (photoionization) flux features kept separate */
 KOKKOS_INLINE_FUNCTION
-double cool_feat_log_radflux(int i, const struct gas_cell_data *kc)
+double cool_feat_log_radflux_uv(int i, const struct gas_cell_data *kc)
 {
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
-    const double fuv = DMAX(0.0, (double)kc[i].Rad_Flux_UV) + DMAX(0.0, (double)kc[i].Rad_Flux_EUV);
+    const double fuv = DMAX(0.0, (double)kc[i].Rad_Flux_UV);
     return isfinite(fuv) ? log(fuv + 1.0e-20) : log(1.0e-20);
+#else
+    (void)i; (void)kc;
+    return 0.0;
+#endif
+}
+
+KOKKOS_INLINE_FUNCTION
+double cool_feat_log_radflux_euv(int i, const struct gas_cell_data *kc)
+{
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+    const double feuv = DMAX(0.0, (double)kc[i].Rad_Flux_EUV);
+    return isfinite(feuv) ? log(feuv + 1.0e-20) : log(1.0e-20);
 #else
     (void)i; (void)kc;
     return 0.0;
@@ -153,6 +168,7 @@ struct MlOpCoolingCtx {
     /* Persistent device scratch buffers for GPU standalone compaction (0 bytes in P/CellP) */
     uint8_t  *d_ood_flag     = nullptr;
     int      *d_ood_map      = nullptr;
+    double   *d_pre_tnh      = nullptr; /* 3 doubles/cell [T_pre, ne_pre, hi_pre] for 2-half-step H2 update */
     int       d_buf_cap      = 0;
 
     /* Telemetry & deferred collective OOD drift counters (rank-local apply -> collective next prepare) */
@@ -432,7 +448,8 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
         r.x[5]  = include_unsplit_hydro ? asinh(s_duh[(size_t)k] / std::max(u_min, s_u0[(size_t)k])) : 0.0;
         const double rho_sc = s_rho_code[(size_t)k] / std::max(1.0e-30, (double)CellP[i_cell].Density);
         r.x[6]  = cool_feat_log_umag(i_cell, CellP, rho_sc);
-        r.x[7]  = cool_feat_log_radflux(i_cell, CellP);
+        r.x[7]  = cool_feat_log_radflux_uv(i_cell, CellP);
+        r.x[8]  = cool_feat_log_radflux_euv(i_cell, CellP);
         r.y0    = xi1 - xi_post; /* pure radiative residual dxi (== 0 in slow-cooling limit) */
         r.ne1   = std::max(0.0, std::min(1.5, s_ne1[(size_t)k]));
         r.hi1   = std::max(0.0, std::min(1.0, s_hi1[(size_t)k]));
@@ -672,7 +689,8 @@ static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
                 ne0,
                 asinh(duh / uold),
                 cool_feat_log_umag(i, CellP),
-                cool_feat_log_radflux(i, CellP)
+                cool_feat_log_radflux_uv(i, CellP),
+                cool_feat_log_radflux_euv(i, CellP)
             };
             double xin[ML_COOL_IN_DIM];
             bool in_box = true;
@@ -745,7 +763,7 @@ bool ml_op_cooling_init(void)
 {
     if(g_cool_ctx.op_id >= 0) {return true;}
     MlOperatorSpec op{};
-    snprintf(op.name, sizeof(op.name), "ml_op_cooling_8d");
+    snprintf(op.name, sizeof(op.name), "ml_op_cooling_9d");
     op.n_slots            = 2;
     op.topology_invariant = 1;
     op.arch.in_dim        = ML_COOL_IN_DIM;
@@ -778,6 +796,7 @@ void ml_op_cooling_finalize(void)
     g_cool_ctx.finalized = 1;
     if(g_cool_ctx.d_ood_flag) {gizmo_gpu_free_device(g_cool_ctx.d_ood_flag); g_cool_ctx.d_ood_flag = nullptr;}
     if(g_cool_ctx.d_ood_map)  {gizmo_gpu_free_device(g_cool_ctx.d_ood_map);  g_cool_ctx.d_ood_map  = nullptr;}
+    if(g_cool_ctx.d_pre_tnh)  {gizmo_gpu_free_device(g_cool_ctx.d_pre_tnh);  g_cool_ctx.d_pre_tnh  = nullptr;}
     g_cool_ctx.d_buf_cap = 0;
 
     if(g_cool_ctx.mode != 0 || g_cool_ctx.stat_calls > 0ULL) {
@@ -852,7 +871,9 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
     if(g_cool_ctx.cooldown_steps > 0) {g_cool_ctx.cooldown_steps--;}
 
     /* Comoving UVB / scale-factor drift guard: retire model whenever UVB gJH0 drifts >2%
-     * or scale factor drifts >5% so comoving FIRE-3 runs automatically retrain across redshift. */
+     * or scale factor drifts >5% so comoving runs automatically retrain across redshift.
+     * Scheduled drift retirements reset the local failure counter so long z=100->0 runs
+     * do not prematurely disable cooling acceleration, while still bounding consecutive failures. */
     if(g_cool_ctx.published_sa && All.ComovingIntegrationOn != 0) {
         const double g_now = ml_cooling_uvb_gJH0();
         const double g_ref = g_cool_ctx.norm_sa.ref_gJH0;
@@ -862,9 +883,10 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
                                  ((fabs(g_now) > 1.0e-20) || (fabs(g_ref) > 1.0e-20));
         const bool a_drifted   = fabs(a_now - a_ref) > 0.05 * std::max(fabs(a_ref), 1.0e-6);
         if(uvb_drifted || a_drifted) {
-            g_cool_ctx.published_sa = 0;
+            g_cool_ctx.published_sa   = 0;
             g_cool_ctx.cooldown_steps = 0;
-            if(g_cool_ctx.retrains < 16) {g_cool_ctx.retrains++;}
+            g_cool_ctx.train_attempts = 0;
+            g_cool_ctx.retrains++;
         }
     }
 
@@ -875,7 +897,7 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
             g_cool_ctx.steps_since_audit = 0;
             if(!cool_spotcheck_standalone_ok(MPI_COMM_WORLD, 0.040)) {
                 g_cool_ctx.published_sa = 0;
-                if(g_cool_ctx.retrains < 16) {g_cool_ctx.retrains++;}
+                g_cool_ctx.retrains++;
             }
         }
     }
@@ -883,12 +905,11 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
     if(g_cool_ctx.published_sa && g_cool_ctx.cooldown_steps == 0 &&
        glob_io[0] >= 512 && glob_io[1] * 5 > glob_io[0]) {
         g_cool_ctx.published_sa = 0;
-        if(g_cool_ctx.retrains < 16) {g_cool_ctx.retrains++;}
+        g_cool_ctx.retrains++;
     }
     /* Skip step 0 (before first hydro step populates DtInternalEnergy) so initial train spans real du_hydro */
-    const int max_train_attempts = (All.ComovingIntegrationOn != 0) ? 24 : 6;
     if(g_cool_ctx.published_sa || All.NumCurrentTiStep < 1 || glob_io[2] < 64 ||
-       g_cool_ctx.train_attempts >= max_train_attempts) {return;}
+       g_cool_ctx.train_attempts >= 6) {return;}
     if(g_cool_ctx.cooldown_steps > 0) {return;}
 
     /* Sample across ALL local gas cells (0..N_gas-1) so one training pass covers every phase and
@@ -934,9 +955,17 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
     if(n_active > g_cool_ctx.d_buf_cap) {
         if(g_cool_ctx.d_ood_flag) {gizmo_gpu_free_device(g_cool_ctx.d_ood_flag); g_cool_ctx.d_ood_flag = nullptr;}
         if(g_cool_ctx.d_ood_map)  {gizmo_gpu_free_device(g_cool_ctx.d_ood_map);  g_cool_ctx.d_ood_map  = nullptr;}
+        if(g_cool_ctx.d_pre_tnh)  {gizmo_gpu_free_device(g_cool_ctx.d_pre_tnh);  g_cool_ctx.d_pre_tnh  = nullptr;}
         g_cool_ctx.d_ood_flag = (uint8_t *)gizmo_gpu_alloc_device((size_t)n_active * sizeof(uint8_t), "ml_cool_ood_flag");
         g_cool_ctx.d_ood_map  = (int *)    gizmo_gpu_alloc_device((size_t)n_active * sizeof(int),     "ml_cool_ood_map");
-        if(!g_cool_ctx.d_ood_flag || !g_cool_ctx.d_ood_map) {
+#if defined(COOL_MOLECFRAC_NONEQM)
+        g_cool_ctx.d_pre_tnh  = (double *) gizmo_gpu_alloc_device((size_t)n_active * 3u * sizeof(double), "ml_cool_pre_tnh");
+#endif
+        if(!g_cool_ctx.d_ood_flag || !g_cool_ctx.d_ood_map
+#if defined(COOL_MOLECFRAC_NONEQM)
+           || !g_cool_ctx.d_pre_tnh
+#endif
+          ) {
             g_cool_ctx.d_buf_cap = 0;
             (void)ml_engine_release_lease_raw(l_cl, &exec);
             return false;
@@ -952,6 +981,7 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
     struct gas_cell_data *kc = CellP;
     uint8_t *d_ood = g_cool_ctx.d_ood_flag;
     int     *d_om  = g_cool_ctx.d_ood_map;
+    double  *d_pre = g_cool_ctx.d_pre_tnh;
 
     Kokkos::parallel_for("ml_op_cooling_eval_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
         KOKKOS_LAMBDA(const int k) {
@@ -985,7 +1015,8 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                 ne0,
                 asinh(duh / uold),
                 cool_feat_log_umag(i, kc),
-                cool_feat_log_radflux(i, kc)
+                cool_feat_log_radflux_uv(i, kc),
+                cool_feat_log_radflux_euv(i, kc)
             };
             double xin[ML_COOL_IN_DIM];
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {
@@ -1015,18 +1046,24 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                 d_ood[k] = 1u; return;
             }
             const double mu_n   = (1.0 + 4.0 * yh_n) / (1.0 + yh_n + ne1);
-            const double T_pred = ((double)kc[i].Gamma - 1.0) * mu_n * U_TO_TEMP_UNITS * unew;
+            /* Check temperature floor prior to mutating kc[i] so OOD cells remain untouched */
+            const double T_chk  = ((double)kc[i].Gamma - 1.0) * mu_n * U_TO_TEMP_UNITS * unew;
 #if defined(COOL_MOLECFRAC_NONEQM) || defined(OUTPUT_MOLECULAR_FRACTION)
-            if(!isfinite(T_pred) || T_pred < 2500.0) {
+            if(!isfinite(T_chk) || T_chk < 2500.0) {
                 d_ood[k] = 1u; return;
             }
 #endif
+            if(d_pre) {
+                d_pre[3 * k + 0] = (double)kc[i].gas_temperature_from_u(uold);
+                d_pre[3 * k + 1] = ne0;
+                d_pre[3 * k + 2] = DMAX(0.0, DMIN(1.0, (double)kc[i].HI));
+            }
             kc[i].InternalEnergy      = (MyFloat)unew;
             kc[i].InternalEnergyPred  = (MyFloat)unew;
             kc[i].Ne                  = (MyFloat)ne1;
             kc[i].MeanMolecularWeight = (MyFloat)mu_n;
             kc[i].HI                  = (MyFloat)nH0_n;
-            kc[i].Temperature         = (MyFloat)T_pred;
+            kc[i].Temperature         = (MyFloat)kc[i].gas_temperature_from_u(unew);
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
             kc[i].u_anchor = (MyFloat)unew;
 #endif
@@ -1037,8 +1074,8 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
             d_ood[k] = 0u;
         });
 
-    /* Evolve MolecularMassFraction on accepted non-OOD cells before d_map is compacted */
-    ml_cooling_update_fmol_accepted_dev(&exec, n_active, d_map, d_ood);
+    /* Evolve MolecularMassFraction on accepted non-OOD cells (2-half-step Strang) before d_map compaction */
+    ml_cooling_update_fmol_accepted_dev(&exec, n_active, d_map, d_ood, d_pre);
 
     int n_ood = 0;
     Kokkos::parallel_scan("ml_op_cooling_compact_ood", Kokkos::RangePolicy<>(exec, 0, n_active),
@@ -1087,6 +1124,9 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
     const MlCoolNormBox norm = g_cool_ctx.norm_sa;
     const struct EosTableView eos_tab = eos_tables_view();
     std::vector<uint8_t> is_ood((size_t)n_active, 0u);
+#if defined(COOL_MOLECFRAC_NONEQM)
+    std::vector<double> h_pre_tnh((size_t)n_active * 3u, 0.0);
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(n_active >= 64)
 #endif
@@ -1120,7 +1160,8 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
             ne0,
             asinh(duh / uold),
             cool_feat_log_umag(i, CellP),
-            cool_feat_log_radflux(i, CellP)
+            cool_feat_log_radflux_uv(i, CellP),
+            cool_feat_log_radflux_euv(i, CellP)
         };
         double xin[ML_COOL_IN_DIM];
         bool in_box = true;
@@ -1148,19 +1189,24 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
            sum_sp < 0.92 || sum_sp > (1.08 + 2.0 * yh_n)) {
             is_ood[(size_t)k] = 1u; continue;
         }
-        const double mu_n   = (1.0 + 4.0 * yh_n) / (1.0 + yh_n + ne1);
-        const double T_pred = ((double)CellP[i].Gamma - 1.0) * mu_n * U_TO_TEMP_UNITS * unew;
+        const double mu_n  = (1.0 + 4.0 * yh_n) / (1.0 + yh_n + ne1);
+        const double T_chk = ((double)CellP[i].Gamma - 1.0) * mu_n * U_TO_TEMP_UNITS * unew;
 #if defined(COOL_MOLECFRAC_NONEQM) || defined(OUTPUT_MOLECULAR_FRACTION)
-        if(!std::isfinite(T_pred) || T_pred < 2500.0) {
+        if(!std::isfinite(T_chk) || T_chk < 2500.0) {
             is_ood[(size_t)k] = 1u; continue;
         }
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM)
+        h_pre_tnh[(size_t)(3 * k + 0)] = (double)CellP[i].gas_temperature_from_u(uold);
+        h_pre_tnh[(size_t)(3 * k + 1)] = ne0;
+        h_pre_tnh[(size_t)(3 * k + 2)] = DMAX(0.0, DMIN(1.0, (double)CellP[i].HI));
 #endif
         CellP[i].InternalEnergy      = (MyFloat)unew;
         CellP[i].InternalEnergyPred  = (MyFloat)unew;
         CellP[i].Ne                  = (MyFloat)ne1;
         CellP[i].MeanMolecularWeight = (MyFloat)mu_n;
         CellP[i].HI                  = (MyFloat)nH0_n;
-        CellP[i].Temperature         = (MyFloat)T_pred;
+        CellP[i].Temperature         = (MyFloat)CellP[i].gas_temperature_from_u(unew);
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
         CellP[i].u_anchor = (MyFloat)unew;
 #endif
@@ -1174,7 +1220,11 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         is_ood[(size_t)k] = 0u;
     }
 
-    ml_cooling_update_fmol_accepted_host(n_active, h_indices, is_ood.data());
+#if defined(COOL_MOLECFRAC_NONEQM)
+    ml_cooling_update_fmol_accepted_host(n_active, h_indices, is_ood.data(), h_pre_tnh.data());
+#else
+    ml_cooling_update_fmol_accepted_host(n_active, h_indices, is_ood.data(), nullptr);
+#endif
 
     int n_ood = 0;
     for(int k = 0; k < n_active; k++) {
@@ -1317,7 +1367,8 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                     ne_cur[(size_t)g],
                     0.0,
                     cool_feat_log_umag(i, CellP, rho_m[(size_t)g] / std::max(1.0e-30, rho0[(size_t)g])),
-                    cool_feat_log_radflux(i, CellP)
+                    cool_feat_log_radflux_uv(i, CellP),
+                    cool_feat_log_radflux_euv(i, CellP)
                 };
                 double xin[ML_COOL_IN_DIM];
                 bool in_box = true;

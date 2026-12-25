@@ -1384,14 +1384,18 @@ static void mg_commit_solution(const double *x, const double *envelope)
 #ifdef ML_SUPERSTEP
     /* Strict member write-fence + cross-cut gauge separation during an open gas super-step window:
      * never overwrite fenced core members' MG state, and bump exterior MG_piece_token by a monotonic
-     * epoch offset so exterior cells never collide with pre-window interior tokens across the cut. */
+     * epoch offset advanced on the globally agreed window flag (even on empty-gas ranks) so exterior
+     * cells stay gauge-consistent across MPI tasks and never collide with pre-window interior tokens. */
     static long long MG_SuperstepTokenEpoch = 0;
-    const bool has_ss_fence = (N_gas > 0) && ml_superstep_has_mg_member_fence();
+    const bool has_ss_fence_glob = ml_superstep_has_mg_member_fence();
     long long token_offset = 0;
-    std::vector<uint8_t> ss_fenced;
-    if(has_ss_fence) {
+    if(has_ss_fence_glob) {
         MG_SuperstepTokenEpoch += (1LL << 36);
         token_offset = MG_SuperstepTokenEpoch;
+    }
+    const bool has_ss_fence = has_ss_fence_glob && (N_gas > 0);
+    std::vector<uint8_t> ss_fenced;
+    if(has_ss_fence) {
         ss_fenced.assign((size_t)N_gas, 0u);
         for(int i = 0; i < N_gas; i++) {
             if(ml_superstep_is_mg_fenced_gas_cell(i)) {ss_fenced[(size_t)i] = 1u;}

@@ -63,7 +63,9 @@ bool   ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
                                      struct gas_cell_data *C_sub, const double *dt_phys);
 double ml_cooling_uvb_gJH0(void);
 void   ml_cooling_update_fmol_accepted_dev(const void *exec_opaque, int n_active,
-                                           const int *d_map, const uint8_t *d_ood);
+                                           const int *d_map, const uint8_t *d_ood,
+                                           const double *d_pre_tnh = nullptr);
 void   ml_cooling_update_fmol_accepted_host(int n_active, const int *h_indices,
-                                            const uint8_t *is_ood);
+                                            const uint8_t *is_ood,
+                                            const double *h_pre_tnh = nullptr);
 #endif
