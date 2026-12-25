@@ -2566,6 +2566,17 @@ int read_header_attributes_in_hdf5(char *fname, int check_units)
         H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MeanGasParticleMass); H5Aclose(hdf5_attribute);}
 #endif
 
+    if(check_units && RestartFlag == 2 && ThisTask == 0 && H5Aexists(hdf5_headergrp, "IO_Compress_Level") > 0)
+    {
+        int io_compress_lvl = 0;
+        hdf5_attribute = H5Aopen_name(hdf5_headergrp, "IO_Compress_Level");
+        H5Aread(hdf5_attribute, H5T_NATIVE_INT, &io_compress_lvl); H5Aclose(hdf5_attribute);
+        if(io_compress_lvl >= 3)
+        {
+            printf("WARNING: Snapshot '%s' was written with IO_COMPRESS_HDF5=%d (lossy rounding of evolved float32 fields); prefer binary restart.* files or IO_COMPRESS_HDF5<=2 for RestartFlag=2.\n", fname, io_compress_lvl);
+        }
+    }
+
     int unit_mismatch_stop = 0;
     if(check_units)
     {

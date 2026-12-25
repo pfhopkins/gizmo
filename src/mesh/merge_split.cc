@@ -1404,6 +1404,13 @@ int merge_particles_ij(int i, int j, double target_share)
     {
         P[j].wakeup = -1; wakeup_sidecar_mark(j); NeedToWakeupParticles_local = 1;
     }
+    /* i is active (the merge candidates come from the active list), so its kicks have already carried it to the current time with its
+       own rates. If j is mid-step, it is woken, and process_wake_ups completes its old step from its midpoint to now with the rates it
+       holds after this merge: those must be j's alone. Summing i's rates in would apply i's accelerations, heating, mass, volume, field
+       and radiation rates a second time, over j's half-step, which can be orders of magnitude longer than i's: the kinetic energy that
+       creates grows as (dt_j/dt_i)^2. The merged cell's own rates come from its next force evaluation. Every rate summed below is
+       subject to this (the conserved quantities themselves always add). */
+    const int i_rates_already_applied = (TimeBinActive[P[i].TimeBin] && !TimeBinActive[P[j].TimeBin]);
 #ifdef GENERAL_RELATIVITY
     /* GR: the rates of the conserved variables add; the merged conserved variables (predicted and kicked states) are the volume-weighted
        sums divided by the volume the survivor will have, V_j + w V_i: the merged cell is not a new cell of volume V_i + V_j, since most of
@@ -1411,14 +1418,15 @@ int merge_particles_ij(int i, int j, double target_share)
        candidates; without it, max(V_i, V_j) as in the C/C++ GR code), which leaves u and v unchanged. They are inverted below with the
        metric at the merged position. The entropy proxy log(u) + (1-Gamma) log(rho0) of the merged state may not exceed that of the two
        parents (no artificial heating), nor fall below it (see the entropy floor below). */
-    CellP[j].DtMomentum += CellP[i].DtMomentum; CellP[i].DtMomentum = {};
-    CellP[j].DtEnergy += CellP[i].DtEnergy; CellP[i].DtEnergy = 0;
+    if(!i_rates_already_applied) {CellP[j].DtMomentum += CellP[i].DtMomentum; CellP[j].DtEnergy += CellP[i].DtEnergy;}
+    CellP[i].DtMomentum = {}; CellP[i].DtEnergy = 0;
     struct gr_conservatives gr_cons_i, gr_cons_j, gr_cons_j_pred;
     double gr_Si_check, gr_Sj_check, gr_ui_tmp, gr_uj_tmp;
     double gr_Vi = P[i].Mass/CellP[i].Density, gr_Vj = P[j].Mass/CellP[j].Density;
     double gr_Vtot = ((target_share >= 0) && (target_share <= 1)) ? gr_Vj + target_share*gr_Vi : DMAX(gr_Vi, gr_Vj);
     /* the survivor inherits the share (V_tot - V_j)/V_i of the volume of i, and the same share of its volume rate */
-    CellP[j].DtVolume += DMAX(0., DMIN(1., (gr_Vtot - gr_Vj)/gr_Vi)) * CellP[i].DtVolume; CellP[i].DtVolume = 0;
+    if(!i_rates_already_applied) {CellP[j].DtVolume += DMAX(0., DMIN(1., (gr_Vtot - gr_Vj)/gr_Vi)) * CellP[i].DtVolume;}
+    CellP[i].DtVolume = 0;
     {
         struct gr_primitives pr; double W;
         /* predicted states */
@@ -1456,6 +1464,7 @@ int merge_particles_ij(int i, int j, double target_share)
     dp_ij = dp_i + dp_j;
     dm_ij = dm_i+dm_j;
     de_ij = de_i+de_j;
+    if(i_rates_already_applied) {dp_ij = dp_j; dm_ij = dm_j; de_ij = de_j;}
 
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     CellP[j].MassTrue += CellP[i].MassTrue;
@@ -1574,12 +1583,12 @@ int merge_particles_ij(int i, int j, double target_share)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     CellP[j].ParticleVel = CellP[j].ParticleVel * wt_j + CellP[i].ParticleVel * wt_i; /* the merged mesh-generating point: its faces move with this until the next density pass sets it */
 #endif
-    P[j].GravAccel = P[j].GravAccel * wt_j + P[i].GravAccel * wt_i; // force-conserving //
+    if(!i_rates_already_applied) {P[j].GravAccel = P[j].GravAccel * wt_j + P[i].GravAccel * wt_i;} // force-conserving (but i's has already been applied to i: see i_rates_already_applied) //
 #ifdef GRAVACCEL_RETAINED_ON_SKIPPED_WALK
-    P[j].GravAccel_Retained = P[j].GravAccel_Retained * wt_j + P[i].GravAccel_Retained * wt_i;
+    if(!i_rates_already_applied) {P[j].GravAccel_Retained = P[j].GravAccel_Retained * wt_j + P[i].GravAccel_Retained * wt_i;}
 #endif
 #ifdef PMGRID
-    P[j].GravPM = P[j].GravPM * wt_j + P[i].GravPM * wt_i; // force-conserving //
+    if(!i_rates_already_applied) {P[j].GravPM = P[j].GravPM * wt_j + P[i].GravPM * wt_i;} // force-conserving (as GravAccel above) //
 #endif
 #ifdef GENERAL_RELATIVITY
     set_metric_coefficients(pos_new, &(CellP[j].gr)); /* the metric at the merged position */
@@ -1588,7 +1597,7 @@ int merge_particles_ij(int i, int j, double target_share)
     // we evolve the conservative variables VB and Vpsi, these should simply add in particle-merge operations //
     { Vec3<double> B_before_split = (CellP[i].B + CellP[j].B) * (1.0 / (volume_before_merger_i + volume_before_merger_j)); /* calculate the real value of B pre-split to know what we need to correctly re-initialize to once the volume partition can be recomputed. here since VB is the conserved variable explicitly integrated, that gets added with the pre-summation volumes (so we take a volume-weighted mean here) */
     CellP[j].BField_prerefinement = B_before_split; CellP[i].BField_prerefinement = B_before_split; } /* record the real value of B pre-split to know what we need to correctly re-initialize to once the volume partition can be recomputed */
-    CellP[j].B += CellP[i].B; CellP[j].BPred += CellP[i].BPred; CellP[j].DtB += CellP[i].DtB; /* simply add conserved quantities */
+    CellP[j].B += CellP[i].B; CellP[j].BPred += CellP[i].BPred; if(!i_rates_already_applied) {CellP[j].DtB += CellP[i].DtB;} /* simply add conserved quantities (and their rates, unless i's have already been applied: see i_rates_already_applied) */
 #ifdef MHD_MODIFIED_GRADIENT
     if(CellP[j].MG_piece_token != 0 && CellP[j].MG_piece_token == CellP[i].MG_piece_token) {   /* same gauge: c at the merged (mass-weighted) position */
         CellP[j].MG_cgcoeff = wt_j * CellP[j].MG_cgcoeff + wt_i * CellP[i].MG_cgcoeff;
@@ -1603,7 +1612,7 @@ int merge_particles_ij(int i, int j, double target_share)
     CellP[j].NonIdealMHDFluxPred = wt_vol_j * CellP[j].NonIdealMHDFluxPred + wt_vol_i * CellP[i].NonIdealMHDFluxPred; }
 #endif
 #ifdef DIVBCLEANING_DEDNER
-    CellP[j].Phi += CellP[i].Phi; CellP[j].PhiPred += CellP[i].PhiPred; CellP[j].DtPhi += CellP[i].DtPhi; CellP[j].DtB_PhiCorr += CellP[i].DtB_PhiCorr; /* on a merge, can simply add all of these conservative quantities */
+    CellP[j].Phi += CellP[i].Phi; CellP[j].PhiPred += CellP[i].PhiPred; if(!i_rates_already_applied) {CellP[j].DtPhi += CellP[i].DtPhi; CellP[j].DtB_PhiCorr += CellP[i].DtB_PhiCorr;} /* on a merge, can simply add all of these conservative quantities (rates as for DtB above) */
     //CellP[i].Phi = CellP[i].PhiPred = CellP[i].DtPhi = CellP[j].Phi = CellP[j].PhiPred = CellP[j].DtPhi = 0; CellP[i].DtB_PhiCorr = CellP[j].DtB_PhiCorr = {}; /* zero the time derivatives and cleaning terms: these will be re-calculated self-consistently from the new mesh configuration */
 #endif
 #endif
@@ -1715,7 +1724,7 @@ int merge_particles_ij(int i, int j, double target_share)
         CellP[j].Volume_Pred = vtot_exp;
         CellP[j].Volume_Target = ((CellP[i].Volume_Target > 0) ? (double)CellP[i].Volume_Target : volume_before_merger_i)
                                + ((CellP[j].Volume_Target > 0) ? (double)CellP[j].Volume_Target : volume_before_merger_j);
-        CellP[j].DtVolume += CellP[i].DtVolume;
+        if(!i_rates_already_applied) {CellP[j].DtVolume += CellP[i].DtVolume;} /* rate: see i_rates_already_applied */
         CellP[j].dVolume += CellP[i].dVolume;
         CellP[i].Volume_ExplicitInt = 0;
         CellP[i].Volume_Pred = 0;
@@ -1747,7 +1756,7 @@ int merge_particles_ij(int i, int j, double target_share)
         CellP[j].Rad_E_gamma[k] = CellP[j].Rad_E_gamma[k] + CellP[i].Rad_E_gamma[k]; /* this is a photon number, so its conserved (we simply add) */
 #if defined(RT_EVOLVE_ENERGY)
         CellP[j].Rad_E_gamma_Pred[k] = CellP[j].Rad_E_gamma_Pred[k] + CellP[i].Rad_E_gamma_Pred[k];
-        CellP[j].Dt_Rad_E_gamma[k] = CellP[j].Dt_Rad_E_gamma[k] + CellP[i].Dt_Rad_E_gamma[k];
+        if(!i_rates_already_applied) {CellP[j].Dt_Rad_E_gamma[k] = CellP[j].Dt_Rad_E_gamma[k] + CellP[i].Dt_Rad_E_gamma[k];} /* rate: see i_rates_already_applied */
 #endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
@@ -1756,7 +1765,7 @@ int merge_particles_ij(int i, int j, double target_share)
             CellP[j].Rad_Flux[k][k_dir] = CellP[j].Rad_Flux[k][k_dir] + CellP[i].Rad_Flux[k][k_dir];
             CellP[j].Rad_Flux_Pred[k][k_dir] = CellP[j].Rad_Flux_Pred[k][k_dir] + CellP[i].Rad_Flux_Pred[k][k_dir];
 #if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-            CellP[j].Dt_Rad_Flux[k][k_dir] = CellP[j].Dt_Rad_Flux[k][k_dir] + CellP[i].Dt_Rad_Flux[k][k_dir];
+            if(!i_rates_already_applied) {CellP[j].Dt_Rad_Flux[k][k_dir] = CellP[j].Dt_Rad_Flux[k][k_dir] + CellP[i].Dt_Rad_Flux[k][k_dir];}
 #endif
         }
 #endif
@@ -1765,7 +1774,7 @@ int merge_particles_ij(int i, int j, double target_share)
         {
             CellP[j].Rad_Intensity[k][k_dir] = CellP[j].Rad_Intensity[k][k_dir] + CellP[i].Rad_Intensity[k][k_dir];
             CellP[j].Rad_Intensity_Pred[k][k_dir] = CellP[j].Rad_Intensity_Pred[k][k_dir] + CellP[i].Rad_Intensity_Pred[k][k_dir];
-            CellP[j].Dt_Rad_Intensity[k][k_dir] = CellP[j].Dt_Rad_Intensity[k][k_dir] + CellP[i].Dt_Rad_Intensity[k][k_dir];
+            if(!i_rates_already_applied) {CellP[j].Dt_Rad_Intensity[k][k_dir] = CellP[j].Dt_Rad_Intensity[k][k_dir] + CellP[i].Dt_Rad_Intensity[k][k_dir];}
         }
 #endif
     }
@@ -1814,7 +1823,7 @@ int merge_particles_ij(int i, int j, double target_share)
 #endif
 #ifdef COSMIC_RAY_FLUID
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
-    CellP[j].DtCREgyNewInjectionFromShocks += CellP[i].DtCREgyNewInjectionFromShocks;
+    if(!i_rates_already_applied) {CellP[j].DtCREgyNewInjectionFromShocks += CellP[i].DtCREgyNewInjectionFromShocks;}
 #elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
     {
         auto &src = CellP[i].CRShock;
@@ -1843,10 +1852,10 @@ int merge_particles_ij(int i, int j, double target_share)
     {
         CellP[j].CosmicRayEnergy[k_CRegy] += CellP[i].CosmicRayEnergy[k_CRegy];
         CellP[j].CosmicRayEnergyPred[k_CRegy] += CellP[i].CosmicRayEnergyPred[k_CRegy];
-        CellP[j].DtCosmicRayEnergy[k_CRegy] += CellP[i].DtCosmicRayEnergy[k_CRegy];
+        if(!i_rates_already_applied) {CellP[j].DtCosmicRayEnergy[k_CRegy] += CellP[i].DtCosmicRayEnergy[k_CRegy];}
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
         CellP[j].CosmicRay_Number_in_Bin[k_CRegy] += CellP[i].CosmicRay_Number_in_Bin[k_CRegy];
-        CellP[j].DtCosmicRay_Number_in_Bin[k_CRegy] += CellP[i].DtCosmicRay_Number_in_Bin[k_CRegy];
+        if(!i_rates_already_applied) {CellP[j].DtCosmicRay_Number_in_Bin[k_CRegy] += CellP[i].DtCosmicRay_Number_in_Bin[k_CRegy];}
 #endif
         CellP[j].CosmicRayFlux[k_CRegy] += CellP[i].CosmicRayFlux[k_CRegy];
         CellP[j].CosmicRayFluxPred[k_CRegy] += CellP[i].CosmicRayFluxPred[k_CRegy];
@@ -1854,7 +1863,7 @@ int merge_particles_ij(int i, int j, double target_share)
         int kAlfDir; for(kAlfDir=0; kAlfDir<2; kAlfDir++) {
             CellP[j].CosmicRayAlfvenEnergy[k_CRegy][kAlfDir] += CellP[i].CosmicRayAlfvenEnergy[k_CRegy][kAlfDir];
             CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy][kAlfDir] += CellP[i].CosmicRayAlfvenEnergyPred[k_CRegy][kAlfDir];
-            CellP[j].DtCosmicRayAlfvenEnergy[k_CRegy][kAlfDir] += CellP[i].DtCosmicRayAlfvenEnergy[k_CRegy][kAlfDir];
+            if(!i_rates_already_applied) {CellP[j].DtCosmicRayAlfvenEnergy[k_CRegy][kAlfDir] += CellP[i].DtCosmicRayAlfvenEnergy[k_CRegy][kAlfDir];}
         }
 #endif
     }
