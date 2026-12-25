@@ -749,6 +749,7 @@
 #PARTICLE_EXCISION                        # enable dynamical excision (remove particles within some radius)
 #MERGE_SPLIT_HARDCODE_MAX_MASS=(1.0e-6)   # manually set maximum mass for particle merge-split operations (in code units): useful for snapshot restarts and other special circumstances
 #MERGE_SPLIT_HARDCODE_MIN_MASS=(1.0e-7)   # manually set minimum mass for particle merge-split operations (in code units): useful for snapshot restarts and other special circumstances
+#MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION=(0.5) # gas cells split to keep their size (Mass/Density)^(1/3) below about this value (physical, in code length units), on top of all other merge/split criteria. galaxy simulations with black holes: only within 100 kpc of one. experimental
 #MHD_CONSERVE_B_ON_REFINEMENT             # redefine B after density step after a refinement/de-refinement operation so as to exactly conserve "B" between the steps, as compared to conserving the code "VB" between the steps [the default conserved integrated quantity]
 # --------------------
 # ----- Radiation-Hydrodynamics Special Options for Test Problems + Disabled or Other Special Features
