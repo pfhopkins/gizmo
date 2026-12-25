@@ -324,7 +324,11 @@ COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, dou
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt);
+COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt
+#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
+    , int nonfatal_probe = 0, int *probe_failed_out = nullptr
+#endif
+);
 /* Functions moved to cooling_functions.h for cross-TU GPU callability:
    find_abundances_and_rates, convert_u_to_temp, convert_temp_to_u,
    return_local_gammamultiplier, return_uvb_shieldfac, ThermalProperties.
@@ -2280,8 +2284,22 @@ void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particl
         for(k=0;k<N_RT_FREQ_BINS;k++) {cell[i].Lambda_RadiativeCooling_toRHDBins[k]=0;} // zero these out before cooling subroutine
 #endif
 
+#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
+        if(nonfatal_probe && (!isfinite((double)cell[i].InternalEnergy) || !((double)cell[i].InternalEnergy > 0.0) ||
+                              !isfinite((double)cell[i].Density) || !((double)cell[i].Density > 0.0))) {
+            if(probe_failed_out) {*probe_failed_out = 1;}
+            return;
+        }
+#endif
 #ifdef COOL_MOLECFRAC_NONEQM
-        update_explicit_molecular_fraction(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+        update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, nullptr
+#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
+            , nonfatal_probe, probe_failed_out
+#endif
+        ); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
+        if(nonfatal_probe && probe_failed_out && *probe_failed_out) {return;}
+#endif
 #endif
 
 #ifndef COOLING_OPERATOR_SPLIT
@@ -2563,7 +2581,11 @@ void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particl
                  && docooling_state.temperature > 0.0
                  && isfinite(docooling_state.temperature))
                 ? &docooling_state : nullptr;
-            update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+            update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt
+#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
+                , nonfatal_probe, probe_failed_out
+#endif
+            ); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
         }
 #endif
         
@@ -4406,7 +4428,11 @@ static KOKKOS_INLINE_FUNCTION double cooling_log_interp_pos(double f0, double a,
 
 /* subroutine to update the molecular fraction using our implicit solver for a simple --single-species-- network (just H2) */
 COOLING_NOINLINE_FUNCTION
-static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt)
+static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt
+#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
+    , int nonfatal_probe, int *probe_failed_out
+#endif
+)
 {
     if(dtime_cgs <= 0) {return;}
 #ifdef COOL_MOLECFRAC_NONEQM
@@ -4611,6 +4637,12 @@ static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, str
         }
 
         if(!isfinite(root_x_a) || !isfinite(root_x_b) || !isfinite(root_f_a) || !isfinite(root_f_b)) {
+#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
+            if(nonfatal_probe) {
+                if(probe_failed_out) {*probe_failed_out = 1;}
+                return;
+            }
+#endif
             PRINT_WARNING("ERROR: Non-finite endpoints in H_2 molecular fraction solver for particle %lld (x_a=%g x_b=%g f_a=%g f_b=%g)\n",
                           (long long)(long long)i, root_x_a, root_x_b, root_f_a, root_f_b);
             endrun(234528);
