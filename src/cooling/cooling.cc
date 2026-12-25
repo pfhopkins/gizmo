@@ -7646,7 +7646,11 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
             cr_kick_body);
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         const TransportSubstepCrKickSinkEpilogue sink_epilogue{P_d, C_d, active_d, sub_frac, levels_now, use_levels_d};
+#ifdef KOKKOS_ENABLE_HIP
         using CrKickSinkPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
+        using CrKickSinkPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
+#endif
         Kokkos::parallel_for("transport_substep_inplace_kick_cr_sink",
             CrKickSinkPolicy(exec, 0, n_act), sink_epilogue);
 #endif

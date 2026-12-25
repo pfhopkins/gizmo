@@ -461,7 +461,11 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
         }
         const int cap_n = n_idx;
         launched = true;
+#ifdef KOKKOS_ENABLE_HIP
         using DriftUniquePolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
+        using DriftUniquePolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
+#endif
         Kokkos::parallel_for("drift_particles_unique_inplace", DriftUniquePolicy(exec, 0, launch_n),
             KOKKOS_LAMBDA(int tid) {
                 const int n_live_raw = count_dev ? *count_dev : cap_n;
@@ -2051,7 +2055,11 @@ bool step_drift_candidates(integertime time)
     const double x = DomainCorner[0], y = DomainCorner[1], z = DomainCorner[2], len = DomainLen;
     const auto targets = gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_SPATIAL);
     using DriftResult = Kokkos::View<int, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryUnmanaged>;
+#ifdef KOKKOS_ENABLE_HIP
     using DriftPolicy = Kokkos::RangePolicy<Kokkos::LaunchBounds<64, 1>>;
+#else
+    using DriftPolicy = Kokkos::RangePolicy<>;
+#endif
     const int bin_rows = rows.offset[TIMEBINS];
     const auto bins = membership;
     if(bin_rows == count) {
@@ -2420,7 +2428,11 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
     auto *cell = phase.cell;
     bool shadow_enqueued = false;
     try {
+#ifdef KOKKOS_ENABLE_HIP
         using WakePolicy = Kokkos::RangePolicy<Kokkos::LaunchBounds<64, 1>>;
+#else
+        using WakePolicy = Kokkos::RangePolicy<>;
+#endif
         Kokkos::parallel_for("step_wake_clear_pending", blocks_count, KOKKOS_LAMBDA(int k) {pending[k] = 0;});
         Kokkos::parallel_for("step_wake_commit", WakePolicy(0, lanes), KOKKOS_LAMBDA(int lane) {
             const int k = lane >> WAKEUP_DIRTY_BLOCK_SHIFT;
