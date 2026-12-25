@@ -42,10 +42,10 @@ struct Stage41ConfigFlags
 {
     bool mfv_or_sph             = false;
     bool eos_general            = false;
-    bool unowned_thermal        = false; /* DM_HEATING, COOL_PLANET_HEATING, NUCLEAR_NETWORK, COOLING_SOLVE_IN_HOST_LIBRARY, COOL_MOLECFRAC_NONEQM */
-    bool unowned_mhd_rt_fb      = false; /* MAGNETIC, non-explicit/unsupported RADTRANSFER, TURB_DRIVING, COSMIC_RAY_FLUID, unfenced FIRE-RT/sink feedback */
+    bool unowned_thermal        = false; /* DM_HEATING, COOL_PLANET_HEATING, NUCLEAR_NETWORK, COOLING_SOLVE_IN_HOST_LIBRARY */
+    bool unowned_mhd_rt_fb      = false; /* MAGNETIC, non-explicit/unsupported RADTRANSFER, TURB_DRIVING, COSMIC_RAY_FLUID, single-star per-direction photoion */
     bool unowned_diff_metals    = false; /* TURB_DIFF_ENERGY/VELOCITY/MASS, CONDUCTION, VISCOSITY, METALS_NON_LOCAL_EXCHANGE */
-    bool unowned_ags_solid_sub  = false; /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE, EOS_TYPES_DEFAULTGAS_AND_SOLIDS, BOX_SHEARING, TRANSPORT_SUBCYCLE */
+    bool unowned_ags_solid_sub  = false; /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE, EOS_TYPES_DEFAULTGAS_AND_SOLIDS, BOX_SHEARING, unowned TRANSPORT_SUBCYCLE */
     bool unowned_grav_domain    = false; /* FREEZE_HYDRO, GRAVITY_ANALYTIC, SINGLE_STAR_TIMESTEPPING, GENERAL_RELATIVITY, SPECIAL_BOUNDARY_CONDITIONS, HERMITE, FEWBODY */
     bool cool_disk_beta         = false;
     bool cool_tabulated         = false; /* COOLING + COOL_METAL_LINES_BY_SPECIES (owned in Stage 4.2B) */
@@ -76,7 +76,7 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
 #endif
 #if defined(DM_HEATING) || defined(COOL_PLANET_HEATING) || \
     defined(NUCLEAR_NETWORK) || defined(CBE_INTEGRATOR_COLLISIONS) || \
-    defined(COOLING_SOLVE_IN_HOST_LIBRARY) || defined(COOL_MOLECFRAC_NONEQM)
+    defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     f.unowned_thermal = true;
 #endif
 #if defined(MAGNETIC) || defined(TURB_DRIVING) || \
@@ -84,10 +84,7 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     (defined(RADTRANSFER) && (!defined(RT_SOLVER_EXPLICIT) || !defined(RT_EVOLVE_ENERGY) || \
      defined(RT_EVOLVE_INTENSITIES) || defined(RT_OTVET) || defined(CBE_INTEGRATOR_RADIATION) || \
      defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL))) || \
-    defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || \
-    defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) || \
-    defined(SINK_WIND_KICK) || defined(SINK_THERMALFEEDBACK) || \
-    defined(SINK_WIND_SPAWN) || defined(SINK_PHOTONMOMENTUM)
+    defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
     f.unowned_mhd_rt_fb = true;
 #endif
 #if defined(TURB_DIFF_ENERGY) || defined(TURB_DIFF_VELOCITY) || defined(TURB_DIFF_MASS) || \
@@ -98,7 +95,8 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     f.unowned_diff_metals = true;
 #endif
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) || defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS) || \
-    defined(BOX_SHEARING) || defined(TRANSPORT_SUBCYCLE) || defined(CBE_INTEGRATOR)
+    defined(BOX_SHEARING) || defined(CBE_INTEGRATOR) || \
+    (defined(TRANSPORT_SUBCYCLE) && !(defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(COSMIC_RAY_FLUID)))
     f.unowned_ags_solid_sub = true;
 #endif
 #if defined(FREEZE_HYDRO) || defined(GRAVITY_ANALYTIC) || defined(HERMITE_INTEGRATION) || \

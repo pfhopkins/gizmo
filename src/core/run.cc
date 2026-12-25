@@ -1078,6 +1078,9 @@ void calculate_non_standard_physics(void)
         MPI_Allreduce(&Max_Unspawned_MassUnits_fromSink, &Max_Unspawned_MassUnits_fromSink_global, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
         {
+#ifdef ML_SUPERSTEP
+            ml_superstep_before_discrete_event(ML_SS_EVENT_SINK_SPAWN);
+#endif
             spawn_sink_wind_feedback();
             rearrange_particle_sequence(0, true);
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;

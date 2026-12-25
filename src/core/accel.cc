@@ -127,6 +127,9 @@ static void compute_hydro_densities_and_forces_impl(bool run_discrete_sources, b
 #endif
 #ifdef GALSF /* PFH set of feedback routines (thermal, photo-ionization, radiation pressure), coupled discretely just -before- the hydro force is computed; mechanical feedback is coupled after the closing kick (run.cc) */
         LEDGER_STEP("pre_local_feedback");
+#ifdef ML_SUPERSTEP
+        ml_superstep_before_discrete_event(ML_SS_EVENT_LOCAL_FB);
+#endif
         compute_stellar_feedback();
         LEDGER_STEP("post_local_feedback");
 #endif

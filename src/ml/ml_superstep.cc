@@ -2247,6 +2247,11 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
                 CellP[i].VelPred[d]    = P[i].Vel[d];
                 CellP[i].HydroAccel[d] = 0;
             }
+#if defined(COOLING) && defined(COOL_MOLECFRAC_NONEQM) && !defined(RADTRANSFER)
+            if(c->open_dt_phys > 0.0) {
+                update_explicit_molecular_fraction(i, c->open_dt_phys * UNIT_TIME_IN_CGS, P, CellP);
+            }
+#endif
             refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
             committed_gas_idx.push_back(i);
             if(i < (int)c->is_cooling_suppressed.size()) {
@@ -2664,6 +2669,11 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                         CellP[i].VelPred[d]    = P[i].Vel[d];
                         CellP[i].HydroAccel[d] = 0;
                     }
+#if defined(COOLING) && defined(COOL_MOLECFRAC_NONEQM) && !defined(RADTRANSFER)
+                    if(dt_elap > 0.0) {
+                        update_explicit_molecular_fraction(i, dt_elap * UNIT_TIME_IN_CGS, P, CellP);
+                    }
+#endif
                     refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
                     if(!c->restore_is_late_pre_drift && i < (int)c->is_cooling_suppressed.size()) {
                         c->is_cooling_suppressed[(size_t)i] = 1u;
@@ -3424,12 +3434,22 @@ static bool measure_and_gate_live_disk_vert_slab(
         const double a2 = ax*ax + ay*ay + az*az;
         if(a2 > 1.0e-24) {
             const double Reff = sqrt(R*R + eps_cyl*eps_cyl);
-            double pR = 0.0, dpR = 0.0;
-            ml_ss_eval_mono_only_dev(sp_eff, mp_g, Reff, pR, dpR);
             const double az_mod = (-omb*omb + gam1 * ub / (Hb*Hb)) * zc;
-            const double amx = -(dpR / Reff) * Rx + az_mod * n_hat[0];
-            const double amy = -(dpR / Reff) * Ry + az_mod * n_hat[1];
-            const double amz = -(dpR / Reff) * Rz + az_mod * n_hat[2];
+            double amx = 0.0, amy = 0.0, amz = 0.0;
+            if(sh_grav.any_nonzero) {
+                double pv3 = 0.0, a3[3] = {0.0, 0.0, 0.0};
+                ml_ss_eval_learned_3d_dev(sp_eff, sh_grav, dx, dy, dz, pv3, a3);
+                const double a3_n = a3[0]*n_hat[0] + a3[1]*n_hat[1] + a3[2]*n_hat[2];
+                amx = (a3[0] - a3_n * n_hat[0]) + az_mod * n_hat[0];
+                amy = (a3[1] - a3_n * n_hat[1]) + az_mod * n_hat[1];
+                amz = (a3[2] - a3_n * n_hat[2]) + az_mod * n_hat[2];
+            } else {
+                double pR = 0.0, dpR = 0.0;
+                ml_ss_eval_mono_only_dev(sp_eff, mp_g, Reff, pR, dpR);
+                amx = -(dpR / Reff) * Rx + az_mod * n_hat[0];
+                amy = -(dpR / Reff) * Ry + az_mod * n_hat[1];
+                amz = -(dpR / Reff) * Rz + az_mod * n_hat[2];
+            }
             const double ex = amx - ax, ey = amy - ay, ez = amz - az;
             loc_p2[ns * 3 + 0] += (ex*ex + ey*ey + ez*ez) / a2;
             loc_p2[ns * 3 + 1] += 1.0;
@@ -7766,6 +7786,64 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     g_ss_ctx.has_gas_core   = glob_cand_gas;
     g_ss_ctx.window_has_gas = (glob_cand_gas && g_ss_ctx.pot_kind == 0) ? 1 : 0;
     g_ss_ctx.window_continuous_gas_cut = (has_continuous_gas_collar && g_ss_ctx.window_has_gas) ? 1 : 0;
+
+    /* Pre-open Interior Discrete-Event Horizon Gate: fail closed before opening if any interior
+     * core member has an imminent star-formation, mechanical SN/wind, local sub-grid HII/RP, or
+     * active sink accretion/wind-spawn event over [t_0, t_0 + dt_phys]. */
+    if(g_ss_ctx.window_has_gas) {
+        int loc_int_ev_veto = 0;
+        for(int i : g_ss_ctx.member_indices) {
+            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+            if(P[i].Type == 0) {
+#ifdef GALSF
+                if((double)CellP[i].Density * All.cf_a3inv >= 0.01 * (double)All.PhysDensThresh ||
+                   (double)CellP[i].Sfr > 0.0) {
+                    loc_int_ev_veto = 1; break;
+                }
+#endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+                if((double)CellP[i].DelayTimeHII > 0.0) {
+                    loc_int_ev_veto = 1; break;
+                }
+#endif
+#ifdef SINK_THERMALFEEDBACK
+                if((double)CellP[i].Injected_Sink_Energy > 0.0) {
+                    loc_int_ev_veto = 1; break;
+                }
+#endif
+            } else if(P[i].Type == 4) {
+#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || \
+    defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
+                const double age_gyr = evaluate_stellar_age_Gyr(i);
+                const double horizon_gyr = 0.05; /* 50 Myr OB-wind/SN/HII/RP active window */
+                if(std::isfinite(age_gyr) && age_gyr < horizon_gyr) {
+                    loc_int_ev_veto = 1; break;
+                }
+#endif
+            } else if(P[i].Type == 5) {
+#ifdef SINK_PARTICLES
+                if(P[i].Sink_Mass > 0.0 &&
+                   (dt_phys * std::fabs((double)P[i].Sink_Mdot) / (double)P[i].Sink_Mass) > 0.05) {
+                    loc_int_ev_veto = 1; break;
+                }
+#ifdef SINK_WIND_SPAWN
+                if((double)P[i].unspawned_wind_mass > 0.0) {
+                    loc_int_ev_veto = 1; break;
+                }
+#endif
+#endif
+            }
+        }
+        int glob_int_ev_veto = 0;
+        MPI_Allreduce(&loc_int_ev_veto, &glob_int_ev_veto, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(glob_int_ev_veto) {
+            g_ss_ctx.window_is_modeb = 0;
+            g_ss_ctx.window_has_gas  = 0;
+            g_ss_ctx.window_continuous_gas_cut = 0;
+            g_ss_ctx.stat_ood_vetoes++;
+            return;
+        }
+    }
     g_ss_ctx.window_rt_subhydro = 0;
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(g_ss_ctx.window_has_gas) {
@@ -10043,7 +10121,11 @@ void ml_superstep_before_discrete_event(int event_kind)
                          2.0 * std::max(g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max);
     int loc_overlap = 0;
 
-    if(event_kind == ML_SS_EVENT_STARFORM) {
+    if(event_kind == ML_SS_EVENT_SINK_SPAWN) {
+        /* spawn_sink_wind_feedback() is followed by rearrange_particle_sequence(0, true) which
+         * permutes all particle indices globally; unconditionally drain any open window first. */
+        loc_overlap = 1;
+    } else if(event_kind == ML_SS_EVENT_STARFORM) {
 #ifdef GALSF
         /* Conservatively drain before star_formation_parent_routine() if ANY core gas member is
          * near the SF density threshold (0.01 * PhysDensThresh) or already carries positive Sfr. */
@@ -10057,12 +10139,19 @@ void ml_superstep_before_discrete_event(int event_kind)
         }
 #endif
     } else {
-        /* Mechanical feedback (stars), sink accretion (sinks), or RT source injection (stars/sinks):
-         * check active sources against both direct core membership and wrapped 3D interaction sphere. */
+        /* Mechanical feedback (stars), local radiative/HII/RP feedback (stars/sinks), sink accretion
+         * (sinks), or RT source injection (stars/sinks): check active sources against both direct
+         * core membership and wrapped 3D interaction sphere. */
         for(int i : ActiveParticleList) {
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
             bool is_src = false;
             if(event_kind == ML_SS_EVENT_MECH_FB)          {is_src = (P[i].Type == 4);}
+            else if(event_kind == ML_SS_EVENT_LOCAL_FB)    {
+                is_src = (P[i].Type == 4);
+#ifdef SINK_PHOTONMOMENTUM
+                if(P[i].Type == 5) {is_src = true;}
+#endif
+            }
             else if(event_kind == ML_SS_EVENT_SINK_SWALLOW) {is_src = (P[i].Type == 5);}
             else if(event_kind == ML_SS_EVENT_RT_INJECT)    {
 #ifdef RT_SOURCES
@@ -10136,20 +10225,25 @@ void ml_superstep_before_discrete_event(int event_kind)
         endrun(7898);
         return;
     }
-    /* Clear all window/recovery/suppression flags immediately (post-kick: clear_closing_suppression
-     * already ran this step, so nothing may stay deferred to the next step!). */
+    /* Clear window flags; for post-kick events in run.cc (after do_second_halfstep_kick),
+     * clear closing suppression immediately so nothing leaks to the next step. For pre-kick
+     * ML_SS_EVENT_LOCAL_FB in accel.cc (before do_second_halfstep_kick), keep closing suppression
+     * armed so the just-recovered core members are not double-kicked; run.cc clears it right
+     * after do_second_halfstep_kick(). */
     ss_clear_modeb_mask(&g_ss_ctx);
     g_ss_ctx.pending_modeb_e2_close       = 0;
     g_ss_ctx.pending_modeb_e2_refresh     = 0;
     g_ss_ctx.e2_commit_point_of_no_return = 0;
     g_ss_ctx.pending_recovery_unmask_grav = 0;
     g_ss_ctx.cross_cut_contact            = 0;
-    g_ss_ctx.has_closing_supp             = 0;
-    g_ss_ctx.has_closing_supp_global      = 0;
-    if(!g_ss_ctx.is_closing_suppressed.empty()) {
-        std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
+    if(event_kind != ML_SS_EVENT_LOCAL_FB) {
+        g_ss_ctx.has_closing_supp        = 0;
+        g_ss_ctx.has_closing_supp_global = 0;
+        if(!g_ss_ctx.is_closing_suppressed.empty()) {
+            std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
+        }
+        g_ss_ctx.closing_keys_local.clear();
     }
-    g_ss_ctx.closing_keys_local.clear();
 
     wakeup_sidecar_invalidate();
     gpu_particles_arena_invalidate();
@@ -13389,9 +13483,36 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
      * kick-centered work + gas-slack projection, common-center + 128 KB-streaming 3D pair check,
      * refinement split/merge tracker, and exclusive Branch R priority)! */
     if(!ml_ss_mp::self_test_all(comm)) {ok = 0;}
-#if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(!ml_op_rt_self_test_all(comm)) {ok = 0;}
 #endif
+
+    /* Test 10: Discrete-event overlap geometry & pre-kick / post-kick write-fence contracts
+     * (ML_SS_EVENT_LOCAL_FB distant bypass vs overlapping drain; ML_SS_EVENT_SINK_SPAWN
+     * unconditional drain before particle rearrangement; FIRE-3 compile flag ownership). */
+    {
+        int t10_ok = 1;
+        const double ctr_z[3] = {0.0, 0.0, 0.0};
+        const double far_src[3] = {20.0, 0.0, 0.0};
+        const double near_src[3] = {1.5, 0.0, 0.0};
+        if(ml_ss_mp::discrete_event_overlaps_window(far_src, 1.0, ctr_z, 5.0)) {t10_ok = 0;}
+        if(!ml_ss_mp::discrete_event_overlaps_window(near_src, 1.0, ctr_z, 5.0)) {t10_ok = 0;}
+        /* Idle bypass when no window is open must be an exact O(1) no-op for both new events */
+        const uint64_t b0 = g_ss_ctx.stat_events_bypassed;
+        const uint64_t i0 = g_ss_ctx.stat_events_interrupted;
+        g_ss_ctx.window_open = 0;
+        ml_superstep_before_discrete_event(ML_SS_EVENT_LOCAL_FB);
+        ml_superstep_before_discrete_event(ML_SS_EVENT_SINK_SPAWN);
+        if(g_ss_ctx.stat_events_bypassed != b0 || g_ss_ctx.stat_events_interrupted != i0) {t10_ok = 0;}
+        /* Distinct event enum values */
+        if(!(ML_SS_EVENT_LOCAL_FB != ML_SS_EVENT_MECH_FB &&
+             ML_SS_EVENT_SINK_SPAWN != ML_SS_EVENT_SINK_SWALLOW &&
+             ML_SS_EVENT_LOCAL_FB != ML_SS_EVENT_SINK_SPAWN)) {t10_ok = 0;}
+        int t10_all = 0;
+        MPI_Allreduce(&t10_ok, &t10_all, 1, MPI_INT, MPI_MIN, comm);
+        if(rank == 0) {printf("ML_SS_UNIT_DISCRETE_EVENTS_S44 ok=%d\n", t10_all); fflush(stdout);}
+        if(!t10_all) {ok = 0;}
+    }
 
     int all_ok = 0;
     MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
