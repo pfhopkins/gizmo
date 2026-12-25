@@ -649,6 +649,31 @@ bool ml_rt_chem_step_scratch_cells(int n_cells, struct particle_data *P_sub,
     }
     return true;
 }
+
+bool ml_rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                       struct gas_cell_data *d_C_sub, const double *d_dt_phys)
+{
+    if(n_cells <= 0) {return true;}
+    if(!d_P_sub || !d_C_sub || !d_dt_phys) {return false;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        Kokkos::parallel_for("ml_rt_chem_scratch_dev",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_cells),
+            KOKKOS_LAMBDA(const int i) {
+                if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {return;}
+                rt_update_chemistry_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub);
+            });
+        Kokkos::fence("ml_rt_chem_scratch_dev_fence");
+    } catch(...) {
+        return false;
+    }
+#if defined(__CUDACC__)
+    if(cudaPeekAtLastError() != cudaSuccess) {return false;}
+#elif defined(__HIPCC__)
+    if(hipPeekAtLastError() != hipSuccess) {return false;}
+#endif
+    return !gizmo_gpu_device_has_error();
+}
 #endif /* ML_NEURAL_POTENTIAL */
 
 /* Per-TU init function: sets this TU's All_ptr to the shared UVM allocation */

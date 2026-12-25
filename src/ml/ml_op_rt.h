@@ -4,18 +4,18 @@
  *
  * Strictly geometry- and IC-agnostic, 0 bytes added to P[]/CellP[], compiled
  * as GPU_OBJ (CUDA / HIP / OpenMP). Executes compact-graph M1 transport on
- * portable multi-threaded host Kokkos (`Kokkos::DefaultHostExecutionSpace`)
+ * Kokkos::DefaultExecutionSpace (GPU-resident on CUDA/HIP, OpenMP on CPU)
  * alongside GPU-resident `ml_superstep` / Engine 1 training, reusing GIZMO's
- * native KOKKOS_INLINE_FUNCTION kernels as single source of truth:
+ * native device kernels as single source of truth:
  *   - compute_finitevol_faces()                 (MFM Face_Area_Vec)
  *   - rt_diffusion_explicit_compute_pair_impl() (M1/FLD pair flux)
  *   - rt_source_injection_pair_body()           (source injection)
  *   - rt_apply_radpressure_work_cell()          (RP + PdV work)
- *   - rt_update_driftkick[_and_ir_kappa]()      (absorption, IR, T_dust)
+ *   - rt_update_driftkick[_and_ir_kappa]_ebar() (absorption, IR, T_dust, e_bar)
  *   - rt_eddington_update_calculation()         (M1 Eddington tensor)
  *   - timestep_radiation_courant()              (M1 CFL levels)
- *   - ml_rt_chem_step_scratch_cells()           (photoionization chemistry)
- *   - ml_cooling_step_scratch_cells()           (do_the_cooling_for_particle)
+ *   - ml_rt_chem_step_scratch_cells_dev()       (photoionization chemistry)
+ *   - ml_cooling_step_scratch_cells_dev()       (do_the_cooling_for_particle_dt)
  *
  * Supports three solver arms on the same compact CSR neighbor graph:
  *   - mode=2: Conservative per-cell-level compact-graph M1 sub-stepper

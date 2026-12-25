@@ -320,7 +320,7 @@ static double chimes_heating_rate_conversion(double density_cgs)
 }
 #endif
 COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr);
+COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int nonfatal_probe = 0);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -2227,7 +2227,7 @@ void cooling_parent_routine(void)
 
 /* subroutine which actually sends the particle data to the cooling routine and updates the entropies */
 COOLING_SOLVE_FUNCTION
-void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particle_data *pp, struct gas_cell_data *cell)
+void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particle_data *pp, struct gas_cell_data *cell, int nonfatal_probe = 0, int *probe_failed_out = nullptr)
 {
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     cell[i].CRShockCoolingPayment = 0.;
@@ -2363,7 +2363,11 @@ void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particl
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
         struct CoolingFinalState docooling_state;
-        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state);
+        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state, nonfatal_probe);
+        if(nonfatal_probe && (!(unew >= 0.0) || !isfinite(unew))) {
+            if(probe_failed_out) {*probe_failed_out = 1;}
+            return;
+        }
         const double u_after_docooling = unew;
 #if defined(GALSF_EFFECTIVE_EQS) || defined(TWO_TEMPERATURE_PLASMA)
         docooling_state.valid = 0;
@@ -2650,8 +2654,9 @@ static int g_ml_cooling_nonfatal_probe = 0;
  * Arguments are passed in code units, density is proper density.
  */
 COOLING_SOLVE_FUNCTION
-double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out)
+double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int nonfatal_probe)
 {
+    (void)nonfatal_probe;
     double u, du; u=0; du=0;
     if(final_state_out) { final_state_out->valid = 0; }
     if(rho <= 0 || dt == 0) {return DMAX(u,All.MinEgySpec);}
@@ -2985,6 +2990,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
             if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
 #ifdef ML_NEURAL_POTENTIAL
+                if(nonfatal_probe) {return -1.0;}
                 KOKKOS_IF_ON_HOST((if(g_ml_cooling_nonfatal_probe && !gizmo_gpu_device_has_error()) {return -1.0;}))
 #endif
                 PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
@@ -3012,6 +3018,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             /* crash condition */
             if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
 #ifdef ML_NEURAL_POTENTIAL
+                if(nonfatal_probe) {return -1.0;}
                 KOKKOS_IF_ON_HOST((if(g_ml_cooling_nonfatal_probe && !gizmo_gpu_device_has_error()) {return -1.0;}))
 #endif
                 if(!gizmo_gpu_device_has_error()) {
@@ -8981,6 +8988,41 @@ bool ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
     }
     g_ml_cooling_nonfatal_probe = 0;
     return !gizmo_gpu_device_has_error();
+#endif
+}
+
+/* Device-resident scratch batch entry point calling native do_the_cooling_for_particle_dt()
+ * on DefaultExecutionSpace (CUDA/HIP/OpenMP-CPU, GPU A.4 compliant, strictly fail-closed via
+ * nonfatal_probe without setting sticky device errors or calling endrun()). */
+bool ml_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                       struct gas_cell_data *d_C_sub, const double *d_dt_phys)
+{
+#if defined(CHIMES) || defined(COOL_GRACKLE)
+    (void)n_cells; (void)d_P_sub; (void)d_C_sub; (void)d_dt_phys;
+    return false;
+#else
+    if(n_cells <= 0) {return true;}
+    if(!d_P_sub || !d_C_sub || !d_dt_phys) {return false;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    int any_fail = 0;
+    try {
+        Kokkos::parallel_reduce("ml_cool_scratch_dev",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_cells),
+            KOKKOS_LAMBDA(const int i, int &lfail) {
+                if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {return;}
+                int cell_fail = 0;
+                do_the_cooling_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub, 1, &cell_fail);
+                if(cell_fail) {lfail = 1;}
+            }, Kokkos::Max<int>(any_fail));
+    } catch(...) {
+        return false;
+    }
+#if defined(__CUDACC__)
+    if(cudaPeekAtLastError() != cudaSuccess) {return false;}
+#elif defined(__HIPCC__)
+    if(hipPeekAtLastError() != hipSuccess) {return false;}
+#endif
+    return (any_fail == 0) && !gizmo_gpu_device_has_error();
 #endif
 }
 #endif /* ML_NEURAL_POTENTIAL && COOLING */

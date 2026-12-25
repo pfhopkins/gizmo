@@ -2050,6 +2050,8 @@ void rt_write_chemistry_stats(void);
 #ifdef ML_NEURAL_POTENTIAL
 bool ml_rt_chem_step_scratch_cells(int n_cells, struct particle_data *P_sub,
                                    struct gas_cell_data *C_sub, const double *dt_phys);
+bool ml_rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                       struct gas_cell_data *d_C_sub, const double *d_dt_phys);
 #endif
 #endif
 
