@@ -8968,10 +8968,17 @@ void ml_cooling_refresh_cells(int n_cells, const int *p_idx)
 
 /* Host-side scratch batch entry point calling native do_the_cooling_for_particle_dt()
  * directly on compact scratch (P_sub, C_sub) arrays (GPU A.4 compliant: stays inside cooling.cc;
- * preserves full Lambda_RadiativeCooling_toRHDBins[b], IR heating, and dust/rad temperature updates). */
+ * preserves full Lambda_RadiativeCooling_toRHDBins[b], IR heating, and dust/rad temperature updates).
+ * Host-library chemistry models (COOLING_SOLVE_IN_HOST_LIBRARY: CHIMES / COOL_GRACKLE /
+ * SGCHEM_ACTS_ON_GAS) index global per-particle arrays (e.g. ChimesGasVars[target]) outside CellP[]
+ * and are fail-closed excluded from scratch-array calls to prevent real-particle corruption / OOB. */
 bool ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
                                    struct gas_cell_data *C_sub, const double *dt_phys)
 {
+#ifdef COOLING_SOLVE_IN_HOST_LIBRARY
+    (void)n_cells; (void)P_sub; (void)C_sub; (void)dt_phys;
+    return false;
+#else
     if(n_cells <= 0) {return true;}
     if(!P_sub || !C_sub || !dt_phys) {return false;}
     g_ml_cooling_nonfatal_probe = 1;
@@ -8987,52 +8994,27 @@ bool ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
     }
     g_ml_cooling_nonfatal_probe = 0;
     return (any_fail == 0) && !gizmo_gpu_device_has_error();
+#endif
 }
 
 /* Device-resident scratch batch entry point calling native do_the_cooling_for_particle_dt()
  * on DefaultExecutionSpace (CUDA/HIP/OpenMP-CPU, GPU A.4 compliant, strictly fail-closed via
  * nonfatal_probe without setting sticky device errors or calling endrun()).
- * For host-only cooling libraries (COOLING_SOLVE_IN_HOST_LIBRARY: CHIMES / COOL_GRACKLE /
- * SGCHEM_ACTS_ON_GAS), transparently stages to host and delegates to ml_cooling_step_scratch_cells().
+ * Host-library chemistry models (COOLING_SOLVE_IN_HOST_LIBRARY: CHIMES / COOL_GRACKLE /
+ * SGCHEM_ACTS_ON_GAS) are fail-closed excluded at compile time because CHIMES indexes global
+ * ChimesGasVars[target] outside CellP[] (unsupported combination; reported explicitly).
  * Uses Kokkos::parallel_for (matching native cooling_loop) to avoid parallel_reduce block-size
  * register pressure on heavy cooling kernels, reporting per-cell probe failures via d_fail_flag. */
 bool ml_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
                                        struct gas_cell_data *d_C_sub, const double *d_dt_phys,
                                        int *d_fail_flag)
 {
+#ifdef COOLING_SOLVE_IN_HOST_LIBRARY
+    (void)n_cells; (void)d_P_sub; (void)d_C_sub; (void)d_dt_phys; (void)d_fail_flag;
+    return false;
+#else
     if(n_cells <= 0) {return true;}
     if(!d_P_sub || !d_C_sub || !d_dt_phys || !d_fail_flag) {return false;}
-#ifdef COOLING_SOLVE_IN_HOST_LIBRARY
-    std::vector<struct particle_data> h_P((size_t)n_cells);
-    std::vector<struct gas_cell_data> h_C((size_t)n_cells);
-    std::vector<double> h_dt((size_t)n_cells);
-    try {
-        Kokkos::deep_copy(
-            Kokkos::View<struct particle_data*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_P.data(), (size_t)n_cells),
-            Kokkos::View<const struct particle_data*, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_P_sub, (size_t)n_cells));
-        Kokkos::deep_copy(
-            Kokkos::View<struct gas_cell_data*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_C.data(), (size_t)n_cells),
-            Kokkos::View<const struct gas_cell_data*, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_C_sub, (size_t)n_cells));
-        Kokkos::deep_copy(
-            Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_dt.data(), (size_t)n_cells),
-            Kokkos::View<const double*, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_dt_phys, (size_t)n_cells));
-    } catch(...) {
-        return false;
-    }
-    const bool ok = ml_cooling_step_scratch_cells(n_cells, h_P.data(), h_C.data(), h_dt.data());
-    if(!ok) {return false;}
-    try {
-        Kokkos::deep_copy(
-            Kokkos::View<struct particle_data*, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_P_sub, (size_t)n_cells),
-            Kokkos::View<const struct particle_data*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_P.data(), (size_t)n_cells));
-        Kokkos::deep_copy(
-            Kokkos::View<struct gas_cell_data*, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_C_sub, (size_t)n_cells),
-            Kokkos::View<const struct gas_cell_data*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_C.data(), (size_t)n_cells));
-    } catch(...) {
-        return false;
-    }
-    return !gizmo_gpu_device_has_error();
-#else
     GIZMO_GPU_ENSURE_ALL_FRESH();
     int zero = 0, any_fail = 0;
     try {
