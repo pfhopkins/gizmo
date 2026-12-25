@@ -697,15 +697,14 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
 #endif
 }
 
-/* Second-order symmetric Strang-split RT + source + cooling/photoionization step:
- *   1) Half-kick (dt/2) with transport tendencies (Dt_Rad_E_gamma, Dt_Rad_Flux, Dt_Rad_E_gamma_T_weighted_IR).
- *   2) Full-step native rt_apply_compact_source_injection(dt) -> sync Pred -> ml_cooling_step_scratch_cells(dt)
- *      + rt_kappa refresh (ensuring optically thick neutral HI immediately sees fresh H0 photons, photoionizes,
- *      and drops Rad_Kappa[H0] BEFORE the second half-kick!).
- *   3) Second half-kick (dt/2) with restored transport tendencies: absorbs half-step of freshly injected photons
- *      using updated Rad_Kappa, re-emits absorbed UV into IR, and eliminates post-injection H0 spikes!
- * When absorption=0 and sources=0 (Test D), two half-kicks apply (0.5+0.5)*Dt_Rad_E_gamma*dt with machine-precision
- * conservation. */
+/* Single-kick exact time-averaged absorption-coupled cooling/photoionization step:
+ *   1) Capture pre-kick Rad_E_gamma and optical depth a*dt = rt_absorption_rate()*dt for active cells.
+ *   2) Single native rt_apply_compact_kick_and_refresh() (exact absorption, IR re-emission, flux damping;
+ *      zero post-injection H0 spikes and zero double-kick ionization-front transport leaks).
+ *   3) Expose exact time-averaged radiation energy e_bar = max(E_post, E_pre * slabfac(a*dt)) via
+ *      Rad_E_gamma_Pred during ml_cooling_step_scratch_cells() so optically thick neutral gas (a*dt >> 1)
+ *      receives the exact absorbed photon rate a * e_bar = E_pre / dt instead of exp(-a*dt) -> 0, while
+ *      optically thin gas (a*dt << 1) matches E_post cleanly; restore Rad_E_gamma_Pred = Rad_E_gamma after! */
 static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
                                               struct gas_cell_data *C_sub,
                                               int n_core,
@@ -716,91 +715,41 @@ static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
                                               double *floor_added_band);
 
 ML_RT_NOINLINE
-static bool rt_strang_kick_source_cool_kick(struct particle_data *P_sub,
-                                            struct gas_cell_data *C_sub,
-                                            int n_core,
-                                            const std::vector<MlRtSrcWire> &srcs,
-                                            double dt_sub,
-                                            const std::vector<uint8_t> &act,
-                                            const std::vector<double> &cdt,
-                                            const std::vector<double> &du_hydro_rate,
-                                            double *dv_rad_accum,
-                                            double *floor_added_band)
+static bool rt_kick_and_coupled_cooling_step(struct particle_data *P_sub,
+                                             struct gas_cell_data *C_sub,
+                                             int n_core,
+                                             const std::vector<uint8_t> &act,
+                                             const std::vector<double> &cdt,
+                                             const std::vector<double> &du_hydro_rate,
+                                             double *dv_rad_accum,
+                                             double *floor_added_band)
 {
-    std::vector<double> half_dt((size_t)n_core, 0.0);
-    std::vector<double> dtE_save((size_t)n_core * (size_t)N_RT_FREQ_BINS, 0.0);
-#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    std::vector<double> dtF_save((size_t)n_core * (size_t)N_RT_FREQ_BINS * 3u, 0.0);
-#endif
-#ifdef RT_INFRARED
-    std::vector<double> dtIR_save((size_t)n_core, 0.0);
-#endif
-    std::vector<double> v_pre((size_t)n_core * 3u, 0.0);
-
+    std::vector<double> e_bar((size_t)n_core * (size_t)N_RT_FREQ_BINS, 0.0);
     for(int i = 0; i < n_core; i++) {
-        if(!act[(size_t)i]) {continue;}
-        half_dt[(size_t)i] = 0.5 * cdt[(size_t)i];
+        if(!act[(size_t)i] || !(cdt[(size_t)i] > 0.0)) {continue;}
+        const double dt_i = cdt[(size_t)i];
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-            const size_t idx = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
-            dtE_save[idx] = (double)C_sub[i].Dt_Rad_E_gamma[kf];
-#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-            for(int d = 0; d < 3; d++) {
-                dtF_save[idx * 3u + (size_t)d] = (double)C_sub[i].Dt_Rad_Flux[kf][d];
-            }
-#endif
-        }
-#ifdef RT_INFRARED
-        dtIR_save[(size_t)i] = (double)C_sub[i].Dt_Rad_E_gamma_T_weighted_IR;
-#endif
-    }
-
-    /* Stage 0: First half-step native source injection (dt/2) BEFORE Stage 1 half-kick so source cells
-     * always carry +0.5*S*dt when outgoing transport flux is applied (eliminating non-conservative
-     * donor-clamping in rt_update_driftkick() when PCG transport includes source terms!). */
-    for(int i = 0; i < n_core; i++) {
-        if(!act[(size_t)i]) {continue;}
-        for(int d = 0; d < 3; d++) {v_pre[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
-    }
-    rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, 0.5 * dt_sub, &act, &half_dt);
-    for(int i = 0; i < n_core; i++) {
-        if(!act[(size_t)i]) {continue;}
-        if(dv_rad_accum) {
-            for(int d = 0; d < 3; d++) {
-                dv_rad_accum[(size_t)i * 3u + (size_t)d] += (double)P_sub[i].Vel[d] - v_pre[(size_t)i * 3u + (size_t)d];
-            }
-        }
-        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-            C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
-#ifdef RT_EVOLVE_FLUX
-            C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
-#endif
+            const double ep = std::max(0.0, (double)C_sub[i].Rad_E_gamma[kf]);
+            const double a0 = std::max(0.0, (double)rt_absorption_rate(i, kf, P_sub, C_sub));
+            const double x  = a0 * dt_i;
+            const double sf = (x < 1.0e-5) ? (1.0 - 0.5 * x) : ((x > 100.0) ? (1.0 / x) : ((1.0 - exp(-x)) / x));
+            e_bar[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] = ep * sf;
         }
     }
 
-    /* Stage 1: First half-step driftkick (dt/2) */
-    rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, half_dt, /*refresh_all_kappas=*/false,
+    /* Single native driftkick + Eddington update */
+    rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, cdt, /*refresh_all_kappas=*/false,
                                       dv_rad_accum, floor_added_band);
 
-    /* Stage 2: Second half-step native source injection (dt/2) -> photoionization/cooling + Rad_Kappa refresh
-     * (guarantees optically thick neutral HI immediately sees fresh +0.5*S*dt ionizing photons right before
-     * cooling/photoionization and lowers Rad_Kappa[H0] BEFORE Stage 3!). */
+    /* Expose exact time-averaged photon energy during photoionization/cooling without altering stored Rad_E_gamma */
     for(int i = 0; i < n_core; i++) {
         if(!act[(size_t)i]) {continue;}
-        for(int d = 0; d < 3; d++) {v_pre[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
-    }
-    rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, 0.5 * dt_sub, &act, &half_dt);
-    for(int i = 0; i < n_core; i++) {
-        if(!act[(size_t)i]) {continue;}
-        if(dv_rad_accum) {
-            for(int d = 0; d < 3; d++) {
-                dv_rad_accum[(size_t)i * 3u + (size_t)d] += (double)P_sub[i].Vel[d] - v_pre[(size_t)i * 3u + (size_t)d];
-            }
-        }
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-            C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
-#ifdef RT_EVOLVE_FLUX
-            C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
-#endif
+            const double eb = e_bar[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+            const double ef = (double)C_sub[i].Rad_E_gamma[kf];
+            if(eb > ef && std::isfinite(eb)) {
+                C_sub[i].Rad_E_gamma_Pred[kf] = (MyFloat)eb;
+            }
         }
     }
 
@@ -808,6 +757,7 @@ static bool rt_strang_kick_source_cool_kick(struct particle_data *P_sub,
     if(!ml_rt_chem_step_scratch_cells(n_core, P_sub, C_sub, cdt.data())) {return false;}
 #endif
 #ifdef COOLING
+    std::vector<double> v_pre((size_t)n_core * 3u, 0.0);
     for(int i = 0; i < n_core; i++) {
         if(!act[(size_t)i]) {continue;}
         for(int d = 0; d < 3; d++) {v_pre[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
@@ -829,7 +779,8 @@ static bool rt_strang_kick_source_cool_kick(struct particle_data *P_sub,
         }
         C_sub[i].DtInternalEnergy = 0;
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-            C_sub[i].Rad_Kappa[kf] = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
+            C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+            C_sub[i].Rad_Kappa[kf]        = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
         }
     }
 #else
@@ -842,29 +793,11 @@ static bool rt_strang_kick_source_cool_kick(struct particle_data *P_sub,
             C_sub[i].InternalEnergyPred = (MyFloat)u_next;
         }
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-            C_sub[i].Rad_Kappa[kf] = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
+            C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+            C_sub[i].Rad_Kappa[kf]        = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
         }
     }
 #endif
-
-    /* Stage 3: Second half-step driftkick (dt/2) with restored transport tendencies & updated Rad_Kappa */
-    for(int i = 0; i < n_core; i++) {
-        if(!act[(size_t)i]) {continue;}
-        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-            const size_t idx = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
-            C_sub[i].Dt_Rad_E_gamma[kf] = (MyFloat)dtE_save[idx];
-#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-            for(int d = 0; d < 3; d++) {
-                C_sub[i].Dt_Rad_Flux[kf][d] = (MyFloat)dtF_save[idx * 3u + (size_t)d];
-            }
-#endif
-        }
-#ifdef RT_INFRARED
-        C_sub[i].Dt_Rad_E_gamma_T_weighted_IR = (MyFloat)dtIR_save[(size_t)i];
-#endif
-    }
-    rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, half_dt, /*refresh_all_kappas=*/true,
-                                      dv_rad_accum, floor_added_band);
     return true;
 }
 
@@ -1376,8 +1309,8 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
     MlRtFluxScratch      flux_ws{};
 
     for(int step = 0; step < n_pow2; step++) {
-        /* Second-order symmetric Strang split:
-         *   gradients -> transport -> driftkick(dt/2) -> rt_source_injection(dt) -> cooling(dt)+kappa -> driftkick(dt/2) */
+        /* Single-kick absorption-coupled order:
+         *   source_injection -> gradients -> transport -> single driftkick(dt) -> time-averaged e_bar cooling(dt)+kappa */
         for(int i = 0; i < n_core; i++) {
             if((step % stride[(size_t)i]) == 0) {
                 act[(size_t)i] = 1u;
@@ -1385,6 +1318,28 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             } else {
                 act[(size_t)i] = 0u;
                 cdt[(size_t)i] = 0.0;
+            }
+        }
+        {
+            std::vector<double> v_src((size_t)n_core * 3u, 0.0);
+            for(int i = 0; i < n_core; i++) {
+                if(!act[(size_t)i]) {continue;}
+                for(int d = 0; d < 3; d++) {v_src[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
+            }
+            rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
+            for(int i = 0; i < n_core; i++) {
+                if(!act[(size_t)i]) {continue;}
+                if(dv_rad_accum) {
+                    for(int d = 0; d < 3; d++) {
+                        dv_rad_accum[(size_t)i * 3u + (size_t)d] += (double)P_sub[i].Vel[d] - v_src[(size_t)i * 3u + (size_t)d];
+                    }
+                }
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+#ifdef RT_EVOLVE_FLUX
+                    C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
+#endif
+                }
             }
         }
         rt_refresh_compact_gradients(P_sub, C_sub, g, &act);
@@ -1422,9 +1377,9 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             }
         }
 
-        /* Second-order symmetric Strang split: driftkick(dt/2) -> source_injection(dt) -> cooling(dt) + kappa -> driftkick(dt/2) */
-        if(!rt_strang_kick_source_cool_kick(P_sub, C_sub, n_core, srcs, dt_base, act, cdt,
-                                            du_hydro_rate, dv_rad_accum, floor_added_band)) {
+        /* Single native driftkick + exact time-averaged e_bar cooling/photoionization + kappa refresh */
+        if(!rt_kick_and_coupled_cooling_step(P_sub, C_sub, n_core, act, cdt,
+                                             du_hydro_rate, dv_rad_accum, floor_added_band)) {
             return -1;
         }
     }
@@ -2521,8 +2476,26 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             std::vector<double>  all_dt((size_t)n_core_glob, dt_m);
 
             for(int km = 0; km < K_macro && all_bands_ok; km++) {
-                /* Second-order symmetric Strang split:
-                 *   gradients -> implicit transport -> driftkick(dt_m/2) -> rt_source_injection(dt_m) -> cooling(dt_m)+kappa -> driftkick(dt_m/2) */
+                /* Single-kick absorption-coupled macro-step:
+                 *   source_injection(dt_m) -> gradients -> implicit transport -> single driftkick(dt_m) -> e_bar cooling(dt_m)+kappa */
+                {
+                    std::vector<double> v_src((size_t)n_core_glob * 3u, 0.0);
+                    for(int i = 0; i < n_core_glob; i++) {
+                        for(int d = 0; d < 3; d++) {v_src[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
+                    }
+                    rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, dt_m);
+                    for(int i = 0; i < n_core_glob; i++) {
+                        for(int d = 0; d < 3; d++) {
+                            dv_rad[(size_t)i * 3u + (size_t)d] += (double)P_sub[i].Vel[d] - v_src[(size_t)i * 3u + (size_t)d];
+                        }
+                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                            C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+#ifdef RT_EVOLVE_FLUX
+                            C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
+#endif
+                        }
+                    }
+                }
                 rt_refresh_compact_gradients(P_sub, C_sub, graph);
 
                 /* Solve non-IR bands first, IR band last (native band ordering) */
@@ -2623,13 +2596,15 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                         });
                     }
 
-                    /* Always include local source emissivity rate in the implicit Schur-PCG RHS
-                     * (sources are coupled via Rad_Je inside rt_update_driftkick() below, never pre-added
-                     * to Rad_E_gamma before PCG -> zero double-count and exact coupled transport + source!). */
                     std::vector<double> band_src((size_t)n_core_glob, 0.0);
+#if !defined(RT_INJECT_PHOTONS_DISCRETELY)
+                    /* Continuous Rad_Je: source energy is not pre-deposited in Rad_E_gamma -> include in PCG RHS.
+                     * Under RT_INJECT_PHOTONS_DISCRETELY, rt_apply_compact_source_injection() above already
+                     * deposited dt_m * S_i into C_sub[i].Rad_E_gamma (zero double-count!). */
                     for(int i = 0; i < n_core_glob; i++) {
                         band_src[(size_t)i] = src_rates[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf];
                     }
+#endif
                     int pic_u = 0;
                     double r_res = 1.0;
                     const int max_p = nn_par ? 4 : ML_RT_PICARD_MAX_IT;
@@ -2642,10 +2617,9 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 }
 
                 if(all_bands_ok) {
-                    /* Second-order symmetric Strang split: driftkick(dt_m/2) -> source_injection(dt_m) -> cooling(dt_m) + kappa -> driftkick(dt_m/2) */
-                    if(!rt_strang_kick_source_cool_kick(P_sub, C_sub, n_core_glob, glob_srcs, dt_m,
-                                                        all_act, all_dt, du_hydro_rate,
-                                                        dv_rad.data(), floor_added)) {
+                    /* Single native driftkick + exact time-averaged e_bar cooling/photoionization + kappa refresh */
+                    if(!rt_kick_and_coupled_cooling_step(P_sub, C_sub, n_core_glob, all_act, all_dt,
+                                                         du_hydro_rate, dv_rad.data(), floor_added)) {
                         all_bands_ok = false;
                         break;
                     }
