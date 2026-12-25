@@ -1086,9 +1086,12 @@ static char *gpu_grav_walk_scratch_acquire(size_t bytes)
     return fresh;
 }
 
+static void gpu_grav_pbfs_split_release(void);
+
 extern "C" void gpu_gravtree_tables_release(void)
 {
     gpu_gravtree_end_active_receipt();
+    gpu_grav_pbfs_split_release();
     std::vector<int>().swap(g_grav_host_cand_pos);
     gravity_last_ninter_free();
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
@@ -3933,6 +3936,95 @@ static constexpr int GRAV_PBFS_FLUSH_THRESH = 1024;
 static constexpr int GRAV_PBFS_MAX_HOPS     = 1024;
 static constexpr int GRAV_PBFS_MAX_ITERS    = 65536;
 static constexpr int GRAV_PBFS_PEND_SF_CAP  = 64;
+static constexpr int GRAV_PBFS_SPLIT_MAX_SLOTS = 128;
+static constexpr int GRAV_PBFS_SPLIT_MAX_CANDS = 64;
+static constexpr int GRAV_PBFS_SPLIT_MAX_PREFIX_TILES = 6;
+
+struct gpu_grav_pbfs_split_slot_t {
+    gpu_grav_member_sums_t sums;
+    int fail;
+    int fail_reason;
+    int broken;
+    int note_inc;
+    int note_unship;
+    int sf_cnt;
+    int sf_ovf;
+    int pend_sf[GRAV_PBFS_PEND_SF_CAP];
+};
+
+static gpu_grav_pbfs_split_slot_t *g_pbfs_split_slots  = nullptr;
+static int                        *g_pbfs_split_arrive = nullptr;
+static bool                        g_pbfs_split_arrive_dirty = false;
+
+static void gpu_grav_pbfs_split_release(void)
+{
+    if(g_pbfs_split_slots || g_pbfs_split_arrive) {
+        Kokkos::fence("grav_pbfs_split_release");
+        if(g_pbfs_split_slots)  {gizmo_gpu_free_device_unfenced(g_pbfs_split_slots);  g_pbfs_split_slots = nullptr;}
+        if(g_pbfs_split_arrive) {gizmo_gpu_free_device_unfenced(g_pbfs_split_arrive); g_pbfs_split_arrive = nullptr;}
+    }
+    g_pbfs_split_arrive_dirty = false;
+}
+
+static int gpu_grav_pbfs_device_mp_count(void)
+{
+    static int cached_mp = 0;
+    if(cached_mp > 0) {return cached_mp;}
+    int mp = 0;
+#if defined(KOKKOS_ENABLE_HIP)
+    int dev = 0;
+    if(hipGetDevice(&dev) == hipSuccess) {
+        if(hipDeviceGetAttribute(&mp, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess) {mp = 0;}
+    }
+#elif defined(KOKKOS_ENABLE_CUDA)
+    int dev = 0;
+    if(cudaGetDevice(&dev) == cudaSuccess) {
+        if(cudaDeviceGetAttribute(&mp, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {mp = 0;}
+    }
+#endif
+    if(mp <= 0) {mp = 110;} /* MI250X GCD fallback if device attribute query is unavailable */
+    cached_mp = mp;
+    return cached_mp;
+}
+
+static int gpu_grav_pbfs_choose_split_k(int n_cand)
+{
+    if(gizmo_gpu_default_space_is_host() || n_cand <= 0 || n_cand > GRAV_PBFS_SPLIT_MAX_CANDS) {return 1;}
+    const int mp = gpu_grav_pbfs_device_mp_count();
+    const int target_wgs = (mp < GRAV_PBFS_SPLIT_MAX_SLOTS) ? mp : GRAV_PBFS_SPLIT_MAX_SLOTS;
+    for(int k = 32; k >= 2; k >>= 1) {
+        if(n_cand * k <= target_wgs) {return k;}
+    }
+    return 1;
+}
+
+static bool gpu_grav_pbfs_split_ensure(void)
+{
+    if(!g_pbfs_split_slots || !g_pbfs_split_arrive) {
+        const size_t slot_bytes   = (size_t) GRAV_PBFS_SPLIT_MAX_SLOTS * sizeof(gpu_grav_pbfs_split_slot_t);
+        const size_t arrive_bytes = (size_t) GRAV_PBFS_SPLIT_MAX_CANDS * sizeof(int);
+        if(!gizmo_device_has_room(slot_bytes + arrive_bytes, 0.25)) {return false;}
+        if(!g_pbfs_split_slots) {
+            g_pbfs_split_slots = (gpu_grav_pbfs_split_slot_t *) gizmo_gpu_alloc_device(slot_bytes, "grav_pbfs_split_slots");
+            if(!g_pbfs_split_slots) {return false;}
+        }
+        if(!g_pbfs_split_arrive) {
+            g_pbfs_split_arrive = (int *) gizmo_gpu_alloc_device(arrive_bytes, "grav_pbfs_split_arrive");
+            if(!g_pbfs_split_arrive) {return false;}
+            g_pbfs_split_arrive_dirty = true;
+        }
+    }
+    if(g_pbfs_split_arrive_dirty) {
+        try {
+            using ArriveView = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
+            Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(), ArriveView(g_pbfs_split_arrive, (size_t) GRAV_PBFS_SPLIT_MAX_CANDS), 0);
+        } catch(const std::exception &) {
+            return false;
+        }
+        g_pbfs_split_arrive_dirty = false;
+    }
+    return true;
+}
 
 enum {
     GRAV_PBFS_CTR_FAIL = 0,
@@ -3971,7 +4063,7 @@ static constexpr gpu_grav_pbfs_scratch_plan_t gpu_grav_pbfs_scratch_plan(void)
     return p;
 }
 
-template <int TeamSize>
+template <int TeamSize, bool MultiWg = false>
 struct GpuGravPbfsWalk {
     using TeamMember = Kokkos::TeamPolicy<>::member_type;
     static constexpr gpu_grav_pbfs_scratch_plan_t plan = gpu_grav_pbfs_scratch_plan<TeamSize>();
@@ -3994,6 +4086,9 @@ struct GpuGravPbfsWalk {
     double *d_pot;
     int *d_failed;
     int *d_fail_by_reason;
+    int split_k;
+    gpu_grav_pbfs_split_slot_t *d_split_slots;
+    int *d_split_arrive;
 
     KOKKOS_INLINE_FUNCTION static void latch_fail(int *ctr, int reason, int broken = 0)
     {
@@ -4025,8 +4120,10 @@ struct GpuGravPbfsWalk {
 
     KOKKOS_INLINE_FUNCTION void operator()(const TeamMember &team) const
     {
-        const int p = team.league_rank();
-        const int t = team.team_rank();
+        const int lr = team.league_rank();
+        const int p  = MultiWg ? (lr / split_k) : lr;
+        const int g  = MultiWg ? (lr % split_k) : 0;
+        const int t  = team.team_rank();
         if(p >= n_cand) {return;}
 
         char *scratch = (char *) team.team_scratch(0).get_shmem(kPlanBytes);
@@ -4049,7 +4146,7 @@ struct GpuGravPbfsWalk {
          * lanes) to avoid ~64 VGPRs/lane of register pressure; only snapshot ptype for post-overlay fold. */
         const gpu_grav_member_inputs_t &in = *m_in;
         if(!in.open.alive) {
-            if(t == 0) {
+            if((!MultiWg || g == 0) && t == 0) {
                 d_acc[p] = Vec3<double>{0, 0, 0};
                 d_ninter[p] = 0;
                 d_pot[p] = 0.0;
@@ -4075,6 +4172,7 @@ struct GpuGravPbfsWalk {
          *   saturation while `top <= SCAP - 8*TeamSize`), smoothly throttling pop width down to
          *   64 -> 8 -> 1 under deep/wide trees so octree stack usage stays bounded O(depth) with
          *   ZERO capacity overflows (`nocont == 0`).
+         * - Wavefront-butterfly prefix scan + ballot reduces normal tiles from 20 -> 2 team barriers.
          * - Keeps evaluate_record() at a single call site (0 VGPR spills on gfx90a). */
         int top = 1;
         int rec_n = 0;
@@ -4082,6 +4180,11 @@ struct GpuGravPbfsWalk {
         int iters = 0;
         int n_pop = 0;
         bool write_pending = false;
+        int prefix_tiles = 0;
+        bool split_done = !MultiWg;
+        const int split_target = MultiWg
+            ? (((split_k * 4) < (GRAV_PBFS_SCAP / 2)) ? (split_k * 4) : (GRAV_PBFS_SCAP / 2))
+            : 0;
         int my_action = 0, my_no = -1, my_next = -1, my_sib = -1;
         int rec_off = 0, nxt_off = 0, tile_rec_tot = 0, tile_nxt_tot = 0;
 
@@ -4099,9 +4202,7 @@ struct GpuGravPbfsWalk {
                     }
                 } else if(++iters > GRAV_PBFS_MAX_ITERS) {
                     if(t == 0) {latch_fail(ctr, GRAV_PACKET_FAIL_NO_CONTINUATION, /*broken=*/1);}
-                    team.team_barrier();
-                    failed = ctr[GRAV_PBFS_CTR_FAIL];
-                    team.team_barrier();
+                    failed = 1;
                     break;
                 }
 
@@ -4116,14 +4217,17 @@ struct GpuGravPbfsWalk {
                     const int pop_base = top - n_pop;
 
                     int my_rec = 0, my_nxt = 0;
+                    int my_fail = 0;
                     my_action = 0; my_no = -1; my_next = -1; my_sib = -1;
                     int my_sf = -1;
                     if(t < n_pop) {
                         const int no = stack[pop_base + t];
                         if(no < 0 || (no >= treeParticleSlots && no < treeBase)) {
                             latch_fail(ctr, GRAV_PACKET_FAIL_MALFORMED_INDEX, /*broken=*/1);
+                            my_fail = 1;
                         } else if(no >= pseudo_start) {
                             latch_fail(ctr, GRAV_PACKET_FAIL_PSEUDO);
+                            my_fail = 1;
                         } else if(no < treeParticleSlots) {
                             if(gpu_grav_leaf_member_accepts(ctx, no, in.open)) {
                                 my_action = 1; my_no = no; my_rec = 1;
@@ -4132,6 +4236,7 @@ struct GpuGravPbfsWalk {
                             const int idx = no - treeBase;
                             if(idx < 0 || idx >= nnodes_cap) {
                                 latch_fail(ctr, GRAV_PACKET_FAIL_MALFORMED_INDEX, /*broken=*/1);
+                                my_fail = 1;
                             } else {
                                 gpu_grav_node_prelude_t nd;
                                 const gpu_grav_node_step_t st = gpu_grav_node_prelude<true>(ctx, no, nd, is_star_tgt);
@@ -4148,7 +4253,9 @@ struct GpuGravPbfsWalk {
                                             if(note == GPU_GRAV_NOTE_UNSHIPPABLE) {Kokkos::atomic_inc(&ctr[GRAV_PBFS_CTR_NOTE_UNSHIP]);}
                                             if(note == GPU_GRAV_NOTE_TRUNCATED) {
                                                 my_sf = no;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
                                                 Kokkos::atomic_store(&ctr[GRAV_PBFS_CTR_SF_ANY], 1);
+#endif
                                             }
                                         }
                                         if(pred == GRAV_OPEN_NODE) {
@@ -4166,20 +4273,20 @@ struct GpuGravPbfsWalk {
                                     while(c != nd.sibling) {
                                         if(++hops > GRAV_PBFS_MAX_HOPS) {
                                             latch_fail(ctr, GRAV_PACKET_FAIL_NO_CONTINUATION, /*broken=*/1);
-                                            chain_ok = false; break;
+                                            my_fail = 1; chain_ok = false; break;
                                         }
                                         if(c < 0 || (c >= treeParticleSlots && c < treeBase)) {
                                             latch_fail(ctr, GRAV_PACKET_FAIL_MALFORMED_INDEX, /*broken=*/1);
-                                            chain_ok = false; break;
+                                            my_fail = 1; chain_ok = false; break;
                                         }
                                         if(c >= pseudo_start) {
                                             latch_fail(ctr, GRAV_PACKET_FAIL_PSEUDO);
-                                            chain_ok = false; break;
+                                            my_fail = 1; chain_ok = false; break;
                                         }
                                         if(c < treeParticleSlots) {
                                             if(c >= nn_aux_cap) {
                                                 latch_fail(ctr, GRAV_PACKET_FAIL_MALFORMED_INDEX, /*broken=*/1);
-                                                chain_ok = false; break;
+                                                my_fail = 1; chain_ok = false; break;
                                             }
                                             if(gpu_grav_leaf_member_accepts(ctx, c, in.open)) {my_rec++;}
                                             c = soa->nextnode_aux[c];
@@ -4187,7 +4294,7 @@ struct GpuGravPbfsWalk {
                                             const int cidx = c - treeBase;
                                             if(cidx < 0 || cidx >= nnodes_cap) {
                                                 latch_fail(ctr, GRAV_PACKET_FAIL_MALFORMED_INDEX, /*broken=*/1);
-                                                chain_ok = false; break;
+                                                my_fail = 1; chain_ok = false; break;
                                             }
                                             my_nxt++;
                                             c = soa->sibling[cidx];
@@ -4201,11 +4308,61 @@ struct GpuGravPbfsWalk {
                         }
                     }
 
+                    int any_sf = 0;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+                    {
+                        const int kWarp  = warpSize;
+                        const int kWaves = TeamSize / kWarp;
+                        const int lane = t & (kWarp - 1);
+                        const int wid  = t / kWarp;
+                        int wr = my_rec;
+                        int wn = my_nxt;
+                        for(int off = 1; off < kWarp; off <<= 1) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                            const int pr = __shfl_up(wr, off);
+                            const int pn = __shfl_up(wn, off);
+#else
+                            const int pr = __shfl_up_sync(0xffffffffu, wr, off);
+                            const int pn = __shfl_up_sync(0xffffffffu, wn, off);
+#endif
+                            if(lane >= off) {wr += pr; wn += pn;}
+                        }
+#if defined(__HIP_DEVICE_COMPILE__)
+                        const bool w_fail = (__ballot(my_fail != 0) != 0ULL);
+                        const bool w_sf   = (__ballot(my_sf >= 0) != 0ULL);
+#else
+                        const bool w_fail = (__ballot_sync(0xffffffffu, my_fail != 0) != 0u);
+                        const bool w_sf   = (__ballot_sync(0xffffffffu, my_sf >= 0) != 0u);
+#endif
+                        if(lane == kWarp - 1) {
+                            scan_rec[wid] = wr;
+                            scan_nxt[wid] = wn;
+                            scan_nxt[kWaves + wid] = (w_fail ? 1 : 0) | (w_sf ? 2 : 0);
+                        }
+                        team.team_barrier();
+                        int base_r = 0, base_n = 0, tot_r = 0, tot_n = 0, flg_or = 0;
+                        for(int w = 0; w < kWaves; ++w) {
+                            const int sr = scan_rec[w];
+                            const int sn = scan_nxt[w];
+                            flg_or |= scan_nxt[kWaves + w];
+                            if(w < wid) {base_r += sr; base_n += sn;}
+                            tot_r += sr;
+                            tot_n += sn;
+                        }
+                        failed = (flg_or & 1);
+                        any_sf = (flg_or & 2);
+                        tile_rec_tot = tot_r;
+                        tile_nxt_tot = tot_n;
+                        rec_off = base_r + wr - my_rec;
+                        nxt_off = base_n + wn - my_nxt;
+                        if(failed) {break;}
+                    }
+#else
                     scan_rec[t] = my_rec;
                     scan_nxt[t] = my_nxt;
                     team.team_barrier();
                     failed = ctr[GRAV_PBFS_CTR_FAIL];
-                    const int any_sf = ctr[GRAV_PBFS_CTR_SF_ANY];
+                    any_sf = ctr[GRAV_PBFS_CTR_SF_ANY];
                     team.team_barrier();
                     if(failed) {break;}
 
@@ -4222,9 +4379,14 @@ struct GpuGravPbfsWalk {
                     rec_off = (t > 0) ? scan_rec[t - 1] : 0;
                     nxt_off = (t > 0) ? scan_nxt[t - 1] : 0;
                     team.team_barrier();
+#endif
 
                     /* Rare shortfall deduplication (zero cost on normal tiles where any_sf == 0). */
                     if(any_sf) {
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+                        /* Ensure all waves finished reading scan_rec[0..kWaves) before reusing scan_rec[t]. */
+                        team.team_barrier();
+#endif
                         scan_rec[t] = my_sf;
                         team.team_barrier();
                         if(t == 0) {
@@ -4245,17 +4407,18 @@ struct GpuGravPbfsWalk {
                                     }
                                 }
                             }
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
                             ctr[GRAV_PBFS_CTR_SF_ANY] = 0;
+#endif
                         }
                         team.team_barrier();
                     }
 
-                    /* Uniform capacity gate BEFORE writing anything to stack[] or rec[]. */
+                    /* Uniform capacity gate BEFORE writing anything to stack[] or rec[].
+                     * All lanes evaluate identical registers (top, n_pop, tile_*_tot). */
                     if((top - n_pop) + tile_nxt_tot > GRAV_PBFS_SCAP || tile_rec_tot > GRAV_PBFS_RCAP) {
                         if(t == 0) {latch_fail(ctr, GRAV_PACKET_FAIL_NO_CONTINUATION);}
-                        team.team_barrier();
-                        failed = ctr[GRAV_PBFS_CTR_FAIL];
-                        team.team_barrier();
+                        failed = 1;
                         break;
                     }
 
@@ -4272,14 +4435,16 @@ struct GpuGravPbfsWalk {
                  * All lanes have already passed team barriers since reading stack[top - n_pop .. top). */
                 const int new_base = top - n_pop;
                 if(my_action == 1) {
-                    rec[rec_n + rec_off] = my_no;
+                    if(!MultiWg || split_done || g == 0) {rec[rec_n + rec_off] = my_no;}
                 } else if(my_action == 2) {
                     int wr = rec_n + rec_off;
                     int wn = new_base + nxt_off;
                     int c = my_next;
                     while(c != my_sib) {
                         if(c < treeParticleSlots) {
-                            if(gpu_grav_leaf_member_accepts(ctx, c, in.open)) {rec[wr++] = c;}
+                            if(gpu_grav_leaf_member_accepts(ctx, c, in.open)) {
+                                if(!MultiWg || split_done || g == 0) {rec[wr++] = c;}
+                            }
                             c = soa->nextnode_aux[c];
                         } else {
                             stack[wn++] = c;
@@ -4287,10 +4452,35 @@ struct GpuGravPbfsWalk {
                         }
                     }
                 }
-                rec_n += tile_rec_tot;
+                if(!MultiWg || split_done || g == 0) {rec_n += tile_rec_tot;}
                 top = new_base + tile_nxt_tot;
                 write_pending = false;
                 team.team_barrier();
+
+                if constexpr (MultiWg) {
+                    if(!split_done) {
+                        ++prefix_tiles;
+                        if(top > 0 && (top >= split_target || prefix_tiles >= GRAV_PBFS_SPLIT_MAX_PREFIX_TILES)) {
+                            if(t == 0) {
+                                int dst = 0;
+                                for(int idx = g; idx < top; idx += split_k) {
+                                    stack[dst++] = stack[idx];
+                                }
+                                if(g > 0) {
+                                    ctr[GRAV_PBFS_CTR_NOTE_INC] = 0;
+                                    ctr[GRAV_PBFS_CTR_NOTE_UNSHIP] = 0;
+                                    ctr[GRAV_PBFS_CTR_SF_CNT] = 0;
+                                    ctr[GRAV_PBFS_CTR_SF_OVF] = 0;
+                                }
+                            }
+                            top = (top > g) ? ((top - 1 - g) / split_k + 1) : 0;
+                            if(g > 0) {rec_n = 0;}
+                            split_done = true;
+                            team.team_barrier();
+                        }
+                    }
+                }
+
                 if(rec_n >= GRAV_PBFS_FLUSH_THRESH) {do_flush_now = true;}
             }
 
@@ -4310,87 +4500,199 @@ struct GpuGravPbfsWalk {
             }
         }
 
-        if(failed) {
-            if(t == 0) {
-                if(d_fail_by_reason) {
-                    const int r = ctr[GRAV_PBFS_CTR_FAIL_REASON];
-                    Kokkos::atomic_fetch_add(&d_fail_by_reason[(r > 0 && r < GRAV_PACKET_FAIL_REASONS) ? r : 0], 1);
-                }
-                if(d_failed) {d_failed[p] = ctr[GRAV_PBFS_CTR_BROKEN] ? 4 : 1;}
-            }
-            return;
-        }
-
         /* Transactional commit of import notes & shortfalls BEFORE overlaying LDS for fold.
          * m_in lives at plan.m_in (>= 32*sizeof(gpu_grav_member_sums_t)), completely disjoint
          * from the 32-slot fold overlay at offset 0 -> zero per-lane finish_in register copy. */
         static_assert(kPlanMIn >= 32ULL * sizeof(gpu_grav_member_sums_t),
                       "GpuGravPbfsWalk: post-walk fold overlay must remain disjoint from m_in");
-        if(t == 0) {
-            gpu_grav_note_commit(ctr[GRAV_PBFS_CTR_NOTE_INC], ctr[GRAV_PBFS_CTR_NOTE_UNSHIP]);
-            if(ctr[GRAV_PBFS_CTR_SF_OVF]) {
-                Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
-            } else {
-                const int nsf = ctr[GRAV_PBFS_CTR_SF_CNT];
-                for(int s = 0; s < nsf; ++s) {gpu_grav_record_shortfall_node(pend_sf[s]);}
+
+        if constexpr (!MultiWg) {
+            if(failed) {
+                if(t == 0) {
+                    if(d_fail_by_reason) {
+                        const int r = ctr[GRAV_PBFS_CTR_FAIL_REASON];
+                        Kokkos::atomic_fetch_add(&d_fail_by_reason[(r > 0 && r < GRAV_PACKET_FAIL_REASONS) ? r : 0], 1);
+                    }
+                    if(d_failed) {d_failed[p] = ctr[GRAV_PBFS_CTR_BROKEN] ? 4 : 1;}
+                }
+                return;
             }
+            if(t == 0) {
+                gpu_grav_note_commit(ctr[GRAV_PBFS_CTR_NOTE_INC], ctr[GRAV_PBFS_CTR_NOTE_UNSHIP]);
+                if(ctr[GRAV_PBFS_CTR_SF_OVF]) {
+                    Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
+                } else {
+                    const int nsf = ctr[GRAV_PBFS_CTR_SF_CNT];
+                    for(int s = 0; s < nsf; ++s) {gpu_grav_record_shortfall_node(pend_sf[s]);}
+                }
+            }
+            team.team_barrier();
+        } else {
+            /* Copy ctr/pend_sf metadata out of LDS BEFORE overlaying partials at offset 0. */
+            if(t == 0) {
+                gpu_grav_pbfs_split_slot_t &sl = d_split_slots[p * split_k + g];
+                if(failed) {
+                    sl.fail        = 1;
+                    sl.fail_reason = ctr[GRAV_PBFS_CTR_FAIL_REASON];
+                    sl.broken      = ctr[GRAV_PBFS_CTR_BROKEN];
+                    sl.note_inc    = 0;
+                    sl.note_unship = 0;
+                    sl.sf_cnt      = 0;
+                    sl.sf_ovf      = 0;
+                } else {
+                    sl.fail        = 0;
+                    sl.fail_reason = 0;
+                    sl.broken      = 0;
+                    if(g > 0 && !split_done) {
+                        sl.note_inc    = 0;
+                        sl.note_unship = 0;
+                        sl.sf_cnt      = 0;
+                        sl.sf_ovf      = 0;
+                    } else {
+                        sl.note_inc    = ctr[GRAV_PBFS_CTR_NOTE_INC];
+                        sl.note_unship = ctr[GRAV_PBFS_CTR_NOTE_UNSHIP];
+                        const int nsf  = ctr[GRAV_PBFS_CTR_SF_CNT];
+                        sl.sf_cnt      = nsf;
+                        sl.sf_ovf      = ctr[GRAV_PBFS_CTR_SF_OVF];
+                        for(int s = 0; s < nsf; ++s) {sl.pend_sf[s] = pend_sf[s];}
+                    }
+                }
+            }
+            team.team_barrier();
         }
-        team.team_barrier();
 
         /* Deterministic ascending adjacent-pair fold overlaid at LDS offset 0 using 32 slots,
          * unified into a single loop so gpu_grav_member_sums_combine is inlined ONCE. */
         gpu_grav_member_sums_t *partials = (gpu_grav_member_sums_t *) scratch;
-        constexpr int kGroups = TeamSize / 64;
-        const int my_grp = t >> 6;
-        const int my_sub = t & 63;
-        for(int phase = 0; phase <= kGroups; ++phase) {
-            const bool is_leader_phase = (phase == kGroups);
-            const int lim = is_leader_phase ? kGroups : 64;
-            const int idx_in_phase = is_leader_phase ? my_grp : my_sub;
-            const bool active = is_leader_phase ? (my_sub == 0) : (my_grp == phase);
-            for(int stride = 1; stride < lim; stride <<= 1) {
-                const int span = stride << 1;
-                if(active && (idx_in_phase & (span - 1)) == stride) {
-                    partials[idx_in_phase / span] = sums;
+        if(!failed) {
+            constexpr int kGroups = TeamSize / 64;
+            const int my_grp = t >> 6;
+            const int my_sub = t & 63;
+            for(int phase = 0; phase <= kGroups; ++phase) {
+                const bool is_leader_phase = (phase == kGroups);
+                const int lim = is_leader_phase ? kGroups : 64;
+                const int idx_in_phase = is_leader_phase ? my_grp : my_sub;
+                const bool active = is_leader_phase ? (my_sub == 0) : (my_grp == phase);
+                for(int stride = 1; stride < lim; stride <<= 1) {
+                    const int span = stride << 1;
+                    if(active && (idx_in_phase & (span - 1)) == stride) {
+                        partials[idx_in_phase / span] = sums;
+                    }
+                    team.team_barrier();
+                    if(active && (idx_in_phase & (span - 1)) == 0 && (idx_in_phase + stride) < lim) {
+                        gpu_grav_member_sums_combine(sums, partials[idx_in_phase / span], tgt_ptype);
+                    }
+                    team.team_barrier();
                 }
-                team.team_barrier();
-                if(active && (idx_in_phase & (span - 1)) == 0 && (idx_in_phase + stride) < lim) {
-                    gpu_grav_member_sums_combine(sums, partials[idx_in_phase / span], tgt_ptype);
-                }
-                team.team_barrier();
             }
         }
 
-        if(t == 0) {
-            Vec3<double> acc = Vec3<double>{0, 0, 0};
-            int ninter = 0;
-            double pot = 0.0;
-            gpu_grav_member_finish(ctx, *m_in, sums.core, sums.pair, sums.optional, acc, ninter, pot);
-            d_acc[p] = acc;
-            d_ninter[p] = ninter;
-            d_pot[p] = pot;
-            d_failed[p] = 0;
+        if constexpr (!MultiWg) {
+            if(t == 0) {
+                Vec3<double> acc = Vec3<double>{0, 0, 0};
+                int ninter = 0;
+                double pot = 0.0;
+                gpu_grav_member_finish(ctx, *m_in, sums.core, sums.pair, sums.optional, acc, ninter, pot);
+                d_acc[p] = acc;
+                d_ninter[p] = ninter;
+                d_pot[p] = pot;
+                d_failed[p] = 0;
+            }
+        } else {
+            if(t == 0) {
+                if(!failed) {
+                    d_split_slots[p * split_k + g].sums = sums;
+                }
+                /* Release-acquire inter-WG handoff: flush slot writes to L2 before atomic arrive;
+                 * last-arriving WG invalidates L1 before folding slots 0..split_k-1 in deterministic order. */
+                Kokkos::memory_fence();
+                const int arrived = Kokkos::atomic_fetch_add(&d_split_arrive[p], 1);
+                if(arrived == split_k - 1) {
+                    Kokkos::memory_fence();
+                    int any_fail = 0, any_broken = 0, first_reason = 0;
+                    for(int gg = 0; gg < split_k; ++gg) {
+                        const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
+                        if(sgg.fail) {
+                            if(!any_fail) {first_reason = sgg.fail_reason;}
+                            any_fail = 1;
+                            if(sgg.broken) {any_broken = 1;}
+                        }
+                    }
+                    if(any_fail) {
+                        if(d_fail_by_reason) {
+                            const int r = (first_reason > 0 && first_reason < GRAV_PACKET_FAIL_REASONS) ? first_reason : 0;
+                            Kokkos::atomic_fetch_add(&d_fail_by_reason[r], 1);
+                        }
+                        if(d_failed) {d_failed[p] = any_broken ? 4 : 1;}
+                    } else {
+                        int tot_inc = 0, tot_unship = 0, any_sf_ovf = 0;
+                        for(int gg = 0; gg < split_k; ++gg) {
+                            const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
+                            tot_inc    += sgg.note_inc;
+                            tot_unship += sgg.note_unship;
+                            if(sgg.sf_ovf) {any_sf_ovf = 1;}
+                        }
+                        gpu_grav_note_commit(tot_inc, tot_unship);
+                        if(any_sf_ovf) {
+                            Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
+                        } else {
+                            for(int gg = 0; gg < split_k; ++gg) {
+                                const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
+                                for(int s = 0; s < sgg.sf_cnt; ++s) {gpu_grav_record_shortfall_node(sgg.pend_sf[s]);}
+                            }
+                        }
+                        /* Fold all K group sums in deterministic ascending order into LDS partials[0]
+                         * (disjoint from *m_in at kPlanMIn -> zero stack copy of gpu_grav_member_sums_t). */
+                        partials[0] = d_split_slots[p * split_k + 0].sums;
+                        for(int gg = 1; gg < split_k; ++gg) {
+                            gpu_grav_member_sums_combine(partials[0], d_split_slots[p * split_k + gg].sums, tgt_ptype);
+                        }
+                        Vec3<double> acc = Vec3<double>{0, 0, 0};
+                        int ninter = 0;
+                        double pot = 0.0;
+                        gpu_grav_member_finish(ctx, *m_in, partials[0].core, partials[0].pair, partials[0].optional,
+                                               acc, ninter, pot);
+                        d_acc[p] = acc;
+                        d_ninter[p] = ninter;
+                        d_pot[p] = pot;
+                        d_failed[p] = 0;
+                    }
+                    d_split_arrive[p] = 0;
+                }
+            }
         }
     }
 };
 
-template <int TeamSize>
+template <int TeamSize, bool MultiWg = false>
 static int gpu_gravtree_walk_pbfs_as(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int n_cand,
                                      Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed,
                                      int *d_fail_by_reason, const char *kernel_name,
-                                     struct gpu_grav_packet_shape_t *shape_out)
+                                     struct gpu_grav_packet_shape_t *shape_out, int split_k = 1)
 {
-    GpuGravPbfsWalk<TeamSize> f;
+    GpuGravPbfsWalk<TeamSize, MultiWg> f;
     f.ctx = ctx; f.d_idx = d_idx; f.n_cand = n_cand;
     f.d_acc = d_acc; f.d_ninter = d_ninter; f.d_pot = d_pot;
     f.d_failed = d_failed; f.d_fail_by_reason = d_fail_by_reason;
-    const size_t sbytes = GpuGravPbfsWalk<TeamSize>::plan.bytes;
+    f.split_k = MultiWg ? split_k : 1;
+    f.d_split_slots  = MultiWg ? g_pbfs_split_slots  : nullptr;
+    f.d_split_arrive = MultiWg ? g_pbfs_split_arrive : nullptr;
+    const size_t sbytes = GpuGravPbfsWalk<TeamSize, MultiWg>::plan.bytes;
     if(gpu_grav_walk_team_size_max<TeamSize>(f, sbytes) < TeamSize) {return 1;}
-    if(gpu_grav_walk_team_launch<TeamSize>(kernel_name, n_cand, TeamSize, sbytes, f, 0) != 0) {return 1;}
+    const int league = MultiWg ? (n_cand * split_k) : n_cand;
+    if(gpu_grav_walk_team_launch<TeamSize>(kernel_name, league, TeamSize, sbytes, f, 0) != 0) {
+        if constexpr (MultiWg) {g_pbfs_split_arrive_dirty = true;}
+        return 1;
+    }
+    if constexpr (MultiWg) {
+        /* gpu_grav_walk_team_launch returns 0 even if gizmo_gpu_check_last_error latched a controlled stop;
+         * mark arrive counters dirty so any subsequent launch re-zeroes them cleanly. */
+        if(gizmo_controlled_stop_local_reason() != NULL) {g_pbfs_split_arrive_dirty = true;}
+    }
     if(shape_out) {
         shape_out->mode = (int) GRAV_SCHED_COOPERATIVE;
         shape_out->team = TeamSize; shape_out->q_dev = 1;
-        shape_out->n_walkers = TeamSize; shape_out->frontier = GRAV_PBFS_SCAP;
+        shape_out->n_walkers = TeamSize * (MultiWg ? split_k : 1); shape_out->frontier = GRAV_PBFS_SCAP;
         shape_out->chunk = GRAV_PBFS_RCAP; shape_out->steps_per_round = 1;
         shape_out->row_requested = 0; shape_out->row_effective = 0;
         shape_out->scratch_bytes = (long long) sbytes;
@@ -4402,12 +4704,22 @@ static int gpu_gravtree_walk_pbfs(const gpu_grav_walk_ctx_t &ctx, const int *d_i
                                   Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed,
                                   int *d_fail_by_reason)
 {
-    if(gpu_gravtree_walk_pbfs_as<256>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
-                                      d_fail_by_reason, "gravtree_walk_pbfs_256", &g_packet_shape) == 0) {return 0;}
-    if(gpu_gravtree_walk_pbfs_as<128>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
-                                      d_fail_by_reason, "gravtree_walk_pbfs_128", &g_packet_shape) == 0) {return 0;}
-    return gpu_gravtree_walk_pbfs_as<64>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
-                                         d_fail_by_reason, "gravtree_walk_pbfs_64", &g_packet_shape);
+    const int split_k = gpu_grav_pbfs_choose_split_k(n_cand);
+    if(split_k > 1 && gpu_grav_pbfs_split_ensure()) {
+        if(gpu_gravtree_walk_pbfs_as<256, true>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
+                                                d_fail_by_reason, "gravtree_walk_pbfs_mwg_256",
+                                                &g_packet_shape, split_k) == 0) {return 0;}
+        if((!g_pbfs_split_arrive_dirty || gpu_grav_pbfs_split_ensure()) &&
+           gpu_gravtree_walk_pbfs_as<128, true>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
+                                                d_fail_by_reason, "gravtree_walk_pbfs_mwg_128",
+                                                &g_packet_shape, split_k) == 0) {return 0;}
+    }
+    if(gpu_gravtree_walk_pbfs_as<256, false>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
+                                             d_fail_by_reason, "gravtree_walk_pbfs_256", &g_packet_shape) == 0) {return 0;}
+    if(gpu_gravtree_walk_pbfs_as<128, false>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
+                                             d_fail_by_reason, "gravtree_walk_pbfs_128", &g_packet_shape) == 0) {return 0;}
+    return gpu_gravtree_walk_pbfs_as<64, false>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
+                                                d_fail_by_reason, "gravtree_walk_pbfs_64", &g_packet_shape);
 }
 
 /* Where every target can be given a whole team, the team evaluates each member's records over
