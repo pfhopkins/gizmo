@@ -10156,7 +10156,14 @@ void ml_superstep_before_discrete_event(int event_kind)
             bool is_src = false;
             if(event_kind == ML_SS_EVENT_MECH_FB)          {is_src = (P[i].Type == 4);}
             else if(event_kind == ML_SS_EVENT_LOCAL_FB)    {
+#if defined(GALSF_FB_THERMAL) || defined(GALSF_RESOLVEDISM_RADPRESSURE)
                 is_src = (P[i].Type == 4);
+#elif defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LOCALRP)
+                if(P[i].Type == 4) {
+                    const double age_l = evaluate_stellar_age_Gyr(i);
+                    is_src = (std::isfinite(age_l) && age_l < 0.05);
+                }
+#endif
 #ifdef SINK_PHOTONMOMENTUM
                 if(P[i].Type == 5) {is_src = true;}
 #endif
