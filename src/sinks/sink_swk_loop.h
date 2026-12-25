@@ -64,6 +64,9 @@ struct SinkSwallowLocalIn {
     MyFloat Sink_Mass;
     MyFloat Dt;
     MyFloat Mdot;
+#ifdef CHO_JET
+    MyFloat BH_kappa;
+#endif
     MyIDType ID;
     MyIDType claim_token;   /* must match what sink_feed wrote into SwallowID */
     MyIDType ID_child_number;
@@ -420,7 +423,11 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
 #endif
 #if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
             out.accreted_unspawned_wind_mass += (double)neighbor_particle.unspawned_wind_mass;
-            out.accreted_unspawned_wind_kappa += (double)neighbor_particle.unspawned_wind_kappa;
+            if(neighbor_particle.unspawned_wind_mass > 0 && neighbor_particle.unspawned_wind_kappa <= 0) {
+                out.accreted_unspawned_wind_kappa += neighbor_particle.unspawned_wind_mass * local.BH_kappa;
+            } else {
+                out.accreted_unspawned_wind_kappa += (double)neighbor_particle.unspawned_wind_kappa;
+            }
 #else
 #ifdef SINK_WIND_SPAWN
 #ifdef SINGLE_STAR_FB_JETS

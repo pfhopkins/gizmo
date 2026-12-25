@@ -763,7 +763,7 @@
 #RT_ILIEV_TEST1                    # test problem (Iliev et al. 2006 test 1, test/iliev_test1): type-4 sources emit 5e48 ionizing photons/s (single-band H0) and the photoionization chemistry uses rates at a fixed 1e4 K
 # --------------------
 # ----- Sink particle/sink particle special options
-#SINK_WIND_SPAWN_SET_BFIELD_POLTOR         # set poloidal, toroidal and uniform vertical fields for spawned particles. Cite Su et al., arXiv:2102.02206, for the poloidal and toroidal profiles.
+#SINK_WIND_SPAWN_SET_BFIELD_POLTOR         # set poloidal and toroidal magnetic field for spawn particles (should work for all particle spawning). Cite Su et al., arXiv:2102.02206, for methods. Sink_spawn_z_B adds an optional uniform field along the launch axis.
 #SINK_WIND_SPAWN_SET_JET_PRECESSION        # manually set precession in parameter file (does not work for cosmological simulations).  Cite Su et al., arXiv:2102.02206, for methods.
 #SINK_RIAF_SUBEDDINGTON_MODEL=(0.01)       # modular low-Eddington radiative-efficiency and jet/outflow prescription; the value is the transition in mdot/mdot_crit. Cite Hopkins et al., arXiv:2611.38339, for the resolved low-Eddington regime; the sub-grid prescription remains specialized.
 #CHO_JET                                   # Spin-dependent BH accretion and mechanical feedback (under development; replaces much of the RIAF prescription)

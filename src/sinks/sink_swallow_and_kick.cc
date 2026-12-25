@@ -71,6 +71,9 @@ static void sink_swk_fill_local(int i, struct SinkSwallowLocalIn *loc)
     loc->ID_child_number = P[i].ID_child_number;
     loc->ID_generation   = P[i].ID_generation;
     loc->Mdot            = P[i].Sink_Mdot;
+#ifdef CHO_JET
+    loc->BH_kappa        = P[i].BH_kappa;
+#endif
 #if defined(SINK_CALC_LOCAL_ANGLEWEIGHTS) || defined(SINK_WIND_KICK)
 #if defined(SINK_FOLLOW_ACCRETED_ANGMOM)
     loc->Jgas_in_Kernel = P[i].Sink_Specific_AngMom;
