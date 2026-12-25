@@ -288,12 +288,23 @@ struct MlSsLiveCtx
     uint64_t                 stat_mhd_harvested  = 0ULL;
 #endif
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
-    double                  *cc_cr_uvm   = nullptr;
-    int                      cc_cr_bins  = 0;
+    double                  *cc_cr_uvm        = nullptr;
+    double                  *cc_cr_n_uvm      = nullptr;
+    double                  *cc_cr_cell_e_uvm = nullptr;
+    double                  *cc_cr_cell_n_uvm = nullptr;
+    int                      cc_cr_bins       = 0;
+    int                      cc_cr_cell_cap   = 0;
     std::vector<double>      cc_cr_accum_tot;
+    std::vector<double>      cc_cr_n_accum_tot;
     std::vector<double>      cc_cr_glob;
+    std::vector<double>      cc_cr_n_glob;
+    std::vector<double>      cc_cr_cell_e_accum;
+    std::vector<double>      cc_cr_cell_n_accum;
+    std::vector<double>      cc_cr_cell_e_glob;
+    std::vector<double>      cc_cr_cell_n_glob;
     std::vector<double>      open_ecr_committed;
     std::vector<double>      rec_cr_loc;
+    std::vector<double>      rec_cr_n_loc;
     int                      rec_cr_valid = 0;
     double                   open_m_gas_cr_committed = 0.0;
     MlCrWindowResult         open_cr_res{};
@@ -931,28 +942,39 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
 #endif
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
     std::vector<double> rec_cr_glob_apply;
+    std::vector<double> rec_cr_n_glob_apply;
     double rec_cr_mgas_glob = 0.0;
     std::vector<int> rec_cr_gas_idx;
     if(from_props && c->open_cr_res.valid && std::isfinite(c->open_cr_res.dE_cr_glob)) {
         e_work_eff -= c->open_cr_res.dE_cr_glob;
+        if(std::isfinite(c->open_cr_res.dE_heat_glob)) {
+            e_work_eff -= c->open_cr_res.dE_heat_glob;
+        }
     } else if(!from_props && c->rec_cr_valid && N_CR_PARTICLE_BINS > 0) {
         const int nb_cr = N_CR_PARTICLE_BINS;
-        std::vector<double> loc_rc((size_t)(nb_cr + 1), 0.0), glob_rc((size_t)(nb_cr + 1), 0.0);
-        for(int b = 0; b < nb_cr && b < (int)c->rec_cr_loc.size(); b++) {
-            loc_rc[(size_t)b] = c->rec_cr_loc[(size_t)b];
-            c->rec_cr_loc[(size_t)b] = 0.0;
+        std::vector<double> loc_rc((size_t)(2 * nb_cr + 1), 0.0), glob_rc((size_t)(2 * nb_cr + 1), 0.0);
+        for(int b = 0; b < nb_cr; b++) {
+            if(b < (int)c->rec_cr_loc.size()) {
+                loc_rc[(size_t)b] = c->rec_cr_loc[(size_t)b];
+                c->rec_cr_loc[(size_t)b] = 0.0;
+            }
+            if(b < (int)c->rec_cr_n_loc.size()) {
+                loc_rc[(size_t)(nb_cr + b)] = c->rec_cr_n_loc[(size_t)b];
+                c->rec_cr_n_loc[(size_t)b] = 0.0;
+            }
         }
         c->rec_cr_valid = 0;
         for(size_t k = 0; k < n_local; k++) {
             const int i = c->member_indices[k];
             if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0) {
                 rec_cr_gas_idx.push_back(i);
-                loc_rc[(size_t)nb_cr] += (double)P[i].Mass;
+                loc_rc[(size_t)(2 * nb_cr)] += (double)P[i].Mass;
             }
         }
-        MPI_Allreduce(loc_rc.data(), glob_rc.data(), nb_cr + 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_rc.data(), glob_rc.data(), 2 * nb_cr + 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         rec_cr_glob_apply.assign(glob_rc.begin(), glob_rc.begin() + nb_cr);
-        rec_cr_mgas_glob = glob_rc[(size_t)nb_cr];
+        rec_cr_n_glob_apply.assign(glob_rc.begin() + nb_cr, glob_rc.begin() + 2 * nb_cr);
+        rec_cr_mgas_glob = glob_rc[(size_t)(2 * nb_cr)];
     }
 #endif
 
@@ -1007,7 +1029,9 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         if(rec_cr_mgas_glob > 0.0 && !rec_cr_gas_idx.empty() && !rec_cr_glob_apply.empty()) {
             ml_op_cr_replay_crosscut_recovery(rec_cr_gas_idx.data(), (int)rec_cr_gas_idx.size(),
                                               (int)rec_cr_glob_apply.size(),
-                                              rec_cr_glob_apply.data(), rec_cr_mgas_glob);
+                                              rec_cr_glob_apply.data(),
+                                              rec_cr_n_glob_apply.empty() ? nullptr : rec_cr_n_glob_apply.data(),
+                                              rec_cr_mgas_glob);
         }
 #endif
     }
@@ -1309,34 +1333,70 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
     {
         const int nb_cr = (N_CR_PARTICLE_BINS > 0) ? N_CR_PARTICLE_BINS : 0;
         if(nb_cr > 0) {
-            if((int)c->cc_cr_accum_tot.size() < nb_cr) {c->cc_cr_accum_tot.assign((size_t)nb_cr, 0.0);}
-            if((int)c->cc_cr_glob.size() < nb_cr)      {c->cc_cr_glob.assign((size_t)nb_cr, 0.0);}
+            if((int)c->cc_cr_accum_tot.size() < nb_cr)   {c->cc_cr_accum_tot.assign((size_t)nb_cr, 0.0);}
+            if((int)c->cc_cr_n_accum_tot.size() < nb_cr) {c->cc_cr_n_accum_tot.assign((size_t)nb_cr, 0.0);}
+            if((int)c->cc_cr_glob.size() < nb_cr)        {c->cc_cr_glob.assign((size_t)nb_cr, 0.0);}
+            if((int)c->cc_cr_n_glob.size() < nb_cr)      {c->cc_cr_n_glob.assign((size_t)nb_cr, 0.0);}
             if((int)c->open_ecr_committed.size() < nb_cr) {c->open_ecr_committed.assign((size_t)nb_cr, 0.0);}
-            std::vector<double> loc_c((size_t)(2 * nb_cr + 1), 0.0), glob_c((size_t)(2 * nb_cr + 1), 0.0);
-            for(int b = 0; b < nb_cr; b++) {loc_c[(size_t)b] = c->cc_cr_accum_tot[(size_t)b];}
+            std::vector<double> loc_c((size_t)(3 * nb_cr + 1), 0.0), glob_c((size_t)(3 * nb_cr + 1), 0.0);
+            for(int b = 0; b < nb_cr; b++) {
+                loc_c[(size_t)b]             = c->cc_cr_accum_tot[(size_t)b];
+                loc_c[(size_t)(nb_cr + b)]   = c->cc_cr_n_accum_tot[(size_t)b];
+            }
             const bool has_cr_res = (c->open_cr_res.valid && c->open_cr_res.n_bins == nb_cr);
+            std::vector<int> cr_val_idx;
+            cr_val_idx.reserve(c->member_indices.size());
             int g_slot = 0;
             for(int i : c->member_indices) {
                 if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0) {
-                    loc_c[(size_t)nb_cr] += (double)P[i].Mass;
+                    cr_val_idx.push_back(i);
+                    loc_c[(size_t)(2 * nb_cr)] += (double)P[i].Mass;
                     for(int b = 0; b < nb_cr; b++) {
                         const double eb = (has_cr_res && g_slot < c->open_cr_res.n_local_gas)
                                         ? c->open_cr_res.cr_e_new[(size_t)g_slot * (size_t)nb_cr + (size_t)b]
                                         : (double)CellP[i].CosmicRayEnergy[b];
-                        loc_c[(size_t)(nb_cr + 1 + b)] += std::max(0.0, eb);
+                        loc_c[(size_t)(2 * nb_cr + 1 + b)] += std::max(0.0, eb);
                     }
                     g_slot++;
                 }
             }
-            MPI_Allreduce(loc_c.data(), glob_c.data(), 2 * nb_cr + 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            MPI_Allreduce(loc_c.data(), glob_c.data(), 3 * nb_cr + 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
             for(int b = 0; b < nb_cr; b++) {
                 c->cc_cr_glob[(size_t)b]         = glob_c[(size_t)b];
-                c->open_ecr_committed[(size_t)b] = glob_c[(size_t)(nb_cr + 1 + b)];
+                c->cc_cr_n_glob[(size_t)b]       = glob_c[(size_t)(nb_cr + b)];
+                c->open_ecr_committed[(size_t)b] = glob_c[(size_t)(2 * nb_cr + 1 + b)];
             }
-            c->open_m_gas_cr_committed = glob_c[(size_t)nb_cr];
-            if(!ml_op_cr_check_crosscut_feasible(nb_cr, c->cc_cr_glob.data(),
-                                                 c->open_m_gas_cr_committed,
-                                                 c->open_ecr_committed.data())) {
+            c->open_m_gas_cr_committed = glob_c[(size_t)(2 * nb_cr)];
+
+            /* Reduce exact boundary-cell CR energy + number deposits across ranks */
+            const int n_cell_slots = (c->cc_keys_cnt > 0 && c->cc_keys_cnt <= c->cc_cr_cell_cap) ? c->cc_keys_cnt : 0;
+            if(n_cell_slots > 0) {
+                const size_t n_tot_cb = (size_t)n_cell_slots * (size_t)nb_cr;
+                if(c->cc_cr_cell_e_accum.size() < n_tot_cb) {c->cc_cr_cell_e_accum.assign(n_tot_cb, 0.0);}
+                c->cc_cr_cell_e_glob.assign(n_tot_cb, 0.0);
+                MPI_Allreduce(c->cc_cr_cell_e_accum.data(), c->cc_cr_cell_e_glob.data(),
+                              (int)n_tot_cb, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                if(c->cc_cr_cell_n_accum.size() < n_tot_cb) {c->cc_cr_cell_n_accum.assign(n_tot_cb, 0.0);}
+                c->cc_cr_cell_n_glob.assign(n_tot_cb, 0.0);
+                MPI_Allreduce(c->cc_cr_cell_n_accum.data(), c->cc_cr_cell_n_glob.data(),
+                              (int)n_tot_cb, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+            } else {
+                c->cc_cr_cell_e_glob.clear();
+                c->cc_cr_cell_n_glob.clear();
+            }
+
+            /* Collective pre-validation of all CR keys, sizes, finiteness & feasibility BEFORE any P/CellP write */
+            int loc_cr_ok = ml_op_cr_prevalidate_commit(
+                cr_val_idx.empty() ? nullptr : cr_val_idx.data(), (int)cr_val_idx.size(),
+                c->open_cr_res.valid ? &c->open_cr_res : nullptr,
+                nb_cr,
+                c->cc_cr_glob.data(), c->cc_cr_n_glob.data(),
+                c->open_m_gas_cr_committed, c->open_ecr_committed.data()) ? 1 : 0;
+            int glob_cr_ok = 0;
+            MPI_Allreduce(&loc_cr_ok, &glob_cr_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if(!glob_cr_ok) {
                 ok = false;
             }
         }
@@ -2414,7 +2474,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             CellP[i].MG_envelope    = 0;
 #endif
             refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
-            committed_gas_idx.push_back(i);
+            if(P[i].Mass > 0.0) {committed_gas_idx.push_back(i);}
             if(i < (int)c->is_cooling_suppressed.size()) {
                 c->is_cooling_suppressed[(size_t)i] = 1u;
                 c->cooling_keys_local.push_back(keys[k]);
@@ -2469,13 +2529,23 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
                 committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
                 (int)committed_gas_idx.size(),
                 c->open_cr_res.valid ? &c->open_cr_res : nullptr,
+                c->cc_keys_uvm, c->cc_keys_cnt,
+                c->cc_cr_cell_e_glob.empty() ? nullptr : c->cc_cr_cell_e_glob.data(),
+                c->cc_cr_cell_n_glob.empty() ? nullptr : c->cc_cr_cell_n_glob.data(),
                 c->cc_cr_glob.empty() ? nullptr : c->cc_cr_glob.data(),
+                c->cc_cr_n_glob.empty() ? nullptr : c->cc_cr_n_glob.data(),
                 c->open_m_gas_cr_committed,
                 c->open_ecr_committed.empty() ? nullptr : c->open_ecr_committed.data())) {
             return false;
         }
         std::fill(c->cc_cr_glob.begin(), c->cc_cr_glob.end(), 0.0);
+        std::fill(c->cc_cr_n_glob.begin(), c->cc_cr_n_glob.end(), 0.0);
         std::fill(c->cc_cr_accum_tot.begin(), c->cc_cr_accum_tot.end(), 0.0);
+        std::fill(c->cc_cr_n_accum_tot.begin(), c->cc_cr_n_accum_tot.end(), 0.0);
+        std::fill(c->cc_cr_cell_e_accum.begin(), c->cc_cr_cell_e_accum.end(), 0.0);
+        std::fill(c->cc_cr_cell_n_accum.begin(), c->cc_cr_cell_n_accum.end(), 0.0);
+        c->cc_cr_cell_e_glob.clear();
+        c->cc_cr_cell_n_glob.clear();
         c->open_cr_res = MlCrWindowResult{};
 #endif
         c->cc_rad_prepared = 0;
@@ -4236,11 +4306,39 @@ static void ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_
             c->cc_cr_uvm = (double *)gizmo_gpu_alloc_shared((size_t)N_CR_PARTICLE_BINS * sizeof(double), "ml_ss_cc_cr");
             if(c->cc_cr_uvm) {c->cc_cr_bins = N_CR_PARTICLE_BINS;}
         }
-        if(c->cc_cr_uvm) {for(int b = 0; b < c->cc_cr_bins; b++) {c->cc_cr_uvm[b] = 0.0;}}
+        if(!c->cc_cr_n_uvm && N_CR_PARTICLE_BINS > 0) {
+            c->cc_cr_n_uvm = (double *)gizmo_gpu_alloc_shared((size_t)N_CR_PARTICLE_BINS * sizeof(double), "ml_ss_cc_cr_n");
+        }
+        if(n_tot > 0 && n_tot <= 8192 && N_CR_PARTICLE_BINS > 0) {
+            if(c->cc_cr_cell_cap < n_tot) {
+                if(c->cc_cr_cell_e_uvm) {gizmo_gpu_free_shared(c->cc_cr_cell_e_uvm); c->cc_cr_cell_e_uvm = nullptr;}
+                if(c->cc_cr_cell_n_uvm) {gizmo_gpu_free_shared(c->cc_cr_cell_n_uvm); c->cc_cr_cell_n_uvm = nullptr;}
+                const int new_cap = std::min(8192, std::max(n_tot, 256));
+                const size_t n_el = (size_t)new_cap * (size_t)N_CR_PARTICLE_BINS;
+                c->cc_cr_cell_e_uvm = (double *)gizmo_gpu_alloc_shared(n_el * sizeof(double), "ml_ss_cc_cr_ce");
+                c->cc_cr_cell_n_uvm = (double *)gizmo_gpu_alloc_shared(n_el * sizeof(double), "ml_ss_cc_cr_cn");
+                c->cc_cr_cell_cap   = (c->cc_cr_cell_e_uvm && c->cc_cr_cell_n_uvm) ? new_cap : 0;
+            }
+            if(c->cc_cr_cell_cap >= n_tot) {
+                const size_t n_el = (size_t)n_tot * (size_t)N_CR_PARTICLE_BINS;
+                std::memset(c->cc_cr_cell_e_uvm, 0, n_el * sizeof(double));
+                std::memset(c->cc_cr_cell_n_uvm, 0, n_el * sizeof(double));
+                c->cc_cr_cell_e_accum.assign(n_el, 0.0);
+                c->cc_cr_cell_n_accum.assign(n_el, 0.0);
+            }
+        } else {
+            c->cc_cr_cell_e_accum.clear();
+            c->cc_cr_cell_n_accum.clear();
+        }
+        if(c->cc_cr_uvm)   {for(int b = 0; b < c->cc_cr_bins; b++) {c->cc_cr_uvm[b] = 0.0;}}
+        if(c->cc_cr_n_uvm) {for(int b = 0; b < c->cc_cr_bins; b++) {c->cc_cr_n_uvm[b] = 0.0;}}
         c->cc_cr_accum_tot.assign((size_t)std::max(0, N_CR_PARTICLE_BINS), 0.0);
+        c->cc_cr_n_accum_tot.assign((size_t)std::max(0, N_CR_PARTICLE_BINS), 0.0);
         c->cc_cr_glob.assign((size_t)std::max(0, N_CR_PARTICLE_BINS), 0.0);
+        c->cc_cr_n_glob.assign((size_t)std::max(0, N_CR_PARTICLE_BINS), 0.0);
         c->open_ecr_committed.assign((size_t)std::max(0, N_CR_PARTICLE_BINS), 0.0);
         c->rec_cr_loc.assign((size_t)std::max(0, N_CR_PARTICLE_BINS), 0.0);
+        c->rec_cr_n_loc.assign((size_t)std::max(0, N_CR_PARTICLE_BINS), 0.0);
         c->rec_cr_valid = 0;
         c->open_m_gas_cr_committed = 0.0;
 #endif
@@ -4404,14 +4502,29 @@ static void ss_mp_close_crosscut_pe_ledger(MlSsLiveCtx *c, bool is_commit, int64
         const bool mid_win_c = (ti_cutoff > (int64_t)c->mp_pe_win.ticks.begin);
         const int nb_cr = (int)c->cc_cr_accum_tot.size();
         c->rec_cr_loc.assign((size_t)nb_cr, 0.0);
+        c->rec_cr_n_loc.assign((size_t)nb_cr, 0.0);
         for(int b = 0; b < nb_cr; b++) {
-            c->rec_cr_loc[(size_t)b]      = mid_win_c ? c->cc_cr_accum_tot[(size_t)b] : 0.0;
-            c->cc_cr_accum_tot[(size_t)b] = 0.0;
+            c->rec_cr_loc[(size_t)b]        = mid_win_c ? c->cc_cr_accum_tot[(size_t)b] : 0.0;
+            c->cc_cr_accum_tot[(size_t)b]   = 0.0;
+            if(b < (int)c->cc_cr_n_accum_tot.size()) {
+                c->rec_cr_n_loc[(size_t)b]      = mid_win_c ? c->cc_cr_n_accum_tot[(size_t)b] : 0.0;
+                c->cc_cr_n_accum_tot[(size_t)b] = 0.0;
+            }
         }
+        std::fill(c->cc_cr_cell_e_accum.begin(), c->cc_cr_cell_e_accum.end(), 0.0);
+        std::fill(c->cc_cr_cell_n_accum.begin(), c->cc_cr_cell_n_accum.end(), 0.0);
         c->rec_cr_valid = mid_win_c ? 1 : 0;
         c->open_cr_res = MlCrWindowResult{};
     }
-    if(c->cc_cr_uvm) {for(int b = 0; b < c->cc_cr_bins; b++) {c->cc_cr_uvm[b] = 0.0;}}
+    if(c->cc_cr_uvm)   {for(int b = 0; b < c->cc_cr_bins; b++) {c->cc_cr_uvm[b] = 0.0;}}
+    if(c->cc_cr_n_uvm) {for(int b = 0; b < c->cc_cr_bins; b++) {c->cc_cr_n_uvm[b] = 0.0;}}
+    if(c->cc_cr_cell_e_uvm && c->cc_cr_cell_cap > 0 && c->cc_cr_bins > 0) {
+        const size_t n_el = (size_t)std::min(c->cc_keys_cnt, c->cc_cr_cell_cap) * (size_t)c->cc_cr_bins;
+        if(n_el > 0) {
+            std::memset(c->cc_cr_cell_e_uvm, 0, n_el * sizeof(double));
+            if(c->cc_cr_cell_n_uvm) {std::memset(c->cc_cr_cell_n_uvm, 0, n_el * sizeof(double));}
+        }
+    }
 #endif
 }
 
@@ -5720,8 +5833,12 @@ MlCrossCutFluxView ml_superstep_get_crosscut_flux_view(void)
         v.mhd_b_accum = g_ss_ctx.cc_mhd_uvm;
 #endif
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
-        v.cr_e_accum = g_ss_ctx.cc_cr_uvm;
-        v.n_cr_bins  = g_ss_ctx.cc_cr_bins;
+        v.cr_e_accum      = g_ss_ctx.cc_cr_uvm;
+        v.cr_n_accum      = g_ss_ctx.cc_cr_n_uvm;
+        v.cr_cell_e_accum = g_ss_ctx.cc_cr_cell_e_uvm;
+        v.cr_cell_n_accum = g_ss_ctx.cc_cr_cell_n_uvm;
+        v.n_cr_bins       = g_ss_ctx.cc_cr_bins;
+        v.cr_cell_cap     = g_ss_ctx.cc_cr_cell_cap;
 #endif
     }
 #endif
@@ -5769,7 +5886,8 @@ void ml_superstep_harvest_crosscut_hydro_flux(void)
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(g_ss_ctx.cc_cr_uvm && g_ss_ctx.cc_cr_bins > 0) {
         const int nb_cr = g_ss_ctx.cc_cr_bins;
-        if((int)g_ss_ctx.cc_cr_accum_tot.size() < nb_cr) {g_ss_ctx.cc_cr_accum_tot.assign((size_t)nb_cr, 0.0);}
+        if((int)g_ss_ctx.cc_cr_accum_tot.size() < nb_cr)   {g_ss_ctx.cc_cr_accum_tot.assign((size_t)nb_cr, 0.0);}
+        if((int)g_ss_ctx.cc_cr_n_accum_tot.size() < nb_cr) {g_ss_ctx.cc_cr_n_accum_tot.assign((size_t)nb_cr, 0.0);}
         bool any_cr = false;
         for(int b = 0; b < nb_cr; b++) {
             const double val = g_ss_ctx.cc_cr_uvm[b];
@@ -5777,6 +5895,33 @@ void ml_superstep_harvest_crosscut_hydro_flux(void)
             if(val != 0.0 && std::isfinite(val)) {
                 g_ss_ctx.cc_cr_accum_tot[(size_t)b] += val;
                 any_cr = true;
+            }
+            if(g_ss_ctx.cc_cr_n_uvm) {
+                const double vn = g_ss_ctx.cc_cr_n_uvm[b];
+                g_ss_ctx.cc_cr_n_uvm[b] = 0.0;
+                if(vn != 0.0 && std::isfinite(vn)) {
+                    g_ss_ctx.cc_cr_n_accum_tot[(size_t)b] += vn;
+                    any_cr = true;
+                }
+            }
+        }
+        if(any_cr && g_ss_ctx.cc_cr_cell_e_uvm && g_ss_ctx.cc_keys_cnt > 0 && g_ss_ctx.cc_keys_cnt <= g_ss_ctx.cc_cr_cell_cap) {
+            const size_t n_el = (size_t)g_ss_ctx.cc_keys_cnt * (size_t)nb_cr;
+            if(g_ss_ctx.cc_cr_cell_e_accum.size() < n_el) {g_ss_ctx.cc_cr_cell_e_accum.assign(n_el, 0.0);}
+            if(g_ss_ctx.cc_cr_cell_n_accum.size() < n_el) {g_ss_ctx.cc_cr_cell_n_accum.assign(n_el, 0.0);}
+            for(size_t idx = 0; idx < n_el; idx++) {
+                const double ce = g_ss_ctx.cc_cr_cell_e_uvm[idx];
+                if(ce != 0.0) {
+                    g_ss_ctx.cc_cr_cell_e_uvm[idx] = 0.0;
+                    if(std::isfinite(ce)) {g_ss_ctx.cc_cr_cell_e_accum[idx] += ce;}
+                }
+                if(g_ss_ctx.cc_cr_cell_n_uvm) {
+                    const double cn = g_ss_ctx.cc_cr_cell_n_uvm[idx];
+                    if(cn != 0.0) {
+                        g_ss_ctx.cc_cr_cell_n_uvm[idx] = 0.0;
+                        if(std::isfinite(cn)) {g_ss_ctx.cc_cr_cell_n_accum[idx] += cn;}
+                    }
+                }
             }
         }
         if(any_cr) {g_ss_ctx.stat_cr_harvested++;}
@@ -8570,16 +8715,33 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         {
             g_ss_ctx.open_cr_res = MlCrWindowResult{};
             std::vector<int> cr_gas_idx;
+            std::vector<double> cr_pos_end;
+            std::vector<double> cr_rho_end;
             const size_t n_mem_c = g_ss_ctx.member_indices.size();
             cr_gas_idx.reserve(n_mem_c);
+            cr_pos_end.reserve(n_mem_c * 3u);
+            cr_rho_end.reserve(n_mem_c);
+            const bool have_end_c = (g_ss_ctx.open_props_local.size() == n_mem_c);
             for(size_t k = 0; k < n_mem_c; k++) {
                 const int i = g_ss_ctx.member_indices[k];
                 if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
                 cr_gas_idx.push_back(i);
+                if(have_end_c) {
+                    cr_pos_end.push_back(g_ss_ctx.open_props_local[k].x1[0]);
+                    cr_pos_end.push_back(g_ss_ctx.open_props_local[k].x1[1]);
+                    cr_pos_end.push_back(g_ss_ctx.open_props_local[k].x1[2]);
+                } else {
+                    cr_pos_end.push_back((double)P[i].Pos[0]);
+                    cr_pos_end.push_back((double)P[i].Pos[1]);
+                    cr_pos_end.push_back((double)P[i].Pos[2]);
+                }
+                cr_rho_end.push_back((double)CellP[i].Density);
             }
             const bool cr_ok = ml_op_cr_solve_window_collective(
                 MPI_COMM_WORLD, dt_phys,
                 cr_gas_idx.empty() ? nullptr : cr_gas_idx.data(), (int)cr_gas_idx.size(),
+                cr_pos_end.empty() ? nullptr : cr_pos_end.data(),
+                cr_rho_end.empty() ? nullptr : cr_rho_end.data(),
                 g_ss_ctx.open_cr_res);
             if(!cr_ok) {
                 g_ss_ctx.open_cr_res = MlCrWindowResult{};
@@ -11417,7 +11579,11 @@ void ml_superstep_finalize(void)
                (unsigned long long)g_ss_ctx.stat_cr_harvested, cres, cms);
         fflush(stdout);
     }
-    if(g_ss_ctx.cc_cr_uvm)   {gizmo_gpu_free_shared(g_ss_ctx.cc_cr_uvm);   g_ss_ctx.cc_cr_uvm   = nullptr; g_ss_ctx.cc_cr_bins = 0;}
+    if(g_ss_ctx.cc_cr_uvm)        {gizmo_gpu_free_shared(g_ss_ctx.cc_cr_uvm);        g_ss_ctx.cc_cr_uvm        = nullptr; g_ss_ctx.cc_cr_bins = 0;}
+    if(g_ss_ctx.cc_cr_n_uvm)      {gizmo_gpu_free_shared(g_ss_ctx.cc_cr_n_uvm);      g_ss_ctx.cc_cr_n_uvm      = nullptr;}
+    if(g_ss_ctx.cc_cr_cell_e_uvm) {gizmo_gpu_free_shared(g_ss_ctx.cc_cr_cell_e_uvm); g_ss_ctx.cc_cr_cell_e_uvm = nullptr;}
+    if(g_ss_ctx.cc_cr_cell_n_uvm) {gizmo_gpu_free_shared(g_ss_ctx.cc_cr_cell_n_uvm); g_ss_ctx.cc_cr_cell_n_uvm = nullptr;}
+    g_ss_ctx.cc_cr_cell_cap = 0;
     ml_op_cr_finalize();
 #endif
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)

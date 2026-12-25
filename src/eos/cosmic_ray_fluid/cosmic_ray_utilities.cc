@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <algorithm>
 #include "../../declarations/allvars.h"
 #include "../../core/proto.h"
 /* Function bodies now in cosmic_ray_functions.h (single source of truth).
@@ -41,10 +42,10 @@
 void CR_spectrum_define_bins(void)
 {
 #if (CRFLUID_EVOLVE_SPECTRUM == 2)
-    int species_list[N_CR_PARTICLE_SPECIES]={-2, -1, +1, 2,   6, 4, 5,  7}; // {-2=positrons, -1=electrons, 1=protons, 2=B, 3=C, 4=Be7+9, 5=Be10, 6=CNO, 7=antiprotons}
+    const int species_list[N_CR_PARTICLE_SPECIES]={-2, -1, +1, 2,   6, 4, 5,  7}; // {-2=positrons, -1=electrons, 1=protons, 2=B, 3=C, 4=Be7+9, 5=Be10, 6=CNO, 7=antiprotons}
     double charge_v[N_CR_PARTICLE_SPECIES] ={ 1, -1,  1, 5, 7.4, 4, 4, -1}; // list of charge for each of the species above, matched to their codes
 #else
-    int species_list[N_CR_PARTICLE_SPECIES]={-1, 1};
+    const int species_list[N_CR_PARTICLE_SPECIES]={-1, 1};
     double charge_v[N_CR_PARTICLE_SPECIES] ={-1, 1};
 #endif
     
@@ -67,10 +68,8 @@ void CR_spectrum_define_bins(void)
 
 #if 1 // (CRFLUID_EVOLVE_SPECTRUM == 2) // now even the simpler network has secondary e-, important for dense regions synchrotron
     /* note that some of our assumptions here and below are hard-coded to the fact below that the species are -ordered- in the order given by 'species list' at the top */
-    int temp_species_map[100]; int min_species_id=99999, id_last=-200, n00=0, j; for(k=0;k<N_CR_PARTICLE_SPECIES;k++) {if(species_list[k]<min_species_id) {min_species_id=species_list[k];}}
-    int id_map_offset=0; if(min_species_id<0) {id_map_offset=-min_species_id;}
-    for(k=0;k<N_CR_PARTICLE_BINS;k++) {if(All.CR_species_ID_in_bin[k] != id_last) {id_last=All.CR_species_ID_in_bin[k]; temp_species_map[id_last+id_map_offset]=n00; n00++;}}
-    /* now species_list[temp_species_map[species_id+id_map_offset]] = species_id, useful as a lookup below */
+    const int *species_end = species_list + N_CR_PARTICLE_SPECIES;
+    int j;
     for(k=0;k<N_CR_PARTICLE_SPECIES;k++)
     {
         //int species_list={-2, -1, +1, 2, 3, 4, 5}; // {positrons, electrons, protons, B, C, Be7+9, Be10}
@@ -84,18 +83,25 @@ void CR_spectrum_define_bins(void)
         if(primary_spec == 3 || primary_spec == 6) {secondary_spec[0]=2; secondary_spec[1]=4; if(N_CR_PARTICLE_SPECIES>2) {secondary_spec[2]=5;}} // C or CNO -> secondary B, Be-7+9, and Be-10 [also e, p, but untracked for now b/c small contributions]
         //if(primary_spec == 4) {secondary_spec[0]=-200;} // Be7+9 -> secondary p and e, [un-tracked for now, b/c small contributions]
         if(primary_spec == 5) {secondary_spec[0]=4;} // Be10 -> B10 (radioactive decay, not from fragmentation: separate vector?)
-        for(j=0;j<N_CR_PARTICLE_SPECIES;j++) {if(secondary_spec[j] > -100) {All.CR_secondary_species_listref[k][j] = temp_species_map[secondary_spec[j]+id_map_offset];} else {All.CR_secondary_species_listref[k][j]=-200;}}
+        for(j=0;j<N_CR_PARTICLE_SPECIES;j++) {
+            const int *secondary = std::find(species_list, species_end, secondary_spec[j]);
+            // Preserve channel order. An untracked product is skipped, and an unused slot ends the list.
+            int listref = -1;
+            if(secondary_spec[j] == -200) {listref = -200;}
+            else if(secondary != species_end) {listref = secondary - species_list;}
+            All.CR_secondary_species_listref[k][j] = listref;
+        }
     }
     /* also need to figure out the 'destination bin' for each type of secondary -- we will assume nucleon-nucleon conserves energy per nucleon, while cascades to positrons and secondary electrons are treated slightly differently */
     double E_GeV[N_CR_PARTICLE_BINS], A_wt[N_CR_PARTICLE_BINS]; for(k=0;k<N_CR_PARTICLE_BINS;k++) {E_GeV[k]=return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k); A_wt[k]=return_CRbin_CRmass_in_mp(-1,k);}
     for(k=0;k<N_CR_PARTICLE_BINS;k++)
     {
         int primary_id = All.CR_species_ID_in_bin[k];
-        int primary_listref = temp_species_map[primary_id+id_map_offset];
+        const int primary_listref = std::find(species_list, species_end, primary_id) - species_list;
         for(j=0;j<N_CR_PARTICLE_SPECIES;j++)
         {
             int secondary_listref = All.CR_secondary_species_listref[primary_listref][j];
-            if(secondary_listref <= -1) {All.CR_secondary_target_bin[k][j]=-2;}
+            if(secondary_listref < 0) {All.CR_secondary_target_bin[k][j] = (secondary_listref == -1) ? -1 : -2;}
             else {
                 int secondary_id = species_list[secondary_listref];
                 int m, target_bin=-1; double diff_min=MAX_REAL_NUMBER, E_target_0=E_GeV[k];

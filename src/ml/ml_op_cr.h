@@ -5,12 +5,21 @@
  * Strictly geometry- and IC-agnostic, 0 bytes added to P[]/CellP[], compiled
  * as GPU_OBJ (CUDA / HIP / OpenMP). Supports both single-bin COSMIC_RAY_FLUID
  * (N_CR_PARTICLE_BINS == 1) and full-spectrum CRFLUID_EVOLVE_SPECTRUM
- * (e.g., N_CR_PARTICLE_BINS == 19) with zero edits to src/eos/cosmic_ray_fluid/.
- *
- * Strictly respects the Engine 2 member-only write-fence (never mutates
- * non-member exterior cells) and single-owner face accounting (interior
- * core-core faces owned here; cross-cut core-exterior faces owned exclusively
- * by native hydro + cross-cut CR flux ledger).
+ * (e.g., N_CR_PARTICLE_BINS == 19) using:
+ *   1. Symmetric Strang half-steps (`dt_w / 2`) calling GIZMO's native
+ *      `CR_cooling_and_losses(...)` on local cell copies (exact Coulomb,
+ *      hadronic, synchrotron, IC, Bremsstrahlung, secondary production,
+ *      momentum-space bin-to-bin spectral evolution, multi-bin adiabatic,
+ *      and streaming losses) + exact native streaming gas heating (`du_cr_heat`);
+ *   2. GPU-resident batched Mimetic D^T W D purely field-aligned (`k_perp = 0`)
+ *      implicit transport over interior core-core faces on midpoint/end-of-window
+ *      positions, with scale-invariant PCG convergence/breakdown checks,
+ *      deterministic double-buffered Jacobi donor positivity scaling, and
+ *      field-aligned M1 flux reconstruction clipped to `c_red * E`;
+ *   3. Fail-closed dynamical CR-pressure & acceleration gate (`P_CR / P_th` and
+ *      `|grad P_CR / rho| * dt / v`), `CRShock` & `Sink_CR` discrete-event
+ *      fences, comoving unit guard, pre-validated zero-partial-write commit,
+ *      and exact boundary-cell energy + number cross-cut flux accounting.
  * ============================================================================ */
 
 #ifndef GIZMO_ML_OP_CR_H
@@ -34,11 +43,12 @@ struct MlCrWindowResult {
     double                     max_donor_bind = 0.0;
     double                     dE_cr_loc      = 0.0;
     double                     dE_cr_glob     = 0.0;
+    double                     dE_heat_glob   = 0.0;
     std::vector<MlParticleKey> core_keys;    /* [n_local_gas]: key-verified commit guard */
     std::vector<double>        cr_e_new;     /* [n_local_gas * n_bins]: evolved extensive CR energy */
     std::vector<double>        cr_n_new;     /* [n_local_gas * n_bins]: evolved CR number (SPECTRUM) */
-    std::vector<double>        cr_f_new;     /* [n_local_gas * n_bins * 3]: evolved M1 CR flux */
-    std::vector<double>        du_cr_heat;   /* [n_local_gas]: specific gas heating from CR losses */
+    std::vector<double>        cr_f_new;     /* [n_local_gas * n_bins * 3]: evolved field-aligned M1 CR flux */
+    std::vector<double>        du_cr_heat;   /* [n_local_gas]: specific gas heating from CR streaming */
 };
 
 /* Lifecycle & diagnostics */
@@ -48,33 +58,43 @@ void ml_op_cr_get_stats(uint64_t *calls, uint64_t *vetoes, uint64_t *pcg_iters_t
                         double *max_rel_res_seen, double *eval_ms);
 
 /* Collective pre-projection full-spectrum CR super-step solve.
- * Enforces CRShock & Sink_CR discrete-event fences, runs symmetric Strang
- * local losses + GPU batched Mimetic D^T W D implicit transport over interior
- * core-core faces (rank-0 deterministic solve + broadcast), and fails closed
- * on any positivity, causality, spectral-bound, or PCG convergence breach. */
+ * core_pos_end: optional [n_core_gas_loc * 3] end-of-window positions (falls back to P[i].Pos if null).
+ * core_rho_end: optional [n_core_gas_loc] end-of-window densities (falls back to CellP[i].Density if null). */
 bool ml_op_cr_solve_window_collective(MPI_Comm comm,
                                       double dt_w,
                                       const int *core_gas_idx, int n_core_gas_loc,
+                                      const double *core_pos_end,
+                                      const double *core_rho_end,
                                       MlCrWindowResult &res_out);
 
-/* Pre-kick feasibility check for cross-cut CR energy credits. */
-bool ml_op_cr_check_crosscut_feasible(int n_bins,
-                                      const double *cr_e_cross_bin_glob,
-                                      double m_gas_committed_glob,
-                                      const double *e_cr_committed_glob);
+/* Pre-kick feasibility & full key/finiteness pre-validation BEFORE any P/CellP write. */
+bool ml_op_cr_prevalidate_commit(const int *p_idx, int ng,
+                                 const MlCrWindowResult *cr_res,
+                                 int n_bins,
+                                 const double *cr_e_cross_bin_glob,
+                                 const double *cr_n_cross_bin_glob,
+                                 double m_gas_committed_glob,
+                                 const double *e_cr_committed_glob);
 
-/* Strictly MPI-free, key-verified, member-only commit helper. */
+/* Strictly MPI-free, key-verified, member-only commit helper.
+ * Applies exact boundary-cell credits via sorted key-slot arrays when supplied,
+ * falling back to conservative mass/energy-weighted core deposit if unmapped. */
 bool ml_op_cr_apply_window_commit(const int *p_idx, int ng,
                                   const MlCrWindowResult *cr_res,
+                                  const MlCrossCutKey *cc_keys, int n_cc_keys,
+                                  const double *cc_cell_e_glob,
+                                  const double *cc_cell_n_glob,
                                   const double *cr_e_cross_bin_glob,
+                                  const double *cr_n_cross_bin_glob,
                                   double m_gas_committed_glob,
                                   const double *e_cr_committed_glob);
 
-/* Strictly MPI-free recovery helper replaying cross-cut CR energy credits
+/* Strictly MPI-free recovery helper replaying cross-cut CR energy & number credits
  * after a mid-window abort. */
 void ml_op_cr_replay_crosscut_recovery(const int *p_idx, int ng,
                                        int n_bins,
                                        const double *cr_e_rec_glob,
+                                       const double *cr_n_rec_glob,
                                        double m_gas_rec_glob);
 
 #endif /* ML_SUPERSTEP && COSMIC_RAY_FLUID && !GIZMO_ML_STANDALONE_TEST */

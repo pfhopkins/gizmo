@@ -43,7 +43,7 @@ struct Stage41ConfigFlags
     bool mfv_or_sph             = false;
     bool eos_general            = false;
     bool unowned_thermal        = false; /* DM_HEATING, COOL_PLANET_HEATING, NUCLEAR_NETWORK, COOLING_SOLVE_IN_HOST_LIBRARY */
-    bool unowned_mhd_rt_fb      = false; /* MAGNETIC, non-explicit/unsupported RADTRANSFER, TURB_DRIVING, COSMIC_RAY_FLUID, single-star per-direction photoion */
+    bool unowned_mhd_rt_fb      = false; /* non-ideal MAGNETIC, non-explicit/unsupported RADTRANSFER, TURB_DRIVING, CRFLUID_EVOLVE_SCATTERINGWAVES/COSMIC_RAYS, single-star per-direction photoion */
     bool unowned_diff_metals    = false; /* TURB_DIFF_ENERGY/VELOCITY/MASS, CONDUCTION, VISCOSITY, METALS_NON_LOCAL_EXCHANGE */
     bool unowned_ags_solid_sub  = false; /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE, EOS_TYPES_DEFAULTGAS_AND_SOLIDS, BOX_SHEARING, unowned TRANSPORT_SUBCYCLE */
     bool unowned_grav_domain    = false; /* FREEZE_HYDRO, GRAVITY_ANALYTIC, SINGLE_STAR_TIMESTEPPING, GENERAL_RELATIVITY, SPECIAL_BOUNDARY_CONDITIONS, HERMITE, FEWBODY */
@@ -106,7 +106,8 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
 #endif
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) || defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS) || \
     defined(BOX_SHEARING) || defined(CBE_INTEGRATOR) || \
-    (defined(TRANSPORT_SUBCYCLE) && !(defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE)) && !defined(COSMIC_RAY_FLUID))
+    (defined(TRANSPORT_SUBCYCLE) && !(defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE))) || \
+    (defined(TRANSPORT_SUBCYCLE) && defined(COSMIC_RAY_FLUID))
     f.unowned_ags_solid_sub = true;
 #endif
 #if defined(FREEZE_HYDRO) || defined(GRAVITY_ANALYTIC) || defined(HERMITE_INTEGRATION) || \

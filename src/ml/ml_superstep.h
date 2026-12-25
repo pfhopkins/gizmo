@@ -209,8 +209,12 @@ struct MlCrossCutFluxView {
     double              *rad_e_accum; /* N_RT_FREQ_BINS doubles [dE_rad_band] (shared/UVM), nullptr if idle/!RT */
     int                  n_rad_bins;
     double              *mhd_b_accum; /* 4 doubles [dVB_x, dVB_y, dVB_z, dPhi] (shared/UVM), nullptr if idle/!MAGNETIC */
-    double              *cr_e_accum;  /* N_CR_PARTICLE_BINS doubles [dE_cr_bin] (shared/UVM), nullptr if idle/!CR */
+    double              *cr_e_accum;      /* N_CR_PARTICLE_BINS doubles [dE_cr_bin] (shared/UVM), nullptr if idle/!CR */
+    double              *cr_n_accum;      /* N_CR_PARTICLE_BINS doubles [dN_cr_bin] (shared/UVM), nullptr if idle/!SPECTRUM */
+    double              *cr_cell_e_accum; /* [cr_cell_cap * n_cr_bins] per-key boundary cell energy credits (UVM), optional */
+    double              *cr_cell_n_accum; /* [cr_cell_cap * n_cr_bins] per-key boundary cell number credits (UVM), optional */
     int                  n_cr_bins;
+    int                  cr_cell_cap;
 };
 
 enum MlSsEventKind : int {
@@ -228,7 +232,7 @@ KOKKOS_INLINE_FUNCTION
 #else
 inline
 #endif
-bool ml_ss_crosscut_key_hit(const MlCrossCutKey *keys, int n_keys,
+int ml_ss_crosscut_key_find(const MlCrossCutKey *keys, int n_keys,
                             uint64_t id, uint64_t child, uint64_t gen)
 {
     int lo = 0, hi = n_keys;
@@ -238,12 +242,23 @@ bool ml_ss_crosscut_key_hit(const MlCrossCutKey *keys, int n_keys,
         if(k.id < id || (k.id == id && (k.child < child || (k.child == child && k.gen < gen)))) {
             lo = mid + 1;
         } else if(k.id == id && k.child == child && k.gen == gen) {
-            return true;
+            return mid;
         } else {
             hi = mid;
         }
     }
-    return false;
+    return -1;
+}
+
+#ifdef KOKKOS_INLINE_FUNCTION
+KOKKOS_INLINE_FUNCTION
+#else
+inline
+#endif
+bool ml_ss_crosscut_key_hit(const MlCrossCutKey *keys, int n_keys,
+                            uint64_t id, uint64_t child, uint64_t gen)
+{
+    return ml_ss_crosscut_key_find(keys, n_keys, id, child, gen) >= 0;
 }
 
 bool ml_superstep_has_cooling_suppression(void);
