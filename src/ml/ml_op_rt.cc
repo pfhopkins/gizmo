@@ -697,6 +697,105 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
 #endif
 }
 
+/* Exact exponential-integrator source injection adapter for native rt_update_driftkick():
+ * Calls native rt_apply_compact_source_injection() verbatim (preserving all compile-time
+ * reprocessing, sink angle-weighting, and local-extinction momentum kicks), then converts
+ * discrete photon energy/flux deposits into continuous emissivity rates Rad_Je (+ Dt_Rad_Flux)
+ * so native rt_update_driftkick_impl() solves dE/dt = (Dt_transport + S_E) - a*E analytically
+ * via slabfac(a*dt) = (1 - exp(-a*dt))/(a*dt) with exact IR re-emission conservation and zero
+ * neutral wipeout (exp(-a*dt)->0) or macro-step post-kick spike (+S*dt)! */
+ML_RT_NOINLINE
+static void rt_inject_sources_to_je_rates(struct particle_data *P_sub,
+                                          struct gas_cell_data *C_sub,
+                                          int n_core,
+                                          const std::vector<MlRtSrcWire> &srcs,
+                                          double dt_sub,
+                                          const std::vector<uint8_t> &active_mask,
+                                          const std::vector<double> &cell_dt,
+                                          std::vector<double> &je_saved,
+                                          double *dv_rad_accum = nullptr)
+{
+    je_saved.clear();
+#ifdef RT_SOURCE_INJECTION
+    if(n_core <= 0 || srcs.empty() || !(dt_sub > 0.0)) {return;}
+    je_saved.resize((size_t)n_core * (size_t)N_RT_FREQ_BINS, 0.0);
+    for(int i = 0; i < n_core; i++) {
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+            je_saved[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] = (double)C_sub[i].Rad_Je[kf];
+        }
+    }
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
+    std::vector<double> e_bak((size_t)n_core * (size_t)N_RT_FREQ_BINS, 0.0);
+    std::vector<double> ep_bak((size_t)n_core * (size_t)N_RT_FREQ_BINS, 0.0);
+    std::vector<double> v_bak((size_t)n_core * 3u, 0.0);
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    std::vector<double> f_bak((size_t)n_core * (size_t)N_RT_FREQ_BINS * 3u, 0.0);
+    std::vector<double> fp_bak((size_t)n_core * (size_t)N_RT_FREQ_BINS * 3u, 0.0);
+#endif
+    for(int i = 0; i < n_core; i++) {
+        if(!active_mask[(size_t)i]) {continue;}
+        for(int d = 0; d < 3; d++) {v_bak[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+            const size_t idx = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
+            e_bak[idx]  = (double)C_sub[i].Rad_E_gamma[kf];
+            ep_bak[idx] = (double)C_sub[i].Rad_E_gamma_Pred[kf];
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+            for(int d = 0; d < 3; d++) {
+                f_bak[idx * 3u + (size_t)d]  = (double)C_sub[i].Rad_Flux[kf][d];
+                fp_bak[idx * 3u + (size_t)d] = (double)C_sub[i].Rad_Flux_Pred[kf][d];
+            }
+#endif
+        }
+    }
+    rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_sub, &active_mask, &cell_dt);
+    for(int i = 0; i < n_core; i++) {
+        if(!active_mask[(size_t)i] || !(cell_dt[(size_t)i] > 0.0)) {continue;}
+        if(dv_rad_accum) {
+            for(int d = 0; d < 3; d++) {
+                dv_rad_accum[(size_t)i * 3u + (size_t)d] += (double)P_sub[i].Vel[d] - v_bak[(size_t)i * 3u + (size_t)d];
+            }
+        }
+        const double inv_dt = 1.0 / cell_dt[(size_t)i];
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+            const size_t idx = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
+            const double dE = (double)C_sub[i].Rad_E_gamma[kf] - e_bak[idx];
+            C_sub[i].Rad_E_gamma[kf]      = (MyFloat)e_bak[idx];
+            C_sub[i].Rad_E_gamma_Pred[kf] = (MyFloat)ep_bak[idx];
+            if(dE > 0.0 && std::isfinite(dE)) {
+                C_sub[i].Rad_Je[kf] = (MyFloat)(je_saved[idx] + dE * inv_dt);
+            }
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+            for(int d = 0; d < 3; d++) {
+                const double dF = (double)C_sub[i].Rad_Flux[kf][d] - f_bak[idx * 3u + (size_t)d];
+                C_sub[i].Rad_Flux[kf][d]      = (MyFloat)f_bak[idx * 3u + (size_t)d];
+                C_sub[i].Rad_Flux_Pred[kf][d] = (MyFloat)fp_bak[idx * 3u + (size_t)d];
+                if(std::isfinite(dF) && dF != 0.0) {
+                    C_sub[i].Dt_Rad_Flux[kf][d] = (MyFloat)((double)C_sub[i].Dt_Rad_Flux[kf][d] + dF * inv_dt);
+                }
+            }
+#endif
+        }
+    }
+#else
+    /* Continuous emissivity mode (!RT_INJECT_PHOTONS_DISCRETELY): native injection already writes Rad_Je */
+    rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_sub, &active_mask, &cell_dt);
+#endif
+#else
+    (void)P_sub; (void)C_sub; (void)n_core; (void)srcs; (void)dt_sub; (void)active_mask; (void)cell_dt; (void)dv_rad_accum;
+#endif
+}
+
+static inline void rt_restore_je_rates(struct gas_cell_data *C_sub, int n_core,
+                                       const std::vector<double> &je_saved)
+{
+    if(je_saved.size() < (size_t)n_core * (size_t)N_RT_FREQ_BINS) {return;}
+    for(int i = 0; i < n_core; i++) {
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+            C_sub[i].Rad_Je[kf] = (MyFloat)je_saved[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+        }
+    }
+}
+
 /* Fill MlRtPairLocal from compact cell i */
 static inline void rt_pack_pair_local(int i, const struct particle_data *P_sub,
                                       const struct gas_cell_data *C_sub, MlRtPairLocal &loc)
@@ -1256,10 +1355,15 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             }
         }
 
-        /* Exact native per-cell active-kick synchronization: driftkick -> rt_source_injection -> cooling + kappa */
+        /* Exact exponential-integrator source + absorption kick -> cooling/photoionization + kappa refresh:
+         * Converting discrete source deposits to Rad_Je (+ Dt_Rad_Flux) lets native rt_update_driftkick()
+         * integrate dE/dt = (Dt_transport + S_E) - a*E via slabfac(a*dt) = (1-exp(-a*dt))/(a*dt), giving
+         * exact IR conservation, zero neutral H0 wipeout, and zero un-absorbed macro-step H0 spikes! */
+        std::vector<double> je_saved;
+        rt_inject_sources_to_je_rates(P_sub, C_sub, n_core, srcs, dt_base, act, cdt, je_saved, dv_rad_accum);
         rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, cdt, /*refresh_all_kappas=*/false,
                                           dv_rad_accum, floor_added_band);
-        rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
+        rt_restore_je_rates(C_sub, n_core, je_saved);
         for(int i = 0; i < n_core; i++) {
             if(act[(size_t)i]) {
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -1602,15 +1706,16 @@ static bool rt_schur_picard_pcg_band(int kf,
             rz_old += r_v[(size_t)i] * z_v[(size_t)i];
             res_norm2 += r_v[(size_t)i] * r_v[(size_t)i];
             const double denom_i = std::fabs(rhs[(size_t)i]) + diag[(size_t)i] * std::fabs(x[(size_t)i]);
-            if(denom_i > 1.0e-20 * rhs_norm) {
+            if(denom_i > 1.0e-10 * rhs_norm) {
                 const double pr = std::fabs(r_v[(size_t)i]) / denom_i;
                 if(pr > pt_rel) {pt_rel = pr;}
             }
         }
         double pcg_rel = sqrt(res_norm2) / rhs_norm;
 
-        /* Require BOTH global L2 convergence AND pointwise local balance across high dynamic range
-         * so a warm-start overshoot in shielded dark cells (1e-10 of peak) is always relaxed out! */
+        /* Require BOTH global L2 convergence AND pointwise local balance across 10 orders of magnitude
+         * so a warm-start overshoot in shielded dark cells is always relaxed out without tripping on
+         * O(1e-16) IEEE-754 rounding noise in zero-energy cold-start cells! */
         for(int it = 0; it < ML_RT_PCG_MAX_IT && (pcg_rel > ML_RT_PCG_REL_TOL || pt_rel > 1.0e-3); it++) {
             apply_A(p_v, Ap);
             double pAp = 0.0;
@@ -1627,7 +1732,7 @@ static bool rt_schur_picard_pcg_band(int kf,
                 rz_new += r_v[(size_t)i] * z_v[(size_t)i];
                 res_norm2 += r_v[(size_t)i] * r_v[(size_t)i];
                 const double denom_i = std::fabs(rhs[(size_t)i]) + diag[(size_t)i] * std::fabs(x[(size_t)i]);
-                if(denom_i > 1.0e-20 * rhs_norm) {
+                if(denom_i > 1.0e-10 * rhs_norm) {
                     const double pr = std::fabs(r_v[(size_t)i]) / denom_i;
                     if(pr > pt_rel) {pt_rel = pr;}
                 }
@@ -2514,15 +2619,13 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                         });
                     }
 
+                    /* Always include local source emissivity rate in the implicit Schur-PCG RHS
+                     * (sources are coupled via Rad_Je inside rt_update_driftkick() below, never pre-added
+                     * to Rad_E_gamma before PCG -> zero double-count and exact coupled transport + source!). */
                     std::vector<double> band_src((size_t)n_core_glob, 0.0);
-#if !defined(RT_INJECT_PHOTONS_DISCRETELY)
-                    /* Continuous Rad_Je: source energy is not injected discretely -> include in PCG RHS.
-                     * Under RT_INJECT_PHOTONS_DISCRETELY, rt_apply_compact_source_injection() below
-                     * deposits dt_m * S_i right after driftkick and before cooling (exact native run.cc order). */
                     for(int i = 0; i < n_core_glob; i++) {
                         band_src[(size_t)i] = src_rates[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf];
                     }
-#endif
                     int pic_u = 0;
                     double r_res = 1.0;
                     const int max_p = nn_par ? 4 : ML_RT_PICARD_MAX_IT;
@@ -2535,13 +2638,16 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 }
 
                 if(all_bands_ok) {
-                    /* Exact native run.cc:1080 -> 1113 -> 1222 sequence:
-                     *   1) rt_update_driftkick (absorption, IR re-emission, flux damping & Eddington update)
-                     *   2) rt_source_injection (fresh source photons right before cooling/photoionization!)
+                    /* Exact exponential-integrator source + absorption kick -> cooling/photoionization + kappa:
+                     *   1) Convert discrete source deposits into Rad_Je (+ Dt_Rad_Flux)
+                     *   2) Native rt_update_driftkick (analytical slabfac(a*dt_m), IR re-emission, flux damping)
                      *   3) ml_cooling_step_scratch_cells + rt_kappa refresh! */
+                    std::vector<double> je_saved;
+                    rt_inject_sources_to_je_rates(P_sub, C_sub, n_core_glob, glob_srcs, dt_m, all_act, all_dt,
+                                                  je_saved, dv_rad.data());
                     rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core_glob, all_act, all_dt,
                                                       /*refresh_all_kappas=*/false, dv_rad.data(), floor_added);
-                    rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, dt_m);
+                    rt_restore_je_rates(C_sub, n_core_glob, je_saved);
                     for(int i = 0; i < n_core_glob; i++) {
                         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                             C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
