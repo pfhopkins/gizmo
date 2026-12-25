@@ -540,9 +540,9 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
             if(keys.size() < 32u ||
                !ml_engine_stage_samples_host(g_cool_ctx.op_id, slot_id, recs.data(), keys.data(), nullptr, (int)keys.size(), false) ||
                !ml_engine_freeze_samples_raw(g_cool_ctx.op_id, slot_id, fg_exec, topo_epoch, tok) ||
-               !ml_engine_train_generic_quantum_device(g_cool_ctx.op_id, slot_id, 1500, true, false, nullptr, true) ||
+               !ml_engine_train_generic_quantum_device(g_cool_ctx.op_id, slot_id, 2200, true, false, nullptr, true) ||
                !ml_engine_release_frozen_samples_raw(g_cool_ctx.op_id, slot_id, nullptr) ||
-               !ml_engine_stage_trained_candidate(g_cool_ctx.op_id, slot_id, tok, pgen, topo_epoch, mm, nullptr, 1500u)) {
+               !ml_engine_stage_trained_candidate(g_cool_ctx.op_id, slot_id, tok, pgen, topo_epoch, mm, nullptr, 2200u)) {
                 st_ok = 0;
             }
         }
@@ -907,8 +907,8 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
         g_cool_ctx.published_sa = 0;
         g_cool_ctx.retrains++;
     }
-    /* Skip step 0 (before first hydro step populates DtInternalEnergy) so initial train spans real du_hydro */
-    if(g_cool_ctx.published_sa || All.NumCurrentTiStep < 1 || glob_io[2] < 64 ||
+    /* Skip steps 0-1 (until hydro populates steady DtInternalEnergy and multi-bin timesteps) */
+    if(g_cool_ctx.published_sa || All.NumCurrentTiStep < 2 || glob_io[2] < 64 ||
        g_cool_ctx.train_attempts >= 6) {return;}
     if(g_cool_ctx.cooldown_steps > 0) {return;}
 
@@ -939,6 +939,8 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
     if(!gizmo_particle_storage_device_reads_in_place()) {return false;}
     *n_ood_out = n_active;
     if(!g_cool_ctx.published_sa || g_cool_ctx.op_id < 0) {return false;}
+    /* Interleave 1 exact native step every 12th step to prevent secular drift across long runs */
+    if((All.NumCurrentTiStep % 12) == 0) {return false;}
 
     const Kokkos::DefaultExecutionSpace exec{};
 
@@ -1108,6 +1110,8 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
     if(!ml_op_cooling_standalone_enabled() || !h_indices || n_active <= 0 || !n_ood_out) {return false;}
     *n_ood_out = n_active;
     if(!g_cool_ctx.published_sa || g_cool_ctx.op_id < 0) {return false;}
+    /* Interleave 1 exact native step every 12th step to prevent secular drift across long runs */
+    if((All.NumCurrentTiStep % 12) == 0) {return false;}
 
     const auto t0 = std::chrono::steady_clock::now();
     MlModelIdentity id_cl{};
