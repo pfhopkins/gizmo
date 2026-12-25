@@ -45,6 +45,23 @@ static void sink_build_cohort_lookup()
 /* function for allocating temp BH data struc needed for feedback routines*/
 void sink_start(void)
 {
+    /* W60/W66B quiet-step admission: TimeBinCountSink[b] tracks exact local Type-5
+     * occupancy across all rebuild/timestep/wakeup/SF/FOF/merge_split writers. When no
+     * active timebin holds a Type-5 particle, certify zero local sinks with zero GPU
+     * launches, allocations, fences, or host active-list materialization, while still
+     * allocating the writable 1-row SinkTempInfo spare sentinel. */
+    long long active_sinks_est = 0;
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if(TimeBinActive[b]) {active_sinks_est += TimeBinCountSink[b];}
+    }
+    if(active_sinks_est == 0 && !gizmo_controlled_stop_local_reason()) {
+        N_active_loc_Sink = 0;
+        SinkTempInfo = (struct sink_temp_particle_data *) mymalloc("SinkTempInfo", sizeof(struct sink_temp_particle_data));
+        memset(&SinkTempInfo[0], 0, sizeof(struct sink_temp_particle_data));
+        sink_build_cohort_lookup();
+        return;
+    }
+
     StepActiveDeviceView sink_active;
     const bool sink_resident = step_borrow_active_device(sink_active);
     if(!sink_resident) {step_materialize_active();}

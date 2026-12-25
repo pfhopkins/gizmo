@@ -57,6 +57,7 @@ void TimestepBinState::load_totals()
 {
     memcpy(count, TimeBinCount, sizeof(count));
     memcpy(gas, TimeBinCountGas, sizeof(gas));
+    memcpy(sink, TimeBinCountSink, sizeof(sink));
 #ifdef GALSF
     memcpy(sfr, TimeBinSfr, sizeof(sfr));
 #endif
@@ -79,6 +80,7 @@ void TimestepBinState::store_totals() const
 {
     memcpy(TimeBinCount, count, sizeof(count));
     memcpy(TimeBinCountGas, gas, sizeof(gas));
+    memcpy(TimeBinCountSink, sink, sizeof(sink));
 #ifdef GALSF
     memcpy(TimeBinSfr, sfr, sizeof(sfr));
 #endif
@@ -750,6 +752,7 @@ static integertime process_wake_ups()
                 if(n == 0) {step_timebins_host_edit();}
 		TimeBinCount[binold]--;
 		if(P[idx_p].Type == 0) {TimeBinCountGas[binold]--;}
+		if(P[idx_p].Type == 5) {TimeBinCountSink[binold]--;}
 		prev = PrevInTimeBin[idx_p];
 		next = NextInTimeBin[idx_p];
 
@@ -772,6 +775,7 @@ static integertime process_wake_ups()
 		}
 		TimeBinCount[bin]++;
 		if(P[idx_p].Type == 0) {TimeBinCountGas[bin]++;}
+		if(P[idx_p].Type == 5) {TimeBinCountSink[bin]++;}
 		P[idx_p].TimeBin = bin;
 		NumForceUpdate++;
 		n++;

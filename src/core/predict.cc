@@ -37,6 +37,7 @@ static void reconstruct_timebins_host(int prefer_host)
     {
         TimeBinCount[bin] = 0;
         TimeBinCountGas[bin] = 0;
+        TimeBinCountSink[bin] = 0;
         FirstInTimeBin[bin] = -1;
         LastInTimeBin[bin] = -1;
 #ifdef GALSF
@@ -54,6 +55,7 @@ static void reconstruct_timebins_host(int prefer_host)
     struct TimeBinChunkState {
         int count[TIMEBINS];
         int count_gas[TIMEBINS];
+        int count_sink[TIMEBINS];
         int first[TIMEBINS];
         int last[TIMEBINS];
 #ifdef GALSF
@@ -89,6 +91,7 @@ static void reconstruct_timebins_host(int prefer_host)
             {
                 st.count[b] = 0;
                 st.count_gas[b] = 0;
+                st.count_sink[b] = 0;
                 st.first[b] = -1;
                 st.last[b] = -1;
 #ifdef GALSF
@@ -127,6 +130,7 @@ static void reconstruct_timebins_host(int prefer_host)
                     st.sfr[b] += (double) CellP[i].Sfr;
 #endif
                 }
+                if(tp == 5) {st.count_sink[b]++;}
 #ifdef SINK_PARTICLES
                 if(tp == 5)
                 {
@@ -159,8 +163,9 @@ static void reconstruct_timebins_host(int prefer_host)
                     PrevInTimeBin[st.first[bin]]      = LastInTimeBin[bin];
                     LastInTimeBin[bin]                = st.last[bin];
                 }
-                TimeBinCount[bin]    += st.count[bin];
-                TimeBinCountGas[bin] += st.count_gas[bin];
+                TimeBinCount[bin]     += st.count[bin];
+                TimeBinCountGas[bin]  += st.count_gas[bin];
+                TimeBinCountSink[bin] += st.count_sink[bin];
 #ifdef GALSF
                 TimeBinSfr[bin]      += st.sfr[bin];
 #endif
@@ -198,6 +203,8 @@ static void reconstruct_timebins_host(int prefer_host)
             TimeBinCount[bin]++;
             if(tp == 0)
                 TimeBinCountGas[bin]++;
+            if(tp == 5)
+                TimeBinCountSink[bin]++;
             
 #ifdef GALSF
             if(tp == 0)

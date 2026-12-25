@@ -1127,6 +1127,11 @@ extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *indices, int count)
     for(int n = 0; n < count; n++) {tsub_hbm_mirror_mark_dirty(indices[n]);}
 }
 
+extern "C" int tsub_hbm_mirror_is_valid(void)
+{
+    return g_tsub_hbm_c_valid ? 1 : 0;
+}
+
 static void tsub_hbm_free_unfenced(void)
 {
     if(g_tsub_hbm_p) { gizmo_gpu_free_device_unfenced(g_tsub_hbm_p); g_tsub_hbm_p = nullptr; }
@@ -1336,6 +1341,7 @@ static bool tsub_hbm_prepare_read_mirror(
 extern "C" void tsub_hbm_mirror_invalidate(void) {}
 extern "C" void tsub_hbm_mirror_mark_dirty(int) {}
 extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *, int) {}
+extern "C" int  tsub_hbm_mirror_is_valid(void) {return 0;}
 #endif
 #endif
 
@@ -2072,6 +2078,13 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         const bool reuse_sorted = reuse_neighbors && pair_starts_host
                                && g_substep_uploaded_sorted_rows == csr_rows && !need_rows_alloc;
         if(!borrow_rows && (!reuse_neighbors || (pair_starts_host && !reuse_sorted) || need_rows_alloc)) {
+            if(csr_rows > 0 && !active_host) {
+                if(!transport_subcycle_require_host_rows() || !gizmo_sym_active_indices) {
+                    hydro_substep_dev_cache_release();
+                    return;
+                }
+                active_host = gizmo_sym_active_indices;
+            }
             csr_regions[n_reg++] = {g_substep_dev_offsets, offsets_host, off_bytes};
             csr_regions[n_reg++] = {g_substep_dev_active, active_host, act_bytes};
         }
@@ -6576,7 +6589,7 @@ static bool transport_level_reserve_host_result(size_t host_count)
 int transport_level_gpu_begin(const int *active, const int64_t *offsets, const int *neighbors,
                               int rows, int64_t pairs, int slots,
                               const struct gpu_neighbor_list_t *dev_csr,
-                              int tdt_already_computed)
+                              int tdt_already_computed, int force_dev_csr)
 {
     hydro_substep_dev_cache_clear_uploaded_csr();
     const bool hbm_discrete = !gizmo_gpu_memory_is_host_coherent();
@@ -6585,7 +6598,7 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
                            && dev_csr->num_active == rows && dev_csr->total_pairs == pairs;
     if(rows <= 0 || slots <= 0 || gizmo_gpu_default_space_is_host()
        || !gizmo_particle_storage_device_reads_in_place()
-       || !((hbm_discrete && rows >= 256)
+       || !((hbm_discrete && (rows >= 256 || (force_dev_csr && have_dev_csr)))
             || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, rows))) {return 0;}
 
     const int ghosts = ghost_get_num_ghosts(), ghost_base = ghost_get_num_local();
@@ -9915,6 +9928,15 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             if(defer_out_dl || scatter_on_device) {
                 /* The kick consumes device output or the rates are already in CellP. */
             } else if(use_direct_cellp) {
+#ifdef TRANSPORT_SUBCYCLE
+                if(num_active > 0 && !active_indices_host) {
+                    if(!transport_subcycle_require_host_rows() || !gizmo_sym_active_indices) {
+                        fail_first_compact("hydro_evaluate_gpu: host rows unavailable for direct CellP scatter");
+                        return;
+                    }
+                    active_indices_host = gizmo_sym_active_indices;
+                }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_active))
 #endif
@@ -9977,6 +9999,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     if(!gizmo_sym_ensure_host_csr()) {finish_wakeup_cleanup(true); return;}
                     csr_neighbors_host = gizmo_sym_neighbor_list.neighbors;
                 }
+#ifdef TRANSPORT_SUBCYCLE
+                if(num_active > 0 && !active_indices_host) {
+                    if(!transport_subcycle_require_host_rows() || !gizmo_sym_active_indices) {finish_wakeup_cleanup(true); return;}
+                    active_indices_host = gizmo_sym_active_indices;
+                }
+#endif
                 int need_wakeup_host = 0;
                 const struct transport_level_rows klevels = levels;
                 constexpr int WK_CHUNK = 4096;
@@ -10010,6 +10038,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     if(!gizmo_sym_ensure_host_csr()) {finish_wakeup_cleanup(true); return;}
                     csr_neighbors_host = gizmo_sym_neighbor_list.neighbors;
                 }
+#ifdef TRANSPORT_SUBCYCLE
+                if(num_active > 0 && !active_indices_host) {
+                    if(!transport_subcycle_require_host_rows() || !gizmo_sym_active_indices) {finish_wakeup_cleanup(true); return;}
+                    active_indices_host = gizmo_sym_active_indices;
+                }
+#endif
                 int need_wakeup_host = 0;
                 const int *wk_ptr = wakeup_rows.data();
                 const struct transport_level_rows klevels = levels;
@@ -10213,6 +10247,15 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 return;
             }
             if(use_direct_cellp) {
+#ifdef TRANSPORT_SUBCYCLE
+                if(num_active > 0 && !active_indices_host) {
+                    if(!transport_subcycle_require_host_rows() || !gizmo_sym_active_indices) {
+                        recover_cached_substep("hydro_evaluate_gpu: host rows unavailable for cached CellP scatter");
+                        return;
+                    }
+                    active_indices_host = gizmo_sym_active_indices;
+                }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_active))
 #endif
@@ -10279,6 +10322,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
     double *d_ismdc = nullptr;
     const int n_ismdc = NUM_ISMDUSTCHEM_PASSIVE_SCALARS;
     if(n_ismdc > 0 && num_active > 0) {
+#ifdef TRANSPORT_SUBCYCLE
+        if(!active_indices_host) {
+            if(!transport_subcycle_require_host_rows() || !gizmo_sym_active_indices) {return;}
+            active_indices_host = gizmo_sym_active_indices;
+        }
+#endif
         double *ismdc_host = new double[(size_t)num_active * n_ismdc];
         for(int aa = 0; aa < num_active; aa++) {
             int ii = active_indices_host[aa];
@@ -10324,6 +10373,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         if(!gizmo_sym_ensure_host_csr()) {return;}
         csr_neighbors_host = gizmo_sym_neighbor_list.neighbors;
     }
+#ifdef TRANSPORT_SUBCYCLE
+    if((host_zero_copy || !use_dev_csr) && num_active > 0 && !active_indices_host) {
+        if(!transport_subcycle_require_host_rows() || !gizmo_sym_active_indices) {return;}
+        active_indices_host = gizmo_sym_active_indices;
+    }
+#endif
     const int64_t *pair_starts = nullptr;
     int64_t *d_offsets = nullptr;
     int *d_neighbors = nullptr;
@@ -11396,6 +11451,10 @@ bool transport_gradients_evaluate_gpu(
     if(!use_dev_csr && csr_total_pairs > 0 && !csr_neighbors_host) {
         if(!gizmo_sym_ensure_host_csr()) {return false;}
         csr_neighbors_host = gizmo_sym_neighbor_list.neighbors;
+    }
+    if((host_zero_copy || !use_dev_csr) && num_active > 0 && !active_indices_host) {
+        if(!transport_subcycle_require_host_rows() || !gizmo_sym_active_indices) {return false;}
+        active_indices_host = gizmo_sym_active_indices;
     }
     int64_t *d_offsets = nullptr;
     int *d_neighbors = nullptr;

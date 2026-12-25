@@ -120,10 +120,13 @@ bool step_active_already_drifted(const int *active_ids_dev, int n_active, intege
 void step_note_active_drifted(const int *active_ids_dev, int n_active, integertime time1);
 }
 
+void step_release_sink_filter_scratch();
+
 void gpu_drift_workspace_release(void)
 {
     step_release_lists();
     step_release_wakeups();
+    step_release_sink_filter_scratch();
     if(g_drift_inplace_idx || g_drift_in_idx_dev || g_drift_need_idx_dev) {
         Kokkos::fence();
     }
@@ -1336,19 +1339,20 @@ void scatter_bin_members(const int *ids, int count, const int *base,
     const auto bins = membership;
     const int team_size = gizmo_gpu_default_space_is_host() ? 1 : 64;
     constexpr int mask_size = TIMEBINS * bin_tile_words;
-    constexpr int scratch_words = mask_size + bin_tile_size + (Rebuild ? TIMEBINS : 0);
+    constexpr int scratch_words = mask_size + bin_tile_size + (Rebuild ? 2 * TIMEBINS : 0);
     Kokkos::parallel_for("timebin_tile_histogram", Team(tiles, team_size).set_scratch_size(0, Kokkos::PerTeam(Scratch::shmem_size(scratch_words))),
         KOKKOS_LAMBDA(const Team::member_type &team) {
             Scratch scratch(team.team_scratch(0), scratch_words);
             auto *mask = scratch.data();
             auto *keys = mask + mask_size;
             auto *gas = keys + bin_tile_size;
+            auto *sink = gas + TIMEBINS;
             const int tile = team.league_rank();
             const int start = tile * bin_tile_size;
             const int n = IMIN(bin_tile_size, count - start);
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, mask_size), [&](int k) {mask[k] = 0;});
             if constexpr(Rebuild) {
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, TIMEBINS), [&](int b) {gas[b] = 0;});
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, TIMEBINS), [&](int b) {gas[b] = 0; sink[b] = 0;});
             }
             team.team_barrier();
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n), [&](int k) {
@@ -1357,7 +1361,7 @@ void scatter_bin_members(const int *ids, int count, const int *base,
                 int flags = 0;
                 if(Rebuild) {
                     if(b < 0 || b >= TIMEBINS) {
-                        Kokkos::atomic_store(summary + 2 * TIMEBINS + 1, 1);
+                        Kokkos::atomic_store(summary + 3 * TIMEBINS + 1, 1);
                         b = 0;
                     }
                     const int type = p[i].Type;
@@ -1365,6 +1369,7 @@ void scatter_bin_members(const int *ids, int count, const int *base,
                             | (p[i].Mass > 0 ? bin_positive_flag : 0);
                     if(rebuild_wakeup && p[i].wakeup != 0) {flags |= bin_wakeup_flag;}
                     if(type == 0) {Kokkos::atomic_add(&gas[b], 1u);}
+                    if(type == 5) {Kokkos::atomic_add(&sink[b], 1u);}
                 }
                 keys[k] = b + bin_key_stride * flags;
                 Kokkos::atomic_fetch_or(&mask[b * bin_tile_words + k / 32], 1u << (k % 32));
@@ -1386,7 +1391,8 @@ void scatter_bin_members(const int *ids, int count, const int *base,
                     for(int w = 0; w < bin_tile_words; ++w) {sum += Kokkos::Experimental::popcount_builtin(mask[b * bin_tile_words + w]);}
                     counts[size_t(b) * tiles + tile] = sum;
                     if(Rebuild) {
-                        if(gas[b]) {Kokkos::atomic_add(summary + TIMEBINS + 1 + b, int(gas[b]));}
+                        if(gas[b])  {Kokkos::atomic_add(summary + TIMEBINS + 1 + b, int(gas[b]));}
+                        if(sink[b]) {Kokkos::atomic_add(summary + 2 * TIMEBINS + 1 + b, int(sink[b]));}
                     }
                 });
             }
@@ -1558,8 +1564,8 @@ try
     active_drifted_current = false;
 
     const int n = NumPart, tiles = n / bin_tile_size + (n % bin_tile_size != 0);
-    // Bin offsets (including the terminal offset), gas counts, and one invalid-bin flag.
-    constexpr int summary_words = 2 * TIMEBINS + 2;
+    // Bin offsets (including the terminal offset), gas counts, sink counts, and one invalid-bin flag.
+    constexpr int summary_words = 3 * TIMEBINS + 2;
     if(!reset_bin_storage() || !reserve_bin_partition(n) ||
        !bin_rebuild_summary.reserve(summary_words, "timebin_rebuild_summary")) {return false;}
     using IntView = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
@@ -1582,12 +1588,13 @@ try
     scatter_bin_members<true>(nullptr, n, BinRanges{}.offset, summary, wake.dirty != nullptr);
     int host[summary_words];
     if(!gizmo_gpu_copy_from_device_staged(host, summary, sizeof(host))) {return false;}
-    if(host[2 * TIMEBINS + 1]) {
+    if(host[3 * TIMEBINS + 1]) {
         gizmo_fatal_fast_exit(7726, "invalid particle bin during device reconstruction");
     }
     for(int b = 0; b < TIMEBINS; ++b) {
         TimeBinCount[b] = host[b + 1] - host[b];
         TimeBinCountGas[b] = host[TIMEBINS + 1 + b];
+        TimeBinCountSink[b] = host[2 * TIMEBINS + 1 + b];
     }
     resize_bin_pages(TimeBinCount);
     const auto bins = membership;
@@ -3329,6 +3336,74 @@ int gizmo_gpu_sfr_evaluate_active(const int *active_list, int n_active, unsigned
  * on GPU and stably compacts the small subset of active sinks in exact
  * ActiveParticleList order, avoiding host-fabric sweeps over millions of P[].
  * ========================================================================= */
+#ifdef SINK_PARTICLES
+namespace {
+struct GpuSinkFilterScratch {
+    int *d_in = nullptr;
+    int *d_out = nullptr;
+    unsigned char *d_flags = nullptr;
+    int *d_count = nullptr;
+    int cap_in = 0;
+    int cap_out = 0;
+
+    void release()
+    {
+        if(d_count) {gizmo_gpu_free_device_unfenced(d_count); d_count = nullptr;}
+        if(d_flags) {gizmo_gpu_free_device_unfenced(d_flags); d_flags = nullptr;}
+        if(d_out)   {gizmo_gpu_free_device_unfenced(d_out);   d_out = nullptr;}
+        if(d_in)    {gizmo_gpu_free_device_unfenced(d_in);    d_in = nullptr;}
+        cap_in = 0;
+        cap_out = 0;
+    }
+
+    bool reserve(int n_active, bool need_in)
+    {
+        if(!d_count) {
+            d_count = (int *)gizmo_gpu_alloc_device(sizeof(int), "sink_filt_cnt");
+            if(!d_count) {return false;}
+        }
+        if(n_active > cap_out) {
+            const int want = (cap_out > 0 && n_active < cap_out * 2) ? (cap_out * 2) : n_active;
+            int *new_out = (int *)gizmo_gpu_alloc_device((size_t)want * sizeof(int), "sink_filt_out");
+            unsigned char *new_flags = new_out ? (unsigned char *)gizmo_gpu_alloc_device((size_t)want * sizeof(unsigned char), "sink_filt_flags") : nullptr;
+            if(!new_flags) {
+                if(new_out) {gizmo_gpu_free_device_unfenced(new_out);}
+                return false;
+            }
+            if(d_out || d_flags) {
+                try { Kokkos::DefaultExecutionSpace().fence("sink_filt_grow"); } catch(...) {}
+                if(d_flags) {gizmo_gpu_free_device_unfenced(d_flags);}
+                if(d_out)   {gizmo_gpu_free_device_unfenced(d_out);}
+            }
+            d_out = new_out;
+            d_flags = new_flags;
+            cap_out = want;
+        }
+        if(need_in && n_active > cap_in) {
+            const int want = (cap_in > 0 && n_active < cap_in * 2) ? (cap_in * 2) : n_active;
+            int *new_in = (int *)gizmo_gpu_alloc_device((size_t)want * sizeof(int), "sink_filt_in");
+            if(!new_in) {return false;}
+            if(d_in) {
+                try { Kokkos::DefaultExecutionSpace().fence("sink_filt_in_grow"); } catch(...) {}
+                gizmo_gpu_free_device_unfenced(d_in);
+            }
+            d_in = new_in;
+            cap_in = want;
+        }
+        return true;
+    }
+};
+GpuSinkFilterScratch g_sink_filter_scratch;
+} // namespace
+#endif
+
+void step_release_sink_filter_scratch()
+{
+#ifdef SINK_PARTICLES
+    g_sink_filter_scratch.release();
+#endif
+}
+
 int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **sinks_out, int *n_sinks_out)
 {
     if(sinks_out) {*sinks_out = NULL;}
@@ -3348,16 +3423,11 @@ int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **si
         && (active_list == NULL || active_list == ActiveParticleList.data());
     if(!borrowed_sink && !active_list) {return 0;}
 
-    int *d_in = borrowed_sink ? NULL : (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sink_filt_in");
-    int *d_out = (borrowed_sink || d_in) ? (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sink_filt_out") : NULL;
-    unsigned char *d_flags = d_out ? (unsigned char *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(unsigned char), "sink_filt_flags") : NULL;
-    int *d_count = d_flags ? (int *) gizmo_gpu_alloc_device(sizeof(int), "sink_filt_cnt") : NULL;
-    if(!d_count) {
-        if(d_flags) {gizmo_gpu_free_device(d_flags);}
-        if(d_out)   {gizmo_gpu_free_device(d_out);}
-        if(d_in)    {gizmo_gpu_free_device(d_in);}
-        return 0;
-    }
+    if(!g_sink_filter_scratch.reserve(n_active, !borrowed_sink)) {return 0;}
+    int *d_in = borrowed_sink ? NULL : g_sink_filter_scratch.d_in;
+    int *d_out = g_sink_filter_scratch.d_out;
+    unsigned char *d_flags = g_sink_filter_scratch.d_flags;
+    int *d_count = g_sink_filter_scratch.d_count;
 
     const Kokkos::DefaultExecutionSpace exec;
     const struct particle_data *kp = P;
@@ -3418,11 +3488,6 @@ int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **si
         ok = false;
     }
 
-    gizmo_gpu_free_device(d_count);
-    gizmo_gpu_free_device(d_flags);
-    gizmo_gpu_free_device(d_out);
-    if(d_in) {gizmo_gpu_free_device(d_in);}
-
     if(!ok) {
         free(h_sinks);
         return 0;
@@ -3443,10 +3508,24 @@ int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int 
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
     (void)active_list; (void)n_active; return 0;
 #else
+    if(n_active <= 0 || !cands_out || !n_cands_out || !P) {return 0;}
+#ifndef GALSF_FB_MECHANICAL_SNE_SPAWN
+    {
+        long long active_sinks_est = 0;
+        for(int b = 0; b < TIMEBINS; ++b) {
+            if(TimeBinActive[b]) {active_sinks_est += TimeBinCountSink[b];}
+        }
+        if(active_sinks_est == 0 && !gizmo_controlled_stop_local_reason()) {
+            *cands_out = NULL;
+            *n_cands_out = 0;
+            return 1;
+        }
+    }
+#endif
     const bool allow_discrete_spawn = step_discrete_particle_storage()
         && n_active >= 256
         && All.GPUParticleLoopOffloadMinCount != INT_MAX;
-    if(n_active <= 0 || !cands_out || !n_cands_out || !P || !gizmo_particle_storage_is_device_resident() ||
+    if(!gizmo_particle_storage_is_device_resident() ||
        (!allow_discrete_spawn
         && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_active))) {return 0;}
     StepActiveDeviceView spawn_active;
@@ -3454,16 +3533,11 @@ int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int 
         && step_borrow_active_device(spawn_active) && spawn_active.count == n_active
         && (active_list == NULL || active_list == ActiveParticleList.data());
     if(!borrowed_spawn && !active_list) {return 0;}
-    int *d_in = borrowed_spawn ? NULL : (int *)gizmo_gpu_alloc_device((size_t)n_active*sizeof(int), "spawn_filt_in");
-    int *d_out = (borrowed_spawn || d_in) ? (int *)gizmo_gpu_alloc_device((size_t)n_active*sizeof(int), "spawn_filt_out") : NULL;
-    unsigned char *d_flags = d_out ? (unsigned char *)gizmo_gpu_alloc_device((size_t)n_active, "spawn_filt_flags") : NULL;
-    int *d_count = d_flags ? (int *)gizmo_gpu_alloc_device(sizeof(int), "spawn_filt_count") : NULL;
-    if(!d_count) {
-        if(d_flags) {gizmo_gpu_free_device(d_flags);}
-        if(d_out)   {gizmo_gpu_free_device(d_out);}
-        if(d_in)    {gizmo_gpu_free_device(d_in);}
-        return 0;
-    }
+    if(!g_sink_filter_scratch.reserve(n_active, !borrowed_spawn)) {return 0;}
+    int *d_in = borrowed_spawn ? NULL : g_sink_filter_scratch.d_in;
+    int *d_out = g_sink_filter_scratch.d_out;
+    unsigned char *d_flags = g_sink_filter_scratch.d_flags;
+    int *d_count = g_sink_filter_scratch.d_count;
     const Kokkos::DefaultExecutionSpace exec; const struct particle_data *kp = P; int *h_out = NULL, h_count = 0; bool ok = false;
     const int *ids = borrowed_spawn ? spawn_active.ids : d_in;
     try {
@@ -3485,11 +3559,22 @@ int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int 
                           Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count));
         exec.fence("gpu_spawn_filter_count");
         if(h_count >= 0 && h_count <= n_active) {
-            if(h_count > 0) {h_out = (int *)malloc((size_t)h_count*sizeof(int)); if(h_out) Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_out, h_count), Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out, h_count));}
-            exec.fence("gpu_spawn_filter_d2h"); ok = (h_count == 0 || h_out) && !gizmo_gpu_check_last_error("gpu_spawn_filter", n_active, 0);
+            if(h_count > 0) {
+                h_out = (int *)malloc((size_t)h_count*sizeof(int));
+                if(h_out) {
+                    Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_out, h_count),
+                                      Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out, h_count));
+                    exec.fence("gpu_spawn_filter_d2h");
+                    ok = !gizmo_gpu_check_last_error("gpu_spawn_filter", n_active, 0);
+                }
+            } else {
+                ok = !gizmo_gpu_check_last_error("gpu_spawn_filter", n_active, 0);
+            }
         }
-    } catch(...) {ok = false;}
-    gizmo_gpu_free_device(d_count); gizmo_gpu_free_device(d_flags); gizmo_gpu_free_device(d_out); if(d_in) {gizmo_gpu_free_device(d_in);}
+    } catch(...) {
+        try { exec.fence("gpu_spawn_filter_err"); } catch(...) {}
+        ok = false;
+    }
     if(!ok) {free(h_out); return 0;} *cands_out = h_out; *n_cands_out = h_count; return 1;
 #endif
 }

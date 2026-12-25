@@ -549,6 +549,7 @@ void star_formation_parent_routine(void)
                         P[i].ForceSoftening = compute_force_softening_kernel_radius(i); /* the cached softening still holds the gas cell's; the sink radius below must see the new type's */
                         force_tree_note_type_presence(i);  /* the element's type is final here, so tell the standing tree before anything walks it looking for that type */
                         TimeBinCountGas[P[i].TimeBin]--;
+                        if(P[i].Type == 5) {TimeBinCountSink[P[i].TimeBin]++;}
                         num_sink_formed++;
                         Stars_converted++;
                         stars_converted++;
@@ -660,6 +661,7 @@ void star_formation_parent_routine(void)
                             { P[i_star].Type = 5; }
                             P[i_star].ForceSoftening = compute_force_softening_kernel_radius(i_star); /* the cached softening still holds the gas cell's; the sink radius below must see the new type's */
                             force_tree_note_type_presence(i_star);  /* the element's type is final here, so tell the standing tree before anything walks it looking for that type */
+                            if(P[i_star].Type == 5) {TimeBinCountSink[P[i_star].TimeBin]++;}
                             num_sink_formed++;
                             P[i_star].Sink_Mass = DMAX(All.SeedSinkMass, DMIN(0.5*P[i_star].Mass , 0.01/UNIT_MASS_IN_SOLAR)); // if desired to make this appreciable fraction of particle mass, please do so in params file
                             P[i_star].Sink_Formation_Mass = P[i_star].Mass; // save the mass we had at the time of sink formation, because we will use this later to understand how the sink has grown

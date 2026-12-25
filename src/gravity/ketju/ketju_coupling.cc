@@ -205,6 +205,8 @@ static void ketju_move_to_bin(int i, int bin)
     const int old = P[i].TimeBin, prev = PrevInTimeBin[i], next = NextInTimeBin[i];
     if(bin == old) {return;}
     TimeBinCount[old]--;
+    if(P[i].Type == 0) {TimeBinCountGas[old]--;}
+    if(P[i].Type == 5) {TimeBinCountSink[old]--;}
     if(FirstInTimeBin[old] == i) {FirstInTimeBin[old] = next;}
     if(LastInTimeBin[old] == i) {LastInTimeBin[old] = prev;}
     if(prev >= 0) {NextInTimeBin[prev] = next;}
@@ -212,6 +214,8 @@ static void ketju_move_to_bin(int i, int bin)
     if(TimeBinCount[bin] > 0) {PrevInTimeBin[i] = LastInTimeBin[bin]; NextInTimeBin[LastInTimeBin[bin]] = i; NextInTimeBin[i] = -1; LastInTimeBin[bin] = i;}
     else {FirstInTimeBin[bin] = LastInTimeBin[bin] = i; PrevInTimeBin[i] = NextInTimeBin[i] = -1;}
     TimeBinCount[bin]++;
+    if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
+    if(P[i].Type == 5) {TimeBinCountSink[bin]++;}
     P[i].TimeBin = bin;
     P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
 }

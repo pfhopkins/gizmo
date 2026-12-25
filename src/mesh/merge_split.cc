@@ -2571,6 +2571,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             TimeBinCountGas[P[idx].TimeBin]--;
             count_gaselim++;
         } else if(P[idx].Type == 5) {
+            TimeBinCountSink[P[idx].TimeBin]--;
             count_sink_elim++;
         }
         TimeBinCount[P[idx].TimeBin]--;
@@ -2616,6 +2617,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     TimeBinCountGas[m.timebin]--;
                     count_gaselim++;
                 } else if(m.type == 5) {
+                    TimeBinCountSink[m.timebin]--;
                     count_sink_elim++;
                 }
                 TimeBinCount[m.timebin]--;
@@ -2753,6 +2755,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                         TimeBinCountGas[m.timebin]--;
                         count_gaselim++;
                     } else if(m.type == 5) {
+                        TimeBinCountSink[m.timebin]--;
                         count_sink_elim++;
                     }
                     TimeBinCount[m.timebin]--;

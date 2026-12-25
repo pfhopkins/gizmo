@@ -19,6 +19,8 @@ void transport_subcycle_prepare_topology(void); /* build active list + ghost poo
 extern "C" void tsub_hbm_mirror_invalidate(void);
 extern "C" void tsub_hbm_mirror_mark_dirty(int index);
 extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *indices, int count);
+extern "C" int  tsub_hbm_mirror_is_valid(void);
+bool transport_subcycle_require_host_rows(void);
 int transport_subcycle_round_step(void);        /* the sub-step loop advances by this (> 1 only with per-cell levels, where the skipped sub-steps update no cell on any rank) */
 
 /* the number of sub-steps of length <= tdt that a step dt_hydro needs, at most n_cap (1 if tdt is unset or >= dt_hydro) */

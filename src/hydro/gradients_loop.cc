@@ -1572,6 +1572,7 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
 #endif
         (void)device_opacity;
 #if (defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)) || (defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED))
+        if(!transport_subcycle_require_host_rows()) {return;}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
@@ -1592,6 +1593,7 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
     return;
 #else
     (void)grad_weights; (void)grad_weight_pairs; (void)run_on_host;
+    if(n_rows > 0 && !transport_subcycle_require_host_rows()) {return;}
     g_transport_grad_passer.resize((size_t)(n_rows > 0 ? n_rows : 1));
     struct transport_gradient_passer *passer = g_transport_grad_passer.data();
 #ifdef _OPENMP

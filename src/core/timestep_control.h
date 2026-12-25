@@ -31,7 +31,7 @@ void step_transport_timestep_bounds(const StepActiveDeviceView &active, double &
 
 // The device updates the MPI-facing counters independently of the legacy links.
 struct TimestepBinState {
-    int count[TIMEBINS], gas[TIMEBINS], first[TIMEBINS], last[TIMEBINS];
+    int count[TIMEBINS], gas[TIMEBINS], sink[TIMEBINS], first[TIMEBINS], last[TIMEBINS];
 #ifdef GALSF
     double sfr[TIMEBINS];
 #endif
@@ -60,6 +60,7 @@ struct TimestepBinState {
             }
 #endif
         }
+        if(type == 5) {--sink[old];}
 #ifdef SINK_PARTICLES
         if(type == 5 && transfer_totals) {
             sink_mass[old] -= p[i].Sink_Mass;
@@ -90,6 +91,7 @@ struct TimestepBinState {
         }
         ++count[target];
         if(type == 0) {++gas[target];}
+        if(type == 5) {++sink[target];}
         p[i].TimeBin = target;
     }
 };
@@ -112,6 +114,10 @@ KOKKOS_INLINE_FUNCTION void step_move_timebin(TimestepBinState &bins, int i, int
             Kokkos::atomic_add(&bins.sfr[target], (double)cell[i].Sfr);
         }
 #endif
+    }
+    if(type == 5) {
+        Kokkos::atomic_add(&bins.sink[old], -1);
+        Kokkos::atomic_add(&bins.sink[target], 1);
     }
 #ifdef SINK_PARTICLES
     if(type == 5 && transfer_totals) {

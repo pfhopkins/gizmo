@@ -7568,7 +7568,7 @@ int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int
         ? (All.GPUParticleLoopOffloadMinCount != INT_MAX)
         : ((!gizmo_gpu_memory_is_host_coherent() ? (n_act >= 256) : true)
            && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act));
-    if(n_act <= 0 || !active || !offload_ok
+    if(n_act <= 0 || !offload_ok
        || !gizmo_particle_storage_device_reads_in_place()
        || gizmo_particle_storage_is_host_resident()
        || gizmo_gpu_default_space_is_host()
@@ -7580,7 +7580,8 @@ int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int
                                                nullptr, nullptr, nullptr, nullptr);
         if(dev_active && csr_rows == n_act) {
             /* hydro_substep_dev_cache_acquire() populates dev_active after transport_level_assign()
-             * sorts gizmo_sym_active_indices, so dev_active matches post-sort row order exactly.
+             * sorts gizmo_sym_active_indices (or directly from the borrowed native CSR on one-round
+             * steps without host-row download), so dev_active matches row order exactly.
              * Resolve the live pointer at each launch so any direct CSR release can never dangle. */
             g_tsub_inplace_borrow_dev_csr = 1;
             g_tsub_inplace_active_n = n_act;
@@ -7588,6 +7589,10 @@ int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int
             return 1;
         }
     }
+    const bool copy_from_dev_csr = (!active && can_borrow_dev_csr
+        && gizmo_sym_neighbor_list_device.d_active
+        && gizmo_sym_neighbor_list_device.num_active == n_act);
+    if(!active && !copy_from_dev_csr) {return 0;}
     if(n_act > g_tsub_inplace_active_cap) {
         int *next = (int *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(int), "tsub_inplace_active");
         if(!next) {return 0;}
@@ -7595,10 +7600,19 @@ int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int
         g_tsub_inplace_active_device = next;
         g_tsub_inplace_active_cap = n_act;
     }
-    /* The host list is reused and transport_level_sort_rows may permute it in
-     * place between macro-steps; prepare() is called once at sub-step 0 (or after
-     * a mid-subcycle rebuild), so this is one H2D copy when CSR borrow is unavailable. */
-    if(!gizmo_gpu_copy_to_device_staged(g_tsub_inplace_active_device, active, (size_t)n_act * sizeof(int))) {return 0;}
+    if(copy_from_dev_csr) {
+        try {
+            Kokkos::DefaultExecutionSpace exec;
+            Kokkos::deep_copy(exec,
+                Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_tsub_inplace_active_device, (size_t)n_act),
+                Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(gizmo_sym_neighbor_list_device.d_active, (size_t)n_act));
+        } catch(...) {return 0;}
+    } else {
+        /* The host list is reused and transport_level_sort_rows may permute it in
+         * place between macro-steps; prepare() is called once at sub-step 0 (or after
+         * a mid-subcycle rebuild), so this is one H2D copy when CSR borrow is unavailable. */
+        if(!gizmo_gpu_copy_to_device_staged(g_tsub_inplace_active_device, active, (size_t)n_act * sizeof(int))) {return 0;}
+    }
     g_tsub_inplace_active_n = n_act;
     g_tsub_inplace_kick_valid = 1;
     return 1;
