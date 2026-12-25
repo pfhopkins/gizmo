@@ -1197,10 +1197,8 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
         if(!changed) {break;}
     }
 
-    const int cool_stride = std::max(1, n_pow2 / 4);
     std::vector<uint8_t> act((size_t)n_core, 0u);
     std::vector<double>  cdt((size_t)n_core, 0.0);
-    std::vector<double>  cool_dt((size_t)n_core, 0.0);
     std::vector<double>  reg_dE((size_t)n_core * (size_t)N_RT_FREQ_BINS, 0.0);
     std::vector<double>  reg_dF((size_t)n_core * (size_t)N_RT_FREQ_BINS * 3u, 0.0);
     std::vector<double>  reg_dE_irT((size_t)n_core, 0.0);
@@ -1266,11 +1264,11 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             }
         }
 
-        const bool do_cool_now = (((step + 1) % cool_stride) == 0) || (step == n_pow2 - 1);
-        rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, cdt, do_cool_now,
+        /* Exact native per-cell active-kick synchronization: every kicked cell (act[i]==1, cdt[i]=stride[i]*dt_base)
+         * runs driftkick AND immediately updates cooling/photoionization + Rad_Kappa on that exact same substep
+         * (matching native run.cc ActiveParticleList ordering so neutral Rad_Kappa[H0] never lags across substeps!). */
+        rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, cdt, /*refresh_all_kappas=*/false,
                                           dv_rad_accum, floor_added_band);
-        /* Match native transport_subcycle.cc:2243-2247: kicked cells sync Pred = conserved;
-         * deferred coarse cells keep Pred equal to their conserved Rad_E_gamma until they kick. */
         for(int i = 0; i < n_core; i++) {
             if(act[(size_t)i]) {
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -1282,50 +1280,46 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             }
         }
 
-        if(do_cool_now) {
-            const int steps_covered = (step == n_pow2 - 1)
-                                    ? ((n_pow2 - 1) % cool_stride + 1)
-                                    : cool_stride;
-            const double dt_c = (double)steps_covered * dt_base;
-            std::fill(cool_dt.begin(), cool_dt.end(), dt_c);
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
-            if(!ml_rt_chem_step_scratch_cells(n_core, P_sub, C_sub, cool_dt.data())) {return -1;}
+        if(!ml_rt_chem_step_scratch_cells(n_core, P_sub, C_sub, cdt.data())) {return -1;}
 #endif
 #ifdef COOLING
-            for(int i = 0; i < n_core; i++) {
-                for(int d = 0; d < 3; d++) {v_pre_cool[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
-                C_sub[i].DtInternalEnergy = (i < (int)du_hydro_rate.size()) ? (MyFloat)du_hydro_rate[(size_t)i] : (MyFloat)0;
+        for(int i = 0; i < n_core; i++) {
+            if(!act[(size_t)i]) {continue;}
+            for(int d = 0; d < 3; d++) {v_pre_cool[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
+            C_sub[i].DtInternalEnergy = (i < (int)du_hydro_rate.size()) ? (MyFloat)du_hydro_rate[(size_t)i] : (MyFloat)0;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                C_sub[i].GravWorkTerm = {};
+            C_sub[i].GravWorkTerm = {};
 #endif
 #ifndef COOLING_OPERATOR_SPLIT
-                C_sub[i].CoolingIsOperatorSplitThisTimestep = 0;
-#endif
-            }
-            if(!ml_cooling_step_scratch_cells(n_core, P_sub, C_sub, cool_dt.data())) {return -1;}
-            for(int i = 0; i < n_core; i++) {
-                if(dv_rad_accum) {
-                    for(int d = 0; d < 3; d++) {
-                        dv_rad_accum[(size_t)i * 3u + (size_t)d] += (double)P_sub[i].Vel[d] - v_pre_cool[(size_t)i * 3u + (size_t)d];
-                    }
-                }
-                C_sub[i].DtInternalEnergy = 0;
-                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                    C_sub[i].Rad_Kappa[kf] = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
-                }
-            }
-#else
-            /* Adiabatic RT-only build (!COOLING): explicitly advance hydro PdV/shock work so it is never dropped */
-            for(int i = 0; i < n_core; i++) {
-                if(i < (int)du_hydro_rate.size()) {
-                    const double u_next = std::max((double)All.MinEgySpec,
-                                                   (double)C_sub[i].InternalEnergy + du_hydro_rate[(size_t)i] * dt_c);
-                    C_sub[i].InternalEnergy     = (MyFloat)u_next;
-                    C_sub[i].InternalEnergyPred = (MyFloat)u_next;
-                }
-            }
+            C_sub[i].CoolingIsOperatorSplitThisTimestep = 0;
 #endif
         }
+        if(!ml_cooling_step_scratch_cells(n_core, P_sub, C_sub, cdt.data())) {return -1;}
+        for(int i = 0; i < n_core; i++) {
+            if(!act[(size_t)i]) {continue;}
+            if(dv_rad_accum) {
+                for(int d = 0; d < 3; d++) {
+                    dv_rad_accum[(size_t)i * 3u + (size_t)d] += (double)P_sub[i].Vel[d] - v_pre_cool[(size_t)i * 3u + (size_t)d];
+                }
+            }
+            C_sub[i].DtInternalEnergy = 0;
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                C_sub[i].Rad_Kappa[kf] = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
+            }
+        }
+#else
+        /* Adiabatic RT-only build (!COOLING): explicitly advance hydro PdV/shock work so it is never dropped */
+        for(int i = 0; i < n_core; i++) {
+            if(!act[(size_t)i]) {continue;}
+            if(i < (int)du_hydro_rate.size()) {
+                const double u_next = std::max((double)All.MinEgySpec,
+                                               (double)C_sub[i].InternalEnergy + du_hydro_rate[(size_t)i] * cdt[(size_t)i]);
+                C_sub[i].InternalEnergy     = (MyFloat)u_next;
+                C_sub[i].InternalEnergyPred = (MyFloat)u_next;
+            }
+        }
+#endif
     }
     return n_pow2;
 }
@@ -2366,8 +2360,10 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         rt_build_csr_graph(P_sub, n_core_glob, n_tot, graph);
         if(seg > 0) {
             rt_recompute_compact_density_nvt(P_sub, C_sub, graph);
-            rt_recompute_source_kernel_sums(P_sub, C_sub, n_core_glob, glob_srcs);
         }
+        /* Always refresh source kernel normalizations on EVERY segment (incl. seg==0) so promoted
+         * moving/orbiting stars whose native density() was suppressed never use stale h_sum! */
+        rt_recompute_source_kernel_sums(P_sub, C_sub, n_core_glob, glob_srcs);
 
         std::vector<double> src_rates;
         compute_cell_src_rates(src_rates);
@@ -2553,16 +2549,17 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 }
 
                 if(all_bands_ok) {
-                    /* Native single-owner absorption, IR re-emission, flux damping & Eddington update */
-                    rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core_glob, all_act, all_dt,
-                                                      /*refresh_all_kappas=*/true, dv_rad.data(), floor_added);
-#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
-                    if(!ml_rt_chem_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data())) {
-                        all_bands_ok = false; break;
-                    }
-#endif
+                    /* Coupled stiff photoionization + cooling -> driftkick absorption ordering for macro-steps:
+                     * Set midpoint transported Rad_E_gamma_Pred BEFORE cooling/photoionization so stiff H0
+                     * absorption (c*kappa_H0(HI=1)*rho*dt_m >> 1) does not wipe out ionizing photons before
+                     * HI -> HII photoionization updates Rad_Kappa[H0], then run exact native driftkick! */
 #ifdef COOLING
                     for(int i = 0; i < n_core_glob; i++) {
+                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                            const double e_mid = std::max((double)MIN_REAL_NUMBER,
+                                (double)C_sub[i].Rad_E_gamma[kf] + 0.5 * (double)C_sub[i].Dt_Rad_E_gamma[kf] * dt_m);
+                            C_sub[i].Rad_E_gamma_Pred[kf] = (MyFloat)e_mid;
+                        }
                         for(int d = 0; d < 3; d++) {v_pre_cool[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
                         C_sub[i].DtInternalEnergy = (MyFloat)du_hydro_rate[(size_t)i];
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -2591,6 +2588,14 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                                                        (double)C_sub[i].InternalEnergy + du_hydro_rate[(size_t)i] * dt_m);
                         C_sub[i].InternalEnergy     = (MyFloat)u_next;
                         C_sub[i].InternalEnergyPred = (MyFloat)u_next;
+                    }
+#endif
+                    /* Native single-owner absorption, IR re-emission, flux damping & Eddington update */
+                    rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core_glob, all_act, all_dt,
+                                                      /*refresh_all_kappas=*/true, dv_rad.data(), floor_added);
+#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
+                    if(!ml_rt_chem_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data())) {
+                        all_bands_ok = false; break;
                     }
 #endif
                 }
