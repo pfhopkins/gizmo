@@ -1919,7 +1919,8 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
         return false;
     }
     // Reserve the proposal buffers before adopting a host-owned bin epoch.
-    if(!step_prepare_timestep_membership()) {
+    bool host_bins = false;
+    if(!step_prepare_timestep_membership(host_bins)) {
         if(transient) {gpu_force_update_safe_free_device(scratch);}
         return false;
     }
@@ -2095,12 +2096,14 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     }
     if(ok) {
         try {
-            step_finish_timestep_membership(result->bins.count);
-            if(!step_discrete_particle_storage()) {
-                OTH_CONTROL_SITE(TimestepMembershipFence);
-                Kokkos::DefaultExecutionSpace().fence("step_timestep_membership");
+            step_finish_timestep_membership(result->bins.count, host_bins);
+            if(!host_bins) {
+                if(!step_discrete_particle_storage()) {
+                    OTH_CONTROL_SITE(TimestepMembershipFence);
+                    Kokkos::DefaultExecutionSpace().fence("step_timestep_membership");
+                }
+                ok = !gizmo_gpu_check_last_error("step_timestep_membership", count);
             }
-            ok = !gizmo_gpu_check_last_error("step_timestep_membership", count);
         } catch(...) {
             scan_recover("step_timestep_membership");
             ok = false;

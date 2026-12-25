@@ -1143,10 +1143,15 @@ int bin_sizes[TIMEBINS]{};
 bool bin_membership_valid = false, bin_links_dirty = false, bin_host_import_pending = false;
 particle_arena::LayoutStamp bin_layout{};
 StepIndices bin_rebuild_ids, bin_tile_ranks, bin_tile_counts, bin_rebuild_summary;
+std::vector<int> step_host_candidates;
 // Rebuild tile ranks store [type/mass flags | bin | intra-tile rank].
 constexpr int bin_key_stride = 256;
 constexpr int bin_gas_flag = 1, bin_sink_flag = 2, bin_positive_flag = 4;
+constexpr int bin_wakeup_flag = 8;
 static_assert(TIMEBINS <= bin_key_stride);
+#if !defined(TURB_DRIVING) && !defined(SPECIAL_POINT_WEIGHTED_MOTION) && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+#define GIZMO_STEP_DEVICE_WAKE_SUPPORTED
+#endif
 #if defined(GALSF) || defined(SINK_PARTICLES)
 struct BinDiagnosticSums {
 #ifdef GALSF
@@ -1187,6 +1192,11 @@ bool step_device_available()
 bool membership_current()
 {
     return bin_membership_valid && bin_layout.generation == particle_arena::layout_stamp().generation;
+}
+
+bool coherent_host_timebin_links()
+{
+    return gizmo_gpu_memory_is_host_coherent() && !membership_current() && !bin_links_dirty;
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -1311,7 +1321,8 @@ bool reserve_bin_partition(int count)
 // ranks without any ordering dependency between GPU threads. A scan of
 // tile histograms then adds the stable cross-tile offset.
 template<bool Rebuild = false>
-void scatter_bin_members(const int *ids, int count, const int *base, int *summary = nullptr)
+void scatter_bin_members(const int *ids, int count, const int *base,
+                         int *summary = nullptr, bool rebuild_wakeup = false)
 {
     if(!count) {return;}
     BinSizes bases{};
@@ -1352,6 +1363,7 @@ void scatter_bin_members(const int *ids, int count, const int *base, int *summar
                     const int type = p[i].Type;
                     flags = (type == 0 ? bin_gas_flag : 0) | (type == 5 ? bin_sink_flag : 0)
                             | (p[i].Mass > 0 ? bin_positive_flag : 0);
+                    if(rebuild_wakeup && p[i].wakeup != 0) {flags |= bin_wakeup_flag;}
                     if(type == 0) {Kokkos::atomic_add(&gas[b], 1u);}
                 }
                 keys[k] = b + bin_key_stride * flags;
@@ -1469,17 +1481,37 @@ try
 {
     if(deferred) {*deferred = BinRanges{};}
     if(candidate_time == time && candidate_layout.generation == particle_arena::layout_stamp().generation) {return true;}
-    if(!membership_current()) {
-        if(NumPart == 0) {next_drift.count = 0; return true;}
-        if(!bin_host_import_pending || bin_links_dirty) {next_drift.count = 0; return false;}
-        bin_host_import_pending = false;
-        if(!initialize_bin_membership(false)) {next_drift.count = 0; return false;}
-    }
-    const auto ranges = bin_ranges(bin_sizes, TimeBinActive);
     const int count = bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];
-    if(!next_drift.reserve(count, "step_drift_candidates")) {return false;}
-    if(deferred && count && ranges.offset[TIMEBINS] <= fused_drift_rows) {*deferred = ranges;}
-    else {gather_bin_members(ranges, count, next_drift.ids);}
+    if(coherent_host_timebin_links()) {
+        candidate_layout = {};
+        next_drift.count = 0;
+        if(count) {
+            if(!next_drift.reserve(count, "step_drift_candidates")) {return false;}
+            step_host_candidates.reserve(count);
+            step_collect_active_bin_members(step_host_candidates);
+            if(step_host_candidates.size() != size_t(count)) {
+                gizmo_request_controlled_stop(7726, "host drift candidates disagree with time-bin counts",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return false;
+            }
+            if(!gizmo_gpu_copy_to_device_staged(next_drift.ids, step_host_candidates.data(),
+                                               size_t(count) * sizeof(int))) {return false;}
+        }
+    } else {
+        if(!membership_current()) {
+            if(NumPart == 0) {next_drift.count = 0; return true;}
+            if(gizmo_gpu_memory_is_host_coherent() || !bin_host_import_pending || bin_links_dirty) {
+                next_drift.count = 0;
+                return false;
+            }
+            bin_host_import_pending = false;
+            if(!initialize_bin_membership(false)) {next_drift.count = 0; return false;}
+        }
+        const auto ranges = bin_ranges(bin_sizes, TimeBinActive);
+        if(!next_drift.reserve(count, "step_drift_candidates")) {return false;}
+        if(deferred && count && ranges.offset[TIMEBINS] <= fused_drift_rows) {*deferred = ranges;}
+        else {gather_bin_members(ranges, count, next_drift.ids);}
+    }
     next_drift.count = count;
     candidate_layout = particle_arena::layout_stamp();
     candidate_time = time;
@@ -1500,6 +1532,7 @@ void step_release_lists()
     bin_tile_ranks.release();
     bin_tile_counts.release();
     bin_rebuild_summary.release();
+    std::vector<int>().swap(step_host_candidates);
     release_bin_storage();
     drifted_candidates_time = -1;
     drifted_candidates_step = -1;
@@ -1532,8 +1565,21 @@ try
     using IntView = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
     const Kokkos::DefaultExecutionSpace exec;
     auto *summary = bin_rebuild_summary.ids;
+    WakeupDirtyDeviceView wake{};
+#if defined(KOKKOS_ENABLE_CUDA) && defined(GIZMO_STEP_DEVICE_WAKE_SUPPORTED)
+    if(!WakeupDirtyValid && gizmo_gpu_memory_is_host_coherent() &&
+       WakeupDirty && WakeupDirtyBlock && WakeupDirtyBlockQueue) {
+        wake = wakeup_sidecar_device_view();
+        const int blocks = wakeup_sidecar_block_count(All.MaxPart);
+        Kokkos::parallel_for("timebin_rebuild_clear_wakeup", Kokkos::RangePolicy<>(exec, 0, blocks),
+            KOKKOS_LAMBDA(int block) {
+                wake.blk[block] = 0;
+                if(block == 0) {wake.queue[0] = wake.queue[1] = 0;}
+            });
+    }
+#endif
     Kokkos::deep_copy(exec, IntView(summary, summary_words), 0);
-    scatter_bin_members<true>(nullptr, n, BinRanges{}.offset, summary);
+    scatter_bin_members<true>(nullptr, n, BinRanges{}.offset, summary, wake.dirty != nullptr);
     int host[summary_words];
     if(!gizmo_gpu_copy_from_device_staged(host, summary, sizeof(host))) {return false;}
     if(host[2 * TIMEBINS + 1]) {
@@ -1551,6 +1597,11 @@ try
         const int b = (ranks[i] / bin_tile_size) % bin_key_stride;
         const int at = offset[size_t(b) * tiles + i / bin_tile_size] - offset[size_t(b) * tiles];
         bins.put(b, at + ranks[i] % bin_tile_size, i);
+        if(wake.dirty) {
+            const int flags = ranks[i] / (bin_tile_size * bin_key_stride);
+            if(flags & bin_wakeup_flag) {wakeup_sidecar_mark_device(wake, i);}
+            else {wake.dirty[i] = 0;}
+        }
     });
 
 #if defined(GALSF) || defined(SINK_PARTICLES)
@@ -1639,7 +1690,10 @@ try
     if(gizmo_gpu_check_last_error("timebin_rebuild", n)) {return false;}
     bin_layout = particle_arena::layout_stamp();
     bin_membership_valid = bin_links_dirty = true;
-    if(step_publish_active_impl(ranks)) {return true;}
+    if(step_publish_active_impl(ranks)) {
+        if(wake.dirty && !gizmo_controlled_stop_local_reason()) {WakeupDirtyValid = 1;}
+        return true;
+    }
     bin_membership_valid = bin_links_dirty = false;
     return false;
 }
@@ -1751,13 +1805,14 @@ void step_timebins_host_edit()
     active_drifted_current = false;
 }
 
-bool step_prepare_timestep_membership()
+bool step_prepare_timestep_membership(bool &host_bins)
 try
 {
-    // Coherent HBM uses host relinking to preserve mover order and ordered totals.
-    if(gizmo_gpu_memory_is_host_coherent()) {return false;}
     StepActiveDeviceView active;
     const int count = step_borrow_active_device(active) ? active.count : int(ActiveParticleList.size());
+    host_bins = coherent_host_timebin_links();
+    if(host_bins) {return count <= bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];}
+    if(gizmo_gpu_memory_is_host_coherent()) {return false;}
     if(!membership_current()) {
         if(!bin_host_import_pending || bin_links_dirty) {return false;}
         const int candidates = bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];
@@ -1773,20 +1828,56 @@ catch(const std::exception &) {
     return false;
 }
 
-void step_finish_timestep_membership(const int *counts)
+static void append_host_timebin_link(int i, int bin, int *first, int *last)
 {
-    int base[TIMEBINS]{}, size[TIMEBINS]{};
+    const int prev = last[bin];
+    if(prev >= 0) {NextInTimeBin[prev] = i;}
+    else {first[bin] = i;}
+    PrevInTimeBin[i] = prev;
+    NextInTimeBin[i] = -1;
+    last[bin] = i;
+}
+
+static void step_finish_timestep_host_links()
+{
+    int first[TIMEBINS], last[TIMEBINS];
     for(int b = 0; b < TIMEBINS; ++b) {
-        if(TimeBinActive[b]) {
-            size[b] = counts[b];
-        } else {
-            base[b] = bin_sizes[b];
-            size[b] = base[b] + counts[b] - TimeBinCount[b];
+        first[b] = TimeBinActive[b] ? -1 : FirstInTimeBin[b];
+        last[b] = TimeBinActive[b] ? -1 : LastInTimeBin[b];
+    }
+    // Match the device's stable scatter from the old active bins, including
+    // members that did not receive a new timestep. Unvisited source links
+    // remain intact because only already-visited rows can be destination tails.
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if(!TimeBinActive[b]) {continue;}
+        for(int i = FirstInTimeBin[b]; i >= 0;) {
+            const int next = NextInTimeBin[i];
+            append_host_timebin_link(i, P[i].TimeBin, first, last);
+            i = next;
         }
     }
-    resize_bin_pages(size);
-    scatter_bin_members(next_drift.ids, next_drift.count, base);
-    bin_links_dirty = true;
+    std::copy_n(first, TIMEBINS, FirstInTimeBin);
+    std::copy_n(last, TIMEBINS, LastInTimeBin);
+}
+
+void step_finish_timestep_membership(const int *counts, bool host_bins)
+{
+    if(host_bins) {
+        step_finish_timestep_host_links();
+    } else {
+        int base[TIMEBINS]{}, size[TIMEBINS]{};
+        for(int b = 0; b < TIMEBINS; ++b) {
+            if(TimeBinActive[b]) {
+                size[b] = counts[b];
+            } else {
+                base[b] = bin_sizes[b];
+                size[b] = base[b] + counts[b] - TimeBinCount[b];
+            }
+        }
+        resize_bin_pages(size);
+        scatter_bin_members(next_drift.ids, next_drift.count, base);
+        bin_links_dirty = true;
+    }
     candidate_layout = {};
     drifted_candidates_time = -1;
     active_drifted_current = false;
@@ -1932,42 +2023,61 @@ void step_materialize_active()
 
 static bool step_publish_active_impl(const int *rebuild_ranks)
 {
+    if(!step_device_available()) {return false;}
     const auto pre_layout = particle_arena::layout_stamp();
     const bool reused_candidates = (candidate_time == All.Ti_Current
         && candidate_layout.generation == pre_layout.generation);
-    if(!step_device_available() || !collect_step_candidates(All.Ti_Current) ||
-       !next_force.reserve(next_drift.count, "step_next_force")) {return false;}
-    const int count = next_drift.count;
-    const int *input = next_drift.ids;
-    int *output = next_force.ids;
-    const auto *p = P;
+    const bool host_bins = !rebuild_ranks && !reused_candidates && coherent_host_timebin_links();
     int positive_mass = 0;
     bool scan_ok = true;
-    if(count) {
-        Kokkos::parallel_scan("step_select_positive_mass", count, KOKKOS_LAMBDA(int k, int &sum, bool final) {
-            const int i = input[k];
-            const bool positive = rebuild_ranks ?
-                ((rebuild_ranks[i] / (bin_tile_size * bin_key_stride)) & bin_positive_flag) != 0 : p[i].Mass > 0;
-            if(positive) {
-                if(final) {output[sum] = i;}
-                ++sum;
+    if(host_bins) {
+        // Publish the current active IDs without importing every host bin.
+        // Source operations can require this view after changing particle slots.
+        try {
+            ActiveParticleList.reserve(bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS]);
+            make_list_of_active_particles(/*prefer_host=*/true);
+        } catch(const std::bad_alloc &) {
+            gizmo_request_controlled_stop(7726, "could not rebuild the host active list",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return false;
+        }
+        positive_mass = int(ActiveParticleList.size());
+        if(!next_force.reserve(positive_mass, "step_next_force") ||
+           (positive_mass && !gizmo_gpu_copy_to_device_staged(next_force.ids, ActiveParticleList.data(),
+                                                              size_t(positive_mass) * sizeof(int)))) {return false;}
+    } else {
+        if(!collect_step_candidates(All.Ti_Current) ||
+           !next_force.reserve(next_drift.count, "step_next_force")) {return false;}
+        const int count = next_drift.count;
+        const int *input = next_drift.ids;
+        int *output = next_force.ids;
+        const auto *p = P;
+        if(count) {
+            Kokkos::parallel_scan("step_select_positive_mass", count, KOKKOS_LAMBDA(int k, int &sum, bool final) {
+                const int i = input[k];
+                const bool positive = rebuild_ranks ?
+                    ((rebuild_ranks[i] / (bin_tile_size * bin_key_stride)) & bin_positive_flag) != 0 : p[i].Mass > 0;
+                if(positive) {
+                    if(final) {output[sum] = i;}
+                    ++sum;
+                }
+            }, positive_mass);
+            if(gizmo_gpu_check_last_error("step_select_positive_mass", count)) {
+                gizmo_request_controlled_stop(7726, "active list construction failed", __FILE__, __LINE__, __FUNCTION__);
+                positive_mass = 0;
+                scan_ok = false;
             }
-        }, positive_mass);
-        if(gizmo_gpu_check_last_error("step_select_positive_mass", count)) {
-            gizmo_request_controlled_stop(7726, "active list construction failed", __FILE__, __LINE__, __FUNCTION__);
-            positive_mass = 0;
-            scan_ok = false;
         }
     }
     next_force.count = positive_mass;
     std::swap(next_force, current_kick);
     active_layout = particle_arena::layout_stamp();
     active_on_device = true;
-    active_on_host = false;
+    active_on_host = host_bins;
     native_active_publication_valid = scan_ok;
     published_active_time = All.Ti_Current;
     published_active_step = All.NumCurrentTiStep;
-    active_drifted_current = scan_ok && reused_candidates
+    active_drifted_current = !host_bins && scan_ok && reused_candidates
         && drifted_candidates_time == All.Ti_Current
         && drifted_candidates_step == All.NumCurrentTiStep
         && drifted_candidates_layout.generation == active_layout.generation;
@@ -2181,6 +2291,7 @@ struct KickTimeBinActiveCopy {
 namespace {
 
 StepIndices wake_blocks, woken_ids, wake_candidates, wake_pending;
+std::vector<int> woken_host_ids;
 int wake_count = 0;
 
 struct DeviceWakeSummary {
@@ -2194,7 +2305,7 @@ struct DeviceWakeSummary {
 
 DeviceWakeSummary *wake_summary = nullptr;
 
-#if !defined(TURB_DRIVING) && !defined(SPECIAL_POINT_WEIGHTED_MOTION) && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+#ifdef GIZMO_STEP_DEVICE_WAKE_SUPPORTED
 static void invalidate_wake_membership()
 {
     bin_membership_valid = false;
@@ -2315,7 +2426,7 @@ bool step_wake_one(int i, particle_data *p, gas_cell_data *cell, DeviceWakeSumma
     step_move_timebin(summary->bins, i, bin, p, cell, false);
     // Clear the exact old slot. A later return to the same bin cannot
     // revive a stale reference, even across multiple wake cycles.
-    bins.entries[bins.slot[i]] = -1;
+    if(bins.entries) {bins.entries[bins.slot[i]] = -1;}
     Kokkos::atomic_add(&summary->incoming[bin], 1);
     moved = i;
     gpu_dirty_mark_device(targets, i);
@@ -2341,6 +2452,28 @@ bool step_wake_one(int i, particle_data *p, gas_cell_data *cell, DeviceWakeSumma
     (void)dirty;
     return p[i].wakeup != 0;
 }
+
+static void step_finish_wake_host_links(const int *ids, int count)
+{
+    for(int k = 0; k < count; ++k) {
+        const int i = ids[k], prev = PrevInTimeBin[i], next = NextInTimeBin[i];
+        // Interior nodes need no old-bin metadata. Only a head or tail
+        // lookup scans the small time-bin table.
+        if(prev >= 0) {NextInTimeBin[prev] = next;}
+        else {
+            auto *head = std::find(FirstInTimeBin, FirstInTimeBin + TIMEBINS, i);
+            if(head == FirstInTimeBin + TIMEBINS) {gizmo_fatal_fast_exit(7726, "woken particle missing from host time-bin heads");}
+            *head = next;
+        }
+        if(next >= 0) {PrevInTimeBin[next] = prev;}
+        else {
+            auto *tail = std::find(LastInTimeBin, LastInTimeBin + TIMEBINS, i);
+            if(tail == LastInTimeBin + TIMEBINS) {gizmo_fatal_fast_exit(7726, "woken particle missing from host time-bin tails");}
+            *tail = prev;
+        }
+        append_host_timebin_link(i, P[i].TimeBin, FirstInTimeBin, LastInTimeBin);
+    }
+}
 #endif
 
 } // namespace
@@ -2359,12 +2492,13 @@ void step_release_wakeups()
     woken_ids.release();
     wake_candidates.release();
     wake_pending.release();
+    std::vector<int>().swap(woken_host_ids);
     if(wake_summary) {gizmo_gpu_free_shared(wake_summary); wake_summary = nullptr;}
 }
 
 bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved_out)
 {
-#if defined(TURB_DRIVING) || defined(SPECIAL_POINT_WEIGHTED_MOTION) || defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+#ifndef GIZMO_STEP_DEVICE_WAKE_SUPPORTED
     (void)max_next_bin; (void)floor_bin; (void)offset; (void)moved_out;
     return false;
 #else
@@ -2374,7 +2508,8 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
     const int capacity_blocks = wakeup_sidecar_block_count(All.MaxPart);
     if(dirty.queue[1] || blocks_count > dirty.queue_cap) {return false;}
     if(blocks_count <= 0) {return true;}
-    if(!membership_current()) {return false;}
+    const bool host_bins = coherent_host_timebin_links();
+    if(!host_bins && !membership_current()) {return false;}
     const long long lane_count = (long long)blocks_count * WAKEUP_DIRTY_BLOCK_SIZE;
     if(lane_count > INT_MAX) {return false;}
     const int lanes = int(lane_count);
@@ -2383,14 +2518,18 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
        !wake_pending.reserve(blocks_count, "step_wake_pending") ||
        !wake_candidates.reserve(lanes, "step_wake_candidates") ||
        !woken_ids.reserve(max_moved, "step_woken_ids") ||
-       !reserve_bin_partition(max_moved)) {return false;}
+       (!host_bins && !reserve_bin_partition(max_moved))) {return false;}
+    if(host_bins) {
+        try {woken_host_ids.resize(max_moved);}
+        catch(const std::bad_alloc &) {return false;}
+    }
     if(!wake_summary) {wake_summary = static_cast<DeviceWakeSummary *>(gizmo_gpu_alloc_shared(sizeof(DeviceWakeSummary), "step_wake_summary"));}
     if(!wake_summary) {return false;}
     auto *summary = wake_summary;
     *summary = {};
     summary->bins.load_totals();
     const int available_pages = bin_free_count;
-    const bool admit_append = available_pages >= std::min(max_moved, wake_append_limit);
+    const bool admit_append = !host_bins && available_pages >= std::min(max_moved, wake_append_limit);
     const int shadow_bound = std::min(max_moved, wake_append_limit);
     if(admit_append) {std::copy_n(bin_sizes, TIMEBINS, summary->append_old);}
     const int *free_pages = bin_free_pages;
@@ -2414,7 +2553,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
         return false;
     }
     auto *output = woken_ids.ids;
-    const auto bins = membership;
+    const auto bins = host_bins ? BinPages{} : membership;
     auto *moved = wake_candidates.ids;
     auto *pending = wake_pending.ids;
     const double x = DomainCorner[0], y = DomainCorner[1], z = DomainCorner[2], len = DomainLen;
@@ -2498,48 +2637,55 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
         invalidate_wake_membership();
         gizmo_note_device_geometry_write();
     } else if(moved_count) {
-        if(summary->appended_pages >= 0) {
-            bin_free_count -= summary->appended_pages;
-            for(int b = 0; b < TIMEBINS; ++b) {bin_sizes[b] += summary->incoming[b];}
+        if(host_bins) {
+            if(!gizmo_gpu_copy_from_device_staged(woken_host_ids.data(), output, size_t(moved_count) * sizeof(int))) {
+                gizmo_fatal_fast_exit(7726, "could not recover moved wakeup IDs for host time-bin links");
+            }
+            step_finish_wake_host_links(woken_host_ids.data(), moved_count);
         } else {
-            try {
-                // Compact only bins in which deleted entries outnumber the
-                // survivors. Their earlier deletions pay for this pass, and
-                // collection always examines at most twice the live population.
-                int compact[TIMEBINS]{}, live[TIMEBINS]{}, size[TIMEBINS]{};
-                for(int b = 0; b < TIMEBINS; ++b) {
-                    live[b] = summary->bins.count[b] - summary->incoming[b];
-                    compact[b] = bin_sizes[b] > 2LL * live[b];
-                    size[b] = compact[b] ? live[b] : bin_sizes[b];
-                }
-                const auto ranges = bin_ranges(bin_sizes, compact);
-                const auto packed = bin_ranges(live, compact);
-                const int survivors = packed.offset[TIMEBINS];
-                if(survivors && !bin_rebuild_ids.reserve(survivors, "timebin_wake_compaction")) {
-                    gizmo_fatal_fast_exit(7726, "could not reserve wakeup bin compaction");
-                }
-                gather_bin_members(ranges, survivors, bin_rebuild_ids.ids);
-                int final_size[TIMEBINS]{};
-                for(int b = 0; b < TIMEBINS; ++b) {final_size[b] = size[b] + summary->incoming[b];}
-                resize_bin_pages(final_size);
-                if(survivors) {
-                    const int *ids = bin_rebuild_ids.ids;
-                    Kokkos::parallel_for("timebin_pack_wake_survivors", survivors, KOKKOS_LAMBDA(int row) {
-                        const int b = packed.bin(row);
-                        bins.put(b, row - packed.offset[b], ids[row]);
-                    });
-                }
-                scatter_bin_members(output, moved_count, size);
-                OTH_CONTROL_SITE(WakeMembershipFence);
-                Kokkos::DefaultExecutionSpace().fence("step_wake_membership");
-                if(gizmo_gpu_check_last_error("step_wake_membership", moved_count)) {
+            if(summary->appended_pages >= 0) {
+                bin_free_count -= summary->appended_pages;
+                for(int b = 0; b < TIMEBINS; ++b) {bin_sizes[b] += summary->incoming[b];}
+            } else {
+                try {
+                    // Compact only bins in which deleted entries outnumber the
+                    // survivors. Their earlier deletions pay for this pass, and
+                    // collection always examines at most twice the live population.
+                    int compact[TIMEBINS]{}, live[TIMEBINS]{}, size[TIMEBINS]{};
+                    for(int b = 0; b < TIMEBINS; ++b) {
+                        live[b] = summary->bins.count[b] - summary->incoming[b];
+                        compact[b] = bin_sizes[b] > 2LL * live[b];
+                        size[b] = compact[b] ? live[b] : bin_sizes[b];
+                    }
+                    const auto ranges = bin_ranges(bin_sizes, compact);
+                    const auto packed = bin_ranges(live, compact);
+                    const int survivors = packed.offset[TIMEBINS];
+                    if(survivors && !bin_rebuild_ids.reserve(survivors, "timebin_wake_compaction")) {
+                        gizmo_fatal_fast_exit(7726, "could not reserve wakeup bin compaction");
+                    }
+                    gather_bin_members(ranges, survivors, bin_rebuild_ids.ids);
+                    int final_size[TIMEBINS]{};
+                    for(int b = 0; b < TIMEBINS; ++b) {final_size[b] = size[b] + summary->incoming[b];}
+                    resize_bin_pages(final_size);
+                    if(survivors) {
+                        const int *ids = bin_rebuild_ids.ids;
+                        Kokkos::parallel_for("timebin_pack_wake_survivors", survivors, KOKKOS_LAMBDA(int row) {
+                            const int b = packed.bin(row);
+                            bins.put(b, row - packed.offset[b], ids[row]);
+                        });
+                    }
+                    scatter_bin_members(output, moved_count, size);
+                    OTH_CONTROL_SITE(WakeMembershipFence);
+                    Kokkos::DefaultExecutionSpace().fence("step_wake_membership");
+                    if(gizmo_gpu_check_last_error("step_wake_membership", moved_count)) {
+                        gizmo_fatal_fast_exit(7726, "device wakeup membership failed");
+                    }
+                } catch(...) {
                     gizmo_fatal_fast_exit(7726, "device wakeup membership failed");
                 }
-            } catch(...) {
-                gizmo_fatal_fast_exit(7726, "device wakeup membership failed");
             }
+            bin_links_dirty = true;
         }
-        bin_links_dirty = true;
         candidate_layout = {};
         gizmo_note_device_geometry_write();
         /* A wakeup may both drift and kick the particle before it moves bins. */

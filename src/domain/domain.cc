@@ -1609,9 +1609,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
   force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
   gizmo_exit_bad_stop_if_requested("domain:treeallocate"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */
   const double startup_timebins_begin = time_startup ? my_second() : 0;
+  wakeup_sidecar_invalidate();      /* particle slots changed; the device time-bin rebuild can refresh the sidecar */
   reconstruct_timebins(peano_on_host && !gizmo_particle_storage_is_device_resident());
   gpu_particles_arena_invalidate(); /* P[] reordered across ranks; arena stale */
-  wakeup_sidecar_invalidate();      /* P[] reindexed across ranks → rebuild WakeupDirty from P[] next scan */
   const double startup_publish_begin = time_startup ? my_second() : 0;
   domain_particle_layout_changed("domain_Decomposition", particles_ordered);
   step_timebin_layout_published();
@@ -2153,9 +2153,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     }
     g_domain_phase_diag.post_pref += timediff(post_phase_t0, my_second());
     post_phase_t0 = my_second();
+    wakeup_sidecar_invalidate();   /* particle slots changed; the device time-bin rebuild can refresh the sidecar */
     reconstruct_timebins();
     g_domain_phase_diag.post_tb += timediff(post_phase_t0, my_second());
-    wakeup_sidecar_invalidate();   /* light repartition rearranged + exchanged particles → rebuild WakeupDirty next scan */
     post_phase_t0 = my_second();
     domain_particle_layout_changed("domain_Decomposition_light", 0, (!light_host_touched_particles && exch_info.gpu_survived) ? 1 : 0);
     step_timebin_layout_published();
