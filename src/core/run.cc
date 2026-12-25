@@ -1122,8 +1122,8 @@ void calculate_non_standard_physics(void)
     }
 #endif
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) && !(defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR_CORE))
-    rt_update_chemistry(); /* the ionization states, when no cooling chemistry evolves them (none, or grackle's tables). with subcycled cooling or implicit Schur it runs in the subcycle block below */
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) && !(defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION))
+    rt_update_chemistry(); /* the ionization states, when no cooling chemistry evolves them (none, or grackle's tables). with subcycled cooling or standalone implicit Schur (without per-direction photoion) it runs in the subcycle block below */
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     if(Flag_FullStep) {rt_write_chemistry_stats();}
 #endif
@@ -1157,11 +1157,12 @@ void calculate_non_standard_physics(void)
     const bool rt_implicit_did_step = false;
 #endif
     if(!rt_implicit_did_step) {
-#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
     rt_update_chemistry(); /* standalone implicit Schur declined this step; run native chemistry before subcycle topology build */
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     if(Flag_FullStep) {rt_write_chemistry_stats();}
 #endif
+    cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif
 #ifdef ML_SUPERSTEP
     std::vector<int> saved_active_for_tsub;

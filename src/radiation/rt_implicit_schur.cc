@@ -3104,7 +3104,7 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
                                              bool (*skip_cell_fn)(int))
 {
     if(did_cooling_out) {*did_cooling_out = false;}
-#if !defined(RT_IMPLICIT_SCHUR) || !defined(TRANSPORT_SUBCYCLE) || defined(COSMIC_RAY_FLUID) || (defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY))
+#if !defined(RT_IMPLICIT_SCHUR) || !defined(TRANSPORT_SUBCYCLE) || defined(COSMIC_RAY_FLUID) || (defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY)) || (defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))))
     (void)skip_cell_fn;
     return false;
 #else
@@ -3114,12 +3114,33 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
     act_gas.reserve(ActiveParticleList.size());
     int n_skipped_loc = 0;
     int bad_bin_loc = 0;
+    int inelig_cool_loc = 0;
     uint64_t bin_mask_loc = 0ULL;
     double dt_min_loc = 1.0e300, dt_max_loc = 0.0;
     double com_loc[4] = {0.0, 0.0, 0.0, 0.0};
     for(int i : ActiveParticleList) {
         if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
         if(skip_cell_fn && skip_cell_fn(i)) {n_skipped_loc++; continue;}
+        /* Match cooling_parent_routine() cell-eligibility filters exactly: if any active cell
+         * is a solid, dark-fluid, effective-EOS star-forming cell, or delayed-cooling SN cell,
+         * decline cleanly to native TRANSPORT_SUBCYCLE + cooling_parent_routine() so special-case
+         * thermal/IR-pending handling is never bypassed. */
+#ifdef HYDRO_MULTIFLUID_DM
+        if(P[i].FluidType == FLUID_DM) {inelig_cool_loc = 1; continue;}
+#endif
+#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
+        if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {inelig_cool_loc = 1; continue;}
+#endif
+#ifdef GALSF_EFFECTIVE_EQS
+        if((CellP[i].Density * All.cf_a3inv > All.PhysDensThresh) &&
+           ((All.ComovingIntegrationOn == 0) || (CellP[i].Density >= All.OverDensThresh))) {
+            inelig_cool_loc = 1;
+            continue;
+        }
+#endif
+#ifdef GALSF_FB_TURNOFF_COOLING
+        if(CellP[i].DelayTimeCoolingSNe > 0) {inelig_cool_loc = 1; continue;}
+#endif
         const double dti = (double)P[i].dt_step * All.Timebase_interval;
         if(!(dti > 0.0) || !std::isfinite(dti)) {continue;}
         const int tb = (int)P[i].TimeBin;
@@ -3134,10 +3155,10 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
         com_loc[3] += (double)P[i].Mass;
     }
 
-    int loc_ns[3] = {(int)act_gas.size(), n_skipped_loc, bad_bin_loc};
-    int glob_ns[3] = {0, 0, 0};
-    MPI_Allreduce(loc_ns, glob_ns, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    if(glob_ns[2] != 0) {return false;}
+    int loc_ns[4] = {(int)act_gas.size(), n_skipped_loc, bad_bin_loc, inelig_cool_loc};
+    int glob_ns[4] = {0, 0, 0, 0};
+    MPI_Allreduce(loc_ns, glob_ns, 4, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    if(glob_ns[2] != 0 || glob_ns[3] != 0) {return false;}
     const int n_glob = glob_ns[0];
     if(n_glob == 0 && glob_ns[1] > 0) {
 #ifdef COOLING
@@ -3218,8 +3239,10 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
     MPI_Allreduce(&loc_commit_ok, &glob_commit_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!glob_commit_ok) {return false;}
 
-    (void)rt_implicit_apply_region_commit(act_gas.empty() ? nullptr : act_gas.data(), nb_loc,
-                                          &res, nullptr, 0.0, nullptr);
+    if(!rt_implicit_apply_region_commit(act_gas.empty() ? nullptr : act_gas.data(), nb_loc,
+                                        &res, nullptr, 0.0, nullptr)) {
+        endrun(90009003);
+    }
     rt_host_par_for(nb_loc, [&](int g) {
         const int i = act_gas[(size_t)g];
         if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {return;}
