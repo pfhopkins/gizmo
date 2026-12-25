@@ -10162,9 +10162,18 @@ void ml_superstep_before_discrete_event(int event_kind)
             bool is_src = false;
             if(event_kind == ML_SS_EVENT_MECH_FB)          {is_src = (P[i].Type == 4);}
             else if(event_kind == ML_SS_EVENT_LOCAL_FB)    {
-#if defined(GALSF_FB_THERMAL) || defined(GALSF_RESOLVEDISM_RADPRESSURE)
+#if defined(GALSF_FB_THERMAL) || defined(GALSF_RESOLVEDISM_RADPRESSURE) || \
+    (defined(GALSF_FB_FIRE_RT_LOCALRP) && (defined(SINGLE_STAR_SINK_DYNAMICS) || (GALSF_FB_FIRE_STELLAREVOLUTION > 2)))
+                /* Native FIRE-3 local RP (radfb_rp_age_threshold_value() = 1e10 Gyr), thermal FB,
+                 * and resolved-ISM RP have no stellar age cutoff; check every active star by radius. */
                 is_src = (P[i].Type == 4);
-#elif defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LOCALRP)
+#elif defined(GALSF_FB_FIRE_RT_LOCALRP)
+                /* FIRE-2 local RP matches radfb_rp_age_threshold_value() = 0.15 Gyr (covers HII 0.05 Gyr too). */
+                if(P[i].Type == 4) {
+                    const double age_l = evaluate_stellar_age_Gyr(i);
+                    is_src = (std::isfinite(age_l) && age_l < 0.15);
+                }
+#elif defined(GALSF_FB_FIRE_RT_HIIHEATING)
                 if(P[i].Type == 4) {
                     const double age_l = evaluate_stellar_age_Gyr(i);
                     is_src = (std::isfinite(age_l) && age_l < 0.05);

@@ -9034,6 +9034,9 @@ bool ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
             const double ti_d = dt_phys[i] / dt_unit;
             if(isfinite(ti_d) && ti_d >= 1.0 && ti_d < (double)TIMEBASE) {
                 P_sub[i].dt_step = (integertime)(ti_d + 0.5);
+            } else {
+                any_fail = 1;
+                continue;
             }
         }
         int cell_fail = 0;
@@ -9103,6 +9106,9 @@ bool rt_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_su
                     const double ti_d = d_dt_phys[i] / dt_unit;
                     if(isfinite(ti_d) && ti_d >= 1.0 && ti_d < (double)TIMEBASE) {
                         d_P_sub[i].dt_step = (integertime)(ti_d + 0.5);
+                    } else {
+                        d_fail_flag[0] = 1;
+                        return;
                     }
                 }
                 int cell_fail = 0;

@@ -161,37 +161,52 @@ bool ml_ss_evolve_disk_vert_slab_host(
             if(fabs(vH0) <= 1.0e-12 * om * H0 && fabs(acc_init) <= 1.0e-12 * om * om * H0) {
                 /* Exact hydrostatic equilibrium fixed point */
             } else {
-                const double ds_p_max = (ML_SS_TWO_PI / om) / 160.0;
-                double Hp = H0, vHp = vH0, up = u0s, t_p = 0.0, T_H = 0.0;
-                int n_turn = 0;
-                double t_turn0 = 0.0;
-                for(int s = 0; s < 100000; s++) {
-                    const double om_pre2 = om*om + ML_SS_GAS_GAMMA*gam1*up/(Hp*Hp) + 3.0*sw_H02/(Hp*Hp*Hp*Hp);
-                    if(!std::isfinite(om_pre2) || !(om_pre2 > 0.0)) {vs.valid = 0; return false;}
-                    double ds_p = 0.025 / sqrt(om_pre2);
-                    if(ds_p > ds_p_max) {ds_p = ds_p_max;}
-                    const double vp_prev = vHp;
-                    const double a0p = -om*om*Hp + gam1*up / Hp + sw_H02 / (Hp*Hp*Hp);
-                    vHp += 0.5 * ds_p * a0p;
-                    const double Ho = Hp;
-                    Hp = Hp + ds_p * vHp;
-                    if(!(Hp > H_fl) || !std::isfinite(Hp)) {vs.valid = 0; return false;}
-                    up *= pow(Ho / Hp, gam1);
-                    const double a1p = -om*om*Hp + gam1*up / Hp + sw_H02 / (Hp*Hp*Hp);
-                    vHp += 0.5 * ds_p * a1p;
-                    const double om_lp2 = om*om + ML_SS_GAS_GAMMA*gam1*up/(Hp*Hp) + 3.0*sw_H02/(Hp*Hp*Hp*Hp);
-                    if(!std::isfinite(om_lp2) || ds_p * ds_p * om_lp2 > 0.0625) {vs.valid = 0; return false;}
-                    t_p += ds_p;
-                    if((vp_prev > 0.0 && vHp <= 0.0) || (vp_prev < 0.0 && vHp >= 0.0)) {
-                        const double frac = fabs(vp_prev) / (fabs(vp_prev) + fabs(vHp) + 1.0e-30);
-                        const double t_ex = (t_p - ds_p) + frac * ds_p;
-                        if(n_turn == 0) {t_turn0 = t_ex;}
-                        else if(n_turn == 2) {T_H = t_ex - t_turn0; break;}
-                        n_turn++;
+                /* Compute oscillation period T_H at step factor c_step and verify against c_step/2
+                 * so Richardson period error times folded period count N_per stays strictly < 5%. */
+                auto find_period = [&](double c_step, double &T_out) -> bool {
+                    const double ds_p_max = (ML_SS_TWO_PI / om) / (160.0 * (0.025 / c_step));
+                    double Hp = H0, vHp = vH0, up = u0s, t_p = 0.0;
+                    int n_turn = 0;
+                    double t_turn0 = 0.0;
+                    T_out = 0.0;
+                    for(int s = 0; s < 200000; s++) {
+                        const double om_pre2 = om*om + ML_SS_GAS_GAMMA*gam1*up/(Hp*Hp) + 3.0*sw_H02/(Hp*Hp*Hp*Hp);
+                        if(!std::isfinite(om_pre2) || !(om_pre2 > 0.0)) {return false;}
+                        double ds_p = c_step / sqrt(om_pre2);
+                        if(ds_p > ds_p_max) {ds_p = ds_p_max;}
+                        const double vp_prev = vHp;
+                        const double a0p = -om*om*Hp + gam1*up / Hp + sw_H02 / (Hp*Hp*Hp);
+                        vHp += 0.5 * ds_p * a0p;
+                        const double Ho = Hp;
+                        Hp = Hp + ds_p * vHp;
+                        if(!(Hp > H_fl) || !std::isfinite(Hp)) {return false;}
+                        up *= pow(Ho / Hp, gam1);
+                        const double a1p = -om*om*Hp + gam1*up / Hp + sw_H02 / (Hp*Hp*Hp);
+                        vHp += 0.5 * ds_p * a1p;
+                        const double om_lp2 = om*om + ML_SS_GAS_GAMMA*gam1*up/(Hp*Hp) + 3.0*sw_H02/(Hp*Hp*Hp*Hp);
+                        if(!std::isfinite(om_lp2) || ds_p * ds_p * om_lp2 > 0.0625) {return false;}
+                        t_p += ds_p;
+                        if((vp_prev > 0.0 && vHp <= 0.0) || (vp_prev < 0.0 && vHp >= 0.0)) {
+                            const double frac = fabs(vp_prev) / (fabs(vp_prev) + fabs(vHp) + 1.0e-30);
+                            const double t_ex = (t_p - ds_p) + frac * ds_p;
+                            if(n_turn == 0) {t_turn0 = t_ex;}
+                            else if(n_turn == 2) {T_out = t_ex - t_turn0; return true;}
+                            n_turn++;
+                        }
                     }
+                    return false;
+                };
+                double T_coarse = 0.0, T_H = 0.0;
+                const double T_lo = 0.25 * ML_SS_PI / om, T_hi = 4.0 * ML_SS_PI / om;
+                if(!find_period(0.025, T_coarse) || !find_period(0.0125, T_H) ||
+                   !(T_H > T_lo && T_H < T_hi) || !(T_coarse > T_lo && T_coarse < T_hi)) {
+                    vs.valid = 0;
+                    return false;
                 }
-                const double T_lo = 0.10 * ML_SS_PI / om, T_hi = 4.0 * ML_SS_PI / om;
-                if(!(T_H > T_lo && T_H < T_hi)) {
+                /* 2nd-order leapfrog Richardson error estimate on T_H: |T_H - T_exact| ~ |T_H - T_coarse|/3 */
+                const double rel_T_err = fabs(T_H - T_coarse) / (3.0 * T_H);
+                const double n_periods = dt_w / T_H;
+                if(!std::isfinite(rel_T_err) || rel_T_err * n_periods > 0.05) {
                     vs.valid = 0;
                     return false;
                 }

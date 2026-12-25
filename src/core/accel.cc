@@ -86,6 +86,12 @@ static void compute_hydro_densities_and_forces_impl(bool run_discrete_sources, b
          * so every consumer in the span dispatches coherently. */
         gizmo_hydro_corridor_decide_mode();
 #ifdef ML_SUPERSTEP
+#if defined(GALSF) && (defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || \
+    defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_RESOLVEDISM_RADPRESSURE))
+        /* Run local-feedback discrete-event fence BEFORE density()/force_update_hmax() so any
+         * Path B drain completes cleanly ahead of the hydro pass without mid-pass re-entrancy. */
+        if(run_discrete_sources) {ml_superstep_before_discrete_event(ML_SS_EVENT_LOCAL_FB);}
+#endif
         /* Layer B (B1): pre-density separation check + O(N_active) PreTrialDensitySnap save. */
         if(!ml_superstep_before_density_check()) {
             gizmo_hydro_discard_symlist_and_ghosts();
@@ -127,10 +133,6 @@ static void compute_hydro_densities_and_forces_impl(bool run_discrete_sources, b
 #endif
 #ifdef GALSF /* PFH set of feedback routines (thermal, photo-ionization, radiation pressure), coupled discretely just -before- the hydro force is computed; mechanical feedback is coupled after the closing kick (run.cc) */
         LEDGER_STEP("pre_local_feedback");
-#if defined(ML_SUPERSTEP) && (defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || \
-    defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_RESOLVEDISM_RADPRESSURE))
-        ml_superstep_before_discrete_event(ML_SS_EVENT_LOCAL_FB);
-#endif
         compute_stellar_feedback();
         LEDGER_STEP("post_local_feedback");
 #endif
