@@ -371,6 +371,34 @@ constexpr Field catalogue[] = {
     C_FIELD(CosmicRayEnergy, "energy per bin", Primary, Extensive, "last transport update"),
     C_FIELD(CosmicRayEnergyPred, "energy per bin", Predicted, Extensive, "prediction time"),
     C_FIELD(DtCosmicRayEnergy, "energy per bin per time", Pending, Extensive, "transport source interval"),
+    C_FIELD(CosmicRayFlux, "volume-integrated CR flux per bin", Primary, Extensive, "last transport update"),
+    C_FIELD(CosmicRayFluxPred, "volume-integrated CR flux per bin", Predicted, Extensive, "prediction time"),
+    C_FIELD(CosmicRayDiffusionCoeff, "area per time per bin", Rebuildable, Intensive, "transport diffusivity evaluation"),
+    C_FIELD(Face_DivVel_ForAdOps, "inverse time", Rebuildable, Intensive, "hydro face divergence"),
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
+    C_FIELD(DtCREgyNewInjectionFromShocks, "energy per time", Pending, Extensive, "shock CR injection"),
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    C_FIELD(CRShock, "shock crossing CR debit window", Primary, Extensive, "shock finder crossing"),
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+    C_FIELD(CRShockCoolingPayment, "energy", Pending, Extensive, "cooling shock debit"),
+#endif
+#endif
+#if defined(SINK_CR_INJECTION_AT_TERMINATION)
+    C_FIELD(Sink_CR_Energy_Available_For_Injection, "energy", Primary, Extensive, "sink CR reservoir"),
+#endif
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    C_FIELD(CosmicRayAlfvenEnergy, "forward/backward Alfven wave energy per bin", Primary, Extensive, "last transport update"),
+    C_FIELD(CosmicRayAlfvenEnergyPred, "forward/backward Alfven wave energy per bin", Predicted, Extensive, "prediction time"),
+    C_FIELD(DtCosmicRayAlfvenEnergy, "forward/backward Alfven wave energy per time", Pending, Extensive, "transport source interval"),
+#endif
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    C_FIELD(CosmicRay_Number_in_Bin, "CR particle number per bin", Primary, Extensive, "last transport update"),
+    C_FIELD(DtCosmicRay_Number_in_Bin, "CR particle number per time per bin", Pending, Extensive, "transport source interval"),
+    C_FIELD(Flux_Number_to_Energy_Correction_Factor, "dimensionless", Rebuildable, Intensive, "spectral bin slope"),
+#endif
+#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
+    C_FIELD(DtCosmicRayEnergy_StreamingLoss, "energy per time per bin", Pending, Extensive, "hydro streaming loss"),
+#endif
 #endif
 #ifdef RADTRANSFER
     C_FIELD(ET, "dimensionless", Rebuildable, Intensive, "radiation closure evaluation"),
