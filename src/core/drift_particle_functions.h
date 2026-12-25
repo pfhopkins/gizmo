@@ -46,7 +46,14 @@
 #endif
 
 
+/* On HIP with RT_INFRARED, force-inlining avoids AMDGPU's 64-VGPR non-inline callee
+ * ABI spill frame inside drift kernels that call this helper (keeping private scratch
+ * below the HSA single-dispatch limit). Non-RT_INFRARED, CUDA, and CPU stay default. */
+#if defined(__HIP_DEVICE_COMPILE__) && defined(RT_INFRARED)
+KOKKOS_FORCEINLINE_FUNCTION
+#else
 KOKKOS_INLINE_FUNCTION
+#endif
 void drift_extra_physics_P(int i, integertime tstart, integertime tend, double dt_entr,
                            struct particle_data *pp, struct gas_cell_data *cell)
 {

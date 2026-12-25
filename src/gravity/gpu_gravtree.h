@@ -133,6 +133,12 @@ const unsigned char *gravity_treeforce_candidate_frozen_data(int *n_out);
 struct StepActiveDeviceView;
 /* True iff TreeforceCandidateFrozen was frozen for the exact same active-list view/order. */
 bool gravity_treeforce_candidate_frozen_matches_active(const StepActiveDeviceView &view);
+/* Borrow device-resident TreeforceCandidateFrozen retained across gravity_tree() -> selfshield. */
+const unsigned char *gpu_gravtree_borrow_frozen_device(const StepActiveDeviceView &view, int *n_out);
+/* Record an asynchronous default-stream consumer of the borrowed device_frozen buffer. */
+void gpu_gravtree_note_frozen_device_use(void);
+/* Release only device_work at the end of gravity_tree(), keeping device_frozen for selfshield. */
+void gpu_gravtree_end_work_receipt(void);
 #endif
 
 /* One committed walk of target i, as work for the next domain decomposition: its interactions added

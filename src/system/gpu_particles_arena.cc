@@ -182,6 +182,9 @@ constexpr Member members[] = {
 #ifdef GALSF_FB_TURNOFF_COOLING
     CMEMBER(FG_THERM_COOL, DelayTimeCoolingSNe),
 #endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+    CMEMBER(FG_THERM_COOL, DelayTimeHII),
+#endif
 #ifdef SINK_PARTICLES
     PMEMBER(FG_SINK, Sink_Mass), PMEMBER(FG_SINK, Sink_Formation_Mass), PMEMBER(FG_SINK, Sink_Mdot),
     PMEMBER(FG_SINK, SwallowID), PMEMBER(FG_SINK, IndexMapToTempStruc), PMEMBER(FG_TIMEBIN, Sink_TimeBinGasNeighbor),
@@ -255,6 +258,10 @@ constexpr Member members[] = {
 #ifdef RT_EVOLVE_FLUX
     CMEMBER(FG_RT, Rad_Flux_Pred),
 #endif
+#endif
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+    CMEMBER(FG_RT, Rad_Flux_UV),
+    CMEMBER(FG_RT, Rad_Flux_EUV),
 #endif
     {FG_COLD_ALL, Record::Particle, 0, sizeof(particle_data)},
     {FG_COLD_ALL, Record::Cell, 0, sizeof(gas_cell_data)}

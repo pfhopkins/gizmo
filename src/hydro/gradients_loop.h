@@ -346,12 +346,12 @@ struct GradientsSpec
      * kernel/mode/V_i precompute. No defensive safety early-outs added —
      * preserves current GPU walker behavior exactly. */
     KOKKOS_INLINE_FUNCTION
-    static ActiveData load_active(const DeviceContext& ctx,
-                                   int /*active_slot*/, int i,
-                                   double h_search,
-                                   const CallScalars& /*scalars*/)
+    static void load_active_into(ActiveData& active,
+                                 const DeviceContext& ctx,
+                                 int /*active_slot*/, int i,
+                                 double h_search,
+                                 const CallScalars& /*scalars*/)
     {
-        ActiveData active;
         for(size_t b = 0; b < sizeof(active); b++) ((char*)&active)[b] = 0;
 
         struct GasGraddata_in_ &local = active.local;
@@ -472,6 +472,16 @@ struct GradientsSpec
 #ifdef HYDRO_MULTIFLUID
         active.FluidType = ctx.P[i].FluidType;
 #endif
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static ActiveData load_active(const DeviceContext& ctx,
+                                   int active_slot, int i,
+                                   double h_search,
+                                   const CallScalars& scalars)
+    {
+        ActiveData active;
+        load_active_into(active, ctx, active_slot, i, h_search, scalars);
         return active;
     }
 

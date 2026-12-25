@@ -2009,6 +2009,10 @@ bool step_zoom_bounds(int count, integertime &lower, integertime &upper)
 
 void step_materialize_active()
 {
+    gpu_finish_second_halfstep_kick();
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    selfshield_finish_async();
+#endif
     if(active_on_host) {return;}
     if(active_layout.generation != particle_arena::layout_stamp().generation) {
         gizmo_fatal_fast_exit(7726, "active list used after particle layout change");
@@ -2281,12 +2285,19 @@ static void gpu_sfr_filter_release_(void)
 static void *first_kick_event = nullptr;
 static bool first_kick_event_recorded = false;
 static int pending_first_kick_count = 0;
+static void *second_kick_event = nullptr;
+static bool second_kick_event_recorded = false;
+static int pending_second_kick_count = 0;
 
 void gpu_kicks_release(void)
 {
+    gpu_finish_second_halfstep_kick();
     gizmo_gpu_stream_event_destroy(first_kick_event);
     first_kick_event = nullptr;
     first_kick_event_recorded = false;
+    gizmo_gpu_stream_event_destroy(second_kick_event);
+    second_kick_event = nullptr;
+    second_kick_event_recorded = false;
     gpu_sfr_filter_release_();
 }
 
@@ -2738,8 +2749,24 @@ void gpu_finish_first_halfstep_kick(bool drained)
     pending_first_kick_count = 0;
 }
 
+void gpu_finish_second_halfstep_kick(bool drained)
+{
+    if(!pending_second_kick_count) {return;}
+    if(!drained && second_kick_event_recorded) {
+        drained = gizmo_gpu_stream_event_query(second_kick_event) == 1;
+    }
+    second_kick_event_recorded = false;
+    if(!drained) {
+        OTH_CONTROL_SITE(KickHandoffFence);
+        Kokkos::DefaultExecutionSpace().fence("gpu_second_kick_handoff");
+    }
+    gizmo_gpu_check_last_error("gpu_kick_second_half", pending_second_kick_count, 0);
+    pending_second_kick_count = 0;
+}
+
 int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
 {
+    gpu_finish_second_halfstep_kick();
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     /* Gas-mesh and packet CBE kicks invoke host-side moment bridges. */
     (void)all_particles; (void)mode; (void)defer_completion;
@@ -2761,6 +2788,8 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     struct EosTableView eos_tables = eos_tables_view();
+    /* Note: drift_kick_table_mirror_refresh() updates 4 fixed slots with idempotent
+     * cosmology table values; keep it idempotent while deferred kicks read the table. */
     struct DriftKickTableView tables;
     if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables) != 0) {return 0;}
 
@@ -2841,12 +2870,25 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
 #endif
         });
     device_end(phase);
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    constexpr bool k_writes_shadow = true;
+#else
+    constexpr bool k_writes_shadow = false;
+#endif
     if(defer_completion && kmode == 0 && discrete_active) {
 #ifndef USE_TIMESTEP_DILATION_FOR_ZOOMS
         if(!first_kick_event) {first_kick_event = gizmo_gpu_stream_event_create();}
         first_kick_event_recorded = first_kick_event && gizmo_gpu_stream_event_record(first_kick_event) == 0;
 #endif
         pending_first_kick_count = n_active;
+        return 1;
+    }
+    if(defer_completion && kmode == 1 && discrete_active && !k_writes_shadow) {
+#ifndef USE_TIMESTEP_DILATION_FOR_ZOOMS
+        if(!second_kick_event) {second_kick_event = gizmo_gpu_stream_event_create();}
+        second_kick_event_recorded = second_kick_event && gizmo_gpu_stream_event_record(second_kick_event) == 0;
+#endif
+        pending_second_kick_count = n_active;
         return 1;
     }
     OTH_CONTROL_SITE(KickFence);

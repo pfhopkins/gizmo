@@ -312,6 +312,10 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
  * MPI_Finalize + nonzero exit) -- never MPI_Abort. No-op return otherwise. */
 void gizmo_exit_bad_stop_if_requested(const char *poll_site)
 {
+    gpu_finish_second_halfstep_kick();
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    selfshield_finish_async();
+#endif
     gizmo_collect_controlled_stop();
     if(gizmo_controlled_stop_code() == 0) { return; }
     report_memory_ledger("controlled-stop");  /* all ranks past the code!=0 check; show memory state at the stop */
@@ -916,9 +920,22 @@ void run(void)
         cpu_charge(CPU_COOLINGSFR, measure_time());
 #endif
 
-        do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
+#if defined(GALSF) && defined(GALSF_FB_MECHANICAL) && !defined(HYDRO_DIFFERENTIABLE)
+        int mechanical_fb_this_step_pre = (All.TotN_gas > 0);
+#ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
+        mechanical_fb_this_step_pre = mechanical_fb_this_step_pre && (All.Dt_Since_LastFBCalc_Gyr >= All.Dt_Min_Between_FBCalc_Gyr);
+#endif
+        /* Overlap closing kick with mechfb_select_active_device() on DefaultExecutionSpace
+         * only when mechfb device selection can admit this step's active count (>=1024). */
+        const bool defer_second_kick = mechanical_fb_this_step_pre
+            && (step_active_iteration_count() >= 1024);
+#else
+        const bool defer_second_kick = false;
+#endif
+        do_second_halfstep_kick(defer_second_kick);	/* this does the half-step kick at the end of the timestep */
         cpu_charge(CPU_KICKS, measure_time());
 #ifdef HYDRO_DIFFERENTIABLE
+        gpu_finish_second_halfstep_kick();
         gizmo_diff_after_forward_step(diff_step_idx);
         diff_step_idx++;
 #endif
@@ -935,8 +952,10 @@ void run(void)
         if(mechanical_fb_this_step)
         {
             mechanical_fb_calc_toplevel();
+            gpu_finish_second_halfstep_kick();
             gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb"); cpu_charge(CPU_SNIIHEATING, measure_time());
         }
+        gpu_finish_second_halfstep_kick();
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         single_star_feedback_finish(mechanical_fb_this_step || All.TotN_gas == 0); /* deaths done or still pending, the step's rows */
 #endif

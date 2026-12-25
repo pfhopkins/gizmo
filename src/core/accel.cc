@@ -179,6 +179,9 @@ void compute_hydro_densities_and_forces(void)
         PRINT_STATUS(" ..gradient computation done.");
 
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+        selfshield_finish_async();
+#endif
         special_rt_feedback_injection(); /* do before proper hydro loop */
 #endif
 

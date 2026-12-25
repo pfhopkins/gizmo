@@ -92,7 +92,7 @@ inline void check_child_identities(void) {}
 #define KEEP_CHILD_IDS_FROM_FILE 0
 #endif
 void do_first_halfstep_kick(bool defer_completion = false);
-void do_second_halfstep_kick(void);
+void do_second_halfstep_kick(bool defer_completion = false);
 /* Test the moment's LDL^T pivots against roundoff before cofactor inversion. */
 GIZMO_GPU_FUNCTION static inline bool moment_has_full_rank(const Mat3<double> &moment, double trace)
 {
@@ -209,6 +209,7 @@ bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity, 
 void gpu_step_raise_tree_bounds_begin_batch();
 void gpu_step_raise_tree_bounds_flush_batch(bool &drained);
 void gpu_finish_first_halfstep_kick(bool drained = false);
+void gpu_finish_second_halfstep_kick(bool drained = false);
 const int *step_active_device_ids();
 void step_reset_wakeups();
 const int *step_woken_device_ids(int *count);
@@ -1805,6 +1806,7 @@ int do_the_local_ionization(int target, double dt, int source);
 
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
 void selfshield_local_incident_uv_flux(void);
+void selfshield_finish_async(void);
 #endif
 
 #ifdef GALSF_FB_MECHANICAL

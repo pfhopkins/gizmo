@@ -444,13 +444,18 @@ static inline bool gravtree_discrete_device_storage()
 }
 
 /* One ordinary gravity call owns these prewalk outputs. The host mirrors still
- * serve the primary walk, fallback, and callers after the receipt is closed. */
+ * serve the primary walk, fallback, and callers after the receipt is closed.
+ * device_frozen may remain live after gravity_tree() until selfshield_local_incident_uv_flux()
+ * finishes; frozen_user_event guarantees gpu_gravtree_end_active_receipt() (including
+ * HBM trim under memory pressure) never recycles device_frozen while an async reader is in flight. */
 struct GravityActiveReceipt {
     StepActiveDeviceView active;
     const unsigned char *host_frozen = nullptr;
     const float *host_work = nullptr;
     unsigned char *device_frozen = nullptr;
     float *device_work = nullptr;
+    void *frozen_user_event = nullptr;
+    bool frozen_user_pending = false;
 
     bool matches(const StepActiveDeviceView &view) const
     {
@@ -472,12 +477,59 @@ static void gravity_require_recovery_drain()
     }
 }
 
+void gpu_gravtree_end_work_receipt()
+{
+    auto &receipt = g_gravity_active_receipt;
+    if(receipt.device_work) {
+        gizmo_gpu_free_device_unfenced(receipt.device_work);
+        receipt.device_work = nullptr;
+    }
+    receipt.host_work = nullptr;
+}
+
+const unsigned char *gpu_gravtree_borrow_frozen_device(const StepActiveDeviceView &view, int *n_out)
+{
+    if(n_out) {*n_out = 0;}
+    const auto &receipt = g_gravity_active_receipt;
+    if(!receipt.device_frozen || !receipt.matches(view)) {return nullptr;}
+    if(n_out) {*n_out = view.count;}
+    return receipt.device_frozen;
+}
+
+void gpu_gravtree_note_frozen_device_use()
+{
+    auto &receipt = g_gravity_active_receipt;
+    if(!receipt.device_frozen) {return;}
+    if(!receipt.frozen_user_event) {
+        receipt.frozen_user_event = gizmo_gpu_stream_event_create();
+    }
+    if(receipt.frozen_user_event && gizmo_gpu_stream_event_record(receipt.frozen_user_event) == 0) {
+        receipt.frozen_user_pending = true;
+    } else {
+        /* Fallback when stream events are unavailable: drain now so later unfenced frees stay safe. */
+        try {Kokkos::DefaultExecutionSpace().fence("grav_frozen_user_sync");}
+        catch(...) {gravity_require_recovery_drain();}
+        receipt.frozen_user_pending = false;
+    }
+}
+
 void gpu_gravtree_end_active_receipt()
 {
     auto &receipt = g_gravity_active_receipt;
+    if(receipt.device_frozen && receipt.frozen_user_pending) {
+        const bool done = receipt.frozen_user_event
+            && gizmo_gpu_stream_event_query(receipt.frozen_user_event) == 1;
+        if(!done) {
+            try {Kokkos::DefaultExecutionSpace().fence("grav_frozen_user_drain");}
+            catch(...) {gravity_require_recovery_drain();}
+        }
+        receipt.frozen_user_pending = false;
+    }
     if(receipt.device_frozen) {gizmo_gpu_free_device_unfenced(receipt.device_frozen);}
     if(receipt.device_work) {gizmo_gpu_free_device_unfenced(receipt.device_work);}
+    void *const saved_event = receipt.frozen_user_event;
     receipt = GravityActiveReceipt{};
+    receipt.frozen_user_event = saved_event;
 }
 
 void gpu_gravtree_begin_active_receipt(const StepActiveDeviceView &view)
@@ -1091,6 +1143,10 @@ static void gpu_grav_pbfs_split_release(void);
 extern "C" void gpu_gravtree_tables_release(void)
 {
     gpu_gravtree_end_active_receipt();
+    if(g_gravity_active_receipt.frozen_user_event) {
+        gizmo_gpu_stream_event_destroy(g_gravity_active_receipt.frozen_user_event);
+        g_gravity_active_receipt.frozen_user_event = nullptr;
+    }
     gpu_grav_pbfs_split_release();
     std::vector<int>().swap(g_grav_host_cand_pos);
     gravity_last_ninter_free();

@@ -2124,9 +2124,38 @@ static bool cooling_scoped_replay_rows(const int *orig_ids, int count, CoolingRe
 static unsigned char *g_selfshield_frz_pin = nullptr;
 static unsigned char *g_selfshield_frz_dev = nullptr;
 static size_t g_selfshield_frz_cap = 0;
+static void *g_selfshield_done_event = nullptr;
+static bool g_selfshield_done_event_recorded = false;
+static int g_selfshield_pending_count = 0;
+
+void selfshield_finish_async(void)
+{
+    if(g_selfshield_pending_count <= 0) {return;}
+    const bool done = g_selfshield_done_event_recorded && g_selfshield_done_event
+        && gizmo_gpu_stream_event_query(g_selfshield_done_event) == 1;
+    g_selfshield_done_event_recorded = false;
+    if(!done)
+    {
+        try {Kokkos::DefaultExecutionSpace().fence("selfshield_uv_flux_drain");}
+        catch(...)
+        {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "selfshield_finish_async: drain fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+    if(gizmo_gpu_check_last_error("selfshield_uv_flux", g_selfshield_pending_count, 0))
+    {
+        gizmo_request_controlled_stop(7711, "selfshield_local_incident_uv_flux: device kernel failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
+    g_selfshield_pending_count = 0;
+}
 
 static void selfshield_gpu_buffers_release(void)
 {
+    selfshield_finish_async();
+    if(g_selfshield_done_event) {gizmo_gpu_stream_event_destroy(g_selfshield_done_event); g_selfshield_done_event = nullptr;}
     if(g_selfshield_frz_dev) {gizmo_gpu_free_device_unfenced(g_selfshield_frz_dev); g_selfshield_frz_dev = nullptr;}
     if(g_selfshield_frz_pin) {gizmo_gpu_free_pinned_host(g_selfshield_frz_pin); g_selfshield_frz_pin = nullptr;}
     g_selfshield_frz_cap = 0;
@@ -6071,18 +6100,26 @@ void selfshield_local_incident_uv_flux(void)
             const unsigned char *h_frozen = gravity_treeforce_candidate_frozen_data(&frozen_n);
             const bool have_frozen = (h_frozen != nullptr && frozen_n > 0);
             const bool order_ok = !have_frozen || gravity_treeforce_candidate_frozen_matches_active(active);
+            int dev_frz_n = 0;
+            const unsigned char *borrowed_d_frz = (have_frozen && order_ok)
+                ? gpu_gravtree_borrow_frozen_device(active, &dev_frz_n) : nullptr;
+            (void)dev_frz_n;
 #else
             const int frozen_n = 0;
             const unsigned char *h_frozen = nullptr;
             const bool have_frozen = false;
             const bool order_ok = true;
+            const unsigned char *borrowed_d_frz = nullptr;
 #endif
             if(order_ok)
             {
-                const int copy_n = have_frozen ? ((frozen_n < n_act) ? frozen_n : n_act) : 0;
-                bool frz_ready = !have_frozen;
-                if(have_frozen)
+                const bool need_stage_frz = have_frozen && (borrowed_d_frz == nullptr);
+                const int copy_n = need_stage_frz ? ((frozen_n < n_act) ? frozen_n : n_act) : 0;
+                bool frz_ready = !need_stage_frz;
+                if(need_stage_frz)
                 {
+                    /* Retire any prior async selfshield consumer before touching/resizing staging buffers. */
+                    selfshield_finish_async();
                     const size_t need = (size_t) copy_n;
                     if(g_selfshield_frz_cap >= need && g_selfshield_frz_pin && g_selfshield_frz_dev)
                     {
@@ -6115,18 +6152,22 @@ void selfshield_local_incident_uv_flux(void)
                 }
                 if(frz_ready)
                 {
+                    /* Retire any prior async selfshield launch via cheap event query before recording a new one. */
+                    selfshield_finish_async();
                     using namespace particle_arena;
-                    /* Rad_Flux_UV/EUV and DelayTimeHII are not in the explicit FG_RT/FG_THERM_COOL
-                     * member tables yet (gpu_particles_arena.cc), so declare FG_COLD_ALL honestly
-                     * under the OTH-01 ownership contract (matching step_wake_commit). */
-                    const FieldMask ss_reads = fields(FG_COLD_ALL);
-                    const FieldMask ss_writes = fields(FG_COLD_ALL);
+                    /* Targeted OTH-01 field groups: Rad_Flux_UV/EUV live in FG_RT and DelayTimeHII
+                     * in FG_THERM_COOL (registered in gpu_particles_arena.cc), so unrelated host
+                     * acquires do not stall on async selfshield_uv_flux completion. */
+                    const FieldMask ss_reads = fields(FG_GEOM) | fields(FG_GRAD) | fields(FG_HYDRO_PRIM)
+                        | fields(FG_THERM_COOL) | fields(FG_RT);
+                    const FieldMask ss_writes = fields(FG_RT);
                     GIZMO_GPU_ENSURE_ALL_FRESH();
                     auto phase = device_begin(ss_reads, ss_writes, "selfshield_uv_flux");
                     auto *P_d = phase.p;
                     auto *C_d = phase.cell;
                     const int *d_act = active.ids;
-                    const unsigned char *d_frz = have_frozen ? g_selfshield_frz_dev : nullptr;
+                    const unsigned char *d_frz = borrowed_d_frz ? borrowed_d_frz
+                        : (need_stage_frz ? g_selfshield_frz_dev : nullptr);
                     const double all_time = All.Time;
                     const double cf_a3inv = All.cf_a3inv;
 #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
@@ -6136,7 +6177,7 @@ void selfshield_local_incident_uv_flux(void)
                     bool phase_open = true;
                     try
                     {
-                        if(have_frozen && copy_n > 0)
+                        if(need_stage_frz && copy_n > 0)
                         {
                             memcpy(g_selfshield_frz_pin, h_frozen, (size_t) copy_n);
                             using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
@@ -6180,11 +6221,26 @@ void selfshield_local_incident_uv_flux(void)
                             });
                         phase_open = false;
                         device_end(phase);
-                        exec.fence("selfshield_uv_flux");
-                        if(gizmo_gpu_check_last_error("selfshield_uv_flux", n_act, 0))
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                        if(borrowed_d_frz) {gpu_gravtree_note_frozen_device_use();}
+#endif
+                        /* Async completion: hydro_force() follows on DefaultExecutionSpace;
+                         * drain via event query (zero fence if complete) at stop/host boundaries. */
+                        if(!g_selfshield_done_event) {g_selfshield_done_event = gizmo_gpu_stream_event_create();}
+                        g_selfshield_done_event_recorded = g_selfshield_done_event
+                            && (gizmo_gpu_stream_event_record(g_selfshield_done_event) == 0);
+                        if(g_selfshield_done_event_recorded)
                         {
-                            gizmo_request_controlled_stop(7711, "selfshield_local_incident_uv_flux: device kernel failed",
-                                                          __FILE__, __LINE__, __FUNCTION__);
+                            g_selfshield_pending_count = n_act;
+                        }
+                        else
+                        {
+                            exec.fence("selfshield_uv_flux");
+                            if(gizmo_gpu_check_last_error("selfshield_uv_flux", n_act, 0))
+                            {
+                                gizmo_request_controlled_stop(7711, "selfshield_local_incident_uv_flux: device kernel failed",
+                                                              __FILE__, __LINE__, __FUNCTION__);
+                            }
                         }
                         return;
                     }
@@ -6207,6 +6263,7 @@ void selfshield_local_incident_uv_flux(void)
         }
     }
 
+    selfshield_finish_async();
     OTH_HOST_ACQ_IF(true);
     step_materialize_active();
     const int n_act = (int)ActiveParticleList.size();

@@ -1318,8 +1318,14 @@ gravity_walk_attempt:
     }
 #endif
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-    /* The after-gravity UV reader still borrows the independent host mask. */
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    /* Release device_work now while retaining device_frozen across hydro_gradient_calc()
+     * -> selfshield_local_incident_uv_flux() (drained & freed safely by frozen_user_event). */
+    gpu_gravtree_end_work_receipt();
+#else
+    /* The after-gravity UV reader is not compiled; close the full receipt now. */
     gpu_gravtree_end_active_receipt();
+#endif
 #endif
 
     /* Accumulate substantial GPU walks throughout the window. Sampling only

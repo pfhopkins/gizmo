@@ -126,7 +126,7 @@ void do_first_halfstep_kick(bool defer_completion)
     gpu_particles_arena_invalidate(); /* host Vel/Entropy kicked; arena stale */
 }
 
-void do_second_halfstep_kick(void)
+void do_second_halfstep_kick(bool defer_completion)
 {
     int i; integertime ti_step, tstart=0, tend=0;
 #ifdef KETJU_REGULARIZATION
@@ -171,10 +171,13 @@ void do_second_halfstep_kick(void)
 #endif
     const double t_kick2_adapt0 = my_second();
     int kick2_ran_gpu = 0;
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(TURB_DRIVING) || defined(EOS_TILLOTSON) || defined(EOS_ANEOS) || defined(KETJU_REGULARIZATION)
+    defer_completion = false;
+#endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
-    kick2_ran_gpu = gpu_kicks_run(true, 1);
+    kick2_ran_gpu = gpu_kicks_run(true, 1, defer_completion);
 #else
-    kick2_ran_gpu = gpu_kicks_run(false, 1);
+    kick2_ran_gpu = gpu_kicks_run(false, 1, defer_completion);
 #endif
     if(!kick2_ran_gpu)
     {
