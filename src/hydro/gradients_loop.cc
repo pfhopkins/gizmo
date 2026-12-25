@@ -1857,7 +1857,8 @@ static int mhd_cg_iter_ghost_unpack_device_async(const int *d_slots, const char 
 static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_csr_init,
                                              int n_act, bool in_place,
                                              GradDevPoolLease & /*lease*/,
-                                             const std::vector<int> &zero_mass_gas)
+                                             const std::vector<int> &zero_mass_gas,
+                                             bool skip_initial_stop_poll)
 {
     struct temporary_data_topass *d_passer = (n_act > 0) ? g_grad_dev_pool.d_passer : nullptr;
     GradCompactIn                *d_in     = (n_act > 0) ? g_grad_dev_pool.d_in     : nullptr;
@@ -2004,8 +2005,12 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
         };
         (void) grad_stream_h2d_gather(d_in, act_host, n_act, pack_in);
     }
-    /* All ranks must agree to stop before entering the collective loop. */
-    gizmo_exit_bad_stop_if_requested("gradients:initial_gpu_row_staging");
+    /* All ranks must agree to stop before entering the collective loop. When the
+     * collective entry vote already proved ordered_device_rows (zero row staging)
+     * and zero pending stops on all ranks, skip the redundant Allreduce. */
+    if(!skip_initial_stop_poll) {
+        gizmo_exit_bad_stop_if_requested("gradients:initial_gpu_row_staging");
+    }
 
     /* Zero d_passer[0..n_act) + output gradients on GPU (matches host zeroing verbatim:
      * preserves Gradients.B under MHD_CONSTRAINED_GRADIENT and Gradients.Phi under
@@ -2017,10 +2022,10 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
         auto *phase_cell = phase.cell;
         try {
             Kokkos::DefaultExecutionSpace exec;
-            Kokkos::View<uint8_t *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-                passer_bytes((uint8_t *)d_passer, (size_t)n_act * sizeof(struct temporary_data_topass));
-            Kokkos::deep_copy(exec, passer_bytes, (uint8_t)0);
             if(!in_place) {
+                Kokkos::View<uint8_t *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                    passer_bytes((uint8_t *)d_passer, (size_t)n_act * sizeof(struct temporary_data_topass));
+                Kokkos::deep_copy(exec, passer_bytes, (uint8_t)0);
                 Kokkos::View<uint8_t *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
                     out_bytes((uint8_t *)d_out, (size_t)n_act * sizeof(GradCompactOut));
                 Kokkos::deep_copy(exec, out_bytes, (uint8_t)0);
@@ -2036,8 +2041,17 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 #ifdef TURB_DIFF_DYNAMIC
                 const double smoothInv_d = 1.0 / All.TurbDynamicDiffSmoothing;
 #endif
+                constexpr size_t passer_elem_bytes = sizeof(struct temporary_data_topass);
+                constexpr size_t passer_u64_words  = passer_elem_bytes / sizeof(uint64_t);
+                static_assert(alignof(struct temporary_data_topass) >= alignof(uint64_t),
+                              "temporary_data_topass must be 8-byte aligned for u64 zeroing");
                 Kokkos::parallel_for("grad_gpu_zero_init", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_act),
                                      KOKKOS_LAMBDA(const int aa) {
+                    /* Fused passer zeroing in-place (byte/u64 loop avoids struct copy on lane stack). */
+                    uint8_t *pb = reinterpret_cast<uint8_t *>(&d_passer[aa]);
+                    uint64_t *pw = reinterpret_cast<uint64_t *>(pb);
+                    for(size_t w = 0; w < passer_u64_words; ++w) {pw[w] = 0ULL;}
+                    for(size_t b = passer_u64_words * sizeof(uint64_t); b < passer_elem_bytes; ++b) {pb[b] = 0u;}
                     const int i = d_act[aa];
 #ifdef TURB_DIFF_DYNAMIC
                     phase_cell[i].Velocity_hat = phase_cell[i].Velocity_bar * smoothInv_d;
@@ -2960,17 +2974,20 @@ void hydro_gradient_calc(void)
             || (corridor_csr_init->row_order != 0
                 && corridor_csr_init->device_active_indices == corridor_csr_init->device->d_active));
         const int row_readiness = ordered_device_rows ? 2 : (resident_csr ? 1 : 0);
-        int gate_in[3]  = { local_ready, -n_act, row_readiness };
-        int gate_out[3] = { local_ready, -n_act, row_readiness };
+        const int local_no_stop = (gizmo_controlled_stop_local_reason() == NULL) ? 1 : 0;
+        int gate_in[4]  = { local_ready, -n_act, row_readiness, local_no_stop };
+        int gate_out[4] = { local_ready, -n_act, row_readiness, local_no_stop };
         if(NTask > 1) {
-            MPI_Allreduce(gate_in, gate_out, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            MPI_Allreduce(gate_in, gate_out, 4, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         }
         const int all_ready = gate_out[0];
         const int max_n_act = -gate_out[1];
+        const bool all_ordered_rows = (gate_out[2] == 2);
+        const bool skip_initial_stop_poll = all_ordered_rows && (gate_out[3] == 1);
         const int offload_min = gizmo_gpu_offload_min_count(GPU_OFFLOAD_PARTICLE_LOOP);
         if(all_ready && max_n_act > 0
-           && ((gate_out[2] && max_n_act >= 256) || max_n_act >= offload_min)) {
-                [[maybe_unused]] const bool ordered_small_rows = gate_out[2] == 2 && max_n_act < 256;
+           && (all_ordered_rows || (gate_out[2] && max_n_act >= 256) || max_n_act >= offload_min)) {
+                [[maybe_unused]] const bool ordered_small_rows = all_ordered_rows && max_n_act < 256;
                 std::vector<int> zero_mass_gas;
                 /* The corridor's ordered selection already checked every active gas mass. */
                 bool zm_done_gpu = gizmo_sym_all_active_gas_eligible;
@@ -3070,13 +3087,13 @@ void hydro_gradient_calc(void)
                         if(P[i].Type == 0 && !(P[i].Mass > 0)) { zero_mass_gas.push_back(i); }
                     }
                 }
-                hydro_gradient_calc_gpu_pipeline(corridor_csr_init, n_act, in_place, lease, zero_mass_gas);
+                hydro_gradient_calc_gpu_pipeline(corridor_csr_init, n_act, in_place, lease, zero_mass_gas, skip_initial_stop_poll);
 #ifdef OTH_P0_SCOREBOARD
                 int device_shadow_rows = 0;
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
                 StepActiveDeviceView shadow_active;
-                if(ordered_small_rows && step_borrow_active_device(shadow_active)) {
+                if(all_ordered_rows && step_borrow_active_device(shadow_active)) {
                     host_walk_shadow_update_device_indices(shadow_active.ids, shadow_active.count);
 #ifdef OTH_P0_SCOREBOARD
                     device_shadow_rows = shadow_active.count;
@@ -3088,8 +3105,7 @@ void hydro_gradient_calc(void)
 #endif
 #ifdef OTH_P0_SCOREBOARD
                 if(ordered_small_rows) {
-                    // This gate admits small batches only at the configured cutoff.
-                    nlr_note_tiny_resident_gradients(/*below_cutoff=*/false, !zm_done_gpu, device_shadow_rows);
+                    nlr_note_tiny_resident_gradients(/*below_cutoff=*/max_n_act < offload_min, !zm_done_gpu, device_shadow_rows);
                 }
 #endif
                 double t1 = my_second();

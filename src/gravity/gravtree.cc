@@ -150,6 +150,7 @@ void gpu_gravtree_end_active_receipt();
  *  predicate reads; see the call site for what disagrees if it is asked twice.  Sized to the
  *  active set, not to NumPart, so a step with few actives pays for few actives. */
 static std::vector<unsigned char> TreeforceCandidateFrozen;
+static StepActiveDeviceView TreeforceCandidateFrozenActiveView;
 
 void gravity_freeze_treeforce_candidates(void)
 {
@@ -158,6 +159,8 @@ void gravity_freeze_treeforce_candidates(void)
     if(!resident_ids) {step_materialize_active();}
     const int n_act = resident_ids ? active_view.count : (int) ActiveParticleList.size();
     TreeforceCandidateFrozen.assign((size_t) n_act, 0);
+    TreeforceCandidateFrozenActiveView = (resident_ids && active_view.is_discrete_device())
+        ? active_view : StepActiveDeviceView{};
     if(n_act <= 0) {return;}
     if(gpu_gravtree_prewalk_init(resident_ids ? NULL : ActiveParticleList.data(), n_act,
 #ifdef HERMITE_INTEGRATION
@@ -188,11 +191,27 @@ extern "C" const unsigned char *gravity_treeforce_candidate_frozen_data(int *n_o
     if(n_out) {*n_out = (int) TreeforceCandidateFrozen.size();}
     return TreeforceCandidateFrozen.empty() ? NULL : TreeforceCandidateFrozen.data();
 }
+
+bool gravity_treeforce_candidate_frozen_matches_active(const StepActiveDeviceView &view)
+{
+    if(TreeforceCandidateFrozen.empty()) {return true;}
+    const auto &fv = TreeforceCandidateFrozenActiveView;
+    return fv.ids != nullptr && view.is_discrete_device()
+        && fv.ids == view.ids && fv.count == view.count
+        && fv.layout.generation == view.layout.generation
+        && fv.time == view.time && fv.step == view.step;
+}
 #else
 extern "C" const unsigned char *gravity_treeforce_candidate_frozen_data(int *n_out)
 {
     if(n_out) {*n_out = 0;}
     return NULL;
+}
+
+bool gravity_treeforce_candidate_frozen_matches_active(const StepActiveDeviceView &view)
+{
+    (void)view;
+    return true;
 }
 #endif
 

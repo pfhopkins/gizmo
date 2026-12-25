@@ -96,6 +96,10 @@ static bool g_domain_scratch_idle = false;
  * to a deferred sparse queue (g_sub_work_pend_*) with zero launches/fences and flush
  * once before any device read or slot mutation. */
 static DdBuf g_sub_work_dev;
+static DdBuf g_sub_work_move_dev;
+static char *g_sub_work_move_pin = nullptr;
+static size_t g_sub_work_move_pin_cap = 0;
+static bool  g_sub_work_move_pending = false;
 static std::vector<float> g_sub_work_host;
 static std::vector<float> g_sub_work_host_cache;
 static std::vector<int>   g_sub_work_pend_idx;
@@ -144,6 +148,23 @@ static void dd_recover(void)
     catch(...) {gizmo_fatal_hard_exit_reviewed(90032001, "gpu_domain: recovery fence failed", __FILE__, __LINE__, __FUNCTION__);}
 }
 
+static void dd_sub_work_drain_move(void)
+{
+    if(!g_sub_work_move_pending) {return;}
+    try {DdExec().fence("gpu_domain_sub_work_move_drain");}
+    catch(...) {dd_recover();}
+    g_sub_work_move_pending = false;
+}
+
+static void dd_sub_work_move_release(void)
+{
+    dd_sub_work_drain_move();
+    dd_buf_free_unfenced(g_sub_work_move_dev);
+    if(g_sub_work_move_pin) {gizmo_gpu_free_pinned_host(g_sub_work_move_pin);}
+    g_sub_work_move_pin = nullptr;
+    g_sub_work_move_pin_cap = 0;
+}
+
 template <class Policy, class F>
 static bool dd_for_async(const char *tag, const Policy &policy, const F &f)
 {
@@ -155,7 +176,8 @@ static bool dd_for_async(const char *tag, const Policy &policy, const F &f)
 static bool dd_fence(const char *tag, long long n)
 {
     try {Kokkos::fence(tag);}
-    catch(...) {dd_recover(); return false;}
+    catch(...) {dd_recover(); g_sub_work_move_pending = false; return false;}
+    g_sub_work_move_pending = false;
     return gizmo_gpu_check_last_error(tag, (int) (n < INT_MAX ? n : INT_MAX)) == 0;
 }
 
@@ -2597,33 +2619,61 @@ void gpu_domain_subcycle_history_move_seq(const int *dst, const int *src, int co
             const size_t half_bytes = (size_t) count * sizeof(int);
             const size_t src_off = (half_bytes + 15ULL) & ~15ULL;
             const size_t tot_bytes = src_off + half_bytes;
-            char *d_buf = static_cast<char *>(dd_buf_reserve(g_small, tot_bytes, "gpu_domain_small"));
-            if(!d_buf) {gpu_domain_subcycle_history_invalidate(); return;}
-            int *d_dst = reinterpret_cast<int *>(d_buf);
-            int *d_src = reinterpret_cast<int *>(d_buf + src_off);
-            if(!gizmo_gpu_copy_to_device_staged(d_dst, dst, half_bytes)
-               || !gizmo_gpu_copy_to_device_staged(d_src, src, half_bytes)) {
+            /* Dedicated async staging buffer avoids sharing g_small and removes 3 fences/call
+             * from rearrange_particle_sequence (drift/splitmg). */
+            dd_sub_work_drain_move();
+            if(g_sub_work_move_dev.cap < tot_bytes) {
+                size_t want = tot_bytes + (tot_bytes >> 2) + 256u;
+                if(!gizmo_device_has_room(want, 0.5)) {want = tot_bytes;}
+                if(!gizmo_device_has_room(want, 0.5)) {gpu_domain_subcycle_history_invalidate(); return;}
+                void *nd = gizmo_gpu_alloc_device(want, "gpu_domain_sub_work_move");
+                if(!nd) {gpu_domain_subcycle_history_invalidate(); return;}
+                dd_buf_free_unfenced(g_sub_work_move_dev);
+                g_sub_work_move_dev.p = nd;
+                g_sub_work_move_dev.cap = want;
+            }
+            if(g_sub_work_move_pin_cap < tot_bytes) {
+                const size_t want = tot_bytes + (tot_bytes >> 2) + 256u;
+                char *np = static_cast<char *>(gizmo_gpu_alloc_pinned_host(want, "gpu_domain_sub_work_move_pin"));
+                if(!np) {gpu_domain_subcycle_history_invalidate(); return;}
+                if(g_sub_work_move_pin) {gizmo_gpu_free_pinned_host(g_sub_work_move_pin);}
+                g_sub_work_move_pin = np;
+                g_sub_work_move_pin_cap = want;
+            }
+            memcpy(g_sub_work_move_pin, dst, half_bytes);
+            memcpy(g_sub_work_move_pin + src_off, src, half_bytes);
+            char *d_buf = static_cast<char *>(g_sub_work_move_dev.p);
+            try {
+                using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                Kokkos::deep_copy(DdExec(),
+                    Kokkos::View<char *, DdDev, Unm>(d_buf, tot_bytes),
+                    Kokkos::View<const char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_sub_work_move_pin, tot_bytes));
+            } catch(...) {
+                dd_recover();
                 gpu_domain_subcycle_history_invalidate();
                 return;
             }
+            int *d_dst = reinterpret_cast<int *>(d_buf);
+            int *d_src = reinterpret_cast<int *>(d_buf + src_off);
             float *d_acc = static_cast<float *>(g_sub_work_dev.p);
             const bool ok = can_parallel
-                ? dd_for("gpu_domain_sub_work_move_seq_par", Kokkos::RangePolicy<DdExec>(0, count),
-                         KOKKOS_LAMBDA(const int k) {
-                             const int d = d_dst[k], s = d_src[k];
-                             if(d >= 0 && d < old_n && s >= 0 && s < old_n) {d_acc[d] = d_acc[s];}
-                         }, count)
-                : dd_for("gpu_domain_sub_work_move_seq", Kokkos::RangePolicy<DdExec>(0, 1),
-                         KOKKOS_LAMBDA(const int) {
-                             for(int k = 0; k < count; k++) {
-                                 const int d = d_dst[k], s = d_src[k];
-                                 if(d >= 0 && d < old_n && s >= 0 && s < old_n) {d_acc[d] = d_acc[s];}
-                             }
-                         }, 1);
+                ? dd_for_async("gpu_domain_sub_work_move_seq_par", Kokkos::RangePolicy<DdExec>(0, count),
+                               KOKKOS_LAMBDA(const int k) {
+                                   const int d = d_dst[k], s = d_src[k];
+                                   if(d >= 0 && d < old_n && s >= 0 && s < old_n) {d_acc[d] = d_acc[s];}
+                               })
+                : dd_for_async("gpu_domain_sub_work_move_seq", Kokkos::RangePolicy<DdExec>(0, 1),
+                               KOKKOS_LAMBDA(const int) {
+                                   for(int k = 0; k < count; k++) {
+                                       const int d = d_dst[k], s = d_src[k];
+                                       if(d >= 0 && d < old_n && s >= 0 && s < old_n) {d_acc[d] = d_acc[s];}
+                                   }
+                               });
             if(!ok) {
                 gpu_domain_subcycle_history_invalidate();
                 return;
             }
+            g_sub_work_move_pending = true;
         } else {
             float *h_acc = g_sub_work_host.data();
             for(int k = 0; k < count; k++) {
@@ -3287,26 +3337,31 @@ void gpu_domain_retire_full(void)
 extern "C" int gpu_domain_trim_if_idle(void)
 {
     if(!g_domain_scratch_idle) {return 0;}
-    const bool have_dev = g_bulk.p || g_dest.p || g_small.p || g_pack.p || g_keys.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p;
-    const bool have_pin = g_pin_send_part || g_pin_send_gas || g_xdesc_pin;
+    const bool have_dev = g_bulk.p || g_dest.p || g_small.p || g_pack.p || g_keys.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p || g_sub_work_move_dev.p;
+    const bool have_pin = g_pin_send_part || g_pin_send_gas || g_xdesc_pin || g_sub_work_move_pin;
     if(!have_dev && !have_pin) {return 0;}
     if(have_dev) {
         try {Kokkos::fence("gpu_domain_trim_if_idle");}
         catch(...) {return 0;}
-        for(DdBuf *buf : {&g_bulk, &g_dest, &g_small, &g_pack, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk, &g_hist}) {
+        g_sub_work_move_pending = false;
+        for(DdBuf *buf : {&g_bulk, &g_dest, &g_small, &g_pack, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk, &g_hist, &g_sub_work_move_dev}) {
             dd_buf_free_unfenced(*buf);
         }
         g_topwalk_valid = 0;
         g_topwalk_ntop = 0;
     }
-    if(have_pin) {dd_release_pinned_host_buffers();}
+    if(have_pin) {
+        dd_release_pinned_host_buffers();
+        dd_sub_work_move_release();
+    }
     return 1;
 }
 
 void gpu_domain_release(void)
 {
-    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p || g_sub_work_dev.p;
+    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p || g_sub_work_dev.p || g_sub_work_move_dev.p;
     if(have_scratch) {Kokkos::fence("gpu_domain_release");}
+    g_sub_work_move_pending = false;
     dd_buf_free_unfenced(g_bulk);
     dd_buf_free_unfenced(g_keys);
     dd_buf_free_unfenced(g_dest);
@@ -3317,6 +3372,7 @@ void gpu_domain_release(void)
     dd_buf_free_unfenced(g_topwalk);
     dd_buf_free_unfenced(g_hist);
     dd_buf_free_unfenced(g_sub_work_dev);
+    dd_sub_work_move_release();
     std::vector<float>().swap(g_sub_work_host);
     std::vector<float>().swap(g_sub_work_host_cache);
     std::vector<int>().swap(g_sub_work_pend_idx);

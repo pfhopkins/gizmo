@@ -87,6 +87,7 @@ KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, str
 #include "../radiation/rt_source_injection_loop_api.h"
 #endif
 #include "../core/proto.h"
+#include "../gravity/gpu_gravtree.h"
 #include "../core/timestep_control.h"
 #include "../sidm/dm_fluid_functions.h"      /* set_dark_eos_pressure (called from set_eos_pressure_impl above; also pulled via eos_functions.h transitively but explicit is clearer) */
 #include "../sidm/dm_cooling_functions.h"    /* HYDRO_MULTIFLUID_DM_COOLING cooling chain + do_dark_cooling_for_particle (DMCoolTables defined above) */
@@ -2119,8 +2120,24 @@ static bool cooling_scoped_reserve_rows(int need_rows)
 static bool cooling_scoped_replay_rows(const int *orig_ids, int count, CoolingReentry *reentries, bool do_thermal);
 #endif
 
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+static unsigned char *g_selfshield_frz_pin = nullptr;
+static unsigned char *g_selfshield_frz_dev = nullptr;
+static size_t g_selfshield_frz_cap = 0;
+
+static void selfshield_gpu_buffers_release(void)
+{
+    if(g_selfshield_frz_dev) {gizmo_gpu_free_device_unfenced(g_selfshield_frz_dev); g_selfshield_frz_dev = nullptr;}
+    if(g_selfshield_frz_pin) {gizmo_gpu_free_pinned_host(g_selfshield_frz_pin); g_selfshield_frz_pin = nullptr;}
+    g_selfshield_frz_cap = 0;
+}
+#endif
+
 static void cooling_gpu_buffers_release(void)
 {
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+    selfshield_gpu_buffers_release();
+#endif
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && !defined(COOL_GRACKLE) && !defined(CHIMES)
     cooling_scoped_stage_release();
 #endif
@@ -6035,6 +6052,162 @@ double GetLambdaSpecies(long k_index, long index_x0y0, long index_x0y1, long ind
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
 void selfshield_local_incident_uv_flux(void)
 {   /* include local self-shielding with the following */
+    /* Discrete-HBM device path (OTH-01/OTH-10): keeps GradRho -> Rad_Flux_UV/EUV
+     * resident in HBM between hydro_gradient_calc() and hydro_force(), eliminating
+     * per-step step_materialize_active() + ROCm HMM XNACK GPU->CPU->GPU page faults. */
+    if(!gizmo_gpu_default_space_is_host()
+       && !gizmo_gpu_memory_is_host_coherent()
+       && gizmo_particle_storage_device_reads_in_place()
+       && !gizmo_particle_storage_is_host_resident()
+       && gizmo_controlled_stop_local_reason() == NULL)
+    {
+        StepActiveDeviceView active;
+        if(step_borrow_active_device(active) && active.is_discrete_device())
+        {
+            const int n_act = active.count;
+            if(n_act <= 0) {return;}
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+            int frozen_n = 0;
+            const unsigned char *h_frozen = gravity_treeforce_candidate_frozen_data(&frozen_n);
+            const bool have_frozen = (h_frozen != nullptr && frozen_n > 0);
+            const bool order_ok = !have_frozen || gravity_treeforce_candidate_frozen_matches_active(active);
+#else
+            const int frozen_n = 0;
+            const unsigned char *h_frozen = nullptr;
+            const bool have_frozen = false;
+            const bool order_ok = true;
+#endif
+            if(order_ok)
+            {
+                const int copy_n = have_frozen ? ((frozen_n < n_act) ? frozen_n : n_act) : 0;
+                bool frz_ready = !have_frozen;
+                if(have_frozen)
+                {
+                    const size_t need = (size_t) copy_n;
+                    if(g_selfshield_frz_cap >= need && g_selfshield_frz_pin && g_selfshield_frz_dev)
+                    {
+                        frz_ready = true;
+                    }
+                    else
+                    {
+                        size_t want = need + (need >> 2) + 256u;
+                        if(!gizmo_device_has_room(want, 0.5)) {want = need;}
+                        if(gizmo_device_has_room(want, 0.5))
+                        {
+                            unsigned char *nd = (unsigned char *) gizmo_gpu_alloc_device(want, "selfshield_frz_dev");
+                            unsigned char *np = nd ? (unsigned char *) gizmo_gpu_alloc_pinned_host(want, "selfshield_frz_pin") : nullptr;
+                            if(nd && np)
+                            {
+                                if(g_selfshield_frz_dev) {gizmo_gpu_free_device_unfenced(g_selfshield_frz_dev);}
+                                if(g_selfshield_frz_pin) {gizmo_gpu_free_pinned_host(g_selfshield_frz_pin);}
+                                g_selfshield_frz_dev = nd;
+                                g_selfshield_frz_pin = np;
+                                g_selfshield_frz_cap = want;
+                                frz_ready = true;
+                            }
+                            else
+                            {
+                                if(np) {gizmo_gpu_free_pinned_host(np);}
+                                if(nd) {gizmo_gpu_free_device_unfenced(nd);}
+                            }
+                        }
+                    }
+                }
+                if(frz_ready)
+                {
+                    using namespace particle_arena;
+                    /* Rad_Flux_UV/EUV and DelayTimeHII are not in the explicit FG_RT/FG_THERM_COOL
+                     * member tables yet (gpu_particles_arena.cc), so declare FG_COLD_ALL honestly
+                     * under the OTH-01 ownership contract (matching step_wake_commit). */
+                    const FieldMask ss_reads = fields(FG_COLD_ALL);
+                    const FieldMask ss_writes = fields(FG_COLD_ALL);
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    auto phase = device_begin(ss_reads, ss_writes, "selfshield_uv_flux");
+                    auto *P_d = phase.p;
+                    auto *C_d = phase.cell;
+                    const int *d_act = active.ids;
+                    const unsigned char *d_frz = have_frozen ? g_selfshield_frz_dev : nullptr;
+                    const double all_time = All.Time;
+                    const double cf_a3inv = All.cf_a3inv;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+                    const double solar_z0 = All.SolarAbundances[0];
+#endif
+                    const Kokkos::DefaultExecutionSpace exec;
+                    bool phase_open = true;
+                    try
+                    {
+                        if(have_frozen && copy_n > 0)
+                        {
+                            memcpy(g_selfshield_frz_pin, h_frozen, (size_t) copy_n);
+                            using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                            Kokkos::deep_copy(exec,
+                                Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(g_selfshield_frz_dev, (size_t) copy_n),
+                                Kokkos::View<const unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_selfshield_frz_pin, (size_t) copy_n));
+                        }
+                        Kokkos::parallel_for("selfshield_uv_flux", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_act),
+                            KOKKOS_LAMBDA(const int idx) {
+                                if(d_frz && !d_frz[idx]) {return;}
+                                const int i = d_act[idx];
+                                if(P_d[i].Type == 0)
+                                {
+                                    if((C_d[i].Rad_Flux_UV > 0) && (P_d[i].KernelRadius > 0) && (C_d[i].Density > 0) && (P_d[i].Mass > 0) && (all_time > 0))
+                                    {
+                                        C_d[i].Rad_Flux_UV  *= UNIT_FLUX_IN_CGS * 1276.19;
+                                        C_d[i].Rad_Flux_EUV *= UNIT_FLUX_IN_CGS * 1276.19;
+                                        const double surfdensity = evaluate_NH_from_GradRho(P_d[i].GradRho, P_d[i].KernelRadius, C_d[i].Density, P_d[i].NumNgb, 1, i, P_d);
+                                        double tau_nuv = rt_kappa(i, RT_FREQ_BIN_FIRE_UV, P_d, C_d) * surfdensity;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+                                        tau_nuv *= (1.0e-3 + (P_d[i].Metallicity[0] / solar_z0) * return_dust_to_metals_ratio_vs_solar(i, 0, P_d, C_d));
+#endif
+                                        const double tau_euv = 3.7e6 * surfdensity * UNIT_SURFDEN_IN_CGS;
+                                        C_d[i].Rad_Flux_UV  *= exp(-DMIN(tau_nuv, 90.));
+                                        C_d[i].Rad_Flux_EUV *= 0.01 + 0.99 / (1.0 + 0.8 * tau_euv + 0.85 * tau_euv * tau_euv);
+                                    }
+                                    else
+                                    {
+                                        C_d[i].Rad_Flux_UV = C_d[i].Rad_Flux_EUV = 0;
+                                    }
+#if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION)) && defined(GALSF_FB_FIRE_RT_HIIHEATING) && !defined(CHIMES_HII_REGIONS)
+                                    if(C_d[i].DelayTimeHII > 0)
+                                    {
+                                        const double n1000 = C_d[i].Density * cf_a3inv * UNIT_DENSITY_IN_NHCGS / 1000.;
+                                        const double flux_compactHII = DMAX(0.85 * pow(n1000, 1. / 3.), 1) * 2.6e5 * n1000;
+                                        C_d[i].Rad_Flux_UV  += flux_compactHII;
+                                        C_d[i].Rad_Flux_EUV += flux_compactHII;
+                                    }
+#endif
+                                }
+                            });
+                        phase_open = false;
+                        device_end(phase);
+                        exec.fence("selfshield_uv_flux");
+                        if(gizmo_gpu_check_last_error("selfshield_uv_flux", n_act, 0))
+                        {
+                            gizmo_request_controlled_stop(7711, "selfshield_local_incident_uv_flux: device kernel failed",
+                                                          __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        return;
+                    }
+                    catch(...)
+                    {
+                        if(phase_open && phase.p) {device_end(phase);}
+                        try {exec.fence("selfshield_uv_flux_recover");}
+                        catch(...)
+                        {
+                            gizmo_fatal_hard_exit_reviewed(90009003,
+                                "selfshield_local_incident_uv_flux: recovery fence failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        gizmo_request_controlled_stop(7711, "selfshield_local_incident_uv_flux: device kernel threw",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    OTH_HOST_ACQ_IF(true);
     step_materialize_active();
     const int n_act = (int)ActiveParticleList.size();
 #ifdef _OPENMP
@@ -7610,7 +7783,12 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
             CrKickSinkPolicy(exec, 0, n_act), sink_epilogue);
 #endif
 #else
-        Kokkos::parallel_for("transport_substep_inplace_kick", Kokkos::RangePolicy<>(exec, 0, n_act),
+#ifdef KOKKOS_ENABLE_HIP
+        using InplaceKickPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 2>>;
+#else
+        using InplaceKickPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
+#endif
+        Kokkos::parallel_for("transport_substep_inplace_kick", InplaceKickPolicy(exec, 0, n_act),
             KOKKOS_LAMBDA(const int aa) {
                 const int i = active_d[aa];
                 if(P_d[i].Type != 0 || !(P_d[i].Mass > 0)) {return;}

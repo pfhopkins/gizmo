@@ -130,6 +130,9 @@ const unsigned char *gravity_treeforce_candidate_frozen_data(int *n_out);
 
 #ifdef __cplusplus
 }
+struct StepActiveDeviceView;
+/* True iff TreeforceCandidateFrozen was frozen for the exact same active-list view/order. */
+bool gravity_treeforce_candidate_frozen_matches_active(const StepActiveDeviceView &view);
 #endif
 
 /* One committed walk of target i, as work for the next domain decomposition: its interactions added

@@ -10875,7 +10875,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                                     g_hydro_eval_wk_pin, (size_t)(TIMEBINS + 1)));
                         }
 #ifdef KOKKOS_ENABLE_HIP
-                        Kokkos::parallel_for(kname, Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>(exec, 0, num_active), hydro_body);
+                        if constexpr (sizeof(struct gas_cell_data) > 2048) {
+                            Kokkos::parallel_for(kname, Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>(exec, 0, num_active), hydro_body);
+                        } else {
+                            Kokkos::parallel_for(kname, Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, num_active), hydro_body);
+                        }
 #else
                         Kokkos::parallel_for(kname, Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, num_active), hydro_body);
 #endif
