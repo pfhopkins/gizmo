@@ -1208,8 +1208,10 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
 #endif
 
     for(int step = 0; step < n_pow2; step++) {
-        /* Match native run.cc order (rt_source_injection -> gradients -> transport -> driftkick -> cooling):
-         * inject fresh source photons and refresh gradients at the start of each cell's stride interval! */
+        /* Exact native run.cc:1050->1080->1113->1222 operator order:
+         *   gradients -> transport -> driftkick -> rt_source_injection -> cooling/photoionization!
+         * Placing rt_source_injection right before cooling guarantees freshly injected H0 photons
+         * photoionize HI -> HII and lower Rad_Kappa[H0] BEFORE the next step's driftkick absorbs them. */
         for(int i = 0; i < n_core; i++) {
             if((step % stride[(size_t)i]) == 0) {
                 act[(size_t)i] = 1u;
@@ -1217,16 +1219,6 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             } else {
                 act[(size_t)i] = 0u;
                 cdt[(size_t)i] = 0.0;
-            }
-        }
-        rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
-        for(int i = 0; i < n_core; i++) {
-            if(!act[(size_t)i]) {continue;}
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
-#ifdef RT_EVOLVE_FLUX
-                C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
-#endif
             }
         }
         rt_refresh_compact_gradients(P_sub, C_sub, g, &act);
@@ -1264,11 +1256,10 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
             }
         }
 
-        /* Exact native per-cell active-kick synchronization: every kicked cell (act[i]==1, cdt[i]=stride[i]*dt_base)
-         * runs driftkick AND immediately updates cooling/photoionization + Rad_Kappa on that exact same substep
-         * (matching native run.cc ActiveParticleList ordering so neutral Rad_Kappa[H0] never lags across substeps!). */
+        /* Exact native per-cell active-kick synchronization: driftkick -> rt_source_injection -> cooling + kappa */
         rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, cdt, /*refresh_all_kappas=*/false,
                                           dv_rad_accum, floor_added_band);
+        rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_base, &act, &cdt);
         for(int i = 0; i < n_core; i++) {
             if(act[(size_t)i]) {
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -1317,6 +1308,9 @@ static int rt_run_c2a_segment(struct particle_data *P_sub,
                                                (double)C_sub[i].InternalEnergy + du_hydro_rate[(size_t)i] * cdt[(size_t)i]);
                 C_sub[i].InternalEnergy     = (MyFloat)u_next;
                 C_sub[i].InternalEnergyPred = (MyFloat)u_next;
+            }
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                C_sub[i].Rad_Kappa[kf] = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
             }
         }
 #endif
@@ -2416,18 +2410,10 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 #endif
 
             for(int km = 0; km < K_macro && all_bands_ok; km++) {
-                /* Match native run.cc order (rt_source_injection -> gradients -> transport -> driftkick -> cooling):
-                 * deposit full dt_m source photons BEFORE transport and absorption kick so cooling never sees
-                 * an un-absorbed post-kick photon spike in optically thick shielded cores! */
-                rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, dt_m);
-                for(int i = 0; i < n_core_glob; i++) {
-                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                        C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
-#ifdef RT_EVOLVE_FLUX
-                        C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
-#endif
-                    }
-                }
+                /* Exact native run.cc:1050->1080->1113->1222 operator order:
+                 *   gradients -> implicit transport -> driftkick -> rt_source_injection -> cooling/photoionization!
+                 * Transport existing photons, run absorption/IR driftkick, then inject fresh source photons right
+                 * before cooling/photoionization + Rad_Kappa refresh (matching native run.cc line 1113 -> 1222). */
                 rt_refresh_compact_gradients(P_sub, C_sub, graph);
 
                 /* Solve non-IR bands first, IR band last (native band ordering) */
@@ -2530,9 +2516,9 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 
                     std::vector<double> band_src((size_t)n_core_glob, 0.0);
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
-                    /* Continuous Rad_Je: source energy is not yet in Rad_E_gamma -> include in PCG RHS.
-                     * Under RT_INJECT_PHOTONS_DISCRETELY, rt_apply_compact_source_injection() above
-                     * already deposited dt_m * S_i into C_sub[i].Rad_E_gamma (zero double-count!). */
+                    /* Continuous Rad_Je: source energy is not injected discretely -> include in PCG RHS.
+                     * Under RT_INJECT_PHOTONS_DISCRETELY, rt_apply_compact_source_injection() below
+                     * deposits dt_m * S_i right after driftkick and before cooling (exact native run.cc order). */
                     for(int i = 0; i < n_core_glob; i++) {
                         band_src[(size_t)i] = src_rates[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf];
                     }
@@ -2549,17 +2535,28 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 }
 
                 if(all_bands_ok) {
-                    /* Coupled stiff photoionization + cooling -> driftkick absorption ordering for macro-steps:
-                     * Set midpoint transported Rad_E_gamma_Pred BEFORE cooling/photoionization so stiff H0
-                     * absorption (c*kappa_H0(HI=1)*rho*dt_m >> 1) does not wipe out ionizing photons before
-                     * HI -> HII photoionization updates Rad_Kappa[H0], then run exact native driftkick! */
-#ifdef COOLING
+                    /* Exact native run.cc:1080 -> 1113 -> 1222 sequence:
+                     *   1) rt_update_driftkick (absorption, IR re-emission, flux damping & Eddington update)
+                     *   2) rt_source_injection (fresh source photons right before cooling/photoionization!)
+                     *   3) ml_cooling_step_scratch_cells + rt_kappa refresh! */
+                    rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core_glob, all_act, all_dt,
+                                                      /*refresh_all_kappas=*/false, dv_rad.data(), floor_added);
+                    rt_apply_compact_source_injection(P_sub, C_sub, n_core_glob, glob_srcs, dt_m);
                     for(int i = 0; i < n_core_glob; i++) {
                         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                            const double e_mid = std::max((double)MIN_REAL_NUMBER,
-                                (double)C_sub[i].Rad_E_gamma[kf] + 0.5 * (double)C_sub[i].Dt_Rad_E_gamma[kf] * dt_m);
-                            C_sub[i].Rad_E_gamma_Pred[kf] = (MyFloat)e_mid;
+                            C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+#ifdef RT_EVOLVE_FLUX
+                            C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
+#endif
                         }
+                    }
+#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
+                    if(!ml_rt_chem_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data())) {
+                        all_bands_ok = false; break;
+                    }
+#endif
+#ifdef COOLING
+                    for(int i = 0; i < n_core_glob; i++) {
                         for(int d = 0; d < 3; d++) {v_pre_cool[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
                         C_sub[i].DtInternalEnergy = (MyFloat)du_hydro_rate[(size_t)i];
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -2588,14 +2585,9 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                                                        (double)C_sub[i].InternalEnergy + du_hydro_rate[(size_t)i] * dt_m);
                         C_sub[i].InternalEnergy     = (MyFloat)u_next;
                         C_sub[i].InternalEnergyPred = (MyFloat)u_next;
-                    }
-#endif
-                    /* Native single-owner absorption, IR re-emission, flux damping & Eddington update */
-                    rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core_glob, all_act, all_dt,
-                                                      /*refresh_all_kappas=*/true, dv_rad.data(), floor_added);
-#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
-                    if(!ml_rt_chem_step_scratch_cells(n_core_glob, P_sub, C_sub, all_dt.data())) {
-                        all_bands_ok = false; break;
+                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                            C_sub[i].Rad_Kappa[kf] = (MyFloat)rt_kappa(i, kf, P_sub, C_sub);
+                        }
                     }
 #endif
                 }
