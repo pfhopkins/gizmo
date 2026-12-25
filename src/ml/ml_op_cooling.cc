@@ -34,7 +34,7 @@ int g_ml_cooling_op_mode_param = 0;
 namespace {
 
 constexpr int    ML_COOL_IN_DIM = 6;
-constexpr int    ML_COOL_H_DIM  = 24;
+constexpr int    ML_COOL_H_DIM  = 32;
 constexpr int    ML_COOL_OUT_DIM = 2;
 
 #ifdef COOLING
@@ -147,6 +147,26 @@ static uint64_t cool_prev_gen(int op_id, int slot_id)
     return 0ULL;
 }
 
+/* Single-source-of-truth per-cell OOD trigger for discrete feedback / shock-debit states */
+KOKKOS_INLINE_FUNCTION
+bool cool_cell_has_discrete_fb_ood(int i, const struct gas_cell_data *kc)
+{
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+    if(kc[i].DelayTimeHII != 0) {return true;}
+#endif
+#ifdef SINK_THERMALFEEDBACK
+    if(kc[i].Injected_Sink_Energy != 0) {return true;}
+#endif
+#ifdef GALSF_FB_TURNOFF_COOLING
+    if(kc[i].DelayTimeCoolingSNe > 0) {return true;}
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+    if(kc[i].CRShock.available(All.Ti_Current) > 0.) {return true;}
+#endif
+    (void)i; (void)kc;
+    return false;
+}
+
 /* Compute limited unsplit hydro work du_hydro [code units] matching cooling.cc:2270-2295 */
 KOKKOS_INLINE_FUNCTION
 double cool_compute_unsplit_du_hydro(int i, const struct particle_data *kp,
@@ -195,6 +215,7 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
     for(int k = 0; k < n_cells; k++) {
         const int i = cell_indices[k];
         if(i < 0 || i >= N_gas || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+        if(include_unsplit_hydro && cool_cell_has_discrete_fb_ood(i, CellP)) {continue;}
         const double rho_p = (double)CellP[i].Density * All.cf_a3inv;
         const double dt_i  = (dt_ref_hint > 0.0) ? dt_ref_hint : get_particle_timestep_in_physical(i, P);
         if(!(rho_p > 0.0) || !(dt_i > 0.0) || !std::isfinite(rho_p) || !std::isfinite(dt_i)) {continue;}
@@ -210,21 +231,36 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
     const double ref_dt  = std::max(1.0e-12, (dt_ref_hint > 0.0) ? dt_ref_hint : exp(glob_ref[1] / glob_ref[2]));
     const double u_min   = std::max(1.0e-30, (double)All.MinEgySpec);
 
-    /* Density-stratified subsample scaled by MPI rank count so 1-rank and multi-rank runs
-     * cover the exact same full density/temperature/metallicity manifold (~3,600 total samples). */
+    /* Log-temperature-stratified (5 bins across log(u/u_min)) + density-sorted subsample scaled by
+     * MPI rank count so all thermal phases (cold ISM, 1e3-1e4 K H/He cliff, 1e4-1e5 K warm CGM,
+     * 1e5-1e6 K metal-line peak, >1e6 K hot halo) are evenly represented rather than starved by IGM. */
     int n_tasks_tr = 1;
     MPI_Comm_size(comm, &n_tasks_tr);
-    std::sort(valid_cells.begin(), valid_cells.end(), [](int a, int b) {
-        return (double)CellP[a].Density < (double)CellP[b].Density;
-    });
-    const int max_loc = std::max(48, 224 / std::max(1, n_tasks_tr));
-    const int n_vc    = (int)valid_cells.size();
-    const int stride  = (n_vc > max_loc) ? (n_vc / max_loc) : 1;
+    std::vector<int> t_bins[5];
+    for(int i : valid_cells) {
+        const double lr = log10(std::max(1.0, (double)CellP[i].InternalEnergy / u_min));
+        int b = (lr < 1.0) ? 0 : ((lr < 2.0) ? 1 : ((lr < 3.0) ? 2 : ((lr < 4.0) ? 3 : 4)));
+        t_bins[b].push_back(i);
+    }
+    int n_pop_bins = 0;
+    for(int b = 0; b < 5; b++) {if(!t_bins[b].empty()) {n_pop_bins++;}}
+    const int max_loc = std::max(60, 280 / std::max(1, n_tasks_tr));
+    const int per_bin = std::max(8, max_loc / std::max(1, n_pop_bins));
+    std::vector<int> chosen_cells;
+    chosen_cells.reserve((size_t)max_loc + 16u);
+    for(int b = 0; b < 5; b++) {
+        if(t_bins[b].empty()) {continue;}
+        std::sort(t_bins[b].begin(), t_bins[b].end(), [](int a, int c) {
+            return (double)CellP[a].Density < (double)CellP[c].Density;
+        });
+        const int nb = (int)t_bins[b].size();
+        const int st = (nb > per_bin) ? (nb / per_bin) : 1;
+        for(int k = 0; k < nb; k += st) {chosen_cells.push_back(t_bins[b][(size_t)k]);}
+    }
     std::vector<int> base_idx;
     std::vector<double> base_u0, base_rho_code, base_ne0, base_z, base_dt, base_duh;
     std::vector<double> base_dt_mid, base_dt_eq;
-    for(int k = 0; k < n_vc; k += stride) {
-        const int i = valid_cells[(size_t)k];
+    for(int i : chosen_cells) {
         const double u0 = std::max(u_min, (double)CellP[i].InternalEnergy);
         const double rho_c = std::max(1.0e-30, (double)CellP[i].Density);
         const double ne0 = std::max(0.0, std::min(2.0, (double)CellP[i].Ne));
@@ -454,6 +490,8 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
                 }
                 const int stride_g = (n_sam > 2400) ? (n_sam / 2400) : 1;
                 double sq_err = 0.0, sq_ne = 0.0;
+                double bin_sq[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+                int    bin_nv[5] = {0, 0, 0, 0, 0};
                 int n_v = 0, idx_seen = 0;
                 for(int p = 0; p < n_sam; p += stride_g) {
                     const int k = perm[(size_t)p];
@@ -463,14 +501,28 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
                     ml_eval_forward(sp_chk.arch, cpar.data(), nullptr, r9, yo, aa, ab);
                     const double e  = yo[0] - r9[6]; /* physical xi1 error */
                     const double en = yo[1] - r9[7]; /* electron abundance ne1 error */
-                    if(std::isfinite(e) && std::isfinite(en)) {sq_err += e * e; sq_ne += en * en; n_v++;}
-                    else {acc_ok = 0; break;}
+                    if(std::isfinite(e) && std::isfinite(en)) {
+                        sq_err += e * e; sq_ne += en * en; n_v++;
+                        const double xi_raw = r9[1] * box.half[1] + box.mid[1];
+                        const double lr = xi_raw / 2.302585092994046;
+                        const int tb = (lr < 1.0) ? 0 : ((lr < 2.0) ? 1 : ((lr < 3.0) ? 2 : ((lr < 4.0) ? 3 : 4)));
+                        bin_sq[tb] += e * e;
+                        bin_nv[tb]++;
+                    } else {acc_ok = 0; break;}
                 }
                 rmse_val = (n_v > 0) ? sqrt(sq_err / (double)n_v) : 1.0;
                 rmse_ne  = (n_v > 0) ? sqrt(sq_ne  / (double)n_v) : 1.0;
                 if(!(rmse_val <= rmse_tol) || !(rmse_ne <= 0.05)) {acc_ok = 0;}
-                printf("ML_OP_COOLING trained slot=%d n_sam=%d val_n=%d rmse_xi1=%.4f rmse_ne1=%.4f tol=%.3f ok=%d\n",
-                       slot_id, n_sam, n_v, rmse_val, rmse_ne, rmse_tol, acc_ok);
+                double max_bin_rmse = 0.0;
+                for(int tb = 0; tb < 5; tb++) {
+                    if(bin_nv[tb] >= 8) {
+                        const double br = sqrt(bin_sq[tb] / (double)bin_nv[tb]);
+                        if(br > max_bin_rmse) {max_bin_rmse = br;}
+                        if(!(br <= 1.75 * rmse_tol)) {acc_ok = 0;}
+                    }
+                }
+                printf("ML_OP_COOLING trained slot=%d n_sam=%d val_n=%d rmse_xi1=%.4f max_tbin_rmse=%.4f rmse_ne1=%.4f tol=%.3f ok=%d\n",
+                       slot_id, n_sam, n_v, rmse_val, max_bin_rmse, rmse_ne, rmse_tol, acc_ok);
                 fflush(stdout);
             } else {acc_ok = 0;}
             (void)ml_engine_release_lease_raw(l_chk, nullptr);
@@ -528,6 +580,7 @@ static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
         const int step = std::max(1, N_gas / 32);
         for(int i = 0; i < N_gas && (int)idx.size() < 32; i += step) {
             if(P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+            if(cool_cell_has_discrete_fb_ood(i, CellP)) {continue;}
             const double dtime = get_particle_timestep_in_physical(i, P);
             if(!(dtime > 0.0)) {continue;}
             const double uold  = DMAX(norm.u_min, (double)CellP[i].InternalEnergy);
@@ -676,15 +729,16 @@ void ml_op_cooling_finalize(void)
 #ifdef COOLING
 bool ml_op_cooling_standalone_compile_supported(void)
 {
-    /* Exclude hidden-state, radiative-feedback, MHD Alfvén-limiter, and detailed diagnostic
-     * output flags not yet represented in the 6D local input vector. */
+    /* Exclude host-library / unmodeled-reservoir flags not yet represented in the 6D local
+     * input vector. Discrete per-cell feedback triggers (GALSF_FB_FIRE_RT_HIIHEATING,
+     * SINK_THERMALFEEDBACK, GALSF_FB_TURNOFF_COOLING, CRFLUID_INJECTION_AT_SHOCKS==2) are
+     * handled via zero-loss per-cell OOD fallback to exact native DoCooling(). */
 #if defined(COOLING_SOLVE_IN_HOST_LIBRARY) || defined(COOL_MOLECFRAC_NONEQM) || \
     defined(RADTRANSFER) || defined(TWO_TEMPERATURE_PLASMA) || defined(GALSF_ISMDUSTCHEM_MODEL) || \
-    (defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)) || \
-    defined(SINK_THERMALFEEDBACK) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || \
-    defined(GALSF_FB_FIRE_RT_LOCALRAD) || defined(COOL_UVB_SELFSHIELD_LOCAL) || \
-    defined(COSMIC_RAY_FLUID) || defined(GALSF_EFFECTIVE_EQS) || defined(GALSF_FB_TURNOFF_COOLING) || \
-    defined(HYDRO_MULTIFLUID_DM) || defined(TRANSPORT_SUBCYCLE_COOLING) || defined(EOS_GENERAL) || \
+    defined(GALSF_FB_FIRE_RT_LOCALRAD) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || \
+    defined(COOL_UVB_SELFSHIELD_LOCAL) || defined(COSMIC_RAY_FLUID) || \
+    defined(GALSF_EFFECTIVE_EQS) || defined(HYDRO_MULTIFLUID_DM) || \
+    defined(TRANSPORT_SUBCYCLE_COOLING) || defined(EOS_GENERAL) || \
     defined(ELASTIC_STATE_DEPENDENT_STRENGTH) || defined(MAGNETIC) || \
     defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
     return false;
@@ -803,6 +857,7 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                 d_ood[k] = 0u; /* native cooling is a no-op when dtime <= 0 */
                 return;
             }
+            if(cool_cell_has_discrete_fb_ood(i, kc)) {d_ood[k] = 1u; return;}
             const double uold = DMAX(norm.u_min, (double)kc[i].InternalEnergy);
             const double rho_p = (double)kc[i].Density * All.cf_a3inv;
             if(!(rho_p > 0.0) || !isfinite(uold) || !isfinite(rho_p)) {
@@ -923,6 +978,7 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         if(!(dtime > 0.0) || !(CellP[i].Mass > 0.0) || P[i].Type != 0) {
             is_ood[(size_t)k] = 0u; continue;
         }
+        if(cool_cell_has_discrete_fb_ood(i, CellP)) {is_ood[(size_t)k] = 1u; continue;}
         const double uold = DMAX(norm.u_min, (double)CellP[i].InternalEnergy);
         const double rho_p = (double)CellP[i].Density * All.cf_a3inv;
         if(!(rho_p > 0.0) || !std::isfinite(uold) || !std::isfinite(rho_p)) {
