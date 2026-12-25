@@ -958,6 +958,14 @@ static void rt_compute_cell_src_rates_dev(const struct particle_data *d_P,
     if(n_core <= 0) {return;}
     Kokkos::parallel_for("rt_imp_cell_src_rates", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
         KOKKOS_LAMBDA(const int j) {
+            if(n_src <= 0) {
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    const double je = rt_fmax(0.0, (double)d_C[j].Rad_Je[kf]);
+                    d_src_rates[(size_t)j * (size_t)N_RT_FREQ_BINS + (size_t)kf] = je;
+                    if(d_band_src) {d_band_src[(size_t)kf * (size_t)n_core + (size_t)j] = je;}
+                }
+                return;
+            }
             double rates[N_RT_FREQ_BINS];
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {rates[kf] = 0.0;}
             for(int s = 0; s < n_src; s++) {
@@ -1016,12 +1024,19 @@ static void rt_apply_compact_source_injection_dev(struct particle_data *d_P,
 #ifdef RT_SOURCE_INJECTION
     if(n_core <= 0 || !(dt_sub > 0.0)) {return;}
     if(n_src <= 0) {
-        if(as_continuous_je) {
+        if(d_band_src) {
+            Kokkos::parallel_for("rt_imp_src_restore_je", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
+                KOKKOS_LAMBDA(const int j) {
+                    if(d_act && !d_act[j]) {return;}
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        d_C[j].Rad_Je[kf] = (MyFloat)d_band_src[(size_t)kf * (size_t)n_core + (size_t)j];
+                    }
+                });
+        } else if(as_continuous_je) {
             Kokkos::parallel_for("rt_imp_src_zero_je", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
                 KOKKOS_LAMBDA(const int j) {
                     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                         d_C[j].Rad_Je[kf] = 0;
-                        if(d_band_src) {d_band_src[(size_t)kf * (size_t)n_core + (size_t)j] = 0.0;}
                     }
                 });
         }
@@ -1771,7 +1786,8 @@ static int rt_run_explicit_fct_segment_dev(RtImpDevWs &ws,
 #ifdef RT_SOURCE_INJECTION
                                               ws.d_src_locs,
 #endif
-                                              n_src, dt_base, d_act, d_cdt, ws.d_dv_rad);
+                                              n_src, dt_base, d_act, d_cdt, ws.d_dv_rad,
+                                              /*as_continuous_je=*/false, ws.d_band_src);
         rt_refresh_compact_gradients_dev(d_P, d_C, n_core, d_row_ptr, d_col_idx, d_act);
         rt_eval_compact_flux_register_step_dev(d_P, d_C, n_core, n_tot, d_row_ptr, d_col_idx,
                                                d_stride, step, dt_base, d_reg_dE, d_reg_dF, d_reg_irT,
@@ -2677,6 +2693,14 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     for(const auto &s : glob_srcs) {
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {lum_tot_now += s.lum_rate[kf];}
     }
+    if(n_src_glob <= 0) {
+        for(int i = 0; i < n_core_glob; i++) {
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                const double je = (double)h_C[i].Rad_Je[kf];
+                if(std::isfinite(je) && je > 0.0) {lum_tot_now += je;}
+            }
+        }
+    }
 
     bool want_warm      = false;
     bool collect_sample = false;
@@ -2737,9 +2761,11 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
         if(seg > 0) {
             rt_recompute_compact_density_nvt_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx);
         }
-        rt_recompute_source_kernel_sums_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob);
-        rt_compute_cell_src_rates_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob,
-                                      ws.d_src_rates, ws.d_band_src);
+        if(n_src_glob > 0 || seg == 0) {
+            rt_recompute_source_kernel_sums_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob);
+            rt_compute_cell_src_rates_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob,
+                                          ws.d_src_rates, ws.d_band_src);
+        }
 
         if(want_schur_pcg) {
             rt_precompute_csr_edge_geom_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx,
@@ -3284,7 +3310,9 @@ bool rt_implicit_apply_region_commit(const int *p_idx, int ng,
             CellP[i].Rad_E_gamma[b]      = (MyFloat)e_new;
             CellP[i].Rad_E_gamma_Pred[b] = (MyFloat)e_new;
             CellP[i].Dt_Rad_E_gamma[b]   = 0;
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
             CellP[i].Rad_Je[b]           = 0;
+#endif
             if(has_rt) {CellP[i].Rad_Kappa[b] = (MyFloat)rt_res->rad_kappa[(size_t)g * (size_t)N_RT_FREQ_BINS + (size_t)b];}
 #ifdef RT_EVOLVE_FLUX
             for(int d = 0; d < 3; d++) {

@@ -9017,6 +9017,10 @@ bool ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
 #else
     if(n_cells <= 0) {return true;}
     if(!P_sub || !C_sub || !dt_phys) {return false;}
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+    const double saved_tsub_frac = All.Transport_Subcycle_dt_fraction;
+    All.Transport_Subcycle_dt_fraction = 1.0;
+#endif
     g_ml_cooling_nonfatal_probe = 1;
     int any_fail = 0;
 #ifdef _OPENMP
@@ -9024,11 +9028,23 @@ bool ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
 #endif
     for(int i = 0; i < n_cells; i++) {
         if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0) || !(dt_phys[i] > 0.0)) {continue;}
+        const integertime saved_dt_step = P_sub[i].dt_step;
+        const double dt_unit = unit_integertime_in_physical(i, P_sub);
+        if(dt_unit > 0.0 && isfinite(dt_phys[i])) {
+            const double ti_d = dt_phys[i] / dt_unit;
+            if(isfinite(ti_d) && ti_d >= 1.0 && ti_d < (double)TIMEBASE) {
+                P_sub[i].dt_step = (integertime)(ti_d + 0.5);
+            }
+        }
         int cell_fail = 0;
         do_the_cooling_for_particle_dt(i, dt_phys[i], P_sub, C_sub, 1, &cell_fail);
+        P_sub[i].dt_step = saved_dt_step;
         if(cell_fail) {any_fail = 1;}
     }
     g_ml_cooling_nonfatal_probe = 0;
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+    All.Transport_Subcycle_dt_fraction = saved_tsub_frac;
+#endif
     return (any_fail == 0) && !gizmo_gpu_device_has_error();
 #endif
 }
@@ -9052,9 +9068,26 @@ bool rt_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_su
 #else
     if(n_cells <= 0) {return true;}
     if(!d_P_sub || !d_C_sub || !d_dt_phys || !d_fail_flag) {return false;}
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+    /* find_abundances_and_rates_impl() and dust_dE_cooling_make_cell_invariants() read
+     * get_particle_timestep_in_physical(i, pp) * All.Transport_Subcycle_dt_fraction.
+     * Hold Transport_Subcycle_dt_fraction = 1.0 and temporarily set scratch d_P_sub[i].dt_step
+     * to match d_dt_phys[i] so non-equilibrium ionization and dust invariants integrate over
+     * the exact macro-step d_dt_phys[i] rather than dt_hydro / Transport_Subcycle_N. */
+    const double saved_tsub_frac = All.Transport_Subcycle_dt_fraction;
+    const bool changed_tsub_frac = (saved_tsub_frac != 1.0);
+    if(changed_tsub_frac) {
+        All.Transport_Subcycle_dt_fraction = 1.0;
+        gizmo_gpu_sync_all();
+    } else {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    }
+#else
     GIZMO_GPU_ENSURE_ALL_FRESH();
+#endif
     const int probe_flag = allow_nonfatal_probe ? 1 : 0;
     int zero = 0, any_fail = 0;
+    bool caught = false;
     try {
         Kokkos::View<int*, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> df(d_fail_flag, 1);
         Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hz(&zero, 1);
@@ -9064,14 +9097,30 @@ bool rt_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_su
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_cells),
             KOKKOS_LAMBDA(const int i) {
                 if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {return;}
+                const integertime saved_dt_step = d_P_sub[i].dt_step;
+                const double dt_unit = unit_integertime_in_physical(i, d_P_sub);
+                if(dt_unit > 0.0 && isfinite(d_dt_phys[i])) {
+                    const double ti_d = d_dt_phys[i] / dt_unit;
+                    if(isfinite(ti_d) && ti_d >= 1.0 && ti_d < (double)TIMEBASE) {
+                        d_P_sub[i].dt_step = (integertime)(ti_d + 0.5);
+                    }
+                }
                 int cell_fail = 0;
                 do_the_cooling_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub, probe_flag, &cell_fail);
+                d_P_sub[i].dt_step = saved_dt_step;
                 if(cell_fail) {d_fail_flag[0] = 1;}
             });
         Kokkos::deep_copy(hf, df);
     } catch(...) {
-        return false;
+        caught = true;
     }
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+    if(changed_tsub_frac) {
+        All.Transport_Subcycle_dt_fraction = saved_tsub_frac;
+        gizmo_gpu_sync_all();
+    }
+#endif
+    if(caught) {return false;}
     return (any_fail == 0) && !gizmo_gpu_device_has_error();
 #endif
 }
