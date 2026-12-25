@@ -1567,6 +1567,9 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
 #endif
     double ax, ay, az, ac, csnd = 0, dt = All.MaxSizeTimestep, dt_courant = 0, dt_divv = 0;
     integertime ti_step; int k; k=0;
+#ifdef CHO_JET
+    const integertime cho_ti_step_old = pp[p].dt_step;
+#endif
 #if defined(SUPER_TIMESTEP_DIFFUSION) && defined(GIZMO_TIMESTEP_ASSIGN_DEVICE)
     const int old_super_j = (pp[p].Type == 0) ? cell[p].Super_Timestep_j : 0;
     const MyFloat old_super_dt = (pp[p].Type == 0) ? cell[p].Super_Timestep_Dt_Explicit : (MyFloat)0;
@@ -2465,7 +2468,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             dt_accr *= DMAX(0.1, All.Sink_accreted_fraction);
 #endif
 #else
+#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP_TEST)
+            dt_accr = 0.01 * DMIN(pp[p].Sink_Mass, All.MaxMassForParticleSplit) / pp[p].Sink_Mdot;
+#else
             dt_accr = 0.1 * DMIN(pp[p].Sink_Mass, All.MaxMassForParticleSplit) / pp[p].Sink_Mdot;
+#endif
 #endif
 #ifdef SINGLE_STAR_FB_JETS
             dt_accr = DMIN(dt_accr, target_mass_for_wind_spawning(p) / pp[p].Sink_Mdot);
@@ -2536,12 +2543,41 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         }
 #endif
 #endif
+#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP_TEST)
+        const auto& bh = pp[p];
+        if(bh.Sink_Mass > 0 && bh.KernelRadius > 0 && (bh.unspawned_wind_mass > 0 || bh.Sink_Mdot_ROI > bh.Sink_Mdot)) {
+            const double kappa = (bh.unspawned_wind_mass > 0) ? bh.unspawned_wind_kappa / bh.unspawned_wind_mass : bh.BH_kappa;
+            if(kappa > 0 && kappa < 1) {
+                const double mdot = bh.Sink_Mdot / sink_eddington_mdot(bh.Sink_Mass);
+                const double eta = (0.38 * bh.Sink_Spin * bh.Sink_Spin + 0.011) * ((mdot > 0.01 && mdot < 1.) ? 0.33 * 0.33 : 1.);
+                const double x0 = sqrt(2. * eta * kappa / (1. - kappa));
+                const double v0 = C_LIGHT_CODE * DMIN(0.3, DMAX(0.001, x0));
+                dt = DMIN(dt, 0.25 * KERNEL_CORE_SIZE * bh.KernelRadius * All.cf_atime / v0);
+            }
+        }
+#endif
     } // if(pp[p].Type == 5)
 
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) /* KYSu: here for de-bugging jet injection model right now */
-    if((pp[p].Type==5) || (pp[p].Type==0 && pp[p].ID==All.SpawnedWindCellID && cell[p].IniDen<0)) {if(dt>All.Sink_spawn_injectionradius/All.Sink_outflow_velocity && All.Sink_spawn_injectionradius>0 && All.Sink_outflow_velocity>0) {dt=All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;}}
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) && !defined(CHO_JET)
+    if(pp[p].Type == 5)
+    {
+        if(All.Sink_spawn_injectionradius > 0 &&
+           All.Sink_outflow_velocity > 0 &&
+           isfinite(All.Sink_outflow_velocity) &&
+           dt > All.Sink_spawn_injectionradius/All.Sink_outflow_velocity)
+        {
+            dt = All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;
+        }
+    }
 #endif
-#endif // SINK_PARTICLES
+#endif // SINK_PARTICLES && GIZMO_TIMESTEP_ASSIGN_HOST
+
+#if defined(SINK_PARTICLES) && (defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) || defined(CHO_JET))
+    if(pp[p].Type == 0 && pp[p].ID == All.SpawnedWindCellID && cell[p].IniDen < 0)
+    {
+        dt = DMIN(dt, -cell[p].IniDen);
+    }
+#endif
 
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     if(CBE_INTEGRATOR_RAD_DOES_TYPE(pp[p].Type))
@@ -2558,8 +2594,12 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     if(pp[p].Type == 5) {
         const double wind_mdot = sink_bh_wind_mdot(pp[p]);
         if(wind_mdot > 0.) {
+#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP_TEST)
+            const double packet_mass = 0.5 * sink_bh_wind_packet_size() * target_mass_for_wind_spawning(p);
+#else
             // Accrue approximately one STARFORGE-style launch packet per step.
             const double packet_mass = sink_bh_wind_packet_size() * target_mass_for_wind_spawning(p);
+#endif
             const double min_ticks = 2. * All.Timebase_interval * timestep_dilation_factor(p, pp);
             const double min_step = 1.01 * DMAX(All.MinSizeTimestep, min_ticks);
             if(packet_mass > 0.) {
@@ -2658,6 +2698,14 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     double dt_timeline = dt / dilation_fac;
     if(dt_timeline > 0.5 * TIMEBASE * All.Timebase_interval) {dt_timeline = 0.5 * TIMEBASE * All.Timebase_interval;} /* prevent integer timeline overflow */
     ti_step = (integertime) (dt_timeline / All.Timebase_interval);
+#ifdef CHO_JET
+    if(cho_ti_step_old > 0) {
+#ifdef CHO_STRICTER_TIMESTEP_TEST
+        if(pp[p].Type == 5 && ti_step > 2 * cho_ti_step_old) ti_step = 2 * cho_ti_step_old;
+#endif
+        if(pp[p].Type == 0 && pp[p].ID == All.SpawnedWindCellID && cell[p].IniDen < 0 && ti_step > cho_ti_step_old) ti_step = cho_ti_step_old;
+    }
+#endif
     /* Floor the step on the integer timeline. This is not the MinSizeTimestep policy: a run that
        has asked for a controlled stop still has to reach the next phase boundary to take it, and a
        zero-length step here would instead abort hard from inside a per-particle loop. */

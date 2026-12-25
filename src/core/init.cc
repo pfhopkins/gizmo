@@ -620,6 +620,15 @@ void init(void)
             if(RestartFlag == 0)
             {
                 P[i].Sink_Mass = All.SeedSinkMass;
+                P[i].Sink_Mdot=0;
+#ifdef CHO_JET
+                P[i].unspawned_wind_kappa=0;
+                P[i].BH_kappa=0;
+                P[i].BH_tospawn_bin=0;
+#endif
+#ifdef SINK_SPIN_IN_PARAMS
+                P[i].Sink_Spin=All.Sink_spin;
+#endif
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
                 /* Sink_Formation_Mass: kept as read from the initial conditions (0 when absent); the default is set further below, once the mean gas cell mass is known */
 #elif defined(INPUT_READ_SINKPROPS)
@@ -1371,6 +1380,20 @@ void init(void)
 #endif
 #if defined(COSMIC_RAY_SUBGRID_LEBRON)
         CellP[i].SubGrid_CosmicRayEnergyDensity = 0;
+#endif
+
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD) && defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
+        if(RestartFlag == 2 && CellP[i].CoolingRate == -1.)
+        {
+            CellP[i].CoolingRate = 0.;
+            if(P[i].Mass > 0 && CellP[i].Density > 0 && isfinite(CellP[i].Density))
+            {
+                double ne_out = CellP[i].Ne;
+                GetNetCoolingRate(CellP[i].InternalEnergyPred,
+                                  CellP[i].Density * All.cf_a3inv,
+                                  CellP[i].Ne, &ne_out, i, P, CellP);
+            }
+        }
 #endif
         
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2)

@@ -764,6 +764,18 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 #endif
                 cell[i].InternalEnergyPred = cell[i].InternalEnergy;
             }
+#ifdef END_AT_OVERHEAT
+            double vmax = (END_AT_OVERHEAT) * C_LIGHT_CODE;
+            double v2 = pp[i].Vel.norm_sq();
+            double vmax_code = vmax * All.cf_atime;
+            if(v2 > vmax_code * vmax_code) {
+                printf("Likely weird velocity happened at time=%.17g ,time=%lld, ID=%llu, childID=%llu, hsml=%g, density=%g, position=(%5.4f,%5.4f,%5.4f),vel=(%g,%g,%g), internal energy=%g\n",
+                       All.Time, (long long)All.Ti_Current, (unsigned long long)pp[i].ID,
+                       (unsigned long long)pp[i].ID_child_number, pp[i].KernelRadius, cell[i].Density,
+                       pp[i].Pos[0], pp[i].Pos[1], pp[i].Pos[2], pp[i].Vel[0], pp[i].Vel[1], pp[i].Vel[2], cell[i].InternalEnergy);
+                endrun(55552);
+            }
+#endif
         }
 
         pp[i].dp += dp;

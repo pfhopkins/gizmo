@@ -2980,10 +2980,12 @@ void read_parameter_file(char *fname)
 #endif
 #endif /* MAGNETIC */
 
-#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) || defined(CHO_JET)
       strcpy(tag[nt], "Sink_spawn_injection_radius");
       addr[nt] = &All.Sink_spawn_injectionradius;
       id[nt++] = REAL;
+#endif
+#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
 
       strcpy(tag[nt], "Sink_spawn_poloidal_B");
       addr[nt] = &All.B_spawn_pol;
@@ -2991,6 +2993,10 @@ void read_parameter_file(char *fname)
 
       strcpy(tag[nt], "Sink_spawn_toroidal_B");
       addr[nt] = &All.B_spawn_tor;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "Sink_spawn_z_B");
+      addr[nt] = &All.B_spawn_z;
       id[nt++] = REAL;
 #endif
 #ifdef SINK_WIND_SPAWN_SET_JET_PRECESSION
@@ -3001,6 +3007,11 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "Sink_jet_precession_period");
       addr[nt] = &All.Sink_jet_precess_period;
       id[nt++] = REAL;
+#endif
+#ifdef SINK_SPIN_IN_PARAMS
+      strcpy(tag[nt],"Sink_spin");
+      addr[nt]=&All.Sink_spin;
+      id[nt++]=REAL;
 #endif
 
 #if defined(EOS_TABULATED) && !defined(EOS_ANEOS)
@@ -3820,6 +3831,9 @@ void read_parameter_file(char *fname)
 #else
                 if(strcmp("CritPhysDensity",tag[i])==0) {*((double *)addr[i])=100; printf("Tag %s (%s) not set in parameter file: using FIRE-1/2 default of 100/cm3 (=%g) \n",tag[i],alternate_tag[i],All.CritPhysDensity); continue;}
 #endif
+#endif
+#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
+                if(strcmp("Sink_spawn_z_B",tag[i])==0) {*((double *)addr[i])=0; continue;}
 #endif
 #if defined(FIRE_BHS)
                 if(strcmp("SinkAccretionFactor",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to Hopkins and Quataert best-estimate (=%g) \n",tag[i],alternate_tag[i],All.SinkAccretionFactor); continue;}
