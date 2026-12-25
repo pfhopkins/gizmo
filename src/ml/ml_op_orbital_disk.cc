@@ -161,11 +161,15 @@ bool ml_ss_evolve_disk_vert_slab_host(
             if(fabs(vH0) <= 1.0e-12 * om * H0 && fabs(acc_init) <= 1.0e-12 * om * om * H0) {
                 /* Exact hydrostatic equilibrium fixed point */
             } else {
-                const double ds_p = (ML_SS_TWO_PI / om) / 160.0;
+                const double ds_p_max = (ML_SS_TWO_PI / om) / 160.0;
                 double Hp = H0, vHp = vH0, up = u0s, t_p = 0.0, T_H = 0.0;
                 int n_turn = 0;
                 double t_turn0 = 0.0;
-                for(int s = 0; s < 16000; s++) {
+                for(int s = 0; s < 100000; s++) {
+                    const double om_pre2 = om*om + ML_SS_GAS_GAMMA*gam1*up/(Hp*Hp) + 3.0*sw_H02/(Hp*Hp*Hp*Hp);
+                    if(!std::isfinite(om_pre2) || !(om_pre2 > 0.0)) {vs.valid = 0; return false;}
+                    double ds_p = 0.025 / sqrt(om_pre2);
+                    if(ds_p > ds_p_max) {ds_p = ds_p_max;}
                     const double vp_prev = vHp;
                     const double a0p = -om*om*Hp + gam1*up / Hp + sw_H02 / (Hp*Hp*Hp);
                     vHp += 0.5 * ds_p * a0p;
@@ -186,7 +190,7 @@ bool ml_ss_evolve_disk_vert_slab_host(
                         n_turn++;
                     }
                 }
-                const double T_lo = 0.25 * ML_SS_PI / om, T_hi = 4.0 * ML_SS_PI / om;
+                const double T_lo = 0.10 * ML_SS_PI / om, T_hi = 4.0 * ML_SS_PI / om;
                 if(!(T_H > T_lo && T_H < T_hi)) {
                     vs.valid = 0;
                     return false;

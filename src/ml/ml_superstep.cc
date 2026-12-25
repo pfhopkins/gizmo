@@ -10133,7 +10133,7 @@ void ml_superstep_before_discrete_event(int event_kind)
      * undisturbed; Path B (overlapping event) cleanly drains/recovers the window to exact native
      * state BEFORE the native operator mutates any source, gas cell, or particle Type! */
     const double r_win = std::max(g_ss_ctx.open_r_cut, g_ss_ctx.open_r_mem_max_win) +
-                         2.0 * std::max(g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max);
+                         2.0 * g_ss_ctx.open_h_core_max;
     int loc_overlap = 0;
 
     if(event_kind == ML_SS_EVENT_SINK_SPAWN) {
