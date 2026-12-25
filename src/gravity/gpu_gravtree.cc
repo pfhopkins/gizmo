@@ -3945,6 +3945,16 @@ template <int TeamSize>
 struct GpuGravPbfsWalk {
     using TeamMember = Kokkos::TeamPolicy<>::member_type;
     static constexpr gpu_grav_pbfs_scratch_plan_t plan = gpu_grav_pbfs_scratch_plan<TeamSize>();
+    enum : size_t {
+        kPlanBytes   = plan.bytes,
+        kPlanStack   = plan.stack,
+        kPlanRec     = plan.rec,
+        kPlanScanRec = plan.scan_rec,
+        kPlanScanNxt = plan.scan_nxt,
+        kPlanCtr     = plan.ctr,
+        kPlanPendSf  = plan.pend_sf,
+        kPlanMIn     = plan.m_in
+    };
 
     gpu_grav_walk_ctx_t ctx;
     const int *d_idx;
@@ -3989,14 +3999,14 @@ struct GpuGravPbfsWalk {
         const int t = team.team_rank();
         if(p >= n_cand) {return;}
 
-        char *scratch = (char *) team.team_scratch(0).get_shmem(plan.bytes);
-        int *stack    = (int *) (scratch + plan.stack);
-        int *rec      = (int *) (scratch + plan.rec);
-        int *scan_rec = (int *) (scratch + plan.scan_rec);
-        int *scan_nxt = (int *) (scratch + plan.scan_nxt);
-        int *ctr      = (int *) (scratch + plan.ctr);
-        int *pend_sf  = (int *) (scratch + plan.pend_sf);
-        gpu_grav_member_inputs_t *m_in = (gpu_grav_member_inputs_t *) (scratch + plan.m_in);
+        char *scratch = (char *) team.team_scratch(0).get_shmem(kPlanBytes);
+        int *stack    = (int *) (scratch + kPlanStack);
+        int *rec      = (int *) (scratch + kPlanRec);
+        int *scan_rec = (int *) (scratch + kPlanScanRec);
+        int *scan_nxt = (int *) (scratch + kPlanScanNxt);
+        int *ctr      = (int *) (scratch + kPlanCtr);
+        int *pend_sf  = (int *) (scratch + kPlanPendSf);
+        gpu_grav_member_inputs_t *m_in = (gpu_grav_member_inputs_t *) (scratch + kPlanMIn);
 
         if(t == 0) {
             (void) gpu_grav_member_inputs_init(ctx, d_idx[p], *m_in);
@@ -4284,7 +4294,7 @@ struct GpuGravPbfsWalk {
         /* Transactional commit of import notes & shortfalls BEFORE overlaying LDS for fold.
          * m_in lives at plan.m_in (>= 32*sizeof(gpu_grav_member_sums_t)), completely disjoint
          * from the 32-slot fold overlay at offset 0 -> zero per-lane finish_in register copy. */
-        static_assert(plan.m_in >= 32ULL * sizeof(gpu_grav_member_sums_t),
+        static_assert(kPlanMIn >= 32ULL * sizeof(gpu_grav_member_sums_t),
                       "GpuGravPbfsWalk: post-walk fold overlay must remain disjoint from m_in");
         if(t == 0) {
             gpu_grav_note_commit(ctr[GRAV_PBFS_CTR_NOTE_INC], ctr[GRAV_PBFS_CTR_NOTE_UNSHIP]);
