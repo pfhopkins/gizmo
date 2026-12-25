@@ -218,8 +218,8 @@ double quad_W_tensor(const CrCellDev &c, double kap, const Vec3d &v)
  * - `reverse_order = true`  (Half-Step 2): cooling-losses/adiabatic -> streaming (true symmetric Strang).
  * In `CRFLUID_EVOLVE_SPECTRUM` builds, passes `div_v_eff = -ln(rho_ratio_half)/dt_half` into native
  * `CR_cooling_and_losses_multibin` (preserving momentum-space bin shifts, CR number conservation,
- * anisotropic closure, and native limiters) and measures `dE_adiab_out` via exact operator difference
- * (with `div_v_eff` minus zero-divergence shadow copy) when `rho_ratio_half != 1`. */
+ * and native limiters) and measures `dE_adiab_out` via exact operator difference (with `div_v_eff`
+ * minus zero-divergence shadow copy) when `rho_ratio_half != 1`. */
 static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
                                            const struct gas_cell_data &c_in,
                                            double dt_half,
@@ -328,6 +328,19 @@ static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
             CR_cooling_and_losses(0, (double)c_noad.Ne, nHcgs, dt_cgs, &p_noad, &c_noad);
             for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
                 dE_adiab_out += ((double)c_tmp.CosmicRayEnergy[b] - (double)c_noad.CosmicRayEnergy[b]);
+            }
+        }
+#else
+        /* CRFLUID_ALT_DISABLE_LOSSES retains adiabatic work while disabling radiative/collisional losses. */
+        (void)p_noad; (void)c_noad; (void)nHcgs; (void)dt_cgs;
+        if(has_comp) {
+            for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+                const double e_before = (double)c_tmp.CosmicRayEnergy[b];
+                const double ad_fac   = std::pow(rho_ratio_half, (double)GAMMA_COSMICRAY(b) - 1.0);
+                const double e_after  = e_before * ad_fac;
+                dE_adiab_out += (e_after - e_before);
+                c_tmp.CosmicRayEnergy[b]     = (MyFloat)e_after;
+                c_tmp.CosmicRayEnergyPred[b] = (MyFloat)e_after;
             }
         }
 #endif
