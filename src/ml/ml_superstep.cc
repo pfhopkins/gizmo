@@ -8737,10 +8737,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
                 cr_gas_idx.push_back(i);
                 if(has_vslab) {
-                    /* Single-source-of-truth cylindrical log-R slab interpolation matching ml_op_orbital_disk.cc */
-                    const double dx = (double)P[i].Pos[0] - g_ss_ctx.open_cert_center[0];
-                    const double dy = (double)P[i].Pos[1] - g_ss_ctx.open_cert_center[1];
-                    const double dz = (double)P[i].Pos[2] - g_ss_ctx.open_cert_center[2];
+                    /* Periodic-safe cylindrical log-R slab interpolation matching ml_op_orbital_disk.cc */
+                    double dx = (double)P[i].Pos[0] - g_ss_ctx.open_cert_center[0];
+                    double dy = (double)P[i].Pos[1] - g_ss_ctx.open_cert_center[1];
+                    double dz = (double)P[i].Pos[2] - g_ss_ctx.open_cert_center[2];
+#ifdef BOX_PERIODIC
+                    NEAREST_XYZ(dx, dy, dz, -1);
+#endif
                     const double zc = dx * ax_cr[0] + dy * ax_cr[1] + dz * ax_cr[2];
                     const double Rx = dx - zc * ax_cr[0], Ry = dy - zc * ax_cr[1], Rz = dz - zc * ax_cr[2];
                     const double R0n = std::sqrt(std::max(1.0e-30, Rx * Rx + Ry * Ry + Rz * Rz));

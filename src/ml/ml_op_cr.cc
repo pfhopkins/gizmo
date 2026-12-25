@@ -211,17 +211,20 @@ double quad_W_tensor(const CrCellDev &c, double kap, const Vec3d &v)
     return v.x * Wv.x + v.y * Wv.y + v.z * Wv.z;
 }
 
-/* Rank-local symmetric Strang half-step (`dt_half`) calling GIZMO's EXACT native
+/* Rank-local symmetric Strang half-step (`dt_half`) calling GIZMO's native
  * `CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients` + `CR_cooling_and_losses`
  * + native streaming gas heating on a local (p_tmp, c_tmp) copy (zero mutation of live P[]/CellP[]).
- * Synchronizes `Particle_DivVel` and `Gradients.Velocity` trace directly to the gas operator's
- * density ratio (`rho_ratio_half = sqrt(rho_end / rho_0)`) so single-bin and multi-bin spectrum
- * builds apply identical, consistent adiabatic physics and return exact `dE_adiab_out` for
- * conservative gas<->CR work accounting (never charging radiative CR losses to gas energy!). */
+ * - `reverse_order = false` (Half-Step 1): streaming -> adiabatic/cooling-losses.
+ * - `reverse_order = true`  (Half-Step 2): cooling-losses/adiabatic -> streaming (true symmetric Strang).
+ * In `CRFLUID_EVOLVE_SPECTRUM` builds, passes `div_v_eff = -ln(rho_ratio_half)/dt_half` into native
+ * `CR_cooling_and_losses_multibin` (preserving momentum-space bin shifts, CR number conservation,
+ * anisotropic closure, and native limiters) and measures `dE_adiab_out` via exact operator difference
+ * (with `div_v_eff` minus zero-divergence shadow copy) when `rho_ratio_half != 1`. */
 static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
                                            const struct gas_cell_data &c_in,
                                            double dt_half,
                                            double rho_ratio_half,
+                                           bool reverse_order,
                                            double cr_e[N_CR_PARTICLE_BINS],
                                            double cr_n[N_CR_PARTICLE_BINS],
                                            double cr_f[N_CR_PARTICLE_BINS][3],
@@ -254,8 +257,7 @@ static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
     /* Populate live native CR diffusion & streaming coefficients (critical on Window 0
      * where init.cc leaves CellP[].CosmicRayDiffusionCoeff[] == 0 before first hydro),
      * and apply the two-moment M1 Backward-Euler Schur-complement diffusivity using the
-     * native effective M1 wave speed `cr_speed = max(MaxSignalVel, min(c_red, kappa/(10*L)))`
-     * (cosmic_ray_functions.h:1526,1601). */
+     * native effective M1 wave speed `max(MaxSignalVel, min(c_red, kappa/(10*L)))`. */
     CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(0, &p_tmp, &c_tmp);
     if(kappa_out != nullptr) {
         const double dt_full = 2.0 * dt_half;
@@ -279,62 +281,89 @@ static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
         }
     }
 
-    /* Zero velocity divergence during CR_cooling_and_losses so the adiabatic operator
-     * is split cleanly and measured identically (before/after) in BOTH single-bin and
-     * multi-bin spectrum builds, closing gas<->CR adiabatic work to machine precision. */
-    p_tmp.Particle_DivVel = 0;
-    for(int a = 0; a < 3; a++) {
-        for(int b = 0; b < 3; b++) {
-            c_tmp.Gradients.Velocity[a][b] = 0;
-        }
-    }
+    const bool has_comp = (rho_ratio_half > 0.0 && std::isfinite(rho_ratio_half) && std::fabs(rho_ratio_half - 1.0) > 1.0e-15);
+    const double div_v_eff = has_comp ? (-std::log(rho_ratio_half) / dt_half) : 0.0;
 
-    /* 1. Exact native streaming gas heating (matches hydro_toplevel.cc:334-340) */
+    auto do_streaming = [&]() {
 #if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
-    for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-        double raw_sf = CR_get_streaming_loss_rate_coefficient(0, b, &p_tmp, &c_tmp);
-        if(!std::isfinite(raw_sf) || raw_sf < 0.0) { raw_sf = 0.0; }
-        const double x_st = raw_sf * dt_half;
-        const double frac = (x_st > 1.0e-6) ? (-std::expm1(-std::min(x_st, 60.0))) : x_st;
-        const double du_b = (double)c_tmp.CosmicRayEnergyPred[b] * frac * inv_m;
-        if(std::isfinite(du_b) && du_b > 0.0) { du_heat_out += du_b; }
-#if !defined(CRFLUID_EVOLVE_SPECTRUM)
-        const double cr_rate = (double)cosmicrayfluid_rsol_corrfac(b) * raw_sf;
-        const double x_cr = cr_rate * dt_half;
-        const double keep = (x_cr > 1.0e-6) ? std::exp(-std::min(x_cr, 60.0)) : std::max(0.0, 1.0 - x_cr);
-        c_tmp.CosmicRayEnergy[b]     *= (MyFloat)keep;
-        c_tmp.CosmicRayEnergyPred[b] *= (MyFloat)keep;
-#endif
-    }
-#endif
-
-    /* 2. Split conservative adiabatic compression/expansion (identical in single-bin
-     *    and multi-bin spectrum builds), measured directly as (E_after - E_before). */
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
-    if(rho_ratio_half > 0.0 && std::isfinite(rho_ratio_half) && rho_ratio_half != 1.0) {
         for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-            const double e_before = (double)c_tmp.CosmicRayEnergy[b];
-            const double ad_fac   = std::pow(rho_ratio_half, (double)GAMMA_COSMICRAY(b) - 1.0);
-            const double e_after  = e_before * ad_fac;
-            dE_adiab_out += (e_after - e_before);
-            c_tmp.CosmicRayEnergy[b]     = (MyFloat)e_after;
-            c_tmp.CosmicRayEnergyPred[b] = (MyFloat)e_after;
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-            /* Conserve bin-mean energy/number ratio cleanly under small compression */
-            c_tmp.CosmicRay_Number_in_Bin[b] = (MyFloat)((double)c_tmp.CosmicRay_Number_in_Bin[b] * ad_fac);
+            double raw_sf = CR_get_streaming_loss_rate_coefficient(0, b, &p_tmp, &c_tmp);
+            if(!std::isfinite(raw_sf) || raw_sf < 0.0) { raw_sf = 0.0; }
+            const double x_st = raw_sf * dt_half;
+            const double frac = (x_st > 1.0e-6) ? (-std::expm1(-std::min(x_st, 60.0))) : x_st;
+            const double du_b = (double)c_tmp.CosmicRayEnergyPred[b] * frac * inv_m;
+            if(std::isfinite(du_b) && du_b > 0.0) { du_heat_out += du_b; }
+#if !defined(CRFLUID_EVOLVE_SPECTRUM)
+            const double cr_rate = (double)cosmicrayfluid_rsol_corrfac(b) * raw_sf;
+            const double x_cr = cr_rate * dt_half;
+            const double keep = (x_cr > 1.0e-6) ? std::exp(-std::min(x_cr, 60.0)) : std::max(0.0, 1.0 - x_cr);
+            c_tmp.CosmicRayEnergy[b]     *= (MyFloat)keep;
+            c_tmp.CosmicRayEnergyPred[b] *= (MyFloat)keep;
 #endif
         }
-    }
 #endif
+    };
 
-    /* 3. Exact native CR cooling, losses, and bin-to-bin momentum-space spectral evolution */
-#if !defined(CRFLUID_ALT_DISABLE_LOSSES)
-    {
+    auto do_adiab_and_cool = [&]() {
         const double nHcgs = (double)c_tmp.Density * (double)All.cf_a3inv * (double)UNIT_DENSITY_IN_NHCGS;
         const double dt_cgs = dt_half * (double)UNIT_TIME_IN_CGS;
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+        /* Native multibin operator handles adiabatic momentum-space shift (conserving CR number),
+         * anisotropic closure, and native limiters; measure dE_adiab via exact operator difference. */
+        struct particle_data p_noad = p_tmp;
+        struct gas_cell_data c_noad = c_tmp;
+        p_tmp.Particle_DivVel = (MyFloat)div_v_eff;
+        for(int a = 0; a < 3; a++) {
+            for(int b = 0; b < 3; b++) {
+                c_tmp.Gradients.Velocity[a][b] = (a == b) ? (MyFloat)(div_v_eff / 3.0) : (MyFloat)0.0;
+            }
+        }
+#if !defined(CRFLUID_ALT_DISABLE_LOSSES)
         CR_cooling_and_losses(0, (double)c_tmp.Ne, nHcgs, dt_cgs, &p_tmp, &c_tmp);
-    }
+        if(has_comp) {
+            p_noad.Particle_DivVel = 0;
+            for(int a = 0; a < 3; a++) {
+                for(int b = 0; b < 3; b++) { c_noad.Gradients.Velocity[a][b] = 0; }
+            }
+            CR_cooling_and_losses(0, (double)c_noad.Ne, nHcgs, dt_cgs, &p_noad, &c_noad);
+            for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+                dE_adiab_out += ((double)c_tmp.CosmicRayEnergy[b] - (double)c_noad.CosmicRayEnergy[b]);
+            }
+        }
 #endif
+#else
+        /* Single-bin: symmetric adiabatic/cooling split with exact measured dE_adiab */
+        auto do_single_adiab = [&]() {
+#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+            if(has_comp) {
+                for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+                    const double e_before = (double)c_tmp.CosmicRayEnergy[b];
+                    const double ad_fac   = std::pow(rho_ratio_half, (double)GAMMA_COSMICRAY(b) - 1.0);
+                    const double e_after  = e_before * ad_fac;
+                    dE_adiab_out += (e_after - e_before);
+                    c_tmp.CosmicRayEnergy[b]     = (MyFloat)e_after;
+                    c_tmp.CosmicRayEnergyPred[b] = (MyFloat)e_after;
+                }
+            }
+#endif
+        };
+        auto do_single_cool = [&]() {
+#if !defined(CRFLUID_ALT_DISABLE_LOSSES)
+            CR_cooling_and_losses(0, (double)c_tmp.Ne, nHcgs, dt_cgs, &p_tmp, &c_tmp);
+#endif
+        };
+        if(!reverse_order) { do_single_adiab(); do_single_cool(); }
+        else               { do_single_cool();  do_single_adiab(); }
+#endif
+    };
+
+    if(!reverse_order) {
+        do_streaming();
+        do_adiab_and_cool();
+    } else {
+        do_adiab_and_cool();
+        do_streaming();
+    }
 
     for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
         const double e_out = (double)c_tmp.CosmicRayEnergy[b];
@@ -694,7 +723,8 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
 
     int it = 0;
     for(it = 0; it < ML_CR_PCG_MAX_ITERS; it++) {
-        if((it % 4) == 0) {
+        const int check_stride = (it < 64) ? 8 : 16;
+        if((it % check_stride) == 0) {
             Kokkos::deep_copy(exec, h_conv,   d_conv);
             Kokkos::deep_copy(exec, h_broken, d_broken);
             exec.fence("ml_cr_conv_check");
@@ -1106,10 +1136,12 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
             kap_tmp[b] = 0.0;
         }
         const double rho0 = (double)CellP[i].Density;
-        const double rho1 = (core_rho_end != nullptr) ? core_rho_end[g] : rho0;
+        const double rho1 = (core_rho_end != nullptr)
+                          ? core_rho_end[g]
+                          : (rho0 * std::exp(-std::max(-ML_CR_MAX_NONSLAB_DIV, std::min(ML_CR_MAX_NONSLAB_DIV, (double)P[i].Particle_DivVel * dt_w))));
         const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1) / std::max(1.0e-30, rho0));
         double du_h1 = 0.0, de_ad1 = 0.0;
-        if(!apply_local_cr_strang_halfstep(P[i], CellP[i], 0.5 * dt_w, rho_ratio_half,
+        if(!apply_local_cr_strang_halfstep(P[i], CellP[i], 0.5 * dt_w, rho_ratio_half, /*reverse_order=*/false,
                                            cr_e_tmp, cr_n_tmp, cr_f_tmp, kap_tmp, du_h1, de_ad1)) {
             loc_strang1_bad = 1;
         }
@@ -1125,16 +1157,17 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
         w.local_slot = g;
         w.mass       = (double)P[i].Mass;
         w.density    = rho0;
-        /* Native EOS thermal pressure and sound speed (supports variable-gamma COOL_MOLECFRAC_NONEQM!) */
+        /* Consistent t0 native EOS thermal pressure and sound speed (uses gamma_eos_value()). */
         {
             double p_cr_nat = 0.0;
             for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
                 p_cr_nat += (double)Get_Gas_CosmicRayPressure(i, b, CellP);
             }
             const double p_th_nat = std::max(0.0, (double)CellP[i].Pressure - p_cr_nat);
-            const double u_mid    = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy + du_h1);
-            w.p_th  = (p_th_nat > 0.0) ? p_th_nat : ((GAMMA_DEFAULT - 1.0) * rho0 * u_mid);
-            w.cs_th = std::sqrt(std::max(0.0, (double)CellP[i].soundspeed2_from_u((MyFloat)u_mid)));
+            const double u_t0     = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+            const double gam_loc  = (double)CellP[i].gamma_eos_value();
+            w.p_th  = (p_th_nat > 0.0) ? p_th_nat : ((gam_loc - 1.0) * rho0 * u_t0);
+            w.cs_th = std::sqrt(std::max(0.0, (double)CellP[i].soundspeed2_from_u((MyFloat)u_t0)));
         }
         {
             const double vx = (double)P[i].Vel[0] - (v_com ? v_com[0] : 0.0);
@@ -1294,13 +1327,15 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
         CrOutWire &ow = loc_out[(size_t)g];
         struct gas_cell_data c_end = CellP[i];
         const double rho0 = (double)CellP[i].Density;
-        const double rho1 = (core_rho_end != nullptr) ? core_rho_end[g] : rho0;
+        const double rho1 = (core_rho_end != nullptr)
+                          ? core_rho_end[g]
+                          : (rho0 * std::exp(-std::max(-ML_CR_MAX_NONSLAB_DIV, std::min(ML_CR_MAX_NONSLAB_DIV, (double)P[i].Particle_DivVel * dt_w))));
         c_end.Density = (MyFloat)rho1;
         c_end.InternalEnergy = (MyFloat)std::max((double)All.MinEgySpec,
                                                  (double)CellP[i].InternalEnergy + loc_du_heat1[(size_t)g]);
         const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1) / std::max(1.0e-30, rho0));
         double du_h2 = 0.0, de_ad2 = 0.0;
-        if(!apply_local_cr_strang_halfstep(P[i], c_end, 0.5 * dt_w, rho_ratio_half,
+        if(!apply_local_cr_strang_halfstep(P[i], c_end, 0.5 * dt_w, rho_ratio_half, /*reverse_order=*/true,
                                            ow.cr_e, ow.cr_n, ow.cr_f, nullptr, du_h2, de_ad2)) {
             loc_strang2_bad = 1;
         }

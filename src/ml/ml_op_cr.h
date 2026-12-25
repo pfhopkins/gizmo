@@ -6,22 +6,22 @@
  * as GPU_OBJ (CUDA / HIP / OpenMP). Supports both single-bin COSMIC_RAY_FLUID
  * (N_CR_PARTICLE_BINS == 1) and full-spectrum CRFLUID_EVOLVE_SPECTRUM
  * (e.g., N_CR_PARTICLE_BINS == 19) using:
- *   1. Symmetric Strang half-steps (`dt_w / 2`) calling GIZMO's native
- *      `CR_cooling_and_losses(...)` on local cell copies (exact Coulomb,
- *      hadronic, synchrotron, IC, Bremsstrahlung, secondary production,
- *      momentum-space bin-to-bin spectral evolution, and streaming losses)
- *      + exact native streaming gas heating (`du_cr_heat`) + separately
- *      measured adiabatic compression (`dE_adiab_glob`) from the gas
- *      operator's single-source-of-truth density evolution;
+ *   1. True symmetric Strang half-steps (`dt_w / 2` forward before transport,
+ *      reverse after transport) calling GIZMO's native `CR_cooling_and_losses`
+ *      on local cell copies (exact Coulomb, hadronic, synchrotron, IC,
+ *      Bremsstrahlung, secondary production, momentum-space bin-to-bin
+ *      spectral evolution, native adiabatic compression/expansion, and
+ *      streaming losses) + exact native streaming gas heating (`du_cr_heat`),
+ *      with operator-difference adiabatic energy measurement (`dE_adiab_glob`);
  *   2. GPU-resident batched Mimetic D^T W D purely field-aligned (`k_perp = 0`)
  *      implicit transport over interior core-core faces on consistent start-of-
  *      window (`t0`) geometry matching `NV_T`, `KernelRadius`, and `Bfield`,
  *      with live native `CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients`,
- *      exact two-moment M1 Schur-complement diffusivity (`cr_speed` matched to
- *      native `cosmic_ray_functions.h:1526,1601`), scale-invariant PCG (`1e-7`)
- *      convergence/breakdown checks, deterministic double-buffered Jacobi donor
- *      positivity scaling, and field-aligned M1 flux reconstruction clipped to
- *      `c_red * E`;
+ *      two-moment M1 Schur-complement diffusivity using the native effective
+ *      M1 wave speed `max(MaxSignalVel, min(c_red, kappa/(10*L)))`,
+ *      scale-invariant PCG (`1e-7`) convergence/breakdown checks, deterministic
+ *      double-buffered Jacobi donor positivity scaling, and field-aligned M1
+ *      flux reconstruction clipped to `c_red * E`;
  *   3. Fail-closed dynamical CR-pressure & velocity-impulse safeguard
  *      (`P_CR / P_th <= 0.50` using native EOS thermal pressure and
  *      `|grad P_CR / rho| * dt_w <= 0.15 * max(c_s, |v - v_com|)`), `CRShock` &
