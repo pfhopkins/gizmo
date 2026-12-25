@@ -34,7 +34,7 @@ int g_ml_cooling_op_mode_param = 0;
 namespace {
 
 constexpr int    ML_COOL_IN_DIM     = 8;
-constexpr int    ML_COOL_H_DIM      = 32;
+constexpr int    ML_COOL_H_DIM      = 26; /* 8->26->26->3 = 1,017 params -> fits 24 KB Engine 1 L1 smem coop-warp fast path! */
 constexpr int    ML_COOL_OUT_DIM    = 3;
 constexpr int    ML_COOL_REC_STRIDE = ML_COOL_IN_DIM + ML_COOL_OUT_DIM + 1; /* 12 <= ML_MAX_ONLINE_SAMPLE_STRIDE (16) */
 
@@ -346,14 +346,14 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
     if(!pre_all) {return false;}
 
     /* Purely local thermodynamic perturbations:
-     * {0.5x, 1x, 6x} density x {0.25x, 1.5x} (standalone) or {0.25x, 0.5x} (Strang) dt x 3 cooling stages.
-     * In standalone mode, also cover symmetric adiabatic/shock du_hydro perturbations on inactive/quiet cells
-     * so a single training pass spans the full multi-bin thermodynamic manifold without retrain thrashing. */
+     * Standalone mode samples ALL live gas cells across 5 log-T bins, so use realistic local
+     * {0.75x, 1x, 1.5x} density x {0.5x, 1.25x} dt perturbations; Strang super-step mode (slot 1)
+     * keeps wider {0.5x, 1x, 6x} compression x {0.25x, 0.5x} dt coverage. */
     std::vector<int> s_idx;
     std::vector<double> s_u0, s_rho_code, s_dt, s_ne0, s_z, s_duh;
-    const double h_mult[2]   = {0.25, include_unsplit_hydro ? 1.5 : 0.5};
-    const double rho_mult[3] = {0.5, 1.0, 6.0};
-    const double duh_pert[3] = {-0.10, 0.0, 0.10};
+    const double h_mult[2]   = {include_unsplit_hydro ? 0.50 : 0.25, include_unsplit_hydro ? 1.25 : 0.50};
+    const double rho_mult[3] = {include_unsplit_hydro ? 0.75 : 0.50, 1.0, include_unsplit_hydro ? 1.50 : 6.0};
+    const double duh_pert[3] = {-0.08, 0.0, 0.08};
     for(int q = 0; q < nb_loc; q++) {
         for(int stage = 0; stage < 3; stage++) {
             const double u_st  = (stage == 0) ? base_u0[(size_t)q] : ((stage == 1) ? mid_u[(size_t)q] : eq_u[(size_t)q]);
@@ -405,6 +405,19 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
 
     for(int k = 0; k < ns_loc; k++) {
         const int i_cell = s_idx[(size_t)k];
+#if defined(COOL_MOLECFRAC_NONEQM) || defined(OUTPUT_MOLECULAR_FRACTION)
+        if(include_unsplit_hydro) {
+            /* Standalone mode routes T < 2500 K to exact native DoCooling + H2 network; keep
+             * training & validation focused on the active >= 2200 K warm/hot manifold. */
+            const double gm1 = (double)CellP[i_cell].Gamma - 1.0;
+            const double yh  = yhelium(i_cell, P);
+            const double mu0 = (1.0 + 4.0 * yh) / (1.0 + yh + std::max(0.0, s_ne0[(size_t)k]));
+            const double mu1 = (1.0 + 4.0 * yh) / (1.0 + yh + std::max(0.0, s_ne1[(size_t)k]));
+            const double T0_est = gm1 * mu0 * U_TO_TEMP_UNITS * s_u0[(size_t)k];
+            const double T1_est = gm1 * mu1 * U_TO_TEMP_UNITS * s_u1[(size_t)k];
+            if(!(T0_est >= 2200.0) || !(T1_est >= 2200.0)) {continue;}
+        }
+#endif
         const double xi0 = cool_u_to_xi(s_u0[(size_t)k], u_min);
         const double xi1 = cool_u_to_xi(s_u1[(size_t)k], u_min);
         const double u_post = std::max(u_min, s_u0[(size_t)k] + (include_unsplit_hydro ? s_duh[(size_t)k] : 0.0));
@@ -510,9 +523,9 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
             if(keys.size() < 32u ||
                !ml_engine_stage_samples_host(g_cool_ctx.op_id, slot_id, recs.data(), keys.data(), nullptr, (int)keys.size(), false) ||
                !ml_engine_freeze_samples_raw(g_cool_ctx.op_id, slot_id, fg_exec, topo_epoch, tok) ||
-               !ml_engine_train_generic_quantum_device(g_cool_ctx.op_id, slot_id, 2400, true, false, nullptr, true) ||
+               !ml_engine_train_generic_quantum_device(g_cool_ctx.op_id, slot_id, 1500, true, false, nullptr, true) ||
                !ml_engine_release_frozen_samples_raw(g_cool_ctx.op_id, slot_id, nullptr) ||
-               !ml_engine_stage_trained_candidate(g_cool_ctx.op_id, slot_id, tok, pgen, topo_epoch, mm, nullptr, 2400u)) {
+               !ml_engine_stage_trained_candidate(g_cool_ctx.op_id, slot_id, tok, pgen, topo_epoch, mm, nullptr, 1500u)) {
                 st_ok = 0;
             }
         }
@@ -744,8 +757,8 @@ bool ml_op_cooling_init(void)
     op.arch.layers[0]     = {ML_LAYER_DENSE, ML_COOL_IN_DIM, ML_COOL_H_DIM, ML_ACT_TANH,   0, 0, 0, 0};
     op.arch.layers[1]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_H_DIM, ML_ACT_TANH,   0, 0, 0, 0};
     op.arch.layers[2]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_OUT_DIM, ML_ACT_LINEAR, 0, 0, 0, 0};
-    op.loss               = {ML_LOSS_HUBER_ABS, 0.05, 0.0, 1.0, 0.0};
-    op.opt                = {ML_OPT_ADAM, 0.005, 0.0, 10.0};
+    op.loss               = {ML_LOSS_HUBER_ABS, 0.02, 0.0, 1.0, 0.0};
+    op.opt                = {ML_OPT_ADAM, 0.003, 0.0, 10.0};
     op.gate               = {0.15, 0.30, 0.80, 2.0, 0.05};
     g_cool_ctx.op_id      = ml_engine_register_operator(op, false);
     g_cool_ctx.mode       = g_ml_cooling_op_mode_param;
