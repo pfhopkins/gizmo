@@ -3758,6 +3758,107 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
         }
     }
 
+    /* Test F: Classical K_macro temporal convergence sweep (K = 2, 4, 8, 16 vs K_ref = 64)
+     * verifying monotone error reduction and machine-precision conservative flux balance. */
+    {
+        bool f_ok = false;
+        double errs[4] = {1.0, 1.0, 1.0, 1.0};
+        double max_cons_err = 1.0;
+        const int nc_f = 8;
+        const double dt_tot = 4.0e-5;
+        RtImpDevWs &ws = g_rt_imp_ctx.ws;
+        if(ws.ensure_cells(nc_f, nc_f, 0)) {
+            struct particle_data *Pf = ws.h_P_sub.data();
+            struct gas_cell_data *Cf = ws.h_C_sub.data();
+            auto run_km = [&](int K_m, std::vector<double> &e_out, double &cons_err) -> bool {
+                std::memset(Pf, 0, (size_t)nc_f * sizeof(struct particle_data));
+                std::memset(Cf, 0, (size_t)nc_f * sizeof(struct gas_cell_data));
+                double e0_sum = 0.0;
+                for(int i = 0; i < nc_f; i++) {
+                    Pf[i].Type = 0; Pf[i].ID = (MyIDType)(6000 + i); Pf[i].Mass = 1.0e-6;
+                    Pf[i].Pos[0] = 0.005 * (double)(i % 2);
+                    Pf[i].Pos[1] = 0.005 * (double)((i / 2) % 2);
+                    Pf[i].Pos[2] = 0.005 * (double)(i / 4);
+                    Pf[i].KernelRadius = 0.012; Pf[i].NumNgb = 32.0; Pf[i].DrkernNgbFactor = 1.0;
+                    Cf[i].Mass = Pf[i].Mass; Cf[i].Density = 1.0; Cf[i].InternalEnergy = 50.0; Cf[i].ConditionNumber = 1.0;
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        Cf[i].Rad_E_gamma[kf] = (i == 0) ? 1.0 : 1.0e-4;
+                        Cf[i].Rad_E_gamma_Pred[kf] = Cf[i].Rad_E_gamma[kf];
+                        Cf[i].Rad_Kappa[kf] = 0.0;
+                        Cf[i].ET[kf].set_isotropic(1.0 / 3.0);
+                    }
+                    e0_sum += (double)Cf[i].Rad_E_gamma[0];
+                }
+                RtImpCsrGraph grf{};
+                rt_build_csr_graph(Pf, nc_f, nc_f, grf);
+                if(!ws.ensure_edges(grf.col_idx.size(), false, 0u)) {return false;}
+                rt_copy_h2d(ws.d_P_sub, Pf, (size_t)nc_f);
+                rt_copy_h2d(ws.d_C_sub, Cf, (size_t)nc_f);
+                rt_copy_h2d(ws.d_row_ptr, grf.row_ptr.data(), (size_t)(nc_f + 1));
+                rt_copy_h2d(ws.d_col_idx, grf.col_idx.data(), grf.col_idx.size());
+                std::vector<double> zb((size_t)N_RT_FREQ_BINS * (size_t)nc_f, 0.0);
+                rt_copy_h2d(ws.d_band_src, zb.data(), zb.size());
+                rt_recompute_compact_density_nvt_dev(ws.d_P_sub, ws.d_C_sub, nc_f, ws.d_row_ptr, ws.d_col_idx);
+                rt_precompute_csr_edge_geom_dev(ws.d_P_sub, ws.d_C_sub, nc_f, ws.d_row_ptr, ws.d_col_idx,
+                                                ws.d_edge_A, ws.d_edge_inv_r, ws.d_edge_nx, ws.d_edge_ny, ws.d_edge_nz);
+                const double dtm = dt_tot / (double)K_m;
+                for(int s = 0; s < K_m; s++) {
+                    int it_f = 0; double res_f = 1.0;
+                    rt_schur_assemble_dev(ws, nc_f, nc_f, grf.col_idx.size(), dtm);
+                    if(!rt_schur_solve_and_commit_dev(ws, nc_f, nc_f, grf.col_idx.size(), dtm,
+                                                      false, false, RT_IMP_PCG_MAX_IT, it_f, res_f)) {
+                        return false;
+                    }
+                    struct gas_cell_data *d_Cf = ws.d_C_sub;
+                    Kokkos::parallel_for("rt_imp_unit_f_adv", Kokkos::RangePolicy<RtExecSpace>(0, nc_f),
+                        KOKKOS_LAMBDA(const int i) {
+                            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                                d_Cf[i].Rad_E_gamma[kf]      += (MyFloat)((double)d_Cf[i].Dt_Rad_E_gamma[kf] * dtm);
+                                d_Cf[i].Rad_E_gamma_Pred[kf]  = d_Cf[i].Rad_E_gamma[kf];
+                                d_Cf[i].Dt_Rad_E_gamma[kf]    = 0;
+                            }
+                        });
+                }
+                rt_copy_d2h(Cf, ws.d_C_sub, (size_t)nc_f);
+                e_out.resize((size_t)nc_f);
+                double e1_sum = 0.0;
+                for(int i = 0; i < nc_f; i++) {
+                    e_out[(size_t)i] = (double)Cf[i].Rad_E_gamma[0];
+                    e1_sum += e_out[(size_t)i];
+                }
+                cons_err = std::fabs(e1_sum - e0_sum) / std::max(1.0e-30, e0_sum);
+                return true;
+            };
+            std::vector<double> e_ref;
+            double c_ref = 1.0;
+            if(run_km(64, e_ref, c_ref)) {
+                const int ks[4] = {2, 4, 8, 16};
+                double ref_n2 = 0.0;
+                for(double v : e_ref) {ref_n2 += v * v;}
+                const double ref_n = sqrt(std::max(1.0e-30, ref_n2));
+                bool all_km_ok = (c_ref < 1.0e-11);
+                max_cons_err = c_ref;
+                for(int idx = 0; idx < 4; idx++) {
+                    std::vector<double> ek;
+                    double ck = 1.0;
+                    if(!run_km(ks[idx], ek, ck)) {all_km_ok = false; break;}
+                    if(ck > max_cons_err) {max_cons_err = ck;}
+                    double d2 = 0.0;
+                    for(int i = 0; i < nc_f; i++) {const double d = ek[(size_t)i] - e_ref[(size_t)i]; d2 += d * d;}
+                    errs[idx] = sqrt(d2) / ref_n;
+                }
+                f_ok = all_km_ok && (max_cons_err < 1.0e-11) &&
+                       (errs[3] < errs[2]) && (errs[2] < errs[1]) && (errs[1] < errs[0]) &&
+                       (errs[3] < 0.05);
+            }
+        }
+        if(!f_ok) {all_ok = false;}
+        if(rank == 0) {
+            printf("RT_IMPLICIT_SCHUR_UNIT_KMACRO_CONVERGENCE ok=%d e2=%.3e e4=%.3e e8=%.3e e16=%.3e cons=%.3e\n",
+                   f_ok ? 1 : 0, errs[0], errs[1], errs[2], errs[3], max_cons_err);
+        }
+    }
+
     int loc_i = all_ok ? 1 : 0, glob_i = 0;
     MPI_Allreduce(&loc_i, &glob_i, 1, MPI_INT, MPI_LAND, comm);
     if(rank == 0) {

@@ -7812,11 +7812,20 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 }
 #endif
             } else if(P[i].Type == 4) {
-#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || \
-    defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
-                const double age_gyr = evaluate_stellar_age_Gyr(i);
-                const double horizon_gyr = 0.05; /* 50 Myr OB-wind/SN/HII/RP active window */
-                if(std::isfinite(age_gyr) && age_gyr < horizon_gyr) {
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
+                const double age_gyr_rt = evaluate_stellar_age_Gyr(i);
+                if(std::isfinite(age_gyr_rt) && age_gyr_rt < 0.05) {
+                    loc_int_ev_veto = 1; break;
+                }
+#endif
+#if defined(GALSF_FB_MECHANICAL)
+                if((double)P[i].SNe_ThisTimeStep > 0.0) {
+                    loc_int_ev_veto = 1; break;
+                }
+                const double age_gyr_sn = evaluate_stellar_age_Gyr(i);
+                const double exp_sn_win = ((double)P[i].Mass * UNIT_MASS_IN_SOLAR) * 1.0e-3 *
+                                          (dt_phys * UNIT_TIME_IN_MYR);
+                if(std::isfinite(age_gyr_sn) && age_gyr_sn < 0.044 && exp_sn_win > 0.1) {
                     loc_int_ev_veto = 1; break;
                 }
 #endif
