@@ -63,8 +63,10 @@ PERL     =  /usr/bin/perl
 
 RESULT     := $(shell CONFIG=$(CONFIG) PERL=$(PERL) make -f config-makefile)
 CONFIGVARS := $(shell cat GIZMO_config.h)
-# the MG solve (MHD_MODIFIED_GRADIENT) needs HYPRE unless the built-in CG or the PARDISO backend is chosen
-MG_USES_HYPRE := $(if $(findstring MHD_MODIFIED_GRADIENT,$(CONFIGVARS)),$(if $(findstring MHD_MODIFIED_GRADIENT_CG_ONLY,$(CONFIGVARS))$(findstring MHD_MODIFIED_GRADIENT_USE_PARDISO,$(CONFIGVARS)),,yes),)
+# the MG solve (MHD_MODIFIED_GRADIENT) needs HYPRE unless the built-in CG or the PARDISO backend is chosen. CONFIGVARS holds only
+# the options of Config.sh, so the solve that FIRE_MHD switches on with the FIRE-3 defaults (precompiler_logic.h) is listed here too
+MG_IS_ACTIVE := $(or $(findstring MHD_MODIFIED_GRADIENT,$(CONFIGVARS)),$(if $(findstring MHD_CONSTRAINED_GRADIENT,$(CONFIGVARS)),,$(and $(findstring FIRE_MHD,$(CONFIGVARS)),$(findstring FIRE_PHYSICS_DEFAULTS 3,$(CONFIGVARS)))))
+MG_USES_HYPRE := $(if $(MG_IS_ACTIVE),$(if $(findstring MHD_MODIFIED_GRADIENT_CG_ONLY,$(CONFIGVARS))$(findstring MHD_MODIFIED_GRADIENT_USE_PARDISO,$(CONFIGVARS)),,yes),)
 CONFIGVARS += OPENMP
 
 HG_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)

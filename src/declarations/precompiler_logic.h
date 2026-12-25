@@ -618,6 +618,31 @@
 /* set 'default' options for FIRE module packages as a whole */
 #ifdef FIRE_PHYSICS_DEFAULTS
 
+#if defined(FIRE_RHD) /* explicit RHD in fire, default settings. must come before everything below that asks whether an explicit RT solver is active */
+#define RT_M1  /* enable M1 as our default solver */
+#define RT_COMOVING /* enable comoving frame for radiation transport */
+#if !defined(RT_SPEEDOFLIGHT_REDUCTION)
+#define RT_SPEEDOFLIGHT_REDUCTION (0.5e8/C_LIGHT_CGS) /* modest reduced C as our default for radiation transport */
+#endif
+#if !defined(RT_SOURCES)
+#define RT_SOURCES (16+32) /* enable stars and BHs as radiation sources for injection initially */
+#endif
+#if !defined(RT_XRAY)
+#define RT_XRAY 3 /* soft + hard X-rays */
+#endif
+#if !defined(RT_CHEM_PHOTOION)
+#define RT_CHEM_PHOTOION 2 /* H+He photoionization */
+#endif
+#define RT_PHOTOELECTRIC /* photoelectric absorption */
+#define RT_LYMAN_WERNER /* Lyman-Werner absorption */
+#define RT_NUV /* near-ultraviolet */
+#define RT_OPTICAL_NIR /* optical and near-infrared */
+#define RT_INFRARED /* infrared */
+#endif // FIRE_RHD
+
+#if !defined(OPENMP)
+#define OPENMP                              /*! in modern code it would be ridiculous not to enable this */
+#endif
 #define COOLING                             /*! top-level switch for cooling */
 #define COOL_LOW_TEMPERATURES               /*! include low-temperature (<1e4 K) cooling */
 #define COOL_METAL_LINES_BY_SPECIES         /*! include high-temperature metal-line cooling, species-by-species */
@@ -662,11 +687,26 @@
 #define RT_USE_GRAVTREE_SAVE_RAD_FLUX  /* LEBRON-style gravtree flux save; mutex with explicit RT solvers (same reasoning as the GALSF_FB_FIRE_RT_* / SINK_*_HEATING blocks) */
 #endif
 #define OUTPUT_POTENTIAL
+#define OUTPUT_ADDITIONAL_RUNINFO /* output additional run information */
+#if !defined(IO_COMPRESS_HDF5)
+#define IO_COMPRESS_HDF5 /* enable HDF5 compression for I/O, reducing file sizes; set IO_COMPRESS_HDF5=0 to disable, =1 lossless, =2 default, =3 aggressive */
+#endif
+#define IO_REPAIR_COINCIDENT_POSITIONS /* repair coincident particle positions during I/O, on initial startup or snapshot restart */
 #define GALSF_SFR_CRITERION (0+1+2+64) // 0=density threshold, 1=virial criterion (strict), 2=convergent flow, 4=local extremum, 8=no sink in kernel, 16=not falling into sink, 32=hill (tidal) criterion, 64=Jeans criterion, 128=converging flow along all principle axes, 256=self-shielding/molecular, 512=multi-free-fall (smooth dependence on virial), 1024='catch' for un-resolvable densities
 #define GALSF_SFR_IMF_SAMPLING /* use the IMF-sampling discrete number of O-star scheme, no penalty at low mass-res */
+#if !defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)
+#define GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF (2.0) /* spread the formation of the sampled O-stars over this multiple of the parent gas free-fall time */
+#endif
 #define FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT (1) /* ramp the SNe rate and massive stellar feedback fraction of total mass (essentially L/M) at low metallicities, leaves no dwarf stars below [Z/H]<-7 or so ramping down to -5 */
+#define GALSF_MERGER_STARCLUSTER_PARTICLES /* include star cluster particles, to avoid dense globulars bogging down the run massively */
 #if !defined(ADAPTIVE_TREEFORCE_UPDATE)
 #define ADAPTIVE_TREEFORCE_UPDATE (0.0625) /* re-walk the tree for a particle's gravity only once per this fraction of its dynamical time, extrapolating with the jerk in between */
+#endif
+#if !defined(DOMAIN_TIMEBINS)
+#define DOMAIN_TIMEBINS (1) /* better long-duration simulation optimization for deep timestep hierarchies */
+#endif
+#if !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !(defined(ADAPTIVE_GRAVSOFT_FORALL) && ((ADAPTIVE_GRAVSOFT_FORALL) & 2)) /* a particle type cannot be in both */
+#define ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION 2 /* use tidal criterion for adaptive gravitational softening of the high-resolution dark matter */
 #endif
 #endif // defaults = 3
 
@@ -677,6 +717,9 @@
 #define CONDUCTION_SPITZER  /* compute proper coefficients and anisotropy for conduction */
 #define VISCOSITY           /* enable viscosity */
 #define VISCOSITY_BRAGINSKII /* compute proper coefficients and anisotropy for viscosity */
+#if (FIRE_PHYSICS_DEFAULTS > 2) && !defined(MHD_CONSTRAINED_GRADIENT) /* setting the constrained-gradient method explicitly keeps it instead. src/Makefile repeats this condition to link HYPRE */
+#define MHD_MODIFIED_GRADIENT /* use modified gradient for MHD, in hybrid MG-CG mode by default */
+#endif
 #endif // FIRE_MHD
 
 #if defined(FIRE_CRS)
@@ -721,6 +764,9 @@
 #endif
 #if (FIRE_PHYSICS_DEFAULTS > 2)
 #define SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS /* purely a convention-choice when doing spawning, to use fraction of original BH mass -- this one more useful if using multi-resolution (hyper-refinement) techniques */
+#if !defined(SINK_RIAF_SUBEDDINGTON_MODEL) && !defined(SINK_TEST_WIND_MIXED_FASTSLOW) /* the two are alternative wind+jet models */
+#define SINK_RIAF_SUBEDDINGTON_MODEL (0.01) /* use the RIAF sub-Eddington model with a transition from the adaf-to-disk mode at a percent of eddington */
+#endif
 #endif
 #define SINK_SWALLOWGAS               /* allow BHs to accrete in principle */
 #if !defined(SINK_GRAVACCRETION)
@@ -746,6 +792,9 @@
 #if defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)
 #define SINK_COSMIC_RAYS              /* allow CR injection from AGN */
 #endif
+#if (FIRE_PHYSICS_DEFAULTS > 2) && defined(COSMIC_RAY_FLUID) && !defined(SINK_CR_INJECTION_AT_TERMINATION)
+#define SINK_CR_INJECTION_AT_TERMINATION (0.25) /* spawned jet/wind cells release their CRs once slowed below this fraction of the launch speed */
+#endif
 #endif // FIRE_BHS
 
 #if defined(PMGRID)
@@ -761,6 +810,14 @@
 #endif
 #endif
 #endif // PMGRID check
+
+#if (defined(COSMIC_RAY_FLUID) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION)) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* not implemented together */
+#if !defined(TRANSPORT_SUBCYCLE)
+#define TRANSPORT_SUBCYCLE (20) /* maximum number of transport sub-cycles per hydro step -- optimization for explicit CR or RT */
+#endif
+#define TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS /* refresh gradients between transport sub-cycles */
+#define TRANSPORT_SUBCYCLE_PER_CELL_LEVELS /* each cell takes only the transport sub-cycles it needs */
+#endif
 
 #endif // FIRE_PHYSICS_DEFAULTS clauses
 
@@ -851,6 +908,10 @@
 
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
 #define N_CR_PARTICLE_BINS 1
+#endif
+
+#if (defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && !defined(EOS_GENERAL)
+#define EOS_GENERAL /* as in the list near the top of this file, for cosmic rays switched on by FIRE_CRS after it */
 #endif
 
 
@@ -2684,4 +2745,23 @@
 
 #if defined(HYDRO_EXACT_FACE_CLOSURE) && !defined(HYDRO_FACE_CLOSURE_ACTIVE_FRAC)
 #define HYDRO_FACE_CLOSURE_ACTIVE_FRAC 0.05 /* run.cc and hydro_corridor.cc read it */
+#endif
+
+/* Normalize IO_COMPRESS_HDF5 into IO_COMPRESS_HDF5_LEVEL:
+   - unset or IO_COMPRESS_HDF5=0 : IO_COMPRESS_HDF5_LEVEL 0 (uncompressed HDF5)
+   - IO_COMPRESS_HDF5=1          : IO_COMPRESS_HDF5_LEVEL 1 (lossless shuffle+deflate(1), no rounding)
+   - bare IO_COMPRESS_HDF5 or =2 : IO_COMPRESS_HDF5_LEVEL 2 (default: shuffle+deflate(1), 10b Metallicity,
+                                                             7b non-restart diagnostic/closure blocks;
+                                                             all other evolved state stays lossless)
+   - IO_COMPRESS_HDF5=3          : IO_COMPRESS_HDF5_LEVEL 3 (opt-in aggressive ~2 sig-fig float32 rounding) */
+#ifdef IO_COMPRESS_HDF5
+#if (~(~IO_COMPRESS_HDF5 + 0) == 0) && (~(~IO_COMPRESS_HDF5 + 1) == 1)
+#define IO_COMPRESS_HDF5_LEVEL 2
+#elif (IO_COMPRESS_HDF5 == 0) || (IO_COMPRESS_HDF5 == 1) || (IO_COMPRESS_HDF5 == 2) || (IO_COMPRESS_HDF5 == 3)
+#define IO_COMPRESS_HDF5_LEVEL (IO_COMPRESS_HDF5)
+#else
+#error "IO_COMPRESS_HDF5 must be set bare (default = 2), =0 (off), =1 (lossless), =2 (restart-safe default), or =3 (aggressive)"
+#endif
+#else
+#define IO_COMPRESS_HDF5_LEVEL 0
 #endif
