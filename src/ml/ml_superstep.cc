@@ -10259,6 +10259,11 @@ void ml_superstep_before_discrete_event(int event_kind)
             std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
         }
         g_ss_ctx.closing_keys_local.clear();
+    } else if(!g_ss_ctx.is_cooling_suppressed.empty()) {
+        /* ML_SS_EVENT_LOCAL_FB runs before compute_stellar_feedback() (HII_heating_singledomain
+         * sets DelayTimeHII for cooling_parent_routine() later in this step); clear cooling
+         * suppression so recovered core gas cells receive HII heating on this step. */
+        std::fill(g_ss_ctx.is_cooling_suppressed.begin(), g_ss_ctx.is_cooling_suppressed.end(), 0u);
     }
 
     wakeup_sidecar_invalidate();

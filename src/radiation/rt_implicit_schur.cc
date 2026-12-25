@@ -1011,12 +1011,24 @@ static void rt_apply_compact_source_injection_dev(struct particle_data *d_P,
                                                   const double *d_cdt,
                                                   double *d_dv_rad,
                                                   bool as_continuous_je = false,
-                                                  double *d_band_src = nullptr)
+                                                  double *d_band_src = nullptr,
+                                                  const double *d_preserved_je = nullptr)
 {
-#ifdef RT_SOURCE_INJECTION
     if(n_core <= 0 || !(dt_sub > 0.0)) {return;}
     if(n_src <= 0) {
-        if(as_continuous_je) {
+        if(d_preserved_je != nullptr) {
+            Kokkos::parallel_for("rt_imp_src_restore_je", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
+                KOKKOS_LAMBDA(const int j) {
+                    if(d_act && !d_act[j]) {return;}
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        const double je = d_preserved_je[(size_t)j * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+                        d_C[j].Rad_Je[kf] = (MyFloat)je;
+                        if(as_continuous_je && d_band_src) {
+                            d_band_src[(size_t)kf * (size_t)n_core + (size_t)j] = je;
+                        }
+                    }
+                });
+        } else if(as_continuous_je) {
             Kokkos::parallel_for("rt_imp_src_zero_je", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
                 KOKKOS_LAMBDA(const int j) {
                     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -1027,6 +1039,7 @@ static void rt_apply_compact_source_injection_dev(struct particle_data *d_P,
         }
         return;
     }
+#ifdef RT_SOURCE_INJECTION
     Kokkos::parallel_for("rt_imp_src_pack", Kokkos::RangePolicy<RtExecSpace>(0, n_src),
         KOKKOS_LAMBDA(const int s) {
             RtSrcLocalIn loc = {};
@@ -1683,7 +1696,8 @@ static int rt_run_explicit_fct_segment_dev(RtImpDevWs &ws,
                                   double dt_seg,
                                   bool track_ghost_return,
                                   double *floor_added_band,
-                                  bool allow_nonfatal_probe = true)
+                                  bool allow_nonfatal_probe = true,
+                                  const double *d_preserved_je = nullptr)
 {
     if(n_core <= 0 || !(dt_seg > 0.0)) {return 0;}
     struct particle_data *d_P = ws.d_P_sub;
@@ -1771,7 +1785,8 @@ static int rt_run_explicit_fct_segment_dev(RtImpDevWs &ws,
 #ifdef RT_SOURCE_INJECTION
                                               ws.d_src_locs,
 #endif
-                                              n_src, dt_base, d_act, d_cdt, ws.d_dv_rad);
+                                              n_src, dt_base, d_act, d_cdt, ws.d_dv_rad,
+                                              /*as_continuous_je=*/false, nullptr, d_preserved_je);
         rt_refresh_compact_gradients_dev(d_P, d_C, n_core, d_row_ptr, d_col_idx, d_act);
         rt_eval_compact_flux_register_step_dev(d_P, d_C, n_core, n_tot, d_row_ptr, d_col_idx,
                                                d_stride, step, dt_base, d_reg_dE, d_reg_dF, d_reg_irT,
@@ -2395,7 +2410,8 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                                          RtImplicitRegionResult &res_out,
                                          const RtImplicitWarmStartHooks *warm_hooks,
                                          int k_macro_override,
-                                         const uint8_t *exclude_ghost_local)
+                                         const uint8_t *exclude_ghost_local,
+                                         bool preserve_cell_je)
 {
     res_out = RtImplicitRegionResult{};
     res_out.n_local_gas = n_core_gas_loc;
@@ -2660,6 +2676,25 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     rt_copy_h2d(ws.d_du_hydro, du_hydro_rate.data(), (size_t)n_core_glob);
     if(n_src_glob > 0) {rt_copy_h2d(ws.d_srcs, glob_srcs.data(), (size_t)n_src_glob);}
 
+    const bool use_preserved_je = (preserve_cell_je && n_src_glob == 0);
+    double je_lum_tot = 0.0;
+    if(use_preserved_je) {
+        std::vector<double> h_je_in((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS, 0.0);
+        std::vector<double> h_band_je((size_t)N_RT_FREQ_BINS * (size_t)n_core_glob, 0.0);
+        for(int i = 0; i < n_core_glob; i++) {
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                const double je_raw = (double)h_C[i].Rad_Je[kf];
+                const double je = (std::isfinite(je_raw) && je_raw > 0.0) ? je_raw : 0.0;
+                h_je_in[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] = je;
+                h_band_je[(size_t)kf * (size_t)n_core_glob + (size_t)i]  = je;
+                je_lum_tot += je;
+            }
+        }
+        rt_copy_h2d(ws.d_src_rates, h_je_in.data(),   h_je_in.size());
+        rt_copy_h2d(ws.d_band_src,  h_band_je.data(), h_band_je.size());
+    }
+    const double *d_pres_je = use_preserved_je ? ws.d_src_rates : nullptr;
+
     std::vector<double> zero_dv((size_t)n_core_glob * 3u, 0.0);
     std::vector<double> ghost_dE((size_t)std::max(1, n_ghost_glob) * (size_t)N_RT_FREQ_BINS, 0.0);
     rt_copy_h2d(ws.d_dv_rad,   zero_dv.data(),  zero_dv.size());
@@ -2671,7 +2706,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                     : 1;
     const double dt_seg = dt_w / (double)K_geo;
 
-    double lum_tot_now = 0.0;
+    double lum_tot_now = je_lum_tot;
     for(const auto &s : glob_srcs) {
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {lum_tot_now += s.lum_rate[kf];}
     }
@@ -2735,9 +2770,11 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
         if(seg > 0) {
             rt_recompute_compact_density_nvt_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx);
         }
-        rt_recompute_source_kernel_sums_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob);
-        rt_compute_cell_src_rates_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob,
-                                      ws.d_src_rates, ws.d_band_src);
+        if(!use_preserved_je) {
+            rt_recompute_source_kernel_sums_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob);
+            rt_compute_cell_src_rates_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob,
+                                          ws.d_src_rates, ws.d_band_src);
+        }
 
         if(want_schur_pcg) {
             rt_precompute_csr_edge_geom_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx,
@@ -2769,7 +2806,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                                                       ws.d_src_locs,
 #endif
                                                       n_src_glob, dt_m, ws.d_act, ws.d_cdt, ws.d_dv_rad,
-                                                      /*as_continuous_je=*/true, ws.d_band_src);
+                                                      /*as_continuous_je=*/true, ws.d_band_src, d_pres_je);
                 rt_refresh_compact_gradients_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx, nullptr);
                 rt_schur_assemble_dev(ws, n_core_glob, n_tot, nnz, dt_m);
 
@@ -2857,13 +2894,13 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                     if(track_ghost) {rt_copy_d2d(ws.d_ghost_dE, ws.d_ghost_bak, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}
                     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {floor_added[kf] = floor_bak[kf];}
                     const int ns = rt_run_explicit_fct_segment_dev(ws, n_core_glob, n_tot, n_src_glob, graph,
-                                                                   dt_seg, track_ghost, floor_added, allow_nonfatal_probe);
+                                                                   dt_seg, track_ghost, floor_added, allow_nonfatal_probe, d_pres_je);
                     if(ns < 0) {solver_ok = false;} else {total_substeps += ns;}
                 }
             }
         } else {
             const int ns = rt_run_explicit_fct_segment_dev(ws, n_core_glob, n_tot, n_src_glob, graph,
-                                                           dt_seg, track_ghost, floor_added, allow_nonfatal_probe);
+                                                           dt_seg, track_ghost, floor_added, allow_nonfatal_probe, d_pres_je);
             if(ns < 0) {solver_ok = false;} else {total_substeps += ns;}
         }
     }
@@ -2915,6 +2952,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     res_out.du_rt_cool.assign((size_t)n_core_gas_loc, 0.0);
     res_out.ne_new.assign((size_t)n_core_gas_loc, 0.0);
     res_out.hi_new.assign((size_t)n_core_gas_loc, 0.0);
+    res_out.mu_new.assign((size_t)n_core_gas_loc, 0.0);
     res_out.hii_new.assign((size_t)n_core_gas_loc, 0.0);
     res_out.dv_rad.assign((size_t)n_core_gas_loc * 3u, 0.0);
 
@@ -2975,6 +3013,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
 #ifdef COOLING
         res_out.ne_new[(size_t)g_slot] = (double)h_C[i].Ne;
         res_out.hi_new[(size_t)g_slot] = (double)h_C[i].HI;
+        res_out.mu_new[(size_t)g_slot] = (double)h_C[i].MeanMolecularWeight;
 #endif
 #ifdef RT_CHEM_PHOTOION
         res_out.hii_new[(size_t)g_slot] = (double)h_C[i].HII;
@@ -3018,7 +3057,7 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
                                              bool (*skip_cell_fn)(int))
 {
     if(did_cooling_out) {*did_cooling_out = false;}
-#if !defined(RT_IMPLICIT_SCHUR) || !defined(TRANSPORT_SUBCYCLE) || defined(COSMIC_RAY_FLUID) || (defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY))
+#if !defined(RT_IMPLICIT_SCHUR) || !defined(TRANSPORT_SUBCYCLE) || defined(COSMIC_RAY_FLUID) || defined(NUCLEAR_NETWORK) || (defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY))
     (void)skip_cell_fn;
     return false;
 #else
@@ -3026,24 +3065,32 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
 
     std::vector<int> act_gas;
     act_gas.reserve(ActiveParticleList.size());
+    std::vector<uint8_t> done_finer((size_t)std::max(1, N_gas), 0u);
     int n_skipped_loc = 0;
+    int bad_tb_loc = 0;
     uint64_t bin_mask_loc = 0ULL;
     for(int i : ActiveParticleList) {
         if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
-        if(skip_cell_fn && skip_cell_fn(i)) {n_skipped_loc++; continue;}
+        if(skip_cell_fn && skip_cell_fn(i)) {
+            n_skipped_loc++;
+            done_finer[(size_t)i] = 1u;
+            continue;
+        }
         const double dti = (double)P[i].dt_step * All.Timebase_interval;
         if(!(dti > 0.0) || !std::isfinite(dti)) {continue;}
         const int tb = (int)P[i].TimeBin;
-        if(tb < 0 || tb >= 64) {return false;}
+        if(tb < 0 || tb >= 64) {bad_tb_loc = 1; continue;}
         act_gas.push_back(i);
         bin_mask_loc |= (1ULL << (unsigned)tb);
     }
 
-    int loc_ns[2] = {(int)act_gas.size(), n_skipped_loc};
-    int glob_ns[2] = {0, 0};
-    MPI_Allreduce(loc_ns, glob_ns, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    int loc_ns[3] = {(int)act_gas.size(), n_skipped_loc, bad_tb_loc};
+    int glob_ns[3] = {0, 0, 0};
+    MPI_Allreduce(loc_ns, glob_ns, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    if(glob_ns[2] > 0) {return false;}
     const int n_glob = glob_ns[0];
-    if(n_glob == 0 && glob_ns[1] > 0) {
+    const bool have_skipped = (glob_ns[1] > 0);
+    if(n_glob == 0 && have_skipped) {
 #ifdef COOLING
         if(did_cooling_out) {*did_cooling_out = true;}
 #endif
@@ -3065,7 +3112,6 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
      * in done_finer[] so coarser buckets do not double-exchange across the already-stepped face.
      * For nbuck > 1, back up touched local gas rows so any later bucket refusal rolls back atomically. */
     const size_t nbuck = active_bins.size();
-    std::vector<uint8_t> done_finer((size_t)std::max(1, N_gas), 0u);
     std::vector<int> saved_idx;
     std::vector<struct particle_data> saved_P;
     std::vector<struct gas_cell_data> saved_C;
@@ -3084,6 +3130,7 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
             P[idx]     = saved_P[k];
             CellP[idx] = saved_C[k];
         }
+        if(!saved_idx.empty()) {gpu_particles_arena_invalidate();}
     };
 
     for(size_t bi = 0; bi < nbuck; bi++) {
@@ -3148,8 +3195,20 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
             nullptr, nullptr,
             u_hyd_end.empty() ? nullptr : u_hyd_end.data(),
             nullptr, 0, res, nullptr, 0,
-            (bi > 0u) ? done_finer.data() : nullptr);
-        if(!ok || !res.valid) {
+            (bi > 0u || have_skipped) ? done_finer.data() : nullptr,
+            /*preserve_cell_je=*/true);
+        int pre_ok_loc = (ok && res.valid && res.n_local_gas == nb_loc && res.n_bands == N_RT_FREQ_BINS) ? 1 : 0;
+        if(pre_ok_loc) {
+            for(int g = 0; g < nb_loc && pre_ok_loc; g++) {
+                for(int b = 0; b < N_RT_FREQ_BINS; b++) {
+                    const double ev = res.rad_e[(size_t)g * (size_t)N_RT_FREQ_BINS + (size_t)b];
+                    if(!std::isfinite(ev) || ev < 0.0) {pre_ok_loc = 0; break;}
+                }
+            }
+        }
+        int pre_ok_glob = 0;
+        MPI_Allreduce(&pre_ok_loc, &pre_ok_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!pre_ok_glob) {
             rollback_saved();
             return false;
         }
@@ -3158,8 +3217,12 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
             for(int i : bg) {save_cell_once(i);}
             for(int gi : res.ext_ghost_idx) {save_cell_once(gi);}
         }
-        if(!rt_implicit_apply_region_commit(bg.empty() ? nullptr : bg.data(), nb_loc,
-                                            &res, nullptr, 0.0, nullptr)) {
+        int app_ok_loc = rt_implicit_apply_region_commit(bg.empty() ? nullptr : bg.data(), nb_loc,
+                                                         &res, nullptr, 0.0, nullptr,
+                                                         /*clear_rad_je=*/false) ? 1 : 0;
+        int app_ok_glob = 0;
+        MPI_Allreduce(&app_ok_loc, &app_ok_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!app_ok_glob) {
             rollback_saved();
             return false;
         }
@@ -3177,12 +3240,16 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
 #ifdef COOLING
             CellP[i].Ne = (MyFloat)res.ne_new[(size_t)g];
             CellP[i].HI = (MyFloat)res.hi_new[(size_t)g];
+            if(g < (int)res.mu_new.size() && std::isfinite(res.mu_new[(size_t)g]) && res.mu_new[(size_t)g] > 0.0) {
+                CellP[i].MeanMolecularWeight = (MyFloat)res.mu_new[(size_t)g];
+            }
 #endif
             for(int d = 0; d < 3; d++) {
                 const double dv = res.dv_rad[(size_t)g * 3u + (size_t)d];
                 if(std::isfinite(dv) && dv != 0.0) {
                     P[i].Vel[d]         += (MyFloat)dv;
                     CellP[i].VelPred[d] += (MyFloat)dv;
+                    P[i].dp[d]          += (MyFloat)(dv * (double)P[i].Mass);
                 }
             }
             set_eos_pressure(i, P, CellP);
@@ -3190,6 +3257,7 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
         for(int i : bg) {if(i >= 0 && i < N_gas) {done_finer[(size_t)i] = 1u;}}
     }
 
+    gpu_particles_arena_invalidate();
     g_rt_imp_ctx.stat_tsub_calls++;
 #ifdef COOLING
     if(did_cooling_out) {*did_cooling_out = true;}
@@ -3228,16 +3296,17 @@ bool rt_implicit_apply_region_commit(const int *p_idx, int ng,
                                   const RtImplicitRegionResult *rt_res,
                                   const double *rad_e_cross_band_glob,
                                   double m_gas_committed_glob,
-                                  const double *e_rad_committed_glob)
+                                  const double *e_rad_committed_glob,
+                                  bool clear_rad_je)
 {
-    if(ng <= 0) {return true;}
-    if(!p_idx) {return false;}
+    if(ng > 0 && !p_idx) {return false;}
 
 #if defined(RT_EVOLVE_ENERGY)
     const bool has_rt = (rt_res != nullptr && rt_res->valid && rt_res->n_local_gas == ng &&
                          rt_res->n_bands == N_RT_FREQ_BINS);
+    if(ng <= 0 && !(has_rt && !rt_res->ext_ghost_idx.empty())) {return true;}
     const bool has_credit = (rad_e_cross_band_glob != nullptr);
-    if(has_credit && !rt_implicit_check_crosscut_feasible(N_RT_FREQ_BINS, rad_e_cross_band_glob,
+    if(ng > 0 && has_credit && !rt_implicit_check_crosscut_feasible(N_RT_FREQ_BINS, rad_e_cross_band_glob,
                                                        m_gas_committed_glob, e_rad_committed_glob)) {
         return false;
     }
@@ -3282,7 +3351,7 @@ bool rt_implicit_apply_region_commit(const int *p_idx, int ng,
             CellP[i].Rad_E_gamma[b]      = (MyFloat)e_new;
             CellP[i].Rad_E_gamma_Pred[b] = (MyFloat)e_new;
             CellP[i].Dt_Rad_E_gamma[b]   = 0;
-            CellP[i].Rad_Je[b]           = 0;
+            if(clear_rad_je) {CellP[i].Rad_Je[b] = 0;}
             if(has_rt) {CellP[i].Rad_Kappa[b] = (MyFloat)rt_res->rad_kappa[(size_t)g * (size_t)N_RT_FREQ_BINS + (size_t)b];}
 #ifdef RT_EVOLVE_FLUX
             for(int d = 0; d < 3; d++) {

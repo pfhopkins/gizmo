@@ -211,6 +211,7 @@ static void ml_rt_compute_multihop_dev(MlRtNnDevWs &ws, const RtImplicitDevView 
                                        int n_core, int n_tot, double dt_macro)
 {
     if(n_core <= 0) {return;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     const int    *d_row_ptr = dv.d_row_ptr;
     const int    *d_col_idx = dv.d_col_idx;
     const double *d_u_jac   = dv.d_u_jac;
@@ -369,6 +370,7 @@ static void ml_rt_predict_warm_kernel_dev(MlRtNnDevWs &ws, const RtImplicitDevVi
                                           int n_core, int n_tot, double dt_macro,
                                           const MlRtNormBox &norm)
 {
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     const struct particle_data *d_P = dv.d_P_sub;
     const struct gas_cell_data *d_C = dv.d_C_sub;
     const int    *d_row_ptr   = dv.d_row_ptr;
@@ -418,6 +420,7 @@ static void ml_rt_extract_teacher_dev(MlRtNnDevWs &ws, const RtImplicitDevView &
                                       std::vector<double> &teach_Y)
 {
     if(n_core <= 0 || n_tot <= 0) {return;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     const struct particle_data *d_P = dv.d_P_sub;
     const struct gas_cell_data *d_C = dv.d_C_sub;
     const int    *d_row_ptr   = dv.d_row_ptr;
@@ -651,16 +654,15 @@ static void ml_rt_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double lum_t
             (void)ml_engine_release_lease_raw(lease, nullptr);
         }
     }
+    if(have_nn_loc) {
+        if(!ctx->ws.ensure(1) || ctx->host_nn_par.size() > ctx->ws.cap_nn_par) {
+            have_nn_loc = 0;
+        }
+    }
     int have_nn_glob = 0;
     MPI_Allreduce(&have_nn_loc, &have_nn_glob, 1, MPI_INT, MPI_LAND, comm);
     const bool want_warm = (have_nn_glob != 0);
     if(want_warm) {
-        if(!ctx->ws.ensure(1) || ctx->host_nn_par.size() > ctx->ws.cap_nn_par) {
-            *want_warm_out      = false;
-            *collect_sample_out = true;
-            *need_xval_out      = false;
-            return;
-        }
         ml_rt_copy_h2d(ctx->ws.d_nn_par, ctx->host_nn_par.data(), ctx->host_nn_par.size());
     }
     *want_warm_out      = want_warm;
@@ -728,11 +730,12 @@ static void ml_rt_hook_finish_window(void *ctx_ptr, MPI_Comm comm, uint64_t topo
 {
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
     ctx->windows_seen++;
-    if(!ctx->published && !ctx->win_teach_Y.empty()) {
-        const int n_sam = (int)(ctx->win_teach_Y.size() / (size_t)ML_RT_NN_OUT);
-        if(n_sam >= 64) {
-            (void)ml_rt_train_neural_macro_op(comm, topo_epoch, ctx->win_teach_X, ctx->win_teach_Y, n_sam, lum_tot_now);
-        }
+    const int n_sam = (int)(ctx->win_teach_Y.size() / (size_t)ML_RT_NN_OUT);
+    int train_ok_loc = (!ctx->published && n_sam >= 64) ? 1 : 0;
+    int train_ok_glob = 0;
+    MPI_Allreduce(&train_ok_loc, &train_ok_glob, 1, MPI_INT, MPI_LAND, comm);
+    if(train_ok_glob) {
+        (void)ml_rt_train_neural_macro_op(comm, topo_epoch, ctx->win_teach_X, ctx->win_teach_Y, n_sam, lum_tot_now);
     }
 }
 

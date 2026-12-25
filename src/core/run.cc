@@ -1136,7 +1136,7 @@ void calculate_non_standard_physics(void)
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
-#if defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER)
+#if defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
     bool rt_implicit_did_cooling = false;
     bool rt_implicit_did_step = rt_implicit_try_transport_subcycle_step(
         &rt_implicit_did_cooling
@@ -1263,7 +1263,7 @@ void calculate_non_standard_physics(void)
 #endif
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
-#if defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER)
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
     if(!rt_implicit_did_cooling)
 #endif
     {

@@ -72,6 +72,7 @@ struct RtImplicitRegionResult {
     std::vector<double> du_rt_cool;   /* [g] net thermal delta from coupled RT + cooling */
     std::vector<double> ne_new;       /* [g] */
     std::vector<double> hi_new;       /* [g] */
+    std::vector<double> mu_new;       /* [g] MeanMolecularWeight (COOLING) */
     std::vector<double> hii_new;      /* [g] */
     std::vector<double> dv_rad;       /* [g * 3 + d] radiation-pressure velocity increment */
 
@@ -146,7 +147,8 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                                          RtImplicitRegionResult &res_out,
                                          const RtImplicitWarmStartHooks *warm_hooks = nullptr,
                                          int k_macro_override = 0,
-                                         const uint8_t *exclude_ghost_local = nullptr);
+                                         const uint8_t *exclude_ghost_local = nullptr,
+                                         bool preserve_cell_je = false);
 
 /* Pre-kick feasibility check for cross-cut radiation energy credits. */
 bool rt_implicit_check_crosscut_feasible(int n_bands,
@@ -161,7 +163,8 @@ bool rt_implicit_apply_region_commit(const int *p_idx, int ng,
                                      const RtImplicitRegionResult *rt_res,
                                      const double *rad_e_cross_band_glob,
                                      double m_gas_committed_glob,
-                                     const double *e_rad_committed_glob);
+                                     const double *e_rad_committed_glob,
+                                     bool clear_rad_je = true);
 
 /* Standalone classical compact-active-set implicit RT subcycle step (active under RT_IMPLICIT_SCHUR).
  * Returns true if the step was solved and committed on all ranks (setting *did_cooling_out = true
