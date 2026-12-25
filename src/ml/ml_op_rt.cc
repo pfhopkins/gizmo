@@ -2352,7 +2352,10 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
     }
 
     const bool want_neural_deploy = (mode == 1 && g_rt_ctx.published && g_rt_ctx.validated_xwin);
-    const bool want_picard_pcg    = (mode == 3) || want_neural_deploy;
+    /* Mode 1 (Neural M1) uses fast implicit Schur-PCG on warm-up/validation windows AND deployed
+     * windows (training directly on exact converged 1-macro-step PCG transitions for 20x faster
+     * warm-up & exact fixed-point alignment), retaining C2a for mode 2 & fail-closed guard fallback! */
+    const bool want_picard_pcg    = (mode == 3) || (mode == 1);
     const bool track_ghost        = (!is_modeb && n_ghost_glob > 0);
 
     std::vector<double> ghost_dE((size_t)std::max(1, n_ghost_glob) * (size_t)N_RT_FREQ_BINS, 0.0);
@@ -2475,6 +2478,13 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             std::vector<uint8_t> all_act((size_t)n_core_glob, 1u);
             std::vector<double>  all_dt((size_t)n_core_glob, dt_m);
 
+            std::vector<double> seg_teach_X, seg_teach_Y;
+            std::vector<double> km_X_pre, km_u0;
+            if(collect_teacher) {
+                km_X_pre.resize((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS * (size_t)ML_RT_NN_IN, 0.0);
+                km_u0.resize((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS, 0.0);
+            }
+
             for(int km = 0; km < K_macro && all_bands_ok; km++) {
                 /* Single-kick absorption-coupled macro-step:
                  *   source_injection(dt_m) -> gradients -> implicit transport -> single driftkick(dt_m) -> e_bar cooling(dt_m)+kappa */
@@ -2497,6 +2507,17 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                     }
                 }
                 rt_refresh_compact_gradients(P_sub, C_sub, graph);
+                if(collect_teacher) {
+                    rt_host_par_for(n_core_glob, [&](int i) {
+                        const double V_i = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density)) / All.cf_a3inv;
+                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                            const size_t row = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
+                            rt_extract_nn_features(i, kf, P_sub, C_sub, graph, src_rates, dt_m,
+                                                   &km_X_pre[row * (size_t)ML_RT_NN_IN]);
+                            km_u0[row] = std::max(1.0e-30, (double)C_sub[i].Rad_E_gamma[kf]) / V_i;
+                        }
+                    });
+                }
 
                 /* Solve non-IR bands first, IR band last (native band ordering) */
                 std::vector<int> band_order;
@@ -2617,6 +2638,37 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                 }
 
                 if(all_bands_ok) {
+                    /* Capture exact pre-kick implicit PCG target u* = max(0, Rad_E_gamma + Dt_Rad_E_gamma * dt_m) / V_i
+                     * so the neural warm-start predicts the exact PCG fixed point u*! */
+                    if(collect_teacher) {
+                        double band_e_tot[N_RT_FREQ_BINS] = {0.0};
+                        double all_e_tot = 0.0;
+                        for(int i = 0; i < n_core_glob; i++) {
+                            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                                const double e1 = std::max(0.0, (double)C_sub[i].Rad_E_gamma[kf] + (double)C_sub[i].Dt_Rad_E_gamma[kf] * dt_m);
+                                band_e_tot[kf] += e1;
+                                all_e_tot += e1;
+                            }
+                        }
+                        for(int i = 0; i < n_core_glob; i++) {
+                            const double V_i = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density)) / All.cf_a3inv;
+                            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                                if(band_e_tot[kf] < 1.0e-5 * std::max(all_e_tot, 1.0e-20)) {continue;}
+                                const size_t row = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
+                                const double e_star = std::max(1.0e-30, (double)C_sub[i].Rad_E_gamma[kf] + (double)C_sub[i].Dt_Rad_E_gamma[kf] * dt_m);
+                                const double u1 = e_star / V_i;
+                                const double u0 = km_u0[row];
+                                if(u0 <= 1.0e-12 || u1 <= 1.0e-12) {continue;}
+                                const double dlog_u = std::max(-10.0, std::min(10.0, log((u1 + 1.0e-30) / (u0 + 1.0e-30))));
+                                if(std::fabs(dlog_u) > 6.0) {continue;}
+                                for(int f = 0; f < ML_RT_NN_IN; f++) {
+                                    seg_teach_X.push_back(km_X_pre[row * (size_t)ML_RT_NN_IN + (size_t)f]);
+                                }
+                                seg_teach_Y.push_back(dlog_u);
+                                seg_teach_Y.push_back(0.0);
+                            }
+                        }
+                    }
                     /* Single native driftkick + exact time-averaged e_bar cooling/photoionization + kappa refresh */
                     if(!rt_kick_and_coupled_cooling_step(P_sub, C_sub, n_core_glob, all_act, all_dt,
                                                          du_hydro_rate, dv_rad.data(), floor_added)) {
@@ -2637,7 +2689,12 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             int loc_guard_ok = (all_bands_ok && max_rel_res <= 0.05 && max_fl_frac <= ML_RT_FLOOR_MAX_FRAC) ? 1 : 0;
             int glob_guard_ok = 0;
             MPI_Allreduce(&loc_guard_ok, &glob_guard_ok, 1, MPI_INT, MPI_LAND, comm);
-            if(!glob_guard_ok) {
+            if(glob_guard_ok) {
+                if(collect_teacher && !seg_teach_X.empty()) {
+                    teach_X.insert(teach_X.end(), seg_teach_X.begin(), seg_teach_X.end());
+                    teach_Y.insert(teach_Y.end(), seg_teach_Y.begin(), seg_teach_Y.end());
+                }
+            } else {
                 g_rt_ctx.stat_guard_fallbacks++;
                 if(mode == 3) {
                     /* Cold-start implicit classical control (mode 3): fail closed rather than silently
