@@ -3459,17 +3459,9 @@ static bool measure_and_gate_live_disk_vert_slab(
 
     const double baro_rms = (glob_p2[ns * 3 + 1] > 0.0) ? sqrt(glob_p2[ns * 3 + 0] / glob_p2[ns * 3 + 1]) : 1.0;
     baro_rms_out = baro_rms;
-#ifdef RADTRANSFER
-    /* Photoionized multi-phase HII bubbles inside a gravity-dominated disk naturally carry
-     * ~15-25% local thermal pressure perturbations while ml_op_rt integrates per-cell u/HI/photons;
-     * non-RT builds keep the strict 0.15 barotropic disk gate unchanged. */
-    const double baro_tol = 0.25;
-#else
-    const double baro_tol = 0.15;
-#endif
-    if(!(baro_rms <= baro_tol) || !std::isfinite(baro_rms)) {
+    if(!(baro_rms <= 0.15) || !std::isfinite(baro_rms)) {
         if(ThisTask == 0) {
-            printf("ML_SUPERSTEP GAS_BAROCLINIC_VETO rms=%.4f (> %.2f)\n", baro_rms, baro_tol);
+            printf("ML_SUPERSTEP GAS_BAROCLINIC_VETO rms=%.4f (> 0.15)\n", baro_rms);
             fflush(stdout);
         }
         return false;
@@ -3736,21 +3728,14 @@ static bool fit_live_gas_effective_potential(MPI_Comm comm, const double ctr[3],
             g_ss_ctx.gas_pot_valid = 0;
             return false;
         }
-    } else {
-#ifdef RADTRANSFER
-        const double baro_tol = 0.25;
-#else
-        const double baro_tol = 0.15;
-#endif
-        if(!(baro_rms <= baro_tol) || !std::isfinite(baro_rms)) {
-            g_ss_ctx.gas_baroclinic_rms = baro_rms;
-            g_ss_ctx.gas_pot_valid = 0;
-            if(ThisTask == 0) {
-                printf("ML_SUPERSTEP GAS_BAROCLINIC_VETO rms=%.4f (> %.2f)\n", baro_rms, baro_tol);
-                fflush(stdout);
-            }
-            return false;
+    } else if(!(baro_rms <= 0.15) || !std::isfinite(baro_rms)) {
+        g_ss_ctx.gas_baroclinic_rms = baro_rms;
+        g_ss_ctx.gas_pot_valid = 0;
+        if(ThisTask == 0) {
+            printf("ML_SUPERSTEP GAS_BAROCLINIC_VETO rms=%.4f (> 0.15)\n", baro_rms);
+            fflush(stdout);
         }
+        return false;
     }
     g_ss_ctx.gas_baroclinic_rms = baro_rms;
     /* Complete 2-parameter log-radial OLS fit log(u_bg(r)) = c0 + slope * log(r) */
