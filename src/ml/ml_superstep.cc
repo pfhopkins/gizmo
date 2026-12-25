@@ -2670,8 +2670,8 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                         CellP[i].HydroAccel[d] = 0;
                     }
 #if defined(COOLING) && defined(COOL_MOLECFRAC_NONEQM) && !defined(RADTRANSFER)
-                    if(dt_elap > 0.0) {
-                        update_explicit_molecular_fraction(i, dt_elap * UNIT_TIME_IN_CGS, P, CellP);
+                    if(dt_el > 0.0) {
+                        update_explicit_molecular_fraction(i, dt_el * UNIT_TIME_IN_CGS, P, CellP);
                     }
 #endif
                     refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
