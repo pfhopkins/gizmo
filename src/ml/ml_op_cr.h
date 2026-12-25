@@ -58,7 +58,7 @@ struct MlCrWindowResult {
 void ml_op_cr_reset_stats(void);
 void ml_op_cr_finalize(void);
 void ml_op_cr_get_stats(uint64_t *calls, uint64_t *vetoes, uint64_t *pcg_iters_tot,
-                        double *max_rel_res_seen, double *eval_ms);
+                        double *max_rel_res_seen, double *eval_ms, int *last_fail_code);
 
 /* Collective pre-projection full-spectrum CR super-step solve.
  * Uses consistent start-of-window (t0) geometry (Pos, h, NV_T, Bfield).

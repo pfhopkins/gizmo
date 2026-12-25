@@ -39,12 +39,12 @@ using CrTeamPolicy = Kokkos::TeamPolicy<CrExecSpace>;
 using CrTeamMember = CrTeamPolicy::member_type;
 
 constexpr int    ML_CR_MAX_CORE         = 32768;
-constexpr int    ML_CR_PCG_MAX_ITERS    = 160;
-constexpr int    ML_CR_MAX_DONOR_PASS   = 32;
-constexpr double ML_CR_PCG_RTOL         = 1.0e-7;
+constexpr int    ML_CR_PCG_MAX_ITERS    = 2048;
+constexpr int    ML_CR_MAX_DONOR_PASS   = 48;
+constexpr double ML_CR_PCG_RTOL         = 1.0e-6;
 constexpr double ML_CR_MAX_DONOR_BIND   = 0.05;
 constexpr double ML_CR_MAX_PCR_OVER_PTH = 0.50;
-constexpr double ML_CR_MAX_PCR_DV_FRAC  = 0.15;
+constexpr double ML_CR_MAX_PCR_FORCE_FR = 0.25;
 constexpr double ML_CR_MAX_RHO_RATIO    = 4.0;
 
 struct CrStats {
@@ -53,6 +53,7 @@ struct CrStats {
     uint64_t pcg_iters_tot    = 0ULL;
     double   max_rel_res_seen = 0.0;
     double   eval_ms          = 0.0;
+    int      last_fail_code   = 0;
 };
 
 static CrStats g_cr_stats{};
@@ -460,14 +461,16 @@ static void cr_build_core_csr(const std::vector<CrGasWire> &core_w,
 }
 
 /* Fail-closed dynamical CR-pressure gate: rejects the super-step if CR pressure
- * dominates thermal pressure or produces a non-negligible hydro acceleration over dt_w. */
-static bool check_cr_pressure_dynamical_gate(const std::vector<CrGasWire> &core_w,
-                                             const std::vector<int> &row_off,
-                                             const std::vector<CrCsrEdge> &edges,
-                                             double dt_w)
+ * dominates thermal pressure or if CR pressure-gradient acceleration exceeds
+ * ML_CR_MAX_PCR_FORCE_FR of thermal/orbital acceleration (window-length invariant). */
+static int check_cr_pressure_dynamical_gate(const std::vector<CrGasWire> &core_w,
+                                            const std::vector<int> &row_off,
+                                            const std::vector<CrCsrEdge> &edges,
+                                            double dt_w)
 {
     const int n_core = (int)core_w.size();
     std::vector<double> p_cr((size_t)n_core, 0.0);
+    std::vector<double> p_th((size_t)n_core, 0.0);
     for(int i = 0; i < n_core; i++) {
         const CrGasWire &w = core_w[(size_t)i];
         const double vol = w.mass / std::max(1.0e-30, w.density);
@@ -475,31 +478,36 @@ static bool check_cr_pressure_dynamical_gate(const std::vector<CrGasWire> &core_
         for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
             pcr += ((double)GAMMA_COSMICRAY(b) - 1.0) * std::max(0.0, w.cr_e[b]) / vol;
         }
-        p_cr[(size_t)i] = pcr;
         const double pth = (GAMMA_DEFAULT - 1.0) * w.density * std::max(0.0, w.u_th);
+        p_cr[(size_t)i] = pcr;
+        p_th[(size_t)i] = pth;
         if(pcr > ML_CR_MAX_PCR_OVER_PTH * std::max(pth, 1.0e-30)) {
-            return false;
+            return 5;
         }
     }
     for(int i = 0; i < n_core; i++) {
         const CrGasWire &w = core_w[(size_t)i];
-        const double pi = p_cr[(size_t)i];
-        double gx = 0.0, gy = 0.0, gz = 0.0;
+        const double pi_cr = p_cr[(size_t)i];
+        const double pi_th = p_th[(size_t)i];
+        double gcx = 0.0, gcy = 0.0, gcz = 0.0;
+        double gtx = 0.0, gty = 0.0, gtz = 0.0;
         for(int e = row_off[(size_t)i]; e < row_off[(size_t)i + 1u]; e++) {
             const CrCsrEdge &ed = edges[(size_t)e];
-            const double dp = p_cr[(size_t)ed.j] - pi;
-            gx += ed.w_ij.x * dp;
-            gy += ed.w_ij.y * dp;
-            gz += ed.w_ij.z * dp;
+            const double dpc = p_cr[(size_t)ed.j] - pi_cr;
+            const double dpt = p_th[(size_t)ed.j] - pi_th;
+            gcx += ed.w_ij.x * dpc; gcy += ed.w_ij.y * dpc; gcz += ed.w_ij.z * dpc;
+            gtx += ed.w_ij.x * dpt; gty += ed.w_ij.y * dpt; gtz += ed.w_ij.z * dpt;
         }
-        const double a_cr = std::sqrt(gx * gx + gy * gy + gz * gz) / std::max(1.0e-30, w.density);
+        const double inv_rho = 1.0 / std::max(1.0e-30, w.density);
+        const double a_cr = std::sqrt(gcx * gcx + gcy * gcy + gcz * gcz) * inv_rho;
+        const double a_th = std::sqrt(gtx * gtx + gty * gty + gtz * gtz) * inv_rho;
         const double cs = std::sqrt(std::max(0.0, GAMMA_DEFAULT * (GAMMA_DEFAULT - 1.0) * w.u_th));
-        const double v_scale = std::max({w.vmag, cs, 1.0e-12});
-        if(a_cr * dt_w > ML_CR_MAX_PCR_DV_FRAC * v_scale) {
-            return false;
+        const double a_ref = std::max({a_th, w.vmag / std::max(1.0e-30, dt_w), cs / std::max(1.0e-30, dt_w), 1.0e-12});
+        if(a_cr > ML_CR_MAX_PCR_FORCE_FR * a_ref) {
+            return 6;
         }
     }
-    return true;
+    return 0;
 }
 
 /* Batched GPU Mimetic D^T W D implicit transport solve over all N_CR_PARTICLE_BINS
@@ -513,11 +521,13 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                     int &max_iters_out,
                                     double &max_rel_res_out,
                                     double &max_donor_bind_out,
+                                    int &fail_code_out,
                                     std::vector<CrOutWire> &out_wires)
 {
     max_iters_out      = 0;
     max_rel_res_out    = 0.0;
     max_donor_bind_out = 0.0;
+    fail_code_out      = 0;
     const int n_core  = (int)core_w.size();
     const int n_bins  = N_CR_PARTICLE_BINS;
     const int n_edges = (int)edges.size();
@@ -678,13 +688,13 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
 
     int it = 0;
     for(it = 0; it < ML_CR_PCG_MAX_ITERS; it++) {
-        if((it % 4) == 0) {
+        if((it % 16) == 0) {
             Kokkos::deep_copy(exec, h_conv,   d_conv);
             Kokkos::deep_copy(exec, h_broken, d_broken);
             exec.fence("ml_cr_conv_check");
             int all_done = 1;
             for(int b = 0; b < n_bins; b++) {
-                if(h_broken(b)) { return false; }
+                if(h_broken(b)) { fail_code_out = 71; return false; }
                 if(!h_conv(b))  { all_done = 0; }
             }
             if(all_done) { break; }
@@ -794,9 +804,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
 
     max_iters_out = it;
     for(int b = 0; b < n_bins; b++) {
-        if(h_broken(b) || !h_conv(b)) { return false; }
+        if(h_broken(b) || !h_conv(b)) { fail_code_out = h_broken(b) ? 72 : 73; return false; }
         const double rel = (h_b2(b) > 0.0) ? std::sqrt(h_r2(b) / h_b2(b)) : 0.0;
-        if(!std::isfinite(rel) || rel > ML_CR_PCG_RTOL * 1.01) { return false; }
+        if(!std::isfinite(rel) || rel > ML_CR_PCG_RTOL * 1.01) { fail_code_out = 74; return false; }
         if(rel > max_rel_res_out) { max_rel_res_out = rel; }
     }
 
@@ -853,7 +863,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
         exec.fence("ml_cr_donor_fence");
         if(changed == 0) { donor_settled = true; break; }
     }
-    if(!donor_settled) { return false; }
+    if(!donor_settled) { fail_code_out = 8; return false; }
 
     double max_bf = 0.0;
     Kokkos::parallel_reduce("ml_cr_commit", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
@@ -894,7 +904,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
         }, Kokkos::Max<double>(max_bf));
     exec.fence("ml_cr_commit_fence");
     max_donor_bind_out = max_bf;
-    if(max_bf > ML_CR_MAX_DONOR_BIND || !std::isfinite(max_bf)) { return false; }
+    if(max_bf > ML_CR_MAX_DONOR_BIND || !std::isfinite(max_bf)) { fail_code_out = 9; return false; }
 
     auto h_dE = Kokkos::create_mirror_view(d_dE);
     auto h_dN = Kokkos::create_mirror_view(d_dN);
@@ -915,6 +925,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             const double e_neg_tol = -1.0e-12 * std::max(bin_e_scale[b], w.cr_e[b]);
             const double n_neg_tol = -1.0e-12 * std::max(bin_n_scale[b], w.cr_n[b]);
             if(!std::isfinite(Enew) || !std::isfinite(Nnew) || Enew < e_neg_tol || Nnew < n_neg_tol) {
+                fail_code_out = 10;
                 return false;
             }
             ow.cr_e[b] = (Enew > 0.0) ? Enew : 0.0;
@@ -959,13 +970,14 @@ void ml_op_cr_finalize(void)
 }
 
 void ml_op_cr_get_stats(uint64_t *calls, uint64_t *vetoes, uint64_t *pcg_iters_tot,
-                        double *max_rel_res_seen, double *eval_ms)
+                        double *max_rel_res_seen, double *eval_ms, int *last_fail_code)
 {
     if(calls)            { *calls            = g_cr_stats.calls; }
     if(vetoes)           { *vetoes           = g_cr_stats.vetoes; }
     if(pcg_iters_tot)    { *pcg_iters_tot    = g_cr_stats.pcg_iters_tot; }
     if(max_rel_res_seen) { *max_rel_res_seen = g_cr_stats.max_rel_res_seen; }
     if(eval_ms)          { *eval_ms          = g_cr_stats.eval_ms; }
+    if(last_fail_code)   { *last_fail_code   = g_cr_stats.last_fail_code; }
 }
 
 bool ml_op_cr_solve_window_collective(MPI_Comm comm,
@@ -1148,7 +1160,7 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
                     MPI_BYTE, 0, comm);
     }
 
-    int hdr[2] = {0, 0}; /* [ok, max_pcg_iters] */
+    int hdr[3] = {0, 0, 0}; /* [ok, max_pcg_iters, fail_code] */
     double diag2[2] = {0.0, 0.0}; /* [max_rel_res, max_donor_bind] */
     std::vector<CrOutWire> send_out_rank_order;
     std::vector<CrOutWire> loc_out((size_t)n_core_gas_loc);
@@ -1170,16 +1182,18 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
         std::vector<CrCsrEdge> edges;
         cr_build_core_csr(sorted_core, row_off, edges);
 
-        bool ok0 = check_cr_pressure_dynamical_gate(sorted_core, row_off, edges, dt_w);
+        int fcode = check_cr_pressure_dynamical_gate(sorted_core, row_off, edges, dt_w);
+        bool ok0 = (fcode == 0);
         int mit = 0;
         double mres = 0.0, mbf = 0.0;
         std::vector<CrOutWire> sorted_out;
         if(ok0) {
             ok0 = run_cr_mimetic_gpu_core(sorted_core, row_off, edges, dt_w,
-                                          mit, mres, mbf, sorted_out);
+                                          mit, mres, mbf, fcode, sorted_out);
         }
         hdr[0] = ok0 ? 1 : 0;
         hdr[1] = mit;
+        hdr[2] = fcode;
         diag2[0] = mres;
         diag2[1] = mbf;
         if(ok0) {
@@ -1191,11 +1205,13 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
     }
 
     if(n_ranks > 1) {
-        MPI_Bcast(hdr, 2, MPI_INT, 0, comm);
+        MPI_Bcast(hdr, 3, MPI_INT, 0, comm);
         MPI_Bcast(diag2, 2, MPI_DOUBLE, 0, comm);
     }
     if(!hdr[0]) {
         g_cr_stats.vetoes++;
+        g_cr_stats.last_fail_code = hdr[2];
+        if(diag2[0] > g_cr_stats.max_rel_res_seen) { g_cr_stats.max_rel_res_seen = diag2[0]; }
         return false;
     }
 

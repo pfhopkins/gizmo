@@ -11588,10 +11588,11 @@ void ml_superstep_finalize(void)
     if(ThisTask == 0 && g_ss_ctx.mode != 0) {
         uint64_t cc = 0, cv = 0, ci = 0;
         double cres = 0.0, cms = 0.0;
-        ml_op_cr_get_stats(&cc, &cv, &ci, &cres, &cms);
-        printf("ML_OP_CR SUMMARY calls=%llu vetoes=%llu pcg_iters=%llu cc_harvest=%llu max_rel_res=%.3e eval_ms=%.2f\n",
+        int cfc = 0;
+        ml_op_cr_get_stats(&cc, &cv, &ci, &cres, &cms, &cfc);
+        printf("ML_OP_CR SUMMARY calls=%llu vetoes=%llu pcg_iters=%llu cc_harvest=%llu max_rel_res=%.3e fail_code=%d eval_ms=%.2f\n",
                (unsigned long long)cc, (unsigned long long)cv, (unsigned long long)ci,
-               (unsigned long long)g_ss_ctx.stat_cr_harvested, cres, cms);
+               (unsigned long long)g_ss_ctx.stat_cr_harvested, cres, cfc, cms);
         fflush(stdout);
     }
     if(g_ss_ctx.cc_cr_uvm)        {gizmo_gpu_free_shared(g_ss_ctx.cc_cr_uvm);        g_ss_ctx.cc_cr_uvm        = nullptr; g_ss_ctx.cc_cr_bins = 0;}
