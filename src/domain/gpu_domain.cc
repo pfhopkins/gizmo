@@ -44,6 +44,10 @@
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
 #include "../core/timestep_functions.h"
+#if defined(GALSF) && !defined(CHIMES) && defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
+#include "../gravity/cosmology_functions.h"
+#include "../galaxy_sf/stellar_evolution_functions.h"
+#endif
 #include "../gravity/gpu_peano_walk_functions.h"   /* gpu_peano_and_morton_key: the device copy of the key the host forms */
 #include "domain_key_functions.h"
 #include "oth_b0_census.h"
@@ -73,6 +77,7 @@ static DdBuf g_small;   /* per-destination counts, move lists */
 static DdBuf g_pack;    /* staged export records (non-direct sends) */
 static DdBuf g_xkeys;   /* direct exchange: send keys (export order), then received keys */
 static DdBuf g_xdesc;   /* direct exchange: per-round send/recv slice tables and word prefixes */
+static DdBuf g_hist;    /* device leaf histograms (OTH-05 GPU sumCost) */
 static int   g_dest_n = -1;   /* particles g_dest describes; -1 when it describes none */
 static int   g_keys_n = -1, g_walk_n = -1;
 /* g_bulk holds the sorted export order of g_order_m particles out of g_order_n (else -1). */
@@ -515,6 +520,639 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
     return 1;
 }
 
+
+int gpu_domain_copy_leaves_to_host(int *pleaf_out, int n)
+{
+    if(!pleaf_out || n <= 0 || g_walk_n != n || !g_bulk.p) {return 0;}
+    return gizmo_gpu_copy_from_device_staged(pleaf_out, g_bulk.p, (size_t) n * sizeof(int)) ? 1 : 0;
+}
+
+namespace {
+
+static_assert(TIMEBINS <= 63, "active_timebin_mask assumes TIMEBINS <= 63");
+
+struct DomainCostTotalsAcc {
+    double sums[5];
+    double extra_all;
+    double subcycle_total;
+    int    ntype[6];
+
+    KOKKOS_INLINE_FUNCTION DomainCostTotalsAcc() {
+        for(int k = 0; k < 5; k++) {sums[k] = 0.0;}
+        extra_all = 0.0;
+        subcycle_total = 0.0;
+        for(int k = 0; k < 6; k++) {ntype[k] = 0;}
+    }
+    KOKKOS_INLINE_FUNCTION void operator+=(const DomainCostTotalsAcc &rhs) {
+        for(int k = 0; k < 5; k++) {sums[k] += rhs.sums[k];}
+        extra_all += rhs.extra_all;
+        subcycle_total += rhs.subcycle_total;
+        for(int k = 0; k < 6; k++) {ntype[k] += rhs.ntype[k];}
+    }
+};
+
+struct DomainLastKMap {
+    signed char map[TIMEBINS];
+    KOKKOS_INLINE_FUNCTION int lookup(int bin, int ntb) const {
+        if(bin >= 0 && bin < TIMEBINS) {return (int) map[bin];}
+        return (bin < 0 && ntb > 0) ? (ntb - 1) : -1;
+    }
+};
+
+KOKKOS_INLINE_FUNCTION int dd_work_bin(signed char min_bin, int timebin)
+{
+    return (min_bin >= 0 && (int) min_bin < timebin) ? (int) min_bin : timebin;
+}
+
+static bool dd_ensure_topwalk_cached(int n_topnodes, size_t max_bytes_budget)
+{
+    if(!TopNodes || n_topnodes <= 0) {return false;}
+    const size_t table_bytes = (size_t) n_topnodes * sizeof(GpuTopNodeWalk);
+    if(g_topwalk_valid && g_topwalk_ntop == n_topnodes && g_topwalk.p) {return true;}
+    const size_t table_rounded = std::max((size_t) 64 << 10, dd_cache_rounded_bytes(table_bytes));
+    if(table_rounded > max_bytes_budget) {return false;}
+    const size_t growth = (g_topwalk.cap < table_bytes) ? table_rounded : 0;
+    if(growth && !gizmo_gpu_let_hbm_fits(growth)) {return false;}
+    auto *d_tw = static_cast<GpuTopNodeWalk *>(dd_buf_reserve(g_topwalk, table_bytes, "gpu_domain_topwalk"));
+    if(!d_tw) {return false;}
+    std::vector<GpuTopNodeWalk> h_tw;
+    try {h_tw.resize((size_t) n_topnodes);} catch(const std::bad_alloc &) {return false;}
+    for(int k = 0; k < n_topnodes; k++) {
+        h_tw[(size_t) k].Daughter = TopNodes[k].Daughter;
+        h_tw[(size_t) k].Leaf     = TopNodes[k].Leaf;
+    }
+    if(!gizmo_gpu_copy_to_device_staged(d_tw, h_tw.data(), table_bytes)) {return false;}
+    g_topwalk_valid = 1;
+    g_topwalk_ntop  = n_topnodes;
+    return true;
+}
+
+} /* anonymous namespace */
+
+int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_mask,
+                           struct GpuDomainCostTotals *out)
+{
+    if(!out || n <= 0 || !gpu_domain_takes(n)) {return 0;}
+#if defined(GALSF) && !defined(CHIMES) && !defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
+    (void) prepay; (void) grnr; (void) active_timebin_mask;
+    return 0;
+#else
+    try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {dd_recover(); return 0;}
+    struct particle_data *pp = P;
+    struct gas_cell_data *cp = CellP;
+    DomainCostTotalsAcc total;
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_reduce("gpu_domain_cost_totals",
+            Kokkos::RangePolicy<DdExec>(ex, 0, n),
+            KOKKOS_LAMBDA(const int i, DomainCostTotalsAcc &acc) {
+#ifdef SUBFIND
+                if(grnr >= 0 && pp[i].GrNr != grnr) {return;}
+#else
+                (void) grnr;
+#endif
+                const int type = (int) pp[i].Type;
+                if(type >= 0 && type < 6) {acc.ntype[type] += 1;}
+                const double gw = (double) pp[i].GravWork;
+                acc.sums[2] += 0.1 + gw;
+                acc.sums[4] += gw;
+#if defined(GALSF) && !defined(CHIMES)
+                const double ew = (double) pp[i].ExtraWorkEstimate;
+                acc.sums[4] += ew;
+                acc.extra_all += ew;
+                if(ew > 0.0) {
+                    double sw = 0.0;
+                    if(is_galsf_stellar_candidate_type(type, All.ComovingIntegrationOn) && pp[i].Mass > 0) {
+                        const double age = evaluate_stellar_age_Gyr_core(i, pp);
+                        sw = (age > 0.1) ? 3.125 : ((age > 0.035) ? 5.0 : 10.0);
+                    }
+                    acc.sums[0] += sw * gw;
+                    acc.sums[1] += ew;
+                }
+#endif
+                if(type == 0) {
+                    const double hw = (double) cp[i].HydroWorkEstimate;
+                    acc.sums[4] += hw;
+                    acc.sums[3] += hw;
+                    const int tb = (int) pp[i].TimeBin;
+                    if(prepay && tb >= 0 && tb < 64 && (((active_timebin_mask >> tb) & 1ULL) != 0ULL)) {
+                        acc.sums[3] += domain_gas_work_weight_core(i, pp, cp);
+                    }
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                    const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
+                    if(n_need > 1) {acc.subcycle_total += (double)(n_need - 1);}
+#endif
+                }
+            }, total);
+        ex.fence("gpu_domain_cost_totals");
+    } catch(...) {
+        dd_recover();
+        return 0;
+    }
+    if(gizmo_gpu_check_last_error("gpu_domain_cost_totals", n) != 0) {return 0;}
+    for(int k = 0; k < 5; k++) {out->sums[k] = total.sums[k];}
+    out->extra_all = total.extra_all;
+    out->subcycle_total = total.subcycle_total;
+    for(int k = 0; k < 6; k++) {out->ntype[k] = total.ntype[k];}
+    return 1;
+#endif
+}
+
+int gpu_domain_timebin_totals(int n, int prepay, int grnr, uint64_t active_timebin_mask,
+                              double stellar_prior_scale, int ntb, const int *last_k_for_bin,
+                              double *grav_out, double *hydro_out)
+{
+#if (DOMAIN_TIMEBINS == 1)
+    if(n <= 0 || ntb <= 0 || ntb > TIMEBINS || !last_k_for_bin || !grav_out || !hydro_out || !gpu_domain_takes(n)) {return 0;}
+    try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {dd_recover(); return 0;}
+    DomainLastKMap lk = {};
+    for(int b = 0; b < TIMEBINS; b++) {lk.map[b] = (signed char) last_k_for_bin[b];}
+    const size_t tb_bytes = 2 * (size_t) ntb * sizeof(double);
+    double *d_tb = static_cast<double *>(dd_buf_reserve(g_small, tb_bytes, "gpu_domain_small"));
+    if(!d_tb) {return 0;}
+    double *d_grav = d_tb;
+    double *d_hydro = d_tb + ntb;
+    struct particle_data *pp = P;
+    struct gas_cell_data *cp = CellP;
+    using TeamPolicy = Kokkos::TeamPolicy<DdExec>;
+    using ScratchView = Kokkos::View<double *, typename DdExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    constexpr int team_size = 256;
+    constexpr int items_per_thread = 4;
+#else
+    constexpr int team_size = 1;
+    constexpr int items_per_thread = 1024;
+#endif
+    const int chunk = team_size * items_per_thread;
+    const int n_teams = (n + chunk - 1) / chunk;
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::deep_copy(ex, Kokkos::View<double *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_tb, 2 * (size_t) ntb), 0.0);
+        TeamPolicy policy(ex, n_teams, team_size);
+        policy.set_scratch_size(0, Kokkos::PerTeam(ScratchView::shmem_size(2 * ntb)));
+        Kokkos::parallel_for("gpu_domain_timebin_totals", policy,
+            KOKKOS_LAMBDA(const TeamPolicy::member_type &team) {
+                ScratchView s_tb(team.team_scratch(0), 2 * ntb);
+                double *s_g = s_tb.data();
+                double *s_h = s_tb.data() + ntb;
+                for(int k = team.team_rank(); k < 2 * ntb; k += team.team_size()) {s_tb(k) = 0.0;}
+                team.team_barrier();
+                const int base = team.league_rank() * chunk;
+                const int end = (base + chunk < n) ? (base + chunk) : n;
+                for(int i = base + team.team_rank(); i < end; i += team.team_size()) {
+#ifdef SUBFIND
+                    if(grnr >= 0 && pp[i].GrNr != grnr) {continue;}
+#else
+                    (void) grnr;
+#endif
+                    const int type = (int) pp[i].Type;
+                    const int tb = (int) pp[i].TimeBin;
+                    const double gw = 0.1 + (double) pp[i].GravWork;
+                    const int lg = lk.lookup(dd_work_bin(pp[i].MinGravWorkBin, tb), ntb);
+                    if(lg >= 0) {Kokkos::atomic_add(&s_g[lg], gw);}
+#if defined(GALSF) && !defined(CHIMES)
+                    const double sw = stellar_prior_scale * (double) pp[i].ExtraWorkEstimate;
+                    if(sw > 0.0) {
+                        const int ls = lk.lookup(dd_work_bin(pp[i].MinExtraWorkBin, tb), ntb);
+                        if(ls >= 0) {Kokkos::atomic_add(&s_g[ls], sw);}
+                    }
+#else
+                    (void) stellar_prior_scale;
+#endif
+                    if(type == 0) {
+                        double hw = (double) cp[i].HydroWorkEstimate;
+                        if(prepay && tb >= 0 && tb < 64 && (((active_timebin_mask >> tb) & 1ULL) != 0ULL)) {
+                            hw += domain_gas_work_weight_core(i, pp, cp);
+                        }
+                        const int lh = lk.lookup(dd_work_bin(cp[i].MinHydroWorkBin, tb), ntb);
+                        if(lh >= 0) {Kokkos::atomic_add(&s_h[lh], hw);}
+                    }
+                }
+                team.team_barrier();
+                for(int k = team.team_rank(); k < ntb; k += team.team_size()) {
+                    if(s_g[k] != 0.0) {Kokkos::atomic_add(&d_grav[k], s_g[k]);}
+                    if(s_h[k] != 0.0) {Kokkos::atomic_add(&d_hydro[k], s_h[k]);}
+                }
+            });
+        ex.fence("gpu_domain_timebin_totals");
+    } catch(...) {
+        dd_recover();
+        return 0;
+    }
+    if(gizmo_gpu_check_last_error("gpu_domain_timebin_totals", n) != 0) {return 0;}
+    std::vector<double> h_tb((size_t)(2 * ntb), 0.0);
+    if(!gizmo_gpu_copy_from_device_staged(h_tb.data(), d_tb, tb_bytes)) {return 0;}
+    for(int k = 0; k < ntb; k++) {
+        grav_out[k] = h_tb[(size_t) k];
+        hydro_out[k] = h_tb[(size_t)(ntb + k)];
+    }
+    return 1;
+#else
+    (void) n; (void) prepay; (void) grnr; (void) active_timebin_mask; (void) stellar_prior_scale;
+    (void) ntb; (void) last_k_for_bin; (void) grav_out; (void) hydro_out;
+    return 0;
+#endif
+}
+
+int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int has_subcycle)
+{
+    if(n <= 0 || n_topnodes <= 0 || n_topleaves <= 0 || !gpu_domain_takes(n)) {return 0;}
+    const size_t ranks = (size_t) std::max(1, GizmoRanksPerGpu);
+    const size_t total_budget = (96ULL << 20) / ranks;
+    const size_t table_bytes = (size_t) n_topnodes * sizeof(GpuTopNodeWalk);
+    const size_t table_rounded = std::max((size_t) 64 << 10, dd_cache_rounded_bytes(table_bytes));
+    if(table_rounded > total_budget) {return 0;}
+    const size_t pleaf_bytes = (size_t) n * sizeof(int);
+    const size_t n_dbl_slots = (size_t)(2 + (has_subcycle ? 1 : 0) + 2 * std::max(0, ntb)) * (size_t) n_topleaves;
+    const size_t dbl_bytes = n_dbl_slots * sizeof(double);
+    const size_t flt_bytes = n_dbl_slots * sizeof(float);
+    const size_t cnt_bytes = 2 * (size_t) n_topleaves * sizeof(int);
+    const size_t flt_off = (dbl_bytes + 15ULL) & ~15ULL;
+    const size_t cnt_off = (flt_off + flt_bytes + 15ULL) & ~15ULL;
+    const size_t hist_bytes = cnt_off + cnt_bytes;
+    const size_t pleaf_rounded = std::max((size_t) 64 << 10, dd_cache_rounded_bytes(pleaf_bytes));
+    const size_t hist_rounded  = std::max((size_t) 64 << 10, dd_cache_rounded_bytes(hist_bytes));
+    if(pleaf_rounded + hist_rounded > total_budget) {return 0;}
+    const size_t growth = ((g_topwalk.cap < table_bytes && !(g_topwalk_valid && g_topwalk_ntop == n_topnodes && g_topwalk.p)) ? table_rounded : 0)
+                        + (g_bulk.cap < pleaf_bytes ? pleaf_rounded : 0)
+                        + (g_hist.cap < hist_bytes  ? hist_rounded  : 0);
+    if(growth && !gizmo_gpu_let_hbm_fits(growth)) {return 0;}
+    return 1;
+}
+
+int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
+                              float *local_work_out, float *local_work_gas_out,
+                              float *local_work_sub_out, int *local_count_out,
+                              int *local_count_gas_out, float *bin_grav_out,
+                              float *bin_hydro_out)
+{
+    if(!params || params->n <= 0 || params->n_topnodes <= 0 || params->n_topleaves <= 0) {return 0;}
+    if(!local_work_out || !local_work_gas_out || !local_count_out || !local_count_gas_out) {return 0;}
+    const int n = params->n;
+    const int ntl = params->n_topleaves;
+    if(!gpu_domain_takes(n) || g_keys_n != n || !g_keys.p) {return 0;}
+#if (DOMAIN_TIMEBINS == 1)
+    const int ntb = params->ntb;
+    if(ntb <= 0 || ntb > TIMEBINS || !params->last_k_for_bin || !bin_grav_out || !bin_hydro_out) {return 0;}
+    DomainLastKMap lk = {};
+    for(int b = 0; b < TIMEBINS; b++) {lk.map[b] = (signed char) params->last_k_for_bin[b];}
+#else
+    const int ntb = 0;
+    (void) bin_grav_out; (void) bin_hydro_out;
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    const bool have_sub = (local_work_sub_out != nullptr);
+#else
+    const bool have_sub = false;
+    (void) local_work_sub_out;
+#endif
+    const size_t ranks = (size_t) std::max(1, GizmoRanksPerGpu);
+    const size_t total_budget = (96ULL << 20) / ranks;
+    if(!dd_ensure_topwalk_cached(params->n_topnodes, total_budget)) {return 0;}
+
+    const size_t pleaf_bytes = (size_t) n * sizeof(int);
+    const size_t n_dbl_slots = (size_t)(2 + (have_sub ? 1 : 0) + 2 * ntb) * (size_t) ntl;
+    const size_t dbl_bytes = n_dbl_slots * sizeof(double);
+    const size_t flt_bytes = n_dbl_slots * sizeof(float);
+    const size_t cnt_bytes = 2 * (size_t) ntl * sizeof(int);
+    const size_t dbl_off = 0;
+    const size_t flt_off = (dbl_bytes + 15ULL) & ~15ULL;
+    const size_t cnt_off = (flt_off + flt_bytes + 15ULL) & ~15ULL;
+    const size_t hist_bytes = cnt_off + cnt_bytes;
+    const size_t pleaf_rounded = std::max((size_t) 64 << 10, dd_cache_rounded_bytes(pleaf_bytes));
+    const size_t hist_rounded  = std::max((size_t) 64 << 10, dd_cache_rounded_bytes(hist_bytes));
+    const size_t growth = (g_bulk.cap < pleaf_bytes ? pleaf_rounded : 0)
+                        + (g_hist.cap < hist_bytes  ? hist_rounded  : 0);
+    if(pleaf_rounded + hist_rounded > total_budget || (growth && !gizmo_gpu_let_hbm_fits(growth))) {return 0;}
+
+    try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {dd_recover(); return 0;}
+    int *d_pleaf = static_cast<int *>(dd_buf_reserve(g_bulk, pleaf_bytes, "gpu_domain_bulk"));
+    char *d_hist_raw = static_cast<char *>(dd_buf_reserve(g_hist, hist_bytes, "gpu_domain_hist"));
+    if(!d_pleaf || !d_hist_raw) {return 0;}
+
+    double *d_dbl = reinterpret_cast<double *>(d_hist_raw + dbl_off);
+    float  *d_flt = reinterpret_cast<float  *>(d_hist_raw + flt_off);
+    int    *d_cnt = reinterpret_cast<int    *>(d_hist_raw + cnt_off);
+    double *d_work     = d_dbl;
+    double *d_work_gas = d_work + ntl;
+    double *d_work_sub = have_sub ? (d_work_gas + ntl) : nullptr;
+#if (DOMAIN_TIMEBINS == 1)
+    double *d_bin_grav  = (have_sub ? (d_work_sub + ntl) : (d_work_gas + ntl));
+    double *d_bin_hydro = d_bin_grav + (size_t) ntb * (size_t) ntl;
+#endif
+    int *d_count     = d_cnt;
+    int *d_count_gas = d_cnt + ntl;
+
+    const GpuTopNodeWalk *tw = static_cast<const GpuTopNodeWalk *>(g_topwalk.p);
+    const peanokey *d_keys   = static_cast<const peanokey *>(g_keys.p);
+    struct particle_data *pp = P;
+    struct gas_cell_data *cp = CellP;
+    const int prepay = params->prepay;
+    const int grnr = params->grnr;
+    const uint64_t active_mask = params->active_timebin_mask;
+    const double inv_grav = params->inv_grav_total;
+    const double inv_hydro = params->inv_hydro_total;
+    const double stellar_scale = params->stellar_prior_scale;
+    const double sub_norm = params->subcycle_norm_factor;
+
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::deep_copy(ex, Kokkos::View<double *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_dbl, n_dbl_slots), 0.0);
+        Kokkos::deep_copy(ex, Kokkos::View<int *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt, 2 * (size_t) ntl), 0);
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        /* Peano-sorted P[] puts 64 consecutive particles in the same top-leaf ~94% of the time.
+         * Coalesce in 64-lane team LDS before global atomics so double CAS loops never serialize 64x. */
+        using SumTeamPolicy = Kokkos::TeamPolicy<DdExec>;
+        using SumScratchDbl = Kokkos::View<double *, typename DdExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        using SumScratchInt = Kokkos::View<int *, typename DdExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        constexpr int TEAM = 64;
+        const int n_teams = (n + TEAM - 1) / TEAM;
+        const int n_sdbl = 3 * TEAM + 2 * ntb;
+        const int n_sint = 3 * TEAM + 1;
+        SumTeamPolicy policy(ex, n_teams, TEAM);
+        policy.set_scratch_size(0, Kokkos::PerTeam(SumScratchDbl::shmem_size(n_sdbl) + SumScratchInt::shmem_size(n_sint)));
+        Kokkos::parallel_for("gpu_domain_sumcost_leaves", policy,
+            KOKKOS_LAMBDA(const SumTeamPolicy::member_type &team) {
+                SumScratchDbl sdbl(team.team_scratch(0), n_sdbl);
+                SumScratchInt sint(team.team_scratch(0), n_sint);
+                double *s_w    = sdbl.data();
+                double *s_wg   = s_w + TEAM;
+                double *s_ws   = s_wg + TEAM;
+#if (DOMAIN_TIMEBINS == 1)
+                double *s_bg   = s_ws + TEAM;
+                double *s_bh   = s_bg + ntb;
+#endif
+                int *s_leaf = sint.data();
+                int *s_cnt  = s_leaf + TEAM;
+                int *s_cgas = s_cnt + TEAM;
+                int *s_unif = s_cgas + TEAM;
+
+                const int r = team.team_rank();
+                const int p = team.league_rank() * TEAM + r;
+                int leaf = -1;
+                double w_tot = 0.0, hw = 0.0, sub_w = 0.0;
+                int cnt = 0, cgas = 0;
+#if (DOMAIN_TIMEBINS == 1)
+                int lg = -1, ls = -1, lh = -1;
+                double gw_b = 0.0, sw_b = 0.0;
+#endif
+                if(p < n) {
+                    bool skip = false;
+#ifdef SUBFIND
+                    if(grnr >= 0 && pp[p].GrNr != grnr) {skip = true;}
+#else
+                    (void) grnr;
+#endif
+                    if(skip) {
+                        d_pleaf[p] = -1;
+                    } else {
+                        const peanokey key = d_keys[p];
+                        int no = 0;
+                        peanokey mask = ((peanokey) 7) << (3 * (BITS_PER_DIMENSION - 1));
+                        int shift = 3 * (BITS_PER_DIMENSION - 1);
+                        while(tw[no].Daughter >= 0) {
+                            no = tw[no].Daughter + (int)((key & mask) >> shift);
+                            mask >>= 3;
+                            shift -= 3;
+                        }
+                        const int lf = tw[no].Leaf;
+                        d_pleaf[p] = lf;
+                        if(lf >= 0 && lf < ntl) {
+                            leaf = lf;
+                            cnt = 1;
+                            const int type = (int) pp[p].Type;
+                            const int tb   = (int) pp[p].TimeBin;
+                            const double gw = 0.1 + (double) pp[p].GravWork;
+#if defined(GALSF) && !defined(CHIMES)
+                            const double sw = stellar_scale * (double) pp[p].ExtraWorkEstimate;
+#else
+                            const double sw = 0.0;
+                            (void) stellar_scale;
+#endif
+                            if(type == 0) {
+                                cgas = 1;
+                                hw = (double) cp[p].HydroWorkEstimate;
+                                if(prepay && tb >= 0 && tb < 64 && (((active_mask >> tb) & 1ULL) != 0ULL)) {
+                                    hw += domain_gas_work_weight_core(p, pp, cp);
+                                }
+                            }
+#if (DOMAIN_TIMEBINS == 1)
+                            (void) inv_grav; (void) inv_hydro;
+                            gw_b = gw;
+                            sw_b = sw;
+                            lg = lk.lookup(dd_work_bin(pp[p].MinGravWorkBin, tb), ntb);
+                            if(sw > 0.0) {
+#if defined(GALSF) && !defined(CHIMES)
+                                ls = lk.lookup(dd_work_bin(pp[p].MinExtraWorkBin, tb), ntb);
+#else
+                                ls = lk.lookup(tb, ntb);
+#endif
+                            }
+                            if(type == 0) {
+                                lh = lk.lookup(dd_work_bin(cp[p].MinHydroWorkBin, tb), ntb);
+                            }
+#else
+                            w_tot = (gw + sw) * inv_grav + hw * inv_hydro;
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                            if(d_work_sub && type == 0 && sub_norm > 0.0) {
+                                const int n_need = domain_transport_subcycle_need_core(p, pp, cp);
+                                if(n_need > 1) {sub_w = sub_norm * (double)(n_need - 1);}
+                            }
+#else
+                            (void) sub_norm;
+#endif
+                        }
+                    }
+                }
+                s_leaf[r] = leaf;
+                s_w[r]    = w_tot;
+                s_wg[r]   = hw;
+                s_ws[r]   = sub_w;
+                s_cnt[r]  = cnt;
+                s_cgas[r] = cgas;
+                if(r == 0) {s_unif[0] = 1;}
+                team.team_barrier();
+                const int leaf0 = s_leaf[0];
+                if(leaf0 < 0 || (p < n && leaf != leaf0)) {s_unif[0] = 0;}
+                team.team_barrier();
+
+                if(s_unif[0] != 0) {
+                    for(int s = TEAM / 2; s > 0; s >>= 1) {
+                        if(r < s) {
+                            s_w[r]    += s_w[r + s];
+                            s_wg[r]   += s_wg[r + s];
+                            s_ws[r]   += s_ws[r + s];
+                            s_cnt[r]  += s_cnt[r + s];
+                            s_cgas[r] += s_cgas[r + s];
+                        }
+                        team.team_barrier();
+                    }
+                    if(r == 0) {
+                        if(s_cnt[0]  > 0)   {Kokkos::atomic_add(&d_count[leaf0],     s_cnt[0]);}
+                        if(s_cgas[0] > 0)   {Kokkos::atomic_add(&d_count_gas[leaf0], s_cgas[0]);}
+                        if(s_wg[0]   != 0.0){Kokkos::atomic_add(&d_work_gas[leaf0],  s_wg[0]);}
+#if (DOMAIN_TIMEBINS != 1)
+                        if(s_w[0]    != 0.0){Kokkos::atomic_add(&d_work[leaf0],      s_w[0]);}
+#endif
+                        if(d_work_sub && s_ws[0] != 0.0) {Kokkos::atomic_add(&d_work_sub[leaf0], s_ws[0]);}
+                    }
+#if (DOMAIN_TIMEBINS == 1)
+                    for(int k = r; k < ntb; k += TEAM) {s_bg[k] = 0.0; s_bh[k] = 0.0;}
+                    team.team_barrier();
+                    if(leaf >= 0) {
+                        if(lg >= 0 && gw_b > 0.0) {Kokkos::atomic_add(&s_bg[lg], gw_b);}
+                        if(ls >= 0 && sw_b > 0.0) {Kokkos::atomic_add(&s_bg[ls], sw_b);}
+                        if(lh >= 0 && hw   != 0.0){Kokkos::atomic_add(&s_bh[lh], hw);}
+                    }
+                    team.team_barrier();
+                    for(int k = r; k < ntb; k += TEAM) {
+                        if(s_bg[k] != 0.0) {Kokkos::atomic_add(&d_bin_grav[(size_t) k * (size_t) ntl + (size_t) leaf0], s_bg[k]);}
+                        if(s_bh[k] != 0.0) {Kokkos::atomic_add(&d_bin_hydro[(size_t) k * (size_t) ntl + (size_t) leaf0], s_bh[k]);}
+                    }
+#endif
+                } else {
+                    if(leaf >= 0 && (r == 0 || s_leaf[r - 1] != leaf)) {
+                        double aw = 0.0, awg = 0.0, aws = 0.0;
+                        int ac = 0, acg = 0;
+                        for(int k = r; k < TEAM && s_leaf[k] == leaf; k++) {
+                            aw  += s_w[k];
+                            awg += s_wg[k];
+                            aws += s_ws[k];
+                            ac  += s_cnt[k];
+                            acg += s_cgas[k];
+                        }
+                        if(ac  > 0)    {Kokkos::atomic_add(&d_count[leaf],     ac);}
+                        if(acg > 0)    {Kokkos::atomic_add(&d_count_gas[leaf], acg);}
+                        if(awg != 0.0) {Kokkos::atomic_add(&d_work_gas[leaf],  awg);}
+#if (DOMAIN_TIMEBINS != 1)
+                        if(aw  != 0.0) {Kokkos::atomic_add(&d_work[leaf],      aw);}
+#endif
+                        if(d_work_sub && aws != 0.0) {Kokkos::atomic_add(&d_work_sub[leaf], aws);}
+                    }
+#if (DOMAIN_TIMEBINS == 1)
+                    if(leaf >= 0) {
+                        if(lg >= 0 && gw_b > 0.0) {Kokkos::atomic_add(&d_bin_grav[(size_t) lg * (size_t) ntl + (size_t) leaf], gw_b);}
+                        if(ls >= 0 && sw_b > 0.0) {Kokkos::atomic_add(&d_bin_grav[(size_t) ls * (size_t) ntl + (size_t) leaf], sw_b);}
+                        if(lh >= 0 && hw   != 0.0){Kokkos::atomic_add(&d_bin_hydro[(size_t) lh * (size_t) ntl + (size_t) leaf], hw);}
+                    }
+#endif
+                }
+            });
+#else
+        Kokkos::parallel_for("gpu_domain_sumcost_leaves",
+            Kokkos::RangePolicy<DdExec>(ex, 0, n),
+            KOKKOS_LAMBDA(const int p) {
+#ifdef SUBFIND
+                if(grnr >= 0 && pp[p].GrNr != grnr) {d_pleaf[p] = -1; return;}
+#else
+                (void) grnr;
+#endif
+                const peanokey key = d_keys[p];
+                int no = 0;
+                peanokey mask = ((peanokey) 7) << (3 * (BITS_PER_DIMENSION - 1));
+                int shift = 3 * (BITS_PER_DIMENSION - 1);
+                while(tw[no].Daughter >= 0) {
+                    no = tw[no].Daughter + (int)((key & mask) >> shift);
+                    mask >>= 3;
+                    shift -= 3;
+                }
+                const int leaf = tw[no].Leaf;
+                d_pleaf[p] = leaf;
+                if(leaf < 0 || leaf >= ntl) {return;}
+
+                const int type = (int) pp[p].Type;
+                const int tb   = (int) pp[p].TimeBin;
+                const double gw = 0.1 + (double) pp[p].GravWork;
+#if defined(GALSF) && !defined(CHIMES)
+                const double sw = stellar_scale * (double) pp[p].ExtraWorkEstimate;
+#else
+                const double sw = 0.0;
+                (void) stellar_scale;
+#endif
+                double hw = 0.0;
+                if(type == 0) {
+                    hw = (double) cp[p].HydroWorkEstimate;
+                    if(prepay && tb >= 0 && tb < 64 && (((active_mask >> tb) & 1ULL) != 0ULL)) {
+                        hw += domain_gas_work_weight_core(p, pp, cp);
+                    }
+                    Kokkos::atomic_add(&d_work_gas[leaf], hw);
+                    Kokkos::atomic_inc(&d_count_gas[leaf]);
+                }
+                Kokkos::atomic_inc(&d_count[leaf]);
+#if (DOMAIN_TIMEBINS == 1)
+                (void) inv_grav; (void) inv_hydro;
+                const int lg = lk.lookup(dd_work_bin(pp[p].MinGravWorkBin, tb), ntb);
+                if(lg >= 0 && gw > 0.0) {Kokkos::atomic_add(&d_bin_grav[(size_t) lg * (size_t) ntl + (size_t) leaf], gw);}
+                if(sw > 0.0) {
+#if defined(GALSF) && !defined(CHIMES)
+                    const int ls = lk.lookup(dd_work_bin(pp[p].MinExtraWorkBin, tb), ntb);
+#else
+                    const int ls = lk.lookup(tb, ntb);
+#endif
+                    if(ls >= 0) {Kokkos::atomic_add(&d_bin_grav[(size_t) ls * (size_t) ntl + (size_t) leaf], sw);}
+                }
+                if(type == 0) {
+                    const int lh = lk.lookup(dd_work_bin(cp[p].MinHydroWorkBin, tb), ntb);
+                    if(lh >= 0) {Kokkos::atomic_add(&d_bin_hydro[(size_t) lh * (size_t) ntl + (size_t) leaf], hw);}
+                }
+#else
+                const double total = (gw + sw) * inv_grav + hw * inv_hydro;
+                Kokkos::atomic_add(&d_work[leaf], total);
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                if(d_work_sub && type == 0 && sub_norm > 0.0) {
+                    const int n_need = domain_transport_subcycle_need_core(p, pp, cp);
+                    if(n_need > 1) {
+                        const double sub_w = sub_norm * (double)(n_need - 1);
+                        if(sub_w > 0.0) {Kokkos::atomic_add(&d_work_sub[leaf], sub_w);}
+                    }
+                }
+#else
+                (void) sub_norm;
+#endif
+            });
+#endif
+        Kokkos::parallel_for("gpu_domain_sumcost_narrow",
+            DdIdx64(ex, 0, (int64_t) n_dbl_slots),
+            KOKKOS_LAMBDA(const int64_t idx) {
+                d_flt[idx] = (float) d_dbl[idx];
+            });
+        ex.fence("gpu_domain_sumcost_leaves");
+    } catch(...) {
+        dd_recover();
+        return 0;
+    }
+    if(gizmo_gpu_check_last_error("gpu_domain_sumcost_leaves", n) != 0) {return 0;}
+
+    /* Single staged D2H of compact narrowed leaf floats + leaf ints (zero pleaf[n] D2H). */
+    std::vector<float> h_flt;
+    std::vector<int>   h_cnt;
+    try {
+        h_flt.resize(n_dbl_slots);
+        h_cnt.resize(2 * (size_t) ntl);
+    } catch(const std::bad_alloc &) {return 0;}
+    if(!gizmo_gpu_copy_from_device_staged(h_flt.data(), d_flt, flt_bytes) ||
+       !gizmo_gpu_copy_from_device_staged(h_cnt.data(), d_cnt, cnt_bytes)) {return 0;}
+
+    memcpy(local_work_out,     h_flt.data(),             (size_t) ntl * sizeof(float));
+    memcpy(local_work_gas_out, h_flt.data() + ntl,       (size_t) ntl * sizeof(float));
+    size_t flt_cur = 2 * (size_t) ntl;
+    if(have_sub) {
+        memcpy(local_work_sub_out, h_flt.data() + flt_cur, (size_t) ntl * sizeof(float));
+        flt_cur += (size_t) ntl;
+    }
+#if (DOMAIN_TIMEBINS == 1)
+    const size_t bin_elems = (size_t) ntb * (size_t) ntl;
+    memcpy(bin_grav_out,  h_flt.data() + flt_cur,             bin_elems * sizeof(float));
+    memcpy(bin_hydro_out, h_flt.data() + flt_cur + bin_elems, bin_elems * sizeof(float));
+#endif
+    memcpy(local_count_out,     h_cnt.data(),       (size_t) ntl * sizeof(int));
+    memcpy(local_count_gas_out, h_cnt.data() + ntl, (size_t) ntl * sizeof(int));
+
+    g_walk_n = n;
+    return 1;
+}
 
 int gpu_domain_extent_outgrown(int n, int *outgrown_out)
 {
@@ -2050,7 +2688,7 @@ static void dd_release_pinned_host_buffers(void)
 void gpu_domain_retire_light(void)
 {
     const size_t retain_limit = GPU_DOMAIN_SCRATCH_RETAIN_CAP;
-    DdBuf *buffers[] = {&g_bulk, &g_small, &g_pack, &g_dest, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk};
+    DdBuf *buffers[] = {&g_bulk, &g_small, &g_pack, &g_dest, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk, &g_hist};
     constexpr int nbuf = (int) (sizeof(buffers) / sizeof(buffers[0]));
     bool release[nbuf] = {};
     size_t retained = 0;
@@ -2098,13 +2736,13 @@ void gpu_domain_retire_full(void)
 extern "C" int gpu_domain_trim_if_idle(void)
 {
     if(!g_domain_scratch_idle) {return 0;}
-    const bool have_dev = g_bulk.p || g_dest.p || g_small.p || g_pack.p || g_keys.p || g_xkeys.p || g_xdesc.p || g_topwalk.p;
+    const bool have_dev = g_bulk.p || g_dest.p || g_small.p || g_pack.p || g_keys.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p;
     const bool have_pin = g_pin_send_part || g_pin_send_gas || g_xdesc_pin;
     if(!have_dev && !have_pin) {return 0;}
     if(have_dev) {
         try {Kokkos::fence("gpu_domain_trim_if_idle");}
         catch(...) {return 0;}
-        for(DdBuf *buf : {&g_bulk, &g_dest, &g_small, &g_pack, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk}) {
+        for(DdBuf *buf : {&g_bulk, &g_dest, &g_small, &g_pack, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk, &g_hist}) {
             dd_buf_free_unfenced(*buf);
         }
         g_topwalk_valid = 0;
@@ -2116,7 +2754,7 @@ extern "C" int gpu_domain_trim_if_idle(void)
 
 void gpu_domain_release(void)
 {
-    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p || g_xkeys.p || g_xdesc.p || g_topwalk.p;
+    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p;
     if(have_scratch) {Kokkos::fence("gpu_domain_release");}
     dd_buf_free_unfenced(g_bulk);
     dd_buf_free_unfenced(g_keys);
@@ -2126,6 +2764,7 @@ void gpu_domain_release(void)
     dd_buf_free_unfenced(g_xkeys);
     dd_buf_free_unfenced(g_xdesc);
     dd_buf_free_unfenced(g_topwalk);
+    dd_buf_free_unfenced(g_hist);
     g_topwalk_valid = 0;
     g_topwalk_ntop = 0;
     dd_release_pinned_host_buffers();

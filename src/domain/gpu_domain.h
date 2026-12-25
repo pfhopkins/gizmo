@@ -8,7 +8,41 @@ constexpr int GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES = 256 * 1024 * 1024;
 /* Generate resident keys, with explicit publication for a host consumer. */
 int gpu_domain_build_keys(int n);
 int gpu_domain_copy_keys(peanokey *key_out, int n);
+int gpu_domain_copy_leaves_to_host(int *pleaf_out, int n);
 int gpu_domain_dest_from_leaves(const int *owners, int nleaves, int n);
+
+/* Device-resident costing and fused top-leaf histogramming (OTH-05). */
+struct GpuDomainCostTotals {
+    double sums[5];
+    double extra_all;
+    double subcycle_total;
+    int    ntype[6];
+};
+int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_mask,
+                           struct GpuDomainCostTotals *out);
+int gpu_domain_timebin_totals(int n, int prepay, int grnr, uint64_t active_timebin_mask,
+                              double stellar_prior_scale, int ntb, const int *last_k_for_bin,
+                              double *grav_out, double *hydro_out);
+struct GpuDomainSumCostParams {
+    int n;
+    int n_topnodes;
+    int n_topleaves;
+    int prepay;
+    int grnr;
+    uint64_t active_timebin_mask;
+    double inv_grav_total;
+    double inv_hydro_total;
+    double stellar_prior_scale;
+    double subcycle_norm_factor;
+    int ntb;
+    const int *last_k_for_bin;
+};
+int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int has_subcycle);
+int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
+                              float *local_work_out, float *local_work_gas_out,
+                              float *local_work_sub_out, int *local_count_out,
+                              int *local_count_gas_out, float *bin_grav_out,
+                              float *bin_hydro_out);
 
 struct GizmoDomainMpiWindows;
 /* Agree on the slab size on the first eligible exchange, then reuse the fixed pool. */
