@@ -279,7 +279,10 @@ struct MlSsLiveCtx
     double                  *cc_mhd_uvm = nullptr;
     double                   cc_mhd_accum_tot[4] = {0.0, 0.0, 0.0, 0.0};
     double                   cc_mhd_glob[4]      = {0.0, 0.0, 0.0, 0.0};
+    double                   rec_mhd_loc[4]      = {0.0, 0.0, 0.0, 0.0};
+    int                      rec_mhd_valid       = 0;
     double                   open_v_gas_committed = 0.0;
+    double                   open_mhd_cc_demag_glob = 0.0;
     MlMhdWindowResult        open_mhd_res{};
     uint64_t                 stat_mhd_harvested  = 0ULL;
 #endif
@@ -885,9 +888,32 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         e_work_eff += dE_cut;
     }
 #if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
+    double rec_mhd_glob_apply[4] = {0.0, 0.0, 0.0, 0.0};
+    double rec_v_gas_glob = 0.0;
+    std::vector<int> rec_gas_idx;
     if(from_props && c->open_mhd_res.valid && std::isfinite(c->open_mhd_res.dE_mag_glob)) {
-        /* Exact total-energy closure: T1 + W1 + U1 + E_mag1 = T0 + W0 + U0 + E_mag0 + W_ext + Q_cool */
-        e_work_eff -= c->open_mhd_res.dE_mag_glob;
+        /* Exact total-energy closure including interior + cross-cut boundary magnetic energy */
+        const double de_cc = std::isfinite(c->open_mhd_cc_demag_glob) ? c->open_mhd_cc_demag_glob : 0.0;
+        e_work_eff -= (c->open_mhd_res.dE_mag_glob + de_cc);
+    } else if(!from_props && c->rec_mhd_valid) {
+        double loc_rm[5] = {c->rec_mhd_loc[0], c->rec_mhd_loc[1], c->rec_mhd_loc[2], c->rec_mhd_loc[3], 0.0};
+        for(int q = 0; q < 4; q++) {c->rec_mhd_loc[q] = 0.0;}
+        c->rec_mhd_valid = 0;
+        for(size_t k = 0; k < n_local; k++) {
+            const int i = c->member_indices[k];
+            if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0 && CellP[i].Density > 0.0) {
+                rec_gas_idx.push_back(i);
+                loc_rm[4] += (double)P[i].Mass / (double)CellP[i].Density;
+            }
+        }
+        double glob_rm[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        MPI_Allreduce(loc_rm, glob_rm, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        for(int q = 0; q < 4; q++) {rec_mhd_glob_apply[q] = glob_rm[q];}
+        rec_v_gas_glob = glob_rm[4];
+        const double de_rec_mhd = ml_op_mhd_compute_crosscut_demag_collective(
+            MPI_COMM_WORLD, rec_gas_idx.empty() ? nullptr : rec_gas_idx.data(),
+            (int)rec_gas_idx.size(), nullptr, rec_mhd_glob_apply, rec_v_gas_glob);
+        if(std::isfinite(de_rec_mhd)) {e_work_eff -= de_rec_mhd;}
     }
 #endif
 
@@ -932,6 +958,12 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
             }
         }
         gpu_particles_arena_invalidate();
+#if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
+        if(rec_v_gas_glob > 0.0 && !rec_gas_idx.empty()) {
+            ml_op_mhd_replay_crosscut_recovery(rec_gas_idx.data(), (int)rec_gas_idx.size(),
+                                               rec_mhd_glob_apply, rec_v_gas_glob);
+        }
+#endif
     }
     return true;
 }
@@ -1208,8 +1240,11 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
         double loc_m[5] = {c->cc_mhd_accum_tot[0], c->cc_mhd_accum_tot[1],
                            c->cc_mhd_accum_tot[2], c->cc_mhd_accum_tot[3], 0.0};
         for(int q = 0; q < 4; q++) {c->cc_mhd_accum_tot[q] = 0.0;}
+        std::vector<int> gas_idx_m;
+        gas_idx_m.reserve(c->member_indices.size());
         for(int i : c->member_indices) {
             if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0 && CellP[i].Density > 0.0) {
+                gas_idx_m.push_back(i);
                 loc_m[4] += (double)P[i].Mass / (double)CellP[i].Density;
             }
         }
@@ -1217,6 +1252,10 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
         MPI_Allreduce(loc_m, glob_m, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         for(int q = 0; q < 4; q++) {c->cc_mhd_glob[q] = glob_m[q];}
         c->open_v_gas_committed = glob_m[4];
+        c->open_mhd_cc_demag_glob = ml_op_mhd_compute_crosscut_demag_collective(
+            MPI_COMM_WORLD, gas_idx_m.empty() ? nullptr : gas_idx_m.data(),
+            (int)gas_idx_m.size(), c->open_mhd_res.valid ? &c->open_mhd_res : nullptr,
+            c->cc_mhd_glob, c->open_v_gas_committed);
     }
 #endif
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
@@ -2326,13 +2365,10 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
                 return false;
             }
             std::fill(c->cc_rad_glob.begin(), c->cc_rad_glob.end(), 0.0);
-            c->cc_rad_prepared = 0;
             c->open_rt_res = MlRtWindowResult{};
         }
 #endif
 #if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
-        /* Invoke even when committed_gas_idx is empty so ranks owning 1-ring exterior ghost cells
-         * still apply exact antisymmetric Branch-1 ghost flux credits! */
         if(!ml_op_mhd_apply_window_commit(
                 committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
                 (int)committed_gas_idx.size(),
@@ -2341,9 +2377,10 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             return false;
         }
         for(int q = 0; q < 4; q++) {c->cc_mhd_glob[q] = 0.0;}
-        c->cc_rad_prepared = 0;
+        c->open_mhd_cc_demag_glob = 0.0;
         c->open_mhd_res = MlMhdWindowResult{};
 #endif
+        c->cc_rad_prepared = 0;
     }
     if(c->window_has_gas) {c->cooling_suppressed_this_step = 1;}
     if(was_modeb) {
@@ -4238,6 +4275,16 @@ static void ss_mp_close_crosscut_pe_ledger(MlSsLiveCtx *c, bool is_commit, int64
     if(c->cc_pe_uvm) {for(int q = 0; q < 4; q++) {c->cc_pe_uvm[q] = 0.0;}}
     if(c->cc_rad_uvm) {for(int b = 0; b < c->cc_rad_bins; b++) {c->cc_rad_uvm[b] = 0.0;}}
 #if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(!is_commit) {
+        const bool mid_win_m = (ti_cutoff > (int64_t)c->mp_pe_win.ticks.begin);
+        for(int q = 0; q < 4; q++) {
+            c->rec_mhd_loc[q]      = mid_win_m ? c->cc_mhd_accum_tot[q] : 0.0;
+            c->cc_mhd_accum_tot[q] = 0.0;
+        }
+        c->rec_mhd_valid = mid_win_m ? 1 : 0;
+        c->open_mhd_res = MlMhdWindowResult{};
+        c->open_mhd_cc_demag_glob = 0.0;
+    }
     if(c->cc_mhd_uvm) {for(int q = 0; q < 4; q++) {c->cc_mhd_uvm[q] = 0.0;}}
 #endif
 }
@@ -8298,10 +8345,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
         {
             g_ss_ctx.open_mhd_res = MlMhdWindowResult{};
-            std::vector<int> mhd_gas_idx;
+            g_ss_ctx.open_mhd_cc_demag_glob = 0.0;
+            std::vector<int> mhd_gas_idx, mhd_gas_prop_k;
             std::vector<double> mhd_pos_end, mhd_vel_end, mhd_u_end;
             const size_t n_mem_m = g_ss_ctx.member_indices.size();
             mhd_gas_idx.reserve(n_mem_m);
+            mhd_gas_prop_k.reserve(n_mem_m);
             mhd_pos_end.reserve(n_mem_m * 3u);
             mhd_vel_end.reserve(n_mem_m * 3u);
             mhd_u_end.reserve(n_mem_m);
@@ -8309,6 +8358,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 const int i = g_ss_ctx.member_indices[k];
                 if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
                 mhd_gas_idx.push_back(i);
+                mhd_gas_prop_k.push_back((int)k);
                 for(int d = 0; d < 3; d++) {
                     mhd_pos_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].x1[d] : (double)P[i].Pos[d]);
                     mhd_vel_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].v1[d] : (double)P[i].Vel[d]);
@@ -8346,6 +8396,22 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 }
                 g_ss_ctx.stat_ood_vetoes++;
                 return;
+            }
+            /* Fold HLLD Lorentz momentum & thermal increments into open_props_local BEFORE projection */
+            if(g_ss_ctx.open_mhd_res.used_hlld) {
+                for(size_t g = 0; g < mhd_gas_prop_k.size(); g++) {
+                    const size_t k = (size_t)mhd_gas_prop_k[g];
+                    if(k >= g_ss_ctx.open_props_local.size()) {continue;}
+                    MlSsMemberProp &pr = g_ss_ctx.open_props_local[k];
+                    for(int d = 0; d < 3; d++) {
+                        const double dvm = g_ss_ctx.open_mhd_res.dv_mhd[g * 3u + (size_t)d];
+                        if(std::isfinite(dvm)) {pr.v1[d] += dvm;}
+                    }
+                    const double dum = g_ss_ctx.open_mhd_res.du_mhd[g];
+                    if(std::isfinite(dum)) {
+                        pr.u1 = std::max((double)All.MinEgySpec, pr.u1 + dum);
+                    }
+                }
             }
         }
 #endif
@@ -9999,15 +10065,14 @@ void ml_superstep_before_closing_kick(void)
             MlSsPot3dShells sh_g = g_ss_ctx.mp_state;
             sh_g.nn_nonzero = 0;
             sh_g.any_nonzero = sh_g.mp_has_quad;
-            if(!ss_project_collective_conservation(&g_ss_ctx, /*from_props=*/true,
-                                                   x_c1_proj, p_tgt_proj, e_work_proj, sh_g)) {
+            /* Prepare cross-cut radiation & magnetic flux credits BEFORE collective conservation
+             * projection so boundary magnetic energy enters total-energy closure and infeasible
+             * credits cleanly roll back before the point of no return. */
+            if(!ss_prepare_crosscut_rad_commit_collective(&g_ss_ctx)) {
                 glob_inc_ok = 0;
             }
-        }
-        /* Stage 4.2 P2-1: check cross-cut radiation credit feasibility BEFORE entering point of no return
-         * so an infeasible negative credit cleanly rolls back instead of aborting fatally post-kick! */
-        if(glob_inc_ok && g_ss_ctx.window_has_gas) {
-            if(!ss_prepare_crosscut_rad_commit_collective(&g_ss_ctx)) {
+            if(glob_inc_ok && !ss_project_collective_conservation(&g_ss_ctx, /*from_props=*/true,
+                                                                  x_c1_proj, p_tgt_proj, e_work_proj, sh_g)) {
                 glob_inc_ok = 0;
             }
         }
