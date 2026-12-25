@@ -2411,7 +2411,8 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                                          const RtImplicitWarmStartHooks *warm_hooks,
                                          int k_macro_override,
                                          const uint8_t *exclude_ghost_local,
-                                         bool preserve_cell_je)
+                                         bool preserve_cell_je,
+                                         bool use_native_src_hsum)
 {
     res_out = RtImplicitRegionResult{};
     res_out.n_local_gas = n_core_gas_loc;
@@ -2517,12 +2518,12 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
         double dy = (double)P[i].Pos[1] - x_cut[1];
         double dz = (double)P[i].Pos[2] - x_cut[2];
         rt_wrap_delta(dx, dy, dz);
-        if(r_cut < 1.0e20 && sqrt(dx*dx + dy*dy + dz*dz) + (double)P[i].KernelRadius > r_cut) {loc_veto_flag = 1;}
+        if(!use_native_src_hsum && r_cut < 1.0e20 && sqrt(dx*dx + dy*dy + dz*dz) + (double)P[i].KernelRadius > r_cut) {loc_veto_flag = 1;}
 #ifdef RT_REINJECT_ACCRETED_PHOTONS
         if(P[i].Type == 5 && P[i].Sink_accreted_photon_energy > 0.0) {loc_veto_flag = 1;}
 #endif
 #ifdef SINK_PARTICLES
-        if(P[i].Type == 5 && P[i].Sink_Mass > 0.0 &&
+        if(!use_native_src_hsum && P[i].Type == 5 && P[i].Sink_Mass > 0.0 &&
            (dt_w * std::fabs((double)P[i].Sink_Mdot) / (double)P[i].Sink_Mass) > 0.05) {
             loc_veto_flag = 1;
         }
@@ -2771,7 +2772,9 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
             rt_recompute_compact_density_nvt_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx);
         }
         if(!use_preserved_je) {
-            rt_recompute_source_kernel_sums_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob);
+            if(!use_native_src_hsum) {
+                rt_recompute_source_kernel_sums_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob);
+            }
             rt_compute_cell_src_rates_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob,
                                           ws.d_src_rates, ws.d_band_src);
         }
@@ -3054,9 +3057,11 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
  * ============================================================================ */
 
 bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
+                                             bool *did_sources_out,
                                              bool (*skip_cell_fn)(int))
 {
     if(did_cooling_out) {*did_cooling_out = false;}
+    if(did_sources_out) {*did_sources_out = false;}
 #if !defined(RT_IMPLICIT_SCHUR) || !defined(TRANSPORT_SUBCYCLE) || defined(COSMIC_RAY_FLUID) || defined(NUCLEAR_NETWORK) || (defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY))
     (void)skip_cell_fn;
     return false;
@@ -3133,6 +3138,39 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
         if(!saved_idx.empty()) {gpu_particles_arena_invalidate();}
     };
 
+    /* Collect live non-gas RT sources for continuous Rad_Je injection across macro-steps when
+     * RT_INJECT_PHOTONS_DISCRETELY is active: using each source's global KernelSum_Around_RT_Source
+     * ensures exact energy conservation sum_j (w_sj / KernelSum_s) * L_s * dt_j = L_s * T across
+     * multi-timebin gas buckets without lumped post-step photon dumps. */
+    std::vector<int> inline_src_loc;
+    bool use_inline_srcs = false;
+#if defined(RT_SOURCE_INJECTION) && defined(RT_INJECT_PHOTONS_DISCRETELY) && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)
+    if(!((RT_SOURCES) & 1)) {
+        int inline_ok_loc = 1;
+        for(int i = 0; i < NumPart; i++) {
+            if(P[i].Type == 0 || !(P[i].Mass > 0.0)) {continue;}
+            if(!((1 << P[i].Type) & (RT_SOURCES))) {continue;}
+            if(!(P[i].KernelRadius > 0.0) || !(P[i].KernelSum_Around_RT_Source > 0.0) || !(P[i].NumNgb > 0.0)) {continue;}
+#ifdef RT_REINJECT_ACCRETED_PHOTONS
+            if(P[i].Type == 5 && P[i].Sink_accreted_photon_energy > 0.0) {inline_ok_loc = 0; break;}
+#endif
+            double lum_chk[N_RT_FREQ_BINS];
+            if(rt_get_source_luminosity(i, -1, lum_chk, P, CellP) != 0) {
+                inline_src_loc.push_back(i);
+            }
+        }
+        int inline_ok_glob = 0, n_src_glob_chk = 0;
+        int n_src_loc_chk = (int)inline_src_loc.size();
+        MPI_Allreduce(&inline_ok_loc, &inline_ok_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        MPI_Allreduce(&n_src_loc_chk, &n_src_glob_chk, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        if(inline_ok_glob && n_src_glob_chk > 0 && n_src_glob_chk <= RT_IMP_MAX_SOURCES) {
+            use_inline_srcs = true;
+        } else {
+            inline_src_loc.clear();
+        }
+    }
+#endif
+
     for(size_t bi = 0; bi < nbuck; bi++) {
         const int tb = active_bins[bi];
         std::vector<int> bg;
@@ -3194,9 +3232,12 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
             bg.empty() ? nullptr : bg.data(), nb_loc,
             nullptr, nullptr,
             u_hyd_end.empty() ? nullptr : u_hyd_end.data(),
-            nullptr, 0, res, nullptr, 0,
+            (use_inline_srcs && !inline_src_loc.empty()) ? inline_src_loc.data() : nullptr,
+            use_inline_srcs ? (int)inline_src_loc.size() : 0,
+            res, nullptr, 0,
             (bi > 0u || have_skipped) ? done_finer.data() : nullptr,
-            /*preserve_cell_je=*/true);
+            /*preserve_cell_je=*/!use_inline_srcs,
+            /*use_native_src_hsum=*/use_inline_srcs);
         int pre_ok_loc = (ok && res.valid && res.n_local_gas == nb_loc && res.n_bands == N_RT_FREQ_BINS) ? 1 : 0;
         if(pre_ok_loc) {
             for(int g = 0; g < nb_loc && pre_ok_loc; g++) {
@@ -3262,6 +3303,7 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
 #ifdef COOLING
     if(did_cooling_out) {*did_cooling_out = true;}
 #endif
+    if(did_sources_out && use_inline_srcs) {*did_sources_out = true;}
     return true;
 #endif
 }

@@ -1138,8 +1138,9 @@ void calculate_non_standard_physics(void)
 #ifdef TRANSPORT_SUBCYCLE
 #if defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
     bool rt_implicit_did_cooling = false;
+    bool rt_implicit_did_sources = false;
     bool rt_implicit_did_step = rt_implicit_try_transport_subcycle_step(
-        &rt_implicit_did_cooling
+        &rt_implicit_did_cooling, &rt_implicit_did_sources
 #ifdef ML_SUPERSTEP
         , ml_superstep_is_cooling_suppressed
 #endif
@@ -1300,7 +1301,11 @@ void calculate_non_standard_physics(void)
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
         flag = Flag_FullStep;
 #endif
-        if(flag) {
+        if(flag
+#if defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE)
+           && !rt_implicit_did_sources
+#endif
+        ) {
 #ifdef ML_SUPERSTEP
             ml_superstep_before_discrete_event(ML_SS_EVENT_RT_INJECT);
 #endif

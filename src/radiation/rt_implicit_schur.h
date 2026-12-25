@@ -148,7 +148,8 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                                          const RtImplicitWarmStartHooks *warm_hooks = nullptr,
                                          int k_macro_override = 0,
                                          const uint8_t *exclude_ghost_local = nullptr,
-                                         bool preserve_cell_je = false);
+                                         bool preserve_cell_je = false,
+                                         bool use_native_src_hsum = false);
 
 /* Pre-kick feasibility check for cross-cut radiation energy credits. */
 bool rt_implicit_check_crosscut_feasible(int n_bands,
@@ -171,6 +172,7 @@ bool rt_implicit_apply_region_commit(const int *p_idx, int ng,
  * when coupled cooling was performed so the caller does not double-cool), or false to fall through
  * unchanged to the native explicit TRANSPORT_SUBCYCLE loop. */
 bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
+                                             bool *did_sources_out = nullptr,
                                              bool (*skip_cell_fn)(int) = nullptr);
 
 #ifdef RT_IMPLICIT_SCHUR_SELF_TEST
