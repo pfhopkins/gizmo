@@ -51,5 +51,6 @@ void   ml_cooling_refresh_cells(int n_cells, const int *p_idx);
 bool   ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
                                      struct gas_cell_data *C_sub, const double *dt_phys);
 bool   ml_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
-                                         struct gas_cell_data *d_C_sub, const double *d_dt_phys);
+                                         struct gas_cell_data *d_C_sub, const double *d_dt_phys,
+                                         int *d_fail_flag);
 #endif

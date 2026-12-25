@@ -1202,6 +1202,7 @@ static bool rt_kick_and_coupled_cooling_step_dev(struct particle_data *d_P,
                                                  double *d_v_pre,
                                                  double *d_e_bar,
                                                  double *d_cell_floor,
+                                                 int *d_fail_flag,
                                                  double *floor_added_band)
 {
     if(n_core <= 0) {return true;}
@@ -1239,7 +1240,7 @@ static bool rt_kick_and_coupled_cooling_step_dev(struct particle_data *d_P,
             d_C[i].CoolingIsOperatorSplitThisTimestep = 0;
 #endif
         });
-    if(!ml_cooling_step_scratch_cells_dev(n_core, d_P, d_C, d_cdt)) {return false;}
+    if(!ml_cooling_step_scratch_cells_dev(n_core, d_P, d_C, d_cdt, d_fail_flag)) {return false;}
     Kokkos::parallel_for("ml_rt_post_cool", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
         KOKKOS_LAMBDA(const int i) {
             if(d_act && !d_act[i]) {return;}
@@ -1255,6 +1256,7 @@ static bool rt_kick_and_coupled_cooling_step_dev(struct particle_data *d_P,
             }
         });
 #else
+    (void)d_v_pre; (void)d_fail_flag;
     Kokkos::parallel_for("ml_rt_post_nocool", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
         KOKKOS_LAMBDA(const int i) {
             if(d_act && !d_act[i]) {return;}
@@ -1359,9 +1361,12 @@ static void rt_eval_compact_flux_register_step_dev(struct particle_data *d_P,
     const int n_ghost = n_tot - n_core;
     uint8_t *d_edge_act   = ws.d_edge_act;
     double  *d_edge_dE    = ws.d_edge_dE;
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     double  *d_edge_dF    = ws.d_edge_dF;
+#endif
+#ifdef RT_INFRARED
     double  *d_edge_irT   = ws.d_edge_irT;
-    (void)d_edge_dF; (void)d_edge_irT;
+#endif
     double  *d_cell_scale = ws.d_cell_scale;
     double  *d_ghost_scale= ws.d_ghost_scale;
     double  *d_edge_gdE   = ws.d_edge_ghost_dE;
@@ -1697,7 +1702,7 @@ static int rt_run_c2a_segment_dev(MlRtDevWs &ws,
 
         if(!rt_kick_and_coupled_cooling_step_dev(d_P, d_C, n_core, d_act, d_cdt, ws.d_du_hydro,
                                                  ws.d_dv_rad, ws.d_v_pre, ws.d_e_bar,
-                                                 ws.d_cell_floor, floor_added_band)) {
+                                                 ws.d_cell_floor, ws.d_kick_lim_hits, floor_added_band)) {
             return -1;
         }
     }
@@ -2961,7 +2966,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 
                 if(!rt_kick_and_coupled_cooling_step_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_act, ws.d_cdt,
                                                          ws.d_du_hydro, ws.d_dv_rad, ws.d_v_pre, ws.d_e_bar,
-                                                         ws.d_cell_floor, floor_added)) {
+                                                         ws.d_cell_floor, ws.d_kick_lim_hits, floor_added)) {
                     all_bands_ok = false;
                     break;
                 }
@@ -3721,19 +3726,22 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         const double ef_nbr = (double)Cs[1].Rad_E_gamma[0];
         const bool front_ok = pcg_e_ok && std::isfinite(eb_nbr) && (eb_nbr > 1.0e-3) && (ef_nbr > 1.0e-4);
 
-        /* Fail-closed nonfatal cooling probe check on device (NaN internal energy MUST return false without aborting!) */
-        bool cool_probe_ok = true;
+        /* Fail-closed nonfatal cooling probe check on device:
+         *   1) Valid cell MUST return true (proves GPU kernel actually launches & succeeds!),
+         *   2) NaN internal energy MUST return false WITHOUT setting sticky device error! */
+        bool cool_valid_ok = true, cool_probe_ok = true;
 #if defined(COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE)
+        cool_valid_ok = ml_cooling_step_scratch_cells_dev(1, ws.d_P_sub, ws.d_C_sub, ws.d_cdt, ws.d_kick_lim_hits);
         Cs[0].InternalEnergy = (MyFloat)std::nan("");
         rt_copy_h2d(ws.d_C_sub, Cs, 1u);
-        const bool bad_ok = ml_cooling_step_scratch_cells_dev(1, ws.d_P_sub, ws.d_C_sub, ws.d_cdt);
-        cool_probe_ok = (!bad_ok) && (!gizmo_gpu_device_has_error());
+        const bool bad_ok = ml_cooling_step_scratch_cells_dev(1, ws.d_P_sub, ws.d_C_sub, ws.d_cdt, ws.d_kick_lim_hits);
+        cool_probe_ok = cool_valid_ok && (!bad_ok) && (!gizmo_gpu_device_has_error());
 #endif
         const bool e_ok = front_ok && cool_probe_ok;
         if(!e_ok) {all_ok = false;}
         if(rank == 0) {
-            printf("ML_OP_RT_UNIT_FRONT_AND_PROBE ok=%d pcg_ok=%d it=%d eb_nbr=%.3e ef_nbr=%.3e cool_probe_ok=%d\n",
-                   e_ok ? 1 : 0, pcg_e_ok ? 1 : 0, it_e, eb_nbr, ef_nbr, cool_probe_ok ? 1 : 0);
+            printf("ML_OP_RT_UNIT_FRONT_AND_PROBE ok=%d pcg_ok=%d it=%d eb_nbr=%.3e ef_nbr=%.3e cool_valid_ok=%d cool_probe_ok=%d\n",
+                   e_ok ? 1 : 0, pcg_e_ok ? 1 : 0, it_e, eb_nbr, ef_nbr, cool_valid_ok ? 1 : 0, cool_probe_ok ? 1 : 0);
         }
     }
 

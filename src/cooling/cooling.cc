@@ -8993,34 +8993,44 @@ bool ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
 
 /* Device-resident scratch batch entry point calling native do_the_cooling_for_particle_dt()
  * on DefaultExecutionSpace (CUDA/HIP/OpenMP-CPU, GPU A.4 compliant, strictly fail-closed via
- * nonfatal_probe without setting sticky device errors or calling endrun()). */
+ * nonfatal_probe without setting sticky device errors or calling endrun()).
+ * Uses Kokkos::parallel_for (matching native cooling_loop) to avoid parallel_reduce block-size
+ * register pressure on heavy cooling kernels, reporting per-cell probe failures via d_fail_flag. */
 bool ml_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
-                                       struct gas_cell_data *d_C_sub, const double *d_dt_phys)
+                                       struct gas_cell_data *d_C_sub, const double *d_dt_phys,
+                                       int *d_fail_flag)
 {
 #if defined(CHIMES) || defined(COOL_GRACKLE)
-    (void)n_cells; (void)d_P_sub; (void)d_C_sub; (void)d_dt_phys;
+    (void)n_cells; (void)d_P_sub; (void)d_C_sub; (void)d_dt_phys; (void)d_fail_flag;
     return false;
 #else
     if(n_cells <= 0) {return true;}
-    if(!d_P_sub || !d_C_sub || !d_dt_phys) {return false;}
+    if(!d_P_sub || !d_C_sub || !d_dt_phys || !d_fail_flag) {return false;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    int any_fail = 0;
+    int zero = 0, any_fail = 0;
     try {
-        Kokkos::parallel_reduce("ml_cool_scratch_dev",
+        Kokkos::View<int*, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> df(d_fail_flag, 1);
+        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hz(&zero, 1);
+        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hf(&any_fail, 1);
+        Kokkos::deep_copy(df, hz);
+        Kokkos::parallel_for("ml_cool_scratch_dev",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_cells),
-            KOKKOS_LAMBDA(const int i, int &lfail) {
+            KOKKOS_LAMBDA(const int i) {
                 if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {return;}
                 int cell_fail = 0;
                 do_the_cooling_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub, 1, &cell_fail);
-                if(cell_fail) {lfail = 1;}
-            }, Kokkos::Max<int>(any_fail));
+                if(cell_fail) {d_fail_flag[0] = 1;}
+            });
+        Kokkos::deep_copy(hf, df);
     } catch(...) {
         return false;
     }
 #if defined(__CUDACC__)
-    if(cudaPeekAtLastError() != cudaSuccess) {return false;}
+    const cudaError_t cerr = cudaGetLastError();
+    if(cerr != cudaSuccess) {return false;}
 #elif defined(__HIPCC__)
-    if(hipPeekAtLastError() != hipSuccess) {return false;}
+    const hipError_t herr = hipGetLastError();
+    if(herr != hipSuccess) {return false;}
 #endif
     return (any_fail == 0) && !gizmo_gpu_device_has_error();
 #endif
