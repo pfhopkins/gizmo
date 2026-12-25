@@ -320,7 +320,7 @@ static double chimes_heating_rate_conversion(double density_cgs)
 }
 #endif
 COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int nonfatal_probe = 0);
+COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int nonfatal_probe = 0, double dt_chem_override = -1.0);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -2381,7 +2381,7 @@ void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particl
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
         struct CoolingFinalState docooling_state;
-        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state, nonfatal_probe);
+        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state, nonfatal_probe, dtime_override);
         if(nonfatal_probe && (!(unew >= 0.0) || !isfinite(unew))) {
             if(probe_failed_out) {*probe_failed_out = 1;}
             return;
@@ -2645,6 +2645,7 @@ struct CoolingCRHeatCache {
     double coul_sum;
     /* T-independent cell invariants hoisted once per DoCooling solve (bitwise identical to per-eval computation). */
     int cell_valid;
+    double dt_chem_override;
     double T_cmb_radeff;
     double local_gammamultiplier;
 #if defined(COOL_LOW_TEMPERATURES)
@@ -2676,9 +2677,10 @@ static int g_ml_cooling_nonfatal_probe = 0;
  * Arguments are passed in code units, density is proper density.
  */
 COOLING_SOLVE_FUNCTION
-double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int nonfatal_probe)
+double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int nonfatal_probe, double dt_chem_override)
 {
     (void)nonfatal_probe;
+    (void)dt_chem_override;
     double u, du; u=0; du=0;
     if(final_state_out) { final_state_out->valid = 0; }
     if(rho <= 0 || dt == 0) {return DMAX(u,All.MinEgySpec);}
@@ -2813,6 +2815,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
     CoolingCRHeatCache cr_heat_cache = {};
+    cr_heat_cache.dt_chem_override = dt_chem_override;
     if(target >= 0) {
         cr_heat_cache.cell_valid = 1;
         cr_heat_cache.T_cmb_radeff = get_background_radiation_temperature_for_emission_corrections(target, cell);
@@ -3098,7 +3101,8 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             nullptr;
 #endif
         const double lgm_fin = (cr_heat_cache.cell_valid && target >= 0) ? cr_heat_cache.local_gammamultiplier : -1.0;
-        double temp_final = convert_u_to_temp_impl(u, rho, target, &ne_final, &nHI, &nHII, &nHeI, &nHeII, &nHeIII, &mu_final, pp, cell, &tables_view_fin, rt_sums_fin, lgm_fin);
+        const double dt_chem_fin = cr_heat_cache.dt_chem_override;
+        double temp_final = convert_u_to_temp_impl(u, rho, target, &ne_final, &nHI, &nHII, &nHeI, &nHeII, &nHeIII, &mu_final, pp, cell, &tables_view_fin, rt_sums_fin, lgm_fin, dt_chem_fin);
         *ne_eval = ne_final; /* what the caller saves, and what seeds the next step */
         cell[target].Ne = ne_final; cell[target].HI = nHI;
         cell[target].MeanMolecularWeight = mu_final; /* the composition half of the cache: it stays valid as the energy moves */
@@ -3274,7 +3278,8 @@ double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne
         nullptr;
 #endif
     const double lgm_u = have_cell_cache ? cr_cache->local_gammamultiplier : -1.0;
-    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u);
+    const double dt_chem_u = cr_cache ? cr_cache->dt_chem_override : -1.0;
+    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u, dt_chem_u);
     double Lambda = CoolingRate_cached(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, cr_cache);
     return Lambda;
 }
@@ -3365,7 +3370,8 @@ double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double 
 #else
                 nullptr;
 #endif
-            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier);
+            const double dt_chem_c = cr_cache ? cr_cache->dt_chem_override : -1.0;
+            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier, dt_chem_c);
         }
         *n_elec_eval = n_elec; /* save this value for the output cycle */
         LambdaCompton = evaluate_Compton_heating_cooling_rate(target,T,nHcgs,n_elec,shieldfac, cell); /* note this can have either sign: heating or cooling */
@@ -8928,7 +8934,7 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
             CoolingShockDebit sd{};
             double unew = u0;
             if(dt_k > 0.0) {
-                unew = DoCooling(u0, rho_phys, dt_k, ne_g, &ne_eval, 0, &p_tmp, &c_tmp, sd, nullptr);
+                unew = DoCooling(u0, rho_phys, dt_k, ne_g, &ne_eval, 0, &p_tmp, &c_tmp, sd, nullptr, 1, dt_k);
             }
             if(!isfinite(unew) || !(unew > 0.0)) {
                 ok_all = 0;
