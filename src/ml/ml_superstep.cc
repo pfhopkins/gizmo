@@ -1387,13 +1387,14 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
                 c->cc_cr_cell_n_glob.clear();
             }
 
-            /* Collective pre-validation of all CR keys, sizes, finiteness & per-cell feasibility BEFORE any P/CellP write */
+            /* Collective pre-validation of all CR keys, sizes, finiteness & per-cell E+N feasibility BEFORE any P/CellP write */
             int loc_cr_ok = ml_op_cr_prevalidate_commit(
                 cr_val_idx.empty() ? nullptr : cr_val_idx.data(), (int)cr_val_idx.size(),
                 c->open_cr_res.valid ? &c->open_cr_res : nullptr,
                 nb_cr,
                 c->cc_keys_uvm, c->cc_keys_cnt,
                 c->cc_cr_cell_e_glob.empty() ? nullptr : c->cc_cr_cell_e_glob.data(),
+                c->cc_cr_cell_n_glob.empty() ? nullptr : c->cc_cr_cell_n_glob.data(),
                 c->cc_cr_glob.data(), c->cc_cr_n_glob.data(),
                 c->open_m_gas_cr_committed, c->open_ecr_committed.data()) ? 1 : 0;
             int glob_cr_ok = 0;
@@ -8725,38 +8726,38 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             std::vector<double> cr_rho_end;
             const size_t n_mem_c = g_ss_ctx.member_indices.size();
             cr_gas_idx.reserve(n_mem_c);
-            cr_rho_end.reserve(n_mem_c);
             const bool has_vslab = (g_ss_ctx.mp_gas_state.gas_disk_vert &&
                                     g_ss_ctx.mp_gas_state.vert_slab.valid &&
                                     g_ss_ctx.mp_gas_state.vert_slab.n_shells > 0);
+            if(has_vslab) {cr_rho_end.reserve(n_mem_c);}
             const MlSsDiskVertSlab &vs_cr = g_ss_ctx.mp_gas_state.vert_slab;
-            const double dlr_cr = (has_vslab && vs_cr.n_shells > 1)
-                                ? ((vs_cr.lr_max - vs_cr.lr_min) / (double)(vs_cr.n_shells - 1)) : 1.0;
+            const double *ax_cr = g_ss_ctx.mp_gas_state.disk_axis;
             for(size_t k = 0; k < n_mem_c; k++) {
                 const int i = g_ss_ctx.member_indices[k];
                 if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
                 cr_gas_idx.push_back(i);
-                double rho_e = (double)CellP[i].Density;
                 if(has_vslab) {
+                    /* Single-source-of-truth cylindrical log-R slab interpolation matching ml_op_orbital_disk.cc */
                     const double dx = (double)P[i].Pos[0] - g_ss_ctx.open_cert_center[0];
                     const double dy = (double)P[i].Pos[1] - g_ss_ctx.open_cert_center[1];
                     const double dz = (double)P[i].Pos[2] - g_ss_ctx.open_cert_center[2];
-                    const double r_p = std::sqrt(dx * dx + dy * dy + dz * dz);
-                    int sb = 0;
-                    if(vs_cr.n_shells > 1 && dlr_cr > 0.0 && r_p > 1.0e-30) {
-                        const double f = (std::log(r_p) - vs_cr.lr_min) / dlr_cr;
-                        sb = std::max(0, std::min(vs_cr.n_shells - 1, (int)std::llround(f)));
-                    }
-                    if(vs_cr.H0[sb] > 1.0e-30 && vs_cr.H1[sb] > 1.0e-30) {
-                        rho_e *= (vs_cr.H0[sb] / vs_cr.H1[sb]);
-                    }
+                    const double zc = dx * ax_cr[0] + dy * ax_cr[1] + dz * ax_cr[2];
+                    const double Rx = dx - zc * ax_cr[0], Ry = dy - zc * ax_cr[1], Rz = dz - zc * ax_cr[2];
+                    const double R0n = std::sqrt(std::max(1.0e-30, Rx * Rx + Ry * Ry + Rz * Rz));
+                    double H0_p = 1.0, vH0_p = 0.0, sw0_p = 0.0, u0_p = 0.0, om_p = 1.0;
+                    double H1_p = 1.0, vH1_p = 0.0, Au_p = 1.0, Bu_p = 0.0, Cq_p = 0.0, Dq_p = 0.0, Am_p = 1.0, Bm_p = 0.0;
+                    ml_ss_eval_vert_slab_dev(vs_cr, R0n, H0_p, vH0_p, sw0_p, u0_p, om_p,
+                                             H1_p, vH1_p, Au_p, Bu_p, Cq_p, Dq_p, Am_p, Bm_p);
+                    double rho_e = (double)CellP[i].Density;
+                    if(H0_p > 1.0e-30 && H1_p > 1.0e-30) {rho_e *= (H0_p / H1_p);}
+                    cr_rho_end.push_back(rho_e);
                 }
-                cr_rho_end.push_back(rho_e);
             }
             const bool cr_ok = ml_op_cr_solve_window_collective(
                 MPI_COMM_WORLD, dt_phys,
                 cr_gas_idx.empty() ? nullptr : cr_gas_idx.data(), (int)cr_gas_idx.size(),
-                cr_rho_end.empty() ? nullptr : cr_rho_end.data(),
+                has_vslab ? (cr_rho_end.empty() ? nullptr : cr_rho_end.data()) : nullptr,
+                g_ss_ctx.open_v_com,
                 g_ss_ctx.open_cr_res);
             if(!cr_ok) {
                 g_ss_ctx.open_cr_res = MlCrWindowResult{};
@@ -11588,11 +11589,11 @@ void ml_superstep_finalize(void)
     if(ThisTask == 0 && g_ss_ctx.mode != 0) {
         uint64_t cc = 0, cv = 0, ci = 0;
         double cres = 0.0, cms = 0.0;
-        int cfc = 0;
-        ml_op_cr_get_stats(&cc, &cv, &ci, &cres, &cms, &cfc);
-        printf("ML_OP_CR SUMMARY calls=%llu vetoes=%llu pcg_iters=%llu cc_harvest=%llu max_rel_res=%.3e fail_code=%d eval_ms=%.2f\n",
+        int cvr = 0;
+        ml_op_cr_get_stats(&cc, &cv, &ci, &cres, &cms, &cvr);
+        printf("ML_OP_CR SUMMARY calls=%llu vetoes=%llu pcg_iters=%llu cc_harvest=%llu max_rel_res=%.3e veto_reason=%d eval_ms=%.2f\n",
                (unsigned long long)cc, (unsigned long long)cv, (unsigned long long)ci,
-               (unsigned long long)g_ss_ctx.stat_cr_harvested, cres, cfc, cms);
+               (unsigned long long)g_ss_ctx.stat_cr_harvested, cres, cvr, cms);
         fflush(stdout);
     }
     if(g_ss_ctx.cc_cr_uvm)        {gizmo_gpu_free_shared(g_ss_ctx.cc_cr_uvm);        g_ss_ctx.cc_cr_uvm        = nullptr; g_ss_ctx.cc_cr_bins = 0;}

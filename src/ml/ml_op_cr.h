@@ -9,19 +9,25 @@
  *   1. Symmetric Strang half-steps (`dt_w / 2`) calling GIZMO's native
  *      `CR_cooling_and_losses(...)` on local cell copies (exact Coulomb,
  *      hadronic, synchrotron, IC, Bremsstrahlung, secondary production,
- *      momentum-space bin-to-bin spectral evolution, multi-bin adiabatic,
- *      and streaming losses) + exact native streaming gas heating (`du_cr_heat`);
+ *      momentum-space bin-to-bin spectral evolution, and streaming losses)
+ *      + exact native streaming gas heating (`du_cr_heat`) + separately
+ *      measured adiabatic compression (`dE_adiab_glob`) from the gas
+ *      operator's single-source-of-truth density evolution;
  *   2. GPU-resident batched Mimetic D^T W D purely field-aligned (`k_perp = 0`)
  *      implicit transport over interior core-core faces on consistent start-of-
  *      window (`t0`) geometry matching `NV_T`, `KernelRadius`, and `Bfield`,
  *      with live native `CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients`,
- *      scale-invariant PCG convergence/breakdown checks, deterministic
- *      double-buffered Jacobi donor positivity scaling, and field-aligned M1
- *      flux reconstruction clipped to `c_red * E`;
- *   3. Fail-closed dynamical CR-pressure & acceleration gate (`P_CR / P_th` and
- *      `|grad P_CR / rho| * dt / v`), `CRShock` & `Sink_CR` discrete-event
- *      fences, comoving unit guard, pre-validated zero-partial-write commit,
- *      and exact boundary-cell energy + number cross-cut flux accounting.
+ *      exact two-moment M1 Schur-complement diffusivity (`cr_speed` matched to
+ *      native `cosmic_ray_functions.h:1526,1601`), scale-invariant PCG (`1e-7`)
+ *      convergence/breakdown checks, deterministic double-buffered Jacobi donor
+ *      positivity scaling, and field-aligned M1 flux reconstruction clipped to
+ *      `c_red * E`;
+ *   3. Fail-closed dynamical CR-pressure & velocity-impulse safeguard
+ *      (`P_CR / P_th <= 0.50` using native EOS thermal pressure and
+ *      `|grad P_CR / rho| * dt_w <= 0.15 * max(c_s, |v - v_com|)`), `CRShock` &
+ *      `Sink_CR` discrete-event fences, non-slab compression fail-closed guard,
+ *      comoving unit guard, pre-validated zero-partial-write commit, and exact
+ *      boundary-cell energy + number cross-cut flux accounting.
  * ============================================================================ */
 
 #ifndef GIZMO_ML_OP_CR_H
@@ -54,27 +60,47 @@ struct MlCrWindowResult {
     std::vector<double>        du_cr_heat;   /* [n_local_gas]: specific gas heating from CR streaming */
 };
 
+enum MlCrVetoReason : int {
+    ML_CR_VETO_NONE          = 0,
+    ML_CR_VETO_DT_OR_COMOV   = 1,
+    ML_CR_VETO_FENCE_OR_RHO  = 2,
+    ML_CR_VETO_MAX_CORE      = 3,
+    ML_CR_VETO_STRANG1       = 4,
+    ML_CR_VETO_PCR_RATIO     = 5,
+    ML_CR_VETO_PCR_IMPULSE   = 6,
+    ML_CR_VETO_PCG_BREAKDOWN = 7,
+    ML_CR_VETO_PCG_NOCONV    = 8,
+    ML_CR_VETO_DONOR_UNSET   = 9,
+    ML_CR_VETO_DONOR_BIND    = 10,
+    ML_CR_VETO_NEG_OUTPUT    = 11,
+    ML_CR_VETO_STRANG2       = 12,
+    ML_CR_VETO_NONSLAB_COMP  = 13
+};
+
 /* Lifecycle & diagnostics */
 void ml_op_cr_reset_stats(void);
 void ml_op_cr_finalize(void);
 void ml_op_cr_get_stats(uint64_t *calls, uint64_t *vetoes, uint64_t *pcg_iters_tot,
-                        double *max_rel_res_seen, double *eval_ms, int *last_fail_code);
+                        double *max_rel_res_seen, double *eval_ms, int *last_veto_reason);
 
 /* Collective pre-projection full-spectrum CR super-step solve.
  * Uses consistent start-of-window (t0) geometry (Pos, h, NV_T, Bfield).
- * core_rho_end: optional [n_core_gas_loc] gas-operator end-of-window densities (falls back to CellP[i].Density if null). */
+ * core_rho_end: optional [n_core_gas_loc] gas-operator end-of-window densities (if null, fails closed on |div v|*dt > 5%).
+ * v_com: optional [3] core center-of-mass velocity for frame-invariant impulse check. */
 bool ml_op_cr_solve_window_collective(MPI_Comm comm,
                                       double dt_w,
                                       const int *core_gas_idx, int n_core_gas_loc,
                                       const double *core_rho_end,
+                                      const double *v_com,
                                       MlCrWindowResult &res_out);
 
-/* Pre-kick feasibility & full key/finiteness/per-cell-deficit pre-validation BEFORE any P/CellP write. */
+/* Pre-kick feasibility & full key/finiteness/per-cell-E+N-deficit pre-validation BEFORE any P/CellP write. */
 bool ml_op_cr_prevalidate_commit(const int *p_idx, int ng,
                                  const MlCrWindowResult *cr_res,
                                  int n_bins,
                                  const MlCrossCutKey *cc_keys, int n_cc_keys,
                                  const double *cc_cell_e_glob,
+                                 const double *cc_cell_n_glob,
                                  const double *cr_e_cross_bin_glob,
                                  const double *cr_n_cross_bin_glob,
                                  double m_gas_committed_glob,
