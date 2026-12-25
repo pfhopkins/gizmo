@@ -1858,6 +1858,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 if(sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
                     vslab_ok = ml_ss_evolve_disk_vert_slab_host(
                         sh_gas.vert_slab, window_dt, beta_on, beta_v, u_irr, (double)All.MinEgySpec);
+                    if(vslab_ok) {c->mp_gas_state.vert_slab = sh_gas.vert_slab;}
                 }
                 if(!vslab_ok) {
                     for(int g = 0; g < ng; g++) {h_ok(gas_slots[(size_t)g]) = 0;}
@@ -8728,7 +8729,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             cr_gas_idx.reserve(n_mem_c);
             const bool has_vslab = (g_ss_ctx.mp_gas_state.gas_disk_vert &&
                                     g_ss_ctx.mp_gas_state.vert_slab.valid &&
-                                    g_ss_ctx.mp_gas_state.vert_slab.n_shells > 0);
+                                    g_ss_ctx.mp_gas_state.vert_slab.n_shells > 0 &&
+                                    g_ss_ctx.mp_gas_state.vert_slab.dt_solved > 0.0);
             if(has_vslab) {cr_rho_end.reserve(n_mem_c);}
             const MlSsDiskVertSlab &vs_cr = g_ss_ctx.mp_gas_state.vert_slab;
             const double *ax_cr = g_ss_ctx.mp_gas_state.disk_axis;
