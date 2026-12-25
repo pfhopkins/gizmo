@@ -2394,7 +2394,8 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                                          const int *core_src_idx, int n_core_src_loc,
                                          RtImplicitRegionResult &res_out,
                                          const RtImplicitWarmStartHooks *warm_hooks,
-                                         int k_macro_override)
+                                         int k_macro_override,
+                                         const uint8_t *exclude_ghost_local)
 {
     res_out = RtImplicitRegionResult{};
     res_out.n_local_gas = n_core_gas_loc;
@@ -2466,6 +2467,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     if(!is_modeb) {
         for(int i = 0; i < N_gas; i++) {
             if(is_core_local[(size_t)i] || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+            if(exclude_ghost_local && exclude_ghost_local[i]) {continue;}
             double dx = (double)P[i].Pos[0] - x_cut[0];
             double dy = (double)P[i].Pos[1] - x_cut[1];
             double dz = (double)P[i].Pos[2] - x_cut[2];
@@ -3057,16 +3059,36 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
     }
     if(active_bins.empty() || active_bins.size() > 8u) {return false;}
 
-    /* Atomic multi-timebin solve: compute all active timebin buckets into side-effect-free
-     * RtImplicitRegionResult payloads BEFORE mutating any host P[]/CellP[] state so any
-     * decline/refusal on any bucket falls back cleanly to native TRANSPORT_SUBCYCLE. */
+    /* Conservative sequential finest-to-coarsest multi-timebin solve:
+     * Each finer bucket commits its updated state and conservatively delivers its cross-bin
+     * ext_ghost_dE into coarser neighbors BEFORE the coarser bucket runs, and is then marked
+     * in done_finer[] so coarser buckets do not double-exchange across the already-stepped face.
+     * For nbuck > 1, back up touched local gas rows so any later bucket refusal rolls back atomically. */
     const size_t nbuck = active_bins.size();
-    std::vector<std::vector<int>> buck_gas(nbuck);
-    std::vector<RtImplicitRegionResult> buck_res(nbuck);
+    std::vector<uint8_t> done_finer((size_t)std::max(1, N_gas), 0u);
+    std::vector<int> saved_idx;
+    std::vector<struct particle_data> saved_P;
+    std::vector<struct gas_cell_data> saved_C;
+    std::vector<uint8_t> is_saved;
+    if(nbuck > 1u) {is_saved.assign((size_t)std::max(1, N_gas), 0u);}
+    auto save_cell_once = [&](int idx) {
+        if(nbuck <= 1u || idx < 0 || idx >= N_gas || is_saved[(size_t)idx]) {return;}
+        is_saved[(size_t)idx] = 1u;
+        saved_idx.push_back(idx);
+        saved_P.push_back(P[idx]);
+        saved_C.push_back(CellP[idx]);
+    };
+    auto rollback_saved = [&]() {
+        for(size_t k = 0; k < saved_idx.size(); k++) {
+            const int idx = saved_idx[k];
+            P[idx]     = saved_P[k];
+            CellP[idx] = saved_C[k];
+        }
+    };
 
     for(size_t bi = 0; bi < nbuck; bi++) {
         const int tb = active_bins[bi];
-        std::vector<int> &bg = buck_gas[bi];
+        std::vector<int> bg;
         double dt_min_loc = 1.0e300, dt_max_loc = 0.0;
         double com_loc[4] = {0.0, 0.0, 0.0, 0.0};
         for(int i : act_gas) {
@@ -3083,7 +3105,10 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
         double dt_min_g = 0.0, dt_max_g = 0.0;
         MPI_Allreduce(&dt_min_loc, &dt_min_g, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&dt_max_loc, &dt_max_g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        if(!(dt_min_g > 0.0) || (dt_max_g - dt_min_g) > 1.0e-9 * dt_max_g) {return false;}
+        if(!(dt_min_g > 0.0) || (dt_max_g - dt_min_g) > 1.0e-9 * dt_max_g) {
+            rollback_saved();
+            return false;
+        }
 
         double com_g[4] = {0.0, 0.0, 0.0, 0.0};
         MPI_Allreduce(com_loc, com_g, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -3114,10 +3139,7 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
         double r_max_g = 0.0;
         MPI_Allreduce(&r_max_loc, &r_max_g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
-        /* Native run.cc calls rt_source_injection() AFTER the subcycle loop so newly injected
-         * photons are transported on the next step; pass n_core_src_loc = 0 here so sources
-         * are never double-injected. Pass allow_nonfatal_probe = false to preserve native
-         * fail-closed endrun() semantics on cooling errors. */
+        RtImplicitRegionResult res{};
         const bool ok = rt_implicit_solve_region_collective(
             MPI_COMM_WORLD, 0ULL, RT_IMPLICIT_MODE_SCHUR_PCG, /*is_modeb=*/false,
             /*allow_explicit_fallback=*/true, /*allow_nonfatal_probe=*/false,
@@ -3125,16 +3147,20 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
             bg.empty() ? nullptr : bg.data(), nb_loc,
             nullptr, nullptr,
             u_hyd_end.empty() ? nullptr : u_hyd_end.data(),
-            nullptr, 0, buck_res[bi], nullptr, 0);
-        if(!ok || !buck_res[bi].valid) {return false;}
-    }
+            nullptr, 0, res, nullptr, 0,
+            (bi > 0u) ? done_finer.data() : nullptr);
+        if(!ok || !res.valid) {
+            rollback_saved();
+            return false;
+        }
 
-    for(size_t bi = 0; bi < nbuck; bi++) {
-        const std::vector<int> &bg = buck_gas[bi];
-        const RtImplicitRegionResult &res = buck_res[bi];
-        const int nb_loc = (int)bg.size();
+        if(nbuck > 1u) {
+            for(int i : bg) {save_cell_once(i);}
+            for(int gi : res.ext_ghost_idx) {save_cell_once(gi);}
+        }
         if(!rt_implicit_apply_region_commit(bg.empty() ? nullptr : bg.data(), nb_loc,
                                             &res, nullptr, 0.0, nullptr)) {
+            rollback_saved();
             return false;
         }
         rt_host_par_for(nb_loc, [&](int g) {
@@ -3161,6 +3187,7 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
             }
             set_eos_pressure(i, P, CellP);
         });
+        for(int i : bg) {if(i >= 0 && i < N_gas) {done_finer[(size_t)i] = 1u;}}
     }
 
     g_rt_imp_ctx.stat_tsub_calls++;

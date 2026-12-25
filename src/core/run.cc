@@ -1144,6 +1144,12 @@ void calculate_non_standard_physics(void)
         , ml_superstep_is_cooling_suppressed
 #endif
     );
+    if(rt_implicit_did_step) {
+        /* Release any hydro ghost pool kept alive for TRANSPORT_SUBCYCLE before
+         * rt_source_injection() / star_formation_parent_routine() mutate local layout. */
+        transport_subcycle_finish_topology();
+        cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+    }
 #else
     const bool rt_implicit_did_step = false;
 #endif

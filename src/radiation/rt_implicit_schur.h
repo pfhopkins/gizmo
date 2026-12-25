@@ -145,7 +145,8 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                                          const int *core_src_idx, int n_core_src_loc,
                                          RtImplicitRegionResult &res_out,
                                          const RtImplicitWarmStartHooks *warm_hooks = nullptr,
-                                         int k_macro_override = 0);
+                                         int k_macro_override = 0,
+                                         const uint8_t *exclude_ghost_local = nullptr);
 
 /* Pre-kick feasibility check for cross-cut radiation energy credits. */
 bool rt_implicit_check_crosscut_feasible(int n_bands,
