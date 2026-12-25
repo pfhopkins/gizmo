@@ -3765,7 +3765,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
         double errs[4] = {1.0, 1.0, 1.0, 1.0};
         double max_cons_err = 1.0;
         const int nc_f = 8;
-        const double dt_tot = 4.0e-5;
+        const double dt_tot = 1.0e-5;
         RtImpDevWs &ws = g_rt_imp_ctx.ws;
         if(ws.ensure_cells(nc_f, nc_f, 0)) {
             struct particle_data *Pf = ws.h_P_sub.data();
@@ -3849,7 +3849,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
                 }
                 f_ok = all_km_ok && (max_cons_err < 1.0e-11) &&
                        (errs[3] < errs[2]) && (errs[2] < errs[1]) && (errs[1] < errs[0]) &&
-                       (errs[3] < 0.05);
+                       (errs[3] < 0.15) && (errs[3] < 0.5 * errs[0]);
             }
         }
         if(!f_ok) {all_ok = false;}

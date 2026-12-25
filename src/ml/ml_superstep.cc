@@ -7796,7 +7796,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
             if(P[i].Type == 0) {
 #ifdef GALSF
-                if((double)CellP[i].Density * All.cf_a3inv >= 0.01 * (double)All.PhysDensThresh ||
+                if((double)CellP[i].Density * All.cf_a3inv >= 0.5 * (double)All.PhysDensThresh ||
                    (double)CellP[i].Sfr > 0.0) {
                     loc_int_ev_veto = 1; break;
                 }
@@ -10137,10 +10137,10 @@ void ml_superstep_before_discrete_event(int event_kind)
     } else if(event_kind == ML_SS_EVENT_STARFORM) {
 #ifdef GALSF
         /* Conservatively drain before star_formation_parent_routine() if ANY core gas member is
-         * near the SF density threshold (0.01 * PhysDensThresh) or already carries positive Sfr. */
+         * near the SF density threshold (0.5 * PhysDensThresh) or already carries positive Sfr. */
         for(int i : g_ss_ctx.member_indices) {
             if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
-            if((double)CellP[i].Density * All.cf_a3inv >= 0.01 * (double)All.PhysDensThresh ||
+            if((double)CellP[i].Density * All.cf_a3inv >= 0.5 * (double)All.PhysDensThresh ||
                (double)CellP[i].Sfr > 0.0) {
                 loc_overlap = 1;
                 break;
