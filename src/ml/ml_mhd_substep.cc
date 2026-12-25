@@ -1092,10 +1092,67 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     int loc_ind_bad = 0;
     double dE_mag_loc = 0.0;
 
+    /* Compute collective 24-shell azimuthally-averaged axisymmetric radial flux (m=0)
+     * so secular Omega-winding acts on true axisymmetric radial flux while eccentric /
+     * non-axisymmetric fluctuations use the exact bounded epicyclic integral sin(om*dt)/om. */
+    constexpr int NS_MHD = 24;
+    double loc_lr_min = 1.0e30, loc_lr_max = -1.0e30;
+    const double r_eps = 1.0e-12 * std::max(1.0e-6, r_cut);
+    for(int g = 0; g < n_core_gas_loc; g++) {
+        const int i = core_gas_idx[g];
+        const double rx = (double)P[i].Pos[0] - x_c0[0];
+        const double ry = (double)P[i].Pos[1] - x_c0[1];
+        const double rz = (double)P[i].Pos[2] - x_c0[2];
+        const double z0 = rx * ez[0] + ry * ez[1] + rz * ez[2];
+        const double R0 = sqrt(std::max(0.0, (rx - z0 * ez[0]) * (rx - z0 * ez[0]) +
+                                             (ry - z0 * ez[1]) * (ry - z0 * ez[1]) +
+                                             (rz - z0 * ez[2]) * (rz - z0 * ez[2])));
+        if(R0 > r_eps) {
+            const double lr = log(R0);
+            if(lr < loc_lr_min) { loc_lr_min = lr; }
+            if(lr > loc_lr_max) { loc_lr_max = lr; }
+        }
+    }
+    double glob_lr_min = 1.0e30, glob_lr_max = -1.0e30;
+    MPI_Allreduce(&loc_lr_min, &glob_lr_min, 1, MPI_DOUBLE, MPI_MIN, comm);
+    MPI_Allreduce(&loc_lr_max, &glob_lr_max, 1, MPI_DOUBLE, MPI_MAX, comm);
+    if(!(glob_lr_max > glob_lr_min + 1.0e-6)) { glob_lr_max = glob_lr_min + 1.0; }
+    const double inv_dlr = (double)NS_MHD / (glob_lr_max - glob_lr_min);
+
+    double loc_sh[NS_MHD * 3]  = {0.0};
+    double glob_sh[NS_MHD * 3] = {0.0};
+    for(int g = 0; g < n_core_gas_loc; g++) {
+        const int i = core_gas_idx[g];
+        const double rx = (double)P[i].Pos[0] - x_c0[0];
+        const double ry = (double)P[i].Pos[1] - x_c0[1];
+        const double rz = (double)P[i].Pos[2] - x_c0[2];
+        const double z0 = rx * ez[0] + ry * ez[1] + rz * ez[2];
+        const double R0x = rx - z0 * ez[0], R0y = ry - z0 * ez[1], R0z = rz - z0 * ez[2];
+        const double R0 = sqrt(std::max(0.0, R0x * R0x + R0y * R0y + R0z * R0z));
+        if(R0 <= r_eps) { continue; }
+        int b = (int)floor((log(R0) - glob_lr_min) * inv_dlr);
+        if(b < 0) { b = 0; } else if(b >= NS_MHD) { b = NS_MHD - 1; }
+        const double bx = (double)CellP[i].B[0], by = (double)CellP[i].B[1], bz = (double)CellP[i].B[2];
+        const double vbr = (bx * R0x + by * R0y + bz * R0z) / R0;
+        const double vbm = sqrt(bx * bx + by * by + bz * bz);
+        loc_sh[b * 3 + 0] += vbr;
+        loc_sh[b * 3 + 1] += vbm;
+        loc_sh[b * 3 + 2] += 1.0;
+    }
+    MPI_Allreduce(loc_sh, glob_sh, NS_MHD * 3, MPI_DOUBLE, MPI_SUM, comm);
+
+    double sh_vbr_mean[NS_MHD], sh_vbm_mean[NS_MHD];
+    for(int b = 0; b < NS_MHD; b++) {
+        const double cnt = glob_sh[b * 3 + 2];
+        sh_vbr_mean[b] = (cnt > 0.0) ? (glob_sh[b * 3 + 0] / cnt) : 0.0;
+        sh_vbm_mean[b] = (cnt > 0.0) ? (glob_sh[b * 3 + 1] / cnt) : 0.0;
+    }
+
     if(n_core_gas_loc > 0) {
         const MhdExecSpace exec{};
-        /* [0..2]=x0, [3..5]=v0, [6..8]=x1, [9..11]=VB0, [12]=vol0, [13]=h, [14]=u0, [15]=phi_mass, [16]=mass */
-        Kokkos::View<double *[17], MhdExecSpace> d_in("ml_mhd_ind_in", (size_t)n_core_gas_loc);
+        /* [0..2]=x0, [3..5]=v0, [6..8]=x1, [9..11]=VB0, [12]=vol0, [13]=h, [14]=u0, [15]=phi_mass, [16]=mass,
+         * [17]=shell_vbr_mean, [18]=shell_vbm_mean */
+        Kokkos::View<double *[19], MhdExecSpace> d_in("ml_mhd_ind_in", (size_t)n_core_gas_loc);
         Kokkos::View<double *[5],  MhdExecSpace> d_out("ml_mhd_ind_out", (size_t)n_core_gas_loc);
         auto h_in  = Kokkos::create_mirror_view(d_in);
         auto h_out = Kokkos::create_mirror_view(d_out);
@@ -1104,9 +1161,19 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
             const int i = core_gas_idx[g];
             const double m   = (double)P[i].Mass;
             const double rho = std::max(1.0e-30, (double)CellP[i].Density);
-            h_in(g, 0)  = (double)P[i].Pos[0] - x_c0[0];
-            h_in(g, 1)  = (double)P[i].Pos[1] - x_c0[1];
-            h_in(g, 2)  = (double)P[i].Pos[2] - x_c0[2];
+            const double r0x = (double)P[i].Pos[0] - x_c0[0];
+            const double r0y = (double)P[i].Pos[1] - x_c0[1];
+            const double r0z = (double)P[i].Pos[2] - x_c0[2];
+            const double z0  = r0x * ez[0] + r0y * ez[1] + r0z * ez[2];
+            const double R0  = sqrt(std::max(0.0, (r0x - z0 * ez[0]) * (r0x - z0 * ez[0]) +
+                                                  (r0y - z0 * ez[1]) * (r0y - z0 * ez[1]) +
+                                                  (r0z - z0 * ez[2]) * (r0z - z0 * ez[2])));
+            int bs = (R0 > r_eps) ? (int)floor((log(R0) - glob_lr_min) * inv_dlr) : 0;
+            if(bs < 0) { bs = 0; } else if(bs >= NS_MHD) { bs = NS_MHD - 1; }
+
+            h_in(g, 0)  = r0x;
+            h_in(g, 1)  = r0y;
+            h_in(g, 2)  = r0z;
             h_in(g, 3)  = (double)P[i].Vel[0] - v_c0[0];
             h_in(g, 4)  = (double)P[i].Vel[1] - v_c0[1];
             h_in(g, 5)  = (double)P[i].Vel[2] - v_c0[2];
@@ -1125,13 +1192,14 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
             h_in(g, 15) = 0.0;
 #endif
             h_in(g, 16) = m;
+            h_in(g, 17) = sh_vbr_mean[bs];
+            h_in(g, 18) = sh_vbm_mean[bs];
             /* Preserve CellP[i].divB from t0 (never invent 0.0); refreshed post-commit */
             res_out.divb_new[(size_t)g] = (double)CellP[i].divB;
         }
         Kokkos::deep_copy(exec, d_in, h_in);
 
         const double ez0 = ez[0], ez1 = ez[1], ez2 = ez[2];
-        const double r_eps = 1.0e-12 * std::max(1.0e-6, r_cut);
         const MlSsMonopoleSpline sp = sp_gas;
         const double shear_max = ML_MHD_SHEAR_AMP_MAX;
 
@@ -1147,6 +1215,8 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                 const double ui  = d_in(g, 14);
                 const double ph0 = d_in(g, 15);
                 const double mi  = d_in(g, 16);
+                const double vbr_ax = d_in(g, 17);
+                const double vbm_ax = d_in(g, 18);
 
                 const double z0  = r0x * ez0 + r0y * ez1 + r0z * ez2;
                 const double z1  = r1x * ez0 + r1y * ez1 + r1z * ez2;
@@ -1183,18 +1253,22 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                     }
                     const double vphi0 = v0x * ep0x + v0y * ep0y + v0z * ep0z;
                     const double sgn_om = (vphi0 >= 0.0) ? 1.0 : -1.0;
-                    const double dVBp_shear = sgn_om * shear_mag * dt_w * VBr0;
 
-                    if(VB0_mag > 1.0e-30 && fabs(dVBp_shear) > shear_max * VB0_mag) {
+                    /* Exact split: secular m=0 axisymmetric winding + bounded epicyclic m!=0 integral */
+                    const double dVBp_sec  = sgn_om * shear_mag * dt_w * vbr_ax;
+                    const double eff_dt_fl = (om > 1.0e-30) ? (sin(om * dt_w) / om) : dt_w;
+                    const double dVBp_fluc = sgn_om * shear_mag * eff_dt_fl * (VBr0 - vbr_ax);
+
+                    if(vbm_ax > 1.0e-30 && fabs(dVBp_sec) > shear_max * vbm_ax) {
                         bad_acc += 1;
                     }
                     const double Emag0 = 0.5 * (VB0_mag * VB0_mag) / vol;
                     const double Eth0  = mi * ui;
-                    if(Emag0 > 2.0 * Eth0 && fabs(VBr0) > 0.1 * VB0_mag) {
+                    if(Emag0 > 2.0 * Eth0 && vbm_ax > 1.0e-30 && fabs(vbr_ax) > 0.1 * vbm_ax) {
                         bad_acc += 1;
                     }
 
-                    const double VBp1 = VBp0 + dVBp_shear;
+                    const double VBp1 = VBp0 + dVBp_sec + dVBp_fluc;
                     B1x = VBr0 * er1x + VBp1 * ep1x + VBz0 * ez0;
                     B1y = VBr0 * er1y + VBp1 * ep1y + VBz0 * ez1;
                     B1z = VBr0 * er1z + VBp1 * ep1z + VBz0 * ez2;
