@@ -245,6 +245,8 @@ bool ml_ss_crosscut_key_hit(const MlCrossCutKey *keys, int n_keys,
 
 bool ml_superstep_has_cooling_suppression(void);
 bool ml_superstep_is_cooling_suppressed(int i);
+bool ml_superstep_has_mg_member_fence(void);
+bool ml_superstep_is_mg_fenced_gas_cell(int i);
 void ml_superstep_note_native_betacool_dq(double dq_loc);
 void ml_superstep_harvest_metal_exchange(const int *touched, int n_touched);
 MlCrossCutFluxView ml_superstep_get_crosscut_flux_view(void);

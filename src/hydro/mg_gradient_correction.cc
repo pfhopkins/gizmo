@@ -21,6 +21,9 @@
 #include "compute_finitevol_faces_functions.h"
 #include "reconstruct_face_states.h"
 #include "hydro_corridor.h"
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 /*! \file mg_gradient_correction.cc
  *  \brief Modified-gradient (MG) method for exact div(B)=0 correction.
@@ -1378,21 +1381,47 @@ static int mg_pre_mg_unpack_device(const int *d_slots, const char *d_buf, int n,
 
 static void mg_commit_solution(const double *x, const double *envelope)
 {
+#ifdef ML_SUPERSTEP
+    /* Strict member write-fence + cross-cut gauge separation during an open gas super-step window:
+     * never overwrite fenced core members' MG state, and bump exterior MG_piece_token by a monotonic
+     * epoch offset so exterior cells never collide with pre-window interior tokens across the cut. */
+    static long long MG_SuperstepTokenEpoch = 0;
+    const bool has_ss_fence = (N_gas > 0) && ml_superstep_has_mg_member_fence();
+    long long token_offset = 0;
+    std::vector<uint8_t> ss_fenced;
+    if(has_ss_fence) {
+        MG_SuperstepTokenEpoch += (1LL << 36);
+        token_offset = MG_SuperstepTokenEpoch;
+        ss_fenced.assign((size_t)N_gas, 0u);
+        for(int i = 0; i < N_gas; i++) {
+            if(ml_superstep_is_mg_fenced_gas_cell(i)) {ss_fenced[(size_t)i] = 1u;}
+        }
+    }
+#else
+    const bool has_ss_fence = false;
+    const long long token_offset = 0;
+    (void)has_ss_fence;
+#endif
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
     if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host()
        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas)) {
         double *dx = mg_device_alloc<double>((size_t)N_gas, "mg_commit_x");
         double *de = mg_device_alloc<double>((size_t)N_gas, "mg_commit_envelope");
         long long *dp = mg_device_alloc<long long>((size_t)N_gas, "mg_commit_piece");
+        uint8_t *df = has_ss_fence ? mg_device_alloc<uint8_t>((size_t)N_gas, "mg_commit_ss_fence") : nullptr;
         int gpu_committed = 0;
-        if(dx && de && dp) {
+        if(dx && de && dp && (!has_ss_fence || df)) {
             std::vector<long long> piece((size_t)N_gas);
-            for(int i = 0; i < N_gas; i++) {piece[i] = MG_Rows[i].piece + 1;}
+            for(int i = 0; i < N_gas; i++) {piece[i] = MG_Rows[i].piece + 1 + token_offset;}
             gizmo_gpu_copy_to_device(dx, x, (size_t)N_gas * sizeof(double));
             gizmo_gpu_copy_to_device(de, envelope, (size_t)N_gas * sizeof(double));
             gizmo_gpu_copy_to_device(dp, piece.data(), (size_t)N_gas * sizeof(long long));
+#ifdef ML_SUPERSTEP
+            if(has_ss_fence && df) {gizmo_gpu_copy_to_device(df, ss_fenced.data(), (size_t)N_gas * sizeof(uint8_t));}
+#endif
             struct particle_data *P_d = P; struct gas_cell_data *C_d = CellP;
             Kokkos::parallel_for("mg_commit_solution_gpu", Kokkos::RangePolicy<>(0, N_gas), KOKKOS_LAMBDA(const int i) {
+                if(df && df[i] != 0u) {return;}
                 const bool in_graph = mg_cell_in_graph(P_d[i], C_d[i]);
                 C_d[i].MG_cgcoeff = in_graph ? dx[i] : 0;
                 C_d[i].MG_piece_token = in_graph ? dp[i] : 0;
@@ -1400,8 +1429,8 @@ static void mg_commit_solution(const double *x, const double *envelope)
             });
             Kokkos::fence("mg_commit_solution_gpu_fence");
             gpu_committed = 1;
-            mg_device_free(dx); mg_device_free(de); mg_device_free(dp);
-        } else {mg_device_free(dx); mg_device_free(de); mg_device_free(dp);}
+            mg_device_free(dx); mg_device_free(de); mg_device_free(dp); mg_device_free(df);
+        } else {mg_device_free(dx); mg_device_free(de); mg_device_free(dp); mg_device_free(df);}
         if(gpu_committed) {
 #ifdef MHD_MODIFIED_GRADIENT_RELATIVE_FIELD_WEIGHT
             All.MG_RelativeFieldInvMeanB2 = MG_CandidateInvMeanB2;
@@ -1412,9 +1441,12 @@ static void mg_commit_solution(const double *x, const double *envelope)
     }
 #endif
     for(int i = 0; i < N_gas; i++) {
+#ifdef ML_SUPERSTEP
+        if(has_ss_fence && ss_fenced[(size_t)i] != 0u) {continue;}
+#endif
         bool in_graph = mg_cell_in_graph(P[i], CellP[i]);
         CellP[i].MG_cgcoeff = in_graph ? x[i] : 0;
-        CellP[i].MG_piece_token = in_graph ? (MG_Rows[i].piece + 1) : 0;
+        CellP[i].MG_piece_token = in_graph ? (MG_Rows[i].piece + 1 + token_offset) : 0;
         CellP[i].MG_envelope = in_graph ? envelope[i] : 0;
     }
 #ifdef MHD_MODIFIED_GRADIENT_RELATIVE_FIELD_WEIGHT

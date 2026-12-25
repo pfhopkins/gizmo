@@ -2252,6 +2252,12 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
                 update_explicit_molecular_fraction(i, c->open_dt_phys * UNIT_TIME_IN_CGS, P, CellP);
             }
 #endif
+#ifdef MHD_MODIFIED_GRADIENT
+            /* Invalidate pre-window MG gauge on committed core gas cells until next global MG solve. */
+            CellP[i].MG_cgcoeff     = 0;
+            CellP[i].MG_piece_token = 0;
+            CellP[i].MG_envelope    = 0;
+#endif
             refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
             committed_gas_idx.push_back(i);
             if(i < (int)c->is_cooling_suppressed.size()) {
@@ -2673,6 +2679,12 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                     if(dt_el > 0.0) {
                         update_explicit_molecular_fraction(i, dt_el * UNIT_TIME_IN_CGS, P, CellP);
                     }
+#endif
+#ifdef MHD_MODIFIED_GRADIENT
+                    /* Invalidate pre-window MG gauge on recovered core gas cells until next global MG solve. */
+                    CellP[i].MG_cgcoeff     = 0;
+                    CellP[i].MG_piece_token = 0;
+                    CellP[i].MG_envelope    = 0;
 #endif
                     refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
                     if(!c->restore_is_late_pre_drift && i < (int)c->is_cooling_suppressed.size()) {
@@ -5380,6 +5392,23 @@ bool ml_superstep_is_cooling_suppressed(int i)
            g_ss_ctx.is_cooling_suppressed[(size_t)i] != 0u;
 }
 
+bool ml_superstep_has_mg_member_fence(void)
+{
+    return (g_ss_ctx.window_open != 0) && (g_ss_ctx.window_has_gas != 0);
+}
+
+bool ml_superstep_is_mg_fenced_gas_cell(int i)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(!g_ss_ctx.window_open || !g_ss_ctx.window_has_gas || i < 0 || i >= N_gas) {return false;}
+    if(P[i].Type != 0 || !(P[i].Mass > 0.0)) {return false;}
+    return ml_deploy_find_fenced_region(make_particle_key(i)) >= 0;
+#else
+    (void)i;
+    return false;
+#endif
+}
+
 void ml_superstep_harvest_metal_exchange(const int *touched, int n_touched)
 {
 #if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
@@ -5615,6 +5644,8 @@ void ml_superstep_intercept_core_wakeups(void)
         }
     }
     wakeup_sidecar_invalidate();
+    mg_note_gas_slots_changed();
+    mg_free_kept_amg_hierarchy(1);
     gpu_particles_arena_invalidate();
     gpu_step_sidx_invalidate();
     nlr_mode_b_sym_step_cache_invalidate();
@@ -8829,6 +8860,8 @@ static bool ss_reresolve_modeb_cohort_collective(const std::vector<MlParticleKey
 static bool ss_gated_recovery_tree_rebuild(void)
 {
     wakeup_sidecar_invalidate();
+    mg_note_gas_slots_changed();
+    mg_free_kept_amg_hierarchy(1);
     gpu_particles_arena_invalidate();
     gpu_step_sidx_invalidate();
     nlr_mode_b_sym_step_cache_invalidate();
@@ -8991,6 +9024,8 @@ static void ss_complete_mp_post_rollback_b2(bool was_modeb)
     g_ss_ctx.cross_cut_contact            = 0;
 
     wakeup_sidecar_invalidate();
+    mg_note_gas_slots_changed();
+    mg_free_kept_amg_hierarchy(1);
     gpu_particles_arena_invalidate();
     gpu_step_sidx_invalidate();
     nlr_mode_b_sym_step_cache_invalidate();
@@ -10108,6 +10143,8 @@ void ml_superstep_close_due_windows(void)
         return;
     }
     if(po == ML_DEPLOY_POLL_COMMITTED) {
+        mg_note_gas_slots_changed();
+        mg_free_kept_amg_hierarchy(1);
 #ifndef SELFGRAVITY_OFF
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
@@ -10267,6 +10304,8 @@ void ml_superstep_before_discrete_event(int event_kind)
     }
 
     wakeup_sidecar_invalidate();
+    mg_note_gas_slots_changed();
+    mg_free_kept_amg_hierarchy(1);
     gpu_particles_arena_invalidate();
     gpu_step_sidx_invalidate();
     nlr_mode_b_sym_step_cache_invalidate();
