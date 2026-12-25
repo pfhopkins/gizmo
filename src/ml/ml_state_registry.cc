@@ -342,15 +342,29 @@ constexpr Field catalogue[] = {
     C_FIELD(InternalEnergy_FromIR_Pending, "energy per mass", Pending, Intensive, "pending IR heating"),
 #endif
 #ifdef MAGNETIC
+    C_FIELD(Face_Area, "native area vector", Rebuildable, Extensive, "density or face evaluation"),
     C_FIELD(B, "native magnetic field times cell volume", Primary, Extensive, "last magnetic update"),
     C_FIELD(BPred, "native magnetic field times cell volume", Predicted, Extensive, "prediction time"),
     C_FIELD(DtB, "native magnetic volume integral per time", Pending, Extensive, "hydro source interval"),
     C_FIELD(BField_prerefinement, "native magnetic field", Pending, Intensive, "before volume remap"),
+    C_FIELD(divB, "native magnetic divergence", Rebuildable, Intensive, "last hydro force evaluation"),
 #ifdef DIVBCLEANING_DEDNER
     C_FIELD(Phi, "mass-weighted cleaning scalar", Primary, Extensive, "last cleaning kick"),
     C_FIELD(PhiPred, "mass-weighted cleaning scalar", Predicted, Extensive, "prediction time"),
     C_FIELD(DtPhi, "mass-weighted cleaning scalar per time", Pending, Extensive, "hydro source interval"),
     C_FIELD(DtB_PhiCorr, "native magnetic volume integral per time", Rebuildable, Extensive, "raw correction folded into DtB"),
+#endif
+#ifdef MHD_CONSTRAINED_GRADIENT
+    C_FIELD(FlagForConstrainedGradients, "constrained-gradient flag", Rebuildable, Discrete, "gradient evaluation"),
+#endif
+#ifdef MHD_MODIFIED_GRADIENT
+    /* Persistent across non-solve steps via mg_face_coefficient_difference() envelope clamping. */
+    C_FIELD(MG_cgcoeff, "modified-gradient scalar potential", Primary, Intensive, "last accepted MG solve"),
+    C_FIELD(MG_piece_token, "connected-piece gauge token", Primary, Discrete, "last accepted MG solve"),
+    C_FIELD(MG_envelope, "maximum accepted face correction flux", Primary, Extensive, "last accepted MG solve"),
+#endif
+#if defined(SPH_TP12_ARTIFICIAL_RESISTIVITY)
+    C_FIELD(Balpha, "dimensionless resistivity parameter", Primary, Intensive, "last resistivity update"),
 #endif
 #endif
 #ifdef COSMIC_RAY_FLUID
