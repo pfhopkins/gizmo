@@ -38,6 +38,10 @@
 
 #ifdef ML_NEURAL_POTENTIAL
 
+#ifdef COOLING
+#include "../cooling/cooling.h"
+#endif
+
 extern int g_ml_cooling_op_mode_param; /* 0 = off (Native, default), 1 = standalone Engine 1 GPU/CPU cooling */
 
 void ml_op_cooling_set_mode(int mode);

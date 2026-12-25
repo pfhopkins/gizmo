@@ -215,7 +215,9 @@ enum MlSsEventKind : int {
     ML_SS_EVENT_STARFORM     = 2,
     ML_SS_EVENT_SINK_SWALLOW = 3,
     ML_SS_EVENT_RT_INJECT    = 4,
-    ML_SS_EVENT_MERGE_SPLIT  = 5
+    ML_SS_EVENT_MERGE_SPLIT  = 5,
+    ML_SS_EVENT_LOCAL_FB     = 6,
+    ML_SS_EVENT_SINK_SPAWN   = 7
 };
 
 #ifdef KOKKOS_INLINE_FUNCTION
@@ -253,6 +255,7 @@ void ml_superstep_clear_closing_suppression(void);
 void ml_superstep_before_opening_kick(void);
 void ml_superstep_arm_drift_after_opening_kick(void);
 void ml_superstep_before_closing_kick(void);
+void ml_superstep_capture_pre_cool_hydro(void);
 void ml_superstep_before_discrete_event(int event_kind);
 void ml_superstep_end_of_step(void);
 

@@ -2041,7 +2041,7 @@ static void cbe_rad_material_update(int i, double dt, int mode, struct particle_
 #endif
 /***********************************************************************************************************/
 static KOKKOS_INLINE_FUNCTION
-void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell, double *ir_kappa_out)
+void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell, double *ir_kappa_out, double *e_bar_out = NULL)
 {
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
     if(pp[i].Type==0) {
@@ -2183,6 +2183,7 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
             else if(kf == N_RT_FREQ_BINS-1) {kf = RT_FREQ_BIN_INFRARED;}
         }
 #endif
+        if(e_bar_out) {e_bar_out[kf] = 0.0;}
 #if defined(RT_EVOLVE_INTENSITIES)
 #ifdef RT_INFRARED
         double de_IR_reemit = 0; // IR re-emitted by dust over the angle loop below
@@ -2354,6 +2355,7 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
              photons absorbed in one band are re-radiated [or up/down-scattered] into another.
              this must be hard-coded to maintain conservation (as opposed to treated as a source term)
              -----------------------------------------------------------------------------------------------------*/
+            const double a0_uncapped = fabs(a0_abs);
             if(fabs(a0_abs)*dt_entr > 50.) {a0_abs *= 50./(fabs(a0_abs)*dt_entr);}
             double abs_0 = DMAX(0,fabs(a0_abs)*dt_entr); double slabfac = slab_averaging_function(abs_0); double e_abs_0=exp(-abs_0); if(abs_0>100.) {e_abs_0=0;}
             /* since we're taking exponentials and inverses of some large numbers here, need to be careful not to let floating point errors cause nan's */
@@ -2371,6 +2373,10 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
             double de_abs = e0 + total_de_dt * dt_entr - ef; // energy removed by absorption alone
             double de_emission_minus_absorption = (ef - DMAX(0, (e0 + dt_e_gamma_band * dt_entr * slabfac))); // total change, relative to what we would get with just advection (positive = net energy increase in the gas)
             if((dt_entr <= 0) || (de_abs <= 0)) {de_abs = 0;}
+            if(e_bar_out) {
+                const double eb_inc = (a0_uncapped > 0.0 && dt_entr > 0.0) ? (de_abs / (a0_uncapped * dt_entr)) : ef;
+                if(isfinite(eb_inc) && eb_inc >= 0.0) {e_bar_out[kf] += eb_inc;}
+            }
 #if !defined(RT_EVOLVE_INTENSITIES)
             double de_work_rad = 0; // radiation energy change from the work done by the radiation force below, kept apart from absorption and re-emission and applied in the final write
 #endif
@@ -2600,13 +2606,20 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
 #else
     (void)ir_kappa_out;
 #endif
+    (void)e_bar_out;
 #endif
 }
 
 KOKKOS_INLINE_FUNCTION
 void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
 {
-    rt_update_driftkick_impl(i, dt_entr, mode, pp, cell, NULL);
+    rt_update_driftkick_impl(i, dt_entr, mode, pp, cell, NULL, NULL);
+}
+
+KOKKOS_INLINE_FUNCTION
+void rt_update_driftkick_ebar(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell, double *e_bar_out)
+{
+    rt_update_driftkick_impl(i, dt_entr, 0, pp, cell, NULL, e_bar_out);
 }
 
 #ifdef RT_INFRARED
@@ -2614,7 +2627,15 @@ KOKKOS_INLINE_FUNCTION
 double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell)
 {
     double ir_kappa = 0.0;
-    rt_update_driftkick_impl(i, dt_entr, 0, pp, cell, &ir_kappa);
+    rt_update_driftkick_impl(i, dt_entr, 0, pp, cell, &ir_kappa, NULL);
+    return ir_kappa;
+}
+
+KOKKOS_INLINE_FUNCTION
+double rt_update_driftkick_and_ir_kappa_ebar(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell, double *e_bar_out)
+{
+    double ir_kappa = 0.0;
+    rt_update_driftkick_impl(i, dt_entr, 0, pp, cell, &ir_kappa, e_bar_out);
     return ir_kappa;
 }
 #endif

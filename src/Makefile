@@ -63,8 +63,10 @@ PERL     =  /usr/bin/perl
 
 RESULT     := $(shell CONFIG=$(CONFIG) PERL=$(PERL) make -f config-makefile)
 CONFIGVARS := $(shell cat GIZMO_config.h)
-# the MG solve (MHD_MODIFIED_GRADIENT) needs HYPRE unless the built-in CG or the PARDISO backend is chosen
-MG_USES_HYPRE := $(if $(findstring MHD_MODIFIED_GRADIENT,$(CONFIGVARS)),$(if $(findstring MHD_MODIFIED_GRADIENT_CG_ONLY,$(CONFIGVARS))$(findstring MHD_MODIFIED_GRADIENT_USE_PARDISO,$(CONFIGVARS)),,yes),)
+# the MG solve (MHD_MODIFIED_GRADIENT) needs HYPRE unless the built-in CG or the PARDISO backend is chosen. CONFIGVARS holds only
+# the options of Config.sh, so the solve that FIRE_MHD switches on with the FIRE-3 defaults (precompiler_logic.h) is listed here too
+MG_IS_ACTIVE := $(or $(findstring MHD_MODIFIED_GRADIENT,$(CONFIGVARS)),$(if $(findstring MHD_CONSTRAINED_GRADIENT,$(CONFIGVARS)),,$(and $(findstring FIRE_MHD,$(CONFIGVARS)),$(findstring FIRE_PHYSICS_DEFAULTS 3,$(CONFIGVARS)))))
+MG_USES_HYPRE := $(if $(MG_IS_ACTIVE),$(if $(findstring MHD_MODIFIED_GRADIENT_CG_ONLY,$(CONFIGVARS))$(findstring MHD_MODIFIED_GRADIENT_USE_PARDISO,$(CONFIGVARS)),,yes),)
 CONFIGVARS += OPENMP
 
 HG_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
@@ -1349,6 +1351,12 @@ endif
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
+# Standalone classical GPU-resident implicit multi-group M1 Schur-PCG solver (zero ML dependency)
+ifneq (,$(filter RT_IMPLICIT_SCHUR ML_SUPERSTEP,$(CONFIGVARS)))
+GPU_OBJS += radiation/rt_implicit_schur.o
+INCL     += radiation/rt_implicit_schur.h
+endif
+
 # Device-resident asynchronous Kokkos ML engine (gated strictly on real ML flags)
 ifneq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 OBJS     += ml/ml_state_registry.o ml/ml_boundary_ledger.o
@@ -1583,6 +1591,8 @@ mesh/gpu_neighbor_list.o: mesh/gpu_neighbor_list.cc $(INCL) $(CONFIG) compile_ti
 mesh/neighbor_loop_runner.o: mesh/neighbor_loop_runner.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 radiation/rt_chem.o: radiation/rt_chem.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+radiation/rt_implicit_schur.o: radiation/rt_implicit_schur.cc radiation/rt_implicit_schur.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 turb/turb_driving.o: turb/turb_driving.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

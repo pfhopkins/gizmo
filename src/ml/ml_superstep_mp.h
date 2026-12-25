@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "ml_superstep.h"
+#include "ml_op_cooling.h"
 #ifndef GIZMO_ML_STANDALONE_TEST
 #include "ml_state_registry.h"
 #endif
@@ -41,10 +42,10 @@ struct Stage41ConfigFlags
 {
     bool mfv_or_sph             = false;
     bool eos_general            = false;
-    bool unowned_thermal        = false; /* DM_HEATING, COOL_PLANET_HEATING, NUCLEAR_NETWORK, CHIMES, COOL_GRACKLE, COOL_MOLECFRAC_NONEQM */
-    bool unowned_mhd_rt_fb      = false; /* MAGNETIC, non-explicit/unsupported RADTRANSFER, TURB_DRIVING, COSMIC_RAY_FLUID, unfenced FIRE-RT/sink feedback */
+    bool unowned_thermal        = false; /* DM_HEATING, COOL_PLANET_HEATING, NUCLEAR_NETWORK, COOLING_SOLVE_IN_HOST_LIBRARY */
+    bool unowned_mhd_rt_fb      = false; /* MAGNETIC, non-explicit/unsupported RADTRANSFER, TURB_DRIVING, COSMIC_RAY_FLUID, single-star per-direction photoion */
     bool unowned_diff_metals    = false; /* TURB_DIFF_ENERGY/VELOCITY/MASS, CONDUCTION, VISCOSITY, METALS_NON_LOCAL_EXCHANGE */
-    bool unowned_ags_solid_sub  = false; /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE, EOS_TYPES_DEFAULTGAS_AND_SOLIDS, BOX_SHEARING, TRANSPORT_SUBCYCLE */
+    bool unowned_ags_solid_sub  = false; /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE, EOS_TYPES_DEFAULTGAS_AND_SOLIDS, BOX_SHEARING, unowned TRANSPORT_SUBCYCLE */
     bool unowned_grav_domain    = false; /* FREEZE_HYDRO, GRAVITY_ANALYTIC, SINGLE_STAR_TIMESTEPPING, GENERAL_RELATIVITY, SPECIAL_BOUNDARY_CONDITIONS, HERMITE, FEWBODY */
     bool cool_disk_beta         = false;
     bool cool_tabulated         = false; /* COOLING + COOL_METAL_LINES_BY_SPECIES (owned in Stage 4.2B) */
@@ -70,12 +71,17 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_SPH)
     f.mfv_or_sph = true;
 #endif
-#if defined(EOS_GENERAL)
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_HELMHOLTZ) || \
+    defined(EOS_ANEOS) || defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON) || \
+    defined(RT_RADPRESSURE_IN_HYDRO) || defined(EOS_TRUELOVE_PRESSURE) || \
+    defined(TRUELOVE_CRITERION_PRESSURE) || defined(EOS_GMC_BAROTROPIC) || \
+    defined(HYDRO_MULTIFLUID) || defined(EOS_SUBSTELLAR_ISM) || defined(EOS_CHEMISTRY_PROVIDES_GAMMA) || \
+    (defined(EOS_GENERAL) && !defined(COOL_MOLECFRAC_NONEQM))
     f.eos_general = true;
 #endif
 #if defined(DM_HEATING) || defined(COOL_PLANET_HEATING) || \
     defined(NUCLEAR_NETWORK) || defined(CBE_INTEGRATOR_COLLISIONS) || \
-    defined(CHIMES) || defined(COOL_GRACKLE) || defined(COOL_MOLECFRAC_NONEQM)
+    defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     f.unowned_thermal = true;
 #endif
 #if defined(MAGNETIC) || defined(TURB_DRIVING) || \
@@ -83,10 +89,7 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     (defined(RADTRANSFER) && (!defined(RT_SOLVER_EXPLICIT) || !defined(RT_EVOLVE_ENERGY) || \
      defined(RT_EVOLVE_INTENSITIES) || defined(RT_OTVET) || defined(CBE_INTEGRATOR_RADIATION) || \
      defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL))) || \
-    defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || \
-    defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) || \
-    defined(SINK_WIND_KICK) || defined(SINK_THERMALFEEDBACK) || \
-    defined(SINK_WIND_SPAWN) || defined(SINK_PHOTONMOMENTUM)
+    defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
     f.unowned_mhd_rt_fb = true;
 #endif
 #if defined(TURB_DIFF_ENERGY) || defined(TURB_DIFF_VELOCITY) || defined(TURB_DIFF_MASS) || \
@@ -97,7 +100,8 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     f.unowned_diff_metals = true;
 #endif
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) || defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS) || \
-    defined(BOX_SHEARING) || defined(TRANSPORT_SUBCYCLE) || defined(CBE_INTEGRATOR)
+    defined(BOX_SHEARING) || defined(CBE_INTEGRATOR) || \
+    (defined(TRANSPORT_SUBCYCLE) && !(defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(COSMIC_RAY_FLUID)))
     f.unowned_ags_solid_sub = true;
 #endif
 #if defined(FREEZE_HYDRO) || defined(GRAVITY_ANALYTIC) || defined(HERMITE_INTEGRATION) || \
@@ -324,7 +328,8 @@ static inline bool project_collective_conservation_core(
     const double x_c0[3], const double v_c0[3], const double x_c1[3],
     const double p_rec_target[3], double e_work_target,
     bool axisym_z, double u_min, MPI_Comm comm,
-    bool allow_kinetic_closure = false)
+    bool allow_kinetic_closure = false,
+    bool use_virial_e_scale = false)
 {
     int loc_fin = (std::isfinite(p_rec_target[0]) && std::isfinite(p_rec_target[1]) &&
                    std::isfinite(p_rec_target[2]) && std::isfinite(e_work_target) &&
@@ -466,7 +471,11 @@ static inline bool project_collective_conservation_core(
     const double E1      = glob_e[3] + glob_e[4] + glob_e[5];
     const double E_tgt   = E0 + glob_e[6] + e_work_target;
     const double dE_res  = E_tgt - E1;
-    const double E0_abs  = fabs(E0);
+    /* Preserve exact Stage 4.1 signed |E0| contract by default; only marginally bound sub-hydro RT
+     * clouds (use_virial_e_scale=true, where T0 + U0 ~ |W0| crosses E0 = 0) use the floored scale. */
+    const double E0_abs  = use_virial_e_scale
+                         ? std::max(fabs(E0), 0.25 * std::max(fabs(glob_e[0]) + fabs(glob_e[2]), fabs(glob_e[1])))
+                         : fabs(E0);
     int rank_diag = 0;
     MPI_Comm_rank(comm, &rank_diag);
     if(fabs(dE_res) / (E0_abs + 1.0e-30) > 0.02) {

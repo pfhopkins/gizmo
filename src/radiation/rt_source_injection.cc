@@ -80,7 +80,7 @@ void rt_source_injection_initial_operations_preloop(void)
 
     const int n_act = (int) ActiveParticleList.size();
 #ifdef ML_SUPERSTEP
-    const bool ml_ss_open = ml_superstep_is_window_open();
+    const bool ml_ss_supp = ml_superstep_is_window_open() || ml_superstep_has_cooling_suppression();
 #endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act))
@@ -88,7 +88,7 @@ void rt_source_injection_initial_operations_preloop(void)
     for(int aa = 0; aa < n_act; aa++) {
         const int j = ActiveParticleList[aa];
 #ifdef ML_SUPERSTEP
-        if(ml_ss_open && ml_superstep_is_inflight_member(j)) {continue;}
+        if(ml_ss_supp && (ml_superstep_is_inflight_member(j) || ml_superstep_is_cooling_suppressed(j))) {continue;}
 #endif
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
         if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[j].Type)) {
@@ -227,11 +227,11 @@ void rt_source_injection(void)
 #endif
     const auto &source_candidates = have_candidates ? candidates : ActiveParticleList;
 #ifdef ML_SUPERSTEP
-    const bool ml_ss_open = ml_superstep_is_window_open();
+    const bool ml_ss_supp = ml_superstep_is_window_open() || ml_superstep_has_cooling_suppression();
 #endif
     for (int i : source_candidates) {
 #ifdef ML_SUPERSTEP
-        if (ml_ss_open && ml_superstep_is_inflight_member(i)) continue;
+        if (ml_ss_supp && (ml_superstep_is_inflight_member(i) || ml_superstep_is_cooling_suppressed(i))) continue;
 #endif
         if (!candidates_prechecked && !rt_sourceinjection_active_check(i)) continue;
         RtSrcLocalIn loc;

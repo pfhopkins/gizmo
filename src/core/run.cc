@@ -17,6 +17,9 @@
 #include "../mesh/neighbor_list.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "../mesh/source_reach_map.h"
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+#include "../radiation/rt_implicit_schur.h"
+#endif
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
 #include "../solids/grain_promotion.h"
@@ -291,6 +294,9 @@ void run(void)
         compute_initial_accelerations(); /* GR: seed HydroAccel/DtInternalEnergy from the initial fluxes (a first kick over a nominal step) */
 #endif
 
+#ifdef ML_SUPERSTEP
+        ml_superstep_capture_pre_cool_hydro();
+#endif
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion */
 #ifdef GRAVITY_HYBRID_OPENING_CRIT
         /* The first step's single Barnes-Hut pass (accel.cc) leaves the relative criterion without a scale: OldAcc is
@@ -1072,6 +1078,9 @@ void calculate_non_standard_physics(void)
         MPI_Allreduce(&Max_Unspawned_MassUnits_fromSink, &Max_Unspawned_MassUnits_fromSink_global, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
         {
+#ifdef ML_SUPERSTEP
+            ml_superstep_before_discrete_event(ML_SS_EVENT_SINK_SPAWN);
+#endif
             spawn_sink_wind_feedback();
             rearrange_particle_sequence(0, true);
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
@@ -1127,6 +1136,40 @@ void calculate_non_standard_physics(void)
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
+#if defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER)
+    bool rt_implicit_did_cooling = false;
+    bool rt_implicit_did_step = rt_implicit_try_transport_subcycle_step(
+        &rt_implicit_did_cooling
+#ifdef ML_SUPERSTEP
+        , ml_superstep_is_cooling_suppressed
+#endif
+    );
+    if(rt_implicit_did_step) {
+        /* Release any hydro ghost pool kept alive for TRANSPORT_SUBCYCLE before
+         * rt_source_injection() / star_formation_parent_routine() mutate local layout. */
+        transport_subcycle_finish_topology();
+        cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+    }
+#else
+    const bool rt_implicit_did_step = false;
+#endif
+    if(!rt_implicit_did_step) {
+#ifdef ML_SUPERSTEP
+    std::vector<int> saved_active_for_tsub;
+    {
+        bool any_supp = false;
+        for(int idx : ActiveParticleList) {
+            if(P[idx].Type == 0 && ml_superstep_is_cooling_suppressed(idx)) {any_supp = true; break;}
+        }
+        if(any_supp) {
+            saved_active_for_tsub.swap(ActiveParticleList);
+            ActiveParticleList.reserve(saved_active_for_tsub.size());
+            for(int idx : saved_active_for_tsub) {
+                if(!(P[idx].Type == 0 && ml_superstep_is_cooling_suppressed(idx))) {ActiveParticleList.push_back(idx);}
+            }
+        }
+    }
+#endif
     /* Build the topology the subcycle consumes (active list + gas ghost pool +
        shared symmetric CSR) — AFTER sink accretion / wind spawning / rearrange
        and the RT block above, so nothing mutates the particle array or the
@@ -1191,6 +1234,9 @@ void calculate_non_standard_physics(void)
     } /* end transport subcycle loop */
     transport_subcycle_finish_topology();
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+#ifdef ML_SUPERSTEP
+    if(!saved_active_for_tsub.empty()) {ActiveParticleList.swap(saved_active_for_tsub);}
+#endif
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_loop");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
@@ -1208,6 +1254,7 @@ void calculate_non_standard_physics(void)
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     cpu_charge(CPU_COOLINGSFR, measure_time());
 #endif
+    } /* end if(!rt_implicit_did_step) */
 #endif
 
 #ifdef NUCLEAR_NETWORK
@@ -1216,6 +1263,10 @@ void calculate_non_standard_physics(void)
 #endif
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER)
+    if(!rt_implicit_did_cooling)
+#endif
+    {
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
 #ifdef ML_NEURAL_POTENTIAL
@@ -1223,6 +1274,7 @@ void calculate_non_standard_physics(void)
      * the post-cooling collective above (no-op on ranks that did not open the window). */
     ml_engine_idle_window_end(ML_IDLE_PHASE_COOLING);
 #endif
+    }
 #endif
 #ifdef COOL_DISK_BETA
     disk_betacool_parent_routine(); // simple beta-cooling for disk problems (mutually exclusive with COOLING) //
