@@ -250,15 +250,26 @@ static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
     c_tmp.InternalEnergyPred = c_tmp.InternalEnergy;
 
     /* Populate live native CR diffusion & streaming coefficients (critical on Window 0
-     * where init.cc leaves CellP[].CosmicRayDiffusionCoeff[] == 0 before first hydro). */
+     * where init.cc leaves CellP[].CosmicRayDiffusionCoeff[] == 0 before first hydro),
+     * and apply the exact two-moment M1 Backward-Euler Schur-complement factor
+     *   kappa_Schur = kappa / (1 + kappa / ((1/3) * beta^2 * c_red^2 * dt_w))
+     * matching cosmic_ray_functions.h:1601 so free-streaming bins obey finite M1 speed c_red! */
     CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(0, &p_tmp, &c_tmp);
     if(kappa_out != nullptr) {
+        const double dt_full = 2.0 * dt_half;
         for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
             double kap = std::fabs((double)c_tmp.CosmicRayDiffusionCoeff[b]);
 #if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_ALT_RSOL_FORM)
             kap *= (double)CRFLUID_REDUCED_C_CODE(b) / (double)C_LIGHT_CODE;
 #endif
-            kappa_out[b] = std::isfinite(kap) ? kap : 0.0;
+            const double beta_b = (double)return_CRbin_beta_factor(-1, b, &c_tmp);
+            const double c_red_b = (double)CRFLUID_REDUCED_C_CODE(b);
+            const double kap_m1_cap = (1.0 / 3.0) * beta_b * beta_b * c_red_b * c_red_b * dt_full;
+            if(std::isfinite(kap) && kap > 0.0 && std::isfinite(kap_m1_cap) && kap_m1_cap > 0.0) {
+                kappa_out[b] = kap / (1.0 + kap / kap_m1_cap);
+            } else {
+                kappa_out[b] = 0.0;
+            }
         }
     }
 
