@@ -2117,8 +2117,9 @@ static bool rt_schur_solve_and_commit_dev(RtImpDevWs &ws,
                         lpAp += p_v[i] * s;
                     }, pAp);
                 team.team_barrier();
-                if(!(pAp > 1.0e-30) || !isfinite(pAp)) {break;}
+                if(!(pAp > 0.0) || !isfinite(pAp) || !(rz_old > 0.0) || !isfinite(rz_old)) {break;}
                 const double alpha_cg = rz_old / pAp;
+                if(!isfinite(alpha_cg)) {break;}
 
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
                     [&](const int i) {
@@ -2145,8 +2146,9 @@ static bool rt_schur_solve_and_commit_dev(RtImpDevWs &ws,
                         }
                     }, Kokkos::Max<double>(pt_rel));
                 pcg_rel = sqrt(res_norm2) / rhs_norm;
-                if(!(rz_old > 1.0e-30)) {break;}
+                if(!(rz_new > 0.0) || !isfinite(rz_new)) {break;}
                 const double beta_cg = rz_new / rz_old;
+                if(!isfinite(beta_cg)) {break;}
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
                     [&](const int i) {p_v[i] = z_v[i] + beta_cg * p_v[i];});
                 team.team_barrier();
