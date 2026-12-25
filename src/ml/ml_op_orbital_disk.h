@@ -2226,6 +2226,23 @@ static double ml_ss_ref_omega_dev(const MlSsMonopoleSpline &sp, double a_eff)
     return sqrt(dp_pos / (a_eff > 1.0e-30 ? a_eff : 1.0e-30));
 }
 
+/* Exact circular/epicyclic baseline frequencies (Omega_r, Omega_phi) from the fitted monopole spline:
+ * factoring finite-eccentricity frequency shifts around this exact e->0 limit guarantees machine-
+ * precision circular-orbit frequencies across multi-decade radial hierarchies (L = 15..25+). */
+KOKKOS_INLINE_FUNCTION
+static void ml_ss_epicyclic_ref_dev(const MlSsMonopoleSpline &sp, double a_eff,
+                                    double &om_r_ref, double &om_phi_ref)
+{
+    const double om_k = ml_ss_ref_omega_dev(sp, a_eff);
+    double ph_ref = 0.0, dp_ref = 0.0, d2p_ref = 0.0;
+    ml_ss_spline_eval_dev(sp, a_eff, ph_ref, dp_ref, d2p_ref);
+    const double a_safe = (a_eff > 1.0e-30) ? a_eff : 1.0e-30;
+    const double om_p2  = (dp_ref > 0.0) ? (dp_ref / a_safe) : (om_k * om_k);
+    const double k2     = d2p_ref + 3.0 * om_p2;
+    om_phi_ref = (om_p2 > 1.0e-30 && isfinite(om_p2)) ? sqrt(om_p2) : om_k;
+    om_r_ref   = (k2 > 0.01 * om_p2 && isfinite(k2))  ? sqrt(k2)    : om_phi_ref;
+}
+
 /* ============================================================================
  * Extern Compiled Solvers & GPU Launch Kernels (`src/ml/ml_op_orbital_disk.cc`)
  * ============================================================================ */

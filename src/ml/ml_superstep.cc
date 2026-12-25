@@ -7831,12 +7831,18 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
             } else if(P[i].Type == 5) {
 #ifdef SINK_PARTICLES
-                if(P[i].Sink_Mass > 0.0 &&
-                   (dt_phys * std::fabs((double)P[i].Sink_Mdot) / (double)P[i].Sink_Mass) > 0.05) {
+                const double m_sink_ref = std::max((double)P[i].Sink_Mass, (double)P[i].Mass);
+                if(m_sink_ref > 0.0 &&
+                   (dt_phys * std::fabs((double)P[i].Sink_Mdot) / m_sink_ref) > 0.05) {
                     loc_int_ev_veto = 1; break;
                 }
 #ifdef SINK_WIND_SPAWN
-                if((double)P[i].unspawned_wind_mass > 0.0) {
+                const double m_wind_thr = (All.Sink_outflow_particlemass > 0.0)
+                                        ? (0.5 * (double)All.Sink_outflow_particlemass) : 0.0;
+                const double f_wind_out = std::max(0.0, 1.0 - (double)All.Sink_accreted_fraction);
+                const double wind_proj  = (double)P[i].unspawned_wind_mass
+                                        + f_wind_out * std::max(0.0, (double)P[i].Sink_Mdot) * dt_phys;
+                if(wind_proj > m_wind_thr) {
                     loc_int_ev_veto = 1; break;
                 }
 #endif
@@ -10165,7 +10171,7 @@ void ml_superstep_before_discrete_event(int event_kind)
                 }
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-                if(P[i].Type == 5) {is_src = true;}
+                if(P[i].Type == 5 && (double)P[i].Sink_Mdot > 0.0) {is_src = true;}
 #endif
             }
             else if(event_kind == ML_SS_EVENT_SINK_SWALLOW) {is_src = (P[i].Type == 5);}

@@ -1298,16 +1298,14 @@ void ml_ss_launch_torus_probe_kernel(
                 ml_ss_spline_eval_dev(sp, rp, ph_p, dp_p, d2p_p);
                 ml_ss_spline_eval_dev(sp, ra, ph_a, dp_a, d2p_a);
 
-                const double om_k = ml_ss_ref_omega_dev(sp, a_eff);
+                double om_r_ref = 0.0, om_phi_ref = 0.0;
+                ml_ss_epicyclic_ref_dev(sp, a_eff, om_r_ref, om_phi_ref);
 
                 if(e_eff < 1.0e-7) {
-                    /* Exact epicyclic limit at r = a_eff: Omega_phi = sqrt(Phi'/r), Omega_r = sqrt(Phi'' + 3*Phi'/r) */
-                    const double om_phi = sqrt(dp_p > 0.0 ? dp_p / a_eff : 1.0e-30);
-                    const double k2     = d2p_p + 3.0 * dp_p / a_eff;
-                    const double om_r   = sqrt(k2 > 0.0 ? k2 : 1.0e-30);
-                    y[0] = log(om_r / om_k);
-                    y[1] = (om_phi / om_r) - 1.0;
-                    /* e-factored harmonics vanish smoothly at e = 0 */
+                    /* Exact epicyclic limit at r = a_eff: baseline matches exactly so all e-factored
+                     * residuals vanish identically as e -> 0! */
+                    y[0] = 0.0;
+                    y[1] = 0.0;
                 } else {
                     const double denom = 0.5 * (1.0 / (rp * rp) - 1.0 / (ra * ra));
                     const double L2    = (ph_a - ph_p) / denom;
@@ -1344,12 +1342,16 @@ void ml_ss_launch_torus_probe_kernel(
                     if(!(half_T > 0.0) || !isfinite(half_T)) {d_valid(idx) = 0; return;}
                     const double om_r   = ML_SS_PI / half_T;
                     const double om_phi = half_psi / half_T;
-                    y[0] = log(om_r / om_k);
-                    y[1] = (om_phi / om_r) - 1.0;
+                    const double inv_e  = 1.0 / e_eff;
+                    double y0_e = log(om_r   / om_r_ref)   * inv_e;
+                    double y1_e = log(om_phi / om_phi_ref) * inv_e;
+                    if(y0_e >  4.0) {y0_e =  4.0;} else if(y0_e < -4.0) {y0_e = -4.0;}
+                    if(y1_e >  4.0) {y1_e =  4.0;} else if(y1_e < -4.0) {y1_e = -4.0;}
+                    y[0] = y0_e;
+                    y[1] = y1_e;
 
                     /* Extract e-factored 4-harmonic Fourier sine residuals da_k/e, db_k/e on exact knot points eta_q = q*deta! */
                     const double ratio = om_phi / om_r;
-                    const double inv_e = 1.0 / e_eff;
                     for(int q = 1; q < NQ; q++) {
                         const double eta    = (double)q * deta;
                         const double M_val  = om_r * cum_t[q];
@@ -1541,9 +1543,10 @@ void ml_ss_launch_secular_probe_kernel(
             double tor_in[2] = {u_a, u_e}, tor_out[10] = {0.0};
             double buf_a[ML_MAX_ONLINE_WIDTH], buf_b[ML_MAX_ONLINE_WIDTH];
             ml_eval_forward(tor_arch, d_tor_params, nullptr, tor_in, tor_out, buf_a, buf_b);
-            const double om_k = ml_ss_ref_omega_dev(sp, a_orb);
-            const double om_r_mono   = om_k * exp(tor_out[0]);
-            const double om_phi_mono = om_r_mono * (1.0 + tor_out[1]);
+            double om_r_ref = 0.0, om_phi_ref = 0.0;
+            ml_ss_epicyclic_ref_dev(sp, a_orb, om_r_ref, om_phi_ref);
+            const double om_r_mono   = om_r_ref   * exp(e_orb * tor_out[0]);
+            const double om_phi_mono = om_phi_ref * exp(e_orb * tor_out[1]);
             const double T_mono      = ML_SS_TWO_PI / om_r_mono;
 
             /* 4-orbit Yoshida-4 probe in the LEARNED 3D potential (Phi_mono + ss_pot_3d)! */
@@ -1988,9 +1991,10 @@ static bool ml_ss_eval_neural_gas_one_dev(
         double tor_in[2] = {u_ad, u_ed}, tor_out[10] = {0.0};
         double buf_a[ML_MAX_ONLINE_WIDTH], buf_b[ML_MAX_ONLINE_WIDTH];
         ml_eval_forward(tor_arch, d_tor_params, nullptr, tor_in, tor_out, buf_a, buf_b);
-        const double om_k_d   = ml_ss_ref_omega_dev(sp_eff, a_d);
-        const double om_r_d   = om_k_d * exp(tor_out[0]);
-        const double om_phi_d = om_r_d * (1.0 + tor_out[1]);
+        double om_r_ref_d = 0.0, om_phi_ref_d = 0.0;
+        ml_ss_epicyclic_ref_dev(sp_eff, a_d, om_r_ref_d, om_phi_ref_d);
+        const double om_r_d   = om_r_ref_d   * exp(e_d * tor_out[0]);
+        const double om_phi_d = om_phi_ref_d * exp(e_d * tor_out[1]);
         double a_mon_d[4] = {
             e_d * (-1.0 + tor_out[2]), e_d * tor_out[3], e_d * tor_out[4], e_d * tor_out[5]
         };
@@ -2505,9 +2509,10 @@ static bool ml_ss_eval_neural_gas_one_dev(
     double tor_in[2] = {u_a, u_e}, tor_out[10] = {0.0};
     double buf_a[ML_MAX_ONLINE_WIDTH], buf_b[ML_MAX_ONLINE_WIDTH];
     ml_eval_forward(tor_arch, d_tor_params, nullptr, tor_in, tor_out, buf_a, buf_b);
-    const double om_k = ml_ss_ref_omega_dev(sp_eff, a_eff);
-    const double om_r_mono = om_k * exp(tor_out[0]);
-    const double om_phi_mono = om_r_mono * (1.0 + tor_out[1]);
+    double om_r_ref = 0.0, om_phi_ref = 0.0;
+    ml_ss_epicyclic_ref_dev(sp_eff, a_eff, om_r_ref, om_phi_ref);
+    const double om_r_mono = om_r_ref * exp(e_eff * tor_out[0]);
+    const double om_phi_mono = om_phi_ref * exp(e_eff * tor_out[1]);
     if(sh_eff.any_nonzero && (dt_w * om_r_mono <= ML_SS_TWO_PI)) {return kdk_fallback();}
     double a_mon[4] = {e_eff*(-1.0+tor_out[2]), e_eff*tor_out[3], e_eff*tor_out[4], e_eff*tor_out[5]};
     ml_ss_project_monotone_coeffs_dev(a_mon);
@@ -2872,9 +2877,10 @@ void ml_ss_launch_neural_propose_kernel(
                 double tor_in[2] = {u_ad, u_ed}, tor_out[10] = {0.0};
                 double buf_a[ML_MAX_ONLINE_WIDTH], buf_b[ML_MAX_ONLINE_WIDTH];
                 ml_eval_forward(tor_arch, d_tor_params, nullptr, tor_in, tor_out, buf_a, buf_b);
-                const double om_k_d    = ml_ss_ref_omega_dev(sp, a_d);
-                const double om_r_d    = om_k_d * exp(tor_out[0]);
-                const double om_phi_d  = om_r_d * (1.0 + tor_out[1]);
+                double om_r_ref_d = 0.0, om_phi_ref_d = 0.0;
+                ml_ss_epicyclic_ref_dev(sp, a_d, om_r_ref_d, om_phi_ref_d);
+                const double om_r_d    = om_r_ref_d   * exp(e_d * tor_out[0]);
+                const double om_phi_d  = om_phi_ref_d * exp(e_d * tor_out[1]);
                 double a_mon_d[4] = {
                     e_d * (-1.0 + tor_out[2]), e_d * tor_out[3], e_d * tor_out[4], e_d * tor_out[5]
                 };
@@ -2985,9 +2991,10 @@ void ml_ss_launch_neural_propose_kernel(
             double buf_a[ML_MAX_ONLINE_WIDTH], buf_b[ML_MAX_ONLINE_WIDTH];
             ml_eval_forward(tor_arch, d_tor_params, nullptr, tor_in, tor_out, buf_a, buf_b);
 
-            const double om_k        = ml_ss_ref_omega_dev(sp, a_eff);
-            const double om_r_mono   = om_k * exp(tor_out[0]);
-            const double om_phi_mono = om_r_mono * (1.0 + tor_out[1]);
+            double om_r_ref = 0.0, om_phi_ref = 0.0;
+            ml_ss_epicyclic_ref_dev(sp, a_eff, om_r_ref, om_phi_ref);
+            const double om_r_mono   = om_r_ref   * exp(e_eff * tor_out[0]);
+            const double om_phi_mono = om_phi_ref * exp(e_eff * tor_out[1]);
 
             /* Two-Scale strictly O(1)-in-L Learned-Potential Propagator:
              *  - Boundary/sub-orbit regime (non-spherical 3D potential & N_orb <= 1.0):
@@ -3482,8 +3489,10 @@ void ml_ss_launch_neural_anchor_knots_kernel(
                 double tin[2] = {(log(a_d)-ln_a_mid)/(ln_a_half > 1e-12 ? ln_a_half : 1.0), 2.0*e_d - 1.0};
                 double tout[10] = {0.0};
                 ml_eval_forward(ta, tp, nullptr, tin, tout, buf_a, buf_b);
-                const double om_r = ml_ss_ref_omega_dev(sp, a_d) * exp(tout[0]);
-                const double om_p = om_r * (1.0 + tout[1]);
+                double om_r_ref_ak = 0.0, om_phi_ref_ak = 0.0;
+                ml_ss_epicyclic_ref_dev(sp, a_d, om_r_ref_ak, om_phi_ref_ak);
+                const double om_r = om_r_ref_ak   * exp(e_d * tout[0]);
+                const double om_p = om_phi_ref_ak * exp(e_d * tout[1]);
                 double am[4] = {e_d*(-1.0+tout[2]), e_d*tout[3], e_d*tout[4], e_d*tout[5]};
                 ml_ss_project_monotone_coeffs_dev(am);
                 const double ba[4] = {e_d*tout[6], e_d*tout[7], e_d*tout[8], e_d*tout[9]};
@@ -3665,8 +3674,10 @@ void ml_ss_launch_neural_anchor_knots_kernel(
             double tin[2] = {(log(a_e)-ln_a_mid)/(ln_a_half > 1e-12 ? ln_a_half : 1.0), 2.0*e_e - 1.0};
             double tout[10] = {0.0};
             ml_eval_forward(ta, tp, nullptr, tin, tout, buf_a, buf_b);
-            const double om_r = ml_ss_ref_omega_dev(sp, a_e) * exp(tout[0]);
-            const double om_p = om_r * (1.0 + tout[1]);
+            double om_r_ref_ak3 = 0.0, om_phi_ref_ak3 = 0.0;
+            ml_ss_epicyclic_ref_dev(sp, a_e, om_r_ref_ak3, om_phi_ref_ak3);
+            const double om_r = om_r_ref_ak3   * exp(e_e * tout[0]);
+            const double om_p = om_phi_ref_ak3 * exp(e_e * tout[1]);
             if(sh.any_nonzero && (dt_w * om_r <= ML_SS_TWO_PI)) {rk4_fallback_knots(); return;}
             double am[4] = {e_e*(-1.0+tout[2]), e_e*tout[3], e_e*tout[4], e_e*tout[5]};
             ml_ss_project_monotone_coeffs_dev(am);
