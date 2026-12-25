@@ -607,6 +607,12 @@ struct HydroForceSpec
         struct Conserved_var_Riemann Fluxes;
 #ifdef ML_SUPERSTEP
         Fluxes.rho = 0; Fluxes.p = 0; Fluxes.v[0] = Fluxes.v[1] = Fluxes.v[2] = 0;
+#ifdef MAGNETIC
+        Fluxes.B[0] = Fluxes.B[1] = Fluxes.B[2] = 0;
+#ifdef DIVBCLEANING_DEDNER
+        Fluxes.phi = 0;
+#endif
+#endif
 #if defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
         double prev_rad_e[N_RT_FREQ_BINS];
         const bool track_cc_rad = (neighbor.ml_crosscut.rad_e_accum != nullptr &&
@@ -640,7 +646,19 @@ struct HydroForceSpec
 #else
             const bool any_rad = false;
 #endif
-            if(any_pe || any_rad) {
+#ifdef MAGNETIC
+            const bool track_cc_mhd = (neighbor.ml_crosscut.mhd_b_accum != nullptr);
+            bool any_mhd = false;
+            if(track_cc_mhd) {
+                any_mhd = (Fluxes.B[0] != 0.0 || Fluxes.B[1] != 0.0 || Fluxes.B[2] != 0.0);
+#ifdef DIVBCLEANING_DEDNER
+                if(Fluxes.phi != 0.0) {any_mhd = true;}
+#endif
+            }
+#else
+            const bool any_mhd = false;
+#endif
+            if(any_pe || any_rad || any_mhd) {
                 const double rjx = neighbor.P[neighbor.j].Pos[0] - neighbor.ml_crosscut.xc[0];
                 const double rjy = neighbor.P[neighbor.j].Pos[1] - neighbor.ml_crosscut.xc[1];
                 const double rjz = neighbor.P[neighbor.j].Pos[2] - neighbor.ml_crosscut.xc[2];
@@ -664,6 +682,16 @@ struct HydroForceSpec
                                     HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.rad_e_accum[b], (double)(-d_rad * dt_f));
                                 }
                             }
+                        }
+#endif
+#ifdef MAGNETIC
+                        if(any_mhd) {
+                            if(isfinite(Fluxes.B[0])) {HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[0], (double)(-Fluxes.B[0] * dt_f));}
+                            if(isfinite(Fluxes.B[1])) {HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[1], (double)(-Fluxes.B[1] * dt_f));}
+                            if(isfinite(Fluxes.B[2])) {HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[2], (double)(-Fluxes.B[2] * dt_f));}
+#ifdef DIVBCLEANING_DEDNER
+                            if(isfinite(Fluxes.phi))  {HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[3], (double)(-Fluxes.phi  * dt_f));}
+#endif
                         }
 #endif
                     }

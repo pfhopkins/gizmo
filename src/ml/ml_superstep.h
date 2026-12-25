@@ -208,6 +208,7 @@ struct MlCrossCutFluxView {
     double              *pe_accum;    /* 4 doubles [dp_x, dp_y, dp_z, dE] (shared/UVM), nullptr if idle */
     double              *rad_e_accum; /* N_RT_FREQ_BINS doubles [dE_rad_band] (shared/UVM), nullptr if idle/!RT */
     int                  n_rad_bins;
+    double              *mhd_b_accum; /* 4 doubles [dVB_x, dVB_y, dVB_z, dPhi] (shared/UVM), nullptr if idle/!MAGNETIC */
 };
 
 enum MlSsEventKind : int {

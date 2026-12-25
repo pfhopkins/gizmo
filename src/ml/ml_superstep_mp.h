@@ -84,7 +84,9 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     f.unowned_thermal = true;
 #endif
-#if defined(MAGNETIC) || defined(TURB_DRIVING) || \
+#if (defined(MAGNETIC) && (defined(MHD_NON_IDEAL) || defined(NONIDEAL_MHD) || \
+     defined(MAGNETIC_DIFFUSION) || defined(SPH_TP12_ARTIFICIAL_RESISTIVITY) || \
+     defined(MHD_CONSTRAINED_GRADIENT))) || defined(TURB_DRIVING) || \
     defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAYS) || \
     (defined(RADTRANSFER) && (!defined(RT_SOLVER_EXPLICIT) || !defined(RT_EVOLVE_ENERGY) || \
      defined(RT_EVOLVE_INTENSITIES) || defined(RT_OTVET) || defined(CBE_INTEGRATOR_RADIATION) || \
