@@ -754,16 +754,41 @@ static bool rt_strang_kick_source_cool_kick(struct particle_data *P_sub,
 #endif
     }
 
-    /* Stage 1: First half-step driftkick (dt/2) */
-    rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, half_dt, /*refresh_all_kappas=*/false,
-                                      dv_rad_accum, floor_added_band);
-
-    /* Stage 2: Full-step native source injection -> photoionization/cooling + Rad_Kappa refresh */
+    /* Stage 0: First half-step native source injection (dt/2) BEFORE Stage 1 half-kick so source cells
+     * always carry +0.5*S*dt when outgoing transport flux is applied (eliminating non-conservative
+     * donor-clamping in rt_update_driftkick() when PCG transport includes source terms!). */
     for(int i = 0; i < n_core; i++) {
         if(!act[(size_t)i]) {continue;}
         for(int d = 0; d < 3; d++) {v_pre[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
     }
-    rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, dt_sub, &act, &cdt);
+    rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, 0.5 * dt_sub, &act, &half_dt);
+    for(int i = 0; i < n_core; i++) {
+        if(!act[(size_t)i]) {continue;}
+        if(dv_rad_accum) {
+            for(int d = 0; d < 3; d++) {
+                dv_rad_accum[(size_t)i * 3u + (size_t)d] += (double)P_sub[i].Vel[d] - v_pre[(size_t)i * 3u + (size_t)d];
+            }
+        }
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+            C_sub[i].Rad_E_gamma_Pred[kf] = C_sub[i].Rad_E_gamma[kf];
+#ifdef RT_EVOLVE_FLUX
+            C_sub[i].Rad_Flux_Pred[kf]    = C_sub[i].Rad_Flux[kf];
+#endif
+        }
+    }
+
+    /* Stage 1: First half-step driftkick (dt/2) */
+    rt_apply_compact_kick_and_refresh(P_sub, C_sub, n_core, act, half_dt, /*refresh_all_kappas=*/false,
+                                      dv_rad_accum, floor_added_band);
+
+    /* Stage 2: Second half-step native source injection (dt/2) -> photoionization/cooling + Rad_Kappa refresh
+     * (guarantees optically thick neutral HI immediately sees fresh +0.5*S*dt ionizing photons right before
+     * cooling/photoionization and lowers Rad_Kappa[H0] BEFORE Stage 3!). */
+    for(int i = 0; i < n_core; i++) {
+        if(!act[(size_t)i]) {continue;}
+        for(int d = 0; d < 3; d++) {v_pre[(size_t)i * 3u + (size_t)d] = (double)P_sub[i].Vel[d];}
+    }
+    rt_apply_compact_source_injection(P_sub, C_sub, n_core, srcs, 0.5 * dt_sub, &act, &half_dt);
     for(int i = 0; i < n_core; i++) {
         if(!act[(size_t)i]) {continue;}
         if(dv_rad_accum) {
