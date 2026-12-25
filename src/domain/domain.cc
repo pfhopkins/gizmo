@@ -1307,7 +1307,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
     {
+        LEDGER_STEP("pre_merge_split");
         merge_and_split_particles();
+        LEDGER_STEP("post_merge_split");
     }
     t_mergesplit = timediff(t_drift_start, my_second());
     double t_tmp = my_second();
@@ -1690,7 +1692,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
         const int pre_split_count = NumPart;
 #endif
+        LEDGER_STEP("pre_merge_split");
         merge_and_split_particles();
+        LEDGER_STEP("post_merge_split");
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
         b0_note_split_births(pre_split_count, NumPart + Gas_split);
 #endif

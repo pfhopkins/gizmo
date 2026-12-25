@@ -369,9 +369,33 @@ static void compute_transport_subcycle_count(void)
 }
 #endif
 
+#ifdef HYDRO_DIFFERENTIABLE
+/* Single deterministic forward step used by Revolve checkpoint replay during the reverse sweep.
+ * Mirrors the exact hydro/kick/drift sequence of run() without writing snapshots or logs. */
+static void run_one_diff_replay_step(void)
+{
+    find_timesteps();
+    do_first_halfstep_kick();
+    find_next_sync_point_and_drift(); /* no motion bounds: the tree is that of another state, and is rebuilt below */
+    gpu_step_sidx_invalidate();
+    gizmo_full_drift_to(All.Ti_Current);
+    domain_Decomposition(0, 0, 0, 0); /* on one task too: it wraps the box and follows the domain extent */
+    DomainReconstructFlag = 0;
+    TreeReconstructFlag = 1;
+    gravity_clear_pending_motion_bounds();
+    compute_grav_accelerations();
+    compute_hydro_densities_and_forces();
+    source_reach_map_build_if_due_no_discovery();
+    do_second_halfstep_kick();
+}
+#endif
+
 void run(void)
 {
     cpu_charge(CPU_MISC, measure_time());
+#ifdef HYDRO_DIFFERENTIABLE
+    int diff_step_idx = 0;
+#endif
 
     if(RestartFlag != 1)		/* need to compute forces at initial synchronization time, unless we restarted from restart files */
     {
@@ -387,11 +411,17 @@ void run(void)
 
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
 
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_init_and_capture_ic();
+#endif
 #ifdef TRANSPORT_SUBCYCLE
         compute_transport_subcycle_count();
 #endif
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
+#endif
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_after_initial_forces();
 #endif
         source_reach_map_build_if_due_no_discovery();	/* fallback if hydro/force_update_hmax did not run at All.Ti_Current (no-op if already built or discovery ran) */
 #ifdef GENERAL_RELATIVITY
@@ -459,6 +489,18 @@ void run(void)
          * current -- not even for the few statements before the poll exits. */
         gizmo_exit_bad_stop_if_requested("run:restart_treebuild");
         if(gizmo_full_drift_ti() == All.Ti_Current) {gpu_gravity_tree_mark_born_current(All.Ti_Current);}
+#ifdef HYDRO_DIFFERENTIABLE
+        if(All.DiffObjectiveMode != 0 || All.DiffAdjointSeedFile[0] != '\0')
+        {
+            if(ThisTask == 0)
+            {
+                printf("HYDRO_DIFFERENTIABLE: RestartFlag == 1 cannot differentiate across a restart boundary "
+                       "(Revolve checkpoints are not persisted in restart files). Run from RestartFlag == 0.\n");
+                fflush(stdout);
+            }
+            endrun(88403);
+        }
+#endif
     }
 #if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
     eos_limits_emit(1); /* what startup needed, before any step */
@@ -484,10 +526,17 @@ void run(void)
             flush_step_logs();
             restart(0); /* write a restart file to allow continuation of the run for a larger value of TimeMax */
             if(All.Ti_lastoutput != All.Ti_Current) {savepositions(All.SnapshotFileCount++);} /* make a snapshot at the final time in case none has produced at this time; this will be overwritten if All.TimeMax is increased and the run is continued */
+#ifdef HYDRO_DIFFERENTIABLE
+            gizmo_diff_run_adjoint_sweep(run_one_diff_replay_step);
+            gizmo_diff_finalize();
+#endif
             break;
         }
 
         gizmo_particle_storage_adaptive_step((long long)All.NumCurrentTiStep);
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_before_forward_step(diff_step_idx);
+#endif
 
         const integertime next_kick = find_timesteps();
 
@@ -514,6 +563,9 @@ void run(void)
                 fflush(stdout);
             }
             flush_step_logs();
+#ifdef HYDRO_DIFFERENTIABLE
+            gizmo_diff_finalize();
+#endif
             break;
         }
 
@@ -684,7 +736,7 @@ void run(void)
         }
         if(DomainReconstructFlag == 2 && ThisTask == 0) {printf("Domain: a particle has drifted outside the extent the domain was built on; doing a full decomposition.\n"); fflush(stdout);}
         const int domain_cadence_reached = (GlobNumForceUpdate > All.DomainBuild_ActiveFraction * All.TotNumPart);
-#ifdef MHD_MODIFIED_GRADIENT
+#if defined(MHD_MODIFIED_GRADIENT) || defined(HYDRO_EXACT_FACE_CLOSURE)
         /* A global MG div(B)=0 solve drifts every inactive local gas cell to All.Ti_Current inside
          * hydro_corridor (moving Pos and rescaling KernelRadius AFTER force_update_hmax() ran on
          * active cells only) and then issues an all-gas symmetric ghost exchange that relies on
@@ -695,14 +747,24 @@ void run(void)
          * cell and node band current before hydro runs. Placed after the fused rebuild vote
          * and cadence checks so every input in the outer guard is rank-uniform and steps that already
          * rebuild (or cannot reach the MG threshold) skip the extra collective. */
-        if(!TreeReconstructFlag && !DomainReconstructFlag && !domain_cadence_reached && All.TotN_gas > 0 && All.ActiveFractionForMGSweep <= 1.0 &&
-           (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * All.ActiveFractionForMGSweep * (double)All.TotN_gas)
+        /* HYDRO_EXACT_FACE_CLOSURE drifts all gas and exchanges it the same way on the steps its global projection runs (hydro_corridor.cc decide_mg_step) */
+        double mg_sweep_frac = 2.0, fc_sweep_frac = 2.0; /* above 1: never */
+#ifdef MHD_MODIFIED_GRADIENT
+        if(All.ActiveFractionForMGSweep <= 1.0) {mg_sweep_frac = All.ActiveFractionForMGSweep;}
+#endif
+#ifdef HYDRO_EXACT_FACE_CLOSURE /* same gate as decide_mg_step, which drifts all gas in every dimension */
+        fc_sweep_frac = (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC);
+#endif
+        const double all_gas_sweep_frac = DMIN(mg_sweep_frac, fc_sweep_frac);
+        if(!TreeReconstructFlag && !DomainReconstructFlag && !domain_cadence_reached && All.TotN_gas > 0 && all_gas_sweep_frac <= 1.0 &&
+           (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * all_gas_sweep_frac * (double)All.TotN_gas)
         {
             long long active_gas_loc = 0, active_gas_glob = 0;
             for(int b = 0; b < TIMEBINS; b++) {if(TimeBinActive[b]) {active_gas_loc += TimeBinCountGas[b];}}
             if(NTask > 1) {MPI_Allreduce(&active_gas_loc, &active_gas_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);}
             else {active_gas_glob = active_gas_loc;}
-            if(active_gas_glob > 0 && ((double)active_gas_glob / (double)All.TotN_gas) >= All.ActiveFractionForMGSweep)
+            const double active_gas_frac = (double)active_gas_glob / (double)All.TotN_gas;
+            if(active_gas_glob > 0 && (active_gas_frac >= mg_sweep_frac || (active_gas_frac >= fc_sweep_frac && active_gas_glob < (long long)All.TotN_gas))) /* the closure drifts all gas only when some is inactive */
             {
                 TreeReconstructFlag = 1;
             }
@@ -856,6 +918,10 @@ void run(void)
 
         do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
         cpu_charge(CPU_KICKS, measure_time());
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_after_forward_step(diff_step_idx);
+        diff_step_idx++;
+#endif
 
 #if defined(GALSF) && defined(GALSF_FB_MECHANICAL)
         /* mechanical feedback after the closing kick: a step ending here closes with the forces of the gas it was taken in, not with a
@@ -865,6 +931,7 @@ void run(void)
 #ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
         mechanical_fb_this_step = mechanical_fb_this_step && (All.Dt_Since_LastFBCalc_Gyr >= All.Dt_Min_Between_FBCalc_Gyr); /* the cadence decision compute_stellar_feedback made this step */
 #endif
+        LEDGER_STEP("pre_mech_feedback");
         if(mechanical_fb_this_step)
         {
             mechanical_fb_calc_toplevel();
@@ -873,9 +940,11 @@ void run(void)
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         single_star_feedback_finish(mechanical_fb_this_step || All.TotN_gas == 0); /* deaths done or still pending, the step's rows */
 #endif
+        LEDGER_STEP("post_mech_feedback"); /* after the finish, which empties a star that leaves nothing */
 #endif
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */
+        LEDGER_STEP("step_end");
 
 #ifdef HERMITE_INTEGRATION // we do a prediction step using the saved "old" pos, accel and jerk from the beginning of the timestep. Then we recompute accel and jerk and do the correction
         do_hermite_prediction();
@@ -936,6 +1005,9 @@ void run(void)
                 if(All.ResubmitOn)
                     execute_resubmit_command();
             }
+#ifdef HYDRO_DIFFERENTIABLE
+            gizmo_diff_finalize();
+#endif
             return;
         }
 
@@ -1303,7 +1375,9 @@ void calculate_non_standard_physics(void)
     grain_promotion_parent_routine();
 #endif
 #ifdef GALSF /* star/sink particle formation */
-    star_formation_parent_routine(); // keep particle conversions last; its count vote also checks for a stop //
+    LEDGER_STEP("pre_star_formation");
+    star_formation_parent_routine(); // keep particle conversions last; its count vote also checks for a stop and charges CPU_COOLINGSFR //
+    LEDGER_STEP("post_star_formation");
 #endif
 
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP

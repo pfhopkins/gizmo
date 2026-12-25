@@ -57,6 +57,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../declarations/gpu_rng.h"
 #include "../system/gpu_particles_arena.h"  /* gpu_particles_arena_invalidate */
 #include "../system/mpi_alltoallv_typed.h"   /* int-overflow-safe MPI_Alltoallv wrapper */
 #include "let_data.h"
@@ -2117,7 +2118,7 @@ static void let_build_bucket_aggregate(struct LETPackContext *pk, int n, int hea
      * asking for a tree that has gone stale, which a rebuild repairs. */
     w->leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
     w->leaf_type = 0; w->leaf_ags_zeta = 0; w->leaf_force_softening = 0; w->_pad1 = 0;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
     w->leaf_id = 0;
 #endif
 }
@@ -2160,7 +2161,7 @@ int     *ForeignLeafTag  = NULL;
 int     *ForeignLeafType = NULL;
 MyFloat *ForeignLeafZeta = NULL;
 MyFloat *ForeignLeafSoft = NULL;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
 /* Kept apart from the sidecars above, with its own capacity, so the tree's allocate/grow/free paths are
  * untouched: reserved before every install to cover the foreign storage, and never shrunk. */
 MyIDType *ForeignLeafID = NULL;
@@ -2445,7 +2446,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
     struct LETNodeWire *w = &(*buf)[my_idx];
     w->remote_id = no;
     w->leaf_tag = LET_LEAF_TAG_NODE; w->leaf_type = 0; w->leaf_ags_zeta = 0; w->leaf_force_softening = 0; w->_pad1 = 0;  /* default: node */
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
     w->leaf_id = 0;
 #endif
     w->node = Nodes[no];     /* full struct copy including all #ifdef payloads */
@@ -6494,7 +6495,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             grow_failed_local = 1;
         }
     }
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
     if(!grow_failed_local && let_foreign_leaf_id_reserve(AllocatedForeignNodes) != 0)
     {
         if((long long) AllocatedForeignNodes == foreign_needed
@@ -7488,7 +7489,7 @@ struct let_install_sink {
                 ForeignLeafZeta[foreign_slot] = rec.leaf_ags_zeta;
                 ForeignLeafSoft[foreign_slot] = rec.leaf_force_softening;
                 if(foreign_slot < g_rid_n) {g_foreign_remote_id[(size_t) foreign_slot] = rec.remote_id;}
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
                 if(ForeignLeafID && foreign_slot < ForeignLeafIDCap) {ForeignLeafID[foreign_slot] = rec.leaf_id;}
 #endif
             }
@@ -7704,7 +7705,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                         const double gpu_begin = my_second();
                         bad = gpu_let_install_blocks(win_buf, win_bytes, device_blocks.data(), (int) device_blocks.size(),
                                                      (integertime) All.Ti_Current, kind_sizes,
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
                                                      ForeignLeafIDCap,
 #else
                                                      0,
@@ -10614,7 +10615,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                        && (long long) MaxNodes + post_foreign <= (long long) gpu_gravity_tree_capacity()
                        && post_foreign <= (long long) mirror->foreign_leaf_cap) ? 1 : 0;
         }
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
         if(Numforeignnodes + w_rtot > ForeignLeafIDCap) {room_ok = 0;}
 #endif
     }
@@ -10735,3 +10736,42 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     return 1;
 }
 
+
+#ifdef KETJU_REGULARIZATION
+/* KETJU (ketju_coupling.cc, ketju_refresh_partner_copies): overwrite this task's imported copy of a region member, a single-particle
+   leaf made at the last tree build, with the state the integration gave the member for this time, in the node arrays, the host walk's
+   compact copy and the device mirror. The copies are found by the identity the leaves carry (LET_FOREIGN_LEAF_IDS, let_leaf_identity): an index of the
+   imported star leaves, made once per tree build and extended by the leaves a patch adds. */
+static std::unordered_map<MyIDType, int> KetjuForeignLeaf; /* identity -> node; -1: more than one leaf with it */
+static long KetjuForeignLeafGeneration = -1;
+static int KetjuForeignLeafScanned = 0;
+void let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double pos[3], const double vel[3], double mass)
+{
+    const MyIDType key = let_ketju_leaf_key(id, child);
+    const int base = All.TreeNodeIndexBase + MaxNodes;
+    if(KetjuForeignLeafGeneration != force_treebuild_generation() || Numforeignnodes < KetjuForeignLeafScanned) { /* a new tree, or the old one retired by a domain decomposition: its leaves are gone */
+        KetjuForeignLeaf.clear(); KetjuForeignLeafScanned = 0; KetjuForeignLeafGeneration = force_treebuild_generation();
+    }
+    for(int slot = KetjuForeignLeafScanned; slot < Numforeignnodes && ForeignLeafID && slot < ForeignLeafIDCap; slot++)
+    {
+        if(ForeignLeafTag[slot] != LET_LEAF_TAG_REAL_LEAF || ForeignLeafType[slot] != 4) {continue;}
+        auto ins = KetjuForeignLeaf.emplace(ForeignLeafID[slot], base + slot);
+        if(!ins.second) {ins.first->second = -1;}
+    }
+    if(Numforeignnodes > KetjuForeignLeafScanned) {KetjuForeignLeafScanned = Numforeignnodes;}
+    auto it = KetjuForeignLeaf.find(key);
+    if(it == KetjuForeignLeaf.end() || it->second < 0) {return;}
+    const int no = it->second, slot = no - base;
+    struct NODE &n = Nodes[no]; struct extNODE &e = Extnodes[no];
+    for(int k = 0; k < 3; k++) {n.center[k] = pos[k]; n.u.d.s[k] = pos[k]; e.vs[k] = vel[k]; e.dp[k] = 0;}
+    n.u.d.mass = mass;
+    n.Ti_current = All.Ti_Current; e.Ti_lastkicked = All.Ti_Current;
+    n.u.d.bitflags &= ~(1u << BITFLAG_NODEHASBEENKICKED);
+    struct LETNodeWire rec; memset(&rec, 0, sizeof(rec));
+    rec.node = n; rec.extnode = e; rec.leaf_tag = ForeignLeafTag[slot]; rec.leaf_type = ForeignLeafType[slot];
+    rec.leaf_ags_zeta = ForeignLeafZeta[slot]; rec.leaf_force_softening = ForeignLeafSoft[slot]; rec.leaf_id = key;
+    struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
+    if(mirror) {gpu_mirror_publish_imported_node(mirror, no, &rec);}
+    grav_host_tree_sync_node(no);
+}
+#endif

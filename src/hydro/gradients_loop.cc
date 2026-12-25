@@ -591,7 +591,7 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
         }
 #endif
 
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6) && !(defined(HYDRO_EXACT_FACE_CLOSURE) && (NUMDIMS == 1))
         ASSIGN_ADD_PRESET(passer[i].GlassAcc, out->GlassAcc, 0);
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
@@ -692,6 +692,30 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
         ASSIGN_ADD_PRESET(P[i].AGS_zeta, out->AGS_zeta, 0);
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+        if(out->rg_mask != 0u) {
+            for(int d = 0; d < 3; d++) {
+                for(int s = 0; s < 4; s++) {
+                    const unsigned int bit = (1u << (4 * d + s));
+                    if((out->rg_mask & bit) != 0u) {
+                        passer[i].rg_mask |= bit;
+                        passer[i].rg_drho[d][s] = out->rg_drho[d][s];
+                        passer[i].rg_dP[d][s]   = out->rg_dP[d][s];
+                        for(int k2 = 0; k2 < 3; k2++) { passer[i].rg_dv[k2][d][s] = out->rg_dv[k2][d][s]; }
+#ifdef DOGRAD_INTERNAL_ENERGY
+                        passer[i].rg_du[d][s]  = out->rg_du[d][s];
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+                        passer[i].rg_dcs[d][s] = out->rg_dcs[d][s];
+#endif
+#if defined(MAGNETIC) && !defined(MHD_CONSTRAINED_GRADIENT)
+                        for(int k2 = 0; k2 < 3; k2++) { passer[i].rg_dB[k2][d][s] = out->rg_dB[k2][d][s]; }
+#endif
+                    }
+                }
+            }
+        }
+#endif
     }
 }
 
@@ -789,6 +813,9 @@ struct GradCompactIn {
     Vec3<MyDouble> VelPred;
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
     MyFloat NumNgb;
+#if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION) && defined(SPECIAL_GAS_TREATMENT_IN_HIGHRESREGION)
+    Vec3<MyDouble> Pos;   /* the zeta gate's high-res PM softening clamp depends on position */
+#endif
 #endif
 #if defined(DOGRAD_INTERNAL_ENERGY) || defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
     MyDouble InternalEnergyPred;
@@ -1418,6 +1445,30 @@ void GradientsSpec::apply_active_writeback_device(const neighbor_loop_args& args
 #else
         (void)P_canon;
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+        if(out.rg_mask != 0u) {
+            for(int d = 0; d < 3; d++) {
+                for(int s = 0; s < 4; s++) {
+                    const unsigned int bit = (1u << (4 * d + s));
+                    if((out.rg_mask & bit) != 0u) {
+                        pass.rg_mask |= bit;
+                        pass.rg_drho[d][s] = out.rg_drho[d][s];
+                        pass.rg_dP[d][s]   = out.rg_dP[d][s];
+                        for(int k2 = 0; k2 < 3; k2++) { pass.rg_dv[k2][d][s] = out.rg_dv[k2][d][s]; }
+#ifdef DOGRAD_INTERNAL_ENERGY
+                        pass.rg_du[d][s]  = out.rg_du[d][s];
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+                        pass.rg_dcs[d][s] = out.rg_dcs[d][s];
+#endif
+#if defined(MAGNETIC) && !defined(MHD_CONSTRAINED_GRADIENT)
+                        for(int k2 = 0; k2 < 3; k2++) { pass.rg_dB[k2][d][s] = out.rg_dB[k2][d][s]; }
+#endif
+                    }
+                }
+            }
+        }
+#endif
         (void)d_in; (void)i;
     });
 }
@@ -1860,6 +1911,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             in.VelPred         = CellP[i].VelPred;
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
             in.NumNgb          = P[i].NumNgb;
+#if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION) && defined(SPECIAL_GAS_TREATMENT_IN_HIGHRESREGION)
+            in.Pos             = P[i].Pos;
+#endif
 #endif
 #if defined(DOGRAD_INTERNAL_ENERGY) || defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
             in.InternalEnergyPred = CellP[i].InternalEnergyPred;
@@ -2283,6 +2337,11 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
     }
     if(n_act > 0 && gizmo_controlled_stop_local_reason() == NULL) {
         const int ip = in_place ? 1 : 0;
+#if HYDRO_REGULAR_GRID_STATIC
+        const double k_rg_dx0 = All.RegularGridDx[0];
+        const double k_rg_dx1 = All.RegularGridDx[1];
+        const double k_rg_dx2 = All.RegularGridDx[2];
+#endif
         GIZMO_GPU_ENSURE_ALL_FRESH();
         auto phase = in_place ? device_begin(gradient_reads, gradient_writes, "grad_gpu_finalize") : DevicePhase{};
         [[maybe_unused]] auto *phase_p = phase.p;
@@ -2315,6 +2374,12 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 auto &G = ip ? phase_cell[i].Gradients : d_out[aa].Gradients;
 
                 gradient_construct_core_grads_impl(G, cnum_i, rho_i, drk_i, nv_t_i);
+#if HYDRO_REGULAR_GRID_STATIC
+                {
+                    const double rg_dx_loc[3] = {k_rg_dx0, k_rg_dx1, k_rg_dx2};
+                    regular_grid_construct_core_grads_impl(G, pass, rg_dx_loc);
+                }
+#endif
 #ifdef GENERAL_RELATIVITY
                 construct_gradient_impl(G.RestMassDensity, cnum_i, rho_i, drk_i, nv_t_i);
 #endif
@@ -2338,7 +2403,12 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 {
                     const double numngb_i = ip ? (double)phase_p[i].NumNgb : (double)d_in[aa].NumNgb;
                     MyFloat &ags_z = ip ? phase_p[i].AGS_zeta : d_out[aa].AGS_zeta;
-                    gradient_finalize_ags_zeta_impl(ags_z, numngb_i, h_i, mass_i, drk_i);
+#if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION) && defined(SPECIAL_GAS_TREATMENT_IN_HIGHRESREGION)
+                    const Vec3<double> pos_i = ip ? phase_p[i].Pos : d_in[aa].Pos;   /* the high-res PM clamp depends on position */
+#else
+                    const Vec3<double> pos_i = {};   /* the softening limits do not depend on position in this build */
+#endif
+                    gradient_finalize_ags_zeta_impl(ags_z, numngb_i, h_i, mass_i, drk_i, pos_i);
                 }
 #endif
 
@@ -3356,6 +3426,9 @@ void hydro_gradient_calc(void)
         (void)k; (void)k1;
         gradient_construct_core_grads_impl(CellP[i].Gradients, CellP[i].ConditionNumber,
                                            CellP[i].Density, P[i].DrkernNgbFactor, CellP[i].NV_T);
+#if HYDRO_REGULAR_GRID_STATIC
+        regular_grid_construct_core_grads_impl(CellP[i].Gradients, passer_base[i], All.RegularGridDx);
+#endif
 #ifdef GENERAL_RELATIVITY
         construct_gradient(CellP[i].Gradients.RestMassDensity, i);
 #endif
@@ -3389,7 +3462,7 @@ void hydro_gradient_calc(void)
 #endif
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
-        gradient_finalize_ags_zeta_impl(P[i].AGS_zeta, P[i].NumNgb, P[i].KernelRadius, P[i].Mass, P[i].DrkernNgbFactor);
+        gradient_finalize_ags_zeta_impl(P[i].AGS_zeta, P[i].NumNgb, P[i].KernelRadius, P[i].Mass, P[i].DrkernNgbFactor, P[i].Pos);
         host_walk_shadow_update_particle(i);
 #endif
 
@@ -3565,7 +3638,7 @@ void hydro_gradient_calc(void)
 
         gradient_transport_finalize(i, passer_base[i], limiter);
 
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6) && !(defined(HYDRO_EXACT_FACE_CLOSURE) && (NUMDIMS == 1))
         if(All.Time > 0) {
             double cs_invelunits = CellP[i].effective_soundspeed() * All.cf_atime;
             double L_i_code = P[i].Get_Particle_Size();
@@ -3620,6 +3693,7 @@ void hydro_gradient_calc(void)
             double contracted_twotensor_x[3][3] = {{0}}, contracted_twotensor_dotm1[3] = {0};
             for(int k_gamma = 0; k_gamma < 3; k_gamma++) {
                 for(int k_alpha = 0; k_alpha < 3; k_alpha++) {
+                    contracted_twotensor_x[k_alpha][k_gamma] = 0;
                     for(int k_beta = 0; k_beta < 3; k_beta++) {
                         contracted_twotensor[k_beta][k_gamma] = 0;
                         for(int k_delta = 0; k_delta < 3; k_delta++) {

@@ -48,6 +48,9 @@ struct StellarEvolutionTables {
     /* [NZ * NM * NAGE], node-shared.  Pointers into each rank's own mapping of the node segment: all of them from
        v_wind on, since the plain data above is broadcast from rank 0 as one block that ends at v_wind */
     float *v_wind, *log_L_LW, *log_L_FUV_total, *log_L_FUV_M1, *log_L_NUV, *log_L_OPT_NIR, *log_L_bol, *log_Q_ion, *log_L_ion_tot, *log_L_ion_H0, *log_L_ion_He0, *log_L_ion_He1, *log_L_ion_He2, *log_Q_ion_H0, *log_Q_ion_He0, *log_Q_He1;
+#ifdef KETJU_MERGE_STARS
+    float *logR_cm; /* log10 stellar radius [cm]: the contact radius of stars in a KETJU region */
+#endif
     /* [NZ * NM * NAGE * NELEM], node-shared */
     float *surface_abundances, *elem_ej_wind_cumulative; /* mass fraction; cumulative wind ejecta [Msun] */
     /* [NZ * NM * NELEM]: absolute SN, AGB and total wind ejecta [Msun] with the table's birth composition */
@@ -403,6 +406,9 @@ double stellar_log_L_FUV_M1(double logM, double logZ, double log_age);
 double stellar_log_L_NUV(double logM, double logZ, double log_age);
 double stellar_log_L_OPT_NIR(double logM, double logZ, double log_age);
 double stellar_log_L_bol(double logM, double logZ, double log_age);
+#ifdef KETJU_MERGE_STARS
+double stellar_log_R_cm(double logM, double logZ, double log_age);  /* log10 [cm] */
+#endif
 double stellar_log_Q_ion(double logM, double logZ, double log_age);
 double stellar_log_L_ion_tot(double logM, double logZ, double log_age);
 double stellar_log_L_ion_H0(double logM, double logZ, double log_age);

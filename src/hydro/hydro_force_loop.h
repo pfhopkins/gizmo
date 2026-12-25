@@ -5,13 +5,15 @@
  * runner (cellcorrections + gradients + hydro_force all on the runner). Pair body
  * `hydro_accumulate_neighbor` is reused verbatim from
  * hydro/hydro_functions.h — physics unchanged. The j-side write block
- * (P[j].wakeup atomic-max, MFV CellP[j].dMass and METALS_EXACT_PAIRWISE_EXCHANGE
- * CellP[j].Dyield atomic-add, NeedToWakeup_flag store) all happen in that helper.
+ * (P[j].wakeup atomic-max, MFV CellP[j].dMass, HYDRO_EXPLICIT_SWEPT_VOLUME
+ * CellP[j].dVolume, and METALS_EXACT_PAIRWISE_EXCHANGE CellP[j].Dyield atomic-adds,
+ * NeedToWakeup_flag store) all happen in that helper.
  *
  * Ghost writeback (Mode A imported-ghost path): runner's snapshot-diff
- * bundle handles wakeup + MFV dMass (+ Dyield) reverse-comm via PARTICLE_MAX(wakeup)
- * + GAS_ADD(dMass) (+ GAS_ADD_ARRAY(Dyield)) declared in hydro_force_loop.cc. Pre-zero of ghost-region
- * P[j].wakeup + CellP[j].dMass (+ Dyield) happens in `ghost_writeback_begin` (ghost
+ * bundle handles wakeup + MFV dMass (+ dVolume / Dyield) reverse-comm via
+ * PARTICLE_MAX(wakeup) + GAS_ADD(dMass) (+ GAS_ADD(dVolume) / GAS_ADD_ARRAY(Dyield))
+ * declared in hydro_force_loop.cc. Pre-zero of ghost-region P[j].wakeup +
+ * CellP[j].dMass (+ dVolume / Dyield) happens in `ghost_writeback_begin` (ghost
  * region only — home-rank zeroing stays in hydro_force_initial_operations_
  * preloop). Mode B path uses request-driven peer-to-peer routing; j-writes
  * land on the j-owning rank directly inside its local pair_kernel — no
@@ -167,9 +169,11 @@ struct HydroForceSpec
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
     static constexpr bool           uses_ghost_writeback       = true;
     static constexpr bool           uses_ghost_write_detector  = true;
-#if !defined(HYDRO_MESHLESS_FINITE_VOLUME)
-    /* Under MFM, CellP[j] is strictly read-only and P[j] is only written for
-     * wakeup via P_write; MFV atomic-adds CellP[j].dMass and keeps live storage.
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    /* Under MFM without HYDRO_EXPLICIT_SWEPT_VOLUME, CellP[j] is strictly
+     * read-only and P[j] is only written for wakeup via P_write; MFV and
+     * HYDRO_EXPLICIT_SWEPT_VOLUME atomic-add CellP[j].dMass / dVolume across
+     * unequal timestep bins and must keep live storage.
      * P[] fields read by HydroForceSpec are unchanged since grad_iter=0, so reuse
      * the corridor's HBM P[] slice when its freshness tuple matches and stream CellP[] only. */
 #ifndef METALS_EXACT_PAIRWISE_EXCHANGE /* the owner of a pair books the metals of both cells: not from a read-only mirror */
@@ -310,6 +314,31 @@ struct HydroForceSpec
         if(kc[i].FlagForConstrainedGradients == 0) { local.ConditionNumber *= -1; }
 #endif
         local.FaceClosureError    = kc[i].FaceClosureError;
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+        local.FaceClosurePhi[0]   = kc[i].FaceClosurePhi[0];
+        local.FaceClosurePhi[1]   = kc[i].FaceClosurePhi[1];
+        local.FaceClosurePhi[2]   = kc[i].FaceClosurePhi[2];
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+        for(int ka = 0; ka < 3; ka++) {
+            for(int kb = 0; kb < 3; kb++) {
+                local.FaceClosureG[ka][kb] = kc[i].FaceClosureG[ka][kb];
+                local.FaceClosureLambda[ka][kb] = kc[i].FaceClosureLambda[ka][kb];
+            }
+        }
+#endif
+#endif
+#ifdef HYDRO_SHIFTED_FACE_CENTROID
+        {
+            const double h_sc = (double)kp[i].KernelRadius;
+            double h_nd_sc = h_sc;
+            for(int kd = 1; kd < NUMDIMS; kd++) h_nd_sc *= h_sc;
+            const double V0_sc = VOLUME_NORM_COEFF_FOR_NDIMS * h_nd_sc / DMAX((double)kp[i].NumNgb, 1.0);
+            const double dfac_sc = (NUMDIMS > 1) ? (1.0 / (double)(NUMDIMS - 1)) : 1.0;
+            local.CavityOffset[0] = V0_sc * dfac_sc * (double)kc[i].NV_T_face_weights[0];
+            local.CavityOffset[1] = V0_sc * dfac_sc * (double)kc[i].NV_T_face_weights[1];
+            local.CavityOffset[2] = V0_sc * dfac_sc * (double)kc[i].NV_T_face_weights[2];
+        }
+#endif
         local.InternalEnergyPred  = kc[i].InternalEnergyPred;
         local.SoundSpeed          = kc[i].effective_soundspeed();
         local.dt_hydrostep_i      = get_particle_timestep_in_physical(i, kp);
@@ -325,6 +354,12 @@ struct HydroForceSpec
 #endif
         local.NV_T                = kc[i].NV_T;
         local.TimeBin             = kp[i].TimeBin;
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+        local.Volume_Target       = kc[i].Volume_Target;
+#endif
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+        local.GammaEos            = (MyFloat)kc[i].gamma_eos_value();
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
 #ifdef CBE_INTEGRATOR_DUST
         local.CBE_GrainSize = (kp[i].Grain_Size > 0) ? kp[i].Grain_Size : All.Grain_Size_Min;
@@ -649,8 +684,11 @@ struct HydroForceSpec
 #ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
         max(dst.MaxKineticEnergyNgb, src.MaxKineticEnergyNgb);
 #endif
-#ifdef GENERAL_RELATIVITY
+#if defined(GENERAL_RELATIVITY) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
         add(dst.DtVolume, src.DtVolume);
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+        add(dst.dVolume, src.dVolume);
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
         max(dst.ElasticImpedanceNeighbour, src.ElasticImpedanceNeighbour);
@@ -662,6 +700,10 @@ struct HydroForceSpec
         add(dst.DtMass, src.DtMass);
         add(dst.dMass, src.dMass);
         for(int kv = 0; kv < 3; kv++) { add(dst.GravWorkTerm[kv], src.GravWorkTerm[kv]); }
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+        for(int kv = 0; kv < 3; kv++) { add(dst.dHydroMomentum[kv], src.dHydroMomentum[kv]); }
+        add(dst.dHydroEnergy, src.dHydroEnergy);
+#endif
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { add(dst.Dyield[k], src.Dyield[k]); }

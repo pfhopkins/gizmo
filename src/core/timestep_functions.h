@@ -17,6 +17,9 @@
 #if (SINGLE_STAR_TIMESTEPPING > 0)
 #include "../gravity/binary_functions.h"   /* binary_relative_speed_bound, for the motion bound below */
 #endif
+#ifdef PIC_MHD
+#include "../solids/pic_mhd_functions.h"
+#endif
 
 KOKKOS_INLINE_FUNCTION
 double timestep_dilation_factor(int i, const struct particle_data *pp)
@@ -1405,6 +1408,30 @@ static KOKKOS_INLINE_FUNCTION double timestep_gas_courant(int p, double L_partic
     courant_fac = DMIN(courant_fac, ELASTIC_IMPEDANCE_COURANT_MAX); /* the solids' explicit face impedance dissipation is unstable above ~0.27 (constants.h) */
 #endif
     double dt_courant = courant_fac * (L_particle*All.cf_atime) / csnd;
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+    if(All.RegularGridDx[0] > 0.0) {
+        const double inv_a = 1.0 / All.cf_atime;
+        const Vec3<double> v_phys{(double)pp[p].Vel[0] * inv_a,
+                                  (double)pp[p].Vel[1] * inv_a,
+                                  (double)pp[p].Vel[2] * inv_a};
+        const double cs_eff = cell[p].effective_soundspeed();
+        double rate_sum = 0.0;
+        for(int d = 0; d < NUMDIMS; ++d) {
+            const double dx_phys = All.RegularGridDx[d] * All.cf_atime;
+            if(dx_phys > 0.0) {
+                rate_sum += (fabs(v_phys[d]) + cs_eff) / dx_phys;
+            }
+        }
+        if(rate_sum > 0.0) {
+            const double dt_luna = courant_fac / rate_sum;
+#ifdef MAGNETIC
+            dt_courant = DMIN(dt_courant, dt_luna);
+#else
+            dt_courant = dt_luna;
+#endif
+        }
+    }
+#endif
 #if defined(SINK_WIND_SPAWN) && !defined(SINK_RIAF_SUBEDDINGTON_MODEL)
     if(pp[p].ID == All.SpawnedWindCellID) {dt_courant *= 0.5;} // be more careful if this is a spawned-in gas cell
 #endif
@@ -1980,9 +2007,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             lorentz_units *= PIC_SPEEDOFLIGHT_REDUCTION; // the rsol enters by slowing down the forces here, acts as a unit shift for time
 #endif
             double B2=(pp[p].Gas_B * All.cf_a2inv).norm_sq(), beta2=(pp[p].Vel * (1.0/(All.cf_atime*reduced_C))).norm_sq(); /* get magnitude and unit vector for B, and vector beta [-true- beta here] */
-            double gamma_lorentz = 1./sqrt(DMAX(1.-DMAX(DMIN(beta2,1.),0.),MIN_REAL_NUMBER)); // calculate lorentz factor (with safety factors included to prevent accidental nan here //
-            double dt_courant_pic = 0.5 / ((charge_to_mass_ratio_dimensionless/gamma_lorentz) * sqrt(B2) * lorentz_units); /* dt = 0.5/omega_gyro*/
-            if(dt_courant_pic < dt_courant) dt_courant = dt_courant_pic;
+            dt_courant = pic_mhd_gyro_courant_dt(dt_courant, charge_to_mass_ratio_dimensionless, B2, beta2, lorentz_units);
         }
 #endif
         if(dt_courant < dt) dt = dt_courant;
@@ -2326,12 +2351,16 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
 
             /* make sure that the velocity divergence does not imply a too large change of density or kernel length in the step */
+#if !(defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0))
             double divVel = pp[p].Particle_DivVel;
             if(divVel != 0)
             {
                 dt_divv = 1.5 / fabs(All.cf_a2inv * divVel);
                 if(dt_divv < dt) {dt = dt_divv;}
             }
+#else
+            (void)dt_divv;
+#endif
 
 
 #if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)

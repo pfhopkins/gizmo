@@ -21,7 +21,8 @@
     X(uint8_t, event_bits, "single_star_event_state; 0 = alive") \
     X(double, M_at_SN_trigger, "particle mass before the loop of a death whose ejecta have not left yet [code]; 0 = none") \
     X(uint16_t, no_deposit_count, "steps on which that death deposited nothing")
-enum single_star_event_state {SINGLE_STAR_EVENT_SN_DONE = 1, SINGLE_STAR_EVENT_AGB_DONE = 2, SINGLE_STAR_EVENT_PAST_DEATH_AT_START = 3}; /* also the kind of the row in single_star_events.txt (4 = death pending, 5 = Type Ia, state 1 afterwards) */
+enum single_star_event_state {SINGLE_STAR_EVENT_SN_DONE = 1, SINGLE_STAR_EVENT_AGB_DONE = 2, SINGLE_STAR_EVENT_PAST_DEATH_AT_START = 3, /* also the kind of the row in single_star_events.txt (4 = death pending, 5 = Type Ia, state 1 afterwards) */
+    SINGLE_STAR_EVENT_IA_PENDING_IN_FILE = 4}; /* in snapshots and initial conditions only: a white dwarf whose Type Ia has not deposited yet (a run holds state 2 with M_at_SN_trigger > 0) */
 #else
 #define GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X)
 #endif

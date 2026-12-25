@@ -565,6 +565,12 @@ struct global_data_all_processes
     double InitMetallicityinSolar;
     double InitStellarAgeinGyr;
 #endif
+#ifdef SGCHEM_ACTS_ON_GAS
+    char SGChemTablesPath[256];     /*!< directory of energy-table-x.txt, H2-cooling-ratios.dat and wss_z_collis.txt */
+    double SGChemG0;                /*!< uniform far-UV field, 6-13.6 eV, in Habing units (solar neighbourhood 1.7), unattenuated */
+    double SGChemCosmicRayIonRate;  /*!< cosmic-ray ionisation rate of H [s^-1] */
+    double SGChemDustToGasRatio;    /*!< dust-to-gas ratio at solar metallicity, relative to the Milky Way */
+#endif
 
 #if defined(SINK_WIND_KICK) || defined(SINK_WIND_SPAWN)
     double Sink_accreted_fraction;
@@ -846,8 +852,20 @@ struct global_data_all_processes
     double NuclearBurningFloor_rho;
     double NuclearNSE_T_threshold;
 #endif
+#ifdef HYDRO_REGULAR_GRID
+    double RegularGridDx[3];         /* exact Cartesian lattice spacings in code units */
+    double RegularGridCellVol;       /* exact Cartesian cell volume in code units */
+    double RegularGridKernelRadius;  /* compact kernel support radius in code units */
+#endif
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_global_fields.h"
+#endif
+#ifdef HYDRO_DIFFERENTIABLE
+  int    DiffRevolveSnapshots;                                /*!< Revolve binomial checkpoint slot count (default 16) */
+  int    DiffObjectiveMode;                                   /*!< 0=seed from DiffAdjointSeedFile (skip if empty), 1=weighted L2 state test objective */
+  double DiffDensityTol;                                      /*!< relative density neighbor tolerance for IFT smoothness (default 1e-11; 1e-6 for fast optimization) */
+  char   DiffAdjointSeedFile[DEFAULT_PATH_BUFFERSIZE_TOUSE];  /*!< optional HDF5 file with PartType0 final-state adjoint seeds */
+  char   DiffAdjointGradFile[DEFAULT_PATH_BUFFERSIZE_TOUSE];  /*!< output HDF5 file for PartType0 initial-condition gradients */
 #endif
 };
 

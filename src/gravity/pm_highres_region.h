@@ -38,6 +38,26 @@ KOKKOS_INLINE_FUNCTION int pmforce_is_particle_high_res(int type, const Vec3<dou
 }
 #endif /* PMGRID && PM_PLACEHIGHRESREGION */
 
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(SELFGRAVITY_OFF) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+/* The upper limits a gas cell's adaptive softening is held at: ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT if set, and the PM
+ * split scale. Used for the gas softening below and by the AGS zeta gate (gradient_finalize_ags_zeta_impl), which must drop
+ * the correction term wherever the softening is held instead of following the kernel radius. */
+KOKKOS_INLINE_FUNCTION double gas_adaptive_softening_upper_limit(const Vec3<double>& Pos)
+{
+    double lim = MAX_REAL_NUMBER; (void)Pos;
+#if defined(ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT) && (defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(SELFGRAVITY_OFF))
+    lim = DMIN(lim, ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT / All.cf_atime);   /* only the gas branch of the softening applies it */
+#endif
+#ifdef PMGRID
+    if(All.Asmth[0] > 0) {lim = DMIN(lim, 0.5 * All.Asmth[0]);}
+#ifdef PM_PLACEHIGHRESREGION
+    if(pmforce_is_particle_high_res(0, Pos)) {lim = DMIN(lim, 0.5 * All.Asmth[1]);}
+#endif
+#endif
+    return lim;
+}
+#endif
+
 /* Single source of truth for per-particle gravitational softening kernel radius,
  * shared by forcetree.cc (host fallback / single-particle entry) and
  * gpu_force_update.cc (device compute_all_force_softening sweep). */
@@ -54,11 +74,7 @@ KOKKOS_INLINE_FUNCTION double compute_force_softening_kernel_radius_P(const stru
 #endif
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(SELFGRAVITY_OFF)
-#ifdef ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT
-    if(p.Type == 0) {soft = DMIN(p.KernelRadius, ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT / All.cf_atime);}
-#else
-    if(p.Type == 0) {soft = p.KernelRadius;}
-#endif
+    if(p.Type == 0) {soft = DMIN(p.KernelRadius, gas_adaptive_softening_upper_limit(p.Pos));}
 #endif
 
 #if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)

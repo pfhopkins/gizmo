@@ -207,7 +207,7 @@ KOKKOS_INLINE_FUNCTION void let_node_compact_zero_fields(V &v, R &w)
     v.apply(w.leaf_type, (int) 0);
     v.apply(w.leaf_ags_zeta, (MyFloat) 0);
     v.apply(w.leaf_force_softening, (MyFloat) 0);
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
     v.apply(w.leaf_id, (MyIDType) 0);
 #endif
 }
@@ -318,7 +318,7 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
         if(!compact) {c.field(w.leaf_ags_zeta);}
 #endif
         c.field(w.leaf_force_softening);
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
         c.field(w.leaf_id);
 #endif
     }

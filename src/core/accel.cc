@@ -48,6 +48,9 @@ void compute_grav_accelerations(void)
 #endif
 
   {
+#ifdef KETJU_REGULARIZATION
+    ketju_refresh_partner_copies(); /* the copies of the members on other tasks, where the integration put them */
+#endif
     gravity_tree();		/* computes gravity accel. */
 
     /* For the first timestep, we redo it to allow usage of relative opening criterion for consistent accuracy.
@@ -59,6 +62,9 @@ void compute_grav_accelerations(void)
        run() asks for that build once the first step is complete. */
 #else
     if(All.TypeOfOpeningCriterion == 1 && All.Ti_Current == 0) {TreeReconstructFlag = 1; gravity_tree();}
+#endif
+#ifdef KETJU_REGULARIZATION
+    ketju_record_tree_mass();
 #endif
   }
 
@@ -100,7 +106,9 @@ void compute_hydro_densities_and_forces(void)
         cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif
 #ifdef GALSF /* PFH set of feedback routines (thermal, photo-ionization, radiation pressure), coupled discretely just -before- the hydro force is computed; mechanical feedback is coupled after the closing kick (run.cc) */
+        LEDGER_STEP("pre_local_feedback");
         compute_stellar_feedback();
+        LEDGER_STEP("post_local_feedback");
 #endif
 
         /* Hydro corridor begin: in Mode A (any rank count) imports the gas
@@ -146,6 +154,13 @@ void compute_hydro_densities_and_forces(void)
 
         double t_bench_grad_start = my_second(); double child0_grad = CPU_ChildCharged;
         hydro_gradient_calc(); /* calculates the gradients of hydrodynamical quantities  */
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+        if(gizmo_hydro_corridor_mg_step()) {
+            const double t_fc_solve = my_second();
+            face_closure_projection_calc();
+            cpu_charge_child(CPU_MISC, timediff(t_fc_solve, my_second()));
+        }
+#endif
 #ifdef MHD_MODIFIED_GRADIENT
         if(gizmo_hydro_corridor_mg_step()) { /* decided once for the step by gizmo_hydro_corridor_decide_mode */
             const double t_mg_solve = my_second();

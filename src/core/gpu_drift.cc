@@ -2631,7 +2631,7 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
         Kokkos::RangePolicy<>(exec, 0, n_active),
         KOKKOS_LAMBDA(int k) {
             const int i = kidx ? kidx[k] : k;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
             if(!(ktb.active[kp[i].TimeBin] || kp[i].Type == 0)) {return;}
 #endif
             if(kp[i].Mass <= 0) {return;}

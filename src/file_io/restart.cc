@@ -64,9 +64,14 @@ static void restart_skip(size_t n)
 #define RESTARTFILE_LAYOUT_VERSION_STARS RESTARTFILE_LAYOUT_VERSION_BASE
 #endif
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
-#define RESTARTFILE_LAYOUT_VERSION (RESTARTFILE_LAYOUT_VERSION_STARS + 2000u) /* plus the ledger rows, whose item is in the header of such builds only */
+#define RESTARTFILE_LAYOUT_VERSION_LEDGER (RESTARTFILE_LAYOUT_VERSION_STARS + 2000u) /* plus the ledger rows, whose item is in the header of such builds only */
 #else
-#define RESTARTFILE_LAYOUT_VERSION RESTARTFILE_LAYOUT_VERSION_STARS
+#define RESTARTFILE_LAYOUT_VERSION_LEDGER RESTARTFILE_LAYOUT_VERSION_STARS
+#endif
+#ifdef KETJU_REGULARIZATION
+#define RESTARTFILE_LAYOUT_VERSION (RESTARTFILE_LAYOUT_VERSION_LEDGER + 4000u) /* plus the start states of the running KETJU regions */
+#else
+#define RESTARTFILE_LAYOUT_VERSION RESTARTFILE_LAYOUT_VERSION_LEDGER
 #endif
 enum {RESTART_ITEM_ALL, RESTART_ITEM_P, RESTART_ITEM_CELL, RESTART_ITEM_NODE, RESTART_ITEM_EXTNODE, RESTART_ITEM_TOPNODE, RESTART_ITEM_TIMEBINS, RESTART_ITEM_CHIMES_GAS, RESTART_ITEM_CHIMES_FLOAT, RESTART_ITEM_CHIMES_SPECIES, RESTART_ITEM_TURB_MODES,
 #ifdef GALSF_RESOLVEDISM_RECORDS
@@ -75,6 +80,9 @@ enum {RESTART_ITEM_ALL, RESTART_ITEM_P, RESTART_ITEM_CELL, RESTART_ITEM_NODE, RE
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
     RESTART_ITEM_LEDGER,
 #endif
+#ifdef KETJU_REGULARIZATION
+    RESTART_ITEM_KETJU,
+#endif
     RESTART_N_ITEMS};
 static const char *restart_item_names[RESTART_N_ITEMS] = {"All", "P", "CellP", "tree node", "tree node extension", "top node", "timebin count", "Chimes gas state", "Chimes abundance", "Chimes species", "turbulent driving modes",
 #ifdef GALSF_RESOLVEDISM_RECORDS
@@ -82,6 +90,9 @@ static const char *restart_item_names[RESTART_N_ITEMS] = {"All", "P", "CellP", "
 #endif
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
     "ledger row table",
+#endif
+#ifdef KETJU_REGULARIZATION
+    "KETJU region start state",
 #endif
 };
 struct restart_layout_header {unsigned int magic, layout_version; unsigned long long n_tasks, item_size[RESTART_N_ITEMS];};
@@ -107,6 +118,9 @@ static struct restart_layout_header restart_layout_header_of_this_run(void)
 #endif
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
     hdr.item_size[RESTART_ITEM_LEDGER] = ledger_restart_io(NULL, 0);
+#endif
+#ifdef KETJU_REGULARIZATION
+    hdr.item_size[RESTART_ITEM_KETJU] = ketju_restart_io(NULL, 0);
 #endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
 #define SSR_BYTES(type, name, comment) + sizeof(type)
@@ -545,6 +559,9 @@ void restart(int modus)
 	  if(!restart_records(particle_arena::Record::Particle, NumPart, modus)) {restart_status = 7881; goto finish_turn;}
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
 	  ledger_restart_io(byten, modus); /* this rank's cumulative rows */
+#endif
+#ifdef KETJU_REGULARIZATION
+	  ketju_restart_io(byten, modus); /* the start states of the regions whose step is still running */
 #endif
 
 	  in(&N_gas, modus);

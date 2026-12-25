@@ -138,4 +138,6 @@
 #define TAG_LET_COVER_CLUSTERS       332      /*!< let_pack.cc: requested receiver target clusters */
 #define TAG_LET_COVER_TOPOLOGY       333      /*!< let_pack.cc: requested receiver cover topology */
 #define TAG_LET_COVER_ORPHANS        334      /*!< let_pack.cc: node-shared receiver orphan records */
+#define TAG_KETJU_BODY               335      /*!< gravity/ketju/ketju_coupling.cc: region members to the task that integrates them */
+#define TAG_KETJU_RESULT             336      /*!< gravity/ketju/ketju_coupling.cc: their end states back */
 

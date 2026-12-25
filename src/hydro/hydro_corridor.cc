@@ -95,7 +95,25 @@ static void decide_mg_step(long long sum_active_gas, long long sum_active_all_ga
 {
     g_mg_step = false;
     g_mg_needs_all_gas = false;
+#if defined(HYDRO_EXACT_FACE_CLOSURE)
+#ifndef HYDRO_FACE_CLOSURE_ACTIVE_FRAC
+#define HYDRO_FACE_CLOSURE_ACTIVE_FRAC 0.05
+#endif
+    const double fc_active_frac = (All.TotN_gas > 0) ? ((double)sum_active_all_gas / (double)All.TotN_gas) : 0.0;
+    const double fc_thresh = (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC);
+    g_mg_step = (sum_active_gas > 0) && (fc_active_frac >= fc_thresh);
+    g_mg_needs_all_gas = g_mg_step && (sum_active_all_gas < (long long)All.TotN_gas);
 #ifdef MHD_MODIFIED_GRADIENT
+    if(!g_mg_step) {
+        double active_gas_fraction = fc_active_frac;
+        g_mg_step = (sum_active_gas > 0) && (active_gas_fraction >= All.ActiveFractionForMGSweep);
+        g_mg_needs_all_gas = g_mg_step && (sum_active_all_gas < (long long)All.TotN_gas);
+        All.Flag_SkipMGSolve = g_mg_step ? 0 : 1;
+    } else {
+        All.Flag_SkipMGSolve = 0;
+    }
+#endif
+#elif defined(MHD_MODIFIED_GRADIENT)
     double active_gas_fraction = (All.TotN_gas > 0) ? ((double)sum_active_all_gas / (double)All.TotN_gas) : 0.0;
     g_mg_step = (sum_active_gas > 0) && (active_gas_fraction >= All.ActiveFractionForMGSweep);
     g_mg_needs_all_gas = g_mg_step && (sum_active_all_gas < (long long)All.TotN_gas);
@@ -201,8 +219,8 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact, bo
 
 void gizmo_hydro_corridor_decide_mode(void)
 {
-#ifdef TRANSPORT_SUBCYCLE
-#ifdef MHD_MODIFIED_GRADIENT
+#if defined(TRANSPORT_SUBCYCLE) || defined(HYDRO_DIFFERENTIABLE)
+#if defined(MHD_MODIFIED_GRADIENT) || defined(HYDRO_EXACT_FACE_CLOSURE)
     {long long sum_active_gas = 0, sum_active_all_gas = 0;
      global_active_gas_counts(&sum_active_gas, nullptr, &sum_active_all_gas); decide_mg_step(sum_active_gas, sum_active_all_gas);}
 #endif
@@ -313,13 +331,17 @@ void gizmo_hydro_corridor_begin(void)
 #ifdef TRANSPORT_SUBCYCLE
     g_corridor_keep_for_substeps = transport_subcycle_keep_wanted();
 #endif
+    int need_host_neighbors = 0;
+#ifdef HYDRO_DIFFERENTIABLE
+    if(gizmo_diff_is_replaying()) {need_host_neighbors = 1;} /* the adjoint loops run on the host */
+#endif
     /* On GPU builds (!gizmo_gpu_is_host_backend()), copy_host_neighbors==0 and
      * keep_device!=NULL make gpu_build_symmetric_neighbor_list strictly device-only (zero MPI),
      * so we can safely defer ghost_exchange:forward_exchange's stop poll into
      * corridor_plan_build_for_corridor()'s existing MPI_Allreduce right below. */
-    const bool defer_fwd_stop = (NTask > 1 && !gizmo_gpu_is_host_backend());
+    const bool defer_fwd_stop = (NTask > 1 && !gizmo_gpu_is_host_backend() && !need_host_neighbors);
     gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
-                                 &gizmo_sym_neighbor_list_device, 0, &g_corridor_unscaled_radii,
+                                 &gizmo_sym_neighbor_list_device, need_host_neighbors, &g_corridor_unscaled_radii,
                                  g_mg_step ? nullptr : &g_corridor_deferred_rows, defer_fwd_stop);
 
     /* Gate corridor_plan_build_for_corridor() on rank-uniform gizmo_sym_any_active_global
@@ -488,6 +510,11 @@ bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_
     return true;
 }
 
+unsigned long long gizmo_hydro_corridor_pool_epoch(void)
+{
+    return g_corridor_csr_valid ? g_corridor_pool_epoch : 0ULL;
+}
+
 static int corridor_active_gas_ghost_pred(int slot, const void *ctx)
 {
     (void)ctx;
@@ -584,9 +611,15 @@ static void corridor_refresh(const char *stage, bool values_current,
          * bad-stop poll before the rebuild consumes the host row view. */
         (void)gizmo_hydro_corridor_host_rows_for_csr(&g_corridor_csr, g_corridor_csr.row_order, "refresh");
     }
+    /* Only a list that was admitted to the heap at prep tries again (the same answer, once per step). */
+    g_corridor_keep_for_substeps = gizmo_sym_neighbor_list.on_heap;
+    int need_host_neighbors = 0;
+#ifdef HYDRO_DIFFERENTIABLE
+    if(gizmo_diff_is_replaying()) {need_host_neighbors = 1;} /* the adjoint loops run on the host */
+#endif
     g_corridor_unscaled_radii.resize((size_t)gizmo_sym_num_active);
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
-                                    &gizmo_sym_neighbor_list_device, 0, g_corridor_unscaled_radii.data());
+                                    &gizmo_sym_neighbor_list_device, need_host_neighbors, g_corridor_unscaled_radii.data());
     gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro",
                                 &gizmo_sym_neighbor_list_device, gizmo_sym_num_active, &g_corridor_unscaled_radii);
     if(g_corridor_csr.device_active_indices) {g_corridor_csr.row_order = ++g_corridor_row_order;}

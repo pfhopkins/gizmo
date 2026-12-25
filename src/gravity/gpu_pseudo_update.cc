@@ -1989,7 +1989,7 @@ struct LetInstallReader : let_wire_reader {
 struct LetInstallIdentity {
     int remote_id, leaf_tag, leaf_type;
     MyFloat leaf_ags_zeta, leaf_force_softening;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
     MyIDType leaf_id;
 #endif
 };
@@ -3383,7 +3383,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         int     *f_type = ForeignLeafType;
         MyFloat *f_zeta = ForeignLeafZeta;
         MyFloat *f_soft = ForeignLeafSoft;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
         MyIDType *f_id = ForeignLeafID;
         const int f_id_cap = foreign_id_cap;
 #else
@@ -3425,7 +3425,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
                             f_zeta[foreign_slot] = rec.leaf_ags_zeta;
                             f_soft[foreign_slot] = rec.leaf_force_softening;
                         }
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
                         if(f_id && foreign_slot >= 0 && foreign_slot < f_id_cap) {f_id[foreign_slot] = rec.leaf_id;}
 #endif
                         if(f_rid) {f_rid[r_base + (size_t) q] = rec.remote_id;}
@@ -3829,7 +3829,7 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
         int     *f_type = !mirror_only ? ForeignLeafType : nullptr;
         MyFloat *f_zeta = !mirror_only ? ForeignLeafZeta : nullptr;
         MyFloat *f_soft = !mirror_only ? ForeignLeafSoft : nullptr;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
         MyIDType *f_id = ForeignLeafID;
         const int f_id_cap = foreign_id_cap;
 #else
@@ -3869,7 +3869,7 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
                             f_type[foreign_slot] = rec.leaf_type;
                             f_zeta[foreign_slot] = rec.leaf_ags_zeta;
                             f_soft[foreign_slot] = rec.leaf_force_softening;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
                             if(f_id && foreign_slot < f_id_cap) {f_id[foreign_slot] = rec.leaf_id;}
 #endif
                         }

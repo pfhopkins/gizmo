@@ -143,14 +143,32 @@ KOKKOS_INLINE_FUNCTION static void let_fill_particle_src(int p_idx, struct parti
 #endif
 }
 
+#ifdef LET_FOREIGN_LEAF_IDS
+#ifdef KETJU_REGULARIZATION
+/* stars made from one gas cell, or from cells split from one, share the ID and differ in the child number */
+KOKKOS_INLINE_FUNCTION static MyIDType let_ketju_leaf_key(MyIDType id, MyIDType child)
+{
+    return (MyIDType) gizmo_rng_particle_identity((uint64_t) id, (uint64_t) child, 0);
+}
+#endif
+/* the identity a single-particle leaf carries to other tasks */
+KOKKOS_INLINE_FUNCTION static MyIDType let_leaf_identity(const struct particle_data *pa)
+{
+#ifdef KETJU_REGULARIZATION
+    if(pa->Type == 4) {return let_ketju_leaf_key(pa->ID, pa->ID_child_number);}
+#endif
+    return pa->ID;
+}
+#endif
+
 /* This is the pure particle softening; the wire node maximum may also include
  * a sink kernel radius. Foreign-leaf reciprocity uses this identity sidecar. */
 KOKKOS_INLINE_FUNCTION static void let_fill_leaf_identity(const struct particle_data &pa, MyFloat softening,
                                                          struct LETNodeWire *w)
 {
     w->leaf_type     = pa.Type;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
-    w->leaf_id       = pa.ID;
+#ifdef LET_FOREIGN_LEAF_IDS
+    w->leaf_id       = let_leaf_identity(&pa);
 #endif
     w->leaf_force_softening = softening;
     w->leaf_ags_zeta = 0;

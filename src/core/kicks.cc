@@ -52,10 +52,10 @@ void do_first_halfstep_kick(bool defer_completion)
 #endif
     const double t_kick_adapt0 = my_second();
     int kick_ran_gpu = 0;
-#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(HYDRO_MESHLESS_FINITE_VOLUME)
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     defer_completion = false;
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     kick_ran_gpu = gpu_kicks_run(true, 0, defer_completion);
 #else
     kick_ran_gpu = gpu_kicks_run(false, 0, defer_completion);
@@ -71,15 +71,15 @@ void do_first_halfstep_kick(bool defer_completion)
     OTH_HOST_ACQ_SITE(FirstKickActiveHost, !ActiveParticleList.empty());
 #endif
 #ifdef _OPENMP
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
 #else
     const int kick_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
 #endif
 #pragma omp parallel for schedule(dynamic, kick_chunk) private(ti_step, tstart, tend)
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    /* as currently written with some revisions to MFV methods, should only update on active timesteps */
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    /* as currently written with some revisions to MFV/swept-volume methods, visit all gas to apply pairwise dMass/dVolume */
     for(i = 0; i < NumPart; i++)
     {
         if((TimeBinActive[P[i].TimeBin]) || (P[i].Type==0)) /* active OR gas, need to check each timestep to ensure manifest conservation */
@@ -120,12 +120,18 @@ void do_first_halfstep_kick(bool defer_completion)
         myfree(cbe_dt); myfree(cbe_active);
     }
 #endif
+#ifdef KETJU_REGULARIZATION
+    ketju_run_integration(); /* the regions found in this step's search, from the velocities just kicked */
+#endif
     gpu_particles_arena_invalidate(); /* host Vel/Entropy kicked; arena stale */
 }
 
 void do_second_halfstep_kick(void)
 {
     int i; integertime ti_step, tstart=0, tend=0;
+#ifdef KETJU_REGULARIZATION
+    ketju_set_end_velocities(); /* members whose step ends: the end velocity of MSTAR replaces the chord velocity they drifted with */
+#endif
 
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Palindromic operator split: kick1 is gravity->CBE; kick2 is CBE->gravity,
@@ -165,7 +171,7 @@ void do_second_halfstep_kick(void)
 #endif
     const double t_kick2_adapt0 = my_second();
     int kick2_ran_gpu = 0;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     kick2_ran_gpu = gpu_kicks_run(true, 1);
 #else
     kick2_ran_gpu = gpu_kicks_run(false, 1);
@@ -181,14 +187,14 @@ void do_second_halfstep_kick(void)
     OTH_HOST_ACQ_SITE(SecondKickActiveHost, !ActiveParticleList.empty());
 #endif
 #ifdef _OPENMP
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
 #else
     const int kick_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
 #endif
 #pragma omp parallel for schedule(dynamic, kick_chunk) private(ti_step, tstart, tend)
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     for(i = 0; i < NumPart; i++)
     {
         if((TimeBinActive[P[i].TimeBin]) || (P[i].Type==0)) /* active OR gas, need to check each timestep to ensure manifest conservation */
