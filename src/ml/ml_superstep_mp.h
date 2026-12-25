@@ -42,7 +42,7 @@ struct Stage41ConfigFlags
 {
     bool mfv_or_sph             = false;
     bool eos_general            = false;
-    bool unowned_thermal        = false; /* DM_HEATING, COOL_PLANET_HEATING, NUCLEAR_NETWORK, ML_COOLING_SOLVE_IN_HOST_LIBRARY, COOL_MOLECFRAC_NONEQM */
+    bool unowned_thermal        = false; /* DM_HEATING, COOL_PLANET_HEATING, NUCLEAR_NETWORK, COOLING_SOLVE_IN_HOST_LIBRARY, COOL_MOLECFRAC_NONEQM */
     bool unowned_mhd_rt_fb      = false; /* MAGNETIC, non-explicit/unsupported RADTRANSFER, TURB_DRIVING, COSMIC_RAY_FLUID, unfenced FIRE-RT/sink feedback */
     bool unowned_diff_metals    = false; /* TURB_DIFF_ENERGY/VELOCITY/MASS, CONDUCTION, VISCOSITY, METALS_NON_LOCAL_EXCHANGE */
     bool unowned_ags_solid_sub  = false; /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE, EOS_TYPES_DEFAULTGAS_AND_SOLIDS, BOX_SHEARING, TRANSPORT_SUBCYCLE */
@@ -76,7 +76,7 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
 #endif
 #if defined(DM_HEATING) || defined(COOL_PLANET_HEATING) || \
     defined(NUCLEAR_NETWORK) || defined(CBE_INTEGRATOR_COLLISIONS) || \
-    defined(ML_COOLING_SOLVE_IN_HOST_LIBRARY) || defined(COOL_MOLECFRAC_NONEQM)
+    defined(COOLING_SOLVE_IN_HOST_LIBRARY) || defined(COOL_MOLECFRAC_NONEQM)
     f.unowned_thermal = true;
 #endif
 #if defined(MAGNETIC) || defined(TURB_DRIVING) || \

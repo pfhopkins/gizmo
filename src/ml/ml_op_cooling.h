@@ -38,9 +38,8 @@
 
 #ifdef ML_NEURAL_POTENTIAL
 
-/* Single source of truth for host-only external cooling libraries (mirrors cooling.cc). */
-#if defined(CHIMES) || defined(COOL_GRACKLE) || defined(SGCHEM_ACTS_ON_GAS)
-#define ML_COOLING_SOLVE_IN_HOST_LIBRARY 1
+#ifdef COOLING
+#include "../cooling/cooling.h"
 #endif
 
 extern int g_ml_cooling_op_mode_param; /* 0 = off (Native, default), 1 = standalone Engine 1 GPU/CPU cooling */

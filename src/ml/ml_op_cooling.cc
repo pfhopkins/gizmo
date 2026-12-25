@@ -678,7 +678,7 @@ bool ml_op_cooling_standalone_compile_supported(void)
 {
     /* Exclude hidden-state, radiative-feedback, MHD Alfvén-limiter, and detailed diagnostic
      * output flags not yet represented in the 6D local input vector. */
-#if defined(ML_COOLING_SOLVE_IN_HOST_LIBRARY) || defined(COOL_MOLECFRAC_NONEQM) || \
+#if defined(COOLING_SOLVE_IN_HOST_LIBRARY) || defined(COOL_MOLECFRAC_NONEQM) || \
     defined(RADTRANSFER) || defined(TWO_TEMPERATURE_PLASMA) || defined(GALSF_ISMDUSTCHEM_MODEL) || \
     (defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)) || \
     defined(SINK_THERMALFEEDBACK) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || \

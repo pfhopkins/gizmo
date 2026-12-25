@@ -33,6 +33,9 @@
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
 #endif
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+#include "../radiation/rt_implicit_schur.h"
+#endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
@@ -289,6 +292,9 @@ int main(int argc, char **argv)
 #endif
 #ifdef ML_SUPERSTEP
   ml_superstep_finalize();
+#endif
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+  rt_implicit_schur_finalize();
 #endif
 #ifdef ML_NEURAL_POTENTIAL
   ml_op_cooling_finalize();

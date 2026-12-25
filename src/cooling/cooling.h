@@ -40,6 +40,16 @@ void   MakeCoolingTable(void);
 void   ReadIonizeParams(const char *fname);
 void   SetZeroIonization(void);
 #endif
+#if defined(CHIMES) || defined(COOL_GRACKLE) || defined(SGCHEM_ACTS_ON_GAS)
+#define COOLING_SOLVE_IN_HOST_LIBRARY
+#endif
+
+#if defined(COOLING) && defined(RT_IMPLICIT_SCHUR_CORE)
+bool   rt_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                         struct gas_cell_data *d_C_sub, const double *d_dt_phys,
+                                         int *d_fail_flag, bool allow_nonfatal_probe = true);
+#endif
+
 #if defined(ML_NEURAL_POTENTIAL) && defined(COOLING)
 bool   ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
                                    const double *u_in, const double *rho_in,
@@ -50,7 +60,4 @@ bool   ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
 void   ml_cooling_refresh_cells(int n_cells, const int *p_idx);
 bool   ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
                                      struct gas_cell_data *C_sub, const double *dt_phys);
-bool   ml_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
-                                         struct gas_cell_data *d_C_sub, const double *d_dt_phys,
-                                         int *d_fail_flag);
 #endif

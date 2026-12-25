@@ -1634,6 +1634,16 @@
 #endif
 #endif
 
+/* Strictly classical GPU-resident implicit multi-group M1 Schur-PCG solver + coupled e_bar Strang RT-thermo.
+ * RT_IMPLICIT_SCHUR enables the standalone compact-active-set implicit subcycle accelerator (zero ML dependency);
+ * ML_SUPERSTEP also compiles the underlying classical solver engine when paired with explicit multi-group RT. */
+#if (defined(RT_IMPLICIT_SCHUR) || defined(ML_SUPERSTEP)) && defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY) && !defined(RT_EVOLVE_INTENSITIES) && !defined(CBE_INTEGRATOR_RADIATION)
+#define RT_IMPLICIT_SCHUR_CORE
+#endif
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(RT_IMPLICIT_SCHUR_SELF_TEST)
+#define RT_IMPLICIT_SCHUR_SELF_TEST
+#endif
+
 /* enable radiation pressure forces unless they have been explicitly disabled */
 #if defined(RADTRANSFER) && !defined(RT_DISABLE_RAD_PRESSURE) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
 #define RT_RAD_PRESSURE_FORCES

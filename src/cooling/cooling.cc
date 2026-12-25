@@ -286,15 +286,12 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
    nvcc may issue advisory warning #20040 (consistent redeclaration) but this is harmless. */
 /* CHIMES and Grackle solve the cooling in host-only external libraries. Their builds cool on the host loop alone, and the
    entry points that reach the library are compiled for the host only; every other build keeps them device-callable. SGChem
-   joins them until its tables have a device copy and a device build has run it (cooling/sgchem/sgchem_gas.h). */
-#if defined(CHIMES) || defined(COOL_GRACKLE) || defined(SGCHEM_ACTS_ON_GAS)
-#define COOLING_SOLVE_IN_HOST_LIBRARY
+   joins them until its tables have a device copy and a device build has run it (cooling/sgchem/sgchem_gas.h).
+   COOLING_SOLVE_IN_HOST_LIBRARY is defined once in cooling.h. */
+#ifdef COOLING_SOLVE_IN_HOST_LIBRARY
 #define COOLING_SOLVE_FUNCTION
 #else
 #define COOLING_SOLVE_FUNCTION KOKKOS_FUNCTION
-#endif
-#if defined(ML_NEURAL_POTENTIAL) && (defined(COOLING_SOLVE_IN_HOST_LIBRARY) != defined(ML_COOLING_SOLVE_IN_HOST_LIBRARY))
-#error "COOLING_SOLVE_IN_HOST_LIBRARY and ML_COOLING_SOLVE_IN_HOST_LIBRARY must match"
 #endif
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
 #define COOLING_NOINLINE_FUNCTION __noinline__ KOKKOS_FUNCTION
@@ -2992,8 +2989,10 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     else {
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
             if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
-#ifdef ML_NEURAL_POTENTIAL
+#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
                 if(nonfatal_probe) {return -1.0;}
+#endif
+#ifdef ML_NEURAL_POTENTIAL
                 KOKKOS_IF_ON_HOST((if(g_ml_cooling_nonfatal_probe && !gizmo_gpu_device_has_error()) {return -1.0;}))
 #endif
                 PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
@@ -3020,8 +3019,10 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 
             /* crash condition */
             if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
-#ifdef ML_NEURAL_POTENTIAL
+#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
                 if(nonfatal_probe) {return -1.0;}
+#endif
+#ifdef ML_NEURAL_POTENTIAL
                 KOKKOS_IF_ON_HOST((if(g_ml_cooling_nonfatal_probe && !gizmo_gpu_device_has_error()) {return -1.0;}))
 #endif
                 if(!gizmo_gpu_device_has_error()) {
@@ -8999,38 +9000,40 @@ bool ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
     return (any_fail == 0) && !gizmo_gpu_device_has_error();
 #endif
 }
+#endif /* ML_NEURAL_POTENTIAL && COOLING */
 
+#if defined(COOLING) && defined(RT_IMPLICIT_SCHUR_CORE)
 /* Device-resident scratch batch entry point calling native do_the_cooling_for_particle_dt()
- * on DefaultExecutionSpace (CUDA/HIP/OpenMP-CPU, GPU A.4 compliant, strictly fail-closed via
- * nonfatal_probe without setting sticky device errors or calling endrun()).
+ * on DefaultExecutionSpace (CUDA/HIP/OpenMP-CPU, single owning TU cooling.cc).
  * Host-library chemistry models (COOLING_SOLVE_IN_HOST_LIBRARY: CHIMES / COOL_GRACKLE /
- * SGCHEM_ACTS_ON_GAS) are fail-closed excluded at compile time because CHIMES indexes global
- * ChimesGasVars[target] outside CellP[] (unsupported combination; reported explicitly).
- * Uses Kokkos::parallel_for (matching native cooling_loop) to avoid parallel_reduce block-size
- * register pressure on heavy cooling kernels, reporting per-cell probe failures via d_fail_flag. */
-bool ml_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+ * SGCHEM_ACTS_ON_GAS) index external per-particle arrays outside CellP[] and decline cleanly.
+ * When allow_nonfatal_probe == false (standalone classical mode), cooling errors use native
+ * fail-closed endrun() behavior; when true (speculative candidate/unit test), errors return false
+ * via d_fail_flag without setting sticky device errors. */
+bool rt_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
                                        struct gas_cell_data *d_C_sub, const double *d_dt_phys,
-                                       int *d_fail_flag)
+                                       int *d_fail_flag, bool allow_nonfatal_probe)
 {
 #ifdef COOLING_SOLVE_IN_HOST_LIBRARY
-    (void)n_cells; (void)d_P_sub; (void)d_C_sub; (void)d_dt_phys; (void)d_fail_flag;
+    (void)n_cells; (void)d_P_sub; (void)d_C_sub; (void)d_dt_phys; (void)d_fail_flag; (void)allow_nonfatal_probe;
     return false;
 #else
     if(n_cells <= 0) {return true;}
     if(!d_P_sub || !d_C_sub || !d_dt_phys || !d_fail_flag) {return false;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
+    const int probe_flag = allow_nonfatal_probe ? 1 : 0;
     int zero = 0, any_fail = 0;
     try {
         Kokkos::View<int*, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> df(d_fail_flag, 1);
         Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hz(&zero, 1);
         Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hf(&any_fail, 1);
         Kokkos::deep_copy(df, hz);
-        Kokkos::parallel_for("ml_cool_scratch_dev",
+        Kokkos::parallel_for("rt_cool_scratch_dev",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_cells),
             KOKKOS_LAMBDA(const int i) {
                 if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {return;}
                 int cell_fail = 0;
-                do_the_cooling_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub, 1, &cell_fail);
+                do_the_cooling_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub, probe_flag, &cell_fail);
                 if(cell_fail) {d_fail_flag[0] = 1;}
             });
         Kokkos::deep_copy(hf, df);
@@ -9040,4 +9043,4 @@ bool ml_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_su
     return (any_fail == 0) && !gizmo_gpu_device_has_error();
 #endif
 }
-#endif /* ML_NEURAL_POTENTIAL && COOLING */
+#endif /* COOLING && RT_IMPLICIT_SCHUR_CORE */

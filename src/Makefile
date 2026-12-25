@@ -1351,6 +1351,12 @@ endif
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
+# Standalone classical GPU-resident implicit multi-group M1 Schur-PCG solver (zero ML dependency)
+ifneq (,$(filter RT_IMPLICIT_SCHUR ML_SUPERSTEP,$(CONFIGVARS)))
+GPU_OBJS += radiation/rt_implicit_schur.o
+INCL     += radiation/rt_implicit_schur.h
+endif
+
 # Device-resident asynchronous Kokkos ML engine (gated strictly on real ML flags)
 ifneq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 OBJS     += ml/ml_state_registry.o ml/ml_boundary_ledger.o
@@ -1585,6 +1591,8 @@ mesh/gpu_neighbor_list.o: mesh/gpu_neighbor_list.cc $(INCL) $(CONFIG) compile_ti
 mesh/neighbor_loop_runner.o: mesh/neighbor_loop_runner.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 radiation/rt_chem.o: radiation/rt_chem.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+radiation/rt_implicit_schur.o: radiation/rt_implicit_schur.cc radiation/rt_implicit_schur.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 turb/turb_driving.o: turb/turb_driving.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

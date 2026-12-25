@@ -2047,9 +2047,9 @@ GIZMO_GPU_FUNCTION double rt_photoion_chem_return_temperature(int i, double inte
 void rt_update_chemistry(void);
 void rt_get_sigma(void);
 void rt_write_chemistry_stats(void);
-#ifdef ML_NEURAL_POTENTIAL
-bool ml_rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
-                                       struct gas_cell_data *d_C_sub, const double *d_dt_phys);
+#ifdef RT_IMPLICIT_SCHUR_CORE
+bool rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                    struct gas_cell_data *d_C_sub, const double *d_dt_phys);
 #endif
 #endif
 

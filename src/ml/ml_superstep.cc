@@ -6827,7 +6827,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     (void)native_bins; (void)n_act;
     return;
 #endif
-#if defined(RADTRANSFER) && defined(COOLING) && defined(ML_COOLING_SOLVE_IN_HOST_LIBRARY)
+#if defined(RADTRANSFER) && defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     /* Host-library cooling (CHIMES/Grackle/SGChem) has no device scratch path: decline at compile time
      * before any per-window work or collectives. */
     (void)native_bins; (void)n_act;
