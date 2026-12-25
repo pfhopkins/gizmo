@@ -4224,6 +4224,12 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
                                         Kokkos::DefaultExecutionSpace *fg_exec,
                                         const double ctr[3], double r_cut, double dt_ref_in)
 {
+#ifdef RADTRANSFER
+    /* Under RADTRANSFER, ml_op_rt owns coupled multi-group M1 RT + thermochemistry (live Rad_E_gamma
+     * photoheating/photoionization); skip redundant non-RT cooling surrogate training. */
+    (void)comm; (void)topo_epoch; (void)fg_exec; (void)ctr; (void)r_cut; (void)dt_ref_in;
+    return true;
+#else
     std::vector<int> core_gas;
     for(int i = 0; i < N_gas; i++) {
         if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
@@ -4234,6 +4240,7 @@ static bool train_live_cooling_operator(MPI_Comm comm, uint64_t topo_epoch,
     return ml_op_cooling_train_on_cells(comm, topo_epoch, fg_exec,
                                         core_gas.empty() ? nullptr : core_gas.data(),
                                         (int)core_gas.size(), dt_ref_in);
+#endif
 }
 
 static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
@@ -4244,11 +4251,24 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
 {
     (void)r0_g;
     if(ng <= 0) {return true;}
+#ifdef RADTRANSFER
+    /* Under RADTRANSFER, ml_op_rt_solve_window_collective() owns coupled RT+cooling; pass pure
+     * hydro-only u_adiab_g forward with duc_out=0 so cooling is NEVER double-counted! */
+    (void)use_neural; (void)u0_g; (void)dt_w;
+    for(int g = 0; g < ng; g++) {
+        const int i = c->member_indices[(size_t)gas_slots[g]];
+        u1_out[g]  = std::max((double)All.MinEgySpec, u_adiab_g[g]);
+        duc_out[g] = 0.0;
+        if(ne1_out) {ne1_out[g] = (i >= 0 && i < N_gas) ? (double)CellP[i].Ne : 0.0;}
+    }
+    return true;
+#else
     std::vector<int> p_idx((size_t)ng, -1);
     for(int g = 0; g < ng; g++) {p_idx[(size_t)g] = c->member_indices[(size_t)gas_slots[g]];}
     return ml_op_cooling_eval_strang_batch(use_neural, p_idx.data(), ng,
                                            u0_g, u_adiab_g, dt_w, ML_SS_GAS_GAMMA,
                                            u1_out, duc_out, ne1_out);
+#endif
 }
 #endif /* COOLING */
 
@@ -8001,7 +8021,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                         core_pos_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].x1[d] : (double)P[i].Pos[d]);
                         core_vel_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].v1[d] : (double)P[i].Vel[d]);
                     }
-                    core_u_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].u1 : (double)CellP[i].InternalEnergy);
+                    const double u_hyd_only = (k < g_ss_ctx.open_props_local.size())
+                                            ? std::max((double)All.MinEgySpec,
+                                                       g_ss_ctx.open_props_local[k].u1 - g_ss_ctx.open_props_local[k].du_cool_signed)
+                                            : (double)CellP[i].InternalEnergy;
+                    core_u_end.push_back(u_hyd_only);
                 } else {
                     core_src_idx.push_back(i);
                 }
