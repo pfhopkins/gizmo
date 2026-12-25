@@ -8993,7 +8993,8 @@ void ml_cooling_refresh_cells(int n_cells, const int *p_idx)
 #endif
         double mu_g = 1.0, ne_g = DMAX(1.0e-12, (double)CellP[i].Ne);
         double nH0_g = 0.0, nHp_g = 0.0, nHe0_g = 0.0, nHep_g = 0.0, nHepp_g = 0.0;
-        const double T_cur = convert_u_to_temp(u_cur, CellP[i].Density * All.cf_a3inv, i,
+        const double T_cur = convert_u_to_temp(u_cur * UNIT_SPECEGY_IN_CGS,
+                                               CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS, i,
                                                &ne_g, &nH0_g, &nHp_g, &nHe0_g, &nHep_g, &nHepp_g,
                                                &mu_g, P, CellP);
         if(isfinite(ne_g) && ne_g >= 0.0) {CellP[i].Ne = ne_g;}
