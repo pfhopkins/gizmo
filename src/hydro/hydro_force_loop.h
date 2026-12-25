@@ -644,8 +644,10 @@ struct HydroForceSpec
                                               struct gas_cell_data *CellP_canon);
 
     /* Typed accumulator traversal shared by peer-rank merge (Mode B remote) and
-     * HIP edge-packed lane shuffles: additive for most fields, MAX for
-     * MaxSignalVel + MaxShockMachNumber + MaxKineticEnergyNgb. */
+     * HIP edge-packed/team lane shuffles: additive for most fields, MAX for
+     * MaxSignalVel + MaxShockMachNumber + MaxKineticEnergyNgb.
+     * Invariant: each AccumData field is visited independently and exactly once
+     * with src passed by value so aliasing dst == src in shuffle_merge_accum is exact. */
     template <typename Add, typename Max>
     KOKKOS_INLINE_FUNCTION
     static void combine_accum(AccumData& dst, const AccumData& src, Add add, Max max)
@@ -773,6 +775,17 @@ struct HydroForceSpec
     {
         const auto shuffle = [=](auto& lhs, auto rhs) { lhs = __shfl_down(rhs, stride, width); };
         combine_accum(dst, src, shuffle, shuffle);
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static void shuffle_merge_accum(AccumData& accum, int stride, int width, bool merge)
+    {
+        /* combine_accum passes src fields by value, so aliasing dst and src executes
+         * __shfl_down uniformly across all lanes before updating each field in place,
+         * avoiding a second AccumData live across the shuffle loop. */
+        combine_accum(accum, accum,
+            [=](auto& lhs, auto rhs) { const auto v = __shfl_down(rhs, stride, width); if(merge) { lhs += v; } },
+            [=](auto& lhs, auto rhs) { const auto v = __shfl_down(rhs, stride, width); if(merge && v > lhs) { lhs = v; } });
     }
 #endif
 };

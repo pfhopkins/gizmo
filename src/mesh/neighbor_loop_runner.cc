@@ -4284,6 +4284,38 @@ private:
  * row = csr_lookup[active_set[i]]. Passing active_set == nullptr selects the
  * former. Both index the staged actives and accumulators by i.
  */
+#if defined(__HIP_DEVICE_COMPILE__)
+/* Shared HIP zero-LDS register-shuffle row reducer for HydroForceSpec, used by both
+ * NlrModeATeamPairKernel (width = team_size) and NlrModeAPackedTeamPairKernel
+ * (width = blockDim.x, contiguous power-of-2 sub-wavefront <= warpSize). */
+template <typename Spec, typename DeviceCtx>
+KOKKOS_INLINE_FUNCTION
+static void nlr_hip_hydro_reduce_row(const DeviceCtx& ctx,
+                                     const typename Spec::ActiveData& a,
+                                     const int *neighbors, int64_t start, int row_len,
+                                     typename Spec::AccumData& out,
+                                     const typename Spec::CallScalars& cs,
+                                     const struct GxMotionTargetSet& motion_targets,
+                                     int lane, int width)
+{
+    typename Spec::AccumData lane_accum;
+    Spec::zero_accum(lane_accum);
+    for(int nn = lane; nn < row_len; nn += width) {
+        typename Spec::ScatterData s{};
+        IdentitySidecar id{};
+        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {
+            gx_motion_target_mark(motion_targets, neighbors[start + nn]);
+        }
+        typename Spec::NeighborData nb = Spec::load_neighbor(ctx, neighbors[start + nn], id, a);
+        Spec::pair_kernel(a, nb, lane_accum, s, cs);
+    }
+    for(int stride = width >> 1; stride > 0; stride >>= 1) {
+        Spec::shuffle_merge_accum(lane_accum, stride, width, lane < stride);
+    }
+    if(lane == 0) { out = lane_accum; }
+}
+#endif
+
 template <typename Spec, typename DeviceCtx>
 struct NlrModeATeamPairKernel {
     using ActiveData   = typename Spec::ActiveData;
@@ -4329,6 +4361,9 @@ struct NlrModeATeamPairKernel {
         if constexpr (std::is_same_v<Spec, GradientsSpec>) {
             Spec::template reduce_row<false>(a, ctx, neighbors + start, row_len,
                                               d_accums[out_idx], team.team_rank(), team.team_size());
+        } else if constexpr (std::is_same_v<Spec, HydroForceSpec>) {
+            nlr_hip_hydro_reduce_row<Spec>(ctx, a, neighbors, start, row_len, d_accums[out_idx],
+                                           cs, motion_targets, team.team_rank(), team.team_size());
         } else
 #endif
         {
@@ -4439,6 +4474,9 @@ struct NlrModeAPackedTeamPairKernel {
             if constexpr (std::is_same_v<Spec, GradientsSpec>) {
                 Spec::template reduce_row<true>(a, ctx, neighbors + start, row_len,
                                                   d_accums[out_idx], threadIdx.x, blockDim.x);
+            } else if constexpr (std::is_same_v<Spec, HydroForceSpec>) {
+                nlr_hip_hydro_reduce_row<Spec>(ctx, a, neighbors, start, row_len, d_accums[out_idx],
+                                               cs, motion_targets, threadIdx.x, blockDim.x);
             } else
 #endif
             {
@@ -4486,11 +4524,14 @@ static int nlr_mode_a_packed_rows_per_wg(const NlrModeAPackedTeamPairKernel<Spec
 #if defined(KOKKOS_ENABLE_HIP)
 constexpr int nlr_edge_wave = 64;
 constexpr size_t nlr_edge_partial_cap = 45 * 1024 * 1024;
-/* Each team launches one wave. For larger accumulators, use a wider declared
- * workgroup to limit the VGPR allocation and leave space for AGPRs. */
+/* Each team launches one wave. For larger accumulators (>280 B, e.g. M13
+ * 648 B HydroForceSpec and TransportGradientsSpec), LaunchBounds<64, 1>
+ * unlocks the full gfx90a VGPR+AGPR file (zero VGPR spills; 0 B private for
+ * TransportGradientsSpec and 2056->872 B for M13 HydroForceSpec) while
+ * keeping LaunchBounds<64, 2> for <=280 B accumulators (CAAR). */
 template <typename AccumData>
 using NlrModeAEdgePolicy = Kokkos::TeamPolicy<
-    Kokkos::LaunchBounds<(sizeof(AccumData) > 280 ? 768 : nlr_edge_wave), 2>>;
+    Kokkos::LaunchBounds<nlr_edge_wave, (sizeof(AccumData) > 280 ? 1 : 2)>>;
 
 /* Bound the resident shuffle state by the hydro accumulators in the CAAR
  * (280 B) and M13 (648 B) configurations. GradientsSpec (760 B on M13) uses
@@ -4570,10 +4611,10 @@ struct NlrModeAEdgePackedPairKernel {
             const bool merge = valid && (lane_in_segment & (2 * stride - 1)) == 0 &&
                                stride < available && lane + stride < nlr_edge_wave;
             if(!__any(merge)) {break;}
-            AccumData rhs;
             if constexpr(std::is_same_v<Spec, HydroForceSpec>) {
-                Spec::shuffle_accum(rhs, accum, stride, nlr_edge_wave);
+                Spec::shuffle_merge_accum(accum, stride, nlr_edge_wave, merge);
             } else {
+                AccumData rhs;
                 const auto *src = reinterpret_cast<const char *>(&accum);
                 auto *dst = reinterpret_cast<char *>(&rhs);
 #pragma unroll
@@ -4583,8 +4624,8 @@ struct NlrModeAEdgePackedPairKernel {
                     word = __shfl_down(word, stride, nlr_edge_wave);
                     __builtin_memcpy(dst + byte, &word, sizeof(word));
                 }
+                if(merge) {Spec::merge_accum(accum, rhs);}
             }
-            if(merge) {Spec::merge_accum(accum, rhs);}
         }
         if(valid && lane_in_segment == 0) {
             if(row_start < wave_start) {partials[wave] = accum;}
@@ -4634,8 +4675,10 @@ struct NlrModeAEdgeFixup {
 template <typename Spec, typename DeviceCtx>
 static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename Spec::ActiveData *actives,
     typename Spec::AccumData *accums, const int64_t *offsets, const int *neighbors,
-    int rows, int64_t base_edge, int64_t edges, const typename Spec::CallScalars &cs)
+    int rows, int64_t base_edge, int64_t edges, const typename Spec::CallScalars &cs,
+    bool defer_fence = false, bool *fence_deferred_out = nullptr)
 {
+    if(fence_deferred_out) {*fence_deferred_out = false;}
     using AccumData = typename Spec::AccumData;
     constexpr int64_t nlr_edge_min_edges = 256;
     if(rows < 1 || edges < nlr_edge_min_edges) {return false;}
@@ -4697,20 +4740,25 @@ static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename S
             }
             edge_off += (int64_t)slice_edges;
         }
-        exec.fence("nlr_edge_pack");
-        if(!launch_err) {
-            gizmo_gpu_check_last_error("nlr_edge_pair", (int)std::min<int64_t>(total_waves, (int64_t)INT_MAX), -1);
-            if(ThisTask == 0) {
-                nlr_edge_edges += edges;
-                nlr_edge_waves += total_waves;
-                if(report) {
-                    if(split_rows >= 0) {
-                        printf("..nlr_edge_pack rank0 calls=%lld edges=%lld waves=%lld split_rows=%d (sampled call) rev_skip_hits=%lld\n",
-                               nlr_edge_calls, nlr_edge_edges, nlr_edge_waves, split_rows, nlr_reverse_skip_hits());
-                    } else {
-                        printf("..nlr_edge_pack rank0 calls=%lld edges=%lld waves=%lld split_rows=n/a (sampled call) rev_skip_hits=%lld\n",
-                               nlr_edge_calls, nlr_edge_edges, nlr_edge_waves, nlr_reverse_skip_hits());
-                    }
+        const bool do_defer = defer_fence && single_slice && !(report && single_slice);
+        if(launch_err || !do_defer) {
+            exec.fence("nlr_edge_pack");
+            if(!launch_err) {
+                gizmo_gpu_check_last_error("nlr_edge_pair", (int)std::min<int64_t>(total_waves, (int64_t)INT_MAX), -1);
+            }
+        } else if(fence_deferred_out) {
+            *fence_deferred_out = true;
+        }
+        if(!launch_err && ThisTask == 0) {
+            nlr_edge_edges += edges;
+            nlr_edge_waves += total_waves;
+            if(report) {
+                if(split_rows >= 0) {
+                    printf("..nlr_edge_pack rank0 calls=%lld edges=%lld waves=%lld split_rows=%d (sampled call) rev_skip_hits=%lld\n",
+                           nlr_edge_calls, nlr_edge_edges, nlr_edge_waves, split_rows, nlr_reverse_skip_hits());
+                } else {
+                    printf("..nlr_edge_pack rank0 calls=%lld edges=%lld waves=%lld split_rows=n/a (sampled call) rev_skip_hits=%lld\n",
+                           nlr_edge_calls, nlr_edge_edges, nlr_edge_waves, nlr_reverse_skip_hits());
                 }
             }
         }
@@ -4759,11 +4807,12 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
             target = (Spec::search_mode == MODE_B_SEARCH_ONEWAY)
                      ? NLR_TEAM_WIDTH_ONEWAY : NLR_TEAM_WIDTH_SYMMETRIC;
 #if defined(KOKKOS_ENABLE_HIP)
-            /* On HIP, GradientsSpec uses grouped register-shuffle reduce_row (zero
-             * accumulator LDS). When the caller supplies CSR counts (run_mode_a),
-             * exempt it from the LDS fat-accumulator clamp so it follows degree-adaptive
-             * width selection (width 32 for avg_deg<=36, width 64 for high-degree rows). */
-            const bool fat_accum_uses_lds = !(std::is_same_v<Spec, GradientsSpec> && num_active > 0 && total_pairs >= 0);
+            /* On HIP, GradientsSpec (reduce_row) and HydroForceSpec (shuffle_merge_accum)
+             * use register-shuffle reductions with zero accumulator LDS. When the caller
+             * supplies CSR counts (run_mode_a), exempt them from the LDS fat-accumulator
+             * clamp so they follow degree-adaptive width selection. */
+            const bool fat_accum_uses_lds = !((std::is_same_v<Spec, GradientsSpec> || std::is_same_v<Spec, HydroForceSpec>)
+                                              && num_active > 0 && total_pairs >= 0);
 #else
             constexpr bool fat_accum_uses_lds = true;
 #endif
@@ -4803,7 +4852,7 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
 #endif
         }
 #if defined(KOKKOS_ENABLE_HIP)
-        if constexpr (std::is_same_v<Spec, GradientsSpec>) {
+        if constexpr (std::is_same_v<Spec, GradientsSpec> || std::is_same_v<Spec, HydroForceSpec>) {
             target = std::min(target, Kokkos::HIP::hip_device_prop().warpSize);
         }
 #endif
@@ -5468,6 +5517,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
          * same stream and owns the fence + device error check. Catch Kokkos launch/fence
          * exceptions so cleanup and caller-side collective ghost hooks always execute. */
         int launch_exc = 0;
+        bool edge_fence_pending = false;
         particle_arena::DevicePhase pair_phase{};
         if constexpr (std::is_same_v<Spec, HydroForceSpec> || std::is_same_v<Spec, GradientsSpec>
 #ifdef MHD_CONSTRAINED_GRADIENT
@@ -5557,8 +5607,11 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                             bounds_ok = (chunk_base_edge >= 0 && chunk_edges >= 0);
                         }
                         if(bounds_ok) {
+                            const bool edge_defer_fence = nlr_spec_has_device_writeback_v<Spec>
+                                && use_device_writeback && gnl_borrowed && !gizmo_gpu_memory_is_host_coherent();
                             edge_packed = nlr_mode_a_launch_edge_packed<Spec>(ctx, d_actives, d_accums,
-                                offsets + c0, neighbors, n, chunk_base_edge, chunk_edges, cs);
+                                offsets + c0, neighbors, n, chunk_base_edge, chunk_edges, cs,
+                                edge_defer_fence, &edge_fence_pending);
                         }
                     }
                 }
@@ -5618,6 +5671,7 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
             }
         } catch(const std::exception &) {
             launch_exc = 1;
+            edge_fence_pending = false;
             try { Kokkos::fence("run_mode_a_launch_err"); }
             catch(const std::exception &e) {
                 char fmsg[256];
@@ -5627,8 +5681,19 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
             gizmo_request_controlled_stop(7711, "run_mode_a: device staging or pair kernel launch failed",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
+        /* Invariant when edge_fence_pending: no host acquire on pair_phase field groups
+         * occurs between device_end(pair_phase) and modea_dev_wb (or the stop fence below). */
         if(pair_phase.p) {particle_arena::device_end(pair_phase);}
         if(launch_exc || gizmo_controlled_stop_local_reason() != NULL) {
+            if(edge_fence_pending) {
+                try { Kokkos::fence("nlr_edge_pack_deferred_stop"); }
+                catch(const std::exception &e) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "run_mode_a: deferred edge-pack stop fence failed: %s", e.what());
+                    gizmo_fatal_hard_exit_reviewed(7711, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                }
+                edge_fence_pending = false;
+            }
             break;
         }
         /* Optional device-direct writeback: Spec consumes d_accums directly in
@@ -5641,8 +5706,13 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                 try {
                     Spec::apply_active_writeback_device(args, d_active_idx + c0, c0, n, d_accums, P_gpu, CellP_gpu);
                     Kokkos::fence("modea_dev_wb");
+                    edge_fence_pending = false;
+                    if(gizmo_gpu_check_last_error(Spec::loop_name, n, c0)) {
+                        dwb_err = 1;
+                    }
                 } catch(const std::exception &) {
                     dwb_err = 1;
+                    edge_fence_pending = false;
                     try { Kokkos::fence("modea_dev_wb_err"); }
                     catch(const std::exception &e) {
                         char fmsg[256];
@@ -5765,8 +5835,9 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
     }
 
 
-    /* Cleanup. Both pair kernel and optional accum DMA have already fenced on the
-     * default execution space, so d_accums / d_actives release unfenced. */
+    /* Cleanup. Pair kernel, optional accum DMA, and deferred edge-pack device writeback
+     * have all fenced on the default execution space (via pair fence, modea_dev_wb, or
+     * nlr_edge_pack_deferred_stop), so d_accums / d_actives release unfenced. */
     if(use_device_writeback) {
         gizmo_gpu_free_device_unfenced(d_accums);
     } else if(accum_in_device_hbm) {

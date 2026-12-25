@@ -197,6 +197,17 @@ static inline size_t ngl_alloc_rounded_bytes(size_t b)
     return b;
 }
 
+/* Non-evicting HBM headroom probe for purely optional scratch buffers (e.g. trim_keep):
+ * avoids triggering gizmo_device_has_room()'s global idle-pool trim/fence after a required
+ * preflight has already passed. */
+static bool ngl_optional_device_fits_no_trim(size_t bytes, double fraction)
+{
+    size_t free_bytes = 0, total_bytes = 0;
+    if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return true;}
+    free_bytes += gizmo_gpu_device_cache_bytes();
+    return (double)bytes <= fraction * (double)free_bytes;
+}
+
 template <typename T>
 static bool mode_b_pool_grow_measured(T *&ptr, size_t &cap, size_t need, const char *lbl)
 {
@@ -8545,7 +8556,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         const bool want_slice_mode = !gizmo_gpu_default_space_is_host()
             && max_pairs < 0 && fit_sources == nullptr
             && d_radii != nullptr && d_source_pos != nullptr
-            && num_active >= 1 && num_active <= 64
+            && num_active >= 1 && num_active <= 256
             && enabled_tiles >= 64;
         if(want_slice_mode) {
             auto max_seg_depth = [](int ntiles) {
@@ -8855,6 +8866,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         const int64_t chain_pcap = (gnl->neighbors && gnl->pair_capacity >= 64)
                             ? std::min(gnl->pair_capacity, kSliceChainCapPairs) : 0;
                         bool can_slice_chain = false;
+                        bool want_slice_keep = false;
 #ifndef GHOST_WRITE_DETECTOR
                         if(recycle_csr && gnl->neighbors && gnl->pair_capacity >= 64
                            && need_trim_sl && !callers_array && P_shared == P
@@ -8875,12 +8887,19 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                     if(!pool.trim_spare || pool.trim_spare_cap < chain_pcap) {b += ngl_alloc_rounded_bytes((size_t)chain_pcap * sizeof(int));}
                                     return b;
                                 };
+                                auto calc_keep_add = [&]() -> size_t {
+                                    return (!pool.trim_keep || pool.trim_keep_cap < (size_t)chain_pcap)
+                                        ? ngl_alloc_rounded_bytes((size_t)chain_pcap * sizeof(unsigned char)) : 0u;
+                                };
                                 size_t add_b = calc_add();
                                 bool pre_ok = (add_b == 0) || (gizmo_device_has_room(add_b, 0.25) != 0);
                                 if(pre_ok && add_b > 0) {
                                     const size_t post_b = calc_add();
                                     if(post_b > add_b) {pre_ok = (gizmo_device_has_room(post_b, 0.25) != 0);}
                                 }
+                                const size_t keep_add_b = pre_ok ? calc_keep_add() : 0u;
+                                want_slice_keep = pre_ok && keep_add_b > 0
+                                    && ngl_optional_device_fits_no_trim(calc_add() + keep_add_b, 0.25);
                                 const bool drift_still_warm = !need_drift_sl || (num_total > 0
                                     && pool.drift_seen && pool.drift_seen_cap >= (size_t)num_total
                                     && pool.drift_behind && pool.drift_behind_cap >= (size_t)num_total
@@ -8930,6 +8949,15 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                     pool.trim_spare = (int *)ns_sp.release();
                                     pool.trim_spare_cap = chain_pcap;
                                 } else {bufs_ok = false;}
+                            }
+                            if(bufs_ok && want_slice_keep && (!pool.trim_keep || pool.trim_keep_cap < (size_t)chain_pcap)) {
+                                NglScopedDevFree nm_g;
+                                nm_g.ptr = gizmo_gpu_alloc_device((size_t)chain_pcap * sizeof(unsigned char), "ngl_trim_keep");
+                                if(nm_g.ptr) {
+                                    if(pool.trim_keep) {slice_exec.fence("ngl_trim_keep_grow"); gizmo_gpu_free_device_unfenced(pool.trim_keep);}
+                                    pool.trim_keep = (unsigned char *)nm_g.release();
+                                    pool.trim_keep_cap = (size_t)chain_pcap;
+                                }
                             }
                             if(!bufs_ok) {
                                 ch_trim_guard.release();
@@ -9557,12 +9585,19 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 if(!pool.trim_spare || pool.trim_spare_cap < pcap) {b += ngl_alloc_rounded_bytes((size_t)pcap * sizeof(int));}
                 return b;
             };
+            auto calc_chain_keep_add = [&]() -> size_t {
+                return (!pool.trim_keep || pool.trim_keep_cap < (size_t)pcap)
+                    ? ngl_alloc_rounded_bytes((size_t)pcap * sizeof(unsigned char)) : 0u;
+            };
             size_t add_b = calc_chain_add();
             bool preflight_ok = (add_b == 0) || (gizmo_device_has_room(add_b, 0.25) != 0);
             if(preflight_ok && add_b > 0) {
                 const size_t post_b = calc_chain_add();
                 if(post_b > add_b) {preflight_ok = (gizmo_device_has_room(post_b, 0.25) != 0);}
             }
+            const size_t keep_add_b = preflight_ok ? calc_chain_keep_add() : 0u;
+            const bool want_chain_keep = preflight_ok && keep_add_b > 0
+                && ngl_optional_device_fits_no_trim(calc_chain_add() + keep_add_b, 0.25);
             /* Re-verify warm drift tags after potential reclaim during preflight. */
             const bool drift_still_warm = !need_drift_ch || (num_total > 0
                 && pool.drift_seen && pool.drift_seen_cap >= (size_t)num_total
@@ -9604,6 +9639,17 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         pool.trim_spare = (int *)ns_sp.release();
                         pool.trim_spare_cap = pcap;
                     } else {bufs_ok = false;}
+                }
+                /* Optional 1 B/pair trim_keep mask: avoids re-reading P_dev[j] in ngb_trim_compact.
+                 * Fail-soft to nullptr if HBM is tight or allocation declines. */
+                if(bufs_ok && want_chain_keep && (!pool.trim_keep || pool.trim_keep_cap < (size_t)pcap)) {
+                    NglScopedDevFree nm_g;
+                    nm_g.ptr = gizmo_gpu_alloc_device((size_t)pcap * sizeof(unsigned char), "ngl_trim_keep");
+                    if(nm_g.ptr) {
+                        if(pool.trim_keep) {exec.fence("ngl_trim_keep_grow"); gizmo_gpu_free_device_unfenced(pool.trim_keep);}
+                        pool.trim_keep = (unsigned char *)nm_g.release();
+                        pool.trim_keep_cap = (size_t)pcap;
+                    }
                 }
                 if(bufs_ok) {
                     /* Pre-warm overflow pool ahead of ngb_offsets_scan so growth never fences mid-chain. */
@@ -14125,8 +14171,13 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             bool dfs_fanout_launched = false;
             if(!gizmo_gpu_default_space_is_host() && nb <= 16384) {
                 using ExecSpace = Kokkos::DefaultExecutionSpace;
+#if defined(KOKKOS_ENABLE_HIP)
+                using RecvFanoutPolicy = Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<64, 2>>;
+#else
+                using RecvFanoutPolicy = Kokkos::TeamPolicy<ExecSpace>;
+#endif
                 using ScratchI = Kokkos::View<int *, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-                using TeamMember = Kokkos::TeamPolicy<ExecSpace>::member_type;
+                using TeamMember = typename RecvFanoutPolicy::member_type;
                 constexpr int kRecvFanoutLdsInts = 213; /* 8+8 lvl1 + 64+64 work + 64 leaf + 5 meta */
                 const size_t fanout_sh = ScratchI::shmem_size(kRecvFanoutLdsInts);
                 const auto dfs_team_fn = KOKKOS_LAMBDA(const TeamMember &team) {
@@ -14266,7 +14317,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 int fanout_max = s_recv_fanout_team_max;
                 if(fanout_max < 0) {
                     try {
-                        Kokkos::TeamPolicy<ExecSpace> ppol(recv_exec, 1, 64, 1);
+                        RecvFanoutPolicy ppol(recv_exec, 1, 64, 1);
                         if((size_t)ppol.scratch_size_max(0) >= fanout_sh) {
                             ppol.set_scratch_size(0, Kokkos::PerTeam(fanout_sh));
                             const int mt = ppol.team_size_max(dfs_team_fn, Kokkos::ParallelForTag());
@@ -14280,10 +14331,14 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                         s_recv_fanout_team_max = 0;
                     }
                 }
+#if defined(KOKKOS_ENABLE_HIP)
+                const int want_team = 64;
+#else
                 const int want_team = (nb <= 64) ? 64 : 32;
+#endif
                 const int use_team = (fanout_max >= want_team) ? want_team : (fanout_max >= 32 ? 32 : 0);
                 if(use_team >= 32) {
-                    Kokkos::TeamPolicy<ExecSpace> fpol(recv_exec, nb * NODELISTLENGTH, use_team, 1);
+                    RecvFanoutPolicy fpol(recv_exec, nb * NODELISTLENGTH, use_team, 1);
                     fpol.set_scratch_size(0, Kokkos::PerTeam(fanout_sh));
                     Kokkos::parallel_for("gx_recv_direct_dfs_team", fpol, dfs_team_fn);
                     dfs_fanout_launched = true;
@@ -14506,7 +14561,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     slot_lease.ptr = g_gx_recv_pool.acquire_send_slots((size_t)chain_lds_cap);
                     if(slot_lease.ptr) {
                         const int chain_hint = (int)std::max<int64_t>(256,
-                            std::min<int64_t>(65536, (int64_t)nb * NODELISTLENGTH * 8));
+                            std::min<int64_t>(16384, (int64_t)nb * 16));
                         const int drift_hint = (int)std::max<int64_t>(256,
                             std::min<int64_t>(16384, (int64_t)nb * 2));
                         bool chain_refused = false;
