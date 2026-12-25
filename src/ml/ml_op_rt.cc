@@ -706,6 +706,15 @@ static void rt_apply_compact_source_injection(struct particle_data *P_sub,
  *      using updated Rad_Kappa, re-emits absorbed UV into IR, and eliminates post-injection H0 spikes!
  * When absorption=0 and sources=0 (Test D), two half-kicks apply (0.5+0.5)*Dt_Rad_E_gamma*dt with machine-precision
  * conservation. */
+static void rt_apply_compact_kick_and_refresh(struct particle_data *P_sub,
+                                              struct gas_cell_data *C_sub,
+                                              int n_core,
+                                              const std::vector<uint8_t> &active_mask,
+                                              const std::vector<double> &cell_dt,
+                                              bool refresh_all_kappas,
+                                              double *dv_rad_accum,
+                                              double *floor_added_band);
+
 ML_RT_NOINLINE
 static bool rt_strang_kick_source_cool_kick(struct particle_data *P_sub,
                                             struct gas_cell_data *C_sub,
