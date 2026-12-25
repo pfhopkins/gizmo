@@ -1237,9 +1237,10 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
     bool ok = true;
 #if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
     {
+        /* Do NOT zero cc_mhd_accum_tot here: if projection fails afterward, rollback
+         * recovery needs the accumulated cross-cut flux intact (cleared only at commit/close). */
         double loc_m[5] = {c->cc_mhd_accum_tot[0], c->cc_mhd_accum_tot[1],
                            c->cc_mhd_accum_tot[2], c->cc_mhd_accum_tot[3], 0.0};
-        for(int q = 0; q < 4; q++) {c->cc_mhd_accum_tot[q] = 0.0;}
         std::vector<int> gas_idx_m;
         gas_idx_m.reserve(c->member_indices.size());
         for(int i : c->member_indices) {
@@ -2376,7 +2377,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
                 c->cc_mhd_glob, c->open_v_gas_committed)) {
             return false;
         }
-        for(int q = 0; q < 4; q++) {c->cc_mhd_glob[q] = 0.0;}
+        for(int q = 0; q < 4; q++) {c->cc_mhd_glob[q] = 0.0; c->cc_mhd_accum_tot[q] = 0.0;}
         c->open_mhd_cc_demag_glob = 0.0;
         c->open_mhd_res = MlMhdWindowResult{};
 #endif
@@ -4131,8 +4132,9 @@ static void ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_
         if(c->cc_mhd_uvm) {for(int q = 0; q < 4; q++) {c->cc_mhd_uvm[q] = 0.0;}}
         for(int q = 0; q < 4; q++) {c->cc_mhd_accum_tot[q] = 0.0; c->cc_mhd_glob[q] = 0.0;}
         c->open_v_gas_committed = 0.0;
-        c->cc_rad_prepared = 0;
+        c->open_mhd_cc_demag_glob = 0.0;
 #endif
+        c->cc_rad_prepared = 0;
 #if defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
         if(!c->cc_rad_uvm && N_RT_FREQ_BINS > 0) {
             c->cc_rad_uvm = (double *)gizmo_gpu_alloc_shared((size_t)N_RT_FREQ_BINS * sizeof(double), "ml_ss_cc_rad");
@@ -8369,10 +8371,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 g_ss_ctx.open_prop_xc1[0], g_ss_ctx.open_prop_xc1[1], g_ss_ctx.open_prop_xc1[2]
             };
             const bool allow_orb_ind = (g_ss_ctx.window_rt_subhydro == 0 && g_ss_ctx.open_gas_sp.valid != 0);
+            /* Only admit core-only HLLD when there is no continuous exterior gas cut (closed boundary faces) */
+            const bool hlld_closed_cut = (g_ss_ctx.window_continuous_gas_cut == 0);
             const bool mhd_ok = ml_op_mhd_solve_window_collective(
                 MPI_COMM_WORLD, dt_phys,
                 g_ss_ctx.open_prop_xc0, g_ss_ctx.open_prop_vc0, xc1_mhd,
-                g_ss_ctx.mp_gas_state.disk_axis, R_CUT,
+                g_ss_ctx.mp_gas_state.disk_axis, hlld_closed_cut ? R_CUT : -1.0,
                 g_ss_ctx.open_gas_sp, allow_orb_ind,
                 mhd_gas_idx.empty() ? nullptr : mhd_gas_idx.data(), (int)mhd_gas_idx.size(),
                 mhd_pos_end.empty() ? nullptr : mhd_pos_end.data(),

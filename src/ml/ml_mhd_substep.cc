@@ -712,22 +712,26 @@ static bool run_hlld_gpu_interior(const std::vector<MhdCellState> &cells_init,
                     return;
                 }
 
-                /* Advance hydro-only twin for exact Lorentz delta extraction */
+                /* Advance hydro-only twin for exact Lorentz delta extraction (fail-closed) */
                 MhdCellState ch = d_hyd(i);
                 const int ho = 5 * i;
                 const double Eh_old = ch.mass * (ch.u + 0.5 * v_n2(ch.vel));
                 const Vec3d Ph_new  = v_add(v_mul(ch.vel, ch.mass), {d_hacc(ho + 0), d_hacc(ho + 1), d_hacc(ho + 2)});
                 const double volh   = ch.vol + d_hacc(ho + 4);
-                if(volh > 0.1 * ch.vol && isfinite(volh)) {
-                    const Vec3d vh_new = v_mul(Ph_new, 1.0 / ch.mass);
-                    const double uh_new = (Eh_old + d_hacc(ho + 3) - 0.5 * ch.mass * v_n2(vh_new)) / ch.mass;
-                    if(uh_new >= u_floor && isfinite(uh_new)) {
-                        ch.vel = vh_new;
-                        ch.u   = uh_new;
-                        ch.vol = volh;
-                        d_hyd(i) = ch;
-                    }
+                if(!(volh > 0.1 * ch.vol) || !isfinite(volh)) {
+                    da.fail_code = 1;
+                    return;
                 }
+                const Vec3d vh_new = v_mul(Ph_new, 1.0 / ch.mass);
+                const double uh_new = (Eh_old + d_hacc(ho + 3) - 0.5 * ch.mass * v_n2(vh_new)) / ch.mass;
+                if(!(uh_new >= u_floor) || !isfinite(uh_new)) {
+                    da.fail_code = 1;
+                    return;
+                }
+                ch.vel = vh_new;
+                ch.u   = uh_new;
+                ch.vol = volh;
+                d_hyd(i) = ch;
 
                 c.vel  = v_new;
                 c.u    = u_new;
@@ -829,8 +833,8 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     const double u_floor   = std::max(1.0e-12, (double)All.MinEgySpec);
 #ifdef DIVBCLEANING_DEDNER
     const int    en_ded   = 1;
-    const double par_sig  = (All.DivBcleanParabolicSigma  > 0.0) ? (double)All.DivBcleanParabolicSigma  : 0.2;
-    const double hyp_sig  = (All.DivBcleanHyperbolicSigma > 0.0) ? (double)All.DivBcleanHyperbolicSigma : 1.0;
+    const double par_sig  = (All.DivBcleanParabolicSigma  >= 0.0) ? (double)All.DivBcleanParabolicSigma  : 0.2;
+    const double hyp_sig  = (All.DivBcleanHyperbolicSigma >  0.0) ? (double)All.DivBcleanHyperbolicSigma : 1.0;
 #else
     const int    en_ded   = 0;
     const double par_sig  = 0.2;
@@ -901,7 +905,8 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     const double glob_max_rate    = std::max(glob_max3[1], hyp_sig * glob_max3[2] / std::max(1.0e-30, glob_h_min));
     const double est_substeps     = dt_w * glob_max_rate / ML_MHD_HLLD_CFL;
 
-    const bool try_hlld = (n_core_glob <= ML_MHD_HLLD_MAX_CORE &&
+    const bool try_hlld = (r_cut > 0.0 &&
+                           n_core_glob <= ML_MHD_HLLD_MAX_CORE &&
                            glob_max_reldisp <= ML_MHD_HLLD_MAX_RELDISP &&
                            est_substeps <= (double)ML_MHD_HLLD_MAX_SUBSTEPS);
 
@@ -1073,8 +1078,11 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
         }
     }
 
-    /* Orbital Lagrangian frozen-in co-rotation + cylindrical midpoint shear induction */
-    if(!allow_orbital_induction || !sp_gas.valid || !core_pos_end) {
+    /* Collective guard: NEVER branch before collectives on rank-local pointer core_pos_end! */
+    const int loc_pos_ok = (n_core_gas_loc == 0 || core_pos_end != nullptr) ? 1 : 0;
+    int glob_pos_ok = 0;
+    MPI_Allreduce(&loc_pos_ok, &glob_pos_ok, 1, MPI_INT, MPI_LAND, comm);
+    if(!allow_orbital_induction || !sp_gas.valid || !glob_pos_ok) {
         g_mhd_stats.vetoes++;
         return false;
     }
@@ -1083,6 +1091,25 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     const double ez_n = sqrt(ez[0] * ez[0] + ez[1] * ez[1] + ez[2] * ez[2]);
     if(ez_n > 1.0e-12) { ez[0] /= ez_n; ez[1] /= ez_n; ez[2] /= ez_n; }
     else               { ez[0] = 0.0; ez[1] = 0.0; ez[2] = 1.0; }
+
+    /* Collective global disk spin sign along disk_axis (never flipped per-particle) */
+    double loc_lz = 0.0;
+    for(int g = 0; g < n_core_gas_loc; g++) {
+        const int i = core_gas_idx[g];
+        const double rx = (double)P[i].Pos[0] - x_c0[0];
+        const double ry = (double)P[i].Pos[1] - x_c0[1];
+        const double rz = (double)P[i].Pos[2] - x_c0[2];
+        const double vx = (double)P[i].Vel[0] - v_c0[0];
+        const double vy = (double)P[i].Vel[1] - v_c0[1];
+        const double vz = (double)P[i].Vel[2] - v_c0[2];
+        const double lx = ry * vz - rz * vy;
+        const double ly = rz * vx - rx * vz;
+        const double lz = rx * vy - ry * vx;
+        loc_lz += (double)P[i].Mass * (lx * ez[0] + ly * ez[1] + lz * ez[2]);
+    }
+    double glob_lz = 0.0;
+    MPI_Allreduce(&loc_lz, &glob_lz, 1, MPI_DOUBLE, MPI_SUM, comm);
+    const double sgn_om_glob = (glob_lz >= 0.0) ? 1.0 : -1.0;
 
     res_out.core_keys = loc_keys;
     res_out.vb_new.assign((size_t)n_core_gas_loc * 3u, 0.0);
@@ -1097,7 +1124,7 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
      * non-axisymmetric fluctuations use the exact bounded epicyclic integral sin(om*dt)/om. */
     constexpr int NS_MHD = 24;
     double loc_lr_min = 1.0e30, loc_lr_max = -1.0e30;
-    const double r_eps = 1.0e-12 * std::max(1.0e-6, r_cut);
+    const double r_eps = 1.0e-12 * std::max(1.0e-6, fabs(r_cut));
     for(int g = 0; g < n_core_gas_loc; g++) {
         const int i = core_gas_idx[g];
         const double rx = (double)P[i].Pos[0] - x_c0[0];
@@ -1207,7 +1234,6 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
             Kokkos::RangePolicy<MhdExecSpace>(exec, 0, n_core_gas_loc),
             KOKKOS_LAMBDA(const int g, int &bad_acc) {
                 const double r0x = d_in(g, 0), r0y = d_in(g, 1), r0z = d_in(g, 2);
-                const double v0x = d_in(g, 3), v0y = d_in(g, 4), v0z = d_in(g, 5);
                 const double r1x = d_in(g, 6), r1y = d_in(g, 7), r1z = d_in(g, 8);
                 const double B0x = d_in(g, 9), B0y = d_in(g, 10), B0z = d_in(g, 11);
                 const double vol = d_in(g, 12);
@@ -1251,8 +1277,7 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                     if(om > 1.0e-30) {
                         shear_mag = (R_mid * d2phi_dr2 - dphi_dr) / (2.0 * R_mid * om);
                     }
-                    const double vphi0 = v0x * ep0x + v0y * ep0y + v0z * ep0z;
-                    const double sgn_om = (vphi0 >= 0.0) ? 1.0 : -1.0;
+                    const double sgn_om = sgn_om_glob;
 
                     /* Exact split: secular m=0 axisymmetric winding + bounded epicyclic m!=0 integral */
                     const double dVBp_sec  = sgn_om * shear_mag * dt_w * vbr_ax;
@@ -1262,9 +1287,10 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                     if(vbm_ax > 1.0e-30 && fabs(dVBp_sec) > shear_max * vbm_ax) {
                         bad_acc += 1;
                     }
+                    /* Fail closed on magnetically dominated cores (beta < 2.0 => Emag > 0.5*Eth/(gamma-1)) */
                     const double Emag0 = 0.5 * (VB0_mag * VB0_mag) / vol;
-                    const double Eth0  = mi * ui;
-                    if(Emag0 > 2.0 * Eth0 && vbm_ax > 1.0e-30 && fabs(vbr_ax) > 0.1 * vbm_ax) {
+                    const double Pgas0_V = (gamma_val - 1.0) * mi * ui;
+                    if(Emag0 > 0.5 * Pgas0_V) {
                         bad_acc += 1;
                     }
 
@@ -1368,7 +1394,7 @@ bool ml_op_mhd_apply_window_commit(const int *p_idx, int ng,
     if(!mhd_res || !mhd_res->valid) { return false; }
     if(mhd_res->n_local_gas != ng || (int)mhd_res->core_keys.size() != ng) { return false; }
 
-    /* Key-verify every committed member before mutating any CellP state */
+    /* Pre-validate EVERY key and finite value BEFORE mutating any CellP state (no partial writes) */
     for(int g = 0; g < ng; g++) {
         const int i = p_idx[g];
         if(i < 0 || i >= N_gas || P[i].Type != 0) { return false; }
@@ -1377,13 +1403,19 @@ bool ml_op_mhd_apply_window_commit(const int *p_idx, int ng,
            (uint64_t)P[i].ID_generation != ek.id_gen) {
             return false;
         }
+        for(int d = 0; d < 3; d++) {
+            if(!std::isfinite(mhd_res->vb_new[(size_t)g * 3u + (size_t)d])) { return false; }
+        }
+        if(!std::isfinite(mhd_res->divb_new[(size_t)g])) { return false; }
+#ifdef DIVBCLEANING_DEDNER
+        if(!std::isfinite(mhd_res->phi_new[(size_t)g])) { return false; }
+#endif
     }
 
     for(int g = 0; g < ng; g++) {
         const int i = p_idx[g];
         for(int d = 0; d < 3; d++) {
             const double vb = mhd_res->vb_new[(size_t)g * 3u + (size_t)d];
-            if(!std::isfinite(vb)) { return false; }
             CellP[i].B[d]     = (MyDouble)vb;
             CellP[i].BPred[d] = (MyDouble)vb;
             CellP[i].DtB[d]   = 0;
@@ -1394,7 +1426,6 @@ bool ml_op_mhd_apply_window_commit(const int *p_idx, int ng,
         CellP[i].divB = (MyFloat)mhd_res->divb_new[(size_t)g];
 #ifdef DIVBCLEANING_DEDNER
         const double ph = mhd_res->phi_new[(size_t)g];
-        if(!std::isfinite(ph)) { return false; }
         CellP[i].Phi     = (MyDouble)ph;
         CellP[i].PhiPred = (MyDouble)ph;
         CellP[i].DtPhi   = 0;

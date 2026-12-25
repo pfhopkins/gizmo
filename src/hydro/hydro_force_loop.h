@@ -621,6 +621,15 @@ struct HydroForceSpec
             for(int b = 0; b < N_RT_FREQ_BINS; b++) {prev_rad_e[b] = (double)accum.Dt_Rad_E_gamma[b];}
         }
 #endif
+#ifdef MAGNETIC
+        double prev_dtb[3] = {0.0, 0.0, 0.0};
+        const bool track_cc_mhd = (neighbor.ml_crosscut.mhd_b_accum != nullptr);
+        if(track_cc_mhd) {
+            prev_dtb[0] = (double)accum.DtB[0];
+            prev_dtb[1] = (double)accum.DtB[1];
+            prev_dtb[2] = (double)accum.DtB[2];
+        }
+#endif
 #endif
 
         hydro_accumulate_neighbor(
@@ -647,13 +656,11 @@ struct HydroForceSpec
             const bool any_rad = false;
 #endif
 #ifdef MAGNETIC
-            const bool track_cc_mhd = (neighbor.ml_crosscut.mhd_b_accum != nullptr);
             bool any_mhd = false;
             if(track_cc_mhd) {
-                any_mhd = (Fluxes.B[0] != 0.0 || Fluxes.B[1] != 0.0 || Fluxes.B[2] != 0.0);
-#ifdef DIVBCLEANING_DEDNER
-                if(Fluxes.phi != 0.0) {any_mhd = true;}
-#endif
+                any_mhd = ((double)accum.DtB[0] != prev_dtb[0] ||
+                           (double)accum.DtB[1] != prev_dtb[1] ||
+                           (double)accum.DtB[2] != prev_dtb[2]);
             }
 #else
             const bool any_mhd = false;
@@ -686,12 +693,13 @@ struct HydroForceSpec
 #endif
 #ifdef MAGNETIC
                         if(any_mhd) {
-                            if(isfinite(Fluxes.B[0])) {HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[0], (double)(-Fluxes.B[0] * dt_f));}
-                            if(isfinite(Fluxes.B[1])) {HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[1], (double)(-Fluxes.B[1] * dt_f));}
-                            if(isfinite(Fluxes.B[2])) {HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[2], (double)(-Fluxes.B[2] * dt_f));}
-#ifdef DIVBCLEANING_DEDNER
-                            if(isfinite(Fluxes.phi))  {HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[3], (double)(-Fluxes.phi  * dt_f));}
-#endif
+                            /* Capture full face DtB change (Fluxes.B + Dedner phi_normal_mean * A_vec) */
+                            for(int d_b = 0; d_b < 3; d_b++) {
+                                const double d_tb = (double)accum.DtB[d_b] - prev_dtb[d_b];
+                                if(d_tb != 0.0 && isfinite(d_tb)) {
+                                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[d_b], (double)(-d_tb * dt_f));
+                                }
+                            }
                         }
 #endif
                     }
