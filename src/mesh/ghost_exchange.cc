@@ -7837,6 +7837,21 @@ static bool gx_corridor_compact_device_side(GhostStridePlan &plan, GxCorridorMap
     return !gizmo_gpu_check_last_error("corridor_device_maps", work.n, 0);
 }
 
+struct GxCorridorSmallSideDesc {
+    static constexpr int kRanges = GHOST_CORRIDOR_INACTIVE_GAS - GHOST_CORRIDOR_ACTIVE_GAS + 1;
+    bool active = false;
+    bool sending = false;
+    int n = 0;
+    int first = 0;
+    int n_peers = 0;
+    int stride = 0;
+    int flag_at = 0;
+    const int *boundary = nullptr;
+    const int *raw = nullptr;
+    int *h_off = nullptr;
+    int *dest[kRanges] = {};
+};
+
 static int gx_corridor_try_admit_small_fused(GhostStridePlan &plan, size_t max_bytes,
                                              const GxPlanExec &exec, const particle_data *particles,
                                              uint64_t active_bins)
@@ -7855,25 +7870,12 @@ static int gx_corridor_try_admit_small_fused(GhostStridePlan &plan, size_t max_b
     if((n_send == 0 && n_recv == 0) || n_send > kSmallMax || n_recv > kSmallMax) {return -1;}
     const int n_peers = (int)plan.peers.size();
     const int first = NumPart_before_ghost;
-    constexpr int n_ranges = GHOST_CORRIDOR_INACTIVE_GAS - GHOST_CORRIDOR_ACTIVE_GAS + 1;
+    constexpr int n_ranges = GxCorridorSmallSideDesc::kRanges;
     const int stride = n_peers + 1;
     const int flag_at = n_ranges * stride;
     const size_t off_n = (size_t)flag_at + 1;
 
-    struct SmallSideDesc {
-        bool active = false;
-        bool sending = false;
-        int n = 0;
-        int first = 0;
-        int n_peers = 0;
-        int stride = 0;
-        int flag_at = 0;
-        const int *boundary = nullptr;
-        const int *raw = nullptr;
-        int *h_off = nullptr;
-        int *dest[n_ranges] = {};
-    };
-    SmallSideDesc sides[2]{};
+    GxCorridorSmallSideDesc sides[2]{};
     bool grew_flat_fenced = false;
 
     for(int s = 0; s < 2; ++s) {
@@ -7951,10 +7953,10 @@ static int gx_corridor_try_admit_small_fused(GhostStridePlan &plan, size_t max_b
     try {
     const auto policy = Kokkos::TeamPolicy<GxPlanExec>(exec, 2, 256)
                             .set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
-    const SmallSideDesc s0 = sides[0], s1 = sides[1];
+    const GxCorridorSmallSideDesc s0 = sides[0], s1 = sides[1];
     Kokkos::parallel_for("corridor_admit_small_fused", policy,
         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<GxPlanExec>::member_type &team) {
-            const SmallSideDesc sd = (team.league_rank() == 0) ? s0 : s1;
+            const GxCorridorSmallSideDesc sd = (team.league_rank() == 0) ? s0 : s1;
             if(!sd.active) {return;}
             ScratchInt s_p0(team.team_scratch(0), 256);
             ScratchInt s_p1(team.team_scratch(0), 256);
