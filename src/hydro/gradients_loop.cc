@@ -1992,6 +1992,7 @@ static bool grad_csr_small_ok(const nlr_external_csr *csr, int n_act)
         && !csr->device->host_only_empty_offsets
         && csr->device->offsets != nullptr
         && (csr->device->total_pairs == 0 || csr->device->neighbors != nullptr)
+        && csr->device->total_pairs <= (int64_t)INT_MAX
         && csr->device->num_active == n_act
         && csr->search_mode == GradientsSpec::search_mode
         && csr->type_mask == GradientsSpec::neighbor_type_mask
@@ -2295,10 +2296,94 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     try {
                         const Kokkos::DefaultExecutionSpace exec;
 #if defined(KOKKOS_ENABLE_HIP)
-                        using GradSmallPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 2>>;
-#else
-                        using GradSmallPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
+                        constexpr int kSmallTeamWidth = 64;
+                        using GradSmallTeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 2>>;
+                        const GradSmallTeamPolicy small_policy(exec, n_act, kSmallTeamWidth);
+                        if(grad_iter == 0) {
+                            Kokkos::parallel_for("grad_gpu_small_init_pairs_wb", small_policy,
+                                                 KOKKOS_LAMBDA(const GradSmallTeamPolicy::member_type &team) {
+                                const int aa   = team.league_rank();
+                                const int lane = team.team_rank();
+                                const int i    = d_act[aa];
+                                GradientsSpec::ActiveData &active = d_small_in[aa];
+                                struct GasGraddata_out_   &accum  = d_small_out[aa];
+                                if(lane == 0) {
+                                    grad_zero_row_in_place_impl(d_passer[aa], phase_p, phase_cell, i, 0.0);
+                                    GradientsSpec::load_active_into(active, dctx, aa, i, (double)phase_p[i].KernelRadius, cs);
+                                }
+                                team.team_barrier();
+                                const int64_t start = d_offsets[aa];
+                                const int64_t end   = d_offsets[aa + 1];
+                                const int row_len   = (end > start) ? (int)(end - start) : 0;
+                                if(row_len > 0) {
+                                    GradientsSpec::template reduce_row<true>(active, dctx, d_neighbors + start, row_len,
+                                                                             accum, lane, kSmallTeamWidth);
+                                    if(lane == 0) {
+                                        grad_apply_wb_row_impl(d_passer[aa], accum, phase_p, phase_cell, i, nullptr, nullptr, aa, 1, 0);
+                                    }
+                                }
+                            });
+                            cg_fence_deferred = true;
+                            if(gizmo_gpu_check_launch_error("grad_gpu_small_init_pairs_wb", n_act)) {
+                                gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: small fused kernel launch failed",
+                                                              __FILE__, __LINE__, __FUNCTION__);
+                            }
+                        }
+#ifdef MHD_CONSTRAINED_GRADIENT
+                        else {
+                            Kokkos::parallel_for("grad_gpu_small_iter_pairs_wb", small_policy,
+                                                 KOKKOS_LAMBDA(const GradSmallTeamPolicy::member_type &team) {
+                                const int aa   = team.league_rank();
+                                const int lane = team.team_rank();
+                                const int i    = d_act[aa];
+                                GradientsSpec::ActiveData &active = d_small_in[aa];
+                                if(lane == 0) {
+                                    d_passer[aa].FaceDotB = 0;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                                    d_passer[aa].PhiGrad = {};
 #endif
+                                    GradientsSpec::load_active_into(active, dctx, aa, i, (double)phase_p[i].KernelRadius, cs);
+                                }
+                                team.team_barrier();
+                                const int64_t start = d_offsets[aa];
+                                const int64_t end   = d_offsets[aa + 1];
+                                GradientsIterSpec::AccumData accum_iter;
+                                GradientsIterSpec::zero_accum(accum_iter);
+                                NoScatter scatter{};
+                                IdentitySidecar id{};
+                                for(int64_t nn = start + lane; nn < end; nn += kSmallTeamWidth) {
+                                    const int j = d_neighbors[nn];
+                                    const auto nb = GradientsIterSpec::load_neighbor(dctx, j, id, active);
+                                    GradientsIterSpec::pair_kernel(active, nb, accum_iter, scatter, cs);
+                                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                                for(int shift = kSmallTeamWidth / 2; shift > 0; shift /= 2) {
+                                    const double other_fdb = __shfl_down(accum_iter.FaceDotB, shift, kSmallTeamWidth);
+                                    if(lane < shift) { accum_iter.FaceDotB += other_fdb; }
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                                    for(int k = 0; k < 3; k++) {
+                                        const double other_pg = __shfl_down(accum_iter.PhiGrad[k], shift, kSmallTeamWidth);
+                                        if(lane < shift) { accum_iter.PhiGrad[k] += other_pg; }
+                                    }
+#endif
+                                }
+#endif
+                                if(lane == 0) {
+                                    d_passer[aa].FaceDotB += accum_iter.FaceDotB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                                    for(int k = 0; k < 3; k++) { d_passer[aa].PhiGrad[k] += accum_iter.PhiGrad[k]; }
+#endif
+                                }
+                            });
+                            cg_fence_deferred = true;
+                            if(gizmo_gpu_check_launch_error("grad_gpu_small_iter_pairs_wb", n_act)) {
+                                gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: small fused iter kernel launch failed",
+                                                              __FILE__, __LINE__, __FUNCTION__);
+                            }
+                        }
+#endif
+#else /* !KOKKOS_ENABLE_HIP */
+                        using GradSmallPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
                         if(grad_iter == 0) {
                             Kokkos::parallel_for("grad_gpu_small_init_pairs_wb", GradSmallPolicy(exec, 0, n_act),
                                                  KOKKOS_LAMBDA(const int aa) {
@@ -2359,6 +2444,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                             }
                         }
 #endif
+#endif /* KOKKOS_ENABLE_HIP */
                     } catch(const std::exception &) {
                         gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: small fused kernel failed",
                                                       __FILE__, __LINE__, __FUNCTION__);
