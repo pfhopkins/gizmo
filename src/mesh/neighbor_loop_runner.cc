@@ -688,6 +688,22 @@ static void nlr_prepare_mode_b_particle_shadow(int work)
     host_walk_shadow_ensure_built();
 }
 
+/* Trait for fixed-radius iterative receiver-side Mode-B peer candidate caching
+ * only (covers Iterative Specs with fixed radii across iterations: MechFBSpec,
+ * RadFBRPSpec, StellaRadPressureSpec; does not alter raw-walk or GPU-filter eligibility). */
+template <typename Spec, typename = void>
+struct NlrSpecHasNoIterScratch : std::false_type {};
+template <typename Spec>
+struct NlrSpecHasNoIterScratch<Spec, std::void_t<typename Spec::IterScratch>>
+    : std::bool_constant<std::is_same_v<typename Spec::IterScratch, NoIterScratch>> {};
+
+template <typename Spec>
+constexpr bool nlr_spec_modeb_fixed_iter_peer_cache_v =
+    std::is_same_v<typename Spec::IterControl, Iterative> &&
+    !nlr_spec_mode_a_rebuild_csr_every_iter_v<Spec> &&
+    NlrSpecHasNoIterScratch<Spec>::value &&
+    !nlr_spec_modeb_envelope_iter_cache_v<Spec>;
+
 /* WALK-ONLY. Does NOT mutate P[].Pos/Vel — drift_particle must not be
  * called from inside this helper. (Audited 2026-05-08: walker calls only
  * force_drift_node on tree-internal nodes, which is search-side state.)
@@ -894,6 +910,10 @@ static void collect_candidates_for_remote_queries(
         }
         return;
     }
+    const bool serial_use_raw = (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 &&
+                                 Spec::search_mode == MODE_B_SEARCH_SYMMETRIC &&
+                                 gizmo_particle_storage_is_device_resident() &&
+                                 !gizmo_gpu_memory_is_host_coherent());
     for(int k = 0; k < K; k++) {
         const auto& active = peer_actives[k];
         const double h_q = (double)active.h_search;
@@ -904,17 +924,30 @@ static void collect_candidates_for_remote_queries(
         double pos_arr[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
         if(peer_nnodes[k] > 0) {
             /* Targeted query: bounded resume from the exported start-nodes. */
-            mode_b_walk_from_start_nodes(pos_arr, h_q, neighbor_type_mask,
-                                         Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                         &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
-                                         peer_nnodes[k], cands, jscale);
+            if(serial_use_raw) {
+                mode_b_walk_from_start_nodes_raw(pos_arr, h_q, neighbor_type_mask,
+                                                 Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                 &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
+                                                 peer_nnodes[k], cands, jscale);
+            } else {
+                mode_b_walk_from_start_nodes(pos_arr, h_q, neighbor_type_mask,
+                                             Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                             &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
+                                             peer_nnodes[k], cands, jscale);
+            }
         } else {
             /* Broadcast query (n_nodes==0): the sender took the broadcast
              * path (uncovered radius policy) — full local
              * walk from root (the prior broadcast behavior). */
-            mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                        Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                        cands, jscale);
+            if(serial_use_raw) {
+                mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
+                                               Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                               cands, jscale);
+            } else {
+                mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                            Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                            cands, jscale);
+            }
         }
     }
 }
@@ -952,7 +985,8 @@ static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_activ
                 if(total_raw > (size_t)INT_MAX) break;
                 raw_off[aa + 1] = (int)total_raw;
             }
-            if(total_raw == (size_t)raw_off.back() && total_raw >= 4096) {
+            const size_t min_raw = mode_b_gpu_filter_min_raw();
+            if(total_raw == (size_t)raw_off.back() && total_raw >= min_raw) {
                 raw.reserve(total_raw);
                 for(const auto& row : per_active_cands) raw.insert(raw.end(), row.begin(), row.end());
                 std::vector<ModeBDeviceQuery> q(n_queries);
@@ -1178,25 +1212,45 @@ static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
                 });
         } else {
             launched = true;
-            Kokkos::TeamPolicy<Exec> policy(exec, N, 32);
+#if defined(KOKKOS_ENABLE_HIP)
+            /* Cap max threads/block to 64 (MinBlocks=1) on HIP so heavy Mode-B team
+             * pair kernels (MechFBSpec, SinkSwkSpec) use the full VGPR+AGPR register
+             * file instead of spilling >595 B/lane into HSA scratch. */
+            using ModeBTeamPolicy = Kokkos::TeamPolicy<Exec, Kokkos::LaunchBounds<64, 1>>;
+#else
+            using ModeBTeamPolicy = Kokkos::TeamPolicy<Exec>;
+#endif
+            ModeBTeamPolicy policy(exec, N, 32);
             Kokkos::parallel_for("modeb_pair_flat_team", policy,
-                KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<Exec>::member_type& team) {
+                KOKKOS_LAMBDA(const typename ModeBTeamPolicy::member_type& team) {
                     const int aa = team.league_rank();
                     const int lane = team.team_rank();
-                    AccumData &local = d_scratch_ptr[(size_t)aa * 32u + (size_t)lane];
-                    Spec::zero_accum(local);
                     ActiveData a = d_active_ptr[aa];
                     (void)dctx;
                     (void)targets;
                     if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) Spec::bind_active_to_eval_context(dctx, a);
                     ScatterData scatter{};
                     const long long lo = (long long)d_off_ptr[aa], hi = (long long)d_off_ptr[aa + 1];
-                    for(long long k = lo + (long long)lane; k < hi; k += 32LL) {
-                        const int j = d_cands_ptr[k];
-                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) gx_motion_target_mark(targets, j);
-                        IdentitySidecar id{};
-                        NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
-                        Spec::pair_kernel(a, nb, local, scatter, cs);
+                    auto eval_lane = [&](AccumData &local) {
+                        Spec::zero_accum(local);
+                        for(long long k = lo + (long long)lane; k < hi; k += 32LL) {
+                            const int j = d_cands_ptr[k];
+                            if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) gx_motion_target_mark(targets, j);
+                            IdentitySidecar id{};
+                            NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
+                            Spec::pair_kernel(a, nb, local, scatter, cs);
+                        }
+                    };
+                    /* Keep small accumulators in per-lane registers (<=32 32-bit VGPRs) to avoid
+                     * HBM scratch RMWs per neighbor, while larger accumulators accumulate in HBM
+                     * scratch directly so heavy pair kernels do not spill into HSA private scratch. */
+                    constexpr size_t kModeBTeamRegAccumMaxBytes = 128u;
+                    if constexpr (sizeof(AccumData) <= kModeBTeamRegAccumMaxBytes) {
+                        AccumData local;
+                        eval_lane(local);
+                        d_scratch_ptr[(size_t)aa * 32u + (size_t)lane] = local;
+                    } else {
+                        eval_lane(d_scratch_ptr[(size_t)aa * 32u + (size_t)lane]);
                     }
                     team.team_barrier();
                     if(lane == 0) {
@@ -1483,8 +1537,10 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
         constexpr bool use_row_serial =
             (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
             (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
-        constexpr int mode_b_min_n     = (use_row_serial && nlr_spec_modeb_omp_work_per_active_v<Spec> < 64) ? 64 : 1;
-        constexpr int mode_b_min_pairs = 4096;
+        const bool discrete_hbm = !gizmo_gpu_memory_is_host_coherent();
+        const int mode_b_min_n = (use_row_serial && nlr_spec_modeb_omp_work_per_active_v<Spec> < 64)
+            ? (discrete_hbm ? 32 : 64) : 1;
+        const int mode_b_min_pairs = discrete_hbm ? 1024 : 4096;
         if(gizmo_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host() &&
            ctx.P == P && N >= mode_b_min_n &&
 #ifdef _OPENMP
@@ -1507,7 +1563,9 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
                         if(span.second > 0) {d_cands.insert(d_cands.end(), span.first, span.first + span.second);}
                         d_off[(size_t)aa + 1] = (int)d_cands.size();
                     }
-                    if(evaluate_pairs_mode_b_device<Spec>(ctx, actives, N, d_off, d_cands, accums, cs, mode_b_min_pairs)) return;
+                    if(evaluate_pairs_mode_b_device<Spec>(ctx, actives, N, d_off, d_cands, accums, cs, mode_b_min_pairs)) {
+                        return;
+                    }
                 } catch(const std::bad_alloc &) {
                     /* Host staging OOM: fall back directly to the in-place host evaluator below. */
                 }
@@ -2067,7 +2125,8 @@ struct NlrPeerAnswerHostWalk {
 
         if constexpr (nlr_spec_modeb_envelope_iter_cache_v<Spec> ||
                       nlr_spec_modeb_sym_step_cache_producer_v<Spec> ||
-                      nlr_spec_modeb_sym_step_cache_consumer_v<Spec>) {
+                      nlr_spec_modeb_sym_step_cache_consumer_v<Spec> ||
+                      nlr_spec_modeb_fixed_iter_peer_cache_v<Spec>) {
             if(peer_cache != nullptr && peer_cache_keys != nullptr && (int)peer_cache_keys->size() == K) {
                 std::vector<int> k_miss_idx(K, -1);
                 std::vector<int> miss_to_k;
@@ -2981,7 +3040,8 @@ static void mode_b_remote_evaluate_into_buffer(
                     }
                     bool gpu_filtered_self = false;
                     if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
-                        if(gizmo_particle_storage_is_device_resident() && total_cands >= 4096 && total_cands <= (size_t)INT_MAX) {
+                        const size_t min_raw = mode_b_gpu_filter_min_raw();
+                        if(gizmo_particle_storage_is_device_resident() && total_cands >= min_raw && total_cands <= (size_t)INT_MAX) {
                             std::vector<int> raw_off((size_t)n_miss + 1, 0), raw;
                             raw.reserve(total_cands);
                             std::vector<ModeBDeviceQuery> q((size_t)n_miss);
@@ -3282,10 +3342,15 @@ static void mode_b_remote_evaluate_into_buffer(
                     constexpr bool kSymPeerCacheSpec =
                         nlr_spec_modeb_sym_step_cache_producer_v<Spec> ||
                         nlr_spec_modeb_sym_step_cache_consumer_v<Spec>;
+                    constexpr bool kFixedIterPeerCacheSpec = nlr_spec_modeb_fixed_iter_peer_cache_v<Spec>;
                     const bool sym_key_ok = kSymPeerCacheSpec &&
                         !prune_env_nodes &&
                         args.active_list != nullptr &&
                         args.active_list[aa] >= 0 &&
+                        (n_chunks == 1 || ((from_cache || populate_cache) && n_chunks <= 4096));
+                    const bool fixed_iter_key_ok = kFixedIterPeerCacheSpec &&
+                        use_cache && subgroup_slots != nullptr && subgroup_slots[aa] >= 0 &&
+                        !prune_env_nodes &&
                         (n_chunks == 1 || ((from_cache || populate_cache) && n_chunks <= 4096));
                     int chunk_idx = 0;
                     for(int c = 0; c < nn; c += NODELISTLENGTH, chunk_idx++) {
@@ -3298,6 +3363,8 @@ static void mode_b_remote_evaluate_into_buffer(
                             }
                         } else if(sym_key_ok && chunk_idx >= 0 && chunk_idx < 4096) {
                             env_cache_slot = ((int64_t)args.active_list[aa] << 12) | (int64_t)chunk_idx;
+                        } else if(fixed_iter_key_ok && chunk_idx >= 0 && chunk_idx < 4096) {
+                            env_cache_slot = ((int64_t)subgroup_slots[aa] << 12) | (int64_t)chunk_idx;
                         }
                         Envelope env;
                         env.origin_slot = aa;
@@ -3360,8 +3427,9 @@ static void mode_b_remote_evaluate_into_buffer(
             constexpr bool kSymPeerCache =
                 nlr_spec_modeb_sym_step_cache_producer_v<Spec> ||
                 nlr_spec_modeb_sym_step_cache_consumer_v<Spec>;
+            constexpr bool kFixedIterPeerCache = nlr_spec_modeb_fixed_iter_peer_cache_v<Spec>;
             const bool use_peer_cache = (peer_cache != nullptr) &&
-                                        (nlr_spec_modeb_envelope_iter_cache_v<Spec> || kSymPeerCache);
+                                        (nlr_spec_modeb_envelope_iter_cache_v<Spec> || kSymPeerCache || kFixedIterPeerCache);
             if(use_peer_cache) {peer_cache_keys.reserve(total_recv);}
             for(size_t gi = 0; gi < group_peers.size(); gi++) {
                 const int p = group_peers[gi];
@@ -3396,7 +3464,7 @@ static void mode_b_remote_evaluate_into_buffer(
                                                 use_peer_cache ? peer_cache : nullptr,
                                                 use_peer_cache ? &peer_cache_keys : nullptr,
                                                 peer_cache_populate,
-                                                kSymPeerCache, retain);
+                                                kSymPeerCache || kFixedIterPeerCache, retain);
             {
                 std::vector<std::vector<XReply>> replies_for_group(group_peers.size());
                 for(size_t gi = 0; gi < group_peers.size(); gi++) {
@@ -13501,7 +13569,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     if constexpr (kModeBFixedIterCache) {
         mode_b_iter_caches.resize(args.num_subgroups);
     }
-    if constexpr (nlr_spec_modeb_envelope_iter_cache_v<Spec>) {
+    if constexpr (nlr_spec_modeb_envelope_iter_cache_v<Spec> || nlr_spec_modeb_fixed_iter_peer_cache_v<Spec>) {
         if (NTask > 1) {mode_b_peer_caches.resize(args.num_subgroups);}
     }
 

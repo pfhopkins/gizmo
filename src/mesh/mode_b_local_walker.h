@@ -452,6 +452,11 @@ void mode_b_walk_from_start_nodes_raw(const double pos[3],
                                       std::vector<int>& out,
                                       double j_reach_scale = 1.0);
 
+/* Minimum raw-candidate count to enter mode_b_gpu_filter_drift_filter():
+ * 1024 on discrete-HBM GPUs (where host drift+filter pays cross-interconnect
+ * page access on every neighbor), 4096 on host-coherent GPUs. */
+size_t mode_b_gpu_filter_min_raw(void);
+
 /* GPU leaf filtering for a raw CSR.  Returns 1 and fills host CSR on success;
  * returns 0 without mutating the output when the device path is unavailable,
  * too small, or cannot reserve its bounded workspace. */

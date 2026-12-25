@@ -248,14 +248,20 @@ static bool mode_b_pool_grow_measured(T *&ptr, size_t &cap, size_t need, const c
 
 } /* anonymous namespace */
 
+size_t mode_b_gpu_filter_min_raw(void)
+{
+    return (!gizmo_gpu_memory_is_host_coherent()) ? 1024u : 4096u;
+}
+
 int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_queries,
                                    const int *raw_row_off_host, const int *raw_leaves_host,
                                    size_t n_raw, unsigned int type_mask, int search_mode,
                                    mode_b_radius_policy_t radius_policy, double j_reach_scale,
                                    std::vector<int>& out_row_off, std::vector<int>& out_cands)
 {
+    const size_t min_raw = mode_b_gpu_filter_min_raw();
     if(!queries_host || !raw_row_off_host || !raw_leaves_host || n_queries <= 0 ||
-       n_raw < 4096 || n_raw > (256ULL * 1024ULL * 1024ULL / 16ULL) ||
+       n_raw < min_raw || n_raw > (256ULL * 1024ULL * 1024ULL / 16ULL) ||
        !gizmo_particle_storage_is_device_resident() || gizmo_gpu_default_space_is_host()) return 0;
     auto &pool = g_modeb_filter_pool;
     if(pool.closed || pool.in_use) return 0;
