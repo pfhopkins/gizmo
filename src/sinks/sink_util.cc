@@ -118,23 +118,31 @@ void sink_start(void)
 }
 
 /* The environment passes share the cohort already admitted by sink_accretion.
- * Feed and swallow read current eligibility once, after the prior stage's writes. */
+ * Feed reuses the same cohort (sink_properties_loop never invalidates Type,
+ * KernelRadius, positive Mass, TimeBin>=0, or do_gas_search_this_timestep).
+ * Swallow reuses the cohort with zero host P[] reads whenever sink_feed claimed
+ * no local Type-5 sink (and the dirty tracker did not overflow), otherwise
+ * re-checks P[i].SwallowID == 0 exactly. */
 bool sink_build_active_list(SinkStage stage, int **list_out,
                             int *num_local_active_out, const char *malloc_label)
 {
     int *active = static_cast<int *>(mymalloc(malloc_label, size_t(std::max(1, N_active_loc_Sink)) * sizeof(int)));
     int count = 0;
     const bool environment = stage == SinkStage::Environment || stage == SinkStage::EnvironmentSecond;
-    const bool inspect_host_rows = !environment && !gizmo_controlled_stop_local_reason();
-    if(environment || inspect_host_rows) {
+    const bool stopped = (gizmo_controlled_stop_local_reason() != NULL);
+    const bool fast_cohort_reuse = environment
+        || (stage == SinkStage::Feed && !stopped)
+        || (stage == SinkStage::Swallow && !stopped && !sink_feed_swallow_tracker_type5_or_overflow());
+    const bool inspect_host_rows = !fast_cohort_reuse && !stopped;
+    if(fast_cohort_reuse || inspect_host_rows) {
         for(int t = 0; t < N_active_loc_Sink; t++) {
             const int i = (int) SinkTempInfo[t].index;
-            if(environment || sink_stage_source_active(stage, P[i])) {active[count++] = i;}
+            if(fast_cohort_reuse || sink_stage_source_active(stage, P[i])) {active[count++] = i;}
         }
     }
     int stage_global = 1;
     if(!environment) {
-        int stage_local = gizmo_controlled_stop_local_reason() ? 2 : (count > 0);
+        int stage_local = stopped ? 2 : (count > 0);
         MPI_Allreduce(&stage_local, &stage_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(stage_global == 2) {gizmo_exit_bad_stop_if_requested("sink:after_stage_selection");}
     }

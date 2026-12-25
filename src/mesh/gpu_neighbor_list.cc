@@ -134,6 +134,10 @@ struct ModeBFilterPool {
     unsigned char    *stale_flag = nullptr;
     int              *counts = nullptr;
     int              *out = nullptr;        size_t out_cap = 0; /* reused for pre-drift stale gather & post-drift compaction */
+    uint32_t         *stale_bits = nullptr; size_t stale_bits_cap = 0;
+    bool              stale_bits_dirty = false;
+    int              *d_hdr = nullptr;      /* [0]=n_stale_uniq, [1]=n_out, [2]=outside_flag, [3]=oob_flag */
+    int              *h_hdr = nullptr;      /* pinned 4-int host mirror of d_hdr */
     std::vector<int>  stale_h;
     std::vector<int>  drifted;
     std::vector<int>  hc;
@@ -153,6 +157,10 @@ static void mode_b_filter_pool_free_unfenced(void)
     if(p.keep)       {gizmo_gpu_free_device_unfenced(p.keep);       p.keep = nullptr;}
     if(p.stale_flag) {gizmo_gpu_free_device_unfenced(p.stale_flag); p.stale_flag = nullptr;}
     if(p.out)        {gizmo_gpu_free_device_unfenced(p.out);        p.out = nullptr;        p.out_cap = 0;}
+    if(p.stale_bits) {gizmo_gpu_free_device_unfenced(p.stale_bits); p.stale_bits = nullptr; p.stale_bits_cap = 0;}
+    p.stale_bits_dirty = false;
+    if(p.d_hdr)      {gizmo_gpu_free_device_unfenced(p.d_hdr);      p.d_hdr = nullptr;}
+    if(p.h_hdr)      {gizmo_gpu_free_pinned_host(p.h_hdr);          p.h_hdr = nullptr;}
     std::vector<int>().swap(p.stale_h);
     std::vector<int>().swap(p.drifted);
     std::vector<int>().swap(p.hc);
@@ -162,8 +170,8 @@ static int mode_b_filter_pool_trim_if_idle(void)
 {
     auto &p = g_modeb_filter_pool;
     if(p.in_use) {return 0;}
-    const bool has_dev = (p.q || p.ro || p.leaves || p.out);
-    const bool has_host = (p.stale_h.capacity() > 0 || p.drifted.capacity() > 0 || p.hc.capacity() > 0);
+    const bool has_dev = (p.q || p.ro || p.leaves || p.out || p.stale_bits || p.d_hdr);
+    const bool has_host = (p.h_hdr || p.stale_h.capacity() > 0 || p.drifted.capacity() > 0 || p.hc.capacity() > 0);
     if(!has_dev && !has_host) {return 0;}
     if(has_dev) {
         try { Kokkos::DefaultExecutionSpace().fence("modeb_filter_pool_trim"); }
@@ -277,24 +285,45 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
         using DI = Kokkos::View<int*, Dev, UV>;
 
         const size_t nq = (size_t)n_queries;
+        const integertime ti_now = All.Ti_Current;
+        const size_t bitmap_slots = (size_t)((NumPart > 0) ? NumPart : 1);
+        const size_t want_bits_words = (bitmap_slots + 31u) / 32u;
+        const bool can_fuse_async =
+#ifdef GHOST_WRITE_DETECTOR
+            false;
+#else
+            !gizmo_gpu_memory_is_host_coherent() &&
+            pp == P &&
+            gizmo_particle_storage_device_reads_in_place() &&
+            All.GPUDriftOffloadMinCount != INT_MAX;
+#endif
 
-        /* Preflight combined growth across the 3 filter+count buffer groups (rounded per buffer
+        /* Preflight combined growth across filter+count+compaction buffer groups (rounded per buffer
          * to the device allocator's 64 KiB..32 MiB cache size classes) BEFORE borrowing pool.in_use
-         * so HBM pressure can reclaim stale pool buffers. Compaction storage (pool.out, shared
-         * across disjoint stale-gather and final-compact phases) is budgeted from measured counts. */
+         * so HBM pressure can reclaim stale pool buffers. On the fused discrete-HBM path, pool.out,
+         * pool.stale_bits, and pool.d_hdr are budgeted here to prevent mid-pipeline reclaim fences. */
         bool need_q = false, need_ro = false, need_raw = false;
-        size_t q_want = 0, ro_want = 0, r_want = 0;
+        bool need_out = false, need_bits = false, need_hdr = false;
+        size_t q_want = 0, ro_want = 0, r_want = 0, o_want = 0, b_want = 0;
         auto compute_modeb_plan = [&](bool exact_only) -> size_t {
-            need_q   = (!pool.q || pool.q_cap < nq || !pool.counts);
-            need_ro  = (!pool.ro || pool.ro_cap < nq + 1);
-            need_raw = (!pool.leaves || pool.raw_cap < n_raw || !pool.keep || !pool.stale_flag);
-            q_want   = need_q   ? ((!exact_only && pool.q_cap     > 0 && nq    < pool.q_cap     * 2) ? (pool.q_cap     * 2) : nq)    : pool.q_cap;
-            ro_want  = need_ro  ? ((!exact_only && pool.ro_cap    > 0 && nq+1  < pool.ro_cap    * 2) ? (pool.ro_cap    * 2) : nq+1)  : pool.ro_cap;
-            r_want   = need_raw ? ((!exact_only && pool.raw_cap   > 0 && n_raw < pool.raw_cap   * 2) ? (pool.raw_cap   * 2) : n_raw) : pool.raw_cap;
+            need_q    = (!pool.q || pool.q_cap < nq || !pool.counts);
+            need_ro   = (!pool.ro || pool.ro_cap < nq + 1);
+            need_raw  = (!pool.leaves || pool.raw_cap < n_raw || !pool.keep || !pool.stale_flag);
+            need_out  = can_fuse_async && (!pool.out || pool.out_cap < n_raw);
+            need_bits = can_fuse_async && (!pool.stale_bits || pool.stale_bits_cap < want_bits_words);
+            need_hdr  = can_fuse_async && (!pool.d_hdr);
+            q_want    = need_q    ? ((!exact_only && pool.q_cap          > 0 && nq              < pool.q_cap          * 2) ? (pool.q_cap          * 2) : nq)              : pool.q_cap;
+            ro_want   = need_ro   ? ((!exact_only && pool.ro_cap         > 0 && nq+1            < pool.ro_cap         * 2) ? (pool.ro_cap         * 2) : nq+1)            : pool.ro_cap;
+            r_want    = need_raw  ? ((!exact_only && pool.raw_cap        > 0 && n_raw           < pool.raw_cap        * 2) ? (pool.raw_cap        * 2) : n_raw)           : pool.raw_cap;
+            o_want    = need_out  ? ((!exact_only && pool.out_cap        > 0 && n_raw           < pool.out_cap        * 2) ? (pool.out_cap        * 2) : n_raw)           : pool.out_cap;
+            b_want    = need_bits ? ((!exact_only && pool.stale_bits_cap > 0 && want_bits_words < pool.stale_bits_cap * 2) ? (pool.stale_bits_cap * 2) : want_bits_words) : pool.stale_bits_cap;
             size_t tot = 0;
-            if(need_q)   tot += ngl_alloc_rounded_bytes(q_want * sizeof(ModeBDeviceQuery)) + ngl_alloc_rounded_bytes(q_want * sizeof(int));
-            if(need_ro)  tot += ngl_alloc_rounded_bytes(ro_want * sizeof(int));
-            if(need_raw) tot += ngl_alloc_rounded_bytes(r_want * sizeof(int)) + ngl_alloc_rounded_bytes(r_want) + ngl_alloc_rounded_bytes(r_want);
+            if(need_q)    tot += ngl_alloc_rounded_bytes(q_want * sizeof(ModeBDeviceQuery)) + ngl_alloc_rounded_bytes(q_want * sizeof(int));
+            if(need_ro)   tot += ngl_alloc_rounded_bytes(ro_want * sizeof(int));
+            if(need_raw)  tot += ngl_alloc_rounded_bytes(r_want * sizeof(int)) + ngl_alloc_rounded_bytes(r_want) + ngl_alloc_rounded_bytes(r_want);
+            if(need_out)  tot += ngl_alloc_rounded_bytes(o_want * sizeof(int));
+            if(need_bits) tot += ngl_alloc_rounded_bytes(b_want * sizeof(uint32_t));
+            if(need_hdr)  tot += ngl_alloc_rounded_bytes(4u * sizeof(int));
             return tot;
         };
         bool exact_only = false;
@@ -360,6 +389,47 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
             pool.stale_flag = (unsigned char *) ns.release();
             pool.raw_cap = r_want;
         }
+        bool use_fused_async = can_fuse_async;
+        if(use_fused_async && need_out) {
+            NglScopedDevFree no_p;
+            no_p.ptr = gizmo_gpu_alloc_device(o_want * sizeof(int), "modeb_pool_out");
+            if(!no_p.ptr) { use_fused_async = false; }
+            else {
+                if(pool.out) {
+                    Kokkos::DefaultExecutionSpace().fence("modeb_pool_grow_out");
+                    gizmo_gpu_free_device_unfenced(pool.out);
+                }
+                pool.out = (int *) no_p.release();
+                pool.out_cap = o_want;
+            }
+        }
+        if(use_fused_async && need_bits) {
+            NglScopedDevFree nb_p;
+            nb_p.ptr = gizmo_gpu_alloc_device(b_want * sizeof(uint32_t), "modeb_pool_stale_bits");
+            if(!nb_p.ptr) { use_fused_async = false; }
+            else {
+                if(pool.stale_bits) {
+                    Kokkos::DefaultExecutionSpace().fence("modeb_pool_grow_bits");
+                    gizmo_gpu_free_device_unfenced(pool.stale_bits);
+                }
+                pool.stale_bits = (uint32_t *) nb_p.release();
+                pool.stale_bits_cap = b_want;
+                pool.stale_bits_dirty = true;
+            }
+        }
+        if(use_fused_async && need_hdr) {
+            NglScopedDevFree nh_p;
+            nh_p.ptr = gizmo_gpu_alloc_device(4u * sizeof(int), "modeb_pool_hdr");
+            if(!nh_p.ptr) { use_fused_async = false; }
+            else { pool.d_hdr = (int *) nh_p.release(); }
+        }
+        if(use_fused_async && !pool.h_hdr) {
+            pool.h_hdr = (int *) gizmo_gpu_alloc_pinned_host(4u * sizeof(int), "modeb_pool_hdr_h");
+        }
+        if(!pool.out || pool.out_cap < n_raw || !pool.stale_bits || pool.stale_bits_cap < want_bits_words || !pool.d_hdr) {
+            use_fused_async = false;
+        }
+
         const Kokkos::DefaultExecutionSpace exec;
         DQ q(pool.q, nq);
         DI ro(pool.ro, nq + 1);
@@ -376,10 +446,198 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
         Kokkos::deep_copy(exec, ro, HI(raw_row_off_host, nq + 1));
         Kokkos::deep_copy(exec, leaves, HI(raw_leaves_host, n_raw));
 
-        const integertime ti_now = All.Ti_Current;
         const double growth_fac = kernel_radius_drift_max_growth_factor();
         const double min_kr = All.MinKernelRadius;
         const DriftKickTableView tables = g_walk_drift_tables;
+        auto &hc = pool.hc;
+
+#ifdef OTH_P0_SCOREBOARD
+        struct ModeBGpuFilterStats {
+            unsigned long long calls, fused, legacy, stale_calls, zero_out_calls, total_raw, total_out;
+        };
+        static ModeBGpuFilterStats s_mbf_stats{};
+        auto record_mbf_stats = [&](bool is_fused, bool had_stale, size_t n_out_v) {
+            ++s_mbf_stats.calls;
+            if(is_fused) ++s_mbf_stats.fused; else ++s_mbf_stats.legacy;
+            if(had_stale) ++s_mbf_stats.stale_calls;
+            if(n_out_v == 0) ++s_mbf_stats.zero_out_calls;
+            s_mbf_stats.total_raw += (unsigned long long)n_raw;
+            s_mbf_stats.total_out += (unsigned long long)n_out_v;
+            if((s_mbf_stats.calls == 1 && ThisTask == 0) || (ThisTask == 0 && (s_mbf_stats.calls % 512 == 0))) {
+                printf("[MODEB_GPU_FILTER] rank=0 calls=%llu fused=%llu legacy=%llu stale=%llu zero_out=%llu raw=%llu out=%llu\n",
+                       s_mbf_stats.calls, s_mbf_stats.fused, s_mbf_stats.legacy,
+                       s_mbf_stats.stale_calls, s_mbf_stats.zero_out_calls,
+                       s_mbf_stats.total_raw, s_mbf_stats.total_out);
+            }
+        };
+#endif
+
+        if(use_fused_async) {
+            /* Fused 1-2 fence stream-ordered discrete-HBM pipeline:
+             *   1) modeb_raw_filter_dedup: envelope accept + O(1) bitmap dedup into pool.out[0..n_stale)
+             *   2) drift_particles_device_unique_async: indirect-count in-place device drift (0 fences)
+             *   3) modeb_raw_counts_postdrift: folded post-drift envelope=0 re-eval + bitmap clear + row counts
+             *   4) modeb_raw_keep_compact: async parallel_scan into pool.out[0..n_out) + d_hdr[1]
+             *   5) Fence #1 (counts + hdr) -> if n_out > 0, Fence #2 (out_cands D2H). */
+            uint32_t *d_stale_bits = pool.stale_bits;
+            int *d_out = pool.out;
+            int *d_hdr = pool.d_hdr;
+            int h_hdr_stack[4] = {0, 0, 0, 0};
+            int *h_hdr = pool.h_hdr ? pool.h_hdr : h_hdr_stack;
+            using DU32 = Kokkos::View<uint32_t*, Dev, UV>;
+            if(pool.stale_bits_dirty) {
+                /* Clear the entire allocated capacity (not just want_bits_words) so unzeroed
+                 * caching-allocator tail words or shrunk-then-regrown prefixes never leak bits. */
+                Kokkos::deep_copy(exec, DU32(d_stale_bits, pool.stale_bits_cap), (uint32_t)0u);
+            }
+            Kokkos::deep_copy(exec, DI(d_hdr, 4u), 0);
+            pool.stale_bits_dirty = true;
+
+            Kokkos::parallel_for("modeb_raw_filter_dedup", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
+                KOKKOS_LAMBDA(const size_t k) {
+                    const int aa = mode_b_gpu_raw_query(d_ro, n_queries, k);
+                    const int j = d_leaves[k];
+                    const unsigned char keep = (unsigned char)mode_b_gpu_leaf_accept(
+                        d_q[aa], j, type_mask, search_mode, radius_policy, j_reach_scale,
+                        growth_fac, min_kr, pp, cell, ti_now, &tables, 1);
+                    d_keep[k] = keep;
+                    if(keep && !particle_is_current(j, pp, ti_now)) {
+                        if(j < 0 || (size_t)j >= bitmap_slots) {
+                            Kokkos::atomic_store(&d_hdr[3], 1);
+                        } else {
+                            const uint32_t bit = 1u << ((uint32_t)j & 31u);
+                            const uint32_t old = Kokkos::atomic_fetch_or(&d_stale_bits[(size_t)j >> 5], bit);
+                            if((old & bit) == 0u) {
+                                const int slot = Kokkos::atomic_fetch_add(&d_hdr[0], 1);
+                                if((size_t)slot < n_raw) { d_out[slot] = j; }
+                            }
+                        }
+                    }
+                });
+
+            const int launch_hint = (n_raw < 4096u) ? (int)n_raw : 4096;
+            const int rc_drift = drift_particles_device_unique_async(
+                d_out, (int)n_raw, ti_now, &d_hdr[2],
+                /*mark_dirty_spatial=*/true, /*count_dev=*/&d_hdr[0],
+                /*defer_shadow_dirty=*/true, launch_hint);
+            if(rc_drift < 0) {
+                exec.fence("modeb_raw_drift_refuse");
+                out_row_off.clear(); out_cands.clear();
+                return 0;
+            }
+            if(rc_drift > 0) {
+                try { exec.fence("modeb_raw_drift_err"); } catch(...) {}
+                DomainExtentOutgrownLocal = 1;
+                gpu_particles_arena_invalidate();
+                gizmo_note_device_geometry_write();
+                out_row_off.clear(); out_cands.clear();
+                return 0;
+            }
+
+            /* RAII guard: if any post-drift launch/copy throws before Fence #1, drain the
+             * stream and conservatively propagate domain-extent/arena/geometry invalidation. */
+            struct FusedDriftGuard {
+                bool armed = true;
+                ~FusedDriftGuard() {
+                    if(armed) {
+                        try { Kokkos::DefaultExecutionSpace().fence("modeb_raw_fused_unwind"); } catch(...) {}
+                        DomainExtentOutgrownLocal = 1;
+                        gpu_particles_arena_invalidate();
+                        gizmo_note_device_geometry_write();
+                    }
+                }
+            } drift_guard;
+
+            using CountTeamPol = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+            Kokkos::parallel_for("modeb_raw_counts_postdrift", CountTeamPol(exec, n_queries, Kokkos::AUTO),
+                KOKKOS_LAMBDA(const CountTeamPol::member_type &team) {
+                    const int aa = team.league_rank();
+                    const int n_st = d_hdr[0];
+                    if(aa == 0 && n_st > 0) {
+                        const int n_clr = ((size_t)n_st < n_raw) ? n_st : (int)n_raw;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 0, n_clr),
+                            [&](const int m) {
+                                const int js = d_out[m];
+                                if(js >= 0 && (size_t)js < bitmap_slots) {
+                                    Kokkos::atomic_store(&d_stale_bits[(size_t)js >> 5], (uint32_t)0u);
+                                }
+                            });
+                    }
+                    const int lo = d_ro[aa];
+                    const int hi = d_ro[aa + 1];
+                    int sum = 0;
+                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, lo, hi),
+                        [&](const int k, int &acc) {
+                            unsigned char kv = d_keep[k];
+                            if(kv && n_st > 0) {
+                                kv = (unsigned char)mode_b_gpu_leaf_accept(
+                                    d_q[aa], d_leaves[k], type_mask, search_mode, radius_policy,
+                                    j_reach_scale, growth_fac, min_kr, pp, cell, ti_now, &tables, 0);
+                                d_keep[k] = kv;
+                            }
+                            acc += kv ? 1 : 0;
+                        }, sum);
+                    if(team.team_rank() == 0) { d_counts[aa] = sum; }
+                });
+
+            Kokkos::parallel_scan("modeb_raw_keep_compact", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
+                KOKKOS_LAMBDA(const size_t k, int64_t &pos, const bool final_pass) {
+                    const int64_t keep = d_keep[k] ? 1 : 0;
+                    if(final_pass) {
+                        if(keep && (size_t)pos < n_raw) { d_out[pos] = d_leaves[k]; }
+                        if(k + 1u == n_raw) { d_hdr[1] = (int)(pos + keep); }
+                    }
+                    pos += keep;
+                });
+
+            hc.resize(nq);
+            Kokkos::deep_copy(exec, HIm(hc.data(), nq), counts);
+            Kokkos::deep_copy(exec, HIm(h_hdr, 4u), DI(d_hdr, 4u));
+            exec.fence("modeb_raw_fused_hdr");
+            if(gizmo_gpu_check_last_error("modeb_raw_fused_hdr", n_queries, 0) != 0) {
+                out_row_off.clear(); out_cands.clear(); return 0;
+            }
+            const int h_n_stale = h_hdr[0];
+            const int h_n_out   = h_hdr[1];
+            const int h_outside = h_hdr[2];
+            const int h_oob     = h_hdr[3];
+            pool.stale_bits_dirty = false;
+            if(h_outside != 0) { DomainExtentOutgrownLocal = 1; }
+            if(h_n_stale > 0) {
+                gpu_particles_arena_invalidate();
+#if BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+                gizmo_note_device_geometry_write();
+#endif
+                host_walk_shadow_mark_dirty_epoch();
+            }
+            drift_guard.armed = false;
+
+            if(h_oob != 0 || h_n_stale < 0 || (size_t)h_n_stale > n_raw) {
+                out_row_off.clear(); out_cands.clear(); return 0;
+            }
+            out_row_off.assign(nq + 1, 0);
+            for(int aa = 0; aa < n_queries; aa++) {
+                if(hc[(size_t)aa] < 0) { out_row_off.clear(); out_cands.clear(); return 0; }
+                out_row_off[(size_t)aa + 1] = out_row_off[(size_t)aa] + hc[(size_t)aa];
+            }
+            const int n_out = out_row_off.back();
+            if(n_out < 0 || (size_t)n_out > n_raw || n_out != h_n_out) {
+                out_row_off.clear(); out_cands.clear(); return 0;
+            }
+            out_cands.resize((size_t)n_out);
+            if(n_out > 0) {
+                Kokkos::deep_copy(exec, HIm(out_cands.data(), (size_t)n_out), DI(d_out, (size_t)n_out));
+                exec.fence("modeb_raw_compact_done");
+                if(gizmo_gpu_check_last_error("modeb_raw_compact_d2h", n_out, 0) != 0) {
+                    out_row_off.clear(); out_cands.clear(); return 0;
+                }
+            }
+#ifdef OTH_P0_SCOREBOARD
+            record_mbf_stats(/*is_fused=*/true, h_n_stale > 0, (size_t)n_out);
+#endif
+            return 1;
+        }
+
         int64_t n_stale_ll = 0;
         Kokkos::parallel_reduce("modeb_raw_filter", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
             KOKKOS_LAMBDA(const size_t k, int64_t &l_stale) {
@@ -399,7 +657,6 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
         }
         auto &stale_h = pool.stale_h;
         auto &drifted = pool.drifted;
-        auto &hc = pool.hc;
         if(n_stale_ll < 0 || (uint64_t)n_stale_ll > (uint64_t)n_raw) {
             out_row_off.clear(); out_cands.clear(); return 0;
         }
@@ -497,6 +754,9 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
                 out_row_off.clear(); out_cands.clear(); return 0;
             }
         }
+#ifdef OTH_P0_SCOREBOARD
+        record_mbf_stats(/*is_fused=*/false, n_stale > 0, (size_t)n_out);
+#endif
         return 1;
     } catch(...) {
         try { Kokkos::fence("modeb_raw_recover"); }

@@ -50,6 +50,10 @@ void mechfb_run_iterative(int *active_list, int num_active,
  * stars whose age had no age-tracer bin) or the run is stopping; 0 when nothing was changed and the caller must
  * draw them on the host (CPU backend, host-resident particles, a model with host-only rates, or no device memory). */
 int  mechfb_eventrates_device(double diag[6], long *bad_age_bins);
+/* Post-kick active-source selection and per-mode activity mask for mechanical_fb_calc_toplevel on device.
+ * Pure read-only: returns 1 on success (caller frees *selected_out via free()), 0 to fall back to host. */
+int  mechfb_select_active_device(int **selected_out, int *num_selected_out,
+                                 int mode_loc[6], int max_modes);
 /* Frees the event-draw scratch it keeps between steps (device teardown; idempotent). */
 void mechfb_eventrates_release(void);
 

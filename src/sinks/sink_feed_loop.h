@@ -173,6 +173,10 @@ struct SinkFeedActiveState {
  * the Kokkos device lambda. Static_assert in runner.cc enforces this. */
 struct SinkFeedDeviceContext : NeighborLoopDeviceContextBase {
     const SinkFeedLocalIn *per_active_local;   /* UVM, [num_active] */
+    int                   *swallow_dirty_idx;  /* shared bounded local SwallowID claim log */
+    int                   *swallow_dirty_hdr;  /* shared [0]=count, [1]=overflow, [2]=type5_claimed */
+    int                    swallow_dirty_cap;
+    int                    swallow_num_local;
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
     /* UVM, length ctx.num_total. Same index space as ctx.P[j] — covers
      * local + imported-ghost slots after the Mode-A ghost-import step
@@ -263,6 +267,10 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
                                   , unsigned char neighbor_binary_merge_eligible
 #endif
+                                  , int neighbor_index = -1
+                                  , int *swallow_dirty_idx = nullptr
+                                  , int *swallow_dirty_hdr = nullptr
+                                  , int swallow_dirty_cap = 0
                                   )
 {
     const SinkFeedLocalIn& local       = active.local;
@@ -317,7 +325,8 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
     double vesc = sink_vesc_gpu(neighbor_particle, kc_ptr,
                                 (double)local.Mass, r, ags_h_i);
 
-    MyIDType SwallowID_j = Kokkos::atomic_load(&neighbor_particle.SwallowID);
+    const MyIDType SwallowID_entry = Kokkos::atomic_load(&neighbor_particle.SwallowID);
+    MyIDType SwallowID_j = SwallowID_entry;
 
 #ifdef SINK_REPOSITION_ON_POTMIN
     {
@@ -505,10 +514,21 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
 #endif
     }
 
-    /* ---- commit SwallowID if set: the largest claiming sink wins, whatever the
+    /* ---- commit SwallowID if raised: the largest claiming sink wins, whatever the
        order the claims arrive in, which is the same rule the cross-rank merge applies ---- */
-    if(SwallowID_j > 0) {
+    if(SwallowID_j > SwallowID_entry) {
         Kokkos::atomic_max(&neighbor_particle.SwallowID, SwallowID_j);
+        if(swallow_dirty_hdr) {
+            const int slot = Kokkos::atomic_fetch_add(&swallow_dirty_hdr[0], 1);
+            if(slot >= 0 && slot < swallow_dirty_cap && swallow_dirty_idx) {
+                swallow_dirty_idx[slot] = neighbor_index;
+            } else {
+                Kokkos::atomic_store(&swallow_dirty_hdr[1], 1);
+            }
+            if(neighbor_particle.Type == 5) {
+                Kokkos::atomic_store(&swallow_dirty_hdr[2], 1);
+            }
+        }
     }
 }
 
@@ -580,6 +600,10 @@ struct SinkFeedSpec {
     struct NeighborData {
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;     /* nullptr for non-gas / when no CellP */
+        int                   neighbor_index;
+        int                  *swallow_dirty_idx;
+        int                  *swallow_dirty_hdr;
+        int                   swallow_dirty_cap;
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
         unsigned char binary_merge_eligible;    /* propagated from ctx.binary_merge_eligible[j]
                                                    by load_neighbor; passed through to the
@@ -666,6 +690,16 @@ struct SinkFeedSpec {
         NeighborData neighbor;
         neighbor.neighbor_particle = &dctx.P[j];
         neighbor.neighbor_cell     = (dctx.CellP && dctx.P[j].Type == 0) ? &dctx.CellP[j] : nullptr;
+        neighbor.neighbor_index    = j;
+        if(dctx.swallow_dirty_hdr && j >= 0 && j < dctx.swallow_num_local) {
+            neighbor.swallow_dirty_idx = dctx.swallow_dirty_idx;
+            neighbor.swallow_dirty_hdr = dctx.swallow_dirty_hdr;
+            neighbor.swallow_dirty_cap = dctx.swallow_dirty_cap;
+        } else {
+            neighbor.swallow_dirty_idx = nullptr;
+            neighbor.swallow_dirty_hdr = nullptr;
+            neighbor.swallow_dirty_cap = 0;
+        }
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
         /* On host-only Mode B, avoid O(NumPart) UVM allocation + scan: evaluate
          * the predicate directly on the rare Type==5 candidates. On device paths,
@@ -699,6 +733,10 @@ struct SinkFeedSpec {
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
                               , neighbor.binary_merge_eligible
 #endif
+                              , neighbor.neighbor_index
+                              , neighbor.swallow_dirty_idx
+                              , neighbor.swallow_dirty_hdr
+                              , neighbor.swallow_dirty_cap
                               );
     }
 

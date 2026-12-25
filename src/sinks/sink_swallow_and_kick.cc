@@ -18,6 +18,7 @@
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"
 #include "../mesh/mode_b_local_walker.h"
@@ -391,24 +392,55 @@ double sink_wind_spawn_threshold(int i, double spendable_mass)
 void spawn_sink_wind_feedback(void)
 {
     if(ghost_require_no_live_pool_for_layout_change("spawn_sink_wind_feedback")) {return;}
-    step_materialize_active();
     int n_particles_split = 0, MPI_n_particles_split;
-    const size_t original_active_count = ActiveParticleList.size();
-    int shadow_n = 0;
-    const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     int *gpu_spawn_candidates = nullptr;
     int n_gpu_spawn_candidates = 0;
-    const size_t gpu_spawn_min = walk_shadow ? 4096u : 512u;
-    const bool use_gpu_spawn_cands =
-        (original_active_count >= gpu_spawn_min && gizmo_particle_storage_is_device_resident() &&
-         gizmo_gpu_filter_spawn_candidates(ActiveParticleList.data(), (int)original_active_count,
-                                           &gpu_spawn_candidates, &n_gpu_spawn_candidates));
-    if(use_gpu_spawn_cands) { walk_shadow = nullptr; }
-    const int *scan_list = use_gpu_spawn_cands ? gpu_spawn_candidates : ActiveParticleList.data();
-    const size_t scan_count = use_gpu_spawn_cands ? (size_t)n_gpu_spawn_candidates : original_active_count;
+    bool use_gpu_spawn_cands = false;
+    int shadow_n = 0;
+    const HostWalkShadowParticle *walk_shadow = nullptr;
+
+    /* Avoid materializing ActiveParticleList on host when this rank can certify
+     * zero active sinks from TimeBinCountSink or filter active spawners directly
+     * from the borrowed device active publication. */
+    bool zero_local_spawners = false;
+#if !defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
+    {
+        long long active_sinks_est = 0;
+        for(int b = 0; b < TIMEBINS; ++b) {
+            if(TimeBinActive[b]) {active_sinks_est += TimeBinCountSink[b];}
+        }
+        if(active_sinks_est == 0 && !gizmo_controlled_stop_local_reason()) {
+            zero_local_spawners = true;
+        }
+    }
+#endif
+    if(!zero_local_spawners) {
+        StepActiveDeviceView spawn_active;
+        const bool spawn_resident = step_borrow_active_device(spawn_active);
+        if(spawn_resident && spawn_active.count > 0 && gizmo_particle_storage_is_device_resident()) {
+            use_gpu_spawn_cands = (gizmo_gpu_filter_spawn_candidates(
+                NULL, spawn_active.count, &gpu_spawn_candidates, &n_gpu_spawn_candidates) != 0);
+        }
+        if(!use_gpu_spawn_cands) {
+            step_materialize_active();
+            const size_t original_active_count = ActiveParticleList.size();
+            walk_shadow = host_walk_shadow_ptr(&shadow_n);
+            const size_t gpu_spawn_min = walk_shadow ? 4096u : 512u;
+            use_gpu_spawn_cands =
+                (original_active_count >= gpu_spawn_min && gizmo_particle_storage_is_device_resident() &&
+                 gizmo_gpu_filter_spawn_candidates(ActiveParticleList.data(), (int)original_active_count,
+                                                   &gpu_spawn_candidates, &n_gpu_spawn_candidates));
+            if(use_gpu_spawn_cands) { walk_shadow = nullptr; }
+        }
+    }
+    const size_t scan_count = zero_local_spawners ? 0u
+                            : (use_gpu_spawn_cands ? (size_t)n_gpu_spawn_candidates : ActiveParticleList.size());
     for (size_t active_index = 0; active_index < scan_count; ++active_index)
     {
-        const int i = scan_list[active_index];
+        /* Index ActiveParticleList directly on the host fallback so a push_back()
+         * reallocation inside sink_spawn_particle_wind_shell cannot dangle a cached pointer. */
+        const int i = use_gpu_spawn_cands ? gpu_spawn_candidates[active_index]
+                                          : ActiveParticleList[active_index];
         long nmax = (int)(0.99*All.MaxPart); if(All.MaxPart-20 < nmax) nmax=All.MaxPart-20; int ptype_can_spawn = 0;
         const int ptype_i = (walk_shadow && i >= 0 && i < shadow_n) ? (int)walk_shadow[i].Type : (int)P[i].Type;
         if(ptype_i == 5) {ptype_can_spawn = 1;}
@@ -1035,6 +1067,11 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 
         /* now we need to make sure everything is correctly placed in timebins for the tree */
         P[j].TimeBin = bin; // get the timebin, and put this particle into the appropriate timebin
+        /* Materialize the current device active list onto host before appending j and
+         * invalidating the device publication (no-op if ActiveParticleList is already current).
+         * Must stay before any layout-generation bump so step_materialize_active() sees the
+         * live layout generation. */
+        step_materialize_active();
         ActiveParticleList.push_back(j);
         step_timebins_host_edit();
         step_invalidate_active();

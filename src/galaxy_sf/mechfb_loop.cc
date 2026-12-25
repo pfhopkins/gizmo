@@ -455,8 +455,18 @@ IterResult MechFBSpec::after_iter(const AfterIterContext<MechFBSpec>& ctx,
  * their original sg.num_active_local positions (runner.cc:4140-4141 comment),
  * so iterating by sg.num_active_local always reads the correct per-slot
  * accum even on the final iter. */
+#ifdef OTH_P0_SCOREBOARD
+static double s_mechfb_local_fill_s = 0.0;
+static double s_mechfb_after_iter_s = 0.0;
+static double s_mechfb_wb_end_s = 0.0;
+static unsigned long long s_mechfb_run_calls = 0;
+#endif
+
 void MechFBSpec::after_iter_global(const neighbor_loop_args& args,
                                     const NlrIterDriver<MechFBSpec>& drv) {
+#ifdef OTH_P0_SCOREBOARD
+    const double t0_ai = MPI_Wtime();
+#endif
     /* SFINAE detector requires the args parameter to be `const neighbor_loop_args&`
      * (the base type — runner.h:1584-1591). num_subgroups / subgroups live on
      * the derived neighbor_loop_args_iterative; reach them via drv.args. */
@@ -498,6 +508,9 @@ void MechFBSpec::after_iter_global(const neighbor_loop_args& args,
             host_walk_shadow_update_particle(i);
         }
     }
+#ifdef OTH_P0_SCOREBOARD
+    s_mechfb_after_iter_s += (MPI_Wtime() - t0_ai);
+#endif
 }
 
 /* ============================================================================
@@ -721,6 +734,9 @@ void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& args,
                                       const NeighborLoopPlan& /*plan*/) {
     auto *aux = static_cast<Aux*>(args.aux);
     if (aux && aux->num_modes > 0 && aux->modes[aux->mode_idx] < 0) { return; }
+#ifdef OTH_P0_SCOREBOARD
+    const double t0_wb = MPI_Wtime();
+#endif
     if (NTask > 1) {
         int loc_need_wb = 0;
         if (aux && aux->d_gas_iter) {
@@ -733,10 +749,16 @@ void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& args,
         if (!glob_need_wb) {
             ghost_write_detector_register_writeback();
             mechfb_writeback_detail::s_ctx.num_ghosts = 0;
+#ifdef OTH_P0_SCOREBOARD
+            s_mechfb_wb_end_s += (MPI_Wtime() - t0_wb);
+#endif
             return;
         }
     }
     ghost_writeback_end_bundle(&mechfb_writeback_detail::bundle);
+#ifdef OTH_P0_SCOREBOARD
+    s_mechfb_wb_end_s += (MPI_Wtime() - t0_wb);
+#endif
 }
 
 void MechFBSpec::reset_per_iter_device_context(
@@ -754,6 +776,9 @@ void MechFBSpec::reset_per_iter_device_context(
     /* Fill per_active_local directly for active stars in this mode.
      * Parallelized with OpenMP except under GALSF_FB_MECHANICAL_SNE_SPAWN where
      * particle2in_addFB_SNe updates the shared Max_Unspawned_MassUnits_fromSink. */
+#ifdef OTH_P0_SCOREBOARD
+    const double t0_lf = MPI_Wtime();
+#endif
     const int N = args_iter.num_active;
     if (N > 0 && ctx.per_active_local != nullptr && args_iter.active_list != nullptr) {
         MechFBLocalIn *dst = const_cast<MechFBLocalIn*>(ctx.per_active_local);
@@ -769,6 +794,9 @@ void MechFBSpec::reset_per_iter_device_context(
             }
         }
     }
+#ifdef OTH_P0_SCOREBOARD
+    s_mechfb_local_fill_s += (MPI_Wtime() - t0_lf);
+#endif
 
     /* Persistent grow-only d_gas_iter + ghost_touched pool: allocated and zeroed
      * only when num_ghosts_now exceeds prior high-water capacity. */
@@ -840,10 +868,24 @@ static struct MechFBTouchedList s_mechfb_home_touched{nullptr, nullptr, 0};
 
 struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
     const int n = (n_gas > 0) ? n_gas : 1;
+    const int headroom = ((n >> 3) > 8192) ? (n >> 3) : 8192;
+    int grow_n = (n <= INT_MAX - headroom) ? (n + headroom) : n;
+    if (All.MaxPartGas > n && grow_n > All.MaxPartGas) { grow_n = All.MaxPartGas; }
     if (n > s_mechfb_gas_delta_cap) {
-        if (s_mechfb_gas_delta) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_gas_delta);
-        const size_t want_bytes = (size_t) n * sizeof(struct MechFBGasDelta);
+        if (s_mechfb_gas_delta) {
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_gas_delta_regrow"); } catch (...) {}
+            gizmo_gpu_free_shared(s_mechfb_gas_delta);
+            s_mechfb_gas_delta = nullptr;
+            s_mechfb_gas_delta_cap = 0;
+        }
+        int alloc_n = grow_n;
+        size_t want_bytes = (size_t) alloc_n * sizeof(struct MechFBGasDelta);
         s_mechfb_gas_delta = (struct MechFBGasDelta *) gizmo_gpu_alloc_shared(want_bytes, "mechfb_gas_delta");
+        if (!s_mechfb_gas_delta && alloc_n > n) {
+            alloc_n = n;
+            want_bytes = (size_t) alloc_n * sizeof(struct MechFBGasDelta);
+            s_mechfb_gas_delta = (struct MechFBGasDelta *) gizmo_gpu_alloc_shared(want_bytes, "mechfb_gas_delta");
+        }
         if (!s_mechfb_gas_delta) {
             s_mechfb_gas_delta_cap = 0;
             char msg[256];
@@ -854,22 +896,37 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
             gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
             return nullptr;
         }
-        Kokkos::fence();
-        for (int j = 0; j < n; ++j) mechfb_writeback_detail::mechfb_gas_delta_zero(&s_mechfb_gas_delta[j]);
-        Kokkos::fence();
-        s_mechfb_gas_delta_cap = n;
+        /* Zero freshly allocated SharedSpace on host OpenMP threads rather than
+         * from a GPU kernel: GPU first-touch of ~300 MiB hipMallocManaged triggers
+         * a ROCm HMM page-fault storm (~0.5-1.1 s per regrow), whereas host OpenMP
+         * zeroing populates pages locally in ~5-8 ms. */
+        struct MechFBGasDelta *buf = s_mechfb_gas_delta;
+#ifdef _OPENMP
+        const int zero_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) alloc_n);
+#pragma omp parallel for schedule(static) if(zero_thr)
+#endif
+        for (int j = 0; j < alloc_n; ++j) {
+            mechfb_writeback_detail::mechfb_gas_delta_zero(&buf[j]);
+        }
+        s_mechfb_gas_delta_cap = alloc_n;
     }
     if (n > s_mechfb_home_touched.cap) {
         if (s_mechfb_home_touched.indices) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.indices);
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_home_touched_regrow"); } catch (...) {}
+            gizmo_gpu_free_shared(s_mechfb_home_touched.indices);
             s_mechfb_home_touched.indices = nullptr;
+            s_mechfb_home_touched.cap = 0;
         }
         if (!s_mechfb_home_touched.count) {
             s_mechfb_home_touched.count = (int *) gizmo_gpu_alloc_shared(2 * sizeof(int), "mechfb_home_touched_hdr");
         }
-        const size_t ht_bytes = (size_t) n * sizeof(int);
-        s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared(ht_bytes, "mechfb_home_touched");
-        s_mechfb_home_touched.cap = (s_mechfb_home_touched.indices && s_mechfb_home_touched.count) ? n : 0;
+        int ht_alloc_n = grow_n;
+        s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) ht_alloc_n * sizeof(int), "mechfb_home_touched");
+        if (!s_mechfb_home_touched.indices && ht_alloc_n > n) {
+            ht_alloc_n = n;
+            s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) ht_alloc_n * sizeof(int), "mechfb_home_touched");
+        }
+        s_mechfb_home_touched.cap = (s_mechfb_home_touched.indices && s_mechfb_home_touched.count) ? ht_alloc_n : 0;
     }
     if (s_mechfb_home_touched.count) {
         s_mechfb_home_touched.count[0] = 0;
@@ -984,6 +1041,13 @@ void mechfb_run_iterative(int *active_list, int num_active,
 
     /* Guardrail: fence only if device kernels ran; host-only Mode B needs no GPU fence. */
     if (aux.used_device_path) { Kokkos::fence(); }
+#ifdef OTH_P0_SCOREBOARD
+    ++s_mechfb_run_calls;
+    if (ThisTask == 0 && (s_mechfb_run_calls == 1 || (s_mechfb_run_calls % 128 == 0))) {
+        printf("[MECHFB_RUN_SPLIT] rank=0 calls=%llu local_fill=%.4fs after_iter=%.4fs wb_end=%.4fs\n",
+               s_mechfb_run_calls, s_mechfb_local_fill_s, s_mechfb_after_iter_s, s_mechfb_wb_end_s);
+    }
+#endif
 }
 
 /* ============================================================================
@@ -1002,6 +1066,17 @@ struct EventSums {
     KOKKOS_INLINE_FUNCTION EventSums &operator+=(const EventSums &o) {
         for (int q = 0; q < 6; ++q) {diag[q] += o.diag[q];}
         bad_age_bins += o.bad_age_bins;
+        return *this;
+    }
+};
+
+struct SelectSummary {
+    int count;
+    int mode_mask;
+    KOKKOS_INLINE_FUNCTION SelectSummary() : count(0), mode_mask(0) {}
+    KOKKOS_INLINE_FUNCTION SelectSummary &operator+=(const SelectSummary &o) {
+        count += o.count;
+        mode_mask |= o.mode_mask;
         return *this;
     }
 };
@@ -1041,6 +1116,9 @@ namespace Kokkos {
 template <> struct reduction_identity<mechfb_eventrate_detail::EventSums> {
     KOKKOS_FORCEINLINE_FUNCTION static mechfb_eventrate_detail::EventSums sum() {return mechfb_eventrate_detail::EventSums();}
 };
+template <> struct reduction_identity<mechfb_eventrate_detail::SelectSummary> {
+    KOKKOS_FORCEINLINE_FUNCTION static mechfb_eventrate_detail::SelectSummary sum() {return mechfb_eventrate_detail::SelectSummary();}
+};
 }
 #endif
 
@@ -1053,10 +1131,15 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
     const bool native = step_borrow_active_device(step_active);
     const int n_act = native ? step_active.count : (int) ActiveParticleList.size();
     if (n_act <= 0) {return 1;}  /* no active particle: nothing to clear or draw, the sums stay zero */
-    if (!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {return 0;}
+    const bool allow_discrete = native
+        && step_discrete_particle_storage()
+        && n_act >= 1024
+        && All.GPUParticleLoopOffloadMinCount != INT_MAX;
+    if (!allow_discrete && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {return 0;}
+    const bool fused_small = native && (n_act <= 16384);
     ScratchTrim trim;
     (void) trim;
-    if (!s_scratch.ensure(n_act)) {return 0;}
+    if (!fused_small && !s_scratch.ensure(n_act)) {return 0;}
     try { GIZMO_GPU_ENSURE_ALL_FRESH(); } catch (...) {return 0;}
 
     using namespace particle_arena;
@@ -1071,37 +1154,49 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
     DevicePhase phase = device_begin(reads, fields(FG_STELLAR), "mechfb_event_draws");
     struct particle_data *kp = phase.p;
     const int *d_in = native ? step_active.ids : s_scratch.ids;
-    int *d_cand = s_scratch.candidates;
-    int *d_count = s_scratch.count;
     const Kokkos::DefaultExecutionSpace exec;
     EventSums sums;
     bool ok = false, mutated = false;
     try {
-        if (!native) {
-            Kokkos::deep_copy(exec,
-                              Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(s_scratch.ids, (size_t) n_act),
-                              Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t) n_act));
-        }
-        mutated = true;
-        Kokkos::parallel_scan("mechfb_event_candidates", Kokkos::RangePolicy<>(exec, 0, n_act),
-                              KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
-            const int i = d_in[k];
-            const int candidate = mechfb_event_candidate_core(i, kp);
-            if (final_pass) {
+        if (fused_small) {
+            mutated = true;
+            Kokkos::parallel_reduce("mechfb_event_draws_fused", Kokkos::RangePolicy<>(exec, 0, n_act),
+                                    KOKKOS_LAMBDA(const int k, EventSums &acc) {
+                const int i = d_in[k];
                 mechfb_clear_events_core(i, kp);
-                if (candidate) {d_cand[before] = i;}
-                if (k == n_act - 1) {d_count[0] = before + candidate;}
+                if (!mechfb_event_candidate_core(i, kp)) {return;}
+                double d[6] = {0, 0, 0, 0, 0, 0};
+                acc.bad_age_bins += mechfb_draw_events_core(i, kp, d);
+                for (int q = 0; q < 6; ++q) {acc.diag[q] += d[q];}
+            }, Kokkos::Sum<EventSums>(sums));
+        } else {
+            int *d_cand = s_scratch.candidates;
+            int *d_count = s_scratch.count;
+            if (!native) {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(s_scratch.ids, (size_t) n_act),
+                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t) n_act));
             }
-            before += candidate;
-        });
-        Kokkos::parallel_reduce("mechfb_event_draws", Kokkos::RangePolicy<>(exec, 0, n_act),
-                                KOKKOS_LAMBDA(const int k, EventSums &acc) {
-            if (k >= d_count[0]) {return;}
-            double d[6] = {0, 0, 0, 0, 0, 0};
-            acc.bad_age_bins += mechfb_draw_events_core(d_cand[k], kp, d);
-            for (int q = 0; q < 6; ++q) {acc.diag[q] += d[q];}
-        }, Kokkos::Sum<EventSums>(sums));
-        exec.fence("mechfb_event_draws");
+            mutated = true;
+            Kokkos::parallel_scan("mechfb_event_candidates", Kokkos::RangePolicy<>(exec, 0, n_act),
+                                  KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
+                const int i = d_in[k];
+                const int candidate = mechfb_event_candidate_core(i, kp);
+                if (final_pass) {
+                    mechfb_clear_events_core(i, kp);
+                    if (candidate) {d_cand[before] = i;}
+                    if (k == n_act - 1) {d_count[0] = before + candidate;}
+                }
+                before += candidate;
+            });
+            Kokkos::parallel_reduce("mechfb_event_draws", Kokkos::RangePolicy<>(exec, 0, n_act),
+                                    KOKKOS_LAMBDA(const int k, EventSums &acc) {
+                if (k >= d_count[0]) {return;}
+                double d[6] = {0, 0, 0, 0, 0, 0};
+                acc.bad_age_bins += mechfb_draw_events_core(d_cand[k], kp, d);
+                for (int q = 0; q < 6; ++q) {acc.diag[q] += d[q];}
+            }, Kokkos::Sum<EventSums>(sums));
+        }
         ok = !gizmo_gpu_check_last_error("mechfb_event_draws", n_act, 0);
     } catch (const std::exception &) {
         try { exec.fence("mechfb_event_draws_failed"); } catch (...) {
@@ -1125,6 +1220,108 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
     return 1;
 #else
     (void) diag; (void) bad_age_bins;
+    return 0;
+#endif
+}
+
+int mechfb_select_active_device(int **selected_out, int *num_selected_out,
+                                int mode_loc[6], int max_modes)
+{
+    if (selected_out) {*selected_out = nullptr;}
+    if (num_selected_out) {*num_selected_out = 0;}
+    for (int m = 0; m < 6; ++m) {mode_loc[m] = 0;}
+#if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED) && !(defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))
+    using namespace mechfb_eventrate_detail;
+    if (!selected_out || !num_selected_out || max_modes < 2 || max_modes > 6) {return 0;}
+    if (gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return 0;}
+    StepActiveDeviceView step_active;
+    const bool native = step_borrow_active_device(step_active);
+    if (!native) {return 0;}
+    const int n_act = step_active.count;
+    if (n_act <= 0) {return 1;}
+    const bool allow_discrete = step_discrete_particle_storage()
+        && n_act >= 1024
+        && All.GPUParticleLoopOffloadMinCount != INT_MAX;
+    if (!allow_discrete && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {return 0;}
+    try { GIZMO_GPU_ENSURE_ALL_FRESH(); } catch (...) {return 0;}
+
+    using namespace particle_arena;
+    FieldMask reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_STELLAR);
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+    reads |= fields(FG_TIMEBIN);
+#endif
+    DevicePhase phase = device_begin(reads, 0, "mechfb_select_active");
+    struct particle_data *kp = phase.p;
+    const int *d_in = step_active.ids;
+    const Kokkos::DefaultExecutionSpace exec;
+    SelectSummary summary;
+    int *h_sel = nullptr;
+    bool ok = false;
+    ScratchTrim trim;
+    (void) trim;
+    try {
+        Kokkos::parallel_reduce("mechfb_select_probe", Kokkos::RangePolicy<>(exec, 0, n_act),
+                                KOKKOS_LAMBDA(const int k, SelectSummary &acc) {
+            const int i = d_in[k];
+            if (mechanical_fb_star_active_check(i, -2, kp)) {
+                acc.count += 1;
+                int mask = (1 << 0) | (1 << 1);
+                if (max_modes > 2 && mechanical_fb_star_active_check(i, 0, kp)) {mask |= (1 << 2);}
+                if (max_modes > 3 && mechanical_fb_star_active_check(i, 1, kp)) {mask |= (1 << 3);}
+                if (max_modes > 4 && mechanical_fb_star_active_check(i, 2, kp)) {mask |= (1 << 4);}
+                if (max_modes > 5 && mechanical_fb_star_active_check(i, 3, kp)) {mask |= (1 << 5);}
+                acc.mode_mask |= mask;
+            }
+        }, Kokkos::Sum<SelectSummary>(summary));
+        if (!gizmo_gpu_check_last_error("mechfb_select_probe", n_act, 0)
+            && summary.count >= 0 && summary.count <= n_act) {
+            if (summary.count == 0) {
+                ok = true;
+            } else if (s_scratch.ensure(n_act)) {
+                int *d_sel = s_scratch.candidates;
+                int *d_cnt = s_scratch.count;
+                const int cap_sel = summary.count;
+                Kokkos::parallel_scan("mechfb_select_compact", Kokkos::RangePolicy<>(exec, 0, n_act),
+                                      KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
+                    const int i = d_in[k];
+                    const int take = mechanical_fb_star_active_check(i, -2, kp) ? 1 : 0;
+                    if (final_pass) {
+                        if (take && before < cap_sel) {d_sel[before] = i;}
+                        if (k == n_act - 1) {d_cnt[0] = before + take;}
+                    }
+                    before += take;
+                });
+                h_sel = (int *) malloc((size_t) summary.count * sizeof(int));
+                int h_cnt = -1;
+                if (h_sel) {
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_sel, (size_t) summary.count),
+                                      Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sel, (size_t) summary.count));
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_cnt),
+                                      Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt));
+                    exec.fence("mechfb_select_compact_d2h");
+                    ok = (!gizmo_gpu_check_last_error("mechfb_select_compact", summary.count, 0) && h_cnt == summary.count);
+                }
+            }
+        }
+    } catch (const std::exception &) {
+        try { exec.fence("mechfb_select_active_err"); } catch (...) {}
+        ok = false;
+    }
+    device_end(phase);
+    if (!ok) {
+        free(h_sel);
+        return 0;
+    }
+    for (int m = 0; m < max_modes; ++m) {
+        mode_loc[m] = (summary.mode_mask & (1 << m)) ? 1 : 0;
+    }
+    *selected_out = h_sel;
+    *num_selected_out = summary.count;
+    return 1;
+#else
+    (void) max_modes;
     return 0;
 #endif
 }

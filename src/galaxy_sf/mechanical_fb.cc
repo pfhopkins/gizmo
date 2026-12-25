@@ -356,76 +356,125 @@ void mechanical_fb_calc_toplevel(void)
 {
     PRINT_STATUS("Start mechanical feedback computation...");
 
+#ifdef OTH_P0_SCOREBOARD
+    struct MechFBTopStats {
+        unsigned long long calls, firing_calls, dev_sel, dev_quiet;
+        double select_s, mode_allreduce_s, admit_allreduce_s, runner_s, drain_s;
+    };
+    static MechFBTopStats s_mfb_stats{};
+    const double t0_all = MPI_Wtime();
+    double t_sel = 0.0, t_mode_ar = 0.0, t_admit_ar = 0.0, t_run = 0.0, t_drain = 0.0;
+    bool did_fire = false, did_dev_sel = false, did_dev_quiet = false;
+    int diag_num_active = 0;
+#endif
+
     /* GPU port: dispatch all 6 modes at once on the GPU, sharing a single
        neighbor list across modes. See galaxy_sf/mechfb_loop.{h,cc} (runner-template
        port); the legacy galaxy_sf/mechanical_fb_gpu.cc evaluator has been deleted. */
     {
         /* Build SUPERSET active list AND per-mode activity mask in a single
-         * OpenMP pass while preserving exact ActiveParticleList order. */
+         * pass while preserving exact ActiveParticleList order. Prefer device
+         * selection from the borrowed active publication on discrete HBM so
+         * quiet steps never materialize ActiveParticleList or XNACK-scan P[]. */
         const int modes_canonical[6] = {-2, -1, 0, 1, 2, 3};
         const int max_modes = mechfb_compute_num_modes();
         int mode_loc[6] = {0, 0, 0, 0, 0, 0};
         std::vector<int> nl_active_vec;
-        step_materialize_active();
-        const int n_act = (int) ActiveParticleList.size();
-        int shadow_n = 0;
-        const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+        int *gpu_sel = NULL;
+        int gpu_n_sel = 0;
+        const bool used_gpu_sel =
+            (mechfb_select_active_device(&gpu_sel, &gpu_n_sel, mode_loc, max_modes) != 0);
+        if(!used_gpu_sel)
+        {
+            step_materialize_active();
+            const int n_act = (int) ActiveParticleList.size();
+            int shadow_n = 0;
+            const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
 #ifdef _OPENMP
-        if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act)) {
-            const int nthr = omp_get_max_threads();
-            std::vector<std::vector<int>> t_act((size_t) nthr);
-            std::vector<int> t_mode((size_t) nthr * 6u, 0);
+            if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act)) {
+                const int nthr = omp_get_max_threads();
+                std::vector<std::vector<int>> t_act((size_t) nthr);
+                std::vector<int> t_mode((size_t) nthr * 6u, 0);
 #pragma omp parallel num_threads(nthr)
-            {
-                const int tid = omp_get_thread_num();
-                auto &my_act = t_act[(size_t) tid];
-                int *my_mode = &t_mode[(size_t) tid * 6u];
+                {
+                    const int tid = omp_get_thread_num();
+                    auto &my_act = t_act[(size_t) tid];
+                    int *my_mode = &t_mode[(size_t) tid * 6u];
 #pragma omp for schedule(static)
+                    for(int a = 0; a < n_act; a++) {
+                        const int ii = ActiveParticleList[a];
+                        if(walk_shadow && ii >= 0 && ii < shadow_n && walk_shadow[ii].Type <= 1) {continue;}
+                        if(addFB_evaluate_active_check(ii, -2)) {
+                            my_act.push_back(ii);
+                            my_mode[0] = 1;
+                            my_mode[1] = 1;
+                            for(int m = 2; m < max_modes; m++) {
+                                if(!my_mode[m] && addFB_evaluate_active_check(ii, modes_canonical[m])) {my_mode[m] = 1;}
+                            }
+                        }
+                    }
+                }
+                size_t tot = 0;
+                for(int t = 0; t < nthr; t++) {
+                    tot += t_act[(size_t) t].size();
+                    for(int m = 0; m < max_modes; m++) {
+                        if(t_mode[(size_t) t * 6u + (size_t) m]) {mode_loc[m] = 1;}
+                    }
+                }
+                nl_active_vec.reserve(tot);
+                for(int t = 0; t < nthr; t++) {
+                    nl_active_vec.insert(nl_active_vec.end(), t_act[(size_t) t].begin(), t_act[(size_t) t].end());
+                }
+            } else
+#endif
+            {
                 for(int a = 0; a < n_act; a++) {
                     const int ii = ActiveParticleList[a];
                     if(walk_shadow && ii >= 0 && ii < shadow_n && walk_shadow[ii].Type <= 1) {continue;}
                     if(addFB_evaluate_active_check(ii, -2)) {
-                        my_act.push_back(ii);
-                        my_mode[0] = 1;
-                        my_mode[1] = 1;
+                        nl_active_vec.push_back(ii);
+                        mode_loc[0] = 1;
+                        mode_loc[1] = 1;
                         for(int m = 2; m < max_modes; m++) {
-                            if(!my_mode[m] && addFB_evaluate_active_check(ii, modes_canonical[m])) {my_mode[m] = 1;}
+                            if(!mode_loc[m] && addFB_evaluate_active_check(ii, modes_canonical[m])) {mode_loc[m] = 1;}
                         }
                     }
                 }
             }
-            size_t tot = 0;
-            for(int t = 0; t < nthr; t++) {
-                tot += t_act[(size_t) t].size();
-                for(int m = 0; m < max_modes; m++) {
-                    if(t_mode[(size_t) t * 6u + (size_t) m]) {mode_loc[m] = 1;}
-                }
-            }
-            nl_active_vec.reserve(tot);
-            for(int t = 0; t < nthr; t++) {
-                nl_active_vec.insert(nl_active_vec.end(), t_act[(size_t) t].begin(), t_act[(size_t) t].end());
-            }
-        } else
-#endif
-        {
-            for(int a = 0; a < n_act; a++) {
-                const int ii = ActiveParticleList[a];
-                if(walk_shadow && ii >= 0 && ii < shadow_n && walk_shadow[ii].Type <= 1) {continue;}
-                if(addFB_evaluate_active_check(ii, -2)) {
-                    nl_active_vec.push_back(ii);
-                    mode_loc[0] = 1;
-                    mode_loc[1] = 1;
-                    for(int m = 2; m < max_modes; m++) {
-                        if(!mode_loc[m] && addFB_evaluate_active_check(ii, modes_canonical[m])) {mode_loc[m] = 1;}
-                    }
-                }
-            }
         }
-        const int num_active = (int) nl_active_vec.size();
+        const int num_active = used_gpu_sel ? gpu_n_sel : (int) nl_active_vec.size();
+        int *active_ptr = used_gpu_sel ? gpu_sel : nl_active_vec.data();
+#ifdef OTH_P0_SCOREBOARD
+        const double t1_sel = MPI_Wtime();
+        t_sel = t1_sel - t0_all;
+        did_dev_sel = used_gpu_sel;
+        did_dev_quiet = used_gpu_sel && (num_active == 0);
+        diag_num_active = num_active;
+#endif
         /* Single 6-int MPI_Allreduce replaces the prior 1-int reduce with zero extra collectives. */
         int mode_glob[6] = {0, 0, 0, 0, 0, 0};
         MPI_Allreduce(mode_loc, mode_glob, 6, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(!mode_glob[0]) { return; }
+#ifdef OTH_P0_SCOREBOARD
+        const double t2_ar = MPI_Wtime();
+        t_mode_ar = t2_ar - t1_sel;
+#endif
+        if(!mode_glob[0]) {
+            free(gpu_sel);
+#ifdef OTH_P0_SCOREBOARD
+            ++s_mfb_stats.calls;
+            if(did_dev_sel) ++s_mfb_stats.dev_sel;
+            if(did_dev_quiet) ++s_mfb_stats.dev_quiet;
+            s_mfb_stats.select_s += t_sel;
+            s_mfb_stats.mode_allreduce_s += t_mode_ar;
+            if((s_mfb_stats.calls == 1 && ThisTask == 0) || (ThisTask == 0 && (s_mfb_stats.calls % 512 == 0))) {
+                printf("[MECHFB_TOP_SPLIT] rank=0 calls=%llu fire=%llu dev_sel=%llu dev_quiet=%llu sel=%.4fs mode_ar=%.4fs admit_ar=%.4fs run=%.4fs drain=%.4fs\n",
+                       s_mfb_stats.calls, s_mfb_stats.firing_calls, s_mfb_stats.dev_sel, s_mfb_stats.dev_quiet,
+                       s_mfb_stats.select_s, s_mfb_stats.mode_allreduce_s, s_mfb_stats.admit_allreduce_s,
+                       s_mfb_stats.runner_s, s_mfb_stats.drain_s);
+            }
+#endif
+            return;
+        }
         int active_modes[6] = {0, 0, 0, 0, 0, 0};
         int num_active_modes = 0;
         for(int m = 0; m < max_modes; m++) {
@@ -446,19 +495,59 @@ void mechanical_fb_calc_toplevel(void)
                                           "no feedback is deposited", __FILE__, __LINE__, __FUNCTION__);
         }
         MPI_Allreduce(&deposit_buffer_missing, &any_missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(any_missing) { return; }
+#ifdef OTH_P0_SCOREBOARD
+        const double t3_admit = MPI_Wtime();
+        t_admit_ar = t3_admit - t2_ar;
+#endif
+        if(any_missing) { free(gpu_sel); return; }
         int dummy_active = 0;
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
-        single_star_feedback_prepare(num_active > 0 ? nl_active_vec.data() : &dummy_active, num_active);
+        single_star_feedback_prepare(num_active > 0 ? active_ptr : &dummy_active, num_active);
 #endif
-        mechfb_run_iterative(num_active > 0 ? nl_active_vec.data() : &dummy_active,
+        mechfb_run_iterative(num_active > 0 ? active_ptr : &dummy_active,
                               num_active, LocalGasMechFBInfoTemp, N_gas,
                               active_modes, num_active_modes);
+        free(gpu_sel);
+#ifdef OTH_P0_SCOREBOARD
+        const double t4_run = MPI_Wtime();
+        t_run = t4_run - t3_admit;
+        did_fire = true;
+#endif
     }
 
 
 
+#ifdef OTH_P0_SCOREBOARD
+    const double t4_drain0 = MPI_Wtime();
+#endif
     verify_and_assign_local_mechfb_integrals();
+#ifdef OTH_P0_SCOREBOARD
+    const double t5_end = MPI_Wtime();
+    t_drain = t5_end - t4_drain0;
+    ++s_mfb_stats.calls;
+    if(did_fire) ++s_mfb_stats.firing_calls;
+    if(did_dev_sel) ++s_mfb_stats.dev_sel;
+    if(did_dev_quiet) ++s_mfb_stats.dev_quiet;
+    s_mfb_stats.select_s += t_sel;
+    s_mfb_stats.mode_allreduce_s += t_mode_ar;
+    s_mfb_stats.admit_allreduce_s += t_admit_ar;
+    s_mfb_stats.runner_s += t_run;
+    s_mfb_stats.drain_s += t_drain;
+    const double call_wall = t5_end - t0_all;
+    static int s_slow_prints = 0;
+    if(ThisTask == 0 && call_wall >= 0.05 && s_slow_prints < 16) {
+        ++s_slow_prints;
+        printf("[MECHFB_SLOW_STEP] rank=%d step=%lld n_sel=%d dev=%d wall=%.4fs (sel=%.4f mode_ar=%.4f admit_ar=%.4f run=%.4f drain=%.4f)\n",
+               ThisTask, (long long)All.NumCurrentTiStep, diag_num_active, did_dev_sel ? 1 : 0,
+               call_wall, t_sel, t_mode_ar, t_admit_ar, t_run, t_drain);
+    }
+    if((s_mfb_stats.calls == 1 && ThisTask == 0) || (ThisTask == 0 && (s_mfb_stats.calls % 512 == 0))) {
+        printf("[MECHFB_TOP_SPLIT] rank=0 calls=%llu fire=%llu dev_sel=%llu dev_quiet=%llu sel=%.4fs mode_ar=%.4fs admit_ar=%.4fs run=%.4fs drain=%.4fs\n",
+               s_mfb_stats.calls, s_mfb_stats.firing_calls, s_mfb_stats.dev_sel, s_mfb_stats.dev_quiet,
+               s_mfb_stats.select_s, s_mfb_stats.mode_allreduce_s, s_mfb_stats.admit_allreduce_s,
+               s_mfb_stats.runner_s, s_mfb_stats.drain_s);
+    }
+#endif
     /* persistent buffer: NOT freed -- reused across steps, kept all-zero by the
      * drain-zero in verify_and_assign_local_mechfb_integrals. */
 }

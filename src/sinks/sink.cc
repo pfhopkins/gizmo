@@ -73,6 +73,18 @@ void sink_accretion(void)
     }
 
 #if defined(SINK_GRAVCAPTURE_NONGAS)
+    static bool s_swallow_id_clean = false;
+    static unsigned long long s_swallow_id_layout_gen = 0;
+    static int s_swallow_id_numpart = -1;
+    const auto swallow_layout_gen = particle_arena::layout_stamp().generation;
+    const bool skip_pre_swallow_clear =
+#ifdef GRAIN_FLUID
+        false;
+#else
+        (s_swallow_id_clean && swallow_layout_gen == s_swallow_id_layout_gen
+         && NumPart == s_swallow_id_numpart && !gizmo_controlled_stop_local_reason());
+#endif
+    if(!skip_pre_swallow_clear)
     {
         const long n_part = (long) NumPart;
         if(!(gpu_domain_takes(NumPart) && gpu_domain_zero_swallow_id(NumPart)))
@@ -84,6 +96,7 @@ void sink_accretion(void)
             particle_arena::note_module_scan("sink_swallowid_clear", n_part); /* a rank-wide pass on a sink step: counted with the module leases */
         }
     }
+    s_swallow_id_clean = false;
 #endif
 
     /* this is the PRE-PASS loop.*/
@@ -122,14 +135,44 @@ void sink_accretion(void)
     PRINT_STATUS(" ..closing sink operations");
 #if defined(SINK_GRAVCAPTURE_NONGAS)
     {
-        const long n_part = (long) NumPart;
-        if(!(gpu_domain_takes(NumPart) && gpu_domain_zero_swallow_id(NumPart)))
+        bool cleared_targeted = false;
+#ifndef GRAIN_FLUID
+        if(!gizmo_controlled_stop_local_reason()
+           && particle_arena::layout_stamp().generation == swallow_layout_gen
+           && sink_feed_clear_tracked_swallow_ids())
         {
+            cleared_targeted = true;
+        }
+#endif
+        if(!cleared_targeted)
+        {
+            const long n_part = (long) NumPart;
+            if(!(gpu_domain_takes(NumPart) && gpu_domain_zero_swallow_id(NumPart)))
+            {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
 #endif
-            for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;}
-            particle_arena::note_module_scan("sink_swallowid_reclear", n_part);
+                for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;}
+                particle_arena::note_module_scan("sink_swallowid_reclear", n_part);
+            }
+        }
+        if(!gizmo_controlled_stop_local_reason()) {
+#if defined(GHOST_WRITE_DETECTOR) || defined(DEBUG)
+            if(cleared_targeted) {
+                long leaked_swallow = 0;
+                for(long i = 0; i < (long)NumPart; i++) {
+                    if(P[i].SwallowID != 0) {++leaked_swallow;}
+                }
+                if(leaked_swallow > 0) {
+                    printf("sink_accretion: task %d detected %ld non-zero SwallowID after targeted clear\n",
+                           ThisTask, leaked_swallow);
+                    endrun(787202);
+                }
+            }
+#endif
+            s_swallow_id_clean = true;
+            s_swallow_id_layout_gen = particle_arena::layout_stamp().generation;
+            s_swallow_id_numpart = NumPart;
         }
     }
 #endif

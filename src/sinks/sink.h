@@ -157,8 +157,12 @@ struct SinkWindTemplate {
 };
 #endif
 
-/* sink_feed.c */
+/* sink_feed.c / sink_feed_loop.cc */
 void sink_feed_loop(void);
+void sink_feed_reset_swallow_tracker(void);
+bool sink_feed_swallow_tracker_type5_or_overflow(void);
+int  sink_feed_clear_tracked_swallow_ids(void);
+void sink_feed_release_swallow_tracker(void);
 
 void set_sink_mdot(int i, int n, double dt);
 void set_sink_new_mass(int i, int n, double dt);

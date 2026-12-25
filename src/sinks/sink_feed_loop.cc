@@ -22,13 +22,129 @@
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
 #include "../declarations/allvars.h"
 #include "../declarations/gpu_numeric_macros.h"
+#include "../declarations/gpu_error_check.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"               /* MUST precede sink_feed_loop.h */
 #include "../mesh/ghost_writeback.h"      /* scaffold + detector */
 #include "../mesh/ghost_writeback_ops.h"  /* manifest macros */
+#include "../mesh/ghost_symlist_lifecycle.h"
 #include "sink_feed_loop.h"
 
 #ifdef SINK_PARTICLES
+
+/* ============================================================================
+ * BOUNDED SWALLOWID DIRTY TRACKER (host + device shared)
+ * Records every local particle slot whose SwallowID is raised by sink_feed
+ * (Mode A device, Mode-B device eval, Mode-B host local/remote, and Mode-A
+ * ghost writeback apply) plus a 1-bit flag when any Type-5 sink is claimed.
+ * Enables zero-XNACK SinkStage::Swallow cohort reuse and O(N_claimed) clear.
+ * ========================================================================== */
+namespace {
+constexpr int kSinkSwallowDirtyCap = 4096;
+int *g_swallow_dirty_idx = nullptr;
+int *g_swallow_dirty_hdr = nullptr;   /* [0]=count, [1]=overflow, [2]=type5_claimed */
+bool g_swallow_tracker_armed = false;
+
+bool sink_feed_ensure_swallow_tracker(void)
+{
+    if(g_swallow_dirty_idx && g_swallow_dirty_hdr) {return true;}
+    if(!g_swallow_dirty_idx) {
+        g_swallow_dirty_idx = (int *)gizmo_gpu_alloc_shared((size_t)kSinkSwallowDirtyCap * sizeof(int), "sink_swallow_dirty_idx");
+    }
+    if(!g_swallow_dirty_hdr) {
+        g_swallow_dirty_hdr = (int *)gizmo_gpu_alloc_shared(3u * sizeof(int), "sink_swallow_dirty_hdr");
+    }
+    if(!g_swallow_dirty_idx || !g_swallow_dirty_hdr) {
+        if(g_swallow_dirty_idx) {gizmo_gpu_free_shared(g_swallow_dirty_idx); g_swallow_dirty_idx = nullptr;}
+        if(g_swallow_dirty_hdr) {gizmo_gpu_free_shared(g_swallow_dirty_hdr); g_swallow_dirty_hdr = nullptr;}
+        return false;
+    }
+    return true;
+}
+
+/* Called only from the serial ghost-writeback apply loop (ghost_writeback.cc);
+ * atomic update still protects against any future concurrent caller. */
+void sink_feed_record_swallow_dirty_host(int home_idx, bool is_type5)
+{
+    if(!g_swallow_tracker_armed || !g_swallow_dirty_hdr) {return;}
+    const int slot = Kokkos::atomic_fetch_add(&g_swallow_dirty_hdr[0], 1);
+    if(slot >= 0 && slot < kSinkSwallowDirtyCap && g_swallow_dirty_idx) {
+        g_swallow_dirty_idx[slot] = home_idx;
+    } else {
+        Kokkos::atomic_store(&g_swallow_dirty_hdr[1], 1);
+    }
+    if(is_type5) {Kokkos::atomic_store(&g_swallow_dirty_hdr[2], 1);}
+}
+} // namespace
+
+void sink_feed_reset_swallow_tracker(void)
+{
+    if(sink_feed_ensure_swallow_tracker()) {
+        g_swallow_dirty_hdr[0] = 0;
+        g_swallow_dirty_hdr[1] = 0;
+        g_swallow_dirty_hdr[2] = 0;
+        g_swallow_tracker_armed = true;
+    } else {
+        g_swallow_tracker_armed = false;
+    }
+}
+
+bool sink_feed_swallow_tracker_type5_or_overflow(void)
+{
+    if(!g_swallow_tracker_armed || !g_swallow_dirty_hdr) {return true;}
+    return (g_swallow_dirty_hdr[1] != 0) || (g_swallow_dirty_hdr[2] != 0);
+}
+
+int sink_feed_clear_tracked_swallow_ids(void)
+{
+    if(!g_swallow_tracker_armed || !g_swallow_dirty_hdr || g_swallow_dirty_hdr[1] != 0) {return 0;}
+    const int n_dirty = g_swallow_dirty_hdr[0];
+    if(n_dirty < 0 || n_dirty > kSinkSwallowDirtyCap) {return 0;}
+    if(n_dirty == 0) {return 1;}
+    if(!g_swallow_dirty_idx || !P) {return 0;}
+    const int n_part = NumPart;
+    constexpr bool shared_accessible =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
+    if(shared_accessible && gizmo_particle_storage_is_device_resident() && !gizmo_gpu_is_host_backend()) {
+        const Kokkos::DefaultExecutionSpace exec;
+        struct particle_data *kp = P;
+        const int *d_idx = g_swallow_dirty_idx;
+        try {
+            Kokkos::parallel_for("sink_swallow_clear_dirty", Kokkos::RangePolicy<>(exec, 0, n_dirty),
+                KOKKOS_LAMBDA(const int k) {
+                    const int idx = d_idx[k];
+                    if(idx >= 0 && idx < n_part) {kp[idx].SwallowID = 0;}
+                });
+            exec.fence("sink_swallow_clear_dirty");
+            if(gizmo_gpu_check_last_error("sink_swallow_clear_dirty", n_dirty, 0) != 0) {return 0;}
+            return 1;
+        } catch(...) {
+            try { exec.fence("sink_swallow_clear_dirty_err"); } catch(...) {}
+            return 0;
+        }
+    }
+    for(int k = 0; k < n_dirty; ++k) {
+        const int idx = g_swallow_dirty_idx[k];
+        if(idx >= 0 && idx < n_part) {P[idx].SwallowID = 0;}
+    }
+    return 1;
+}
+
+void sink_feed_release_swallow_tracker(void)
+{
+    g_swallow_tracker_armed = false;
+    if(g_swallow_dirty_idx || g_swallow_dirty_hdr) {
+        try { Kokkos::DefaultExecutionSpace().fence("sink_swallow_tracker_release"); } catch(...) {}
+    }
+    if(g_swallow_dirty_idx) {
+        gizmo_gpu_free_shared(g_swallow_dirty_idx);
+        g_swallow_dirty_idx = nullptr;
+    }
+    if(g_swallow_dirty_hdr) {
+        gizmo_gpu_free_shared(g_swallow_dirty_hdr);
+        g_swallow_dirty_hdr = nullptr;
+    }
+}
 
 /* ============================================================================
  * ACTIVE PREDICATE
@@ -116,6 +232,18 @@ void SinkFeedSpec::populate_device_context(const neighbor_loop_args& args,
     /* Null all UVM pointers BEFORE any early-return so cleanup is safe on
      * every path. */
     ctx.per_active_local  = nullptr;
+    ctx.swallow_dirty_idx = nullptr;
+    ctx.swallow_dirty_hdr = nullptr;
+    ctx.swallow_dirty_cap = 0;
+    const int n_loc = ghost_get_num_local();
+    ctx.swallow_num_local = (n_loc > 0) ? n_loc : NumPart;
+    if((args.P == nullptr || args.P == P) && g_swallow_tracker_armed && g_swallow_dirty_idx && g_swallow_dirty_hdr) {
+        ctx.swallow_dirty_idx = g_swallow_dirty_idx;
+        ctx.swallow_dirty_hdr = g_swallow_dirty_hdr;
+        ctx.swallow_dirty_cap = kSinkSwallowDirtyCap;
+    } else if(g_swallow_dirty_hdr) {
+        g_swallow_dirty_hdr[1] = 1;
+    }
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
     ctx.binary_merge_eligible = nullptr;
 #endif
@@ -131,6 +259,7 @@ void SinkFeedSpec::populate_device_context(const neighbor_loop_args& args,
                 gizmo_gpu_alloc_shared((size_t) N * sizeof(SinkFeedLocalIn), NULL);
             if(!uvm) {
                 ctx.populate_failed = 1;
+                if(g_swallow_dirty_hdr) {g_swallow_dirty_hdr[1] = 1;}
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "sink feedback: could not stage %d active sinks (%.1f MB); "
@@ -155,6 +284,7 @@ void SinkFeedSpec::populate_device_context(const neighbor_loop_args& args,
                 gizmo_gpu_alloc_shared((size_t) n_total * sizeof(unsigned char), NULL);
             if(!elig) {
                 ctx.populate_failed = 1;
+                if(g_swallow_dirty_hdr) {g_swallow_dirty_hdr[1] = 1;}
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "sink feedback: could not stage the binary-merge eligibility "
@@ -218,10 +348,36 @@ void SinkFeedSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
  * Operations available: see mesh/ghost_writeback_ops.h.
  * ========================================================================== */
 
+namespace sink_feed_swallow_wb_detail {
+using BaseOp = ::gw_detail::ParticleMaxOp<MyIDType, &particle_data::SwallowID>;
+
+static void apply_fn(void *vctx, const void *in_delta)
+{
+    const BaseOp::Delta *d = static_cast<const BaseOp::Delta *>(in_delta);
+    const MyIDType before = P[d->home_index].SwallowID;
+    BaseOp::apply_fn(vctx, in_delta);
+    if(d->value > before) {
+        sink_feed_record_swallow_dirty_host(d->home_index, P[d->home_index].Type == 5);
+    }
+}
+
+/* Reuses BaseOp::s_ctx (non-nested bundle assumption: ghost writeback bundles
+ * never overlap across loops). */
+static const struct ghost_writeback_callback callback = {
+    sizeof(BaseOp::Delta),
+    BaseOp::snapshot_fn,
+    BaseOp::delta_for_ghost_fn,
+    BaseOp::pack_fn,
+    apply_fn,
+    BaseOp::cleanup_fn,
+    &BaseOp::s_ctx,
+};
+} // namespace sink_feed_swallow_wb_detail
+
 GHOST_WRITEBACK_BUNDLE_BEGIN(sink_feed)
-    /* PARTICLE_MAX(SwallowID) — D1/S-SYNC max-ID-wins tiebreak across ranks.
-     * Legacy: ghost_writeback.cc:1012. */
-    GHOST_WRITEBACK_PARTICLE_MAX(SwallowID)
+    /* PARTICLE_MAX(SwallowID) — D1/S-SYNC max-ID-wins tiebreak across ranks,
+     * plus exact recording into the bounded SwallowID dirty tracker. */
+    &sink_feed_swallow_wb_detail::callback,
 #ifdef SINK_THERMALFEEDBACK
     /* GAS_ADD(Injected_Sink_Energy) — additive merge over per-rank deltas.
      * Legacy: ghost_writeback.cc:1016. */

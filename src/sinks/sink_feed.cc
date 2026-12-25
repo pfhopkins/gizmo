@@ -156,9 +156,12 @@ void sink_feed_loop(void)
     if(!sink_build_active_list(SinkStage::Feed,
                                &active_list, &num_active,
                                "sinkfeed_active_list")) {
+        sink_feed_reset_swallow_tracker();
         cpu_charge(CPU_SINK_FEEDSWK, measure_time());
         return;
     }
+
+    sink_feed_reset_swallow_tracker();
 
     /* ---------- physics: per-active accumulator + per-active host-fill input ---------- */
     int alloc_n = (num_active > 0) ? num_active : 1;
