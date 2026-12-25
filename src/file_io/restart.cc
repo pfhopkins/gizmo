@@ -18,6 +18,7 @@
 #include "../gravity/let_data.h"
 #include "../gravity/gpu_peano_walk.h"
 #include "../gravity/gpu_gravity_tree.h"   /* host AoS lease before the node arrays are written out */
+#include "../domain/gpu_domain.h"          /* gpu_domain_subcycle_history_reset after restart load */
 #include "../mesh/mode_b_local_walker.h"
 #include "../system/gpu_particles_arena.h"
 
@@ -844,6 +845,7 @@ void restart(int modus)
     else if(modus != 0)
       {
         gpu_particles_arena_prefetch_to_device();
+        gpu_domain_subcycle_history_reset(N_gas);
       }
   }
 }
@@ -859,6 +861,7 @@ void restart(int modus)
 struct RestartRecordStream
 {
     size_t record_bytes;
+    bool is_gas_cell;
     bool io_failed;
 };
 
@@ -875,6 +878,10 @@ static bool restart_read_rows(void *context, std::byte *rows, int first_row, int
     (void)first_row;
     auto *stream = static_cast<RestartRecordStream *>(context);
     if(my_fread(rows, stream->record_bytes * (size_t) nrows, 1, fd) != 1) {stream->io_failed = true; return false;}
+    if(stream->is_gas_cell) {
+        auto *cells = reinterpret_cast<struct gas_cell_data *>(rows);
+        for(int k = 0; k < nrows; k++) {cells[k].CoolingEvalBucket = (unsigned char) 0xFF;}
+    }
     return true;
 }
 
@@ -882,7 +889,7 @@ static bool restart_read_rows(void *context, std::byte *rows, int first_row, int
 static bool restart_records(particle_arena::Record record, int count, int modus)
 {
     const bool particles = (record == particle_arena::Record::Particle);
-    RestartRecordStream stream = {particles ? sizeof(struct particle_data) : sizeof(struct gas_cell_data), false};
+    RestartRecordStream stream = {particles ? sizeof(struct particle_data) : sizeof(struct gas_cell_data), !particles, false};
     const char *site = modus ? (particles ? "restart_read_P" : "restart_read_CellP") : (particles ? "restart_write_P" : "restart_write_CellP");
     const particle_arena::ColdResult result = modus ? particle_arena::cold_restore(record, 0, count, site, restart_read_rows, &stream)
                                                     : particle_arena::cold_read(record, 0, count, site, restart_write_rows, &stream);
@@ -896,7 +903,14 @@ static bool restart_records(particle_arena::Record record, int count, int modus)
           void *base = particles ? (void *) P : (void *) CellP;
           const size_t bytes = (size_t) count * stream.record_bytes;
           if(bytes == 0) {return true;}
-          return modus ? my_fread(base, bytes, 1, fd) == 1 : my_fwrite(base, bytes, 1, fd) == 1;   /* a short transfer already requested the stop */
+          if(modus) {
+              if(my_fread(base, bytes, 1, fd) != 1) {return false;}
+              if(!particles) {
+                  for(int k = 0; k < count; k++) {CellP[k].CoolingEvalBucket = (unsigned char) 0xFF;}
+              }
+              return true;
+          }
+          return my_fwrite(base, bytes, 1, fd) == 1;   /* a short transfer already requested the stop */
         }
       case particle_arena::ColdResult::Rejected:
         gizmo_request_controlled_stop(7726, "restart: the particle arena refused the record stream (invalid range or a live lease)", __FILE__, __LINE__, __FUNCTION__);

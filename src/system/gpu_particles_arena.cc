@@ -166,7 +166,7 @@ constexpr Member members[] = {
 #endif
 #endif
     CMEMBER(FG_THERM_COOL, InternalEnergy), CMEMBER(FG_THERM_COOL, InternalEnergyPred),
-    CMEMBER(FG_THERM_COOL, Temperature),
+    CMEMBER(FG_THERM_COOL, Temperature), CMEMBER(FG_THERM_COOL, CoolingEvalBucket),
 #if defined(COOLING) || defined(RT_CHEM_PHOTOION)
     CMEMBER(FG_THERM_COOL, Ne), CMEMBER(FG_THERM_COOL, HI),
 #endif

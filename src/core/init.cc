@@ -204,6 +204,7 @@ void init(void)
 #endif
 
     domain_reset_work_history(/*prefer_host=*/1);
+    for(i = 0; i < N_gas; i++) {CellP[i].CoolingEvalBucket = (unsigned char) 0xFF;}
 
     if(All.ComovingIntegrationOn)	/*  change to new velocity variable */
         {for(i=0;i<NumPart;i++) {P[i].Vel *= sqrt(All.Time)*All.Time;}}

@@ -60,6 +60,30 @@ DOMAIN_COST_FUNCTION int domain_transport_subcycle_need_core(int i, struct parti
     const double dt_i = get_particle_timestep_in_physical(i, pp);
     return transport_subcycle_need(dt_i, cp[i].Transport_Dt_Subcycle, TRANSPORT_SUBCYCLE);
 }
+
+/* Unified s>0 transport subcycle work predicate shared by host and device totals/leaf sums.
+ * When use_hist != 0 and sub_acc covers slot i, returns accumulated smoothed-level (n_eff - 1)
+ * over the epoch (plus prepay for currently active gas, matching HydroWorkEstimate). Otherwise
+ * falls back to the single-step snapshot (n_need - 1). */
+DOMAIN_COST_FUNCTION double domain_subcycle_work_core(int i, struct particle_data *pp, struct gas_cell_data *cp,
+                                                      const float *sub_acc, int n_sub_acc, int use_hist,
+                                                      int prepay, uint64_t active_mask)
+{
+    if(pp[i].Type != 0) {return 0.0;}
+    if(use_hist && sub_acc != nullptr && i >= 0 && i < n_sub_acc) {
+        double w = (double) sub_acc[i];
+        if(prepay) {
+            const int tb = (int) pp[i].TimeBin;
+            if(tb >= 0 && tb < 64 && (((active_mask >> tb) & 1ULL) != 0ULL)) {
+                const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
+                if(n_need > 1) {w += (double)(n_need - 1);}
+            }
+        }
+        return w;
+    }
+    const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
+    return (n_need > 1) ? (double)(n_need - 1) : 0.0;
+}
 #endif
 
 /* Per-step hydro work weight of gas cell i: its neighbour count relative to the target, with the

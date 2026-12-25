@@ -16,6 +16,8 @@ struct GpuDomainCostTotals {
     double sums[5];
     double extra_all;
     double subcycle_total;
+    double subcycle_hist_total;
+    int    subcycle_hist_valid;
     int    ntype[6];
 };
 int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_mask,
@@ -34,6 +36,7 @@ struct GpuDomainSumCostParams {
     double inv_hydro_total;
     double stellar_prior_scale;
     double subcycle_norm_factor;
+    int use_subcycle_hist;
     int ntb;
     const int *last_k_for_bin;
 };
@@ -80,6 +83,25 @@ void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix
 int resize_particle_storage_at_domain_boundary(int new_maxpart);
 
 bool gpu_domain_reset_work_history(int n);
+
+/* Single-authority per-gas-cell accumulated smoothed-level subcycle work history (OTH-07).
+ * Lives on device HBM when particle storage is device-resident on discrete GPU, or host memory
+ * on host/coherent/CPU backends; kept synchronized across rearrange/spawn/elimination. */
+void gpu_domain_subcycle_history_reset(int n_gas);
+void gpu_domain_subcycle_history_invalidate(void);
+void gpu_domain_subcycle_history_sync_layout_gen(int n_gas);
+int  gpu_domain_subcycle_history_is_valid(int n_gas);
+void gpu_domain_subcycle_history_resize(int new_n_gas);
+void gpu_domain_subcycle_history_zero_slots(const int *slots, int count);
+void gpu_domain_subcycle_history_move_disjoint(const int *dst, const int *src, int count, int new_n_gas);
+void gpu_domain_subcycle_history_move_seq(const int *dst, const int *src, int count, int new_n_gas);
+void gpu_domain_subcycle_history_accumulate_device(const int *d_active, const uint64_t *d_tagged_strides,
+                                                   uint64_t stride_stamp, int stride_span,
+                                                   int n_rows, int n_sub, int sentinel, int n_gas);
+void gpu_domain_subcycle_history_accumulate_host(const int *h_active, const int *h_stride,
+                                                 int n_rows, int n_sub, int sentinel, int n_gas);
+const float *gpu_domain_subcycle_history_host_cache_acquire(int n_gas, int *n_out);
+void gpu_domain_subcycle_history_host_cache_release(void);
 
 /* Fallback pack reusing the export order a declined direct exchange already left on the device.
  * Returns 0 (untouched) if that order is not current for (n, count_togo). */

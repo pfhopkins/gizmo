@@ -426,8 +426,7 @@ struct CoolingAbandonQueue {
     int *count = nullptr;
     int capacity = 0;
     int eval_budget = INT_MAX;
-    unsigned char *eval_bkt = nullptr;
-    int eval_bkt_len = 0;
+    int record_eval_bkt = 0;
 #ifdef OTH_P0_SCOREBOARD
     int *eval_histogram = nullptr;
     const int *eligible_count = nullptr;
@@ -764,10 +763,6 @@ static int *g_cool_bkt_map = nullptr;
 static int g_cool_bkt_cap = 0;
 static constexpr int COOL_BKT_COUNT = 16;
 static int *g_cool_bkt_hist = NULL; /* persistent 16*256 int histogram for thermal warp bucketing (16 KiB) */
-static unsigned char *g_cool_eval_bkt = nullptr; /* persistent per-gas-cell last-solve eval bucket hint (1 B/cell) */
-static int g_cool_eval_bkt_cap = 0;
-static int g_cool_eval_bkt_inited = 0;
-static std::uint64_t g_cool_eval_bkt_gen = 0;
 
 #if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
 static bool cooling_prepare_cr_buckets(const Kokkos::DefaultExecutionSpace &ex, int count,
@@ -826,63 +821,15 @@ static void cooling_trim_oversized_idx_buffers(void)
     }
 }
 
-static unsigned char *cooling_eval_bkt_prepare(const Kokkos::DefaultExecutionSpace &exec,
-                                               int n_gas, std::uint64_t layout_gen)
-{
-    if(n_gas <= 0 || gizmo_gpu_default_space_is_host()
-       || !gizmo_particle_storage_device_reads_in_place()) {return nullptr;}
-    bool full_reset = (layout_gen != g_cool_eval_bkt_gen) || (g_cool_eval_bkt == nullptr);
-    if(n_gas > g_cool_eval_bkt_cap) {
-        int want = cooling_idx_capacity(n_gas);
-        if(!gizmo_device_has_room((size_t)want, 0.5)) {
-            want = n_gas;
-            if(!gizmo_device_has_room((size_t)want, 0.5)) {
-                if(g_cool_eval_bkt) {
-                    gizmo_gpu_free_device_unfenced(g_cool_eval_bkt);
-                    g_cool_eval_bkt = nullptr;
-                    g_cool_eval_bkt_cap = 0;
-                    g_cool_eval_bkt_inited = 0;
-                    g_cool_eval_bkt_gen = 0;
-                }
-                return nullptr;
-            }
-        }
-        auto *nb = static_cast<unsigned char *>(gizmo_gpu_alloc_device((size_t)want, "cool_eval_bkt"));
-        if(!nb) {return nullptr;}
-        if(g_cool_eval_bkt) {gizmo_gpu_free_device_unfenced(g_cool_eval_bkt);}
-        g_cool_eval_bkt = nb;
-        g_cool_eval_bkt_cap = want;
-        g_cool_eval_bkt_inited = 0;
-        full_reset = true;
-    }
-    try {
-        using DevBytes = Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        if(full_reset) {
-            Kokkos::deep_copy(exec, DevBytes(g_cool_eval_bkt, (size_t)n_gas), (unsigned char)0xFF);
-            g_cool_eval_bkt_inited = n_gas;
-            g_cool_eval_bkt_gen = layout_gen;
-        } else if(n_gas > g_cool_eval_bkt_inited) {
-            Kokkos::deep_copy(exec, DevBytes(g_cool_eval_bkt + g_cool_eval_bkt_inited,
-                                             (size_t)(n_gas - g_cool_eval_bkt_inited)), (unsigned char)0xFF);
-            g_cool_eval_bkt_inited = n_gas;
-        }
-    } catch(const std::exception &) {
-        return nullptr;
-    }
-    return g_cool_eval_bkt;
-}
-
 KOKKOS_INLINE_FUNCTION
 static int cooling_bucket_key(int p_idx, const gas_cell_data *kc_b,
-                              double u_scale, double nh_scale,
-                              const unsigned char *eval_bkt, int eval_bkt_len)
+                              double u_scale, double nh_scale)
 {
     /* Shared 16-bucket LPT key space (0 = stiffest/cold+dense first, 15 = cheapest/hot+diffuse last):
-     * hinted cells use prior eval_bkt (15 - hb), while unhinted cells fall back to 4 u_cgs x 4 n_H bands. */
-    if(eval_bkt && p_idx >= 0 && p_idx < eval_bkt_len) {
-        const unsigned char hb = eval_bkt[p_idx];
-        if(hb < (unsigned char)COOL_BKT_COUNT) {return (COOL_BKT_COUNT - 1) - (int)hb;} /* LPT: stiffest first */
-    }
+     * hinted cells use persistent CellP[].CoolingEvalBucket (15 - hb), while unhinted (0xFF) cells
+     * fall back to 4 u_cgs x 4 n_H bands. Scheduling-only hint; zero physics effect. */
+    const unsigned char hb = kc_b[p_idx].CoolingEvalBucket;
+    if(hb < (unsigned char)COOL_BKT_COUNT) {return (COOL_BKT_COUNT - 1) - (int)hb;} /* LPT: stiffest first */
     const double u_cgs = (double) kc_b[p_idx].InternalEnergy * u_scale;
     const int ub = (u_cgs < 2.0e10) ? 0 : ((u_cgs < 2.0e11) ? 1 : ((u_cgs < 2.0e12) ? 2 : 3));
     const double nh = (double) kc_b[p_idx].Density * nh_scale;
@@ -894,8 +841,7 @@ static int cooling_bucket_key(int p_idx, const gas_cell_data *kc_b,
  * The native route supplies a device-side eligible count so sorting and the split solve need no host poll. */
 static const int *cooling_bucket_active(const Kokkos::DefaultExecutionSpace &exec,
                                         const int *src_map, int capacity, const int *device_count,
-                                        const gas_cell_data *kc_b,
-                                        const unsigned char *eval_bkt = nullptr, int eval_bkt_len = 0)
+                                        const gas_cell_data *kc_b)
 {
     constexpr int min_rows = 4096;
     if(capacity < min_rows || gizmo_gpu_default_space_is_host()
@@ -935,7 +881,7 @@ static const int *cooling_bucket_active(const Kokkos::DefaultExecutionSpace &exe
                 const int hi = (hi_raw < live) ? hi_raw : live;
                 for(int idx = lo + t; idx < hi; idx += tsz) {
                     const int p_idx = src_map[idx];
-                    const int b = cooling_bucket_key(p_idx, kc_b, u_scale, nh_scale, eval_bkt, eval_bkt_len);
+                    const int b = cooling_bucket_key(p_idx, kc_b, u_scale, nh_scale);
                     Kokkos::atomic_add(&s_cnt[b], 1);
                 }
                 team.team_barrier();
@@ -1002,7 +948,7 @@ static const int *cooling_bucket_active(const Kokkos::DefaultExecutionSpace &exe
                     int p_idx = -1, b = -1;
                     if(idx < hi) {
                         p_idx = src_map[idx];
-                        b = cooling_bucket_key(p_idx, kc_b, u_scale, nh_scale, eval_bkt, eval_bkt_len);
+                        b = cooling_bucket_key(p_idx, kc_b, u_scale, nh_scale);
                     }
                     s_bkt[t] = b;
                     team.team_barrier();
@@ -1961,15 +1907,11 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
                     });
             }
             const bool compact_ok = peek_gpu_launch_error("cool_native_compact", error, sizeof(error), &failed_tag);
-            const int eval_bkt_len = (!compact_small && N_gas > 0) ? N_gas : 0;
-            unsigned char *eval_bkt = (compact_ok && eval_bkt_len > 0 && abandon.records != nullptr)
-                ? cooling_eval_bkt_prepare(exec, eval_bkt_len, particle_arena::layout_stamp().generation) : nullptr;
-            if(eval_bkt) {
-                abandon.eval_bkt = eval_bkt;
-                abandon.eval_bkt_len = eval_bkt_len;
+            if(compact_ok && !compact_small && abandon.records != nullptr) {
+                abandon.record_eval_bkt = 1;
             }
             const int *solve_ids = compact_ok && !compact_small
-                ? cooling_bucket_active(exec, packed_ids, active.count, packed_count, kc, eval_bkt, eval_bkt_len) : packed_ids;
+                ? cooling_bucket_active(exec, packed_ids, active.count, packed_count, kc) : packed_ids;
             if(!compact_ok
                || !launch_cooling_pair_async(exec, active.count, kp, kc, solve_ids, nullptr, eos,
                                              error, sizeof(error), &failed_tag, mask, abandon, packed_count,
@@ -2208,7 +2150,6 @@ static void cooling_gpu_buffers_release(void)
     if(g_cool_map_buf)   {gizmo_gpu_free_device_unfenced(g_cool_map_buf); g_cool_map_buf = NULL; g_cool_map_cap = 0;}
     if(g_cool_bkt_map)   {gizmo_gpu_free_device_unfenced(g_cool_bkt_map); g_cool_bkt_map = nullptr; g_cool_bkt_cap = 0;}
     if(g_cool_bkt_hist)  {gizmo_gpu_free_device_unfenced(g_cool_bkt_hist); g_cool_bkt_hist = nullptr;}
-    if(g_cool_eval_bkt)  {gizmo_gpu_free_device_unfenced(g_cool_eval_bkt); g_cool_eval_bkt = nullptr; g_cool_eval_bkt_cap = 0; g_cool_eval_bkt_inited = 0; g_cool_eval_bkt_gen = 0;}
     if(g_cool_idx_pin)   {gizmo_gpu_free_pinned_host(g_cool_idx_pin); g_cool_idx_pin = NULL; g_cool_idx_pin_cap = 0;}
     std::vector<int>().swap(g_cool_host_indices);
 #if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
@@ -3987,7 +3928,7 @@ int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *p
         while(true) {
             ne_out = ne_in;
             unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state, eval_budget,
-                             ((abandon.eval_bkt || sample_evals) && eval_budget < INT_MAX) ? &evals_used : nullptr);
+                             ((abandon.record_eval_bkt || sample_evals) && eval_budget < INT_MAX) ? &evals_used : nullptr);
             if(unew != COOLING_SOLVE_ABANDONED) {break;}
 #ifdef OTH_P0_SCOREBOARD
             if(sample_evals) {Kokkos::atomic_inc(abandon.eval_histogram + 4);}
@@ -3995,7 +3936,7 @@ int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *p
             const int slot = Kokkos::atomic_fetch_add(abandon.count, 1);
             if(slot < abandon.capacity) {
                 abandon.records[slot] = entry;
-                if(abandon.eval_bkt && i >= 0 && i < abandon.eval_bkt_len) {abandon.eval_bkt[i] = (unsigned char)15;}
+                if(abandon.record_eval_bkt) {cell[i].CoolingEvalBucket = (unsigned char)15;}
                 return 1;
             }
             overflowed = true;
@@ -4008,8 +3949,8 @@ int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *p
             Kokkos::atomic_inc(abandon.eval_histogram + bin);
         }
 #endif
-        if(abandon.eval_bkt && abandon.records && i >= 0 && i < abandon.eval_bkt_len) {
-            abandon.eval_bkt[i] = overflowed ? (unsigned char)15 : cooling_evals_to_bucket(evals_used);
+        if(abandon.record_eval_bkt && abandon.records) {
+            cell[i].CoolingEvalBucket = overflowed ? (unsigned char)15 : cooling_evals_to_bucket(evals_used);
         }
         const double u_after_docooling = unew;
 #if defined(GALSF_EFFECTIVE_EQS) || defined(TWO_TEMPERATURE_PLASMA)

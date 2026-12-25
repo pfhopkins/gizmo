@@ -90,6 +90,22 @@ static int   g_topwalk_valid = 0;
 static int   g_topwalk_ntop  = 0;
 static bool g_domain_scratch_idle = false;
 
+/* Single-authority accumulated smoothed-level subcycle work history (OTH-07).
+ * Every GPU backend (!is_host) stores the authority in g_sub_work_dev (device memory);
+ * CPU OpenMP builds use g_sub_work_host. On GPU builds, host-level tiny-N steps append
+ * to a deferred sparse queue (g_sub_work_pend_*) with zero launches/fences and flush
+ * once before any device read or slot mutation. */
+static DdBuf g_sub_work_dev;
+static std::vector<float> g_sub_work_host;
+static std::vector<float> g_sub_work_host_cache;
+static std::vector<int>   g_sub_work_pend_idx;
+static std::vector<float> g_sub_work_pend_wts;
+static bool     g_sub_work_on_device = false;
+static bool     g_sub_work_valid = false;
+static int      g_sub_work_n = 0;
+static int      g_sub_work_cap_elems = 0;
+static uint64_t g_sub_work_layout_gen = 0;
+
 static void dd_buf_free(DdBuf &b) {if(b.p) {gizmo_gpu_free_device(b.p);} b.p = nullptr; b.cap = 0;}
 
 static void dd_buf_free_unfenced(DdBuf &b)
@@ -535,18 +551,21 @@ struct DomainCostTotalsAcc {
     double sums[5];
     double extra_all;
     double subcycle_total;
+    double subcycle_hist_total;
     int    ntype[6];
 
     KOKKOS_INLINE_FUNCTION DomainCostTotalsAcc() {
         for(int k = 0; k < 5; k++) {sums[k] = 0.0;}
         extra_all = 0.0;
         subcycle_total = 0.0;
+        subcycle_hist_total = 0.0;
         for(int k = 0; k < 6; k++) {ntype[k] = 0;}
     }
     KOKKOS_INLINE_FUNCTION void operator+=(const DomainCostTotalsAcc &rhs) {
         for(int k = 0; k < 5; k++) {sums[k] += rhs.sums[k];}
         extra_all += rhs.extra_all;
         subcycle_total += rhs.subcycle_total;
+        subcycle_hist_total += rhs.subcycle_hist_total;
         for(int k = 0; k < 6; k++) {ntype[k] += rhs.ntype[k];}
     }
 };
@@ -589,6 +608,8 @@ static bool dd_ensure_topwalk_cached(int n_topnodes, size_t max_bytes_budget)
 
 } /* anonymous namespace */
 
+static void dd_sub_work_flush_pending(void);
+
 int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_mask,
                            struct GpuDomainCostTotals *out)
 {
@@ -600,6 +621,12 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
     try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {dd_recover(); return 0;}
     struct particle_data *pp = P;
     struct gas_cell_data *cp = CellP;
+    dd_sub_work_flush_pending();
+    const int sub_hist_valid = gpu_domain_subcycle_history_is_valid(N_gas);
+    const float *d_sub_acc = (sub_hist_valid && g_sub_work_on_device && g_sub_work_dev.p)
+        ? static_cast<const float *>(g_sub_work_dev.p)
+        : ((sub_hist_valid && !g_sub_work_on_device && !g_sub_work_host.empty()) ? g_sub_work_host.data() : nullptr);
+    const int n_sub_acc = sub_hist_valid ? g_sub_work_n : 0;
     DomainCostTotalsAcc total;
     try {
         Kokkos::DefaultExecutionSpace ex;
@@ -639,8 +666,12 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
                         acc.sums[3] += domain_gas_work_weight_core(i, pp, cp);
                     }
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-                    const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
-                    if(n_need > 1) {acc.subcycle_total += (double)(n_need - 1);}
+                    acc.subcycle_total += domain_subcycle_work_core(i, pp, cp, nullptr, 0, 0, 0, 0ULL);
+                    if(sub_hist_valid) {
+                        acc.subcycle_hist_total += domain_subcycle_work_core(i, pp, cp, d_sub_acc, n_sub_acc, 1, prepay, active_timebin_mask);
+                    }
+#else
+                    (void) d_sub_acc; (void) n_sub_acc; (void) sub_hist_valid;
 #endif
                 }
             }, total);
@@ -653,6 +684,8 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
     for(int k = 0; k < 5; k++) {out->sums[k] = total.sums[k];}
     out->extra_all = total.extra_all;
     out->subcycle_total = total.subcycle_total;
+    out->subcycle_hist_total = total.subcycle_hist_total;
+    out->subcycle_hist_valid = sub_hist_valid;
     for(int k = 0; k < 6; k++) {out->ntype[k] = total.ntype[k];}
     return 1;
 #endif
@@ -854,6 +887,12 @@ int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
     const double inv_hydro = params->inv_hydro_total;
     const double stellar_scale = params->stellar_prior_scale;
     const double sub_norm = params->subcycle_norm_factor;
+    if(params->use_subcycle_hist) {dd_sub_work_flush_pending();}
+    const int use_sub_hist = (params->use_subcycle_hist && gpu_domain_subcycle_history_is_valid(N_gas)) ? 1 : 0;
+    const float *d_sub_acc = (use_sub_hist && g_sub_work_on_device && g_sub_work_dev.p)
+        ? static_cast<const float *>(g_sub_work_dev.p)
+        : ((use_sub_hist && !g_sub_work_on_device && !g_sub_work_host.empty()) ? g_sub_work_host.data() : nullptr);
+    const int n_sub_acc = use_sub_hist ? g_sub_work_n : 0;
 
     try {
         Kokkos::DefaultExecutionSpace ex;
@@ -956,11 +995,11 @@ int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
                             if(d_work_sub && type == 0 && sub_norm > 0.0) {
-                                const int n_need = domain_transport_subcycle_need_core(p, pp, cp);
-                                if(n_need > 1) {sub_w = sub_norm * (double)(n_need - 1);}
+                                const double sw_raw = domain_subcycle_work_core(p, pp, cp, d_sub_acc, n_sub_acc, use_sub_hist, prepay, active_mask);
+                                if(sw_raw > 0.0) {sub_w = sub_norm * sw_raw;}
                             }
 #else
-                            (void) sub_norm;
+                            (void) sub_norm; (void) d_sub_acc; (void) n_sub_acc; (void) use_sub_hist;
 #endif
                         }
                     }
@@ -1102,14 +1141,14 @@ int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
                 if(d_work_sub && type == 0 && sub_norm > 0.0) {
-                    const int n_need = domain_transport_subcycle_need_core(p, pp, cp);
-                    if(n_need > 1) {
-                        const double sub_w = sub_norm * (double)(n_need - 1);
+                    const double sw_raw = domain_subcycle_work_core(p, pp, cp, d_sub_acc, n_sub_acc, use_sub_hist, prepay, active_mask);
+                    if(sw_raw > 0.0) {
+                        const double sub_w = sub_norm * sw_raw;
                         if(sub_w > 0.0) {Kokkos::atomic_add(&d_work_sub[leaf], sub_w);}
                     }
                 }
 #else
-                (void) sub_norm;
+                (void) sub_norm; (void) d_sub_acc; (void) n_sub_acc; (void) use_sub_hist;
 #endif
             });
 #endif
@@ -2223,7 +2262,519 @@ bool gpu_domain_reset_work_history(int n)
                KOKKOS_LAMBDA(int i) {domain_clear_work_history_core(i, p, cells);}, n)) {
         gizmo_request_controlled_stop(7726, "device work history reset failed", __FILE__, __LINE__, __FUNCTION__);
     }
+    gpu_domain_subcycle_history_reset(N_gas);
     return true;
+}
+
+static bool dd_sub_work_use_device(void)
+{
+    /* Use device memory on every GPU backend (discrete HIP/CUDA, Grace-Hopper, MI300A) so GPU
+     * kernels never dereference pageable host std::vector memory; CPU OpenMP uses host memory. */
+    return (gizmo_gpu_default_space_is_host() == 0);
+}
+
+void gpu_domain_subcycle_history_invalidate(void)
+{
+    g_sub_work_valid = false;
+    g_sub_work_n = 0;
+    g_sub_work_layout_gen = 0;
+    g_sub_work_pend_idx.clear();
+    g_sub_work_pend_wts.clear();
+}
+
+void gpu_domain_subcycle_history_sync_layout_gen(int n_gas)
+{
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(g_sub_work_valid && n_gas >= 0 && g_sub_work_n == n_gas) {
+        g_sub_work_layout_gen = particle_arena::layout_stamp().generation;
+    }
+#else
+    (void) n_gas;
+#endif
+}
+
+int gpu_domain_subcycle_history_is_valid(int n_gas)
+{
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(!g_sub_work_valid || n_gas < 0 || g_sub_work_n != n_gas) {return 0;}
+    if(g_sub_work_layout_gen != particle_arena::layout_stamp().generation) {return 0;}
+    if(n_gas == 0) {return 1;}
+    if(g_sub_work_on_device) {return (g_sub_work_dev.p != nullptr && g_sub_work_cap_elems >= n_gas) ? 1 : 0;}
+    return ((int) g_sub_work_host.size() >= n_gas) ? 1 : 0;
+#else
+    (void) n_gas;
+    return 0;
+#endif
+}
+
+static void dd_sub_work_flush_pending(void)
+{
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    const int m = (int) g_sub_work_pend_idx.size();
+    if(m <= 0) {return;}
+    if(!g_sub_work_valid || !g_sub_work_on_device || !g_sub_work_dev.p || g_sub_work_n <= 0) {
+        g_sub_work_pend_idx.clear();
+        g_sub_work_pend_wts.clear();
+        return;
+    }
+    const int n_gas = g_sub_work_n;
+    const size_t idx_bytes = (size_t) m * sizeof(int);
+    const size_t wts_off = (idx_bytes + 15ULL) & ~15ULL;
+    const size_t tot_bytes = wts_off + (size_t) m * sizeof(float);
+    char *d_buf = static_cast<char *>(dd_buf_reserve(g_small, tot_bytes, "gpu_domain_small"));
+    if(!d_buf) {gpu_domain_subcycle_history_invalidate(); return;}
+    int *d_idx = reinterpret_cast<int *>(d_buf);
+    float *d_wts = reinterpret_cast<float *>(d_buf + wts_off);
+    if(!gizmo_gpu_copy_to_device_staged(d_idx, g_sub_work_pend_idx.data(), idx_bytes)
+       || !gizmo_gpu_copy_to_device_staged(d_wts, g_sub_work_pend_wts.data(), (size_t) m * sizeof(float))) {
+        gpu_domain_subcycle_history_invalidate();
+        return;
+    }
+    g_sub_work_pend_idx.clear();
+    g_sub_work_pend_wts.clear();
+    float *d_acc = static_cast<float *>(g_sub_work_dev.p);
+    /* Multiple host-level tiny-N steps may accumulate the same cell i: use atomic_add. */
+    if(!dd_for("gpu_domain_sub_work_flush_pending", Kokkos::RangePolicy<DdExec>(0, m),
+               KOKKOS_LAMBDA(const int k) {
+                   const int i = d_idx[k];
+                   if(i >= 0 && i < n_gas) {Kokkos::atomic_add(&d_acc[i], d_wts[k]);}
+               }, m)) {
+        gpu_domain_subcycle_history_invalidate();
+    }
+#endif
+}
+
+static bool dd_sub_work_ensure_cap(int want_elems, bool preserve_existing, int old_n)
+{
+    if(want_elems <= 0) {return true;}
+    if(g_sub_work_on_device) {
+        if(g_sub_work_dev.p && g_sub_work_cap_elems >= want_elems) {return true;}
+        int new_cap = want_elems + (want_elems >> 2) + 64;
+        size_t bytes = (size_t) new_cap * sizeof(float);
+        if(!gizmo_device_has_room(bytes, 0.5)) {
+            new_cap = want_elems;
+            bytes = (size_t) new_cap * sizeof(float);
+            if(!gizmo_device_has_room(bytes, 0.5)) {
+                gpu_domain_subcycle_history_invalidate();
+                return false;
+            }
+        }
+        float *nb = static_cast<float *>(gizmo_gpu_alloc_device(bytes, "gpu_domain_sub_work"));
+        if(!nb) {gpu_domain_subcycle_history_invalidate(); return false;}
+        if(preserve_existing && old_n > 0 && g_sub_work_dev.p) {
+            try {
+                Kokkos::DefaultExecutionSpace ex;
+                Kokkos::deep_copy(ex,
+                    Kokkos::View<float *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(nb, (size_t) old_n),
+                    Kokkos::View<const float *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                        static_cast<const float *>(g_sub_work_dev.p), (size_t) old_n));
+                ex.fence("gpu_domain_sub_work_grow");
+            } catch(...) {
+                dd_recover();
+                gizmo_gpu_free_device(nb);
+                gpu_domain_subcycle_history_invalidate();
+                return false;
+            }
+        }
+        dd_buf_free(g_sub_work_dev);
+        g_sub_work_dev.p = nb;
+        g_sub_work_dev.cap = bytes;
+        g_sub_work_cap_elems = new_cap;
+        return true;
+    } else {
+        try {
+            if((int) g_sub_work_host.size() < want_elems) {
+                g_sub_work_host.resize((size_t) want_elems, 0.0f);
+            }
+            g_sub_work_cap_elems = (int) g_sub_work_host.size();
+            return true;
+        } catch(const std::bad_alloc &) {
+            gpu_domain_subcycle_history_invalidate();
+            return false;
+        }
+    }
+}
+
+void gpu_domain_subcycle_history_reset(int n_gas)
+{
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    g_sub_work_pend_idx.clear();
+    g_sub_work_pend_wts.clear();
+    if(n_gas < 0) {gpu_domain_subcycle_history_invalidate(); return;}
+    const bool use_dev = dd_sub_work_use_device();
+    if(g_sub_work_on_device != use_dev) {
+        if(g_sub_work_dev.p) {dd_buf_free(g_sub_work_dev);}
+        std::vector<float>().swap(g_sub_work_host);
+        g_sub_work_cap_elems = 0;
+        g_sub_work_on_device = use_dev;
+    }
+    if(n_gas == 0) {
+        g_sub_work_n = 0;
+        g_sub_work_layout_gen = particle_arena::layout_stamp().generation;
+        g_sub_work_valid = true;
+        return;
+    }
+    if(!dd_sub_work_ensure_cap(n_gas, /*preserve_existing=*/false, 0)) {return;}
+    if(g_sub_work_on_device) {
+        try {
+            Kokkos::DefaultExecutionSpace ex;
+            Kokkos::deep_copy(ex,
+                Kokkos::View<float *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    static_cast<float *>(g_sub_work_dev.p), (size_t) n_gas), 0.0f);
+        } catch(...) {
+            dd_recover();
+            gpu_domain_subcycle_history_invalidate();
+            return;
+        }
+    } else {
+        std::fill_n(g_sub_work_host.data(), (size_t) n_gas, 0.0f);
+    }
+    g_sub_work_n = n_gas;
+    g_sub_work_layout_gen = particle_arena::layout_stamp().generation;
+    g_sub_work_valid = true;
+#else
+    (void) n_gas;
+#endif
+}
+
+void gpu_domain_subcycle_history_resize(int new_n_gas)
+{
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(!g_sub_work_valid) {return;}
+    if(g_sub_work_layout_gen != particle_arena::layout_stamp().generation) {
+        gpu_domain_subcycle_history_invalidate();
+        return;
+    }
+    if(new_n_gas < 0) {gpu_domain_subcycle_history_invalidate(); return;}
+    if(new_n_gas == g_sub_work_n) {return;}
+    if(new_n_gas < g_sub_work_n) {
+        dd_sub_work_flush_pending();
+        if(!g_sub_work_valid) {return;}
+        g_sub_work_n = new_n_gas;
+        return;
+    }
+    const int old_n = g_sub_work_n;
+    if(!dd_sub_work_ensure_cap(new_n_gas, /*preserve_existing=*/true, old_n)) {return;}
+    const int extra = new_n_gas - old_n;
+    if(g_sub_work_on_device) {
+        try {
+            Kokkos::DefaultExecutionSpace ex;
+            Kokkos::deep_copy(ex,
+                Kokkos::View<float *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    static_cast<float *>(g_sub_work_dev.p) + old_n, (size_t) extra), 0.0f);
+        } catch(...) {
+            dd_recover();
+            gpu_domain_subcycle_history_invalidate();
+            return;
+        }
+    } else {
+        std::fill_n(g_sub_work_host.data() + old_n, (size_t) extra, 0.0f);
+    }
+    g_sub_work_n = new_n_gas;
+#else
+    (void) new_n_gas;
+#endif
+}
+
+void gpu_domain_subcycle_history_zero_slots(const int *slots, int count)
+{
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(!g_sub_work_valid || !slots || count <= 0) {return;}
+    if(g_sub_work_layout_gen != particle_arena::layout_stamp().generation) {
+        gpu_domain_subcycle_history_invalidate();
+        return;
+    }
+    dd_sub_work_flush_pending();
+    if(!g_sub_work_valid) {return;}
+    const int n_gas = g_sub_work_n;
+    if(g_sub_work_on_device) {
+        const size_t bytes = (size_t) count * sizeof(int);
+        int *d_slots = static_cast<int *>(dd_buf_reserve(g_small, bytes, "gpu_domain_small"));
+        if(!d_slots || !gizmo_gpu_copy_to_device_staged(d_slots, slots, bytes)) {
+            gpu_domain_subcycle_history_invalidate();
+            return;
+        }
+        float *d_acc = static_cast<float *>(g_sub_work_dev.p);
+        if(!dd_for("gpu_domain_sub_work_zero_slots", Kokkos::RangePolicy<DdExec>(0, count),
+                   KOKKOS_LAMBDA(const int k) {
+                       const int s = d_slots[k];
+                       if(s >= 0 && s < n_gas) {d_acc[s] = 0.0f;}
+                   }, count)) {
+            gpu_domain_subcycle_history_invalidate();
+        }
+    } else {
+        float *h_acc = g_sub_work_host.data();
+        for(int k = 0; k < count; k++) {
+            const int s = slots[k];
+            if(s >= 0 && s < n_gas) {h_acc[s] = 0.0f;}
+        }
+    }
+#else
+    (void) slots; (void) count;
+#endif
+}
+
+void gpu_domain_subcycle_history_move_disjoint(const int *dst, const int *src, int count, int new_n_gas)
+{
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(!g_sub_work_valid) {return;}
+    if(g_sub_work_layout_gen != particle_arena::layout_stamp().generation) {
+        gpu_domain_subcycle_history_invalidate();
+        return;
+    }
+    dd_sub_work_flush_pending();
+    if(!g_sub_work_valid) {return;}
+    const int old_n = g_sub_work_n;
+    if(count > 0) {
+        if(!dst || !src) {gpu_domain_subcycle_history_invalidate(); return;}
+        if(g_sub_work_on_device) {
+            const size_t half_bytes = (size_t) count * sizeof(int);
+            const size_t src_off = (half_bytes + 15ULL) & ~15ULL;
+            const size_t tot_bytes = src_off + half_bytes;
+            char *d_buf = static_cast<char *>(dd_buf_reserve(g_small, tot_bytes, "gpu_domain_small"));
+            if(!d_buf) {gpu_domain_subcycle_history_invalidate(); return;}
+            int *d_dst = reinterpret_cast<int *>(d_buf);
+            int *d_src = reinterpret_cast<int *>(d_buf + src_off);
+            if(!gizmo_gpu_copy_to_device_staged(d_dst, dst, half_bytes)
+               || !gizmo_gpu_copy_to_device_staged(d_src, src, half_bytes)) {
+                gpu_domain_subcycle_history_invalidate();
+                return;
+            }
+            float *d_acc = static_cast<float *>(g_sub_work_dev.p);
+            if(!dd_for("gpu_domain_sub_work_move_disjoint", Kokkos::RangePolicy<DdExec>(0, count),
+                       KOKKOS_LAMBDA(const int k) {
+                           const int d = d_dst[k], s = d_src[k];
+                           if(d >= 0 && d < old_n) {
+                               d_acc[d] = (s >= 0 && s < old_n) ? d_acc[s] : 0.0f;
+                           }
+                       }, count)) {
+                gpu_domain_subcycle_history_invalidate();
+                return;
+            }
+        } else {
+            float *h_acc = g_sub_work_host.data();
+            for(int k = 0; k < count; k++) {
+                const int d = dst[k], s = src[k];
+                if(d >= 0 && d < old_n) {
+                    h_acc[d] = (s >= 0 && s < old_n) ? h_acc[s] : 0.0f;
+                }
+            }
+        }
+    }
+    gpu_domain_subcycle_history_resize(new_n_gas);
+#else
+    (void) dst; (void) src; (void) count; (void) new_n_gas;
+#endif
+}
+
+void gpu_domain_subcycle_history_move_seq(const int *dst, const int *src, int count, int new_n_gas)
+{
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(!g_sub_work_valid) {return;}
+    if(g_sub_work_layout_gen != particle_arena::layout_stamp().generation) {
+        gpu_domain_subcycle_history_invalidate();
+        return;
+    }
+    dd_sub_work_flush_pending();
+    if(!g_sub_work_valid) {return;}
+    const int old_n = g_sub_work_n;
+    if(count > 0) {
+        if(!dst || !src) {gpu_domain_subcycle_history_invalidate(); return;}
+        if(g_sub_work_on_device) {
+            /* Fast O(count) disjointness check: if dst is strictly monotone and max(dst) < min(src),
+             * every destination is distinct and disjoint from every source -> full parallel kernel. */
+            bool can_parallel = true;
+            int max_d = dst[0], min_s = src[0];
+            bool inc = true, dec = true;
+            for(int k = 1; k < count; k++) {
+                if(dst[k] <= dst[k - 1]) {inc = false;}
+                if(dst[k] >= dst[k - 1]) {dec = false;}
+                if(dst[k] > max_d) {max_d = dst[k];}
+                if(src[k] < min_s) {min_s = src[k];}
+            }
+            if(!((inc || dec) && max_d < min_s)) {can_parallel = false;}
+
+            const size_t half_bytes = (size_t) count * sizeof(int);
+            const size_t src_off = (half_bytes + 15ULL) & ~15ULL;
+            const size_t tot_bytes = src_off + half_bytes;
+            char *d_buf = static_cast<char *>(dd_buf_reserve(g_small, tot_bytes, "gpu_domain_small"));
+            if(!d_buf) {gpu_domain_subcycle_history_invalidate(); return;}
+            int *d_dst = reinterpret_cast<int *>(d_buf);
+            int *d_src = reinterpret_cast<int *>(d_buf + src_off);
+            if(!gizmo_gpu_copy_to_device_staged(d_dst, dst, half_bytes)
+               || !gizmo_gpu_copy_to_device_staged(d_src, src, half_bytes)) {
+                gpu_domain_subcycle_history_invalidate();
+                return;
+            }
+            float *d_acc = static_cast<float *>(g_sub_work_dev.p);
+            const bool ok = can_parallel
+                ? dd_for("gpu_domain_sub_work_move_seq_par", Kokkos::RangePolicy<DdExec>(0, count),
+                         KOKKOS_LAMBDA(const int k) {
+                             const int d = d_dst[k], s = d_src[k];
+                             if(d >= 0 && d < old_n && s >= 0 && s < old_n) {d_acc[d] = d_acc[s];}
+                         }, count)
+                : dd_for("gpu_domain_sub_work_move_seq", Kokkos::RangePolicy<DdExec>(0, 1),
+                         KOKKOS_LAMBDA(const int) {
+                             for(int k = 0; k < count; k++) {
+                                 const int d = d_dst[k], s = d_src[k];
+                                 if(d >= 0 && d < old_n && s >= 0 && s < old_n) {d_acc[d] = d_acc[s];}
+                             }
+                         }, 1);
+            if(!ok) {
+                gpu_domain_subcycle_history_invalidate();
+                return;
+            }
+        } else {
+            float *h_acc = g_sub_work_host.data();
+            for(int k = 0; k < count; k++) {
+                const int d = dst[k], s = src[k];
+                if(d >= 0 && d < old_n && s >= 0 && s < old_n) {h_acc[d] = h_acc[s];}
+            }
+        }
+    }
+    gpu_domain_subcycle_history_resize(new_n_gas);
+#else
+    (void) dst; (void) src; (void) count; (void) new_n_gas;
+#endif
+}
+
+void gpu_domain_subcycle_history_accumulate_device(const int *d_active, const uint64_t *d_tagged_strides,
+                                                   uint64_t stride_stamp, int stride_span,
+                                                   int n_rows, int n_sub, int sentinel, int n_gas)
+{
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(n_rows <= 0 || n_sub <= 1 || !d_active) {return;}
+    if(!gpu_domain_subcycle_history_is_valid(n_gas)) {
+        if(g_sub_work_valid) {gpu_domain_subcycle_history_invalidate();}
+        return;
+    }
+    const uint64_t tag_hi = stride_stamp >> 32;
+    if(g_sub_work_on_device) {
+        float *d_acc = static_cast<float *>(g_sub_work_dev.p);
+        if(!dd_for_async("gpu_domain_sub_work_acc", Kokkos::RangePolicy<DdExec>(0, n_rows),
+                         KOKKOS_LAMBDA(const int aa) {
+                             const int i = d_active[aa];
+                             if(i < 0 || i >= n_gas) {return;}
+                             int n_eff = n_sub;
+                             if(d_tagged_strides) {
+                                 if(i >= stride_span) {return;}
+                                 const uint64_t tagged = d_tagged_strides[i];
+                                 const int ks = ((tagged >> 32) == tag_hi) ? (int)(uint32_t)tagged : 0;
+                                 if(ks <= 0 || ks >= sentinel) {return;}
+                                 n_eff = (n_sub + ks - 1) / ks;
+                             }
+                             if(n_eff > 1) {d_acc[i] += (float)(n_eff - 1);}
+                         })) {
+            gpu_domain_subcycle_history_invalidate();
+        }
+    } else {
+        /* CPU OpenMP backend: d_active/d_tagged_strides are in HostSpace. */
+        float *h_acc = g_sub_work_host.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+        for(int aa = 0; aa < n_rows; aa++) {
+            const int i = d_active[aa];
+            if(i < 0 || i >= n_gas) {continue;}
+            int n_eff = n_sub;
+            if(d_tagged_strides) {
+                if(i >= stride_span) {continue;}
+                const uint64_t tagged = d_tagged_strides[i];
+                const int ks = ((tagged >> 32) == tag_hi) ? (int)(uint32_t)tagged : 0;
+                if(ks <= 0 || ks >= sentinel) {continue;}
+                n_eff = (n_sub + ks - 1) / ks;
+            }
+            if(n_eff > 1) {h_acc[i] += (float)(n_eff - 1);}
+        }
+    }
+#else
+    (void) d_active; (void) d_tagged_strides; (void) stride_stamp; (void) stride_span;
+    (void) n_rows; (void) n_sub; (void) sentinel; (void) n_gas;
+#endif
+}
+
+void gpu_domain_subcycle_history_accumulate_host(const int *h_active, const int *h_stride,
+                                                 int n_rows, int n_sub, int sentinel, int n_gas)
+{
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(n_rows <= 0 || n_sub <= 1 || !h_active) {return;}
+    if(!gpu_domain_subcycle_history_is_valid(n_gas)) {
+        if(g_sub_work_valid) {gpu_domain_subcycle_history_invalidate();}
+        return;
+    }
+    if(g_sub_work_on_device) {
+        /* Deferred host-side sparse queue: zero GPU launches and zero fences on tiny-N host-level steps;
+         * flushed in one batched atomic-add launch before any device read or slot mutation. */
+        try {
+            for(int aa = 0; aa < n_rows; aa++) {
+                const int i = h_active[aa];
+                if(i < 0 || i >= n_gas) {continue;}
+                int n_eff = n_sub;
+                if(h_stride) {
+                    const int ks = h_stride[i];
+                    if(ks <= 0 || ks >= sentinel) {continue;}
+                    n_eff = (n_sub + ks - 1) / ks;
+                }
+                if(n_eff > 1) {
+                    g_sub_work_pend_idx.push_back(i);
+                    g_sub_work_pend_wts.push_back((float)(n_eff - 1));
+                }
+            }
+        } catch(const std::bad_alloc &) {
+            gpu_domain_subcycle_history_invalidate();
+            return;
+        }
+        if(g_sub_work_pend_idx.size() >= 65536u) {dd_sub_work_flush_pending();}
+    } else {
+        float *h_acc = g_sub_work_host.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+        for(int aa = 0; aa < n_rows; aa++) {
+            const int i = h_active[aa];
+            if(i < 0 || i >= n_gas) {continue;}
+            int n_eff = n_sub;
+            if(h_stride) {
+                const int ks = h_stride[i];
+                if(ks <= 0 || ks >= sentinel) {continue;}
+                n_eff = (n_sub + ks - 1) / ks;
+            }
+            if(n_eff > 1) {h_acc[i] += (float)(n_eff - 1);}
+        }
+    }
+#else
+    (void) h_active; (void) h_stride; (void) n_rows; (void) n_sub; (void) sentinel; (void) n_gas;
+#endif
+}
+
+const float *gpu_domain_subcycle_history_host_cache_acquire(int n_gas, int *n_out)
+{
+    if(n_out) {*n_out = 0;}
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    dd_sub_work_flush_pending();
+    if(!gpu_domain_subcycle_history_is_valid(n_gas) || n_gas <= 0) {return nullptr;}
+    if(!g_sub_work_on_device) {
+        if(n_out) {*n_out = n_gas;}
+        return g_sub_work_host.data();
+    }
+    try {g_sub_work_host_cache.resize((size_t) n_gas);}
+    catch(const std::bad_alloc &) {return nullptr;}
+    if(!gizmo_gpu_copy_from_device_staged(g_sub_work_host_cache.data(), g_sub_work_dev.p,
+                                          (size_t) n_gas * sizeof(float))) {
+        std::vector<float>().swap(g_sub_work_host_cache);
+        return nullptr;
+    }
+    if(n_out) {*n_out = n_gas;}
+    return g_sub_work_host_cache.data();
+#else
+    (void) n_gas;
+    return nullptr;
+#endif
+}
+
+void gpu_domain_subcycle_history_host_cache_release(void)
+{
+    std::vector<float>().swap(g_sub_work_host_cache);
 }
 
 int gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out)
@@ -2754,7 +3305,7 @@ extern "C" int gpu_domain_trim_if_idle(void)
 
 void gpu_domain_release(void)
 {
-    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p;
+    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p || g_xkeys.p || g_xdesc.p || g_topwalk.p || g_hist.p || g_sub_work_dev.p;
     if(have_scratch) {Kokkos::fence("gpu_domain_release");}
     dd_buf_free_unfenced(g_bulk);
     dd_buf_free_unfenced(g_keys);
@@ -2765,6 +3316,15 @@ void gpu_domain_release(void)
     dd_buf_free_unfenced(g_xdesc);
     dd_buf_free_unfenced(g_topwalk);
     dd_buf_free_unfenced(g_hist);
+    dd_buf_free_unfenced(g_sub_work_dev);
+    std::vector<float>().swap(g_sub_work_host);
+    std::vector<float>().swap(g_sub_work_host_cache);
+    std::vector<int>().swap(g_sub_work_pend_idx);
+    std::vector<float>().swap(g_sub_work_pend_wts);
+    g_sub_work_valid = false;
+    g_sub_work_n = 0;
+    g_sub_work_cap_elems = 0;
+    g_sub_work_layout_gen = 0;
     g_topwalk_valid = 0;
     g_topwalk_ntop = 0;
     dd_release_pinned_host_buffers();

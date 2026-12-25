@@ -28,6 +28,7 @@
 #include "../mesh/mode_b_local_walker.h" /* ModeBHostTreeView / MutableView for TreeRearrangeBatch */
 #include "../mesh/ghost_exchange_functions.h" /* gx_pair_accept_wrap_and_test: the canonical pair accept */
 #include "../system/gpu_particles_arena.h"
+#include "../domain/gpu_domain.h"
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
 #include "../sidm/cbe_integrator_functions.h"
 #endif
@@ -2357,6 +2358,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     };
 
     const int orig_numpart = NumPart;
+    const int orig_ngas = N_gas;
 #ifdef CHIMES
     (void)gas_appended_at_tail;
 #else
@@ -2398,6 +2400,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     {
         for(int k_new = orig_numpart; k_new < NumPart; k_new++) {wakeup_sidecar_mark(k_new);}
     }
+    if(N_gas > orig_ngas) {gpu_domain_subcycle_history_resize(N_gas);}
     if(NumPart <= N_gas) {do_loop_check=0;}
     if(N_gas <= 0) {do_loop_check=0;}
 
@@ -2459,7 +2462,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                         if(repair_walk_links) {tree_batch.swap(a, b);}
                         else {force_tree_swap_attachment_slots(a, b);}
                     }
-                    if(n_pairs > 0) {flag = 1;}
+                    if(n_pairs > 0) {
+                        gpu_domain_subcycle_history_move_disjoint(gas_bad.data(), ng_gas.data(), n_pairs, N_gas);
+                        flag = 1;
+                    }
                     for(int q = n_pairs; q < n_gas_bad; q++) {endrun(181170);}
                     gpu_loop_handled = 1;
                 } else if(rc_swap < 0) {
@@ -2483,6 +2489,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         }
 #endif
         j_next = N_gas;
+        std::vector<int> sub_swap_dst, sub_swap_src;
+        bool sub_swap_ok = true;
         for(i = first_type_swap; i < N_gas; i++) /* loop over the gas block */
             if(P[i].Type != 0) /* and look for a particle converted to non-gas */
             {
@@ -2492,6 +2500,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 if(j >= NumPart) { endrun(181170); continue; } /* no gas row left to swap: soft-stop and skip the OOB P[j] swap (local loop, drains at next poll) */
                 
                 if(j < NumPart-1) {j_next = j + 1;} else {j_next = NumPart - 1;}
+                if(sub_swap_ok) {
+                    try {sub_swap_dst.push_back(i); sub_swap_src.push_back(j);}
+                    catch(const std::bad_alloc &) {sub_swap_ok = false;}
+                }
                 psave = P[i]; /* otherwise, save the old pointer */
                 P[i] = P[j]; /* now set the pointer equal to this new P[j] */
                 note_shadow_write(i);
@@ -2520,8 +2532,14 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 /* ok we've now swapped the ordering so the gas particle is still inside the block */
                 flag = 1;
             }
+        if(!sub_swap_ok) {gpu_domain_subcycle_history_invalidate();}
+        else if(!sub_swap_dst.empty()) {
+            gpu_domain_subcycle_history_move_disjoint(sub_swap_dst.data(), sub_swap_src.data(),
+                                                      (int) sub_swap_dst.size(), N_gas);
+        }
         }
     }
+    if(N_gas != orig_ngas) {gpu_domain_subcycle_history_resize(N_gas);}
 
     count_elim = 0;
     count_gaselim = 0;
@@ -2592,6 +2610,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         if(ok && gpu_domain_rearrange_gather_dead(first_bad, numpart_local, dead_meta.data(), n_dead, &n_meta) && n_meta == n_dead)
         {
             int cur_n = numpart_local, cur_g = ngas_local;
+            std::vector<int> sub_elim_dst, sub_elim_src;
+            bool sub_elim_ok = true;
             const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
             const bool host_direct = (gizmo_gpu_memory_is_host_coherent() != 0);
             auto copy_slot = [&](int dst, int src, int with_cells) -> bool {
@@ -2628,6 +2648,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     const int gas_last = cur_g - 1;
                     if(idx != gas_last) {
                         if(!copy_slot(idx, gas_last, 1)) {ok = false; break;}
+                        if(sub_elim_ok) {
+                            try {sub_elim_dst.push_back(idx); sub_elim_src.push_back(gas_last);}
+                            catch(const std::bad_alloc &) {sub_elim_ok = false;}
+                        }
                         tree_batch.swap(idx, gas_last);
                         if(has_wakeup) {
                             const unsigned char w_gas = WakeupDirty[gas_last];
@@ -2671,8 +2695,19 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     cur_n--;
                 }
             }
-            if(ok) {ngas_local = cur_g; numpart_local = cur_n; used_parallel_elim = 1;}
-            else {used_parallel_elim = 1;} /* post-launch device failure requested controlled stop */
+            if(ok) {
+                if(!sub_elim_ok) {gpu_domain_subcycle_history_invalidate();}
+                else if(!sub_elim_dst.empty() || cur_g != ngas_local) {
+                    gpu_domain_subcycle_history_move_seq(
+                        !sub_elim_dst.empty() ? sub_elim_dst.data() : NULL,
+                        !sub_elim_src.empty() ? sub_elim_src.data() : NULL,
+                        (int) sub_elim_dst.size(), cur_g);
+                }
+                ngas_local = cur_g; numpart_local = cur_n; used_parallel_elim = 1;
+            } else {
+                gpu_domain_subcycle_history_invalidate();
+                used_parallel_elim = 1;
+            } /* post-launch device failure requested controlled stop */
         }
     }
     if(!used_parallel_elim && gpu_scanned_dead && !repair_walk_links && gizmo_controlled_stop_local_reason() == NULL
@@ -2786,6 +2821,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 if(has_wakeup) {
                     for(int k = new_numpart; k < numpart_local; k++) {WakeupDirty[k] = 0;}
                 }
+                gpu_domain_subcycle_history_move_disjoint(
+                    n_gas_mv > 0 ? gas_dst.data() : NULL,
+                    n_gas_mv > 0 ? gas_src.data() : NULL, n_gas_mv, new_ngas);
                 ngas_local = new_ngas;
                 numpart_local = new_numpart;
                 used_parallel_elim = 1;
@@ -2793,6 +2831,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             else if(rc_mv < 0)
             {
                 /* Post-launch device failure already requested controlled stop; do not replay on host. */
+                gpu_domain_subcycle_history_invalidate();
                 shadow_overflow = true;
                 used_parallel_elim = 1;
             }
@@ -2921,6 +2960,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
 #endif
                     for(int k = new_numpart; k < numpart_local; k++) {WakeupDirty[k] = 0;}
                 }
+                gpu_domain_subcycle_history_move_disjoint(
+                    n_gas_mv > 0 ? gas_dst.data() : NULL,
+                    n_gas_mv > 0 ? gas_src.data() : NULL, n_gas_mv, new_ngas);
                 ngas_local = new_ngas;
                 numpart_local = new_numpart;
                 used_parallel_elim = 1;
@@ -2928,7 +2970,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         }
     }
 #endif
-    if(!used_parallel_elim)
+    if(!used_parallel_elim) {
+    std::vector<int> sub_seq_dst, sub_seq_src;
+    bool sub_seq_ok = true;
     for(i = first_bad; i < numpart_local; i++)
         if(P[i].Mass <= 0 || !isfinite(P[i].Mass))
         {
@@ -2937,7 +2981,13 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
 
             if(is_gas)
             {
-                if(i != ngas_local - 1) {note_shadow_write(i);}
+                if(i != ngas_local - 1) {
+                    note_shadow_write(i);
+                    if(sub_seq_ok) {
+                        try {sub_seq_dst.push_back(i); sub_seq_src.push_back(ngas_local - 1);}
+                        catch(const std::bad_alloc &) {sub_seq_ok = false;}
+                    }
+                }
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
                 if(WakeupDirty && WakeupDirtyValid) {
@@ -2989,6 +3039,14 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             numpart_local--;
             i--;
         }
+    if(!sub_seq_ok) {gpu_domain_subcycle_history_invalidate();}
+    else if(!sub_seq_dst.empty() || ngas_local != N_gas) {
+        gpu_domain_subcycle_history_move_seq(
+            !sub_seq_dst.empty() ? sub_seq_dst.data() : NULL,
+            !sub_seq_src.empty() ? sub_seq_src.data() : NULL,
+            (int) sub_seq_dst.size(), ngas_local);
+    }
+    }
     if(repair_walk_links) {tree_batch.flush();}
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */
 
@@ -3020,6 +3078,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             host_walk_shadow_invalidate();
         }
         ghost_exchange_supply_identity_changed("rearrange_particle_sequence");
+        /* SubcycleWorkHistory already tracked every gas append/swap/elimination above; refresh its
+         * layout stamp after rearrange_particle_sequence bumps particle_arena::layout_stamp().
+         * (Newly split/spawned cells inherit parent CoolingEvalBucket as a scheduling-only hint.) */
+        gpu_domain_subcycle_history_sync_layout_gen(N_gas);
         gpu_sidx_notify_owned_changed();
         gpu_leaf_mirror_note_slots_moved();
         mg_note_gas_slots_changed();

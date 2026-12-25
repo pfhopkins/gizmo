@@ -94,6 +94,7 @@ extern int transport_level_gpu_init_strides(int, int, int);
 static int g_tsub_tdt_precomputed_in_restore = 0;
 static double transport_level_own_step(int i, double dt_i);
 extern int transport_level_gpu_export_strides(const int *, int *, bool, bool, int *exported_rows = nullptr);
+extern void transport_level_gpu_accumulate_subcycle_history(int n_sub, int sentinel, int n_gas, bool uniform_all = false);
 extern int transport_level_gpu_smooth(int *, const int *, int *, bool, bool);
 extern void transport_level_gpu_end(const int *, int64_t);
 extern bool transport_level_gpu_sort_rows(const int *, int, int *, int64_t *, int64_t *);
@@ -129,6 +130,7 @@ extern int transport_substep_kick_inplace_gpu_is_valid(void);
 #include "transport_subcycle.h"
 #include "../mesh/ghost_symlist_lifecycle.h"   /* gizmo_gradients_prep_symlist (topology build) */
 #include "../mesh/ghost_writeback.h"
+#include "../domain/gpu_domain.h"
 #include "../mesh/ghost_writeback_ops.h"
 
 static unsigned long long g_tsub_diag_topo_calls = 0;
@@ -2772,6 +2774,11 @@ static void transport_level_assign(void)
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
 #endif
         for(int aa = 0; aa < n_rows_now; aa++) {g_level_slot_stride[gizmo_sym_active_indices[aa]] = 1;}
+        if(gpu_levels) {
+            transport_level_gpu_accumulate_subcycle_history(n_sub, sentinel, N_gas, /*uniform_all=*/true);
+        } else {
+            gpu_domain_subcycle_history_accumulate_host(gizmo_sym_active_indices, nullptr, n_rows_now, n_sub, sentinel, N_gas);
+        }
         n_classes = 1;
         g_level_round_step = 1;
         if(ThisTask == 0) {
@@ -2782,6 +2789,12 @@ static void transport_level_assign(void)
         (void)transport_level_sort_rows(1, nullptr, nullptr, nullptr, nullptr);
         transport_level_clear_strides();
     } else {
+        if(gpu_levels) {
+            transport_level_gpu_accumulate_subcycle_history(n_sub, sentinel, N_gas);
+        } else {
+            gpu_domain_subcycle_history_accumulate_host(gizmo_sym_active_indices, g_level_slot_stride.data(),
+                                                        n_rows_now, n_sub, sentinel, N_gas);
+        }
         g_level_round_step = min_out[0];
         transport_level_set_row_ends(n_classes, class_counts);
         const double sort_start = my_second();

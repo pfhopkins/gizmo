@@ -253,6 +253,8 @@ static uint64_t g_domain_gpu_light_active_mask = 0ULL;
 static double g_domain_gpu_light_inv_grav = 0.0;
 static double g_domain_gpu_light_inv_hydro = 0.0;
 static double g_domain_gpu_light_subcycle_local = 0.0;
+static double g_domain_gpu_light_subcycle_hist_local = 0.0;
+static int    g_domain_gpu_light_subcycle_hist_valid = 0;
 static inline int dp_type(int i) {return g_dprec ? (int) g_dprec[i].type : (int) P[i].Type;}
 static inline int dp_timebin(int i) {return g_dprec ? (int) g_dprec[i].timebin : (int) P[i].TimeBin;}
 static inline float dp_grav_work(int i) {return g_dprec ? g_dprec[i].grav_work : P[i].GravWork;}
@@ -738,36 +740,118 @@ static double SubcycleWorkNormFactor = 0.0;
 static float *domainWorkSubcycle = NULL; /* [NTopleaves] per-leaf normalized s>0 subcycle work */
 static float *g_subcycle_cost_buf = NULL;
 static size_t g_subcycle_cost_cap = 0;
+static int g_domain_subcycle_use_hist = 0;
+static int g_domain_subcycle_prepay = 0;
+static uint64_t g_domain_subcycle_active_mask = 0ULL;
+static const float *g_domain_subcycle_host_cache = NULL;
+static int g_domain_subcycle_host_cache_n = 0;
+static unsigned long long g_domain_subcycle_hist_used_calls = 0;
+static unsigned long long g_domain_subcycle_hist_total_calls = 0;
 
 /* Single eligibility predicate for s>0 transport subcycle work across total, top-tree refinement, and leaf sums. */
 static inline double domain_subcycle_work(int i)
 {
     if(dp_type(i) != 0) {return 0.0;}
+    if(g_domain_subcycle_use_hist) {
+        if(g_domain_subcycle_host_cache == NULL || i < 0 || i >= g_domain_subcycle_host_cache_n) {return 0.0;}
+        double w = (double) g_domain_subcycle_host_cache[i];
+        if(g_domain_subcycle_prepay) {
+            const int tb = (int) dp_timebin(i);
+            if(tb >= 0 && tb < 64 && (((g_domain_subcycle_active_mask >> tb) & 1ULL) != 0ULL)) {
+                const int n_need = dp_subcycle_need(i);
+                if(n_need > 1) {w += (double)(n_need - 1);}
+            }
+        }
+        return w;
+    }
     const int n_need = dp_subcycle_need(i);
     return (n_need > 1) ? (double)(n_need - 1) : 0.0;
 }
 
+static void domain_subcycle_ensure_host_cache(void)
+{
+    if(!g_domain_subcycle_use_hist) {return;}
+    if(g_domain_subcycle_host_cache != NULL && g_domain_subcycle_host_cache_n == N_gas) {return;}
+    g_domain_subcycle_host_cache = gpu_domain_subcycle_history_host_cache_acquire(N_gas, &g_domain_subcycle_host_cache_n);
+}
+
+static void domain_subcycle_release_host_cache(void)
+{
+    g_domain_subcycle_host_cache = NULL;
+    g_domain_subcycle_host_cache_n = 0;
+    gpu_domain_subcycle_history_host_cache_release();
+}
+
 static void domain_init_subcycle_work_total(void)
 {
-    double local_sub = 0.0;
+    g_domain_subcycle_use_hist = 0;
+    g_domain_subcycle_prepay = domain_prepay_armed && !UseAllParticles;
+    g_domain_subcycle_active_mask = 0ULL;
+    for(int b = 0; b < TIMEBINS && b < 64; b++) {if(TimeBinActive[b]) {g_domain_subcycle_active_mask |= (1ULL << b);}}
+    g_domain_subcycle_host_cache = NULL;
+    g_domain_subcycle_host_cache_n = 0;
+
+    double local_snap = 0.0;
+    double local_hist = 0.0;
+    int hist_valid_local = 0;
     if(g_domain_gpu_light_cost_active)
     {
-        local_sub = g_domain_gpu_light_subcycle_local;
+        local_snap = g_domain_gpu_light_subcycle_local;
+        local_hist = g_domain_gpu_light_subcycle_hist_local;
+        hist_valid_local = g_domain_gpu_light_subcycle_hist_valid;
     }
     else
     {
+        if(gpu_domain_subcycle_history_is_valid(N_gas)) {
+            if(N_gas == 0) {
+                hist_valid_local = 1;
+            } else {
+                g_domain_subcycle_host_cache = gpu_domain_subcycle_history_host_cache_acquire(N_gas, &g_domain_subcycle_host_cache_n);
+                hist_valid_local = (g_domain_subcycle_host_cache != NULL && g_domain_subcycle_host_cache_n == N_gas) ? 1 : 0;
+            }
+        }
+        const int prepay = g_domain_subcycle_prepay;
+        const uint64_t active_mask = g_domain_subcycle_active_mask;
+        const float *h_acc = g_domain_subcycle_host_cache;
+        const int n_acc = g_domain_subcycle_host_cache_n;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:local_sub) if(NumPart >= 4096)
+#pragma omp parallel for schedule(static) reduction(+:local_snap,local_hist) if(NumPart >= 4096)
 #endif
         for(int i = 0; i < NumPart; i++)
         {
 #ifdef SUBFIND
             if(dp_skip(i)) {continue;}
 #endif
-            local_sub += domain_subcycle_work(i);
+            if(dp_type(i) != 0) {continue;}
+            const int n_need = dp_subcycle_need(i);
+            const double snap_w = (n_need > 1) ? (double)(n_need - 1) : 0.0;
+            local_snap += snap_w;
+            if(hist_valid_local && h_acc != NULL && i < n_acc) {
+                double hw = (double) h_acc[i];
+                if(prepay && snap_w > 0.0) {
+                    const int tb = (int) dp_timebin(i);
+                    if(tb >= 0 && tb < 64 && (((active_mask >> tb) & 1ULL) != 0ULL)) {hw += snap_w;}
+                }
+                local_hist += hw;
+            }
         }
     }
-    MPI_Allreduce(&local_sub, &SubcycleWorkTotal, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    double loc_sub[3] = {local_snap, local_hist, hist_valid_local ? 0.0 : 1.0};
+    double glob_sub[3] = {0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_sub, glob_sub, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    g_domain_subcycle_hist_total_calls++;
+    if(glob_sub[2] == 0.0 && glob_sub[1] > 0.0)
+    {
+        g_domain_subcycle_use_hist = 1;
+        SubcycleWorkTotal = glob_sub[1];
+        g_domain_subcycle_hist_used_calls++;
+    }
+    else
+    {
+        g_domain_subcycle_use_hist = 0;
+        SubcycleWorkTotal = glob_sub[0];
+        domain_subcycle_release_host_cache();
+    }
     SubcycleWorkNormFactor = (SubcycleWorkTotal > 0.0) ? (1.0 / SubcycleWorkTotal) : 0.0;
 }
 #endif
@@ -1673,6 +1757,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
         if(!allow_peano_order_cadence || DomainCallsSincePeanoOrder >= MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS)
           {
             particles_ordered = peano_hilbert_order(&peano_on_host); DomainCallsSincePeanoOrder = 0;
+            if(particles_ordered) {gpu_domain_subcycle_history_invalidate();}
             gizmo_exit_bad_stop_if_requested("domain:peano_order"); /* all ranks: drain a device reorder failure (-1) before the tree */
           }
         else
@@ -1930,6 +2015,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_domain_gpu_light_cost_active = 0;
     g_domain_gpu_light_host_touched = 0;
     g_domain_gpu_light_subcycle_local = 0.0;
+    g_domain_gpu_light_subcycle_hist_local = 0.0;
+    g_domain_gpu_light_subcycle_hist_valid = 0;
     particle_total_cost = NULL;
     particle_hydro_cost = NULL;
     {
@@ -1980,6 +2067,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 g_domain_gpu_light_inv_grav       = inv_grav_total;
                 g_domain_gpu_light_inv_hydro      = inv_hydro_total;
                 g_domain_gpu_light_subcycle_local = ct.subcycle_total;
+                g_domain_gpu_light_subcycle_hist_local = ct.subcycle_hist_total;
+                g_domain_gpu_light_subcycle_hist_valid = ct.subcycle_hist_valid;
                 g_domain_phase_diag.gpu_cost_ok++;
             }
             else
@@ -2339,6 +2428,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     step_timebin_layout_published();
     g_domain_phase_diag.post_lay += timediff(post_phase_t0, my_second());
     gpu_domain_retire_light();   /* timebin reconstruction can reuse scratch */
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    domain_subcycle_release_host_cache();
+#endif
     report_memory_ledger_on_growth("post-domain-light");  /* same memory boundary as full decomposition; collective; growth-gated */
     if(UseAllTimeBins == 0) {domain_reset_work_history();}
     g_domain_phase_diag.post_ph += timediff(light_post_t0, my_second());
@@ -4939,7 +5031,11 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    " cand1_rep=%llu cand2_pol=%llu cand2_snap=%llu"
                    " prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu"
                    " total_mig_MB=%.3f cand1_mig_MB=%.3f cand1_slide_mig_MB=%.3f cand2_mig_MB=%.3f cand1_rep_mig_MB=%.3f cand2_pol_mig_MB=%.3f cand2_snap_mig_MB=%.3f"
-                   " cand1_fail_qty=(grav=%llu,part=%llu,hydro=%llu,gas=%llu,subcycle=%llu,mem=%llu)\n",
+                   " cand1_fail_qty=(grav=%llu,part=%llu,hydro=%llu,gas=%llu,subcycle=%llu,mem=%llu)"
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                   " sub_hist=%llu/%llu"
+#endif
+                   "\n",
                    domain_keep_owners_diag_calls, domain_keep_owners_diag_cand1, domain_keep_owners_diag_cand1_slide,
                    domain_keep_owners_diag_cand2, domain_keep_owners_diag_cand2_hung_win, domain_keep_owners_diag_cand3,
                    domain_keep_owners_diag_fresh, domain_keep_owners_diag_prev_kept,
@@ -4952,7 +5048,11 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    g_domain_phase_diag.cand2_mig_mb, g_domain_phase_diag.cand1_rep_mig_mb,
                    g_domain_phase_diag.cand2_pol_mig_mb, g_domain_phase_diag.cand2_snap_mig_mb,
                    cand1_fail_qty[0], cand1_fail_qty[1], cand1_fail_qty[2], cand1_fail_qty[3],
-                   cand1_fail_qty[4], cand1_fail_qty[5]);
+                   cand1_fail_qty[4], cand1_fail_qty[5]
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                   , g_domain_subcycle_hist_used_calls, g_domain_subcycle_hist_total_calls
+#endif
+            );
             printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu direct_ok=%llu direct_rounds=%llu win_mb=%d direct_GB=%.3f"
                    " fb_dev=%llu fb_ord=%llu fb_win=%llu fb_park=%llu fb_r0=%llu fb_reuse=%llu"
                    " | post_tree=%.3f post_pref=%.3f post_tb=%.3f post_lay=%.3f"
@@ -5807,6 +5907,7 @@ void domain_reset_work_history(int prefer_host)
 #pragma omp parallel for schedule(static)
 #endif
     for(int i = 0; i < NumPart; i++) {domain_clear_work_history(i);}
+    gpu_domain_subcycle_history_reset(N_gas);
 }
 
 /* One completed active step of particle i, as work for the next domain decomposition: a gas cell's
@@ -6279,8 +6380,15 @@ int domain_decompose(void)
     const double domain_toptree_t0 = my_second();
     domain_findExtent();
     {int toptree_status = domain_determineTopTree();
-     if(toptree_status) {domain_free_aux_cost_arrays(); myfree(particle_hydro_cost); myfree(particle_total_cost); return toptree_status;}}
+     if(toptree_status) {
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+         domain_subcycle_release_host_cache();
+#endif
+         domain_free_aux_cost_arrays(); myfree(particle_hydro_cost); myfree(particle_total_cost); return toptree_status;}}
     myfree(particle_hydro_cost); myfree(particle_total_cost);
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    domain_subcycle_release_host_cache();
+#endif
     g_domain_phase_diag.toptree += timediff(domain_toptree_t0, my_second());
 
     /* find the split of the domain grid; snapshot segment boundaries on the host heap with
@@ -7632,6 +7740,8 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
         g_domain_phase_diag.exch += timediff(domain_exchange_t0, my_second());
         return;
       }
+    /* Invalidate before either domain_exchange_direct or host fallback moves particles. */
+    gpu_domain_subcycle_history_invalidate();
     mg_free_kept_amg_hierarchy(1); /* every task is here: free it before the exchange buffers are allocated */
     if(domain_exchange_direct(count_togo, count_togo_gas, count_get, count_get_gas, vote,
                               prefetch_info, direct_order))
@@ -7641,6 +7751,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
       }
   }
 #else
+  gpu_domain_subcycle_history_invalidate();
   mg_free_kept_amg_hierarchy(1); /* every task is here: free it before the exchange buffers are allocated */
 #endif
   domain_materialize_keys();
@@ -10347,8 +10458,10 @@ void domain_sumCost_ex(int skip_walk_toptree)
       sp.stellar_prior_scale = domain_stellar_prior_scale;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
       sp.subcycle_norm_factor = SubcycleWorkNormFactor;
+      sp.use_subcycle_hist = g_domain_subcycle_use_hist;
 #else
       sp.subcycle_norm_factor = 0.0;
+      sp.use_subcycle_hist = 0;
 #endif
 #if (DOMAIN_TIMEBINS == 1)
       sp.ntb = ntb;
@@ -10382,6 +10495,9 @@ void domain_sumCost_ex(int skip_walk_toptree)
       {
           /* Rare GPU sumcost decline: materialize host particle_total_cost/hydro_cost & pleaf_out for host fallback. */
           g_domain_gpu_light_cost_active = 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+          domain_subcycle_ensure_host_cache();
+#endif
           if(NumPart > 0)
           {
               if((size_t) NumPart > g_domain_particle_leaf_cap)
@@ -10394,6 +10510,9 @@ void domain_sumCost_ex(int skip_walk_toptree)
           }
       }
   }
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+  if(!gpu_sumcost_ran && g_domain_subcycle_use_hist) {domain_subcycle_ensure_host_cache();}
+#endif
   std::vector<float> fallback_total_cost, fallback_hydro_cost;
   if(!gpu_sumcost_ran && (!particle_total_cost || !particle_hydro_cost) && NumPart > 0)
   {
@@ -10847,6 +10966,14 @@ void domain_sumCost_ex(int skip_walk_toptree)
     if(!fuse_subcycle_allreduce)
     {
       gizmo_mpi_allreduce_sum_hier_float_inplace(domainWorkSubcycle, (size_t) NTopleaves);
+    }
+    /* Match full decomposition (domain.cc:6266) and DOMAIN_TIMEBINS==1 (above): include
+     * normalized subcycle work in lightweight composite domainWork so domain_findSplit_work_balanced
+     * cuts Peano segments on subcycle hotspots rather than blind to them (topNodes==NULL prevents
+     * double-counting on full decompositions where particle_total_cost already includes it). */
+    if(topNodes == NULL && domainWorkSubcycle != NULL && SubcycleWorkNormFactor > 0.0)
+    {
+      for(int no = 0; no < NTopleaves; no++) {domainWork[no] += domainWorkSubcycle[no];}
     }
 #endif
 #endif

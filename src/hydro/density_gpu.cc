@@ -56,6 +56,7 @@
 #include "../declarations/gpu_numeric_macros.h"
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
+#include "../domain/gpu_domain.h"
 #ifndef HYDRO_SPH
 #include "reimann.h"
 #endif
@@ -7168,6 +7169,20 @@ int transport_level_gpu_export_strides(const int *slots, int *host_strides, bool
     return 1;
 }
 
+void transport_level_gpu_accumulate_subcycle_history(int n_sub, int sentinel, int n_gas, bool uniform_all)
+{
+    if(g_level_device.rows <= 0 || n_sub <= 1 || !g_level_device.active || g_level_device.slots <= 0) {return;}
+    const uint64_t *strides = nullptr;
+    if(!uniform_all) {
+        strides = (g_substep_level_stride_cur == 0) ? g_substep_level_stride : g_substep_level_stride_alt;
+        if(!strides) {return;}
+    }
+    gpu_domain_subcycle_history_accumulate_device(
+        g_level_device.active, strides, g_level_device.stamp, g_level_device.slots,
+        g_level_device.rows, n_sub, sentinel, n_gas);
+    g_level_device.stride_pending = true;
+}
+
 int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *changed,
                                bool import_host_ghosts, bool export_host_sends)
 {
@@ -10859,7 +10874,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                                 Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
                                     g_hydro_eval_wk_pin, (size_t)(TIMEBINS + 1)));
                         }
+#ifdef KOKKOS_ENABLE_HIP
+                        Kokkos::parallel_for(kname, Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>(exec, 0, num_active), hydro_body);
+#else
                         Kokkos::parallel_for(kname, Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, num_active), hydro_body);
+#endif
                         if(wakeup_from_pool) {
                             Kokkos::deep_copy(exec,
                                 Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
@@ -11810,7 +11829,11 @@ bool transport_gradients_evaluate_gpu(
         } else if(can_defer_grad_fence) {
             try {
                 const Kokkos::DefaultExecutionSpace exec;
+#ifdef KOKKOS_ENABLE_HIP
+                Kokkos::parallel_for("transport_grad_direct_kernel", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>(exec, 0, num_active), grad_body);
+#else
                 Kokkos::parallel_for("transport_grad_direct_kernel", Kokkos::RangePolicy<>(exec, 0, num_active), grad_body);
+#endif
                 (void)tsub_check_launch_error_unfenced("transport_grad_direct_kernel", num_active);
                 transport_substep_async_note_pending();
             } catch(...) {
