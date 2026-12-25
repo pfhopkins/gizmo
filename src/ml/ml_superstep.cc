@@ -7737,7 +7737,18 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     const double gh = std::max(0.0, (double)P[i].Particle_DivVel) / 3.0;
                     if(gh > loc_gamma_h_ext) {loc_gamma_h_ext = gh;}
                     const double cs_j = (double)CellP[i].effective_soundspeed();
+#ifdef COSMIC_RAY_FLUID
+                    /* Under COSMIC_RAY_FLUID, MaxSignalVel includes CR free-streaming speed c_red
+                     * (which does not advect gas cells across a vacuum gap). Bound physical gas
+                     * hydro/MHD shock + advection speed using effective_soundspeed() and |v - v_com|. */
+                    const double dvx_j = (double)P[i].Vel[0] - v_com[0];
+                    const double dvy_j = (double)P[i].Vel[1] - v_com[1];
+                    const double dvz_j = (double)P[i].Vel[2] - v_com[2];
+                    const double vrel_j = sqrt(dvx_j * dvx_j + dvy_j * dvy_j + dvz_j * dvz_j);
+                    const double vs_j = 4.0 * cs_j + 2.0 * vrel_j;
+#else
                     const double vs_j = std::max(4.0 * cs_j, 2.0 * fabs((double)CellP[i].MaxSignalVel));
+#endif
                     if(vs_j > loc_v_shock) {loc_v_shock = vs_j;}
                 }
             }
