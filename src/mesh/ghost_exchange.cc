@@ -4749,10 +4749,11 @@ bool ghost_exchange_hydro_compact_preflight(double safety_factor, const ghost_co
     if(local_ready && active.count > 0) {
         /* A successful native filter retains a device lease even if it
          * selected no gas. That proves an empty query set on receive-only
-         * ranks that still have active stars or dark matter. */
-        local_ready = device_gas_ids && local_eligible_gas >= 0 && local_eligible_gas <= active.count
-            && (local_eligible_gas == 0
-                || gx_sender_queries_prepared(sp, active.count, gx_symmetric_device_query_ready(sp, active.count)));
+         * ranks that still have active stars or dark matter. On discrete HBM,
+         * every rank with eligible gas builds device_queries directly (~10 us,
+         * non-finite check inside gx_sender_build_active_queries) so a single
+         * low-count rank does not poison the 128-rank collective preflight. */
+        local_ready = device_gas_ids && local_eligible_gas >= 0 && local_eligible_gas <= active.count;
         if(local_ready && local_eligible_gas > 0) {
             attempted_build = true;
             const double query_t0 = MPI_Wtime();
