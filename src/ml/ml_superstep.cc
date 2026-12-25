@@ -6827,6 +6827,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     (void)native_bins; (void)n_act;
     return;
 #endif
+#if defined(RADTRANSFER) && defined(COOLING) && defined(ML_COOLING_SOLVE_IN_HOST_LIBRARY)
+    /* Coupled M1 RT + host-library cooling (CHIMES/Grackle/SGChem) is declined at compile time
+     * before any per-window work or collectives until Stage 4.4+ adds host-library scratch support. */
+    (void)native_bins; (void)n_act;
+    return;
+#endif
     /* Strict O(1) tiny-N fast-return (ZERO NumPart scans, ZERO MPI collectives on tiny-N fallback steps!):
      * GlobNumForceUpdate is already globally synchronized in make_list_of_active_particles(). */
     if(g_ss_ctx.pot_kind == 0) {

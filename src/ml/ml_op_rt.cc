@@ -79,7 +79,7 @@ constexpr int    ML_RT_MAX_SOURCES    = 4096;
 constexpr int    ML_RT_MAX_SUBSTEPS   = 65536;
 constexpr int    ML_RT_MAX_GEO_SEGS   = 8;
 constexpr int    ML_RT_PCG_MAX_IT     = 128;
-constexpr double ML_RT_PCG_REL_TOL    = 1.0e-5; /* equal Schur-PCG tolerance for C2b and Neural M1 */
+constexpr double ML_RT_PCG_REL_TOL    = 1.0e-6; /* strict equal Schur-PCG tolerance for C2b and Neural M1 */
 constexpr double ML_RT_PCG_PT_TOL     = 2.0e-3; /* equal pointwise residual bound for C2b and Neural M1 */
 constexpr double ML_RT_NN_VAL_TOL     = 0.35;   /* dlog(u_star / u_jac) warm-start publish/xval gate */
 constexpr int    ML_RT_MAX_TEACH      = 2048;   /* compact deterministic GPU teacher buffer cap */
@@ -2318,7 +2318,7 @@ static bool rt_schur_solve_and_commit_dev(MlRtDevWs &ws,
                 }, rhs_norm2);
             team.team_barrier();
 
-            if(!(rhs_norm2 > 1.0e-50)) {
+            if(!(rhs_norm2 > 0.0 && isfinite(rhs_norm2))) {
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
                     [&](const int i) {
                         d_C[i].Dt_Rad_E_gamma[kf] = 0;
@@ -2334,7 +2334,7 @@ static bool rt_schur_solve_and_commit_dev(MlRtDevWs &ws,
                 });
                 return;
             }
-            const double rhs_norm = sqrt(rhs_norm2) + 1.0e-30;
+            const double rhs_norm = sqrt(rhs_norm2);
 
             /* 2. Initial residual r = rhs - A*x */
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
@@ -2815,6 +2815,11 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
     res_out = MlRtWindowResult{};
     res_out.n_local_gas = n_core_gas_loc;
     res_out.n_bands     = N_RT_FREQ_BINS;
+#if defined(COOLING) && defined(ML_COOLING_SOLVE_IN_HOST_LIBRARY)
+    (void)comm; (void)topo_epoch; (void)mode; (void)dt_w; (void)r_cut;
+    (void)x_cut; (void)core_gas_idx; (void)n_core_gas_loc; (void)core_pos_end;
+    return false;
+#endif
     if(!(dt_w > 0.0) || !std::isfinite(dt_w)) {return false;}
 
     const auto t_eval0 = std::chrono::steady_clock::now();
@@ -3966,14 +3971,18 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
          *   1) Valid cell MUST return true (proves GPU kernel actually launches & succeeds!),
          *   2) NaN internal energy MUST return false WITHOUT setting sticky device error! */
         bool cool_valid_ok = true, cool_probe_ok = true;
-#if defined(COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(SGCHEM_ACTS_ON_GAS)
+#if defined(COOLING) && !defined(ML_COOLING_SOLVE_IN_HOST_LIBRARY)
         cool_valid_ok = ml_cooling_step_scratch_cells_dev(1, ws.d_P_sub, ws.d_C_sub, ws.d_cdt, ws.d_kick_lim_hits);
         Cs[0].InternalEnergy = (MyFloat)std::nan("");
         rt_copy_h2d(ws.d_C_sub, Cs, 1u);
         const bool bad_ok = ml_cooling_step_scratch_cells_dev(1, ws.d_P_sub, ws.d_C_sub, ws.d_cdt, ws.d_kick_lim_hits);
         cool_probe_ok = cool_valid_ok && (!bad_ok) && (!gizmo_gpu_device_has_error());
+#elif defined(COOLING)
+        const bool hl_ok = ml_cooling_step_scratch_cells_dev(1, ws.d_P_sub, ws.d_C_sub, ws.d_cdt, ws.d_kick_lim_hits);
+        cool_valid_ok = (!hl_ok);
+        cool_probe_ok = (!hl_ok) && (!gizmo_gpu_device_has_error());
 #endif
-        /* Dark-core ghost inflow check: zero core energy + bright ghost must produce positive inflow */
+        /* Dark-core ghost inflow check across ALL frequency bands: zero core energy + bright ghost */
         bool ghost_inflow_ok = false;
         {
             const int nc_g = 8, ng_g = 1, ntot_g = nc_g + ng_g;
@@ -4017,9 +4026,15 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                                                                     false, true, ML_RT_PCG_MAX_IT, it_g, res_g);
                     rt_copy_d2h(Cg, ws.d_C_sub, (size_t)nc_g);
                     rt_copy_d2h(zg.data(), ws.d_ghost_dE, zg.size());
-                    double sum_in = 0.0;
-                    for(int i = 0; i < nc_g; i++) {sum_in += (double)Cg[i].Dt_Rad_E_gamma[0] * 1.0e-5;}
-                    ghost_inflow_ok = ok_g && (sum_in > 1.0e-6) && (std::fabs(sum_in + zg[0]) < 1.0e-12 * sum_in);
+                    ghost_inflow_ok = ok_g;
+                    for(int kf = 0; kf < N_RT_FREQ_BINS && ghost_inflow_ok; kf++) {
+                        double sum_in = 0.0;
+                        for(int i = 0; i < nc_g; i++) {sum_in += (double)Cg[i].Dt_Rad_E_gamma[kf] * 1.0e-5;}
+                        const double g_de = zg[(size_t)kf];
+                        if(!(sum_in > 1.0e-6) || !(std::fabs(sum_in + g_de) < 1.0e-12 * sum_in)) {
+                            ghost_inflow_ok = false;
+                        }
+                    }
                 }
             }
         }

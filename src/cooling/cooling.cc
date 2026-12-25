@@ -293,6 +293,9 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
 #else
 #define COOLING_SOLVE_FUNCTION KOKKOS_FUNCTION
 #endif
+#if defined(ML_NEURAL_POTENTIAL) && (defined(COOLING_SOLVE_IN_HOST_LIBRARY) != defined(ML_COOLING_SOLVE_IN_HOST_LIBRARY))
+#error "COOLING_SOLVE_IN_HOST_LIBRARY and ML_COOLING_SOLVE_IN_HOST_LIBRARY must match"
+#endif
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
 #define COOLING_NOINLINE_FUNCTION __noinline__ KOKKOS_FUNCTION
 #else
