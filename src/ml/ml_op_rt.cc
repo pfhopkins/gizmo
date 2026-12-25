@@ -2318,7 +2318,15 @@ static bool rt_schur_solve_and_commit_dev(MlRtDevWs &ws,
                 }, rhs_norm2);
             team.team_barrier();
 
-            if(!(rhs_norm2 > 0.0 && isfinite(rhs_norm2))) {
+            if(!isfinite(rhs_norm2)) {
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                    d_band_iters[kf]   = 0;
+                    d_band_rel_res[kf] = 1.0;
+                    d_band_conv[kf]    = 0;
+                });
+                return;
+            }
+            if(!(rhs_norm2 > 0.0)) {
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
                     [&](const int i) {
                         d_C[i].Dt_Rad_E_gamma[kf] = 0;
@@ -4035,6 +4043,15 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
                             ghost_inflow_ok = false;
                         }
                     }
+                    /* Verify non-finite RHS fails closed (never committed as a zero-change converged solve) */
+                    Cg[nc_g].Rad_E_gamma[0] = (MyFloat)INFINITY;
+                    Cg[nc_g].Rad_E_gamma_Pred[0] = (MyFloat)INFINITY;
+                    rt_copy_h2d(ws.d_C_sub, Cg, (size_t)ntot_g);
+                    rt_schur_assemble_dev(ws, nc_g, ntot_g, grg.col_idx.size(), 1.0e-5);
+                    int it_inf = 0; double res_inf = 0.0;
+                    const bool ok_inf = rt_schur_solve_and_commit_dev(ws, nc_g, ntot_g, grg.col_idx.size(), 1.0e-5,
+                                                                      false, false, ML_RT_PCG_MAX_IT, it_inf, res_inf);
+                    if(ok_inf) {ghost_inflow_ok = false;}
                 }
             }
         }

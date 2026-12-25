@@ -6828,8 +6828,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     return;
 #endif
 #if defined(RADTRANSFER) && defined(COOLING) && defined(ML_COOLING_SOLVE_IN_HOST_LIBRARY)
-    /* Coupled M1 RT + host-library cooling (CHIMES/Grackle/SGChem) is declined at compile time
-     * before any per-window work or collectives until Stage 4.4+ adds host-library scratch support. */
+    /* Host-library cooling (CHIMES/Grackle/SGChem) has no device scratch path: decline at compile time
+     * before any per-window work or collectives. */
     (void)native_bins; (void)n_act;
     return;
 #endif
