@@ -885,7 +885,10 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             d_s_next(idx) = 1.0;
         });
 
-    /* Deterministic double-buffered Jacobi donor positivity limiter (fail closed if unsettled) */
+    /* Deterministic double-buffered Jacobi coupled E+N donor positivity limiter:
+     * enforces BOTH E_new >= 0 and N_new >= 0 simultaneously while preserving exact
+     * pairwise E & N antisymmetry (monotone non-increasing Tarski fixed point;
+     * fail closed if unsettled). */
     bool donor_settled = false;
     for(int pass = 0; pass < ML_CR_MAX_DONOR_PASS; pass++) {
         int changed = 0;
@@ -895,22 +898,43 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 const int i = idx % n_core;
                 const int base = b * n_core;
                 const Vec3d qi = d_q(idx);
-                double out_raw = 0.0, in_sc = 0.0;
+                const double avail_e = (d_E(idx) > 0.0) ? d_E(idx) : 0.0;
+                const double avail_n = (d_N(idx) > 0.0) ? d_N(idx) : 0.0;
+                const double ratio_i = (avail_e > 0.0 && avail_n > 0.0) ? (avail_n / avail_e) : 0.0;
+                double out_e_raw = 0.0, in_e_sc = 0.0, in_n_sc = 0.0;
                 for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                     const CrCsrEdge ed = d_edges(e);
-                    const Vec3d qj = d_q(base + ed.j);
+                    const int j = ed.j;
+                    const Vec3d qj = d_q(base + j);
                     const double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
                                         - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
                     const double dE = dt_w * phi_ij;
-                    if(dE < 0.0) { out_raw += (-dE); }
-                    else         { in_sc   += d_s(base + ed.j) * dE; }
+                    if(dE < 0.0) {
+                        out_e_raw += (-dE);
+                    } else {
+                        const double ej = d_E(base + j);
+                        const double nj = d_N(base + j);
+                        const double ratio_j = (ej > 0.0 && nj > 0.0) ? (nj / ej) : 0.0;
+                        const double dE_in = d_s(base + j) * dE;
+                        in_e_sc += dE_in;
+                        in_n_sc += dE_in * ratio_j;
+                    }
                 }
-                const double avail  = (d_E(idx) > 0.0) ? d_E(idx) : 0.0;
-                const double budget = 0.999999 * (avail + in_sc);
-                double s_new = d_s(idx);
-                if(out_raw > budget && out_raw > 0.0) {
-                    const double req = budget / out_raw;
-                    if(req < s_new - 1.0e-10) { s_new = (req > 0.0) ? req : 0.0; chg += 1; }
+                const double s_old = d_s(idx);
+                double s_new = s_old;
+                const double budget_e = 0.999999 * (avail_e + in_e_sc);
+                if(out_e_raw > 0.0 && s_new * out_e_raw > budget_e) {
+                    const double req_e = budget_e / out_e_raw;
+                    if(req_e < s_new) { s_new = (req_e > 0.0) ? req_e : 0.0; }
+                }
+                const double out_n_raw = out_e_raw * ratio_i;
+                const double budget_n = 0.999999 * (avail_n + in_n_sc);
+                if(out_n_raw > 0.0 && s_new * out_n_raw > budget_n) {
+                    const double req_n = budget_n / out_n_raw;
+                    if(req_n < s_new) { s_new = (req_n > 0.0) ? req_n : 0.0; }
+                }
+                if(s_new < s_old * (1.0 - 1.0e-12) || (s_old > 0.0 && s_new == 0.0)) {
+                    chg += 1;
                 }
                 d_s_next(idx) = s_new;
             }, Kokkos::Sum<int>(changed));
@@ -928,7 +952,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             const int base = b * n_core;
             const Vec3d qi = d_q(idx);
             const double si = d_s(idx);
-            const double ratio_i = (d_E(idx) > 0.0) ? (d_N(idx) / d_E(idx)) : 0.0;
+            const double ei = d_E(idx);
+            const double ni = d_N(idx);
+            const double ratio_i = (ei > 0.0 && ni > 0.0) ? (ni / ei) : 0.0;
             double dE_tot = 0.0, dN_tot = 0.0, raw_out = 0.0, lost_out = 0.0;
             for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                 const CrCsrEdge ed = d_edges(e);
@@ -940,7 +966,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 double dE_ij = 0.0, dN_ij = 0.0;
                 if(dE_raw >= 0.0) {
                     const double sj = d_s(base + j);
-                    const double ratio_j = (d_E(base + j) > 0.0) ? (d_N(base + j) / d_E(base + j)) : 0.0;
+                    const double ej = d_E(base + j);
+                    const double nj = d_N(base + j);
+                    const double ratio_j = (ej > 0.0 && nj > 0.0) ? (nj / ej) : 0.0;
                     dE_ij = sj * dE_raw;
                     dN_ij = dE_ij * ratio_j;
                 } else {
