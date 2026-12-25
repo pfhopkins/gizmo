@@ -439,7 +439,7 @@ static bool check_cr_pressure_dynamical_gate(const std::vector<CrGasWire> &core_
             pcr += ((double)GAMMA_COSMICRAY(b) - 1.0) * std::max(0.0, w.cr_e[b]) / vol;
         }
         p_cr[(size_t)i] = pcr;
-        const double pth = (GAMMA - 1.0) * w.density * std::max(0.0, w.u_th);
+        const double pth = (GAMMA_DEFAULT - 1.0) * w.density * std::max(0.0, w.u_th);
         if(pcr > ML_CR_MAX_PCR_OVER_PTH * std::max(pth, 1.0e-30)) {
             return false;
         }
@@ -456,7 +456,7 @@ static bool check_cr_pressure_dynamical_gate(const std::vector<CrGasWire> &core_
             gz += ed.w_ij.z * dp;
         }
         const double a_cr = std::sqrt(gx * gx + gy * gy + gz * gz) / std::max(1.0e-30, w.density);
-        const double cs = std::sqrt(std::max(0.0, GAMMA * (GAMMA - 1.0) * w.u_th));
+        const double cs = std::sqrt(std::max(0.0, GAMMA_DEFAULT * (GAMMA_DEFAULT - 1.0) * w.u_th));
         const double v_scale = std::max({w.vmag, cs, 1.0e-12});
         if(a_cr * dt_w > ML_CR_MAX_PCR_DV_FRAC * v_scale) {
             return false;
