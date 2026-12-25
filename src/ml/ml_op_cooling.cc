@@ -802,8 +802,15 @@ bool ml_op_cooling_standalone_compile_supported(void)
     defined(RADTRANSFER) || defined(TWO_TEMPERATURE_PLASMA) || defined(GALSF_ISMDUSTCHEM_MODEL) || \
     defined(GALSF_FB_FIRE_RT_LOCALRAD) || \
     defined(COOL_UVB_SELFSHIELD_LOCAL) || defined(COSMIC_RAY_FLUID) || \
-    defined(GALSF_EFFECTIVE_EQS) || defined(HYDRO_MULTIFLUID_DM) || \
-    defined(TRANSPORT_SUBCYCLE_COOLING) || defined(EOS_GENERAL) || \
+    defined(COSMIC_RAY_SUBGRID_LEBRON) || defined(GALSF_EFFECTIVE_EQS) || \
+    defined(HYDRO_MULTIFLUID) || defined(HYDRO_MULTIFLUID_DM) || \
+    defined(TRANSPORT_SUBCYCLE_COOLING) || \
+    defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_HELMHOLTZ) || \
+    defined(EOS_ANEOS) || defined(RT_RADPRESSURE_IN_HYDRO) || \
+    defined(EOS_TRUELOVE_PRESSURE) || defined(TRUELOVE_CRITERION_PRESSURE) || \
+    defined(EOS_GMC_BAROTROPIC) || defined(EOS_SUBSTELLAR_ISM) || \
+    defined(EOS_CHEMISTRY_PROVIDES_GAMMA) || \
+    (defined(EOS_GENERAL) && !defined(COOL_MOLECFRAC_NONEQM)) || \
     defined(ELASTIC_STATE_DEPENDENT_STRENGTH) || \
     defined(OUTPUT_COOLRATE_DETAIL)
     return false;
