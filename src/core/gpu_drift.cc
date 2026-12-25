@@ -1812,7 +1812,6 @@ try
     const int count = step_borrow_active_device(active) ? active.count : int(ActiveParticleList.size());
     host_bins = coherent_host_timebin_links();
     if(host_bins) {return count <= bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];}
-    if(gizmo_gpu_memory_is_host_coherent()) {return false;}
     if(!membership_current()) {
         if(!bin_host_import_pending || bin_links_dirty) {return false;}
         const int candidates = bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];
