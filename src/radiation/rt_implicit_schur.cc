@@ -3025,26 +3025,21 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
     std::vector<int> act_gas;
     act_gas.reserve(ActiveParticleList.size());
     int n_skipped_loc = 0;
-    double dt_min_loc = 1.0e300, dt_max_loc = 0.0;
-    double com_loc[4] = {0.0, 0.0, 0.0, 0.0};
+    uint64_t bin_mask_loc = 0ULL;
     for(int i : ActiveParticleList) {
         if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
         if(skip_cell_fn && skip_cell_fn(i)) {n_skipped_loc++; continue;}
         const double dti = (double)P[i].dt_step * All.Timebase_interval;
         if(!(dti > 0.0) || !std::isfinite(dti)) {continue;}
+        const int tb = (int)P[i].TimeBin;
+        if(tb < 0 || tb >= 64) {return false;}
         act_gas.push_back(i);
-        if(dti < dt_min_loc) {dt_min_loc = dti;}
-        if(dti > dt_max_loc) {dt_max_loc = dti;}
-        com_loc[0] += (double)P[i].Mass * (double)P[i].Pos[0];
-        com_loc[1] += (double)P[i].Mass * (double)P[i].Pos[1];
-        com_loc[2] += (double)P[i].Mass * (double)P[i].Pos[2];
-        com_loc[3] += (double)P[i].Mass;
+        bin_mask_loc |= (1ULL << (unsigned)tb);
     }
 
     int loc_ns[2] = {(int)act_gas.size(), n_skipped_loc};
     int glob_ns[2] = {0, 0};
     MPI_Allreduce(loc_ns, glob_ns, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    const int n_loc = loc_ns[0];
     const int n_glob = glob_ns[0];
     if(n_glob == 0 && glob_ns[1] > 0) {
 #ifdef COOLING
@@ -3054,83 +3049,119 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
     }
     if(n_glob <= 0 || n_glob > RT_IMP_MAX_CORE_GAS) {return false;}
 
-    double dt_min_g = 0.0, dt_max_g = 0.0;
-    MPI_Allreduce(&dt_min_loc, &dt_min_g, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-    MPI_Allreduce(&dt_max_loc, &dt_max_g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    if(!(dt_min_g > 0.0) || (dt_max_g - dt_min_g) > 1.0e-9 * dt_max_g) {return false;}
+    uint64_t bin_mask_glob = 0ULL;
+    MPI_Allreduce(&bin_mask_loc, &bin_mask_glob, 1, MPI_UINT64_T, MPI_BOR, MPI_COMM_WORLD);
+    std::vector<int> active_bins;
+    for(int b = 0; b < 64; b++) {
+        if((bin_mask_glob & (1ULL << (unsigned)b)) != 0ULL) {active_bins.push_back(b);}
+    }
+    if(active_bins.empty() || active_bins.size() > 8u) {return false;}
 
-    double com_g[4] = {0.0, 0.0, 0.0, 0.0};
-    MPI_Allreduce(com_loc, com_g, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    const double x_ctr[3] = {
-        (com_g[3] > 0.0) ? (com_g[0] / com_g[3]) : 0.0,
-        (com_g[3] > 0.0) ? (com_g[1] / com_g[3]) : 0.0,
-        (com_g[3] > 0.0) ? (com_g[2] / com_g[3]) : 0.0
-    };
-    double r_max_loc = 0.0;
-    std::vector<double> u_hyd_end((size_t)n_loc, 0.0);
-    for(int g = 0; g < n_loc; g++) {
-        const int i = act_gas[(size_t)g];
-        double dx = (double)P[i].Pos[0] - x_ctr[0];
-        double dy = (double)P[i].Pos[1] - x_ctr[1];
-        double dz = (double)P[i].Pos[2] - x_ctr[2];
-        rt_wrap_delta(dx, dy, dz);
-        const double r = sqrt(dx*dx + dy*dy + dz*dz);
-        if(r > r_max_loc) {r_max_loc = r;}
-        double du_h = 0.0;
-#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
-        if(CellP[i].CoolingIsOperatorSplitThisTimestep == 0) {
-            du_h = (double)CellP[i].DtInternalEnergy * dt_max_g;
+    /* Atomic multi-timebin solve: compute all active timebin buckets into side-effect-free
+     * RtImplicitRegionResult payloads BEFORE mutating any host P[]/CellP[] state so any
+     * decline/refusal on any bucket falls back cleanly to native TRANSPORT_SUBCYCLE. */
+    const size_t nbuck = active_bins.size();
+    std::vector<std::vector<int>> buck_gas(nbuck);
+    std::vector<RtImplicitRegionResult> buck_res(nbuck);
+
+    for(size_t bi = 0; bi < nbuck; bi++) {
+        const int tb = active_bins[bi];
+        std::vector<int> &bg = buck_gas[bi];
+        double dt_min_loc = 1.0e300, dt_max_loc = 0.0;
+        double com_loc[4] = {0.0, 0.0, 0.0, 0.0};
+        for(int i : act_gas) {
+            if((int)P[i].TimeBin != tb) {continue;}
+            const double dti = (double)P[i].dt_step * All.Timebase_interval;
+            bg.push_back(i);
+            if(dti < dt_min_loc) {dt_min_loc = dti;}
+            if(dti > dt_max_loc) {dt_max_loc = dti;}
+            com_loc[0] += (double)P[i].Mass * (double)P[i].Pos[0];
+            com_loc[1] += (double)P[i].Mass * (double)P[i].Pos[1];
+            com_loc[2] += (double)P[i].Mass * (double)P[i].Pos[2];
+            com_loc[3] += (double)P[i].Mass;
         }
+        double dt_min_g = 0.0, dt_max_g = 0.0;
+        MPI_Allreduce(&dt_min_loc, &dt_min_g, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&dt_max_loc, &dt_max_g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(!(dt_min_g > 0.0) || (dt_max_g - dt_min_g) > 1.0e-9 * dt_max_g) {return false;}
+
+        double com_g[4] = {0.0, 0.0, 0.0, 0.0};
+        MPI_Allreduce(com_loc, com_g, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        const double x_ctr[3] = {
+            (com_g[3] > 0.0) ? (com_g[0] / com_g[3]) : 0.0,
+            (com_g[3] > 0.0) ? (com_g[1] / com_g[3]) : 0.0,
+            (com_g[3] > 0.0) ? (com_g[2] / com_g[3]) : 0.0
+        };
+        const int nb_loc = (int)bg.size();
+        double r_max_loc = 0.0;
+        std::vector<double> u_hyd_end((size_t)nb_loc, 0.0);
+        for(int g = 0; g < nb_loc; g++) {
+            const int i = bg[(size_t)g];
+            double dx = (double)P[i].Pos[0] - x_ctr[0];
+            double dy = (double)P[i].Pos[1] - x_ctr[1];
+            double dz = (double)P[i].Pos[2] - x_ctr[2];
+            rt_wrap_delta(dx, dy, dz);
+            const double r = sqrt(dx*dx + dy*dy + dz*dz);
+            if(r > r_max_loc) {r_max_loc = r;}
+            double du_h = 0.0;
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+            if(CellP[i].CoolingIsOperatorSplitThisTimestep == 0) {
+                du_h = (double)CellP[i].DtInternalEnergy * dt_max_g;
+            }
 #endif
-        u_hyd_end[(size_t)g] = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy + du_h);
-    }
-    double r_max_g = 0.0;
-    MPI_Allreduce(&r_max_loc, &r_max_g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-
-    /* Native run.cc calls rt_source_injection() AFTER the subcycle loop so newly injected
-     * photons are transported on the next step; pass n_core_src_loc = 0 here so sources
-     * are never double-injected. Pass allow_nonfatal_probe = false to preserve native
-     * fail-closed endrun() semantics on cooling errors. */
-    RtImplicitRegionResult res{};
-    const bool ok = rt_implicit_solve_region_collective(
-        MPI_COMM_WORLD, 0ULL, RT_IMPLICIT_MODE_SCHUR_PCG, /*is_modeb=*/false,
-        /*allow_explicit_fallback=*/false, /*allow_nonfatal_probe=*/false,
-        dt_max_g, x_ctr, r_max_g,
-        act_gas.empty() ? nullptr : act_gas.data(), n_loc,
-        nullptr, nullptr,
-        u_hyd_end.empty() ? nullptr : u_hyd_end.data(),
-        nullptr, 0, res, nullptr, 0);
-    if(!ok || !res.valid) {return false;}
-
-    if(!rt_implicit_apply_region_commit(act_gas.empty() ? nullptr : act_gas.data(), n_loc,
-                                        &res, nullptr, 0.0, nullptr)) {
-        return false;
-    }
-
-    rt_host_par_for(n_loc, [&](int g) {
-        const int i = act_gas[(size_t)g];
-        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {return;}
-        const double u_n = std::max((double)All.MinEgySpec, res.u_new[(size_t)g]);
-        CellP[i].InternalEnergy     = (MyFloat)u_n;
-        CellP[i].InternalEnergyPred = (MyFloat)u_n;
-#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
-        if(CellP[i].CoolingIsOperatorSplitThisTimestep == 0) {
-            CellP[i].DtInternalEnergy = 0;
+            u_hyd_end[(size_t)g] = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy + du_h);
         }
+        double r_max_g = 0.0;
+        MPI_Allreduce(&r_max_loc, &r_max_g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+        /* Native run.cc calls rt_source_injection() AFTER the subcycle loop so newly injected
+         * photons are transported on the next step; pass n_core_src_loc = 0 here so sources
+         * are never double-injected. Pass allow_nonfatal_probe = false to preserve native
+         * fail-closed endrun() semantics on cooling errors. */
+        const bool ok = rt_implicit_solve_region_collective(
+            MPI_COMM_WORLD, 0ULL, RT_IMPLICIT_MODE_SCHUR_PCG, /*is_modeb=*/false,
+            /*allow_explicit_fallback=*/true, /*allow_nonfatal_probe=*/false,
+            dt_max_g, x_ctr, r_max_g,
+            bg.empty() ? nullptr : bg.data(), nb_loc,
+            nullptr, nullptr,
+            u_hyd_end.empty() ? nullptr : u_hyd_end.data(),
+            nullptr, 0, buck_res[bi], nullptr, 0);
+        if(!ok || !buck_res[bi].valid) {return false;}
+    }
+
+    for(size_t bi = 0; bi < nbuck; bi++) {
+        const std::vector<int> &bg = buck_gas[bi];
+        const RtImplicitRegionResult &res = buck_res[bi];
+        const int nb_loc = (int)bg.size();
+        if(!rt_implicit_apply_region_commit(bg.empty() ? nullptr : bg.data(), nb_loc,
+                                            &res, nullptr, 0.0, nullptr)) {
+            return false;
+        }
+        rt_host_par_for(nb_loc, [&](int g) {
+            const int i = bg[(size_t)g];
+            if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {return;}
+            const double u_n = std::max((double)All.MinEgySpec, res.u_new[(size_t)g]);
+            CellP[i].InternalEnergy     = (MyFloat)u_n;
+            CellP[i].InternalEnergyPred = (MyFloat)u_n;
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+            if(CellP[i].CoolingIsOperatorSplitThisTimestep == 0) {
+                CellP[i].DtInternalEnergy = 0;
+            }
 #endif
 #ifdef COOLING
-        CellP[i].Ne = (MyFloat)res.ne_new[(size_t)g];
-        CellP[i].HI = (MyFloat)res.hi_new[(size_t)g];
+            CellP[i].Ne = (MyFloat)res.ne_new[(size_t)g];
+            CellP[i].HI = (MyFloat)res.hi_new[(size_t)g];
 #endif
-        for(int d = 0; d < 3; d++) {
-            const double dv = res.dv_rad[(size_t)g * 3u + (size_t)d];
-            if(std::isfinite(dv) && dv != 0.0) {
-                P[i].Vel[d]         += (MyFloat)dv;
-                CellP[i].VelPred[d] += (MyFloat)dv;
+            for(int d = 0; d < 3; d++) {
+                const double dv = res.dv_rad[(size_t)g * 3u + (size_t)d];
+                if(std::isfinite(dv) && dv != 0.0) {
+                    P[i].Vel[d]         += (MyFloat)dv;
+                    CellP[i].VelPred[d] += (MyFloat)dv;
+                }
             }
-        }
-        set_eos_pressure(i, P, CellP);
-    });
+            set_eos_pressure(i, P, CellP);
+        });
+    }
 
     g_rt_imp_ctx.stat_tsub_calls++;
 #ifdef COOLING

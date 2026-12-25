@@ -71,7 +71,12 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_SPH)
     f.mfv_or_sph = true;
 #endif
-#if defined(EOS_GENERAL)
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_HELMHOLTZ) || \
+    defined(EOS_ANEOS) || defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON) || \
+    defined(RT_RADPRESSURE_IN_HYDRO) || defined(EOS_TRUELOVE_PRESSURE) || \
+    defined(TRUELOVE_CRITERION_PRESSURE) || defined(EOS_GMC_BAROTROPIC) || \
+    defined(HYDRO_MULTIFLUID) || defined(EOS_SUBSTELLAR_ISM) || defined(EOS_CHEMISTRY_PROVIDES_GAMMA) || \
+    (defined(EOS_GENERAL) && !defined(COOL_MOLECFRAC_NONEQM))
     f.eos_general = true;
 #endif
 #if defined(DM_HEATING) || defined(COOL_PLANET_HEATING) || \
