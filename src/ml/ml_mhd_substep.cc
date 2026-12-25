@@ -4,9 +4,19 @@
  * ============================================================================ */
 
 #include <Kokkos_Core.hpp>
+#ifndef ML_MHD_SUBSTEP_STANDALONE_TEST
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#else
+#define ML_SUPERSTEP 1
+#ifndef DMAX
+#define DMAX(a,b) (((a)>(b))?(a):(b))
+#endif
+#ifndef DMIN
+#define DMIN(a,b) (((a)<(b))?(a):(b))
+#endif
+#endif
 
 #ifdef ML_SUPERSTEP
 
