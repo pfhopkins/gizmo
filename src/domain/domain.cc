@@ -4427,12 +4427,28 @@ static bool domain_slide_keep_owners_boundaries(int multipledomains,
     if(n_segments <= 1 || NTopleaves < n_segments || !prev_start || !prev_end || (int) prev_owner.size() != n_segments) {return false;}
     if(n_quantities <= 0 || (int) bound.size() != n_quantities || (int) roundoff.size() != n_quantities) {return false;}
 
-    /* Verify strict contiguous non-empty Peano partition of [0, NTopleaves-1]. */
-    if(prev_start[0] != 0 || prev_end[n_segments - 1] != NTopleaves - 1) {return false;}
+    /* DomainStartList/prev_start is stored in task order (t*multipledomains+k), not Peano order.
+     * Sort segments by ascending prev_start first so s-1 and s+1 are true Peano neighbors, then
+     * verify strict contiguous non-empty Peano partition of [0, NTopleaves-1]. */
+    std::vector<int> seg_ord((size_t) n_segments);
+    for(int s = 0; s < n_segments; s++) {seg_ord[(size_t) s] = s;}
+    std::sort(seg_ord.begin(), seg_ord.end(), [&](int a, int b) {
+        if(prev_start[a] != prev_start[b]) {return prev_start[a] < prev_start[b];}
+        return prev_end[a] < prev_end[b];
+    });
+    std::vector<int> s_start((size_t) n_segments), s_end((size_t) n_segments), owner((size_t) n_segments);
     for(int s = 0; s < n_segments; s++)
     {
-        if(prev_start[s] > prev_end[s]) {return false;}
-        if(s > 0 && prev_start[s] != prev_end[s - 1] + 1) {return false;}
+        const int src = seg_ord[(size_t) s];
+        s_start[(size_t) s] = prev_start[src];
+        s_end[(size_t) s]   = prev_end[src];
+        owner[(size_t) s]   = prev_owner[(size_t) src];
+    }
+    if(s_start[0] != 0 || s_end[(size_t)(n_segments - 1)] != NTopleaves - 1) {return false;}
+    for(int s = 0; s < n_segments; s++)
+    {
+        if(s_start[(size_t) s] > s_end[(size_t) s]) {return false;}
+        if(s > 0 && s_start[(size_t) s] != s_end[(size_t)(s - 1)] + 1) {return false;}
     }
 
     std::vector<const float *> q_farr((size_t) n_quantities, NULL);
@@ -4489,9 +4505,6 @@ static bool domain_slide_keep_owners_boundaries(int multipledomains,
         return m;
     };
 
-    std::vector<int> s_start(prev_start, prev_start + n_segments);
-    std::vector<int> s_end(prev_end, prev_end + n_segments);
-    std::vector<int> owner(prev_owner);
     std::vector<double> seg_load((size_t) n_segments * (size_t) n_quantities, 0.0);
     std::vector<double> held((size_t) NTask * (size_t) n_quantities, 0.0);
     std::vector<int> rank_segs((size_t) n_segments, 0);
@@ -4561,7 +4574,7 @@ static bool domain_slide_keep_owners_boundaries(int multipledomains,
     std::vector<double> trial_a((size_t) n_quantities, 0.0), trial_b((size_t) n_quantities, 0.0);
     long long moved_leaves_total = 0;
     const long long max_moved_leaves = (long long) NTopleaves / 2LL + 1LL;
-    for(int pre_iter = 0; pre_iter < 256 && moved_leaves_total < max_moved_leaves; pre_iter++)
+    for(int pre_iter = 0; pre_iter < 64 && moved_leaves_total < max_moved_leaves; pre_iter++)
     {
         int bad_s = -1;
         double bad_phi = 1.0e-12;
@@ -4628,7 +4641,7 @@ static bool domain_slide_keep_owners_boundaries(int multipledomains,
     std::vector<double> phi((size_t) NTask, 0.0);
     for(int t = 0; t < NTask; t++) {phi[(size_t) t] = vec_phi(&held[(size_t) t * (size_t) n_quantities]);}
 
-    constexpr int SLIDE_MAX_HOPS = 16;
+    constexpr int SLIDE_MAX_HOPS = 8;
     constexpr int SLIDE_K_CAP_1HOP = 512;
     constexpr int SLIDE_K_CAP_CHAIN = 256;
     constexpr double PHI_EPS = 1.0e-12;
@@ -4637,7 +4650,7 @@ static bool domain_slide_keep_owners_boundaries(int multipledomains,
     int hop_k_buf[SLIDE_MAX_HOPS];
     int best_hop_k[SLIDE_MAX_HOPS];
 
-    for(int iter = 0; iter < 512 && moved_leaves_total < max_moved_leaves; iter++)
+    for(int iter = 0; iter < 128 && moved_leaves_total < max_moved_leaves; iter++)
     {
         int t_w = -1;
         double worst_phi = PHI_EPS;
@@ -4661,7 +4674,7 @@ static bool domain_slide_keep_owners_boundaries(int multipledomains,
         if(cap_gas  > 0.0 && (hw[3] / cap_gas  - 1.0) > q_w_excess) {q_w_excess = hw[3] / cap_gas  - 1.0; q_w = 3;}
 
         int best_s = -1, best_dir = 0, best_hops = 0;
-        double best_score = HUGE_VAL, best_bytes = HUGE_VAL, best_dphi = 0.0;
+        double best_score = HUGE_VAL, best_bytes = HUGE_VAL;
 
         /* 1-hop direct slides from every segment owned by t_w. */
         const int *segs_w = &rank_segs[(size_t) t_w * (size_t) multipledomains];
@@ -4700,7 +4713,7 @@ static bool domain_slide_keep_owners_boundaries(int multipledomains,
                         const double sc = b_acc / d_phi;
                         if(sc < best_score || (sc == best_score && b_acc < best_bytes))
                         {
-                            best_score = sc; best_bytes = b_acc; best_dphi = d_phi;
+                            best_score = sc; best_bytes = b_acc;
                             best_s = s; best_dir = dir; best_hops = 1; best_hop_k[0] = k;
                         }
                         if(pa <= 0.0) {break;}
@@ -4709,8 +4722,8 @@ static bool domain_slide_keep_owners_boundaries(int multipledomains,
             }
         }
 
-        /* Bounded multi-hop Peano chain search whenever 1-hop did not clear at least half of t_w's overload. */
-        if(best_hops == 0 || best_dphi < 0.5 * phi[(size_t) t_w])
+        /* Bounded multi-hop Peano chain search only when 1-hop made no progress on t_w. */
+        if(best_hops == 0)
         {
             const double qw_excess_amt = (q_w == 1 && cap_part > 0.0 && hw[1] > cap_part)
                 ? (hw[1] - cap_part)
@@ -4728,7 +4741,7 @@ static bool domain_slide_keep_owners_boundaries(int multipledomains,
                     int chain_ranks[SLIDE_MAX_HOPS + 1];
                     chain_ranks[0] = t_w;
                     int dst_trials = 0;
-                    for(int h = 1; h <= SLIDE_MAX_HOPS && dst_trials < 3; h++)
+                    for(int h = 1; h <= SLIDE_MAX_HOPS && dst_trials < 2; h++)
                     {
                         const int sh = s0 + dir * h;
                         if(sh < 0 || sh >= n_segments) {break;}
@@ -4837,7 +4850,7 @@ static bool domain_slide_keep_owners_boundaries(int multipledomains,
                             const double sc = chain_bytes / d_phi;
                             if(sc < best_score || (sc == best_score && chain_bytes < best_bytes))
                             {
-                                best_score = sc; best_bytes = chain_bytes; best_dphi = d_phi;
+                                best_score = sc; best_bytes = chain_bytes;
                                 best_s = s0; best_dir = dir; best_hops = h;
                                 for(int m = 0; m < h; m++) {best_hop_k[m] = hop_k_buf[m];}
                             }

@@ -86,7 +86,7 @@ extern int  transport_level_tdt_unpack_device(const int *, const char *, int, si
 extern int  transport_level_stride_pack_device(const int *, char *, int, size_t);
 extern int  transport_level_stride_unpack_device(const int *, const char *, int, size_t, const int *, int);
 extern int transport_level_precompute_own_tdt_gpu(const int *, int);
-extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, int, int64_t, int, const struct gpu_neighbor_list_t *, int, int);
+extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, int, int64_t, int, const struct gpu_neighbor_list_t *, int);
 extern int transport_level_gpu_needs(int, int *, int *, int);
 extern int transport_level_gpu_copy_steps(double *, double *);
 extern int transport_level_gpu_copy_needs(int *);
@@ -2363,12 +2363,6 @@ static void transport_level_assign(void)
     const double level_begin_start = my_second();
     bool keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs, All.Transport_Subcycle_N);
     int gpu_levels = 0;
-#ifdef TSUB_CR_GPU_PIPELINE_ELIGIBLE
-    const int force_gpu_levels = (keep_gpu_csr && gizmo_particle_storage_device_reads_in_place()
-                                  && !gizmo_gpu_memory_is_host_coherent()) ? 1 : 0;
-#else
-    const int force_gpu_levels = 0;
-#endif
 #ifdef COSMIC_RAY_FLUID
     // Small CR rounds consume host rows and host pair weights throughout. Avoid
     // building device levels and immediately exporting them to the host solver.
@@ -2378,7 +2372,7 @@ static void transport_level_assign(void)
         gpu_levels = transport_level_gpu_begin(gizmo_sym_active_indices,
             gizmo_sym_csr_offsets(), gizmo_sym_neighbor_list.neighbors, n_rows, n_pairs,
             IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts()),
-            &gizmo_sym_neighbor_list_device, tdt_precomputed, force_gpu_levels);
+            &gizmo_sym_neighbor_list_device, tdt_precomputed);
     }
     std::vector<double> own_step, hydro_dt;
     const bool host_rows_ready = gpu_levels || transport_require_host_rows(TransportHostRows::LevelHost);

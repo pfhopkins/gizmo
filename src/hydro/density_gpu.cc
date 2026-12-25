@@ -6589,7 +6589,7 @@ static bool transport_level_reserve_host_result(size_t host_count)
 int transport_level_gpu_begin(const int *active, const int64_t *offsets, const int *neighbors,
                               int rows, int64_t pairs, int slots,
                               const struct gpu_neighbor_list_t *dev_csr,
-                              int tdt_already_computed, int force_dev_csr)
+                              int tdt_already_computed)
 {
     hydro_substep_dev_cache_clear_uploaded_csr();
     const bool hbm_discrete = !gizmo_gpu_memory_is_host_coherent();
@@ -6598,7 +6598,7 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
                            && dev_csr->num_active == rows && dev_csr->total_pairs == pairs;
     if(rows <= 0 || slots <= 0 || gizmo_gpu_default_space_is_host()
        || !gizmo_particle_storage_device_reads_in_place()
-       || !((hbm_discrete && (rows >= 256 || (force_dev_csr && have_dev_csr)))
+       || !((hbm_discrete && rows >= 256)
             || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, rows))) {return 0;}
 
     const int ghosts = ghost_get_num_ghosts(), ghost_base = ghost_get_num_local();
