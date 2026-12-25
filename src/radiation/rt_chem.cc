@@ -635,21 +635,6 @@ void rt_write_chemistry_stats(void)
 #ifdef ML_NEURAL_POTENTIAL
 /* Host-side scratch batch entry point calling native rt_update_chemistry_for_particle_dt()
  * directly on compact scratch (P_sub, C_sub) arrays (GPU A.4 compliant: stays inside rt_chem.cc). */
-bool ml_rt_chem_step_scratch_cells(int n_cells, struct particle_data *P_sub,
-                                   struct gas_cell_data *C_sub, const double *dt_phys)
-{
-    if(n_cells <= 0) {return true;}
-    if(!P_sub || !C_sub || !dt_phys) {return false;}
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_cells >= 64)
-#endif
-    for(int i = 0; i < n_cells; i++) {
-        if(P_sub[i].Type != 0 || !(P_sub[i].Mass > 0.0) || !(dt_phys[i] > 0.0)) {continue;}
-        rt_update_chemistry_for_particle_dt(i, dt_phys[i], P_sub, C_sub);
-    }
-    return true;
-}
-
 bool ml_rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
                                        struct gas_cell_data *d_C_sub, const double *d_dt_phys)
 {
@@ -667,11 +652,6 @@ bool ml_rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_su
     } catch(...) {
         return false;
     }
-#if defined(__CUDACC__)
-    if(cudaPeekAtLastError() != cudaSuccess) {return false;}
-#elif defined(__HIPCC__)
-    if(hipPeekAtLastError() != hipSuccess) {return false;}
-#endif
     return !gizmo_gpu_device_has_error();
 }
 #endif /* ML_NEURAL_POTENTIAL */

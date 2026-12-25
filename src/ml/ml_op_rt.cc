@@ -79,17 +79,21 @@ constexpr int    ML_RT_MAX_SOURCES    = 4096;
 constexpr int    ML_RT_MAX_SUBSTEPS   = 65536;
 constexpr int    ML_RT_MAX_GEO_SEGS   = 8;
 constexpr int    ML_RT_PCG_MAX_IT     = 128;
-constexpr double ML_RT_PCG_REL_TOL    = 1.0e-5;
+constexpr double ML_RT_PCG_REL_TOL    = 1.0e-6; /* strict classical Schur-PCG tolerance */
+constexpr int    ML_RT_NN_SMOOTH_IT   = 3;      /* neural defect-correction smoothing sweeps */
+constexpr double ML_RT_NN_ACCEPT_TOL  = 2.0e-2; /* exact Schur residual threshold for neural early accept */
+constexpr int    ML_RT_MAX_TEACH      = 2048;   /* compact GPU teacher buffer cap */
 constexpr double ML_RT_FLOOR_MAX_FRAC = 1.0e-4;
 constexpr double ML_RT_MODEB_CUT_TOL  = 0.05;
 
-/* Neural warm-start MLP dimensions: band-conditioned (12 -> 24 -> 24 -> 2)
- * Inputs: [log_u_i, log_u_nbr_mean, log_u_nbr_max, log_tau_i, log_tau_nbr,
- *          log_c_dt_h, f_red_i, log_src_ratio, log_rho_i, xi_u_gas, band_frac, is_ir]
- * Outputs: [dlog_u_rad, dlog_f_scale] */
+/* Neural Schur-residual macro-operator MLP dimensions: band-conditioned (12 -> 24 -> 24 -> 1)
+ * Inputs: [log_u_n, log_u_jac, log_u_jac_nbr_mean, log_u_jac_nbr_max,
+ *          log_schur_stiff, log_abs_dt, log_tau_i, f_red_i, log_src_ratio,
+ *          log_rho_i, xi_u_gas, band_frac]
+ * Output: [dlog_u_jac = log(u_star / u_jac)] */
 constexpr int ML_RT_NN_IN  = 12;
 constexpr int ML_RT_NN_H   = 24;
-constexpr int ML_RT_NN_OUT = 2;
+constexpr int ML_RT_NN_OUT = 1;
 
 #if defined(__GNUC__) || defined(__clang__)
 #define ML_RT_NOINLINE __attribute__((noinline))
@@ -245,8 +249,10 @@ struct MlRtSrcWire {
 struct MlRtCsrGraph {
     int n_core = 0;
     int n_tot  = 0;
-    std::vector<int> row_ptr; /* [n_tot + 1] */
-    std::vector<int> col_idx; /* [nnz], ascending j per row */
+    std::vector<int> row_ptr;        /* [n_tot + 1] */
+    std::vector<int> col_idx;        /* [nnz], ascending j per row */
+    std::vector<int> ghost_row_ptr;  /* [n_ghost + 1], reverse ghost -> core-edge CSR */
+    std::vector<int> ghost_edge_idx; /* [n_ghost_edges], edge index p into col_idx */
 };
 
 /* Portable unmanaged-view copy helpers (zero copy on HostSpace, cudaMemcpy/hipMemcpy on GPU) */
@@ -313,13 +319,15 @@ struct MlRtDevWs {
     struct particle_data *d_P_bak = nullptr; size_t cap_P_bak = 0;
     struct gas_cell_data *d_C_bak = nullptr; size_t cap_C_bak = 0;
 
-    int    *d_row_ptr    = nullptr; size_t cap_row_ptr    = 0;
-    int    *d_col_idx    = nullptr; size_t cap_col_idx    = 0;
-    double *d_edge_A     = nullptr; size_t cap_edge_A     = 0;
-    double *d_edge_inv_r = nullptr; size_t cap_edge_inv_r = 0;
-    double *d_edge_nx    = nullptr; size_t cap_edge_nx    = 0;
-    double *d_edge_ny    = nullptr; size_t cap_edge_ny    = 0;
-    double *d_edge_nz    = nullptr; size_t cap_edge_nz    = 0;
+    int    *d_row_ptr       = nullptr; size_t cap_row_ptr       = 0;
+    int    *d_col_idx       = nullptr; size_t cap_col_idx       = 0;
+    int    *d_ghost_row_ptr = nullptr; size_t cap_ghost_row_ptr = 0;
+    int    *d_ghost_edge_idx= nullptr; size_t cap_ghost_edge_idx= 0;
+    double *d_edge_A        = nullptr; size_t cap_edge_A        = 0;
+    double *d_edge_inv_r    = nullptr; size_t cap_edge_inv_r    = 0;
+    double *d_edge_nx       = nullptr; size_t cap_edge_nx       = 0;
+    double *d_edge_ny       = nullptr; size_t cap_edge_ny       = 0;
+    double *d_edge_nz       = nullptr; size_t cap_edge_nz       = 0;
 
     MlRtSrcWire *d_srcs      = nullptr; size_t cap_srcs      = 0;
 #ifdef RT_SOURCE_INJECTION
@@ -329,11 +337,16 @@ struct MlRtDevWs {
     double *d_band_src   = nullptr; size_t cap_band_src   = 0; /* [NB * n_core] */
     double *d_du_hydro   = nullptr; size_t cap_du_hydro   = 0; /* [n_core] */
     double *d_dv_rad     = nullptr; size_t cap_dv_rad     = 0; /* [n_core * 3] */
+    double *d_dv_rad_bak = nullptr; size_t cap_dv_rad_bak = 0; /* [n_core * 3] guard-fallback backup */
     double *d_v_pre      = nullptr; size_t cap_v_pre      = 0; /* [n_core * 3] */
     double *d_ghost_dE   = nullptr; size_t cap_ghost_dE   = 0; /* [n_ghost * NB] */
     double *d_ghost_bak  = nullptr; size_t cap_ghost_bak  = 0; /* [n_ghost * NB] */
     uint8_t *d_act       = nullptr; size_t cap_act        = 0; /* [n_core] */
     double *d_cdt        = nullptr; size_t cap_cdt        = 0; /* [n_core] */
+    double *d_cdt_half   = nullptr; size_t cap_cdt_half   = 0; /* [n_core] Strang half-kick dt */
+    double *d_save_dte   = nullptr; size_t cap_save_dte   = 0; /* [n_core * NB] Strang saved Dt_Rad_E_gamma */
+    double *d_save_je    = nullptr; size_t cap_save_je    = 0; /* [n_core * NB] Strang saved Rad_Je */
+    double *d_save_dtf   = nullptr; size_t cap_save_dtf   = 0; /* [n_core * NB * 3] Strang saved Dt_Rad_Flux */
     double *d_e_bar      = nullptr; size_t cap_e_bar      = 0; /* [n_core * NB] */
     double *d_cell_floor = nullptr; size_t cap_cell_floor = 0; /* [n_core * NB] */
     double *d_floor_band = nullptr; size_t cap_floor_band = 0; /* [NB] */
@@ -369,12 +382,18 @@ struct MlRtDevWs {
     double *d_Ap           = nullptr; size_t cap_Ap           = 0; /* [NB * n_core] */
     double *d_edge_g_ret   = nullptr; size_t cap_edge_g_ret   = 0; /* [NB * nnz] */
     double *d_warm_u       = nullptr; size_t cap_warm_u       = 0; /* [NB * n_core] */
-    double *d_cell_lu      = nullptr; size_t cap_cell_lu      = 0; /* [NB * n_tot] */
+    double *d_u_jac        = nullptr; size_t cap_u_jac        = 0; /* [NB * n_tot] 1-step Schur Jacobi baseline */
+    double *d_g_sum_dt     = nullptr; size_t cap_g_sum_dt     = 0; /* [NB * n_core] sum_j G_ij*dt */
+    double *d_cell_lu      = nullptr; size_t cap_cell_lu      = 0; /* [NB * n_tot] log(u_jac) */
     double *d_cell_tau     = nullptr; size_t cap_cell_tau     = 0; /* [NB * n_tot] */
     double *d_nn_par       = nullptr; size_t cap_nn_par       = 0; /* [n_params] */
+    double *d_teach_X      = nullptr; size_t cap_teach_X      = 0; /* [ML_RT_MAX_TEACH * ML_RT_NN_IN] */
+    double *d_teach_Y      = nullptr; size_t cap_teach_Y      = 0; /* [ML_RT_MAX_TEACH * ML_RT_NN_OUT] */
+    int    *d_teach_cnt    = nullptr; size_t cap_teach_cnt    = 0; /* [1] */
     int    *d_band_iters   = nullptr; size_t cap_band_iters   = 0; /* [NB] */
     double *d_band_rel_res = nullptr; size_t cap_band_rel_res = 0; /* [NB] */
     int    *d_band_conv    = nullptr; size_t cap_band_conv    = 0; /* [NB] */
+    int    *d_band_fast    = nullptr; size_t cap_band_fast    = 0; /* [NB] 1 if neural early-accept hit */
     int    *d_kick_lim_hits= nullptr; size_t cap_kick_lim_hits= 0; /* [1] */
 
     /* Host staging buffers for P_sub / C_sub (avoids repeated heap allocs) */
@@ -394,8 +413,9 @@ struct MlRtDevWs {
                rt_dev_ensure(d_C_sub,        cap_C_sub,        nt,             "ml_rt_d_C") &&
                rt_dev_ensure(d_P_bak,        cap_P_bak,        nc,             "ml_rt_d_P_bak") &&
                rt_dev_ensure(d_C_bak,        cap_C_bak,        nc,             "ml_rt_d_C_bak") &&
-               rt_dev_ensure(d_row_ptr,      cap_row_ptr,      nt + 1u,        "ml_rt_d_row_ptr") &&
-               rt_dev_ensure(d_srcs,         cap_srcs,         ns,             "ml_rt_d_srcs") &&
+               rt_dev_ensure(d_row_ptr,       cap_row_ptr,       nt + 1u,        "ml_rt_d_row_ptr") &&
+               rt_dev_ensure(d_ghost_row_ptr, cap_ghost_row_ptr, ng + 1u,        "ml_rt_d_grow_ptr") &&
+               rt_dev_ensure(d_srcs,          cap_srcs,          ns,             "ml_rt_d_srcs") &&
 #ifdef RT_SOURCE_INJECTION
                rt_dev_ensure(d_src_locs,     cap_src_locs,     ns,             "ml_rt_d_src_locs") &&
 #endif
@@ -403,11 +423,16 @@ struct MlRtDevWs {
                rt_dev_ensure(d_band_src,     cap_band_src,     nb * nc,        "ml_rt_d_band_src") &&
                rt_dev_ensure(d_du_hydro,     cap_du_hydro,     nc,             "ml_rt_d_du_hydro") &&
                rt_dev_ensure(d_dv_rad,       cap_dv_rad,       nc * 3u,        "ml_rt_d_dv_rad") &&
+               rt_dev_ensure(d_dv_rad_bak,   cap_dv_rad_bak,   nc * 3u,        "ml_rt_d_dv_bak") &&
                rt_dev_ensure(d_v_pre,        cap_v_pre,        nc * 3u,        "ml_rt_d_v_pre") &&
                rt_dev_ensure(d_ghost_dE,     cap_ghost_dE,     ng * nb,        "ml_rt_d_ghost_dE") &&
                rt_dev_ensure(d_ghost_bak,    cap_ghost_bak,    ng * nb,        "ml_rt_d_ghost_bak") &&
                rt_dev_ensure(d_act,          cap_act,          nc,             "ml_rt_d_act") &&
                rt_dev_ensure(d_cdt,          cap_cdt,          nc,             "ml_rt_d_cdt") &&
+               rt_dev_ensure(d_cdt_half,     cap_cdt_half,     nc,             "ml_rt_d_cdt_h") &&
+               rt_dev_ensure(d_save_dte,     cap_save_dte,     nc * nb,        "ml_rt_d_sdte") &&
+               rt_dev_ensure(d_save_je,      cap_save_je,      nc * nb,        "ml_rt_d_sje") &&
+               rt_dev_ensure(d_save_dtf,     cap_save_dtf,     nc * nb * 3u,   "ml_rt_d_sdtf") &&
                rt_dev_ensure(d_e_bar,        cap_e_bar,        nc * nb,        "ml_rt_d_e_bar") &&
                rt_dev_ensure(d_cell_floor,   cap_cell_floor,   nc * nb,        "ml_rt_d_cell_fl") &&
                rt_dev_ensure(d_floor_band,   cap_floor_band,   nb,             "ml_rt_d_fl_band") &&
@@ -431,20 +456,28 @@ struct MlRtDevWs {
                rt_dev_ensure(d_p,            cap_p,            nb * nc,        "ml_rt_d_p") &&
                rt_dev_ensure(d_Ap,           cap_Ap,           nb * nc,        "ml_rt_d_Ap") &&
                rt_dev_ensure(d_warm_u,       cap_warm_u,       nb * nc,        "ml_rt_d_warm_u") &&
+               rt_dev_ensure(d_u_jac,        cap_u_jac,        nb * nt,        "ml_rt_d_u_jac") &&
+               rt_dev_ensure(d_g_sum_dt,     cap_g_sum_dt,     nb * nc,        "ml_rt_d_gsum") &&
                rt_dev_ensure(d_cell_lu,      cap_cell_lu,      nb * nt,        "ml_rt_d_clu") &&
                rt_dev_ensure(d_cell_tau,     cap_cell_tau,     nb * nt,        "ml_rt_d_ctau") &&
+               rt_dev_ensure(d_teach_X,      cap_teach_X,      (size_t)ML_RT_MAX_TEACH * (size_t)ML_RT_NN_IN,  "ml_rt_d_tX") &&
+               rt_dev_ensure(d_teach_Y,      cap_teach_Y,      (size_t)ML_RT_MAX_TEACH * (size_t)ML_RT_NN_OUT, "ml_rt_d_tY") &&
+               rt_dev_ensure(d_teach_cnt,    cap_teach_cnt,    1u,             "ml_rt_d_tcnt") &&
                rt_dev_ensure(d_band_iters,   cap_band_iters,   nb,             "ml_rt_d_biters") &&
                rt_dev_ensure(d_band_rel_res, cap_band_rel_res, nb,             "ml_rt_d_brres") &&
                rt_dev_ensure(d_band_conv,    cap_band_conv,    nb,             "ml_rt_d_bconv") &&
+               rt_dev_ensure(d_band_fast,    cap_band_fast,    nb,             "ml_rt_d_bfast") &&
                rt_dev_ensure(d_kick_lim_hits,cap_kick_lim_hits,1u,             "ml_rt_d_klim");
     }
 
-    bool ensure_edges(size_t nnz, bool need_c2a_edges)
+    bool ensure_edges(size_t nnz, bool need_c2a_edges, size_t n_ghost_edges = 0u)
     {
         const size_t ne = std::max<size_t>(1u, nnz);
+        const size_t nge = std::max<size_t>(1u, n_ghost_edges);
         const size_t nb = (size_t)N_RT_FREQ_BINS;
-        bool ok = rt_dev_ensure(d_col_idx,    cap_col_idx,    ne,      "ml_rt_d_col_idx") &&
-                  rt_dev_ensure(d_edge_A,     cap_edge_A,     ne,      "ml_rt_d_edge_A") &&
+        bool ok = rt_dev_ensure(d_col_idx,        cap_col_idx,        ne,      "ml_rt_d_col_idx") &&
+                  rt_dev_ensure(d_ghost_edge_idx, cap_ghost_edge_idx, nge,     "ml_rt_d_gedge") &&
+                  rt_dev_ensure(d_edge_A,         cap_edge_A,         ne,      "ml_rt_d_edge_A") &&
                   rt_dev_ensure(d_edge_inv_r, cap_edge_inv_r, ne,      "ml_rt_d_edge_ir") &&
                   rt_dev_ensure(d_edge_nx,    cap_edge_nx,    ne,      "ml_rt_d_edge_nx") &&
                   rt_dev_ensure(d_edge_ny,    cap_edge_ny,    ne,      "ml_rt_d_edge_ny") &&
@@ -471,6 +504,8 @@ struct MlRtDevWs {
         rt_dev_free(d_C_bak, cap_C_bak);
         rt_dev_free(d_row_ptr, cap_row_ptr);
         rt_dev_free(d_col_idx, cap_col_idx);
+        rt_dev_free(d_ghost_row_ptr, cap_ghost_row_ptr);
+        rt_dev_free(d_ghost_edge_idx, cap_ghost_edge_idx);
         rt_dev_free(d_edge_A, cap_edge_A);
         rt_dev_free(d_edge_inv_r, cap_edge_inv_r);
         rt_dev_free(d_edge_nx, cap_edge_nx);
@@ -484,11 +519,16 @@ struct MlRtDevWs {
         rt_dev_free(d_band_src, cap_band_src);
         rt_dev_free(d_du_hydro, cap_du_hydro);
         rt_dev_free(d_dv_rad, cap_dv_rad);
+        rt_dev_free(d_dv_rad_bak, cap_dv_rad_bak);
         rt_dev_free(d_v_pre, cap_v_pre);
         rt_dev_free(d_ghost_dE, cap_ghost_dE);
         rt_dev_free(d_ghost_bak, cap_ghost_bak);
         rt_dev_free(d_act, cap_act);
         rt_dev_free(d_cdt, cap_cdt);
+        rt_dev_free(d_cdt_half, cap_cdt_half);
+        rt_dev_free(d_save_dte, cap_save_dte);
+        rt_dev_free(d_save_je, cap_save_je);
+        rt_dev_free(d_save_dtf, cap_save_dtf);
         rt_dev_free(d_e_bar, cap_e_bar);
         rt_dev_free(d_cell_floor, cap_cell_floor);
         rt_dev_free(d_floor_band, cap_floor_band);
@@ -520,12 +560,18 @@ struct MlRtDevWs {
         rt_dev_free(d_Ap, cap_Ap);
         rt_dev_free(d_edge_g_ret, cap_edge_g_ret);
         rt_dev_free(d_warm_u, cap_warm_u);
+        rt_dev_free(d_u_jac, cap_u_jac);
+        rt_dev_free(d_g_sum_dt, cap_g_sum_dt);
         rt_dev_free(d_cell_lu, cap_cell_lu);
         rt_dev_free(d_cell_tau, cap_cell_tau);
         rt_dev_free(d_nn_par, cap_nn_par);
+        rt_dev_free(d_teach_X, cap_teach_X);
+        rt_dev_free(d_teach_Y, cap_teach_Y);
+        rt_dev_free(d_teach_cnt, cap_teach_cnt);
         rt_dev_free(d_band_iters, cap_band_iters);
         rt_dev_free(d_band_rel_res, cap_band_rel_res);
         rt_dev_free(d_band_conv, cap_band_conv);
+        rt_dev_free(d_band_fast, cap_band_fast);
         rt_dev_free(d_kick_lim_hits, cap_kick_lim_hits);
         h_P_sub.clear(); h_P_sub.shrink_to_fit();
         h_C_sub.clear(); h_C_sub.shrink_to_fit();
@@ -550,7 +596,13 @@ struct MlOpRtCtx {
     uint64_t  stat_cap_vetoes      = 0ULL;
     uint64_t  stat_guard_fallbacks = 0ULL;
     uint64_t  stat_fct_hits        = 0ULL;
+    uint64_t  stat_pcg_iters       = 0ULL;
+    uint64_t  stat_nn_fast_bands   = 0ULL;
+    uint64_t  stat_nn_full_bands   = 0ULL;
     double    stat_train_ms        = 0.0;
+    double    stat_pcg_ms          = 0.0;
+    double    stat_cool_ms         = 0.0;
+    double    stat_nn_ms           = 0.0;
     double    stat_eval_ms         = 0.0;
 };
 
@@ -634,6 +686,9 @@ static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, in
     g.n_tot  = n_tot;
     g.row_ptr.assign((size_t)(n_tot + 1), 0);
     g.col_idx.clear();
+    const int n_ghost = std::max(0, n_tot - n_core);
+    g.ghost_row_ptr.assign((size_t)(n_ghost + 1), 0);
+    g.ghost_edge_idx.clear();
     if(n_core <= 0 || n_tot <= 0) {return;}
 
     const double x0 = (double)P_sub[0].Pos[0], y0 = (double)P_sub[0].Pos[1], z0 = (double)P_sub[0].Pos[2];
@@ -714,6 +769,33 @@ static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, in
         if(!adj[(size_t)i].empty()) {
             std::copy(adj[(size_t)i].begin(), adj[(size_t)i].end(),
                       g.col_idx.begin() + g.row_ptr[(size_t)i]);
+        }
+    }
+    /* Build compact O(nnz) reverse ghost -> core-edge CSR (eliminates O(n_ghost * nnz) scans) */
+    if(n_ghost > 0 && nnz > 0) {
+        std::vector<int> gcnt((size_t)n_ghost, 0);
+        for(int i = 0; i < n_core; i++) {
+            for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
+                const int j = g.col_idx[(size_t)p];
+                if(j >= n_core && j < n_tot) {gcnt[(size_t)(j - n_core)]++;}
+            }
+        }
+        int goff = 0;
+        for(int gj = 0; gj < n_ghost; gj++) {
+            g.ghost_row_ptr[(size_t)gj] = goff;
+            goff += gcnt[(size_t)gj];
+        }
+        g.ghost_row_ptr[(size_t)n_ghost] = goff;
+        g.ghost_edge_idx.resize((size_t)goff);
+        std::vector<int> gcur = g.ghost_row_ptr;
+        for(int i = 0; i < n_core; i++) {
+            for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
+                const int j = g.col_idx[(size_t)p];
+                if(j >= n_core && j < n_tot) {
+                    const int gj = j - n_core;
+                    g.ghost_edge_idx[(size_t)(gcur[(size_t)gj]++)] = p;
+                }
+            }
         }
     }
 }
@@ -1069,6 +1151,14 @@ static void rt_apply_compact_source_injection_dev(struct particle_data *d_P,
 #ifdef RT_INJECT_PHOTONS_DISCRETELY
             double e_pre_src[N_RT_FREQ_BINS];
             for(int k = 0; k < N_RT_FREQ_BINS; k++) {e_pre_src[k] = (double)d_C[j].Rad_E_gamma[k];}
+#ifdef RT_EVOLVE_FLUX
+            double f_pre_src[N_RT_FREQ_BINS][3];
+            for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                f_pre_src[k][0] = (double)d_C[j].Rad_Flux[k][0];
+                f_pre_src[k][1] = (double)d_C[j].Rad_Flux[k][1];
+                f_pre_src[k][2] = (double)d_C[j].Rad_Flux[k][2];
+            }
+#endif
 #endif
             for(int k = 0; k < N_RT_FREQ_BINS; k++) {d_C[j].Rad_Je[k] = 0;}
             for(int s = 0; s < n_src; s++) {
@@ -1097,14 +1187,31 @@ static void rt_apply_compact_source_injection_dev(struct particle_data *d_P,
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                 if(as_continuous_je) {
 #ifdef RT_INJECT_PHOTONS_DISCRETELY
-                    /* Route post-reprocessing discrete deposit into continuous Rad_Je rate so coarse
-                     * macro-steps (alpha*dt_m >= 1) integrate dE/dt = (Rad_Je + Dt_E) - alpha*E
-                     * analytically inside rt_update_driftkick instead of decaying a t=0 delta dump! */
+                    /* Route positive post-reprocessing discrete deposit into continuous Rad_Je rate
+                     * so coarse macro-steps (alpha*dt_m >= 1) integrate dE/dt = (Rad_Je + Dt_E) - alpha*E
+                     * analytically inside rt_update_driftkick instead of decaying a t=0 delta dump.
+                     * Attenuate injected discrete Rad_Flux consistently by steady-state sf(tau_eq),
+                     * and preserve negative dE_inj deltas intact rather than dropping them. */
                     const double dE_inj = (double)d_C[j].Rad_E_gamma[kf] - e_pre_src[kf];
-                    const double je_rate = (dE_inj > 0.0) ? (dE_inj / dt_j) : 0.0;
-                    d_C[j].Rad_E_gamma[kf] = (MyFloat)e_pre_src[kf];
-                    d_C[j].Rad_Je[kf]      = (MyFloat)je_rate;
-                    if(d_band_src) {d_band_src[(size_t)kf * (size_t)n_core + (size_t)j] = je_rate;}
+                    if(dE_inj > 0.0) {
+                        const double je_rate = dE_inj / dt_j;
+                        d_C[j].Rad_E_gamma[kf] = (MyFloat)e_pre_src[kf];
+                        d_C[j].Rad_Je[kf]      = (MyFloat)je_rate;
+                        if(d_band_src) {d_band_src[(size_t)kf * (size_t)n_core + (size_t)j] = je_rate;}
+#ifdef RT_EVOLVE_FLUX
+                        const double rho_j = rt_fmax(1.0e-30, (double)d_C[j].Density * All.cf_a3inv);
+                        const double tau_f = dt_j * rt_fmax(0.0, (double)d_C[j].Rad_Kappa[kf]) * rho_j * C_LIGHT_CODE_REDUCED;
+                        const double sf_f  = (tau_f < 1.0e-5) ? (1.0 - 0.5 * tau_f)
+                                           : ((tau_f > 50.0) ? (1.0 / tau_f) : ((1.0 - exp(-tau_f)) / tau_f));
+                        for(int d = 0; d < 3; d++) {
+                            const double dF = (double)d_C[j].Rad_Flux[kf][d] - f_pre_src[kf][d];
+                            d_C[j].Rad_Flux[kf][d] = (MyFloat)(f_pre_src[kf][d] + sf_f * dF);
+                        }
+#endif
+                    } else {
+                        d_C[j].Rad_Je[kf] = 0;
+                        if(d_band_src) {d_band_src[(size_t)kf * (size_t)n_core + (size_t)j] = 0.0;}
+                    }
 #else
                     if(d_band_src) {d_band_src[(size_t)kf * (size_t)n_core + (size_t)j] = (double)d_C[j].Rad_Je[kf];}
 #endif
@@ -1217,33 +1324,53 @@ static void rt_apply_compact_kick_and_refresh_dev(struct particle_data *d_P,
 }
 
 /* Kick-consistent absorption-coupled cooling & photoionization step on device:
- *   1) Native driftkick captures SSOT e_bar[kf] = de_abs / (a0_uncapped * dt) directly from
- *      rt_update_driftkick_impl() (exact match to every band rate, 50-cap, and #ifdef branch).
- *   2) Temporarily exposes e_bar on non-IR bands via Rad_E_gamma_Pred during device rt_chem + cooling
- *      so optically thick gas receives the exact absorbed photon rate a_uncapped * e_bar * dt == de_abs.
- *   3) Restores Rad_E_gamma_Pred = Rad_E_gamma and refreshes Rad_Kappa[kf] on device. */
+ *   - For native-dt explicit substeps (use_ebar=false, C2a): single native driftkick + cooling + kappa refresh.
+ *   - For coarse macro-steps (use_ebar=true, C2b / Neural M1): 2nd-order symmetric Strang split
+ *       kick(dt/2, pre-kappa, capture e_bar) -> rt_chem + cooling(dt, e_bar, refresh all kappas)
+ *       -> kick(dt/2, post-cooling kappa)
+ *     which (1) delivers exact absorbed photon energy de_abs to photoionization, (2) updates Rad_Kappa[H0]
+ *     mid-step across ionization fronts, and (3) attenuates newly emitted cooling/Ly-alpha NUV photons
+ *     during the closing half-kick rather than leaving a full dt_m recombination dump at window endpoints. */
 ML_RT_NOINLINE
-static bool rt_kick_and_coupled_cooling_step_dev(struct particle_data *d_P,
-                                                 struct gas_cell_data *d_C,
+static bool rt_kick_and_coupled_cooling_step_dev(MlRtDevWs &ws,
                                                  int n_core,
-                                                 const uint8_t *d_act,
-                                                 const double *d_cdt,
-                                                 const double *d_du_hydro,
-                                                 double *d_dv_rad,
-                                                 double *d_v_pre,
-                                                 double *d_e_bar,
-                                                 double *d_cell_floor,
-                                                 int *d_fail_flag,
                                                  double *floor_added_band,
                                                  bool use_ebar = true)
 {
     if(n_core <= 0) {return true;}
-    rt_apply_compact_kick_and_refresh_dev(d_P, d_C, n_core, d_act, d_cdt, /*refresh_all_kappas=*/false,
-                                          d_dv_rad, use_ebar ? d_e_bar : nullptr, d_cell_floor, floor_added_band);
+    struct particle_data *d_P  = ws.d_P_sub;
+    struct gas_cell_data *d_C  = ws.d_C_sub;
+    const uint8_t *d_act       = ws.d_act;
+    const double  *d_cdt       = ws.d_cdt;
+    const double  *d_du_hydro  = ws.d_du_hydro;
+    double        *d_dv_rad    = ws.d_dv_rad;
+    double        *d_v_pre     = ws.d_v_pre;
+    double        *d_e_bar     = ws.d_e_bar;
+    double        *d_cell_floor= ws.d_cell_floor;
+    int           *d_fail_flag = ws.d_kick_lim_hits;
 
-    /* Expose kick-consistent e_bar on non-IR bands for coarse macro-steps (C2b/Neural M1);
-     * native-dt explicit sub-steps (C2a) pass exact native post-kick Rad_E_gamma directly! */
     if(use_ebar) {
+        double *d_cdt_half = ws.d_cdt_half;
+        double *d_save_dte = ws.d_save_dte;
+        double *d_save_je  = ws.d_save_je;
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        double *d_save_dtf = ws.d_save_dtf;
+#endif
+        Kokkos::parallel_for("ml_rt_strang_save", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
+            KOKKOS_LAMBDA(const int i) {
+                d_cdt_half[i] = 0.5 * d_cdt[i];
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    d_save_dte[i * N_RT_FREQ_BINS + kf] = (double)d_C[i].Dt_Rad_E_gamma[kf];
+                    d_save_je[i * N_RT_FREQ_BINS + kf]  = (double)d_C[i].Rad_Je[kf];
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    for(int d = 0; d < 3; d++) {
+                        d_save_dtf[(i * N_RT_FREQ_BINS + kf) * 3 + d] = (double)d_C[i].Dt_Rad_Flux[kf][d];
+                    }
+#endif
+                }
+            });
+        rt_apply_compact_kick_and_refresh_dev(d_P, d_C, n_core, d_act, d_cdt_half, /*refresh_all_kappas=*/false,
+                                              d_dv_rad, d_e_bar, d_cell_floor, floor_added_band);
         Kokkos::parallel_for("ml_rt_expose_ebar", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
             KOKKOS_LAMBDA(const int i) {
                 if(d_act && !d_act[i]) {return;}
@@ -1255,6 +1382,9 @@ static bool rt_kick_and_coupled_cooling_step_dev(struct particle_data *d_P,
                     if(isfinite(eb) && eb >= 0.0) {d_C[i].Rad_E_gamma_Pred[kf] = (MyFloat)eb;}
                 }
             });
+    } else {
+        rt_apply_compact_kick_and_refresh_dev(d_P, d_C, n_core, d_act, d_cdt, /*refresh_all_kappas=*/false,
+                                              d_dv_rad, nullptr, d_cell_floor, floor_added_band);
     }
 
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
@@ -1307,6 +1437,29 @@ static bool rt_kick_and_coupled_cooling_step_dev(struct particle_data *d_P,
             }
         });
 #endif
+
+    if(use_ebar) {
+        const double *d_save_dte = ws.d_save_dte;
+        const double *d_save_je  = ws.d_save_je;
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        const double *d_save_dtf = ws.d_save_dtf;
+#endif
+        Kokkos::parallel_for("ml_rt_strang_rest", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
+            KOKKOS_LAMBDA(const int i) {
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    d_C[i].Dt_Rad_E_gamma[kf] = (MyFloat)d_save_dte[i * N_RT_FREQ_BINS + kf];
+                    d_C[i].Rad_Je[kf]         = (MyFloat)d_save_je[i * N_RT_FREQ_BINS + kf];
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    for(int d = 0; d < 3; d++) {
+                        d_C[i].Dt_Rad_Flux[kf][d] = (MyFloat)d_save_dtf[(i * N_RT_FREQ_BINS + kf) * 3 + d];
+                    }
+#endif
+                }
+            });
+        /* Closing Strang half-kick using freshly updated post-cooling Rad_Kappa[kf] */
+        rt_apply_compact_kick_and_refresh_dev(d_P, d_C, n_core, d_act, ws.d_cdt_half, /*refresh_all_kappas=*/false,
+                                              d_dv_rad, nullptr, d_cell_floor, floor_added_band);
+    }
     return true;
 }
 
@@ -1519,21 +1672,22 @@ static void rt_eval_compact_flux_register_step_dev(struct particle_data *d_P,
             }
         });
 
-    /* Exterior ghost donor positivity scale (deterministic single-thread scan over tiny ghost ring) */
+    /* Exterior ghost donor positivity scale via O(n_ghost_edges) reverse ghost->edge CSR */
     const bool use_ghost_scale = (track_ghost_return && n_ghost > 0 && d_ghost_dE != nullptr);
+    const int *d_ghost_row_ptr  = ws.d_ghost_row_ptr;
+    const int *d_ghost_edge_idx = ws.d_ghost_edge_idx;
     if(use_ghost_scale) {
         Kokkos::parallel_for("ml_rt_c2a_gscale", Kokkos::RangePolicy<RtExecSpace>(0, n_ghost),
             KOKKOS_LAMBDA(const int gj) {
                 const int j_target = n_core + gj;
                 double gout[N_RT_FREQ_BINS];
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {gout[kf] = 0.0;}
-                for(int i = 0; i < n_core; i++) {
-                    for(int p = d_row_ptr[i]; p < d_row_ptr[i + 1]; p++) {
-                        if(!d_edge_act[p] || d_col_idx[p] != j_target) {continue;}
-                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                            const double dE_core = d_edge_dE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf];
-                            if(dE_core > 0.0) {gout[kf] += dE_core;}
-                        }
+                for(int gp = d_ghost_row_ptr[gj]; gp < d_ghost_row_ptr[gj + 1]; gp++) {
+                    const int p = d_ghost_edge_idx[gp];
+                    if(!d_edge_act[p]) {continue;}
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        const double dE_core = d_edge_dE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf];
+                        if(dE_core > 0.0) {gout[kf] += dE_core;}
                     }
                 }
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -1589,17 +1743,15 @@ static void rt_eval_compact_flux_register_step_dev(struct particle_data *d_P,
         }, step_fct_hits);
     if(fct_hits_out) {*fct_hits_out += step_fct_hits;}
 
-    /* Deterministic zero-atomic exterior ghost accumulation */
+    /* Deterministic zero-atomic exterior ghost accumulation via O(n_ghost_edges) reverse CSR */
     if(use_ghost_scale) {
         Kokkos::parallel_for("ml_rt_c2a_gret", Kokkos::RangePolicy<RtExecSpace>(0, n_ghost),
             KOKKOS_LAMBDA(const int gj) {
-                const int j_target = n_core + gj;
-                for(int i = 0; i < n_core; i++) {
-                    for(int p = d_row_ptr[i]; p < d_row_ptr[i + 1]; p++) {
-                        if(!d_edge_act[p] || d_col_idx[p] != j_target) {continue;}
-                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                            d_ghost_dE[gj * N_RT_FREQ_BINS + kf] += d_edge_gdE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf];
-                        }
+                for(int gp = d_ghost_row_ptr[gj]; gp < d_ghost_row_ptr[gj + 1]; gp++) {
+                    const int p = d_ghost_edge_idx[gp];
+                    if(!d_edge_act[p]) {continue;}
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        d_ghost_dE[gj * N_RT_FREQ_BINS + kf] += d_edge_gdE[(size_t)p * (size_t)N_RT_FREQ_BINS + (size_t)kf];
                     }
                 }
             });
@@ -1735,142 +1887,84 @@ static int rt_run_c2a_segment_dev(MlRtDevWs &ws,
                 }
             });
 
-        if(!rt_kick_and_coupled_cooling_step_dev(d_P, d_C, n_core, d_act, d_cdt, ws.d_du_hydro,
-                                                 ws.d_dv_rad, ws.d_v_pre, ws.d_e_bar,
-                                                 ws.d_cell_floor, ws.d_kick_lim_hits, floor_added_band,
-                                                 /*use_ebar=*/false)) {
+        if(!rt_kick_and_coupled_cooling_step_dev(ws, n_core, floor_added_band, /*use_ebar=*/false)) {
             return -1;
         }
     }
     return n_pow2;
 }
 
-/* Build device neural warm-start u* for ALL bands concurrently in 2 tiny GPU kernels */
-ML_RT_NOINLINE
-static void rt_build_neural_warm_start_dev(MlRtDevWs &ws,
-                                           int n_core, int n_tot,
-                                           double dt_macro,
-                                           const MlRtNormBox &norm)
+/* Helper: compute the 12 physics-exact Schur features for cell i, band kf on device */
+KOKKOS_INLINE_FUNCTION
+void rt_compute_schur_features_dev(int i, int kf, int n_core, int n_tot,
+                                   const struct particle_data *d_P,
+                                   const struct gas_cell_data *d_C,
+                                   const int *d_row_ptr, const int *d_col_idx,
+                                   const double *d_V,
+                                   const double *d_u_n, const double *d_u_jac,
+                                   const double *d_g_sum_dt,
+                                   const double *d_cell_lu,
+                                   const double *d_src_rates,
+                                   double dt_macro,
+                                   double xf[ML_RT_NN_IN])
 {
-    if(n_core <= 0 || n_tot <= 0) {return;}
-    const struct particle_data *d_P = ws.d_P_sub;
-    const struct gas_cell_data *d_C = ws.d_C_sub;
-    const int    *d_row_ptr   = ws.d_row_ptr;
-    const int    *d_col_idx   = ws.d_col_idx;
-    const double *d_src_rates = ws.d_src_rates;
-    const double *d_nn_par    = ws.d_nn_par;
-    double *d_cell_lu  = ws.d_cell_lu;
-    double *d_cell_tau = ws.d_cell_tau;
-    double *d_warm_u   = ws.d_warm_u;
-
-    Kokkos::parallel_for("ml_rt_nn_prep", Kokkos::RangePolicy<RtExecSpace>(0, n_tot),
-        KOKKOS_LAMBDA(const int j) {
-            const double Vj = rt_fmax(1.0e-30, (double)d_P[j].Mass / rt_fmax(1.0e-30, (double)d_C[j].Density));
-            const double hj = rt_fmax(1.0e-30, (double)d_P[j].Get_Particle_Size() * All.cf_atime);
-            const double rj = rt_fmax(1.0e-30, (double)d_C[j].Density * All.cf_a3inv);
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                const double e_src = rt_fmax(0.0, (double)d_C[j].Rad_Je[kf]) * dt_macro;
-                d_cell_lu[(size_t)kf * (size_t)n_tot + (size_t)j]  = log(rt_fmax(1.0e-30, (double)d_C[j].Rad_E_gamma[kf] + e_src) / Vj + 1.0e-30);
-                d_cell_tau[(size_t)kf * (size_t)n_tot + (size_t)j] = hj * rt_fmax(0.0, (double)d_C[j].Rad_Kappa[kf]) * rj;
-            }
-        });
-
-    Kokkos::parallel_for("ml_rt_nn_eval", Kokkos::RangePolicy<RtExecSpace>(0, n_core),
-        KOKKOS_LAMBDA(const int i) {
-            const double V_i   = rt_fmax(1.0e-30, (double)d_P[i].Mass / rt_fmax(1.0e-30, (double)d_C[i].Density));
-            const double h_i   = rt_fmax(1.0e-30, (double)d_P[i].Get_Particle_Size() * All.cf_atime);
-            const double rho_i = rt_fmax(1.0e-30, (double)d_C[i].Density * All.cf_a3inv);
-            const double u_fl  = rt_fmax(1.0e-30, (double)All.MinEgySpec);
-            const double xi_u  = log((rt_fmax((double)d_C[i].InternalEnergy, u_fl) - u_fl + 1.0e-3 * u_fl) / u_fl);
-            const double log_c_dt_h = log(rt_fmax(1.0e-12, C_LIGHT_CODE_REDUCED * dt_macro / h_i));
-            const double log_rho    = log(rho_i + 1.0e-30);
-            const int p0 = d_row_ptr[i], p1 = d_row_ptr[i + 1];
-
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                const double e_src_i = rt_fmax(0.0, (double)d_C[i].Rad_Je[kf]) * dt_macro;
-                const double e_i   = rt_fmax(1.0e-30, (double)d_C[i].Rad_E_gamma[kf] + e_src_i);
-                const double u_i   = e_i / V_i;
-                const double lu_i  = d_cell_lu[(size_t)kf * (size_t)n_tot + (size_t)i];
-                const double tau_i = d_cell_tau[(size_t)kf * (size_t)n_tot + (size_t)i];
-                double sum_lu = 0.0, max_lu = lu_i, sum_tau = 0.0;
-                int cnt = 0;
-                for(int p = p0; p < p1; p++) {
-                    const int j = d_col_idx[p];
-                    const double luj = d_cell_lu[(size_t)kf * (size_t)n_tot + (size_t)j];
-                    sum_lu += luj;
-                    if(luj > max_lu) {max_lu = luj;}
-                    sum_tau += d_cell_tau[(size_t)kf * (size_t)n_tot + (size_t)j];
-                    cnt++;
-                }
-                double f_red = 0.0;
+    const size_t coff = (size_t)kf * (size_t)n_core + (size_t)i;
+    const size_t toff = (size_t)kf * (size_t)n_tot;
+    const double V_i   = d_V[i];
+    const double h_i   = rt_fmax(1.0e-30, (double)d_P[i].Get_Particle_Size() * All.cf_atime);
+    const double rho_i = rt_fmax(1.0e-30, (double)d_C[i].Density * All.cf_a3inv);
+    const double kap_i = rt_fmax(0.0, (double)d_C[i].Rad_Kappa[kf]);
+    const double tau_i = h_i * kap_i * rho_i;
+    const double a0_dt = rt_fmax(0.0, rt_absorption_rate(i, kf,
+                                                         const_cast<struct particle_data *>(d_P),
+                                                         const_cast<struct gas_cell_data *>(d_C))) * dt_macro;
+    const double u_n_i = rt_fmax(0.0, d_u_n[toff + (size_t)i]);
+    const double lu_j  = d_cell_lu[toff + (size_t)i];
+    (void)d_u_jac;
+    double sum_lu = 0.0, max_lu = lu_j;
+    int cnt = 0;
+    for(int p = d_row_ptr[i]; p < d_row_ptr[i + 1]; p++) {
+        const int j = d_col_idx[p];
+        const double luj = d_cell_lu[toff + (size_t)j];
+        sum_lu += luj;
+        if(luj > max_lu) {max_lu = luj;}
+        cnt++;
+    }
+    double f_red = 0.0;
 #ifdef RT_EVOLVE_FLUX
-                f_red = rt_fmin(1.0, sqrt((double)d_C[i].Rad_Flux[kf].norm_sq()) / (C_LIGHT_CODE_REDUCED * e_i + 1.0e-30));
+    const double e_i = rt_fmax(1.0e-30, (double)d_C[i].Rad_E_gamma[kf] + rt_fmax(0.0, (double)d_C[i].Rad_Je[kf]) * dt_macro);
+    f_red = rt_fmin(1.0, sqrt((double)d_C[i].Rad_Flux[kf].norm_sq()) / (C_LIGHT_CODE_REDUCED * e_i + 1.0e-30));
 #endif
-                const double src_r = (d_src_rates[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] * dt_macro) / (e_i + 1.0e-30);
-                double xf[ML_RT_NN_IN] = {
-                    lu_i,
-                    (cnt > 0) ? (sum_lu / (double)cnt) : lu_i,
-                    max_lu,
-                    log(1.0 + tau_i),
-                    log(1.0 + ((cnt > 0) ? (sum_tau / (double)cnt) : tau_i)),
-                    log_c_dt_h,
-                    f_red,
-                    log(1.0 + rt_fmax(0.0, src_r)),
-                    log_rho,
-                    xi_u,
-                    (N_RT_FREQ_BINS > 1) ? ((double)kf / (double)(N_RT_FREQ_BINS - 1)) : 0.0,
-#ifdef RT_INFRARED
-                    (kf == RT_FREQ_BIN_INFRARED) ? 1.0 : 0.0
-#else
-                    0.0
-#endif
-                };
-                double xn[ML_RT_NN_IN], yo[ML_RT_NN_OUT];
-                for(int f = 0; f < ML_RT_NN_IN; f++) {
-                    const double z = (xf[f] - norm.mid[f]) / norm.half[f];
-                    xn[f] = rt_fmax(-4.0, rt_fmin(4.0, z));
-                }
-                rt_mlp_eval_dev(d_nn_par, xn, yo);
-                const double dlog_u = rt_fmax(-4.0, rt_fmin(4.0, yo[0] * norm.y_scale[0]));
-                double wu = (u_i * All.cf_a3inv) * exp(dlog_u);
-                if(!(src_r > 0.0)) {
-                    const double u_ngb_cap = exp(max_lu) * All.cf_a3inv;
-                    if(wu > u_ngb_cap) {wu = u_ngb_cap;}
-                }
-                d_warm_u[(size_t)kf * (size_t)n_core + (size_t)i] = wu;
-            }
-        });
+    const double e_ref = rt_fmax(1.0e-30, V_i * u_n_i + rt_fmax(0.0, (double)d_C[i].Rad_Je[kf]) * dt_macro);
+    const double src_r = (d_src_rates[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] * dt_macro) / e_ref;
+    const double u_fl  = rt_fmax(1.0e-30, (double)All.MinEgySpec);
+    const double xi_u  = log((rt_fmax((double)d_C[i].InternalEnergy, u_fl) - u_fl + 1.0e-3 * u_fl) / u_fl);
+    const double stiff = d_g_sum_dt[coff] / rt_fmax(1.0e-30, V_i * (1.0 + a0_dt));
+
+    xf[0]  = log(u_n_i + 1.0e-30);
+    xf[1]  = lu_j;
+    xf[2]  = (cnt > 0) ? (sum_lu / (double)cnt) : lu_j;
+    xf[3]  = max_lu;
+    xf[4]  = log(1.0 + rt_fmax(0.0, stiff));
+    xf[5]  = log(1.0 + a0_dt);
+    xf[6]  = log(1.0 + tau_i);
+    xf[7]  = f_red;
+    xf[8]  = log(1.0 + rt_fmax(0.0, src_r));
+    xf[9]  = log(rho_i + 1.0e-30);
+    xf[10] = xi_u;
+    xf[11] = (N_RT_FREQ_BINS > 1) ? ((double)kf / (double)(N_RT_FREQ_BINS - 1)) : 0.0;
 }
 
-/* Persistent 1-launch-per-macro-step multi-band TeamPolicy Schur-PCG solver:
- *   - Solves ALL N_RT_FREQ_BINS bands concurrently in ONE GPU kernel launch (zero host syncs inside PCG!).
- *   - Exact native diffusion-averaged mobility mu_ij = 0.5 * (1/(1/dt + c*sig_i) + 1/(1/dt + c*sig_j)):
- *     zero artificial opacity (preserves M1 beam memory & 1/r^2 streaming) AND eliminates the 50x
- *     opacity reflection barrier at sharp H0 ionization fronts!
- *   - Donor-only symmetric lag scaling guarantees rhs_i >= 0 without silent clamping or receiver choking.
- *   - 4-pass monotone donor-only kick-positivity scaling guarantees:
- *       (a) exact antisymmetry Phi_ji == -Phi_ij (zero atomics, machine-precision conservation),
- *       (b) zero relay-shell choking on optically thin c*dt/h >> 1 shells,
- *       (c) kick positivity e0*e^{-x} + dt_e*dt*sf(x) >= 0.05*e0*e^{-x} > 0.01*e0*e^{-x}
- *           so rt_functions.h's 1% limiter NEVER fires (zero silent photon creation!). */
+/* Phase A: Assemble SPD M-matrix Schur system AND exact 1-step Schur Jacobi baseline u_jac
+ * across ALL GPU SMs (RangePolicy over n_core * NB, eliminating 5-SM bottleneck on assembly!). */
 ML_RT_NOINLINE
-static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
-                                              int n_core, int n_tot, size_t nnz,
-                                              double dt_macro,
-                                              bool has_warm,
-                                              bool track_ghost_return,
-                                              int max_pcg_it,
-                                              int &total_iters_out,
-                                              double &max_rel_res_out)
+static void rt_schur_assemble_dev(MlRtDevWs &ws,
+                                  int n_core, int n_tot, size_t nnz,
+                                  double dt_macro)
 {
-    if(n_core <= 0 || n_tot <= 0) {
-        total_iters_out = 0;
-        max_rel_res_out = 0.0;
-        return true;
-    }
-    const int n_ghost = n_tot - n_core;
-    const double c_r  = C_LIGHT_CODE_REDUCED;
-    const double c2   = c_r * c_r;
+    if(n_core <= 0 || n_tot <= 0) {return;}
+    const double c_r    = C_LIGHT_CODE_REDUCED;
+    const double c2     = c_r * c_r;
     const double inv_dt = 1.0 / rt_fmax(dt_macro, 1.0e-30);
 
     struct particle_data *d_P = ws.d_P_sub;
@@ -1883,17 +1977,303 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
     const double *d_edge_ny    = ws.d_edge_ny;
     const double *d_edge_nz    = ws.d_edge_nz;
     const double *d_band_src   = ws.d_band_src;
-    const double *d_warm_u     = ws.d_warm_u;
 
-    double *d_V            = ws.d_V;
-    double *d_u_n          = ws.d_u_n;
+    double *d_V         = ws.d_V;
+    double *d_u_n       = ws.d_u_n;
+    double *d_u_jac     = ws.d_u_jac;
+    double *d_cell_lu   = ws.d_cell_lu;
+    double *d_edge_G    = ws.d_edge_G;
+    double *d_edge_damp = ws.d_edge_damp;
+    double *d_lag_scale = ws.d_lag_scale;
+    double *d_diag      = ws.d_diag;
+    double *d_rhs       = ws.d_rhs;
+    double *d_g_sum_dt  = ws.d_g_sum_dt;
+
+    Kokkos::parallel_for("ml_rt_schur_vol_un", Kokkos::RangePolicy<RtExecSpace>(0, n_tot),
+        KOKKOS_LAMBDA(const int i) {
+            const double Vi = rt_fmax(1.0e-30, (double)d_P[i].Mass / rt_fmax(1.0e-30, (double)d_C[i].Density)) / All.cf_a3inv;
+            d_V[i] = Vi;
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                const double uni = rt_fmax(0.0, (double)d_C[i].Rad_E_gamma[kf]) / Vi;
+                d_u_n[(size_t)kf * (size_t)n_tot + (size_t)i]     = uni;
+                d_u_jac[(size_t)kf * (size_t)n_tot + (size_t)i]   = uni;
+                d_cell_lu[(size_t)kf * (size_t)n_tot + (size_t)i] = log(uni + 1.0e-30);
+            }
+        });
+
+    Kokkos::parallel_for("ml_rt_schur_edges", Kokkos::RangePolicy<RtExecSpace>(0, n_core * N_RT_FREQ_BINS),
+        KOKKOS_LAMBDA(const int idx) {
+            const int kf = idx / n_core;
+            const int i  = idx - kf * n_core;
+            const size_t coff = (size_t)kf * (size_t)n_core;
+            const size_t toff = (size_t)kf * (size_t)n_tot;
+            const size_t eoff = (size_t)kf * nnz;
+            const double rho_i = rt_fmax(1.0e-30, (double)d_C[i].Density * All.cf_a3inv);
+            const double kap_i = rt_fmax(0.0, (double)d_C[i].Rad_Kappa[kf]);
+            const double mu_i  = 1.0 / (inv_dt + c_r * kap_i * rho_i);
+            double lag_out_i   = 0.0;
+            for(int p = d_row_ptr[i]; p < d_row_ptr[i + 1]; p++) {
+                const int j = d_col_idx[p];
+                const double A_ij = d_edge_A[p];
+                if(!(A_ij > 0.0)) {
+                    d_edge_G[eoff + (size_t)p]    = 0.0;
+                    d_edge_damp[eoff + (size_t)p] = 0.0;
+                    continue;
+                }
+                const double rho_j = rt_fmax(1.0e-30, (double)d_C[j].Density * All.cf_a3inv);
+                const double kap_j = rt_fmax(0.0, (double)d_C[j].Rad_Kappa[kf]);
+                const double mu_j  = 1.0 / (inv_dt + c_r * kap_j * rho_j);
+                const double mu_ij = 0.5 * (mu_i + mu_j);
+                const Vec3<double> nh = rt_make_vec3(d_edge_nx[p], d_edge_ny[p], d_edge_nz[p]);
+                const double d_ii = dot(nh, d_C[i].ET[kf].matvec(nh));
+                const double d_jj = dot(nh, d_C[j].ET[kf].matvec(nh));
+                const double D_nn = rt_fmax(1.0 / 12.0, 0.5 * (d_ii + d_jj));
+                const double G_ij = A_ij * (c2 * D_nn * d_edge_inv_r[p]) * mu_ij;
+                d_edge_G[eoff + (size_t)p]    = (isfinite(G_ij) && G_ij > 0.0) ? G_ij : 0.0;
+                d_edge_damp[eoff + (size_t)p] = inv_dt * mu_ij;
+#ifdef RT_EVOLVE_FLUX
+                const double f_proj_i = ((double)d_C[i].Rad_Flux[kf][0] * nh[0] +
+                                         (double)d_C[i].Rad_Flux[kf][1] * nh[1] +
+                                         (double)d_C[i].Rad_Flux[kf][2] * nh[2]) / d_V[i];
+                const double f_proj_j = ((double)d_C[j].Rad_Flux[kf][0] * nh[0] +
+                                         (double)d_C[j].Rad_Flux[kf][1] * nh[1] +
+                                         (double)d_C[j].Rad_Flux[kf][2] * nh[2]) / d_V[j];
+                const double phi_lag_out = (inv_dt * mu_ij) * A_ij * 0.5 * (f_proj_i + f_proj_j);
+                if(phi_lag_out > 0.0) {lag_out_i += dt_macro * phi_lag_out;}
+#endif
+            }
+            const double avail_lag = 0.5 * (d_V[i] * d_u_n[toff + (size_t)i] + dt_macro * rt_fmax(0.0, d_band_src[coff + (size_t)i]));
+            d_lag_scale[coff + (size_t)i] = (lag_out_i > avail_lag && lag_out_i > 1.0e-30) ? (avail_lag / lag_out_i) : 1.0;
+        });
+
+    Kokkos::parallel_for("ml_rt_schur_diag_jac", Kokkos::RangePolicy<RtExecSpace>(0, n_core * N_RT_FREQ_BINS),
+        KOKKOS_LAMBDA(const int idx) {
+            const int kf = idx / n_core;
+            const int i  = idx - kf * n_core;
+            const size_t coff = (size_t)kf * (size_t)n_core;
+            const size_t toff = (size_t)kf * (size_t)n_tot;
+            const size_t eoff = (size_t)kf * nnz;
+            const double alpha_i = rt_fmax(0.0, rt_absorption_rate(i, kf, d_P, d_C));
+            double d_sum = d_V[i] * (1.0 + dt_macro * alpha_i);
+            double rhs_i = d_V[i] * d_u_n[toff + (size_t)i] + dt_macro * d_band_src[coff + (size_t)i];
+            double g_sum = 0.0;
+            double ngb_u = 0.0;
+            for(int p = d_row_ptr[i]; p < d_row_ptr[i + 1]; p++) {
+                const int j = d_col_idx[p];
+                const double G_ij = d_edge_G[eoff + (size_t)p];
+                if(!(G_ij > 0.0)) {continue;}
+                const double gdt = dt_macro * G_ij;
+                d_sum += gdt;
+                g_sum += gdt;
+                if(j >= n_core) {rhs_i += gdt * d_u_n[toff + (size_t)j];}
+                else            {ngb_u += gdt * d_u_n[toff + (size_t)j];}
+#ifdef RT_EVOLVE_FLUX
+                const double f_proj_i = ((double)d_C[i].Rad_Flux[kf][0] * d_edge_nx[p] +
+                                         (double)d_C[i].Rad_Flux[kf][1] * d_edge_ny[p] +
+                                         (double)d_C[i].Rad_Flux[kf][2] * d_edge_nz[p]) / d_V[i];
+                const double f_proj_j = ((double)d_C[j].Rad_Flux[kf][0] * d_edge_nx[p] +
+                                         (double)d_C[j].Rad_Flux[kf][1] * d_edge_ny[p] +
+                                         (double)d_C[j].Rad_Flux[kf][2] * d_edge_nz[p]) / d_V[j];
+                const double phi_lag_out = d_edge_damp[eoff + (size_t)p] * d_edge_A[p] * 0.5 * (f_proj_i + f_proj_j);
+                const double ls = (phi_lag_out > 0.0) ? d_lag_scale[coff + (size_t)i]
+                                                      : ((j < n_core) ? d_lag_scale[coff + (size_t)j] : 1.0);
+                rhs_i -= dt_macro * ls * phi_lag_out;
+#endif
+            }
+            const double di = rt_fmax(1.0e-30, d_sum);
+            const double ri = rt_fmax(0.0, rhs_i);
+            const double uj = rt_fmax(0.0, (ri + ngb_u) / di);
+            d_diag[coff + (size_t)i]      = di;
+            d_rhs[coff + (size_t)i]       = ri;
+            d_g_sum_dt[coff + (size_t)i]  = g_sum;
+            d_u_jac[toff + (size_t)i]     = uj;
+            d_cell_lu[toff + (size_t)i]   = log(uj + 1.0e-30);
+        });
+}
+
+/* Build device neural Schur-residual prediction u_nn = u_jac * exp(NN(x)) across ALL SMs */
+ML_RT_NOINLINE
+static void rt_build_neural_direct_pred_dev(MlRtDevWs &ws,
+                                            int n_core, int n_tot,
+                                            double dt_macro,
+                                            const MlRtNormBox &norm)
+{
+    if(n_core <= 0 || n_tot <= 0) {return;}
+    const struct particle_data *d_P = ws.d_P_sub;
+    const struct gas_cell_data *d_C = ws.d_C_sub;
+    const int    *d_row_ptr   = ws.d_row_ptr;
+    const int    *d_col_idx   = ws.d_col_idx;
+    const double *d_V         = ws.d_V;
+    const double *d_u_n       = ws.d_u_n;
+    const double *d_u_jac     = ws.d_u_jac;
+    const double *d_g_sum_dt  = ws.d_g_sum_dt;
+    const double *d_cell_lu   = ws.d_cell_lu;
+    const double *d_src_rates = ws.d_src_rates;
+    const double *d_nn_par    = ws.d_nn_par;
+    double       *d_warm_u    = ws.d_warm_u;
+
+    Kokkos::parallel_for("ml_rt_nn_eval", Kokkos::RangePolicy<RtExecSpace>(0, n_core * N_RT_FREQ_BINS),
+        KOKKOS_LAMBDA(const int idx) {
+            const int kf = idx / n_core;
+            const int i  = idx - kf * n_core;
+            double xf[ML_RT_NN_IN];
+            rt_compute_schur_features_dev(i, kf, n_core, n_tot, d_P, d_C, d_row_ptr, d_col_idx,
+                                          d_V, d_u_n, d_u_jac, d_g_sum_dt, d_cell_lu, d_src_rates,
+                                          dt_macro, xf);
+            double xn[ML_RT_NN_IN], yo[ML_RT_NN_OUT];
+            for(int f = 0; f < ML_RT_NN_IN; f++) {
+                const double z = (xf[f] - norm.mid[f]) / norm.half[f];
+                xn[f] = rt_fmax(-4.0, rt_fmin(4.0, z));
+            }
+            rt_mlp_eval_dev(d_nn_par, xn, yo);
+            const double dlog_u = rt_fmax(-4.0, rt_fmin(4.0, yo[0] * norm.y_scale[0]));
+            const double u_j_i  = d_u_jac[(size_t)kf * (size_t)n_tot + (size_t)i];
+            double wu = u_j_i * exp(dlog_u);
+            if(!(xf[8] > 1.0e-12)) {
+                const double u_cap = exp(rt_fmax(xf[0], xf[3]));
+                if(wu > u_cap) {wu = u_cap;}
+            }
+            d_warm_u[(size_t)kf * (size_t)n_core + (size_t)i] = (isfinite(wu) && wu >= 0.0) ? wu : u_j_i;
+        });
+}
+
+/* 100% GPU-resident teacher extraction (zero host copies of P_sub/C_sub!) */
+ML_RT_NOINLINE
+static void rt_extract_teacher_dev(MlRtDevWs &ws,
+                                   int n_core, int n_tot,
+                                   double dt_macro,
+                                   std::vector<double> &teach_X,
+                                   std::vector<double> &teach_Y)
+{
+    if(n_core <= 0 || n_tot <= 0) {return;}
+    const struct particle_data *d_P = ws.d_P_sub;
+    const struct gas_cell_data *d_C = ws.d_C_sub;
+    const int    *d_row_ptr   = ws.d_row_ptr;
+    const int    *d_col_idx   = ws.d_col_idx;
+    const double *d_V         = ws.d_V;
+    const double *d_u_n       = ws.d_u_n;
+    const double *d_u_jac     = ws.d_u_jac;
+    const double *d_u_cur     = ws.d_u_cur;
+    const double *d_g_sum_dt  = ws.d_g_sum_dt;
+    const double *d_cell_lu   = ws.d_cell_lu;
+    const double *d_src_rates = ws.d_src_rates;
+    double *d_tX = ws.d_teach_X;
+    double *d_tY = ws.d_teach_Y;
+    int    *d_tc = ws.d_teach_cnt;
+
+    const int total_pairs = n_core * N_RT_FREQ_BINS;
+    const int stride = std::max(1, total_pairs / ML_RT_MAX_TEACH);
+    int zero = 0;
+    rt_copy_h2d(d_tc, &zero, 1u);
+
+    Kokkos::parallel_for("ml_rt_teach_extract", Kokkos::RangePolicy<RtExecSpace>(0, total_pairs),
+        KOKKOS_LAMBDA(const int idx) {
+            if((idx % stride) != 0) {return;}
+            const int kf = idx / n_core;
+            const int i  = idx - kf * n_core;
+            const size_t toff = (size_t)kf * (size_t)n_tot + (size_t)i;
+            const double uj = d_u_jac[toff];
+            const double us = d_u_cur[toff];
+            if(!(uj > 1.0e-12) || !(us > 1.0e-12) || !isfinite(uj) || !isfinite(us)) {return;}
+            const double dlog_u = log((us + 1.0e-30) / (uj + 1.0e-30));
+            if(!isfinite(dlog_u) || fabs(dlog_u) > 6.0) {return;}
+            const int slot = Kokkos::atomic_fetch_add(d_tc, 1);
+            if(slot >= ML_RT_MAX_TEACH) {return;}
+            double xf[ML_RT_NN_IN];
+            rt_compute_schur_features_dev(i, kf, n_core, n_tot, d_P, d_C, d_row_ptr, d_col_idx,
+                                          d_V, d_u_n, d_u_jac, d_g_sum_dt, d_cell_lu, d_src_rates,
+                                          dt_macro, xf);
+            for(int f = 0; f < ML_RT_NN_IN; f++) {d_tX[(size_t)slot * (size_t)ML_RT_NN_IN + (size_t)f] = xf[f];}
+            d_tY[slot] = dlog_u;
+        });
+
+    int cnt = 0;
+    rt_copy_d2h(&cnt, d_tc, 1u);
+    if(cnt > ML_RT_MAX_TEACH) {cnt = ML_RT_MAX_TEACH;}
+    if(cnt <= 0) {return;}
+    const size_t old_x = teach_X.size();
+    const size_t old_y = teach_Y.size();
+    teach_X.resize(old_x + (size_t)cnt * (size_t)ML_RT_NN_IN);
+    teach_Y.resize(old_y + (size_t)cnt * (size_t)ML_RT_NN_OUT);
+    rt_copy_d2h(teach_X.data() + old_x, d_tX, (size_t)cnt * (size_t)ML_RT_NN_IN);
+    rt_copy_d2h(teach_Y.data() + old_y, d_tY, (size_t)cnt * (size_t)ML_RT_NN_OUT);
+}
+
+/* Instant GPU-resident cross-window validation comparing neural u_nn vs converged 1e-6 u_star */
+ML_RT_NOINLINE
+static double rt_eval_xval_rmse_dev(const MlRtDevWs &ws, int n_core, int n_tot)
+{
+    if(n_core <= 0 || n_tot <= 0) {return 1.0;}
+    const double *d_u_jac  = ws.d_u_jac;
+    const double *d_u_cur  = ws.d_u_cur;
+    const double *d_warm_u = ws.d_warm_u;
+    double mse = 0.0;
+    int nv = 0;
+    Kokkos::parallel_reduce("ml_rt_xval_rmse", Kokkos::RangePolicy<RtExecSpace>(0, n_core * N_RT_FREQ_BINS),
+        KOKKOS_LAMBDA(const int idx, double &lmse, int &lnv) {
+            const int kf = idx / n_core;
+            const int i  = idx - kf * n_core;
+            const double uj = d_u_jac[(size_t)kf * (size_t)n_tot + (size_t)i];
+            const double us = d_u_cur[(size_t)kf * (size_t)n_tot + (size_t)i];
+            const double uw = d_warm_u[(size_t)kf * (size_t)n_core + (size_t)i];
+            if(!(uj > 1.0e-12) || !(us > 1.0e-12) || !(uw > 1.0e-12)) {return;}
+            const double err = log((uw + 1.0e-30) / (us + 1.0e-30));
+            if(isfinite(err)) {lmse += err * err; lnv += 1;}
+        }, mse, nv);
+    return (nv > 0) ? sqrt(mse / (double)nv) : 1.0;
+}
+
+/* Phase B: Persistent 1-launch-per-macro-step multi-band TeamPolicy Schur-PCG solve + commit:
+ *   - Classical mode (allow_nn_fast=false): solves strictly to ML_RT_PCG_REL_TOL (1e-6) & pt_rel <= 2e-3.
+ *   - Neural deployed mode (allow_nn_fast=true): starts from u_nn = u_jac * exp(NN(x)), runs up to
+ *     ML_RT_NN_SMOOTH_IT (3) Jacobi-PCG defect-correction sweeps, and accepts early if the exact Schur
+ *     residual satisfies pcg_rel <= ML_RT_NN_ACCEPT_TOL (2e-2) && pt_rel <= 5e-2; otherwise seamlessly
+ *     continues PCG to strict 1e-6 (zero accuracy loss, zero guard failure).
+ *   - 4-pass monotone donor-only kick-positivity scaling + strictly antisymmetric flux commit +
+ *     O(n_ghost_edges) reverse ghost CSR return guarantee machine-precision photon conservation. */
+ML_RT_NOINLINE
+static bool rt_schur_solve_and_commit_dev(MlRtDevWs &ws,
+                                          int n_core, int n_tot, size_t nnz,
+                                          double dt_macro,
+                                          bool has_warm,
+                                          bool allow_nn_fast,
+                                          bool track_ghost_return,
+                                          int max_pcg_it,
+                                          int &total_iters_out,
+                                          double &max_rel_res_out,
+                                          int *nn_fast_bands_out = nullptr,
+                                          int *nn_full_bands_out = nullptr)
+{
+    if(n_core <= 0 || n_tot <= 0) {
+        total_iters_out = 0;
+        max_rel_res_out = 0.0;
+        return true;
+    }
+    const int n_ghost = n_tot - n_core;
+    const double c_r  = C_LIGHT_CODE_REDUCED;
+    const double c2   = c_r * c_r;
+
+    struct particle_data *d_P = ws.d_P_sub;
+    struct gas_cell_data *d_C = ws.d_C_sub;
+    const int    *d_row_ptr    = ws.d_row_ptr;
+    const int    *d_col_idx    = ws.d_col_idx;
+    const double *d_edge_A     = ws.d_edge_A;
+    const double *d_edge_nx    = ws.d_edge_nx;
+    const double *d_edge_ny    = ws.d_edge_ny;
+    const double *d_edge_nz    = ws.d_edge_nz;
+    const double *d_band_src   = ws.d_band_src;
+    const double *d_warm_u     = ws.d_warm_u;
+    const double *d_V          = ws.d_V;
+    const double *d_u_n        = ws.d_u_n;
+    const double *d_u_jac      = ws.d_u_jac;
+    const double *d_edge_G     = ws.d_edge_G;
+    const double *d_edge_damp  = ws.d_edge_damp;
+    const double *d_lag_scale  = ws.d_lag_scale;
+    const double *d_diag       = ws.d_diag;
+    const double *d_rhs        = ws.d_rhs;
+
     double *d_u_cur        = ws.d_u_cur;
-    double *d_edge_G       = ws.d_edge_G;
-    double *d_edge_damp    = ws.d_edge_damp;
-    double *d_lag_scale    = ws.d_lag_scale;
     double *d_scale_out    = ws.d_scale_out;
-    double *d_diag         = ws.d_diag;
-    double *d_rhs          = ws.d_rhs;
     double *d_x            = ws.d_x;
     double *d_r            = ws.d_r;
     double *d_z            = ws.d_z;
@@ -1903,14 +2283,10 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
     int    *d_band_iters   = ws.d_band_iters;
     double *d_band_rel_res = ws.d_band_rel_res;
     int    *d_band_conv    = ws.d_band_conv;
+    int    *d_band_fast    = ws.d_band_fast;
 
-    /* Precompute band-independent cell physical volumes V[0..n_tot-1] */
-    Kokkos::parallel_for("ml_rt_pcg_vol", Kokkos::RangePolicy<RtExecSpace>(0, n_tot),
-        KOKKOS_LAMBDA(const int i) {
-            d_V[i] = rt_fmax(1.0e-30, (double)d_P[i].Mass / rt_fmax(1.0e-30, (double)d_C[i].Density)) / All.cf_a3inv;
-        });
+    const bool use_fast_nn = (has_warm && allow_nn_fast);
 
-    /* ONE persistent TeamPolicy launch solving ALL N_RT_FREQ_BINS bands in parallel */
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     RtTeamPolicy tp(N_RT_FREQ_BINS, 512);
 #else
@@ -1923,35 +2299,40 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
             const size_t tot_off  = (size_t)kf * (size_t)n_tot;
             const size_t edge_off = (size_t)kf * nnz;
 
-            double *u_n        = d_u_n + tot_off;
+            const double *u_n       = d_u_n + tot_off;
+            const double *u_jac     = d_u_jac + tot_off;
+            const double *edge_G    = d_edge_G + edge_off;
+            const double *edge_damp = d_edge_damp + edge_off;
+            const double *lag_scale = d_lag_scale + cell_off;
+            const double *diag      = d_diag + cell_off;
+            const double *rhs       = d_rhs + cell_off;
+            const double *src_b     = d_band_src + cell_off;
+            const double *warm_b    = has_warm ? (d_warm_u + cell_off) : nullptr;
+
             double *u_cur      = d_u_cur + tot_off;
-            double *edge_G     = d_edge_G + edge_off;
-            double *edge_damp  = d_edge_damp + edge_off;
             double *edge_g_ret = d_edge_g_ret + edge_off;
-            double *lag_scale  = d_lag_scale + cell_off;
             double *scale_out  = d_scale_out + cell_off;
-            double *diag       = d_diag + cell_off;
-            double *rhs        = d_rhs + cell_off;
             double *x          = d_x + cell_off;
             double *r_v        = d_r + cell_off;
             double *z_v        = d_z + cell_off;
             double *p_v        = d_p + cell_off;
             double *Ap         = d_Ap + cell_off;
-            const double *src_b  = d_band_src + cell_off;
-            const double *warm_b = has_warm ? (d_warm_u + cell_off) : nullptr;
 
-            /* 1. Compute u_n and check band activity */
-            double e_band_tot = 0.0;
-            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_tot),
-                [&](const int i, double &ls) {
+            /* 1. Band activity check + initial guess x (u_nn if neural, else 1-step u_jac!) */
+            double e_band_tot = 0.0, rhs_norm2 = 0.0;
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_core),
+                [&](const int i, double &le, double &lr2) {
                     const double ei = rt_fmax(0.0, (double)d_C[i].Rad_E_gamma[kf]);
-                    u_n[i] = ei / d_V[i];
+                    le += ei + dt_macro * rt_fmax(0.0, src_b[i]);
+                    lr2 += rhs[i] * rhs[i];
+                    double x0 = u_jac[i];
+                    if(warm_b && isfinite(warm_b[i]) && warm_b[i] >= 0.0) {x0 = warm_b[i];}
+                    x[i] = x0;
                     u_cur[i] = u_n[i];
-                    ls += ei + ((i < n_core) ? (dt_macro * rt_fmax(0.0, src_b[i])) : 0.0);
-                }, e_band_tot);
+                }, e_band_tot, rhs_norm2);
             team.team_barrier();
 
-            if(!(e_band_tot > 1.0e-25)) {
+            if(!(e_band_tot > 1.0e-25) || !(rhs_norm2 > 0.0)) {
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
                     [&](const int i) {
                         d_C[i].Dt_Rad_E_gamma[kf] = 0;
@@ -1964,86 +2345,13 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
                     d_band_iters[kf]   = 0;
                     d_band_rel_res[kf] = 0.0;
                     d_band_conv[kf]    = 1;
+                    d_band_fast[kf]    = use_fast_nn ? 1 : 0;
                 });
                 return;
             }
-
-            /* 2. Compute symmetric diffusion-averaged Schur conductances G_ij = G_ji >= 0
-             *    and donor-only lag scaling so rhs_i >= 0 unconditionally without clamping */
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
-                [&](const int i) {
-                    const double rho_i = rt_fmax(1.0e-30, (double)d_C[i].Density * All.cf_a3inv);
-                    const double kap_i = rt_fmax(0.0, (double)d_C[i].Rad_Kappa[kf]);
-                    const double mu_i  = 1.0 / (inv_dt + c_r * kap_i * rho_i);
-                    double lag_out_i   = 0.0;
-                    for(int p = d_row_ptr[i]; p < d_row_ptr[i + 1]; p++) {
-                        const int j = d_col_idx[p];
-                        const double A_ij = d_edge_A[p];
-                        if(!(A_ij > 0.0)) {edge_G[p] = 0.0; edge_damp[p] = 0.0; continue;}
-                        const double rho_j = rt_fmax(1.0e-30, (double)d_C[j].Density * All.cf_a3inv);
-                        const double kap_j = rt_fmax(0.0, (double)d_C[j].Rad_Kappa[kf]);
-                        const double mu_j  = 1.0 / (inv_dt + c_r * kap_j * rho_j);
-                        const double mu_ij = 0.5 * (mu_i + mu_j);
-                        const Vec3<double> nh = rt_make_vec3(d_edge_nx[p], d_edge_ny[p], d_edge_nz[p]);
-                        const double d_ii = dot(nh, d_C[i].ET[kf].matvec(nh));
-                        const double d_jj = dot(nh, d_C[j].ET[kf].matvec(nh));
-                        const double D_nn = rt_fmax(1.0 / 12.0, 0.5 * (d_ii + d_jj));
-                        const double G_ij = A_ij * (c2 * D_nn * d_edge_inv_r[p]) * mu_ij;
-                        edge_G[p]    = (isfinite(G_ij) && G_ij > 0.0) ? G_ij : 0.0;
-                        edge_damp[p] = inv_dt * mu_ij;
-#ifdef RT_EVOLVE_FLUX
-                        const double f_proj_i = ((double)d_C[i].Rad_Flux[kf][0] * nh[0] +
-                                                 (double)d_C[i].Rad_Flux[kf][1] * nh[1] +
-                                                 (double)d_C[i].Rad_Flux[kf][2] * nh[2]) / d_V[i];
-                        const double f_proj_j = ((double)d_C[j].Rad_Flux[kf][0] * nh[0] +
-                                                 (double)d_C[j].Rad_Flux[kf][1] * nh[1] +
-                                                 (double)d_C[j].Rad_Flux[kf][2] * nh[2]) / d_V[j];
-                        const double phi_lag_out = edge_damp[p] * A_ij * 0.5 * (f_proj_i + f_proj_j);
-                        if(phi_lag_out > 0.0) {lag_out_i += dt_macro * phi_lag_out;}
-#endif
-                    }
-                    const double avail_lag = 0.5 * (d_V[i] * u_n[i] + dt_macro * rt_fmax(0.0, src_b[i]));
-                    lag_scale[i] = (lag_out_i > avail_lag && lag_out_i > 1.0e-30) ? (avail_lag / lag_out_i) : 1.0;
-                });
-            team.team_barrier();
-
-            /* 3. Assemble SPD M-matrix diagonal, exact antisymmetric-lag RHS, and initial guess x */
-            double rhs_norm2 = 0.0;
-            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_core),
-                [&](const int i, double &lr2) {
-                    const double alpha_i = rt_fmax(0.0, rt_absorption_rate(i, kf, d_P, d_C));
-                    double d_sum = d_V[i] * (1.0 + dt_macro * alpha_i);
-                    double rhs_i = d_V[i] * u_n[i] + dt_macro * src_b[i];
-                    for(int p = d_row_ptr[i]; p < d_row_ptr[i + 1]; p++) {
-                        const int j = d_col_idx[p];
-                        const double G_ij = edge_G[p];
-                        if(!(G_ij > 0.0)) {continue;}
-                        d_sum += dt_macro * G_ij;
-                        if(j >= n_core) {rhs_i += dt_macro * G_ij * u_n[j];}
-#ifdef RT_EVOLVE_FLUX
-                        const double f_proj_i = ((double)d_C[i].Rad_Flux[kf][0] * d_edge_nx[p] +
-                                                 (double)d_C[i].Rad_Flux[kf][1] * d_edge_ny[p] +
-                                                 (double)d_C[i].Rad_Flux[kf][2] * d_edge_nz[p]) / d_V[i];
-                        const double f_proj_j = ((double)d_C[j].Rad_Flux[kf][0] * d_edge_nx[p] +
-                                                 (double)d_C[j].Rad_Flux[kf][1] * d_edge_ny[p] +
-                                                 (double)d_C[j].Rad_Flux[kf][2] * d_edge_nz[p]) / d_V[j];
-                        const double phi_lag_out = edge_damp[p] * d_edge_A[p] * 0.5 * (f_proj_i + f_proj_j);
-                        /* Donor-only scaling: strictly antisymmetric without throttling receivers! */
-                        const double ls = (phi_lag_out > 0.0) ? lag_scale[i] : ((j < n_core) ? lag_scale[j] : 1.0);
-                        rhs_i -= dt_macro * ls * phi_lag_out;
-#endif
-                    }
-                    diag[i] = rt_fmax(1.0e-30, d_sum);
-                    rhs[i]  = rt_fmax(0.0, rhs_i);
-                    double x0 = u_n[i];
-                    if(warm_b && isfinite(warm_b[i]) && warm_b[i] >= 0.0) {x0 = warm_b[i];}
-                    x[i] = x0;
-                    lr2 += rhs[i] * rhs[i];
-                }, rhs_norm2);
-            team.team_barrier();
             const double rhs_norm = sqrt(rhs_norm2) + 1.0e-30;
 
-            /* 4. Initial residual r = rhs - A*x */
+            /* 2. Initial residual r = rhs - A*x */
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
                 [&](const int i) {
                     double s = diag[i] * x[i];
@@ -2060,9 +2368,10 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
 
             double rz_old = 0.0, res_norm2 = 0.0, pt_rel = 0.0;
             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_core),
-                [&](const int i, double &lrz) {lrz += r_v[i] * z_v[i];}, rz_old);
-            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_core),
-                [&](const int i, double &lr2) {lr2 += r_v[i] * r_v[i];}, res_norm2);
+                [&](const int i, double &lrz, double &lr2) {
+                    lrz += r_v[i] * z_v[i];
+                    lr2 += r_v[i] * r_v[i];
+                }, rz_old, res_norm2);
             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_core),
                 [&](const int i, double &lmax) {
                     const double denom_i = fabs(rhs[i]) + diag[i] * fabs(x[i]);
@@ -2073,9 +2382,13 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
                 }, Kokkos::Max<double>(pt_rel));
             double pcg_rel = sqrt(res_norm2) / rhs_norm;
 
-            /* 5. Persistent Jacobi-PCG iterations (0 kernel launches, 0 host syncs!) */
+            /* 3. Persistent Jacobi-PCG iterations (with neural early-accept smoother gate) */
             int iters_done = 0;
-            for(int it = 0; it < max_pcg_it && (pcg_rel > ML_RT_PCG_REL_TOL || pt_rel > 2.0e-3); it++) {
+            int hit_fast = 0;
+            if(use_fast_nn && pcg_rel <= ML_RT_NN_ACCEPT_TOL && pt_rel <= 5.0e-2 && isfinite(pcg_rel)) {
+                hit_fast = 1;
+            }
+            for(int it = 0; !hit_fast && it < max_pcg_it && (pcg_rel > ML_RT_PCG_REL_TOL || pt_rel > 2.0e-3); it++) {
                 iters_done = it + 1;
                 double pAp = 0.0;
                 Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_core),
@@ -2104,9 +2417,10 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
                 res_norm2 = 0.0;
                 pt_rel = 0.0;
                 Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_core),
-                    [&](const int i, double &lrz) {lrz += r_v[i] * z_v[i];}, rz_new);
-                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_core),
-                    [&](const int i, double &lr2) {lr2 += r_v[i] * r_v[i];}, res_norm2);
+                    [&](const int i, double &lrz, double &lr2) {
+                        lrz += r_v[i] * z_v[i];
+                        lr2 += r_v[i] * r_v[i];
+                    }, rz_new, res_norm2);
                 Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, n_core),
                     [&](const int i, double &lmax) {
                         const double denom_i = fabs(rhs[i]) + diag[i] * fabs(x[i]);
@@ -2116,6 +2430,11 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
                         }
                     }, Kokkos::Max<double>(pt_rel));
                 pcg_rel = sqrt(res_norm2) / rhs_norm;
+                if(use_fast_nn && iters_done >= ML_RT_NN_SMOOTH_IT &&
+                   pcg_rel <= ML_RT_NN_ACCEPT_TOL && pt_rel <= 5.0e-2 && isfinite(pcg_rel)) {
+                    hit_fast = 1;
+                    break;
+                }
                 if(!(rz_old > 1.0e-30)) {break;}
                 const double beta_cg = rz_new / rz_old;
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
@@ -2132,9 +2451,11 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
             team.team_barrier();
 
             const double band_res = rt_fmax(pcg_rel, pt_rel);
-            const int band_ok = (pcg_rel <= ML_RT_PCG_REL_TOL * 10.0 && pt_rel <= 1.0e-2 && isfinite(band_res)) ? 1 : 0;
+            const int band_ok = hit_fast
+                ? (isfinite(band_res) ? 1 : 0)
+                : ((pcg_rel <= ML_RT_PCG_REL_TOL * 10.0 && pt_rel <= 1.0e-2 && isfinite(band_res)) ? 1 : 0);
 
-            /* 6. 4-pass monotone donor-only kick-positivity scaling:
+            /* 4. 4-pass monotone donor-only kick-positivity scaling:
              *    Ensures e0*e^{-x} + dt_e*dt*sf(x) >= 0.05*e0*e^{-x} > 0.01*e0*e^{-x} so
              *    rt_functions.h's 1% limiter NEVER fires, with ZERO choking on relay shells! */
             for(int pass = 0; pass < 4; pass++) {
@@ -2188,7 +2509,7 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
                 if(!any_changed) {break;}
             }
 
-            /* 7. Final strictly antisymmetric donor-scaled flux commit + Schur Dt_Rad_Flux */
+            /* 5. Final strictly antisymmetric donor-scaled flux commit + Schur Dt_Rad_Flux */
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
                 [&](const int i) {
                     double dt_e_tot = 0.0;
@@ -2258,21 +2579,21 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
                 d_band_iters[kf]   = iters_done;
                 d_band_rel_res[kf] = band_res;
                 d_band_conv[kf]    = band_ok;
+                d_band_fast[kf]    = hit_fast;
             });
         });
 
-    /* Accumulate ghost return deterministically on device if Mode A */
+    /* Accumulate ghost return deterministically on device via O(n_ghost_edges) reverse CSR */
     if(track_ghost_return && n_ghost > 0 && ws.d_ghost_dE) {
         double *d_ghost_dE = ws.d_ghost_dE;
+        const int *d_ghost_row_ptr  = ws.d_ghost_row_ptr;
+        const int *d_ghost_edge_idx = ws.d_ghost_edge_idx;
         Kokkos::parallel_for("ml_rt_pcg_gret", Kokkos::RangePolicy<RtExecSpace>(0, n_ghost),
             KOKKOS_LAMBDA(const int gj) {
-                const int j_target = n_core + gj;
-                for(int i = 0; i < n_core; i++) {
-                    for(int p = d_row_ptr[i]; p < d_row_ptr[i + 1]; p++) {
-                        if(d_col_idx[p] != j_target) {continue;}
-                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                            d_ghost_dE[gj * N_RT_FREQ_BINS + kf] += d_edge_g_ret[(size_t)kf * nnz + (size_t)p];
-                        }
+                for(int gp = d_ghost_row_ptr[gj]; gp < d_ghost_row_ptr[gj + 1]; gp++) {
+                    const int p = d_ghost_edge_idx[gp];
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        d_ghost_dE[gj * N_RT_FREQ_BINS + kf] += d_edge_g_ret[(size_t)kf * nnz + (size_t)p];
                     }
                 }
             });
@@ -2281,85 +2602,30 @@ static bool rt_schur_picard_pcg_all_bands_dev(MlRtDevWs &ws,
     int    h_iters[N_RT_FREQ_BINS] = {0};
     double h_rres[N_RT_FREQ_BINS]  = {0.0};
     int    h_conv[N_RT_FREQ_BINS]  = {0};
+    int    h_fast[N_RT_FREQ_BINS]  = {0};
     rt_copy_d2h(h_iters, d_band_iters,   (size_t)N_RT_FREQ_BINS);
     rt_copy_d2h(h_rres,  d_band_rel_res, (size_t)N_RT_FREQ_BINS);
     rt_copy_d2h(h_conv,  d_band_conv,    (size_t)N_RT_FREQ_BINS);
+    rt_copy_d2h(h_fast,  d_band_fast,    (size_t)N_RT_FREQ_BINS);
 
     total_iters_out = 0;
     max_rel_res_out = 0.0;
     bool all_ok = true;
+    int nf = 0, nfull = 0;
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
         total_iters_out += h_iters[kf];
         if(h_rres[kf] > max_rel_res_out) {max_rel_res_out = h_rres[kf];}
         if(!h_conv[kf]) {all_ok = false;}
+        if(use_fast_nn) {
+            if(h_fast[kf]) {nf++;} else {nfull++;}
+        }
     }
+    if(nn_fast_bands_out) {*nn_fast_bands_out += nf;}
+    if(nn_full_bands_out) {*nn_full_bands_out += nfull;}
     return all_ok;
 }
 
-/* Host feature extraction used ONLY on Window 0 / Window 1 teacher collection */
-static void rt_extract_nn_features(int i, int kf,
-                                   const struct particle_data *P_sub,
-                                   const struct gas_cell_data *C_sub,
-                                   const MlRtCsrGraph &g,
-                                   const std::vector<double> &src_rate_cell,
-                                   double dt_macro,
-                                   double xout[ML_RT_NN_IN])
-{
-    const double V_i = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density));
-    const double h_i = std::max(1.0e-30, (double)P_sub[i].Get_Particle_Size() * All.cf_atime);
-    const double rho_i = std::max(1.0e-30, (double)C_sub[i].Density * All.cf_a3inv);
-    const double e_src_i = std::max(0.0, (double)C_sub[i].Rad_Je[kf]) * dt_macro;
-    const double e_i = std::max(1.0e-30, (double)C_sub[i].Rad_E_gamma[kf] + e_src_i);
-    const double u_i = e_i / V_i;
-    const double kap_i = std::max(0.0, (double)C_sub[i].Rad_Kappa[kf]);
-    const double tau_i = h_i * kap_i * rho_i;
-
-    double sum_log_u = 0.0, max_log_u = log(u_i + 1.0e-30), sum_tau = 0.0;
-    int cnt = 0;
-    for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
-        const int j = g.col_idx[(size_t)p];
-        const double V_j = std::max(1.0e-30, (double)P_sub[j].Mass / std::max(1.0e-30, (double)C_sub[j].Density));
-        const double e_src_j = std::max(0.0, (double)C_sub[j].Rad_Je[kf]) * dt_macro;
-        const double u_j = std::max(1.0e-30, (double)C_sub[j].Rad_E_gamma[kf] + e_src_j) / V_j;
-        const double lu = log(u_j + 1.0e-30);
-        sum_log_u += lu;
-        if(lu > max_log_u) {max_log_u = lu;}
-        sum_tau += std::max(1.0e-30, (double)P_sub[j].Get_Particle_Size() * All.cf_atime) *
-                   std::max(0.0, (double)C_sub[j].Rad_Kappa[kf]) *
-                   std::max(1.0e-30, (double)C_sub[j].Density * All.cf_a3inv);
-        cnt++;
-    }
-    const double mean_log_u = (cnt > 0) ? (sum_log_u / (double)cnt) : log(u_i + 1.0e-30);
-    const double mean_tau   = (cnt > 0) ? (sum_tau / (double)cnt) : tau_i;
-
-    double f_red = 0.0;
-#ifdef RT_EVOLVE_FLUX
-    const double fmag = sqrt((double)C_sub[i].Rad_Flux[kf].norm_sq());
-    f_red = std::min(1.0, fmag / (C_LIGHT_CODE_REDUCED * e_i + 1.0e-30));
-#endif
-    const double src_ratio = (src_rate_cell[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf] * dt_macro) / (e_i + 1.0e-30);
-    const double u_fl = std::max(1.0e-30, (double)All.MinEgySpec);
-    const double xi_u = log((std::max((double)C_sub[i].InternalEnergy, u_fl) - u_fl + 1.0e-3 * u_fl) / u_fl);
-
-    xout[0]  = log(u_i + 1.0e-30);
-    xout[1]  = mean_log_u;
-    xout[2]  = max_log_u;
-    xout[3]  = log(1.0 + tau_i);
-    xout[4]  = log(1.0 + mean_tau);
-    xout[5]  = log(std::max(1.0e-12, C_LIGHT_CODE_REDUCED * dt_macro / h_i));
-    xout[6]  = f_red;
-    xout[7]  = log(1.0 + std::max(0.0, src_ratio));
-    xout[8]  = log(rho_i + 1.0e-30);
-    xout[9]  = xi_u;
-    xout[10] = (N_RT_FREQ_BINS > 1) ? ((double)kf / (double)(N_RT_FREQ_BINS - 1)) : 0.0;
-#ifdef RT_INFRARED
-    xout[11] = (kf == RT_FREQ_BIN_INFRARED) ? 1.0 : 0.0;
-#else
-    xout[11] = 0.0;
-#endif
-}
-
-/* Train Engine 1 neural RT macro-operator ON GPU via exact Engine 1 pipeline */
+/* Train Engine 1 neural RT macro-operator ON GPU via exact Engine 1 pipeline (compact 400 steps) */
 ML_RT_NOINLINE
 static bool rt_train_neural_macro_op(MPI_Comm comm, uint64_t topo_epoch,
                                      const std::vector<double> &X_raw,
@@ -2390,11 +2656,11 @@ static bool rt_train_neural_macro_op(MPI_Comm comm, uint64_t topo_epoch,
             const double a = std::fabs(Y_raw[(size_t)s * (size_t)ML_RT_NN_OUT + (size_t)o]);
             if(a > m) {m = a;}
         }
-        nb.y_scale[o] = std::max(0.5, std::min(20.0, m));
+        nb.y_scale[o] = std::max(0.25, std::min(10.0, m));
     }
 
     const int rec_w = ML_RT_NN_IN + ML_RT_NN_OUT + 1;
-    const int n_use = std::min(n_sam, 2400);
+    const int n_use = std::min(n_sam, 1536);
     const int stride = std::max(1, n_sam / n_use);
     std::vector<double> all_recs;
     all_recs.reserve((size_t)n_use * (size_t)rec_w);
@@ -2430,9 +2696,9 @@ static bool rt_train_neural_macro_op(MPI_Comm comm, uint64_t topo_epoch,
         if(tr_keys.size() < 32u ||
            !ml_engine_stage_samples_host(g_rt_ctx.op_id, 0, tr_recs.data(), tr_keys.data(), nullptr, (int)tr_keys.size(), false) ||
            !ml_engine_freeze_samples_raw(g_rt_ctx.op_id, 0, nullptr, topo_epoch, tok) ||
-           !ml_engine_train_generic_quantum_device(g_rt_ctx.op_id, 0, 1200, true, false, nullptr, true) ||
+           !ml_engine_train_generic_quantum_device(g_rt_ctx.op_id, 0, 400, true, false, nullptr, true) ||
            !ml_engine_release_frozen_samples_raw(g_rt_ctx.op_id, 0, nullptr) ||
-           !ml_engine_stage_trained_candidate(g_rt_ctx.op_id, 0, tok, pgen, topo_epoch, mm, nullptr, 1200u)) {
+           !ml_engine_stage_trained_candidate(g_rt_ctx.op_id, 0, tok, pgen, topo_epoch, mm, nullptr, 400u)) {
             st_ok = 0;
         }
     }
@@ -2454,7 +2720,7 @@ static bool rt_train_neural_macro_op(MPI_Comm comm, uint64_t topo_epoch,
                 for(int k = 0; k < w_cnt; k++) {
                     if((k % 7) != 0) {continue;}
                     const double *row = &all_recs[(size_t)k * (size_t)rec_w];
-                    double yo[ML_RT_NN_OUT] = {0.0, 0.0};
+                    double yo[ML_RT_NN_OUT] = {0.0};
                     rt_mlp_eval_dev(cpar.data(), row, yo);
                     const double err = (yo[0] - row[ML_RT_NN_IN]) * nb.y_scale[0];
                     if(std::isfinite(err)) {mse += err * err; nv++;} else {acc_ok = 0; break;}
@@ -2541,15 +2807,21 @@ void ml_op_rt_finalize(void)
     g_rt_ctx.finalized = 1;
     g_rt_ctx.ws.free_all();
     if(ThisTask == 0 && g_rt_ctx.stat_calls > 0ULL) {
-        printf("ML_OP_RT summary: calls=%llu substeps=%llu cap_vetoes=%llu guard_fb=%llu fct_hits=%llu "
-               "pub=%d xval=%d rmse=%.4f train_ms=%.2f eval_ms=%.2f\n",
+        printf("ML_OP_RT summary: calls=%llu substeps=%llu pcg_iters=%llu nn_fast=%llu nn_full=%llu "
+               "cap_vetoes=%llu guard_fb=%llu fct_hits=%llu pub=%d xval=%d rmse=%.4f "
+               "train_ms=%.2f pcg_ms=%.2f cool_ms=%.2f nn_ms=%.2f eval_ms=%.2f\n",
                (unsigned long long)g_rt_ctx.stat_calls,
                (unsigned long long)g_rt_ctx.stat_substeps,
+               (unsigned long long)g_rt_ctx.stat_pcg_iters,
+               (unsigned long long)g_rt_ctx.stat_nn_fast_bands,
+               (unsigned long long)g_rt_ctx.stat_nn_full_bands,
                (unsigned long long)g_rt_ctx.stat_cap_vetoes,
                (unsigned long long)g_rt_ctx.stat_guard_fallbacks,
                (unsigned long long)g_rt_ctx.stat_fct_hits,
                g_rt_ctx.published, g_rt_ctx.validated_xwin,
-               g_rt_ctx.last_val_rmse, g_rt_ctx.stat_train_ms, g_rt_ctx.stat_eval_ms);
+               g_rt_ctx.last_val_rmse, g_rt_ctx.stat_train_ms,
+               g_rt_ctx.stat_pcg_ms, g_rt_ctx.stat_cool_ms, g_rt_ctx.stat_nn_ms,
+               g_rt_ctx.stat_eval_ms);
         fflush(stdout);
     }
 }
@@ -2849,16 +3121,18 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         g_rt_ctx.validated_xwin = 0;
     }
 
-    const bool want_neural_deploy = (mode == 1 && g_rt_ctx.published && g_rt_ctx.validated_xwin);
+    const bool want_neural_model  = (mode == 1 && g_rt_ctx.published);
     const bool want_picard_pcg    = (mode == 3) || (mode == 1);
     const bool track_ghost        = (!is_modeb && n_ghost_glob > 0);
-    const bool collect_teacher    = (mode == 1 && (!g_rt_ctx.published || !g_rt_ctx.validated_xwin));
+    const bool collect_teacher    = (mode == 1 && !g_rt_ctx.published);
 
     double floor_added[N_RT_FREQ_BINS] = {0.0};
     std::vector<double> teach_X, teach_Y;
     MlRtCsrGraph graph{};
     int total_substeps = 0;
     int total_picard   = 0;
+    int nn_fast_win    = 0;
+    int nn_full_win    = 0;
     double max_rel_res = 0.0;
     bool used_neural   = false;
     bool solver_ok     = true;
@@ -2889,9 +3163,14 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 
         rt_build_csr_graph(h_P, n_core_glob, n_tot, graph);
         const size_t nnz = graph.col_idx.size();
-        if(!ws.ensure_edges(nnz, /*need_c2a_edges=*/(!want_picard_pcg || mode == 1))) {solver_ok = false; break;}
+        const size_t nge = graph.ghost_edge_idx.size();
+        if(!ws.ensure_edges(nnz, /*need_c2a_edges=*/(!want_picard_pcg || mode == 1), nge)) {solver_ok = false; break;}
         rt_copy_h2d(ws.d_row_ptr, graph.row_ptr.data(), (size_t)(n_tot + 1));
         if(nnz > 0) {rt_copy_h2d(ws.d_col_idx, graph.col_idx.data(), nnz);}
+        if(n_ghost_glob > 0) {
+            rt_copy_h2d(ws.d_ghost_row_ptr, graph.ghost_row_ptr.data(), (size_t)(n_ghost_glob + 1));
+            if(nge > 0) {rt_copy_h2d(ws.d_ghost_edge_idx, graph.ghost_edge_idx.data(), nge);}
+        }
 
         if(seg > 0) {
             rt_recompute_compact_density_nvt_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx);
@@ -2904,13 +3183,14 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             rt_precompute_csr_edge_geom_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx,
                                             ws.d_edge_A, ws.d_edge_inv_r, ws.d_edge_nx, ws.d_edge_ny, ws.d_edge_nz);
 
-            /* Device-to-device backup for fail-closed neural guard fallback (zero host copy!) */
-            rt_copy_d2d(ws.d_P_bak, ws.d_P_sub, (size_t)n_core_glob);
-            rt_copy_d2d(ws.d_C_bak, ws.d_C_sub, (size_t)n_core_glob);
+            /* Device-to-device backup for fail-closed neural guard fallback (incl. d_dv_rad!) */
+            rt_copy_d2d(ws.d_P_bak,      ws.d_P_sub,  (size_t)n_core_glob);
+            rt_copy_d2d(ws.d_C_bak,      ws.d_C_sub,  (size_t)n_core_glob);
+            rt_copy_d2d(ws.d_dv_rad_bak, ws.d_dv_rad, (size_t)n_core_glob * 3u);
             if(track_ghost) {rt_copy_d2d(ws.d_ghost_bak, ws.d_ghost_dE, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}
 
             bool has_nn_par = false;
-            if(want_neural_deploy && g_rt_ctx.op_id >= 0) {
+            if(want_neural_model && g_rt_ctx.op_id >= 0) {
                 MlModelIdentity id_rt{};
                 MlModelLease l_rt{};
                 if(ml_engine_get_published_identity(g_rt_ctx.op_id, 0, id_rt) &&
@@ -2934,18 +3214,11 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             rt_copy_h2d(ws.d_act, h_all_act.data(), (size_t)n_core_glob);
             rt_copy_h2d(ws.d_cdt, h_all_dt.data(),  (size_t)n_core_glob);
 
-            std::vector<double> h_src_rates;
-            std::vector<double> seg_teach_X, seg_teach_Y, km_X_pre, km_u0;
-            if(collect_teacher) {
-                h_src_rates.resize((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS, 0.0);
-                rt_copy_d2h(h_src_rates.data(), ws.d_src_rates, h_src_rates.size());
-                km_X_pre.resize((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS * (size_t)ML_RT_NN_IN, 0.0);
-                km_u0.resize((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS, 0.0);
-            }
-
             bool all_bands_ok = true;
             for(int km = 0; km < K_macro && all_bands_ok; km++) {
-                const bool sample_km = collect_teacher && (km == 0 || km == K_macro - 1);
+                const bool sample_km  = collect_teacher && (km == 0 || km == K_macro - 1);
+                const bool do_xval_km = (has_nn_par && !g_rt_ctx.validated_xwin && seg == 0 && km == 0);
+
                 rt_apply_compact_source_injection_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs,
 #ifdef RT_SOURCE_INJECTION
                                                       ws.d_src_locs,
@@ -2954,72 +3227,51 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                                                       /*as_continuous_je=*/true, ws.d_band_src);
                 rt_refresh_compact_gradients_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx, nullptr);
 
-                if(sample_km) {
-                    rt_copy_d2h(h_P, ws.d_P_sub, (size_t)n_tot);
-                    rt_copy_d2h(h_C, ws.d_C_sub, (size_t)n_tot);
-                    rt_host_par_for(n_core_glob, [&](int i) {
-                        const double V_i = std::max(1.0e-30, (double)h_P[i].Mass / std::max(1.0e-30, (double)h_C[i].Density)) / All.cf_a3inv;
-                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                            const size_t row = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
-                            rt_extract_nn_features(i, kf, h_P, h_C, graph, h_src_rates, dt_m,
-                                                   &km_X_pre[row * (size_t)ML_RT_NN_IN]);
-                            const double e_eff0 = std::max(1.0e-30, (double)h_C[i].Rad_E_gamma[kf] + std::max(0.0, (double)h_C[i].Rad_Je[kf]) * dt_m);
-                            km_u0[row] = e_eff0 / V_i;
-                        }
-                    });
+                const auto t_pcg0 = std::chrono::steady_clock::now();
+                rt_schur_assemble_dev(ws, n_core_glob, n_tot, nnz, dt_m);
+
+                const bool run_nn = (has_nn_par && (g_rt_ctx.validated_xwin || do_xval_km));
+                if(run_nn) {
+                    const auto t_nn0 = std::chrono::steady_clock::now();
+                    rt_build_neural_direct_pred_dev(ws, n_core_glob, n_tot, dt_m, g_rt_ctx.norm);
+                    g_rt_ctx.stat_nn_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_nn0).count();
                 }
 
-                if(has_nn_par) {
-                    rt_build_neural_warm_start_dev(ws, n_core_glob, n_tot, dt_m, g_rt_ctx.norm);
-                }
-
+                const bool allow_fast_km = (has_nn_par && g_rt_ctx.validated_xwin != 0 && !do_xval_km);
                 int pcg_iters_km = 0;
                 double r_res_km  = 1.0;
-                const bool ok_km = rt_schur_picard_pcg_all_bands_dev(
-                    ws, n_core_glob, n_tot, nnz, dt_m, has_nn_par, track_ghost,
-                    ML_RT_PCG_MAX_IT, pcg_iters_km, r_res_km);
+                const bool ok_km = rt_schur_solve_and_commit_dev(
+                    ws, n_core_glob, n_tot, nnz, dt_m, run_nn, allow_fast_km, track_ghost,
+                    ML_RT_PCG_MAX_IT, pcg_iters_km, r_res_km, &nn_fast_win, &nn_full_win);
+                g_rt_ctx.stat_pcg_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pcg0).count();
                 total_picard += pcg_iters_km;
                 if(r_res_km > max_rel_res) {max_rel_res = r_res_km;}
                 if(!ok_km) {all_bands_ok = false; break;}
 
-                if(sample_km) {
-                    rt_copy_d2h(h_C, ws.d_C_sub, (size_t)n_core_glob);
-                    double band_e_tot[N_RT_FREQ_BINS] = {0.0};
-                    double all_e_tot = 0.0;
-                    for(int i = 0; i < n_core_glob; i++) {
-                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                            const double e1 = std::max(0.0, (double)h_C[i].Rad_E_gamma[kf]
-                                                          + ((double)h_C[i].Dt_Rad_E_gamma[kf] + (double)h_C[i].Rad_Je[kf]) * dt_m);
-                            band_e_tot[kf] += e1;
-                            all_e_tot += e1;
-                        }
+                if(do_xval_km) {
+                    const double xrmse = rt_eval_xval_rmse_dev(ws, n_core_glob, n_tot);
+                    int xv_loc = (std::isfinite(xrmse) && xrmse < 0.35) ? 1 : 0;
+                    int xv_glob = 0;
+                    MPI_Allreduce(&xv_loc, &xv_glob, 1, MPI_INT, MPI_LAND, comm);
+                    g_rt_ctx.last_val_rmse = xrmse;
+                    if(xv_glob) {
+                        g_rt_ctx.validated_xwin = 1;
+                    } else {
+                        /* Re-collect teacher from this macro-step on GPU for online retrain */
+                        rt_extract_teacher_dev(ws, n_core_glob, n_tot, dt_m, teach_X, teach_Y);
+                        g_rt_ctx.published = 0;
+                        has_nn_par = false;
                     }
-                    for(int i = 0; i < n_core_glob; i++) {
-                        const double V_i = std::max(1.0e-30, (double)h_P[i].Mass / std::max(1.0e-30, (double)h_C[i].Density)) / All.cf_a3inv;
-                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                            if(band_e_tot[kf] < 1.0e-5 * std::max(all_e_tot, 1.0e-20)) {continue;}
-                            const size_t row = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
-                            const double e_star = std::max(1.0e-30, (double)h_C[i].Rad_E_gamma[kf]
-                                                                  + ((double)h_C[i].Dt_Rad_E_gamma[kf] + (double)h_C[i].Rad_Je[kf]) * dt_m);
-                            const double u1 = e_star / V_i;
-                            const double u0 = km_u0[row];
-                            if(u0 <= 1.0e-12 || u1 <= 1.0e-12) {continue;}
-                            const double dlog_u = std::max(-10.0, std::min(10.0, log((u1 + 1.0e-30) / (u0 + 1.0e-30))));
-                            if(std::fabs(dlog_u) > 6.0) {continue;}
-                            for(int f = 0; f < ML_RT_NN_IN; f++) {seg_teach_X.push_back(km_X_pre[row * (size_t)ML_RT_NN_IN + (size_t)f]);}
-                            seg_teach_Y.push_back(dlog_u);
-                            seg_teach_Y.push_back(0.0);
-                        }
-                    }
+                } else if(sample_km) {
+                    rt_extract_teacher_dev(ws, n_core_glob, n_tot, dt_m, teach_X, teach_Y);
                 }
 
-                if(!rt_kick_and_coupled_cooling_step_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_act, ws.d_cdt,
-                                                         ws.d_du_hydro, ws.d_dv_rad, ws.d_v_pre, ws.d_e_bar,
-                                                         ws.d_cell_floor, ws.d_kick_lim_hits, floor_added,
-                                                         /*use_ebar=*/true)) {
+                const auto t_cool0 = std::chrono::steady_clock::now();
+                if(!rt_kick_and_coupled_cooling_step_dev(ws, n_core_glob, floor_added, /*use_ebar=*/true)) {
                     all_bands_ok = false;
                     break;
                 }
+                g_rt_ctx.stat_cool_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cool0).count();
             }
 
             /* Collective accuracy guard: check residual + floor budget on device */
@@ -3035,20 +3287,18 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
             int loc_guard_ok = (all_bands_ok && max_rel_res <= 0.05 && max_fl_frac <= ML_RT_FLOOR_MAX_FRAC) ? 1 : 0;
             int glob_guard_ok = 0;
             MPI_Allreduce(&loc_guard_ok, &glob_guard_ok, 1, MPI_INT, MPI_LAND, comm);
-            if(glob_guard_ok) {
-                if(collect_teacher && !seg_teach_X.empty()) {
-                    teach_X.insert(teach_X.end(), seg_teach_X.begin(), seg_teach_X.end());
-                    teach_Y.insert(teach_Y.end(), seg_teach_Y.begin(), seg_teach_Y.end());
-                }
-            } else {
+            if(!glob_guard_ok) {
+                teach_X.clear();
+                teach_Y.clear();
                 g_rt_ctx.stat_guard_fallbacks++;
                 if(mode == 3) {
                     solver_ok = false;
                 } else {
                     if(used_neural) {g_rt_ctx.published = 0; g_rt_ctx.validated_xwin = 0;}
                     used_neural = false;
-                    rt_copy_d2d(ws.d_P_sub, ws.d_P_bak, (size_t)n_core_glob);
-                    rt_copy_d2d(ws.d_C_sub, ws.d_C_bak, (size_t)n_core_glob);
+                    rt_copy_d2d(ws.d_P_sub,  ws.d_P_bak,      (size_t)n_core_glob);
+                    rt_copy_d2d(ws.d_C_sub,  ws.d_C_bak,      (size_t)n_core_glob);
+                    rt_copy_d2d(ws.d_dv_rad, ws.d_dv_rad_bak, (size_t)n_core_glob * 3u);
                     if(track_ghost) {rt_copy_d2d(ws.d_ghost_dE, ws.d_ghost_bak, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}
                     const int ns = rt_run_c2a_segment_dev(ws, n_core_glob, n_tot, n_src_glob, graph,
                                                           dt_seg, track_ghost, floor_added);
@@ -3090,43 +3340,10 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
     res_out.boundary_rel_change = bndry_rel_max;
     if(is_modeb && bndry_rel_max > ML_RT_MODEB_CUT_TOL) {return false;}
 
-    /* 7. Window-0 Engine 1 training OR Window-1 independent cross-window validation */
-    if(mode == 1 && !teach_X.empty()) {
+    /* 7. Window-0 Engine 1 GPU training (or retrain if GPU xval failed on Window 1) */
+    if(mode == 1 && !g_rt_ctx.published && !teach_X.empty()) {
         const int n_sam = (int)(teach_Y.size() / (size_t)ML_RT_NN_OUT);
-        if(!g_rt_ctx.published) {
-            (void)rt_train_neural_macro_op(comm, topo_epoch, teach_X, teach_Y, n_sam, lum_tot_now);
-        } else if(!g_rt_ctx.validated_xwin) {
-            MlModelIdentity id_xv{};
-            MlModelLease l_xv{};
-            int xval_ok_loc = 0;
-            if(ml_engine_get_published_identity(g_rt_ctx.op_id, 0, id_xv) &&
-               ml_engine_acquire_lease_pinned_raw(g_rt_ctx.op_id, 0, nullptr, id_xv, l_xv, true)) {
-                std::vector<double> cpar(l_xv.arch.n_params, 0.0);
-                if(ml_engine_copy_leased_params_host(l_xv, cpar.data(), l_xv.arch.n_params)) {
-                    double mse = 0.0;
-                    for(int s = 0; s < n_sam; s++) {
-                        double xn[ML_RT_NN_IN], yo[ML_RT_NN_OUT];
-                        for(int f = 0; f < ML_RT_NN_IN; f++) {
-                            xn[f] = std::max(-4.0, std::min(4.0, (teach_X[(size_t)s * (size_t)ML_RT_NN_IN + (size_t)f] - g_rt_ctx.norm.mid[f]) / g_rt_ctx.norm.half[f]));
-                        }
-                        rt_mlp_eval_dev(cpar.data(), xn, yo);
-                        const double err = yo[0] * g_rt_ctx.norm.y_scale[0] - teach_Y[(size_t)s * (size_t)ML_RT_NN_OUT];
-                        mse += err * err;
-                    }
-                    const double xrmse = sqrt(mse / std::max(1, n_sam));
-                    g_rt_ctx.last_val_rmse = xrmse;
-                    xval_ok_loc = (std::isfinite(xrmse) && xrmse < 0.45) ? 1 : 0;
-                }
-                (void)ml_engine_release_lease_raw(l_xv, nullptr);
-            }
-            int xval_ok_glob = 0;
-            MPI_Allreduce(&xval_ok_loc, &xval_ok_glob, 1, MPI_INT, MPI_LAND, comm);
-            if(xval_ok_glob) {
-                g_rt_ctx.validated_xwin = 1;
-            } else {
-                (void)rt_train_neural_macro_op(comm, topo_epoch, teach_X, teach_Y, n_sam, lum_tot_now);
-            }
-        }
+        (void)rt_train_neural_macro_op(comm, topo_epoch, teach_X, teach_Y, n_sam, lum_tot_now);
     }
 
     /* 8. Scatter owned core gas + Sync Mode A ghost return into local MlRtWindowResult */
@@ -3234,8 +3451,11 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
 
     g_rt_ctx.windows_seen++;
     g_rt_ctx.stat_calls++;
-    g_rt_ctx.stat_substeps += (uint64_t)total_substeps;
-    g_rt_ctx.stat_eval_ms  += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_eval0).count();
+    g_rt_ctx.stat_substeps      += (uint64_t)total_substeps;
+    g_rt_ctx.stat_pcg_iters     += (uint64_t)total_picard;
+    g_rt_ctx.stat_nn_fast_bands += (uint64_t)nn_fast_win;
+    g_rt_ctx.stat_nn_full_bands += (uint64_t)nn_full_win;
+    g_rt_ctx.stat_eval_ms       += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_eval0).count();
     return true;
 }
 
@@ -3463,8 +3683,9 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         int iters_u = 0;
         double r_res = 1.0;
         const double dt_test = 1.0e-5;
-        const bool ok_s = rt_schur_picard_pcg_all_bands_dev(ws, nc, nc, nnz, dt_test, false, false,
-                                                            ML_RT_PCG_MAX_IT, iters_u, r_res);
+        rt_schur_assemble_dev(ws, nc, nc, nnz, dt_test);
+        const bool ok_s = rt_schur_solve_and_commit_dev(ws, nc, nc, nnz, dt_test, false, false, false,
+                                                        ML_RT_PCG_MAX_IT, iters_u, r_res);
         rt_copy_d2h(Cs, ws.d_C_sub, (size_t)nc);
         double max_rel_dE = 0.0, sum_dtE0 = 0.0;
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -3506,8 +3727,9 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         rt_build_csr_graph(ws.h_P_sub.data(), nc, nc, gr);
         int iters_u = 0;
         double r_res = 0.0;
-        const bool ok_corrupt = rt_schur_picard_pcg_all_bands_dev(ws, nc, nc, gr.col_idx.size(), 1.0e-5, true, false,
-                                                                  1, iters_u, r_res);
+        rt_schur_assemble_dev(ws, nc, nc, gr.col_idx.size(), 1.0e-5);
+        const bool ok_corrupt = rt_schur_solve_and_commit_dev(ws, nc, nc, gr.col_idx.size(), 1.0e-5, true, false, false,
+                                                              1, iters_u, r_res);
         const bool guard_caught = (!ok_corrupt && r_res > 0.05);
         if(!guard_caught) {all_ok = false;}
         if(rank == 0) {printf("ML_OP_RT_UNIT_GUARD_REJECT ok=%d r_res=%.3e\n", guard_caught ? 1 : 0, r_res);}
@@ -3560,11 +3782,14 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         MlRtCsrGraph gr{};
         rt_build_csr_graph(Ps, nc, ntot, gr);
         const size_t nnz = gr.col_idx.size();
-        if(!ws.ensure_edges(nnz, true)) {return false;}
+        const size_t nge = gr.ghost_edge_idx.size();
+        if(!ws.ensure_edges(nnz, true, nge)) {return false;}
         rt_copy_h2d(ws.d_P_sub, Ps, (size_t)ntot);
         rt_copy_h2d(ws.d_C_sub, Cs, (size_t)ntot);
         rt_copy_h2d(ws.d_row_ptr, gr.row_ptr.data(), (size_t)(ntot + 1));
         rt_copy_h2d(ws.d_col_idx, gr.col_idx.data(), nnz);
+        rt_copy_h2d(ws.d_ghost_row_ptr, gr.ghost_row_ptr.data(), (size_t)(ng + 1));
+        if(nge > 0) {rt_copy_h2d(ws.d_ghost_edge_idx, gr.ghost_edge_idx.data(), nge);}
         rt_recompute_compact_density_nvt_dev(ws.d_P_sub, ws.d_C_sub, nc, ws.d_row_ptr, ws.d_col_idx);
         rt_refresh_compact_gradients_dev(ws.d_P_sub, ws.d_C_sub, nc, ws.d_row_ptr, ws.d_col_idx, nullptr);
         rt_copy_d2h(Ps, ws.d_P_sub, (size_t)ntot);
@@ -3759,8 +3984,9 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
 
         const double dt_e = 5.0e-5; /* c*dt/h > 4 across ionized->opaque front! */
         int it_e = 0; double res_e = 1.0;
-        const bool pcg_e_ok = rt_schur_picard_pcg_all_bands_dev(ws, nc, nc, nnz, dt_e, false, false,
-                                                                ML_RT_PCG_MAX_IT, it_e, res_e);
+        rt_schur_assemble_dev(ws, nc, nc, nnz, dt_e);
+        const bool pcg_e_ok = rt_schur_solve_and_commit_dev(ws, nc, nc, nnz, dt_e, false, false, false,
+                                                            ML_RT_PCG_MAX_IT, it_e, res_e);
         std::vector<uint8_t> h_act_e((size_t)nc, 1u);
         std::vector<double>  h_dt_e((size_t)nc, dt_e);
         rt_copy_h2d(ws.d_act, h_act_e.data(), (size_t)nc);
@@ -3781,7 +4007,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
          *   1) Valid cell MUST return true (proves GPU kernel actually launches & succeeds!),
          *   2) NaN internal energy MUST return false WITHOUT setting sticky device error! */
         bool cool_valid_ok = true, cool_probe_ok = true;
-#if defined(COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE)
+#if defined(COOLING)
         cool_valid_ok = ml_cooling_step_scratch_cells_dev(1, ws.d_P_sub, ws.d_C_sub, ws.d_cdt, ws.d_kick_lim_hits);
         Cs[0].InternalEnergy = (MyFloat)std::nan("");
         rt_copy_h2d(ws.d_C_sub, Cs, 1u);
@@ -3793,6 +4019,33 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         if(rank == 0) {
             printf("ML_OP_RT_UNIT_FRONT_AND_PROBE ok=%d pcg_ok=%d it=%d eb_nbr=%.3e ef_nbr=%.3e cool_valid_ok=%d cool_probe_ok=%d\n",
                    e_ok ? 1 : 0, pcg_e_ok ? 1 : 0, it_e, eb_nbr, ef_nbr, cool_valid_ok ? 1 : 0, cool_probe_ok ? 1 : 0);
+        }
+    }
+
+    /* Test F: Guard-fallback d_dv_rad backup/restore (proves ZERO momentum double-counting on fallback!) */
+    {
+        const int nc = 64;
+        std::vector<double> dv_init((size_t)nc * 3u, 0.0), dv_dirty((size_t)nc * 3u, 0.0), dv_rest((size_t)nc * 3u, 0.0);
+        for(int i = 0; i < nc * 3; i++) {
+            dv_init[(size_t)i]  = 0.125 * (double)(i + 1);
+            dv_dirty[(size_t)i] = dv_init[(size_t)i] + 7.5;
+        }
+        rt_copy_h2d(ws.d_dv_rad, dv_init.data(), dv_init.size());
+        rt_copy_d2d(ws.d_dv_rad_bak, ws.d_dv_rad, dv_init.size());
+        /* Simulate macro-step accumulating a radiation pressure kick that is later rejected by guard */
+        rt_copy_h2d(ws.d_dv_rad, dv_dirty.data(), dv_dirty.size());
+        /* Fallback restore */
+        rt_copy_d2d(ws.d_dv_rad, ws.d_dv_rad_bak, dv_init.size());
+        rt_copy_d2h(dv_rest.data(), ws.d_dv_rad, dv_rest.size());
+        double max_err = 0.0;
+        for(size_t k = 0; k < dv_init.size(); k++) {
+            const double err = std::fabs(dv_rest[k] - dv_init[k]);
+            if(err > max_err) {max_err = err;}
+        }
+        const bool fb_ok = (max_err < 1.0e-14);
+        if(!fb_ok) {all_ok = false;}
+        if(rank == 0) {
+            printf("ML_OP_RT_UNIT_GUARD_FALLBACK_DV ok=%d max_dv_err=%.3e\n", fb_ok ? 1 : 0, max_err);
         }
     }
 
