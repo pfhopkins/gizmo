@@ -12,10 +12,12 @@
  *      momentum-space bin-to-bin spectral evolution, multi-bin adiabatic,
  *      and streaming losses) + exact native streaming gas heating (`du_cr_heat`);
  *   2. GPU-resident batched Mimetic D^T W D purely field-aligned (`k_perp = 0`)
- *      implicit transport over interior core-core faces on midpoint/end-of-window
- *      positions, with scale-invariant PCG convergence/breakdown checks,
- *      deterministic double-buffered Jacobi donor positivity scaling, and
- *      field-aligned M1 flux reconstruction clipped to `c_red * E`;
+ *      implicit transport over interior core-core faces on consistent start-of-
+ *      window (`t0`) geometry matching `NV_T`, `KernelRadius`, and `Bfield`,
+ *      with live native `CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients`,
+ *      scale-invariant PCG convergence/breakdown checks, deterministic
+ *      double-buffered Jacobi donor positivity scaling, and field-aligned M1
+ *      flux reconstruction clipped to `c_red * E`;
  *   3. Fail-closed dynamical CR-pressure & acceleration gate (`P_CR / P_th` and
  *      `|grad P_CR / rho| * dt / v`), `CRShock` & `Sink_CR` discrete-event
  *      fences, comoving unit guard, pre-validated zero-partial-write commit,
@@ -43,6 +45,7 @@ struct MlCrWindowResult {
     double                     max_donor_bind = 0.0;
     double                     dE_cr_loc      = 0.0;
     double                     dE_cr_glob     = 0.0;
+    double                     dE_adiab_glob  = 0.0;
     double                     dE_heat_glob   = 0.0;
     std::vector<MlParticleKey> core_keys;    /* [n_local_gas]: key-verified commit guard */
     std::vector<double>        cr_e_new;     /* [n_local_gas * n_bins]: evolved extensive CR energy */
@@ -58,19 +61,20 @@ void ml_op_cr_get_stats(uint64_t *calls, uint64_t *vetoes, uint64_t *pcg_iters_t
                         double *max_rel_res_seen, double *eval_ms);
 
 /* Collective pre-projection full-spectrum CR super-step solve.
- * core_pos_end: optional [n_core_gas_loc * 3] end-of-window positions (falls back to P[i].Pos if null).
- * core_rho_end: optional [n_core_gas_loc] end-of-window densities (falls back to CellP[i].Density if null). */
+ * Uses consistent start-of-window (t0) geometry (Pos, h, NV_T, Bfield).
+ * core_rho_end: optional [n_core_gas_loc] gas-operator end-of-window densities (falls back to CellP[i].Density if null). */
 bool ml_op_cr_solve_window_collective(MPI_Comm comm,
                                       double dt_w,
                                       const int *core_gas_idx, int n_core_gas_loc,
-                                      const double *core_pos_end,
                                       const double *core_rho_end,
                                       MlCrWindowResult &res_out);
 
-/* Pre-kick feasibility & full key/finiteness pre-validation BEFORE any P/CellP write. */
+/* Pre-kick feasibility & full key/finiteness/per-cell-deficit pre-validation BEFORE any P/CellP write. */
 bool ml_op_cr_prevalidate_commit(const int *p_idx, int ng,
                                  const MlCrWindowResult *cr_res,
                                  int n_bins,
+                                 const MlCrossCutKey *cc_keys, int n_cc_keys,
+                                 const double *cc_cell_e_glob,
                                  const double *cr_e_cross_bin_glob,
                                  const double *cr_n_cross_bin_glob,
                                  double m_gas_committed_glob,

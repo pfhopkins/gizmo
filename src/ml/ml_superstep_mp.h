@@ -76,6 +76,7 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     defined(RT_RADPRESSURE_IN_HYDRO) || defined(EOS_TRUELOVE_PRESSURE) || \
     defined(TRUELOVE_CRITERION_PRESSURE) || defined(EOS_GMC_BAROTROPIC) || \
     defined(HYDRO_MULTIFLUID) || defined(EOS_SUBSTELLAR_ISM) || defined(EOS_CHEMISTRY_PROVIDES_GAMMA) || \
+    defined(EOS_GAMMA_VARIABLE) || \
     (defined(EOS_GENERAL) && !defined(COOL_MOLECFRAC_NONEQM) && !defined(COSMIC_RAY_FLUID))
     f.eos_general = true;
 #endif

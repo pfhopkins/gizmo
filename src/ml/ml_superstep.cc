@@ -945,11 +945,11 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
     std::vector<double> rec_cr_n_glob_apply;
     double rec_cr_mgas_glob = 0.0;
     std::vector<int> rec_cr_gas_idx;
-    if(from_props && c->open_cr_res.valid && std::isfinite(c->open_cr_res.dE_cr_glob)) {
-        e_work_eff -= c->open_cr_res.dE_cr_glob;
-        if(std::isfinite(c->open_cr_res.dE_heat_glob)) {
-            e_work_eff -= c->open_cr_res.dE_heat_glob;
-        }
+    if(from_props && c->open_cr_res.valid && std::isfinite(c->open_cr_res.dE_adiab_glob)) {
+        /* Charge ONLY conservative adiabatic gas<->CR work (NEVER radiative CR losses L,
+         * which leave the system just like Q_cool, and never streaming heat H which is
+         * applied separately onto CellP[].InternalEnergy after projection!). */
+        e_work_eff -= c->open_cr_res.dE_adiab_glob;
     } else if(!from_props && c->rec_cr_valid && N_CR_PARTICLE_BINS > 0) {
         const int nb_cr = N_CR_PARTICLE_BINS;
         std::vector<double> loc_rc((size_t)(2 * nb_cr + 1), 0.0), glob_rc((size_t)(2 * nb_cr + 1), 0.0);
@@ -1387,11 +1387,13 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
                 c->cc_cr_cell_n_glob.clear();
             }
 
-            /* Collective pre-validation of all CR keys, sizes, finiteness & feasibility BEFORE any P/CellP write */
+            /* Collective pre-validation of all CR keys, sizes, finiteness & per-cell feasibility BEFORE any P/CellP write */
             int loc_cr_ok = ml_op_cr_prevalidate_commit(
                 cr_val_idx.empty() ? nullptr : cr_val_idx.data(), (int)cr_val_idx.size(),
                 c->open_cr_res.valid ? &c->open_cr_res : nullptr,
                 nb_cr,
+                c->cc_keys_uvm, c->cc_keys_cnt,
+                c->cc_cr_cell_e_glob.empty() ? nullptr : c->cc_cr_cell_e_glob.data(),
                 c->cc_cr_glob.data(), c->cc_cr_n_glob.data(),
                 c->open_m_gas_cr_committed, c->open_ecr_committed.data()) ? 1 : 0;
             int glob_cr_ok = 0;
@@ -2494,6 +2496,35 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     ss_mp_close_metal_ledger_replay(c, c->open_ti_end, /*is_commit=*/true);
     ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/true, c->open_ti_end);
     if(c->window_has_gas) {
+#if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
+        /* Apply CR commit BEFORE EOS/cooling refresh so Pressure, SoundSpeed, and
+         * cooling state reflect the updated CosmicRayEnergy[] and streaming du_cr_heat! */
+        if(!ml_op_cr_apply_window_commit(
+                committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
+                (int)committed_gas_idx.size(),
+                c->open_cr_res.valid ? &c->open_cr_res : nullptr,
+                c->cc_keys_uvm, c->cc_keys_cnt,
+                c->cc_cr_cell_e_glob.empty() ? nullptr : c->cc_cr_cell_e_glob.data(),
+                c->cc_cr_cell_n_glob.empty() ? nullptr : c->cc_cr_cell_n_glob.data(),
+                c->cc_cr_glob.empty() ? nullptr : c->cc_cr_glob.data(),
+                c->cc_cr_n_glob.empty() ? nullptr : c->cc_cr_n_glob.data(),
+                c->open_m_gas_cr_committed,
+                c->open_ecr_committed.empty() ? nullptr : c->open_ecr_committed.data())) {
+            return false;
+        }
+        for(int ci : committed_gas_idx) {
+            refresh_eos_and_project(ci, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+        }
+        std::fill(c->cc_cr_glob.begin(), c->cc_cr_glob.end(), 0.0);
+        std::fill(c->cc_cr_n_glob.begin(), c->cc_cr_n_glob.end(), 0.0);
+        std::fill(c->cc_cr_accum_tot.begin(), c->cc_cr_accum_tot.end(), 0.0);
+        std::fill(c->cc_cr_n_accum_tot.begin(), c->cc_cr_n_accum_tot.end(), 0.0);
+        std::fill(c->cc_cr_cell_e_accum.begin(), c->cc_cr_cell_e_accum.end(), 0.0);
+        std::fill(c->cc_cr_cell_n_accum.begin(), c->cc_cr_cell_n_accum.end(), 0.0);
+        c->cc_cr_cell_e_glob.clear();
+        c->cc_cr_cell_n_glob.clear();
+        c->open_cr_res = MlCrWindowResult{};
+#endif
 #ifdef COOLING
         if(!committed_gas_idx.empty()) {
             ml_cooling_refresh_cells((int)committed_gas_idx.size(), committed_gas_idx.data());
@@ -2523,30 +2554,6 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
         for(int q = 0; q < 4; q++) {c->cc_mhd_glob[q] = 0.0; c->cc_mhd_accum_tot[q] = 0.0;}
         c->open_mhd_cc_demag_glob = 0.0;
         c->open_mhd_res = MlMhdWindowResult{};
-#endif
-#if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
-        if(!ml_op_cr_apply_window_commit(
-                committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
-                (int)committed_gas_idx.size(),
-                c->open_cr_res.valid ? &c->open_cr_res : nullptr,
-                c->cc_keys_uvm, c->cc_keys_cnt,
-                c->cc_cr_cell_e_glob.empty() ? nullptr : c->cc_cr_cell_e_glob.data(),
-                c->cc_cr_cell_n_glob.empty() ? nullptr : c->cc_cr_cell_n_glob.data(),
-                c->cc_cr_glob.empty() ? nullptr : c->cc_cr_glob.data(),
-                c->cc_cr_n_glob.empty() ? nullptr : c->cc_cr_n_glob.data(),
-                c->open_m_gas_cr_committed,
-                c->open_ecr_committed.empty() ? nullptr : c->open_ecr_committed.data())) {
-            return false;
-        }
-        std::fill(c->cc_cr_glob.begin(), c->cc_cr_glob.end(), 0.0);
-        std::fill(c->cc_cr_n_glob.begin(), c->cc_cr_n_glob.end(), 0.0);
-        std::fill(c->cc_cr_accum_tot.begin(), c->cc_cr_accum_tot.end(), 0.0);
-        std::fill(c->cc_cr_n_accum_tot.begin(), c->cc_cr_n_accum_tot.end(), 0.0);
-        std::fill(c->cc_cr_cell_e_accum.begin(), c->cc_cr_cell_e_accum.end(), 0.0);
-        std::fill(c->cc_cr_cell_n_accum.begin(), c->cc_cr_cell_n_accum.end(), 0.0);
-        c->cc_cr_cell_e_glob.clear();
-        c->cc_cr_cell_n_glob.clear();
-        c->open_cr_res = MlCrWindowResult{};
 #endif
         c->cc_rad_prepared = 0;
     }
@@ -8715,32 +8722,40 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         {
             g_ss_ctx.open_cr_res = MlCrWindowResult{};
             std::vector<int> cr_gas_idx;
-            std::vector<double> cr_pos_end;
             std::vector<double> cr_rho_end;
             const size_t n_mem_c = g_ss_ctx.member_indices.size();
             cr_gas_idx.reserve(n_mem_c);
-            cr_pos_end.reserve(n_mem_c * 3u);
             cr_rho_end.reserve(n_mem_c);
-            const bool have_end_c = (g_ss_ctx.open_props_local.size() == n_mem_c);
+            const bool has_vslab = (g_ss_ctx.mp_gas_state.gas_disk_vert &&
+                                    g_ss_ctx.mp_gas_state.vert_slab.valid &&
+                                    g_ss_ctx.mp_gas_state.vert_slab.n_shells > 0);
+            const MlSsDiskVertSlab &vs_cr = g_ss_ctx.mp_gas_state.vert_slab;
+            const double dlr_cr = (has_vslab && vs_cr.n_shells > 1)
+                                ? ((vs_cr.lr_max - vs_cr.lr_min) / (double)(vs_cr.n_shells - 1)) : 1.0;
             for(size_t k = 0; k < n_mem_c; k++) {
                 const int i = g_ss_ctx.member_indices[k];
                 if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
                 cr_gas_idx.push_back(i);
-                if(have_end_c) {
-                    cr_pos_end.push_back(g_ss_ctx.open_props_local[k].x1[0]);
-                    cr_pos_end.push_back(g_ss_ctx.open_props_local[k].x1[1]);
-                    cr_pos_end.push_back(g_ss_ctx.open_props_local[k].x1[2]);
-                } else {
-                    cr_pos_end.push_back((double)P[i].Pos[0]);
-                    cr_pos_end.push_back((double)P[i].Pos[1]);
-                    cr_pos_end.push_back((double)P[i].Pos[2]);
+                double rho_e = (double)CellP[i].Density;
+                if(has_vslab) {
+                    const double dx = (double)P[i].Pos[0] - g_ss_ctx.open_cert_center[0];
+                    const double dy = (double)P[i].Pos[1] - g_ss_ctx.open_cert_center[1];
+                    const double dz = (double)P[i].Pos[2] - g_ss_ctx.open_cert_center[2];
+                    const double r_p = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    int sb = 0;
+                    if(vs_cr.n_shells > 1 && dlr_cr > 0.0 && r_p > 1.0e-30) {
+                        const double f = (std::log(r_p) - vs_cr.lr_min) / dlr_cr;
+                        sb = std::max(0, std::min(vs_cr.n_shells - 1, (int)std::llround(f)));
+                    }
+                    if(vs_cr.H0[sb] > 1.0e-30 && vs_cr.H1[sb] > 1.0e-30) {
+                        rho_e *= (vs_cr.H0[sb] / vs_cr.H1[sb]);
+                    }
                 }
-                cr_rho_end.push_back((double)CellP[i].Density);
+                cr_rho_end.push_back(rho_e);
             }
             const bool cr_ok = ml_op_cr_solve_window_collective(
                 MPI_COMM_WORLD, dt_phys,
                 cr_gas_idx.empty() ? nullptr : cr_gas_idx.data(), (int)cr_gas_idx.size(),
-                cr_pos_end.empty() ? nullptr : cr_pos_end.data(),
                 cr_rho_end.empty() ? nullptr : cr_rho_end.data(),
                 g_ss_ctx.open_cr_res);
             if(!cr_ok) {
