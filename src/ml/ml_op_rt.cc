@@ -1066,11 +1066,11 @@ static void rt_apply_compact_source_injection_dev(struct particle_data *d_P,
             const double vx0 = (double)d_P[j].Vel[0];
             const double vy0 = (double)d_P[j].Vel[1];
             const double vz0 = (double)d_P[j].Vel[2];
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
             double e_pre_src[N_RT_FREQ_BINS];
-            for(int k = 0; k < N_RT_FREQ_BINS; k++) {
-                e_pre_src[k] = (double)d_C[j].Rad_E_gamma[k];
-                d_C[j].Rad_Je[k] = 0;
-            }
+            for(int k = 0; k < N_RT_FREQ_BINS; k++) {e_pre_src[k] = (double)d_C[j].Rad_E_gamma[k];}
+#endif
+            for(int k = 0; k < N_RT_FREQ_BINS; k++) {d_C[j].Rad_Je[k] = 0;}
             for(int s = 0; s < n_src; s++) {
                 RtSrcLocalIn loc = d_src_locs[s];
                 if(!(loc.KernelSum_Around_RT_Source > 0.0) || !(loc.KernelRadius > 0.0)) {continue;}
@@ -1769,7 +1769,8 @@ static void rt_build_neural_warm_start_dev(MlRtDevWs &ws,
             const double hj = rt_fmax(1.0e-30, (double)d_P[j].Get_Particle_Size() * All.cf_atime);
             const double rj = rt_fmax(1.0e-30, (double)d_C[j].Density * All.cf_a3inv);
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                d_cell_lu[(size_t)kf * (size_t)n_tot + (size_t)j]  = log(rt_fmax(1.0e-30, (double)d_C[j].Rad_E_gamma[kf]) / Vj + 1.0e-30);
+                const double e_src = rt_fmax(0.0, (double)d_C[j].Rad_Je[kf]) * dt_macro;
+                d_cell_lu[(size_t)kf * (size_t)n_tot + (size_t)j]  = log(rt_fmax(1.0e-30, (double)d_C[j].Rad_E_gamma[kf] + e_src) / Vj + 1.0e-30);
                 d_cell_tau[(size_t)kf * (size_t)n_tot + (size_t)j] = hj * rt_fmax(0.0, (double)d_C[j].Rad_Kappa[kf]) * rj;
             }
         });
@@ -1786,7 +1787,8 @@ static void rt_build_neural_warm_start_dev(MlRtDevWs &ws,
             const int p0 = d_row_ptr[i], p1 = d_row_ptr[i + 1];
 
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                const double e_i   = rt_fmax(1.0e-30, (double)d_C[i].Rad_E_gamma[kf]);
+                const double e_src_i = rt_fmax(0.0, (double)d_C[i].Rad_Je[kf]) * dt_macro;
+                const double e_i   = rt_fmax(1.0e-30, (double)d_C[i].Rad_E_gamma[kf] + e_src_i);
                 const double u_i   = e_i / V_i;
                 const double lu_i  = d_cell_lu[(size_t)kf * (size_t)n_tot + (size_t)i];
                 const double tau_i = d_cell_tau[(size_t)kf * (size_t)n_tot + (size_t)i];
@@ -2306,7 +2308,8 @@ static void rt_extract_nn_features(int i, int kf,
     const double V_i = std::max(1.0e-30, (double)P_sub[i].Mass / std::max(1.0e-30, (double)C_sub[i].Density));
     const double h_i = std::max(1.0e-30, (double)P_sub[i].Get_Particle_Size() * All.cf_atime);
     const double rho_i = std::max(1.0e-30, (double)C_sub[i].Density * All.cf_a3inv);
-    const double e_i = std::max(1.0e-30, (double)C_sub[i].Rad_E_gamma[kf]);
+    const double e_src_i = std::max(0.0, (double)C_sub[i].Rad_Je[kf]) * dt_macro;
+    const double e_i = std::max(1.0e-30, (double)C_sub[i].Rad_E_gamma[kf] + e_src_i);
     const double u_i = e_i / V_i;
     const double kap_i = std::max(0.0, (double)C_sub[i].Rad_Kappa[kf]);
     const double tau_i = h_i * kap_i * rho_i;
@@ -2316,7 +2319,8 @@ static void rt_extract_nn_features(int i, int kf,
     for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
         const int j = g.col_idx[(size_t)p];
         const double V_j = std::max(1.0e-30, (double)P_sub[j].Mass / std::max(1.0e-30, (double)C_sub[j].Density));
-        const double u_j = std::max(1.0e-30, (double)C_sub[j].Rad_E_gamma[kf]) / V_j;
+        const double e_src_j = std::max(0.0, (double)C_sub[j].Rad_Je[kf]) * dt_macro;
+        const double u_j = std::max(1.0e-30, (double)C_sub[j].Rad_E_gamma[kf] + e_src_j) / V_j;
         const double lu = log(u_j + 1.0e-30);
         sum_log_u += lu;
         if(lu > max_log_u) {max_log_u = lu;}
@@ -2959,7 +2963,8 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
                             const size_t row = (size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf;
                             rt_extract_nn_features(i, kf, h_P, h_C, graph, h_src_rates, dt_m,
                                                    &km_X_pre[row * (size_t)ML_RT_NN_IN]);
-                            km_u0[row] = std::max(1.0e-30, (double)h_C[i].Rad_E_gamma[kf]) / V_i;
+                            const double e_eff0 = std::max(1.0e-30, (double)h_C[i].Rad_E_gamma[kf] + std::max(0.0, (double)h_C[i].Rad_Je[kf]) * dt_m);
+                            km_u0[row] = e_eff0 / V_i;
                         }
                     });
                 }
