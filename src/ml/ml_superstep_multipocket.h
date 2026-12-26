@@ -1904,6 +1904,44 @@ static double cf_compute_rms_diff_collective(const std::vector<MlCfMemberState> 
     return std::max({ex, ev, eu, er});
 }
 
+/* Invalidate any pending CoreFlow gas shadow window whose tracked member keys overlap a newly
+ * opened super-step window (primary orbital or another CoreFlow pocket), guaranteeing gas shadow
+ * verification NEVER credits a super-stepped endpoint as native GIZMO MFM ground truth! */
+static void cf_invalidate_shadows_overlapping_keys(const std::vector<MlParticleKey> &cand_keys,
+                                                   int skip_slot = -1)
+{
+    bool any_pend = false;
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(r != skip_slot && g_cf_pockets[r].shadow_pending) {any_pend = true; break;}
+    }
+    if(!any_pend) {return;}
+    struct ShKHash {
+        size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
+    };
+    int ov_loc[ML_CF_MAX_POCKETS] = {0}, ov_any[ML_CF_MAX_POCKETS] = {0};
+    if(!cand_keys.empty()) {
+        std::unordered_map<MlParticleKey, uint8_t, ShKHash> cset;
+        cset.reserve(cand_keys.size() * 2u + 8u);
+        for(const auto &k : cand_keys) {cset[k] = 1u;}
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            if(r == skip_slot || !g_cf_pockets[r].shadow_pending) {continue;}
+            for(const auto &sk : g_cf_pockets[r].shadow_keys) {
+                if(cset.find(sk) != cset.end()) {ov_loc[r] = 1; break;}
+            }
+        }
+    }
+    MPI_Allreduce(ov_loc, ov_any, ML_CF_MAX_POCKETS, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(ov_any[r] != 0) {
+            CfPocketCtx &pc = g_cf_pockets[r];
+            pc.shadow_pending = false;
+            pc.shadow_keys.clear();
+            pc.shadow_open_states.clear();
+            pc.shadow_m1_pred.clear();
+        }
+    }
+}
+
 /* Iterative O(1)-byte collective disjoint multi-pocket discovery & step driver.
  * Excludes any candidate overlapping an already-open primary pocket (x_p0, r_p0)
  * or any already-open / already-accepted core-flow pocket. */
@@ -2315,6 +2353,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * In Mode 1, also reject mixed pockets with 0 < n_gas < 32 (structurally unable to satisfy
          * ml_op_core_flow's 32-row thermal training threshold); Modes 2 & 3 admit valid mixed pockets. */
         excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME)
+        /* Keep gas cohorts on native stepping when Volume_ExplicitInt/Density_ExplicitInt is authoritative
+         * in kick_functions.h:745 so CoreFlow never commits density that the next native step discards. */
+        if(glob_cnts[1] > 0) {continue;}
+#endif
         if(glob_cnts[0] < 32 || glob_cnts[0] > ML_CF_MAX_MEMBERS || glob_cnts[2] > 0 || !(glob_m[0] > 0.0) ||
            (mode == 1 && glob_cnts[1] > 0 && glob_cnts[1] < 32)) {
             continue;
@@ -3015,6 +3058,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         /* Arm per-pocket membership & suppression flags (0 bytes in P/CellP; masks already pre-sized
          * at full-particle layout refresh & verified collectively before discovery — zero sparse NumPart resize!) */
         pc.window_open   = 1;
+        cf_invalidate_shadows_overlapping_keys(pc.member_keys, r);
         pc.pending_b_cut = b_cut;
         pc.opening_supp_idx.clear();
         pc.opening_supp_idx.reserve(pc.member_indices.size());

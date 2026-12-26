@@ -8514,6 +8514,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
 
     g_ss_ctx.window_open           = 1;
+    ml_ss_mp_coord::cf_invalidate_shadows_overlapping_keys(g_ss_ctx.member_keys);
     g_ss_ctx.cross_cut_contact     = 0;
     g_ss_ctx.staged_dp_close_valid = 0;
     g_ss_ctx.open_props_projected  = 0;

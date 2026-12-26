@@ -901,10 +901,9 @@ static void ml_rt_hook_after_solve_dev(void *ctx_ptr, const RtImplicitDevView *d
         int ws_all = 0;
         MPI_Allreduce(&ws_loc, &ws_all, 1, MPI_INT, MPI_LAND, comm);
         if(!ws_all) {return;}
-        /* Entering a new segment means the previous segment passed the collective Schur guard:
-         * commit its staged teacher rows before collecting rows for dv->seg_idx. */
         if(ctx->seg_teach_idx != dv->seg_idx) {
-            ctx->flush_staged_seg_teach();
+            ctx->seg_teach_X.clear();
+            ctx->seg_teach_Y.clear();
             ctx->seg_teach_idx = dv->seg_idx;
         }
         if(!ctx->win_have_hops || ctx->win_hop_seg != dv->seg_idx || ctx->win_hop_km != dv->k_macro_idx) {
@@ -917,14 +916,23 @@ static void ml_rt_hook_after_solve_dev(void *ctx_ptr, const RtImplicitDevView *d
     }
 }
 
+static void ml_rt_hook_on_segment_guard(void *ctx_ptr, int seg_idx, bool guard_ok)
+{
+    MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
+    if(ctx->seg_teach_idx != seg_idx) {return;}
+    if(guard_ok) {
+        ctx->flush_staged_seg_teach();
+    } else {
+        ctx->seg_teach_X.clear();
+        ctx->seg_teach_Y.clear();
+        ctx->seg_teach_idx = -1;
+    }
+}
+
 static void ml_rt_hook_on_guard_fallback(void *ctx_ptr, bool was_warm)
 {
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
     ctx->stat_guard_fallbacks++;
-    /* Discard teacher rows staged from the guard-rejected Schur segment so RT never trains on them! */
-    ctx->seg_teach_X.clear();
-    ctx->seg_teach_Y.clear();
-    ctx->seg_teach_idx = -1;
     if(was_warm) {
         ctx->rejected_gen      = ctx->verified_gen;
         ctx->published         = 0;
@@ -1129,6 +1137,7 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         hooks.prepare_window    = ml_rt_hook_prepare_window;
         hooks.predict_warm_dev  = ml_rt_hook_predict_warm_dev;
         hooks.after_solve_dev   = ml_rt_hook_after_solve_dev;
+        hooks.on_segment_guard  = ml_rt_hook_on_segment_guard;
         hooks.on_guard_fallback = ml_rt_hook_on_guard_fallback;
         hooks.finish_window     = ml_rt_hook_finish_window;
         hooks_ptr               = &hooks;

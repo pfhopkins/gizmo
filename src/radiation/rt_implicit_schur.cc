@@ -2928,6 +2928,9 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
             int loc_guard_ok = (all_bands_ok && max_rel_res <= 0.01 && max_fl_frac <= RT_IMP_FLOOR_MAX_FRAC) ? 1 : 0;
             int glob_guard_ok = 0;
             MPI_Allreduce(&loc_guard_ok, &glob_guard_ok, 1, MPI_INT, MPI_LAND, comm);
+            if(warm_hooks && warm_hooks->on_segment_guard) {
+                warm_hooks->on_segment_guard(warm_hooks->ctx, seg, glob_guard_ok != 0);
+            }
             if(!glob_guard_ok) {
                 g_rt_imp_ctx.stat_guard_fallbacks++;
                 if(warm_hooks && warm_hooks->on_guard_fallback) {
