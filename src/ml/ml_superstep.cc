@@ -188,6 +188,7 @@ struct MlSsLiveCtx
     int64_t                  open_ti_end   = 0;
     double                   open_dt_phys  = 0.0;
     ml_ss_mp::ComovingWindowFrame open_cosmo{};
+    ml_ss_mp::ComovingWindowFrame rec_cosmo{};
     double                   open_r_cut    = 1.0;
     double                   open_m_core   = 1.0;
     double                   open_m_gas_committed = 0.0;
@@ -856,24 +857,26 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
     std::vector<double> x0_flat(n_local * 3u, 0.0), v0_flat(n_local * 3u, 0.0);
     std::vector<double> x1_flat(n_local * 3u, 0.0), v1_flat(n_local * 3u, 0.0);
 
+    const ml_ss_mp::ComovingWindowFrame &cf_proj = from_props ? c->open_cosmo : c->rec_cosmo;
+    const double *vc1_proj_frame = from_props ? c->open_prop_vc1 : c->rec_v_c_s;
     for(size_t k = 0; k < n_local; k++) {
         const MlSsMemberSnap &sn = c->open_snaps_local[k];
         const int i = from_props ? c->open_props_local[k].p_idx : c->member_indices[k];
         m_arr[k]  = (double)P[i].Mass;
-        const double a0_s = c->open_cosmo.active ? c->open_cosmo.a0 : 1.0;
-        const double a1_s = c->open_cosmo.active ? c->open_cosmo.a1 : 1.0;
+        const double a0_s = cf_proj.active ? cf_proj.a0 : 1.0;
+        const double a1_s = cf_proj.active ? cf_proj.a1 : 1.0;
         h0_arr[k] = ((sn.soft_h > 0.0) ? sn.soft_h : (double)ForceSoftening_KernelRadius(i)) * a0_s;
         h1_arr[k] = (double)ForceSoftening_KernelRadius(i) * a1_s;
         pt_arr[k] = sn.ptype;
         g_arr[k]  = sn.is_gas;
         bh_arr[k] = sn.is_bh;
-        if(c->open_cosmo.active) {
+        if(cf_proj.active) {
             double dx0c[3] = {sn.pos[0] - c->open_x_com[0], sn.pos[1] - c->open_x_com[1], sn.pos[2] - c->open_x_com[2]};
             ss_wrap_delta(dx0c[0], dx0c[1], dx0c[2]);
             const double du0c[3] = {sn.vel[0] - c->open_v_com[0], sn.vel[1] - c->open_v_com[1], sn.vel[2] - c->open_v_com[2]};
             double dr0p[3], dv0p[3];
-            c->open_cosmo.code_to_phys_pos(dx0c, dr0p);
-            c->open_cosmo.code_to_phys_vel(du0c, dr0p, dv0p);
+            cf_proj.code_to_phys_pos(dx0c, dr0p);
+            cf_proj.code_to_phys_vel(du0c, dr0p, dv0p);
             for(int d = 0; d < 3; d++) {
                 x0_flat[3u * k + (size_t)d] = dr0p[d];
                 v0_flat[3u * k + (size_t)d] = dv0p[d];
@@ -898,14 +901,13 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
             u1_arr[k]  = (sn.is_gas && P[i].Type == 0) ? (double)CellP[i].InternalEnergy : 0.0;
             duc_arr[k] = (k < c->rec_du_cool_local.size()) ? c->rec_du_cool_local[k] : 0.0;
         }
-        if(c->open_cosmo.active) {
+        if(cf_proj.active) {
             double dx1c[3] = {x1_raw[0] - x_c1[0], x1_raw[1] - x_c1[1], x1_raw[2] - x_c1[2]};
             ss_wrap_delta(dx1c[0], dx1c[1], dx1c[2]);
-            double u_c1_est[3] = {c->open_prop_vc1[0], c->open_prop_vc1[1], c->open_prop_vc1[2]};
             for(int d = 0; d < 3; d++) {
-                const double dr1p = c->open_cosmo.a1 * dx1c[d];
+                const double dr1p = cf_proj.a1 * dx1c[d];
                 x1_flat[3u * k + (size_t)d] = dr1p;
-                v1_flat[3u * k + (size_t)d] = (v1_raw[d] - u_c1_est[d]) / c->open_cosmo.a1 + c->open_cosmo.H1 * dr1p;
+                v1_flat[3u * k + (size_t)d] = (v1_raw[d] - vc1_proj_frame[d]) / cf_proj.a1 + cf_proj.H1 * dr1p;
             }
         } else {
             for(int d = 0; d < 3; d++) {
@@ -1021,9 +1023,9 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         u1_arr.empty() ? nullptr : u1_arr.data(),
         w1_arr.empty() ? nullptr : w1_arr.data(),
         duc_arr.empty() ? nullptr : duc_arr.data(),
-        c->open_cosmo.active ? zero_com : c->open_x_com,
-        c->open_cosmo.active ? zero_com : c->open_v_com,
-        c->open_cosmo.active ? zero_com : x_c1,
+        cf_proj.active ? zero_com : c->open_x_com,
+        cf_proj.active ? zero_com : c->open_v_com,
+        cf_proj.active ? zero_com : x_c1,
         p_rec_eff, e_work_eff,
         /*axisym_z=*/(c->mp_state.axisym_z != 0 && c->window_continuous_gas_cut == 0),
         (double)All.MinEgySpec, MPI_COMM_WORLD,
@@ -1033,12 +1035,12 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
 
     if(from_props) {
         for(size_t k = 0; k < n_local; k++) {
-            if(c->open_cosmo.active) {
+            if(cf_proj.active) {
                 const double dr1p[3] = {x1_flat[3u * k + 0u], x1_flat[3u * k + 1u], x1_flat[3u * k + 2u]};
                 const double dv1p[3] = {v1_flat[3u * k + 0u], v1_flat[3u * k + 1u], v1_flat[3u * k + 2u]};
                 double du1c[3];
-                c->open_cosmo.phys_to_code_vel(dv1p, dr1p, du1c);
-                for(int d = 0; d < 3; d++) {c->open_props_local[k].v1[d] = c->open_prop_vc1[d] + du1c[d];}
+                cf_proj.phys_to_code_vel(dv1p, dr1p, du1c);
+                for(int d = 0; d < 3; d++) {c->open_props_local[k].v1[d] = vc1_proj_frame[d] + du1c[d];}
             } else {
                 for(int d = 0; d < 3; d++) {c->open_props_local[k].v1[d] = v1_flat[3u * k + (size_t)d];}
             }
@@ -1048,12 +1050,12 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
     } else {
         for(size_t k = 0; k < n_local; k++) {
             const int i = c->member_indices[k];
-            if(c->open_cosmo.active) {
+            if(cf_proj.active) {
                 const double dr1p[3] = {x1_flat[3u * k + 0u], x1_flat[3u * k + 1u], x1_flat[3u * k + 2u]};
                 const double dv1p[3] = {v1_flat[3u * k + 0u], v1_flat[3u * k + 1u], v1_flat[3u * k + 2u]};
                 double du1c[3];
-                c->open_cosmo.phys_to_code_vel(dv1p, dr1p, du1c);
-                for(int d = 0; d < 3; d++) {P[i].Vel[d] = c->open_prop_vc1[d] + du1c[d];}
+                cf_proj.phys_to_code_vel(dv1p, dr1p, du1c);
+                for(int d = 0; d < 3; d++) {P[i].Vel[d] = vc1_proj_frame[d] + du1c[d];}
             } else {
                 for(int d = 0; d < 3; d++) {P[i].Vel[d] = v1_flat[3u * k + (size_t)d];}
             }
@@ -1620,9 +1622,15 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 h_tot[2] = (double)CellP[i].HydroAccel[2];
             }
             for(int d = 0; d < 3; d++) {
-                const double dv_k = g_tot[d] * dt_gk_v + h_tot[d] * dt_hk_v;
-                pr.x1[d] = (double)P[i].Pos[d] + ((double)P[i].Vel[d] + 0.5 * dv_k) * dt_dr_v;
-                pr.v1[d] = (double)P[i].Vel[d] + dv_k;
+                if(c->open_cosmo.active) {
+                    const double dv_k = g_tot[d] * dt_gk_v + h_tot[d] * dt_hk_v;
+                    pr.x1[d] = (double)P[i].Pos[d] + ((double)P[i].Vel[d] + 0.5 * dv_k) * dt_dr_v;
+                    pr.v1[d] = (double)P[i].Vel[d] + dv_k;
+                } else {
+                    const double a_tot_d = g_tot[d] + h_tot[d];
+                    pr.x1[d] = (double)P[i].Pos[d] + (double)P[i].Vel[d] * window_dt + 0.5 * a_tot_d * window_dt * window_dt;
+                    pr.v1[d] = (double)P[i].Vel[d] + a_tot_d * window_dt;
+                }
                 if(!std::isfinite(pr.x1[d]) || !std::isfinite(pr.v1[d])) {all_ok = 0; pr.ok = 0;}
             }
             ss_wrap_pos_into_box(pr.x1);
@@ -1989,10 +1997,13 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             dst[k].x1[0] = dx1c[0] + x_c1[0]; dst[k].x1[1] = dx1c[1] + x_c1[1]; dst[k].x1[2] = dx1c[2] + x_c1[2];
             if(c->open_cosmo.active) {ss_wrap_pos_into_box(dst[k].x1);}
             dst[k].v1[0] = du1c[0] + v_c1[0]; dst[k].v1[1] = du1c[1] + v_c1[1]; dst[k].v1[2] = du1c[2] + v_c1[2];
-            for(int d = 0; d < 3; d++) {
-                double ddx = dst[k].x1[d] - P[i].Pos[d];
-                c->pending_chord_vel[(size_t)k * 3u + (size_t)d] = ddx * inv_dt;
-            }
+            double ddx = dst[k].x1[0] - P[i].Pos[0];
+            double ddy = dst[k].x1[1] - P[i].Pos[1];
+            double ddz = dst[k].x1[2] - P[i].Pos[2];
+            if(c->open_cosmo.active) {ss_wrap_delta(ddx, ddy, ddz);}
+            c->pending_chord_vel[(size_t)k * 3u + 0u] = ddx * inv_dt;
+            c->pending_chord_vel[(size_t)k * 3u + 1u] = ddy * inv_dt;
+            c->pending_chord_vel[(size_t)k * 3u + 2u] = ddz * inv_dt;
             dst[k].E0    = h_out(k, 6); dst[k].E1    = h_out(k, 7);
             dst[k].L0[0] = h_out(k, 8); dst[k].L0[1] = h_out(k, 9); dst[k].L0[2] = h_out(k, 10);
             dst[k].L1[0] = h_out(k, 11); dst[k].L1[1] = h_out(k, 12); dst[k].L1[2] = h_out(k, 13);
@@ -2238,9 +2249,13 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         dst[k].x1[0] = dx1c[0] + x_c1[0]; dst[k].x1[1] = dx1c[1] + x_c1[1]; dst[k].x1[2] = dx1c[2] + x_c1[2];
         if(c->open_cosmo.active) {ss_wrap_pos_into_box(dst[k].x1);}
         dst[k].v1[0] = du1c[0] + v_c1[0]; dst[k].v1[1] = du1c[1] + v_c1[1]; dst[k].v1[2] = du1c[2] + v_c1[2];
-        for(int d = 0; d < 3; d++) {
-            c->pending_chord_vel[(size_t)k * 3u + (size_t)d] = (dst[k].x1[d] - P[i].Pos[d]) * inv_dt;
-        }
+        double ddx_c = dst[k].x1[0] - P[i].Pos[0];
+        double ddy_c = dst[k].x1[1] - P[i].Pos[1];
+        double ddz_c = dst[k].x1[2] - P[i].Pos[2];
+        if(c->open_cosmo.active) {ss_wrap_delta(ddx_c, ddy_c, ddz_c);}
+        c->pending_chord_vel[(size_t)k * 3u + 0u] = ddx_c * inv_dt;
+        c->pending_chord_vel[(size_t)k * 3u + 1u] = ddy_c * inv_dt;
+        c->pending_chord_vel[(size_t)k * 3u + 2u] = ddz_c * inv_dt;
         dst[k].E0    = h_out(k, 6); dst[k].E1    = h_out(k, 7);
         dst[k].L0[0] = h_out(k, 8); dst[k].L0[1] = h_out(k, 9); dst[k].L0[2] = h_out(k, 10);
         dst[k].L1[0] = h_out(k, 11); dst[k].L1[1] = h_out(k, 12); dst[k].L1[2] = h_out(k, 13);
@@ -2318,13 +2333,30 @@ static bool ss_reduce_scratch_moments(void *vctx, const MlParticleKey *keys, int
             m_bh_loc += src[k].mass;
         } else if(c->pot_kind == 0 && c->has_anchor_bh) {
             const double m = src[k].mass;
-            for(int d = 0; d < 3; d++) {
-                const double r0 = (double)P[i].Pos[d] - c->open_prop_xc0[d];
-                const double v0 = (double)P[i].Vel[d] - c->open_prop_vc0[d];
-                const double r1 = src[k].x1[d] - c->open_prop_xc1[d];
-                const double v1 = src[k].v1[d] - c->open_prop_vc1[d];
-                dR_other[d] += m * (r1 - r0 - v0 * dt);
-                dP_other[d] += m * (v1 - v0);
+            if(c->open_cosmo.active) {
+                double dx0c[3] = {(double)P[i].Pos[0] - c->open_prop_xc0[0], (double)P[i].Pos[1] - c->open_prop_xc0[1], (double)P[i].Pos[2] - c->open_prop_xc0[2]};
+                double dx1c[3] = {src[k].x1[0] - c->open_prop_xc1[0], src[k].x1[1] - c->open_prop_xc1[1], src[k].x1[2] - c->open_prop_xc1[2]};
+                ss_wrap_delta(dx0c[0], dx0c[1], dx0c[2]);
+                ss_wrap_delta(dx1c[0], dx1c[1], dx1c[2]);
+                const double du0c[3] = {(double)P[i].Vel[0] - c->open_prop_vc0[0], (double)P[i].Vel[1] - c->open_prop_vc0[1], (double)P[i].Vel[2] - c->open_prop_vc0[2]};
+                double r0p[3], v0p[3];
+                c->open_cosmo.code_to_phys_pos(dx0c, r0p);
+                c->open_cosmo.code_to_phys_vel(du0c, r0p, v0p);
+                for(int d = 0; d < 3; d++) {
+                    const double r1p = c->open_cosmo.a1 * dx1c[d];
+                    const double v1p = (src[k].v1[d] - c->open_prop_vc1[d]) / c->open_cosmo.a1 + c->open_cosmo.H1 * r1p;
+                    dR_other[d] += m * (r1p - r0p[d] - v0p[d] * dt);
+                    dP_other[d] += m * (v1p - v0p[d]);
+                }
+            } else {
+                for(int d = 0; d < 3; d++) {
+                    const double r0 = (double)P[i].Pos[d] - c->open_prop_xc0[d];
+                    const double v0 = (double)P[i].Vel[d] - c->open_prop_vc0[d];
+                    const double r1 = src[k].x1[d] - c->open_prop_xc1[d];
+                    const double v1 = src[k].v1[d] - c->open_prop_vc1[d];
+                    dR_other[d] += m * (r1 - r0 - v0 * dt);
+                    dP_other[d] += m * (v1 - v0);
+                }
             }
         }
     }
@@ -2370,9 +2402,19 @@ static bool ss_apply_collective_projection(void *vctx, const MlParticleKey *keys
             const int i = dst[k].p_idx;
             if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
             double r0_bh[3], v0_bh[3], r1_bh[3], v1_bh[3];
+            if(c->open_cosmo.active) {
+                double dx0b[3] = {(double)P[i].Pos[0] - c->open_prop_xc0[0], (double)P[i].Pos[1] - c->open_prop_xc0[1], (double)P[i].Pos[2] - c->open_prop_xc0[2]};
+                ss_wrap_delta(dx0b[0], dx0b[1], dx0b[2]);
+                const double du0b[3] = {(double)P[i].Vel[0] - c->open_prop_vc0[0], (double)P[i].Vel[1] - c->open_prop_vc0[1], (double)P[i].Vel[2] - c->open_prop_vc0[2]};
+                c->open_cosmo.code_to_phys_pos(dx0b, r0_bh);
+                c->open_cosmo.code_to_phys_vel(du0b, r0_bh, v0_bh);
+            } else {
+                for(int d = 0; d < 3; d++) {
+                    r0_bh[d] = (double)P[i].Pos[d] - c->open_prop_xc0[d];
+                    v0_bh[d] = (double)P[i].Vel[d] - c->open_prop_vc0[d];
+                }
+            }
             for(int d = 0; d < 3; d++) {
-                r0_bh[d] = (double)P[i].Pos[d] - c->open_prop_xc0[d];
-                v0_bh[d] = (double)P[i].Vel[d] - c->open_prop_vc0[d];
                 r1_bh[d] = r0_bh[d] + v0_bh[d] * dt - dR_other[d] / m_bh;
                 v1_bh[d] = v0_bh[d]                 - dP_other[d] / m_bh;
             }
@@ -2386,15 +2428,25 @@ static bool ss_apply_collective_projection(void *vctx, const MlParticleKey *keys
                !std::isfinite(dv_cons) || dv_cons > v_cons_tol) {
                 return false; /* Coupled anchor (pos + vel) self-consistency veto BEFORE suppressing native kicks! */
             }
+            double dx1b[3], du1b[3];
+            c->open_cosmo.phys_to_code_pos(r1_bh, dx1b);
+            c->open_cosmo.phys_to_code_vel(v1_bh, r1_bh, du1b);
             for(int d = 0; d < 3; d++) {
-                dst[k].x1[d] = r1_bh[d] + c->open_prop_xc1[d];
-                dst[k].v1[d] = v1_bh[d] + c->open_prop_vc1[d];
+                dst[k].x1[d] = dx1b[d] + c->open_prop_xc1[d];
+                dst[k].v1[d] = du1b[d] + c->open_prop_vc1[d];
+            }
+            if(c->open_cosmo.active) {ss_wrap_pos_into_box(dst[k].x1);}
+            const double inv_dt_bh = c->open_cosmo.active
+                ? ((c->open_cosmo.dt_drift > 1.0e-30) ? (1.0 / c->open_cosmo.dt_drift) : 0.0) : inv_dt;
+            double dxb_ch[3] = {dst[k].x1[0] - (double)P[i].Pos[0], dst[k].x1[1] - (double)P[i].Pos[1], dst[k].x1[2] - (double)P[i].Pos[2]};
+            if(c->open_cosmo.active) {ss_wrap_delta(dxb_ch[0], dxb_ch[1], dxb_ch[2]);}
+            for(int d = 0; d < 3; d++) {
                 if(k < (int)c->open_props_local.size()) {
                     c->open_props_local[(size_t)k].x1[d] = dst[k].x1[d];
                     c->open_props_local[(size_t)k].v1[d] = dst[k].v1[d];
                 }
                 if((size_t)k * 3u + (size_t)d < c->pending_chord_vel.size()) {
-                    c->pending_chord_vel[(size_t)k * 3u + (size_t)d] = (dst[k].x1[d] - (double)P[i].Pos[d]) * inv_dt;
+                    c->pending_chord_vel[(size_t)k * 3u + (size_t)d] = dxb_ch[d] * inv_dt_bh;
                 }
             }
             dst[k].L0[0] = r0_bh[1]*v0_bh[2] - r0_bh[2]*v0_bh[1];
@@ -2700,7 +2752,19 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
     if(!ss_restore_snapshot_bitwise(c, keys, n_local, src)) {return false;}
 
     const bool mid_window = ((int64_t)All.Ti_Current > c->open_ti_beg) && (c->pot_kind == 0);
-    const double dt_el = mid_window ? ((double)((int64_t)All.Ti_Current - c->open_ti_beg) * All.Timebase_interval) : 0.0;
+    double dt_el = mid_window ? ((double)((int64_t)All.Ti_Current - c->open_ti_beg) * All.Timebase_interval) : 0.0;
+    c->rec_cosmo.init_noncomoving(dt_el);
+    if(mid_window && c->open_cosmo.active) {
+        const double dln_a_sub = dt_el;
+        const double dt_dr_sub = get_drift_factor_undilated((integertime)c->open_ti_beg, All.Ti_Current);
+        const double dt_gk_sub = get_gravkick_factor((integertime)c->open_ti_beg, All.Ti_Current, -1, 0);
+        if(!c->rec_cosmo.init_comoving(
+                c->open_cosmo.a0, dln_a_sub, dt_dr_sub, dt_gk_sub,
+                [](double a_ev) -> double { return (double)hubble_function(a_ev); })) {
+            return false;
+        }
+        dt_el = c->rec_cosmo.dt_phys;
+    }
     const bool keep_modeb_for_paired_mp_recovery =
         (mid_window && c->window_has_gas && c->window_is_modeb && !c->restore_is_late_pre_drift);
     c->rec_was_modeb = c->window_is_modeb;
@@ -2733,6 +2797,9 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                 v_c_s[d] = c->v_rec_base[d] + (c->p_rec_tot[d] + dp_add[d]) * inv_m;
             }
             c->ledger.consumed = 1;
+        } else if(c->rec_cosmo.active) {
+            c->rec_cosmo.advance_com(c->open_x_com, c->open_v_com, c->open_a_com, x_c_s, v_c_s);
+            ss_wrap_pos_into_box(x_c_s);
         } else {
             for(int d = 0; d < 3; d++) {
                 x_c_s[d] += v_c_s[d] * dt_el + 0.5 * c->open_a_com[d] * dt_el * dt_el;
@@ -2746,21 +2813,32 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
 
         if(dt_el > 0.0 && n_local > 0 && c->window_rt_subhydro) {
             /* Sub-hydro RT prefix recovery: exact 2nd-order Verlet/Taylor advance from bitwise-restored t_0 */
+            const double dt_dr_r = c->rec_cosmo.active ? c->rec_cosmo.dt_drift : dt_el;
+            const double dt_gk_r = c->rec_cosmo.active ? c->rec_cosmo.dt_gravkick : dt_el;
+            const double dt_hk_r = c->rec_cosmo.active ? (c->rec_cosmo.a_mid * dt_el) : dt_el;
             for(int k = 0; k < n_local; k++) {
                 const int i = c->member_indices[(size_t)k];
-                double a_tot[3] = {(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
+                double g_tot[3] = {(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
 #ifdef PMGRID
-                a_tot[0] += (double)P[i].GravPM[0]; a_tot[1] += (double)P[i].GravPM[1]; a_tot[2] += (double)P[i].GravPM[2];
+                g_tot[0] += (double)P[i].GravPM[0]; g_tot[1] += (double)P[i].GravPM[1]; g_tot[2] += (double)P[i].GravPM[2];
 #endif
+                double h_tot[3] = {0.0, 0.0, 0.0};
                 if(P[i].Type == 0) {
-                    a_tot[0] += (double)CellP[i].HydroAccel[0];
-                    a_tot[1] += (double)CellP[i].HydroAccel[1];
-                    a_tot[2] += (double)CellP[i].HydroAccel[2];
+                    h_tot[0] = (double)CellP[i].HydroAccel[0];
+                    h_tot[1] = (double)CellP[i].HydroAccel[1];
+                    h_tot[2] = (double)CellP[i].HydroAccel[2];
                 }
                 double xn[3], vn[3];
                 for(int d = 0; d < 3; d++) {
-                    xn[d] = (double)P[i].Pos[d] + (double)P[i].Vel[d] * dt_el + 0.5 * a_tot[d] * dt_el * dt_el;
-                    vn[d] = (double)P[i].Vel[d] + a_tot[d] * dt_el;
+                    if(c->rec_cosmo.active) {
+                        const double dv_k = g_tot[d] * dt_gk_r + h_tot[d] * dt_hk_r;
+                        xn[d] = (double)P[i].Pos[d] + ((double)P[i].Vel[d] + 0.5 * dv_k) * dt_dr_r;
+                        vn[d] = (double)P[i].Vel[d] + dv_k;
+                    } else {
+                        const double a_tot_d = g_tot[d] + h_tot[d];
+                        xn[d] = (double)P[i].Pos[d] + (double)P[i].Vel[d] * dt_el + 0.5 * a_tot_d * dt_el * dt_el;
+                        vn[d] = (double)P[i].Vel[d] + a_tot_d * dt_el;
+                    }
                 }
                 ss_wrap_pos_into_box(xn);
                 for(int d = 0; d < 3; d++) {
@@ -2782,12 +2860,14 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
             auto h_ok  = Kokkos::create_mirror_view(d_ok);
             std::vector<int> gas_slots;
             for(int k = 0; k < n_local; k++) {
-                h_in(k, 0) = src[k].pos[0] - c->open_x_com[0];
-                h_in(k, 1) = src[k].pos[1] - c->open_x_com[1];
-                h_in(k, 2) = src[k].pos[2] - c->open_x_com[2];
-                h_in(k, 3) = src[k].vel[0] - c->open_v_com[0];
-                h_in(k, 4) = src[k].vel[1] - c->open_v_com[1];
-                h_in(k, 5) = src[k].vel[2] - c->open_v_com[2];
+                double dxc[3] = {src[k].pos[0] - c->open_x_com[0], src[k].pos[1] - c->open_x_com[1], src[k].pos[2] - c->open_x_com[2]};
+                if(c->rec_cosmo.active) {ss_wrap_delta(dxc[0], dxc[1], dxc[2]);}
+                const double duc[3] = {src[k].vel[0] - c->open_v_com[0], src[k].vel[1] - c->open_v_com[1], src[k].vel[2] - c->open_v_com[2]};
+                double drp[3], dvp[3];
+                c->rec_cosmo.code_to_phys_pos(dxc, drp);
+                c->rec_cosmo.code_to_phys_vel(duc, drp, dvp);
+                h_in(k, 0) = drp[0]; h_in(k, 1) = drp[1]; h_in(k, 2) = drp[2];
+                h_in(k, 3) = dvp[0]; h_in(k, 4) = dvp[1]; h_in(k, 5) = dvp[2];
                 h_in(k, 6) = src[k].is_bh ? 1.0 : 0.0;
                 if(src[k].is_gas) {gas_slots.push_back(k);}
             }
@@ -2996,11 +3076,23 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
             for(int k = 0; k < n_local; k++) {
                 const int i = src[k].p_idx;
                 if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
+                const double dr1p[3] = {h_out(k, 0), h_out(k, 1), h_out(k, 2)};
+                const double dv1p[3] = {h_out(k, 3), h_out(k, 4), h_out(k, 5)};
+                double dx1c[3], du1c[3];
+                c->rec_cosmo.phys_to_code_pos(dr1p, dx1c);
+                c->rec_cosmo.phys_to_code_vel(dv1p, dr1p, du1c);
+                double p_new[3] = {dx1c[0] + x_c_s[0], dx1c[1] + x_c_s[1], dx1c[2] + x_c_s[2]};
+                if(c->rec_cosmo.active) {ss_wrap_pos_into_box(p_new);}
                 for(int d = 0; d < 3; d++) {
-                    P[i].Pos[d] = h_out(k, d) + x_c_s[d];
-                    P[i].Vel[d] = h_out(k, 3 + d) + v_c_s[d];
+                    P[i].Pos[d] = p_new[d];
+                    P[i].Vel[d] = du1c[d] + v_c_s[d];
                 }
                 if(src[k].is_gas && P[i].Type == 0) {
+                    if(c->rec_cosmo.active) {
+                        const double a_rat_s = c->rec_cosmo.a1 / c->rec_cosmo.a0;
+                        CellP[i].Density  = (MyFloat)((double)CellP[i].Density * (a_rat_s * a_rat_s * a_rat_s));
+                        P[i].KernelRadius = (MyFloat)((double)P[i].KernelRadius / a_rat_s);
+                    }
                     const double u_pub = std::max(u_cand[(size_t)k], (double)All.MinEgySpec);
                     CellP[i].InternalEnergy     = (MyFloat)u_pub;
                     CellP[i].InternalEnergyPred = (MyFloat)u_pub;
@@ -7371,7 +7463,12 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
         g_ss_ctx.rec_anc_reuse_open = 1;
         return true;
     }
-    const double dt_el = (double)((int64_t)All.Ti_Current - g_ss_ctx.open_ti_beg) * All.Timebase_interval;
+    double dt_el = (double)((int64_t)All.Ti_Current - g_ss_ctx.open_ti_beg) * All.Timebase_interval;
+    if(g_ss_ctx.open_cosmo.active) {
+        ComovingWindowFrame rec_anc_cf;
+        if(!rec_anc_cf.init_from_open(g_ss_ctx.open_cosmo.a0, dt_el)) {return false;}
+        dt_el = rec_anc_cf.dt_phys;
+    }
     if(!(dt_el > 1.0e-30)) {
         g_ss_ctx.rec_anc_reuse_open = 1;
         return true;
@@ -7397,37 +7494,46 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
     const int n_other = (int)other_s.size();
     Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> d_mem("ml_ss_ranc_mem", std::max(1, n_other));
     auto h_mem = Kokkos::create_mirror_view(d_mem);
+    const double a0_anc = g_ss_ctx.open_cosmo.active ? g_ss_ctx.open_cosmo.a0 : 1.0;
     for(int q = 0; q < n_other; q++) {
         const MlSsMemberSnap &sn = g_ss_ctx.open_snaps_local[other_s[(size_t)q]];
         const int i = sn.p_idx;
         const double mi = (i >= 0 && i < NumPart) ? (double)P[i].Mass : 0.0;
-        const double hi = (i >= 0 && i < NumPart) ? (double)ForceSoftening_KernelRadius(i) : 0.0;
-        double dx = sn.pos[0] - g_ss_ctx.open_x_com[0];
-        double dy = sn.pos[1] - g_ss_ctx.open_x_com[1];
-        double dz = sn.pos[2] - g_ss_ctx.open_x_com[2];
-        ss_wrap_delta(dx, dy, dz);
-        h_mem(q, 0) = dx;
-        h_mem(q, 1) = dy;
-        h_mem(q, 2) = dz;
-        h_mem(q, 3) = sn.vel[0] - g_ss_ctx.open_v_com[0];
-        h_mem(q, 4) = sn.vel[1] - g_ss_ctx.open_v_com[1];
-        h_mem(q, 5) = sn.vel[2] - g_ss_ctx.open_v_com[2];
+        const double hi = (i >= 0 && i < NumPart) ? ((double)ForceSoftening_KernelRadius(i) * a0_anc) : 0.0;
+        double dxc[3] = {sn.pos[0] - g_ss_ctx.open_x_com[0],
+                         sn.pos[1] - g_ss_ctx.open_x_com[1],
+                         sn.pos[2] - g_ss_ctx.open_x_com[2]};
+        ss_wrap_delta(dxc[0], dxc[1], dxc[2]);
+        const double duc[3] = {sn.vel[0] - g_ss_ctx.open_v_com[0],
+                               sn.vel[1] - g_ss_ctx.open_v_com[1],
+                               sn.vel[2] - g_ss_ctx.open_v_com[2]};
+        double drp[3], dvp[3];
+        g_ss_ctx.open_cosmo.code_to_phys_pos(dxc, drp);
+        g_ss_ctx.open_cosmo.code_to_phys_vel(duc, drp, dvp);
+        h_mem(q, 0) = drp[0];
+        h_mem(q, 1) = drp[1];
+        h_mem(q, 2) = drp[2];
+        h_mem(q, 3) = dvp[0];
+        h_mem(q, 4) = dvp[1];
+        h_mem(q, 5) = dvp[2];
         h_mem(q, 6) = mi;
         h_mem(q, 7) = hi;
         h_mem(q, 8) = sn.is_gas ? 1.0 : 0.0;
     }
     if(n_other > 0) {Kokkos::deep_copy(exec, d_mem, h_mem);}
-    double rbh_dx = g_ss_ctx.open_anchor_pos0[0] - g_ss_ctx.open_x_com[0];
-    double rbh_dy = g_ss_ctx.open_anchor_pos0[1] - g_ss_ctx.open_x_com[1];
-    double rbh_dz = g_ss_ctx.open_anchor_pos0[2] - g_ss_ctx.open_x_com[2];
-    ss_wrap_delta(rbh_dx, rbh_dy, rbh_dz);
-    const double r0_bh[3] = {rbh_dx, rbh_dy, rbh_dz};
-    const double v0_bh[3] = {
+    double rbh_c[3] = {g_ss_ctx.open_anchor_pos0[0] - g_ss_ctx.open_x_com[0],
+                       g_ss_ctx.open_anchor_pos0[1] - g_ss_ctx.open_x_com[1],
+                       g_ss_ctx.open_anchor_pos0[2] - g_ss_ctx.open_x_com[2]};
+    ss_wrap_delta(rbh_c[0], rbh_c[1], rbh_c[2]);
+    const double vbh_c[3] = {
         g_ss_ctx.open_anchor_vel0[0] - g_ss_ctx.open_v_com[0],
         g_ss_ctx.open_anchor_vel0[1] - g_ss_ctx.open_v_com[1],
         g_ss_ctx.open_anchor_vel0[2] - g_ss_ctx.open_v_com[2]
     };
-    const double h_bh  = (g_ss_ctx.open_anchor_soft_h > 0.0) ? g_ss_ctx.open_anchor_soft_h : (double)(KERNEL_CORE_SIZE * All.ForceSoftening[5]);
+    double r0_bh[3], v0_bh[3];
+    g_ss_ctx.open_cosmo.code_to_phys_pos(rbh_c, r0_bh);
+    g_ss_ctx.open_cosmo.code_to_phys_vel(vbh_c, r0_bh, v0_bh);
+    const double h_bh  = ((g_ss_ctx.open_anchor_soft_h > 0.0) ? g_ss_ctx.open_anchor_soft_h : (double)(KERNEL_CORE_SIZE * All.ForceSoftening[5])) * a0_anc;
     const double r_ref = (g_ss_ctx.open_sp.r_min > 1.0e-5) ? g_ss_ctx.open_sp.r_min : 1.0e-3;
     MlSsPot3dShells sh_g = g_ss_ctx.mp_state;
     sh_g.nn_nonzero = 0; sh_g.any_nonzero = sh_g.mp_has_quad;
@@ -9715,6 +9821,9 @@ static bool ss_project_recovered_state_collective(bool was_modeb)
     if(was_modeb) {
         for(int d = 0; d < 3; d++) {p_tgt[d] = g_ss_ctx.p_rec_tot[d];}
         e_work_tgt = g_ss_ctx.e_work_tot;
+    } else if(g_ss_ctx.rec_cosmo.active) {
+        for(int d = 0; d < 3; d++) {p_tgt[d] = 0.0;}
+        e_work_tgt = 0.0;
     } else {
         double loc_mv[4] = {0.0, 0.0, 0.0, 0.0}, glob_mv[4] = {0.0, 0.0, 0.0, 0.0};
         for(size_t k = 0; k < g_ss_ctx.open_snaps_local.size() && k < g_ss_ctx.member_indices.size(); k++) {

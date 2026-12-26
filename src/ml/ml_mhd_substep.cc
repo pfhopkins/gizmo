@@ -420,7 +420,8 @@ struct MhdStepDiagReducer {
 /* Build undirected interior core-core MFM faces (i < j < n_core) via 3D spatial hash
  * and GIZMO's compute_finitevol_faces() + NV_T geometry. Strictly O(N_core). */
 static void mhd_build_core_edges(const std::vector<MhdGasWire> &core_w,
-                                 std::vector<MhdFaceEdge> &edges_out)
+                                 std::vector<MhdFaceEdge> &edges_out,
+                                 double a_edge = 1.0)
 {
     edges_out.clear();
     const int n_core = (int)core_w.size();
@@ -533,7 +534,7 @@ static void mhd_build_core_edges(const std::vector<MhdGasWire> &core_w,
                         e.j      = j;
                         e.A_vec  = {-Face_Area_Vec[0], -Face_Area_Vec[1], -Face_Area_Vec[2]};
                         e.A_norm = Face_Area_Norm;
-                        e.dx_ij  = {-dx, -dy, -dz}; /* pos_j - pos_i */
+                        e.dx_ij  = {-dx * a_edge, -dy * a_edge, -dz * a_edge}; /* physical pos_j - pos_i */
                         edges_out.push_back(e);
                     }
                 }
@@ -833,7 +834,10 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     const double a0_e = is_comov ? a0 : 1.0;
     const double a1_e = is_comov ? a1 : 1.0;
     const double H0_e = is_comov ? H0 : 0.0;
-    const double a0_3 = a0_e * a0_e * a0_e;
+    const double a_mid  = is_comov ? std::sqrt(a0_e * a1_e) : 1.0;
+    const double a0_2   = a0_e * a0_e;
+    const double a0_3   = a0_2 * a0_e;
+    const double a0_4   = a0_3 * a0_e;
     const double inv_a0 = 1.0 / a0_e;
     const double inv_a1 = 1.0 / a1_e;
 
@@ -922,8 +926,7 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     const double glob_max_rate    = std::max(glob_max3[1], hyp_sig * glob_max3[2] / std::max(1.0e-30, glob_h_min));
     const double est_substeps     = dt_w * glob_max_rate / ML_MHD_HLLD_CFL;
 
-    const bool try_hlld = (!is_comov &&
-                           r_cut > 0.0 &&
+    const bool try_hlld = (r_cut > 0.0 &&
                            n_core_glob <= ML_MHD_HLLD_MAX_CORE &&
                            glob_max_reldisp <= ML_MHD_HLLD_MAX_RELDISP &&
                            est_substeps <= (double)ML_MHD_HLLD_MAX_SUBSTEPS);
@@ -950,29 +953,37 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
             w.owner_rank = rank;
             w.local_slot = g;
             w.mass       = (double)P[i].Mass;
+            /* Keep geometry/mesh inputs (pos, h, psize, density, NV_T) in native comoving code units
+             * so mhd_build_core_edges() -> compute_finitevol_faces() applies All.cf_atime^2 ONCE
+             * (matching native GIZMO CRK/RSPH/Amax logic verbatim), then convert cell state to physical! */
             w.density    = (double)CellP[i].Density;
             w.h          = std::max(1.0e-30, (double)P[i].KernelRadius);
             w.psize      = std::max(1.0e-30, (double)P[i].Get_Particle_Size());
             w.u          = std::max(u_floor, (double)CellP[i].InternalEnergy);
             w.cnum       = (double)CellP[i].ConditionNumber;
+            double rx_h = (double)P[i].Pos[0] - x_c0[0];
+            double ry_h = (double)P[i].Pos[1] - x_c0[1];
+            double rz_h = (double)P[i].Pos[2] - x_c0[2];
+            if(is_comov) { mhd_wrap_delta(rx_h, ry_h, rz_h); }
+            const double r_h[3] = {rx_h, ry_h, rz_h};
             for(int d = 0; d < 3; d++) {
                 w.pos[d]      = (double)P[i].Pos[d];
-                w.vel[d]      = (double)P[i].Vel[d];
-                w.VB[d]       = (double)CellP[i].B[d];
-                w.grad_rho[d] = (double)CellP[i].Gradients.Density[d];
-                w.grad_P[d]   = (double)CellP[i].Gradients.Pressure[d];
+                w.vel[d]      = is_comov ? (((double)P[i].Vel[d] - v_c0[d]) * inv_a0 + H0_e * (a0_e * r_h[d])) : (double)P[i].Vel[d];
+                w.VB[d]       = (double)CellP[i].B[d] * a0_e;
+                w.grad_rho[d] = (double)CellP[i].Gradients.Density[d] / a0_4;
+                w.grad_P[d]   = (double)CellP[i].Gradients.Pressure[d] / a0_4;
                 for(int k2 = 0; k2 < 3; k2++) {
-                    w.grad_v[d * 3 + k2] = (double)CellP[i].Gradients.Velocity[d][k2];
-                    w.grad_B[d * 3 + k2] = (double)CellP[i].Gradients.B[d][k2];
+                    w.grad_v[d * 3 + k2] = (double)CellP[i].Gradients.Velocity[d][k2] / a0_2;
+                    w.grad_B[d * 3 + k2] = (double)CellP[i].Gradients.B[d][k2] / a0_3;
                 }
 #ifdef DIVBCLEANING_DEDNER
-                w.grad_phi[d] = (double)CellP[i].Gradients.Phi[d];
+                w.grad_phi[d] = (double)CellP[i].Gradients.Phi[d] * inv_a0;
 #endif
             }
 #ifdef DIVBCLEANING_DEDNER
             w.phi_mass = (double)CellP[i].Phi;
 #endif
-            w.divB    = (double)CellP[i].divB;
+            w.divB    = (double)CellP[i].divB / a0_3;
             w.nv_t[0] = (double)CellP[i].NV_T[0][0]; w.nv_t[1] = (double)CellP[i].NV_T[0][1]; w.nv_t[2] = (double)CellP[i].NV_T[0][2];
             w.nv_t[3] = (double)CellP[i].NV_T[1][1]; w.nv_t[4] = (double)CellP[i].NV_T[1][2]; w.nv_t[5] = (double)CellP[i].NV_T[2][2];
 #if defined(KERNEL_CRK_FACES)
@@ -1007,20 +1018,27 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
 
         if(rank == 0) {
             std::vector<MhdFaceEdge> edges;
-            mhd_build_core_edges(glob_core, edges);
+            mhd_build_core_edges(glob_core, edges, a_mid);
 
             std::vector<MhdCellState> cells((size_t)n_core_glob);
             for(int i = 0; i < n_core_glob; i++) {
                 const MhdGasWire &w = glob_core[(size_t)i];
+                const double rho_phys = std::max(1.0e-30, w.density / a0_3);
+                double px = w.pos[0], py = w.pos[1], pz = w.pos[2];
+                if(is_comov) {
+                    px -= x_c0[0]; py -= x_c0[1]; pz -= x_c0[2];
+                    mhd_wrap_delta(px, py, pz);
+                    px *= a_mid; py *= a_mid; pz *= a_mid;
+                }
                 MhdCellState &cs = cells[(size_t)i];
                 cs.mass     = w.mass;
-                cs.vol      = w.mass / std::max(1.0e-30, w.density);
-                cs.h        = w.h;
+                cs.vol      = w.mass / rho_phys;
+                cs.h        = w.h * a_mid;
                 cs.u        = w.u;
-                cs.pos      = {w.pos[0], w.pos[1], w.pos[2]};
+                cs.pos      = {px, py, pz};
                 cs.vel      = {w.vel[0], w.vel[1], w.vel[2]};
                 cs.VB       = {w.VB[0],  w.VB[1],  w.VB[2]};
-                cs.VPhi     = w.phi_mass / std::max(1.0e-30, w.density);
+                cs.VPhi     = w.phi_mass / rho_phys;
                 cs.divB     = w.divB;
                 cs.grad_rho = {w.grad_rho[0], w.grad_rho[1], w.grad_rho[2]};
                 cs.grad_P   = {w.grad_P[0],   w.grad_P[1],   w.grad_P[2]};
@@ -1074,11 +1092,11 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                 dE_mag_loc += 0.5 * (VB1_2 / std::max(1.0e-30, ow.vol_new) - VB0_2 / V0);
 
                 for(int d = 0; d < 3; d++) {
-                    res_out.vb_new[(size_t)slot * 3u + (size_t)d] = ow.VB[d];
-                    res_out.dv_mhd[(size_t)slot * 3u + (size_t)d] = ow.dv_mhd[d];
+                    res_out.vb_new[(size_t)slot * 3u + (size_t)d] = ow.VB[d] * inv_a1;
+                    res_out.dv_mhd[(size_t)slot * 3u + (size_t)d] = ow.dv_mhd[d] * a1_e;
                 }
                 res_out.phi_new[(size_t)slot]  = ow.phi_mass;
-                res_out.divb_new[(size_t)slot] = ow.divB;
+                res_out.divb_new[(size_t)slot] = ow.divB * (a1_e * a1_e * a1_e);
                 res_out.du_mhd[(size_t)slot]   = ow.du_mhd;
             }
             res_out.dE_mag_loc = dE_mag_loc;
@@ -1114,9 +1132,10 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     double loc_lz = 0.0;
     for(int g = 0; g < n_core_gas_loc; g++) {
         const int i = core_gas_idx[g];
-        const double rx = (double)P[i].Pos[0] - x_c0[0];
-        const double ry = (double)P[i].Pos[1] - x_c0[1];
-        const double rz = (double)P[i].Pos[2] - x_c0[2];
+        double rx = (double)P[i].Pos[0] - x_c0[0];
+        double ry = (double)P[i].Pos[1] - x_c0[1];
+        double rz = (double)P[i].Pos[2] - x_c0[2];
+        mhd_wrap_delta(rx, ry, rz);
         const double vx = (double)P[i].Vel[0] - v_c0[0];
         const double vy = (double)P[i].Vel[1] - v_c0[1];
         const double vz = (double)P[i].Vel[2] - v_c0[2];
@@ -1145,9 +1164,10 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     const double r_eps = 1.0e-12 * std::max(1.0e-6, fabs(r_cut));
     for(int g = 0; g < n_core_gas_loc; g++) {
         const int i = core_gas_idx[g];
-        const double rx = (double)P[i].Pos[0] - x_c0[0];
-        const double ry = (double)P[i].Pos[1] - x_c0[1];
-        const double rz = (double)P[i].Pos[2] - x_c0[2];
+        double rx = (double)P[i].Pos[0] - x_c0[0];
+        double ry = (double)P[i].Pos[1] - x_c0[1];
+        double rz = (double)P[i].Pos[2] - x_c0[2];
+        mhd_wrap_delta(rx, ry, rz);
         const double z0 = rx * ez[0] + ry * ez[1] + rz * ez[2];
         const double R0 = sqrt(std::max(0.0, (rx - z0 * ez[0]) * (rx - z0 * ez[0]) +
                                              (ry - z0 * ez[1]) * (ry - z0 * ez[1]) +
@@ -1168,9 +1188,10 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     double glob_sh[NS_MHD * 3] = {0.0};
     for(int g = 0; g < n_core_gas_loc; g++) {
         const int i = core_gas_idx[g];
-        const double rx = (double)P[i].Pos[0] - x_c0[0];
-        const double ry = (double)P[i].Pos[1] - x_c0[1];
-        const double rz = (double)P[i].Pos[2] - x_c0[2];
+        double rx = (double)P[i].Pos[0] - x_c0[0];
+        double ry = (double)P[i].Pos[1] - x_c0[1];
+        double rz = (double)P[i].Pos[2] - x_c0[2];
+        mhd_wrap_delta(rx, ry, rz);
         const double z0 = rx * ez[0] + ry * ez[1] + rz * ez[2];
         const double R0x = rx - z0 * ez[0], R0y = ry - z0 * ez[1], R0z = rz - z0 * ez[2];
         const double R0 = sqrt(std::max(0.0, R0x * R0x + R0y * R0y + R0z * R0z));
@@ -1206,9 +1227,10 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
             const int i = core_gas_idx[g];
             const double m   = (double)P[i].Mass;
             const double rho = std::max(1.0e-30, (double)CellP[i].Density);
-            const double r0x = (double)P[i].Pos[0] - x_c0[0];
-            const double r0y = (double)P[i].Pos[1] - x_c0[1];
-            const double r0z = (double)P[i].Pos[2] - x_c0[2];
+            double r0x = (double)P[i].Pos[0] - x_c0[0];
+            double r0y = (double)P[i].Pos[1] - x_c0[1];
+            double r0z = (double)P[i].Pos[2] - x_c0[2];
+            mhd_wrap_delta(r0x, r0y, r0z);
             const double z0  = r0x * ez[0] + r0y * ez[1] + r0z * ez[2];
             const double R0  = sqrt(std::max(0.0, (r0x - z0 * ez[0]) * (r0x - z0 * ez[0]) +
                                                   (r0y - z0 * ez[1]) * (r0y - z0 * ez[1]) +
