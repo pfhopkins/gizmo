@@ -1012,8 +1012,6 @@ These options control the fluid solver. Note that this applies to almost anythin
 #HYDRO_MESHLESS_FINITE_MASS     # solve hydro using the mesh-free Lagrangian (fixed-mass) finite-volume Godunov method
 #HYDRO_MESHLESS_FINITE_VOLUME   # solve hydro using the mesh-free (quasi-Lagrangian) finite-volume Godunov method (control mesh motion with HYDRO_FIX_MESH_MOTION)
 #HYDRO_REGULAR_GRID             # solve hydro equations on a regular (recti-linear) Cartesian mesh (grid) with a finite-volume MUSCL-Hancock Godunov method
-#HYDRO_REGULAR_GRID_LIMITER=1   # dimension-by-dimension fixed-grid slope limiter (0=minmod, 1=MC [default], 2=van Leer, 3=MC with 5-point Colella-Sekora smooth-extrema preservation)
-#HYDRO_REGULAR_GRID_HLL         # use axis-aligned HLL Riemann fluxes instead of default 4-division HLLC on pure-hydro static regular grids
 #HYDRO_PSEUDOSPECTRAL           # replicated small-box periodic Cartesian ideal-gas compressible (or incompressible) Euler solver via C++17/Kokkos Fourier pseudospectral RK4
 #HYDRO_PSEUDOSPECTRAL_SPLIT=1   # convective split form for HYDRO_PSEUDOSPECTRAL: 1=Kennedy & Gruber (2008) skew-symmetric energy/momentum-consistent split (default), 0=direct conservative Fourier flux divergence
 #HYDRO_PSEUDOSPECTRAL_FILTER=1  # spectral mode filter for HYDRO_PSEUDOSPECTRAL: 1=smooth 36th-order Hou & Li (2007) exponential filter (default), 2=sharp Orszag 2/3-rule dealiasing, 3=both Hou-Li + 2/3-rule, 0=unfiltered (Nyquist-zeroed)

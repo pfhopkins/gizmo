@@ -472,8 +472,21 @@ bool gather_global_fields_from_particles(
     }
 
     int n_loc = N_gas;
-    std::vector<int> counts(static_cast<size_t>(NTask), 0);
-    std::vector<int> displs(static_cast<size_t>(NTask), 0);
+    std::vector<int> counts;
+    std::vector<int> displs;
+    try {
+        counts.assign(static_cast<size_t>(NTask), 0);
+        displs.assign(static_cast<size_t>(NTask), 0);
+    } catch (const std::exception &e) {
+        local_err = 1;
+        err_msg = e.what();
+    } catch (...) {
+        local_err = 1;
+        err_msg = "unknown exception allocating gather count arrays";
+    }
+    if (!collective_check_exception(local_err, err_msg, 918204, "pseudospectral_gather:counts")) {
+        return false;
+    }
     MPI_Allgather(&n_loc, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
 
     int64_t tot_recv_64 = 0;
@@ -908,8 +921,21 @@ void gizmo_pseudospectral_init(void)
         }
 
         int n_loc = static_cast<int>(uniq_loc.size());
-        std::vector<int> counts(static_cast<size_t>(NTask), 0);
-        std::vector<int> displs(static_cast<size_t>(NTask), 0);
+        std::vector<int> counts;
+        std::vector<int> displs;
+        try {
+            counts.assign(static_cast<size_t>(NTask), 0);
+            displs.assign(static_cast<size_t>(NTask), 0);
+        } catch (const std::exception &e) {
+            local_err = 1;
+            err_msg = e.what();
+        } catch (...) {
+            local_err = 1;
+            err_msg = "unknown exception allocating axis-scan count arrays";
+        }
+        if (!collective_check_exception(local_err, err_msg, 918207, "pseudospectral_init:axis_counts")) {
+            return;
+        }
         MPI_Allgather(&n_loc, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
 
         int64_t tot_gather_64 = 0;
