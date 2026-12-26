@@ -1825,6 +1825,12 @@ bool ml_deploy_load_state_staged(FILE *fd, bool saw_eof)
             g_staged_gmld.status = GMLD_STAGE_CORRUPT;
             return false;
         }
+        /* Reject trailing bytes or I/O errors after a valid GMLB checksum (require clean EOF). */
+        uint8_t extra_b = 0u;
+        if(fread(&extra_b, 1, 1, fd) != 0u || ferror(fd) || !feof(fd)) {
+            g_staged_gmld.status = GMLD_STAGE_CORRUPT;
+            return false;
+        }
         dig = ml_fnv1a64_bytes(&bchk, sizeof(bchk), dig);
     }
 

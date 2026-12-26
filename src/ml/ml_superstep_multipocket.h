@@ -200,6 +200,7 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
     int best_idx = -1;
     double best_ov = 0.0;
     for(size_t b = 0; b < g_cf_cohort_budgets.size(); b++) {
+        if(g_cf_cohort_budgets[b].has_gas != has_gas) {continue;} /* gas vs collisionless classes are strictly disjoint & immutable */
         const double ov = cf_key_overlap_frac(cur_keys_sorted, g_cf_cohort_budgets[b].keys);
         if(ov >= 0.50 && ov > best_ov) {best_ov = ov; best_idx = (int)b;}
     }
@@ -604,6 +605,10 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
         ms.cs      = std::sqrt(std::max(1.0e-30, (CF_GAS_GAMMA - 1.0) * CF_GAS_GAMMA * ms.u));
 #ifdef COOLING
         ms.ne      = std::max(0.0, (double)CellP[i].Ne);
+#ifdef COOL_MOLECFRAC_NONEQM
+        ms.fmol_h2      = (double)CellP[i].MolecularMassFraction;
+        ms.fmol_h2_neut = (double)CellP[i].MolecularMassFraction_perNeutralH;
+#endif
 #else
         ms.ne      = 0.0;
 #endif
@@ -2075,12 +2080,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
 
         /* Bind slot r to cohort-keyed global budget registry BEFORE readiness/calibration checks
-         * so a locked cohort retains its lifetime drift budget even if assigned to a different slot! */
+         * so a locked cohort retains its lifetime drift budget even if assigned to a different slot!
+         * Budget class (has_gas) is matched immutably inside cf_find_or_create_cohort_budget. */
         const int b_idx = cf_find_or_create_cohort_budget(glob_keys_sorted, (int64_t)All.Ti_Current, pm.has_gas != 0);
         if(b_idx < 0) {charge_exit_ms(); continue;} /* Registry saturated with locked/in-use cohorts: fail closed */
         pc.active_budget_idx = b_idx;
         CfCohortBudget &cb = g_cf_cohort_budgets[(size_t)b_idx];
-        cb.has_gas = (pm.has_gas != 0);
 
         /* Mode 1: cohort-bound calibration epoch & collective readiness agreement across all ranks.
          * Empty cal_cohort_keys (e.g., fresh run or un-persisted restart) ALWAYS advances cal_epoch
@@ -3128,8 +3133,17 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
                 return false;
             }
             for(int k = 0; k < n_loc_r; k++) {
-                cf_write_evolved_member_state(pc.rec_bndry_indices[(size_t)k], rec_out[(size_t)k],
-                                              rec_ne[(size_t)k], dt_w);
+                const int idx_r = pc.rec_bndry_indices[(size_t)k];
+#if defined(COOLING) && defined(COOL_MOLECFRAC_NONEQM)
+                /* Restore opening non-equilibrium H2 fractions BEFORE rewriting endpoint so
+                 * update_explicit_molecular_fraction() never advances chemistry twice over dt_w! */
+                if(idx_r >= 0 && idx_r < N_gas && P[idx_r].Type == 0) {
+                    const auto &os_k = pc.rec_bndry_open_states[(size_t)k];
+                    if(os_k.fmol_h2 >= 0.0)      {CellP[idx_r].MolecularMassFraction             = (MyFloat)os_k.fmol_h2;}
+                    if(os_k.fmol_h2_neut >= 0.0) {CellP[idx_r].MolecularMassFraction_perNeutralH = (MyFloat)os_k.fmol_h2_neut;}
+                }
+#endif
+                cf_write_evolved_member_state(idx_r, rec_out[(size_t)k], rec_ne[(size_t)k], dt_w);
             }
             if(n_loc_r > 0) {
                 cf_spatial_grid_relink_members(pc.rec_bndry_indices);

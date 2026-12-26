@@ -61,8 +61,10 @@ struct MlCfMemberState {
     double eps_grav  = 0.0; /* Plummer-equivalent gravity softening; <=0 falls back to h in kernels (cf_build_member_state sets ForceSoftening_KernelRadius/2.8) */
     double dtu_hyd   = 0.0;
     double cs        = 0.0;
-    double ne        = 0.0;
-    double Z_met     = 0.0;
+    double ne            = 0.0;
+    double fmol_h2       = -1.0; /* opening MolecularMassFraction when COOL_MOLECFRAC_NONEQM active */
+    double fmol_h2_neut  = -1.0; /* opening MolecularMassFraction_perNeutralH when COOL_MOLECFRAC_NONEQM active */
+    double Z_met         = 0.0;
     double ags_zeta      = 0.0; /* native P[i].AGS_zeta when ADAPTIVE_GRAVSOFT_FORGAS/FORALL active */
     double dt_loc        = 0.0;
     int    ptype         = 0;

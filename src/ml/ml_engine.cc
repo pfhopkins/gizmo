@@ -6160,15 +6160,46 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
             if(rec.head.owner_rank < 0 || rec.head.owner_rank >= n_ranks) {local_ok = 0; break;}
             if(rec.head.has_opt_state && rec.head.opt_n_params != rec.arch.n_params) {local_ok = 0; break;}
             int found_gslot = -1;
+            int retired_gslot = -1;
             for(int op = 0; op < n_ops; op++) {
                 MlOperatorSpec sp{};
                 if(ml_engine_get_operator_spec(op, sp) &&
                    strncmp(sp.name, rec.head.op_name, sizeof(sp.name)) == 0 &&
-                   rec.head.slot_id >= 0 && rec.head.slot_id < sp.n_slots &&
-                   ml_arch_equal(sp.arch, rec.arch)) {
-                    found_gslot = sp.slot_base + rec.head.slot_id;
+                   rec.head.slot_id >= 0 && rec.head.slot_id < sp.n_slots) {
+                    if(ml_arch_equal(sp.arch, rec.arch)) {
+                        found_gslot = sp.slot_base + rec.head.slot_id;
+                        break;
+                    }
+                    /* Exact pre-Stage-4.5 legacy RT migration: retire published 14->28->28->1 (n_aux=0)
+                     * ml_op_rt_macro record cleanly so RT starts cold on 12->24->24->1 (n_aux=32) while
+                     * all other valid GML2 records restore intact. Any other arch mismatch still fails closed. */
+                    if(strncmp(rec.head.op_name, "ml_op_rt_macro", sizeof(rec.head.op_name)) == 0 &&
+                       rec.head.slot_id == 0) {
+                        MlArchSpec legacy_rt{};
+                        legacy_rt.in_dim          = 14;
+                        legacy_rt.raw_out_dim     = 1;
+                        legacy_rt.val_target_dim  = 1;
+                        legacy_rt.grad_target_dim = 0;
+                        legacy_rt.head_kind       = ML_HEAD_VECTOR;
+                        legacy_rt.n_layers        = 3;
+                        legacy_rt.n_aux           = 0;
+                        legacy_rt.layers[0]       = {ML_LAYER_DENSE, 14, 28, ML_ACT_TANH,   0, 0, 0, 0};
+                        legacy_rt.layers[1]       = {ML_LAYER_DENSE, 28, 28, ML_ACT_TANH,   0, 0, 0, 0};
+                        legacy_rt.layers[2]       = {ML_LAYER_DENSE, 28,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
+                        if(ml_arch_finalize(legacy_rt, false) && ml_arch_equal(legacy_rt, rec.arch)) {
+                            retired_gslot = sp.slot_base + rec.head.slot_id;
+                            break;
+                        }
+                    }
+                }
+            }
+            if(retired_gslot >= 0 && retired_gslot < g_gen_slots_alloc) {
+                if(g_gen_slots[retired_gslot].slot_mode == 2 || g_gen_slots[retired_gslot].local_priv_valid) {
+                    local_ok = 0;
                     break;
                 }
+                resolved_gslots.push_back(-(retired_gslot + 1)); /* sentinel for collective legacy retirement */
+                continue;
             }
             if(found_gslot < 0 || found_gslot >= g_gen_slots_alloc) {local_ok = 0; break;}
             /* Enforce slot-mode exclusivity: never restore a collective GML2 record into a private-bound slot! */
@@ -6198,6 +6229,7 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
         for(size_t i = 0; i < g_gml2_staged_records.size() && h2d_ok; i++) {
             const auto &rec = g_gml2_staged_records[i];
             const int gslot = resolved_gslots[i];
+            if(gslot < 0) {continue;} /* retired legacy record: start operator cold */
             const int dst_buf = 0;
             const int p_off = (gslot * ML_SLOT_BUFFERS + dst_buf) * ML_MAX_EXPORT_PARAMS;
             const int a_off = (gslot * ML_SLOT_BUFFERS + dst_buf) * ML_MAX_AUX_PER_MODEL;
@@ -6255,6 +6287,28 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
         for(size_t i = 0; i < g_gml2_staged_records.size(); i++) {
             const auto &rec = g_gml2_staged_records[i];
             const int gslot = resolved_gslots[i];
+            if(gslot < 0) {
+                /* Collectively retire legacy migrated slot so operator starts cleanly cold. */
+                const int rslot = -(gslot + 1);
+                if(rslot >= 0 && rslot < g_gen_slots_alloc) {
+                    MlGenericSlotState &rst = g_gen_slots[rslot];
+                    rst.owner_rank = rec.head.owner_rank;
+                    rst.last_committed_request_token = 0ULL;
+                    if(rec.head.last_committed_request_token > max_tok) {
+                        max_tok = rec.head.last_committed_request_token;
+                    }
+                    rst.active_pub_buf = -1;
+                    rst.published_gen  = 0ULL;
+                    rst.pub_opt_valid  = false;
+                    rst.pub_adam_t     = 0u;
+                    for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
+                        rst.pub_bufs[b].occupied = false;
+                        rst.pub_bufs[b].quarantined = false;
+                        rst.pub_bufs[b].generation = 0ULL;
+                    }
+                }
+                continue;
+            }
             MlGenericSlotState &st = g_gen_slots[gslot];
             st.owner_rank                   = rec.head.owner_rank;
             st.last_committed_request_token = rec.head.last_committed_request_token;
