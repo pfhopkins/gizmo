@@ -219,6 +219,11 @@ void ml_op_core_flow_finalize(void);
 /* Query whether pocket_slot has published Engine 1 models matching cal_epoch. */
 bool ml_op_core_flow_is_ready(int pocket_slot, uint64_t cal_epoch, bool need_thermo);
 
+/* Query current published Engine 1 model identities for kinematic and (optionally) thermal operators. */
+bool ml_op_core_flow_get_published_ids(int pocket_slot, bool need_thermo,
+                                       MlModelIdentity &kin_id_out,
+                                       MlModelIdentity &th_id_out);
+
 /* Online Self-Supervised Calibration Burst API:
  *   1. begin_calibration(): captures compact opening state at ti_open during native steps.
  *   2. finish_calibration_and_submit_async(): at ti_end > ti_open, matches surviving members by

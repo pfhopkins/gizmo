@@ -58,7 +58,7 @@
 namespace {
 double ss_lookup_pre_cool_hydro_dtu(int i);
 double ss_lookup_pre_cool_hydro_dtu_raw(int i);
-void   ss_refresh_forces_for_cf_reconcile(void);
+bool   ss_refresh_forces_for_cf_reconcile(void);
 }
 #endif
 #include "ml_superstep_multipocket.h"
@@ -757,22 +757,47 @@ double ss_lookup_pre_cool_hydro_dtu_raw(int i)
 }
 
 /* Shared collective native gravity + source-free hydro refresh used to settle CoreFlow closing
- * boundary flux reconciliation before overlapping feedback writes or restart serialization. */
-void ss_refresh_forces_for_cf_reconcile(void)
+ * boundary flux reconciliation before overlapping feedback writes or restart serialization.
+ * Sets in_source_free_hydro_refresh around every trial hydro pass (preventing double metal exchange)
+ * and loops through any mid-density pocket interruptions, returning false fail-closed if any
+ * pending density or gravity rerun remains unresolved across MPI ranks. */
+bool ss_refresh_forces_for_cf_reconcile(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    auto run_fresh_grav = [&]() {
 #ifndef SELFGRAVITY_OFF
-    TreeReconstructFlag = 1;
-    gpu_step_sidx_invalidate();
-    g_ss_ctx.force_fresh_walk = 1;
-    compute_grav_accelerations();
-    g_ss_ctx.force_fresh_walk = 0;
+        TreeReconstructFlag = 1;
+        gpu_step_sidx_invalidate();
+        g_ss_ctx.force_fresh_walk = 1;
+        compute_grav_accelerations();
+        g_ss_ctx.force_fresh_walk = 0;
 #endif
+    };
+    ml_ss_mp_coord::g_cf_grav_rerun_needed = 0;
+    run_fresh_grav();
     if(All.TotN_gas > 0) {
-        compute_hydro_derived_fields_source_free();
+        ml_ss_mp_coord::g_cf_density_rerun_needed = 1;
+        for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
+            ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
+            g_ss_ctx.in_source_free_hydro_refresh = 1;
+            compute_hydro_derived_fields_source_free();
+            g_ss_ctx.in_source_free_hydro_refresh = 0;
+            if(ml_ss_mp_coord::g_cf_grav_rerun_needed) {
+                ml_ss_mp_coord::g_cf_grav_rerun_needed = 0;
+                run_fresh_grav();
+            }
+        }
+        const int rem_loc = (ml_ss_mp_coord::g_cf_density_rerun_needed ||
+                             ml_ss_mp_coord::g_cf_grav_rerun_needed) ? 1 : 0;
+        int rem_any = 0;
+        MPI_Allreduce(&rem_loc, &rem_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(rem_any != 0) {
+            return false;
+        }
         ss_capture_pre_cool_hydro_dtu();
     }
 #endif
+    return true;
 }
 
 /* Shared CoreFlow eligibility predicate (gates discovery, grid rebuild, AND per-pocket mask presizing
@@ -5365,9 +5390,9 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
             int need_any = 0;
             MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, comm);
             if(need_any != 0) {
-                ss_refresh_forces_for_cf_reconcile();
+                if(!ss_refresh_forces_for_cf_reconcile()) {return false;}
                 if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
-                    ss_refresh_forces_for_cf_reconcile();
+                    if(!ss_refresh_forces_for_cf_reconcile()) {return false;}
                     (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
                 }
                 for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -9854,8 +9879,23 @@ void ml_superstep_before_closing_kick(void)
     cf_run_fresh_grav_if_needed();
     for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
         ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
+        g_ss_ctx.in_source_free_hydro_refresh = 1;
         compute_hydro_derived_fields_source_free();
+        g_ss_ctx.in_source_free_hydro_refresh = 0;
         cf_run_fresh_grav_if_needed();
+    }
+    {
+        const int rem_loc = (ml_ss_mp_coord::g_cf_density_rerun_needed ||
+                             ml_ss_mp_coord::g_cf_grav_rerun_needed) ? 1 : 0;
+        int rem_any = 0;
+        MPI_Allreduce(&rem_loc, &rem_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(rem_any != 0) {
+            gizmo_request_controlled_stop(7897, "ml_superstep: incomplete CoreFlow hydro refresh before closing kick",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:cf_pre_kick_refresh");
+            endrun(7897);
+            return;
+        }
     }
     /* Capture pre-cooling hydro DtInternalEnergy on active gas cells BEFORE cooling zeroes it (P1-1!) */
     ss_capture_pre_cool_hydro_dtu();
@@ -9864,15 +9904,13 @@ void ml_superstep_before_closing_kick(void)
      * native gravity + source-free hydro and re-verify before do_second_halfstep_kick() with zero
      * discrete-source double-application and zero energy clipping!). */
     if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
-        ml_ss_mp_coord::g_cf_grav_rerun_needed = 1;
-        cf_run_fresh_grav_if_needed();
-        ml_ss_mp_coord::g_cf_density_rerun_needed = 1;
-        for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
-            ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
-            compute_hydro_derived_fields_source_free();
-            cf_run_fresh_grav_if_needed();
+        if(!ss_refresh_forces_for_cf_reconcile()) {
+            gizmo_request_controlled_stop(7897, "ml_superstep: incomplete CoreFlow hydro refresh after boundary reconcile",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:cf_bndry_refresh");
+            endrun(7897);
+            return;
         }
-        ss_capture_pre_cool_hydro_dtu();
         (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
     }
 

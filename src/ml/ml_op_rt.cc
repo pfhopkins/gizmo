@@ -229,6 +229,22 @@ struct MlOpRtCtx {
     int                 win_hop_km    = -1;
     std::vector<double> win_teach_X;
     std::vector<double> win_teach_Y;
+    /* Per-segment teacher staging buffer: committed into win_teach_* ONLY after the collective
+     * Schur guard accepts the segment (guard fallback discards staged rows for that segment!). */
+    int                 seg_teach_idx = -1;
+    std::vector<double> seg_teach_X;
+    std::vector<double> seg_teach_Y;
+
+    void flush_staged_seg_teach()
+    {
+        if(!seg_teach_X.empty() && !seg_teach_Y.empty()) {
+            win_teach_X.insert(win_teach_X.end(), seg_teach_X.begin(), seg_teach_X.end());
+            win_teach_Y.insert(win_teach_Y.end(), seg_teach_Y.begin(), seg_teach_Y.end());
+        }
+        seg_teach_X.clear();
+        seg_teach_Y.clear();
+        seg_teach_idx = -1;
+    }
 
     /* Telemetry */
     uint64_t   stat_calls           = 0ULL;
@@ -751,6 +767,9 @@ static void ml_rt_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double lum_t
     ctx->win_hop_km    = -1;
     ctx->win_teach_X.clear();
     ctx->win_teach_Y.clear();
+    ctx->seg_teach_X.clear();
+    ctx->seg_teach_Y.clear();
+    ctx->seg_teach_idx = -1;
 
     /* Non-blocking poll of any completed background Engine 1 quantum */
     (void)ml_engine_dag_poll();
@@ -882,13 +901,19 @@ static void ml_rt_hook_after_solve_dev(void *ctx_ptr, const RtImplicitDevView *d
         int ws_all = 0;
         MPI_Allreduce(&ws_loc, &ws_all, 1, MPI_INT, MPI_LAND, comm);
         if(!ws_all) {return;}
+        /* Entering a new segment means the previous segment passed the collective Schur guard:
+         * commit its staged teacher rows before collecting rows for dv->seg_idx. */
+        if(ctx->seg_teach_idx != dv->seg_idx) {
+            ctx->flush_staged_seg_teach();
+            ctx->seg_teach_idx = dv->seg_idx;
+        }
         if(!ctx->win_have_hops || ctx->win_hop_seg != dv->seg_idx || ctx->win_hop_km != dv->k_macro_idx) {
             ml_rt_compute_multihop_dev(ctx->ws, *dv, n_core, n_tot, dt_macro);
             ctx->win_have_hops = true;
             ctx->win_hop_seg   = dv->seg_idx;
             ctx->win_hop_km    = dv->k_macro_idx;
         }
-        ml_rt_extract_teacher_dev(ctx->ws, *dv, n_core, n_tot, dt_macro, ctx->win_teach_X, ctx->win_teach_Y);
+        ml_rt_extract_teacher_dev(ctx->ws, *dv, n_core, n_tot, dt_macro, ctx->seg_teach_X, ctx->seg_teach_Y);
     }
 }
 
@@ -896,6 +921,10 @@ static void ml_rt_hook_on_guard_fallback(void *ctx_ptr, bool was_warm)
 {
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
     ctx->stat_guard_fallbacks++;
+    /* Discard teacher rows staged from the guard-rejected Schur segment so RT never trains on them! */
+    ctx->seg_teach_X.clear();
+    ctx->seg_teach_Y.clear();
+    ctx->seg_teach_idx = -1;
     if(was_warm) {
         ctx->rejected_gen      = ctx->verified_gen;
         ctx->published         = 0;
@@ -910,6 +939,7 @@ static void ml_rt_hook_on_guard_fallback(void *ctx_ptr, bool was_warm)
 static void ml_rt_hook_finish_window(void *ctx_ptr, MPI_Comm comm, uint64_t topo_epoch, double lum_tot_now)
 {
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
+    ctx->flush_staged_seg_teach();
     ctx->release_win_lease();
     ctx->windows_seen++;
     const int n_sam = (int)(ctx->win_teach_Y.size() / (size_t)ML_RT_NN_OUT);

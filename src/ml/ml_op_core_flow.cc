@@ -1975,6 +1975,26 @@ bool ml_op_core_flow_is_ready(int pocket_slot, uint64_t cal_epoch, bool need_the
     return ok_t;
 }
 
+bool ml_op_core_flow_get_published_ids(int pocket_slot, bool need_thermo,
+                                       MlModelIdentity &kin_id_out,
+                                       MlModelIdentity &th_id_out)
+{
+    kin_id_out = MlModelIdentity{};
+    th_id_out  = MlModelIdentity{};
+    if(pocket_slot < 0 || pocket_slot >= ML_CF_MAX_POCKETS || g_cf_ctx.op_kin < 0) {return false;}
+    if(!ml_engine_get_published_identity(g_cf_ctx.op_kin, pocket_slot, kin_id_out) || !kin_id_out.is_valid()) {
+        return false;
+    }
+    if(need_thermo) {
+        if(g_cf_ctx.op_thermo < 0 ||
+           !ml_engine_get_published_identity(g_cf_ctx.op_thermo, pocket_slot, th_id_out) ||
+           !th_id_out.is_valid()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ml_op_core_flow_is_training_inflight(MPI_Comm comm, int pocket_slot)
 {
     if(pocket_slot < 0 || pocket_slot >= ML_CF_MAX_POCKETS || g_cf_ctx.op_kin < 0) {return false;}
@@ -2080,9 +2100,21 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
 
         std::vector<double> kin_X, kin_Y, th_X, th_Y;
         const int n_open = (int)cs.open_all.size();
-        const int stride = std::max(1, (n_open + ML_CF_MAX_TEACH - 1) / ML_CF_MAX_TEACH);
-        for(int i = 0; i < n_open; i += stride) {
+        int n_gas_open = 0;
+        for(int i = 0; i < n_open; i++) {
+            if(cs.open_all[(size_t)i].is_gas) {n_gas_open++;}
+        }
+        const int kin_stride = std::max(1, (n_open + ML_CF_MAX_TEACH - 1) / ML_CF_MAX_TEACH);
+        const int gas_stride = std::max(1, (n_gas_open + ML_CF_MAX_TEACH - 1) / ML_CF_MAX_TEACH);
+        for(int i = 0, gas_seen = 0; i < n_open; i++) {
             const MlCfMemberState &m0 = cs.open_all[(size_t)i];
+            const bool want_kin = ((i % kin_stride) == 0);
+            bool want_gas = false;
+            if(m0.is_gas) {
+                want_gas = ((gas_seen % gas_stride) == 0);
+                gas_seen++;
+            }
+            if(!want_kin && !want_gas) {continue;}
             auto it = end_map.find(m0.key);
             if(it == end_map.end()) {continue;}
             const int j = it->second;
@@ -2097,7 +2129,7 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
 
             double dtk_c = 0.0, xb_c[3] = {0.0, 0.0, 0.0}, vb_c[3] = {0.0, 0.0, 0.0};
             ml_cf_kinematic_baseline(m0, cs.scales.v_sc, dt_cal_actual, dtk_c, xb_c, vb_c);
-            if(frame_rank >= 1) {
+            if(want_kin && frame_rank >= 1) {
                 double dx_res[3], dv_res[3];
                 for(int d = 0; d < 3; d++) {
                     dx_res[d] = m1.x[d] - xb_c[d];
@@ -2123,7 +2155,7 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
                 }
             }
 
-            if(m0.is_gas && m1.is_gas) {
+            if(want_gas && m0.is_gas && m1.is_gas) {
                 /* Skip migrated gas cells lacking a cooling baseline when cooling is enabled
                  * (prevents teaching cooling into the residual on top of deployment's cooled baseline). */
                 if(cs.meta.use_cooling && !(end_ub[(size_t)j] > 0.0)) {continue;}
