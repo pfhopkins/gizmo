@@ -772,6 +772,65 @@ void merge_and_split_particles(void)
 #if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
                     if (do_allow_merger && (P[i].Type == 0) && (CellP[i].CompositionType != CellP[j].CompositionType)) {do_allow_merger = 0;} /* never merge two materials (gas into a solid, iron into rock) */
 #endif
+                    if (do_allow_merger && (P[i].Type == 0)) {
+                        /* merge_particles_ij divides by CellP[].Density; reject non-positive or non-finite densities. */
+                        const double rho_i = (double)CellP[i].Density, rho_j = (double)CellP[j].Density;
+                        if (!(rho_i > 0. && isfinite(rho_i) && rho_j > 0. && isfinite(rho_j))) {
+                            do_allow_merger = 0;
+                        }
+#if defined(MAGNETIC) || defined(COSMIC_RAY_FLUID) || defined(RADTRANSFER)
+                        else {
+                            /* Volume-integrated B, divergence-cleaning, CR and radiation fields are summed onto survivor j.
+                               Screen out pre-merge volume-collapse pairs using the solver's post-merge volume estimate. */
+                            constexpr double max_volume_compression = 3.0;
+                            const double vol_i = (double)P[i].Mass / rho_i, vol_j = (double)P[j].Mass / rho_j;
+#ifdef HYDRO_SPH
+                            double vol_est = ((double)P[i].Mass + (double)P[j].Mass) / rho_j;
+#else
+                            double vol_est = vol_j; /* MFM/MFV/GR geometric volume (w=0 screen) */
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+                            const double v_ei = (double)CellP[i].Volume_ExplicitInt, v_ej = (double)CellP[j].Volume_ExplicitInt;
+                            if ((v_ei > 0. && !isfinite(v_ei)) || (v_ej > 0. && !isfinite(v_ej))) {
+                                do_allow_merger = 0;
+                            }
+#if (NUMDIMS > 1)
+                            else {
+                                const double v_swept = ((v_ei > 0.) ? v_ei : vol_i) + ((v_ej > 0.) ? v_ej : vol_j);
+                                /* density_loop clamps swept volume to <= 6 * Volume_0 (pre-merge kernel volume stored in Volume_Target). */
+                                const double v0_j = (CellP[j].Volume_Target > 0. && isfinite((double)CellP[j].Volume_Target)) ? (double)CellP[j].Volume_Target : vol_j;
+                                vol_est = DMIN(v_swept, 6.0 * v0_j);
+                            }
+#endif
+#endif
+#ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
+                            const double r_ei = (double)CellP[i].Density_ExplicitInt, r_ej = (double)CellP[j].Density_ExplicitInt;
+                            if (r_ei > 0. && r_ej > 0.) {
+                                if (!(isfinite(r_ei) && isfinite(r_ej))) {do_allow_merger = 0;}
+#ifdef SOLID_VOLUME_FROM_SOLID_NEIGHBOURS
+                                else if (solid_material_is_elastic(CellP[j].CompositionType))
+#else
+                                else
+#endif
+                                {
+                                    const double v_exp = (double)P[i].Mass / r_ei + (double)P[j].Mass / r_ej;
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+                                    vol_est = DMIN(vol_est, v_exp);
+#else
+                                    vol_est = v_exp;
+#endif
+                                }
+                            }
+#endif
+                            if (do_allow_merger) {
+                                const double vol_comp = (vol_est > 0. && isfinite(vol_est)) ? ((vol_i + vol_j) / vol_est) : MAX_REAL_NUMBER;
+                                if (!(isfinite(vol_comp) && vol_comp <= max_volume_compression)) {
+                                    do_allow_merger = 0;
+                                }
+                            }
+                        }
+#endif
+                    }
                     if (do_allow_merger) {threshold_val=m_eff; target_for_merger=j;}
                 }
                 if (target_for_merger >= 0) {
