@@ -1369,6 +1369,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                             [&](const int i, int &chg) {
                                 const int idx = off + i;
                                 const CrImplicitVec3d qi = d_q(idx);
+                                const double ui = d_u(idx);
                                 const double avail_e = (d_E(idx) > 0.0) ? d_E(idx) : 0.0;
                                 const double avail_n = (d_N(idx) > 0.0) ? d_N(idx) : 0.0;
                                 const double ratio_i = (avail_e > 0.0 && avail_n > 0.0) ? (avail_n / avail_e) : 0.0;
@@ -1377,8 +1378,14 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                     const CrImplicitCsrEdge ed = d_edges(e);
                                     const int j = ed.j;
                                     const CrImplicitVec3d qj = d_q(off + j);
-                                    const double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
-                                                        - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
+                                    double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
+                                                  - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
+                                    /* Second-Law entropy / Sharma-Hammett uphill limiter (matching native
+                                     * cosmic_ray_diffusion_functions.h sign_c0 < 0): zero anti-diffusive
+                                     * 2-hop Mimetic face fluxes flowing from lower to higher u*.
+                                     * Bitwise symmetric in i <-> j; preserves exact k_perp = 0 & conservation. */
+                                    const double du_ij = d_u(off + j) - ui;
+                                    if(phi_ij * du_ij < 0.0) { phi_ij = 0.0; }
                                     const double dE = dt_step * phi_ij;
                                     if(dE < 0.0) {
                                         out_e_raw += (-dE);
@@ -1419,6 +1426,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         [&](const int i, double &acc_lost) {
                             const int idx = off + i;
                             const CrImplicitVec3d qi = d_q(idx);
+                            const double ui = d_u(idx);
                             const double si = d_s(idx), ei = d_E(idx), ni = d_N(idx);
                             const double ratio_i = (ei > 0.0 && ni > 0.0) ? (ni / ei) : 0.0;
                             double dE_tot = 0.0, dN_tot = 0.0, raw_out = 0.0, lost_out = 0.0;
@@ -1426,8 +1434,10 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                 const CrImplicitCsrEdge ed = d_edges(e);
                                 const int j = ed.j;
                                 const CrImplicitVec3d qj = d_q(off + j);
-                                const double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
-                                                    - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
+                                double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
+                                              - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
+                                const double du_ij = d_u(off + j) - ui;
+                                if(phi_ij * du_ij < 0.0) { phi_ij = 0.0; }
                                 const double dE_raw = dt_step * phi_ij;
                                 double dE_ij = 0.0, dN_ij = 0.0;
                                 if(dE_raw >= 0.0) {
@@ -1502,6 +1512,8 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                     d_E(idx) = (en < 0.0 && en >= -1.0e-15 * fabs(e0)) ? 0.0 : en;
                     d_N(idx) = (nn < 0.0 && nn >= -1.0e-15 * fabs(n0)) ? 0.0 : nn;
                 });
+            /* Fence before next sub-step/attempt can mutate h_bin_act (prevents async H2D / host-alias race) */
+            exec.fence("cr_imp_sub_done");
         }
 
         /* Lock in every bin that survived all k_sub conservative sub-steps of this attempt */
