@@ -1344,7 +1344,7 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
                 na.in_half[f] = std::max(0.25, 0.5 * (hi - lo));
             }
             for(int o = 0; o < n_out; o++) {
-                double mx = 0.25;
+                double mx = 0.02;
                 for(int s = 0; s < n_sam; s++) {
                     const double a = std::fabs(Yr[(size_t)s * (size_t)n_out + (size_t)o]);
                     if(a > mx) {mx = a;}
