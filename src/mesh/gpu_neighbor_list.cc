@@ -1115,6 +1115,7 @@ struct GxSenderWorkspace {
     long routing_generation = -1;
     uint64_t routing_bound_epoch = 0;
     integertime routing_time = -1;
+    bool srm_state_dirty = true;
 };
 static GxSenderWorkspace g_gx_sender_ws;
 static int gx_device_tree_view_build_impl(struct GxDeviceTreeView *out, int local_particle_slots,
@@ -2225,6 +2226,31 @@ static void gx_sender_init_envelope(gx_export_envelope_t &e, const gx_query_t &q
     e._pad = 0;
 }
 
+/* SSOT capture-to-envelope scatter for one query, shared by gx_sender_peer_scan_scatter_fused
+ * and standalone gx_sender_scatter. */
+KOKKOS_FORCEINLINE_FUNCTION
+static void gx_sender_scatter_one_query(int qi, const int *ecd, const GxSenderCapture &capture,
+                                        const gx_query_t *qd, const int64_t *peer_offsets_d,
+                                        gx_export_envelope_t *envd)
+{
+    int remaining = ecd[qi] < 0 ? -ecd[qi] : ecd[qi];
+    if(remaining == 0) {return;}
+    const int *saved = capture.words + capture.row_offsets[qi];
+    const auto &q = qd[qi];
+    while(remaining > 0) {
+        const int header = *saved++;
+        const int peer = header & (GX_SENDER_CAPTURE_PEER_LIMIT - 1);
+        const int count = header >> 16;
+        int64_t dst = peer_offsets_d[peer] + *saved++;
+        for(int first = 0; first < count; first += NODELISTLENGTH) {
+            auto &e = envd[dst++];
+            gx_sender_init_envelope(e, q, Kokkos::min(NODELISTLENGTH, count - first));
+            for(int j = 0; j < e.n_nodes; j++) {e.nodes[j] = *saved++;}
+        }
+        remaining -= count;
+    }
+}
+
 KOKKOS_INLINE_FUNCTION
 static void gx_sender_group_pairs(const gx_query_t &q, const GxSenderLeafPair *pairs, int np,
                                   int64_t *peer_slots, gx_export_envelope_t *envelopes,
@@ -2794,6 +2820,7 @@ static bool gx_sender_ensure_peer_and_query_ws(const struct gx_query_t *h_querie
            !g_gx_sender_ws.send_counts_d || !g_gx_sender_ws.send_displs_d ||
            !g_gx_sender_ws.send_counts_pin || !g_gx_sender_ws.send_displs_pin) {return false;}
         g_gx_sender_ws.cap_peers = NTask;
+        g_gx_sender_ws.srm_state_dirty = true;
     }
     if(!queries_device && query_bytes <= query_pin_limit && g_gx_sender_ws.queries_pin_cap < n_queries) {
         gizmo_gpu_free_pinned_host(g_gx_sender_ws.queries_pin);
@@ -3015,6 +3042,7 @@ static int gx_device_sender_walk_flat_sym(const struct gx_query_t *h_queries, in
                 Kokkos::View<gx_query_t *, DevSp, Unm>(g_gx_sender_ws.queries_d, (size_t)n_queries),
                 Kokkos::View<const gx_query_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_gx_sender_ws.queries_pin, (size_t)n_queries));
         }
+        g_gx_sender_ws.srm_state_dirty = true;
         Kokkos::deep_copy(exec, Kokkos::View<int *, DevSp, Unm>(statusd, GX_SENDER_STATUS_WORDS), 0);
 
         auto count_functor = KOKKOS_LAMBDA(const TeamMember &team) {
@@ -3929,6 +3957,7 @@ static bool gx_sender_reserve_queries(int n_queries)
             return false;
         }
         g_gx_sender_ws.cap_queries = n_queries;
+        g_gx_sender_ws.srm_state_dirty = true;
     }
     return true;
 }
@@ -4202,8 +4231,11 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                 g_gx_sender_ws.queries_pin, (size_t)n_queries);
             Kokkos::deep_copy(exec, qdv, qhv);
         }
-        Kokkos::deep_copy(exec, Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(statusd, GX_SENDER_STATUS_WORDS), 0);
-        Kokkos::deep_copy(exec, Kokkos::View<int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(peer_counts_d, (size_t)ntask), (int64_t)0);
+        if(g_gx_sender_ws.srm_state_dirty) {
+            Kokkos::deep_copy(exec, Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(statusd, GX_SENDER_STATUS_WORDS), 0);
+            Kokkos::deep_copy(exec, Kokkos::View<int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(peer_counts_d, (size_t)ntask), (int64_t)0);
+        }
+        g_gx_sender_ws.srm_state_dirty = true;
         Kokkos::parallel_for("gx_sender_count", policy, KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
             char *base = (char *)team.team_scratch(0).get_shmem(scratch_bytes);
             const int lane = team.team_rank();
@@ -4276,7 +4308,76 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
             const int64_t win_cap = (window_records > (size_t)INT_MAX) ? (int64_t)INT_MAX : (int64_t)window_records;
             constexpr bool pin_dev_ok = Kokkos::SpaceAccessibility<Exec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
             const bool use_fused_srm_scan = !gizmo_gpu_default_space_is_host() && ntask <= 1024;
-            if(use_fused_srm_scan) {
+            const bool use_fused_srm_scatter = use_fused_srm_scan && n_queries <= 1024;
+            gx_export_envelope_t *envd = send_window;
+            if(use_fused_srm_scatter) {
+                using ScratchI64 = Kokkos::View<int64_t *, typename Exec::scratch_memory_space, Unm>;
+                constexpr int kScanTeam = 256;
+                int64_t *const total_env_pin_v = g_gx_sender_ws.total_env_pin;
+                int *const status_pin_v = g_gx_sender_ws.status_pin;
+                int *const sc_pin_v = g_gx_sender_ws.send_counts_pin;
+                int *const sd_pin_v = g_gx_sender_ws.send_displs_pin;
+                Kokkos::TeamPolicy<Exec> spol(exec, 1, kScanTeam, 1);
+                spol.set_scratch_size(0, Kokkos::PerTeam(ScratchI64::shmem_size(kScanTeam)));
+                Kokkos::parallel_for("gx_sender_peer_scan_scatter_fused", spol,
+                    KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<Exec>::member_type &team) {
+                        const int tid = team.team_rank();
+                        const int tsize = team.team_size();
+                        ScratchI64 s_blk(team.team_scratch(0), tsize);
+                        const int chunk = (ntask + tsize - 1) / tsize;
+                        const int lo = (tid * chunk < ntask) ? (tid * chunk) : ntask;
+                        const int hi = (lo + chunk < ntask) ? (lo + chunk) : ntask;
+                        int64_t my_sum = 0;
+                        for(int i = lo; i < hi; ++i) {my_sum += peer_counts_d[i];}
+                        s_blk(tid) = my_sum;
+                        team.team_barrier();
+                        int64_t grand = 0;
+                        Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, tsize),
+                            [&](const int i, int64_t &upd, const bool final) {
+                                const int64_t v = s_blk(i);
+                                if(final) {s_blk(i) = upd;}
+                                upd += v;
+                            }, grand);
+                        team.team_barrier();
+                        int64_t cur = s_blk(tid);
+                        for(int i = lo; i < hi; ++i) {
+                            const int64_t cnt = peer_counts_d[i];
+                            peer_offsets_d[i] = cur;
+                            peer_cursor_d[i] = cur;
+                            send_counts_d[i] = (int)cnt;
+                            send_displs_d[i] = (int)cur;
+                            if constexpr (pin_dev_ok) {
+                                sc_pin_v[i] = (int)cnt;
+                                sd_pin_v[i] = (int)cur;
+                            }
+                            cur += cnt;
+                        }
+                        if(tid == 0) {
+                            peer_offsets_d[ntask] = grand;
+                            if constexpr (pin_dev_ok) {*total_env_pin_v = grand;}
+                        }
+                        if constexpr (pin_dev_ok) {
+                            for(int k = tid; k < GX_SENDER_STATUS_WORDS; k += tsize) {status_pin_v[k] = statusd[k];}
+                        }
+                        team.team_barrier();
+                        const int64_t tot = peer_offsets_d[ntask];
+                        const bool scatter_ok = (tot >= 0 && tot <= win_cap && statusd[0] == 0
+                                                 && statusd[GX_SENDER_CAPTURE_OVERFLOW] == 0);
+                        if(scatter_ok && tot > 0) {
+                            for(int qi = tid; qi < n_queries; qi += tsize) {
+                                gx_sender_scatter_one_query(qi, ecd, capture, qd, peer_offsets_d, envd);
+                            }
+                        }
+                        if constexpr (pin_dev_ok) {
+                            const bool self_clean = scatter_ok && (statusd[1] == 0);
+                            team.team_barrier();
+                            if(self_clean) {
+                                for(int i = tid; i < ntask; i += tsize) {peer_counts_d[i] = (int64_t)0;}
+                                for(int k = tid; k < GX_SENDER_STATUS_WORDS; k += tsize) {statusd[k] = 0;}
+                            }
+                        }
+                    });
+            } else if(use_fused_srm_scan) {
                 using ScratchI64 = Kokkos::View<int64_t *, typename Exec::scratch_memory_space, Unm>;
                 constexpr int kScanTeam = 256;
                 int64_t *const total_env_pin_v = g_gx_sender_ws.total_env_pin;
@@ -4324,7 +4425,7 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                         }
                         if constexpr (pin_dev_ok) {
                             /* All writers of statusd finished before this scan; gx_sender_scatter is read-only on statusd. */
-                            if(tid < GX_SENDER_STATUS_WORDS) {status_pin_v[tid] = statusd[tid];}
+                            for(int k = tid; k < GX_SENDER_STATUS_WORDS; k += tsize) {status_pin_v[k] = statusd[k];}
                         }
                     });
             } else {
@@ -4340,28 +4441,14 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                         send_displs_d[i] = (int)peer_offsets_d[i];
                     });
             }
-            gx_export_envelope_t *envd = send_window;
-            Kokkos::parallel_for("gx_sender_scatter", Kokkos::RangePolicy<Exec>(exec, 0, n_queries),
-                KOKKOS_LAMBDA(const int qi) {
-                    const int64_t tot = peer_offsets_d[ntask];
-                    if(tot <= 0 || tot > win_cap || statusd[0] != 0 || statusd[GX_SENDER_CAPTURE_OVERFLOW] != 0) {return;}
-                    int remaining = ecd[qi] < 0 ? -ecd[qi] : ecd[qi];
-                    if(remaining == 0) {return;}
-                    const int *saved = capture.words + capture.row_offsets[qi];
-                    const auto &q = qd[qi];
-                    while(remaining > 0) {
-                        const int header = *saved++;
-                        const int peer = header & (GX_SENDER_CAPTURE_PEER_LIMIT - 1);
-                        const int count = header >> 16;
-                        int64_t dst = peer_offsets_d[peer] + *saved++;
-                        for(int first = 0; first < count; first += NODELISTLENGTH) {
-                            auto &e = envd[dst++];
-                            gx_sender_init_envelope(e, q, Kokkos::min(NODELISTLENGTH, count - first));
-                            for(int j = 0; j < e.n_nodes; j++) {e.nodes[j] = *saved++;}
-                        }
-                        remaining -= count;
-                    }
-                });
+            if(!use_fused_srm_scatter) {
+                Kokkos::parallel_for("gx_sender_scatter", Kokkos::RangePolicy<Exec>(exec, 0, n_queries),
+                    KOKKOS_LAMBDA(const int qi) {
+                        const int64_t tot = peer_offsets_d[ntask];
+                        if(tot <= 0 || tot > win_cap || statusd[0] != 0 || statusd[GX_SENDER_CAPTURE_OVERFLOW] != 0) {return;}
+                        gx_sender_scatter_one_query(qi, ecd, capture, qd, peer_offsets_d, envd);
+                    });
+            }
             if(!use_fused_srm_scan || !pin_dev_ok) {
                 Kokkos::deep_copy(exec, Kokkos::View<int64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_gx_sender_ws.total_env_pin, 1),
                                   Kokkos::View<const int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(peer_offsets_d + ntask, 1));
@@ -4379,6 +4466,11 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
             capture_overflow = (g_gx_sender_ws.status_pin[GX_SENDER_CAPTURE_OVERFLOW] != 0);
             if(total_env < 0 || total_env > (int64_t)INT_MAX) {return decline(GX_SENDER_SETUP);}
             emit_to_window = (total_env > 0 && (uint64_t)total_env <= window_records);
+            if(use_fused_srm_scatter && pin_dev_ok && !capture_overflow
+               && g_gx_sender_ws.status_pin[1] == 0
+               && total_env <= win_cap) {
+                g_gx_sender_ws.srm_state_dirty = false;
+            }
             if(total_env > 0 && (capture_overflow || !emit_to_window)) {
                 /* Guarded scatter above was a clean no-op; run fallback emit pass. */
                 if(!emit_to_window) {
@@ -8042,6 +8134,23 @@ static int ngl_walk_lanes_per_query(int num_active)
 }
 
 /* Internal list-builder implementation; max_pairs/fit_sources bound is used by batched group search. */
+/* SSOT neighbor keep/trim predicate shared across fused and legacy slice-trim count & compact passes. */
+KOKKOS_FORCEINLINE_FUNCTION
+static int ngb_slice_trim_keep_pred(int j, int first_ex, const struct particle_data *P_dev,
+                                    int tbm_t, int smode_t, mode_b_radius_policy_t pol_t,
+                                    double jscale_t, double qx, double qy, double qz, double R)
+{
+    if(j >= first_ex) {return 1;}
+    const struct particle_data &pj = P_dev[j];
+    if(!((1 << pj.Type) & tbm_t)) {return 0;}
+    const double h_j = (smode_t == NGB_SEARCH_ONEWAY) ? 0.0
+                     : nlr_particle_symmetric_radius(pj, pol_t) * jscale_t;
+    return gx_pair_accept_wrap_and_test(qx - (double)pj.Pos[0],
+                                        qy - (double)pj.Pos[1],
+                                        qz - (double)pj.Pos[2],
+                                        R, h_j, smode_t) ? 1 : 0;
+}
+
 static void ngl_build_impl(struct particle_data *P_shared, int num_total, int *active_indices_host, int num_active,
                            int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl, gpu_spatial_index_t *cached_idx,
                            double search_radius_factor, const double *search_radii_host, const double *source_positions_host,
@@ -10303,6 +10412,9 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                             ? std::min(gnl->pair_capacity, kSliceChainCapPairs) : 0;
                         bool can_slice_chain = false;
                         bool want_slice_keep = false;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+                        static int s_fused_slice_trim_waves = -1;
+#endif
 #ifndef GHOST_WRITE_DETECTOR
                         if(!inline_exact_trim && recycle_csr && gnl->neighbors && gnl->pair_capacity >= 64
                            && need_trim_sl && !callers_array && P_shared == P
@@ -10333,7 +10445,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                     const size_t post_b = calc_add();
                                     if(post_b > add_b) {pre_ok = (gizmo_device_has_room(post_b, 0.25) != 0);}
                                 }
-                                const size_t keep_add_b = pre_ok ? calc_keep_add() : 0u;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+                                const bool skip_keep_for_fused = (num_active <= 64) && (s_fused_slice_trim_waves != 0);
+#else
+                                const bool skip_keep_for_fused = false;
+#endif
+                                const size_t keep_add_b = (pre_ok && !skip_keep_for_fused) ? calc_keep_add() : 0u;
                                 want_slice_keep = pre_ok && keep_add_b > 0
                                     && ngl_optional_device_fits_no_trim(calc_add() + keep_add_b, 0.25);
                                 const bool drift_still_warm = !need_drift_sl || (num_total > 0
@@ -10563,7 +10680,122 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                     const int league_t = (num_active + rows_t - 1) / rows_t;
                                     const int *const d_cnt_in = chain_drift_launched ? pool.drift_cnt : nullptr;
                                     int *const d_cnt_pin_out = chain_drift_launched ? pool.drift_cnt_pin : nullptr;
+                                    int64_t *const trim_off_pin_v = pool.trim_off_pin;
 
+                                    bool fused_slice_trim_launched = false;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+                                    constexpr int kFusedSliceTrimMaxRows = 64;
+                                    if(na_t <= kFusedSliceTrimMaxRows) {
+#if defined(KOKKOS_ENABLE_HIP)
+                                        constexpr int kTrimWaves = 8;
+                                        constexpr int kTrimVlen  = 64;
+#else
+                                        constexpr int kTrimWaves = 16;
+                                        constexpr int kTrimVlen  = 32;
+#endif
+                                        using FusedTrimPol = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<512, 1>>;
+                                        using FusedTrimMember = typename FusedTrimPol::member_type;
+                                        const size_t fused_trim_sh = NglScratchI64::shmem_size(kFusedSliceTrimMaxRows + 1);
+                                        const auto fused_trim_fn = KOKKOS_LAMBDA(const FusedTrimMember &team) {
+                                            NglScratchI64 s_kept(team.team_scratch(0), kFusedSliceTrimMaxRows + 1);
+                                            const int64_t np = old_off[na_t];
+                                            const bool ok_run = (d_slice_meta[0] != 0) && (np > 0) && (np <= chain_pcap);
+                                            if(ok_run) {
+                                                for(int aa = team.team_rank(); aa < na_t; aa += team.team_size()) {
+                                                    const int64_t lo = old_off[aa];
+                                                    const int len = (int)(old_off[aa + 1] - lo);
+                                                    const double R = radii_t[aa] * rfac_t;
+                                                    const double qx = src_pos_t[aa*3+0], qy = src_pos_t[aa*3+1], qz = src_pos_t[aa*3+2];
+                                                    int kept_cnt = 0;
+                                                    Kokkos::parallel_reduce(Kokkos::ThreadVectorRange(team, len),
+                                                        [&](const int s, int &l_cnt) {
+                                                            const int j = old_ngb[lo + s];
+                                                            l_cnt += ngb_slice_trim_keep_pred(j, first_ex, P_dev, tbm_t,
+                                                                                              smode_t, pol_t, jscale_t,
+                                                                                              qx, qy, qz, R);
+                                                        }, kept_cnt);
+                                                    Kokkos::single(Kokkos::PerThread(team), [&]() {s_kept(aa) = (int64_t)kept_cnt;});
+                                                }
+                                            }
+                                            team.team_barrier();
+                                            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                                                int64_t cur = 0;
+                                                for(int aa = 0; aa < na_t; ++aa) {
+                                                    const int64_t c = ok_run ? s_kept(aa) : 0;
+                                                    s_kept(aa) = cur;
+                                                    cur += c;
+                                                }
+                                                s_kept(na_t) = ok_run ? cur : 0;
+                                                if constexpr (slice_pin_dev_ok) {
+                                                    if(d_cnt_in && d_cnt_pin_out) {
+                                                        d_cnt_pin_out[0] = d_cnt_in[0];
+                                                        d_cnt_pin_out[1] = d_cnt_in[1];
+                                                    }
+                                                }
+                                            });
+                                            team.team_barrier();
+                                            for(int aa = team.team_rank(); aa <= na_t; aa += team.team_size()) {
+                                                Kokkos::single(Kokkos::PerThread(team), [&]() {
+                                                    const int64_t off_v = s_kept(aa);
+                                                    d_kept[aa] = off_v;
+                                                    if constexpr (slice_pin_dev_ok) {trim_off_pin_v[aa] = off_v;}
+                                                });
+                                            }
+                                            const int64_t nt_val = s_kept(na_t);
+                                            if(ok_run && nt_val > 0 && nt_val < np && nt_val <= spare_cap) {
+                                                for(int aa = team.team_rank(); aa < na_t; aa += team.team_size()) {
+                                                    const int64_t dst = s_kept(aa);
+                                                    const int kept_aa = (int)(s_kept(aa + 1) - dst);
+                                                    if(kept_aa <= 0) {continue;}
+                                                    const int64_t lo = old_off[aa];
+                                                    const int len = (int)(old_off[aa + 1] - lo);
+                                                    if(kept_aa == len) {
+                                                        Kokkos::parallel_for(Kokkos::ThreadVectorRange(team, len),
+                                                            [&](const int s) {new_ngb[dst + (int64_t)s] = old_ngb[lo + s];});
+                                                        continue;
+                                                    }
+                                                    const double R = radii_t[aa] * rfac_t;
+                                                    const double qx = src_pos_t[aa*3+0], qy = src_pos_t[aa*3+1], qz = src_pos_t[aa*3+2];
+                                                    (void)ngl_vector_ballot_compact(team, len, kTrimVlen, 0,
+                                                        [&](const int s) {
+                                                            const int j = old_ngb[lo + s];
+                                                            const int ok = ngb_slice_trim_keep_pred(j, first_ex, P_dev, tbm_t,
+                                                                                                    smode_t, pol_t, jscale_t,
+                                                                                                    qx, qy, qz, R);
+                                                            return ok ? j : -1;
+                                                        },
+                                                        [&](const int j, const int pos) {
+                                                            new_ngb[dst + (int64_t)pos] = j;
+                                                        });
+                                                }
+                                            }
+                                        };
+                                        int use_waves = s_fused_slice_trim_waves;
+                                        if(use_waves < 0) {
+                                            try {
+                                                FusedTrimPol ppol(slice_exec, 1, kTrimWaves, kTrimVlen);
+                                                if((size_t)ppol.scratch_size_max(0) >= fused_trim_sh) {
+                                                    ppol.set_scratch_size(0, Kokkos::PerTeam(fused_trim_sh));
+                                                    const int mt = ppol.team_size_max(fused_trim_fn, Kokkos::ParallelForTag());
+                                                    use_waves = (mt >= kTrimWaves) ? kTrimWaves : (mt >= 4 ? mt : 0);
+                                                } else {
+                                                    use_waves = 0;
+                                                }
+                                                s_fused_slice_trim_waves = use_waves;
+                                            } catch(...) {
+                                                use_waves = 0;
+                                                s_fused_slice_trim_waves = 0;
+                                            }
+                                        }
+                                        if(use_waves >= 4) {
+                                            FusedTrimPol tpol(slice_exec, 1, use_waves, kTrimVlen);
+                                            tpol.set_scratch_size(0, Kokkos::PerTeam(fused_trim_sh));
+                                            Kokkos::parallel_for("ngb_slice_trim_fused_small", tpol, fused_trim_fn);
+                                            fused_slice_trim_launched = true;
+                                        }
+                                    }
+#endif
+                                    if(!fused_slice_trim_launched) {
                                     Kokkos::parallel_for("ngb_slice_trim_count", Kokkos::TeamPolicy<>(slice_exec, league_t, rows_t, lanes_t),
                                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
                                             const int aa = team.league_rank() * team.team_size() + team.team_rank();
@@ -10581,27 +10813,15 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                             Kokkos::parallel_reduce(Kokkos::ThreadVectorRange(team, len),
                                                 [&](const int s, int &l_cnt) {
                                                     const int j = old_ngb[lo + s];
-                                                    int ok = 1;
-                                                    if(j < first_ex) {
-                                                        const struct particle_data &pj = P_dev[j];
-                                                        if(!((1 << pj.Type) & tbm_t)) {
-                                                            ok = 0;
-                                                        } else {
-                                                            const double h_j = (smode_t == NGB_SEARCH_ONEWAY) ? 0.0
-                                                                             : nlr_particle_symmetric_radius(pj, pol_t) * jscale_t;
-                                                            ok = gx_pair_accept_wrap_and_test(qx - (double)pj.Pos[0],
-                                                                                              qy - (double)pj.Pos[1],
-                                                                                              qz - (double)pj.Pos[2],
-                                                                                              R, h_j, smode_t) ? 1 : 0;
-                                                        }
-                                                    }
+                                                    const int ok = ngb_slice_trim_keep_pred(j, first_ex, P_dev, tbm_t,
+                                                                                            smode_t, pol_t, jscale_t,
+                                                                                            qx, qy, qz, R);
                                                     if(d_keep_mask) {d_keep_mask[lo + s] = (unsigned char)ok;}
                                                     l_cnt += ok;
                                                 }, kept_cnt);
                                             Kokkos::single(Kokkos::PerThread(team), [&]() {d_kept[aa] = (int64_t)kept_cnt;});
                                         });
 
-                                    int64_t *const trim_off_pin_v = pool.trim_off_pin;
                                     Kokkos::TeamPolicy<> tspol(slice_exec, 1, kScanTeam, 1);
                                     tspol.set_scratch_size(0, Kokkos::PerTeam(NglScratchI64::shmem_size(kScanTeam)));
                                     Kokkos::parallel_for("ngb_slice_trim_scan_small", tspol,
@@ -10664,28 +10884,18 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                             (void)ngl_vector_ballot_compact(team, len, lanes_t, 0,
                                                 [&](const int s) {
                                                     const int j = old_ngb[lo + s];
-                                                    int ok = 1;
-                                                    if(d_keep_mask) {
-                                                        ok = d_keep_mask[lo + s] ? 1 : 0;
-                                                    } else if(j < first_ex) {
-                                                        const struct particle_data &pj = P_dev[j];
-                                                        if(!((1 << pj.Type) & tbm_t)) {
-                                                            ok = 0;
-                                                        } else {
-                                                            const double h_j = (smode_t == NGB_SEARCH_ONEWAY) ? 0.0
-                                                                             : nlr_particle_symmetric_radius(pj, pol_t) * jscale_t;
-                                                            ok = gx_pair_accept_wrap_and_test(qx - (double)pj.Pos[0],
-                                                                                              qy - (double)pj.Pos[1],
-                                                                                              qz - (double)pj.Pos[2],
-                                                                                              R, h_j, smode_t) ? 1 : 0;
-                                                        }
-                                                    }
+                                                    const int ok = d_keep_mask
+                                                        ? (d_keep_mask[lo + s] ? 1 : 0)
+                                                        : ngb_slice_trim_keep_pred(j, first_ex, P_dev, tbm_t,
+                                                                                   smode_t, pol_t, jscale_t,
+                                                                                   qx, qy, qz, R);
                                                     return ok ? j : -1;
                                                 },
                                                 [&](const int j, const int pos) {
                                                     new_ngb[dst + (int64_t)pos] = j;
                                                 });
                                         });
+                                    }
                                     (void)d_act_t;
 
                                     if constexpr (!slice_pin_dev_ok) {
@@ -12324,22 +12534,11 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                             (void)ngl_vector_ballot_compact(team, len, lanes_t, 0,
                                                 [&](const int s) {
                                                     const int j = old_ngb[lo + s];
-                                                    int ok = 1;
-                                                    if(d_keep_mask) {
-                                                        ok = d_keep_mask[lo + s] ? 1 : 0;
-                                                    } else if(j < first_ex) {
-                                                        const struct particle_data &pj = P_dev[j];
-                                                        if(!((1 << pj.Type) & tbm_t)) {
-                                                            ok = 0;
-                                                        } else {
-                                                            const double h_j = (smode_t == NGB_SEARCH_ONEWAY) ? 0.0
-                                                                             : nlr_particle_symmetric_radius(pj, pol_t) * jscale_t;
-                                                            ok = gx_pair_accept_wrap_and_test(qx - (double)pj.Pos[0],
-                                                                                              qy - (double)pj.Pos[1],
-                                                                                              qz - (double)pj.Pos[2],
-                                                                                              R, h_j, smode_t) ? 1 : 0;
-                                                        }
-                                                    }
+                                                    const int ok = d_keep_mask
+                                                        ? (d_keep_mask[lo + s] ? 1 : 0)
+                                                        : ngb_slice_trim_keep_pred(j, first_ex, P_dev, tbm_t,
+                                                                                   smode_t, pol_t, jscale_t,
+                                                                                   qx, qy, qz, R);
                                                     return ok ? j : -1;
                                                 },
                                                 [&](const int j, const int pos) {
@@ -13685,6 +13884,7 @@ struct GxRecvDevicePool {
     size_t                       send_slots_cap[2] = {0, 0};
     bool                         send_slots_busy[2] = {false, false};
     int                         *flags_d       = nullptr; /* [0]=anomaly, [1]=has_undrifted, [2]=unmapped, [3]=outside_extent, [4]=behind_uniq_cnt */
+    bool                         fast_state_dirty = true;
     bool                         in_use        = false;
     bool                         growing       = false;
 
@@ -13774,6 +13974,7 @@ struct GxRecvDevicePool {
         if(behind_seen_d)   {gizmo_gpu_free_device_unfenced(behind_seen_d);   behind_seen_d = nullptr; behind_seen_cap = 0; behind_seen_gen = 0;}
         if(behind_cnt_pin)  {gizmo_gpu_free_pinned_host(behind_cnt_pin);      behind_cnt_pin = nullptr;}
         if(flags_d)         {gizmo_gpu_free_device_unfenced(flags_d);         flags_d = nullptr;}
+        fast_state_dirty = true;
         if(free_s0)         {gizmo_gpu_free_device_unfenced(send_slots_d[0]); send_slots_d[0] = nullptr; send_slots_cap[0] = 0;}
         if(free_s1)         {gizmo_gpu_free_device_unfenced(send_slots_d[1]); send_slots_d[1] = nullptr; send_slots_cap[1] = 0;}
         leaf_cap = node_cap = j2p_cap = batch_cap = pair_cap = resident_keys_cap = env_displs_cap = 0;
@@ -13789,6 +13990,7 @@ struct GxRecvDevicePool {
         if(!fast_status_d) {
             fast_status_d = (uint64_t *) gizmo_gpu_alloc_device(kFastStatusWords * sizeof(uint64_t), "gx_recv_fast_status");
             if(!fast_status_d) {return false;}
+            fast_state_dirty = true;
         }
         if(!fast_status_pin) {
             fast_status_pin = (uint64_t *) gizmo_gpu_alloc_pinned_host(4u * sizeof(uint64_t), "gx_recv_fast_status_pin");
@@ -13900,6 +14102,7 @@ struct GxRecvDevicePool {
         if(!flags_d) {
             flags_d = (int *) gizmo_gpu_alloc_device(5u * sizeof(int), "gx_recv_flags");
             if(!flags_d) {return false;}
+            fast_state_dirty = true;
         }
         const bool grow_leaf = need_leaf > 0 && leaf_cap < need_leaf;
         const bool grow_node = need_node > 0 && node_cap < need_node;
@@ -15142,6 +15345,161 @@ static bool gx_recv_try_claim_key(uint64_t *table, uint64_t key, uint64_t gen_ta
     return true;
 }
 
+/* SSOT behind-pair evaluator shared by standalone gx_recv_fast_accept_behind_chain (nb > 256)
+ * and fused gx_recv_resident_sort_unique_chain_fused prologue (nb <= 256). */
+KOKKOS_INLINE_FUNCTION
+static void gx_recv_accept_one_behind_pair(uint64_t packed,
+                                           const struct gx_export_envelope_t *env_v,
+                                           const int *env_displs_v, int n_tasks, int me,
+                                           unsigned int supply_mask, int smode,
+                                           const GxRecvLazySoa &lazy_prov,
+                                           uint64_t *emit_hash_v, uint64_t emit_gen_tag_v,
+                                           uint64_t *rkeys, uint64_t emit_cap,
+                                           uint64_t *fs)
+{
+    const int b = (int)(packed >> 32);
+    const int j = (int)(uint32_t)packed;
+    const struct gx_export_envelope_t &e = env_v[b];
+    const int peer = gx_recv_envelope_peer(env_displs_v, n_tasks, b);
+    if(peer >= 0 && peer != me) {
+        const struct gx_recv_leaf_t lf = lazy_prov.get_leaf(j, supply_mask);
+        if(lf.type >= 0 && (supply_mask & (1u << lf.type))
+           && gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0], e.pos[1] - lf.pos[1], e.pos[2] - lf.pos[2],
+                                           e.h, lf.h, smode)) {
+            const uint64_t key = gx_recv_owner_key(peer, j);
+            if(!emit_hash_v || gx_recv_try_claim_key(emit_hash_v, key, emit_gen_tag_v)) {
+                const uint64_t pos = Kokkos::atomic_fetch_add(&fs[2], (uint64_t)1);
+                if(pos < emit_cap) {
+                    rkeys[pos] = key;
+                } else {
+                    Kokkos::atomic_store(&fs[3], (uint64_t)1);
+                }
+            }
+        }
+    }
+}
+
+/* SSOT 1-WG LDS bitonic sort + dedup + peer-histogram epilogue for single-fence receiver walks.
+ * On the fast-return (!fail_fast) path, self-cleans fs[0..kFastStatusWords) and fl_clr[0..5)
+ * after publishing metadata and passing team_barrier(), eliminating gx_recv_clear_fast_state
+ * on the subsequent call while keeping fast_state_dirty fail-closed on any fallback/error. */
+template <class TeamMember, class CountsExtView, bool PinDevOk>
+KOKKOS_INLINE_FUNCTION
+static void gx_recv_chain_epilogue_body(const TeamMember &team,
+                                        uint64_t *fs, int *fl_clr,
+                                        const uint64_t *rkeys, uint64_t emit_cap, uint64_t behind_cap,
+                                        int *owners_ptr, int cap_keys,
+                                        const CountsExtView &counts_ext, int *counts_pin_ptr,
+                                        const int *out_ptr, const int *buniq_ptr, int nt)
+{
+    using ExecSpace = Kokkos::DefaultExecutionSpace;
+    using ScratchU64 = Kokkos::View<uint64_t *, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    using ScratchI = Kokkos::View<int *, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    const int tid = team.team_rank();
+    const int tsize = team.team_size();
+    ScratchU64 s_keys(team.team_scratch(0), cap_keys);
+    ScratchI s_tcnt(team.team_scratch(0), tsize);
+    const uint64_t fast_anom   = fs[0];
+    const uint64_t fast_behind = fs[1];
+    const uint64_t fast_emit   = fs[2];
+    const uint64_t fast_ovf    = fs[3];
+    const bool ovf_cond = (fast_ovf != 0 || fast_behind > behind_cap || fast_emit > emit_cap);
+    const bool fail_fast = (fast_anom != 0 || ovf_cond || fast_emit > (uint64_t)cap_keys);
+    if(fail_fast) {
+        /* Must exit BEFORE zeroing counts_ext[0..nt-1] so env_displs_d[0..nt-1]
+         * stays completely intact for any 2-pass replay fallback. */
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            int *const meta_dst = PinDevOk ? counts_pin_ptr : counts_ext.data();
+            meta_dst[nt]     = (int)fast_anom;
+            meta_dst[nt + 1] = -1;
+            meta_dst[nt + 2] = *out_ptr;
+            meta_dst[nt + 3] = *buniq_ptr;
+            meta_dst[nt + 4] = (fast_emit < (uint64_t)INT_MAX) ? (int)fast_emit : INT_MAX;
+            meta_dst[nt + 5] = ovf_cond ? 1 : 0;
+        });
+        return;
+    }
+    const int live_used = (int)fast_emit;
+    for(int t = tid; t < nt; t += tsize) {
+        counts_ext(t) = 0;
+    }
+    int live_pow2 = 1;
+    while(live_pow2 < live_used) {live_pow2 <<= 1;}
+    for(int idx = tid; idx < live_pow2; idx += tsize) {
+        s_keys(idx) = (idx < live_used) ? rkeys[idx] : UINT64_MAX;
+    }
+    team.team_barrier();
+    if(live_pow2 > 1) {
+        for(int k = 2; k <= live_pow2; k <<= 1) {
+            for(int j = k >> 1; j > 0; j >>= 1) {
+                for(int i = tid; i < live_pow2; i += tsize) {
+                    const int ixj = i ^ j;
+                    if(ixj > i) {
+                        const bool asc = ((i & k) == 0);
+                        const uint64_t a = s_keys(i);
+                        const uint64_t b = s_keys(ixj);
+                        if(asc ? (a > b) : (a < b)) {
+                            s_keys(i) = b;
+                            s_keys(ixj) = a;
+                        }
+                    }
+                }
+                team.team_barrier();
+            }
+        }
+    }
+    const int chunk = (live_used > 0) ? ((live_used + tsize - 1) / tsize) : 0;
+    const int lo = (chunk > 0 && tid * chunk < live_used) ? (tid * chunk) : live_used;
+    const int hi = (lo + chunk < live_used) ? (lo + chunk) : live_used;
+    int my_cnt = 0;
+    for(int k = lo; k < hi; ++k) {
+        const uint64_t key = s_keys(k);
+        if(key == UINT64_MAX) {break;}
+        if(k == 0 || key != s_keys(k - 1)) {++my_cnt;}
+    }
+    s_tcnt(tid) = my_cnt;
+    team.team_barrier();
+    int total_uniq = 0;
+    Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, tsize),
+        [&](const int i, int &upd, const bool final) {
+            const int v = s_tcnt(i);
+            if(final) {s_tcnt(i) = upd;}
+            upd += v;
+        }, total_uniq);
+    team.team_barrier();
+    int dst = s_tcnt(tid);
+    for(int k = lo; k < hi; ++k) {
+        const uint64_t key = s_keys(k);
+        if(key == UINT64_MAX) {break;}
+        if(k == 0 || key != s_keys(k - 1)) {
+            owners_ptr[dst++] = (int)(uint32_t)key;
+            Kokkos::atomic_inc(&counts_ext((int)(key >> 32)));
+        }
+    }
+    team.team_barrier();
+    if constexpr (PinDevOk) {
+        for(int t = tid; t < nt; t += tsize) {
+            counts_pin_ptr[t] = counts_ext(t);
+        }
+    }
+    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+        int *const meta_dst = PinDevOk ? counts_pin_ptr : counts_ext.data();
+        meta_dst[nt]     = 0;
+        meta_dst[nt + 1] = total_uniq;
+        meta_dst[nt + 2] = *out_ptr;
+        meta_dst[nt + 3] = *buniq_ptr;
+        meta_dst[nt + 4] = live_used;
+        meta_dst[nt + 5] = 0;
+    });
+    team.team_barrier();
+    static_assert(GxRecvDevicePool::kFastStatusWords <= 5,
+                  "strided receiver self-clean bound must cover kFastStatusWords");
+    for(int k = tid; k < 5; k += tsize) {
+        if(k < (int)GxRecvDevicePool::kFastStatusWords) {fs[k] = (uint64_t)0;}
+        fl_clr[k] = 0;
+    }
+}
+
 /* Single-pass direct-accept leaf evaluator for resident lazy-SoA symmetric receiver walks (OTH-06).
  * Evaluates BOTH the coarse reference discovery predicate (NEAREST_XYZ + reach_with_slack) AND the
  * exact gx_pair_accept_wrap_and_test predicate on the same loaded leaf (zero second leaf read,
@@ -15501,6 +15859,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     const bool defer_flags_clear = (lazy_soa && resident && n_env <= GX_RECV_BATCH);
     if(!defer_flags_clear) {
         /* clear anomaly, has_undrifted, unmapped, outside_extent, and behind_uniq_cnt asynchronously on recv_exec */
+        g_gx_recv_pool.fast_state_dirty = true;
         Kokkos::deep_copy(recv_exec, UmDevI(flags_d, 5), 0);
     }
 
@@ -15723,6 +16082,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         const bool try_fast_direct = lazy_soa && resident && base == 0 && n_env <= GX_RECV_BATCH
             && g_gx_recv_pool.ensure_fast_status();
         if(defer_flags_clear && base == 0 && !try_fast_direct) {
+            g_gx_recv_pool.fast_state_dirty = true;
             Kokkos::deep_copy(recv_exec, UmDevI(flags_d, 5), 0);
         }
         bool peer_materialized = false;
@@ -15795,16 +16155,22 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 dedup.emit_hash = hash_d;
                 dedup.emit_gen_tag = (uint64_t)next_emit_gen << 48;
             }
+            const bool need_clear_fast = (hash_d && need_clear_hash) || g_gx_recv_pool.fast_state_dirty;
             const size_t clear_n = (hash_d && need_clear_hash)
                 ? GxRecvDevicePool::kEmitHashSize : std::max<size_t>(GxRecvDevicePool::kFastStatusWords, 5u);
             int *const fl_clr = flags_d;
             constexpr size_t kFsWords = GxRecvDevicePool::kFastStatusWords;
-            Kokkos::parallel_for("gx_recv_clear_fast_state", Kokkos::RangePolicy<size_t>(recv_exec, 0, clear_n),
-                KOKKOS_LAMBDA(const size_t k) {
-                    if(hash_d && need_clear_hash) {hash_d[k] = (uint64_t)0;}
-                    if(k < kFsWords) {fs[k] = (uint64_t)0;}
-                    if(k < 5u) {fl_clr[k] = 0;}
-                });
+            if(need_clear_fast) {
+                Kokkos::parallel_for("gx_recv_clear_fast_state", Kokkos::RangePolicy<size_t>(recv_exec, 0, clear_n),
+                    KOKKOS_LAMBDA(const size_t k) {
+                        if(hash_d && need_clear_hash) {hash_d[k] = (uint64_t)0;}
+                        if(k < kFsWords) {fs[k] = (uint64_t)0;}
+                        if(k < 5u) {fl_clr[k] = 0;}
+                    });
+            }
+            /* Fail-closed: assume fast_status_d + flags_d are dirty unless the self-cleaning
+             * single-fence chain epilogue completes with ch_nuniq >= 0 below. */
+            g_gx_recv_pool.fast_state_dirty = true;
             if(hash_d) {
                 g_gx_recv_pool.emit_hash_gen = next_emit_gen;
                 if(need_clear_hash) {emit_gen_guard.armed = true;}
@@ -16041,150 +16407,113 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 const int *const out_ptr = outside_d;
                 const int *const buniq_ptr = flags_d + 4;
                 const int nt = n_tasks;
+                uint64_t *const emit_hash_v = dedup.emit_hash;
+                const uint64_t emit_gen_tag_v = dedup.emit_gen_tag;
                 auto make_chain_epilogue = [&](int *owners_ptr, int cap_keys) {
+                    return KOKKOS_LAMBDA(const TeamMember &team) {
+                        gx_recv_chain_epilogue_body<TeamMember, UmDevI, recv_pin_dev_ok>(
+                            team, fs, fl_clr, rkeys, emit_cap, behind_cap,
+                            owners_ptr, cap_keys, counts_ext, counts_pin_ptr, out_ptr, buniq_ptr, nt);
+                    };
+                };
+                auto make_chain_epilogue_fused = [&](int *owners_ptr, int cap_keys) {
                     return KOKKOS_LAMBDA(const TeamMember &team) {
                         const int tid = team.team_rank();
                         const int tsize = team.team_size();
-                        ScratchU64 s_keys(team.team_scratch(0), cap_keys);
-                        ScratchI s_tcnt(team.team_scratch(0), tsize);
-                        const uint64_t fast_anom   = fs[0];
-                        const uint64_t fast_behind = fs[1];
-                        const uint64_t fast_emit   = fs[2];
-                        const uint64_t fast_ovf    = fs[3];
-                        const bool ovf_cond = (fast_ovf != 0 || fast_behind > behind_cap || fast_emit > emit_cap);
-                        const bool fail_fast = (fast_anom != 0 || ovf_cond || fast_emit > (uint64_t)cap_keys);
-                        if(fail_fast) {
-                            /* Must exit BEFORE zeroing counts_ext[0..nt-1] so env_displs_d[0..nt-1]
-                             * stays completely intact for any 2-pass replay fallback. */
-                            Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                                int *const meta_dst = recv_pin_dev_ok ? counts_pin_ptr : counts_ext.data();
-                                meta_dst[nt]     = (int)fast_anom;
-                                meta_dst[nt + 1] = -1;
-                                meta_dst[nt + 2] = *out_ptr;
-                                meta_dst[nt + 3] = *buniq_ptr;
-                                meta_dst[nt + 4] = (fast_emit < (uint64_t)INT_MAX) ? (int)fast_emit : INT_MAX;
-                                meta_dst[nt + 5] = ovf_cond ? 1 : 0;
-                            });
-                            return;
-                        }
-                        const int live_used = (int)fast_emit;
-                        /* Accumulate peer histograms via device HBM atomics (portable across PCIe/xGMI),
-                         * then publish plain coalesced stores into pinned host memory after team_barrier. */
-                        for(int t = tid; t < nt; t += tsize) {
-                            counts_ext(t) = 0;
-                        }
-                        int live_pow2 = 1;
-                        while(live_pow2 < live_used) {live_pow2 <<= 1;}
-                        for(int idx = tid; idx < live_pow2; idx += tsize) {
-                            s_keys(idx) = (idx < live_used) ? rkeys[idx] : UINT64_MAX;
-                        }
-                        team.team_barrier();
-                        if(live_pow2 > 1) {
-                            for(int k = 2; k <= live_pow2; k <<= 1) {
-                                for(int j = k >> 1; j > 0; j >>= 1) {
-                                    for(int i = tid; i < live_pow2; i += tsize) {
-                                        const int ixj = i ^ j;
-                                        if(ixj > i) {
-                                            const bool asc = ((i & k) == 0);
-                                            const uint64_t a = s_keys(i);
-                                            const uint64_t b = s_keys(ixj);
-                                            if(asc ? (a > b) : (a < b)) {
-                                                s_keys(i) = b;
-                                                s_keys(ixj) = a;
-                                            }
-                                        }
-                                    }
-                                    team.team_barrier();
+                        if(fs[0] == 0 && Kokkos::atomic_load(&fs[3]) == 0) {
+                            const uint64_t nb_pairs = fs[1];
+                            if(nb_pairs > 0 && nb_pairs <= behind_cap) {
+                                for(uint64_t k = (uint64_t)tid; k < nb_pairs; k += (uint64_t)tsize) {
+                                    gx_recv_accept_one_behind_pair(behind_pairs[k], env_v, env_displs_v, nt, me,
+                                                                   supply_mask, smode, lazy_prov,
+                                                                   emit_hash_v, emit_gen_tag_v, rkeys, emit_cap, fs);
                                 }
                             }
                         }
-                        const int chunk = (live_used > 0) ? ((live_used + tsize - 1) / tsize) : 0;
-                        const int lo = (chunk > 0 && tid * chunk < live_used) ? (tid * chunk) : live_used;
-                        const int hi = (lo + chunk < live_used) ? (lo + chunk) : live_used;
-                        int my_cnt = 0;
-                        for(int k = lo; k < hi; ++k) {
-                            const uint64_t key = s_keys(k);
-                            if(key == UINT64_MAX) {break;}
-                            if(k == 0 || key != s_keys(k - 1)) {++my_cnt;}
-                        }
-                        s_tcnt(tid) = my_cnt;
                         team.team_barrier();
-                        int total_uniq = 0;
-                        Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, tsize),
-                            [&](const int i, int &upd, const bool final) {
-                                const int v = s_tcnt(i);
-                                if(final) {s_tcnt(i) = upd;}
-                                upd += v;
-                            }, total_uniq);
-                        team.team_barrier();
-                        int dst = s_tcnt(tid);
-                        for(int k = lo; k < hi; ++k) {
-                            const uint64_t key = s_keys(k);
-                            if(key == UINT64_MAX) {break;}
-                            if(k == 0 || key != s_keys(k - 1)) {
-                                owners_ptr[dst++] = (int)(uint32_t)key;
-                                Kokkos::atomic_inc(&counts_ext((int)(key >> 32)));
-                            }
-                        }
-                        team.team_barrier();
-                        if constexpr (recv_pin_dev_ok) {
-                            for(int t = tid; t < nt; t += tsize) {
-                                counts_pin_ptr[t] = counts_ext(t);
-                            }
-                        }
-                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                            int *const meta_dst = recv_pin_dev_ok ? counts_pin_ptr : counts_ext.data();
-                            meta_dst[nt]     = 0;
-                            meta_dst[nt + 1] = total_uniq;
-                            meta_dst[nt + 2] = *out_ptr;
-                            meta_dst[nt + 3] = *buniq_ptr;
-                            meta_dst[nt + 4] = live_used;
-                            meta_dst[nt + 5] = 0;
-                        });
+                        gx_recv_chain_epilogue_body<TeamMember, UmDevI, recv_pin_dev_ok>(
+                            team, fs, fl_clr, rkeys, emit_cap, behind_cap,
+                            owners_ptr, cap_keys, counts_ext, counts_pin_ptr, out_ptr, buniq_ptr, nt);
                     };
                 };
 
-                /* Cache the actual chain functor launch limit once per process (preserving 4096->2048
+                /* Cache the actual chain functor launch limits once per process (preserving 4096->2048
                  * retry and call-local lds_sort_max, only latching on non-exception outcome). */
                 static bool s_chain_probe_cached = false;
                 static int  s_chain_probe_cap = 0;
                 static int  s_chain_probe_team = 0;
                 static bool s_chain_probe_ok = false;
+                static bool s_chain_fused_probe_cached = false;
+                static int  s_chain_fused_probe_cap = 0;
+                static int  s_chain_fused_probe_team = 0;
+                static bool s_chain_fused_probe_ok = false;
                 int chain_lds_cap = lds_sort_max;
                 int use_team = epilogue_team_size;
                 bool chain_ep_ok = false;
-                if(s_chain_probe_cached && lds_sort_max >= s_chain_probe_cap) {
-                    chain_ep_ok = s_chain_probe_ok;
-                    chain_lds_cap = s_chain_probe_cap;
-                    use_team = s_chain_probe_team;
-                } else {
-                    bool had_exception = false;
-                    auto probe_cap = [&](int try_cap, int &out_team) -> bool {
-                        try {
-                            auto f_probe = make_chain_epilogue(nullptr, try_cap);
-                            Kokkos::TeamPolicy<ExecSpace> ppol(recv_exec, 1, epilogue_team_size, 1);
-                            const size_t sh = ScratchU64::shmem_size(try_cap) + ScratchI::shmem_size(epilogue_team_size);
-                            if((size_t)ppol.scratch_size_max(0) < sh) {return false;}
-                            ppol.set_scratch_size(0, Kokkos::PerTeam(sh));
-                            const int mt = ppol.team_size_max(f_probe, Kokkos::ParallelForTag());
-                            if(mt <= 0) {return false;}
-                            out_team = (epilogue_team_size < mt) ? epilogue_team_size : mt;
-                            return true;
-                        } catch(...) {
-                            had_exception = true;
-                            return false;
-                        }
-                    };
-                    chain_ep_ok = probe_cap(chain_lds_cap, use_team);
-                    if(!chain_ep_ok && chain_lds_cap > 2048) {
-                        chain_lds_cap = 2048;
-                        chain_ep_ok = probe_cap(chain_lds_cap, use_team);
+                bool use_fused_behind_ep = false;
+                auto probe_epilogue_cap = [&](auto &&maker, int min_team, int try_cap, int &out_team, bool &had_exception) -> bool {
+                    try {
+                        auto f_probe = maker(nullptr, try_cap);
+                        Kokkos::TeamPolicy<ExecSpace> ppol(recv_exec, 1, epilogue_team_size, 1);
+                        const size_t sh = ScratchU64::shmem_size(try_cap) + ScratchI::shmem_size(epilogue_team_size);
+                        if((size_t)ppol.scratch_size_max(0) < sh) {return false;}
+                        ppol.set_scratch_size(0, Kokkos::PerTeam(sh));
+                        const int mt = ppol.team_size_max(f_probe, Kokkos::ParallelForTag());
+                        if(mt < min_team) {return false;}
+                        out_team = (epilogue_team_size < mt) ? epilogue_team_size : mt;
+                        return true;
+                    } catch(...) {
+                        had_exception = true;
+                        return false;
                     }
-                    if(!had_exception) {
-                        s_chain_probe_ok = chain_ep_ok;
-                        s_chain_probe_cap = chain_lds_cap;
-                        s_chain_probe_team = use_team;
-                        s_chain_probe_cached = true;
+                };
+                if(nb <= 256) {
+                    int f_cap = lds_sort_max;
+                    int f_team = epilogue_team_size;
+                    bool f_ok = false;
+                    if(s_chain_fused_probe_cached && lds_sort_max >= s_chain_fused_probe_cap) {
+                        f_ok = s_chain_fused_probe_ok;
+                        f_cap = s_chain_fused_probe_cap;
+                        f_team = s_chain_fused_probe_team;
+                    } else {
+                        bool had_exception = false;
+                        f_ok = probe_epilogue_cap(make_chain_epilogue_fused, 128, f_cap, f_team, had_exception);
+                        if(!f_ok && f_cap > 2048) {
+                            f_cap = 2048;
+                            f_ok = probe_epilogue_cap(make_chain_epilogue_fused, 128, f_cap, f_team, had_exception);
+                        }
+                        if(!had_exception) {
+                            s_chain_fused_probe_ok = f_ok;
+                            s_chain_fused_probe_cap = f_cap;
+                            s_chain_fused_probe_team = f_team;
+                            s_chain_fused_probe_cached = true;
+                        }
+                    }
+                    if(f_ok) {
+                        chain_ep_ok = true;
+                        chain_lds_cap = f_cap;
+                        use_team = f_team;
+                        use_fused_behind_ep = true;
+                    }
+                }
+                if(!chain_ep_ok) {
+                    if(s_chain_probe_cached && lds_sort_max >= s_chain_probe_cap) {
+                        chain_ep_ok = s_chain_probe_ok;
+                        chain_lds_cap = s_chain_probe_cap;
+                        use_team = s_chain_probe_team;
+                    } else {
+                        bool had_exception = false;
+                        chain_ep_ok = probe_epilogue_cap(make_chain_epilogue, 1, chain_lds_cap, use_team, had_exception);
+                        if(!chain_ep_ok && chain_lds_cap > 2048) {
+                            chain_lds_cap = 2048;
+                            chain_ep_ok = probe_epilogue_cap(make_chain_epilogue, 1, chain_lds_cap, use_team, had_exception);
+                        }
+                        if(!had_exception) {
+                            s_chain_probe_ok = chain_ep_ok;
+                            s_chain_probe_cap = chain_lds_cap;
+                            s_chain_probe_team = use_team;
+                            s_chain_probe_cached = true;
+                        }
                     }
                 }
                 if(chain_ep_ok) {
@@ -16251,43 +16580,28 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                 return GX_RECEIVER_FAILED;
                             } else {
                                 extent_guard.arm();
-                                uint64_t *const emit_hash_v = dedup.emit_hash;
-                                const uint64_t emit_gen_tag_v = dedup.emit_gen_tag;
-                                Kokkos::parallel_for("gx_recv_fast_accept_behind_chain",
-                                    Kokkos::RangePolicy<>(recv_exec, 0, chain_hint),
-                                    KOKKOS_LAMBDA(int tid) {
-                                        if(fs[0] != 0 || Kokkos::atomic_load(&fs[3]) != 0) {return;}
-                                        const uint64_t nb_pairs = fs[1];
-                                        if(nb_pairs == 0 || nb_pairs > behind_cap) {return;}
-                                        for(uint64_t k = (uint64_t)tid; k < nb_pairs; k += (uint64_t)chain_hint) {
-                                            const uint64_t packed = behind_pairs[k];
-                                            const int b = (int)(packed >> 32);
-                                            const int j = (int)(uint32_t)packed;
-                                            const struct gx_export_envelope_t &e = env_v[b];
-                                            const int peer = gx_recv_envelope_peer(env_displs_v, n_tasks, b);
-                                            if(peer >= 0 && peer != me) {
-                                                const struct gx_recv_leaf_t lf = lazy_prov.get_leaf(j, supply_mask);
-                                                if(lf.type >= 0 && (supply_mask & (1u << lf.type))
-                                                   && gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0], e.pos[1] - lf.pos[1], e.pos[2] - lf.pos[2],
-                                                                                   e.h, lf.h, smode)) {
-                                                    const uint64_t key = gx_recv_owner_key(peer, j);
-                                                    if(!emit_hash_v || gx_recv_try_claim_key(emit_hash_v, key, emit_gen_tag_v)) {
-                                                        const uint64_t pos = Kokkos::atomic_fetch_add(&fs[2], (uint64_t)1);
-                                                        if(pos < emit_cap) {
-                                                            rkeys[pos] = key;
-                                                        } else {
-                                                            Kokkos::atomic_store(&fs[3], (uint64_t)1);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    });
-                                auto chain_ep = make_chain_epilogue(slot_lease.ptr, chain_lds_cap);
                                 Kokkos::TeamPolicy<ExecSpace> cpol(recv_exec, 1, use_team, 1);
                                 cpol.set_scratch_size(0, Kokkos::PerTeam(
                                     ScratchU64::shmem_size(chain_lds_cap) + ScratchI::shmem_size(use_team)));
-                                Kokkos::parallel_for("gx_recv_resident_sort_unique_chain", cpol, chain_ep);
+                                if(use_fused_behind_ep) {
+                                    auto chain_ep_f = make_chain_epilogue_fused(slot_lease.ptr, chain_lds_cap);
+                                    Kokkos::parallel_for("gx_recv_resident_sort_unique_chain_fused", cpol, chain_ep_f);
+                                } else {
+                                    Kokkos::parallel_for("gx_recv_fast_accept_behind_chain",
+                                        Kokkos::RangePolicy<>(recv_exec, 0, chain_hint),
+                                        KOKKOS_LAMBDA(int tid) {
+                                            if(fs[0] != 0 || Kokkos::atomic_load(&fs[3]) != 0) {return;}
+                                            const uint64_t nb_pairs = fs[1];
+                                            if(nb_pairs == 0 || nb_pairs > behind_cap) {return;}
+                                            for(uint64_t k = (uint64_t)tid; k < nb_pairs; k += (uint64_t)chain_hint) {
+                                                gx_recv_accept_one_behind_pair(behind_pairs[k], env_v, env_displs_v, n_tasks, me,
+                                                                               supply_mask, smode, lazy_prov,
+                                                                               emit_hash_v, emit_gen_tag_v, rkeys, emit_cap, fs);
+                                            }
+                                        });
+                                    auto chain_ep = make_chain_epilogue(slot_lease.ptr, chain_lds_cap);
+                                    Kokkos::parallel_for("gx_recv_resident_sort_unique_chain", cpol, chain_ep);
+                                }
                                 if constexpr (!recv_pin_dev_ok) {
                                     Kokkos::deep_copy(recv_exec,
                                         Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
@@ -16333,6 +16647,9 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                 }
                                 single_fence_handled = true;
                                 if(ch_nuniq >= 0) {
+                                    /* Epilogue self-cleaned fs[0..kFastStatusWords) and flags_d[0..5)
+                                     * on !fail_fast after publishing metadata and team_barrier(). */
+                                    g_gx_recv_pool.fast_state_dirty = false;
                                     g_gx_recv_chain_ok++;
                                     recv_chain_counted = true;
                                     memcpy(device_send_counts, g_gx_recv_pool.env_displs_pin, (size_t)n_tasks * sizeof(int));
