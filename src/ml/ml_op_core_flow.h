@@ -63,7 +63,10 @@ struct MlCfMemberState {
     double cs        = 0.0;
     double ne        = 0.0;
     double Z_met     = 0.0;
+    double ags_zeta  = 0.0; /* native P[i].AGS_zeta when ADAPTIVE_GRAVSOFT_FORGAS/FORALL active */
     double dt_loc    = 0.0;
+    int    ptype     = 0;
+    int    ags_mask  = 0;   /* bitmask of particle types sharing AGS symmetrize-by-averaging with this particle */
     int    is_gas    = 0;
     int    is_bndry  = 0; /* 1 if gas member sits within exterior hydro kernel + edge-drift reach of membership sphere (copied POD struct, not raw P[]) */
 };

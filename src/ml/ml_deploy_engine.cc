@@ -1576,18 +1576,19 @@ void ml_deploy_register_before_restart_hook(MlDeployBeforeRestartHookFn fn, void
 
 bool ml_deploy_before_restart_write(MPI_Comm comm)
 {
-    /* Collective agreement on fatal fault & region count BEFORE any zero-region return (prevents 0/1 deadlock). */
-    const int chk_loc[2] = {g_fatal_recovery_fault ? 1 : 0, g_n_regions};
-    int chk_mn[2] = {0, 0}, chk_mx[2] = {0, 0};
-    MPI_Allreduce(chk_loc, chk_mn, 2, MPI_INT, MPI_MIN, comm);
-    MPI_Allreduce(chk_loc, chk_mx, 2, MPI_INT, MPI_MAX, comm);
-    if(chk_mx[0] != 0 || chk_mn[1] != chk_mx[1]) {
+    /* Collective agreement on fatal fault, region count, AND pre-restart hook registration BEFORE
+     * any early return or callback invocation (prevents 0/1 or asymmetric-hook deadlock). */
+    const int chk_loc[3] = {g_fatal_recovery_fault ? 1 : 0, g_n_regions, g_before_restart_hook ? 1 : 0};
+    int chk_mn[3] = {0, 0, 0}, chk_mx[3] = {0, 0, 0};
+    MPI_Allreduce(chk_loc, chk_mn, 3, MPI_INT, MPI_MIN, comm);
+    MPI_Allreduce(chk_loc, chk_mx, 3, MPI_INT, MPI_MAX, comm);
+    if(chk_mx[0] != 0 || chk_mn[1] != chk_mx[1] || chk_mn[2] != chk_mx[2]) {
         g_fatal_recovery_fault = true;
         discard_all_proposing_local();
         return false;
     }
-    /* Invoke registered pre-restart coordinator drain hook (covers multi-pocket Modes 1/2/3 even if g_n_regions == 0). */
-    if(g_before_restart_hook) {
+    /* Invoke registered pre-restart coordinator drain hook (unanimously agreed across all ranks). */
+    if(chk_mn[2] != 0) {
         int hk_loc = g_before_restart_hook(comm, g_before_restart_ctx) ? 1 : 0;
         int hk_all = 0;
         MPI_Allreduce(&hk_loc, &hk_all, 1, MPI_INT, MPI_LAND, comm);

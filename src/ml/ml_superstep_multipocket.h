@@ -413,6 +413,22 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
     ms.mass     = (double)P[i].Mass;
     ms.h        = std::max(1.0e-12, (double)P[i].Get_Particle_Size());
     ms.eps_grav = std::max(1.0e-12, (double)ForceSoftening_KernelRadius(i) / 2.8);
+    ms.ptype    = (int)P[i].Type;
+    ms.ags_zeta = 0.0;
+    ms.ags_mask = 0;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
+    ms.ags_zeta = (double)P[i].AGS_zeta;
+#if defined(ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING)
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
+    ms.ags_mask = (int)ags_gravity_kernel_shared_BITFLAG((int)P[i].Type);
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+    if(P[i].Type != 0) {ms.ags_mask = 0;} else {ms.ags_mask &= 1;}
+#endif
+#else
+    ms.ags_mask = (P[i].Type == 0) ? 1 : 0;
+#endif
+#endif
+#endif
     const int tb = (act_bin_by_p && act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
     ms.dt_loc = (tb > 0) ? ((double)(1LL << tb) * All.Timebase_interval) : All.Timebase_interval;
     if(P[i].Type == 0) {
@@ -1740,6 +1756,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #ifdef COOLING
         pm.use_cooling = 1;
 #endif
+#if defined(ADAPTIVE_GRAVSOFT_FORALL) && !defined(SELFGRAVITY_OFF)
+        /* Fail closed on any pocket containing non-gas particles under ADAPTIVE_GRAVSOFT_FORALL
+         * (evolving collisionless kernel radii h_i(r) require neighbor density recomputation);
+         * gas ADAPTIVE_GRAVSOFT_FORGAS is natively supported via averaged kernel_gravity + AGS_zeta + h(rho). */
+        if(glob_cnts[0] > glob_cnts[1]) {continue;}
+#endif
 #if defined(RADTRANSFER) || defined(COOL_DISK_BETA)
         /* Core-flow gas pockets are declined when RADTRANSFER or COOL_DISK_BETA is enabled
          * (collisionless N-body pockets remain supported; the primary pocket handles FIRE-3 RT and beta cooling). */
@@ -2518,11 +2540,15 @@ static void cf_intercept_core_wakeups(void)
         }
         const bool did_rec = cf_complete_elapsed_recovery_or_stop(
             pc, "ml_superstep:cf_wk_recover", /*arm_closing=*/true, /*arm_cooling=*/true);
-        /* Preserve triggering live wakeup requests (merged monotonically with opening wakeups) */
+        /* Preserve triggering live wakeup requests (both positive hydro wakeups and negative generic wakeups) */
         for(size_t k = 0; k < pc.member_indices.size() && k < saved_wk.size(); k++) {
             const int i = pc.member_indices[k];
-            if(i >= 0 && i < NumPart && saved_wk[k] > 0) {
-                if(saved_wk[k] > (int)P[i].wakeup) {P[i].wakeup = (short int)saved_wk[k];}
+            if(i >= 0 && i < NumPart && saved_wk[k] != 0) {
+                if(saved_wk[k] > 0) {
+                    if(saved_wk[k] > (int)P[i].wakeup) {P[i].wakeup = (short int)saved_wk[k];}
+                } else if(P[i].wakeup == 0) {
+                    P[i].wakeup = (short int)saved_wk[k];
+                }
                 if(WakeupDirty) {WakeupDirty[i] = 1;}
                 NeedToWakeupParticles_local = 1;
             }
