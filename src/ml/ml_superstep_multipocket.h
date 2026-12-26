@@ -1107,6 +1107,14 @@ static void cf_fatal_recovery_stop(const char *ctx_tag, const char *msg)
     endrun(7898);
 }
 
+static inline bool cf_has_pending_bndry_reconcile(void)
+{
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(g_cf_pockets[r].pending_bndry_reconcile) {return true;}
+    }
+    return false;
+}
+
 /* Shared helper to charge a settled endpoint's signed energy defect into its cohort budget ONCE. */
 static inline void cf_charge_cohort_budget_once(int budget_idx, double signed_alpha)
 {
@@ -1650,8 +1658,8 @@ struct CfSpatialGrid {
     }
 
     template <typename Fn>
-    void for_each_in_range_bounded(const double ctr[3], double rad, int max_visits,
-                                   bool &truncated_out, Fn &&fn) const
+    void for_each_in_range_until(const double ctr[3], double rad, int max_visits,
+                                 bool &truncated_out, Fn &&fn) const
     {
         truncated_out = false;
         if(built_n <= 0 || (int)head.size() != NC) {return;}
@@ -1684,11 +1692,21 @@ struct CfSpatialGrid {
                             truncated_out = true;
                             return;
                         }
-                        fn(i);
+                        if(!fn(i)) {return;}
                     }
                 }
             }
         }
+    }
+
+    template <typename Fn>
+    void for_each_in_range_bounded(const double ctr[3], double rad, int max_visits,
+                                   bool &truncated_out, Fn &&fn) const
+    {
+        for_each_in_range_until(ctr, rad, max_visits, truncated_out, [&](int i) -> bool {
+            fn(i);
+            return true;
+        });
     }
 
     template <typename Fn>
@@ -3183,18 +3201,25 @@ static void cf_close_due_windows(void)
                     if(rj <= glob_ienv[0] + std::max(hj_2x, glob_ienv[1])) {loc_ic = 1; break;}
                 }
                 /* Also check inactive exterior gas cells in local spatial grid against interior members
-                 * (native symmetric reach max(h_j, h_int)), so a drifted inactive cell cannot evade closing. */
+                 * (native symmetric reach max(h_j, h_int)), bounded on sparse steps with early stop:
+                 * if contact is found, stop immediately; if the visit cap exhausts before coverage is
+                 * established, treat the check as inconclusive (loc_ic = 1) and take collective recovery! */
                 if(!loc_ic && g_cf_spatial_grid.built_n == NumPart) {
                     const double r_inact_chk = glob_ienv[0] + std::max(glob_ienv[1], g_cf_spatial_grid.h_gas_max_loc);
-                    g_cf_spatial_grid.for_each_in_range(xc1, r_inact_chk, [&](int j) {
-                        if(loc_ic || j < 0 || j >= NumPart || P[j].Type != 0 || !(P[j].Mass > 0.0)) {return;}
-                        if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {return;}
+                    const int close_visit_cap = cf_allow_full_grid_rebuild()
+                                                    ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
+                    bool close_trunc = false;
+                    g_cf_spatial_grid.for_each_in_range_until(xc1, r_inact_chk, close_visit_cap, close_trunc, [&](int j) -> bool {
+                        if(j < 0 || j >= NumPart || P[j].Type != 0 || !(P[j].Mass > 0.0)) {return true;}
+                        if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {return true;}
                         double pj[3];
                         cf_current_pos(j, pj);
                         const double rj = cf_wrapped_dist(pj, xc1);
                         const double hj = std::max(0.0, (double)P[j].KernelRadius);
-                        if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {loc_ic = 1;}
+                        if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {loc_ic = 1; return false;}
+                        return true;
                     });
+                    if(close_trunc) {loc_ic = 1;}
                 }
             }
             MPI_Allreduce(&loc_ic, &glob_int_contact, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);

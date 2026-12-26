@@ -5292,12 +5292,15 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
         /* Phase 2 (post-drain): runs AFTER Engine 2 LIFO rollback of all remaining OPEN_WINDOW regions
          * (including primary orbital + Mode 1 CoreFlow) and deferred-write replay, so elapsed recovery,
          * native gravity + source-free hydro refresh, and boundary reconciliation operate on FINAL state! */
-        [](MPI_Comm, void *ctx) -> bool {
+        [](MPI_Comm comm, void *ctx) -> bool {
             bool &adv = *static_cast<bool *>(ctx);
             if(ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:cf_restart_m1_recover")) {
                 adv = true;
             }
-            if(adv) {
+            const int need_loc = (adv || ml_ss_mp_coord::cf_has_pending_bndry_reconcile()) ? 1 : 0;
+            int need_any = 0;
+            MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, comm);
+            if(need_any != 0) {
                 auto refresh_forces = []() {
 #ifndef SELFGRAVITY_OFF
                     TreeReconstructFlag = 1;
@@ -5321,6 +5324,11 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
                                                           /*clear_closing=*/true, /*clear_cooling=*/true);
                 }
                 adv = false;
+                /* Propagate settlement failure to restart writer if any pending boundary flux remains! */
+                int rem_loc = ml_ss_mp_coord::cf_has_pending_bndry_reconcile() ? 1 : 0;
+                int rem_any = 0;
+                MPI_Allreduce(&rem_loc, &rem_any, 1, MPI_INT, MPI_LOR, comm);
+                if(rem_any != 0) {return false;}
             }
             return true;
         });

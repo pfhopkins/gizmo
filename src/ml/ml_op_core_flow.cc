@@ -196,9 +196,11 @@ KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_ags_dev(double r2, double hi_
                                                            int sym_avg, int include_zeta,
                                                            double &wp_out, double &fac_accel_out)
 {
-    if(!(r2 > 1.0e-60)) {wp_out = 0.0; fac_accel_out = 0.0; return;}
-    const double r = sqrt(r2);
+    const double r = (r2 > 0.0) ? sqrt(r2) : 0.0;
     if(r >= hi_grav && r >= hj_grav) {
+        /* Singular unsoftened Newtonian branch: guard r -> 0 while preserving finite softened
+         * potential (-2.8/h) for distinct coincident softened particles below! */
+        if(!(r2 > 1.0e-60)) {wp_out = 0.0; fac_accel_out = 0.0; return;}
         wp_out        = -1.0 / r;
         fac_accel_out =  mj_mass / (r2 * r);
         return;
@@ -208,15 +210,15 @@ KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_ags_dev(double r2, double hi_
         ml_cf_kernel_grav_1_dev(r, r2, hi_grav, wp_i, fac_i);
         ml_cf_kernel_grav_1_dev(r, r2, hj_grav, wp_j, fac_j);
         wp_out        = 0.5 * (wp_i + wp_j);
-        fac_accel_out = mj_mass * 0.5 * (fac_i + fac_j);
+        fac_accel_out = (r2 > 1.0e-60) ? (mj_mass * 0.5 * (fac_i + fac_j)) : 0.0;
     } else {
         double wp_m = 0.0, fac_m = 0.0;
         const double hm = (hi_grav > hj_grav) ? hi_grav : hj_grav;
         ml_cf_kernel_grav_1_dev(r, r2, hm, wp_m, fac_m);
         wp_out        = wp_m;
-        fac_accel_out = mj_mass * fac_m;
+        fac_accel_out = (r2 > 1.0e-60) ? (mj_mass * fac_m) : 0.0;
     }
-    if(include_zeta && mi_mass > 0.0 && mj_mass > 0.0) {
+    if(include_zeta && r2 > 1.0e-60 && mi_mass > 0.0 && mj_mass > 0.0) {
         double fac_corr = 0.0;
         if(zi != 0.0 && r < hi_grav) {fac_corr += -(zi / mi_mass) * ml_cf_kernel_dWdr_over_r_dev(r, hi_grav);}
         if(zj != 0.0 && r < hj_grav) {fac_corr += -(zj / mi_mass) * ml_cf_kernel_dWdr_over_r_dev(r, hj_grav);}
