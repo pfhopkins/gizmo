@@ -92,6 +92,7 @@ struct CrImpGpuWorkspace {
     int    cap_bins     = 0;
     int    cap_chunks   = 0;
     int    cap_blk      = 0;
+    int    cap_blk_mat  = 0;
     int    cap_blk_st   = 0;
     int    cap_cbnd     = 0;
     int    cap_cbnd_nnz = 0;
@@ -150,9 +151,12 @@ struct CrImpGpuWorkspace {
     Kokkos::View<int *,               CrExecSpace> d_blk_id;
     Kokkos::View<int *,               CrExecSpace> d_blk_pos;
     Kokkos::View<int *,               CrExecSpace> d_blk_off;
+    Kokkos::View<int *,               CrExecSpace> d_blk_mat_off;
     Kokkos::View<int *,               CrExecSpace> d_blk_cells;
     Kokkos::View<int *,               CrExecSpace> d_blk_st_off;
     Kokkos::View<int *,               CrExecSpace> d_blk_st_cells;
+    /* Packed s_k x s_k symmetric block inverses A_kk^{-1}: total storage per bin is
+     * sum_k s_k^2 <= CR_IMP_BLK_MAX * n_core (<= 159 MB across 19 bins at CR_IMP_MAX_CORE). */
     Kokkos::View<double *,            CrExecSpace> d_Ainv_blk;
     Kokkos::View<int *,               CrExecSpace> d_blk_ok;
     Kokkos::View<double *,            CrExecSpace> d_blk_r2;
@@ -168,7 +172,9 @@ struct CrImpGpuWorkspace {
     Kokkos::View<int *,               CrExecSpace> d_cbnd_by_c_off;
     Kokkos::View<int *,               CrExecSpace> d_cbnd_by_c_idx;
     Kokkos::View<double *,            CrExecSpace> d_cbnd_by_c_g;
-    Kokkos::View<double *,            CrExecSpace> d_L_coarse;
+    /* Coarse Galerkin matrix buffer: holds A_c -> Cholesky L_c during build, then overwritten
+     * in place with symmetric A_c^{-1} = L_c^{-T} L_c^{-1}. d_Linv_coarse is build-only scratch. */
+    Kokkos::View<double *,            CrExecSpace> d_Ainv_coarse;
     Kokkos::View<double *,            CrExecSpace> d_Linv_coarse;
     Kokkos::View<int *,               CrExecSpace> d_coarse_ok;
     Kokkos::View<double *,            CrExecSpace> d_xc;
@@ -235,11 +241,12 @@ struct CrImpGpuWorkspace {
             d_c_blk_off = Kokkos::View<int *,               CrExecSpace>("cr_imp_c_blk_off", (size_t)CR_IMP_COARSE_MAX + 1u);
             d_c_vol     = Kokkos::View<double *,            CrExecSpace>("cr_imp_c_vol",     (size_t)CR_IMP_COARSE_MAX);
             d_cbnd_by_c_off = Kokkos::View<int *,           CrExecSpace>("cr_imp_byc_off",   (size_t)CR_IMP_COARSE_MAX + 1u);
-            d_L_coarse    = Kokkos::View<double *,            CrExecSpace>("cr_imp_L_coarse",    (size_t)cap_bins * (size_t)CR_IMP_COARSE_MAX * (size_t)CR_IMP_COARSE_MAX);
+            d_Ainv_coarse = Kokkos::View<double *,            CrExecSpace>("cr_imp_Ainv_coarse", (size_t)cap_bins * (size_t)CR_IMP_COARSE_MAX * (size_t)CR_IMP_COARSE_MAX);
             d_Linv_coarse = Kokkos::View<double *,            CrExecSpace>("cr_imp_Linv_coarse", (size_t)cap_bins * (size_t)CR_IMP_COARSE_MAX * (size_t)CR_IMP_COARSE_MAX);
             d_coarse_ok   = Kokkos::View<int *,               CrExecSpace>("cr_imp_coarse_ok",   (size_t)cap_bins);
-            d_xc        = Kokkos::View<double *,            CrExecSpace>("cr_imp_xc",        (size_t)cap_bins * (size_t)CR_IMP_COARSE_MAX);
-            cap_blk     = 0; /* force block-sized views re-check below if cap_bins changed */
+            d_xc          = Kokkos::View<double *,            CrExecSpace>("cr_imp_xc",          (size_t)cap_bins * (size_t)CR_IMP_COARSE_MAX);
+            cap_blk       = 0; /* force block-sized views re-check below if cap_bins changed */
+            cap_blk_mat   = 0;
         }
         if(ne_req > cap_edges) {
             cap_edges   = std::max(ne_req, 1024);
@@ -248,17 +255,22 @@ struct CrImpGpuWorkspace {
         }
     }
 
-    void ensure_schwarz(int n_bins, int n_blk, int n_blk_st, int n_cbnd, int n_cbnd_nnz, int n_by_c) {
+    void ensure_schwarz(int n_bins, int n_blk, int blk_mat_nnz, int n_blk_st, int n_cbnd, int n_cbnd_nnz, int n_by_c) {
         const int nb_req = std::max(1, n_blk);
         if(nb_req > cap_blk) {
-            cap_blk      = std::max(nb_req, 64);
-            d_blk_off    = Kokkos::View<int *,    CrExecSpace>("cr_imp_blk_off",    (size_t)cap_blk + 1u);
-            d_blk_st_off = Kokkos::View<int *,    CrExecSpace>("cr_imp_blk_st_off", (size_t)cap_blk + 1u);
-            d_Ainv_blk   = Kokkos::View<double *, CrExecSpace>("cr_imp_Ainv_blk",   (size_t)n_bins * (size_t)cap_blk * (size_t)CR_IMP_BLK_SQ);
-            d_blk_ok     = Kokkos::View<int *,    CrExecSpace>("cr_imp_blk_ok",     (size_t)n_bins * (size_t)cap_blk);
-            d_blk_r2     = Kokkos::View<double *, CrExecSpace>("cr_imp_blk_r2",     (size_t)n_bins * (size_t)cap_blk);
-            d_blk_rz     = Kokkos::View<double *, CrExecSpace>("cr_imp_blk_rz",     (size_t)n_bins * (size_t)cap_blk);
-            d_blk_rsum   = Kokkos::View<double *, CrExecSpace>("cr_imp_blk_rsum",   (size_t)n_bins * (size_t)cap_blk);
+            cap_blk       = std::max(nb_req, 64);
+            d_blk_off     = Kokkos::View<int *,    CrExecSpace>("cr_imp_blk_off",     (size_t)cap_blk + 1u);
+            d_blk_mat_off = Kokkos::View<int *,    CrExecSpace>("cr_imp_blk_mat_off", (size_t)cap_blk + 1u);
+            d_blk_st_off  = Kokkos::View<int *,    CrExecSpace>("cr_imp_blk_st_off",  (size_t)cap_blk + 1u);
+            d_blk_ok      = Kokkos::View<int *,    CrExecSpace>("cr_imp_blk_ok",      (size_t)n_bins * (size_t)cap_blk);
+            d_blk_r2      = Kokkos::View<double *, CrExecSpace>("cr_imp_blk_r2",      (size_t)n_bins * (size_t)cap_blk);
+            d_blk_rz      = Kokkos::View<double *, CrExecSpace>("cr_imp_blk_rz",      (size_t)n_bins * (size_t)cap_blk);
+            d_blk_rsum    = Kokkos::View<double *, CrExecSpace>("cr_imp_blk_rsum",    (size_t)n_bins * (size_t)cap_blk);
+        }
+        const int nm_req = std::max(1, blk_mat_nnz);
+        if(nm_req > cap_blk_mat) {
+            cap_blk_mat = std::max(nm_req, 1024);
+            d_Ainv_blk  = Kokkos::View<double *, CrExecSpace>("cr_imp_Ainv_blk", (size_t)n_bins * (size_t)cap_blk_mat);
         }
         const int nst_req = std::max(1, n_blk_st);
         if(nst_req > cap_blk_st) {
@@ -1090,8 +1102,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     constexpr int kChunk = 256;
     const int n_chunks = (n_core + kChunk - 1) / kChunk;
 
-    int n_blk = 0;
-    int nc    = 0;
+    int n_blk       = 0;
+    int blk_mat_nnz = 0;
+    int nc          = 0;
     if(use_scalar_csr) {
         std::vector<CrParEdge> par_edges((size_t)n_edges);
         std::vector<double>    wbsum((size_t)n_core, 0.0);
@@ -1193,7 +1206,13 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 blk_off.push_back((int)blk_cells.size());
             }
             n_blk = (int)blk_off.size() - 1;
-            nc    = std::min(n_blk, CR_IMP_COARSE_MAX);
+            std::vector<int> blk_mat_off((size_t)n_blk + 1u, 0);
+            for(int k = 0; k < n_blk; k++) {
+                const int s_k = blk_off[(size_t)k + 1u] - blk_off[(size_t)k];
+                blk_mat_off[(size_t)k + 1u] = blk_mat_off[(size_t)k] + s_k * s_k;
+            }
+            blk_mat_nnz = blk_mat_off[(size_t)n_blk]; /* strictly <= CR_IMP_BLK_MAX * n_core */
+            nc          = std::min(n_blk, CR_IMP_COARSE_MAX);
 
             std::vector<int>    c_blk_off((size_t)nc + 1u, 0);
             std::vector<int>    c_id((size_t)n_core, 0);
@@ -1304,13 +1323,14 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 }
             }
 
-            g_cr_imp_ws->ensure_schwarz(n_bins, n_blk, n_blk_st,
+            g_cr_imp_ws->ensure_schwarz(n_bins, n_blk, blk_mat_nnz, n_blk_st,
                                         (int)cbnd_m.size(), (int)cbnd_c.size(), n_by_c);
 
-            auto d_blk_id_s   = Kokkos::subview(g_cr_imp_ws->d_blk_id,    std::make_pair(0, n_core));
-            auto d_blk_pos_s  = Kokkos::subview(g_cr_imp_ws->d_blk_pos,   std::make_pair(0, n_core));
-            auto d_blk_off_s  = Kokkos::subview(g_cr_imp_ws->d_blk_off,   std::make_pair(0, n_blk + 1));
-            auto d_blk_cel_s  = Kokkos::subview(g_cr_imp_ws->d_blk_cells, std::make_pair(0, n_core));
+            auto d_blk_id_s   = Kokkos::subview(g_cr_imp_ws->d_blk_id,      std::make_pair(0, n_core));
+            auto d_blk_pos_s  = Kokkos::subview(g_cr_imp_ws->d_blk_pos,     std::make_pair(0, n_core));
+            auto d_blk_off_s  = Kokkos::subview(g_cr_imp_ws->d_blk_off,     std::make_pair(0, n_blk + 1));
+            auto d_blk_mo_s   = Kokkos::subview(g_cr_imp_ws->d_blk_mat_off, std::make_pair(0, n_blk + 1));
+            auto d_blk_cel_s  = Kokkos::subview(g_cr_imp_ws->d_blk_cells,   std::make_pair(0, n_core));
             auto d_bst_off_s  = Kokkos::subview(g_cr_imp_ws->d_blk_st_off,   std::make_pair(0, n_blk + 1));
             auto d_bst_cel_s  = Kokkos::subview(g_cr_imp_ws->d_blk_st_cells, std::make_pair(0, std::max(1, n_blk_st)));
             auto d_c_id_s     = Kokkos::subview(g_cr_imp_ws->d_c_id,      std::make_pair(0, n_core));
@@ -1327,6 +1347,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             auto h_bi  = Kokkos::create_mirror_view(d_blk_id_s);
             auto h_bp  = Kokkos::create_mirror_view(d_blk_pos_s);
             auto h_bo  = Kokkos::create_mirror_view(d_blk_off_s);
+            auto h_bmo = Kokkos::create_mirror_view(d_blk_mo_s);
             auto h_bc  = Kokkos::create_mirror_view(d_blk_cel_s);
             auto h_bso = Kokkos::create_mirror_view(d_bst_off_s);
             auto h_bsc = Kokkos::create_mirror_view(d_bst_cel_s);
@@ -1349,6 +1370,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             }
             for(int k = 0; k <= n_blk; k++) {
                 h_bo(k)  = blk_off[(size_t)k];
+                h_bmo(k) = blk_mat_off[(size_t)k];
                 h_bso(k) = blk_st_off[(size_t)k];
             }
             for(int p = 0; p < n_blk_st; p++) { h_bsc(p) = blk_st_cells[(size_t)p]; }
@@ -1371,6 +1393,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             Kokkos::deep_copy(exec, d_blk_id_s,  h_bi);
             Kokkos::deep_copy(exec, d_blk_pos_s, h_bp);
             Kokkos::deep_copy(exec, d_blk_off_s, h_bo);
+            Kokkos::deep_copy(exec, d_blk_mo_s,  h_bmo);
             Kokkos::deep_copy(exec, d_blk_cel_s, h_bc);
             Kokkos::deep_copy(exec, d_bst_off_s, h_bso);
             Kokkos::deep_copy(exec, d_bst_cel_s, h_bsc);
@@ -1409,10 +1432,11 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     auto d_part2    = Kokkos::subview(g_cr_imp_ws->d_part2,    std::make_pair(0, n_bins * n_chunks));
     auto d_part_i   = Kokkos::subview(g_cr_imp_ws->d_part_i,   std::make_pair(0, n_bins * n_chunks));
 
-    auto d_blk_id    = g_cr_imp_ws->d_blk_id;
-    auto d_blk_pos   = g_cr_imp_ws->d_blk_pos;
-    auto d_blk_off   = g_cr_imp_ws->d_blk_off;
-    auto d_blk_cells = g_cr_imp_ws->d_blk_cells;
+    auto d_blk_id      = g_cr_imp_ws->d_blk_id;
+    auto d_blk_pos     = g_cr_imp_ws->d_blk_pos;
+    auto d_blk_off     = g_cr_imp_ws->d_blk_off;
+    auto d_blk_mat_off = g_cr_imp_ws->d_blk_mat_off;
+    auto d_blk_cells   = g_cr_imp_ws->d_blk_cells;
     auto d_blk_st_off   = g_cr_imp_ws->d_blk_st_off;
     auto d_blk_st_cells = g_cr_imp_ws->d_blk_st_cells;
     auto d_Ainv_blk  = g_cr_imp_ws->d_Ainv_blk;
@@ -1430,7 +1454,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     auto d_cbnd_by_c_off = g_cr_imp_ws->d_cbnd_by_c_off;
     auto d_cbnd_by_c_idx = g_cr_imp_ws->d_cbnd_by_c_idx;
     auto d_cbnd_by_c_g   = g_cr_imp_ws->d_cbnd_by_c_g;
-    auto d_L_coarse    = g_cr_imp_ws->d_L_coarse;
+    auto d_Ainv_coarse = g_cr_imp_ws->d_Ainv_coarse;
     auto d_Linv_coarse = g_cr_imp_ws->d_Linv_coarse;
     auto d_coarse_ok   = g_cr_imp_ws->d_coarse_ok;
     auto d_xc          = g_cr_imp_ws->d_xc;
@@ -1633,12 +1657,12 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                 }
                             });
                         tm.team_barrier();
-                        /* Form exact bit-symmetric A_kk^{-1} = Linv^T * Linv and verify finiteness */
-                        double *Ainv_out = &d_Ainv_blk(((size_t)b * (size_t)n_blk + (size_t)k) * (size_t)CR_IMP_BLK_SQ);
+                        /* Form exact bit-symmetric packed s_k x s_k A_kk^{-1} = Linv^T * Linv and verify finiteness */
+                        double *Ainv_out = &d_Ainv_blk((size_t)b * (size_t)blk_mat_nnz + (size_t)d_blk_mat_off(k));
                         int bad_inv = 0;
                         Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, s_k),
                             [&](const int r, int &bacc) {
-                                double *row_out = &Ainv_out[r * CR_IMP_BLK_MAX];
+                                double *row_out = &Ainv_out[r * s_k];
                                 for(int c = 0; c < s_k; c++) {
                                     const int q0 = (r > c) ? r : c;
                                     double dot = 0.0;
@@ -1664,7 +1688,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                     const int b = tm.league_rank();
                     if(!d_bin_act(b)) { return; }
                     const int off = b * n_core;
-                    double *Lc   = &d_L_coarse((size_t)b * (size_t)nc * (size_t)nc);
+                    double *Lc   = &d_Ainv_coarse((size_t)b * (size_t)nc * (size_t)nc);
                     double *Linv = &d_Linv_coarse((size_t)b * (size_t)nc * (size_t)nc);
                     CrScratchD sh_orig(tm.team_scratch(0), CR_IMP_COARSE_MAX);
                     CrScratchD sh_sc(tm.team_scratch(0), 2);
@@ -1993,9 +2017,10 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         }
                     });
             } else {
-                /* High-occupancy deterministic multi-block PCG (ZERO atomics, fixed-order partial-sum
-                 * reductions, active-bin compaction, pre-projected scalar field-aligned CSR, and
-                 * exact-SPD 2-Level Additive Schwarz preconditioning when all cells have B != 0). */
+                /* High-occupancy multi-block PCG (zero cross-team atomics; fixed-order partial-sum
+                 * reductions reproducible for fixed backend/team size, active-bin compaction,
+                 * pre-projected scalar field-aligned CSR, and exact-SPD 2-Level Additive Schwarz
+                 * preconditioning when all cells have B != 0). */
                 Kokkos::parallel_for("cr_imp_mb_zero0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
                     KOKKOS_LAMBDA(const int b) {
                         d_r2(b) = 0.0; d_b2(b) = 0.0; d_rz_mb(b) = 0.0; d_pAp_mb(b) = 0.0;
@@ -2282,12 +2307,12 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                 });
                             tm.team_barrier();
                             if(bok) {
-                                const double *Ainv = &d_Ainv_blk((size_t)l * (size_t)CR_IMP_BLK_SQ);
+                                const double *Ainv = &d_Ainv_blk((size_t)b * (size_t)blk_mat_nnz + (size_t)d_blk_mat_off(k));
                                 Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
                                     [&](const int r) {
                                         double zr = 0.0;
                                         for(int c = 0; c < s_k; c++) {
-                                            zr += Ainv[c * CR_IMP_BLK_MAX + r] * sh_v(c);
+                                            zr += Ainv[c * s_k + r] * sh_v(c);
                                         }
                                         sh_v(CR_IMP_BLK_MAX + r) = zr;
                                         d_z(off + d_blk_cells(p0 + r)) = zr;
@@ -2338,7 +2363,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                 });
                             tm.team_barrier();
                             if(cok) {
-                                const double *Ac_inv = &d_L_coarse((size_t)b * (size_t)nc * (size_t)nc);
+                                const double *Ac_inv = &d_Ainv_coarse((size_t)b * (size_t)nc * (size_t)nc);
                                 Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
                                     [&](const int r) {
                                         double xr = 0.0;
@@ -2589,12 +2614,12 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                     });
                                 tm.team_barrier();
                                 if(bok) {
-                                    const double *Ainv = &d_Ainv_blk((size_t)lb * (size_t)CR_IMP_BLK_SQ);
+                                    const double *Ainv = &d_Ainv_blk((size_t)b * (size_t)blk_mat_nnz + (size_t)d_blk_mat_off(k));
                                     Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
                                         [&](const int r) {
                                             double zr = 0.0;
                                             for(int c = 0; c < s_k; c++) {
-                                                zr += Ainv[c * CR_IMP_BLK_MAX + r] * sh_v(c);
+                                                zr += Ainv[c * s_k + r] * sh_v(c);
                                             }
                                             sh_v(CR_IMP_BLK_MAX + r) = zr;
                                             d_z(off + d_blk_cells(p0 + r)) = zr;
@@ -2651,7 +2676,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                     });
                                 tm.team_barrier();
                                 if(cok) {
-                                    const double *Ac_inv = &d_L_coarse((size_t)b * (size_t)nc * (size_t)nc);
+                                    const double *Ac_inv = &d_Ainv_coarse((size_t)b * (size_t)nc * (size_t)nc);
                                     Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
                                         [&](const int r) {
                                             double xr = 0.0;
