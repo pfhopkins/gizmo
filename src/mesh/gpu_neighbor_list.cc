@@ -7656,13 +7656,6 @@ int sidx_search_segments(const struct SidxSegmentView &own, const struct SidxSeg
     return n_own + n_ghost;
 }
 
-/* The same search with several lanes per query.  Each query is one row of a team (a team holds several queries, so
- * a block stays full whatever the lanes per query); the row's lanes all walk the tile index the same way (the walk is
- * deterministic, so they visit the same tiles in the same order), divide each tile's members, and a prefix sum over
- * the row places the accepted ones at the positions the one-lane walk would give them, so the list is identical, order
- * included.  This is the second level of parallelism for a call with fewer queries than lanes: one lane per query
- * leaves most of the device idle on mid-size steps.  Nothing passes between the row's lanes but the prefix sum, so the
- * form needs no synchronisation beyond what Kokkos guarantees for a vector-level scan on every backend. */
 #if defined(__CUDA_ARCH__)
 KOKKOS_INLINE_FUNCTION
 void ngl_cuda_row_lanes(int vlen, int &v_lane, unsigned int &row_mask, unsigned int &below_mask)
@@ -7773,6 +7766,13 @@ int ngl_vector_ballot_compact(const Member &team, int count, int vlen, int base_
 #endif
 }
 
+/* The same search with several lanes per query.  Each query is one row of a team (a team holds several queries, so
+ * a block stays full whatever the lanes per query); the row's lanes all walk the tile index the same way (the walk is
+ * deterministic, so they visit the same tiles in the same order), divide each tile's members, and a prefix sum over
+ * the row places the accepted ones at the positions the one-lane walk would give them, so the list is identical, order
+ * included.  This is the second level of parallelism for a call with fewer queries than lanes: one lane per query
+ * leaves most of the device idle on mid-size steps.  Nothing passes between the row's lanes but the prefix sum, so the
+ * form needs no synchronisation beyond what Kokkos guarantees for a vector-level scan on every backend. */
 template <class Member>
 struct TileCandidateStoreTeam {
     const Member &team;
@@ -8175,11 +8175,14 @@ static bool ngl_scratch_pool_ensure_slice(int **counts_out, int64_t **offsets_ou
     return true;
 }
 
-static void ngl_scratch_pool_free_ovf_unfenced(void)
+static void ngl_scratch_pool_free_ovf_unfenced(bool free_pin = false)
 {
     if(g_ngl_scratch_pool.ovf_rows)    {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.ovf_rows); g_ngl_scratch_pool.ovf_rows = nullptr; g_ngl_scratch_pool.ovf_rows_cap = 0;}
     if(g_ngl_scratch_pool.ovf_cnt)     {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.ovf_cnt);  g_ngl_scratch_pool.ovf_cnt  = nullptr;}
-    if(g_ngl_scratch_pool.ovf_cnt_pin) {gizmo_gpu_free_pinned_host(g_ngl_scratch_pool.ovf_cnt_pin);  g_ngl_scratch_pool.ovf_cnt_pin = nullptr;}
+    if(free_pin && g_ngl_scratch_pool.ovf_cnt_pin) {
+        gizmo_gpu_free_pinned_host(g_ngl_scratch_pool.ovf_cnt_pin);
+        g_ngl_scratch_pool.ovf_cnt_pin = nullptr;
+    }
     g_ngl_scratch_pool.ovf_slot = 0;
 }
 
@@ -8276,7 +8279,7 @@ static void ngl_scratch_pool_free_unfenced(void)
     std::vector<int>().swap(g_ngl_scratch_pool.drift_behind_host);
     ngl_scratch_pool_free_trim_unfenced();
     ngl_scratch_pool_free_status_unfenced();
-    ngl_scratch_pool_free_ovf_unfenced();
+    ngl_scratch_pool_free_ovf_unfenced(/*free_pin=*/true);
     ngl_scratch_pool_free_slice_unfenced();
 }
 
@@ -8772,7 +8775,7 @@ extern "C" int gpu_ngb_build_scratch_trim_if_idle(void)
     const bool trim_status_dev = !g_ngl_scratch_pool.acquiring && !g_ngl_scratch_pool.status_in_use
                               && (g_ngl_scratch_pool.ngl_status_d || g_ngl_scratch_pool.ngl_status_pin);
     const bool trim_ovf_dev    = !g_ngl_scratch_pool.acquiring
-                              && (g_ngl_scratch_pool.ovf_rows || g_ngl_scratch_pool.ovf_cnt || g_ngl_scratch_pool.ovf_cnt_pin);
+                              && (g_ngl_scratch_pool.ovf_rows || g_ngl_scratch_pool.ovf_cnt);
     const bool trim_slice_dev  = !g_ngl_scratch_pool.acquiring && !g_ngl_scratch_pool.slice_in_use
                               && (g_ngl_scratch_pool.slice_buf != nullptr || g_ngl_scratch_pool.slice_cand != nullptr
                                   || g_ngl_scratch_pool.slice_meta_d != nullptr || g_ngl_scratch_pool.slice_meta_pin != nullptr);
@@ -10884,6 +10887,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             status_chk, gmeta_chk, P_exact, tbm_exact, pol_exact, first_ex_exact};
         int rows = queries_per_team;
         if(lanes_per_query > 1) {
+            /* Indexed by log2(lanes_per_query) in [1..6]; use_lds_stack and per_row_sh depend
+             * solely on lanes_per_query, so each slot maps to a single kernel+LDS shape. */
             static int s_ngb_fused_rows_max[7]       = {-1, -1, -1, -1, -1, -1, -1};
             static int s_ngb_fused_rows_exact_max[7] = {-1, -1, -1, -1, -1, -1, -1};
             int slot = 0;
@@ -13604,6 +13609,7 @@ struct GxRecvDevicePool {
     uint64_t                    *fast_status_d = nullptr;   /* [0]=anom,[1]=undr,[2]=emit_cnt,[3]=emit_ovf */
     uint64_t                    *fast_status_pin = nullptr; /* [0..3] pinned readback */
     uint64_t                    *emit_hash_d   = nullptr;   /* 4-probe L2 open-address dedup filter for resident_keys */
+    uint32_t                     emit_hash_gen = 0;         /* 16-bit generation tag [1..65535]; 0 forces full clear */
     uint32_t                    *behind_seen_d = nullptr;   /* generation-stamped capture-time behind dedup */
     size_t                       behind_seen_cap = 0;
     uint32_t                     behind_seen_gen = 0;
@@ -13697,7 +13703,7 @@ struct GxRecvDevicePool {
         if(behind_pin)      {gizmo_gpu_free_pinned_host(behind_pin);          behind_pin = nullptr; behind_pin_cap = 0;}
         if(fast_status_d)   {gizmo_gpu_free_device_unfenced(fast_status_d);   fast_status_d = nullptr;}
         if(fast_status_pin) {gizmo_gpu_free_pinned_host(fast_status_pin);     fast_status_pin = nullptr;}
-        if(emit_hash_d)     {gizmo_gpu_free_device_unfenced(emit_hash_d);     emit_hash_d = nullptr;}
+        if(emit_hash_d)     {gizmo_gpu_free_device_unfenced(emit_hash_d);     emit_hash_d = nullptr; emit_hash_gen = 0;}
         if(behind_seen_d)   {gizmo_gpu_free_device_unfenced(behind_seen_d);   behind_seen_d = nullptr; behind_seen_cap = 0; behind_seen_gen = 0;}
         if(behind_cnt_pin)  {gizmo_gpu_free_pinned_host(behind_cnt_pin);      behind_cnt_pin = nullptr;}
         if(flags_d)         {gizmo_gpu_free_device_unfenced(flags_d);         flags_d = nullptr;}
@@ -13727,6 +13733,7 @@ struct GxRecvDevicePool {
         if(!emit_hash_d && device_bytes() + kEmitHashSize * sizeof(uint64_t) <= kRetainBytes
            && gizmo_device_has_room(kEmitHashSize * sizeof(uint64_t), 0.25)) {
             emit_hash_d = (uint64_t *) gizmo_gpu_alloc_device(kEmitHashSize * sizeof(uint64_t), "gx_recv_emit_hash");
+            emit_hash_gen = 0;
         }
         return true;
     }
@@ -15033,6 +15040,7 @@ static uint64_t gx_recv_owner_key(int peer, int slot)
 
 struct GxRecvFastDedup {
     uint64_t *emit_hash       = nullptr;
+    uint64_t  emit_gen_tag    = 0;
     uint32_t *behind_seen     = nullptr;
     size_t    behind_seen_cap = 0;
     uint32_t  behind_gen      = 0;
@@ -15042,22 +15050,26 @@ struct GxRecvFastDedup {
 };
 
 /* 4-probe open-addressed L2 hash filter for resident_keys (called strictly AFTER exact
- * gx_pair_accept_wrap_and_test passes). Suppresses duplicate (peer, j) emissions in-place;
- * on probe exhaustion returns true conservatively so downstream exact sort+dedup remains bit-exact. */
-KOKKOS_INLINE_FUNCTION
-static bool gx_recv_try_claim_key(uint64_t *table, uint64_t key)
+ * gx_pair_accept_wrap_and_test passes). Uses 16-bit generation tagging in bits [63:48]
+ * (caller guarantees NTask <= 65536 so peer < 65536 and key bits [63:48] == 0). Suppresses
+ * duplicate (peer, j) emissions in-place without clearing 256 KiB every call; on probe
+ * exhaustion returns true conservatively so downstream exact sort+dedup remains bit-exact. */
+KOKKOS_FORCEINLINE_FUNCTION
+static bool gx_recv_try_claim_key(uint64_t *table, uint64_t key, uint64_t gen_tag)
 {
     uint64_t h = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ULL;
     h ^= (h >> 27);
+    const uint64_t tkey = gen_tag | key;
     constexpr uint64_t mask = (uint64_t)(GxRecvDevicePool::kEmitHashSize - 1u);
+    constexpr uint64_t kGenMask = 0xffff000000000000ULL;
     for(uint64_t p = 0; p < 4u; ++p) {
         const size_t idx = (size_t)((h + p) & mask);
         const uint64_t cur = Kokkos::atomic_load(&table[idx]);
-        if(cur == key) {return false;}
-        if(cur == UINT64_MAX) {
-            const uint64_t old = Kokkos::atomic_compare_exchange(&table[idx], UINT64_MAX, key);
-            if(old == UINT64_MAX) {return true;}
-            if(old == key) {return false;}
+        if(cur == tkey) {return false;}
+        if((cur & kGenMask) != gen_tag) {
+            const uint64_t old = Kokkos::atomic_compare_exchange(&table[idx], cur, tkey);
+            if(old == cur) {return true;}
+            if(old == tkey) {return false;}
         }
     }
     return true;
@@ -15069,7 +15081,7 @@ static bool gx_recv_try_claim_key(uint64_t *table, uint64_t key)
  * reusing the exact same distance/wrap helpers as the 2-pass reference path). Undrifted candidates
  * are captured into behind_pairs (and deduplicated O(1) via behind_seen into behind_uniq_ids) so
  * they are drifted on-device and accepted in parallel without sorting or repeating the tree walk. */
-KOKKOS_INLINE_FUNCTION
+KOKKOS_FORCEINLINE_FUNCTION
 static void gx_recv_visit_direct_accept(int env_idx, int j, const struct gx_export_envelope_t &e, int peer, int me,
                                         unsigned int supply_mask, int smode, const GxRecvLazySoa &lazy,
                                         uint64_t *resident_keys, uint64_t emit_cap,
@@ -15090,7 +15102,7 @@ static void gx_recv_visit_direct_accept(int env_idx, int j, const struct gx_expo
                && gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0], e.pos[1] - lf.pos[1], e.pos[2] - lf.pos[2],
                                                e.h, lf.h, smode)) {
                 const uint64_t key = gx_recv_owner_key(peer, j);
-                if(!dedup.emit_hash || gx_recv_try_claim_key(dedup.emit_hash, key)) {
+                if(!dedup.emit_hash || gx_recv_try_claim_key(dedup.emit_hash, key, dedup.emit_gen_tag)) {
                     const uint64_t pos = Kokkos::atomic_fetch_add(&fast_status[2], (uint64_t)1);
                     if(pos < emit_cap) {
                         resident_keys[pos] = key;
@@ -15142,7 +15154,7 @@ enum class GxRecvNodeAction : int { Skip = 0, Open = 1, BreakTopLevel = 2, Malfo
 
 /* SSOT internal-node classification & overlap test shared by gx_recv_walk_subtree_direct
  * and the 2-level team-parallel octree fanout kernel. */
-KOKKOS_INLINE_FUNCTION
+KOKKOS_FORCEINLINE_FUNCTION
 static GxRecvNodeAction gx_recv_eval_internal_node(int no, const struct gx_export_envelope_t &e,
                                                    const GxDeviceTreeView &tree, unsigned int supply_mask,
                                                    int n_local_nodes, double j_reach_scale,
@@ -15175,7 +15187,7 @@ static GxRecvNodeAction gx_recv_eval_internal_node(int no, const struct gx_expor
  * Walks from tree.node_nextnode[parent_no - node_base] until `no < 0`, `no == stop_no`, or a
  * BITFLAG_TOPLEVEL marker (`stop_no == -2` for top-level start nodes). Mirrors gx_recv_walk_symmetric
  * index checks exactly. */
-KOKKOS_INLINE_FUNCTION
+KOKKOS_FORCEINLINE_FUNCTION
 static void gx_recv_walk_subtree_direct(int env_idx, int parent_no, int stop_no,
                                         const struct gx_export_envelope_t *env_v, int peer, int me,
                                         const GxDeviceTreeView &tree, unsigned int supply_mask, int smode,
@@ -15248,6 +15260,12 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             const void *pinned_envelopes_host, void *pinned_h2d_dst)
 {
     bool used_device_undrift = false;
+    struct EmitHashGenGuard {
+        uint32_t &gen;
+        bool armed = false;
+        explicit EmitHashGenGuard(uint32_t &g) : gen(g) {}
+        ~EmitHashGenGuard() { if(armed) { gen = 0u; } }
+    } emit_gen_guard(g_gx_recv_pool.emit_hash_gen);
     try {
     g_gx_receiver_last_diag = GX_RECEIVER_DIAG_OTHER;
     const bool resident = envelope_displs_host != nullptr;
@@ -15700,17 +15718,30 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             const int *const env_displs_v = envelope_displs.data();
             const int smode = search_mode;
             GxRecvFastDedup dedup{};
-            uint64_t *const hash_d = (g_gx_recv_pool.emit_hash_d && nb >= 16) ? g_gx_recv_pool.emit_hash_d : nullptr;
-            if(hash_d) {dedup.emit_hash = hash_d;}
-            const size_t clear_n = hash_d ? GxRecvDevicePool::kEmitHashSize : std::max<size_t>(GxRecvDevicePool::kFastStatusWords, 5u);
+            uint64_t *const hash_d = (g_gx_recv_pool.emit_hash_d && nb >= 16 && NTask <= 65536)
+                ? g_gx_recv_pool.emit_hash_d : nullptr;
+            bool need_clear_hash = false;
+            uint32_t next_emit_gen = g_gx_recv_pool.emit_hash_gen;
+            if(hash_d) {
+                need_clear_hash = (g_gx_recv_pool.emit_hash_gen == 0u || g_gx_recv_pool.emit_hash_gen >= 65535u);
+                next_emit_gen = need_clear_hash ? 1u : (g_gx_recv_pool.emit_hash_gen + 1u);
+                dedup.emit_hash = hash_d;
+                dedup.emit_gen_tag = (uint64_t)next_emit_gen << 48;
+            }
+            const size_t clear_n = (hash_d && need_clear_hash)
+                ? GxRecvDevicePool::kEmitHashSize : std::max<size_t>(GxRecvDevicePool::kFastStatusWords, 5u);
             int *const fl_clr = flags_d;
             constexpr size_t kFsWords = GxRecvDevicePool::kFastStatusWords;
             Kokkos::parallel_for("gx_recv_clear_fast_state", Kokkos::RangePolicy<size_t>(recv_exec, 0, clear_n),
                 KOKKOS_LAMBDA(const size_t k) {
-                    if(hash_d) {hash_d[k] = UINT64_MAX;}
+                    if(hash_d && need_clear_hash) {hash_d[k] = (uint64_t)0;}
                     if(k < kFsWords) {fs[k] = (uint64_t)0;}
                     if(k < 5u) {fl_clr[k] = 0;}
                 });
+            if(hash_d) {
+                g_gx_recv_pool.emit_hash_gen = next_emit_gen;
+                if(need_clear_hash) {emit_gen_guard.armed = true;}
+            }
             const size_t seen_bound = std::max<size_t>((size_t)num_local, (size_t)tree_view.local_particle_slots);
             const bool have_behind_seen = (g_gx_recv_pool.behind_cnt_pin != nullptr)
                 && g_gx_recv_pool.ensure_behind_seen(seen_bound, recv_exec);
@@ -16154,6 +16185,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             } else {
                                 extent_guard.arm();
                                 uint64_t *const emit_hash_v = dedup.emit_hash;
+                                const uint64_t emit_gen_tag_v = dedup.emit_gen_tag;
                                 Kokkos::parallel_for("gx_recv_fast_accept_behind_chain",
                                     Kokkos::RangePolicy<>(recv_exec, 0, chain_hint),
                                     KOKKOS_LAMBDA(int tid) {
@@ -16172,7 +16204,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                                    && gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0], e.pos[1] - lf.pos[1], e.pos[2] - lf.pos[2],
                                                                                    e.h, lf.h, smode)) {
                                                     const uint64_t key = gx_recv_owner_key(peer, j);
-                                                    if(!emit_hash_v || gx_recv_try_claim_key(emit_hash_v, key)) {
+                                                    if(!emit_hash_v || gx_recv_try_claim_key(emit_hash_v, key, emit_gen_tag_v)) {
                                                         const uint64_t pos = Kokkos::atomic_fetch_add(&fs[2], (uint64_t)1);
                                                         if(pos < emit_cap) {
                                                             rkeys[pos] = key;
@@ -16436,6 +16468,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                      * atomic append into resident_keys[fs[2]++] (bounded by fast_emit + fast_behind <= emit_cap). */
                     const int nb_pairs = (int)fast_behind;
                     uint64_t *const emit_hash_v = dedup.emit_hash;
+                    const uint64_t emit_gen_tag_v = dedup.emit_gen_tag;
                     Kokkos::parallel_for("gx_recv_fast_accept_behind", Kokkos::RangePolicy<>(recv_exec, 0, nb_pairs),
                         KOKKOS_LAMBDA(int k) {
                             const uint64_t packed = behind_pairs[k];
@@ -16449,7 +16482,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                    && gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0], e.pos[1] - lf.pos[1], e.pos[2] - lf.pos[2],
                                                                    e.h, lf.h, smode)) {
                                     const uint64_t key = gx_recv_owner_key(peer, j);
-                                    if(!emit_hash_v || gx_recv_try_claim_key(emit_hash_v, key)) {
+                                    if(!emit_hash_v || gx_recv_try_claim_key(emit_hash_v, key, emit_gen_tag_v)) {
                                         const uint64_t pos = Kokkos::atomic_fetch_add(&fs[2], (uint64_t)1);
                                         if(pos < emit_cap) {rkeys[pos] = key;}
                                     }
@@ -17303,6 +17336,9 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             }
             return GX_RECEIVER_DECLINED;
         }
+    }
+    if(status == GX_RECEIVER_COMPLETED) {
+        emit_gen_guard.armed = false;
     }
     if(status == GX_RECEIVER_COMPLETED && !recv_chain_counted) {
         g_gx_recv_chain_non_chain++;
