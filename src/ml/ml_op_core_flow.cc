@@ -579,7 +579,6 @@ struct MlCfCtx {
     int           finalized    = 0;
     uint64_t      next_seed    = 910000ULL;
     MlCfDevWs     ws{};
-    MlCfExecSpace fg_exec{};
     MlCfCalSnap   cal[ML_CF_MAX_POCKETS];
 
     uint64_t stat_calls      = 0ULL;
@@ -1448,6 +1447,7 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
 
         MlModelLease l_kin{}, l_th{};
         MlCfNormAux na_kin{}, na_th{};
+        MlCfExecSpace fg_exec{};
         bool use_kin = false, use_th = false;
 
         if(mode == 1) {
@@ -1456,7 +1456,7 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
             if(g_cf_ctx.op_kin >= 0 &&
                ml_engine_get_published_identity(g_cf_ctx.op_kin, meta.pocket_slot, idk) &&
                idk.generation > 0ULL &&
-               ml_engine_acquire_lease_pinned_raw(g_cf_ctx.op_kin, meta.pocket_slot, &g_cf_ctx.fg_exec, idk, l_kin, false) &&
+               ml_engine_acquire_lease_pinned_raw(g_cf_ctx.op_kin, meta.pocket_slot, &fg_exec, idk, l_kin, false) &&
                l_kin.dev_params != nullptr &&
                ml_cf_unpack_aux(l_kin.host_aux, l_kin.arch.n_aux, ML_CF_KIN_IN, ML_CF_KIN_OUT, na_kin) &&
                (meta.cal_epoch == 0ULL || na_kin.cal_epoch == meta.cal_epoch)) {
@@ -1465,7 +1465,7 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
             if(meta.has_gas && g_cf_ctx.op_thermo >= 0 &&
                ml_engine_get_published_identity(g_cf_ctx.op_thermo, meta.pocket_slot, idt) &&
                idt.generation > 0ULL &&
-               ml_engine_acquire_lease_pinned_raw(g_cf_ctx.op_thermo, meta.pocket_slot, &g_cf_ctx.fg_exec, idt, l_th, false) &&
+               ml_engine_acquire_lease_pinned_raw(g_cf_ctx.op_thermo, meta.pocket_slot, &fg_exec, idt, l_th, false) &&
                l_th.dev_params != nullptr &&
                ml_cf_unpack_aux(l_th.host_aux, l_th.arch.n_aux, ML_CF_TH_IN, ML_CF_TH_OUT, na_th) &&
                (meta.cal_epoch == 0ULL || na_th.cal_epoch == meta.cal_epoch)) {
@@ -1474,8 +1474,8 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
             int kt_loc = (k_ok && t_ok) ? 1 : 0, kt_all = 0;
             MPI_Allreduce(&kt_loc, &kt_all, 1, MPI_INT, MPI_LAND, comm);
             if(!kt_all) {
-                if(l_kin.active) {(void)ml_engine_release_lease_raw(l_kin, &g_cf_ctx.fg_exec);}
-                if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  &g_cf_ctx.fg_exec);}
+                if(l_kin.active) {(void)ml_engine_release_lease_raw(l_kin, &fg_exec);}
+                if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  &fg_exec);}
                 return false;
             }
             use_kin = true;
@@ -1487,8 +1487,8 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
                                  use_kin, use_kin ? l_kin.arch : dummy_arch, use_kin ? l_kin.dev_params : nullptr, na_kin,
                                  use_th,  use_th  ? l_th.arch  : dummy_arch, use_th  ? l_th.dev_params  : nullptr, na_th);
         Kokkos::fence();
-        if(l_kin.active) {(void)ml_engine_release_lease_raw(l_kin, &g_cf_ctx.fg_exec);}
-        if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  &g_cf_ctx.fg_exec);}
+        if(l_kin.active) {(void)ml_engine_release_lease_raw(l_kin, &fg_exec);}
+        if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  &fg_exec);}
     }
 
     auto h_out = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_cf_ctx.ws.d_out);
@@ -1533,6 +1533,14 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &n_ranks);
     int ok = 1;
+
+    /* Reset Engine 1 & Engine 2 cleanly so cf_kin_3d & cf_thermo_3d register independently of prior unit suites */
+    ml_deploy_reset();
+    ml_engine_finalize();
+    ml_engine_init(0, 1);
+    g_cf_ctx.op_kin    = -1;
+    g_cf_ctx.op_thermo = -1;
+    for(int p = 0; p < ML_CF_MAX_POCKETS; p++) {g_cf_ctx.cal[p] = MlCfCalSnap{};}
 
     if(!ml_op_core_flow_register_operators(comm) || !ml_engine_alloc_generic_pools()) {ok = 0;}
 

@@ -1024,6 +1024,11 @@ static bool self_test_multipocket(MPI_Comm comm)
             }
         }
 
+        /* Reset Engine 1 & Engine 2 cleanly for isolated K=3 multi-pocket unit suite */
+        ml_deploy_reset();
+        ml_engine_finalize();
+        ml_engine_init(0, 1);
+
         MlOperatorSpec sp{};
         std::snprintf(sp.name, sizeof(sp.name), "ss_mp_unit_op");
         sp.n_slots = 3; sp.topology_invariant = 1;
@@ -1083,6 +1088,7 @@ static bool self_test_multipocket(MPI_Comm comm)
                 rids[p] = ml_deploy_register_region(nm, op_u, p, pol, ad);
                 if(rids[p] < 0) {ok = 0;}
             }
+            if(!ml_deploy_finalize_registry(comm)) {ok = 0;}
 
             /* Open ALL 3 pockets concurrently */
             for(int p = 0; p < 3 && ok; p++) {
@@ -1148,6 +1154,7 @@ static bool self_test_multipocket(MPI_Comm comm)
                 }
             }
         }
+        ml_deploy_reset();
     }
 
     int g_ok = 0;

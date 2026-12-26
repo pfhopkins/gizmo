@@ -210,7 +210,6 @@ struct MlOpRtCtx {
 
     /* Per-window hook state & RAII-managed device-pinned lease (zero D2H/H2D weight copies) */
     MlModelLease        win_lease{};
-    MlRtExecSpace       fg_exec{};
     bool                win_used_warm = false;
     bool                win_have_hops = false;
     int                 win_hop_seg   = -1;
@@ -231,6 +230,7 @@ struct MlOpRtCtx {
     void release_win_lease()
     {
         if(win_lease.active) {
+            MlRtExecSpace fg_exec{};
             (void)ml_engine_release_lease_raw(win_lease, &fg_exec);
         }
     }
@@ -680,9 +680,10 @@ static void ml_rt_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double lum_t
     MlRtNormBox nb{};
     if(ctx->op_id >= 0) {
         MlModelIdentity pub_id{};
+        MlRtExecSpace fg_exec{};
         if(ml_engine_get_published_identity(ctx->op_id, 0, pub_id) &&
            pub_id.generation > 0ULL && pub_id.generation != ctx->rejected_gen &&
-           ml_engine_acquire_lease_pinned_raw(ctx->op_id, 0, &ctx->fg_exec, pub_id, ctx->win_lease,
+           ml_engine_acquire_lease_pinned_raw(ctx->op_id, 0, &fg_exec, pub_id, ctx->win_lease,
                                               /*host_sync_only=*/false)) {
             if(ctx->win_lease.dev_params != nullptr &&
                ml_rt_unpack_norm_aux(ctx->win_lease.host_aux, ctx->win_lease.arch.n_aux, nb)) {
@@ -1018,8 +1019,9 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         MlModelIdentity pid{};
         MlModelLease lease{};
         MlRtNormBox nb_dec{};
+        MlRtExecSpace fg_exec{};
         if(!ml_engine_get_published_identity(g_ml_rt_ctx.op_id, 0, pid) ||
-           !ml_engine_acquire_lease_pinned_raw(g_ml_rt_ctx.op_id, 0, &g_ml_rt_ctx.fg_exec, pid, lease, false) ||
+           !ml_engine_acquire_lease_pinned_raw(g_ml_rt_ctx.op_id, 0, &fg_exec, pid, lease, false) ||
            lease.dev_params == nullptr ||
            !ml_rt_unpack_norm_aux(lease.host_aux, lease.arch.n_aux, nb_dec)) {
             ok = 0;
@@ -1050,7 +1052,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             }
             if(ml_rt_verify_new_generation_rmse_collective(comm, &g_ml_rt_ctx, lease, nb_dec)) {ok = 0;}
             g_ml_rt_ctx.holdout_recs = saved_ho;
-            (void)ml_engine_release_lease_raw(lease, &g_ml_rt_ctx.fg_exec);
+            (void)ml_engine_release_lease_raw(lease, &fg_exec);
         }
     }
 
