@@ -31,13 +31,32 @@ namespace {
 
 using CrExecSpace = Kokkos::DefaultExecutionSpace;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-using CrTeamPolicy = Kokkos::TeamPolicy<CrExecSpace, Kokkos::LaunchBounds<256, 2>>;
+using CrTeamPolicy   = Kokkos::TeamPolicy<CrExecSpace, Kokkos::LaunchBounds<256, 2>>;
+using CrBlkPolicy    = Kokkos::TeamPolicy<CrExecSpace, Kokkos::LaunchBounds<32, 4>>;
+using CrCoarsePolicy = Kokkos::TeamPolicy<CrExecSpace, Kokkos::LaunchBounds<128, 2>>;
 #else
-using CrTeamPolicy = Kokkos::TeamPolicy<CrExecSpace>;
+using CrTeamPolicy   = Kokkos::TeamPolicy<CrExecSpace>;
+using CrBlkPolicy    = Kokkos::TeamPolicy<CrExecSpace>;
+using CrCoarsePolicy = Kokkos::TeamPolicy<CrExecSpace>;
 #endif
-using CrTeamMember = CrTeamPolicy::member_type;
-using CrScratchD   = Kokkos::View<double *, CrExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-using CrScratchI   = Kokkos::View<int *,    CrExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using CrTeamMember   = CrTeamPolicy::member_type;
+using CrBlkMember    = CrBlkPolicy::member_type;
+using CrCoarseMember = CrCoarsePolicy::member_type;
+using CrScratchD     = Kokkos::View<double *, CrExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using CrScratchI     = Kokkos::View<int *,    CrExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+constexpr int    CR_IMP_BLK_MAX          = 32;
+constexpr int    CR_IMP_BLK_TRI          = (CR_IMP_BLK_MAX * (CR_IMP_BLK_MAX + 1)) / 2; /* 528 */
+constexpr int    CR_IMP_COARSE_MAX       = 128;
+
+/* Pre-projected scalar field-aligned CSR edge (24 bytes vs 56 bytes for CrImplicitCsrEdge):
+ * wb_ij = dot(w_ij, bhat_i), wb_ji = dot(w_ji, bhat_j). Exact for pure field-aligned W (k_perp = 0). */
+struct CrParEdge {
+    int    j;
+    int    pad;
+    double wb_ij;
+    double wb_ji;
+};
 
 constexpr int    CR_IMP_MAX_CORE         = 32768;
 constexpr int    CR_IMP_PCG_MAX_ITERS    = 2048;
@@ -65,12 +84,20 @@ static CrImpStats g_cr_imp_stats{};
 
 /* Persistent reusable GPU workspace views (freed cleanly in cr_implicit_schur_finalize). */
 struct CrImpGpuWorkspace {
-    int    cap_core  = 0;
-    int    cap_edges = 0;
-    int    cap_bins  = 0;
+    int    cap_core     = 0;
+    int    cap_edges    = 0;
+    int    cap_bins     = 0;
+    int    cap_chunks   = 0;
+    int    cap_blk      = 0;
+    int    cap_blk_st   = 0;
+    int    cap_cbnd     = 0;
+    int    cap_cbnd_nnz = 0;
+    int    cap_by_c     = 0;
     Kokkos::View<CrImplicitCellDev *, CrExecSpace> d_cells;
     Kokkos::View<int *,               CrExecSpace> d_roff;
     Kokkos::View<CrImplicitCsrEdge *, CrExecSpace> d_edges;
+    Kokkos::View<CrParEdge *,         CrExecSpace> d_par_edges;
+    Kokkos::View<double *,            CrExecSpace> d_wbsum;
     Kokkos::View<double *,            CrExecSpace> d_kap;
     Kokkos::View<double *,            CrExecSpace> d_fne;
     Kokkos::View<double *,            CrExecSpace> d_rmin;
@@ -89,6 +116,7 @@ struct CrImpGpuWorkspace {
     Kokkos::View<double *,            CrExecSpace> d_Ap;
     Kokkos::View<double *,            CrExecSpace> d_invM;
     Kokkos::View<CrImplicitVec3d *,   CrExecSpace> d_q;
+    Kokkos::View<double *,            CrExecSpace> d_qs;
     Kokkos::View<double *,            CrExecSpace> d_r2;
     Kokkos::View<double *,            CrExecSpace> d_b2;
     Kokkos::View<int *,               CrExecSpace> d_conv;
@@ -110,15 +138,48 @@ struct CrImpGpuWorkspace {
     Kokkos::View<double *,            CrExecSpace> d_r2w_mb;
     Kokkos::View<int *,               CrExecSpace> d_badw_mb;
     Kokkos::View<int *,               CrExecSpace> d_bin_act;
+    Kokkos::View<int *,               CrExecSpace> d_act_list;
+    /* Deterministic two-stage chunk reduction scratch (ZERO atomics) */
+    Kokkos::View<double *,            CrExecSpace> d_part1;
+    Kokkos::View<double *,            CrExecSpace> d_part2;
+    Kokkos::View<int *,               CrExecSpace> d_part_i;
+    /* Exact-SPD 2-Level Additive Schwarz preconditioner views */
+    Kokkos::View<int *,               CrExecSpace> d_blk_id;
+    Kokkos::View<int *,               CrExecSpace> d_blk_pos;
+    Kokkos::View<int *,               CrExecSpace> d_blk_off;
+    Kokkos::View<int *,               CrExecSpace> d_blk_cells;
+    Kokkos::View<int *,               CrExecSpace> d_blk_st_off;
+    Kokkos::View<int *,               CrExecSpace> d_blk_st_cells;
+    Kokkos::View<double *,            CrExecSpace> d_L_blk;
+    Kokkos::View<int *,               CrExecSpace> d_blk_ok;
+    Kokkos::View<double *,            CrExecSpace> d_blk_r2;
+    Kokkos::View<double *,            CrExecSpace> d_blk_rz;
+    Kokkos::View<double *,            CrExecSpace> d_blk_rsum;
+    Kokkos::View<int *,               CrExecSpace> d_c_id;
+    Kokkos::View<int *,               CrExecSpace> d_c_blk_off;
+    Kokkos::View<double *,            CrExecSpace> d_c_vol;
+    Kokkos::View<int *,               CrExecSpace> d_cbnd_m;
+    Kokkos::View<int *,               CrExecSpace> d_cbnd_off;
+    Kokkos::View<int *,               CrExecSpace> d_cbnd_c;
+    Kokkos::View<double *,            CrExecSpace> d_cbnd_g;
+    Kokkos::View<int *,               CrExecSpace> d_cbnd_by_c_off;
+    Kokkos::View<int *,               CrExecSpace> d_cbnd_by_c_idx;
+    Kokkos::View<double *,            CrExecSpace> d_cbnd_by_c_g;
+    Kokkos::View<double *,            CrExecSpace> d_L_coarse;
+    Kokkos::View<int *,               CrExecSpace> d_coarse_ok;
+    Kokkos::View<double *,            CrExecSpace> d_xc;
 
     void ensure(int n_core, int n_edges, int n_bins) {
         const int ne_req = std::max(1, n_edges);
+        const int nc_req = std::max(1, (n_core + 255) / 256);
         if(n_core > cap_core || n_bins != cap_bins) {
-            cap_core = std::max(n_core, 256);
-            cap_bins = n_bins;
+            cap_core   = std::max(n_core, 256);
+            cap_bins   = n_bins;
+            cap_chunks = std::max(nc_req, (cap_core + 255) / 256);
             const size_t n_bc = (size_t)cap_bins * (size_t)cap_core;
             d_cells     = Kokkos::View<CrImplicitCellDev *, CrExecSpace>("cr_imp_cells",     (size_t)cap_core);
             d_roff      = Kokkos::View<int *,               CrExecSpace>("cr_imp_roff",      (size_t)cap_core + 1u);
+            d_wbsum     = Kokkos::View<double *,            CrExecSpace>("cr_imp_wbsum",     (size_t)cap_core);
             d_kap       = Kokkos::View<double *,            CrExecSpace>("cr_imp_kap",       n_bc);
             d_fne       = Kokkos::View<double *,            CrExecSpace>("cr_imp_fne",       n_bc);
             d_rmin      = Kokkos::View<double *,            CrExecSpace>("cr_imp_rmin",      (size_t)cap_bins);
@@ -137,6 +198,7 @@ struct CrImpGpuWorkspace {
             d_Ap        = Kokkos::View<double *,            CrExecSpace>("cr_imp_Ap",        n_bc);
             d_invM      = Kokkos::View<double *,            CrExecSpace>("cr_imp_invM",      n_bc);
             d_q         = Kokkos::View<CrImplicitVec3d *,   CrExecSpace>("cr_imp_q",         n_bc);
+            d_qs        = Kokkos::View<double *,            CrExecSpace>("cr_imp_qs",        n_bc);
             d_r2        = Kokkos::View<double *,            CrExecSpace>("cr_imp_r2",        (size_t)cap_bins);
             d_b2        = Kokkos::View<double *,            CrExecSpace>("cr_imp_b2",        (size_t)cap_bins);
             d_conv      = Kokkos::View<int *,               CrExecSpace>("cr_imp_conv",      (size_t)cap_bins);
@@ -158,10 +220,63 @@ struct CrImpGpuWorkspace {
             d_r2w_mb    = Kokkos::View<double *,            CrExecSpace>("cr_imp_r2w_mb",    (size_t)cap_bins);
             d_badw_mb   = Kokkos::View<int *,               CrExecSpace>("cr_imp_badw_mb",   (size_t)cap_bins);
             d_bin_act   = Kokkos::View<int *,               CrExecSpace>("cr_imp_bin_act",   (size_t)cap_bins);
+            d_act_list  = Kokkos::View<int *,               CrExecSpace>("cr_imp_act_list",  (size_t)cap_bins);
+            d_part1     = Kokkos::View<double *,            CrExecSpace>("cr_imp_part1",     (size_t)cap_bins * (size_t)cap_chunks);
+            d_part2     = Kokkos::View<double *,            CrExecSpace>("cr_imp_part2",     (size_t)cap_bins * (size_t)cap_chunks);
+            d_part_i    = Kokkos::View<int *,               CrExecSpace>("cr_imp_part_i",    (size_t)cap_bins * (size_t)cap_chunks);
+            d_blk_id    = Kokkos::View<int *,               CrExecSpace>("cr_imp_blk_id",    (size_t)cap_core);
+            d_blk_pos   = Kokkos::View<int *,               CrExecSpace>("cr_imp_blk_pos",   (size_t)cap_core);
+            d_blk_cells = Kokkos::View<int *,               CrExecSpace>("cr_imp_blk_cells", (size_t)cap_core);
+            d_c_id      = Kokkos::View<int *,               CrExecSpace>("cr_imp_c_id",      (size_t)cap_core);
+            d_c_blk_off = Kokkos::View<int *,               CrExecSpace>("cr_imp_c_blk_off", (size_t)CR_IMP_COARSE_MAX + 1u);
+            d_c_vol     = Kokkos::View<double *,            CrExecSpace>("cr_imp_c_vol",     (size_t)CR_IMP_COARSE_MAX);
+            d_cbnd_by_c_off = Kokkos::View<int *,           CrExecSpace>("cr_imp_byc_off",   (size_t)CR_IMP_COARSE_MAX + 1u);
+            d_L_coarse  = Kokkos::View<double *,            CrExecSpace>("cr_imp_L_coarse",  (size_t)cap_bins * (size_t)CR_IMP_COARSE_MAX * (size_t)CR_IMP_COARSE_MAX);
+            d_coarse_ok = Kokkos::View<int *,               CrExecSpace>("cr_imp_coarse_ok", (size_t)cap_bins);
+            d_xc        = Kokkos::View<double *,            CrExecSpace>("cr_imp_xc",        (size_t)cap_bins * (size_t)CR_IMP_COARSE_MAX);
+            cap_blk     = 0; /* force block-sized views re-check below if cap_bins changed */
         }
         if(ne_req > cap_edges) {
-            cap_edges = std::max(ne_req, 1024);
-            d_edges   = Kokkos::View<CrImplicitCsrEdge *, CrExecSpace>("cr_imp_edges", (size_t)cap_edges);
+            cap_edges   = std::max(ne_req, 1024);
+            d_edges     = Kokkos::View<CrImplicitCsrEdge *, CrExecSpace>("cr_imp_edges",     (size_t)cap_edges);
+            d_par_edges = Kokkos::View<CrParEdge *,         CrExecSpace>("cr_imp_par_edges", (size_t)cap_edges);
+        }
+    }
+
+    void ensure_schwarz(int n_bins, int n_blk, int n_blk_st, int n_cbnd, int n_cbnd_nnz, int n_by_c) {
+        const int nb_req = std::max(1, n_blk);
+        if(nb_req > cap_blk) {
+            cap_blk      = std::max(nb_req, 64);
+            d_blk_off    = Kokkos::View<int *,    CrExecSpace>("cr_imp_blk_off",    (size_t)cap_blk + 1u);
+            d_blk_st_off = Kokkos::View<int *,    CrExecSpace>("cr_imp_blk_st_off", (size_t)cap_blk + 1u);
+            d_L_blk      = Kokkos::View<double *, CrExecSpace>("cr_imp_L_blk",      (size_t)n_bins * (size_t)cap_blk * (size_t)CR_IMP_BLK_TRI);
+            d_blk_ok     = Kokkos::View<int *,    CrExecSpace>("cr_imp_blk_ok",     (size_t)n_bins * (size_t)cap_blk);
+            d_blk_r2     = Kokkos::View<double *, CrExecSpace>("cr_imp_blk_r2",     (size_t)n_bins * (size_t)cap_blk);
+            d_blk_rz     = Kokkos::View<double *, CrExecSpace>("cr_imp_blk_rz",     (size_t)n_bins * (size_t)cap_blk);
+            d_blk_rsum   = Kokkos::View<double *, CrExecSpace>("cr_imp_blk_rsum",   (size_t)n_bins * (size_t)cap_blk);
+        }
+        const int nst_req = std::max(1, n_blk_st);
+        if(nst_req > cap_blk_st) {
+            cap_blk_st     = std::max(nst_req, 256);
+            d_blk_st_cells = Kokkos::View<int *, CrExecSpace>("cr_imp_blk_st_cells", (size_t)cap_blk_st);
+        }
+        const int ncb_req = std::max(1, n_cbnd);
+        if(ncb_req > cap_cbnd) {
+            cap_cbnd   = std::max(ncb_req, 256);
+            d_cbnd_m   = Kokkos::View<int *, CrExecSpace>("cr_imp_cbnd_m",   (size_t)cap_cbnd);
+            d_cbnd_off = Kokkos::View<int *, CrExecSpace>("cr_imp_cbnd_off", (size_t)cap_cbnd + 1u);
+        }
+        const int ncn_req = std::max(1, n_cbnd_nnz);
+        if(ncn_req > cap_cbnd_nnz) {
+            cap_cbnd_nnz = std::max(ncn_req, 512);
+            d_cbnd_c     = Kokkos::View<int *,    CrExecSpace>("cr_imp_cbnd_c", (size_t)cap_cbnd_nnz);
+            d_cbnd_g     = Kokkos::View<double *, CrExecSpace>("cr_imp_cbnd_g", (size_t)cap_cbnd_nnz);
+        }
+        const int nbc_req = std::max(1, n_by_c);
+        if(nbc_req > cap_by_c) {
+            cap_by_c        = std::max(nbc_req, 512);
+            d_cbnd_by_c_idx = Kokkos::View<int *,    CrExecSpace>("cr_imp_byc_idx", (size_t)cap_by_c);
+            d_cbnd_by_c_g   = Kokkos::View<double *, CrExecSpace>("cr_imp_byc_g",   (size_t)cap_by_c);
         }
     }
 
@@ -860,6 +975,8 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     auto d_cells     = Kokkos::subview(g_cr_imp_ws->d_cells,     std::make_pair(0, n_core));
     auto d_roff      = Kokkos::subview(g_cr_imp_ws->d_roff,      std::make_pair(0, n_core + 1));
     auto d_edges     = Kokkos::subview(g_cr_imp_ws->d_edges,     std::make_pair(0, std::max(1, n_edges)));
+    auto d_par_edges = Kokkos::subview(g_cr_imp_ws->d_par_edges, std::make_pair(0, std::max(1, n_edges)));
+    auto d_wbsum     = Kokkos::subview(g_cr_imp_ws->d_wbsum,     std::make_pair(0, n_core));
     auto d_kap       = Kokkos::subview(g_cr_imp_ws->d_kap,       std::make_pair((size_t)0, n_bc));
     auto d_fne       = Kokkos::subview(g_cr_imp_ws->d_fne,       std::make_pair((size_t)0, n_bc));
     auto d_rmin      = Kokkos::subview(g_cr_imp_ws->d_rmin,      std::make_pair(0, n_bins));
@@ -878,6 +995,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     auto d_Ap        = Kokkos::subview(g_cr_imp_ws->d_Ap,        std::make_pair((size_t)0, n_bc));
     auto d_invM      = Kokkos::subview(g_cr_imp_ws->d_invM,      std::make_pair((size_t)0, n_bc));
     auto d_q         = Kokkos::subview(g_cr_imp_ws->d_q,         std::make_pair((size_t)0, n_bc));
+    auto d_qs        = Kokkos::subview(g_cr_imp_ws->d_qs,        std::make_pair((size_t)0, n_bc));
     auto d_r2        = Kokkos::subview(g_cr_imp_ws->d_r2,        std::make_pair(0, n_bins));
     auto d_b2        = Kokkos::subview(g_cr_imp_ws->d_b2,        std::make_pair(0, n_bins));
     auto d_conv      = Kokkos::subview(g_cr_imp_ws->d_conv,      std::make_pair(0, n_bins));
@@ -896,6 +1014,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     double bin_n_scale[N_CR_PARTICLE_BINS];
     for(int b = 0; b < n_bins; b++) { bin_e_scale[b] = 0.0; bin_n_scale[b] = 0.0; }
 
+    bool all_have_b = (n_core > 0);
     auto h_E_init = Kokkos::create_mirror_view(d_E);
     auto h_N_init = Kokkos::create_mirror_view(d_N);
     {
@@ -921,6 +1040,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
         }
         for(int i = 0; i < n_core; i++) {
             const CrGasWire &w = core_w[(size_t)i];
+            if(!w.has_b) { all_have_b = false; }
             h_cells(i) = {w.mass / std::max(1.0e-30, w.density), {w.bhat[0], w.bhat[1], w.bhat[2]}, w.has_b};
             for(int b = 0; b < n_bins; b++) {
                 const size_t idx = (size_t)b * (size_t)n_core + (size_t)i;
@@ -955,11 +1075,312 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     const double rtol2 = CR_IMP_PCG_RTOL * CR_IMP_PCG_RTOL;
     const size_t scratch_bytes = CrScratchD::shmem_size(10) + CrScratchI::shmem_size(4);
     /* Single-team-per-bin PCG launches only n_bins teams; restrict it to tiny workloads
-     * (n_bc <= 2048) and use two-level team-chunked reductions (one atomic per 256-cell team)
-     * across n_bins * ceil(n_core/256) teams for larger workloads. */
+     * (n_bc <= 2048). For larger workloads, use deterministic two-stage partial-sum reductions
+     * (ZERO atomics), active-bin compaction, pre-projected scalar field-aligned CSR (when all
+     * cells have B != 0), and an exact-SPD 2-level Additive Schwarz preconditioner
+     * (bsz <= 32 block Cholesky + nc <= 128 Galerkin coarse Cholesky). */
     const bool use_fused_team = ((int)n_bc <= 2048);
+    const bool use_scalar_csr = (!use_fused_team && all_have_b);
+    const bool use_schwarz    = (use_scalar_csr && n_core >= 64);
     constexpr int kChunk = 256;
     const int n_chunks = (n_core + kChunk - 1) / kChunk;
+
+    int n_blk = 0;
+    int nc    = 0;
+    if(use_scalar_csr) {
+        std::vector<CrParEdge> par_edges((size_t)n_edges);
+        std::vector<double>    wbsum((size_t)n_core, 0.0);
+        for(int i = 0; i < n_core; i++) {
+            const double *bi = core_w[(size_t)i].bhat;
+            double sw = 0.0;
+            for(int e = row_off[(size_t)i]; e < row_off[(size_t)i + 1u]; e++) {
+                const CrImplicitCsrEdge &ed = edges[(size_t)e];
+                const double *bj = core_w[(size_t)ed.j].bhat;
+                const double wb_ij = ed.w_ij.x * bi[0] + ed.w_ij.y * bi[1] + ed.w_ij.z * bi[2];
+                const double wb_ji = ed.w_ji.x * bj[0] + ed.w_ji.y * bj[1] + ed.w_ji.z * bj[2];
+                par_edges[(size_t)e] = {ed.j, 0, wb_ij, wb_ji};
+                sw += wb_ij;
+            }
+            wbsum[(size_t)i] = sw;
+        }
+        auto h_wbsum = Kokkos::create_mirror_view(d_wbsum);
+        for(int i = 0; i < n_core; i++) { h_wbsum(i) = wbsum[(size_t)i]; }
+        Kokkos::deep_copy(exec, d_wbsum, h_wbsum);
+        if(n_edges > 0) {
+            auto h_pe = Kokkos::create_mirror_view(d_par_edges);
+            for(int e = 0; e < n_edges; e++) { h_pe(e) = par_edges[(size_t)e]; }
+            Kokkos::deep_copy(exec, d_par_edges, h_pe);
+        }
+
+        if(use_schwarz) {
+            /* Build bin-independent geometric field-aligned disjoint block partition (size <= 32)
+             * following strongest |wb_ij| + |wb_ji| couplings, plus nc = min(n_blk, 128) coarse
+             * aggregates and exact stencil/boundary CSRs for zero-atomic GPU Cholesky assembly. */
+            std::vector<int> blk_id((size_t)n_core, -1);
+            std::vector<int> blk_pos((size_t)n_core, 0);
+            std::vector<int> blk_off;
+            std::vector<int> blk_cells;
+            blk_off.reserve((size_t)(n_core / CR_IMP_BLK_MAX) + 8u);
+            blk_cells.reserve((size_t)n_core);
+            blk_off.push_back(0);
+
+            int seed_cursor = 0;
+            int next_seed = -1;
+            std::vector<int> cur_blk;
+            cur_blk.reserve(CR_IMP_BLK_MAX);
+            while((int)blk_cells.size() < n_core) {
+                int start = -1;
+                if(next_seed >= 0 && blk_id[(size_t)next_seed] < 0) {
+                    start = next_seed;
+                } else {
+                    while(seed_cursor < n_core && blk_id[(size_t)seed_cursor] >= 0) { seed_cursor++; }
+                    if(seed_cursor >= n_core) { break; }
+                    start = seed_cursor;
+                }
+                next_seed = -1;
+                const int k = (int)blk_off.size() - 1;
+                cur_blk.clear();
+                cur_blk.push_back(start);
+                blk_id[(size_t)start]  = k;
+                blk_pos[(size_t)start] = 0;
+
+                while((int)cur_blk.size() < CR_IMP_BLK_MAX) {
+                    int best_j = -1;
+                    double best_w = -1.0;
+                    const int tail = cur_blk.back();
+                    for(int e = row_off[(size_t)tail]; e < row_off[(size_t)tail + 1u]; e++) {
+                        const CrParEdge &pe = par_edges[(size_t)e];
+                        if(blk_id[(size_t)pe.j] >= 0) { continue; }
+                        const double w = std::fabs(pe.wb_ij) + std::fabs(pe.wb_ji);
+                        if(w > best_w) { best_w = w; best_j = pe.j; }
+                    }
+                    if(best_j < 0) {
+                        for(int p = (int)cur_blk.size() - 2; p >= 0; p--) {
+                            const int u = cur_blk[(size_t)p];
+                            for(int e = row_off[(size_t)u]; e < row_off[(size_t)u + 1u]; e++) {
+                                const CrParEdge &pe = par_edges[(size_t)e];
+                                if(blk_id[(size_t)pe.j] >= 0) { continue; }
+                                const double w = std::fabs(pe.wb_ij) + std::fabs(pe.wb_ji);
+                                if(w > best_w) { best_w = w; best_j = pe.j; }
+                            }
+                            if(best_j >= 0) { break; }
+                        }
+                    }
+                    if(best_j < 0) { break; }
+                    blk_id[(size_t)best_j]  = k;
+                    blk_pos[(size_t)best_j] = (int)cur_blk.size();
+                    cur_blk.push_back(best_j);
+                }
+                /* Pick strongest unassigned neighbor of block tail to keep adjacent blocks spatially coherent */
+                {
+                    double best_w = -1.0;
+                    for(int p = (int)cur_blk.size() - 1; p >= 0 && next_seed < 0; p--) {
+                        const int u = cur_blk[(size_t)p];
+                        for(int e = row_off[(size_t)u]; e < row_off[(size_t)u + 1u]; e++) {
+                            const CrParEdge &pe = par_edges[(size_t)e];
+                            if(blk_id[(size_t)pe.j] >= 0) { continue; }
+                            const double w = std::fabs(pe.wb_ij) + std::fabs(pe.wb_ji);
+                            if(w > best_w) { best_w = w; next_seed = pe.j; }
+                        }
+                    }
+                }
+                for(int u : cur_blk) { blk_cells.push_back(u); }
+                blk_off.push_back((int)blk_cells.size());
+            }
+            n_blk = (int)blk_off.size() - 1;
+            nc    = std::min(n_blk, CR_IMP_COARSE_MAX);
+
+            std::vector<int>    c_blk_off((size_t)nc + 1u, 0);
+            std::vector<int>    c_id((size_t)n_core, 0);
+            std::vector<double> c_vol((size_t)nc, 0.0);
+            for(int c = 0; c <= nc; c++) { c_blk_off[(size_t)c] = (c * n_blk) / nc; }
+            for(int c = 0; c < nc; c++) {
+                double vc = 0.0;
+                for(int k = c_blk_off[(size_t)c]; k < c_blk_off[(size_t)c + 1u]; k++) {
+                    for(int p = blk_off[(size_t)k]; p < blk_off[(size_t)k + 1u]; p++) {
+                        const int u = blk_cells[(size_t)p];
+                        c_id[(size_t)u] = c;
+                        vc += core_w[(size_t)u].mass / std::max(1.0e-30, core_w[(size_t)u].density);
+                    }
+                }
+                c_vol[(size_t)c] = vc;
+            }
+
+            /* Block-stencil CSR: cells m whose closed stencil {m} U N(m) touches block k */
+            std::vector<std::vector<int>> blk_st((size_t)n_blk);
+            std::vector<int> touched;
+            touched.reserve(32);
+            for(int m = 0; m < n_core; m++) {
+                touched.clear();
+                touched.push_back(blk_id[(size_t)m]);
+                for(int e = row_off[(size_t)m]; e < row_off[(size_t)m + 1u]; e++) {
+                    touched.push_back(blk_id[(size_t)par_edges[(size_t)e].j]);
+                }
+                std::sort(touched.begin(), touched.end());
+                touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+                for(int k : touched) { blk_st[(size_t)k].push_back(m); }
+            }
+            std::vector<int> blk_st_off((size_t)n_blk + 1u, 0);
+            int n_blk_st = 0;
+            for(int k = 0; k < n_blk; k++) {
+                blk_st_off[(size_t)k] = n_blk_st;
+                n_blk_st += (int)blk_st[(size_t)k].size();
+            }
+            blk_st_off[(size_t)n_blk] = n_blk_st;
+            std::vector<int> blk_st_cells((size_t)n_blk_st);
+            for(int k = 0; k < n_blk; k++) {
+                if(!blk_st[(size_t)k].empty()) {
+                    std::copy(blk_st[(size_t)k].begin(), blk_st[(size_t)k].end(),
+                              blk_st_cells.begin() + blk_st_off[(size_t)k]);
+                }
+            }
+
+            /* Coarse boundary stencil CSR: exact sparse rows (P^T d_m) for inter-aggregate cells */
+            std::vector<int>    cbnd_m;
+            std::vector<int>    cbnd_off;
+            std::vector<int>    cbnd_c;
+            std::vector<double> cbnd_g;
+            std::vector<std::vector<std::pair<int, double>>> by_c((size_t)nc);
+            cbnd_off.push_back(0);
+            std::vector<std::pair<int, double>> g_loc;
+            g_loc.reserve(16);
+            for(int m = 0; m < n_core; m++) {
+                const int cm = c_id[(size_t)m];
+                g_loc.clear();
+                double g_self = 0.0;
+                bool has_cross = false;
+                for(int e = row_off[(size_t)m]; e < row_off[(size_t)m + 1u]; e++) {
+                    const CrParEdge &pe = par_edges[(size_t)e];
+                    const int cj = c_id[(size_t)pe.j];
+                    if(cj == cm || pe.wb_ij == 0.0) { continue; }
+                    has_cross = true;
+                    g_self -= pe.wb_ij;
+                    bool found = false;
+                    for(auto &kv : g_loc) {
+                        if(kv.first == cj) { kv.second += pe.wb_ij; found = true; break; }
+                    }
+                    if(!found) { g_loc.push_back({cj, pe.wb_ij}); }
+                }
+                if(!has_cross) { continue; }
+                g_loc.push_back({cm, g_self});
+                std::sort(g_loc.begin(), g_loc.end(),
+                          [](const std::pair<int, double> &a, const std::pair<int, double> &b) {
+                              return a.first < b.first;
+                          });
+                const int idx_b = (int)cbnd_m.size();
+                int kept = 0;
+                for(const auto &kv : g_loc) {
+                    if(kv.second == 0.0) { continue; }
+                    cbnd_c.push_back(kv.first);
+                    cbnd_g.push_back(kv.second);
+                    by_c[(size_t)kv.first].push_back({idx_b, kv.second});
+                    kept++;
+                }
+                if(kept > 0) {
+                    cbnd_m.push_back(m);
+                    cbnd_off.push_back((int)cbnd_c.size());
+                }
+            }
+            std::vector<int> cbnd_by_c_off((size_t)nc + 1u, 0);
+            int n_by_c = 0;
+            for(int c = 0; c < nc; c++) {
+                cbnd_by_c_off[(size_t)c] = n_by_c;
+                n_by_c += (int)by_c[(size_t)c].size();
+            }
+            cbnd_by_c_off[(size_t)nc] = n_by_c;
+            std::vector<int>    cbnd_by_c_idx((size_t)n_by_c);
+            std::vector<double> cbnd_by_c_g((size_t)n_by_c);
+            for(int c = 0; c < nc; c++) {
+                int pos = cbnd_by_c_off[(size_t)c];
+                for(const auto &kv : by_c[(size_t)c]) {
+                    cbnd_by_c_idx[(size_t)pos] = kv.first;
+                    cbnd_by_c_g[(size_t)pos]   = kv.second;
+                    pos++;
+                }
+            }
+
+            g_cr_imp_ws->ensure_schwarz(n_bins, n_blk, n_blk_st,
+                                        (int)cbnd_m.size(), (int)cbnd_c.size(), n_by_c);
+
+            auto d_blk_id_s   = Kokkos::subview(g_cr_imp_ws->d_blk_id,    std::make_pair(0, n_core));
+            auto d_blk_pos_s  = Kokkos::subview(g_cr_imp_ws->d_blk_pos,   std::make_pair(0, n_core));
+            auto d_blk_off_s  = Kokkos::subview(g_cr_imp_ws->d_blk_off,   std::make_pair(0, n_blk + 1));
+            auto d_blk_cel_s  = Kokkos::subview(g_cr_imp_ws->d_blk_cells, std::make_pair(0, n_core));
+            auto d_bst_off_s  = Kokkos::subview(g_cr_imp_ws->d_blk_st_off,   std::make_pair(0, n_blk + 1));
+            auto d_bst_cel_s  = Kokkos::subview(g_cr_imp_ws->d_blk_st_cells, std::make_pair(0, std::max(1, n_blk_st)));
+            auto d_c_id_s     = Kokkos::subview(g_cr_imp_ws->d_c_id,      std::make_pair(0, n_core));
+            auto d_c_boff_s   = Kokkos::subview(g_cr_imp_ws->d_c_blk_off, std::make_pair(0, nc + 1));
+            auto d_c_vol_s    = Kokkos::subview(g_cr_imp_ws->d_c_vol,     std::make_pair(0, nc));
+            auto d_cbnd_m_s   = Kokkos::subview(g_cr_imp_ws->d_cbnd_m,    std::make_pair(0, std::max(1, (int)cbnd_m.size())));
+            auto d_cbnd_o_s   = Kokkos::subview(g_cr_imp_ws->d_cbnd_off,  std::make_pair(0, (int)cbnd_m.size() + 1));
+            auto d_cbnd_c_s   = Kokkos::subview(g_cr_imp_ws->d_cbnd_c,    std::make_pair(0, std::max(1, (int)cbnd_c.size())));
+            auto d_cbnd_g_s   = Kokkos::subview(g_cr_imp_ws->d_cbnd_g,    std::make_pair(0, std::max(1, (int)cbnd_g.size())));
+            auto d_byc_o_s    = Kokkos::subview(g_cr_imp_ws->d_cbnd_by_c_off, std::make_pair(0, nc + 1));
+            auto d_byc_i_s    = Kokkos::subview(g_cr_imp_ws->d_cbnd_by_c_idx, std::make_pair(0, std::max(1, n_by_c)));
+            auto d_byc_g_s    = Kokkos::subview(g_cr_imp_ws->d_cbnd_by_c_g,   std::make_pair(0, std::max(1, n_by_c)));
+
+            auto h_bi  = Kokkos::create_mirror_view(d_blk_id_s);
+            auto h_bp  = Kokkos::create_mirror_view(d_blk_pos_s);
+            auto h_bo  = Kokkos::create_mirror_view(d_blk_off_s);
+            auto h_bc  = Kokkos::create_mirror_view(d_blk_cel_s);
+            auto h_bso = Kokkos::create_mirror_view(d_bst_off_s);
+            auto h_bsc = Kokkos::create_mirror_view(d_bst_cel_s);
+            auto h_ci  = Kokkos::create_mirror_view(d_c_id_s);
+            auto h_cbo = Kokkos::create_mirror_view(d_c_boff_s);
+            auto h_cv  = Kokkos::create_mirror_view(d_c_vol_s);
+            auto h_cm  = Kokkos::create_mirror_view(d_cbnd_m_s);
+            auto h_co  = Kokkos::create_mirror_view(d_cbnd_o_s);
+            auto h_cc  = Kokkos::create_mirror_view(d_cbnd_c_s);
+            auto h_cg  = Kokkos::create_mirror_view(d_cbnd_g_s);
+            auto h_yo  = Kokkos::create_mirror_view(d_byc_o_s);
+            auto h_yi  = Kokkos::create_mirror_view(d_byc_i_s);
+            auto h_yg  = Kokkos::create_mirror_view(d_byc_g_s);
+
+            for(int i = 0; i < n_core; i++) {
+                h_bi(i) = blk_id[(size_t)i];
+                h_bp(i) = blk_pos[(size_t)i];
+                h_bc(i) = blk_cells[(size_t)i];
+                h_ci(i) = c_id[(size_t)i];
+            }
+            for(int k = 0; k <= n_blk; k++) {
+                h_bo(k)  = blk_off[(size_t)k];
+                h_bso(k) = blk_st_off[(size_t)k];
+            }
+            for(int p = 0; p < n_blk_st; p++) { h_bsc(p) = blk_st_cells[(size_t)p]; }
+            for(int c = 0; c <= nc; c++) {
+                h_cbo(c) = c_blk_off[(size_t)c];
+                h_yo(c)  = cbnd_by_c_off[(size_t)c];
+            }
+            for(int c = 0; c < nc; c++) { h_cv(c) = c_vol[(size_t)c]; }
+            for(int p = 0; p < (int)cbnd_m.size(); p++) { h_cm(p) = cbnd_m[(size_t)p]; }
+            for(int p = 0; p <= (int)cbnd_m.size(); p++) { h_co(p) = cbnd_off[(size_t)p]; }
+            for(int p = 0; p < (int)cbnd_c.size(); p++) {
+                h_cc(p) = cbnd_c[(size_t)p];
+                h_cg(p) = cbnd_g[(size_t)p];
+            }
+            for(int p = 0; p < n_by_c; p++) {
+                h_yi(p) = cbnd_by_c_idx[(size_t)p];
+                h_yg(p) = cbnd_by_c_g[(size_t)p];
+            }
+
+            Kokkos::deep_copy(exec, d_blk_id_s,  h_bi);
+            Kokkos::deep_copy(exec, d_blk_pos_s, h_bp);
+            Kokkos::deep_copy(exec, d_blk_off_s, h_bo);
+            Kokkos::deep_copy(exec, d_blk_cel_s, h_bc);
+            Kokkos::deep_copy(exec, d_bst_off_s, h_bso);
+            Kokkos::deep_copy(exec, d_bst_cel_s, h_bsc);
+            Kokkos::deep_copy(exec, d_c_id_s,    h_ci);
+            Kokkos::deep_copy(exec, d_c_boff_s,  h_cbo);
+            Kokkos::deep_copy(exec, d_c_vol_s,   h_cv);
+            Kokkos::deep_copy(exec, d_cbnd_m_s,  h_cm);
+            Kokkos::deep_copy(exec, d_cbnd_o_s,  h_co);
+            Kokkos::deep_copy(exec, d_cbnd_c_s,  h_cc);
+            Kokkos::deep_copy(exec, d_cbnd_g_s,  h_cg);
+            Kokkos::deep_copy(exec, d_byc_o_s,   h_yo);
+            Kokkos::deep_copy(exec, d_byc_i_s,   h_yi);
+            Kokkos::deep_copy(exec, d_byc_g_s,   h_yg);
+        }
+    }
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     CrTeamPolicy tp_pcg(exec, n_bins, 256);
@@ -970,14 +1391,53 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
 #endif
     tp_pcg.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
 
-    auto d_rz_mb   = Kokkos::subview(g_cr_imp_ws->d_rz_mb,   std::make_pair(0, n_bins));
-    auto d_rzo_mb  = Kokkos::subview(g_cr_imp_ws->d_rzo_mb,  std::make_pair(0, n_bins));
-    auto d_pAp_mb  = Kokkos::subview(g_cr_imp_ws->d_pAp_mb,  std::make_pair(0, n_bins));
-    auto d_alp_mb  = Kokkos::subview(g_cr_imp_ws->d_alp_mb,  std::make_pair(0, n_bins));
-    auto d_bet_mb  = Kokkos::subview(g_cr_imp_ws->d_bet_mb,  std::make_pair(0, n_bins));
-    auto d_r2w_mb  = Kokkos::subview(g_cr_imp_ws->d_r2w_mb,  std::make_pair(0, n_bins));
-    auto d_badw_mb = Kokkos::subview(g_cr_imp_ws->d_badw_mb, std::make_pair(0, n_bins));
-    auto d_bin_act = Kokkos::subview(g_cr_imp_ws->d_bin_act, std::make_pair(0, n_bins));
+    auto d_rz_mb    = Kokkos::subview(g_cr_imp_ws->d_rz_mb,    std::make_pair(0, n_bins));
+    auto d_rzo_mb   = Kokkos::subview(g_cr_imp_ws->d_rzo_mb,   std::make_pair(0, n_bins));
+    auto d_pAp_mb   = Kokkos::subview(g_cr_imp_ws->d_pAp_mb,   std::make_pair(0, n_bins));
+    auto d_alp_mb   = Kokkos::subview(g_cr_imp_ws->d_alp_mb,   std::make_pair(0, n_bins));
+    auto d_bet_mb   = Kokkos::subview(g_cr_imp_ws->d_bet_mb,   std::make_pair(0, n_bins));
+    auto d_r2w_mb   = Kokkos::subview(g_cr_imp_ws->d_r2w_mb,   std::make_pair(0, n_bins));
+    auto d_badw_mb  = Kokkos::subview(g_cr_imp_ws->d_badw_mb,  std::make_pair(0, n_bins));
+    auto d_bin_act  = Kokkos::subview(g_cr_imp_ws->d_bin_act,  std::make_pair(0, n_bins));
+    auto d_act_list = Kokkos::subview(g_cr_imp_ws->d_act_list, std::make_pair(0, n_bins));
+    auto d_part1    = Kokkos::subview(g_cr_imp_ws->d_part1,    std::make_pair(0, n_bins * n_chunks));
+    auto d_part2    = Kokkos::subview(g_cr_imp_ws->d_part2,    std::make_pair(0, n_bins * n_chunks));
+    auto d_part_i   = Kokkos::subview(g_cr_imp_ws->d_part_i,   std::make_pair(0, n_bins * n_chunks));
+
+    auto d_blk_id    = g_cr_imp_ws->d_blk_id;
+    auto d_blk_pos   = g_cr_imp_ws->d_blk_pos;
+    auto d_blk_off   = g_cr_imp_ws->d_blk_off;
+    auto d_blk_cells = g_cr_imp_ws->d_blk_cells;
+    auto d_blk_st_off   = g_cr_imp_ws->d_blk_st_off;
+    auto d_blk_st_cells = g_cr_imp_ws->d_blk_st_cells;
+    auto d_L_blk     = g_cr_imp_ws->d_L_blk;
+    auto d_blk_ok    = g_cr_imp_ws->d_blk_ok;
+    auto d_blk_r2    = g_cr_imp_ws->d_blk_r2;
+    auto d_blk_rz    = g_cr_imp_ws->d_blk_rz;
+    auto d_blk_rsum  = g_cr_imp_ws->d_blk_rsum;
+    auto d_c_id      = g_cr_imp_ws->d_c_id;
+    auto d_c_blk_off = g_cr_imp_ws->d_c_blk_off;
+    auto d_c_vol     = g_cr_imp_ws->d_c_vol;
+    auto d_cbnd_m    = g_cr_imp_ws->d_cbnd_m;
+    auto d_cbnd_off  = g_cr_imp_ws->d_cbnd_off;
+    auto d_cbnd_c    = g_cr_imp_ws->d_cbnd_c;
+    auto d_cbnd_g    = g_cr_imp_ws->d_cbnd_g;
+    auto d_cbnd_by_c_off = g_cr_imp_ws->d_cbnd_by_c_off;
+    auto d_cbnd_by_c_idx = g_cr_imp_ws->d_cbnd_by_c_idx;
+    auto d_cbnd_by_c_g   = g_cr_imp_ws->d_cbnd_by_c_g;
+    auto d_L_coarse  = g_cr_imp_ws->d_L_coarse;
+    auto d_coarse_ok = g_cr_imp_ws->d_coarse_ok;
+    auto d_xc        = g_cr_imp_ws->d_xc;
+
+    const size_t blk_build_scratch = CrScratchD::shmem_size(CR_IMP_BLK_MAX * CR_IMP_BLK_MAX)
+                                   + CrScratchD::shmem_size(2 * CR_IMP_BLK_MAX)
+                                   + CrScratchD::shmem_size(2)
+                                   + CrScratchI::shmem_size(2);
+    const size_t blk_solve_scratch = CrScratchD::shmem_size(2 * CR_IMP_BLK_MAX);
+    const size_t coarse_build_scratch = CrScratchD::shmem_size(CR_IMP_COARSE_MAX)
+                                      + CrScratchD::shmem_size(2)
+                                      + CrScratchI::shmem_size(2);
+    const size_t coarse_solve_scratch = CrScratchD::shmem_size(4 * CR_IMP_COARSE_MAX);
 
     auto h_conv      = Kokkos::create_mirror_view(d_conv);
     auto h_broken    = Kokkos::create_mirror_view(d_broken);
@@ -987,6 +1447,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     auto h_warm_used = Kokkos::create_mirror_view(d_warm_used);
     auto h_donor_ok  = Kokkos::create_mirror_view(d_donor_ok);
     auto h_bin_act   = Kokkos::create_mirror_view(d_bin_act);
+    auto h_act_list  = Kokkos::create_mirror_view(d_act_list);
 
     /* Per-bin independent adaptive K_sub = {1, 2, 4, 8, 16, 32} strictly conservative
      * pure field-aligned (k_perp = 0) Mimetic D^T W D Backward-Euler sub-stepping on the
@@ -1040,6 +1501,199 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 const double Mii = ci.vol + dt_step * (cr_quad_W_tensor(ci, d_kap(idx), wsum) + neigh_diag);
                 d_invM(idx) = (Mii > 0.0) ? (1.0 / Mii) : 1.0;
             });
+
+        /* Once per attempt (constant dt_step across k_sub): assemble & Cholesky-factor
+         * exact principal fine blocks A_kk (bsz <= 32) and coarse Galerkin matrix A_c = P^T A P (nc <= 128). */
+        if(use_schwarz) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+            CrBlkPolicy    tp_blk_build(exec, n_bins * n_blk, 32);
+            CrCoarsePolicy tp_crs_build(exec, n_bins, 128);
+#else
+            CrBlkPolicy    tp_blk_build(exec, n_bins * n_blk, Kokkos::AUTO);
+            CrCoarsePolicy tp_crs_build(exec, n_bins, Kokkos::AUTO);
+#endif
+            tp_blk_build.set_scratch_size(0, Kokkos::PerTeam(blk_build_scratch));
+            tp_crs_build.set_scratch_size(0, Kokkos::PerTeam(coarse_build_scratch));
+
+            Kokkos::parallel_for("cr_imp_mb_build_blk", tp_blk_build,
+                KOKKOS_LAMBDA(const CrBlkMember &tm) {
+                    const int l = tm.league_rank();
+                    const int b = l / n_blk;
+                    if(!d_bin_act(b)) { return; }
+                    const int k = l - b * n_blk;
+                    const int off = b * n_core;
+                    const int p0  = d_blk_off(k);
+                    const int s_k = d_blk_off(k + 1) - p0;
+                    CrScratchD sh_A(tm.team_scratch(0), CR_IMP_BLK_MAX * CR_IMP_BLK_MAX);
+                    CrScratchD sh_c(tm.team_scratch(0), 2 * CR_IMP_BLK_MAX);
+                    CrScratchD sh_sc(tm.team_scratch(0), 2);
+                    CrScratchI sh_bad(tm.team_scratch(0), 2);
+
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                        [&](const int r) {
+                            double *Ar = &sh_A(r * CR_IMP_BLK_MAX);
+                            for(int q = 0; q <= r; q++) { Ar[q] = 0.0; }
+                            Ar[r] = d_cells(d_blk_cells(p0 + r)).vol;
+                        });
+                    tm.team_barrier();
+
+                    const int s0 = d_blk_st_off(k);
+                    const int s1 = d_blk_st_off(k + 1);
+                    for(int idx_m = s0; idx_m < s1; idx_m++) {
+                        const int m = d_blk_st_cells(idx_m);
+                        const double wt_m = dt_step * d_cells(m).vol * d_kap(off + m);
+                        if(!(wt_m > 0.0)) { continue; }
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                            [&](const int t) { sh_c(t) = 0.0; });
+                        tm.team_barrier();
+                        Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                            if(d_blk_id(m) == k) { sh_c(d_blk_pos(m)) = -d_wbsum(m); }
+                        });
+                        const int e0 = d_roff(m), e1 = d_roff(m + 1);
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, e1 - e0),
+                            [&](const int de) {
+                                const CrParEdge ed = d_par_edges(e0 + de);
+                                if(d_blk_id(ed.j) == k) { sh_c(d_blk_pos(ed.j)) = ed.wb_ij; }
+                            });
+                        tm.team_barrier();
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                            [&](const int r) {
+                                const double cr = sh_c(r);
+                                if(cr != 0.0) {
+                                    const double wcr = wt_m * cr;
+                                    double *Ar = &sh_A(r * CR_IMP_BLK_MAX);
+                                    for(int q = 0; q <= r; q++) {
+                                        const double cq = sh_c(q);
+                                        if(cq != 0.0) { Ar[q] += wcr * cq; }
+                                    }
+                                }
+                            });
+                        tm.team_barrier();
+                    }
+
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                        [&](const int r) { sh_c(CR_IMP_BLK_MAX + r) = sh_A(r * CR_IMP_BLK_MAX + r); });
+                    Kokkos::single(Kokkos::PerTeam(tm), [&]() { sh_bad(0) = 0; });
+                    tm.team_barrier();
+
+                    for(int j = 0; j < s_k; j++) {
+                        Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                            const double diag = sh_A(j * CR_IMP_BLK_MAX + j);
+                            const double orig = sh_c(CR_IMP_BLK_MAX + j);
+                            if(!isfinite(diag) || !isfinite(orig) || !(orig > 0.0) || !(diag > 1.0e-30 * orig)) {
+                                sh_bad(0) = 1;
+                            } else {
+                                const double ljj = sqrt(diag);
+                                sh_A(j * CR_IMP_BLK_MAX + j) = ljj;
+                                sh_sc(0) = 1.0 / ljj;
+                            }
+                        });
+                        tm.team_barrier();
+                        if(sh_bad(0)) { break; }
+                        const double inv_ljj = sh_sc(0);
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                            [&](const int r) {
+                                if(r > j) { sh_A(r * CR_IMP_BLK_MAX + j) *= inv_ljj; }
+                            });
+                        tm.team_barrier();
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                            [&](const int r) {
+                                if(r > j) {
+                                    const double lrj = sh_A(r * CR_IMP_BLK_MAX + j);
+                                    double *Ar = &sh_A(r * CR_IMP_BLK_MAX);
+                                    for(int q = j + 1; q <= r; q++) {
+                                        Ar[q] -= lrj * sh_A(q * CR_IMP_BLK_MAX + j);
+                                    }
+                                }
+                            });
+                        tm.team_barrier();
+                    }
+
+                    const int blk_ok = (sh_bad(0) == 0) ? 1 : 0;
+                    Kokkos::single(Kokkos::PerTeam(tm), [&]() { d_blk_ok(b * n_blk + k) = blk_ok; });
+                    if(blk_ok) {
+                        double *L_out = &d_L_blk(((size_t)b * (size_t)n_blk + (size_t)k) * (size_t)CR_IMP_BLK_TRI);
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                            [&](const int r) {
+                                const int row_base = (r * (r + 1)) / 2;
+                                const double *Ar = &sh_A(r * CR_IMP_BLK_MAX);
+                                for(int q = 0; q <= r; q++) { L_out[row_base + q] = Ar[q]; }
+                            });
+                    }
+                });
+
+            Kokkos::parallel_for("cr_imp_mb_build_coarse", tp_crs_build,
+                KOKKOS_LAMBDA(const CrCoarseMember &tm) {
+                    const int b = tm.league_rank();
+                    if(!d_bin_act(b)) { return; }
+                    const int off = b * n_core;
+                    double *Lc = &d_L_coarse((size_t)b * (size_t)nc * (size_t)nc);
+                    CrScratchD sh_orig(tm.team_scratch(0), CR_IMP_COARSE_MAX);
+                    CrScratchD sh_sc(tm.team_scratch(0), 2);
+                    CrScratchI sh_bad(tm.team_scratch(0), 2);
+
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                        [&](const int r) {
+                            double *Lr = &Lc[r * nc];
+                            for(int q = 0; q < r; q++) { Lr[q] = 0.0; }
+                            Lr[r] = d_c_vol(r);
+                            const int p0 = d_cbnd_by_c_off(r);
+                            const int p1 = d_cbnd_by_c_off(r + 1);
+                            for(int p = p0; p < p1; p++) {
+                                const int idx_b = d_cbnd_by_c_idx(p);
+                                const double gr = d_cbnd_by_c_g(p);
+                                const int m = d_cbnd_m(idx_b);
+                                const double wt_m = dt_step * d_cells(m).vol * d_kap(off + m) * gr;
+                                if(wt_m == 0.0) { continue; }
+                                const int q0 = d_cbnd_off(idx_b);
+                                const int q1 = d_cbnd_off(idx_b + 1);
+                                for(int qi = q0; qi < q1; qi++) {
+                                    const int cq = d_cbnd_c(qi);
+                                    if(cq <= r) { Lr[cq] += wt_m * d_cbnd_g(qi); }
+                                }
+                            }
+                            sh_orig(r) = Lr[r];
+                        });
+                    Kokkos::single(Kokkos::PerTeam(tm), [&]() { sh_bad(0) = 0; });
+                    tm.team_barrier();
+
+                    for(int j = 0; j < nc; j++) {
+                        Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                            const double diag = Lc[j * nc + j];
+                            const double orig = sh_orig(j);
+                            if(!isfinite(diag) || !isfinite(orig) || !(orig > 0.0) || !(diag > 1.0e-30 * orig)) {
+                                sh_bad(0) = 1;
+                            } else {
+                                const double ljj = sqrt(diag);
+                                Lc[j * nc + j] = ljj;
+                                sh_sc(0) = 1.0 / ljj;
+                            }
+                        });
+                        tm.team_barrier();
+                        if(sh_bad(0)) { break; }
+                        const double inv_ljj = sh_sc(0);
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                            [&](const int r) {
+                                if(r > j) { Lc[r * nc + j] *= inv_ljj; }
+                            });
+                        tm.team_barrier();
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                            [&](const int r) {
+                                if(r > j) {
+                                    const double lrj = Lc[r * nc + j];
+                                    double *Lr = &Lc[r * nc];
+                                    for(int q = j + 1; q <= r; q++) {
+                                        Lr[q] -= lrj * Lc[q * nc + j];
+                                    }
+                                }
+                            });
+                        tm.team_barrier();
+                    }
+                    Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                        d_coarse_ok(b) = (sh_bad(0) == 0) ? 1 : 0;
+                    });
+                });
+        }
 
         bool fatal_breakdown = false;
         for(int sub = 0; sub < k_sub; sub++) {
@@ -1267,10 +1921,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         }
                     });
             } else {
-                /* Two-level team-chunked PCG (league = n_bins * ceil(n_core/256)):
-                 * each team reduces its 256-cell chunk inside TeamThreadRange and issues
-                 * one atomic_add per team inside Kokkos::single(PerTeam) + SPD warm-start guard.
-                 * Note: cross-team atomic summation order is non-deterministic across GPU runs. */
+                /* High-occupancy deterministic multi-block PCG (ZERO atomics, fixed-order partial-sum
+                 * reductions, active-bin compaction, pre-projected scalar field-aligned CSR, and
+                 * exact-SPD 2-Level Additive Schwarz preconditioning when all cells have B != 0). */
                 Kokkos::parallel_for("cr_imp_mb_zero0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
                     KOKKOS_LAMBDA(const int b) {
                         d_r2(b) = 0.0; d_b2(b) = 0.0; d_rz_mb(b) = 0.0; d_pAp_mb(b) = 0.0;
@@ -1278,59 +1931,22 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         d_conv(b) = d_bin_act(b) ? 0 : 1;
                         d_broken(b) = 0; d_iters(b) = 0;
                     });
-                Kokkos::parallel_for("cr_imp_mb_q0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-                    KOKKOS_LAMBDA(const int idx) {
-                        const int b = idx / n_core;
-                        if(!d_bin_act(b)) { return; }
-                        const int i = idx - b * n_core;
-                        const int off = b * n_core;
-                        const double ui = d_u0(idx);
-                        CrImplicitVec3d g{0.0, 0.0, 0.0};
-                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                            const CrImplicitCsrEdge ed = d_edges(e);
-                            const double du = d_u0(off + ed.j) - ui;
-                            g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
-                        }
-                        d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
-                    });
-                Kokkos::parallel_for("cr_imp_mb_r0", tp_chunk,
-                    KOKKOS_LAMBDA(const CrTeamMember &tm) {
-                        const int l = tm.league_rank();
-                        const int b = l / n_chunks;
-                        if(!d_bin_act(b)) { return; }
-                        const int c = l - b * n_chunks;
-                        const int i0 = c * kChunk;
-                        const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
-                        const int off = b * n_core;
-                        double t_r2 = 0.0, t_b2 = 0.0;
-                        Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
-                            [&](const int t, double &acc_r2) {
-                                const int i = i0 + t;
-                                const int idx = off + i;
-                                const CrImplicitVec3d qi = d_q(idx);
-                                double div_q = 0.0;
-                                for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                                    const CrImplicitCsrEdge ed = d_edges(e);
-                                    const CrImplicitVec3d qj = d_q(off + ed.j);
-                                    div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                                           - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
-                                }
-                                const double rc = -dt_step * div_q;
-                                d_r(idx) = rc;
-                                acc_r2 += rc * rc;
-                            }, t_r2);
-                        Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
-                            [&](const int t, double &acc_b2) {
-                                const double bv = d_rhs(off + i0 + t);
-                                acc_b2 += bv * bv;
-                            }, t_b2);
-                        Kokkos::single(Kokkos::PerTeam(tm), [&]() {
-                            Kokkos::atomic_add(&d_r2(b), t_r2);
-                            Kokkos::atomic_add(&d_b2(b), t_b2);
+                if(use_scalar_csr) {
+                    Kokkos::parallel_for("cr_imp_mb_q0_par", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
+                        KOKKOS_LAMBDA(const int idx) {
+                            const int b = idx / n_core;
+                            if(!d_bin_act(b)) { return; }
+                            const int i = idx - b * n_core;
+                            const int off = b * n_core;
+                            const double ui = d_u0(idx);
+                            double gb = 0.0;
+                            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                const CrParEdge ed = d_par_edges(e);
+                                gb += ed.wb_ij * (d_u0(off + ed.j) - ui);
+                            }
+                            d_qs(idx) = d_cells(i).vol * d_kap(idx) * gb;
                         });
-                    });
-                if(use_warm_flag) {
-                    Kokkos::parallel_for("cr_imp_mb_qw", tp_chunk,
+                    Kokkos::parallel_for("cr_imp_mb_r0_par", tp_chunk,
                         KOKKOS_LAMBDA(const CrTeamMember &tm) {
                             const int l = tm.league_rank();
                             const int b = l / n_chunks;
@@ -1339,26 +1955,48 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                             const int i0 = c * kChunk;
                             const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
                             const int off = b * n_core;
-                            int t_bad = 0;
+                            double t_r2 = 0.0, t_b2 = 0.0;
                             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
-                                [&](const int t, int &bacc) {
+                                [&](const int t, double &acc_r2) {
                                     const int i = i0 + t;
                                     const int idx = off + i;
-                                    const double uw = d_u_warm(idx);
-                                    if(!isfinite(uw) || uw < 0.0) { bacc += 1; }
-                                    CrImplicitVec3d g{0.0, 0.0, 0.0};
+                                    const double qi = d_qs(idx);
+                                    double div_q = 0.0;
                                     for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                                        const CrImplicitCsrEdge ed = d_edges(e);
-                                        const double du = d_u_warm(off + ed.j) - uw;
-                                        g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
+                                        const CrParEdge ed = d_par_edges(e);
+                                        div_q += ed.wb_ji * d_qs(off + ed.j) - ed.wb_ij * qi;
                                     }
-                                    d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
-                                }, t_bad);
+                                    const double rc = -dt_step * div_q;
+                                    d_r(idx) = rc;
+                                    acc_r2 += rc * rc;
+                                }, t_r2);
+                            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                [&](const int t, double &acc_b2) {
+                                    const double bv = d_rhs(off + i0 + t);
+                                    acc_b2 += bv * bv;
+                                }, t_b2);
                             Kokkos::single(Kokkos::PerTeam(tm), [&]() {
-                                if(t_bad > 0) { Kokkos::atomic_add(&d_badw_mb(b), t_bad); }
+                                d_part1(l) = t_r2;
+                                d_part2(l) = t_b2;
                             });
                         });
-                    Kokkos::parallel_for("cr_imp_mb_rw", tp_chunk,
+                } else {
+                    Kokkos::parallel_for("cr_imp_mb_q0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
+                        KOKKOS_LAMBDA(const int idx) {
+                            const int b = idx / n_core;
+                            if(!d_bin_act(b)) { return; }
+                            const int i = idx - b * n_core;
+                            const int off = b * n_core;
+                            const double ui = d_u0(idx);
+                            CrImplicitVec3d g{0.0, 0.0, 0.0};
+                            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                const CrImplicitCsrEdge ed = d_edges(e);
+                                const double du = d_u0(off + ed.j) - ui;
+                                g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
+                            }
+                            d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
+                        });
+                    Kokkos::parallel_for("cr_imp_mb_r0", tp_chunk,
                         KOKKOS_LAMBDA(const CrTeamMember &tm) {
                             const int l = tm.league_rank();
                             const int b = l / n_chunks;
@@ -1367,9 +2005,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                             const int i0 = c * kChunk;
                             const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
                             const int off = b * n_core;
-                            double t_r2w = 0.0;
+                            double t_r2 = 0.0, t_b2 = 0.0;
                             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
-                                [&](const int t, double &acc) {
+                                [&](const int t, double &acc_r2) {
                                     const int i = i0 + t;
                                     const int idx = off + i;
                                     const CrImplicitVec3d qi = d_q(idx);
@@ -1380,180 +2018,742 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                         div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
                                                - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
                                     }
-                                    const double rw = d_rhs(idx) - (d_cells(i).vol * d_u_warm(idx) + dt_step * div_q);
-                                    d_Ap(idx) = rw;
-                                    acc += rw * rw;
-                                }, t_r2w);
+                                    const double rc = -dt_step * div_q;
+                                    d_r(idx) = rc;
+                                    acc_r2 += rc * rc;
+                                }, t_r2);
+                            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                [&](const int t, double &acc_b2) {
+                                    const double bv = d_rhs(off + i0 + t);
+                                    acc_b2 += bv * bv;
+                                }, t_b2);
                             Kokkos::single(Kokkos::PerTeam(tm), [&]() {
-                                Kokkos::atomic_add(&d_r2w_mb(b), t_r2w);
+                                d_part1(l) = t_r2;
+                                d_part2(l) = t_b2;
                             });
                         });
+                }
+                Kokkos::parallel_for("cr_imp_mb_r0_red", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
+                    KOKKOS_LAMBDA(const int b) {
+                        if(!d_bin_act(b)) { return; }
+                        double sr2 = 0.0, sb2 = 0.0;
+                        const int base = b * n_chunks;
+                        for(int c = 0; c < n_chunks; c++) {
+                            sr2 += d_part1(base + c);
+                            sb2 += d_part2(base + c);
+                        }
+                        d_r2(b) = sr2;
+                        d_b2(b) = sb2;
+                    });
+                if(use_warm_flag) {
+                    if(use_scalar_csr) {
+                        Kokkos::parallel_for("cr_imp_mb_qw_par", tp_chunk,
+                            KOKKOS_LAMBDA(const CrTeamMember &tm) {
+                                const int l = tm.league_rank();
+                                const int b = l / n_chunks;
+                                if(!d_bin_act(b)) { return; }
+                                const int c = l - b * n_chunks;
+                                const int i0 = c * kChunk;
+                                const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
+                                const int off = b * n_core;
+                                int t_bad = 0;
+                                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                    [&](const int t, int &bacc) {
+                                        const int i = i0 + t;
+                                        const int idx = off + i;
+                                        const double uw = d_u_warm(idx);
+                                        if(!isfinite(uw) || uw < 0.0) { bacc += 1; }
+                                        double gb = 0.0;
+                                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                            const CrParEdge ed = d_par_edges(e);
+                                            gb += ed.wb_ij * (d_u_warm(off + ed.j) - uw);
+                                        }
+                                        d_qs(idx) = d_cells(i).vol * d_kap(idx) * gb;
+                                    }, t_bad);
+                                Kokkos::single(Kokkos::PerTeam(tm), [&]() { d_part_i(l) = t_bad; });
+                            });
+                        Kokkos::parallel_for("cr_imp_mb_rw_par", tp_chunk,
+                            KOKKOS_LAMBDA(const CrTeamMember &tm) {
+                                const int l = tm.league_rank();
+                                const int b = l / n_chunks;
+                                if(!d_bin_act(b)) { return; }
+                                const int c = l - b * n_chunks;
+                                const int i0 = c * kChunk;
+                                const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
+                                const int off = b * n_core;
+                                double t_r2w = 0.0;
+                                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                    [&](const int t, double &acc) {
+                                        const int i = i0 + t;
+                                        const int idx = off + i;
+                                        const double qi = d_qs(idx);
+                                        double div_q = 0.0;
+                                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                            const CrParEdge ed = d_par_edges(e);
+                                            div_q += ed.wb_ji * d_qs(off + ed.j) - ed.wb_ij * qi;
+                                        }
+                                        const double rw = d_rhs(idx) - (d_cells(i).vol * d_u_warm(idx) + dt_step * div_q);
+                                        d_Ap(idx) = rw;
+                                        acc += rw * rw;
+                                    }, t_r2w);
+                                Kokkos::single(Kokkos::PerTeam(tm), [&]() { d_part1(l) = t_r2w; });
+                            });
+                    } else {
+                        Kokkos::parallel_for("cr_imp_mb_qw", tp_chunk,
+                            KOKKOS_LAMBDA(const CrTeamMember &tm) {
+                                const int l = tm.league_rank();
+                                const int b = l / n_chunks;
+                                if(!d_bin_act(b)) { return; }
+                                const int c = l - b * n_chunks;
+                                const int i0 = c * kChunk;
+                                const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
+                                const int off = b * n_core;
+                                int t_bad = 0;
+                                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                    [&](const int t, int &bacc) {
+                                        const int i = i0 + t;
+                                        const int idx = off + i;
+                                        const double uw = d_u_warm(idx);
+                                        if(!isfinite(uw) || uw < 0.0) { bacc += 1; }
+                                        CrImplicitVec3d g{0.0, 0.0, 0.0};
+                                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                            const CrImplicitCsrEdge ed = d_edges(e);
+                                            const double du = d_u_warm(off + ed.j) - uw;
+                                            g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
+                                        }
+                                        d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
+                                    }, t_bad);
+                                Kokkos::single(Kokkos::PerTeam(tm), [&]() { d_part_i(l) = t_bad; });
+                            });
+                        Kokkos::parallel_for("cr_imp_mb_rw", tp_chunk,
+                            KOKKOS_LAMBDA(const CrTeamMember &tm) {
+                                const int l = tm.league_rank();
+                                const int b = l / n_chunks;
+                                if(!d_bin_act(b)) { return; }
+                                const int c = l - b * n_chunks;
+                                const int i0 = c * kChunk;
+                                const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
+                                const int off = b * n_core;
+                                double t_r2w = 0.0;
+                                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                    [&](const int t, double &acc) {
+                                        const int i = i0 + t;
+                                        const int idx = off + i;
+                                        const CrImplicitVec3d qi = d_q(idx);
+                                        double div_q = 0.0;
+                                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                            const CrImplicitCsrEdge ed = d_edges(e);
+                                            const CrImplicitVec3d qj = d_q(off + ed.j);
+                                            div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
+                                                   - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                        }
+                                        const double rw = d_rhs(idx) - (d_cells(i).vol * d_u_warm(idx) + dt_step * div_q);
+                                        d_Ap(idx) = rw;
+                                        acc += rw * rw;
+                                    }, t_r2w);
+                                Kokkos::single(Kokkos::PerTeam(tm), [&]() { d_part1(l) = t_r2w; });
+                            });
+                    }
                     Kokkos::parallel_for("cr_imp_mb_wchoose", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
                         KOKKOS_LAMBDA(const int b) {
                             if(!d_bin_act(b)) { return; }
-                            if(d_badw_mb(b) == 0 && d_b2(b) > 0.0 && d_r2(b) > rtol2 * d_b2(b) &&
-                               isfinite(d_r2w_mb(b)) && d_r2w_mb(b) < d_r2(b)) {
+                            const int base = b * n_chunks;
+                            int bad_tot = 0;
+                            double r2w_tot = 0.0;
+                            for(int c = 0; c < n_chunks; c++) {
+                                bad_tot += d_part_i(base + c);
+                                r2w_tot += d_part1(base + c);
+                            }
+                            d_badw_mb(b) = bad_tot;
+                            d_r2w_mb(b)  = r2w_tot;
+                            if(bad_tot == 0 && d_b2(b) > 0.0 && d_r2(b) > rtol2 * d_b2(b) &&
+                               isfinite(r2w_tot) && r2w_tot < d_r2(b)) {
                                 d_warm_used(b) = 1;
-                                d_r2(b)        = d_r2w_mb(b);
+                                d_r2(b)        = r2w_tot;
                             }
                         });
                 }
-                Kokkos::parallel_for("cr_imp_mb_init_p", tp_chunk,
-                    KOKKOS_LAMBDA(const CrTeamMember &tm) {
-                        const int l = tm.league_rank();
-                        const int b = l / n_chunks;
-                        if(!d_bin_act(b)) { return; }
-                        const int c = l - b * n_chunks;
-                        const int i0 = c * kChunk;
-                        const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
-                        const int off = b * n_core;
-                        const int tw = d_warm_used(b);
-                        double t_rz = 0.0;
-                        Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
-                            [&](const int t, double &acc) {
-                                const int idx = off + i0 + t;
-                                const double ui = tw ? d_u_warm(idx) : d_u0(idx);
-                                const double ri = tw ? d_Ap(idx)     : d_r(idx);
-                                const double zi = d_invM(idx) * ri;
-                                d_u(idx) = ui; d_r(idx) = ri; d_z(idx) = zi; d_p(idx) = zi;
-                                acc += ri * zi;
-                            }, t_rz);
-                        Kokkos::single(Kokkos::PerTeam(tm), [&]() {
-                            Kokkos::atomic_add(&d_rz_mb(b), t_rz);
-                        });
-                    });
-                Kokkos::parallel_for("cr_imp_mb_chk0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
-                    KOKKOS_LAMBDA(const int b) {
-                        if(!d_bin_act(b)) { return; }
-                        const double s_rz = d_rz_mb(b), s_r2 = d_r2(b), s_b2 = d_b2(b);
-                        int brk = (!isfinite(s_rz) || !isfinite(s_r2) || !isfinite(s_b2)) ? 1 : 0;
-                        int cnv = 0;
-                        if(!brk) {
-                            if(s_b2 <= 0.0) { cnv = (s_r2 <= 0.0) ? 1 : 0; if(s_r2 > 0.0) { brk = 1; } }
-                            else            { cnv = (s_r2 <= rtol2 * s_b2) ? 1 : 0; }
-                        }
-                        d_conv(b) = cnv; d_broken(b) = brk; d_pAp_mb(b) = 0.0;
-                    });
 
+                if(use_schwarz) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+                    CrBlkPolicy    tp_blk_init(exec, n_bins * n_blk, 32);
+                    CrCoarsePolicy tp_crs_init(exec, n_bins, 128);
+#else
+                    CrBlkPolicy    tp_blk_init(exec, n_bins * n_blk, Kokkos::AUTO);
+                    CrCoarsePolicy tp_crs_init(exec, n_bins, Kokkos::AUTO);
+#endif
+                    tp_blk_init.set_scratch_size(0, Kokkos::PerTeam(blk_solve_scratch));
+                    tp_crs_init.set_scratch_size(0, Kokkos::PerTeam(coarse_solve_scratch));
+
+                    Kokkos::parallel_for("cr_imp_mb_init_fine", tp_blk_init,
+                        KOKKOS_LAMBDA(const CrBlkMember &tm) {
+                            const int l = tm.league_rank();
+                            const int b = l / n_blk;
+                            if(!d_bin_act(b)) { return; }
+                            const int k = l - b * n_blk;
+                            const int off = b * n_core;
+                            const int p0  = d_blk_off(k);
+                            const int s_k = d_blk_off(k + 1) - p0;
+                            const int tw  = d_warm_used(b);
+                            const int bok = d_blk_ok(l);
+                            CrScratchD sh_v(tm.team_scratch(0), 2 * CR_IMP_BLK_MAX);
+
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                                [&](const int t) {
+                                    const int i   = d_blk_cells(p0 + t);
+                                    const int idx = off + i;
+                                    const double ui = tw ? d_u_warm(idx) : d_u0(idx);
+                                    const double ri = tw ? d_Ap(idx)     : d_r(idx);
+                                    d_u(idx) = ui;
+                                    d_r(idx) = ri;
+                                    sh_v(t)                  = ri;
+                                    sh_v(CR_IMP_BLK_MAX + t) = ri;
+                                });
+                            tm.team_barrier();
+                            if(bok) {
+                                const double *L_ptr = &d_L_blk((size_t)l * (size_t)CR_IMP_BLK_TRI);
+                                for(int j = 0; j < s_k; j++) {
+                                    Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                        sh_v(j) /= L_ptr[(j * (j + 1)) / 2 + j];
+                                    });
+                                    tm.team_barrier();
+                                    const double yj = sh_v(j);
+                                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                                        [&](const int r) {
+                                            if(r > j) { sh_v(r) -= L_ptr[(r * (r + 1)) / 2 + j] * yj; }
+                                        });
+                                    tm.team_barrier();
+                                }
+                                for(int j = s_k - 1; j >= 0; j--) {
+                                    Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                        sh_v(j) /= L_ptr[(j * (j + 1)) / 2 + j];
+                                    });
+                                    tm.team_barrier();
+                                    const double zj = sh_v(j);
+                                    const int rb = (j * (j + 1)) / 2;
+                                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, j),
+                                        [&](const int c) { sh_v(c) -= L_ptr[rb + c] * zj; });
+                                    tm.team_barrier();
+                                }
+                            } else {
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                                    [&](const int t) {
+                                        const int idx = off + d_blk_cells(p0 + t);
+                                        sh_v(t) = d_invM(idx) * sh_v(CR_IMP_BLK_MAX + t);
+                                    });
+                                tm.team_barrier();
+                            }
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                                [&](const int t) {
+                                    d_z(off + d_blk_cells(p0 + t)) = sh_v(t);
+                                });
+                            Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                double b_rz = 0.0, b_rs = 0.0;
+                                for(int t = 0; t < s_k; t++) {
+                                    const double rt = sh_v(CR_IMP_BLK_MAX + t);
+                                    b_rz += rt * sh_v(t);
+                                    b_rs += rt;
+                                }
+                                d_blk_rz(l)   = b_rz;
+                                d_blk_rsum(l) = b_rs;
+                            });
+                        });
+
+                    Kokkos::parallel_for("cr_imp_mb_init_coarse", tp_crs_init,
+                        KOKKOS_LAMBDA(const CrCoarseMember &tm) {
+                            const int b = tm.league_rank();
+                            if(!d_bin_act(b)) { return; }
+                            const int bbase = b * n_blk;
+                            const int cok   = d_coarse_ok(b);
+                            CrScratchD sh_buf(tm.team_scratch(0), 4 * CR_IMP_COARSE_MAX);
+                            double *sh_rc  = &sh_buf(0);
+                            double *sh_rc0 = &sh_buf(CR_IMP_COARSE_MAX);
+                            double *sh_brz = &sh_buf(2 * CR_IMP_COARSE_MAX);
+
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                                [&](const int c) {
+                                    double s_rs = 0.0, s_rz = 0.0;
+                                    const int k0 = d_c_blk_off(c), k1 = d_c_blk_off(c + 1);
+                                    for(int k = k0; k < k1; k++) {
+                                        s_rs += d_blk_rsum(bbase + k);
+                                        s_rz += d_blk_rz(bbase + k);
+                                    }
+                                    sh_rc[c]  = s_rs;
+                                    sh_rc0[c] = s_rs;
+                                    sh_brz[c] = s_rz;
+                                });
+                            tm.team_barrier();
+                            if(cok) {
+                                const double *Lc = &d_L_coarse((size_t)b * (size_t)nc * (size_t)nc);
+                                for(int j = 0; j < nc; j++) {
+                                    Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                        sh_rc[j] /= Lc[j * nc + j];
+                                    });
+                                    tm.team_barrier();
+                                    const double yj = sh_rc[j];
+                                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                                        [&](const int r) {
+                                            if(r > j) { sh_rc[r] -= Lc[r * nc + j] * yj; }
+                                        });
+                                    tm.team_barrier();
+                                }
+                                for(int j = nc - 1; j >= 0; j--) {
+                                    Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                        sh_rc[j] /= Lc[j * nc + j];
+                                    });
+                                    tm.team_barrier();
+                                    const double xj = sh_rc[j];
+                                    const double *Lj = &Lc[j * nc];
+                                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, j),
+                                        [&](const int c) { sh_rc[c] -= Lj[c] * xj; });
+                                    tm.team_barrier();
+                                }
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                                    [&](const int c) { d_xc(b * nc + c) = sh_rc[c]; });
+                            } else {
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                                    [&](const int c) { d_xc(b * nc + c) = 0.0; });
+                            }
+                            tm.team_barrier();
+                            Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                double s_rz = 0.0;
+                                for(int c = 0; c < nc; c++) { s_rz += sh_brz[c]; }
+                                if(cok) {
+                                    for(int c = 0; c < nc; c++) { s_rz += sh_rc0[c] * sh_rc[c]; }
+                                }
+                                d_rz_mb(b) = s_rz;
+                                const double s_r2 = d_r2(b), s_b2 = d_b2(b);
+                                int brk = (!isfinite(s_rz) || !isfinite(s_r2) || !isfinite(s_b2)) ? 1 : 0;
+                                int cnv = 0;
+                                if(!brk) {
+                                    if(s_b2 <= 0.0) { cnv = (s_r2 <= 0.0) ? 1 : 0; if(s_r2 > 0.0) { brk = 1; } }
+                                    else            { cnv = (s_r2 <= rtol2 * s_b2) ? 1 : 0; }
+                                }
+                                d_conv(b) = cnv; d_broken(b) = brk; d_pAp_mb(b) = 0.0;
+                            });
+                        });
+
+                    Kokkos::parallel_for("cr_imp_mb_init_p0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
+                        KOKKOS_LAMBDA(const int idx) {
+                            const int b = idx / n_core;
+                            if(!d_bin_act(b)) { return; }
+                            const int i = idx - b * n_core;
+                            d_p(idx) = d_z(idx) + d_xc(b * nc + d_c_id(i));
+                        });
+                } else {
+                    Kokkos::parallel_for("cr_imp_mb_init_p", tp_chunk,
+                        KOKKOS_LAMBDA(const CrTeamMember &tm) {
+                            const int l = tm.league_rank();
+                            const int b = l / n_chunks;
+                            if(!d_bin_act(b)) { return; }
+                            const int c = l - b * n_chunks;
+                            const int i0 = c * kChunk;
+                            const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
+                            const int off = b * n_core;
+                            const int tw = d_warm_used(b);
+                            double t_rz = 0.0;
+                            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                [&](const int t, double &acc) {
+                                    const int idx = off + i0 + t;
+                                    const double ui = tw ? d_u_warm(idx) : d_u0(idx);
+                                    const double ri = tw ? d_Ap(idx)     : d_r(idx);
+                                    const double zi = d_invM(idx) * ri;
+                                    d_u(idx) = ui; d_r(idx) = ri; d_z(idx) = zi; d_p(idx) = zi;
+                                    acc += ri * zi;
+                                }, t_rz);
+                            Kokkos::single(Kokkos::PerTeam(tm), [&]() { d_part1(l) = t_rz; });
+                        });
+                    Kokkos::parallel_for("cr_imp_mb_chk0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
+                        KOKKOS_LAMBDA(const int b) {
+                            if(!d_bin_act(b)) { return; }
+                            const int base = b * n_chunks;
+                            double s_rz = 0.0;
+                            for(int c = 0; c < n_chunks; c++) { s_rz += d_part1(base + c); }
+                            d_rz_mb(b) = s_rz;
+                            const double s_r2 = d_r2(b), s_b2 = d_b2(b);
+                            int brk = (!isfinite(s_rz) || !isfinite(s_r2) || !isfinite(s_b2)) ? 1 : 0;
+                            int cnv = 0;
+                            if(!brk) {
+                                if(s_b2 <= 0.0) { cnv = (s_r2 <= 0.0) ? 1 : 0; if(s_r2 > 0.0) { brk = 1; } }
+                                else            { cnv = (s_r2 <= rtol2 * s_b2) ? 1 : 0; }
+                            }
+                            d_conv(b) = cnv; d_broken(b) = brk; d_pAp_mb(b) = 0.0;
+                        });
+                }
+
+                int n_act = 0;
                 for(int it = 0; it < CR_IMP_PCG_MAX_ITERS; it++) {
                     if((it % 32) == 0) {
                         Kokkos::deep_copy(exec, h_conv,   d_conv);
                         Kokkos::deep_copy(exec, h_broken, d_broken);
                         exec.fence("cr_imp_mb_chk");
-                        int done_all = 1;
+                        n_act = 0;
                         for(int b = 0; b < n_bins; b++) {
-                            if(!h_conv(b) && !h_broken(b)) { done_all = 0; }
-                        }
-                        if(done_all) { break; }
-                    }
-                    Kokkos::parallel_for("cr_imp_mb_q", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-                        KOKKOS_LAMBDA(const int idx) {
-                            const int b = idx / n_core;
-                            if(d_conv(b) || d_broken(b)) { return; }
-                            const int i = idx - b * n_core;
-                            const int off = b * n_core;
-                            const double pi = d_p(idx);
-                            CrImplicitVec3d g{0.0, 0.0, 0.0};
-                            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                                const CrImplicitCsrEdge ed = d_edges(e);
-                                const double dp = d_p(off + ed.j) - pi;
-                                g.x += ed.w_ij.x * dp; g.y += ed.w_ij.y * dp; g.z += ed.w_ij.z * dp;
+                            if(!h_conv(b) && !h_broken(b)) {
+                                h_act_list(n_act++) = b;
                             }
-                            d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
-                        });
-                    Kokkos::parallel_for("cr_imp_mb_Ap", tp_chunk,
-                        KOKKOS_LAMBDA(const CrTeamMember &tm) {
-                            const int l = tm.league_rank();
-                            const int b = l / n_chunks;
-                            if(d_conv(b) || d_broken(b)) { return; }
-                            const int c = l - b * n_chunks;
-                            const int i0 = c * kChunk;
-                            const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
-                            const int off = b * n_core;
-                            double t_pAp = 0.0;
-                            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
-                                [&](const int t, double &acc) {
-                                    const int i = i0 + t;
-                                    const int idx = off + i;
-                                    const CrImplicitVec3d qi = d_q(idx);
-                                    double div_q = 0.0;
-                                    for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                                        const CrImplicitCsrEdge ed = d_edges(e);
-                                        const CrImplicitVec3d qj = d_q(off + ed.j);
-                                        div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                                               - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
-                                    }
-                                    const double pi  = d_p(idx);
-                                    const double api = d_cells(i).vol * pi + dt_step * div_q;
-                                    d_Ap(idx) = api;
-                                    acc += pi * api;
-                                }, t_pAp);
-                            Kokkos::single(Kokkos::PerTeam(tm), [&]() {
-                                Kokkos::atomic_add(&d_pAp_mb(b), t_pAp);
+                        }
+                        if(n_act == 0) { break; }
+                        Kokkos::deep_copy(exec, d_act_list, h_act_list);
+                    }
+                    const int n_act_core = n_act * n_core;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+                    CrTeamPolicy tp_chunk_act(exec, n_act * n_chunks, 256);
+#else
+                    CrTeamPolicy tp_chunk_act(exec, n_act * n_chunks, Kokkos::AUTO);
+#endif
+                    if(use_scalar_csr) {
+                        Kokkos::parallel_for("cr_imp_mb_q_par", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_act_core),
+                            KOKKOS_LAMBDA(const int idx_a) {
+                                const int a = idx_a / n_core;
+                                const int b = d_act_list(a);
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int i = idx_a - a * n_core;
+                                const int off = b * n_core;
+                                const int idx = off + i;
+                                const double pi = d_p(idx);
+                                double gb = 0.0;
+                                for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                    const CrParEdge ed = d_par_edges(e);
+                                    gb += ed.wb_ij * (d_p(off + ed.j) - pi);
+                                }
+                                d_qs(idx) = d_cells(i).vol * d_kap(idx) * gb;
                             });
-                        });
-                    Kokkos::parallel_for("cr_imp_mb_alpha", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
-                        KOKKOS_LAMBDA(const int b) {
+                        Kokkos::parallel_for("cr_imp_mb_Ap_par", tp_chunk_act,
+                            KOKKOS_LAMBDA(const CrTeamMember &tm) {
+                                const int la = tm.league_rank();
+                                const int a  = la / n_chunks;
+                                const int b  = d_act_list(a);
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int c  = la - a * n_chunks;
+                                const int i0 = c * kChunk;
+                                const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
+                                const int off = b * n_core;
+                                double t_pAp = 0.0;
+                                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                    [&](const int t, double &acc) {
+                                        const int i = i0 + t;
+                                        const int idx = off + i;
+                                        const double qi = d_qs(idx);
+                                        double div_q = 0.0;
+                                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                            const CrParEdge ed = d_par_edges(e);
+                                            div_q += ed.wb_ji * d_qs(off + ed.j) - ed.wb_ij * qi;
+                                        }
+                                        const double pi  = d_p(idx);
+                                        const double api = d_cells(i).vol * pi + dt_step * div_q;
+                                        d_Ap(idx) = api;
+                                        acc += pi * api;
+                                    }, t_pAp);
+                                Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                    d_part1(b * n_chunks + c) = t_pAp;
+                                });
+                            });
+                    } else {
+                        Kokkos::parallel_for("cr_imp_mb_q", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_act_core),
+                            KOKKOS_LAMBDA(const int idx_a) {
+                                const int a = idx_a / n_core;
+                                const int b = d_act_list(a);
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int i = idx_a - a * n_core;
+                                const int off = b * n_core;
+                                const int idx = off + i;
+                                const double pi = d_p(idx);
+                                CrImplicitVec3d g{0.0, 0.0, 0.0};
+                                for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                    const CrImplicitCsrEdge ed = d_edges(e);
+                                    const double dp = d_p(off + ed.j) - pi;
+                                    g.x += ed.w_ij.x * dp; g.y += ed.w_ij.y * dp; g.z += ed.w_ij.z * dp;
+                                }
+                                d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
+                            });
+                        Kokkos::parallel_for("cr_imp_mb_Ap", tp_chunk_act,
+                            KOKKOS_LAMBDA(const CrTeamMember &tm) {
+                                const int la = tm.league_rank();
+                                const int a  = la / n_chunks;
+                                const int b  = d_act_list(a);
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int c  = la - a * n_chunks;
+                                const int i0 = c * kChunk;
+                                const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
+                                const int off = b * n_core;
+                                double t_pAp = 0.0;
+                                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                    [&](const int t, double &acc) {
+                                        const int i = i0 + t;
+                                        const int idx = off + i;
+                                        const CrImplicitVec3d qi = d_q(idx);
+                                        double div_q = 0.0;
+                                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                            const CrImplicitCsrEdge ed = d_edges(e);
+                                            const CrImplicitVec3d qj = d_q(off + ed.j);
+                                            div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
+                                                   - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                        }
+                                        const double pi  = d_p(idx);
+                                        const double api = d_cells(i).vol * pi + dt_step * div_q;
+                                        d_Ap(idx) = api;
+                                        acc += pi * api;
+                                    }, t_pAp);
+                                Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                    d_part1(b * n_chunks + c) = t_pAp;
+                                });
+                            });
+                    }
+                    Kokkos::parallel_for("cr_imp_mb_alpha", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_act),
+                        KOKKOS_LAMBDA(const int a) {
+                            const int b = d_act_list(a);
                             if(d_conv(b) || d_broken(b)) { return; }
-                            const double s_pAp  = d_pAp_mb(b);
+                            const int base = b * n_chunks;
+                            double s_pAp = 0.0;
+                            for(int c = 0; c < n_chunks; c++) { s_pAp += d_part1(base + c); }
+                            d_pAp_mb(b) = s_pAp;
                             const double rz_old = d_rz_mb(b);
                             d_rzo_mb(b) = rz_old;
                             if(!isfinite(s_pAp) || !(s_pAp > 0.0) || !isfinite(rz_old)) {
                                 d_broken(b) = 1;
                             } else {
                                 d_alp_mb(b) = rz_old / s_pAp;
-                                d_rz_mb(b)  = 0.0;
-                                d_r2(b)     = 0.0;
                             }
                         });
-                    Kokkos::parallel_for("cr_imp_mb_upd", tp_chunk,
-                        KOKKOS_LAMBDA(const CrTeamMember &tm) {
-                            const int l = tm.league_rank();
-                            const int b = l / n_chunks;
-                            if(d_conv(b) || d_broken(b)) { return; }
-                            const int c = l - b * n_chunks;
-                            const int i0 = c * kChunk;
-                            const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
-                            const int off = b * n_core;
-                            const double alpha = d_alp_mb(b);
-                            double t_rz = 0.0, t_r2 = 0.0;
-                            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
-                                [&](const int t, double &acc_rz) {
-                                    const int idx = off + i0 + t;
-                                    d_u(idx) += alpha * d_p(idx);
-                                    const double rnew = d_r(idx) - alpha * d_Ap(idx);
-                                    const double znew = d_invM(idx) * rnew;
-                                    d_r(idx) = rnew;
-                                    d_z(idx) = znew;
-                                    acc_rz += rnew * znew;
-                                }, t_rz);
-                            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
-                                [&](const int t, double &acc_r2) {
-                                    const double rv = d_r(off + i0 + t);
-                                    acc_r2 += rv * rv;
-                                }, t_r2);
-                            Kokkos::single(Kokkos::PerTeam(tm), [&]() {
-                                Kokkos::atomic_add(&d_rz_mb(b), t_rz);
-                                Kokkos::atomic_add(&d_r2(b),    t_r2);
+
+                    if(use_schwarz) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+                        CrBlkPolicy    tp_blk_act(exec, n_act * n_blk, 32);
+                        CrCoarsePolicy tp_crs_act(exec, n_act, 128);
+#else
+                        CrBlkPolicy    tp_blk_act(exec, n_act * n_blk, Kokkos::AUTO);
+                        CrCoarsePolicy tp_crs_act(exec, n_act, Kokkos::AUTO);
+#endif
+                        tp_blk_act.set_scratch_size(0, Kokkos::PerTeam(blk_solve_scratch));
+                        tp_crs_act.set_scratch_size(0, Kokkos::PerTeam(coarse_solve_scratch));
+
+                        Kokkos::parallel_for("cr_imp_mb_upd_fine", tp_blk_act,
+                            KOKKOS_LAMBDA(const CrBlkMember &tm) {
+                                const int la = tm.league_rank();
+                                const int a  = la / n_blk;
+                                const int b  = d_act_list(a);
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int k   = la - a * n_blk;
+                                const int lb  = b * n_blk + k;
+                                const int off = b * n_core;
+                                const int p0  = d_blk_off(k);
+                                const int s_k = d_blk_off(k + 1) - p0;
+                                const double alpha = d_alp_mb(b);
+                                const int bok = d_blk_ok(lb);
+                                CrScratchD sh_v(tm.team_scratch(0), 2 * CR_IMP_BLK_MAX);
+
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                                    [&](const int t) {
+                                        const int idx = off + d_blk_cells(p0 + t);
+                                        d_u(idx) += alpha * d_p(idx);
+                                        const double rnew = d_r(idx) - alpha * d_Ap(idx);
+                                        d_r(idx) = rnew;
+                                        sh_v(t)                  = rnew;
+                                        sh_v(CR_IMP_BLK_MAX + t) = rnew;
+                                    });
+                                tm.team_barrier();
+                                if(bok) {
+                                    const double *L_ptr = &d_L_blk((size_t)lb * (size_t)CR_IMP_BLK_TRI);
+                                    for(int j = 0; j < s_k; j++) {
+                                        Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                            sh_v(j) /= L_ptr[(j * (j + 1)) / 2 + j];
+                                        });
+                                        tm.team_barrier();
+                                        const double yj = sh_v(j);
+                                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                                            [&](const int r) {
+                                                if(r > j) { sh_v(r) -= L_ptr[(r * (r + 1)) / 2 + j] * yj; }
+                                            });
+                                        tm.team_barrier();
+                                    }
+                                    for(int j = s_k - 1; j >= 0; j--) {
+                                        Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                            sh_v(j) /= L_ptr[(j * (j + 1)) / 2 + j];
+                                        });
+                                        tm.team_barrier();
+                                        const double zj = sh_v(j);
+                                        const int rb = (j * (j + 1)) / 2;
+                                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, j),
+                                            [&](const int c) { sh_v(c) -= L_ptr[rb + c] * zj; });
+                                        tm.team_barrier();
+                                    }
+                                } else {
+                                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                                        [&](const int t) {
+                                            const int idx = off + d_blk_cells(p0 + t);
+                                            sh_v(t) = d_invM(idx) * sh_v(CR_IMP_BLK_MAX + t);
+                                        });
+                                    tm.team_barrier();
+                                }
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, s_k),
+                                    [&](const int t) {
+                                        d_z(off + d_blk_cells(p0 + t)) = sh_v(t);
+                                    });
+                                Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                    double b_r2 = 0.0, b_rz = 0.0, b_rs = 0.0;
+                                    for(int t = 0; t < s_k; t++) {
+                                        const double rt = sh_v(CR_IMP_BLK_MAX + t);
+                                        b_r2 += rt * rt;
+                                        b_rz += rt * sh_v(t);
+                                        b_rs += rt;
+                                    }
+                                    d_blk_r2(lb)   = b_r2;
+                                    d_blk_rz(lb)   = b_rz;
+                                    d_blk_rsum(lb) = b_rs;
+                                });
                             });
-                        });
-                    Kokkos::parallel_for("cr_imp_mb_beta", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
-                        KOKKOS_LAMBDA(const int b) {
-                            if(d_conv(b) || d_broken(b)) { return; }
-                            const double s_rz = d_rz_mb(b), s_r2 = d_r2(b);
-                            d_iters(b) = it + 1;
-                            if(!isfinite(s_rz) || !isfinite(s_r2)) { d_broken(b) = 1; }
-                            else if(s_r2 <= rtol2 * d_b2(b))       { d_conv(b) = 1; }
-                            else if(!(d_rzo_mb(b) > 0.0))          { d_broken(b) = 1; }
-                            else                                   { d_bet_mb(b) = s_rz / d_rzo_mb(b); }
-                            d_pAp_mb(b) = 0.0;
-                        });
-                    Kokkos::parallel_for("cr_imp_mb_p", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-                        KOKKOS_LAMBDA(const int idx) {
-                            const int b = idx / n_core;
-                            if(d_conv(b) || d_broken(b)) { return; }
-                            d_p(idx) = d_z(idx) + d_bet_mb(b) * d_p(idx);
-                        });
+
+                        Kokkos::parallel_for("cr_imp_mb_coarse_beta", tp_crs_act,
+                            KOKKOS_LAMBDA(const CrCoarseMember &tm) {
+                                const int a = tm.league_rank();
+                                const int b = d_act_list(a);
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int bbase = b * n_blk;
+                                const int cok   = d_coarse_ok(b);
+                                CrScratchD sh_buf(tm.team_scratch(0), 4 * CR_IMP_COARSE_MAX);
+                                double *sh_rc  = &sh_buf(0);
+                                double *sh_rc0 = &sh_buf(CR_IMP_COARSE_MAX);
+                                double *sh_br2 = &sh_buf(2 * CR_IMP_COARSE_MAX);
+                                double *sh_brz = &sh_buf(3 * CR_IMP_COARSE_MAX);
+
+                                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                                    [&](const int c) {
+                                        double s_r2 = 0.0, s_rz = 0.0, s_rs = 0.0;
+                                        const int k0 = d_c_blk_off(c), k1 = d_c_blk_off(c + 1);
+                                        for(int k = k0; k < k1; k++) {
+                                            s_r2 += d_blk_r2(bbase + k);
+                                            s_rz += d_blk_rz(bbase + k);
+                                            s_rs += d_blk_rsum(bbase + k);
+                                        }
+                                        sh_rc[c]  = s_rs;
+                                        sh_rc0[c] = s_rs;
+                                        sh_br2[c] = s_r2;
+                                        sh_brz[c] = s_rz;
+                                    });
+                                tm.team_barrier();
+                                if(cok) {
+                                    const double *Lc = &d_L_coarse((size_t)b * (size_t)nc * (size_t)nc);
+                                    for(int j = 0; j < nc; j++) {
+                                        Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                            sh_rc[j] /= Lc[j * nc + j];
+                                        });
+                                        tm.team_barrier();
+                                        const double yj = sh_rc[j];
+                                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                                            [&](const int r) {
+                                                if(r > j) { sh_rc[r] -= Lc[r * nc + j] * yj; }
+                                            });
+                                        tm.team_barrier();
+                                    }
+                                    for(int j = nc - 1; j >= 0; j--) {
+                                        Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                            sh_rc[j] /= Lc[j * nc + j];
+                                        });
+                                        tm.team_barrier();
+                                        const double xj = sh_rc[j];
+                                        const double *Lj = &Lc[j * nc];
+                                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, j),
+                                            [&](const int c) { sh_rc[c] -= Lj[c] * xj; });
+                                        tm.team_barrier();
+                                    }
+                                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                                        [&](const int c) { d_xc(b * nc + c) = sh_rc[c]; });
+                                } else {
+                                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, nc),
+                                        [&](const int c) { d_xc(b * nc + c) = 0.0; });
+                                }
+                                tm.team_barrier();
+                                Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                    double s_r2 = 0.0, s_rz = 0.0;
+                                    for(int c = 0; c < nc; c++) {
+                                        s_r2 += sh_br2[c];
+                                        s_rz += sh_brz[c];
+                                    }
+                                    if(cok) {
+                                        for(int c = 0; c < nc; c++) { s_rz += sh_rc0[c] * sh_rc[c]; }
+                                    }
+                                    d_rz_mb(b) = s_rz;
+                                    d_r2(b)    = s_r2;
+                                    d_iters(b) = it + 1;
+                                    if(!isfinite(s_rz) || !isfinite(s_r2)) { d_broken(b) = 1; }
+                                    else if(s_r2 <= rtol2 * d_b2(b))       { d_conv(b) = 1; }
+                                    else if(!(d_rzo_mb(b) > 0.0))          { d_broken(b) = 1; }
+                                    else                                   { d_bet_mb(b) = s_rz / d_rzo_mb(b); }
+                                });
+                            });
+
+                        Kokkos::parallel_for("cr_imp_mb_p_schwarz", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_act_core),
+                            KOKKOS_LAMBDA(const int idx_a) {
+                                const int a = idx_a / n_core;
+                                const int b = d_act_list(a);
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int i   = idx_a - a * n_core;
+                                const int idx = b * n_core + i;
+                                const double zi = d_z(idx) + d_xc(b * nc + d_c_id(i));
+                                d_p(idx) = zi + d_bet_mb(b) * d_p(idx);
+                            });
+                    } else {
+                        Kokkos::parallel_for("cr_imp_mb_upd", tp_chunk_act,
+                            KOKKOS_LAMBDA(const CrTeamMember &tm) {
+                                const int la = tm.league_rank();
+                                const int a  = la / n_chunks;
+                                const int b  = d_act_list(a);
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int c  = la - a * n_chunks;
+                                const int i0 = c * kChunk;
+                                const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
+                                const int off = b * n_core;
+                                const double alpha = d_alp_mb(b);
+                                double t_rz = 0.0, t_r2 = 0.0;
+                                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                    [&](const int t, double &acc_rz) {
+                                        const int idx = off + i0 + t;
+                                        d_u(idx) += alpha * d_p(idx);
+                                        const double rnew = d_r(idx) - alpha * d_Ap(idx);
+                                        const double znew = d_invM(idx) * rnew;
+                                        d_r(idx) = rnew;
+                                        d_z(idx) = znew;
+                                        acc_rz += rnew * znew;
+                                    }, t_rz);
+                                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, len),
+                                    [&](const int t, double &acc_r2) {
+                                        const double rv = d_r(off + i0 + t);
+                                        acc_r2 += rv * rv;
+                                    }, t_r2);
+                                Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                    d_part1(b * n_chunks + c) = t_rz;
+                                    d_part2(b * n_chunks + c) = t_r2;
+                                });
+                            });
+                        Kokkos::parallel_for("cr_imp_mb_beta", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_act),
+                            KOKKOS_LAMBDA(const int a) {
+                                const int b = d_act_list(a);
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int base = b * n_chunks;
+                                double s_rz = 0.0, s_r2 = 0.0;
+                                for(int c = 0; c < n_chunks; c++) {
+                                    s_rz += d_part1(base + c);
+                                    s_r2 += d_part2(base + c);
+                                }
+                                d_rz_mb(b) = s_rz;
+                                d_r2(b)    = s_r2;
+                                d_iters(b) = it + 1;
+                                if(!isfinite(s_rz) || !isfinite(s_r2)) { d_broken(b) = 1; }
+                                else if(s_r2 <= rtol2 * d_b2(b))       { d_conv(b) = 1; }
+                                else if(!(d_rzo_mb(b) > 0.0))          { d_broken(b) = 1; }
+                                else                                   { d_bet_mb(b) = s_rz / d_rzo_mb(b); }
+                            });
+                        Kokkos::parallel_for("cr_imp_mb_p", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_act_core),
+                            KOKKOS_LAMBDA(const int idx_a) {
+                                const int a = idx_a / n_core;
+                                const int b = d_act_list(a);
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int i   = idx_a - a * n_core;
+                                const int idx = b * n_core + i;
+                                d_p(idx) = d_z(idx) + d_bet_mb(b) * d_p(idx);
+                            });
+                    }
                 }
             }
 
