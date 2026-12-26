@@ -538,7 +538,7 @@ void ml_cf_build_features_dev(const MlCfMemberState &m, const MlCfNgbSummary &ns
         m.a_grav[1] - meta.a_com[1],
         m.a_grav[2] - meta.a_com[2]
     };
-    const double hi = ml_cf_fmax(1.0e-12, m.h);
+    const double hi = ml_cf_member_length(m);
     ml_cf_build_intrinsic_frame_dev(a_tot, v_rel, ns.d_ngb, m.a_hyd, sc.a_sc, sc.v_sc, hi,
                                     e1, e2, e3, frame_rank);
 
@@ -928,7 +928,7 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                                      sig_x, sig_v, f_kin, f_th);
 
             /* 2nd-order dynamically saturated Lagrangian kinematic baseline (SSOT with calibration!) */
-            const double hi_m    = ml_cf_fmax(1.0e-12, mi.h);
+            const double hi_m    = ml_cf_member_length(mi);
             const double dtl_m   = ml_cf_fmax(1.0e-30, mi.dt_loc > 0.0 ? mi.dt_loc : (0.1 * dt_w));
             const double tdyn_m  = ml_cf_fmax(dtl_m, 0.5 * hi_m / ml_cf_fmax(mi.cs + sc.v_sc, 1.0e-6));
             const double dtk_m   = tdyn_m * tanh(dt_w / tdyn_m);
@@ -973,13 +973,10 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                     dv_add_sq += dv_add[d] * dv_add[d];
                 }
                 /* Smoothly interpolated OOD position & velocity caps (no discontinuity at any tau_ex):
-                 * len_ref uses max(particle size, gravity softening kernel 2.8*eps_grav, v_ref*dt_w)
-                 * so collisionless members with h=0 are never zeroed out. */
+                 * Gas uses its particle size hi_m (unchanged); h=0 collisionless falls back to 2.8*eps_grav. */
                 const double vrel_m  = sqrt((mi.v[0]-vc0)*(mi.v[0]-vc0) + (mi.v[1]-vc1)*(mi.v[1]-vc1) + (mi.v[2]-vc2)*(mi.v[2]-vc2));
                 const double v_ref_m = ml_cf_fmax(vrel_m, ml_cf_fmax(mi.cs, sc.v_sc));
-                const double len_ref = ml_cf_fmax(ml_cf_fmax(hi_m, (mi.eps_grav > 0.0) ? (2.8 * mi.eps_grav) : 0.0),
-                                                  dt_w * v_ref_m);
-                const double dx_cap  = (0.15 + (10.0 - 0.15) * w_ood_k) * len_ref + 1.0e-12;
+                const double dx_cap  = (0.15 + (10.0 - 0.15) * w_ood_k) * hi_m + 1.0e-12;
                 const double dv_cap  = (0.15 + (0.65 - 0.15) * w_ood_k) * v_ref_m + 1.0e-12;
                 const double dx_fac = (dx_add_sq > dx_cap * dx_cap) ? (dx_cap / sqrt(dx_add_sq)) : 1.0;
                 const double dv_fac = (dv_add_sq > dv_cap * dv_cap) ? (dv_cap / sqrt(dv_add_sq)) : 1.0;
@@ -2222,6 +2219,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 all_sg[(size_t)i].a_grav[1] += gf * dy;
                 all_sg[(size_t)i].a_grav[2] += gf * dz;
             }
+            /* Tidal coefficient -85 yields ~3.6% external work (>2% Mode 2 gate, so step 3b rejects when dropped) */
             all_sg[(size_t)i].a_grav[0] += -85.0 * all_sg[(size_t)i].x[0];
             all_sg[(size_t)i].a_grav[1] += -85.0 * all_sg[(size_t)i].x[1];
             all_sg[(size_t)i].a_grav[2] += -85.0 * all_sg[(size_t)i].x[2];
@@ -2381,21 +2379,36 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             if(!ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_dm, m_dm, dt_sg, dm_ok, &d_dm)) {ok = 0;}
             if(std::fabs(dm_ok[0].v1[0] - v_pre) > 1.0e-14 || !(std::fabs(d_dm.alpha) > 1.5e-3)) {ok = 0;}
 
-            /* 6. Collisionless h=0 position-cap check: ensure Mode 1 learned position residual is
-             *    NOT zeroed when a collisionless member has h=0 (uses eps_grav & v_ref*dt_w). */
+            /* 6. Member length-scale & h=0 collisionless cap check (non-vacuous, lease-safe):
+             *    (a) Gas keeps exact h regardless of eps_grav; h=0 collisionless uses 2.8*eps_grav.
+             *    (b) Mode 1 learned position residual on h=0 collisionless members is NOT zeroed! */
+            {
+                MlCfMemberState g_chk{}; g_chk.is_gas = 1; g_chk.h = 0.01; g_chk.eps_grav = 0.50;
+                MlCfMemberState d_chk{}; d_chk.is_gas = 0; d_chk.h = 0.0;  d_chk.eps_grav = 0.12;
+                if(std::fabs(ml_cf_member_length(g_chk) - 0.01) > 1.0e-15 ||
+                   std::fabs(ml_cf_member_length(d_chk) - 2.8 * 0.12) > 1.0e-15) {
+                    ok = 0;
+                }
+            }
             std::vector<MlCfMemberState> dm_h0 = all_dm;
             for(auto &s : dm_h0) {s.h = 0.0; s.eps_grav = 0.12; s.a_grav[0] = -2.0 * s.x[0];}
-            if(g_cf_ctx.ws.ensure((size_t)N_SG)) {
+            if(!g_cf_ctx.ws.ensure((size_t)N_SG)) {
+                ok = 0;
+            } else {
                 MlCfPocketMeta m_h0 = m_dm; m_h0.r_cut = 1.0;
                 MlCfGridParams gp_h0 = ml_cf_build_grid_and_upload(g_cf_ctx.ws, dm_h0, m_h0);
                 ml_cf_compute_ngb_summaries_dev(g_cf_ctx.ws, N_SG, gp_h0, m_h0);
                 MlCfScales sc_h0 = ml_cf_compute_scales(dm_h0, m_h0);
                 MlModelIdentity id_k{}; MlModelLease l_k{}; MlCfNormAux na_k{}; MlCfExecSpace fg_e{};
-                if(g_cf_ctx.op_kin >= 0 &&
-                   ml_engine_get_published_identity(g_cf_ctx.op_kin, 0, id_k) && id_k.generation > 0ULL &&
-                   ml_engine_acquire_lease_pinned_raw(g_cf_ctx.op_kin, 0, &fg_e, id_k, l_k, false) &&
-                   l_k.dev_params != nullptr &&
-                   ml_cf_unpack_aux(l_k.host_aux, l_k.arch.n_aux, ML_CF_KIN_IN, ML_CF_KIN_OUT, na_k)) {
+                const bool got_id    = (g_cf_ctx.op_kin >= 0) &&
+                                       ml_engine_get_published_identity(g_cf_ctx.op_kin, 0, id_k) &&
+                                       (id_k.generation > 0ULL);
+                const bool got_lease = got_id &&
+                                       ml_engine_acquire_lease_pinned_raw(g_cf_ctx.op_kin, 0, &fg_e, id_k, l_k, false);
+                if(!got_lease || l_k.dev_params == nullptr ||
+                   !ml_cf_unpack_aux(l_k.host_aux, l_k.arch.n_aux, ML_CF_KIN_IN, ML_CF_KIN_OUT, na_k)) {
+                    ok = 0;
+                } else {
                     MlArchSpec d_a{}; MlCfNormAux d_n{};
                     ml_cf_propose_o1_gpu_dev(g_cf_ctx.ws, N_SG, m_h0, sc_h0, dt_sg,
                                              false, d_a, nullptr, d_n, false, d_a, nullptr, d_n);
@@ -2409,9 +2422,9 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                     auto h_o1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_cf_ctx.ws.d_out);
                     double max_dx_h0 = 0.0;
                     for(int i = 0; i < N_SG; i++) {max_dx_h0 = std::max(max_dx_h0, std::fabs(h_o1(i).x1[0] - x_m3[(size_t)i]));}
-                    (void)ml_engine_release_lease_raw(l_k, &fg_e);
                     if(!(max_dx_h0 > 1.0e-10)) {ok = 0;}
                 }
+                if(got_lease) {(void)ml_engine_release_lease_raw(l_k, &fg_e);}
             }
         }
     }
