@@ -966,7 +966,7 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                 ml_eval_forward(kin_arch, d_kin_par, nullptr, xn, yo, ba, bb);
                 /* Smooth quadratic OOD taper when dt_w extrapolates beyond calibration horizon (1.0 in-range) */
                 const double tau_ex_k = ml_cf_fmax(0.0, f_kin[0] - (na_kin.in_mid[0] + na_kin.in_half[0]));
-                const double w_ood_k  = 1.0 / (1.0 + 1.5 * tau_ex_k * tau_ex_k);
+                const double w_ood_k  = 1.0 / (1.0 + 2.0 * tau_ex_k * tau_ex_k);
                 double dx_loc[3] = {0.0, 0.0, 0.0};
                 double dv_loc[3] = {0.0, 0.0, 0.0};
                 for(int d = 0; d < 3; d++) {
@@ -985,12 +985,12 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                     dx_add_sq += dx_add[d] * dx_add[d];
                     dv_add_sq += dv_add[d] * dv_add[d];
                 }
-                /* Smoothly interpolated OOD position & velocity caps (no discontinuity at any tau_ex):
-                 * Gas uses its particle size hi_m (unchanged); h=0 collisionless falls back to 2.8*eps_grav. */
+                /* Smooth zero-floor OOD position & velocity caps (no discontinuity; vanishes at far OOD
+                 * so deep 10+ level jumps never overshoot virial/sound speeds or trip energy conservation). */
                 const double vrel_m  = sqrt((mi.v[0]-vc0)*(mi.v[0]-vc0) + (mi.v[1]-vc1)*(mi.v[1]-vc1) + (mi.v[2]-vc2)*(mi.v[2]-vc2));
                 const double v_ref_m = ml_cf_fmax(vrel_m, ml_cf_fmax(mi.cs, sc.v_sc));
-                const double dx_cap  = (0.15 + (10.0 - 0.15) * w_ood_k) * hi_m + 1.0e-12;
-                const double dv_cap  = (0.15 + (0.65 - 0.15) * w_ood_k) * v_ref_m + 1.0e-12;
+                const double dx_cap  = 1.50 * w_ood_k * hi_m + 1.0e-12;
+                const double dv_cap  = 0.25 * w_ood_k * v_ref_m + 1.0e-12;
                 const double dx_fac = (dx_add_sq > dx_cap * dx_cap) ? (dx_cap / sqrt(dx_add_sq)) : 1.0;
                 const double dv_fac = (dv_add_sq > dv_cap * dv_cap) ? (dv_cap / sqrt(dv_add_sq)) : 1.0;
                 for(int d = 0; d < 3; d++) {
@@ -1015,9 +1015,9 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                     }
                     ml_eval_forward(th_arch, d_th_par, nullptr, xt, yt, ba, bb);
                     const double tau_ex_t = ml_cf_fmax(0.0, f_th[0] - (na_th.in_mid[0] + na_th.in_half[0]));
-                    const double w_ood_t  = 1.0 / (1.0 + 1.5 * tau_ex_t * tau_ex_t);
-                    /* Smoothly interpolated OOD thermal log-ratio clamp: 1.8 (in-range) -> 0.35 (far OOD) */
-                    const double u_lim    = 0.35 + (1.80 - 0.35) * w_ood_t;
+                    const double w_ood_t  = 1.0 / (1.0 + 2.0 * tau_ex_t * tau_ex_t);
+                    /* Smooth zero-floor OOD thermal log-ratio clamp: 0.50 (in-range) -> 0.0 (far OOD) */
+                    const double u_lim    = 0.50 * w_ood_t;
                     dxi_u   = ml_cf_clamp(w_ood_t * yt[0] * na_th.y_scale[0], -u_lim, u_lim);
                     dln_rho = ml_cf_clamp(w_ood_t * yt[1] * na_th.y_scale[1], -u_lim, u_lim);
                 }
@@ -1468,7 +1468,7 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_k.arch.layers[1]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_k.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
     sp_k.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 1.0, 1.0, 0.0};
-    sp_k.opt                  = {ML_OPT_ADAM, 0.025, 1.0e-4, 10.0};
+    sp_k.opt                  = {ML_OPT_ADAM, 0.010, 2.0e-3, 5.0};
     sp_k.gate                 = {0.45, 0.95, 2.50, 0.1, 0.15};
 
     /* 2. cf_thermo_3d: 10 -> 16 -> 16 -> 2 (482 params, stride = 13 <= 16) */
@@ -1487,7 +1487,7 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_t.arch.layers[1]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_t.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
     sp_t.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.75, 1.0, 0.0};
-    sp_t.opt                  = {ML_OPT_ADAM, 0.025, 1.0e-4, 10.0};
+    sp_t.opt                  = {ML_OPT_ADAM, 0.010, 2.0e-3, 5.0};
     sp_t.gate                 = {0.45, 0.95, 2.50, 0.1, 0.15};
 
     g_cf_ctx.op_kin    = ml_engine_register_operator(sp_k, false);
@@ -1740,12 +1740,13 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
                 na.in_half[f] = std::max(0.25, 0.5 * (hi - lo));
             }
             for(int o = 0; o < n_out; o++) {
-                double mx = 0.05;
+                double s2 = 0.0;
                 for(int s = 0; s < n_sam; s++) {
-                    const double a = std::fabs(Yr[(size_t)s * (size_t)n_out + (size_t)o]);
-                    if(a > mx) {mx = a;}
+                    const double a = Yr[(size_t)s * (size_t)n_out + (size_t)o];
+                    s2 += a * a;
                 }
-                na.y_scale[o] = std::min(5.0, mx);
+                const double rms = std::sqrt(s2 / (double)n_sam);
+                na.y_scale[o] = std::min(1.5, std::max(0.05, 1.5 * rms));
             }
             const int rec_w = n_in + n_out + 1;
             std::vector<double> recs((size_t)n_sam * (size_t)rec_w, 0.0);
@@ -1756,7 +1757,7 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
                     dst[f] = ml_cf_clamp((Xr[(size_t)s*(size_t)n_in + (size_t)f] - na.in_mid[f]) / na.in_half[f], -4.0, 4.0);
                 }
                 for(int o = 0; o < n_out; o++) {
-                    dst[n_in + o] = Yr[(size_t)s*(size_t)n_out + (size_t)o] / na.y_scale[o];
+                    dst[n_in + o] = ml_cf_clamp(Yr[(size_t)s*(size_t)n_out + (size_t)o] / na.y_scale[o], -2.0, 2.0);
                 }
                 dst[n_in + n_out] = 1.0;
                 keys[(size_t)s]   = (uint64_t)(s + 1);
@@ -1767,8 +1768,8 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             MlDagRequest dreq{};
             dreq.topology_epoch = topo_epoch;
             dreq.split_seed     = g_cf_ctx.next_seed++;
-            dreq.total_steps    = 96;
-            dreq.quantum_steps  = 8;
+            dreq.total_steps    = 128;
+            dreq.quantum_steps  = 16;
             dreq.priority       = 3.0;
             dreq.warm_start     = 0;
             dreq.local_only     = 0;
