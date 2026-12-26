@@ -605,7 +605,8 @@ static bool ml_cr_train_neural_macro_op(MPI_Comm comm, uint64_t topo_epoch,
                     if((w_cnt % 7) == 0) {
                         double xn[ML_CR_NN_IN], yo[ML_CR_NN_OUT] = {0.0};
                         for(int f = 0; f < ML_CR_NN_IN; f++) {
-                            xn[f] = (X_raw[(size_t)s * (size_t)ML_CR_NN_IN + (size_t)f] - nb.mid[f]) / nb.half[f];
+                            const double z = (X_raw[(size_t)s * (size_t)ML_CR_NN_IN + (size_t)f] - nb.mid[f]) / nb.half[f];
+                            xn[f] = std::max(-4.0, std::min(4.0, z));
                         }
                         ml_cr_mlp_eval_dev(cpar.data(), xn, yo);
                         const double err = yo[0] * nb.y_scale[0] - Y_raw[(size_t)s * (size_t)ML_CR_NN_OUT];
@@ -693,10 +694,9 @@ static bool ml_cr_hook_predict_warm_dev(void *ctx_ptr, const CrImplicitDevView *
     return true;
 }
 
-/* Rank-0 post-solve teacher extraction & cross-validation hook (ZERO MPI inside) */
+/* Rank-0 post-solve teacher extraction & cross-validation hook (no MPI inside) */
 static void ml_cr_hook_after_solve_dev(void *ctx_ptr, const CrImplicitDevView *dv,
-                                       bool do_xval, bool do_sample, MPI_Comm /*comm_self*/,
-                                       bool *keep_warm_out)
+                                       bool do_xval, bool do_sample)
 {
     MlOpCrCtx *ctx = (MlOpCrCtx *)ctx_ptr;
     if(!dv) { return; }
@@ -705,7 +705,6 @@ static void ml_cr_hook_after_solve_dev(void *ctx_ptr, const CrImplicitDevView *d
         ctx->win_did_xval  = true;
         ctx->win_xval_rmse = x_rmse;
         ctx->win_xval_ok   = (std::isfinite(x_rmse) && x_rmse < ML_CR_XVAL_TOL) ? 1 : 0;
-        if(!ctx->win_xval_ok && keep_warm_out) { *keep_warm_out = false; }
     }
     if(do_sample) {
         if(!ctx->ws.ensure(dv->n_core, dv->n_bins)) { return; }

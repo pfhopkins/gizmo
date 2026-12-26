@@ -534,7 +534,6 @@
 #TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS   # recompute the cosmic-ray and radiation gradients before every transport subcycle (otherwise they are held from the start of the hydro step)
 #TRANSPORT_SUBCYCLE_PER_CELL_LEVELS     # each cell takes only the transport subcycles its own (and its neighbours') transport timestep needs, instead of every cell taking all of them
 #RT_IMPLICIT_SCHUR                      # GPU-resident implicit multi-group M1 Schur-PCG transport & Strang-split coupled RT-thermo solver (compact active sets <= 32768 gas cells under TRANSPORT_SUBCYCLE, falling back seamlessly to native subcycling on larger or mixed-timestep steps)
-#CR_IMPLICIT_SCHUR                      # GPU-resident implicit anisotropic full-spectrum Mimetic D^T W D Cosmic-Ray Schur-PCG solver + symmetric Strang CR cooling/streaming (zero ML dependency)
 ####################################################################################################
 
 

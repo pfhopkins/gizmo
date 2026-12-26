@@ -85,8 +85,7 @@ struct CrImplicitWarmStartHooks {
                            bool *want_warm_out, bool *collect_sample_out, bool *need_xval_out) = nullptr;
     bool (*predict_warm_dev)(void *ctx, const CrImplicitDevView *dv) = nullptr;
     void (*after_solve_dev)(void *ctx, const CrImplicitDevView *dv,
-                            bool do_xval, bool do_sample, MPI_Comm comm,
-                            bool *keep_warm_out) = nullptr;
+                            bool do_xval, bool do_sample) = nullptr;
     void (*finish_window)(void *ctx, MPI_Comm comm, uint64_t topo_epoch, double e_cr_tot_now) = nullptr;
 };
 
