@@ -5281,7 +5281,34 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
     if(!ml_ss_mp_coord::cf_register_deploy_regions(g_ml_superstep_mode_param)) {return false;}
     ml_deploy_register_before_restart_hook(
         [](MPI_Comm, void *) -> bool {
-            ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(0ULL, /*is_topo=*/false);
+            const bool adv = ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(0ULL, /*is_topo=*/false);
+            if(adv) {
+                /* Refresh native gravity + source-free hydro (and close any pending boundary flux)
+                 * BEFORE restart serialization or continuation so serialized/resumed forces match
+                 * recovered positions, velocities, density, and scheduler clocks identically! */
+                auto refresh_forces = []() {
+#ifndef SELFGRAVITY_OFF
+                    TreeReconstructFlag = 1;
+                    gpu_step_sidx_invalidate();
+                    g_ss_ctx.force_fresh_walk = 1;
+                    compute_grav_accelerations();
+                    g_ss_ctx.force_fresh_walk = 0;
+#endif
+                    if(All.TotN_gas > 0) {
+                        compute_hydro_derived_fields_source_free();
+                        ss_capture_pre_cool_hydro_dtu();
+                    }
+                };
+                refresh_forces();
+                if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
+                    refresh_forces();
+                    (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
+                }
+                for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+                    ml_ss_mp_coord::cf_clear_pocket_flags(&ml_ss_mp_coord::g_cf_pockets[r],
+                                                          /*clear_closing=*/true, /*clear_cooling=*/true);
+                }
+            }
             return true;
         }, nullptr);
     ml_deploy_register_restart_blob_hooks(

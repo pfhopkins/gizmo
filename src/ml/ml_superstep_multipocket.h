@@ -423,6 +423,36 @@ static inline bool cf_decide_recal_on_reject(bool hit_jitter_or_gas, bool hit_he
  *        allowing the retry loop to step b_try down cleanly without prematurely locking a cohort.
  *     4. Mode 1 per-epoch jitter |alpha| (cum_abs_alpha) <= cap triggers fresh recalibration
  *        (recalibration resets cum_abs_alpha and cum_sq_alpha on publish while preserving cum_signed_alpha). */
+/* Single SSOT prospective budget check shared identically by window admission AND elapsed recovery. */
+static inline CfAlphaRejectReason cf_alpha_prospective_reason(double cum_abs_alpha,
+                                                              double cum_signed_alpha,
+                                                              double cum_sq_alpha,
+                                                              bool headroom_recal_used,
+                                                              double signed_a_try,
+                                                              double cap,
+                                                              bool has_gas,
+                                                              int mode)
+{
+    if(!std::isfinite(signed_a_try)) {return has_gas ? CF_ALPHA_GAS_CAP : CF_ALPHA_LIFETIME_LOCKED;}
+    const double abs_a_try = std::fabs(signed_a_try);
+    if(has_gas) {
+        if(cum_abs_alpha >= cap || (cum_abs_alpha + abs_a_try) > cap) {return CF_ALPHA_GAS_CAP;}
+        return CF_ALPHA_OK;
+    }
+    if(std::fabs(cum_signed_alpha) >= 0.90 * cap) {return CF_ALPHA_LIFETIME_LOCKED;}
+    if(std::fabs(cum_signed_alpha + signed_a_try) > cap) {
+        return headroom_recal_used ? CF_ALPHA_LIFETIME_LOCKED : CF_ALPHA_SIGNED_HEADROOM;
+    }
+    const double cap_sq = cap * cap;
+    if(cum_sq_alpha >= cap_sq || (cum_sq_alpha + signed_a_try * signed_a_try) > cap_sq) {
+        return CF_ALPHA_JITTER_SQ;
+    }
+    if(mode == 1 && (cum_abs_alpha >= cap || (cum_abs_alpha + abs_a_try) > cap)) {
+        return CF_ALPHA_JITTER_ABS;
+    }
+    return CF_ALPHA_OK;
+}
+
 static inline CfAlphaRejectReason cf_alpha_budget_check(double &cum_abs_alpha,
                                                         double &cum_signed_alpha,
                                                         double &cum_sq_alpha,
@@ -454,31 +484,14 @@ static inline CfAlphaRejectReason cf_alpha_budget_check(double &cum_abs_alpha,
         }
         budget_ti     = ti_cur;
     }
-    const double abs_a_try = std::fabs(signed_a_try);
-    if(has_gas) {
-        if(cum_abs_alpha >= cap || (cum_abs_alpha + abs_a_try) > cap) {
-            if(cum_abs_alpha < cap) {
-                cum_abs_alpha = cap + 1.0e-9;
-                budget_ti     = ti_cur;
-            }
-            return CF_ALPHA_GAS_CAP;
-        }
-        return CF_ALPHA_OK;
+    const CfAlphaRejectReason res = cf_alpha_prospective_reason(
+        cum_abs_alpha, cum_signed_alpha, cum_sq_alpha, headroom_recal_used,
+        signed_a_try, cap, has_gas, mode);
+    if(has_gas && res == CF_ALPHA_GAS_CAP && cum_abs_alpha < cap) {
+        cum_abs_alpha = cap + 1.0e-9;
+        budget_ti     = ti_cur;
     }
-    if(std::fabs(cum_signed_alpha) >= 0.90 * cap) {
-        return CF_ALPHA_LIFETIME_LOCKED;
-    }
-    if(std::fabs(cum_signed_alpha + signed_a_try) > cap) {
-        return headroom_recal_used ? CF_ALPHA_LIFETIME_LOCKED : CF_ALPHA_SIGNED_HEADROOM;
-    }
-    const double cap_sq = cap * cap;
-    if(cum_sq_alpha >= cap_sq || (cum_sq_alpha + signed_a_try * signed_a_try) > cap_sq) {
-        return CF_ALPHA_JITTER_SQ;
-    }
-    if(mode == 1 && (cum_abs_alpha >= cap || (cum_abs_alpha + abs_a_try) > cap)) {
-        return CF_ALPHA_JITTER_ABS;
-    }
-    return CF_ALPHA_OK;
+    return res;
 }
 
 static inline bool cf_keys_all_unique_sorted(const std::vector<MlParticleKey> &sorted_keys)
@@ -1175,19 +1188,14 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         const bool has_cb = (pc.active_budget_idx >= 0 &&
                              (size_t)pc.active_budget_idx < g_cf_cohort_budgets.size());
         const double rec_cap = cf_alpha_budget_cap(pc.meta.has_gas != 0, pc.mode);
-        /* Enforce the SAME prospective signed, absolute, and squared drift caps on recovery
-         * candidates (for BOTH gas and collisionless cohorts) as normal window admission! */
+        /* Enforce the EXACT SAME SSOT prospective budget check (signed, absolute, and squared caps)
+         * as normal window admission via cf_alpha_prospective_reason() — zero separate allowance! */
         auto fits_cb = [&](double a_cand) -> bool {
             if(!has_cb) {return true;}
-            if(!std::isfinite(a_cand)) {return false;}
             const auto &cb = g_cf_cohort_budgets[(size_t)pc.active_budget_idx];
-            const double aa = std::fabs(a_cand);
-            if(pc.meta.has_gas) {
-                return (cb.cum_abs_alpha + aa <= rec_cap);
-            }
-            return (std::fabs(cb.cum_signed_alpha + a_cand) <= rec_cap) &&
-                   (cb.cum_abs_alpha + aa <= 4.0 * rec_cap) &&
-                   (cb.cum_sq_alpha + a_cand * a_cand <= 1.25 * rec_cap * rec_cap);
+            return cf_alpha_prospective_reason(cb.cum_abs_alpha, cb.cum_signed_alpha, cb.cum_sq_alpha,
+                                               cb.headroom_recal_used, a_cand, rec_cap,
+                                               pc.meta.has_gas != 0, pc.mode) == CF_ALPHA_OK;
         };
         /* Try Mode 2 KDK at 1x, then 2x/4x refinement if needed to fit remaining collisionless headroom */
         const int mults[3] = {1, 2, 4};
@@ -3375,7 +3383,9 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
     return need_force_rerun;
 }
 
-static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool is_topo)
+/* Returns true iff any open pocket was closed or elapsed-recovered (so callers such as the
+ * pre-restart hook can collectively refresh gravity & source-free hydro before serialization!). */
+static bool cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool is_topo)
 {
     (void)next_topo_epoch;
     /* Clear any pending side-effect-free native-MFM gas shadow windows on drain so snapshots/restarts
@@ -3388,11 +3398,16 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
             g_cf_pockets[r].shadow_m1_pred.clear();
         }
     }
-    if(g_cf_open_count == 0) {return;}
-    /* Before a scheduled snapshot write (!is_topo), commit any pocket whose endpoint matches
+    if(g_cf_open_count == 0) {return false;}
+    const int open_before = g_cf_open_count;
+    bool any_advanced = false;
+    /* Before a scheduled snapshot/restart write (!is_topo), commit any pocket whose endpoint matches
      * All.Ti_Current (since run.cc:1455 writes snapshots before run.cc:574 closes due windows). */
-    if(!is_topo) {cf_close_due_windows();}
-    if(g_cf_open_count == 0) {return;}
+    if(!is_topo) {
+        cf_close_due_windows();
+        if(g_cf_open_count < open_before) {any_advanced = true;}
+    }
+    if(g_cf_open_count == 0) {return any_advanced;}
     bool any_restored = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
@@ -3406,7 +3421,8 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
                 if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                     cf_fatal_recovery_stop("ml_superstep:cf_snap_mode1", "ml_superstep core-flow: fatal snapshot interrupt restore");
                 }
-                cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_snap_m1_recover", false, false, /*refresh_active_list=*/false);
+                const bool did_rec = cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_snap_m1_recover", false, false, /*refresh_active_list=*/false);
+                if(did_rec) {any_advanced = true;}
                 cf_clear_pocket_flags(&pc, /*clear_closing=*/true, /*clear_cooling=*/true);
                 any_restored = true;
             }
@@ -3424,6 +3440,7 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
                 pc, "ml_superstep:cf_drain_cls_recover",
                 /*arm_closing_if_recovered=*/is_topo, /*arm_cooling_if_recovered=*/is_topo,
                 /*refresh_active_list=*/false);
+            if(did_rec) {any_advanced = true;}
             cf_clear_pocket_flags(&pc, /*clear_closing=*/!(is_topo && did_rec),
                                   /*clear_cooling=*/!(is_topo && did_rec));
             any_restored = true;
@@ -3434,6 +3451,7 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
         make_list_of_active_particles();
     }
     gpu_particles_arena_invalidate();
+    return any_advanced;
 }
 
 static inline int cf_maybe_promote_bin(int i, int native_bin)
