@@ -89,12 +89,34 @@ void compute_finitevol_faces(
 #if defined(COOLING) || (SLOPE_LIMITER_TOLERANCE == 0)
     if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) {wt_i = wt_j = 2.*V_i*V_j / (V_i + V_j);}
 #else
-    if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.50) {wt_i = wt_j = (V_i*Particle_Size_j + V_j*Particle_Size_i) / (Particle_Size_i + Particle_Size_j);}
+    if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.50) {
+#if (NUMDIMS == 3)
+        double A_i = Particle_Size_i * Particle_Size_i, A_j = Particle_Size_j * Particle_Size_j;
+#elif (NUMDIMS == 2)
+        double A_i = Particle_Size_i, A_j = Particle_Size_j;
+#else
+        double A_i = 1.0, A_j = 1.0;
 #endif
-#elif defined(GALSF)
-    /* centred (linearly interpolated) face only in extreme discontinuities of cell size, between cells not inside each other's kernels */
-    if((log(DMAX(V_i, V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) && ((kernel.wk_i == 0) || (kernel.wk_j == 0))) {
-        wt_i = wt_j = (V_i*Particle_Size_j + V_j*Particle_Size_i) / (Particle_Size_i + Particle_Size_j);
+        wt_i = wt_j = (V_i * A_j + V_j * A_i) / (A_i + A_j);
+    }
+#endif
+#else
+    /* nonlinear area-weighted disparity limiter for extreme cell-size contrasts (|ln(V_i/V_j)|/D > 1.25, i.e. L_max/L_min > ~3.49):
+       Lanson-Vila weights assume |grad h| << 1; for h_i >> h_j, linear-length weighting (V_i L_j + V_j L_i)/(L_i + L_j) still scales
+       as L_i^(D-1) L_j so |A_ij| ~ wt/L_i ~ O(h_i h_j) >> O(h_j^2) in 3D. Weighting by A_k = L_k^(D-1) gives wt -> L_i L_j^(D-1),
+       bounding |A_ij| to O(h_j^(D-1)) (= O(h_j^2) in 3D, identical to linear-length in 2D, exact in 1D) without collapsing to
+       O(h_j^3/h_i) -> 0 as the old kernel-weighted form did. Limiting only the larger side keeps the smaller cell's weight at V_small,
+       preserves exact antisymmetry (A_ji = -A_ij), and avoids any discontinuity at kernel.wk == 0 for mutual-kernel extreme contrasts. */
+    if(log(DMAX(V_i, V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) {
+#if (NUMDIMS == 3)
+        double A_i = Particle_Size_i * Particle_Size_i, A_j = Particle_Size_j * Particle_Size_j;
+#elif (NUMDIMS == 2)
+        double A_i = Particle_Size_i, A_j = Particle_Size_j;
+#else
+        double A_i = 1.0, A_j = 1.0;
+#endif
+        double w_area = (V_i * A_j + V_j * A_i) / (A_i + A_j);
+        if(V_i > V_j) { wt_i = w_area; } else { wt_j = w_area; }
     }
 #endif
 #ifdef GENERAL_RELATIVITY
