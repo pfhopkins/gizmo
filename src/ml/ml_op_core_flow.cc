@@ -406,8 +406,12 @@ static MlCfGridParams ml_cf_build_grid_and_upload(MlCfDevWs &ws,
         }
         hs.push_back(std::max(1.0e-12, all_mem[(size_t)i].h));
     }
-    std::sort(hs.begin(), hs.end());
-    const double h95 = hs.empty() ? (0.1 * meta.r_cut) : hs[(size_t)((95 * (int)hs.size()) / 100)];
+    double h95 = 0.1 * meta.r_cut;
+    if(!hs.empty()) {
+        const size_t k95 = (size_t)((95 * (int)hs.size()) / 100);
+        std::nth_element(hs.begin(), hs.begin() + (std::ptrdiff_t)k95, hs.end());
+        h95 = hs[k95];
+    }
     double ext_max = 1.0e-6;
     for(int d = 0; d < 3; d++) {
         const double ex = bmax[d] - bmin[d];
@@ -1067,6 +1071,9 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     }
 
     const double max_disp = 0.65 * ml_cf_fmax(1.0e-6, meta.r_cut);
+    const double dcom0 = meta.v_com[0] * dt_w + 0.5 * meta.a_com[0] * dt_w * dt_w;
+    const double dcom1 = meta.v_com[1] * dt_w + 0.5 * meta.a_com[1] * dt_w * dt_w;
+    const double dcom2 = meta.v_com[2] * dt_w + 0.5 * meta.a_com[2] * dt_w * dt_w;
     Kokkos::parallel_for("ml_cf_kdk_pack", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
         KOKKOS_LAMBDA(const int i) {
             const MlCfMemberState mi = d_mem(i);
@@ -1080,7 +1087,10 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             o.u1             = u_final;
             o.rho1           = d_rho(i);
             o.du_cool_signed = du_cool;
-            double dx = o.x1[0] - mi.x[0], dy = o.x1[1] - mi.x[1], dz = o.x1[2] - mi.x[2];
+            /* Galilean-invariant moving-frame internal displacement gate (invariant under uniform V_boost) */
+            double dx = (o.x1[0] - mi.x[0]) - dcom0;
+            double dy = (o.x1[1] - mi.x[1]) - dcom1;
+            double dz = (o.x1[2] - mi.x[2]) - dcom2;
             ml_cf_wrap_delta(dx, dy, dz, bx, by, bz);
             const double disp2 = dx*dx + dy*dy + dz*dz;
             o.ok = (isfinite(o.x1[0]) && isfinite(o.x1[1]) && isfinite(o.x1[2]) &&
@@ -1109,6 +1119,10 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
     auto d_duc   = ws.d_duc;
     auto d_out   = ws.d_out;
     const double vc0 = meta.v_com[0], vc1 = meta.v_com[1], vc2 = meta.v_com[2];
+    const double dcom0 = meta.v_com[0] * dt_w + 0.5 * meta.a_com[0] * dt_w * dt_w;
+    const double dcom1 = meta.v_com[1] * dt_w + 0.5 * meta.a_com[1] * dt_w * dt_w;
+    const double dcom2 = meta.v_com[2] * dt_w + 0.5 * meta.a_com[2] * dt_w * dt_w;
+    const double bx = meta.box_L[0], by = meta.box_L[1], bz = meta.box_L[2];
 
     Kokkos::parallel_for("ml_cf_propose_o1", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
         KOKKOS_LAMBDA(const int i) {
@@ -1194,8 +1208,12 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                 rho1 = rho_base * exp(ml_cf_clamp(dln_rho, -2.0, 2.0));
             }
 
-            /* Safety displacement bound: reject unphysical jumps > 0.65 * r_cut */
-            const double disp2 = (x1[0]-mi.x[0])*(x1[0]-mi.x[0]) + (x1[1]-mi.x[1])*(x1[1]-mi.x[1]) + (x1[2]-mi.x[2])*(x1[2]-mi.x[2]);
+            /* Galilean-invariant moving-frame displacement bound: reject internal jumps > 0.65 * r_cut */
+            double dx_int = (x1[0] - mi.x[0]) - dcom0;
+            double dy_int = (x1[1] - mi.x[1]) - dcom1;
+            double dz_int = (x1[2] - mi.x[2]) - dcom2;
+            ml_cf_wrap_delta(dx_int, dy_int, dz_int, bx, by, bz);
+            const double disp2 = dx_int*dx_int + dy_int*dy_int + dz_int*dz_int;
             const double max_disp = 0.65 * ml_cf_fmax(1.0e-6, meta.r_cut);
             const bool ok_i = isfinite(x1[0]) && isfinite(x1[1]) && isfinite(x1[2]) &&
                               isfinite(v1[0]) && isfinite(v1[1]) && isfinite(v1[2]) &&
@@ -1580,9 +1598,10 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
                 !std::isfinite(o.rho1) || !(o.rho1 > 0.0))) {
                 return false;
             }
-            double dx = o.x1[0] - all_mem[(size_t)i].x[0];
-            double dy = o.x1[1] - all_mem[(size_t)i].x[1];
-            double dz = o.x1[2] - all_mem[(size_t)i].x[2];
+            /* Galilean-invariant moving-frame internal displacement bound (matches KDK & O(1) gates) */
+            double dx = (o.x1[0] - all_mem[(size_t)i].x[0]) - (xc1_tgt[0] - xc0[0]);
+            double dy = (o.x1[1] - all_mem[(size_t)i].x[1]) - (xc1_tgt[1] - xc0[1]);
+            double dz = (o.x1[2] - all_mem[(size_t)i].x[2]) - (xc1_tgt[2] - xc0[2]);
             ml_cf_wrap_delta(dx, dy, dz, bx, by, bz);
             if(dx*dx + dy*dy + dz*dz > max_disp2) {return false;}
         }
@@ -2441,6 +2460,35 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             if(!(m1_err < 0.5 * m3_err) || !(dP_err < 1.0e-12) || !(dL_err < 1.0e-12) ||
                !(dE_err < 1.0e-12) || !(cool_u_rel < 0.10)) {
                 ok = 0;
+            }
+            /* Test B3b: Large uniform Galilean boost (|V_boost|*dt_cal >> 0.65*r_cut) MUST preserve
+             * BOTH admission AND endpoint equivariance across Modes 1 and 3! */
+            const double v_boost[3] = {1000.0, -750.0, 500.0};
+            std::vector<MlCfMemberState> loc0_b = loc0;
+            for(auto &s : loc0_b) {
+                for(int d = 0; d < 3; d++) {s.v[d] += v_boost[d];}
+            }
+            MlCfPocketMeta meta_b = meta;
+            for(int d = 0; d < 3; d++) {meta_b.v_com[d] += v_boost[d];}
+            std::vector<MlCfMemberOut> out_m1_b(loc0.size()), out_m3_b(loc0.size());
+            if(!ml_op_core_flow_propose_collective(comm, 1, meta_b, dt_cal, loc0_b.data(), (int)loc0_b.size(),
+                                                   loc_ubase.data(), loc_duc.data(), out_m1_b.data()) ||
+               !ml_op_core_flow_propose_collective(comm, 3, meta_b, dt_cal, loc0_b.data(), (int)loc0_b.size(),
+                                                   loc_ubase.data(), loc_duc.data(), out_m3_b.data())) {
+                ok = 0;
+            } else {
+                double max_b_err = 0.0;
+                for(size_t k = 0; k < loc0.size(); k++) {
+                    for(int d = 0; d < 3; d++) {
+                        max_b_err = std::max(max_b_err, std::fabs(out_m1_b[k].x1[d] - (out_m1[k].x1[d] + v_boost[d] * dt_cal)));
+                        max_b_err = std::max(max_b_err, std::fabs(out_m1_b[k].v1[d] - (out_m1[k].v1[d] + v_boost[d])));
+                        max_b_err = std::max(max_b_err, std::fabs(out_m3_b[k].x1[d] - (out_m3[k].x1[d] + v_boost[d] * dt_cal)));
+                        max_b_err = std::max(max_b_err, std::fabs(out_m3_b[k].v1[d] - (out_m3[k].v1[d] + v_boost[d])));
+                    }
+                }
+                double glob_b_err = 0.0;
+                MPI_Allreduce(&max_b_err, &glob_b_err, 1, MPI_DOUBLE, MPI_MAX, comm);
+                if(!(glob_b_err < 1.0e-8)) {ok = 0;}
             }
         }
     }

@@ -1021,7 +1021,9 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                                      const int *p_idx, int ng,
                                      const double *u0_g, const double *u_adiab_g,
                                      double dt_w, double gamma_gas,
-                                     double *u1_out, double *duc_out, double *ne1_out)
+                                     double *u1_out, double *duc_out, double *ne1_out,
+                                     const double *rho0_override_opt,
+                                     const double *ne0_override_opt)
 {
     if(ng <= 0) {return true;}
     const double u_min = std::max(1.0e-30, (double)All.MinEgySpec);
@@ -1029,8 +1031,8 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
     std::vector<double> rho0((size_t)ng, 1.0), ne0((size_t)ng, 0.0);
     for(int g = 0; g < ng; g++) {
         const int i = p_idx[g];
-        rho0[(size_t)g] = std::max(1.0e-30, (double)CellP[i].Density);
-        ne0[(size_t)g]  = std::max(0.0, (double)CellP[i].Ne);
+        rho0[(size_t)g] = std::max(1.0e-30, rho0_override_opt ? rho0_override_opt[g] : (double)CellP[i].Density);
+        ne0[(size_t)g]  = std::max(0.0,     ne0_override_opt  ? ne0_override_opt[g]  : (double)CellP[i].Ne);
     }
 
     if(!use_neural) {

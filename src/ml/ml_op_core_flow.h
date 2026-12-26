@@ -61,6 +61,7 @@ struct MlCfMemberState {
     double eps_grav  = 0.0; /* Plummer-equivalent gravity softening; <=0 falls back to h in kernels (cf_build_member_state sets ForceSoftening_KernelRadius/2.8) */
     double dtu_hyd   = 0.0;
     double cs        = 0.0;
+    double ne        = 0.0;
     double Z_met     = 0.0;
     double dt_loc    = 0.0;
     int    is_gas    = 0;

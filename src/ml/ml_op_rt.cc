@@ -831,6 +831,14 @@ static void ml_rt_hook_after_solve_dev(void *ctx_ptr, const RtImplicitDevView *d
                 ctx->release_win_lease();
                 if(keep_warm_out) {*keep_warm_out = false;}
             }
+        } else {
+            /* Collective warm prediction failed on the scheduled validation step: disable warm
+             * starts for the remainder of this window and leave generation pending validation for
+             * the next window so later macro-steps cannot warm-start an unvalidated generation. */
+            ctx->win_used_warm     = false;
+            ctx->win_warm_disabled = true;
+            ctx->release_win_lease();
+            if(keep_warm_out) {*keep_warm_out = false;}
         }
     } else {
         ctx->win_pred_fresh = false;

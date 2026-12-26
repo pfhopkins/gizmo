@@ -408,6 +408,11 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
         ms.u       = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
         ms.dtu_hyd = ss_lookup_pre_cool_hydro_dtu(i);
         ms.cs      = std::sqrt(std::max(1.0e-30, (CF_GAS_GAMMA - 1.0) * CF_GAS_GAMMA * ms.u));
+#ifdef COOLING
+        ms.ne      = std::max(0.0, (double)CellP[i].Ne);
+#else
+        ms.ne      = 0.0;
+#endif
 #ifdef METALS
         ms.Z_met   = (double)P[i].Metallicity[0];
 #else
@@ -937,6 +942,7 @@ struct CfSpatialGrid {
     long long last_sync_step = -1;
     bool      force_rebuild  = true;
     double    v_max_loc      = 0.0;
+    double    h_gas_max_loc  = 0.0;
     double    cell_w_min     = 1.0;
     double    gmin[3]        = {0.0, 0.0, 0.0};
     double    inv_w[3]       = {1.0, 1.0, 1.0};
@@ -970,6 +976,10 @@ struct CfSpatialGrid {
         if(i < 0 || i >= built_n || i >= NumPart || (int)cell.size() != built_n) {return;}
         const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
         if(std::isfinite(v2) && v2 > v_max_loc * v_max_loc) {v_max_loc = std::sqrt(v2);}
+        if(P[i].Type == 0) {
+            const double hk = (double)P[i].KernelRadius;
+            if(std::isfinite(hk) && hk > h_gas_max_loc) {h_gas_max_loc = hk;}
+        }
         double pos_c[3];
         cf_current_pos_wrapped(i, pos_c);
         const int c_old = cell[(size_t)i];
@@ -1021,6 +1031,7 @@ struct CfSpatialGrid {
             force_rebuild  = false;
             pending_ev_spheres.clear();
             v_max_loc      = 0.0;
+            h_gas_max_loc  = 0.0;
             if(NumPart <= 0) {return true;}
 #ifdef BOX_PERIODIC
             gmin[0] = 0.0; gmin[1] = 0.0; gmin[2] = 0.0;
@@ -1049,9 +1060,14 @@ struct CfSpatialGrid {
             }
 #endif
             double v2_max = 0.0;
+            double h_gmax = 0.0;
             for(int i = 0; i < NumPart; i++) {
                 const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
                 if(std::isfinite(v2) && v2 > v2_max) {v2_max = v2;}
+                if(P[i].Type == 0) {
+                    const double hk = (double)P[i].KernelRadius;
+                    if(std::isfinite(hk) && hk > h_gmax) {h_gmax = hk;}
+                }
                 double pos_c[3];
                 cf_current_pos_wrapped(i, pos_c);
                 const int c = cell_of_pos(pos_c[0], pos_c[1], pos_c[2]);
@@ -1062,7 +1078,8 @@ struct CfSpatialGrid {
                 if(h >= 0) {prev[(size_t)h] = i;}
                 head[(size_t)c] = i;
             }
-            v_max_loc = std::sqrt(v2_max);
+            v_max_loc     = std::sqrt(v2_max);
+            h_gas_max_loc = h_gmax;
             return true;
         }
         /* Incremental O(N_active) relink for active particles and any local discrete-event spheres */
@@ -1259,7 +1276,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 open_map.reserve(pc.cal_open_states.size() * 2u + 8u);
                 for(size_t k = 0; k < pc.cal_open_states.size(); k++) {open_map[pc.cal_open_states[k].key] = k;}
                 std::vector<int> g_pos, g_idx;
-                std::vector<double> u0_v, ua_v;
+                std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
                 for(size_t k = 0; k < end_loc.size(); k++) {
                     if(!end_loc[k].is_gas) {continue;}
                     auto it = open_map.find(end_loc[k].key);
@@ -1270,12 +1287,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     g_idx.push_back(end_pidx[k]);
                     u0_v.push_back(s0.u);
                     ua_v.push_back(ml_cf_thermal_baseline(s0.u, s0.dtu_hyd, dtk_k, (double)All.MinEgySpec));
+                    rho0_v.push_back(s0.rho);
+                    ne0_v.push_back(s0.ne);
                 }
                 if(!g_idx.empty()) {
                     std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
                     if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
                                                        u0_v.data(), ua_v.data(), dt_actual, CF_GAS_GAMMA,
-                                                       u1_v.data(), dc_v.data(), ne_v.data())) {
+                                                       u1_v.data(), dc_v.data(), ne_v.data(),
+                                                       rho0_v.data(), ne0_v.data())) {
                         for(size_t g = 0; g < g_idx.size(); g++) {cal_ub[(size_t)g_pos[g]] = u1_v[g];}
                     } else {
                         cal_cool_ok_loc = 0;
@@ -1440,14 +1460,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             continue;
         }
         const double r_cut = r_cands[best_s];
-        const double h_collar_max = glob_s_hcol[best_s];
-        const int glob_min_col_best = (glob_s_min_col[best_s] < TIMEBINS) ? glob_s_min_col[best_s] : glob_max_b;
+        double h_collar_max = glob_s_hcol[best_s];
+        int glob_min_col_best = (glob_s_min_col[best_s] < TIMEBINS) ? glob_s_min_col[best_s] : glob_max_b;
 
         /* Gather pocket member indices & COM moments inside chosen r_cut via O(M_pocket) spatial query */
         std::vector<int> loc_idx;
         double loc_m[10] = {0.0}, glob_m[10] = {0.0};
         int loc_cnts[3] = {0, 0, 0}, glob_cnts[3] = {0, 0, 0}; /* [n_in, n_gas, n_inact] */
         int loc_min_in = TIMEBINS;
+        double loc_h_in_max = 0.0;
         g_cf_spatial_grid.for_each_in_range(seed_x, r_cut, [&](int i) {
             double pos_c[3];
             cf_current_pos(i, pos_c);
@@ -1459,7 +1480,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 if(act_bin_by_p[i] >= 0 && !ml_superstep_is_inflight_member(i)) {
                     loc_idx.push_back(i);
                     loc_cnts[0]++;
-                    if(P[i].Type == 0) {loc_cnts[1]++;}
+                    if(P[i].Type == 0) {
+                        loc_cnts[1]++;
+                        const double hki = std::max(0.0, (double)P[i].KernelRadius);
+                        if(hki > loc_h_in_max) {loc_h_in_max = hki;}
+                    }
                     if(b < loc_min_in) {loc_min_in = b;}
                     const double m = (double)P[i].Mass;
                     const double ah0 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[0] : 0.0;
@@ -1480,6 +1505,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         MPI_Allreduce(loc_cnts, glob_cnts, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         int glob_min_in = TIMEBINS;
         MPI_Allreduce(&loc_min_in, &glob_min_in, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        double glob_h_in_max = 0.0;
+        MPI_Allreduce(&loc_h_in_max, &glob_h_in_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
         /* Record zone in exclusion list so subsequent rounds scan beyond it even if ineligible */
         excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
@@ -1497,6 +1524,55 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             MPI_Allreduce(&loc_dil_bad, &glob_dil_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
             if(glob_dil_bad) {continue;}
         }
+
+        const double v_com_pre[3] = {glob_m[4] / glob_m[0], glob_m[5] / glob_m[0], glob_m[6] / glob_m[0]};
+        double loc_v2[2] = {0.0, 0.0}; /* [0]=outer member |v-v_com|, [1]=exterior collar gas |v-v_com| */
+        int has_bndry_collar_exact = (h_collar_max > 0.0) ? 1 : 0;
+        if(glob_cnts[1] > 0) {
+            /* Exact native symmetric hydro reach check across ALL exterior gas cells (active AND inactive!)
+             * matching src/hydro/hydro_force_loop.h: r_ij <= max(h_i, h_j). Uses rank-local h_gas_max_loc
+             * upper bound so NO distant large-KernelRadius inactive neighbor can evade collar detection,
+             * boundary flux accounting, exterior speed margin, or b_cut clamping. */
+            const double r_sym_search = std::max(1.5 * r_cut, r_cut + std::max(glob_h_in_max, g_cf_spatial_grid.h_gas_max_loc));
+            double loc_hcol_exact = h_collar_max;
+            int loc_has_ext = (h_collar_max > 0.0) ? 1 : 0;
+            int loc_min_col_sym = glob_min_col_best;
+            g_cf_spatial_grid.for_each_in_range(seed_x, r_sym_search, [&](int j) {
+                if(P[j].Type != 0 || !(P[j].Mass > 0.0)) {return;}
+                double pos_j[3];
+                cf_current_pos(j, pos_j);
+                double dx = pos_j[0] - seed_x[0], dy = pos_j[1] - seed_x[1], dz = pos_j[2] - seed_x[2];
+                cf_wrap_delta(dx, dy, dz);
+                const double r_j = std::sqrt(dx*dx + dy*dy + dz*dz);
+                if(r_j <= r_cut) {return;}
+                const double hj = std::max(0.0, (double)P[j].KernelRadius);
+                const bool sym_touch = (r_j <= r_cut + std::max(hj, glob_h_in_max));
+                if(sym_touch || r_j <= 1.5 * r_cut) {
+                    const double dvx = (double)P[j].Vel[0] - v_com_pre[0];
+                    const double dvy = (double)P[j].Vel[1] - v_com_pre[1];
+                    const double dvz = (double)P[j].Vel[2] - v_com_pre[2];
+                    const double vm  = std::sqrt(dvx*dvx + dvy*dvy + dvz*dvz);
+                    if(vm > loc_v2[1]) {loc_v2[1] = vm;}
+                }
+                if(sym_touch) {
+                    loc_has_ext = 1;
+                    if(hj > loc_hcol_exact) {loc_hcol_exact = hj;}
+                    const int bj = (act_bin_by_p[j] >= 0) ? act_bin_by_p[j] : (int)P[j].TimeBin;
+                    if(bj < loc_min_col_sym) {loc_min_col_sym = bj;}
+                }
+            });
+            int glob_has_ext = 0, glob_min_col_sym = TIMEBINS;
+            double glob_hcol_exact = 0.0;
+            MPI_Allreduce(&loc_has_ext,     &glob_has_ext,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+            MPI_Allreduce(&loc_hcol_exact,  &glob_hcol_exact,  1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            MPI_Allreduce(&loc_min_col_sym, &glob_min_col_sym, 1, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
+            if(glob_has_ext) {
+                has_bndry_collar_exact = 1;
+                if(glob_hcol_exact > h_collar_max) {h_collar_max = glob_hcol_exact;}
+                if(glob_min_col_sym < glob_min_col_best) {glob_min_col_best = glob_min_col_sym;}
+            }
+        }
+
         int b_cut = std::min(glob_min_col_best, glob_min_in + std::min(g_ml_superstep_max_jump_param, 12));
         if(b_cut <= glob_min_in + 1) {continue;}
         const integertime ti_cap = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE)
@@ -1522,7 +1598,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pm.G_const     = (double)All.G;
 #endif
         pm.has_gas          = (glob_cnts[1] > 0) ? 1 : 0;
-        pm.has_bndry_collar = (h_collar_max > 0.0) ? 1 : 0;
+        pm.has_bndry_collar = has_bndry_collar_exact;
 #ifdef COOLING
         pm.use_cooling = 1;
 #endif
@@ -1540,13 +1616,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #endif
         for(int d = 0; d < 3; d++) {
             pm.x_com[d] = seed_x[d] + glob_m[1 + d] / glob_m[0];
-            pm.v_com[d] = glob_m[4 + d] / glob_m[0];
+            pm.v_com[d] = v_com_pre[d];
             pm.a_com[d] = glob_m[7 + d] / glob_m[0];
         }
 
         std::vector<MlCfMemberState> loc_states(loc_idx.size());
         std::vector<MlParticleKey>   loc_keys(loc_idx.size());
-        double loc_v2[2] = {0.0, 0.0}; /* [0]=outer member |v-v_com|, [1]=exterior collar gas |v-v_com| */
         for(size_t k = 0; k < loc_idx.size(); k++) {
             cf_build_member_state(loc_idx[k], act_bin_by_p, loc_states[k]);
             loc_keys[k] = loc_states[k].key;
@@ -1560,22 +1635,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 if(vm > loc_v2[0]) {loc_v2[0] = vm;}
             }
         }
-        /* Galilean-invariant exterior collar relative speed |v_j - v_com| over (r_cut, 1.5*r_cut] */
-        g_cf_spatial_grid.for_each_in_range(seed_x, 1.5 * r_cut, [&](int i) {
-            if(P[i].Type != 0 || !(P[i].Mass > 0.0)) {return;}
-            double pos_c[3];
-            cf_current_pos(i, pos_c);
-            double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
-            cf_wrap_delta(dx, dy, dz);
-            const double r2 = dx*dx + dy*dy + dz*dz;
-            if(r2 > r_cut * r_cut && r2 <= 2.25 * r_cut * r_cut) {
-                const double dvx = (double)P[i].Vel[0] - pm.v_com[0];
-                const double dvy = (double)P[i].Vel[1] - pm.v_com[1];
-                const double dvz = (double)P[i].Vel[2] - pm.v_com[2];
-                const double vm  = std::sqrt(dvx*dvx + dvy*dvy + dvz*dvz);
-                if(vm > loc_v2[1]) {loc_v2[1] = vm;}
-            }
-        });
         double glob_v2[2] = {0.0, 0.0};
         MPI_Allreduce(loc_v2, glob_v2, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         auto mark_bndry_for_dt = [&](double dt_win) {
@@ -1689,7 +1748,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #if defined(COOLING) && !defined(RADTRANSFER)
             if(pm.has_gas) {
                 std::vector<int> g_idx, g_pos;
-                std::vector<double> u0_v, ua_v;
+                std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
                 for(size_t k = 0; k < loc_idx.size(); k++) {
                     if(loc_states[k].is_gas) {
                         const double dtk_k = ml_cf_eval_dt_kick(loc_states[k], v_sc_prop, dt_eval);
@@ -1698,13 +1757,16 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                         u0_v.push_back(loc_states[k].u);
                         ua_v.push_back(ml_cf_thermal_baseline(loc_states[k].u, loc_states[k].dtu_hyd,
                                                               dtk_k, (double)All.MinEgySpec));
+                        rho0_v.push_back(loc_states[k].rho);
+                        ne0_v.push_back(loc_states[k].ne);
                     }
                 }
                 if(!g_idx.empty()) {
                     std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
                     if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
                                                        u0_v.data(), ua_v.data(), dt_eval, CF_GAS_GAMMA,
-                                                       u1_v.data(), dc_v.data(), ne_v.data())) {
+                                                       u1_v.data(), dc_v.data(), ne_v.data(),
+                                                       rho0_v.data(), ne0_v.data())) {
                         for(size_t g = 0; g < g_idx.size(); g++) {
                             loc_ub[(size_t)g_pos[g]]  = u1_v[g];
                             loc_duc[(size_t)g_pos[g]] = dc_v[g];
@@ -2401,6 +2463,20 @@ static void cf_close_due_windows(void)
                     const double rj = cf_wrapped_dist(pj, xc1);
                     const double hj_2x = 2.0 * std::max(0.0, (double)P[j].KernelRadius);
                     if(rj <= glob_ienv[0] + std::max(hj_2x, glob_ienv[1])) {loc_ic = 1; break;}
+                }
+                /* Also check inactive exterior gas cells in local spatial grid against interior members
+                 * (native symmetric reach max(h_j, h_int)), so a drifted inactive cell cannot evade closing. */
+                if(!loc_ic && g_cf_spatial_grid.built_n == NumPart) {
+                    const double r_inact_chk = glob_ienv[0] + std::max(glob_ienv[1], g_cf_spatial_grid.h_gas_max_loc);
+                    g_cf_spatial_grid.for_each_in_range(xc1, r_inact_chk, [&](int j) {
+                        if(loc_ic || j < 0 || j >= NumPart || P[j].Type != 0 || !(P[j].Mass > 0.0)) {return;}
+                        if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {return;}
+                        double pj[3];
+                        cf_current_pos(j, pj);
+                        const double rj = cf_wrapped_dist(pj, xc1);
+                        const double hj = std::max(0.0, (double)P[j].KernelRadius);
+                        if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {loc_ic = 1;}
+                    });
                 }
             }
             MPI_Allreduce(&loc_ic, &glob_int_contact, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
