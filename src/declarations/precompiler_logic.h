@@ -33,6 +33,45 @@
 #define HYDRO_EXACT_FACE_CLOSURE /* the dual-moment closure is built on the exact zeroth-moment closure */
 #endif
 
+/* ----- periodic Cartesian pseudospectral Euler hydrodynamics (hydro/pseudospectral_hydro.h) -----
+ * Early block: defaults and auto-enables needed before default hydro/mesh/timestep blocks run.
+ * Full physics compatibility checks live at the end of this file after all auto-enable blocks. */
+#ifdef HYDRO_PSEUDOSPECTRAL
+#if defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)
+#error "HYDRO_PSEUDOSPECTRAL cannot be combined with HYDRO_MESHLESS_FINITE_MASS or SPH hydro solvers"
+#endif
+#if defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION != 0)
+#error "HYDRO_PSEUDOSPECTRAL requires a static Cartesian grid (HYDRO_FIX_MESH_MOTION must be 0 or unset)"
+#endif
+#ifndef HYDRO_REGULAR_GRID
+#define HYDRO_REGULAR_GRID
+#endif
+#ifndef BOX_PERIODIC
+#define BOX_PERIODIC
+#endif
+#ifndef HYDRO_FIX_MESH_MOTION
+#define HYDRO_FIX_MESH_MOTION 0
+#endif
+#ifndef PREVENT_PARTICLE_MERGE_SPLIT
+#define PREVENT_PARTICLE_MERGE_SPLIT
+#endif
+#ifndef FORCE_EQUAL_TIMESTEPS
+#define FORCE_EQUAL_TIMESTEPS
+#endif
+#ifndef HYDRO_PSEUDOSPECTRAL_SPLIT
+#define HYDRO_PSEUDOSPECTRAL_SPLIT 1
+#endif
+#if ((HYDRO_PSEUDOSPECTRAL_SPLIT) != 0) && ((HYDRO_PSEUDOSPECTRAL_SPLIT) != 1)
+#error "HYDRO_PSEUDOSPECTRAL_SPLIT must be 0 (conservative divergence) or 1 (Kennedy-Gruber skew-symmetric split)"
+#endif
+#ifndef HYDRO_PSEUDOSPECTRAL_FILTER
+#define HYDRO_PSEUDOSPECTRAL_FILTER 1
+#endif
+#if ((HYDRO_PSEUDOSPECTRAL_FILTER) < 0) || ((HYDRO_PSEUDOSPECTRAL_FILTER) > 3)
+#error "HYDRO_PSEUDOSPECTRAL_FILTER must be 0 (Nyquist-zeroed), 1 (Hou-Li 36th-order), 2 (Orszag 2/3-rule), or 3 (Hou-Li + 2/3-rule)"
+#endif
+#endif /* HYDRO_PSEUDOSPECTRAL */
+
 /* lock the 'default' hydro mode */
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)) // default solver is not defined
 #if (defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION != 7)) || defined(HYDRO_REGULAR_GRID)
@@ -99,9 +138,11 @@
 /* Direct pairwise-antisymmetric conserved (Mass, Momentum, Kinetic+Thermal Energy)
  * cell update on static regular Cartesian grids. Kept off for MAGNETIC (whose HLLD
  * total-energy flux includes magnetic energy, Powell divB, Dedner cleaning, and
- * non-ideal heating handled by GIZMO's standard MHD path) and GENERAL_RELATIVITY
- * (which runs its own conserved-variable kick/predict). */
-#if HYDRO_REGULAR_GRID_STATIC && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY)
+ * non-ideal heating handled by GIZMO's standard MHD path), GENERAL_RELATIVITY
+ * (which runs its own conserved-variable kick/predict) and HYDRO_PSEUDOSPECTRAL
+ * (which switches on HYDRO_REGULAR_GRID with a fixed mesh but owns the whole grid
+ * update itself; with this 0, HYDRO_REGULAR_GRID_LUNA_RIEMANN is 0 as well). */
+#if HYDRO_REGULAR_GRID_STATIC && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY) && !defined(HYDRO_PSEUDOSPECTRAL)
 #define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 1
 #else
 #define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 0
@@ -2401,6 +2442,9 @@
 #if defined(TURB_DRIVING)
 #error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, and the turbulent driving field is defined in the box frame: the gas would sample a different phase of it after every shift. Use one or the other."
 #endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+#error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, whereas HYDRO_PSEUDOSPECTRAL indexes cells on the fixed Cartesian box grid. Use one or the other."
+#endif
 #if defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
 #error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, which a reflecting or outflow boundary is not invariant under. Use one or the other."
 #endif
@@ -2736,3 +2780,75 @@
 #else
 #define IO_COMPRESS_HDF5_LEVEL 0
 #endif
+
+/* Periodic Cartesian pseudospectral Euler solver (hydro/pseudospectral_hydro.h).
+ * Placed last, AFTER every auto-enable block (EOS_SUBSTELLAR_ISM, COOL_MOLECFRAC_NONEQM,
+ * FIRE_PHYSICS_DEFAULTS, SINGLE_STAR_STARFORGE_DEFAULTS, TURB_DIFF_*, AGS, etc.), so
+ * every derived macro (such as EOS_GENERAL, TURB_DIFFUSION, AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+ * is visible here.
+ *
+ * Supported physics (replicated small-box solver on a static periodic 1D/2D/3D Cartesian mesh):
+ *   - Compressible ideal-gas Euler hydrodynamics with constant adiabatic index EOS_GAMMA > 1
+ *     (or Leray-projected constant-density incompressible Euler with HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE)
+ *   - Optional operator-split Newtonian gravity (self-gravity, PMGRID, GRAVITY_ANALYTIC), compressible mode only
+ *   - Optional operator-split turbulent driving (TURB_DRIVING), purely solenoidal in incompressible mode
+ *   - Optional operator-split primordial cooling (COOLING) in compressible mode only
+ *
+ * HYDRO_PSEUDOSPECTRAL bypasses GIZMO's neighbor-loop density, gradient, Riemann-flux,
+ * diffusion, and feedback pipeline and does not advect passive scalars or magnetic fields.
+ * Every unsupported physics module is refused below. */
+#ifdef HYDRO_PSEUDOSPECTRAL
+#ifdef MAGNETIC
+#error "HYDRO_PSEUDOSPECTRAL supports unmagnetized Euler hydrodynamics only: MAGNETIC (MHD) is not supported"
+#endif
+#ifdef GENERAL_RELATIVITY
+#error "HYDRO_PSEUDOSPECTRAL is Newtonian periodic Euler hydrodynamics only: GENERAL_RELATIVITY is not supported"
+#endif
+#if defined(BOX_SHEARING) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z) || defined(BOX_BND_PARTICLES)
+#error "HYDRO_PSEUDOSPECTRAL requires periodic Cartesian boundaries without fixed boundary particles (incompatible with BOX_SHEARING, BOX_REFLECT_*, BOX_OUTFLOW_*, BOX_BND_PARTICLES)"
+#endif
+#if defined(EOS_GENERAL) || defined(EOS_ELASTIC) || defined(EOS_TILLOTSON) || defined(EOS_HELMHOLTZ) || defined(EOS_ANEOS) || defined(EOS_SUBSTELLAR_ISM) || defined(EOS_GAMMA_VARIABLE) || defined(EOS_TRUELOVE_PRESSURE) || defined(TRUELOVE_CRITERION_PRESSURE) || defined(EOS_GMC_BAROTROPIC) || defined(EOS_ENFORCE_ADIABAT) || defined(EOS_CHEMISTRY_PROVIDES_GAMMA) || defined(HYDRO_MULTIFLUID) || defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+#error "HYDRO_PSEUDOSPECTRAL requires a constant-gamma ideal-gas EOS (incompatible with EOS_GENERAL, EOS_SUBSTELLAR_ISM, COOL_MOLECFRAC_NONEQM, EOS_ELASTIC, EOS_TILLOTSON, EOS_HELMHOLTZ, EOS_ANEOS, EOS_ENFORCE_ADIABAT, EOS_GMC_BAROTROPIC, EOS_TRUELOVE_PRESSURE, HYDRO_MULTIFLUID, COSMIC_RAY_FLUID, COSMIC_RAY_SUBGRID_LEBRON)"
+#endif
+#if defined(HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE) && (defined(COOLING) || defined(COOL_DISK_BETA))
+#error "HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE enforces constant density and overwrites InternalEnergy from the Poisson pressure every step, so COOLING / COOL_DISK_BETA would be lost"
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM) || defined(CHIMES) || defined(COOL_GRACKLE) || defined(SGCHEM) || defined(TWO_TEMPERATURE_PLASMA) || defined(COOL_METAL_LINES_BY_SPECIES) || defined(NUCLEAR_NETWORK)
+#error "HYDRO_PSEUDOSPECTRAL does not advect chemical/nuclear species or non-ideal thermodynamics (incompatible with COOL_MOLECFRAC_NONEQM, CHIMES, COOL_GRACKLE, SGCHEM, TWO_TEMPERATURE_PLASMA, COOL_METAL_LINES_BY_SPECIES, NUCLEAR_NETWORK)"
+#endif
+#if defined(GALSF) || defined(SINK_PARTICLES)
+#error "HYDRO_PSEUDOSPECTRAL bypasses the neighbor-loop density/feedback pipeline and requires a fixed Cartesian grid (incompatible with GALSF and SINK_PARTICLES)"
+#endif
+#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE) || defined(RT_SOURCE_INJECTION)
+#error "HYDRO_PSEUDOSPECTRAL does not couple radiative transfer (incompatible with RADTRANSFER / RT_USE_GRAVTREE / RT_SOURCE_INJECTION)"
+#endif
+#if defined(CONDUCTION) || defined(VISCOSITY) || defined(TURB_DIFFUSION) || defined(TURB_DIFF_DYNAMIC) || defined(SUPER_TIMESTEP_DIFFUSION)
+#error "HYDRO_PSEUDOSPECTRAL bypasses GIZMO's neighbor-loop gradient and diffusion operators (incompatible with CONDUCTION, VISCOSITY, TURB_DIFFUSION, TURB_DIFF_DYNAMIC, SUPER_TIMESTEP_DIFFUSION)"
+#endif
+#if defined(METALS)
+#error "HYDRO_PSEUDOSPECTRAL does not advect passive scalars (incompatible with METALS)"
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+#error "HYDRO_PSEUDOSPECTRAL skips neighbor-loop density/AGS softening calculations (incompatible with ADAPTIVE_GRAVSOFT_FORGAS, ADAPTIVE_GRAVSOFT_FORALL, ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)"
+#endif
+#if defined(ENERGY_ENTROPY_SWITCH_IS_ACTIVE) || defined(FORCE_ENTROPIC_EOS_BELOW) || defined(FREEZE_HYDRO) || defined(HYDRO_GENERATE_TARGET_MESH) || defined(HYDRO_VOLUME_CORRECTIONS) || defined(HYDRO_KERNEL_SURFACE_VOLCORR) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) || defined(HYDRO_PARTITION_UNITY_IMPROVE_FD)
+#error "HYDRO_PSEUDOSPECTRAL replaces the finite-volume hydro loop (incompatible with ENERGY_ENTROPY_SWITCH_IS_ACTIVE, FORCE_ENTROPIC_EOS_BELOW, FREEZE_HYDRO, HYDRO_GENERATE_TARGET_MESH, HYDRO_VOLUME_CORRECTIONS, HYDRO_KERNEL_SURFACE_VOLCORR, HYDRO_EXPLICITLY_INTEGRATE_VOLUME, HYDRO_PARTITION_UNITY_IMPROVE_FD)"
+#endif
+#if defined(GRAIN_FLUID) || defined(PIC_MHD) || defined(CBE_INTEGRATOR) || defined(DM_FUZZY) || defined(DM_HEATING) || defined(DM_SIDM)
+#error "HYDRO_PSEUDOSPECTRAL is incompatible with GRAIN_FLUID, PIC_MHD, CBE_INTEGRATOR, DM_FUZZY, DM_HEATING, and DM_SIDM"
+#endif
+#if defined(FOF) || defined(SUBFIND)
+#error "HYDRO_PSEUDOSPECTRAL cannot run the group finder (FOF, SUBFIND): it runs inside savepositions() while a mid-step snapshot's temporary state is installed and can move particles between slots, and the state is restored by slot afterwards"
+#endif
+/* Incompressible mode: the velocity is Leray-projected inside the spectral advance, but the gravity and driving
+ * half-kicks around it add the raw force, so a force with a gradient part would leave a divergent velocity at
+ * every sync point (snapshots and restart files), and the recovered pressure would miss the balancing term.
+ * Self-gravity of a constant-density periodic box vanishes, and an analytic potential only adds a hydrostatic
+ * pressure, so these are refused. TURB_DRIVING is allowed only with purely solenoidal driving
+ * (ST_SolWeight = 1), checked at start-up in gizmo_pseudospectral_init. */
+#if defined(HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE) && (!defined(SELFGRAVITY_OFF) || defined(GRAVITY_ANALYTIC) || defined(PMGRID))
+#error "HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE requires SELFGRAVITY_OFF and no GRAVITY_ANALYTIC or PMGRID: the gravity kicks are not projected and would leave a divergent velocity"
+#endif
+#elif defined(HYDRO_PSEUDOSPECTRAL_SPLIT) || defined(HYDRO_PSEUDOSPECTRAL_FILTER) || defined(HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE)
+#error "HYDRO_PSEUDOSPECTRAL_SPLIT, HYDRO_PSEUDOSPECTRAL_FILTER, and HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE require HYDRO_PSEUDOSPECTRAL"
+#endif /* HYDRO_PSEUDOSPECTRAL late compatibility gate */

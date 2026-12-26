@@ -777,7 +777,7 @@ void begrun(void)
        * the way in and would otherwise look as though they had been applied. */
       report_parameters_a_restart_cannot_change(&all);
 
-#ifdef HYDRO_REGULAR_GRID
+#if defined(HYDRO_REGULAR_GRID) && !defined(HYDRO_PSEUDOSPECTRAL) /* the pseudospectral grid is restored with All */
       /* Refresh grid spacing, cell volume, and compact kernel radius from the
        * restored lattice so changing HYDRO_REGULAR_GRID_LIMITER across a binary
        * restart never leaves a stale RegularGridKernelRadius or P[].KernelRadius. */
@@ -4438,6 +4438,9 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
       All.Timebase_interval *= 2.0;
       ti_end /= 2;
       All.Ti_Current /= 2;
+#ifdef HYDRO_PSEUDOSPECTRAL
+      All.Pseudospectral_Ti_Current /= 2;
+#endif
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
       All.Ti_Photoion /= 2;
       for(i = 0; i < N_gas; i++) {CellP[i].PhotoionizedUntil = CellP[i].PhotoionizedUntil / 2 + (CellP[i].PhotoionizedUntil & 1);} /* rounded up: a valid mark stays valid */
