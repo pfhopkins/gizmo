@@ -519,10 +519,15 @@ void ml_cf_build_features_dev(const MlCfMemberState &m, const MlCfNgbSummary &ns
     const double at_mag = sqrt(a_tot[0]*a_tot[0] + a_tot[1]*a_tot[1] + a_tot[2]*a_tot[2]);
     const double dt_loc = ml_cf_fmax(1.0e-30, m.dt_loc > 0.0 ? m.dt_loc : (0.1 * dt_w));
     const double tau    = ml_cf_clamp(log(ml_cf_fmax(1.0e-6, dt_w / dt_loc)), -4.0, 12.0);
-    const double div_dt = ml_cf_clamp(ns.divv * dt_w, -4.0, 4.0);
+    /* Local dynamical saturation time: dt_kick == dt_w for dt_w << tau_dyn (exact 2nd-order
+     * ballistic baseline & unit-test accuracy), smoothly saturating at tau_dyn on deep 512x jumps
+     * so constant-acceleration extrapolation never overshoots virial/sound speeds. */
+    const double tau_dyn = ml_cf_fmax(dt_loc, 0.5 * hi / ml_cf_fmax(m.cs + sc.v_sc, 1.0e-6));
+    const double dt_kick = tau_dyn * tanh(dt_w / tau_dyn);
+    const double div_dt  = ml_cf_clamp(ns.divv * dt_kick, -2.0, 2.0);
 
-    sig_x = 0.5 * at_mag * dt_w * dt_w + m.cs * dt_w + 1.0e-12 * hi;
-    sig_v = at_mag * dt_w + m.cs + 1.0e-12 * sc.v_sc;
+    sig_x = 0.5 * at_mag * dt_kick * dt_w + m.cs * dt_w + 1.0e-12 * hi;
+    sig_v = at_mag * dt_kick + m.cs + 1.0e-12 * sc.v_sc;
 
     const double vr_e1  = (frame_rank >= 1) ? (v_rel[0]*e1[0] + v_rel[1]*e1[1] + v_rel[2]*e1[2]) : 0.0;
     const double vr_e2  = (frame_rank >= 2) ? (v_rel[0]*e2[0] + v_rel[1]*e2[1] + v_rel[2]*e2[2]) : 0.0;
@@ -858,17 +863,21 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
             ml_cf_build_features_dev(mi, ns, meta, sc, dt_w, e1, e2, e3, frame_rank,
                                      sig_x, sig_v, f_kin, f_th);
 
-            /* 2nd-order Lagrangian kinematic baseline */
-            const double a0[3] = {mi.a_grav[0] + mi.a_hyd[0], mi.a_grav[1] + mi.a_hyd[1], mi.a_grav[2] + mi.a_hyd[2]};
+            /* 2nd-order dynamically saturated Lagrangian kinematic baseline (SSOT with calibration!) */
+            const double hi_m    = ml_cf_fmax(1.0e-12, mi.h);
+            const double dtl_m   = ml_cf_fmax(1.0e-30, mi.dt_loc > 0.0 ? mi.dt_loc : (0.1 * dt_w));
+            const double tdyn_m  = ml_cf_fmax(dtl_m, 0.5 * hi_m / ml_cf_fmax(mi.cs + sc.v_sc, 1.0e-6));
+            const double dtk_m   = tdyn_m * tanh(dt_w / tdyn_m);
+            const double a0[3]   = {mi.a_grav[0] + mi.a_hyd[0], mi.a_grav[1] + mi.a_hyd[1], mi.a_grav[2] + mi.a_hyd[2]};
             double x1[3] = {
-                mi.x[0] + mi.v[0] * dt_w + 0.5 * a0[0] * dt_w * dt_w,
-                mi.x[1] + mi.v[1] * dt_w + 0.5 * a0[1] * dt_w * dt_w,
-                mi.x[2] + mi.v[2] * dt_w + 0.5 * a0[2] * dt_w * dt_w
+                mi.x[0] + mi.v[0] * dt_w + 0.5 * a0[0] * dtk_m * dt_w,
+                mi.x[1] + mi.v[1] * dt_w + 0.5 * a0[1] * dtk_m * dt_w,
+                mi.x[2] + mi.v[2] * dt_w + 0.5 * a0[2] * dtk_m * dt_w
             };
             double v1[3] = {
-                mi.v[0] + a0[0] * dt_w,
-                mi.v[1] + a0[1] * dt_w,
-                mi.v[2] + a0[2] * dt_w
+                mi.v[0] + a0[0] * dtk_m,
+                mi.v[1] + a0[1] * dtk_m,
+                mi.v[2] + a0[2] * dtk_m
             };
 
             double ba[ML_MAX_ONLINE_WIDTH], bb[ML_MAX_ONLINE_WIDTH];
@@ -878,29 +887,38 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                     xn[f] = ml_cf_clamp((f_kin[f] - na_kin.in_mid[f]) / na_kin.in_half[f], -4.0, 4.0);
                 }
                 ml_eval_forward(kin_arch, d_kin_par, nullptr, xn, yo, ba, bb);
+                /* Smooth OOD taper when dt_w extrapolates beyond calibration horizon (1.0 in-range!) */
+                const double tau_ex_k = ml_cf_fmax(0.0, f_kin[0] - (na_kin.in_mid[0] + na_kin.in_half[0]));
+                const double w_ood_k  = 1.0 / (1.0 + 0.35 * tau_ex_k);
                 double dx_loc[3] = {0.0, 0.0, 0.0};
                 double dv_loc[3] = {0.0, 0.0, 0.0};
                 for(int d = 0; d < 3; d++) {
-                    dx_loc[d] = 2.0 * tanh(0.5 * yo[d]     * na_kin.y_scale[d]);
-                    dv_loc[d] = 2.0 * tanh(0.5 * yo[3 + d] * na_kin.y_scale[3 + d]);
+                    dx_loc[d] = w_ood_k * 2.0 * tanh(0.5 * yo[d]     * na_kin.y_scale[d]);
+                    dv_loc[d] = w_ood_k * 2.0 * tanh(0.5 * yo[3 + d] * na_kin.y_scale[3 + d]);
                 }
                 if(frame_rank == 1) {
                     /* Rank-1 collinear/radial flow: strictly axial e1 residual (exact SO(3) equivariance!) */
                     dx_loc[1] = dx_loc[2] = 0.0;
                     dv_loc[1] = dv_loc[2] = 0.0;
                 }
+                double dv_add[3], dv_add_sq = 0.0;
                 for(int d = 0; d < 3; d++) {
                     x1[d] += sig_x * (dx_loc[0] * e1[d] + dx_loc[1] * e2[d] + dx_loc[2] * e3[d]);
-                    v1[d] += sig_v * (dv_loc[0] * e1[d] + dv_loc[1] * e2[d] + dv_loc[2] * e3[d]);
+                    dv_add[d] = sig_v * (dv_loc[0] * e1[d] + dv_loc[1] * e2[d] + dv_loc[2] * e3[d]);
+                    dv_add_sq += dv_add[d] * dv_add[d];
                 }
+                const double vrel_m = sqrt((mi.v[0]-vc0)*(mi.v[0]-vc0) + (mi.v[1]-vc1)*(mi.v[1]-vc1) + (mi.v[2]-vc2)*(mi.v[2]-vc2));
+                const double dv_cap = 0.65 * ml_cf_fmax(vrel_m, ml_cf_fmax(mi.cs, sc.v_sc)) + 1.0e-12;
+                const double dv_fac = (dv_add_sq > dv_cap * dv_cap) ? (dv_cap / sqrt(dv_add_sq)) : 1.0;
+                for(int d = 0; d < 3; d++) {v1[d] += dv_fac * dv_add[d];}
             }
 
             /* Thermodynamics (SSOT baseline u_base + learned multi-step residual; zero double-cooling!) */
             double u1 = 0.0, rho1 = mi.rho, du_cool = d_duc(i);
             if(mi.is_gas) {
-                const double div_dt = ml_cf_clamp(ns.divv * dt_w, -2.0, 2.0);
+                const double div_dt = ml_cf_clamp(ns.divv * dtk_m, -1.5, 1.5);
                 const double u_ad   = ml_cf_fmax(meta.u_min,
-                    ml_cf_fmax(meta.u_min, mi.u) * exp(-(meta.gamma_gas - 1.0) * div_dt) + mi.dtu_hyd * dt_w);
+                    ml_cf_fmax(meta.u_min, mi.u) * exp(-(meta.gamma_gas - 1.0) * div_dt) + mi.dtu_hyd * dtk_m);
                 const double u_base = (d_ubase(i) > 0.0) ? ml_cf_fmax(meta.u_min, d_ubase(i)) : u_ad;
                 double dxi_u = 0.0, dln_rho = 0.0;
                 if(use_th_nn && d_th_par != nullptr) {
@@ -909,11 +927,13 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                         xt[f] = ml_cf_clamp((f_th[f] - na_th.in_mid[f]) / na_th.in_half[f], -4.0, 4.0);
                     }
                     ml_eval_forward(th_arch, d_th_par, nullptr, xt, yt, ba, bb);
-                    dxi_u   = ml_cf_clamp(yt[0] * na_th.y_scale[0], -2.5, 2.5);
-                    dln_rho = ml_cf_clamp(yt[1] * na_th.y_scale[1], -2.5, 2.5);
+                    const double tau_ex_t = ml_cf_fmax(0.0, f_th[0] - (na_th.in_mid[0] + na_th.in_half[0]));
+                    const double w_ood_t  = 1.0 / (1.0 + 0.35 * tau_ex_t);
+                    dxi_u   = ml_cf_clamp(w_ood_t * yt[0] * na_th.y_scale[0], -1.8, 1.8);
+                    dln_rho = ml_cf_clamp(w_ood_t * yt[1] * na_th.y_scale[1], -1.8, 1.8);
                 }
                 u1   = ml_cf_fmax(meta.u_min, u_base * exp(dxi_u));
-                rho1 = ml_cf_fmax(1.0e-30, mi.rho) * exp(ml_cf_clamp(-div_dt + dln_rho, -2.5, 2.5));
+                rho1 = ml_cf_fmax(1.0e-30, mi.rho) * exp(ml_cf_clamp(-div_dt + dln_rho, -2.0, 2.0));
             }
 
             /* Safety displacement bound: reject unphysical jumps > 0.65 * r_cut */
@@ -1308,12 +1328,16 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             ml_cf_build_features_dev(m0, ns, cs.meta, cs.scales, dt_cal_actual,
                                      e1, e2, e3, frame_rank, sig_x, sig_v, f_kin, f_th);
 
+            const double hi_c   = ml_cf_fmax(1.0e-12, m0.h);
+            const double dtl_c  = ml_cf_fmax(1.0e-30, m0.dt_loc > 0.0 ? m0.dt_loc : (0.1 * dt_cal_actual));
+            const double tdyn_c = ml_cf_fmax(dtl_c, 0.5 * hi_c / ml_cf_fmax(m0.cs + cs.scales.v_sc, 1.0e-6));
+            const double dtk_c  = tdyn_c * std::tanh(dt_cal_actual / tdyn_c);
             if(frame_rank >= 1) {
                 const double a0[3] = {m0.a_grav[0]+m0.a_hyd[0], m0.a_grav[1]+m0.a_hyd[1], m0.a_grav[2]+m0.a_hyd[2]};
                 double dx_res[3], dv_res[3];
                 for(int d = 0; d < 3; d++) {
-                    const double xb = m0.x[d] + m0.v[d] * dt_cal_actual + 0.5 * a0[d] * dt_cal_actual * dt_cal_actual;
-                    const double vb = m0.v[d] + a0[d] * dt_cal_actual;
+                    const double xb = m0.x[d] + m0.v[d] * dt_cal_actual + 0.5 * a0[d] * dtk_c * dt_cal_actual;
+                    const double vb = m0.v[d] + a0[d] * dtk_c;
                     dx_res[d] = m1.x[d] - xb;
                     dv_res[d] = m1.v[d] - vb;
                 }
@@ -1340,9 +1364,9 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             if(m0.is_gas && m1.is_gas) {
                 /* Exact SSOT thermal baseline (zero cooling double-counting!):
                  * end_ub[j] carries the identical strang-cooled baseline when COOLING is active! */
-                const double div_dt = ml_cf_clamp(ns.divv * dt_cal_actual, -2.0, 2.0);
+                const double div_dt = ml_cf_clamp(ns.divv * dtk_c, -1.5, 1.5);
                 const double u_ad   = std::max(cs.meta.u_min,
-                    std::max(cs.meta.u_min, m0.u) * std::exp(-(cs.meta.gamma_gas - 1.0) * div_dt) + m0.dtu_hyd * dt_cal_actual);
+                    std::max(cs.meta.u_min, m0.u) * std::exp(-(cs.meta.gamma_gas - 1.0) * div_dt) + m0.dtu_hyd * dtk_c);
                 const double u_base = (end_ub[(size_t)j] > 0.0) ? std::max(cs.meta.u_min, end_ub[(size_t)j]) : u_ad;
                 const double u_nat  = std::max(cs.meta.u_min, m1.u);
                 const double dxi_u  = std::log(u_nat / u_base);

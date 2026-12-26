@@ -301,17 +301,23 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
             pc->member_indices[(size_t)k] = it->second;
         }
     }
+    if(n_local == 0) {
+        cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
+        return true;
+    }
+    ml_state::ByteCounts bc_r{};
+    if(!ml_state::required_bytes((size_t)n_local, 0u, bc_r)) {return false;}
     ml_state::OwnedArrays arr{P, (size_t)NumPart, CellP, (size_t)std::max(0, N_gas)};
     ml_state::Members mem{keys, pc->member_indices.data(), (size_t)n_local};
     ml_state::RestoreFields rf{};
     rf.particle_mode = ml_state::ParticleRestore::FullPhysics;
     rf.cells         = ml_state::CellRestore::Physics;
-    pc->snap_val_ws.resize(std::max<size_t>(1u, (size_t)n_local));
+    pc->snap_val_ws.resize(std::max<size_t>(1u, bc_r.validation_entries));
     ml_state::ValidationWorkspace vw{pc->snap_val_ws.data(), pc->snap_val_ws.size()};
     ml_state::PreparedRestore prep{};
     if(!ml_state::prepare_restore(arr, mem, pc->snap_image, rf, vw, prep)) {return false;}
     if(!prep.apply()) {return false;}
-    cf_clear_pocket_flags(pc, /*clear_closing=*/false);
+    cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
     return true;
 }
 
@@ -901,22 +907,23 @@ static void cf_close_due_windows(void)
 
 static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool is_topo)
 {
+    (void)next_topo_epoch;
     if(g_cf_open_count == 0) {return;}
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.window_open) {continue;}
         if(pc.mode == 1) {
-            if(is_topo) {
-                (void)ml_deploy_on_topology_change(MPI_COMM_WORLD, next_topo_epoch);
-            } else {
+            if(!is_topo) {
                 ml_deploy_signal_interrupt(pc.region_id, ML_DEPLOY_INT_USER);
                 uint64_t gint = 0ULL;
                 (void)ml_deploy_poll_interrupt_or_commit(MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
+                cf_clear_pocket_flags(&pc, /*clear_closing=*/true, /*clear_cooling=*/true);
             }
+            /* When is_topo==true, ml_superstep_before_domain_decomp() calls ml_deploy_on_topology_change()
+             * once collectively, which invokes cf_ad_restore_snapshot() in LIFO order for every open Mode 1 pocket! */
         } else {
             (void)cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr);
         }
-        cf_clear_pocket_flags(&pc, /*clear_closing=*/true);
     }
     gpu_particles_arena_invalidate();
 }
