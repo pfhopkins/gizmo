@@ -184,6 +184,9 @@ static int         g_cf_max_concurrent       = 0;
 static int         g_cf_density_rerun_needed = 0;
 static int         g_cf_grav_rerun_needed    = 0;
 static double      g_cf_discovery_overhead_ms = 0.0;
+static uint64_t    g_cf_disc_rej_trunc       = 0ULL;
+static uint64_t    g_cf_disc_rej_cand        = 0ULL;
+static uint64_t    g_cf_disc_rej_bcut        = 0ULL;
 
 /* Native per-axis periodicity helpers matching src/declarations/macros.h:67-100 bit-for-bit
  * (BOX_REFLECT_{X,Y,Z} and BOX_OUTFLOW_{X,Y,Z} are non-periodic even when BOX_PERIODIC is set!). */
@@ -2589,73 +2592,105 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         constexpr int N_RCAND = 16;
         const double r_min_cand = std::min(r_max_allowed, std::max(r_min_floor, 3.0 * seed_h_safe));
         double r_cands[N_RCAND];
-        for(int s = 0; s < N_RCAND; s++) {
-            const double frac = (double)s / (double)(N_RCAND - 1);
-            r_cands[s] = r_min_cand * std::pow(std::max(1.0, r_max_allowed / r_min_cand), frac);
-        }
-        int loc_s_act[N_RCAND] = {0}, loc_s_inact[N_RCAND] = {0};
-        int loc_s_min_in[N_RCAND], loc_s_min_col[N_RCAND];
-        double loc_s_hcol[N_RCAND] = {0.0};
-        for(int s = 0; s < N_RCAND; s++) {loc_s_min_in[s] = TIMEBINS; loc_s_min_col[s] = TIMEBINS;}
-        /* Bound candidate visits on sparse steps to O(N_active) so compact domains never scan all
-         * NumPart when few particles are active; collectively decline any seed whose query truncates
-         * so EVERY admitted seed still has 100% complete collar coverage! */
+        int loc_s_act[N_RCAND], loc_s_inact[N_RCAND], loc_s_gas[N_RCAND], loc_s_inact_inf[N_RCAND];
+        int loc_s_min_in[N_RCAND], loc_s_min_col[N_RCAND], loc_s_min_inact_b[N_RCAND];
+        int64_t loc_s_min_inact_ti[N_RCAND];
+        double loc_s_hcol[N_RCAND];
+        /* Bound candidate visits on sparse steps to O(N_active); if a wide r_max_allowed truncates
+         * on a dense galaxy core, adaptively zoom in (halve r_max_allowed up to 4x) to find the
+         * compact core without scanning the full halo! */
         const int sparse_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act);
-        bool query_trunc_loc = false;
-        g_cf_spatial_grid.for_each_in_range_bounded(seed_x, 2.5 * r_max_allowed, sparse_visit_cap, query_trunc_loc, [&](int i) {
-            if(!(P[i].Mass > 0.0)) {return;}
-            double pos_c[3];
-            cf_current_pos(i, pos_c);
-            double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
-            cf_wrap_delta(dx, dy, dz);
-            const double r_i = std::sqrt(dx*dx + dy*dy + dz*dz);
-            if(r_i > 2.5 * r_max_allowed) {return;}
-            const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
-            const bool is_act = (act_bin_by_p[i] >= 0) && !ml_superstep_is_inflight_member(i);
-            const double h_kr = (P[i].Type == 0) ? (double)P[i].KernelRadius : 0.0;
+        int trunc_any = 1;
+        for(int zoom = 0; zoom < 5 && trunc_any != 0 && r_max_allowed >= r_min_cand; zoom++) {
             for(int s = 0; s < N_RCAND; s++) {
-                if(r_i <= r_cands[s]) {
-                    if(is_act) {
-                        loc_s_act[s]++;
-                        if(b < loc_s_min_in[s]) {loc_s_min_in[s] = b;}
-                    } else {
-                        loc_s_inact[s]++;
-                    }
-                } else if(r_i <= 2.5 * r_cands[s]) {
-                    if(b < loc_s_min_col[s]) {loc_s_min_col[s] = b;}
-                    if(r_i <= 1.5 * r_cands[s] && P[i].Type == 0 && h_kr > loc_s_hcol[s]) {loc_s_hcol[s] = h_kr;}
-                }
+                const double frac = (double)s / (double)(N_RCAND - 1);
+                r_cands[s] = r_min_cand * std::pow(std::max(1.0, r_max_allowed / r_min_cand), frac);
+                loc_s_act[s] = 0; loc_s_inact[s] = 0; loc_s_gas[s] = 0; loc_s_inact_inf[s] = 0;
+                loc_s_min_in[s] = TIMEBINS; loc_s_min_col[s] = TIMEBINS; loc_s_min_inact_b[s] = TIMEBINS;
+                loc_s_min_inact_ti[s] = (int64_t)TIMEBASE;
+                loc_s_hcol[s] = 0.0;
             }
-        });
-        int trunc_loc = query_trunc_loc ? 1 : 0, trunc_any = 0;
-        MPI_Allreduce(&trunc_loc, &trunc_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+            bool query_trunc_loc = false;
+            g_cf_spatial_grid.for_each_in_range_bounded(seed_x, 2.5 * r_max_allowed, sparse_visit_cap, query_trunc_loc, [&](int i) {
+                if(!(P[i].Mass > 0.0)) {return;}
+                double pos_c[3];
+                cf_current_pos(i, pos_c);
+                double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
+                cf_wrap_delta(dx, dy, dz);
+                const double r_i = std::sqrt(dx*dx + dy*dy + dz*dz);
+                if(r_i > 2.5 * r_max_allowed) {return;}
+                const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
+                const bool is_inf = ml_superstep_is_inflight_member(i);
+                const bool is_act = (act_bin_by_p[i] >= 0) && !is_inf;
+                const double h_kr = (P[i].Type == 0) ? (double)P[i].KernelRadius : 0.0;
+                const int64_t ti_next_i = (!is_act && !is_inf)
+                    ? ((int64_t)P[i].Ti_begstep + (int64_t)P[i].integertime_step()) : (int64_t)TIMEBASE;
+                for(int s = 0; s < N_RCAND; s++) {
+                    if(r_i <= r_cands[s]) {
+                        if(P[i].Type == 0) {loc_s_gas[s]++;}
+                        if(is_act) {
+                            loc_s_act[s]++;
+                            if(b < loc_s_min_in[s]) {loc_s_min_in[s] = b;}
+                        } else {
+                            loc_s_inact[s]++;
+                            if(is_inf) {loc_s_inact_inf[s]++;}
+                            if(b < loc_s_min_inact_b[s]) {loc_s_min_inact_b[s] = b;}
+                            if(ti_next_i < loc_s_min_inact_ti[s]) {loc_s_min_inact_ti[s] = ti_next_i;}
+                        }
+                    } else if(r_i <= 2.5 * r_cands[s]) {
+                        if(b < loc_s_min_col[s]) {loc_s_min_col[s] = b;}
+                        if(r_i <= 1.5 * r_cands[s] && P[i].Type == 0 && h_kr > loc_s_hcol[s]) {loc_s_hcol[s] = h_kr;}
+                    }
+                }
+            });
+            int trunc_loc = query_trunc_loc ? 1 : 0;
+            trunc_any = 0;
+            MPI_Allreduce(&trunc_loc, &trunc_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+            if(trunc_any != 0) {r_max_allowed *= 0.5;}
+        }
         if(trunc_any != 0) {
+            g_cf_disc_rej_trunc++;
             excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, std::max(0.05, r_min_cand)});
             continue;
         }
-        int glob_s_act[N_RCAND] = {0}, glob_s_inact[N_RCAND] = {0};
-        int glob_s_min_in[N_RCAND], glob_s_min_col[N_RCAND];
+        int glob_s_act[N_RCAND] = {0}, glob_s_inact[N_RCAND] = {0}, glob_s_gas[N_RCAND] = {0}, glob_s_inact_inf[N_RCAND] = {0};
+        int glob_s_min_in[N_RCAND], glob_s_min_col[N_RCAND], glob_s_min_inact_b[N_RCAND];
+        int64_t glob_s_min_inact_ti[N_RCAND];
         double glob_s_hcol[N_RCAND] = {0.0};
-        MPI_Allreduce(loc_s_act,     glob_s_act,     N_RCAND, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_inact,   glob_s_inact,   N_RCAND, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_min_in,  glob_s_min_in,  N_RCAND, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_min_col, glob_s_min_col, N_RCAND, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_hcol,    glob_s_hcol,    N_RCAND, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_act,          glob_s_act,          N_RCAND, MPI_INT,     MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_inact,        glob_s_inact,        N_RCAND, MPI_INT,     MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_gas,          glob_s_gas,          N_RCAND, MPI_INT,     MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_inact_inf,    glob_s_inact_inf,    N_RCAND, MPI_INT,     MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_min_in,       glob_s_min_in,       N_RCAND, MPI_INT,     MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_min_col,      glob_s_min_col,      N_RCAND, MPI_INT,     MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_min_inact_b,  glob_s_min_inact_b,  N_RCAND, MPI_INT,     MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_min_inact_ti, glob_s_min_inact_ti, N_RCAND, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_hcol,         glob_s_hcol,         N_RCAND, MPI_DOUBLE,  MPI_MAX, MPI_COMM_WORLD);
 
         int best_s = -1, best_jump = 1;
         for(int s = 0; s < N_RCAND; s++) {
-            if(glob_s_act[s] < 32 || glob_s_act[s] > ML_CF_MAX_MEMBERS || glob_s_inact[s] > 0) {continue;}
-            const int b_col = (glob_s_min_col[s] < TIMEBINS) ? glob_s_min_col[s] : glob_max_b;
-            const int jmp   = b_col - glob_s_min_in[s];
+            if(glob_s_act[s] < 32 || glob_s_act[s] > ML_CF_MAX_MEMBERS || glob_s_inact_inf[s] > 0) {continue;}
+            /* Gas pockets strictly require zero inactive cells inside r_cut (exact hydro face coupling).
+             * Pure collisionless pockets allow coarse-bin inactive passing halo particles whose next
+             * sync tick sits strictly beyond the super-step window (pure smooth background gravity). */
+            if(glob_s_gas[s] > 0 && glob_s_inact[s] > 0) {continue;}
+            int b_col = (glob_s_min_col[s] < TIMEBINS) ? glob_s_min_col[s] : glob_max_b;
+            if(glob_s_inact[s] > 0 && glob_s_min_inact_b[s] < b_col) {b_col = glob_s_min_inact_b[s];}
+            const int jmp = b_col - glob_s_min_in[s];
             if(jmp > best_jump) {best_jump = jmp; best_s = s;}
         }
         if(best_s < 0) {
+            g_cf_disc_rej_cand++;
             excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_min_cand});
             continue;
         }
         const double r_cut = r_cands[best_s];
         double h_collar_max = glob_s_hcol[best_s];
         int glob_min_col_best = (glob_s_min_col[best_s] < TIMEBINS) ? glob_s_min_col[best_s] : glob_max_b;
+        const int64_t ti_inact_cap_best = (glob_s_inact[best_s] > 0) ? glob_s_min_inact_ti[best_s] : (int64_t)TIMEBASE;
+        if(glob_s_inact[best_s] > 0 && glob_s_min_inact_b[best_s] < glob_min_col_best) {
+            glob_min_col_best = glob_s_min_inact_b[best_s];
+        }
 
         /* Gather pocket member indices & COM moments inside chosen r_cut via O(M_pocket) spatial query */
         std::vector<int> loc_idx;
@@ -2713,7 +2748,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         /* Record zone in exclusion list so subsequent rounds scan beyond it even if ineligible */
         excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
-        if(glob_cnts[0] < 32 || glob_cnts[0] > ML_CF_MAX_MEMBERS || glob_cnts[2] > 0 || !(glob_m[0] > 0.0)) {
+        if(glob_cnts[0] < 32 || glob_cnts[0] > ML_CF_MAX_MEMBERS ||
+           (glob_cnts[1] > 0 && glob_cnts[2] > 0) || !(glob_m[0] > 0.0)) {
             continue;
         }
         /* Unit-clock invariant (identical to primary orbital pocket): core-flow advances all members
@@ -2783,9 +2819,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
 
         int b_cut = std::min(glob_min_col_best, glob_min_in + std::min(g_ml_superstep_max_jump_param, 12));
-        if(b_cut <= glob_min_in + 1) {continue;}
+        if(b_cut <= glob_min_in + 1) {g_cf_disc_rej_bcut++; continue;}
         integertime ti_cap = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE)
                            ? All.Ti_nextoutput : TIMEBASE;
+        if(ti_inact_cap_best < (int64_t)ti_cap) {ti_cap = (integertime)ti_inact_cap_best;}
 #ifdef PMGRID
         const int64_t ti_pm_c = ml_ss_mp::clamp_window_end_for_pmgrid(
             (int64_t)All.Ti_Current, (int64_t)ti_cap, (int64_t)All.PM_Ti_endstep, /*is_mode_b=*/true);
@@ -2801,6 +2838,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         if(b_cut <= glob_min_in + 1 ||
            !cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cut), cwf_win)) {
+            g_cf_disc_rej_bcut++;
             continue;
         }
 

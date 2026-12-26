@@ -7788,8 +7788,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     const std::vector<int> &act_bin_by_p = g_ss_act_bin_scratch;
 
     if(!g_ss_ctx.window_open) {
+    /* On large production runs (>65k particles), avoid 5x O(NumPart) primary-orbital discovery scans
+     * on sparse tiny-N ticks whenever the previous full/large-active scan found no primary orbital gap. */
+    static bool s_prim_orb_checked = false;
+    static bool s_prim_orb_elig    = true;
+    const bool prim_large_step = (All.TotNumPart <= 65536LL) || (All.NumCurrentTiStep == 0) ||
+                                 (GlobNumForceUpdate >= std::max<long long>(256LL, All.TotNumPart / 8LL));
     auto try_open_primary_orbital = [&]() {
     if(g_ss_ctx.pot_kind == 0) {
+        if(!prim_large_step && s_prim_orb_checked && !s_prim_orb_elig) {return;}
         const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL;
         if(GlobNumForceUpdate < min_act_gate) {return;}
     }
@@ -9427,6 +9434,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
     };
     try_open_primary_orbital();
+    if(g_ss_ctx.pot_kind == 0 && prim_large_step) {
+        s_prim_orb_checked = true;
+        s_prim_orb_elig    = (g_ss_ctx.window_open != 0);
+    }
     } /* !g_ss_ctx.window_open */
 
 #if (NUMDIMS == 3)
@@ -12288,9 +12299,13 @@ void ml_superstep_finalize(void)
             }
             if(cf_win > 0 || cf_rej > 0 || ml_ss_mp_coord::g_cf_max_concurrent > 0 || max_cf_ovh_ms > 0.0) {
                 printf("ML_CF_MULTIPOCKET summary: mode=%d max_conc=%d cf_windows=%llu cf_committed=%llu "
-                       "cf_rejected=%llu cf_ev_bypass=%llu cf_ev_int=%llu cf_max_jump_bins=%d cf_overhead_maxrank_ms=%.2f\n",
+                       "cf_rejected=%llu cf_ev_bypass=%llu cf_ev_int=%llu cf_max_jump_bins=%d cf_overhead_maxrank_ms=%.2f "
+                       "disc_rej(trunc=%llu cand=%llu bcut=%llu)\n",
                        g_ss_ctx.mode, ml_ss_mp_coord::g_cf_max_concurrent,
-                       cf_win, cf_com, cf_rej, cf_evb, cf_evi, cf_max_j, max_cf_ovh_ms);
+                       cf_win, cf_com, cf_rej, cf_evb, cf_evi, cf_max_j, max_cf_ovh_ms,
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_rej_trunc,
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_rej_cand,
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_rej_bcut);
             }
             fflush(stdout);
         }

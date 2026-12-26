@@ -137,7 +137,8 @@ struct MlOpMhdCtx {
     void release_lease(void)
     {
         if(win_lease.active) {
-            ml_engine_release_lease(win_lease);
+            MhdExecSpace fg_exec{};
+            (void)ml_engine_release_lease_raw(win_lease, &fg_exec);
             win_lease = MlModelLease{};
         }
     }
