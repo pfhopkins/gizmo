@@ -1693,7 +1693,8 @@ bool ml_deploy_save_state(FILE *fd)
         if(!write_gmld_record(fd, rec, chk)) {return false;}
     }
     if(fwrite(&chk, sizeof(chk), 1, fd) != 1) {return false;}
-    /* Optional GMLB v1 coordinator state trailer (e.g., keyed collisionless cohort-lifetime drift budgets). */
+    /* Optional GMLB outer framing envelope ('GMLB' magic + uint32 len + payload + uint64 FNV-1a64).
+     * The outer envelope is unversioned; format versioning lives inside the coordinator payload. */
     if(g_restart_save_blob_fn) {
         std::vector<uint8_t> blob;
         if(!g_restart_save_blob_fn(blob, g_restart_blob_ctx) || blob.size() > (4u << 20)) {return false;}
@@ -1792,7 +1793,8 @@ bool ml_deploy_load_state_staged(FILE *fd, bool saw_eof)
     uint64_t dig = 14695981039346656037ULL;
     for(const GmldRecord &rec : recs) {dig = hash_gmld_record(rec, dig);}
 
-    /* Optional GMLB v1 trailer (clean EOF when absent; I/O read errors strictly rejected!). */
+    /* Optional GMLB outer framing envelope (clean EOF when absent; I/O read errors strictly rejected;
+     * payload format version is validated by the registered coordinator load hook). */
     std::vector<uint8_t> staged_blob;
     char bmagic[4] = {0};
     const size_t n_bm = fread(bmagic, 1, 4, fd);

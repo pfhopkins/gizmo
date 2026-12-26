@@ -480,13 +480,16 @@ static MlCfGridParams ml_cf_build_grid_and_upload(MlCfDevWs &ws,
         const double ex = bmax[d] - bmin[d];
         if(ex > ext_max) {ext_max = ex;}
     }
-    double w = std::max(ML_CF_NGB_RAD_FAC * h95, ext_max / (double)ML_CF_MAX_GRID_AXIS);
+    /* Pad cell width strictly above ext_max / ML_CF_MAX_GRID_AXIS so [bmin - pad, bmax] lies
+     * strictly inside [0, ML_CF_MAX_GRID_AXIS * w) with zero upper-edge cell overflow/clamping. */
+    const double w_min_axis = (ext_max * (1.0 + 1.0e-6)) / (double)ML_CF_MAX_GRID_AXIS;
+    double w = std::max(ML_CF_NGB_RAD_FAC * h95, w_min_axis);
     if(!(w > 1.0e-12)) {w = 1.0;}
     MlCfGridParams gp{};
     gp.w     = w;
     gp.inv_w = 1.0 / w;
     for(int d = 0; d < 3; d++) {
-        gp.origin[d] = bmin[d] - 1.0e-9 * w;
+        gp.origin[d] = bmin[d] - 1.0e-7 * w;
         const int nc = (int)std::ceil((bmax[d] - gp.origin[d]) * gp.inv_w) + 1;
         const int clamped = std::max(1, std::min(ML_CF_MAX_GRID_AXIS, nc));
         if(d == 0) {gp.nx = clamped;} else if(d == 1) {gp.ny = clamped;} else {gp.nz = clamped;}
@@ -574,10 +577,17 @@ static void ml_cf_compute_ngb_summaries_dev(MlCfDevWs &ws, int n_all,
                     const double cs = rc + (double)s * bL;
                     const double lo_f = floor((cs - rad - org) * gp.inv_w);
                     const double hi_f = floor((cs + rad - org) * gp.inv_w);
-                    if(!(hi_f >= 0.0) || !(lo_f < (double)nc)) {continue;}
-                    const int lo = (lo_f < 0.0) ? 0 : (int)lo_f;
-                    const int hi = (hi_f >= (double)nc) ? (nc - 1) : (int)hi_f;
-                    for(int c = lo; c <= hi; c++) {mask |= (1u << (unsigned)c);}
+                    if(s == 0) {
+                        /* Unshifted self-image always clamps into [0, nc - 1] matching insertion semantics. */
+                        const int lo = (lo_f < 0.0) ? 0 : ((lo_f >= (double)nc) ? (nc - 1) : (int)lo_f);
+                        const int hi = (hi_f < 0.0) ? 0 : ((hi_f >= (double)nc) ? (nc - 1) : (int)hi_f);
+                        for(int c = lo; c <= hi; c++) {mask |= (1u << (unsigned)c);}
+                    } else {
+                        if(!(hi_f >= 0.0) || !(lo_f < (double)nc)) {continue;}
+                        const int lo = (lo_f < 0.0) ? 0 : (int)lo_f;
+                        const int hi = (hi_f >= (double)nc) ? (nc - 1) : (int)hi_f;
+                        for(int c = lo; c <= hi; c++) {mask |= (1u << (unsigned)c);}
+                    }
                 }
                 return mask;
             };

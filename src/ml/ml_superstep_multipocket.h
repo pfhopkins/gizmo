@@ -255,7 +255,7 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
 
 /* Serialize / restore slot-independent cohort-lifetime energy-drift budgets, per-slot calibration
  * cohort bindings, and (when RT is compiled in) generation-bound RT holdout validation rows
- * across restart (GMLB v3 trailer, backward-compatible with v2; standalone-safe). */
+ * inside the unversioned GMLB outer envelope (payload format v3, backward-compatible with v2). */
 static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
 {
     out.clear();
@@ -341,21 +341,21 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         if(nck > 0u && !pop_raw(tmp_c[r].keys.data(), (size_t)nck * sizeof(MlParticleKey))) {return false;}
     }
     uint32_t rt_len = 0u;
-    const uint8_t *rt_ptr = nullptr;
+    size_t rt_off = 0u;
     if(ver == 3u) {
         if(!pop_raw(&rt_len, sizeof(rt_len))) {return false;}
         if(rt_len > (2u << 20) || off + (size_t)rt_len != len) {return false;}
-        rt_ptr = data + off;
+        rt_off = off;
         off += (size_t)rt_len;
     } else if(off != len) {
         return false;
     }
 #if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(ver == 3u && rt_len > 0u) {
-        if(!ml_op_rt_restore_restart_blob(rt_ptr, (size_t)rt_len)) {return false;}
+        if(!ml_op_rt_restore_restart_blob(data + rt_off, (size_t)rt_len)) {return false;}
     }
 #else
-    (void)rt_ptr; (void)rt_len;
+    (void)rt_off; (void)rt_len;
 #endif
     g_cf_cohort_budgets = std::move(tmp_b);
     for(uint32_t r = 0u; r < n_slots; r++) {
@@ -846,6 +846,77 @@ static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n
     return true;
 }
 
+/* O(1)-per-member timebin doubly-linked list + per-bin accumulator relink (exact match to
+ * src/core/timestep.cc:304-365; eliminates O(NumPart) reconstruct_timebins() scans on sparse recovery!). */
+static inline void cf_relink_particle_timebin(int i, int binold, int binnew,
+                                              double old_sfr, double old_sm,
+                                              double old_sdm, double old_smd)
+{
+    if(i < 0 || i >= NumPart) {return;}
+    if(binold < 0 || binold >= TIMEBINS || binnew < 0 || binnew >= TIMEBINS) {return;}
+    if(binold != binnew) {
+        TimeBinCount[binold]--;
+        if(P[i].Type == 0) {
+            TimeBinCountGas[binold]--;
+#ifdef GALSF
+            TimeBinSfr[binold] -= old_sfr;
+            TimeBinSfr[binnew] += (i < N_gas) ? (double)CellP[i].Sfr : 0.0;
+#endif
+        }
+#ifdef SINK_PARTICLES
+        if(P[i].Type == 5) {
+            TimeBin_Sink_mass[binold]          -= old_sm;
+            TimeBin_Sink_dynamicalmass[binold] -= old_sdm;
+            TimeBin_Sink_Mdot[binold]          -= old_smd;
+            if(old_sm > 0.0) {TimeBin_Sink_Medd[binold] -= old_smd / old_sm;}
+            const double sm  = (double)P[i].Sink_Mass;
+            const double sdm = (double)P[i].Mass;
+            const double smd = (double)P[i].Sink_Mdot;
+            TimeBin_Sink_mass[binnew]          += sm;
+            TimeBin_Sink_dynamicalmass[binnew] += sdm;
+            TimeBin_Sink_Mdot[binnew]          += smd;
+            if(sm > 0.0) {TimeBin_Sink_Medd[binnew] += smd / sm;}
+        }
+#endif
+        const int prev = PrevInTimeBin[i];
+        const int next = NextInTimeBin[i];
+        if(FirstInTimeBin[binold] == i) {FirstInTimeBin[binold] = next;}
+        if(LastInTimeBin[binold] == i)  {LastInTimeBin[binold] = prev;}
+        if(prev >= 0) {NextInTimeBin[prev] = next;}
+        if(next >= 0) {PrevInTimeBin[next] = prev;}
+        if(TimeBinCount[binnew] > 0) {
+            PrevInTimeBin[i] = LastInTimeBin[binnew];
+            NextInTimeBin[LastInTimeBin[binnew]] = i;
+            NextInTimeBin[i] = -1;
+            LastInTimeBin[binnew] = i;
+        } else {
+            FirstInTimeBin[binnew] = LastInTimeBin[binnew] = i;
+            PrevInTimeBin[i] = NextInTimeBin[i] = -1;
+        }
+        TimeBinCount[binnew]++;
+        if(P[i].Type == 0) {TimeBinCountGas[binnew]++;}
+    } else {
+#ifdef GALSF
+        if(P[i].Type == 0 && i < N_gas) {
+            TimeBinSfr[binold] += ((double)CellP[i].Sfr - old_sfr);
+        }
+#endif
+#ifdef SINK_PARTICLES
+        if(P[i].Type == 5) {
+            const double sm  = (double)P[i].Sink_Mass;
+            const double sdm = (double)P[i].Mass;
+            const double smd = (double)P[i].Sink_Mdot;
+            TimeBin_Sink_mass[binold]          += (sm - old_sm);
+            TimeBin_Sink_dynamicalmass[binold] += (sdm - old_sdm);
+            TimeBin_Sink_Mdot[binold]          += (smd - old_smd);
+            if(old_sm > 0.0) {TimeBin_Sink_Medd[binold] -= old_smd / old_sm;}
+            if(sm > 0.0)     {TimeBin_Sink_Medd[binold] += smd / sm;}
+        }
+#endif
+    }
+    (void)old_sfr; (void)old_sm; (void)old_sdm; (void)old_smd;
+}
+
 static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, int n_local,
                                    const void *snap_buf, size_t snap_used,
                                    const void *fg_exec)
@@ -853,6 +924,9 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
     (void)snap_buf; (void)snap_used; (void)fg_exec;
     CfPocketCtx *pc = static_cast<CfPocketCtx *>(user_ctx);
     if(!pc) {return false;}
+    /* Set pending_elapsed_recovery BEFORE cf_clear_pocket_flags so active_budget_idx stays pinned
+     * through cf_complete_elapsed_recovery_or_stop() whenever elapsed time > 0! */
+    pc->pending_elapsed_recovery = ((int64_t)All.Ti_Current > pc->open_ti_beg);
     /* Clear old layout's sparse inflight/suppression bits BEFORE re-resolving indices by key
      * (prevents stale bits after particle rearrangement or migration!). */
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
@@ -883,7 +957,28 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
                 pc->member_indices[(size_t)k] = it->second;
             }
         }
+        std::vector<int>    pre_tb;
+        std::vector<double> pre_sfr, pre_sm, pre_sdm, pre_smd;
         if(loc_restore_ok) {
+            pre_tb.resize((size_t)n_local, 0);
+            pre_sfr.resize((size_t)n_local, 0.0);
+            pre_sm.resize((size_t)n_local, 0.0);
+            pre_sdm.resize((size_t)n_local, 0.0);
+            pre_smd.resize((size_t)n_local, 0.0);
+            for(int k = 0; k < n_local; k++) {
+                const int i = pc->member_indices[(size_t)k];
+                pre_tb[(size_t)k] = (int)P[i].TimeBin;
+#ifdef GALSF
+                if(P[i].Type == 0 && i < N_gas) {pre_sfr[(size_t)k] = (double)CellP[i].Sfr;}
+#endif
+#ifdef SINK_PARTICLES
+                if(P[i].Type == 5) {
+                    pre_sm[(size_t)k]  = (double)P[i].Sink_Mass;
+                    pre_sdm[(size_t)k] = (double)P[i].Mass;
+                    pre_smd[(size_t)k] = (double)P[i].Sink_Mdot;
+                }
+#endif
+            }
             ml_state::ByteCounts bc_r{};
             if(!ml_state::required_bytes((size_t)n_local, 0u, bc_r)) {loc_restore_ok = false;}
             if(loc_restore_ok) {
@@ -901,7 +996,8 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
             }
         }
         if(loc_restore_ok) {
-            /* Restore opening TimeBin and monotonic wakeup (excluded from registry native-field copy) */
+            /* Restore opening TimeBin and monotonic wakeup (excluded from registry native-field copy)
+             * and relink each restored member's timebin list entry in O(1) (zero NumPart scans!). */
             for(int k = 0; k < n_local; k++) {
                 const int i = pc->member_indices[(size_t)k];
                 if(i < 0 || i >= NumPart) {continue;}
@@ -912,15 +1008,15 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
                 if(ml_state::captured_timebin(pc->snap_image, (size_t)k, cap_tb)) {
                     P[i].TimeBin = (short int)cap_tb;
                 }
+                cf_relink_particle_timebin(i, pre_tb[(size_t)k], (int)P[i].TimeBin,
+                                           pre_sfr[(size_t)k], pre_sm[(size_t)k],
+                                           pre_sdm[(size_t)k], pre_smd[(size_t)k]);
             }
         }
     } else {
         pc->member_indices.clear();
     }
 
-    /* Record whether coordinator must run collective elapsed-interval recovery across [open_ti_beg, Ti_Current]
-     * (restore_snapshot itself stays strictly MPI-free per ml_deploy_engine.h contract). */
-    pc->pending_elapsed_recovery = ((int64_t)All.Ti_Current > pc->open_ti_beg);
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
     if(n_local > 0) {
         cf_spatial_grid_relink_members(pc->member_indices);
@@ -1009,7 +1105,8 @@ static double cf_compute_v_scale_collective(const std::vector<MlCfMemberState> &
 
 static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ctx_tag,
                                                  bool arm_closing_if_recovered = false,
-                                                 bool arm_cooling_if_recovered = false)
+                                                 bool arm_cooling_if_recovered = false,
+                                                 bool refresh_active_list = true)
 {
     int need_loc = pc.pending_elapsed_recovery ? 1 : 0;
     int need_all = 0;
@@ -1075,13 +1172,22 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
     double alpha_rec = 0.0;
     if(cool_all) {
         double ev_dummy = 0.0;
-        const bool has_cb = (!pc.meta.has_gas && pc.active_budget_idx >= 0 &&
+        const bool has_cb = (pc.active_budget_idx >= 0 &&
                              (size_t)pc.active_budget_idx < g_cf_cohort_budgets.size());
         const double rec_cap = cf_alpha_budget_cap(pc.meta.has_gas != 0, pc.mode);
+        /* Enforce the SAME prospective signed, absolute, and squared drift caps on recovery
+         * candidates (for BOTH gas and collisionless cohorts) as normal window admission! */
         auto fits_cb = [&](double a_cand) -> bool {
             if(!has_cb) {return true;}
             if(!std::isfinite(a_cand)) {return false;}
-            return (std::fabs(g_cf_cohort_budgets[(size_t)pc.active_budget_idx].cum_signed_alpha + a_cand) <= rec_cap);
+            const auto &cb = g_cf_cohort_budgets[(size_t)pc.active_budget_idx];
+            const double aa = std::fabs(a_cand);
+            if(pc.meta.has_gas) {
+                return (cb.cum_abs_alpha + aa <= rec_cap);
+            }
+            return (std::fabs(cb.cum_signed_alpha + a_cand) <= rec_cap) &&
+                   (cb.cum_abs_alpha + aa <= 4.0 * rec_cap) &&
+                   (cb.cum_sq_alpha + a_cand * a_cand <= 1.25 * rec_cap * rec_cap);
         };
         /* Try Mode 2 KDK at 1x, then 2x/4x refinement if needed to fit remaining collisionless headroom */
         const int mults[3] = {1, 2, 4};
@@ -1131,15 +1237,16 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         return false;
     }
     /* Charge recovery energy defect to the same cohort-lifetime budget so repeated interruptions
-     * cannot bypass the collisionless secular drift cap! */
+     * cannot bypass signed, absolute, or squared drift caps, then release exclusive budget ownership. */
     if(pc.active_budget_idx >= 0 && (size_t)pc.active_budget_idx < g_cf_cohort_budgets.size() && std::isfinite(alpha_rec)) {
         auto &cb = g_cf_cohort_budgets[(size_t)pc.active_budget_idx];
         cb.cum_abs_alpha    += std::fabs(alpha_rec);
         cb.cum_signed_alpha += alpha_rec;
         cb.cum_sq_alpha     += alpha_rec * alpha_rec;
     }
+    pc.active_budget_idx = -1;
     /* Rebase recovered member scheduler clocks (Ti_begstep, dt_step, TimeBin) to All.Ti_Current
-     * using exact primary recovery rules so timestep.cc never advances from the stale opening epoch! */
+     * using exact O(1)-per-member timebin relinking (ZERO O(NumPart) reconstruct_timebins scans!). */
     int b_sync = (int)All.HighestActiveTimeBin;
     if(b_sync < 1) {b_sync = 1;}
     integertime dt_sync = GET_INTEGERTIME_FROM_TIMEBIN(b_sync);
@@ -1149,31 +1256,50 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
     }
     for(int k = 0; k < n_local; k++) {
         const int i = pc.member_indices[(size_t)k];
+        const int old_tb = (int)P[i].TimeBin;
+        double old_sfr = 0.0, old_sm = 0.0, old_sdm = 0.0, old_smd = 0.0;
+#ifdef GALSF
+        if(P[i].Type == 0 && i < N_gas) {old_sfr = (double)CellP[i].Sfr;}
+#endif
+#ifdef SINK_PARTICLES
+        if(P[i].Type == 5) {
+            old_sm  = (double)P[i].Sink_Mass;
+            old_sdm = (double)P[i].Mass;
+            old_smd = (double)P[i].Sink_Mdot;
+        }
+#endif
         cf_write_evolved_member_state(i, rec_out[(size_t)k], rec_ne[(size_t)k], dt_el);
         P[i].Ti_begstep = arm_closing_if_recovered ? (All.Ti_Current - dt_sync) : All.Ti_Current;
         P[i].dt_step    = dt_sync;
         P[i].TimeBin    = (short int)b_sync;
+        cf_relink_particle_timebin(i, old_tb, b_sync, old_sfr, old_sm, old_sdm, old_smd);
     }
     if(n_local > 0) {
         cf_spatial_grid_relink_members(pc.member_indices);
         cf_notify_native_pos_h_dirty(pc.member_indices);
     }
-    /* Reconstruct native timebin linked lists & active list collectively so P[i].TimeBin changes
-     * are immediately consistent for all subsequent consumers (including tree-only run.cc paths). */
     gpu_particles_arena_invalidate();
     gpu_step_sidx_invalidate();
-    reconstruct_timebins();
-    make_list_of_active_particles();
+    if(refresh_active_list) {
+        make_list_of_active_particles();
+    }
     cf_arm_post_advance_suppression(pc, arm_closing_if_recovered, arm_cooling_if_recovered);
     return true;
 }
 
 static void cf_complete_all_pending_recoveries_or_stop(const char *ctx_tag)
 {
+    bool any_rec = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-        (void)cf_complete_elapsed_recovery_or_stop(g_cf_pockets[r], ctx_tag,
-                                                   /*arm_closing_if_recovered=*/true,
-                                                   /*arm_cooling_if_recovered=*/true);
+        if(cf_complete_elapsed_recovery_or_stop(g_cf_pockets[r], ctx_tag,
+                                                /*arm_closing_if_recovered=*/true,
+                                                /*arm_cooling_if_recovered=*/true,
+                                                /*refresh_active_list=*/false)) {
+            any_rec = true;
+        }
+    }
+    if(any_rec) {
+        make_list_of_active_particles();
     }
 }
 
@@ -2599,6 +2725,9 @@ static void cf_before_discrete_event(int event_kind)
         }
     }
     if(g_cf_open_count == 0) {return;}
+    bool any_ev_int = false;
+    const bool kick2_ahead = (event_kind == ML_SS_EVENT_LOCAL_FB);
+    const bool cool_ahead  = (event_kind != ML_SS_EVENT_STARFORM);
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.window_open) {continue;}
@@ -2654,14 +2783,14 @@ static void cf_before_discrete_event(int event_kind)
                 cf_fatal_recovery_stop("ml_superstep:cf_event_cls", "ml_superstep core-flow: fatal classical snapshot restore");
             }
         }
-        const bool kick2_ahead = (event_kind == ML_SS_EVENT_LOCAL_FB);
-        const bool cool_ahead  = (event_kind != ML_SS_EVENT_STARFORM);
         const bool did_rec = cf_complete_elapsed_recovery_or_stop(
-            pc, "ml_superstep:cf_event_recover", kick2_ahead, cool_ahead);
+            pc, "ml_superstep:cf_event_recover", kick2_ahead, cool_ahead, /*refresh_active_list=*/false);
         cf_clear_pocket_flags(&pc, /*clear_closing=*/!(did_rec && kick2_ahead),
                               /*clear_cooling=*/!(did_rec && cool_ahead));
+        any_ev_int = true;
+    }
+    if(any_ev_int) {
         gpu_particles_arena_invalidate();
-        reconstruct_timebins();
         make_list_of_active_particles();
 #ifndef SELFGRAVITY_OFF
         TreeReconstructFlag = 1;
@@ -2765,13 +2894,12 @@ static bool cf_check_and_interrupt_gas_pockets_density(bool is_post_density,
             }
         }
         const bool did_rec = cf_complete_elapsed_recovery_or_stop(
-            pc, "ml_superstep:cf_dens_recover", /*arm_closing=*/true, /*arm_cooling=*/true);
+            pc, "ml_superstep:cf_dens_recover", /*arm_closing=*/true, /*arm_cooling=*/true, /*refresh_active_list=*/false);
         cf_clear_pocket_flags(&pc, /*clear_closing=*/!did_rec, /*clear_cooling=*/!did_rec);
         any_interrupted = true;
     }
     if(any_interrupted) {
         gpu_particles_arena_invalidate();
-        reconstruct_timebins();
         make_list_of_active_particles();
 #ifndef SELFGRAVITY_OFF
         TreeReconstructFlag = 1;
@@ -2822,7 +2950,7 @@ static void cf_intercept_core_wakeups(void)
             }
         }
         const bool did_rec = cf_complete_elapsed_recovery_or_stop(
-            pc, "ml_superstep:cf_wk_recover", /*arm_closing=*/true, /*arm_cooling=*/true);
+            pc, "ml_superstep:cf_wk_recover", /*arm_closing=*/true, /*arm_cooling=*/true, /*refresh_active_list=*/false);
         /* Preserve triggering live wakeup requests (both positive hydro wakeups and negative generic wakeups) */
         for(size_t k = 0; k < pc.member_indices.size() && k < saved_wk.size(); k++) {
             const int i = pc.member_indices[k];
@@ -2841,10 +2969,8 @@ static void cf_intercept_core_wakeups(void)
     }
     if(any_rb) {
         /* Triggering member wakeup requests were already restored into P[i].wakeup + WakeupDirty
-         * with NeedToWakeupParticles_local = 1 above; preserve any pre-existing exterior signal
-         * without scanning NumPart on sparse steps! */
+         * with NeedToWakeupParticles_local = 1 above; timebins were relinked in O(M_local). */
         gpu_particles_arena_invalidate();
-        reconstruct_timebins();
         make_list_of_active_particles();
 #ifndef SELFGRAVITY_OFF
         TreeReconstructFlag = 1;
@@ -3018,31 +3144,51 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.pending_bndry_reconcile) {continue;}
-        pc.pending_bndry_reconcile = false;
         const double dt_w = pc.rec_bndry_dt;
         if(!(dt_w > 0.0) || pc.rec_bndry_tot_members <= 0) {
+            pc.pending_bndry_reconcile = false;
             pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear(); continue;
         }
-        /* Verify 100% exact key match & collective cohort coverage (guards against migration/deletion
-         * between cf_close_due_windows and cf_reconcile_closing_boundary_fluxes!). */
-        int loc_matched = 0, loc_mismatch = 0;
-        if(pc.rec_bndry_indices.size() != pc.rec_bndry_keys.size()) {
-            loc_mismatch = 1;
-        } else {
-            for(size_t k = 0; k < pc.rec_bndry_indices.size(); k++) {
-                const int i = pc.rec_bndry_indices[k];
-                if(i < 0 || i >= NumPart || cf_make_key(i) != pc.rec_bndry_keys[k]) {
-                    loc_mismatch = 1; break;
+        /* Verify 100% exact key match & collective cohort coverage BEFORE clearing pending_bndry_reconcile!
+         * If any rank detects index drift, attempt a local key remap; if global coverage still fails
+         * (e.g., member deleted during intervening decomposition), fail closed via controlled stop so
+         * closing boundary momentum/energy flux is NEVER silently dropped! */
+        auto verify_rec_coverage = [&]() -> bool {
+            int loc_matched = 0, loc_mismatch = 0;
+            if(pc.rec_bndry_indices.size() != pc.rec_bndry_keys.size()) {
+                loc_mismatch = 1;
+            } else {
+                for(size_t k = 0; k < pc.rec_bndry_indices.size(); k++) {
+                    const int i = pc.rec_bndry_indices[k];
+                    if(i < 0 || i >= NumPart || cf_make_key(i) != pc.rec_bndry_keys[k]) {
+                        loc_mismatch = 1; break;
+                    }
+                    loc_matched++;
                 }
-                loc_matched++;
+            }
+            int glob_chk[2] = {0, 0};
+            const int loc_chk[2] = {loc_matched, loc_mismatch};
+            MPI_Allreduce(loc_chk, glob_chk, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            return (glob_chk[1] == 0 && glob_chk[0] == pc.rec_bndry_tot_members);
+        };
+        if(!verify_rec_coverage()) {
+            struct KeyHash {
+                size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
+            };
+            std::unordered_map<MlParticleKey, int, KeyHash> k2p;
+            k2p.reserve((size_t)NumPart + 16u);
+            for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
+            pc.rec_bndry_indices.assign(pc.rec_bndry_keys.size(), -1);
+            for(size_t k = 0; k < pc.rec_bndry_keys.size(); k++) {
+                auto it = k2p.find(pc.rec_bndry_keys[k]);
+                if(it != k2p.end()) {pc.rec_bndry_indices[k] = it->second;}
+            }
+            if(!verify_rec_coverage()) {
+                cf_fatal_recovery_stop("ml_superstep:cf_reconcile_coverage",
+                                       "ml_superstep core-flow: fatal closing boundary cohort coverage loss");
             }
         }
-        int glob_chk[2] = {0, 0};
-        const int loc_chk[2] = {loc_matched, loc_mismatch};
-        MPI_Allreduce(loc_chk, glob_chk, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        if(glob_chk[1] != 0 || glob_chk[0] != pc.rec_bndry_tot_members) {
-            pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear(); continue;
-        }
+        pc.pending_bndry_reconcile = false;
 
         /* Pass 1: total mass, COM velocity, and thermal slack at closing t_1 */
         double loc_m6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; /* M, M*v[3], U_slack, E_tot */
@@ -3260,7 +3406,7 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
                 if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                     cf_fatal_recovery_stop("ml_superstep:cf_snap_mode1", "ml_superstep core-flow: fatal snapshot interrupt restore");
                 }
-                cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_snap_m1_recover");
+                cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_snap_m1_recover", false, false, /*refresh_active_list=*/false);
                 cf_clear_pocket_flags(&pc, /*clear_closing=*/true, /*clear_cooling=*/true);
                 any_restored = true;
             }
@@ -3276,15 +3422,15 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
             }
             const bool did_rec = cf_complete_elapsed_recovery_or_stop(
                 pc, "ml_superstep:cf_drain_cls_recover",
-                /*arm_closing_if_recovered=*/is_topo, /*arm_cooling_if_recovered=*/is_topo);
+                /*arm_closing_if_recovered=*/is_topo, /*arm_cooling_if_recovered=*/is_topo,
+                /*refresh_active_list=*/false);
             cf_clear_pocket_flags(&pc, /*clear_closing=*/!(is_topo && did_rec),
                                   /*clear_cooling=*/!(is_topo && did_rec));
             any_restored = true;
         }
     }
     if(any_restored && !is_topo) {
-        /* cf_ad_restore_snapshot already evolved restored pockets to All.Ti_Current; refresh timebins & active list */
-        reconstruct_timebins();
+        /* Restored/recovered members were relinked in O(M_local); refresh active list once. */
         make_list_of_active_particles();
     }
     gpu_particles_arena_invalidate();

@@ -10204,6 +10204,7 @@ void ml_superstep_arm_drift_after_opening_kick(void)
                         CellP[idx].DtInternalEnergy = 0;
                     }
                 }
+                if(n_m > 0u) {gizmo_motion_bound_raise(pc.member_indices.data(), (int)n_m);}
                 touched_cf = true;
             }
             pc.pending_b_cut = 0;
@@ -10243,6 +10244,7 @@ void ml_superstep_arm_drift_after_opening_kick(void)
                 CellP[i].DtInternalEnergy = 0;
             }
         }
+        if(n_mem > 0u) {gizmo_motion_bound_raise(g_ss_ctx.member_indices.data(), (int)n_mem);}
         gpu_particles_arena_invalidate();
     }
     std::fill(g_ss_ctx.is_opening_suppressed.begin(), g_ss_ctx.is_opening_suppressed.end(), 0u);
