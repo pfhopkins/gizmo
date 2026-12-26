@@ -58,6 +58,8 @@ struct CrImplicitCsrEdge {
     int             j = 0;
     CrImplicitVec3d w_ij{};
     CrImplicitVec3d w_ji{};
+    double          g_i = 0.0; /* symmetric 1-hop field-aligned face geometric factor (cell i) */
+    double          g_j = 0.0; /* symmetric 1-hop field-aligned face geometric factor (cell j) */
 };
 
 /* Device pointer view into the assembled multi-bin Mimetic D^T W D linear system,

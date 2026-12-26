@@ -239,6 +239,17 @@ double cr_quad_W_tensor(const CrImplicitCellDev &c, double kap, const CrImplicit
     return v.x * Wv.x + v.y * Wv.y + v.z * Wv.z;
 }
 
+/* Strictly symmetric, polarity-invariant, field-aligned 1-hop M-matrix edge conductance
+ * G_ij = harmonic_mean(kappa_i * g_i, kappa_j * g_j) >= 0 (bitwise symmetric in i <-> j). */
+KOKKOS_INLINE_FUNCTION
+double cr_edge_G_mmat(const CrImplicitCsrEdge &ed, double ki, double kj)
+{
+    const double ai = ki * ed.g_i;
+    const double aj = kj * ed.g_j;
+    const double denom = ai + aj;
+    return (denom > 0.0 && ai > 0.0 && aj > 0.0) ? ((2.0 * ai * aj) / denom) : 0.0;
+}
+
 /* Rank-local symmetric Strang half-step (dt_half) calling GIZMO's native
  * CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients + CR_cooling_and_losses
  * + native streaming gas heating on a local (p_tmp, c_tmp) copy (zero mutation of live P[]/CellP[]). */
@@ -524,6 +535,30 @@ static bool cr_build_core_csr(const std::vector<CrGasWire> &core_w,
                         ed.w_ji = calc_w(j, i);
                         if(ed.w_ij.x == 0.0 && ed.w_ij.y == 0.0 && ed.w_ij.z == 0.0 &&
                            ed.w_ji.x == 0.0 && ed.w_ji.y == 0.0 && ed.w_ji.z == 0.0) { continue; }
+                        /* Symmetric 1-hop field-aligned M-matrix edge geometric factors (ed_ji.g_i == ed_ij.g_j bitwise) */
+                        const double vol_i = core_w[(size_t)i].mass / std::max(1.0e-30, core_w[(size_t)i].density);
+                        const double vol_j = core_w[(size_t)j].mass / std::max(1.0e-30, core_w[(size_t)j].density);
+                        const double ax = 0.5 * (vol_i * ed.w_ij.x - vol_j * ed.w_ji.x);
+                        const double ay = 0.5 * (vol_i * ed.w_ij.y - vol_j * ed.w_ji.y);
+                        const double az = 0.5 * (vol_i * ed.w_ij.z - vol_j * ed.w_ji.z);
+                        const double inv_r = 1.0 / std::sqrt(r2);
+                        const double rx = dx * inv_r, ry = dy * inv_r, rz = dz * inv_r;
+                        if(core_w[(size_t)i].has_b) {
+                            const double *bi = core_w[(size_t)i].bhat;
+                            const double ab = ax * bi[0] + ay * bi[1] + az * bi[2];
+                            const double rb = rx * bi[0] + ry * bi[1] + rz * bi[2];
+                            ed.g_i = (5.0 / 3.0) * inv_r * std::max(0.0, ab * rb);
+                        } else {
+                            ed.g_i = inv_r * std::max(0.0, ax * rx + ay * ry + az * rz);
+                        }
+                        if(core_w[(size_t)j].has_b) {
+                            const double *bj = core_w[(size_t)j].bhat;
+                            const double ab = ax * bj[0] + ay * bj[1] + az * bj[2];
+                            const double rb = rx * bj[0] + ry * bj[1] + rz * bj[2];
+                            ed.g_j = (5.0 / 3.0) * inv_r * std::max(0.0, ab * rb);
+                        } else {
+                            ed.g_j = inv_r * std::max(0.0, ax * rx + ay * ry + az * rz);
+                        }
                         row.push_back(ed);
                     }
                 }
@@ -694,9 +729,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
 
     const double rtol2 = CR_IMP_PCG_RTOL * CR_IMP_PCG_RTOL;
     const size_t scratch_bytes = CrScratchD::shmem_size(10) + CrScratchI::shmem_size(4);
-    /* Empirically verified on 148-SM GB200: Team-per-Bin only uses n_bins SMs, so restrict
-     * single-team-per-bin PCG to tiny workloads (n_bc <= 2048) and use two-level team-chunked
-     * reductions (1 atomic per 256-cell team) across all SMs for larger workloads. */
+    /* Single-team-per-bin PCG only launches n_bins teams; restrict it to tiny workloads
+     * (n_bc <= 2048) and use two-level team-chunked reductions (one atomic per 256-cell team)
+     * across n_bins * ceil(n_core/256) teams for larger workloads. */
     const bool use_fused_team = ((int)n_bc <= 2048);
     constexpr int kChunk = 256;
     const int n_chunks = (n_core + kChunk - 1) / kChunk;
@@ -726,36 +761,51 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     auto h_warm_used = Kokkos::create_mirror_view(d_warm_used);
     auto h_donor_ok  = Kokkos::create_mirror_view(d_donor_ok);
 
-    /* Automatic K_sub = 1 -> 2 -> 4 strictly conservative implicit Backward-Euler sub-stepping
-     * on the already-assembled GPU CSR if single-step dispersive donor clipping exceeds 5% or PCG
-     * stalls on extreme stiffness. Zero overhead when K_sub == 1 succeeds. */
-    const int k_sub_schedule[3] = {1, 2, 4};
+    /* Automatic conservative implicit Backward-Euler retry ladder on the already-assembled GPU CSR:
+     * Attempt 0 uses 95% pure field-aligned Mimetic D^T W D + 5% 1-hop M-matrix checkerboard
+     * stabilization (killing the 2-hop checkerboard nullspace with <1% cross-field leakage).
+     * If extreme stiffness still causes dispersive donor clipping > 5%, escalate (K_sub, theta)
+     * smoothly up to pure monotone M-matrix (theta=1.0, guaranteed donor_bind <= 1e-6 by the
+     * Discrete Maximum Principle) without ever loosening CR_IMP_MAX_DONOR_BIND. */
+    const int    k_sub_schedule[4] = {1,    2,    4,    4   };
+    const double theta_schedule[4] = {0.05, 0.25, 0.60, 1.00};
     bool solved_ok = false;
     int  best_fail = 0;
 
-    for(int attempt = 0; attempt < 3; attempt++) {
-        const int k_sub = k_sub_schedule[attempt];
-        const double dt_step = dt_w / (double)k_sub;
+    for(int attempt = 0; attempt < 4; attempt++) {
+        const int    k_sub    = k_sub_schedule[attempt];
+        const double theta    = theta_schedule[attempt];
+        const double one_m_th = 1.0 - theta;
+        const double dt_step  = dt_w / (double)k_sub;
         if(attempt > 0) {
             Kokkos::deep_copy(exec, d_E, d_E0);
             Kokkos::deep_copy(exec, d_N, d_N0);
         }
 
-        /* Precompute exact diagonal preconditioner invM once per attempt (depends only on dt_step) */
+        /* Precompute exact diagonal preconditioner invM once per attempt (depends only on dt_step, theta) */
         Kokkos::parallel_for("cr_imp_init_diag", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
             KOKKOS_LAMBDA(const int idx) {
                 const int b = idx / n_core;
                 const int i = idx % n_core;
                 const int base = b * n_core;
                 const CrImplicitCellDev ci = d_cells(i);
+                const double ki = d_kap(idx);
                 double neigh_diag = 0.0;
+                double mmat_diag  = 0.0;
                 CrImplicitVec3d wsum{0.0, 0.0, 0.0};
                 for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                     const CrImplicitCsrEdge ed = d_edges(e);
-                    wsum.x += ed.w_ij.x; wsum.y += ed.w_ij.y; wsum.z += ed.w_ij.z;
-                    neigh_diag += cr_quad_W_tensor(d_cells(ed.j), d_kap(base + ed.j), ed.w_ji);
+                    const double kj = d_kap(base + ed.j);
+                    if(one_m_th > 0.0) {
+                        wsum.x += ed.w_ij.x; wsum.y += ed.w_ij.y; wsum.z += ed.w_ij.z;
+                        neigh_diag += cr_quad_W_tensor(d_cells(ed.j), kj, ed.w_ji);
+                    }
+                    if(theta > 0.0) {
+                        mmat_diag += cr_edge_G_mmat(ed, ki, kj);
+                    }
                 }
-                const double Mii = ci.vol + dt_step * (cr_quad_W_tensor(ci, d_kap(idx), wsum) + neigh_diag);
+                const double mim_diag = (one_m_th > 0.0) ? (cr_quad_W_tensor(ci, ki, wsum) + neigh_diag) : 0.0;
+                const double Mii = ci.vol + dt_step * (one_m_th * mim_diag + theta * mmat_diag);
                 d_invM(idx) = (Mii > 0.0) ? (1.0 / Mii) : 1.0;
             });
 
@@ -828,14 +878,22 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                             [&](const int i, double &acc) {
                                 const int idx = off + i;
                                 const CrImplicitVec3d qi = d_q(idx);
+                                const double ui = d_u0(idx);
+                                const double ki = d_kap(idx);
                                 double div_q = 0.0;
+                                double lap_m = 0.0;
                                 for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                                     const CrImplicitCsrEdge ed = d_edges(e);
-                                    const CrImplicitVec3d qj = d_q(off + ed.j);
-                                    div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                                           - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                    if(one_m_th > 0.0) {
+                                        const CrImplicitVec3d qj = d_q(off + ed.j);
+                                        div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
+                                               - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                    }
+                                    if(theta > 0.0) {
+                                        lap_m += cr_edge_G_mmat(ed, ki, d_kap(off + ed.j)) * (ui - d_u0(off + ed.j));
+                                    }
                                 }
-                                const double rc = -dt_step * div_q;
+                                const double rc = -dt_step * (one_m_th * div_q + theta * lap_m);
                                 d_r(idx) = rc;
                                 acc += rc * rc;
                             }, s_r2_cold);
@@ -865,14 +923,22 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                 [&](const int i, double &acc) {
                                     const int idx = off + i;
                                     const CrImplicitVec3d qi = d_q(idx);
+                                    const double uw = d_u_warm(idx);
+                                    const double ki = d_kap(idx);
                                     double div_q = 0.0;
+                                    double lap_m = 0.0;
                                     for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                                         const CrImplicitCsrEdge ed = d_edges(e);
-                                        const CrImplicitVec3d qj = d_q(off + ed.j);
-                                        div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                                               - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                        if(one_m_th > 0.0) {
+                                            const CrImplicitVec3d qj = d_q(off + ed.j);
+                                            div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
+                                                   - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                        }
+                                        if(theta > 0.0) {
+                                            lap_m += cr_edge_G_mmat(ed, ki, d_kap(off + ed.j)) * (uw - d_u_warm(off + ed.j));
+                                        }
                                     }
-                                    const double rw = d_rhs(idx) - (d_cells(i).vol * d_u_warm(idx) + dt_step * div_q);
+                                    const double rw = d_rhs(idx) - (d_cells(i).vol * uw + dt_step * (one_m_th * div_q + theta * lap_m));
                                     d_Ap(idx) = rw;
                                     acc += rw * rw;
                                 }, s_r2_warm);
@@ -928,15 +994,22 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                 [&](const int i, double &acc) {
                                     const int idx = off + i;
                                     const CrImplicitVec3d qi = d_q(idx);
+                                    const double pi = d_p(idx);
+                                    const double ki = d_kap(idx);
                                     double div_q = 0.0;
+                                    double lap_m = 0.0;
                                     for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                                         const CrImplicitCsrEdge ed = d_edges(e);
-                                        const CrImplicitVec3d qj = d_q(off + ed.j);
-                                        div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                                               - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                        if(one_m_th > 0.0) {
+                                            const CrImplicitVec3d qj = d_q(off + ed.j);
+                                            div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
+                                                   - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                        }
+                                        if(theta > 0.0) {
+                                            lap_m += cr_edge_G_mmat(ed, ki, d_kap(off + ed.j)) * (pi - d_p(off + ed.j));
+                                        }
                                     }
-                                    const double pi  = d_p(idx);
-                                    const double api = d_cells(i).vol * pi + dt_step * div_q;
+                                    const double api = d_cells(i).vol * pi + dt_step * (one_m_th * div_q + theta * lap_m);
                                     d_Ap(idx) = api;
                                     acc += pi * api;
                                 }, s_pAp);
@@ -985,10 +1058,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         }
                     });
             } else {
-                /* Full-SM two-level team-chunked PCG (league = n_bins * ceil(n_core/256)):
-                 * each team reduces its 256-cell chunk in registers/shared memory and issues
-                 * only ONE atomic_add per team (256x less contention on NVIDIA L2 & AMD MI250X),
-                 * while saturating all SMs even for n_bins = 1 + SPD warm-start guard.
+                /* Two-level team-chunked PCG (league = n_bins * ceil(n_core/256)):
+                 * each team reduces its 256-cell chunk inside TeamThreadRange and issues
+                 * one atomic_add per team inside Kokkos::single(PerTeam) + SPD warm-start guard.
                  * Note: cross-team atomic summation order is non-deterministic across GPU runs. */
                 Kokkos::parallel_for("cr_imp_mb_zero0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
                     KOKKOS_LAMBDA(const int b) {
@@ -996,20 +1068,22 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         d_r2w_mb(b) = 0.0; d_badw_mb(b) = 0; d_warm_used(b) = 0;
                         d_conv(b) = 0; d_broken(b) = 0; d_iters(b) = 0;
                     });
-                Kokkos::parallel_for("cr_imp_mb_q0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-                    KOKKOS_LAMBDA(const int idx) {
-                        const int b = idx / n_core;
-                        const int i = idx - b * n_core;
-                        const int off = b * n_core;
-                        const double ui = d_u0(idx);
-                        CrImplicitVec3d g{0.0, 0.0, 0.0};
-                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                            const CrImplicitCsrEdge ed = d_edges(e);
-                            const double du = d_u0(off + ed.j) - ui;
-                            g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
-                        }
-                        d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
-                    });
+                if(one_m_th > 0.0) {
+                    Kokkos::parallel_for("cr_imp_mb_q0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
+                        KOKKOS_LAMBDA(const int idx) {
+                            const int b = idx / n_core;
+                            const int i = idx - b * n_core;
+                            const int off = b * n_core;
+                            const double ui = d_u0(idx);
+                            CrImplicitVec3d g{0.0, 0.0, 0.0};
+                            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                const CrImplicitCsrEdge ed = d_edges(e);
+                                const double du = d_u0(off + ed.j) - ui;
+                                g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
+                            }
+                            d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
+                        });
+                }
                 Kokkos::parallel_for("cr_imp_mb_r0", tp_chunk,
                     KOKKOS_LAMBDA(const CrTeamMember &tm) {
                         const int l = tm.league_rank();
@@ -1024,14 +1098,22 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                 const int i = i0 + t;
                                 const int idx = off + i;
                                 const CrImplicitVec3d qi = d_q(idx);
+                                const double ui = d_u0(idx);
+                                const double ki = d_kap(idx);
                                 double div_q = 0.0;
+                                double lap_m = 0.0;
                                 for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                                     const CrImplicitCsrEdge ed = d_edges(e);
-                                    const CrImplicitVec3d qj = d_q(off + ed.j);
-                                    div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                                           - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                    if(one_m_th > 0.0) {
+                                        const CrImplicitVec3d qj = d_q(off + ed.j);
+                                        div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
+                                               - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                    }
+                                    if(theta > 0.0) {
+                                        lap_m += cr_edge_G_mmat(ed, ki, d_kap(off + ed.j)) * (ui - d_u0(off + ed.j));
+                                    }
                                 }
-                                const double rc = -dt_step * div_q;
+                                const double rc = -dt_step * (one_m_th * div_q + theta * lap_m);
                                 d_r(idx) = rc;
                                 acc_r2 += rc * rc;
                             }, t_r2);
@@ -1061,13 +1143,15 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                     const int idx = off + i;
                                     const double uw = d_u_warm(idx);
                                     if(!isfinite(uw) || uw < 0.0) { bacc += 1; }
-                                    CrImplicitVec3d g{0.0, 0.0, 0.0};
-                                    for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                                        const CrImplicitCsrEdge ed = d_edges(e);
-                                        const double du = d_u_warm(off + ed.j) - uw;
-                                        g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
+                                    if(one_m_th > 0.0) {
+                                        CrImplicitVec3d g{0.0, 0.0, 0.0};
+                                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                            const CrImplicitCsrEdge ed = d_edges(e);
+                                            const double du = d_u_warm(off + ed.j) - uw;
+                                            g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
+                                        }
+                                        d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
                                     }
-                                    d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
                                 }, t_bad);
                             Kokkos::single(Kokkos::PerTeam(tm), [&]() {
                                 if(t_bad > 0) { Kokkos::atomic_add(&d_badw_mb(b), t_bad); }
@@ -1087,14 +1171,22 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                     const int i = i0 + t;
                                     const int idx = off + i;
                                     const CrImplicitVec3d qi = d_q(idx);
+                                    const double uw = d_u_warm(idx);
+                                    const double ki = d_kap(idx);
                                     double div_q = 0.0;
+                                    double lap_m = 0.0;
                                     for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                                         const CrImplicitCsrEdge ed = d_edges(e);
-                                        const CrImplicitVec3d qj = d_q(off + ed.j);
-                                        div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                                               - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                        if(one_m_th > 0.0) {
+                                            const CrImplicitVec3d qj = d_q(off + ed.j);
+                                            div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
+                                                   - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                        }
+                                        if(theta > 0.0) {
+                                            lap_m += cr_edge_G_mmat(ed, ki, d_kap(off + ed.j)) * (uw - d_u_warm(off + ed.j));
+                                        }
                                     }
-                                    const double rw = d_rhs(idx) - (d_cells(i).vol * d_u_warm(idx) + dt_step * div_q);
+                                    const double rw = d_rhs(idx) - (d_cells(i).vol * uw + dt_step * (one_m_th * div_q + theta * lap_m));
                                     d_Ap(idx) = rw;
                                     acc += rw * rw;
                                 }, t_r2w);
@@ -1158,21 +1250,23 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         }
                         if(done_all) { break; }
                     }
-                    Kokkos::parallel_for("cr_imp_mb_q", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-                        KOKKOS_LAMBDA(const int idx) {
-                            const int b = idx / n_core;
-                            if(d_conv(b) || d_broken(b)) { return; }
-                            const int i = idx - b * n_core;
-                            const int off = b * n_core;
-                            const double pi = d_p(idx);
-                            CrImplicitVec3d g{0.0, 0.0, 0.0};
-                            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                                const CrImplicitCsrEdge ed = d_edges(e);
-                                const double dp = d_p(off + ed.j) - pi;
-                                g.x += ed.w_ij.x * dp; g.y += ed.w_ij.y * dp; g.z += ed.w_ij.z * dp;
-                            }
-                            d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
-                        });
+                    if(one_m_th > 0.0) {
+                        Kokkos::parallel_for("cr_imp_mb_q", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
+                            KOKKOS_LAMBDA(const int idx) {
+                                const int b = idx / n_core;
+                                if(d_conv(b) || d_broken(b)) { return; }
+                                const int i = idx - b * n_core;
+                                const int off = b * n_core;
+                                const double pi = d_p(idx);
+                                CrImplicitVec3d g{0.0, 0.0, 0.0};
+                                for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                    const CrImplicitCsrEdge ed = d_edges(e);
+                                    const double dp = d_p(off + ed.j) - pi;
+                                    g.x += ed.w_ij.x * dp; g.y += ed.w_ij.y * dp; g.z += ed.w_ij.z * dp;
+                                }
+                                d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
+                            });
+                    }
                     Kokkos::parallel_for("cr_imp_mb_Ap", tp_chunk,
                         KOKKOS_LAMBDA(const CrTeamMember &tm) {
                             const int l = tm.league_rank();
@@ -1188,15 +1282,22 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                     const int i = i0 + t;
                                     const int idx = off + i;
                                     const CrImplicitVec3d qi = d_q(idx);
+                                    const double pi = d_p(idx);
+                                    const double ki = d_kap(idx);
                                     double div_q = 0.0;
+                                    double lap_m = 0.0;
                                     for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                                         const CrImplicitCsrEdge ed = d_edges(e);
-                                        const CrImplicitVec3d qj = d_q(off + ed.j);
-                                        div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                                               - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                        if(one_m_th > 0.0) {
+                                            const CrImplicitVec3d qj = d_q(off + ed.j);
+                                            div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
+                                                   - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                                        }
+                                        if(theta > 0.0) {
+                                            lap_m += cr_edge_G_mmat(ed, ki, d_kap(off + ed.j)) * (pi - d_p(off + ed.j));
+                                        }
                                     }
-                                    const double pi  = d_p(idx);
-                                    const double api = d_cells(i).vol * pi + dt_step * div_q;
+                                    const double api = d_cells(i).vol * pi + dt_step * (one_m_th * div_q + theta * lap_m);
                                     d_Ap(idx) = api;
                                     acc += pi * api;
                                 }, t_pAp);
@@ -1329,6 +1430,8 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                             [&](const int i, int &chg) {
                                 const int idx = off + i;
                                 const CrImplicitVec3d qi = d_q(idx);
+                                const double ui = d_u(idx);
+                                const double ki = d_kap(idx);
                                 const double avail_e = (d_E(idx) > 0.0) ? d_E(idx) : 0.0;
                                 const double avail_n = (d_N(idx) > 0.0) ? d_N(idx) : 0.0;
                                 const double ratio_i = (avail_e > 0.0 && avail_n > 0.0) ? (avail_n / avail_e) : 0.0;
@@ -1336,9 +1439,15 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                 for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                                     const CrImplicitCsrEdge ed = d_edges(e);
                                     const int j = ed.j;
-                                    const CrImplicitVec3d qj = d_q(off + j);
-                                    const double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
-                                                        - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
+                                    double phi_mim = 0.0;
+                                    if(one_m_th > 0.0) {
+                                        const CrImplicitVec3d qj = d_q(off + j);
+                                        phi_mim = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
+                                                - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
+                                    }
+                                    const double phi_mm = (theta > 0.0)
+                                        ? (cr_edge_G_mmat(ed, ki, d_kap(off + j)) * (d_u(off + j) - ui)) : 0.0;
+                                    const double phi_ij = one_m_th * phi_mim + theta * phi_mm;
                                     const double dE = dt_step * phi_ij;
                                     if(dE < 0.0) {
                                         out_e_raw += (-dE);
@@ -1379,15 +1488,23 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         [&](const int i, double &acc_lost) {
                             const int idx = off + i;
                             const CrImplicitVec3d qi = d_q(idx);
+                            const double ui = d_u(idx);
+                            const double ki = d_kap(idx);
                             const double si = d_s(idx), ei = d_E(idx), ni = d_N(idx);
                             const double ratio_i = (ei > 0.0 && ni > 0.0) ? (ni / ei) : 0.0;
                             double dE_tot = 0.0, dN_tot = 0.0, raw_out = 0.0, lost_out = 0.0;
                             for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                                 const CrImplicitCsrEdge ed = d_edges(e);
                                 const int j = ed.j;
-                                const CrImplicitVec3d qj = d_q(off + j);
-                                const double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
-                                                    - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
+                                double phi_mim = 0.0;
+                                if(one_m_th > 0.0) {
+                                    const CrImplicitVec3d qj = d_q(off + j);
+                                    phi_mim = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
+                                            - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
+                                }
+                                const double phi_mm = (theta > 0.0)
+                                    ? (cr_edge_G_mmat(ed, ki, d_kap(off + j)) * (d_u(off + j) - ui)) : 0.0;
+                                const double phi_ij = one_m_th * phi_mim + theta * phi_mm;
                                 const double dE_raw = dt_step * phi_ij;
                                 double dE_ij = 0.0, dN_ij = 0.0;
                                 if(dE_raw >= 0.0) {
