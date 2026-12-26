@@ -63,6 +63,7 @@ struct MlCfMemberState {
     double Z_met     = 0.0;
     double dt_loc    = 0.0;
     int    is_gas    = 0;
+    int    is_bndry  = 0; /* 1 if gas member sits within exterior hydro kernel + edge-drift reach of r_cut */
 };
 
 /* Per-member proposed endpoint state returned by ml_op_core_flow_propose_collective(). */
