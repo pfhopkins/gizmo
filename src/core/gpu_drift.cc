@@ -1368,6 +1368,7 @@ int gizmo_gpu_merge_split_has_any_candidate(int *out_has_cand)
     *out_has_cand = 0;
     return 1;
 #elif !defined(PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT) && \
+      !defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) && \
       !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && \
       !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
     if(NumPart <= 0) {*out_has_cand = 0; return 1;}

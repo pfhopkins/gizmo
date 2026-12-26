@@ -119,6 +119,48 @@ static inline double merge_kinetic_dissipation_fraction(int i, int j)
 #endif /* define a mass threshold for this model above which a 'hyper-element' has accreted enough to be treated as 'normal' */
 
 
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+#ifdef FIRE_BHS
+/*! Galaxy simulations with black holes: the maximum cell size is enforced only around a chosen center, or gas expanding into the vacuum outside the high-resolution
+    region is refined without limit. The center is the most massive black hole above some minimum mass (none: nothing is enforced). To use a different region, change
+    only the two values and the routine here (e.g. All.SpecialParticle_Position_ForRefinement holds the position of a 'special' particle, if those are used). */
+#define MAX_RESOLUTION_REGION_RADIUS_IN_KPC (100.)          /* physical */
+#define MAX_RESOLUTION_REGION_MIN_SINK_MASS_IN_SOLAR (1.e5)
+static int MaxResolutionRegion_IsSet = 0;
+static Vec3<double> MaxResolutionRegion_Center;
+static void set_max_resolution_region(void) /* called by all tasks at the start of each merge/split pass */
+{
+    struct {double mass; int task;} local = {MAX_RESOLUTION_REGION_MIN_SINK_MASS_IN_SOLAR / UNIT_MASS_IN_SOLAR, -1}, global;
+    double center[3] = {0,0,0};
+    for(int i = 0; i < NumPart; i++)
+    {
+        if((P[i].Type != 5) || !(P[i].Mass > 0) || !(P[i].Sink_Mass > local.mass)) {continue;}
+        local.mass = P[i].Sink_Mass; local.task = ThisTask; for(int k = 0; k < 3; k++) {center[k] = P[i].Pos[k];}
+    }
+    if(local.task < 0) {local.mass = -1; local.task = ThisTask;} /* none on this task */
+    MPI_Allreduce(&local, &global, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+    MPI_Bcast(center, 3, MPI_DOUBLE, global.task, MPI_COMM_WORLD);
+    MaxResolutionRegion_IsSet = (global.mass > 0); MaxResolutionRegion_Center = {center[0], center[1], center[2]};
+}
+#endif
+
+/*! Does a gas cell with the density of cell i and the given mass exceed 'tolerance' times the mass at which its size (Mass/Density)^(1/NUMDIMS) equals the
+    value of the flag, a physical length in code units? Cells split above a tolerance of 2, and do not merge above 0.5, whatever the other criteria ask for. */
+static int mass_exceeds_spatial_resolution_limit(int i, double mass, double tolerance)
+{
+    if((P[i].Type != 0) || !(CellP[i].Density > 0)) {return 0;}
+    double dx_max = (MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) / All.cf_atime; // density is co-moving, so convert the physical size to co-moving
+#ifdef FIRE_BHS
+    if(!MaxResolutionRegion_IsSet) {return 0;}
+    Vec3<double> dp = {P[i].Pos[0] - MaxResolutionRegion_Center[0], P[i].Pos[1] - MaxResolutionRegion_Center[1], P[i].Pos[2] - MaxResolutionRegion_Center[2]}; nearest_xyz(dp);
+    double r = dp.norm() * All.cf_atime * UNIT_LENGTH_IN_KPC / MAX_RESOLUTION_REGION_RADIUS_IN_KPC;
+    if(r > 1) {dx_max *= pow(r, 4);} // steep ramp, so the limit quickly becomes irrelevant outside of the region
+#endif
+    return (mass >= tolerance * CellP[i].Density * pow(dx_max, NUMDIMS)) ? 1 : 0;
+}
+#endif
+
+
 /*! Here we can insert any desired criteria for particle mergers: by default, this will occur
     when particles fall below some minimum mass threshold */
 int does_particle_need_to_be_merged(int i)
@@ -137,6 +179,9 @@ int does_particle_need_to_be_merged(int i)
 #else
 #ifdef GRAIN_RDI_TESTPROBLEM
     return 0;
+#endif
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 0.5)) {return 0;} // before the criteria below: a merger is considered first, so would prevent the split
 #endif
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
     if(P[i].Type==4) {return evaluate_starstar_merger_for_starcluster_eligibility(i);}
@@ -190,6 +235,9 @@ int does_particle_need_to_be_split(int i)
     if(P[i].Type==4) {return 0;}
 #endif
     if(P[i].Mass >= (All.MaxMassForParticleSplit*target_mass_renormalization_factor_for_mergesplit(i,1))) {return 1;}
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2.)) {return 1;}
+#endif
 #ifdef PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT
     if(P[i].Type == 0)
     {
@@ -362,6 +410,9 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
 void merge_and_split_particles(void)
 {
     if(ghost_require_no_live_pool_for_layout_change("merge_and_split_particles")) {return;}
+#if defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) && defined(FIRE_BHS)
+    set_max_resolution_region();
+#endif
     struct flags_merg_split {
         int flag; // 0 for nothing, -1 for clipping, 1 for merging, 2 for splitting, and 3 marked as merged
         int target_index;
@@ -707,6 +758,9 @@ void merge_and_split_particles(void)
                         Vec3<double> dp_ij = P[i].Pos - P[j].Pos; nearest_xyz(dp_ij);
                         if (gr_pair_crosses_excised_hole(P[i].Pos, P[i].KernelRadius, dp_ij, P[j].KernelRadius)) {do_allow_merger = 0;}
                     }
+#endif
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+                    if (do_allow_merger && mass_exceeds_spatial_resolution_limit(j, P[i].Mass+P[j].Mass, 2.)) {do_allow_merger = 0;} /* the merged cell would be split again */
 #endif
                     if ((j<0)||(j==i)||(P[j].Type!=P[i].Type)||(P[j].Mass<=0)||(Ptmp[j].flag!=0)||(m_eff>=threshold_val)) {do_allow_merger=0;}
 #ifdef GALSF_RESOLVEDISM_RECORDS
