@@ -773,6 +773,7 @@ static void ml_rt_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double lum_t
             if(!have_nn_loc) {ctx->release_win_lease();}
         }
     }
+
     int have_nn_glob = 0;
     MPI_Allreduce(&have_nn_loc, &have_nn_glob, 1, MPI_INT, MPI_LAND, comm);
     if(!have_nn_glob) {
@@ -801,7 +802,6 @@ static void ml_rt_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double lum_t
         }
         ctx->verified_gen   = loc_gen;
         ctx->validated_xwin = 0;
-    }
     }
 
     ctx->norm          = nb;
@@ -911,7 +911,6 @@ static void ml_rt_hook_finish_window(void *ctx_ptr, MPI_Comm comm, uint64_t topo
     const int n_sam = (int)(ctx->win_teach_Y.size() / (size_t)ML_RT_NN_OUT);
     if(!ctx->win_used_warm) {
         (void)ml_rt_submit_async_dag_train(comm, topo_epoch, ctx->win_teach_X, ctx->win_teach_Y, n_sam, lum_tot_now);
-    }
     }
 }
 
