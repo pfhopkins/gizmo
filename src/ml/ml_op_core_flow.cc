@@ -1453,18 +1453,21 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
     }
 
     /* 1. Exact linear momentum & COM position closure using exact net COM acceleration meta.a_com */
-    double xc0[3], vc0[3], xc1_tgt[3], vc1_tgt[3], xc1_cur[3], vc1_cur[3];
+    double xc0[3], vc0[3], xc1_tgt[3], vc1_tgt[3], vc1_cur[3];
     for(int d = 0; d < 3; d++) {
         xc0[d]     = ref0[d] + dX0_m[d] / M_tot;
         vc0[d]     = P0[d] / M_tot;
         xc1_tgt[d] = xc0[d] + vc0[d] * dt_w + 0.5 * meta.a_com[d] * dt_w * dt_w;
         vc1_tgt[d] = vc0[d] + meta.a_com[d] * dt_w;
-        xc1_cur[d] = ref1[d] + dX1_m[d] / M_tot;
         vc1_cur[d] = P1[d] / M_tot;
     }
     for(int i = 0; i < n; i++) {
         for(int d = 0; d < 3; d++) {
-            all_out[(size_t)i].x1[d] = ref1[d] + r1_rel[(size_t)i*3u + (size_t)d] + (xc1_tgt[d] - xc1_cur[d]);
+            /* Preserve each member's original coordinate image (never teleport by +-box_L across a
+             * periodic seam under BOX_PERIODIC + GRAVITY_NOT_PERIODIC, matching ml_cf_compute_work_dev). */
+            const double r0c = r0_rel[(size_t)i*3u + (size_t)d] - dX0_m[d] / M_tot;
+            const double r1c = r1_rel[(size_t)i*3u + (size_t)d] - dX1_m[d] / M_tot;
+            all_out[(size_t)i].x1[d] = all_mem[(size_t)i].x[d] + (r1c - r0c) + (xc1_tgt[d] - xc0[d]);
             all_out[(size_t)i].v1[d] += (vc1_tgt[d] - vc1_cur[d]);
         }
     }
@@ -2780,6 +2783,49 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                                                        tq_o[(size_t)i].x1[1]*tq_o[(size_t)i].v1[0]);
                     }
                     if(!(std::fabs(dL_z_ref) > 1.0e-3) || !(std::fabs(L1z - dL_z_ref) < 1.0e-12)) {ok = 0;}
+                }
+            }
+
+            /* 5c. Seam-straddling BOX_PERIODIC + GRAVITY_NOT_PERIODIC image-preservation check:
+             *     A pair straddling x=0.05 / x=9.95 in box_L=10 with grav_periodic=0 MUST retain its
+             *     original coordinate images after COM projection (no +-box_L wrap) and match the exact
+             *     bare separation (mj.x + dr_j) - (mi.x + dr_i) used by ml_cf_compute_work_dev! */
+            {
+                std::vector<MlCfMemberState> sm(4);
+                std::vector<MlCfMemberOut>   so(4);
+                const double dt_sm = 0.01;
+                const double xs[4] = {0.05, 9.95, 0.08, 9.92};
+                const double ys[4] = {5.00, 5.00, 5.06, 4.94};
+                for(int i = 0; i < 4; i++) {
+                    sm[(size_t)i].key  = {(uint64_t)(8200 + i), 0ULL, 0ULL};
+                    sm[(size_t)i].mass = 0.25;
+                    sm[(size_t)i].x[0] = xs[i]; sm[(size_t)i].x[1] = ys[i]; sm[(size_t)i].x[2] = 5.0;
+                    sm[(size_t)i].v[0] = (i % 2 == 0) ? 0.2 : -0.2;
+                    sm[(size_t)i].v[1] = (i < 2) ? 0.1 : -0.1;
+                    sm[(size_t)i].v[2] = 0.0;
+                    sm[(size_t)i].h = 0.1; sm[(size_t)i].eps_grav = 0.1;
+                    sm[(size_t)i].u = 1.0; sm[(size_t)i].rho = 1.0; sm[(size_t)i].is_gas = 1;
+                    for(int d = 0; d < 3; d++) {
+                        so[(size_t)i].x1[d] = sm[(size_t)i].x[d] + sm[(size_t)i].v[d] * dt_sm;
+                        so[(size_t)i].v1[d] = sm[(size_t)i].v[d];
+                    }
+                    so[(size_t)i].u1 = 1.0; so[(size_t)i].rho1 = 1.0; so[(size_t)i].ok = 1;
+                }
+                MlCfPocketMeta m_sm{};
+                m_sm.r_cut = 1.0; m_sm.G_const = 0.0; m_sm.has_gas = 1; m_sm.u_min = 1.0e-6;
+                m_sm.box_L[0] = 10.0; m_sm.box_L[1] = 10.0; m_sm.box_L[2] = 10.0;
+                m_sm.grav_periodic = 0;
+                m_sm.x_com[0] = 0.0; m_sm.x_com[1] = 5.0; m_sm.x_com[2] = 5.0;
+                if(!ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 1, sm, m_sm, dt_sm, so)) {
+                    ok = 0;
+                } else {
+                    for(int i = 0; i < 4; i++) {
+                        /* Must stay in original image (within 0.05 of opening bare coordinate, NOT shifted by +-10!) */
+                        if(std::fabs(so[(size_t)i].x1[0] - sm[(size_t)i].x[0]) > 0.05) {ok = 0;}
+                    }
+                    const double bare_sep_actual = so[1].x1[0] - so[0].x1[0];
+                    const double bare_sep_expect = (sm[1].x[0] + sm[1].v[0]*dt_sm) - (sm[0].x[0] + sm[0].v[0]*dt_sm);
+                    if(std::fabs(bare_sep_actual - bare_sep_expect) > 1.0e-12) {ok = 0;}
                 }
             }
 
