@@ -107,6 +107,45 @@ static inline double cf_wrapped_dist(const double a[3], const double b[3])
     return std::sqrt(dx*dx + dy*dy + dz*dz);
 }
 
+/* Rolling per-pocket cumulative |alpha| budget helper (shared by production and unit test):
+ * Resets ONLY when the pocket moves to a new region (>0.5*r_cut) or after ti_cooldown ticks.
+ * When cum + abs_a > cap, saturates cum above cap so the pocket stays closed until cooldown/move
+ * (or Mode 1 fresh calibration completion). */
+static inline bool cf_alpha_budget_check(double &cum_abs_alpha, double &budget_r,
+                                         double budget_x[3], int64_t &budget_ti,
+                                         const double x_com[3], double r_cut,
+                                         int64_t ti_cur, int64_t ti_cooldown,
+                                         double abs_a_try, double cap = 0.50,
+                                         const double *box_L_opt = nullptr)
+{
+    double dx = x_com[0] - budget_x[0], dy = x_com[1] - budget_x[1], dz = x_com[2] - budget_x[2];
+    if(box_L_opt) {
+        for(int d = 0; d < 3; d++) {
+            double &v = (d == 0) ? dx : ((d == 1) ? dy : dz);
+            if(box_L_opt[d] > 0.0) {
+                if(v >  0.5 * box_L_opt[d]) v -= box_L_opt[d];
+                if(v < -0.5 * box_L_opt[d]) v += box_L_opt[d];
+            }
+        }
+    } else {
+        cf_wrap_delta(dx, dy, dz);
+    }
+    const double dist = std::sqrt(dx*dx + dy*dy + dz*dz);
+    const bool moved  = (budget_r <= 0.0) || (dist > 0.5 * std::max(r_cut, budget_r));
+    const bool cooled = (ti_cur - budget_ti) > ti_cooldown;
+    if(moved || cooled) {
+        cum_abs_alpha = 0.0;
+        budget_r      = r_cut;
+        budget_ti     = ti_cur;
+        for(int d = 0; d < 3; d++) {budget_x[d] = x_com[d];}
+    }
+    if(cum_abs_alpha + abs_a_try > cap) {
+        cum_abs_alpha = cap + 1.0e-9; /* hold pocket closed until cooldown, move, or recalibration */
+        return false;
+    }
+    return true;
+}
+
 static inline bool cf_pockets_disjoint(const double x1[3], double r1,
                                        const double x2[3], double r2,
                                        const double box_L[3] = nullptr)
@@ -658,6 +697,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 MPI_COMM_WORLD, r, topo_ep, dt_actual, end_loc.data(), (int)end_loc.size(),
                 pc.meta.has_gas ? cal_ub.data() : nullptr);
             pc.cal_open_states.clear();
+            pc.cum_abs_alpha   = 0.0;
+            pc.alpha_budget_ti = (int64_t)All.Ti_Current;
         }
     }
 
@@ -750,7 +791,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         int loc_s_act[N_RCAND] = {0}, loc_s_inact[N_RCAND] = {0};
         int loc_s_min_in[N_RCAND], loc_s_min_col[N_RCAND];
-        double loc_s_hcol_max[N_RCAND] = {0.0};
         for(int s = 0; s < N_RCAND; s++) {loc_s_min_in[s] = TIMEBINS; loc_s_min_col[s] = TIMEBINS;}
         g_cf_spatial_grid.for_each_in_range(seed_x, 2.5 * r_max_allowed, [&](int i) {
             if(!(P[i].Mass > 0.0)) {return;}
@@ -760,7 +800,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             if(r_i > 2.5 * r_max_allowed) {return;}
             const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
             const bool is_act = (act_bin_by_p[i] >= 0);
-            const double h_i_kr = (P[i].Type == 0) ? std::max((double)P[i].KernelRadius, 2.0 * (double)P[i].Get_Particle_Size()) : 0.0;
             for(int s = 0; s < N_RCAND; s++) {
                 if(r_i <= r_cands[s]) {
                     if(is_act) {
@@ -771,18 +810,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     }
                 } else if(r_i <= 2.5 * r_cands[s]) {
                     if(b < loc_s_min_col[s]) {loc_s_min_col[s] = b;}
-                    if(h_i_kr > loc_s_hcol_max[s]) {loc_s_hcol_max[s] = h_i_kr;}
                 }
             }
         });
         int glob_s_act[N_RCAND] = {0}, glob_s_inact[N_RCAND] = {0};
         int glob_s_min_in[N_RCAND], glob_s_min_col[N_RCAND];
-        double glob_s_hcol_max[N_RCAND] = {0.0};
-        MPI_Allreduce(loc_s_act,      glob_s_act,      N_RCAND, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_inact,    glob_s_inact,    N_RCAND, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_min_in,   glob_s_min_in,   N_RCAND, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_min_col,  glob_s_min_col,  N_RCAND, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_hcol_max, glob_s_hcol_max, N_RCAND, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_act,     glob_s_act,     N_RCAND, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_inact,   glob_s_inact,   N_RCAND, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_min_in,  glob_s_min_in,  N_RCAND, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_min_col, glob_s_min_col, N_RCAND, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
 
         int best_s = -1, best_jump = 1;
         for(int s = 0; s < N_RCAND; s++) {
@@ -796,7 +832,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             continue;
         }
         const double r_cut = r_cands[best_s];
-        const double h_collar_max = glob_s_hcol_max[best_s];
         const int glob_min_col_best = (glob_s_min_col[best_s] < TIMEBINS) ? glob_s_min_col[best_s] : glob_max_b;
 
         /* Gather pocket member indices & COM moments inside chosen r_cut via O(M_pocket) spatial query */
@@ -871,34 +906,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         std::vector<MlCfMemberState> loc_states(loc_idx.size());
         std::vector<MlParticleKey>   loc_keys(loc_idx.size());
-        double loc_vmax_mem = 0.0;
         for(size_t k = 0; k < loc_idx.size(); k++) {
             cf_build_member_state(loc_idx[k], act_bin_by_p, loc_states[k]);
             loc_keys[k] = loc_states[k].key;
-            const double dvx = loc_states[k].v[0] - pm.v_com[0];
-            const double dvy = loc_states[k].v[1] - pm.v_com[1];
-            const double dvz = loc_states[k].v[2] - pm.v_com[2];
-            const double vm = std::sqrt(dvx*dvx + dvy*dvy + dvz*dvz);
-            if(vm > loc_vmax_mem) {loc_vmax_mem = vm;}
         }
-        double glob_vmax_mem = 0.0;
-        MPI_Allreduce(&loc_vmax_mem, &glob_vmax_mem, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        /* Tag exterior-facing boundary gas cells using actual KernelRadius, max exterior collar
-         * kernel radius, and window drift reach so no cross-boundary hydro neighbor is missed. */
-        auto mark_bndry_for_dt = [&](double dt_win) {
-            const double drift_pad = glob_vmax_mem * dt_win;
-            for(size_t k = 0; k < loc_idx.size(); k++) {
-                if(!loc_states[k].is_gas) {loc_states[k].is_bndry = 0; continue;}
-                double dx = loc_states[k].x[0] - pm.x_com[0];
-                double dy = loc_states[k].x[1] - pm.x_com[1];
-                double dz = loc_states[k].x[2] - pm.x_com[2];
-                cf_wrap_delta(dx, dy, dz);
-                const double r_com = std::sqrt(dx*dx + dy*dy + dz*dz);
-                const double H_i   = std::max((double)P[loc_idx[k]].KernelRadius, 2.0 * loc_states[k].h);
-                loc_states[k].is_bndry = (r_com + std::max(2.0 * H_i, h_collar_max) + drift_pad >= r_cut) ? 1 : 0;
-            }
-        };
-        mark_bndry_for_dt(dt_w);
 
         /* Mode 1: collective readiness agreement across all ranks BEFORE branching between
          * calibration/wait and collective proposal (prevents rank-local lease-failure MPI mismatch!). */
@@ -970,18 +981,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_txn_id    = pc.next_txn_id++;
         pc.proposed_out.assign(loc_idx.size(), MlCfMemberOut{});
 
-        /* Reset rolling cumulative |alpha| budget for ALL modes when a pocket moves to a new region
-         * or after 10 super-step timescales so classical controls are never permanently disabled. */
-        const bool pocket_moved = (pc.alpha_budget_r <= 0.0) ||
-                                  (cf_wrapped_dist(pm.x_com, pc.alpha_budget_x) > 0.5 * std::max(r_cut, pc.alpha_budget_r));
-        const bool budget_aged  = ((int64_t)All.Ti_Current - pc.alpha_budget_ti) > (10LL * (1LL << b_cut));
-        if(pocket_moved || budget_aged) {
-            pc.cum_abs_alpha   = 0.0;
-            pc.alpha_budget_r  = r_cut;
-            pc.alpha_budget_ti = (int64_t)All.Ti_Current;
-            for(int d = 0; d < 3; d++) {pc.alpha_budget_x[d] = pm.x_com[d];}
-        }
-
+        const int64_t ti_cooldown = 20LL * (1LL << b_cut);
         const auto t_prop_loop0 = std::chrono::steady_clock::now();
         bool prop_ok = false;
         bool hit_alpha_budget = false;
@@ -990,7 +990,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         double dt_try = dt_w;
         for(int attempt = 0; attempt < 5 && b_try >= glob_min_in + 2; attempt++) {
             dt_try = (double)(1LL << b_try) * All.Timebase_interval;
-            mark_bndry_for_dt(dt_try);
             eval_cool_baseline(dt_try);
             double ev_ms_try = 0.0, abs_a_try = 0.0;
             const bool ok_try = ml_op_core_flow_propose_collective(
@@ -1002,8 +1001,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             if(ok_try) {
                 double glob_abs_a = 0.0;
                 MPI_Allreduce(&abs_a_try, &glob_abs_a, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-                /* Collective rolling cumulative energy-rescale budget (|alpha| <= 0.50 per epoch) */
-                if(pc.cum_abs_alpha + glob_abs_a > 0.50) {
+                if(!cf_alpha_budget_check(pc.cum_abs_alpha, pc.alpha_budget_r, pc.alpha_budget_x,
+                                          pc.alpha_budget_ti, pm.x_com, r_cut, (int64_t)All.Ti_Current,
+                                          ti_cooldown, glob_abs_a, 0.50)) {
                     hit_alpha_budget = true;
                     break;
                 }
@@ -1017,10 +1017,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             std::chrono::steady_clock::now() - t_prop_loop0).count();
         if(!prop_ok) {
             pc.stat_rejected++;
-            if(hit_alpha_budget) {
-                if(mode == 1) {pc.cal_epoch++;}
-                pc.cum_abs_alpha   = 0.0;
-                pc.alpha_budget_ti = (int64_t)All.Ti_Current;
+            if(hit_alpha_budget && mode == 1) {
+                /* Keep pocket closed until recalibration finishes (which resets cum_abs_alpha) */
+                pc.cal_epoch++;
             }
             continue;
         }
@@ -1098,27 +1097,44 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 /* Independent per-pocket collective discrete-event write-fence:
  * Iterates deterministically over r = 0..ML_CF_MAX_POCKETS-1; rolls back ONLY overlapping
  * pocket(s) while leaving all other open pockets completely undisturbed! */
+static inline bool cf_is_discrete_vel_writer(int i, int event_kind)
+{
+    if(event_kind == ML_SS_EVENT_MECH_FB)      {return (P[i].Type == 4);}
+    if(event_kind == ML_SS_EVENT_SINK_SWALLOW) {return (P[i].Type == 5);}
+    if(event_kind == ML_SS_EVENT_LOCAL_FB) {
+        if(P[i].Type == 4) {return true;}
+#ifdef SINK_PHOTONMOMENTUM
+        if(P[i].Type == 5 && P[i].Sink_Mdot > 0) {return true;}
+#endif
+        return false;
+    }
+    return false;
+}
+
 static void cf_before_discrete_event(int event_kind)
 {
-    /* Record local O(N_active_sources) interaction spheres for discrete events that can modify
-     * inactive neighbor velocities so the next sync_active relinks only touched particles
-     * (SINK_SPAWN triggers rearrange_particle_sequence/topo_ep rebuild automatically). */
-    if(event_kind != ML_SS_EVENT_RT_INJECT && event_kind != ML_SS_EVENT_SINK_SPAWN &&
-       g_cf_spatial_grid.built_n > 0 && !g_cf_spatial_grid.force_rebuild) {
-        for(int i : ActiveParticleList) {
-            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
-            bool is_src = false;
-            if(event_kind == ML_SS_EVENT_MECH_FB || event_kind == ML_SS_EVENT_LOCAL_FB) {is_src = (P[i].Type == 4);}
-            else if(event_kind == ML_SS_EVENT_SINK_SWALLOW) {is_src = (P[i].Type == 5);}
-            else if(event_kind == ML_SS_EVENT_STARFORM)     {is_src = (P[i].Type == 0);}
-            if(!is_src) {continue;}
-            if(g_cf_spatial_grid.pending_ev_spheres.size() >= 64u) {
-                g_cf_spatial_grid.pending_ev_spheres.clear();
-                g_cf_spatial_grid.force_rebuild = true;
-                break;
+    /* Record local O(N_active_sources) interaction spheres for events that kick inactive neighbor
+     * velocities; SINK_SPAWN and STARFORM change particle layout/NumPart automatically, RT_INJECT
+     * does not kick velocities, and any unrecognized event kind conservatively sets force_rebuild. */
+    if(g_cf_spatial_grid.built_n > 0 && !g_cf_spatial_grid.force_rebuild) {
+        if(event_kind == ML_SS_EVENT_MECH_FB || event_kind == ML_SS_EVENT_LOCAL_FB ||
+           event_kind == ML_SS_EVENT_SINK_SWALLOW) {
+            const size_t sphere_cap = std::max<size_t>(64u, (size_t)(NumPart / 16));
+            for(int i : ActiveParticleList) {
+                if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+                if(!cf_is_discrete_vel_writer(i, event_kind)) {continue;}
+                if(g_cf_spatial_grid.pending_ev_spheres.size() >= sphere_cap) {
+                    g_cf_spatial_grid.pending_ev_spheres.clear();
+                    g_cf_spatial_grid.force_rebuild = true;
+                    break;
+                }
+                const double r_ev = 2.0 * std::max((double)P[i].KernelRadius, (double)ForceSoftening_KernelRadius(i));
+                g_cf_spatial_grid.pending_ev_spheres.push_back({{P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]}, r_ev});
             }
-            const double r_ev = 2.0 * std::max((double)P[i].KernelRadius, (double)ForceSoftening_KernelRadius(i));
-            g_cf_spatial_grid.pending_ev_spheres.push_back({{P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]}, r_ev});
+        } else if(event_kind != ML_SS_EVENT_RT_INJECT && event_kind != ML_SS_EVENT_SINK_SPAWN &&
+                  event_kind != ML_SS_EVENT_STARFORM) {
+            g_cf_spatial_grid.pending_ev_spheres.clear();
+            g_cf_spatial_grid.force_rebuild = true;
         }
     }
     if(g_cf_open_count == 0) {return;}
@@ -1569,6 +1585,23 @@ static bool self_test_multipocket(MPI_Comm comm)
             }
         }
         ml_deploy_reset();
+    }
+
+    /* 4. Known-positive rolling |alpha| budget hold check: once saturated (>0.50), pocket MUST
+     *    remain closed on subsequent small attempts until cooldown or region shift occurs. */
+    {
+        double cum = 0.0, br = 0.0, bx[3] = {0.0, 0.0, 0.0};
+        int64_t bti = 0;
+        const double x0[3] = {1.0, 2.0, 3.0};
+        const double x_moved[3] = {5.0, 2.0, 3.0};
+        const double box0[3] = {0.0, 0.0, 0.0};
+        if(!cf_alpha_budget_check(cum, br, bx, bti, x0, 1.0, 100, 1000, 0.30, 0.50, box0)) {ok = 0;}
+        cum += 0.30;
+        if(cf_alpha_budget_check(cum, br, bx, bti, x0, 1.0, 200, 1000, 0.25, 0.50, box0))  {ok = 0;} /* veto & hold */
+        if(cf_alpha_budget_check(cum, br, bx, bti, x0, 1.0, 300, 1000, 0.01, 0.50, box0))  {ok = 0;} /* MUST stay held closed! */
+        if(!cf_alpha_budget_check(cum, br, bx, bti, x0, 1.0, 1200, 1000, 0.05, 0.50, box0)){ok = 0;} /* cooldown reopens */
+        cum = 0.51;
+        if(!cf_alpha_budget_check(cum, br, bx, bti, x_moved, 1.0, 1250, 1000, 0.05, 0.50, box0)) {ok = 0;} /* moved region reopens */
     }
 
     int g_ok = 0;

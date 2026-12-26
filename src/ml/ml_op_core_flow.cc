@@ -40,13 +40,9 @@ namespace ml_cf_detail {
 struct MlCfPairWorkAcc {
     double dphi;
     double ag_dx;
-    double ap_dx;
-    double du_int;
     KOKKOS_INLINE_FUNCTION MlCfPairWorkAcc& operator+=(const MlCfPairWorkAcc &o) {
-        dphi   += o.dphi;
-        ag_dx  += o.ag_dx;
-        ap_dx  += o.ap_dx;
-        du_int += o.du_int;
+        dphi  += o.dphi;
+        ag_dx += o.ag_dx;
         return *this;
     }
 };
@@ -56,7 +52,7 @@ namespace Kokkos {
 template <>
 struct reduction_identity<ml_cf_detail::MlCfPairWorkAcc> {
     KOKKOS_FORCEINLINE_FUNCTION static ml_cf_detail::MlCfPairWorkAcc sum() {
-        return {0.0, 0.0, 0.0, 0.0};
+        return {0.0, 0.0};
     }
 };
 } /* namespace Kokkos */
@@ -81,11 +77,6 @@ KOKKOS_INLINE_FUNCTION double ml_cf_fmax(double a, double b) {return (a > b) ? a
 KOKKOS_INLINE_FUNCTION double ml_cf_clamp(double x, double lo, double hi)
 {
     return (x < lo) ? lo : ((x > hi) ? hi : x);
-}
-KOKKOS_INLINE_FUNCTION double ml_cf_clamp_du_rate(double du, double u_safe, double dt_ref)
-{
-    const double lim = 0.5 * u_safe / ml_cf_fmax(1.0e-30, dt_ref);
-    return ml_cf_clamp(du, -lim, lim);
 }
 
 KOKKOS_INLINE_FUNCTION void ml_cf_wrap_delta(double &dx, double &dy, double &dz,
@@ -756,12 +747,11 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
             d_rho(i) = ml_cf_fmax(1.0e-30, mi.rho);
         });
 
-    /* Capture opening external background acceleration & PdV residuals (native total minus direct
-     * internal pairs) so t=t0 reproduces native MFM/tree accelerations and heating rates identically
-     * while internal self-gravity (eps_grav) and pressure evolve dynamically across substeps.
-     * Double-buffer d_u & d_rho with ping-pong swaps to eliminate GPU read/write races. */
+    /* Capture external tidal gravity residual (opening native a_grav minus direct internal pairs
+     * with exact eps_grav) and evolve internal gas with pairwise-conservative pressure + Monaghan
+     * artificial viscosity (alpha=1, beta=2) so shocks dissipate physically without freezing any
+     * MFM-vs-SPH discretization residual. Double-buffer d_u & d_rho with ping-pong swaps. */
     Kokkos::View<double*[3], MlCfMemSpace> d_aext("ml_cf_kdk_aext", n_all);
-    Kokkos::View<double*,    MlCfMemSpace> d_duext("ml_cf_kdk_duext", n_all);
     Kokkos::View<double*,    MlCfMemSpace> d_u_new("ml_cf_kdk_unew", n_all);
     Kokkos::View<double*,    MlCfMemSpace> d_rho_new("ml_cf_kdk_rnew", n_all);
     auto compute_internal_accel = [&](bool subtract_to_ext) {
@@ -773,6 +763,7 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
                 const double hi = ml_cf_fmax(1.0e-6, mi.h);
                 const double eg_i = (mi.eps_grav > 0.0) ? mi.eps_grav : hi;
                 const double Pi = mi.is_gas ? ((gam - 1.0) * d_rho(i) * d_u(i)) : 0.0;
+                const double csi = mi.is_gas ? sqrt(gam * (gam - 1.0) * d_u(i)) : 0.0;
                 const double ri2_inv = mi.is_gas ? (1.0 / (d_rho(i) * d_rho(i) + 1.0e-60)) : 0.0;
                 double agx = 0.0, agy = 0.0, agz = 0.0;
                 double apx = 0.0, apy = 0.0, apz = 0.0;
@@ -799,24 +790,30 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
                          * dW/dr = -45/(16*pi*h_hyd^4)*(1-q)^2 (satisfies integral 4*pi*r^2*W dr = 1). */
                         const double dW = -45.0 * (1.0 - q) * (1.0 - q) / (16.0 * 3.14159265358979323846 * h_hyd * h_hyd * h_hyd * h_hyd);
                         const double Pj = (gam - 1.0) * d_rho(j) * d_u(j);
-                        const double pterm = mj.mass * (Pi * ri2_inv + Pj / (d_rho(j) * d_rho(j) + 1.0e-60)) * dW / r;
-                        /* Pressure force pushes from high to low (away from j -> -dx) */
-                        apx += pterm * dx; apy += pterm * dy; apz += pterm * dz;
                         const double dvx = d_vel(j, 0) - vxi, dvy = d_vel(j, 1) - vyi, dvz = d_vel(j, 2) - vzi;
                         const double dv_dr = dvx * dx + dvy * dy + dvz * dz;
+                        /* Pairwise-symmetric Monaghan artificial viscosity for approaching pairs (conserves P, L, K+U) */
+                        double pi_visc = 0.0;
+                        if(dv_dr < 0.0) {
+                            const double csj    = sqrt(gam * (gam - 1.0) * d_u(j));
+                            const double c_ij   = 0.5 * (csi + csj);
+                            const double rho_ij = 0.5 * (d_rho(i) + d_rho(j)) + 1.0e-30;
+                            const double mu_ij  = h_hyd * dv_dr / (r2 + 0.01 * h_hyd * h_hyd);
+                            pi_visc = (-1.0 * c_ij * mu_ij + 2.0 * mu_ij * mu_ij) / rho_ij;
+                        }
+                        const double pterm = mj.mass * (Pi * ri2_inv + Pj / (d_rho(j) * d_rho(j) + 1.0e-60) + pi_visc) * dW / r;
+                        apx += pterm * dx; apy += pterm * dy; apz += pterm * dz;
                         du_rate   += 0.5 * pterm * dv_dr;
-                        /* Exact 3D SPH continuity: d(rho_i)/dt = sum_j m_j (v_j - v_i).(x_j - x_i) * (dW/dr)/r */
                         drho_rate += mj.mass * dv_dr * (dW / r);
                     }
                 }
                 if(subtract_to_ext) {
-                    d_aext(i, 0) = (mi.a_grav[0] + mi.a_hyd[0]) - (agx + apx);
-                    d_aext(i, 1) = (mi.a_grav[1] + mi.a_hyd[1]) - (agy + apy);
-                    d_aext(i, 2) = (mi.a_grav[2] + mi.a_hyd[2]) - (agz + apz);
-                    d_duext(i)   = mi.is_gas ? ml_cf_clamp_du_rate(mi.dtu_hyd - du_rate, d_u(i), dt_w) : 0.0;
-                    d_acc(i, 0)  = mi.a_grav[0] + mi.a_hyd[0];
-                    d_acc(i, 1)  = mi.a_grav[1] + mi.a_hyd[1];
-                    d_acc(i, 2)  = mi.a_grav[2] + mi.a_hyd[2];
+                    d_aext(i, 0) = mi.a_grav[0] - agx;
+                    d_aext(i, 1) = mi.a_grav[1] - agy;
+                    d_aext(i, 2) = mi.a_grav[2] - agz;
+                    d_acc(i, 0)  = mi.a_grav[0] + apx;
+                    d_acc(i, 1)  = mi.a_grav[1] + apy;
+                    d_acc(i, 2)  = mi.a_grav[2] + apz;
                     d_u_new(i)   = d_u(i);
                     d_rho_new(i) = d_rho(i);
                 } else {
@@ -824,8 +821,8 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
                     d_acc(i, 1) = agy + apy + d_aext(i, 1);
                     d_acc(i, 2) = agz + apz + d_aext(i, 2);
                     if(mi.is_gas) {
-                        const double du_int_c = ml_cf_clamp_du_rate(du_rate, d_u(i), hdt);
-                        const double u_n = d_u(i) + hdt * (du_int_c + d_duext(i));
+                        const double lim = 0.5 * d_u(i) / hdt;
+                        const double u_n = d_u(i) + hdt * ml_cf_clamp(du_rate, -lim, lim);
                         d_u_new(i) = ml_cf_fmax(u_min, u_n);
                         const double dln_r = ml_cf_clamp((drho_rate / ml_cf_fmax(1.0e-30, d_rho(i))) * hdt, -0.25, 0.25);
                         d_rho_new(i) = ml_cf_fmax(1.0e-30, d_rho(i) * exp(dln_r));
@@ -945,9 +942,9 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                     xn[f] = ml_cf_clamp((f_kin[f] - na_kin.in_mid[f]) / na_kin.in_half[f], -4.0, 4.0);
                 }
                 ml_eval_forward(kin_arch, d_kin_par, nullptr, xn, yo, ba, bb);
-                /* Smooth OOD taper when dt_w extrapolates beyond calibration horizon (1.0 in-range!) */
+                /* Smooth quadratic OOD taper when dt_w extrapolates beyond calibration horizon (1.0 in-range) */
                 const double tau_ex_k = ml_cf_fmax(0.0, f_kin[0] - (na_kin.in_mid[0] + na_kin.in_half[0]));
-                const double w_ood_k  = 1.0 / (1.0 + 0.35 * tau_ex_k);
+                const double w_ood_k  = 1.0 / (1.0 + 1.5 * tau_ex_k * tau_ex_k);
                 double dx_loc[3] = {0.0, 0.0, 0.0};
                 double dv_loc[3] = {0.0, 0.0, 0.0};
                 for(int d = 0; d < 3; d++) {
@@ -959,16 +956,22 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                     dx_loc[1] = dx_loc[2] = 0.0;
                     dv_loc[1] = dv_loc[2] = 0.0;
                 }
-                double dv_add[3], dv_add_sq = 0.0;
+                double dx_add[3], dv_add[3], dx_add_sq = 0.0, dv_add_sq = 0.0;
                 for(int d = 0; d < 3; d++) {
-                    x1[d] += sig_x * (dx_loc[0] * e1[d] + dx_loc[1] * e2[d] + dx_loc[2] * e3[d]);
+                    dx_add[d] = sig_x * (dx_loc[0] * e1[d] + dx_loc[1] * e2[d] + dx_loc[2] * e3[d]);
                     dv_add[d] = sig_v * (dv_loc[0] * e1[d] + dv_loc[1] * e2[d] + dv_loc[2] * e3[d]);
+                    dx_add_sq += dx_add[d] * dx_add[d];
                     dv_add_sq += dv_add[d] * dv_add[d];
                 }
                 const double vrel_m = sqrt((mi.v[0]-vc0)*(mi.v[0]-vc0) + (mi.v[1]-vc1)*(mi.v[1]-vc1) + (mi.v[2]-vc2)*(mi.v[2]-vc2));
-                const double dv_cap = 0.65 * ml_cf_fmax(vrel_m, ml_cf_fmax(mi.cs, sc.v_sc)) + 1.0e-12;
+                const double dx_cap = (tau_ex_k > 0.5) ? (0.15 * hi_m) : (10.0 * hi_m + 1.0e-6);
+                const double dv_cap = ((tau_ex_k > 0.5) ? 0.15 : 0.65) * ml_cf_fmax(vrel_m, ml_cf_fmax(mi.cs, sc.v_sc)) + 1.0e-12;
+                const double dx_fac = (dx_add_sq > dx_cap * dx_cap) ? (dx_cap / sqrt(dx_add_sq)) : 1.0;
                 const double dv_fac = (dv_add_sq > dv_cap * dv_cap) ? (dv_cap / sqrt(dv_add_sq)) : 1.0;
-                for(int d = 0; d < 3; d++) {v1[d] += dv_fac * dv_add[d];}
+                for(int d = 0; d < 3; d++) {
+                    x1[d] += dx_fac * dx_add[d];
+                    v1[d] += dv_fac * dv_add[d];
+                }
             }
 
             /* Thermodynamics (SSOT baseline u_base + learned multi-step residual; zero double-cooling!) */
@@ -986,9 +989,10 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                     }
                     ml_eval_forward(th_arch, d_th_par, nullptr, xt, yt, ba, bb);
                     const double tau_ex_t = ml_cf_fmax(0.0, f_th[0] - (na_th.in_mid[0] + na_th.in_half[0]));
-                    const double w_ood_t  = 1.0 / (1.0 + 0.35 * tau_ex_t);
-                    dxi_u   = ml_cf_clamp(w_ood_t * yt[0] * na_th.y_scale[0], -1.8, 1.8);
-                    dln_rho = ml_cf_clamp(w_ood_t * yt[1] * na_th.y_scale[1], -1.8, 1.8);
+                    const double w_ood_t  = 1.0 / (1.0 + 1.5 * tau_ex_t * tau_ex_t);
+                    const double u_lim    = (tau_ex_t > 0.5) ? 0.35 : 1.8;
+                    dxi_u   = ml_cf_clamp(w_ood_t * yt[0] * na_th.y_scale[0], -u_lim, u_lim);
+                    dln_rho = ml_cf_clamp(w_ood_t * yt[1] * na_th.y_scale[1], -u_lim, u_lim);
                 }
                 u1   = ml_cf_fmax(meta.u_min, u_base * exp(dxi_u));
                 rho1 = ml_cf_fmax(1.0e-30, mi.rho) * exp(ml_cf_clamp(-div_dt + dln_rho, -2.0, 2.0));
@@ -1016,16 +1020,16 @@ struct MlCfConsDiag {
     double alpha  = 0.0;
 };
 
-/* Self-contained single-pass GPU TeamPolicy evaluation of internal gravitational potential change
- * -(Phi_int(x1)-Phi_int(x0)) plus external tidal gravity work everywhere and external hydro
- * pressure + PdV work (on all gas cells for Mode 2 KDK to match its frozen opening residual,
- * and on exterior-facing boundary gas cells mi.is_bndry!=0 for Modes 1 & 3).
- * Explicitly uploads all_mem/r0/r1 into ws (zero implicit device-state precondition). */
-static bool ml_cf_compute_work_dev(MlCfDevWs &ws, int mode,
+/* Self-contained single-pass GPU TeamPolicy evaluation of path-independent Newtonian
+ * gravitational potential energy change -(Phi_int(x1)-Phi_int(x0)) plus external tidal gravity
+ * work (a_grav - a_com - a_int_grav).dr using exact eps_grav. Internal hydro pressure & viscous
+ * dissipation are conservative (dK_int + dU_int == 0); pockets under strong external hydro forcing
+ * naturally fail closed via the energy gate. Explicitly uploads all_mem/r0/r1 into ws. */
+static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
                                    const std::vector<MlCfMemberState> &all_mem,
                                    const std::vector<double> &r0_com,
                                    const std::vector<double> &r1_com,
-                                   const MlCfPocketMeta &meta, double dt_w,
+                                   const MlCfPocketMeta &meta,
                                    double &W_work_out)
 {
     const int n = (int)all_mem.size();
@@ -1048,10 +1052,7 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws, int mode,
     auto d_mem_e = ws.d_mem;
     auto d_r0_e  = ws.d_r0_rel;
     auto d_r1_e  = ws.d_r1_rel;
-    const double Gc      = meta.G_const;
-    const double gam     = meta.gamma_gas;
-    const double u_min_c = meta.u_min;
-    const bool   all_gas_hyd = (mode == 2);
+    const double Gc  = meta.G_const;
     const double ac0 = meta.a_com[0], ac1 = meta.a_com[1], ac2 = meta.a_com[2];
     double w_tot_dev = 0.0;
 
@@ -1062,59 +1063,32 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws, int mode,
         KOKKOS_LAMBDA(const TeamMem &tm, double &w_acc) {
             const int i = tm.league_rank();
             const MlCfMemberState mi = d_mem_e(i);
-            const double m_i = mi.mass, hi = ml_cf_fmax(1.0e-6, mi.h);
-            const double eg_i = (mi.eps_grav > 0.0) ? mi.eps_grav : hi;
+            const double m_i  = mi.mass;
+            const double eg_i = (mi.eps_grav > 0.0) ? mi.eps_grav : ml_cf_fmax(1.0e-6, mi.h);
             const double x0 = d_r0_e(i, 0), y0 = d_r0_e(i, 1), z0 = d_r0_e(i, 2);
             const double x1 = d_r1_e(i, 0), y1 = d_r1_e(i, 1), z1 = d_r1_e(i, 2);
             const double drx = x1 - x0, dry = y1 - y0, drz = z1 - z0;
-            const bool use_hyd = (mi.is_gas != 0) && (all_gas_hyd || (mi.is_bndry != 0));
-            const double ui_safe = ml_cf_fmax(u_min_c, mi.u);
-            const double Pi = use_hyd ? ((gam - 1.0) * ml_cf_fmax(1.0e-30, mi.rho) * ui_safe) : 0.0;
-            const double ri2_inv = use_hyd ? (1.0 / (ml_cf_fmax(1.0e-30, mi.rho) * ml_cf_fmax(1.0e-30, mi.rho) + 1.0e-60)) : 0.0;
 
-            PairAcc pa{0.0, 0.0, 0.0, 0.0};
+            PairAcc pa{0.0, 0.0};
             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n),
                 [&](const int j, PairAcc &loc) {
                     if(j == i) {return;}
                     const MlCfMemberState mj = d_mem_e(j);
-                    const double hj = ml_cf_fmax(1.0e-6, mj.h);
-                    const double eg_j = (mj.eps_grav > 0.0) ? mj.eps_grav : hj;
+                    const double eg_j  = (mj.eps_grav > 0.0) ? mj.eps_grav : ml_cf_fmax(1.0e-6, mj.h);
                     const double eps_g = 0.5 * (eg_i + eg_j);
                     const double eg2   = eps_g * eps_g;
                     const double dx0 = d_r0_e(j, 0) - x0, dy0 = d_r0_e(j, 1) - y0, dz0 = d_r0_e(j, 2) - z0;
                     const double dx1 = d_r1_e(j, 0) - x1, dy1 = d_r1_e(j, 1) - y1, dz1 = d_r1_e(j, 2) - z1;
-                    const double r0sq = dx0*dx0 + dy0*dy0 + dz0*dz0;
-                    const double inv0 = 1.0 / sqrt(r0sq + eg2);
+                    const double inv0 = 1.0 / sqrt(dx0*dx0 + dy0*dy0 + dz0*dz0 + eg2);
                     const double inv1 = 1.0 / sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1 + eg2);
-                    const double dx0_dr = dx0 * drx + dy0 * dry + dz0 * drz;
                     loc.dphi  += -0.5 * Gc * m_i * mj.mass * (inv1 - inv0);
-                    loc.ag_dx += (Gc * mj.mass * inv0 * inv0 * inv0) * dx0_dr;
-                    if(use_hyd && mj.is_gas) {
-                        const double h_hyd = 0.5 * (hi + hj);
-                        const double hh2   = h_hyd * h_hyd;
-                        if(r0sq > 1.0e-30 && r0sq < 4.0 * hh2) {
-                            const double r = sqrt(r0sq);
-                            const double q = r / (2.0 * h_hyd);
-                            const double dW = -45.0 * (1.0 - q) * (1.0 - q) / (16.0 * 3.14159265358979323846 * hh2 * hh2);
-                            const double rj = ml_cf_fmax(1.0e-30, mj.rho);
-                            const double Pj = (gam - 1.0) * rj * ml_cf_fmax(u_min_c, mj.u);
-                            const double pterm = mj.mass * (Pi * ri2_inv + Pj / (rj * rj + 1.0e-60)) * dW / r;
-                            loc.ap_dx  += pterm * dx0_dr;
-                            const double dv_dr = (mj.v[0] - mi.v[0]) * dx0 + (mj.v[1] - mi.v[1]) * dy0 + (mj.v[2] - mi.v[2]) * dz0;
-                            loc.du_int += 0.5 * pterm * dv_dr;
-                        }
-                    }
+                    loc.ag_dx += (Gc * mj.mass * inv0 * inv0 * inv0) * (dx0 * drx + dy0 * dry + dz0 * drz);
                 }, pa);
 
             Kokkos::single(Kokkos::PerTeam(tm), [&]() {
-                double w_ext = m_i * ((mi.a_grav[0] - ac0) * drx +
-                                      (mi.a_grav[1] - ac1) * dry +
-                                      (mi.a_grav[2] - ac2) * drz - pa.ag_dx);
-                if(use_hyd) {
-                    const double du_ext = ml_cf_clamp_du_rate(mi.dtu_hyd - pa.du_int, ui_safe, dt_w);
-                    w_ext += m_i * (mi.a_hyd[0] * drx + mi.a_hyd[1] * dry + mi.a_hyd[2] * drz - pa.ap_dx)
-                           + m_i * du_ext * dt_w;
-                }
+                const double w_ext = m_i * ((mi.a_grav[0] - ac0) * drx +
+                                            (mi.a_grav[1] - ac1) * dry +
+                                            (mi.a_grav[2] - ac2) * drz - pa.ag_dx);
                 w_acc += (-pa.dphi) + w_ext;
             });
         }, w_tot_dev);
@@ -1268,7 +1242,7 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
                 r1_com[(size_t)i*3u + (size_t)d] = r1_rel[(size_t)i*3u + (size_t)d] - dX1_m[d] / M_tot;
             }
         }
-        if(!ml_cf_compute_work_dev(ws, mode, all_mem, r0_com, r1_com, meta, dt_w, W_grav_work)) {return false;}
+        if(!ml_cf_compute_work_dev(ws, all_mem, r0_com, r1_com, meta, W_grav_work)) {return false;}
     }
 
     double omega_L[3] = {0.0, 0.0, 0.0};
@@ -1276,7 +1250,7 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
         for(int a = 0; a < 3; a++) {omega_L[a] = invI[a][0]*L0[0] + invI[a][1]*L0[1] + invI[a][2]*L0[2];}
     }
 
-    double E0_tot = 0.0, E1_tot = 0.0, Q_cool = 0.0, gas_slack = 0.0, K1_free = 0.0;
+    double E0_tot = 0.0, E1_tot = 0.0, Q_cool = 0.0, gas_slack = 0.0, K1_int = 0.0, K1_free = 0.0;
     for(int i = 0; i < n; i++) {
         const double m = all_mem[(size_t)i].mass;
         const double v0[3] = {all_mem[(size_t)i].v[0]-vc0[0], all_mem[(size_t)i].v[1]-vc0[1], all_mem[(size_t)i].v[2]-vc0[2]};
@@ -1301,6 +1275,7 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
         }
         const double k0 = 0.5 * m * (v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2]);
         const double k1 = 0.5 * m * (v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2]);
+        K1_int += k1;
         if(have_invI) {
             const double vf0 = v1[0] - (omega_L[1]*r1[2] - omega_L[2]*r1[1]);
             const double vf1 = v1[1] - (omega_L[2]*r1[0] - omega_L[0]*r1[2]);
@@ -1326,8 +1301,13 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
         diag_out->alpha  = 0.0;
     }
     if(!std::isfinite(dE) || std::fabs(dE) > dE_tol * E_ref) {return false;}
+    if(!meta.has_gas) {
+        /* Pure collisionless pockets: strict fail-closed energy check with ZERO velocity thermostat */
+        if(K1_int > 1.0e-30 && std::fabs(dE) > dE_tol * (K1_int + 1.0e-30)) {return false;}
+        return true;
+    }
     if(std::fabs(dE) > 1.0e-12 * E_ref) {
-        const double E_reservoir = K1_free + (meta.has_gas ? gas_slack : 0.0);
+        const double E_reservoir = K1_free + gas_slack;
         if(!(E_reservoir > 1.0e-30) || !((E1_tot + dE) > 0.0)) {return false;}
         const double alpha = dE / E_reservoir;
         if(!std::isfinite(alpha) || std::fabs(alpha) >= alpha_tol || (1.0 + alpha) <= 0.0) {return false;}
@@ -1350,7 +1330,7 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
                     all_out[(size_t)i].v1[d] = vc1_tgt[d] + vrot[d] + s_v * vf;
                 }
             }
-            if(meta.has_gas && all_mem[(size_t)i].is_gas) {
+            if(all_mem[(size_t)i].is_gas) {
                 const double sl = std::max(0.0, all_out[(size_t)i].u1 - meta.u_min);
                 all_out[(size_t)i].u1 = meta.u_min + sl * (1.0 + alpha);
             }
@@ -2129,12 +2109,13 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
         }
     }
 
-    /* Test B4: Spiral-shell self-gravitating gas cloud with Plummer softening (G_const=1.0, r_cut=0.55)
-     *          verifying GPU Delta-Phi + external hydro work kernel, Mode 2 KDK truncation error,
-     *          known-positive missing-boundary-term rejection, and near-threshold gate boundaries. */
+    /* Test B4: Spiral-shell self-gravitating gas cloud with Plummer softening (G_const=1.0)
+     *          verifying GPU Delta-Phi + external tidal work kernel, Mode 2 KDK (with Monaghan AV)
+     *          truncation error, known-positive missing-work rejection, near-threshold gate bounds,
+     *          and strict no-thermostat collisionless energy checking. */
     if(ok) {
         constexpr int N_SG = 32;
-        const double dt_sg = 0.005;
+        const double dt_sg = 0.01;
         std::vector<MlCfMemberState> all_sg((size_t)N_SG);
         for(int i = 0; i < N_SG; i++) {
             const double th = 0.53 * (double)i + 0.2;
@@ -2145,26 +2126,19 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             s.x[0]     = r * std::sin(th) * std::cos(ph);
             s.x[1]     = r * std::sin(th) * std::sin(ph);
             s.x[2]     = r * std::cos(th);
-            s.v[0]     = -0.25 * s.x[1];
-            s.v[1]     =  0.25 * s.x[0];
-            s.v[2]     =  0.05 * s.x[2];
+            s.v[0]     = -0.60 * s.x[0] - 0.25 * s.x[1];
+            s.v[1]     = -0.60 * s.x[1] + 0.25 * s.x[0];
+            s.v[2]     = -0.50 * s.x[2];
             s.mass     = 1.0 / (double)N_SG;
             s.rho      = 1.5;
-            s.u        = 1.2;
+            s.u        = 0.5;
             s.h        = 0.18;
             s.eps_grav = 0.12;
             s.cs       = std::sqrt((2.0 / 3.0) * s.u);
-            s.dt_loc   = 0.00125;
+            s.dt_loc   = 0.0025;
             s.is_gas   = 1;
-            s.is_bndry = (r + 2.0 * s.h >= 0.55) ? 1 : 0;
-            /* Nonzero hydro acceleration & PdV heating so external work exceeds Mode 2 gate (2%) */
-            s.a_hyd[0] =  0.40 * s.x[0] + 0.05;
-            s.a_hyd[1] =  0.30 * s.x[1] - 0.04;
-            s.a_hyd[2] = -0.20 * s.x[2] + 0.03;
-            s.dtu_hyd  =  6.50;
             all_sg[(size_t)i] = s;
         }
-        /* Zero COM position/velocity and compute exact self-gravitating pair acceleration */
         double xm[3] = {0,0,0}, vm[3] = {0,0,0};
         for(int i = 0; i < N_SG; i++) {
             for(int d = 0; d < 3; d++) {xm[d] += all_sg[(size_t)i].x[d] / N_SG; vm[d] += all_sg[(size_t)i].v[d] / N_SG;}
@@ -2185,72 +2159,53 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 all_sg[(size_t)i].a_grav[1] += gf * dy;
                 all_sg[(size_t)i].a_grav[2] += gf * dz;
             }
-            all_sg[(size_t)i].a_grav[0] += -0.15 * all_sg[(size_t)i].x[0];
-            all_sg[(size_t)i].a_grav[1] += -0.15 * all_sg[(size_t)i].x[1];
-            all_sg[(size_t)i].a_grav[2] +=  0.30 * all_sg[(size_t)i].x[2];
+            /* Strong external harmonic confining tide so |W_work| > 2.2% of E_ref */
+            all_sg[(size_t)i].a_grav[0] += -12.0 * all_sg[(size_t)i].x[0];
+            all_sg[(size_t)i].a_grav[1] += -12.0 * all_sg[(size_t)i].x[1];
+            all_sg[(size_t)i].a_grav[2] += -12.0 * all_sg[(size_t)i].x[2];
         }
         MlCfPocketMeta m_sg{};
-        m_sg.pocket_slot = 0; m_sg.r_cut = 0.55; m_sg.G_const = 1.0; m_sg.has_gas = 1; m_sg.u_min = 1.0e-6;
+        m_sg.pocket_slot = 0; m_sg.r_cut = 1.0; m_sg.G_const = 1.0; m_sg.has_gas = 1; m_sg.u_min = 1.0e-6;
 
-        /* 1. GPU reduction vs host reference (< 1e-10 rel error) for both mode=1 (boundary) and mode=2 (all gas) */
+        /* 1. GPU reduction vs independent host double-loop reference (< 1e-10 rel error) */
         if(rank == 0) {
             std::vector<double> r0_c((size_t)N_SG * 3u), r1_c((size_t)N_SG * 3u);
             for(int i = 0; i < N_SG; i++) {
                 for(int d = 0; d < 3; d++) {
                     r0_c[(size_t)i*3u + (size_t)d] = all_sg[(size_t)i].x[d];
                     r1_c[(size_t)i*3u + (size_t)d] = all_sg[(size_t)i].x[d] + dt_sg * all_sg[(size_t)i].v[d]
-                                                   + 0.5 * dt_sg * dt_sg * (all_sg[(size_t)i].a_grav[d] + 0.1 * all_sg[(size_t)i].a_hyd[d]);
+                                                   + 0.5 * dt_sg * dt_sg * all_sg[(size_t)i].a_grav[d];
                 }
             }
-            for(int test_m : {1, 2}) {
-                double w_dev = 0.0;
-                if(!ml_cf_compute_work_dev(g_cf_ctx.ws, test_m, all_sg, r0_c, r1_c, m_sg, dt_sg, w_dev)) {ok = 0;}
-                double w_host = 0.0;
-                const double gam = m_sg.gamma_gas;
-                for(int i = 0; i < N_SG; i++) {
-                    const auto &mi = all_sg[(size_t)i];
-                    const double x0 = r0_c[(size_t)i*3u+0u], y0 = r0_c[(size_t)i*3u+1u], z0 = r0_c[(size_t)i*3u+2u];
-                    const double drx = r1_c[(size_t)i*3u+0u] - x0, dry = r1_c[(size_t)i*3u+1u] - y0, drz = r1_c[(size_t)i*3u+2u] - z0;
-                    const bool use_h = (test_m == 2) || (mi.is_bndry != 0);
-                    const double Pi = (gam - 1.0) * mi.rho * mi.u;
-                    double dp = 0.0, ag_dx = 0.0, ap_dx = 0.0, du_int = 0.0;
-                    for(int j = 0; j < N_SG; j++) {
-                        if(j == i) {continue;}
-                        const auto &mj = all_sg[(size_t)j];
-                        const double eg = 0.5 * (mi.eps_grav + mj.eps_grav);
-                        const double dx0 = r0_c[(size_t)j*3u+0u] - x0, dy0 = r0_c[(size_t)j*3u+1u] - y0, dz0 = r0_c[(size_t)j*3u+2u] - z0;
-                        const double dx1 = r1_c[(size_t)j*3u+0u] - r1_c[(size_t)i*3u+0u];
-                        const double dy1 = r1_c[(size_t)j*3u+1u] - r1_c[(size_t)i*3u+1u];
-                        const double dz1 = r1_c[(size_t)j*3u+2u] - r1_c[(size_t)i*3u+2u];
-                        const double r0sq = dx0*dx0 + dy0*dy0 + dz0*dz0;
-                        const double inv0 = 1.0 / std::sqrt(r0sq + eg*eg);
-                        const double inv1 = 1.0 / std::sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1 + eg*eg);
-                        const double dx0_dr = dx0*drx + dy0*dry + dz0*drz;
-                        dp += -0.5 * m_sg.G_const * mi.mass * mj.mass * (inv1 - inv0);
-                        ag_dx += (m_sg.G_const * mj.mass * inv0*inv0*inv0) * dx0_dr;
-                        const double hh = 0.5 * (mi.h + mj.h);
-                        if(use_h && r0sq > 1.0e-30 && r0sq < 4.0 * hh * hh) {
-                            const double r = std::sqrt(r0sq), q = r / (2.0 * hh);
-                            const double dW = -45.0 * (1.0 - q)*(1.0 - q) / (16.0 * 3.14159265358979323846 * hh*hh*hh*hh);
-                            const double Pj = (gam - 1.0) * mj.rho * mj.u;
-                            const double pt = mj.mass * (Pi / (mi.rho*mi.rho + 1.0e-60) + Pj / (mj.rho*mj.rho + 1.0e-60)) * dW / r;
-                            ap_dx += pt * dx0_dr;
-                            du_int += 0.5 * pt * ((mj.v[0]-mi.v[0])*dx0 + (mj.v[1]-mi.v[1])*dy0 + (mj.v[2]-mi.v[2])*dz0);
-                        }
-                    }
-                    double we = mi.mass * (mi.a_grav[0]*drx + mi.a_grav[1]*dry + mi.a_grav[2]*drz - ag_dx);
-                    if(use_h) {
-                        const double du_e = ml_cf_clamp_du_rate(mi.dtu_hyd - du_int, mi.u, dt_sg);
-                        we += mi.mass * (mi.a_hyd[0]*drx + mi.a_hyd[1]*dry + mi.a_hyd[2]*drz - ap_dx) + mi.mass * du_e * dt_sg;
-                    }
-                    w_host += (-dp) + we;
+            double w_dev = 0.0;
+            if(!ml_cf_compute_work_dev(g_cf_ctx.ws, all_sg, r0_c, r1_c, m_sg, w_dev)) {ok = 0;}
+            double w_host = 0.0;
+            for(int i = 0; i < N_SG; i++) {
+                const auto &mi = all_sg[(size_t)i];
+                const double x0 = r0_c[(size_t)i*3u+0u], y0 = r0_c[(size_t)i*3u+1u], z0 = r0_c[(size_t)i*3u+2u];
+                const double drx = r1_c[(size_t)i*3u+0u] - x0, dry = r1_c[(size_t)i*3u+1u] - y0, drz = r1_c[(size_t)i*3u+2u] - z0;
+                double dp = 0.0, ag_dx = 0.0;
+                for(int j = 0; j < N_SG; j++) {
+                    if(j == i) {continue;}
+                    const auto &mj = all_sg[(size_t)j];
+                    const double eg = 0.5 * (mi.eps_grav + mj.eps_grav);
+                    const double dx0 = r0_c[(size_t)j*3u+0u] - x0, dy0 = r0_c[(size_t)j*3u+1u] - y0, dz0 = r0_c[(size_t)j*3u+2u] - z0;
+                    const double dx1 = r1_c[(size_t)j*3u+0u] - r1_c[(size_t)i*3u+0u];
+                    const double dy1 = r1_c[(size_t)j*3u+1u] - r1_c[(size_t)i*3u+1u];
+                    const double dz1 = r1_c[(size_t)j*3u+2u] - r1_c[(size_t)i*3u+2u];
+                    const double inv0 = 1.0 / std::sqrt(dx0*dx0 + dy0*dy0 + dz0*dz0 + eg*eg);
+                    const double inv1 = 1.0 / std::sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1 + eg*eg);
+                    dp += -0.5 * m_sg.G_const * mi.mass * mj.mass * (inv1 - inv0);
+                    ag_dx += (m_sg.G_const * mj.mass * inv0*inv0*inv0) * (dx0*drx + dy0*dry + dz0*drz);
                 }
-                const double w_rel = std::fabs(w_dev - w_host) / (std::fabs(w_host) + 1.0e-12);
-                if(!(std::fabs(w_host) > 1.0e-3) || !(w_rel < 1.0e-10)) {ok = 0;}
+                const double we = mi.mass * (mi.a_grav[0]*drx + mi.a_grav[1]*dry + mi.a_grav[2]*drz - ag_dx);
+                w_host += (-dp) + we;
             }
+            const double w_rel = std::fabs(w_dev - w_host) / (std::fabs(w_host) + 1.0e-12);
+            if(!(std::fabs(w_host) > 1.0e-3) || !(w_rel < 1.0e-10)) {ok = 0;}
         }
 
-        /* 2. Mode 2 KDK positive pass + truncation-level pre-projection |dE_pre|/E_ref < 5e-3 */
+        /* 2. Mode 2 KDK (with Monaghan AV) positive pass + truncation-level |dE_pre|/E_ref < 5e-3 */
         std::vector<MlCfMemberState> loc_sg;
         for(int i = 0; i < N_SG; i++) {if(i % n_ranks == rank) {loc_sg.push_back(all_sg[(size_t)i]);}}
         std::vector<MlCfMemberOut> out_sg(loc_sg.size());
@@ -2279,12 +2234,14 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 ok = 0;
             }
 
-            /* 3. Known-positive ledger sensitivity check: dropping dtu_hyd from the ledger input only
-             *    creates a >2.2% energy deficit that Mode 2 (tol=0.02) MUST reject. */
-            std::vector<MlCfMemberState> all_sg_nodtu = all_sg;
-            for(auto &s : all_sg_nodtu) {s.dtu_hyd = 0.0;}
-            std::vector<MlCfMemberOut> kdk_nodtu = kdk_raw;
-            if(ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_sg_nodtu, m_sg, dt_sg, kdk_nodtu)) {
+            /* 3. Known-positive ledger sensitivity check: removing external tidal gravity from
+             *    the ledger input only creates a >2.2% work deficit that Mode 2 (tol=0.02) MUST reject. */
+            std::vector<MlCfMemberState> all_sg_notide = all_sg;
+            for(auto &s : all_sg_notide) {
+                s.a_grav[0] += 12.0 * s.x[0]; s.a_grav[1] += 12.0 * s.x[1]; s.a_grav[2] += 12.0 * s.x[2];
+            }
+            std::vector<MlCfMemberOut> kdk_notide = kdk_raw;
+            if(ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_sg_notide, m_sg, dt_sg, kdk_notide)) {
                 ok = 0;
             }
 
@@ -2303,6 +2260,28 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             if(ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_sg, m_sg, dt_sg, p04_m2))  {ok = 0;}
             if(!ml_cf_project_bounded_conservation(g_cf_ctx.ws, 1, all_sg, m_sg, dt_sg, p04_m1)) {ok = 0;}
             if(ml_cf_project_bounded_conservation(g_cf_ctx.ws, 1, all_sg, m_sg, dt_sg, p12_m1))  {ok = 0;}
+
+            /* 5. Pure collisionless check (has_gas=0): Mode 2 rejects 3% error and accepts 0.5%
+             *    with ZERO velocity thermostatting (v1 untouched when P/L already match). */
+            std::vector<MlCfMemberState> all_dm = all_sg;
+            for(auto &s : all_dm) {s.is_gas = 0; s.u = 0.0; s.a_grav[0] = s.a_grav[1] = s.a_grav[2] = 0.0;}
+            MlCfPocketMeta m_dm = m_sg;
+            m_dm.has_gas = 0; m_dm.G_const = 0.0;
+            std::vector<MlCfMemberOut> dm_ok((size_t)N_SG), dm_bad((size_t)N_SG);
+            for(int i = 0; i < N_SG; i++) {
+                for(int d = 0; d < 3; d++) {
+                    dm_ok[(size_t)i].x1[d]  = all_dm[(size_t)i].x[d];
+                    dm_ok[(size_t)i].v1[d]  = all_dm[(size_t)i].v[d] * 1.002; /* ~0.4% dK < 2% */
+                    dm_bad[(size_t)i].x1[d] = all_dm[(size_t)i].x[d];
+                    dm_bad[(size_t)i].v1[d] = all_dm[(size_t)i].v[d] * 1.020; /* ~4% dK > 2% */
+                }
+                dm_ok[(size_t)i].ok = 1; dm_bad[(size_t)i].ok = 1;
+            }
+            if(ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_dm, m_dm, dt_sg, dm_bad))  {ok = 0;}
+            const double v_pre = dm_ok[0].v1[0];
+            if(!ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_dm, m_dm, dt_sg, dm_ok)) {ok = 0;}
+            /* Only tiny L-projection (~0.2%) allowed, no energy thermostat restoring v back to v0 */
+            if(std::fabs(dm_ok[0].v1[0] - v_pre) > 1.0e-2 * std::fabs(v_pre) + 1.0e-12) {ok = 0;}
         }
     }
 
