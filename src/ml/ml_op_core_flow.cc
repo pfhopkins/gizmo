@@ -226,8 +226,8 @@ KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_ags_dev(double r2, double hi_
     }
 }
 
-/* Shared SSOT pairwise-symmetric SPH pressure + Monaghan artificial viscosity (alpha=1, beta=2)
- * helper used identically by Mode 2 KDK and the conservation work projection. */
+/* Shared SSOT pairwise-symmetric cubic-spline SPH pressure + Monaghan artificial viscosity
+ * (alpha=1, beta=2) helper used identically by Mode 2 KDK and the conservation work projection. */
 KOKKOS_INLINE_FUNCTION void ml_cf_sph_pair_terms_dev(double r2, double dv_dr,
                                                      double hi, double hj,
                                                      double ri, double rj,
@@ -238,11 +238,14 @@ KOKKOS_INLINE_FUNCTION void ml_cf_sph_pair_terms_dev(double r2, double dv_dr,
 {
     pterm_out = 0.0; du_out = 0.0; drho_out = 0.0;
     const double h_hyd = 0.5 * (hi + hj);
+    const double h_sup = 2.0 * h_hyd;
     const double hh2   = h_hyd * h_hyd;
-    if(!(r2 > 1.0e-30 && r2 < 4.0 * hh2)) {return;}
+    if(!(r2 > 1.0e-30 && r2 < h_sup * h_sup)) {return;}
     const double r = sqrt(r2);
-    const double q = r / (2.0 * h_hyd);
-    const double dW = -45.0 * (1.0 - q) * (1.0 - q) / (16.0 * 3.14159265358979323846 * hh2 * hh2);
+    /* Exact GIZMO spline (dW/dr)/r on symmetric support radius h_sup = 2*h_hyd
+     * (matches src/mesh/kernel.h cubic spline: dW/dr -> 0 linearly as r -> 0,
+     * eliminating close-pair force divergence at coincidence!). */
+    const double dW_over_r = ml_cf_kernel_dWdr_over_r_dev(r, h_sup);
     double pi_visc = 0.0;
     if(dv_dr < 0.0) {
         const double c_ij   = 0.5 * (csi + csj);
@@ -250,10 +253,10 @@ KOKKOS_INLINE_FUNCTION void ml_cf_sph_pair_terms_dev(double r2, double dv_dr,
         const double mu_ij  = h_hyd * dv_dr / (r2 + 0.01 * hh2);
         pi_visc = (-1.0 * c_ij * mu_ij + 2.0 * mu_ij * mu_ij) / rho_ij;
     }
-    const double pterm = mj_mass * (Pi * ri2_inv + Pj / (rj * rj + 1.0e-60) + pi_visc) * dW / r;
+    const double pterm = mj_mass * (Pi * ri2_inv + Pj / (rj * rj + 1.0e-60) + pi_visc) * dW_over_r;
     pterm_out = pterm;
     du_out    = 0.5 * pterm * dv_dr;
-    drho_out  = mj_mass * dv_dr * (dW / r);
+    drho_out  = mj_mass * dv_dr * dW_over_r;
 }
 
 /* Pack/unpack cal_epoch + normalization scales into MlDagRequest::aux[0..31] */
@@ -3158,6 +3161,20 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 if(!ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 1, pm_m, m_pm, 0.1, pm_o) ||
                    std::fabs((pm_o[0].x1[0] - pm_m[0].x[0]) - 0.20) > 1.0e-12 ||
                    std::fabs((pm_o[1].x1[0] - pm_m[1].x[0]) + 0.20) > 1.0e-12) {
+                    ok = 0;
+                }
+            }
+
+            /* 5d. Close-pair cubic-spline pressure kernel regularity check:
+             *     Force magnitude |pterm * r| must vanish linearly as r -> 0 (NOT blow up or stay constant!). */
+            {
+                double pt1 = 0.0, du1 = 0.0, dr1 = 0.0, pt2 = 0.0, du2 = 0.0, dr2 = 0.0;
+                const double r_small = 1.0e-4, r_med = 1.0e-3;
+                ml_cf_sph_pair_terms_dev(r_small * r_small, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, pt1, du1, dr1);
+                ml_cf_sph_pair_terms_dev(r_med   * r_med,   0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, pt2, du2, dr2);
+                const double f_small = std::fabs(pt1 * r_small);
+                const double f_med   = std::fabs(pt2 * r_med);
+                if(!(pt1 < 0.0) || !(pt2 < 0.0) || !(f_med > 0.0) || std::fabs((f_small / f_med) - 0.1) > 1.0e-2) {
                     ok = 0;
                 }
             }

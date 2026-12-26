@@ -127,21 +127,24 @@ struct CfPocketCtx {
     /* Read-only snapshot staging buffer (preserves live in-flight chord state, TimeBin, Ti_begstep,
      * dt_step, and Engine 2 state across intermediate savepositions() calls in run.cc:1455!) */
     struct SnapStageEntry {
-        int    idx      = -1;
-        double pos[3]   = {0.0, 0.0, 0.0};
-        double vel[3]   = {0.0, 0.0, 0.0};
-        double vpred[3] = {0.0, 0.0, 0.0};
-        double rho      = 0.0;
-        double hkern    = 0.0;
-        double u        = 0.0;
-        double upred    = 0.0;
-        double ne       = -1.0;
-        double fmol     = -1.0;
-        double fmol_n   = -1.0;
-        int    is_gas   = 0;
+        int           idx      = -1;
+        MlParticleKey key{};
+        double        pos[3]   = {0.0, 0.0, 0.0};
+        double        vel[3]   = {0.0, 0.0, 0.0};
+        double        vpred[3] = {0.0, 0.0, 0.0};
+        double        rho      = 0.0;
+        double        hkern    = 0.0;
+        double        u        = 0.0;
+        double        upred    = 0.0;
+        double        ne       = -1.0;
+        double        fmol     = -1.0;
+        double        fmol_n   = -1.0;
+        int           is_gas   = 0;
     };
     std::vector<SnapStageEntry>  snap_stage_saved;
-    bool                         snap_staged = false;
+    bool                         snap_staged           = false;
+    long long                    snap_stage_decomps    = 0LL;
+    long long                    snap_stage_rearranges = 0LL;
 
     /* Telemetry */
     uint64_t stat_windows        = 0ULL;
@@ -2667,10 +2670,54 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         bool hit_headroom = false;
         double accepted_signed_alpha = 0.0;
         double accepted_rel_de = 0.0;
+        auto touches_special_boundary = [&](double dt_chk, const std::vector<MlCfMemberOut> *out_opt) -> bool {
+#if BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+            const double box_upper[3] = {(double)boxSize_X, (double)boxSize_Y, (double)boxSize_Z};
+            const double margin_base  = 0.65 * std::max(1.0e-6, pm.r_cut);
+            int hit_loc = 0;
+            for(size_t k = 0; k < loc_states.size() && !hit_loc; k++) {
+                const auto &m = loc_states[k];
+                for(int j = 0; j < 3; j++) {
+                    const int r_bc = special_boundary_condition_xyz_def_reflect[j];
+                    const int o_bc = special_boundary_condition_xyz_def_outflow[j];
+                    const bool chk_lo = (r_bc == 0 || r_bc == -1 || o_bc == 0 || o_bc == -1);
+                    const bool chk_hi = (r_bc == 0 || r_bc ==  1 || o_bc == 0 || o_bc ==  1);
+                    if(!chk_lo && !chk_hi) {continue;}
+                    const double L = box_upper[j];
+                    const double wall_gap = 1.0e-8 * L;
+                    const double h_pad = std::max(m.h, m.h_kernel);
+                    const double v_pad = std::fabs(m.v[j]) * dt_chk +
+                                         0.5 * std::fabs(m.a_grav[j] + m.a_hyd[j]) * dt_chk * dt_chk +
+                                         margin_base + h_pad + wall_gap;
+                    double xmin = m.x[j] - v_pad;
+                    double xmax = m.x[j] + v_pad;
+                    if(out_opt && k < out_opt->size()) {
+                        const double x1 = (*out_opt)[k].x1[j];
+                        xmin = std::min(xmin, x1 - h_pad - wall_gap);
+                        xmax = std::max(xmax, x1 + h_pad + wall_gap);
+                    }
+                    if((chk_lo && xmin <= 0.0) || (chk_hi && xmax >= L)) {
+                        hit_loc = 1;
+                        break;
+                    }
+                }
+            }
+            int hit_any = 0;
+            MPI_Allreduce(&hit_loc, &hit_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+            return (hit_any != 0);
+#else
+            (void)dt_chk; (void)out_opt;
+            return false;
+#endif
+        };
         int b_try = (mode == 1 && pm.has_gas && pc.shadow_b_cap > 0) ? std::min(b_cut, pc.shadow_b_cap) : b_cut;
         double dt_try = dt_w;
         for(int attempt = 0; attempt < 5 && b_try >= glob_min_in + 2; attempt++) {
             dt_try = (double)(1LL << b_try) * All.Timebase_interval;
+            if(touches_special_boundary(dt_try, nullptr)) {
+                b_try--;
+                continue;
+            }
             mark_bndry_for_dt(dt_try);
             if(!eval_cool_baseline(dt_try)) {
                 b_try--;
@@ -2683,7 +2730,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pm.has_gas ? loc_ub.data() : nullptr,
                 pm.has_gas ? loc_duc.data() : nullptr,
                 pc.proposed_out.data(), &ev_ms_try, &signed_a_try, &rel_de_try);
-            if(ok_try) {
+            if(ok_try && !touches_special_boundary(dt_try, &pc.proposed_out)) {
                 /* cdiag is computed on every rank from globally sorted all_mem/all_out;
                  * MPI_Bcast from rank 0 enforces exact rank agreement without masking sign. */
                 double glob_diag[2] = {signed_a_try, rel_de_try};
@@ -3751,13 +3798,118 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
     return need_force_rerun;
 }
 
-/* Stage physically consistent CoreFlow member states for snapshot output WITHOUT draining
- * live windows or mutating TimeBin/Ti_begstep/dt_step/Engine 2 (preserves run.cc:1463
- * ti_next_kick_global across intermediate savepositions()!). Paired with cf_unstage_after_snapshot_write(). */
+/* Read-only snapshot staging helper: resolves pocket member keys across any layout change,
+ * saves live in-flight chord state keyed by MlParticleKey, and stages physical state for
+ * savepositions() without mutating TimeBin/Ti_begstep/dt_step/Engine 2. Paired with
+ * cf_unstage_after_snapshot_write(), which resolves post-rearrange_particle_sequence() indices
+ * by MlParticleKey and rebinds all live pocket indices & masks cleanly! */
 static void cf_unstage_after_snapshot_write(void);
+struct CfSnapKeyHash {
+    size_t operator()(const MlParticleKey &k) const noexcept {
+        return (size_t)ml_deploy_hash_particle_key(k);
+    }
+};
+static bool cf_rebind_pocket_indices_by_key(CfPocketCtx &pc,
+                                            const std::unordered_map<MlParticleKey, int, CfSnapKeyHash> &k2p)
+{
+    bool ok = true;
+    if(pc.window_open) {
+        const size_t n_m = pc.member_keys.size();
+        pc.member_indices.resize(n_m);
+        for(size_t k = 0; k < n_m; k++) {
+            auto it = k2p.find(pc.member_keys[k]);
+            if(it == k2p.end()) {ok = false; pc.member_indices[k] = -1;}
+            else {pc.member_indices[k] = it->second;}
+        }
+    }
+    if((int)pc.is_inflight.size() < NumPart) {pc.is_inflight.resize((size_t)NumPart, 0u);}
+    std::fill(pc.is_inflight.begin(), pc.is_inflight.end(), 0u);
+    if(pc.window_open) {
+        for(int idx : pc.member_indices) {
+            if(idx >= 0 && idx < NumPart) {pc.is_inflight[(size_t)idx] = 1u;}
+        }
+    }
+    if((int)pc.is_opening_supp.size() < NumPart) {pc.is_opening_supp.resize((size_t)NumPart, 0u);}
+    std::fill(pc.is_opening_supp.begin(), pc.is_opening_supp.end(), 0u);
+    pc.opening_supp_idx.clear();
+    if(pc.has_opening_supp) {
+        for(int idx : pc.member_indices) {
+            if(idx >= 0 && idx < NumPart) {
+                pc.is_opening_supp[(size_t)idx] = 1u;
+                pc.opening_supp_idx.push_back(idx);
+            }
+        }
+    }
+    if((int)pc.is_closing_supp.size() < NumPart) {pc.is_closing_supp.resize((size_t)NumPart, 0u);}
+    std::fill(pc.is_closing_supp.begin(), pc.is_closing_supp.end(), 0u);
+    pc.closing_supp_idx.clear();
+    if(pc.has_closing_supp && !pc.closing_supp_keys.empty()) {
+        for(const auto &ck : pc.closing_supp_keys) {
+            auto it = k2p.find(ck);
+            if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
+                pc.is_closing_supp[(size_t)it->second] = 1u;
+                pc.closing_supp_idx.push_back(it->second);
+            }
+        }
+    }
+    if((int)pc.is_cooling_supp.size() < NumPart) {pc.is_cooling_supp.resize((size_t)NumPart, 0u);}
+    std::fill(pc.is_cooling_supp.begin(), pc.is_cooling_supp.end(), 0u);
+    pc.cooling_supp_idx.clear();
+    if(pc.has_cooling_supp && !pc.cooling_supp_keys.empty()) {
+        for(const auto &ck : pc.cooling_supp_keys) {
+            auto it = k2p.find(ck);
+            if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
+                pc.is_cooling_supp[(size_t)it->second] = 1u;
+                pc.cooling_supp_idx.push_back(it->second);
+            }
+        }
+    }
+    if(pc.pending_bndry_reconcile && !pc.rec_bndry_keys.empty()) {
+        pc.rec_bndry_indices.resize(pc.rec_bndry_keys.size());
+        for(size_t k = 0; k < pc.rec_bndry_keys.size(); k++) {
+            auto it = k2p.find(pc.rec_bndry_keys[k]);
+            if(it == k2p.end()) {ok = false; pc.rec_bndry_indices[k] = -1;}
+            else {pc.rec_bndry_indices[k] = it->second;}
+        }
+    }
+    return ok;
+}
+
 static void cf_stage_for_snapshot_write(void)
 {
     if(g_cf_open_count == 0) {return;}
+    long long cur_dec = 0LL, cur_rearr = 0LL;
+    ghost_exchange_topology_stamp(&cur_dec, &cur_rearr);
+    /* Verify live indices match member_keys before staging (rebind by key if layout changed). */
+    bool need_pre_rebind = false;
+    for(int r = 0; r < ML_CF_MAX_POCKETS && !need_pre_rebind; r++) {
+        const CfPocketCtx &pc = g_cf_pockets[r];
+        if(!pc.window_open) {continue;}
+        if(pc.member_indices.size() != pc.member_keys.size()) {need_pre_rebind = true; break;}
+        for(size_t k = 0; k < pc.member_keys.size(); k++) {
+            const int i = pc.member_indices[k];
+            if(i < 0 || i >= NumPart || cf_make_key(i) != pc.member_keys[k]) {
+                need_pre_rebind = true; break;
+            }
+        }
+    }
+    int rb_loc = 1;
+    if(need_pre_rebind) {
+        std::unordered_map<MlParticleKey, int, CfSnapKeyHash> k2p;
+        k2p.reserve((size_t)NumPart * 2u + 8u);
+        for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            if(g_cf_pockets[r].window_open && !cf_rebind_pocket_indices_by_key(g_cf_pockets[r], k2p)) {rb_loc = 0;}
+        }
+        g_cf_spatial_grid.force_rebuild = true;
+    }
+    int rb_all = 0;
+    MPI_Allreduce(&rb_loc, &rb_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!rb_all) {
+        cf_fatal_recovery_stop("ml_superstep:cf_snapshot_stage",
+                               "ml_superstep core-flow: lost live pocket member key before snapshot stage");
+        return;
+    }
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         pc.snap_stage_saved.clear();
@@ -3767,12 +3919,16 @@ static void cf_stage_for_snapshot_write(void)
         const int64_t dti = (int64_t)All.Ti_Current - pc.open_ti_beg;
         const double dt_el = std::max(0.0, (double)dti * All.Timebase_interval);
 
-        /* Save live in-flight chord state for exact bit-for-bit restoration after savepositions() */
+        /* Save live in-flight chord state keyed by MlParticleKey for exact restoration after
+         * savepositions() even if rearrange_particle_sequence() permutes P[]/CellP[]! */
         pc.snap_stage_saved.resize((size_t)n_local);
+        pc.snap_stage_decomps    = cur_dec;
+        pc.snap_stage_rearranges = cur_rearr;
         for(int k = 0; k < n_local; k++) {
             const int i = pc.member_indices[(size_t)k];
             auto &sv = pc.snap_stage_saved[(size_t)k];
             sv.idx = i;
+            sv.key = (k < (int)pc.member_keys.size()) ? pc.member_keys[(size_t)k] : cf_make_key(i);
             if(i < 0 || i >= NumPart) {continue;}
             for(int d = 0; d < 3; d++) {
                 sv.pos[d] = (double)P[i].Pos[d];
@@ -3895,13 +4051,45 @@ static void cf_stage_for_snapshot_write(void)
 
 static void cf_unstage_after_snapshot_write(void)
 {
-    bool any_unstaged = false;
+    long long cur_dec = 0LL, cur_rearr = 0LL;
+    ghost_exchange_topology_stamp(&cur_dec, &cur_rearr);
+    bool any_staged = false;
+    bool need_key_resolve = false;
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        const CfPocketCtx &pc = g_cf_pockets[r];
+        if(!pc.snap_staged) {continue;}
+        any_staged = true;
+        if(cur_dec != pc.snap_stage_decomps || cur_rearr != pc.snap_stage_rearranges) {
+            need_key_resolve = true;
+            break;
+        }
+        for(const auto &sv : pc.snap_stage_saved) {
+            if(sv.idx < 0 || sv.idx >= NumPart || cf_make_key(sv.idx) != sv.key) {
+                need_key_resolve = true;
+                break;
+            }
+        }
+    }
+    if(!any_staged) {return;}
+
+    std::unordered_map<MlParticleKey, int, CfSnapKeyHash> k2p;
+    if(need_key_resolve) {
+        k2p.reserve((size_t)NumPart * 2u + 8u);
+        for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
+    }
+
+    int ok_loc = 1;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.snap_staged) {continue;}
         for(const auto &sv : pc.snap_stage_saved) {
-            const int i = sv.idx;
-            if(i < 0 || i >= NumPart) {continue;}
+            int i = sv.idx;
+            if(need_key_resolve || i < 0 || i >= NumPart || cf_make_key(i) != sv.key) {
+                auto it = k2p.find(sv.key);
+                if(it == k2p.end()) {ok_loc = 0; continue;}
+                i = it->second;
+            }
+            if(i < 0 || i >= NumPart) {ok_loc = 0; continue;}
             for(int d = 0; d < 3; d++) {
                 P[i].Pos[d] = sv.pos[d];
                 P[i].Vel[d] = sv.vel[d];
@@ -3922,11 +4110,29 @@ static void cf_unstage_after_snapshot_write(void)
                 refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
             }
         }
+        if(need_key_resolve) {
+            if(!cf_rebind_pocket_indices_by_key(pc, k2p)) {ok_loc = 0;}
+        }
         pc.snap_stage_saved.clear();
         pc.snap_staged = false;
-        any_unstaged = true;
     }
-    if(any_unstaged) {gpu_particles_arena_invalidate();}
+    if(need_key_resolve) {
+        /* Also rebind any non-open pocket suppression/reconciliation indices after rearrangement. */
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            CfPocketCtx &pc = g_cf_pockets[r];
+            if(!pc.window_open && (pc.has_closing_supp || pc.has_cooling_supp || pc.pending_bndry_reconcile)) {
+                if(!cf_rebind_pocket_indices_by_key(pc, k2p)) {ok_loc = 0;}
+            }
+        }
+        g_cf_spatial_grid.force_rebuild = true;
+    }
+    gpu_particles_arena_invalidate();
+    int ok_all = 0;
+    MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!ok_all) {
+        cf_fatal_recovery_stop("ml_superstep:cf_snapshot_unstage",
+                               "ml_superstep core-flow: lost staged member key across snapshot rearrangement");
+    }
 }
 
 /* Returns true iff any open pocket was closed or elapsed-recovered (so callers such as the
