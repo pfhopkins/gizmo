@@ -127,10 +127,11 @@ void ml_rt_mlp_eval_dev(const double * __restrict__ par,
 }
 
 struct MlRtNormBox {
-    double mid[ML_RT_NN_IN];
-    double half[ML_RT_NN_IN];
-    double y_scale[ML_RT_NN_OUT];
-    double train_lum_tot;
+    double   mid[ML_RT_NN_IN];
+    double   half[ML_RT_NN_IN];
+    double   y_scale[ML_RT_NN_OUT];
+    double   train_lum_tot;
+    uint64_t holdout_token;
 };
 
 static inline void ml_rt_pack_norm_aux(const MlRtNormBox &nb, double aux[ML_RT_AUX_COUNT])
@@ -143,11 +144,12 @@ static inline void ml_rt_pack_norm_aux(const MlRtNormBox &nb, double aux[ML_RT_A
     aux[2 * ML_RT_NN_IN + 0] = nb.y_scale[0];
     aux[2 * ML_RT_NN_IN + 1] = nb.train_lum_tot;
     aux[2 * ML_RT_NN_IN + 2] = 1.0; /* valid sentinel */
+    aux[2 * ML_RT_NN_IN + 3] = (double)nb.holdout_token;
 }
 
 static inline bool ml_rt_unpack_norm_aux(const double *aux, uint32_t n_aux, MlRtNormBox &nb)
 {
-    if(!aux || n_aux < (uint32_t)(2 * ML_RT_NN_IN + 3)) {return false;}
+    if(!aux || n_aux < (uint32_t)(2 * ML_RT_NN_IN + 4)) {return false;}
     if(!(aux[2 * ML_RT_NN_IN + 2] > 0.5)) {return false;}
     for(int f = 0; f < ML_RT_NN_IN; f++) {
         nb.mid[f]  = aux[f];
@@ -156,6 +158,9 @@ static inline bool ml_rt_unpack_norm_aux(const double *aux, uint32_t n_aux, MlRt
     }
     nb.y_scale[0]    = aux[2 * ML_RT_NN_IN + 0];
     nb.train_lum_tot = aux[2 * ML_RT_NN_IN + 1];
+    const double tok_d = aux[2 * ML_RT_NN_IN + 3];
+    if(!std::isfinite(tok_d) || !(tok_d >= 1.0)) {return false;}
+    nb.holdout_token = (uint64_t)tok_d;
     return std::isfinite(nb.y_scale[0]) && (nb.y_scale[0] > 1.0e-12) &&
            std::isfinite(nb.train_lum_tot) && (nb.train_lum_tot >= 0.0);
 }
@@ -203,10 +208,17 @@ struct MlOpRtCtx {
     MlRtNormBox norm{};
     MlRtNnDevWs ws{};
 
-    /* Rank-0 held-out physical-unit validation slice saved when submitting an async DAG chain
-     * (enforces strict physical-unit RMSE < ML_RT_NN_VAL_TOL on first lease of the new generation). */
-    std::vector<double> holdout_recs;
-    int                 holdout_cnt = 0;
+    /* Rank-0 token-tagged held-out validation ring saved when submitting an async DAG chain
+     * (prevents newer submissions from clobbering a staged candidate's holdout before publication
+     * and enforces fail-closed physical-unit RMSE < ML_RT_NN_VAL_TOL on first lease). */
+    struct HoldoutSlot {
+        uint64_t            token = 0ULL;
+        int                 cnt   = 0;
+        std::vector<double> recs;
+    };
+    static constexpr int HOLDOUT_RING_SZ = 4;
+    HoldoutSlot          holdout_ring[HOLDOUT_RING_SZ];
+    uint64_t             next_holdout_tok = 1ULL;
 
     /* Per-window hook state & RAII-managed device-pinned lease (zero D2H/H2D weight copies) */
     MlModelLease        win_lease{};
@@ -509,37 +521,47 @@ static double ml_rt_eval_xval_rmse_dev(const RtImplicitDevView &dv, int n_core, 
 }
 
 /* Verify physical-unit held-out RMSE (< ML_RT_NN_VAL_TOL) for a newly published generation.
- * Runs strictly on Rank 0 against the saved 1/7 holdout slice and broadcasts verdict to all ranks. */
+ * Fail-closed: requires an exact token match in Rank 0's holdout ring (missing/mismatched rejects!). */
 static bool ml_rt_verify_new_generation_rmse_collective(MPI_Comm comm, MlOpRtCtx *ctx,
                                                         const MlModelLease &lease,
                                                         const MlRtNormBox &nb)
 {
-    int acc_ok = 1;
-    double rmse = 0.0;
+    int acc_ok = 0;
+    double rmse = 1.0;
     const int rec_w = ML_RT_NN_IN + ML_RT_NN_OUT + 1;
-    if(ThisTask == 0 && ctx->holdout_cnt > 0 &&
-       ctx->holdout_recs.size() >= (size_t)ctx->holdout_cnt * (size_t)rec_w) {
-        std::vector<double> cpar(lease.arch.n_params, 0.0);
-        if(ml_engine_copy_leased_params_host(lease, cpar.data(), lease.arch.n_params)) {
-            double mse = 0.0;
-            int nv = 0;
-            for(int k = 0; k < ctx->holdout_cnt; k++) {
-                const double *row = &ctx->holdout_recs[(size_t)k * (size_t)rec_w];
-                double yo[ML_RT_NN_OUT] = {0.0};
-                ml_rt_mlp_eval_dev(cpar.data(), row, yo);
-                const double err = (yo[0] - row[ML_RT_NN_IN]) * nb.y_scale[0];
-                if(std::isfinite(err)) {mse += err * err; nv++;} else {acc_ok = 0; break;}
+    if(ThisTask == 0 && nb.holdout_token > 0ULL) {
+        const MlOpRtCtx::HoldoutSlot *matched = nullptr;
+        for(int s = 0; s < MlOpRtCtx::HOLDOUT_RING_SZ; s++) {
+            const auto &sl = ctx->holdout_ring[s];
+            if(sl.token == nb.holdout_token && sl.cnt > 0 &&
+               sl.recs.size() >= (size_t)sl.cnt * (size_t)rec_w) {
+                matched = &sl;
+                break;
             }
-            rmse = (nv > 0) ? sqrt(mse / (double)nv) : 1.0;
-            if(!(rmse < ML_RT_NN_VAL_TOL)) {acc_ok = 0;}
-        } else {
-            acc_ok = 0;
-            rmse   = 1.0;
+        }
+        if(matched) {
+            std::vector<double> cpar(lease.arch.n_params, 0.0);
+            if(ml_engine_copy_leased_params_host(lease, cpar.data(), lease.arch.n_params)) {
+                double mse = 0.0;
+                int nv = 0;
+                bool all_fin = true;
+                for(int k = 0; k < matched->cnt; k++) {
+                    const double *row = &matched->recs[(size_t)k * (size_t)rec_w];
+                    double yo[ML_RT_NN_OUT] = {0.0};
+                    ml_rt_mlp_eval_dev(cpar.data(), row, yo);
+                    const double err = (yo[0] - row[ML_RT_NN_IN]) * nb.y_scale[0];
+                    if(std::isfinite(err)) {mse += err * err; nv++;} else {all_fin = false; break;}
+                }
+                if(all_fin && nv > 0) {
+                    rmse = sqrt(mse / (double)nv);
+                    if(std::isfinite(rmse) && rmse < ML_RT_NN_VAL_TOL) {acc_ok = 1;}
+                }
+            }
         }
     }
     MPI_Bcast(&acc_ok, 1, MPI_INT, 0, comm);
     MPI_Bcast(&rmse, 1, MPI_DOUBLE, 0, comm);
-    if(rmse > 0.0) {ctx->last_val_rmse = rmse;}
+    ctx->last_val_rmse = rmse;
     return (acc_ok != 0);
 }
 
@@ -597,8 +619,10 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
             std::vector<uint64_t> tr_keys;
             tr_recs.reserve((size_t)n_use * (size_t)rec_w);
             tr_keys.reserve((size_t)n_use);
-            g_ml_rt_ctx.holdout_recs.clear();
-            g_ml_rt_ctx.holdout_cnt = 0;
+            const uint64_t htok = g_ml_rt_ctx.next_holdout_tok++;
+            nb.holdout_token = htok;
+            std::vector<double> ho_recs;
+            int ho_cnt = 0;
 
             int w_cnt = 0;
             for(int s = 0; s < n_sam && w_cnt < n_use; s += stride) {
@@ -611,8 +635,8 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
                 }
                 row[ML_RT_NN_IN + ML_RT_NN_OUT] = 1.0;
                 if((w_cnt % 7) == 0) {
-                    for(int j = 0; j < rec_w; j++) {g_ml_rt_ctx.holdout_recs.push_back(row[j]);}
-                    g_ml_rt_ctx.holdout_cnt++;
+                    for(int j = 0; j < rec_w; j++) {ho_recs.push_back(row[j]);}
+                    ho_cnt++;
                 } else {
                     for(int j = 0; j < rec_w; j++) {tr_recs.push_back(row[j]);}
                     tr_keys.push_back((uint64_t)(w_cnt + 1));
@@ -620,7 +644,7 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
                 w_cnt++;
             }
 
-            if(tr_keys.size() < 32u ||
+            if(tr_keys.size() < 32u || ho_cnt <= 0 ||
                !ml_engine_set_slot_owner(g_ml_rt_ctx.op_id, 0, 0) ||
                !ml_engine_stage_samples_host(g_ml_rt_ctx.op_id, 0, tr_recs.data(), tr_keys.data(),
                                              nullptr, (int)tr_keys.size(), false)) {
@@ -650,6 +674,10 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
                 if(ml_engine_dag_submit(g_ml_rt_ctx.op_id, 0, dreq) == 0ULL) {
                     sub_ok = 0;
                 } else {
+                    auto &sl = g_ml_rt_ctx.holdout_ring[htok % (uint64_t)MlOpRtCtx::HOLDOUT_RING_SZ];
+                    sl.token = htok;
+                    sl.cnt   = ho_cnt;
+                    sl.recs  = std::move(ho_recs);
                     g_ml_rt_ctx.stat_async_submits++;
                 }
             }
@@ -1048,14 +1076,21 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             ml_rt_mlp_eval_dev(h_par.data(), xin, yo_h);
             if(std::fabs(h_out(0) - yo_h[0]) > 1.0e-12) {ok = 0;}
 
-            /* Negative control (P0-2): corrupt holdout targets by +5.0 -> physical RMSE MUST reject! */
-            std::vector<double> saved_ho = g_ml_rt_ctx.holdout_recs;
+            /* Negative controls (P0-2 & P1-1):
+             * (a) Missing/mismatched holdout token MUST fail closed!
+             * (b) Corrupting matching holdout targets by +5.0 MUST reject! */
+            MlRtNormBox nb_badtok = nb_dec;
+            nb_badtok.holdout_token = nb_dec.holdout_token + 9999ULL;
+            if(ml_rt_verify_new_generation_rmse_collective(comm, &g_ml_rt_ctx, lease, nb_badtok)) {ok = 0;}
+
+            auto &sl = g_ml_rt_ctx.holdout_ring[nb_dec.holdout_token % (uint64_t)MlOpRtCtx::HOLDOUT_RING_SZ];
+            std::vector<double> saved_ho = sl.recs;
             const int rec_w = ML_RT_NN_IN + ML_RT_NN_OUT + 1;
-            for(int k = 0; k < g_ml_rt_ctx.holdout_cnt; k++) {
-                g_ml_rt_ctx.holdout_recs[(size_t)k * (size_t)rec_w + (size_t)ML_RT_NN_IN] += 5.0;
+            for(int k = 0; k < sl.cnt; k++) {
+                sl.recs[(size_t)k * (size_t)rec_w + (size_t)ML_RT_NN_IN] += 5.0;
             }
             if(ml_rt_verify_new_generation_rmse_collective(comm, &g_ml_rt_ctx, lease, nb_dec)) {ok = 0;}
-            g_ml_rt_ctx.holdout_recs = saved_ho;
+            sl.recs = saved_ho;
             (void)ml_engine_release_lease_raw(lease, &fg_exec);
         }
     }

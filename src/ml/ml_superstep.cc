@@ -1605,6 +1605,9 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 MlSsPot3dShells sh_gas = c->mp_gas_state;
                 sh_gas.nn_nonzero = 0;
                 sh_gas.any_nonzero = sh_gas.mp_has_quad;
+                MlSsPot3dShells sh_grav_gas = c->mp_state;
+                sh_grav_gas.nn_nonzero = 0;
+                sh_grav_gas.any_nonzero = sh_grav_gas.mp_has_quad;
 #ifdef COOL_DISK_BETA
                 const int beta_on = (All.BetaCool_Beta > 0.0) ? 1 : 0;
                 const double beta_v = (double)All.BetaCool_Beta;
@@ -1624,7 +1627,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 } else {
                     ml_ss_launch_neural_gas_propose_kernel(
                         exec, dg_in, dg_gin, dg_out, dg_gout, dg_ok, ng, window_dt, r_cut_sp, F_max_p,
-                        c->open_gas_sp, sh_gas, sp, sh,
+                        c->open_gas_sp, sh_gas, sp, sh_grav_gas,
                         l_tg.arch, l_tg.dev_params, l_sg.arch, l_sg.dev_params,
                         x_c0[0], x_c0[1], x_c0[2], v_c0[0], v_c0[1], v_c0[2], a_c0[0], a_c0[1], a_c0[2],
                         beta_on, beta_v, u_irr, (double)All.MinEgySpec, c->open_anc_traj);
@@ -5357,7 +5360,10 @@ bool ml_superstep_is_kick_suppressed(int i, int mode)
 
 bool ml_superstep_is_hydro_kick_suppressed(int i, int mode)
 {
-    if(!g_ss_ctx.window_has_gas && !g_ss_ctx.has_gas_core && ml_ss_mp_coord::g_cf_open_count == 0) {return false;}
+    if(!g_ss_ctx.window_has_gas && !g_ss_ctx.has_gas_core &&
+       ml_ss_mp_coord::g_cf_open_count == 0 && !ml_ss_mp_coord::cf_has_kick_suppression(mode)) {
+        return false;
+    }
     return ml_superstep_is_kick_suppressed(i, mode);
 }
 
@@ -6867,11 +6873,23 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                              ? All.Ti_nextoutput : TIMEBASE;
     if(ti_cap <= All.Ti_Current) {return;}
 
-    std::vector<int> act_bin_by_p((size_t)NumPart, -1);
+    static std::vector<int> g_act_bin_scratch;
+    if((int)g_act_bin_scratch.size() < NumPart) {g_act_bin_scratch.assign((size_t)NumPart, -1);}
     for(int k = 0; k < n_act; k++) {
         const int i = ActiveParticleList[(size_t)k];
-        act_bin_by_p[(size_t)i] = native_bins[k];
+        g_act_bin_scratch[(size_t)i] = native_bins[k];
     }
+    struct ActBinClearGuard {
+        std::vector<int> &buf;
+        int n;
+        ~ActBinClearGuard() {
+            for(int k = 0; k < n; k++) {
+                const int idx = ActiveParticleList[(size_t)k];
+                if(idx >= 0 && (size_t)idx < buf.size()) {buf[(size_t)idx] = -1;}
+            }
+        }
+    } act_bin_guard{g_act_bin_scratch, n_act};
+    const std::vector<int> &act_bin_by_p = g_act_bin_scratch;
 
     if(!g_ss_ctx.window_open) {
     auto try_open_primary_orbital = [&]() {
@@ -10005,7 +10023,7 @@ int ml_superstep_maybe_promote_bin(int i, int native_bin)
         }
     }
     const int cf_b = ml_ss_mp_coord::cf_maybe_promote_bin(i, native_bin);
-    return (cf_b > native_bin) ? cf_b : 0;
+    return (cf_b > 0) ? cf_b : 0;
 }
 
 void ml_superstep_arm_drift_after_opening_kick(void)
@@ -11056,20 +11074,6 @@ void ml_superstep_finalize(void)
     ml_op_rt_finalize();
 #endif
     ml_op_core_flow_finalize();
-    if(ThisTask == 0 && ml_ss_mp_coord::g_cf_max_concurrent > 0) {
-        uint64_t cw = 0, cc = 0, cr = 0, ceb = 0, cei = 0;
-        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-            cw  += ml_ss_mp_coord::g_cf_pockets[r].stat_windows;
-            cc  += ml_ss_mp_coord::g_cf_pockets[r].stat_committed;
-            cr  += ml_ss_mp_coord::g_cf_pockets[r].stat_rejected;
-            ceb += ml_ss_mp_coord::g_cf_pockets[r].stat_ev_bypassed;
-            cei += ml_ss_mp_coord::g_cf_pockets[r].stat_ev_interrupted;
-        }
-        printf("ML_SUPERSTEP_MULTIPOCKET summary: max_concurrent=%d cf_win=%llu cf_commit=%llu cf_rej=%llu cf_ev_byp=%llu cf_ev_int=%llu\n",
-               ml_ss_mp_coord::g_cf_max_concurrent, (unsigned long long)cw, (unsigned long long)cc,
-               (unsigned long long)cr, (unsigned long long)ceb, (unsigned long long)cei);
-        fflush(stdout);
-    }
     g_ss_ctx.d_source_mask_ptr.reset();
     g_ss_ctx.fg_exec_ptr.reset();
 #endif

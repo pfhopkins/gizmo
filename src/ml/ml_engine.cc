@@ -195,6 +195,16 @@ static int g_test_inject_fail_tail_query  = 0;
 static int g_test_freeze_dp_calls         = 0;
 #endif
 
+static int ml_engine_mpi_ntask(void)
+{
+    int flag = 0;
+    MPI_Initialized(&flag);
+    if(!flag) {return 1;}
+    int n = 1;
+    MPI_Comm_size(MPI_COMM_WORLD, &n);
+    return (n > 0) ? n : 1;
+}
+
 static bool ml_engine_init_stream_only(void)
 {
     if(g_stream_inited && g_train_space) {return g_train_space_dedicated;}
@@ -4753,7 +4763,7 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
                 if(cand.rows_done == 0 && cand_rows >= rows) {cand_rows = 0;}
             }
         } else if(stg == ML_DAG_FREEZE) {
-            if(phase_id != ML_IDLE_PHASE_TREEWAIT && cand.freeze_defers < 64) {
+            if(ml_engine_mpi_ntask() > 1 && phase_id != ML_IDLE_PHASE_TREEWAIT && cand.freeze_defers < 64) {
                 res.mutates_freeze_defers = true;
                 return res;
             }

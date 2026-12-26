@@ -348,7 +348,7 @@ void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err);
 
 constexpr int ML_MAX_OPERATORS           = 16;
 constexpr int ML_MAX_SLOTS_PER_OP        = 16;
-constexpr int ML_MAX_SLOTS_TOTAL         = 64; /* 48 Deep Orbit + 16 ML_SUPERSTEP; HBM pools sized strictly by registered S */
+constexpr int ML_MAX_SLOTS_TOTAL         = 96; /* 48 Deep Orbit + 14 Superstep + 8 CoreFlow + Cooling/RT + headroom; HBM pools sized strictly by registered S */
 constexpr int ML_MAX_LAYERS              = 8;
 constexpr int ML_MAX_WIDTH               = 64;
 constexpr int ML_MAX_ONLINE_WIDTH        = 32;

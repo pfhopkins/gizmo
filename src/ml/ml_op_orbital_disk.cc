@@ -1818,7 +1818,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
             while(t_cur < dt_w && st < 500000) {
                 const double amag = sqrt(a2[0]*a2[0]+a2[1]*a2[1]+a2[2]*a2[2]);
                 const double Rn = sqrt(R_vec[0]*R_vec[0]+R_vec[1]*R_vec[1]+R_vec[2]*R_vec[2]+sp_eff.eps_c*sp_eff.eps_c);
-                double h = (amag > 1.0e-30) ? (0.01 * sqrt(Rn / amag)) : (dt_w - t_cur);
+                double h = (amag > 1.0e-30) ? (0.025 * sqrt(Rn / amag)) : (dt_w - t_cur);
                 if(om_p > 1.0e-30 && h > 0.05 / om_p) {h = 0.05 / om_p;}
                 if(h > dt_w - t_cur) {h = dt_w - t_cur;}
                 if(!(h > 0.0) || !isfinite(h)) {return false;}

@@ -49,6 +49,9 @@ struct CfPocketCtx {
     std::vector<uint8_t>        is_opening_supp;
     std::vector<uint8_t>        is_closing_supp;
     std::vector<uint8_t>        is_cooling_supp;
+    std::vector<int>            opening_supp_idx;
+    std::vector<int>            closing_supp_idx;
+    std::vector<int>            cooling_supp_idx;
     int                         has_opening_supp = 0;
     int                         has_closing_supp = 0;
     int                         has_cooling_supp = 0;
@@ -293,7 +296,7 @@ static inline void cf_clear_pocket_flags(CfPocketCtx *pc, bool clear_closing, bo
     pc->window_open = 0;
     pc->pending_b_cut = 0;
     pc->has_opening_supp = 0;
-    /* Sparse O(M_local) flag clearing along pc->member_indices (zero NumPart scans!) */
+    /* Sparse O(M_local) flag clearing along member & armed index lists (zero NumPart scans!) */
     for(int idx : pc->member_indices) {
         if(idx >= 0) {
             if((size_t)idx < pc->is_inflight.size())     {pc->is_inflight[(size_t)idx] = 0u;}
@@ -302,8 +305,24 @@ static inline void cf_clear_pocket_flags(CfPocketCtx *pc, bool clear_closing, bo
             if(clear_closing && (size_t)idx < pc->is_closing_supp.size()) {pc->is_closing_supp[(size_t)idx] = 0u;}
         }
     }
-    if(clear_cooling) {pc->has_cooling_supp = 0;}
-    if(clear_closing) {pc->has_closing_supp = 0;}
+    for(int idx : pc->opening_supp_idx) {
+        if(idx >= 0 && (size_t)idx < pc->is_opening_supp.size()) {pc->is_opening_supp[(size_t)idx] = 0u;}
+    }
+    pc->opening_supp_idx.clear();
+    if(clear_cooling) {
+        for(int idx : pc->cooling_supp_idx) {
+            if(idx >= 0 && (size_t)idx < pc->is_cooling_supp.size()) {pc->is_cooling_supp[(size_t)idx] = 0u;}
+        }
+        pc->cooling_supp_idx.clear();
+        pc->has_cooling_supp = 0;
+    }
+    if(clear_closing) {
+        for(int idx : pc->closing_supp_idx) {
+            if(idx >= 0 && (size_t)idx < pc->is_closing_supp.size()) {pc->is_closing_supp[(size_t)idx] = 0u;}
+        }
+        pc->closing_supp_idx.clear();
+        pc->has_closing_supp = 0;
+    }
     cf_recount_open();
 }
 
@@ -489,6 +508,18 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
     ml_state::PreparedRestore prep{};
     if(!ml_state::prepare_restore(arr, mem, pc->snap_image, rf, vw, prep)) {return false;}
     if(!prep.apply()) {return false;}
+    /* Restore opening TimeBin and monotonic wakeup (excluded from registry native-field copy) */
+    for(int k = 0; k < n_local; k++) {
+        const int i = pc->member_indices[(size_t)k];
+        if(i < 0 || i >= NumPart) {continue;}
+        int cap_wk = 0, cap_tb = (int)P[i].TimeBin;
+        if(ml_state::captured_wakeup(pc->snap_image, (size_t)k, cap_wk) && cap_wk > P[i].wakeup) {
+            P[i].wakeup = cap_wk;
+        }
+        if(ml_state::captured_timebin(pc->snap_image, (size_t)k, cap_tb)) {
+            P[i].TimeBin = (short int)cap_tb;
+        }
+    }
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
     cf_spatial_grid_relink_members(pc->member_indices);
     return true;
@@ -772,6 +803,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             }
             /* Compute SSOT classical Strang cooling baseline over dt_actual when COOLING && !RADTRANSFER */
             std::vector<double> cal_ub(end_loc.size(), -1.0);
+            int cal_cool_ok_loc = 1;
 #if defined(COOLING) && !defined(RADTRANSFER)
             if(pc.meta.has_gas && dt_actual > 0.0 && !pc.cal_open_states.empty()) {
                 struct KHash {
@@ -798,13 +830,22 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                                        u0_v.data(), ua_v.data(), dt_actual, CF_GAS_GAMMA,
                                                        u1_v.data(), dc_v.data(), ne_v.data())) {
                         for(size_t g = 0; g < g_idx.size(); g++) {cal_ub[(size_t)g_pos[g]] = u1_v[g];}
+                    } else {
+                        cal_cool_ok_loc = 0;
                     }
                 }
             }
 #endif
-            (void)ml_op_core_flow_finish_calibration_async(
-                MPI_COMM_WORLD, r, topo_ep, dt_actual, end_loc.data(), (int)end_loc.size(),
-                pc.meta.has_gas ? cal_ub.data() : nullptr);
+            int cal_cool_ok_all = 0;
+            MPI_Allreduce(&cal_cool_ok_loc, &cal_cool_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(cal_cool_ok_all) {
+                (void)ml_op_core_flow_finish_calibration_async(
+                    MPI_COMM_WORLD, r, topo_ep, dt_actual, end_loc.data(), (int)end_loc.size(),
+                    pc.meta.has_gas ? cal_ub.data() : nullptr);
+            } else {
+                (void)ml_op_core_flow_finish_calibration_async(
+                    MPI_COMM_WORLD, r, topo_ep, -1.0, nullptr, 0, nullptr);
+            }
             pc.cal_open_states.clear();
             pc.cum_abs_alpha = 0.0;
             pc.cum_sq_alpha  = 0.0; /* Per-epoch RSS jitter resets on recalibration; collisionless cum_signed_alpha survives! */
@@ -1010,7 +1051,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pm.use_cooling = 1;
 #endif
 #ifdef RADTRANSFER
-        pm.use_rt      = 1;
+        /* Fail-closed: core-flow does not yet integrate explicit M1 RT + photochemistry + RT boundary
+         * flux exchange into pocket proposals, so decline gas pockets when RADTRANSFER is enabled
+         * (collisionless N-body pockets remain supported; primary RT pocket handles FIRE-3 gas+RT). */
+        if(pm.has_gas) {continue;}
+        pm.use_rt      = 0;
 #endif
 #ifdef BOX_PERIODIC
         pm.box_L[0] = (double)boxSize_X; pm.box_L[1] = (double)boxSize_Y; pm.box_L[2] = (double)boxSize_Z;
@@ -1110,11 +1155,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             pc.cal_attempts = 0;
         }
 
-        /* Shared classical Strang cooling baseline helper (identical across calibration & proposal attempts) */
+        /* Shared classical Strang cooling baseline helper (identical across calibration & proposal attempts).
+         * Returns collective success across all MPI ranks so a failed cooling solve NEVER arms suppression. */
         std::vector<double> loc_ub(loc_idx.size(), -1.0), loc_duc(loc_idx.size(), 0.0);
-        auto eval_cool_baseline = [&](double dt_eval) {
+        auto eval_cool_baseline = [&](double dt_eval) -> bool {
             std::fill(loc_ub.begin(), loc_ub.end(), -1.0);
             std::fill(loc_duc.begin(), loc_duc.end(), 0.0);
+            int loc_ok = 1;
 #if defined(COOLING) && !defined(RADTRANSFER)
             if(pm.has_gas) {
                 std::vector<int> g_idx, g_pos;
@@ -1136,12 +1183,17 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                             loc_ub[(size_t)g_pos[g]]  = u1_v[g];
                             loc_duc[(size_t)g_pos[g]] = dc_v[g];
                         }
+                    } else {
+                        loc_ok = 0;
                     }
                 }
             }
 #else
             (void)dt_eval;
 #endif
+            int all_ok = 0;
+            MPI_Allreduce(&loc_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            return (all_ok != 0);
         };
 
         /* Execute collective GPU-batched core-flow proposal with adaptive window-width step-down:
@@ -1197,7 +1249,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         for(int attempt = 0; attempt < 5 && b_try >= glob_min_in + 2; attempt++) {
             dt_try = (double)(1LL << b_try) * All.Timebase_interval;
             mark_bndry_for_dt(dt_try);
-            eval_cool_baseline(dt_try);
+            if(!eval_cool_baseline(dt_try)) {
+                b_try--;
+                continue;
+            }
             double ev_ms_try = 0.0, signed_a_try = 0.0;
             const bool ok_try = ml_op_core_flow_propose_collective(
                 MPI_COMM_WORLD, mode, pm, dt_try,
@@ -1303,10 +1358,23 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(pc.is_opening_supp.size() < (size_t)NumPart) {pc.is_opening_supp.resize((size_t)NumPart, 0u);}
         if(pc.is_closing_supp.size() < (size_t)NumPart) {pc.is_closing_supp.resize((size_t)NumPart, 0u);}
         if(pc.is_cooling_supp.size() < (size_t)NumPart) {pc.is_cooling_supp.resize((size_t)NumPart, 0u);}
+        pc.opening_supp_idx.clear();
+        pc.opening_supp_idx.reserve(pc.member_indices.size());
+        if(pm.has_gas) {
+            for(int idx : pc.cooling_supp_idx) {
+                if(idx >= 0 && (size_t)idx < pc.is_cooling_supp.size()) {pc.is_cooling_supp[(size_t)idx] = 0u;}
+            }
+            pc.cooling_supp_idx.clear();
+            pc.cooling_supp_idx.reserve(pc.member_indices.size());
+        }
         for(int idx : pc.member_indices) {
             pc.is_inflight[(size_t)idx]     = 1u;
             pc.is_opening_supp[(size_t)idx] = 1u;
-            pc.is_cooling_supp[(size_t)idx] = 1u;
+            pc.opening_supp_idx.push_back(idx);
+            if(pm.has_gas) {
+                pc.is_cooling_supp[(size_t)idx] = 1u;
+                pc.cooling_supp_idx.push_back(idx);
+            }
         }
         pc.has_opening_supp = 1;
         pc.has_cooling_supp = pm.has_gas ? 1 : 0;
@@ -1490,11 +1558,23 @@ static void cf_close_due_windows(void)
             pc.cum_sq_alpha     += pc.pending_signed_alpha * pc.pending_signed_alpha;
             pc.pending_signed_alpha = 0.0;
         }
-        if(pc.is_closing_supp.size() < (size_t)NumPart) {pc.is_closing_supp.resize((size_t)NumPart, 0u);}
-        for(int idx : pc.member_indices) {
-            if(idx >= 0 && idx < NumPart) {pc.is_closing_supp[(size_t)idx] = committed ? 1u : 0u;}
+        if(committed) {
+            if(pc.is_closing_supp.size() < (size_t)NumPart) {pc.is_closing_supp.resize((size_t)NumPart, 0u);}
+            for(int idx : pc.closing_supp_idx) {
+                if(idx >= 0 && (size_t)idx < pc.is_closing_supp.size()) {pc.is_closing_supp[(size_t)idx] = 0u;}
+            }
+            pc.closing_supp_idx.clear();
+            pc.closing_supp_idx.reserve(pc.member_indices.size());
+            for(int idx : pc.member_indices) {
+                if(idx >= 0 && idx < NumPart) {
+                    pc.is_closing_supp[(size_t)idx] = 1u;
+                    pc.closing_supp_idx.push_back(idx);
+                }
+            }
+            pc.has_closing_supp = 1;
+        } else {
+            pc.has_closing_supp = 0;
         }
-        pc.has_closing_supp = committed ? 1 : 0;
         /* Keep cooling suppression armed across closing-step cooling_only(); cleared in ml_superstep_end_of_step()! */
         cf_clear_pocket_flags(&pc, /*clear_closing=*/!committed, /*clear_cooling=*/!committed);
         gpu_particles_arena_invalidate();
@@ -1511,6 +1591,11 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
 {
     (void)next_topo_epoch;
     if(g_cf_open_count == 0) {return;}
+    /* Before a scheduled snapshot write (!is_topo), commit any pocket whose endpoint matches
+     * All.Ti_Current (since run.cc:1455 writes snapshots before run.cc:574 closes due windows). */
+    if(!is_topo) {cf_close_due_windows();}
+    if(g_cf_open_count == 0) {return;}
+    bool any_restored = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.window_open) {continue;}
@@ -1520,28 +1605,38 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
                 uint64_t gint = 0ULL;
                 (void)ml_deploy_poll_interrupt_or_commit(MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
                 cf_clear_pocket_flags(&pc, /*clear_closing=*/true, /*clear_cooling=*/true);
+                any_restored = true;
             }
             /* When is_topo==true, ml_superstep_before_domain_decomp() calls ml_deploy_on_topology_change()
              * once collectively, which invokes cf_ad_restore_snapshot() in LIFO order for every open Mode 1 pocket! */
         } else {
             (void)cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr);
+            any_restored = true;
         }
+    }
+    if(any_restored && !is_topo) {
+        /* Re-sync native drift & timebins for truly mid-window snapshot interruptions */
+        gizmo_full_drift_to(All.Ti_Current);
+        reconstruct_timebins();
+        make_list_of_active_particles();
     }
     gpu_particles_arena_invalidate();
 }
 
 static inline int cf_maybe_promote_bin(int i, int native_bin)
 {
-    if(g_cf_open_count == 0 || i < 0) {return native_bin;}
+    (void)native_bin;
+    if(g_cf_open_count == 0 || i < 0) {return 0;}
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         const CfPocketCtx &pc = g_cf_pockets[r];
         /* Clamp/promote EVERY in-flight member to exact pending_b_cut (prevents mid-step overwrite
          * when adaptive b_cut halving reduces pending_b_cut below an interior member's native bin!). */
-        if(pc.window_open && (size_t)i < pc.is_inflight.size() && pc.is_inflight[(size_t)i]) {
+        if(pc.window_open && pc.pending_b_cut > 0 &&
+           (size_t)i < pc.is_inflight.size() && pc.is_inflight[(size_t)i]) {
             return pc.pending_b_cut;
         }
     }
-    return native_bin;
+    return 0;
 }
 
 static inline bool cf_is_inflight_member(int i)
@@ -1595,34 +1690,52 @@ static inline bool cf_is_cooling_suppressed(int i)
 static inline void cf_clear_opening_supp(void)
 {
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-        g_cf_pockets[r].has_opening_supp = 0;
-        if(!g_cf_pockets[r].is_opening_supp.empty()) {
-            std::fill(g_cf_pockets[r].is_opening_supp.begin(), g_cf_pockets[r].is_opening_supp.end(), 0u);
+        CfPocketCtx &pc = g_cf_pockets[r];
+        if(!pc.has_opening_supp && pc.opening_supp_idx.empty()) {continue;}
+        pc.has_opening_supp = 0;
+        for(int idx : pc.opening_supp_idx) {
+            if(idx >= 0 && (size_t)idx < pc.is_opening_supp.size()) {pc.is_opening_supp[(size_t)idx] = 0u;}
         }
+        pc.opening_supp_idx.clear();
     }
 }
 
 static inline void cf_clear_closing_supp(void)
 {
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-        g_cf_pockets[r].has_closing_supp = 0;
-        if(!g_cf_pockets[r].is_closing_supp.empty()) {
-            std::fill(g_cf_pockets[r].is_closing_supp.begin(), g_cf_pockets[r].is_closing_supp.end(), 0u);
+        CfPocketCtx &pc = g_cf_pockets[r];
+        if(!pc.has_closing_supp && pc.closing_supp_idx.empty()) {continue;}
+        pc.has_closing_supp = 0;
+        for(int idx : pc.closing_supp_idx) {
+            if(idx >= 0 && (size_t)idx < pc.is_closing_supp.size()) {pc.is_closing_supp[(size_t)idx] = 0u;}
         }
+        pc.closing_supp_idx.clear();
     }
 }
 
 static inline void cf_clear_cooling_supp(void)
 {
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-        if(!g_cf_pockets[r].window_open && g_cf_pockets[r].has_cooling_supp) {
-            g_cf_pockets[r].has_cooling_supp = 0;
-            if(!g_cf_pockets[r].is_cooling_supp.empty()) {
-                std::fill(g_cf_pockets[r].is_cooling_supp.begin(), g_cf_pockets[r].is_cooling_supp.end(), 0u);
+        CfPocketCtx &pc = g_cf_pockets[r];
+        if(!pc.window_open && (pc.has_cooling_supp || !pc.cooling_supp_idx.empty())) {
+            pc.has_cooling_supp = 0;
+            for(int idx : pc.cooling_supp_idx) {
+                if(idx >= 0 && (size_t)idx < pc.is_cooling_supp.size()) {pc.is_cooling_supp[(size_t)idx] = 0u;}
             }
+            pc.cooling_supp_idx.clear();
         }
     }
 }
+#else /* GIZMO_ML_STANDALONE_TEST */
+static inline int  cf_maybe_promote_bin(int, int)       {return 0;}
+static inline bool cf_is_inflight_member(int)           {return false;}
+static inline bool cf_is_kick_suppressed(int, int)      {return false;}
+static inline bool cf_has_kick_suppression(int)         {return false;}
+static inline bool cf_has_cooling_suppression(void)     {return false;}
+static inline bool cf_is_cooling_suppressed(int)        {return false;}
+static inline void cf_clear_opening_supp(void)          {}
+static inline void cf_clear_closing_supp(void)          {}
+static inline void cf_clear_cooling_supp(void)          {}
 #endif /* !GIZMO_ML_STANDALONE_TEST */
 
 /* ============================================================================
