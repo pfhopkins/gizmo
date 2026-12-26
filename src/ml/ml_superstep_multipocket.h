@@ -895,7 +895,8 @@ static inline bool cf_validate_members_match(const CfPocketCtx *pc, const MlPart
     return true;
 }
 
-static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, double ne_opt, double dt_step_phys)
+static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, double ne_opt,
+                                                 double dt_step_phys, const MlCfMemberState *open_st_opt = nullptr)
 {
     for(int d = 0; d < 3; d++) {
         double xp = o.x1[d];
@@ -912,10 +913,15 @@ static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, 
     }
     if(P[i].Type == 0 && i < N_gas) {
         if(std::isfinite(o.rho1) && o.rho1 > 1.0e-30) {
-            const double rho_old = std::max(1.0e-30, (double)CellP[i].Density);
+            /* Compute endpoint KernelRadius strictly from saved opening (h_kernel, rho) + proposed rho1
+             * (SSOT matching ml_cf_evolved_grav_soft_and_zeta in the conservation gate & contact check,
+             * never re-clamping from drift-modified live closing Density/KernelRadius!). */
+            const double rho_old = (open_st_opt && open_st_opt->rho > 1.0e-30)
+                                       ? open_st_opt->rho : std::max(1.0e-30, (double)CellP[i].Density);
             const double rho_new = std::max(1.0e-30, o.rho1);
             CellP[i].Density = (MyFloat)rho_new;
-            const double h_old = (double)P[i].KernelRadius;
+            const double h_old = (open_st_opt && open_st_opt->h_kernel > 0.0)
+                                     ? open_st_opt->h_kernel : (double)P[i].KernelRadius;
             if(std::isfinite(h_old) && h_old > 0.0) {
                 P[i].KernelRadius = (MyFloat)ml_cf_evolved_kernel_radius(h_old, rho_old, rho_new);
             }
@@ -952,7 +958,8 @@ static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n
     for(int k = 0; k < n_local; k++) {
         const int i = pc->member_indices[(size_t)k];
         const double ne_k = ((size_t)k < pc->proposed_ne.size()) ? pc->proposed_ne[(size_t)k] : -1.0;
-        cf_write_evolved_member_state(i, pc->proposed_out[(size_t)k], ne_k, pc->open_dt_phys);
+        const MlCfMemberState *ost = ((size_t)k < pc->open_states.size()) ? &pc->open_states[(size_t)k] : nullptr;
+        cf_write_evolved_member_state(i, pc->proposed_out[(size_t)k], ne_k, pc->open_dt_phys, ost);
     }
     cf_spatial_grid_relink_members(pc->member_indices);
     cf_notify_native_pos_h_dirty(pc->member_indices);
@@ -1445,7 +1452,8 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
             old_smd = (double)P[i].Sink_Mdot;
         }
 #endif
-        cf_write_evolved_member_state(i, rec_out[(size_t)k], rec_ne[(size_t)k], dt_el);
+        const MlCfMemberState *ost = ((size_t)k < pc.open_states.size()) ? &pc.open_states[(size_t)k] : nullptr;
+        cf_write_evolved_member_state(i, rec_out[(size_t)k], rec_ne[(size_t)k], dt_el, ost);
         P[i].Ti_begstep = All.Ti_Current - dt_sync;
         P[i].dt_step    = dt_sync;
         P[i].TimeBin    = (short int)b_sync;
@@ -1904,40 +1912,55 @@ static double cf_compute_rms_diff_collective(const std::vector<MlCfMemberState> 
     return std::max({ex, ev, eu, er});
 }
 
-/* Invalidate any pending CoreFlow gas shadow window whose tracked member keys overlap a newly
- * opened super-step window (primary orbital or another CoreFlow pocket), guaranteeing gas shadow
- * verification NEVER credits a super-stepped endpoint as native GIZMO MFM ground truth! */
+/* Invalidate any pending CoreFlow gas shadow window OR active calibration cohort whose tracked
+ * member keys overlap a newly opened super-step window (primary orbital or another CoreFlow pocket),
+ * guaranteeing neither shadow verification nor calibration EVER uses a super-stepped endpoint as
+ * native GIZMO ground truth! */
 static void cf_invalidate_shadows_overlapping_keys(const std::vector<MlParticleKey> &cand_keys,
                                                    int skip_slot = -1)
 {
     bool any_pend = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-        if(r != skip_slot && g_cf_pockets[r].shadow_pending) {any_pend = true; break;}
+        if(r != skip_slot && (g_cf_pockets[r].shadow_pending || ml_op_core_flow_has_active_calibration(r))) {
+            any_pend = true;
+            break;
+        }
     }
     if(!any_pend) {return;}
     struct ShKHash {
         size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
     };
-    int ov_loc[ML_CF_MAX_POCKETS] = {0}, ov_any[ML_CF_MAX_POCKETS] = {0};
+    int ov_loc[2 * ML_CF_MAX_POCKETS] = {0}, ov_any[2 * ML_CF_MAX_POCKETS] = {0};
     if(!cand_keys.empty()) {
         std::unordered_map<MlParticleKey, uint8_t, ShKHash> cset;
         cset.reserve(cand_keys.size() * 2u + 8u);
         for(const auto &k : cand_keys) {cset[k] = 1u;}
         for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-            if(r == skip_slot || !g_cf_pockets[r].shadow_pending) {continue;}
-            for(const auto &sk : g_cf_pockets[r].shadow_keys) {
-                if(cset.find(sk) != cset.end()) {ov_loc[r] = 1; break;}
+            if(r == skip_slot) {continue;}
+            if(g_cf_pockets[r].shadow_pending) {
+                for(const auto &sk : g_cf_pockets[r].shadow_keys) {
+                    if(cset.find(sk) != cset.end()) {ov_loc[r] = 1; break;}
+                }
+            }
+            if(ml_op_core_flow_has_active_calibration(r)) {
+                for(const auto &cs : g_cf_pockets[r].cal_open_states) {
+                    if(cset.find(cs.key) != cset.end()) {ov_loc[ML_CF_MAX_POCKETS + r] = 1; break;}
+                }
             }
         }
     }
-    MPI_Allreduce(ov_loc, ov_any, ML_CF_MAX_POCKETS, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    MPI_Allreduce(ov_loc, ov_any, 2 * ML_CF_MAX_POCKETS, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        CfPocketCtx &pc = g_cf_pockets[r];
         if(ov_any[r] != 0) {
-            CfPocketCtx &pc = g_cf_pockets[r];
             pc.shadow_pending = false;
             pc.shadow_keys.clear();
             pc.shadow_open_states.clear();
             pc.shadow_m1_pred.clear();
+        }
+        if(ov_any[ML_CF_MAX_POCKETS + r] != 0) {
+            (void)ml_op_core_flow_finish_calibration_async(MPI_COMM_WORLD, r, 0ULL, -1.0, nullptr, 0, nullptr);
+            pc.cal_open_states.clear();
         }
     }
 }
@@ -3457,7 +3480,15 @@ static void cf_close_due_windows(void)
                 double pi[3];
                 cf_current_pos(i, pi);
                 const double ri = cf_wrapped_dist(pi, xc1);
-                const double hi = std::max(0.0, (double)P[i].KernelRadius);
+                /* Cover BOTH live closing KernelRadius AND the exact committed endpoint radius
+                 * ml_cf_evolved_kernel_radius(open.h_kernel, open.rho, proposed.rho1) so the
+                 * pre-commit contact check can NEVER miss a neighbor reached by the committed radius! */
+                double hi = std::max(0.0, (double)P[i].KernelRadius);
+                if(k < pc.proposed_out.size() && std::isfinite(pc.proposed_out[k].rho1) && pc.proposed_out[k].rho1 > 1.0e-30) {
+                    const double h_comm = ml_cf_evolved_kernel_radius(
+                        pc.open_states[k].h_kernel, pc.open_states[k].rho, pc.proposed_out[k].rho1);
+                    if(std::isfinite(h_comm) && h_comm > hi) {hi = h_comm;}
+                }
                 if(ri > loc_ienv[0]) {loc_ienv[0] = ri;}
                 if(hi > loc_ienv[1]) {loc_ienv[1] = hi;}
             }
@@ -3589,11 +3620,10 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             pc.pending_bndry_reconcile = false;
             pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear(); continue;
         }
-        /* Verify 100% exact key match & collective cohort coverage BEFORE clearing pending_bndry_reconcile!
-         * If any rank detects index drift, attempt a local key remap; if global coverage still fails
-         * (e.g., member deleted during intervening decomposition), fail closed via controlled stop so
-         * closing boundary momentum/energy flux is NEVER silently dropped! */
-        auto verify_rec_coverage = [&]() -> bool {
+        /* Verify 100% exact key match & collective cohort coverage in O(M_pocket) BEFORE clearing
+         * pending_bndry_reconcile (domain decomposition & snapshot rearrangements already remap
+         * rec_bndry_indices/keys/open_states in their full-layout hooks — ZERO sparse NumPart scan!). */
+        {
             int loc_matched = 0, loc_mismatch = 0;
             if(pc.rec_bndry_indices.size() != pc.rec_bndry_keys.size()) {
                 loc_mismatch = 1;
@@ -3609,21 +3639,7 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             int glob_chk[2] = {0, 0};
             const int loc_chk[2] = {loc_matched, loc_mismatch};
             MPI_Allreduce(loc_chk, glob_chk, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-            return (glob_chk[1] == 0 && glob_chk[0] == pc.rec_bndry_tot_members);
-        };
-        if(!verify_rec_coverage()) {
-            struct KeyHash {
-                size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
-            };
-            std::unordered_map<MlParticleKey, int, KeyHash> k2p;
-            k2p.reserve((size_t)NumPart + 16u);
-            for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
-            pc.rec_bndry_indices.assign(pc.rec_bndry_keys.size(), -1);
-            for(size_t k = 0; k < pc.rec_bndry_keys.size(); k++) {
-                auto it = k2p.find(pc.rec_bndry_keys[k]);
-                if(it != k2p.end()) {pc.rec_bndry_indices[k] = it->second;}
-            }
-            if(!verify_rec_coverage()) {
+            if(glob_chk[1] != 0 || glob_chk[0] != pc.rec_bndry_tot_members) {
                 cf_fatal_recovery_stop("ml_superstep:cf_reconcile_coverage",
                                        "ml_superstep core-flow: fatal closing boundary cohort coverage loss");
             }
@@ -3798,7 +3814,8 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
                     if(os_k.fmol_h2_neut >= 0.0) {CellP[idx_r].MolecularMassFraction_perNeutralH = (MyFloat)os_k.fmol_h2_neut;}
 #endif
                 }
-                cf_write_evolved_member_state(idx_r, rec_out[(size_t)k], rec_ne[(size_t)k], dt_w);
+                const MlCfMemberState *ost_r = ((size_t)k < pc.rec_bndry_open_states.size()) ? &pc.rec_bndry_open_states[(size_t)k] : nullptr;
+                cf_write_evolved_member_state(idx_r, rec_out[(size_t)k], rec_ne[(size_t)k], dt_w, ost_r);
             }
             if(n_loc_r > 0) {
                 cf_spatial_grid_relink_members(pc.rec_bndry_indices);
@@ -4013,7 +4030,8 @@ static void cf_stage_for_snapshot_write(void)
                 const int i = pc.member_indices[(size_t)k];
                 if(i < 0 || i >= NumPart) {continue;}
                 const double ne_k = ((size_t)k < pc.proposed_ne.size()) ? pc.proposed_ne[(size_t)k] : -1.0;
-                cf_write_evolved_member_state(i, pc.proposed_out[(size_t)k], ne_k, pc.open_dt_phys);
+                const MlCfMemberState *ost_c = ((size_t)k < pc.open_states.size()) ? &pc.open_states[(size_t)k] : nullptr;
+                cf_write_evolved_member_state(i, pc.proposed_out[(size_t)k], ne_k, pc.open_dt_phys, ost_c);
             }
         } else {
             /* Strict interior intermediate snapshot: evaluate read-only elapsed physical state
@@ -4085,7 +4103,8 @@ static void cf_stage_for_snapshot_write(void)
             for(int k = 0; k < n_local; k++) {
                 const int i = pc.member_indices[(size_t)k];
                 if(i >= 0 && i < NumPart) {
-                    cf_write_evolved_member_state(i, st_out[(size_t)k], st_ne[(size_t)k], dt_el);
+                    const MlCfMemberState *ost_s = ((size_t)k < pc.open_states.size()) ? &pc.open_states[(size_t)k] : nullptr;
+                    cf_write_evolved_member_state(i, st_out[(size_t)k], st_ne[(size_t)k], dt_el, ost_s);
                 }
             }
         }

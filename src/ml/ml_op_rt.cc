@@ -947,7 +947,11 @@ static void ml_rt_hook_on_guard_fallback(void *ctx_ptr, bool was_warm)
 static void ml_rt_hook_finish_window(void *ctx_ptr, MPI_Comm comm, uint64_t topo_epoch, double lum_tot_now)
 {
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
-    ctx->flush_staged_seg_teach();
+    /* All accepted segments were already committed by ml_rt_hook_on_segment_guard;
+     * never flush unguarded rows at window finish (discard defensively if non-empty). */
+    ctx->seg_teach_X.clear();
+    ctx->seg_teach_Y.clear();
+    ctx->seg_teach_idx = -1;
     ctx->release_win_lease();
     ctx->windows_seen++;
     const int n_sam = (int)(ctx->win_teach_Y.size() / (size_t)ML_RT_NN_OUT);
