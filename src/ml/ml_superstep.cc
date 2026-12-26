@@ -8514,8 +8514,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     try_open_primary_orbital();
     } /* !g_ss_ctx.window_open */
 
-#ifndef PMGRID
-    /* Concurrent geometry-agnostic 3D core-flow spatial-grid sync & multi-pocket discovery */
+#if !defined(PMGRID) && (NUMDIMS == 3)
+    /* Concurrent geometry-agnostic 3D core-flow spatial-grid sync & multi-pocket discovery
+     * (strictly gated on NUMDIMS == 3 so 1D/2D runs preserve native integration!). */
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
         ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();

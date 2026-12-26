@@ -156,7 +156,7 @@ struct CfCohortBudget {
     double                     cum_sq_alpha        = 0.0;
     bool                       headroom_recal_used = false;
     bool                       has_gas             = false;
-    int64_t                    alpha_budget_ti     = 0;
+    double                     alpha_budget_time   = 0.0; /* physical simulation time (invariant across readjust_timebase!) */
     std::vector<MlParticleKey> keys;
 };
 constexpr size_t ML_CF_MAX_COHORT_BUDGETS = 32u;
@@ -265,7 +265,7 @@ static inline bool cf_budget_in_use_by_other(int b_idx, int self_r)
  * Strictly excludes entries referenced by any open/calibrating/shadow pocket AND ANY charged
  * collisionless cohort (preserving exact lifetime drift!) from eviction; returns -1 if full! */
 static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKey> &cur_keys_sorted,
-                                                  int64_t ti_cur, bool has_gas = false)
+                                                  double t_cur, bool has_gas = false)
 {
     int best_idx = -1;
     double best_ov = 0.0;
@@ -276,16 +276,16 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
     }
     if(best_idx >= 0) {return best_idx;}
     CfCohortBudget nb{};
-    nb.has_gas         = has_gas;
-    nb.alpha_budget_ti = ti_cur;
-    nb.keys            = cur_keys_sorted;
+    nb.has_gas           = has_gas;
+    nb.alpha_budget_time = t_cur;
+    nb.keys              = cur_keys_sorted;
     if(g_cf_cohort_budgets.size() < ML_CF_MAX_COHORT_BUDGETS) {
         g_cf_cohort_budgets.push_back(std::move(nb));
         return (int)g_cf_cohort_budgets.size() - 1;
     }
     /* Evict oldest reclaimable entry: NEVER evict any in-use entry OR any charged collisionless entry! */
     int ev_idx = -1;
-    int64_t ev_ti = INT64_MAX;
+    double ev_t = 1.0e300;
     for(size_t b = 0; b < g_cf_cohort_budgets.size(); b++) {
         bool in_use = cf_budget_in_use_by_other((int)b, -1);
         if(!in_use) {
@@ -301,16 +301,16 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
         const bool charged_collisionless =
             (!cb.has_gas) && (cb.headroom_recal_used || std::fabs(cb.cum_signed_alpha) > 0.0 ||
                               cb.cum_abs_alpha > 0.0 || cb.cum_sq_alpha > 0.0);
-        if(!charged_collisionless && cb.alpha_budget_ti < ev_ti) {ev_ti = cb.alpha_budget_ti; ev_idx = (int)b;}
+        if(!charged_collisionless && cb.alpha_budget_time < ev_t) {ev_t = cb.alpha_budget_time; ev_idx = (int)b;}
     }
     if(ev_idx < 0) {return -1;} /* All 32 entries are in-use or charged collisionless: fail closed! */
     g_cf_cohort_budgets[(size_t)ev_idx] = std::move(nb);
     return ev_idx;
 }
 
-/* Serialize / restore slot-independent cohort-lifetime energy-drift budgets, per-slot calibration
- * cohort bindings, and (when RT is compiled in) generation-bound RT holdout validation rows
- * inside the unversioned GMLB outer envelope (payload format v3, backward-compatible with v2). */
+/* Serialize / restore slot-independent cohort-lifetime energy-drift budgets (physical-time cooldowns),
+ * per-slot calibration cohort bindings, and (when RT is compiled in) generation-bound RT holdout rows
+ * inside the unversioned GMLB outer envelope (payload format v4, backward-compatible with v2/v3). */
 static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
 {
     out.clear();
@@ -318,7 +318,7 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
         const uint8_t *b = static_cast<const uint8_t *>(p);
         out.insert(out.end(), b, b + n);
     };
-    const uint32_t ver = 3u;
+    const uint32_t ver = 4u;
     const uint32_t n_budgets = (uint32_t)std::min(g_cf_cohort_budgets.size(), ML_CF_MAX_COHORT_BUDGETS);
     const uint32_t n_slots   = (uint32_t)ML_CF_MAX_POCKETS;
     push_raw(&ver, sizeof(ver));
@@ -331,7 +331,7 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
         push_raw(&cb.cum_abs_alpha, sizeof(double));
         push_raw(&cb.cum_signed_alpha, sizeof(double));
         push_raw(&cb.cum_sq_alpha, sizeof(double));
-        push_raw(&cb.alpha_budget_ti, sizeof(int64_t));
+        push_raw(&cb.alpha_budget_time, sizeof(double));
         push_raw(&flags, sizeof(flags));
         push_raw(&nk, sizeof(nk));
         if(nk > 0u) {push_raw(cb.keys.data(), (size_t)nk * sizeof(MlParticleKey));}
@@ -367,7 +367,7 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
     if(!pop_raw(&ver, sizeof(ver)) || !pop_raw(&n_budgets, sizeof(n_budgets)) || !pop_raw(&n_slots, sizeof(n_slots))) {
         return false;
     }
-    if((ver != 2u && ver != 3u) || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
+    if((ver != 2u && ver != 3u && ver != 4u) || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
         return false;
     }
     std::vector<CfCohortBudget> tmp_b(n_budgets);
@@ -375,9 +375,24 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         uint32_t hr = 0u, nk = 0u;
         if(!pop_raw(&tmp_b[b].cum_abs_alpha, sizeof(double)) ||
            !pop_raw(&tmp_b[b].cum_signed_alpha, sizeof(double)) ||
-           !pop_raw(&tmp_b[b].cum_sq_alpha, sizeof(double)) ||
-           !pop_raw(&tmp_b[b].alpha_budget_ti, sizeof(int64_t)) ||
-           !pop_raw(&hr, sizeof(hr)) || !pop_raw(&nk, sizeof(nk))) {return false;}
+           !pop_raw(&tmp_b[b].cum_sq_alpha, sizeof(double))) {return false;}
+        if(ver >= 4u) {
+            if(!pop_raw(&tmp_b[b].alpha_budget_time, sizeof(double)) || !std::isfinite(tmp_b[b].alpha_budget_time)) {
+                return false;
+            }
+        } else {
+            /* Legacy v2/v3 tick conversion into physical time (immune to subsequent readjust_timebase) */
+            int64_t ti_legacy = 0;
+            if(!pop_raw(&ti_legacy, sizeof(int64_t))) {return false;}
+#ifndef GIZMO_ML_STANDALONE_TEST
+            tmp_b[b].alpha_budget_time = All.ComovingIntegrationOn
+                                             ? ((double)All.TimeBegin * std::exp((double)ti_legacy * All.Timebase_interval))
+                                             : ((double)All.TimeBegin + (double)ti_legacy * All.Timebase_interval);
+#else
+            tmp_b[b].alpha_budget_time = (double)ti_legacy;
+#endif
+        }
+        if(!pop_raw(&hr, sizeof(hr)) || !pop_raw(&nk, sizeof(nk))) {return false;}
         if(!std::isfinite(tmp_b[b].cum_abs_alpha) || !std::isfinite(tmp_b[b].cum_signed_alpha) ||
            !std::isfinite(tmp_b[b].cum_sq_alpha) || tmp_b[b].cum_abs_alpha < 0.0 ||
            tmp_b[b].cum_sq_alpha < 0.0 || nk > (uint32_t)ML_CF_MAX_MEMBERS) {return false;}
@@ -399,7 +414,7 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
 #if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
     size_t rt_off = 0u;
 #endif
-    if(ver == 3u) {
+    if(ver >= 3u) {
         if(!pop_raw(&rt_len, sizeof(rt_len))) {return false;}
         if(rt_len > (2u << 20) || off + (size_t)rt_len != len) {return false;}
 #if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
@@ -410,7 +425,7 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         return false;
     }
 #if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
-    if(ver == 3u && rt_len > 0u) {
+    if(ver >= 3u && rt_len > 0u) {
         if(!ml_op_rt_restore_restart_blob(data + rt_off, (size_t)rt_len)) {return false;}
     }
 #else
@@ -517,21 +532,21 @@ static inline CfAlphaRejectReason cf_alpha_budget_check(double &cum_abs_alpha,
                                                         double &cum_sq_alpha,
                                                         bool &headroom_recal_used,
                                                         std::vector<MlParticleKey> &budget_keys,
-                                                        int64_t &budget_ti,
+                                                        double &budget_time,
                                                         const std::vector<MlParticleKey> &cur_keys_sorted,
-                                                        int64_t ti_cur, int64_t ti_cooldown,
+                                                        double t_cur, double dt_cooldown,
                                                         double signed_a_try, double cap,
                                                         bool has_gas, int mode)
 {
     const bool new_cohort = budget_keys.empty() || (cf_key_overlap_frac(cur_keys_sorted, budget_keys) < 0.50);
-    const bool cooled     = (ti_cur - budget_ti) > ti_cooldown;
+    const bool cooled     = (t_cur - budget_time) > dt_cooldown;
     if(new_cohort) {
         cum_abs_alpha       = 0.0;
         cum_signed_alpha    = 0.0;
         cum_sq_alpha        = 0.0;
         headroom_recal_used = false;
         budget_keys         = cur_keys_sorted;
-        budget_ti           = ti_cur;
+        budget_time         = t_cur;
     } else if(cooled) {
         /* Gas: cooldown resets counters and refreshes cohort anchor keys.
          * Collisionless: cooldown resets only per-epoch RSS/abs jitter, preserving cum_signed_alpha. */
@@ -541,14 +556,14 @@ static inline CfAlphaRejectReason cf_alpha_budget_check(double &cum_abs_alpha,
             cum_signed_alpha = 0.0;
             budget_keys      = cur_keys_sorted;
         }
-        budget_ti     = ti_cur;
+        budget_time   = t_cur;
     }
     const CfAlphaRejectReason res = cf_alpha_prospective_reason(
         cum_abs_alpha, cum_signed_alpha, cum_sq_alpha, headroom_recal_used,
         signed_a_try, cap, has_gas, mode);
     if(has_gas && res == CF_ALPHA_GAS_CAP && cum_abs_alpha < cap) {
         cum_abs_alpha = cap + 1.0e-9;
-        budget_ti     = ti_cur;
+        budget_time   = t_cur;
     }
     return res;
 }
@@ -1639,13 +1654,32 @@ struct CfSpatialGrid {
             h_gas_max_loc = h_gmax;
             return true;
         }
-        /* Incremental O(N_active) relink for active particles and any local discrete-event spheres */
+        /* Incremental O(N_active) relink for active particles and any local discrete-event spheres.
+         * Enforces an aggregate sparse-step visit budget + deduplication: if event spheres exceed
+         * the budget on a sparse tick, marks force_rebuild and defers discovery until an eligible rebuild! */
         if(!pending_ev_spheres.empty()) {
+            const int ev_visit_cap = allow_full_rebuild ? 0 : std::max(4096, 16 * n_act);
+            int rem_visits = ev_visit_cap;
             std::vector<int> touched;
+            bool ev_overflow = false;
             for(const auto &sp : pending_ev_spheres) {
-                for_each_in_range(sp.x, sp.r, [&](int j) {touched.push_back(j);});
+                if(ev_visit_cap > 0 && rem_visits <= 0) {ev_overflow = true; break;}
+                int sp_visits = 0;
+                bool sp_trunc = false;
+                for_each_in_range_bounded(sp.x, sp.r, rem_visits, sp_trunc, [&](int j) {
+                    sp_visits++;
+                    touched.push_back(j);
+                });
+                if(sp_trunc) {ev_overflow = true; break;}
+                if(ev_visit_cap > 0) {rem_visits -= sp_visits;}
             }
             pending_ev_spheres.clear();
+            if(ev_overflow) {
+                force_rebuild = true;
+                return false;
+            }
+            std::sort(touched.begin(), touched.end());
+            touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
             for(int j : touched) {relink_one(j);}
         }
         if(cur_step != last_sync_step) {
@@ -1655,6 +1689,17 @@ struct CfSpatialGrid {
             last_sync_step = cur_step;
         }
         return true;
+    }
+
+    bool is_valid_for_query(uint64_t topo_ep) const
+    {
+        return !force_rebuild &&
+               pending_ev_spheres.empty() &&
+               (topo_ep == built_topo_ep) &&
+               (built_n == NumPart) &&
+               ((int)head.size() == NC) &&
+               (last_sync_step >= 0) &&
+               (current_max_drift() <= cell_w_min);
     }
 
     template <typename Fn>
@@ -2429,7 +2474,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * Budget class (has_gas) is matched immutably inside cf_find_or_create_cohort_budget, AND
          * each cohort budget is strictly exclusive to at most ONE open/shadow/recovering pocket so
          * two concurrent pockets overlapping the same anchor can NEVER double-spend its headroom! */
-        const int b_idx = cf_find_or_create_cohort_budget(glob_keys_sorted, (int64_t)All.Ti_Current, pm.has_gas != 0);
+        const int b_idx = cf_find_or_create_cohort_budget(glob_keys_sorted, (double)All.Time, pm.has_gas != 0);
         if(b_idx < 0 || cf_budget_in_use_by_other(b_idx, r)) {charge_exit_ms(); continue;}
         pc.active_budget_idx = b_idx;
         CfCohortBudget &cb = g_cf_cohort_budgets[(size_t)b_idx];
@@ -2481,7 +2526,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 cb.cum_abs_alpha = 0.0;
                 cb.cum_sq_alpha  = 0.0;
                 if(pm.has_gas) {cb.cum_signed_alpha = 0.0;}
-                cb.alpha_budget_ti = (int64_t)All.Ti_Current;
+                cb.alpha_budget_time = (double)All.Time;
             }
         }
 
@@ -2543,13 +2588,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.proposed_out.assign(loc_idx.size(), MlCfMemberOut{});
         pc.proposed_ne.assign(loc_idx.size(), -1.0);
 
-        const int64_t ti_cooldown = 20LL * (1LL << b_cut);
+        const double  dt_cooldown = 20.0 * dt_w;
         const bool    has_gas_b   = (pm.has_gas != 0);
         const double  budget_cap  = cf_alpha_budget_cap(has_gas_b, mode);
         const CfAlphaRejectReason pre_r = cf_alpha_budget_check(
             cb.cum_abs_alpha, cb.cum_signed_alpha, cb.cum_sq_alpha, cb.headroom_recal_used,
-            cb.keys, cb.alpha_budget_ti,
-            glob_keys_sorted, (int64_t)All.Ti_Current, ti_cooldown,
+            cb.keys, cb.alpha_budget_time,
+            glob_keys_sorted, (double)All.Time, dt_cooldown,
             0.0, budget_cap, has_gas_b, mode);
         if(pre_r != CF_ALPHA_OK) {
             if(mode == 1 && cf_alpha_reason_recoverable(pre_r)) {pc.cal_epoch++; pc.shadow_verified_dt = 0.0; pc.shadow_b_cap = 0;}
@@ -2586,8 +2631,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 const double glob_rel_de   = glob_diag[1];
                 const CfAlphaRejectReason try_r = cf_alpha_budget_check(
                     cb.cum_abs_alpha, cb.cum_signed_alpha, cb.cum_sq_alpha, cb.headroom_recal_used,
-                    cb.keys, cb.alpha_budget_ti,
-                    glob_keys_sorted, (int64_t)All.Ti_Current, ti_cooldown,
+                    cb.keys, cb.alpha_budget_time,
+                    glob_keys_sorted, (double)All.Time, dt_cooldown,
                     glob_signed_a, budget_cap, has_gas_b, mode);
                 if(try_r != CF_ALPHA_OK) {
                     if(try_r == CF_ALPHA_GAS_CAP || try_r == CF_ALPHA_JITTER_ABS || try_r == CF_ALPHA_JITTER_SQ) {
@@ -3201,25 +3246,29 @@ static void cf_close_due_windows(void)
                     if(rj <= glob_ienv[0] + std::max(hj_2x, glob_ienv[1])) {loc_ic = 1; break;}
                 }
                 /* Also check inactive exterior gas cells in local spatial grid against interior members
-                 * (native symmetric reach max(h_j, h_int)), bounded on sparse steps with early stop:
-                 * if contact is found, stop immediately; if the visit cap exhausts before coverage is
-                 * established, treat the check as inconclusive (loc_ic = 1) and take collective recovery! */
-                if(!loc_ic && g_cf_spatial_grid.built_n == NumPart) {
-                    const double r_inact_chk = glob_ienv[0] + std::max(glob_ienv[1], g_cf_spatial_grid.h_gas_max_loc);
-                    const int close_visit_cap = cf_allow_full_grid_rebuild()
-                                                    ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
-                    bool close_trunc = false;
-                    g_cf_spatial_grid.for_each_in_range_until(xc1, r_inact_chk, close_visit_cap, close_trunc, [&](int j) -> bool {
-                        if(j < 0 || j >= NumPart || P[j].Type != 0 || !(P[j].Mass > 0.0)) {return true;}
-                        if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {return true;}
-                        double pj[3];
-                        cf_current_pos(j, pj);
-                        const double rj = cf_wrapped_dist(pj, xc1);
-                        const double hj = std::max(0.0, (double)P[j].KernelRadius);
-                        if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {loc_ic = 1; return false;}
-                        return true;
-                    });
-                    if(close_trunc) {loc_ic = 1;}
+                 * (native symmetric reach max(h_j, h_int)). Require strictly valid grid coverage (matching
+                 * topology epoch, NumPart, no force_rebuild, no unapplied event spheres, drift <= cell_w_min);
+                 * if coverage is invalid OR the sparse visit cap exhausts, route fail-closed to recovery! */
+                if(!loc_ic) {
+                    if(!g_cf_spatial_grid.is_valid_for_query(ml_engine_topology_epoch())) {
+                        loc_ic = 1;
+                    } else {
+                        const double r_inact_chk = glob_ienv[0] + std::max(glob_ienv[1], g_cf_spatial_grid.h_gas_max_loc);
+                        const int close_visit_cap = cf_allow_full_grid_rebuild()
+                                                        ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
+                        bool close_trunc = false;
+                        g_cf_spatial_grid.for_each_in_range_until(xc1, r_inact_chk, close_visit_cap, close_trunc, [&](int j) -> bool {
+                            if(j < 0 || j >= NumPart || P[j].Type != 0 || !(P[j].Mass > 0.0)) {return true;}
+                            if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {return true;}
+                            double pj[3];
+                            cf_current_pos(j, pj);
+                            const double rj = cf_wrapped_dist(pj, xc1);
+                            const double hj = std::max(0.0, (double)P[j].KernelRadius);
+                            if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {loc_ic = 1; return false;}
+                            return true;
+                        });
+                        if(close_trunc) {loc_ic = 1;}
+                    }
                 }
             }
             MPI_Allreduce(&loc_ic, &glob_int_contact, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
@@ -4276,14 +4325,14 @@ static bool self_test_multipocket(MPI_Comm comm)
         double cum = 0.0, sgn = 0.0, sq = 0.0;
         bool hr_u = false;
         std::vector<MlParticleKey> bkeys;
-        int64_t bti = 0;
-        if(cf_alpha_budget_check(cum, sgn, sq, hr_u, bkeys, bti, cohort_a, 100, 1000, 0.30, 0.50, true, 1) != CF_ALPHA_OK) {ok = 0;}
+        double bti = 0.0;
+        if(cf_alpha_budget_check(cum, sgn, sq, hr_u, bkeys, bti, cohort_a, 100.0, 1000.0, 0.30, 0.50, true, 1) != CF_ALPHA_OK) {ok = 0;}
         cum += 0.30; sgn += 0.30; sq += 0.09;
-        if(cf_alpha_budget_check(cum, sgn, sq, hr_u, bkeys, bti, cohort_a, 200, 1000, 0.25, 0.50, true, 1) != CF_ALPHA_GAS_CAP) {ok = 0;}
-        if(cf_alpha_budget_check(cum, sgn, sq, hr_u, bkeys, bti, cohort_a, 1150, 1000, 0.0, 0.50, true, 1) != CF_ALPHA_GAS_CAP) {ok = 0;}
-        if(cf_alpha_budget_check(cum, sgn, sq, hr_u, bkeys, bti, cohort_a, 1250, 1000, 0.05, 0.50, true, 1) != CF_ALPHA_OK)     {ok = 0;}
+        if(cf_alpha_budget_check(cum, sgn, sq, hr_u, bkeys, bti, cohort_a, 200.0, 1000.0, 0.25, 0.50, true, 1) != CF_ALPHA_GAS_CAP) {ok = 0;}
+        if(cf_alpha_budget_check(cum, sgn, sq, hr_u, bkeys, bti, cohort_a, 1150.0, 1000.0, 0.0, 0.50, true, 1) != CF_ALPHA_GAS_CAP) {ok = 0;}
+        if(cf_alpha_budget_check(cum, sgn, sq, hr_u, bkeys, bti, cohort_a, 1250.0, 1000.0, 0.05, 0.50, true, 1) != CF_ALPHA_OK)     {ok = 0;}
         cum = 0.51;
-        if(cf_alpha_budget_check(cum, sgn, sq, hr_u, bkeys, bti, cohort_b, 1260, 1000, 0.05, 0.50, true, 1) != CF_ALPHA_OK)     {ok = 0;}
+        if(cf_alpha_budget_check(cum, sgn, sq, hr_u, bkeys, bti, cohort_b, 1260.0, 1000.0, 0.05, 0.50, true, 1) != CF_ALPHA_OK)     {ok = 0;}
 
         if(cf_alpha_budget_cap(true, 1) != 0.50 || cf_alpha_budget_cap(false, 2) != 0.02 ||
            cf_alpha_budget_cap(false, 1) != 0.04) {ok = 0;}
@@ -4293,29 +4342,29 @@ static bool self_test_multipocket(MPI_Comm comm)
              *     returns recoverable SIGNED_HEADROOM without locking; second overshoot after headroom_recal_used
              *     returns non-recoverable LIFETIME_LOCKED so Mode 1 cannot cycle recalibrations indefinitely. */
             double osc_a = 0.0, osc_s = 0.0, osc_q = 0.0; bool osc_hr = false;
-            std::vector<MlParticleKey> osc_k; int64_t osc_ti = 0;
+            std::vector<MlParticleKey> osc_k; double osc_ti = 0.0;
             int osc_acc = 0;
             for(int w = 0; w < 600; w++) {
                 const double da = (w % 2 == 0) ? 0.001 : -0.001;
-                if(cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 100 + w * 20, 1000,
+                if(cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 100.0 + w * 20.0, 1000.0,
                                          da, cf_alpha_budget_cap(false, 2), false, 2) == CF_ALPHA_OK) {
                     osc_a += std::fabs(da); osc_s += da; osc_q += da * da; osc_acc++;
                 }
             }
             if(osc_acc != 600) {ok = 0;}
-            const CfAlphaRejectReason ov_r = cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 20000, 1000, 0.05, 0.02, false, 2);
+            const CfAlphaRejectReason ov_r = cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 20000.0, 1000.0, 0.05, 0.02, false, 2);
             if(ov_r != CF_ALPHA_SIGNED_HEADROOM || !cf_alpha_reason_recoverable(ov_r)) {ok = 0;}
-            if(cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 20010, 1000, 0.001, 0.02, false, 2) != CF_ALPHA_OK) {ok = 0;}
+            if(cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 20010.0, 1000.0, 0.001, 0.02, false, 2) != CF_ALPHA_OK) {ok = 0;}
             /* Exercise production cf_decide_recal_on_reject helper: jitter+headroom does NOT burn osc_hr;
              * headroom-only sets osc_hr=true so a second overshoot returns non-recoverable LIFETIME_LOCKED. */
             if(!cf_decide_recal_on_reject(true, true, osc_hr) || osc_hr) {ok = 0;}
             if(!cf_decide_recal_on_reject(false, true, osc_hr) || !osc_hr) {ok = 0;}
             if(cf_decide_recal_on_reject(false, true, osc_hr)) {ok = 0;}
-            const CfAlphaRejectReason ov_r2 = cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 20020, 1000, 0.05, 0.02, false, 2);
+            const CfAlphaRejectReason ov_r2 = cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 20020.0, 1000.0, 0.05, 0.02, false, 2);
             if(ov_r2 != CF_ALPHA_LIFETIME_LOCKED || cf_alpha_reason_recoverable(ov_r2)) {ok = 0;}
 
             /* (a2) Cross-slot persistence + restart check: lock cohort_a via global cohort registry,
-             *      serialize & restore via GMLB v2 blob (including cal_epoch + cal_cohort_keys), and
+             *      serialize & restore via GMLB v4 blob (including cal_epoch + cal_cohort_keys), and
              *      verify cohort_a stays LIFETIME_LOCKED regardless of pocket slot assignment! */
             g_cf_cohort_budgets.clear();
             const int b_id = cf_find_or_create_cohort_budget(cohort_a, osc_ti);
@@ -4323,7 +4372,7 @@ static bool self_test_multipocket(MPI_Comm comm)
             g_cf_cohort_budgets[(size_t)b_id].cum_signed_alpha    = osc_s;
             g_cf_cohort_budgets[(size_t)b_id].cum_sq_alpha        = osc_q;
             g_cf_cohort_budgets[(size_t)b_id].headroom_recal_used = osc_hr;
-            g_cf_cohort_budgets[(size_t)b_id].alpha_budget_ti     = osc_ti;
+            g_cf_cohort_budgets[(size_t)b_id].alpha_budget_time   = osc_ti;
             g_cf_cohort_budgets[(size_t)b_id].keys                = osc_k;
             g_cf_pockets[1].cal_epoch       = 7ULL;
             g_cf_pockets[1].cal_cohort_keys = cohort_a;
@@ -4334,54 +4383,54 @@ static bool self_test_multipocket(MPI_Comm comm)
             if(!cf_restore_budget_blob(b_blob.data(), b_blob.size())) {ok = 0;}
             if(g_cf_pockets[1].cal_epoch != 7ULL || g_cf_pockets[1].cal_cohort_keys.size() != cohort_a.size()) {ok = 0;}
             /* Rediscover cohort_a in ANY slot (e.g., slot 0 instead of slot 1) -> MUST still be LIFETIME_LOCKED! */
-            const int b_re = cf_find_or_create_cohort_budget(cohort_a, 20030);
+            const int b_re = cf_find_or_create_cohort_budget(cohort_a, 20030.0);
             auto &cb_re = g_cf_cohort_budgets[(size_t)b_re];
             const CfAlphaRejectReason ov_post_r = cf_alpha_budget_check(
                 cb_re.cum_abs_alpha, cb_re.cum_signed_alpha, cb_re.cum_sq_alpha,
-                cb_re.headroom_recal_used, cb_re.keys, cb_re.alpha_budget_ti,
-                cohort_a, 20030, 1000, 0.05, 0.02, false, 2);
+                cb_re.headroom_recal_used, cb_re.keys, cb_re.alpha_budget_time,
+                cohort_a, 20030.0, 1000.0, 0.05, 0.02, false, 2);
             if(ov_post_r != CF_ALPHA_LIFETIME_LOCKED || !cb_re.headroom_recal_used) {ok = 0;}
             g_cf_cohort_budgets.clear();
             for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {g_cf_pockets[r] = CfPocketCtx{};}
 
             /* (b) High-amplitude alternating flapping near Mode 2 per-window gate (+0.0045, -0.0045) within one epoch:
              *     Per-epoch RSS bound sum(a^2) <= 4e-4 trips after 19 windows with CF_ALPHA_JITTER_SQ,
-             *     and recovers after cooldown expires (ti + 1500). */
+             *     and recovers after cooldown expires (t + 1500). */
             double flp_a = 0.0, flp_s = 0.0, flp_q = 0.0; bool flp_hr = false;
-            std::vector<MlParticleKey> flp_k; int64_t flp_ti = 0;
+            std::vector<MlParticleKey> flp_k; double flp_ti = 0.0;
             int flp_acc = 0;
             CfAlphaRejectReason flp_last = CF_ALPHA_OK;
             for(int w = 0; w < 25; w++) {
                 const double da = (w % 2 == 0) ? 0.0045 : -0.0045;
                 const CfAlphaRejectReason rr = cf_alpha_budget_check(
-                    flp_a, flp_s, flp_q, flp_hr, flp_k, flp_ti, cohort_a, 100 + w * 10, 1000,
+                    flp_a, flp_s, flp_q, flp_hr, flp_k, flp_ti, cohort_a, 100.0 + w * 10.0, 1000.0,
                     da, cf_alpha_budget_cap(false, 2), false, 2);
                 if(rr == CF_ALPHA_OK) {flp_a += std::fabs(da); flp_s += da; flp_q += da * da; flp_acc++;}
                 else {flp_last = rr;}
             }
             if(flp_acc != 19 || flp_last != CF_ALPHA_JITTER_SQ) {ok = 0;}
-            if(cf_alpha_budget_check(flp_a, flp_s, flp_q, flp_hr, flp_k, flp_ti, cohort_a, 2000, 1000, 0.001, 0.02, false, 2) != CF_ALPHA_OK) {ok = 0;}
+            if(cf_alpha_budget_check(flp_a, flp_s, flp_q, flp_hr, flp_k, flp_ti, cohort_a, 2000.0, 1000.0, 0.001, 0.02, false, 2) != CF_ALPHA_OK) {ok = 0;}
 
             /* (c) Monotonic secular drift (dyadic +1/1024 = 0.0009765625/window) in Mode 2 across 5x cooldown:
              *     19 accepted windows accumulate 19/1024 = 0.0185546875 > 0.90*0.02 (0.018) with zero float
              *     equality dependence, then lock non-recoverably (CF_ALPHA_LIFETIME_LOCKED) across cooldowns;
              *     disjoint cohort_b cleanly reopens. */
             double sec_a = 0.0, sec_s = 0.0, sec_q = 0.0; bool sec_hr = false;
-            std::vector<MlParticleKey> sec_k; int64_t sec_ti = 0;
+            std::vector<MlParticleKey> sec_k; double sec_ti = 0.0;
             int sec_acc = 0;
             CfAlphaRejectReason sec_last = CF_ALPHA_OK;
             const double dy_m2 = 1.0 / 1024.0;
             for(int w = 0; w < 100; w++) {
                 const CfAlphaRejectReason rr = cf_alpha_budget_check(
-                    sec_a, sec_s, sec_q, sec_hr, sec_k, sec_ti, cohort_a, 100 + w * 100, 1000,
+                    sec_a, sec_s, sec_q, sec_hr, sec_k, sec_ti, cohort_a, 100.0 + w * 100.0, 1000.0,
                     dy_m2, cf_alpha_budget_cap(false, 2), false, 2);
                 if(rr == CF_ALPHA_OK) {sec_a += dy_m2; sec_s += dy_m2; sec_q += dy_m2 * dy_m2; sec_acc++;}
                 else {sec_last = rr;}
             }
             if(sec_acc != 19 || sec_last != CF_ALPHA_LIFETIME_LOCKED || cf_alpha_reason_recoverable(sec_last)) {ok = 0;}
-            const CfAlphaRejectReason lock_r = cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_hr, sec_k, sec_ti, cohort_a, 99999, 1000, 0.0, 0.02, false, 2);
+            const CfAlphaRejectReason lock_r = cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_hr, sec_k, sec_ti, cohort_a, 99999.0, 1000.0, 0.0, 0.02, false, 2);
             if(lock_r != CF_ALPHA_LIFETIME_LOCKED || cf_alpha_reason_recoverable(lock_r)) {ok = 0;}
-            if(cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_hr, sec_k, sec_ti, cohort_b, 99999, 1000, 0.001, 0.02, false, 2) != CF_ALPHA_OK) {ok = 0;}
+            if(cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_hr, sec_k, sec_ti, cohort_b, 99999.0, 1000.0, 0.001, 0.02, false, 2) != CF_ALPHA_OK) {ok = 0;}
 
             /* (d) Mode 1 collisionless typed reason & full hold -> recalibrate -> reopen/lock cycle:
              *     - Alternating jitter (+1/128, -1/128): trips CF_ALPHA_JITTER_ABS (recoverable) -> recalibration
@@ -4390,37 +4439,37 @@ static bool self_test_multipocket(MPI_Comm comm)
              *       >= 0.90*0.04 (0.036) with zero float ambiguity -> 6th trips CF_ALPHA_LIFETIME_LOCKED
              *       (non-recoverable) and stays locked even after recalibration resets cum_abs & cum_sq. */
             double j_a = 0.0, j_s = 0.0, j_q = 0.0; bool j_hr = false;
-            std::vector<MlParticleKey> j_k; int64_t j_ti = 0;
+            std::vector<MlParticleKey> j_k; double j_ti = 0.0;
             int j_acc = 0;
             CfAlphaRejectReason j_last = CF_ALPHA_OK;
             for(int w = 0; w < 10; w++) {
                 const double da = (w % 2 == 0) ? (1.0 / 128.0) : (-1.0 / 128.0);
                 const CfAlphaRejectReason rr = cf_alpha_budget_check(
-                    j_a, j_s, j_q, j_hr, j_k, j_ti, cohort_a, 100 + w * 20, 1000,
+                    j_a, j_s, j_q, j_hr, j_k, j_ti, cohort_a, 100.0 + w * 20.0, 1000.0,
                     da, cf_alpha_budget_cap(false, 1), false, 1);
                 if(rr == CF_ALPHA_OK) {j_a += std::fabs(da); j_s += da; j_q += da * da; j_acc++;}
                 else {j_last = rr;}
             }
             if(j_acc != 5 || j_last != CF_ALPHA_JITTER_ABS || !cf_alpha_reason_recoverable(j_last)) {ok = 0;}
             j_a = 0.0; j_q = 0.0; /* simulate Mode 1 recalibration finish (preserves cum_signed_alpha) */
-            if(cf_alpha_budget_check(j_a, j_s, j_q, j_hr, j_k, j_ti, cohort_a, 400, 1000, 0.002, 0.04, false, 1) != CF_ALPHA_OK) {ok = 0;}
+            if(cf_alpha_budget_check(j_a, j_s, j_q, j_hr, j_k, j_ti, cohort_a, 400.0, 1000.0, 0.002, 0.04, false, 1) != CF_ALPHA_OK) {ok = 0;}
 
             double m1s_a = 0.0, m1s_s = 0.0, m1s_q = 0.0; bool m1s_hr = false;
-            std::vector<MlParticleKey> m1s_k; int64_t m1s_ti = 0;
+            std::vector<MlParticleKey> m1s_k; double m1s_ti = 0.0;
             int m1s_acc = 0;
             CfAlphaRejectReason m1s_last = CF_ALPHA_OK;
             const double dy_step = 1.0 / 128.0;
             for(int w = 0; w < 10; w++) {
                 const CfAlphaRejectReason rr = cf_alpha_budget_check(
-                    m1s_a, m1s_s, m1s_q, m1s_hr, m1s_k, m1s_ti, cohort_a, 100 + w * 20, 1000,
+                    m1s_a, m1s_s, m1s_q, m1s_hr, m1s_k, m1s_ti, cohort_a, 100.0 + w * 20.0, 1000.0,
                     dy_step, cf_alpha_budget_cap(false, 1), false, 1);
                 if(rr == CF_ALPHA_OK) {m1s_a += dy_step; m1s_s += dy_step; m1s_q += dy_step * dy_step; m1s_acc++;}
                 else {m1s_last = rr;}
             }
             if(m1s_acc != 5 || m1s_last != CF_ALPHA_LIFETIME_LOCKED || cf_alpha_reason_recoverable(m1s_last)) {ok = 0;}
             m1s_a = 0.0; m1s_q = 0.0;
-            if(cf_alpha_budget_check(m1s_a, m1s_s, m1s_q, m1s_hr, m1s_k, m1s_ti, cohort_a, 99999, 1000, 0.0, 0.04, false, 1) != CF_ALPHA_LIFETIME_LOCKED) {ok = 0;}
-            if(cf_alpha_budget_check(m1s_a, m1s_s, m1s_q, m1s_hr, m1s_k, m1s_ti, cohort_b, 99999, 1000, 0.001, 0.04, false, 1) != CF_ALPHA_OK) {ok = 0;}
+            if(cf_alpha_budget_check(m1s_a, m1s_s, m1s_q, m1s_hr, m1s_k, m1s_ti, cohort_a, 99999.0, 1000.0, 0.0, 0.04, false, 1) != CF_ALPHA_LIFETIME_LOCKED) {ok = 0;}
+            if(cf_alpha_budget_check(m1s_a, m1s_s, m1s_q, m1s_hr, m1s_k, m1s_ti, cohort_b, 99999.0, 1000.0, 0.001, 0.04, false, 1) != CF_ALPHA_OK) {ok = 0;}
         }
         /* Verify shared boundary classifier: interior, edge, off-center COM, and opposing-velocity SUM */
         if(ml_cf_classify_boundary_gas(0.10, 0.10, 0.08, 0.12, 0.5, 0.5, 0.05, 1.0) != 0) {ok = 0;}
