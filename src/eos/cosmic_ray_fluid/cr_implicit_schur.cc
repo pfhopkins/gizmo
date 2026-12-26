@@ -264,7 +264,8 @@ static void cr_compute_schur_kappa_local(struct particle_data &p_tmp,
 #endif
         const double beta_b = (double)return_CRbin_beta_factor(-1, b, &c_tmp);
         const double c_red_b = (double)CRFLUID_REDUCED_C_CODE(b);
-        const double cr_speed = std::max(vsig, std::min(c_red_b, kap_raw / (10.0 * L_cell)));
+        /* Match native cosmic_ray_functions.h:1493,1526: inv_L_phys_10 = 10.0 / L_cell */
+        const double cr_speed = std::max(vsig, std::min(c_red_b, kap_raw * (10.0 / L_cell)));
         const double kap_m1_cap = (1.0 / 3.0) * beta_b * beta_b * cr_speed * cr_speed * dt_full;
         if(std::isfinite(kap) && kap > 0.0 && std::isfinite(kap_m1_cap) && kap_m1_cap > 0.0) {
             kappa_out[b] = kap / (1.0 + kap / kap_m1_cap);
