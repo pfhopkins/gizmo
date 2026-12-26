@@ -2007,7 +2007,12 @@ struct TreeRearrangeBatch {
             if(failed) {return;}
         }
         source_reach_map_swap_slots(a, b);
-        let_note_particle_slots_rearranged();
+        if(Father) {
+            let_note_particle_slot_rearranged(a, Father[a]);
+            let_note_particle_slot_rearranged(b, Father[b]);
+        } else {
+            let_note_particle_slots_rearranged();
+        }
         const int ia = ensure_slot(a);
         const int ib = ensure_slot(b);
         const int tmp_next = slots[ia].next_cur;
@@ -2036,6 +2041,8 @@ struct TreeRearrangeBatch {
             if(failed) {return;}
         }
         source_reach_map_clear_slot(r);
+        /* Removals can follow cross-bucket mass transfer (merges / sink accretion), so decline
+         * globally to preserve exact gravitating-mass conservation on receivers. */
         let_note_particle_slots_rearranged();
         const int ir = ensure_slot(r);
         const int repl = slots[ir].next_cur;

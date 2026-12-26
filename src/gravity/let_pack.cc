@@ -51,6 +51,7 @@
 #include "../system/mpi_allgatherv_chunked.h"
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -2815,7 +2816,7 @@ static inline int let_wire_classify_leaf(const struct LETNodeWire *w)
     Vec3<MyFloat> raw_v = {(MyFloat) 0, (MyFloat) 0, (MyFloat) 0};
     int has_raw_v = 0;
 #ifdef RT_USE_GRAVTREE
-    if(w->remote_id < 0)
+    if(w->remote_id < 0 && w->leaf_tag == LET_LEAF_TAG_REAL_LEAF)
     {
         const int p = -1 - w->remote_id;
         if(p >= 0 && p < NumPart)
@@ -5232,12 +5233,41 @@ int let_w3_mpi_buffers_trim_if_idle(void)
 {
     return 0;
 }
-static unsigned long long g_let_slot_rearrange_epoch = 0;
-static unsigned long long g_let_export_slot_epoch = 0;
+/* Per-slot and per-parent dirty sets for mass-conserving particle-slot swaps since the last LET
+ * export. Replacing the coarse global epoch lets untouched buckets patch cleanly while declining
+ * (0x20) any bucket whose head slot or parent node experienced a swap (preserving suns_backup
+ * validity). Removals/deletions (which can accompany cross-bucket mass transfer from merges or
+ * sink accretion) call let_note_particle_slots_rearranged(), setting g_let_rearrange_overflow so
+ * exact mass conservation is preserved. Bounded at LET_REARRANGE_DIRTY_CAP with fail-closed
+ * fallback on overflow or bad_alloc. */
+static constexpr size_t LET_REARRANGE_DIRTY_CAP = 65536;
+static std::unordered_set<int> g_let_rearranged_slots;
+static std::unordered_set<int> g_let_rearranged_parents;
+static bool g_let_rearrange_overflow = false;
 
 extern "C" void let_note_particle_slots_rearranged(void)
 {
-    g_let_slot_rearrange_epoch++;
+    g_let_rearrange_overflow = true;
+}
+
+extern "C" void let_note_particle_slot_rearranged(int slot, int parent_node)
+{
+    if(g_let_rearrange_overflow) {return;}
+    if(g_let_rearranged_slots.size() >= LET_REARRANGE_DIRTY_CAP
+       || g_let_rearranged_parents.size() >= LET_REARRANGE_DIRTY_CAP)
+    {
+        g_let_rearrange_overflow = true;
+        return;
+    }
+    try
+    {
+        if(slot >= 0) {g_let_rearranged_slots.insert(slot);}
+        if(parent_node >= 0) {g_let_rearranged_parents.insert(parent_node);}
+    }
+    catch(const std::bad_alloc &)
+    {
+        g_let_rearrange_overflow = true;
+    }
 }
 
 /* Records one parallel decode task takes at a time. */
@@ -9130,7 +9160,15 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     const double t_phase_start = my_second();
 
     g_let_pack_oom = 0;   /* fresh status for this exchange */
-    g_let_export_slot_epoch = g_let_slot_rearrange_epoch;
+    if(!g_let_rearranged_slots.empty()) {
+        if(g_let_rearranged_slots.bucket_count() > 2048) {std::unordered_set<int>().swap(g_let_rearranged_slots);}
+        else {g_let_rearranged_slots.clear();}
+    }
+    if(!g_let_rearranged_parents.empty()) {
+        if(g_let_rearranged_parents.bucket_count() > 2048) {std::unordered_set<int>().swap(g_let_rearranged_parents);}
+        else {g_let_rearranged_parents.clear();}
+    }
+    g_let_rearrange_overflow = false;
 
     /* Reset foreign count -- fresh LET each tree-build cycle */
     Numforeignnodes = 0;
@@ -10288,8 +10326,12 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
     if(c < All.TreeNodeIndexBase || c >= All.TreeNodeIndexBase + MaxNodes) {return 0;}
     if(!(Nodes[c].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
     {
+        if(g_let_rearrange_overflow || g_let_rearranged_parents.count(c) != 0) {return 0;}
         const int p = Nodes[c].u.d.nextnode;
-        if(p >= 0 && p < All.TreeParticleSlots) {return let_patch_emit_particle_wire(p, tables, out);}
+        if(p >= 0 && p < All.TreeParticleSlots && p != Nodes[c].u.d.sibling && Father[p] == c)
+        {
+            return let_patch_emit_particle_wire(p, tables, out);
+        }
         return 0;
     }
     struct LETNodeWire w;
@@ -10322,115 +10364,6 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
     w.node.u.d.father = -1;
     out.push_back(w);
     return 1;
-}
-
-/* Recursively expand internal node `no` into a flat list of terminal LETNodeWire entries
- * (single particles or non-kicked truncated aggregates) forming a finer exact partition of `no`
- * (forced opening: finer, more accurate mass partition; not bit-identical to a full rebuild).
- * When `c` has BITFLAG_NODEHASBEENKICKED at Ti_current == All.Ti_Current (whose pre-kick vs
- * cannot be folded into LETNodeWire), descending into `c` emits its non-kicked subtrees and
- * particle leaves at All.Ti_Current (disabled under HERMITE_INTEGRATION / SINK_DYNAMICAL_FRICTION
- * where pre-kick aggregate velocities are intentionally preserved via full rebuild).
- * Small non-kicked subtrees (N_part <= 8) expand 1 extra level to prevent multi-round patch cascades. */
-static int let_patch_expand_internal_node(int no, int depth, int extra_small_levels, int max_add,
-                                          const struct DriftKickTableView &tables,
-                                          std::vector<struct LETNodeWire> &sub, unsigned int *fail_mask)
-{
-    if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes || depth > 12) {
-        if(fail_mask) {*fail_mask |= (1u << 6);}
-        return 0;
-    }
-    const size_t start_sz = sub.size();
-    const int sib_term = Nodes[no].u.d.sibling;
-    int child = Nodes[no].u.d.nextnode;
-    if(child < 0 || child == sib_term) {
-        if(fail_mask) {*fail_mask |= (1u << 6);}
-        return 0;
-    }
-    while(child != sib_term && child >= 0)
-    {
-        if((int)(sub.size() - start_sz) >= max_add) {
-            if(fail_mask) {*fail_mask |= (1u << 8);}
-            return 0;
-        }
-        if(child < All.TreeParticleSlots)
-        {
-#if TREE_LEAF_BUCKET_SIZE > 1
-            int slot = -1, boundary = -1;
-            int member_idx[TREE_LEAF_BUCKET_SIZE];
-            const int nm = let_bucket_members(no, child, sib_term, &slot, &boundary, member_idx);
-            if(nm < 0) {if(fail_mask) {*fail_mask |= (1u << 6);} return 0;}
-            if(nm >= 2)
-            {
-                if((int)(sub.size() - start_sz) + nm > max_add) {
-                    if(fail_mask) {*fail_mask |= (1u << 8);}
-                    return 0;
-                }
-                for(int m = 0; m < nm; m++) {
-                    if(!let_patch_emit_particle_wire(member_idx[m], tables, sub)) {
-                        if(fail_mask) {*fail_mask |= (1u << 6);}
-                        return 0;
-                    }
-                }
-                child = boundary;
-                continue;
-            }
-#endif
-            if(!let_patch_emit_particle_wire(child, tables, sub)) {
-                if(fail_mask) {*fail_mask |= (1u << 6);}
-                return 0;
-            }
-            child = Nextnode[child];
-        }
-        else if(child >= All.TreeNodeIndexBase && child < All.TreeNodeIndexBase + MaxNodes)
-        {
-            const bool is_multi = (Nodes[child].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)) != 0;
-            const bool kicked_unfoldable = is_multi
-                && (Nodes[child].u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
-                && (Extnodes[child].Ti_lastkicked != Nodes[child].Ti_current || Nodes[child].Ti_current == All.Ti_Current);
-            if(kicked_unfoldable)
-            {
-#if defined(HERMITE_INTEGRATION) || defined(SINK_DYNAMICAL_FRICTION)
-                if(fail_mask) {*fail_mask |= (1u << 6);}
-                return 0;
-#else
-                const int rem = max_add - (int)(sub.size() - start_sz);
-                const int sub_cap = (rem < 256) ? rem : 256;
-                if(!let_patch_expand_internal_node(child, depth + 1, 0, sub_cap, tables, sub, fail_mask)) {
-                    return 0;
-                }
-#endif
-            }
-            else if(is_multi && extra_small_levels > 0 && Nodes[child].N_part > 0 && Nodes[child].N_part <= 8)
-            {
-                const size_t mark = sub.size();
-                const int rem = max_add - (int)(sub.size() - start_sz);
-                if(rem <= 0 || !let_patch_expand_internal_node(child, depth + 1, extra_small_levels - 1,
-                                                               (rem < 32) ? rem : 32, tables, sub, NULL)) {
-                    sub.resize(mark);
-                    if(!let_patch_emit_internal_child(child, tables, sub)) {
-                        if(fail_mask) {*fail_mask |= (1u << 6);}
-                        return 0;
-                    }
-                }
-            }
-            else
-            {
-                if(!let_patch_emit_internal_child(child, tables, sub)) {
-                    if(fail_mask) {*fail_mask |= (1u << 6);}
-                    return 0;
-                }
-            }
-            child = Nodes[child].u.d.sibling;
-        }
-        else
-        {
-            /* Pseudo or foreign child: cannot patch cleanly; fall back to full rebuild */
-            if(fail_mask) {*fail_mask |= (1u << 7);}
-            return 0;
-        }
-    }
-    return (sub.size() > start_sz) ? 1 : 0;
 }
 
 static bool let_require_host_aos_scoped(const char *operation, bool need_local)
@@ -10634,13 +10567,21 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                 if(!req.is_topleaf && req.remote_id < 0)
                 {
 #if TREE_LEAF_BUCKET_SIZE > 1
-                    /* Reject cached particle-head bucket ids if particle slots were rearranged
-                     * in place (MAINTAIN_TREE_IN_REARRANGE) after this LET was exported. */
-                    if(g_let_slot_rearrange_epoch != g_let_export_slot_epoch) {sender_ok = 0; decline_mask |= (1u << 5); break;}
+                    /* Reject cached particle-head bucket ids only if this head slot or its parent
+                     * node was touched by a slot rearrangement (MAINTAIN_TREE_IN_REARRANGE) after
+                     * this LET was exported (or if the dirty set overflowed). */
                     const int head = -1 - req.remote_id;
+                    if(g_let_rearrange_overflow || g_let_rearranged_slots.count(head) != 0)
+                    {
+                        sender_ok = 0; decline_mask |= (1u << 5); break;
+                    }
                     if(head < 0 || head >= All.TreeParticleSlots) {sender_ok = 0; decline_mask |= (1u << 6); break;}
                     const int parent = Father[head];
                     if(parent < All.TreeNodeIndexBase || parent >= All.TreeNodeIndexBase + MaxNodes) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                    if(g_let_rearranged_parents.count(parent) != 0)
+                    {
+                        sender_ok = 0; decline_mask |= (1u << 5); break;
+                    }
                     int slot = -1, boundary = -1;
                     int member_idx[TREE_LEAF_BUCKET_SIZE];
                     const int nm = let_bucket_members(parent, head, Nodes[parent].u.d.sibling, &slot, &boundary, member_idx);
@@ -10655,9 +10596,46 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                     const int no = req.is_topleaf
                         ? ((req.remote_id >= 0 && req.remote_id < NTopleaves) ? DomainNodeIndex[req.remote_id] : -1)
                         : req.remote_id;
-                    const int rem_budget = max_wires_per_sender - sender_total_wires;
-                    if(rem_budget <= 0 || !let_patch_expand_internal_node(no, 0, 1, rem_budget, patch_tables, sub, &decline_mask)) {
-                        sender_ok = 0; break;
+                    if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                    const int sib_term = Nodes[no].u.d.sibling;
+                    int child = Nodes[no].u.d.nextnode;
+                    if(child < 0 || child == sib_term) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                    while(child != sib_term && child >= 0)
+                    {
+                        if(child < All.TreeParticleSlots)
+                        {
+                            if(g_let_rearrange_overflow || g_let_rearranged_parents.count(no) != 0)
+                            {
+                                sender_ok = 0; decline_mask |= (1u << 5); break;
+                            }
+#if TREE_LEAF_BUCKET_SIZE > 1
+                            int slot = -1, boundary = -1;
+                            int member_idx[TREE_LEAF_BUCKET_SIZE];
+                            const int nm = let_bucket_members(no, child, sib_term, &slot, &boundary, member_idx);
+                            if(nm < 0) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                            if(nm >= 2)
+                            {
+                                if(sender_total_wires + (int) sub.size() + nm > max_wires_per_sender) {sender_ok = 0; decline_mask |= (1u << 8); break;}
+                                for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}}
+                                if(!sender_ok) {break;}
+                                child = boundary;
+                                continue;
+                            }
+#endif
+                            if(!let_patch_emit_particle_wire(child, patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                            child = Nextnode[child];
+                        }
+                        else if(child >= All.TreeNodeIndexBase && child < All.TreeNodeIndexBase + MaxNodes)
+                        {
+                            if(!let_patch_emit_internal_child(child, patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                            child = Nodes[child].u.d.sibling;
+                        }
+                        else
+                        {
+                            /* Pseudo or foreign child: cannot patch cleanly; fall back to full rebuild */
+                            sender_ok = 0; decline_mask |= (1u << 7); break;
+                        }
+                        if(sender_total_wires + (int) sub.size() > max_wires_per_sender) {sender_ok = 0; decline_mask |= (1u << 8); break;}
                     }
                 }
 

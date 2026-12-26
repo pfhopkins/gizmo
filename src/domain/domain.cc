@@ -883,15 +883,14 @@ static unsigned long long domain_keep_owners_diag_fresh = 0ULL;
 static unsigned long long domain_keep_owners_diag_prev_kept = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_infeas = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_move15 = 0ULL;
-enum DomainKeepWinner {KeepFresh, KeepCand1, KeepCand2, KeepCand3, KeepCand1Repair, KeepCand2Polish, KeepCand2Snap, KeepCand1Slide};
+enum DomainKeepWinner {KeepFresh, KeepCand1, KeepCand2, KeepCand3, KeepCand1Repair, KeepCand2Polish, KeepCand2Snap};
 static DomainKeepWinner domain_keep_owners_diag_last_winner = KeepFresh;
 static unsigned long long domain_keep_owners_diag_cand2_snap = 0ULL;
-static unsigned long long domain_keep_owners_diag_cand1_slide = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand1_rep = 0ULL, domain_keep_owners_diag_cand2_pol = 0ULL;
 struct DomainPhaseDiag {
     double prep = 0, cost = 0, toptree = 0, sumcost = 0, split = 0, exch = 0, post_ph = 0;
     double refine_s = 0, fresh_s = 0;
-    double split_c1 = 0, split_c1_solve = 0, split_c1s = 0, split_c2 = 0, split_c3 = 0, split_eval = 0, split_c1r = 0, split_c2p = 0;
+    double split_c1 = 0, split_c1_solve = 0, split_c2 = 0, split_c3 = 0, split_eval = 0, split_c1r = 0, split_c2p = 0;
     double exch_alloc = 0, exch_pack = 0, exch_comp = 0, exch_mpi = 0, exch_post = 0;
     double exch_mpi_post = 0, exch_mpi_wait = 0, credit_wait = 0;
     double gpu_encode = 0, gpu_decode = 0;
@@ -901,7 +900,7 @@ struct DomainPhaseDiag {
     unsigned long long gpu_cost_ok = 0, gpu_sumcost_ok = 0, leaf_host_fb = 0;
     int win_mb = 0;
     unsigned long long fb_dev = 0, fb_ord = 0, fb_win = 0, fb_park = 0, fb_r0 = 0, fb_reuse = 0;   /* direct declines; fallback packs reusing its order */
-    double total_mig_mb = 0, cand1_mig_mb = 0, cand1_slide_mig_mb = 0, cand2_mig_mb = 0, cand1_rep_mig_mb = 0, cand2_pol_mig_mb = 0, cand2_snap_mig_mb = 0;
+    double total_mig_mb = 0, cand1_mig_mb = 0, cand2_mig_mb = 0, cand1_rep_mig_mb = 0, cand2_pol_mig_mb = 0, cand2_snap_mig_mb = 0;
 };
 static DomainPhaseDiag g_domain_phase_diag;
 static int g_domain_assign_stopped_early = 0;
@@ -2320,7 +2319,6 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_domain_phase_diag.total_mig_mb += (double) domain_flagged_export_bytes / 1.0e6;
     const double migrated_mb = (double) domain_flagged_export_bytes / 1.0e6;
     if(domain_keep_owners_diag_last_winner == KeepCand1) {g_domain_phase_diag.cand1_mig_mb += migrated_mb;}
-    if(domain_keep_owners_diag_last_winner == KeepCand1Slide) {g_domain_phase_diag.cand1_slide_mig_mb += migrated_mb;}
     if(domain_keep_owners_diag_last_winner == KeepCand2) {g_domain_phase_diag.cand2_mig_mb += migrated_mb;}
     if(domain_keep_owners_diag_last_winner == KeepCand1Repair) {g_domain_phase_diag.cand1_rep_mig_mb += migrated_mb;}
     if(domain_keep_owners_diag_last_winner == KeepCand2Polish) {g_domain_phase_diag.cand2_pol_mig_mb += migrated_mb;}
@@ -4501,502 +4499,6 @@ static void domain_findSplit_work_balanced_snapped(int ncpu, int ndomain, const 
     out_end[ncpu - 1] = ndomain - 1;
 }
 
-/* Local Peano boundary-slide repair (OTH-05 Cand1Slide): adjusts contiguous segment
- * boundaries [prev_start[s], prev_end[s]] along adjacent Peano segments (1-hop direct slides
- * and bounded multi-hop chains up to 16 hops) to satisfy the exact fresh balance bounds
- * (bound/roundoff, 1.02x fair share) and strict memory caps while keeping >90% of particles
- * with their incumbent owner. Every move strictly decreases the global Lyapunov overload
- * potential Phi without creating any newly overloaded rank. */
-static bool domain_slide_keep_owners_boundaries(int multipledomains,
-                                                const int *prev_start, const int *prev_end,
-                                                const std::vector<int> &prev_owner,
-                                                int n_quantities, int base_quantities, int has_subcycle,
-                                                const std::vector<double> &bound, const std::vector<double> &roundoff,
-                                                std::vector<int> &out_start, std::vector<int> &out_end,
-                                                std::vector<int> &out_owner)
-{
-    const int n_segments = multipledomains * NTask;
-    if(n_segments <= 1 || NTopleaves < n_segments || !prev_start || !prev_end || (int) prev_owner.size() != n_segments) {return false;}
-    if(n_quantities <= 0 || (int) bound.size() != n_quantities || (int) roundoff.size() != n_quantities) {return false;}
-
-    /* DomainStartList/prev_start is stored in task order (t*multipledomains+k), not Peano order.
-     * Sort segments by ascending prev_start first so s-1 and s+1 are true Peano neighbors, then
-     * verify strict contiguous non-empty Peano partition of [0, NTopleaves-1]. */
-    std::vector<int> seg_ord((size_t) n_segments);
-    for(int s = 0; s < n_segments; s++) {seg_ord[(size_t) s] = s;}
-    std::sort(seg_ord.begin(), seg_ord.end(), [&](int a, int b) {
-        if(prev_start[a] != prev_start[b]) {return prev_start[a] < prev_start[b];}
-        return prev_end[a] < prev_end[b];
-    });
-    std::vector<int> s_start((size_t) n_segments), s_end((size_t) n_segments), owner((size_t) n_segments);
-    for(int s = 0; s < n_segments; s++)
-    {
-        const int src = seg_ord[(size_t) s];
-        s_start[(size_t) s] = prev_start[src];
-        s_end[(size_t) s]   = prev_end[src];
-        owner[(size_t) s]   = prev_owner[(size_t) src];
-    }
-    if(s_start[0] != 0 || s_end[(size_t)(n_segments - 1)] != NTopleaves - 1) {return false;}
-    for(int s = 0; s < n_segments; s++)
-    {
-        if(s_start[(size_t) s] > s_end[(size_t) s]) {return false;}
-        if(s > 0 && s_start[(size_t) s] != s_end[(size_t)(s - 1)] + 1) {return false;}
-    }
-
-    std::vector<const float *> q_farr((size_t) n_quantities, NULL);
-    std::vector<const int *>   q_iarr((size_t) n_quantities, NULL);
-    for(int q = 0; q < n_quantities; q++)
-    {
-        domain_keep_owners_select_array(q, base_quantities, has_subcycle, &q_farr[(size_t) q], &q_iarr[(size_t) q]);
-    }
-    auto leaf_val = [&](int leaf, int q) -> double {
-        const float *fa = q_farr[(size_t) q];
-        if(fa) {return (double) fa[leaf];}
-        const int *ia = q_iarr[(size_t) q];
-        return ia ? (double) ia[leaf] : 0.0;
-    };
-    const double p_bytes = (double)(sizeof(struct particle_data) + sizeof(peanokey));
-    const double g_bytes = (double) sizeof(struct gas_cell_data);
-    auto leaf_bytes = [&](int leaf) -> double {
-        return (double) domainCount[leaf] * p_bytes + (double) domainCountGas[leaf] * g_bytes;
-    };
-
-    const double cap_part = DOMAIN_MEMORY_SAFETY_FRACTION * (double) DomainMaxPartLocal;
-    const double cap_gas  = DOMAIN_MEMORY_SAFETY_FRACTION * (double) DomainMaxGasLocal;
-    std::vector<double> limit((size_t) n_quantities, 0.0);
-    std::vector<double> inv_limit((size_t) n_quantities, 0.0);
-    for(int q = 0; q < n_quantities; q++)
-    {
-        /* Exact parity with domain_candidate_fits_bounds -> domain_segment_limit (P1-4):
-         * q==1 and q==3 enforce min(bound, DomainMax*Local) with NO roundoff. */
-        limit[(size_t) q] = domain_segment_limit(q, bound[(size_t) q], roundoff[(size_t) q]);
-        inv_limit[(size_t) q] = (limit[(size_t) q] > 0.0) ? (1.0 / limit[(size_t) q]) : 0.0;
-    }
-
-    auto vec_phi = [&](const double *h) -> double {
-        double p = 0.0;
-        for(int q = 0; q < n_quantities; q++)
-        {
-            if(inv_limit[(size_t) q] <= 0.0) {continue;}
-            if(h[q] > limit[(size_t) q]) {p += (h[q] - limit[(size_t) q]) * inv_limit[(size_t) q];}
-        }
-        if(cap_part > 0.0 && h[1] > cap_part) {p += (h[1] / cap_part - 1.0);}
-        if(cap_gas  > 0.0 && h[3] > cap_gas)  {p += (h[3] / cap_gas  - 1.0);}
-        return p;
-    };
-    auto vec_max_norm = [&](const double *h) -> double {
-        double m = 0.0;
-        for(int q = 0; q < n_quantities; q++)
-        {
-            if(inv_limit[(size_t) q] <= 0.0) {continue;}
-            const double r = h[q] * inv_limit[(size_t) q];
-            if(r > m) {m = r;}
-        }
-        if(cap_part > 0.0) {const double r = h[1] / cap_part; if(r > m) {m = r;}}
-        if(cap_gas  > 0.0) {const double r = h[3] / cap_gas;  if(r > m) {m = r;}}
-        return m;
-    };
-
-    std::vector<double> seg_load((size_t) n_segments * (size_t) n_quantities, 0.0);
-    std::vector<double> held((size_t) NTask * (size_t) n_quantities, 0.0);
-    std::vector<int> rank_segs((size_t) n_segments, 0);
-    std::vector<int> rank_seg_cnt((size_t) NTask, 0);
-    for(int s = 0; s < n_segments; s++)
-    {
-        const int t = owner[(size_t) s];
-        if(t < 0 || t >= NTask || rank_seg_cnt[(size_t) t] >= multipledomains) {return false;}
-        rank_segs[(size_t) t * (size_t) multipledomains + (size_t) rank_seg_cnt[(size_t) t]++] = s;
-        double *sl = &seg_load[(size_t) s * (size_t) n_quantities];
-        double *ht = &held[(size_t) t * (size_t) n_quantities];
-        for(int leaf = s_start[(size_t) s]; leaf <= s_end[(size_t) s]; leaf++)
-        {
-            for(int q = 0; q < n_quantities; q++)
-            {
-                const double v = leaf_val(leaf, q);
-                sl[q] += v;
-                ht[q] += v;
-            }
-        }
-    }
-
-    auto commit_single_hop = [&](int s_from, int dir, int k_leaves) {
-        const int s_to = s_from + dir;
-        const int t_from = owner[(size_t) s_from];
-        const int t_to   = owner[(size_t) s_to];
-        double *sl_from = &seg_load[(size_t) s_from * (size_t) n_quantities];
-        double *sl_to   = &seg_load[(size_t) s_to * (size_t) n_quantities];
-        double *ht_from = &held[(size_t) t_from * (size_t) n_quantities];
-        double *ht_to   = &held[(size_t) t_to * (size_t) n_quantities];
-        if(dir < 0)
-        {
-            const int l0 = s_start[(size_t) s_from];
-            for(int j = 0; j < k_leaves; j++)
-            {
-                const int leaf = l0 + j;
-                for(int q = 0; q < n_quantities; q++)
-                {
-                    const double v = leaf_val(leaf, q);
-                    sl_from[q] -= v; sl_to[q] += v;
-                    ht_from[q] -= v; ht_to[q] += v;
-                }
-            }
-            s_start[(size_t) s_from] += k_leaves;
-            s_end[(size_t) s_to]     += k_leaves;
-        }
-        else
-        {
-            const int l0 = s_end[(size_t) s_from];
-            for(int j = 0; j < k_leaves; j++)
-            {
-                const int leaf = l0 - j;
-                for(int q = 0; q < n_quantities; q++)
-                {
-                    const double v = leaf_val(leaf, q);
-                    sl_from[q] -= v; sl_to[q] += v;
-                    ht_from[q] -= v; ht_to[q] += v;
-                }
-            }
-            s_end[(size_t) s_from]   -= k_leaves;
-            s_start[(size_t) s_to]   -= k_leaves;
-        }
-    };
-
-    /* Pre-pass 0: trim any single segment that individually violates bound/roundoff or memory cap. */
-    std::vector<double> delta((size_t) n_quantities, 0.0);
-    std::vector<double> trial_a((size_t) n_quantities, 0.0), trial_b((size_t) n_quantities, 0.0);
-    long long moved_leaves_total = 0;
-    const long long max_moved_leaves = (long long) NTopleaves / 2LL + 1LL;
-    for(int pre_iter = 0; pre_iter < 64 && moved_leaves_total < max_moved_leaves; pre_iter++)
-    {
-        int bad_s = -1;
-        double bad_phi = 1.0e-12;
-        for(int s = 0; s < n_segments; s++)
-        {
-            const double sp = vec_phi(&seg_load[(size_t) s * (size_t) n_quantities]);
-            if(sp > bad_phi) {bad_phi = sp; bad_s = s;}
-        }
-        if(bad_s < 0) {break;}
-        const int len_s = s_end[(size_t) bad_s] - s_start[(size_t) bad_s] + 1;
-        if(len_s <= 1) {break;}
-        int best_dir = 0, best_k = 0;
-        double best_score = HUGE_VAL, best_bytes = HUGE_VAL;
-        for(int dir = -1; dir <= 1; dir += 2)
-        {
-            const int s_nb = bad_s + dir;
-            if(s_nb < 0 || s_nb >= n_segments) {continue;}
-            const int t_s = owner[(size_t) bad_s];
-            const int t_nb = owner[(size_t) s_nb];
-            const double *sl_s  = &seg_load[(size_t) bad_s * (size_t) n_quantities];
-            const double *sl_nb = &seg_load[(size_t) s_nb * (size_t) n_quantities];
-            const double *h_nb  = &held[(size_t) t_nb * (size_t) n_quantities];
-            const double nb_phi0 = vec_phi(sl_nb);
-            const double rank_nb_phi0 = vec_phi(h_nb);
-            std::fill(delta.begin(), delta.end(), 0.0);
-            double b_acc = 0.0;
-            const int k_max = std::min(len_s - 1, 256);
-            for(int k = 1; k <= k_max; k++)
-            {
-                const int leaf = (dir < 0) ? (s_start[(size_t) bad_s] + k - 1) : (s_end[(size_t) bad_s] - k + 1);
-                b_acc += leaf_bytes(leaf);
-                for(int q = 0; q < n_quantities; q++)
-                {
-                    delta[(size_t) q] += leaf_val(leaf, q);
-                    trial_a[(size_t) q] = sl_s[q] - delta[(size_t) q];
-                    trial_b[(size_t) q] = sl_nb[q] + delta[(size_t) q];
-                }
-                const double pa = vec_phi(trial_a.data());
-                const double pb = vec_phi(trial_b.data());
-                if(nb_phi0 <= 0.0 && pb > 0.0) {break;}
-                if(t_nb != t_s && rank_nb_phi0 <= 0.0)
-                {
-                    for(int q = 0; q < n_quantities; q++) {trial_b[(size_t) q] = h_nb[q] + delta[(size_t) q];}
-                    if(vec_phi(trial_b.data()) > 0.0) {break;}
-                }
-                const double d_phi = (bad_phi + nb_phi0) - (pa + pb);
-                if(d_phi > 1.0e-12)
-                {
-                    const double sc = b_acc / d_phi;
-                    if(sc < best_score || (sc == best_score && b_acc < best_bytes))
-                    {
-                        best_score = sc; best_bytes = b_acc; best_dir = dir; best_k = k;
-                    }
-                    if(pa <= 0.0) {break;}
-                }
-            }
-        }
-        if(best_k <= 0) {break;}
-        commit_single_hop(bad_s, best_dir, best_k);
-        moved_leaves_total += best_k;
-    }
-
-    /* Pass 1: strict Lyapunov potential Phi descent via 1-hop direct slides and bounded multi-hop chains. */
-    std::vector<double> phi((size_t) NTask, 0.0);
-    for(int t = 0; t < NTask; t++) {phi[(size_t) t] = vec_phi(&held[(size_t) t * (size_t) n_quantities]);}
-
-    constexpr int SLIDE_MAX_HOPS = 8;
-    constexpr int SLIDE_K_CAP_1HOP = 512;
-    constexpr int SLIDE_K_CAP_CHAIN = 256;
-    constexpr double PHI_EPS = 1.0e-12;
-    std::vector<double> chain_held((size_t)(SLIDE_MAX_HOPS + 1) * (size_t) n_quantities, 0.0);
-    std::vector<double> hop_best_delta((size_t) n_quantities, 0.0);
-    int hop_k_buf[SLIDE_MAX_HOPS];
-    int best_hop_k[SLIDE_MAX_HOPS];
-
-    for(int iter = 0; iter < 128 && moved_leaves_total < max_moved_leaves; iter++)
-    {
-        int t_w = -1;
-        double worst_phi = PHI_EPS;
-        for(int t = 0; t < NTask; t++)
-        {
-            if(phi[(size_t) t] > worst_phi) {worst_phi = phi[(size_t) t]; t_w = t;}
-        }
-        if(t_w < 0) {break;} /* All ranks satisfy exact 1.02x bounds and strict memory caps! */
-
-        /* Identify worst quantity q_w on rank t_w (used to guide chain target sizing). */
-        int q_w = 0;
-        double q_w_excess = -1.0;
-        const double *hw = &held[(size_t) t_w * (size_t) n_quantities];
-        for(int q = 0; q < n_quantities; q++)
-        {
-            if(inv_limit[(size_t) q] <= 0.0) {continue;}
-            const double r = hw[q] * inv_limit[(size_t) q] - 1.0;
-            if(r > q_w_excess) {q_w_excess = r; q_w = q;}
-        }
-        if(cap_part > 0.0 && (hw[1] / cap_part - 1.0) > q_w_excess) {q_w_excess = hw[1] / cap_part - 1.0; q_w = 1;}
-        if(cap_gas  > 0.0 && (hw[3] / cap_gas  - 1.0) > q_w_excess) {q_w_excess = hw[3] / cap_gas  - 1.0; q_w = 3;}
-
-        int best_s = -1, best_dir = 0, best_hops = 0;
-        double best_score = HUGE_VAL, best_bytes = HUGE_VAL;
-
-        /* 1-hop direct slides from every segment owned by t_w. */
-        const int *segs_w = &rank_segs[(size_t) t_w * (size_t) multipledomains];
-        for(int si = 0; si < multipledomains; si++)
-        {
-            const int s = segs_w[si];
-            const int len_s = s_end[(size_t) s] - s_start[(size_t) s] + 1;
-            if(len_s <= 1) {continue;}
-            for(int dir = -1; dir <= 1; dir += 2)
-            {
-                const int s_nb = s + dir;
-                if(s_nb < 0 || s_nb >= n_segments) {continue;}
-                const int t_nb = owner[(size_t) s_nb];
-                if(t_nb == t_w) {continue;}
-                const double *h_nb = &held[(size_t) t_nb * (size_t) n_quantities];
-                const bool nb_feas = (phi[(size_t) t_nb] <= 0.0);
-                std::fill(delta.begin(), delta.end(), 0.0);
-                double b_acc = 0.0;
-                const int k_max = std::min(len_s - 1, SLIDE_K_CAP_1HOP);
-                for(int k = 1; k <= k_max; k++)
-                {
-                    const int leaf = (dir < 0) ? (s_start[(size_t) s] + k - 1) : (s_end[(size_t) s] - k + 1);
-                    b_acc += leaf_bytes(leaf);
-                    for(int q = 0; q < n_quantities; q++)
-                    {
-                        delta[(size_t) q] += leaf_val(leaf, q);
-                        trial_a[(size_t) q] = hw[q]   - delta[(size_t) q];
-                        trial_b[(size_t) q] = h_nb[q] + delta[(size_t) q];
-                    }
-                    const double pa = vec_phi(trial_a.data());
-                    const double pb = vec_phi(trial_b.data());
-                    if(nb_feas && pb > 0.0) {break;}
-                    const double d_phi = (phi[(size_t) t_w] + phi[(size_t) t_nb]) - (pa + pb);
-                    if(d_phi > PHI_EPS)
-                    {
-                        const double sc = b_acc / d_phi;
-                        if(sc < best_score || (sc == best_score && b_acc < best_bytes))
-                        {
-                            best_score = sc; best_bytes = b_acc;
-                            best_s = s; best_dir = dir; best_hops = 1; best_hop_k[0] = k;
-                        }
-                        if(pa <= 0.0) {break;}
-                    }
-                }
-            }
-        }
-
-        /* Bounded multi-hop Peano chain search only when 1-hop made no progress on t_w. */
-        if(best_hops == 0)
-        {
-            const double qw_excess_amt = (q_w == 1 && cap_part > 0.0 && hw[1] > cap_part)
-                ? (hw[1] - cap_part)
-                : ((q_w == 3 && cap_gas > 0.0 && hw[3] > cap_gas)
-                   ? (hw[3] - cap_gas)
-                   : std::max(0.0, hw[q_w] - limit[(size_t) q_w]));
-
-            for(int si = 0; si < multipledomains; si++)
-            {
-                const int s0 = segs_w[si];
-                const int len0 = s_end[(size_t) s0] - s_start[(size_t) s0] + 1;
-                if(len0 <= 1) {continue;}
-                for(int dir = -1; dir <= 1; dir += 2)
-                {
-                    int chain_ranks[SLIDE_MAX_HOPS + 1];
-                    chain_ranks[0] = t_w;
-                    int dst_trials = 0;
-                    for(int h = 1; h <= SLIDE_MAX_HOPS && dst_trials < 2; h++)
-                    {
-                        const int sh = s0 + dir * h;
-                        if(sh < 0 || sh >= n_segments) {break;}
-                        const int th = owner[(size_t) sh];
-                        bool dup = false;
-                        for(int m = 0; m < h; m++) {if(chain_ranks[m] == th) {dup = true; break;}}
-                        if(dup) {break;}
-                        chain_ranks[h] = th;
-                        if(h < 2) {continue;}
-                        if(phi[(size_t) th] > 0.0) {continue;}
-                        const double *hth = &held[(size_t) th * (size_t) n_quantities];
-                        const double dst_headroom = (q_w == 1 && cap_part > 0.0)
-                            ? std::min(limit[(size_t) 1] - hth[1], cap_part - hth[1])
-                            : ((q_w == 3 && cap_gas > 0.0)
-                               ? std::min(limit[(size_t) 3] - hth[3], cap_gas - hth[3])
-                               : (limit[(size_t) q_w] - hth[q_w]));
-                        if(dst_headroom <= 1.0e-12) {continue;}
-                        dst_trials++;
-
-                        /* Copy initial held vectors of the h+1 distinct ranks into scratch. */
-                        for(int m = 0; m <= h; m++)
-                        {
-                            const double *src_h = &held[(size_t) chain_ranks[m] * (size_t) n_quantities];
-                            std::copy_n(src_h, n_quantities, &chain_held[(size_t) m * (size_t) n_quantities]);
-                        }
-                        const double target_push = std::min(qw_excess_amt, 0.9 * dst_headroom);
-                        if(target_push <= 0.0) {continue;}
-
-                        /* Hop 0: smallest boundary sliver from s0 -> s0 + dir achieving target_push in q_w. */
-                        std::fill(delta.begin(), delta.end(), 0.0);
-                        double chain_bytes = 0.0;
-                        int k0 = 0;
-                        const int k0_max = std::min(len0 - 1, SLIDE_K_CAP_CHAIN);
-                        for(int k = 1; k <= k0_max; k++)
-                        {
-                            const int leaf = (dir < 0) ? (s_start[(size_t) s0] + k - 1) : (s_end[(size_t) s0] - k + 1);
-                            chain_bytes += leaf_bytes(leaf);
-                            for(int q = 0; q < n_quantities; q++) {delta[(size_t) q] += leaf_val(leaf, q);}
-                            k0 = k;
-                            if(delta[(size_t) q_w] >= target_push) {break;}
-                        }
-                        if(k0 <= 0) {continue;}
-                        hop_k_buf[0] = k0;
-                        for(int q = 0; q < n_quantities; q++)
-                        {
-                            chain_held[(size_t) q] -= delta[(size_t) q];
-                            chain_held[(size_t) n_quantities + (size_t) q] += delta[(size_t) q];
-                        }
-
-                        /* Intermediate hops m = 1..h-1: choose k_m minimizing max normalized load across ALL q. */
-                        bool chain_ok = true;
-                        for(int m = 1; m < h; m++)
-                        {
-                            const int sm = s0 + dir * m;
-                            const int len_m = s_end[(size_t) sm] - s_start[(size_t) sm] + 1;
-                            if(len_m <= 1) {chain_ok = false; break;}
-                            double *hm = &chain_held[(size_t) m * (size_t) n_quantities];
-                            const bool m_was_feas = (phi[(size_t) chain_ranks[m]] <= 0.0);
-                            std::fill(delta.begin(), delta.end(), 0.0);
-                            int best_km = 0;
-                            double best_m_phi = HUGE_VAL, best_m_norm = HUGE_VAL, best_m_bytes = HUGE_VAL;
-                            double b_m = 0.0;
-                            const int km_max = std::min(len_m - 1, SLIDE_K_CAP_CHAIN);
-                            for(int k = 1; k <= km_max; k++)
-                            {
-                                const int leaf = (dir < 0) ? (s_start[(size_t) sm] + k - 1) : (s_end[(size_t) sm] - k + 1);
-                                b_m += leaf_bytes(leaf);
-                                for(int q = 0; q < n_quantities; q++)
-                                {
-                                    delta[(size_t) q] += leaf_val(leaf, q);
-                                    trial_a[(size_t) q] = hm[q] - delta[(size_t) q];
-                                }
-                                const double pm = vec_phi(trial_a.data());
-                                const double nm = vec_max_norm(trial_a.data());
-                                if(pm < best_m_phi - PHI_EPS ||
-                                   (std::abs(pm - best_m_phi) <= PHI_EPS &&
-                                    (nm < best_m_norm - 1.0e-12 || (std::abs(nm - best_m_norm) <= 1.0e-12 && b_m < best_m_bytes))))
-                                {
-                                    best_m_phi = pm; best_m_norm = nm; best_m_bytes = b_m; best_km = k;
-                                    std::copy_n(delta.data(), n_quantities, hop_best_delta.data());
-                                }
-                                if(pm <= 0.0 && nm <= 0.96) {break;}
-                            }
-                            if(best_km <= 0 || (m_was_feas && best_m_phi > 0.0)) {chain_ok = false; break;}
-                            hop_k_buf[m] = best_km;
-                            chain_bytes += best_m_bytes;
-                            double *hm_next = &chain_held[(size_t)(m + 1) * (size_t) n_quantities];
-                            for(int q = 0; q < n_quantities; q++)
-                            {
-                                hm[q]      -= hop_best_delta[(size_t) q];
-                                hm_next[q] += hop_best_delta[(size_t) q];
-                            }
-                        }
-                        if(!chain_ok) {continue;}
-                        const double p_dst = vec_phi(&chain_held[(size_t) h * (size_t) n_quantities]);
-                        if(p_dst > 0.0) {continue;}
-                        double phi_before = 0.0, phi_after = 0.0;
-                        for(int m = 0; m <= h; m++)
-                        {
-                            phi_before += phi[(size_t) chain_ranks[m]];
-                            phi_after  += vec_phi(&chain_held[(size_t) m * (size_t) n_quantities]);
-                        }
-                        const double d_phi = phi_before - phi_after;
-                        if(d_phi > PHI_EPS)
-                        {
-                            const double sc = chain_bytes / d_phi;
-                            if(sc < best_score || (sc == best_score && chain_bytes < best_bytes))
-                            {
-                                best_score = sc; best_bytes = chain_bytes;
-                                best_s = s0; best_dir = dir; best_hops = h;
-                                for(int m = 0; m < h; m++) {best_hop_k[m] = hop_k_buf[m];}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if(best_hops <= 0) {break;}
-        for(int m = 0; m < best_hops; m++)
-        {
-            const int sm = best_s + best_dir * m;
-            commit_single_hop(sm, best_dir, best_hop_k[m]);
-            moved_leaves_total += best_hop_k[m];
-            const int ta = owner[(size_t) sm];
-            const int tb = owner[(size_t)(sm + best_dir)];
-            phi[(size_t) ta] = vec_phi(&held[(size_t) ta * (size_t) n_quantities]);
-            phi[(size_t) tb] = vec_phi(&held[(size_t) tb * (size_t) n_quantities]);
-        }
-    }
-
-    /* Check if Pass 1 achieved full feasibility; if not, try a bounded Pass-2 swap finish on slid segments. */
-    double rem_phi = 0.0;
-    for(int t = 0; t < NTask; t++) {rem_phi += phi[(size_t) t];}
-    if(rem_phi > PHI_EPS)
-    {
-        bool all_segs_fit = true;
-        for(int s = 0; s < n_segments && all_segs_fit; s++)
-        {
-            if(vec_phi(&seg_load[(size_t) s * (size_t) n_quantities]) > PHI_EPS) {all_segs_fit = false;}
-        }
-        if(!all_segs_fit) {return false;}
-        std::vector<double> slide_bytes((size_t) n_segments, 0.0);
-        for(int s = 0; s < n_segments; s++)
-        {
-            slide_bytes[(size_t) s] = seg_load[(size_t) s * (size_t) n_quantities + 1] * p_bytes
-                                    + seg_load[(size_t) s * (size_t) n_quantities + 3] * g_bytes;
-        }
-        std::vector<int> swapped_owner;
-        if(!domain_targeted_keep_owners_solve(multipledomains, seg_load, n_quantities, bound, roundoff,
-                                              owner, owner, slide_bytes, swapped_owner, NULL, /*max_pair_evals_cap=*/80000LL))
-        {
-            return false;
-        }
-        owner.swap(swapped_owner);
-    }
-
-    out_start.swap(s_start);
-    out_end.swap(s_end);
-    out_owner.swap(owner);
-    return true;
-}
-
 /* Lightweight repartition locality preservation: tries (1) targeted swaps on the previous boundaries,
  * (2) locality-seeded ownership on the fresh and boundary-snapped splits, and
  * (3) bundle relabeling of the baseline fresh split. Candidate 1 and incumbent retention use the 4% band;
@@ -5018,7 +4520,6 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
         domain_keep_owners_diag_last_winner = winner;
         if(prev_kept) {domain_keep_owners_diag_prev_kept++;}
         else if(winner == KeepCand1) {domain_keep_owners_diag_cand1++;}
-        else if(winner == KeepCand1Slide) {domain_keep_owners_diag_cand1_slide++;}
         else if(winner == KeepCand2) {domain_keep_owners_diag_cand2++;}
         else if(winner == KeepCand3) {domain_keep_owners_diag_cand3++;}
         else if(winner == KeepCand1Repair) {domain_keep_owners_diag_cand1_rep++;}
@@ -5027,16 +4528,16 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
         else {domain_keep_owners_diag_fresh++;}
         if(ThisTask == 0 && (domain_keep_owners_diag_calls % 20ULL) == 0ULL)
         {
-            printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand1_slide=%llu cand2=%llu cand2_hung_win=%llu cand3=%llu fresh=%llu prev_kept=%llu"
+            printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand2=%llu cand2_hung_win=%llu cand3=%llu fresh=%llu prev_kept=%llu"
                    " cand1_rep=%llu cand2_pol=%llu cand2_snap=%llu"
                    " prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu"
-                   " total_mig_MB=%.3f cand1_mig_MB=%.3f cand1_slide_mig_MB=%.3f cand2_mig_MB=%.3f cand1_rep_mig_MB=%.3f cand2_pol_mig_MB=%.3f cand2_snap_mig_MB=%.3f"
+                   " total_mig_MB=%.3f cand1_mig_MB=%.3f cand2_mig_MB=%.3f cand1_rep_mig_MB=%.3f cand2_pol_mig_MB=%.3f cand2_snap_mig_MB=%.3f"
                    " cand1_fail_qty=(grav=%llu,part=%llu,hydro=%llu,gas=%llu,subcycle=%llu,mem=%llu)"
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
                    " sub_hist=%llu/%llu"
 #endif
                    "\n",
-                   domain_keep_owners_diag_calls, domain_keep_owners_diag_cand1, domain_keep_owners_diag_cand1_slide,
+                   domain_keep_owners_diag_calls, domain_keep_owners_diag_cand1,
                    domain_keep_owners_diag_cand2, domain_keep_owners_diag_cand2_hung_win, domain_keep_owners_diag_cand3,
                    domain_keep_owners_diag_fresh, domain_keep_owners_diag_prev_kept,
                    domain_keep_owners_diag_cand1_rep, domain_keep_owners_diag_cand2_pol, domain_keep_owners_diag_cand2_snap,
@@ -5044,7 +4545,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    g_domain_phase_diag.sumcost, g_domain_phase_diag.split, g_domain_phase_diag.exch,
                    g_domain_phase_diag.post_ph, domain_keep_owners_diag_cand2_infeas,
                    domain_keep_owners_diag_cand2_move15, g_domain_phase_diag.total_mig_mb,
-                   g_domain_phase_diag.cand1_mig_mb, g_domain_phase_diag.cand1_slide_mig_mb,
+                   g_domain_phase_diag.cand1_mig_mb,
                    g_domain_phase_diag.cand2_mig_mb, g_domain_phase_diag.cand1_rep_mig_mb,
                    g_domain_phase_diag.cand2_pol_mig_mb, g_domain_phase_diag.cand2_snap_mig_mb,
                    cand1_fail_qty[0], cand1_fail_qty[1], cand1_fail_qty[2], cand1_fail_qty[3],
@@ -5056,7 +4557,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu direct_ok=%llu direct_rounds=%llu win_mb=%d direct_GB=%.3f"
                    " fb_dev=%llu fb_ord=%llu fb_win=%llu fb_park=%llu fb_r0=%llu fb_reuse=%llu"
                    " | post_tree=%.3f post_pref=%.3f post_tb=%.3f post_lay=%.3f"
-                   " | split_c1=%.3f split_c1_solve=%.3f split_c1s=%.3f split_c2=%.3f split_c3=%.3f split_eval=%.3f split_c1r=%.3f split_c2p=%.3f"
+                   " | split_c1=%.3f split_c1_solve=%.3f split_c2=%.3f split_c3=%.3f split_eval=%.3f split_c1r=%.3f split_c2p=%.3f"
                    " | refine_s=%.3f fresh_s=%.3f"
                    " | exch_post=%.3f exch_wait=%.3f credit_wait=%.3f gpu_encode=%.3f gpu_decode=%.3f"
                    " | gpu_cost_ok=%llu gpu_sumcost_ok=%llu leaf_host_fb=%llu\n",
@@ -5067,7 +4568,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    g_domain_phase_diag.fb_win, g_domain_phase_diag.fb_park, g_domain_phase_diag.fb_r0,
                    g_domain_phase_diag.fb_reuse, g_domain_phase_diag.post_tree, g_domain_phase_diag.post_pref,
                    g_domain_phase_diag.post_tb, g_domain_phase_diag.post_lay,
-                   g_domain_phase_diag.split_c1, g_domain_phase_diag.split_c1_solve, g_domain_phase_diag.split_c1s,
+                   g_domain_phase_diag.split_c1, g_domain_phase_diag.split_c1_solve,
                    g_domain_phase_diag.split_c2, g_domain_phase_diag.split_c3, g_domain_phase_diag.split_eval,
                    g_domain_phase_diag.split_c1r, g_domain_phase_diag.split_c2p,
                    g_domain_phase_diag.refine_s, g_domain_phase_diag.fresh_s,
@@ -5087,7 +4588,6 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     std::vector<int> cand1_rep_owner, cand1_rep_map, cand2_pol_owner, cand2_pol_map;
     std::vector<int> cand2_relabel_owner, cand2_relabel_map;
     std::vector<int> snapped_start, snapped_end, cand2_snap_owner, cand2_snap_map;
-    std::vector<int> slide_start, slide_end, cand1_slide_owner, cand1_slide_map;
     bool cand2_used_hungarian = false;
     const bool time_split = ThisTask == 0;
     int alloc_ok = (g_local_leaf_counts_valid && g_local_leaf_counts && g_local_leaf_counts_n == NTopleaves) ? 1 : 0;
@@ -5119,8 +4619,6 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             const long long p_bytes = sizeof(struct particle_data) + sizeof(peanokey);
             const long long g_bytes = sizeof(struct gas_cell_data);
             int have_cand1 = 0;
-            int have_cand1_slide = 0;
-            bool slide_low_churn = false;
 
             /* Candidate 1: previous segment boundaries, targeted swaps from prev_owner. */
             if(prev_valid)
@@ -5139,7 +4637,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                                                          prev_owner_vec);
                 /* Fast infeasibility pre-check: if any single frozen segment already violates
                  * incumbent_bound + incumbent_roundoff, no whole-segment swap can fix it; skip
-                 * the 400k-eval frozen solver and go straight to Cand1Slide. */
+                 * the 400k-eval frozen solver and go straight to Cand2/fresh. */
                 int single_seg_fail_q = -1;
                 for(int s = 0; s < n_segments && single_seg_fail_q < 0; s++)
                 {
@@ -5198,61 +4696,8 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     if(time_split) {g_domain_phase_diag.split_c1r += timediff(repair_t0, my_second());}
                 }
                 current_memory_safe = current_memory_safe && prev_bounds_ok;
-                /* Release Candidate 1 segment table before slide/fresh so only one table is live. */
+                /* Release Candidate 1 segment table before fresh so only one table is live. */
                 std::vector<double>().swap(seg_tbl);
-
-                /* Candidate 1-Slide (OTH-05): local Peano boundary-slide repair verified against the exact
-                 * fresh 1.02x fair-share bounds (bound/roundoff). Run whenever frozen Cand1 failed OR swapped
-                 * segments (where boundary slivers can migrate far fewer bytes than whole-segment swaps). */
-                int c1_swapped = 0;
-                if(have_cand1)
-                {
-                    for(int s = 0; s < n_segments; s++) {if(cand1_owner[s] != prev_owner[s]) {c1_swapped++;}}
-                }
-                if((!have_cand1 || c1_swapped > 0) && prev_leaf_owner)
-                {
-                    const double slide_t0 = time_split ? my_second() : 0.0;
-                    if(domain_slide_keep_owners_boundaries(multipledomains, prev_start, prev_end, prev_owner_vec,
-                                                           n_quantities, base_quantities, has_subcycle,
-                                                           bound, roundoff, slide_start, slide_end, cand1_slide_owner))
-                    {
-                        std::vector<double> slide_tbl;
-                        domain_keep_owners_fill_seg_table(n_segments, slide_start.data(), slide_end.data(),
-                                                          n_quantities, base_quantities, has_subcycle, slide_tbl);
-                        domain_build_verified_segment_map(multipledomains, slide_start.data(), slide_end.data(),
-                                                          slide_tbl, n_quantities, bound, roundoff,
-                                                          cand1_slide_owner, cand1_slide_map);
-                        if(!cand1_slide_map.empty())
-                        {
-                            have_cand1_slide = 1;
-                            /* Deterministic moved-byte fraction & work-prefix drift gauge (P1-4): allow skipping
-                             * expensive fresh candidates only when Cand1Slide both migrated <= 15% of bytes AND
-                             * stayed within a bounded work-prefix drift of fresh_start. */
-                            double tot_b = 0.0, mov_b = 0.0;
-                            double fac_w = 0.0, fac_l = 0.0, fac_g = 0.0;
-                            domain_work_split_factors(NTopleaves, fac_w, fac_l, fac_g);
-                            std::vector<double> cum_w((size_t) NTopleaves + 1, 0.0);
-                            for(int leaf = 0; leaf < NTopleaves; leaf++)
-                            {
-                                const double lb = (double) domainCount[leaf] * p_bytes + (double) domainCountGas[leaf] * g_bytes;
-                                tot_b += lb;
-                                if(cand1_slide_map[(size_t) leaf] != prev_leaf_owner[leaf]) {mov_b += lb;}
-                                cum_w[(size_t) leaf + 1] = cum_w[(size_t) leaf]
-                                    + (fac_w * domainWork[leaf] + fac_l * domainCount[leaf] + fac_g * domainWorkGas[leaf]);
-                            }
-                            double drift_sum = 0.0;
-                            for(int s = 0; s < n_segments; s++)
-                            {
-                                drift_sum += std::abs(cum_w[(size_t) slide_start[(size_t) s]] - cum_w[(size_t) fresh_start[s]]);
-                            }
-                            const double moved_frac = (tot_b > 0.0) ? (mov_b / tot_b) : 0.0;
-                            /* cum_w spans [0, 1] across all n_segments, so average <= 0.25 of a fair segment
-                             * (width 1/n_segments) across all boundaries corresponds to drift_sum <= 0.25 (P1-2). */
-                            slide_low_churn = (moved_frac <= 0.15) && (drift_sum <= 0.25);
-                        }
-                    }
-                    if(time_split) {g_domain_phase_diag.split_c1s += timediff(slide_t0, my_second());}
-                }
             }
 
             int moved_segments = 0;
@@ -5261,7 +4706,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 for(int s = 0; s < n_segments; s++) {if(cand1_owner[s] != prev_owner[s]) {moved_segments++;}}
             }
             const bool cand1_moved15 = 20LL * moved_segments > 3LL * n_segments;
-            const bool run_fresh_candidates = (!have_cand1 || cand1_moved15) && !(have_cand1_slide && slide_low_churn);
+            const bool run_fresh_candidates = (!have_cand1 || cand1_moved15);
             if(time_split) {g_domain_phase_diag.split_c1 += timediff(c1_t0, my_second());}
             /* Candidate 2: fresh segment boundaries seeded from previous leaf ownership (zero extra MPI).
              * Run when Candidate 1 failed or swapped >15% of segments. */
@@ -5448,11 +4893,10 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     if(!all_ok) {report_domain_keep_diag(KeepFresh, 0); return 0;}
 
     const int has1 = !cand1_map.empty() ? 1 : 0;
-    const int has1_slide = !cand1_slide_map.empty() ? 1 : 0;
     const int has2 = !cand2_map.empty() ? 1 : 0;
     const int has3 = !cand3_map.empty() ? 1 : 0;
     const int has_prev = (prev_valid && current_memory_safe && prev_leaf_owner != NULL) ? 1 : 0;
-    if(!has1 && !has1_slide && !has2 && !has3 && !has_prev && cand1_rep_map.empty() && cand2_snap_map.empty())
+    if(!has1 && !has2 && !has3 && !has_prev && cand1_rep_map.empty() && cand2_snap_map.empty())
     {
         report_domain_keep_diag(KeepFresh, 0);
         return 0;
@@ -5462,12 +4906,11 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
 
     /* Measure all fresh variants together because
      * the previous-owner overlap only approximates current residence. */
-    enum {FreshMap, Cand1Map, Cand1SlideMap, Cand2Map, Cand2RelabelMap, Cand3Map, PrevMap, Cand1RepairMap, Cand2PolishMap, Cand2SnapMap, MapCount};
+    enum {FreshMap, Cand1Map, Cand2Map, Cand2RelabelMap, Cand3Map, PrevMap, Cand1RepairMap, Cand2PolishMap, Cand2SnapMap, MapCount};
     static_assert(MapCount <= DOMAIN_EXPORT_MAPS, "export map capacity");
     const int *maps[MapCount] = {
         DomainTask,
         has1 ? cand1_map.data() : NULL,
-        has1_slide ? cand1_slide_map.data() : NULL,
         has2 ? cand2_map.data() : NULL,
         cand2_relabel_map.empty() ? NULL : cand2_relabel_map.data(),
         has3 ? cand3_map.data() : NULL,
@@ -5480,7 +4923,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     domain_measure_export_bytes_multi(MapCount, maps, gbytes);
 
     auto winner_map_index = FreshMap;
-    for(const auto candidate : {Cand1Map, Cand1SlideMap, Cand2Map, Cand2RelabelMap, Cand3Map, Cand1RepairMap, Cand2PolishMap, Cand2SnapMap})
+    for(const auto candidate : {Cand1Map, Cand2Map, Cand2RelabelMap, Cand3Map, Cand1RepairMap, Cand2PolishMap, Cand2SnapMap})
     {
         if(maps[candidate] && gbytes[candidate] < gbytes[winner_map_index]) {winner_map_index = candidate;}
     }
@@ -5514,13 +4957,6 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             if(domain_install_verified_candidate(multipledomains, prev_start, prev_end, owner, 1))
             {
                 winner = repaired ? KeepCand1Repair : KeepCand1;
-            }
-        }
-        else if(winner_map_index == Cand1SlideMap)
-        {
-            if(domain_install_verified_candidate(multipledomains, slide_start.data(), slide_end.data(), cand1_slide_owner, 0))
-            {
-                winner = KeepCand1Slide;
             }
         }
         else if(winner_map_index == Cand2SnapMap)
