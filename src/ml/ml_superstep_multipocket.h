@@ -84,6 +84,7 @@ struct CfPocketCtx {
     double                       pending_signed_alpha = 0.0;
     double                       pending_rel_de = 0.0;
     double                       pending_shadow_rel_err = 0.0;
+    double                       shadow_verified_dt = 0.0; /* max dt_w verified against converged Mode 2 KDK for current cal_epoch */
     double                       cum_abs_alpha = 0.0;
     double                       cum_signed_alpha = 0.0;
     double                       cum_sq_alpha = 0.0;
@@ -536,7 +537,7 @@ static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, 
 {
     for(int d = 0; d < 3; d++) {
         double xp = o.x1[d];
-#ifdef BOX_PERIODIC
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
         const double bL = (d == 0) ? (double)boxSize_X : ((d == 1) ? (double)boxSize_Y : (double)boxSize_Z);
         if(bL > 0.0) {
             xp = std::fmod(xp, bL);
@@ -1503,15 +1504,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         while(b_cut > glob_min_in + 1 &&
               ((All.Ti_Current % (1LL << b_cut)) != 0 ||
                All.Ti_Current + (1LL << b_cut) > ti_cap ||
-#ifdef PMGRID
-               (All.PM_Ti_endstep > All.Ti_Current && All.Ti_Current + (1LL << b_cut) >= All.PM_Ti_endstep) ||
-#endif
                (All.MaxSizeTimestep > 0.0 && ((double)(1LL << b_cut) * All.Timebase_interval) > All.MaxSizeTimestep * (1.0 + 1.0e-9)))) {
             b_cut--;
         }
-#ifdef PMGRID
-        if(All.PM_Ti_endstep <= All.Ti_Current || All.Ti_Current + (1LL << b_cut) >= All.PM_Ti_endstep) {continue;}
-#endif
         if(b_cut <= glob_min_in + 1) {continue;}
 
         double dt_w = (double)(1LL << b_cut) * All.Timebase_interval;
@@ -1642,6 +1637,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             if(!pc.cal_cohort_keys.empty() && cf_key_overlap_frac(glob_keys_sorted, pc.cal_cohort_keys) < 0.50) {
                 pc.cal_epoch++;
                 pc.cal_attempts        = 0;
+                pc.shadow_verified_dt  = 0.0;
                 pc.cal_cohort_keys     = glob_keys_sorted;
                 pc.cum_abs_alpha       = 0.0;
                 pc.cum_signed_alpha    = 0.0;
@@ -1744,7 +1740,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             glob_keys_sorted, (int64_t)All.Ti_Current, ti_cooldown,
             0.0, budget_cap, has_gas_b, mode);
         if(pre_r != CF_ALPHA_OK) {
-            if(mode == 1 && cf_alpha_reason_recoverable(pre_r)) {pc.cal_epoch++;}
+            if(mode == 1 && cf_alpha_reason_recoverable(pre_r)) {pc.cal_epoch++; pc.shadow_verified_dt = 0.0;}
             charge_exit_ms();
             continue;
         }
@@ -1807,6 +1803,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             pc.stat_rejected++;
             if(mode == 1 && cf_decide_recal_on_reject(hit_jitter_or_gas, hit_headroom, pc.headroom_recal_used)) {
                 pc.cal_epoch++;
+                pc.shadow_verified_dt = 0.0;
             }
             continue;
         }
@@ -1823,66 +1820,43 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.last_jump_bins         = b_cut - glob_min_in;
 
         if(mode == 1) {
-            MlDeployRegionStatus st{};
-            (void)ml_deploy_sync_readiness(MPI_COMM_WORLD, pc.region_id, topo_ep);
-            if(ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_SHADOW_VERIFY) {
-                /* Require a valid converged Mode 2 KDK reference for shadow admission (NEVER fall back
-                 * to Mode 3 zero-residual). If Mode 2 rejects dt_w, step down b_sh to a shorter
-                 * synchronized horizon and evaluate BOTH Mode 1 and Mode 2 at matched dt_sh. */
+            auto run_mode2_shadow_compare = [&](double dt_cmp, const std::vector<MlCfMemberState> &st_cmp,
+                                                const std::vector<MlCfMemberOut> &m1_cmp,
+                                                const std::vector<double> &ub_cmp,
+                                                const std::vector<double> &duc_cmp,
+                                                double &sh_err_out) -> bool {
                 std::vector<MlCfMemberOut> ref_out(loc_idx.size());
-                std::vector<MlCfMemberOut> m1_sh_out = pc.proposed_out;
-                int b_sh = b_cut;
-                double dt_sh = dt_w;
-                bool ref_ok = false;
                 const auto t_sh0 = std::chrono::steady_clock::now();
-                for(int sh_try = 0; sh_try < 5 && b_sh >= glob_min_in + 2; sh_try++) {
-                    dt_sh = (double)(1LL << b_sh) * All.Timebase_interval;
-                    if(sh_try > 0) {
-                        mark_bndry_for_dt(dt_sh);
-                        if(!eval_cool_baseline(dt_sh)) {b_sh--; continue;}
-                        if(!ml_op_core_flow_propose_collective(
-                               MPI_COMM_WORLD, /*mode=*/1, pm, dt_sh,
-                               loc_states.data(), (int)loc_states.size(),
-                               pm.has_gas ? loc_ub.data() : nullptr,
-                               pm.has_gas ? loc_duc.data() : nullptr,
-                               m1_sh_out.data(), nullptr, nullptr, nullptr)) {
-                            b_sh--;
-                            continue;
-                        }
-                    }
-                    ref_ok = ml_op_core_flow_propose_collective(
-                        MPI_COMM_WORLD, /*mode=*/2, pm, dt_sh,
-                        loc_states.data(), (int)loc_states.size(),
-                        pm.has_gas ? loc_ub.data() : nullptr,
-                        pm.has_gas ? loc_duc.data() : nullptr,
-                        ref_out.data(), nullptr, nullptr, nullptr);
-                    if(ref_ok) {break;}
-                    b_sh--;
-                }
+                const bool ref_ok = ml_op_core_flow_propose_collective(
+                    MPI_COMM_WORLD, /*mode=*/2, pm, dt_cmp,
+                    st_cmp.data(), (int)st_cmp.size(),
+                    pm.has_gas ? ub_cmp.data() : nullptr,
+                    pm.has_gas ? duc_cmp.data() : nullptr,
+                    ref_out.data(), nullptr, nullptr, nullptr);
                 const double sh_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_sh0).count();
                 pc.stat_overhead_ms += sh_ms;
                 disc_sub_ms         += sh_ms;
                 pc.acc_overhead_ms  += sh_ms;
-                double loc_s6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; /* x2, v2, u2, r2, n_all, n_gas */
+                double loc_s6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
                 if(ref_ok) {
                     const double r_norm = std::max(1.0e-6, pm.r_cut);
-                    const double v_norm = std::max(1.0e-6, cf_compute_v_scale_collective(loc_states, pm));
+                    const double v_norm = std::max(1.0e-6, cf_compute_v_scale_collective(st_cmp, pm));
                     for(size_t k = 0; k < loc_idx.size(); k++) {
-                        double dx = m1_sh_out[k].x1[0] - ref_out[k].x1[0];
-                        double dy = m1_sh_out[k].x1[1] - ref_out[k].x1[1];
-                        double dz = m1_sh_out[k].x1[2] - ref_out[k].x1[2];
+                        double dx = m1_cmp[k].x1[0] - ref_out[k].x1[0];
+                        double dy = m1_cmp[k].x1[1] - ref_out[k].x1[1];
+                        double dz = m1_cmp[k].x1[2] - ref_out[k].x1[2];
                         cf_wrap_delta(dx, dy, dz);
-                        const double dvx = m1_sh_out[k].v1[0] - ref_out[k].v1[0];
-                        const double dvy = m1_sh_out[k].v1[1] - ref_out[k].v1[1];
-                        const double dvz = m1_sh_out[k].v1[2] - ref_out[k].v1[2];
+                        const double dvx = m1_cmp[k].v1[0] - ref_out[k].v1[0];
+                        const double dvy = m1_cmp[k].v1[1] - ref_out[k].v1[1];
+                        const double dvz = m1_cmp[k].v1[2] - ref_out[k].v1[2];
                         loc_s6[0] += (dx*dx + dy*dy + dz*dz) / (r_norm * r_norm);
                         loc_s6[1] += (dvx*dvx + dvy*dvy + dvz*dvz) / (v_norm * v_norm);
                         loc_s6[4] += 1.0;
-                        if(loc_states[k].is_gas) {
+                        if(st_cmp[k].is_gas) {
                             const double u_ref = std::max(pm.u_min, ref_out[k].u1);
-                            const double eu = (m1_sh_out[k].u1 - ref_out[k].u1) / u_ref;
-                            const double er = std::log(std::max(1.0e-30, m1_sh_out[k].rho1) /
+                            const double eu = (m1_cmp[k].u1 - ref_out[k].u1) / u_ref;
+                            const double er = std::log(std::max(1.0e-30, m1_cmp[k].rho1) /
                                                        std::max(1.0e-30, ref_out[k].rho1));
                             loc_s6[2] += eu * eu;
                             loc_s6[3] += er * er;
@@ -1892,27 +1866,89 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
                 double glob_s6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
                 MPI_Allreduce(loc_s6, glob_s6, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-                double sh_err = 1.0;
+                sh_err_out = 1.0;
                 if(ref_ok && glob_s6[4] > 0.0) {
                     const double ex = std::sqrt(glob_s6[0] / glob_s6[4]);
                     const double ev = std::sqrt(glob_s6[1] / glob_s6[4]);
                     const double eu = (glob_s6[5] > 0.0) ? std::sqrt(glob_s6[2] / glob_s6[5]) : 0.0;
                     const double er = (glob_s6[5] > 0.0) ? std::sqrt(glob_s6[3] / glob_s6[5]) : 0.0;
-                    sh_err = std::max({ex, ev, eu, er});
+                    sh_err_out = std::max({ex, ev, eu, er});
+                    return true;
+                }
+                return false;
+            };
+
+            MlDeployRegionStatus st{};
+            (void)ml_deploy_sync_readiness(MPI_COMM_WORLD, pc.region_id, topo_ep);
+            if(ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_SHADOW_VERIFY) {
+                /* Require a valid converged Mode 2 KDK reference for shadow admission (NEVER fall back
+                 * to Mode 3 zero-residual). Commit the EXACT proposal & horizon dt_sh that passed! */
+                std::vector<MlCfMemberOut> m1_sh_out = pc.proposed_out;
+                int b_sh = b_cut;
+                double dt_sh = dt_w;
+                double sh_signed_a = accepted_signed_alpha;
+                double sh_rel_de   = accepted_rel_de;
+                double sh_err      = 1.0;
+                bool ref_ok        = false;
+                for(int sh_try = 0; sh_try < 5 && b_sh >= glob_min_in + 2; sh_try++) {
+                    dt_sh = (double)(1LL << b_sh) * All.Timebase_interval;
+                    if(sh_try > 0) {
+                        mark_bndry_for_dt(dt_sh);
+                        if(!eval_cool_baseline(dt_sh)) {b_sh--; continue;}
+                        double sa_t = 0.0, rd_t = 0.0;
+                        if(!ml_op_core_flow_propose_collective(
+                               MPI_COMM_WORLD, /*mode=*/1, pm, dt_sh,
+                               loc_states.data(), (int)loc_states.size(),
+                               pm.has_gas ? loc_ub.data() : nullptr,
+                               pm.has_gas ? loc_duc.data() : nullptr,
+                               m1_sh_out.data(), nullptr, &sa_t, &rd_t)) {
+                            b_sh--;
+                            continue;
+                        }
+                        double g2[2] = {sa_t, rd_t};
+                        MPI_Bcast(g2, 2, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+                        sh_signed_a = g2[0];
+                        sh_rel_de   = g2[1];
+                    }
+                    ref_ok = run_mode2_shadow_compare(dt_sh, loc_states, m1_sh_out, loc_ub, loc_duc, sh_err);
+                    if(ref_ok) {break;}
+                    b_sh--;
+                }
+                if(ref_ok && b_sh != b_cut) {
+                    /* Adopt the EXACT shorter horizon & proposal that Mode 2 validated (never promote unverified dt_w!) */
+                    b_cut                   = b_sh;
+                    dt_w                    = dt_sh;
+                    pc.open_dt_phys         = dt_sh;
+                    pc.open_ti_end          = (int64_t)All.Ti_Current + (1LL << b_sh);
+                    pc.open_states          = loc_states;
+                    pc.proposed_out         = m1_sh_out;
+                    pc.proposed_ne          = loc_ne;
+                    pc.pending_signed_alpha = sh_signed_a;
+                    pc.pending_rel_de       = sh_rel_de;
+                    pc.last_jump_bins       = b_sh - glob_min_in;
                 }
                 pc.pending_shadow_rel_err = sh_err;
-                /* Use matched shadow horizon dt_sh and m1_sh_out for shadow step validation */
-                const double saved_dt_phys = pc.open_dt_phys;
-                pc.open_dt_phys = dt_sh;
-                pc.proposed_out.swap(m1_sh_out);
                 (void)ml_deploy_shadow_step_raw(MPI_COMM_WORLD, pc.region_id,
                                                 pc.member_keys.data(), (int)pc.member_keys.size(),
-                                                dt_sh, topo_ep, nullptr, true);
-                pc.proposed_out.swap(m1_sh_out);
-                pc.open_dt_phys = saved_dt_phys;
+                                                pc.open_dt_phys, topo_ep, nullptr, true);
+                if(ref_ok && ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_READY) {
+                    pc.shadow_verified_dt = pc.open_dt_phys;
+                }
             }
             if(!ml_deploy_get_region_status(pc.region_id, st) || st.state != ML_DEPLOY_READY) {
                 continue; /* shadow step already consumed acc_overhead_ms if it ran; zero double-charge */
+            }
+            /* Require a matched Mode 2 comparison before ever extending beyond shadow_verified_dt! */
+            if(pc.open_dt_phys > pc.shadow_verified_dt * (1.0 + 1.0e-9)) {
+                double ext_err = 1.0;
+                const bool ext_ok = run_mode2_shadow_compare(
+                    pc.open_dt_phys, pc.open_states, pc.proposed_out, loc_ub, loc_duc, ext_err);
+                if(!ext_ok || !(ext_err <= 2.0e-1)) {
+                    pc.stat_rejected++;
+                    continue;
+                }
+                pc.shadow_verified_dt     = pc.open_dt_phys;
+                pc.pending_shadow_rel_err = ext_err;
             }
             /* Always invoke collective ml_deploy_global_vote across all ranks even if begin_window_raw
              * or propose vetoed rank-locally (prevents MPI collective deadlock and clears in_proposing). */
@@ -2058,12 +2094,31 @@ static void cf_before_discrete_event(int event_kind)
         if(!pc.window_open) {continue;}
         int loc_ov = (event_kind == ML_SS_EVENT_SINK_SPAWN) ? 1 : 0;
         if(!loc_ov) {
+            /* Build live drifted member envelope (immune to bulk COM drift along chord trajectories!) */
+            const double dt_el = std::max(0.0, (double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval);
+            const double xc_now[3] = {
+                pc.meta.x_com[0] + pc.meta.v_com[0] * dt_el + 0.5 * pc.meta.a_com[0] * dt_el * dt_el,
+                pc.meta.x_com[1] + pc.meta.v_com[1] * dt_el + 0.5 * pc.meta.a_com[1] * dt_el * dt_el,
+                pc.meta.x_com[2] + pc.meta.v_com[2] * dt_el + 0.5 * pc.meta.a_com[2] * dt_el * dt_el
+            };
+            double loc_r_env = 0.0;
+            for(int idx : pc.member_indices) {
+                if(idx < 0 || idx >= NumPart || !(P[idx].Mass > 0.0)) {continue;}
+                double pm_c[3];
+                cf_current_pos(idx, pm_c);
+                const double hm = std::max((double)P[idx].KernelRadius, (double)ForceSoftening_KernelRadius(idx));
+                const double re = cf_wrapped_dist(pm_c, xc_now) + hm;
+                if(re > loc_r_env) {loc_r_env = re;}
+            }
+            double glob_r_env = 0.0;
+            MPI_Allreduce(&loc_r_env, &glob_r_env, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
             for(int i : ActiveParticleList) {
                 if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
                 if((size_t)i < pc.is_inflight.size() && pc.is_inflight[(size_t)i]) {loc_ov = 1; break;}
-                const double pi[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
-                const double r_ev  = 2.0 * std::max((double)P[i].KernelRadius, (double)ForceSoftening_KernelRadius(i));
-                if(cf_wrapped_dist(pi, pc.meta.x_com) <= pc.meta.r_cut + r_ev) {loc_ov = 1; break;}
+                double pi[3];
+                cf_current_pos(i, pi);
+                const double r_ev = 2.0 * std::max((double)P[i].KernelRadius, (double)ForceSoftening_KernelRadius(i));
+                if(cf_wrapped_dist(pi, xc_now) <= glob_r_env + r_ev) {loc_ov = 1; break;}
             }
         }
         int glob_ov = 0;

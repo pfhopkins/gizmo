@@ -8408,6 +8408,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     try_open_primary_orbital();
     } /* !g_ss_ctx.window_open */
 
+#ifndef PMGRID
     /* Concurrent geometry-agnostic 3D core-flow spatial-grid sync & multi-pocket discovery */
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
@@ -8426,6 +8427,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         }
     }
+#endif
 #endif
 }
 
@@ -10924,11 +10926,19 @@ void ml_superstep_after_domain_decomp(void)
     g_ss_ctx.cached_hydro_dtu.clear();
 
     /* Refresh core-flow spatial index during this existing full-particle domain-decomp phase
+     * (only when core-flow is eligible: !PMGRID, pot_kind==0, non-comoving, stage41_admission_allowed)
      * AND remap any armed core-flow closing/cooling masks BEFORE the primary recovery branch can return! */
+#ifndef PMGRID
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
-        ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
+        ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
+        cf_s41.comoving   = false;
+        cf_s41.any_wakeup = false;
+        if(ml_ss_mp::stage41_admission_allowed(cf_s41)) {
+            ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
+        }
     }
+#endif
     {
         const bool cf_has_supp = ml_ss_mp_coord::cf_has_any_post_decomp_suppression_global(MPI_COMM_WORLD);
         if(cf_has_supp) {

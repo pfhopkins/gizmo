@@ -837,10 +837,13 @@ static void ml_rt_hook_on_guard_fallback(void *ctx_ptr, bool was_warm)
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
     ctx->stat_guard_fallbacks++;
     if(was_warm) {
-        ctx->rejected_gen   = ctx->verified_gen;
-        ctx->published      = 0;
-        ctx->validated_xwin = 0;
-        ctx->win_used_warm  = false;
+        ctx->rejected_gen      = ctx->verified_gen;
+        ctx->published         = 0;
+        ctx->validated_xwin    = 0;
+        ctx->win_used_warm     = false;
+        ctx->win_warm_disabled = true;
+        ctx->win_pred_fresh    = false;
+        ctx->release_win_lease();
     }
 }
 
@@ -1036,7 +1039,10 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
     /* 2. End-to-end async Engine 1 DAG submit -> idle pump -> collective publish
      *    -> zero-copy device lease parity + negative-control bad-model RMSE rejection */
     if(!ml_engine_alloc_generic_pools()) {ok = 0;}
-    if(ok) {
+    int ok_pre_all = 0;
+    MPI_Allreduce(&ok, &ok_pre_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!ok_pre_all) {ok = 0;}
+    if(ok_pre_all) {
         constexpr int N_SYN = 512;
         std::vector<double> X_syn((size_t)N_SYN * (size_t)ML_RT_NN_IN, 0.0);
         std::vector<double> Y_syn((size_t)N_SYN, 0.0);
