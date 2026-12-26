@@ -734,8 +734,10 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
         ms.is_gas      = 1;
         ms.rho         = std::max(1.0e-30, (double)CellP[i].Density);
         ms.u           = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
-        ms.dtu_hyd     = ss_lookup_pre_cool_hydro_dtu(i);
-        ms.dtu_hyd_raw = ss_lookup_pre_cool_hydro_dtu_raw(i);
+        ms.dtu_hyd           = ss_lookup_pre_cool_hydro_dtu(i);
+        ms.dtu_hyd_raw       = ss_lookup_pre_cool_hydro_dtu_raw(i);
+        ms.etot_hyd_rate     = ss_lookup_pre_cool_hydro_etot_rate(i);
+        ms.has_etot_hyd_rate = 1;
         ms.cs      = std::sqrt(std::max(1.0e-30, (CF_GAS_GAMMA - 1.0) * CF_GAS_GAMMA * ms.u));
 #ifdef COOLING
         ms.ne      = std::max(0.0, (double)CellP[i].Ne);
@@ -1161,13 +1163,10 @@ static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_int
         for(const auto &s0 : pc.open_states) {
             if(!s0.is_gas) {continue;}
             const double m = s0.mass;
-            const double vrx = s0.v[0] - pc.meta.v_com[0];
-            const double vry = s0.v[1] - pc.meta.v_com[1];
-            const double vrz = s0.v[2] - pc.meta.v_com[2];
             loc_fe[0] += m * s0.a_hyd[0];
             loc_fe[1] += m * s0.a_hyd[1];
             loc_fe[2] += m * s0.a_hyd[2];
-            loc_fe[3] += m * (s0.a_hyd[0]*vrx + s0.a_hyd[1]*vry + s0.a_hyd[2]*vrz + s0.dtu_hyd_raw);
+            loc_fe[3] += m * ml_cf_com_bndry_power_rate(s0, pc.meta.v_com[0], pc.meta.v_com[1], pc.meta.v_com[2]);
         }
     }
     int loc_nm = (int)pc.member_indices.size(), glob_nm = 0;
@@ -3534,11 +3533,11 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
                 const double ah0 = (double)CellP[i].HydroAccel[0];
                 const double ah1 = (double)CellP[i].HydroAccel[1];
                 const double ah2 = (double)CellP[i].HydroAccel[2];
-                const double dtu = ss_lookup_pre_cool_hydro_dtu_raw(i);
+                const double etot_r = ss_lookup_pre_cool_hydro_etot_rate(i);
                 loc_f5[0] += m * ah0;
                 loc_f5[1] += m * ah1;
                 loc_f5[2] += m * ah2;
-                loc_f5[3] += m * (ah0*vrx + ah1*vry + ah2*vrz + dtu);
+                loc_f5[3] += m * (etot_r - (ah0*vc1[0] + ah1*vc1[1] + ah2*vc1[2]));
             }
         }
         MPI_Allreduce(loc_f5, glob_f5, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);

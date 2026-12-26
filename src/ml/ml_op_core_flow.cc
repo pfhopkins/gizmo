@@ -946,13 +946,10 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             const double m = mi.mass;
             M_gas += m;
             if(mi.is_bndry != 0) {M_bndry += m; use_bndry_subset = 1;}
-            const double vrx = mi.v[0] - meta.v_com[0];
-            const double vry = mi.v[1] - meta.v_com[1];
-            const double vrz = mi.v[2] - meta.v_com[2];
             F_bndry[0] += m * mi.a_hyd[0];
             F_bndry[1] += m * mi.a_hyd[1];
             F_bndry[2] += m * mi.a_hyd[2];
-            E_bndry_rate += m * (mi.a_hyd[0]*vrx + mi.a_hyd[1]*vry + mi.a_hyd[2]*vrz + mi.dtu_hyd_raw);
+            E_bndry_rate += m * ml_cf_com_bndry_power_rate(mi, meta.v_com[0], meta.v_com[1], meta.v_com[2]);
         }
     }
     const double M_b_eff = use_bndry_subset ? M_bndry : M_gas;
@@ -1544,11 +1541,9 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                 const double dLz = m_i * (x0 * aey - y0 * aex) * dt_w;
                 if(has_bndry_collar && mi.is_gas != 0) {
                     /* Exact MFM Gauss-divergence telescoping across all interior faces in Omega x Omega:
-                     * sum_i m_i * (a_hyd.(v-v_com) + dtu_hyd_raw) == exact COM-frame external boundary power
-                     * regardless of MFM face orientation (uses raw conservative DtInternalEnergy, never
-                     * entropy-switched -(P/rho)*div(v), since interior F_E,ij == -F_E,ji cancels only in raw form). */
-                    const double vrx = mi.v[0] - vc0, vry = mi.v[1] - vc1, vrz = mi.v[2] - vc2;
-                    w_ext += m_i * (mi.a_hyd[0]*vrx + mi.a_hyd[1]*vry + mi.a_hyd[2]*vrz + mi.dtu_hyd_raw) * dt_w;
+                     * sum_i m_i * (etot_hyd_rate - a_hyd.v_com) == exact COM-frame external boundary power
+                     * even when committed P[i].Vel != predicted CellP[i].VelPred! */
+                    w_ext += m_i * ml_cf_com_bndry_power_rate(mi, vc0, vc1, vc2) * dt_w;
                 }
                 wt_acc.w     += (-pa.dphi) + w_ext;
                 wt_acc.dL[0] += dLx;
@@ -3116,6 +3111,31 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                     }
                     if(std::fabs(L1z_nc) > 1.0e-14) {ok = 0;}
                 }
+            }
+
+            /* 5b. Internal MFM face total-energy cancellation with unequal committed vs predicted velocities:
+             *     Verify hydro_toplevel.cc primitive conversion (subtracting VelPred/a) cancels internal
+             *     F_12 = -F_21, F_E,12 = -F_E,21 to machine precision even when P[i].Vel != VelPred! */
+            {
+                const double F12[3] = {1.3, -0.7, 0.4};
+                const double FE12   = 2.15;
+                const double m1 = 1.2, m2 = 0.8;
+                const double vp1[3] = {0.5, -1.1, 0.3}, vp2[3] = {-0.9, 0.4, 1.2};
+                const double vc_t[3] = {0.2, 0.3, -0.5};
+                MlCfMemberState c1{}, c2{};
+                c1.is_gas = 1; c1.mass = m1; c1.v[0] = 2.5; c1.v[1] = -3.0; c1.v[2] = 1.7; /* != vp1 */
+                c2.is_gas = 1; c2.mass = m2; c2.v[0] = -1.4; c2.v[1] = 2.2; c2.v[2] = -0.8; /* != vp2 */
+                for(int d = 0; d < 3; d++) {c1.a_hyd[d] = F12[d] / m1; c2.a_hyd[d] = -F12[d] / m2;}
+                /* Native hydro_toplevel.cc:227 primitive conversion using VelPred (a=1): */
+                c1.dtu_hyd_raw = ( FE12 - (vp1[0]*F12[0] + vp1[1]*F12[1] + vp1[2]*F12[2])) / m1;
+                c2.dtu_hyd_raw = (-FE12 - (vp2[0]*(-F12[0]) + vp2[1]*(-F12[1]) + vp2[2]*(-F12[2]))) / m2;
+                c1.etot_hyd_rate = c1.dtu_hyd_raw + c1.a_hyd[0]*vp1[0] + c1.a_hyd[1]*vp1[1] + c1.a_hyd[2]*vp1[2];
+                c2.etot_hyd_rate = c2.dtu_hyd_raw + c2.a_hyd[0]*vp2[0] + c2.a_hyd[1]*vp2[1] + c2.a_hyd[2]*vp2[2];
+                c1.has_etot_hyd_rate = 1;
+                c2.has_etot_hyd_rate = 1;
+                const double p_int_tot = m1 * ml_cf_com_bndry_power_rate(c1, vc_t[0], vc_t[1], vc_t[2]) +
+                                         m2 * ml_cf_com_bndry_power_rate(c2, vc_t[0], vc_t[1], vc_t[2]);
+                if(std::fabs(p_int_tot) > 1.0e-14) {ok = 0;}
             }
 
             /* 6. Member length-scale, neighbor search, & h=0 collisionless cap check:

@@ -58,6 +58,7 @@
 namespace {
 double ss_lookup_pre_cool_hydro_dtu(int i);
 double ss_lookup_pre_cool_hydro_dtu_raw(int i);
+double ss_lookup_pre_cool_hydro_etot_rate(int i);
 bool   ss_refresh_forces_for_cf_reconcile(void);
 }
 #endif
@@ -311,6 +312,7 @@ struct MlSsLiveCtx
     std::vector<double>      rec_du_cool_local;
     std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu;
     std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu_raw;
+    std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_etot_rate;
 
     /* Carried P[i].dp indices published when chord velocities replace P[i].Vel on window open
      * (mirrors deep_orbit.cc:5073 so reused gravity-tree node moments drift with v_chord, and
@@ -689,7 +691,9 @@ static void ss_capture_pre_cool_hydro_dtu(void)
     if(g_ss_ctx.cached_hydro_dtu.size() > cap_max) {
         g_ss_ctx.cached_hydro_dtu.clear();
         g_ss_ctx.cached_hydro_dtu_raw.clear();
+        g_ss_ctx.cached_hydro_etot_rate.clear();
     }
+    const double inv_a = (All.cf_atime > 1.0e-30) ? (1.0 / All.cf_atime) : 1.0;
     for(int a = 0; a < n_act; a++) {
         const int i = ActiveParticleList[(size_t)a];
         if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
@@ -701,8 +705,15 @@ static void ss_capture_pre_cool_hydro_dtu(void)
             i, dtu_raw, ga, (double)P[i].Particle_DivVel,
             (double)CellP[i].InternalEnergy, (double)CellP[i].Pressure,
             (double)CellP[i].Density, (double)CellP[i].Gamma, (double)CellP[i].InternalEnergyPred);
-        g_ss_ctx.cached_hydro_dtu[key]     = dtu;
-        g_ss_ctx.cached_hydro_dtu_raw[key] = dtu_raw;
+        /* Reconstruct exact pre-conversion conserved lab-frame MFM total-energy flux rate per unit mass
+         * matching src/hydro/hydro_toplevel.cc:227 (VelPred / cf_atime) BEFORE cooling or kick! */
+        const double etot_rate = dtu_raw +
+            ((double)CellP[i].HydroAccel[0] * (double)CellP[i].VelPred[0] +
+             (double)CellP[i].HydroAccel[1] * (double)CellP[i].VelPred[1] +
+             (double)CellP[i].HydroAccel[2] * (double)CellP[i].VelPred[2]) * inv_a;
+        g_ss_ctx.cached_hydro_dtu[key]       = dtu;
+        g_ss_ctx.cached_hydro_dtu_raw[key]   = dtu_raw;
+        g_ss_ctx.cached_hydro_etot_rate[key] = std::isfinite(etot_rate) ? etot_rate : dtu_raw;
     }
 }
 
@@ -754,6 +765,23 @@ double ss_lookup_pre_cool_hydro_dtu_raw(int i)
     const double live_raw = (double)CellP[i].DtInternalEnergy;
     return std::isfinite(live_raw) ? live_raw : 0.0;
 #endif
+}
+
+double ss_lookup_pre_cool_hydro_etot_rate(int i)
+{
+    if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
+    if(!g_ss_ctx.cached_hydro_etot_rate.empty()) {
+        auto it = g_ss_ctx.cached_hydro_etot_rate.find(make_particle_key(i));
+        if(it != g_ss_ctx.cached_hydro_etot_rate.end() && std::isfinite(it->second)) {
+            return it->second;
+        }
+    }
+    const double inv_a = (All.cf_atime > 1.0e-30) ? (1.0 / All.cf_atime) : 1.0;
+    const double etot = ss_lookup_pre_cool_hydro_dtu_raw(i) +
+        ((double)CellP[i].HydroAccel[0] * (double)CellP[i].VelPred[0] +
+         (double)CellP[i].HydroAccel[1] * (double)CellP[i].VelPred[1] +
+         (double)CellP[i].HydroAccel[2] * (double)CellP[i].VelPred[2]) * inv_a;
+    return std::isfinite(etot) ? etot : 0.0;
 }
 
 /* Shared collective native gravity + source-free hydro refresh used to settle CoreFlow closing
@@ -7107,12 +7135,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
     /* Zero whole-domain NumPart allocations on sparse active steps: only grow scratch/pocket-mask
      * arrays during existing full-particle phases (step 0, >=25% active, or post-domain-decomp),
-     * and collectively skip sparse discovery if any rank's capacity is below NumPart. */
+     * and gate CoreFlow mask allocation + readiness strictly on ss_coreflow_eligible() so
+     * primary-only runs allocate zero CoreFlow masks and never block on them. */
+    const bool cf_elig_masks = ss_coreflow_eligible();
     if(ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {
         ss_presize_act_bin_scratch();
-        ml_ss_mp_coord::cf_presize_pocket_masks();
+        if(cf_elig_masks) {ml_ss_mp_coord::cf_presize_pocket_masks();}
     } else {
-        int cap_loc = ((int)g_ss_act_bin_scratch.size() >= NumPart && ml_ss_mp_coord::cf_pocket_masks_ready()) ? 1 : 0;
+        int cap_loc = ((int)g_ss_act_bin_scratch.size() >= NumPart &&
+                       (!cf_elig_masks || ml_ss_mp_coord::cf_pocket_masks_ready())) ? 1 : 0;
         int cap_all = 0;
         MPI_Allreduce(&cap_loc, &cap_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(!cap_all) {return;}
@@ -10346,6 +10377,7 @@ void ml_superstep_arm_drift_after_opening_kick(void)
                 }
                 if(n_m > 0u) {
                     gizmo_motion_bound_raise(pc.member_indices.data(), (int)n_m);
+                    ml_ss_mp_coord::cf_spatial_grid_relink_members(pc.member_indices);
                     any_carried_dp = true;
                 }
                 touched_cf = true;
@@ -10396,6 +10428,7 @@ void ml_superstep_arm_drift_after_opening_kick(void)
         }
         if(n_mem > 0u) {
             gizmo_motion_bound_raise(g_ss_ctx.member_indices.data(), (int)n_mem);
+            ml_ss_mp_coord::cf_spatial_grid_relink_members(g_ss_ctx.member_indices);
             ghost_exchange_topology_stamp(&g_ss_ctx.carried_dp_decomps, &g_ss_ctx.carried_dp_rearranges);
         }
         gpu_particles_arena_invalidate();
@@ -11161,6 +11194,7 @@ void ml_superstep_after_domain_decomp(void)
     /* Migration-aware bounded pre-cooling cache cleanup (P1-2) & full-particle scratch presize */
     g_ss_ctx.cached_hydro_dtu.clear();
     g_ss_ctx.cached_hydro_dtu_raw.clear();
+    g_ss_ctx.cached_hydro_etot_rate.clear();
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         ss_presize_act_bin_scratch();
     }
