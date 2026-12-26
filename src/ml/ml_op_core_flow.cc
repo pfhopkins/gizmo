@@ -1083,6 +1083,7 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
     const double gam     = meta.gamma_gas;
     const double u_min_c = meta.u_min;
     const double ac0 = meta.a_com[0], ac1 = meta.a_com[1], ac2 = meta.a_com[2];
+    const double bx = meta.box_L[0], by = meta.box_L[1], bz = meta.box_L[2];
 
     using TeamPol = Kokkos::TeamPolicy<MlCfExecSpace>;
     using TeamMem = typename TeamPol::member_type;
@@ -1099,7 +1100,8 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
             const double eg_i = (mi.eps_grav > 0.0) ? mi.eps_grav : hi;
             const double x0 = d_r0_e(i, 0), y0 = d_r0_e(i, 1), z0 = d_r0_e(i, 2);
             const double x1 = d_r1_e(i, 0), y1 = d_r1_e(i, 1), z1 = d_r1_e(i, 2);
-            const double drx = x1 - x0, dry = y1 - y0, drz = z1 - z0;
+            double drx = x1 - x0, dry = y1 - y0, drz = z1 - z0;
+            ml_cf_wrap_delta(drx, dry, drz, bx, by, bz);
             const bool b_hyd = (mi.is_gas != 0) && (mi.is_bndry != 0);
             const double ui_safe = ml_cf_fmax(u_min_c, mi.u);
             const double ri_safe = ml_cf_fmax(1.0e-30, mi.rho);
@@ -1116,8 +1118,10 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
                     const double eg_j  = (mj.eps_grav > 0.0) ? mj.eps_grav : hj;
                     const double eps_g = 0.5 * (eg_i + eg_j);
                     const double eg2   = eps_g * eps_g;
-                    const double dx0 = d_r0_e(j, 0) - x0, dy0 = d_r0_e(j, 1) - y0, dz0 = d_r0_e(j, 2) - z0;
-                    const double dx1 = d_r1_e(j, 0) - x1, dy1 = d_r1_e(j, 1) - y1, dz1 = d_r1_e(j, 2) - z1;
+                    double dx0 = d_r0_e(j, 0) - x0, dy0 = d_r0_e(j, 1) - y0, dz0 = d_r0_e(j, 2) - z0;
+                    double dx1 = d_r1_e(j, 0) - x1, dy1 = d_r1_e(j, 1) - y1, dz1 = d_r1_e(j, 2) - z1;
+                    ml_cf_wrap_delta(dx0, dy0, dz0, bx, by, bz);
+                    ml_cf_wrap_delta(dx1, dy1, dz1, bx, by, bz);
                     const double r0sq = dx0*dx0 + dy0*dy0 + dz0*dz0;
                     const double inv0 = 1.0 / sqrt(r0sq + eg2);
                     const double inv1 = 1.0 / sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1 + eg2);

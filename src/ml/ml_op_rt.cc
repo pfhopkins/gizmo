@@ -203,7 +203,6 @@ struct MlOpRtCtx {
     uint64_t   next_pub_tok    = 850000ULL;
     uint64_t   verified_gen    = 0ULL;
     uint64_t   rejected_gen    = 0ULL;
-    uint64_t   submitted_pgen  = 0ULL;
     double     last_val_rmse   = 1.0;
     MlRtNormBox norm{};
     MlRtNnDevWs ws{};
@@ -668,9 +667,6 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
                     dreq.meta.in_min[f] = -4.0;
                     dreq.meta.in_max[f] =  4.0;
                 }
-                MlModelIdentity prev_id{};
-                g_ml_rt_ctx.submitted_pgen = ml_engine_get_published_identity(g_ml_rt_ctx.op_id, 0, prev_id)
-                                           ? prev_id.generation : 0ULL;
                 if(ml_engine_dag_submit(g_ml_rt_ctx.op_id, 0, dreq) == 0ULL) {
                     sub_ok = 0;
                 } else {

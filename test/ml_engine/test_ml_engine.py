@@ -114,7 +114,7 @@ int main(int argc, char **argv)
         int id_c = ml_engine_register_operator(op_c, false);
         MlOperatorSpec op_d = op_b;
         snprintf(op_d.name, sizeof(op_d.name), "superstep_cap_op");
-        op_d.n_slots = 16; /* 16 + 16 + 16 + 16 == 64 == ML_MAX_SLOTS_TOTAL */
+        op_d.n_slots = ML_MAX_SLOTS_TOTAL - 48; /* 16 + 16 + 16 + (ML_MAX_SLOTS_TOTAL - 48) == ML_MAX_SLOTS_TOTAL */
         int id_d = ml_engine_register_operator(op_d, false);
         MlOperatorSpec op_over = op_b;
         snprintf(op_over.name, sizeof(op_over.name), "slot_overflow");

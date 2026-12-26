@@ -63,6 +63,7 @@ struct CfPocketCtx {
     ml_state::Snapshot          snap_image{};
     std::vector<MlCfMemberState> open_states;
     std::vector<MlCfMemberOut>   proposed_out;
+    std::vector<double>          proposed_ne;
     std::vector<double>          open_u_base;
     std::vector<double>          open_duc;
     std::vector<double>          pending_chord_vel;
@@ -70,6 +71,7 @@ struct CfPocketCtx {
     /* Calibration burst snapshot for consistent classical cooling baseline */
     int64_t                      cal_ti_beg = 0;
     int                          cal_attempts = 0;
+    std::vector<MlParticleKey>   cal_cohort_keys; /* sorted global keys of cohort currently bound to cal_epoch */
     double                       acc_overhead_ms = 0.0; /* Mode 1 pending overhead consumed once by cf_ad_propose_into_scratch */
     double                       stat_overhead_ms = 0.0; /* cumulative readiness/gather/budget/proposal-loop ms (excludes Engine 2 vote/commit) */
     double                       pending_signed_alpha = 0.0;
@@ -432,37 +434,82 @@ static bool cf_ad_propose_into_scratch(void *user_ctx, const MlModelLease &lease
 
 static void cf_spatial_grid_relink_members(const std::vector<int> &indices);
 
+static inline bool cf_validate_members_match(const CfPocketCtx *pc, const MlParticleKey *keys,
+                                             int n_local, const std::vector<MlCfMemberOut> *out_opt)
+{
+    if(!pc || n_local < 0 || n_local != (int)pc->member_indices.size()) {return false;}
+    if(out_opt && n_local != (int)out_opt->size()) {return false;}
+    for(int k = 0; k < n_local; k++) {
+        const int i = pc->member_indices[(size_t)k];
+        if(i < 0 || i >= NumPart || cf_make_key(i) != keys[k]) {return false;}
+        if(out_opt) {
+            const MlCfMemberOut &o = (*out_opt)[(size_t)k];
+            if(!o.ok) {return false;}
+            for(int d = 0; d < 3; d++) {
+                if(!std::isfinite(o.x1[d]) || !std::isfinite(o.v1[d])) {return false;}
+            }
+            if(P[i].Type == 0 && i < N_gas) {
+                if(!std::isfinite(o.u1) || !(o.u1 >= 0.0) || !std::isfinite(o.rho1) || !(o.rho1 > 0.0)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, double ne_opt)
+{
+    for(int d = 0; d < 3; d++) {
+        double xp = o.x1[d];
+#ifdef BOX_PERIODIC
+        const double bL = (d == 0) ? (double)boxSize_X : ((d == 1) ? (double)boxSize_Y : (double)boxSize_Z);
+        if(bL > 0.0) {
+            xp = std::fmod(xp, bL);
+            if(xp < 0.0) {xp += bL;}
+            if(xp >= bL) {xp -= bL;}
+        }
+#endif
+        P[i].Pos[d] = xp;
+        P[i].Vel[d] = o.v1[d];
+    }
+    if(P[i].Type == 0 && i < N_gas) {
+        if(std::isfinite(o.rho1) && o.rho1 > 1.0e-30) {
+            const double rho_old = std::max(1.0e-30, (double)CellP[i].Density);
+            const double rho_new = std::max(1.0e-30, o.rho1);
+            CellP[i].Density = (MyFloat)rho_new;
+            const double h_old = (double)P[i].KernelRadius;
+            if(std::isfinite(h_old) && h_old > 0.0) {
+                const double scale_h = std::max(0.5, std::min(2.0, std::cbrt(rho_old / rho_new)));
+                P[i].KernelRadius = (MyFloat)(h_old * scale_h);
+            }
+        }
+#ifdef COOLING
+        if(ne_opt >= 0.0 && std::isfinite(ne_opt)) {
+            CellP[i].Ne = (MyFloat)ne_opt;
+        }
+#else
+        (void)ne_opt;
+#endif
+        CellP[i].InternalEnergy     = std::max((double)All.MinEgySpec, o.u1);
+        CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
+        for(int d = 0; d < 3; d++) {CellP[i].VelPred[d] = P[i].Vel[d];}
+        refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+    }
+    P[i].Ti_current = All.Ti_Current;
+}
+
 static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n_local,
                                 const void *scratch_buf, size_t scratch_used,
                                 const void *fg_exec)
 {
     (void)scratch_buf; (void)scratch_used; (void)fg_exec;
     CfPocketCtx *pc = static_cast<CfPocketCtx *>(user_ctx);
-    if(!pc || n_local != (int)pc->member_indices.size() || n_local != (int)pc->proposed_out.size()) {return false;}
+    if(!cf_validate_members_match(pc, keys, n_local, pc ? &pc->proposed_out : nullptr)) {return false;}
     for(int k = 0; k < n_local; k++) {
         const int i = pc->member_indices[(size_t)k];
-        if(i < 0 || i >= NumPart || cf_make_key(i) != keys[k]) {return false;}
-        const MlCfMemberOut &o = pc->proposed_out[(size_t)k];
-        for(int d = 0; d < 3; d++) {
-            double xp = o.x1[d];
-#ifdef BOX_PERIODIC
-            const double bL = (d == 0) ? (double)boxSize_X : ((d == 1) ? (double)boxSize_Y : (double)boxSize_Z);
-            if(bL > 0.0) {
-                xp = std::fmod(xp, bL);
-                if(xp < 0.0) {xp += bL;}
-                if(xp >= bL) {xp -= bL;}
-            }
-#endif
-            P[i].Pos[d] = xp;
-            P[i].Vel[d] = o.v1[d];
-        }
-        if(P[i].Type == 0 && i < N_gas) {
-            CellP[i].InternalEnergy     = std::max((double)All.MinEgySpec, o.u1);
-            CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
-            for(int d = 0; d < 3; d++) {CellP[i].VelPred[d] = P[i].Vel[d];}
-            refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
-        }
-        P[i].Ti_current = All.Ti_Current;
+        const double ne_k = ((size_t)k < pc->proposed_ne.size()) ? pc->proposed_ne[(size_t)k] : -1.0;
+        cf_write_evolved_member_state(i, pc->proposed_out[(size_t)k], ne_k);
     }
     cf_spatial_grid_relink_members(pc->member_indices);
     return true;
@@ -478,11 +525,9 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
     /* Clear old layout's sparse inflight/suppression bits BEFORE re-resolving indices by key
      * (prevents stale bits after particle rearrangement or migration!). */
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
-    if(n_local == 0) {
-        return true;
-    }
-    /* Re-resolve live indices by stable key in case of rearrangement/migration */
-    {
+    bool loc_restore_ok = true;
+    if(n_local > 0) {
+        /* Re-resolve live indices by stable key in case of rearrangement/migration */
         struct KeyHash {
             size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
         };
@@ -492,37 +537,126 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
         pc->member_indices.resize((size_t)n_local);
         for(int k = 0; k < n_local; k++) {
             auto it = k2p.find(keys[k]);
-            if(it == k2p.end()) {return false;}
+            if(it == k2p.end()) {loc_restore_ok = false; break;}
             pc->member_indices[(size_t)k] = it->second;
         }
-    }
-    ml_state::ByteCounts bc_r{};
-    if(!ml_state::required_bytes((size_t)n_local, 0u, bc_r)) {return false;}
-    ml_state::OwnedArrays arr{P, (size_t)NumPart, CellP, (size_t)std::max(0, N_gas)};
-    ml_state::Members mem{keys, pc->member_indices.data(), (size_t)n_local};
-    ml_state::RestoreFields rf{};
-    rf.particle_mode = ml_state::ParticleRestore::FullPhysics;
-    rf.cells         = ml_state::CellRestore::Physics;
-    pc->snap_val_ws.resize(std::max<size_t>(1u, bc_r.validation_entries));
-    ml_state::ValidationWorkspace vw{pc->snap_val_ws.data(), pc->snap_val_ws.size()};
-    ml_state::PreparedRestore prep{};
-    if(!ml_state::prepare_restore(arr, mem, pc->snap_image, rf, vw, prep)) {return false;}
-    if(!prep.apply()) {return false;}
-    /* Restore opening TimeBin and monotonic wakeup (excluded from registry native-field copy) */
-    for(int k = 0; k < n_local; k++) {
-        const int i = pc->member_indices[(size_t)k];
-        if(i < 0 || i >= NumPart) {continue;}
-        int cap_wk = 0, cap_tb = (int)P[i].TimeBin;
-        if(ml_state::captured_wakeup(pc->snap_image, (size_t)k, cap_wk) && cap_wk > P[i].wakeup) {
-            P[i].wakeup = cap_wk;
+        if(loc_restore_ok) {
+            ml_state::ByteCounts bc_r{};
+            if(!ml_state::required_bytes((size_t)n_local, 0u, bc_r)) {loc_restore_ok = false;}
+            if(loc_restore_ok) {
+                ml_state::OwnedArrays arr{P, (size_t)NumPart, CellP, (size_t)std::max(0, N_gas)};
+                ml_state::Members mem{keys, pc->member_indices.data(), (size_t)n_local};
+                ml_state::RestoreFields rf{};
+                rf.particle_mode = ml_state::ParticleRestore::FullPhysics;
+                rf.cells         = ml_state::CellRestore::Physics;
+                pc->snap_val_ws.resize(std::max<size_t>(1u, bc_r.validation_entries));
+                ml_state::ValidationWorkspace vw{pc->snap_val_ws.data(), pc->snap_val_ws.size()};
+                ml_state::PreparedRestore prep{};
+                if(!ml_state::prepare_restore(arr, mem, pc->snap_image, rf, vw, prep) || !prep.apply()) {
+                    loc_restore_ok = false;
+                }
+            }
         }
-        if(ml_state::captured_timebin(pc->snap_image, (size_t)k, cap_tb)) {
-            P[i].TimeBin = (short int)cap_tb;
+        if(loc_restore_ok) {
+            /* Restore opening TimeBin and monotonic wakeup (excluded from registry native-field copy) */
+            for(int k = 0; k < n_local; k++) {
+                const int i = pc->member_indices[(size_t)k];
+                if(i < 0 || i >= NumPart) {continue;}
+                int cap_wk = 0, cap_tb = (int)P[i].TimeBin;
+                if(ml_state::captured_wakeup(pc->snap_image, (size_t)k, cap_wk) && cap_wk > P[i].wakeup) {
+                    P[i].wakeup = cap_wk;
+                }
+                if(ml_state::captured_timebin(pc->snap_image, (size_t)k, cap_tb)) {
+                    P[i].TimeBin = (short int)cap_tb;
+                }
+            }
+        }
+    } else {
+        pc->member_indices.clear();
+    }
+
+    /* Post-opening elapsed-interval recovery: if interrupted strictly AFTER opening tick
+     * (All.Ti_Current > pc->open_ti_beg), evolve the restored opening state across [open_ti_beg, Ti_Current]
+     * collectively with Strang cooling + symplectic KDK (falling back to O(1) bounded conservation if
+     * dt_el / dt_min > 256) so interrupted pockets NEVER resume from stale opening state at a later tick! */
+    const double dt_el = ((int64_t)All.Ti_Current > pc->open_ti_beg)
+                       ? ((double)((int64_t)All.Ti_Current - pc->open_ti_beg) * All.Timebase_interval)
+                       : 0.0;
+    if(dt_el > 0.0 && std::isfinite(dt_el)) {
+        int r_ok_loc = (loc_restore_ok && (int)pc->open_states.size() == n_local) ? 1 : 0;
+        int r_ok_all = 0;
+        MPI_Allreduce(&r_ok_loc, &r_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(r_ok_all) {
+            std::vector<double> rec_ub((size_t)n_local, -1.0), rec_duc((size_t)n_local, 0.0), rec_ne((size_t)n_local, -1.0);
+            int cool_loc = 1;
+#if defined(COOLING) && !defined(RADTRANSFER)
+            if(pc->meta.has_gas && n_local > 0) {
+                std::vector<int> g_idx, g_pos;
+                std::vector<double> u0_v, ua_v;
+                for(int k = 0; k < n_local; k++) {
+                    if(pc->open_states[(size_t)k].is_gas) {
+                        g_pos.push_back(k);
+                        g_idx.push_back(pc->member_indices[(size_t)k]);
+                        u0_v.push_back(pc->open_states[(size_t)k].u);
+                        ua_v.push_back(std::max((double)All.MinEgySpec,
+                                                pc->open_states[(size_t)k].u + pc->open_states[(size_t)k].dtu_hyd * dt_el));
+                    }
+                }
+                if(!g_idx.empty()) {
+                    std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
+                    if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
+                                                       u0_v.data(), ua_v.data(), dt_el, CF_GAS_GAMMA,
+                                                       u1_v.data(), dc_v.data(), ne_v.data())) {
+                        for(size_t g = 0; g < g_idx.size(); g++) {
+                            rec_ub[(size_t)g_pos[g]]  = u1_v[g];
+                            rec_duc[(size_t)g_pos[g]] = dc_v[g];
+                            rec_ne[(size_t)g_pos[g]]  = ne_v[g];
+                        }
+                    } else {
+                        cool_loc = 0;
+                    }
+                }
+            }
+#endif
+            int cool_all = 0;
+            MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            std::vector<MlCfMemberOut> rec_out((size_t)n_local);
+            bool prop_rec_ok = false;
+            if(cool_all) {
+                double ev_dummy = 0.0, alpha_dummy = 0.0;
+                prop_rec_ok = ml_op_core_flow_propose_collective(
+                    MPI_COMM_WORLD, /*mode=*/2, pc->meta, dt_el,
+                    pc->open_states.empty() ? nullptr : pc->open_states.data(), n_local,
+                    pc->meta.has_gas ? rec_ub.data() : nullptr,
+                    pc->meta.has_gas ? rec_duc.data() : nullptr,
+                    rec_out.empty() ? nullptr : rec_out.data(), &ev_dummy, &alpha_dummy);
+                if(!prop_rec_ok) {
+                    prop_rec_ok = ml_op_core_flow_propose_collective(
+                        MPI_COMM_WORLD, /*mode=*/3, pc->meta, dt_el,
+                        pc->open_states.empty() ? nullptr : pc->open_states.data(), n_local,
+                        pc->meta.has_gas ? rec_ub.data() : nullptr,
+                        pc->meta.has_gas ? rec_duc.data() : nullptr,
+                        rec_out.empty() ? nullptr : rec_out.data(), &ev_dummy, &alpha_dummy);
+                }
+            }
+            int apply_loc = (prop_rec_ok && cf_validate_members_match(pc, keys, n_local, &rec_out)) ? 1 : 0;
+            int apply_all = 0;
+            MPI_Allreduce(&apply_loc, &apply_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(apply_all) {
+                for(int k = 0; k < n_local; k++) {
+                    cf_write_evolved_member_state(pc->member_indices[(size_t)k], rec_out[(size_t)k], rec_ne[(size_t)k]);
+                }
+            } else {
+                loc_restore_ok = false;
+            }
+        } else {
+            loc_restore_ok = false;
         }
     }
+
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
-    cf_spatial_grid_relink_members(pc->member_indices);
-    return true;
+    if(n_local > 0) {cf_spatial_grid_relink_members(pc->member_indices);}
+    return loc_restore_ok;
 }
 
 static bool cf_register_deploy_regions(int mode)
@@ -1124,9 +1258,45 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             if(mode == 1) {pc.acc_overhead_ms += dt_ms;}
         };
 
-        /* Mode 1: collective readiness agreement across all ranks before branching between
-         * calibration/wait and collective proposal (prevents rank-local lease-failure MPI mismatch). */
+        /* Gather global sorted member keys across ranks BEFORE readiness checks so slot
+         * reassignment to a disjoint cohort ALWAYS advances cal_epoch instead of reusing
+         * a model calibrated on a different pocket (and anchors the member-cohort budget). */
+        std::vector<MlParticleKey> glob_keys_sorted;
+        {
+            int n_ranks_w = 1;
+            MPI_Comm_size(MPI_COMM_WORLD, &n_ranks_w);
+            const int n_loc_k = (int)loc_keys.size();
+            std::vector<int> kcnt((size_t)n_ranks_w, 0), kdisp((size_t)n_ranks_w, 0);
+            MPI_Allgather(&n_loc_k, 1, MPI_INT, kcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+            int n_tot_k = 0;
+            for(int rk = 0; rk < n_ranks_w; rk++) {kdisp[(size_t)rk] = n_tot_k; n_tot_k += kcnt[(size_t)rk];}
+            if(n_tot_k <= 0) {charge_exit_ms(); continue;} /* empty pocket has no member keys to anchor */
+            std::vector<int> bcnt((size_t)n_ranks_w), bdisp((size_t)n_ranks_w);
+            for(int rk = 0; rk < n_ranks_w; rk++) {
+                bcnt[(size_t)rk]  = kcnt[(size_t)rk]  * (int)sizeof(MlParticleKey);
+                bdisp[(size_t)rk] = kdisp[(size_t)rk] * (int)sizeof(MlParticleKey);
+            }
+            glob_keys_sorted.resize((size_t)n_tot_k);
+            MPI_Allgatherv(loc_keys.data(), n_loc_k * (int)sizeof(MlParticleKey), MPI_BYTE,
+                           glob_keys_sorted.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+            std::sort(glob_keys_sorted.begin(), glob_keys_sorted.end(), cf_key_less);
+        }
+
+        /* Mode 1: cohort-bound calibration epoch & collective readiness agreement across all ranks
+         * (prevents reusing a model calibrated on a prior disjoint pocket occupying this slot). */
         if(mode == 1) {
+            if(!pc.cal_cohort_keys.empty() && cf_key_overlap_frac(glob_keys_sorted, pc.cal_cohort_keys) < 0.50) {
+                pc.cal_epoch++;
+                pc.cal_attempts        = 0;
+                pc.cal_cohort_keys     = glob_keys_sorted;
+                pc.cum_abs_alpha       = 0.0;
+                pc.cum_signed_alpha    = 0.0;
+                pc.cum_sq_alpha        = 0.0;
+                pc.headroom_recal_used = false;
+                pc.alpha_budget_keys   = glob_keys_sorted;
+                pc.alpha_budget_ti     = (int64_t)All.Ti_Current;
+                pm.cal_epoch           = pc.cal_epoch;
+            }
             int loc_ready = ml_op_core_flow_is_ready(r, pc.cal_epoch, pm.has_gas != 0) ? 1 : 0;
             int all_ready = 0;
             MPI_Allreduce(&loc_ready, &all_ready, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
@@ -1140,6 +1310,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     continue;
                 }
                 pc.cal_attempts++;
+                pc.cal_cohort_keys = glob_keys_sorted;
                 pc.meta            = pm;
                 pc.cal_ti_beg      = (int64_t)All.Ti_Current;
                 const int b_cal = std::min(b_cut, glob_min_in + 3);
@@ -1157,10 +1328,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         /* Shared classical Strang cooling baseline helper (identical across calibration & proposal attempts).
          * Returns collective success across all MPI ranks so a failed cooling solve NEVER arms suppression. */
-        std::vector<double> loc_ub(loc_idx.size(), -1.0), loc_duc(loc_idx.size(), 0.0);
+        std::vector<double> loc_ub(loc_idx.size(), -1.0), loc_duc(loc_idx.size(), 0.0), loc_ne(loc_idx.size(), -1.0);
         auto eval_cool_baseline = [&](double dt_eval) -> bool {
             std::fill(loc_ub.begin(), loc_ub.end(), -1.0);
             std::fill(loc_duc.begin(), loc_duc.end(), 0.0);
+            std::fill(loc_ne.begin(), loc_ne.end(), -1.0);
             int loc_ok = 1;
 #if defined(COOLING) && !defined(RADTRANSFER)
             if(pm.has_gas) {
@@ -1182,6 +1354,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                         for(size_t g = 0; g < g_idx.size(); g++) {
                             loc_ub[(size_t)g_pos[g]]  = u1_v[g];
                             loc_duc[(size_t)g_pos[g]] = dc_v[g];
+                            loc_ne[(size_t)g_pos[g]]  = ne_v[g];
                         }
                     } else {
                         loc_ok = 0;
@@ -1203,29 +1376,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.meta           = pm;
         pc.open_txn_id    = pc.next_txn_id++;
         pc.proposed_out.assign(loc_idx.size(), MlCfMemberOut{});
-
-        /* Gather global sorted member keys across ranks for member-cohort budget anchoring.
-         * Discovery already bounds n_tot_k <= ML_CF_MAX_MEMBERS (16384 << 89M int-byte limit). */
-        std::vector<MlParticleKey> glob_keys_sorted;
-        {
-            int n_ranks_w = 1;
-            MPI_Comm_size(MPI_COMM_WORLD, &n_ranks_w);
-            const int n_loc_k = (int)loc_keys.size();
-            std::vector<int> kcnt((size_t)n_ranks_w, 0), kdisp((size_t)n_ranks_w, 0);
-            MPI_Allgather(&n_loc_k, 1, MPI_INT, kcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
-            int n_tot_k = 0;
-            for(int rk = 0; rk < n_ranks_w; rk++) {kdisp[(size_t)rk] = n_tot_k; n_tot_k += kcnt[(size_t)rk];}
-            if(n_tot_k <= 0) {charge_exit_ms(); continue;} /* empty pocket has no member keys to anchor */
-            std::vector<int> bcnt((size_t)n_ranks_w), bdisp((size_t)n_ranks_w);
-            for(int rk = 0; rk < n_ranks_w; rk++) {
-                bcnt[(size_t)rk]  = kcnt[(size_t)rk]  * (int)sizeof(MlParticleKey);
-                bdisp[(size_t)rk] = kdisp[(size_t)rk] * (int)sizeof(MlParticleKey);
-            }
-            glob_keys_sorted.resize((size_t)n_tot_k);
-            MPI_Allgatherv(loc_keys.data(), n_loc_k * (int)sizeof(MlParticleKey), MPI_BYTE,
-                           glob_keys_sorted.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
-            std::sort(glob_keys_sorted.begin(), glob_keys_sorted.end(), cf_key_less);
-        }
+        pc.proposed_ne.assign(loc_idx.size(), -1.0);
 
         const int64_t ti_cooldown = 20LL * (1LL << b_cut);
         const bool    has_gas_b   = (pm.has_gas != 0);
@@ -1298,6 +1449,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             continue;
         }
         pc.open_states          = loc_states; /* copied after accepted dt_try so is_bndry flags match */
+        pc.proposed_ne          = loc_ne;     /* matched to accepted dt_try cooling solve */
         b_cut                   = b_try;
         dt_w                    = dt_try;
         pc.open_dt_phys         = dt_w;
@@ -1330,9 +1482,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 continue; /* on vetoing ranks where propose did not run, acc_overhead_ms stays pending */
             }
         } else {
-            /* Modes 2 & 3 classical controls: capture snapshot directly for rollback parity */
+            /* Modes 2 & 3 classical controls: unanimous collective snapshot capture so all ranks
+             * agree identically on window_open (prevents rank-divergent collective hangs). */
             size_t su = 0u;
-            if(!cf_ad_capture_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, &su, nullptr)) {
+            int cap_loc = cf_ad_capture_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, &su, nullptr) ? 1 : 0;
+            int cap_all = 0;
+            MPI_Allreduce(&cap_loc, &cap_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!cap_all) {
                 pc.stat_rejected++;
                 continue;
             }
@@ -1545,10 +1701,14 @@ static void cf_close_due_windows(void)
             if(po == ML_DEPLOY_POLL_COMMITTED) {pc.stat_committed++; committed = true;}
             else {pc.stat_rejected++;}
         } else {
-            if(cf_ad_apply_scratch(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr)) {
+            int val_loc = cf_validate_members_match(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), &pc.proposed_out) ? 1 : 0;
+            int val_all = 0;
+            MPI_Allreduce(&val_loc, &val_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(val_all && cf_ad_apply_scratch(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr)) {
                 pc.stat_committed++;
                 committed = true;
             } else {
+                (void)cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr);
                 pc.stat_rejected++;
             }
         }
@@ -1615,8 +1775,7 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
         }
     }
     if(any_restored && !is_topo) {
-        /* Re-sync native drift & timebins for truly mid-window snapshot interruptions */
-        gizmo_full_drift_to(All.Ti_Current);
+        /* cf_ad_restore_snapshot already evolved restored pockets to All.Ti_Current; refresh timebins & active list */
         reconstruct_timebins();
         make_list_of_active_particles();
     }

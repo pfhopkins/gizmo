@@ -4587,7 +4587,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             } else {
                 std::vector<int> sh_idx;
                 sh_idx.reserve(1024);
-                double a_sc_sum = 0.0, a_tot_sum = 0.0;
+                double a_sc_sum = 0.0, max_rel_sh_res = 0.0;
                 for(int k = 0; k < n_all; k++) {
                     const double x = all_pa[6*k+0], y = all_pa[6*k+1], z = all_pa[6*k+2];
                     const double r = sqrt(x*x + y*y + z*z);
@@ -4596,18 +4596,20 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                     double pl = 0.0, al[3];
                     ml_ss_eval_learned_3d_dev(sp, mp_tmp, x, y, z, pl, al);
                     const double rx = ax - al[0], ry = ay - al[1], rz = az - al[2];
-                    a_sc_sum  += sqrt(rx*rx + ry*ry + rz*rz);
-                    a_tot_sum += sqrt(ax*ax + ay*ay + az*az);
+                    const double r_mag = sqrt(rx*rx + ry*ry + rz*rz);
+                    const double a_mag = sqrt(ax*ax + ay*ay + az*az);
+                    a_sc_sum += r_mag;
+                    const double rel_k = (a_mag > 1.0e-30) ? (r_mag / a_mag) : 0.0;
+                    if(rel_k > max_rel_sh_res) {max_rel_sh_res = rel_k;}
                     sh_idx.push_back(k);
                 }
                 const int n_sh = (int)sh_idx.size();
-                const double rel_sh_res = (a_tot_sum > 1.0e-30) ? (a_sc_sum / a_tot_sum) : 0.0;
                 const double a_scale = (n_sh > 0 && a_sc_sum > 1.0e-30) ? (a_sc_sum / (double)n_sh) : 1.0;
                 mm.phi_scale = a_scale * sh_r_hi[s];
                 const int max_samp = 1024;
                 const int n_take = (n_sh < max_samp) ? n_sh : max_samp;
-                if(n_take < 64 || rel_sh_res < 0.015) {
-                    /* Stage 4.5 Track A: shell residual already < 1.5% -> publish exact zero weights! */
+                if(n_take < 64 || max_rel_sh_res < 0.015) {
+                    /* Every particle in shell already within 1.5% -> publish exact zero weights */
                     std::vector<double> zpar(op_pot.arch.n_params, 0.0);
                     if(!ml_engine_stage_publish_candidate(g_ss_op_pot3d, s, tok_s, pgen_s, topo_epoch,
                                                           mm, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
@@ -4632,9 +4634,9 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                     }
                     if(!ml_engine_stage_samples_host(g_ss_op_pot3d, s, s_recs.data(), s_keys.data(), nullptr, n_take, false) ||
                        !ml_engine_freeze_samples_raw(g_ss_op_pot3d, s, fg_exec, topo_epoch, tok_s) ||
-                       !ml_engine_train_generic_quantum_device(g_ss_op_pot3d, s, 250, true, false, nullptr, true) ||
+                       !ml_engine_train_generic_quantum_device(g_ss_op_pot3d, s, 600, true, false, nullptr, true) ||
                        !ml_engine_release_frozen_samples_raw(g_ss_op_pot3d, s, nullptr) ||
-                       !ml_engine_stage_trained_candidate(g_ss_op_pot3d, s, tok_s, pgen_s, topo_epoch, mm, nullptr, 250u)) {
+                       !ml_engine_stage_trained_candidate(g_ss_op_pot3d, s, tok_s, pgen_s, topo_epoch, mm, nullptr, 600u)) {
                         stage_pot_ok = 0;
                     }
                 }
