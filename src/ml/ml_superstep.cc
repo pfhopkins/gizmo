@@ -7465,7 +7465,7 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
     }
     double dt_el = (double)((int64_t)All.Ti_Current - g_ss_ctx.open_ti_beg) * All.Timebase_interval;
     if(g_ss_ctx.open_cosmo.active) {
-        ComovingWindowFrame rec_anc_cf;
+        ml_ss_mp::ComovingWindowFrame rec_anc_cf;
         if(!rec_anc_cf.init_from_open(g_ss_ctx.open_cosmo.a0, dt_el)) {return false;}
         dt_el = rec_anc_cf.dt_phys;
     }
