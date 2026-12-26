@@ -223,7 +223,7 @@ static inline int cr_imp_key_find(const CrImplicitParticleKey *keys, int n,
 }
 
 /* Pure field-aligned anisotropic diffusion tensor (k_perp = 0 when B != 0,
- * matching native cosmic_ray_functions.h:2029; isotropic only when B == 0). */
+ * matching native CR diffusion tensor; isotropic only when B == 0). */
 KOKKOS_INLINE_FUNCTION
 CrImplicitVec3d cr_apply_W_tensor(const CrImplicitCellDev &c, double kap, const CrImplicitVec3d &g)
 {
@@ -246,7 +246,9 @@ double cr_quad_W_tensor(const CrImplicitCellDev &c, double kap, const CrImplicit
     return v.x * Wv.x + v.y * Wv.y + v.z * Wv.z;
 }
 
-/* Compute two-moment M1 Backward-Euler Schur-complement diffusivity on a local cell copy. */
+/* Compute two-moment M1 Backward-Euler Schur-complement diffusivity on a local cell copy,
+ * including both diffusive scattering and field-aligned Alfvén streaming flux matching
+ * CosmicRay_Update_DriftKick. */
 static void cr_compute_schur_kappa_local(struct particle_data &p_tmp,
                                          struct gas_cell_data &c_tmp,
                                          double dt_full,
@@ -256,24 +258,122 @@ static void cr_compute_schur_kappa_local(struct particle_data &p_tmp,
     if(kappa_out == nullptr) { return; }
     const double L_cell = std::max(1.0e-30, (double)p_tmp.Get_Particle_Size() * (double)All.cf_atime);
     const double vsig = std::max(0.0, (double)c_tmp.MaxSignalVel);
-    for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-        double kap_raw = std::fabs((double)c_tmp.CosmicRayDiffusionCoeff[b]);
-        double kap = kap_raw;
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_ALT_RSOL_FORM)
-        kap *= (double)CRFLUID_REDUCED_C_CODE(b) / (double)C_LIGHT_CODE;
+    const double v_A_gas = std::max(0.0, (double)Get_Gas_ion_Alfven_speed_i(0, &p_tmp, &c_tmp));
+#ifdef MAGNETIC
+    const double B2_loc = c_tmp.Bfield().norm_sq();
+#else
+    const double B2_loc = 0.0;
 #endif
+    for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+        const double kap_raw = std::fabs((double)c_tmp.CosmicRayDiffusionCoeff[b]);
+        const double rsol = (double)cosmicrayfluid_rsol_corrfac(b);
+        const double kap_diff = kap_raw * rsol;
         const double beta_b = (double)return_CRbin_beta_factor(-1, b, &c_tmp);
         const double c_red_b = (double)CRFLUID_REDUCED_C_CODE(b);
-        /* Match native cosmic_ray_functions.h:1493,1526: inv_L_phys_10 = 10.0 / L_cell */
+        double kap_stream = 0.0;
+        if(B2_loc > 0.0 && v_A_gas > 0.0 && (double)c_tmp.CosmicRayEnergyPred[b] > 0.0) {
+            const double three_chi = (double)return_cosmic_ray_anisotropic_closure_function_threechi(0, b, &c_tmp);
+            const double v_st = three_chi * v_A_gas * (double)return_CRbin_nuplusminus_asymmetry(0, b, &c_tmp);
+            const double L_cr = (double)Get_CosmicRayGradientLength(0, b, &p_tmp, &c_tmp);
+            if(std::isfinite(v_st) && v_st > 0.0 && std::isfinite(L_cr) && L_cr > 0.0) {
+                /* Equivalent down-gradient field-aligned Alfvén streaming diffusivity
+                 * matching CosmicRay_Update_DriftKick (rsol * v_Alfven * gamma_cr * eCR),
+                 * capped at the M1 free-streaming limit c_red_b * L_cr. */
+                kap_stream = std::min(rsol * (double)GAMMA_COSMICRAY(b) * v_st * L_cr,
+                                      c_red_b * L_cr);
+            }
+        }
+        /* Match CosmicRay_Update_DriftKick: inv_L_phys_10 = 10.0 / L_cell */
         const double cr_speed = std::max(vsig, std::min(c_red_b, kap_raw * (10.0 / L_cell)));
         const double kap_m1_cap = (1.0 / 3.0) * beta_b * beta_b * cr_speed * cr_speed * dt_full;
-        if(std::isfinite(kap) && kap > 0.0 && std::isfinite(kap_m1_cap) && kap_m1_cap > 0.0) {
-            kappa_out[b] = kap / (1.0 + kap / kap_m1_cap);
+        const double kap_tot = kap_diff + kap_stream;
+        if(std::isfinite(kap_tot) && kap_tot > 0.0) {
+            if(kap_diff > 0.0) {
+                if(std::isfinite(kap_m1_cap) && kap_m1_cap > 0.0) {
+                    kappa_out[b] = kap_tot / (1.0 + kap_diff / kap_m1_cap);
+                } else {
+                    kappa_out[b] = 0.0;
+                }
+            } else {
+                kappa_out[b] = kap_stream;
+            }
         } else {
             kappa_out[b] = 0.0;
         }
     }
 }
+
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+/* Refresh CellP[i].Flux_Number_to_Energy_Correction_Factor[b] after commit using the same
+ * CR_log_sinhc spectral-slope relation as CosmicRay_Update_DriftKick so subsequent native
+ * fallback steps never start with a stale correction factor. */
+static void cr_refresh_flux_n_over_e_factor_local(int i)
+{
+    double beta_bins[N_CR_PARTICLE_BINS];
+    for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
+        beta_bins[kb] = (double)return_CRbin_beta_factor(-1, kb, CellP);
+    }
+    const double v_A_gas = std::max(0.0, (double)Get_Gas_ion_Alfven_speed_i(i, P, CellP));
+    for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+        const double eCR = std::max(0.0, (double)CellP[i].CosmicRayEnergy[b]);
+        const double rsol = (double)cosmicrayfluid_rsol_corrfac(b);
+        const double kap_b = std::fabs((double)CellP[i].CosmicRayDiffusionCoeff[b]);
+        const double L_cr = (double)Get_CosmicRayGradientLength(i, b, P, CellP);
+        const double three_chi = (double)return_cosmic_ray_anisotropic_closure_function_threechi(i, b, CellP);
+        const double v_st = three_chi * v_A_gas * (double)return_CRbin_nuplusminus_asymmetry(i, b, CellP);
+        const double f_diff_est = (L_cr > 0.0) ? (rsol * kap_b * eCR / L_cr) : 0.0;
+        const double f_strm_est = rsol * v_st * (double)GAMMA_COSMICRAY(b) * eCR;
+        const double f_sum = f_diff_est + f_strm_est;
+        const double frac_diff = (f_sum > 0.0 && std::isfinite(f_sum))
+                               ? std::min(1.0, std::max(0.0, f_diff_est / f_sum))
+                               : 1.0;
+
+        double alpha_v = 0.0, alpha_qE = 1.0, alpha_nu = -0.6;
+        const double alpha_f0 = (double)CR_return_spectral_slope_target(i, b, CellP);
+        const double xi = (double)All.CR_global_max_rigidity_in_bin[b] / (double)All.CR_global_min_rigidity_in_bin[b];
+        const double ln_xi = std::log(xi);
+        int kCR_m = -1, kCR_p = -1;
+        if(b + 1 < N_CR_PARTICLE_BINS && All.CR_species_ID_in_bin[b + 1] == All.CR_species_ID_in_bin[b]) {
+            kCR_m = b; kCR_p = b + 1;
+        } else if(b > 0 && All.CR_species_ID_in_bin[b - 1] == All.CR_species_ID_in_bin[b]) {
+            kCR_m = b - 1; kCR_p = b;
+        }
+        const double beta_k = beta_bins[b];
+        if(kCR_m >= 0 && kCR_p >= 0) {
+            const double xi_pm_sq = ((double)All.CR_global_min_rigidity_in_bin[kCR_p] * (double)All.CR_global_max_rigidity_in_bin[kCR_p])
+                                  / ((double)All.CR_global_min_rigidity_in_bin[kCR_m] * (double)All.CR_global_max_rigidity_in_bin[kCR_m]);
+            const double beta_p = beta_bins[kCR_p], beta_m = beta_bins[kCR_m];
+            const double kap_m = std::fabs((double)CellP[i].CosmicRayDiffusionCoeff[kCR_m]);
+            const double kap_p = std::fabs((double)CellP[i].CosmicRayDiffusionCoeff[kCR_p]);
+            if(xi_pm_sq > 0.0 && xi_pm_sq != 1.0 && beta_p > 0.0 && beta_m > 0.0 && kap_m > 0.0 && kap_p > 0.0) {
+                const double cand = 2.0 * std::log((beta_p * beta_p * kap_m) / (beta_m * beta_m * kap_p)) / std::log(xi_pm_sq);
+                if(std::isfinite(cand)) { alpha_nu = cand; }
+            }
+        }
+        if(CR_check_if_bin_is_nonrelativistic(b)) { alpha_v = 1.0; alpha_qE = 2.0; }
+        if(beta_k < 1.0 && beta_k > 0.0) {
+            const double omb2 = 1.0 - beta_k * beta_k;
+            alpha_v = omb2 * omb2;
+            alpha_qE = 1.0 + std::sqrt(omb2);
+        }
+        const double alpha_L = -0.5 * alpha_nu;
+        const double c0_a = 1.0 + std::max(std::min(alpha_f0, 0.0), -6.0) - alpha_L;
+        const double d_ab = 2.0 * alpha_v - alpha_nu;
+        const double c0_b = c0_a + d_ab;
+        const double half_ln_xi = 0.5 * ln_xi;
+        const double log_omega_e = (double)CR_log_sinhc(half_ln_xi * (c0_b + alpha_qE))
+                                 - (double)CR_log_sinhc(half_ln_xi * (c0_a + alpha_qE));
+        const double log_omega_n = (double)CR_log_sinhc(half_ln_xi * c0_b)
+                                 - (double)CR_log_sinhc(half_ln_xi * c0_a);
+        const double log_ratio = log_omega_n - log_omega_e;
+        double f_ne = std::isfinite(log_ratio) ? std::exp(log_ratio) : 1.0;
+        if(!(f_ne > 0.0) || !std::isfinite(f_ne)) { f_ne = 1.0; }
+        double f_mod = 1.0 + (f_ne - 1.0) * frac_diff;
+        if(!std::isfinite(f_mod)) { f_mod = 1.0; }
+        CellP[i].Flux_Number_to_Energy_Correction_Factor[b] = (MyFloat)std::max(0.5, std::min(2.0, f_mod));
+    }
+}
+#endif
 
 /* Rank-local symmetric Strang half-step (dt_half) calling GIZMO's native
  * CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients + CR_cooling_and_losses
@@ -2076,11 +2176,16 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
         CrOutWire &ow = loc_out[(size_t)g];
         double du_h2 = 0.0, de_ad2 = 0.0;
         if(transport_only_subcycle) {
-            /* Clamp CR number to exact native bin energy bounds (cosmic_ray_functions.h:1638-1650) */
-#ifdef CRFLUID_EVOLVE_SPECTRUM
+            /* Validate finite non-negative CR energy (all builds) and clamp CR number
+             * to native bin energy bounds matching CosmicRay_Update_DriftKick. */
             for(int b = 0; b < nb; b++) {
                 const double e_b = ow.cr_e[b];
-                if(!std::isfinite(e_b) || e_b < 0.0 || !std::isfinite(ow.cr_n[b])) {
+                if(!std::isfinite(e_b) || e_b < 0.0) {
+                    loc_strang2_bad = 1;
+                    break;
+                }
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                if(!std::isfinite(ow.cr_n[b])) {
                     loc_strang2_bad = 1;
                     break;
                 }
@@ -2095,8 +2200,8 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
                 double n_new = std::min(std::max(ow.cr_n[b], N_min), N_max);
                 if(!(n_new > 0.0) || !std::isfinite(n_new)) { n_new = 0.0; }
                 ow.cr_n[b] = n_new;
-            }
 #endif
+            }
         } else {
             struct gas_cell_data c_end = CellP[i];
             const double rho0_c = (double)CellP[i].Density;
@@ -2272,6 +2377,11 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
             CellP[i].DtCosmicRay_Number_in_Bin[b] = keep_rate ? (MyFloat)((n_val - n_old) * inv_dt_rate) : (MyFloat)0;
 #endif
         }
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+        if(keep_rate) {
+            cr_refresh_flux_n_over_e_factor_local(i);
+        }
+#endif
         const double du_h = cr_res->du_cr_heat[(size_t)g];
         if(du_h > 0.0 && std::isfinite(du_h)) {
             const double u_new = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy + du_h);
