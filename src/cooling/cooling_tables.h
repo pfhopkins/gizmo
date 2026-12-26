@@ -41,6 +41,8 @@ struct cooling_tables_t {
     double epsH0;        /* photoheating rate: HI */
     double epsHep;       /* photoheating rate: HeII */
     double epsHe0;       /* photoheating rate: HeI */
+    double uvb_atime_cached; /* All.cf_atime for which uvb_atime_fac was precomputed on host */
+    double uvb_atime_fac;    /* precomputed Compton UVB scale-factor prefactor */
 
 #ifdef COOL_METAL_LINES_BY_SPECIES
     /* Metal-line cooling tables (interpolation grids over nH, T, redshift) */

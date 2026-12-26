@@ -1461,7 +1461,11 @@ struct GhostStrideKickSend {
     int first_unchanged = 0;
 };
 bool ghost_refresh_stride_plan_build_kick_send(const int *cell_indices, const int *export_rows, int count, unsigned class_mask);
+bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, const int *d_export_rows, int count,
+                                                      int n_gas, unsigned class_mask,
+                                                      const int *class_exp_counts, int n_class_exp);
 bool ghost_refresh_stride_plan_kick_send(int max_class, int export_count, GhostStrideKickSend &send);
+const unsigned char *ghost_send_home_device_bitmap(int n_gas, int *span_out);
 int  ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
                                                   const int **d_send_slots_out, char **d_send_buf_out,
                                                   int *tot_send_out);

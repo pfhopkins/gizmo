@@ -35,6 +35,7 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
 extern int  hydro_substep_default_space_is_host(void);
 extern void hydro_substep_dev_cache_acquire(int, int, long long, int, int64_t, int, const int *, const int64_t *, const int *, int *, int64_t, size_t);
 extern int  hydro_substep_dev_cache_can_run_first_compact(int, int64_t);
+extern int  hydro_substep_dev_cache_can_pack_first_device_only(int, int, int, int);
 extern int  hydro_substep_dev_cache_pack_first(struct particle_data *, struct gas_cell_data *, int, int, int,
                                                const int *, int, const int64_t *, const int *, bool, bool, bool &);
 extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct gas_cell_data *,
@@ -112,7 +113,8 @@ extern bool transport_substep_wire_census_enabled(void);
 extern void transport_substep_note_skipped_wire_producer(int n_act, bool stop, bool host_path);
 #endif
 extern int  transport_substep_kick_hbm_is_active(void);
-extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int, unsigned);
+extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int, unsigned,
+                                               const struct transport_level_rows *levels_opt = nullptr);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int, int overlap_c_max = -1);
 extern int  transport_substep_kick_prepare_round(int, int, int, const struct transport_substep_pair_geom *, int64_t);
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
@@ -3089,25 +3091,48 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        && g_substep_vsig == NULL
        && hydro_substep_dev_cache_can_run_first_compact(n_rows_now, csr_pairs_now)) {
         const bool prepare_kick = All.Transport_Subcycle_N >= 2 && g_substep_geom_active;
-        if(transport_require_host_rows(TransportHostRows::LazyPackFirst)
-           && hydro_substep_dev_cache_pack_first(P, CellP, N_gas, ghost_get_num_local(), ghost_get_num_ghosts(),
-                                              gizmo_sym_active_indices, n_rows_now,
-                                              gizmo_sym_csr_offsets(),
-                                              gizmo_sym_neighbor_list.neighbors,
-                                              prepare_kick, tsub_prezeroed_gpu_wb, ghost_wakeups_zeroed)) {
+        const bool dev_only_first = (gizmo_particle_storage_is_device_resident() != 0
+            && !g_substep_run_on_host
+            && hydro_substep_dev_cache_can_pack_first_device_only(n_rows_now, N_gas, ghost_get_num_local(), ghost_get_num_ghosts()));
+        int packed_first = 0;
+        if(dev_only_first) {
+            packed_first = hydro_substep_dev_cache_pack_first(P, CellP, N_gas, ghost_get_num_local(), ghost_get_num_ghosts(),
+                                                              gizmo_sym_active_indices, n_rows_now,
+                                                              gizmo_sym_csr_offsets(),
+                                                              gizmo_sym_neighbor_list.neighbors,
+                                                              prepare_kick, tsub_prezeroed_gpu_wb, ghost_wakeups_zeroed);
+        }
+        if(!packed_first && (!dev_only_first || !gizmo_sym_active_indices)
+           && gizmo_controlled_stop_local_reason() == NULL
+           && transport_require_host_rows(TransportHostRows::LazyPackFirst)) {
+            packed_first = hydro_substep_dev_cache_pack_first(P, CellP, N_gas, ghost_get_num_local(), ghost_get_num_ghosts(),
+                                                              gizmo_sym_active_indices, n_rows_now,
+                                                              gizmo_sym_csr_offsets(),
+                                                              gizmo_sym_neighbor_list.neighbors,
+                                                              prepare_kick, tsub_prezeroed_gpu_wb, ghost_wakeups_zeroed);
+        }
+        if(packed_first) {
             direct_substep_out = 1;
             /* Prepare pure-HBM GPU kick state (O(n_rows_now)) when multi-substep loop runs in HBM;
              * sets defer_out_dl=1 so Dt_Rad_* stays in HBM across all sub-steps. */
             if(prepare_kick) {
                 unsigned wire_classes = 0;
-#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE)
+                const struct transport_level_rows *levels_opt = nullptr;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                levels_opt = &g_level_rows;
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
                 // The boundary pipeline runs only on nonfinal cached-flux rounds.
                 if(All.Transport_Subcycle_N > 2 && g_level_ghost_strides_valid) {
                     const int last_class = transport_level_floor_log2(All.Transport_Subcycle_N - 2);
                     wire_classes = g_level_overlap_class_mask & ((1u << (last_class + 1)) - 1);
                 }
 #endif
-                transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now, wire_classes);
+#endif
+                if(!transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now, wire_classes, levels_opt)
+                   && !gizmo_sym_active_indices && gizmo_controlled_stop_local_reason() == NULL
+                   && transport_require_host_rows(TransportHostRows::LazyPackFirst)) {
+                    transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now, wire_classes, levels_opt);
+                }
                 const int enable_direct_gh = (!g_substep_run_on_host && hydro_substep_dev_cache_is_cells_active()
                                               && transport_substep_kick_hbm_is_active()) ? 1 : 0;
                 hydro_substep_dev_cache_set_direct_ghost_recv(enable_direct_gh);

@@ -228,6 +228,18 @@ const std::vector<int> *hydro_substep_long_row_ids(int n_act)
     return g_substep_long_ids_valid && n_act <= g_substep_dev_csr_rows ? &g_substep_long_ids : nullptr;
 }
 
+const int *hydro_substep_long_row_ids_device(int n_act, int *count_out)
+{
+    if(count_out) {*count_out = 0;}
+    if(!g_substep_long_ids_valid || n_act <= 0 || n_act > g_substep_dev_csr_rows || !g_substep_dev_long_ids) {
+        return nullptr;
+    }
+    const int cnt = (int)(std::lower_bound(g_substep_long_ids.begin(), g_substep_long_ids.end(), n_act)
+                          - g_substep_long_ids.begin());
+    if(count_out) {*count_out = cnt;}
+    return (cnt > 0) ? g_substep_dev_long_ids : nullptr;
+}
+
 TransportLongRowSlice hydro_substep_long_row_slice(const std::vector<int> &long_ids,
                                                    const int *device_ids, int n_act)
 {
@@ -2404,6 +2416,26 @@ int hydro_substep_dev_cache_can_run_first_compact(int n_rows_now, int64_t n_pair
     return 0;
 }
 
+int hydro_substep_dev_cache_can_pack_first_device_only(int n_rows_now, int n_gas, int num_local, int num_ghosts)
+{
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+    if(gizmo_gpu_default_space_is_host() == 0
+       && gizmo_particle_storage_is_device_resident() != 0
+       && g_substep_dev_csr_active && g_substep_dev_cells_active
+       && g_substep_first_geom_active && !g_substep_dev_cells_packed
+       && n_rows_now > 0 && n_rows_now == g_substep_dev_csr_rows
+       && n_gas <= g_substep_dev_cells_slots
+       && (num_local + num_ghosts) <= g_substep_dev_cells_slots
+       && transport_substep_device_active() != nullptr
+       && transport_substep_device_offsets() != nullptr) {
+        return 1;
+    }
+#else
+    (void)n_rows_now; (void)n_gas; (void)num_local; (void)num_ghosts;
+#endif
+    return 0;
+}
+
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
 struct TransportTouchedCount {
     int slots = 0;
@@ -2657,7 +2689,8 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                && P_host == P && CellP_host == CellP);
 
     const bool sparse = hydro_substep_first_sparse_eligible(n_rows_all, n_gas_tot);
-    if(sparse && in_place_gpu && offsets_host && n_rows_all <= g_substep_dev_csr_rows) {
+    if(sparse && in_place_gpu && n_rows_all <= g_substep_dev_csr_rows
+       && (n_rows_all == g_substep_dev_csr_rows || offsets_host != nullptr)) {
         const int64_t pairs = n_rows_all == g_substep_dev_csr_rows
             ? g_substep_dev_csr_pairs : offsets_host[n_rows_all];
         used_sparse = hydro_substep_pack_first_resident(n_rows_all, pairs, n_gas, num_local, num_ghosts,

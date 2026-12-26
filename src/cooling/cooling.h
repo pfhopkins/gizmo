@@ -49,6 +49,8 @@ struct CoolingRankTotals {
     double cool_gpu_s_cum; // Wall time in the GPU path, including completion waits.
     double cool_host_s_cum;
     double pre_cool_s_cum;
+    double cool_pass2_s_cum;
+    double cool_pass2_s_max_call;
 };
 
 extern "C" void cooling_set_step_start(double step_start);

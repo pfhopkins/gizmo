@@ -1085,7 +1085,7 @@ void set_non_standard_physics_for_current_time(void)
 #ifdef COOLING
 extern "C" void cooling_get_abandon_totals(long long *elig, long long *queued, long long *ovf);
 extern "C" void cooling_get_cr_replay_totals(long long *queued, long long *ovf, double *replay_s);
-static constexpr int cool_imbal_metrics = 13;
+static constexpr int cool_imbal_metrics = 15;
 
 static void reduce_cooling_imbalance(void *in, void *inout, int *len, MPI_Datatype *)
 {
@@ -1113,7 +1113,8 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s, double 
                                               cooling.cool_gpu_s_cum, stop_poll_s, cooling.pre_cool_s_cum,
                                               (double)ab_elig, (double)ab_queued, (double)ab_ovf,
                                               cr_replay_s, (double)cr_queued, (double)cr_ovf,
-                                              drain_s, stop_mpi_s};
+                                              drain_s, stop_mpi_s,
+                                              cooling.cool_pass2_s_cum, cooling.cool_pass2_s_max_call};
     double send[3][cool_imbal_metrics], reduced[3][cool_imbal_metrics];
     for(auto &row : send) {memcpy(row, local, sizeof(local));}
     MPI_Datatype type;
@@ -1129,7 +1130,8 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s, double 
         printf("..cool_imbal (calls=%lld): act r0/mean/max=%.0f/%.1f/%.0f"
                " cool_s r0/mean/max=%.6f/%.6f/%.6f gpu_s r0/mean/max=%.6f/%.6f/%.6f"
                " poll_s r0/mean/max=%.6f/%.6f/%.6f drain_s r0/mean/max=%.6f/%.6f/%.6f"
-               " stop_mpi_s r0/mean/max=%.6f/%.6f/%.6f pre_cool_s r0/mean/max=%.6f/%.6f/%.6f"
+               " stop_mpi_s r0/mean/max=%.6f/%.6f/%.6f pass2_s r0/mean/max=%.6f/%.6f/%.6f pass2_max_call=%.6f"
+               " pre_cool_s r0/mean/max=%.6f/%.6f/%.6f"
                " ab_all=%.0f/%.0f(%.3e) ab_max=%.0f ab_ovf=%.0f"
                " cr_replay_s r0/mean/max=%.6f/%.6f/%.6f cr_ab=%.0f cr_max=%.0f cr_ovf=%.0f\n",
                calls, local[0], reduced[1][0] / NTask, reduced[2][0],
@@ -1138,6 +1140,7 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s, double 
                local[3], reduced[1][3] / NTask, reduced[2][3],
                local[11], reduced[1][11] / NTask, reduced[2][11],
                local[12], reduced[1][12] / NTask, reduced[2][12],
+               local[13], reduced[1][13] / NTask, reduced[2][13], reduced[2][14],
                local[4], reduced[1][4] / NTask, reduced[2][4],
                reduced[1][6], reduced[1][5], ab_frac, reduced[2][6], reduced[1][7],
                local[8], reduced[1][8] / NTask, reduced[2][8],
