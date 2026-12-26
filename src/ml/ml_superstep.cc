@@ -10987,10 +10987,14 @@ void ml_superstep_finalize(void)
     MPI_Allreduce(loc_q3, glob_q3, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     if(g_ss_ctx.mode != 0) {
         unsigned long long loc_prom = (unsigned long long)g_ss_ctx.stat_promoted, tot_prom = 0;
-        double max_prop_ms = 0.0, max_train_ms = 0.0;
+        double max_prop_ms = 0.0, max_train_ms = 0.0, loc_cf_ovh_ms = 0.0, max_cf_ovh_ms = 0.0;
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            loc_cf_ovh_ms += ml_ss_mp_coord::g_cf_pockets[r].stat_overhead_ms;
+        }
         MPI_Allreduce(&loc_prom, &tot_prom, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&g_ss_ctx.stat_prop_ms, &max_prop_ms, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&g_ss_ctx.stat_train_ms, &max_train_ms, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_cf_ovh_ms, &max_cf_ovh_ms, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if(ThisTask == 0) {
             const double dkz_rep = (g_ss_ctx.gas_pot_valid && g_ss_ctx.mp_gas_state.gas_disk_vert)
                                  ? g_ss_ctx.mp_gas_state.disk_kz : 1.0;
@@ -11022,7 +11026,6 @@ void ml_superstep_finalize(void)
                    (unsigned long long)g_ss_ctx.stat_cool_ti_vetoes,
                    max_train_ms, max_prop_ms);
             unsigned long long cf_win = 0, cf_com = 0, cf_rej = 0, cf_evb = 0, cf_evi = 0;
-            double cf_ovh_ms = 0.0;
             int cf_max_j = 0;
             for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
                 cf_win      += (unsigned long long)ml_ss_mp_coord::g_cf_pockets[r].stat_windows;
@@ -11030,16 +11033,15 @@ void ml_superstep_finalize(void)
                 cf_rej      += (unsigned long long)ml_ss_mp_coord::g_cf_pockets[r].stat_rejected;
                 cf_evb      += (unsigned long long)ml_ss_mp_coord::g_cf_pockets[r].stat_ev_bypassed;
                 cf_evi      += (unsigned long long)ml_ss_mp_coord::g_cf_pockets[r].stat_ev_interrupted;
-                cf_ovh_ms   += ml_ss_mp_coord::g_cf_pockets[r].stat_overhead_ms;
                 if(ml_ss_mp_coord::g_cf_pockets[r].stat_max_jump > cf_max_j) {
                     cf_max_j = ml_ss_mp_coord::g_cf_pockets[r].stat_max_jump;
                 }
             }
-            if(cf_win > 0 || cf_rej > 0 || ml_ss_mp_coord::g_cf_max_concurrent > 0 || cf_ovh_ms > 0.0) {
+            if(cf_win > 0 || cf_rej > 0 || ml_ss_mp_coord::g_cf_max_concurrent > 0 || max_cf_ovh_ms > 0.0) {
                 printf("ML_CF_MULTIPOCKET summary: mode=%d max_conc=%d cf_windows=%llu cf_committed=%llu "
-                       "cf_rejected=%llu cf_ev_bypass=%llu cf_ev_int=%llu cf_max_jump_bins=%d cf_overhead_ms=%.2f\n",
+                       "cf_rejected=%llu cf_ev_bypass=%llu cf_ev_int=%llu cf_max_jump_bins=%d cf_overhead_maxrank_ms=%.2f\n",
                        g_ss_ctx.mode, ml_ss_mp_coord::g_cf_max_concurrent,
-                       cf_win, cf_com, cf_rej, cf_evb, cf_evi, cf_max_j, cf_ovh_ms);
+                       cf_win, cf_com, cf_rej, cf_evb, cf_evi, cf_max_j, max_cf_ovh_ms);
             }
             fflush(stdout);
         }

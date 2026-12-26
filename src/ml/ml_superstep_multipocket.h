@@ -67,9 +67,8 @@ struct CfPocketCtx {
     /* Calibration burst snapshot for consistent classical cooling baseline */
     int64_t                      cal_ti_beg = 0;
     int                          cal_attempts = 0;
-    double                       last_eval_ms = 0.01;
-    double                       acc_overhead_ms = 0.0; /* pending gather/pre-check/rejected overhead consumed by cf_ad_propose_into_scratch */
-    double                       stat_overhead_ms = 0.0; /* total coordinator/proposal/rejection wallclock ms across all modes */
+    double                       acc_overhead_ms = 0.0; /* Mode 1 pending overhead consumed once by cf_ad_propose_into_scratch */
+    double                       stat_overhead_ms = 0.0; /* cumulative readiness/gather/budget/proposal-loop ms (excludes Engine 2 vote/commit) */
     double                       pending_signed_alpha = 0.0;
     double                       cum_abs_alpha = 0.0;
     double                       cum_signed_alpha = 0.0;
@@ -138,9 +137,10 @@ static inline double cf_key_overlap_frac(const std::vector<MlParticleKey> &cur,
 }
 
 /* Typed rejection reason for cf_alpha_budget_check():
- * - CF_ALPHA_LIFETIME_LOCKED: committed |cum_signed_alpha| >= 0.90*cap, or a second headroom overshoot
- *   occurred after the one per-cohort headroom recalibration was already used (non-recoverable until
- *   cohort turnover < 50% key overlap).
+ * - CF_ALPHA_LIFETIME_LOCKED: recalibration suppressed. Committed |cum_signed_alpha| >= 0.90*cap blocks
+ *   all further attempts until cohort turnover (< 50% key overlap); after headroom_recal_used is set,
+ *   further single-try overshoots also return LIFETIME_LOCKED (suppressing recalibration while still
+ *   allowing the retry loop to step b_try down if a smaller window fits within cap).
  * - CF_ALPHA_SIGNED_HEADROOM: committed drift < 0.90*cap and headroom recalibration has not yet been
  *   used for this cohort, so Mode 1 may recalibrate once while preserving cum_signed_alpha.
  * - CF_ALPHA_GAS_CAP / CF_ALPHA_JITTER_ABS / CF_ALPHA_JITTER_SQ: recoverable per-epoch caps. */
@@ -157,6 +157,19 @@ static inline bool cf_alpha_reason_recoverable(CfAlphaRejectReason r)
 {
     return (r == CF_ALPHA_GAS_CAP || r == CF_ALPHA_JITTER_ABS ||
             r == CF_ALPHA_JITTER_SQ || r == CF_ALPHA_SIGNED_HEADROOM);
+}
+
+/* Decide whether a failed Mode 1 proposal loop should bump cal_epoch, consuming the one-shot
+ * per-cohort headroom_recal_used bit only when headroom (not per-epoch jitter) forced recalibration. */
+static inline bool cf_decide_recal_on_reject(bool hit_jitter_or_gas, bool hit_headroom,
+                                             bool &headroom_recal_used)
+{
+    if(hit_jitter_or_gas) {return true;}
+    if(hit_headroom && !headroom_recal_used) {
+        headroom_recal_used = true;
+        return true;
+    }
+    return false;
 }
 
 /* Member-cohort anchored energy-drift & thermostat budget helper (shared by production & unit test):
@@ -206,9 +219,8 @@ static inline CfAlphaRejectReason cf_alpha_budget_check(double &cum_abs_alpha,
         cum_abs_alpha = 0.0;
         cum_sq_alpha  = 0.0;
         if(has_gas) {
-            cum_signed_alpha    = 0.0;
-            headroom_recal_used = false;
-            budget_keys         = cur_keys_sorted;
+            cum_signed_alpha = 0.0;
+            budget_keys      = cur_keys_sorted;
         }
         budget_ti     = ti_cur;
     }
@@ -388,8 +400,8 @@ static bool cf_ad_propose_into_scratch(void *user_ctx, const MlModelLease &lease
     }
     rep.valid              = 1;
     rep.veto_mask          = all_ok ? 0ULL : ML_DEPLOY_VETO_OOD;
-    rep.eval_ms            = std::max(0.001, pc->last_eval_ms + pc->acc_overhead_ms);
-    pc->acc_overhead_ms    = 0.0; /* cleared only once consumed by ml_deploy_propose */
+    rep.eval_ms            = std::max(0.001, pc->acc_overhead_ms);
+    pc->acc_overhead_ms    = 0.0; /* consumed once by shadow step or ml_deploy_propose; zero double-charge or drop */
     /* Telemetry-only: never fabricate or floor saved_est_ms at eval_ms. */
     rep.saved_est_ms       = 0.0;
     rep.scratch_bytes_used = 0u;
@@ -1055,13 +1067,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         mark_bndry_for_dt(dt_w);
 
         /* Start ML overhead timer before Mode 1 readiness collectives, calibration launch,
-         * key gather, budget checks, and proposal loop so all coordinator overhead is charged. */
+         * key gather, budget checks, and proposal loop so coordinator overhead is charged. */
         const auto t_prop_loop0 = std::chrono::steady_clock::now();
         auto charge_exit_ms = [&]() {
             const double dt_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_prop_loop0).count();
             pc.stat_overhead_ms += dt_ms;
-            pc.acc_overhead_ms  += dt_ms;
+            if(mode == 1) {pc.acc_overhead_ms += dt_ms;}
         };
 
         /* Mode 1: collective readiness agreement across all ranks before branching between
@@ -1174,7 +1186,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             continue;
         }
         bool prop_ok = false;
-        bool any_recoverable = false;
+        bool hit_jitter_or_gas = false;
         bool hit_headroom = false;
         double accepted_signed_alpha = 0.0;
         int b_try = b_cut;
@@ -1201,8 +1213,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     glob_keys_sorted, (int64_t)All.Ti_Current, ti_cooldown,
                     glob_signed_a, budget_cap, has_gas_b, mode);
                 if(try_r != CF_ALPHA_OK) {
-                    if(cf_alpha_reason_recoverable(try_r)) {any_recoverable = true;}
-                    if(try_r == CF_ALPHA_SIGNED_HEADROOM)  {hit_headroom = true;}
+                    if(try_r == CF_ALPHA_GAS_CAP || try_r == CF_ALPHA_JITTER_ABS || try_r == CF_ALPHA_JITTER_SQ) {
+                        hit_jitter_or_gas = true;
+                    } else if(try_r == CF_ALPHA_SIGNED_HEADROOM) {
+                        hit_headroom = true;
+                    }
                     if(has_gas_b) {break;} /* gas cooldown tripped */
                     b_try--;
                     continue; /* collisionless: step down b_try rather than prematurely locking cohort */
@@ -1216,12 +1231,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         const double ev_ms_tot = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_prop_loop0).count();
         pc.stat_overhead_ms += ev_ms_tot;
+        if(mode == 1) {pc.acc_overhead_ms += ev_ms_tot;}
         if(!prop_ok) {
             pc.stat_rejected++;
-            pc.acc_overhead_ms += ev_ms_tot;
-            if(mode == 1 && any_recoverable) {
-                /* Recalibrate on recoverable jitter/gas/headroom caps, never on committed lifetime locks. */
-                if(hit_headroom) {pc.headroom_recal_used = true;}
+            if(mode == 1 && cf_decide_recal_on_reject(hit_jitter_or_gas, hit_headroom, pc.headroom_recal_used)) {
                 pc.cal_epoch++;
             }
             continue;
@@ -1232,7 +1245,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_dt_phys         = dt_w;
         pc.open_ti_beg          = (int64_t)All.Ti_Current;
         pc.open_ti_end          = (int64_t)All.Ti_Current + (1LL << b_cut);
-        pc.last_eval_ms         = ev_ms_tot; /* acc_overhead_ms is folded and cleared inside cf_ad_propose_into_scratch */
         pc.pending_signed_alpha = accepted_signed_alpha;
         pc.last_jump_bins       = b_cut - glob_min_in;
 
@@ -1245,17 +1257,19 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                                 dt_w, topo_ep, nullptr, true);
             }
             if(!ml_deploy_get_region_status(pc.region_id, st) || st.state != ML_DEPLOY_READY) {
-                pc.acc_overhead_ms += ev_ms_tot;
-                continue;
+                continue; /* shadow step already consumed acc_overhead_ms if it ran; zero double-charge */
             }
+            /* Always invoke collective ml_deploy_global_vote across all ranks even if begin_window_raw
+             * or propose vetoed rank-locally (prevents MPI collective deadlock and clears in_proposing). */
             uint64_t gveto = 0ULL;
-            if(!ml_deploy_begin_window_raw(pc.region_id, pc.open_txn_id,
-                                           pc.member_keys.data(), (int)pc.member_keys.size(),
-                                           dt_w, 1, topo_ep, nullptr, true) ||
-               !ml_deploy_propose(pc.region_id) ||
-               ml_deploy_global_vote(MPI_COMM_WORLD, pc.region_id, &gveto) != ML_DEPLOY_VOTE_ACCEPTED) {
+            const bool b_ok = ml_deploy_begin_window_raw(pc.region_id, pc.open_txn_id,
+                                                         pc.member_keys.data(), (int)pc.member_keys.size(),
+                                                         dt_w, 1, topo_ep, nullptr, true);
+            if(b_ok) {(void)ml_deploy_propose(pc.region_id);}
+            const MlDeployVoteOutcome vo = ml_deploy_global_vote(MPI_COMM_WORLD, pc.region_id, &gveto);
+            if(!b_ok || vo != ML_DEPLOY_VOTE_ACCEPTED) {
                 pc.stat_rejected++;
-                continue;
+                continue; /* if propose did not run, acc_overhead_ms remains intact for next call */
             }
         } else {
             /* Modes 2 & 3 classical controls: capture snapshot directly for rollback parity */
@@ -1264,7 +1278,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.stat_rejected++;
                 continue;
             }
-            pc.acc_overhead_ms = 0.0; /* total overhead already accounted in pc.stat_overhead_ms */
         }
 
         /* Arm chord velocities at window OPEN for smooth native drift across [ti_beg, ti_end] */
@@ -1744,14 +1757,15 @@ static bool self_test_multipocket(MPI_Comm comm)
             }
             if(!ml_deploy_finalize_registry(comm)) {ok = 0;}
 
-            /* Open ALL 3 pockets concurrently */
+            /* Open all 3 pockets concurrently (collective-safe begin -> propose -> global_vote) */
             for(int p = 0; p < 3 && ok; p++) {
                 uint64_t gv = 0ULL;
-                if(!ml_deploy_sync_readiness(comm, rids[p], topo) ||
-                   !ml_deploy_shadow_step_raw(comm, rids[p], st[p].keys, 4, 0.1, topo, nullptr, true) ||
-                   !ml_deploy_begin_window_raw(rids[p], (uint64_t)(20 + p), st[p].keys, 4, 0.1, 1, topo, nullptr, true) ||
-                   !ml_deploy_propose(rids[p]) ||
-                   ml_deploy_global_vote(comm, rids[p], &gv) != ML_DEPLOY_VOTE_ACCEPTED) {
+                const bool r_ok = ml_deploy_sync_readiness(comm, rids[p], topo) &&
+                                  ml_deploy_shadow_step_raw(comm, rids[p], st[p].keys, 4, 0.1, topo, nullptr, true);
+                const bool b_ok = r_ok && ml_deploy_begin_window_raw(rids[p], (uint64_t)(20 + p), st[p].keys, 4, 0.1, 1, topo, nullptr, true);
+                if(b_ok) {(void)ml_deploy_propose(rids[p]);}
+                const MlDeployVoteOutcome vo = ml_deploy_global_vote(comm, rids[p], &gv);
+                if(!b_ok || vo != ML_DEPLOY_VOTE_ACCEPTED) {
                     ok = 0;
                 } else {
                     st[p].open = 1;
@@ -1759,7 +1773,7 @@ static bool self_test_multipocket(MPI_Comm comm)
             }
             if(ml_deploy_active_open_windows() < 3) {ok = 0;}
 
-            /* Single-rank overlap on Rank min(2, n_ranks-1) for Pocket 1 ONLY -> rolls back ONLY Pocket 1! */
+            /* Single-rank overlap on Rank min(2, n_ranks-1) for Pocket 1 only -> rolls back only Pocket 1 */
             const int det_rank = (n_ranks > 2) ? 2 : (n_ranks - 1);
             int loc_ov1 = (rank == det_rank) ? 1 : 0, glob_ov1 = 0;
             MPI_Allreduce(&loc_ov1, &glob_ov1, 1, MPI_INT, MPI_LOR, comm);
@@ -1770,10 +1784,31 @@ static bool self_test_multipocket(MPI_Comm comm)
                     ok = 0;
                 }
             }
-            /* Verify Pocket 1 rolled back to exact opening snap while Pockets 0 & 2 stayed open! */
+            /* Verify Pocket 1 rolled back to exact opening snap while Pockets 0 & 2 stayed open */
             if(st[1].open != 0 || st[0].open != 1 || st[2].open != 1) {ok = 0;}
             for(int k = 0; k < 4; k++) {
                 if(std::fabs(st[1].val[k] - st[1].snap[k]) > 1.0e-15) {ok = 0;}
+            }
+
+            /* Asymmetric single-rank begin_window_raw veto check (rank 0 passes key overlapping open Pocket 0
+             * while other ranks pass valid Pocket 1 keys): all ranks must complete ml_deploy_global_vote
+             * cleanly without deadlock, clear in_proposing, and allow a subsequent valid Pocket 1 window. */
+            {
+                const MlParticleKey *asym_keys = (rank == 0) ? st[0].keys : st[1].keys;
+                uint64_t gv_a = 0ULL;
+                const bool b_a = ml_deploy_begin_window_raw(rids[1], 99ULL, asym_keys, 4, 0.1, 1, topo, nullptr, true);
+                if(b_a) {(void)ml_deploy_propose(rids[1]);}
+                const MlDeployVoteOutcome vo_a = ml_deploy_global_vote(comm, rids[1], &gv_a);
+                if(vo_a != ML_DEPLOY_VOTE_REJECTED || (gv_a & ML_DEPLOY_VETO_OVERLAPPING_MEMBERS) == 0ULL) {ok = 0;}
+                /* Confirm rank 0 cleared in_proposing so a valid follow-up window on Pocket 1 opens & commits */
+                uint64_t gv_b = 0ULL, gi_b = 0ULL;
+                const bool b_b = ml_deploy_begin_window_raw(rids[1], 100ULL, st[1].keys, 4, 0.1, 1, topo, nullptr, true);
+                if(b_b) {(void)ml_deploy_propose(rids[1]);}
+                if(!b_b || ml_deploy_global_vote(comm, rids[1], &gv_b) != ML_DEPLOY_VOTE_ACCEPTED ||
+                   ml_deploy_poll_interrupt_or_commit(comm, rids[1], 100ULL, 0ULL, true, &gi_b) != ML_DEPLOY_POLL_COMMITTED) {
+                    ok = 0;
+                }
+                st[1].open = 0;
             }
 
             /* Simulated particle permutation while Pockets 0 & 2 remain open -> Mode B union mask remap */
@@ -1850,7 +1885,11 @@ static bool self_test_multipocket(MPI_Comm comm)
             const CfAlphaRejectReason ov_r = cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 20000, 1000, 0.05, 0.02, false, 2);
             if(ov_r != CF_ALPHA_SIGNED_HEADROOM || !cf_alpha_reason_recoverable(ov_r)) {ok = 0;}
             if(cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 20010, 1000, 0.001, 0.02, false, 2) != CF_ALPHA_OK) {ok = 0;}
-            osc_hr = true; /* simulate one headroom recalibration already consumed on this cohort */
+            /* Exercise production cf_decide_recal_on_reject helper: jitter+headroom does NOT burn osc_hr;
+             * headroom-only sets osc_hr=true so a second overshoot returns non-recoverable LIFETIME_LOCKED. */
+            if(!cf_decide_recal_on_reject(true, true, osc_hr) || osc_hr) {ok = 0;}
+            if(!cf_decide_recal_on_reject(false, true, osc_hr) || !osc_hr) {ok = 0;}
+            if(cf_decide_recal_on_reject(false, true, osc_hr)) {ok = 0;}
             const CfAlphaRejectReason ov_r2 = cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_hr, osc_k, osc_ti, cohort_a, 20020, 1000, 0.05, 0.02, false, 2);
             if(ov_r2 != CF_ALPHA_LIFETIME_LOCKED || cf_alpha_reason_recoverable(ov_r2)) {ok = 0;}
 
