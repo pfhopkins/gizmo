@@ -83,9 +83,10 @@ struct CfPocketCtx {
     double                       stat_overhead_ms = 0.0; /* cumulative readiness/gather/budget/proposal-loop ms (excludes Engine 2 vote/commit) */
     double                       pending_signed_alpha = 0.0;
     double                       pending_rel_de = 0.0;
-    double                       pending_shadow_rel_err = 0.0;
-    double                       shadow_verified_dt = 0.0; /* max dt_w verified against native MFM (gas) or converged KDK (collisionless) */
-    MlModelIdentity              verified_kin_id{};        /* published cf_kin_3d identity verified up to shadow_verified_dt */
+    double                       pending_shadow_rel_err  = 1.0;
+    double                       shadow_verified_dt      = 0.0; /* max dt_w verified against native MFM (gas) or converged KDK (collisionless) */
+    double                       verified_shadow_rel_err = 1.0; /* measured trajectory shadow residual for (verified_kin_id, verified_th_id) */
+    MlModelIdentity              verified_kin_id{};             /* published cf_kin_3d identity verified up to shadow_verified_dt */
     MlModelIdentity              verified_th_id{};         /* published cf_thermo_3d identity verified up to shadow_verified_dt (gas) */
     bool                         shadow_pending     = false;
     int64_t                      shadow_ti_beg      = 0;
@@ -313,8 +314,9 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
 }
 
 /* Serialize / restore slot-independent cohort-lifetime energy-drift budgets (physical-time cooldowns),
- * per-slot calibration cohort bindings, and (when RT is compiled in) generation-bound RT holdout rows
- * inside the unversioned GMLB outer envelope (payload format v4, backward-compatible with v2/v3). */
+ * per-slot calibration cohort bindings + pending recalibration budget resets, and (when RT is compiled in)
+ * generation-bound RT holdout rows inside the unversioned GMLB outer envelope (payload format v5,
+ * backward-compatible with v2/v3/v4). */
 static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
 {
     out.clear();
@@ -322,7 +324,7 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
         const uint8_t *b = static_cast<const uint8_t *>(p);
         out.insert(out.end(), b, b + n);
     };
-    const uint32_t ver = 4u;
+    const uint32_t ver = 5u;
     const uint32_t n_budgets = (uint32_t)std::min(g_cf_cohort_budgets.size(), ML_CF_MAX_COHORT_BUDGETS);
     const uint32_t n_slots   = (uint32_t)ML_CF_MAX_POCKETS;
     push_raw(&ver, sizeof(ver));
@@ -343,7 +345,10 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
     for(uint32_t r = 0u; r < n_slots; r++) {
         const CfPocketCtx &pc = g_cf_pockets[r];
         const uint32_t nck = (uint32_t)pc.cal_cohort_keys.size();
+        const uint32_t pr_flag = pc.pending_recal_budget_reset ? 1u : 0u;
         push_raw(&pc.cal_epoch, sizeof(uint64_t));
+        push_raw(&pr_flag, sizeof(pr_flag));
+        push_raw(&pc.pending_recal_budget_epoch, sizeof(uint64_t));
         push_raw(&nck, sizeof(nck));
         if(nck > 0u) {push_raw(pc.cal_cohort_keys.data(), (size_t)nck * sizeof(MlParticleKey));}
     }
@@ -371,7 +376,7 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
     if(!pop_raw(&ver, sizeof(ver)) || !pop_raw(&n_budgets, sizeof(n_budgets)) || !pop_raw(&n_slots, sizeof(n_slots))) {
         return false;
     }
-    if((ver != 2u && ver != 3u && ver != 4u) || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
+    if((ver != 2u && ver != 3u && ver != 4u && ver != 5u) || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
         return false;
     }
     std::vector<CfCohortBudget> tmp_b(n_budgets);
@@ -405,11 +410,23 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         tmp_b[b].keys.resize(nk);
         if(nk > 0u && !pop_raw(tmp_b[b].keys.data(), (size_t)nk * sizeof(MlParticleKey))) {return false;}
     }
-    struct SlotCalRest { uint64_t ep = 1ULL; std::vector<MlParticleKey> keys; };
+    struct SlotCalRest {
+        uint64_t ep = 1ULL;
+        bool     pr_reset = false;
+        uint64_t pr_ep = 0ULL;
+        std::vector<MlParticleKey> keys;
+    };
     std::vector<SlotCalRest> tmp_c(n_slots);
     for(uint32_t r = 0u; r < n_slots; r++) {
         uint32_t nck = 0u;
-        if(!pop_raw(&tmp_c[r].ep, sizeof(uint64_t)) || !pop_raw(&nck, sizeof(nck))) {return false;}
+        if(!pop_raw(&tmp_c[r].ep, sizeof(uint64_t))) {return false;}
+        if(ver >= 5u) {
+            uint32_t pr_flag = 0u;
+            if(!pop_raw(&pr_flag, sizeof(pr_flag)) || pr_flag > 1u ||
+               !pop_raw(&tmp_c[r].pr_ep, sizeof(uint64_t))) {return false;}
+            tmp_c[r].pr_reset = (pr_flag != 0u);
+        }
+        if(!pop_raw(&nck, sizeof(nck))) {return false;}
         if(nck > (uint32_t)ML_CF_MAX_MEMBERS) {return false;}
         tmp_c[r].keys.resize(nck);
         if(nck > 0u && !pop_raw(tmp_c[r].keys.data(), (size_t)nck * sizeof(MlParticleKey))) {return false;}
@@ -437,9 +454,11 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
 #endif
     g_cf_cohort_budgets = std::move(tmp_b);
     for(uint32_t r = 0u; r < n_slots; r++) {
-        g_cf_pockets[r].cal_epoch         = tmp_c[r].ep;
-        g_cf_pockets[r].cal_cohort_keys   = std::move(tmp_c[r].keys);
-        g_cf_pockets[r].active_budget_idx = -1;
+        g_cf_pockets[r].cal_epoch                  = tmp_c[r].ep;
+        g_cf_pockets[r].pending_recal_budget_reset = tmp_c[r].pr_reset;
+        g_cf_pockets[r].pending_recal_budget_epoch = tmp_c[r].pr_ep;
+        g_cf_pockets[r].cal_cohort_keys            = std::move(tmp_c[r].keys);
+        g_cf_pockets[r].active_budget_idx          = -1;
     }
     return true;
 }
@@ -2060,10 +2079,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                                 pc.shadow_keys.data(), (int)pc.shadow_keys.size(),
                                                 pc.shadow_dt, topo_ep, nullptr, true);
                 if(ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_READY) {
-                    pc.shadow_verified_dt = pc.shadow_dt;
-                    pc.verified_kin_id    = pc.shadow_kin_id;
-                    pc.verified_th_id     = pc.shadow_th_id;
-                    pc.shadow_b_cap       = 0;
+                    pc.shadow_verified_dt      = pc.shadow_dt;
+                    pc.verified_shadow_rel_err = sh_err;
+                    pc.verified_kin_id         = pc.shadow_kin_id;
+                    pc.verified_th_id          = pc.shadow_th_id;
+                    pc.shadow_b_cap            = 0;
                     pc.stat_promoted++;
                 } else {
                     pc.shadow_b_cap = (pc.shadow_b_cut > 2) ? (pc.shadow_b_cut - 1) : 2;
@@ -2073,11 +2093,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 if(std::isfinite(sh_err) && sh_err <= 2.0e-1) {
                     const bool same_verified_pair = (pc.verified_kin_id == pc.shadow_kin_id &&
                                                      pc.verified_th_id  == pc.shadow_th_id);
-                    pc.shadow_verified_dt     = same_verified_pair ? std::max(pc.shadow_verified_dt, pc.shadow_dt) : pc.shadow_dt;
-                    pc.verified_kin_id        = pc.shadow_kin_id;
-                    pc.verified_th_id         = pc.shadow_th_id;
-                    pc.pending_shadow_rel_err = sh_err;
-                    pc.shadow_b_cap           = 0;
+                    pc.shadow_verified_dt      = same_verified_pair ? std::max(pc.shadow_verified_dt, pc.shadow_dt) : pc.shadow_dt;
+                    pc.verified_shadow_rel_err = same_verified_pair ? std::max(pc.verified_shadow_rel_err, sh_err) : sh_err;
+                    pc.verified_kin_id         = pc.shadow_kin_id;
+                    pc.verified_th_id          = pc.shadow_th_id;
+                    pc.pending_shadow_rel_err  = pc.verified_shadow_rel_err;
+                    pc.shadow_b_cap            = 0;
                 } else {
                     pc.shadow_b_cap = (pc.shadow_b_cut > 2) ? (pc.shadow_b_cut - 1) : 2;
                     pc.stat_rejected++;
@@ -2503,14 +2524,17 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(mode == 1) {
             if(pc.cal_cohort_keys.empty() || cf_key_overlap_frac(glob_keys_sorted, pc.cal_cohort_keys) < 0.50) {
                 pc.cal_epoch++;
-                pc.cal_attempts        = 0;
-                pc.shadow_verified_dt  = 0.0;
-                pc.verified_kin_id     = MlModelIdentity{};
-                pc.verified_th_id      = MlModelIdentity{};
-                pc.shadow_b_cap        = 0;
-                pc.shadow_pending      = false;
-                pc.cal_cohort_keys     = glob_keys_sorted;
-                pm.cal_epoch           = pc.cal_epoch;
+                pc.cal_attempts               = 0;
+                pc.shadow_verified_dt         = 0.0;
+                pc.verified_shadow_rel_err    = 1.0;
+                pc.verified_kin_id            = MlModelIdentity{};
+                pc.verified_th_id             = MlModelIdentity{};
+                pc.pending_recal_budget_reset = false;
+                pc.pending_recal_budget_epoch = 0ULL;
+                pc.shadow_b_cap               = 0;
+                pc.shadow_pending             = false;
+                pc.cal_cohort_keys            = glob_keys_sorted;
+                pm.cal_epoch                  = pc.cal_epoch;
             }
             int loc_ready = ml_op_core_flow_is_ready(r, pc.cal_epoch, pm.has_gas != 0) ? 1 : 0;
             int all_ready = 0;
@@ -2619,10 +2643,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(pre_r != CF_ALPHA_OK) {
             if(mode == 1 && cf_alpha_reason_recoverable(pre_r)) {
                 pc.cal_epoch++;
-                pc.shadow_verified_dt = 0.0;
-                pc.verified_kin_id    = MlModelIdentity{};
-                pc.verified_th_id     = MlModelIdentity{};
-                pc.shadow_b_cap       = 0;
+                pc.shadow_verified_dt      = 0.0;
+                pc.verified_shadow_rel_err = 1.0;
+                pc.verified_kin_id         = MlModelIdentity{};
+                pc.verified_th_id          = MlModelIdentity{};
+                pc.shadow_b_cap            = 0;
             }
             charge_exit_ms();
             continue;
@@ -2696,10 +2721,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             pc.stat_rejected++;
             if(mode == 1 && cf_decide_recal_on_reject(hit_jitter_or_gas, hit_headroom, cb.headroom_recal_used)) {
                 pc.cal_epoch++;
-                pc.shadow_verified_dt = 0.0;
-                pc.verified_kin_id    = MlModelIdentity{};
-                pc.verified_th_id     = MlModelIdentity{};
-                pc.shadow_b_cap       = 0;
+                pc.shadow_verified_dt      = 0.0;
+                pc.verified_shadow_rel_err = 1.0;
+                pc.verified_kin_id         = MlModelIdentity{};
+                pc.verified_th_id          = MlModelIdentity{};
+                pc.shadow_b_cap            = 0;
             }
             continue;
         }
@@ -2722,7 +2748,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_ti_end            = (int64_t)All.Ti_Current + (1LL << b_cut);
         pc.pending_signed_alpha   = accepted_signed_alpha;
         pc.pending_rel_de         = accepted_rel_de;
-        pc.pending_shadow_rel_err = accepted_rel_de;
+        pc.pending_shadow_rel_err = 1.0; /* fail-closed until bound to measured shadow residual for verified IDs */
         pc.last_jump_bins         = b_cut - glob_min_in;
 
         if(mode == 1) {
@@ -2735,9 +2761,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 int id_chg_any = 0;
                 MPI_Allreduce(&id_chg_loc, &id_chg_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
                 if(id_chg_any != 0) {
-                    pc.shadow_verified_dt = 0.0;
-                    pc.verified_kin_id    = MlModelIdentity{};
-                    pc.verified_th_id     = MlModelIdentity{};
+                    pc.shadow_verified_dt      = 0.0;
+                    pc.verified_shadow_rel_err = 1.0;
+                    pc.verified_kin_id         = MlModelIdentity{};
+                    pc.verified_th_id          = MlModelIdentity{};
                 }
                 const bool need_nat_shadow =
                     (ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_SHADOW_VERIFY) ||
@@ -2765,9 +2792,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 int id_chg_any = 0;
                 MPI_Allreduce(&id_chg_loc, &id_chg_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
                 if(id_chg_any != 0) {
-                    pc.shadow_verified_dt = 0.0;
-                    pc.verified_kin_id    = MlModelIdentity{};
-                    pc.verified_th_id     = MlModelIdentity{};
+                    pc.shadow_verified_dt      = 0.0;
+                    pc.verified_shadow_rel_err = 1.0;
+                    pc.verified_kin_id         = MlModelIdentity{};
+                    pc.verified_th_id          = MlModelIdentity{};
                 }
                 /* Collisionless pockets: exact native-kernel_gravity two-resolution Richardson Mode 2
                  * KDK shadow reference (sub_mult=1 vs sub_mult=2, zero substitute SPH solver!). */
@@ -2856,9 +2884,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                         int sh_st_all = 0;
                         MPI_Allreduce(&sh_st_loc, &sh_st_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
                         if(sh_st_all) {
-                            pc.shadow_verified_dt = pc.open_dt_phys;
-                            pc.verified_kin_id    = prop_kin_id;
-                            pc.verified_th_id     = MlModelIdentity{};
+                            pc.shadow_verified_dt      = pc.open_dt_phys;
+                            pc.verified_shadow_rel_err = sh_err;
+                            pc.verified_kin_id         = prop_kin_id;
+                            pc.verified_th_id          = MlModelIdentity{};
                         }
                         pc.stat_promoted++;
                     }
@@ -2874,15 +2903,28 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                         pc.stat_rejected++;
                         continue;
                     }
-                    pc.shadow_verified_dt     = pc.open_dt_phys;
-                    pc.verified_kin_id        = prop_kin_id;
-                    pc.verified_th_id         = MlModelIdentity{};
-                    pc.pending_shadow_rel_err = ext_err;
+                    const bool same_kin = (pc.verified_kin_id == prop_kin_id);
+                    pc.shadow_verified_dt      = pc.open_dt_phys;
+                    pc.verified_shadow_rel_err = same_kin ? std::max(pc.verified_shadow_rel_err, ext_err) : ext_err;
+                    pc.verified_kin_id         = prop_kin_id;
+                    pc.verified_th_id          = MlModelIdentity{};
+                    pc.pending_shadow_rel_err  = pc.verified_shadow_rel_err;
                 }
             }
             if(!ml_deploy_get_region_status(pc.region_id, st) || st.state != ML_DEPLOY_READY) {
                 continue;
             }
+            /* Require a matching verified shadow record for the exact deployed model identities
+             * and horizon, and bind the measured shadow trajectory residual into the deploy report
+             * (NEVER substitute accepted_rel_de for the shadow residual!). */
+            const int vm_loc = (prop_kin_id.is_valid() && prop_kin_id == pc.verified_kin_id &&
+                                (!pm.has_gas || (prop_th_id.is_valid() && prop_th_id == pc.verified_th_id)) &&
+                                pc.open_dt_phys <= pc.shadow_verified_dt * (1.0 + 1.0e-9) &&
+                                std::isfinite(pc.verified_shadow_rel_err)) ? 1 : 0;
+            int vm_all = 0;
+            MPI_Allreduce(&vm_loc, &vm_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!vm_all) {continue;}
+            pc.pending_shadow_rel_err = pc.verified_shadow_rel_err;
             /* Always invoke collective ml_deploy_global_vote across all ranks even if begin_window_raw
              * or propose vetoed rank-locally (prevents MPI collective deadlock and clears in_proposing). */
             uint64_t gveto = 0ULL;
@@ -3561,10 +3603,11 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
              * even the recovered endpoint cannot close within the bounded trapezoidal energy gate). */
             if(pc.mode == 1) {
                 pc.cal_epoch++;
-                pc.shadow_verified_dt = 0.0;
-                pc.verified_kin_id    = MlModelIdentity{};
-                pc.verified_th_id     = MlModelIdentity{};
-                pc.shadow_b_cap       = (pc.last_b_cut > 2) ? (pc.last_b_cut - 1) : 2;
+                pc.shadow_verified_dt      = 0.0;
+                pc.verified_shadow_rel_err = 1.0;
+                pc.verified_kin_id         = MlModelIdentity{};
+                pc.verified_th_id          = MlModelIdentity{};
+                pc.shadow_b_cap            = (pc.last_b_cut > 2) ? (pc.last_b_cut - 1) : 2;
             }
             const int n_loc_r = (int)pc.rec_bndry_indices.size();
             int can_rec_loc = (pc.rec_bndry_can_recover &&

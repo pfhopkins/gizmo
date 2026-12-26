@@ -1594,8 +1594,10 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
         meta.x_com[2] + meta.v_com[2] * dt_w + 0.5 * meta.a_com[2] * dt_w * dt_w
     };
 
-    /* Compute periodic-wrapped relative coordinates relative to pocket reference center;
-     * agree collectively on endpoint validity & M_tot BEFORE entering sharded work MPI_Allreduce! */
+    /* Compute periodic-wrapped opening coordinates relative to ref0, then lift each closing
+     * coordinate x1 into its opening image via minimum-image moving-frame displacement so a
+     * member crossing +-0.5*box_L from ref0/ref1 NEVER jumps by +-box_L! Agree collectively on
+     * endpoint validity & M_tot BEFORE entering sharded work MPI_Allreduce. */
     std::vector<double> r0_rel((size_t)n * 3u, 0.0), r1_rel((size_t)n * 3u, 0.0);
     double M_tot = 0.0;
     double P0[3] = {0,0,0}, P1[3] = {0,0,0}, dX0_m[3] = {0,0,0}, dX1_m[3] = {0,0,0};
@@ -1608,10 +1610,13 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
         double dy0 = all_mem[(size_t)i].x[1] - ref0[1];
         double dz0 = all_mem[(size_t)i].x[2] - ref0[2];
         ml_cf_wrap_delta(dx0, dy0, dz0, bx, by, bz);
-        double dx1 = all_out[(size_t)i].x1[0] - ref1[0];
-        double dy1 = all_out[(size_t)i].x1[1] - ref1[1];
-        double dz1 = all_out[(size_t)i].x1[2] - ref1[2];
-        ml_cf_wrap_delta(dx1, dy1, dz1, bx, by, bz);
+        double d_int_x = (all_out[(size_t)i].x1[0] - all_mem[(size_t)i].x[0]) - (ref1[0] - ref0[0]);
+        double d_int_y = (all_out[(size_t)i].x1[1] - all_mem[(size_t)i].x[1]) - (ref1[1] - ref0[1]);
+        double d_int_z = (all_out[(size_t)i].x1[2] - all_mem[(size_t)i].x[2]) - (ref1[2] - ref0[2]);
+        ml_cf_wrap_delta(d_int_x, d_int_y, d_int_z, bx, by, bz);
+        const double dx1 = dx0 + d_int_x;
+        const double dy1 = dy0 + d_int_y;
+        const double dz1 = dz0 + d_int_z;
         r0_rel[(size_t)i*3u + 0u] = dx0; r0_rel[(size_t)i*3u + 1u] = dy0; r0_rel[(size_t)i*3u + 2u] = dz0;
         r1_rel[(size_t)i*3u + 0u] = dx1; r1_rel[(size_t)i*3u + 1u] = dy1; r1_rel[(size_t)i*3u + 2u] = dz1;
         dX0_m[0] += m * dx0; dX0_m[1] += m * dy0; dX0_m[2] += m * dz0;
@@ -1805,11 +1810,11 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
                 !std::isfinite(o.rho1) || !(o.rho1 > 0.0))) {
                 return false;
             }
-            /* Galilean-invariant moving-frame internal displacement bound (matches KDK & O(1) gates) */
-            double dx = (o.x1[0] - all_mem[(size_t)i].x[0]) - (xc1_tgt[0] - xc0[0]);
-            double dy = (o.x1[1] - all_mem[(size_t)i].x[1]) - (xc1_tgt[1] - xc0[1]);
-            double dz = (o.x1[2] - all_mem[(size_t)i].x[2]) - (xc1_tgt[2] - xc0[2]);
-            ml_cf_wrap_delta(dx, dy, dz, bx, by, bz);
+            /* Unwrapped moving-frame internal displacement bound: matches exact raw (x1 - x0)
+             * that feeds pending_chord_vel and GRAVITY_NOT_PERIODIC commits (no hidden +-box_L wrap!). */
+            const double dx = (o.x1[0] - all_mem[(size_t)i].x[0]) - (xc1_tgt[0] - xc0[0]);
+            const double dy = (o.x1[1] - all_mem[(size_t)i].x[1]) - (xc1_tgt[1] - xc0[1]);
+            const double dz = (o.x1[2] - all_mem[(size_t)i].x[2]) - (xc1_tgt[2] - xc0[2]);
             if(dx*dx + dy*dy + dz*dz > max_disp2) {return false;}
         }
         return true;
@@ -3136,6 +3141,25 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 const double p_int_tot = m1 * ml_cf_com_bndry_power_rate(c1, vc_t[0], vc_t[1], vc_t[2]) +
                                          m2 * ml_cf_com_bndry_power_rate(c2, vc_t[0], vc_t[1], vc_t[2]);
                 if(std::fabs(p_int_tot) > 1.0e-14) {ok = 0;}
+            }
+
+            /* 5c. Periodic seam-crossing image lift check: member at +0.49*L moving +0.02*L
+             *     relative to ref0 MUST produce raw displacement +0.02*L (never -0.98*L)! */
+            {
+                std::vector<MlCfMemberState> pm_m(2);
+                std::vector<MlCfMemberOut>   pm_o(2);
+                pm_m[0].key = {9001ULL, 0ULL, 0ULL}; pm_m[0].mass = 1.0; pm_m[0].x[0] = 4.90; pm_m[0].v[0] =  2.0; pm_m[0].h = 0.5;
+                pm_m[1].key = {9002ULL, 0ULL, 0ULL}; pm_m[1].mass = 1.0; pm_m[1].x[0] = 5.10; pm_m[1].v[0] = -2.0; pm_m[1].h = 0.5;
+                pm_o[0].x1[0] = 5.10; pm_o[0].v1[0] =  2.0; pm_o[0].ok = 1;
+                pm_o[1].x1[0] = 4.90; pm_o[1].v1[0] = -2.0; pm_o[1].ok = 1;
+                MlCfPocketMeta m_pm{};
+                m_pm.r_cut = 1.0; m_pm.G_const = 0.0; m_pm.box_L[0] = m_pm.box_L[1] = m_pm.box_L[2] = 10.0;
+                m_pm.x_com[0] = 0.0; /* puts pm_m[0] at +0.49*L, pm_o[0] at +0.51*L across periodic seam! */
+                if(!ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 1, pm_m, m_pm, 0.1, pm_o) ||
+                   std::fabs((pm_o[0].x1[0] - pm_m[0].x[0]) - 0.20) > 1.0e-12 ||
+                   std::fabs((pm_o[1].x1[0] - pm_m[1].x[0]) + 0.20) > 1.0e-12) {
+                    ok = 0;
+                }
             }
 
             /* 6. Member length-scale, neighbor search, & h=0 collisionless cap check:
