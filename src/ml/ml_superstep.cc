@@ -9683,11 +9683,26 @@ void ml_superstep_capture_pre_cool_hydro(void)
 void ml_superstep_before_closing_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    /* If a core-flow gas pocket tripped post-density contact and aborted hydro early, re-run
-     * native hydro now that the contacting pocket has been rolled back and recovered (bounded loop). */
+    /* If a core-flow pocket was interrupted & recovered after the native gravity pass (pre-hydro
+     * local FB, pre/post-density contact, or core wakeup), run a fresh collective gravity walk
+     * AND any deferred native hydro rerun BEFORE do_second_halfstep_kick() so no exterior particle
+     * ever closes with accelerations evaluated on discarded chord positions. */
+    auto cf_run_fresh_grav_if_needed = [&]() {
+        if(!ml_ss_mp_coord::g_cf_grav_rerun_needed) {return;}
+        ml_ss_mp_coord::g_cf_grav_rerun_needed = 0;
+#ifndef SELFGRAVITY_OFF
+        TreeReconstructFlag = 1;
+        gpu_step_sidx_invalidate();
+        g_ss_ctx.force_fresh_walk = 1;
+        compute_grav_accelerations();
+        g_ss_ctx.force_fresh_walk = 0;
+#endif
+    };
+    cf_run_fresh_grav_if_needed();
     for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
         ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
         compute_hydro_densities_and_forces();
+        cf_run_fresh_grav_if_needed();
     }
     /* Capture pre-cooling hydro DtInternalEnergy on active gas cells BEFORE cooling zeroes it (P1-1!) */
     ss_capture_pre_cool_hydro_dtu();

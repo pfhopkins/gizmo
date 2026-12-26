@@ -22,6 +22,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../mesh/kernel.h"
 #endif
 
 #ifdef ML_NEURAL_POTENTIAL
@@ -104,6 +105,53 @@ KOKKOS_INLINE_FUNCTION void ml_cf_wrap_delta(double &dx, double &dy, double &dz,
     if(bx > 0.0) {if(dx > 0.5 * bx) dx -= bx; else if(dx < -0.5 * bx) dx += bx;}
     if(by > 0.0) {if(dy > 0.5 * by) dy -= by; else if(dy < -0.5 * by) dy += by;}
     if(bz > 0.0) {if(dz > 0.5 * bz) dz -= bz; else if(dz < -0.5 * bz) dz += bz;}
+}
+
+/* Native GIZMO gravitational pair potential wp (<0) and force factor fac (>0, a = G*m*fac*dr)
+ * matching gravtree_force_kernel.h:kernel_gravity(u, h_inv, h3_inv, -1/+1) and TreePM erfc
+ * short-range truncation exactly (so d(wp)/dr == r * fac identically). */
+KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_dev(double r2, double hi_grav, double hj_grav,
+                                                       double pm_asmth,
+                                                       double &wp_out, double &fac_out)
+{
+    const double h_grav = (hi_grav > hj_grav) ? hi_grav : hj_grav;
+    if(r2 >= h_grav * h_grav) {
+        if(!(r2 > 1.0e-60)) {wp_out = 0.0; fac_out = 0.0; return;}
+        const double r = sqrt(r2);
+        wp_out  = -1.0 / r;
+        fac_out =  1.0 / (r2 * r);
+    } else {
+        if(!(h_grav > 1.0e-30)) {wp_out = 0.0; fac_out = 0.0; return;}
+        const double h_inv  = 1.0 / h_grav;
+        const double h3_inv = h_inv * h_inv * h_inv;
+        const double u      = sqrt(r2) * h_inv;
+#ifndef GIZMO_ML_STANDALONE_TEST
+        wp_out  = kernel_gravity(u, h_inv, h3_inv, -1);
+        fac_out = kernel_gravity(u, h_inv, h3_inv,  1);
+#else
+        double wp = 0.0, fac = 0.0;
+        if(u < 0.5) {
+            wp  = (-2.8 + u * u * (5.333333333333333 + u * u * (6.4 * u - 9.6))) * h_inv;
+            fac = (10.666666666666666 + u * u * (32.0 * u - 38.4)) * h3_inv;
+        } else if(u < 1.0) {
+            wp  = (-3.2 + 0.06666666666666667 / u + u * u * (10.666666666666667 + u * (-16.0 + u * (9.6 - 2.1333333333333333 * u)))) * h_inv;
+            fac = (21.333333333333333 - 48.0 * u + 38.4 * u * u - 10.666666666666666 * u * u * u
+                   - 0.06666666666666667 / (u * u * u)) * h3_inv;
+        } else {
+            wp  = -1.0 / (u * h_grav);
+            fac =  1.0 / (r2 * sqrt(r2));
+        }
+        wp_out  = wp;
+        fac_out = fac;
+#endif
+    }
+    if(pm_asmth > 0.0 && r2 > 1.0e-60) {
+        const double r = sqrt(r2);
+        const double u_pm = 0.5 * r / pm_asmth;
+        const double erfc_u = erfc(u_pm);
+        wp_out  *= erfc_u;
+        fac_out *= (erfc_u + 1.1283791670955126 * u_pm * exp(-u_pm * u_pm));
+    }
 }
 
 /* Pack/unpack cal_epoch + normalization scales into MlDagRequest::aux[0..31] */
@@ -756,6 +804,7 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
     auto d_out   = ws.d_out;
     const double bx = meta.box_L[0], by = meta.box_L[1], bz = meta.box_L[2];
     const double Gc = meta.G_const;
+    const double pm_a = meta.pm_asmth;
     const double gam = meta.gamma_gas;
     const double u_min = meta.u_min;
 
@@ -787,7 +836,7 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
                 const double xi = d_pos(i, 0), yi = d_pos(i, 1), zi = d_pos(i, 2);
                 const double vxi = d_vel(i, 0), vyi = d_vel(i, 1), vzi = d_vel(i, 2);
                 const double hi = ml_cf_fmax(1.0e-6, mi.h);
-                const double eg_i = (mi.eps_grav > 0.0) ? mi.eps_grav : hi;
+                const double hg_i = 2.8 * ((mi.eps_grav > 0.0) ? mi.eps_grav : hi);
                 const double Pi = mi.is_gas ? ((gam - 1.0) * d_rho(i) * d_u(i)) : 0.0;
                 const double csi = mi.is_gas ? sqrt(gam * (gam - 1.0) * d_u(i)) : 0.0;
                 const double ri2_inv = mi.is_gas ? (1.0 / (d_rho(i) * d_rho(i) + 1.0e-60)) : 0.0;
@@ -804,10 +853,10 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
                     const double r2 = dx*dx + dy*dy + dz*dz;
                     const double hj = ml_cf_fmax(1.0e-6, mj.h);
                     if(Gc > 0.0) {
-                        const double eg_j = (mj.eps_grav > 0.0) ? mj.eps_grav : hj;
-                        const double eps_g = 0.5 * (eg_i + eg_j);
-                        const double inv_s = 1.0 / sqrt(r2 + eps_g * eps_g);
-                        const double gfac  = Gc * mj.mass * inv_s * inv_s * inv_s;
+                        const double hg_j = 2.8 * ((mj.eps_grav > 0.0) ? mj.eps_grav : hj);
+                        double wp_dummy = 0.0, fac_g = 0.0;
+                        ml_cf_native_grav_pair_dev(r2, hg_i, hg_j, pm_a, wp_dummy, fac_g);
+                        const double gfac = Gc * mj.mass * fac_g;
                         agx += gfac * dx; agy += gfac * dy; agz += gfac * dz;
                     }
                     const double h_hyd = 0.5 * (hi + hj);
@@ -1037,11 +1086,11 @@ struct MlCfConsDiag {
     double alpha  = 0.0;
 };
 
-/* Self-contained single-pass GPU TeamPolicy evaluation of path-independent Newtonian
- * gravitational potential energy change -(Phi_int(x1)-Phi_int(x0)) plus external tidal gravity
+/* Self-contained MPI-sharded GPU TeamPolicy evaluation of path-independent native GIZMO
+ * kernel_gravity potential energy change -(Phi_int(x1)-Phi_int(x0)) plus external tidal gravity
  * work everywhere and cross-boundary hydro pressure + PdV work on exterior-facing boundary gas
- * cells (mi.is_bndry!=0), consistent across Modes 1, 2, and 3. Explicitly uploads all_mem/r0/r1. */
-static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
+ * cells (mi.is_bndry!=0), consistent across Modes 1, 2, and 3. Shards rows across comm ranks. */
+static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                                    const std::vector<MlCfMemberState> &all_mem,
                                    const std::vector<double> &r0_com,
                                    const std::vector<double> &r1_com,
@@ -1052,6 +1101,11 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
     W_work_out = 0.0;
     if(dL_ext_out) {dL_ext_out[0] = dL_ext_out[1] = dL_ext_out[2] = 0.0;}
     if(n <= 0 || !ws.ensure((size_t)n)) {return false;}
+    int my_rank = 0, n_ranks = 1;
+    if(comm != MPI_COMM_NULL) {
+        MPI_Comm_rank(comm, &my_rank);
+        MPI_Comm_size(comm, &n_ranks);
+    }
     auto h_mem = Kokkos::create_mirror_view(ws.d_mem);
     auto h_r0  = Kokkos::create_mirror_view(ws.d_r0_rel);
     auto h_r1  = Kokkos::create_mirror_view(ws.d_r1_rel);
@@ -1070,6 +1124,7 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
     auto d_r0_e  = ws.d_r0_rel;
     auto d_r1_e  = ws.d_r1_rel;
     const double Gc      = meta.G_const;
+    const double pm_a    = meta.pm_asmth;
     const double gam     = meta.gamma_gas;
     const double u_min_c = meta.u_min;
     const double ac0 = meta.a_com[0], ac1 = meta.a_com[1], ac2 = meta.a_com[2];
@@ -1079,15 +1134,17 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
     using TeamMem = typename TeamPol::member_type;
     using PairAcc = ml_cf_detail::MlCfPairWorkAcc;
     using WTAcc   = ml_cf_detail::MlCfWorkTorqueAcc;
-    WTAcc wt_tot{0.0, {0.0, 0.0, 0.0}};
+    WTAcc wt_loc{0.0, {0.0, 0.0, 0.0}};
 
-    Kokkos::parallel_reduce("ml_cf_grav_work_exact", TeamPol(n, Kokkos::AUTO),
+    const int n_loc_rows = (n > my_rank) ? ((n - my_rank + n_ranks - 1) / n_ranks) : 0;
+    if(n_loc_rows > 0) {
+    Kokkos::parallel_reduce("ml_cf_grav_work_exact", TeamPol(n_loc_rows, Kokkos::AUTO),
         KOKKOS_LAMBDA(const TeamMem &tm, WTAcc &wt_acc) {
-            const int i = tm.league_rank();
+            const int i = my_rank + tm.league_rank() * n_ranks;
             const MlCfMemberState mi = d_mem_e(i);
             const double m_i  = mi.mass;
             const double hi   = ml_cf_fmax(1.0e-6, mi.h);
-            const double eg_i = (mi.eps_grav > 0.0) ? mi.eps_grav : hi;
+            const double hg_i = 2.8 * ((mi.eps_grav > 0.0) ? mi.eps_grav : hi);
             const double x0 = d_r0_e(i, 0), y0 = d_r0_e(i, 1), z0 = d_r0_e(i, 2);
             const double x1 = d_r1_e(i, 0), y1 = d_r1_e(i, 1), z1 = d_r1_e(i, 2);
             double drx = x1 - x0, dry = y1 - y0, drz = z1 - z0;
@@ -1104,20 +1161,20 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
                 [&](const int j, PairAcc &loc) {
                     if(j == i) {return;}
                     const MlCfMemberState mj = d_mem_e(j);
-                    const double hj    = ml_cf_fmax(1.0e-6, mj.h);
-                    const double eg_j  = (mj.eps_grav > 0.0) ? mj.eps_grav : hj;
-                    const double eps_g = 0.5 * (eg_i + eg_j);
-                    const double eg2   = eps_g * eps_g;
+                    const double hj   = ml_cf_fmax(1.0e-6, mj.h);
                     double dx0 = d_r0_e(j, 0) - x0, dy0 = d_r0_e(j, 1) - y0, dz0 = d_r0_e(j, 2) - z0;
                     double dx1 = d_r1_e(j, 0) - x1, dy1 = d_r1_e(j, 1) - y1, dz1 = d_r1_e(j, 2) - z1;
                     ml_cf_wrap_delta(dx0, dy0, dz0, bx, by, bz);
                     ml_cf_wrap_delta(dx1, dy1, dz1, bx, by, bz);
                     const double r0sq = dx0*dx0 + dy0*dy0 + dz0*dz0;
                     if(Gc > 0.0) {
-                        const double inv0 = 1.0 / sqrt(r0sq + eg2);
-                        const double inv1 = 1.0 / sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1 + eg2);
-                        const double gf0  = Gc * mj.mass * inv0 * inv0 * inv0;
-                        loc.dphi      += -0.5 * Gc * m_i * mj.mass * (inv1 - inv0);
+                        const double hg_j = 2.8 * ((mj.eps_grav > 0.0) ? mj.eps_grav : hj);
+                        const double r1sq = dx1*dx1 + dy1*dy1 + dz1*dz1;
+                        double wp0 = 0.0, fac0 = 0.0, wp1 = 0.0, fac1 = 0.0;
+                        ml_cf_native_grav_pair_dev(r0sq, hg_i, hg_j, pm_a, wp0, fac0);
+                        ml_cf_native_grav_pair_dev(r1sq, hg_i, hg_j, pm_a, wp1, fac1);
+                        const double gf0 = Gc * mj.mass * fac0;
+                        loc.dphi      += 0.5 * Gc * m_i * mj.mass * (wp1 - wp0);
                         loc.ag_int[0] += gf0 * dx0;
                         loc.ag_int[1] += gf0 * dy0;
                         loc.ag_int[2] += gf0 * dz0;
@@ -1172,22 +1229,28 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
                 wt_acc.dL[1] += m_i * (z0 * aex - x0 * aez) * dt_w;
                 wt_acc.dL[2] += m_i * (x0 * aey - y0 * aex) * dt_w;
             });
-        }, wt_tot);
-    W_work_out = wt_tot.w;
-    if(dL_ext_out) {
-        dL_ext_out[0] = wt_tot.dL[0];
-        dL_ext_out[1] = wt_tot.dL[1];
-        dL_ext_out[2] = wt_tot.dL[2];
+        }, wt_loc);
     }
-    return std::isfinite(wt_tot.w) &&
-           std::isfinite(wt_tot.dL[0]) && std::isfinite(wt_tot.dL[1]) && std::isfinite(wt_tot.dL[2]);
+    double loc4[4] = {wt_loc.w, wt_loc.dL[0], wt_loc.dL[1], wt_loc.dL[2]};
+    double tot4[4] = {loc4[0], loc4[1], loc4[2], loc4[3]};
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(loc4, tot4, 4, MPI_DOUBLE, MPI_SUM, comm);
+    }
+    W_work_out = tot4[0];
+    if(dL_ext_out) {
+        dL_ext_out[0] = tot4[1];
+        dL_ext_out[1] = tot4[2];
+        dL_ext_out[2] = tot4[3];
+    }
+    return std::isfinite(tot4[0]) &&
+           std::isfinite(tot4[1]) && std::isfinite(tot4[2]) && std::isfinite(tot4[3]);
 }
 
 /* Bounded conservation projection on pocket members: preserves COM linear momentum P and
  * internal 3D angular momentum L to roundoff, and applies a mode-aware bounded thermal-slack
  * energy closure (Mode 2: |dE|/E_ref <= 0.02, |alpha| < 0.05; Modes 1/3: |dE|/E_ref <= 0.10,
  * |alpha| < 0.15; fail-closed if exceeded). */
-static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
+static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int mode,
                                                const std::vector<MlCfMemberState> &all_mem,
                                                const MlCfPocketMeta &meta, double dt_w,
                                                std::vector<MlCfMemberOut> &all_out,
@@ -1243,7 +1306,7 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
                 r1_com[(size_t)i*3u + (size_t)d] = r1_rel[(size_t)i*3u + (size_t)d] - dX1_m[d] / M_tot;
             }
         }
-        if(!ml_cf_compute_work_dev(ws, all_mem, r0_com, r1_com, meta, dt_w, W_grav_work, dL_ext)) {return false;}
+        if(!ml_cf_compute_work_dev(comm, ws, all_mem, r0_com, r1_com, meta, dt_w, W_grav_work, dL_ext)) {return false;}
     }
 
     /* 1. Exact linear momentum & COM position closure using exact net COM acceleration meta.a_com */
@@ -1661,7 +1724,7 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
 
         std::vector<double> kin_X, kin_Y, th_X, th_Y;
         const int n_open = (int)cs.open_all.size();
-        const int stride = std::max(1, n_open / ML_CF_MAX_TEACH);
+        const int stride = std::max(1, (n_open + ML_CF_MAX_TEACH - 1) / ML_CF_MAX_TEACH);
         for(int i = 0; i < n_open; i += stride) {
             const MlCfMemberState &m0 = cs.open_all[(size_t)i];
             auto it = end_map.find(m0.key);
@@ -1915,7 +1978,7 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
     for(int i = 0; i < n_all; i++) {all_out[(size_t)i] = h_out(i);}
 
     MlCfConsDiag cdiag{};
-    int proj_ok = ml_cf_project_bounded_conservation(g_cf_ctx.ws, mode, all_mem, meta, dt_w, all_out, &cdiag) ? 1 : 0;
+    int proj_ok = ml_cf_project_bounded_conservation(comm, g_cf_ctx.ws, mode, all_mem, meta, dt_w, all_out, &cdiag) ? 1 : 0;
     int all_ok = 0;
     MPI_Allreduce(&proj_ok, &all_ok, 1, MPI_INT, MPI_LAND, comm);
     if(!all_ok) {return false;}
@@ -2300,14 +2363,17 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             for(int d = 0; d < 3; d++) {all_sg[(size_t)i].x[d] -= xm[d]; all_sg[(size_t)i].v[d] -= vm[d];}
         }
         for(int i = 0; i < N_SG; i++) {
+            const double hg_i = 2.8 * all_sg[(size_t)i].eps_grav;
             for(int j = 0; j < N_SG; j++) {
                 if(j == i) {continue;}
                 const double dx = all_sg[(size_t)j].x[0] - all_sg[(size_t)i].x[0];
                 const double dy = all_sg[(size_t)j].x[1] - all_sg[(size_t)i].x[1];
                 const double dz = all_sg[(size_t)j].x[2] - all_sg[(size_t)i].x[2];
-                const double eps = 0.5 * (all_sg[(size_t)i].eps_grav + all_sg[(size_t)j].eps_grav);
-                const double inv = 1.0 / std::sqrt(dx*dx + dy*dy + dz*dz + eps*eps);
-                const double gf  = all_sg[(size_t)j].mass * inv * inv * inv;
+                const double r2 = dx*dx + dy*dy + dz*dz;
+                const double hg_j = 2.8 * all_sg[(size_t)j].eps_grav;
+                double wp_d = 0.0, fac_g = 0.0;
+                ml_cf_native_grav_pair_dev(r2, hg_i, hg_j, 0.0, wp_d, fac_g);
+                const double gf = all_sg[(size_t)j].mass * fac_g;
                 all_sg[(size_t)i].a_grav[0] += gf * dx;
                 all_sg[(size_t)i].a_grav[1] += gf * dy;
                 all_sg[(size_t)i].a_grav[2] += gf * dz;
@@ -2331,7 +2397,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 }
             }
             double w_dev = 0.0;
-            if(!ml_cf_compute_work_dev(g_cf_ctx.ws, all_sg, r0_c, r1_c, m_sg, dt_sg, w_dev)) {ok = 0;}
+            if(!ml_cf_compute_work_dev(MPI_COMM_SELF, g_cf_ctx.ws, all_sg, r0_c, r1_c, m_sg, dt_sg, w_dev)) {ok = 0;}
             double w_host = 0.0;
             const double gam = m_sg.gamma_gas;
             for(int i = 0; i < N_SG; i++) {
@@ -2341,21 +2407,24 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 const bool b_h = (mi.is_gas != 0) && (mi.is_bndry != 0);
                 const double Pi = (gam - 1.0) * mi.rho * mi.u;
                 const double csi = std::sqrt(gam * (gam - 1.0) * mi.u);
+                const double hg_i = 2.8 * mi.eps_grav;
                 double dp = 0.0, ag_dx = 0.0, ap_dx = 0.0, du_int = 0.0;
                 for(int j = 0; j < N_SG; j++) {
                     if(j == i) {continue;}
                     const auto &mj = all_sg[(size_t)j];
-                    const double eg = 0.5 * (mi.eps_grav + mj.eps_grav);
+                    const double hg_j = 2.8 * mj.eps_grav;
                     const double dx0 = r0_c[(size_t)j*3u+0u] - x0, dy0 = r0_c[(size_t)j*3u+1u] - y0, dz0 = r0_c[(size_t)j*3u+2u] - z0;
                     const double dx1 = r1_c[(size_t)j*3u+0u] - r1_c[(size_t)i*3u+0u];
                     const double dy1 = r1_c[(size_t)j*3u+1u] - r1_c[(size_t)i*3u+1u];
                     const double dz1 = r1_c[(size_t)j*3u+2u] - r1_c[(size_t)i*3u+2u];
                     const double r0sq = dx0*dx0 + dy0*dy0 + dz0*dz0;
-                    const double inv0 = 1.0 / std::sqrt(r0sq + eg*eg);
-                    const double inv1 = 1.0 / std::sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1 + eg*eg);
+                    const double r1sq = dx1*dx1 + dy1*dy1 + dz1*dz1;
+                    double wp0 = 0.0, fac0 = 0.0, wp1 = 0.0, fac1 = 0.0;
+                    ml_cf_native_grav_pair_dev(r0sq, hg_i, hg_j, 0.0, wp0, fac0);
+                    ml_cf_native_grav_pair_dev(r1sq, hg_i, hg_j, 0.0, wp1, fac1);
                     const double dx0_dr = dx0*drx + dy0*dry + dz0*drz;
-                    dp += -0.5 * m_sg.G_const * mi.mass * mj.mass * (inv1 - inv0);
-                    ag_dx += (m_sg.G_const * mj.mass * inv0*inv0*inv0) * dx0_dr;
+                    dp += 0.5 * m_sg.G_const * mi.mass * mj.mass * (wp1 - wp0);
+                    ag_dx += (m_sg.G_const * mj.mass * fac0) * dx0_dr;
                     const double hh = 0.5 * (mi.h + mj.h);
                     if(b_h && r0sq > 1.0e-30 && r0sq < 4.0 * hh * hh) {
                         const double r = std::sqrt(r0sq), q = r / (2.0 * hh);
@@ -2414,7 +2483,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             for(int i = 0; i < N_SG; i++) {kdk_raw[(size_t)i] = h_kdk(i);}
             std::vector<MlCfMemberOut> kdk_proj = kdk_raw;
             MlCfConsDiag d_kdk{};
-            if(!ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_sg, m_sg, dt_sg, kdk_proj, &d_kdk) ||
+            if(!ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 2, all_sg, m_sg, dt_sg, kdk_proj, &d_kdk) ||
                !(std::fabs(d_kdk.W_work) > 2.5e-2 * d_kdk.E_ref) ||
                !(std::fabs(d_kdk.dE_pre) / d_kdk.E_ref < 5.0e-3)) {
                 ok = 0;
@@ -2426,7 +2495,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             std::vector<MlCfMemberState> all_sg_nodtu = all_sg;
             for(auto &s : all_sg_nodtu) {s.dtu_hyd = 0.0;}
             std::vector<MlCfMemberOut> kdk_nodtu = kdk_raw;
-            if(ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_sg_nodtu, m_sg, dt_sg, kdk_nodtu)) {ok = 0;}
+            if(ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 2, all_sg_nodtu, m_sg, dt_sg, kdk_nodtu)) {ok = 0;}
 
             std::vector<MlCfMemberState> all_sg_notide = all_sg;
             for(auto &s : all_sg_notide) {
@@ -2434,7 +2503,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             }
             std::vector<MlCfMemberOut> kdk_notide = kdk_raw;
             MlCfConsDiag d_notide{};
-            if(ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_sg_notide, m_sg, dt_sg, kdk_notide, &d_notide) ||
+            if(ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 2, all_sg_notide, m_sg, dt_sg, kdk_notide, &d_notide) ||
                !(std::fabs(d_notide.dE_pre) > 0.02 * d_notide.E_ref)) {ok = 0;}
 
             /* 4. Calibrated near-threshold P/L-preserving negative controls (copying projected kdk_proj):
@@ -2449,9 +2518,9 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             auto p04_m2 = make_perturbed(0.04);
             auto p04_m1 = make_perturbed(0.04);
             auto p12_m1 = make_perturbed(0.12);
-            if(ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_sg, m_sg, dt_sg, p04_m2))  {ok = 0;}
-            if(!ml_cf_project_bounded_conservation(g_cf_ctx.ws, 1, all_sg, m_sg, dt_sg, p04_m1)) {ok = 0;}
-            if(ml_cf_project_bounded_conservation(g_cf_ctx.ws, 1, all_sg, m_sg, dt_sg, p12_m1))  {ok = 0;}
+            if(ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 2, all_sg, m_sg, dt_sg, p04_m2))  {ok = 0;}
+            if(!ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 1, all_sg, m_sg, dt_sg, p04_m1)) {ok = 0;}
+            if(ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 1, all_sg, m_sg, dt_sg, p12_m1))  {ok = 0;}
 
             /* 5. Pure collisionless check (has_gas=0, pure radial v so L0==0 identically):
              *    Mode 2 rejects 0.8% (>0.5% gate) and accepts 0.2% with bit-exact ZERO velocity
@@ -2474,10 +2543,10 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 }
                 dm_ok[(size_t)i].ok = 1; dm_bad[(size_t)i].ok = 1;
             }
-            if(ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_dm, m_dm, dt_sg, dm_bad))  {ok = 0;}
+            if(ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 2, all_dm, m_dm, dt_sg, dm_bad))  {ok = 0;}
             const double v_pre = dm_ok[0].v1[0];
             MlCfConsDiag d_dm{};
-            if(!ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_dm, m_dm, dt_sg, dm_ok, &d_dm)) {ok = 0;}
+            if(!ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 2, all_dm, m_dm, dt_sg, dm_ok, &d_dm)) {ok = 0;}
             if(std::fabs(dm_ok[0].v1[0] - v_pre) > 1.0e-14 || !(std::fabs(d_dm.alpha) > 1.5e-3)) {ok = 0;}
 
             /* 5b. Anisotropic quadrupole tidal torque preservation check (P0-7):
@@ -2512,7 +2581,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 }
                 MlCfPocketMeta m_tq{};
                 m_tq.r_cut = 1.0; m_tq.G_const = 0.0; m_tq.has_gas = 1; m_tq.u_min = 1.0e-6;
-                if(!ml_cf_project_bounded_conservation(g_cf_ctx.ws, 1, tq_m, m_tq, dt_tq, tq_o)) {
+                if(!ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 1, tq_m, m_tq, dt_tq, tq_o)) {
                     ok = 0;
                 } else {
                     double L1z = 0.0;

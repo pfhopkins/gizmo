@@ -3629,7 +3629,7 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
     ml_engine_release_generic_pools();
     ml_engine_reset_registry();
 
-    /* 1. Verify worst-case memory budget <= 96 MiB device (96 slots x 2048 samples = ~74 MiB; live HBM scales strictly with S)
+    /* 1. Verify worst-case memory budget <= 96 MiB device (73 slots x 4096 samples = ~95 MiB; live HBM scales strictly with S)
      *    & <= 4 MiB pinned host */
     MlMemoryBudget worst{};
     ml_engine_compute_worst_case_budget(worst);

@@ -45,7 +45,7 @@ constexpr int ML_CF_TH_IN       = 10;
 constexpr int ML_CF_TH_H        = 16;
 constexpr int ML_CF_TH_OUT      = 2;
 constexpr int ML_CF_AUX_COUNT   = 32;
-constexpr int ML_CF_MAX_MEMBERS = 16384;
+constexpr int ML_CF_MAX_MEMBERS = 2048;
 
 /* Per-member opening multiphysics state gathered across ranks for a compact 3D pocket. */
 struct MlCfMemberState {
@@ -78,10 +78,9 @@ static KOKKOS_INLINE_FUNCTION double ml_cf_member_length(const MlCfMemberState &
     return (soft_k > 1.0e-12) ? soft_k : 1.0e-12;
 }
 
-/* Shared 2nd-order dynamically saturated Lagrangian kinematic baseline (SSOT across BOTH
- * calibration teaching residuals AND live GPU deployment so they can never drift apart). */
-static KOKKOS_INLINE_FUNCTION void ml_cf_kinematic_baseline(const MlCfMemberState &m, double v_sc, double dt_w,
-                                                            double &dtk_out, double xb[3], double vb[3])
+/* Shared dynamically saturated kick interval dt_kick (SSOT across kinematic baseline,
+ * adiabatic thermal baseline, Strang cooling baseline, calibration, and recovery). */
+static KOKKOS_INLINE_FUNCTION double ml_cf_eval_dt_kick(const MlCfMemberState &m, double v_sc, double dt_w)
 {
     const double hi   = ml_cf_member_length(m);
     const double dtl0 = (m.dt_loc > 0.0) ? m.dt_loc : (0.1 * dt_w);
@@ -89,7 +88,15 @@ static KOKKOS_INLINE_FUNCTION void ml_cf_kinematic_baseline(const MlCfMemberStat
     const double vden = ((m.cs + v_sc) > 1.0e-6) ? (m.cs + v_sc) : 1.0e-6;
     const double td0  = 0.5 * hi / vden;
     const double tdyn = (td0 > dtl) ? td0 : dtl;
-    const double dtk  = tdyn * tanh(dt_w / tdyn);
+    return tdyn * tanh(dt_w / tdyn);
+}
+
+/* Shared 2nd-order dynamically saturated Lagrangian kinematic baseline (SSOT across BOTH
+ * calibration teaching residuals AND live GPU deployment so they can never drift apart). */
+static KOKKOS_INLINE_FUNCTION void ml_cf_kinematic_baseline(const MlCfMemberState &m, double v_sc, double dt_w,
+                                                            double &dtk_out, double xb[3], double vb[3])
+{
+    const double dtk = ml_cf_eval_dt_kick(m, v_sc, dt_w);
     dtk_out = dtk;
     for(int d = 0; d < 3; d++) {
         const double a0 = m.a_grav[d] + m.a_hyd[d];
@@ -140,6 +147,7 @@ struct MlCfPocketMeta {
     double   gamma_gas     = 5.0 / 3.0;
     double   u_min         = 1.0e-12;
     double   G_const       = 1.0;
+    double   pm_asmth      = 0.0; /* >0 under PMGRID: native TreePM short-range erfc(r/(2*pm_asmth)) factor */
     double   box_L[3]      = {0.0, 0.0, 0.0}; /* >0 enables periodic minimum-image wrap per axis */
     int      has_gas       = 0;
     int      use_cooling   = 0;

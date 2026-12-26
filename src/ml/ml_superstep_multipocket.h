@@ -107,6 +107,7 @@ static CfPocketCtx g_cf_pockets[ML_CF_MAX_POCKETS];
 static int         g_cf_open_count           = 0;
 static int         g_cf_max_concurrent       = 0;
 static int         g_cf_density_rerun_needed = 0;
+static int         g_cf_grav_rerun_needed    = 0;
 static double      g_cf_discovery_overhead_ms = 0.0;
 
 /* Helper: wrap delta under BOX_PERIODIC */
@@ -736,6 +737,20 @@ static void cf_arm_post_advance_suppression(CfPocketCtx &pc, bool arm_closing, b
  * Returns true iff elapsed recovery actually advanced the pocket across dt_el > 0, and arms
  * keyed closing-kick / cooling suppression whenever those native phases are still ahead.
  * Fails closed via controlled stop (7898) if unanimous recovery fails on any rank. */
+/* Collective v_sc matching ml_cf_compute_scales() identically across calibration, proposal, and recovery
+ * so ml_cf_eval_dt_kick() produces the exact same adiabatic baseline with or without COOLING enabled. */
+static double cf_compute_v_scale_collective(const std::vector<MlCfMemberState> &loc_states,
+                                            const MlCfPocketMeta &meta)
+{
+    double loc_vn[2] = {0.0, (double)loc_states.size()}, glob_vn[2] = {0.0, 0.0};
+    for(const MlCfMemberState &m : loc_states) {
+        const double vr0 = m.v[0] - meta.v_com[0], vr1 = m.v[1] - meta.v_com[1], vr2 = m.v[2] - meta.v_com[2];
+        loc_vn[0] += vr0*vr0 + vr1*vr1 + vr2*vr2 + m.cs*m.cs;
+    }
+    MPI_Allreduce(loc_vn, glob_vn, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    return (glob_vn[1] > 0.0) ? std::max(1.0e-6, std::sqrt(glob_vn[0] / glob_vn[1])) : 1.0;
+}
+
 static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ctx_tag,
                                                  bool arm_closing_if_recovered = false,
                                                  bool arm_cooling_if_recovered = false)
@@ -763,16 +778,19 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
     std::vector<double> rec_ub((size_t)n_local, -1.0), rec_duc((size_t)n_local, 0.0), rec_ne((size_t)n_local, -1.0);
     int cool_loc = 1;
 #if defined(COOLING) && !defined(RADTRANSFER)
-    if(pc.meta.has_gas && n_local > 0) {
+    if(pc.meta.has_gas) {
+        const double v_sc_rec = cf_compute_v_scale_collective(pc.open_states, pc.meta);
         std::vector<int> g_idx, g_pos;
         std::vector<double> u0_v, ua_v;
         for(int k = 0; k < n_local; k++) {
             if(pc.open_states[(size_t)k].is_gas) {
+                const double dtk_k = ml_cf_eval_dt_kick(pc.open_states[(size_t)k], v_sc_rec, dt_el);
                 g_pos.push_back(k);
                 g_idx.push_back(pc.member_indices[(size_t)k]);
                 u0_v.push_back(pc.open_states[(size_t)k].u);
-                ua_v.push_back(std::max((double)All.MinEgySpec,
-                                        pc.open_states[(size_t)k].u + pc.open_states[(size_t)k].dtu_hyd * dt_el));
+                ua_v.push_back(ml_cf_thermal_baseline(pc.open_states[(size_t)k].u,
+                                                      pc.open_states[(size_t)k].dtu_hyd,
+                                                      dtk_k, (double)All.MinEgySpec));
             }
         }
         if(!g_idx.empty()) {
@@ -1189,7 +1207,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             std::vector<double> cal_ub(end_loc.size(), -1.0);
             int cal_cool_ok_loc = 1;
 #if defined(COOLING) && !defined(RADTRANSFER)
-            if(pc.meta.has_gas && dt_actual > 0.0 && !pc.cal_open_states.empty()) {
+            if(pc.meta.has_gas && dt_actual > 0.0) {
+                const double v_sc_cal = cf_compute_v_scale_collective(pc.cal_open_states, pc.meta);
                 struct KHash {
                     size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
                 };
@@ -1203,10 +1222,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     auto it = open_map.find(end_loc[k].key);
                     if(it == open_map.end()) {continue;}
                     const MlCfMemberState &s0 = pc.cal_open_states[it->second];
+                    const double dtk_k = ml_cf_eval_dt_kick(s0, v_sc_cal, dt_actual);
                     g_pos.push_back((int)k);
                     g_idx.push_back(end_pidx[k]);
                     u0_v.push_back(s0.u);
-                    ua_v.push_back(std::max((double)All.MinEgySpec, s0.u + s0.dtu_hyd * dt_actual));
+                    ua_v.push_back(ml_cf_thermal_baseline(s0.u, s0.dtu_hyd, dtk_k, (double)All.MinEgySpec));
                 }
                 if(!g_idx.empty()) {
                     std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
@@ -1463,6 +1483,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pm.G_const     = 0.0;
 #else
         pm.G_const     = (double)All.G;
+#ifdef PMGRID
+        pm.pm_asmth    = (All.Asmth[0] > 0.0) ? (double)All.Asmth[0] : 0.0;
+#endif
 #endif
         pm.has_gas     = (glob_cnts[1] > 0) ? 1 : 0;
 #ifdef COOLING
@@ -1618,6 +1641,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         /* Shared classical Strang cooling baseline helper (identical across calibration & proposal attempts).
          * Returns collective success across all MPI ranks so a failed cooling solve NEVER arms suppression. */
         std::vector<double> loc_ub(loc_idx.size(), -1.0), loc_duc(loc_idx.size(), 0.0), loc_ne(loc_idx.size(), -1.0);
+        const double v_sc_prop = pm.has_gas ? cf_compute_v_scale_collective(loc_states, pm) : 1.0;
         auto eval_cool_baseline = [&](double dt_eval) -> bool {
             std::fill(loc_ub.begin(), loc_ub.end(), -1.0);
             std::fill(loc_duc.begin(), loc_duc.end(), 0.0);
@@ -1629,10 +1653,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 std::vector<double> u0_v, ua_v;
                 for(size_t k = 0; k < loc_idx.size(); k++) {
                     if(loc_states[k].is_gas) {
+                        const double dtk_k = ml_cf_eval_dt_kick(loc_states[k], v_sc_prop, dt_eval);
                         g_pos.push_back((int)k);
                         g_idx.push_back(loc_idx[k]);
                         u0_v.push_back(loc_states[k].u);
-                        ua_v.push_back(std::max((double)All.MinEgySpec, loc_states[k].u + loc_states[k].dtu_hyd * dt_eval));
+                        ua_v.push_back(ml_cf_thermal_baseline(loc_states[k].u, loc_states[k].dtu_hyd,
+                                                              dtk_k, (double)All.MinEgySpec));
                     }
                 }
                 if(!g_idx.empty()) {
@@ -1981,6 +2007,7 @@ static void cf_before_discrete_event(int event_kind)
 #ifndef SELFGRAVITY_OFF
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
+        if(kick2_ahead) {g_cf_grav_rerun_needed = 1;}
 #endif
     }
 }
@@ -2090,6 +2117,7 @@ static bool cf_check_and_interrupt_gas_pockets_density(bool is_post_density,
 #ifndef SELFGRAVITY_OFF
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
+        g_cf_grav_rerun_needed = 1;
 #endif
     }
     return any_interrupted;
@@ -2160,6 +2188,7 @@ static void cf_intercept_core_wakeups(void)
 #ifndef SELFGRAVITY_OFF
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
+        g_cf_grav_rerun_needed = 1;
 #endif
     }
 }

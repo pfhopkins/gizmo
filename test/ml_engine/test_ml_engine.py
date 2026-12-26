@@ -108,13 +108,21 @@ int main(int argc, char **argv)
         op_nan.n_slots = 1;
         op_nan.loss.val_weight = NAN; /* tested BEFORE capacity is full so loss-weight validation runs */
         int id_nan = ml_engine_register_operator(op_nan, false);
-        const int n_fill_ops = ML_MAX_SLOTS_TOTAL / 16; /* 96 / 16 = 6 operators of 16 slots each */
-        bool fill_ok = (id_a == 0 && id_b == 1 && n_fill_ops >= 2);
-        for(int fi = 2; fi < n_fill_ops; fi++) {
+        const int n_full_16 = ML_MAX_SLOTS_TOTAL / 16;
+        const int rem_slots = ML_MAX_SLOTS_TOTAL % 16;
+        const int n_fill_ops = n_full_16 + (rem_slots > 0 ? 1 : 0);
+        bool fill_ok = (id_a == 0 && id_b == 1 && n_full_16 >= 2);
+        for(int fi = 2; fi < n_full_16; fi++) {
             MlOperatorSpec op_f = op_b;
             snprintf(op_f.name, sizeof(op_f.name), "cap_fill_op_%d", fi);
             op_f.n_slots = 16;
             if(ml_engine_register_operator(op_f, false) != fi) {fill_ok = false;}
+        }
+        if(rem_slots > 0) {
+            MlOperatorSpec op_r = op_b;
+            snprintf(op_r.name, sizeof(op_r.name), "cap_fill_rem");
+            op_r.n_slots = rem_slots;
+            if(ml_engine_register_operator(op_r, false) != n_full_16) {fill_ok = false;}
         }
         MlOperatorSpec op_over = op_b;
         snprintf(op_over.name, sizeof(op_over.name), "slot_overflow");
