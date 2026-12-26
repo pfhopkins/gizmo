@@ -154,7 +154,7 @@ static int g_hmax_domain_list_dev_count = 0;
 static bool g_hmax_dev_mode_active = false;
 static int g_hmax_dev_in_use = 0;
 /* Published only after the bounded claim, raise and pack complete together. */
-static constexpr int hmax_tiny_active_cap = 256;
+static constexpr int hmax_tiny_active_cap = 1024;
 static constexpr int hmax_tiny_record_cap = 2 * hmax_tiny_active_cap;
 static DomainHmaxPacked *g_hmax_tiny_records = nullptr;
 static DomainHmaxPacked *g_hmax_tiny_receipt = nullptr;
@@ -2541,46 +2541,80 @@ struct HostTreeBound {
 
 int *motion_bound_scratch = nullptr;
 size_t motion_bound_capacity = 0;
+int *motion_bound_dev = nullptr;
+size_t motion_bound_dev_cap = 0;
+int *motion_bound_pin = nullptr;
+size_t motion_bound_pin_cap = 0;
 
 struct MotionBoundBatch {
     bool open = false;
     bool launched = false;
     bool mirror = false;
+    bool dev_mode = false;
     int  top_cap = 0;
     int  changed_cap = 0;
     int  total_launch_count = 0;
 };
 MotionBoundBatch motion_bound_batch{};
 
+void finish_motion_bound_flush(bool mirror, bool dev_mode, int top_cap, int launch_count, bool *drained)
+{
+    const Kokkos::DefaultExecutionSpace exec;
+    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
+    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+    using Unm   = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    constexpr bool mb_pin_dev_ok =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, PinSp>::accessible;
+    if(dev_mode) {
+        const size_t copy_n = mb_pin_dev_ok ? 4u : (4u + (size_t)IMIN(top_cap, 256));
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int *, PinSp, Unm>(motion_bound_pin, copy_n),
+            Kokkos::View<const int *, DevSp, Unm>(motion_bound_dev, copy_n));
+    }
+    OTH_CONTROL_SITE(BoundsFence);
+    exec.fence("step_raise_tree_motion");
+    if(drained) {*drained = true;}
+    if(gizmo_gpu_check_last_error("step_raise_tree_motion", launch_count)) {return;}
+    const int *status_h = dev_mode ? motion_bound_pin : motion_bound_scratch;
+    int *top_h = dev_mode ? (motion_bound_pin + 4) : (motion_bound_scratch + 4);
+    int *changed_dev = dev_mode
+        ? (mb_pin_dev_ok ? (motion_bound_dev + 4) : (motion_bound_dev + 4 + top_cap))
+        : (motion_bound_scratch + 4 + top_cap);
+    if(dev_mode && !mb_pin_dev_ok && status_h[2] > 256) {
+        const int n_top_need = IMIN(status_h[2], top_cap);
+        if(n_top_need > 256) {
+            Kokkos::deep_copy(exec,
+                Kokkos::View<int *, PinSp, Unm>(motion_bound_pin + 4 + 256, (size_t)(n_top_need - 256)),
+                Kokkos::View<const int *, DevSp, Unm>(motion_bound_dev + 4 + 256, (size_t)(n_top_need - 256)));
+            exec.fence("step_raise_tree_motion_top_tail");
+        }
+    }
+    if(status_h[3]) {
+        gizmo_request_controlled_stop(7741, "non-finite particle radius growth rate", __FILE__, __LINE__, __FUNCTION__);
+    }
+    if(status_h[1]) {
+        if(!mirror) {gpu_node_dirty_mark_unsafe();}
+        mode_b_host_tree_refresh_nodes_from_device();
+    } else if(status_h[0]) {
+        if(!mirror && gpu_device_node_list_publish(changed_dev, status_h[0], All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
+            for(int k = 0; k < status_h[0]; ++k) {gpu_node_dirty_claim(changed_dev[k]);}
+        }
+        mode_b_host_tree_sync_nodes_from_device(changed_dev, status_h[0], mirror ? nullptr : changed_dev);
+    }
+    const bool top_ovf = (status_h[2] > top_cap);
+    gravity_publish_motion_leaves(top_h, IMIN(status_h[2], top_cap), status_h[0] != 0, top_ovf);
+}
+
 void flush_motion_bound_batch(bool *drained = nullptr)
 {
     const bool was_launched = motion_bound_batch.launched;
     const bool mirror = motion_bound_batch.mirror;
+    const bool dev_mode = motion_bound_batch.dev_mode;
     const int top_cap = motion_bound_batch.top_cap;
     const int total_launch = motion_bound_batch.total_launch_count;
     motion_bound_batch = {};
-    if(!was_launched || !motion_bound_scratch) {return;}
-    int *status = motion_bound_scratch;
-    int *top = status + 4;
-    int *changed = top + top_cap;
-    OTH_CONTROL_SITE(BoundsFence);
-    Kokkos::DefaultExecutionSpace().fence("step_raise_tree_motion");
-    if(drained) {*drained = true;}
-    if(gizmo_gpu_check_last_error("step_raise_tree_motion", total_launch)) {return;}
-    if(status[3]) {
-        gizmo_request_controlled_stop(7741, "non-finite particle radius growth rate", __FILE__, __LINE__, __FUNCTION__);
-    }
-    if(status[1]) {
-        if(!mirror) {gpu_node_dirty_mark_unsafe();}
-        mode_b_host_tree_refresh_nodes_from_device();
-    } else if(status[0]) {
-        if(!mirror && gpu_device_node_list_publish(changed, status[0], All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
-            for(int k = 0; k < status[0]; ++k) {gpu_node_dirty_claim(changed[k]);}
-        }
-        mode_b_host_tree_sync_nodes_from_device(changed, status[0], mirror ? nullptr : changed);
-    }
-    const bool top_ovf = (status[2] > top_cap);
-    gravity_publish_motion_leaves(top, IMIN(status[2], top_cap), status[0] != 0, top_ovf);
+    if(!was_launched || (dev_mode ? (!motion_bound_dev || !motion_bound_pin) : !motion_bound_scratch)) {return;}
+    finish_motion_bound_flush(mirror, dev_mode, top_cap, total_launch, drained);
 }
 
 } // namespace
@@ -2600,12 +2634,16 @@ void gpu_step_raise_tree_bounds_flush_batch(bool &drained)
 
 void gpu_step_motion_bound_release()
 {
-    if(motion_bound_batch.launched) {
+    if(motion_bound_batch.launched || motion_bound_dev) {
         Kokkos::DefaultExecutionSpace().fence("step_motion_bound_release");
     }
     motion_bound_batch = {};
     if(motion_bound_scratch) {gizmo_gpu_free_shared(motion_bound_scratch); motion_bound_scratch = nullptr;}
     motion_bound_capacity = 0;
+    if(motion_bound_dev) {gizmo_gpu_free_device_unfenced(motion_bound_dev); motion_bound_dev = nullptr;}
+    motion_bound_dev_cap = 0;
+    if(motion_bound_pin) {gizmo_gpu_free_pinned_host(motion_bound_pin); motion_bound_pin = nullptr;}
+    motion_bound_pin_cap = 0;
 }
 
 static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocity, bool host_input, bool *drained = nullptr)
@@ -2618,6 +2656,12 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     const bool mirror = gpu_gravity_tree_mirror_canonical();
     if(!mirror && (host_input || gpu_gravity_tree_host_aos_stale())) {return false;}
     const bool can_defer = motion_bound_batch.open && mirror && !host_input;
+    const bool dev_mode = mirror && !host_input && !gizmo_gpu_memory_is_host_coherent();
+    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
+    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+    using Unm   = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    constexpr bool mb_pin_dev_ok =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, PinSp>::accessible;
     const auto tree = mirror ? *gpu_gravity_tree_soa() : gpu_gravity_tree_soa_t{};
     const int base = All.TreeNodeIndexBase;
     const int top_cap = can_defer ? (2 * IMAX(NTopnodes, 1)) : IMAX(NTopnodes, 1);
@@ -2628,19 +2672,40 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     const size_t host_off = (scratch_bytes + alignof(HostTreeBound) - 1) & ~(size_t(alignof(HostTreeBound)) - 1);
     const size_t want = host_input ? (host_off + size_t(count) * sizeof(HostTreeBound)) / sizeof(int)
                                    : scratch_bytes / sizeof(int);
-    /* Flush any in-flight deferred batch before non-deferred use, mirror mismatch, or buffer growth. */
+    const size_t want_dev = mb_pin_dev_ok ? (size_t(changed_cap) + 4) : (size_t(changed_cap) + top_cap + 4);
+    const size_t want_pin = size_t(top_cap) + 4;
+    /* Flush any in-flight deferred batch before non-deferred use, mirror/mode mismatch, or buffer growth. */
     if(motion_bound_batch.launched) {
         const bool layout_compatible = can_defer
             && motion_bound_batch.mirror == mirror
+            && motion_bound_batch.dev_mode == dev_mode
             && motion_bound_batch.top_cap == top_cap
-            && want <= motion_bound_capacity;
+            && (dev_mode ? (want_dev <= motion_bound_dev_cap && want_pin <= motion_bound_pin_cap)
+                         : (want <= motion_bound_capacity));
         if(!layout_compatible) {
             const bool reopen = motion_bound_batch.open;
             flush_motion_bound_batch(drained);
             motion_bound_batch.open = reopen;
         }
     }
-    if(want > motion_bound_capacity) {
+    if(dev_mode) {
+        if(want_dev > motion_bound_dev_cap || !motion_bound_dev) {
+            const size_t dev_bytes = want_dev * sizeof(int);
+            if(!gizmo_device_has_room(dev_bytes, 0.5)) {return false;}
+            auto *fresh = static_cast<int *>(gizmo_gpu_alloc_device(dev_bytes, "step_motion_bound_dev"));
+            if(!fresh) {return false;}
+            if(motion_bound_dev) {gizmo_gpu_free_device_unfenced(motion_bound_dev);}
+            motion_bound_dev = fresh;
+            motion_bound_dev_cap = want_dev;
+        }
+        if(want_pin > motion_bound_pin_cap || !motion_bound_pin) {
+            auto *fresh_p = static_cast<int *>(gizmo_gpu_alloc_pinned_host(want_pin * sizeof(int), "step_motion_bound_pin"));
+            if(!fresh_p) {return false;}
+            if(motion_bound_pin) {gizmo_gpu_free_pinned_host(motion_bound_pin);}
+            motion_bound_pin = fresh_p;
+            motion_bound_pin_cap = want_pin;
+        }
+    } else if(want > motion_bound_capacity) {
         if(!gizmo_device_has_room(want * sizeof(int), 0.5)) {return false;}
         auto *fresh = static_cast<int *>(gizmo_gpu_alloc_shared(want * sizeof(int), "step_motion_bound_nodes"));
         if(!fresh) {return false;}
@@ -2651,19 +2716,28 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     const bool append_to_batch = can_defer && motion_bound_batch.launched;
     const int eff_top_cap = append_to_batch ? motion_bound_batch.top_cap : top_cap;
     const int eff_changed_cap = append_to_batch ? std::max(motion_bound_batch.changed_cap, changed_cap) : changed_cap;
-    int *status = motion_bound_scratch;
+    int *status = dev_mode ? motion_bound_dev : motion_bound_scratch;
     if(!append_to_batch) {
-        if(!host_input) {
+        if(dev_mode) {
+            Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(),
+                              Kokkos::View<int *, DevSp, Unm>(status, 4),
+                              0);
+        } else if(!host_input) {
             /* Stream-ordered device zero avoids host writes to SharedSpace while an earlier
              * async kick kernel is in flight (CUDA concurrentManagedAccess == 0 safety). */
             Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(),
-                              Kokkos::View<int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(status, 4),
+                              Kokkos::View<int *, GIZMO_KOKKOS_SHARED_SPACE, Unm>(status, 4),
                               0);
         } else {
             status[0] = status[1] = status[2] = status[3] = 0;
         }
     }
-    int *top = status + 4, *changed = top + eff_top_cap;
+    int *top = dev_mode
+        ? (mb_pin_dev_ok ? (motion_bound_pin + 4) : (motion_bound_dev + 4))
+        : (status + 4);
+    int *changed = dev_mode
+        ? (mb_pin_dev_ok ? (motion_bound_dev + 4) : (motion_bound_dev + 4 + eff_top_cap))
+        : (status + 4 + eff_top_cap);
     const int stamp = ++GlobFlag, nslots = IMIN(NumPart, All.TreeParticleSlots);
     auto *host_bounds = host_input ? reinterpret_cast<HostTreeBound *>(
         reinterpret_cast<unsigned char *>(status) + host_off) : nullptr;
@@ -2748,29 +2822,13 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     if(can_defer) {
         motion_bound_batch.launched = true;
         motion_bound_batch.mirror = mirror;
+        motion_bound_batch.dev_mode = dev_mode;
         motion_bound_batch.top_cap = eff_top_cap;
         motion_bound_batch.changed_cap = eff_changed_cap;
         motion_bound_batch.total_launch_count += launch_count;
         return true;
     }
-    OTH_CONTROL_SITE(BoundsFence);
-    Kokkos::DefaultExecutionSpace().fence("step_raise_tree_motion");
-    if(drained) {*drained = true;}
-    if(gizmo_gpu_check_last_error("step_raise_tree_motion", launch_count)) {return true;}
-    if(status[3]) {
-        gizmo_request_controlled_stop(7741, "non-finite particle radius growth rate", __FILE__, __LINE__, __FUNCTION__);
-    }
-    if(status[1]) {
-        if(!mirror) {gpu_node_dirty_mark_unsafe();}
-        mode_b_host_tree_refresh_nodes_from_device();
-    } else if(status[0]) {
-        if(!mirror && gpu_device_node_list_publish(changed, status[0], All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
-            for(int k = 0; k < status[0]; ++k) {gpu_node_dirty_claim(changed[k]);}
-        }
-        mode_b_host_tree_sync_nodes_from_device(changed, status[0], mirror ? nullptr : changed);
-    }
-    const bool top_ovf = (status[2] > eff_top_cap);
-    gravity_publish_motion_leaves(top, IMIN(status[2], eff_top_cap), status[0] != 0, top_ovf);
+    finish_motion_bound_flush(mirror, dev_mode, eff_top_cap, launch_count, drained);
     return true;
 }
 
@@ -2844,21 +2902,28 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
         ~HmaxUseGuard() { flag = 0; }
     } use_guard(g_hmax_dev_in_use);
 
+    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
+    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    constexpr bool hmax_pin_dev_ok =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, PinSp>::accessible;
+    const int export_cap = static_cast<int>(std::min(size_t(ntop), 2u * size_t(n_active)));
     const bool dev_scratch_mode = mirror && !gizmo_gpu_memory_is_host_coherent();
     bool tiny = allow_tiny && dev_scratch_mode && resident && active.is_discrete_device() &&
-        n_active <= hmax_tiny_active_cap && (!coverage.radius ||
+        export_cap >= 1 && n_active <= hmax_tiny_active_cap && (!coverage.radius ||
             (g_hmax_reach_stamps_dev && g_hmax_reach_dev_cap >= NTopnodes && g_hmax_reach_dev_stamp < INT_MAX));
     if(tiny) {
         const size_t bytes = hmax_tiny_record_cap * sizeof(DomainHmaxPacked);
-        if(!g_hmax_tiny_records && gizmo_gpu_let_hbm_fits(bytes) && gizmo_device_has_room(bytes, 0.5)) {
-            g_hmax_tiny_records = static_cast<DomainHmaxPacked *>(gizmo_gpu_alloc_device(bytes, "hmax_tiny_records"));
+        if constexpr (!hmax_pin_dev_ok) {
+            if(!g_hmax_tiny_records && gizmo_gpu_let_hbm_fits(bytes) && gizmo_device_has_room(bytes, 0.5)) {
+                g_hmax_tiny_records = static_cast<DomainHmaxPacked *>(gizmo_gpu_alloc_device(bytes, "hmax_tiny_records"));
+            }
         }
-        if(g_hmax_tiny_records && !g_hmax_tiny_receipt) {
+        if((hmax_pin_dev_ok || g_hmax_tiny_records) && !g_hmax_tiny_receipt) {
             g_hmax_tiny_receipt = static_cast<DomainHmaxPacked *>(gizmo_gpu_alloc_pinned_host(bytes, "hmax_tiny_receipt"));
         }
-        tiny = g_hmax_tiny_records && g_hmax_tiny_receipt;
+        tiny = (hmax_pin_dev_ok || g_hmax_tiny_records) && g_hmax_tiny_receipt;
     }
-    const int export_cap = static_cast<int>(std::min(size_t(ntop), 2u * size_t(n_active)));
     const int list_cap = tiny ? export_cap : ntop;
     /* Distinct claims fit in Numnodestree. Several active rows may each
      * raise the same ancestor, so bound tiny raised entries by path visits. */
@@ -2868,9 +2933,6 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
     const size_t counter_words = tiny ? 5 + tiny_words : 5;
     GpuHmaxTinyGuard *tiny_status = nullptr;
     const Kokkos::DefaultExecutionSpace exec;
-    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
-    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
-    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
 
     int *domain_list_dev  = nullptr;
     int *domain_count_dev = nullptr;
@@ -3274,9 +3336,19 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
                 }
             });
             if(tiny) {
-                auto *packed = g_hmax_tiny_records;
+                DomainHmaxPacked *const packed = hmax_pin_dev_ok ? g_hmax_tiny_receipt : g_hmax_tiny_records;
+                int *const counters_pin = g_hmax_counters_pin;
+                const int *const counters_dev = flags_dev;
+                const size_t n_cwords = counter_words;
                 Kokkos::parallel_for("gpu_hmax_tiny_pack", Kokkos::RangePolicy<>(exec, 0, export_cap),
                     KOKKOS_LAMBDA(int k) {
+                        if constexpr (hmax_pin_dev_ok) {
+                            /* Publish all counter_words unconditionally BEFORE any early-return guard
+                             * so host validation always sees current invalid/overflow/drift_failed flags. */
+                            if(k == 0) {
+                                for(size_t w = 0; w < n_cwords; ++w) {counters_pin[w] = counters_dev[w];}
+                            }
+                        }
                         if(tiny_status->invalid || tiny_status->overflow || tiny_status->drift_failed ||
                            tiny_status->validated != n_active || tiny_status->drifted != tiny_status->count || *raised_overflow || *dcount > export_cap || k >= *dcount) {return;}
                         const int node = dlist[k], off = node - base;
@@ -3288,12 +3360,14 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
                         for(int t = 0; t < 6; ++t) {record.hmax_per_type[t] = tree.hmax_per_type[size_t(off) * 6 + t];}
                         packed[k] = record;
                     });
-                Kokkos::deep_copy(exec,
-                    Kokkos::View<DomainHmaxPacked *, PinSp, Unm>(g_hmax_tiny_receipt, export_cap),
-                    Kokkos::View<const DomainHmaxPacked *, DevSp, Unm>(packed, export_cap));
-                Kokkos::deep_copy(exec,
-                    Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin, counter_words),
-                    Kokkos::View<const int *, DevSp, Unm>(flags_dev, counter_words));
+                if constexpr (!hmax_pin_dev_ok) {
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<DomainHmaxPacked *, PinSp, Unm>(g_hmax_tiny_receipt, export_cap),
+                        Kokkos::View<const DomainHmaxPacked *, DevSp, Unm>(packed, export_cap));
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin, counter_words),
+                        Kokkos::View<const int *, DevSp, Unm>(flags_dev, counter_words));
+                }
             } else if(dev_scratch_mode) {
                 if(hmax_tested_reach) {
                     Kokkos::parallel_for("gpu_hmax_gather_reach_flags", Kokkos::RangePolicy<>(exec, 0, export_cap),
