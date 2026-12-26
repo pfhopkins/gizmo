@@ -9850,11 +9850,13 @@ static bool ss_project_recovered_state_collective(bool was_modeb)
                 }
                 cf_rec.phys_to_code_pos(r1_bh, dx1_bh);
                 cf_rec.phys_to_code_vel(v1_bh, r1_bh, dv1_bh);
+                double p_bh_new[3];
                 for(int d = 0; d < 3; d++) {
-                    P[i].Pos[d] = g_ss_ctx.rec_x_c_s[d] + dx1_bh[d];
+                    p_bh_new[d] = g_ss_ctx.rec_x_c_s[d] + dx1_bh[d];
                     P[i].Vel[d] = g_ss_ctx.rec_v_c_s[d] + dv1_bh[d];
                 }
-                if(cf_rec.active) {ss_wrap_pos_into_box(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]);}
+                if(cf_rec.active) {ss_wrap_pos_into_box(p_bh_new);}
+                for(int d = 0; d < 3; d++) {P[i].Pos[d] = p_bh_new[d];}
             }
         }
     }
