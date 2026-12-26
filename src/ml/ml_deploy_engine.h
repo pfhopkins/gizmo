@@ -353,8 +353,10 @@ int  ml_deploy_last_fence_probes(void);
 #endif
 bool ml_deploy_get_region_status(int region_id, MlDeployRegionStatus &out);
 
-/* Restart drain (PROPOSING discard + OPEN_WINDOW LIFO rollback + deferred-write drain),
- * per-rank GMLD v1 serialization/staging, and collective post-restart reconciliation. */
+/* Restart drain (optional registered pre-restart hook + PROPOSING discard + OPEN_WINDOW LIFO
+ * rollback + deferred-write drain), per-rank GMLD v1 serialization/staging, and rebinding. */
+typedef bool (*MlDeployBeforeRestartHookFn)(MPI_Comm comm, void *user_ctx);
+void ml_deploy_register_before_restart_hook(MlDeployBeforeRestartHookFn fn, void *user_ctx);
 bool ml_deploy_before_restart_write(MPI_Comm comm);
 bool ml_deploy_save_state(FILE *fd);
 bool ml_deploy_load_state_staged(FILE *fd, bool saw_eof = false);

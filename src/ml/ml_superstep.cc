@@ -5260,6 +5260,11 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
     g_ss_region_ids[0] = ml_deploy_register_region("ss_core_0", op_use, 0, pol, ad);
     g_ss_ctx.region_id = g_ss_region_ids[0];
     if(!ml_ss_mp_coord::cf_register_deploy_regions(g_ml_superstep_mode_param)) {return false;}
+    ml_deploy_register_before_restart_hook(
+        [](MPI_Comm, void *) -> bool {
+            ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(0ULL, /*is_topo=*/false);
+            return true;
+        }, nullptr);
     return g_ss_region_ids[0] >= 0;
 #endif
 }

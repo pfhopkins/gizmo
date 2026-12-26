@@ -206,6 +206,8 @@ struct GmldStaged
 };
 
 static GmldStaged g_staged_gmld;
+static MlDeployBeforeRestartHookFn g_before_restart_hook = nullptr;
+static void                     *g_before_restart_ctx    = nullptr;
 
 static bool valid_region_id(int region_id)
 {
@@ -648,6 +650,8 @@ void ml_deploy_reset(void)
     g_last_fence_probes             = 0;
 #endif
     g_staged_gmld                   = GmldStaged{};
+    g_before_restart_hook           = nullptr;
+    g_before_restart_ctx            = nullptr;
 }
 
 int ml_deploy_register_region(const char *region_name, int op_id, int slot_id,
@@ -1564,6 +1568,12 @@ bool ml_deploy_get_region_status(int region_id, MlDeployRegionStatus &out)
     return true;
 }
 
+void ml_deploy_register_before_restart_hook(MlDeployBeforeRestartHookFn fn, void *user_ctx)
+{
+    g_before_restart_hook = fn;
+    g_before_restart_ctx  = user_ctx;
+}
+
 bool ml_deploy_before_restart_write(MPI_Comm comm)
 {
     /* Collective agreement on fatal fault & region count BEFORE any zero-region return (prevents 0/1 deadlock). */
@@ -1575,6 +1585,17 @@ bool ml_deploy_before_restart_write(MPI_Comm comm)
         g_fatal_recovery_fault = true;
         discard_all_proposing_local();
         return false;
+    }
+    /* Invoke registered pre-restart coordinator drain hook (covers multi-pocket Modes 1/2/3 even if g_n_regions == 0). */
+    if(g_before_restart_hook) {
+        int hk_loc = g_before_restart_hook(comm, g_before_restart_ctx) ? 1 : 0;
+        int hk_all = 0;
+        MPI_Allreduce(&hk_loc, &hk_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!hk_all) {
+            g_fatal_recovery_fault = true;
+            discard_all_proposing_local();
+            return false;
+        }
     }
     if(chk_mx[1] == 0) {return true;}
 

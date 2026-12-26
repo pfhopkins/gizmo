@@ -663,8 +663,7 @@ void ml_cf_build_features_dev(const MlCfMemberState &m, const MlCfNgbSummary &ns
     /* Local dynamical saturation time: dt_kick == dt_w for dt_w << tau_dyn (exact 2nd-order
      * ballistic baseline & unit-test accuracy), smoothly saturating at tau_dyn on deep 512x jumps
      * so constant-acceleration extrapolation never overshoots virial/sound speeds. */
-    const double tau_dyn = ml_cf_fmax(dt_loc, 0.5 * hi / ml_cf_fmax(m.cs + sc.v_sc, 1.0e-6));
-    const double dt_kick = tau_dyn * tanh(dt_w / tau_dyn);
+    const double dt_kick = ml_cf_eval_dt_kick(m, sc.v_sc, dt_w);
     const double div_dt  = ml_cf_clamp(ns.divv * dt_kick, -2.0, 2.0);
 
     sig_x = 0.5 * at_mag * dt_kick * dt_w + m.cs * dt_w + 1.0e-12 * hi;

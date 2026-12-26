@@ -2178,14 +2178,16 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             }
         }
 
-        /* Arm chord velocities at window OPEN for smooth native drift across [ti_beg, ti_end] */
+        /* Arm chord velocities at window OPEN for smooth native drift across [ti_beg, ti_end].
+         * Because ml_cf_project_bounded_conservation preserves each member's opening coordinate
+         * image (never wrapping by +-box_L), raw (x1 - x0) / dt_w yields the exact unwrapped chord
+         * velocity even when a pocket's coherent bulk translation exceeds 0.5*box_L. */
         const double inv_dt_w = (dt_w > 1.0e-30) ? (1.0 / dt_w) : 0.0;
         pc.pending_chord_vel.assign(loc_idx.size() * 3u, 0.0);
         for(size_t k = 0; k < loc_idx.size(); k++) {
-            double dx = pc.proposed_out[k].x1[0] - pc.open_states[k].x[0];
-            double dy = pc.proposed_out[k].x1[1] - pc.open_states[k].x[1];
-            double dz = pc.proposed_out[k].x1[2] - pc.open_states[k].x[2];
-            cf_wrap_delta(dx, dy, dz);
+            const double dx = pc.proposed_out[k].x1[0] - pc.open_states[k].x[0];
+            const double dy = pc.proposed_out[k].x1[1] - pc.open_states[k].x[1];
+            const double dz = pc.proposed_out[k].x1[2] - pc.open_states[k].x[2];
             pc.pending_chord_vel[k * 3u + 0u] = dx * inv_dt_w;
             pc.pending_chord_vel[k * 3u + 1u] = dy * inv_dt_w;
             pc.pending_chord_vel[k * 3u + 2u] = dz * inv_dt_w;
@@ -2662,6 +2664,16 @@ static void cf_close_due_windows(void)
 static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool is_topo)
 {
     (void)next_topo_epoch;
+    /* Clear any pending side-effect-free native-MFM gas shadow windows on drain so snapshots/restarts
+     * and topology changes never carry stale pre-migration shadow buffers. */
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(g_cf_pockets[r].shadow_pending) {
+            g_cf_pockets[r].shadow_pending = false;
+            g_cf_pockets[r].shadow_keys.clear();
+            g_cf_pockets[r].shadow_open_states.clear();
+            g_cf_pockets[r].shadow_m1_pred.clear();
+        }
+    }
     if(g_cf_open_count == 0) {return;}
     /* Before a scheduled snapshot write (!is_topo), commit any pocket whose endpoint matches
      * All.Ti_Current (since run.cc:1455 writes snapshots before run.cc:574 closes due windows). */
@@ -3038,13 +3050,19 @@ static bool self_test_multipocket(MPI_Comm comm)
                 if(rids[p] < 0) {ok = 0;}
             }
             if(!ml_deploy_finalize_registry(comm)) {ok = 0;}
+            auto sync_mp_ok = [&]() -> bool {
+                int g = 0;
+                MPI_Allreduce(&ok, &g, 1, MPI_INT, MPI_LAND, comm);
+                if(!g) {ok = 0;}
+                return (g != 0);
+            };
 
             /* Open all 3 pockets concurrently (collective-safe begin -> propose -> global_vote).
              * Immediately after Pocket 0 opens and Pocket 1 reaches READY, verify asymmetric single-rank
              * begin_window_raw veto: rank 0 passes keys overlapping open Pocket 0 while other ranks pass
              * valid Pocket 1 keys; all ranks complete ml_deploy_global_vote cleanly without deadlock,
              * clear in_proposing, and then open Pocket 1 cleanly on the next call. */
-            for(int p = 0; p < 3 && ok; p++) {
+            for(int p = 0; p < 3 && sync_mp_ok(); p++) {
                 uint64_t gv = 0ULL;
                 const bool r_ok = ml_deploy_sync_readiness(comm, rids[p], topo) &&
                                   ml_deploy_shadow_step_raw(comm, rids[p], st[p].keys, 4, 0.1, topo, nullptr, true);
