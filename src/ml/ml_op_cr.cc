@@ -891,8 +891,8 @@ static bool ml_cr_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
                 MlDagRequest dreq{};
                 dreq.topology_epoch = topo_epoch;
                 dreq.split_seed     = g_ml_cr_ctx.next_pub_tok++;
-                dreq.total_steps    = 128;
-                dreq.quantum_steps  = 16;
+                dreq.total_steps    = 96;
+                dreq.quantum_steps  = 24;
                 dreq.priority       = 3.5;
                 dreq.warm_start     = 0;
                 dreq.local_only     = 0; /* collective publish via run.cc */
@@ -1128,9 +1128,9 @@ bool ml_op_cr_init(void)
     sp.arch.layers[0]       = {ML_LAYER_DENSE, ML_CR_NN_IN, ML_CR_NN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp.arch.layers[1]       = {ML_LAYER_DENSE, ML_CR_NN_H,  ML_CR_NN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp.arch.layers[2]       = {ML_LAYER_DENSE, ML_CR_NN_H,  ML_CR_NN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
-    sp.loss                 = {ML_LOSS_HUBER_ABS, 0.1, 0.0, 1.0, 0.0};
-    sp.opt                  = {ML_OPT_ADAM, 0.008, 0.0, 10.0};
-    sp.gate                 = {0.20, 0.40, 1.0, 2.0, 0.05};
+    sp.loss                 = {ML_LOSS_HUBER_ABS, 0.1, 0.25, 1.0, 0.0};
+    sp.opt                  = {ML_OPT_ADAM, 0.01, 1.0e-4, 10.0};
+    sp.gate                 = {0.20, 0.45, 1.20, 0.1, 0.05};
     g_ml_cr_ctx.op_id = ml_engine_register_operator(sp, false);
     return (g_ml_cr_ctx.op_id >= 0);
 }
