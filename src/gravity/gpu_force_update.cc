@@ -1881,7 +1881,8 @@ struct TimestepDeviceSummary {
     TimestepProposalException inline_exceptions[timestep_inline_exception_cap];
 };
 
-TimestepDeviceSummary *timestep_summary_device = nullptr;
+TimestepDeviceSummary *timestep_summary_dev = nullptr;
+TimestepDeviceSummary *timestep_summary_pin = nullptr;
 
 } // namespace
 
@@ -1889,7 +1890,7 @@ static char *acquire_gather_dev_buf(size_t need_bytes, bool &transient, const ch
 
 struct TimestepProposalOverride {
     TimestepBinEntry proposal;
-    int slot;
+    int id;
 };
 
 bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_displacement,
@@ -1916,30 +1917,34 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     const int *indices = step_borrow_active_device(active) && active.count == count
                        ? active.ids : step_active_device_ids();
     if(!indices) {return false;}
-    const size_t proposal_bytes = size_t(count) * sizeof(TimestepBinEntry);
-    const size_t bytes = proposal_bytes + size_t(count) * sizeof(TimestepProposalException);
+    const size_t bytes = size_t(count) * sizeof(TimestepProposalException);
     bool transient = false;
-    char *scratch = acquire_gather_dev_buf(bytes, transient, "step_timestep_proposals");
+    char *scratch = acquire_gather_dev_buf(bytes, transient, "step_timestep_exceptions");
     if(!scratch) {return false;}
-    auto *proposals = reinterpret_cast<TimestepBinEntry *>(scratch);
-    auto *exception_slots = reinterpret_cast<TimestepProposalException *>(scratch + proposal_bytes);
-    if(!timestep_summary_device) {
-        timestep_summary_device = static_cast<TimestepDeviceSummary *>(
-            gizmo_gpu_alloc_shared(sizeof(TimestepDeviceSummary), "step_timestep_summary"));
+    auto *exception_slots = reinterpret_cast<TimestepProposalException *>(scratch);
+    if(!timestep_summary_dev) {
+        timestep_summary_dev = static_cast<TimestepDeviceSummary *>(
+            gizmo_gpu_alloc_device(sizeof(TimestepDeviceSummary), "step_timestep_summary_dev"));
     }
-    if(!timestep_summary_device) {
+    if(!timestep_summary_pin) {
+        timestep_summary_pin = static_cast<TimestepDeviceSummary *>(
+            gizmo_gpu_alloc_pinned_host(sizeof(TimestepDeviceSummary), "step_timestep_summary_pin"));
+    }
+    if(!timestep_summary_dev || !timestep_summary_pin) {
         if(transient) {gpu_force_update_safe_free_device(scratch);}
         return false;
     }
-    // Reserve the proposal buffers before adopting a host-owned bin epoch.
+    // Reserve the exception buffers before adopting a host-owned bin epoch.
     bool host_bins = false;
     if(!step_prepare_timestep_membership(host_bins)) {
         if(transient) {gpu_force_update_safe_free_device(scratch);}
         return false;
     }
-    auto *result = &timestep_summary_device->commit;
-    auto *inline_exceptions = timestep_summary_device->inline_exceptions;
-    *result = summary;
+    auto *d_summary = timestep_summary_dev;
+    auto *h_summary = timestep_summary_pin;
+    h_summary->commit = summary;
+    auto *result = &d_summary->commit;
+    auto *inline_exceptions = d_summary->inline_exceptions;
     static_assert(TIMEBINS <= 64, "active time bins must fit the device mask");
     ActiveBins active_bins{0};
     for(int bin = 0; bin < TIMEBINS; ++bin) {
@@ -1973,38 +1978,19 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     auto *pp = phase.p;
     auto *cell = phase.cell;
     const integertime now = All.Ti_Current;
-    auto launch_commit = [&](bool overrides_ready) {
-        Kokkos::parallel_for("step_timestep_commit", count, KOKKOS_LAMBDA(int j) {
-            if(result->host_proposals && !overrides_ready) {return;}
-            const int i = indices[j];
-            const auto step = proposals[j];
-            if(step.flags) {Kokkos::atomic_fetch_or(&result->flags, step.flags);}
-            step_move_timebin(result->bins, i, step.bin, pp, cell, true);
-            pp[i].Ti_begstep += pp[i].dt_step;
-            pp[i].dt_step = step.ti;
-#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-            update_sink_gas_search_schedule(i, pp, now);
-#endif
-        });
-#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
-        Kokkos::parallel_scan("step_timestep_zoom_targets", count, KOKKOS_LAMBDA(int j, int &sum, bool final) {
-            if(result->host_proposals && !overrides_ready) {return;}
-            const int i = indices[j];
-            if(pp[i].Type == 3 && pp[i].Mass > 0) {
-                if(final && sum < SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) {
-                    result->zoom_ids[sum] = i;
-                    result->zoom_mass[sum] = pp[i].Mass;
-                    for(int d = 0; d < 3; ++d) {result->zoom_pos[sum][d] = pp[i].Pos[d];}
-                }
-                ++sum;
-            }
-            if(final && j == count - 1) {result->zoom_count = IMIN(sum, SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM);}
-        });
-#endif
-    };
+    const Kokkos::DefaultExecutionSpace exec;
+    using Raw = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    /* Wave 78W: commit every non-exception particle inline inside step_timestep_proposals using a
+     * DeviceSpace+Pinned summary (zero SharedSpace HMM faults, zero proposals[] HBM round-trip,
+     * zero full-count step_timestep_commit or zoom scan on zero-exception steps). Safety invariant:
+     * any failure after step_timestep_proposals launches sets ok=false and triggers the unconditional
+     * controlled stop (90001005) below — host fallback never replays after particle writes begin. */
     bool ok = false;
     try {
-        Kokkos::parallel_for("step_timestep_proposals", count, KOKKOS_LAMBDA(int j) {
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<TimestepCommitSummary*, GIZMO_KOKKOS_DEVICE_SPACE, Raw>(result, 1),
+                          Kokkos::View<const TimestepCommitSummary*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Raw>(&h_summary->commit, 1));
+        Kokkos::parallel_for("step_timestep_proposals", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int j) {
             const int i = indices[j];
             volatile int host_physics = 0;
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
@@ -2046,27 +2032,37 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
                 pp[i].MinExtraWorkBin = min_work_bin(pp[i].MinExtraWorkBin, (signed char)pp[i].TimeBin);
             }
 #endif
-            proposals[j] = timestep_resolve_bin(raw, pp[i].TimeBin, now, active_bins);
+            const auto step = timestep_resolve_bin(raw, pp[i].TimeBin, now, active_bins);
+            if(step.flags) {Kokkos::atomic_fetch_or(&result->flags, step.flags);}
+            step_move_timebin(result->bins, i, step.bin, pp, cell, true);
+            pp[i].Ti_begstep += pp[i].dt_step;
+            pp[i].dt_step = step.ti;
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+            update_sink_gas_search_schedule(i, pp, now);
+#endif
         });
-        launch_commit(false);
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<TimestepDeviceSummary*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Raw>(h_summary, 1),
+                          Kokkos::View<const TimestepDeviceSummary*, GIZMO_KOKKOS_DEVICE_SPACE, Raw>(d_summary, 1));
         OTH_CONTROL_SITE(TimestepSummaryFence);
-        Kokkos::fence("step_timestep_summary");
+        exec.fence("step_timestep_summary");
         ok = !gizmo_gpu_check_last_error("step_timestep_summary", count);
     } catch(...) {
         scan_recover("step_timestep_proposals");
     }
     device_end(phase);
 
-    // These lanes use host-only stellar/sink criteria or need the timestep failure diagnostic.
-    // The native proposal array stays resident. Only exceptions enter this branch.
-    if(ok && result->host_proposals) {
+    // These lanes use host-only stellar/sink/zoom criteria or need the timestep failure diagnostic.
+    // Non-exception particles were already committed inline above; commit only the n exceptions here.
+    if(ok && h_summary->commit.host_proposals) {
         OTH_HOST_ACQ_SITE(TimestepExceptionsHost, true);
         OTH_HOT_DEP_IF(true);
         try {
-            std::vector<TimestepProposalException> exceptions(result->host_proposals);
-            std::vector<TimestepProposalOverride> overrides(result->host_proposals);
-            if(result->host_proposals <= timestep_inline_exception_cap) {
-                std::copy_n(inline_exceptions, exceptions.size(), exceptions.begin());
+            const int n_exc = h_summary->commit.host_proposals;
+            std::vector<TimestepProposalException> exceptions((size_t)n_exc);
+            std::vector<TimestepProposalOverride> overrides((size_t)n_exc);
+            if(n_exc <= timestep_inline_exception_cap) {
+                std::copy_n(h_summary->inline_exceptions, exceptions.size(), exceptions.begin());
             } else {
                 ok = gizmo_gpu_copy_from_device_staged(exceptions.data(), exception_slots,
                                                        exceptions.size() * sizeof(TimestepProposalException));
@@ -2077,7 +2073,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
                 for(size_t k = 0; k < exceptions.size(); ++k) {
                     const int i = exceptions[k].id;
                     domain_record_step_work(i);
-                    overrides[k] = {host_timestep_proposal(i, min_step, max_step), exceptions[k].slot};
+                    overrides[k] = {host_timestep_proposal(i, min_step, max_step), i};
                 }
                 using Overrides = Kokkos::View<TimestepProposalOverride *, GIZMO_KOKKOS_DEVICE_SPACE>;
                 const int n = int(exceptions.size());
@@ -2085,16 +2081,46 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
                 ok = gizmo_gpu_copy_to_device_staged(device_overrides.data(), overrides.data(),
                                                     overrides.size() * sizeof(TimestepProposalOverride));
                 if(ok) {
-                    Kokkos::parallel_for("step_timestep_apply_overrides", n, KOKKOS_LAMBDA(int k) {
-                        const auto &entry = device_overrides(k);
-                        proposals[entry.slot] = entry.proposal;
-                    });
                     auto commit = device_begin(reads, fields(FG_TIMEBIN) | sink_writes, "step_timestep_commit");
+                    auto *cp_p = commit.p;
+                    auto *cp_cell = commit.cell;
                     try {
-                        launch_commit(true);
+                        Kokkos::parallel_for("step_timestep_commit_exceptions", Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(int k) {
+                            const auto &entry = device_overrides(k);
+                            const int i = entry.id;
+                            const auto step = entry.proposal;
+                            if(step.flags) {Kokkos::atomic_fetch_or(&result->flags, step.flags);}
+                            step_move_timebin(result->bins, i, step.bin, cp_p, cp_cell, true);
+                            cp_p[i].Ti_begstep += cp_p[i].dt_step;
+                            cp_p[i].dt_step = step.ti;
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+                            update_sink_gas_search_schedule(i, cp_p, now);
+#endif
+                        });
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+                        /* Invariant: step_timestep_proposals unconditionally sets host_physics |= (Type == 3)
+                         * under SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM, so every Type==3 active particle enters
+                         * exceptions[] (sorted in exact slot j order). Scan only the n exceptions on device
+                         * to read device-canonical Pos/Mass. (Must revert to full-count if Type==3 ever goes device-native.) */
+                        Kokkos::parallel_scan("step_timestep_zoom_targets", Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(int k, int &sum, bool final) {
+                            const int i = device_overrides(k).id;
+                            if(cp_p[i].Type == 3 && cp_p[i].Mass > 0) {
+                                if(final && sum < SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) {
+                                    result->zoom_ids[sum] = i;
+                                    result->zoom_mass[sum] = cp_p[i].Mass;
+                                    for(int d = 0; d < 3; ++d) {result->zoom_pos[sum][d] = cp_p[i].Pos[d];}
+                                }
+                                ++sum;
+                            }
+                            if(final && k == n - 1) {result->zoom_count = IMIN(sum, SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM);}
+                        });
+#endif
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<TimestepCommitSummary*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Raw>(&h_summary->commit, 1),
+                                          Kokkos::View<const TimestepCommitSummary*, GIZMO_KOKKOS_DEVICE_SPACE, Raw>(result, 1));
                         OTH_CONTROL_SITE(TimestepExceptionsFence);
-                        Kokkos::fence("step_timestep_exception_commit");
-                        ok = !gizmo_gpu_check_last_error("step_timestep_exception_commit", count);
+                        exec.fence("step_timestep_exception_commit");
+                        ok = !gizmo_gpu_check_last_error("step_timestep_exception_commit", n);
                     } catch(...) {
                         scan_recover("step_timestep_exception_commit");
                         ok = false;
@@ -2109,7 +2135,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     }
     if(ok) {
         try {
-            step_finish_timestep_membership(result->bins.count, host_bins);
+            step_finish_timestep_membership(h_summary->commit.bins.count, host_bins);
             if(!host_bins) {
                 if(!step_discrete_particle_storage()) {
                     OTH_CONTROL_SITE(TimestepMembershipFence);
@@ -2122,7 +2148,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
             ok = false;
         }
     }
-    if(ok) {summary = *result;}
+    if(ok) {summary = h_summary->commit;}
     else {
         gizmo_request_controlled_stop(90001005, "GPU timestep phase failed after it began writing particles",
                                       __FILE__, __LINE__, __FUNCTION__);
@@ -2137,7 +2163,11 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
 
 void gpu_timestep_release()
 {
-    if(timestep_summary_device) {gizmo_gpu_free_shared(timestep_summary_device); timestep_summary_device = nullptr;}
+    if(timestep_summary_dev || timestep_summary_pin) {
+        Kokkos::fence("gpu_timestep_release");
+    }
+    if(timestep_summary_dev) {gizmo_gpu_free_device(timestep_summary_dev); timestep_summary_dev = nullptr;}
+    if(timestep_summary_pin) {gizmo_gpu_free_pinned_host(timestep_summary_pin); timestep_summary_pin = nullptr;}
 }
 
 static char *acquire_gather_dev_buf(size_t need_bytes, bool &transient, const char *label)

@@ -7706,6 +7706,45 @@ int ngl_exact_keep(int j, int first_ex, const struct particle_data *P_exact,
                                         h_i, h_j, smode) ? j : -1;
 }
 
+/* Optional fused behind-particle collector passed into ngl_compact_rows (eliminates separate
+ * ngb_collect_behind_rows HBM CSR pass on N > 256 used_chain builds). */
+struct NglBehindCollectArgs {
+    bool active = false;
+    unsigned int *d_seen = nullptr;
+    int *d_behind = nullptr;
+    int *d_cnt = nullptr;
+    unsigned int gen = 0;
+    const struct particle_data *P_dev = nullptr;
+    int ghosts_current = 0;
+    int ghost_base = 0;
+    int num_total = 0;
+    integertime t_now = 0;
+    const int *status_chk = nullptr;
+    const int *gmeta_chk = nullptr;
+    int64_t cap = 0;
+
+    KOKKOS_INLINE_FUNCTION
+    bool allowed(int64_t total_pairs) const
+    {
+        return active
+            && (cap <= 0 || (total_pairs >= 0 && total_pairs <= cap))
+            && !(status_chk && (status_chk[0] || status_chk[1]))
+            && !(gmeta_chk && (gmeta_chk[0] || gmeta_chk[1]));
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    void record(int j) const
+    {
+        if(j < 0 || j >= num_total) {return;}
+        if(ghosts_current && j >= ghost_base) {return;}
+        if(P_dev[j].Ti_current == t_now) {return;}
+        if(Kokkos::atomic_exchange(&d_seen[j], gen) != gen) {
+            const int pos = Kokkos::atomic_fetch_add(d_cnt, 1);
+            if(pos >= 0 && pos < num_total) {d_behind[pos] = j;}
+        }
+    }
+};
+
 /* Single-evaluation hardware-ballot vector compaction for Kokkos TeamPolicy(league, rows, vlen).
  * Kokkos maps vector lanes to threadIdx.x and team threads (rows) to threadIdx.y on HIP/CUDA;
  * with power-of-2 vlen dividing the wave/warp width, each row owns contiguous vlen-aligned bits.
@@ -7931,12 +7970,13 @@ struct NglFusedRowsFn {
         if constexpr (kExact) {
             if(cnt > 0 && cnt <= scratch_stride) {
                 /* Row-scoped sync makes all lanes' stores to scratch[aa + k*scratch_stride_q]
-                 * visible before ballot compaction overwrites in-place (pos <= k). */
+                 * visible before ballot compaction overwrites in-place (pos <= k). Overflow rows
+                 * (cnt > scratch_stride) keep raw counts for unfiltered replay consistency. */
                 ngl_row_vector_sync(lanes_per_query);
                 cnt = ngl_vector_ballot_compact(team, cnt, lanes_per_query, 0,
                     [&](const int k) {
-                        return ngl_exact_keep(scratch[(size_t)k * scratch_stride_q + (size_t)aa],
-                                              first_ex_exact, P_exact, tbm_exact,
+                        const int j = scratch[(size_t)k * scratch_stride_q + (size_t)aa];
+                        return ngl_exact_keep(j, first_ex_exact, P_exact, tbm_exact,
                                               pos_i, h_i, j_rad_scale, smode, pol_exact);
                     },
                     [&](const int j, const int pos) {
@@ -8438,7 +8478,8 @@ static void ngl_compact_rows(const Kokkos::DefaultExecutionSpace &exec, int n_ro
                              mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT,
                              bool raw_query_kernel_radius = false,
                              bool allow_ovf_alloc = true,
-                             int **ovf_count_dev_out = nullptr)
+                             int **ovf_count_dev_out = nullptr,
+                             NglBehindCollectArgs behind = {})
 {
     if(ovf_count_dev_out) {*ovf_count_dev_out = nullptr;}
     if(n_rows <= 0) {return;}
@@ -8460,15 +8501,16 @@ static void ngl_compact_rows(const Kokkos::DefaultExecutionSpace &exec, int n_ro
             const int cur_slot = g_ngl_scratch_pool.ovf_slot;
             const int next_slot = cur_slot ^ 1;
             const auto replay_team = KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                const int64_t total_pairs = offsets[n_rows];
                 int n_ovf = n_rows;
                 if(direct_all) {
-                    const int64_t total_pairs = offsets[n_rows];
                     if(total_pairs < 0 || total_pairs > capacity) {return;}
                 } else {
                     const int raw_ovf = ovf_cnt[cur_slot];
                     n_ovf = (raw_ovf < n_rows) ? raw_ovf : n_rows;
                     if(n_ovf <= 0) {return;}
                 }
+                const bool collect_behind = behind.allowed(total_pairs);
                 NglScratchI row_stack(team.thread_scratch(0), TILE_BVH_STACK_SIZE);
                 const int row_id = team.league_rank() * team.team_size() + team.team_rank();
                 const int row_stride = team.league_size() * team.team_size();
@@ -8488,6 +8530,14 @@ static void ngl_compact_rows(const Kokkos::DefaultExecutionSpace &exec, int n_ro
                     }
                     sidx_search_segments_team_lds(team, own, ghost, pos_i, h_i, j_rad_scale, smode, &neighbors[dst], n,
                                                   row_stack.data(), vlen, 1);
+                    if(collect_behind) {
+                        /* Row-level sync (never team_barrier inside divergent row loop!) ensures
+                         * cross-lane writes to neighbors[dst..dst+n-1] are visible before scanning. */
+                        ngl_row_vector_sync(vlen);
+                        Kokkos::parallel_for(Kokkos::ThreadVectorRange(team, n), [&](const int s) {
+                            behind.record(neighbors[dst + (int64_t)s]);
+                        });
+                    }
                 }
             };
 
@@ -8512,7 +8562,12 @@ static void ngl_compact_rows(const Kokkos::DefaultExecutionSpace &exec, int n_ro
                         if(n <= 0) {return;}
                         const int64_t dst = offsets[aa];
                         if(n <= stride) {
-                            for(int k = 0; k < n; k++) {neighbors[dst + k] = scratch[(size_t)k * n_rows + aa];}
+                            const bool collect_behind = behind.allowed(total_pairs);
+                            for(int k = 0; k < n; k++) {
+                                const int j = scratch[(size_t)k * n_rows + aa];
+                                neighbors[dst + k] = j;
+                                if(collect_behind) {behind.record(j);}
+                            }
                         } else {
                             const int pos = Kokkos::atomic_fetch_add(&ovf_cnt[cur_slot], 1);
                             if(pos >= 0 && pos < n_rows) {ovf_rows[pos] = aa;}
@@ -8535,12 +8590,18 @@ static void ngl_compact_rows(const Kokkos::DefaultExecutionSpace &exec, int n_ro
 
     /* Host backend, OOM, or probe refusal fallback: original scalar RangePolicy compaction. */
     Kokkos::parallel_for("ngb_compact", Kokkos::RangePolicy<>(exec, 0, n_rows), KOKKOS_LAMBDA(int aa) {
-        if(offsets[n_rows] < 0 || offsets[n_rows] > capacity) {return;}
+        const int64_t total_pairs = offsets[n_rows];
+        if(total_pairs < 0 || total_pairs > capacity) {return;}
         const int n = counts ? counts[aa] : (int)(offsets[aa + 1] - offsets[aa]);
         if(n <= 0) {return;}
         int64_t dst = offsets[aa];
+        const bool collect_behind = behind.allowed(total_pairs);
         if(scratch && n <= stride) {
-            for(int k = 0; k < n; k++) neighbors[dst + k] = scratch[(size_t)k * n_rows + aa];
+            for(int k = 0; k < n; k++) {
+                const int j = scratch[(size_t)k * n_rows + aa];
+                neighbors[dst + k] = j;
+                if(collect_behind) {behind.record(j);}
+            }
         } else {
             /* Overflow path: re-walk BVH writing directly into neighbors[] */
             double h_i, pos_i[3];
@@ -8553,6 +8614,9 @@ static void ngl_compact_rows(const Kokkos::DefaultExecutionSpace &exec, int n_ro
                 for(int k = 0; k < 3; ++k) {pos_i[k] = p.Pos[k];}
             }
             sidx_search_segments(own, ghost, pos_i, h_i, j_rad_scale, smode, &neighbors[dst], n);
+            if(collect_behind) {
+                for(int k = 0; k < n; k++) {behind.record(neighbors[dst + k]);}
+            }
         }
     });
 }
@@ -10110,6 +10174,22 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     };
 
                     auto finish_slice_realloc_and_fill = [&](bool can_copy_cand) -> bool {
+                        if(!can_copy_cand && inline_exact_trim) {
+                            /* Rare slice_stride overflow under inline_exact_trim: non-overflowing slices
+                             * stored filtered counts in d_sc, so restore exact raw counts before unfiltered
+                             * make_slice_fill (covers Path B, drift-refused, and post-drift realloc sites). */
+                            Kokkos::TeamPolicy<> rpol(slice_exec, total_slices, 1, vlen);
+                            rpol.set_scratch_size(0, Kokkos::PerThread(per_row_sh));
+                            Kokkos::parallel_for("ngb_slice_recount", rpol, slice_count_fn);
+                            launch_slice_scan("ngb_slice_scan_recount", /*write_meta=*/false, 0, nullptr);
+                            OTH_CONTROL_SITE(NglBuildFence);
+                            slice_exec.fence("ngb_slice_recount");
+                            if(gizmo_gpu_check_last_error("ngb_slice_recount", num_active) != 0) {
+                                slice_guard.release();
+                                ngl_leave_csr_empty(gnl, num_active);
+                                return true;
+                            }
+                        }
                         const int64_t total = gnl->offsets[num_active];
                         if(total < 0 || (uint64_t)total > (uint64_t)(SIZE_MAX / sizeof(int))) {
                             fprintf(stderr,
@@ -10442,6 +10522,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                     const int lanes_t = vlen;
                                     const int rows_t = (lanes_t > 1) ? ((128 / lanes_t > 1) ? 128 / lanes_t : 1) : 1;
                                     const int league_t = (num_active + rows_t - 1) / rows_t;
+                                    const int *const d_cnt_in = chain_drift_launched ? pool.drift_cnt : nullptr;
+                                    int *const d_cnt_pin_out = chain_drift_launched ? pool.drift_cnt_pin : nullptr;
 
                                     Kokkos::parallel_for("ngb_slice_trim_count", Kokkos::TeamPolicy<>(slice_exec, league_t, rows_t, lanes_t),
                                         KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
@@ -10481,8 +10563,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                         });
 
                                     int64_t *const trim_off_pin_v = pool.trim_off_pin;
-                                    const int *const d_cnt_in = chain_drift_launched ? pool.drift_cnt : nullptr;
-                                    int *const d_cnt_pin_out = chain_drift_launched ? pool.drift_cnt_pin : nullptr;
                                     Kokkos::TeamPolicy<> tspol(slice_exec, 1, kScanTeam, 1);
                                     tspol.set_scratch_size(0, Kokkos::PerTeam(NglScratchI64::shmem_size(kScanTeam)));
                                     Kokkos::parallel_for("ngb_slice_trim_scan_small", tspol,
@@ -10714,22 +10794,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                     if(inline_exact_trim || (!need_drift_sl && !need_trim_sl)) {chain_completed = true;}
                                 } else {
                                     const bool can_copy_cand = (h_slice_meta_pin[1] == 0);
-                                    if(!can_copy_cand && inline_exact_trim) {
-                                        /* Rare slice_stride overflow under inline_exact_trim: non-overflowing slices
-                                         * stored filtered counts in d_sc, so restore exact raw counts before raw make_slice_fill. */
-                                        Kokkos::TeamPolicy<> rpol(slice_exec, total_slices, 1, vlen);
-                                        rpol.set_scratch_size(0, Kokkos::PerThread(per_row_sh));
-                                        Kokkos::parallel_for("ngb_slice_recount", rpol, slice_count_fn);
-                                        launch_slice_scan("ngb_slice_scan_recount", /*write_meta=*/false, 0, nullptr);
-                                        OTH_CONTROL_SITE(NglBuildFence);
-                                        slice_exec.fence("ngb_slice_recount");
-                                        if(gizmo_gpu_check_last_error("ngb_slice_recount", num_active) != 0) {
-                                            slice_guard.release();
-                                            ngl_leave_csr_empty(gnl, num_active);
-                                            cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
-                                            return;
-                                        }
-                                    }
                                     if(finish_slice_realloc_and_fill(can_copy_cand)) {
                                         cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
                                         return;
@@ -11130,11 +11194,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                 update += (int64_t)counts[aa];
                                 if(final && aa == n_rows - 1) {offsets[n_rows] = update;}
                             });
-                        ngl_compact_rows(exec, num_active, scratch_stride, d_scratch, d_counts, gnl->offsets,
-                                         gnl->neighbors, gnl->pair_capacity, search_mode, search_radius_factor,
-                                         j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view,
-                                         nullptr, nullptr, MODE_B_RADIUS_DEFAULT, false, /*allow_ovf_alloc=*/false);
-
                         const int *const status_chk = pending.status_pinned ? pool.ngl_status_d : nullptr;
                         const int *const gmeta_chk  = pending.ghost_pending ? g_sidx_ghost_pool.d_small_meta : nullptr;
                         const struct particle_data *const P_dev = P_shared;
@@ -11144,65 +11203,34 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         const int rows_t = (lanes_t > 1) ? ((128 / lanes_t > 1) ? 128 / lanes_t : 1) : 1;
                         const int na_t = num_active;
 
+                        NglBehindCollectArgs behind_args{};
                         if(need_drift_ch) {
-                            unsigned int *const d_seen = pool.drift_seen;
-                            int *const d_behind = pool.drift_behind;
-                            int *const d_cnt = pool.drift_cnt;
-                            const unsigned int gen = ++pool.drift_seen_gen;
-                            const int gh_curr = ghosts_current;
-                            const int gh_base = ghost_base;
-                            const int ntot = num_total;
-                            const integertime t1 = t_now;
-                            if(lanes_t > 1) {
-                                const int league_t = (num_active + rows_t - 1) / rows_t;
-                                Kokkos::parallel_for("ngb_collect_behind_rows_team",
-                                    Kokkos::TeamPolicy<>(exec, league_t, rows_t, lanes_t),
-                                    KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
-                                        const int aa = team.league_rank() * team.team_size() + team.team_rank();
-                                        if(aa >= na_t) {return;}
-                                        if((status_chk && (status_chk[0] || status_chk[1]))
-                                           || (gmeta_chk && (gmeta_chk[0] || gmeta_chk[1]))) {return;}
-                                        const int64_t np = old_off[na_t];
-                                        if(np <= 0 || np > pcap) {return;}
-                                        const int64_t lo = old_off[aa];
-                                        const int len = (int)(old_off[aa + 1] - lo);
-                                        Kokkos::parallel_for(Kokkos::ThreadVectorRange(team, len), [&](const int s) {
-                                            const int j = old_ngb[lo + s];
-                                            if(j < 0 || j >= ntot) {return;}
-                                            if(gh_curr && j >= gh_base) {return;}
-                                            if(P_dev[j].Ti_current == t1) {return;}
-                                            if(Kokkos::atomic_exchange(&d_seen[j], gen) != gen) {
-                                                const int pos = Kokkos::atomic_fetch_add(d_cnt, 1);
-                                                if(pos >= 0 && pos < ntot) {d_behind[pos] = j;}
-                                            }
-                                        });
-                                    });
-                            } else {
-                                Kokkos::parallel_for("ngb_collect_behind_rows_gpu",
-                                    Kokkos::RangePolicy<>(exec, 0, num_active), KOKKOS_LAMBDA(int aa) {
-                                        if((status_chk && (status_chk[0] || status_chk[1]))
-                                           || (gmeta_chk && (gmeta_chk[0] || gmeta_chk[1]))) {return;}
-                                        const int64_t np = old_off[na_t];
-                                        if(np <= 0 || np > pcap) {return;}
-                                        const int64_t lo = old_off[aa];
-                                        const int64_t hi = old_off[aa + 1];
-                                        for(int64_t idx_n = lo; idx_n < hi; ++idx_n) {
-                                            const int j = old_ngb[idx_n];
-                                            if(j < 0 || j >= ntot) {continue;}
-                                            if(gh_curr && j >= gh_base) {continue;}
-                                            if(P_dev[j].Ti_current == t1) {continue;}
-                                            if(Kokkos::atomic_exchange(&d_seen[j], gen) != gen) {
-                                                const int pos = Kokkos::atomic_fetch_add(d_cnt, 1);
-                                                if(pos >= 0 && pos < ntot) {d_behind[pos] = j;}
-                                            }
-                                        }
-                                    });
-                            }
+                            behind_args.active         = true;
+                            behind_args.d_seen         = pool.drift_seen;
+                            behind_args.d_behind       = pool.drift_behind;
+                            behind_args.d_cnt          = pool.drift_cnt;
+                            behind_args.gen            = ++pool.drift_seen_gen;
+                            behind_args.P_dev          = P_dev;
+                            behind_args.ghosts_current = ghosts_current;
+                            behind_args.ghost_base     = ghost_base;
+                            behind_args.num_total      = num_total;
+                            behind_args.t_now          = t_now;
+                            behind_args.status_chk     = status_chk;
+                            behind_args.gmeta_chk      = gmeta_chk;
+                            behind_args.cap            = pcap;
+                        }
+                        ngl_compact_rows(exec, num_active, scratch_stride, d_scratch, d_counts, gnl->offsets,
+                                         gnl->neighbors, gnl->pair_capacity, search_mode, search_radius_factor,
+                                         j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view,
+                                         nullptr, nullptr, MODE_B_RADIUS_DEFAULT, false, /*allow_ovf_alloc=*/false,
+                                         nullptr, behind_args);
+
+                        if(need_drift_ch) {
                             const int drift_hint = (int)std::max<int64_t>(256, std::min<int64_t>(65536, (int64_t)num_active * 128));
                             chain_drift_attempted = true;
                             const int rc_ch = drift_particles_device_unique_async(
-                                d_behind, num_total, t_now, d_cnt + 1, /*mark_dirty_spatial=*/true,
-                                /*count_dev=*/d_cnt, /*defer_shadow_dirty=*/true, /*launch_hint=*/drift_hint);
+                                pool.drift_behind, num_total, t_now, pool.drift_cnt + 1, /*mark_dirty_spatial=*/true,
+                                /*count_dev=*/pool.drift_cnt, /*defer_shadow_dirty=*/true, /*launch_hint=*/drift_hint);
                             if(rc_ch == 0) {
                                 g_ngl_drift_async_primed = true;
                                 chain_drift_launched = true;
