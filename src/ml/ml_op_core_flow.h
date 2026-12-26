@@ -149,8 +149,9 @@ struct MlCfPocketMeta {
     double   G_const       = 1.0;
     double   box_L[3]      = {0.0, 0.0, 0.0}; /* >0 enables periodic minimum-image wrap per axis (hydro) */
     int      grav_periodic = 0;               /* 1 iff gravity is also periodic (BOX_PERIODIC && !GRAVITY_NOT_PERIODIC) */
-    int      has_gas       = 0;
-    int      use_cooling   = 0;
+    int      has_gas          = 0;
+    int      has_bndry_collar = 0; /* 1 iff exterior gas collar exists (embedded pocket); 0 iff vacuum-isolated */
+    int      use_cooling      = 0;
     int      use_rt        = 0;
 };
 
@@ -198,7 +199,8 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
                                         MlCfMemberOut *loc_out,
                                         double *eval_ms_out = nullptr,
                                         double *signed_alpha_out = nullptr,
-                                        double *rel_de_out = nullptr);
+                                        double *rel_de_out = nullptr,
+                                        int kdk_sub_mult = 1);
 
 void ml_op_core_flow_get_stats(uint64_t *calls, uint64_t *cals, uint64_t *async_subs,
                                double *train_ms, double *eval_ms);

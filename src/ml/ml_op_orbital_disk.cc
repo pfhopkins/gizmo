@@ -2780,7 +2780,7 @@ void ml_ss_launch_neural_gas_propose_kernel(
         }, n_kdk);
 
     if(n_kdk > 0) {
-        /* Compact flagged indices on host mirror only if small, or dispatch directly over flagged slots */
+        /* Copy fallback flag array to host mirror, compact flagged indices, and dispatch KDK pass */
         auto h_flag = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_need_kdk);
         Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_kidx("ml_ss_kdk_idx", n_kdk);
         auto h_kidx = Kokkos::create_mirror_view(d_kidx);

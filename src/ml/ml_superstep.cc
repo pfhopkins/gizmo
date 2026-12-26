@@ -10750,6 +10750,8 @@ bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(build_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD ||
        build_status == FORCE_TREE_NEEDS_OWNERSHIP_RESTORE) {
+        /* Drain Mode 2/3 core-flow pockets with closing+cooling suppression BEFORE any migration */
+        ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(next_topo_epoch, /*is_topo=*/true);
         const bool is_mid_gas_modeb =
             (g_ss_ctx.window_open != 0 && g_ss_ctx.window_is_modeb != 0 &&
              g_ss_ctx.window_has_gas != 0 && (int64_t)All.Ti_Current > g_ss_ctx.open_ti_beg);
@@ -10788,6 +10790,10 @@ bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_
             g_ss_ctx.pending_recovery_unmask_grav = 1;
             return true;
         }
+        const bool ok_def = ml_ss_handle_gravtree_recovery_status(MPI_COMM_WORLD, build_status, next_topo_epoch);
+        /* Complete pending Mode 1 core-flow elapsed recovery + closing/cooling suppression BEFORE migration! */
+        ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:grav_def_cf_recover");
+        return ok_def;
     }
     return ml_ss_handle_gravtree_recovery_status(MPI_COMM_WORLD, build_status, next_topo_epoch);
 #else

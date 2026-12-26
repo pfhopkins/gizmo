@@ -1521,7 +1521,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #else
         pm.G_const     = (double)All.G;
 #endif
-        pm.has_gas     = (glob_cnts[1] > 0) ? 1 : 0;
+        pm.has_gas          = (glob_cnts[1] > 0) ? 1 : 0;
+        pm.has_bndry_collar = (h_collar_max > 0.0) ? 1 : 0;
 #ifdef COOLING
         pm.use_cooling = 1;
 #endif
@@ -1820,62 +1821,74 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.last_jump_bins         = b_cut - glob_min_in;
 
         if(mode == 1) {
+            auto compute_rms_diff = [&](const std::vector<MlCfMemberState> &st_cmp,
+                                        const std::vector<MlCfMemberOut> &a_out,
+                                        const std::vector<MlCfMemberOut> &b_out) -> double {
+                const double r_norm = std::max(1.0e-6, pm.r_cut);
+                const double v_norm = std::max(1.0e-6, cf_compute_v_scale_collective(st_cmp, pm));
+                double loc_s6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                for(size_t k = 0; k < loc_idx.size(); k++) {
+                    double dx = a_out[k].x1[0] - b_out[k].x1[0];
+                    double dy = a_out[k].x1[1] - b_out[k].x1[1];
+                    double dz = a_out[k].x1[2] - b_out[k].x1[2];
+                    cf_wrap_delta(dx, dy, dz);
+                    const double dvx = a_out[k].v1[0] - b_out[k].v1[0];
+                    const double dvy = a_out[k].v1[1] - b_out[k].v1[1];
+                    const double dvz = a_out[k].v1[2] - b_out[k].v1[2];
+                    loc_s6[0] += (dx*dx + dy*dy + dz*dz) / (r_norm * r_norm);
+                    loc_s6[1] += (dvx*dvx + dvy*dvy + dvz*dvz) / (v_norm * v_norm);
+                    loc_s6[4] += 1.0;
+                    if(st_cmp[k].is_gas) {
+                        const double u_ref = std::max(pm.u_min, b_out[k].u1);
+                        const double eu = (a_out[k].u1 - b_out[k].u1) / u_ref;
+                        const double er = std::log(std::max(1.0e-30, a_out[k].rho1) /
+                                                   std::max(1.0e-30, b_out[k].rho1));
+                        loc_s6[2] += eu * eu;
+                        loc_s6[3] += er * er;
+                        loc_s6[5] += 1.0;
+                    }
+                }
+                double glob_s6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                MPI_Allreduce(loc_s6, glob_s6, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                if(!(glob_s6[4] > 0.0)) {return 1.0;}
+                const double ex = std::sqrt(glob_s6[0] / glob_s6[4]);
+                const double ev = std::sqrt(glob_s6[1] / glob_s6[4]);
+                const double eu = (glob_s6[5] > 0.0) ? std::sqrt(glob_s6[2] / glob_s6[5]) : 0.0;
+                const double er = (glob_s6[5] > 0.0) ? std::sqrt(glob_s6[3] / glob_s6[5]) : 0.0;
+                return std::max({ex, ev, eu, er});
+            };
+            /* Two-resolution Richardson-verified Mode 2 KDK shadow reference (sub_mult=1 vs sub_mult=2
+             * at identical dt_cmp): confirms reference endpoint convergence <= 0.10 before scoring Mode 1! */
             auto run_mode2_shadow_compare = [&](double dt_cmp, const std::vector<MlCfMemberState> &st_cmp,
                                                 const std::vector<MlCfMemberOut> &m1_cmp,
                                                 const std::vector<double> &ub_cmp,
                                                 const std::vector<double> &duc_cmp,
                                                 double &sh_err_out) -> bool {
-                std::vector<MlCfMemberOut> ref_out(loc_idx.size());
+                std::vector<MlCfMemberOut> ref_1x(loc_idx.size()), ref_2x(loc_idx.size());
                 const auto t_sh0 = std::chrono::steady_clock::now();
-                const bool ref_ok = ml_op_core_flow_propose_collective(
+                const bool ok1 = ml_op_core_flow_propose_collective(
                     MPI_COMM_WORLD, /*mode=*/2, pm, dt_cmp,
                     st_cmp.data(), (int)st_cmp.size(),
                     pm.has_gas ? ub_cmp.data() : nullptr,
                     pm.has_gas ? duc_cmp.data() : nullptr,
-                    ref_out.data(), nullptr, nullptr, nullptr);
+                    ref_1x.data(), nullptr, nullptr, nullptr, /*kdk_sub_mult=*/1);
+                const bool ok2 = ok1 && ml_op_core_flow_propose_collective(
+                    MPI_COMM_WORLD, /*mode=*/2, pm, dt_cmp,
+                    st_cmp.data(), (int)st_cmp.size(),
+                    pm.has_gas ? ub_cmp.data() : nullptr,
+                    pm.has_gas ? duc_cmp.data() : nullptr,
+                    ref_2x.data(), nullptr, nullptr, nullptr, /*kdk_sub_mult=*/2);
                 const double sh_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_sh0).count();
                 pc.stat_overhead_ms += sh_ms;
                 disc_sub_ms         += sh_ms;
                 pc.acc_overhead_ms  += sh_ms;
-                double loc_s6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                if(ref_ok) {
-                    const double r_norm = std::max(1.0e-6, pm.r_cut);
-                    const double v_norm = std::max(1.0e-6, cf_compute_v_scale_collective(st_cmp, pm));
-                    for(size_t k = 0; k < loc_idx.size(); k++) {
-                        double dx = m1_cmp[k].x1[0] - ref_out[k].x1[0];
-                        double dy = m1_cmp[k].x1[1] - ref_out[k].x1[1];
-                        double dz = m1_cmp[k].x1[2] - ref_out[k].x1[2];
-                        cf_wrap_delta(dx, dy, dz);
-                        const double dvx = m1_cmp[k].v1[0] - ref_out[k].v1[0];
-                        const double dvy = m1_cmp[k].v1[1] - ref_out[k].v1[1];
-                        const double dvz = m1_cmp[k].v1[2] - ref_out[k].v1[2];
-                        loc_s6[0] += (dx*dx + dy*dy + dz*dz) / (r_norm * r_norm);
-                        loc_s6[1] += (dvx*dvx + dvy*dvy + dvz*dvz) / (v_norm * v_norm);
-                        loc_s6[4] += 1.0;
-                        if(st_cmp[k].is_gas) {
-                            const double u_ref = std::max(pm.u_min, ref_out[k].u1);
-                            const double eu = (m1_cmp[k].u1 - ref_out[k].u1) / u_ref;
-                            const double er = std::log(std::max(1.0e-30, m1_cmp[k].rho1) /
-                                                       std::max(1.0e-30, ref_out[k].rho1));
-                            loc_s6[2] += eu * eu;
-                            loc_s6[3] += er * er;
-                            loc_s6[5] += 1.0;
-                        }
-                    }
-                }
-                double glob_s6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                MPI_Allreduce(loc_s6, glob_s6, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
                 sh_err_out = 1.0;
-                if(ref_ok && glob_s6[4] > 0.0) {
-                    const double ex = std::sqrt(glob_s6[0] / glob_s6[4]);
-                    const double ev = std::sqrt(glob_s6[1] / glob_s6[4]);
-                    const double eu = (glob_s6[5] > 0.0) ? std::sqrt(glob_s6[2] / glob_s6[5]) : 0.0;
-                    const double er = (glob_s6[5] > 0.0) ? std::sqrt(glob_s6[3] / glob_s6[5]) : 0.0;
-                    sh_err_out = std::max({ex, ev, eu, er});
-                    return true;
-                }
-                return false;
+                if(!ok2) {return false;}
+                const double conv_err = compute_rms_diff(st_cmp, ref_1x, ref_2x);
+                if(!(conv_err <= 1.0e-1)) {return false;}
+                sh_err_out = compute_rms_diff(st_cmp, m1_cmp, ref_2x);
+                return true;
             };
 
             MlDeployRegionStatus st{};
