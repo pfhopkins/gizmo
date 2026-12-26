@@ -3859,14 +3859,17 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
                 st_ok = 0;
             }
         } else {
-            const int stride = (n_sam > 2048) ? (n_sam / 2048) : 1;
+            const int n_take = std::min(n_sam, ML_MAX_SAMPLES_PER_SLICE);
             std::vector<double> recs;
             std::vector<uint64_t> keys;
-            for(int k = 0; k < n_sam; k += stride) {
-                for(int j = 0; j < 6; j++) {recs.push_back(all_s[(size_t)(6 * k + j)]);}
+            recs.reserve((size_t)n_take * 6u);
+            keys.reserve((size_t)n_take);
+            for(int j = 0; j < n_take; j++) {
+                const int k = (int)((int64_t)j * (int64_t)n_sam / (int64_t)n_take);
+                for(int f = 0; f < 6; f++) {recs.push_back(all_s[(size_t)(6 * k + f)]);}
                 keys.push_back((uint64_t)(k + 1));
             }
-            if(!ml_engine_stage_samples_host(g_ss_op_thermo, 0, recs.data(), keys.data(), nullptr, (int)keys.size(), false) ||
+            if(!ml_engine_stage_samples_host(g_ss_op_thermo, 0, recs.data(), keys.data(), nullptr, n_take, false) ||
                !ml_engine_freeze_samples_raw(g_ss_op_thermo, 0, fg_exec, topo_epoch, tok) ||
                !ml_engine_train_generic_quantum_device(g_ss_op_thermo, 0, 600, true, false, nullptr, true) ||
                !ml_engine_release_frozen_samples_raw(g_ss_op_thermo, 0, nullptr) ||
@@ -5306,12 +5309,6 @@ static inline bool ml_superstep_runtime_config_supported(void)
 #endif
     if(g_ss_ctx.pot_kind == 0) {
         if(All.ComovingIntegrationOn != 0) {return false;}
-        if(All.TotN_gas > 0) {
-            ml_ss_mp::Stage41ConfigFlags s41_cfg = ml_ss_mp::stage41_compile_flags();
-            s41_cfg.comoving   = false;
-            s41_cfg.any_wakeup = false;
-            if(!ml_ss_mp::stage41_admission_allowed(s41_cfg)) {return false;}
-        }
     }
     return true;
 #endif
@@ -10911,6 +10908,22 @@ void ml_superstep_after_domain_decomp(void)
     /* Migration-aware bounded pre-cooling cache cleanup (P1-2) */
     g_ss_ctx.cached_hydro_dtu.clear();
 
+    /* Refresh core-flow spatial index during this existing full-particle domain-decomp phase
+     * AND remap any armed core-flow closing/cooling masks BEFORE the primary recovery branch can return! */
+    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
+       g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
+        ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
+    }
+    {
+        const bool cf_has_supp = ml_ss_mp_coord::cf_has_any_post_decomp_suppression_global(MPI_COMM_WORLD);
+        if(cf_has_supp) {
+            std::vector<MlParticleKey> cf_cur_keys((size_t)NumPart);
+            for(int i = 0; i < NumPart; i++) {cf_cur_keys[(size_t)i] = make_particle_key(i);}
+            ml_ss_mp_coord::cf_remap_post_decomp_suppression_collective(
+                MPI_COMM_WORLD, cf_cur_keys.empty() ? nullptr : cf_cur_keys.data(), NumPart);
+        }
+    }
+
     if(g_ss_ctx.pending_pre_grav_recovery_pair) {
         /* Phase (b1) post-decomposition cohort & mass verification BEFORE masked gravity walk! */
         int loc_cc = g_ss_ctx.ref_tracker.crosscut_merge, glob_cc = 0;
@@ -11006,9 +11019,8 @@ void ml_superstep_after_domain_decomp(void)
         return;
     }
 
-    const bool cf_has_supp = ml_ss_mp_coord::cf_has_any_post_decomp_suppression_global(MPI_COMM_WORLD);
     if(!g_ss_ctx.has_closing_supp_global && !g_ss_ctx.cooling_suppressed_this_step &&
-       !g_ss_ctx.recovery_cohort_active && !cf_has_supp) {
+       !g_ss_ctx.recovery_cohort_active) {
         return;
     }
     std::vector<MlParticleKey> cur_keys((size_t)NumPart);
@@ -11023,10 +11035,6 @@ void ml_superstep_after_domain_decomp(void)
     }
     if(g_ss_ctx.recovery_cohort_active) {
         ss_remap_recovery_cohort_collective(
-            MPI_COMM_WORLD, cur_keys.empty() ? nullptr : cur_keys.data(), NumPart);
-    }
-    if(cf_has_supp) {
-        ml_ss_mp_coord::cf_remap_post_decomp_suppression_collective(
             MPI_COMM_WORLD, cur_keys.empty() ? nullptr : cur_keys.data(), NumPart);
     }
 #endif

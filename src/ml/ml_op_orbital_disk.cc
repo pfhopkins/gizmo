@@ -2716,27 +2716,11 @@ bool ml_ss_launch_gas_thermo_mlp_kernel(
             if(f2 < -1.0) {f2 = -1.0;} else if(f2 > 1.0) {f2 = 1.0;}
             double f3 = log(u0 / u_sc);
             if(f3 < -3.0) {f3 = -3.0;} else if(f3 > 3.0) {f3 = 3.0;}
+            double x_in[4] = {f0, f1, f2, f3};
+            double y_out[ML_MAX_ONLINE_WIDTH];
             double b0[ML_MAX_ONLINE_WIDTH], b1[ML_MAX_ONLINE_WIDTH];
-            b0[0] = f0; b0[1] = f1; b0[2] = f2; b0[3] = f3;
-            const double *in_p = b0;
-            double *out_p = b1;
-            for(int l = 0; l < th_arch.n_layers; l++) {
-                const int id  = th_arch.layers[l].in_dim;
-                const int od  = th_arch.layers[l].out_dim;
-                const int act = th_arch.layers[l].act_kind;
-                const double *W = d_th_params + th_arch.layers[l].param_offset;
-                const double *B = W + id * od;
-                for(int o = 0; o < od; o++) {
-                    double s = B[o];
-                    const double *wo = W + o * id;
-                    for(int j = 0; j < id; j++) {s += wo[j] * in_p[j];}
-                    if(act == ML_ACT_TANH)      {s = tanh(s);}
-                    else if(act == ML_ACT_SILU) {s = s / (1.0 + exp(-s));}
-                    out_p[o] = s;
-                }
-                const double *tmp = in_p; in_p = out_p; out_p = (double *)tmp;
-            }
-            d_gas_in(g, 1) = ss_select_gas_hydro_rate(1.0, in_p[0], dt_w);
+            ml_eval_forward(th_arch, d_th_params, nullptr, x_in, y_out, b0, b1);
+            d_gas_in(g, 1) = ss_select_gas_hydro_rate(1.0, y_out[0], dt_w);
         });
     return true;
 }

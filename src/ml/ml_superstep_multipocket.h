@@ -959,7 +959,7 @@ struct CfSpatialGrid {
         last_sync_step = cur_step;
     }
 
-    void sync_active(uint64_t topo_ep, int n_act)
+    bool sync_active(uint64_t topo_ep, int n_act, bool allow_full_rebuild)
     {
         const long long cur_step = (long long)All.NumCurrentTiStep;
         /* relink_end_of_step() keeps every active particle (even on skipped tiny-N ticks) relinked
@@ -970,6 +970,7 @@ struct CfSpatialGrid {
                                    (topo_ep != built_topo_ep) || (NumPart != built_n) ||
                                    ((int)head.size() != NC) || (current_max_drift() > cell_w_min);
         if(need_rebuild) {
+            if(!allow_full_rebuild) {return false;}
             head.assign((size_t)NC, -1);
             prev.assign((size_t)std::max(0, NumPart), -1);
             next.assign((size_t)std::max(0, NumPart), -1);
@@ -981,7 +982,7 @@ struct CfSpatialGrid {
             force_rebuild  = false;
             pending_ev_spheres.clear();
             v_max_loc      = 0.0;
-            if(NumPart <= 0) {return;}
+            if(NumPart <= 0) {return true;}
 #ifdef BOX_PERIODIC
             gmin[0] = 0.0; gmin[1] = 0.0; gmin[2] = 0.0;
             inv_w[0] = (double)G / std::max(1.0e-12, (double)boxSize_X);
@@ -1023,7 +1024,7 @@ struct CfSpatialGrid {
                 head[(size_t)c] = i;
             }
             v_max_loc = std::sqrt(v2_max);
-            return;
+            return true;
         }
         /* Incremental O(N_active) relink for active particles and any local discrete-event spheres */
         if(!pending_ev_spheres.empty()) {
@@ -1040,6 +1041,7 @@ struct CfSpatialGrid {
             }
             last_sync_step = cur_step;
         }
+        return true;
     }
 
     template <typename Fn>
@@ -1085,12 +1087,30 @@ struct CfSpatialGrid {
 
 static CfSpatialGrid g_cf_spatial_grid;
 
+static inline bool cf_allow_full_grid_rebuild(void)
+{
+    /* Full-particle grid build/refresh is ONLY permitted during an existing full/large-active
+     * phase (step 0 or >= max(256, 25% of TotNumPart) active); sparse active steps stay strictly O(N_active)! */
+    if(All.NumCurrentTiStep == 0) {return true;}
+    const long long thresh = std::max<long long>(256LL, All.TotNumPart / 4LL);
+    return (GlobNumForceUpdate >= thresh);
+}
+
 static void cf_spatial_grid_sync_active(int n_act)
 {
     long long dc = 0, rr = 0;
     ghost_exchange_topology_stamp(&dc, &rr);
     const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
-    g_cf_spatial_grid.sync_active(topo_ep, n_act);
+    (void)g_cf_spatial_grid.sync_active(topo_ep, n_act, cf_allow_full_grid_rebuild());
+}
+
+static void cf_spatial_grid_rebuild_after_decomp(void)
+{
+    long long dc = 0, rr = 0;
+    ghost_exchange_topology_stamp(&dc, &rr);
+    const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
+    g_cf_spatial_grid.force_rebuild = true;
+    (void)g_cf_spatial_grid.sync_active(topo_ep, (int)ActiveParticleList.size(), /*allow_full_rebuild=*/true);
 }
 
 static void cf_spatial_grid_relink_members(const std::vector<int> &indices)
@@ -1140,7 +1160,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     long long dc = 0, rr = 0;
     ghost_exchange_topology_stamp(&dc, &rr);
     const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
-    g_cf_spatial_grid.sync_active(topo_ep, n_act);
+    const bool grid_ready_loc = g_cf_spatial_grid.sync_active(topo_ep, n_act, cf_allow_full_grid_rebuild());
+    int gr_loc = grid_ready_loc ? 1 : 0, gr_all = 0;
+    MPI_Allreduce(&gr_loc, &gr_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
 
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
@@ -1150,13 +1172,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const double dt_actual = (double)((int64_t)All.Ti_Current - pc.cal_ti_beg) * All.Timebase_interval;
             std::vector<MlCfMemberState> end_loc;
             std::vector<int> end_pidx;
-            /* Collect strictly synchronized active members at ti_target (O(N_active), excludes half-kicked bins!) */
+            /* Galilean-invariant O(N_active * log M) keyed collection of synchronized active opening
+             * cohort members across all ranks (immune to bulk COM translation and rank migration!). */
             for(int ka = 0; ka < n_act; ka++) {
                 const int i = ActiveParticleList[(size_t)ka];
                 if(i < 0 || i >= NumPart || act_bin_by_p[i] < 0) {continue;}
-                double dx = P[i].Pos[0] - pc.meta.x_com[0], dy = P[i].Pos[1] - pc.meta.x_com[1], dz = P[i].Pos[2] - pc.meta.x_com[2];
-                cf_wrap_delta(dx, dy, dz);
-                if(dx*dx + dy*dy + dz*dz <= 1.44 * pc.meta.r_cut * pc.meta.r_cut) {
+                const MlParticleKey ki = cf_make_key(i);
+                if(std::binary_search(pc.cal_cohort_keys.begin(), pc.cal_cohort_keys.end(), ki, cf_key_less)) {
                     MlCfMemberState ms{};
                     cf_build_member_state(i, act_bin_by_p, ms);
                     end_loc.push_back(ms);
@@ -1216,7 +1238,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
     }
 
-    /* 2. Global active-count & outer reference timebin across active particles */
+    /* 2. Defer new pocket discovery when spatial index awaits a full-particle refresh (zero sparse NumPart scan) */
+    if(!gr_all) {return;}
+    /* Global active-count & outer reference timebin across active particles */
     int glob_n_act = 0;
     MPI_Allreduce(&n_act, &glob_n_act, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(glob_n_act < 32) {return;}
@@ -2236,7 +2260,11 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
             if(!r_all) {
                 cf_fatal_recovery_stop("ml_superstep:cf_drain_cls", "ml_superstep core-flow: fatal classical drain restore");
             }
-            cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_drain_cls_recover");
+            const bool did_rec = cf_complete_elapsed_recovery_or_stop(
+                pc, "ml_superstep:cf_drain_cls_recover",
+                /*arm_closing_if_recovered=*/is_topo, /*arm_cooling_if_recovered=*/is_topo);
+            cf_clear_pocket_flags(&pc, /*clear_closing=*/!(is_topo && did_rec),
+                                  /*clear_cooling=*/!(is_topo && did_rec));
             any_restored = true;
         }
     }
