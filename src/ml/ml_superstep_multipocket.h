@@ -66,7 +66,7 @@ struct CfPocketCtx {
 
     /* Calibration burst snapshot for SSOT cooling baseline (Codex P0-B3) */
     int64_t                      cal_ti_beg = 0;
-    int                          cal_wait_countdown = 0;
+    int                          cal_attempts = 0;
     std::vector<MlCfMemberState> cal_open_states;
 
     /* Telemetry */
@@ -421,13 +421,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
             }
 #endif
-            if(ml_op_core_flow_finish_calibration_async(
+            (void)ml_op_core_flow_finish_calibration_async(
                 MPI_COMM_WORLD, r, topo_ep, dt_actual, end_loc.data(), (int)end_loc.size(),
-                pc.meta.has_gas ? cal_ub.data() : nullptr)) {
-                /* Give Engine 1's async DAG clean idle cycles to train & collectively publish
-                 * before ever attempting a redundant re-calibration! */
-                pc.cal_wait_countdown = 48;
-            }
+                pc.meta.has_gas ? cal_ub.data() : nullptr);
             pc.cal_open_states.clear();
         }
     }
@@ -639,24 +635,27 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
 
         /* Mode 1: if Engine 1 core-flow operators are not yet published for this cal_epoch,
-         * wait while an async DAG is already in flight, otherwise initiate a compact 4-step
+         * wait while an async DAG is already in flight, otherwise initiate a compact 8-step
          * native calibration burst (async DAG training on idle cycles!) */
         if(mode == 1 && !ml_op_core_flow_is_ready(r, pc.cal_epoch, pm.has_gas != 0)) {
-            if(pc.cal_wait_countdown > 0) {
-                pc.cal_wait_countdown--;
+            if(ml_op_core_flow_is_training_inflight(MPI_COMM_WORLD, r)) {
                 continue;
             }
+            if(pc.cal_attempts >= 3) {
+                continue;
+            }
+            pc.cal_attempts++;
             pc.meta            = pm;
             pc.cal_ti_beg      = (int64_t)All.Ti_Current;
             pc.cal_open_states = loc_states;
-            const int b_cal = std::min(b_cut, glob_min_in + 2);
+            const int b_cal = std::min(b_cut, glob_min_in + 3);
             (void)ml_op_core_flow_begin_calibration(
                 MPI_COMM_WORLD, r, pc.cal_epoch,
                 (int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cal),
                 pm, loc_states.data(), (int)loc_states.size());
             continue;
         }
-        pc.cal_wait_countdown = 0;
+        pc.cal_attempts = 0;
 
         /* Compute SSOT cooling baseline if COOLING && !RADTRANSFER (zero cooling double-counting!) */
         std::vector<double> loc_ub(loc_idx.size(), -1.0), loc_duc(loc_idx.size(), 0.0);

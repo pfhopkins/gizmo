@@ -1101,9 +1101,9 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_k.arch.layers[0]       = {ML_LAYER_DENSE, ML_CF_KIN_IN, ML_CF_KIN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_k.arch.layers[1]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_k.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
-    sp_k.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.5, 1.0, 0.0};
+    sp_k.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 1.0, 1.0, 0.0};
     sp_k.opt                  = {ML_OPT_ADAM, 0.015, 1.0e-4, 10.0};
-    sp_k.gate                 = {0.35, 0.70, 1.80, 0.1, 0.10};
+    sp_k.gate                 = {0.45, 0.95, 2.50, 0.1, 0.15};
 
     /* 2. cf_thermo_3d: 10 -> 16 -> 16 -> 2 (482 params, stride = 13 <= 16) */
     MlOperatorSpec sp_t{};
@@ -1120,9 +1120,9 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_t.arch.layers[0]       = {ML_LAYER_DENSE, ML_CF_TH_IN, ML_CF_TH_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_t.arch.layers[1]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_t.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
-    sp_t.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.5, 1.0, 0.0};
+    sp_t.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.75, 1.0, 0.0};
     sp_t.opt                  = {ML_OPT_ADAM, 0.015, 1.0e-4, 10.0};
-    sp_t.gate                 = {0.35, 0.70, 1.80, 0.1, 0.10};
+    sp_t.gate                 = {0.45, 0.95, 2.50, 0.1, 0.15};
 
     g_cf_ctx.op_kin    = ml_engine_register_operator(sp_k, false);
     g_cf_ctx.op_thermo = ml_engine_register_operator(sp_t, false);
@@ -1181,6 +1181,26 @@ bool ml_op_core_flow_is_ready(int pocket_slot, uint64_t cal_epoch, bool need_the
                       (cal_epoch == 0ULL || na_t.cal_epoch == cal_epoch);
     (void)ml_engine_release_lease_raw(l_t, nullptr);
     return ok_t;
+}
+
+bool ml_op_core_flow_is_training_inflight(MPI_Comm comm, int pocket_slot)
+{
+    if(pocket_slot < 0 || pocket_slot >= ML_CF_MAX_POCKETS || g_cf_ctx.op_kin < 0) {return false;}
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    int busy = 0;
+    if(rank == 0) {
+        MlDagSlotStatus sk{};
+        if(ml_engine_dag_get_slot_status(g_cf_ctx.op_kin, pocket_slot, sk) &&
+           (sk.chain_running || sk.has_coalesced_pending)) {busy = 1;}
+        if(!busy && g_cf_ctx.op_thermo >= 0) {
+            MlDagSlotStatus st{};
+            if(ml_engine_dag_get_slot_status(g_cf_ctx.op_thermo, pocket_slot, st) &&
+               (st.chain_running || st.has_coalesced_pending)) {busy = 1;}
+        }
+    }
+    MPI_Bcast(&busy, 1, MPI_INT, 0, comm);
+    return (busy != 0);
 }
 
 bool ml_op_core_flow_has_active_calibration(int pocket_slot, int64_t *ti_target_out)
@@ -1353,7 +1373,7 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
                 na.in_half[f] = std::max(0.25, 0.5 * (hi - lo));
             }
             for(int o = 0; o < n_out; o++) {
-                double mx = 0.02;
+                double mx = 0.05;
                 for(int s = 0; s < n_sam; s++) {
                     const double a = std::fabs(Yr[(size_t)s * (size_t)n_out + (size_t)o]);
                     if(a > mx) {mx = a;}
