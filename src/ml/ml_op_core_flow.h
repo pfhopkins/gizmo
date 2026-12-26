@@ -86,19 +86,39 @@ static KOKKOS_INLINE_FUNCTION double ml_cf_evolved_kernel_radius(double h0, doub
     return h0 * sc;
 }
 
-/* Shared endpoint gravitational softening kernel radius (SSOT matching cf_write_evolved_member_state
- * + native grav_target_select_soft_and_zeta: soft = max(evolved KernelRadius, All.ForceSoftening[ptype])). */
-static KOKKOS_INLINE_FUNCTION double ml_cf_evolved_grav_soft_kernel(const MlCfMemberState &m, double rho1_opt)
+/* Shared endpoint gravitational softening kernel radius AND native per-member AGS zeta floor rule
+ * (SSOT matching cf_write_evolved_member_state + native grav_target_select_soft_and_zeta:
+ *  keep adaptive kernel radius + zeta ONLY when evolved radius > All.ForceSoftening[ptype],
+ *  else use All.ForceSoftening[ptype] with zeta = 0). */
+static KOKKOS_INLINE_FUNCTION void ml_cf_evolved_grav_soft_and_zeta(const MlCfMemberState &m,
+                                                                    double rho_now,
+                                                                    double &hg_out,
+                                                                    double &zeta_out)
 {
     const double hi0 = (m.h > 1.0e-6) ? m.h : 1.0e-6;
     const double hg0 = 2.8 * ((m.eps_grav > 0.0) ? m.eps_grav : hi0);
-    if(m.is_gas && m.ags_zeta_mask != 0 && rho1_opt > 1.0e-30 && m.rho > 1.0e-30) {
+    const double flr = (m.h_soft_floor > 0.0) ? m.h_soft_floor : 0.0;
+    if(m.is_gas && m.ags_zeta_mask != 0 && rho_now > 1.0e-30 && m.rho > 1.0e-30) {
         const double hk0 = (m.h_kernel > 0.0) ? m.h_kernel : hg0;
-        const double hk1 = ml_cf_evolved_kernel_radius(hk0, m.rho, rho1_opt);
-        const double flr = (m.h_soft_floor > 0.0) ? m.h_soft_floor : 0.0;
-        return (hk1 > flr) ? hk1 : flr;
+        const double hk1 = ml_cf_evolved_kernel_radius(hk0, m.rho, rho_now);
+        if(hk1 > flr) {
+            hg_out   = hk1;
+            zeta_out = m.ags_zeta;
+        } else {
+            hg_out   = flr;
+            zeta_out = 0.0;
+        }
+        return;
     }
-    return hg0;
+    hg_out   = (flr > 0.0 && hg0 < flr) ? flr : hg0;
+    zeta_out = (m.ags_zeta_mask != 0 && (flr <= 0.0 || hg0 > flr)) ? m.ags_zeta : 0.0;
+}
+
+static KOKKOS_INLINE_FUNCTION double ml_cf_evolved_grav_soft_kernel(const MlCfMemberState &m, double rho1_opt)
+{
+    double hg = 0.0, z_unused = 0.0;
+    ml_cf_evolved_grav_soft_and_zeta(m, rho1_opt, hg, z_unused);
+    return hg;
 }
 
 /* Shared member length scale (SSOT for tau_dyn, feature scaling, and OOD position cap):

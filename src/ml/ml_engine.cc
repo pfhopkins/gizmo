@@ -6170,9 +6170,9 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
                         found_gslot = sp.slot_base + rec.head.slot_id;
                         break;
                     }
-                    /* Exact pre-Stage-4.5 legacy RT migration: retire published 14->28->28->1 (n_aux=0)
-                     * ml_op_rt_macro record cleanly so RT starts cold on 12->24->24->1 (n_aux=32) while
-                     * all other valid GML2 records restore intact. Any other arch mismatch still fails closed. */
+                    /* Legacy ml_op_rt_macro schema migration: retire published 14->28->28->1 (n_aux=0)
+                     * record cleanly so RT starts cold on 12->24->24->1 (n_aux=32) while all other
+                     * valid GML2 records restore intact. Any other arch mismatch still fails closed. */
                     if(strncmp(rec.head.op_name, "ml_op_rt_macro", sizeof(rec.head.op_name)) == 0 &&
                        rec.head.slot_id == 0) {
                         MlArchSpec legacy_rt{};

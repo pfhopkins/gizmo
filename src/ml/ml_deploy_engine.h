@@ -359,7 +359,9 @@ bool ml_deploy_get_region_status(int region_id, MlDeployRegionStatus &out);
 typedef bool (*MlDeployBeforeRestartHookFn)(MPI_Comm comm, void *user_ctx);
 typedef bool (*MlDeploySaveBlobHookFn)(std::vector<uint8_t> &out_blob, void *user_ctx);
 typedef bool (*MlDeployLoadBlobHookFn)(const uint8_t *blob, size_t len, void *user_ctx);
-void ml_deploy_register_before_restart_hook(MlDeployBeforeRestartHookFn fn, void *user_ctx);
+void ml_deploy_register_before_restart_hook(MlDeployBeforeRestartHookFn pre_fn,
+                                            void *user_ctx,
+                                            MlDeployBeforeRestartHookFn post_fn = nullptr);
 void ml_deploy_register_restart_blob_hooks(MlDeploySaveBlobHookFn save_fn,
                                            MlDeployLoadBlobHookFn load_fn,
                                            void *user_ctx);

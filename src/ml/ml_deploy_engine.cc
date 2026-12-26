@@ -207,8 +207,9 @@ struct GmldStaged
 };
 
 static GmldStaged g_staged_gmld;
-static MlDeployBeforeRestartHookFn g_before_restart_hook  = nullptr;
-static void                       *g_before_restart_ctx   = nullptr;
+static MlDeployBeforeRestartHookFn g_before_restart_hook       = nullptr;
+static MlDeployBeforeRestartHookFn g_after_restart_drain_hook  = nullptr;
+static void                       *g_before_restart_ctx        = nullptr;
 static MlDeploySaveBlobHookFn      g_restart_save_blob_fn = nullptr;
 static MlDeployLoadBlobHookFn      g_restart_load_blob_fn = nullptr;
 static void                       *g_restart_blob_ctx     = nullptr;
@@ -655,6 +656,7 @@ void ml_deploy_reset(void)
 #endif
     g_staged_gmld                   = GmldStaged{};
     g_before_restart_hook           = nullptr;
+    g_after_restart_drain_hook      = nullptr;
     g_before_restart_ctx            = nullptr;
     g_restart_save_blob_fn          = nullptr;
     g_restart_load_blob_fn          = nullptr;
@@ -1575,10 +1577,13 @@ bool ml_deploy_get_region_status(int region_id, MlDeployRegionStatus &out)
     return true;
 }
 
-void ml_deploy_register_before_restart_hook(MlDeployBeforeRestartHookFn fn, void *user_ctx)
+void ml_deploy_register_before_restart_hook(MlDeployBeforeRestartHookFn pre_fn,
+                                            void *user_ctx,
+                                            MlDeployBeforeRestartHookFn post_fn)
 {
-    g_before_restart_hook = fn;
-    g_before_restart_ctx  = user_ctx;
+    g_before_restart_hook      = pre_fn;
+    g_after_restart_drain_hook = post_fn;
+    g_before_restart_ctx       = user_ctx;
 }
 
 void ml_deploy_register_restart_blob_hooks(MlDeploySaveBlobHookFn save_fn,
@@ -1592,18 +1597,23 @@ void ml_deploy_register_restart_blob_hooks(MlDeploySaveBlobHookFn save_fn,
 
 bool ml_deploy_before_restart_write(MPI_Comm comm)
 {
-    /* Collective agreement on fatal fault, region count, AND pre-restart hook registration BEFORE
-     * any early return or callback invocation (prevents 0/1 or asymmetric-hook deadlock). */
-    const int chk_loc[3] = {g_fatal_recovery_fault ? 1 : 0, g_n_regions, g_before_restart_hook ? 1 : 0};
-    int chk_mn[3] = {0, 0, 0}, chk_mx[3] = {0, 0, 0};
-    MPI_Allreduce(chk_loc, chk_mn, 3, MPI_INT, MPI_MIN, comm);
-    MPI_Allreduce(chk_loc, chk_mx, 3, MPI_INT, MPI_MAX, comm);
-    if(chk_mx[0] != 0 || chk_mn[1] != chk_mx[1] || chk_mn[2] != chk_mx[2]) {
+    /* Collective agreement on fatal fault, region count, AND pre/post restart hook registration
+     * BEFORE any early return or callback invocation (prevents asymmetric-hook deadlock). */
+    const int chk_loc[4] = {
+        g_fatal_recovery_fault ? 1 : 0,
+        g_n_regions,
+        g_before_restart_hook ? 1 : 0,
+        g_after_restart_drain_hook ? 1 : 0
+    };
+    int chk_mn[4] = {0, 0, 0, 0}, chk_mx[4] = {0, 0, 0, 0};
+    MPI_Allreduce(chk_loc, chk_mn, 4, MPI_INT, MPI_MIN, comm);
+    MPI_Allreduce(chk_loc, chk_mx, 4, MPI_INT, MPI_MAX, comm);
+    if(chk_mx[0] != 0 || chk_mn[1] != chk_mx[1] || chk_mn[2] != chk_mx[2] || chk_mn[3] != chk_mx[3]) {
         g_fatal_recovery_fault = true;
         discard_all_proposing_local();
         return false;
     }
-    /* Invoke registered pre-restart coordinator drain hook (unanimously agreed across all ranks). */
+    /* Step 0: Pre-drain hook (drains non-Engine-2 classical pockets & closes due windows). */
     if(chk_mn[2] != 0) {
         int hk_loc = g_before_restart_hook(comm, g_before_restart_ctx) ? 1 : 0;
         int hk_all = 0;
@@ -1614,21 +1624,35 @@ bool ml_deploy_before_restart_write(MPI_Comm comm)
             return false;
         }
     }
-    if(chk_mx[1] == 0) {return true;}
+    if(chk_mx[1] > 0) {
+        /* Step 1: Discard any PROPOSING regions (never call restore_snapshot on PROPOSING!). */
+        discard_all_proposing_local();
 
-    /* Step 1: Discard any PROPOSING regions (never call restore_snapshot on PROPOSING!). */
-    discard_all_proposing_local();
+        /* Step 2: Roll back ALL OPEN_WINDOW regions in strict LIFO order BEFORE any deferred replay. */
+        const bool ok_rb = ml_deploy_emergency_abort_all(comm, ML_DEPLOY_INT_RESTART);
+        if(!ok_rb) {
+            /* NEVER replay deferred writes onto partially restored state! */
+            g_fatal_recovery_fault = true;
+            return false;
+        }
 
-    /* Step 2: Roll back ALL OPEN_WINDOW regions in strict LIFO order BEFORE any deferred replay. */
-    const bool ok_rb = ml_deploy_emergency_abort_all(comm, ML_DEPLOY_INT_RESTART);
-    if(!ok_rb) {
-        /* NEVER replay deferred writes onto partially restored state! */
-        g_fatal_recovery_fault = true;
-        return false;
+        /* Step 3: ONLY after all restores succeeded, drain pending deferred native writes. */
+        if(!drain_released_deferred_writes_collective(comm)) {
+            return false;
+        }
     }
-
-    /* Step 3: ONLY after all restores succeeded, drain pending deferred native writes before restart(0). */
-    return drain_released_deferred_writes_collective(comm);
+    /* Step 4: Post-drain hook AFTER all Engine 2 rollbacks and deferred-write replays completed,
+     * so elapsed recovery, force refresh, and boundary reconciliation run against the FINAL state! */
+    if(chk_mn[3] != 0) {
+        int ph_loc = g_after_restart_drain_hook(comm, g_before_restart_ctx) ? 1 : 0;
+        int ph_all = 0;
+        MPI_Allreduce(&ph_loc, &ph_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!ph_all) {
+            g_fatal_recovery_fault = true;
+            return false;
+        }
+    }
+    return true;
 }
 
 bool ml_deploy_save_state(FILE *fd)

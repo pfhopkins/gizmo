@@ -518,18 +518,22 @@ static double ml_rt_eval_xval_rmse_dev(const RtImplicitDevView &dv, int n_core, 
     const double *d_warm_u = dv.d_warm_u;
     double mse = 0.0;
     int nv = 0;
+    int n_bad = 0;
+    /* Select eligible rows strictly by reference state (uj, us > 1e-10). Any eligible row whose
+     * warm prediction collapses (<= 1e-10) or produces a nonfinite log-error counts as a hard failure! */
     Kokkos::parallel_reduce("ml_rt_xval_rmse", Kokkos::RangePolicy<MlRtExecSpace>(0, n_core * N_RT_FREQ_BINS),
-        KOKKOS_LAMBDA(const int idx, double &lmse, int &lnv) {
+        KOKKOS_LAMBDA(const int idx, double &lmse, int &lnv, int &lbad) {
             const int kf = idx / n_core;
             const int i  = idx - kf * n_core;
             const double uj = d_u_jac[(size_t)kf * (size_t)n_tot + (size_t)i];
             const double us = d_u_cur[(size_t)kf * (size_t)n_tot + (size_t)i];
+            if(!(uj > 1.0e-10) || !(us > 1.0e-10)) {return;}
             const double uw = d_warm_u[(size_t)kf * (size_t)n_core + (size_t)i];
-            if(!(uj > 1.0e-10) || !(us > 1.0e-10) || !(uw > 1.0e-10)) {return;}
+            if(!(uw > 1.0e-10) || !isfinite(uw)) {lbad += 1; return;}
             const double err = log((uw + 1.0e-30) / (us + 1.0e-30));
-            if(isfinite(err)) {lmse += err * err; lnv += 1;}
-        }, mse, nv);
-    return (nv > 0) ? sqrt(mse / (double)nv) : 1.0;
+            if(isfinite(err)) {lmse += err * err; lnv += 1;} else {lbad += 1;}
+        }, mse, nv, n_bad);
+    return (n_bad == 0 && nv > 0) ? sqrt(mse / (double)nv) : 1.0;
 }
 
 /* Verify physical-unit held-out RMSE (< ML_RT_NN_VAL_TOL) for a newly published generation.

@@ -5898,11 +5898,59 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
     g_ss_region_ids[0] = ml_deploy_register_region("ss_core_0", op_use, 0, pol, ad);
     g_ss_ctx.region_id = g_ss_region_ids[0];
     if(!ml_ss_mp_coord::cf_register_deploy_regions(g_ml_superstep_mode_param)) {return false;}
+    static bool s_cf_restart_adv = false;
     ml_deploy_register_before_restart_hook(
-        [](MPI_Comm, void *) -> bool {
-            ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(0ULL, /*is_topo=*/false);
+        /* Phase 1 (pre-drain): drain non-Engine-2 classical CoreFlow pockets; defer Mode 1 pockets
+         * to Engine 2's LIFO ml_deploy_emergency_abort_all() so post-drain runs on final restored state. */
+        [](MPI_Comm, void *ctx) -> bool {
+            *static_cast<bool *>(ctx) = ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(
+                0ULL, /*is_topo=*/false, /*defer_mode1_to_deploy=*/true);
             return true;
-        }, nullptr);
+        },
+        &s_cf_restart_adv,
+        /* Phase 2 (post-drain): runs AFTER Engine 2 LIFO rollback of all remaining OPEN_WINDOW regions
+         * (including primary orbital + Mode 1 CoreFlow) and deferred-write replay, so elapsed recovery,
+         * native gravity + source-free hydro refresh, and boundary reconciliation operate on FINAL state! */
+        [](MPI_Comm comm, void *ctx) -> bool {
+            bool &adv = *static_cast<bool *>(ctx);
+            if(ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:cf_restart_m1_recover")) {
+                adv = true;
+            }
+            const int need_loc = (adv || ml_ss_mp_coord::cf_has_pending_bndry_reconcile()) ? 1 : 0;
+            int need_any = 0;
+            MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, comm);
+            if(need_any != 0) {
+                auto refresh_forces = []() {
+#ifndef SELFGRAVITY_OFF
+                    TreeReconstructFlag = 1;
+                    gpu_step_sidx_invalidate();
+                    g_ss_ctx.force_fresh_walk = 1;
+                    compute_grav_accelerations();
+                    g_ss_ctx.force_fresh_walk = 0;
+#endif
+                    if(All.TotN_gas > 0) {
+                        compute_hydro_derived_fields_source_free();
+                        ss_capture_pre_cool_hydro_dtu();
+                    }
+                };
+                refresh_forces();
+                if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
+                    refresh_forces();
+                    (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
+                }
+                for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+                    ml_ss_mp_coord::cf_clear_pocket_flags(&ml_ss_mp_coord::g_cf_pockets[r],
+                                                          /*clear_closing=*/true, /*clear_cooling=*/true);
+                }
+                adv = false;
+                /* Propagate settlement failure to restart writer if any pending boundary flux remains! */
+                int rem_loc = ml_ss_mp_coord::cf_has_pending_bndry_reconcile() ? 1 : 0;
+                int rem_any = 0;
+                MPI_Allreduce(&rem_loc, &rem_any, 1, MPI_INT, MPI_LOR, comm);
+                if(rem_any != 0) {return false;}
+            }
+            return true;
+        });
     ml_deploy_register_restart_blob_hooks(
         [](std::vector<uint8_t> &out, void *) -> bool {
             return ml_ss_mp_coord::cf_serialize_budget_blob(out);
@@ -9377,8 +9425,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     try_open_primary_orbital();
     } /* !g_ss_ctx.window_open */
 
-#ifndef PMGRID
-    /* Concurrent geometry-agnostic 3D core-flow spatial-grid sync & multi-pocket discovery */
+#if !defined(PMGRID) && (NUMDIMS == 3)
+    /* Concurrent geometry-agnostic 3D core-flow spatial-grid sync & multi-pocket discovery
+     * (strictly gated on NUMDIMS == 3 so 1D/2D runs preserve native integration!). */
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
         ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
@@ -12124,7 +12173,9 @@ void ml_superstep_after_domain_decomp(void)
 void ml_superstep_before_snapshot_write(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(0ULL, /*is_topo=*/false);
+    /* Stage physically consistent CoreFlow member states for snapshot output WITHOUT draining
+     * live windows or mutating TimeBin/Ti_begstep/dt_step (preserves run.cc ti_next_kick_global!). */
+    ml_ss_mp_coord::cf_stage_for_snapshot_write();
     g_ss_ctx.snap_vel_swapped = 0;
     if(!g_ss_ctx.window_open || (int64_t)All.Ti_Current != g_ss_ctx.open_ti_beg) {return;}
     const size_t n = std::min(g_ss_ctx.member_indices.size(), g_ss_ctx.open_snaps_local.size());
@@ -12144,6 +12195,7 @@ void ml_superstep_before_snapshot_write(void)
 void ml_superstep_after_snapshot_write(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    ml_ss_mp_coord::cf_unstage_after_snapshot_write();
     if(!g_ss_ctx.snap_vel_swapped) {return;}
     const size_t n = std::min(g_ss_ctx.member_indices.size(), g_ss_ctx.snap_saved_vel.size() / 3u);
     for(size_t k = 0; k < n; k++) {

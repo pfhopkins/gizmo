@@ -7,7 +7,7 @@
  *
  * Strictly geometry- and IC-agnostic, 0 bytes added to P[]/CellP[], compiled
  * as GPU_OBJ (CUDA / HIP / OpenMP). Provides:
- *   - Engine 1 online-trained 14->28->28->1 multi-hop diffusive graph +
+ *   - Engine 1 online-trained 12->24->24->1 multi-hop diffusive graph +
  *     Neumann-curvature neural Schur warm-start (`mode == 1`)
  *   - Classical Schur-PCG (`mode == 3`) and explicit multi-level FCT (`mode == 2`)
  *     delegated directly to `rt_implicit_solve_region_collective()`

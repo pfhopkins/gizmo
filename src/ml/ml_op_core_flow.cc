@@ -196,9 +196,11 @@ KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_ags_dev(double r2, double hi_
                                                            int sym_avg, int include_zeta,
                                                            double &wp_out, double &fac_accel_out)
 {
-    if(!(r2 > 1.0e-60)) {wp_out = 0.0; fac_accel_out = 0.0; return;}
-    const double r = sqrt(r2);
+    const double r = (r2 > 0.0) ? sqrt(r2) : 0.0;
     if(r >= hi_grav && r >= hj_grav) {
+        /* Singular unsoftened Newtonian branch: guard r -> 0 while preserving finite softened
+         * potential (-2.8/h) for distinct coincident softened particles below! */
+        if(!(r2 > 1.0e-60)) {wp_out = 0.0; fac_accel_out = 0.0; return;}
         wp_out        = -1.0 / r;
         fac_accel_out =  mj_mass / (r2 * r);
         return;
@@ -208,15 +210,15 @@ KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_ags_dev(double r2, double hi_
         ml_cf_kernel_grav_1_dev(r, r2, hi_grav, wp_i, fac_i);
         ml_cf_kernel_grav_1_dev(r, r2, hj_grav, wp_j, fac_j);
         wp_out        = 0.5 * (wp_i + wp_j);
-        fac_accel_out = mj_mass * 0.5 * (fac_i + fac_j);
+        fac_accel_out = (r2 > 1.0e-60) ? (mj_mass * 0.5 * (fac_i + fac_j)) : 0.0;
     } else {
         double wp_m = 0.0, fac_m = 0.0;
         const double hm = (hi_grav > hj_grav) ? hi_grav : hj_grav;
         ml_cf_kernel_grav_1_dev(r, r2, hm, wp_m, fac_m);
         wp_out        = wp_m;
-        fac_accel_out = mj_mass * fac_m;
+        fac_accel_out = (r2 > 1.0e-60) ? (mj_mass * fac_m) : 0.0;
     }
-    if(include_zeta && mi_mass > 0.0 && mj_mass > 0.0) {
+    if(include_zeta && r2 > 1.0e-60 && mi_mass > 0.0 && mj_mass > 0.0) {
         double fac_corr = 0.0;
         if(zi != 0.0 && r < hi_grav) {fac_corr += -(zi / mi_mass) * ml_cf_kernel_dWdr_over_r_dev(r, hi_grav);}
         if(zj != 0.0 && r < hj_grav) {fac_corr += -(zj / mi_mass) * ml_cf_kernel_dWdr_over_r_dev(r, hj_grav);}
@@ -405,8 +407,14 @@ struct MlCfDevWs {
     Kokkos::View<double*,          MlCfMemSpace> d_duc;
     Kokkos::View<double*[3],       MlCfMemSpace> d_r0_rel;
     Kokkos::View<double*[3],       MlCfMemSpace> d_r1_rel;
+    Kokkos::View<double*[4],       MlCfMemSpace> d_open_ag0; /* cached opening (ag_int0[3], wp0_row_sum) hoisted across retries */
     Kokkos::View<MlCfMemberOut*,   MlCfMemSpace> d_out;
-    size_t cap_mem = 0u;
+    size_t   cap_mem          = 0u;
+    bool     open_cache_valid = false;
+    int      open_cache_n     = 0;
+    int      open_cache_rank  = -1;
+    int      open_cache_nranks= 0;
+    uint64_t open_cache_hash  = 0ULL;
 
     bool ensure(size_t n_all)
     {
@@ -421,12 +429,15 @@ struct MlCfDevWs {
             d_duc        = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_duc", ncap);
             d_r0_rel     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r0rel", ncap);
             d_r1_rel     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r1rel", ncap);
+            d_open_ag0   = Kokkos::View<double*[4],       MlCfMemSpace>("ml_cf_open_ag0", ncap);
             d_out        = Kokkos::View<MlCfMemberOut*,   MlCfMemSpace>("ml_cf_out", ncap);
             d_cell_off   = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_coff", ML_CF_MAX_CELLS + 1);
             cap_mem      = ncap;
+            open_cache_valid = false;
             return true;
         } catch(...) {
             cap_mem = 0u;
+            open_cache_valid = false;
             return false;
         }
     }
@@ -442,8 +453,10 @@ struct MlCfDevWs {
         d_duc        = {};
         d_r0_rel     = {};
         d_r1_rel     = {};
+        d_open_ag0   = {};
         d_out        = {};
         cap_mem      = 0u;
+        open_cache_valid = false;
     }
 };
 
@@ -1013,10 +1026,8 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     const double xi = d_pos(i, 0), yi = d_pos(i, 1), zi = d_pos(i, 2);
                     const double vxi = d_vel(i, 0), vyi = d_vel(i, 1), vzi = d_vel(i, 2);
                     const double hi = ml_cf_fmax(1.0e-6, mi.h);
-                    const double hg_i0 = 2.8 * ((mi.eps_grav > 0.0) ? mi.eps_grav : hi);
-                    const double hg_i  = (mi.is_gas && mi.ags_zeta_mask != 0 && !subtract_to_ext)
-                                       ? (hg_i0 * cbrt(ml_cf_clamp(ml_cf_fmax(1.0e-30, mi.rho) / ml_cf_fmax(1.0e-30, d_rho(i)), 0.1, 10.0)))
-                                       : hg_i0;
+                    double hg_i = 0.0, zi_eff = 0.0;
+                    ml_cf_evolved_grav_soft_and_zeta(mi, subtract_to_ext ? 0.0 : d_rho(i), hg_i, zi_eff);
                     const double Pi = mi.is_gas ? ((gam - 1.0) * d_rho(i) * d_u(i)) : 0.0;
                     const double csi = mi.is_gas ? sqrt(gam * (gam - 1.0) * d_u(i)) : 0.0;
                     const double ri2_inv = mi.is_gas ? (1.0 / (d_rho(i) * d_rho(i) + 1.0e-60)) : 0.0;
@@ -1036,16 +1047,14 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                             const double r2_h = dx_h*dx_h + dy_h*dy_h + dz_h*dz_h;
                             const double hj = ml_cf_fmax(1.0e-6, mj.h);
                             if(Gc > 0.0) {
-                                const double hg_j0 = 2.8 * ((mj.eps_grav > 0.0) ? mj.eps_grav : hj);
-                                const double hg_j  = (mj.is_gas && mj.ags_zeta_mask != 0 && !subtract_to_ext)
-                                                   ? (hg_j0 * cbrt(ml_cf_clamp(ml_cf_fmax(1.0e-30, mj.rho) / ml_cf_fmax(1.0e-30, d_rho(j)), 0.1, 10.0)))
-                                                   : hg_j0;
+                                double hg_j = 0.0, zj_eff = 0.0;
+                                ml_cf_evolved_grav_soft_and_zeta(mj, subtract_to_ext ? 0.0 : d_rho(j), hg_j, zj_eff);
                                 const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
                                 const int sym_avg = ((mi.ags_sym_mask  & pbit_j) != 0) ? 1 : 0;
-                                const int use_z   = (((mi.ags_zeta_mask & pbit_j) != 0) && (mi.ags_zeta != 0.0 || mj.ags_zeta != 0.0)) ? 1 : 0;
+                                const int use_z   = (((mi.ags_zeta_mask & pbit_j) != 0) && (zi_eff != 0.0 || zj_eff != 0.0)) ? 1 : 0;
                                 double wp_dummy = 0.0, fac_accel = 0.0;
                                 ml_cf_native_grav_pair_ags_dev(r2_g, hg_i, hg_j, mi.mass, mj.mass,
-                                                               mi.ags_zeta, mj.ags_zeta, sym_avg, use_z,
+                                                               zi_eff, zj_eff, sym_avg, use_z,
                                                                wp_dummy, fac_accel);
                                 const double gfac = Gc * fac_accel;
                                 loc.ag[0] += gfac * dx_g; loc.ag[1] += gfac * dy_g; loc.ag[2] += gfac * dz_g;
@@ -1358,9 +1367,40 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
     Kokkos::deep_copy(ws.d_r1_rel, h_r1);
     Kokkos::deep_copy(d_h1,        h_h1);
 
-    auto d_mem_e = ws.d_mem;
-    auto d_r0_e  = ws.d_r0_rel;
-    auto d_r1_e  = ws.d_r1_rel;
+    /* Exact opening self-gravity hash (hoists & reuses O(M^2) opening wp0 + ag_int0 across all
+     * proposal retries & Mode 2 1x/2x/4x refinements; remaining endpoint sweep is O(M^2) capped at
+     * ML_CF_MAX_MEMBERS=2048 on GPU TeamPolicy and fully charged into proposal overhead/wallclock). */
+    uint64_t open_h = 14695981039346656037ULL;
+    auto hash_bytes = [&](const void *p, size_t nb) {
+        const uint8_t *b = static_cast<const uint8_t *>(p);
+        for(size_t k = 0; k < nb; k++) {open_h ^= (uint64_t)b[k]; open_h *= 1099511628211ULL;}
+    };
+    hash_bytes(&n, sizeof(n));
+    hash_bytes(&meta.G_const, sizeof(meta.G_const));
+    hash_bytes(&meta.grav_periodic, sizeof(meta.grav_periodic));
+    hash_bytes(meta.box_L, sizeof(meta.box_L));
+    hash_bytes(r0_com.data(), (size_t)n * 3u * sizeof(double));
+    for(int i = 0; i < n; i++) {
+        const auto &m = all_mem[(size_t)i];
+        hash_bytes(m.x, sizeof(m.x));
+        hash_bytes(&m.mass, sizeof(m.mass));
+        hash_bytes(&m.h, sizeof(m.h));
+        hash_bytes(&m.h_kernel, sizeof(m.h_kernel));
+        hash_bytes(&m.h_soft_floor, sizeof(m.h_soft_floor));
+        hash_bytes(&m.eps_grav, sizeof(m.eps_grav));
+        hash_bytes(&m.ags_zeta, sizeof(m.ags_zeta));
+        hash_bytes(&m.ptype, sizeof(m.ptype));
+        hash_bytes(&m.ags_sym_mask, sizeof(m.ags_sym_mask));
+        hash_bytes(&m.ags_zeta_mask, sizeof(m.ags_zeta_mask));
+    }
+    const int use_open_cache = (ws.open_cache_valid && ws.open_cache_n == n &&
+                                ws.open_cache_rank == my_rank && ws.open_cache_nranks == n_ranks &&
+                                ws.open_cache_hash == open_h) ? 1 : 0;
+
+    auto d_mem_e   = ws.d_mem;
+    auto d_r0_e    = ws.d_r0_rel;
+    auto d_r1_e    = ws.d_r1_rel;
+    auto d_open_e  = ws.d_open_ag0;
     const double Gc  = meta.G_const;
     const double vc0 = meta.v_com[0], vc1 = meta.v_com[1], vc2 = meta.v_com[2];
     const double ac0 = meta.a_com[0], ac1 = meta.a_com[1], ac2 = meta.a_com[2];
@@ -1381,8 +1421,8 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
             const int i = my_rank + tm.league_rank() * n_ranks;
             const MlCfMemberState mi = d_mem_e(i);
             const double m_i  = mi.mass;
-            const double hi   = ml_cf_fmax(1.0e-6, mi.h);
-            const double hg_i0 = 2.8 * ((mi.eps_grav > 0.0) ? mi.eps_grav : hi);
+            double hg_i0 = 0.0, zi0 = 0.0;
+            ml_cf_evolved_grav_soft_and_zeta(mi, 0.0, hg_i0, zi0);
             const double hg_i1 = d_h1(i);
             const double x0 = d_r0_e(i, 0), y0 = d_r0_e(i, 1), z0 = d_r0_e(i, 2);
             const double x1 = d_r1_e(i, 0), y1 = d_r1_e(i, 1), z1 = d_r1_e(i, 2);
@@ -1390,51 +1430,108 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
             ml_cf_wrap_delta(drx, dry, drz, bx, by, bz);
 
             PairAcc pa{0.0, {0.0, 0.0, 0.0}};
+            double wp0_row = 0.0;
             if(Gc > 0.0) {
-                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n),
-                    [&](const int j, PairAcc &loc) {
-                        if(j == i) {return;}
-                        const MlCfMemberState mj = d_mem_e(j);
-                        const double hj = ml_cf_fmax(1.0e-6, mj.h);
-                        double dx0_g = d_r0_e(j, 0) - x0, dy0_g = d_r0_e(j, 1) - y0, dz0_g = d_r0_e(j, 2) - z0;
-                        double dx1_g = d_r1_e(j, 0) - x1, dy1_g = d_r1_e(j, 1) - y1, dz1_g = d_r1_e(j, 2) - z1;
-                        if(grav_per) {
-                            ml_cf_wrap_delta(dx0_g, dy0_g, dz0_g, bx, by, bz);
-                            ml_cf_wrap_delta(dx1_g, dy1_g, dz1_g, bx, by, bz);
-                        } else if(bx > 0.0 || by > 0.0 || bz > 0.0) {
-                            /* Native non-periodic gravity separation under BOX_PERIODIC + GRAVITY_NOT_PERIODIC */
-                            double drjx = d_r1_e(j, 0) - d_r0_e(j, 0);
-                            double drjy = d_r1_e(j, 1) - d_r0_e(j, 1);
-                            double drjz = d_r1_e(j, 2) - d_r0_e(j, 2);
-                            ml_cf_wrap_delta(drjx, drjy, drjz, bx, by, bz);
-                            dx0_g = mj.x[0] - mi.x[0];
-                            dy0_g = mj.x[1] - mi.x[1];
-                            dz0_g = mj.x[2] - mi.x[2];
-                            dx1_g = (mj.x[0] + drjx) - (mi.x[0] + drx);
-                            dy1_g = (mj.x[1] + drjy) - (mi.x[1] + dry);
-                            dz1_g = (mj.x[2] + drjz) - (mi.x[2] + drz);
-                        }
-                        const double hg_j0 = 2.8 * ((mj.eps_grav > 0.0) ? mj.eps_grav : hj);
-                        const double hg_j1 = d_h1(j);
-                        const double r0sq_g = dx0_g*dx0_g + dy0_g*dy0_g + dz0_g*dz0_g;
-                        const double r1sq_g = dx1_g*dx1_g + dy1_g*dy1_g + dz1_g*dz1_g;
-                        const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
-                        const int sym_avg = ((mi.ags_sym_mask  & pbit_j) != 0) ? 1 : 0;
-                        const int use_z0  = (((mi.ags_zeta_mask & pbit_j) != 0) && (mi.ags_zeta != 0.0 || mj.ags_zeta != 0.0)) ? 1 : 0;
-                        double wp0 = 0.0, fac0 = 0.0, wp1 = 0.0, fac1 = 0.0;
-                        ml_cf_native_grav_pair_ags_dev(r0sq_g, hg_i0, hg_j0, m_i, mj.mass,
-                                                       mi.ags_zeta, mj.ags_zeta, sym_avg, use_z0, wp0, fac0);
-                        ml_cf_native_grav_pair_ags_dev(r1sq_g, hg_i1, hg_j1, m_i, mj.mass,
-                                                       0.0, 0.0, sym_avg, 0, wp1, fac1);
-                        const double gf0 = Gc * fac0;
-                        loc.dphi      += 0.5 * Gc * m_i * mj.mass * (wp1 - wp0);
-                        loc.ag_int[0] += gf0 * dx0_g;
-                        loc.ag_int[1] += gf0 * dy0_g;
-                        loc.ag_int[2] += gf0 * dz0_g;
-                    }, pa);
+                if(use_open_cache) {
+                    /* Cache hit: reuse hoisted opening (ag_int0, wp0_row); evaluate ONLY endpoint wp1! */
+                    double wp1_row = 0.0;
+                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n),
+                        [&](const int j, double &lwp1) {
+                            if(j == i) {return;}
+                            const MlCfMemberState mj = d_mem_e(j);
+                            double dx1_g = d_r1_e(j, 0) - x1, dy1_g = d_r1_e(j, 1) - y1, dz1_g = d_r1_e(j, 2) - z1;
+                            if(grav_per) {
+                                ml_cf_wrap_delta(dx1_g, dy1_g, dz1_g, bx, by, bz);
+                            } else if(bx > 0.0 || by > 0.0 || bz > 0.0) {
+                                double drjx = d_r1_e(j, 0) - d_r0_e(j, 0);
+                                double drjy = d_r1_e(j, 1) - d_r0_e(j, 1);
+                                double drjz = d_r1_e(j, 2) - d_r0_e(j, 2);
+                                ml_cf_wrap_delta(drjx, drjy, drjz, bx, by, bz);
+                                dx1_g = (mj.x[0] + drjx) - (mi.x[0] + drx);
+                                dy1_g = (mj.x[1] + drjy) - (mi.x[1] + dry);
+                                dz1_g = (mj.x[2] + drjz) - (mi.x[2] + drz);
+                            }
+                            const double hg_j1 = d_h1(j);
+                            const double r1sq_g = dx1_g*dx1_g + dy1_g*dy1_g + dz1_g*dz1_g;
+                            const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
+                            const int sym_avg = ((mi.ags_sym_mask & pbit_j) != 0) ? 1 : 0;
+                            double wp1 = 0.0, fac1 = 0.0;
+                            ml_cf_native_grav_pair_ags_dev(r1sq_g, hg_i1, hg_j1, m_i, mj.mass,
+                                                           0.0, 0.0, sym_avg, 0, wp1, fac1);
+                            lwp1 += 0.5 * Gc * m_i * mj.mass * wp1;
+                        }, wp1_row);
+                    pa.ag_int[0] = d_open_e(i, 0);
+                    pa.ag_int[1] = d_open_e(i, 1);
+                    pa.ag_int[2] = d_open_e(i, 2);
+                    wp0_row      = d_open_e(i, 3);
+                    pa.dphi      = wp1_row - wp0_row;
+                } else {
+                    /* Cache miss: compute opening (ag_int0, wp0_row) AND endpoint wp1, caching opening terms */
+                    double wp1_row = 0.0;
+                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n),
+                        [&](const int j, PairAcc &loc) {
+                            if(j == i) {return;}
+                            const MlCfMemberState mj = d_mem_e(j);
+                            double dx0_g = d_r0_e(j, 0) - x0, dy0_g = d_r0_e(j, 1) - y0, dz0_g = d_r0_e(j, 2) - z0;
+                            if(grav_per) {
+                                ml_cf_wrap_delta(dx0_g, dy0_g, dz0_g, bx, by, bz);
+                            } else if(bx > 0.0 || by > 0.0 || bz > 0.0) {
+                                dx0_g = mj.x[0] - mi.x[0];
+                                dy0_g = mj.x[1] - mi.x[1];
+                                dz0_g = mj.x[2] - mi.x[2];
+                            }
+                            double hg_j0 = 0.0, zj0 = 0.0;
+                            ml_cf_evolved_grav_soft_and_zeta(mj, 0.0, hg_j0, zj0);
+                            const double r0sq_g = dx0_g*dx0_g + dy0_g*dy0_g + dz0_g*dz0_g;
+                            const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
+                            const int sym_avg = ((mi.ags_sym_mask  & pbit_j) != 0) ? 1 : 0;
+                            const int use_z0  = (((mi.ags_zeta_mask & pbit_j) != 0) && (zi0 != 0.0 || zj0 != 0.0)) ? 1 : 0;
+                            double wp0 = 0.0, fac0 = 0.0;
+                            ml_cf_native_grav_pair_ags_dev(r0sq_g, hg_i0, hg_j0, m_i, mj.mass,
+                                                           zi0, zj0, sym_avg, use_z0, wp0, fac0);
+                            const double gf0 = Gc * fac0;
+                            loc.dphi      += 0.5 * Gc * m_i * mj.mass * wp0;
+                            loc.ag_int[0] += gf0 * dx0_g;
+                            loc.ag_int[1] += gf0 * dy0_g;
+                            loc.ag_int[2] += gf0 * dz0_g;
+                        }, pa);
+                    wp0_row = pa.dphi;
+                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n),
+                        [&](const int j, double &lwp1) {
+                            if(j == i) {return;}
+                            const MlCfMemberState mj = d_mem_e(j);
+                            double dx1_g = d_r1_e(j, 0) - x1, dy1_g = d_r1_e(j, 1) - y1, dz1_g = d_r1_e(j, 2) - z1;
+                            if(grav_per) {
+                                ml_cf_wrap_delta(dx1_g, dy1_g, dz1_g, bx, by, bz);
+                            } else if(bx > 0.0 || by > 0.0 || bz > 0.0) {
+                                double drjx = d_r1_e(j, 0) - d_r0_e(j, 0);
+                                double drjy = d_r1_e(j, 1) - d_r0_e(j, 1);
+                                double drjz = d_r1_e(j, 2) - d_r0_e(j, 2);
+                                ml_cf_wrap_delta(drjx, drjy, drjz, bx, by, bz);
+                                dx1_g = (mj.x[0] + drjx) - (mi.x[0] + drx);
+                                dy1_g = (mj.x[1] + drjy) - (mi.x[1] + dry);
+                                dz1_g = (mj.x[2] + drjz) - (mi.x[2] + drz);
+                            }
+                            const double hg_j1 = d_h1(j);
+                            const double r1sq_g = dx1_g*dx1_g + dy1_g*dy1_g + dz1_g*dz1_g;
+                            const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
+                            const int sym_avg = ((mi.ags_sym_mask & pbit_j) != 0) ? 1 : 0;
+                            double wp1 = 0.0, fac1 = 0.0;
+                            ml_cf_native_grav_pair_ags_dev(r1sq_g, hg_i1, hg_j1, m_i, mj.mass,
+                                                           0.0, 0.0, sym_avg, 0, wp1, fac1);
+                            lwp1 += 0.5 * Gc * m_i * mj.mass * wp1;
+                        }, wp1_row);
+                    pa.dphi = wp1_row - wp0_row;
+                }
             }
 
             Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                if(!use_open_cache) {
+                    d_open_e(i, 0) = pa.ag_int[0];
+                    d_open_e(i, 1) = pa.ag_int[1];
+                    d_open_e(i, 2) = pa.ag_int[2];
+                    d_open_e(i, 3) = wp0_row;
+                }
                 const double aex = (mi.a_grav[0] - ac0) - pa.ag_int[0];
                 const double aey = (mi.a_grav[1] - ac1) - pa.ag_int[1];
                 const double aez = (mi.a_grav[2] - ac2) - pa.ag_int[2];
@@ -1459,6 +1556,13 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                 wt_acc.dL[2] += dLz;
             });
         }, wt_loc);
+    }
+    if(!use_open_cache) {
+        ws.open_cache_n      = n;
+        ws.open_cache_rank   = my_rank;
+        ws.open_cache_nranks = n_ranks;
+        ws.open_cache_hash   = open_h;
+        ws.open_cache_valid  = true;
     }
     double loc4[4] = {wt_loc.w, wt_loc.dL[0], wt_loc.dL[1], wt_loc.dL[2]};
     double tot4[4] = {loc4[0], loc4[1], loc4[2], loc4[3]};
