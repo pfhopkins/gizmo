@@ -8361,7 +8361,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
     g_ss_ctx.window_rt_subhydro = 0;
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
-    if(g_ss_ctx.window_has_gas) {
+    if(g_ss_ctx.window_has_gas && !g_ss_ctx.has_anchor_bh) {
         double loc_cfl[2] = {0.0, 0.0}; /* [max_hyd_cfl, max_acc_cfl] */
         for(int i : g_ss_ctx.member_indices) {
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
