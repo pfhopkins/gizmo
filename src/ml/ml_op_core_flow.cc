@@ -215,6 +215,8 @@ struct MlCfDevWs {
     Kokkos::View<int*,             MlCfMemSpace> d_sorted_idx;
     Kokkos::View<double*,          MlCfMemSpace> d_u_base;
     Kokkos::View<double*,          MlCfMemSpace> d_duc;
+    Kokkos::View<double*[3],       MlCfMemSpace> d_r0_rel;
+    Kokkos::View<double*[3],       MlCfMemSpace> d_r1_rel;
     Kokkos::View<MlCfMemberOut*,   MlCfMemSpace> d_out;
     size_t cap_mem = 0u;
 
@@ -229,6 +231,8 @@ struct MlCfDevWs {
             d_sorted_idx = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_sidx", ncap);
             d_u_base     = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_ubase", ncap);
             d_duc        = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_duc", ncap);
+            d_r0_rel     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r0rel", ncap);
+            d_r1_rel     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r1rel", ncap);
             d_out        = Kokkos::View<MlCfMemberOut*,   MlCfMemSpace>("ml_cf_out", ncap);
             d_cell_off   = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_coff", ML_CF_MAX_CELLS + 1);
             cap_mem      = ncap;
@@ -248,6 +252,8 @@ struct MlCfDevWs {
         d_sorted_idx = {};
         d_u_base     = {};
         d_duc        = {};
+        d_r0_rel     = {};
+        d_r1_rel     = {};
         d_out        = {};
         cap_mem      = 0u;
     }
@@ -676,23 +682,22 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
 #ifndef GIZMO_ML_STANDALONE_TEST
     GIZMO_GPU_ENSURE_ALL_FRESH();
 #endif
-    /* Sub-step count scaled to local dynamical/Courant time; fail closed if cap exceeded by >4x */
+    /* Sub-step count scaled to local dynamical/Courant time; fail closed if dt_loc <= 0 or n_sub > 256 */
     auto h_mem = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ws.d_mem);
-    double dt_min_loc = dt_w;
+    double dt_min_loc = 1.0e300;
     for(int i = 0; i < n_all; i++) {
         if(h_mem(i).dt_loc > 0.0 && h_mem(i).dt_loc < dt_min_loc) {dt_min_loc = h_mem(i).dt_loc;}
     }
-    int n_sub = (dt_min_loc > 1.0e-30) ? (int)std::ceil(dt_w / dt_min_loc) : 4;
-    if(n_sub < 4) {n_sub = 4;}
-    if(n_sub > 256) {
-        if(dt_min_loc > 1.0e-30 && (dt_w / 256.0) > 4.0 * dt_min_loc) {
-            auto d_out_fail = ws.d_out;
-            Kokkos::parallel_for("ml_cf_kdk_fail", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-                KOKKOS_LAMBDA(const int i) {MlCfMemberOut o{}; o.ok = 0; d_out_fail(i) = o;});
-            return;
-        }
-        n_sub = 256;
+    const bool valid_dt = (dt_min_loc < 1.0e299 && dt_min_loc > 1.0e-30);
+    const double req_sub = valid_dt ? std::ceil(dt_w / dt_min_loc) : 1.0e9;
+    if(!valid_dt || req_sub > 256.0) {
+        auto d_out_fail = ws.d_out;
+        Kokkos::parallel_for("ml_cf_kdk_fail", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+            KOKKOS_LAMBDA(const int i) {MlCfMemberOut o{}; o.ok = 0; d_out_fail(i) = o;});
+        return;
     }
+    int n_sub = (int)req_sub;
+    if(n_sub < 4) {n_sub = 4;}
     const double hdt = dt_w / (double)n_sub;
 
     Kokkos::View<double*[3], MlCfMemSpace> d_pos("ml_cf_kdk_pos", n_all);
@@ -965,9 +970,11 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
         });
 }
 
-/* Exact 3D conservation projection on pocket members (preserves COM momentum P, angular momentum L,
- * and total kinetic+thermal energy E_tot + Q_cool with periodic-aware wrapped offsets; fail-closed). */
-static bool ml_cf_project_exact_conservation(const std::vector<MlCfMemberState> &all_mem,
+/* Conservation projection on pocket members: preserves COM linear momentum P and
+ * internal 3D angular momentum L to roundoff, and applies a bounded thermal-slack
+ * energy closure (|dE|/E_ref <= 0.10, |alpha| < 0.15; fail-closed if exceeded). */
+static bool ml_cf_project_exact_conservation(MlCfDevWs &ws,
+                                             const std::vector<MlCfMemberState> &all_mem,
                                              const MlCfPocketMeta &meta, double dt_w,
                                              std::vector<MlCfMemberOut> &all_out)
 {
@@ -1091,56 +1098,88 @@ static bool ml_cf_project_exact_conservation(const std::vector<MlCfMemberState> 
         }
     }
 
-    /* 3. Exact physical total internal energy closure: T_1 + U_1 = T_0 + U_0 + Q_cool + W_grav_exact
-     *    where W_grav_exact = -(Phi_int(x1) - Phi_int(x0)) + sum_i m_i a_ext_i . dx_i when G_const > 0
-     *    (path-independent Newtonian self-gravity potential difference on GPU, integrator-agnostic!)
-     *    and sum_i m_i (a_grav_i - a_com) . dx_i when G_const <= 0 (pure external field).
-     *    Enforces strict fail-closed tolerances BEFORE projecting: |dE|/E_ref <= 0.25 and |alpha| < 0.25. */
+    /* 3. Bounded total internal energy closure: T_1 + U_1 = T_0 + U_0 + Q_cool + W_ext_tot
+     *    When G_const > 0, evaluates the internal pair potential change -(Phi_int(x1)-Phi_int(x0))
+     *    plus external gravity and cross-boundary hydro work (a_grav - a_int_grav + a_hyd - a_int_press).dx
+     *    via two-level Kokkos TeamPolicy reusing ws.d_mem/d_r0_rel/d_r1_rel.
+     *    Fail-closed BEFORE projecting if |dE|/E_ref > 0.10 or |alpha| >= 0.15. */
     double W_grav_work = 0.0;
     if(meta.G_const > 0.0) {
-        Kokkos::View<double*[3], MlCfMemSpace> d_r0("ml_cf_e_r0", n), d_r1("ml_cf_e_r1", n), d_ag("ml_cf_e_ag", n);
-        Kokkos::View<double*,    MlCfMemSpace> d_m("ml_cf_e_m", n), d_h("ml_cf_e_h", n);
-        auto h_r0 = Kokkos::create_mirror_view(d_r0);
-        auto h_r1 = Kokkos::create_mirror_view(d_r1);
-        auto h_ag = Kokkos::create_mirror_view(d_ag);
-        auto h_m  = Kokkos::create_mirror_view(d_m);
-        auto h_h  = Kokkos::create_mirror_view(d_h);
+        if(!ws.ensure((size_t)n)) {return false;}
+        auto h_r0 = Kokkos::create_mirror_view(ws.d_r0_rel);
+        auto h_r1 = Kokkos::create_mirror_view(ws.d_r1_rel);
         for(int i = 0; i < n; i++) {
             for(int d = 0; d < 3; d++) {
                 h_r0(i, d) = r0_rel[(size_t)i*3u + (size_t)d] - dX0_m[d] / M_tot;
                 h_r1(i, d) = r1_rel[(size_t)i*3u + (size_t)d] - dX1_m[d] / M_tot;
-                h_ag(i, d) = all_mem[(size_t)i].a_grav[d] - meta.a_com[d];
             }
-            h_m(i) = all_mem[(size_t)i].mass;
-            h_h(i) = ml_cf_fmax(1.0e-6, all_mem[(size_t)i].h);
         }
-        Kokkos::deep_copy(d_r0, h_r0); Kokkos::deep_copy(d_r1, h_r1);
-        Kokkos::deep_copy(d_ag, h_ag); Kokkos::deep_copy(d_m, h_m); Kokkos::deep_copy(d_h, h_h);
+        Kokkos::deep_copy(ws.d_r0_rel, h_r0);
+        Kokkos::deep_copy(ws.d_r1_rel, h_r1);
+        auto d_mem_e = ws.d_mem;
+        auto d_r0_e  = ws.d_r0_rel;
+        auto d_r1_e  = ws.d_r1_rel;
         const double Gc = meta.G_const;
+        const double gam = meta.gamma_gas;
+        const double ac0 = meta.a_com[0], ac1 = meta.a_com[1], ac2 = meta.a_com[2];
         double w_tot_dev = 0.0;
-        Kokkos::parallel_reduce("ml_cf_grav_work_exact", Kokkos::RangePolicy<MlCfExecSpace>(0, n),
-            KOKKOS_LAMBDA(const int i, double &w_acc) {
-                const double mi = d_m(i), hi = d_h(i);
-                const double x0 = d_r0(i, 0), y0 = d_r0(i, 1), z0 = d_r0(i, 2);
-                const double x1 = d_r1(i, 0), y1 = d_r1(i, 1), z1 = d_r1(i, 2);
-                double dphi_i = 0.0, ax_int = 0.0, ay_int = 0.0, az_int = 0.0;
-                for(int j = 0; j < n; j++) {
-                    if(j == i) {continue;}
-                    const double mj = d_m(j);
-                    const double eps = 0.5 * (hi + d_h(j));
-                    const double e2  = eps * eps;
-                    const double dx0 = d_r0(j, 0) - x0, dy0 = d_r0(j, 1) - y0, dz0 = d_r0(j, 2) - z0;
-                    const double dx1 = d_r1(j, 0) - x1, dy1 = d_r1(j, 1) - y1, dz1 = d_r1(j, 2) - z1;
-                    const double inv0 = 1.0 / sqrt(dx0*dx0 + dy0*dy0 + dz0*dz0 + e2);
-                    const double inv1 = 1.0 / sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1 + e2);
-                    dphi_i += -0.5 * Gc * mi * mj * (inv1 - inv0);
-                    const double gfac = Gc * mj * inv0 * inv0 * inv0;
-                    ax_int += gfac * dx0; ay_int += gfac * dy0; az_int += gfac * dz0;
-                }
-                const double w_ext = mi * ((d_ag(i, 0) - ax_int) * (x1 - x0) +
-                                           (d_ag(i, 1) - ay_int) * (y1 - y0) +
-                                           (d_ag(i, 2) - az_int) * (z1 - z0));
-                w_acc += (-dphi_i) + w_ext;
+        using TeamPol = Kokkos::TeamPolicy<MlCfExecSpace>;
+        using TeamMem = typename TeamPol::member_type;
+        Kokkos::parallel_reduce("ml_cf_grav_work_exact", TeamPol(n, Kokkos::AUTO),
+            KOKKOS_LAMBDA(const TeamMem &tm, double &w_acc) {
+                const int i = tm.league_rank();
+                const MlCfMemberState mi = d_mem_e(i);
+                const double m_i = mi.mass, hi = ml_cf_fmax(1.0e-6, mi.h);
+                const double x0 = d_r0_e(i, 0), y0 = d_r0_e(i, 1), z0 = d_r0_e(i, 2);
+                const double x1 = d_r1_e(i, 0), y1 = d_r1_e(i, 1), z1 = d_r1_e(i, 2);
+                const double Pi = mi.is_gas ? ((gam - 1.0) * ml_cf_fmax(1.0e-30, mi.rho) * ml_cf_fmax(meta.u_min, mi.u)) : 0.0;
+                const double ri2_inv = mi.is_gas ? (1.0 / (ml_cf_fmax(1.0e-30, mi.rho) * ml_cf_fmax(1.0e-30, mi.rho) + 1.0e-60)) : 0.0;
+
+                double dphi_i = 0.0;
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n),
+                    [&](const int j, double &dp_loc) {
+                        if(j == i) {return;}
+                        const MlCfMemberState mj = d_mem_e(j);
+                        const double eps = 0.5 * (hi + ml_cf_fmax(1.0e-6, mj.h));
+                        const double e2  = eps * eps;
+                        const double dx0 = d_r0_e(j, 0) - x0, dy0 = d_r0_e(j, 1) - y0, dz0 = d_r0_e(j, 2) - z0;
+                        const double dx1 = d_r1_e(j, 0) - x1, dy1 = d_r1_e(j, 1) - y1, dz1 = d_r1_e(j, 2) - z1;
+                        const double r0sq = dx0*dx0 + dy0*dy0 + dz0*dz0;
+                        const double inv0 = 1.0 / sqrt(r0sq + e2);
+                        const double inv1 = 1.0 / sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1 + e2);
+                        dp_loc += -0.5 * Gc * m_i * mj.mass * (inv1 - inv0);
+                    }, dphi_i);
+
+                double a_int_dot_dx = 0.0;
+                const double drx = x1 - x0, dry = y1 - y0, drz = z1 - z0;
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n),
+                    [&](const int j, double &ad_loc) {
+                        if(j == i) {return;}
+                        const MlCfMemberState mj = d_mem_e(j);
+                        const double eps = 0.5 * (hi + ml_cf_fmax(1.0e-6, mj.h));
+                        const double e2  = eps * eps;
+                        const double dx0 = d_r0_e(j, 0) - x0, dy0 = d_r0_e(j, 1) - y0, dz0 = d_r0_e(j, 2) - z0;
+                        const double r0sq = dx0*dx0 + dy0*dy0 + dz0*dz0;
+                        const double inv0 = 1.0 / sqrt(r0sq + e2);
+                        double fac = Gc * mj.mass * inv0 * inv0 * inv0;
+                        if(mi.is_gas && mj.is_gas && r0sq > 1.0e-30 && r0sq < 4.0 * e2) {
+                            const double r = sqrt(r0sq);
+                            const double q = r / (2.0 * eps);
+                            const double dW = -45.0 * (1.0 - q) * (1.0 - q) / (16.0 * 3.14159265358979323846 * e2 * e2);
+                            const double rj = ml_cf_fmax(1.0e-30, mj.rho);
+                            const double Pj = (gam - 1.0) * rj * ml_cf_fmax(meta.u_min, mj.u);
+                            fac += mj.mass * (Pi * ri2_inv + Pj / (rj * rj + 1.0e-60)) * dW / r;
+                        }
+                        ad_loc += fac * (dx0 * drx + dy0 * dry + dz0 * drz);
+                    }, a_int_dot_dx);
+
+                Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                    const double w_tot_open = m_i * ((mi.a_grav[0] + mi.a_hyd[0] - ac0) * drx +
+                                                     (mi.a_grav[1] + mi.a_hyd[1] - ac1) * dry +
+                                                     (mi.a_grav[2] + mi.a_hyd[2] - ac2) * drz);
+                    const double w_ext = w_tot_open - m_i * a_int_dot_dx;
+                    w_acc += (-dphi_i) + w_ext;
+                });
             }, w_tot_dev);
         W_grav_work = w_tot_dev;
     }
@@ -1174,13 +1213,13 @@ static bool ml_cf_project_exact_conservation(const std::vector<MlCfMemberState> 
         }
     }
     const double dE = (E0_tot + Q_cool + W_grav_work) - E1_tot;
-    const double E_ref = std::max(1.0e-30, std::fabs(E0_tot) + std::fabs(E1_tot));
-    if(!std::isfinite(dE) || std::fabs(dE) > 0.25 * E_ref) {return false;}
+    const double E_ref = std::max(1.0e-30, 0.5 * (std::fabs(E0_tot) + std::fabs(E1_tot)));
+    if(!std::isfinite(dE) || std::fabs(dE) > 0.10 * E_ref) {return false;}
     if(meta.has_gas) {
         if(std::fabs(dE) > 1.0e-12 * E_ref) {
             if(!(gas_slack > 1.0e-30) || !((E1_tot + dE) > 0.0)) {return false;}
             const double alpha = dE / gas_slack;
-            if(!std::isfinite(alpha) || alpha <= -0.25 || alpha >= 0.25) {return false;}
+            if(!std::isfinite(alpha) || alpha <= -0.15 || alpha >= 0.15) {return false;}
             for(int i = 0; i < n; i++) {
                 if(all_mem[(size_t)i].is_gas) {
                     const double sl = std::max(0.0, all_out[(size_t)i].u1 - meta.u_min);
@@ -1189,7 +1228,7 @@ static bool ml_cf_project_exact_conservation(const std::vector<MlCfMemberState> 
             }
         }
     } else if(K1_int > 1.0e-30) {
-        if(std::fabs(dE) > 0.25 * (K1_int + 1.0e-30)) {return false;}
+        if(std::fabs(dE) > 0.10 * (K1_int + 1.0e-30)) {return false;}
     }
     return true;
 }
@@ -1559,6 +1598,16 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
                                         double *eval_ms_out)
 {
     const auto t0 = std::chrono::steady_clock::now();
+    /* RAII timer ensures ALL proposal attempts (including rejected/failed calls) are charged. */
+    struct PropScopeTimer {
+        std::chrono::steady_clock::time_point start;
+        double *out_ptr;
+        ~PropScopeTimer() {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            g_cf_ctx.stat_eval_ms += ms;
+            if(out_ptr) {*out_ptr = ms;}
+        }
+    } scope_timer{t0, eval_ms_out};
     if(meta.pocket_slot < 0 || meta.pocket_slot >= ML_CF_MAX_POCKETS || !(dt_w >= 0.0) || !std::isfinite(dt_w)) {
         return false;
     }
@@ -1643,7 +1692,7 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
     std::vector<MlCfMemberOut> all_out((size_t)n_all);
     for(int i = 0; i < n_all; i++) {all_out[(size_t)i] = h_out(i);}
 
-    int proj_ok = ml_cf_project_exact_conservation(all_mem, meta, dt_w, all_out) ? 1 : 0;
+    int proj_ok = ml_cf_project_exact_conservation(g_cf_ctx.ws, all_mem, meta, dt_w, all_out) ? 1 : 0;
     int all_ok = 0;
     MPI_Allreduce(&proj_ok, &all_ok, 1, MPI_INT, MPI_LAND, comm);
     if(!all_ok) {return false;}
@@ -1651,10 +1700,7 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
     for(int k = 0; k < n_loc; k++) {
         loc_out[k] = all_out[(size_t)loc_to_sorted[(size_t)k]];
     }
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     g_cf_ctx.stat_calls++;
-    g_cf_ctx.stat_eval_ms += ms;
-    if(eval_ms_out) {*eval_ms_out = ms;}
     return true;
 }
 
@@ -1942,11 +1988,87 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             dL_err = std::fabs(glob_s[7]);
             dE_err = std::fabs(glob_s[9] - glob_s[8]) / (std::fabs(glob_s[8]) + 1.0e-12);
             const double cool_u_rel = std::fabs(glob_s[10] - glob_s[11]) / (glob_s[11] + 1.0e-12);
-            /* Mode 1 MUST beat Mode 3 by >2x on position error AND conserve P, L, E to machine precision! */
+            /* Mode 1 MUST beat Mode 3 by >2x on position error AND conserve P, L, E to roundoff. */
             if(!(m1_err < 0.5 * m3_err) || !(dP_err < 1.0e-12) || !(dL_err < 1.0e-12) ||
                !(dE_err < 1.0e-12) || !(cool_u_rel < 0.10)) {
                 ok = 0;
             }
+        }
+    }
+
+    /* Test B4: Self-gravitating Plummer sphere (G_const=1.0) exercising GPU Delta-Phi + hydro boundary
+     *          energy closure (Mode 2 KDK positive pass + injected energy-violation negative control). */
+    if(ok) {
+        constexpr int N_SG = 32;
+        std::vector<MlCfMemberState> all_sg((size_t)N_SG);
+        for(int i = 0; i < N_SG; i++) {
+            const double th = 0.53 * (double)i + 0.2;
+            const double ph = 1.17 * (double)i;
+            const double r  = 0.18 + 0.42 * (double)(i % 8) / 7.0;
+            MlCfMemberState s{};
+            s.key    = {(uint64_t)(5000 + i), 0ULL, 0ULL};
+            s.x[0]   = r * std::sin(th) * std::cos(ph);
+            s.x[1]   = r * std::sin(th) * std::sin(ph);
+            s.x[2]   = r * std::cos(th);
+            s.v[0]   = -0.25 * s.x[1];
+            s.v[1]   =  0.25 * s.x[0];
+            s.v[2]   =  0.05 * s.x[2];
+            s.mass   = 1.0 / (double)N_SG;
+            s.rho    = 1.5;
+            s.u      = 1.2;
+            s.h      = 0.20;
+            s.cs     = std::sqrt((2.0 / 3.0) * s.u);
+            s.dt_loc = 0.005;
+            s.is_gas = 1;
+            all_sg[(size_t)i] = s;
+        }
+        /* Zero COM position/velocity and compute exact self-gravitating pair acceleration */
+        double xm[3] = {0,0,0}, vm[3] = {0,0,0};
+        for(int i = 0; i < N_SG; i++) {
+            for(int d = 0; d < 3; d++) {xm[d] += all_sg[(size_t)i].x[d] / N_SG; vm[d] += all_sg[(size_t)i].v[d] / N_SG;}
+        }
+        for(int i = 0; i < N_SG; i++) {
+            for(int d = 0; d < 3; d++) {all_sg[(size_t)i].x[d] -= xm[d]; all_sg[(size_t)i].v[d] -= vm[d];}
+        }
+        for(int i = 0; i < N_SG; i++) {
+            for(int j = 0; j < N_SG; j++) {
+                if(j == i) {continue;}
+                const double dx = all_sg[(size_t)j].x[0] - all_sg[(size_t)i].x[0];
+                const double dy = all_sg[(size_t)j].x[1] - all_sg[(size_t)i].x[1];
+                const double dz = all_sg[(size_t)j].x[2] - all_sg[(size_t)i].x[2];
+                const double eps = 0.5 * (all_sg[(size_t)i].h + all_sg[(size_t)j].h);
+                const double inv = 1.0 / std::sqrt(dx*dx + dy*dy + dz*dz + eps*eps);
+                const double gf  = all_sg[(size_t)j].mass * inv * inv * inv;
+                all_sg[(size_t)i].a_grav[0] += gf * dx;
+                all_sg[(size_t)i].a_grav[1] += gf * dy;
+                all_sg[(size_t)i].a_grav[2] += gf * dz;
+            }
+        }
+        std::vector<MlCfMemberState> loc_sg;
+        for(int i = 0; i < N_SG; i++) {if(i % n_ranks == rank) {loc_sg.push_back(all_sg[(size_t)i]);}}
+        std::vector<MlCfMemberOut> out_sg(loc_sg.size());
+        MlCfPocketMeta m_sg{};
+        m_sg.pocket_slot = 0; m_sg.r_cut = 1.5; m_sg.G_const = 1.0; m_sg.has_gas = 1; m_sg.u_min = 1.0e-6;
+        if(!ml_op_core_flow_propose_collective(comm, 2, m_sg, 0.02, loc_sg.data(), (int)loc_sg.size(),
+                                               nullptr, nullptr, out_sg.data())) {
+            ok = 0;
+        }
+        /* Negative control: unphysical 50x velocity spike MUST be rejected by fail-closed energy gate */
+        if(ok && rank == 0 && g_cf_ctx.ws.ensure((size_t)N_SG)) {
+            (void)ml_cf_build_grid_and_upload(g_cf_ctx.ws, all_sg, m_sg);
+            std::vector<MlCfMemberOut> bad_out((size_t)N_SG);
+            for(int i = 0; i < N_SG; i++) {
+                for(int d = 0; d < 3; d++) {
+                    bad_out[(size_t)i].x1[d] = all_sg[(size_t)i].x[d] + 0.02 * all_sg[(size_t)i].v[d];
+                    bad_out[(size_t)i].v1[d] = all_sg[(size_t)i].v[d];
+                }
+                bad_out[(size_t)i].u1 = all_sg[(size_t)i].u;
+                bad_out[(size_t)i].rho1 = all_sg[(size_t)i].rho;
+                bad_out[(size_t)i].ok = 1;
+            }
+            bad_out[0].v1[0] += 50.0;
+            bad_out[1].v1[0] -= 50.0; /* preserves COM P, violates energy! */
+            if(ml_cf_project_exact_conservation(g_cf_ctx.ws, all_sg, m_sg, 0.02, bad_out)) {ok = 0;}
         }
     }
 

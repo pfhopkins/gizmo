@@ -257,7 +257,7 @@ static bool cf_ad_propose_into_scratch(void *user_ctx, const MlModelLease &lease
     return true;
 }
 
-static void cf_spatial_grid_invalidate(void);
+static void cf_spatial_grid_relink_members(const std::vector<int> &indices);
 
 static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n_local,
                                 const void *scratch_buf, size_t scratch_used,
@@ -291,7 +291,7 @@ static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n
         }
         P[i].Ti_current = All.Ti_Current;
     }
-    cf_spatial_grid_invalidate();
+    cf_spatial_grid_relink_members(pc->member_indices);
     return true;
 }
 
@@ -336,7 +336,7 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
     if(!ml_state::prepare_restore(arr, mem, pc->snap_image, rf, vw, prep)) {return false;}
     if(!prep.apply()) {return false;}
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
-    cf_spatial_grid_invalidate();
+    cf_spatial_grid_relink_members(pc->member_indices);
     return true;
 }
 
@@ -381,16 +381,20 @@ static bool cf_register_deploy_regions(int mode)
     return true;
 }
 
-/* Domain-epoch cached 32^3 intrusive spatial grid for O(N_active + M_pocket) range queries:
- * Built once per domain decomposition (or NumPart resize), maintained in O(N_active) per step
- * by relinking only active particles whose cell changed, so tiny-N steps NEVER scan NumPart! */
+/* Drift-padded 32^3 intrusive spatial grid for local range queries:
+ * Built on topology/layout epoch change (topo_ep or NumPart) or when upper-bound inactive
+ * particle drift exceeds one cell width. Between rebuilds, active particles are relinked
+ * incrementally and queries pad radius by max_drift so drifted inactive particles are never missed. */
 struct CfSpatialGrid {
     static constexpr int G = 32;
     static constexpr int NC = G * G * G;
-    long long built_dc = -1;
-    int       built_n  = -1;
-    double    gmin[3]  = {0.0, 0.0, 0.0};
-    double    inv_w[3] = {1.0, 1.0, 1.0};
+    uint64_t  built_topo_ep = 0ULL;
+    int       built_n       = -1;
+    int64_t   ti_built      = 0;
+    double    v_max_loc     = 0.0;
+    double    cell_w_min    = 1.0;
+    double    gmin[3]       = {0.0, 0.0, 0.0};
+    double    inv_w[3]      = {1.0, 1.0, 1.0};
     std::vector<int> head;
     std::vector<int> prev;
     std::vector<int> next;
@@ -398,6 +402,7 @@ struct CfSpatialGrid {
 
     inline int cell_of_pos(double x, double y, double z) const
     {
+        if(!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {return 0;}
         int ix = (int)std::floor((x - gmin[0]) * inv_w[0]);
         int iy = (int)std::floor((y - gmin[1]) * inv_w[1]);
         int iz = (int)std::floor((z - gmin[2]) * inv_w[2]);
@@ -407,36 +412,74 @@ struct CfSpatialGrid {
         return (iz * G + iy) * G + ix;
     }
 
-    void sync_active(long long dc, int n_act)
+    inline double current_max_drift(void) const
     {
-        if(dc != built_dc || NumPart != built_n || (int)head.size() != NC) {
+        const int64_t dti = (int64_t)All.Ti_Current - ti_built;
+        if(dti <= 0 || !(v_max_loc > 0.0)) {return 0.0;}
+        return v_max_loc * (double)dti * All.Timebase_interval;
+    }
+
+    inline void relink_one(int i)
+    {
+        if(i < 0 || i >= built_n || i >= NumPart || (int)cell.size() != built_n) {return;}
+        const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
+        if(std::isfinite(v2) && v2 > v_max_loc * v_max_loc) {v_max_loc = std::sqrt(v2);}
+        const int c_old = cell[(size_t)i];
+        const int c_new = cell_of_pos(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]);
+        if(c_new == c_old) {return;}
+        const int p = prev[(size_t)i], nx = next[(size_t)i];
+        if(p >= 0) {next[(size_t)p] = nx;} else if(c_old >= 0) {head[(size_t)c_old] = nx;}
+        if(nx >= 0) {prev[(size_t)nx] = p;}
+        cell[(size_t)i] = c_new;
+        const int h = head[(size_t)c_new];
+        next[(size_t)i] = h;
+        prev[(size_t)i] = -1;
+        if(h >= 0) {prev[(size_t)h] = i;}
+        head[(size_t)c_new] = i;
+    }
+
+    void sync_active(uint64_t topo_ep, int n_act)
+    {
+        const bool need_rebuild = (topo_ep != built_topo_ep) || (NumPart != built_n) ||
+                                  ((int)head.size() != NC) || (current_max_drift() > cell_w_min);
+        if(need_rebuild) {
             head.assign((size_t)NC, -1);
             prev.assign((size_t)std::max(0, NumPart), -1);
             next.assign((size_t)std::max(0, NumPart), -1);
             cell.assign((size_t)std::max(0, NumPart), -1);
-            built_dc = dc;
-            built_n  = NumPart;
+            built_topo_ep = topo_ep;
+            built_n       = NumPart;
+            ti_built      = (int64_t)All.Ti_Current;
+            v_max_loc     = 0.0;
             if(NumPart <= 0) {return;}
 #ifdef BOX_PERIODIC
             gmin[0] = 0.0; gmin[1] = 0.0; gmin[2] = 0.0;
             inv_w[0] = (double)G / std::max(1.0e-12, (double)boxSize_X);
             inv_w[1] = (double)G / std::max(1.0e-12, (double)boxSize_Y);
             inv_w[2] = (double)G / std::max(1.0e-12, (double)boxSize_Z);
+            cell_w_min = std::min({1.0 / inv_w[0], 1.0 / inv_w[1], 1.0 / inv_w[2]});
 #else
             double lo[3] = {1.0e30, 1.0e30, 1.0e30}, hi[3] = {-1.0e30, -1.0e30, -1.0e30};
             for(int i = 0; i < NumPart; i++) {
                 for(int d = 0; d < 3; d++) {
-                    if(P[i].Pos[d] < lo[d]) {lo[d] = P[i].Pos[d];}
-                    if(P[i].Pos[d] > hi[d]) {hi[d] = P[i].Pos[d];}
+                    if(std::isfinite(P[i].Pos[d])) {
+                        if(P[i].Pos[d] < lo[d]) {lo[d] = P[i].Pos[d];}
+                        if(P[i].Pos[d] > hi[d]) {hi[d] = P[i].Pos[d];}
+                    }
                 }
             }
+            cell_w_min = 1.0e30;
             for(int d = 0; d < 3; d++) {
                 const double span = std::max(1.0e-6, hi[d] - lo[d]);
                 gmin[d]  = lo[d] - 0.05 * span;
                 inv_w[d] = (double)G / (1.10 * span);
+                if(1.0 / inv_w[d] < cell_w_min) {cell_w_min = 1.0 / inv_w[d];}
             }
 #endif
+            double v2_max = 0.0;
             for(int i = 0; i < NumPart; i++) {
+                const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
+                if(std::isfinite(v2) && v2 > v2_max) {v2_max = v2;}
                 const int c = cell_of_pos(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]);
                 cell[(size_t)i] = c;
                 const int h = head[(size_t)c];
@@ -445,24 +488,12 @@ struct CfSpatialGrid {
                 if(h >= 0) {prev[(size_t)h] = i;}
                 head[(size_t)c] = i;
             }
+            v_max_loc = std::sqrt(v2_max);
             return;
         }
-        /* Incremental O(N_active) relink for particles whose bucket changed */
+        /* Incremental O(N_active) relink for active particles whose bucket changed */
         for(int k = 0; k < n_act; k++) {
-            const int i = ActiveParticleList[(size_t)k];
-            if(i < 0 || i >= NumPart) {continue;}
-            const int c_old = cell[(size_t)i];
-            const int c_new = cell_of_pos(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]);
-            if(c_new == c_old) {continue;}
-            const int p = prev[(size_t)i], nx = next[(size_t)i];
-            if(p >= 0) {next[(size_t)p] = nx;} else if(c_old >= 0) {head[(size_t)c_old] = nx;}
-            if(nx >= 0) {prev[(size_t)nx] = p;}
-            cell[(size_t)i] = c_new;
-            const int h = head[(size_t)c_new];
-            next[(size_t)i] = h;
-            prev[(size_t)i] = -1;
-            if(h >= 0) {prev[(size_t)h] = i;}
-            head[(size_t)c_new] = i;
+            relink_one(ActiveParticleList[(size_t)k]);
         }
     }
 
@@ -470,16 +501,18 @@ struct CfSpatialGrid {
     void for_each_in_range(const double ctr[3], double rad, Fn &&fn) const
     {
         if(built_n <= 0 || (int)head.size() != NC) {return;}
+        /* Pad query radius by upper-bound inactive drift since last build so no drifted particle is missed. */
+        const double rad_eff = rad + current_max_drift();
         int lo[3], hi[3];
         for(int d = 0; d < 3; d++) {
-            lo[d] = (int)std::floor((ctr[d] - rad - gmin[d]) * inv_w[d]);
-            hi[d] = (int)std::floor((ctr[d] + rad - gmin[d]) * inv_w[d]);
+            lo[d] = (int)std::floor((ctr[d] - rad_eff - gmin[d]) * inv_w[d]);
+            hi[d] = (int)std::floor((ctr[d] + rad_eff - gmin[d]) * inv_w[d]);
 #ifndef BOX_PERIODIC
-            if(lo[d] < 0) lo[d] = 0;
-            if(hi[d] >= G) hi[d] = G - 1;
+            lo[d] = std::max(0, std::min(G - 1, lo[d]));
+            hi[d] = std::max(0, std::min(G - 1, hi[d]));
 #endif
         }
-        auto clamp_len = [](int a, int b) {return (b - a + 1 >= G) ? G : (b - a + 1);};
+        auto clamp_len = [](int a, int b) {return (b - a + 1 >= G) ? G : std::max(0, b - a + 1);};
         const int nx = clamp_len(lo[0], hi[0]), ny = clamp_len(lo[1], hi[1]), nz = clamp_len(lo[2], hi[2]);
         for(int dz = 0; dz < nz; dz++) {
             int iz = lo[2] + dz;
@@ -507,7 +540,10 @@ struct CfSpatialGrid {
 
 static CfSpatialGrid g_cf_spatial_grid;
 
-static void cf_spatial_grid_invalidate(void) {g_cf_spatial_grid.built_dc = -1;}
+static void cf_spatial_grid_relink_members(const std::vector<int> &indices)
+{
+    for(int idx : indices) {g_cf_spatial_grid.relink_one(idx);}
+}
 
 /* Iterative O(1)-byte collective disjoint multi-pocket discovery & step driver.
  * Excludes any candidate overlapping an already-open primary pocket (x_p0, r_p0)
@@ -523,7 +559,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     long long dc = 0, rr = 0;
     ghost_exchange_topology_stamp(&dc, &rr);
     const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
-    g_cf_spatial_grid.sync_active(dc, n_act);
+    g_cf_spatial_grid.sync_active(topo_ep, n_act);
 
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
@@ -585,8 +621,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
     }
 
-    /* 2. Global active-count & outer reference timebin across active particles (O(N_active)):
-     * Zero magic active-fraction suppression; spatial range queries below run in O(M_pocket)! */
+    /* 2. Global active-count & outer reference timebin across active particles */
     int glob_n_act = 0;
     MPI_Allreduce(&n_act, &glob_n_act, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(glob_n_act < 32) {return;}
@@ -857,7 +892,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         };
 
         /* Execute collective GPU-batched core-flow proposal with adaptive window-width step-down:
-         * charges ALL retry attempts into total eval_ms and never loosens conservation tolerances! */
+         * times the ENTIRE retry loop (including all cooling baselines & rejected attempts) into last_eval_ms. */
         pc.member_indices = loc_idx;
         pc.member_keys    = loc_keys;
         pc.meta           = pm;
@@ -865,7 +900,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_txn_id    = pc.next_txn_id++;
         pc.proposed_out.assign(loc_idx.size(), MlCfMemberOut{});
 
-        double ev_ms_tot = 0.0;
+        const auto t_prop_loop0 = std::chrono::steady_clock::now();
         bool prop_ok = false;
         int b_try = b_cut;
         double dt_try = dt_w;
@@ -879,13 +914,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pm.has_gas ? loc_ub.data() : nullptr,
                 pm.has_gas ? loc_duc.data() : nullptr,
                 pc.proposed_out.data(), &ev_ms_try);
-            ev_ms_tot += ev_ms_try;
             if(ok_try) {
                 prop_ok = true;
                 break;
             }
             b_try--;
         }
+        const double ev_ms_tot = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_prop_loop0).count();
         if(!prop_ok) {
             pc.stat_rejected++;
             continue;
