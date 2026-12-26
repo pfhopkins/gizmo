@@ -2710,6 +2710,214 @@ struct NlrModeBSymPeerCache {
     }
 };
 
+/* Spec-independent persistent scratch workspace for mode_b_remote_evaluate_into_buffer<Spec>.
+ * Eliminates millions of per-call std::vector heap alloc/frees across Mode-B calls (tsink alone
+ * holds modeb_nthreads * NTask inner vectors) while capping retained host DRAM at 64 MiB. */
+struct ModeBRemoteWorkspace {
+    static constexpr size_t kMaxRetainedBytes = 64u << 20;
+    struct SelfCandRef { int tid; size_t off; int len; };
+    struct AaMeta { int tid; int rec_off; int n_recs; int node_off; int n_nodes; };
+    struct Provenance {
+        int source_gidx; int source_peer; int source_qi;
+        int origin_slot; int origin_rank;
+    };
+
+    bool in_use = false;
+    uint32_t release_count = 0;
+    ModeBExportSink export_sink;
+    std::vector<ModeBExportSink> tsink;
+    std::vector<std::vector<NlrFusedExportRec>> trecs;
+    std::vector<std::vector<int>> tnodes;
+    std::vector<std::vector<int>> flat_self_cands;
+    std::vector<std::vector<int>> tscratch;
+    std::vector<SelfCandRef> flat_self_refs;
+    std::vector<AaMeta> meta;
+    std::vector<int> csr_rec_off;
+    std::vector<NlrFusedExportRec> csr_recs;
+    std::vector<int> csr_nodes;
+    std::vector<int> aa_miss_idx;
+    std::vector<int> miss_to_aa;
+    std::vector<double> miss_walk_radii;
+    std::vector<double> queries;
+    std::vector<int> pruned_nodes;
+    std::vector<int> raw_off;
+    std::vector<int> raw;
+    std::vector<ModeBDeviceQuery> q_dev;
+    std::vector<int> filtered_off;
+    std::vector<int> filtered;
+    std::vector<int> group_peers;
+    std::vector<Provenance> peer_provenance;
+    std::vector<int> peer_nodelist_flat;
+    std::vector<int> peer_nnodes;
+    std::vector<NlrModeBPeerIterCache::Key> peer_cache_keys;
+
+    size_t bulk_capacity_bytes() const {
+        size_t b = 0;
+        for(const auto &v : trecs) {b += v.capacity() * sizeof(NlrFusedExportRec);}
+        for(const auto &v : tnodes) {b += v.capacity() * sizeof(int);}
+        for(const auto &v : flat_self_cands) {b += v.capacity() * sizeof(int);}
+        for(const auto &v : tscratch) {b += v.capacity() * sizeof(int);}
+        b += flat_self_refs.capacity() * sizeof(SelfCandRef);
+        b += meta.capacity() * sizeof(AaMeta);
+        b += csr_rec_off.capacity() * sizeof(int);
+        b += csr_recs.capacity() * sizeof(NlrFusedExportRec);
+        b += csr_nodes.capacity() * sizeof(int);
+        b += aa_miss_idx.capacity() * sizeof(int);
+        b += miss_to_aa.capacity() * sizeof(int);
+        b += miss_walk_radii.capacity() * sizeof(double);
+        b += queries.capacity() * sizeof(double);
+        b += pruned_nodes.capacity() * sizeof(int);
+        b += raw_off.capacity() * sizeof(int);
+        b += raw.capacity() * sizeof(int);
+        b += q_dev.capacity() * sizeof(ModeBDeviceQuery);
+        b += filtered_off.capacity() * sizeof(int);
+        b += filtered.capacity() * sizeof(int);
+        b += group_peers.capacity() * sizeof(int);
+        b += peer_provenance.capacity() * sizeof(Provenance);
+        b += peer_nodelist_flat.capacity() * sizeof(int);
+        b += peer_nnodes.capacity() * sizeof(int);
+        b += peer_cache_keys.capacity() * sizeof(NlrModeBPeerIterCache::Key);
+        return b;
+    }
+
+    size_t capacity_bytes() const {
+        size_t b = bulk_capacity_bytes();
+        for(const auto &v : export_sink.nodes_per_peer) {b += v.capacity() * sizeof(int);}
+        b += export_sink.touched_peers.capacity() * sizeof(int);
+        for(const auto &s : tsink) {
+            for(const auto &v : s.nodes_per_peer) {b += v.capacity() * sizeof(int);}
+            b += s.touched_peers.capacity() * sizeof(int);
+        }
+        return b;
+    }
+
+    void clear_sizes() {
+        export_sink.clear_all();
+        for(auto &s : tsink) {s.clear_all();}
+        for(auto &v : trecs) {v.clear();}
+        for(auto &v : tnodes) {v.clear();}
+        for(auto &v : flat_self_cands) {v.clear();}
+        for(auto &v : tscratch) {v.clear();}
+        flat_self_refs.clear();
+        meta.clear();
+        csr_rec_off.clear();
+        csr_recs.clear();
+        csr_nodes.clear();
+        aa_miss_idx.clear();
+        miss_to_aa.clear();
+        miss_walk_radii.clear();
+        queries.clear();
+        pruned_nodes.clear();
+        raw_off.clear();
+        raw.clear();
+        q_dev.clear();
+        filtered_off.clear();
+        filtered.clear();
+        group_peers.clear();
+        peer_provenance.clear();
+        peer_nodelist_flat.clear();
+        peer_nnodes.clear();
+        peer_cache_keys.clear();
+    }
+
+    /* Bulk non-tsink capacities are checked every release; per-thread/per-rank tsink
+     * inner vector capacities are checked every 64 releases to avoid O(threads*NTask) scans. */
+    void trim_if_over_cap() {
+        clear_sizes();
+        const bool full_check = ((++release_count & 63u) == 0u);
+        if(bulk_capacity_bytes() <= kMaxRetainedBytes && (!full_check || capacity_bytes() <= kMaxRetainedBytes)) {
+            return;
+        }
+        for(auto &v : flat_self_cands) {std::vector<int>().swap(v);}
+        for(auto &v : trecs) {std::vector<NlrFusedExportRec>().swap(v);}
+        for(auto &v : tnodes) {std::vector<int>().swap(v);}
+        for(auto &v : tscratch) {std::vector<int>().swap(v);}
+        std::vector<SelfCandRef>().swap(flat_self_refs);
+        std::vector<AaMeta>().swap(meta);
+        std::vector<int>().swap(csr_rec_off);
+        std::vector<NlrFusedExportRec>().swap(csr_recs);
+        std::vector<int>().swap(csr_nodes);
+        std::vector<double>().swap(queries);
+        std::vector<int>().swap(raw_off);
+        std::vector<int>().swap(raw);
+        std::vector<ModeBDeviceQuery>().swap(q_dev);
+        std::vector<int>().swap(filtered_off);
+        std::vector<int>().swap(filtered);
+        std::vector<Provenance>().swap(peer_provenance);
+        std::vector<int>().swap(peer_nodelist_flat);
+        std::vector<int>().swap(peer_nnodes);
+        std::vector<NlrModeBPeerIterCache::Key>().swap(peer_cache_keys);
+        if(capacity_bytes() > kMaxRetainedBytes) {
+            release();
+        }
+    }
+
+    void release() {
+        export_sink = ModeBExportSink{};
+        std::vector<ModeBExportSink>().swap(tsink);
+        std::vector<std::vector<NlrFusedExportRec>>().swap(trecs);
+        std::vector<std::vector<int>>().swap(tnodes);
+        std::vector<std::vector<int>>().swap(flat_self_cands);
+        std::vector<std::vector<int>>().swap(tscratch);
+        std::vector<SelfCandRef>().swap(flat_self_refs);
+        std::vector<AaMeta>().swap(meta);
+        std::vector<int>().swap(csr_rec_off);
+        std::vector<NlrFusedExportRec>().swap(csr_recs);
+        std::vector<int>().swap(csr_nodes);
+        std::vector<int>().swap(aa_miss_idx);
+        std::vector<int>().swap(miss_to_aa);
+        std::vector<double>().swap(miss_walk_radii);
+        std::vector<double>().swap(queries);
+        std::vector<int>().swap(pruned_nodes);
+        std::vector<int>().swap(raw_off);
+        std::vector<int>().swap(raw);
+        std::vector<ModeBDeviceQuery>().swap(q_dev);
+        std::vector<int>().swap(filtered_off);
+        std::vector<int>().swap(filtered);
+        std::vector<int>().swap(group_peers);
+        std::vector<Provenance>().swap(peer_provenance);
+        std::vector<int>().swap(peer_nodelist_flat);
+        std::vector<int>().swap(peer_nnodes);
+        std::vector<NlrModeBPeerIterCache::Key>().swap(peer_cache_keys);
+    }
+};
+
+static ModeBRemoteWorkspace g_nlr_mode_b_remote_ws;
+
+struct ModeBRemoteWorkspaceLease {
+    ModeBRemoteWorkspace *ws = nullptr;
+    bool owns_heap = false;
+    ModeBRemoteWorkspaceLease() {
+        /* mode_b_remote_evaluate_into_buffer is collective and single-threaded at entry;
+         * nested/re-entrant or parallel-region calls fall back to a heap-owned workspace. */
+#ifdef _OPENMP
+        if(!omp_in_parallel() && !g_nlr_mode_b_remote_ws.in_use) {
+#else
+        if(!g_nlr_mode_b_remote_ws.in_use) {
+#endif
+            g_nlr_mode_b_remote_ws.in_use = true;
+            ws = &g_nlr_mode_b_remote_ws;
+            ws->clear_sizes();
+        } else {
+            ws = new ModeBRemoteWorkspace();
+            owns_heap = true;
+        }
+    }
+    ModeBRemoteWorkspaceLease(const ModeBRemoteWorkspaceLease&) = delete;
+    ModeBRemoteWorkspaceLease& operator=(const ModeBRemoteWorkspaceLease&) = delete;
+    ~ModeBRemoteWorkspaceLease() {
+        if(!ws) {return;}
+        if(owns_heap) {
+            delete ws;
+        } else {
+            ws->trim_if_over_cap();
+            ws->in_use = false;
+        }
+    }
+    ModeBRemoteWorkspace& operator*() const {return *ws;}
+    ModeBRemoteWorkspace* operator->() const {return ws;}
+};
+
 static NlrModeBSymStepCache g_nlr_mode_b_sym_step_cache;
 static NlrModeBSymPeerCache g_nlr_mode_b_sym_peer_cache;
 
@@ -2723,6 +2931,7 @@ void nlr_mode_b_sym_step_cache_release(void)
 {
     g_nlr_mode_b_sym_step_cache.release();
     g_nlr_mode_b_sym_peer_cache.release();
+    if(!g_nlr_mode_b_remote_ws.in_use) {g_nlr_mode_b_remote_ws.release();}
 }
 
 template <typename Spec>
@@ -2765,23 +2974,26 @@ static void mode_b_remote_evaluate_into_buffer(
         actives = actives_host.data();
     }
 
+    ModeBRemoteWorkspaceLease ws_lease;
+    ModeBRemoteWorkspace &ws = *ws_lease;
+
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
 
     static const ModeBTopleafMap no_topleaf_map;
     const ModeBTopleafMap &topleaf_map = (N > 0 && nt > 1) ? mode_b_topleaf_map_current() : no_topleaf_map;
-    ModeBExportSink export_sink;
-    if(N > 0 && nt > 1) { export_sink.ensure_size(nt); }
+    ModeBExportSink &export_sink = ws.export_sink;
+    if(N > 0 && nt > 1) { export_sink.ensure_size(nt); export_sink.clear_all(); }
 
-    std::vector<int> csr_rec_off;
-    std::vector<NlrFusedExportRec> csr_recs;
-    std::vector<int> csr_nodes;
+    std::vector<int> &csr_rec_off = ws.csr_rec_off;
+    std::vector<NlrFusedExportRec> &csr_recs = ws.csr_recs;
+    std::vector<int> &csr_nodes = ws.csr_nodes;
 
     const int modeb_nthreads = gizmo_host_thread_count();
 
     const bool use_cache = (iter_cache != nullptr && subgroup_slots != nullptr && iter_cache->num_slots > 0);
     const bool use_envelope = (use_cache && iter_cache->envelope_mode && nlr_spec_modeb_envelope_iter_cache_v<Spec>);
-    std::vector<int> aa_miss_idx;
-    std::vector<int> miss_to_aa;
+    std::vector<int> &aa_miss_idx = ws.aa_miss_idx;
+    std::vector<int> &miss_to_aa = ws.miss_to_aa;
     int n_miss = N;
     if(use_cache && N > 0) {
         aa_miss_idx.assign(N, -1);
@@ -2810,7 +3022,7 @@ static void mode_b_remote_evaluate_into_buffer(
         n_miss = (int)miss_to_aa.size();
     }
 
-    std::vector<double> miss_walk_radii;
+    std::vector<double> &miss_walk_radii = ws.miss_walk_radii;
     if(n_miss > 0 && use_envelope) {
         miss_walk_radii.resize(n_miss);
         for(int mi = 0; mi < n_miss; mi++) {
@@ -2823,10 +3035,11 @@ static void mode_b_remote_evaluate_into_buffer(
     /* Collect SELF candidates PRE-DRIFT for cache misses (all N when uncached).
      * On multi-rank runs (nt > 1), store candidates in per-thread flat buffers
      * to eliminate O(n_miss) per-active heap allocations and malloc contention. */
-    struct SelfCandRef { int tid; size_t off; int len; };
+    using SelfCandRef = ModeBRemoteWorkspace::SelfCandRef;
+    using AaMeta = ModeBRemoteWorkspace::AaMeta;
     std::vector<std::vector<int>> cand_self_tree;
-    std::vector<std::vector<int>> flat_self_cands;
-    std::vector<SelfCandRef>      flat_self_refs;
+    std::vector<std::vector<int>> &flat_self_cands = ws.flat_self_cands;
+    std::vector<SelfCandRef>      &flat_self_refs = ws.flat_self_refs;
     bool use_flat_self_cands = false;
     if(n_miss > 0) {
         if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
@@ -2841,13 +3054,21 @@ static void mode_b_remote_evaluate_into_buffer(
                                                               (long long)n_miss * nlr_spec_modeb_omp_work_per_active_v<Spec>);
             if(use_omp_self) {
                 const int omp_chunk = nlr_modeb_omp_chunk(n_miss, MODEB_OMP_CHUNK_ACTIVE);
-                struct AaMeta { int tid; int rec_off; int n_recs; int node_off; int n_nodes; };
-                std::vector<AaMeta> meta(n_miss);
-                std::vector<ModeBExportSink> tsink(modeb_nthreads);
-                for(auto& s : tsink) s.ensure_size(nt);
-                std::vector<std::vector<NlrFusedExportRec>> trecs(modeb_nthreads);
-                std::vector<std::vector<int>> tnodes(modeb_nthreads);
-                flat_self_cands.resize(modeb_nthreads);
+                std::vector<AaMeta> &meta = ws.meta;
+                meta.resize(n_miss);
+                std::vector<ModeBExportSink> &tsink = ws.tsink;
+                if((int)tsink.size() < modeb_nthreads) {tsink.resize(modeb_nthreads);}
+                for(int t = 0; t < modeb_nthreads; t++) {tsink[t].ensure_size(nt); tsink[t].clear_all();}
+                std::vector<std::vector<NlrFusedExportRec>> &trecs = ws.trecs;
+                if((int)trecs.size() < modeb_nthreads) {trecs.resize(modeb_nthreads);}
+                for(int t = 0; t < modeb_nthreads; t++) {trecs[t].clear();}
+                std::vector<std::vector<int>> &tnodes = ws.tnodes;
+                if((int)tnodes.size() < modeb_nthreads) {tnodes.resize(modeb_nthreads);}
+                for(int t = 0; t < modeb_nthreads; t++) {tnodes[t].clear();}
+                if((int)flat_self_cands.size() < modeb_nthreads) {flat_self_cands.resize(modeb_nthreads);}
+                for(auto &v : flat_self_cands) {v.clear();}
+                std::vector<std::vector<int>> &tscratch = ws.tscratch;
+                if((int)tscratch.size() < modeb_nthreads) {tscratch.resize(modeb_nthreads);}
                 mode_b_host_tree_ensure_for_host_fallback_if_worth((long)n_miss);
 #ifdef _OPENMP
 #pragma omp parallel num_threads(modeb_nthreads)
@@ -2862,8 +3083,8 @@ static void mode_b_remote_evaluate_into_buffer(
                     std::vector<NlrFusedExportRec>& lrecs = trecs[tid];
                     std::vector<int>& lnodes = tnodes[tid];
                     std::vector<int>& lcands = flat_self_cands[tid];
-                    std::vector<int> scratch;
-                    scratch.reserve(128);
+                    std::vector<int>& scratch = tscratch[tid];
+                    if(scratch.capacity() < 128) {scratch.reserve(128);}
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, omp_chunk)
 #endif
@@ -2943,10 +3164,12 @@ static void mode_b_remote_evaluate_into_buffer(
                     }
                 }
             } else {
-                flat_self_cands.resize(1);
+                if(flat_self_cands.empty()) {flat_self_cands.resize(1);}
+                for(auto &v : flat_self_cands) {v.clear();}
                 std::vector<int>& lcands = flat_self_cands[0];
-                std::vector<int> scratch;
-                scratch.reserve(128);
+                if(ws.tscratch.empty()) {ws.tscratch.resize(1);}
+                std::vector<int>& scratch = ws.tscratch[0];
+                if(scratch.capacity() < 128) {scratch.reserve(128);}
                 for(int mi = 0; mi < n_miss; mi++) {
                     const int aa = use_cache ? miss_to_aa[mi] : mi;
                     csr_rec_off[mi] = (int)csr_recs.size();
@@ -3026,7 +3249,8 @@ static void mode_b_remote_evaluate_into_buffer(
                 size_t total_cands = 0;
                 for(const auto& b : flat_self_cands) {total_cands += b.size();}
                 if(total_cands > 0) {
-                    std::vector<double> queries((size_t)n_miss * 4u);
+                    std::vector<double> &queries = ws.queries;
+                    queries.resize((size_t)n_miss * 4u);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_miss))
 #endif
@@ -3042,9 +3266,13 @@ static void mode_b_remote_evaluate_into_buffer(
                     if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
                         const size_t min_raw = mode_b_gpu_filter_min_raw();
                         if(gizmo_particle_storage_is_device_resident() && total_cands >= min_raw && total_cands <= (size_t)INT_MAX) {
-                            std::vector<int> raw_off((size_t)n_miss + 1, 0), raw;
-                            raw.reserve(total_cands);
-                            std::vector<ModeBDeviceQuery> q((size_t)n_miss);
+                            std::vector<int> &raw_off = ws.raw_off;
+                            std::vector<int> &raw = ws.raw;
+                            raw_off.assign((size_t)n_miss + 1, 0);
+                            raw.clear();
+                            if(raw.capacity() < total_cands) {raw.reserve(total_cands);}
+                            std::vector<ModeBDeviceQuery> &q = ws.q_dev;
+                            q.resize((size_t)n_miss);
                             for(int mi = 0; mi < n_miss; mi++) {
                                 q[(size_t)mi].pos[0] = queries[(size_t)mi * 4u + 0];
                                 q[(size_t)mi].pos[1] = queries[(size_t)mi * 4u + 1];
@@ -3057,11 +3285,15 @@ static void mode_b_remote_evaluate_into_buffer(
                                 }
                                 raw_off[(size_t)mi + 1] = (int)raw.size();
                             }
-                            std::vector<int> filtered_off, filtered;
+                            std::vector<int> &filtered_off = ws.filtered_off;
+                            std::vector<int> &filtered = ws.filtered;
+                            filtered_off.clear();
+                            filtered.clear();
                             if(mode_b_gpu_filter_drift_filter(q.data(), n_miss, raw_off.data(), raw.data(),
                                                               raw.size(), neighbor_type_mask, Spec::search_mode,
                                                               rpol, jscale, filtered_off, filtered)) {
-                                flat_self_cands.resize(1);
+                                if(flat_self_cands.empty()) {flat_self_cands.resize(1);}
+                                for(size_t t = 1; t < flat_self_cands.size(); t++) {flat_self_cands[t].clear();}
                                 flat_self_cands[0].swap(filtered);
                                 for(int mi = 0; mi < n_miss; mi++) {
                                     const int off0 = filtered_off[(size_t)mi];
@@ -3279,7 +3511,8 @@ static void mode_b_remote_evaluate_into_buffer(
 
         if(N > 0 && nt > 1) {
             int aa = cursor;
-            std::vector<int> pruned_nodes;
+            std::vector<int> &pruned_nodes = ws.pruned_nodes;
+            pruned_nodes.clear();
             for(; aa < N; aa++) {
                 const bool from_cache = (use_cache && aa_miss_idx[aa] < 0);
                 const NlrFusedExportRec *recs_base = nullptr;
@@ -3398,7 +3631,8 @@ static void mode_b_remote_evaluate_into_buffer(
         }
         const size_t group_budget_bytes = comm_chunk_bytes();
 
-        std::vector<int> group_peers;
+        std::vector<int> &group_peers = ws.group_peers;
+        group_peers.clear();
         std::vector<std::vector<Envelope>> group_queries;
         while(true) {
             bool have_group;
@@ -3408,14 +3642,15 @@ static void mode_b_remote_evaluate_into_buffer(
             if(!have_group) break;
 
             std::vector<ActiveData> peer_actives;
-            struct Provenance {
-                int source_gidx; int source_peer; int source_qi;
-                int origin_slot; int origin_rank;
-            };
-            std::vector<Provenance> peer_provenance;
-            std::vector<int> peer_nodelist_flat;
-            std::vector<int> peer_nnodes;
-            std::vector<NlrModeBPeerIterCache::Key> peer_cache_keys;
+            using Provenance = ModeBRemoteWorkspace::Provenance;
+            std::vector<Provenance> &peer_provenance = ws.peer_provenance;
+            std::vector<int> &peer_nodelist_flat = ws.peer_nodelist_flat;
+            std::vector<int> &peer_nnodes = ws.peer_nnodes;
+            std::vector<NlrModeBPeerIterCache::Key> &peer_cache_keys = ws.peer_cache_keys;
+            peer_provenance.clear();
+            peer_nodelist_flat.clear();
+            peer_nnodes.clear();
+            peer_cache_keys.clear();
             size_t total_recv = 0;
             for(size_t gi = 0; gi < group_peers.size(); gi++) {
                 total_recv += group_queries[gi].size();

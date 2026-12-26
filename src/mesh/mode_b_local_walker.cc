@@ -1334,7 +1334,19 @@ static void mode_b_walk_impl(const double pos[3],
             if(const auto *hnp = mode_b_read_node(hv, sparse_soa, off, scratch)) {
                 const auto &hn = *hnp;
                 if(stop_at_toplevel && (hn.bitflags & (1u << BITFLAG_TOPLEVEL))) return;
-                if(export_out == nullptr && type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(hn.bitflags) & type_mask)) {
+                const bool is_top = (hn.bitflags & (1u << BITFLAG_TOPLEVEL)) != 0;
+                const int leaf = (export_out && is_top) ? topleaf_map->topleaf_of(no, tree_base) : -1;
+#ifdef GHOST_WRITE_DETECTOR
+        if(export_out && !is_top && topleaf_map->topleaf_of(no, tree_base) >= 0) {endrun(90001024); return;}
+#endif
+                if(leaf >= 0 && DomainTask[leaf] == ThisTask) {
+                    if(cand_out == nullptr ||
+                       (type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(hn.bitflags) & type_mask))) {
+                        no = hn.sibling;
+                        continue;
+                    }
+                } else if((export_out == nullptr || !is_top) &&
+                          type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(hn.bitflags) & type_mask)) {
                     no = hn.sibling;
                     continue;
                 }
@@ -1343,21 +1355,12 @@ static void mode_b_walk_impl(const double pos[3],
                                                 &last_node_ti, &last_dt_widen, &node_len, &node_h);
                 const double R_open = (!oneway && node_h > h_q) ? node_h : h_q;
                 int do_open = sphere_aabb_overlap_center_len(pos, hn.center, node_len, R_open);
-                if(do_open && export_out) {
-                    const int leaf = topleaf_map->topleaf_of(no, tree_base);
-                    if(leaf >= 0) {
-                        if(DomainTask[leaf] != ThisTask) {
-                            if(oneway || source_reach_map_verdict(reach_map_leaf, leaf, no, pos, h_q, type_mask, j_reach_scale) != 0) {
-                                export_out->add(DomainTask[leaf], DomainNodeIndex[leaf]);
-                            }
-                            no = hn.sibling;
-                            continue;
-                        }
-                        if(cand_out == nullptr) {
-                            no = hn.sibling;
-                            continue;
-                        }
+                if(do_open && leaf >= 0 && DomainTask[leaf] != ThisTask) {
+                    if(oneway || source_reach_map_verdict(reach_map_leaf, leaf, no, pos, h_q, type_mask, j_reach_scale) != 0) {
+                        export_out->add(DomainTask[leaf], DomainNodeIndex[leaf]);
                     }
+                    no = hn.sibling;
+                    continue;
                 }
                 if(do_open) {
                     const int child = hn.nextnode;
@@ -1375,7 +1378,19 @@ static void mode_b_walk_impl(const double pos[3],
                 /* Receiver (legacy mode==1): re-entering the top-level tree means
                  * the exported branch is done. */
                 if(stop_at_toplevel && (nop->u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) return;
-                if(export_out == nullptr && type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(nop->u.d.bitflags) & type_mask)) {
+                const bool is_top = (nop->u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) != 0;
+                const int leaf = (export_out && is_top) ? topleaf_map->topleaf_of(no, tree_base) : -1;
+#ifdef GHOST_WRITE_DETECTOR
+        if(export_out && !is_top && topleaf_map->topleaf_of(no, tree_base) >= 0) {endrun(90001024); return;}
+#endif
+                if(leaf >= 0 && DomainTask[leaf] == ThisTask) {
+                    if(cand_out == nullptr ||
+                       (type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(nop->u.d.bitflags) & type_mask))) {
+                        no = nop->u.d.sibling;
+                        continue;
+                    }
+                } else if((export_out == nullptr || !is_top) &&
+                          type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(nop->u.d.bitflags) & type_mask)) {
                     no = nop->u.d.sibling;
                     continue;
                 }
@@ -1388,22 +1403,13 @@ static void mode_b_walk_impl(const double pos[3],
                  * remote reach), h_q for ONEWAY.  No scalar/per-type dual path. */
                 const double R_open = (!oneway && node_h > h_q) ? node_h : h_q;
                 int do_open = sphere_aabb_overlap_len(pos, nop, node_len, R_open);
-                if(do_open && export_out) {
-                    const int leaf = topleaf_map->topleaf_of(no, tree_base);
-                    if(leaf >= 0) {
-                        if(DomainTask[leaf] != ThisTask) {
-                            /* the node bound opened it; the source-reach map may show no member can pair with this query */
-                            if(oneway || source_reach_map_verdict(reach_map_leaf, leaf, no, pos, h_q, type_mask, j_reach_scale) != 0) {
-                                export_out->add(DomainTask[leaf], DomainNodeIndex[leaf]);
-                            }
-                            no = nop->u.d.sibling;
-                            continue;
-                        }
-                        if(cand_out == nullptr) {
-                            no = nop->u.d.sibling;
-                            continue;
-                        }
+                if(do_open && leaf >= 0 && DomainTask[leaf] != ThisTask) {
+                    /* the node bound opened it; the source-reach map may show no member can pair with this query */
+                    if(oneway || source_reach_map_verdict(reach_map_leaf, leaf, no, pos, h_q, type_mask, j_reach_scale) != 0) {
+                        export_out->add(DomainTask[leaf], DomainNodeIndex[leaf]);
                     }
+                    no = nop->u.d.sibling;
+                    continue;
                 }
                 if(do_open) {
                     const int child = nop->u.d.nextnode;
