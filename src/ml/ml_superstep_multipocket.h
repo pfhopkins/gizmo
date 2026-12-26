@@ -109,6 +109,8 @@ struct CfPocketCtx {
     bool                         pending_bndry_reconcile = false;
     bool                         rec_bndry_can_recover   = false;
     int                          rec_bndry_tot_members   = 0;
+    int                          rec_bndry_budget_idx    = -1;
+    double                       rec_bndry_pending_alpha = 0.0;
     double                       rec_bndry_dt            = 0.0;
     double                       rec_bndry_F0[3]         = {0.0, 0.0, 0.0};
     double                       rec_bndry_Erate0        = 0.0;
@@ -240,7 +242,8 @@ static inline double cf_key_overlap_frac(const std::vector<MlParticleKey> &cur,
     return (double)shared / (double)std::max(cur.size(), anchor.size());
 }
 
-/* Check whether cohort budget `b_idx` is exclusively owned by another active/open/shadow/recovering pocket. */
+/* Check whether cohort budget `b_idx` is exclusively owned by another active/open/shadow/recovering
+ * pocket OR awaiting closing boundary flux settlement! */
 static inline bool cf_budget_in_use_by_other(int b_idx, int self_r)
 {
     if(b_idx < 0) {return false;}
@@ -249,6 +252,9 @@ static inline bool cf_budget_in_use_by_other(int b_idx, int self_r)
         const CfPocketCtx &pc = g_cf_pockets[r];
         if(pc.active_budget_idx == b_idx &&
            (pc.window_open || pc.shadow_pending || pc.pending_elapsed_recovery)) {
+            return true;
+        }
+        if(pc.pending_bndry_reconcile && pc.rec_bndry_budget_idx == b_idx) {
             return true;
         }
     }
@@ -1097,6 +1103,58 @@ static void cf_fatal_recovery_stop(const char *ctx_tag, const char *msg)
     endrun(7898);
 }
 
+/* Shared helper to charge a settled endpoint's signed energy defect into its cohort budget ONCE. */
+static inline void cf_charge_cohort_budget_once(int budget_idx, double signed_alpha)
+{
+    if(budget_idx >= 0 && (size_t)budget_idx < g_cf_cohort_budgets.size() && std::isfinite(signed_alpha)) {
+        auto &cb = g_cf_cohort_budgets[(size_t)budget_idx];
+        cb.cum_abs_alpha    += std::fabs(signed_alpha);
+        cb.cum_signed_alpha += signed_alpha;
+        cb.cum_sq_alpha     += signed_alpha * signed_alpha;
+    }
+}
+
+/* Shared helper arming closing trapezoidal MFM boundary flux reconciliation for BOTH normal
+ * gas-collar commits AND elapsed gas-collar recoveries (holding budget settlement pending until
+ * reconciliation confirms or replaces the final accepted endpoint!). */
+static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_interval,
+                                                  double pending_alpha, int budget_idx)
+{
+    double loc_fe[4] = {0.0, 0.0, 0.0, 0.0}, glob_fe[4] = {0.0, 0.0, 0.0, 0.0};
+    for(const auto &s0 : pc.open_states) {
+        if(!s0.is_gas) {continue;}
+        const double m = s0.mass;
+        const double vrx = s0.v[0] - pc.meta.v_com[0];
+        const double vry = s0.v[1] - pc.meta.v_com[1];
+        const double vrz = s0.v[2] - pc.meta.v_com[2];
+        loc_fe[0] += m * s0.a_hyd[0];
+        loc_fe[1] += m * s0.a_hyd[1];
+        loc_fe[2] += m * s0.a_hyd[2];
+        loc_fe[3] += m * (s0.a_hyd[0]*vrx + s0.a_hyd[1]*vry + s0.a_hyd[2]*vrz + s0.dtu_hyd_raw);
+    }
+    int loc_nm = (int)pc.member_indices.size(), glob_nm = 0;
+    MPI_Allreduce(loc_fe, glob_fe, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_nm, &glob_nm, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    if(glob_nm > 0) {
+        pc.pending_bndry_reconcile = true;
+        pc.rec_bndry_can_recover   = true;
+        pc.rec_bndry_tot_members   = glob_nm;
+        pc.rec_bndry_budget_idx    = budget_idx;
+        pc.rec_bndry_pending_alpha = pending_alpha;
+        pc.rec_bndry_dt            = dt_interval;
+        pc.rec_bndry_F0[0]         = glob_fe[0];
+        pc.rec_bndry_F0[1]         = glob_fe[1];
+        pc.rec_bndry_F0[2]         = glob_fe[2];
+        pc.rec_bndry_Erate0        = glob_fe[3];
+        pc.rec_bndry_meta          = pc.meta;
+        pc.rec_bndry_indices       = pc.member_indices;
+        pc.rec_bndry_keys          = pc.member_keys;
+        pc.rec_bndry_open_states   = pc.open_states;
+    } else {
+        cf_charge_cohort_budget_once(budget_idx, pending_alpha);
+    }
+}
+
 /* Arm keyed closing-kick and/or cooling suppression for a pocket whose members were just
  * evolved to All.Ti_Current (either by normal endpoint commit or by elapsed-interval recovery). */
 static void cf_arm_post_advance_suppression(CfPocketCtx &pc, bool arm_closing, bool arm_cooling)
@@ -1291,13 +1349,13 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: elapsed-interval interruption recovery failed");
         return false;
     }
-    /* Charge recovery energy defect to the same cohort-lifetime budget so repeated interruptions
-     * cannot bypass signed, absolute, or squared drift caps, then release exclusive budget ownership. */
-    if(pc.active_budget_idx >= 0 && (size_t)pc.active_budget_idx < g_cf_cohort_budgets.size() && std::isfinite(alpha_rec)) {
-        auto &cb = g_cf_cohort_budgets[(size_t)pc.active_budget_idx];
-        cb.cum_abs_alpha    += std::fabs(alpha_rec);
-        cb.cum_signed_alpha += alpha_rec;
-        cb.cum_sq_alpha     += alpha_rec * alpha_rec;
+    /* Settle recovery energy defect: if pocket has an embedded gas collar, defer charging into
+     * cf_arm_closing_bndry_reconcile() so any boundary-shock replacement checks & charges ONCE! */
+    const int rec_bidx = pc.active_budget_idx;
+    if(pc.meta.has_gas && pc.meta.has_bndry_collar) {
+        cf_arm_closing_bndry_reconcile(pc, dt_el, alpha_rec, rec_bidx);
+    } else {
+        cf_charge_cohort_budget_once(rec_bidx, alpha_rec);
     }
     pc.active_budget_idx = -1;
     /* Rebase recovered member scheduler clocks (Ti_begstep, dt_step, TimeBin) to All.Ti_Current
@@ -1578,8 +1636,10 @@ struct CfSpatialGrid {
     }
 
     template <typename Fn>
-    void for_each_in_range(const double ctr[3], double rad, Fn &&fn) const
+    void for_each_in_range_bounded(const double ctr[3], double rad, int max_visits,
+                                   bool &truncated_out, Fn &&fn) const
     {
+        truncated_out = false;
         if(built_n <= 0 || (int)head.size() != NC) {return;}
         /* Pad query radius by upper-bound inactive drift since last build so no drifted particle is missed. */
         const double rad_eff = rad + current_max_drift();
@@ -1595,6 +1655,7 @@ struct CfSpatialGrid {
         auto clamp_len = [](int a, int b) {return (b - a + 1 >= G) ? G : std::max(0, b - a + 1);};
         const int nx = clamp_len(lo[0], hi[0]), ny = clamp_len(lo[1], hi[1]), nz = clamp_len(lo[2], hi[2]);
         const bool per_x = cf_axis_is_periodic(0), per_y = cf_axis_is_periodic(1), per_z = cf_axis_is_periodic(2);
+        int visits = 0;
         for(int dz = 0; dz < nz; dz++) {
             int iz = lo[2] + dz;
             if(per_z) {iz = ((iz % G) + G) % G;}
@@ -1605,11 +1666,22 @@ struct CfSpatialGrid {
                     int ix = lo[0] + dx;
                     if(per_x) {ix = ((ix % G) + G) % G;}
                     for(int i = head[(size_t)((iz * G + iy) * G + ix)]; i >= 0; i = next[(size_t)i]) {
+                        if(max_visits > 0 && ++visits > max_visits) {
+                            truncated_out = true;
+                            return;
+                        }
                         fn(i);
                     }
                 }
             }
         }
+    }
+
+    template <typename Fn>
+    void for_each_in_range(const double ctr[3], double rad, Fn &&fn) const
+    {
+        bool dummy_trunc = false;
+        for_each_in_range_bounded(ctr, rad, /*max_visits=*/0, dummy_trunc, std::forward<Fn>(fn));
     }
 };
 
@@ -2018,7 +2090,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         int loc_s_min_in[N_RCAND], loc_s_min_col[N_RCAND];
         double loc_s_hcol[N_RCAND] = {0.0};
         for(int s = 0; s < N_RCAND; s++) {loc_s_min_in[s] = TIMEBINS; loc_s_min_col[s] = TIMEBINS;}
-        g_cf_spatial_grid.for_each_in_range(seed_x, 2.5 * r_max_allowed, [&](int i) {
+        /* Bound candidate visits on sparse steps to O(N_active) so compact domains never scan all
+         * NumPart when few particles are active; collectively decline any seed whose query truncates
+         * so EVERY admitted seed still has 100% complete collar coverage! */
+        const int sparse_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act);
+        bool query_trunc_loc = false;
+        g_cf_spatial_grid.for_each_in_range_bounded(seed_x, 2.5 * r_max_allowed, sparse_visit_cap, query_trunc_loc, [&](int i) {
             if(!(P[i].Mass > 0.0)) {return;}
             double pos_c[3];
             cf_current_pos(i, pos_c);
@@ -2043,6 +2120,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
             }
         });
+        int trunc_loc = query_trunc_loc ? 1 : 0, trunc_any = 0;
+        MPI_Allreduce(&trunc_loc, &trunc_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(trunc_any != 0) {
+            excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, std::max(0.05, r_min_cand)});
+            continue;
+        }
         int glob_s_act[N_RCAND] = {0}, glob_s_inact[N_RCAND] = {0};
         int glob_s_min_in[N_RCAND], glob_s_min_col[N_RCAND];
         double glob_s_hcol[N_RCAND] = {0.0};
@@ -3128,44 +3211,16 @@ static void cf_close_due_windows(void)
             }
         }
         if(committed) {
-            if(pc.active_budget_idx >= 0 && (size_t)pc.active_budget_idx < g_cf_cohort_budgets.size()) {
-                auto &cb = g_cf_cohort_budgets[(size_t)pc.active_budget_idx];
-                cb.cum_abs_alpha    += std::fabs(pc.pending_signed_alpha);
-                cb.cum_signed_alpha += pc.pending_signed_alpha;
-                cb.cum_sq_alpha     += pc.pending_signed_alpha * pc.pending_signed_alpha;
-            }
+            const double comm_alpha = pc.pending_signed_alpha;
+            const int    comm_bidx  = pc.active_budget_idx;
             pc.pending_signed_alpha = 0.0;
             pc.last_b_cut       = (pc.pending_b_cut > 0) ? pc.pending_b_cut : pc.last_b_cut;
             if(pc.meta.has_gas && pc.meta.has_bndry_collar) {
-                /* Capture opening MFM Gauss-divergence telescoping boundary force & COM-frame power
-                 * + stable MlParticleKey cohort for exact key-remapped trapezoidal reconciliation at t_1! */
-                double loc_fe[4] = {0.0, 0.0, 0.0, 0.0}, glob_fe[4] = {0.0, 0.0, 0.0, 0.0};
-                for(const auto &s0 : pc.open_states) {
-                    if(!s0.is_gas) {continue;}
-                    const double m = s0.mass;
-                    const double vrx = s0.v[0] - pc.meta.v_com[0];
-                    const double vry = s0.v[1] - pc.meta.v_com[1];
-                    const double vrz = s0.v[2] - pc.meta.v_com[2];
-                    loc_fe[0] += m * s0.a_hyd[0];
-                    loc_fe[1] += m * s0.a_hyd[1];
-                    loc_fe[2] += m * s0.a_hyd[2];
-                    loc_fe[3] += m * (s0.a_hyd[0]*vrx + s0.a_hyd[1]*vry + s0.a_hyd[2]*vrz + s0.dtu_hyd_raw);
-                }
-                int loc_nm = (int)pc.member_indices.size(), glob_nm = 0;
-                MPI_Allreduce(loc_fe, glob_fe, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-                MPI_Allreduce(&loc_nm, &glob_nm, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-                pc.pending_bndry_reconcile = (glob_nm > 0);
-                pc.rec_bndry_can_recover   = (glob_nm > 0);
-                pc.rec_bndry_tot_members   = glob_nm;
-                pc.rec_bndry_dt            = pc.open_dt_phys;
-                pc.rec_bndry_F0[0]         = glob_fe[0];
-                pc.rec_bndry_F0[1]         = glob_fe[1];
-                pc.rec_bndry_F0[2]         = glob_fe[2];
-                pc.rec_bndry_Erate0        = glob_fe[3];
-                pc.rec_bndry_meta          = pc.meta;
-                pc.rec_bndry_indices       = pc.member_indices;
-                pc.rec_bndry_keys          = pc.member_keys;
-                pc.rec_bndry_open_states   = pc.open_states;
+                /* Defer budget charge into cf_arm_closing_bndry_reconcile() so any boundary-shock
+                 * replacement checks against the cohort budget and settles ONCE for the accepted endpoint! */
+                cf_arm_closing_bndry_reconcile(pc, pc.open_dt_phys, comm_alpha, comm_bidx);
+            } else {
+                cf_charge_cohort_budget_once(comm_bidx, comm_alpha);
             }
             cf_arm_post_advance_suppression(pc, /*arm_closing=*/true, /*arm_cooling=*/false);
         } else if(!did_rec) {
@@ -3366,17 +3421,34 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             int cool_all = 0;
             MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             std::vector<MlCfMemberOut> rec_out((size_t)n_loc_r);
-            const bool r_ok = (cool_all != 0) && ml_op_core_flow_propose_collective(
+            double a_rep = 0.0;
+            bool r_ok = (cool_all != 0) && ml_op_core_flow_propose_collective(
                 MPI_COMM_WORLD, /*mode=*/2, pc.rec_bndry_meta, dt_w,
                 pc.rec_bndry_open_states.empty() ? nullptr : pc.rec_bndry_open_states.data(), n_loc_r,
                 rec_ub.data(), rec_duc.data(), rec_out.empty() ? nullptr : rec_out.data(),
-                nullptr, nullptr, nullptr, /*kdk_sub_mult=*/2);
+                nullptr, &a_rep, nullptr, /*kdk_sub_mult=*/2);
+            if(r_ok) {
+                MPI_Bcast(&a_rep, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+                if(pc.rec_bndry_budget_idx >= 0 &&
+                   (size_t)pc.rec_bndry_budget_idx < g_cf_cohort_budgets.size()) {
+                    const auto &cb = g_cf_cohort_budgets[(size_t)pc.rec_bndry_budget_idx];
+                    const double rep_cap = cf_alpha_budget_cap(pc.rec_bndry_meta.has_gas != 0, pc.mode);
+                    if(cf_alpha_prospective_reason(cb.cum_abs_alpha, cb.cum_signed_alpha, cb.cum_sq_alpha,
+                                                   cb.headroom_recal_used, a_rep, rep_cap,
+                                                   pc.rec_bndry_meta.has_gas != 0, pc.mode) != CF_ALPHA_OK) {
+                        r_ok = false;
+                    }
+                }
+            }
             if(!r_ok) {
                 cf_fatal_recovery_stop("ml_superstep:cf_bndry_reconcile_kdk",
-                                       "ml_superstep core-flow: boundary-shock KDK recovery failed");
+                                       "ml_superstep core-flow: boundary-shock KDK recovery failed or exceeded drift budget");
+                pc.rec_bndry_budget_idx = -1; pc.rec_bndry_pending_alpha = 0.0;
                 pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear();
                 return false;
             }
+            /* Replace pending budget charge with the replacement endpoint's exact energy defect! */
+            pc.rec_bndry_pending_alpha = a_rep;
             for(int k = 0; k < n_loc_r; k++) {
                 const int idx_r = pc.rec_bndry_indices[(size_t)k];
 #if defined(COOLING) && defined(COOL_MOLECFRAC_NONEQM)
@@ -3421,6 +3493,10 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             modified_any = true;
         }
         if(modified_any) {gpu_particles_arena_invalidate();}
+        /* Settle cohort drift budget ONCE for the final accepted (original or replacement) endpoint! */
+        cf_charge_cohort_budget_once(pc.rec_bndry_budget_idx, pc.rec_bndry_pending_alpha);
+        pc.rec_bndry_budget_idx    = -1;
+        pc.rec_bndry_pending_alpha = 0.0;
         pc.rec_bndry_indices.clear();
         pc.rec_bndry_keys.clear();
         pc.rec_bndry_open_states.clear();
@@ -3496,14 +3572,16 @@ static void cf_stage_for_snapshot_write(void)
              * (zero budget charge, zero TimeBin/Ti_begstep mutation, zero Engine 2 interrupt!). */
             std::vector<double> st_ub((size_t)n_local, -1.0), st_duc((size_t)n_local, 0.0), st_ne((size_t)n_local, -1.0);
 #if defined(COOLING) && !defined(RADTRANSFER)
-            if(pc.meta.has_gas && n_local > 0) {
+            if(pc.meta.has_gas) {
+                const double v_sc_st = cf_compute_v_scale_collective(pc.open_states, pc.meta);
                 std::vector<int> g_idx, g_pos;
-                std::vector<double> ua_v, r0_v, n0_v, u1_v, dc_v, ne_v;
+                std::vector<double> u0_v, ua_v, r0_v, n0_v, u1_v, dc_v, ne_v;
                 for(int k = 0; k < n_local; k++) {
                     const int i = pc.member_indices[(size_t)k];
                     if(i >= 0 && i < N_gas && P[i].Type == 0 && (size_t)k < pc.open_states.size()) {
-                        const double dtk_k = ml_cf_eval_dt_kick(pc.open_states[(size_t)k], pc.meta.v_scale, dt_el);
+                        const double dtk_k = ml_cf_eval_dt_kick(pc.open_states[(size_t)k], v_sc_st, dt_el);
                         g_idx.push_back(i); g_pos.push_back(k);
+                        u0_v.push_back(pc.open_states[(size_t)k].u);
                         ua_v.push_back(ml_cf_thermal_baseline(pc.open_states[(size_t)k].u, pc.open_states[(size_t)k].dtu_hyd,
                                                               dtk_k, (double)All.MinEgySpec));
                         r0_v.push_back(pc.open_states[(size_t)k].rho);
@@ -3512,8 +3590,9 @@ static void cf_stage_for_snapshot_write(void)
                 }
                 if(!g_idx.empty()) {
                     u1_v.resize(g_idx.size()); dc_v.resize(g_idx.size()); ne_v.resize(g_idx.size(), -1.0);
-                    if(ml_op_cooling_eval_strang_batch(g_idx.data(), (int)g_idx.size(), dt_el,
-                                                       ua_v.data(), u1_v.data(), dc_v.data(), ne_v.data(),
+                    if(ml_op_cooling_eval_strang_batch(false, g_idx.data(), (int)g_idx.size(),
+                                                       u0_v.data(), ua_v.data(), dt_el, CF_GAS_GAMMA,
+                                                       u1_v.data(), dc_v.data(), ne_v.data(),
                                                        r0_v.data(), n0_v.data())) {
                         for(size_t g = 0; g < g_idx.size(); g++) {
                             st_ub[(size_t)g_pos[g]]  = u1_v[g];
