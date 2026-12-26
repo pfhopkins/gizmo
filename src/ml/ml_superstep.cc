@@ -9425,14 +9425,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     try_open_primary_orbital();
     } /* !g_ss_ctx.window_open */
 
-#if !defined(PMGRID) && (NUMDIMS == 3)
+#if (NUMDIMS == 3)
     /* Concurrent geometry-agnostic 3D core-flow spatial-grid sync & multi-pocket discovery
-     * (strictly gated on NUMDIMS == 3 so 1D/2D runs preserve native integration!). */
+     * (strictly gated on NUMDIMS == 3 so 1D/2D runs preserve native integration; supports
+     *  compact-pocket PMGRID r_cut <= 0.05*r_s and ComovingWindowFrame dln_a <= 0.005). */
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
-       g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
+       g_ss_ctx.pot_kind == 0 && (All.ComovingIntegrationOn == 0 || All.Time > 0.0)) {
         ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
-        cf_s41.comoving   = false;
-        cf_s41.any_wakeup = false;
+        cf_s41.comoving        = (All.ComovingIntegrationOn != 0);
+        cf_s41.comoving_dln_a_ok = (All.ComovingIntegrationOn == 0 || All.Time > 0.0);
+        cf_s41.any_wakeup      = false;
         const bool cf_cfg_ok = ml_ss_mp::stage41_admission_allowed(cf_s41);
         if(cf_cfg_ok) {
             if(ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
@@ -9445,6 +9447,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         }
     }
+#else
+    (void)act_bin_by_p;
 #endif
 #endif
 }
@@ -12033,12 +12037,13 @@ void ml_superstep_after_domain_decomp(void)
     /* Refresh core-flow spatial index during this existing full-particle domain-decomp phase
      * (only when core-flow is eligible: !PMGRID, pot_kind==0, non-comoving, stage41_admission_allowed)
      * AND remap any armed core-flow closing/cooling masks BEFORE the primary recovery branch can return! */
-#ifndef PMGRID
+#if (NUMDIMS == 3)
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
-       g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
+       g_ss_ctx.pot_kind == 0 && (All.ComovingIntegrationOn == 0 || All.Time > 0.0)) {
         ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
-        cf_s41.comoving   = false;
-        cf_s41.any_wakeup = false;
+        cf_s41.comoving        = (All.ComovingIntegrationOn != 0);
+        cf_s41.comoving_dln_a_ok = (All.ComovingIntegrationOn == 0 || All.Time > 0.0);
+        cf_s41.any_wakeup      = false;
         if(ml_ss_mp::stage41_admission_allowed(cf_s41)) {
             ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
         }

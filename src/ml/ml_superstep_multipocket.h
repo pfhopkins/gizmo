@@ -45,6 +45,22 @@ struct CfPocketCtx {
     double         open_dt_phys  = 0.0;
     int            pending_b_cut = 0;
     MlCfPocketMeta meta{};
+    ml_ss_mp::ComovingWindowFrame open_cwf{};
+    double         open_x_c0[3]  = {0.0, 0.0, 0.0};
+    double         open_v_c0[3]  = {0.0, 0.0, 0.0};
+    double         open_g_c0[3]  = {0.0, 0.0, 0.0};
+    ml_ss_mp::ComovingWindowFrame cal_cwf{};
+    double         cal_x_c0[3]   = {0.0, 0.0, 0.0};
+    double         cal_v_c0[3]   = {0.0, 0.0, 0.0};
+    double         cal_g_c0[3]   = {0.0, 0.0, 0.0};
+    ml_ss_mp::ComovingWindowFrame shadow_cwf{};
+    double         shadow_x_c0[3]= {0.0, 0.0, 0.0};
+    double         shadow_v_c0[3]= {0.0, 0.0, 0.0};
+    double         shadow_g_c0[3]= {0.0, 0.0, 0.0};
+    ml_ss_mp::ComovingWindowFrame rec_bndry_cwf{};
+    double         rec_bndry_x_c0[3] = {0.0, 0.0, 0.0};
+    double         rec_bndry_v_c0[3] = {0.0, 0.0, 0.0};
+    double         rec_bndry_g_c0[3] = {0.0, 0.0, 0.0};
 
     /* O(M_local) sparse member membership & suppression flags (0 bytes in P/CellP) */
     std::vector<int>            member_indices;
@@ -683,6 +699,135 @@ static inline void cf_notify_native_pos_h_dirty(const std::vector<int> &indices)
     gizmo_mark_kernel_radius_dirty_indices(indices.data(), (int)indices.size());
 }
 
+/* Exact ComovingWindowFrame helpers for multi-pocket 3D core-flow:
+ * 100% zero-cost identity no-op when All.ComovingIntegrationOn == 0. */
+static inline bool cf_build_window_frame(int64_t ti_beg, int64_t ti_end,
+                                         ml_ss_mp::ComovingWindowFrame &cwf)
+{
+    cwf = ml_ss_mp::ComovingWindowFrame{};
+    if(ti_end <= ti_beg) {return false;}
+    const double dti = (double)(ti_end - ti_beg) * All.Timebase_interval;
+    if(All.ComovingIntegrationOn == 0) {
+        cwf.init_noncomoving(dti);
+        return (cwf.dt_phys > 0.0 && std::isfinite(cwf.dt_phys));
+    }
+    if(!(All.TimeBegin > 0.0) || !(dti > 0.0) || dti > 0.005) {return false;}
+    const double a0 = (double)All.TimeBegin * std::exp((double)ti_beg * All.Timebase_interval);
+    const double dtd = get_drift_factor((integertime)ti_beg, (integertime)ti_end);
+    const double dtg = get_gravkick_factor((integertime)ti_beg, (integertime)ti_end);
+    return cwf.init_comoving(a0, dti, dtd, dtg, [](double a) {return (double)hubble_function(a);});
+}
+
+static inline void cf_pocket_com_pos_at_ti(const CfPocketCtx &pc, int64_t ti_now, double xc_out[3])
+{
+    if(All.ComovingIntegrationOn == 0 || !pc.open_cwf.active) {
+        const double dt_el = std::max(0.0, (double)(ti_now - pc.open_ti_beg) * All.Timebase_interval);
+        for(int d = 0; d < 3; d++) {
+            xc_out[d] = pc.meta.x_com[d] + pc.meta.v_com[d] * dt_el + 0.5 * pc.meta.a_com[d] * dt_el * dt_el;
+        }
+        return;
+    }
+    if(ti_now <= pc.open_ti_beg) {
+        for(int d = 0; d < 3; d++) {xc_out[d] = pc.open_x_c0[d];}
+        return;
+    }
+    ml_ss_mp::ComovingWindowFrame cwf_el{};
+    if(cf_build_window_frame(pc.open_ti_beg, ti_now, cwf_el)) {
+        double vc_tmp[3] = {0.0, 0.0, 0.0};
+        cwf_el.advance_com(pc.open_x_c0, pc.open_v_c0, pc.open_g_c0, xc_out, vc_tmp);
+    } else {
+        const double dtd = get_drift_factor((integertime)pc.open_ti_beg, (integertime)ti_now);
+        const double dtg = get_gravkick_factor((integertime)pc.open_ti_beg, (integertime)ti_now);
+        for(int d = 0; d < 3; d++) {
+            xc_out[d] = pc.open_x_c0[d] + pc.open_v_c0[d] * dtd + 0.5 * pc.open_g_c0[d] * dtg * dtd;
+        }
+    }
+}
+
+static inline void cf_states_code_to_phys(const ml_ss_mp::ComovingWindowFrame &cwf,
+                                          const double x_c0[3], const double v_c0[3], const double g_c0[3],
+                                          std::vector<MlCfMemberState> &states, MlCfPocketMeta &pm)
+{
+    if(!cwf.active) {return;}
+    const double a0 = cwf.a0;
+    const double inv_a0_3 = 1.0 / (a0 * a0 * a0);
+    for(MlCfMemberState &m : states) {
+        double dx_c[3] = {m.x[0] - x_c0[0], m.x[1] - x_c0[1], m.x[2] - x_c0[2]};
+        cf_wrap_delta(dx_c[0], dx_c[1], dx_c[2]);
+        const double du_c[3] = {m.v[0] - v_c0[0], m.v[1] - v_c0[1], m.v[2] - v_c0[2]};
+        const double dg_c[3] = {m.a_grav[0] - g_c0[0], m.a_grav[1] - g_c0[1], m.a_grav[2] - g_c0[2]};
+        double rp[3], vp[3], gp[3];
+        cwf.code_to_phys_pos(dx_c, rp);
+        cwf.code_to_phys_vel(du_c, rp, vp);
+        cwf.grav_code_to_phys(dg_c, rp, gp);
+        for(int d = 0; d < 3; d++) {
+            m.x[d]      = rp[d];
+            m.v[d]      = vp[d];
+            m.a_grav[d] = gp[d];
+            /* CellP[i].HydroAccel is already in physical acceleration units (kick_functions.h:633). */
+        }
+        m.h            *= a0;
+        m.h_kernel     *= a0;
+        m.h_soft_floor *= a0;
+        m.eps_grav     *= a0;
+        if(m.is_gas) {
+            m.rho *= inv_a0_3;
+        }
+        /* Convert code dln_a timestep to physical dt_loc = dln_a / H0 */
+        if(cwf.H0 > 0.0) {m.dt_loc = m.dt_loc / cwf.H0;}
+    }
+    pm.r_cut *= a0;
+    for(int d = 0; d < 3; d++) {
+        pm.x_com[d] = 0.0;
+        pm.v_com[d] = 0.0;
+        pm.a_com[d] = 0.0; /* g_c0 subtracted into COM advance; hydro COM accel handled by members */
+        pm.box_L[d] = 0.0; /* compact pocket in physical COM frame (r_cut << 0.05 * r_s << BoxSize) */
+    }
+    pm.grav_periodic = 0;
+}
+
+static inline void cf_end_states_code_to_phys(const ml_ss_mp::ComovingWindowFrame &cwf,
+                                              const double x_c0[3], const double v_c0[3], const double g_c0[3],
+                                              std::vector<MlCfMemberState> &end_states)
+{
+    if(!cwf.active) {return;}
+    double x_c1[3], v_c1[3];
+    cwf.advance_com(x_c0, v_c0, g_c0, x_c1, v_c1);
+    const double a1 = cwf.a1, inv_a1 = 1.0 / a1, inv_a1_3 = inv_a1 * inv_a1 * inv_a1;
+    for(MlCfMemberState &m : end_states) {
+        double dx_c[3] = {m.x[0] - x_c1[0], m.x[1] - x_c1[1], m.x[2] - x_c1[2]};
+        cf_wrap_delta(dx_c[0], dx_c[1], dx_c[2]);
+        for(int d = 0; d < 3; d++) {
+            const double rp = a1 * dx_c[d];
+            const double vp = (m.v[d] - v_c1[d]) * inv_a1 + cwf.H1 * rp;
+            m.x[d] = rp;
+            m.v[d] = vp;
+        }
+        if(m.is_gas) {m.rho *= inv_a1_3;}
+    }
+}
+
+static inline void cf_out_phys_to_code(const ml_ss_mp::ComovingWindowFrame &cwf,
+                                       const double x_c0[3], const double v_c0[3], const double g_c0[3],
+                                       std::vector<MlCfMemberOut> &outs)
+{
+    if(!cwf.active) {return;}
+    double x_c1[3], v_c1[3];
+    cwf.advance_com(x_c0, v_c0, g_c0, x_c1, v_c1);
+    const double a1_3 = cwf.a1 * cwf.a1 * cwf.a1;
+    for(MlCfMemberOut &o : outs) {
+        if(!o.ok) {continue;}
+        double dx1_c[3], du1_c[3];
+        cwf.phys_to_code_pos(o.x1, dx1_c);
+        cwf.phys_to_code_vel(o.v1, o.x1, du1_c);
+        for(int d = 0; d < 3; d++) {
+            o.x1[d] = x_c1[d] + dx1_c[d];
+            o.v1[d] = v_c1[d] + du1_c[d];
+        }
+        if(o.rho1 > 0.0) {o.rho1 *= a1_3;}
+    }
+}
+
 static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMemberState &ms)
 {
     ms = MlCfMemberState{};
@@ -693,6 +838,9 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
         ms.x[d]      = pos_i[d];
         ms.v[d]      = (double)P[i].Vel[d];
         ms.a_grav[d] = (double)P[i].GravAccel[d];
+#ifdef PMGRID
+        ms.a_grav[d] += (double)P[i].GravPM[d];
+#endif
         ms.a_hyd[d]  = (P[i].Type == 0) ? (double)CellP[i].HydroAccel[d] : 0.0;
     }
     ms.mass          = (double)P[i].Mass;
@@ -1148,7 +1296,8 @@ static inline void cf_charge_cohort_budget_once(int budget_idx, double signed_al
  * boundary force/power are identically 0 so reconciliation applies the exact closing half-step flux! */
 static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_interval,
                                                   double pending_alpha, int budget_idx,
-                                                  bool zero_opening_flux = false)
+                                                  bool zero_opening_flux = false,
+                                                  const ml_ss_mp::ComovingWindowFrame *cwf_opt = nullptr)
 {
     double loc_fe[4] = {0.0, 0.0, 0.0, 0.0}, glob_fe[4] = {0.0, 0.0, 0.0, 0.0};
     if(!zero_opening_flux) {
@@ -1174,6 +1323,12 @@ static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_int
         pc.rec_bndry_budget_idx    = budget_idx;
         pc.rec_bndry_pending_alpha = pending_alpha;
         pc.rec_bndry_dt            = dt_interval;
+        pc.rec_bndry_cwf           = cwf_opt ? *cwf_opt : pc.open_cwf;
+        for(int d = 0; d < 3; d++) {
+            pc.rec_bndry_x_c0[d] = pc.open_x_c0[d];
+            pc.rec_bndry_v_c0[d] = pc.open_v_c0[d];
+            pc.rec_bndry_g_c0[d] = pc.open_g_c0[d];
+        }
         pc.rec_bndry_F0[0]         = glob_fe[0];
         pc.rec_bndry_F0[1]         = glob_fe[1];
         pc.rec_bndry_F0[2]         = glob_fe[2];
@@ -1265,9 +1420,13 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
     pc.pending_elapsed_recovery = false;
     if(!need_all) {return false;}
 
-    const double dt_el = ((int64_t)All.Ti_Current > pc.open_ti_beg)
-                       ? ((double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval)
-                       : 0.0;
+    ml_ss_mp::ComovingWindowFrame cwf_el{};
+    if((int64_t)All.Ti_Current <= pc.open_ti_beg) {return false;}
+    if(!cf_build_window_frame(pc.open_ti_beg, (int64_t)All.Ti_Current, cwf_el)) {
+        cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: invalid comoving frame during elapsed recovery");
+        return false;
+    }
+    const double dt_el = cwf_el.dt_phys;
     if(!(dt_el > 0.0) || !std::isfinite(dt_el)) {return false;}
 
     const int n_local = (int)pc.member_indices.size();
@@ -1375,6 +1534,9 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
             }
         }
     }
+    if(prop_rec_ok && cwf_el.active) {
+        cf_out_phys_to_code(cwf_el, pc.open_x_c0, pc.open_v_c0, pc.open_g_c0, rec_out);
+    }
     int apply_loc = (prop_rec_ok && cf_validate_members_match(&pc, pc.member_keys.data(), n_local, &rec_out)) ? 1 : 0;
     int apply_all = 0;
     MPI_Allreduce(&apply_loc, &apply_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
@@ -1388,7 +1550,7 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
     const int rec_bidx = pc.active_budget_idx;
     if(pc.meta.has_gas && (pc.meta.has_bndry_collar || force_bndry_reconcile)) {
         cf_arm_closing_bndry_reconcile(pc, dt_el, alpha_rec, rec_bidx,
-                                       /*zero_opening_flux=*/(pc.meta.has_bndry_collar == 0));
+                                       /*zero_opening_flux=*/(pc.meta.has_bndry_collar == 0), &cwf_el);
     } else {
         cf_charge_cohort_budget_once(rec_bidx, alpha_rec);
     }
@@ -1500,13 +1662,32 @@ struct CfPendingEventSphere {
     double r;
 };
 
-/* Drift-padded 32^3 intrusive spatial grid for local range queries:
- * Built on topology/layout epoch change, step-skip, or when upper-bound inactive drift exceeds
- * one cell width. Active particles and local discrete-event interaction spheres are relinked
- * incrementally in O(N_active) without full NumPart scans on small steps. */
+/* Adaptive multi-level drift-padded intrusive spatial grid with per-node h_gas_max pruning:
+ * Root 32^3 coarse grid recursively subdivides any crowded leaf (>256 particles, up to 4 levels
+ * of exact geometric 8^3 splits -> 32 * 8^4 = 131,072 effective resolution) so cosmological
+ * zoom-ins (100 Mpc box with <1 kpc dense cores) execute strictly O(M_pocket) range and symmetric
+ * hydro-reach queries without scanning distant void or crowded galaxy cells. */
 struct CfSpatialGrid {
-    static constexpr int G = 32;
-    static constexpr int NC = G * G * G;
+    static constexpr int G          = 32;
+    static constexpr int NC         = G * G * G;
+    static constexpr int SUB_G      = 8;
+    static constexpr int SUB_NC     = SUB_G * SUB_G * SUB_G;
+    static constexpr int SPLIT_THR  = 256;
+    static constexpr int MAX_DEPTH  = 4;
+    static constexpr int MAX_NODES  = 2000000;
+
+    struct Node {
+        double cmin[3]    = {0.0, 0.0, 0.0};
+        double cmax[3]    = {0.0, 0.0, 0.0};
+        double inv_w[3]   = {1.0, 1.0, 1.0};
+        double h_gas_max  = 0.0;
+        int    parent     = -1;
+        int    child_base = -1; /* -1 => leaf (particles in head..next); >=0 => SUB_NC children */
+        int    head       = -1;
+        int    count      = 0;
+        int    depth      = 0;
+    };
+
     uint64_t  built_topo_ep  = 0ULL;
     int       built_n        = -1;
     int64_t   ti_built       = 0;
@@ -1517,13 +1698,13 @@ struct CfSpatialGrid {
     double    cell_w_min     = 1.0;
     double    gmin[3]        = {0.0, 0.0, 0.0};
     double    inv_w[3]       = {1.0, 1.0, 1.0};
-    std::vector<int> head;
-    std::vector<int> prev;
-    std::vector<int> next;
-    std::vector<int> cell;
+    std::vector<Node> nodes;
+    std::vector<int>  prev;
+    std::vector<int>  next;
+    std::vector<int>  cell;
     std::vector<CfPendingEventSphere> pending_ev_spheres;
 
-    inline int cell_of_pos(double x, double y, double z) const
+    inline int root_cell_of_pos(double x, double y, double z) const
     {
         if(!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {return 0;}
         int ix = (int)std::floor((x - gmin[0]) * inv_w[0]);
@@ -1535,41 +1716,102 @@ struct CfSpatialGrid {
         return (iz * G + iy) * G + ix;
     }
 
+    inline int leaf_of_pos(double x, double y, double z) const
+    {
+        int n = root_cell_of_pos(x, y, z);
+        if(n < 0 || n >= (int)nodes.size()) {return 0;}
+        while(nodes[(size_t)n].child_base >= 0) {
+            const Node &nd = nodes[(size_t)n];
+            int ix = (int)std::floor((x - nd.cmin[0]) * nd.inv_w[0]);
+            int iy = (int)std::floor((y - nd.cmin[1]) * nd.inv_w[1]);
+            int iz = (int)std::floor((z - nd.cmin[2]) * nd.inv_w[2]);
+            if(ix < 0) ix = 0; else if(ix >= SUB_G) ix = SUB_G - 1;
+            if(iy < 0) iy = 0; else if(iy >= SUB_G) iy = SUB_G - 1;
+            if(iz < 0) iz = 0; else if(iz >= SUB_G) iz = SUB_G - 1;
+            n = nd.child_base + (iz * SUB_G + iy) * SUB_G + ix;
+        }
+        return n;
+    }
+
     inline double current_max_drift(void) const
     {
         const int64_t dti = (int64_t)All.Ti_Current - ti_built;
         if(dti <= 0 || !(v_max_loc > 0.0)) {return 0.0;}
+        if(All.ComovingIntegrationOn != 0) {
+            const double dtd = get_drift_factor((integertime)ti_built, (integertime)All.Ti_Current);
+            return (dtd > 0.0 && std::isfinite(dtd)) ? (v_max_loc * dtd) : 0.0;
+        }
         return v_max_loc * (double)dti * All.Timebase_interval;
+    }
+
+    static inline double box_min_dist_sq(const double ctr[3], const double bmin[3], const double bmax[3])
+    {
+        double d2 = 0.0;
+        for(int d = 0; d < 3; d++) {
+            double dd = 0.0;
+            const double bL = cf_periodic_box_len(d);
+            if(bL > 0.0) {
+                double cx = std::fmod(ctr[d], bL);
+                if(cx < 0.0) {cx += bL;}
+                if(cx < bmin[d]) {
+                    const double d_dir = bmin[d] - cx;
+                    const double d_wrp = (cx + bL) - bmax[d];
+                    dd = (d_wrp < d_dir) ? std::max(0.0, d_wrp) : d_dir;
+                } else if(cx > bmax[d]) {
+                    const double d_dir = cx - bmax[d];
+                    const double d_wrp = (bmin[d] + bL) - cx;
+                    dd = (d_wrp < d_dir) ? std::max(0.0, d_wrp) : d_dir;
+                }
+            } else {
+                if(ctr[d] < bmin[d])      {dd = bmin[d] - ctr[d];}
+                else if(ctr[d] > bmax[d]) {dd = ctr[d] - bmax[d];}
+            }
+            d2 += dd * dd;
+        }
+        return d2;
+    }
+
+    inline void propagate_h_up(int n, double hk)
+    {
+        while(n >= 0 && n < (int)nodes.size()) {
+            if(hk <= nodes[(size_t)n].h_gas_max) {break;}
+            nodes[(size_t)n].h_gas_max = hk;
+            n = nodes[(size_t)n].parent;
+        }
     }
 
     inline void relink_one(int i)
     {
-        if(i < 0 || i >= built_n || i >= NumPart || (int)cell.size() != built_n) {return;}
+        if(i < 0 || i >= built_n || i >= NumPart || (int)cell.size() != built_n || (int)nodes.size() < NC) {return;}
         const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
         if(std::isfinite(v2) && v2 > v_max_loc * v_max_loc) {v_max_loc = std::sqrt(v2);}
+        double hk_i = 0.0;
         if(P[i].Type == 0) {
-            const double hk = (double)P[i].KernelRadius;
-            if(std::isfinite(hk) && hk > h_gas_max_loc) {h_gas_max_loc = hk;}
+            hk_i = (double)P[i].KernelRadius;
+            if(std::isfinite(hk_i) && hk_i > h_gas_max_loc) {h_gas_max_loc = hk_i;}
         }
         double pos_c[3];
         cf_current_pos_wrapped(i, pos_c);
         const int c_old = cell[(size_t)i];
-        const int c_new = cell_of_pos(pos_c[0], pos_c[1], pos_c[2]);
+        const int c_new = leaf_of_pos(pos_c[0], pos_c[1], pos_c[2]);
+        if(P[i].Type == 0 && std::isfinite(hk_i) && hk_i > 0.0) {propagate_h_up(c_new, hk_i);}
         if(c_new == c_old) {return;}
         const int p = prev[(size_t)i], nx = next[(size_t)i];
-        if(p >= 0) {next[(size_t)p] = nx;} else if(c_old >= 0) {head[(size_t)c_old] = nx;}
+        if(p >= 0) {next[(size_t)p] = nx;} else if(c_old >= 0 && c_old < (int)nodes.size()) {nodes[(size_t)c_old].head = nx;}
         if(nx >= 0) {prev[(size_t)nx] = p;}
+        if(c_old >= 0 && c_old < (int)nodes.size() && nodes[(size_t)c_old].count > 0) {nodes[(size_t)c_old].count--;}
         cell[(size_t)i] = c_new;
-        const int h = head[(size_t)c_new];
+        const int h = nodes[(size_t)c_new].head;
         next[(size_t)i] = h;
         prev[(size_t)i] = -1;
         if(h >= 0) {prev[(size_t)h] = i;}
-        head[(size_t)c_new] = i;
+        nodes[(size_t)c_new].head = i;
+        nodes[(size_t)c_new].count++;
     }
 
     void relink_end_of_step(void)
     {
-        if(built_n <= 0 || built_n != NumPart || (int)head.size() != NC) {return;}
+        if(built_n <= 0 || built_n != NumPart || (int)nodes.size() < NC) {return;}
         const long long cur_step = (long long)All.NumCurrentTiStep;
         if(cur_step != last_sync_step && cur_step != last_sync_step + 1) {
             force_rebuild = true;
@@ -1588,10 +1830,11 @@ struct CfSpatialGrid {
                                    (cur_step != last_sync_step && cur_step != last_sync_step + 1);
         const bool need_rebuild  = force_rebuild || step_skipped ||
                                    (topo_ep != built_topo_ep) || (NumPart != built_n) ||
-                                   ((int)head.size() != NC) || (current_max_drift() > cell_w_min);
+                                   ((int)nodes.size() < NC) || (current_max_drift() > cell_w_min);
         if(need_rebuild) {
             if(!allow_full_rebuild) {return false;}
-            head.assign((size_t)NC, -1);
+            nodes.clear();
+            nodes.resize((size_t)NC);
             prev.assign((size_t)std::max(0, NumPart), -1);
             next.assign((size_t)std::max(0, NumPart), -1);
             cell.assign((size_t)std::max(0, NumPart), -1);
@@ -1618,6 +1861,7 @@ struct CfSpatialGrid {
                     }
                 }
             }
+            double cw[3] = {1.0, 1.0, 1.0};
             cell_w_min = 1.0e30;
             for(int d = 0; d < 3; d++) {
                 const double bL = cf_periodic_box_len(d);
@@ -1629,26 +1873,115 @@ struct CfSpatialGrid {
                     gmin[d]  = lo[d] - 0.05 * span;
                     inv_w[d] = (double)G / (1.10 * span);
                 }
-                if(1.0 / inv_w[d] < cell_w_min) {cell_w_min = 1.0 / inv_w[d];}
+                cw[d] = 1.0 / inv_w[d];
+                if(cw[d] < cell_w_min) {cell_w_min = cw[d];}
+            }
+            for(int iz = 0; iz < G; iz++) {
+                for(int iy = 0; iy < G; iy++) {
+                    for(int ix = 0; ix < G; ix++) {
+                        Node &nd = nodes[(size_t)((iz * G + iy) * G + ix)];
+                        nd.cmin[0] = gmin[0] + (double)ix * cw[0]; nd.cmax[0] = nd.cmin[0] + cw[0];
+                        nd.cmin[1] = gmin[1] + (double)iy * cw[1]; nd.cmax[1] = nd.cmin[1] + cw[1];
+                        nd.cmin[2] = gmin[2] + (double)iz * cw[2]; nd.cmax[2] = nd.cmin[2] + cw[2];
+                        nd.inv_w[0] = (double)SUB_G / cw[0];
+                        nd.inv_w[1] = (double)SUB_G / cw[1];
+                        nd.inv_w[2] = (double)SUB_G / cw[2];
+                        nd.parent = -1; nd.child_base = -1; nd.head = -1; nd.count = 0; nd.depth = 0;
+                        nd.h_gas_max = 0.0;
+                    }
+                }
             }
             double v2_max = 0.0;
             double h_gmax = 0.0;
             for(int i = 0; i < NumPart; i++) {
                 const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
                 if(std::isfinite(v2) && v2 > v2_max) {v2_max = v2;}
+                double hk = 0.0;
                 if(P[i].Type == 0) {
-                    const double hk = (double)P[i].KernelRadius;
+                    hk = (double)P[i].KernelRadius;
                     if(std::isfinite(hk) && hk > h_gmax) {h_gmax = hk;}
                 }
                 double pos_c[3];
                 cf_current_pos_wrapped(i, pos_c);
-                const int c = cell_of_pos(pos_c[0], pos_c[1], pos_c[2]);
+                const int c = root_cell_of_pos(pos_c[0], pos_c[1], pos_c[2]);
                 cell[(size_t)i] = c;
-                const int h = head[(size_t)c];
+                Node &nd = nodes[(size_t)c];
+                const int h = nd.head;
                 next[(size_t)i] = h;
                 prev[(size_t)i] = -1;
                 if(h >= 0) {prev[(size_t)h] = i;}
-                head[(size_t)c] = i;
+                nd.head = i;
+                nd.count++;
+                if(hk > nd.h_gas_max) {nd.h_gas_max = hk;}
+            }
+            /* Breadth-first adaptive 8^3 refinement of crowded leaves (> SPLIT_THR particles, up to MAX_DEPTH) */
+            std::vector<int> q_split;
+            q_split.reserve(256u);
+            for(int c = 0; c < NC; c++) {
+                if(nodes[(size_t)c].count > SPLIT_THR) {q_split.push_back(c);}
+            }
+            size_t q_head = 0;
+            while(q_head < q_split.size() && (int)nodes.size() + SUB_NC <= MAX_NODES) {
+                const int nid = q_split[q_head++];
+                if(nodes[(size_t)nid].depth >= MAX_DEPTH || nodes[(size_t)nid].count <= SPLIT_THR) {continue;}
+                const int base = (int)nodes.size();
+                const int pdepth = nodes[(size_t)nid].depth;
+                double pmin[3], pcw[3], pinvw[3];
+                for(int d = 0; d < 3; d++) {
+                    pmin[d]  = nodes[(size_t)nid].cmin[d];
+                    pcw[d]   = (nodes[(size_t)nid].cmax[d] - pmin[d]) / (double)SUB_G;
+                    pinvw[d] = nodes[(size_t)nid].inv_w[d];
+                }
+                if(!(pcw[0] > 1.0e-12 && pcw[1] > 1.0e-12 && pcw[2] > 1.0e-12)) {continue;}
+                nodes.resize((size_t)(base + SUB_NC));
+                for(int iz = 0; iz < SUB_G; iz++) {
+                    for(int iy = 0; iy < SUB_G; iy++) {
+                        for(int ix = 0; ix < SUB_G; ix++) {
+                            Node &ch = nodes[(size_t)(base + (iz * SUB_G + iy) * SUB_G + ix)];
+                            ch.cmin[0] = pmin[0] + (double)ix * pcw[0]; ch.cmax[0] = ch.cmin[0] + pcw[0];
+                            ch.cmin[1] = pmin[1] + (double)iy * pcw[1]; ch.cmax[1] = ch.cmin[1] + pcw[1];
+                            ch.cmin[2] = pmin[2] + (double)iz * pcw[2]; ch.cmax[2] = ch.cmin[2] + pcw[2];
+                            ch.inv_w[0] = (double)SUB_G / pcw[0];
+                            ch.inv_w[1] = (double)SUB_G / pcw[1];
+                            ch.inv_w[2] = (double)SUB_G / pcw[2];
+                            ch.parent = nid; ch.child_base = -1; ch.head = -1; ch.count = 0;
+                            ch.depth = pdepth + 1; ch.h_gas_max = 0.0;
+                        }
+                    }
+                }
+                int cur = nodes[(size_t)nid].head;
+                nodes[(size_t)nid].head = -1;
+                nodes[(size_t)nid].child_base = base;
+                while(cur >= 0) {
+                    const int nxt = next[(size_t)cur];
+                    double pos_c[3];
+                    cf_current_pos_wrapped(cur, pos_c);
+                    int ix = (int)std::floor((pos_c[0] - pmin[0]) * pinvw[0]);
+                    int iy = (int)std::floor((pos_c[1] - pmin[1]) * pinvw[1]);
+                    int iz = (int)std::floor((pos_c[2] - pmin[2]) * pinvw[2]);
+                    if(ix < 0) ix = 0; else if(ix >= SUB_G) ix = SUB_G - 1;
+                    if(iy < 0) iy = 0; else if(iy >= SUB_G) iy = SUB_G - 1;
+                    if(iz < 0) iz = 0; else if(iz >= SUB_G) iz = SUB_G - 1;
+                    const int cid = base + (iz * SUB_G + iy) * SUB_G + ix;
+                    cell[(size_t)cur] = cid;
+                    Node &ch = nodes[(size_t)cid];
+                    const int h = ch.head;
+                    next[(size_t)cur] = h;
+                    prev[(size_t)cur] = -1;
+                    if(h >= 0) {prev[(size_t)h] = cur;}
+                    ch.head = cur;
+                    ch.count++;
+                    if(P[cur].Type == 0) {
+                        const double hk = (double)P[cur].KernelRadius;
+                        if(std::isfinite(hk) && hk > ch.h_gas_max) {ch.h_gas_max = hk;}
+                    }
+                    cur = nxt;
+                }
+                if(pdepth + 1 < MAX_DEPTH) {
+                    for(int s = 0; s < SUB_NC; s++) {
+                        if(nodes[(size_t)(base + s)].count > SPLIT_THR) {q_split.push_back(base + s);}
+                    }
+                }
             }
             v_max_loc     = std::sqrt(v2_max);
             h_gas_max_loc = h_gmax;
@@ -1697,9 +2030,40 @@ struct CfSpatialGrid {
                pending_ev_spheres.empty() &&
                (topo_ep == built_topo_ep) &&
                (built_n == NumPart) &&
-               ((int)head.size() == NC) &&
+               ((int)nodes.size() >= NC) &&
                (last_sync_step >= 0) &&
                (current_max_drift() <= cell_w_min);
+    }
+
+    template <typename Fn>
+    bool walk_node_range_until(int nid, const double ctr[3], double rad_eff,
+                               double sym_core_r, double sym_h_in, double drift_pad,
+                               bool use_sym_h, int max_visits, int &visits,
+                               bool &truncated_out, Fn &&fn) const
+    {
+        const Node &nd = nodes[(size_t)nid];
+        if(nd.count <= 0 && nd.child_base < 0) {return true;}
+        const double r_chk = use_sym_h
+            ? (std::max(1.5 * sym_core_r, sym_core_r + std::max(sym_h_in, nd.h_gas_max)) + drift_pad)
+            : rad_eff;
+        if(box_min_dist_sq(ctr, nd.cmin, nd.cmax) > r_chk * r_chk) {return true;}
+        if(nd.child_base < 0) {
+            for(int i = nd.head; i >= 0; i = next[(size_t)i]) {
+                if(max_visits > 0 && ++visits > max_visits) {
+                    truncated_out = true;
+                    return false;
+                }
+                if(!fn(i)) {return false;}
+            }
+            return true;
+        }
+        for(int s = 0; s < SUB_NC; s++) {
+            if(!walk_node_range_until(nd.child_base + s, ctr, rad_eff, sym_core_r, sym_h_in,
+                                      drift_pad, use_sym_h, max_visits, visits, truncated_out, fn)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     template <typename Fn>
@@ -1707,8 +2071,7 @@ struct CfSpatialGrid {
                                  bool &truncated_out, Fn &&fn) const
     {
         truncated_out = false;
-        if(built_n <= 0 || (int)head.size() != NC) {return;}
-        /* Pad query radius by upper-bound inactive drift since last build so no drifted particle is missed. */
+        if(built_n <= 0 || (int)nodes.size() < NC) {return;}
         const double rad_eff = rad + current_max_drift();
         int lo[3], hi[3];
         for(int d = 0; d < 3; d++) {
@@ -1732,12 +2095,53 @@ struct CfSpatialGrid {
                 for(int dx = 0; dx < nx; dx++) {
                     int ix = lo[0] + dx;
                     if(per_x) {ix = ((ix % G) + G) % G;}
-                    for(int i = head[(size_t)((iz * G + iy) * G + ix)]; i >= 0; i = next[(size_t)i]) {
-                        if(max_visits > 0 && ++visits > max_visits) {
-                            truncated_out = true;
-                            return;
-                        }
-                        if(!fn(i)) {return;}
+                    const int nid = (iz * G + iy) * G + ix;
+                    if(!walk_node_range_until(nid, ctr, rad_eff, 0.0, 0.0, 0.0, false,
+                                              max_visits, visits, truncated_out, fn)) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Per-node h_gas_max symmetric hydro-reach query:
+     * Visits ONLY nodes where d_box(ctr, node) <= max(1.5*r_core, r_core + max(h_in_max, node.h_gas_max)) + drift,
+     * eliminating O(NumPart) scans when distant void cells have h_void >> h_core. */
+    template <typename Fn>
+    void for_each_sym_touch_until(const double ctr[3], double r_core, double h_in_max,
+                                  int max_visits, bool &truncated_out, Fn &&fn) const
+    {
+        truncated_out = false;
+        if(built_n <= 0 || (int)nodes.size() < NC) {return;}
+        const double drift_pad = current_max_drift();
+        const double r_glob = std::max(1.5 * r_core, r_core + std::max(h_in_max, h_gas_max_loc)) + drift_pad;
+        int lo[3], hi[3];
+        for(int d = 0; d < 3; d++) {
+            lo[d] = (int)std::floor((ctr[d] - r_glob - gmin[d]) * inv_w[d]);
+            hi[d] = (int)std::floor((ctr[d] + r_glob - gmin[d]) * inv_w[d]);
+            if(!cf_axis_is_periodic(d)) {
+                lo[d] = std::max(0, std::min(G - 1, lo[d]));
+                hi[d] = std::max(0, std::min(G - 1, hi[d]));
+            }
+        }
+        auto clamp_len = [](int a, int b) {return (b - a + 1 >= G) ? G : std::max(0, b - a + 1);};
+        const int nx = clamp_len(lo[0], hi[0]), ny = clamp_len(lo[1], hi[1]), nz = clamp_len(lo[2], hi[2]);
+        const bool per_x = cf_axis_is_periodic(0), per_y = cf_axis_is_periodic(1), per_z = cf_axis_is_periodic(2);
+        int visits = 0;
+        for(int dz = 0; dz < nz; dz++) {
+            int iz = lo[2] + dz;
+            if(per_z) {iz = ((iz % G) + G) % G;}
+            for(int dy = 0; dy < ny; dy++) {
+                int iy = lo[1] + dy;
+                if(per_y) {iy = ((iy % G) + G) % G;}
+                for(int dx = 0; dx < nx; dx++) {
+                    int ix = lo[0] + dx;
+                    if(per_x) {ix = ((ix % G) + G) % G;}
+                    const int nid = (iz * G + iy) * G + ix;
+                    if(!walk_node_range_until(nid, ctr, r_glob, r_core, h_in_max, drift_pad, true,
+                                              max_visits, visits, truncated_out, fn)) {
+                        return;
                     }
                 }
             }
@@ -1884,11 +2288,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                          bool p0_open, const double p0_x[3], double p0_r,
                                          bool gas_config_ok)
 {
-#ifdef PMGRID
-    /* Fail closed under PMGRID until native TreePM short-range table & nested-PM cutoff parity is wired. */
-    (void)mode; (void)act_bin_by_p; (void)n_act; (void)p0_open; (void)p0_x; (void)p0_r; (void)gas_config_ok;
-    return;
-#else
     if(mode < 1 || mode > 3 || !gas_config_ok) {return;}
     if(All.Ti_Current >= TIMEBASE) {return;}
 
@@ -1921,7 +2320,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         int64_t ti_tgt = 0;
         if(!pc.window_open && ml_op_core_flow_has_active_calibration(r, &ti_tgt) &&
            (int64_t)All.Ti_Current >= ti_tgt) {
-            const double dt_actual = (double)((int64_t)All.Ti_Current - pc.cal_ti_beg) * All.Timebase_interval;
+            ml_ss_mp::ComovingWindowFrame cwf_cal{};
+            const bool cal_cwf_ok = cf_build_window_frame(pc.cal_ti_beg, (int64_t)All.Ti_Current, cwf_cal);
+            const double dt_actual = cal_cwf_ok ? cwf_cal.dt_phys : -1.0;
             std::vector<MlCfMemberState> end_loc;
             std::vector<int> end_pidx;
             /* Galilean-invariant O(N_active * log M) keyed collection of synchronized active opening
@@ -1936,6 +2337,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     end_loc.push_back(ms);
                     end_pidx.push_back(i);
                 }
+            }
+            if(cal_cwf_ok && cwf_cal.active) {
+                cf_end_states_code_to_phys(cwf_cal, pc.cal_x_c0, pc.cal_v_c0, pc.cal_g_c0, end_loc);
             }
             /* Compute SSOT classical Strang cooling baseline over dt_actual when COOLING && !RADTRANSFER */
             std::vector<double> cal_ub(end_loc.size(), -1.0);
@@ -2032,6 +2436,21 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
                 o.ok = 1;
                 nat_end[k] = o;
+            }
+            if(match_loc && pc.shadow_cwf.active) {
+                double xc1_s[3], vc1_s[3];
+                pc.shadow_cwf.advance_com(pc.shadow_x_c0, pc.shadow_v_c0, pc.shadow_g_c0, xc1_s, vc1_s);
+                const double a1_s = pc.shadow_cwf.a1, inv_a1_s = 1.0 / a1_s, inv_a1_s3 = inv_a1_s * inv_a1_s * inv_a1_s;
+                for(MlCfMemberOut &o : nat_end) {
+                    double dx_c[3] = {o.x1[0] - xc1_s[0], o.x1[1] - xc1_s[1], o.x1[2] - xc1_s[2]};
+                    cf_wrap_delta(dx_c[0], dx_c[1], dx_c[2]);
+                    for(int d = 0; d < 3; d++) {
+                        const double rp = a1_s * dx_c[d];
+                        o.x1[d] = rp;
+                        o.v1[d] = (o.v1[d] - vc1_s[d]) * inv_a1_s + pc.shadow_cwf.H1 * rp;
+                    }
+                    if(o.rho1 > 0.0) {o.rho1 *= inv_a1_s3;}
+                }
             }
         }
         int match_all = 0;
@@ -2142,22 +2561,33 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         const double seed_x[3] = {seed_buf[0], seed_buf[1], seed_buf[2]};
 
-        /* Adaptive 16-shell r_cut & local causal-collar b_collar discovery:
-         * Sizes r_cut to enclose the deep-hierarchy core while keeping strict 2.2*(r1+r2)
-         * disjointness from all occupied pockets and evaluating the local causal collar
-         * [r_cut, 2.5*r_cut] so disjoint pockets at sep > 2.2*(r1+r2) NEVER suppress each other! */
-        double r_max_allowed = 4.0;
+        /* Scale-invariant adaptive 16-shell r_cut & local causal-collar b_collar discovery:
+         * Sizes r_cut relative to seed_h while capping compact PMGRID pockets at <= 0.05*Asmth
+         * (exact TreePM Newtonian short-range regime < 1.5e-4) and keeping strict 2.2*(r1+r2)
+         * disjointness from all occupied pockets. */
+        const double seed_h_safe = std::max(1.0e-6, seed_buf[3]);
+        double r_max_allowed = std::max(4.0, 96.0 * seed_h_safe);
+        for(int d = 0; d < 3; d++) {
+            const double bL = cf_periodic_box_len(d);
+            if(bL > 0.0 && 0.20 * bL < r_max_allowed) {r_max_allowed = 0.20 * bL;}
+        }
+#ifdef PMGRID
+        if(All.Asmth[0] > 0.0 && 0.05 * (double)All.Asmth[0] < r_max_allowed) {
+            r_max_allowed = 0.05 * (double)All.Asmth[0];
+        }
+#endif
         for(const auto &ez : excl) {
             const double sep_ez = cf_wrapped_dist(seed_x, ez.x);
             const double r_lim  = sep_ez / 2.25 - ez.r;
             if(r_lim < r_max_allowed) {r_max_allowed = r_lim;}
         }
-        if(r_max_allowed < 0.05) {
-            excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, 0.05});
+        const double r_min_floor = std::min(0.05, 2.0 * seed_h_safe);
+        if(r_max_allowed < r_min_floor) {
+            excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_min_floor});
             continue;
         }
         constexpr int N_RCAND = 16;
-        const double r_min_cand = std::min(r_max_allowed, std::max(0.05, 3.0 * seed_buf[3]));
+        const double r_min_cand = std::min(r_max_allowed, std::max(r_min_floor, 3.0 * seed_h_safe));
         double r_cands[N_RCAND];
         for(int s = 0; s < N_RCAND; s++) {
             const double frac = (double)s / (double)(N_RCAND - 1);
@@ -2229,7 +2659,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         /* Gather pocket member indices & COM moments inside chosen r_cut via O(M_pocket) spatial query */
         std::vector<int> loc_idx;
-        double loc_m[10] = {0.0}, glob_m[10] = {0.0};
+        double loc_m[13] = {0.0}, glob_m[13] = {0.0}; /* [0..9] + [10..12]=pure gravity COM accel (incl. GravPM) */
         int loc_cnts[3] = {0, 0, 0}, glob_cnts[3] = {0, 0, 0}; /* [n_in, n_gas, n_inact] */
         int loc_min_in = TIMEBINS;
         double loc_h_in_max = 0.0;
@@ -2254,18 +2684,27 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     const double ah0 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[0] : 0.0;
                     const double ah1 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[1] : 0.0;
                     const double ah2 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[2] : 0.0;
+                    double ga0 = (double)P[i].GravAccel[0];
+                    double ga1 = (double)P[i].GravAccel[1];
+                    double ga2 = (double)P[i].GravAccel[2];
+#ifdef PMGRID
+                    ga0 += (double)P[i].GravPM[0];
+                    ga1 += (double)P[i].GravPM[1];
+                    ga2 += (double)P[i].GravPM[2];
+#endif
                     loc_m[0] += m;
                     loc_m[1] += m * dx; loc_m[2] += m * dy; loc_m[3] += m * dz;
                     loc_m[4] += m * P[i].Vel[0]; loc_m[5] += m * P[i].Vel[1]; loc_m[6] += m * P[i].Vel[2];
-                    loc_m[7] += m * ((double)P[i].GravAccel[0] + ah0);
-                    loc_m[8] += m * ((double)P[i].GravAccel[1] + ah1);
-                    loc_m[9] += m * ((double)P[i].GravAccel[2] + ah2);
+                    loc_m[7] += m * (ga0 + ah0);
+                    loc_m[8] += m * (ga1 + ah1);
+                    loc_m[9] += m * (ga2 + ah2);
+                    loc_m[10] += m * ga0; loc_m[11] += m * ga1; loc_m[12] += m * ga2;
                 } else {
                     loc_cnts[2]++;
                 }
             }
         });
-        MPI_Allreduce(loc_m, glob_m, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_m, glob_m, 13, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(loc_cnts, glob_cnts, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         int glob_min_in = TIMEBINS;
         MPI_Allreduce(&loc_min_in, &glob_min_in, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
@@ -2294,22 +2733,20 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         int has_bndry_collar_exact = (h_collar_max > 0.0) ? 1 : 0;
         if(glob_cnts[1] > 0) {
             /* Exact native symmetric hydro reach check across ALL exterior gas cells (active AND inactive!)
-             * matching src/hydro/hydro_force_loop.h: r_ij <= max(h_i, h_j). Uses rank-local h_gas_max_loc
-             * upper bound so NO distant large-KernelRadius inactive neighbor can evade collar detection,
-             * boundary flux accounting, exterior speed margin, or b_cut clamping. */
-            const double r_sym_search = std::max(1.5 * r_cut, r_cut + std::max(glob_h_in_max, g_cf_spatial_grid.h_gas_max_loc));
+             * using per-node h_gas_max pruning so distant large-KernelRadius void cells are pruned in O(1)
+             * while guaranteeing 100% exact coverage of every exterior cell with r_j <= r_cut + max(h_j, h_in). */
             double loc_hcol_exact = h_collar_max;
             int loc_has_ext = (h_collar_max > 0.0) ? 1 : 0;
             int loc_min_col_sym = glob_min_col_best;
             bool sym_trunc_loc = false;
-            g_cf_spatial_grid.for_each_in_range_bounded(seed_x, r_sym_search, sparse_visit_cap, sym_trunc_loc, [&](int j) {
-                if(P[j].Type != 0 || !(P[j].Mass > 0.0)) {return;}
+            g_cf_spatial_grid.for_each_sym_touch_until(seed_x, r_cut, glob_h_in_max, sparse_visit_cap, sym_trunc_loc, [&](int j) -> bool {
+                if(P[j].Type != 0 || !(P[j].Mass > 0.0)) {return true;}
                 double pos_j[3];
                 cf_current_pos(j, pos_j);
                 double dx = pos_j[0] - seed_x[0], dy = pos_j[1] - seed_x[1], dz = pos_j[2] - seed_x[2];
                 cf_wrap_delta(dx, dy, dz);
                 const double r_j = std::sqrt(dx*dx + dy*dy + dz*dz);
-                if(r_j <= r_cut) {return;}
+                if(r_j <= r_cut) {return true;}
                 const double hj = std::max(0.0, (double)P[j].KernelRadius);
                 const bool sym_touch = (r_j <= r_cut + std::max(hj, glob_h_in_max));
                 if(sym_touch || r_j <= 1.5 * r_cut) {
@@ -2325,6 +2762,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     const int bj = (act_bin_by_p[j] >= 0) ? act_bin_by_p[j] : (int)P[j].TimeBin;
                     if(bj < loc_min_col_sym) {loc_min_col_sym = bj;}
                 }
+                return true;
             });
             int sym_tr_l = sym_trunc_loc ? 1 : 0, sym_tr_any = 0;
             MPI_Allreduce(&sym_tr_l, &sym_tr_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
@@ -2346,17 +2784,27 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         int b_cut = std::min(glob_min_col_best, glob_min_in + std::min(g_ml_superstep_max_jump_param, 12));
         if(b_cut <= glob_min_in + 1) {continue;}
-        const integertime ti_cap = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE)
-                                 ? All.Ti_nextoutput : TIMEBASE;
+        integertime ti_cap = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE)
+                           ? All.Ti_nextoutput : TIMEBASE;
+#ifdef PMGRID
+        const int64_t ti_pm_c = ml_ss_mp::clamp_window_end_for_pmgrid(
+            (int64_t)All.Ti_Current, (int64_t)ti_cap, (int64_t)All.PM_Ti_endstep, /*is_mode_b=*/true);
+        if(ti_pm_c < (int64_t)ti_cap) {ti_cap = (integertime)ti_pm_c;}
+#endif
+        ml_ss_mp::ComovingWindowFrame cwf_win{};
         while(b_cut > glob_min_in + 1 &&
               ((All.Ti_Current % (1LL << b_cut)) != 0 ||
                All.Ti_Current + (1LL << b_cut) > ti_cap ||
-               (All.MaxSizeTimestep > 0.0 && ((double)(1LL << b_cut) * All.Timebase_interval) > All.MaxSizeTimestep * (1.0 + 1.0e-9)))) {
+               (All.MaxSizeTimestep > 0.0 && ((double)(1LL << b_cut) * All.Timebase_interval) > All.MaxSizeTimestep * (1.0 + 1.0e-9)) ||
+               !cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cut), cwf_win))) {
             b_cut--;
         }
-        if(b_cut <= glob_min_in + 1) {continue;}
+        if(b_cut <= glob_min_in + 1 ||
+           !cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cut), cwf_win)) {
+            continue;
+        }
 
-        double dt_w = (double)(1LL << b_cut) * All.Timebase_interval;
+        double dt_w = cwf_win.dt_phys;
         MlCfPocketMeta pm{};
         pm.pocket_slot = r;
         pm.cal_epoch   = pc.cal_epoch;
@@ -2392,17 +2840,26 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
         pm.grav_periodic = 1;
 #endif
+        const double x_c0_code[3] = {
+            seed_x[0] + glob_m[1] / glob_m[0],
+            seed_x[1] + glob_m[2] / glob_m[0],
+            seed_x[2] + glob_m[3] / glob_m[0]
+        };
+        const double v_c0_code[3] = {v_com_pre[0], v_com_pre[1], v_com_pre[2]};
+        const double g_c0_code[3] = {glob_m[10] / glob_m[0], glob_m[11] / glob_m[0], glob_m[12] / glob_m[0]};
         for(int d = 0; d < 3; d++) {
-            pm.x_com[d] = seed_x[d] + glob_m[1 + d] / glob_m[0];
-            pm.v_com[d] = v_com_pre[d];
+            pm.x_com[d] = x_c0_code[d];
+            pm.v_com[d] = v_c0_code[d];
             pm.a_com[d] = glob_m[7 + d] / glob_m[0];
         }
 
         std::vector<MlCfMemberState> loc_states(loc_idx.size());
         std::vector<MlParticleKey>   loc_keys(loc_idx.size());
+        std::vector<double>          open_x_code(loc_idx.size() * 3u, 0.0);
         for(size_t k = 0; k < loc_idx.size(); k++) {
             cf_build_member_state(loc_idx[k], act_bin_by_p, loc_states[k]);
             loc_keys[k] = loc_states[k].key;
+            for(int d = 0; d < 3; d++) {open_x_code[k * 3u + (size_t)d] = loc_states[k].x[d];}
             double dxs = loc_states[k].x[0] - seed_x[0], dys = loc_states[k].x[1] - seed_x[1], dzs = loc_states[k].x[2] - seed_x[2];
             cf_wrap_delta(dxs, dys, dzs);
             if(std::sqrt(dxs*dxs + dys*dys + dzs*dzs) >= 0.5 * r_cut) {
@@ -2415,21 +2872,28 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         double glob_v2[2] = {0.0, 0.0};
         MPI_Allreduce(loc_v2, glob_v2, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        auto mark_bndry_for_dt = [&](double dt_win) {
+        const std::vector<MlCfMemberState> loc_states_code = loc_states;
+        auto mark_bndry_for_dt = [&](double dt_win_phys, std::vector<MlCfMemberState> &st_vec) {
+            const double v_in_eff  = cwf_win.active ? (glob_v2[0] / cwf_win.a0) : glob_v2[0];
+            const double v_out_eff = cwf_win.active ? (glob_v2[1] / cwf_win.a0) : glob_v2[1];
+            const double dt_bndry  = cwf_win.active ? (dt_win_phys / std::max(1.0e-30, cwf_win.a0)) : dt_win_phys;
             for(size_t k = 0; k < loc_idx.size(); k++) {
-                if(!loc_states[k].is_gas || !(h_collar_max > 0.0)) {loc_states[k].is_bndry = 0; continue;}
-                double dxs = loc_states[k].x[0] - seed_x[0], dys = loc_states[k].x[1] - seed_x[1], dzs = loc_states[k].x[2] - seed_x[2];
+                if(!loc_states_code[k].is_gas || !(h_collar_max > 0.0)) {st_vec[k].is_bndry = 0; continue;}
+                double dxs = loc_states_code[k].x[0] - seed_x[0], dys = loc_states_code[k].x[1] - seed_x[1], dzs = loc_states_code[k].x[2] - seed_x[2];
                 cf_wrap_delta(dxs, dys, dzs);
                 const double r_seed = std::sqrt(dxs*dxs + dys*dys + dzs*dzs);
-                double dxc = loc_states[k].x[0] - pm.x_com[0], dyc = loc_states[k].x[1] - pm.x_com[1], dzc = loc_states[k].x[2] - pm.x_com[2];
+                double dxc = loc_states_code[k].x[0] - x_c0_code[0], dyc = loc_states_code[k].x[1] - x_c0_code[1], dzc = loc_states_code[k].x[2] - x_c0_code[2];
                 cf_wrap_delta(dxc, dyc, dzc);
                 const double r_com = std::sqrt(dxc*dxc + dyc*dyc + dzc*dzc);
-                loc_states[k].is_bndry = ml_cf_classify_boundary_gas(
+                st_vec[k].is_bndry = ml_cf_classify_boundary_gas(
                     r_seed, r_com, (double)P[loc_idx[k]].KernelRadius, h_collar_max,
-                    glob_v2[0], glob_v2[1], dt_win, r_cut);
+                    v_in_eff, v_out_eff, dt_bndry, r_cut);
             }
         };
-        mark_bndry_for_dt(dt_w);
+        if(cwf_win.active) {
+            cf_states_code_to_phys(cwf_win, x_c0_code, v_c0_code, g_c0_code, loc_states, pm);
+        }
+        mark_bndry_for_dt(dt_w, loc_states);
 
         /* Start ML overhead timer before Mode 1 readiness collectives, calibration launch,
          * key gather, budget checks, and proposal loop so coordinator overhead is charged. */
@@ -2509,7 +2973,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.meta            = pm;
                 pc.cal_ti_beg      = (int64_t)All.Ti_Current;
                 const int b_cal = std::min(b_cut, glob_min_in + 4);
-                mark_bndry_for_dt((double)(1LL << b_cal) * All.Timebase_interval);
+                ml_ss_mp::ComovingWindowFrame cwf_cal0{};
+                (void)cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cal), cwf_cal0);
+                pc.cal_cwf = cwf_cal0;
+                for(int d = 0; d < 3; d++) {
+                    pc.cal_x_c0[d] = x_c0_code[d];
+                    pc.cal_v_c0[d] = v_c0_code[d];
+                    pc.cal_g_c0[d] = g_c0_code[d];
+                }
+                mark_bndry_for_dt(cwf_cal0.dt_phys, loc_states);
                 pc.cal_open_states = loc_states;
                 (void)ml_op_core_flow_begin_calibration(
                     MPI_COMM_WORLD, r, pc.cal_epoch,
@@ -2608,9 +3080,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         double accepted_rel_de = 0.0;
         int b_try = (mode == 1 && pm.has_gas && pc.shadow_b_cap > 0) ? std::min(b_cut, pc.shadow_b_cap) : b_cut;
         double dt_try = dt_w;
+        ml_ss_mp::ComovingWindowFrame cwf_acc = cwf_win;
         for(int attempt = 0; attempt < 5 && b_try >= glob_min_in + 2; attempt++) {
-            dt_try = (double)(1LL << b_try) * All.Timebase_interval;
-            mark_bndry_for_dt(dt_try);
+            ml_ss_mp::ComovingWindowFrame cwf_try{};
+            if(!cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_try), cwf_try)) {
+                b_try--;
+                continue;
+            }
+            dt_try = cwf_try.dt_phys;
+            mark_bndry_for_dt(dt_try, loc_states);
             if(!eval_cool_baseline(dt_try)) {
                 b_try--;
                 continue;
@@ -2645,6 +3123,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     continue; /* collisionless: step down b_try rather than prematurely locking cohort */
                 }
                 prop_ok = true;
+                cwf_acc = cwf_try;
                 accepted_signed_alpha = glob_signed_a;
                 accepted_rel_de       = glob_rel_de;
                 break;
@@ -2672,6 +3151,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_dt_phys           = dt_w;
         pc.open_ti_beg            = (int64_t)All.Ti_Current;
         pc.open_ti_end            = (int64_t)All.Ti_Current + (1LL << b_cut);
+        pc.open_cwf               = cwf_acc;
+        for(int d = 0; d < 3; d++) {
+            pc.open_x_c0[d] = x_c0_code[d];
+            pc.open_v_c0[d] = v_c0_code[d];
+            pc.open_g_c0[d] = g_c0_code[d];
+        }
         pc.pending_signed_alpha   = accepted_signed_alpha;
         pc.pending_rel_de         = accepted_rel_de;
         pc.pending_shadow_rel_err = accepted_rel_de;
@@ -2698,6 +3183,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     pc.shadow_dt          = dt_w;
                     pc.shadow_rel_de      = accepted_rel_de;
                     pc.shadow_meta        = pm;
+                    pc.shadow_cwf         = cwf_acc;
+                    for(int d = 0; d < 3; d++) {
+                        pc.shadow_x_c0[d] = x_c0_code[d];
+                        pc.shadow_v_c0[d] = v_c0_code[d];
+                        pc.shadow_g_c0[d] = g_c0_code[d];
+                    }
                     pc.shadow_keys        = loc_keys;
                     pc.shadow_open_states = loc_states;
                     pc.shadow_m1_pred     = pc.proposed_out;
@@ -2742,8 +3233,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     double sh_rel_de   = accepted_rel_de;
                     double sh_err      = 1.0;
                     bool ref_ok        = false;
+                    ml_ss_mp::ComovingWindowFrame cwf_sh_acc = cwf_acc;
                     for(int sh_try = 0; sh_try < 5 && b_sh >= glob_min_in + 2; sh_try++) {
-                        dt_sh = (double)(1LL << b_sh) * All.Timebase_interval;
+                        ml_ss_mp::ComovingWindowFrame cwf_sh{};
+                        if(!cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_sh), cwf_sh)) {
+                            b_sh--; continue;
+                        }
+                        dt_sh = cwf_sh.dt_phys;
                         if(sh_try > 0) {
                             double sa_t = 0.0, rd_t = 0.0;
                             if(!ml_op_core_flow_propose_collective(
@@ -2765,12 +3261,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                             sh_rel_de   = g2[1];
                         }
                         ref_ok = run_mode2_shadow_compare(dt_sh, loc_states, m1_sh_out, loc_ub, loc_duc, sh_err);
-                        if(ref_ok) {break;}
+                        if(ref_ok) {cwf_sh_acc = cwf_sh; break;}
                         b_sh--;
                     }
                     if(ref_ok && b_sh != b_cut) {
                         b_cut                   = b_sh;
                         dt_w                    = dt_sh;
+                        cwf_acc                 = cwf_sh_acc;
+                        pc.open_cwf             = cwf_acc;
                         pc.open_dt_phys         = dt_sh;
                         pc.open_ti_end          = (int64_t)All.Ti_Current + (1LL << b_sh);
                         pc.open_states          = loc_states;
@@ -2807,6 +3305,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             if(!ml_deploy_get_region_status(pc.region_id, st) || st.state != ML_DEPLOY_READY) {
                 continue;
             }
+            if(cwf_acc.active) {
+                cf_out_phys_to_code(cwf_acc, x_c0_code, v_c0_code, g_c0_code, pc.proposed_out);
+            }
             /* Always invoke collective ml_deploy_global_vote across all ranks even if begin_window_raw
              * or propose vetoed rank-locally (prevents MPI collective deadlock and clears in_proposing). */
             uint64_t gveto = 0ULL;
@@ -2820,6 +3321,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 continue; /* on vetoing ranks where propose did not run, acc_overhead_ms stays pending */
             }
         } else {
+            if(cwf_acc.active) {
+                cf_out_phys_to_code(cwf_acc, x_c0_code, v_c0_code, g_c0_code, pc.proposed_out);
+            }
             /* Modes 2 & 3 classical controls: unanimous collective snapshot capture so all ranks
              * agree identically on window_open (prevents rank-divergent collective hangs). */
             size_t su = 0u;
@@ -2833,15 +3337,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
 
         /* Arm chord velocities at window OPEN for smooth native drift across [ti_beg, ti_end].
-         * Because ml_cf_project_bounded_conservation preserves each member's opening coordinate
-         * image (never wrapping by +-box_L), raw (x1 - x0) / dt_w yields the exact unwrapped chord
-         * velocity even when a pocket's coherent bulk translation exceeds 0.5*box_L. */
-        const double inv_dt_w = (dt_w > 1.0e-30) ? (1.0 / dt_w) : 0.0;
+         * In comoving runs, native drift multiplies Vel by get_drift_factor = cwf_acc.dt_drift. */
+        const double dt_chord = cwf_acc.active ? cwf_acc.dt_drift : dt_w;
+        const double inv_dt_w = (dt_chord > 1.0e-30) ? (1.0 / dt_chord) : 0.0;
         pc.pending_chord_vel.assign(loc_idx.size() * 3u, 0.0);
         for(size_t k = 0; k < loc_idx.size(); k++) {
-            const double dx = pc.proposed_out[k].x1[0] - pc.open_states[k].x[0];
-            const double dy = pc.proposed_out[k].x1[1] - pc.open_states[k].x[1];
-            const double dz = pc.proposed_out[k].x1[2] - pc.open_states[k].x[2];
+            const double dx = pc.proposed_out[k].x1[0] - open_x_code[k * 3u + 0u];
+            const double dy = pc.proposed_out[k].x1[1] - open_x_code[k * 3u + 1u];
+            const double dz = pc.proposed_out[k].x1[2] - open_x_code[k * 3u + 2u];
             pc.pending_chord_vel[k * 3u + 0u] = dx * inv_dt_w;
             pc.pending_chord_vel[k * 3u + 1u] = dy * inv_dt_w;
             pc.pending_chord_vel[k * 3u + 2u] = dz * inv_dt_w;
@@ -2885,7 +3388,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(jbins > pc.stat_max_jump) {pc.stat_max_jump = jbins;}
         cf_recount_open();
     }
-#endif /* !PMGRID */
 }
 
 /* Independent per-pocket collective discrete-event write-fence:
@@ -2954,12 +3456,8 @@ static void cf_before_discrete_event(int event_kind)
         int loc_ov = (event_kind == ML_SS_EVENT_SINK_SPAWN) ? 1 : 0;
         if(!loc_ov) {
             /* Build live drifted member envelope (immune to bulk COM drift along chord trajectories!) */
-            const double dt_el = std::max(0.0, (double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval);
-            const double xc_now[3] = {
-                pc.meta.x_com[0] + pc.meta.v_com[0] * dt_el + 0.5 * pc.meta.a_com[0] * dt_el * dt_el,
-                pc.meta.x_com[1] + pc.meta.v_com[1] * dt_el + 0.5 * pc.meta.a_com[1] * dt_el * dt_el,
-                pc.meta.x_com[2] + pc.meta.v_com[2] * dt_el + 0.5 * pc.meta.a_com[2] * dt_el * dt_el
-            };
+            double xc_now[3] = {0.0, 0.0, 0.0};
+            cf_pocket_com_pos_at_ti(pc, (int64_t)All.Ti_Current, xc_now);
             double loc_r_env = 0.0;
             for(int idx : pc.member_indices) {
                 if(idx < 0 || idx >= NumPart || !(P[idx].Mass > 0.0)) {continue;}
@@ -3051,12 +3549,8 @@ static bool cf_check_and_interrupt_gas_pockets_density(bool is_post_density,
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.window_open || !pc.meta.has_gas) {continue;}
-        const double dt_el = std::max(0.0, (double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval);
-        const double xc[3] = {
-            pc.meta.x_com[0] + pc.meta.v_com[0] * dt_el + 0.5 * pc.meta.a_com[0] * dt_el * dt_el,
-            pc.meta.x_com[1] + pc.meta.v_com[1] * dt_el + 0.5 * pc.meta.a_com[1] * dt_el * dt_el,
-            pc.meta.x_com[2] + pc.meta.v_com[2] * dt_el + 0.5 * pc.meta.a_com[2] * dt_el * dt_el
-        };
+        double xc[3] = {0.0, 0.0, 0.0};
+        cf_pocket_com_pos_at_ti(pc, (int64_t)All.Ti_Current, xc);
         double loc_env[2] = {0.0, 0.0}; /* [0]=max |x_i - xc|, [1]=max h_i */
         for(int i : pc.member_indices) {
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
@@ -3213,12 +3707,8 @@ static void cf_close_due_windows(void)
          * interior (is_bndry==0) member whose boundary hydro was not coupled over [t_0, t_1]. */
         int glob_int_contact = 0;
         if(pc.meta.has_gas) {
-            const double dt_el = std::max(0.0, (double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval);
-            const double xc1[3] = {
-                pc.meta.x_com[0] + pc.meta.v_com[0] * dt_el + 0.5 * pc.meta.a_com[0] * dt_el * dt_el,
-                pc.meta.x_com[1] + pc.meta.v_com[1] * dt_el + 0.5 * pc.meta.a_com[1] * dt_el * dt_el,
-                pc.meta.x_com[2] + pc.meta.v_com[2] * dt_el + 0.5 * pc.meta.a_com[2] * dt_el * dt_el
-            };
+            double xc1[3] = {0.0, 0.0, 0.0};
+            cf_pocket_com_pos_at_ti(pc, (int64_t)All.Ti_Current, xc1);
             double loc_ienv[2] = {-1.0, 0.0}; /* [0]=max |x_int - xc1|, [1]=max h_int */
             for(size_t k = 0; k < pc.member_indices.size() && k < pc.open_states.size(); k++) {
                 if(!pc.open_states[k].is_gas || pc.open_states[k].is_bndry != 0) {continue;}
@@ -3256,11 +3746,10 @@ static void cf_close_due_windows(void)
                     if(!g_cf_spatial_grid.is_valid_for_query(topo_c)) {
                         loc_ic = 1;
                     } else {
-                        const double r_inact_chk = glob_ienv[0] + std::max(glob_ienv[1], g_cf_spatial_grid.h_gas_max_loc);
                         const int close_visit_cap = cf_allow_full_grid_rebuild()
                                                         ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
                         bool close_trunc = false;
-                        g_cf_spatial_grid.for_each_in_range_until(xc1, r_inact_chk, close_visit_cap, close_trunc, [&](int j) -> bool {
+                        g_cf_spatial_grid.for_each_sym_touch_until(xc1, glob_ienv[0], glob_ienv[1], close_visit_cap, close_trunc, [&](int j) -> bool {
                             if(j < 0 || j >= NumPart || P[j].Type != 0 || !(P[j].Mass > 0.0)) {return true;}
                             if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {return true;}
                             double pj[3];
@@ -3424,13 +3913,15 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         const double vc1[3] = {glob_m6[1] / glob_m6[0], glob_m6[2] / glob_m6[0], glob_m6[3] / glob_m6[0]};
 
         /* Pass 2: exact closing MFM Gauss-divergence telescoping F_bndry(t_1) & Erate_bndry(t_1) */
+        const double a1_rec     = pc.rec_bndry_cwf.active ? pc.rec_bndry_cwf.a1 : 1.0;
+        const double inv_a1_rec = 1.0 / a1_rec;
         double loc_f5[5] = {0.0, 0.0, 0.0, 0.0, 0.0}, glob_f5[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
         for(int i : pc.rec_bndry_indices) {
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
             const double m = (double)P[i].Mass;
-            const double vrx = (double)P[i].Vel[0] - vc1[0];
-            const double vry = (double)P[i].Vel[1] - vc1[1];
-            const double vrz = (double)P[i].Vel[2] - vc1[2];
+            const double vrx = ((double)P[i].Vel[0] - vc1[0]) * inv_a1_rec;
+            const double vry = ((double)P[i].Vel[1] - vc1[1]) * inv_a1_rec;
+            const double vrz = ((double)P[i].Vel[2] - vc1[2]) * inv_a1_rec;
             loc_f5[4] += 0.5 * m * (vrx*vrx + vry*vry + vrz*vrz);
             if(P[i].Type == 0 && i < N_gas) {
                 const double ah0 = (double)CellP[i].HydroAccel[0];
@@ -3446,9 +3937,9 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         MPI_Allreduce(loc_f5, glob_f5, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
         const double dv_com[3] = {
-            0.5 * dt_w * (glob_f5[0] - pc.rec_bndry_F0[0]) / glob_m6[0],
-            0.5 * dt_w * (glob_f5[1] - pc.rec_bndry_F0[1]) / glob_m6[0],
-            0.5 * dt_w * (glob_f5[2] - pc.rec_bndry_F0[2]) / glob_m6[0]
+            a1_rec * 0.5 * dt_w * (glob_f5[0] - pc.rec_bndry_F0[0]) / glob_m6[0],
+            a1_rec * 0.5 * dt_w * (glob_f5[1] - pc.rec_bndry_F0[1]) / glob_m6[0],
+            a1_rec * 0.5 * dt_w * (glob_f5[2] - pc.rec_bndry_F0[2]) / glob_m6[0]
         };
         const double dE_rec  = 0.5 * dt_w * (glob_f5[3] - pc.rec_bndry_Erate0);
         const double E_pock  = std::max(1.0e-30, glob_m6[5] + glob_f5[4]);
@@ -3549,8 +4040,14 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
                 pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear();
                 return false;
             }
+            if(pc.rec_bndry_cwf.active) {
+                cf_out_phys_to_code(pc.rec_bndry_cwf, pc.rec_bndry_x_c0, pc.rec_bndry_v_c0, pc.rec_bndry_g_c0, rec_out);
+            }
             /* Replace pending budget charge with the replacement endpoint's exact energy defect! */
             pc.rec_bndry_pending_alpha = a_rep;
+            const double a0_rec   = pc.rec_bndry_cwf.active ? pc.rec_bndry_cwf.a0 : 1.0;
+            const double a0_rec3  = a0_rec * a0_rec * a0_rec;
+            const double inv_a0_r = 1.0 / a0_rec;
             for(int k = 0; k < n_loc_r; k++) {
                 const int idx_r = pc.rec_bndry_indices[(size_t)k];
                 /* Restore opening gas density, KernelRadius, and non-equilibrium H2 fractions BEFORE
@@ -3558,8 +4055,8 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
                  * evaluated by the replacement energy gate and H2 chemistry never advances twice! */
                 if(idx_r >= 0 && idx_r < N_gas && P[idx_r].Type == 0) {
                     const auto &os_k = pc.rec_bndry_open_states[(size_t)k];
-                    if(os_k.rho > 1.0e-30)   {CellP[idx_r].Density   = (MyFloat)os_k.rho;}
-                    if(os_k.h_kernel > 0.0)  {P[idx_r].KernelRadius  = (MyFloat)os_k.h_kernel;}
+                    if(os_k.rho > 1.0e-30)   {CellP[idx_r].Density   = (MyFloat)(os_k.rho * a0_rec3);}
+                    if(os_k.h_kernel > 0.0)  {P[idx_r].KernelRadius  = (MyFloat)(os_k.h_kernel * inv_a0_r);}
 #if defined(COOLING) && defined(COOL_MOLECFRAC_NONEQM)
                     if(os_k.fmol_h2 >= 0.0)      {CellP[idx_r].MolecularMassFraction             = (MyFloat)os_k.fmol_h2;}
                     if(os_k.fmol_h2_neut >= 0.0) {CellP[idx_r].MolecularMassFraction_perNeutralH = (MyFloat)os_k.fmol_h2_neut;}
@@ -3623,7 +4120,9 @@ static void cf_stage_for_snapshot_write(void)
         if(!pc.window_open) {continue;}
         const int n_local = (int)pc.member_indices.size();
         const int64_t dti = (int64_t)All.Ti_Current - pc.open_ti_beg;
-        const double dt_el = std::max(0.0, (double)dti * All.Timebase_interval);
+        ml_ss_mp::ComovingWindowFrame cwf_st{};
+        const bool cwf_st_ok = (dti > 0) ? cf_build_window_frame(pc.open_ti_beg, (int64_t)All.Ti_Current, cwf_st) : false;
+        const double dt_el = cwf_st_ok ? cwf_st.dt_phys : 0.0;
 
         /* Save live in-flight chord state for exact bit-for-bit restoration after savepositions() */
         pc.snap_stage_saved.resize((size_t)n_local);
@@ -3659,7 +4158,14 @@ static void cf_stage_for_snapshot_write(void)
             for(int k = 0; k < n_local && (size_t)k < pc.open_states.size(); k++) {
                 const int i = pc.member_indices[(size_t)k];
                 if(i < 0 || i >= NumPart) {continue;}
-                for(int d = 0; d < 3; d++) {P[i].Vel[d] = pc.open_states[(size_t)k].v[d];}
+                const auto &os_k = pc.open_states[(size_t)k];
+                if(pc.open_cwf.active) {
+                    for(int d = 0; d < 3; d++) {
+                        P[i].Vel[d] = pc.open_v_c0[d] + pc.open_cwf.a0 * (os_k.v[d] - pc.open_cwf.H0 * os_k.x[d]);
+                    }
+                } else {
+                    for(int d = 0; d < 3; d++) {P[i].Vel[d] = os_k.v[d];}
+                }
                 if(P[i].Type == 0 && i < N_gas) {
                     for(int d = 0; d < 3; d++) {CellP[i].VelPred[d] = P[i].Vel[d];}
                 }
@@ -3729,6 +4235,9 @@ static void cf_stage_for_snapshot_write(void)
                     pc.meta.has_gas ? st_ub.data() : nullptr,
                     pc.meta.has_gas ? st_duc.data() : nullptr,
                     st_out.empty() ? nullptr : st_out.data(), &ev_dummy);
+            }
+            if(ok_st && cwf_st.active) {
+                cf_out_phys_to_code(cwf_st, pc.open_x_c0, pc.open_v_c0, pc.open_g_c0, st_out);
             }
             int st_loc = (ok_st && cf_validate_members_match(&pc, pc.member_keys.data(), n_local, &st_out)) ? 1 : 0;
             int st_all = 0;
