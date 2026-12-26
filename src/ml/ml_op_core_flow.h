@@ -63,8 +63,20 @@ struct MlCfMemberState {
     double Z_met     = 0.0;
     double dt_loc    = 0.0;
     int    is_gas    = 0;
-    int    is_bndry  = 0; /* 1 if gas member sits within exterior hydro kernel + edge-drift reach of r_cut */
+    int    is_bndry  = 0; /* 1 if gas member sits within exterior hydro kernel + edge-drift reach of membership sphere (copied POD struct, not raw P[]) */
 };
+
+/* Shared boundary-shell classifier (used identically by production discovery and unit tests):
+ * Evaluates conservative max(r_seed, r_com) against membership sphere r_cut using Galilean-invariant
+ * outer-edge/collar relative speed v_edge_rel. */
+static inline int ml_cf_classify_boundary_gas(double r_seed, double r_com, double H_i,
+                                              double H_collar_max, double v_edge_rel,
+                                              double dt_win, double r_cut)
+{
+    const double r_eff = (r_seed > r_com) ? r_seed : r_com;
+    const double reach = ((H_i > H_collar_max) ? H_i : H_collar_max) + v_edge_rel * dt_win;
+    return (r_eff + reach >= r_cut) ? 1 : 0;
+}
 
 /* Per-member proposed endpoint state returned by ml_op_core_flow_propose_collective(). */
 struct MlCfMemberOut {

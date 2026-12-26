@@ -136,16 +136,6 @@ static inline bool cf_alpha_budget_check(double &cum_abs_alpha, double &budget_r
     return true;
 }
 
-/* Shared boundary-shell classifier: tags gas members whose hydro support max(KernelRadius_i, H_col)
- * plus outer-edge/collar drift reach crosses r_cut (covers outgoing edge gas & incoming collar gas
- * without falsely tagging deep-core interior gas). */
-static inline int cf_classify_boundary_gas(double r_com, double H_i, double H_collar_max,
-                                           double v_edge_max, double dt_win, double r_cut)
-{
-    const double reach = std::max(H_i, H_collar_max) + v_edge_max * dt_win;
-    return (r_com + reach >= r_cut) ? 1 : 0;
-}
-
 static inline bool cf_pockets_disjoint(const double x1[3], double r1,
                                        const double x2[3], double r2,
                                        const double box_L[3] = nullptr)
@@ -791,7 +781,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         int loc_s_act[N_RCAND] = {0}, loc_s_inact[N_RCAND] = {0};
         int loc_s_min_in[N_RCAND], loc_s_min_col[N_RCAND];
-        double loc_s_hcol[N_RCAND] = {0.0}, loc_s_vcol[N_RCAND] = {0.0};
+        double loc_s_hcol[N_RCAND] = {0.0};
         for(int s = 0; s < N_RCAND; s++) {loc_s_min_in[s] = TIMEBINS; loc_s_min_col[s] = TIMEBINS;}
         g_cf_spatial_grid.for_each_in_range(seed_x, 2.5 * r_max_allowed, [&](int i) {
             if(!(P[i].Mass > 0.0)) {return;}
@@ -802,7 +792,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
             const bool is_act = (act_bin_by_p[i] >= 0);
             const double h_kr = (P[i].Type == 0) ? (double)P[i].KernelRadius : 0.0;
-            const double vi   = std::sqrt((double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2]);
             for(int s = 0; s < N_RCAND; s++) {
                 if(r_i <= r_cands[s]) {
                     if(is_act) {
@@ -813,22 +802,18 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     }
                 } else if(r_i <= 2.5 * r_cands[s]) {
                     if(b < loc_s_min_col[s]) {loc_s_min_col[s] = b;}
-                    if(r_i <= 1.5 * r_cands[s] && P[i].Type == 0) {
-                        if(h_kr > loc_s_hcol[s]) {loc_s_hcol[s] = h_kr;}
-                        if(vi   > loc_s_vcol[s]) {loc_s_vcol[s] = vi;}
-                    }
+                    if(r_i <= 1.5 * r_cands[s] && P[i].Type == 0 && h_kr > loc_s_hcol[s]) {loc_s_hcol[s] = h_kr;}
                 }
             }
         });
         int glob_s_act[N_RCAND] = {0}, glob_s_inact[N_RCAND] = {0};
         int glob_s_min_in[N_RCAND], glob_s_min_col[N_RCAND];
-        double glob_s_hcol[N_RCAND] = {0.0}, glob_s_vcol[N_RCAND] = {0.0};
+        double glob_s_hcol[N_RCAND] = {0.0};
         MPI_Allreduce(loc_s_act,     glob_s_act,     N_RCAND, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(loc_s_inact,   glob_s_inact,   N_RCAND, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(loc_s_min_in,  glob_s_min_in,  N_RCAND, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(loc_s_min_col, glob_s_min_col, N_RCAND, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(loc_s_hcol,    glob_s_hcol,    N_RCAND, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_vcol,    glob_s_vcol,    N_RCAND, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
         int best_s = -1, best_jump = 1;
         for(int s = 0; s < N_RCAND; s++) {
@@ -843,7 +828,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         const double r_cut = r_cands[best_s];
         const double h_collar_max = glob_s_hcol[best_s];
-        const double v_collar_max = glob_s_vcol[best_s];
         const int glob_min_col_best = (glob_s_min_col[best_s] < TIMEBINS) ? glob_s_min_col[best_s] : glob_max_b;
 
         /* Gather pocket member indices & COM moments inside chosen r_cut via O(M_pocket) spatial query */
@@ -922,9 +906,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         for(size_t k = 0; k < loc_idx.size(); k++) {
             cf_build_member_state(loc_idx[k], act_bin_by_p, loc_states[k]);
             loc_keys[k] = loc_states[k].key;
-            double dx = loc_states[k].x[0] - pm.x_com[0], dy = loc_states[k].x[1] - pm.x_com[1], dz = loc_states[k].x[2] - pm.x_com[2];
-            cf_wrap_delta(dx, dy, dz);
-            if(std::sqrt(dx*dx + dy*dy + dz*dz) >= 0.5 * r_cut) {
+            double dxs = loc_states[k].x[0] - seed_x[0], dys = loc_states[k].x[1] - seed_x[1], dzs = loc_states[k].x[2] - seed_x[2];
+            cf_wrap_delta(dxs, dys, dzs);
+            if(std::sqrt(dxs*dxs + dys*dys + dzs*dzs) >= 0.5 * r_cut) {
                 const double dvx = loc_states[k].v[0] - pm.v_com[0];
                 const double dvy = loc_states[k].v[1] - pm.v_com[1];
                 const double dvz = loc_states[k].v[2] - pm.v_com[2];
@@ -932,18 +916,33 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 if(vm > loc_vedge) {loc_vedge = vm;}
             }
         }
-        double glob_vedge = 0.0;
-        MPI_Allreduce(&loc_vedge, &glob_vedge, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        const double v_com_mag = std::sqrt(pm.v_com[0]*pm.v_com[0] + pm.v_com[1]*pm.v_com[1] + pm.v_com[2]*pm.v_com[2]);
-        const double v_edge_max = std::max(glob_vedge, v_collar_max + v_com_mag);
+        /* Galilean-invariant exterior collar relative speed |v_j - v_com| over (r_cut, 1.5*r_cut] */
+        g_cf_spatial_grid.for_each_in_range(seed_x, 1.5 * r_cut, [&](int i) {
+            if(P[i].Type != 0 || !(P[i].Mass > 0.0)) {return;}
+            double dx = P[i].Pos[0] - seed_x[0], dy = P[i].Pos[1] - seed_x[1], dz = P[i].Pos[2] - seed_x[2];
+            cf_wrap_delta(dx, dy, dz);
+            const double r2 = dx*dx + dy*dy + dz*dz;
+            if(r2 > r_cut * r_cut && r2 <= 2.25 * r_cut * r_cut) {
+                const double dvx = (double)P[i].Vel[0] - pm.v_com[0];
+                const double dvy = (double)P[i].Vel[1] - pm.v_com[1];
+                const double dvz = (double)P[i].Vel[2] - pm.v_com[2];
+                const double vm  = std::sqrt(dvx*dvx + dvy*dvy + dvz*dvz);
+                if(vm > loc_vedge) {loc_vedge = vm;}
+            }
+        });
+        double glob_vedge_rel = 0.0;
+        MPI_Allreduce(&loc_vedge, &glob_vedge_rel, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         auto mark_bndry_for_dt = [&](double dt_win) {
             for(size_t k = 0; k < loc_idx.size(); k++) {
                 if(!loc_states[k].is_gas) {loc_states[k].is_bndry = 0; continue;}
-                double dx = loc_states[k].x[0] - pm.x_com[0], dy = loc_states[k].x[1] - pm.x_com[1], dz = loc_states[k].x[2] - pm.x_com[2];
-                cf_wrap_delta(dx, dy, dz);
-                const double r_com = std::sqrt(dx*dx + dy*dy + dz*dz);
-                loc_states[k].is_bndry = cf_classify_boundary_gas(
-                    r_com, (double)P[loc_idx[k]].KernelRadius, h_collar_max, v_edge_max, dt_win, r_cut);
+                double dxs = loc_states[k].x[0] - seed_x[0], dys = loc_states[k].x[1] - seed_x[1], dzs = loc_states[k].x[2] - seed_x[2];
+                cf_wrap_delta(dxs, dys, dzs);
+                const double r_seed = std::sqrt(dxs*dxs + dys*dys + dzs*dzs);
+                double dxc = loc_states[k].x[0] - pm.x_com[0], dyc = loc_states[k].x[1] - pm.x_com[1], dzc = loc_states[k].x[2] - pm.x_com[2];
+                cf_wrap_delta(dxc, dyc, dzc);
+                const double r_com = std::sqrt(dxc*dxc + dyc*dyc + dzc*dzc);
+                loc_states[k].is_bndry = ml_cf_classify_boundary_gas(
+                    r_seed, r_com, (double)P[loc_idx[k]].KernelRadius, h_collar_max, glob_vedge_rel, dt_win, r_cut);
             }
         };
         mark_bndry_for_dt(dt_w);
@@ -1014,16 +1013,19 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.member_indices = loc_idx;
         pc.member_keys    = loc_keys;
         pc.meta           = pm;
-        pc.open_states    = loc_states;
         pc.open_txn_id    = pc.next_txn_id++;
         pc.proposed_out.assign(loc_idx.size(), MlCfMemberOut{});
 
         const int64_t ti_cooldown = 20LL * (1LL << b_cut);
+        /* Scale cumulative drift budget to per-window tolerance: 0.50 for gas pockets,
+         * 4x per-window gate (0.02 Mode 2 / 0.04 Modes 1&3) for collisionless pockets so
+         * sustained drift actually trips the hold well within the 20-window cooldown! */
+        const double budget_cap = pm.has_gas ? 0.50 : ((mode == 2) ? 0.02 : 0.04);
         /* Pre-check rolling |alpha| budget BEFORE launching collective GPU proposals so a held-closed
          * saturated pocket skips GPU work cleanly until cooldown, region move, or recalibration. */
         if(!cf_alpha_budget_check(pc.cum_abs_alpha, pc.alpha_budget_r, pc.alpha_budget_x,
                                   pc.alpha_budget_ti, pm.x_com, r_cut, (int64_t)All.Ti_Current,
-                                  ti_cooldown, 0.0, 0.50)) {
+                                  ti_cooldown, 0.0, budget_cap)) {
             continue;
         }
         const auto t_prop_loop0 = std::chrono::steady_clock::now();
@@ -1048,7 +1050,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 MPI_Allreduce(&abs_a_try, &glob_abs_a, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
                 if(!cf_alpha_budget_check(pc.cum_abs_alpha, pc.alpha_budget_r, pc.alpha_budget_x,
                                           pc.alpha_budget_ti, pm.x_com, r_cut, (int64_t)All.Ti_Current,
-                                          ti_cooldown, glob_abs_a, 0.50)) {
+                                          ti_cooldown, glob_abs_a, budget_cap)) {
                     hit_alpha_budget = true;
                     break;
                 }
@@ -1068,6 +1070,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             }
             continue;
         }
+        pc.open_states       = loc_states; /* copied AFTER accepted dt_try so is_bndry flags match */
         b_cut                = b_try;
         dt_w                 = dt_try;
         pc.open_dt_phys      = dt_w;
@@ -1658,9 +1661,21 @@ static bool self_test_multipocket(MPI_Comm comm)
         if(!cf_alpha_budget_check(cum, br, bx, bti, x0, 0.1, 1250, 1000, 0.05, 0.50)){ok = 0;} /* cooldown (>200+1000) reopens */
         cum = 0.51;
         if(!cf_alpha_budget_check(cum, br, bx, bti, x_moved, 0.1, 1260, 1000, 0.05, 0.50)) {ok = 0;} /* moved region reopens */
-        /* Verify shared boundary classifier tags edge+drift cells without tagging deep interior */
-        if(cf_classify_boundary_gas(0.10, 0.08, 0.12, 1.0, 0.05, 1.0) != 0) {ok = 0;} /* 0.10+0.12+0.05=0.27 < 1.0 -> interior */
-        if(cf_classify_boundary_gas(0.85, 0.08, 0.12, 1.0, 0.05, 1.0) != 1) {ok = 0;} /* 0.85+0.12+0.05=1.02 >= 1.0 -> boundary */
+        /* Verify collisionless cumulative cap (0.02) actually trips after repeated 0.4% windows */
+        double dm_cum = 0.0, dm_r = 0.0, dm_x[3] = {0.0, 0.0, 0.0};
+        int64_t dm_ti = 0;
+        int dm_accepted = 0;
+        for(int w = 0; w < 10; w++) {
+            if(cf_alpha_budget_check(dm_cum, dm_r, dm_x, dm_ti, x0, 0.1, 100 + w * 10, 1000, 0.004, 0.02)) {
+                dm_cum += 0.004;
+                dm_accepted++;
+            }
+        }
+        if(dm_accepted != 5) {ok = 0;} /* 5 * 0.004 = 0.020 accepted; 6th MUST trip & hold closed! */
+        /* Verify shared boundary classifier handles off-center COM (r_seed=0.92, r_com=0.60 -> boundary!) */
+        if(ml_cf_classify_boundary_gas(0.10, 0.10, 0.08, 0.12, 1.0, 0.05, 1.0) != 0) {ok = 0;}
+        if(ml_cf_classify_boundary_gas(0.85, 0.85, 0.08, 0.12, 1.0, 0.05, 1.0) != 1) {ok = 0;}
+        if(ml_cf_classify_boundary_gas(0.92, 0.60, 0.05, 0.05, 0.5, 0.08, 1.0) != 1) {ok = 0;} /* off-center COM still caught via r_seed! */
     }
 
     int g_ok = 0;

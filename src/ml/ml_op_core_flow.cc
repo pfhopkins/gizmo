@@ -965,16 +965,25 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                     dx_loc[1] = dx_loc[2] = 0.0;
                     dv_loc[1] = dv_loc[2] = 0.0;
                 }
-                double dv_add[3], dv_add_sq = 0.0;
+                double dx_add[3], dv_add[3], dx_add_sq = 0.0, dv_add_sq = 0.0;
                 for(int d = 0; d < 3; d++) {
-                    x1[d] += sig_x * (dx_loc[0] * e1[d] + dx_loc[1] * e2[d] + dx_loc[2] * e3[d]);
+                    dx_add[d] = sig_x * (dx_loc[0] * e1[d] + dx_loc[1] * e2[d] + dx_loc[2] * e3[d]);
                     dv_add[d] = sig_v * (dv_loc[0] * e1[d] + dv_loc[1] * e2[d] + dv_loc[2] * e3[d]);
+                    dx_add_sq += dx_add[d] * dx_add[d];
                     dv_add_sq += dv_add[d] * dv_add[d];
                 }
+                /* Smoothly interpolated OOD position & velocity caps (no discontinuity at any tau_ex):
+                 * dx_cap blends smoothly from 10*h (in-range) -> 0.15*h (far OOD);
+                 * dv_cap blends smoothly from 0.65 (in-range) -> 0.15 (far OOD). */
                 const double vrel_m = sqrt((mi.v[0]-vc0)*(mi.v[0]-vc0) + (mi.v[1]-vc1)*(mi.v[1]-vc1) + (mi.v[2]-vc2)*(mi.v[2]-vc2));
-                const double dv_cap = 0.65 * ml_cf_fmax(vrel_m, ml_cf_fmax(mi.cs, sc.v_sc)) + 1.0e-12;
+                const double dx_cap = (0.15 + (10.0 - 0.15) * w_ood_k) * hi_m + 1.0e-12;
+                const double dv_cap = (0.15 + (0.65 - 0.15) * w_ood_k) * ml_cf_fmax(vrel_m, ml_cf_fmax(mi.cs, sc.v_sc)) + 1.0e-12;
+                const double dx_fac = (dx_add_sq > dx_cap * dx_cap) ? (dx_cap / sqrt(dx_add_sq)) : 1.0;
                 const double dv_fac = (dv_add_sq > dv_cap * dv_cap) ? (dv_cap / sqrt(dv_add_sq)) : 1.0;
-                for(int d = 0; d < 3; d++) {v1[d] += dv_fac * dv_add[d];}
+                for(int d = 0; d < 3; d++) {
+                    x1[d] += dx_fac * dx_add[d];
+                    v1[d] += dv_fac * dv_add[d];
+                }
             }
 
             /* Thermodynamics (SSOT baseline u_base + learned multi-step residual; zero double-cooling!) */
@@ -993,8 +1002,10 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                     ml_eval_forward(th_arch, d_th_par, nullptr, xt, yt, ba, bb);
                     const double tau_ex_t = ml_cf_fmax(0.0, f_th[0] - (na_th.in_mid[0] + na_th.in_half[0]));
                     const double w_ood_t  = 1.0 / (1.0 + 1.5 * tau_ex_t * tau_ex_t);
-                    dxi_u   = ml_cf_clamp(w_ood_t * yt[0] * na_th.y_scale[0], -1.8, 1.8);
-                    dln_rho = ml_cf_clamp(w_ood_t * yt[1] * na_th.y_scale[1], -1.8, 1.8);
+                    /* Smoothly interpolated OOD thermal log-ratio clamp: 1.8 (in-range) -> 0.35 (far OOD) */
+                    const double u_lim    = 0.35 + (1.80 - 0.35) * w_ood_t;
+                    dxi_u   = ml_cf_clamp(w_ood_t * yt[0] * na_th.y_scale[0], -u_lim, u_lim);
+                    dln_rho = ml_cf_clamp(w_ood_t * yt[1] * na_th.y_scale[1], -u_lim, u_lim);
                 }
                 u1   = ml_cf_fmax(meta.u_min, u_base * exp(dxi_u));
                 rho1 = ml_cf_fmax(1.0e-30, mi.rho) * exp(ml_cf_clamp(-div_dt + dln_rho, -2.0, 2.0));
@@ -1345,7 +1356,7 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
     if(!std::isfinite(dE) || std::fabs(dE) > dE_tol * E_ref) {return false;}
     if(!meta.has_gas) {
         /* Pure collisionless pockets: strict tight gate (0.5% Mode 2, 1% Modes 1/3), ZERO velocity
-         * thermostatting, and report |dE|/E_ref so the rolling cumulative budget bounds total drift! */
+         * thermostatting, and report signed dE/E_ref (caller accumulates fabs(alpha) against budget). */
         if(diag_out) {diag_out->alpha = dE / E_ref;}
         return true;
     }
@@ -2181,7 +2192,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             s.cs       = std::sqrt((2.0 / 3.0) * s.u);
             s.dt_loc   = 0.00125;
             s.is_gas   = 1;
-            s.is_bndry = (r + s.h >= 0.55) ? 1 : 0; /* outer 3 shells are boundary gas */
+            s.is_bndry = ml_cf_classify_boundary_gas(r, r, s.h, s.h, 0.0, dt_sg, 0.55);
             s.a_hyd[0] =  0.40 * s.x[0] + 0.05;
             s.a_hyd[1] =  0.30 * s.x[1] - 0.04;
             s.a_hyd[2] = -0.20 * s.x[2] + 0.03;
