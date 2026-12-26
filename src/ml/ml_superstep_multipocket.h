@@ -630,7 +630,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         if(b_cut <= glob_min_in + 1) {continue;}
 
-        const double dt_w = (double)(1LL << b_cut) * All.Timebase_interval;
+        double dt_w = (double)(1LL << b_cut) * All.Timebase_interval;
         MlCfPocketMeta pm{};
         pm.pocket_slot = r;
         pm.cal_epoch   = pc.cal_epoch;
