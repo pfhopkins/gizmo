@@ -8330,21 +8330,21 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     try_open_primary_orbital();
     } /* !g_ss_ctx.window_open */
 
-    /* Stage 4.5 Track B: Unconditional O(N_active) spatial-grid sync (even when all pocket slots are
-     * open or pot_kind != 0) so the drift-padded grid never misses active/inactive motion on skipped steps. */
-    if(All.ComovingIntegrationOn == 0) {
-        ml_ss_mp_coord::cf_spatial_grid_sync_active(n_act);
-    }
-    /* Concurrent geometry-agnostic 3D core-flow multi-pocket discovery & step */
-    if(g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0 &&
-       ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
+    /* Concurrent geometry-agnostic 3D core-flow spatial-grid sync & multi-pocket discovery */
+    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
+       g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
         ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
-        cf_s41.comoving   = (All.ComovingIntegrationOn != 0);
+        cf_s41.comoving   = false;
         cf_s41.any_wakeup = false;
         const bool cf_cfg_ok = ml_ss_mp::stage41_admission_allowed(cf_s41);
-        ml_ss_mp_coord::cf_discover_and_step_pockets(
-            g_ss_ctx.mode, act_bin_by_p.data(), n_act,
-            g_ss_ctx.window_open != 0, g_ss_ctx.open_x_com, g_ss_ctx.open_r_cut, cf_cfg_ok);
+        if(cf_cfg_ok) {
+            ml_ss_mp_coord::cf_spatial_grid_sync_active(n_act);
+            if(ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
+                ml_ss_mp_coord::cf_discover_and_step_pockets(
+                    g_ss_ctx.mode, act_bin_by_p.data(), n_act,
+                    g_ss_ctx.window_open != 0, g_ss_ctx.open_x_com, g_ss_ctx.open_r_cut, cf_cfg_ok);
+            }
+        }
     }
 #endif
 }
@@ -11053,21 +11053,17 @@ void ml_superstep_finalize(void)
 #endif
     ml_op_core_flow_finalize();
     if(ThisTask == 0 && ml_ss_mp_coord::g_cf_max_concurrent > 0) {
-        uint64_t cw = 0, cc = 0, cr = 0, ceb = 0, cei = 0, cav = 0;
-        double crej_ms = 0.0;
+        uint64_t cw = 0, cc = 0, cr = 0, ceb = 0, cei = 0;
         for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
             cw  += ml_ss_mp_coord::g_cf_pockets[r].stat_windows;
             cc  += ml_ss_mp_coord::g_cf_pockets[r].stat_committed;
             cr  += ml_ss_mp_coord::g_cf_pockets[r].stat_rejected;
             ceb += ml_ss_mp_coord::g_cf_pockets[r].stat_ev_bypassed;
             cei += ml_ss_mp_coord::g_cf_pockets[r].stat_ev_interrupted;
-            cav += ml_ss_mp_coord::g_cf_pockets[r].stat_alpha_vetoes;
-            crej_ms += ml_ss_mp_coord::g_cf_pockets[r].stat_reject_eval_ms;
         }
-        printf("ML_SUPERSTEP_MULTIPOCKET summary: max_concurrent=%d cf_win=%llu cf_commit=%llu cf_rej=%llu cf_ev_byp=%llu cf_ev_int=%llu alpha_veto=%llu rej_eval_ms=%.2f\n",
+        printf("ML_SUPERSTEP_MULTIPOCKET summary: max_concurrent=%d cf_win=%llu cf_commit=%llu cf_rej=%llu cf_ev_byp=%llu cf_ev_int=%llu\n",
                ml_ss_mp_coord::g_cf_max_concurrent, (unsigned long long)cw, (unsigned long long)cc,
-               (unsigned long long)cr, (unsigned long long)ceb, (unsigned long long)cei,
-               (unsigned long long)cav, crej_ms);
+               (unsigned long long)cr, (unsigned long long)ceb, (unsigned long long)cei);
         fflush(stdout);
     }
     g_ss_ctx.d_source_mask_ptr.reset();

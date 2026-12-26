@@ -70,7 +70,9 @@ struct CfPocketCtx {
     double                       last_eval_ms = 0.01;
     double                       pending_abs_alpha = 0.0;
     double                       cum_abs_alpha = 0.0;
-    double                       max_abs_alpha = 0.0;
+    double                       alpha_budget_x[3] = {0.0, 0.0, 0.0};
+    double                       alpha_budget_r    = 0.0;
+    int64_t                      alpha_budget_ti   = 0;
     int                          last_jump_bins = 2;
     std::vector<MlCfMemberState> cal_open_states;
 
@@ -81,8 +83,6 @@ struct CfPocketCtx {
     uint64_t stat_ev_bypassed    = 0ULL;
     uint64_t stat_ev_interrupted = 0ULL;
     uint64_t stat_promoted       = 0ULL;
-    uint64_t stat_alpha_vetoes   = 0ULL;
-    double   stat_reject_eval_ms = 0.0;
     int      stat_max_jump       = 0;
 };
 
@@ -387,10 +387,15 @@ static bool cf_register_deploy_regions(int mode)
     return true;
 }
 
+struct CfPendingEventSphere {
+    double x[3];
+    double r;
+};
+
 /* Drift-padded 32^3 intrusive spatial grid for local range queries:
- * Built on topology/layout epoch change, step-skip, discrete-event/wakeup invalidation, or when
- * upper-bound inactive particle drift exceeds one cell width. Between rebuilds, active particles
- * are relinked incrementally every step and queries pad radius by max_drift. */
+ * Built on topology/layout epoch change, step-skip, or when upper-bound inactive drift exceeds
+ * one cell width. Active particles and local discrete-event interaction spheres are relinked
+ * incrementally in O(N_active) without full NumPart scans on small steps. */
 struct CfSpatialGrid {
     static constexpr int G = 32;
     static constexpr int NC = G * G * G;
@@ -407,6 +412,7 @@ struct CfSpatialGrid {
     std::vector<int> prev;
     std::vector<int> next;
     std::vector<int> cell;
+    std::vector<CfPendingEventSphere> pending_ev_spheres;
 
     inline int cell_of_pos(double x, double y, double z) const
     {
@@ -464,6 +470,7 @@ struct CfSpatialGrid {
             ti_built       = (int64_t)All.Ti_Current;
             last_sync_step = cur_step;
             force_rebuild  = false;
+            pending_ev_spheres.clear();
             v_max_loc      = 0.0;
             if(NumPart <= 0) {return;}
 #ifdef BOX_PERIODIC
@@ -505,7 +512,15 @@ struct CfSpatialGrid {
             v_max_loc = std::sqrt(v2_max);
             return;
         }
-        /* Incremental O(N_active) relink for active particles whose bucket changed */
+        /* Incremental O(N_active) relink for active particles and any local discrete-event spheres */
+        if(!pending_ev_spheres.empty()) {
+            std::vector<int> touched;
+            for(const auto &sp : pending_ev_spheres) {
+                for_each_in_range(sp.x, sp.r, [&](int j) {touched.push_back(j);});
+            }
+            pending_ev_spheres.clear();
+            for(int j : touched) {relink_one(j);}
+        }
         if(cur_step != last_sync_step) {
             for(int k = 0; k < n_act; k++) {
                 relink_one(ActiveParticleList[(size_t)k]);
@@ -556,11 +571,6 @@ struct CfSpatialGrid {
 };
 
 static CfSpatialGrid g_cf_spatial_grid;
-
-static void cf_spatial_grid_invalidate(void)
-{
-    g_cf_spatial_grid.force_rebuild = true;
-}
 
 static void cf_spatial_grid_sync_active(int n_act)
 {
@@ -740,6 +750,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         int loc_s_act[N_RCAND] = {0}, loc_s_inact[N_RCAND] = {0};
         int loc_s_min_in[N_RCAND], loc_s_min_col[N_RCAND];
+        double loc_s_hcol_max[N_RCAND] = {0.0};
         for(int s = 0; s < N_RCAND; s++) {loc_s_min_in[s] = TIMEBINS; loc_s_min_col[s] = TIMEBINS;}
         g_cf_spatial_grid.for_each_in_range(seed_x, 2.5 * r_max_allowed, [&](int i) {
             if(!(P[i].Mass > 0.0)) {return;}
@@ -749,6 +760,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             if(r_i > 2.5 * r_max_allowed) {return;}
             const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
             const bool is_act = (act_bin_by_p[i] >= 0);
+            const double h_i_kr = (P[i].Type == 0) ? std::max((double)P[i].KernelRadius, 2.0 * (double)P[i].Get_Particle_Size()) : 0.0;
             for(int s = 0; s < N_RCAND; s++) {
                 if(r_i <= r_cands[s]) {
                     if(is_act) {
@@ -759,15 +771,18 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     }
                 } else if(r_i <= 2.5 * r_cands[s]) {
                     if(b < loc_s_min_col[s]) {loc_s_min_col[s] = b;}
+                    if(h_i_kr > loc_s_hcol_max[s]) {loc_s_hcol_max[s] = h_i_kr;}
                 }
             }
         });
         int glob_s_act[N_RCAND] = {0}, glob_s_inact[N_RCAND] = {0};
         int glob_s_min_in[N_RCAND], glob_s_min_col[N_RCAND];
-        MPI_Allreduce(loc_s_act,     glob_s_act,     N_RCAND, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_inact,   glob_s_inact,   N_RCAND, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_min_in,  glob_s_min_in,  N_RCAND, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_s_min_col, glob_s_min_col, N_RCAND, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        double glob_s_hcol_max[N_RCAND] = {0.0};
+        MPI_Allreduce(loc_s_act,      glob_s_act,      N_RCAND, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_inact,    glob_s_inact,    N_RCAND, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_min_in,   glob_s_min_in,   N_RCAND, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_min_col,  glob_s_min_col,  N_RCAND, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_hcol_max, glob_s_hcol_max, N_RCAND, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
         int best_s = -1, best_jump = 1;
         for(int s = 0; s < N_RCAND; s++) {
@@ -781,6 +796,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             continue;
         }
         const double r_cut = r_cands[best_s];
+        const double h_collar_max = glob_s_hcol_max[best_s];
         const int glob_min_col_best = (glob_s_min_col[best_s] < TIMEBINS) ? glob_s_min_col[best_s] : glob_max_b;
 
         /* Gather pocket member indices & COM moments inside chosen r_cut via O(M_pocket) spatial query */
@@ -855,10 +871,34 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         std::vector<MlCfMemberState> loc_states(loc_idx.size());
         std::vector<MlParticleKey>   loc_keys(loc_idx.size());
+        double loc_vmax_mem = 0.0;
         for(size_t k = 0; k < loc_idx.size(); k++) {
             cf_build_member_state(loc_idx[k], act_bin_by_p, loc_states[k]);
             loc_keys[k] = loc_states[k].key;
+            const double dvx = loc_states[k].v[0] - pm.v_com[0];
+            const double dvy = loc_states[k].v[1] - pm.v_com[1];
+            const double dvz = loc_states[k].v[2] - pm.v_com[2];
+            const double vm = std::sqrt(dvx*dvx + dvy*dvy + dvz*dvz);
+            if(vm > loc_vmax_mem) {loc_vmax_mem = vm;}
         }
+        double glob_vmax_mem = 0.0;
+        MPI_Allreduce(&loc_vmax_mem, &glob_vmax_mem, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        /* Tag exterior-facing boundary gas cells using actual KernelRadius, max exterior collar
+         * kernel radius, and window drift reach so no cross-boundary hydro neighbor is missed. */
+        auto mark_bndry_for_dt = [&](double dt_win) {
+            const double drift_pad = glob_vmax_mem * dt_win;
+            for(size_t k = 0; k < loc_idx.size(); k++) {
+                if(!loc_states[k].is_gas) {loc_states[k].is_bndry = 0; continue;}
+                double dx = loc_states[k].x[0] - pm.x_com[0];
+                double dy = loc_states[k].x[1] - pm.x_com[1];
+                double dz = loc_states[k].x[2] - pm.x_com[2];
+                cf_wrap_delta(dx, dy, dz);
+                const double r_com = std::sqrt(dx*dx + dy*dy + dz*dz);
+                const double H_i   = std::max((double)P[loc_idx[k]].KernelRadius, 2.0 * loc_states[k].h);
+                loc_states[k].is_bndry = (r_com + std::max(2.0 * H_i, h_collar_max) + drift_pad >= r_cut) ? 1 : 0;
+            }
+        };
+        mark_bndry_for_dt(dt_w);
 
         /* Mode 1: collective readiness agreement across all ranks BEFORE branching between
          * calibration/wait and collective proposal (prevents rank-local lease-failure MPI mismatch!). */
@@ -930,6 +970,18 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_txn_id    = pc.next_txn_id++;
         pc.proposed_out.assign(loc_idx.size(), MlCfMemberOut{});
 
+        /* Reset rolling cumulative |alpha| budget for ALL modes when a pocket moves to a new region
+         * or after 10 super-step timescales so classical controls are never permanently disabled. */
+        const bool pocket_moved = (pc.alpha_budget_r <= 0.0) ||
+                                  (cf_wrapped_dist(pm.x_com, pc.alpha_budget_x) > 0.5 * std::max(r_cut, pc.alpha_budget_r));
+        const bool budget_aged  = ((int64_t)All.Ti_Current - pc.alpha_budget_ti) > (10LL * (1LL << b_cut));
+        if(pocket_moved || budget_aged) {
+            pc.cum_abs_alpha   = 0.0;
+            pc.alpha_budget_r  = r_cut;
+            pc.alpha_budget_ti = (int64_t)All.Ti_Current;
+            for(int d = 0; d < 3; d++) {pc.alpha_budget_x[d] = pm.x_com[d];}
+        }
+
         const auto t_prop_loop0 = std::chrono::steady_clock::now();
         bool prop_ok = false;
         bool hit_alpha_budget = false;
@@ -938,6 +990,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         double dt_try = dt_w;
         for(int attempt = 0; attempt < 5 && b_try >= glob_min_in + 2; attempt++) {
             dt_try = (double)(1LL << b_try) * All.Timebase_interval;
+            mark_bndry_for_dt(dt_try);
             eval_cool_baseline(dt_try);
             double ev_ms_try = 0.0, abs_a_try = 0.0;
             const bool ok_try = ml_op_core_flow_propose_collective(
@@ -947,15 +1000,16 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pm.has_gas ? loc_duc.data() : nullptr,
                 pc.proposed_out.data(), &ev_ms_try, &abs_a_try);
             if(ok_try) {
-                /* Per-pocket cumulative energy-rescale budget: fail closed if cumulative |alpha| > 0.50 */
-                if(pc.cum_abs_alpha + abs_a_try > 0.50) {
+                double glob_abs_a = 0.0;
+                MPI_Allreduce(&abs_a_try, &glob_abs_a, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+                /* Collective rolling cumulative energy-rescale budget (|alpha| <= 0.50 per epoch) */
+                if(pc.cum_abs_alpha + glob_abs_a > 0.50) {
                     hit_alpha_budget = true;
-                    pc.stat_alpha_vetoes++;
-                } else {
-                    prop_ok = true;
-                    accepted_abs_alpha = abs_a_try;
                     break;
                 }
+                prop_ok = true;
+                accepted_abs_alpha = glob_abs_a;
+                break;
             }
             b_try--;
         }
@@ -963,10 +1017,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             std::chrono::steady_clock::now() - t_prop_loop0).count();
         if(!prop_ok) {
             pc.stat_rejected++;
-            pc.stat_reject_eval_ms += ev_ms_tot;
-            if(hit_alpha_budget && mode == 1) {
-                pc.cal_epoch++;
-                pc.cum_abs_alpha = 0.0;
+            if(hit_alpha_budget) {
+                if(mode == 1) {pc.cal_epoch++;}
+                pc.cum_abs_alpha   = 0.0;
+                pc.alpha_budget_ti = (int64_t)All.Ti_Current;
             }
             continue;
         }
@@ -1046,9 +1100,27 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
  * pocket(s) while leaving all other open pockets completely undisturbed! */
 static void cf_before_discrete_event(int event_kind)
 {
-    /* Any discrete feedback, accretion, or star-formation event can modify inactive particle
-     * velocities; invalidate the spatial-grid drift bound unconditionally so the next step rebuilds. */
-    if(event_kind != ML_SS_EVENT_RT_INJECT) {cf_spatial_grid_invalidate();}
+    /* Record local O(N_active_sources) interaction spheres for discrete events that can modify
+     * inactive neighbor velocities so the next sync_active relinks only touched particles
+     * (SINK_SPAWN triggers rearrange_particle_sequence/topo_ep rebuild automatically). */
+    if(event_kind != ML_SS_EVENT_RT_INJECT && event_kind != ML_SS_EVENT_SINK_SPAWN &&
+       g_cf_spatial_grid.built_n > 0 && !g_cf_spatial_grid.force_rebuild) {
+        for(int i : ActiveParticleList) {
+            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+            bool is_src = false;
+            if(event_kind == ML_SS_EVENT_MECH_FB || event_kind == ML_SS_EVENT_LOCAL_FB) {is_src = (P[i].Type == 4);}
+            else if(event_kind == ML_SS_EVENT_SINK_SWALLOW) {is_src = (P[i].Type == 5);}
+            else if(event_kind == ML_SS_EVENT_STARFORM)     {is_src = (P[i].Type == 0);}
+            if(!is_src) {continue;}
+            if(g_cf_spatial_grid.pending_ev_spheres.size() >= 64u) {
+                g_cf_spatial_grid.pending_ev_spheres.clear();
+                g_cf_spatial_grid.force_rebuild = true;
+                break;
+            }
+            const double r_ev = 2.0 * std::max((double)P[i].KernelRadius, (double)ForceSoftening_KernelRadius(i));
+            g_cf_spatial_grid.pending_ev_spheres.push_back({{P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]}, r_ev});
+        }
+    }
     if(g_cf_open_count == 0) {return;}
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
@@ -1090,7 +1162,6 @@ static void cf_before_discrete_event(int event_kind)
 
 static void cf_intercept_core_wakeups(void)
 {
-    if(NeedToWakeupParticles_local != 0) {cf_spatial_grid_invalidate();}
     if(g_cf_open_count == 0) {return;}
     bool any_rb = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -1162,7 +1233,6 @@ static void cf_close_due_windows(void)
         }
         if(committed) {
             pc.cum_abs_alpha += pc.pending_abs_alpha;
-            if(pc.pending_abs_alpha > pc.max_abs_alpha) {pc.max_abs_alpha = pc.pending_abs_alpha;}
         }
         if(pc.is_closing_supp.size() < (size_t)NumPart) {pc.is_closing_supp.resize((size_t)NumPart, 0u);}
         for(int idx : pc.member_indices) {

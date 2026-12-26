@@ -57,12 +57,13 @@ struct MlCfMemberState {
     double rho       = 0.0;
     double u         = 0.0;
     double h         = 0.0;
-    double eps_grav  = 0.0; /* gravitational Plummer-equivalent softening (ForceSoftening_KernelRadius/2.8); <=0 falls back to h */
+    double eps_grav  = 0.0; /* Plummer-equivalent gravity softening; <=0 falls back to h in kernels (cf_build_member_state sets ForceSoftening_KernelRadius/2.8) */
     double dtu_hyd   = 0.0;
     double cs        = 0.0;
     double Z_met     = 0.0;
     double dt_loc    = 0.0;
     int    is_gas    = 0;
+    int    is_bndry  = 0; /* 1 if gas member lies within exterior hydro-neighbor + drift reach of pocket boundary */
 };
 
 /* Per-member proposed endpoint state returned by ml_op_core_flow_propose_collective(). */
@@ -138,9 +139,7 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
                                         double *abs_alpha_out = nullptr);
 
 void ml_op_core_flow_get_stats(uint64_t *calls, uint64_t *cals, uint64_t *async_subs,
-                               double *train_ms, double *eval_ms,
-                               double *max_alpha_out = nullptr,
-                               double *sum_alpha_out = nullptr);
+                               double *train_ms, double *eval_ms);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool ml_op_core_flow_self_test_all(MPI_Comm comm);
