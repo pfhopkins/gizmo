@@ -557,11 +557,15 @@ static void cr_compute_schur_kappa_local(struct particle_data &p_tmp,
 #ifdef CRFLUID_EVOLVE_SPECTRUM
 /* Refresh CellP[i].Flux_Number_to_Energy_Correction_Factor[b] after commit using the
  * unified spectral-slope helper matching CosmicRay_Update_DriftKick. */
-static void cr_refresh_flux_n_over_e_factor_local(int i)
+static void cr_refresh_flux_n_over_e_factor_local(int i, const double *beta_bins_in = nullptr)
 {
-    double beta_bins[N_CR_PARTICLE_BINS];
-    for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
-        beta_bins[kb] = (double)return_CRbin_beta_factor(-1, kb, CellP);
+    double beta_local[N_CR_PARTICLE_BINS];
+    const double *beta_bins = beta_bins_in;
+    if(beta_bins == nullptr) {
+        for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
+            beta_local[kb] = (double)return_CRbin_beta_factor(-1, kb, CellP);
+        }
+        beta_bins = beta_local;
     }
     const double v_A_gas = std::max(0.0, (double)Get_Gas_ion_Alfven_speed_i(i, P, CellP));
     for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
@@ -859,6 +863,9 @@ static bool cr_build_core_csr(const std::vector<CrGasWire> &core_w,
     };
 
     std::vector<std::vector<CrImplicitCsrEdge>> adj((size_t)n_core);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 32) if(n_core >= 64)
+#endif
     for(int i = 0; i < n_core; i++) {
         auto &row = adj[(size_t)i];
         row.reserve(40);
@@ -1055,9 +1062,13 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             h_rmax(b) = 0.0;
 #endif
         }
+        int any_no_b = 0;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) reduction(|:any_no_b) if(n_core >= 256)
+#endif
         for(int i = 0; i < n_core; i++) {
             const CrGasWire &w = core_w[(size_t)i];
-            if(!w.has_b) { all_have_b = false; }
+            if(!w.has_b) { any_no_b = 1; }
             h_cells(i) = {w.mass / std::max(1.0e-30, w.density), {w.bhat[0], w.bhat[1], w.bhat[2]}, w.has_b};
             for(int b = 0; b < n_bins; b++) {
                 const size_t idx = (size_t)b * (size_t)n_core + (size_t)i;
@@ -1065,6 +1076,12 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 h_fne(idx)    = (w.f_ne[b] > 0.0 && std::isfinite(w.f_ne[b])) ? w.f_ne[b] : 1.0;
                 h_E_init(idx) = w.cr_e[b];
                 h_N_init(idx) = w.cr_n[b];
+            }
+        }
+        if(any_no_b) { all_have_b = false; }
+        for(int i = 0; i < n_core; i++) {
+            const CrGasWire &w = core_w[(size_t)i];
+            for(int b = 0; b < n_bins; b++) {
                 if(w.cr_e[b] > bin_e_scale[b]) { bin_e_scale[b] = w.cr_e[b]; }
                 if(w.cr_n[b] > bin_n_scale[b]) { bin_n_scale[b] = w.cr_n[b]; }
             }
@@ -1084,6 +1101,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
         Kokkos::deep_copy(exec, d_roff, h_roff);
         if(n_edges > 0) {
             auto h_edges = Kokkos::create_mirror_view(d_edges);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n_edges >= 4096)
+#endif
             for(int e = 0; e < n_edges; e++) { h_edges(e) = edges[(size_t)e]; }
             Kokkos::deep_copy(exec, d_edges, h_edges);
         }
@@ -1108,6 +1128,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     if(use_scalar_csr) {
         std::vector<CrParEdge> par_edges((size_t)n_edges);
         std::vector<double>    wbsum((size_t)n_core, 0.0);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n_core >= 256)
+#endif
         for(int i = 0; i < n_core; i++) {
             const double *bi = core_w[(size_t)i].bhat;
             double sw = 0.0;
@@ -1126,6 +1149,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
         Kokkos::deep_copy(exec, d_wbsum, h_wbsum);
         if(n_edges > 0) {
             auto h_pe = Kokkos::create_mirror_view(d_par_edges);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n_edges >= 4096)
+#endif
             for(int e = 0; e < n_edges; e++) { h_pe(e) = par_edges[(size_t)e]; }
             Kokkos::deep_copy(exec, d_par_edges, h_pe);
         }
@@ -2820,150 +2846,287 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             }
             if(n_surv_pcg == 0) { break; }
 
-            /* Fused final q* = W D u* + Team-per-Bin Jacobi coupled E+N donor positivity limiter */
-            Kokkos::parallel_for("cr_imp_fused_donor_commit", tp_pcg,
-                KOKKOS_LAMBDA(const CrTeamMember &tm) {
-                    const int b = tm.league_rank();
-                    if(!d_bin_act(b)) { return; }
-                    const int off = b * n_core;
-                    CrScratchD sh_d(tm.team_scratch(0), 10);
-                    CrScratchI sh_i(tm.team_scratch(0), 4);
-                    (void)sh_d;
+            /* Fused final q* = W D u* + Team-per-Bin Jacobi coupled E+N donor positivity limiter.
+             * Uses pre-projected 24-byte scalar field-aligned CSR (d_par_edges / d_qs) when all
+             * cells have B != 0 (algebraically exact, ~2.5x less HBM traffic) while also populating
+             * d_q(idx) = qs * bhat for downstream M1 flux reconstruction. */
+            if(use_scalar_csr) {
+                Kokkos::parallel_for("cr_imp_fused_donor_commit_par", tp_pcg,
+                    KOKKOS_LAMBDA(const CrTeamMember &tm) {
+                        const int b = tm.league_rank();
+                        if(!d_bin_act(b)) { return; }
+                        const int off = b * n_core;
+                        CrScratchD sh_d(tm.team_scratch(0), 10);
+                        CrScratchI sh_i(tm.team_scratch(0), 4);
+                        (void)sh_d;
 
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
-                        [&](const int i) {
-                            const int idx = off + i;
-                            const double ui = d_u(idx);
-                            CrImplicitVec3d g{0.0, 0.0, 0.0};
-                            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                                const CrImplicitCsrEdge ed = d_edges(e);
-                                const double du = d_u(off + ed.j) - ui;
-                                g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
-                            }
-                            d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
-                            d_s(idx) = 1.0; d_s_next(idx) = 1.0;
-                            const double e_i0 = d_E(idx), n_i0 = d_N(idx);
-                            double r_i0 = (e_i0 > 0.0 && n_i0 > 0.0) ? (d_fne(idx) * (n_i0 / e_i0)) : 0.0;
-                            if(r_i0 > 0.0 && d_rmax(b) > 0.0) {
-                                if(r_i0 < d_rmin(b)) { r_i0 = d_rmin(b); }
-                                if(r_i0 > d_rmax(b)) { r_i0 = d_rmax(b); }
-                            }
-                            d_rmix(idx) = r_i0; d_rmix_next(idx) = r_i0;
-                        });
-                    if(tm.team_rank() == 0) { sh_i(0) = 0; }
-                    tm.team_barrier();
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
+                            [&](const int i) {
+                                const int idx = off + i;
+                                const double ui = d_u(idx);
+                                double gb = 0.0;
+                                for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                    const CrParEdge ed = d_par_edges(e);
+                                    gb += ed.wb_ij * (d_u(off + ed.j) - ui);
+                                }
+                                const CrImplicitCellDev ci = d_cells(i);
+                                const double qsi = ci.vol * d_kap(idx) * gb;
+                                d_qs(idx) = qsi;
+                                d_q(idx)  = {qsi * ci.bhat.x, qsi * ci.bhat.y, qsi * ci.bhat.z};
+                                d_s(idx) = 1.0; d_s_next(idx) = 1.0;
+                                const double e_i0 = d_E(idx), n_i0 = d_N(idx);
+                                double r_i0 = (e_i0 > 0.0 && n_i0 > 0.0) ? (d_fne(idx) * (n_i0 / e_i0)) : 0.0;
+                                if(r_i0 > 0.0 && d_rmax(b) > 0.0) {
+                                    if(r_i0 < d_rmin(b)) { r_i0 = d_rmin(b); }
+                                    if(r_i0 > d_rmax(b)) { r_i0 = d_rmax(b); }
+                                }
+                                d_rmix(idx) = r_i0; d_rmix_next(idx) = r_i0;
+                            });
+                        if(tm.team_rank() == 0) { sh_i(0) = 0; }
+                        tm.team_barrier();
 
-                    for(int pass = 0; pass < CR_IMP_MAX_DONOR_PASS; pass++) {
-                        int changed = 0;
+                        for(int pass = 0; pass < CR_IMP_MAX_DONOR_PASS; pass++) {
+                            int changed = 0;
+                            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
+                                [&](const int i, int &chg) {
+                                    const int idx = off + i;
+                                    const double qi = d_qs(idx);
+                                    const double avail_e = (d_E(idx) > 0.0) ? d_E(idx) : 0.0;
+                                    const double avail_n = (d_N(idx) > 0.0) ? d_N(idx) : 0.0;
+                                    double out_e_raw = 0.0, in_e_sc = 0.0, in_n_sc = 0.0;
+                                    for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                        const CrParEdge ed = d_par_edges(e);
+                                        const int j = ed.j;
+                                        const double phi_ij = ed.wb_ij * qi - ed.wb_ji * d_qs(off + j);
+                                        const double dE = dt_step * phi_ij;
+                                        if(dE < 0.0) {
+                                            out_e_raw += (-dE);
+                                        } else {
+                                            const double dE_in = d_s(off + j) * dE;
+                                            in_e_sc += dE_in;
+                                            in_n_sc += dE_in * d_rmix(off + j);
+                                        }
+                                    }
+                                    const double tot_e = avail_e + in_e_sc;
+                                    const double tot_n = avail_n + in_n_sc;
+                                    const double s_old = d_s(idx);
+                                    const double fne_i = d_fne(idx);
+                                    const double s_out_e = s_old * out_e_raw;
+                                    const double e_est = (tot_e > s_out_e) ? (tot_e - s_out_e) : 0.0;
+                                    const double denom_r = e_est + fne_i * s_out_e;
+                                    const double r_old = d_rmix(idx);
+                                    double r_new = (denom_r > 0.0 && tot_n > 0.0) ? (fne_i * tot_n / denom_r) : 0.0;
+                                    if(r_new > 0.0 && d_rmax(b) > 0.0) {
+                                        if(r_new < d_rmin(b)) { r_new = d_rmin(b); }
+                                        if(r_new > d_rmax(b)) { r_new = d_rmax(b); }
+                                    }
+                                    double s_new = s_old;
+                                    const double budget_e = 0.9999 * tot_e;
+                                    if(out_e_raw > 0.0 && s_new * out_e_raw > budget_e) {
+                                        const double req_e = budget_e / out_e_raw;
+                                        if(req_e < s_new) { s_new = (req_e > 0.0) ? req_e : 0.0; }
+                                    }
+                                    const double out_n_raw = out_e_raw * r_new;
+                                    const double budget_n = 0.9999 * tot_n;
+                                    if(out_n_raw > 0.0 && s_new * out_n_raw > budget_n) {
+                                        const double req_n = budget_n / out_n_raw;
+                                        if(req_n < s_new) { s_new = (req_n > 0.0) ? req_n : 0.0; }
+                                    }
+                                    const double r_scale = (r_old > r_new) ? r_old : r_new;
+                                    if(s_new < s_old * (1.0 - 1.0e-8) || (s_old > 0.0 && s_new == 0.0) ||
+                                       fabs(r_new - r_old) > 1.0e-5 * r_scale + 1.0e-30) {
+                                        chg += 1;
+                                    }
+                                    d_s_next(idx)    = s_new;
+                                    d_rmix_next(idx) = r_new;
+                                }, changed);
+                            tm.team_barrier();
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
+                                [&](const int i) {
+                                    d_s(off + i)    = d_s_next(off + i);
+                                    d_rmix(off + i) = d_rmix_next(off + i);
+                                });
+                            if(tm.team_rank() == 0 && changed == 0) { sh_i(0) = 1; }
+                            tm.team_barrier();
+                            if(sh_i(0)) { break; }
+                        }
+
+                        double s_lost = 0.0, s_raw = 0.0;
                         Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                            [&](const int i, int &chg) {
+                            [&](const int i, double &acc_lost) {
+                                const int idx = off + i;
+                                const double qi = d_qs(idx);
+                                const double si = d_s(idx);
+                                const double ratio_i = d_rmix(idx);
+                                double dE_tot = 0.0, dN_tot = 0.0, raw_out = 0.0, lost_out = 0.0;
+                                for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                    const CrParEdge ed = d_par_edges(e);
+                                    const int j = ed.j;
+                                    const double phi_ij = ed.wb_ij * qi - ed.wb_ji * d_qs(off + j);
+                                    const double dE_raw = dt_step * phi_ij;
+                                    double dE_ij = 0.0, dN_ij = 0.0;
+                                    if(dE_raw >= 0.0) {
+                                        const double sj = d_s(off + j);
+                                        dE_ij = sj * dE_raw;
+                                        dN_ij = dE_ij * d_rmix(off + j);
+                                    } else {
+                                        dE_ij = si * dE_raw;
+                                        dN_ij = dE_ij * ratio_i;
+                                        raw_out  += (-dE_raw);
+                                        lost_out += (1.0 - si) * (-dE_raw);
+                                    }
+                                    dE_tot += dE_ij;
+                                    dN_tot += dN_ij;
+                                }
+                                d_dE(idx) = dE_tot; d_dN(idx) = dN_tot; d_p(idx) = raw_out;
+                                acc_lost += lost_out;
+                            }, s_lost);
+                        Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
+                            [&](const int i, double &acc_raw) { acc_raw += d_p(off + i); }, s_raw);
+                        if(tm.team_rank() == 0) {
+                            d_donor_ok(b) = sh_i(0); d_r2(b) = s_lost; d_b2(b) = s_raw;
+                        }
+                    });
+            } else {
+                Kokkos::parallel_for("cr_imp_fused_donor_commit", tp_pcg,
+                    KOKKOS_LAMBDA(const CrTeamMember &tm) {
+                        const int b = tm.league_rank();
+                        if(!d_bin_act(b)) { return; }
+                        const int off = b * n_core;
+                        CrScratchD sh_d(tm.team_scratch(0), 10);
+                        CrScratchI sh_i(tm.team_scratch(0), 4);
+                        (void)sh_d;
+
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
+                            [&](const int i) {
+                                const int idx = off + i;
+                                const double ui = d_u(idx);
+                                CrImplicitVec3d g{0.0, 0.0, 0.0};
+                                for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                    const CrImplicitCsrEdge ed = d_edges(e);
+                                    const double du = d_u(off + ed.j) - ui;
+                                    g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
+                                }
+                                d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
+                                d_s(idx) = 1.0; d_s_next(idx) = 1.0;
+                                const double e_i0 = d_E(idx), n_i0 = d_N(idx);
+                                double r_i0 = (e_i0 > 0.0 && n_i0 > 0.0) ? (d_fne(idx) * (n_i0 / e_i0)) : 0.0;
+                                if(r_i0 > 0.0 && d_rmax(b) > 0.0) {
+                                    if(r_i0 < d_rmin(b)) { r_i0 = d_rmin(b); }
+                                    if(r_i0 > d_rmax(b)) { r_i0 = d_rmax(b); }
+                                }
+                                d_rmix(idx) = r_i0; d_rmix_next(idx) = r_i0;
+                            });
+                        if(tm.team_rank() == 0) { sh_i(0) = 0; }
+                        tm.team_barrier();
+
+                        for(int pass = 0; pass < CR_IMP_MAX_DONOR_PASS; pass++) {
+                            int changed = 0;
+                            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
+                                [&](const int i, int &chg) {
+                                    const int idx = off + i;
+                                    const CrImplicitVec3d qi = d_q(idx);
+                                    const double avail_e = (d_E(idx) > 0.0) ? d_E(idx) : 0.0;
+                                    const double avail_n = (d_N(idx) > 0.0) ? d_N(idx) : 0.0;
+                                    double out_e_raw = 0.0, in_e_sc = 0.0, in_n_sc = 0.0;
+                                    for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                                        const CrImplicitCsrEdge ed = d_edges(e);
+                                        const int j = ed.j;
+                                        const CrImplicitVec3d qj = d_q(off + j);
+                                        const double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
+                                                            - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
+                                        const double dE = dt_step * phi_ij;
+                                        if(dE < 0.0) {
+                                            out_e_raw += (-dE);
+                                        } else {
+                                            const double dE_in = d_s(off + j) * dE;
+                                            in_e_sc += dE_in;
+                                            in_n_sc += dE_in * d_rmix(off + j);
+                                        }
+                                    }
+                                    const double tot_e = avail_e + in_e_sc;
+                                    const double tot_n = avail_n + in_n_sc;
+                                    const double s_old = d_s(idx);
+                                    const double fne_i = d_fne(idx);
+                                    const double s_out_e = s_old * out_e_raw;
+                                    const double e_est = (tot_e > s_out_e) ? (tot_e - s_out_e) : 0.0;
+                                    const double denom_r = e_est + fne_i * s_out_e;
+                                    const double r_old = d_rmix(idx);
+                                    double r_new = (denom_r > 0.0 && tot_n > 0.0) ? (fne_i * tot_n / denom_r) : 0.0;
+                                    if(r_new > 0.0 && d_rmax(b) > 0.0) {
+                                        if(r_new < d_rmin(b)) { r_new = d_rmin(b); }
+                                        if(r_new > d_rmax(b)) { r_new = d_rmax(b); }
+                                    }
+                                    double s_new = s_old;
+                                    const double budget_e = 0.9999 * tot_e;
+                                    if(out_e_raw > 0.0 && s_new * out_e_raw > budget_e) {
+                                        const double req_e = budget_e / out_e_raw;
+                                        if(req_e < s_new) { s_new = (req_e > 0.0) ? req_e : 0.0; }
+                                    }
+                                    const double out_n_raw = out_e_raw * r_new;
+                                    const double budget_n = 0.9999 * tot_n;
+                                    if(out_n_raw > 0.0 && s_new * out_n_raw > budget_n) {
+                                        const double req_n = budget_n / out_n_raw;
+                                        if(req_n < s_new) { s_new = (req_n > 0.0) ? req_n : 0.0; }
+                                    }
+                                    const double r_scale = (r_old > r_new) ? r_old : r_new;
+                                    if(s_new < s_old * (1.0 - 1.0e-8) || (s_old > 0.0 && s_new == 0.0) ||
+                                       fabs(r_new - r_old) > 1.0e-5 * r_scale + 1.0e-30) {
+                                        chg += 1;
+                                    }
+                                    d_s_next(idx)    = s_new;
+                                    d_rmix_next(idx) = r_new;
+                                }, changed);
+                            tm.team_barrier();
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
+                                [&](const int i) {
+                                    d_s(off + i)    = d_s_next(off + i);
+                                    d_rmix(off + i) = d_rmix_next(off + i);
+                                });
+                            if(tm.team_rank() == 0 && changed == 0) { sh_i(0) = 1; }
+                            tm.team_barrier();
+                            if(sh_i(0)) { break; }
+                        }
+
+                        double s_lost = 0.0, s_raw = 0.0;
+                        Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
+                            [&](const int i, double &acc_lost) {
                                 const int idx = off + i;
                                 const CrImplicitVec3d qi = d_q(idx);
-                                const double avail_e = (d_E(idx) > 0.0) ? d_E(idx) : 0.0;
-                                const double avail_n = (d_N(idx) > 0.0) ? d_N(idx) : 0.0;
-                                double out_e_raw = 0.0, in_e_sc = 0.0, in_n_sc = 0.0;
+                                const double si = d_s(idx);
+                                const double ratio_i = d_rmix(idx);
+                                double dE_tot = 0.0, dN_tot = 0.0, raw_out = 0.0, lost_out = 0.0;
                                 for(int e = d_roff(i); e < d_roff(i + 1); e++) {
                                     const CrImplicitCsrEdge ed = d_edges(e);
                                     const int j = ed.j;
                                     const CrImplicitVec3d qj = d_q(off + j);
                                     const double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
                                                         - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
-                                    const double dE = dt_step * phi_ij;
-                                    if(dE < 0.0) {
-                                        out_e_raw += (-dE);
+                                    const double dE_raw = dt_step * phi_ij;
+                                    double dE_ij = 0.0, dN_ij = 0.0;
+                                    if(dE_raw >= 0.0) {
+                                        const double sj = d_s(off + j);
+                                        dE_ij = sj * dE_raw;
+                                        dN_ij = dE_ij * d_rmix(off + j);
                                     } else {
-                                        const double dE_in = d_s(off + j) * dE;
-                                        in_e_sc += dE_in;
-                                        in_n_sc += dE_in * d_rmix(off + j);
+                                        dE_ij = si * dE_raw;
+                                        dN_ij = dE_ij * ratio_i;
+                                        raw_out  += (-dE_raw);
+                                        lost_out += (1.0 - si) * (-dE_raw);
                                     }
+                                    dE_tot += dE_ij;
+                                    dN_tot += dN_ij;
                                 }
-                                /* Exact implicit Backward-Euler upwind N/E mixing ratio incorporating
-                                 * native Flux_Number_to_Energy_Correction_Factor d_fne(idx) clamped to
-                                 * bin rigidity bounds [d_rmin(b), d_rmax(b)] (CR_return_flux_number_to_energy_ratio):
-                                 * r_i = f_ne_i * (N_i^0 + sum_in F_ji r_j) / (E_i^* + f_ne_i * S_out_i).
-                                 * Preserves exact conservation of E & N and strict positivity of N_i^*. */
-                                const double tot_e = avail_e + in_e_sc;
-                                const double tot_n = avail_n + in_n_sc;
-                                const double s_old = d_s(idx);
-                                const double fne_i = d_fne(idx);
-                                const double s_out_e = s_old * out_e_raw;
-                                const double e_est = (tot_e > s_out_e) ? (tot_e - s_out_e) : 0.0;
-                                const double denom_r = e_est + fne_i * s_out_e;
-                                const double r_old = d_rmix(idx);
-                                double r_new = (denom_r > 0.0 && tot_n > 0.0) ? (fne_i * tot_n / denom_r) : 0.0;
-                                if(r_new > 0.0 && d_rmax(b) > 0.0) {
-                                    if(r_new < d_rmin(b)) { r_new = d_rmin(b); }
-                                    if(r_new > d_rmax(b)) { r_new = d_rmax(b); }
-                                }
-                                double s_new = s_old;
-                                const double budget_e = 0.9999 * tot_e;
-                                if(out_e_raw > 0.0 && s_new * out_e_raw > budget_e) {
-                                    const double req_e = budget_e / out_e_raw;
-                                    if(req_e < s_new) { s_new = (req_e > 0.0) ? req_e : 0.0; }
-                                }
-                                const double out_n_raw = out_e_raw * r_new;
-                                const double budget_n = 0.9999 * tot_n;
-                                if(out_n_raw > 0.0 && s_new * out_n_raw > budget_n) {
-                                    const double req_n = budget_n / out_n_raw;
-                                    if(req_n < s_new) { s_new = (req_n > 0.0) ? req_n : 0.0; }
-                                }
-                                const double r_scale = (r_old > r_new) ? r_old : r_new;
-                                if(s_new < s_old * (1.0 - 1.0e-8) || (s_old > 0.0 && s_new == 0.0) ||
-                                   fabs(r_new - r_old) > 1.0e-5 * r_scale + 1.0e-30) {
-                                    chg += 1;
-                                }
-                                d_s_next(idx)    = s_new;
-                                d_rmix_next(idx) = r_new;
-                            }, changed);
-                        tm.team_barrier();
-                        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
-                            [&](const int i) {
-                                d_s(off + i)    = d_s_next(off + i);
-                                d_rmix(off + i) = d_rmix_next(off + i);
-                            });
-                        if(tm.team_rank() == 0 && changed == 0) { sh_i(0) = 1; }
-                        tm.team_barrier();
-                        if(sh_i(0)) { break; }
-                    }
-
-                    double s_lost = 0.0, s_raw = 0.0;
-                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                        [&](const int i, double &acc_lost) {
-                            const int idx = off + i;
-                            const CrImplicitVec3d qi = d_q(idx);
-                            const double si = d_s(idx);
-                            const double ratio_i = d_rmix(idx);
-                            double dE_tot = 0.0, dN_tot = 0.0, raw_out = 0.0, lost_out = 0.0;
-                            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                                const CrImplicitCsrEdge ed = d_edges(e);
-                                const int j = ed.j;
-                                const CrImplicitVec3d qj = d_q(off + j);
-                                const double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
-                                                    - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
-                                const double dE_raw = dt_step * phi_ij;
-                                double dE_ij = 0.0, dN_ij = 0.0;
-                                if(dE_raw >= 0.0) {
-                                    const double sj = d_s(off + j);
-                                    dE_ij = sj * dE_raw;
-                                    dN_ij = dE_ij * d_rmix(off + j);
-                                } else {
-                                    dE_ij = si * dE_raw;
-                                    dN_ij = dE_ij * ratio_i;
-                                    raw_out  += (-dE_raw);
-                                    lost_out += (1.0 - si) * (-dE_raw);
-                                }
-                                dE_tot += dE_ij;
-                                dN_tot += dN_ij;
-                            }
-                            d_dE(idx) = dE_tot; d_dN(idx) = dN_tot; d_p(idx) = raw_out;
-                            acc_lost += lost_out;
-                        }, s_lost);
-                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                        [&](const int i, double &acc_raw) { acc_raw += d_p(off + i); }, s_raw);
-                    if(tm.team_rank() == 0) {
-                        d_donor_ok(b) = sh_i(0); d_r2(b) = s_lost; d_b2(b) = s_raw;
-                    }
-                });
+                                d_dE(idx) = dE_tot; d_dN(idx) = dN_tot; d_p(idx) = raw_out;
+                                acc_lost += lost_out;
+                            }, s_lost);
+                        Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
+                            [&](const int i, double &acc_raw) { acc_raw += d_p(off + i); }, s_raw);
+                        if(tm.team_rank() == 0) {
+                            d_donor_ok(b) = sh_i(0); d_r2(b) = s_lost; d_b2(b) = s_raw;
+                        }
+                    });
+            }
 
             Kokkos::deep_copy(exec, h_donor_ok, d_donor_ok);
             Kokkos::deep_copy(exec, h_r2,       d_r2);
@@ -3277,6 +3440,9 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
     std::vector<double> loc_e_init((size_t)n_core_gas_loc * (size_t)N_CR_PARTICLE_BINS, 0.0);
     int loc_strang1_bad = 0;
 
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 4) reduction(|:loc_strang1_bad) if(n_core_gas_loc >= 32)
+#endif
     for(int g = 0; g < n_core_gas_loc; g++) {
         const int i = core_gas_idx[g];
         loc_keys[(size_t)g] = CrImplicitParticleKey{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number, (uint64_t)P[i].ID_generation};
@@ -3504,7 +3670,11 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
     res_out.du_cr_heat.assign((size_t)n_core_gas_loc, 0.0);
 
     int loc_strang2_bad = 0;
-    double loc_de[3] = {0.0, 0.0, 0.0};
+    std::vector<double> loc_de_ad2((size_t)n_core_gas_loc, 0.0);
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic, 4) reduction(|:loc_strang2_bad) if(n_core_gas_loc >= 32)
+#endif
     for(int g = 0; g < n_core_gas_loc; g++) {
         const int i = core_gas_idx[g];
         CrOutWire &ow = loc_out[(size_t)g];
@@ -3556,15 +3726,23 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
         }
         const double du_tot = loc_du_heat1[(size_t)g] + du_h2;
         res_out.du_cr_heat[(size_t)g] = du_tot;
-        loc_de[1] += (double)P[i].Mass * du_tot;
-        loc_de[2] += loc_de_adiab1[(size_t)g] + de_ad2;
+        loc_de_ad2[(size_t)g]         = de_ad2;
         for(int b = 0; b < nb; b++) {
             res_out.cr_e_new[(size_t)g * (size_t)nb + (size_t)b] = ow.cr_e[b];
             res_out.cr_n_new[(size_t)g * (size_t)nb + (size_t)b] = ow.cr_n[b];
             for(int d = 0; d < 3; d++) {
                 res_out.cr_f_new[((size_t)g * (size_t)nb + (size_t)b) * 3u + (size_t)d] = ow.cr_f[b][d];
             }
-            loc_de[0] += (ow.cr_e[b] - loc_e_init[(size_t)g * (size_t)nb + (size_t)b]);
+        }
+    }
+    double loc_de[3] = {0.0, 0.0, 0.0};
+    for(int g = 0; g < n_core_gas_loc; g++) {
+        const int i = core_gas_idx[g];
+        loc_de[1] += (double)P[i].Mass * res_out.du_cr_heat[(size_t)g];
+        loc_de[2] += loc_de_adiab1[(size_t)g] + loc_de_ad2[(size_t)g];
+        for(int b = 0; b < nb; b++) {
+            loc_de[0] += (res_out.cr_e_new[(size_t)g * (size_t)nb + (size_t)b]
+                        - loc_e_init[(size_t)g * (size_t)nb + (size_t)b]);
         }
     }
 
@@ -3687,7 +3865,18 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
     const int nb = N_CR_PARTICLE_BINS;
     const bool keep_rate = (dt_for_rate > 0.0 && std::isfinite(dt_for_rate));
     const double inv_dt_rate = keep_rate ? (1.0 / dt_for_rate) : 0.0;
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    double beta_bins_commit[N_CR_PARTICLE_BINS];
+    if(keep_rate) {
+        for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
+            beta_bins_commit[kb] = (double)return_CRbin_beta_factor(-1, kb, CellP);
+        }
+    }
+#endif
 
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(ng >= 64)
+#endif
     for(int g = 0; g < ng; g++) {
         const int i = p_idx[g];
         for(int b = 0; b < nb; b++) {
@@ -3713,7 +3902,7 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
         }
 #ifdef CRFLUID_EVOLVE_SPECTRUM
         if(keep_rate) {
-            cr_refresh_flux_n_over_e_factor_local(i);
+            cr_refresh_flux_n_over_e_factor_local(i, beta_bins_commit);
         }
 #endif
         const double du_h = cr_res->du_cr_heat[(size_t)g];
