@@ -1534,8 +1534,9 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
 
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(c->window_rt_subhydro) {
-        /* General geometry- and IC-agnostic 3D RT-dominated / sub-hydro super-step advance:
-         * Validated at admission by max_hyd_cfl <= 0.35 && max_acc_cfl <= 0.15 (ZERO BH/disk assumption).
+        /* General 3D RT-dominated / sub-hydro super-step advance for non-BH-anchored clouds:
+         * Validated at admission by !has_anchor_bh && max_hyd_cfl <= 0.35 && max_acc_cfl <= 0.15
+         * (BH-anchored cores use the moving-anchor orbital-disk + vertical-slab path instead).
          * Advances hydro + gravity via exact 2nd-order Verlet/Taylor step while ml_op_rt solves the full
          * coupled multi-group M1 radiative transfer + photoionization + cooling + RP over window_dt! */
         MlSsMemberProp *dst = static_cast<MlSsMemberProp *>(scratch_buf);
@@ -2499,7 +2500,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/true, c->open_ti_end);
     if(c->window_has_gas) {
 #if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
-        /* Apply MHD commit first so Bfield & Phi are updated before RT/CR/cooling EOS refreshes. */
+        /* 1. Apply MHD commit first so Bfield & Phi are updated before CR/cooling/RT refreshes. */
         if(!ml_op_mhd_apply_window_commit(
                 committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
                 (int)committed_gas_idx.size(),
@@ -2511,12 +2512,44 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
         c->open_mhd_cc_demag_glob = 0.0;
         c->open_mhd_res = MlMhdWindowResult{};
 #endif
-#if defined(RADTRANSFER)
+#if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
+        /* 2. Apply CR commit + EOS refresh before cooling refresh so Temperature, MeanMolecularWeight,
+         * and Ne reflect post-CR-heated InternalEnergy (RT commit below never overwrites InternalEnergy). */
+        if(!ml_op_cr_apply_window_commit(
+                committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
+                (int)committed_gas_idx.size(),
+                c->open_cr_res.valid ? &c->open_cr_res : nullptr,
+                c->cc_keys_uvm, c->cc_keys_cnt,
+                c->cc_cr_cell_e_glob.empty() ? nullptr : c->cc_cr_cell_e_glob.data(),
+                c->cc_cr_cell_n_glob.empty() ? nullptr : c->cc_cr_cell_n_glob.data(),
+                c->cc_cr_glob.empty() ? nullptr : c->cc_cr_glob.data(),
+                c->cc_cr_n_glob.empty() ? nullptr : c->cc_cr_n_glob.data(),
+                c->open_m_gas_cr_committed,
+                c->open_ecr_committed.empty() ? nullptr : c->open_ecr_committed.data())) {
+            return false;
+        }
+        for(int ci : committed_gas_idx) {
+            refresh_eos_and_project(ci, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+        }
+        std::fill(c->cc_cr_glob.begin(), c->cc_cr_glob.end(), 0.0);
+        std::fill(c->cc_cr_n_glob.begin(), c->cc_cr_n_glob.end(), 0.0);
+        std::fill(c->cc_cr_accum_tot.begin(), c->cc_cr_accum_tot.end(), 0.0);
+        std::fill(c->cc_cr_n_accum_tot.begin(), c->cc_cr_n_accum_tot.end(), 0.0);
+        std::fill(c->cc_cr_cell_e_accum.begin(), c->cc_cr_cell_e_accum.end(), 0.0);
+        std::fill(c->cc_cr_cell_n_accum.begin(), c->cc_cr_cell_n_accum.end(), 0.0);
+        c->cc_cr_cell_e_glob.clear();
+        c->cc_cr_cell_n_glob.clear();
+        c->open_cr_res = MlCrWindowResult{};
+#endif
 #ifdef COOLING
+        /* 3. Refresh equilibrium cooling/temperature/mu on post-MHD, post-CR InternalEnergy. */
         if(!committed_gas_idx.empty()) {
             ml_cooling_refresh_cells((int)committed_gas_idx.size(), committed_gas_idx.data());
         }
 #endif
+#if defined(RADTRANSFER)
+        /* 4. Apply RT commit last so non-equilibrium RT_CHEM_PHOTOION Ne/HII/HI are preserved
+         * and T *= mu_new/mu_old rescales the fresh post-CR Temperature. */
         if(!committed_gas_idx.empty()) {
             const double *rad_g = c->cc_rad_glob.empty() ? nullptr : c->cc_rad_glob.data();
             const double *er_c  = c->open_erad_committed.empty() ? nullptr : c->open_erad_committed.data();
@@ -2528,71 +2561,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             std::fill(c->cc_rad_glob.begin(), c->cc_rad_glob.end(), 0.0);
             c->open_rt_res = MlRtWindowResult{};
         }
-#if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
-        /* Apply CR commit AFTER ml_op_rt so du_cr_heat is added on top of RT-cooled InternalEnergy
-         * rather than overwritten, then refresh EOS so Pressure/SoundSpeed reflect B + Rad + CR + u. */
-        if(!ml_op_cr_apply_window_commit(
-                committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
-                (int)committed_gas_idx.size(),
-                c->open_cr_res.valid ? &c->open_cr_res : nullptr,
-                c->cc_keys_uvm, c->cc_keys_cnt,
-                c->cc_cr_cell_e_glob.empty() ? nullptr : c->cc_cr_cell_e_glob.data(),
-                c->cc_cr_cell_n_glob.empty() ? nullptr : c->cc_cr_cell_n_glob.data(),
-                c->cc_cr_glob.empty() ? nullptr : c->cc_cr_glob.data(),
-                c->cc_cr_n_glob.empty() ? nullptr : c->cc_cr_n_glob.data(),
-                c->open_m_gas_cr_committed,
-                c->open_ecr_committed.empty() ? nullptr : c->open_ecr_committed.data())) {
-            return false;
-        }
-        for(int ci : committed_gas_idx) {
-            refresh_eos_and_project(ci, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
-        }
-        std::fill(c->cc_cr_glob.begin(), c->cc_cr_glob.end(), 0.0);
-        std::fill(c->cc_cr_n_glob.begin(), c->cc_cr_n_glob.end(), 0.0);
-        std::fill(c->cc_cr_accum_tot.begin(), c->cc_cr_accum_tot.end(), 0.0);
-        std::fill(c->cc_cr_n_accum_tot.begin(), c->cc_cr_n_accum_tot.end(), 0.0);
-        std::fill(c->cc_cr_cell_e_accum.begin(), c->cc_cr_cell_e_accum.end(), 0.0);
-        std::fill(c->cc_cr_cell_n_accum.begin(), c->cc_cr_cell_n_accum.end(), 0.0);
-        c->cc_cr_cell_e_glob.clear();
-        c->cc_cr_cell_n_glob.clear();
-        c->open_cr_res = MlCrWindowResult{};
 #endif
-#else /* !RADTRANSFER */
-#if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
-        /* Without RADTRANSFER, apply CR commit BEFORE ml_cooling_refresh_cells so cooling state,
-         * Temperature, Ne, and EOS Pressure reflect updated CosmicRayEnergy[] and du_cr_heat. */
-        if(!ml_op_cr_apply_window_commit(
-                committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
-                (int)committed_gas_idx.size(),
-                c->open_cr_res.valid ? &c->open_cr_res : nullptr,
-                c->cc_keys_uvm, c->cc_keys_cnt,
-                c->cc_cr_cell_e_glob.empty() ? nullptr : c->cc_cr_cell_e_glob.data(),
-                c->cc_cr_cell_n_glob.empty() ? nullptr : c->cc_cr_cell_n_glob.data(),
-                c->cc_cr_glob.empty() ? nullptr : c->cc_cr_glob.data(),
-                c->cc_cr_n_glob.empty() ? nullptr : c->cc_cr_n_glob.data(),
-                c->open_m_gas_cr_committed,
-                c->open_ecr_committed.empty() ? nullptr : c->open_ecr_committed.data())) {
-            return false;
-        }
-        for(int ci : committed_gas_idx) {
-            refresh_eos_and_project(ci, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
-        }
-        std::fill(c->cc_cr_glob.begin(), c->cc_cr_glob.end(), 0.0);
-        std::fill(c->cc_cr_n_glob.begin(), c->cc_cr_n_glob.end(), 0.0);
-        std::fill(c->cc_cr_accum_tot.begin(), c->cc_cr_accum_tot.end(), 0.0);
-        std::fill(c->cc_cr_n_accum_tot.begin(), c->cc_cr_n_accum_tot.end(), 0.0);
-        std::fill(c->cc_cr_cell_e_accum.begin(), c->cc_cr_cell_e_accum.end(), 0.0);
-        std::fill(c->cc_cr_cell_n_accum.begin(), c->cc_cr_cell_n_accum.end(), 0.0);
-        c->cc_cr_cell_e_glob.clear();
-        c->cc_cr_cell_n_glob.clear();
-        c->open_cr_res = MlCrWindowResult{};
-#endif
-#ifdef COOLING
-        if(!committed_gas_idx.empty()) {
-            ml_cooling_refresh_cells((int)committed_gas_idx.size(), committed_gas_idx.data());
-        }
-#endif
-#endif /* RADTRANSFER */
         c->cc_rad_prepared = 0;
     }
     if(c->window_has_gas) {c->cooling_suppressed_this_step = 1;}
@@ -7100,7 +7069,7 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
                                                    double dt_w)
 {
     g_ss_ctx.open_anc_traj = MlSsAnchorTraj{};
-    if(g_ss_ctx.pot_kind != 0 || !g_ss_ctx.has_anchor_bh || g_ss_ctx.window_rt_subhydro) {return true;}
+    if(g_ss_ctx.pot_kind != 0 || !g_ss_ctx.has_anchor_bh) {return true;}
     if(!g_ss_ctx.open_sp.valid || !(g_ss_ctx.open_anchor_mass > 0.0)) {return false;}
 
     const Kokkos::DefaultExecutionSpace default_exec{};
@@ -7246,7 +7215,7 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
 {
     g_ss_ctx.rec_anc_traj       = MlSsAnchorTraj{};
     g_ss_ctx.rec_anc_reuse_open = 0;
-    if(g_ss_ctx.pot_kind != 0 || !g_ss_ctx.has_anchor_bh || g_ss_ctx.window_rt_subhydro || !g_ss_ctx.open_sp.valid ||
+    if(g_ss_ctx.pot_kind != 0 || !g_ss_ctx.has_anchor_bh || !g_ss_ctx.open_sp.valid ||
        !(g_ss_ctx.open_anchor_mass > 0.0) || (int64_t)All.Ti_Current <= g_ss_ctx.open_ti_beg) {
         g_ss_ctx.rec_anc_reuse_open = 1;
         return true;
