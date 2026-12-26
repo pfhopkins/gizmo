@@ -816,11 +816,26 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                                        const double *core_pos_end,
                                        const double *core_vel_end,
                                        const double *core_u_end,
-                                       MlMhdWindowResult &res_out)
+                                       MlMhdWindowResult &res_out,
+                                       double a0,
+                                       double a1,
+                                       double H0)
 {
     (void)core_vel_end;
     res_out = MlMhdWindowResult{};
+    const bool is_comov = (All.ComovingIntegrationOn != 0);
     if(!(dt_w > 0.0) || !std::isfinite(dt_w)) { return false; }
+    if(is_comov && (!std::isfinite(a0) || !(a0 > 0.0) || !std::isfinite(a1) || !(a1 > 0.0) ||
+                    !std::isfinite(H0) || std::fabs(std::log(a1 / a0)) > 0.01 + 1.0e-12)) {
+        g_mhd_stats.vetoes++;
+        return false;
+    }
+    const double a0_e = is_comov ? a0 : 1.0;
+    const double a1_e = is_comov ? a1 : 1.0;
+    const double H0_e = is_comov ? H0 : 0.0;
+    const double a0_3 = a0_e * a0_e * a0_e;
+    const double inv_a0 = 1.0 / a0_e;
+    const double inv_a1 = 1.0 / a1_e;
 
     const auto t0 = std::chrono::steady_clock::now();
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -856,18 +871,20 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
             continue;
         }
         const double m   = (double)P[i].Mass;
-        const double rho = (double)CellP[i].Density;
+        const double rho = (double)CellP[i].Density / a0_3;
         const double vol = m / rho;
-        const double h   = std::max(1.0e-30, (double)P[i].KernelRadius);
+        const double h   = std::max(1.0e-30, (double)P[i].KernelRadius * a0_e);
         const double u   = std::max(u_floor, (double)CellP[i].InternalEnergy);
-        const double Bx  = (double)CellP[i].B[0] / vol;
-        const double By  = (double)CellP[i].B[1] / vol;
-        const double Bz  = (double)CellP[i].B[2] / vol;
+        const double Bx  = ((double)CellP[i].B[0] * a0_e) / vol;
+        const double By  = ((double)CellP[i].B[1] * a0_e) / vol;
+        const double Bz  = ((double)CellP[i].B[2] * a0_e) / vol;
         const double B2  = Bx * Bx + By * By + Bz * Bz;
         const double cf  = sqrt(std::max(1.0e-30, gamma_val * (gamma_val - 1.0) * u + B2 / rho));
-        const double vx  = (double)P[i].Vel[0] - v_c0[0];
-        const double vy  = (double)P[i].Vel[1] - v_c0[1];
-        const double vz  = (double)P[i].Vel[2] - v_c0[2];
+        double rx0 = (double)P[i].Pos[0] - x_c0[0], ry0 = (double)P[i].Pos[1] - x_c0[1], rz0 = (double)P[i].Pos[2] - x_c0[2];
+        mhd_wrap_delta(rx0, ry0, rz0);
+        const double vx  = ((double)P[i].Vel[0] - v_c0[0]) * inv_a0 + H0_e * (a0_e * rx0);
+        const double vy  = ((double)P[i].Vel[1] - v_c0[1]) * inv_a0 + H0_e * (a0_e * ry0);
+        const double vz  = ((double)P[i].Vel[2] - v_c0[2]) * inv_a0 + H0_e * (a0_e * rz0);
         const double vsig = cf + sqrt(vx * vx + vy * vy + vz * vz);
         if(vsig > loc_c_h) { loc_c_h = vsig; }
         if(h < loc_h_min)  { loc_h_min = h; }
@@ -905,7 +922,8 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     const double glob_max_rate    = std::max(glob_max3[1], hyp_sig * glob_max3[2] / std::max(1.0e-30, glob_h_min));
     const double est_substeps     = dt_w * glob_max_rate / ML_MHD_HLLD_CFL;
 
-    const bool try_hlld = (r_cut > 0.0 &&
+    const bool try_hlld = (!is_comov &&
+                           r_cut > 0.0 &&
                            n_core_glob <= ML_MHD_HLLD_MAX_CORE &&
                            glob_max_reldisp <= ML_MHD_HLLD_MAX_RELDISP &&
                            est_substeps <= (double)ML_MHD_HLLD_MAX_SUBSTEPS);
@@ -1159,7 +1177,7 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
         if(R0 <= r_eps) { continue; }
         int b = (int)floor((log(R0) - glob_lr_min) * inv_dlr);
         if(b < 0) { b = 0; } else if(b >= NS_MHD) { b = NS_MHD - 1; }
-        const double bx = (double)CellP[i].B[0], by = (double)CellP[i].B[1], bz = (double)CellP[i].B[2];
+        const double bx = (double)CellP[i].B[0] * a0_e, by = (double)CellP[i].B[1] * a0_e, bz = (double)CellP[i].B[2] * a0_e;
         const double vbr = (bx * R0x + by * R0y + bz * R0z) / R0;
         const double vbm = sqrt(bx * bx + by * by + bz * bz);
         loc_sh[b * 3 + 0] += vbr;
@@ -1198,20 +1216,25 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
             int bs = (R0 > r_eps) ? (int)floor((log(R0) - glob_lr_min) * inv_dlr) : 0;
             if(bs < 0) { bs = 0; } else if(bs >= NS_MHD) { bs = NS_MHD - 1; }
 
-            h_in(g, 0)  = r0x;
-            h_in(g, 1)  = r0y;
-            h_in(g, 2)  = r0z;
-            h_in(g, 3)  = (double)P[i].Vel[0] - v_c0[0];
-            h_in(g, 4)  = (double)P[i].Vel[1] - v_c0[1];
-            h_in(g, 5)  = (double)P[i].Vel[2] - v_c0[2];
-            h_in(g, 6)  = core_pos_end[g * 3 + 0] - x_c1[0];
-            h_in(g, 7)  = core_pos_end[g * 3 + 1] - x_c1[1];
-            h_in(g, 8)  = core_pos_end[g * 3 + 2] - x_c1[2];
-            h_in(g, 9)  = (double)CellP[i].B[0];
-            h_in(g, 10) = (double)CellP[i].B[1];
-            h_in(g, 11) = (double)CellP[i].B[2];
-            h_in(g, 12) = m / rho;
-            h_in(g, 13) = std::max(1.0e-30, (double)P[i].KernelRadius);
+            const double r0px = a0_e * r0x, r0py = a0_e * r0y, r0pz = a0_e * r0z;
+            double r1x = core_pos_end[g * 3 + 0] - x_c1[0];
+            double r1y = core_pos_end[g * 3 + 1] - x_c1[1];
+            double r1z = core_pos_end[g * 3 + 2] - x_c1[2];
+            mhd_wrap_delta(r1x, r1y, r1z);
+            h_in(g, 0)  = r0px;
+            h_in(g, 1)  = r0py;
+            h_in(g, 2)  = r0pz;
+            h_in(g, 3)  = ((double)P[i].Vel[0] - v_c0[0]) * inv_a0 + H0_e * r0px;
+            h_in(g, 4)  = ((double)P[i].Vel[1] - v_c0[1]) * inv_a0 + H0_e * r0py;
+            h_in(g, 5)  = ((double)P[i].Vel[2] - v_c0[2]) * inv_a0 + H0_e * r0pz;
+            h_in(g, 6)  = a1_e * r1x;
+            h_in(g, 7)  = a1_e * r1y;
+            h_in(g, 8)  = a1_e * r1z;
+            h_in(g, 9)  = (double)CellP[i].B[0] * a0_e;
+            h_in(g, 10) = (double)CellP[i].B[1] * a0_e;
+            h_in(g, 11) = (double)CellP[i].B[2] * a0_e;
+            h_in(g, 12) = (m / rho) * a0_3;
+            h_in(g, 13) = std::max(1.0e-30, (double)P[i].KernelRadius * a0_e);
             h_in(g, 14) = std::max(u_floor, core_u_end ? core_u_end[g] : (double)CellP[i].InternalEnergy);
 #ifdef DIVBCLEANING_DEDNER
             h_in(g, 15) = (double)CellP[i].Phi;
@@ -1323,9 +1346,9 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
         exec.fence("ml_mhd_induct_fence");
 
         for(int g = 0; g < n_core_gas_loc; g++) {
-            res_out.vb_new[(size_t)g * 3u + 0u] = h_out(g, 0);
-            res_out.vb_new[(size_t)g * 3u + 1u] = h_out(g, 1);
-            res_out.vb_new[(size_t)g * 3u + 2u] = h_out(g, 2);
+            res_out.vb_new[(size_t)g * 3u + 0u] = h_out(g, 0) * inv_a1;
+            res_out.vb_new[(size_t)g * 3u + 1u] = h_out(g, 1) * inv_a1;
+            res_out.vb_new[(size_t)g * 3u + 2u] = h_out(g, 2) * inv_a1;
             res_out.phi_new[(size_t)g]          = h_out(g, 3);
             dE_mag_loc += h_out(g, 4);
         }

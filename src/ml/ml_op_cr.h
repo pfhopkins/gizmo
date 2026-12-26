@@ -92,7 +92,10 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
                                       const int *core_gas_idx, int n_core_gas_loc,
                                       const double *core_rho_end,
                                       const double *v_com,
-                                      MlCrWindowResult &res_out);
+                                      MlCrWindowResult &res_out,
+                                      double a0 = 1.0,
+                                      double a1 = 1.0,
+                                      double H_mid = 0.0);
 
 /* Pre-kick feasibility & full key/finiteness/per-cell-E+N-deficit pre-validation BEFORE any P/CellP write. */
 bool ml_op_cr_prevalidate_commit(const int *p_idx, int ng,

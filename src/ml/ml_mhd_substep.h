@@ -60,7 +60,10 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                                        const double *core_pos_end,
                                        const double *core_vel_end,
                                        const double *core_u_end,
-                                       MlMhdWindowResult &res_out);
+                                       MlMhdWindowResult &res_out,
+                                       double a0 = 1.0,
+                                       double a1 = 1.0,
+                                       double H0 = 0.0);
 
 /* Compute exact collective magnetic energy change caused by applying cross-cut
  * exterior magnetic flux cc_mhd_b_glob[0..2] volume-weighted to committed core

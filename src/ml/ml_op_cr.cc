@@ -261,7 +261,7 @@ static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
     CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(0, &p_tmp, &c_tmp);
     if(kappa_out != nullptr) {
         const double dt_full = 2.0 * dt_half;
-        const double L_cell = std::max(1.0e-30, (double)p_tmp.Get_Particle_Size());
+        const double L_cell = std::max(1.0e-30, (double)p_tmp.Get_Particle_Size() * (double)All.cf_atime);
         const double vsig = std::max(0.0, (double)c_tmp.MaxSignalVel);
         for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
             double kap_raw = std::fabs((double)c_tmp.CosmicRayDiffusionCoeff[b]);
@@ -317,16 +317,24 @@ static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
         const double tr_in = (double)c_tmp.Gradients.Velocity[0][0]
                            + (double)c_tmp.Gradients.Velocity[1][1]
                            + (double)c_tmp.Gradients.Velocity[2][2];
-        const double d_tr_eff  = (div_v_eff - tr_in) / 3.0;
-        const double d_tr_noad = (-tr_in) / 3.0;
-        p_tmp.Particle_DivVel = (MyFloat)div_v_eff;
+        /* Under ComovingIntegrationOn != 0, native CR_cooling_and_losses computes
+         * (Particle_DivVel * All.cf_a2inv + 3 * All.cf_hubble_a). Convert physical div_v_eff
+         * into peculiar code divergence so native +3*H recovers exact physical div_v_eff with
+         * zero double-counting, and p_noad evaluates at exact 0 total physical divergence. */
+        const double is_comov_loc = (All.ComovingIntegrationOn != 0) ? 1.0 : 0.0;
+        const double a2_inv_safe  = (All.cf_a2inv > 1.0e-30) ? (double)All.cf_a2inv : 1.0;
+        const double div_v_code   = (div_v_eff - is_comov_loc * 3.0 * (double)All.cf_hubble_a) / a2_inv_safe;
+        const double div_noad_c   = (-is_comov_loc * 3.0 * (double)All.cf_hubble_a) / a2_inv_safe;
+        const double d_tr_eff     = (div_v_code - tr_in) / 3.0;
+        const double d_tr_noad    = (div_noad_c - tr_in) / 3.0;
+        p_tmp.Particle_DivVel = (MyFloat)div_v_code;
         for(int a = 0; a < 3; a++) {
             c_tmp.Gradients.Velocity[a][a] = (MyFloat)((double)c_tmp.Gradients.Velocity[a][a] + d_tr_eff);
         }
 #if !defined(CRFLUID_ALT_DISABLE_LOSSES)
         CR_cooling_and_losses(0, (double)c_tmp.Ne, nHcgs, dt_cgs, &p_tmp, &c_tmp);
         if(has_comp) {
-            p_noad.Particle_DivVel = 0;
+            p_noad.Particle_DivVel = (MyFloat)div_noad_c;
             for(int a = 0; a < 3; a++) {
                 c_noad.Gradients.Velocity[a][a] = (MyFloat)((double)c_noad.Gradients.Velocity[a][a] + d_tr_noad);
             }
@@ -1096,14 +1104,28 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
                                       const int *core_gas_idx, int n_core_gas_loc,
                                       const double *core_rho_end,
                                       const double *v_com,
-                                      MlCrWindowResult &res_out)
+                                      MlCrWindowResult &res_out,
+                                      double a0,
+                                      double a1,
+                                      double H_mid)
 {
     res_out = MlCrWindowResult{};
-    if(!(dt_w > 0.0) || !std::isfinite(dt_w) || All.ComovingIntegrationOn != 0) {
+    const bool is_comov = (All.ComovingIntegrationOn != 0);
+    if(!(dt_w > 0.0) || !std::isfinite(dt_w) ||
+       (is_comov && (!std::isfinite(a0) || !(a0 > 0.0) || !std::isfinite(a1) || !(a1 > 0.0) ||
+                     !std::isfinite(H_mid) || std::fabs(std::log(a1 / a0)) > 0.01 + 1.0e-12))) {
         g_cr_stats.vetoes++;
         g_cr_stats.last_veto_reason = ML_CR_VETO_DT_OR_COMOV;
         return false;
     }
+    const double a0_e  = is_comov ? a0 : 1.0;
+    const double a1_e  = is_comov ? a1 : 1.0;
+    const double a_mid = is_comov ? std::sqrt(a0_e * a1_e) : 1.0;
+    const double a0_3  = a0_e * a0_e * a0_e;
+    const double a1_3  = a1_e * a1_e * a1_e;
+    const double am_2  = a_mid * a_mid;
+    const double inv_am2 = 1.0 / am_2;
+    (void)H_mid;
 
     const auto t0 = std::chrono::steady_clock::now();
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1204,11 +1226,14 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
             for(int d = 0; d < 3; d++) { cr_f_tmp[b][d] = (double)CellP[i].CosmicRayFlux[b][d]; }
             kap_tmp[b] = 0.0;
         }
-        const double rho0 = (double)CellP[i].Density;
-        const double rho1 = (core_rho_end != nullptr)
-                          ? core_rho_end[g]
-                          : (rho0 * std::exp(-std::max(-ML_CR_MAX_NONSLAB_DIV, std::min(ML_CR_MAX_NONSLAB_DIV, (double)P[i].Particle_DivVel * dt_w))));
-        const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1) / std::max(1.0e-30, rho0));
+        const double rho0_c = (double)CellP[i].Density;
+        const double rho0_p = rho0_c / a0_3;
+        const double div_t0_p = (double)P[i].Particle_DivVel * (double)All.cf_a2inv
+                              + (is_comov ? 3.0 * (double)All.cf_hubble_a : 0.0);
+        const double rho1_p = (core_rho_end != nullptr)
+                            ? (core_rho_end[g] / a1_3)
+                            : (rho0_p * std::exp(-std::max(-ML_CR_MAX_NONSLAB_DIV, std::min(ML_CR_MAX_NONSLAB_DIV, div_t0_p * dt_w))));
+        const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1_p) / std::max(1.0e-30, rho0_p));
         double du_h1 = 0.0, de_ad1 = 0.0;
         if(!apply_local_cr_strang_halfstep(P[i], CellP[i], 0.5 * dt_w, rho_ratio_half, /*reverse_order=*/false,
                                            cr_e_tmp, cr_n_tmp, cr_f_tmp, kap_tmp, du_h1, de_ad1)) {
@@ -1225,7 +1250,11 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
         w.owner_rank = rank;
         w.local_slot = g;
         w.mass       = (double)P[i].Mass;
-        w.density    = rho0;
+        /* Keep mesh geometry (pos, h, density, NV_T, p_th) in comoving code units so NEAREST_XYZ
+         * periodic wrapping is exact even across box boundaries; dimensional scaling of physical
+         * diffusion dE/dt_phys = div_phys(kappa grad_phys(E/V_phys)) = (1/a_mid^2) div_c(kappa grad_c(E/V_c))
+         * enters cleanly as effective comoving diffusivity w.kappa[b] = kappa_phys / a_mid^2! */
+        w.density    = rho0_c;
         /* Consistent t0 native EOS thermal pressure and sound speed (uses gamma_eos_value()). */
         {
             double p_cr_nat = 0.0;
@@ -1235,14 +1264,16 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
             const double p_th_nat = std::max(0.0, (double)CellP[i].Pressure - p_cr_nat);
             const double u_t0     = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
             const double gam_loc  = (double)CellP[i].gamma_eos_value();
-            w.p_th  = (p_th_nat > 0.0) ? p_th_nat : ((gam_loc - 1.0) * rho0 * u_t0);
-            w.cs_th = std::sqrt(std::max(0.0, (double)CellP[i].soundspeed2_from_u((MyFloat)u_t0)));
+            const double p_th_c   = (p_th_nat > 0.0) ? p_th_nat : ((gam_loc - 1.0) * rho0_c * u_t0);
+            w.p_th  = p_th_c;
+            w.cs_th = std::sqrt(std::max(0.0, (double)CellP[i].soundspeed2_from_u((MyFloat)u_t0))) * a_mid;
         }
         {
-            const double vx = (double)P[i].Vel[0] - (v_com ? v_com[0] : 0.0);
-            const double vy = (double)P[i].Vel[1] - (v_com ? v_com[1] : 0.0);
-            const double vz = (double)P[i].Vel[2] - (v_com ? v_com[2] : 0.0);
-            w.vrel = std::sqrt(vx * vx + vy * vy + vz * vz);
+            const double inv_a0 = 1.0 / a0_e;
+            const double vx = ((double)P[i].Vel[0] - (v_com ? v_com[0] : 0.0)) * inv_a0;
+            const double vy = ((double)P[i].Vel[1] - (v_com ? v_com[1] : 0.0)) * inv_a0;
+            const double vz = ((double)P[i].Vel[2] - (v_com ? v_com[2] : 0.0)) * inv_a0;
+            w.vrel = std::sqrt(vx * vx + vy * vy + vz * vz) * a_mid;
         }
         w.h          = std::max(1.0e-30, (double)P[i].KernelRadius);
         for(int d = 0; d < 3; d++) {
@@ -1263,7 +1294,7 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
         for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
             w.cr_e[b]  = cr_e_tmp[b];
             w.cr_n[b]  = cr_n_tmp[b];
-            w.kappa[b] = kap_tmp[b];
+            w.kappa[b] = kap_tmp[b] * inv_am2;
         }
     }
 
@@ -1395,14 +1426,18 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
         const int i = core_gas_idx[g];
         CrOutWire &ow = loc_out[(size_t)g];
         struct gas_cell_data c_end = CellP[i];
-        const double rho0 = (double)CellP[i].Density;
-        const double rho1 = (core_rho_end != nullptr)
-                          ? core_rho_end[g]
-                          : (rho0 * std::exp(-std::max(-ML_CR_MAX_NONSLAB_DIV, std::min(ML_CR_MAX_NONSLAB_DIV, (double)P[i].Particle_DivVel * dt_w))));
-        c_end.Density = (MyFloat)rho1;
+        const double rho0_c = (double)CellP[i].Density;
+        const double rho0_p = rho0_c / a0_3;
+        const double div_t0_p = (double)P[i].Particle_DivVel * (double)All.cf_a2inv
+                              + (is_comov ? 3.0 * (double)All.cf_hubble_a : 0.0);
+        const double rho1_p = (core_rho_end != nullptr)
+                            ? (core_rho_end[g] / a1_3)
+                            : (rho0_p * std::exp(-std::max(-ML_CR_MAX_NONSLAB_DIV, std::min(ML_CR_MAX_NONSLAB_DIV, div_t0_p * dt_w))));
+        /* Keep c_end.Density at All.cf_a3inv (a0^-3) epoch so c_end.Density * cf_a3inv == rho1_p! */
+        c_end.Density = (MyFloat)(rho1_p * a0_3);
         c_end.InternalEnergy = (MyFloat)std::max((double)All.MinEgySpec,
                                                  (double)CellP[i].InternalEnergy + loc_du_heat1[(size_t)g]);
-        const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1) / std::max(1.0e-30, rho0));
+        const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1_p) / std::max(1.0e-30, rho0_p));
         double du_h2 = 0.0, de_ad2 = 0.0;
         if(!apply_local_cr_strang_halfstep(P[i], c_end, 0.5 * dt_w, rho_ratio_half, /*reverse_order=*/true,
                                            ow.cr_e, ow.cr_n, ow.cr_f, nullptr, du_h2, de_ad2)) {

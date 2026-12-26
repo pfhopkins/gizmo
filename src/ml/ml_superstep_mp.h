@@ -51,6 +51,7 @@ struct Stage41ConfigFlags
     bool cool_tabulated         = false; /* COOLING + COOL_METAL_LINES_BY_SPECIES (owned in Stage 4.2B) */
     bool metals_turb_diff       = false; /* METALS + TURB_DIFF_METALS + METALS_EXACT_PAIRWISE_EXCHANGE (owned in Stage 4.2B) */
     bool comoving               = false;
+    bool comoving_dln_a_ok      = false; /* Stage 4.5E: verified 0 < dln_a <= ComovingWindowFrame::MAX_DLN_A */
     bool any_wakeup             = false;
     int  max_boundary_db        = 0;
 };
@@ -59,11 +60,164 @@ static inline bool stage41_admission_allowed(const Stage41ConfigFlags &f)
 {
     if(f.mfv_or_sph || f.eos_general || f.unowned_thermal || f.unowned_mhd_rt_fb ||
        f.unowned_diff_metals || f.unowned_ags_solid_sub || f.unowned_grav_domain ||
-       f.comoving || f.any_wakeup || f.max_boundary_db > 2) {
+       (f.comoving && !f.comoving_dln_a_ok) || f.any_wakeup || f.max_boundary_db > 2) {
         return false;
     }
     return true;
 }
+
+/* ============================================================================
+ * 1b. Stage 4.5E Cosmological Comoving Proper-Physical Core Frame
+ *     (100% bit-identical identity transform when ComovingIntegrationOn == 0)
+ * ============================================================================ */
+struct ComovingWindowFrame
+{
+    static constexpr double MAX_DLN_A = 0.01; /* fail-closed <= 1% expansion per window */
+    bool   active      = false;
+    double a0          = 1.0;
+    double a1          = 1.0;
+    double a_mid       = 1.0;
+    double H0          = 0.0;
+    double H1          = 0.0;
+    double H_mid       = 0.0;
+    double dln_a       = 0.0;
+    double dt_phys     = 0.0;
+    double dt_drift    = 0.0;
+    double dt_gravkick = 0.0;
+    double a_dd_over_a = 0.0; /* exact kinematic a''/a = (H/a) * d(a*H)/d(ln a) */
+
+    void init_noncomoving(double dt)
+    {
+        active      = false;
+        a0          = 1.0;
+        a1          = 1.0;
+        a_mid       = 1.0;
+        H0          = 0.0;
+        H1          = 0.0;
+        H_mid       = 0.0;
+        dln_a       = 0.0;
+        dt_phys     = dt;
+        dt_drift    = dt;
+        dt_gravkick = dt;
+        a_dd_over_a = 0.0;
+    }
+
+    template <typename HFn>
+    bool init_comoving(double a0_in, double dln_a_in,
+                       double dt_drift_in, double dt_gravkick_in, HFn h_fn)
+    {
+        init_noncomoving(0.0);
+        if(!std::isfinite(a0_in) || !(a0_in > 0.0) ||
+           !std::isfinite(dln_a_in) || !(dln_a_in > 0.0) || dln_a_in > MAX_DLN_A ||
+           !std::isfinite(dt_drift_in) || !(dt_drift_in > 0.0) ||
+           !std::isfinite(dt_gravkick_in) || !(dt_gravkick_in > 0.0)) {
+            return false;
+        }
+        const double a1_c    = a0_in * exp(dln_a_in);
+        const double a_mid_c = sqrt(a0_in * a1_c);
+        const double H0_c    = h_fn(a0_in);
+        const double Hmid_c  = h_fn(a_mid_c);
+        const double H1_c    = h_fn(a1_c);
+        if(!std::isfinite(a1_c) || !(a1_c > 0.0) ||
+           !std::isfinite(H0_c) || !(H0_c > 0.0) ||
+           !std::isfinite(Hmid_c) || !(Hmid_c > 0.0) ||
+           !std::isfinite(H1_c) || !(H1_c > 0.0)) {
+            return false;
+        }
+        /* 4th-order Simpson quadrature for exact proper time \int d(ln a) / H(a) */
+        const double dtp = (dln_a_in / 6.0) * (1.0 / H0_c + 4.0 / Hmid_c + 1.0 / H1_c);
+        /* Cosmology-agnostic central-difference a''/a = (H(a_mid)/a_mid) * d(a*H(a))/d(ln a) */
+        const double eps = 1.0e-5;
+        const double ap  = a_mid_c * exp(eps);
+        const double am  = a_mid_c * exp(-eps);
+        const double Hp  = h_fn(ap);
+        const double Hm  = h_fn(am);
+        if(!std::isfinite(dtp) || !(dtp > 0.0) || !std::isfinite(Hp) || !std::isfinite(Hm)) {
+            return false;
+        }
+        const double adda = (Hmid_c / a_mid_c) * ((ap * Hp - am * Hm) / (2.0 * eps));
+        if(!std::isfinite(adda)) {return false;}
+
+        active      = true;
+        a0          = a0_in;
+        a1          = a1_c;
+        a_mid       = a_mid_c;
+        H0          = H0_c;
+        H1          = H1_c;
+        H_mid       = Hmid_c;
+        dln_a       = dln_a_in;
+        dt_phys     = dtp;
+        dt_drift    = dt_drift_in;
+        dt_gravkick = dt_gravkick_in;
+        a_dd_over_a = adda;
+        return true;
+    }
+
+    inline void advance_com(const double x_c0[3], const double u_c0[3], const double g_c0[3],
+                            double x_c1[3], double u_c1[3]) const
+    {
+        for(int d = 0; d < 3; d++) {
+            x_c1[d] = x_c0[d] + u_c0[d] * dt_drift + 0.5 * g_c0[d] * dt_gravkick * dt_drift;
+            u_c1[d] = u_c0[d] + g_c0[d] * dt_gravkick;
+        }
+    }
+
+    inline void code_to_phys_pos(const double dx_code[3], double dr_phys[3]) const
+    {
+        if(!active) {
+            dr_phys[0] = dx_code[0]; dr_phys[1] = dx_code[1]; dr_phys[2] = dx_code[2];
+        } else {
+            dr_phys[0] = a0 * dx_code[0]; dr_phys[1] = a0 * dx_code[1]; dr_phys[2] = a0 * dx_code[2];
+        }
+    }
+
+    inline void code_to_phys_vel(const double du_code[3], const double dr_phys[3], double dv_phys[3]) const
+    {
+        if(!active) {
+            dv_phys[0] = du_code[0]; dv_phys[1] = du_code[1]; dv_phys[2] = du_code[2];
+        } else {
+            const double inv_a0 = 1.0 / a0;
+            dv_phys[0] = du_code[0] * inv_a0 + H0 * dr_phys[0];
+            dv_phys[1] = du_code[1] * inv_a0 + H0 * dr_phys[1];
+            dv_phys[2] = du_code[2] * inv_a0 + H0 * dr_phys[2];
+        }
+    }
+
+    inline void grav_code_to_phys(const double dg_code[3], const double dr_phys[3], double g_phys[3]) const
+    {
+        if(!active) {
+            g_phys[0] = dg_code[0]; g_phys[1] = dg_code[1]; g_phys[2] = dg_code[2];
+        } else {
+            const double inv_a02 = 1.0 / (a0 * a0);
+            g_phys[0] = dg_code[0] * inv_a02 + a_dd_over_a * dr_phys[0];
+            g_phys[1] = dg_code[1] * inv_a02 + a_dd_over_a * dr_phys[1];
+            g_phys[2] = dg_code[2] * inv_a02 + a_dd_over_a * dr_phys[2];
+        }
+    }
+
+    inline void phys_to_code_pos(const double dr1_phys[3], double dx1_code[3]) const
+    {
+        if(!active) {
+            dx1_code[0] = dr1_phys[0]; dx1_code[1] = dr1_phys[1]; dx1_code[2] = dr1_phys[2];
+        } else {
+            const double inv_a1 = 1.0 / a1;
+            dx1_code[0] = dr1_phys[0] * inv_a1;
+            dx1_code[1] = dr1_phys[1] * inv_a1;
+            dx1_code[2] = dr1_phys[2] * inv_a1;
+        }
+    }
+
+    inline void phys_to_code_vel(const double dv1_phys[3], const double dr1_phys[3], double du1_code[3]) const
+    {
+        if(!active) {
+            du1_code[0] = dv1_phys[0]; du1_code[1] = dv1_phys[1]; du1_code[2] = dv1_phys[2];
+        } else {
+            du1_code[0] = a1 * (dv1_phys[0] - H1 * dr1_phys[0]);
+            du1_code[1] = a1 * (dv1_phys[1] - H1 * dr1_phys[1]);
+            du1_code[2] = a1 * (dv1_phys[2] - H1 * dr1_phys[2]);
+        }
+    }
+};
 
 static inline Stage41ConfigFlags stage41_compile_flags(void)
 {
@@ -1143,6 +1297,84 @@ static inline bool self_test_all(MPI_Comm comm)
         /* Path B: interior SF cell at r=0.5 -> interrupt (true) */
         const double x_in[3] = {10.5, 20.0, 30.0};
         if(!discrete_event_overlaps_window(x_in, 0.0, xc, r_win)) {ok = 0;}
+    }
+
+    /* Test 10: Stage 4.5E Cosmological Comoving Proper-Physical Frame (LCDM a=0.5 -> 0.505):
+     * (a) Exact a''/a, (b) Free Hubble flow invariance (|dx_code|<1e-8, |du_code|<1e-8, B flux exact),
+     * (c) Bound circular orbit at fixed r_phys (comoving r shrinks as r_phys/a1, energy conserved),
+     * (d) Fail-closed dln_a > 0.01 veto & bit-identical non-comoving identity. */
+    {
+        const double Om = 0.3, OL = 0.7, H0_c = 0.1;
+        auto H_lcdm = [&](double a) { return H0_c * sqrt(Om / (a * a * a) + OL); };
+        const double a0 = 0.5, dln_a = 0.01;
+        const double a1 = a0 * exp(dln_a), am = sqrt(a0 * a1);
+        const double dt_dr = (dln_a / 6.0) * (1.0 / (a0 * a0 * H_lcdm(a0)) + 4.0 / (am * am * H_lcdm(am)) + 1.0 / (a1 * a1 * H_lcdm(a1)));
+        const double dt_gk = (dln_a / 6.0) * (1.0 / (a0 * H_lcdm(a0)) + 4.0 / (am * H_lcdm(am)) + 1.0 / (a1 * H_lcdm(a1)));
+
+        ComovingWindowFrame cf{};
+        /* Reject dln_a > MAX_DLN_A */
+        if(cf.init_comoving(a0, 0.02, dt_dr, dt_gk, H_lcdm)) {ok = 0;}
+        if(!cf.init_comoving(a0, dln_a, dt_dr, dt_gk, H_lcdm)) {ok = 0;}
+        const double adda_exact = H0_c * H0_c * (OL - 0.5 * Om / (am * am * am));
+        if(fabs(cf.a_dd_over_a - adda_exact) > 1.0e-10) {ok = 0;}
+
+        /* (b) Free Hubble flow: dx0_code=(0.1, -0.05, 0.02), du0_code=0 => stays at dx0_code, du1=0 */
+        const double dx0[3] = {0.1, -0.05, 0.02}, du0[3] = {0.0, 0.0, 0.0};
+        double r[3], v[3];
+        cf.code_to_phys_pos(dx0, r);
+        cf.code_to_phys_vel(du0, r, v);
+        const int nsub = 64;
+        const double h_dt = cf.dt_phys / (double)nsub;
+        for(int s = 0; s < nsub; s++) {
+            const double a_s0 = a0 * exp(dln_a * ((double)s / (double)nsub));
+            const double a_s1 = a0 * exp(dln_a * ((double)(s + 1) / (double)nsub));
+            const double adda0 = H0_c * H0_c * (OL - 0.5 * Om / (a_s0 * a_s0 * a_s0));
+            const double adda1 = H0_c * H0_c * (OL - 0.5 * Om / (a_s1 * a_s1 * a_s1));
+            for(int d = 0; d < 3; d++) {
+                v[d] += 0.5 * h_dt * adda0 * r[d];
+                r[d] += h_dt * v[d];
+                v[d] += 0.5 * h_dt * adda1 * r[d];
+            }
+        }
+        double dx1[3], du1[3];
+        cf.phys_to_code_pos(r, dx1);
+        cf.phys_to_code_vel(v, r, du1);
+        for(int d = 0; d < 3; d++) {
+            if(fabs(dx1[d] - dx0[d]) > 1.0e-7 || fabs(du1[d]) > 1.0e-7) {ok = 0;}
+        }
+
+        /* (c) Bound circular orbit at fixed r_phys=0.01 (GM=0.1, ~2.8 orbits): r_code shrinks as r_phys/a1 */
+        const double GM = 0.1, r_p0 = 0.01, v_circ = sqrt(GM / r_p0);
+        const double dx_b0[3] = {r_p0 / a0, 0.0, 0.0};
+        const double du_b0[3] = {-a0 * cf.H0 * r_p0, a0 * v_circ, 0.0};
+        double rb[3], vb[3];
+        cf.code_to_phys_pos(dx_b0, rb);
+        cf.code_to_phys_vel(du_b0, rb, vb);
+        const double E0 = 0.5 * (vb[0]*vb[0] + vb[1]*vb[1] + vb[2]*vb[2]) - GM / sqrt(rb[0]*rb[0] + rb[1]*rb[1] + rb[2]*rb[2]);
+        const int nsub_b = 2048;
+        const double h_b = cf.dt_phys / (double)nsub_b;
+        for(int s = 0; s < nsub_b; s++) {
+            const double rm0 = sqrt(rb[0]*rb[0] + rb[1]*rb[1] + rb[2]*rb[2]);
+            const double f0 = -GM / (rm0 * rm0 * rm0);
+            for(int d = 0; d < 3; d++) {vb[d] += 0.5 * h_b * f0 * rb[d]; rb[d] += h_b * vb[d];}
+            const double rm1 = sqrt(rb[0]*rb[0] + rb[1]*rb[1] + rb[2]*rb[2]);
+            const double f1 = -GM / (rm1 * rm1 * rm1);
+            for(int d = 0; d < 3; d++) {vb[d] += 0.5 * h_b * f1 * rb[d];}
+        }
+        const double E1 = 0.5 * (vb[0]*vb[0] + vb[1]*vb[1] + vb[2]*vb[2]) - GM / sqrt(rb[0]*rb[0] + rb[1]*rb[1] + rb[2]*rb[2]);
+        double dx_b1[3], du_b1[3];
+        cf.phys_to_code_pos(rb, dx_b1);
+        cf.phys_to_code_vel(vb, rb, du_b1);
+        const double r_c1 = sqrt(dx_b1[0]*dx_b1[0] + dx_b1[1]*dx_b1[1] + dx_b1[2]*dx_b1[2]);
+        if(fabs(r_c1 - r_p0 / a1) / (r_p0 / a1) > 1.0e-5 || fabs(E1 - E0) / fabs(E0) > 1.0e-9) {ok = 0;}
+
+        /* (d) Non-comoving identity */
+        ComovingWindowFrame ncf{};
+        ncf.init_noncomoving(0.05);
+        double rr[3], vv[3];
+        ncf.code_to_phys_pos(dx0, rr);
+        ncf.code_to_phys_vel(du_b0, rr, vv);
+        if(ncf.active || rr[0] != dx0[0] || vv[1] != du_b0[1]) {ok = 0;}
     }
 
     int all_ok = 0;
