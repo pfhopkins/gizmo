@@ -2673,7 +2673,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
     } /* !AllowInlineKdk */
 }
 
-void ml_ss_launch_gas_thermo_mlp_kernel(
+bool ml_ss_launch_gas_thermo_mlp_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
     const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
     const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
@@ -2681,15 +2681,20 @@ void ml_ss_launch_gas_thermo_mlp_kernel(
     const MlArchSpec &th_arch, const double *d_th_params,
     const MlSsAnchorTraj &anc_traj)
 {
-    if(n_gas <= 0 || !d_th_params) {return;}
-    /* Fail-closed architecture validation before GPU dense-MLP launch */
-    if(th_arch.in_dim != 4 || th_arch.n_layers <= 0 || th_arch.n_layers > ML_MAX_LAYERS) {return;}
+    if(n_gas <= 0) {return true;}
+    /* Strict fail-closed architecture, layer-chain, and parameter-bounds validation */
+    if(!d_th_params || th_arch.in_dim != 4 || th_arch.n_layers <= 0 || th_arch.n_layers > ML_MAX_LAYERS) {return false;}
+    int prev_dim = th_arch.in_dim;
     for(int l = 0; l < th_arch.n_layers; l++) {
         const MlLayerDesc &L = th_arch.layers[l];
-        if(L.kind != ML_LAYER_DENSE || L.in_dim <= 0 || L.out_dim <= 0 ||
-           L.in_dim > ML_MAX_ONLINE_WIDTH || L.out_dim > ML_MAX_ONLINE_WIDTH) {return;}
-        if(L.act_kind != ML_ACT_LINEAR && L.act_kind != ML_ACT_TANH && L.act_kind != ML_ACT_SILU) {return;}
+        if(L.kind != ML_LAYER_DENSE || L.in_dim != prev_dim || L.out_dim <= 0 ||
+           L.in_dim > ML_MAX_ONLINE_WIDTH || L.out_dim > ML_MAX_ONLINE_WIDTH) {return false;}
+        if(L.act_kind != ML_ACT_LINEAR && L.act_kind != ML_ACT_TANH && L.act_kind != ML_ACT_SILU) {return false;}
+        const uint64_t end_off = (uint64_t)L.param_offset + (uint64_t)L.in_dim * (uint64_t)L.out_dim + (uint64_t)L.out_dim;
+        if(end_off > (uint64_t)th_arch.n_params) {return false;}
+        prev_dim = L.out_dim;
     }
+    if(prev_dim < 1) {return false;}
     const double r_sc = (r_cut > 1.0e-6) ? r_cut : 1.0e-6;
     const double v_sc = (v_circ_ref > 1.0e-6) ? v_circ_ref : 1.0e-6;
     const double u_sc = (u_ref > 1.0e-12) ? u_ref : 1.0e-12;
@@ -2739,6 +2744,7 @@ void ml_ss_launch_gas_thermo_mlp_kernel(
             }
             d_gas_in(g, 1) = lam;
         });
+    return true;
 }
 
 void ml_ss_launch_neural_gas_propose_kernel(

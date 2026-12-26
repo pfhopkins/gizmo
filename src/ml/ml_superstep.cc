@@ -1593,9 +1593,10 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 Kokkos::deep_copy(exec, dg_in, hg_in);
                 Kokkos::deep_copy(exec, dg_gin, hg_gin);
                 /* Evaluate ss_mp_thermo_3d directly on GPU from l_th.dev_params via the validated
-                 * lean dense-MLP kernel (zero host weight copy, zero serial host MLP loop). */
+                 * lean dense-MLP kernel (fail-closed if architecture check rejects). */
+                bool th_mlp_ok = true;
                 if(has_th) {
-                    ml_ss_launch_gas_thermo_mlp_kernel(
+                    th_mlp_ok = ml_ss_launch_gas_thermo_mlp_kernel(
                         exec, dg_in, dg_gin, ng, window_dt, c->open_r_cut,
                         c->open_v_circ_ref, c->open_u_ref, (double)All.MinEgySpec,
                         l_th.arch, l_th.dev_params, c->open_anc_traj);
@@ -1613,8 +1614,8 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 const double beta_v = 0.0;
                 const double u_irr  = 0.0;
 #endif
-                bool vslab_ok = true;
-                if(sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
+                bool vslab_ok = th_mlp_ok;
+                if(vslab_ok && sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
                     vslab_ok = ml_ss_evolve_disk_vert_slab_host(
                         sh_gas.vert_slab, window_dt, beta_on, beta_v, u_irr, (double)All.MinEgySpec);
                 }
