@@ -9733,20 +9733,24 @@ void ml_superstep_before_closing_kick(void)
     cf_run_fresh_grav_if_needed();
     for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
         ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
-        compute_hydro_densities_and_forces();
+        compute_hydro_derived_fields_source_free();
         cf_run_fresh_grav_if_needed();
     }
     /* Capture pre-cooling hydro DtInternalEnergy on active gas cells BEFORE cooling zeroes it (P1-1!) */
     ss_capture_pre_cool_hydro_dtu();
     /* Exact trapezoidal cross-boundary MFM impulse & energy reconciliation for any just-committed
      * open-boundary embedded gas core-flow pocket (if a boundary shock triggers KDK recovery, refresh
-     * native gravity + hydro and re-verify before do_second_halfstep_kick() with zero energy clipping!). */
+     * native gravity + source-free hydro and re-verify before do_second_halfstep_kick() with zero
+     * discrete-source double-application and zero energy clipping!). */
     if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
         ml_ss_mp_coord::g_cf_grav_rerun_needed = 1;
         cf_run_fresh_grav_if_needed();
-        compute_hydro_densities_and_forces();
-        ml_ss_mp_coord::g_cf_grav_rerun_needed = 1;
-        cf_run_fresh_grav_if_needed();
+        ml_ss_mp_coord::g_cf_density_rerun_needed = 1;
+        for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
+            ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
+            compute_hydro_derived_fields_source_free();
+            cf_run_fresh_grav_if_needed();
+        }
         ss_capture_pre_cool_hydro_dtu();
         (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
     }

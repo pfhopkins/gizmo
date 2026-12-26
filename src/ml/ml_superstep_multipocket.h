@@ -99,6 +99,8 @@ struct CfPocketCtx {
     std::vector<MlCfMemberState> shadow_open_states;
     std::vector<MlCfMemberOut>   shadow_m1_pred;
     int                          active_budget_idx = -1; /* index into cohort-keyed g_cf_cohort_budgets (slot-independent!) */
+    bool                         pending_recal_budget_reset = false;
+    uint64_t                     pending_recal_budget_epoch = 0ULL;
     int                          last_jump_bins = 2;
     int                          last_b_cut     = 2;
     std::vector<MlCfMemberState> cal_open_states;
@@ -132,6 +134,7 @@ struct CfCohortBudget {
     double                     cum_signed_alpha    = 0.0;
     double                     cum_sq_alpha        = 0.0;
     bool                       headroom_recal_used = false;
+    bool                       has_gas             = false;
     int64_t                    alpha_budget_ti     = 0;
     std::vector<MlParticleKey> keys;
 };
@@ -189,10 +192,10 @@ static inline double cf_key_overlap_frac(const std::vector<MlParticleKey> &cur,
 }
 
 /* Resolve cohort budget across ALL stored cohorts by >=50% key overlap (slot-independent!).
- * Strictly excludes entries referenced by any open/calibrating/shadow pocket AND all lifetime-locked
- * collisionless cohorts from eviction; returns -1 (fail-closed admission veto) if no slot is eligible! */
+ * Strictly excludes entries referenced by any open/calibrating/shadow pocket AND ANY charged
+ * collisionless cohort (preserving exact lifetime drift!) from eviction; returns -1 if full! */
 static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKey> &cur_keys_sorted,
-                                                  int64_t ti_cur)
+                                                  int64_t ti_cur, bool has_gas = false)
 {
     int best_idx = -1;
     double best_ov = 0.0;
@@ -202,13 +205,14 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
     }
     if(best_idx >= 0) {return best_idx;}
     CfCohortBudget nb{};
+    nb.has_gas         = has_gas;
     nb.alpha_budget_ti = ti_cur;
     nb.keys            = cur_keys_sorted;
     if(g_cf_cohort_budgets.size() < ML_CF_MAX_COHORT_BUDGETS) {
         g_cf_cohort_budgets.push_back(std::move(nb));
         return (int)g_cf_cohort_budgets.size() - 1;
     }
-    /* Evict oldest unlocked entry not referenced by any active pocket; NEVER overwrite locked/in-use entries! */
+    /* Evict oldest reclaimable entry: NEVER evict any in-use entry OR any charged collisionless entry! */
     int ev_idx = -1;
     int64_t ev_ti = INT64_MAX;
     for(size_t b = 0; b < g_cf_cohort_budgets.size(); b++) {
@@ -223,10 +227,12 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
         }
         if(in_use) {continue;}
         const auto &cb = g_cf_cohort_budgets[b];
-        const bool locked_like = cb.headroom_recal_used || (std::fabs(cb.cum_signed_alpha) >= 0.018);
-        if(!locked_like && cb.alpha_budget_ti < ev_ti) {ev_ti = cb.alpha_budget_ti; ev_idx = (int)b;}
+        const bool charged_collisionless =
+            (!cb.has_gas) && (cb.headroom_recal_used || std::fabs(cb.cum_signed_alpha) > 0.0 ||
+                              cb.cum_abs_alpha > 0.0 || cb.cum_sq_alpha > 0.0);
+        if(!charged_collisionless && cb.alpha_budget_ti < ev_ti) {ev_ti = cb.alpha_budget_ti; ev_idx = (int)b;}
     }
-    if(ev_idx < 0) {return -1;} /* All 32 entries are in-use or lifetime-locked: fail closed! */
+    if(ev_idx < 0) {return -1;} /* All 32 entries are in-use or charged collisionless: fail closed! */
     g_cf_cohort_budgets[(size_t)ev_idx] = std::move(nb);
     return ev_idx;
 }
@@ -248,13 +254,13 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
     push_raw(&n_slots, sizeof(n_slots));
     for(uint32_t b = 0u; b < n_budgets; b++) {
         const CfCohortBudget &cb = g_cf_cohort_budgets[b];
-        const uint32_t hr = cb.headroom_recal_used ? 1u : 0u;
+        const uint32_t flags = (cb.headroom_recal_used ? 1u : 0u) | (cb.has_gas ? 2u : 0u);
         const uint32_t nk = (uint32_t)cb.keys.size();
         push_raw(&cb.cum_abs_alpha, sizeof(double));
         push_raw(&cb.cum_signed_alpha, sizeof(double));
         push_raw(&cb.cum_sq_alpha, sizeof(double));
         push_raw(&cb.alpha_budget_ti, sizeof(int64_t));
-        push_raw(&hr, sizeof(hr));
+        push_raw(&flags, sizeof(flags));
         push_raw(&nk, sizeof(nk));
         if(nk > 0u) {push_raw(cb.keys.data(), (size_t)nk * sizeof(MlParticleKey));}
     }
@@ -296,7 +302,8 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         if(!std::isfinite(tmp_b[b].cum_abs_alpha) || !std::isfinite(tmp_b[b].cum_signed_alpha) ||
            !std::isfinite(tmp_b[b].cum_sq_alpha) || tmp_b[b].cum_abs_alpha < 0.0 ||
            tmp_b[b].cum_sq_alpha < 0.0 || nk > (uint32_t)ML_CF_MAX_MEMBERS) {return false;}
-        tmp_b[b].headroom_recal_used = (hr != 0u);
+        tmp_b[b].headroom_recal_used = ((hr & 1u) != 0u);
+        tmp_b[b].has_gas             = ((hr & 2u) != 0u);
         tmp_b[b].keys.resize(nk);
         if(nk > 0u && !pop_raw(tmp_b[b].keys.data(), (size_t)nk * sizeof(MlParticleKey))) {return false;}
     }
@@ -1596,8 +1603,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #endif
             int cal_cool_ok_all = 0;
             MPI_Allreduce(&cal_cool_ok_loc, &cal_cool_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            bool cal_sub_ok = false;
             if(cal_cool_ok_all) {
-                (void)ml_op_core_flow_finish_calibration_async(
+                cal_sub_ok = ml_op_core_flow_finish_calibration_async(
                     MPI_COMM_WORLD, r, topo_ep, dt_actual, end_loc.data(), (int)end_loc.size(),
                     pc.meta.has_gas ? cal_ub.data() : nullptr);
             } else {
@@ -1605,12 +1613,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     MPI_COMM_WORLD, r, topo_ep, -1.0, nullptr, 0, nullptr);
             }
             pc.cal_open_states.clear();
-            if(pc.active_budget_idx >= 0 && (size_t)pc.active_budget_idx < g_cf_cohort_budgets.size()) {
-                auto &cb = g_cf_cohort_budgets[(size_t)pc.active_budget_idx];
-                cb.cum_abs_alpha = 0.0;
-                cb.cum_sq_alpha  = 0.0; /* Per-epoch RSS jitter resets on recalibration; collisionless cum_signed_alpha survives! */
-                if(pc.meta.has_gas) {cb.cum_signed_alpha = 0.0;}
-                cb.alpha_budget_ti = (int64_t)All.Ti_Current;
+            /* Defer per-epoch jitter budget reset until the replacement generation for this
+             * exact cal_epoch is actually collectively published (never clear on failed cal!). */
+            if(cal_sub_ok) {
+                pc.pending_recal_budget_reset = true;
+                pc.pending_recal_budget_epoch = pc.cal_epoch;
             }
         }
     }
@@ -2069,10 +2076,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         /* Bind slot r to cohort-keyed global budget registry BEFORE readiness/calibration checks
          * so a locked cohort retains its lifetime drift budget even if assigned to a different slot! */
-        const int b_idx = cf_find_or_create_cohort_budget(glob_keys_sorted, (int64_t)All.Ti_Current);
+        const int b_idx = cf_find_or_create_cohort_budget(glob_keys_sorted, (int64_t)All.Ti_Current, pm.has_gas != 0);
         if(b_idx < 0) {charge_exit_ms(); continue;} /* Registry saturated with locked/in-use cohorts: fail closed */
         pc.active_budget_idx = b_idx;
         CfCohortBudget &cb = g_cf_cohort_budgets[(size_t)b_idx];
+        cb.has_gas = (pm.has_gas != 0);
 
         /* Mode 1: cohort-bound calibration epoch & collective readiness agreement across all ranks.
          * Empty cal_cohort_keys (e.g., fresh run or un-persisted restart) ALWAYS advances cal_epoch
@@ -2114,6 +2122,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 continue;
             }
             pc.cal_attempts = 0;
+            /* Replacement generation for this exact cal_epoch is now collectively published:
+             * reset per-epoch jitter counters (preserving collisionless cum_signed_alpha!). */
+            if(pc.pending_recal_budget_reset && pc.pending_recal_budget_epoch == pc.cal_epoch) {
+                pc.pending_recal_budget_reset = false;
+                cb.cum_abs_alpha = 0.0;
+                cb.cum_sq_alpha  = 0.0;
+                if(pm.has_gas) {cb.cum_signed_alpha = 0.0;}
+                cb.alpha_budget_ti = (int64_t)All.Ti_Current;
+            }
         }
 
         /* Shared classical Strang cooling baseline helper (identical across calibration & proposal attempts).
@@ -3393,9 +3410,43 @@ static void cf_remap_post_decomp_suppression_collective(MPI_Comm comm, const MlP
         remap_one_mask(pc.is_closing_supp, pc.closing_supp_idx, pc.closing_supp_keys, pc.has_closing_supp);
         remap_one_mask(pc.is_cooling_supp, pc.cooling_supp_idx, pc.cooling_supp_keys, pc.has_cooling_supp);
         {
-            std::vector<uint8_t> tmp_rmask;
-            int has_rec = pc.pending_bndry_reconcile ? 1 : 0;
-            remap_one_mask(tmp_rmask, pc.rec_bndry_indices, pc.rec_bndry_keys, has_rec);
+            /* Remap pending closing boundary reconciliation indices, keys, AND opening states in exact lockstep! */
+            int loc_has_r = (pc.pending_bndry_reconcile || !pc.rec_bndry_keys.empty()) ? 1 : 0;
+            int glob_has_r = 0;
+            MPI_Allreduce(&loc_has_r, &glob_has_r, 1, MPI_INT, MPI_LOR, comm);
+            if(glob_has_r) {
+                const int n_loc_s = (int)pc.rec_bndry_open_states.size();
+                std::vector<int> scnt((size_t)n_ranks, 0), sdisp((size_t)n_ranks, 0);
+                MPI_Allgather(&n_loc_s, 1, MPI_INT, scnt.data(), 1, MPI_INT, comm);
+                int n_tot_s = 0;
+                for(int rk = 0; rk < n_ranks; rk++) {sdisp[(size_t)rk] = n_tot_s; n_tot_s += scnt[(size_t)rk];}
+                std::vector<int> bscnt((size_t)n_ranks), bsdisp((size_t)n_ranks);
+                for(int rk = 0; rk < n_ranks; rk++) {
+                    bscnt[(size_t)rk]  = scnt[(size_t)rk]  * (int)sizeof(MlCfMemberState);
+                    bsdisp[(size_t)rk] = sdisp[(size_t)rk] * (int)sizeof(MlCfMemberState);
+                }
+                std::vector<MlCfMemberState> all_os((size_t)n_tot_s);
+                if(n_tot_s > 0) {
+                    MPI_Allgatherv(pc.rec_bndry_open_states.empty() ? nullptr : pc.rec_bndry_open_states.data(),
+                                   n_loc_s * (int)sizeof(MlCfMemberState), MPI_BYTE,
+                                   all_os.data(), bscnt.data(), bsdisp.data(), MPI_BYTE, comm);
+                }
+                std::unordered_map<MlParticleKey, size_t, KeyHash> os_by_k;
+                os_by_k.reserve((size_t)n_tot_s * 2u + 8u);
+                for(int m = 0; m < n_tot_s; m++) {os_by_k[all_os[(size_t)m].key] = (size_t)m;}
+
+                std::vector<uint8_t> tmp_rmask;
+                int has_rec = pc.pending_bndry_reconcile ? 1 : 0;
+                remap_one_mask(tmp_rmask, pc.rec_bndry_indices, pc.rec_bndry_keys, has_rec);
+                pc.rec_bndry_open_states.clear();
+                pc.rec_bndry_open_states.reserve(pc.rec_bndry_keys.size());
+                for(const auto &rk : pc.rec_bndry_keys) {
+                    auto it_os = os_by_k.find(rk);
+                    if(it_os != os_by_k.end()) {
+                        pc.rec_bndry_open_states.push_back(all_os[it_os->second]);
+                    }
+                }
+            }
         }
     }
 }
