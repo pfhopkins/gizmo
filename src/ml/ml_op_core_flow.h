@@ -9,12 +9,12 @@
  * added to `particle_data` / `gas_cell_data`.
  *
  * Physics-factorized Engine 1 operators (both strictly <= ML_MAX_ONLINE_SAMPLE_STRIDE=16):
- *   1. `cf_kin_3d`    (9 -> 24 -> 24 -> 6, 990 params, stride=16, 4 pocket slots):
+ *   1. `cf_kin_3d`    (9 -> 16 -> 16 -> 6, 534 params, stride=16, 4 pocket slots):
  *      SO(3)-equivariant, Galilean-invariant 3D position + velocity residual
  *      expressed in each member's intrinsic local orthonormal frame R_i
  *      (explicitly handling rank-0 rest, rank-1 axial/radial collapse/outflow,
  *      and rank-2 general 3D turbulent flows).
- *   2. `cf_thermo_3d` (10 -> 20 -> 20 -> 2, 682 params, stride=13, 4 pocket slots):
+ *   2. `cf_thermo_3d` (10 -> 16 -> 16 -> 2, 482 params, stride=13, 4 pocket slots):
  *      3D gas internal-energy & density residual beyond the exact SSOT
  *      adiabatic + Strang-split cooling baseline (zero double-counting).
  *
@@ -71,10 +71,6 @@ struct MlCfMemberOut {
     double u1             = 0.0;
     double rho1           = 0.0;
     double du_cool_signed = 0.0;
-    double E0             = 0.0;
-    double E1             = 0.0;
-    double L0[3]          = {0.0, 0.0, 0.0};
-    double L1[3]          = {0.0, 0.0, 0.0};
     int    ok             = 0;
 };
 

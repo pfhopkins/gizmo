@@ -1782,7 +1782,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
         if constexpr (!AllowInlineKdk) {
             if(need_kdk_out) {*need_kdk_out = 1;}
             return false;
-        }
+        } else {
         if(path_out) {*path_out = 3;}
         if(sh_eff.gas_disk_vert && sh_eff.vert_slab.valid) {
             const double nx = sh_eff.disk_axis[0], ny = sh_eff.disk_axis[1], nz = sh_eff.disk_axis[2];
@@ -1982,6 +1982,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
         L1_out[2] = r1[0]*v1[1] - r1[1]*v1[0];
         u1_out = u_cur; du_cool_out = duc;
         return isfinite(E1_out) && isfinite(u1_out) && isfinite(du_cool_out);
+        } /* AllowInlineKdk */
     };
 
     if constexpr (AllowInlineKdk) {
@@ -2681,6 +2682,14 @@ void ml_ss_launch_gas_thermo_mlp_kernel(
     const MlSsAnchorTraj &anc_traj)
 {
     if(n_gas <= 0 || !d_th_params) {return;}
+    /* Fail-closed architecture validation before GPU dense-MLP launch */
+    if(th_arch.in_dim != 4 || th_arch.n_layers <= 0 || th_arch.n_layers > ML_MAX_LAYERS) {return;}
+    for(int l = 0; l < th_arch.n_layers; l++) {
+        const MlLayerDesc &L = th_arch.layers[l];
+        if(L.kind != ML_LAYER_DENSE || L.in_dim <= 0 || L.out_dim <= 0 ||
+           L.in_dim > ML_MAX_ONLINE_WIDTH || L.out_dim > ML_MAX_ONLINE_WIDTH) {return;}
+        if(L.act_kind != ML_ACT_LINEAR && L.act_kind != ML_ACT_TANH && L.act_kind != ML_ACT_SILU) {return;}
+    }
     const double r_sc = (r_cut > 1.0e-6) ? r_cut : 1.0e-6;
     const double v_sc = (v_circ_ref > 1.0e-6) ? v_circ_ref : 1.0e-6;
     const double u_sc = (u_ref > 1.0e-12) ? u_ref : 1.0e-12;
@@ -2703,20 +2712,16 @@ void ml_ss_launch_gas_thermo_mlp_kernel(
             if(f2 < -1.0) {f2 = -1.0;} else if(f2 > 1.0) {f2 = 1.0;}
             double f3 = log(u0 / u_sc);
             if(f3 < -3.0) {f3 = -3.0;} else if(f3 > 3.0) {f3 = 3.0;}
-            double feat[4] = {f0, f1, f2, f3};
             double b0[ML_MAX_ONLINE_WIDTH], b1[ML_MAX_ONLINE_WIDTH];
-            const int in0 = (th_arch.in_dim <= 4) ? th_arch.in_dim : 4;
-            for(int j = 0; j < in0; j++) {b0[j] = feat[j];}
+            b0[0] = f0; b0[1] = f1; b0[2] = f2; b0[3] = f3;
             const double *in_p = b0;
             double *out_p = b1;
-            int off = 0;
             for(int l = 0; l < th_arch.n_layers; l++) {
-                const int id = th_arch.layers[l].in_dim;
-                const int od = th_arch.layers[l].out_dim;
+                const int id  = th_arch.layers[l].in_dim;
+                const int od  = th_arch.layers[l].out_dim;
                 const int act = th_arch.layers[l].act_kind;
-                const double *W = d_th_params + off;
+                const double *W = d_th_params + th_arch.layers[l].param_offset;
                 const double *B = W + id * od;
-                off += id * od + od;
                 for(int o = 0; o < od; o++) {
                     double s = B[o];
                     const double *wo = W + o * id;
@@ -2756,7 +2761,7 @@ void ml_ss_launch_neural_gas_propose_kernel(
     int *d_path_out)
 {
     if(n_local <= 0) {return;}
-    /* Two-pass compacted GPU dispatch (Stage 4.5):
+    /* Two-pass compacted GPU dispatch:
      *   Pass 1: Ultra-lean O(1) neural action-angle + vertical-slab kernel with ZERO KDK loop compiled in,
      *           eliminating Blackwell/MI250X register spills and warp divergence on fallback cells.
      *   Pass 2: Executed strictly on cells flagged d_need_kdk(k)==1 using original d_in/d_gas_in. */

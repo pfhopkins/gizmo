@@ -5,7 +5,7 @@
  * Thin Engine 1 ML adapter wrapping the standalone classical GPU-resident
  * implicit multi-group M1 Schur-PCG solver (`src/radiation/rt_implicit_schur.{h,cc}`).
  *
- * Stage 4.5 Architecture:
+ * Async Engine 1 + GPU-Batched Architecture:
  *   - Compact 12 -> 24 -> 24 -> 1 tanh-tanh-linear MLP (937 parameters,
  *     sample stride 14 <= ML_MAX_ONLINE_SAMPLE_STRIDE, online params <= 1536).
  *   - 2 flat Kokkos::RangePolicy(N_RT_FREQ_BINS * n_core) passes computing
@@ -990,7 +990,7 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
     ml_rt_mlp_eval_dev(par, xin, yout);
     if(!std::isfinite(yout[0])) {ok = 0;}
 
-    /* 2. Stage 4.5 S45-A: End-to-end async Engine 1 DAG submit -> idle pump -> collective publish
+    /* 2. End-to-end async Engine 1 DAG submit -> idle pump -> collective publish
      *    -> zero-copy device lease parity + negative-control bad-model RMSE rejection */
     if(!ml_engine_alloc_generic_pools()) {ok = 0;}
     if(ok) {

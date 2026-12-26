@@ -1592,8 +1592,8 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 }
                 Kokkos::deep_copy(exec, dg_in, hg_in);
                 Kokkos::deep_copy(exec, dg_gin, hg_gin);
-                /* Stage 4.5 Track A: evaluate ss_mp_thermo_3d directly on GPU from l_th.dev_params
-                 * via generic ml_eval_forward() (zero host weight copy, zero serial host MLP loop!). */
+                /* Evaluate ss_mp_thermo_3d directly on GPU from l_th.dev_params via the validated
+                 * lean dense-MLP kernel (zero host weight copy, zero serial host MLP loop). */
                 if(has_th) {
                     ml_ss_launch_gas_thermo_mlp_kernel(
                         exec, dg_in, dg_gin, ng, window_dt, c->open_r_cut,
