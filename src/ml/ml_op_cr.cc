@@ -836,7 +836,7 @@ static inline std::vector<CrImplicitParticleKey> ml_cr_convert_cc_keys(const MlC
     if(!cc_keys || n_cc_keys <= 0) { return out; }
     out.resize((size_t)n_cc_keys);
     for(int k = 0; k < n_cc_keys; k++) {
-        out[(size_t)k] = CrImplicitParticleKey{cc_keys[k].id, cc_keys[k].id_child, cc_keys[k].id_gen};
+        out[(size_t)k] = CrImplicitParticleKey{cc_keys[k].id, cc_keys[k].child, cc_keys[k].gen};
     }
     return out;
 }
