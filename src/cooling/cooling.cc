@@ -317,11 +317,7 @@ COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, dou
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt
-#ifdef RT_IMPLICIT_SCHUR_CORE
-    , int nonfatal_probe = 0, int *probe_failed_out = nullptr
-#endif
-);
+COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt, int nonfatal_probe = 0, int *probe_failed_out = nullptr);
 /* Functions moved to cooling_functions.h for cross-TU GPU callability:
    find_abundances_and_rates, convert_u_to_temp, convert_temp_to_u,
    return_local_gammamultiplier, return_uvb_shieldfac, ThermalProperties.
@@ -2212,11 +2208,7 @@ void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particl
         }
 #endif
 #ifdef COOL_MOLECFRAC_NONEQM
-        update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, nullptr
-#ifdef RT_IMPLICIT_SCHUR_CORE
-            , nonfatal_probe, probe_failed_out
-#endif
-        ); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+        update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, nullptr, nonfatal_probe, probe_failed_out); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
 #ifdef RT_IMPLICIT_SCHUR_CORE
         if(nonfatal_probe && probe_failed_out && *probe_failed_out) {return;}
 #endif
@@ -2501,11 +2493,7 @@ void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particl
                  && docooling_state.temperature > 0.0
                  && isfinite(docooling_state.temperature))
                 ? &docooling_state : nullptr;
-            update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt
-#ifdef RT_IMPLICIT_SCHUR_CORE
-                , nonfatal_probe, probe_failed_out
-#endif
-            ); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+            update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt, nonfatal_probe, probe_failed_out); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
         }
 #endif
         
@@ -4338,12 +4326,10 @@ static KOKKOS_INLINE_FUNCTION double cooling_log_interp_pos(double f0, double a,
 
 /* subroutine to update the molecular fraction using our implicit solver for a simple --single-species-- network (just H2) */
 COOLING_NOINLINE_FUNCTION
-static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt
-#ifdef RT_IMPLICIT_SCHUR_CORE
-    , int nonfatal_probe, int *probe_failed_out
-#endif
-)
+static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt, int nonfatal_probe, int *probe_failed_out)
 {
+    (void)nonfatal_probe;
+    (void)probe_failed_out;
     if(dtime_cgs <= 0) {return;}
 #ifdef COOL_MOLECFRAC_NONEQM
     // first define a number of environmental variables that are fixed over this update step

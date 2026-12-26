@@ -116,6 +116,9 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 #if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
     swept_volume_limiter_free();    /* Kokkos shared space: before Kokkos is finalised */
 #endif
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+    rt_implicit_schur_finalize();   /* Kokkos device workspace: before Kokkos is finalised */
+#endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
     single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
 #endif

@@ -40,6 +40,7 @@
 #include "rt_implicit_schur.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -590,9 +591,12 @@ double rt_cell_native_dt(int i, struct particle_data *P_sub, struct gas_cell_dat
     return (isfinite(dt_r) && dt_r > 0.0) ? dt_r : 1.0e-12;
 }
 
+/* Maximum directed CSR edges materialized before falling back to native subcycling. */
+static constexpr size_t RT_IMP_MAX_CSR_EDGES = 16u * 1024u * 1024u;
+
 /* Build full periodic-aware symmetric CSR neighbor list via 3D spatial hash on host (~0.3 ms for 4k cells). */
 RT_IMP_NOINLINE
-static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, int n_tot,
+static bool rt_build_csr_graph(const struct particle_data *P_sub, int n_core, int n_tot,
                                RtImpCsrGraph &g)
 {
     g.n_core = n_core;
@@ -602,7 +606,7 @@ static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, in
     const int n_ghost = std::max(0, n_tot - n_core);
     g.ghost_row_ptr.assign((size_t)(n_ghost + 1), 0);
     g.ghost_edge_idx.clear();
-    if(n_core <= 0 || n_tot <= 0) {return;}
+    if(n_core <= 0 || n_tot <= 0) {return true;}
 
     const double x0 = (double)P_sub[0].Pos[0], y0 = (double)P_sub[0].Pos[1], z0 = (double)P_sub[0].Pos[2];
     double mn[3] = {0.0, 0.0, 0.0}, mx[3] = {0.0, 0.0, 0.0};
@@ -627,40 +631,82 @@ static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, in
 
     const double span = std::max({mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2], h_max, 1.0e-12});
     const double cell_w = std::max(h_max, span / 32.0);
-    const int nx = std::max(1, std::min(64, (int)std::ceil((mx[0] - mn[0]) / cell_w) + 1));
-    const int ny = std::max(1, std::min(64, (int)std::ceil((mx[1] - mn[1]) / cell_w) + 1));
-    const int nz = std::max(1, std::min(64, (int)std::ceil((mx[2] - mn[2]) / cell_w) + 1));
+    double orig[3] = {mn[0], mn[1], mn[2]};
+    double cw[3]   = {cell_w, cell_w, cell_w};
+    int n_dim[3]   = {
+        std::max(1, std::min(64, (int)std::ceil((mx[0] - mn[0]) / cell_w) + 1)),
+        std::max(1, std::min(64, (int)std::ceil((mx[1] - mn[1]) / cell_w) + 1)),
+        std::max(1, std::min(64, (int)std::ceil((mx[2] - mn[2]) / cell_w) + 1))
+    };
+    bool per[3] = {false, false, false};
+#ifdef BOX_PERIODIC
+    const double bsz[3] = {(double)boxSize_X, (double)boxSize_Y, (double)boxSize_Z};
+    for(int d = 0; d < NUMDIMS; d++) {
+        if(bsz[d] > 0.0 && (mx[d] - mn[d] + 2.0 * h_max >= bsz[d])) {
+            per[d]   = true;
+            orig[d]  = -0.5 * bsz[d];
+            n_dim[d] = std::max(1, std::min(64, (int)std::floor(bsz[d] / cell_w)));
+            cw[d]    = bsz[d] / (double)n_dim[d]; /* guaranteed >= cell_w >= h_max */
+        }
+    }
+#endif
+    const int nx = n_dim[0], ny = n_dim[1], nz = n_dim[2];
     const int ngrid = nx * ny * nz;
 
     std::vector<int> head((size_t)ngrid, -1);
     std::vector<int> next((size_t)n_tot, -1);
     std::vector<int> cix((size_t)n_tot), ciy((size_t)n_tot), ciz((size_t)n_tot);
     for(int i = 0; i < n_tot; i++) {
-        int ix = std::max(0, std::min(nx - 1, (int)std::floor((rx[(size_t)i] - mn[0]) / cell_w)));
-        int iy = std::max(0, std::min(ny - 1, (int)std::floor((ry[(size_t)i] - mn[1]) / cell_w)));
-        int iz = std::max(0, std::min(nz - 1, (int)std::floor((rz[(size_t)i] - mn[2]) / cell_w)));
+        int ix = std::max(0, std::min(nx - 1, (int)std::floor((rx[(size_t)i] - orig[0]) / cw[0])));
+        int iy = std::max(0, std::min(ny - 1, (int)std::floor((ry[(size_t)i] - orig[1]) / cw[1])));
+        int iz = std::max(0, std::min(nz - 1, (int)std::floor((rz[(size_t)i] - orig[2]) / cw[2])));
         cix[(size_t)i] = ix; ciy[(size_t)i] = iy; ciz[(size_t)i] = iz;
         const int b = (ix * ny + iy) * nz + iz;
         next[(size_t)i] = head[(size_t)b];
         head[(size_t)b] = i;
     }
 
+    auto fill_axis_buckets = [](int c, int n, bool periodic, int out_b[3]) -> int {
+        if(n <= 1) {out_b[0] = 0; return 1;}
+        if(periodic && n == 2) {out_b[0] = 0; out_b[1] = 1; return 2;}
+        int cnt = 0;
+        for(int d = -1; d <= 1; d++) {
+            int b = c + d;
+            if(periodic) {
+                if(b < 0) {b += n;}
+                else if(b >= n) {b -= n;}
+            } else {
+                if(b < 0 || b >= n) {continue;}
+            }
+            out_b[cnt++] = b;
+        }
+        return cnt;
+    };
+
     std::vector<std::vector<int>> adj((size_t)n_tot);
+    std::atomic<size_t> edge_count{0};
+    std::atomic<int> edge_overflow{0};
     rt_host_par_for(n_core, [&](int i) {
+        if(edge_overflow.load(std::memory_order_relaxed)) {return;}
         auto &row = adj[(size_t)i];
         row.reserve(48);
-        const int ix0 = std::max(0, cix[(size_t)i] - 1), ix1 = std::min(nx - 1, cix[(size_t)i] + 1);
-        const int iy0 = std::max(0, ciy[(size_t)i] - 1), iy1 = std::min(ny - 1, ciy[(size_t)i] + 1);
-        const int iz0 = std::max(0, ciz[(size_t)i] - 1), iz1 = std::min(nz - 1, ciz[(size_t)i] + 1);
+        int bx[3], by[3], bz[3];
+        const int nbx = fill_axis_buckets(cix[(size_t)i], nx, per[0], bx);
+        const int nby = fill_axis_buckets(ciy[(size_t)i], ny, per[1], by);
+        const int nbz = fill_axis_buckets(ciz[(size_t)i], nz, per[2], bz);
         const double xi = rx[(size_t)i], yi = ry[(size_t)i], zi = rz[(size_t)i], hi = rh[(size_t)i];
-        for(int ix = ix0; ix <= ix1; ix++) {
-            for(int iy = iy0; iy <= iy1; iy++) {
-                for(int iz = iz0; iz <= iz1; iz++) {
+        for(int aix = 0; aix < nbx; aix++) {
+            const int ix = bx[aix];
+            for(int aiy = 0; aiy < nby; aiy++) {
+                const int iy = by[aiy];
+                for(int aiz = 0; aiz < nbz; aiz++) {
+                    const int iz = bz[aiz];
                     for(int j = head[(size_t)((ix * ny + iy) * nz + iz)]; j >= 0; j = next[(size_t)j]) {
                         if(j == i) {continue;}
-                        const double dx = rx[(size_t)j] - xi;
-                        const double dy = ry[(size_t)j] - yi;
-                        const double dz = rz[(size_t)j] - zi;
+                        double dx = rx[(size_t)j] - xi;
+                        double dy = ry[(size_t)j] - yi;
+                        double dz = rz[(size_t)j] - zi;
+                        rt_wrap_delta(dx, dy, dz);
                         const double r2 = dx*dx + dy*dy + dz*dz;
                         const double h_ij = (hi > rh[(size_t)j]) ? hi : rh[(size_t)j];
                         if(r2 > 0.0 && r2 <= h_ij * h_ij) {row.push_back(j);}
@@ -668,14 +714,29 @@ static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, in
                 }
             }
         }
+        const size_t tot_now = edge_count.fetch_add(row.size(), std::memory_order_relaxed) + row.size();
+        if(tot_now > RT_IMP_MAX_CSR_EDGES) {
+            edge_overflow.store(1, std::memory_order_relaxed);
+            row.clear();
+            return;
+        }
         std::sort(row.begin(), row.end());
     });
+
+    if(edge_overflow.load(std::memory_order_relaxed)) {
+        g.row_ptr.assign((size_t)(n_tot + 1), 0);
+        g.col_idx.clear();
+        g.ghost_row_ptr.assign((size_t)(n_ghost + 1), 0);
+        g.ghost_edge_idx.clear();
+        return false;
+    }
 
     size_t nnz = 0;
     for(int i = 0; i < n_tot; i++) {
         g.row_ptr[(size_t)i] = (int)nnz;
         nnz += adj[(size_t)i].size();
     }
+    if(nnz > RT_IMP_MAX_CSR_EDGES) {return false;}
     g.row_ptr[(size_t)n_tot] = (int)nnz;
     g.col_idx.resize(nnz);
     for(int i = 0; i < n_tot; i++) {
@@ -711,6 +772,7 @@ static void rt_build_csr_graph(const struct particle_data *P_sub, int n_core, in
             }
         }
     }
+    return true;
 }
 
 /* ============================================================================
@@ -2177,17 +2239,19 @@ static bool rt_schur_solve_and_commit_dev(RtImpDevWs &ws,
                 rz_old = rz_new;
             }
 
+            double *scale_prev = r_v; /* r_v is unused after PCG finishes; reuse as double-buffer for race-free donor scaling */
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
                 [&](const int i) {
-                    u_cur[i]     = rt_fmax(0.0, x[i]);
-                    scale_out[i] = 1.0;
+                    u_cur[i]      = rt_fmax(0.0, x[i]);
+                    scale_prev[i] = 1.0;
+                    scale_out[i]  = 1.0;
                 });
             team.team_barrier();
 
             const double band_res = rt_fmax(pcg_rel, pt_rel);
             const int band_ok = (pcg_rel <= RT_IMP_PCG_REL_TOL * 2.0 && pt_rel <= RT_IMP_PCG_PT_TOL * 2.0 && isfinite(band_res)) ? 1 : 0;
 
-            /* 4. 4-pass monotone donor-only kick-positivity scaling:
+            /* 4. 4-pass monotone donor-only kick-positivity scaling (double-buffered for deterministic device execution):
              *    Ensures e0*e^{-x} + dt_e*dt*sf(x) >= 0.05*e0*e^{-x} > 0.01*e0*e^{-x} so
              *    rt_functions.h's 1% limiter NEVER fires, with ZERO choking on relay shells! */
             for(int pass = 0; pass < 4; pass++) {
@@ -2213,12 +2277,13 @@ static bool rt_schur_solve_and_commit_dev(RtImpDevWs &ws,
                             phi_in -= ls * phi_lag_out;
 #endif
                             if(phi_in > 0.0) {
-                                const double sj = (j < n_core) ? scale_out[j] : 1.0;
+                                const double sj = (j < n_core) ? scale_prev[j] : 1.0;
                                 in_scaled += sj * phi_in * dt_macro;
                             } else if(phi_in < 0.0) {
                                 out_raw += (-phi_in) * dt_macro;
                             }
                         }
+                        double s_next = scale_prev[i];
                         if(out_raw > 1.0e-30) {
                             const double e0_i = d_V[i] * u_n[i];
                             const double a0_i = rt_fmax(0.0, rt_absorption_rate(i, kf, d_P, d_C));
@@ -2228,17 +2293,21 @@ static bool rt_schur_solve_and_commit_dev(RtImpDevWs &ws,
                             const double kick_avail = 0.95 * (e0_i * e_abs_0 / rt_fmax(1.0e-30, sf_i))
                                                     + 0.99 * dt_macro * rt_fmax(0.0, src_b[i]);
                             const double budget = (pass < 3) ? (kick_avail + in_scaled) : kick_avail;
-                            if(scale_out[i] * out_raw > budget) {
+                            if(s_next * out_raw > budget) {
                                 const double s_new = rt_fmax(0.0, budget / out_raw);
-                                if(s_new < scale_out[i] - 1.0e-12) {
-                                    scale_out[i] = s_new;
+                                if(s_new < s_next - 1.0e-12) {
+                                    s_next = s_new;
                                     lchg = 1;
                                 }
                             }
                         }
+                        scale_out[i] = s_next;
                     }, Kokkos::Max<int>(any_changed));
                 team.team_barrier();
                 if(!any_changed) {break;}
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_core),
+                    [&](const int i) {scale_prev[i] = scale_out[i];});
+                team.team_barrier();
             }
 
             /* 5. Final strictly antisymmetric donor-scaled flux commit + Schur Dt_Rad_Flux */
@@ -2630,17 +2699,36 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     if(glob_cnts[3] != 0) {return false;}
 
     /* 4. Collective MPI_Allgatherv of compact gas & source wires (deterministic global ID order) */
-    auto gather_wires = [&](const auto &loc_vec, auto &glob_vec) {
+    auto gather_wires = [&](const auto &loc_vec, auto &glob_vec) -> bool {
         using T = typename std::decay<decltype(loc_vec)>::type::value_type;
-        if(n_ranks == 1) {glob_vec = loc_vec; return;}
-        std::vector<int> rcnts((size_t)n_ranks, 0), rdispls((size_t)n_ranks, 0);
+        if(n_ranks == 1) {
+            try { glob_vec = loc_vec; return true; } catch(...) { return false; }
+        }
+        std::vector<int> rcnts, rdispls;
+        int alloc_ok_loc = 1, alloc_ok_glob = 0;
+        try {
+            rcnts.assign((size_t)n_ranks, 0);
+            rdispls.assign((size_t)n_ranks, 0);
+        } catch(...) {
+            alloc_ok_loc = 0;
+        }
+        MPI_Allreduce(&alloc_ok_loc, &alloc_ok_glob, 1, MPI_INT, MPI_LAND, comm);
+        if(!alloc_ok_glob) {return false;}
         int my_bytes = (int)(loc_vec.size() * sizeof(T));
         MPI_Allgather(&my_bytes, 1, MPI_INT, rcnts.data(), 1, MPI_INT, comm);
         int tot_bytes = 0;
         for(int r = 0; r < n_ranks; r++) {rdispls[(size_t)r] = tot_bytes; tot_bytes += rcnts[(size_t)r];}
-        glob_vec.resize((size_t)tot_bytes / sizeof(T));
+        alloc_ok_loc = 1; alloc_ok_glob = 0;
+        try {
+            glob_vec.resize((size_t)tot_bytes / sizeof(T));
+        } catch(...) {
+            alloc_ok_loc = 0;
+        }
+        MPI_Allreduce(&alloc_ok_loc, &alloc_ok_glob, 1, MPI_INT, MPI_LAND, comm);
+        if(!alloc_ok_glob) {return false;}
         MPI_Allgatherv(loc_vec.empty() ? nullptr : loc_vec.data(), my_bytes, MPI_BYTE,
                        glob_vec.empty() ? nullptr : glob_vec.data(), rcnts.data(), rdispls.data(), MPI_BYTE, comm);
+        return true;
     };
 
     std::vector<RtImpGasWire> loc_core_wires((size_t)n_core_gas_loc);
@@ -2669,9 +2757,11 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
 
     std::vector<RtImpGasWire> glob_core, glob_ghost;
     std::vector<RtImpSrcWire> glob_srcs;
-    gather_wires(loc_core_wires, glob_core);
-    gather_wires(loc_ghost_wires, glob_ghost);
-    gather_wires(loc_srcs, glob_srcs);
+    if(!gather_wires(loc_core_wires, glob_core) ||
+       !gather_wires(loc_ghost_wires, glob_ghost) ||
+       !gather_wires(loc_srcs, glob_srcs)) {
+        return false;
+    }
 
     auto wire_lt = [](const auto &a, const auto &b) {
         if(a.id != b.id) {return a.id < b.id;}
@@ -2802,10 +2892,15 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
             rt_copy_h2d(ws.d_C_sub, h_C, (size_t)n_core_glob);
         }
 
-        rt_build_csr_graph(h_P, n_core_glob, n_tot, graph);
-        const size_t nnz = graph.col_idx.size();
-        const size_t nge = graph.ghost_edge_idx.size();
-        int ed_ok_loc = ws.ensure_edges(nnz, /*need_explicit_edges=*/(!want_schur_pcg || allow_explicit_fallback), nge) ? 1 : 0;
+        bool csr_ok = false;
+        try {
+            csr_ok = rt_build_csr_graph(h_P, n_core_glob, n_tot, graph);
+        } catch(...) {
+            csr_ok = false;
+        }
+        const size_t nnz = csr_ok ? graph.col_idx.size() : 0u;
+        const size_t nge = csr_ok ? graph.ghost_edge_idx.size() : 0u;
+        int ed_ok_loc = (csr_ok && ws.ensure_edges(nnz, /*need_explicit_edges=*/(!want_schur_pcg || allow_explicit_fallback), nge)) ? 1 : 0;
         int ed_ok_glob = 0;
         MPI_Allreduce(&ed_ok_loc, &ed_ok_glob, 1, MPI_INT, MPI_LAND, comm);
         if(!ed_ok_glob) {solver_ok = false; break;}
@@ -2952,6 +3047,10 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                                                            dt_seg, track_ghost, floor_added, allow_nonfatal_probe, apply_rad_pressure);
             if(ns < 0) {solver_ok = false;} else {total_substeps += ns;}
         }
+        /* Keep every rank synchronized on segment failure before entering the next segment's collectives. */
+        int seg_ok_loc = (solver_ok && !gizmo_gpu_device_has_error()) ? 1 : 0, seg_ok_glob = 0;
+        MPI_Allreduce(&seg_ok_loc, &seg_ok_glob, 1, MPI_INT, MPI_LAND, comm);
+        if(!seg_ok_glob) {solver_ok = false; break;}
     }
 
     int loc_ok = solver_ok ? 1 : 0, glob_ok = 0;
