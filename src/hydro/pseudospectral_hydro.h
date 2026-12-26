@@ -2245,6 +2245,12 @@ public:
         if (upsample < 1) {
             throw std::invalid_argument("Bspline6OffGridInterpolator: upsample must be >= 1");
         }
+        init_prefilter(f_hat, g);
+    }
+
+    /* Separated from the constructor: NVCC forbids extended __host__ __device__ lambdas inside constructors. */
+    void init_prefilter(const CplxBatchView& f_hat, const BoxGrid3D<ExecSpace>& g)
+    {
         const int uKz = (uNz_ > 1) ? (uNz_ / 2 + 1) : 1;
         const long long un_hat  = 1LL * uNx_ * uNy_ * uKz;
         const long long un_phys = 1LL * uNx_ * uNy_ * uNz_;
@@ -2281,13 +2287,11 @@ public:
                 const int uiy = (my >= 0) ? my : (uNy + my);
                 const int uiz = mz;
 
-                auto b5_eig = [](int m, int uN) -> double {
-                    if (uN <= 1) { return 1.0; }
-                    const double th = (2.0 * M_PI * static_cast<double>(m)) / static_cast<double>(uN);
-                    return (66.0 + 52.0 * Kokkos::cos(th) + 2.0 * Kokkos::cos(2.0 * th)) / 120.0;
-                };
+                const double ex = (uNx <= 1) ? 1.0 : (66.0 + 52.0 * Kokkos::cos((2.0 * M_PI * static_cast<double>(mx)) / static_cast<double>(uNx)) + 2.0 * Kokkos::cos((4.0 * M_PI * static_cast<double>(mx)) / static_cast<double>(uNx))) / 120.0;
+                const double ey = (uNy <= 1) ? 1.0 : (66.0 + 52.0 * Kokkos::cos((2.0 * M_PI * static_cast<double>(my)) / static_cast<double>(uNy)) + 2.0 * Kokkos::cos((4.0 * M_PI * static_cast<double>(my)) / static_cast<double>(uNy))) / 120.0;
+                const double ez = (uNz <= 1) ? 1.0 : (66.0 + 52.0 * Kokkos::cos((2.0 * M_PI * static_cast<double>(mz)) / static_cast<double>(uNz)) + 2.0 * Kokkos::cos((4.0 * M_PI * static_cast<double>(mz)) / static_cast<double>(uNz))) / 120.0;
 
-                const double prefac = scale / (b5_eig(mx, uNx) * b5_eig(my, uNy) * b5_eig(mz, uNz));
+                const double prefac = scale / (ex * ey * ez);
                 const long long uh = (1LL * uix * uNy + uiy) * uKz + uiz;
                 for (int c = 0; c < nf; ++c) {
                     pad_hat(c, uh) = f_hat(c, h) * prefac;

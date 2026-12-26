@@ -17,9 +17,7 @@
 
 #if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
 
-#define GIZMO_TIMESTEP_ASSIGN_HOST
 #include "../core/timestep_functions.h"
-#undef GIZMO_TIMESTEP_ASSIGN_HOST
 #include "../mesh/kernel.h"
 #include "../hydro/hydro_structs.h"
 #include "../hydro/hydro_pair_types.h"
