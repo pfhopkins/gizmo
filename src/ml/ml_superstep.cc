@@ -2498,9 +2498,69 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     ss_mp_close_metal_ledger_replay(c, c->open_ti_end, /*is_commit=*/true);
     ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/true, c->open_ti_end);
     if(c->window_has_gas) {
+#if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
+        /* Apply MHD commit first so Bfield & Phi are updated before RT/CR/cooling EOS refreshes. */
+        if(!ml_op_mhd_apply_window_commit(
+                committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
+                (int)committed_gas_idx.size(),
+                c->open_mhd_res.valid ? &c->open_mhd_res : nullptr,
+                c->cc_mhd_glob, c->open_v_gas_committed)) {
+            return false;
+        }
+        for(int q = 0; q < 4; q++) {c->cc_mhd_glob[q] = 0.0; c->cc_mhd_accum_tot[q] = 0.0;}
+        c->open_mhd_cc_demag_glob = 0.0;
+        c->open_mhd_res = MlMhdWindowResult{};
+#endif
+#if defined(RADTRANSFER)
+#ifdef COOLING
+        if(!committed_gas_idx.empty()) {
+            ml_cooling_refresh_cells((int)committed_gas_idx.size(), committed_gas_idx.data());
+        }
+#endif
+        if(!committed_gas_idx.empty()) {
+            const double *rad_g = c->cc_rad_glob.empty() ? nullptr : c->cc_rad_glob.data();
+            const double *er_c  = c->open_erad_committed.empty() ? nullptr : c->open_erad_committed.data();
+            if(!ml_op_rt_apply_window_commit(committed_gas_idx.data(), (int)committed_gas_idx.size(),
+                                             c->open_rt_res.valid ? &c->open_rt_res : nullptr,
+                                             rad_g, c->open_m_gas_committed, er_c)) {
+                return false;
+            }
+            std::fill(c->cc_rad_glob.begin(), c->cc_rad_glob.end(), 0.0);
+            c->open_rt_res = MlRtWindowResult{};
+        }
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
-        /* Apply CR commit BEFORE EOS/cooling refresh so Pressure, SoundSpeed, and
-         * cooling state reflect the updated CosmicRayEnergy[] and streaming du_cr_heat! */
+        /* Apply CR commit AFTER ml_op_rt so du_cr_heat is added on top of RT-cooled InternalEnergy
+         * rather than overwritten, then refresh EOS so Pressure/SoundSpeed reflect B + Rad + CR + u. */
+        if(!ml_op_cr_apply_window_commit(
+                committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
+                (int)committed_gas_idx.size(),
+                c->open_cr_res.valid ? &c->open_cr_res : nullptr,
+                c->cc_keys_uvm, c->cc_keys_cnt,
+                c->cc_cr_cell_e_glob.empty() ? nullptr : c->cc_cr_cell_e_glob.data(),
+                c->cc_cr_cell_n_glob.empty() ? nullptr : c->cc_cr_cell_n_glob.data(),
+                c->cc_cr_glob.empty() ? nullptr : c->cc_cr_glob.data(),
+                c->cc_cr_n_glob.empty() ? nullptr : c->cc_cr_n_glob.data(),
+                c->open_m_gas_cr_committed,
+                c->open_ecr_committed.empty() ? nullptr : c->open_ecr_committed.data())) {
+            return false;
+        }
+        for(int ci : committed_gas_idx) {
+            refresh_eos_and_project(ci, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+        }
+        std::fill(c->cc_cr_glob.begin(), c->cc_cr_glob.end(), 0.0);
+        std::fill(c->cc_cr_n_glob.begin(), c->cc_cr_n_glob.end(), 0.0);
+        std::fill(c->cc_cr_accum_tot.begin(), c->cc_cr_accum_tot.end(), 0.0);
+        std::fill(c->cc_cr_n_accum_tot.begin(), c->cc_cr_n_accum_tot.end(), 0.0);
+        std::fill(c->cc_cr_cell_e_accum.begin(), c->cc_cr_cell_e_accum.end(), 0.0);
+        std::fill(c->cc_cr_cell_n_accum.begin(), c->cc_cr_cell_n_accum.end(), 0.0);
+        c->cc_cr_cell_e_glob.clear();
+        c->cc_cr_cell_n_glob.clear();
+        c->open_cr_res = MlCrWindowResult{};
+#endif
+#else /* !RADTRANSFER */
+#if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
+        /* Without RADTRANSFER, apply CR commit BEFORE ml_cooling_refresh_cells so cooling state,
+         * Temperature, Ne, and EOS Pressure reflect updated CosmicRayEnergy[] and du_cr_heat. */
         if(!ml_op_cr_apply_window_commit(
                 committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
                 (int)committed_gas_idx.size(),
@@ -2532,31 +2592,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             ml_cooling_refresh_cells((int)committed_gas_idx.size(), committed_gas_idx.data());
         }
 #endif
-#ifdef RADTRANSFER
-        if(!committed_gas_idx.empty()) {
-            const double *rad_g = c->cc_rad_glob.empty() ? nullptr : c->cc_rad_glob.data();
-            const double *er_c  = c->open_erad_committed.empty() ? nullptr : c->open_erad_committed.data();
-            if(!ml_op_rt_apply_window_commit(committed_gas_idx.data(), (int)committed_gas_idx.size(),
-                                             c->open_rt_res.valid ? &c->open_rt_res : nullptr,
-                                             rad_g, c->open_m_gas_committed, er_c)) {
-                return false;
-            }
-            std::fill(c->cc_rad_glob.begin(), c->cc_rad_glob.end(), 0.0);
-            c->open_rt_res = MlRtWindowResult{};
-        }
-#endif
-#if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
-        if(!ml_op_mhd_apply_window_commit(
-                committed_gas_idx.empty() ? nullptr : committed_gas_idx.data(),
-                (int)committed_gas_idx.size(),
-                c->open_mhd_res.valid ? &c->open_mhd_res : nullptr,
-                c->cc_mhd_glob, c->open_v_gas_committed)) {
-            return false;
-        }
-        for(int q = 0; q < 4; q++) {c->cc_mhd_glob[q] = 0.0; c->cc_mhd_accum_tot[q] = 0.0;}
-        c->open_mhd_cc_demag_glob = 0.0;
-        c->open_mhd_res = MlMhdWindowResult{};
-#endif
+#endif /* RADTRANSFER */
         c->cc_rad_prepared = 0;
     }
     if(c->window_has_gas) {c->cooling_suppressed_this_step = 1;}
