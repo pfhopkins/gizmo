@@ -850,6 +850,9 @@
 #endif
 #endif
 #endif
+#if (FIRE_PHYSICS_DEFAULTS == 3) && defined(BOX_PERIODIC) && defined(PM_PLACEHIGHRESREGION) && !defined(MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS)
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS /* loudly clip ultra-diffuse gas cells that escape far outside the high-res zoom-in PM region at z < 5; set MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS=0 to disable */
+#endif
 #endif // PMGRID check
 
 #if (defined(COSMIC_RAY_FLUID) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION)) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* not implemented together */
@@ -2785,6 +2788,26 @@
 #endif
 #else
 #define IO_COMPRESS_HDF5_LEVEL 0
+#endif
+
+/* Normalize MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS into MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_ACTIVE:
+   - unset or =0 : 0 (off, even under FIRE_PHYSICS_DEFAULTS=3)
+   - bare or !=0 : 1 when periodic cosmological zoom-in (BOX_PERIODIC && PMGRID && PM_PLACEHIGHRESREGION), else 0 */
+#ifdef MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS
+#if (~(~MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS + 0) == 0) && (~(~MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS + 1) == 1)
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_OPT 1
+#elif (MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS == 0)
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_OPT 0
+#else
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_OPT 1
+#endif
+#else
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_OPT 0
+#endif
+#if MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_OPT && defined(BOX_PERIODIC) && defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_ACTIVE 1
+#else
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_ACTIVE 0
 #endif
 
 /* Periodic Cartesian pseudospectral Euler solver (hydro/pseudospectral_hydro.h).
