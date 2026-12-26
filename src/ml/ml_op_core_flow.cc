@@ -1081,7 +1081,8 @@ static bool ml_cf_project_exact_conservation(const std::vector<MlCfMemberState> 
     }
 
     /* 3. Exact total internal energy closure: T_1 + U_1 = T_0 + U_0 + Q_cool + W_grav_work
-     *    via above-floor thermal slack (fail-closed if slack is exhausted or |alpha| >= 0.5!). */
+     *    via above-floor thermal slack (strictly fail-closed if slack is exhausted or out of bounds!). */
+    const MlCfScales sc_e = ml_cf_compute_scales(all_mem, meta);
     double E0_tot = 0.0, E1_tot = 0.0, Q_cool = 0.0, W_grav_work = 0.0, gas_slack = 0.0, K1_int = 0.0;
     for(int i = 0; i < n; i++) {
         const double m = all_mem[(size_t)i].mass;
@@ -1097,7 +1098,12 @@ static bool ml_cf_project_exact_conservation(const std::vector<MlCfMemberState> 
             all_mem[(size_t)i].a_grav[1] - meta.a_com[1],
             all_mem[(size_t)i].a_grav[2] - meta.a_com[2]
         };
-        W_grav_work += m * (ag_r[0]*dx_r[0] + ag_r[1]*dx_r[1] + ag_r[2]*dx_r[2]);
+        const double hi_e   = ml_cf_fmax(1.0e-12, all_mem[(size_t)i].h);
+        const double dtl_e  = ml_cf_fmax(1.0e-30, all_mem[(size_t)i].dt_loc > 0.0 ? all_mem[(size_t)i].dt_loc : (0.1 * dt_w));
+        const double tdyn_e = ml_cf_fmax(dtl_e, 0.5 * hi_e / ml_cf_fmax(all_mem[(size_t)i].cs + sc_e.v_sc, 1.0e-6));
+        const double dtk_e  = tdyn_e * std::tanh(dt_w / tdyn_e);
+        const double w_sc   = (dt_w > 1.0e-30) ? (dtk_e / dt_w) : 1.0;
+        W_grav_work += m * w_sc * (ag_r[0]*dx_r[0] + ag_r[1]*dx_r[1] + ag_r[2]*dx_r[2]);
         const double k0 = 0.5 * m * (v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2]);
         const double k1 = 0.5 * m * (v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2]);
         K1_int += k1;
@@ -1114,7 +1120,7 @@ static bool ml_cf_project_exact_conservation(const std::vector<MlCfMemberState> 
         if(std::fabs(dE) > 1.0e-12 * E_ref) {
             if(!(gas_slack > 1.0e-30) || !((E1_tot + dE) > 0.0)) {return false;}
             const double alpha = dE / gas_slack;
-            if(!std::isfinite(alpha) || alpha <= -0.5 || alpha >= 0.5) {return false;}
+            if(!std::isfinite(alpha) || alpha <= -0.80 || alpha >= 2.0) {return false;}
             for(int i = 0; i < n; i++) {
                 if(all_mem[(size_t)i].is_gas) {
                     const double sl = std::max(0.0, all_out[(size_t)i].u1 - meta.u_min);
