@@ -1211,8 +1211,8 @@ static void ml_mhd_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
                     MlDagRequest dreq{};
                     dreq.topology_epoch = topo_epoch;
                     dreq.split_seed     = g_ml_mhd_ctx.next_pub_tok++;
-                    dreq.total_steps    = 96;
-                    dreq.quantum_steps  = 24;
+                    dreq.total_steps    = 64;
+                    dreq.quantum_steps  = 4;
                     dreq.priority       = 3.2;
                     dreq.warm_start     = 0;
                     dreq.local_only     = 0;
