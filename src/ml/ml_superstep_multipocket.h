@@ -82,6 +82,8 @@ struct CfPocketCtx {
     double                       acc_overhead_ms = 0.0; /* Mode 1 pending overhead consumed once by cf_ad_propose_into_scratch */
     double                       stat_overhead_ms = 0.0; /* cumulative readiness/gather/budget/proposal-loop ms (excludes Engine 2 vote/commit) */
     double                       pending_signed_alpha = 0.0;
+    double                       pending_rel_de = 0.0;
+    double                       pending_shadow_rel_err = 0.0;
     double                       cum_abs_alpha = 0.0;
     double                       cum_signed_alpha = 0.0;
     double                       cum_sq_alpha = 0.0;
@@ -423,29 +425,54 @@ static bool cf_ad_capture_snapshot(void *user_ctx, const MlParticleKey *keys, in
     return true;
 }
 
+static inline bool cf_has_any_active_calibration(void)
+{
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(ml_op_core_flow_has_active_calibration(r)) {return true;}
+    }
+    return false;
+}
+
 static bool cf_ad_propose_into_scratch(void *user_ctx, const MlModelLease &lease,
                                        const MlParticleKey *keys, int n_local,
                                        double window_dt, int multi_step,
                                        void *scratch_buf, size_t scratch_cap,
                                        MlDeployProposalReport &rep, const void *fg_exec)
 {
-    (void)lease; (void)keys; (void)window_dt; (void)multi_step; (void)scratch_buf; (void)scratch_cap; (void)fg_exec;
+    (void)multi_step; (void)scratch_buf; (void)scratch_cap; (void)fg_exec;
     const auto t_cb0 = std::chrono::steady_clock::now();
     CfPocketCtx *pc = static_cast<CfPocketCtx *>(user_ctx);
     rep = MlDeployProposalReport{};
-    if(!pc || n_local != (int)pc->proposed_out.size()) {
+    if(!pc || !lease.active || lease.op_id != ml_op_core_flow_kin_op_id() ||
+       lease.slot_id != pc->slot_id || lease.dev_params == nullptr ||
+       n_local != (int)pc->proposed_out.size() || n_local != (int)pc->member_keys.size() ||
+       std::fabs(window_dt - pc->open_dt_phys) > 1.0e-12 * std::max(1.0, std::fabs(pc->open_dt_phys))) {
         rep.valid = 0;
         rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
         return false;
     }
     int all_ok = 1;
     for(int k = 0; k < n_local; k++) {
-        if(!pc->proposed_out[(size_t)k].ok) {all_ok = 0; break;}
+        if(!keys || keys[k] != pc->member_keys[(size_t)k]) {
+            rep.valid = 0;
+            rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+            return false;
+        }
+        const MlCfMemberOut &o = pc->proposed_out[(size_t)k];
+        if(!o.ok || !std::isfinite(o.x1[0]) || !std::isfinite(o.x1[1]) || !std::isfinite(o.x1[2]) ||
+           !std::isfinite(o.v1[0]) || !std::isfinite(o.v1[1]) || !std::isfinite(o.v1[2])) {
+            all_ok = 0;
+            break;
+        }
     }
     const double cb_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_cb0).count();
     rep.valid              = 1;
     rep.veto_mask          = all_ok ? 0ULL : ML_DEPLOY_VETO_OOD;
+    rep.rel_residual       = std::isfinite(pc->pending_shadow_rel_err) ? pc->pending_shadow_rel_err : 1.0;
+    rep.energy_rel_err     = std::isfinite(pc->pending_rel_de) ? pc->pending_rel_de : 1.0;
+    rep.momentum_rel_err   = 0.0; /* exact COM momentum closed by ml_cf_project_bounded_conservation */
+    rep.mass_rel_err       = 0.0; /* member masses immutable */
     rep.eval_ms            = std::max(0.001, pc->acc_overhead_ms + cb_ms);
     pc->acc_overhead_ms    = 0.0; /* consumed once by shadow step or ml_deploy_propose; zero double-charge or drop */
     /* Telemetry-only: never fabricate or floor saved_est_ms at eval_ms. */
@@ -824,9 +851,9 @@ struct CfSpatialGrid {
     void sync_active(uint64_t topo_ep, int n_act)
     {
         const long long cur_step = (long long)All.NumCurrentTiStep;
-        const bool step_skipped  = (last_sync_step < 0) ||
-                                   (cur_step != last_sync_step && cur_step != last_sync_step + 1);
-        const bool need_rebuild  = force_rebuild || step_skipped ||
+        /* current_max_drift() > cell_w_min conservatively bounds inactive particle drift across
+         * skipped tiny-N ticks without triggering full NumPart rebuilds on every sparse step. */
+        const bool need_rebuild  = force_rebuild || (last_sync_step < 0) ||
                                    (topo_ep != built_topo_ep) || (NumPart != built_n) ||
                                    ((int)head.size() != NC) || (current_max_drift() > cell_w_min);
         if(need_rebuild) {
@@ -1078,7 +1105,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         int    loc_seed_bin  = TIMEBINS;
         for(int k = 0; k < n_act; k++) {
             const int i = ActiveParticleList[(size_t)k];
-            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0) || ml_superstep_is_inflight_member(i)) {continue;}
             const int b = act_bin_by_p[i];
             if(b > glob_max_b - 3) {continue;} /* must sit >= 3 levels below outer step! */
             double pi[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
@@ -1144,7 +1171,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const double r_i = std::sqrt(dx*dx + dy*dy + dz*dz);
             if(r_i > 2.5 * r_max_allowed) {return;}
             const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
-            const bool is_act = (act_bin_by_p[i] >= 0);
+            const bool is_act = (act_bin_by_p[i] >= 0) && !ml_superstep_is_inflight_member(i);
             const double h_kr = (P[i].Type == 0) ? (double)P[i].KernelRadius : 0.0;
             for(int s = 0; s < N_RCAND; s++) {
                 if(r_i <= r_cands[s]) {
@@ -1197,16 +1224,21 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const double r2 = dx*dx + dy*dy + dz*dz;
             const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
             if(r2 <= r_cut * r_cut) {
-                if(act_bin_by_p[i] >= 0) {
+                if(act_bin_by_p[i] >= 0 && !ml_superstep_is_inflight_member(i)) {
                     loc_idx.push_back(i);
                     loc_cnts[0]++;
                     if(P[i].Type == 0) {loc_cnts[1]++;}
                     if(b < loc_min_in) {loc_min_in = b;}
                     const double m = (double)P[i].Mass;
+                    const double ah0 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[0] : 0.0;
+                    const double ah1 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[1] : 0.0;
+                    const double ah2 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[2] : 0.0;
                     loc_m[0] += m;
                     loc_m[1] += m * dx; loc_m[2] += m * dy; loc_m[3] += m * dz;
                     loc_m[4] += m * P[i].Vel[0]; loc_m[5] += m * P[i].Vel[1]; loc_m[6] += m * P[i].Vel[2];
-                    loc_m[7] += m * P[i].GravAccel[0]; loc_m[8] += m * P[i].GravAccel[1]; loc_m[9] += m * P[i].GravAccel[2];
+                    loc_m[7] += m * ((double)P[i].GravAccel[0] + ah0);
+                    loc_m[8] += m * ((double)P[i].GravAccel[1] + ah1);
+                    loc_m[9] += m * ((double)P[i].GravAccel[2] + ah2);
                 } else {
                     loc_cnts[2]++;
                 }
@@ -1286,7 +1318,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         /* Galilean-invariant exterior collar relative speed |v_j - v_com| over (r_cut, 1.5*r_cut] */
         g_cf_spatial_grid.for_each_in_range(seed_x, 1.5 * r_cut, [&](int i) {
             if(P[i].Type != 0 || !(P[i].Mass > 0.0)) {return;}
-            double dx = P[i].Pos[0] - seed_x[0], dy = P[i].Pos[1] - seed_x[1], dz = P[i].Pos[2] - seed_x[2];
+            double pos_c[3];
+            cf_current_pos(i, pos_c);
+            double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
             cf_wrap_delta(dx, dy, dz);
             const double r2 = dx*dx + dy*dy + dz*dz;
             if(r2 > r_cut * r_cut && r2 <= 2.25 * r_cut * r_cut) {
@@ -1301,7 +1335,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         MPI_Allreduce(loc_v2, glob_v2, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         auto mark_bndry_for_dt = [&](double dt_win) {
             for(size_t k = 0; k < loc_idx.size(); k++) {
-                if(!loc_states[k].is_gas) {loc_states[k].is_bndry = 0; continue;}
+                if(!loc_states[k].is_gas || !(h_collar_max > 0.0)) {loc_states[k].is_bndry = 0; continue;}
                 double dxs = loc_states[k].x[0] - seed_x[0], dys = loc_states[k].x[1] - seed_x[1], dzs = loc_states[k].x[2] - seed_x[2];
                 cf_wrap_delta(dxs, dys, dzs);
                 const double r_seed = std::sqrt(dxs*dxs + dys*dys + dzs*dzs);
@@ -1465,6 +1499,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         bool hit_jitter_or_gas = false;
         bool hit_headroom = false;
         double accepted_signed_alpha = 0.0;
+        double accepted_rel_de = 0.0;
         int b_try = b_cut;
         double dt_try = dt_w;
         for(int attempt = 0; attempt < 5 && b_try >= glob_min_in + 2; attempt++) {
@@ -1474,18 +1509,20 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 b_try--;
                 continue;
             }
-            double ev_ms_try = 0.0, signed_a_try = 0.0;
+            double ev_ms_try = 0.0, signed_a_try = 0.0, rel_de_try = 0.0;
             const bool ok_try = ml_op_core_flow_propose_collective(
                 MPI_COMM_WORLD, mode, pm, dt_try,
                 loc_states.data(), (int)loc_states.size(),
                 pm.has_gas ? loc_ub.data() : nullptr,
                 pm.has_gas ? loc_duc.data() : nullptr,
-                pc.proposed_out.data(), &ev_ms_try, &signed_a_try);
+                pc.proposed_out.data(), &ev_ms_try, &signed_a_try, &rel_de_try);
             if(ok_try) {
-                /* cdiag.alpha is computed on every rank from globally sorted all_mem/all_out;
-                 * MPI_Bcast from rank 0 enforces rank agreement without masking sign. */
-                double glob_signed_a = signed_a_try;
-                MPI_Bcast(&glob_signed_a, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+                /* cdiag is computed on every rank from globally sorted all_mem/all_out;
+                 * MPI_Bcast from rank 0 enforces exact rank agreement without masking sign. */
+                double glob_diag[2] = {signed_a_try, rel_de_try};
+                MPI_Bcast(glob_diag, 2, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+                const double glob_signed_a = glob_diag[0];
+                const double glob_rel_de   = glob_diag[1];
                 const CfAlphaRejectReason try_r = cf_alpha_budget_check(
                     pc.cum_abs_alpha, pc.cum_signed_alpha, pc.cum_sq_alpha, pc.headroom_recal_used,
                     pc.alpha_budget_keys, pc.alpha_budget_ti,
@@ -1503,6 +1540,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
                 prop_ok = true;
                 accepted_signed_alpha = glob_signed_a;
+                accepted_rel_de       = glob_rel_de;
                 break;
             }
             b_try--;
@@ -1518,20 +1556,51 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             }
             continue;
         }
-        pc.open_states          = loc_states; /* copied after accepted dt_try so is_bndry flags match */
-        pc.proposed_ne          = loc_ne;     /* matched to accepted dt_try cooling solve */
-        b_cut                   = b_try;
-        dt_w                    = dt_try;
-        pc.open_dt_phys         = dt_w;
-        pc.open_ti_beg          = (int64_t)All.Ti_Current;
-        pc.open_ti_end          = (int64_t)All.Ti_Current + (1LL << b_cut);
-        pc.pending_signed_alpha = accepted_signed_alpha;
-        pc.last_jump_bins       = b_cut - glob_min_in;
+        pc.open_states            = loc_states; /* copied after accepted dt_try so is_bndry flags match */
+        pc.proposed_ne            = loc_ne;     /* matched to accepted dt_try cooling solve */
+        b_cut                     = b_try;
+        dt_w                      = dt_try;
+        pc.open_dt_phys           = dt_w;
+        pc.open_ti_beg            = (int64_t)All.Ti_Current;
+        pc.open_ti_end            = (int64_t)All.Ti_Current + (1LL << b_cut);
+        pc.pending_signed_alpha   = accepted_signed_alpha;
+        pc.pending_rel_de         = accepted_rel_de;
+        pc.pending_shadow_rel_err = accepted_rel_de;
+        pc.last_jump_bins         = b_cut - glob_min_in;
 
         if(mode == 1) {
             MlDeployRegionStatus st{};
             (void)ml_deploy_sync_readiness(MPI_COMM_WORLD, pc.region_id, topo_ep);
             if(ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_SHADOW_VERIFY) {
+                /* Compute real shadow discrepancy against Mode 3 kinematic reference over the exact same
+                 * pocket/dt_w so Engine 2 shadow verification validates real proposal agreement. */
+                std::vector<MlCfMemberOut> ref_out(loc_idx.size());
+                const auto t_sh0 = std::chrono::steady_clock::now();
+                const bool ref_ok = ml_op_core_flow_propose_collective(
+                    MPI_COMM_WORLD, /*mode=*/3, pm, dt_w,
+                    loc_states.data(), (int)loc_states.size(),
+                    pm.has_gas ? loc_ub.data() : nullptr,
+                    pm.has_gas ? loc_duc.data() : nullptr,
+                    ref_out.data(), nullptr, nullptr, nullptr);
+                const double sh_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_sh0).count();
+                pc.stat_overhead_ms += sh_ms;
+                pc.acc_overhead_ms  += sh_ms;
+                double loc_max_rel = ref_ok ? 0.0 : 1.0;
+                if(ref_ok) {
+                    const double r_norm = std::max(1.0e-6, pm.r_cut);
+                    for(size_t k = 0; k < loc_idx.size(); k++) {
+                        double dx = pc.proposed_out[k].x1[0] - ref_out[k].x1[0];
+                        double dy = pc.proposed_out[k].x1[1] - ref_out[k].x1[1];
+                        double dz = pc.proposed_out[k].x1[2] - ref_out[k].x1[2];
+                        cf_wrap_delta(dx, dy, dz);
+                        const double rel = std::sqrt(dx*dx + dy*dy + dz*dz) / r_norm;
+                        if(rel > loc_max_rel) {loc_max_rel = rel;}
+                    }
+                }
+                double glob_max_rel = 1.0;
+                MPI_Allreduce(&loc_max_rel, &glob_max_rel, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+                pc.pending_shadow_rel_err = glob_max_rel;
                 (void)ml_deploy_shadow_step_raw(MPI_COMM_WORLD, pc.region_id,
                                                 pc.member_keys.data(), (int)pc.member_keys.size(),
                                                 dt_w, topo_ep, nullptr, true);

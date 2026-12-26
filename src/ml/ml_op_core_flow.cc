@@ -53,11 +53,9 @@ struct MlCfPairWorkAcc {
 struct MlCfWorkTorqueAcc {
     double w;
     double dL[3];
-    double dP_hyd[3];
     KOKKOS_INLINE_FUNCTION MlCfWorkTorqueAcc& operator+=(const MlCfWorkTorqueAcc &o) {
-        w         += o.w;
-        dL[0]     += o.dL[0];     dL[1]     += o.dL[1];     dL[2]     += o.dL[2];
-        dP_hyd[0] += o.dP_hyd[0]; dP_hyd[1] += o.dP_hyd[1]; dP_hyd[2] += o.dP_hyd[2];
+        w     += o.w;
+        dL[0] += o.dL[0]; dL[1] += o.dL[1]; dL[2] += o.dL[2];
         return *this;
     }
 };
@@ -73,7 +71,7 @@ struct reduction_identity<ml_cf_detail::MlCfPairWorkAcc> {
 template <>
 struct reduction_identity<ml_cf_detail::MlCfWorkTorqueAcc> {
     KOKKOS_FORCEINLINE_FUNCTION static ml_cf_detail::MlCfWorkTorqueAcc sum() {
-        return {0.0, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+        return {0.0, {0.0, 0.0, 0.0}};
     }
 };
 } /* namespace Kokkos */
@@ -1046,8 +1044,7 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
                                    const std::vector<double> &r0_com,
                                    const std::vector<double> &r1_com,
                                    const MlCfPocketMeta &meta, double dt_w,
-                                   double &W_work_out, double dL_ext_out[3] = nullptr,
-                                   double dP_hyd_out[3] = nullptr)
+                                   double &W_work_out, double dL_ext_out[3] = nullptr)
 {
     const int n = (int)all_mem.size();
     W_work_out = 0.0;
@@ -1080,7 +1077,7 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
     using TeamMem = typename TeamPol::member_type;
     using PairAcc = ml_cf_detail::MlCfPairWorkAcc;
     using WTAcc   = ml_cf_detail::MlCfWorkTorqueAcc;
-    WTAcc wt_tot{0.0, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+    WTAcc wt_tot{0.0, {0.0, 0.0, 0.0}};
 
     Kokkos::parallel_reduce("ml_cf_grav_work_exact", TeamPol(n, Kokkos::AUTO),
         KOKKOS_LAMBDA(const TeamMem &tm, WTAcc &wt_acc) {
@@ -1159,16 +1156,10 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
                 if(b_hyd) {
                     const double du_lim_w = 0.5 * ui_safe / ml_cf_fmax(1.0e-30, dt_w);
                     const double du_ext   = ml_cf_clamp(mi.dtu_hyd - pa.du_int, -du_lim_w, du_lim_w);
-                    const double ahx = mi.a_hyd[0] - pa.ap_int[0];
-                    const double ahy = mi.a_hyd[1] - pa.ap_int[1];
-                    const double ahz = mi.a_hyd[2] - pa.ap_int[2];
-                    aex  += ahx;
-                    aey  += ahy;
-                    aez  += ahz;
+                    aex  += mi.a_hyd[0] - pa.ap_int[0];
+                    aey  += mi.a_hyd[1] - pa.ap_int[1];
+                    aez  += mi.a_hyd[2] - pa.ap_int[2];
                     w_du  = m_i * du_ext * dt_w;
-                    wt_acc.dP_hyd[0] += m_i * ahx * dt_w;
-                    wt_acc.dP_hyd[1] += m_i * ahy * dt_w;
-                    wt_acc.dP_hyd[2] += m_i * ahz * dt_w;
                 }
                 const double w_ext = m_i * (aex * drx + aey * dry + aez * drz) + w_du;
                 wt_acc.w     += (-pa.dphi) + w_ext;
@@ -1186,14 +1177,8 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
         dL_ext_out[1] = wt_tot.dL[1];
         dL_ext_out[2] = wt_tot.dL[2];
     }
-    if(dP_hyd_out) {
-        dP_hyd_out[0] = wt_tot.dP_hyd[0];
-        dP_hyd_out[1] = wt_tot.dP_hyd[1];
-        dP_hyd_out[2] = wt_tot.dP_hyd[2];
-    }
     return std::isfinite(wt_tot.w) &&
-           std::isfinite(wt_tot.dL[0]) && std::isfinite(wt_tot.dL[1]) && std::isfinite(wt_tot.dL[2]) &&
-           std::isfinite(wt_tot.dP_hyd[0]) && std::isfinite(wt_tot.dP_hyd[1]) && std::isfinite(wt_tot.dP_hyd[2]);
+           std::isfinite(wt_tot.dL[0]) && std::isfinite(wt_tot.dL[1]) && std::isfinite(wt_tot.dL[2]);
 }
 
 /* Bounded conservation projection on pocket members: preserves COM linear momentum P and
@@ -1243,12 +1228,11 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
     }
     if(!(M_tot > 0.0)) {return false;}
 
-    /* Compute external gravitational+boundary-hydro work W_grav_work, external torque impulse dL_ext,
-     * and net cross-boundary hydro impulse dP_hyd BEFORE COM momentum closure so asymmetric boundary
-     * pressure pushes are preserved consistently across P, L, and E targets (r0_com/r1_com are COM-invariant). */
+    /* Compute external gravitational+boundary-hydro work W_grav_work and external torque impulse
+     * dL_ext (meta.a_com already carries the exact MFM+gravity net COM acceleration via pairwise
+     * flux antisymmetry, avoiding any MFM-vs-SPH discretization mismatch on isolated pockets). */
     double W_grav_work = 0.0;
     double dL_ext[3]   = {0.0, 0.0, 0.0};
-    double dP_hyd[3]   = {0.0, 0.0, 0.0};
     {
         std::vector<double> r0_com((size_t)n * 3u, 0.0), r1_com((size_t)n * 3u, 0.0);
         for(int i = 0; i < n; i++) {
@@ -1257,17 +1241,16 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
                 r1_com[(size_t)i*3u + (size_t)d] = r1_rel[(size_t)i*3u + (size_t)d] - dX1_m[d] / M_tot;
             }
         }
-        if(!ml_cf_compute_work_dev(ws, all_mem, r0_com, r1_com, meta, dt_w, W_grav_work, dL_ext, dP_hyd)) {return false;}
+        if(!ml_cf_compute_work_dev(ws, all_mem, r0_com, r1_com, meta, dt_w, W_grav_work, dL_ext)) {return false;}
     }
 
-    /* 1. Exact linear momentum & COM position closure (external gravity a_com + net boundary hydro impulse) */
+    /* 1. Exact linear momentum & COM position closure using exact net COM acceleration meta.a_com */
     double xc0[3], vc0[3], xc1_tgt[3], vc1_tgt[3], xc1_cur[3], vc1_cur[3];
     for(int d = 0; d < 3; d++) {
-        const double dv_hyd = dP_hyd[d] / M_tot;
         xc0[d]     = ref0[d] + dX0_m[d] / M_tot;
         vc0[d]     = P0[d] / M_tot;
-        xc1_tgt[d] = xc0[d] + vc0[d] * dt_w + 0.5 * (meta.a_com[d] * dt_w + dv_hyd) * dt_w;
-        vc1_tgt[d] = vc0[d] + meta.a_com[d] * dt_w + dv_hyd;
+        xc1_tgt[d] = xc0[d] + vc0[d] * dt_w + 0.5 * meta.a_com[d] * dt_w * dt_w;
+        vc1_tgt[d] = vc0[d] + meta.a_com[d] * dt_w;
         xc1_cur[d] = ref1[d] + dX1_m[d] / M_tot;
         vc1_cur[d] = P1[d] / M_tot;
     }
@@ -1394,9 +1377,32 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
         diag_out->alpha  = 0.0;
     }
     if(!std::isfinite(dE) || std::fabs(dE) > dE_tol * E_ref) {return false;}
+    auto verify_final_endpoints = [&]() -> bool {
+        const double max_disp  = 0.65 * std::max(1.0e-6, meta.r_cut);
+        const double max_disp2 = max_disp * max_disp;
+        for(int i = 0; i < n; i++) {
+            const MlCfMemberOut &o = all_out[(size_t)i];
+            for(int d = 0; d < 3; d++) {
+                if(!std::isfinite(o.x1[d]) || !std::isfinite(o.v1[d])) {return false;}
+            }
+            if(all_mem[(size_t)i].is_gas &&
+               (!std::isfinite(o.u1) || !(o.u1 >= meta.u_min * (1.0 - 1.0e-12)) ||
+                !std::isfinite(o.rho1) || !(o.rho1 > 0.0))) {
+                return false;
+            }
+            double dx = o.x1[0] - all_mem[(size_t)i].x[0];
+            double dy = o.x1[1] - all_mem[(size_t)i].x[1];
+            double dz = o.x1[2] - all_mem[(size_t)i].x[2];
+            ml_cf_wrap_delta(dx, dy, dz, bx, by, bz);
+            if(dx*dx + dy*dy + dz*dz > max_disp2) {return false;}
+        }
+        return true;
+    };
+
     if(!meta.has_gas) {
         /* Pure collisionless pockets: strict tight gate (0.5% Mode 2, 1% Modes 1/3), ZERO velocity
          * thermostatting, and report signed dE/E_ref (caller tracks signed + quadratic drift budget). */
+        if(!verify_final_endpoints()) {return false;}
         if(diag_out) {diag_out->alpha = dE / E_ref;}
         return true;
     }
@@ -1430,6 +1436,7 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
             }
         }
     }
+    if(!verify_final_endpoints()) {return false;}
     if(diag_out) {diag_out->alpha = alpha_used;}
     return true;
 }
@@ -1799,9 +1806,11 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
                                         const double *loc_duc_opt,
                                         MlCfMemberOut *loc_out,
                                         double *eval_ms_out,
-                                        double *signed_alpha_out)
+                                        double *signed_alpha_out,
+                                        double *rel_de_out)
 {
     if(signed_alpha_out) {*signed_alpha_out = 0.0;}
+    if(rel_de_out)       {*rel_de_out = 0.0;}
     const auto t0 = std::chrono::steady_clock::now();
     /* RAII timer ensures ALL proposal attempts (including rejected/failed calls) are charged. */
     struct PropScopeTimer {
@@ -1910,6 +1919,7 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
     if(!all_ok) {return false;}
 
     if(signed_alpha_out) {*signed_alpha_out = cdiag.alpha;}
+    if(rel_de_out)       {*rel_de_out = std::fabs(cdiag.dE_pre) / std::max(1.0e-30, cdiag.E_ref);}
 
     for(int k = 0; k < n_loc; k++) {
         loc_out[k] = all_out[(size_t)loc_to_sorted[(size_t)k]];
@@ -2392,8 +2402,8 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             }
             double dt_min_sg = 1.0e300;
             for(int i = 0; i < N_SG; i++) {
-                if(sg_mem[(size_t)i].dt_loc > 0.0 && sg_mem[(size_t)i].dt_loc < dt_min_sg) {
-                    dt_min_sg = sg_mem[(size_t)i].dt_loc;
+                if(all_sg[(size_t)i].dt_loc > 0.0 && all_sg[(size_t)i].dt_loc < dt_min_sg) {
+                    dt_min_sg = all_sg[(size_t)i].dt_loc;
                 }
             }
             ml_cf_propose_classical_kdk_dev(g_cf_ctx.ws, N_SG, m_sg, dt_sg, dt_min_sg);

@@ -1605,9 +1605,6 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 MlSsPot3dShells sh_gas = c->mp_gas_state;
                 sh_gas.nn_nonzero = 0;
                 sh_gas.any_nonzero = sh_gas.mp_has_quad;
-                MlSsPot3dShells sh_grav_gas = c->mp_state;
-                sh_grav_gas.nn_nonzero = 0;
-                sh_grav_gas.any_nonzero = sh_grav_gas.mp_has_quad;
 #ifdef COOL_DISK_BETA
                 const int beta_on = (All.BetaCool_Beta > 0.0) ? 1 : 0;
                 const double beta_v = (double)All.BetaCool_Beta;
@@ -1625,9 +1622,11 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 if(!vslab_ok) {
                     for(int g = 0; g < ng; g++) {h_ok(gas_slots[(size_t)g]) = 0;}
                 } else {
+                    /* Pass live leased `sh` (with trained ss_pot_3d residual shells whenever active)
+                     * instead of stripping nn_nonzero; companion leases remain held until after fence(). */
                     ml_ss_launch_neural_gas_propose_kernel(
                         exec, dg_in, dg_gin, dg_out, dg_gout, dg_ok, ng, window_dt, r_cut_sp, F_max_p,
-                        c->open_gas_sp, sh_gas, sp, sh_grav_gas,
+                        c->open_gas_sp, sh_gas, sp, sh,
                         l_tg.arch, l_tg.dev_params, l_sg.arch, l_sg.dev_params,
                         x_c0[0], x_c0[1], x_c0[2], v_c0[0], v_c0[1], v_c0[2], a_c0[0], a_c0[1], a_c0[2],
                         beta_on, beta_v, u_irr, (double)All.MinEgySpec, c->open_anc_traj);
@@ -4562,7 +4561,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
          * overfit and introduce shell-seam force spikes; use the smooth global C^2 conservative B-spline
          * l=0,2 multipole + Engine 1 ss_torus_map + Engine 1 ss_secular_3d! */
         pot_nonzero = (g_ss_ctx.pot_kind != 0 && rel_res_rms > 1.0e-3) ? 1 : 0;
-        if(pot_nonzero) {axisym_z = 0; mp_tmp.axisym_z = 0; g_ss_ctx.mp_state.axisym_z = 0;}
+        int any_shell_trained = 0;
 
         MlOperatorSpec op_pot{};
         ml_engine_get_operator_spec(g_ss_op_pot3d, op_pot);
@@ -4638,10 +4637,14 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                        !ml_engine_release_frozen_samples_raw(g_ss_op_pot3d, s, nullptr) ||
                        !ml_engine_stage_trained_candidate(g_ss_op_pot3d, s, tok_s, pgen_s, topo_epoch, mm, nullptr, 600u)) {
                         stage_pot_ok = 0;
+                    } else {
+                        any_shell_trained = 1;
                     }
                 }
             }
         }
+        if(pot_nonzero && !any_shell_trained) {pot_nonzero = 0;}
+        if(pot_nonzero) {axisym_z = 0; mp_tmp.axisym_z = 0; g_ss_ctx.mp_state.axisym_z = 0;}
     }
     MPI_Bcast(&pot_nonzero, 1, MPI_INT, 0, comm);
     MPI_Bcast(&axisym_z, 1, MPI_INT, 0, comm);
@@ -5323,11 +5326,11 @@ bool ml_superstep_should_vote_this_step(void)
     const integertime ti_cap = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE)
                              ? All.Ti_nextoutput : TIMEBASE;
     if(ti_cap <= All.Ti_Current) {return false;}
-    /* Globally synchronized O(1) tiny-N gate BEFORE timestep.cc allocates/copies step_bin_arr! */
-    const long long min_act_gate = (g_ss_ctx.pot_kind == 0)
-        ? (g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL)
-        : 32LL;
-    if(GlobNumForceUpdate < min_act_gate) {return false;}
+    if(ml_ss_mp_coord::cf_has_any_active_calibration()) {return true;}
+    /* Globally synchronized O(1) tiny-N gate BEFORE timestep.cc allocates/copies step_bin_arr:
+     * allow 32+ active steps for core-flow pocket discovery while primary orbital keeps 256/2048
+     * strictly inside try_open_primary_orbital() and ml_superstep_pre_timestep_layout(). */
+    if(GlobNumForceUpdate < 32LL) {return false;}
     return true;
 #endif
 }
@@ -5337,6 +5340,8 @@ void ml_superstep_pre_timestep_layout(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.pot_kind != 0 || g_ss_ctx.window_open || ml_ss_mp_coord::g_cf_open_count > 0) {return;}
     if(!ml_superstep_runtime_config_supported()) {return;}
+    const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL;
+    if(GlobNumForceUpdate < min_act_gate) {return;}
     /* Complete any pending local layout BEFORE find_timesteps() Pass 1 collects candidates so
      * ActiveParticleList, step_bin_arr, and P[] remain 100% immutable across Pass 1 -> Vote -> Pass 2.
      * Reduce layout-change flag globally across ranks so reconstruct_timebins() is never rank-divergent! */
@@ -6890,7 +6895,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
     /* Strict O(1) tiny-N fast-return (ZERO NumPart scans, ZERO MPI collectives on tiny-N fallback steps!):
      * GlobNumForceUpdate is already globally synchronized in make_list_of_active_particles(). */
-    if(g_ss_ctx.pot_kind == 0 && GlobNumForceUpdate < 64LL) {return;}
+    if(g_ss_ctx.pot_kind == 0 && GlobNumForceUpdate < 32LL && !ml_ss_mp_coord::cf_has_any_active_calibration()) {return;}
 
     int bad_loc = (n_act < 0) ? 1 : 0, bad_any = 0;
     MPI_Allreduce(&bad_loc, &bad_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
@@ -7602,18 +7607,18 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
     }
 
-    /* Unit-clock invariant for BOTH Mode A and Mode B: the propagator advances all admitted
-     * members over the shared undilated dt_phys = ti_step_cut * All.Timebase_interval, so veto
-     * cleanly before voting if ANY candidate member has dilation != 1.0 (while still allowing
-     * dilated exterior particles in Mode B!). */
+    /* Unit-clock invariant & disjoint live-ownership veto for BOTH Mode A and Mode B:
+     * reject cleanly before voting if ANY candidate member is already inflight in a core-flow pocket
+     * or has timestep dilation != 1.0 (while still allowing dilated exterior particles in Mode B!). */
     {
-        int loc_cand_dil_bad = 0, glob_cand_dil_bad = 0;
+        int loc_cand_bad = 0, glob_cand_bad = 0;
         for(int i : cand_indices) {
+            if(ml_ss_mp_coord::cf_is_inflight_member(i)) {loc_cand_bad = 1; break;}
             const double dil_c = timestep_dilation_factor(i, P);
-            if(fabs(dil_c - 1.0) > 1.0e-12 || !std::isfinite(dil_c)) {loc_cand_dil_bad = 1; break;}
+            if(fabs(dil_c - 1.0) > 1.0e-12 || !std::isfinite(dil_c)) {loc_cand_bad = 1; break;}
         }
-        MPI_Allreduce(&loc_cand_dil_bad, &glob_cand_dil_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
-        if(glob_cand_dil_bad) {return;}
+        MPI_Allreduce(&loc_cand_bad, &glob_cand_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(glob_cand_bad) {return;}
     }
 
     /* Zero-mutation Mode B opening Tier-1 drift certificate (v15 §2.5):
@@ -8385,11 +8390,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         cf_s41.any_wakeup = false;
         const bool cf_cfg_ok = ml_ss_mp::stage41_admission_allowed(cf_s41);
         if(cf_cfg_ok) {
-            ml_ss_mp_coord::cf_spatial_grid_sync_active(n_act);
             if(ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
+                /* Discovery owns the single per-step spatial-grid sync. */
                 ml_ss_mp_coord::cf_discover_and_step_pockets(
                     g_ss_ctx.mode, act_bin_by_p.data(), n_act,
                     g_ss_ctx.window_open != 0, g_ss_ctx.open_x_com, g_ss_ctx.open_r_cut, cf_cfg_ok);
+            } else {
+                ml_ss_mp_coord::cf_spatial_grid_sync_active(n_act);
             }
         }
     }
