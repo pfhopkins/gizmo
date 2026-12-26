@@ -26,7 +26,11 @@
 
 namespace ml_ss_mp_coord {
 
+#ifdef GAMMA_DEFAULT
+static constexpr double CF_GAS_GAMMA = (double)(GAMMA_DEFAULT);
+#else
 static constexpr double CF_GAS_GAMMA = 5.0 / 3.0;
+#endif
 
 struct CfPocketCtx {
     int            slot_id       = -1;
@@ -67,6 +71,7 @@ struct CfPocketCtx {
     std::vector<double>          open_u_base;
     std::vector<double>          open_duc;
     std::vector<double>          pending_chord_vel;
+    bool                         pending_elapsed_recovery = false;
 
     /* Calibration burst snapshot for consistent classical cooling baseline */
     int64_t                      cal_ti_beg = 0;
@@ -580,88 +585,117 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
         pc->member_indices.clear();
     }
 
-    /* Post-opening elapsed-interval recovery: if interrupted strictly AFTER opening tick
-     * (All.Ti_Current > pc->open_ti_beg), evolve the restored opening state across [open_ti_beg, Ti_Current]
-     * collectively with Strang cooling + symplectic KDK (falling back to O(1) bounded conservation if
-     * dt_el / dt_min > 256) so interrupted pockets NEVER resume from stale opening state at a later tick! */
-    const double dt_el = ((int64_t)All.Ti_Current > pc->open_ti_beg)
-                       ? ((double)((int64_t)All.Ti_Current - pc->open_ti_beg) * All.Timebase_interval)
-                       : 0.0;
-    if(dt_el > 0.0 && std::isfinite(dt_el)) {
-        int r_ok_loc = (loc_restore_ok && (int)pc->open_states.size() == n_local) ? 1 : 0;
-        int r_ok_all = 0;
-        MPI_Allreduce(&r_ok_loc, &r_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-        if(r_ok_all) {
-            std::vector<double> rec_ub((size_t)n_local, -1.0), rec_duc((size_t)n_local, 0.0), rec_ne((size_t)n_local, -1.0);
-            int cool_loc = 1;
-#if defined(COOLING) && !defined(RADTRANSFER)
-            if(pc->meta.has_gas && n_local > 0) {
-                std::vector<int> g_idx, g_pos;
-                std::vector<double> u0_v, ua_v;
-                for(int k = 0; k < n_local; k++) {
-                    if(pc->open_states[(size_t)k].is_gas) {
-                        g_pos.push_back(k);
-                        g_idx.push_back(pc->member_indices[(size_t)k]);
-                        u0_v.push_back(pc->open_states[(size_t)k].u);
-                        ua_v.push_back(std::max((double)All.MinEgySpec,
-                                                pc->open_states[(size_t)k].u + pc->open_states[(size_t)k].dtu_hyd * dt_el));
-                    }
-                }
-                if(!g_idx.empty()) {
-                    std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
-                    if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
-                                                       u0_v.data(), ua_v.data(), dt_el, CF_GAS_GAMMA,
-                                                       u1_v.data(), dc_v.data(), ne_v.data())) {
-                        for(size_t g = 0; g < g_idx.size(); g++) {
-                            rec_ub[(size_t)g_pos[g]]  = u1_v[g];
-                            rec_duc[(size_t)g_pos[g]] = dc_v[g];
-                            rec_ne[(size_t)g_pos[g]]  = ne_v[g];
-                        }
-                    } else {
-                        cool_loc = 0;
-                    }
-                }
-            }
-#endif
-            int cool_all = 0;
-            MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            std::vector<MlCfMemberOut> rec_out((size_t)n_local);
-            bool prop_rec_ok = false;
-            if(cool_all) {
-                double ev_dummy = 0.0, alpha_dummy = 0.0;
-                prop_rec_ok = ml_op_core_flow_propose_collective(
-                    MPI_COMM_WORLD, /*mode=*/2, pc->meta, dt_el,
-                    pc->open_states.empty() ? nullptr : pc->open_states.data(), n_local,
-                    pc->meta.has_gas ? rec_ub.data() : nullptr,
-                    pc->meta.has_gas ? rec_duc.data() : nullptr,
-                    rec_out.empty() ? nullptr : rec_out.data(), &ev_dummy, &alpha_dummy);
-                if(!prop_rec_ok) {
-                    prop_rec_ok = ml_op_core_flow_propose_collective(
-                        MPI_COMM_WORLD, /*mode=*/3, pc->meta, dt_el,
-                        pc->open_states.empty() ? nullptr : pc->open_states.data(), n_local,
-                        pc->meta.has_gas ? rec_ub.data() : nullptr,
-                        pc->meta.has_gas ? rec_duc.data() : nullptr,
-                        rec_out.empty() ? nullptr : rec_out.data(), &ev_dummy, &alpha_dummy);
-                }
-            }
-            int apply_loc = (prop_rec_ok && cf_validate_members_match(pc, keys, n_local, &rec_out)) ? 1 : 0;
-            int apply_all = 0;
-            MPI_Allreduce(&apply_loc, &apply_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            if(apply_all) {
-                for(int k = 0; k < n_local; k++) {
-                    cf_write_evolved_member_state(pc->member_indices[(size_t)k], rec_out[(size_t)k], rec_ne[(size_t)k]);
-                }
-            } else {
-                loc_restore_ok = false;
-            }
-        } else {
-            loc_restore_ok = false;
-        }
-    }
-
+    /* Record whether coordinator must run collective elapsed-interval recovery across [open_ti_beg, Ti_Current]
+     * (restore_snapshot itself stays strictly MPI-free per ml_deploy_engine.h contract). */
+    pc->pending_elapsed_recovery = ((int64_t)All.Ti_Current > pc->open_ti_beg);
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
     if(n_local > 0) {cf_spatial_grid_relink_members(pc->member_indices);}
     return loc_restore_ok;
+}
+
+static void cf_fatal_recovery_stop(const char *ctx_tag, const char *msg)
+{
+    gizmo_request_controlled_stop(7898, msg, __FILE__, __LINE__, __FUNCTION__);
+    gizmo_exit_bad_stop_if_requested(ctx_tag);
+    endrun(7898);
+}
+
+/* Coordinator-level collective elapsed-interval recovery after snapshot restore:
+ * Advances restored pocket members across [open_ti_beg, All.Ti_Current] via Strang cooling +
+ * symplectic KDK (with Mode 3 bounded-conservation fallback if dt_el/dt_min > 256).
+ * Fails closed via controlled stop (7898) if unanimous recovery fails on any rank. */
+static void cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ctx_tag)
+{
+    int need_loc = pc.pending_elapsed_recovery ? 1 : 0;
+    int need_all = 0;
+    MPI_Allreduce(&need_loc, &need_all, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    pc.pending_elapsed_recovery = false;
+    if(!need_all) {return;}
+
+    const double dt_el = ((int64_t)All.Ti_Current > pc.open_ti_beg)
+                       ? ((double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval)
+                       : 0.0;
+    if(!(dt_el > 0.0) || !std::isfinite(dt_el)) {return;}
+
+    const int n_local = (int)pc.member_indices.size();
+    int r_ok_loc = ((int)pc.open_states.size() == n_local && (int)pc.member_keys.size() == n_local) ? 1 : 0;
+    int r_ok_all = 0;
+    MPI_Allreduce(&r_ok_loc, &r_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!r_ok_all) {
+        cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: inconsistent member count during elapsed recovery");
+        return;
+    }
+
+    std::vector<double> rec_ub((size_t)n_local, -1.0), rec_duc((size_t)n_local, 0.0), rec_ne((size_t)n_local, -1.0);
+    int cool_loc = 1;
+#if defined(COOLING) && !defined(RADTRANSFER)
+    if(pc.meta.has_gas && n_local > 0) {
+        std::vector<int> g_idx, g_pos;
+        std::vector<double> u0_v, ua_v;
+        for(int k = 0; k < n_local; k++) {
+            if(pc.open_states[(size_t)k].is_gas) {
+                g_pos.push_back(k);
+                g_idx.push_back(pc.member_indices[(size_t)k]);
+                u0_v.push_back(pc.open_states[(size_t)k].u);
+                ua_v.push_back(std::max((double)All.MinEgySpec,
+                                        pc.open_states[(size_t)k].u + pc.open_states[(size_t)k].dtu_hyd * dt_el));
+            }
+        }
+        if(!g_idx.empty()) {
+            std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
+            if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
+                                               u0_v.data(), ua_v.data(), dt_el, CF_GAS_GAMMA,
+                                               u1_v.data(), dc_v.data(), ne_v.data())) {
+                for(size_t g = 0; g < g_idx.size(); g++) {
+                    rec_ub[(size_t)g_pos[g]]  = u1_v[g];
+                    rec_duc[(size_t)g_pos[g]] = dc_v[g];
+                    rec_ne[(size_t)g_pos[g]]  = ne_v[g];
+                }
+            } else {
+                cool_loc = 0;
+            }
+        }
+    }
+#endif
+    int cool_all = 0;
+    MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    std::vector<MlCfMemberOut> rec_out((size_t)n_local);
+    bool prop_rec_ok = false;
+    if(cool_all) {
+        double ev_dummy = 0.0, alpha_dummy = 0.0;
+        prop_rec_ok = ml_op_core_flow_propose_collective(
+            MPI_COMM_WORLD, /*mode=*/2, pc.meta, dt_el,
+            pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
+            pc.meta.has_gas ? rec_ub.data() : nullptr,
+            pc.meta.has_gas ? rec_duc.data() : nullptr,
+            rec_out.empty() ? nullptr : rec_out.data(), &ev_dummy, &alpha_dummy);
+        if(!prop_rec_ok) {
+            prop_rec_ok = ml_op_core_flow_propose_collective(
+                MPI_COMM_WORLD, /*mode=*/3, pc.meta, dt_el,
+                pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
+                pc.meta.has_gas ? rec_ub.data() : nullptr,
+                pc.meta.has_gas ? rec_duc.data() : nullptr,
+                rec_out.empty() ? nullptr : rec_out.data(), &ev_dummy, &alpha_dummy);
+        }
+    }
+    int apply_loc = (prop_rec_ok && cf_validate_members_match(&pc, pc.member_keys.data(), n_local, &rec_out)) ? 1 : 0;
+    int apply_all = 0;
+    MPI_Allreduce(&apply_loc, &apply_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!apply_all) {
+        cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: elapsed-interval interruption recovery failed");
+        return;
+    }
+    for(int k = 0; k < n_local; k++) {
+        cf_write_evolved_member_state(pc.member_indices[(size_t)k], rec_out[(size_t)k], rec_ne[(size_t)k]);
+    }
+    if(n_local > 0) {cf_spatial_grid_relink_members(pc.member_indices);}
+}
+
+static void cf_complete_all_pending_recoveries_or_stop(const char *ctx_tag)
+{
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        cf_complete_elapsed_recovery_or_stop(g_cf_pockets[r], ctx_tag);
+    }
 }
 
 static bool cf_register_deploy_regions(int mode)
@@ -1172,7 +1206,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         const integertime ti_cap = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE)
                                  ? All.Ti_nextoutput : TIMEBASE;
         while(b_cut > glob_min_in + 1 &&
-              ((All.Ti_Current % (1LL << b_cut)) != 0 || All.Ti_Current + (1LL << b_cut) > ti_cap)) {
+              ((All.Ti_Current % (1LL << b_cut)) != 0 ||
+               All.Ti_Current + (1LL << b_cut) > ti_cap ||
+               (All.MaxSizeTimestep > 0.0 && ((double)(1LL << b_cut) * All.Timebase_interval) > All.MaxSizeTimestep * (1.0 + 1.0e-9)))) {
             b_cut--;
         }
         if(b_cut <= glob_min_in + 1) {continue;}
@@ -1189,9 +1225,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #ifdef COOLING
         pm.use_cooling = 1;
 #endif
-#ifdef RADTRANSFER
-        /* Core-flow gas pockets are declined when RADTRANSFER is enabled
-         * (collisionless N-body pockets remain supported; the primary RT pocket handles FIRE-3 gas+RT). */
+#if defined(RADTRANSFER) || defined(COOL_DISK_BETA)
+        /* Core-flow gas pockets are declined when RADTRANSFER or COOL_DISK_BETA is enabled
+         * (collisionless N-body pockets remain supported; the primary pocket handles FIRE-3 RT and beta cooling). */
         if(pm.has_gas) {continue;}
         pm.use_rt      = 0;
 #endif
@@ -1523,7 +1559,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(pc.is_cooling_supp.size() < (size_t)NumPart) {pc.is_cooling_supp.resize((size_t)NumPart, 0u);}
         pc.opening_supp_idx.clear();
         pc.opening_supp_idx.reserve(pc.member_indices.size());
-        if(pm.has_gas) {
+#if defined(COOLING) && !defined(RADTRANSFER)
+        const bool arm_cool_supp = (pm.has_gas != 0);
+#else
+        const bool arm_cool_supp = false;
+#endif
+        if(arm_cool_supp) {
             for(int idx : pc.cooling_supp_idx) {
                 if(idx >= 0 && (size_t)idx < pc.is_cooling_supp.size()) {pc.is_cooling_supp[(size_t)idx] = 0u;}
             }
@@ -1534,13 +1575,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             pc.is_inflight[(size_t)idx]     = 1u;
             pc.is_opening_supp[(size_t)idx] = 1u;
             pc.opening_supp_idx.push_back(idx);
-            if(pm.has_gas) {
+            if(arm_cool_supp) {
                 pc.is_cooling_supp[(size_t)idx] = 1u;
                 pc.cooling_supp_idx.push_back(idx);
             }
         }
         pc.has_opening_supp = 1;
-        pc.has_cooling_supp = pm.has_gas ? 1 : 0;
+        pc.has_cooling_supp = arm_cool_supp ? 1 : 0;
         pc.stat_windows++;
         pc.stat_promoted += (uint64_t)loc_idx.size();
         const int jbins = b_cut - glob_min_in;
@@ -1629,10 +1670,20 @@ static void cf_before_discrete_event(int event_kind)
         if(pc.mode == 1) {
             ml_deploy_signal_interrupt(pc.region_id, ML_DEPLOY_INT_USER);
             uint64_t gint = 0ULL;
-            (void)ml_deploy_poll_interrupt_or_commit(MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
+            const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
+                MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
+            if(po == ML_DEPLOY_POLL_FATAL) {
+                cf_fatal_recovery_stop("ml_superstep:cf_event_mode1", "ml_superstep core-flow: fatal Engine 2 interrupt restore");
+            }
         } else {
-            (void)cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr);
+            int r_loc = cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr) ? 1 : 0;
+            int r_all = 0;
+            MPI_Allreduce(&r_loc, &r_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!r_all) {
+                cf_fatal_recovery_stop("ml_superstep:cf_event_cls", "ml_superstep core-flow: fatal classical snapshot restore");
+            }
         }
+        cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_event_recover");
         cf_clear_pocket_flags(&pc, /*clear_closing=*/(event_kind != ML_SS_EVENT_LOCAL_FB), /*clear_cooling=*/true);
         gpu_particles_arena_invalidate();
         reconstruct_timebins();
@@ -1652,14 +1703,15 @@ static void cf_intercept_core_wakeups(void)
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.window_open) {continue;}
         int loc_wk = 0;
-        for(int i : pc.member_indices) {
+        std::vector<int> saved_wk(pc.member_indices.size(), 0);
+        for(size_t k = 0; k < pc.member_indices.size(); k++) {
+            const int i = pc.member_indices[k];
             if(i >= 0 && i < NumPart && P[i].wakeup != 0) {
 #ifndef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
                 if(P[i].Type != 0) {continue;}
 #endif
                 loc_wk = 1;
-                P[i].wakeup = 0;
-                if(WakeupDirty) {WakeupDirty[i] = 0;}
+                saved_wk[k] = (int)P[i].wakeup;
             }
         }
         int glob_wk = 0;
@@ -1669,21 +1721,38 @@ static void cf_intercept_core_wakeups(void)
         if(pc.mode == 1) {
             ml_deploy_signal_interrupt(pc.region_id, ML_DEPLOY_INT_HYDRO_FLUX);
             uint64_t gint = 0ULL;
-            (void)ml_deploy_poll_interrupt_or_commit(MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
+            const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
+                MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
+            if(po == ML_DEPLOY_POLL_FATAL) {
+                cf_fatal_recovery_stop("ml_superstep:cf_wk_mode1", "ml_superstep core-flow: fatal Engine 2 wakeup restore");
+            }
         } else {
-            (void)cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr);
+            int r_loc = cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr) ? 1 : 0;
+            int r_all = 0;
+            MPI_Allreduce(&r_loc, &r_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!r_all) {
+                cf_fatal_recovery_stop("ml_superstep:cf_wk_cls", "ml_superstep core-flow: fatal classical wakeup restore");
+            }
+        }
+        cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_wk_recover");
+        /* Preserve triggering live wakeup requests (merged monotonically with opening wakeups) */
+        for(size_t k = 0; k < pc.member_indices.size() && k < saved_wk.size(); k++) {
+            const int i = pc.member_indices[k];
+            if(i >= 0 && i < NumPart && saved_wk[k] > 0) {
+                if(saved_wk[k] > (int)P[i].wakeup) {P[i].wakeup = (short int)saved_wk[k];}
+                if(WakeupDirty) {WakeupDirty[i] = 1;}
+                NeedToWakeupParticles_local = 1;
+            }
         }
         cf_clear_pocket_flags(&pc, /*clear_closing=*/true, /*clear_cooling=*/true);
         any_rb = true;
     }
     if(any_rb) {
-        if(NeedToWakeupParticles_local) {
-            int still_ext = 0;
-            for(int i = 0; i < NumPart; i++) {
-                if(P[i].wakeup != 0) {still_ext = 1; break;}
-            }
-            NeedToWakeupParticles_local = still_ext;
+        int still_ext = 0;
+        for(int i = 0; i < NumPart; i++) {
+            if(P[i].wakeup != 0) {still_ext = 1; break;}
         }
+        NeedToWakeupParticles_local = still_ext;
         gpu_particles_arena_invalidate();
         reconstruct_timebins();
         make_list_of_active_particles();
@@ -1706,7 +1775,12 @@ static void cf_close_due_windows(void)
             const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
                 MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, /*finish_window=*/true, &gint);
             if(po == ML_DEPLOY_POLL_COMMITTED) {pc.stat_committed++; committed = true;}
-            else {pc.stat_rejected++;}
+            else if(po == ML_DEPLOY_POLL_FATAL) {
+                cf_fatal_recovery_stop("ml_superstep:cf_close_mode1", "ml_superstep core-flow: fatal Engine 2 close");
+            } else {
+                cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_close_m1_recover");
+                pc.stat_rejected++;
+            }
         } else {
             int val_loc = cf_validate_members_match(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), &pc.proposed_out) ? 1 : 0;
             int val_all = 0;
@@ -1715,7 +1789,13 @@ static void cf_close_due_windows(void)
                 pc.stat_committed++;
                 committed = true;
             } else {
-                (void)cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr);
+                int r_loc = cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr) ? 1 : 0;
+                int r_all = 0;
+                MPI_Allreduce(&r_loc, &r_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                if(!r_all) {
+                    cf_fatal_recovery_stop("ml_superstep:cf_close_cls", "ml_superstep core-flow: fatal classical close restore");
+                }
+                cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_close_cls_recover");
                 pc.stat_rejected++;
             }
         }
@@ -1770,14 +1850,26 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
             if(!is_topo) {
                 ml_deploy_signal_interrupt(pc.region_id, ML_DEPLOY_INT_USER);
                 uint64_t gint = 0ULL;
-                (void)ml_deploy_poll_interrupt_or_commit(MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
+                const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
+                    MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
+                if(po == ML_DEPLOY_POLL_FATAL) {
+                    cf_fatal_recovery_stop("ml_superstep:cf_snap_mode1", "ml_superstep core-flow: fatal snapshot interrupt restore");
+                }
+                cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_snap_m1_recover");
                 cf_clear_pocket_flags(&pc, /*clear_closing=*/true, /*clear_cooling=*/true);
                 any_restored = true;
             }
             /* When is_topo==true, ml_superstep_before_domain_decomp() calls ml_deploy_on_topology_change()
-             * once collectively, which invokes cf_ad_restore_snapshot() in LIFO order for every open Mode 1 pocket! */
+             * once collectively (invoking MPI-free cf_ad_restore_snapshot in LIFO order) followed immediately
+             * by cf_complete_all_pending_recoveries_or_stop(). */
         } else {
-            (void)cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr);
+            int r_loc = cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr) ? 1 : 0;
+            int r_all = 0;
+            MPI_Allreduce(&r_loc, &r_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!r_all) {
+                cf_fatal_recovery_stop("ml_superstep:cf_drain_cls", "ml_superstep core-flow: fatal classical drain restore");
+            }
+            cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_drain_cls_recover");
             any_restored = true;
         }
     }

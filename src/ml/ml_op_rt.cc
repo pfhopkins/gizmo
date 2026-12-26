@@ -1048,10 +1048,14 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         MlModelLease lease{};
         MlRtNormBox nb_dec{};
         MlRtExecSpace fg_exec{};
-        if(!ml_engine_get_published_identity(g_ml_rt_ctx.op_id, 0, pid) ||
-           !ml_engine_acquire_lease_pinned_raw(g_ml_rt_ctx.op_id, 0, &fg_exec, pid, lease, false) ||
-           lease.dev_params == nullptr ||
-           !ml_rt_unpack_norm_aux(lease.host_aux, lease.arch.n_aux, nb_dec)) {
+        const int lease_ok_loc = (ml_engine_get_published_identity(g_ml_rt_ctx.op_id, 0, pid) &&
+                                  ml_engine_acquire_lease_pinned_raw(g_ml_rt_ctx.op_id, 0, &fg_exec, pid, lease, false) &&
+                                  lease.dev_params != nullptr &&
+                                  ml_rt_unpack_norm_aux(lease.host_aux, lease.arch.n_aux, nb_dec)) ? 1 : 0;
+        int lease_ok_all = 0;
+        MPI_Allreduce(&lease_ok_loc, &lease_ok_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!lease_ok_all) {
+            if(lease.active) {(void)ml_engine_release_lease_raw(lease, &fg_exec);}
             ok = 0;
         } else {
             if(!ml_rt_verify_new_generation_rmse_collective(comm, &g_ml_rt_ctx, lease, nb_dec)) {ok = 0;}

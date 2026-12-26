@@ -927,14 +927,7 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
     auto d_ubase = ws.d_u_base;
     auto d_duc   = ws.d_duc;
     auto d_out   = ws.d_out;
-    const double xc0 = meta.x_com[0], xc1 = meta.x_com[1], xc2 = meta.x_com[2];
     const double vc0 = meta.v_com[0], vc1 = meta.v_com[1], vc2 = meta.v_com[2];
-    const double xc1_end = xc0 + vc0 * dt_w + 0.5 * meta.a_com[0] * dt_w * dt_w;
-    const double yc1_end = xc1 + vc1 * dt_w + 0.5 * meta.a_com[1] * dt_w * dt_w;
-    const double zc1_end = xc2 + vc2 * dt_w + 0.5 * meta.a_com[2] * dt_w * dt_w;
-    const double vc1_end = vc0 + meta.a_com[0] * dt_w;
-    const double vy1_end = vc1 + meta.a_com[1] * dt_w;
-    const double vz1_end = vc2 + meta.a_com[2] * dt_w;
 
     Kokkos::parallel_for("ml_cf_propose_o1", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
         KOKKOS_LAMBDA(const int i) {

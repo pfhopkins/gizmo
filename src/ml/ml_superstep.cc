@@ -10442,6 +10442,7 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
             endrun(7897);
             return;
         }
+        ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:phase_b1_cf_recover");
         ss_arm_recovery_cohort(&g_ss_ctx, cohort_pre);
         if(!ss_project_recovered_state_collective(/*was_modeb=*/true)) {
             gizmo_request_controlled_stop(7897, "ml_superstep: Phase (b1) collective conservation projection failed",
@@ -10680,6 +10681,7 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
                                       __FILE__, __LINE__, __FUNCTION__);
         gizmo_exit_bad_stop_if_requested("ml_superstep:before_domain_decomp");
     }
+    ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:before_decomp_cf_recover");
 #else
     (void)next_topo_epoch;
 #endif
@@ -10703,6 +10705,7 @@ bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_
             g_ss_ctx.staged_dp_close_valid = 0;
             const std::vector<MlParticleKey> cohort_pre = g_ss_ctx.member_keys;
             if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, next_topo_epoch)) {return false;}
+            ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:grav_b1_cf_recover");
             ss_arm_recovery_cohort(&g_ss_ctx, cohort_pre);
             if(!ss_project_recovered_state_collective(/*was_modeb=*/true)) {return false;}
             wakeup_sidecar_invalidate();
@@ -10716,6 +10719,7 @@ bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_
         if(is_mid_gas_modea) {
             g_ss_ctx.staged_dp_close_valid = 0;
             if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, next_topo_epoch)) {return false;}
+            ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:grav_mA_cf_recover");
             if(!ss_project_recovered_state_collective(/*was_modeb=*/false)) {return false;}
             wakeup_sidecar_invalidate();
             gpu_particles_arena_invalidate();

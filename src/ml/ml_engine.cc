@@ -9504,7 +9504,11 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
                 (void)ml_engine_dag_dispatch(ML_IDLE_PHASE_DOMAIN, false);
                 settle();
                 ml_engine_dag_get_slot_status(idc, 0, scs);
-                if(scs.stage_state[ML_DAG_FREEZE] != ML_TASK_QUEUED || C.freeze_defers != 1) {fail("FREEZE deferred in DOMAIN window");}
+                if(ml_engine_mpi_ntask() > 1) {
+                    if(scs.stage_state[ML_DAG_FREEZE] != ML_TASK_QUEUED || C.freeze_defers != 1) {fail("FREEZE deferred in DOMAIN window");}
+                } else {
+                    if(scs.stage_state[ML_DAG_FREEZE] != ML_TASK_DONE || C.freeze_defers != 0) {fail("1-rank FREEZE executes in DOMAIN window");}
+                }
                 for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ML_IDLE_PHASE_DOMAIN][i] = saved_dom[i];}
                 g_phase_dur_cnt[ML_IDLE_PHASE_DOMAIN] = saved_dom_cnt;
             }
