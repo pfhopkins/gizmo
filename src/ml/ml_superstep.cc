@@ -7100,7 +7100,7 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
                                                    double dt_w)
 {
     g_ss_ctx.open_anc_traj = MlSsAnchorTraj{};
-    if(g_ss_ctx.pot_kind != 0 || !g_ss_ctx.has_anchor_bh) {return true;}
+    if(g_ss_ctx.pot_kind != 0 || !g_ss_ctx.has_anchor_bh || g_ss_ctx.window_rt_subhydro) {return true;}
     if(!g_ss_ctx.open_sp.valid || !(g_ss_ctx.open_anchor_mass > 0.0)) {return false;}
 
     const Kokkos::DefaultExecutionSpace default_exec{};
@@ -7246,7 +7246,7 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
 {
     g_ss_ctx.rec_anc_traj       = MlSsAnchorTraj{};
     g_ss_ctx.rec_anc_reuse_open = 0;
-    if(g_ss_ctx.pot_kind != 0 || !g_ss_ctx.has_anchor_bh || !g_ss_ctx.open_sp.valid ||
+    if(g_ss_ctx.pot_kind != 0 || !g_ss_ctx.has_anchor_bh || g_ss_ctx.window_rt_subhydro || !g_ss_ctx.open_sp.valid ||
        !(g_ss_ctx.open_anchor_mass > 0.0) || (int64_t)All.Ti_Current <= g_ss_ctx.open_ti_beg) {
         g_ss_ctx.rec_anc_reuse_open = 1;
         return true;
