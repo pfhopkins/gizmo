@@ -1004,7 +1004,7 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     const double vxi = d_vel(i, 0), vyi = d_vel(i, 1), vzi = d_vel(i, 2);
                     const double hi = ml_cf_fmax(1.0e-6, mi.h);
                     const double hg_i0 = 2.8 * ((mi.eps_grav > 0.0) ? mi.eps_grav : hi);
-                    const double hg_i  = (mi.is_gas && mi.ags_mask != 0 && !subtract_to_ext)
+                    const double hg_i  = (mi.is_gas && mi.ags_zeta_mask != 0 && !subtract_to_ext)
                                        ? (hg_i0 * cbrt(ml_cf_clamp(ml_cf_fmax(1.0e-30, mi.rho) / ml_cf_fmax(1.0e-30, d_rho(i)), 0.1, 10.0)))
                                        : hg_i0;
                     const double Pi = mi.is_gas ? ((gam - 1.0) * d_rho(i) * d_u(i)) : 0.0;
@@ -1027,11 +1027,12 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                             const double hj = ml_cf_fmax(1.0e-6, mj.h);
                             if(Gc > 0.0) {
                                 const double hg_j0 = 2.8 * ((mj.eps_grav > 0.0) ? mj.eps_grav : hj);
-                                const double hg_j  = (mj.is_gas && mj.ags_mask != 0 && !subtract_to_ext)
+                                const double hg_j  = (mj.is_gas && mj.ags_zeta_mask != 0 && !subtract_to_ext)
                                                    ? (hg_j0 * cbrt(ml_cf_clamp(ml_cf_fmax(1.0e-30, mj.rho) / ml_cf_fmax(1.0e-30, d_rho(j)), 0.1, 10.0)))
                                                    : hg_j0;
-                                const int sym_avg = ((mj.ptype >= 0 && mj.ptype < 31) && ((mi.ags_mask & (1 << mj.ptype)) != 0)) ? 1 : 0;
-                                const int use_z   = (sym_avg && (mi.ags_zeta != 0.0 || mj.ags_zeta != 0.0)) ? 1 : 0;
+                                const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
+                                const int sym_avg = ((mi.ags_sym_mask  & pbit_j) != 0) ? 1 : 0;
+                                const int use_z   = (((mi.ags_zeta_mask & pbit_j) != 0) && (mi.ags_zeta != 0.0 || mj.ags_zeta != 0.0)) ? 1 : 0;
                                 double wp_dummy = 0.0, fac_accel = 0.0;
                                 ml_cf_native_grav_pair_ags_dev(r2_g, hg_i, hg_j, mi.mass, mj.mass,
                                                                mi.ags_zeta, mj.ags_zeta, sym_avg, use_z,
@@ -1338,7 +1339,7 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
         const double hi0 = std::max(1.0e-6, all_mem[(size_t)i].h);
         const double hg0 = 2.8 * ((all_mem[(size_t)i].eps_grav > 0.0) ? all_mem[(size_t)i].eps_grav : hi0);
         double hg1 = hg0;
-        if(rho1_opt && (int)rho1_opt->size() == n && all_mem[(size_t)i].is_gas && all_mem[(size_t)i].ags_mask != 0) {
+        if(rho1_opt && (int)rho1_opt->size() == n && all_mem[(size_t)i].is_gas && all_mem[(size_t)i].ags_zeta_mask != 0) {
             const double r0 = std::max(1.0e-30, all_mem[(size_t)i].rho);
             const double r1 = std::max(1.0e-30, (*rho1_opt)[(size_t)i]);
             hg1 = hg0 * std::cbrt(std::max(0.1, std::min(10.0, r0 / r1)));
@@ -1414,8 +1415,9 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                         const double hg_j1 = d_h1(j);
                         const double r0sq_g = dx0_g*dx0_g + dy0_g*dy0_g + dz0_g*dz0_g;
                         const double r1sq_g = dx1_g*dx1_g + dy1_g*dy1_g + dz1_g*dz1_g;
-                        const int sym_avg = ((mj.ptype >= 0 && mj.ptype < 31) && ((mi.ags_mask & (1 << mj.ptype)) != 0)) ? 1 : 0;
-                        const int use_z0  = (sym_avg && (mi.ags_zeta != 0.0 || mj.ags_zeta != 0.0)) ? 1 : 0;
+                        const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
+                        const int sym_avg = ((mi.ags_sym_mask  & pbit_j) != 0) ? 1 : 0;
+                        const int use_z0  = (((mi.ags_zeta_mask & pbit_j) != 0) && (mi.ags_zeta != 0.0 || mj.ags_zeta != 0.0)) ? 1 : 0;
                         double wp0 = 0.0, fac0 = 0.0, wp1 = 0.0, fac1 = 0.0;
                         ml_cf_native_grav_pair_ags_dev(r0sq_g, hg_i0, hg_j0, m_i, mj.mass,
                                                        mi.ags_zeta, mj.ags_zeta, sym_avg, use_z0, wp0, fac0);

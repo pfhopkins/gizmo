@@ -4567,7 +4567,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
          * overfit and introduce shell-seam force spikes; use the smooth global C^2 conservative B-spline
          * l=0,2 multipole + Engine 1 ss_torus_map + Engine 1 ss_secular_3d! */
         pot_nonzero = (g_ss_ctx.pot_kind != 0 && rel_res_rms > 1.0e-3) ? 1 : 0;
-        int any_shell_trained = 0;
+        if(pot_nonzero) {axisym_z = 0; mp_tmp.axisym_z = 0; g_ss_ctx.mp_state.axisym_z = 0;}
 
         MlOperatorSpec op_pot{};
         ml_engine_get_operator_spec(g_ss_op_pot3d, op_pot);
@@ -4592,7 +4592,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             } else {
                 std::vector<int> sh_idx;
                 sh_idx.reserve(1024);
-                double a_sc_sum = 0.0, max_rel_sh_res = 0.0;
+                double a_sc_sum = 0.0;
                 for(int k = 0; k < n_all; k++) {
                     const double x = all_pa[6*k+0], y = all_pa[6*k+1], z = all_pa[6*k+2];
                     const double r = sqrt(x*x + y*y + z*z);
@@ -4601,11 +4601,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                     double pl = 0.0, al[3];
                     ml_ss_eval_learned_3d_dev(sp, mp_tmp, x, y, z, pl, al);
                     const double rx = ax - al[0], ry = ay - al[1], rz = az - al[2];
-                    const double r_mag = sqrt(rx*rx + ry*ry + rz*rz);
-                    const double a_mag = sqrt(ax*ax + ay*ay + az*az);
-                    a_sc_sum += r_mag;
-                    const double rel_k = (a_mag > 1.0e-30) ? (r_mag / a_mag) : 0.0;
-                    if(rel_k > max_rel_sh_res) {max_rel_sh_res = rel_k;}
+                    a_sc_sum += sqrt(rx*rx + ry*ry + rz*rz);
                     sh_idx.push_back(k);
                 }
                 const int n_sh = (int)sh_idx.size();
@@ -4613,8 +4609,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                 mm.phi_scale = a_scale * sh_r_hi[s];
                 const int max_samp = 1024;
                 const int n_take = (n_sh < max_samp) ? n_sh : max_samp;
-                if(n_take < 64 || max_rel_sh_res < 0.015) {
-                    /* Every particle in shell already within 1.5% -> publish exact zero weights */
+                if(n_take < 64) {
                     std::vector<double> zpar(op_pot.arch.n_params, 0.0);
                     if(!ml_engine_stage_publish_candidate(g_ss_op_pot3d, s, tok_s, pgen_s, topo_epoch,
                                                           mm, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
@@ -4643,14 +4638,10 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                        !ml_engine_release_frozen_samples_raw(g_ss_op_pot3d, s, nullptr) ||
                        !ml_engine_stage_trained_candidate(g_ss_op_pot3d, s, tok_s, pgen_s, topo_epoch, mm, nullptr, 600u)) {
                         stage_pot_ok = 0;
-                    } else {
-                        any_shell_trained = 1;
                     }
                 }
             }
         }
-        if(pot_nonzero && !any_shell_trained) {pot_nonzero = 0;}
-        if(pot_nonzero) {axisym_z = 0; mp_tmp.axisym_z = 0; g_ss_ctx.mp_state.axisym_z = 0;}
     }
     MPI_Bcast(&pot_nonzero, 1, MPI_INT, 0, comm);
     MPI_Bcast(&axisym_z, 1, MPI_INT, 0, comm);
@@ -5264,6 +5255,13 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
         [](MPI_Comm, void *) -> bool {
             ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(0ULL, /*is_topo=*/false);
             return true;
+        }, nullptr);
+    ml_deploy_register_restart_blob_hooks(
+        [](std::vector<uint8_t> &out, void *) -> bool {
+            return ml_ss_mp_coord::cf_serialize_budget_blob(out);
+        },
+        [](const uint8_t *data, size_t len, void *) -> bool {
+            return ml_ss_mp_coord::cf_restore_budget_blob(data, len);
         }, nullptr);
     return g_ss_region_ids[0] >= 0;
 #endif
@@ -9715,6 +9713,9 @@ void ml_superstep_before_closing_kick(void)
     }
     /* Capture pre-cooling hydro DtInternalEnergy on active gas cells BEFORE cooling zeroes it (P1-1!) */
     ss_capture_pre_cool_hydro_dtu();
+    /* Exact trapezoidal cross-boundary MFM impulse & energy reconciliation for any just-committed
+     * open-boundary embedded gas core-flow pocket (matching exterior opening+closing half-kicks). */
+    ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
 
     const ml_ss_mp::PreKickBranch br = ml_ss_mp::select_pre_kick_branch(
         g_ss_ctx.pending_recovery_unmask_grav,

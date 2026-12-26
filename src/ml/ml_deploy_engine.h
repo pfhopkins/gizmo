@@ -23,6 +23,7 @@
 
 #ifdef ML_NEURAL_POTENTIAL
 #include <mpi.h>
+#include <vector>
 #include "ml_engine.h"
 
 constexpr int      ML_DEPLOY_MAX_REGIONS            = 32;
@@ -354,9 +355,14 @@ int  ml_deploy_last_fence_probes(void);
 bool ml_deploy_get_region_status(int region_id, MlDeployRegionStatus &out);
 
 /* Restart drain (optional registered pre-restart hook + PROPOSING discard + OPEN_WINDOW LIFO
- * rollback + deferred-write drain), per-rank GMLD v1 serialization/staging, and rebinding. */
+ * rollback + deferred-write drain), per-rank GMLD v1 (+ optional GMLB blob) serialization, and rebinding. */
 typedef bool (*MlDeployBeforeRestartHookFn)(MPI_Comm comm, void *user_ctx);
+typedef bool (*MlDeploySaveBlobHookFn)(std::vector<uint8_t> &out_blob, void *user_ctx);
+typedef bool (*MlDeployLoadBlobHookFn)(const uint8_t *blob, size_t len, void *user_ctx);
 void ml_deploy_register_before_restart_hook(MlDeployBeforeRestartHookFn fn, void *user_ctx);
+void ml_deploy_register_restart_blob_hooks(MlDeploySaveBlobHookFn save_fn,
+                                           MlDeployLoadBlobHookFn load_fn,
+                                           void *user_ctx);
 bool ml_deploy_before_restart_write(MPI_Comm comm);
 bool ml_deploy_save_state(FILE *fd);
 bool ml_deploy_load_state_staged(FILE *fd, bool saw_eof = false);
