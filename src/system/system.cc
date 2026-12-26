@@ -253,11 +253,35 @@ static int read_numa_node_list(const char *path, unsigned char *mask, int maxnod
   return 1;
 }
 
+/* Return 1 iff path is readable and explicitly empty (whitespace/newlines only — e.g. a GPU HBM-only NUMA node's cpulist). */
+static int numa_cpulist_is_explicitly_empty(const char *path)
+{
+  char buf[256];
+  FILE *fd = fopen(path, "r");
+  if(!fd) {return 0;}
+  int saw_nonspace = 0, read_err = 0;
+  size_t nread;
+  while((nread = fread(buf, 1, sizeof(buf), fd)) > 0)
+    {
+      for(size_t i = 0; i < nread; i++)
+        {
+          const unsigned char c = (unsigned char) buf[i];
+          if(c != ' ' && c != '\t' && c != '\n' && c != '\r') {saw_nonspace = 1; break;}
+        }
+      if(saw_nonspace) {break;}
+    }
+  if(ferror(fd)) {read_err = 1;}
+  fclose(fd);
+  return (!read_err && !saw_nonspace) ? 1 : 0;
+}
+
 /* Memory on this node's MEMORY-ONLY NUMA nodes (nodes with memory and no CPUs), in kB: total and free. On Grace + GPU
    nodes the GPUs' HBM is exposed that way, and /proc/meminfo's MemTotal and MemAvailable include it -- Horizon (GB200):
    2 CPU nodes of 477.5 + 479.2 GB and 4 memory-only nodes of 184 GB, MemTotal 1.69 TiB -- although host allocations
    cannot use it (such a node swaps with its HBM free). The /proc/meminfo readers below subtract it, so they describe
-   host memory. Where every NUMA node has CPUs, or there is no sysfs NUMA information, both are zero and nothing changes. */
+   host memory. Where every NUMA node has CPUs, or there is no sysfs NUMA information, both are zero and nothing changes.
+   Each candidate node's own cpulist is also checked to be readable and explicitly blank, so a blank top-level has_cpu
+   file (seen in some container/cgroup topologies) never causes CPU-bearing host RAM to be subtracted as GPU HBM. */
 static void report_memory_only_numa_kb(long long *total_kb, long long *free_kb)
 {
   enum {MAX_NUMA = 1024};
@@ -269,6 +293,8 @@ static void report_memory_only_numa_kb(long long *total_kb, long long *free_kb)
     {
       if(!has_mem[n] || has_cpu[n]) {continue;}
       char path[128], buf[256];
+      snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", n);
+      if(!numa_cpulist_is_explicitly_empty(path)) {continue;}
       snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", n);
       FILE *m = fopen(path, "r");
       if(!m) {continue;}
