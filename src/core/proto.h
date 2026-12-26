@@ -435,6 +435,28 @@ void set_eos_pressure(int i, struct particle_data *pp, struct gas_cell_data *cel
 #define STATE_COPY_COMMITTED 1
 #define STATE_COPY_PREDICTED 2
 void refresh_eos_and_project(int i, int state_copies);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+/* How often the two swept-volume safety limiters that change the total volume act: the kick's
+   floor on a large decrement (applied to one cell, not to its partner) and the density finalise
+   clamp of a committed volume to [lo, hi] times the kernel volume. Counted on host and device into
+   host- and device-accessible memory (null if it could not be had: then nothing is counted), and
+   reported, summed over ranks, with every snapshot (hydro/hydro_toplevel.cc). */
+#define SWEPT_VOLUME_LIMITER_KICK_DECREMENT 0
+#define SWEPT_VOLUME_LIMITER_CLAMP_LOW      1
+#define SWEPT_VOLUME_LIMITER_CLAMP_HIGH     2
+#define SWEPT_VOLUME_LIMITER_N              3
+unsigned long long *swept_volume_limiter_counts(void);
+void swept_volume_limiter_report(void);
+GIZMO_GPU_FUNCTION static inline void swept_volume_limiter_count(unsigned long long *counts, int which)
+{
+    if(!counts) {return;}
+#if defined(KOKKOS_VERSION)
+    Kokkos::atomic_add(&counts[which], 1ULL);
+#else
+    __atomic_fetch_add(&counts[which], 1ULL, __ATOMIC_RELAXED);
+#endif
+}
+#endif
 #ifdef HYDRO_GENERATE_TARGET_MESH
 /* Declared under the same flag the definitions in eos/eos_functions.h carry: they
    used to be defined unconditionally in eos.cc, so an unguarded declaration would

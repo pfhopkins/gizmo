@@ -128,6 +128,38 @@ static double fac_magnetic_pressure;
     hydro routines, AFTER the neighbors have all been checked and summed */
 /* --------------------------------------------------------------------------------- */
 /* --------------------------------------------------------------------------------- */
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+static unsigned long long *g_swept_volume_limiter_counts = NULL;
+static unsigned long long g_swept_volume_limiter_reported[SWEPT_VOLUME_LIMITER_N] = {0};
+
+unsigned long long *swept_volume_limiter_counts(void)
+{
+    static int tried = 0;
+    if(!g_swept_volume_limiter_counts && !tried) {
+        tried = 1;
+        g_swept_volume_limiter_counts = (unsigned long long *) gizmo_gpu_alloc_shared(SWEPT_VOLUME_LIMITER_N * sizeof(unsigned long long), "swept_volume_limiter_counts");
+        if(g_swept_volume_limiter_counts) {memset(g_swept_volume_limiter_counts, 0, SWEPT_VOLUME_LIMITER_N * sizeof(unsigned long long));}
+    }
+    return g_swept_volume_limiter_counts;
+}
+
+/* collective: called by every rank as each snapshot is written */
+void swept_volume_limiter_report(void)
+{
+    unsigned long long loc[SWEPT_VOLUME_LIMITER_N] = {0}, tot[SWEPT_VOLUME_LIMITER_N] = {0};
+    const unsigned long long *c = swept_volume_limiter_counts();
+    if(c) {for(int k = 0; k < SWEPT_VOLUME_LIMITER_N; k++) {loc[k] = c[k];}}
+    MPI_Reduce(loc, tot, SWEPT_VOLUME_LIMITER_N, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0) {
+        printf("SWEPT_VOLUME limiters since the last snapshot (total): kick decrement floor %llu (%llu), density clamp low %llu (%llu), high %llu (%llu)\n",
+               tot[0] - g_swept_volume_limiter_reported[0], tot[0], tot[1] - g_swept_volume_limiter_reported[1], tot[1],
+               tot[2] - g_swept_volume_limiter_reported[2], tot[2]);
+        fflush(stdout);
+        for(int k = 0; k < SWEPT_VOLUME_LIMITER_N; k++) {g_swept_volume_limiter_reported[k] = tot[k];}
+    }
+}
+#endif
+
 void hydro_final_operations_and_cleanup(void)
 {
     if(!hydro_force_final_gpu()) {

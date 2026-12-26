@@ -226,7 +226,11 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                       const int *timebin_active,
                       const struct DriftKickTableView *tables,
                       const struct EosTableView *eos_tables,
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+                      bool regular_closing_kick = false, unsigned long long *swept_volume_limiter_counts_ptr = NULL)
+#else
                       bool regular_closing_kick = false)
+#endif
 {
     (void)tcurrent;
     (void)regular_closing_kick;
@@ -404,7 +408,10 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         }
         const double v_old = cell[i].Volume_ExplicitInt;
         double v_kicked = v_old + dv_kick;
-        if(v_kicked <= 0.1 * v_old) {v_kicked = v_old * exp(DMAX(-2.0, dv_kick / v_old));}
+        if(v_kicked <= 0.1 * v_old) {
+            v_kicked = v_old * exp(DMAX(-2.0, dv_kick / v_old)); /* limits this cell only, not its partners: changes the total volume */
+            swept_volume_limiter_count(swept_volume_limiter_counts_ptr, SWEPT_VOLUME_LIMITER_KICK_DECREMENT);
+        }
         cell[i].Volume_ExplicitInt = v_kicked;
         if(!timebin_active[pp[i].TimeBin]) {
             cell[i].Volume_Pred = v_kicked;
