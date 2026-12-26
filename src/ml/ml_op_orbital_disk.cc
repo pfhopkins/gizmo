@@ -2698,7 +2698,6 @@ bool ml_ss_launch_gas_thermo_mlp_kernel(
     const double r_sc = (r_cut > 1.0e-6) ? r_cut : 1.0e-6;
     const double v_sc = (v_circ_ref > 1.0e-6) ? v_circ_ref : 1.0e-6;
     const double u_sc = (u_ref > 1.0e-12) ? u_ref : 1.0e-12;
-    const double cap_lam = (dt_w > 1.0e-30) ? (0.35 / dt_w) : 0.0;
     Kokkos::parallel_for("ml_ss_gas_thermo_mlp",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_gas),
         KOKKOS_LAMBDA(const int g) {
@@ -2737,12 +2736,7 @@ bool ml_ss_launch_gas_thermo_mlp_kernel(
                 }
                 const double *tmp = in_p; in_p = out_p; out_p = (double *)tmp;
             }
-            double lam = isfinite(in_p[0]) ? in_p[0] : 0.0;
-            if(cap_lam > 0.0) {
-                if(lam >  cap_lam) {lam =  cap_lam;}
-                if(lam < -cap_lam) {lam = -cap_lam;}
-            }
-            d_gas_in(g, 1) = lam;
+            d_gas_in(g, 1) = ss_select_gas_hydro_rate(1.0, in_p[0], dt_w);
         });
     return true;
 }

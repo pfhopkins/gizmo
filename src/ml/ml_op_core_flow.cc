@@ -803,11 +803,13 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
                     ml_cf_wrap_delta(dx, dy, dz, bx, by, bz);
                     const double r2 = dx*dx + dy*dy + dz*dz;
                     const double hj = ml_cf_fmax(1.0e-6, mj.h);
-                    const double eg_j = (mj.eps_grav > 0.0) ? mj.eps_grav : hj;
-                    const double eps_g = 0.5 * (eg_i + eg_j);
-                    const double inv_s = 1.0 / sqrt(r2 + eps_g * eps_g);
-                    const double gfac  = Gc * mj.mass * inv_s * inv_s * inv_s;
-                    agx += gfac * dx; agy += gfac * dy; agz += gfac * dz;
+                    if(Gc > 0.0) {
+                        const double eg_j = (mj.eps_grav > 0.0) ? mj.eps_grav : hj;
+                        const double eps_g = 0.5 * (eg_i + eg_j);
+                        const double inv_s = 1.0 / sqrt(r2 + eps_g * eps_g);
+                        const double gfac  = Gc * mj.mass * inv_s * inv_s * inv_s;
+                        agx += gfac * dx; agy += gfac * dy; agz += gfac * dz;
+                    }
                     const double h_hyd = 0.5 * (hi + hj);
                     if(mi.is_gas && mj.is_gas && r2 > 1.0e-30 && r2 < 4.0 * h_hyd * h_hyd) {
                         const double r = sqrt(r2);

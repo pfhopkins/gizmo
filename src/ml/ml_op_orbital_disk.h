@@ -1124,10 +1124,10 @@ static inline double ss_opening_per_target_a_ext(
  * and truncated recovery. When super-stepping across multiple native steps (dt_nat < dt_window),
  * weights instantaneous opening DtInternalEnergy by dt_nat / dt_window so a single-step acoustic
  * or Riemann startup transient is never exponentially extrapolated across 64..32768 steps! */
-static inline double ss_select_gas_hydro_rate(double u_safe, double dtu_h,
-                                              double dt_window, double dt_nat = 0.0)
+static KOKKOS_INLINE_FUNCTION double ss_select_gas_hydro_rate(double u_safe, double dtu_h,
+                                                              double dt_window, double dt_nat = 0.0)
 {
-    if(!(u_safe > 0.0) || !std::isfinite(u_safe) || !std::isfinite(dtu_h)) {return 0.0;}
+    if(!(u_safe > 0.0) || !isfinite(u_safe) || !isfinite(dtu_h)) {return 0.0;}
     double lam = dtu_h / u_safe;
     if(dt_nat > 0.0 && dt_window > 1.0e-30 && dt_nat < dt_window) {
         lam *= (dt_nat / dt_window);

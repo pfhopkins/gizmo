@@ -5686,6 +5686,7 @@ void ml_superstep_end_of_step(void)
     }
 #ifndef GIZMO_ML_STANDALONE_TEST
     ml_ss_mp_coord::cf_clear_cooling_supp();
+    ml_ss_mp_coord::cf_spatial_grid_relink_end_of_step();
 #endif
 }
 
@@ -5713,9 +5714,13 @@ void ml_superstep_on_particle_merge(uint64_t id_i, uint64_t ch_i, uint64_t gn_i,
 
 bool ml_superstep_needs_density_trial_radii(void)
 {
-    return (g_ss_ctx.window_has_gas != 0) &&
-           (g_ss_ctx.window_open != 0 || g_ss_ctx.pending_recovery_unmask_grav != 0 ||
-            g_ss_ctx.in_recovery_hydro_check != 0);
+    const bool p0 = (g_ss_ctx.window_has_gas != 0) &&
+                    (g_ss_ctx.window_open != 0 || g_ss_ctx.pending_recovery_unmask_grav != 0 ||
+                     g_ss_ctx.in_recovery_hydro_check != 0);
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(p0 || ml_ss_mp_coord::cf_has_open_gas_pocket()) {return true;}
+#endif
+    return p0;
 }
 
 void ml_superstep_record_density_trial_radii(const int *active_idx, const double *max_trial_h, int n_active)
@@ -6156,6 +6161,10 @@ bool ml_superstep_before_density_check(void)
 #ifdef GIZMO_ML_STANDALONE_TEST
     return true;
 #else
+    /* Interrupt any open core-flow gas pocket facing an active exterior hydro contact BEFORE
+     * saving PreTrialDensitySnap and running density(), so restored members run native density. */
+    (void)ml_ss_mp_coord::cf_check_and_interrupt_gas_pockets_density(
+        /*is_post_density=*/false, g_ss_ctx.last_density_trials, true);
     if(!ml_superstep_needs_density_trial_radii()) {return true;}
     /* Reset trial-radius completeness BEFORE density() runs so only an explicit complete record
      * from density() can satisfy B2 (fail-closed if GPU alloc fails or density exits early — P0-6!). */
@@ -6185,11 +6194,14 @@ bool ml_superstep_before_density_check(void)
     const bool is_rec = (g_ss_ctx.pending_recovery_unmask_grav != 0 ||
                          g_ss_ctx.in_recovery_hydro_check != 0 ||
                          g_ss_ctx.pending_modeb_e2_close != 0);
-    const ml_ss_mp::CertResult cr = ss_eval_layer_b_separation(/*is_post_density=*/false, is_rec);
-    if(cr != ml_ss_mp::CERT_SEPARATED) {
-        g_ss_ctx.cross_cut_contact = 1;
-        g_ss_ctx.pre_trial_density_snaps.clear();
-        return false;
+    const bool primary_needs_b = (g_ss_ctx.window_has_gas != 0) && (g_ss_ctx.window_open != 0 || is_rec);
+    if(primary_needs_b) {
+        const ml_ss_mp::CertResult cr = ss_eval_layer_b_separation(/*is_post_density=*/false, is_rec);
+        if(cr != ml_ss_mp::CERT_SEPARATED) {
+            g_ss_ctx.cross_cut_contact = 1;
+            g_ss_ctx.pre_trial_density_snaps.clear();
+            return false;
+        }
     }
     return true;
 #endif
@@ -6243,53 +6255,67 @@ bool ml_superstep_after_density_check(void)
     const bool is_rec = (g_ss_ctx.pending_recovery_unmask_grav != 0 ||
                          g_ss_ctx.in_recovery_hydro_check != 0 ||
                          g_ss_ctx.pending_modeb_e2_close != 0);
-    ml_ss_mp::CertResult cr = ss_eval_layer_b_separation(/*is_post_density=*/true, is_rec);
+    const bool primary_needs_b = (g_ss_ctx.window_has_gas != 0) && (g_ss_ctx.window_open != 0 || is_rec);
+    if(primary_needs_b) {
+        ml_ss_mp::CertResult cr = ss_eval_layer_b_separation(/*is_post_density=*/true, is_rec);
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
-    if(!is_rec && g_e4_mprb_b2_force_inject && !g_e4_mprb_probe_injected &&
-       (int64_t)All.Ti_Current < g_ss_ctx.open_ti_end) {
-        g_e4_mprb_probe_injected = 1;
-        g_e4_mprb_b2_aborted     = 1;
-        cr = ml_ss_mp::CERT_INCONCLUSIVE;
-    }
-#endif
-    if(cr != ml_ss_mp::CERT_SEPARATED) {
-#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
-        const std::vector<PreTrialDensitySnap> ref_snaps = g_e4_mprb_probe_injected ? g_ss_ctx.pre_trial_density_snaps : std::vector<PreTrialDensitySnap>{};
-#endif
-        ss_restore_pre_trial_density_snaps();
-#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
-        if(g_e4_mprb_probe_injected && !g_e4_mprb_probe_done) {
-            int loc_mc = 1, glob_mc = 0;
-            for(const PreTrialDensitySnap &sn : ref_snaps) {
-                if(sn.p_idx >= 0 && sn.p_idx < NumPart) {
-                    if(g_ss_modeb_active && sn.p_idx < (int)g_ss_ctx.source_mask_host.size() &&
-                       g_ss_ctx.source_mask_host[(size_t)sn.p_idx]) {continue;}
-                    /* Verify ALL saved PreTrialDensitySnap P[] fields AND full CellP[] byte-for-byte! */
-                    if(P[sn.p_idx].KernelRadius    != sn.kernel_radius ||
-                       P[sn.p_idx].NumNgb          != sn.num_ngb ||
-                       P[sn.p_idx].DrkernNgbFactor != sn.drkern_ngb_fac ||
-                       P[sn.p_idx].Particle_DivVel != sn.divvel
-#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-                       || P[sn.p_idx].DensityAroundParticle != sn.dens_around ||
-                       P[sn.p_idx].GradRho[0] != sn.grad_rho[0] ||
-                       P[sn.p_idx].GradRho[1] != sn.grad_rho[1] ||
-                       P[sn.p_idx].GradRho[2] != sn.grad_rho[2]
-#endif
-                       ) {
-                        loc_mc = 0;
-                    }
-                    if(sn.has_cell && P[sn.p_idx].Type == 0 &&
-                       memcmp(&CellP[sn.p_idx], &sn.cell_snap, sizeof(struct gas_cell_data)) != 0) {
-                        loc_mc = 0;
-                    }
-                }
-            }
-            MPI_Allreduce(&loc_mc, &glob_mc, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            g_e4_mprb_snap_memcmp_ok = glob_mc;
+        if(!is_rec && g_e4_mprb_b2_force_inject && !g_e4_mprb_probe_injected &&
+           (int64_t)All.Ti_Current < g_ss_ctx.open_ti_end) {
+            g_e4_mprb_probe_injected = 1;
+            g_e4_mprb_b2_aborted     = 1;
+            cr = ml_ss_mp::CERT_INCONCLUSIVE;
         }
 #endif
-        g_ss_ctx.cross_cut_contact = 1;
-        return false;
+        if(cr != ml_ss_mp::CERT_SEPARATED) {
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+            const std::vector<PreTrialDensitySnap> ref_snaps = g_e4_mprb_probe_injected ? g_ss_ctx.pre_trial_density_snaps : std::vector<PreTrialDensitySnap>{};
+#endif
+            ss_restore_pre_trial_density_snaps();
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+            if(g_e4_mprb_probe_injected && !g_e4_mprb_probe_done) {
+                int loc_mc = 1, glob_mc = 0;
+                for(const PreTrialDensitySnap &sn : ref_snaps) {
+                    if(sn.p_idx >= 0 && sn.p_idx < NumPart) {
+                        if(g_ss_modeb_active && sn.p_idx < (int)g_ss_ctx.source_mask_host.size() &&
+                           g_ss_ctx.source_mask_host[(size_t)sn.p_idx]) {continue;}
+                        /* Verify ALL saved PreTrialDensitySnap P[] fields AND full CellP[] byte-for-byte! */
+                        if(P[sn.p_idx].KernelRadius    != sn.kernel_radius ||
+                           P[sn.p_idx].NumNgb          != sn.num_ngb ||
+                           P[sn.p_idx].DrkernNgbFactor != sn.drkern_ngb_fac ||
+                           P[sn.p_idx].Particle_DivVel != sn.divvel
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+                           || P[sn.p_idx].DensityAroundParticle != sn.dens_around ||
+                           P[sn.p_idx].GradRho[0] != sn.grad_rho[0] ||
+                           P[sn.p_idx].GradRho[1] != sn.grad_rho[1] ||
+                           P[sn.p_idx].GradRho[2] != sn.grad_rho[2]
+#endif
+                           ) {
+                            loc_mc = 0;
+                        }
+                        if(sn.has_cell && P[sn.p_idx].Type == 0 &&
+                           memcmp(&CellP[sn.p_idx], &sn.cell_snap, sizeof(struct gas_cell_data)) != 0) {
+                            loc_mc = 0;
+                        }
+                    }
+                }
+                MPI_Allreduce(&loc_mc, &glob_mc, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                g_e4_mprb_snap_memcmp_ok = glob_mc;
+            }
+#endif
+            g_ss_ctx.cross_cut_contact = 1;
+            return false;
+        }
+    }
+    if(ml_ss_mp_coord::cf_has_open_gas_pocket()) {
+        if(ml_ss_mp_coord::cf_check_and_interrupt_gas_pockets_density(
+               /*is_post_density=*/true, g_ss_ctx.last_density_trials,
+               g_ss_ctx.last_density_trial_h_complete != 0)) {
+            /* Restore unmutated exterior PreTrialDensitySnap and defer clean native hydro rerun
+             * to ml_superstep_before_closing_kick() BEFORE gradients()/hydro_force() can fire! */
+            ss_restore_pre_trial_density_snaps();
+            ml_ss_mp_coord::g_cf_density_rerun_needed = 1;
+            return false;
+        }
     }
     g_ss_ctx.pre_trial_density_snaps.clear();
     return true;
@@ -9657,6 +9683,12 @@ void ml_superstep_capture_pre_cool_hydro(void)
 void ml_superstep_before_closing_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    /* If a core-flow gas pocket tripped post-density contact and aborted hydro early, re-run
+     * native hydro now that the contacting pocket has been rolled back and recovered (bounded loop). */
+    for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
+        ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
+        compute_hydro_densities_and_forces();
+    }
     /* Capture pre-cooling hydro DtInternalEnergy on active gas cells BEFORE cooling zeroes it (P1-1!) */
     ss_capture_pre_cool_hydro_dtu();
 
