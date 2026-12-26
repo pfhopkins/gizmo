@@ -1093,15 +1093,110 @@ static inline bool nlr_spec_mode_b_device_eval_allowed(const DeviceCtx& ctx)
     }
 }
 
+/* Whether a multi-rank Mode D call (or fused Mode-B local-epoch epilogue) of this loop iterates on
+ * the device: its after_iter has the device entry point (Spec::after_iter_device, called with
+ * NlrDeviceIterContext), and it declares no host step that runs after every iteration over the whole
+ * active set (after_iter_global). */
+template <typename Spec, typename = void>
+struct nlr_spec_has_after_iter_device : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_after_iter_device<Spec, std::void_t<decltype(&Spec::after_iter_device)>> : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_mode_d_iterates_on_device_v =
+    nlr_spec_has_after_iter_device<Spec>::value && !nlr_spec_has_after_iter_global_v<Spec>;
+
+/* Opt in only when advancing a slot changes no inputs to another slot or to the walk.
+ * Host epochs use each slot's logical iteration and device epochs may replay the
+ * after_iter hook from its saved scratch and radius. */
+template <typename Spec, typename = void>
+struct nlr_local_epochs : std::false_type {};
+template <typename Spec>
+struct nlr_local_epochs<Spec, std::void_t<decltype(Spec::independent_local_epochs)>>
+    : std::bool_constant<Spec::independent_local_epochs> {};
+
+template <typename Spec, typename = void>
+struct nlr_spec_iter_scratch_or_dummy { using type = int; };
+template <typename Spec>
+struct nlr_spec_iter_scratch_or_dummy<Spec, std::void_t<typename Spec::IterScratch>> {
+    using type = typename Spec::IterScratch;
+};
+
+template <typename Spec>
+constexpr bool nlr_spec_modeb_fused_local_epoch_eligible_v =
+    nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> &&
+    nlr_local_epochs<Spec>::value &&
+    nlr_mode_d_iterates_on_device_v<Spec> &&
+    !nlr_spec_has_is_active_for_iter_v<Spec> &&
+    !nlr_spec_writes_neighbour_motion_v<Spec> &&
+    std::is_same_v<typename Spec::ScatterData, NoScatter> &&
+    ((nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
+     (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly));
+
+/* Per-subgroup slot-indexed handoff between run_neighbor_loop_iterative and
+ * mode_b_remote_evaluate_into_buffer for Wave 77W fused GPU local-epoch epilogue.
+ * Stays empty (zero allocation/touch) on tiny-N steps below nlr_spec_modeb_fused_min_n<Spec>(). */
+template <typename Spec>
+struct ModeBFusedLocalEpochSlotState {
+    using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
+    std::vector<unsigned char> done;
+    std::vector<int>           next_iter;
+    double                    *slot_radii    = nullptr;
+    IterScratch               *slot_scratch  = nullptr;
+    int                        num_slots     = 0;
+    int                        iter_index    = 0;
+    int                        this_task     = 0;
+    integertime                ti_current    = 0;
+    int                        stop_code     = 0;
+    int                        stop_particle = -1;
+    bool                       any_done      = false;
+
+    void reset_for_iter(int iter) {
+        if(any_done) {
+            std::fill(done.begin(), done.end(), (unsigned char)0u);
+            any_done = false;
+        }
+        iter_index    = iter;
+        stop_code     = 0;
+        stop_particle = -1;
+    }
+};
+
+/* Compact per-miss [0 .. n_miss) host buffers transferred H2D/D2H behind the exact same
+ * single fence inside evaluate_pairs_mode_b_device_fused. */
+template <typename Spec>
+struct ModeBFusedLocalEpochKernelIO {
+    using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
+    const int           *particle_idx   = nullptr;
+    const int           *call_slot      = nullptr;
+    const unsigned char *is_interior    = nullptr;
+    const double        *cached_radius  = nullptr;
+    const double        *cached_pos     = nullptr; /* [3 * n_miss] when check_pos is true */
+    double              *radii          = nullptr; /* in/out */
+    IterScratch         *scratch        = nullptr; /* in/out */
+    int                 *next_iter      = nullptr; /* out (valid iff done[mi] != 0) */
+    unsigned char       *done           = nullptr; /* out (zeroed before launch) */
+    int                  iter_index     = 0;
+    int                  this_task      = 0;
+    integertime          ti_current     = 0;
+    bool                 envelope_mode  = false;
+    bool                 check_pos      = false;
+    int                  stop_code      = 0;
+    int                  stop_particle  = -1;
+};
+
 /* Persistent grow-only device scratch pool for evaluate_pairs_mode_b_device(),
  * eliminating per-call cudaMalloc/cudaFree across thousands of tiny/medium Mode-B steps.
  * Trimmed in nlr_mode_a_hbm_mirror_trim_if_idle() and released in
  * nlr_mode_b_neighbor_cache_release(). */
 struct ModeBDeviceEvalPool {
-    static constexpr size_t kRetainCapBytes = 32ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kRetainCapBytes    = 32ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kRetainPinCapBytes = 16ULL * 1024ULL * 1024ULL;
     void  *buf = nullptr;
     size_t cap = 0;
     bool   in_use = false;
+    void  *h_pin = nullptr;
+    size_t h_pin_cap = 0;
+    bool   h_pin_in_use = false;
 
     static size_t align256(size_t n) { return (n + 255u) & ~((size_t)255u); }
 
@@ -1130,27 +1225,68 @@ struct ModeBDeviceEvalPool {
         return gizmo_gpu_alloc_device(need_bytes, "modeb_pair_eval_tmp");
     }
 
+    void *acquire_pinned(size_t need_bytes, bool &from_pool)
+    {
+        from_pool = false;
+        if(need_bytes == 0) {return nullptr;}
+        if(!h_pin_in_use && need_bytes <= kRetainPinCapBytes) {
+            if(need_bytes > h_pin_cap || !h_pin) {
+                if(h_pin) {
+                    Kokkos::fence("modeb_eval_pin_grow");
+                    gizmo_gpu_free_pinned_host(h_pin);
+                    h_pin = nullptr;
+                    h_pin_cap = 0;
+                }
+                size_t alloc_b = (need_bytes < (256u << 10)) ? (256u << 10) : (need_bytes + (need_bytes >> 1));
+                if(alloc_b > kRetainPinCapBytes) {alloc_b = kRetainPinCapBytes;}
+                h_pin = gizmo_gpu_alloc_pinned_host(alloc_b, "modeb_pair_eval_pin");
+                if(h_pin) {h_pin_cap = alloc_b;}
+            }
+            if(h_pin && h_pin_cap >= need_bytes) {
+                from_pool = true;
+                return h_pin;
+            }
+        }
+        return gizmo_gpu_alloc_pinned_host(need_bytes, "modeb_pair_eval_pin_tmp");
+    }
+
     int trim_if_idle()
     {
+        int trimmed = 0;
         if(!in_use && buf) {
             Kokkos::fence("modeb_eval_pool_trim");
             gizmo_gpu_free_device(buf);
             buf = nullptr;
             cap = 0;
-            return 1;
+            trimmed = 1;
         }
-        return 0;
+        if(!h_pin_in_use && h_pin) {
+            if(!trimmed) {Kokkos::fence("modeb_eval_pin_trim");}
+            gizmo_gpu_free_pinned_host(h_pin);
+            h_pin = nullptr;
+            h_pin_cap = 0;
+            trimmed = 1;
+        }
+        return trimmed;
     }
 
     void release()
     {
-        if(buf) {
+        if(buf || h_pin) {
             Kokkos::fence("modeb_eval_pool_release");
+        }
+        if(buf) {
             gizmo_gpu_free_device(buf);
             buf = nullptr;
             cap = 0;
         }
+        if(h_pin) {
+            gizmo_gpu_free_pinned_host(h_pin);
+            h_pin = nullptr;
+            h_pin_cap = 0;
+        }
         in_use = false;
+        h_pin_in_use = false;
     }
 };
 
@@ -1396,15 +1532,209 @@ static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
     }
 }
 
-/* Fused 1-fence discrete-HBM Mode-B filter+drift+eval (Wave 74W):
- * Reserves ModeBDeviceEvalPool (d_active + d_out + optional d_scratch ONLY; zero d_off/d_cands
- * allocation or H2D transfer) BEFORE calling mode_b_gpu_filter_drift_enqueue_device so every
- * OOM/setup refusal happens strictly pre-drift. Then runs pair eval directly on the HBM-resident
- * lease views on the exact same DefaultExecutionSpace stream behind ONE terminal fence.
- * When cache_off_out/cache_cands_out are supplied and n_raw <= kMaxCacheCopyRaw, enqueues async
- * D2H of the exact post-drift filtered offsets/candidates before that same single fence so
- * SymStepCacheProducer (SinkEnv1->SinkSwk) and envelope iter_cache (DensitySpec iter 0->1..K)
- * remain populated with zero extra fences. */
+/* Wave 77W fused Mode-B pair-eval + interior local-epoch epilogue kernel (RowSerial).
+ * Runs inside the exact same single fence as Wave 74W's filter+drift+eval:
+ *  - Every query aa evaluates iter_index pairs on HBM-resident d_off/d_cands.
+ *  - Boundary queries (d_is_interior[aa] == 0) or Ti_current mismatches write iter_index
+ *    accum only and leave d_done[aa] = 0 for normal peer merge + host after_iter.
+ *  - Interior queries (d_is_interior[aa] != 0 && dctx.P[i].Ti_current == ti_current)
+ *    immediately run Spec::after_iter_device for iter_index and loop iter_index+1..max_iters-1
+ *    directly on HBM d_off/d_cands with exact NlrModeBFixedIterCache::is_hit semantics,
+ *    eliminating host XNACK reads of P[]/CellP[] across all Newton-Raphson iterations. */
+template <typename Spec, typename DeviceCtx>
+static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecutionSpace& exec,
+                                                      DeviceCtx dctx,
+                                                      const typename Spec::ActiveData *d_active_ptr,
+                                                      const int *d_off_ptr,
+                                                      const int *d_cands_ptr,
+                                                      typename Spec::AccumData *d_out_ptr,
+                                                      const int *d_hdr_ptr,
+                                                      size_t n_raw_v,
+                                                      int N,
+                                                      const typename Spec::CallScalars& cs,
+                                                      const int *d_pidx_ptr,
+                                                      const int *d_cslot_ptr,
+                                                      const unsigned char *d_interior_ptr,
+                                                      const double *d_cached_r_ptr,
+                                                      const double *d_cached_pos_ptr,
+                                                      double *d_radii_ptr,
+                                                      typename Spec::IterScratch *d_scratch_ptr,
+                                                      int *d_next_iter_ptr,
+                                                      unsigned char *d_done_ptr,
+                                                      unsigned long long *d_stop_packed_ptr,
+                                                      int iter_index,
+                                                      int this_task,
+                                                      integertime ti_current,
+                                                      bool envelope_mode,
+                                                      bool check_pos)
+{
+    using Exec         = Kokkos::DefaultExecutionSpace;
+    using ActiveData   = typename Spec::ActiveData;
+    using AccumData    = typename Spec::AccumData;
+    using NeighborData = typename Spec::NeighborData;
+    using ScatterData  = typename Spec::ScatterData;
+    using IterScratch  = typename Spec::IterScratch;
+    static_assert(std::is_same_v<ScatterData, NoScatter>,
+                  "launch_modeb_pair_eval_local_epoch_kernel requires NoScatter");
+    dctx.host_only = 0;
+#if defined(KOKKOS_ENABLE_HIP)
+    using ModeBLocalEpochPol = Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>, Kokkos::LaunchBounds<64, 1>>;
+#else
+    using ModeBLocalEpochPol = Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>>;
+#endif
+    Kokkos::parallel_for("modeb_pair_fused_local_epoch", ModeBLocalEpochPol(exec, 0, N),
+        KOKKOS_LAMBDA(const int aa) {
+            const int n_st  = d_hdr_ptr[0];
+            const int n_out = d_hdr_ptr[1];
+            const int oob   = d_hdr_ptr[3];
+            if(oob != 0 || n_st < 0 || (size_t)n_st > n_raw_v || n_out < 0 || (size_t)n_out > n_raw_v) {
+                return;
+            }
+            AccumData local;
+            Spec::zero_accum(local);
+            ActiveData a = d_active_ptr[aa];
+            if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
+                Spec::bind_active_to_eval_context(dctx, a);
+            }
+            ScatterData scatter{};
+            const int lo = d_off_ptr[aa], hi = d_off_ptr[aa + 1];
+            for(int k = lo; k < hi; k++) {
+                const int j = d_cands_ptr[k];
+                IdentitySidecar id{};
+                NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
+                Spec::pair_kernel(a, nb, local, scatter, cs);
+            }
+            if(!d_interior_ptr[aa]) {
+                d_out_ptr[aa] = local;
+                return;
+            }
+            const int pidx = d_pidx_ptr[aa];
+            if(dctx.P[pidx].Ti_current != ti_current) {
+                d_out_ptr[aa] = local;
+                return;
+            }
+            const int cslot = d_cslot_ptr[aa];
+            double radius = d_radii_ptr[aa];
+            IterScratch sc = d_scratch_ptr[aa];
+            int stop_code = 0;
+            const NlrDeviceIterContext<Spec> c0{
+                dctx.P, dctx.CellP, 0, cslot, pidx, iter_index, radius, cs, sc, dctx, this_task, stop_code
+            };
+            const IterResult r0 = Spec::after_iter_device(c0, local);
+            if(stop_code > 0) {
+                const unsigned long long packed =
+                    (static_cast<unsigned long long>(static_cast<unsigned int>(stop_code)) << 32) |
+                    static_cast<unsigned long long>(static_cast<unsigned int>(pidx));
+                Kokkos::atomic_max(d_stop_packed_ptr, packed);
+                d_out_ptr[aa]       = local;
+                d_radii_ptr[aa]     = radius;
+                d_scratch_ptr[aa]   = sc;
+                d_next_iter_ptr[aa] = -1;
+                d_done_ptr[aa]      = (unsigned char)1u;
+                return;
+            }
+            if(r0.status == IterStatus::Converged) {
+                d_out_ptr[aa]       = local;
+                d_radii_ptr[aa]     = radius;
+                d_scratch_ptr[aa]   = sc;
+                d_next_iter_ptr[aa] = -1;
+                d_done_ptr[aa]      = (unsigned char)1u;
+                return;
+            }
+            if(r0.status == IterStatus::AdjustRadius) {
+                radius = r0.new_h_search;
+            } else if(r0.status != IterStatus::NeedsMore) {
+                const unsigned long long packed =
+                    (static_cast<unsigned long long>(81206u) << 32) |
+                    static_cast<unsigned long long>(static_cast<unsigned int>(pidx));
+                Kokkos::atomic_max(d_stop_packed_ptr, packed);
+                d_out_ptr[aa]       = local;
+                d_radii_ptr[aa]     = radius;
+                d_scratch_ptr[aa]   = sc;
+                d_next_iter_ptr[aa] = -1;
+                d_done_ptr[aa]      = (unsigned char)1u;
+                return;
+            }
+
+            const double cached_r = d_cached_r_ptr[aa];
+            const double cpos_x = check_pos ? d_cached_pos_ptr[(size_t)aa * 3u + 0u] : 0.0;
+            const double cpos_y = check_pos ? d_cached_pos_ptr[(size_t)aa * 3u + 1u] : 0.0;
+            const double cpos_z = check_pos ? d_cached_pos_ptr[(size_t)aa * 3u + 2u] : 0.0;
+
+            int next_it = iter_index + 1;
+            for(; next_it < Spec::max_iters; ++next_it) {
+                const ActiveData a_it = Spec::load_active(dctx, cslot, pidx, radius, cs);
+                const double h_it = (double)a_it.h_search;
+                if(!(h_it > 0.0) || !Kokkos::isfinite(h_it)) {break;}
+                if(envelope_mode) {
+                    if(h_it > cached_r) {break;}
+                } else {
+                    if(cached_r != h_it) {break;}
+                }
+                if(check_pos) {
+                    if(cpos_x != (double)a_it.pos[0] ||
+                       cpos_y != (double)a_it.pos[1] ||
+                       cpos_z != (double)a_it.pos[2]) {
+                        break;
+                    }
+                }
+                Spec::zero_accum(local);
+                ScatterData scatter_it{};
+                if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
+                    Spec::bind_active_to_eval_context(dctx, a_it);
+                }
+                for(int k = lo; k < hi; k++) {
+                    const int j = d_cands_ptr[k];
+                    IdentitySidecar id{};
+                    NeighborData nb = Spec::load_neighbor(dctx, j, id, a_it);
+                    Spec::pair_kernel(a_it, nb, local, scatter_it, cs);
+                }
+                stop_code = 0;
+                const NlrDeviceIterContext<Spec> ci{
+                    dctx.P, dctx.CellP, 0, cslot, pidx, next_it, radius, cs, sc, dctx, this_task, stop_code
+                };
+                const IterResult ri = Spec::after_iter_device(ci, local);
+                if(stop_code > 0) {
+                    const unsigned long long packed =
+                        (static_cast<unsigned long long>(static_cast<unsigned int>(stop_code)) << 32) |
+                        static_cast<unsigned long long>(static_cast<unsigned int>(pidx));
+                    Kokkos::atomic_max(d_stop_packed_ptr, packed);
+                    next_it = -1;
+                    break;
+                }
+                if(ri.status == IterStatus::Converged) {
+                    next_it = -1;
+                    break;
+                }
+                if(ri.status == IterStatus::AdjustRadius) {
+                    radius = ri.new_h_search;
+                } else if(ri.status != IterStatus::NeedsMore) {
+                    const unsigned long long packed =
+                        (static_cast<unsigned long long>(81206u) << 32) |
+                        static_cast<unsigned long long>(static_cast<unsigned int>(pidx));
+                    Kokkos::atomic_max(d_stop_packed_ptr, packed);
+                    next_it = -1;
+                    break;
+                }
+            }
+            d_out_ptr[aa]       = local;
+            d_radii_ptr[aa]     = radius;
+            d_scratch_ptr[aa]   = sc;
+            d_next_iter_ptr[aa] = next_it;
+            d_done_ptr[aa]      = (unsigned char)1u;
+        });
+}
+
+/* Fused 1-fence discrete-HBM Mode-B filter+drift+eval (Wave 74W) + optional interior
+ * local-epoch epilogue (Wave 77W):
+ * Reserves ModeBDeviceEvalPool BEFORE calling mode_b_gpu_filter_drift_enqueue_device so every
+ * OOM/setup refusal happens strictly pre-drift. Then runs pair eval (and for eligible Specs
+ * with local_epoch_io, the interior after_iter_device + iter_index+1..K local epoch) directly
+ * on the HBM-resident lease views on the exact same DefaultExecutionSpace stream behind ONE
+ * terminal fence. When cache_off_out/cache_cands_out are supplied and n_raw <= kMaxCacheCopyRaw,
+ * enqueues async D2H of the exact post-drift filtered offsets/candidates before that same single
+ * fence so SymStepCacheProducer (SinkEnv1->SinkSwk) and envelope iter_cache stay populated with
+ * zero extra fences. */
 template <typename Spec>
 static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContext& ctx,
                                                const typename Spec::ActiveData *actives,
@@ -1420,25 +1750,27 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
                                                const typename Spec::CallScalars& cs,
                                                size_t min_raw,
                                                std::vector<int> *cache_off_out = nullptr,
-                                               std::vector<int> *cache_cands_out = nullptr)
+                                               std::vector<int> *cache_cands_out = nullptr,
+                                               ModeBFusedLocalEpochKernelIO<Spec> *local_epoch_io = nullptr)
 {
     if(cache_off_out) { cache_off_out->clear(); }
     if(cache_cands_out) { cache_cands_out->clear(); }
     if constexpr (!nlr_spec_modeb_fused_filter_eval_eligible_v<Spec>) {
         (void)ctx; (void)actives; (void)N; (void)queries_host; (void)raw_row_off_host;
         (void)raw_leaves_host; (void)n_raw; (void)neighbor_type_mask; (void)radius_policy;
-        (void)j_reach_scale; (void)accums; (void)cs; (void)min_raw;
+        (void)j_reach_scale; (void)accums; (void)cs; (void)min_raw; (void)local_epoch_io;
         return false;
     } else {
 #if defined(GHOST_WRITE_DETECTOR) || !(defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
     (void)ctx; (void)actives; (void)N; (void)queries_host; (void)raw_row_off_host;
     (void)raw_leaves_host; (void)n_raw; (void)neighbor_type_mask; (void)radius_policy;
-    (void)j_reach_scale; (void)accums; (void)cs; (void)min_raw;
+    (void)j_reach_scale; (void)accums; (void)cs; (void)min_raw; (void)local_epoch_io;
     return false;
 #else
-    using DeviceCtx  = typename Spec::DeviceContext;
-    using ActiveData = typename Spec::ActiveData;
-    using AccumData  = typename Spec::AccumData;
+    using DeviceCtx   = typename Spec::DeviceContext;
+    using ActiveData  = typename Spec::ActiveData;
+    using AccumData   = typename Spec::AccumData;
+    using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
     constexpr bool use_row_serial =
         (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
         (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
@@ -1455,6 +1787,20 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
     if(omp_in_parallel() || omp_get_level() != 0) {return false;}
 #endif
 
+    const bool run_local_epoch =
+        nlr_spec_modeb_fused_local_epoch_eligible_v<Spec> &&
+        local_epoch_io != nullptr &&
+        ctx.CellP == CellP &&
+        local_epoch_io->particle_idx != nullptr &&
+        local_epoch_io->call_slot != nullptr &&
+        local_epoch_io->is_interior != nullptr &&
+        local_epoch_io->cached_radius != nullptr &&
+        (!local_epoch_io->check_pos || local_epoch_io->cached_pos != nullptr) &&
+        local_epoch_io->radii != nullptr &&
+        local_epoch_io->scratch != nullptr &&
+        local_epoch_io->next_iter != nullptr &&
+        local_epoch_io->done != nullptr;
+
     const size_t active_b  = (size_t)N * sizeof(ActiveData);
     const size_t out_b     = (size_t)N * sizeof(AccumData);
     const size_t scratch_b = use_row_serial ? 0u : ((size_t)N * 32u * sizeof(AccumData));
@@ -1462,6 +1808,28 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
     const size_t off_active  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + active_b);
     const size_t off_out     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + out_b);
     const size_t off_scratch = total_b; if(scratch_b > 0) { total_b = ModeBDeviceEvalPool::align256(total_b + scratch_b); }
+    size_t off_le_pidx = 0, off_le_cslot = 0, off_le_interior = 0, off_le_cached_r = 0;
+    size_t off_le_cached_pos = 0, off_le_radii = 0, off_le_scratch = 0, off_le_next_iter = 0;
+    size_t off_le_done = 0, off_le_stop = 0;
+    size_t le_total_b = 0, le_out_b = 0;
+    if(run_local_epoch) {
+        off_le_pidx      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
+        off_le_cslot     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
+        off_le_interior  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(unsigned char));
+        off_le_cached_r  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(double));
+        if(local_epoch_io->check_pos) {
+            off_le_cached_pos = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * 3u * sizeof(double));
+        }
+        /* Contiguous In/Out + Out tail enables ONE async pinned H2D and ONE async pinned D2H DMA
+         * behind the same terminal fence (zero per-field pageable stream-sync stalls). */
+        off_le_radii     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(double));
+        off_le_scratch   = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(IterScratch));
+        off_le_next_iter = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(int));
+        off_le_done      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + (size_t)N * sizeof(unsigned char));
+        off_le_stop      = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + sizeof(unsigned long long));
+        le_total_b       = total_b - off_le_pidx;
+        le_out_b         = total_b - off_le_radii;
+    }
 
     /* Budget eval + filter pools jointly when growing so acquiring eval_pool never evicts
      * an already-warm filter pool under HBM pressure (P1-6). */
@@ -1524,14 +1892,116 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
     using Dev  = GIZMO_KOKKOS_DEVICE_SPACE;
     using Mem  = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     const Exec exec;
+    unsigned long long h_le_stop_packed = 0ULL;
+    bool pin_from_pool = false;
+    void *le_pin_raw = run_local_epoch ? g_mode_b_eval_pool.acquire_pinned(le_total_b, pin_from_pool) : nullptr;
+    struct PinPoolGuard {
+        ModeBDeviceEvalPool &pool;
+        void *&ptr;
+        bool from_pool;
+        PinPoolGuard(ModeBDeviceEvalPool &p, void *&r, bool fp) : pool(p), ptr(r), from_pool(fp) {
+            if(from_pool) { pool.h_pin_in_use = true; }
+        }
+        ~PinPoolGuard() {
+            if(from_pool) { pool.h_pin_in_use = false; }
+            else if(ptr)  { gizmo_gpu_free_pinned_host(ptr); ptr = nullptr; }
+        }
+    } pin_guard(g_mode_b_eval_pool, le_pin_raw, pin_from_pool);
     bool eval_ok = false;
     try {
         Kokkos::View<ActiveData*, Dev, Mem> d_active(d_active_ptr, (size_t)N);
         Kokkos::View<AccumData*, Dev, Mem>  d_out(d_out_ptr, (size_t)N);
         Kokkos::deep_copy(exec, d_active, Kokkos::View<const ActiveData*, Kokkos::HostSpace, Mem>(actives, (size_t)N));
-        launch_modeb_pair_eval_kernel<Spec, DeviceCtx, true>(
-            exec, ctx, d_active_ptr, d_off_ptr, d_cands_ptr, d_out_ptr, d_scratch_ptr,
-            d_hdr_ptr, n_raw_v, N, cs);
+        if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
+            static_assert(std::is_trivially_copyable<IterScratch>::value,
+                          "Fused Mode-B local-epoch IterScratch must be trivially copyable");
+            if(run_local_epoch) {
+                auto *d_le_pidx       = reinterpret_cast<int *>(base + off_le_pidx);
+                auto *d_le_cslot      = reinterpret_cast<int *>(base + off_le_cslot);
+                auto *d_le_interior   = reinterpret_cast<unsigned char *>(base + off_le_interior);
+                auto *d_le_cached_r   = reinterpret_cast<double *>(base + off_le_cached_r);
+                auto *d_le_cached_pos = local_epoch_io->check_pos
+                    ? reinterpret_cast<double *>(base + off_le_cached_pos) : nullptr;
+                auto *d_le_radii      = reinterpret_cast<double *>(base + off_le_radii);
+                auto *d_le_scratch    = reinterpret_cast<IterScratch *>(base + off_le_scratch);
+                auto *d_le_next_iter  = reinterpret_cast<int *>(base + off_le_next_iter);
+                auto *d_le_done       = reinterpret_cast<unsigned char *>(base + off_le_done);
+                auto *d_le_stop       = reinterpret_cast<unsigned long long *>(base + off_le_stop);
+
+                if(le_pin_raw) {
+                    auto *hp = static_cast<unsigned char *>(le_pin_raw);
+                    memcpy(hp + (off_le_pidx - off_le_pidx),     local_epoch_io->particle_idx,  (size_t)N * sizeof(int));
+                    memcpy(hp + (off_le_cslot - off_le_pidx),    local_epoch_io->call_slot,     (size_t)N * sizeof(int));
+                    memcpy(hp + (off_le_interior - off_le_pidx), local_epoch_io->is_interior,   (size_t)N * sizeof(unsigned char));
+                    memcpy(hp + (off_le_cached_r - off_le_pidx), local_epoch_io->cached_radius, (size_t)N * sizeof(double));
+                    if(local_epoch_io->check_pos) {
+                        memcpy(hp + (off_le_cached_pos - off_le_pidx), local_epoch_io->cached_pos, (size_t)N * 3u * sizeof(double));
+                    }
+                    memcpy(hp + (off_le_radii - off_le_pidx),   local_epoch_io->radii,   (size_t)N * sizeof(double));
+                    memcpy(hp + (off_le_scratch - off_le_pidx), local_epoch_io->scratch, (size_t)N * sizeof(IterScratch));
+                    memset(hp + (off_le_done - off_le_pidx), 0, (size_t)N * sizeof(unsigned char));
+                    memcpy(hp + (off_le_stop - off_le_pidx), &h_le_stop_packed, sizeof(unsigned long long));
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<unsigned char*, Dev, Mem>(base + off_le_pidx, le_total_b),
+                                      Kokkos::View<const unsigned char*, Kokkos::HostSpace, Mem>(hp, le_total_b));
+                } else {
+                    Kokkos::deep_copy(exec, Kokkos::View<int*, Dev, Mem>(d_le_pidx, (size_t)N),
+                                      Kokkos::View<const int*, Kokkos::HostSpace, Mem>(local_epoch_io->particle_idx, (size_t)N));
+                    Kokkos::deep_copy(exec, Kokkos::View<int*, Dev, Mem>(d_le_cslot, (size_t)N),
+                                      Kokkos::View<const int*, Kokkos::HostSpace, Mem>(local_epoch_io->call_slot, (size_t)N));
+                    Kokkos::deep_copy(exec, Kokkos::View<unsigned char*, Dev, Mem>(d_le_interior, (size_t)N),
+                                      Kokkos::View<const unsigned char*, Kokkos::HostSpace, Mem>(local_epoch_io->is_interior, (size_t)N));
+                    Kokkos::deep_copy(exec, Kokkos::View<double*, Dev, Mem>(d_le_cached_r, (size_t)N),
+                                      Kokkos::View<const double*, Kokkos::HostSpace, Mem>(local_epoch_io->cached_radius, (size_t)N));
+                    if(local_epoch_io->check_pos) {
+                        Kokkos::deep_copy(exec, Kokkos::View<double*, Dev, Mem>(d_le_cached_pos, (size_t)N * 3u),
+                                          Kokkos::View<const double*, Kokkos::HostSpace, Mem>(local_epoch_io->cached_pos, (size_t)N * 3u));
+                    }
+                    Kokkos::deep_copy(exec, Kokkos::View<double*, Dev, Mem>(d_le_radii, (size_t)N),
+                                      Kokkos::View<const double*, Kokkos::HostSpace, Mem>(local_epoch_io->radii, (size_t)N));
+                    Kokkos::deep_copy(exec, Kokkos::View<IterScratch*, Dev, Mem>(d_le_scratch, (size_t)N),
+                                      Kokkos::View<const IterScratch*, Kokkos::HostSpace, Mem>(local_epoch_io->scratch, (size_t)N));
+                    Kokkos::deep_copy(exec, Kokkos::View<unsigned char*, Dev, Mem>(d_le_done, (size_t)N),
+                                      Kokkos::View<const unsigned char*, Kokkos::HostSpace, Mem>(local_epoch_io->done, (size_t)N));
+                    Kokkos::deep_copy(exec, Kokkos::View<unsigned long long*, Dev, Mem>(d_le_stop, 1u),
+                                      Kokkos::View<const unsigned long long*, Kokkos::HostSpace, Mem>(&h_le_stop_packed, 1u));
+                }
+
+                launch_modeb_pair_eval_local_epoch_kernel<Spec, DeviceCtx>(
+                    exec, ctx, d_active_ptr, d_off_ptr, d_cands_ptr, d_out_ptr,
+                    d_hdr_ptr, n_raw_v, N, cs,
+                    d_le_pidx, d_le_cslot, d_le_interior, d_le_cached_r, d_le_cached_pos,
+                    d_le_radii, d_le_scratch, d_le_next_iter, d_le_done, d_le_stop,
+                    local_epoch_io->iter_index, local_epoch_io->this_task, local_epoch_io->ti_current,
+                    local_epoch_io->envelope_mode, local_epoch_io->check_pos);
+
+                if(le_pin_raw) {
+                    auto *hp = static_cast<unsigned char *>(le_pin_raw);
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<unsigned char*, Kokkos::HostSpace, Mem>(hp + (off_le_radii - off_le_pidx), le_out_b),
+                                      Kokkos::View<const unsigned char*, Dev, Mem>(base + off_le_radii, le_out_b));
+                } else {
+                    Kokkos::deep_copy(exec, Kokkos::View<double*, Kokkos::HostSpace, Mem>(local_epoch_io->radii, (size_t)N),
+                                      Kokkos::View<const double*, Dev, Mem>(d_le_radii, (size_t)N));
+                    Kokkos::deep_copy(exec, Kokkos::View<IterScratch*, Kokkos::HostSpace, Mem>(local_epoch_io->scratch, (size_t)N),
+                                      Kokkos::View<const IterScratch*, Dev, Mem>(d_le_scratch, (size_t)N));
+                    Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Mem>(local_epoch_io->next_iter, (size_t)N),
+                                      Kokkos::View<const int*, Dev, Mem>(d_le_next_iter, (size_t)N));
+                    Kokkos::deep_copy(exec, Kokkos::View<unsigned char*, Kokkos::HostSpace, Mem>(local_epoch_io->done, (size_t)N),
+                                      Kokkos::View<const unsigned char*, Dev, Mem>(d_le_done, (size_t)N));
+                    Kokkos::deep_copy(exec, Kokkos::View<unsigned long long*, Kokkos::HostSpace, Mem>(&h_le_stop_packed, 1u),
+                                      Kokkos::View<const unsigned long long*, Dev, Mem>(d_le_stop, 1u));
+                }
+            } else {
+                launch_modeb_pair_eval_kernel<Spec, DeviceCtx, true>(
+                    exec, ctx, d_active_ptr, d_off_ptr, d_cands_ptr, d_out_ptr, d_scratch_ptr,
+                    d_hdr_ptr, n_raw_v, N, cs);
+            }
+        } else {
+            launch_modeb_pair_eval_kernel<Spec, DeviceCtx, true>(
+                exec, ctx, d_active_ptr, d_off_ptr, d_cands_ptr, d_out_ptr, d_scratch_ptr,
+                d_hdr_ptr, n_raw_v, N, cs);
+        }
         Kokkos::deep_copy(exec, Kokkos::View<AccumData*, Kokkos::HostSpace, Mem>(accums, (size_t)N), d_out);
         if(copy_cache_back) {
             Kokkos::deep_copy(exec, Kokkos::View<int*, Kokkos::HostSpace, Mem>(cache_off_out->data(), (size_t)N + 1u),
@@ -1551,7 +2021,22 @@ static bool evaluate_pairs_mode_b_device_fused(const typename Spec::DeviceContex
         }
         eval_ok = false;
     }
+    /* Note: lease.fused_eval == true, so any post-drift/post-launch eval_ok == false hard-aborts
+     * inside mode_b_gpu_filter_drift_finish_device rather than replaying host fallback. */
     const bool ok = mode_b_gpu_filter_drift_finish_device(lease, eval_ok);
+    if(run_local_epoch && ok) {
+        if(le_pin_raw) {
+            const auto *hp = static_cast<const unsigned char *>(le_pin_raw);
+            memcpy(local_epoch_io->radii,     hp + (off_le_radii - off_le_pidx),     (size_t)N * sizeof(double));
+            memcpy(local_epoch_io->scratch,   hp + (off_le_scratch - off_le_pidx),   (size_t)N * sizeof(IterScratch));
+            memcpy(local_epoch_io->next_iter, hp + (off_le_next_iter - off_le_pidx), (size_t)N * sizeof(int));
+            memcpy(local_epoch_io->done,      hp + (off_le_done - off_le_pidx),      (size_t)N * sizeof(unsigned char));
+            memcpy(&h_le_stop_packed,         hp + (off_le_stop - off_le_pidx),      sizeof(unsigned long long));
+        }
+        const int scode = static_cast<int>(h_le_stop_packed >> 32);
+        local_epoch_io->stop_code     = scode;
+        local_epoch_io->stop_particle = (scode > 0) ? static_cast<int>(static_cast<unsigned int>(h_le_stop_packed & 0xffffffffULL)) : -1;
+    }
     if(copy_cache_back) {
         if(ok) {
             const int n_out_v = (*cache_off_out)[(size_t)N];
@@ -3462,7 +3947,8 @@ static void mode_b_remote_evaluate_into_buffer(
     int iter_index = 0,                               /* current iteration (envelope inflation applies at iter > 0) */
     NlrModeBPeerIterCache *peer_cache = nullptr,      /* optional receiver-side cross-iter/step candidate cache */
     bool peer_cache_populate = true,                 /* false for read-only peer-cache consumers */
-    ModeBNeighborCacheSnapshot *retain = nullptr)
+    ModeBNeighborCacheSnapshot *retain = nullptr,
+    ModeBFusedLocalEpochSlotState<Spec> *local_epoch_state = nullptr)
 {
     using ActiveData    = typename Spec::ActiveData;
     using AccumData     = typename Spec::AccumData;
@@ -3504,24 +3990,6 @@ static void mode_b_remote_evaluate_into_buffer(
 
     const int modeb_nthreads = gizmo_host_thread_count();
 
-    /* Wave 74W v2: discrete-HBM 1-fence fused filter+drift+eval on self queries.
-     * Keeps BOTH use_cache and use_envelope intact: when iter_cache is active and
-     * populate_cache is true, fused GPU eval returns the exact post-drift filtered
-     * CSR on the same single fence (zero extra fences) so SymStepCacheProducer
-     * (SinkEnv1->SinkSwk) and envelope iter_cache (DensitySpec iter 0->1..K) stay warm. */
-    const bool try_fused_self =
-        nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> &&
-        gizmo_particle_storage_is_device_resident() &&
-        !gizmo_gpu_default_space_is_host() &&
-        !gizmo_gpu_memory_is_host_coherent() &&
-        ctx.P == P &&
-        nt > 1 &&
-        N >= nlr_spec_modeb_fused_min_n<Spec>() &&
-        (iter_cache == nullptr || iter_cache->num_slots <= 0 || iter_cache->n_cached_slots == 0) &&
-#ifdef _OPENMP
-        !omp_in_parallel() && omp_get_level() == 0 &&
-#endif
-        nlr_spec_mode_b_device_eval_allowed<Spec>(ctx);
     const bool use_cache = (iter_cache != nullptr && subgroup_slots != nullptr && iter_cache->num_slots > 0);
     const bool use_envelope = (use_cache && iter_cache->envelope_mode && nlr_spec_modeb_envelope_iter_cache_v<Spec>);
     std::vector<int> &aa_miss_idx = ws.aa_miss_idx;
@@ -3553,6 +4021,22 @@ static void mode_b_remote_evaluate_into_buffer(
         }
         n_miss = (int)miss_to_aa.size();
     }
+
+    /* Wave 74W + 77W: discrete-HBM 1-fence fused filter+drift+eval (+ optional interior
+     * local-epoch epilogue) on missed self queries, across BOTH iter 0 (1.0x) and iter >= 1
+     * (1.35x envelope, even when some boundary slots hit iter_cache). */
+    const bool try_fused_self =
+        nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> &&
+        gizmo_particle_storage_is_device_resident() &&
+        !gizmo_gpu_default_space_is_host() &&
+        !gizmo_gpu_memory_is_host_coherent() &&
+        ctx.P == P &&
+        nt > 1 &&
+        n_miss >= nlr_spec_modeb_fused_min_n<Spec>() &&
+#ifdef _OPENMP
+        !omp_in_parallel() && omp_get_level() == 0 &&
+#endif
+        nlr_spec_mode_b_device_eval_allowed<Spec>(ctx);
 
     std::vector<double> &miss_walk_radii = ws.miss_walk_radii;
     if(n_miss > 0 && use_envelope) {
@@ -3785,6 +4269,12 @@ static void mode_b_remote_evaluate_into_buffer(
     auto run_self_drift_cache_eval = [&](ModeBBoundedExchange<Envelope, XReply> *progress_xch) {
         bool gpu_fused_self_eval_done = false;
         bool gpu_fused_have_filtered_for_cache = false;
+        std::vector<unsigned char> le_done_miss;
+        /* Snapshot true cache-hit slots (aa_miss_idx[aa] < 0) BEFORE the iter_cache store loop
+         * mutates aa_miss_idx[aa] = -1 for newly stored misses (prevents P0-1 overflow & double-eval). */
+        std::vector<int>        fused_hit_aa;
+        std::vector<ActiveData> fused_hit_actives;
+        std::vector<AccumData>  fused_hit_accums;
         if(n_miss > 0) {
             if(use_flat_self_cands) {
                 const mode_b_radius_policy_t rpol = nlr_spec_modeb_sym_step_cache_policy_v<Spec>;
@@ -3813,7 +4303,7 @@ static void mode_b_remote_evaluate_into_buffer(
                     bool gpu_filtered_self = false;
                     if constexpr (nlr_spec_modeb_raw_gpu_filter_v<Spec>) {
                         const size_t min_raw_fused = nlr_spec_modeb_fused_min_raw<Spec>();
-                        const bool can_try_fused_here = try_fused_self && (n_miss == N) &&
+                        const bool can_try_fused_here = try_fused_self && (n_miss > 0) &&
                             (total_cands >= min_raw_fused) && (total_cands <= (size_t)INT_MAX);
                         const size_t min_raw_host = mode_b_gpu_filter_min_raw();
                         const bool can_try_legacy_host_filter =
@@ -3849,26 +4339,165 @@ static void mode_b_remote_evaluate_into_buffer(
                                 }
                             }
                             const bool want_self_cache_out = (use_cache && populate_cache);
-                            if(can_try_fused_here &&
-                               evaluate_pairs_mode_b_device_fused<Spec>(
-                                   ctx, actives, N, q.data(), raw_off.data(), raw.data(), raw.size(),
-                                   neighbor_type_mask, rpol, jscale, accums_out, cs, min_raw_fused,
-                                   want_self_cache_out ? &ws.filtered_off : nullptr,
-                                   want_self_cache_out ? &ws.filtered : nullptr)) {
-                                gpu_filtered_self = true;
-                                gpu_fused_self_eval_done = true;
-                                if(want_self_cache_out && ws.filtered_off.size() == (size_t)N + 1u) {
-                                    if(flat_self_cands.empty()) {flat_self_cands.resize(1);}
-                                    for(size_t t = 1; t < flat_self_cands.size(); t++) {flat_self_cands[t].clear();}
-                                    flat_self_cands[0].swap(ws.filtered);
-                                    for(int mi = 0; mi < n_miss; mi++) {
-                                        const int off0 = ws.filtered_off[(size_t)mi];
-                                        const int len0 = ws.filtered_off[(size_t)mi + 1] - off0;
-                                        flat_self_refs[mi] = SelfCandRef{0, (size_t)off0, len0};
+                            bool fused_ran = false;
+                            if(can_try_fused_here) {
+                                std::vector<ActiveData> actives_miss;
+                                std::vector<AccumData>  accums_miss;
+                                const ActiveData *fused_actives_ptr = actives;
+                                AccumData        *fused_accums_ptr  = accums_out;
+                                bool prep_ok = true;
+                                if(n_miss < N) {
+                                    try {
+                                        actives_miss.resize((size_t)n_miss);
+                                        accums_miss.resize((size_t)n_miss);
+                                        for(int mi = 0; mi < n_miss; mi++) {
+                                            actives_miss[(size_t)mi] = actives[miss_to_aa[mi]];
+                                        }
+                                        if(use_cache) {
+                                            const size_t n_hit = (size_t)(N - n_miss);
+                                            fused_hit_aa.clear();
+                                            fused_hit_actives.clear();
+                                            fused_hit_aa.reserve(n_hit);
+                                            fused_hit_actives.reserve(n_hit);
+                                            for(int aa = 0; aa < N; aa++) {
+                                                if(aa_miss_idx[aa] < 0) {
+                                                    fused_hit_aa.push_back(aa);
+                                                    fused_hit_actives.push_back(actives[aa]);
+                                                }
+                                            }
+                                            fused_hit_accums.resize(fused_hit_aa.size());
+                                        }
+                                        fused_actives_ptr = actives_miss.data();
+                                        fused_accums_ptr  = accums_miss.data();
+                                    } catch(...) {
+                                        fused_hit_aa.clear();
+                                        fused_hit_actives.clear();
+                                        fused_hit_accums.clear();
+                                        prep_ok = false;
                                     }
-                                    gpu_fused_have_filtered_for_cache = true;
                                 }
-                            } else if(can_try_legacy_host_filter) {
+                                using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
+                                std::vector<int>           le_pidx;
+                                std::vector<int>           le_cslot;
+                                std::vector<unsigned char> le_interior;
+                                std::vector<double>        le_cached_r;
+                                std::vector<double>        le_cached_pos;
+                                std::vector<double>        le_radii;
+                                std::vector<IterScratch>   le_scratch;
+                                std::vector<int>           le_next_iter;
+                                ModeBFusedLocalEpochKernelIO<Spec> le_io;
+                                ModeBFusedLocalEpochKernelIO<Spec> *le_io_ptr = nullptr;
+                                if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
+                                    if(prep_ok && local_epoch_state != nullptr && use_cache &&
+                                       subgroup_slots != nullptr && args.active_list != nullptr &&
+                                       args.active_call_slot != nullptr &&
+                                       local_epoch_state->slot_radii != nullptr &&
+                                       local_epoch_state->slot_scratch != nullptr) {
+                                        const bool le_check_pos = iter_cache->check_pos;
+                                        try {
+                                            le_pidx.resize((size_t)n_miss);
+                                            le_cslot.resize((size_t)n_miss);
+                                            le_interior.resize((size_t)n_miss);
+                                            le_cached_r.resize((size_t)n_miss);
+                                            if(le_check_pos) {le_cached_pos.resize((size_t)n_miss * 3u);}
+                                            le_radii.resize((size_t)n_miss);
+                                            le_scratch.resize((size_t)n_miss);
+                                            le_next_iter.assign((size_t)n_miss, -1);
+                                            le_done_miss.assign((size_t)n_miss, (unsigned char)0u);
+                                            if((int)local_epoch_state->done.size() < local_epoch_state->num_slots) {
+                                                local_epoch_state->done.assign((size_t)local_epoch_state->num_slots, (unsigned char)0u);
+                                                local_epoch_state->next_iter.assign((size_t)local_epoch_state->num_slots, -1);
+                                            }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_miss))
+#endif
+                                            for(int mi = 0; mi < n_miss; mi++) {
+                                                const int aa = use_cache ? miss_to_aa[mi] : mi;
+                                                const int slot = subgroup_slots[aa];
+                                                le_pidx[(size_t)mi]     = args.active_list[aa];
+                                                le_cslot[(size_t)mi]    = args.active_call_slot[aa];
+                                                le_interior[(size_t)mi] = (csr_rec_off[mi + 1] == csr_rec_off[mi]) ? (unsigned char)1u : (unsigned char)0u;
+                                                le_cached_r[(size_t)mi] = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
+                                                if(le_check_pos) {
+                                                    le_cached_pos[(size_t)mi * 3u + 0u] = (double)actives[aa].pos[0];
+                                                    le_cached_pos[(size_t)mi * 3u + 1u] = (double)actives[aa].pos[1];
+                                                    le_cached_pos[(size_t)mi * 3u + 2u] = (double)actives[aa].pos[2];
+                                                }
+                                                le_radii[(size_t)mi]   = local_epoch_state->slot_radii[slot];
+                                                le_scratch[(size_t)mi] = local_epoch_state->slot_scratch[slot];
+                                            }
+                                            le_io.particle_idx  = le_pidx.data();
+                                            le_io.call_slot     = le_cslot.data();
+                                            le_io.is_interior   = le_interior.data();
+                                            le_io.cached_radius = le_cached_r.data();
+                                            le_io.cached_pos    = le_check_pos ? le_cached_pos.data() : nullptr;
+                                            le_io.radii         = le_radii.data();
+                                            le_io.scratch       = le_scratch.data();
+                                            le_io.next_iter     = le_next_iter.data();
+                                            le_io.done          = le_done_miss.data();
+                                            le_io.iter_index    = local_epoch_state->iter_index;
+                                            le_io.this_task     = local_epoch_state->this_task;
+                                            le_io.ti_current    = local_epoch_state->ti_current;
+                                            le_io.envelope_mode = use_envelope;
+                                            le_io.check_pos     = le_check_pos;
+                                            le_io_ptr           = &le_io;
+                                        } catch(...) {
+                                            le_done_miss.clear();
+                                            le_io_ptr = nullptr;
+                                        }
+                                    }
+                                }
+                                if(prep_ok &&
+                                   evaluate_pairs_mode_b_device_fused<Spec>(
+                                       ctx, fused_actives_ptr, n_miss, q.data(), raw_off.data(), raw.data(), raw.size(),
+                                       neighbor_type_mask, rpol, jscale, fused_accums_ptr, cs, min_raw_fused,
+                                       want_self_cache_out ? &ws.filtered_off : nullptr,
+                                       want_self_cache_out ? &ws.filtered : nullptr,
+                                       le_io_ptr)) {
+                                    fused_ran = true;
+                                    gpu_filtered_self = true;
+                                    gpu_fused_self_eval_done = true;
+                                    if(n_miss < N) {
+                                        for(int mi = 0; mi < n_miss; mi++) {
+                                            accums_out[miss_to_aa[mi]] = accums_miss[(size_t)mi];
+                                        }
+                                    }
+                                    if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
+                                        if(le_io_ptr != nullptr) {
+                                            bool any_le = false;
+                                            for(int mi = 0; mi < n_miss; mi++) {
+                                                if(!le_done_miss[(size_t)mi]) {continue;}
+                                                const int aa = use_cache ? miss_to_aa[mi] : mi;
+                                                const int slot = subgroup_slots[aa];
+                                                local_epoch_state->done[(size_t)slot]      = (unsigned char)1u;
+                                                local_epoch_state->next_iter[(size_t)slot] = le_next_iter[(size_t)mi];
+                                                local_epoch_state->slot_radii[slot]        = le_radii[(size_t)mi];
+                                                local_epoch_state->slot_scratch[slot]      = le_scratch[(size_t)mi];
+                                                any_le = true;
+                                            }
+                                            if(any_le) {local_epoch_state->any_done = true;}
+                                            if(le_io.stop_code > local_epoch_state->stop_code) {
+                                                local_epoch_state->stop_code     = le_io.stop_code;
+                                                local_epoch_state->stop_particle = le_io.stop_particle;
+                                            }
+                                        }
+                                    }
+                                    if(want_self_cache_out && ws.filtered_off.size() == (size_t)n_miss + 1u) {
+                                        if(flat_self_cands.empty()) {flat_self_cands.resize(1);}
+                                        for(size_t t = 1; t < flat_self_cands.size(); t++) {flat_self_cands[t].clear();}
+                                        flat_self_cands[0].swap(ws.filtered);
+                                        for(int mi = 0; mi < n_miss; mi++) {
+                                            const int off0 = ws.filtered_off[(size_t)mi];
+                                            const int len0 = ws.filtered_off[(size_t)mi + 1] - off0;
+                                            flat_self_refs[mi] = SelfCandRef{0, (size_t)off0, len0};
+                                        }
+                                        gpu_fused_have_filtered_for_cache = true;
+                                    }
+                                } else {
+                                    le_done_miss.clear();
+                                }
+                            }
+                            if(!fused_ran && can_try_legacy_host_filter) {
                                 std::vector<int> &filtered_off = ws.filtered_off;
                                 std::vector<int> &filtered = ws.filtered;
                                 filtered_off.clear();
@@ -3942,6 +4571,10 @@ static void mode_b_remote_evaluate_into_buffer(
             int n_store = 0;
             std::vector<uint8_t> store_flag(n_miss, 0);
             for(int mi = 0; mi < n_miss; mi++) {
+                /* Slots advanced on GPU inside the fused local-epoch epilogue either converged,
+                 * exhausted max_iters, or already missed cached_radius — they can never hit
+                 * this iter_cache entry again, so skip copying their lists into host RAM. */
+                if(mi < (int)le_done_miss.size() && le_done_miss[(size_t)mi]) continue;
                 const int aa = miss_to_aa[mi];
                 const int slot = subgroup_slots[aa];
                 if(slot < 0 || slot >= iter_cache->num_slots) continue;
@@ -4072,6 +4705,20 @@ static void mode_b_remote_evaluate_into_buffer(
                 accums_out, cs, EvalOMPPolicy::AllowProduction, retain);
             if(progress_xch) {progress_xch->progress();}
         } else if(N > 0 && gpu_fused_self_eval_done) {
+            const int nh = (int)fused_hit_aa.size();
+            if(nh > 0 && use_cache) {
+                evaluate_pairs_post_drift_with_getter<Spec>(
+                    ctx, fused_hit_actives.data(), nh,
+                    [&](int hi) -> std::pair<const int *, int> {
+                        const int slot = subgroup_slots[fused_hit_aa[(size_t)hi]];
+                        const int cnt = iter_cache->cand_cnt[(size_t)slot];
+                        return {cnt > 0 ? &iter_cache->cand_data[iter_cache->cand_off[(size_t)slot]] : nullptr, cnt};
+                    },
+                    fused_hit_accums.data(), cs, EvalOMPPolicy::AllowProduction, retain);
+                for(int hi = 0; hi < nh; hi++) {
+                    accums_out[fused_hit_aa[(size_t)hi]] = fused_hit_accums[(size_t)hi];
+                }
+            }
             if(progress_xch) {progress_xch->progress();}
         }
     };
@@ -8392,17 +9039,6 @@ template <typename Spec>
 struct nlr_supports_subgroups<Spec, std::void_t<typename Spec::SupportsSubgroups>>
     : Spec::SupportsSubgroups {};
 
-/* Whether a multi-rank Mode D call of this loop iterates on the device: its after_iter has the device entry point
- * (Spec::after_iter_device, called with NlrDeviceIterContext), and it declares no host step that runs after every
- * iteration over the whole active set (after_iter_global): a Spec that needs one keeps its iteration on the host. */
-template <typename Spec, typename = void>
-struct nlr_spec_has_after_iter_device : std::false_type {};
-template <typename Spec>
-struct nlr_spec_has_after_iter_device<Spec, std::void_t<decltype(&Spec::after_iter_device)>> : std::true_type {};
-template <typename Spec>
-constexpr bool nlr_mode_d_iterates_on_device_v =
-    nlr_spec_has_after_iter_device<Spec>::value && !nlr_spec_has_after_iter_global_v<Spec>;
-
 template <typename Spec>
 static ModeDAdmission mode_d_admit_for(ModeDCallLease *lease, int num_active, int num_subgroups = 1, int host_ok = 1)
 {
@@ -9632,7 +10268,8 @@ template <typename Spec>
 static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, int sg,
                                                      NlrModeBFixedIterCache *iter_cache = nullptr,
                                                      NlrModeBPeerIterCache *peer_cache = nullptr,
-                                                     ModeBNeighborCacheSnapshot *retain = nullptr)
+                                                     ModeBNeighborCacheSnapshot *retain = nullptr,
+                                                     ModeBFusedLocalEpochSlotState<Spec> *local_epoch_state = nullptr)
 {
     using AccumData = typename Spec::AccumData;
 
@@ -9706,7 +10343,7 @@ static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, i
         (n_dispatch > 0) ? subgroup_slots.data() : nullptr,
         /*populate_cache=*/true,
         drv.iter_index,
-        peer_cache, true, retain);
+        peer_cache, true, retain, local_epoch_state);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_dispatch))
@@ -13672,15 +14309,6 @@ static bool nlr_mode_d_try_local_tail(NlrIterDriver<Spec>& drv)
 /* ============================================================================
  * run_neighbor_loop_iterative<Spec> — body (step 2b).
  * ========================================================================== */
-/* Opt in only when advancing a slot changes no inputs to another slot or to
- * the walk. Host epochs use each slot's logical iteration and device epochs
- * may replay the after_iter hook from its saved scratch and radius. */
-template <typename Spec, typename = void>
-struct nlr_local_epochs : std::false_type {};
-template <typename Spec>
-struct nlr_local_epochs<Spec, std::void_t<decltype(Spec::independent_local_epochs)>>
-    : std::bool_constant<Spec::independent_local_epochs> {};
-
 struct NlrModeBPendingSlot {
     int slot;
     int next_iter;
@@ -14427,7 +15055,22 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     loop_setup_split.finish();
     admit_split.finish();
 
+    constexpr bool kFusedModeBLocalEpoch = nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>;
+    ModeBFusedLocalEpochSlotState<Spec> fused_local_epoch;
+    if constexpr (kFusedModeBLocalEpoch) {
+        if(args.num_subgroups == 1) {
+            fused_local_epoch.slot_radii   = drv.radii_uvm[0];
+            fused_local_epoch.slot_scratch = drv.scratch_uvm[0];
+            fused_local_epoch.num_slots    = args.subgroups[0].num_active_local;
+            fused_local_epoch.this_task    = ThisTask;
+            fused_local_epoch.ti_current   = All.Ti_Current;
+        }
+    }
+
     for (drv.iter_index = 0; drv.iter_index < Spec::max_iters; drv.iter_index++) {
+        if constexpr (kFusedModeBLocalEpoch) {
+            fused_local_epoch.reset_for_iter(drv.iter_index);
+        }
         if(!nlr_args_view_is_live(args)) {
             if(ThisTask == 0) {
                 fprintf(stderr, "[run_neighbor_loop_iterative<%s>] FATAL: the argument view no longer "
@@ -14594,12 +15237,35 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                         nlr_iter_dispatch_subgroup_mode_b_local<Spec>(drv, sg, icache);
                     } else {
                         ModeBNeighborCacheSnapshot *retain = nullptr;
+                        ModeBFusedLocalEpochSlotState<Spec> *le_state = nullptr;
 #if defined(_OPENMP) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
                         if constexpr (local_epochs && nlr_mode_b_cache_eligible<Spec>) {
                             if(args.num_subgroups == 1) {retain = &mode_b_snapshot;}
                         }
 #endif
-                        nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg, icache, pcache, retain);
+                        if constexpr (kFusedModeBLocalEpoch) {
+                            if(args.num_subgroups == 1 && !mode_b_epoch_storage_refused &&
+                               !gizmo_controlled_stop_local_reason()) {
+                                /* Refresh host-state pointers per iteration (lazily allocated
+                                 * after a Mode D -> Mode B handoff). */
+                                fused_local_epoch.slot_radii   = drv.radii_uvm[0];
+                                fused_local_epoch.slot_scratch = drv.scratch_uvm[0];
+                                /* Pre-reserve mode_b_pending before GPU local-epoch runs so
+                                 * post-dispatch mode_b_pending.resize(n) cannot throw bad_alloc
+                                 * after slots have already advanced past drv.iter_index + 1. */
+                                if(mode_b_pending.empty() && drv.active_set_size[0] > 0) {
+                                    try {
+                                        mode_b_pending.reserve((size_t)drv.active_set_size[0]);
+                                    } catch(const std::bad_alloc &) {
+                                        mode_b_epoch_storage_refused = true;
+                                    }
+                                }
+                                if(!mode_b_epoch_storage_refused) {
+                                    le_state = &fused_local_epoch;
+                                }
+                            }
+                        }
+                        nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg, icache, pcache, retain, le_state);
                     }
                     break;
                 }
@@ -14622,6 +15288,19 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         /* A stop agreed in this iteration's exchange: every rank leaves the iterations here, before any
          * result of it is read, and the stop drains at the run's next poll. */
         if (drv.mode_d_lease && drv.mode_d_lease->stopped) break;
+        if constexpr (kFusedModeBLocalEpoch) {
+            if (fused_local_epoch.stop_code > 0) {
+                if (fused_local_epoch.stop_code == 90001056) {
+                    static std::atomic<int> fused_after_iter_nvt_printed{0};
+                    if (fused_after_iter_nvt_printed.exchange(1, std::memory_order_relaxed) == 0) {
+                        printf("DensitySpec::after_iter: NV_T conditioning failed (task=%d i=%d)\n",
+                               ThisTask, fused_local_epoch.stop_particle);
+                        fflush(stdout);
+                    }
+                }
+                endrun(fused_local_epoch.stop_code);
+            }
+        }
         NlrSplitPhase after_iter_split(g_nlr_split.after_iter_s,
                                        measure_mode_d && path == DispatchPath::ModeD_DeviceFused);
         bool after_iter_ready = true;
@@ -14670,6 +15349,14 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
 #endif
                     for (int k = 0; k < n_compacted; k++) {
                         const int slot = drv.active_set_uvm[sg][k];
+                        if constexpr (kFusedModeBLocalEpoch) {
+                            if (sg == 0 && fused_local_epoch.any_done &&
+                                slot < (int)fused_local_epoch.done.size() &&
+                                fused_local_epoch.done[(size_t)slot]) {
+                                keep_flag[(size_t)k] = (fused_local_epoch.next_iter[(size_t)slot] >= 0) ? 1u : 0u;
+                                continue;
+                            }
+                        }
                         const int i    = args.subgroups[sg].active_indices[slot];
                         AfterIterContext<Spec> ctx{
                             args, sg, slot, drv.call_slot_base[sg] + slot, i, drv.iter_index,
@@ -14717,6 +15404,16 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
             if (!ran_parallel) {
             for (int k = 0; k < n_compacted; k++) {
                 int  slot = drv.active_set_uvm[sg][k];
+                if constexpr (kFusedModeBLocalEpoch) {
+                    if (sg == 0 && fused_local_epoch.any_done &&
+                        slot < (int)fused_local_epoch.done.size() &&
+                        fused_local_epoch.done[(size_t)slot]) {
+                        if (fused_local_epoch.next_iter[(size_t)slot] >= 0) {
+                            drv.active_set_uvm[sg][write_idx++] = slot;
+                        }
+                        continue;
+                    }
+                }
                 int  i    = args.subgroups[sg].active_indices[slot];
                 AfterIterContext<Spec> ctx{
                     args, sg, slot, drv.call_slot_base[sg] + slot, i, drv.iter_index,
@@ -14840,6 +15537,14 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                     for(int k = 0; k < pending; k++) {
                         auto &p = mode_b_pending[k];
                         if(p.next_iter == drv.iter_index) {
+                            if constexpr (kFusedModeBLocalEpoch) {
+                                if (fused_local_epoch.any_done &&
+                                    p.slot < (int)fused_local_epoch.done.size() &&
+                                    fused_local_epoch.done[(size_t)p.slot]) {
+                                    p.next_iter = fused_local_epoch.next_iter[(size_t)p.slot];
+                                    continue;
+                                }
+                            }
                             p.next_iter = nlr_mode_b_advance_local_slot(drv, mode_b_iter_caches[0], p.slot, local_epoch_entries);
                         }
                     }
