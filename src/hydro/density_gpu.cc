@@ -6599,7 +6599,8 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
                            && dev_csr->num_active == rows && dev_csr->total_pairs == pairs;
     if(rows <= 0 || slots <= 0 || gizmo_gpu_default_space_is_host()
        || !gizmo_particle_storage_device_reads_in_place()
-       || !((hbm_discrete && rows >= 256)
+       || (!have_dev_csr && (!active || !offsets || (pairs > 0 && !neighbors)))
+       || !((hbm_discrete && (have_dev_csr || rows >= 256))
             || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, rows))) {return 0;}
 
     const int ghosts = ghost_get_num_ghosts(), ghost_base = ghost_get_num_local();
@@ -6889,6 +6890,10 @@ int transport_level_gpu_init_strides(int n_sub, int sentinel, int sweeps)
     const int slots = g_level_device.slots;
     const int ghosts = g_level_device.ghosts;
     if(rows <= 0 || slots <= 0 || !g_level_device.active || !g_level_device.need) {return 0;}
+    /* W77 gate proved tiny n_sub>1 steps (rows<256) pay more in GPU smoothing/scan launch
+     * latency than host smoothing (+3.29s M13 tsub_topo), while n_sub==1 tiny steps win big
+     * from have_dev_csr in transport_level_gpu_begin (-8,268 fences). Decline cleanly here. */
+    if(rows < 256) {return 0;}
     /* Preserve O(N_active) tiny-step discipline: never allocate or zero two O(slots)
      * stamp slabs on a tiny n_sub>1 step; decline cleanly to host smoothing instead. */
     if(rows < 2048 && pairs < 262144

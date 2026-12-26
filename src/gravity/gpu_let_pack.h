@@ -54,6 +54,21 @@ struct GpuLetCoverLayout {
     static constexpr size_t BytesPerNode = RealFields * sizeof(double) + IntFields * sizeof(int);
 };
 
+/* Compact 96-byte AoS device cover node for divergent BVH traversal (replaces 12+ strided
+ * field-major arrays with 1.5 contiguous cache lines per BVH visit; drops unused Right link). */
+struct alignas(16) GpuLetCoverNode {
+    double cen[3];
+    double half[3];
+    double max_soft;
+    double min_soft;
+    double aold_min;
+    int c0;
+    int escape;
+    int has_sink;
+    int _pad;
+};
+static_assert(sizeof(GpuLetCoverNode) == 96 && alignof(GpuLetCoverNode) == 16, "LET AoS cover node layout");
+
 struct LETSourceBounds {
     double cen[3], half;
     double min_len, max_len, max_mass, max_soft;

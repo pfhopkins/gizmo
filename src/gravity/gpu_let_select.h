@@ -165,28 +165,45 @@ KOKKOS_INLINE_FUNCTION uint32_t gpu_let_reserve(uint32_t *cursor, unsigned count
 #endif
 }
 
-/* Field-major device view of the native spatial cover.
+/* Compact 96-byte AoS device view of the native spatial cover.
  * Child and escape indices are peer-local. */
-struct GpuLetCoverViews : GpuLetCoverLayout {
-    const double *real;
-    const int *integer;
-    int stride;
+struct GpuLetCoverViews {
+    const GpuLetCoverNode *nodes;
 
-    KOKKOS_INLINE_FUNCTION int field(int f, int i) const {return integer[size_t(f) * stride + i];}
+    KOKKOS_INLINE_FUNCTION int escape(int i) const {return nodes[i].escape;}
 
     KOKKOS_INLINE_FUNCTION LETCoverNode node(int i) const
     {
+        const GpuLetCoverNode &s = nodes[i];
         LETCoverNode c;
         for(int d = 0; d < 3; ++d) {
-            c.cen[d] = real[size_t(Center + d) * stride + i];
-            c.half[d] = real[size_t(Half + d) * stride + i];
+            c.cen[d] = s.cen[d];
+            c.half[d] = s.half[d];
         }
-        c.max_soft = real[size_t(MaxSoft) * stride + i];
-        c.min_soft = real[size_t(MinSoft) * stride + i];
-        c.aold_min = real[size_t(OldAcc) * stride + i];
-        c.c0 = field(Left, i);
-        c.c1 = field(Right, i);
-        c.has_sink = field(HasSink, i);
+        c.max_soft = s.max_soft;
+        c.min_soft = s.min_soft;
+        c.aold_min = s.aold_min;
+        c.c0 = s.c0;
+        c.c1 = -1;
+        c.has_sink = s.has_sink;
+        return c;
+    }
+
+    KOKKOS_INLINE_FUNCTION LETCoverNode node_with_escape(int i, int &esc_out) const
+    {
+        const GpuLetCoverNode &s = nodes[i];
+        LETCoverNode c;
+        for(int d = 0; d < 3; ++d) {
+            c.cen[d] = s.cen[d];
+            c.half[d] = s.half[d];
+        }
+        c.max_soft = s.max_soft;
+        c.min_soft = s.min_soft;
+        c.aold_min = s.aold_min;
+        c.c0 = s.c0;
+        c.c1 = -1;
+        c.has_sink = s.has_sink;
+        esc_out = s.escape;
         return c;
     }
 };
@@ -245,13 +262,14 @@ struct GpuLetFrontierSelect {
         if(peer.max_depth >= 62 || !gpu_let_bounds_enabled(in, b.max_len)) {return false;}
         for(int ci = 0, budget = 16; ci >= 0; ) {
             if(--budget < 0) {return false;}
-            const auto &c = stub ? peer.root : cover.node(peer.offset + ci);
+            int esc = -1;
+            const auto c = stub ? peer.root : cover.node_with_escape(peer.offset + ci, esc);
             GpuLetBoundDistances dist;
             /* Check the single-wrap limit for descendants of any non-leaf node (including multi-leaf lazy stubs). */
             if(!gpu_let_bound_distances(in, b, c, dist, /*bound_cover_descendants=*/(c.c0 != -1))) {return false;}
             if(!gpu_let_bound_opens(in, stats, c, dist.lower, b.max_len, b.max_mass, b.max_soft, b.has_sink)) {
                 if(stub) {return true;}
-                ci = cover.field(GpuLetCoverViews::Escape, peer.offset + ci);
+                ci = esc;
             } else {
                 if(stub || c.c0 < 0) {return false;}
                 ci = c.c0;
@@ -310,10 +328,11 @@ struct GpuLetFrontierSelect {
         }
 
         for(int ci = 0; ci >= 0; ) {
-            const auto c = cover.node(peer.offset + ci);
+            int esc = -1;
+            const auto c = cover.node_with_escape(peer.offset + ci, esc);
             const bool opens = (c.c0 >= 0) ? gpu_let_cover_may_open(in, stats, c, q)
                                            : gpu_let_exact_opens(in, stats, c, q);
-            if(!opens) {ci = cover.field(GpuLetCoverViews::Escape, peer.offset + ci); continue;}
+            if(!opens) {ci = esc; continue;}
             if(c.c0 >= 0) {ci = c.c0; continue;}
             if(maybe_lazy && !root_may_open(peer, q, stats)) {fail(run.peer, GpuLetReplayLazy);}
             return ci;
@@ -384,7 +403,8 @@ struct GpuLetFrontierSelect {
                         break;
                     }
                     const int i = peer.offset + ci;
-                    const auto c = cover.node(i);
+                    int esc = -1;
+                    const auto c = cover.node_with_escape(i, esc);
                     if(c.c0 >= 0) {
                         if(gpu_let_cover_may_open(in, stats, c, q)) {ci = c.c0; continue;}
                     } else if(ci != task.hint_leaf && gpu_let_exact_opens(in, stats, c, q) &&
@@ -392,7 +412,7 @@ struct GpuLetFrontierSelect {
                         fail(run.peer, GpuLetReplayHint);
                         break;
                     }
-                    ci = cover.field(GpuLetCoverViews::Escape, i);
+                    ci = esc;
                 }
             }
         }

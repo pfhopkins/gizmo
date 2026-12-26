@@ -753,11 +753,13 @@ extern "C" int gpu_let_pack_trim_if_idle(void)
 
 extern "C" void gpu_let_pack_release(void) {(void) gpu_let_pack_trim_if_idle();}
 
+static int let_native_trim_above_budget_if_idle(void);
+
 extern "C" void gpu_let_pack_native_release(uint64_t lease)
 {
     if(lease && lease == let_send_lease) {
         let_send_lease = 0;
-        if(let_send_lease_direct) {gpu_let_pack_native_trim_device_if_idle();}
+        if(let_send_lease_direct) {let_native_trim_above_budget_if_idle();}
         let_send_lease_direct = false;
     }
 }
@@ -1019,11 +1021,25 @@ struct LetNativeScratch {
     LetNativeScratch(GpuLetPackOutput &out_, size_t limit_, bool direct_) : out(out_), limit(limit_), direct(direct_)
     {
         let_native_active = true;
-        if(let_native_device.resident > limit) {let_native_device.clear();}
+        if(let_native_device.resident > limit) {
+            for(size_t i = let_native_device.slots.size(); i > 0 && let_native_device.resident > limit; --i) {
+                let_native_device.release(let_native_device.slots[i - 1]);
+            }
+        }
     }
     ~LetNativeScratch()
     {
-        if(direct && !let_send_lease) {let_native_device.clear();}
+        if(!let_send_lease) {
+            if(out.decline == GpuLetDeclineHbmCap || out.decline == GpuLetDeclineAlloc) {
+                let_native_device.clear();
+            } else {
+                const size_t retain_cap = gizmo_device_has_room(1024ULL << 20, 0.5) ? (384ULL << 20)
+                                        : gizmo_device_has_room(512ULL << 20, 0.5) ? (128ULL << 20) : 0ULL;
+                for(size_t i = let_native_device.slots.size(); i > 0 && let_native_device.resident > retain_cap; --i) {
+                    let_native_device.release(let_native_device.slots[i - 1]);
+                }
+            }
+        }
         let_native_active = false;
     }
     bool make_room(size_t bytes, size_t idle_begin)
@@ -1065,7 +1081,7 @@ struct LetNativeScratch {
         }
         const size_t bytes = n * sizeof(T);
         if(bytes > slot.bytes || slot.bytes > limit - used ||
-           (slot.bytes > (16ULL << 20) && bytes < slot.bytes / 2)) {
+           (slot.bytes > (64ULL << 20) && bytes < slot.bytes / 4)) {
             pool.release(slot);
             /* Later slots contain only data from previous builds. */
             if(!make_room(bytes, next)) {
@@ -1626,6 +1642,27 @@ extern "C" void gpu_let_compact_cover_release(void)
 #endif
 }
 
+static int let_native_trim_above_budget_if_idle(void)
+{
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    if(!let_native_active && !let_send_lease && let_native_device.resident) {
+        const size_t retain_cap = gizmo_device_has_room(1024ULL << 20, 0.5) ? (384ULL << 20)
+                                : gizmo_device_has_room(512ULL << 20, 0.5) ? (128ULL << 20) : 0ULL;
+        if(let_native_device.resident > retain_cap) {
+            int trimmed = 0;
+            for(size_t i = let_native_device.slots.size(); i > 0 && let_native_device.resident > retain_cap; --i) {
+                if(let_native_device.slots[i - 1].ptr) {
+                    let_native_device.release(let_native_device.slots[i - 1]);
+                    trimmed = 1;
+                }
+            }
+            return trimmed;
+        }
+    }
+#endif
+    return 0;
+}
+
 extern "C" int gpu_let_pack_native_trim_device_if_idle(void)
 {
 #if GIZMO_GPU_LET_NATIVE_ENABLED
@@ -1794,6 +1831,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
 #endif
             out->cover_gpu_ok = true;
         }
+        auto *d_cover_aos = buffers.alloc<GpuLetCoverNode>(ncover, "let_native_cover_aos");
         auto *d_top = buffers.alloc<GpuLetTopLeaf>(input.ntop, "let_native_top");
         auto *d_runs = buffers.alloc<GpuLetRun>(input.nruns, "let_native_runs");
         const size_t nrange = ranges_used ? 2 * size_t(input.ntop) - 1 : 0;
@@ -1821,6 +1859,16 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             task_cap = std::min(task_cap, size_t(active_peers) * (size_t(input.live_nodes) + 2 * size_t(input.npart)));
         }
         int capacity = int(std::min(task_cap, (buffers.limit - buffers.used) / sizeof(GpuLetTask)));
+        /* Round task allocation granularity to 262144 tasks (8 MiB) within the budget so
+         * small per-build live_nodes/npart fluctuations reuse the persistent device slot
+         * without hipFree/hipMalloc churn. */
+        constexpr int task_gran = 1 << 18;
+        if(capacity > task_gran) {
+            const int rounded = ((capacity + task_gran - 1) / task_gran) * task_gran;
+            const size_t max_cap_fit = std::min(task_cap, (buffers.limit - buffers.used) / sizeof(GpuLetTask));
+            if(size_t(rounded) <= max_cap_fit) {capacity = rounded;}
+            /* Otherwise keep exact capacity unchanged (never round below exact need bound). */
+        }
         while(capacity && !buffers.can_fit(size_t(capacity) * sizeof(GpuLetTask))) {
             capacity /= 2;
         }
@@ -1854,6 +1902,29 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
                 let_native_upload<LetPinned>(ex, d_cover_int, in->cover_int, int_count);
             }
         }
+        /* Pack field-major cover arrays into 96-byte aligned AoS nodes on device (1.5 cache lines
+         * per divergent BVH visit instead of 12+ strided arrays; bit-identical to field-major). */
+        if(ncover > 0) {
+            if((reinterpret_cast<uintptr_t>(d_cover_aos) & 15ULL) != 0ULL) {return 0;}
+            const size_t stride_c = ncover;
+            Kokkos::parallel_for("gpu_let_pack_cover_aos", LetNativeRange(ex, 0, (int)ncover),
+                KOKKOS_LAMBDA(int i) {
+                    using C = GpuLetCoverLayout;
+                    GpuLetCoverNode node{};
+                    for(int d = 0; d < 3; ++d) {
+                        node.cen[d] = d_cover_real[size_t(C::Center + d) * stride_c + i];
+                        node.half[d] = d_cover_real[size_t(C::Half + d) * stride_c + i];
+                    }
+                    node.max_soft = d_cover_real[size_t(C::MaxSoft) * stride_c + i];
+                    node.min_soft = d_cover_real[size_t(C::MinSoft) * stride_c + i];
+                    node.aold_min = d_cover_real[size_t(C::OldAcc) * stride_c + i];
+                    node.c0 = d_cover_int[size_t(C::Left) * stride_c + i];
+                    node.escape = d_cover_int[size_t(C::Escape) * stride_c + i];
+                    node.has_sink = d_cover_int[size_t(C::HasSink) * stride_c + i];
+                    node._pad = 0;
+                    d_cover_aos[i] = node;
+                });
+        }
         let_build_device_source_ranges(ex, input, d_ranges, in->ranges, source);
         if(direct) {let_prefilter_device_covers(ex, input, d_runs, d_ranges);}
         let_native_upload(ex, d_layout, layout.data(), layout.size());
@@ -1867,7 +1938,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
          * fit in the 32-bit reservation cursor before capacity checks. */
         constexpr uint32_t max_contributors = UINT32_MAX / gpu_let_child_visits;
         if(uint32_t(roots) > max_contributors) {return 0;}
-        GpuLetFrontierSelect select = {input, source, d_tasks, {{}, d_cover_real, d_cover_int, input.ncover},
+        GpuLetFrontierSelect select = {input, source, d_tasks, {d_cover_aos},
                                       d_replay, d_tests, d_diag, &d_frontier[0].count, capacity};
         const int nruns = input.nruns;
         const double t_seed = my_second();
@@ -2137,7 +2208,17 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         let_native_read(ex, &projection_failed, d_failed, 1);
         let_device_wait(ex);
         if(let_native_check_error("gpu_let_place_level") || projection_failed) {return 0;}
-        if(direct) {buffers.keep(d_selections, d_packed_headers, d_failed);}
+        if(direct) {
+            const size_t encode_need = peer.size() * sizeof(LetNativePeerLayout)
+                + (size_t)records + ((size_t)records + 1) * sizeof(uint64_t) + (16ULL << 20);
+            if(buffers.used > buffers.limit ||
+               buffers.limit - buffers.used < encode_need ||
+               let_native_device.resident > buffers.limit ||
+               buffers.limit - let_native_device.resident < encode_need ||
+               !gizmo_device_has_room(encode_need, let_producer_hbm_fraction)) {
+                buffers.keep(d_selections, d_packed_headers, d_failed);
+            }
+        }
         const double t_encode = my_second();
         out->order_s = timediff(t_order, t_encode);
         out->select_s = timediff(t_select, t_encode) - out->cover_gpu_s;

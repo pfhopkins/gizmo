@@ -1288,9 +1288,10 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
 /* Forward import owns this wire pool. */
 static constexpr size_t GX_PLAN_HOST_STAGE_MAX_BYTES = 128ULL * 1024ULL;
 /* Synchronous plan refreshes with pre-allocated pinned host wire buffers (<=64 MiB)
- * can stage up to 4 MiB directly via pinned DMA on discrete GPUs, avoiding MPICH
+ * stage up to 4 MiB directly via pinned DMA on discrete GPUs, avoiding MPICH
  * IPC=0 intra-node NIC loopback on medium CR/transport ghost payloads without
- * touching async GPU-direct RT overlap or allocating extra pinned memory. */
+ * touching async GPU-direct RT overlap. Double-buffered receive slots allocate
+ * up to 4 MiB once on first use (<=8 MiB pinned per wire, never freed mid-run). */
 static constexpr size_t GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES = 4ULL * 1024ULL * 1024ULL;
 struct GxMpiBuffers {
     char *d_send_buf = nullptr;
@@ -1320,6 +1321,18 @@ static int gx_ensure_pin_small(char *&buf, size_t &cap, size_t need, const char 
     if(buf) {gizmo_gpu_free_pinned_host(buf);}
     buf = nb;
     cap = GX_PLAN_HOST_STAGE_MAX_BYTES;
+    return 1;
+}
+
+static int gx_ensure_pin_recv_slot(char *&buf, size_t &cap, size_t need, const char *label)
+{
+    if(need == 0 || need > GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES) {return 0;}
+    if(buf && cap >= need) {return 1;}
+    if(buf) {return 0;} /* never hipHostFree an MPI-registered pinned slot mid-run */
+    char *nb = (char *)gizmo_gpu_alloc_pinned_host(GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES, label);
+    if(!nb) {return 0;}
+    buf = nb;
+    cap = GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES;
     return 1;
 }
 
@@ -6841,7 +6854,7 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
     bool stage_send_pin = discrete_pin_mpi && ns > 0 && send_bytes <= GX_PLAN_HOST_STAGE_MAX_BYTES
         && gx_ensure_pin_small(wire.pin_send_buf, wire.pin_send_cap, send_bytes, "gx_corridor_pin_send") != 0;
     const bool stage_recv_pin = discrete_pin_mpi && nr > 0 && recv_bytes <= GX_PLAN_HOST_STAGE_MAX_BYTES
-        && gx_ensure_pin_small(wire.recv[slot].pin_buf, wire.recv[slot].pin_cap, recv_bytes, "gx_corridor_pin_recv") != 0;
+        && gx_ensure_pin_recv_slot(wire.recv[slot].pin_buf, wire.recv[slot].pin_cap, recv_bytes, "gx_corridor_pin_recv") != 0;
     MPI_Request *requests = wire.reqs.data();
     MPI_Status *statuses = wire.statuses.data();
     int n_req = 0;
@@ -7125,12 +7138,12 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
         const bool slot_pin_recv_elig = gpu_mpi_on && discrete_gpu && use_dev_recv && recv_slot_idx >= 0
                                         && tot_recv > 0 && recv_chunk_n >= tot_recv
-                                        && recv_req_b <= GX_PLAN_HOST_STAGE_MAX_BYTES;
+                                        && recv_req_b <= GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES;
         bool stage_recv_slot_pin = false;
         if(slot_pin_recv_elig) {
-            stage_recv_slot_pin = (gx_ensure_pin_small(wire.recv[recv_slot_idx].pin_buf,
-                                                       wire.recv[recv_slot_idx].pin_cap,
-                                                       recv_req_b, "gx_plan_pin_recv") != 0);
+            stage_recv_slot_pin = (gx_ensure_pin_recv_slot(wire.recv[recv_slot_idx].pin_buf,
+                                                           wire.recv[recv_slot_idx].pin_cap,
+                                                           recv_req_b, "gx_plan_pin_recv") != 0);
         }
         if(&wire == &g_corridor_bufs && gpu_mpi_on) {
             if(tot_send > 0) {

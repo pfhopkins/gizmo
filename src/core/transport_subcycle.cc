@@ -311,6 +311,7 @@ static bool transport_require_host_rows(TransportHostRows site)
 }
 
 static int g_transport_substep_flush_failed = 0;
+static bool g_tsub_inactive_grads_certified = false;
 
 bool transport_subcycle_require_host_rows(void)
 {
@@ -956,6 +957,9 @@ static int transport_subcycle_reuse_kept_topology(void)
             all_ok = 0;
         } else {
             if(use_delta_active) {g_tsub_reuse_diag.delta_act++;} else {g_tsub_reuse_diag.delta_all++;}
+            /* Parked ghost pool is intact (inactive gradients untouched; restore_delta carries
+             * all post-park scalar/CR/RT updates, and sub-0 gradient refresh writes active rows only). */
+            g_tsub_inactive_grads_certified = true;
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
             if(flags[has_halo]) {g_substep_ghosts_compact_only = 1;}
 #elif defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
@@ -969,6 +973,7 @@ static int transport_subcycle_reuse_kept_topology(void)
         if(flags[need_full] && flags[has_halo]) {
             const double full_ref_t0 = my_second();
             if(ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}
+            else {g_tsub_inactive_grads_certified = true;}
             g_tsub_reuse_diag.full_ref += timediff(full_ref_t0, my_second());
         } else {
             const double t1_plan_t0 = my_second();
@@ -1025,6 +1030,7 @@ static int transport_subcycle_reuse_kept_topology(void)
         }
         g_tsub_reuse_diag.t1 += timediff(t1_full_t0, my_second());
         if(!t1_full_ok) {all_ok = 0;}
+        else {g_tsub_inactive_grads_certified = true;}
         /* Certified full-consumer restore for audited MFM CR/MG/gradient-refresh builds:
          * all ghost fields consumed by FIRST, LATER, and gradient refresh are populated. */
         g_substep_ghosts_compact_only = 0;
@@ -1032,6 +1038,7 @@ static int transport_subcycle_reuse_kept_topology(void)
 #else
     if(all_ok && g_kept_topology.parked
        && ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}
+    else if(all_ok) {g_tsub_inactive_grads_certified = true;}
 #endif
     if(!all_ok) {
         transport_subcycle_gpu_finish_setup();
@@ -1168,6 +1175,7 @@ void transport_subcycle_prepare_topology(void)
     cpu_charge(CPU_MISC, measure_time());
     tsub_hbm_mirror_invalidate();
     g_substep_ghosts_compact_only = 0;
+    g_tsub_inactive_grads_certified = false;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     g_tsub_tdt_precomputed_in_restore = 0;
 #endif
@@ -1185,6 +1193,7 @@ void transport_subcycle_prepare_topology(void)
         gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);
         g_tsub_reuse_diag.fresh += timediff(fresh_t0, my_second());
 #endif
+        g_tsub_inactive_grads_certified = (gizmo_controlled_stop_local_reason() == NULL);
     }
     g_tsub_topo_diag.symlist += timediff(topo_start, my_second());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -1204,6 +1213,7 @@ void transport_subcycle_finish_topology(void)
     transport_substep_kick_inplace_gpu_invalidate();
 #endif
     tsub_hbm_mirror_invalidate();
+    g_tsub_inactive_grads_certified = false;
     g_transport_pair_starts.clear();
     hydro_substep_dev_cache_clear_uploaded_csr();
     transport_release_symmetric_list();
@@ -1971,6 +1981,7 @@ static void transport_substep_rebuild_topology(void)
     transport_substep_async_drain("transport_substep_rebuild_topology");
     tsub_hbm_mirror_invalidate();
     g_substep_ghosts_compact_only = 0;
+    g_tsub_inactive_grads_certified = false;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     g_tsub_tdt_precomputed_in_restore = 0;
 #endif
@@ -1988,6 +1999,7 @@ static void transport_substep_rebuild_topology(void)
     transport_substep_cache_release();   /* drains the last reader of the borrowed CSR */
     g_substep_run_on_host = run_on_host;  /* re-import keeps the original active rows */
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
+    g_tsub_inactive_grads_certified = (gizmo_controlled_stop_local_reason() == NULL);
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
 }
 
@@ -3019,8 +3031,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                     grad_refreshed = ghost_refresh_values_compact_filtered(&gradient_record, transport_level_ghost_filter, &fctx);
                 }
             } else {
+                const int grad_corridor_range = g_tsub_inactive_grads_certified
+                    ? GHOST_CORRIDOR_ACTIVE_GAS : GHOST_CORRIDOR_ALL_GAS;
                 if(transport_sub != 0 ||
-                   !ghost_corridor_plan_run(&gradient_record, GHOST_CORRIDOR_ALL_GAS)) {
+                   !ghost_corridor_plan_run(&gradient_record, grad_corridor_range)) {
                     transport_substep_async_drain("tsub_grad_compact_fb");
                     grad_refreshed = ghost_refresh_values_compact(&gradient_record);
                 }
