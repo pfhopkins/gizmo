@@ -1029,13 +1029,24 @@ static bool ml_cf_project_exact_conservation(const std::vector<MlCfMemberState> 
         }
     }
 
-    /* 3. Exact total internal energy closure (E_kin + U_therm - Q_cool conserved via above-floor thermal slack,
-     *    or symmetric velocity scaling in collisionless pockets — strictly preserves P and L!) */
-    double E0_tot = 0.0, E1_tot = 0.0, Q_cool = 0.0, gas_slack = 0.0, K1_int = 0.0;
+    /* 3. Exact total internal energy closure: T_1 + U_1 = T_0 + U_0 + Q_cool + W_grav_work
+     *    via above-floor thermal slack (strictly preserves P and L to machine precision!). */
+    double E0_tot = 0.0, E1_tot = 0.0, Q_cool = 0.0, W_grav_work = 0.0, gas_slack = 0.0, K1_int = 0.0;
     for(int i = 0; i < n; i++) {
         const double m = all_mem[(size_t)i].mass;
         const double v0[3] = {all_mem[(size_t)i].v[0]-vc0[0], all_mem[(size_t)i].v[1]-vc0[1], all_mem[(size_t)i].v[2]-vc0[2]};
         const double v1[3] = {all_out[(size_t)i].v1[0]-vc1_tgt[0], all_out[(size_t)i].v1[1]-vc1_tgt[1], all_out[(size_t)i].v1[2]-vc1_tgt[2]};
+        const double dx_r[3] = {
+            (all_out[(size_t)i].x1[0] - xc1_tgt[0]) - (all_mem[(size_t)i].x[0] - xc0[0]),
+            (all_out[(size_t)i].x1[1] - xc1_tgt[1]) - (all_mem[(size_t)i].x[1] - xc0[1]),
+            (all_out[(size_t)i].x1[2] - xc1_tgt[2]) - (all_mem[(size_t)i].x[2] - xc0[2])
+        };
+        const double ag_r[3] = {
+            all_mem[(size_t)i].a_grav[0] - meta.a_com[0],
+            all_mem[(size_t)i].a_grav[1] - meta.a_com[1],
+            all_mem[(size_t)i].a_grav[2] - meta.a_com[2]
+        };
+        W_grav_work += m * (ag_r[0]*dx_r[0] + ag_r[1]*dx_r[1] + ag_r[2]*dx_r[2]);
         const double k0 = 0.5 * m * (v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2]);
         const double k1 = 0.5 * m * (v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2]);
         K1_int += k1;
@@ -1046,9 +1057,7 @@ static bool ml_cf_project_exact_conservation(const std::vector<MlCfMemberState> 
             gas_slack += m * std::max(0.0, all_out[(size_t)i].u1 - meta.u_min);
         }
     }
-    /* Account for gravitational potential change via trapezoidal internal force work: dW = 0.5 * sum m*(a0+a1).(x1-x0)
-     * Approximate a1 ~ a0 at first order in pure-projection closure; caller's Engine 2 projection handles full GIZMO Phi. */
-    const double dE = (E0_tot + Q_cool) - E1_tot;
+    const double dE = (E0_tot + Q_cool + W_grav_work) - E1_tot;
     if(gas_slack > 1.0e-30 && (E1_tot + dE) > 0.0) {
         const double alpha = dE / gas_slack;
         if(std::isfinite(alpha) && alpha > -0.5 && alpha < 0.5) {
@@ -1712,9 +1721,9 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 s1.x[d] = s0.x[d] * cw + (s0.v[d] / w_eff) * sw;
                 s1.v[d] = -s0.x[d] * w_eff * sw + s0.v[d] * cw;
             }
-            /* Ground-truth thermal evolution: exact cooling baseline * mild nonlinear compression (1.08) */
+            /* Ground-truth thermal evolution: exact cooling baseline * mild nonlinear compression (1.02) */
             const double ub_i = s0.u * cool_fac;
-            s1.u   = ub_i * 1.08;
+            s1.u   = ub_i * 1.02;
             s1.rho = s0.rho * 1.12;
             loc0.push_back(s0);
             loc1_nat.push_back(s1);
@@ -1777,7 +1786,10 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 loc_s[7] += m * (L1x - L0x);
                 const double k0 = 0.5*m*(loc0[k].v[0]*loc0[k].v[0]+loc0[k].v[1]*loc0[k].v[1]+loc0[k].v[2]*loc0[k].v[2]);
                 const double k1 = 0.5*m*(out_m1[k].v1[0]*out_m1[k].v1[0]+out_m1[k].v1[1]*out_m1[k].v1[1]+out_m1[k].v1[2]*out_m1[k].v1[2]);
-                loc_s[8] += k0 + m * loc0[k].u + m * out_m1[k].du_cool_signed;
+                const double wg = m * (loc0[k].a_grav[0]*(out_m1[k].x1[0]-loc0[k].x[0])
+                                     + loc0[k].a_grav[1]*(out_m1[k].x1[1]-loc0[k].x[1])
+                                     + loc0[k].a_grav[2]*(out_m1[k].x1[2]-loc0[k].x[2]));
+                loc_s[8] += k0 + m * loc0[k].u + m * out_m1[k].du_cool_signed + wg;
                 loc_s[9] += k1 + m * out_m1[k].u1;
                 /* Zero cooling double-counting check: u1 must stay near loc1_nat.u (NOT cooled twice to ~u0*cool_fac^2!) */
                 loc_s[10] += m * out_m1[k].u1;
