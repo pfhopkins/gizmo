@@ -1882,6 +1882,7 @@ void cr_implicit_schur_reset_stats(void)
 
 void cr_implicit_schur_finalize(void)
 {
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
     if(g_cr_imp_stats.tsub_calls > 0ULL && ThisTask == 0) {
         fprintf(stdout,
                 "CR_IMPLICIT_SCHUR summary: calls=%llu tsub_calls=%llu vetoes=%llu pcg_iters=%llu sum_pcg=%llu max_rel_res=%.3e eval_ms=%.2f\n",
@@ -1893,6 +1894,7 @@ void cr_implicit_schur_finalize(void)
                 g_cr_imp_stats.max_rel_res_seen,
                 g_cr_imp_stats.eval_ms);
     }
+#endif
     if(g_cr_imp_ws) {
         g_cr_imp_ws->release();
         delete g_cr_imp_ws;
@@ -2614,8 +2616,10 @@ bool cr_implicit_try_transport_subcycle_step(bool (*skip_cell_fn)(int))
     (void)skip_cell_fn;
     return false;
 #else
-    /* O(1) fast-reject before touching GPU state or scanning any particles on large/tiny-N steps */
-    if(All.Transport_Subcycle_N <= 1 || All.TotN_gas <= 0 || All.TotN_gas > (long long)CR_IMP_MAX_CORE) {
+    /* O(1) fast-reject before touching GPU state or scanning any particles on large/tiny-N
+     * or comoving steps (matching rt_implicit_schur until dedicated comoving subcycle gate). */
+    if(All.Transport_Subcycle_N <= 1 || All.ComovingIntegrationOn != 0 ||
+       All.TotN_gas <= 0 || All.TotN_gas > (long long)CR_IMP_MAX_CORE) {
         return false;
     }
 
