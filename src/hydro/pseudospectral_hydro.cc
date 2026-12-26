@@ -477,12 +477,9 @@ bool gather_global_fields_from_particles(
     try {
         counts.assign(static_cast<size_t>(NTask), 0);
         displs.assign(static_cast<size_t>(NTask), 0);
-    } catch (const std::exception &e) {
-        local_err = 1;
-        err_msg = e.what();
     } catch (...) {
         local_err = 1;
-        err_msg = "unknown exception allocating gather count arrays";
+        err_msg = "failed allocating gather count arrays";
     }
     if (!collective_check_exception(local_err, err_msg, 918204, "pseudospectral_gather:counts")) {
         return false;
@@ -926,12 +923,9 @@ void gizmo_pseudospectral_init(void)
         try {
             counts.assign(static_cast<size_t>(NTask), 0);
             displs.assign(static_cast<size_t>(NTask), 0);
-        } catch (const std::exception &e) {
-            local_err = 1;
-            err_msg = e.what();
         } catch (...) {
             local_err = 1;
-            err_msg = "unknown exception allocating axis-scan count arrays";
+            err_msg = "failed allocating axis-scan count arrays";
         }
         if (!collective_check_exception(local_err, err_msg, 918207, "pseudospectral_init:axis_counts")) {
             return;

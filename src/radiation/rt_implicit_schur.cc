@@ -109,6 +109,9 @@ struct RtImpPairLocal {
     MyDouble Mass;
     MyDouble Density;
     MyFloat  ConditionNumber;
+#if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+    int      CompositionType;
+#endif
     Vec3<MyDouble> Vel;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     Vec3<MyDouble> ParticleVel;
@@ -544,6 +547,9 @@ void rt_pack_pair_local(int i, const struct particle_data *P_sub,
     loc.Mass = P_sub[i].Mass;
     loc.Density = C_sub[i].Density;
     loc.ConditionNumber = C_sub[i].ConditionNumber;
+#if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+    loc.CompositionType = C_sub[i].CompositionType;
+#endif
     loc.Vel = rt_make_vec3<MyDouble>(C_sub[i].VelPred[0], C_sub[i].VelPred[1], C_sub[i].VelPred[2]);
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     loc.ParticleVel = rt_make_vec3<MyDouble>(P_sub[i].Vel[0], P_sub[i].Vel[1], P_sub[i].Vel[2]);
@@ -2774,7 +2780,12 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
 
     const int n_tot = n_core_glob + n_ghost_glob;
     RtImpDevWs &ws = g_rt_imp_ctx.ws;
-    int ws_ok_loc = ws.ensure_cells(n_core_glob, n_tot, n_src_glob) ? 1 : 0;
+    int ws_ok_loc = 0;
+    try {
+        ws_ok_loc = ws.ensure_cells(n_core_glob, n_tot, n_src_glob) ? 1 : 0;
+    } catch(...) {
+        ws_ok_loc = 0;
+    }
     int ws_ok_glob = 0;
     MPI_Allreduce(&ws_ok_loc, &ws_ok_glob, 1, MPI_INT, MPI_LAND, comm);
     if(!ws_ok_glob) {return false;}
@@ -3157,7 +3168,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
 #endif
         res_out.u_new[(size_t)g_slot]      = (double)h_C[i].InternalEnergy;
         res_out.du_rt_cool[(size_t)g_slot] = (double)h_C[i].InternalEnergy - u_open[(size_t)i];
-#ifdef COOLING
+#if defined(COOLING) || defined(RT_CHEM_PHOTOION)
         res_out.ne_new[(size_t)g_slot] = (double)h_C[i].Ne;
         res_out.hi_new[(size_t)g_slot] = (double)h_C[i].HI;
 #endif
@@ -3203,7 +3214,7 @@ bool rt_implicit_try_transport_subcycle_step(bool *did_cooling_out,
                                              bool (*skip_cell_fn)(int))
 {
     if(did_cooling_out) {*did_cooling_out = false;}
-#if !defined(RT_IMPLICIT_SCHUR) || !defined(TRANSPORT_SUBCYCLE) || defined(COSMIC_RAY_FLUID) || (defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY)) || (defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))))
+#if !defined(RT_IMPLICIT_SCHUR) || !defined(TRANSPORT_SUBCYCLE) || defined(BOX_SHEARING) || defined(COSMIC_RAY_FLUID) || (defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY)) || (defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))))
     (void)skip_cell_fn;
     return false;
 #else
@@ -3400,8 +3411,8 @@ bool rt_implicit_apply_region_commit(const int *p_idx, int ng,
                                   double m_gas_committed_glob,
                                   const double *e_rad_committed_glob)
 {
-    if(ng <= 0) {return true;}
-    if(!p_idx) {return false;}
+    if(ng <= 0 && !(rt_res != nullptr && rt_res->valid && !rt_res->ext_ghost_idx.empty())) {return true;}
+    if(ng > 0 && !p_idx) {return false;}
 
 #if defined(RT_EVOLVE_ENERGY)
     const bool has_rt = (rt_res != nullptr && rt_res->valid && rt_res->n_local_gas == ng &&

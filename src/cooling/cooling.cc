@@ -8799,14 +8799,14 @@ bool rt_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_su
                     if(isfinite(ti_d) && ti_d >= 1.0 && ti_d < (double)TIMEBASE) {
                         d_P_sub[i].dt_step = (integertime)(ti_d + 0.5);
                     } else {
-                        d_fail_flag[0] = 1;
+                        Kokkos::atomic_store(&d_fail_flag[0], 1);
                         return;
                     }
                 }
                 int cell_fail = 0;
                 do_the_cooling_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub, probe_flag, &cell_fail);
                 d_P_sub[i].dt_step = saved_dt_step;
-                if(cell_fail) {d_fail_flag[0] = 1;}
+                if(cell_fail) {Kokkos::atomic_store(&d_fail_flag[0], 1);}
             });
         Kokkos::deep_copy(hf, df);
     } catch(...) {
