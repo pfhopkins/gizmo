@@ -713,8 +713,8 @@ static inline bool cf_build_window_frame(int64_t ti_beg, int64_t ti_end,
     }
     if(!(All.TimeBegin > 0.0) || !(dti > 0.0) || dti > 0.005) {return false;}
     const double a0 = (double)All.TimeBegin * std::exp((double)ti_beg * All.Timebase_interval);
-    const double dtd = get_drift_factor((integertime)ti_beg, (integertime)ti_end);
-    const double dtg = get_gravkick_factor((integertime)ti_beg, (integertime)ti_end);
+    const double dtd = get_drift_factor_undilated((integertime)ti_beg, (integertime)ti_end);
+    const double dtg = get_gravkick_factor((integertime)ti_beg, (integertime)ti_end, -1, 0);
     return cwf.init_comoving(a0, dti, dtd, dtg, [](double a) {return (double)hubble_function(a);});
 }
 
@@ -736,8 +736,8 @@ static inline void cf_pocket_com_pos_at_ti(const CfPocketCtx &pc, int64_t ti_now
         double vc_tmp[3] = {0.0, 0.0, 0.0};
         cwf_el.advance_com(pc.open_x_c0, pc.open_v_c0, pc.open_g_c0, xc_out, vc_tmp);
     } else {
-        const double dtd = get_drift_factor((integertime)pc.open_ti_beg, (integertime)ti_now);
-        const double dtg = get_gravkick_factor((integertime)pc.open_ti_beg, (integertime)ti_now);
+        const double dtd = get_drift_factor_undilated((integertime)pc.open_ti_beg, (integertime)ti_now);
+        const double dtg = get_gravkick_factor((integertime)pc.open_ti_beg, (integertime)ti_now, -1, 0);
         for(int d = 0; d < 3; d++) {
             xc_out[d] = pc.open_x_c0[d] + pc.open_v_c0[d] * dtd + 0.5 * pc.open_g_c0[d] * dtg * dtd;
         }
@@ -1738,7 +1738,7 @@ struct CfSpatialGrid {
         const int64_t dti = (int64_t)All.Ti_Current - ti_built;
         if(dti <= 0 || !(v_max_loc > 0.0)) {return 0.0;}
         if(All.ComovingIntegrationOn != 0) {
-            const double dtd = get_drift_factor((integertime)ti_built, (integertime)All.Ti_Current);
+            const double dtd = get_drift_factor_undilated((integertime)ti_built, (integertime)All.Ti_Current);
             return (dtd > 0.0 && std::isfinite(dtd)) ? (v_max_loc * dtd) : 0.0;
         }
         return v_max_loc * (double)dti * All.Timebase_interval;
