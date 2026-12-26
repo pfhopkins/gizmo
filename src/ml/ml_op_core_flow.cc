@@ -1102,8 +1102,8 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_k.arch.layers[1]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_k.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
     sp_k.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.5, 1.0, 0.0};
-    sp_k.opt                  = {ML_OPT_ADAM, 0.012, 1.0e-4, 10.0};
-    sp_k.gate                 = {0.20, 0.45, 1.20, 0.1, 0.10};
+    sp_k.opt                  = {ML_OPT_ADAM, 0.015, 1.0e-4, 10.0};
+    sp_k.gate                 = {0.35, 0.70, 1.80, 0.1, 0.10};
 
     /* 2. cf_thermo_3d: 10 -> 16 -> 16 -> 2 (482 params, stride = 13 <= 16) */
     MlOperatorSpec sp_t{};
@@ -1121,8 +1121,8 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_t.arch.layers[1]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_t.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
     sp_t.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.5, 1.0, 0.0};
-    sp_t.opt                  = {ML_OPT_ADAM, 0.012, 1.0e-4, 10.0};
-    sp_t.gate                 = {0.20, 0.45, 1.20, 0.1, 0.10};
+    sp_t.opt                  = {ML_OPT_ADAM, 0.015, 1.0e-4, 10.0};
+    sp_t.gate                 = {0.35, 0.70, 1.80, 0.1, 0.10};
 
     g_cf_ctx.op_kin    = ml_engine_register_operator(sp_k, false);
     g_cf_ctx.op_thermo = ml_engine_register_operator(sp_t, false);
@@ -1380,8 +1380,8 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             MlDagRequest dreq{};
             dreq.topology_epoch = topo_epoch;
             dreq.split_seed     = g_cf_ctx.next_seed++;
-            dreq.total_steps    = 350;
-            dreq.quantum_steps  = 25;
+            dreq.total_steps    = 160;
+            dreq.quantum_steps  = 8;
             dreq.priority       = 3.0;
             dreq.warm_start     = 0;
             dreq.local_only     = 0;

@@ -5522,6 +5522,7 @@ void ml_superstep_handle_unexpected_wakeup(int idx_p)
 void ml_superstep_intercept_core_wakeups(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    ml_ss_mp_coord::cf_intercept_core_wakeups();
     if(!g_ss_ctx.window_open) {return;}
     struct WokenMember { MlParticleKey key; int flag; };
     std::vector<WokenMember> woken_local;

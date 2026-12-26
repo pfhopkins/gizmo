@@ -66,6 +66,7 @@ struct CfPocketCtx {
 
     /* Calibration burst snapshot for SSOT cooling baseline (Codex P0-B3) */
     int64_t                      cal_ti_beg = 0;
+    int                          cal_wait_countdown = 0;
     std::vector<MlCfMemberState> cal_open_states;
 
     /* Telemetry */
@@ -420,9 +421,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
             }
 #endif
-            (void)ml_op_core_flow_finish_calibration_async(
+            if(ml_op_core_flow_finish_calibration_async(
                 MPI_COMM_WORLD, r, topo_ep, dt_actual, end_loc.data(), (int)end_loc.size(),
-                pc.meta.has_gas ? cal_ub.data() : nullptr);
+                pc.meta.has_gas ? cal_ub.data() : nullptr)) {
+                /* Give Engine 1's async DAG clean idle cycles to train & collectively publish
+                 * before ever attempting a redundant re-calibration! */
+                pc.cal_wait_countdown = 48;
+            }
             pc.cal_open_states.clear();
         }
     }
@@ -634,18 +639,24 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
 
         /* Mode 1: if Engine 1 core-flow operators are not yet published for this cal_epoch,
-         * initiate a native calibration burst (async DAG training on idle cycles!) */
+         * wait while an async DAG is already in flight, otherwise initiate a compact 4-step
+         * native calibration burst (async DAG training on idle cycles!) */
         if(mode == 1 && !ml_op_core_flow_is_ready(r, pc.cal_epoch, pm.has_gas != 0)) {
+            if(pc.cal_wait_countdown > 0) {
+                pc.cal_wait_countdown--;
+                continue;
+            }
             pc.meta            = pm;
             pc.cal_ti_beg      = (int64_t)All.Ti_Current;
             pc.cal_open_states = loc_states;
-            const int b_cal = std::min(b_cut, glob_min_in + 4);
+            const int b_cal = std::min(b_cut, glob_min_in + 2);
             (void)ml_op_core_flow_begin_calibration(
                 MPI_COMM_WORLD, r, pc.cal_epoch,
                 (int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cal),
                 pm, loc_states.data(), (int)loc_states.size());
             continue;
         }
+        pc.cal_wait_countdown = 0;
 
         /* Compute SSOT cooling baseline if COOLING && !RADTRANSFER (zero cooling double-counting!) */
         std::vector<double> loc_ub(loc_idx.size(), -1.0), loc_duc(loc_idx.size(), 0.0);
@@ -791,6 +802,56 @@ static void cf_before_discrete_event(int event_kind)
             (void)cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr);
         }
         cf_clear_pocket_flags(&pc, /*clear_closing=*/(event_kind != ML_SS_EVENT_LOCAL_FB), /*clear_cooling=*/true);
+        gpu_particles_arena_invalidate();
+        reconstruct_timebins();
+        make_list_of_active_particles();
+#ifndef SELFGRAVITY_OFF
+        TreeReconstructFlag = 1;
+        gpu_step_sidx_invalidate();
+#endif
+    }
+}
+
+static void cf_intercept_core_wakeups(void)
+{
+    if(g_cf_open_count == 0) {return;}
+    bool any_rb = false;
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        CfPocketCtx &pc = g_cf_pockets[r];
+        if(!pc.window_open) {continue;}
+        int loc_wk = 0;
+        for(int i : pc.member_indices) {
+            if(i >= 0 && i < NumPart && P[i].wakeup != 0) {
+#ifndef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+                if(P[i].Type != 0) {continue;}
+#endif
+                loc_wk = 1;
+                P[i].wakeup = 0;
+                if(WakeupDirty) {WakeupDirty[i] = 0;}
+            }
+        }
+        int glob_wk = 0;
+        MPI_Allreduce(&loc_wk, &glob_wk, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(!glob_wk) {continue;}
+        pc.stat_ev_interrupted++;
+        if(pc.mode == 1) {
+            ml_deploy_signal_interrupt(pc.region_id, ML_DEPLOY_INT_HYDRO_FLUX);
+            uint64_t gint = 0ULL;
+            (void)ml_deploy_poll_interrupt_or_commit(MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
+        } else {
+            (void)cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr);
+        }
+        cf_clear_pocket_flags(&pc, /*clear_closing=*/true, /*clear_cooling=*/true);
+        any_rb = true;
+    }
+    if(any_rb) {
+        if(NeedToWakeupParticles_local) {
+            int still_ext = 0;
+            for(int i = 0; i < NumPart; i++) {
+                if(P[i].wakeup != 0) {still_ext = 1; break;}
+            }
+            NeedToWakeupParticles_local = still_ext;
+        }
         gpu_particles_arena_invalidate();
         reconstruct_timebins();
         make_list_of_active_particles();
