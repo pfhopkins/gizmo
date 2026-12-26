@@ -57,6 +57,7 @@ struct MlCfMemberState {
     double rho       = 0.0;
     double u         = 0.0;
     double h         = 0.0;
+    double eps_grav  = 0.0; /* gravitational Plummer-equivalent softening (ForceSoftening_KernelRadius/2.8); <=0 falls back to h */
     double dtu_hyd   = 0.0;
     double cs        = 0.0;
     double Z_met     = 0.0;
@@ -133,10 +134,13 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
                                         const double *loc_u_base_opt,
                                         const double *loc_duc_opt,
                                         MlCfMemberOut *loc_out,
-                                        double *eval_ms_out = nullptr);
+                                        double *eval_ms_out = nullptr,
+                                        double *abs_alpha_out = nullptr);
 
 void ml_op_core_flow_get_stats(uint64_t *calls, uint64_t *cals, uint64_t *async_subs,
-                               double *train_ms, double *eval_ms);
+                               double *train_ms, double *eval_ms,
+                               double *max_alpha_out = nullptr,
+                               double *sum_alpha_out = nullptr);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool ml_op_core_flow_self_test_all(MPI_Comm comm);

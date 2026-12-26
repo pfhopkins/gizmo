@@ -68,6 +68,9 @@ struct CfPocketCtx {
     int64_t                      cal_ti_beg = 0;
     int                          cal_attempts = 0;
     double                       last_eval_ms = 0.01;
+    double                       pending_abs_alpha = 0.0;
+    double                       cum_abs_alpha = 0.0;
+    double                       max_abs_alpha = 0.0;
     int                          last_jump_bins = 2;
     std::vector<MlCfMemberState> cal_open_states;
 
@@ -78,6 +81,8 @@ struct CfPocketCtx {
     uint64_t stat_ev_bypassed    = 0ULL;
     uint64_t stat_ev_interrupted = 0ULL;
     uint64_t stat_promoted       = 0ULL;
+    uint64_t stat_alpha_vetoes   = 0ULL;
+    double   stat_reject_eval_ms = 0.0;
     int      stat_max_jump       = 0;
 };
 
@@ -177,8 +182,9 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
         ;
         ms.a_hyd[d]  = (P[i].Type == 0) ? (double)CellP[i].HydroAccel[d] : 0.0;
     }
-    ms.mass = (double)P[i].Mass;
-    ms.h    = std::max(1.0e-12, (double)P[i].Get_Particle_Size());
+    ms.mass     = (double)P[i].Mass;
+    ms.h        = std::max(1.0e-12, (double)P[i].Get_Particle_Size());
+    ms.eps_grav = std::max(1.0e-12, (double)ForceSoftening_KernelRadius(i) / 2.8);
     const int tb = (act_bin_by_p && act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
     ms.dt_loc = (tb > 0) ? ((double)(1LL << tb) * All.Timebase_interval) : All.Timebase_interval;
     if(P[i].Type == 0) {
@@ -382,19 +388,21 @@ static bool cf_register_deploy_regions(int mode)
 }
 
 /* Drift-padded 32^3 intrusive spatial grid for local range queries:
- * Built on topology/layout epoch change (topo_ep or NumPart) or when upper-bound inactive
- * particle drift exceeds one cell width. Between rebuilds, active particles are relinked
- * incrementally and queries pad radius by max_drift so drifted inactive particles are never missed. */
+ * Built on topology/layout epoch change, step-skip, discrete-event/wakeup invalidation, or when
+ * upper-bound inactive particle drift exceeds one cell width. Between rebuilds, active particles
+ * are relinked incrementally every step and queries pad radius by max_drift. */
 struct CfSpatialGrid {
     static constexpr int G = 32;
     static constexpr int NC = G * G * G;
-    uint64_t  built_topo_ep = 0ULL;
-    int       built_n       = -1;
-    int64_t   ti_built      = 0;
-    double    v_max_loc     = 0.0;
-    double    cell_w_min    = 1.0;
-    double    gmin[3]       = {0.0, 0.0, 0.0};
-    double    inv_w[3]      = {1.0, 1.0, 1.0};
+    uint64_t  built_topo_ep  = 0ULL;
+    int       built_n        = -1;
+    int64_t   ti_built       = 0;
+    long long last_sync_step = -1;
+    bool      force_rebuild  = true;
+    double    v_max_loc      = 0.0;
+    double    cell_w_min     = 1.0;
+    double    gmin[3]        = {0.0, 0.0, 0.0};
+    double    inv_w[3]       = {1.0, 1.0, 1.0};
     std::vector<int> head;
     std::vector<int> prev;
     std::vector<int> next;
@@ -440,17 +448,23 @@ struct CfSpatialGrid {
 
     void sync_active(uint64_t topo_ep, int n_act)
     {
-        const bool need_rebuild = (topo_ep != built_topo_ep) || (NumPart != built_n) ||
-                                  ((int)head.size() != NC) || (current_max_drift() > cell_w_min);
+        const long long cur_step = (long long)All.NumCurrentTiStep;
+        const bool step_skipped  = (last_sync_step < 0) ||
+                                   (cur_step != last_sync_step && cur_step != last_sync_step + 1);
+        const bool need_rebuild  = force_rebuild || step_skipped ||
+                                   (topo_ep != built_topo_ep) || (NumPart != built_n) ||
+                                   ((int)head.size() != NC) || (current_max_drift() > cell_w_min);
         if(need_rebuild) {
             head.assign((size_t)NC, -1);
             prev.assign((size_t)std::max(0, NumPart), -1);
             next.assign((size_t)std::max(0, NumPart), -1);
             cell.assign((size_t)std::max(0, NumPart), -1);
-            built_topo_ep = topo_ep;
-            built_n       = NumPart;
-            ti_built      = (int64_t)All.Ti_Current;
-            v_max_loc     = 0.0;
+            built_topo_ep  = topo_ep;
+            built_n        = NumPart;
+            ti_built       = (int64_t)All.Ti_Current;
+            last_sync_step = cur_step;
+            force_rebuild  = false;
+            v_max_loc      = 0.0;
             if(NumPart <= 0) {return;}
 #ifdef BOX_PERIODIC
             gmin[0] = 0.0; gmin[1] = 0.0; gmin[2] = 0.0;
@@ -492,8 +506,11 @@ struct CfSpatialGrid {
             return;
         }
         /* Incremental O(N_active) relink for active particles whose bucket changed */
-        for(int k = 0; k < n_act; k++) {
-            relink_one(ActiveParticleList[(size_t)k]);
+        if(cur_step != last_sync_step) {
+            for(int k = 0; k < n_act; k++) {
+                relink_one(ActiveParticleList[(size_t)k]);
+            }
+            last_sync_step = cur_step;
         }
     }
 
@@ -539,6 +556,19 @@ struct CfSpatialGrid {
 };
 
 static CfSpatialGrid g_cf_spatial_grid;
+
+static void cf_spatial_grid_invalidate(void)
+{
+    g_cf_spatial_grid.force_rebuild = true;
+}
+
+static void cf_spatial_grid_sync_active(int n_act)
+{
+    long long dc = 0, rr = 0;
+    ghost_exchange_topology_stamp(&dc, &rr);
+    const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
+    g_cf_spatial_grid.sync_active(topo_ep, n_act);
+}
 
 static void cf_spatial_grid_relink_members(const std::vector<int> &indices)
 {
@@ -902,21 +932,30 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         const auto t_prop_loop0 = std::chrono::steady_clock::now();
         bool prop_ok = false;
+        bool hit_alpha_budget = false;
+        double accepted_abs_alpha = 0.0;
         int b_try = b_cut;
         double dt_try = dt_w;
         for(int attempt = 0; attempt < 5 && b_try >= glob_min_in + 2; attempt++) {
             dt_try = (double)(1LL << b_try) * All.Timebase_interval;
             eval_cool_baseline(dt_try);
-            double ev_ms_try = 0.0;
+            double ev_ms_try = 0.0, abs_a_try = 0.0;
             const bool ok_try = ml_op_core_flow_propose_collective(
                 MPI_COMM_WORLD, mode, pm, dt_try,
                 loc_states.data(), (int)loc_states.size(),
                 pm.has_gas ? loc_ub.data() : nullptr,
                 pm.has_gas ? loc_duc.data() : nullptr,
-                pc.proposed_out.data(), &ev_ms_try);
+                pc.proposed_out.data(), &ev_ms_try, &abs_a_try);
             if(ok_try) {
-                prop_ok = true;
-                break;
+                /* Per-pocket cumulative energy-rescale budget: fail closed if cumulative |alpha| > 0.50 */
+                if(pc.cum_abs_alpha + abs_a_try > 0.50) {
+                    hit_alpha_budget = true;
+                    pc.stat_alpha_vetoes++;
+                } else {
+                    prop_ok = true;
+                    accepted_abs_alpha = abs_a_try;
+                    break;
+                }
             }
             b_try--;
         }
@@ -924,15 +963,21 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             std::chrono::steady_clock::now() - t_prop_loop0).count();
         if(!prop_ok) {
             pc.stat_rejected++;
+            pc.stat_reject_eval_ms += ev_ms_tot;
+            if(hit_alpha_budget && mode == 1) {
+                pc.cal_epoch++;
+                pc.cum_abs_alpha = 0.0;
+            }
             continue;
         }
-        b_cut             = b_try;
-        dt_w              = dt_try;
-        pc.open_dt_phys   = dt_w;
-        pc.open_ti_beg    = (int64_t)All.Ti_Current;
-        pc.open_ti_end    = (int64_t)All.Ti_Current + (1LL << b_cut);
-        pc.last_eval_ms   = ev_ms_tot;
-        pc.last_jump_bins = b_cut - glob_min_in;
+        b_cut                = b_try;
+        dt_w                 = dt_try;
+        pc.open_dt_phys      = dt_w;
+        pc.open_ti_beg       = (int64_t)All.Ti_Current;
+        pc.open_ti_end       = (int64_t)All.Ti_Current + (1LL << b_cut);
+        pc.last_eval_ms      = ev_ms_tot;
+        pc.pending_abs_alpha = accepted_abs_alpha;
+        pc.last_jump_bins    = b_cut - glob_min_in;
 
         if(mode == 1) {
             MlDeployRegionStatus st{};
@@ -979,6 +1024,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.pending_b_cut = b_cut;
         if(pc.is_inflight.size()     < (size_t)NumPart) {pc.is_inflight.resize((size_t)NumPart, 0u);}
         if(pc.is_opening_supp.size() < (size_t)NumPart) {pc.is_opening_supp.resize((size_t)NumPart, 0u);}
+        if(committed) {
+            pc.cum_abs_alpha += pc.pending_abs_alpha;
+            if(pc.pending_abs_alpha > pc.max_abs_alpha) {pc.max_abs_alpha = pc.pending_abs_alpha;}
+        }
         if(pc.is_closing_supp.size() < (size_t)NumPart) {pc.is_closing_supp.resize((size_t)NumPart, 0u);}
         if(pc.is_cooling_supp.size() < (size_t)NumPart) {pc.is_cooling_supp.resize((size_t)NumPart, 0u);}
         for(int idx : pc.member_indices) {
@@ -1001,6 +1050,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
  * pocket(s) while leaving all other open pockets completely undisturbed! */
 static void cf_before_discrete_event(int event_kind)
 {
+    /* Any discrete feedback, accretion, or star-formation event can modify inactive particle
+     * velocities; invalidate the spatial-grid drift bound unconditionally so the next step rebuilds. */
+    if(event_kind != ML_SS_EVENT_RT_INJECT) {cf_spatial_grid_invalidate();}
     if(g_cf_open_count == 0) {return;}
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
@@ -1042,6 +1094,7 @@ static void cf_before_discrete_event(int event_kind)
 
 static void cf_intercept_core_wakeups(void)
 {
+    if(NeedToWakeupParticles_local != 0) {cf_spatial_grid_invalidate();}
     if(g_cf_open_count == 0) {return;}
     bool any_rb = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -1110,6 +1163,10 @@ static void cf_close_due_windows(void)
             } else {
                 pc.stat_rejected++;
             }
+        }
+        if(committed) {
+            pc.cum_abs_alpha += pc.pending_abs_alpha;
+            if(pc.pending_abs_alpha > pc.max_abs_alpha) {pc.max_abs_alpha = pc.pending_abs_alpha;}
         }
         if(pc.is_closing_supp.size() < (size_t)NumPart) {pc.is_closing_supp.resize((size_t)NumPart, 0u);}
         for(int idx : pc.member_indices) {
