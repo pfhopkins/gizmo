@@ -1240,6 +1240,29 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 
 #endif /* GIZMO_TIMESTEP_FUNCTIONS_H */
 
+#ifdef RADTRANSFER
+/* Courant step of the reduced-speed-of-light radiation (M1, ray-grid) in cell p of (comoving) size L_particle */
+static KOKKOS_INLINE_FUNCTION double timestep_radiation_courant(int p, double L_particle,
+                                                               particle_data *pp, gas_cell_data *cell)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    double v_face_mag = 0;
+#if defined(CBE_INTEGRATOR_RADIATION) && !defined(FREEZE_HYDRO)
+    v_face_mag = pp[p].Vel.norm()/All.cf_atime;
+#endif
+    double dt_courant = All.CourantFac * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
+#if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
+    dt_courant = 0.4 * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
+#ifdef SINK_WIND_SPAWN
+    if((cell[p].MaxSignalVel > 0.5*C_LIGHT_CODE_REDUCED) || (pp[p].ID == All.SpawnedWindCellID && pp[p].Type == 0)) {dt_courant *= 0.5;} // be more careful if this is a jet cell or there are transluminal velocities
+#endif
+#endif
+    return dt_courant;
+}
+#endif
+
 /* Include at the assignment entry points only. The rest of the timestep
  * helpers above are used in many unrelated kernels. */
 #if defined(GIZMO_TIMESTEP_ASSIGN_HOST) || (defined(GIZMO_TIMESTEP_ASSIGN_DEVICE) && defined(GIZMO_TIMESTEP_DEVICE_SUPPORTED))
@@ -1351,29 +1374,6 @@ static KOKKOS_INLINE_FUNCTION double timestep_live_dilation(int i, struct partic
 #endif
 }
 
-
-#ifdef RADTRANSFER
-/* Courant step of the reduced-speed-of-light radiation (M1, ray-grid) in cell p of (comoving) size L_particle */
-static KOKKOS_INLINE_FUNCTION double timestep_radiation_courant(int p, double L_particle,
-                                                               particle_data *pp, gas_cell_data *cell)
-{
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-    double v_face_mag = 0;
-#if defined(CBE_INTEGRATOR_RADIATION) && !defined(FREEZE_HYDRO)
-    v_face_mag = pp[p].Vel.norm()/All.cf_atime;
-#endif
-    double dt_courant = All.CourantFac * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
-#if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
-    dt_courant = 0.4 * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
-#ifdef SINK_WIND_SPAWN
-    if((cell[p].MaxSignalVel > 0.5*C_LIGHT_CODE_REDUCED) || (pp[p].ID == All.SpawnedWindCellID && pp[p].Type == 0)) {dt_courant *= 0.5;} // be more careful if this is a jet cell or there are transluminal velocities
-#endif
-#endif
-    return dt_courant;
-}
-#endif
 
 /* the hydro Courant step of gas cell p (comoving size L_particle), at the signal speed csnd = MaxSignalVel / 2 */
 static KOKKOS_INLINE_FUNCTION double timestep_gas_courant(int p, double L_particle,
