@@ -1240,7 +1240,8 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 
 #endif /* GIZMO_TIMESTEP_FUNCTIONS_H */
 
-#ifdef RADTRANSFER
+#if defined(RADTRANSFER) && !defined(GIZMO_TIMESTEP_RADIATION_COURANT_DEFINED)
+#define GIZMO_TIMESTEP_RADIATION_COURANT_DEFINED
 /* Courant step of the reduced-speed-of-light radiation (M1, ray-grid) in cell p of (comoving) size L_particle */
 static KOKKOS_INLINE_FUNCTION double timestep_radiation_courant(int p, double L_particle,
                                                                particle_data *pp, gas_cell_data *cell)
