@@ -53,9 +53,11 @@ struct MlCfPairWorkAcc {
 struct MlCfWorkTorqueAcc {
     double w;
     double dL[3];
+    double dP_hyd[3];
     KOKKOS_INLINE_FUNCTION MlCfWorkTorqueAcc& operator+=(const MlCfWorkTorqueAcc &o) {
-        w     += o.w;
-        dL[0] += o.dL[0]; dL[1] += o.dL[1]; dL[2] += o.dL[2];
+        w         += o.w;
+        dL[0]     += o.dL[0];     dL[1]     += o.dL[1];     dL[2]     += o.dL[2];
+        dP_hyd[0] += o.dP_hyd[0]; dP_hyd[1] += o.dP_hyd[1]; dP_hyd[2] += o.dP_hyd[2];
         return *this;
     }
 };
@@ -71,7 +73,7 @@ struct reduction_identity<ml_cf_detail::MlCfPairWorkAcc> {
 template <>
 struct reduction_identity<ml_cf_detail::MlCfWorkTorqueAcc> {
     KOKKOS_FORCEINLINE_FUNCTION static ml_cf_detail::MlCfWorkTorqueAcc sum() {
-        return {0.0, {0.0, 0.0, 0.0}};
+        return {0.0, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
     }
 };
 } /* namespace Kokkos */
@@ -1044,7 +1046,8 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
                                    const std::vector<double> &r0_com,
                                    const std::vector<double> &r1_com,
                                    const MlCfPocketMeta &meta, double dt_w,
-                                   double &W_work_out, double dL_ext_out[3] = nullptr)
+                                   double &W_work_out, double dL_ext_out[3] = nullptr,
+                                   double dP_hyd_out[3] = nullptr)
 {
     const int n = (int)all_mem.size();
     W_work_out = 0.0;
@@ -1077,7 +1080,7 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
     using TeamMem = typename TeamPol::member_type;
     using PairAcc = ml_cf_detail::MlCfPairWorkAcc;
     using WTAcc   = ml_cf_detail::MlCfWorkTorqueAcc;
-    WTAcc wt_tot{0.0, {0.0, 0.0, 0.0}};
+    WTAcc wt_tot{0.0, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
 
     Kokkos::parallel_reduce("ml_cf_grav_work_exact", TeamPol(n, Kokkos::AUTO),
         KOKKOS_LAMBDA(const TeamMem &tm, WTAcc &wt_acc) {
@@ -1156,10 +1159,16 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
                 if(b_hyd) {
                     const double du_lim_w = 0.5 * ui_safe / ml_cf_fmax(1.0e-30, dt_w);
                     const double du_ext   = ml_cf_clamp(mi.dtu_hyd - pa.du_int, -du_lim_w, du_lim_w);
-                    aex  += (mi.a_hyd[0] - pa.ap_int[0]);
-                    aey  += (mi.a_hyd[1] - pa.ap_int[1]);
-                    aez  += (mi.a_hyd[2] - pa.ap_int[2]);
+                    const double ahx = mi.a_hyd[0] - pa.ap_int[0];
+                    const double ahy = mi.a_hyd[1] - pa.ap_int[1];
+                    const double ahz = mi.a_hyd[2] - pa.ap_int[2];
+                    aex  += ahx;
+                    aey  += ahy;
+                    aez  += ahz;
                     w_du  = m_i * du_ext * dt_w;
+                    wt_acc.dP_hyd[0] += m_i * ahx * dt_w;
+                    wt_acc.dP_hyd[1] += m_i * ahy * dt_w;
+                    wt_acc.dP_hyd[2] += m_i * ahz * dt_w;
                 }
                 const double w_ext = m_i * (aex * drx + aey * dry + aez * drz) + w_du;
                 wt_acc.w     += (-pa.dphi) + w_ext;
@@ -1177,8 +1186,14 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
         dL_ext_out[1] = wt_tot.dL[1];
         dL_ext_out[2] = wt_tot.dL[2];
     }
+    if(dP_hyd_out) {
+        dP_hyd_out[0] = wt_tot.dP_hyd[0];
+        dP_hyd_out[1] = wt_tot.dP_hyd[1];
+        dP_hyd_out[2] = wt_tot.dP_hyd[2];
+    }
     return std::isfinite(wt_tot.w) &&
-           std::isfinite(wt_tot.dL[0]) && std::isfinite(wt_tot.dL[1]) && std::isfinite(wt_tot.dL[2]);
+           std::isfinite(wt_tot.dL[0]) && std::isfinite(wt_tot.dL[1]) && std::isfinite(wt_tot.dL[2]) &&
+           std::isfinite(wt_tot.dP_hyd[0]) && std::isfinite(wt_tot.dP_hyd[1]) && std::isfinite(wt_tot.dP_hyd[2]);
 }
 
 /* Bounded conservation projection on pocket members: preserves COM linear momentum P and
@@ -1228,28 +1243,12 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
     }
     if(!(M_tot > 0.0)) {return false;}
 
-    /* 1. Exact linear momentum & COM position closure (with external COM acceleration a_com) */
-    double xc0[3], vc0[3], xc1_tgt[3], vc1_tgt[3], xc1_cur[3], vc1_cur[3];
-    for(int d = 0; d < 3; d++) {
-        xc0[d]     = ref0[d] + dX0_m[d] / M_tot;
-        vc0[d]     = P0[d] / M_tot;
-        xc1_tgt[d] = xc0[d] + vc0[d] * dt_w + 0.5 * meta.a_com[d] * dt_w * dt_w;
-        vc1_tgt[d] = vc0[d] + meta.a_com[d] * dt_w;
-        xc1_cur[d] = ref1[d] + dX1_m[d] / M_tot;
-        vc1_cur[d] = P1[d] / M_tot;
-    }
-    for(int i = 0; i < n; i++) {
-        for(int d = 0; d < 3; d++) {
-            all_out[(size_t)i].x1[d] = ref1[d] + r1_rel[(size_t)i*3u + (size_t)d] + (xc1_tgt[d] - xc1_cur[d]);
-            all_out[(size_t)i].v1[d] += (vc1_tgt[d] - vc1_cur[d]);
-        }
-    }
-
-    /* Compute external gravitational+boundary-hydro work W_grav_work AND integrated external
-     * torque impulse dL_ext = sum m_i (r_mid_i x a_ext_i) dt_w BEFORE angular momentum projection,
-     * so anisotropic tidal gravity / boundary pressure torques are preserved physically (L1 = L0 + dL_ext). */
+    /* Compute external gravitational+boundary-hydro work W_grav_work, external torque impulse dL_ext,
+     * and net cross-boundary hydro impulse dP_hyd BEFORE COM momentum closure so asymmetric boundary
+     * pressure pushes are preserved consistently across P, L, and E targets (r0_com/r1_com are COM-invariant). */
     double W_grav_work = 0.0;
     double dL_ext[3]   = {0.0, 0.0, 0.0};
+    double dP_hyd[3]   = {0.0, 0.0, 0.0};
     {
         std::vector<double> r0_com((size_t)n * 3u, 0.0), r1_com((size_t)n * 3u, 0.0);
         for(int i = 0; i < n; i++) {
@@ -1258,7 +1257,25 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
                 r1_com[(size_t)i*3u + (size_t)d] = r1_rel[(size_t)i*3u + (size_t)d] - dX1_m[d] / M_tot;
             }
         }
-        if(!ml_cf_compute_work_dev(ws, all_mem, r0_com, r1_com, meta, dt_w, W_grav_work, dL_ext)) {return false;}
+        if(!ml_cf_compute_work_dev(ws, all_mem, r0_com, r1_com, meta, dt_w, W_grav_work, dL_ext, dP_hyd)) {return false;}
+    }
+
+    /* 1. Exact linear momentum & COM position closure (external gravity a_com + net boundary hydro impulse) */
+    double xc0[3], vc0[3], xc1_tgt[3], vc1_tgt[3], xc1_cur[3], vc1_cur[3];
+    for(int d = 0; d < 3; d++) {
+        const double dv_hyd = dP_hyd[d] / M_tot;
+        xc0[d]     = ref0[d] + dX0_m[d] / M_tot;
+        vc0[d]     = P0[d] / M_tot;
+        xc1_tgt[d] = xc0[d] + vc0[d] * dt_w + 0.5 * (meta.a_com[d] * dt_w + dv_hyd) * dt_w;
+        vc1_tgt[d] = vc0[d] + meta.a_com[d] * dt_w + dv_hyd;
+        xc1_cur[d] = ref1[d] + dX1_m[d] / M_tot;
+        vc1_cur[d] = P1[d] / M_tot;
+    }
+    for(int i = 0; i < n; i++) {
+        for(int d = 0; d < 3; d++) {
+            all_out[(size_t)i].x1[d] = ref1[d] + r1_rel[(size_t)i*3u + (size_t)d] + (xc1_tgt[d] - xc1_cur[d]);
+            all_out[(size_t)i].v1[d] += (vc1_tgt[d] - vc1_cur[d]);
+        }
     }
 
     /* 2. Exact internal 3D angular momentum projection onto L_tgt = L0 + dL_ext via I_ab * dOmega_b = (L_tgt - L1)_a */
@@ -1679,6 +1696,9 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             }
 
             if(m0.is_gas && m1.is_gas) {
+                /* Skip migrated gas cells lacking a cooling baseline when cooling is enabled
+                 * (prevents teaching cooling into the residual on top of deployment's cooled baseline). */
+                if(cs.meta.use_cooling && !(end_ub[(size_t)j] > 0.0)) {continue;}
                 /* Shared thermal baseline (matches deployment u_base and rho_base). */
                 const double div_dt   = ml_cf_clamp(ns.divv * dtk_c, -1.5, 1.5);
                 const double u_ad     = ml_cf_thermal_baseline(m0.u, m0.dtu_hyd, dtk_c, cs.meta.u_min);
@@ -1932,10 +1952,16 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
 
     if(!ml_op_core_flow_register_operators(comm) || !ml_engine_alloc_generic_pools()) {ok = 0;}
 
-    /* Test B1: Exact 3D SO(3) Rotation Equivariance + Galilean Boost Invariance with Unequal h
-     *          crossing hash-cell stencil boundaries! */
+    auto sync_ok = [&]() -> bool {
+        int g = 0;
+        MPI_Allreduce(&ok, &g, 1, MPI_INT, MPI_LAND, comm);
+        if(!g) {ok = 0;}
+        return (g != 0);
+    };
+
+    /* Test B1: 3D SO(3) Rotation Equivariance + Galilean Boost Invariance with Unequal h */
     double max_rot_err = 0.0;
-    if(ok) {
+    if(sync_ok()) {
         /* Build a 64-particle 3D asymmetric cloud with 4x unequal smoothing lengths */
         constexpr int N_ROT = 64;
         std::vector<MlCfMemberState> base((size_t)N_ROT);
@@ -2056,7 +2082,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
     }
 
     /* Test B2: Rank-0 (rest equilibrium) & Rank-1 (pure radial collapse / blast outflow) frame safety */
-    if(ok) {
+    if(sync_ok()) {
         const double z3[3] = {0,0,0};
         double e1[3], e2[3], e3[3];
         int rk = -1;
@@ -2074,7 +2100,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
      *               -> Async Engine 1 DAG Train -> Collective Publish -> GPU Proposal ->
      *               Exact (M, P, L, E) Conservation + Mode 1 Beats Mode 3 + Multi-Rank Parity! */
     double m1_err = 1.0, m3_err = 0.0, dP_err = 1.0, dL_err = 1.0, dE_err = 1.0;
-    if(ok) {
+    if(sync_ok()) {
         constexpr int N_TOT = 256;
         const double dt_cal = 0.12;
         const double cool_rate = 2.0; /* exact analytic exponential cooling exp(-cool_rate * dt) */
@@ -2223,7 +2249,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
      *          boundary hydro) truncation error, known-positive boundary-hydro AND tidal-gravity
      *          sensitivity rejection, near-threshold gate bounds, and strict no-thermostat collisionless
      *          energy checking with cumulative drift reporting. */
-    if(ok) {
+    if(sync_ok()) {
         constexpr int N_SG = 32;
         const double dt_sg = 0.005;
         std::vector<MlCfMemberState> all_sg((size_t)N_SG);

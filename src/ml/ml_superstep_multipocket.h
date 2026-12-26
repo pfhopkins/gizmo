@@ -56,6 +56,8 @@ struct CfPocketCtx {
     std::vector<int>            opening_supp_idx;
     std::vector<int>            closing_supp_idx;
     std::vector<int>            cooling_supp_idx;
+    std::vector<MlParticleKey>  closing_supp_keys;
+    std::vector<MlParticleKey>  cooling_supp_keys;
     int                         has_opening_supp = 0;
     int                         has_closing_supp = 0;
     int                         has_cooling_supp = 0;
@@ -326,6 +328,7 @@ static inline void cf_clear_pocket_flags(CfPocketCtx *pc, bool clear_closing, bo
             if(idx >= 0 && (size_t)idx < pc->is_cooling_supp.size()) {pc->is_cooling_supp[(size_t)idx] = 0u;}
         }
         pc->cooling_supp_idx.clear();
+        pc->cooling_supp_keys.clear();
         pc->has_cooling_supp = 0;
     }
     if(clear_closing) {
@@ -333,28 +336,37 @@ static inline void cf_clear_pocket_flags(CfPocketCtx *pc, bool clear_closing, bo
             if(idx >= 0 && (size_t)idx < pc->is_closing_supp.size()) {pc->is_closing_supp[(size_t)idx] = 0u;}
         }
         pc->closing_supp_idx.clear();
+        pc->closing_supp_keys.clear();
         pc->has_closing_supp = 0;
     }
     cf_recount_open();
+}
+
+static inline void cf_current_pos(int i, double pos_out[3])
+{
+    pos_out[0] = (double)P[i].Pos[0];
+    pos_out[1] = (double)P[i].Pos[1];
+    pos_out[2] = (double)P[i].Pos[2];
+    if(P[i].Ti_current != All.Ti_Current) {
+        const double df = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
+        pos_out[0] += (double)P[i].Vel[0] * df;
+        pos_out[1] += (double)P[i].Vel[1] * df;
+        pos_out[2] += (double)P[i].Vel[2] * df;
+    }
 }
 
 static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMemberState &ms)
 {
     ms = MlCfMemberState{};
     ms.key = cf_make_key(i);
-    double pos_i[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
-    if(P[i].Ti_current != All.Ti_Current) {
-        const double df = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
-        pos_i[0] += P[i].Vel[0] * df; pos_i[1] += P[i].Vel[1] * df; pos_i[2] += P[i].Vel[2] * df;
-    }
+    double pos_i[3];
+    cf_current_pos(i, pos_i);
     for(int d = 0; d < 3; d++) {
         ms.x[d]      = pos_i[d];
         ms.v[d]      = (double)P[i].Vel[d];
-        ms.a_grav[d] = (double)P[i].GravAccel[d]
-#ifdef PMGRID
-                     + (double)P[i].GravPM[d]
-#endif
-        ;
+        /* Under PMGRID, core-flow windows are strictly bounded inside [PM_Ti_begstep, PM_Ti_endstep),
+         * so the native PM integrator remains the single owner of long-range PM kicks (no GravPM here). */
+        ms.a_grav[d] = (double)P[i].GravAccel[d];
         ms.a_hyd[d]  = (P[i].Type == 0) ? (double)CellP[i].HydroAccel[d] : 0.0;
     }
     ms.mass     = (double)P[i].Mass;
@@ -591,6 +603,11 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
     if(n_local > 0) {cf_spatial_grid_relink_members(pc->member_indices);}
     return loc_restore_ok;
+}
+
+static inline bool cf_poll_is_fatal(MlDeployPollOutcome po)
+{
+    return (po == ML_DEPLOY_POLL_FATAL_RECOVERY || po == ML_DEPLOY_POLL_PROTOCOL_ERROR);
 }
 
 static void cf_fatal_recovery_stop(const char *ctx_tag, const char *msg)
@@ -1120,7 +1137,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         for(int s = 0; s < N_RCAND; s++) {loc_s_min_in[s] = TIMEBINS; loc_s_min_col[s] = TIMEBINS;}
         g_cf_spatial_grid.for_each_in_range(seed_x, 2.5 * r_max_allowed, [&](int i) {
             if(!(P[i].Mass > 0.0)) {return;}
-            double dx = P[i].Pos[0] - seed_x[0], dy = P[i].Pos[1] - seed_x[1], dz = P[i].Pos[2] - seed_x[2];
+            double pos_c[3];
+            cf_current_pos(i, pos_c);
+            double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
             cf_wrap_delta(dx, dy, dz);
             const double r_i = std::sqrt(dx*dx + dy*dy + dz*dz);
             if(r_i > 2.5 * r_max_allowed) {return;}
@@ -1171,7 +1190,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         int loc_cnts[3] = {0, 0, 0}, glob_cnts[3] = {0, 0, 0}; /* [n_in, n_gas, n_inact] */
         int loc_min_in = TIMEBINS;
         g_cf_spatial_grid.for_each_in_range(seed_x, r_cut, [&](int i) {
-            double dx = P[i].Pos[0] - seed_x[0], dy = P[i].Pos[1] - seed_x[1], dz = P[i].Pos[2] - seed_x[2];
+            double pos_c[3];
+            cf_current_pos(i, pos_c);
+            double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
             cf_wrap_delta(dx, dy, dz);
             const double r2 = dx*dx + dy*dy + dz*dz;
             const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
@@ -1208,9 +1229,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         while(b_cut > glob_min_in + 1 &&
               ((All.Ti_Current % (1LL << b_cut)) != 0 ||
                All.Ti_Current + (1LL << b_cut) > ti_cap ||
+#ifdef PMGRID
+               (All.PM_Ti_endstep > All.Ti_Current && All.Ti_Current + (1LL << b_cut) >= All.PM_Ti_endstep) ||
+#endif
                (All.MaxSizeTimestep > 0.0 && ((double)(1LL << b_cut) * All.Timebase_interval) > All.MaxSizeTimestep * (1.0 + 1.0e-9)))) {
             b_cut--;
         }
+#ifdef PMGRID
+        if(All.PM_Ti_endstep <= All.Ti_Current || All.Ti_Current + (1LL << b_cut) >= All.PM_Ti_endstep) {continue;}
+#endif
         if(b_cut <= glob_min_in + 1) {continue;}
 
         double dt_w = (double)(1LL << b_cut) * All.Timebase_interval;
@@ -1569,7 +1596,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 if(idx >= 0 && (size_t)idx < pc.is_cooling_supp.size()) {pc.is_cooling_supp[(size_t)idx] = 0u;}
             }
             pc.cooling_supp_idx.clear();
+            pc.cooling_supp_keys.clear();
             pc.cooling_supp_idx.reserve(pc.member_indices.size());
+            pc.cooling_supp_keys.reserve(pc.member_indices.size());
         }
         for(int idx : pc.member_indices) {
             pc.is_inflight[(size_t)idx]     = 1u;
@@ -1578,6 +1607,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             if(arm_cool_supp) {
                 pc.is_cooling_supp[(size_t)idx] = 1u;
                 pc.cooling_supp_idx.push_back(idx);
+                pc.cooling_supp_keys.push_back(cf_make_key(idx));
             }
         }
         pc.has_opening_supp = 1;
@@ -1672,7 +1702,7 @@ static void cf_before_discrete_event(int event_kind)
             uint64_t gint = 0ULL;
             const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
                 MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
-            if(po == ML_DEPLOY_POLL_FATAL) {
+            if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                 cf_fatal_recovery_stop("ml_superstep:cf_event_mode1", "ml_superstep core-flow: fatal Engine 2 interrupt restore");
             }
         } else {
@@ -1723,7 +1753,7 @@ static void cf_intercept_core_wakeups(void)
             uint64_t gint = 0ULL;
             const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
                 MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
-            if(po == ML_DEPLOY_POLL_FATAL) {
+            if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                 cf_fatal_recovery_stop("ml_superstep:cf_wk_mode1", "ml_superstep core-flow: fatal Engine 2 wakeup restore");
             }
         } else {
@@ -1775,7 +1805,7 @@ static void cf_close_due_windows(void)
             const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
                 MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, /*finish_window=*/true, &gint);
             if(po == ML_DEPLOY_POLL_COMMITTED) {pc.stat_committed++; committed = true;}
-            else if(po == ML_DEPLOY_POLL_FATAL) {
+            else if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                 cf_fatal_recovery_stop("ml_superstep:cf_close_mode1", "ml_superstep core-flow: fatal Engine 2 close");
             } else {
                 cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_close_m1_recover");
@@ -1811,11 +1841,14 @@ static void cf_close_due_windows(void)
                 if(idx >= 0 && (size_t)idx < pc.is_closing_supp.size()) {pc.is_closing_supp[(size_t)idx] = 0u;}
             }
             pc.closing_supp_idx.clear();
+            pc.closing_supp_keys.clear();
             pc.closing_supp_idx.reserve(pc.member_indices.size());
+            pc.closing_supp_keys.reserve(pc.member_indices.size());
             for(int idx : pc.member_indices) {
                 if(idx >= 0 && idx < NumPart) {
                     pc.is_closing_supp[(size_t)idx] = 1u;
                     pc.closing_supp_idx.push_back(idx);
+                    pc.closing_supp_keys.push_back(cf_make_key(idx));
                 }
             }
             pc.has_closing_supp = 1;
@@ -1852,7 +1885,7 @@ static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
                 uint64_t gint = 0ULL;
                 const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
                     MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, false, &gint);
-                if(po == ML_DEPLOY_POLL_FATAL) {
+                if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                     cf_fatal_recovery_stop("ml_superstep:cf_snap_mode1", "ml_superstep core-flow: fatal snapshot interrupt restore");
                 }
                 cf_complete_elapsed_recovery_or_stop(pc, "ml_superstep:cf_snap_m1_recover");
@@ -1968,6 +2001,7 @@ static inline void cf_clear_closing_supp(void)
             if(idx >= 0 && (size_t)idx < pc.is_closing_supp.size()) {pc.is_closing_supp[(size_t)idx] = 0u;}
         }
         pc.closing_supp_idx.clear();
+        pc.closing_supp_keys.clear();
     }
 }
 
@@ -1981,7 +2015,79 @@ static inline void cf_clear_cooling_supp(void)
                 if(idx >= 0 && (size_t)idx < pc.is_cooling_supp.size()) {pc.is_cooling_supp[(size_t)idx] = 0u;}
             }
             pc.cooling_supp_idx.clear();
+            pc.cooling_supp_keys.clear();
         }
+    }
+}
+
+static bool cf_has_any_post_decomp_suppression_global(MPI_Comm comm)
+{
+    int loc_any = 0;
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(g_cf_pockets[r].has_closing_supp || g_cf_pockets[r].has_cooling_supp) {loc_any = 1; break;}
+    }
+    int glob_any = 0;
+    MPI_Allreduce(&loc_any, &glob_any, 1, MPI_INT, MPI_LOR, comm);
+    return (glob_any != 0);
+}
+
+/* Remap retained closing-kick and cooling suppression masks by stable MlParticleKey across
+ * domain decomposition so migrated/reordered particles keep their exact suppression ownership. */
+static void cf_remap_post_decomp_suppression_collective(MPI_Comm comm, const MlParticleKey *cur_keys, int n_cur)
+{
+    int n_ranks = 1;
+    MPI_Comm_size(comm, &n_ranks);
+    struct KeyHash {
+        size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
+    };
+    std::unordered_map<MlParticleKey, int, KeyHash> k2p;
+    k2p.reserve((size_t)std::max(1, n_cur) + 16u);
+    for(int i = 0; i < n_cur; i++) {k2p[cur_keys[i]] = i;}
+
+    auto remap_one_mask = [&](std::vector<uint8_t> &mask, std::vector<int> &idx_list,
+                              std::vector<MlParticleKey> &key_list, int &has_flag) {
+        int loc_has = (has_flag || !key_list.empty()) ? 1 : 0;
+        int glob_has = 0;
+        MPI_Allreduce(&loc_has, &glob_has, 1, MPI_INT, MPI_LOR, comm);
+        if(!glob_has) {return;}
+
+        const int n_loc_k = (int)key_list.size();
+        std::vector<int> cnt((size_t)n_ranks, 0), disp((size_t)n_ranks, 0);
+        MPI_Allgather(&n_loc_k, 1, MPI_INT, cnt.data(), 1, MPI_INT, comm);
+        int n_tot = 0;
+        for(int rk = 0; rk < n_ranks; rk++) {disp[(size_t)rk] = n_tot; n_tot += cnt[(size_t)rk];}
+        std::vector<int> bcnt((size_t)n_ranks), bdisp((size_t)n_ranks);
+        for(int rk = 0; rk < n_ranks; rk++) {
+            bcnt[(size_t)rk]  = cnt[(size_t)rk]  * (int)sizeof(MlParticleKey);
+            bdisp[(size_t)rk] = disp[(size_t)rk] * (int)sizeof(MlParticleKey);
+        }
+        std::vector<MlParticleKey> all_k((size_t)n_tot);
+        if(n_tot > 0) {
+            MPI_Allgatherv(key_list.empty() ? nullptr : key_list.data(),
+                           n_loc_k * (int)sizeof(MlParticleKey), MPI_BYTE,
+                           all_k.data(), bcnt.data(), bdisp.data(), MPI_BYTE, comm);
+        }
+        mask.assign((size_t)std::max(0, n_cur), 0u);
+        idx_list.clear();
+        key_list.clear();
+        for(int m = 0; m < n_tot; m++) {
+            auto it = k2p.find(all_k[(size_t)m]);
+            if(it != k2p.end()) {
+                const int p_idx = it->second;
+                if(p_idx >= 0 && p_idx < n_cur && !mask[(size_t)p_idx]) {
+                    mask[(size_t)p_idx] = 1u;
+                    idx_list.push_back(p_idx);
+                    key_list.push_back(all_k[(size_t)m]);
+                }
+            }
+        }
+        has_flag = !idx_list.empty() ? 1 : 0;
+    };
+
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        CfPocketCtx &pc = g_cf_pockets[r];
+        remap_one_mask(pc.is_closing_supp, pc.closing_supp_idx, pc.closing_supp_keys, pc.has_closing_supp);
+        remap_one_mask(pc.is_cooling_supp, pc.cooling_supp_idx, pc.cooling_supp_keys, pc.has_cooling_supp);
     }
 }
 #else /* GIZMO_ML_STANDALONE_TEST */

@@ -10964,7 +10964,9 @@ void ml_superstep_after_domain_decomp(void)
         return;
     }
 
-    if(!g_ss_ctx.has_closing_supp_global && !g_ss_ctx.cooling_suppressed_this_step && !g_ss_ctx.recovery_cohort_active) {
+    const bool cf_has_supp = ml_ss_mp_coord::cf_has_any_post_decomp_suppression_global(MPI_COMM_WORLD);
+    if(!g_ss_ctx.has_closing_supp_global && !g_ss_ctx.cooling_suppressed_this_step &&
+       !g_ss_ctx.recovery_cohort_active && !cf_has_supp) {
         return;
     }
     std::vector<MlParticleKey> cur_keys((size_t)NumPart);
@@ -10979,6 +10981,10 @@ void ml_superstep_after_domain_decomp(void)
     }
     if(g_ss_ctx.recovery_cohort_active) {
         ss_remap_recovery_cohort_collective(
+            MPI_COMM_WORLD, cur_keys.empty() ? nullptr : cur_keys.data(), NumPart);
+    }
+    if(cf_has_supp) {
+        ml_ss_mp_coord::cf_remap_post_decomp_suppression_collective(
             MPI_COMM_WORLD, cur_keys.empty() ? nullptr : cur_keys.data(), NumPart);
     }
 #endif
