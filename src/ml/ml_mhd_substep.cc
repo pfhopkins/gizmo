@@ -28,6 +28,7 @@
 #include "../hydro/hydro_structs.h"
 #include "../hydro/compute_finitevol_faces_functions.h"
 #include "../system/gpu_particles_arena.h"
+#include "ml_engine.h"
 #include "ml_mhd_substep.h"
 
 #include <algorithm>
@@ -52,6 +53,7 @@ constexpr double ML_MHD_SHEAR_AMP_MAX     = 0.25;
 struct MhdStats {
     uint64_t calls         = 0ULL;
     uint64_t hlld_calls    = 0ULL;
+    uint64_t nn_calls      = 0ULL;
     uint64_t induct_calls  = 0ULL;
     uint64_t substeps_tot  = 0ULL;
     uint64_t vetoes        = 0ULL;
@@ -60,6 +62,119 @@ struct MhdStats {
 };
 
 static MhdStats g_mhd_stats{};
+
+constexpr int    ML_MHD_NN_IN      = 8;
+constexpr int    ML_MHD_NN_H       = 24;
+constexpr int    ML_MHD_NN_OUT     = 7;
+constexpr int    ML_MHD_AUX_COUNT  = 32;
+constexpr int    ML_MHD_MAX_TEACH  = 1024;
+constexpr double ML_MHD_VAL_TOL    = 0.30;
+constexpr double ML_MHD_XVAL_TOL   = 0.35;
+constexpr double ML_MHD_EMAG_DRIFT = 0.35;
+
+struct MlMhdNormBox {
+    double   mid[ML_MHD_NN_IN];
+    double   half[ML_MHD_NN_IN];
+    double   y_scale[ML_MHD_NN_OUT];
+    double   train_emag_tot;
+    uint64_t holdout_token;
+};
+
+static inline void ml_mhd_pack_norm_aux(const MlMhdNormBox &nb, double aux[ML_MHD_AUX_COUNT])
+{
+    for(int k = 0; k < ML_MHD_AUX_COUNT; k++) { aux[k] = 0.0; }
+    for(int f = 0; f < ML_MHD_NN_IN; f++) {
+        aux[f]                = nb.mid[f];
+        aux[ML_MHD_NN_IN + f] = nb.half[f];
+    }
+    for(int o = 0; o < ML_MHD_NN_OUT; o++) { aux[16 + o] = nb.y_scale[o]; }
+    aux[23] = nb.train_emag_tot;
+    aux[24] = (double)nb.holdout_token;
+    aux[25] = 3.0; /* magic v3 marker */
+}
+
+static inline bool ml_mhd_unpack_norm_aux(const double *aux, uint32_t n_aux, MlMhdNormBox &nb)
+{
+    if(!aux || n_aux < 26u) { return false; }
+    if(!(aux[25] > 2.5 && aux[25] < 3.5)) { return false; }
+    for(int f = 0; f < ML_MHD_NN_IN; f++) {
+        nb.mid[f]  = aux[f];
+        nb.half[f] = aux[ML_MHD_NN_IN + f];
+        if(!std::isfinite(nb.mid[f]) || !std::isfinite(nb.half[f]) || !(nb.half[f] > 0.0)) { return false; }
+    }
+    for(int o = 0; o < ML_MHD_NN_OUT; o++) {
+        nb.y_scale[o] = aux[16 + o];
+        if(!std::isfinite(nb.y_scale[o]) || !(nb.y_scale[o] > 0.0)) { return false; }
+    }
+    nb.train_emag_tot = aux[23];
+    const double htd  = aux[24];
+    if(!std::isfinite(nb.train_emag_tot) || !std::isfinite(htd) || htd < 0.0) { return false; }
+    nb.holdout_token = (uint64_t)(htd + 0.5);
+    return true;
+}
+
+struct MlMhdHoldoutSlot {
+    uint64_t            token = 0ULL;
+    int                 cnt   = 0;
+    std::vector<double> recs;
+};
+
+struct MlOpMhdCtx {
+    static constexpr int HOLDOUT_RING_SZ = 8;
+    int              op_id            = -1;
+    int              published        = 0;
+    int              validated_xwin   = 0;
+    uint64_t         verified_gen     = 0ULL;
+    uint64_t         rejected_gen     = 0ULL;
+    uint64_t         next_holdout_tok = 1ULL;
+    uint64_t         next_pub_tok     = 1ULL;
+    double           last_val_rmse    = 1.0;
+    double           stat_train_ms    = 0.0;
+    MlMhdNormBox     norm{};
+    MlMhdHoldoutSlot holdout_ring[HOLDOUT_RING_SZ];
+    MlModelLease     win_lease{};
+
+    void release_lease(void)
+    {
+        if(win_lease.active) {
+            ml_engine_release_lease(win_lease);
+            win_lease = MlModelLease{};
+        }
+    }
+};
+
+static MlOpMhdCtx g_ml_mhd_ctx{};
+
+KOKKOS_INLINE_FUNCTION
+void ml_mhd_mlp_eval_dev(const double *par, const double xin[ML_MHD_NN_IN], double yout[ML_MHD_NN_OUT])
+{
+    double h0[ML_MHD_NN_H];
+    const double *w0 = par;
+    const double *b0 = w0 + ML_MHD_NN_H * ML_MHD_NN_IN;
+    for(int o = 0; o < ML_MHD_NN_H; o++) {
+        double s = b0[o];
+        const double *row = w0 + o * ML_MHD_NN_IN;
+        for(int k = 0; k < ML_MHD_NN_IN; k++) { s += row[k] * xin[k]; }
+        h0[o] = tanh(s);
+    }
+    double h1[ML_MHD_NN_H];
+    const double *w1 = b0 + ML_MHD_NN_H;
+    const double *b1 = w1 + ML_MHD_NN_H * ML_MHD_NN_H;
+    for(int o = 0; o < ML_MHD_NN_H; o++) {
+        double s = b1[o];
+        const double *row = w1 + o * ML_MHD_NN_H;
+        for(int k = 0; k < ML_MHD_NN_H; k++) { s += row[k] * h0[k]; }
+        h1[o] = tanh(s);
+    }
+    const double *w2 = b1 + ML_MHD_NN_H;
+    const double *b2 = w2 + ML_MHD_NN_OUT * ML_MHD_NN_H;
+    for(int o = 0; o < ML_MHD_NN_OUT; o++) {
+        double s = b2[o];
+        const double *row = w2 + o * ML_MHD_NN_H;
+        for(int k = 0; k < ML_MHD_NN_H; k++) { s += row[k] * h1[k]; }
+        yout[o] = s;
+    }
+}
 
 struct Vec3d {
     double x = 0.0, y = 0.0, z = 0.0;
@@ -781,20 +896,420 @@ static bool run_hlld_gpu_interior(const std::vector<MhdCellState> &cells_init,
     return true;
 }
 
+/* Strictly SO(3)-equivariant intrinsic local orthonormal triad (e0, e1, e2) + 8 SO(3)-invariant
+ * dimensionless physics features per gas cell. */
+KOKKOS_INLINE_FUNCTION
+void ml_mhd_build_triad_and_features_dev(const MhdCellState &cs, double dt_w, double gamma_val,
+                                         double u_floor, Vec3d &e0, Vec3d &e1, Vec3d &e2,
+                                         double &vb_sc_out, double &cf_out,
+                                         double xf[ML_MHD_NN_IN])
+{
+    const double vol  = mhd_fmax(1.0e-30, cs.vol);
+    const double rho  = mhd_fmax(1.0e-30, cs.mass / vol);
+    const double u_i  = mhd_fmax(u_floor, cs.u);
+    const double pr   = mhd_fmax(1.0e-30, (gamma_val - 1.0) * rho * u_i);
+    const double hi   = mhd_fmax(1.0e-30, cs.h);
+    const Vec3d  B    = v_mul(cs.VB, 1.0 / vol);
+    const double B2   = v_n2(B);
+    const double Bmag = sqrt(B2);
+    const double cf   = fast_speed_dev(rho, pr, B2, Bmag, gamma_val);
+    const Vec3d  J    = {
+        cs.grad_Bz.y - cs.grad_By.z,
+        cs.grad_Bx.z - cs.grad_Bz.x,
+        cs.grad_By.x - cs.grad_Bx.y
+    };
+    const double Jmag = sqrt(v_n2(J));
+    const double gPmag = sqrt(v_n2(cs.grad_P));
+
+    if(Bmag > 1.0e-30)      { e0 = v_mul(B, 1.0 / Bmag); }
+    else if(Jmag > 1.0e-30) { e0 = v_mul(J, 1.0 / Jmag); }
+    else if(gPmag > 1.0e-30){ e0 = v_mul(cs.grad_P, 1.0 / gPmag); }
+    else                    { e0 = {1.0, 0.0, 0.0}; }
+
+    auto ortho_ok = false;
+    const Vec3d cands[3] = {J, cs.grad_P, cs.grad_rho};
+    for(int c = 0; c < 3; c++) {
+        const Vec3d p = v_sub(cands[c], v_mul(e0, v_dot(cands[c], e0)));
+        const double pn = sqrt(v_n2(p));
+        if(pn > 1.0e-30) {
+            e1 = v_mul(p, 1.0 / pn);
+            e2 = {e0.y * e1.z - e0.z * e1.y, e0.z * e1.x - e0.x * e1.z, e0.x * e1.y - e0.y * e1.x};
+            ortho_ok = true;
+            break;
+        }
+    }
+    if(!ortho_ok) { build_basis_dev(e0, e1, e2); }
+
+    const double inv_beta = 0.5 * B2 / pr;
+    const double n_wave   = mhd_fmax(1.0e-4, cf * dt_w / hi);
+    const double div_v    = cs.grad_vx.x + cs.grad_vy.y + cs.grad_vz.z;
+    const Vec3d  e0_gv    = {v_dot(e0, cs.grad_vx), v_dot(e0, cs.grad_vy), v_dot(e0, cs.grad_vz)};
+    const double stretch  = v_dot(e0, e0_gv);
+    const double inv_Bh   = hi / mhd_fmax(1.0e-30, Bmag);
+    const double inv_rcf  = dt_w / mhd_fmax(1.0e-30, rho * cf);
+
+    xf[0] = log(1.0 + inv_beta);
+    xf[1] = log(n_wave);
+    xf[2] = mhd_fmax(-4.0, mhd_fmin(4.0, div_v * dt_w));
+    xf[3] = mhd_fmax(-4.0, mhd_fmin(4.0, stretch * dt_w));
+    xf[4] = mhd_fmax(-4.0, mhd_fmin(4.0, v_dot(J, e1) * dt_w * inv_Bh));
+    xf[5] = mhd_fmax(-4.0, mhd_fmin(4.0, v_dot(J, e2) * dt_w * inv_Bh));
+    xf[6] = mhd_fmax(-4.0, mhd_fmin(4.0, v_dot(cs.grad_P, e0) * inv_rcf));
+    xf[7] = mhd_fmax(-4.0, mhd_fmin(4.0, v_dot(cs.grad_P, e1) * inv_rcf));
+
+    vb_sc_out = mhd_fmax(1.0e-30, sqrt(v_n2(cs.VB)));
+    cf_out    = mhd_fmax(1.0e-30, cf);
+}
+
+/* One-shot O(1) GPU SO(3)-equivariant neural MHD macro-step with exact global magnetic flux
+ * conservation (sum dVB == 0), exact global Lorentz momentum conservation (sum m*dv == 0),
+ * analytical Dedner parabolic damping, and strict fail-closed OOD/energy guards. */
+static bool run_mhd_neural_gpu_interior(const std::vector<MhdCellState> &cells,
+                                        double dt_w, double gamma_val, double u_floor,
+                                        int enable_dedner, double par_sigma, double hyp_sigma,
+                                        const double *dev_params, const MlMhdNormBox &nb,
+                                        std::vector<MhdCoreOutWire> &out_wires)
+{
+    const int n_core = (int)cells.size();
+    if(n_core <= 0 || !dev_params) { return false; }
+
+    const MhdExecSpace exec{};
+    Kokkos::View<MhdCellState *, MhdExecSpace> d_cells("ml_mhd_nn_cells", (size_t)n_core);
+    auto h_cells = Kokkos::create_mirror_view(d_cells);
+    for(int i = 0; i < n_core; i++) { h_cells(i) = cells[(size_t)i]; }
+    Kokkos::deep_copy(exec, d_cells, h_cells);
+
+    Kokkos::View<double *[7], MhdExecSpace> d_pred("ml_mhd_nn_pred", (size_t)n_core); /* dVB[3], dv[3], du */
+    Kokkos::View<double *,    MhdExecSpace> d_phi1("ml_mhd_nn_phi1", (size_t)n_core);
+
+    int ood_bad = 0;
+    Kokkos::parallel_reduce("ml_mhd_nn_infer",
+        Kokkos::RangePolicy<MhdExecSpace>(exec, 0, n_core),
+        KOKKOS_LAMBDA(const int i, int &bad_acc) {
+            const MhdCellState cs = d_cells(i);
+            Vec3d e0, e1, e2;
+            double vb_sc = 1.0, cf_i = 1.0;
+            double xf[ML_MHD_NN_IN];
+            ml_mhd_build_triad_and_features_dev(cs, dt_w, gamma_val, u_floor, e0, e1, e2, vb_sc, cf_i, xf);
+
+            double xn[ML_MHD_NN_IN];
+            for(int f = 0; f < ML_MHD_NN_IN; f++) {
+                const double z = (xf[f] - nb.mid[f]) / nb.half[f];
+                if(!isfinite(z) || fabs(z) > 4.5) { bad_acc += 1; return; }
+                xn[f] = (z < -4.0) ? -4.0 : ((z > 4.0) ? 4.0 : z);
+            }
+            double yo[ML_MHD_NN_OUT] = {0.0};
+            ml_mhd_mlp_eval_dev(dev_params, xn, yo);
+            for(int o = 0; o < ML_MHD_NN_OUT; o++) {
+                yo[o] *= nb.y_scale[o];
+                if(!isfinite(yo[o]) || fabs(yo[o]) > 4.0) { bad_acc += 1; return; }
+            }
+            const double dvb0 = yo[0] * vb_sc, dvb1 = yo[1] * vb_sc, dvb2 = yo[2] * vb_sc;
+            const double dv0  = yo[3] * cf_i,  dv1  = yo[4] * cf_i,  dv2  = yo[5] * cf_i;
+            const double du_i = yo[6] * mhd_fmax(u_floor, cs.u);
+            if(cs.u + du_i < 0.5 * u_floor) { bad_acc += 1; return; }
+
+            d_pred(i, 0) = dvb0 * e0.x + dvb1 * e1.x + dvb2 * e2.x;
+            d_pred(i, 1) = dvb0 * e0.y + dvb1 * e1.y + dvb2 * e2.y;
+            d_pred(i, 2) = dvb0 * e0.z + dvb1 * e1.z + dvb2 * e2.z;
+            d_pred(i, 3) = dv0  * e0.x + dv1  * e1.x + dv2  * e2.x;
+            d_pred(i, 4) = dv0  * e0.y + dv1  * e1.y + dv2  * e2.y;
+            d_pred(i, 5) = dv0  * e0.z + dv1  * e1.z + dv2  * e2.z;
+            d_pred(i, 6) = du_i;
+
+            double phi_m1 = cs.VPhi * (cs.mass / mhd_fmax(1.0e-30, cs.vol));
+            if(enable_dedner) {
+                const double c_h_i = hyp_sigma * cf_i;
+                const double damp  = exp(-mhd_fmin(50.0, par_sigma * c_h_i * dt_w / mhd_fmax(1.0e-30, cs.h)));
+                phi_m1 *= damp;
+            }
+            d_phi1(i) = isfinite(phi_m1) ? phi_m1 : 0.0;
+        }, Kokkos::Sum<int>(ood_bad));
+    exec.fence("ml_mhd_nn_infer_fence");
+    if(ood_bad > 0) { return false; }
+
+    auto h_pred = Kokkos::create_mirror_view(d_pred);
+    auto h_phi1 = Kokkos::create_mirror_view(d_phi1);
+    Kokkos::deep_copy(exec, h_pred, d_pred);
+    Kokkos::deep_copy(exec, h_phi1, d_phi1);
+    exec.fence("ml_mhd_nn_d2h_fence");
+
+    /* Exact global discrete magnetic flux (sum dVB == 0) & Lorentz momentum (sum m*dv == 0) projection */
+    double dvb_sum[3] = {0.0, 0.0, 0.0}, dp_sum[3] = {0.0, 0.0, 0.0};
+    double v_tot = 0.0, m_tot = 0.0, emag0 = 0.0;
+    for(int i = 0; i < n_core; i++) {
+        const MhdCellState &cs = cells[(size_t)i];
+        v_tot += cs.vol;
+        m_tot += cs.mass;
+        emag0 += 0.5 * v_n2(cs.VB) / std::max(1.0e-30, cs.vol);
+        for(int d = 0; d < 3; d++) {
+            dvb_sum[d] += h_pred(i, d);
+            dp_sum[d]  += cs.mass * h_pred(i, 3 + d);
+        }
+    }
+    if(!(v_tot > 0.0) || !(m_tot > 0.0)) { return false; }
+
+    out_wires.resize((size_t)n_core);
+    double emag1 = 0.0;
+    for(int i = 0; i < n_core; i++) {
+        const MhdCellState &cs = cells[(size_t)i];
+        MhdCoreOutWire &ow = out_wires[(size_t)i];
+        const double wv = cs.vol / v_tot;
+        ow.VB[0]     = cs.VB.x + h_pred(i, 0) - wv * dvb_sum[0];
+        ow.VB[1]     = cs.VB.y + h_pred(i, 1) - wv * dvb_sum[1];
+        ow.VB[2]     = cs.VB.z + h_pred(i, 2) - wv * dvb_sum[2];
+        ow.dv_mhd[0] = h_pred(i, 3) - dp_sum[0] / m_tot;
+        ow.dv_mhd[1] = h_pred(i, 4) - dp_sum[1] / m_tot;
+        ow.dv_mhd[2] = h_pred(i, 5) - dp_sum[2] / m_tot;
+        ow.du_mhd    = std::max(u_floor - cs.u, h_pred(i, 6));
+        ow.phi_mass  = h_phi1(i);
+        ow.divB      = cs.divB;
+        ow.vol_new   = cs.vol;
+        const double b1_2 = ow.VB[0]*ow.VB[0] + ow.VB[1]*ow.VB[1] + ow.VB[2]*ow.VB[2];
+        if(!std::isfinite(b1_2)) { return false; }
+        emag1 += 0.5 * b1_2 / std::max(1.0e-30, cs.vol);
+    }
+    /* Fail closed if global magnetic energy jumps > 50% on a single macro-step */
+    if(emag0 > 1.0e-30 && std::fabs(emag1 - emag0) > 0.50 * emag0) { return false; }
+    return true;
+}
+
+static bool ml_mhd_verify_new_gen_rmse_collective(MPI_Comm comm, const MlModelLease &lease,
+                                                  const MlMhdNormBox &nb)
+{
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    int acc_ok = 0;
+    double rmse = 1.0;
+    if(rank == 0) {
+        const auto &sl = g_ml_mhd_ctx.holdout_ring[nb.holdout_token % (uint64_t)MlOpMhdCtx::HOLDOUT_RING_SZ];
+        const int rec_w = ML_MHD_NN_IN + ML_MHD_NN_OUT + 1;
+        if(sl.token == nb.holdout_token && sl.cnt > 0 &&
+           sl.recs.size() >= (size_t)sl.cnt * (size_t)rec_w && lease.active) {
+            std::vector<double> cpar(lease.arch.n_params, 0.0);
+            if(ml_engine_copy_leased_params_host(lease, cpar.data(), lease.arch.n_params)) {
+                double mse = 0.0;
+                int nv = 0, fin_ok = 1;
+                for(int s = 0; s < sl.cnt; s++) {
+                    const double *row = &sl.recs[(size_t)s * (size_t)rec_w];
+                    double xn[ML_MHD_NN_IN], yo[ML_MHD_NN_OUT] = {0.0};
+                    for(int f = 0; f < ML_MHD_NN_IN; f++) { xn[f] = std::max(-4.0, std::min(4.0, row[f])); }
+                    ml_mhd_mlp_eval_dev(cpar.data(), xn, yo);
+                    for(int o = 0; o < ML_MHD_NN_OUT; o++) {
+                        const double err = (yo[o] - row[ML_MHD_NN_IN + o]) * nb.y_scale[o];
+                        if(std::isfinite(err)) { mse += err * err; nv++; }
+                        else { fin_ok = 0; break; }
+                    }
+                    if(!fin_ok) { break; }
+                }
+                if(fin_ok && nv > 0) {
+                    rmse = sqrt(mse / (double)nv);
+                    if(std::isfinite(rmse) && rmse < ML_MHD_VAL_TOL) { acc_ok = 1; }
+                }
+            }
+        }
+    }
+    MPI_Bcast(&acc_ok, 1, MPI_INT, 0, comm);
+    MPI_Bcast(&rmse,   1, MPI_DOUBLE, 0, comm);
+    g_ml_mhd_ctx.last_val_rmse = rmse;
+    return (acc_ok != 0);
+}
+
+static void ml_mhd_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
+                                          const std::vector<MhdCellState> &cells,
+                                          const std::vector<MhdCoreOutWire> &hlld_out,
+                                          double dt_w, double gamma_val, double u_floor,
+                                          double emag_tot)
+{
+    if(g_ml_mhd_ctx.op_id < 0 && !ml_op_mhd_init()) { return; }
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    const auto t0 = std::chrono::steady_clock::now();
+
+    int pushed_ho = 0, pushed_cnt = 0;
+    uint64_t pushed_htok = 0ULL;
+    std::vector<double> pushed_recs;
+
+    if(rank == 0 && (int)cells.size() >= 32 && cells.size() == hlld_out.size()) {
+        MlDagSlotStatus dst{};
+        if(!(ml_engine_dag_get_slot_status(g_ml_mhd_ctx.op_id, 0, dst) && dst.chain_running)) {
+            const int n_core = (int)cells.size();
+            const int stride = std::max(1, (n_core + ML_MHD_MAX_TEACH - 1) / ML_MHD_MAX_TEACH);
+            std::vector<double> X_raw, Y_raw;
+            X_raw.reserve((size_t)ML_MHD_MAX_TEACH * (size_t)ML_MHD_NN_IN);
+            Y_raw.reserve((size_t)ML_MHD_MAX_TEACH * (size_t)ML_MHD_NN_OUT);
+            for(int i = 0; i < n_core; i += stride) {
+                const MhdCellState &cs = cells[(size_t)i];
+                const MhdCoreOutWire &ow = hlld_out[(size_t)i];
+                Vec3d e0, e1, e2;
+                double vb_sc = 1.0, cf_i = 1.0;
+                double xf[ML_MHD_NN_IN];
+                ml_mhd_build_triad_and_features_dev(cs, dt_w, gamma_val, u_floor, e0, e1, e2, vb_sc, cf_i, xf);
+                const Vec3d dVB = {ow.VB[0] - cs.VB.x, ow.VB[1] - cs.VB.y, ow.VB[2] - cs.VB.z};
+                const Vec3d dv  = {ow.dv_mhd[0], ow.dv_mhd[1], ow.dv_mhd[2]};
+                double yf[ML_MHD_NN_OUT] = {
+                    v_dot(dVB, e0) / vb_sc, v_dot(dVB, e1) / vb_sc, v_dot(dVB, e2) / vb_sc,
+                    v_dot(dv,  e0) / cf_i,  v_dot(dv,  e1) / cf_i,  v_dot(dv,  e2) / cf_i,
+                    ow.du_mhd / std::max(u_floor, cs.u)
+                };
+                bool ok_s = true;
+                for(int f = 0; f < ML_MHD_NN_IN;  f++) { if(!std::isfinite(xf[f])) { ok_s = false; break; } }
+                for(int o = 0; o < ML_MHD_NN_OUT; o++) { if(!std::isfinite(yf[o]) || std::fabs(yf[o]) > 4.0) { ok_s = false; break; } }
+                if(!ok_s) { continue; }
+                for(int f = 0; f < ML_MHD_NN_IN;  f++) { X_raw.push_back(xf[f]); }
+                for(int o = 0; o < ML_MHD_NN_OUT; o++) { Y_raw.push_back(yf[o]); }
+            }
+            const int n_sam = (int)(Y_raw.size() / (size_t)ML_MHD_NN_OUT);
+            if(n_sam >= 32) {
+                MlMhdNormBox nb{};
+                nb.train_emag_tot = emag_tot;
+                for(int f = 0; f < ML_MHD_NN_IN; f++) {
+                    double lo = X_raw[(size_t)f], hi = X_raw[(size_t)f];
+                    for(int s = 1; s < n_sam; s++) {
+                        const double v = X_raw[(size_t)s * (size_t)ML_MHD_NN_IN + (size_t)f];
+                        if(v < lo) { lo = v; } if(v > hi) { hi = v; }
+                    }
+                    nb.mid[f]  = 0.5 * (lo + hi);
+                    nb.half[f] = std::max(0.25, 0.5 * (hi - lo));
+                }
+                for(int o = 0; o < ML_MHD_NN_OUT; o++) {
+                    double m = 0.05;
+                    for(int s = 0; s < n_sam; s++) {
+                        const double a = std::fabs(Y_raw[(size_t)s * (size_t)ML_MHD_NN_OUT + (size_t)o]);
+                        if(a > m) { m = a; }
+                    }
+                    nb.y_scale[o] = std::max(0.05, std::min(4.0, m));
+                }
+                const int rec_w = ML_MHD_NN_IN + ML_MHD_NN_OUT + 1;
+                const uint64_t htok = g_ml_mhd_ctx.next_holdout_tok++;
+                nb.holdout_token = htok;
+                std::vector<double> tr_recs, ho_recs;
+                std::vector<uint64_t> tr_keys;
+                int ho_cnt = 0;
+                for(int s = 0; s < n_sam; s++) {
+                    double row[ML_MHD_NN_IN + ML_MHD_NN_OUT + 1];
+                    for(int f = 0; f < ML_MHD_NN_IN; f++) {
+                        row[f] = (X_raw[(size_t)s * (size_t)ML_MHD_NN_IN + (size_t)f] - nb.mid[f]) / nb.half[f];
+                    }
+                    for(int o = 0; o < ML_MHD_NN_OUT; o++) {
+                        row[ML_MHD_NN_IN + o] = Y_raw[(size_t)s * (size_t)ML_MHD_NN_OUT + (size_t)o] / nb.y_scale[o];
+                    }
+                    row[ML_MHD_NN_IN + ML_MHD_NN_OUT] = 1.0;
+                    if((s % 7) == 0) {
+                        for(int j = 0; j < rec_w; j++) { ho_recs.push_back(row[j]); }
+                        ho_cnt++;
+                    } else {
+                        for(int j = 0; j < rec_w; j++) { tr_recs.push_back(row[j]); }
+                        tr_keys.push_back((uint64_t)(s + 1));
+                    }
+                }
+                if(tr_keys.size() >= 24u && ho_cnt > 0 &&
+                   ml_engine_set_slot_owner(g_ml_mhd_ctx.op_id, 0, 0) &&
+                   ml_engine_stage_samples_host(g_ml_mhd_ctx.op_id, 0, tr_recs.data(), tr_keys.data(),
+                                                nullptr, (int)tr_keys.size(), false)) {
+                    MlDagRequest dreq{};
+                    dreq.topology_epoch = topo_epoch;
+                    dreq.split_seed     = g_ml_mhd_ctx.next_pub_tok++;
+                    dreq.total_steps    = 96;
+                    dreq.quantum_steps  = 24;
+                    dreq.priority       = 3.2;
+                    dreq.warm_start     = 0;
+                    dreq.local_only     = 0;
+                    dreq.n_aux          = (uint32_t)ML_MHD_AUX_COUNT;
+                    ml_mhd_pack_norm_aux(nb, dreq.aux);
+                    dreq.meta.valid          = 1;
+                    dreq.meta.phi_scale      = 1.0;
+                    dreq.meta.ood_max_norm   = 4.0;
+                    dreq.meta.topology_epoch = topo_epoch;
+                    for(int f = 0; f < ML_MHD_NN_IN; f++) {
+                        dreq.meta.in_min[f] = -4.0;
+                        dreq.meta.in_max[f] =  4.0;
+                    }
+                    if(ml_engine_dag_submit(g_ml_mhd_ctx.op_id, 0, dreq) != 0ULL) {
+                        auto &sl = g_ml_mhd_ctx.holdout_ring[htok % (uint64_t)MlOpMhdCtx::HOLDOUT_RING_SZ];
+                        sl.token = htok;
+                        sl.cnt   = ho_cnt;
+                        sl.recs  = ho_recs;
+                        pushed_ho   = 1;
+                        pushed_htok = htok;
+                        pushed_cnt  = ho_cnt;
+                        pushed_recs = std::move(ho_recs);
+                    }
+                }
+            }
+        }
+    }
+    uint64_t sync_u64[4] = {
+        (uint64_t)(pushed_ho ? 1 : 0),
+        g_ml_mhd_ctx.next_holdout_tok,
+        pushed_htok,
+        (uint64_t)(pushed_cnt > 0 ? pushed_cnt : 0)
+    };
+    MPI_Bcast(sync_u64, 4, MPI_UINT64_T, 0, comm);
+    g_ml_mhd_ctx.next_holdout_tok = sync_u64[1];
+    if(sync_u64[0] != 0ULL && sync_u64[3] > 0ULL) {
+        const size_t n_dbl = (size_t)sync_u64[3] * (size_t)(ML_MHD_NN_IN + ML_MHD_NN_OUT + 1);
+        if(rank != 0) { pushed_recs.resize(n_dbl); }
+        MPI_Bcast(pushed_recs.data(), (int)n_dbl, MPI_DOUBLE, 0, comm);
+        if(rank != 0) {
+            auto &sl = g_ml_mhd_ctx.holdout_ring[sync_u64[2] % (uint64_t)MlOpMhdCtx::HOLDOUT_RING_SZ];
+            sl.token = sync_u64[2];
+            sl.cnt   = (int)sync_u64[3];
+            sl.recs  = std::move(pushed_recs);
+        }
+    }
+    g_ml_mhd_ctx.stat_train_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
 } /* anonymous namespace */
+
+bool ml_op_mhd_init(void)
+{
+    if(g_ml_mhd_ctx.op_id >= 0) { return true; }
+    MlOperatorSpec sp{};
+    std::snprintf(sp.name, sizeof(sp.name), "ml_op_mhd_macro");
+    sp.n_slots              = 1;
+    sp.topology_invariant   = 1;
+    sp.arch.in_dim          = ML_MHD_NN_IN;
+    sp.arch.raw_out_dim     = ML_MHD_NN_OUT;
+    sp.arch.val_target_dim  = ML_MHD_NN_OUT;
+    sp.arch.grad_target_dim = 0;
+    sp.arch.head_kind       = ML_HEAD_VECTOR;
+    sp.arch.n_layers        = 3;
+    sp.arch.n_aux           = (uint32_t)ML_MHD_AUX_COUNT;
+    sp.arch.layers[0]       = {ML_LAYER_DENSE, ML_MHD_NN_IN, ML_MHD_NN_H,   ML_ACT_TANH,   0, 0, 0, 0};
+    sp.arch.layers[1]       = {ML_LAYER_DENSE, ML_MHD_NN_H,  ML_MHD_NN_H,   ML_ACT_TANH,   0, 0, 0, 0};
+    sp.arch.layers[2]       = {ML_LAYER_DENSE, ML_MHD_NN_H,  ML_MHD_NN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
+    sp.loss                 = {ML_LOSS_HUBER_ABS, 0.1, 0.25, 1.0, 0.0};
+    sp.opt                  = {ML_OPT_ADAM, 0.01, 1.0e-4, 10.0};
+    sp.gate                 = {0.20, 0.45, 1.20, 0.1, 0.05};
+    g_ml_mhd_ctx.op_id = ml_engine_register_operator(sp, false);
+    return (g_ml_mhd_ctx.op_id >= 0);
+}
 
 void ml_op_mhd_reset_stats(void)
 {
     g_mhd_stats = MhdStats{};
+    g_ml_mhd_ctx.release_lease();
+    g_ml_mhd_ctx.published      = 0;
+    g_ml_mhd_ctx.validated_xwin = 0;
+    g_ml_mhd_ctx.verified_gen   = 0ULL;
+    g_ml_mhd_ctx.rejected_gen   = 0ULL;
+    g_ml_mhd_ctx.last_val_rmse  = 1.0;
+    g_ml_mhd_ctx.stat_train_ms  = 0.0;
 }
 
 void ml_op_mhd_finalize(void)
 {
+    g_ml_mhd_ctx.release_lease();
 }
 
 void ml_op_mhd_get_stats(uint64_t *calls, uint64_t *hlld_calls, uint64_t *induct_calls,
                          uint64_t *substeps_tot, uint64_t *vetoes,
-                         double *max_divb_seen, double *eval_ms)
+                         double *max_divb_seen, double *eval_ms,
+                         uint64_t *nn_calls, int *published_out,
+                         int *xval_out, double *val_rmse_out,
+                         double *train_ms_out)
 {
     if(calls)         { *calls         = g_mhd_stats.calls; }
     if(hlld_calls)    { *hlld_calls    = g_mhd_stats.hlld_calls; }
@@ -803,6 +1318,11 @@ void ml_op_mhd_get_stats(uint64_t *calls, uint64_t *hlld_calls, uint64_t *induct
     if(vetoes)        { *vetoes        = g_mhd_stats.vetoes; }
     if(max_divb_seen) { *max_divb_seen = g_mhd_stats.max_divb_seen; }
     if(eval_ms)       { *eval_ms       = g_mhd_stats.eval_ms; }
+    if(nn_calls)      { *nn_calls      = g_mhd_stats.nn_calls; }
+    if(published_out) { *published_out = g_ml_mhd_ctx.published; }
+    if(xval_out)      { *xval_out      = g_ml_mhd_ctx.validated_xwin; }
+    if(val_rmse_out)  { *val_rmse_out  = g_ml_mhd_ctx.last_val_rmse; }
+    if(train_ms_out)  { *train_ms_out  = g_ml_mhd_ctx.stat_train_ms; }
 }
 
 bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
@@ -820,7 +1340,9 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                                        MlMhdWindowResult &res_out,
                                        double a0,
                                        double a1,
-                                       double H0)
+                                       double H0,
+                                       bool use_neural,
+                                       uint64_t topo_epoch)
 {
     (void)core_vel_end;
     res_out = MlMhdWindowResult{};
@@ -1013,14 +1535,79 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
         std::sort(glob_core.begin(), glob_core.end(), wire_lt);
 
         std::vector<MhdCoreOutWire> out_wires((size_t)n_core_glob);
-        int hdr[2] = {0, 0}; /* [ok, n_substeps] */
+        int hdr[3] = {0, 0, 0}; /* [ok, n_substeps, used_nn] */
         double max_divb = 0.0;
+        double emag_tot = 0.0;
+        std::vector<MhdCellState> cells;
+
+        /* Check async Engine 1 published SO(3)-equivariant neural MHD operator when use_neural == true */
+        bool have_nn = false;
+        bool need_xval = false;
+        MlMhdNormBox nb{};
+        if(use_neural) {
+            if(g_ml_mhd_ctx.op_id < 0) { (void)ml_op_mhd_init(); }
+            (void)ml_engine_dag_poll();
+            if(rank == 0) {
+                for(int i = 0; i < n_core_glob; i++) {
+                    const MhdGasWire &w = glob_core[(size_t)i];
+                    const double vp = w.mass / std::max(1.0e-30, w.density / a0_3);
+                    emag_tot += 0.5 * (w.VB[0]*w.VB[0] + w.VB[1]*w.VB[1] + w.VB[2]*w.VB[2]) / std::max(1.0e-30, vp);
+                }
+            }
+            MPI_Bcast(&emag_tot, 1, MPI_DOUBLE, 0, comm);
+
+            int hn_loc = 0;
+            uint64_t pub_gen = 0ULL;
+            if(rank == 0 && g_ml_mhd_ctx.op_id >= 0) {
+                g_ml_mhd_ctx.release_lease();
+                MlModelIdentity pid{};
+                MhdExecSpace fg_ex{};
+                if(ml_engine_get_published_identity(g_ml_mhd_ctx.op_id, 0, pid) &&
+                   pid.generation > 0ULL && pid.generation != g_ml_mhd_ctx.rejected_gen &&
+                   ml_engine_acquire_lease_pinned_raw(g_ml_mhd_ctx.op_id, 0, &fg_ex, pid,
+                                                      g_ml_mhd_ctx.win_lease, false)) {
+                    if(g_ml_mhd_ctx.win_lease.dev_params != nullptr &&
+                       ml_mhd_unpack_norm_aux(g_ml_mhd_ctx.win_lease.host_aux, g_ml_mhd_ctx.win_lease.arch.n_aux, nb)) {
+                        const bool em_ok = !(nb.train_emag_tot > 0.0 &&
+                            std::fabs(emag_tot - nb.train_emag_tot) / nb.train_emag_tot > ML_MHD_EMAG_DRIFT);
+                        if(em_ok) { hn_loc = 1; pub_gen = pid.generation; }
+                    }
+                    if(!hn_loc) { g_ml_mhd_ctx.release_lease(); }
+                }
+            }
+            MPI_Bcast(&hn_loc,  1, MPI_INT, 0, comm);
+            MPI_Bcast(&pub_gen, 1, MPI_UINT64_T, 0, comm);
+            if(hn_loc) {
+                MPI_Bcast(&nb, (int)sizeof(MlMhdNormBox), MPI_BYTE, 0, comm);
+                if(pub_gen != g_ml_mhd_ctx.verified_gen) {
+                    if(!ml_mhd_verify_new_gen_rmse_collective(comm, g_ml_mhd_ctx.win_lease, nb)) {
+                        g_ml_mhd_ctx.rejected_gen   = pub_gen;
+                        g_ml_mhd_ctx.published      = 0;
+                        g_ml_mhd_ctx.validated_xwin = 0;
+                        g_ml_mhd_ctx.release_lease();
+                        hn_loc = 0;
+                    } else {
+                        g_ml_mhd_ctx.verified_gen   = pub_gen;
+                        g_ml_mhd_ctx.validated_xwin = 0;
+                    }
+                }
+            }
+            if(hn_loc) {
+                g_ml_mhd_ctx.norm      = nb;
+                g_ml_mhd_ctx.published = 1;
+                have_nn   = true;
+                need_xval = (g_ml_mhd_ctx.validated_xwin == 0);
+            } else {
+                g_ml_mhd_ctx.published      = 0;
+                g_ml_mhd_ctx.validated_xwin = 0;
+            }
+        }
+
+        int xval_res[2] = {0, 1};
+        double xval_rmse = 1.0;
 
         if(rank == 0) {
-            std::vector<MhdFaceEdge> edges;
-            mhd_build_core_edges(glob_core, edges, a0_e);
-
-            std::vector<MhdCellState> cells((size_t)n_core_glob);
+            cells.resize((size_t)n_core_glob);
             for(int i = 0; i < n_core_glob; i++) {
                 const MhdGasWire &w = glob_core[(size_t)i];
                 const double rho_phys = std::max(1.0e-30, w.density / a0_3);
@@ -1051,19 +1638,69 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                 cs.grad_phi = {w.grad_phi[0], w.grad_phi[1], w.grad_phi[2]};
             }
 
-            int n_sub = 0;
-            const bool ok0 = run_hlld_gpu_interior(cells, edges, dt_w, gamma_val, u_floor,
-                                                   en_ded, par_sig, hyp_sig,
-                                                   n_sub, max_divb, out_wires);
-            hdr[0] = ok0 ? 1 : 0;
-            hdr[1] = n_sub;
+            if(have_nn && !need_xval && g_ml_mhd_ctx.win_lease.active && g_ml_mhd_ctx.win_lease.dev_params) {
+                /* Verified O(1) GPU SO(3)-equivariant neural MHD macro-step (skips 50-256 HLLD substeps!) */
+                if(run_mhd_neural_gpu_interior(cells, dt_w, gamma_val, u_floor, en_ded, par_sig, hyp_sig,
+                                               g_ml_mhd_ctx.win_lease.dev_params, nb, out_wires)) {
+                    hdr[0] = 1;
+                    hdr[1] = 1;
+                    hdr[2] = 1;
+                }
+            }
+            if(!hdr[0]) {
+                std::vector<MhdFaceEdge> edges;
+                mhd_build_core_edges(glob_core, edges, a0_e);
+                int n_sub = 0;
+                const bool ok0 = run_hlld_gpu_interior(cells, edges, dt_w, gamma_val, u_floor,
+                                                       en_ded, par_sig, hyp_sig,
+                                                       n_sub, max_divb, out_wires);
+                hdr[0] = ok0 ? 1 : 0;
+                hdr[1] = n_sub;
+                hdr[2] = 0;
+                if(ok0 && have_nn && need_xval && g_ml_mhd_ctx.win_lease.active && g_ml_mhd_ctx.win_lease.dev_params) {
+                    std::vector<MhdCoreOutWire> nn_wires;
+                    xval_res[0] = 1;
+                    xval_res[1] = 0;
+                    if(run_mhd_neural_gpu_interior(cells, dt_w, gamma_val, u_floor, en_ded, par_sig, hyp_sig,
+                                                   g_ml_mhd_ctx.win_lease.dev_params, nb, nn_wires) &&
+                       nn_wires.size() == out_wires.size()) {
+                        double mse = 0.0;
+                        int nv = 0;
+                        for(int i = 0; i < n_core_glob; i++) {
+                            const double vb_sc = std::max(1.0e-30, sqrt(v_n2(cells[(size_t)i].VB)));
+                            for(int d = 0; d < 3; d++) {
+                                const double e = (nn_wires[(size_t)i].VB[d] - out_wires[(size_t)i].VB[d]) / vb_sc;
+                                if(std::isfinite(e)) { mse += e * e; nv++; }
+                            }
+                        }
+                        xval_rmse = (nv > 0) ? sqrt(mse / (double)nv) : 1.0;
+                        if(std::isfinite(xval_rmse) && xval_rmse < ML_MHD_XVAL_TOL) { xval_res[1] = 1; }
+                    }
+                }
+            }
         }
+        g_ml_mhd_ctx.release_lease();
         if(n_ranks > 1) {
-            MPI_Bcast(hdr, 2, MPI_INT, 0, comm);
+            MPI_Bcast(hdr, 3, MPI_INT, 0, comm);
             MPI_Bcast(&max_divb, 1, MPI_DOUBLE, 0, comm);
+            MPI_Bcast(xval_res, 2, MPI_INT, 0, comm);
+            MPI_Bcast(&xval_rmse, 1, MPI_DOUBLE, 0, comm);
             if(hdr[0]) {
                 MPI_Bcast(out_wires.data(), (int)(out_wires.size() * sizeof(MhdCoreOutWire)), MPI_BYTE, 0, comm);
             }
+        }
+        if(xval_res[0]) {
+            if(xval_res[1]) {
+                g_ml_mhd_ctx.validated_xwin = 1;
+                g_ml_mhd_ctx.last_val_rmse  = xval_rmse;
+            } else {
+                g_ml_mhd_ctx.rejected_gen   = g_ml_mhd_ctx.verified_gen;
+                g_ml_mhd_ctx.published      = 0;
+                g_ml_mhd_ctx.validated_xwin = 0;
+            }
+        }
+        if(use_neural && hdr[0] && !hdr[2] && !have_nn) {
+            ml_mhd_submit_async_dag_train(comm, topo_epoch, cells, out_wires, dt_w, gamma_val, u_floor, emag_tot);
         }
 
         if(hdr[0]) {
@@ -1102,7 +1739,8 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
             res_out.dE_mag_loc = dE_mag_loc;
             MPI_Allreduce(&dE_mag_loc, &res_out.dE_mag_glob, 1, MPI_DOUBLE, MPI_SUM, comm);
 
-            g_mhd_stats.hlld_calls++;
+            if(hdr[2]) { g_mhd_stats.nn_calls++; }
+            else       { g_mhd_stats.hlld_calls++; }
             g_mhd_stats.substeps_tot += (uint64_t)hdr[1];
             if(max_divb > g_mhd_stats.max_divb_seen) { g_mhd_stats.max_divb_seen = max_divb; }
             g_mhd_stats.eval_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -39,15 +39,20 @@ struct MlMhdWindowResult {
 };
 
 /* Lifecycle & diagnostics */
+bool ml_op_mhd_init(void);
 void ml_op_mhd_reset_stats(void);
 void ml_op_mhd_finalize(void);
 void ml_op_mhd_get_stats(uint64_t *calls, uint64_t *hlld_calls, uint64_t *induct_calls,
                          uint64_t *substeps_tot, uint64_t *vetoes,
-                         double *max_divb_seen, double *eval_ms);
+                         double *max_divb_seen, double *eval_ms,
+                         uint64_t *nn_calls = nullptr, int *published_out = nullptr,
+                         int *xval_out = nullptr, double *val_rmse_out = nullptr,
+                         double *train_ms_out = nullptr);
 
 /* Collective pre-projection ideal MFM-MHD super-step operator.
  * Runs BEFORE ss_project_collective_conservation() so Lorentz increments (when
- * HLLD runs) and exact dE_mag_glob enter total energy conservation cleanly. */
+ * HLLD or SO(3)-equivariant Neural MHD runs) and exact dE_mag_glob enter total
+ * energy conservation cleanly. */
 bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                                        double dt_w,
                                        const double x_c0[3], const double v_c0[3],
@@ -63,7 +68,9 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                                        MlMhdWindowResult &res_out,
                                        double a0 = 1.0,
                                        double a1 = 1.0,
-                                       double H0 = 0.0);
+                                       double H0 = 0.0,
+                                       bool use_neural = false,
+                                       uint64_t topo_epoch = 0ULL);
 
 /* Compute exact collective magnetic energy change caused by applying cross-cut
  * exterior magnetic flux cc_mhd_b_glob[0..2] volume-weighted to committed core

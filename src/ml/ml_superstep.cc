@@ -5835,6 +5835,9 @@ bool ml_superstep_register_operators(MPI_Comm comm)
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(!ml_op_rt_init()) {return false;}
 #endif
+#if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(!ml_op_mhd_init()) {return false;}
+#endif
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(!ml_op_cr_init()) {return false;}
 #endif
@@ -9177,7 +9180,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 mhd_vel_end.empty() ? nullptr : mhd_vel_end.data(),
                 mhd_u_end.empty()   ? nullptr : mhd_u_end.data(),
                 g_ss_ctx.open_mhd_res,
-                g_ss_ctx.open_cosmo.a0, g_ss_ctx.open_cosmo.a1, g_ss_ctx.open_cosmo.H0);
+                g_ss_ctx.open_cosmo.a0, g_ss_ctx.open_cosmo.a1, g_ss_ctx.open_cosmo.H0,
+                /*use_neural=*/(g_ss_ctx.mode == 1), topo_ep);
             if(!mhd_ok) {
                 g_ss_ctx.open_mhd_res = MlMhdWindowResult{};
                 g_ss_ctx.open_ti_beg = (int64_t)All.Ti_Current;
@@ -12299,13 +12303,15 @@ void ml_superstep_finalize(void)
     if(g_ss_ctx.cc_rad_uvm)  {gizmo_gpu_free_shared(g_ss_ctx.cc_rad_uvm);  g_ss_ctx.cc_rad_uvm  = nullptr; g_ss_ctx.cc_rad_bins = 0;}
 #if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(ThisTask == 0 && g_ss_ctx.mode != 0) {
-        uint64_t mc = 0, mh = 0, mi = 0, ms = 0, mv = 0;
-        double mdiv = 0.0, mms = 0.0;
-        ml_op_mhd_get_stats(&mc, &mh, &mi, &ms, &mv, &mdiv, &mms);
-        printf("ML_OP_MHD SUMMARY calls=%llu hlld=%llu induct=%llu substeps=%llu vetoes=%llu "
-               "cc_harvest=%llu max_divb=%.4e eval_ms=%.2f\n",
-               (unsigned long long)mc, (unsigned long long)mh, (unsigned long long)mi,
-               (unsigned long long)ms, (unsigned long long)mv,
+        uint64_t mc = 0, mh = 0, mi = 0, ms = 0, mv = 0, mnn = 0;
+        double mdiv = 0.0, mms = 0.0, mrmse = 1.0, mtms = 0.0;
+        int mpub = 0, mxv = 0;
+        ml_op_mhd_get_stats(&mc, &mh, &mi, &ms, &mv, &mdiv, &mms, &mnn, &mpub, &mxv, &mrmse, &mtms);
+        printf("ML_OP_MHD SUMMARY calls=%llu hlld=%llu nn=%llu induct=%llu substeps=%llu vetoes=%llu "
+               "pub=%d xval=%d rmse=%.4f train_ms=%.2f cc_harvest=%llu max_divb=%.4e eval_ms=%.2f\n",
+               (unsigned long long)mc, (unsigned long long)mh, (unsigned long long)mnn,
+               (unsigned long long)mi, (unsigned long long)ms, (unsigned long long)mv,
+               mpub, mxv, mrmse, mtms,
                (unsigned long long)g_ss_ctx.stat_mhd_harvested, mdiv, mms);
         fflush(stdout);
     }
