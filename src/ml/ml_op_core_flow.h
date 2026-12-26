@@ -147,7 +147,8 @@ struct MlCfPocketMeta {
     double   gamma_gas     = 5.0 / 3.0;
     double   u_min         = 1.0e-12;
     double   G_const       = 1.0;
-    double   box_L[3]      = {0.0, 0.0, 0.0}; /* >0 enables periodic minimum-image wrap per axis */
+    double   box_L[3]      = {0.0, 0.0, 0.0}; /* >0 enables periodic minimum-image wrap per axis (hydro) */
+    int      grav_periodic = 0;               /* 1 iff gravity is also periodic (BOX_PERIODIC && !GRAVITY_NOT_PERIODIC) */
     int      has_gas       = 0;
     int      use_cooling   = 0;
     int      use_rt        = 0;

@@ -221,8 +221,10 @@ struct MlOpRtCtx {
 
     /* Per-window hook state & RAII-managed device-pinned lease (zero D2H/H2D weight copies) */
     MlModelLease        win_lease{};
-    bool                win_used_warm = false;
-    bool                win_have_hops = false;
+    bool                win_used_warm     = false;
+    bool                win_warm_disabled = false;
+    bool                win_pred_fresh    = false;
+    bool                win_have_hops     = false;
     int                 win_hop_seg   = -1;
     int                 win_hop_km    = -1;
     std::vector<double> win_teach_X;
@@ -689,8 +691,10 @@ static void ml_rt_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double lum_t
 {
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
     ctx->release_win_lease();
-    ctx->win_used_warm = false;
-    ctx->win_have_hops = false;
+    ctx->win_used_warm     = false;
+    ctx->win_warm_disabled = false;
+    ctx->win_pred_fresh    = false;
+    ctx->win_have_hops     = false;
     ctx->win_hop_seg   = -1;
     ctx->win_hop_km    = -1;
     ctx->win_teach_X.clear();
@@ -765,13 +769,17 @@ static bool ml_rt_hook_predict_warm_dev(void *ctx_ptr, const RtImplicitDevView *
                                         int n_core, int n_tot, double dt_macro)
 {
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
-    if(!ctx->win_lease.active || !ctx->win_lease.dev_params || !ctx->ws.ensure(n_core)) {return false;}
+    ctx->win_pred_fresh = false;
+    if(ctx->win_warm_disabled || !ctx->win_lease.active || !ctx->win_lease.dev_params || !ctx->ws.ensure(n_core)) {
+        return false;
+    }
     ml_rt_compute_multihop_dev(ctx->ws, *dv, n_core, n_tot, dt_macro);
     ctx->win_have_hops = true;
     ctx->win_hop_seg   = dv->seg_idx;
     ctx->win_hop_km    = dv->k_macro_idx;
     ml_rt_predict_warm_kernel_dev(ctx->ws, *dv, ctx->win_lease.dev_params,
                                   n_core, n_tot, dt_macro, ctx->norm);
+    ctx->win_pred_fresh = true;
     ctx->stat_warm_uses++;
     return true;
 }
@@ -783,20 +791,31 @@ static void ml_rt_hook_after_solve_dev(void *ctx_ptr, const RtImplicitDevView *d
 {
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
     if(do_xval) {
-        const double x_rmse = ml_rt_eval_xval_rmse_dev(*dv, n_core, n_tot);
-        int xv_loc = (std::isfinite(x_rmse) && x_rmse < ML_RT_XVAL_TOL) ? 1 : 0;
-        int xv_glob = 0;
-        MPI_Allreduce(&xv_loc, &xv_glob, 1, MPI_INT, MPI_LAND, comm);
-        if(xv_glob) {
-            ctx->validated_xwin = 1;
-            ctx->last_val_rmse  = x_rmse;
-        } else {
-            ctx->rejected_gen   = ctx->verified_gen;
-            ctx->published      = 0;
-            ctx->validated_xwin = 0;
-            ctx->win_used_warm  = false;
-            if(keep_warm_out) {*keep_warm_out = false;}
+        /* Gate cross-window validation on collective fresh warm prediction so a cold fallback
+         * (e.g. workspace growth failure on any rank) never reads stale dv->d_warm_u. */
+        int pred_loc = ctx->win_pred_fresh ? 1 : 0, pred_all = 0;
+        MPI_Allreduce(&pred_loc, &pred_all, 1, MPI_INT, MPI_LAND, comm);
+        ctx->win_pred_fresh = false;
+        if(pred_all) {
+            const double x_rmse = ml_rt_eval_xval_rmse_dev(*dv, n_core, n_tot);
+            int xv_loc = (std::isfinite(x_rmse) && x_rmse < ML_RT_XVAL_TOL) ? 1 : 0;
+            int xv_glob = 0;
+            MPI_Allreduce(&xv_loc, &xv_glob, 1, MPI_INT, MPI_LAND, comm);
+            if(xv_glob) {
+                ctx->validated_xwin = 1;
+                ctx->last_val_rmse  = x_rmse;
+            } else {
+                ctx->rejected_gen      = ctx->verified_gen;
+                ctx->published         = 0;
+                ctx->validated_xwin    = 0;
+                ctx->win_used_warm     = false;
+                ctx->win_warm_disabled = true;
+                ctx->release_win_lease();
+                if(keep_warm_out) {*keep_warm_out = false;}
+            }
         }
+    } else {
+        ctx->win_pred_fresh = false;
     }
     if(do_sample) {
         int ws_loc = ctx->ws.ensure(n_core) ? 1 : 0;

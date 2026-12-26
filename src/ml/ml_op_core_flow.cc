@@ -825,6 +825,7 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
     auto d_duc   = ws.d_duc;
     auto d_out   = ws.d_out;
     const double bx = meta.box_L[0], by = meta.box_L[1], bz = meta.box_L[2];
+    const int grav_per = (meta.grav_periodic != 0) ? 1 : 0;
     const double Gc = meta.G_const;
     const double gam = meta.gamma_gas;
     const double u_min = meta.u_min;
@@ -867,28 +868,31 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
                 for(int j = 0; j < n_all; j++) {
                     if(j == i) {continue;}
                     const MlCfMemberState mj = d_mem(j);
-                    double dx = d_pos(j, 0) - xi;
-                    double dy = d_pos(j, 1) - yi;
-                    double dz = d_pos(j, 2) - zi;
-                    ml_cf_wrap_delta(dx, dy, dz, bx, by, bz);
-                    const double r2 = dx*dx + dy*dy + dz*dz;
+                    double dx_g = d_pos(j, 0) - xi;
+                    double dy_g = d_pos(j, 1) - yi;
+                    double dz_g = d_pos(j, 2) - zi;
+                    double dx_h = dx_g, dy_h = dy_g, dz_h = dz_g;
+                    ml_cf_wrap_delta(dx_h, dy_h, dz_h, bx, by, bz);
+                    if(grav_per) {dx_g = dx_h; dy_g = dy_h; dz_g = dz_h;}
+                    const double r2_g = dx_g*dx_g + dy_g*dy_g + dz_g*dz_g;
+                    const double r2_h = dx_h*dx_h + dy_h*dy_h + dz_h*dz_h;
                     const double hj = ml_cf_fmax(1.0e-6, mj.h);
                     if(Gc > 0.0) {
                         const double hg_j = 2.8 * ((mj.eps_grav > 0.0) ? mj.eps_grav : hj);
                         double wp_dummy = 0.0, fac_g = 0.0;
-                        ml_cf_native_grav_pair_dev(r2, hg_i, hg_j, wp_dummy, fac_g);
+                        ml_cf_native_grav_pair_dev(r2_g, hg_i, hg_j, wp_dummy, fac_g);
                         const double gfac = Gc * mj.mass * fac_g;
-                        agx += gfac * dx; agy += gfac * dy; agz += gfac * dz;
+                        agx += gfac * dx_g; agy += gfac * dy_g; agz += gfac * dz_g;
                     }
                     if(mi.is_gas && mj.is_gas) {
                         const double Pj = (gam - 1.0) * d_rho(j) * d_u(j);
                         const double csj = sqrt(gam * (gam - 1.0) * d_u(j));
-                        const double dv_dr = (d_vel(j, 0) - vxi) * dx + (d_vel(j, 1) - vyi) * dy + (d_vel(j, 2) - vzi) * dz;
+                        const double dv_dr = (d_vel(j, 0) - vxi) * dx_h + (d_vel(j, 1) - vyi) * dy_h + (d_vel(j, 2) - vzi) * dz_h;
                         double pterm = 0.0, du_p = 0.0, drho_p = 0.0;
-                        ml_cf_sph_pair_terms_dev(r2, dv_dr, hi, hj, d_rho(i), d_rho(j),
+                        ml_cf_sph_pair_terms_dev(r2_h, dv_dr, hi, hj, d_rho(i), d_rho(j),
                                                  Pi, Pj, csi, csj, ri2_inv, mj.mass,
                                                  pterm, du_p, drho_p);
-                        apx += pterm * dx; apy += pterm * dy; apz += pterm * dz;
+                        apx += pterm * dx_h; apy += pterm * dy_h; apz += pterm * dz_h;
                         du_rate   += du_p;
                         drho_rate += drho_p;
                     }
@@ -1137,6 +1141,7 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
     const double u_min_c = meta.u_min;
     const double ac0 = meta.a_com[0], ac1 = meta.a_com[1], ac2 = meta.a_com[2];
     const double bx = meta.box_L[0], by = meta.box_L[1], bz = meta.box_L[2];
+    const int grav_per = (meta.grav_periodic != 0) ? 1 : 0;
 
     using TeamPol = Kokkos::TeamPolicy<MlCfExecSpace>;
     using TeamMem = typename TeamPol::member_type;
@@ -1170,36 +1175,52 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                     if(j == i) {return;}
                     const MlCfMemberState mj = d_mem_e(j);
                     const double hj   = ml_cf_fmax(1.0e-6, mj.h);
-                    double dx0 = d_r0_e(j, 0) - x0, dy0 = d_r0_e(j, 1) - y0, dz0 = d_r0_e(j, 2) - z0;
-                    double dx1 = d_r1_e(j, 0) - x1, dy1 = d_r1_e(j, 1) - y1, dz1 = d_r1_e(j, 2) - z1;
-                    ml_cf_wrap_delta(dx0, dy0, dz0, bx, by, bz);
-                    ml_cf_wrap_delta(dx1, dy1, dz1, bx, by, bz);
-                    const double r0sq = dx0*dx0 + dy0*dy0 + dz0*dz0;
+                    double dx0_h = d_r0_e(j, 0) - x0, dy0_h = d_r0_e(j, 1) - y0, dz0_h = d_r0_e(j, 2) - z0;
+                    double dx1_h = d_r1_e(j, 0) - x1, dy1_h = d_r1_e(j, 1) - y1, dz1_h = d_r1_e(j, 2) - z1;
+                    ml_cf_wrap_delta(dx0_h, dy0_h, dz0_h, bx, by, bz);
+                    ml_cf_wrap_delta(dx1_h, dy1_h, dz1_h, bx, by, bz);
+                    const double r0sq_h = dx0_h*dx0_h + dy0_h*dy0_h + dz0_h*dz0_h;
                     if(Gc > 0.0) {
-                        const double hg_j = 2.8 * ((mj.eps_grav > 0.0) ? mj.eps_grav : hj);
-                        const double r1sq = dx1*dx1 + dy1*dy1 + dz1*dz1;
+                        double dx0_g = dx0_h, dy0_g = dy0_h, dz0_g = dz0_h;
+                        double dx1_g = dx1_h, dy1_g = dy1_h, dz1_g = dz1_h;
+                        if(!grav_per && (bx > 0.0 || by > 0.0 || bz > 0.0)) {
+                            /* Native non-periodic gravity separation under BOX_PERIODIC + GRAVITY_NOT_PERIODIC */
+                            double drjx = d_r1_e(j, 0) - d_r0_e(j, 0);
+                            double drjy = d_r1_e(j, 1) - d_r0_e(j, 1);
+                            double drjz = d_r1_e(j, 2) - d_r0_e(j, 2);
+                            ml_cf_wrap_delta(drjx, drjy, drjz, bx, by, bz);
+                            dx0_g = mj.x[0] - mi.x[0];
+                            dy0_g = mj.x[1] - mi.x[1];
+                            dz0_g = mj.x[2] - mi.x[2];
+                            dx1_g = (mj.x[0] + drjx) - (mi.x[0] + drx);
+                            dy1_g = (mj.x[1] + drjy) - (mi.x[1] + dry);
+                            dz1_g = (mj.x[2] + drjz) - (mi.x[2] + drz);
+                        }
+                        const double hg_j  = 2.8 * ((mj.eps_grav > 0.0) ? mj.eps_grav : hj);
+                        const double r0sq_g = dx0_g*dx0_g + dy0_g*dy0_g + dz0_g*dz0_g;
+                        const double r1sq_g = dx1_g*dx1_g + dy1_g*dy1_g + dz1_g*dz1_g;
                         double wp0 = 0.0, fac0 = 0.0, wp1 = 0.0, fac1 = 0.0;
-                        ml_cf_native_grav_pair_dev(r0sq, hg_i, hg_j, wp0, fac0);
-                        ml_cf_native_grav_pair_dev(r1sq, hg_i, hg_j, wp1, fac1);
+                        ml_cf_native_grav_pair_dev(r0sq_g, hg_i, hg_j, wp0, fac0);
+                        ml_cf_native_grav_pair_dev(r1sq_g, hg_i, hg_j, wp1, fac1);
                         const double gf0 = Gc * mj.mass * fac0;
                         loc.dphi      += 0.5 * Gc * m_i * mj.mass * (wp1 - wp0);
-                        loc.ag_int[0] += gf0 * dx0;
-                        loc.ag_int[1] += gf0 * dy0;
-                        loc.ag_int[2] += gf0 * dz0;
+                        loc.ag_int[0] += gf0 * dx0_g;
+                        loc.ag_int[1] += gf0 * dy0_g;
+                        loc.ag_int[2] += gf0 * dz0_g;
                     }
                     if(b_hyd && mj.is_gas) {
                         const double rj = ml_cf_fmax(1.0e-30, mj.rho);
                         const double uj = ml_cf_fmax(u_min_c, mj.u);
                         const double Pj = (gam - 1.0) * rj * uj;
                         const double csj = sqrt(gam * (gam - 1.0) * uj);
-                        const double dv_dr = (mj.v[0] - mi.v[0]) * dx0 + (mj.v[1] - mi.v[1]) * dy0 + (mj.v[2] - mi.v[2]) * dz0;
+                        const double dv_dr = (mj.v[0] - mi.v[0]) * dx0_h + (mj.v[1] - mi.v[1]) * dy0_h + (mj.v[2] - mi.v[2]) * dz0_h;
                         double pterm = 0.0, du_p = 0.0, drho_dummy = 0.0;
-                        ml_cf_sph_pair_terms_dev(r0sq, dv_dr, hi, hj, ri_safe, rj,
+                        ml_cf_sph_pair_terms_dev(r0sq_h, dv_dr, hi, hj, ri_safe, rj,
                                                  Pi, Pj, csi, csj, ri2_inv, mj.mass,
                                                  pterm, du_p, drho_dummy);
-                        loc.ap_int[0] += pterm * dx0;
-                        loc.ap_int[1] += pterm * dy0;
-                        loc.ap_int[2] += pterm * dz0;
+                        loc.ap_int[0] += pterm * dx0_h;
+                        loc.ap_int[1] += pterm * dy0_h;
+                        loc.ap_int[2] += pterm * dz0_h;
                         loc.du_int    += du_p;
                     }
                 }, pa);
