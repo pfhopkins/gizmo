@@ -396,11 +396,15 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         if(nck > 0u && !pop_raw(tmp_c[r].keys.data(), (size_t)nck * sizeof(MlParticleKey))) {return false;}
     }
     uint32_t rt_len = 0u;
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
     size_t rt_off = 0u;
+#endif
     if(ver == 3u) {
         if(!pop_raw(&rt_len, sizeof(rt_len))) {return false;}
         if(rt_len > (2u << 20) || off + (size_t)rt_len != len) {return false;}
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
         rt_off = off;
+#endif
         off += (size_t)rt_len;
     } else if(off != len) {
         return false;
@@ -410,7 +414,7 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         if(!ml_op_rt_restore_restart_blob(data + rt_off, (size_t)rt_len)) {return false;}
     }
 #else
-    (void)rt_off; (void)rt_len;
+    (void)rt_len;
 #endif
     g_cf_cohort_budgets = std::move(tmp_b);
     for(uint32_t r = 0u; r < n_slots; r++) {
@@ -1115,22 +1119,27 @@ static inline void cf_charge_cohort_budget_once(int budget_idx, double signed_al
 }
 
 /* Shared helper arming closing trapezoidal MFM boundary flux reconciliation for BOTH normal
- * gas-collar commits AND elapsed gas-collar recoveries (holding budget settlement pending until
- * reconciliation confirms or replaces the final accepted endpoint!). */
+ * gas-collar commits AND elapsed gas recoveries (holding budget settlement pending until
+ * reconciliation confirms or replaces the final accepted endpoint!). When zero_opening_flux==true
+ * (pocket was isolated at opening and first contacted exterior gas before/at closing), opening
+ * boundary force/power are identically 0 so reconciliation applies the exact closing half-step flux! */
 static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_interval,
-                                                  double pending_alpha, int budget_idx)
+                                                  double pending_alpha, int budget_idx,
+                                                  bool zero_opening_flux = false)
 {
     double loc_fe[4] = {0.0, 0.0, 0.0, 0.0}, glob_fe[4] = {0.0, 0.0, 0.0, 0.0};
-    for(const auto &s0 : pc.open_states) {
-        if(!s0.is_gas) {continue;}
-        const double m = s0.mass;
-        const double vrx = s0.v[0] - pc.meta.v_com[0];
-        const double vry = s0.v[1] - pc.meta.v_com[1];
-        const double vrz = s0.v[2] - pc.meta.v_com[2];
-        loc_fe[0] += m * s0.a_hyd[0];
-        loc_fe[1] += m * s0.a_hyd[1];
-        loc_fe[2] += m * s0.a_hyd[2];
-        loc_fe[3] += m * (s0.a_hyd[0]*vrx + s0.a_hyd[1]*vry + s0.a_hyd[2]*vrz + s0.dtu_hyd_raw);
+    if(!zero_opening_flux) {
+        for(const auto &s0 : pc.open_states) {
+            if(!s0.is_gas) {continue;}
+            const double m = s0.mass;
+            const double vrx = s0.v[0] - pc.meta.v_com[0];
+            const double vry = s0.v[1] - pc.meta.v_com[1];
+            const double vrz = s0.v[2] - pc.meta.v_com[2];
+            loc_fe[0] += m * s0.a_hyd[0];
+            loc_fe[1] += m * s0.a_hyd[1];
+            loc_fe[2] += m * s0.a_hyd[2];
+            loc_fe[3] += m * (s0.a_hyd[0]*vrx + s0.a_hyd[1]*vry + s0.a_hyd[2]*vrz + s0.dtu_hyd_raw);
+        }
     }
     int loc_nm = (int)pc.member_indices.size(), glob_nm = 0;
     MPI_Allreduce(loc_fe, glob_fe, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -1224,7 +1233,8 @@ static double cf_compute_v_scale_collective(const std::vector<MlCfMemberState> &
 static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ctx_tag,
                                                  bool arm_closing_if_recovered = false,
                                                  bool arm_cooling_if_recovered = false,
-                                                 bool refresh_active_list = true)
+                                                 bool refresh_active_list = true,
+                                                 bool force_bndry_reconcile = false)
 {
     int need_loc = pc.pending_elapsed_recovery ? 1 : 0;
     int need_all = 0;
@@ -1349,17 +1359,21 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: elapsed-interval interruption recovery failed");
         return false;
     }
-    /* Settle recovery energy defect: if pocket has an embedded gas collar, defer charging into
-     * cf_arm_closing_bndry_reconcile() so any boundary-shock replacement checks & charges ONCE! */
+    /* Settle recovery energy defect: if pocket has an embedded gas collar OR newly contacted
+     * exterior gas before/at closing, defer charging into cf_arm_closing_bndry_reconcile() so
+     * closing flux is reconciled (with zero opening flux if previously isolated) and charged ONCE! */
     const int rec_bidx = pc.active_budget_idx;
-    if(pc.meta.has_gas && pc.meta.has_bndry_collar) {
-        cf_arm_closing_bndry_reconcile(pc, dt_el, alpha_rec, rec_bidx);
+    if(pc.meta.has_gas && (pc.meta.has_bndry_collar || force_bndry_reconcile)) {
+        cf_arm_closing_bndry_reconcile(pc, dt_el, alpha_rec, rec_bidx,
+                                       /*zero_opening_flux=*/(pc.meta.has_bndry_collar == 0));
     } else {
         cf_charge_cohort_budget_once(rec_bidx, alpha_rec);
     }
     pc.active_budget_idx = -1;
     /* Rebase recovered member scheduler clocks (Ti_begstep, dt_step, TimeBin) to All.Ti_Current
-     * using exact O(1)-per-member timebin relinking (ZERO O(NumPart) reconstruct_timebins scans!). */
+     * using exact O(1)-per-member timebin relinking (ZERO O(NumPart) reconstruct_timebins scans!).
+     * ALWAYS satisfy Ti_begstep + dt_step == All.Ti_Current (decoupled from closing-kick suppression!)
+     * so src/core/timestep.cc:587 starts the next step at All.Ti_Current, never one step ahead! */
     int b_sync = (int)All.HighestActiveTimeBin;
     if(b_sync < 1) {b_sync = 1;}
     integertime dt_sync = GET_INTEGERTIME_FROM_TIMEBIN(b_sync);
@@ -1382,7 +1396,7 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         }
 #endif
         cf_write_evolved_member_state(i, rec_out[(size_t)k], rec_ne[(size_t)k], dt_el);
-        P[i].Ti_begstep = arm_closing_if_recovered ? (All.Ti_Current - dt_sync) : All.Ti_Current;
+        P[i].Ti_begstep = All.Ti_Current - dt_sync;
         P[i].dt_step    = dt_sync;
         P[i].TimeBin    = (short int)b_sync;
         cf_relink_particle_timebin(i, old_tb, b_sync, old_sfr, old_sm, old_sdm, old_smd);
@@ -2224,7 +2238,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             double loc_hcol_exact = h_collar_max;
             int loc_has_ext = (h_collar_max > 0.0) ? 1 : 0;
             int loc_min_col_sym = glob_min_col_best;
-            g_cf_spatial_grid.for_each_in_range(seed_x, r_sym_search, [&](int j) {
+            bool sym_trunc_loc = false;
+            g_cf_spatial_grid.for_each_in_range_bounded(seed_x, r_sym_search, sparse_visit_cap, sym_trunc_loc, [&](int j) {
                 if(P[j].Type != 0 || !(P[j].Mass > 0.0)) {return;}
                 double pos_j[3];
                 cf_current_pos(j, pos_j);
@@ -2248,6 +2263,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     if(bj < loc_min_col_sym) {loc_min_col_sym = bj;}
                 }
             });
+            int sym_tr_l = sym_trunc_loc ? 1 : 0, sym_tr_any = 0;
+            MPI_Allreduce(&sym_tr_l, &sym_tr_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+            if(sym_tr_any != 0) {
+                excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, std::max(0.05, r_cut)});
+                continue;
+            }
             int glob_has_ext = 0, glob_min_col_sym = TIMEBINS;
             double glob_hcol_exact = 0.0;
             MPI_Allreduce(&loc_has_ext,     &glob_has_ext,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
@@ -3030,7 +3051,8 @@ static bool cf_check_and_interrupt_gas_pockets_density(bool is_post_density,
             }
         }
         const bool did_rec = cf_complete_elapsed_recovery_or_stop(
-            pc, "ml_superstep:cf_dens_recover", /*arm_closing=*/true, /*arm_cooling=*/true, /*refresh_active_list=*/false);
+            pc, "ml_superstep:cf_dens_recover", /*arm_closing=*/true, /*arm_cooling=*/true,
+            /*refresh_active_list=*/false, /*force_bndry_reconcile=*/true);
         cf_clear_pocket_flags(&pc, /*clear_closing=*/!did_rec, /*clear_cooling=*/!did_rec);
         any_interrupted = true;
     }
@@ -3086,7 +3108,8 @@ static void cf_intercept_core_wakeups(void)
             }
         }
         const bool did_rec = cf_complete_elapsed_recovery_or_stop(
-            pc, "ml_superstep:cf_wk_recover", /*arm_closing=*/true, /*arm_cooling=*/true, /*refresh_active_list=*/false);
+            pc, "ml_superstep:cf_wk_recover", /*arm_closing=*/true, /*arm_cooling=*/true,
+            /*refresh_active_list=*/false, /*force_bndry_reconcile=*/true);
         /* Preserve triggering live wakeup requests (both positive hydro wakeups and negative generic wakeups) */
         for(size_t k = 0; k < pc.member_indices.size() && k < saved_wk.size(); k++) {
             const int i = pc.member_indices[k];
@@ -3188,7 +3211,8 @@ static void cf_close_due_windows(void)
                 cf_fatal_recovery_stop("ml_superstep:cf_close_mode1", "ml_superstep core-flow: fatal Engine 2 close");
             } else {
                 did_rec = cf_complete_elapsed_recovery_or_stop(
-                    pc, "ml_superstep:cf_close_m1_recover", /*arm_closing=*/true, /*arm_cooling=*/true);
+                    pc, "ml_superstep:cf_close_m1_recover", /*arm_closing=*/true, /*arm_cooling=*/true,
+                    /*refresh_active_list=*/true, /*force_bndry_reconcile=*/(glob_int_contact != 0));
                 pc.stat_rejected++;
             }
         } else {
@@ -3206,7 +3230,8 @@ static void cf_close_due_windows(void)
                     cf_fatal_recovery_stop("ml_superstep:cf_close_cls", "ml_superstep core-flow: fatal classical close restore");
                 }
                 did_rec = cf_complete_elapsed_recovery_or_stop(
-                    pc, "ml_superstep:cf_close_cls_recover", /*arm_closing=*/true, /*arm_cooling=*/true);
+                    pc, "ml_superstep:cf_close_cls_recover", /*arm_closing=*/true, /*arm_cooling=*/true,
+                    /*refresh_active_list=*/true, /*force_bndry_reconcile=*/(glob_int_contact != 0));
                 pc.stat_rejected++;
             }
         }
@@ -3451,15 +3476,18 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             pc.rec_bndry_pending_alpha = a_rep;
             for(int k = 0; k < n_loc_r; k++) {
                 const int idx_r = pc.rec_bndry_indices[(size_t)k];
-#if defined(COOLING) && defined(COOL_MOLECFRAC_NONEQM)
-                /* Restore opening non-equilibrium H2 fractions BEFORE rewriting endpoint so
-                 * update_explicit_molecular_fraction() never advances chemistry twice over dt_w! */
+                /* Restore opening gas density, KernelRadius, and non-equilibrium H2 fractions BEFORE
+                 * rewriting endpoint so ml_cf_evolved_kernel_radius() computes the exact softening radius
+                 * evaluated by the replacement energy gate and H2 chemistry never advances twice! */
                 if(idx_r >= 0 && idx_r < N_gas && P[idx_r].Type == 0) {
                     const auto &os_k = pc.rec_bndry_open_states[(size_t)k];
+                    if(os_k.rho > 1.0e-30)   {CellP[idx_r].Density   = (MyFloat)os_k.rho;}
+                    if(os_k.h_kernel > 0.0)  {P[idx_r].KernelRadius  = (MyFloat)os_k.h_kernel;}
+#if defined(COOLING) && defined(COOL_MOLECFRAC_NONEQM)
                     if(os_k.fmol_h2 >= 0.0)      {CellP[idx_r].MolecularMassFraction             = (MyFloat)os_k.fmol_h2;}
                     if(os_k.fmol_h2_neut >= 0.0) {CellP[idx_r].MolecularMassFraction_perNeutralH = (MyFloat)os_k.fmol_h2_neut;}
-                }
 #endif
+                }
                 cf_write_evolved_member_state(idx_r, rec_out[(size_t)k], rec_ne[(size_t)k], dt_w);
             }
             if(n_loc_r > 0) {
@@ -3507,6 +3535,7 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
 /* Stage physically consistent CoreFlow member states for snapshot output WITHOUT draining
  * live windows or mutating TimeBin/Ti_begstep/dt_step/Engine 2 (preserves run.cc:1463
  * ti_next_kick_global across intermediate savepositions()!). Paired with cf_unstage_after_snapshot_write(). */
+static void cf_unstage_after_snapshot_write(void);
 static void cf_stage_for_snapshot_write(void)
 {
     if(g_cf_open_count == 0) {return;}
@@ -3571,6 +3600,7 @@ static void cf_stage_for_snapshot_write(void)
             /* Strict interior intermediate snapshot: evaluate read-only elapsed physical state
              * (zero budget charge, zero TimeBin/Ti_begstep mutation, zero Engine 2 interrupt!). */
             std::vector<double> st_ub((size_t)n_local, -1.0), st_duc((size_t)n_local, 0.0), st_ne((size_t)n_local, -1.0);
+            int cool_loc = 1;
 #if defined(COOLING) && !defined(RADTRANSFER)
             if(pc.meta.has_gas) {
                 const double v_sc_st = cf_compute_v_scale_collective(pc.open_states, pc.meta);
@@ -3599,19 +3629,23 @@ static void cf_stage_for_snapshot_write(void)
                             st_duc[(size_t)g_pos[g]] = dc_v[g];
                             st_ne[(size_t)g_pos[g]]  = ne_v[g];
                         }
+                    } else {
+                        cool_loc = 0;
                     }
                 }
             }
 #endif
+            int cool_all = 0;
+            MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             std::vector<MlCfMemberOut> st_out((size_t)n_local);
             double ev_dummy = 0.0;
-            bool ok_st = ml_op_core_flow_propose_collective(
+            bool ok_st = (cool_all != 0) && ml_op_core_flow_propose_collective(
                 MPI_COMM_WORLD, /*mode=*/2, pc.meta, dt_el,
                 pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
                 pc.meta.has_gas ? st_ub.data() : nullptr,
                 pc.meta.has_gas ? st_duc.data() : nullptr,
                 st_out.empty() ? nullptr : st_out.data(), &ev_dummy);
-            if(!ok_st) {
+            if(!ok_st && cool_all != 0) {
                 ok_st = ml_op_core_flow_propose_collective(
                     MPI_COMM_WORLD, /*mode=*/3, pc.meta, dt_el,
                     pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
@@ -3619,12 +3653,20 @@ static void cf_stage_for_snapshot_write(void)
                     pc.meta.has_gas ? st_duc.data() : nullptr,
                     st_out.empty() ? nullptr : st_out.data(), &ev_dummy);
             }
-            if(ok_st) {
-                for(int k = 0; k < n_local; k++) {
-                    const int i = pc.member_indices[(size_t)k];
-                    if(i >= 0 && i < NumPart && st_out[(size_t)k].ok) {
-                        cf_write_evolved_member_state(i, st_out[(size_t)k], st_ne[(size_t)k], dt_el);
-                    }
+            int st_loc = (ok_st && cf_validate_members_match(&pc, pc.member_keys.data(), n_local, &st_out)) ? 1 : 0;
+            int st_all = 0;
+            MPI_Allreduce(&st_loc, &st_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!st_all) {
+                /* Fail closed BEFORE savepositions(): unstage all saved live fields and stop cleanly! */
+                cf_unstage_after_snapshot_write();
+                cf_fatal_recovery_stop("ml_superstep:cf_snapshot_stage",
+                                       "ml_superstep core-flow: failed to stage valid physical snapshot state");
+                return;
+            }
+            for(int k = 0; k < n_local; k++) {
+                const int i = pc.member_indices[(size_t)k];
+                if(i >= 0 && i < NumPart) {
+                    cf_write_evolved_member_state(i, st_out[(size_t)k], st_ne[(size_t)k], dt_el);
                 }
             }
         }
