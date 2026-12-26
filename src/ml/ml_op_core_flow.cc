@@ -1664,15 +1664,14 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
         const double cool_rate = 2.0; /* exact analytic exponential cooling exp(-cool_rate * dt) */
         const double cool_fac  = std::exp(-cool_rate * dt_cal);
 
-        /* Partition N_TOT across all MPI ranks */
-        std::vector<MlCfMemberState> loc0, loc1_nat;
-        std::vector<double> loc_ubase, loc_duc;
+        /* Build exact zero-COM 3D harmonic+compression pocket and partition across all MPI ranks */
+        std::vector<MlCfMemberState> all_s0((size_t)N_TOT);
+        double xc_sum[3] = {0,0,0}, vc_sum[3] = {0,0,0};
         for(int i = 0; i < N_TOT; i++) {
-            if((i % n_ranks) != rank) {continue;}
             const double th = 0.29 * (double)(i + 1);
             const double ph = 0.61 * (double)(i + 1);
             const double r  = 0.12 + 0.40 * (double)(i % 16) / 15.0;
-            MlCfMemberState s0{};
+            MlCfMemberState &s0 = all_s0[(size_t)i];
             s0.key       = {(uint64_t)(i + 100), 0ULL, 0ULL};
             s0.x[0]      = r * std::sin(th) * std::cos(ph);
             s0.x[1]      = r * std::sin(th) * std::sin(ph);
@@ -1680,6 +1679,20 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             s0.v[0]      = -0.6 * s0.x[0] - 0.3 * s0.x[1];
             s0.v[1]      = -0.6 * s0.x[1] + 0.3 * s0.x[0];
             s0.v[2]      = -0.5 * s0.x[2];
+            for(int d = 0; d < 3; d++) {xc_sum[d] += s0.x[d]; vc_sum[d] += s0.v[d];}
+        }
+        for(int i = 0; i < N_TOT; i++) {
+            for(int d = 0; d < 3; d++) {
+                all_s0[(size_t)i].x[d] -= xc_sum[d] / (double)N_TOT;
+                all_s0[(size_t)i].v[d] -= vc_sum[d] / (double)N_TOT;
+            }
+        }
+        std::vector<MlCfMemberState> loc0, loc1_nat;
+        std::vector<double> loc_ubase, loc_duc;
+        for(int i = 0; i < N_TOT; i++) {
+            if((i % n_ranks) != rank) {continue;}
+            MlCfMemberState s0 = all_s0[(size_t)i];
+            const double r = std::sqrt(s0.x[0]*s0.x[0] + s0.x[1]*s0.x[1] + s0.x[2]*s0.x[2]);
             const double om2 = 4.0; /* nonlinear harmonic + compression core flow */
             s0.a_grav[0] = -om2 * s0.x[0]; s0.a_grav[1] = -om2 * s0.x[1]; s0.a_grav[2] = -om2 * s0.x[2];
             s0.a_hyd[0]  =  0.2 * s0.x[0]; s0.a_hyd[1]  =  0.2 * s0.x[1]; s0.a_hyd[2]  =  0.2 * s0.x[2];
