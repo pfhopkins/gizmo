@@ -1122,8 +1122,8 @@ void calculate_non_standard_physics(void)
     }
 #endif
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-    rt_update_chemistry(); /* the ionization states, when no cooling chemistry evolves them (none, or grackle's tables). with subcycled cooling it runs in the sub-steps instead, below */
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) && !(defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION))
+    rt_update_chemistry(); /* the ionization states, when no cooling chemistry evolves them (none, or grackle's tables). with subcycled cooling or standalone implicit Schur (without per-direction photoion) it runs in the subcycle block below */
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     if(Flag_FullStep) {rt_write_chemistry_stats();}
 #endif
@@ -1136,11 +1136,10 @@ void calculate_non_standard_physics(void)
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
-#if defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
     bool rt_implicit_did_cooling = false;
-    bool rt_implicit_did_sources = false;
     bool rt_implicit_did_step = rt_implicit_try_transport_subcycle_step(
-        &rt_implicit_did_cooling, &rt_implicit_did_sources
+        &rt_implicit_did_cooling
 #ifdef ML_SUPERSTEP
         , ml_superstep_is_cooling_suppressed
 #endif
@@ -1150,11 +1149,21 @@ void calculate_non_standard_physics(void)
          * rt_source_injection() / star_formation_parent_routine() mutate local layout. */
         transport_subcycle_finish_topology();
         cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && defined(OUTPUT_ADDITIONAL_RUNINFO)
+        if(Flag_FullStep) {rt_write_chemistry_stats();}
+#endif
     }
 #else
     const bool rt_implicit_did_step = false;
 #endif
     if(!rt_implicit_did_step) {
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+    rt_update_chemistry(); /* standalone implicit Schur declined this step; run native chemistry before subcycle topology build */
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+    if(Flag_FullStep) {rt_write_chemistry_stats();}
+#endif
+    cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+#endif
 #ifdef ML_SUPERSTEP
     std::vector<int> saved_active_for_tsub;
     {
@@ -1264,7 +1273,7 @@ void calculate_non_standard_physics(void)
 #endif
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
-#if defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
     if(!rt_implicit_did_cooling)
 #endif
     {
@@ -1301,11 +1310,7 @@ void calculate_non_standard_physics(void)
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
         flag = Flag_FullStep;
 #endif
-        if(flag
-#if defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE)
-           && !rt_implicit_did_sources
-#endif
-        ) {
+        if(flag) {
 #ifdef ML_SUPERSTEP
             ml_superstep_before_discrete_event(ML_SS_EVENT_RT_INJECT);
 #endif
