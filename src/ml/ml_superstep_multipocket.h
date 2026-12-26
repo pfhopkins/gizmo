@@ -1122,6 +1122,8 @@ static void cf_fatal_recovery_stop(const char *ctx_tag, const char *msg)
     endrun(7898);
 }
 
+static bool cf_reconcile_closing_boundary_fluxes(void);
+
 static inline bool cf_has_pending_bndry_reconcile(void)
 {
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -2272,9 +2274,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         double glob_h_in_max = 0.0;
         MPI_Allreduce(&loc_h_in_max, &glob_h_in_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
-        /* Record zone in exclusion list so subsequent rounds scan beyond it even if ineligible */
+        /* Record zone in exclusion list so subsequent rounds scan beyond it even if ineligible.
+         * Also reject mixed pockets with 0 < n_gas < 32 (structurally unable to satisfy ml_op_core_flow's
+         * 32-row thermal training threshold, preventing wasted kinematic-only calibration attempts!). */
         excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
-        if(glob_cnts[0] < 32 || glob_cnts[0] > ML_CF_MAX_MEMBERS || glob_cnts[2] > 0 || !(glob_m[0] > 0.0)) {
+        if(glob_cnts[0] < 32 || glob_cnts[0] > ML_CF_MAX_MEMBERS || glob_cnts[2] > 0 || !(glob_m[0] > 0.0) ||
+           (glob_cnts[1] > 0 && glob_cnts[1] < 32)) {
             continue;
         }
         /* Unit-clock invariant (identical to primary orbital pocket): core-flow advances all members
@@ -3017,6 +3022,19 @@ static void cf_before_discrete_event(int event_kind)
         gpu_step_sidx_invalidate();
         if(kick2_ahead) {g_cf_grav_rerun_needed = 1;}
 #endif
+        /* Settle any pending embedded-gas boundary reconciliation (including any boundary-shock KDK
+         * endpoint replacement) BEFORE overlapping native feedback writes to those gas cells! */
+        const int pend_b_loc = cf_has_pending_bndry_reconcile() ? 1 : 0;
+        int pend_b_any = 0;
+        MPI_Allreduce(&pend_b_loc, &pend_b_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(pend_b_any != 0) {
+            ss_refresh_forces_for_cf_reconcile();
+            if(cf_reconcile_closing_boundary_fluxes()) {
+                ss_refresh_forces_for_cf_reconcile();
+                (void)cf_reconcile_closing_boundary_fluxes();
+            }
+            g_cf_grav_rerun_needed = 0;
+        }
     }
 }
 

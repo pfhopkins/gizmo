@@ -2204,9 +2204,17 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             return (ml_engine_dag_submit(op_id, pocket_slot, dreq) != 0ULL);
         };
 
-        if(!submit_op(g_cf_ctx.op_kin, ML_CF_KIN_IN, ML_CF_KIN_OUT, kin_X, kin_Y)) {sub_ok = 0;}
-        if(sub_ok && cs.meta.has_gas) {
-            if(!submit_op(g_cf_ctx.op_thermo, ML_CF_TH_IN, ML_CF_TH_OUT, th_X, th_Y)) {sub_ok = 0;}
+        /* Check BOTH kinematic and (when has_gas) thermal row counts BEFORE staging either model so
+         * an undersampled mixed cohort never queues kinematic training without a matching thermal model! */
+        const int n_kin_sam = (int)(kin_Y.size() / (size_t)ML_CF_KIN_OUT);
+        const int n_th_sam  = (int)(th_Y.size()  / (size_t)ML_CF_TH_OUT);
+        if(n_kin_sam < 32 || (cs.meta.has_gas && n_th_sam < 32)) {
+            sub_ok = 0;
+        } else {
+            if(!submit_op(g_cf_ctx.op_kin, ML_CF_KIN_IN, ML_CF_KIN_OUT, kin_X, kin_Y)) {sub_ok = 0;}
+            if(sub_ok && cs.meta.has_gas) {
+                if(!submit_op(g_cf_ctx.op_thermo, ML_CF_TH_IN, ML_CF_TH_OUT, th_X, th_Y)) {sub_ok = 0;}
+            }
         }
         if(sub_ok) {g_cf_ctx.stat_async_subs++;}
     }

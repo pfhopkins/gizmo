@@ -55,7 +55,11 @@
 #include "ml_superstep.h"
 #include "ml_superstep_mp.h"
 #if defined(ML_SUPERSTEP) && !defined(GIZMO_ML_STANDALONE_TEST)
-namespace { double ss_lookup_pre_cool_hydro_dtu(int i); double ss_lookup_pre_cool_hydro_dtu_raw(int i); }
+namespace {
+double ss_lookup_pre_cool_hydro_dtu(int i);
+double ss_lookup_pre_cool_hydro_dtu_raw(int i);
+void   ss_refresh_forces_for_cf_reconcile(void);
+}
 #endif
 #include "ml_superstep_multipocket.h"
 
@@ -307,6 +311,13 @@ struct MlSsLiveCtx
     std::vector<double>      rec_du_cool_local;
     std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu;
     std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu_raw;
+
+    /* Carried P[i].dp indices published when chord velocities replace P[i].Vel on window open
+     * (mirrors deep_orbit.cc:5073 so reused gravity-tree node moments drift with v_chord, and
+     * clears unconsumed dp on tree-rebuild / domain-decomp paths so it is never double-applied!). */
+    std::vector<int> carried_dp_idx;
+    long long        carried_dp_decomps    = -1;
+    long long        carried_dp_rearranges = -1;
     MlSsPot3dShells          mp_gas_state{};
     MlSsMonopoleSpline       open_gas_sp{};
     ml_ss_mp::RefinementCohortTracker ref_tracker{};
@@ -742,6 +753,59 @@ double ss_lookup_pre_cool_hydro_dtu_raw(int i)
 #else
     const double live_raw = (double)CellP[i].DtInternalEnergy;
     return std::isfinite(live_raw) ? live_raw : 0.0;
+#endif
+}
+
+/* Shared collective native gravity + source-free hydro refresh used to settle CoreFlow closing
+ * boundary flux reconciliation before overlapping feedback writes or restart serialization. */
+void ss_refresh_forces_for_cf_reconcile(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+#ifndef SELFGRAVITY_OFF
+    TreeReconstructFlag = 1;
+    gpu_step_sidx_invalidate();
+    g_ss_ctx.force_fresh_walk = 1;
+    compute_grav_accelerations();
+    g_ss_ctx.force_fresh_walk = 0;
+#endif
+    if(All.TotN_gas > 0) {
+        compute_hydro_derived_fields_source_free();
+        ss_capture_pre_cool_hydro_dtu();
+    }
+#endif
+}
+
+/* Shared CoreFlow eligibility predicate (gates discovery, grid rebuild, AND per-pocket mask presizing
+ * so PMGRID, 1D/2D, comoving, and primary-only runs incur zero 16-byte/particle mask allocation!). */
+static inline bool ss_coreflow_eligible(void)
+{
+#if !defined(GIZMO_ML_STANDALONE_TEST) && !defined(PMGRID) && (NUMDIMS == 3)
+    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
+       g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
+        ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
+        cf_s41.comoving   = false;
+        cf_s41.any_wakeup = false;
+        return ml_ss_mp::stage41_admission_allowed(cf_s41);
+    }
+#endif
+    return false;
+}
+
+/* Clear any unconsumed chord-velocity P[i].dp after a tree step or before domain decomposition
+ * (on a reused-tree step, force_update_tree() already consumed & zeroed P[i].dp; on a rebuild
+ * step, force_treebuild() built the tree from P[i].Vel directly so zeroing prevents double-apply). */
+static inline void ss_clear_carried_chord_dp(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.carried_dp_idx.empty()) {return;}
+    long long d_now = -1, r_now = -1;
+    ghost_exchange_topology_stamp(&d_now, &r_now);
+    if(d_now == g_ss_ctx.carried_dp_decomps && r_now == g_ss_ctx.carried_dp_rearranges) {
+        for(int i : g_ss_ctx.carried_dp_idx) {
+            if(i >= 0 && i < NumPart) {P[i].dp = Vec3<double>{0.0, 0.0, 0.0};}
+        }
+    }
+    g_ss_ctx.carried_dp_idx.clear();
 #endif
 }
 
@@ -5301,22 +5365,9 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
             int need_any = 0;
             MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, comm);
             if(need_any != 0) {
-                auto refresh_forces = []() {
-#ifndef SELFGRAVITY_OFF
-                    TreeReconstructFlag = 1;
-                    gpu_step_sidx_invalidate();
-                    g_ss_ctx.force_fresh_walk = 1;
-                    compute_grav_accelerations();
-                    g_ss_ctx.force_fresh_walk = 0;
-#endif
-                    if(All.TotN_gas > 0) {
-                        compute_hydro_derived_fields_source_free();
-                        ss_capture_pre_cool_hydro_dtu();
-                    }
-                };
-                refresh_forces();
+                ss_refresh_forces_for_cf_reconcile();
                 if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
-                    refresh_forces();
+                    ss_refresh_forces_for_cf_reconcile();
                     (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
                 }
                 for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -8514,27 +8565,18 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     try_open_primary_orbital();
     } /* !g_ss_ctx.window_open */
 
-#if !defined(PMGRID) && (NUMDIMS == 3)
     /* Concurrent geometry-agnostic 3D core-flow spatial-grid sync & multi-pocket discovery
-     * (strictly gated on NUMDIMS == 3 so 1D/2D runs preserve native integration!). */
-    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
-       g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
-        ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
-        cf_s41.comoving   = false;
-        cf_s41.any_wakeup = false;
-        const bool cf_cfg_ok = ml_ss_mp::stage41_admission_allowed(cf_s41);
-        if(cf_cfg_ok) {
-            if(ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
-                /* Discovery owns the single per-step spatial-grid sync. */
-                ml_ss_mp_coord::cf_discover_and_step_pockets(
-                    g_ss_ctx.mode, act_bin_by_p.data(), n_act,
-                    g_ss_ctx.window_open != 0, g_ss_ctx.open_x_com, g_ss_ctx.open_r_cut, cf_cfg_ok);
-            } else {
-                ml_ss_mp_coord::cf_spatial_grid_sync_active(n_act);
-            }
+     * (shared ss_coreflow_eligible() predicate: !PMGRID, NUMDIMS==3, pot_kind==0, non-comoving). */
+    if(ss_coreflow_eligible()) {
+        if(ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
+            /* Discovery owns the single per-step spatial-grid sync. */
+            ml_ss_mp_coord::cf_discover_and_step_pockets(
+                g_ss_ctx.mode, act_bin_by_p.data(), n_act,
+                g_ss_ctx.window_open != 0, g_ss_ctx.open_x_com, g_ss_ctx.open_r_cut, true);
+        } else {
+            ml_ss_mp_coord::cf_spatial_grid_sync_active(n_act);
         }
     }
-#endif
 #endif
 }
 
@@ -9402,6 +9444,8 @@ static void ss_execute_phase_b2_mp_recovery(void)
 void ml_superstep_after_gravity_before_closing_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    /* Clear any unconsumed chord-velocity P[i].dp after tree rebuild (idempotent if force_update_tree ran). */
+    ss_clear_carried_chord_dp();
     /* Track distinct sync-point drifts while a window is open (exact upper bound on member drifts!) */
     if(g_ss_ctx.window_open && (int64_t)All.Ti_Current > g_ss_ctx.open_last_sync_ti) {
         g_ss_ctx.open_mem_drift_count++;
@@ -10237,7 +10281,10 @@ int ml_superstep_maybe_promote_bin(int i, int native_bin)
 void ml_superstep_arm_drift_after_opening_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    /* Arm chord velocities for any newly opened core-flow multi-pockets */
+    /* Arm chord velocities for any newly opened core-flow multi-pockets, publishing
+     * P[idx].dp += (v_chord - P[idx].Vel) * P[idx].Mass so reused gravity-tree node moments
+     * drift with v_chord identically to deep_orbit.cc:5073! */
+    bool any_carried_dp = false;
     if(ml_ss_mp_coord::g_cf_open_count > 0) {
         bool touched_cf = false;
         for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -10247,19 +10294,31 @@ void ml_superstep_arm_drift_after_opening_kick(void)
             if(pc.pending_chord_vel.size() == n_m * 3u) {
                 for(size_t k = 0; k < n_m; k++) {
                     const int idx = pc.member_indices[k];
-                    for(int d = 0; d < 3; d++) {P[idx].Vel[d] = pc.pending_chord_vel[k * 3u + (size_t)d];}
+                    const double m_i = (double)P[idx].Mass;
+                    for(int d = 0; d < 3; d++) {
+                        const double vc = pc.pending_chord_vel[k * 3u + (size_t)d];
+                        P[idx].dp[d] += (vc - (double)P[idx].Vel[d]) * m_i;
+                        P[idx].Vel[d] = vc;
+                    }
+                    g_ss_ctx.carried_dp_idx.push_back(idx);
                     if(P[idx].Type == 0) {
                         for(int d = 0; d < 3; d++) {CellP[idx].VelPred[d] = P[idx].Vel[d]; CellP[idx].HydroAccel[d] = 0;}
                         CellP[idx].DtInternalEnergy = 0;
                     }
                 }
-                if(n_m > 0u) {gizmo_motion_bound_raise(pc.member_indices.data(), (int)n_m);}
+                if(n_m > 0u) {
+                    gizmo_motion_bound_raise(pc.member_indices.data(), (int)n_m);
+                    any_carried_dp = true;
+                }
                 touched_cf = true;
             }
             pc.pending_b_cut = 0;
         }
         ml_ss_mp_coord::cf_clear_opening_supp();
         if(touched_cf) {gpu_particles_arena_invalidate();}
+    }
+    if(any_carried_dp) {
+        ghost_exchange_topology_stamp(&g_ss_ctx.carried_dp_decomps, &g_ss_ctx.carried_dp_rearranges);
     }
     if(!g_ss_ctx.window_open) {return;}
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
@@ -10282,9 +10341,13 @@ void ml_superstep_arm_drift_after_opening_kick(void)
     if(g_ss_ctx.pending_chord_vel.size() == n_mem * 3u) {
         for(size_t k = 0; k < n_mem; k++) {
             const int i = g_ss_ctx.member_indices[k];
+            const double m_i = (double)P[i].Mass;
             for(int d = 0; d < 3; d++) {
-                P[i].Vel[d] = g_ss_ctx.pending_chord_vel[k * 3u + (size_t)d];
+                const double vc = g_ss_ctx.pending_chord_vel[k * 3u + (size_t)d];
+                P[i].dp[d] += (vc - (double)P[i].Vel[d]) * m_i;
+                P[i].Vel[d] = vc;
             }
+            g_ss_ctx.carried_dp_idx.push_back(i);
             if(P[i].Type == 0) {
                 for(int d = 0; d < 3; d++) {
                     CellP[i].VelPred[d]    = P[i].Vel[d];
@@ -10293,7 +10356,10 @@ void ml_superstep_arm_drift_after_opening_kick(void)
                 CellP[i].DtInternalEnergy = 0;
             }
         }
-        if(n_mem > 0u) {gizmo_motion_bound_raise(g_ss_ctx.member_indices.data(), (int)n_mem);}
+        if(n_mem > 0u) {
+            gizmo_motion_bound_raise(g_ss_ctx.member_indices.data(), (int)n_mem);
+            ghost_exchange_topology_stamp(&g_ss_ctx.carried_dp_decomps, &g_ss_ctx.carried_dp_rearranges);
+        }
         gpu_particles_arena_invalidate();
     }
     std::fill(g_ss_ctx.is_opening_suppressed.begin(), g_ss_ctx.is_opening_suppressed.end(), 0u);
@@ -10602,6 +10668,7 @@ void ml_superstep_before_discrete_event(int event_kind)
 void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    ss_clear_carried_chord_dp();
     ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(next_topo_epoch, /*is_topo=*/true);
     const bool mp_pre_grav_b1 = (g_ss_ctx.window_open != 0 && g_ss_ctx.window_is_modeb != 0 &&
                                  g_ss_ctx.window_has_gas != 0 && (int64_t)All.Ti_Current > g_ss_ctx.open_ti_beg);
@@ -11058,23 +11125,15 @@ void ml_superstep_after_domain_decomp(void)
     g_ss_ctx.cached_hydro_dtu_raw.clear();
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         ss_presize_act_bin_scratch();
-        ml_ss_mp_coord::cf_presize_pocket_masks();
     }
 
-    /* Refresh core-flow spatial index during this existing full-particle domain-decomp phase
-     * (only when core-flow is eligible: !PMGRID, pot_kind==0, non-comoving, stage41_admission_allowed)
+    /* Refresh core-flow per-pocket masks & spatial index during this existing full-particle domain-decomp
+     * phase ONLY when CoreFlow is eligible (zero 16-byte/particle allocation in PMGRID/primary-only runs!)
      * AND remap any armed core-flow closing/cooling masks BEFORE the primary recovery branch can return! */
-#ifndef PMGRID
-    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
-       g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
-        ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
-        cf_s41.comoving   = false;
-        cf_s41.any_wakeup = false;
-        if(ml_ss_mp::stage41_admission_allowed(cf_s41)) {
-            ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
-        }
+    if(ss_coreflow_eligible()) {
+        ml_ss_mp_coord::cf_presize_pocket_masks();
+        ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
     }
-#endif
     {
         const bool cf_has_supp = ml_ss_mp_coord::cf_has_any_post_decomp_suppression_global(MPI_COMM_WORLD);
         if(cf_has_supp) {
