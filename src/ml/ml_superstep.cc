@@ -2733,6 +2733,29 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     return true;
 }
 
+static bool ss_build_recovery_cosmo_frame(const MlSsLiveCtx *c,
+                                          ml_ss_mp::ComovingWindowFrame &cf_out,
+                                          double &dt_el_out)
+{
+    const bool mid_window = ((int64_t)All.Ti_Current > c->open_ti_beg) && (c->pot_kind == 0);
+    double dt_el = mid_window ? ((double)((int64_t)All.Ti_Current - c->open_ti_beg) * All.Timebase_interval) : 0.0;
+    cf_out.init_noncomoving(dt_el);
+    if(mid_window && c->open_cosmo.active) {
+        const double dln_a_sub = dt_el;
+        const double dt_dr_sub = get_drift_factor_undilated((integertime)c->open_ti_beg, All.Ti_Current);
+        const double dt_gk_sub = get_gravkick_factor((integertime)c->open_ti_beg, All.Ti_Current, -1, 0);
+        if(!cf_out.init_comoving(
+                c->open_cosmo.a0, dln_a_sub, dt_dr_sub, dt_gk_sub,
+                [](double a_ev) -> double { return (double)hubble_function(a_ev); })) {
+            dt_el_out = 0.0;
+            return false;
+        }
+        dt_el = cf_out.dt_phys;
+    }
+    dt_el_out = dt_el;
+    return true;
+}
+
 static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_local,
                                 const void *snap_buf, size_t snap_bytes,
                                 const void *fg_exec)
@@ -2752,19 +2775,8 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
     if(!ss_restore_snapshot_bitwise(c, keys, n_local, src)) {return false;}
 
     const bool mid_window = ((int64_t)All.Ti_Current > c->open_ti_beg) && (c->pot_kind == 0);
-    double dt_el = mid_window ? ((double)((int64_t)All.Ti_Current - c->open_ti_beg) * All.Timebase_interval) : 0.0;
-    c->rec_cosmo.init_noncomoving(dt_el);
-    if(mid_window && c->open_cosmo.active) {
-        const double dln_a_sub = dt_el;
-        const double dt_dr_sub = get_drift_factor_undilated((integertime)c->open_ti_beg, All.Ti_Current);
-        const double dt_gk_sub = get_gravkick_factor((integertime)c->open_ti_beg, All.Ti_Current, -1, 0);
-        if(!c->rec_cosmo.init_comoving(
-                c->open_cosmo.a0, dln_a_sub, dt_dr_sub, dt_gk_sub,
-                [](double a_ev) -> double { return (double)hubble_function(a_ev); })) {
-            return false;
-        }
-        dt_el = c->rec_cosmo.dt_phys;
-    }
+    double dt_el = 0.0;
+    if(!ss_build_recovery_cosmo_frame(c, c->rec_cosmo, dt_el)) {return false;}
     const bool keep_modeb_for_paired_mp_recovery =
         (mid_window && c->window_has_gas && c->window_is_modeb && !c->restore_is_late_pre_drift);
     c->rec_was_modeb = c->window_is_modeb;
@@ -7463,12 +7475,9 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
         g_ss_ctx.rec_anc_reuse_open = 1;
         return true;
     }
-    double dt_el = (double)((int64_t)All.Ti_Current - g_ss_ctx.open_ti_beg) * All.Timebase_interval;
-    if(g_ss_ctx.open_cosmo.active) {
-        ml_ss_mp::ComovingWindowFrame rec_anc_cf;
-        if(!rec_anc_cf.init_from_open(g_ss_ctx.open_cosmo.a0, dt_el)) {return false;}
-        dt_el = rec_anc_cf.dt_phys;
-    }
+    ml_ss_mp::ComovingWindowFrame rec_anc_cf;
+    double dt_el = 0.0;
+    if(!ss_build_recovery_cosmo_frame(&g_ss_ctx, rec_anc_cf, dt_el)) {return false;}
     if(!(dt_el > 1.0e-30)) {
         g_ss_ctx.rec_anc_reuse_open = 1;
         return true;
@@ -9777,11 +9786,16 @@ static bool ss_gated_recovery_tree_rebuild(void)
 static bool ss_project_recovered_state_collective(bool was_modeb)
 {
     if(!(g_ss_ctx.rec_dt_el > 0.0)) {return true;}
-    /* Close live anchor SMBH mid-window reflex state via exact Newton's 3rd law before conservation projection! */
+    /* Close live anchor SMBH mid-window reflex state via exact Newton's 3rd law (in physical
+     * proper frame with periodic wrapping when ComovingIntegrationOn=1) before conservation projection! */
+    const ml_ss_mp::ComovingWindowFrame &cf_rec = g_ss_ctx.rec_cosmo;
     if(g_ss_ctx.pot_kind == 0 && g_ss_ctx.has_anchor_bh) {
         double loc_bh7[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         double glob_bh7[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         const double dt_r = g_ss_ctx.rec_dt_el;
+        const double a1_r = cf_rec.active ? cf_rec.a1 : 1.0;
+        const double inv_a1_r = 1.0 / a1_r;
+        const double H1_r = cf_rec.active ? cf_rec.H1 : 0.0;
         for(size_t k = 0; k < g_ss_ctx.open_snaps_local.size() && k < g_ss_ctx.member_indices.size(); k++) {
             const int i = g_ss_ctx.member_indices[k];
             if(i < 0 || i >= NumPart) {continue;}
@@ -9789,13 +9803,28 @@ static bool ss_project_recovered_state_collective(bool was_modeb)
             if(g_ss_ctx.open_snaps_local[k].is_bh) {
                 loc_bh7[6] += m;
             } else {
+                double dx0[3] = {g_ss_ctx.open_snaps_local[k].pos[0] - g_ss_ctx.open_x_com[0],
+                                 g_ss_ctx.open_snaps_local[k].pos[1] - g_ss_ctx.open_x_com[1],
+                                 g_ss_ctx.open_snaps_local[k].pos[2] - g_ss_ctx.open_x_com[2]};
+                double dx1[3] = {(double)P[i].Pos[0] - g_ss_ctx.rec_x_c_s[0],
+                                 (double)P[i].Pos[1] - g_ss_ctx.rec_x_c_s[1],
+                                 (double)P[i].Pos[2] - g_ss_ctx.rec_x_c_s[2]};
+                ss_wrap_delta(dx0[0], dx0[1], dx0[2]);
+                ss_wrap_delta(dx1[0], dx1[1], dx1[2]);
+                const double dv0[3] = {g_ss_ctx.open_snaps_local[k].vel[0] - g_ss_ctx.open_v_com[0],
+                                       g_ss_ctx.open_snaps_local[k].vel[1] - g_ss_ctx.open_v_com[1],
+                                       g_ss_ctx.open_snaps_local[k].vel[2] - g_ss_ctx.open_v_com[2]};
+                const double dv1[3] = {(double)P[i].Vel[0] - g_ss_ctx.rec_v_c_s[0],
+                                       (double)P[i].Vel[1] - g_ss_ctx.rec_v_c_s[1],
+                                       (double)P[i].Vel[2] - g_ss_ctx.rec_v_c_s[2]};
+                double r0[3], v0[3];
+                cf_rec.code_to_phys_pos(dx0, r0);
+                cf_rec.code_to_phys_vel(dv0, r0, v0);
                 for(int d = 0; d < 3; d++) {
-                    const double r0 = g_ss_ctx.open_snaps_local[k].pos[d] - g_ss_ctx.open_x_com[d];
-                    const double v0 = g_ss_ctx.open_snaps_local[k].vel[d] - g_ss_ctx.open_v_com[d];
-                    const double r1 = (double)P[i].Pos[d] - g_ss_ctx.rec_x_c_s[d];
-                    const double v1 = (double)P[i].Vel[d] - g_ss_ctx.rec_v_c_s[d];
-                    loc_bh7[d]     += m * (r1 - r0 - v0 * dt_r);
-                    loc_bh7[3 + d] += m * (v1 - v0);
+                    const double r1 = a1_r * dx1[d];
+                    const double v1 = dv1[d] * inv_a1_r + H1_r * r1;
+                    loc_bh7[d]     += m * (r1 - r0[d] - v0[d] * dt_r);
+                    loc_bh7[3 + d] += m * (v1 - v0[d]);
                 }
             }
         }
@@ -9805,14 +9834,27 @@ static bool ss_project_recovered_state_collective(bool was_modeb)
                 if(!g_ss_ctx.open_snaps_local[k].is_bh) {continue;}
                 const int i = g_ss_ctx.member_indices[k];
                 if(i < 0 || i >= NumPart) {continue;}
+                double dx0[3] = {g_ss_ctx.open_snaps_local[k].pos[0] - g_ss_ctx.open_x_com[0],
+                                 g_ss_ctx.open_snaps_local[k].pos[1] - g_ss_ctx.open_x_com[1],
+                                 g_ss_ctx.open_snaps_local[k].pos[2] - g_ss_ctx.open_x_com[2]};
+                ss_wrap_delta(dx0[0], dx0[1], dx0[2]);
+                const double dv0[3] = {g_ss_ctx.open_snaps_local[k].vel[0] - g_ss_ctx.open_v_com[0],
+                                       g_ss_ctx.open_snaps_local[k].vel[1] - g_ss_ctx.open_v_com[1],
+                                       g_ss_ctx.open_snaps_local[k].vel[2] - g_ss_ctx.open_v_com[2]};
+                double r0[3], v0[3], r1_bh[3], v1_bh[3], dx1_bh[3], dv1_bh[3];
+                cf_rec.code_to_phys_pos(dx0, r0);
+                cf_rec.code_to_phys_vel(dv0, r0, v0);
                 for(int d = 0; d < 3; d++) {
-                    const double r0 = g_ss_ctx.open_snaps_local[k].pos[d] - g_ss_ctx.open_x_com[d];
-                    const double v0 = g_ss_ctx.open_snaps_local[k].vel[d] - g_ss_ctx.open_v_com[d];
-                    const double r1 = r0 + v0 * dt_r - glob_bh7[d] / glob_bh7[6];
-                    const double v1 = v0 - glob_bh7[3 + d] / glob_bh7[6];
-                    P[i].Pos[d] = r1 + g_ss_ctx.rec_x_c_s[d];
-                    P[i].Vel[d] = v1 + g_ss_ctx.rec_v_c_s[d];
+                    r1_bh[d] = r0[d] + v0[d] * dt_r - glob_bh7[d] / glob_bh7[6];
+                    v1_bh[d] = v0[d] - glob_bh7[3 + d] / glob_bh7[6];
                 }
+                cf_rec.phys_to_code_pos(r1_bh, dx1_bh);
+                cf_rec.phys_to_code_vel(v1_bh, r1_bh, dv1_bh);
+                for(int d = 0; d < 3; d++) {
+                    P[i].Pos[d] = g_ss_ctx.rec_x_c_s[d] + dx1_bh[d];
+                    P[i].Vel[d] = g_ss_ctx.rec_v_c_s[d] + dv1_bh[d];
+                }
+                if(cf_rec.active) {ss_wrap_pos_into_box(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]);}
             }
         }
     }
@@ -9821,7 +9863,9 @@ static bool ss_project_recovered_state_collective(bool was_modeb)
     if(was_modeb) {
         for(int d = 0; d < 3; d++) {p_tgt[d] = g_ss_ctx.p_rec_tot[d];}
         e_work_tgt = g_ss_ctx.e_work_tot;
-    } else if(g_ss_ctx.rec_cosmo.active) {
+    } else if(cf_rec.active) {
+        /* Matches cf_proj = g_ss_ctx.rec_cosmo (from_props=false) inside ss_project_collective_conservation:
+         * projection runs in the proper frame relative to rec_v_c_s with zero COM momentum/work target. */
         for(int d = 0; d < 3; d++) {p_tgt[d] = 0.0;}
         e_work_tgt = 0.0;
     } else {

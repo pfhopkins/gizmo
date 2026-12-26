@@ -834,7 +834,6 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
     const double a0_e = is_comov ? a0 : 1.0;
     const double a1_e = is_comov ? a1 : 1.0;
     const double H0_e = is_comov ? H0 : 0.0;
-    const double a_mid  = is_comov ? std::sqrt(a0_e * a1_e) : 1.0;
     const double a0_2   = a0_e * a0_e;
     const double a0_3   = a0_2 * a0_e;
     const double a0_4   = a0_3 * a0_e;
@@ -973,7 +972,8 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                 w.grad_rho[d] = (double)CellP[i].Gradients.Density[d] / a0_4;
                 w.grad_P[d]   = (double)CellP[i].Gradients.Pressure[d] / a0_4;
                 for(int k2 = 0; k2 < 3; k2++) {
-                    w.grad_v[d * 3 + k2] = (double)CellP[i].Gradients.Velocity[d][k2] / a0_2;
+                    w.grad_v[d * 3 + k2] = (double)CellP[i].Gradients.Velocity[d][k2] / a0_2
+                                         + ((is_comov && d == k2) ? H0_e : 0.0);
                     w.grad_B[d * 3 + k2] = (double)CellP[i].Gradients.B[d][k2] / a0_3;
                 }
 #ifdef DIVBCLEANING_DEDNER
@@ -1018,7 +1018,7 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
 
         if(rank == 0) {
             std::vector<MhdFaceEdge> edges;
-            mhd_build_core_edges(glob_core, edges, a_mid);
+            mhd_build_core_edges(glob_core, edges, a0_e);
 
             std::vector<MhdCellState> cells((size_t)n_core_glob);
             for(int i = 0; i < n_core_glob; i++) {
@@ -1028,12 +1028,12 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                 if(is_comov) {
                     px -= x_c0[0]; py -= x_c0[1]; pz -= x_c0[2];
                     mhd_wrap_delta(px, py, pz);
-                    px *= a_mid; py *= a_mid; pz *= a_mid;
+                    px *= a0_e; py *= a0_e; pz *= a0_e;
                 }
                 MhdCellState &cs = cells[(size_t)i];
                 cs.mass     = w.mass;
                 cs.vol      = w.mass / rho_phys;
-                cs.h        = w.h * a_mid;
+                cs.h        = w.h * a0_e;
                 cs.u        = w.u;
                 cs.pos      = {px, py, pz};
                 cs.vel      = {w.vel[0], w.vel[1], w.vel[2]};
