@@ -998,6 +998,9 @@ static void launch_cr_imp_fused_donor_commit(const CrImpGpuWorkspace &ws,
     const char *kname = SCAL ? "cr_imp_fused_donor_commit_par" : "cr_imp_fused_donor_commit";
     Kokkos::parallel_for(kname, tp_pcg,
         KOKKOS_LAMBDA(const CrTeamMember &tm) {
+            /* Touch all conditionally-used views outside `if constexpr` for NVCC extended-lambda capture. */
+            (void)d_roff; (void)d_par_edges; (void)d_edges; (void)d_cells;
+            (void)d_kap;  (void)d_qs;        (void)d_q;
             const int b = tm.league_rank();
             if(!d_bin_act(b)) { return; }
             const int off = b * n_core;
