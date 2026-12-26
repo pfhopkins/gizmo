@@ -10,13 +10,13 @@
 
 #include <Kokkos_Core.hpp>
 #include <mpi.h>
-#include "../declarations/gpu_all_mirror.h"
-#include "../declarations/allvars.h"
-#include "../core/proto.h"
+#include "../../declarations/gpu_all_mirror.h"
+#include "../../declarations/allvars.h"
+#include "../../core/proto.h"
 
 #if defined(CR_IMPLICIT_SCHUR_CORE) && defined(COSMIC_RAY_FLUID)
 
-#include "../mesh/kernel.h"
+#include "../../mesh/kernel.h"
 #include "cosmic_ray_functions.h"
 #include "cr_implicit_schur.h"
 
