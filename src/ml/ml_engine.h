@@ -1307,7 +1307,7 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm);
  * ============================================================================ */
 
 constexpr int ML_DAG_N_STAGES  = 4;
-constexpr int ML_DAG_MAX_TASKS = ML_MAX_SLOTS_TOTAL * ML_DAG_N_STAGES; /* 48 * 4 = 192 */
+constexpr int ML_DAG_MAX_TASKS = ML_MAX_SLOTS_TOTAL * ML_DAG_N_STAGES; /* 96 * 4 = 384 */
 
 enum MlDagStage : int {
     ML_DAG_FREEZE        = 0,

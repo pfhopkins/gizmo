@@ -197,12 +197,15 @@ static int g_test_freeze_dp_calls         = 0;
 
 static int ml_engine_mpi_ntask(void)
 {
+    static int cached_ntask = 0;
+    if(cached_ntask > 0) {return cached_ntask;}
     int flag = 0;
     MPI_Initialized(&flag);
     if(!flag) {return 1;}
     int n = 1;
     MPI_Comm_size(MPI_COMM_WORLD, &n);
-    return (n > 0) ? n : 1;
+    cached_ntask = (n > 0) ? n : 1;
+    return cached_ntask;
 }
 
 static bool ml_engine_init_stream_only(void)

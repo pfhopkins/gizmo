@@ -98,6 +98,15 @@ static KOKKOS_INLINE_FUNCTION void ml_cf_kinematic_baseline(const MlCfMemberStat
     }
 }
 
+/* Shared adiabatic thermal baseline (dtu_hyd already contains -P/rho * div(v) PdV work,
+ * so no extra adiabatic compression factor is applied). */
+static KOKKOS_INLINE_FUNCTION double ml_cf_thermal_baseline(double u0, double dtu_hyd,
+                                                            double dtk, double u_min)
+{
+    const double u_base = ((u0 > u_min) ? u0 : u_min) + dtu_hyd * dtk;
+    return (u_base > u_min) ? u_base : u_min;
+}
+
 /* Shared boundary-shell classifier (used identically by production discovery and unit tests):
  * Evaluates conservative max(r_seed, r_com) against membership sphere r_cut using the Galilean-
  * invariant closing-speed sum (v_mem_rel + v_col_rel) so opposing edge & collar flows are covered. */

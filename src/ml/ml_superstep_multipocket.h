@@ -256,6 +256,11 @@ static inline CfAlphaRejectReason cf_alpha_budget_check(double &cum_abs_alpha,
     return CF_ALPHA_OK;
 }
 
+static inline bool cf_keys_all_unique_sorted(const std::vector<MlParticleKey> &sorted_keys)
+{
+    return (std::adjacent_find(sorted_keys.begin(), sorted_keys.end()) == sorted_keys.end());
+}
+
 static inline bool cf_pockets_disjoint(const double x1[3], double r1,
                                        const double x2[3], double r2,
                                        const double box_L[3] = nullptr)
@@ -1185,9 +1190,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pm.use_cooling = 1;
 #endif
 #ifdef RADTRANSFER
-        /* Fail-closed: core-flow does not yet integrate explicit M1 RT + photochemistry + RT boundary
-         * flux exchange into pocket proposals, so decline gas pockets when RADTRANSFER is enabled
-         * (collisionless N-body pockets remain supported; primary RT pocket handles FIRE-3 gas+RT). */
+        /* Core-flow gas pockets are declined when RADTRANSFER is enabled
+         * (collisionless N-body pockets remain supported; the primary RT pocket handles FIRE-3 gas+RT). */
         if(pm.has_gas) {continue;}
         pm.use_rt      = 0;
 #endif
@@ -1280,6 +1284,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             MPI_Allgatherv(loc_keys.data(), n_loc_k * (int)sizeof(MlParticleKey), MPI_BYTE,
                            glob_keys_sorted.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
             std::sort(glob_keys_sorted.begin(), glob_keys_sorted.end(), cf_key_less);
+            /* Fail-closed on non-unique particle keys (e.g., spawned wind cells sharing SpawnedWindCellID),
+             * since keyed snapshot restore and calibration pairing require unique member identities. */
+            if(!cf_keys_all_unique_sorted(glob_keys_sorted)) {charge_exit_ms(); continue;}
         }
 
         /* Mode 1: cohort-bound calibration epoch & collective readiness agreement across all ranks
@@ -1313,7 +1320,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.cal_cohort_keys = glob_keys_sorted;
                 pc.meta            = pm;
                 pc.cal_ti_beg      = (int64_t)All.Ti_Current;
-                const int b_cal = std::min(b_cut, glob_min_in + 3);
+                const int b_cal = std::min(b_cut, glob_min_in + 4);
                 mark_bndry_for_dt((double)(1LL << b_cal) * All.Timebase_interval);
                 pc.cal_open_states = loc_states;
                 (void)ml_op_core_flow_begin_calibration(
@@ -1911,7 +1918,13 @@ static bool self_test_multipocket(MPI_Comm comm)
     MPI_Comm_size(comm, &n_ranks);
     int ok = 1;
 
-    /* 1. Periodic minimum-image disjointness test (box_L = 10.0) */
+    /* 1. Periodic minimum-image disjointness test (box_L = 10.0) and duplicate-key rejection */
+    {
+        std::vector<MlParticleKey> uniq_k = {{1ULL, 0ULL, 0ULL}, {2ULL, 0ULL, 0ULL}, {2ULL, 1ULL, 0ULL}};
+        std::vector<MlParticleKey> dup_k  = {{1ULL, 0ULL, 0ULL}, {7ULL, 0ULL, 0ULL}, {7ULL, 0ULL, 0ULL}};
+        if(!cf_keys_all_unique_sorted(uniq_k)) {ok = 0;}
+        if(cf_keys_all_unique_sorted(dup_k))   {ok = 0;}
+    }
     {
         const double boxL[3] = {10.0, 10.0, 10.0};
         const double a[3] = {0.2, 5.0, 5.0};
