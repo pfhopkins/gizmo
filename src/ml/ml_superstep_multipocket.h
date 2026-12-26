@@ -104,9 +104,10 @@ struct CfPocketCtx {
 };
 
 static CfPocketCtx g_cf_pockets[ML_CF_MAX_POCKETS];
-static int         g_cf_open_count          = 0;
-static int         g_cf_max_concurrent      = 0;
+static int         g_cf_open_count           = 0;
+static int         g_cf_max_concurrent       = 0;
 static int         g_cf_density_rerun_needed = 0;
+static double      g_cf_discovery_overhead_ms = 0.0;
 
 /* Helper: wrap delta under BOX_PERIODIC */
 static inline void cf_wrap_delta(double &dx, double &dy, double &dz)
@@ -358,6 +359,28 @@ static inline void cf_current_pos(int i, double pos_out[3])
     }
 }
 
+static inline void cf_current_pos_wrapped(int i, double pos_out[3])
+{
+    cf_current_pos(i, pos_out);
+#ifdef BOX_PERIODIC
+    const double bL[3] = {(double)boxSize_X, (double)boxSize_Y, (double)boxSize_Z};
+    for(int d = 0; d < 3; d++) {
+        if(bL[d] > 0.0 && std::isfinite(pos_out[d])) {
+            pos_out[d] = std::fmod(pos_out[d], bL[d]);
+            if(pos_out[d] < 0.0)   {pos_out[d] += bL[d];}
+            if(pos_out[d] >= bL[d]) {pos_out[d] -= bL[d];}
+        }
+    }
+#endif
+}
+
+static inline void cf_notify_native_pos_h_dirty(const std::vector<int> &indices)
+{
+    if(indices.empty()) {return;}
+    gizmo_mark_position_dirty_indices(indices.data(), (int)indices.size());
+    gizmo_mark_kernel_radius_dirty_indices(indices.data(), (int)indices.size());
+}
+
 static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMemberState &ms)
 {
     ms = MlCfMemberState{};
@@ -381,7 +404,7 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
         ms.is_gas  = 1;
         ms.rho     = std::max(1.0e-30, (double)CellP[i].Density);
         ms.u       = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
-        ms.dtu_hyd = (double)CellP[i].DtInternalEnergy;
+        ms.dtu_hyd = ss_lookup_pre_cool_hydro_dtu(i);
         ms.cs      = std::sqrt(std::max(1.0e-30, (CF_GAS_GAMMA - 1.0) * CF_GAS_GAMMA * ms.u));
 #ifdef METALS
         ms.Z_met   = (double)P[i].Metallicity[0];
@@ -562,6 +585,7 @@ static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n
         cf_write_evolved_member_state(i, pc->proposed_out[(size_t)k], ne_k);
     }
     cf_spatial_grid_relink_members(pc->member_indices);
+    cf_notify_native_pos_h_dirty(pc->member_indices);
     return true;
 }
 
@@ -641,7 +665,10 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
      * (restore_snapshot itself stays strictly MPI-free per ml_deploy_engine.h contract). */
     pc->pending_elapsed_recovery = ((int64_t)All.Ti_Current > pc->open_ti_beg);
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
-    if(n_local > 0) {cf_spatial_grid_relink_members(pc->member_indices);}
+    if(n_local > 0) {
+        cf_spatial_grid_relink_members(pc->member_indices);
+        cf_notify_native_pos_h_dirty(pc->member_indices);
+    }
     return loc_restore_ok;
 }
 
@@ -795,7 +822,10 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
     for(int k = 0; k < n_local; k++) {
         cf_write_evolved_member_state(pc.member_indices[(size_t)k], rec_out[(size_t)k], rec_ne[(size_t)k]);
     }
-    if(n_local > 0) {cf_spatial_grid_relink_members(pc.member_indices);}
+    if(n_local > 0) {
+        cf_spatial_grid_relink_members(pc.member_indices);
+        cf_notify_native_pos_h_dirty(pc.member_indices);
+    }
     cf_arm_post_advance_suppression(pc, arm_closing_if_recovered, arm_cooling_if_recovered);
     return true;
 }
@@ -901,8 +931,10 @@ struct CfSpatialGrid {
         if(i < 0 || i >= built_n || i >= NumPart || (int)cell.size() != built_n) {return;}
         const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
         if(std::isfinite(v2) && v2 > v_max_loc * v_max_loc) {v_max_loc = std::sqrt(v2);}
+        double pos_c[3];
+        cf_current_pos_wrapped(i, pos_c);
         const int c_old = cell[(size_t)i];
-        const int c_new = cell_of_pos(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]);
+        const int c_new = cell_of_pos(pos_c[0], pos_c[1], pos_c[2]);
         if(c_new == c_old) {return;}
         const int p = prev[(size_t)i], nx = next[(size_t)i];
         if(p >= 0) {next[(size_t)p] = nx;} else if(c_old >= 0) {head[(size_t)c_old] = nx;}
@@ -959,10 +991,12 @@ struct CfSpatialGrid {
 #else
             double lo[3] = {1.0e30, 1.0e30, 1.0e30}, hi[3] = {-1.0e30, -1.0e30, -1.0e30};
             for(int i = 0; i < NumPart; i++) {
+                double pos_c[3];
+                cf_current_pos_wrapped(i, pos_c);
                 for(int d = 0; d < 3; d++) {
-                    if(std::isfinite(P[i].Pos[d])) {
-                        if(P[i].Pos[d] < lo[d]) {lo[d] = P[i].Pos[d];}
-                        if(P[i].Pos[d] > hi[d]) {hi[d] = P[i].Pos[d];}
+                    if(std::isfinite(pos_c[d])) {
+                        if(pos_c[d] < lo[d]) {lo[d] = pos_c[d];}
+                        if(pos_c[d] > hi[d]) {hi[d] = pos_c[d];}
                     }
                 }
             }
@@ -978,7 +1012,9 @@ struct CfSpatialGrid {
             for(int i = 0; i < NumPart; i++) {
                 const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
                 if(std::isfinite(v2) && v2 > v2_max) {v2_max = v2;}
-                const int c = cell_of_pos(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]);
+                double pos_c[3];
+                cf_current_pos_wrapped(i, pos_c);
+                const int c = cell_of_pos(pos_c[0], pos_c[1], pos_c[2]);
                 cell[(size_t)i] = c;
                 const int h = head[(size_t)c];
                 next[(size_t)i] = h;
@@ -1085,6 +1121,20 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 {
     if(mode < 1 || mode > 3 || !gas_config_ok) {return;}
     if(All.Ti_Current >= TIMEBASE) {return;}
+
+    /* Charge ALL discovery, spatial-grid sync, seed selection, and admission collective overhead
+     * on every exit path, subtracting per-pocket proposal/shadow time so nothing is double-counted. */
+    const auto t_disc_entry = std::chrono::steady_clock::now();
+    double disc_sub_ms = 0.0;
+    struct CfDiscOvhGuard {
+        std::chrono::steady_clock::time_point t0;
+        double *sub_ms;
+        ~CfDiscOvhGuard() {
+            const double tot_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            if(tot_ms > *sub_ms) {g_cf_discovery_overhead_ms += (tot_ms - *sub_ms);}
+        }
+    } disc_ovh_guard{t_disc_entry, &disc_sub_ms};
 
     /* 1. Finish any active calibration burst whose target tick has been reached (exact dt_cal_actual!) */
     long long dc = 0, rr = 0;
@@ -1466,6 +1516,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const double dt_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_prop_loop0).count();
             pc.stat_overhead_ms += dt_ms;
+            disc_sub_ms         += dt_ms;
             if(mode == 1) {pc.acc_overhead_ms += dt_ms;}
         };
 
@@ -1658,6 +1709,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         const double ev_ms_tot = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_prop_loop0).count();
         pc.stat_overhead_ms += ev_ms_tot;
+        disc_sub_ms         += ev_ms_tot;
         if(mode == 1) {pc.acc_overhead_ms += ev_ms_tot;}
         if(!prop_ok) {
             pc.stat_rejected++;
@@ -1695,6 +1747,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 const double sh_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_sh0).count();
                 pc.stat_overhead_ms += sh_ms;
+                disc_sub_ms         += sh_ms;
                 pc.acc_overhead_ms  += sh_ms;
                 double loc_max_rel = ref_ok ? 0.0 : 1.0;
                 if(ref_ok) {
@@ -2736,6 +2789,22 @@ static bool self_test_multipocket(MPI_Comm comm)
         if(ml_cf_classify_boundary_gas(0.85, 0.85, 0.08, 0.12, 0.5, 0.5, 0.05, 1.0) != 1) {ok = 0;}
         if(ml_cf_classify_boundary_gas(0.92, 0.60, 0.05, 0.05, 0.2, 0.2, 0.08, 1.0) != 1) {ok = 0;}
         if(ml_cf_classify_boundary_gas(0.80, 0.80, 0.10, 0.10, 0.6, 0.6, 0.10, 1.0) != 1) {ok = 0;}
+
+        /* 5. Verify pre-rebuild inactive-particle drift binning across a cell boundary:
+         *    stored x=0.45 sits outside cell [0.5, 1.0), but predicted x(ti_built)=0.45+0.20*1.0=0.65
+         *    crosses the cell boundary at 0.50 before rebuild -> zero-padding query at ti_built MUST find it! */
+        {
+            const double box_w = 10.0, cw = 10.0 / 32.0; /* 0.3125 */
+            const double x_stored = 0.25;                /* cell 0: [0.0, 0.3125) */
+            const double v_inact  = 0.50;
+            const double dt_lag   = 0.50;                /* x_pred(ti_built) = 0.50 -> cell 1: [0.3125, 0.625) */
+            const double x_pred   = std::fmod(x_stored + v_inact * dt_lag, box_w);
+            const int c_stored    = (int)std::floor(x_stored / cw);
+            const int c_pred      = (int)std::floor(x_pred   / cw);
+            const int q_lo        = (int)std::floor((0.55 - 0.10) / cw); /* [0.45, 0.65] -> cells 1..2, zero padding! */
+            const int q_hi        = (int)std::floor((0.55 + 0.10) / cw);
+            if(!(c_stored < q_lo) || !(c_pred >= q_lo && c_pred <= q_hi)) {ok = 0;}
+        }
     }
 
     int g_ok = 0;

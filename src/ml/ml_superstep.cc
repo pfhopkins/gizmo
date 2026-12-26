@@ -54,6 +54,9 @@
 
 #include "ml_superstep.h"
 #include "ml_superstep_mp.h"
+#if defined(ML_SUPERSTEP) && !defined(GIZMO_ML_STANDALONE_TEST)
+namespace { double ss_lookup_pre_cool_hydro_dtu(int i); }
+#endif
 #include "ml_superstep_multipocket.h"
 
 int g_ml_superstep_mode_param     = 0;
@@ -684,7 +687,7 @@ static void ss_capture_pre_cool_hydro_dtu(void)
     }
 }
 
-static double ss_lookup_pre_cool_hydro_dtu(int i)
+double ss_lookup_pre_cool_hydro_dtu(int i)
 {
     if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
     /* Check cached pre-cooling code-unit hydro DtInternalEnergy FIRST (general COOLING overwrites
@@ -11083,7 +11086,7 @@ void ml_superstep_finalize(void)
     MPI_Allreduce(loc_q3, glob_q3, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     if(g_ss_ctx.mode != 0) {
         unsigned long long loc_prom = (unsigned long long)g_ss_ctx.stat_promoted, tot_prom = 0;
-        double max_prop_ms = 0.0, max_train_ms = 0.0, loc_cf_ovh_ms = 0.0, max_cf_ovh_ms = 0.0;
+        double max_prop_ms = 0.0, max_train_ms = 0.0, loc_cf_ovh_ms = ml_ss_mp_coord::g_cf_discovery_overhead_ms, max_cf_ovh_ms = 0.0;
         for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
             loc_cf_ovh_ms += ml_ss_mp_coord::g_cf_pockets[r].stat_overhead_ms;
         }

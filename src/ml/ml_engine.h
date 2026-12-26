@@ -1086,7 +1086,7 @@ bool ml_engine_self_test_generic_autodiff(double &max_grad_err,
 
 constexpr int ML_SLOT_BUFFERS           = 3;    /* Triple-buffered immutable published-generation pool per slot */
 constexpr int ML_MAX_READER_INSTANCES   = 4;    /* Distinct foreground execution-instance event slots per buffer */
-constexpr int ML_MAX_SAMPLES_PER_SLICE  = 4096; /* Hard cap per double-buffered sample slice */
+constexpr int ML_MAX_SAMPLES_PER_SLICE  = 2048; /* Hard cap per double-buffered sample slice (96 slots <= 96 MiB HBM budget) */
 constexpr int ML_MAX_WIN_PROPOSAL_PARTS = 8192; /* Bounded side-effect-free proposal-pass window scratch */
 constexpr int ML_WIN_PROPOSAL_BYTES     = 64;   /* Bytes per particle in window proposal scratch */
 constexpr int ML_ENGINE_N_TEAMS         = 16;   /* Base partial team-gradient count */
