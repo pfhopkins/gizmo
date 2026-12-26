@@ -435,6 +435,9 @@ void hydro_final_operations_and_cleanup(void)
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
                 CellP[i].dHydroMomentum = {};
                 CellP[i].dHydroEnergy = 0;
+#ifdef METALS
+                for(k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].dMetalMass[k] = 0;}
+#endif
 #endif
 #endif
                 CellP[i].DtInternalEnergy = 0;//CellP[i].dInternalEnergy = 0;//manifest-indiv-timestep-debug//

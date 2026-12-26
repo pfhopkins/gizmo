@@ -684,6 +684,9 @@ struct HydroForceSpec
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         for(int kv = 0; kv < 3; kv++) { dst.dHydroMomentum[kv] += src.dHydroMomentum[kv]; }
         MERGE_ADD(dHydroEnergy);
+#ifdef METALS
+        for(int k = 0; k < NUM_METAL_SPECIES; k++) { dst.dMetalMass[k] += src.dMetalMass[k]; }
+#endif
 #endif
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))

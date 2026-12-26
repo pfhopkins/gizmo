@@ -20,6 +20,10 @@
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 #include "../galaxy_sf/single_star_imf.h"
 #endif
+#ifdef HYDRO_REGULAR_GRID
+#include "../system/gpu_particles_arena.h"  /* gpu_particles_arena_invalidate */
+#include "../mesh/gpu_neighbor_list.h"      /* gizmo_mark_kernel_radius_dirty_range */
+#endif
 
 
 /*! \file begrun.c
@@ -776,8 +780,20 @@ void begrun(void)
       init_regular_grid_geometry();
 #if HYDRO_REGULAR_GRID_STATIC
       if(All.RegularGridKernelRadius > 0.0) {
+          int rg_radius_changed = 0;
           for(int i_rg = 0; i_rg < N_gas; i_rg++) {
-              if(P[i_rg].Type == 0) { P[i_rg].KernelRadius = (MyFloat)All.RegularGridKernelRadius; }
+              if(P[i_rg].Type == 0 && P[i_rg].KernelRadius != (MyFloat)All.RegularGridKernelRadius) {
+                  P[i_rg].KernelRadius = (MyFloat)All.RegularGridKernelRadius; rg_radius_changed = 1;
+              }
+          }
+          /* the restart brought back the tree, whose node radii (hmax) hold the old kernel radii, and restart() has already put the
+             particles on the device: when a radius changed, tell the neighbour indexes, drop the device copy, and rebuild the tree
+             (with its node radii) on the first step. A restart that changes nothing does none of this. */
+          MPI_Allreduce(MPI_IN_PLACE, &rg_radius_changed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+          if(rg_radius_changed) {
+              gizmo_mark_kernel_radius_dirty_range(0, N_gas);
+              gpu_particles_arena_invalidate();
+              TreeReconstructFlag = 1;
           }
       }
 #endif

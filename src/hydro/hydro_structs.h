@@ -333,6 +333,9 @@ struct hydro_data_out
     Vec3<MyDouble> dHydroMomentum;
     MyDouble dHydroEnergy;
 #endif
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && defined(METALS)
+    MyDouble dMetalMass[NUM_METAL_SPECIES];
+#endif
 #endif
 
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))

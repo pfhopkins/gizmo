@@ -754,6 +754,9 @@ void init(void)
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         CellP[i].dHydroMomentum = {};
         CellP[i].dHydroEnergy = 0;
+#ifdef METALS
+        for(int k_rg = 0; k_rg < NUM_METAL_SPECIES; k_rg++) {CellP[i].dMetalMass[k_rg] = 0;}
+#endif
 #endif
 #endif
 
@@ -1344,6 +1347,9 @@ void init(void)
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         CellP[i].dHydroMomentum = {};
         CellP[i].dHydroEnergy = 0;
+#ifdef METALS
+        for(int k_rg = 0; k_rg < NUM_METAL_SPECIES; k_rg++) {CellP[i].dMetalMass[k_rg] = 0;}
+#endif
 #endif
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
