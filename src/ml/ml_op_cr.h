@@ -1,33 +1,18 @@
 /* ============================================================================
- * GPU-Resident Batched Multi-Bin Mimetic Implicit Cosmic-Ray Super-Stepping
- * Operator (`src/ml/ml_op_cr.{h,cc}`)
+ * Thin Engine 1 Neural Multi-Hop Warm-Start Adapter for Full-Spectrum CR
+ * (`src/ml/ml_op_cr.{h,cc}`)
  *
- * Strictly geometry- and IC-agnostic, 0 bytes added to P[]/CellP[], compiled
- * as GPU_OBJ (CUDA / HIP / OpenMP). Supports both single-bin COSMIC_RAY_FLUID
- * (N_CR_PARTICLE_BINS == 1) and full-spectrum CRFLUID_EVOLVE_SPECTRUM
- * (e.g., N_CR_PARTICLE_BINS == 19) using:
- *   1. True symmetric Strang half-steps (`dt_w / 2` forward before transport,
- *      reverse after transport) calling GIZMO's native `CR_cooling_and_losses`
- *      on local cell copies (exact Coulomb, hadronic, synchrotron, IC,
- *      Bremsstrahlung, secondary production, momentum-space bin-to-bin
- *      spectral evolution, native adiabatic compression/expansion, and
- *      streaming losses) + exact native streaming gas heating (`du_cr_heat`),
- *      with operator-difference adiabatic energy measurement (`dE_adiab_glob`);
- *   2. GPU-resident batched Mimetic D^T W D purely field-aligned (`k_perp = 0`)
- *      implicit transport over interior core-core faces on consistent start-of-
- *      window (`t0`) geometry matching `NV_T`, `KernelRadius`, and `Bfield`,
- *      with live native `CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients`,
- *      two-moment M1 Schur-complement diffusivity using the native effective
- *      M1 wave speed `max(MaxSignalVel, min(c_red, kappa/(10*L)))`,
- *      scale-invariant PCG (`1e-7`) convergence/breakdown checks, deterministic
- *      double-buffered Jacobi donor positivity scaling, and field-aligned M1
- *      flux reconstruction clipped to `c_red * E`;
- *   3. Fail-closed dynamical CR-pressure & velocity-impulse safeguard
- *      (`P_CR / P_th <= 0.50` using native EOS thermal pressure and
- *      `|grad P_CR / rho| * dt_w <= 0.15 * max(c_s, |v - v_com|)`), `CRShock` &
- *      `Sink_CR` discrete-event fences, non-slab compression fail-closed guard,
- *      comoving unit guard, pre-validated zero-partial-write commit, and exact
- *      boundary-cell energy + number cross-cut flux accounting.
+ * Wraps the standalone strictly classical GPU-resident Mimetic D^T W D
+ * Cosmic-Ray Schur-PCG solver (`src/eos/cosmic_ray_fluid/cr_implicit_schur.{h,cc}`).
+ *
+ * - Classical controls (mode == 3 / use_neural == false): passes hooks = nullptr
+ *   into cr_implicit_schur_solve_window_collective() with ZERO ML overhead.
+ * - Neural mode (mode == 1 / use_neural == true): computes 1/2/4-hop damped
+ *   Jacobi field-aligned diffusive features directly on the assembled Mimetic
+ *   CSR graph on device, trains a compact 12 -> 24 -> 24 -> 1 Engine 1 MLP
+ *   (937 params, coop-warp L1 fast path), and warm-starts PCG under an exact
+ *   per-bin GPU SPD residual guard (r2_warm < r2_cold) so accuracy is preserved
+ *   to exact 1e-7 PCG tolerance on every window.
  * ============================================================================ */
 
 #ifndef GIZMO_ML_OP_CR_H
@@ -40,53 +25,41 @@
 
 #if defined(ML_SUPERSTEP) && defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
 
+#include "../eos/cosmic_ray_fluid/cr_implicit_schur.h"
 #include "ml_superstep.h"
 
-struct MlCrWindowResult {
-    bool                       valid          = false;
-    int                        n_local_gas    = 0;
-    int                        n_bins         = 0;
-    int                        max_pcg_iters  = 0;
-    double                     max_rel_res    = 0.0;
-    double                     max_donor_bind = 0.0;
-    double                     dE_cr_loc      = 0.0;
-    double                     dE_cr_glob     = 0.0;
-    double                     dE_adiab_glob  = 0.0;
-    double                     dE_heat_glob   = 0.0;
-    std::vector<MlParticleKey> core_keys;    /* [n_local_gas]: key-verified commit guard */
-    std::vector<double>        cr_e_new;     /* [n_local_gas * n_bins]: evolved extensive CR energy */
-    std::vector<double>        cr_n_new;     /* [n_local_gas * n_bins]: evolved CR number (SPECTRUM) */
-    std::vector<double>        cr_f_new;     /* [n_local_gas * n_bins * 3]: evolved field-aligned M1 CR flux */
-    std::vector<double>        du_cr_heat;   /* [n_local_gas]: specific gas heating from CR streaming */
-};
+using MlCrWindowResult = CrImplicitWindowResult;
 
 enum MlCrVetoReason : int {
-    ML_CR_VETO_NONE          = 0,
-    ML_CR_VETO_DT_OR_COMOV   = 1,
-    ML_CR_VETO_FENCE_OR_RHO  = 2,
-    ML_CR_VETO_MAX_CORE      = 3,
-    ML_CR_VETO_STRANG1       = 4,
-    ML_CR_VETO_PCR_RATIO     = 5,
-    ML_CR_VETO_PCR_IMPULSE   = 6,
-    ML_CR_VETO_PCG_BREAKDOWN = 7,
-    ML_CR_VETO_PCG_NOCONV    = 8,
-    ML_CR_VETO_DONOR_UNSET   = 9,
-    ML_CR_VETO_DONOR_BIND    = 10,
-    ML_CR_VETO_NEG_OUTPUT    = 11,
-    ML_CR_VETO_STRANG2       = 12,
-    ML_CR_VETO_NONSLAB_COMP  = 13
+    ML_CR_VETO_NONE          = CR_IMP_VETO_NONE,
+    ML_CR_VETO_DT_OR_COMOV   = CR_IMP_VETO_DT_OR_COMOV,
+    ML_CR_VETO_FENCE_OR_RHO  = CR_IMP_VETO_FENCE_OR_RHO,
+    ML_CR_VETO_MAX_CORE      = CR_IMP_VETO_MAX_CORE,
+    ML_CR_VETO_STRANG1       = CR_IMP_VETO_STRANG1,
+    ML_CR_VETO_PCR_RATIO     = CR_IMP_VETO_PCR_RATIO,
+    ML_CR_VETO_PCR_IMPULSE   = CR_IMP_VETO_PCR_IMPULSE,
+    ML_CR_VETO_PCG_BREAKDOWN = CR_IMP_VETO_PCG_BREAKDOWN,
+    ML_CR_VETO_PCG_NOCONV    = CR_IMP_VETO_PCG_NOCONV,
+    ML_CR_VETO_DONOR_UNSET   = CR_IMP_VETO_DONOR_UNSET,
+    ML_CR_VETO_DONOR_BIND    = CR_IMP_VETO_DONOR_BIND,
+    ML_CR_VETO_NEG_OUTPUT    = CR_IMP_VETO_NEG_OUTPUT,
+    ML_CR_VETO_STRANG2       = CR_IMP_VETO_STRANG2,
+    ML_CR_VETO_NONSLAB_COMP  = CR_IMP_VETO_NONSLAB_COMP
 };
 
 /* Lifecycle & diagnostics */
+bool ml_op_cr_init(void);
 void ml_op_cr_reset_stats(void);
 void ml_op_cr_finalize(void);
 void ml_op_cr_get_stats(uint64_t *calls, uint64_t *vetoes, uint64_t *pcg_iters_tot,
-                        double *max_rel_res_seen, double *eval_ms, int *last_veto_reason);
+                        double *max_rel_res_seen, double *eval_ms, int *last_veto_reason,
+                        uint64_t *warm_bins_tot = nullptr, uint64_t *sum_pcg_iters_tot = nullptr,
+                        int *published_out = nullptr, int *xval_out = nullptr,
+                        double *val_rmse_out = nullptr, double *train_ms_out = nullptr);
 
 /* Collective pre-projection full-spectrum CR super-step solve.
- * Uses consistent start-of-window (t0) geometry (Pos, h, NV_T, Bfield).
- * core_rho_end: optional [n_core_gas_loc] gas-operator end-of-window densities (if null, fails closed on |div v|*dt > 5%).
- * v_com: optional [3] core center-of-mass velocity for frame-invariant impulse check. */
+ * Delegates to standalone classical cr_implicit_schur_solve_window_collective(),
+ * attaching Engine 1 neural warm-start hooks only when use_neural == true. */
 bool ml_op_cr_solve_window_collective(MPI_Comm comm,
                                       double dt_w,
                                       const int *core_gas_idx, int n_core_gas_loc,
@@ -95,7 +68,9 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
                                       MlCrWindowResult &res_out,
                                       double a0 = 1.0,
                                       double a1 = 1.0,
-                                      double H_mid = 0.0);
+                                      double H_mid = 0.0,
+                                      bool use_neural = false,
+                                      uint64_t topo_epoch = 1ULL);
 
 /* Pre-kick feasibility & full key/finiteness/per-cell-E+N-deficit pre-validation BEFORE any P/CellP write. */
 bool ml_op_cr_prevalidate_commit(const int *p_idx, int ng,
@@ -109,9 +84,7 @@ bool ml_op_cr_prevalidate_commit(const int *p_idx, int ng,
                                  double m_gas_committed_glob,
                                  const double *e_cr_committed_glob);
 
-/* Strictly MPI-free, key-verified, member-only commit helper.
- * Applies exact boundary-cell credits via sorted key-slot arrays when supplied,
- * falling back to conservative mass/energy-weighted core deposit if unmapped. */
+/* Strictly MPI-free, key-verified, member-only commit helper. */
 bool ml_op_cr_apply_window_commit(const int *p_idx, int ng,
                                   const MlCrWindowResult *cr_res,
                                   const MlCrossCutKey *cc_keys, int n_cc_keys,
@@ -122,8 +95,7 @@ bool ml_op_cr_apply_window_commit(const int *p_idx, int ng,
                                   double m_gas_committed_glob,
                                   const double *e_cr_committed_glob);
 
-/* Strictly MPI-free recovery helper replaying cross-cut CR energy & number credits
- * after a mid-window abort. */
+/* Strictly MPI-free recovery helper replaying cross-cut CR energy & number credits. */
 void ml_op_cr_replay_crosscut_recovery(const int *p_idx, int ng,
                                        int n_bins,
                                        const double *cr_e_rec_glob,

@@ -5820,6 +5820,9 @@ bool ml_superstep_register_operators(MPI_Comm comm)
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(!ml_op_rt_init()) {return false;}
 #endif
+#if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(!ml_op_cr_init()) {return false;}
+#endif
     return (g_ss_op_pot3d >= 0 && g_ss_op_torus >= 0 &&
             g_ss_op_secular >= 0 && g_ss_op_classical >= 0 &&
             g_ss_op_thermo >= 0);
@@ -9072,7 +9075,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 has_vslab ? (cr_rho_end.empty() ? nullptr : cr_rho_end.data()) : nullptr,
                 g_ss_ctx.open_v_com,
                 g_ss_ctx.open_cr_res,
-                g_ss_ctx.open_cosmo.a0, g_ss_ctx.open_cosmo.a1, g_ss_ctx.open_cosmo.H_mid);
+                g_ss_ctx.open_cosmo.a0, g_ss_ctx.open_cosmo.a1, g_ss_ctx.open_cosmo.H_mid,
+                /*use_neural=*/(g_ss_ctx.mode == 1), topo_ep);
             if(!cr_ok) {
                 g_ss_ctx.open_cr_res = MlCrWindowResult{};
                 g_ss_ctx.open_ti_beg = (int64_t)All.Ti_Current;
@@ -9855,7 +9859,7 @@ static bool ss_project_recovered_state_collective(bool was_modeb)
                     p_bh_new[d] = g_ss_ctx.rec_x_c_s[d] + dx1_bh[d];
                     P[i].Vel[d] = g_ss_ctx.rec_v_c_s[d] + dv1_bh[d];
                 }
-                if(cf_rec.active) {ss_wrap_pos_into_box(p_bh_new);}
+                ss_wrap_pos_into_box(p_bh_new);
                 for(int d = 0; d < 3; d++) {P[i].Pos[d] = p_bh_new[d];}
             }
         }
@@ -11956,12 +11960,13 @@ void ml_superstep_finalize(void)
 #endif
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(ThisTask == 0 && g_ss_ctx.mode != 0) {
-        uint64_t cc = 0, cv = 0, ci = 0;
-        double cres = 0.0, cms = 0.0;
-        int cvr = 0;
-        ml_op_cr_get_stats(&cc, &cv, &ci, &cres, &cms, &cvr);
-        printf("ML_OP_CR SUMMARY calls=%llu vetoes=%llu pcg_iters=%llu cc_harvest=%llu max_rel_res=%.3e veto_reason=%d eval_ms=%.2f\n",
+        uint64_t cc = 0, cv = 0, ci = 0, cw = 0, csum = 0;
+        double cres = 0.0, cms = 0.0, crmse = 1.0, ctms = 0.0;
+        int cvr = 0, cpub = 0, cxv = 0;
+        ml_op_cr_get_stats(&cc, &cv, &ci, &cres, &cms, &cvr, &cw, &csum, &cpub, &cxv, &crmse, &ctms);
+        printf("ML_OP_CR SUMMARY calls=%llu vetoes=%llu pcg_iters=%llu sum_pcg=%llu warm_bins=%llu pub=%d xval=%d rmse=%.4f train_ms=%.2f cc_harvest=%llu max_rel_res=%.3e veto_reason=%d eval_ms=%.2f\n",
                (unsigned long long)cc, (unsigned long long)cv, (unsigned long long)ci,
+               (unsigned long long)csum, (unsigned long long)cw, cpub, cxv, crmse, ctms,
                (unsigned long long)g_ss_ctx.stat_cr_harvested, cres, cvr, cms);
         fflush(stdout);
     }

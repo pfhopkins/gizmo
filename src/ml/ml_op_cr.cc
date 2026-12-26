@@ -1,14 +1,18 @@
 /* ============================================================================
- * GPU-Resident Batched Multi-Bin Mimetic Implicit Cosmic-Ray Super-Stepping
- * Operator (`src/ml/ml_op_cr.cc`)
+ * Thin Engine 1 Neural Multi-Hop Warm-Start Adapter for Full-Spectrum CR
+ * (`src/ml/ml_op_cr.cc`)
  *
- * Compiled as GPU_OBJ (CUDA / HIP / OpenMP). Strictly O(N_core), zero writes
- * to non-member exterior cells, single-owner face accounting, exact native
- * Strang half-step CR cooling/spectral evolution + streaming gas heating,
- * pure field-aligned (k_perp = 0) GPU Mimetic D^T W D implicit transport,
- * scale-invariant PCG convergence checks, deterministic double-buffered
- * Jacobi donor positivity scaling, and exact boundary-cell energy + number
- * cross-cut flux accounting.
+ * Wraps the standalone strictly classical GPU-resident Mimetic D^T W D
+ * Cosmic-Ray Schur-PCG solver (`src/eos/cosmic_ray_fluid/cr_implicit_schur.{h,cc}`).
+ *
+ * Architecture: 12 -> 24 -> 24 -> 1 tanh-tanh-linear MLP (937 parameters,
+ * sample stride 14 <= ML_MAX_ONLINE_SAMPLE_STRIDE, online params <= 1024,
+ * hitting Engine 1's 24 KB L1 coop-warp fast path for ~25 ms training).
+ * Computes 1/2/4-hop damped Jacobi smooths directly on the assembled Mimetic
+ * D^T W D CSR graph on device, feeding strictly local + multi-hop field-aligned
+ * diffusive features into Engine 1 while leaving the exact 1e-7 PCG solve,
+ * per-bin SPD residual guard (r2_warm < r2_cold), and conservative donor-scaled
+ * commit untouched in cr_implicit_schur.cc.
  * ============================================================================ */
 
 #include <Kokkos_Core.hpp>
@@ -19,9 +23,7 @@
 
 #if defined(ML_SUPERSTEP) && defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
 
-#include "../mesh/kernel.h"
-#include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
-#include "../system/gpu_particles_arena.h"
+#include "ml_engine.h"
 #include "ml_op_cr.h"
 
 #include <algorithm>
@@ -29,168 +31,38 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <limits>
 #include <vector>
 
 namespace {
 
-using CrExecSpace = Kokkos::DefaultExecutionSpace;
-using CrTeamPolicy = Kokkos::TeamPolicy<CrExecSpace>;
-using CrTeamMember = CrTeamPolicy::member_type;
-
-constexpr int    ML_CR_MAX_CORE         = 32768;
-constexpr int    ML_CR_PCG_MAX_ITERS    = 2048;
-constexpr int    ML_CR_MAX_DONOR_PASS   = 256;
-constexpr double ML_CR_PCG_RTOL         = 1.0e-7;
-constexpr double ML_CR_MAX_DONOR_BIND   = 0.05;
-constexpr double ML_CR_MAX_PCR_OVER_PTH = 0.50;
-constexpr double ML_CR_MAX_PCR_DV_FRAC  = 0.15;
-constexpr double ML_CR_MAX_RHO_RATIO    = 4.0;
-constexpr double ML_CR_MAX_NONSLAB_DIV  = 0.05;
-
-struct CrStats {
-    uint64_t calls            = 0ULL;
-    uint64_t vetoes           = 0ULL;
-    uint64_t pcg_iters_tot    = 0ULL;
-    double   max_rel_res_seen = 0.0;
-    double   eval_ms          = 0.0;
-    int      last_veto_reason = ML_CR_VETO_NONE;
-};
-
-static CrStats g_cr_stats{};
-
-struct Vec3d {
-    double x = 0.0, y = 0.0, z = 0.0;
-};
-
-struct CrCellDev {
-    double vol   = 1.0;
-    Vec3d  bhat{1.0, 0.0, 0.0};
-    int    has_b = 0;
-};
-
-struct CrCsrEdge {
-    int   j = 0;
-    Vec3d w_ij{};
-    Vec3d w_ji{};
-};
-
-/* Persistent reusable GPU workspace views (freed cleanly in ml_op_cr_finalize). */
-struct CrGpuWorkspace {
-    int    cap_core  = 0;
-    int    cap_edges = 0;
-    int    cap_bins  = 0;
-    Kokkos::View<CrCellDev *, CrExecSpace> d_cells;
-    Kokkos::View<int *,       CrExecSpace> d_roff;
-    Kokkos::View<CrCsrEdge *, CrExecSpace> d_edges;
-    Kokkos::View<double *,    CrExecSpace> d_kap;
-    Kokkos::View<double *,    CrExecSpace> d_E;
-    Kokkos::View<double *,    CrExecSpace> d_N;
-    Kokkos::View<double *,    CrExecSpace> d_u;
-    Kokkos::View<double *,    CrExecSpace> d_rhs;
-    Kokkos::View<double *,    CrExecSpace> d_r;
-    Kokkos::View<double *,    CrExecSpace> d_z;
-    Kokkos::View<double *,    CrExecSpace> d_p;
-    Kokkos::View<double *,    CrExecSpace> d_Ap;
-    Kokkos::View<double *,    CrExecSpace> d_invM;
-    Kokkos::View<Vec3d *,     CrExecSpace> d_q;
-    Kokkos::View<double *,    CrExecSpace> d_rz;
-    Kokkos::View<double *,    CrExecSpace> d_rz_old;
-    Kokkos::View<double *,    CrExecSpace> d_pAp;
-    Kokkos::View<double *,    CrExecSpace> d_r2;
-    Kokkos::View<double *,    CrExecSpace> d_b2;
-    Kokkos::View<int *,       CrExecSpace> d_conv;
-    Kokkos::View<int *,       CrExecSpace> d_broken;
-    Kokkos::View<double *,    CrExecSpace> d_s;
-    Kokkos::View<double *,    CrExecSpace> d_s_next;
-    Kokkos::View<double *,    CrExecSpace> d_dE;
-    Kokkos::View<double *,    CrExecSpace> d_dN;
-
-    void ensure(int n_core, int n_edges, int n_bins) {
-        const int ne_req = std::max(1, n_edges);
-        if(n_core > cap_core || n_bins != cap_bins) {
-            cap_core = std::max(n_core, 256);
-            cap_bins = n_bins;
-            const size_t n_bc = (size_t)cap_bins * (size_t)cap_core;
-            d_cells  = Kokkos::View<CrCellDev *, CrExecSpace>("ml_cr_cells",  (size_t)cap_core);
-            d_roff   = Kokkos::View<int *,       CrExecSpace>("ml_cr_roff",   (size_t)cap_core + 1u);
-            d_kap    = Kokkos::View<double *,    CrExecSpace>("ml_cr_kap",    n_bc);
-            d_E      = Kokkos::View<double *,    CrExecSpace>("ml_cr_E",      n_bc);
-            d_N      = Kokkos::View<double *,    CrExecSpace>("ml_cr_N",      n_bc);
-            d_u      = Kokkos::View<double *,    CrExecSpace>("ml_cr_u",      n_bc);
-            d_rhs    = Kokkos::View<double *,    CrExecSpace>("ml_cr_rhs",    n_bc);
-            d_r      = Kokkos::View<double *,    CrExecSpace>("ml_cr_r",      n_bc);
-            d_z      = Kokkos::View<double *,    CrExecSpace>("ml_cr_z",      n_bc);
-            d_p      = Kokkos::View<double *,    CrExecSpace>("ml_cr_p",      n_bc);
-            d_Ap     = Kokkos::View<double *,    CrExecSpace>("ml_cr_Ap",     n_bc);
-            d_invM   = Kokkos::View<double *,    CrExecSpace>("ml_cr_invM",   n_bc);
-            d_q      = Kokkos::View<Vec3d *,     CrExecSpace>("ml_cr_q",      n_bc);
-            d_rz     = Kokkos::View<double *,    CrExecSpace>("ml_cr_rz",     (size_t)cap_bins);
-            d_rz_old = Kokkos::View<double *,    CrExecSpace>("ml_cr_rz_old", (size_t)cap_bins);
-            d_pAp    = Kokkos::View<double *,    CrExecSpace>("ml_cr_pAp",    (size_t)cap_bins);
-            d_r2     = Kokkos::View<double *,    CrExecSpace>("ml_cr_r2",     (size_t)cap_bins);
-            d_b2     = Kokkos::View<double *,    CrExecSpace>("ml_cr_b2",     (size_t)cap_bins);
-            d_conv   = Kokkos::View<int *,       CrExecSpace>("ml_cr_conv",   (size_t)cap_bins);
-            d_broken = Kokkos::View<int *,       CrExecSpace>("ml_cr_broken", (size_t)cap_bins);
-            d_s      = Kokkos::View<double *,    CrExecSpace>("ml_cr_s",      n_bc);
-            d_s_next = Kokkos::View<double *,    CrExecSpace>("ml_cr_s_next", n_bc);
-            d_dE     = Kokkos::View<double *,    CrExecSpace>("ml_cr_dE",     n_bc);
-            d_dN     = Kokkos::View<double *,    CrExecSpace>("ml_cr_dN",     n_bc);
-        }
-        if(ne_req > cap_edges) {
-            cap_edges = std::max(ne_req, 1024);
-            d_edges   = Kokkos::View<CrCsrEdge *, CrExecSpace>("ml_cr_edges", (size_t)cap_edges);
-        }
-    }
-
-    void release() {
-        *this = CrGpuWorkspace{};
-    }
-};
-
-static CrGpuWorkspace *g_cr_ws = nullptr;
-
-struct CrGasWire {
-    uint64_t id;
-    uint64_t child;
-    uint64_t gen;
-    int      owner_rank;
-    int      local_slot;
-    double   mass;
-    double   density;
-    double   p_th;
-    double   cs_th;
-    double   vrel;
-    double   h;
-    double   pos[3];
-    double   bhat[3];
-    int      has_b;
-    double   nv_t[6];
-    double   cr_e[N_CR_PARTICLE_BINS];
-    double   cr_n[N_CR_PARTICLE_BINS];
-    double   kappa[N_CR_PARTICLE_BINS];
-};
-
-struct CrOutWire {
-    double cr_e[N_CR_PARTICLE_BINS];
-    double cr_n[N_CR_PARTICLE_BINS];
-    double cr_f[N_CR_PARTICLE_BINS][3];
-};
-
-KOKKOS_INLINE_FUNCTION
-void cr_wrap_delta(double &dx, double &dy, double &dz)
-{
-#ifdef BOX_PERIODIC
-    NEAREST_XYZ(dx, dy, dz, -1);
+using MlCrExecSpace = Kokkos::DefaultExecutionSpace;
+using MlCrMemSpace  = MlCrExecSpace::memory_space;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+using MlCrTeamPolicy = Kokkos::TeamPolicy<MlCrExecSpace, Kokkos::LaunchBounds<256, 2>>;
 #else
-    (void)dx; (void)dy; (void)dz;
+using MlCrTeamPolicy = Kokkos::TeamPolicy<MlCrExecSpace>;
 #endif
-}
+using MlCrTeamMember = MlCrTeamPolicy::member_type;
 
-/* Pure field-aligned anisotropic diffusion tensor (k_perp = 0 when B != 0,
- * matching native cosmic_ray_functions.h:2029; isotropic only when B == 0). */
+constexpr int    ML_CR_NN_IN      = 12;
+constexpr int    ML_CR_NN_H       = 24;
+constexpr int    ML_CR_NN_OUT     = 1;
+constexpr int    ML_CR_MAX_TEACH  = 1536;
+constexpr double ML_CR_NN_VAL_TOL = 0.35;
+constexpr double ML_CR_XVAL_TOL   = 0.45;
+constexpr double ML_CR_JAC_OMEGA  = 0.65;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define ML_CR_NOINLINE __attribute__((noinline))
+#else
+#define ML_CR_NOINLINE
+#endif
+
+KOKKOS_INLINE_FUNCTION double ml_cr_fmax(double a, double b) { return (a > b) ? a : b; }
+KOKKOS_INLINE_FUNCTION double ml_cr_fmin(double a, double b) { return (a < b) ? a : b; }
+
 KOKKOS_INLINE_FUNCTION
-Vec3d apply_W_tensor(const CrCellDev &c, double kap, const Vec3d &g)
+CrImplicitVec3d ml_cr_apply_W(const CrImplicitCellDev &c, double kap, const CrImplicitVec3d &g)
 {
     const double s_par = c.vol * kap;
     if(!c.has_b) {
@@ -204,899 +76,731 @@ Vec3d apply_W_tensor(const CrCellDev &c, double kap, const Vec3d &g)
     };
 }
 
-KOKKOS_INLINE_FUNCTION
-double quad_W_tensor(const CrCellDev &c, double kap, const Vec3d &v)
+template <typename T>
+static bool ml_cr_dev_ensure(T *&ptr, size_t &cap, size_t need, const char *label)
 {
-    const Vec3d Wv = apply_W_tensor(c, kap, v);
-    return v.x * Wv.x + v.y * Wv.y + v.z * Wv.z;
-}
-
-/* Rank-local symmetric Strang half-step (`dt_half`) calling GIZMO's native
- * `CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients` + `CR_cooling_and_losses`
- * + native streaming gas heating on a local (p_tmp, c_tmp) copy (zero mutation of live P[]/CellP[]).
- * - `reverse_order = false` (Half-Step 1): streaming -> adiabatic/cooling-losses.
- * - `reverse_order = true`  (Half-Step 2): cooling-losses/adiabatic -> streaming (true symmetric Strang).
- * In `CRFLUID_EVOLVE_SPECTRUM` builds, passes `div_v_eff = -ln(rho_ratio_half)/dt_half` into native
- * `CR_cooling_and_losses_multibin` (preserving momentum-space bin shifts, CR number conservation,
- * and native limiters) and measures `dE_adiab_out` via exact operator difference (with `div_v_eff`
- * minus zero-divergence shadow copy) when `rho_ratio_half != 1`. */
-static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
-                                           const struct gas_cell_data &c_in,
-                                           double dt_half,
-                                           double rho_ratio_half,
-                                           bool reverse_order,
-                                           double cr_e[N_CR_PARTICLE_BINS],
-                                           double cr_n[N_CR_PARTICLE_BINS],
-                                           double cr_f[N_CR_PARTICLE_BINS][3],
-                                           double *kappa_out,
-                                           double &du_heat_out,
-                                           double &dE_adiab_out)
-{
-    du_heat_out  = 0.0;
-    dE_adiab_out = 0.0;
-    if(!(dt_half > 0.0) || !std::isfinite(dt_half)) { return false; }
-
-    struct particle_data p_tmp = p_in;
-    struct gas_cell_data c_tmp = c_in;
-    const double inv_m = 1.0 / std::max(1.0e-30, (double)p_tmp.Mass);
-
-    for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-        const double eb = std::max(0.0, cr_e[b]);
-        c_tmp.CosmicRayEnergy[b]     = (MyFloat)eb;
-        c_tmp.CosmicRayEnergyPred[b] = (MyFloat)eb;
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-        c_tmp.CosmicRay_Number_in_Bin[b] = (MyFloat)std::max(0.0, cr_n[b]);
-#endif
-        for(int d = 0; d < 3; d++) {
-            c_tmp.CosmicRayFlux[b][d]     = (MyFloat)cr_f[b][d];
-            c_tmp.CosmicRayFluxPred[b][d] = (MyFloat)cr_f[b][d];
-        }
-    }
-    c_tmp.InternalEnergyPred = c_tmp.InternalEnergy;
-
-    /* Populate live native CR diffusion & streaming coefficients (critical on Window 0
-     * where init.cc leaves CellP[].CosmicRayDiffusionCoeff[] == 0 before first hydro),
-     * and apply the two-moment M1 Backward-Euler Schur-complement diffusivity using the
-     * native effective M1 wave speed `max(MaxSignalVel, min(c_red, kappa/(10*L)))`. */
-    CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(0, &p_tmp, &c_tmp);
-    if(kappa_out != nullptr) {
-        const double dt_full = 2.0 * dt_half;
-        const double L_cell = std::max(1.0e-30, (double)p_tmp.Get_Particle_Size() * (double)All.cf_atime);
-        const double vsig = std::max(0.0, (double)c_tmp.MaxSignalVel);
-        for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-            double kap_raw = std::fabs((double)c_tmp.CosmicRayDiffusionCoeff[b]);
-            double kap = kap_raw;
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_ALT_RSOL_FORM)
-            kap *= (double)CRFLUID_REDUCED_C_CODE(b) / (double)C_LIGHT_CODE;
-#endif
-            const double beta_b = (double)return_CRbin_beta_factor(-1, b, &c_tmp);
-            const double c_red_b = (double)CRFLUID_REDUCED_C_CODE(b);
-            const double cr_speed = std::max(vsig, std::min(c_red_b, kap_raw / (10.0 * L_cell)));
-            const double kap_m1_cap = (1.0 / 3.0) * beta_b * beta_b * cr_speed * cr_speed * dt_full;
-            if(std::isfinite(kap) && kap > 0.0 && std::isfinite(kap_m1_cap) && kap_m1_cap > 0.0) {
-                kappa_out[b] = kap / (1.0 + kap / kap_m1_cap);
-            } else {
-                kappa_out[b] = 0.0;
-            }
-        }
-    }
-
-    const bool has_comp = (rho_ratio_half > 0.0 && std::isfinite(rho_ratio_half) && std::fabs(rho_ratio_half - 1.0) > 1.0e-15);
-    const double div_v_eff = has_comp ? (-std::log(rho_ratio_half) / dt_half) : 0.0;
-
-    auto do_streaming = [&]() {
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
-        for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-            double raw_sf = CR_get_streaming_loss_rate_coefficient(0, b, &p_tmp, &c_tmp);
-            if(!std::isfinite(raw_sf) || raw_sf < 0.0) { raw_sf = 0.0; }
-            const double x_st = raw_sf * dt_half;
-            const double frac = (x_st > 1.0e-6) ? (-std::expm1(-std::min(x_st, 60.0))) : x_st;
-            const double du_b = (double)c_tmp.CosmicRayEnergyPred[b] * frac * inv_m;
-            if(std::isfinite(du_b) && du_b > 0.0) { du_heat_out += du_b; }
-#if !defined(CRFLUID_EVOLVE_SPECTRUM)
-            const double cr_rate = (double)cosmicrayfluid_rsol_corrfac(b) * raw_sf;
-            const double x_cr = cr_rate * dt_half;
-            const double keep = (x_cr > 1.0e-6) ? std::exp(-std::min(x_cr, 60.0)) : std::max(0.0, 1.0 - x_cr);
-            c_tmp.CosmicRayEnergy[b]     *= (MyFloat)keep;
-            c_tmp.CosmicRayEnergyPred[b] *= (MyFloat)keep;
-#endif
-        }
-#endif
-    };
-
-    auto do_adiab_and_cool = [&]() {
-        const double nHcgs = (double)c_tmp.Density * (double)All.cf_a3inv * (double)UNIT_DENSITY_IN_NHCGS;
-        const double dt_cgs = dt_half * (double)UNIT_TIME_IN_CGS;
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-        /* Native multibin operator handles adiabatic momentum-space shift (conserving CR number),
-         * anisotropic closure, shear/bbGv, and native limiters. Preserve traceless velocity-gradient
-         * shear from c_in while adjusting the isotropic trace to match div_v_eff; measure dE_adiab
-         * via exact operator difference against a zero-divergence (same-shear) shadow copy. */
-        struct particle_data p_noad = p_tmp;
-        struct gas_cell_data c_noad = c_tmp;
-        const double tr_in = (double)c_tmp.Gradients.Velocity[0][0]
-                           + (double)c_tmp.Gradients.Velocity[1][1]
-                           + (double)c_tmp.Gradients.Velocity[2][2];
-        /* Under ComovingIntegrationOn != 0, native CR_cooling_and_losses computes
-         * (Particle_DivVel * All.cf_a2inv + 3 * All.cf_hubble_a). Convert physical div_v_eff
-         * into peculiar code divergence so native +3*H recovers exact physical div_v_eff with
-         * zero double-counting, and p_noad evaluates at exact 0 total physical divergence. */
-        const double is_comov_loc = (All.ComovingIntegrationOn != 0) ? 1.0 : 0.0;
-        const double a2_inv_safe  = (All.cf_a2inv > 1.0e-30) ? (double)All.cf_a2inv : 1.0;
-        const double div_v_code   = (div_v_eff - is_comov_loc * 3.0 * (double)All.cf_hubble_a) / a2_inv_safe;
-        const double div_noad_c   = (-is_comov_loc * 3.0 * (double)All.cf_hubble_a) / a2_inv_safe;
-        const double d_tr_eff     = (div_v_code - tr_in) / 3.0;
-        const double d_tr_noad    = (div_noad_c - tr_in) / 3.0;
-        p_tmp.Particle_DivVel = (MyFloat)div_v_code;
-        for(int a = 0; a < 3; a++) {
-            c_tmp.Gradients.Velocity[a][a] = (MyFloat)((double)c_tmp.Gradients.Velocity[a][a] + d_tr_eff);
-        }
-#if !defined(CRFLUID_ALT_DISABLE_LOSSES)
-        CR_cooling_and_losses(0, (double)c_tmp.Ne, nHcgs, dt_cgs, &p_tmp, &c_tmp);
-        if(has_comp) {
-            p_noad.Particle_DivVel = (MyFloat)div_noad_c;
-            for(int a = 0; a < 3; a++) {
-                c_noad.Gradients.Velocity[a][a] = (MyFloat)((double)c_noad.Gradients.Velocity[a][a] + d_tr_noad);
-            }
-            CR_cooling_and_losses(0, (double)c_noad.Ne, nHcgs, dt_cgs, &p_noad, &c_noad);
-            for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-                dE_adiab_out += ((double)c_tmp.CosmicRayEnergy[b] - (double)c_noad.CosmicRayEnergy[b]);
-            }
-        }
-#else
-        /* CRFLUID_ALT_DISABLE_LOSSES retains adiabatic work while disabling radiative/collisional losses. */
-        (void)p_noad; (void)c_noad; (void)nHcgs; (void)dt_cgs;
-        if(has_comp) {
-            for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-                const double e_before = (double)c_tmp.CosmicRayEnergy[b];
-                const double ad_fac   = std::pow(rho_ratio_half, (double)GAMMA_COSMICRAY(b) - 1.0);
-                const double e_after  = e_before * ad_fac;
-                dE_adiab_out += (e_after - e_before);
-                c_tmp.CosmicRayEnergy[b]     = (MyFloat)e_after;
-                c_tmp.CosmicRayEnergyPred[b] = (MyFloat)e_after;
-            }
-        }
-#endif
-#else
-        /* Single-bin: symmetric adiabatic/cooling split with exact measured dE_adiab */
-        auto do_single_adiab = [&]() {
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
-            if(has_comp) {
-                for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-                    const double e_before = (double)c_tmp.CosmicRayEnergy[b];
-                    const double ad_fac   = std::pow(rho_ratio_half, (double)GAMMA_COSMICRAY(b) - 1.0);
-                    const double e_after  = e_before * ad_fac;
-                    dE_adiab_out += (e_after - e_before);
-                    c_tmp.CosmicRayEnergy[b]     = (MyFloat)e_after;
-                    c_tmp.CosmicRayEnergyPred[b] = (MyFloat)e_after;
-                }
-            }
-#endif
-        };
-        auto do_single_cool = [&]() {
-#if !defined(CRFLUID_ALT_DISABLE_LOSSES)
-            CR_cooling_and_losses(0, (double)c_tmp.Ne, nHcgs, dt_cgs, &p_tmp, &c_tmp);
-#endif
-        };
-        if(!reverse_order) { do_single_adiab(); do_single_cool(); }
-        else               { do_single_cool();  do_single_adiab(); }
-#endif
-    };
-
-    if(!reverse_order) {
-        do_streaming();
-        do_adiab_and_cool();
-    } else {
-        do_adiab_and_cool();
-        do_streaming();
-    }
-
-    for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-        const double e_out = (double)c_tmp.CosmicRayEnergy[b];
-        if(!std::isfinite(e_out) || e_out < 0.0) { return false; }
-        cr_e[b] = e_out;
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-        const double n_out = (double)c_tmp.CosmicRay_Number_in_Bin[b];
-        if(!std::isfinite(n_out) || n_out < 0.0) { return false; }
-        cr_n[b] = n_out;
-#else
-        cr_n[b] = e_out;
-#endif
-        for(int d = 0; d < 3; d++) {
-            const double f_out = (double)c_tmp.CosmicRayFlux[b][d];
-            if(!std::isfinite(f_out)) { return false; }
-            cr_f[b][d] = f_out;
-        }
-    }
-    return std::isfinite(du_heat_out) && std::isfinite(dE_adiab_out);
-}
-
-/* Build symmetric 1-ring CSR over interior core gas cells with exact NV_T least-squares
- * gradient weights w_ij and transpose weights w_ji. Strictly O(N_core). */
-static void cr_build_core_csr(const std::vector<CrGasWire> &core_w,
-                              std::vector<int> &row_off,
-                              std::vector<CrCsrEdge> &edges)
-{
-    const int n_core = (int)core_w.size();
-    row_off.assign((size_t)n_core + 1u, 0);
-    edges.clear();
-    if(n_core <= 1) { return; }
-
-    const double x0 = core_w[0].pos[0], y0 = core_w[0].pos[1], z0 = core_w[0].pos[2];
-    double mn[3] = {0.0, 0.0, 0.0}, mx[3] = {0.0, 0.0, 0.0};
-    double h_max = 0.0;
-    std::vector<double> rx((size_t)n_core), ry((size_t)n_core), rz((size_t)n_core), rh((size_t)n_core);
-    for(int i = 0; i < n_core; i++) {
-        double dx = core_w[(size_t)i].pos[0] - x0;
-        double dy = core_w[(size_t)i].pos[1] - y0;
-        double dz = core_w[(size_t)i].pos[2] - z0;
-        cr_wrap_delta(dx, dy, dz);
-        rx[(size_t)i] = dx; ry[(size_t)i] = dy; rz[(size_t)i] = dz;
-        const double hi = std::max(1.0e-30, core_w[(size_t)i].h);
-        rh[(size_t)i] = hi;
-        if(hi > h_max) { h_max = hi; }
-        if(i == 0 || dx < mn[0]) { mn[0] = dx; }
-        if(i == 0 || dy < mn[1]) { mn[1] = dy; }
-        if(i == 0 || dz < mn[2]) { mn[2] = dz; }
-        if(i == 0 || dx > mx[0]) { mx[0] = dx; }
-        if(i == 0 || dy > mx[1]) { mx[1] = dy; }
-        if(i == 0 || dz > mx[2]) { mx[2] = dz; }
-    }
-
-    const double span = std::max({mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2], h_max, 1.0e-12});
-    const double cell_w = std::max(h_max, span / 32.0);
-    const int nx = std::max(1, std::min(64, (int)std::ceil((mx[0] - mn[0]) / cell_w) + 1));
-    const int ny = std::max(1, std::min(64, (int)std::ceil((mx[1] - mn[1]) / cell_w) + 1));
-    const int nz = std::max(1, std::min(64, (int)std::ceil((mx[2] - mn[2]) / cell_w) + 1));
-    const int ngrid = nx * ny * nz;
-
-    std::vector<int> head((size_t)ngrid, -1);
-    std::vector<int> next((size_t)n_core, -1);
-    std::vector<int> cix((size_t)n_core), ciy((size_t)n_core), ciz((size_t)n_core);
-    for(int i = 0; i < n_core; i++) {
-        const int ix = std::max(0, std::min(nx - 1, (int)std::floor((rx[(size_t)i] - mn[0]) / cell_w)));
-        const int iy = std::max(0, std::min(ny - 1, (int)std::floor((ry[(size_t)i] - mn[1]) / cell_w)));
-        const int iz = std::max(0, std::min(nz - 1, (int)std::floor((rz[(size_t)i] - mn[2]) / cell_w)));
-        cix[(size_t)i] = ix; ciy[(size_t)i] = iy; ciz[(size_t)i] = iz;
-        const int b = (ix * ny + iy) * nz + iz;
-        next[(size_t)i] = head[(size_t)b];
-        head[(size_t)b] = i;
-    }
-
-    auto calc_w = [&](int a, int b) -> Vec3d {
-        double dx = core_w[(size_t)b].pos[0] - core_w[(size_t)a].pos[0];
-        double dy = core_w[(size_t)b].pos[1] - core_w[(size_t)a].pos[1];
-        double dz = core_w[(size_t)b].pos[2] - core_w[(size_t)a].pos[2];
-        cr_wrap_delta(dx, dy, dz);
-        const double r = sqrt(dx * dx + dy * dy + dz * dz);
-        const double ha = rh[(size_t)a];
-        const double u = r / ha;
-        if(!(r > 0.0) || u >= 1.0) { return {0.0, 0.0, 0.0}; }
-        double hinv = 0.0, hinv3 = 0.0, hinv4 = 0.0, wk = 0.0, dwk = 0.0;
-        kernel_hinv(ha, &hinv, &hinv3, &hinv4);
-        kernel_main(u, hinv3, hinv4, &wk, &dwk, 0);
-        const double *t = core_w[(size_t)a].nv_t;
-        return {
-            wk * (t[0] * dx + t[1] * dy + t[2] * dz),
-            wk * (t[1] * dx + t[3] * dy + t[4] * dz),
-            wk * (t[2] * dx + t[4] * dy + t[5] * dz)
-        };
-    };
-
-    std::vector<std::vector<CrCsrEdge>> adj((size_t)n_core);
-    for(int i = 0; i < n_core; i++) {
-        auto &row = adj[(size_t)i];
-        row.reserve(40);
-        const int ix0 = std::max(0, cix[(size_t)i] - 1), ix1 = std::min(nx - 1, cix[(size_t)i] + 1);
-        const int iy0 = std::max(0, ciy[(size_t)i] - 1), iy1 = std::min(ny - 1, ciy[(size_t)i] + 1);
-        const int iz0 = std::max(0, ciz[(size_t)i] - 1), iz1 = std::min(nz - 1, ciz[(size_t)i] + 1);
-        for(int ix = ix0; ix <= ix1; ix++) {
-            for(int iy = iy0; iy <= iy1; iy++) {
-                for(int iz = iz0; iz <= iz1; iz++) {
-                    for(int j = head[(size_t)((ix * ny + iy) * nz + iz)]; j >= 0; j = next[(size_t)j]) {
-                        if(j == i) { continue; }
-                        double dx = core_w[(size_t)j].pos[0] - core_w[(size_t)i].pos[0];
-                        double dy = core_w[(size_t)j].pos[1] - core_w[(size_t)i].pos[1];
-                        double dz = core_w[(size_t)j].pos[2] - core_w[(size_t)i].pos[2];
-                        cr_wrap_delta(dx, dy, dz);
-                        const double r2 = dx * dx + dy * dy + dz * dz;
-                        const double hij = std::max(rh[(size_t)i], rh[(size_t)j]);
-                        if(!(r2 > 0.0) || r2 > hij * hij) { continue; }
-                        CrCsrEdge ed{};
-                        ed.j    = j;
-                        ed.w_ij = calc_w(i, j);
-                        ed.w_ji = calc_w(j, i);
-                        if(ed.w_ij.x == 0.0 && ed.w_ij.y == 0.0 && ed.w_ij.z == 0.0 &&
-                           ed.w_ji.x == 0.0 && ed.w_ji.y == 0.0 && ed.w_ji.z == 0.0) { continue; }
-                        row.push_back(ed);
-                    }
-                }
-            }
-        }
-        std::sort(row.begin(), row.end(), [](const CrCsrEdge &a, const CrCsrEdge &b) { return a.j < b.j; });
-    }
-
-    size_t nnz = 0;
-    for(int i = 0; i < n_core; i++) {
-        row_off[(size_t)i] = (int)nnz;
-        nnz += adj[(size_t)i].size();
-    }
-    row_off[(size_t)n_core] = (int)nnz;
-    edges.resize(nnz);
-    for(int i = 0; i < n_core; i++) {
-        if(!adj[(size_t)i].empty()) {
-            std::copy(adj[(size_t)i].begin(), adj[(size_t)i].end(),
-                      edges.begin() + row_off[(size_t)i]);
-        }
-    }
-}
-
-/* Fail-closed dynamical CR-pressure safeguard: rejects the super-step if CR pressure
- * exceeds 50% of native EOS thermal pressure or if CR pressure-gradient impulse over
- * dt_w exceeds ML_CR_MAX_PCR_DV_FRAC (0.15) of max(c_s, |v - v_com|). */
-static int check_cr_pressure_dynamical_gate(const std::vector<CrGasWire> &core_w,
-                                            const std::vector<int> &row_off,
-                                            const std::vector<CrCsrEdge> &edges,
-                                            double dt_w)
-{
-    const int n_core = (int)core_w.size();
-    std::vector<double> p_cr((size_t)n_core, 0.0);
-    for(int i = 0; i < n_core; i++) {
-        const CrGasWire &w = core_w[(size_t)i];
-        const double vol = w.mass / std::max(1.0e-30, w.density);
-        double pcr = 0.0;
-        for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-            pcr += ((double)GAMMA_COSMICRAY(b) - 1.0) * std::max(0.0, w.cr_e[b]) / vol;
-        }
-        p_cr[(size_t)i] = pcr;
-        if(pcr > ML_CR_MAX_PCR_OVER_PTH * std::max(w.p_th, 1.0e-30)) {
-            return ML_CR_VETO_PCR_RATIO;
-        }
-    }
-    for(int i = 0; i < n_core; i++) {
-        const CrGasWire &w = core_w[(size_t)i];
-        const double pi_cr = p_cr[(size_t)i];
-        double gcx = 0.0, gcy = 0.0, gcz = 0.0;
-        for(int e = row_off[(size_t)i]; e < row_off[(size_t)i + 1u]; e++) {
-            const CrCsrEdge &ed = edges[(size_t)e];
-            const double dpc = p_cr[(size_t)ed.j] - pi_cr;
-            gcx += ed.w_ij.x * dpc; gcy += ed.w_ij.y * dpc; gcz += ed.w_ij.z * dpc;
-        }
-        const double a_cr = std::sqrt(gcx * gcx + gcy * gcy + gcz * gcz) / std::max(1.0e-30, w.density);
-        const double v_scale = std::max({w.vrel, w.cs_th, 1.0e-12});
-        if(a_cr * dt_w > ML_CR_MAX_PCR_DV_FRAC * v_scale) {
-            return ML_CR_VETO_PCR_IMPULSE;
-        }
-    }
-    return ML_CR_VETO_NONE;
-}
-
-/* Batched GPU Mimetic D^T W D implicit transport solve over all N_CR_PARTICLE_BINS
- * on interior core cells, with pure field-aligned W (k_perp = 0), scale-invariant PCG
- * convergence & breakdown detection, deterministic double-buffered Jacobi donor
- * positivity scaling, and field-aligned M1 flux reconstruction clipped to c_red * E. */
-static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
-                                    const std::vector<int> &row_off,
-                                    const std::vector<CrCsrEdge> &edges,
-                                    double dt_w,
-                                    int &max_iters_out,
-                                    double &max_rel_res_out,
-                                    double &max_donor_bind_out,
-                                    int &fail_code_out,
-                                    std::vector<CrOutWire> &out_wires)
-{
-    max_iters_out      = 0;
-    max_rel_res_out    = 0.0;
-    max_donor_bind_out = 0.0;
-    fail_code_out      = 0;
-    const int n_core  = (int)core_w.size();
-    const int n_bins  = N_CR_PARTICLE_BINS;
-    const int n_edges = (int)edges.size();
-    if(n_core <= 0 || n_bins <= 0 || !(dt_w > 0.0)) { return false; }
-
-    if(!g_cr_ws) { g_cr_ws = new CrGpuWorkspace(); }
-    g_cr_ws->ensure(n_core, n_edges, n_bins);
-
-    const CrExecSpace exec{};
-    const size_t n_bc = (size_t)n_bins * (size_t)n_core;
-
-    auto d_cells  = Kokkos::subview(g_cr_ws->d_cells,  std::make_pair(0, n_core));
-    auto d_roff   = Kokkos::subview(g_cr_ws->d_roff,   std::make_pair(0, n_core + 1));
-    auto d_edges  = Kokkos::subview(g_cr_ws->d_edges,  std::make_pair(0, std::max(1, n_edges)));
-    auto d_kap    = Kokkos::subview(g_cr_ws->d_kap,    std::make_pair((size_t)0, n_bc));
-    auto d_E      = Kokkos::subview(g_cr_ws->d_E,      std::make_pair((size_t)0, n_bc));
-    auto d_N      = Kokkos::subview(g_cr_ws->d_N,      std::make_pair((size_t)0, n_bc));
-    auto d_u      = Kokkos::subview(g_cr_ws->d_u,      std::make_pair((size_t)0, n_bc));
-    auto d_rhs    = Kokkos::subview(g_cr_ws->d_rhs,    std::make_pair((size_t)0, n_bc));
-    auto d_r      = Kokkos::subview(g_cr_ws->d_r,      std::make_pair((size_t)0, n_bc));
-    auto d_z      = Kokkos::subview(g_cr_ws->d_z,      std::make_pair((size_t)0, n_bc));
-    auto d_p      = Kokkos::subview(g_cr_ws->d_p,      std::make_pair((size_t)0, n_bc));
-    auto d_Ap     = Kokkos::subview(g_cr_ws->d_Ap,     std::make_pair((size_t)0, n_bc));
-    auto d_invM   = Kokkos::subview(g_cr_ws->d_invM,   std::make_pair((size_t)0, n_bc));
-    auto d_q      = Kokkos::subview(g_cr_ws->d_q,      std::make_pair((size_t)0, n_bc));
-    auto d_rz     = Kokkos::subview(g_cr_ws->d_rz,     std::make_pair(0, n_bins));
-    auto d_rz_old = Kokkos::subview(g_cr_ws->d_rz_old, std::make_pair(0, n_bins));
-    auto d_pAp    = Kokkos::subview(g_cr_ws->d_pAp,    std::make_pair(0, n_bins));
-    auto d_r2     = Kokkos::subview(g_cr_ws->d_r2,     std::make_pair(0, n_bins));
-    auto d_b2     = Kokkos::subview(g_cr_ws->d_b2,     std::make_pair(0, n_bins));
-    auto d_conv   = Kokkos::subview(g_cr_ws->d_conv,   std::make_pair(0, n_bins));
-    auto d_broken = Kokkos::subview(g_cr_ws->d_broken, std::make_pair(0, n_bins));
-    auto d_s      = Kokkos::subview(g_cr_ws->d_s,      std::make_pair((size_t)0, n_bc));
-    auto d_s_next = Kokkos::subview(g_cr_ws->d_s_next, std::make_pair((size_t)0, n_bc));
-    auto d_dE     = Kokkos::subview(g_cr_ws->d_dE,     std::make_pair((size_t)0, n_bc));
-    auto d_dN     = Kokkos::subview(g_cr_ws->d_dN,     std::make_pair((size_t)0, n_bc));
-
-    double bin_e_scale[N_CR_PARTICLE_BINS];
-    double bin_n_scale[N_CR_PARTICLE_BINS];
-    for(int b = 0; b < n_bins; b++) { bin_e_scale[b] = 0.0; bin_n_scale[b] = 0.0; }
-
-    {
-        auto h_cells = Kokkos::create_mirror_view(d_cells);
-        auto h_kap   = Kokkos::create_mirror_view(d_kap);
-        auto h_E     = Kokkos::create_mirror_view(d_E);
-        auto h_N     = Kokkos::create_mirror_view(d_N);
-        for(int i = 0; i < n_core; i++) {
-            const CrGasWire &w = core_w[(size_t)i];
-            h_cells(i) = {w.mass / std::max(1.0e-30, w.density), {w.bhat[0], w.bhat[1], w.bhat[2]}, w.has_b};
-            for(int b = 0; b < n_bins; b++) {
-                const size_t idx = (size_t)b * (size_t)n_core + (size_t)i;
-                h_kap(idx) = w.kappa[b];
-                h_E(idx)   = w.cr_e[b];
-                h_N(idx)   = w.cr_n[b];
-                if(w.cr_e[b] > bin_e_scale[b]) { bin_e_scale[b] = w.cr_e[b]; }
-                if(w.cr_n[b] > bin_n_scale[b]) { bin_n_scale[b] = w.cr_n[b]; }
-            }
-        }
-        Kokkos::deep_copy(exec, d_cells, h_cells);
-        Kokkos::deep_copy(exec, d_kap,   h_kap);
-        Kokkos::deep_copy(exec, d_E,     h_E);
-        Kokkos::deep_copy(exec, d_N,     h_N);
-        auto h_roff = Kokkos::create_mirror_view(d_roff);
-        for(int i = 0; i <= n_core; i++) { h_roff(i) = row_off[(size_t)i]; }
-        Kokkos::deep_copy(exec, d_roff, h_roff);
-        if(n_edges > 0) {
-            auto h_edges = Kokkos::create_mirror_view(d_edges);
-            for(int e = 0; e < n_edges; e++) { h_edges(e) = edges[(size_t)e]; }
-            Kokkos::deep_copy(exec, d_edges, h_edges);
-        }
-    }
-
-    const double rtol2 = ML_CR_PCG_RTOL * ML_CR_PCG_RTOL;
-
-    Kokkos::parallel_for("ml_cr_init_u", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-        KOKKOS_LAMBDA(const int idx) {
-            const int i = idx % n_core;
-            const double v = d_cells(i).vol;
-            d_u(idx) = (v > 0.0) ? (d_E(idx) / v) : 0.0;
-        });
-
-    Kokkos::parallel_for("ml_cr_q0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-        KOKKOS_LAMBDA(const int idx) {
-            const int b = idx / n_core;
-            const int i = idx % n_core;
-            const int base = b * n_core;
-            const double ui = d_u(idx);
-            Vec3d g{0.0, 0.0, 0.0};
-            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                const CrCsrEdge ed = d_edges(e);
-                const double du = d_u(base + ed.j) - ui;
-                g.x += ed.w_ij.x * du;
-                g.y += ed.w_ij.y * du;
-                g.z += ed.w_ij.z * du;
-            }
-            d_q(idx) = apply_W_tensor(d_cells(i), d_kap(idx), g);
-        });
-
-    Kokkos::parallel_for("ml_cr_res0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-        KOKKOS_LAMBDA(const int idx) {
-            const int b = idx / n_core;
-            const int i = idx % n_core;
-            const int base = b * n_core;
-            const CrCellDev ci = d_cells(i);
-            const Vec3d qi = d_q(idx);
-            double div_q = 0.0, neigh_diag = 0.0;
-            Vec3d wsum{0.0, 0.0, 0.0};
-            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                const CrCsrEdge ed = d_edges(e);
-                const Vec3d qj = d_q(base + ed.j);
-                div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                       - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
-                wsum.x += ed.w_ij.x; wsum.y += ed.w_ij.y; wsum.z += ed.w_ij.z;
-                neigh_diag += quad_W_tensor(d_cells(ed.j), d_kap(base + ed.j), ed.w_ji);
-            }
-            const double Mii  = ci.vol + dt_w * (quad_W_tensor(ci, d_kap(idx), wsum) + neigh_diag);
-            const double invM = (Mii > 0.0) ? (1.0 / Mii) : 1.0;
-            d_invM(idx) = invM;
-            const double r0 = -dt_w * div_q;
-            d_rhs(idx) = ci.vol * d_u(idx);
-            d_r(idx)   = r0;
-            d_z(idx)   = invM * r0;
-            d_p(idx)   = d_z(idx);
-        });
-
-    Kokkos::parallel_for("ml_cr_dot0", CrTeamPolicy(exec, n_bins, Kokkos::AUTO()),
-        KOKKOS_LAMBDA(const CrTeamMember &tm) {
-            const int b = tm.league_rank();
-            const int off = b * n_core;
-            double s_rz = 0.0, s_r2 = 0.0, s_b2 = 0.0;
-            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                [&](const int i, double &acc) { acc += d_r(off + i) * d_z(off + i); }, s_rz);
-            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                [&](const int i, double &acc) { const double v = d_r(off + i); acc += v * v; }, s_r2);
-            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                [&](const int i, double &acc) { const double v = d_rhs(off + i); acc += v * v; }, s_b2);
-            if(tm.team_rank() == 0) {
-                d_rz(b)     = s_rz;
-                d_r2(b)     = s_r2;
-                d_b2(b)     = s_b2;
-                d_broken(b) = (!isfinite(s_rz) || !isfinite(s_r2) || !isfinite(s_b2)) ? 1 : 0;
-                if(d_broken(b)) {
-                    d_conv(b) = 0;
-                } else if(s_b2 <= 0.0) {
-                    /* Exactly zero-energy bin: trivially converged iff residual is identically 0 */
-                    d_conv(b) = (s_r2 <= 0.0) ? 1 : 0;
-                    if(s_r2 > 0.0) { d_broken(b) = 1; }
-                } else {
-                    d_conv(b) = (s_r2 <= rtol2 * s_b2) ? 1 : 0;
-                }
-            }
-        });
-
-    auto h_conv   = Kokkos::create_mirror_view(d_conv);
-    auto h_broken = Kokkos::create_mirror_view(d_broken);
-    auto h_r2     = Kokkos::create_mirror_view(d_r2);
-    auto h_b2     = Kokkos::create_mirror_view(d_b2);
-
-    int it = 0;
-    for(it = 0; it < ML_CR_PCG_MAX_ITERS; it++) {
-        const int check_stride = (it < 64) ? 8 : 16;
-        if((it % check_stride) == 0) {
-            Kokkos::deep_copy(exec, h_conv,   d_conv);
-            Kokkos::deep_copy(exec, h_broken, d_broken);
-            exec.fence("ml_cr_conv_check");
-            int all_done = 1;
-            for(int b = 0; b < n_bins; b++) {
-                if(h_broken(b)) { fail_code_out = ML_CR_VETO_PCG_BREAKDOWN; return false; }
-                if(!h_conv(b))  { all_done = 0; }
-            }
-            if(all_done) { break; }
-        }
-
-        Kokkos::parallel_for("ml_cr_pcg_q", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-            KOKKOS_LAMBDA(const int idx) {
-                const int b = idx / n_core;
-                if(d_conv(b) || d_broken(b)) { return; }
-                const int i = idx % n_core;
-                const int base = b * n_core;
-                const double pi = d_p(idx);
-                Vec3d g{0.0, 0.0, 0.0};
-                for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                    const CrCsrEdge ed = d_edges(e);
-                    const double dp = d_p(base + ed.j) - pi;
-                    g.x += ed.w_ij.x * dp;
-                    g.y += ed.w_ij.y * dp;
-                    g.z += ed.w_ij.z * dp;
-                }
-                d_q(idx) = apply_W_tensor(d_cells(i), d_kap(idx), g);
-            });
-
-        Kokkos::parallel_for("ml_cr_pcg_Ap", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-            KOKKOS_LAMBDA(const int idx) {
-                const int b = idx / n_core;
-                if(d_conv(b) || d_broken(b)) { return; }
-                const int i = idx % n_core;
-                const int base = b * n_core;
-                const Vec3d qi = d_q(idx);
-                double div_q = 0.0;
-                for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                    const CrCsrEdge ed = d_edges(e);
-                    const Vec3d qj = d_q(base + ed.j);
-                    div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                           - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
-                }
-                d_Ap(idx) = d_cells(i).vol * d_p(idx) + dt_w * div_q;
-            });
-
-        Kokkos::parallel_for("ml_cr_pcg_pAp", CrTeamPolicy(exec, n_bins, Kokkos::AUTO()),
-            KOKKOS_LAMBDA(const CrTeamMember &tm) {
-                const int b = tm.league_rank();
-                if(d_conv(b) || d_broken(b)) { return; }
-                const int off = b * n_core;
-                double s_pAp = 0.0;
-                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                    [&](const int i, double &acc) { acc += d_p(off + i) * d_Ap(off + i); }, s_pAp);
-                if(tm.team_rank() == 0) {
-                    d_pAp(b)    = s_pAp;
-                    d_rz_old(b) = d_rz(b);
-                    if(!isfinite(s_pAp) || !(s_pAp > 0.0) || !isfinite(d_rz(b))) {
-                        d_broken(b) = 1;
-                    }
-                }
-            });
-
-        Kokkos::parallel_for("ml_cr_pcg_upd", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-            KOKKOS_LAMBDA(const int idx) {
-                const int b = idx / n_core;
-                if(d_conv(b) || d_broken(b)) { return; }
-                const double alpha = d_rz_old(b) / d_pAp(b);
-                d_u(idx) += alpha * d_p(idx);
-                const double rnew = d_r(idx) - alpha * d_Ap(idx);
-                d_r(idx) = rnew;
-                d_z(idx) = d_invM(idx) * rnew;
-            });
-
-        Kokkos::parallel_for("ml_cr_pcg_rz", CrTeamPolicy(exec, n_bins, Kokkos::AUTO()),
-            KOKKOS_LAMBDA(const CrTeamMember &tm) {
-                const int b = tm.league_rank();
-                if(d_conv(b) || d_broken(b)) { return; }
-                const int off = b * n_core;
-                double s_rz = 0.0, s_r2 = 0.0;
-                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                    [&](const int i, double &acc) { acc += d_r(off + i) * d_z(off + i); }, s_rz);
-                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                    [&](const int i, double &acc) { const double v = d_r(off + i); acc += v * v; }, s_r2);
-                if(tm.team_rank() == 0) {
-                    d_rz(b) = s_rz;
-                    d_r2(b) = s_r2;
-                    if(!isfinite(s_rz) || !isfinite(s_r2)) {
-                        d_broken(b) = 1;
-                    } else if(s_r2 <= rtol2 * d_b2(b)) {
-                        d_conv(b) = 1;
-                    } else if(!(d_rz_old(b) > 0.0)) {
-                        d_broken(b) = 1;
-                    }
-                }
-            });
-
-        Kokkos::parallel_for("ml_cr_pcg_p", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-            KOKKOS_LAMBDA(const int idx) {
-                const int b = idx / n_core;
-                if(d_conv(b) || d_broken(b)) { return; }
-                const double beta = d_rz(b) / d_rz_old(b);
-                d_p(idx) = d_z(idx) + beta * d_p(idx);
-            });
-    }
-
-    Kokkos::deep_copy(exec, h_conv,   d_conv);
-    Kokkos::deep_copy(exec, h_broken, d_broken);
-    Kokkos::deep_copy(exec, h_r2,     d_r2);
-    Kokkos::deep_copy(exec, h_b2,     d_b2);
-    exec.fence("ml_cr_pcg_done");
-
-    max_iters_out = it;
-    for(int b = 0; b < n_bins; b++) {
-        if(h_broken(b) || !h_conv(b)) {
-            fail_code_out = h_broken(b) ? ML_CR_VETO_PCG_BREAKDOWN : ML_CR_VETO_PCG_NOCONV;
-            return false;
-        }
-        const double rel = (h_b2(b) > 0.0) ? std::sqrt(h_r2(b) / h_b2(b)) : 0.0;
-        if(!std::isfinite(rel) || rel > ML_CR_PCG_RTOL * 1.01) {
-            fail_code_out = ML_CR_VETO_PCG_NOCONV;
-            return false;
-        }
-        if(rel > max_rel_res_out) { max_rel_res_out = rel; }
-    }
-
-    /* Final q* = W * D * u* (purely field-aligned when B != 0) */
-    Kokkos::parallel_for("ml_cr_qf", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-        KOKKOS_LAMBDA(const int idx) {
-            const int b = idx / n_core;
-            const int i = idx % n_core;
-            const int base = b * n_core;
-            const double ui = d_u(idx);
-            Vec3d g{0.0, 0.0, 0.0};
-            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                const CrCsrEdge ed = d_edges(e);
-                const double du = d_u(base + ed.j) - ui;
-                g.x += ed.w_ij.x * du;
-                g.y += ed.w_ij.y * du;
-                g.z += ed.w_ij.z * du;
-            }
-            d_q(idx) = apply_W_tensor(d_cells(i), d_kap(idx), g);
-            d_s(idx) = 1.0;
-            d_s_next(idx) = 1.0;
-        });
-
-    /* Deterministic double-buffered Jacobi coupled E+N donor positivity limiter:
-     * enforces BOTH E_new >= 0 and N_new >= 0 simultaneously while preserving exact
-     * pairwise E & N antisymmetry (monotone non-increasing Tarski fixed point;
-     * fail closed if unsettled). */
-    bool donor_settled = false;
-    for(int pass = 0; pass < ML_CR_MAX_DONOR_PASS; pass++) {
-        int changed = 0;
-        Kokkos::parallel_reduce("ml_cr_donor", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-            KOKKOS_LAMBDA(const int idx, int &chg) {
-                const int b = idx / n_core;
-                const int i = idx % n_core;
-                const int base = b * n_core;
-                const Vec3d qi = d_q(idx);
-                const double avail_e = (d_E(idx) > 0.0) ? d_E(idx) : 0.0;
-                const double avail_n = (d_N(idx) > 0.0) ? d_N(idx) : 0.0;
-                const double ratio_i = (avail_e > 0.0 && avail_n > 0.0) ? (avail_n / avail_e) : 0.0;
-                double out_e_raw = 0.0, in_e_sc = 0.0, in_n_sc = 0.0;
-                for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                    const CrCsrEdge ed = d_edges(e);
-                    const int j = ed.j;
-                    const Vec3d qj = d_q(base + j);
-                    const double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
-                                        - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
-                    const double dE = dt_w * phi_ij;
-                    if(dE < 0.0) {
-                        out_e_raw += (-dE);
-                    } else {
-                        const double ej = d_E(base + j);
-                        const double nj = d_N(base + j);
-                        const double ratio_j = (ej > 0.0 && nj > 0.0) ? (nj / ej) : 0.0;
-                        const double dE_in = d_s(base + j) * dE;
-                        in_e_sc += dE_in;
-                        in_n_sc += dE_in * ratio_j;
-                    }
-                }
-                const double s_old = d_s(idx);
-                double s_new = s_old;
-                const double budget_e = 0.999999 * (avail_e + in_e_sc);
-                if(out_e_raw > 0.0 && s_new * out_e_raw > budget_e) {
-                    const double req_e = budget_e / out_e_raw;
-                    if(req_e < s_new) { s_new = (req_e > 0.0) ? req_e : 0.0; }
-                }
-                const double out_n_raw = out_e_raw * ratio_i;
-                const double budget_n = 0.999999 * (avail_n + in_n_sc);
-                if(out_n_raw > 0.0 && s_new * out_n_raw > budget_n) {
-                    const double req_n = budget_n / out_n_raw;
-                    if(req_n < s_new) { s_new = (req_n > 0.0) ? req_n : 0.0; }
-                }
-                if(s_new < s_old * (1.0 - 1.0e-8) || (s_old > 0.0 && s_new == 0.0)) {
-                    chg += 1;
-                }
-                d_s_next(idx) = s_new;
-            }, Kokkos::Sum<int>(changed));
-        Kokkos::deep_copy(exec, d_s, d_s_next);
-        exec.fence("ml_cr_donor_fence");
-        if(changed == 0) { donor_settled = true; break; }
-    }
-    if(!donor_settled) { fail_code_out = ML_CR_VETO_DONOR_UNSET; return false; }
-
-    /* Commit pairwise conservative fluxes and measure energy-weighted bin flux-clipping fraction
-     * (reuse d_r2 for per-bin lost_out sum and d_b2 for per-bin raw_out sum; fail closed if any
-     * bin clips > ML_CR_MAX_DONOR_BIND of its total outgoing transport flux). */
-    Kokkos::parallel_for("ml_cr_commit", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-        KOKKOS_LAMBDA(const int idx) {
-            const int b = idx / n_core;
-            const int i = idx % n_core;
-            const int base = b * n_core;
-            const Vec3d qi = d_q(idx);
-            const double si = d_s(idx);
-            const double ei = d_E(idx);
-            const double ni = d_N(idx);
-            const double ratio_i = (ei > 0.0 && ni > 0.0) ? (ni / ei) : 0.0;
-            double dE_tot = 0.0, dN_tot = 0.0, raw_out = 0.0, lost_out = 0.0;
-            for(int e = d_roff(i); e < d_roff(i + 1); e++) {
-                const CrCsrEdge ed = d_edges(e);
-                const int j = ed.j;
-                const Vec3d qj = d_q(base + j);
-                const double phi_ij = (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
-                                    - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
-                const double dE_raw = dt_w * phi_ij;
-                double dE_ij = 0.0, dN_ij = 0.0;
-                if(dE_raw >= 0.0) {
-                    const double sj = d_s(base + j);
-                    const double ej = d_E(base + j);
-                    const double nj = d_N(base + j);
-                    const double ratio_j = (ej > 0.0 && nj > 0.0) ? (nj / ej) : 0.0;
-                    dE_ij = sj * dE_raw;
-                    dN_ij = dE_ij * ratio_j;
-                } else {
-                    dE_ij = si * dE_raw;
-                    dN_ij = dE_ij * ratio_i;
-                    raw_out  += (-dE_raw);
-                    lost_out += (1.0 - si) * (-dE_raw);
-                }
-                dE_tot += dE_ij;
-                dN_tot += dN_ij;
-            }
-            d_dE(idx) = dE_tot;
-            d_dN(idx) = dN_tot;
-            d_r(idx)  = lost_out;
-            d_p(idx)  = raw_out;
-        });
-    Kokkos::parallel_for("ml_cr_bf_red", CrTeamPolicy(exec, n_bins, Kokkos::AUTO()),
-        KOKKOS_LAMBDA(const CrTeamMember &tm) {
-            const int b = tm.league_rank();
-            const int off = b * n_core;
-            double s_lost = 0.0, s_raw = 0.0;
-            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                [&](const int i, double &acc) { acc += d_r(off + i); }, s_lost);
-            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
-                [&](const int i, double &acc) { acc += d_p(off + i); }, s_raw);
-            if(tm.team_rank() == 0) {
-                d_r2(b) = s_lost;
-                d_b2(b) = s_raw;
-            }
-        });
-    Kokkos::deep_copy(exec, h_r2, d_r2);
-    Kokkos::deep_copy(exec, h_b2, d_b2);
-    exec.fence("ml_cr_commit_fence");
-    double max_bf = 0.0;
-    for(int b = 0; b < n_bins; b++) {
-        const double bf = (h_b2(b) > 0.0) ? (h_r2(b) / h_b2(b)) : 0.0;
-        if(!std::isfinite(bf)) { fail_code_out = ML_CR_VETO_DONOR_BIND; return false; }
-        if(bf > max_bf) { max_bf = bf; }
-    }
-    max_donor_bind_out = max_bf;
-    if(max_bf > ML_CR_MAX_DONOR_BIND || !std::isfinite(max_bf)) { fail_code_out = ML_CR_VETO_DONOR_BIND; return false; }
-
-    auto h_dE = Kokkos::create_mirror_view(d_dE);
-    auto h_dN = Kokkos::create_mirror_view(d_dN);
-    auto h_q  = Kokkos::create_mirror_view(d_q);
-    Kokkos::deep_copy(exec, h_dE, d_dE);
-    Kokkos::deep_copy(exec, h_dN, d_dN);
-    Kokkos::deep_copy(exec, h_q,  d_q);
-    exec.fence("ml_cr_d2h_fence");
-
-    out_wires.resize((size_t)n_core);
-    for(int i = 0; i < n_core; i++) {
-        CrOutWire &ow = out_wires[(size_t)i];
-        const CrGasWire &w = core_w[(size_t)i];
-        for(int b = 0; b < n_bins; b++) {
-            const size_t idx = (size_t)b * (size_t)n_core + (size_t)i;
-            const double Enew = w.cr_e[b] + h_dE(idx);
-            const double Nnew = w.cr_n[b] + h_dN(idx);
-            const double e_neg_tol = -1.0e-12 * std::max(bin_e_scale[b], w.cr_e[b]);
-            const double n_neg_tol = -1.0e-12 * std::max(bin_n_scale[b], w.cr_n[b]);
-            if(!std::isfinite(Enew) || !std::isfinite(Nnew) || Enew < e_neg_tol || Nnew < n_neg_tol) {
-                fail_code_out = ML_CR_VETO_NEG_OUTPUT;
-                return false;
-            }
-            ow.cr_e[b] = (Enew > 0.0) ? Enew : 0.0;
-            ow.cr_n[b] = (Nnew > 0.0) ? Nnew : 0.0;
-            /* Pure field-aligned M1 flux F = -q* (clipped strictly to |F| <= c_red * E) */
-            const Vec3d qv = h_q(idx);
-            double fx = -qv.x, fy = -qv.y, fz = -qv.z;
-            if(w.has_b) {
-                const double fdotb = fx * w.bhat[0] + fy * w.bhat[1] + fz * w.bhat[2];
-                fx = fdotb * w.bhat[0];
-                fy = fdotb * w.bhat[1];
-                fz = fdotb * w.bhat[2];
-            }
-            const double fmag = std::sqrt(fx * fx + fy * fy + fz * fz);
-            const double fmax = (double)CRFLUID_REDUCED_C_CODE(b) * ow.cr_e[b];
-            if(fmag > fmax && fmag > 0.0) {
-                const double sc = fmax / fmag;
-                fx *= sc; fy *= sc; fz *= sc;
-            }
-            ow.cr_f[b][0] = fx;
-            ow.cr_f[b][1] = fy;
-            ow.cr_f[b][2] = fz;
-        }
-    }
+    if(need <= cap && ptr != nullptr) { return true; }
+    if(ptr) { Kokkos::kokkos_free<MlCrMemSpace>(ptr); ptr = nullptr; cap = 0; }
+    if(need == 0) { return true; }
+    size_t ncap = (need < 64u) ? 64u : (need + (need >> 2));
+    ptr = (T *)Kokkos::kokkos_malloc<MlCrMemSpace>(label, ncap * sizeof(T));
+    if(!ptr) { cap = 0; return false; }
+    cap = ncap;
     return true;
+}
+
+template <typename T>
+static void ml_cr_dev_free(T *&ptr, size_t &cap)
+{
+    if(ptr) { Kokkos::kokkos_free<MlCrMemSpace>(ptr); ptr = nullptr; }
+    cap = 0;
+}
+
+template <typename T>
+static void ml_cr_copy_h2d(T *dst, const T *src, size_t n)
+{
+    if(n == 0 || !dst || !src) { return; }
+    Kokkos::View<T*, MlCrMemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(dst, n);
+    Kokkos::View<const T*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(src, n);
+    Kokkos::deep_copy(dv, hv);
+}
+
+template <typename T>
+static void ml_cr_copy_d2h(T *dst, const T *src, size_t n)
+{
+    if(n == 0 || !dst || !src) { return; }
+    Kokkos::View<const T*, MlCrMemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(src, n);
+    Kokkos::View<T*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(dst, n);
+    Kokkos::deep_copy(hv, dv);
+}
+
+/* Inline register-only 12->24->24->1 tanh-tanh-linear forward evaluation matching Engine 1 */
+KOKKOS_INLINE_FUNCTION
+void ml_cr_mlp_eval_dev(const double *par, const double xin[ML_CR_NN_IN], double yout[ML_CR_NN_OUT])
+{
+    double h0[ML_CR_NN_H];
+    const double *w0 = par;
+    const double *b0 = w0 + ML_CR_NN_H * ML_CR_NN_IN;
+    for(int o = 0; o < ML_CR_NN_H; o++) {
+        double s = b0[o];
+        const double *row = w0 + o * ML_CR_NN_IN;
+        for(int k = 0; k < ML_CR_NN_IN; k++) { s += row[k] * xin[k]; }
+        h0[o] = tanh(s);
+    }
+    double h1[ML_CR_NN_H];
+    const double *w1 = b0 + ML_CR_NN_H;
+    const double *b1 = w1 + ML_CR_NN_H * ML_CR_NN_H;
+    for(int o = 0; o < ML_CR_NN_H; o++) {
+        double s = b1[o];
+        const double *row = w1 + o * ML_CR_NN_H;
+        for(int k = 0; k < ML_CR_NN_H; k++) { s += row[k] * h0[k]; }
+        h1[o] = tanh(s);
+    }
+    const double *w2 = b1 + ML_CR_NN_H;
+    const double *b2 = w2 + ML_CR_NN_OUT * ML_CR_NN_H;
+    for(int o = 0; o < ML_CR_NN_OUT; o++) {
+        double s = b2[o];
+        const double *row = w2 + o * ML_CR_NN_H;
+        for(int k = 0; k < ML_CR_NN_H; k++) { s += row[k] * h1[k]; }
+        yout[o] = s;
+    }
+}
+
+struct MlCrNormBox {
+    double mid[ML_CR_NN_IN];
+    double half[ML_CR_NN_IN];
+    double y_scale[ML_CR_NN_OUT];
+    double train_e_cr_tot;
+};
+
+struct MlCrNnDevWs {
+    double          *d_nn_par  = nullptr; size_t cap_nn_par  = 0;
+    double          *d_teach_X = nullptr; size_t cap_teach_X = 0;
+    double          *d_teach_Y = nullptr; size_t cap_teach_Y = 0;
+    double          *d_u_1hop  = nullptr; size_t cap_u_1hop  = 0;
+    double          *d_u_2hop  = nullptr; size_t cap_u_2hop  = 0;
+    double          *d_u_4hop  = nullptr; size_t cap_u_4hop  = 0;
+    double          *d_u_tmp   = nullptr; size_t cap_u_tmp   = 0;
+    double          *d_r0_norm = nullptr; size_t cap_r0_norm = 0;
+    double          *d_lu0     = nullptr; size_t cap_lu0     = 0;
+    CrImplicitVec3d *d_q_tmp   = nullptr; size_t cap_q_tmp   = 0;
+
+    bool ensure(int n_core, int n_bins)
+    {
+        const size_t n_bc = std::max<size_t>(1u, (size_t)std::max(1, n_core) * (size_t)std::max(1, n_bins));
+        return ml_cr_dev_ensure(d_nn_par,  cap_nn_par,  2048u,                                          "ml_cr_d_nnpar") &&
+               ml_cr_dev_ensure(d_teach_X, cap_teach_X, (size_t)ML_CR_MAX_TEACH * (size_t)ML_CR_NN_IN,  "ml_cr_d_tX") &&
+               ml_cr_dev_ensure(d_teach_Y, cap_teach_Y, (size_t)ML_CR_MAX_TEACH * (size_t)ML_CR_NN_OUT, "ml_cr_d_tY") &&
+               ml_cr_dev_ensure(d_u_1hop,  cap_u_1hop,  n_bc,                                           "ml_cr_d_u1h") &&
+               ml_cr_dev_ensure(d_u_2hop,  cap_u_2hop,  n_bc,                                           "ml_cr_d_u2h") &&
+               ml_cr_dev_ensure(d_u_4hop,  cap_u_4hop,  n_bc,                                           "ml_cr_d_u4h") &&
+               ml_cr_dev_ensure(d_u_tmp,   cap_u_tmp,   n_bc,                                           "ml_cr_d_utmp") &&
+               ml_cr_dev_ensure(d_r0_norm, cap_r0_norm, n_bc,                                           "ml_cr_d_r0n") &&
+               ml_cr_dev_ensure(d_lu0,     cap_lu0,     n_bc,                                           "ml_cr_d_lu0") &&
+               ml_cr_dev_ensure(d_q_tmp,   cap_q_tmp,   n_bc,                                           "ml_cr_d_qtmp");
+    }
+
+    void free_all()
+    {
+        Kokkos::fence();
+        ml_cr_dev_free(d_nn_par,  cap_nn_par);
+        ml_cr_dev_free(d_teach_X, cap_teach_X);
+        ml_cr_dev_free(d_teach_Y, cap_teach_Y);
+        ml_cr_dev_free(d_u_1hop,  cap_u_1hop);
+        ml_cr_dev_free(d_u_2hop,  cap_u_2hop);
+        ml_cr_dev_free(d_u_4hop,  cap_u_4hop);
+        ml_cr_dev_free(d_u_tmp,   cap_u_tmp);
+        ml_cr_dev_free(d_r0_norm, cap_r0_norm);
+        ml_cr_dev_free(d_lu0,     cap_lu0);
+        ml_cr_dev_free(d_q_tmp,   cap_q_tmp);
+    }
+};
+
+struct MlOpCrCtx {
+    int        op_id          = -1;
+    int        published      = 0;
+    int        validated_xwin = 0;
+    int        windows_seen   = 0;
+    uint64_t   next_pub_tok   = 920000ULL;
+    double     last_val_rmse  = 1.0;
+    MlCrNormBox norm{};
+    MlCrNnDevWs ws{};
+
+    /* Per-window hook state (rank-0 scratch; collective sync in prepare/finish_window) */
+    bool       win_have_hops  = false;
+    bool       win_did_xval   = false;
+    int        win_xval_ok    = 1;
+    double     win_xval_rmse  = 1.0;
+    std::vector<double> win_teach_X;
+    std::vector<double> win_teach_Y;
+    std::vector<double> host_nn_par;
+
+    /* Telemetry */
+    double     stat_train_ms  = 0.0;
+};
+
+static MlOpCrCtx g_ml_cr_ctx{};
+
+/* Single fused TeamPolicy kernel computing 1-hop, 2-hop, and 4-hop damped Jacobi
+ * smooths directly on the assembled Mimetic D^T W D operator (A = V + dt * D^T W D). */
+ML_CR_NOINLINE
+static void ml_cr_compute_multihop_dev(MlCrNnDevWs &ws, const CrImplicitDevView &dv)
+{
+    const int n_core = dv.n_core;
+    const int n_bins = dv.n_bins;
+    const double dt_w = dv.dt_w;
+    if(n_core <= 0 || n_bins <= 0) { return; }
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+
+    const CrImplicitCellDev *d_cells = dv.d_cells;
+    const int               *d_roff  = dv.d_roff;
+    const CrImplicitCsrEdge *d_edges = dv.d_edges;
+    const double            *d_kap   = dv.d_kap;
+    const double            *d_u0    = dv.d_u0;
+    const double            *d_invM  = dv.d_invM;
+    double *d_u1    = ws.d_u_1hop;
+    double *d_u2    = ws.d_u_2hop;
+    double *d_u4    = ws.d_u_4hop;
+    double *d_utmp  = ws.d_u_tmp;
+    double *d_r0n   = ws.d_r0_norm;
+    double *d_lu0   = ws.d_lu0;
+    CrImplicitVec3d *d_q = ws.d_q_tmp;
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    MlCrTeamPolicy tp(n_bins, 256);
+#else
+    MlCrTeamPolicy tp(n_bins, Kokkos::AUTO);
+#endif
+
+    Kokkos::parallel_for("ml_cr_multihop_jacobi", tp,
+        KOKKOS_LAMBDA(const MlCrTeamMember &tm) {
+            const int b   = tm.league_rank();
+            const int off = b * n_core;
+
+            /* Initialize d_lu0 and d_utmp = d_u0 */
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
+                [&](const int i) {
+                    const int idx = off + i;
+                    const double u0i = ml_cr_fmax(0.0, d_u0[idx]);
+                    d_utmp[idx] = u0i;
+                    d_lu0[idx]  = log(u0i + 1.0e-30);
+                });
+            tm.team_barrier();
+
+            /* 4 damped Jacobi hops: u_{k+1} = max(0, u_k + omega * invM * (V*u0 - (V*u_k + dt*D^T W D u_k))) */
+            for(int hop = 1; hop <= 4; hop++) {
+                const double *u_src = (hop == 1) ? d_utmp : ((hop == 2) ? d_u1 : ((hop == 3) ? d_u2 : d_utmp));
+                double       *u_dst = (hop == 1) ? d_u1   : ((hop == 2) ? d_u2 : ((hop == 3) ? d_utmp : d_u4));
+
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
+                    [&](const int i) {
+                        const int idx = off + i;
+                        const double ui = u_src[idx];
+                        CrImplicitVec3d g{0.0, 0.0, 0.0};
+                        for(int e = d_roff[i]; e < d_roff[i + 1]; e++) {
+                            const CrImplicitCsrEdge ed = d_edges[e];
+                            const double du = u_src[off + ed.j] - ui;
+                            g.x += ed.w_ij.x * du;
+                            g.y += ed.w_ij.y * du;
+                            g.z += ed.w_ij.z * du;
+                        }
+                        d_q[idx] = ml_cr_apply_W(d_cells[i], d_kap[idx], g);
+                    });
+                tm.team_barrier();
+
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
+                    [&](const int i) {
+                        const int idx = off + i;
+                        const CrImplicitVec3d qi = d_q[idx];
+                        double div_q = 0.0;
+                        for(int e = d_roff[i]; e < d_roff[i + 1]; e++) {
+                            const CrImplicitCsrEdge ed = d_edges[e];
+                            const CrImplicitVec3d qj = d_q[off + ed.j];
+                            div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
+                                   - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                        }
+                        const double vi   = d_cells[i].vol;
+                        const double res  = vi * (d_u0[idx] - u_src[idx]) - dt_w * div_q;
+                        const double step = d_invM[idx] * res;
+                        if(hop == 1) {
+                            d_r0n[idx] = step / ml_cr_fmax(1.0e-30, d_u0[idx]);
+                        }
+                        const double un = u_src[idx] + ML_CR_JAC_OMEGA * step;
+                        u_dst[idx] = (isfinite(un) && un >= 0.0) ? un : u_src[idx];
+                    });
+                tm.team_barrier();
+            }
+        });
+}
+
+/* Compute the 12 strictly local + multi-hop field-aligned diffusive features */
+KOKKOS_INLINE_FUNCTION
+void ml_cr_compute_features_dev(int i, int b, int n_core, int n_bins, double dt_w,
+                                const CrImplicitCellDev *d_cells,
+                                const int *d_roff, const CrImplicitCsrEdge *d_edges,
+                                const double *d_kap, const double *d_u0, const double *d_invM,
+                                const double *d_u1, const double *d_u2, const double *d_u4,
+                                const double *d_r0n, const double *d_lu0,
+                                double xf[ML_CR_NN_IN])
+{
+    const int off = b * n_core;
+    const int idx = off + i;
+    const double u0 = ml_cr_fmax(1.0e-30, d_u0[idx]);
+    const double u1 = ml_cr_fmax(1.0e-30, d_u1[idx]);
+    const double u2 = ml_cr_fmax(1.0e-30, d_u2[idx]);
+    const double u4 = ml_cr_fmax(1.0e-30, d_u4[idx]);
+    const double lu_i = d_lu0[idx];
+
+    double nb_sum = 0.0, nb_max = lu_i, nb_min = lu_i;
+    int nb_cnt = 0;
+    for(int e = d_roff[i]; e < d_roff[i + 1]; e++) {
+        const double luj = d_lu0[off + d_edges[e].j];
+        nb_sum += luj;
+        if(luj > nb_max) { nb_max = luj; }
+        if(luj < nb_min) { nb_min = luj; }
+        nb_cnt++;
+    }
+    const double nb_avg = (nb_cnt > 0) ? (nb_sum / (double)nb_cnt) : lu_i;
+
+    const double vol   = ml_cr_fmax(1.0e-30, d_cells[i].vol);
+    const double invM  = ml_cr_fmax(1.0e-30, d_invM[idx]);
+    const double stiff = ml_cr_fmax(0.0, (1.0 / (invM * vol)) - 1.0);
+    const double h2    = pow(vol, 2.0 / 3.0);
+    const double cfl_d = ml_cr_fmax(1.0e-30, d_kap[idx] * dt_w / ml_cr_fmax(1.0e-30, h2));
+
+    xf[0]  = log(u0);
+    xf[1]  = log(u4);
+    xf[2]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, log(u1 / u0)));
+    xf[3]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, log(u2 / u1)));
+    xf[4]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, log(u4 / u1)));
+    xf[5]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, log(u4 / u2)));
+    xf[6]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, d_r0n[idx]));
+    xf[7]  = log1p(stiff);
+    xf[8]  = ml_cr_fmax(-20.0, ml_cr_fmin(20.0, log(cfl_d)));
+    xf[9]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, nb_avg - lu_i));
+    xf[10] = ml_cr_fmax(0.0, ml_cr_fmin(12.0, nb_max - nb_min));
+    xf[11] = (n_bins > 1) ? ((double)b / (double)(n_bins - 1)) : 0.0;
+}
+
+ML_CR_NOINLINE
+static void ml_cr_predict_warm_kernel_dev(MlCrNnDevWs &ws, const CrImplicitDevView &dv,
+                                          const MlCrNormBox &norm)
+{
+    const int n_core = dv.n_core;
+    const int n_bins = dv.n_bins;
+    const double dt_w = dv.dt_w;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+
+    const CrImplicitCellDev *d_cells = dv.d_cells;
+    const int               *d_roff  = dv.d_roff;
+    const CrImplicitCsrEdge *d_edges = dv.d_edges;
+    const double            *d_kap   = dv.d_kap;
+    const double            *d_u0    = dv.d_u0;
+    const double            *d_invM  = dv.d_invM;
+    const double            *d_u1    = ws.d_u_1hop;
+    const double            *d_u2    = ws.d_u_2hop;
+    const double            *d_u4    = ws.d_u_4hop;
+    const double            *d_r0n   = ws.d_r0_norm;
+    const double            *d_lu0   = ws.d_lu0;
+    const double            *d_par   = ws.d_nn_par;
+    double                  *d_warm  = dv.d_u_warm;
+
+    Kokkos::parallel_for("ml_cr_nn_warm_eval",
+        Kokkos::RangePolicy<MlCrExecSpace>(0, n_core * n_bins),
+        KOKKOS_LAMBDA(const int idx) {
+            const int b = idx / n_core;
+            const int i = idx - b * n_core;
+            const double u0i = d_u0[idx];
+            if(!(u0i > 1.0e-30) || !isfinite(u0i)) {
+                d_warm[idx] = ml_cr_fmax(0.0, d_u4[idx]);
+                return;
+            }
+            double xf[ML_CR_NN_IN];
+            ml_cr_compute_features_dev(i, b, n_core, n_bins, dt_w, d_cells, d_roff, d_edges,
+                                       d_kap, d_u0, d_invM, d_u1, d_u2, d_u4, d_r0n, d_lu0, xf);
+            double xn[ML_CR_NN_IN], yo[ML_CR_NN_OUT];
+            for(int f = 0; f < ML_CR_NN_IN; f++) {
+                const double z = (xf[f] - norm.mid[f]) / norm.half[f];
+                xn[f] = ml_cr_fmax(-4.0, ml_cr_fmin(4.0, z));
+            }
+            ml_cr_mlp_eval_dev(d_par, xn, yo);
+            const double dlog_u = ml_cr_fmax(-4.0, ml_cr_fmin(4.0, yo[0] * norm.y_scale[0]));
+            const double wu = u0i * exp(dlog_u);
+            d_warm[idx] = (isfinite(wu) && wu >= 0.0) ? wu : ml_cr_fmax(0.0, d_u4[idx]);
+        });
+}
+
+ML_CR_NOINLINE
+static void ml_cr_extract_teacher_dev(MlCrNnDevWs &ws, const CrImplicitDevView &dv,
+                                      std::vector<double> &teach_X,
+                                      std::vector<double> &teach_Y)
+{
+    const int n_core = dv.n_core;
+    const int n_bins = dv.n_bins;
+    const double dt_w = dv.dt_w;
+    if(n_core <= 0 || n_bins <= 0) { return; }
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+
+    const CrImplicitCellDev *d_cells = dv.d_cells;
+    const int               *d_roff  = dv.d_roff;
+    const CrImplicitCsrEdge *d_edges = dv.d_edges;
+    const double            *d_kap   = dv.d_kap;
+    const double            *d_u0    = dv.d_u0;
+    const double            *d_usol  = dv.d_u_sol;
+    const double            *d_invM  = dv.d_invM;
+    const double            *d_u1    = ws.d_u_1hop;
+    const double            *d_u2    = ws.d_u_2hop;
+    const double            *d_u4    = ws.d_u_4hop;
+    const double            *d_r0n   = ws.d_r0_norm;
+    const double            *d_lu0   = ws.d_lu0;
+    double *d_tX = ws.d_teach_X;
+    double *d_tY = ws.d_teach_Y;
+
+    const int total_pairs = n_core * n_bins;
+    const int stride  = std::max(1, (total_pairs + ML_CR_MAX_TEACH - 1) / ML_CR_MAX_TEACH);
+    const int n_slots = std::min(ML_CR_MAX_TEACH, (total_pairs + stride - 1) / stride);
+
+    Kokkos::parallel_for("ml_cr_teach_extract",
+        Kokkos::RangePolicy<MlCrExecSpace>(0, n_slots),
+        KOKKOS_LAMBDA(const int slot) {
+            const int idx = slot * stride;
+            if(idx >= total_pairs) { d_tY[slot] = 1.0e30; return; }
+            const int b = idx / n_core;
+            const int i = idx - b * n_core;
+            const double u0 = d_u0[idx];
+            const double us = d_usol[idx];
+            if(!(u0 > 1.0e-30) || !(us > 1.0e-30) || !isfinite(u0) || !isfinite(us)) {
+                d_tY[slot] = 1.0e30;
+                return;
+            }
+            const double dlog_u = log(us / u0);
+            if(!isfinite(dlog_u) || fabs(dlog_u) > 6.0) {
+                d_tY[slot] = 1.0e30;
+                return;
+            }
+            double xf[ML_CR_NN_IN];
+            ml_cr_compute_features_dev(i, b, n_core, n_bins, dt_w, d_cells, d_roff, d_edges,
+                                       d_kap, d_u0, d_invM, d_u1, d_u2, d_u4, d_r0n, d_lu0, xf);
+            for(int f = 0; f < ML_CR_NN_IN; f++) {
+                d_tX[(size_t)slot * (size_t)ML_CR_NN_IN + (size_t)f] = xf[f];
+            }
+            d_tY[slot] = dlog_u;
+        });
+
+    std::vector<double> h_tX((size_t)n_slots * (size_t)ML_CR_NN_IN);
+    std::vector<double> h_tY((size_t)n_slots);
+    ml_cr_copy_d2h(h_tX.data(), d_tX, h_tX.size());
+    ml_cr_copy_d2h(h_tY.data(), d_tY, h_tY.size());
+    for(int slot = 0; slot < n_slots; slot++) {
+        const double yv = h_tY[(size_t)slot];
+        if(!std::isfinite(yv) || std::fabs(yv) > 10.0) { continue; }
+        for(int f = 0; f < ML_CR_NN_IN; f++) {
+            teach_X.push_back(h_tX[(size_t)slot * (size_t)ML_CR_NN_IN + (size_t)f]);
+        }
+        teach_Y.push_back(yv);
+    }
+}
+
+ML_CR_NOINLINE
+static double ml_cr_eval_xval_rmse_dev(const CrImplicitDevView &dv)
+{
+    const int n_core = dv.n_core;
+    const int n_bins = dv.n_bins;
+    if(n_core <= 0 || n_bins <= 0) { return 1.0; }
+    const double *d_u0   = dv.d_u0;
+    const double *d_usol = dv.d_u_sol;
+    const double *d_warm = dv.d_u_warm;
+    double mse = 0.0;
+    int nv = 0;
+    Kokkos::parallel_reduce("ml_cr_xval_rmse",
+        Kokkos::RangePolicy<MlCrExecSpace>(0, n_core * n_bins),
+        KOKKOS_LAMBDA(const int idx, double &lmse, int &lnv) {
+            const double u0 = d_u0[idx];
+            const double us = d_usol[idx];
+            const double uw = d_warm[idx];
+            if(!(u0 > 1.0e-30) || !(us > 1.0e-30) || !(uw > 1.0e-30)) { return; }
+            const double err = log(uw / us);
+            if(isfinite(err)) { lmse += err * err; lnv += 1; }
+        }, mse, nv);
+    return (nv > 0) ? sqrt(mse / (double)nv) : 1.0;
+}
+
+ML_CR_NOINLINE
+static bool ml_cr_train_neural_macro_op(MPI_Comm comm, uint64_t topo_epoch,
+                                        const std::vector<double> &X_raw,
+                                        const std::vector<double> &Y_raw,
+                                        int n_sam, double e_cr_tot)
+{
+    if(g_ml_cr_ctx.op_id < 0) {
+        if(!ml_op_cr_init()) { return false; }
+    }
+    if(g_ml_cr_ctx.op_id < 0) { return false; }
+
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    const auto t0 = std::chrono::steady_clock::now();
+
+    MlCrNormBox nb{};
+    int st_ok = 1;
+    if(rank == 0) {
+        if(n_sam < 64) {
+            st_ok = 0;
+        } else {
+            nb.train_e_cr_tot = e_cr_tot;
+            for(int f = 0; f < ML_CR_NN_IN; f++) {
+                double lo = X_raw[(size_t)f], hi = X_raw[(size_t)f];
+                for(int s = 1; s < n_sam; s++) {
+                    const double v = X_raw[(size_t)s * (size_t)ML_CR_NN_IN + (size_t)f];
+                    if(v < lo) { lo = v; }
+                    if(v > hi) { hi = v; }
+                }
+                nb.mid[f]  = 0.5 * (lo + hi);
+                nb.half[f] = std::max(0.25, 0.5 * (hi - lo));
+            }
+            for(int o = 0; o < ML_CR_NN_OUT; o++) {
+                double m = 0.25;
+                for(int s = 0; s < n_sam; s++) {
+                    const double a = std::fabs(Y_raw[(size_t)s * (size_t)ML_CR_NN_OUT + (size_t)o]);
+                    if(a > m) { m = a; }
+                }
+                nb.y_scale[o] = std::max(0.25, std::min(10.0, m));
+            }
+
+            const int rec_w = ML_CR_NN_IN + ML_CR_NN_OUT + 1;
+            const int n_use = std::min(n_sam, ML_CR_MAX_TEACH);
+            const int stride = std::max(1, n_sam / n_use);
+            std::vector<double> tr_recs;
+            std::vector<uint64_t> tr_keys;
+            tr_recs.reserve((size_t)n_use * (size_t)rec_w);
+            tr_keys.reserve((size_t)n_use);
+            int w_cnt = 0;
+            for(int s = 0; s < n_sam && w_cnt < n_use; s += stride) {
+                if((w_cnt % 7) != 0) {
+                    for(int f = 0; f < ML_CR_NN_IN; f++) {
+                        tr_recs.push_back((X_raw[(size_t)s * (size_t)ML_CR_NN_IN + (size_t)f] - nb.mid[f]) / nb.half[f]);
+                    }
+                    for(int o = 0; o < ML_CR_NN_OUT; o++) {
+                        tr_recs.push_back(Y_raw[(size_t)s * (size_t)ML_CR_NN_OUT + (size_t)o] / nb.y_scale[o]);
+                    }
+                    tr_recs.push_back(1.0);
+                    tr_keys.push_back((uint64_t)(w_cnt + 1));
+                }
+                w_cnt++;
+            }
+
+            MlModelIdentity prev_id{};
+            const uint64_t pgen = ml_engine_get_published_identity(g_ml_cr_ctx.op_id, 0, prev_id) ? prev_id.generation : 0ULL;
+            const uint64_t tok  = g_ml_cr_ctx.next_pub_tok++;
+            MlModelMeta mm{};
+            mm.ood_max_norm = 4.0;
+
+            if(tr_keys.size() < 32u ||
+               !ml_engine_stage_samples_host(g_ml_cr_ctx.op_id, 0, tr_recs.data(), tr_keys.data(), nullptr, (int)tr_keys.size(), false) ||
+               !ml_engine_freeze_samples_raw(g_ml_cr_ctx.op_id, 0, nullptr, topo_epoch, tok) ||
+               !ml_engine_train_generic_quantum_device(g_ml_cr_ctx.op_id, 0, 500, true, false, nullptr, true) ||
+               !ml_engine_release_frozen_samples_raw(g_ml_cr_ctx.op_id, 0, nullptr) ||
+               !ml_engine_stage_trained_candidate(g_ml_cr_ctx.op_id, 0, tok, pgen, topo_epoch, mm, nullptr, 500u)) {
+                st_ok = 0;
+            }
+        }
+    }
+    int st_all = 0;
+    MPI_Allreduce(&st_ok, &st_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!st_all || ml_engine_collective_publish(comm, topo_epoch) < 1) { return false; }
+
+    int acc_ok = 1;
+    double rmse = 1.0;
+    if(rank == 0) {
+        MlModelIdentity id_chk{};
+        MlModelLease l_chk{};
+        if(ml_engine_get_published_identity(g_ml_cr_ctx.op_id, 0, id_chk) &&
+           ml_engine_acquire_lease_pinned_raw(g_ml_cr_ctx.op_id, 0, nullptr, id_chk, l_chk, true)) {
+            std::vector<double> cpar(l_chk.arch.n_params, 0.0);
+            if(ml_engine_copy_leased_params_host(l_chk, cpar.data(), l_chk.arch.n_params)) {
+                const int n_use = std::min(n_sam, ML_CR_MAX_TEACH);
+                const int stride = std::max(1, n_sam / n_use);
+                double mse = 0.0;
+                int nv = 0, w_cnt = 0;
+                for(int s = 0; s < n_sam && w_cnt < n_use; s += stride) {
+                    if((w_cnt % 7) == 0) {
+                        double xn[ML_CR_NN_IN], yo[ML_CR_NN_OUT] = {0.0};
+                        for(int f = 0; f < ML_CR_NN_IN; f++) {
+                            xn[f] = (X_raw[(size_t)s * (size_t)ML_CR_NN_IN + (size_t)f] - nb.mid[f]) / nb.half[f];
+                        }
+                        ml_cr_mlp_eval_dev(cpar.data(), xn, yo);
+                        const double err = yo[0] * nb.y_scale[0] - Y_raw[(size_t)s * (size_t)ML_CR_NN_OUT];
+                        if(std::isfinite(err)) { mse += err * err; nv++; } else { acc_ok = 0; break; }
+                    }
+                    w_cnt++;
+                }
+                rmse = (nv > 0) ? sqrt(mse / (double)nv) : 1.0;
+                if(!(rmse < ML_CR_NN_VAL_TOL)) { acc_ok = 0; }
+            } else { acc_ok = 0; }
+            (void)ml_engine_release_lease_raw(l_chk, nullptr);
+        } else { acc_ok = 0; }
+    }
+    MPI_Bcast(&acc_ok, 1, MPI_INT, 0, comm);
+    MPI_Bcast(&rmse,   1, MPI_DOUBLE, 0, comm);
+    MPI_Bcast(&nb, (int)sizeof(MlCrNormBox), MPI_BYTE, 0, comm);
+
+    g_ml_cr_ctx.stat_train_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    g_ml_cr_ctx.last_val_rmse  = rmse;
+    if(!acc_ok) { return false; }
+
+    g_ml_cr_ctx.norm           = nb;
+    g_ml_cr_ctx.published      = 1;
+    g_ml_cr_ctx.validated_xwin = 0;
+    return true;
+}
+
+/* Collective pre-window hook (all ranks enter cleanly) */
+static void ml_cr_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double e_cr_tot_now,
+                                      bool *want_warm_out, bool *collect_sample_out, bool *need_xval_out)
+{
+    MlOpCrCtx *ctx = (MlOpCrCtx *)ctx_ptr;
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+
+    ctx->win_have_hops = false;
+    ctx->win_did_xval  = false;
+    ctx->win_xval_ok   = 1;
+    ctx->win_xval_rmse = 1.0;
+    ctx->win_teach_X.clear();
+    ctx->win_teach_Y.clear();
+    ctx->host_nn_par.clear();
+
+    if(ctx->published && ctx->norm.train_e_cr_tot > 0.0 &&
+       std::fabs(e_cr_tot_now - ctx->norm.train_e_cr_tot) / ctx->norm.train_e_cr_tot > 0.35) {
+        ctx->published      = 0;
+        ctx->validated_xwin = 0;
+    }
+
+    int have_nn = 0;
+    if(rank == 0 && ctx->published && ctx->op_id >= 0) {
+        MlModelIdentity pub_id{};
+        MlModelLease lease{};
+        if(ml_engine_get_published_identity(ctx->op_id, 0, pub_id) &&
+           ml_engine_acquire_lease_pinned_raw(ctx->op_id, 0, nullptr, pub_id, lease, true)) {
+            ctx->host_nn_par.resize(lease.arch.n_params, 0.0);
+            if(ml_engine_copy_leased_params_host(lease, ctx->host_nn_par.data(), lease.arch.n_params)) {
+                have_nn = 1;
+            }
+            (void)ml_engine_release_lease_raw(lease, nullptr);
+        }
+        if(have_nn) {
+            if(!ctx->ws.ensure(1, 1) || ctx->host_nn_par.size() > ctx->ws.cap_nn_par) {
+                have_nn = 0;
+            } else {
+                ml_cr_copy_h2d(ctx->ws.d_nn_par, ctx->host_nn_par.data(), ctx->host_nn_par.size());
+            }
+        }
+    }
+    MPI_Bcast(&have_nn, 1, MPI_INT, 0, comm);
+    const bool want_warm = (have_nn != 0);
+    *want_warm_out      = want_warm;
+    *collect_sample_out = (!want_warm);
+    *need_xval_out      = (want_warm && ctx->validated_xwin == 0);
+}
+
+/* Rank-0 device warm-start hook (ZERO MPI inside) */
+static bool ml_cr_hook_predict_warm_dev(void *ctx_ptr, const CrImplicitDevView *dv)
+{
+    MlOpCrCtx *ctx = (MlOpCrCtx *)ctx_ptr;
+    if(!dv || !ctx->ws.ensure(dv->n_core, dv->n_bins)) { return false; }
+    ml_cr_compute_multihop_dev(ctx->ws, *dv);
+    ctx->win_have_hops = true;
+    ml_cr_predict_warm_kernel_dev(ctx->ws, *dv, ctx->norm);
+    return true;
+}
+
+/* Rank-0 post-solve teacher extraction & cross-validation hook (ZERO MPI inside) */
+static void ml_cr_hook_after_solve_dev(void *ctx_ptr, const CrImplicitDevView *dv,
+                                       bool do_xval, bool do_sample, MPI_Comm /*comm_self*/,
+                                       bool *keep_warm_out)
+{
+    MlOpCrCtx *ctx = (MlOpCrCtx *)ctx_ptr;
+    if(!dv) { return; }
+    if(do_xval) {
+        const double x_rmse = ml_cr_eval_xval_rmse_dev(*dv);
+        ctx->win_did_xval  = true;
+        ctx->win_xval_rmse = x_rmse;
+        ctx->win_xval_ok   = (std::isfinite(x_rmse) && x_rmse < ML_CR_XVAL_TOL) ? 1 : 0;
+        if(!ctx->win_xval_ok && keep_warm_out) { *keep_warm_out = false; }
+    }
+    if(do_sample) {
+        if(!ctx->ws.ensure(dv->n_core, dv->n_bins)) { return; }
+        if(!ctx->win_have_hops) {
+            ml_cr_compute_multihop_dev(ctx->ws, *dv);
+            ctx->win_have_hops = true;
+        }
+        ml_cr_extract_teacher_dev(ctx->ws, *dv, ctx->win_teach_X, ctx->win_teach_Y);
+    }
+}
+
+/* Collective post-window hook (all ranks enter cleanly) */
+static void ml_cr_hook_finish_window(void *ctx_ptr, MPI_Comm comm, uint64_t topo_epoch, double e_cr_tot_now)
+{
+    MlOpCrCtx *ctx = (MlOpCrCtx *)ctx_ptr;
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    ctx->windows_seen++;
+
+    int xv_state[2] = {ctx->win_did_xval ? 1 : 0, ctx->win_xval_ok};
+    double xv_rmse  = ctx->win_xval_rmse;
+    MPI_Bcast(xv_state, 2, MPI_INT, 0, comm);
+    MPI_Bcast(&xv_rmse, 1, MPI_DOUBLE, 0, comm);
+    if(xv_state[0]) {
+        if(xv_state[1]) {
+            ctx->validated_xwin = 1;
+            ctx->last_val_rmse  = xv_rmse;
+        } else {
+            ctx->published      = 0;
+            ctx->validated_xwin = 0;
+        }
+    }
+
+    int n_sam = (rank == 0) ? (int)(ctx->win_teach_Y.size() / (size_t)ML_CR_NN_OUT) : 0;
+    int do_train = (!ctx->published && n_sam >= 64) ? 1 : 0;
+    MPI_Bcast(&do_train, 1, MPI_INT, 0, comm);
+    if(do_train) {
+        (void)ml_cr_train_neural_macro_op(comm, topo_epoch, ctx->win_teach_X, ctx->win_teach_Y, n_sam, e_cr_tot_now);
+    }
 }
 
 } /* anonymous namespace */
 
+bool ml_op_cr_init(void)
+{
+    if(g_ml_cr_ctx.op_id >= 0) { return true; }
+    MlOperatorSpec sp{};
+    std::snprintf(sp.name, sizeof(sp.name), "ml_op_cr_macro");
+    sp.n_slots              = 1;
+    sp.topology_invariant   = 1;
+    sp.arch.in_dim          = ML_CR_NN_IN;
+    sp.arch.raw_out_dim     = ML_CR_NN_OUT;
+    sp.arch.val_target_dim  = ML_CR_NN_OUT;
+    sp.arch.grad_target_dim = 0;
+    sp.arch.head_kind       = ML_HEAD_VECTOR;
+    sp.arch.n_layers        = 3;
+    sp.arch.n_aux           = 0;
+    sp.arch.layers[0]       = {ML_LAYER_DENSE, ML_CR_NN_IN, ML_CR_NN_H,   ML_ACT_TANH,   0, 0, 0, 0};
+    sp.arch.layers[1]       = {ML_LAYER_DENSE, ML_CR_NN_H,  ML_CR_NN_H,   ML_ACT_TANH,   0, 0, 0, 0};
+    sp.arch.layers[2]       = {ML_LAYER_DENSE, ML_CR_NN_H,  ML_CR_NN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
+    sp.loss                 = {ML_LOSS_HUBER_ABS, 0.1, 0.0, 1.0, 0.0};
+    sp.opt                  = {ML_OPT_ADAM, 0.005, 0.0, 10.0};
+    sp.gate                 = {0.20, 0.40, 1.0, 2.0, 0.05};
+    g_ml_cr_ctx.op_id = ml_engine_register_operator(sp, false);
+    return (g_ml_cr_ctx.op_id >= 0);
+}
+
 void ml_op_cr_reset_stats(void)
 {
-    g_cr_stats = CrStats{};
+    cr_implicit_schur_reset_stats();
+    g_ml_cr_ctx.stat_train_ms  = 0.0;
+    g_ml_cr_ctx.published      = 0;
+    g_ml_cr_ctx.validated_xwin = 0;
+    g_ml_cr_ctx.windows_seen   = 0;
+    g_ml_cr_ctx.last_val_rmse  = 1.0;
 }
 
 void ml_op_cr_finalize(void)
 {
-    if(g_cr_ws) {
-        g_cr_ws->release();
-        delete g_cr_ws;
-        g_cr_ws = nullptr;
-    }
+    g_ml_cr_ctx.ws.free_all();
+    cr_implicit_schur_finalize();
 }
 
 void ml_op_cr_get_stats(uint64_t *calls, uint64_t *vetoes, uint64_t *pcg_iters_tot,
-                        double *max_rel_res_seen, double *eval_ms, int *last_veto_reason)
+                        double *max_rel_res_seen, double *eval_ms, int *last_veto_reason,
+                        uint64_t *warm_bins_tot, uint64_t *sum_pcg_iters_tot,
+                        int *published_out, int *xval_out,
+                        double *val_rmse_out, double *train_ms_out)
 {
-    if(calls)             { *calls             = g_cr_stats.calls; }
-    if(vetoes)            { *vetoes            = g_cr_stats.vetoes; }
-    if(pcg_iters_tot)     { *pcg_iters_tot     = g_cr_stats.pcg_iters_tot; }
-    if(max_rel_res_seen)  { *max_rel_res_seen  = g_cr_stats.max_rel_res_seen; }
-    if(eval_ms)           { *eval_ms           = g_cr_stats.eval_ms; }
-    if(last_veto_reason)  { *last_veto_reason  = g_cr_stats.last_veto_reason; }
+    cr_implicit_schur_get_stats(calls, vetoes, pcg_iters_tot, max_rel_res_seen, eval_ms,
+                                last_veto_reason, warm_bins_tot, sum_pcg_iters_tot);
+    if(published_out) { *published_out = g_ml_cr_ctx.published; }
+    if(xval_out)      { *xval_out      = g_ml_cr_ctx.validated_xwin; }
+    if(val_rmse_out)  { *val_rmse_out  = g_ml_cr_ctx.last_val_rmse; }
+    if(train_ms_out)  { *train_ms_out  = g_ml_cr_ctx.stat_train_ms; }
 }
 
 bool ml_op_cr_solve_window_collective(MPI_Comm comm,
@@ -1107,377 +811,35 @@ bool ml_op_cr_solve_window_collective(MPI_Comm comm,
                                       MlCrWindowResult &res_out,
                                       double a0,
                                       double a1,
-                                      double H_mid)
+                                      double H_mid,
+                                      bool use_neural,
+                                      uint64_t topo_epoch)
 {
-    res_out = MlCrWindowResult{};
-    const bool is_comov = (All.ComovingIntegrationOn != 0);
-    if(!(dt_w > 0.0) || !std::isfinite(dt_w) ||
-       (is_comov && (!std::isfinite(a0) || !(a0 > 0.0) || !std::isfinite(a1) || !(a1 > 0.0) ||
-                     !std::isfinite(H_mid) || std::fabs(std::log(a1 / a0)) > 0.01 + 1.0e-12))) {
-        g_cr_stats.vetoes++;
-        g_cr_stats.last_veto_reason = ML_CR_VETO_DT_OR_COMOV;
-        return false;
+    CrImplicitWarmStartHooks hooks{};
+    const CrImplicitWarmStartHooks *hooks_ptr = nullptr;
+    if(use_neural) {
+        if(g_ml_cr_ctx.op_id < 0) { (void)ml_op_cr_init(); }
+        hooks.ctx              = &g_ml_cr_ctx;
+        hooks.prepare_window   = ml_cr_hook_prepare_window;
+        hooks.predict_warm_dev = ml_cr_hook_predict_warm_dev;
+        hooks.after_solve_dev  = ml_cr_hook_after_solve_dev;
+        hooks.finish_window    = ml_cr_hook_finish_window;
+        hooks_ptr              = &hooks;
     }
-    const double a0_e  = is_comov ? a0 : 1.0;
-    const double a1_e  = is_comov ? a1 : 1.0;
-    const double a_mid = is_comov ? std::sqrt(a0_e * a1_e) : 1.0;
-    const double a0_3  = a0_e * a0_e * a0_e;
-    const double a1_3  = a1_e * a1_e * a1_e;
-    const double am_2  = a_mid * a_mid;
-    const double inv_am2 = 1.0 / am_2;
-    (void)H_mid;
+    return cr_implicit_schur_solve_window_collective(
+        comm, topo_epoch, dt_w, core_gas_idx, n_core_gas_loc,
+        core_rho_end, v_com, res_out, a0, a1, H_mid, hooks_ptr);
+}
 
-    const auto t0 = std::chrono::steady_clock::now();
-    GIZMO_GPU_ENSURE_ALL_FRESH();
-
-    int n_ranks = 1, rank = 0;
-    MPI_Comm_size(comm, &n_ranks);
-    MPI_Comm_rank(comm, &rank);
-
-    /* 1. Discrete-event fence, density-drift guard, and non-slab compression guard */
-    int loc_fence = 0;
-    int loc_nonslab_comp = 0;
-    for(int g = 0; g < n_core_gas_loc; g++) {
-        const int i = core_gas_idx[g];
-        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0) || !(CellP[i].Density > 0.0)) {
-            loc_fence = 1;
-            continue;
-        }
-        if(core_rho_end != nullptr) {
-            const double r_end = core_rho_end[g];
-            const double r_beg = (double)CellP[i].Density;
-            if(!std::isfinite(r_end) || !(r_end > 0.0) ||
-               r_end > ML_CR_MAX_RHO_RATIO * r_beg || r_beg > ML_CR_MAX_RHO_RATIO * r_end) {
-                loc_fence = 1;
-            }
-        } else {
-            /* Without gas-operator rho_end, fail closed if t0 compression is non-negligible. */
-            if(std::fabs((double)P[i].Particle_DivVel) * dt_w > ML_CR_MAX_NONSLAB_DIV) {
-                loc_nonslab_comp = 1;
-            }
-        }
-#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
-        if(CellP[i].CRShock.available(All.Ti_Current) > 0.0) { loc_fence = 1; }
-#endif
-#if defined(SINK_CR_INJECTION_AT_TERMINATION)
-        if(CellP[i].Sink_CR_Energy_Available_For_Injection > 0.0) { loc_fence = 1; }
-#endif
+static inline std::vector<CrImplicitParticleKey> ml_cr_convert_cc_keys(const MlCrossCutKey *cc_keys, int n_cc_keys)
+{
+    std::vector<CrImplicitParticleKey> out;
+    if(!cc_keys || n_cc_keys <= 0) { return out; }
+    out.resize((size_t)n_cc_keys);
+    for(int k = 0; k < n_cc_keys; k++) {
+        out[(size_t)k] = CrImplicitParticleKey{cc_keys[k].id, cc_keys[k].id_child, cc_keys[k].id_gen};
     }
-
-    int loc_cnt[3]  = {n_core_gas_loc, loc_fence, loc_nonslab_comp};
-    int glob_cnt[3] = {0, 0, 0};
-    MPI_Allreduce(loc_cnt, glob_cnt, 3, MPI_INT, MPI_SUM, comm);
-    const int n_core_glob = glob_cnt[0];
-    if(glob_cnt[1] != 0) {
-        g_cr_stats.vetoes++;
-        g_cr_stats.last_veto_reason = ML_CR_VETO_FENCE_OR_RHO;
-        return false;
-    }
-    if(glob_cnt[2] != 0) {
-        g_cr_stats.vetoes++;
-        g_cr_stats.last_veto_reason = ML_CR_VETO_NONSLAB_COMP;
-        return false;
-    }
-    if(n_core_glob > ML_CR_MAX_CORE) {
-        g_cr_stats.vetoes++;
-        g_cr_stats.last_veto_reason = ML_CR_VETO_MAX_CORE;
-        return false;
-    }
-    /* Gas-free windows are trivially valid (no CR gas to evolve). */
-    if(n_core_glob <= 0) {
-        res_out.valid       = true;
-        res_out.n_local_gas = 0;
-        res_out.n_bins      = N_CR_PARTICLE_BINS;
-        g_cr_stats.last_veto_reason = ML_CR_VETO_NONE;
-        return true;
-    }
-    if((size_t)n_core_glob * sizeof(CrGasWire) >= (size_t)(std::numeric_limits<int>::max() / 2)) {
-        g_cr_stats.vetoes++;
-        g_cr_stats.last_veto_reason = ML_CR_VETO_MAX_CORE;
-        return false;
-    }
-
-    g_cr_stats.calls++;
-
-    /* 2. Strang Half-Step 1 (rank-local exact native CR cooling/losses + streaming heating)
-     *    and pack rank-local core gas wires on consistent start-of-window (t0) geometry. */
-    std::vector<MlParticleKey> loc_keys((size_t)n_core_gas_loc);
-    std::vector<CrGasWire> loc_core((size_t)n_core_gas_loc);
-    std::vector<double> loc_du_heat1((size_t)n_core_gas_loc, 0.0);
-    std::vector<double> loc_de_adiab1((size_t)n_core_gas_loc, 0.0);
-    std::vector<double> loc_e_init((size_t)n_core_gas_loc * (size_t)N_CR_PARTICLE_BINS, 0.0);
-    int loc_strang1_bad = 0;
-
-    for(int g = 0; g < n_core_gas_loc; g++) {
-        const int i = core_gas_idx[g];
-        loc_keys[(size_t)g] = MlParticleKey{(uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number, (uint64_t)P[i].ID_generation};
-        double cr_e_tmp[N_CR_PARTICLE_BINS];
-        double cr_n_tmp[N_CR_PARTICLE_BINS];
-        double cr_f_tmp[N_CR_PARTICLE_BINS][3];
-        double kap_tmp[N_CR_PARTICLE_BINS];
-        for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-            cr_e_tmp[b] = std::max(0.0, (double)CellP[i].CosmicRayEnergy[b]);
-            loc_e_init[(size_t)g * (size_t)N_CR_PARTICLE_BINS + (size_t)b] = cr_e_tmp[b];
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-            cr_n_tmp[b] = std::max(0.0, (double)CellP[i].CosmicRay_Number_in_Bin[b]);
-#else
-            cr_n_tmp[b] = cr_e_tmp[b];
-#endif
-            for(int d = 0; d < 3; d++) { cr_f_tmp[b][d] = (double)CellP[i].CosmicRayFlux[b][d]; }
-            kap_tmp[b] = 0.0;
-        }
-        const double rho0_c = (double)CellP[i].Density;
-        const double rho0_p = rho0_c / a0_3;
-        const double div_t0_p = (double)P[i].Particle_DivVel * (double)All.cf_a2inv
-                              + (is_comov ? 3.0 * (double)All.cf_hubble_a : 0.0);
-        const double rho1_p = (core_rho_end != nullptr)
-                            ? (core_rho_end[g] / a1_3)
-                            : (rho0_p * std::exp(-std::max(-ML_CR_MAX_NONSLAB_DIV, std::min(ML_CR_MAX_NONSLAB_DIV, div_t0_p * dt_w))));
-        const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1_p) / std::max(1.0e-30, rho0_p));
-        double du_h1 = 0.0, de_ad1 = 0.0;
-        if(!apply_local_cr_strang_halfstep(P[i], CellP[i], 0.5 * dt_w, rho_ratio_half, /*reverse_order=*/false,
-                                           cr_e_tmp, cr_n_tmp, cr_f_tmp, kap_tmp, du_h1, de_ad1)) {
-            loc_strang1_bad = 1;
-        }
-        loc_du_heat1[(size_t)g]  = du_h1;
-        loc_de_adiab1[(size_t)g] = de_ad1;
-
-        CrGasWire &w = loc_core[(size_t)g];
-        w = CrGasWire{};
-        w.id         = (uint64_t)P[i].ID;
-        w.child      = (uint64_t)P[i].ID_child_number;
-        w.gen        = (uint64_t)P[i].ID_generation;
-        w.owner_rank = rank;
-        w.local_slot = g;
-        w.mass       = (double)P[i].Mass;
-        /* Keep mesh geometry (pos, h, density, NV_T, p_th) in comoving code units so NEAREST_XYZ
-         * periodic wrapping is exact even across box boundaries; dimensional scaling of physical
-         * diffusion dE/dt_phys = div_phys(kappa grad_phys(E/V_phys)) = (1/a_mid^2) div_c(kappa grad_c(E/V_c))
-         * enters cleanly as effective comoving diffusivity w.kappa[b] = kappa_phys / a_mid^2! */
-        w.density    = rho0_c;
-        /* Consistent t0 native EOS thermal pressure and sound speed (uses gamma_eos_value()). */
-        {
-            double p_cr_nat = 0.0;
-            for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-                p_cr_nat += (double)Get_Gas_CosmicRayPressure(i, b, CellP);
-            }
-            const double p_th_nat = std::max(0.0, (double)CellP[i].Pressure - p_cr_nat);
-            const double u_t0     = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
-            const double gam_loc  = (double)CellP[i].gamma_eos_value();
-            const double p_th_c   = (p_th_nat > 0.0) ? p_th_nat : ((gam_loc - 1.0) * rho0_c * u_t0);
-            w.p_th  = p_th_c;
-            w.cs_th = std::sqrt(std::max(0.0, (double)CellP[i].soundspeed2_from_u((MyFloat)u_t0))) * a_mid;
-        }
-        {
-            const double inv_a0 = 1.0 / a0_e;
-            const double vx = ((double)P[i].Vel[0] - (v_com ? v_com[0] : 0.0)) * inv_a0;
-            const double vy = ((double)P[i].Vel[1] - (v_com ? v_com[1] : 0.0)) * inv_a0;
-            const double vz = ((double)P[i].Vel[2] - (v_com ? v_com[2] : 0.0)) * inv_a0;
-            w.vrel = std::sqrt(vx * vx + vy * vy + vz * vz) * a_mid;
-        }
-        w.h          = std::max(1.0e-30, (double)P[i].KernelRadius);
-        for(int d = 0; d < 3; d++) {
-            w.pos[d] = (double)P[i].Pos[d];
-        }
-#ifdef MAGNETIC
-        {
-            const Vec3<double> bf = CellP[i].Bfield();
-            const double bmag = sqrt(bf.norm_sq());
-            if(bmag > 1.0e-30) {
-                w.bhat[0] = bf[0] / bmag; w.bhat[1] = bf[1] / bmag; w.bhat[2] = bf[2] / bmag;
-                w.has_b = 1;
-            }
-        }
-#endif
-        w.nv_t[0] = (double)CellP[i].NV_T[0][0]; w.nv_t[1] = (double)CellP[i].NV_T[0][1]; w.nv_t[2] = (double)CellP[i].NV_T[0][2];
-        w.nv_t[3] = (double)CellP[i].NV_T[1][1]; w.nv_t[4] = (double)CellP[i].NV_T[1][2]; w.nv_t[5] = (double)CellP[i].NV_T[2][2];
-        for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-            w.cr_e[b]  = cr_e_tmp[b];
-            w.cr_n[b]  = cr_n_tmp[b];
-            w.kappa[b] = kap_tmp[b] * inv_am2;
-        }
-    }
-
-    int glob_strang1_bad = 0;
-    MPI_Allreduce(&loc_strang1_bad, &glob_strang1_bad, 1, MPI_INT, MPI_SUM, comm);
-    if(glob_strang1_bad != 0) {
-        g_cr_stats.vetoes++;
-        g_cr_stats.last_veto_reason = ML_CR_VETO_STRANG1;
-        return false;
-    }
-
-    /* 3. Gather to rank 0 (MPI_Gatherv, NOT Allgatherv) + deterministic GPU solve + Scatterv back */
-    std::vector<int> rank_counts, rcnts_in, rdispls_in, rcnts_out, rdispls_out;
-    std::vector<CrGasWire> glob_core;
-    if(n_ranks == 1) {
-        glob_core = loc_core;
-    } else {
-        if(rank == 0) {
-            rank_counts.assign((size_t)n_ranks, 0);
-            rcnts_in.assign((size_t)n_ranks, 0);
-            rdispls_in.assign((size_t)n_ranks, 0);
-            rcnts_out.assign((size_t)n_ranks, 0);
-            rdispls_out.assign((size_t)n_ranks, 0);
-        }
-        MPI_Gather(&n_core_gas_loc, 1, MPI_INT,
-                   rank == 0 ? rank_counts.data() : nullptr, 1, MPI_INT, 0, comm);
-        if(rank == 0) {
-            int tot_n = 0;
-            for(int r = 0; r < n_ranks; r++) {
-                rcnts_in[(size_t)r]    = rank_counts[(size_t)r] * (int)sizeof(CrGasWire);
-                rdispls_in[(size_t)r]  = tot_n * (int)sizeof(CrGasWire);
-                rcnts_out[(size_t)r]   = rank_counts[(size_t)r] * (int)sizeof(CrOutWire);
-                rdispls_out[(size_t)r] = tot_n * (int)sizeof(CrOutWire);
-                tot_n += rank_counts[(size_t)r];
-            }
-            glob_core.resize((size_t)tot_n);
-        }
-        MPI_Gatherv(loc_core.empty() ? nullptr : loc_core.data(),
-                    n_core_gas_loc * (int)sizeof(CrGasWire), MPI_BYTE,
-                    (rank == 0 && !glob_core.empty()) ? glob_core.data() : nullptr,
-                    rank == 0 ? rcnts_in.data() : nullptr,
-                    rank == 0 ? rdispls_in.data() : nullptr,
-                    MPI_BYTE, 0, comm);
-    }
-
-    int hdr[3] = {0, 0, 0}; /* [ok, max_pcg_iters, fail_code] */
-    double diag2[2] = {0.0, 0.0}; /* [max_rel_res, max_donor_bind] */
-    std::vector<CrOutWire> send_out_rank_order;
-    std::vector<CrOutWire> loc_out((size_t)n_core_gas_loc);
-
-    if(rank == 0) {
-        std::vector<int> perm((size_t)n_core_glob);
-        for(int i = 0; i < n_core_glob; i++) { perm[(size_t)i] = i; }
-        std::sort(perm.begin(), perm.end(), [&](int ia, int ib) {
-            const CrGasWire &a = glob_core[(size_t)ia];
-            const CrGasWire &b = glob_core[(size_t)ib];
-            if(a.id != b.id)       { return a.id < b.id; }
-            if(a.child != b.child) { return a.child < b.child; }
-            return a.gen < b.gen;
-        });
-        std::vector<CrGasWire> sorted_core((size_t)n_core_glob);
-        for(int i = 0; i < n_core_glob; i++) { sorted_core[(size_t)i] = glob_core[(size_t)perm[(size_t)i]]; }
-
-        std::vector<int> row_off;
-        std::vector<CrCsrEdge> edges;
-        cr_build_core_csr(sorted_core, row_off, edges);
-
-        int fcode = check_cr_pressure_dynamical_gate(sorted_core, row_off, edges, dt_w);
-        bool ok0 = (fcode == 0);
-        int mit = 0;
-        double mres = 0.0, mbf = 0.0;
-        std::vector<CrOutWire> sorted_out;
-        if(ok0) {
-            ok0 = run_cr_mimetic_gpu_core(sorted_core, row_off, edges, dt_w,
-                                          mit, mres, mbf, fcode, sorted_out);
-        }
-        hdr[0] = ok0 ? 1 : 0;
-        hdr[1] = mit;
-        hdr[2] = fcode;
-        diag2[0] = mres;
-        diag2[1] = mbf;
-        if(ok0) {
-            send_out_rank_order.resize((size_t)n_core_glob);
-            for(int i = 0; i < n_core_glob; i++) {
-                send_out_rank_order[(size_t)perm[(size_t)i]] = sorted_out[(size_t)i];
-            }
-        }
-    }
-
-    if(n_ranks > 1) {
-        MPI_Bcast(hdr, 3, MPI_INT, 0, comm);
-        MPI_Bcast(diag2, 2, MPI_DOUBLE, 0, comm);
-    }
-    if(!hdr[0]) {
-        g_cr_stats.vetoes++;
-        g_cr_stats.last_veto_reason = hdr[2];
-        if(diag2[0] > g_cr_stats.max_rel_res_seen) { g_cr_stats.max_rel_res_seen = diag2[0]; }
-        return false;
-    }
-
-    if(n_ranks == 1) {
-        loc_out = std::move(send_out_rank_order);
-    } else {
-        MPI_Scatterv((rank == 0 && !send_out_rank_order.empty()) ? send_out_rank_order.data() : nullptr,
-                     rank == 0 ? rcnts_out.data() : nullptr,
-                     rank == 0 ? rdispls_out.data() : nullptr,
-                     MPI_BYTE,
-                     loc_out.empty() ? nullptr : loc_out.data(),
-                     n_core_gas_loc * (int)sizeof(CrOutWire), MPI_BYTE, 0, comm);
-    }
-
-    /* 4. Strang Half-Step 2 (rank-local exact native CR cooling/losses + streaming heating) */
-    const int nb = N_CR_PARTICLE_BINS;
-    res_out.valid          = true;
-    res_out.n_local_gas    = n_core_gas_loc;
-    res_out.n_bins         = nb;
-    res_out.max_pcg_iters  = hdr[1];
-    res_out.max_rel_res    = diag2[0];
-    res_out.max_donor_bind = diag2[1];
-    res_out.core_keys      = loc_keys;
-    res_out.cr_e_new.assign((size_t)n_core_gas_loc * (size_t)nb, 0.0);
-    res_out.cr_n_new.assign((size_t)n_core_gas_loc * (size_t)nb, 0.0);
-    res_out.cr_f_new.assign((size_t)n_core_gas_loc * (size_t)nb * 3u, 0.0);
-    res_out.du_cr_heat.assign((size_t)n_core_gas_loc, 0.0);
-
-    int loc_strang2_bad = 0;
-    double loc_de[3] = {0.0, 0.0, 0.0}; /* [dE_cr_loc, dE_heat_loc, dE_adiab_loc] */
-    for(int g = 0; g < n_core_gas_loc; g++) {
-        const int i = core_gas_idx[g];
-        CrOutWire &ow = loc_out[(size_t)g];
-        struct gas_cell_data c_end = CellP[i];
-        const double rho0_c = (double)CellP[i].Density;
-        const double rho0_p = rho0_c / a0_3;
-        const double div_t0_p = (double)P[i].Particle_DivVel * (double)All.cf_a2inv
-                              + (is_comov ? 3.0 * (double)All.cf_hubble_a : 0.0);
-        const double rho1_p = (core_rho_end != nullptr)
-                            ? (core_rho_end[g] / a1_3)
-                            : (rho0_p * std::exp(-std::max(-ML_CR_MAX_NONSLAB_DIV, std::min(ML_CR_MAX_NONSLAB_DIV, div_t0_p * dt_w))));
-        /* Keep c_end.Density at All.cf_a3inv (a0^-3) epoch so c_end.Density * cf_a3inv == rho1_p! */
-        c_end.Density = (MyFloat)(rho1_p * a0_3);
-        c_end.InternalEnergy = (MyFloat)std::max((double)All.MinEgySpec,
-                                                 (double)CellP[i].InternalEnergy + loc_du_heat1[(size_t)g]);
-        const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1_p) / std::max(1.0e-30, rho0_p));
-        double du_h2 = 0.0, de_ad2 = 0.0;
-        if(!apply_local_cr_strang_halfstep(P[i], c_end, 0.5 * dt_w, rho_ratio_half, /*reverse_order=*/true,
-                                           ow.cr_e, ow.cr_n, ow.cr_f, nullptr, du_h2, de_ad2)) {
-            loc_strang2_bad = 1;
-        }
-        const double du_tot = loc_du_heat1[(size_t)g] + du_h2;
-        res_out.du_cr_heat[(size_t)g] = du_tot;
-        loc_de[1] += (double)P[i].Mass * du_tot;
-        loc_de[2] += loc_de_adiab1[(size_t)g] + de_ad2;
-        for(int b = 0; b < nb; b++) {
-            res_out.cr_e_new[(size_t)g * (size_t)nb + (size_t)b] = ow.cr_e[b];
-            res_out.cr_n_new[(size_t)g * (size_t)nb + (size_t)b] = ow.cr_n[b];
-            for(int d = 0; d < 3; d++) {
-                res_out.cr_f_new[((size_t)g * (size_t)nb + (size_t)b) * 3u + (size_t)d] = ow.cr_f[b][d];
-            }
-            loc_de[0] += (ow.cr_e[b] - loc_e_init[(size_t)g * (size_t)nb + (size_t)b]);
-        }
-    }
-
-    int glob_strang2_bad = 0;
-    MPI_Allreduce(&loc_strang2_bad, &glob_strang2_bad, 1, MPI_INT, MPI_SUM, comm);
-    if(glob_strang2_bad != 0) {
-        res_out = MlCrWindowResult{};
-        g_cr_stats.vetoes++;
-        g_cr_stats.last_veto_reason = ML_CR_VETO_STRANG2;
-        return false;
-    }
-
-    double glob_de[3] = {0.0, 0.0, 0.0};
-    MPI_Allreduce(loc_de, glob_de, 3, MPI_DOUBLE, MPI_SUM, comm);
-    res_out.dE_cr_loc     = loc_de[0];
-    res_out.dE_cr_glob    = glob_de[0];
-    res_out.dE_heat_glob  = glob_de[1];
-    res_out.dE_adiab_glob = glob_de[2];
-
-    g_cr_stats.last_veto_reason = ML_CR_VETO_NONE;
-    g_cr_stats.pcg_iters_tot += (uint64_t)hdr[1];
-    if(diag2[0] > g_cr_stats.max_rel_res_seen) { g_cr_stats.max_rel_res_seen = diag2[0]; }
-    g_cr_stats.eval_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return true;
+    return out;
 }
 
 bool ml_op_cr_prevalidate_commit(const int *p_idx, int ng,
@@ -1491,63 +853,13 @@ bool ml_op_cr_prevalidate_commit(const int *p_idx, int ng,
                                  double m_gas_committed_glob,
                                  const double *e_cr_committed_glob)
 {
-    if(!cr_res || !cr_res->valid) { return false; }
-    const int nb = N_CR_PARTICLE_BINS;
-    if(cr_res->n_local_gas != ng || cr_res->n_bins != nb ||
-       (int)cr_res->core_keys.size() != ng || (int)cr_res->du_cr_heat.size() != ng) {
-        return false;
-    }
-    for(int g = 0; g < ng; g++) {
-        const int i = p_idx[g];
-        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) { return false; }
-        const MlParticleKey &ek = cr_res->core_keys[(size_t)g];
-        if((uint64_t)P[i].ID != ek.id || (uint64_t)P[i].ID_child_number != ek.id_child ||
-           (uint64_t)P[i].ID_generation != ek.id_gen) {
-            return false;
-        }
-        if(!std::isfinite(cr_res->du_cr_heat[(size_t)g])) { return false; }
-        const int cc_slot = (cc_keys && n_cc_keys > 0 && cc_cell_e_glob)
-                          ? ml_ss_crosscut_key_find(cc_keys, n_cc_keys,
-                                                    (uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number, (uint64_t)P[i].ID_generation)
-                          : -1;
-        for(int b = 0; b < nb; b++) {
-            const double ev = cr_res->cr_e_new[(size_t)g * (size_t)nb + (size_t)b];
-            const double nv = cr_res->cr_n_new[(size_t)g * (size_t)nb + (size_t)b];
-            if(!std::isfinite(ev) || ev < 0.0 || !std::isfinite(nv) || nv < 0.0) { return false; }
-            if(cc_slot >= 0) {
-                const double dE = cc_cell_e_glob[(size_t)cc_slot * (size_t)nb + (size_t)b];
-                if(!std::isfinite(dE) || (ev + dE) < -1.0e-12 * std::max(ev, 1.0e-30)) { return false; }
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-                if(cc_cell_n_glob) {
-                    const double dN = cc_cell_n_glob[(size_t)cc_slot * (size_t)nb + (size_t)b];
-                    if(!std::isfinite(dN) || (nv + dN) < -1.0e-12 * std::max(nv, 1.0e-30)) { return false; }
-                }
-#endif
-            }
-            for(int d = 0; d < 3; d++) {
-                if(!std::isfinite(cr_res->cr_f_new[((size_t)g * (size_t)nb + (size_t)b) * 3u + (size_t)d])) {
-                    return false;
-                }
-            }
-        }
-    }
-    if(n_bins > 0 && cr_e_cross_bin_glob && e_cr_committed_glob) {
-        if(!(m_gas_committed_glob > 0.0)) {
-            for(int b = 0; b < n_bins; b++) {
-                if(cr_e_cross_bin_glob[b] != 0.0) { return false; }
-                if(cr_n_cross_bin_glob && cr_n_cross_bin_glob[b] != 0.0) { return false; }
-            }
-            return true;
-        }
-        for(int b = 0; b < n_bins; b++) {
-            if(!std::isfinite(cr_e_cross_bin_glob[b])) { return false; }
-            if(cr_n_cross_bin_glob && !std::isfinite(cr_n_cross_bin_glob[b])) { return false; }
-            if(cr_e_cross_bin_glob[b] < 0.0 && (-cr_e_cross_bin_glob[b]) > 0.99 * std::max(0.0, e_cr_committed_glob[b])) {
-                return false;
-            }
-        }
-    }
-    return true;
+    const auto ck = ml_cr_convert_cc_keys(cc_keys, n_cc_keys);
+    return cr_implicit_schur_prevalidate_commit(
+        p_idx, ng, cr_res, n_bins,
+        ck.empty() ? nullptr : ck.data(), (int)ck.size(),
+        cc_cell_e_glob, cc_cell_n_glob,
+        cr_e_cross_bin_glob, cr_n_cross_bin_glob,
+        m_gas_committed_glob, e_cr_committed_glob);
 }
 
 bool ml_op_cr_apply_window_commit(const int *p_idx, int ng,
@@ -1560,109 +872,13 @@ bool ml_op_cr_apply_window_commit(const int *p_idx, int ng,
                                   double m_gas_committed_glob,
                                   const double *e_cr_committed_glob)
 {
-    if(!ml_op_cr_prevalidate_commit(p_idx, ng, cr_res, N_CR_PARTICLE_BINS,
-                                    cc_keys, n_cc_keys, cc_cell_e_glob, cc_cell_n_glob,
-                                    cr_e_cross_bin_glob, cr_n_cross_bin_glob,
-                                    m_gas_committed_glob, e_cr_committed_glob)) {
-        return false;
-    }
-    const int nb = N_CR_PARTICLE_BINS;
-
-    for(int g = 0; g < ng; g++) {
-        const int i = p_idx[g];
-        for(int b = 0; b < nb; b++) {
-            const double e_val = cr_res->cr_e_new[(size_t)g * (size_t)nb + (size_t)b];
-            CellP[i].CosmicRayEnergy[b]     = (MyFloat)e_val;
-            CellP[i].CosmicRayEnergyPred[b] = (MyFloat)e_val;
-            CellP[i].DtCosmicRayEnergy[b]   = 0;
-#if defined(TRANSPORT_SUBCYCLE) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
-            CellP[i].DtCosmicRayEnergy_StreamingLoss[b] = 0;
-#endif
-            for(int d = 0; d < 3; d++) {
-                const double fv = cr_res->cr_f_new[((size_t)g * (size_t)nb + (size_t)b) * 3u + (size_t)d];
-                CellP[i].CosmicRayFlux[b][d]     = (MyFloat)fv;
-                CellP[i].CosmicRayFluxPred[b][d] = (MyFloat)fv;
-            }
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-            const double n_val = cr_res->cr_n_new[(size_t)g * (size_t)nb + (size_t)b];
-            CellP[i].CosmicRay_Number_in_Bin[b]   = (MyFloat)n_val;
-            CellP[i].DtCosmicRay_Number_in_Bin[b] = 0;
-#endif
-        }
-        /* Apply exact streaming gas heating conservatively */
-        const double du_h = cr_res->du_cr_heat[(size_t)g];
-        if(du_h > 0.0 && std::isfinite(du_h)) {
-            const double u_new = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy + du_h);
-            CellP[i].InternalEnergy     = (MyFloat)u_new;
-            CellP[i].InternalEnergyPred = (MyFloat)u_new;
-        }
-    }
-
-    /* Apply harvested cross-cut CR energy + number credits to exact owning boundary cells
-     * whenever key-slot arrays are available; fall back conservatively if unmapped. */
-    if(ng > 0 && cc_keys && n_cc_keys > 0 && cc_cell_e_glob) {
-        for(int g = 0; g < ng; g++) {
-            const int i = p_idx[g];
-            const int slot = ml_ss_crosscut_key_find(
-                cc_keys, n_cc_keys,
-                (uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number, (uint64_t)P[i].ID_generation);
-            if(slot < 0) { continue; }
-            for(int b = 0; b < nb; b++) {
-                const double dE = cc_cell_e_glob[(size_t)slot * (size_t)nb + (size_t)b];
-                if(dE != 0.0 && std::isfinite(dE)) {
-                    const double e_old = std::max(0.0, (double)CellP[i].CosmicRayEnergy[b]);
-                    const double e_new = std::max(0.0, e_old + dE);
-                    CellP[i].CosmicRayEnergy[b]     = (MyFloat)e_new;
-                    CellP[i].CosmicRayEnergyPred[b] = (MyFloat)e_new;
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-                    const double dN = cc_cell_n_glob ? cc_cell_n_glob[(size_t)slot * (size_t)nb + (size_t)b] : 0.0;
-                    const double n_old = std::max(0.0, (double)CellP[i].CosmicRay_Number_in_Bin[b]);
-                    double n_new = n_old;
-                    if(dN != 0.0 && std::isfinite(dN)) {
-                        n_new = std::max(0.0, n_old + dN);
-                    } else if(e_old > 0.0) {
-                        n_new = n_old * (e_new / e_old);
-                    } else {
-                        n_new = e_new / (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b);
-                    }
-                    CellP[i].CosmicRay_Number_in_Bin[b] = (MyFloat)n_new;
-#endif
-                }
-            }
-        }
-    } else if(cr_e_cross_bin_glob && e_cr_committed_glob && ng > 0) {
-        for(int b = 0; b < nb; b++) {
-            const double dE = cr_e_cross_bin_glob[b];
-            const double dN = cr_n_cross_bin_glob ? cr_n_cross_bin_glob[b] : 0.0;
-            if(dE == 0.0 || !std::isfinite(dE)) { continue; }
-            if(dE > 0.0 && m_gas_committed_glob > 0.0) {
-                const double inv_m = 1.0 / m_gas_committed_glob;
-                for(int g = 0; g < ng; g++) {
-                    const int i = p_idx[g];
-                    const double w_i = (double)P[i].Mass * inv_m;
-                    CellP[i].CosmicRayEnergy[b]     += (MyFloat)(dE * w_i);
-                    CellP[i].CosmicRayEnergyPred[b] += (MyFloat)(dE * w_i);
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-                    const double add_n = (dN > 0.0 && std::isfinite(dN))
-                                       ? (dN * w_i)
-                                       : ((dE * w_i) / (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b));
-                    CellP[i].CosmicRay_Number_in_Bin[b] += (MyFloat)add_n;
-#endif
-                }
-            } else if(dE < 0.0 && e_cr_committed_glob[b] > 0.0) {
-                const double fac = std::max(0.0, 1.0 + dE / e_cr_committed_glob[b]);
-                for(int g = 0; g < ng; g++) {
-                    const int i = p_idx[g];
-                    CellP[i].CosmicRayEnergy[b]     *= (MyFloat)fac;
-                    CellP[i].CosmicRayEnergyPred[b] *= (MyFloat)fac;
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-                    CellP[i].CosmicRay_Number_in_Bin[b] *= (MyFloat)fac;
-#endif
-                }
-            }
-        }
-    }
-    return true;
+    const auto ck = ml_cr_convert_cc_keys(cc_keys, n_cc_keys);
+    return cr_implicit_schur_apply_window_commit(
+        p_idx, ng, cr_res,
+        ck.empty() ? nullptr : ck.data(), (int)ck.size(),
+        cc_cell_e_glob, cc_cell_n_glob,
+        cr_e_cross_bin_glob, cr_n_cross_bin_glob,
+        m_gas_committed_glob, e_cr_committed_glob);
 }
 
 void ml_op_cr_replay_crosscut_recovery(const int *p_idx, int ng,
@@ -1671,35 +887,7 @@ void ml_op_cr_replay_crosscut_recovery(const int *p_idx, int ng,
                                        const double *cr_n_rec_glob,
                                        double m_gas_rec_glob)
 {
-    if(!cr_e_rec_glob || !(m_gas_rec_glob > 0.0) || ng <= 0 || n_bins <= 0) { return; }
-    const int nb = std::min(n_bins, (int)N_CR_PARTICLE_BINS);
-    const double inv_m = 1.0 / m_gas_rec_glob;
-    for(int b = 0; b < nb; b++) {
-        const double dE = cr_e_rec_glob[b];
-        const double dN = cr_n_rec_glob ? cr_n_rec_glob[b] : 0.0;
-        if(dE == 0.0 || !std::isfinite(dE)) { continue; }
-        for(int g = 0; g < ng; g++) {
-            const int i = p_idx[g];
-            if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) { continue; }
-            const double w_i   = (double)P[i].Mass * inv_m;
-            const double e_old = std::max(0.0, (double)CellP[i].CosmicRayEnergy[b]);
-            const double e_new = std::max(0.0, e_old + dE * w_i);
-            CellP[i].CosmicRayEnergy[b]     = (MyFloat)e_new;
-            CellP[i].CosmicRayEnergyPred[b] = (MyFloat)e_new;
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-            const double n_old = std::max(0.0, (double)CellP[i].CosmicRay_Number_in_Bin[b]);
-            double n_new = n_old;
-            if(dN != 0.0 && std::isfinite(dN)) {
-                n_new = std::max(0.0, n_old + dN * w_i);
-            } else if(e_old > 0.0) {
-                n_new = n_old * (e_new / e_old);
-            } else {
-                n_new = e_new / (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b);
-            }
-            CellP[i].CosmicRay_Number_in_Bin[b] = (MyFloat)n_new;
-#endif
-        }
-    }
+    cr_implicit_schur_replay_crosscut_recovery(p_idx, ng, n_bins, cr_e_rec_glob, cr_n_rec_glob, m_gas_rec_glob);
 }
 
 #endif /* ML_SUPERSTEP && COSMIC_RAY_FLUID && !GIZMO_ML_STANDALONE_TEST */
