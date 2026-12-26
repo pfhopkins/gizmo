@@ -158,6 +158,14 @@ void swept_volume_limiter_report(void)
         for(int k = 0; k < SWEPT_VOLUME_LIMITER_N; k++) {g_swept_volume_limiter_reported[k] = tot[k];}
     }
 }
+
+void swept_volume_limiter_free(void)
+{
+    if(g_swept_volume_limiter_counts) {
+        gizmo_gpu_free_shared(g_swept_volume_limiter_counts);
+        g_swept_volume_limiter_counts = NULL;
+    }
+}
 #endif
 
 void hydro_final_operations_and_cleanup(void)

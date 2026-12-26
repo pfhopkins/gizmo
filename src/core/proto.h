@@ -447,6 +447,7 @@ void refresh_eos_and_project(int i, int state_copies);
 #define SWEPT_VOLUME_LIMITER_N              3
 unsigned long long *swept_volume_limiter_counts(void);
 void swept_volume_limiter_report(void);
+void swept_volume_limiter_free(void);
 GIZMO_GPU_FUNCTION static inline void swept_volume_limiter_count(unsigned long long *counts, int which)
 {
     if(!counts) {return;}

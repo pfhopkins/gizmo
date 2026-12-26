@@ -2400,13 +2400,15 @@ void density(void)
                 v_scale = 1.0;
             }
             if (on_device) {
-                const struct particle_data *kp = P;
-                struct gas_cell_data *kc = CellP;
-                Kokkos::parallel_for("density_swept_vol_scale", Kokkos::RangePolicy<>(exec, 0, N_gas),
-                    KOKKOS_LAMBDA(const int i) {
-                        if (kp[i].Type == 0 && kp[i].Mass > 0 && kc[i].Volume_Target > 0) {kc[i].Volume_Target *= v_scale;}
-                    });
-                exec.fence("density_swept_vol_scale");
+                if (v_scale != 1.0) {
+                    const struct particle_data *kp = P;
+                    struct gas_cell_data *kc = CellP;
+                    Kokkos::parallel_for("density_swept_vol_scale", Kokkos::RangePolicy<>(exec, 0, N_gas),
+                        KOKKOS_LAMBDA(const int i) {
+                            if (kp[i].Type == 0 && kp[i].Mass > 0 && kc[i].Volume_Target > 0) {kc[i].Volume_Target *= v_scale;}
+                        });
+                    exec.fence("density_swept_vol_scale");
+                }
             } else {
             for (int i = 0; i < N_gas; i++) {
                 if (P[i].Type == 0 && P[i].Mass > 0 && CellP[i].Volume_Target > 0) {

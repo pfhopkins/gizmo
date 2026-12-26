@@ -226,14 +226,12 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                       const int *timebin_active,
                       const struct DriftKickTableView *tables,
                       const struct EosTableView *eos_tables,
-#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
-                      bool regular_closing_kick = false, unsigned long long *swept_volume_limiter_counts_ptr = NULL)
-#else
-                      bool regular_closing_kick = false)
-#endif
+                      bool regular_closing_kick = false,
+                      unsigned long long *swept_volume_limiter_counts_ptr = NULL)
 {
     (void)tcurrent;
     (void)regular_closing_kick;
+    (void)swept_volume_limiter_counts_ptr;
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if(CBE_INTEGRATOR_RAD_DOES_TYPE(pp[i].Type)) {
