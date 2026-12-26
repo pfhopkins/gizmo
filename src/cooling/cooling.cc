@@ -313,11 +313,15 @@ static double chimes_heating_rate_conversion(double density_cgs)
 }
 #endif
 COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr);
+COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int nonfatal_probe = 0);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt);
+COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt
+#ifdef RT_IMPLICIT_SCHUR_CORE
+    , int nonfatal_probe = 0, int *probe_failed_out = nullptr
+#endif
+);
 /* Functions moved to cooling_functions.h for cross-TU GPU callability:
    find_abundances_and_rates, convert_u_to_temp, convert_temp_to_u,
    return_local_gammamultiplier, return_uvb_shieldfac, ThermalProperties.
@@ -2145,8 +2149,10 @@ void cooling_parent_routine(void)
 
 /* subroutine which actually sends the particle data to the cooling routine and updates the entropies */
 COOLING_SOLVE_FUNCTION
-void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
+void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particle_data *pp, struct gas_cell_data *cell, int nonfatal_probe = 0, int *probe_failed_out = nullptr)
 {
+    (void)nonfatal_probe;
+    (void)probe_failed_out;
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     cell[i].CRShockCoolingPayment = 0.;
 #endif
@@ -2164,9 +2170,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         return;
     }
 #endif
-    double unew, dtime = get_particle_timestep_in_physical(i, pp), ne_in, ne_out;
+    double unew, dtime = (dtime_override >= 0.0) ? dtime_override : get_particle_timestep_in_physical(i, pp), ne_in, ne_out;
 #ifdef TRANSPORT_SUBCYCLE_COOLING
-    dtime *= All.Transport_Subcycle_dt_fraction; /* cooling is called N times in the subcycle loop, each with dt/N */
+    if(dtime_override < 0.0) {dtime *= All.Transport_Subcycle_dt_fraction;} /* cooling is called N times in the subcycle loop, each with dt/N */
 #endif
 
     if((dtime>0)&&(cell[i].Mass>0)&&(pp[i].Type==0))  // upon start-up, need to protect against dt==0 //
@@ -2198,8 +2204,22 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         for(k=0;k<N_RT_FREQ_BINS;k++) {cell[i].Lambda_RadiativeCooling_toRHDBins[k]=0;} // zero these out before cooling subroutine
 #endif
 
+#ifdef RT_IMPLICIT_SCHUR_CORE
+        if(nonfatal_probe && (!isfinite((double)cell[i].InternalEnergy) || !((double)cell[i].InternalEnergy > 0.0) ||
+                              !isfinite((double)cell[i].Density) || !((double)cell[i].Density > 0.0))) {
+            if(probe_failed_out) {*probe_failed_out = 1;}
+            return;
+        }
+#endif
 #ifdef COOL_MOLECFRAC_NONEQM
-        update_explicit_molecular_fraction(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+        update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, nullptr
+#ifdef RT_IMPLICIT_SCHUR_CORE
+            , nonfatal_probe, probe_failed_out
+#endif
+        ); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+#ifdef RT_IMPLICIT_SCHUR_CORE
+        if(nonfatal_probe && probe_failed_out && *probe_failed_out) {return;}
+#endif
 #endif
 
 #ifndef COOLING_OPERATOR_SPLIT
@@ -2281,7 +2301,11 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
         struct CoolingFinalState docooling_state;
-        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state);
+        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state, nonfatal_probe);
+        if(nonfatal_probe && (!(unew >= 0.0) || !isfinite(unew))) {
+            if(probe_failed_out) {*probe_failed_out = 1;}
+            return;
+        }
         const double u_after_docooling = unew;
 #if defined(GALSF_EFFECTIVE_EQS) || defined(TWO_TEMPERATURE_PLASMA)
         docooling_state.valid = 0;
@@ -2477,7 +2501,11 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                  && docooling_state.temperature > 0.0
                  && isfinite(docooling_state.temperature))
                 ? &docooling_state : nullptr;
-            update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+            update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt
+#ifdef RT_IMPLICIT_SCHUR_CORE
+                , nonfatal_probe, probe_failed_out
+#endif
+            ); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
         }
 #endif
         
@@ -2507,6 +2535,12 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                               dtime*UNIT_TIME_IN_CGS, pp, cell);
 #endif
     } // closes if((dt>0)&&(cell[i].Mass>0)&&(pp[i].Type==0)) check
+}
+
+COOLING_SOLVE_FUNCTION
+void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    do_the_cooling_for_particle_dt(i, -1.0, pp, cell);
 }
 
 
@@ -2558,8 +2592,9 @@ static COOLING_NOINLINE_FUNCTION double CoolingRateFromU_cached(double u, double
  * Arguments are passed in code units, density is proper density.
  */
 COOLING_SOLVE_FUNCTION
-double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out)
+double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int nonfatal_probe)
 {
+    (void)nonfatal_probe;
     double u, du; u=0; du=0;
     if(final_state_out) { final_state_out->valid = 0; }
     if(rho <= 0 || dt == 0) {return DMAX(u,All.MinEgySpec);}
@@ -2892,6 +2927,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     else {
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
             if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
+#ifdef RT_IMPLICIT_SCHUR_CORE
+                if(nonfatal_probe) {return -1.0;}
+#endif
                 PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
                 endrun(10);
                 return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
@@ -2916,6 +2954,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 
             /* crash condition */
             if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
+#ifdef RT_IMPLICIT_SCHUR_CORE
+                if(nonfatal_probe) {return -1.0;}
+#endif
                 if(!gizmo_gpu_device_has_error()) {
                     printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
                 }
@@ -4297,7 +4338,11 @@ static KOKKOS_INLINE_FUNCTION double cooling_log_interp_pos(double f0, double a,
 
 /* subroutine to update the molecular fraction using our implicit solver for a simple --single-species-- network (just H2) */
 COOLING_NOINLINE_FUNCTION
-static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt)
+static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt
+#ifdef RT_IMPLICIT_SCHUR_CORE
+    , int nonfatal_probe, int *probe_failed_out
+#endif
+)
 {
     if(dtime_cgs <= 0) {return;}
 #ifdef COOL_MOLECFRAC_NONEQM
@@ -4502,6 +4547,12 @@ static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, str
         }
 
         if(!isfinite(root_x_a) || !isfinite(root_x_b) || !isfinite(root_f_a) || !isfinite(root_f_b)) {
+#ifdef RT_IMPLICIT_SCHUR_CORE
+            if(nonfatal_probe) {
+                if(probe_failed_out) {*probe_failed_out = 1;}
+                return;
+            }
+#endif
             PRINT_WARNING("ERROR: Non-finite endpoints in H_2 molecular fraction solver for particle %lld (x_a=%g x_b=%g f_a=%g f_b=%g)\n",
                           (long long)(long long)i, root_x_a, root_x_b, root_f_a, root_f_b);
             endrun(234528);
@@ -8707,3 +8758,82 @@ int transport_substep_kick_prepare_round(int, int, int, const struct transport_s
 #else
 extern "C" int transport_substep_kick_pool_trim_if_idle(void) {return 0;}
 #endif /* TRANSPORT_SUBCYCLE */
+
+#if defined(COOLING) && defined(RT_IMPLICIT_SCHUR_CORE)
+/* Device-resident scratch batch entry point calling native do_the_cooling_for_particle_dt()
+ * on DefaultExecutionSpace (CUDA/HIP/OpenMP-CPU, single owning TU cooling.cc).
+ * Host-library chemistry models (COOLING_SOLVE_IN_HOST_LIBRARY: CHIMES / COOL_GRACKLE /
+ * SGCHEM_ACTS_ON_GAS) index external per-particle arrays outside CellP[] and decline cleanly.
+ * When allow_nonfatal_probe == false (standalone classical mode), cooling errors use native
+ * fail-closed endrun() behavior; when true (unit/probe), errors return false via d_fail_flag
+ * without setting sticky device errors. */
+bool rt_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                       struct gas_cell_data *d_C_sub, const double *d_dt_phys,
+                                       int *d_fail_flag, bool allow_nonfatal_probe)
+{
+#ifdef COOLING_SOLVE_IN_HOST_LIBRARY
+    (void)n_cells; (void)d_P_sub; (void)d_C_sub; (void)d_dt_phys; (void)d_fail_flag; (void)allow_nonfatal_probe;
+    return false;
+#else
+    if(n_cells <= 0) {return true;}
+    if(!d_P_sub || !d_C_sub || !d_dt_phys || !d_fail_flag) {return false;}
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+    /* find_abundances_and_rates_impl() and dust_dE_cooling_make_cell_invariants() read
+     * get_particle_timestep_in_physical(i, pp) * All.Transport_Subcycle_dt_fraction.
+     * Hold Transport_Subcycle_dt_fraction = 1.0 and temporarily set scratch d_P_sub[i].dt_step
+     * to match d_dt_phys[i] so non-equilibrium ionization and dust invariants integrate over
+     * the exact macro-step d_dt_phys[i] rather than dt_hydro / Transport_Subcycle_N. */
+    const double saved_tsub_frac = All.Transport_Subcycle_dt_fraction;
+    const bool changed_tsub_frac = (saved_tsub_frac != 1.0);
+    if(changed_tsub_frac) {
+        All.Transport_Subcycle_dt_fraction = 1.0;
+        gizmo_gpu_sync_all();
+    } else {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    }
+#else
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+#endif
+    const int probe_flag = allow_nonfatal_probe ? 1 : 0;
+    int zero = 0, any_fail = 0;
+    bool caught = false;
+    try {
+        Kokkos::View<int*, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> df(d_fail_flag, 1);
+        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hz(&zero, 1);
+        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hf(&any_fail, 1);
+        Kokkos::deep_copy(df, hz);
+        Kokkos::parallel_for("rt_cool_scratch_dev",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_cells),
+            KOKKOS_LAMBDA(const int i) {
+                if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {return;}
+                const integertime saved_dt_step = d_P_sub[i].dt_step;
+                const double dt_unit = unit_integertime_in_physical(i, d_P_sub);
+                if(dt_unit > 0.0 && isfinite(d_dt_phys[i])) {
+                    const double ti_d = d_dt_phys[i] / dt_unit;
+                    if(isfinite(ti_d) && ti_d >= 1.0 && ti_d < (double)TIMEBASE) {
+                        d_P_sub[i].dt_step = (integertime)(ti_d + 0.5);
+                    } else {
+                        d_fail_flag[0] = 1;
+                        return;
+                    }
+                }
+                int cell_fail = 0;
+                do_the_cooling_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub, probe_flag, &cell_fail);
+                d_P_sub[i].dt_step = saved_dt_step;
+                if(cell_fail) {d_fail_flag[0] = 1;}
+            });
+        Kokkos::deep_copy(hf, df);
+    } catch(...) {
+        caught = true;
+    }
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+    if(changed_tsub_frac) {
+        All.Transport_Subcycle_dt_fraction = saved_tsub_frac;
+        gizmo_gpu_sync_all();
+    }
+#endif
+    if(caught) {return false;}
+    return (any_fail == 0) && !gizmo_gpu_device_has_error();
+#endif
+}
+#endif /* COOLING && RT_IMPLICIT_SCHUR_CORE */

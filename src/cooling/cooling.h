@@ -1,3 +1,4 @@
+#pragma once
 #ifndef INLINE_FUNC
 #ifdef INLINE
 #define INLINE_FUNC inline
@@ -38,4 +39,13 @@ void   IonizeParamsTable(void);
 void   MakeCoolingTable(void);
 void   ReadIonizeParams(const char *fname);
 void   SetZeroIonization(void);
+#endif
+#if defined(CHIMES) || defined(COOL_GRACKLE) || defined(SGCHEM_ACTS_ON_GAS)
+#define COOLING_SOLVE_IN_HOST_LIBRARY
+#endif
+
+#if defined(COOLING) && defined(RT_IMPLICIT_SCHUR_CORE)
+bool   rt_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                         struct gas_cell_data *d_C_sub, const double *d_dt_phys,
+                                         int *d_fail_flag, bool allow_nonfatal_probe = true);
 #endif

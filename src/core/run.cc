@@ -20,6 +20,9 @@
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
 #include "../solids/grain_promotion.h"
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+#include "../radiation/rt_implicit_schur.h"
+#endif
 
 
 /*! \file run.c
@@ -886,8 +889,8 @@ void calculate_non_standard_physics(void)
     }
 #endif
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-    rt_update_chemistry(); /* the ionization states, when no cooling chemistry evolves them (none, or grackle's tables). with subcycled cooling it runs in the sub-steps instead, below */
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) && !(defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION))
+    rt_update_chemistry(); /* the ionization states, when no cooling chemistry evolves them (none, or grackle's tables). with subcycled cooling or standalone implicit Schur (without per-direction photoion) it runs in the subcycle block below */
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     if(Flag_FullStep) {rt_write_chemistry_stats();}
 #endif
@@ -900,6 +903,29 @@ void calculate_non_standard_physics(void)
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+    bool rt_implicit_did_cooling = false;
+    bool rt_implicit_did_step = rt_implicit_try_transport_subcycle_step(&rt_implicit_did_cooling);
+    if(rt_implicit_did_step) {
+        /* Release any hydro ghost pool kept alive for TRANSPORT_SUBCYCLE before
+         * rt_source_injection() / star_formation_parent_routine() mutate local layout. */
+        transport_subcycle_finish_topology();
+        cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && defined(OUTPUT_ADDITIONAL_RUNINFO)
+        if(Flag_FullStep) {rt_write_chemistry_stats();}
+#endif
+    }
+#else
+    const bool rt_implicit_did_step = false;
+#endif
+    if(!rt_implicit_did_step) {
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+    rt_update_chemistry(); /* standalone implicit Schur declined this step; run native chemistry before subcycle topology build */
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+    if(Flag_FullStep) {rt_write_chemistry_stats();}
+#endif
+    cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+#endif
     /* Build the topology the subcycle consumes (active list + gas ghost pool +
        shared symmetric CSR) — AFTER sink accretion / wind spawning / rearrange
        and the RT block above, so nothing mutates the particle array or the
@@ -978,6 +1004,7 @@ void calculate_non_standard_physics(void)
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     cpu_charge(CPU_COOLINGSFR, measure_time());
 #endif
+    } /* end if(!rt_implicit_did_step) */
 #endif
 
 #ifdef NUCLEAR_NETWORK
@@ -986,8 +1013,13 @@ void calculate_non_standard_physics(void)
 #endif
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+    if(!rt_implicit_did_cooling)
+#endif
+    {
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
+    }
 #endif
 #ifdef COOL_DISK_BETA
     disk_betacool_parent_routine(); // simple beta-cooling for disk problems (mutually exclusive with COOLING) //

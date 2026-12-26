@@ -23,6 +23,9 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+#include "../radiation/rt_implicit_schur.h"
+#endif
 #include "../system/mpi_allgatherv_chunked.h"
 /* Kokkos lifecycle wrappers declared in proto.h, defined in cooling/cooling.cc */
 
@@ -263,6 +266,9 @@ int main(int argc, char **argv)
   mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
 #if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
   swept_volume_limiter_free();    /* Kokkos shared space: before Kokkos is finalised */
+#endif
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+  rt_implicit_schur_finalize();
 #endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
   single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */

@@ -2807,6 +2807,7 @@ Flags governing the radiation pressure terms (photon momentum transfer to gas), 
 #TRANSPORT_SUBCYCLE_COOLING             # also subcycle cooling within the transport subcycle loop (otherwise cooling runs once per hydro step)
 #TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS   # recompute the cosmic-ray and radiation gradients before every transport subcycle (otherwise they are held from the start of the hydro step)
 #TRANSPORT_SUBCYCLE_PER_CELL_LEVELS     # each cell takes only the transport subcycles its own (and its neighbours') transport timestep needs, instead of every cell taking all of them
+#RT_IMPLICIT_SCHUR                      # GPU-resident implicit multi-group M1 Schur-PCG transport & Strang-split coupled RT-thermo solver (compact active sets <= 32768 gas cells under TRANSPORT_SUBCYCLE, falling back seamlessly to native subcycling on larger or mixed-timestep steps)
 ############################################################################################################################
 ```
 
