@@ -604,6 +604,10 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
 
     const auto t0 = std::chrono::steady_clock::now();
     int sub_ok = 1;
+    int pushed_ho = 0;
+    uint64_t pushed_htok = 0ULL;
+    int pushed_cnt = 0;
+    std::vector<double> pushed_recs;
     if(ThisTask == 0) {
         MlDagSlotStatus dst{};
         if(ml_engine_dag_get_slot_status(g_ml_rt_ctx.op_id, 0, dst) && dst.chain_running) {
@@ -693,10 +697,36 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
                     auto &sl = g_ml_rt_ctx.holdout_ring[htok % (uint64_t)MlOpRtCtx::HOLDOUT_RING_SZ];
                     sl.token = htok;
                     sl.cnt   = ho_cnt;
-                    sl.recs  = std::move(ho_recs);
+                    sl.recs  = ho_recs;
                     g_ml_rt_ctx.stat_async_submits++;
+                    pushed_ho   = 1;
+                    pushed_htok = htok;
+                    pushed_cnt  = ho_cnt;
+                    pushed_recs = std::move(ho_recs);
                 }
             }
+        }
+    }
+    /* Keep generation-bound holdout ring & token counter rank-identical across all MPI ranks so
+     * GMLB restart trailer digests match identically across ranks and warm-start survives restart! */
+    uint64_t sync_u64[4] = {
+        (uint64_t)(pushed_ho ? 1 : 0),
+        g_ml_rt_ctx.next_holdout_tok,
+        pushed_htok,
+        (uint64_t)(pushed_cnt > 0 ? pushed_cnt : 0)
+    };
+    MPI_Bcast(&sub_ok, 1, MPI_INT, 0, comm);
+    MPI_Bcast(sync_u64, 4, MPI_UINT64_T, 0, comm);
+    g_ml_rt_ctx.next_holdout_tok = sync_u64[1];
+    if(sync_u64[0] != 0ULL && sync_u64[3] > 0ULL) {
+        const size_t n_dbl = (size_t)sync_u64[3] * (size_t)(ML_RT_NN_IN + ML_RT_NN_OUT + 1);
+        if(ThisTask != 0) {pushed_recs.resize(n_dbl);}
+        MPI_Bcast(pushed_recs.data(), (int)n_dbl, MPI_DOUBLE, 0, comm);
+        if(ThisTask != 0) {
+            auto &sl = g_ml_rt_ctx.holdout_ring[sync_u64[2] % (uint64_t)MlOpRtCtx::HOLDOUT_RING_SZ];
+            sl.token = sync_u64[2];
+            sl.cnt   = (int)sync_u64[3];
+            sl.recs  = std::move(pushed_recs);
         }
     }
     g_ml_rt_ctx.stat_train_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -925,6 +955,78 @@ void ml_op_rt_reset_published(void)
     g_ml_rt_ctx.verified_gen   = 0ULL;
     g_ml_rt_ctx.rejected_gen   = 0ULL;
     g_ml_rt_ctx.windows_seen   = 0;
+}
+
+bool ml_op_rt_serialize_restart_blob(std::vector<uint8_t> &out)
+{
+    out.clear();
+    auto push_raw = [&](const void *p, size_t n) {
+        const uint8_t *b = static_cast<const uint8_t *>(p);
+        out.insert(out.end(), b, b + n);
+    };
+    const uint32_t ver     = 1u;
+    const uint32_t ring_sz = (uint32_t)MlOpRtCtx::HOLDOUT_RING_SZ;
+    const uint32_t rec_w   = (uint32_t)(ML_RT_NN_IN + ML_RT_NN_OUT + 1);
+    push_raw(&ver, sizeof(ver));
+    push_raw(&ring_sz, sizeof(ring_sz));
+    push_raw(&rec_w, sizeof(rec_w));
+    push_raw(&g_ml_rt_ctx.next_holdout_tok, sizeof(uint64_t));
+    push_raw(&g_ml_rt_ctx.rejected_gen, sizeof(uint64_t));
+    for(int s = 0; s < MlOpRtCtx::HOLDOUT_RING_SZ; s++) {
+        const auto &sl = g_ml_rt_ctx.holdout_ring[s];
+        const uint32_t cnt = (sl.cnt > 0 && sl.recs.size() == (size_t)sl.cnt * (size_t)rec_w)
+                                 ? (uint32_t)sl.cnt : 0u;
+        const uint64_t tok = (cnt > 0u) ? sl.token : 0ULL;
+        push_raw(&tok, sizeof(tok));
+        push_raw(&cnt, sizeof(cnt));
+        if(cnt > 0u) {
+            push_raw(sl.recs.data(), (size_t)cnt * (size_t)rec_w * sizeof(double));
+        }
+    }
+    return true;
+}
+
+bool ml_op_rt_restore_restart_blob(const uint8_t *data, size_t len)
+{
+    if(!data || len < 3u * sizeof(uint32_t) + 2u * sizeof(uint64_t)) {return false;}
+    size_t off = 0u;
+    auto pop_raw = [&](void *dst, size_t n) -> bool {
+        if(off + n > len) {return false;}
+        std::memcpy(dst, data + off, n);
+        off += n;
+        return true;
+    };
+    uint32_t ver = 0u, ring_sz = 0u, rec_w = 0u;
+    uint64_t next_tok = 1ULL, rej_gen = 0ULL;
+    if(!pop_raw(&ver, sizeof(ver)) || !pop_raw(&ring_sz, sizeof(ring_sz)) || !pop_raw(&rec_w, sizeof(rec_w)) ||
+       !pop_raw(&next_tok, sizeof(next_tok)) || !pop_raw(&rej_gen, sizeof(rej_gen))) {return false;}
+    const uint32_t exp_rec_w = (uint32_t)(ML_RT_NN_IN + ML_RT_NN_OUT + 1);
+    if(ver != 1u || ring_sz != (uint32_t)MlOpRtCtx::HOLDOUT_RING_SZ || rec_w != exp_rec_w || next_tok == 0ULL) {
+        return false;
+    }
+    MlOpRtCtx::HoldoutSlot tmp_ring[MlOpRtCtx::HOLDOUT_RING_SZ];
+    for(uint32_t s = 0u; s < ring_sz; s++) {
+        uint64_t tok = 0ULL;
+        uint32_t cnt = 0u;
+        if(!pop_raw(&tok, sizeof(tok)) || !pop_raw(&cnt, sizeof(cnt))) {return false;}
+        if(cnt > (uint32_t)ML_RT_MAX_TEACH) {return false;}
+        tmp_ring[s].token = tok;
+        tmp_ring[s].cnt   = (int)cnt;
+        if(cnt > 0u) {
+            const size_t n_dbl = (size_t)cnt * (size_t)rec_w;
+            tmp_ring[s].recs.resize(n_dbl);
+            if(!pop_raw(tmp_ring[s].recs.data(), n_dbl * sizeof(double))) {return false;}
+            for(double v : tmp_ring[s].recs) {if(!std::isfinite(v)) {return false;}}
+        }
+    }
+    if(off != len) {return false;}
+    g_ml_rt_ctx.next_holdout_tok = next_tok;
+    g_ml_rt_ctx.verified_gen     = 0ULL; /* re-run exact held-out RMSE gate against persisted holdout rows */
+    g_ml_rt_ctx.rejected_gen     = rej_gen;
+    for(int s = 0; s < MlOpRtCtx::HOLDOUT_RING_SZ; s++) {
+        g_ml_rt_ctx.holdout_ring[s] = std::move(tmp_ring[s]);
+    }
+    return true;
 }
 
 void ml_op_rt_finalize(void)

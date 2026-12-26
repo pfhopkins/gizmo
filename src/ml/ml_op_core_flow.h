@@ -57,9 +57,12 @@ struct MlCfMemberState {
     double mass      = 0.0;
     double rho       = 0.0;
     double u         = 0.0;
-    double h         = 0.0;
-    double eps_grav  = 0.0; /* Plummer-equivalent gravity softening; <=0 falls back to h in kernels (cf_build_member_state sets ForceSoftening_KernelRadius/2.8) */
-    double dtu_hyd   = 0.0;
+    double h             = 0.0;
+    double h_kernel      = 0.0; /* raw P[i].KernelRadius for gas (used with h_soft_floor for endpoint AGS softening) */
+    double h_soft_floor  = 0.0; /* native All.ForceSoftening[ptype] softening kernel floor */
+    double eps_grav      = 0.0; /* Plummer-equivalent gravity softening; <=0 falls back to h in kernels (cf_build_member_state sets ForceSoftening_KernelRadius/2.8) */
+    double dtu_hyd       = 0.0; /* per-cell hydro thermal rate (entropy-switched when ENERGY_ENTROPY_SWITCH_IS_ACTIVE) */
+    double dtu_hyd_raw   = 0.0; /* raw conservative MFM hydro energy rate (exact Gauss-divergence telescoping boundary flux) */
     double cs        = 0.0;
     double ne            = 0.0;
     double fmol_h2       = -1.0; /* opening MolecularMassFraction when COOL_MOLECFRAC_NONEQM active */
@@ -73,6 +76,30 @@ struct MlCfMemberState {
     int    is_gas        = 0;
     int    is_bndry  = 0; /* 1 if gas member sits within exterior hydro kernel + edge-drift reach of membership sphere (copied POD struct, not raw P[]) */
 };
+
+/* Shared endpoint gas KernelRadius update (SSOT between commit and gravitational work gate). */
+static KOKKOS_INLINE_FUNCTION double ml_cf_evolved_kernel_radius(double h0, double rho0, double rho1)
+{
+    if(!(h0 > 0.0) || !(rho0 > 1.0e-30) || !(rho1 > 1.0e-30)) {return h0;}
+    const double s  = cbrt(rho0 / rho1);
+    const double sc = (s < 0.5) ? 0.5 : ((s > 2.0) ? 2.0 : s);
+    return h0 * sc;
+}
+
+/* Shared endpoint gravitational softening kernel radius (SSOT matching cf_write_evolved_member_state
+ * + native grav_target_select_soft_and_zeta: soft = max(evolved KernelRadius, All.ForceSoftening[ptype])). */
+static KOKKOS_INLINE_FUNCTION double ml_cf_evolved_grav_soft_kernel(const MlCfMemberState &m, double rho1_opt)
+{
+    const double hi0 = (m.h > 1.0e-6) ? m.h : 1.0e-6;
+    const double hg0 = 2.8 * ((m.eps_grav > 0.0) ? m.eps_grav : hi0);
+    if(m.is_gas && m.ags_zeta_mask != 0 && rho1_opt > 1.0e-30 && m.rho > 1.0e-30) {
+        const double hk0 = (m.h_kernel > 0.0) ? m.h_kernel : hg0;
+        const double hk1 = ml_cf_evolved_kernel_radius(hk0, m.rho, rho1_opt);
+        const double flr = (m.h_soft_floor > 0.0) ? m.h_soft_floor : 0.0;
+        return (hk1 > flr) ? hk1 : flr;
+    }
+    return hg0;
+}
 
 /* Shared member length scale (SSOT for tau_dyn, feature scaling, and OOD position cap):
  * Gas always uses its particle size h; collisionless members with h=0 fall back to the

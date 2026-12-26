@@ -55,7 +55,7 @@
 #include "ml_superstep.h"
 #include "ml_superstep_mp.h"
 #if defined(ML_SUPERSTEP) && !defined(GIZMO_ML_STANDALONE_TEST)
-namespace { double ss_lookup_pre_cool_hydro_dtu(int i); }
+namespace { double ss_lookup_pre_cool_hydro_dtu(int i); double ss_lookup_pre_cool_hydro_dtu_raw(int i); }
 #endif
 #include "ml_superstep_multipocket.h"
 
@@ -306,6 +306,7 @@ struct MlSsLiveCtx
     double                   rec_v_c_s[3]         = {0.0, 0.0, 0.0};
     std::vector<double>      rec_du_cool_local;
     std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu;
+    std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu_raw;
     MlSsPot3dShells          mp_gas_state{};
     MlSsMonopoleSpline       open_gas_sp{};
     ml_ss_mp::RefinementCohortTracker ref_tracker{};
@@ -674,16 +675,23 @@ static void ss_capture_pre_cool_hydro_dtu(void)
     const int n_act = (int)ActiveParticleList.size();
     if(n_act <= 0) {return;}
     const size_t cap_max = (size_t)std::max(1024, 2 * std::max(1, NumPart));
-    if(g_ss_ctx.cached_hydro_dtu.size() > cap_max) {g_ss_ctx.cached_hydro_dtu.clear();}
+    if(g_ss_ctx.cached_hydro_dtu.size() > cap_max) {
+        g_ss_ctx.cached_hydro_dtu.clear();
+        g_ss_ctx.cached_hydro_dtu_raw.clear();
+    }
     for(int a = 0; a < n_act; a++) {
         const int i = ActiveParticleList[(size_t)a];
         if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+        const MlParticleKey key = make_particle_key(i);
+        const double dtu_raw = std::isfinite((double)CellP[i].DtInternalEnergy)
+                                   ? (double)CellP[i].DtInternalEnergy : 0.0;
         const double ga[3] = {(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
         const double dtu = ss_apply_native_entropy_switch_dtu(
-            i, (double)CellP[i].DtInternalEnergy, ga, (double)P[i].Particle_DivVel,
+            i, dtu_raw, ga, (double)P[i].Particle_DivVel,
             (double)CellP[i].InternalEnergy, (double)CellP[i].Pressure,
             (double)CellP[i].Density, (double)CellP[i].Gamma, (double)CellP[i].InternalEnergyPred);
-        g_ss_ctx.cached_hydro_dtu[make_particle_key(i)] = dtu;
+        g_ss_ctx.cached_hydro_dtu[key]     = dtu;
+        g_ss_ctx.cached_hydro_dtu_raw[key] = dtu_raw;
     }
 }
 
@@ -714,6 +722,26 @@ double ss_lookup_pre_cool_hydro_dtu(int i)
             (double)CellP[i].Density, (double)CellP[i].Gamma, (double)CellP[i].InternalEnergyPred);
     }
     return 0.0;
+#endif
+}
+
+/* Raw conservative pre-cooling MFM hydro DtInternalEnergy (WITHOUT ENERGY_ENTROPY_SWITCH substitution):
+ * used strictly for exact Gauss-divergence telescoping boundary energy accounting across Omega x Omega,
+ * where interior MFM face energy fluxes cancel only in the raw conservative total-energy form! */
+double ss_lookup_pre_cool_hydro_dtu_raw(int i)
+{
+    if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
+    if(!g_ss_ctx.cached_hydro_dtu_raw.empty()) {
+        auto it = g_ss_ctx.cached_hydro_dtu_raw.find(make_particle_key(i));
+        if(it != g_ss_ctx.cached_hydro_dtu_raw.end() && std::isfinite(it->second)) {
+            return it->second;
+        }
+    }
+#if defined(COOLING) && !defined(COOL_DISK_BETA)
+    return ss_lookup_pre_cool_hydro_dtu(i);
+#else
+    const double live_raw = (double)CellP[i].DtInternalEnergy;
+    return std::isfinite(live_raw) ? live_raw : 0.0;
 #endif
 }
 
@@ -10976,6 +11004,7 @@ void ml_superstep_after_domain_decomp(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     /* Migration-aware bounded pre-cooling cache cleanup (P1-2) & full-particle scratch presize */
     g_ss_ctx.cached_hydro_dtu.clear();
+    g_ss_ctx.cached_hydro_dtu_raw.clear();
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         ss_presize_act_bin_scratch();
         ml_ss_mp_coord::cf_presize_pocket_masks();

@@ -929,7 +929,7 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             F_bndry[0] += m * mi.a_hyd[0];
             F_bndry[1] += m * mi.a_hyd[1];
             F_bndry[2] += m * mi.a_hyd[2];
-            E_bndry_rate += m * (mi.a_hyd[0]*vrx + mi.a_hyd[1]*vry + mi.a_hyd[2]*vrz + mi.dtu_hyd);
+            E_bndry_rate += m * (mi.a_hyd[0]*vrx + mi.a_hyd[1]*vry + mi.a_hyd[2]*vrz + mi.dtu_hyd_raw);
         }
     }
     const double M_b_eff = use_bndry_subset ? M_bndry : M_gas;
@@ -1336,15 +1336,8 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
     auto h_h1  = Kokkos::create_mirror_view(d_h1);
     for(int i = 0; i < n; i++) {
         h_mem(i) = all_mem[(size_t)i];
-        const double hi0 = std::max(1.0e-6, all_mem[(size_t)i].h);
-        const double hg0 = 2.8 * ((all_mem[(size_t)i].eps_grav > 0.0) ? all_mem[(size_t)i].eps_grav : hi0);
-        double hg1 = hg0;
-        if(rho1_opt && (int)rho1_opt->size() == n && all_mem[(size_t)i].is_gas && all_mem[(size_t)i].ags_zeta_mask != 0) {
-            const double r0 = std::max(1.0e-30, all_mem[(size_t)i].rho);
-            const double r1 = std::max(1.0e-30, (*rho1_opt)[(size_t)i]);
-            hg1 = hg0 * std::cbrt(std::max(0.1, std::min(10.0, r0 / r1)));
-        }
-        h_h1(i) = hg1;
+        const double rho1_i = (rho1_opt && (int)rho1_opt->size() == n) ? (*rho1_opt)[(size_t)i] : 0.0;
+        h_h1(i) = ml_cf_evolved_grav_soft_kernel(all_mem[(size_t)i], rho1_i);
         for(int d = 0; d < 3; d++) {
             h_r0(i, d) = r0_com[(size_t)i*3u + (size_t)d];
             h_r1(i, d) = r1_com[(size_t)i*3u + (size_t)d];
@@ -1444,10 +1437,11 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                 const double dLz = m_i * (x0 * aey - y0 * aex) * dt_w;
                 if(has_bndry_collar && mi.is_gas != 0) {
                     /* Exact MFM Gauss-divergence telescoping across all interior faces in Omega x Omega:
-                     * sum_i m_i * (a_hyd.(v-v_com) + dtu_hyd) == exact COM-frame external boundary power
-                     * regardless of MFM face orientation (since F_E,ij == -F_E,ji and F_p,ij == -F_p,ji). */
+                     * sum_i m_i * (a_hyd.(v-v_com) + dtu_hyd_raw) == exact COM-frame external boundary power
+                     * regardless of MFM face orientation (uses raw conservative DtInternalEnergy, never
+                     * entropy-switched -(P/rho)*div(v), since interior F_E,ij == -F_E,ji cancels only in raw form). */
                     const double vrx = mi.v[0] - vc0, vry = mi.v[1] - vc1, vrz = mi.v[2] - vc2;
-                    w_ext += m_i * (mi.a_hyd[0]*vrx + mi.a_hyd[1]*vry + mi.a_hyd[2]*vrz + mi.dtu_hyd) * dt_w;
+                    w_ext += m_i * (mi.a_hyd[0]*vrx + mi.a_hyd[1]*vry + mi.a_hyd[2]*vrz + mi.dtu_hyd_raw) * dt_w;
                 }
                 wt_acc.w     += (-pa.dphi) + w_ext;
                 wt_acc.dL[0] += dLx;
@@ -2630,7 +2624,8 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             s.a_hyd[0] =  0.40 * s.x[0] + 0.05;
             s.a_hyd[1] =  0.30 * s.x[1] - 0.04;
             s.a_hyd[2] = -0.20 * s.x[2] + 0.03;
-            s.dtu_hyd  =  18.0; /* boundary PdV work > 2.5% of E_ref */
+            s.dtu_hyd     =  18.0; /* boundary PdV work > 2.5% of E_ref */
+            s.dtu_hyd_raw =  18.0;
             all_sg[(size_t)i] = s;
         }
         double xm[3] = {0,0,0}, vm[3] = {0,0,0};
@@ -2712,7 +2707,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 if(m_sg.has_bndry_collar && mi.is_gas) {
                     we += mi.mass * (mi.a_hyd[0]*(mi.v[0] - m_sg.v_com[0]) +
                                      mi.a_hyd[1]*(mi.v[1] - m_sg.v_com[1]) +
-                                     mi.a_hyd[2]*(mi.v[2] - m_sg.v_com[2]) + mi.dtu_hyd) * dt_sg;
+                                     mi.a_hyd[2]*(mi.v[2] - m_sg.v_com[2]) + mi.dtu_hyd_raw) * dt_sg;
                 }
                 w_host += (-dp) + we;
             }
@@ -2787,7 +2782,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
              *    (a) Dropping boundary dtu_hyd from the ledger input only MUST reject Mode 2.
              *    (b) Dropping external tidal gravity from the ledger input only MUST reject Mode 2. */
             std::vector<MlCfMemberState> all_sg_nodtu = all_sg;
-            for(auto &s : all_sg_nodtu) {s.dtu_hyd = 0.0;}
+            for(auto &s : all_sg_nodtu) {s.dtu_hyd = 0.0; s.dtu_hyd_raw = 0.0;}
             std::vector<MlCfMemberOut> kdk_nodtu = kdk_raw;
             if(ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 2, all_sg_nodtu, m_sg, dt_sg, kdk_nodtu)) {ok = 0;}
 

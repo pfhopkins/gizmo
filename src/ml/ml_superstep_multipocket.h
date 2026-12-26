@@ -191,6 +191,21 @@ static inline double cf_key_overlap_frac(const std::vector<MlParticleKey> &cur,
     return (double)shared / (double)std::max(cur.size(), anchor.size());
 }
 
+/* Check whether cohort budget `b_idx` is exclusively owned by another active/open/shadow/recovering pocket. */
+static inline bool cf_budget_in_use_by_other(int b_idx, int self_r)
+{
+    if(b_idx < 0) {return false;}
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(r == self_r) {continue;}
+        const CfPocketCtx &pc = g_cf_pockets[r];
+        if(pc.active_budget_idx == b_idx &&
+           (pc.window_open || pc.shadow_pending || pc.pending_elapsed_recovery)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Resolve cohort budget across ALL stored cohorts by >=50% key overlap (slot-independent!).
  * Strictly excludes entries referenced by any open/calibrating/shadow pocket AND ANY charged
  * collisionless cohort (preserving exact lifetime drift!) from eviction; returns -1 if full! */
@@ -217,13 +232,13 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
     int ev_idx = -1;
     int64_t ev_ti = INT64_MAX;
     for(size_t b = 0; b < g_cf_cohort_budgets.size(); b++) {
-        bool in_use = false;
-        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-            const CfPocketCtx &pc = g_cf_pockets[r];
-            if(pc.active_budget_idx == (int)b &&
-               (pc.window_open || pc.shadow_pending || pc.pending_elapsed_recovery ||
-                ml_op_core_flow_has_active_calibration(r))) {
-                in_use = true; break;
+        bool in_use = cf_budget_in_use_by_other((int)b, -1);
+        if(!in_use) {
+            for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+                if(g_cf_pockets[r].active_budget_idx == (int)b &&
+                   ml_op_core_flow_has_active_calibration(r)) {
+                    in_use = true; break;
+                }
             }
         }
         if(in_use) {continue;}
@@ -238,8 +253,9 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
     return ev_idx;
 }
 
-/* Serialize / restore slot-independent cohort-lifetime energy-drift budgets AND per-slot calibration
- * cohort bindings across restart (GMLB v2 trailer; standalone-safe, zero P[]/All dependency). */
+/* Serialize / restore slot-independent cohort-lifetime energy-drift budgets, per-slot calibration
+ * cohort bindings, and (when RT is compiled in) generation-bound RT holdout validation rows
+ * across restart (GMLB v3 trailer, backward-compatible with v2; standalone-safe). */
 static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
 {
     out.clear();
@@ -247,7 +263,7 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
         const uint8_t *b = static_cast<const uint8_t *>(p);
         out.insert(out.end(), b, b + n);
     };
-    const uint32_t ver = 2u;
+    const uint32_t ver = 3u;
     const uint32_t n_budgets = (uint32_t)std::min(g_cf_cohort_budgets.size(), ML_CF_MAX_COHORT_BUDGETS);
     const uint32_t n_slots   = (uint32_t)ML_CF_MAX_POCKETS;
     push_raw(&ver, sizeof(ver));
@@ -272,6 +288,13 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
         push_raw(&nck, sizeof(nck));
         if(nck > 0u) {push_raw(pc.cal_cohort_keys.data(), (size_t)nck * sizeof(MlParticleKey));}
     }
+    std::vector<uint8_t> rt_blob;
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(!ml_op_rt_serialize_restart_blob(rt_blob)) {return false;}
+#endif
+    const uint32_t rt_len = (uint32_t)rt_blob.size();
+    push_raw(&rt_len, sizeof(rt_len));
+    if(rt_len > 0u) {push_raw(rt_blob.data(), (size_t)rt_len);}
     return true;
 }
 
@@ -289,7 +312,7 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
     if(!pop_raw(&ver, sizeof(ver)) || !pop_raw(&n_budgets, sizeof(n_budgets)) || !pop_raw(&n_slots, sizeof(n_slots))) {
         return false;
     }
-    if(ver != 2u || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
+    if((ver != 2u && ver != 3u) || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
         return false;
     }
     std::vector<CfCohortBudget> tmp_b(n_budgets);
@@ -317,7 +340,23 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         tmp_c[r].keys.resize(nck);
         if(nck > 0u && !pop_raw(tmp_c[r].keys.data(), (size_t)nck * sizeof(MlParticleKey))) {return false;}
     }
-    if(off != len) {return false;}
+    uint32_t rt_len = 0u;
+    const uint8_t *rt_ptr = nullptr;
+    if(ver == 3u) {
+        if(!pop_raw(&rt_len, sizeof(rt_len))) {return false;}
+        if(rt_len > (2u << 20) || off + (size_t)rt_len != len) {return false;}
+        rt_ptr = data + off;
+        off += (size_t)rt_len;
+    } else if(off != len) {
+        return false;
+    }
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(ver == 3u && rt_len > 0u) {
+        if(!ml_op_rt_restore_restart_blob(rt_ptr, (size_t)rt_len)) {return false;}
+    }
+#else
+    (void)rt_ptr; (void)rt_len;
+#endif
     g_cf_cohort_budgets = std::move(tmp_b);
     for(uint32_t r = 0u; r < n_slots; r++) {
         g_cf_pockets[r].cal_epoch         = tmp_c[r].ep;
@@ -518,6 +557,9 @@ static inline void cf_clear_pocket_flags(CfPocketCtx *pc, bool clear_closing, bo
         pc->closing_supp_keys.clear();
         pc->has_closing_supp = 0;
     }
+    if(!pc->window_open && !pc->shadow_pending && !pc->pending_elapsed_recovery) {
+        pc->active_budget_idx = -1;
+    }
     cf_recount_open();
 }
 
@@ -570,6 +612,8 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
     }
     ms.mass          = (double)P[i].Mass;
     ms.h             = std::max(1.0e-12, (double)P[i].Get_Particle_Size());
+    ms.h_kernel      = (P[i].Type == 0) ? std::max(0.0, (double)P[i].KernelRadius) : 0.0;
+    ms.h_soft_floor  = std::max(0.0, (double)All.ForceSoftening[P[i].Type]);
     ms.eps_grav      = std::max(1.0e-12, (double)ForceSoftening_KernelRadius(i) / 2.8);
     ms.ptype         = (int)P[i].Type;
     ms.ags_zeta      = 0.0;
@@ -598,10 +642,11 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
     const int tb = (act_bin_by_p && act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
     ms.dt_loc = (tb > 0) ? ((double)(1LL << tb) * All.Timebase_interval) : All.Timebase_interval;
     if(P[i].Type == 0) {
-        ms.is_gas  = 1;
-        ms.rho     = std::max(1.0e-30, (double)CellP[i].Density);
-        ms.u       = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
-        ms.dtu_hyd = ss_lookup_pre_cool_hydro_dtu(i);
+        ms.is_gas      = 1;
+        ms.rho         = std::max(1.0e-30, (double)CellP[i].Density);
+        ms.u           = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+        ms.dtu_hyd     = ss_lookup_pre_cool_hydro_dtu(i);
+        ms.dtu_hyd_raw = ss_lookup_pre_cool_hydro_dtu_raw(i);
         ms.cs      = std::sqrt(std::max(1.0e-30, (CF_GAS_GAMMA - 1.0) * CF_GAS_GAMMA * ms.u));
 #ifdef COOLING
         ms.ne      = std::max(0.0, (double)CellP[i].Ne);
@@ -759,8 +804,7 @@ static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, 
             CellP[i].Density = (MyFloat)rho_new;
             const double h_old = (double)P[i].KernelRadius;
             if(std::isfinite(h_old) && h_old > 0.0) {
-                const double scale_h = std::max(0.5, std::min(2.0, std::cbrt(rho_old / rho_new)));
-                P[i].KernelRadius = (MyFloat)(h_old * scale_h);
+                P[i].KernelRadius = (MyFloat)ml_cf_evolved_kernel_radius(h_old, rho_old, rho_new);
             }
         }
 #ifdef COOLING
@@ -2081,9 +2125,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         /* Bind slot r to cohort-keyed global budget registry BEFORE readiness/calibration checks
          * so a locked cohort retains its lifetime drift budget even if assigned to a different slot!
-         * Budget class (has_gas) is matched immutably inside cf_find_or_create_cohort_budget. */
+         * Budget class (has_gas) is matched immutably inside cf_find_or_create_cohort_budget, AND
+         * each cohort budget is strictly exclusive to at most ONE open/shadow/recovering pocket so
+         * two concurrent pockets overlapping the same anchor can NEVER double-spend its headroom! */
         const int b_idx = cf_find_or_create_cohort_budget(glob_keys_sorted, (int64_t)All.Ti_Current, pm.has_gas != 0);
-        if(b_idx < 0) {charge_exit_ms(); continue;} /* Registry saturated with locked/in-use cohorts: fail closed */
+        if(b_idx < 0 || cf_budget_in_use_by_other(b_idx, r)) {charge_exit_ms(); continue;}
         pc.active_budget_idx = b_idx;
         CfCohortBudget &cb = g_cf_cohort_budgets[(size_t)b_idx];
 
@@ -2924,7 +2970,7 @@ static void cf_close_due_windows(void)
                     loc_fe[0] += m * s0.a_hyd[0];
                     loc_fe[1] += m * s0.a_hyd[1];
                     loc_fe[2] += m * s0.a_hyd[2];
-                    loc_fe[3] += m * (s0.a_hyd[0]*vrx + s0.a_hyd[1]*vry + s0.a_hyd[2]*vrz + s0.dtu_hyd);
+                    loc_fe[3] += m * (s0.a_hyd[0]*vrx + s0.a_hyd[1]*vry + s0.a_hyd[2]*vrz + s0.dtu_hyd_raw);
                 }
                 int loc_nm = (int)pc.member_indices.size(), glob_nm = 0;
                 MPI_Allreduce(loc_fe, glob_fe, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -3034,7 +3080,7 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
                 const double ah0 = (double)CellP[i].HydroAccel[0];
                 const double ah1 = (double)CellP[i].HydroAccel[1];
                 const double ah2 = (double)CellP[i].HydroAccel[2];
-                const double dtu = ss_lookup_pre_cool_hydro_dtu(i);
+                const double dtu = ss_lookup_pre_cool_hydro_dtu_raw(i);
                 loc_f5[0] += m * ah0;
                 loc_f5[1] += m * ah1;
                 loc_f5[2] += m * ah2;
