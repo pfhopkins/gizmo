@@ -134,7 +134,10 @@ void cr_implicit_schur_get_stats(uint64_t *calls, uint64_t *vetoes, uint64_t *pc
                                  uint64_t *warm_bins_tot = nullptr, uint64_t *sum_pcg_iters_tot = nullptr);
 
 /* Collective full-spectrum CR implicit Mimetic D^T W D + Strang solver.
- * hooks: nullptr for strictly classical solve (zero ML dependency). */
+ * hooks: nullptr for strictly classical solve (zero ML dependency).
+ * transport_only_subcycle: true for standalone TRANSPORT_SUBCYCLE (skips CR_cooling_and_losses
+ * and adiabatic work which cooling_parent_routine / hydro kicks handle separately, enables
+ * full periodic box CSR wrapping, and skips super-step-only dynamical P_CR veto). */
 bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
                                                uint64_t topo_epoch,
                                                double dt_w,
@@ -145,7 +148,14 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
                                                double a0 = 1.0,
                                                double a1 = 1.0,
                                                double H_mid = 0.0,
-                                               const CrImplicitWarmStartHooks *hooks = nullptr);
+                                               const CrImplicitWarmStartHooks *hooks = nullptr,
+                                               bool transport_only_subcycle = false);
+
+/* Standalone Classical TRANSPORT_SUBCYCLE accelerator for COSMIC_RAY_FLUID (including
+ * full-spectrum CRFLUID_EVOLVE_SPECTRUM). Zero ML dependency. Strictly collective on
+ * MPI_COMM_WORLD; returns true iff the full CR subcycle step succeeded and committed,
+ * or false with zero state mutation to fall back cleanly to native TRANSPORT_SUBCYCLE. */
+bool cr_implicit_try_transport_subcycle_step(bool (*skip_cell_fn)(int) = nullptr);
 
 /* Strictly MPI-free pre-validation of commit inputs before any P[]/CellP[] write. */
 bool cr_implicit_schur_prevalidate_commit(const int *p_idx, int ng,

@@ -20,6 +20,9 @@
 #if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
 #include "../radiation/rt_implicit_schur.h"
 #endif
+#if defined(CR_IMPLICIT_SCHUR_CORE) && defined(COSMIC_RAY_FLUID)
+#include "../eos/cosmic_ray_fluid/cr_implicit_schur.h"
+#endif
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
 #include "../solids/grain_promotion.h"
@@ -1156,7 +1159,20 @@ void calculate_non_standard_physics(void)
 #else
     const bool rt_implicit_did_step = false;
 #endif
-    if(!rt_implicit_did_step) {
+#if defined(CR_IMPLICIT_SCHUR) && defined(CR_IMPLICIT_SCHUR_CORE) && defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER)
+    const bool cr_implicit_did_step = (!rt_implicit_did_step) && cr_implicit_try_transport_subcycle_step(
+#ifdef ML_SUPERSTEP
+        ml_superstep_is_cooling_suppressed
+#endif
+    );
+    if(cr_implicit_did_step) {
+        transport_subcycle_finish_topology();
+        cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+    }
+#else
+    const bool cr_implicit_did_step = false;
+#endif
+    if(!rt_implicit_did_step && !cr_implicit_did_step) {
 #if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
     rt_update_chemistry(); /* standalone implicit Schur declined this step; run native chemistry before subcycle topology build */
 #ifdef OUTPUT_ADDITIONAL_RUNINFO

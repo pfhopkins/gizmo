@@ -51,6 +51,7 @@ constexpr double CR_IMP_MAX_NONSLAB_DIV  = 0.05;
 
 struct CrImpStats {
     uint64_t calls             = 0ULL;
+    uint64_t tsub_calls        = 0ULL;
     uint64_t vetoes            = 0ULL;
     uint64_t pcg_iters_tot     = 0ULL; /* sum of max_pcg_iters across calls */
     uint64_t sum_pcg_iters_tot = 0ULL; /* sum of per-bin PCG iters across calls */
@@ -245,6 +246,34 @@ double cr_quad_W_tensor(const CrImplicitCellDev &c, double kap, const CrImplicit
     return v.x * Wv.x + v.y * Wv.y + v.z * Wv.z;
 }
 
+/* Compute two-moment M1 Backward-Euler Schur-complement diffusivity on a local cell copy. */
+static void cr_compute_schur_kappa_local(struct particle_data &p_tmp,
+                                         struct gas_cell_data &c_tmp,
+                                         double dt_full,
+                                         double *kappa_out)
+{
+    CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(0, &p_tmp, &c_tmp);
+    if(kappa_out == nullptr) { return; }
+    const double L_cell = std::max(1.0e-30, (double)p_tmp.Get_Particle_Size() * (double)All.cf_atime);
+    const double vsig = std::max(0.0, (double)c_tmp.MaxSignalVel);
+    for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+        double kap_raw = std::fabs((double)c_tmp.CosmicRayDiffusionCoeff[b]);
+        double kap = kap_raw;
+#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_ALT_RSOL_FORM)
+        kap *= (double)CRFLUID_REDUCED_C_CODE(b) / (double)C_LIGHT_CODE;
+#endif
+        const double beta_b = (double)return_CRbin_beta_factor(-1, b, &c_tmp);
+        const double c_red_b = (double)CRFLUID_REDUCED_C_CODE(b);
+        const double cr_speed = std::max(vsig, std::min(c_red_b, kap_raw / (10.0 * L_cell)));
+        const double kap_m1_cap = (1.0 / 3.0) * beta_b * beta_b * cr_speed * cr_speed * dt_full;
+        if(std::isfinite(kap) && kap > 0.0 && std::isfinite(kap_m1_cap) && kap_m1_cap > 0.0) {
+            kappa_out[b] = kap / (1.0 + kap / kap_m1_cap);
+        } else {
+            kappa_out[b] = 0.0;
+        }
+    }
+}
+
 /* Rank-local symmetric Strang half-step (dt_half) calling GIZMO's native
  * CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients + CR_cooling_and_losses
  * + native streaming gas heating on a local (p_tmp, c_tmp) copy (zero mutation of live P[]/CellP[]). */
@@ -282,28 +311,7 @@ static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
     }
     c_tmp.InternalEnergyPred = c_tmp.InternalEnergy;
 
-    CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(0, &p_tmp, &c_tmp);
-    if(kappa_out != nullptr) {
-        const double dt_full = 2.0 * dt_half;
-        const double L_cell = std::max(1.0e-30, (double)p_tmp.Get_Particle_Size() * (double)All.cf_atime);
-        const double vsig = std::max(0.0, (double)c_tmp.MaxSignalVel);
-        for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-            double kap_raw = std::fabs((double)c_tmp.CosmicRayDiffusionCoeff[b]);
-            double kap = kap_raw;
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_ALT_RSOL_FORM)
-            kap *= (double)CRFLUID_REDUCED_C_CODE(b) / (double)C_LIGHT_CODE;
-#endif
-            const double beta_b = (double)return_CRbin_beta_factor(-1, b, &c_tmp);
-            const double c_red_b = (double)CRFLUID_REDUCED_C_CODE(b);
-            const double cr_speed = std::max(vsig, std::min(c_red_b, kap_raw / (10.0 * L_cell)));
-            const double kap_m1_cap = (1.0 / 3.0) * beta_b * beta_b * cr_speed * cr_speed * dt_full;
-            if(std::isfinite(kap) && kap > 0.0 && std::isfinite(kap_m1_cap) && kap_m1_cap > 0.0) {
-                kappa_out[b] = kap / (1.0 + kap / kap_m1_cap);
-            } else {
-                kappa_out[b] = 0.0;
-            }
-        }
-    }
+    cr_compute_schur_kappa_local(p_tmp, c_tmp, 2.0 * dt_half, kappa_out);
 
     const bool has_comp = (rho_ratio_half > 0.0 && std::isfinite(rho_ratio_half) && std::fabs(rho_ratio_half - 1.0) > 1.0e-15);
     const double div_v_eff = has_comp ? (-std::log(rho_ratio_half) / dt_half) : 0.0;
@@ -427,10 +435,12 @@ static bool apply_local_cr_strang_halfstep(const struct particle_data &p_in,
 
 /* Build symmetric 1-ring CSR over interior core gas cells with exact NV_T least-squares
  * gradient weights w_ij and transpose weights w_ji. Strictly O(N_core).
- * Under BOX_PERIODIC, fails closed (returns false) if core span reaches half a box side. */
+ * Under BOX_PERIODIC, compact cores fail closed if span >= 0.49*BoxSize; full-box standalone
+ * TRANSPORT_SUBCYCLE (allow_full_periodic_box=true) uses an exact 3D periodic-wrapping grid. */
 static bool cr_build_core_csr(const std::vector<CrGasWire> &core_w,
                               std::vector<int> &row_off,
-                              std::vector<CrImplicitCsrEdge> &edges)
+                              std::vector<CrImplicitCsrEdge> &edges,
+                              bool allow_full_periodic_box = false)
 {
     const int n_core = (int)core_w.size();
     row_off.assign((size_t)n_core + 1u, 0);
@@ -457,28 +467,68 @@ static bool cr_build_core_csr(const std::vector<CrGasWire> &core_w,
         if(i == 0 || dy > mx[1]) { mx[1] = dy; }
         if(i == 0 || dz > mx[2]) { mx[2] = dz; }
     }
+    bool use_periodic_grid = false;
 #ifdef BOX_PERIODIC
-    if((mx[0] - mn[0] + h_max) >= 0.49 * (double)boxSize_X ||
-       (mx[1] - mn[1] + h_max) >= 0.49 * (double)boxSize_Y ||
-       (mx[2] - mn[2] + h_max) >= 0.49 * (double)boxSize_Z) {
-        return false;
+    const bool exceeds_half_box =
+        ((mx[0] - mn[0] + h_max) >= 0.49 * (double)boxSize_X ||
+         (mx[1] - mn[1] + h_max) >= 0.49 * (double)boxSize_Y ||
+         (mx[2] - mn[2] + h_max) >= 0.49 * (double)boxSize_Z);
+    if(exceeds_half_box) {
+        if(!allow_full_periodic_box ||
+           h_max >= 0.49 * (double)boxSize_X ||
+           h_max >= 0.49 * (double)boxSize_Y ||
+           h_max >= 0.49 * (double)boxSize_Z) {
+            return false;
+        }
+        use_periodic_grid = true;
     }
+#else
+    (void)allow_full_periodic_box;
 #endif
 
-    const double span = std::max({mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2], h_max, 1.0e-12});
-    const double cell_w = std::max(h_max, span / 32.0);
-    const int nx = std::max(1, std::min(64, (int)std::ceil((mx[0] - mn[0]) / cell_w) + 1));
-    const int ny = std::max(1, std::min(64, (int)std::ceil((mx[1] - mn[1]) / cell_w) + 1));
-    const int nz = std::max(1, std::min(64, (int)std::ceil((mx[2] - mn[2]) / cell_w) + 1));
+    int nx = 1, ny = 1, nz = 1;
+    double cwx = 1.0, cwy = 1.0, cwz = 1.0;
+    if(use_periodic_grid) {
+#ifdef BOX_PERIODIC
+        const double h_safe = std::max(h_max, 1.0e-12);
+        nx = std::max(1, std::min(64, (int)std::floor((double)boxSize_X / h_safe)));
+        ny = std::max(1, std::min(64, (int)std::floor((double)boxSize_Y / h_safe)));
+        nz = std::max(1, std::min(64, (int)std::floor((double)boxSize_Z / h_safe)));
+        cwx = (double)boxSize_X / (double)nx;
+        cwy = (double)boxSize_Y / (double)ny;
+        cwz = (double)boxSize_Z / (double)nz;
+#endif
+    } else {
+        const double span = std::max({mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2], h_max, 1.0e-12});
+        const double cell_w = std::max(h_max, span / 32.0);
+        cwx = cwy = cwz = cell_w;
+        nx = std::max(1, std::min(64, (int)std::ceil((mx[0] - mn[0]) / cell_w) + 1));
+        ny = std::max(1, std::min(64, (int)std::ceil((mx[1] - mn[1]) / cell_w) + 1));
+        nz = std::max(1, std::min(64, (int)std::ceil((mx[2] - mn[2]) / cell_w) + 1));
+    }
     const int ngrid = nx * ny * nz;
 
     std::vector<int> head((size_t)ngrid, -1);
     std::vector<int> next((size_t)n_core, -1);
     std::vector<int> cix((size_t)n_core), ciy((size_t)n_core), ciz((size_t)n_core);
     for(int i = 0; i < n_core; i++) {
-        const int ix = std::max(0, std::min(nx - 1, (int)std::floor((rx[(size_t)i] - mn[0]) / cell_w)));
-        const int iy = std::max(0, std::min(ny - 1, (int)std::floor((ry[(size_t)i] - mn[1]) / cell_w)));
-        const int iz = std::max(0, std::min(nz - 1, (int)std::floor((rz[(size_t)i] - mn[2]) / cell_w)));
+        int ix = 0, iy = 0, iz = 0;
+        if(use_periodic_grid) {
+#ifdef BOX_PERIODIC
+            auto wrap_coord = [](double p, double L) -> double {
+                double q = std::fmod(p, L);
+                if(q < 0.0) { q += L; }
+                return q;
+            };
+            ix = std::max(0, std::min(nx - 1, (int)std::floor(wrap_coord(core_w[(size_t)i].pos[0], (double)boxSize_X) / cwx)));
+            iy = std::max(0, std::min(ny - 1, (int)std::floor(wrap_coord(core_w[(size_t)i].pos[1], (double)boxSize_Y) / cwy)));
+            iz = std::max(0, std::min(nz - 1, (int)std::floor(wrap_coord(core_w[(size_t)i].pos[2], (double)boxSize_Z) / cwz)));
+#endif
+        } else {
+            ix = std::max(0, std::min(nx - 1, (int)std::floor((rx[(size_t)i] - mn[0]) / cwx)));
+            iy = std::max(0, std::min(ny - 1, (int)std::floor((ry[(size_t)i] - mn[1]) / cwy)));
+            iz = std::max(0, std::min(nz - 1, (int)std::floor((rz[(size_t)i] - mn[2]) / cwz)));
+        }
         cix[(size_t)i] = ix; ciy[(size_t)i] = iy; ciz[(size_t)i] = iz;
         const int b = (ix * ny + iy) * nz + iz;
         next[(size_t)i] = head[(size_t)b];
@@ -509,12 +559,18 @@ static bool cr_build_core_csr(const std::vector<CrGasWire> &core_w,
     for(int i = 0; i < n_core; i++) {
         auto &row = adj[(size_t)i];
         row.reserve(40);
-        const int ix0 = std::max(0, cix[(size_t)i] - 1), ix1 = std::min(nx - 1, cix[(size_t)i] + 1);
-        const int iy0 = std::max(0, ciy[(size_t)i] - 1), iy1 = std::min(ny - 1, ciy[(size_t)i] + 1);
-        const int iz0 = std::max(0, ciz[(size_t)i] - 1), iz1 = std::min(nz - 1, ciz[(size_t)i] + 1);
-        for(int ix = ix0; ix <= ix1; ix++) {
-            for(int iy = iy0; iy <= iy1; iy++) {
-                for(int iz = iz0; iz <= iz1; iz++) {
+        const int dx_lo = use_periodic_grid ? ((nx >= 3) ? -1 : 0) : (std::max(0, cix[(size_t)i] - 1) - cix[(size_t)i]);
+        const int dx_hi = use_periodic_grid ? ((nx >= 2) ?  1 : 0) : (std::min(nx - 1, cix[(size_t)i] + 1) - cix[(size_t)i]);
+        const int dy_lo = use_periodic_grid ? ((ny >= 3) ? -1 : 0) : (std::max(0, ciy[(size_t)i] - 1) - ciy[(size_t)i]);
+        const int dy_hi = use_periodic_grid ? ((ny >= 2) ?  1 : 0) : (std::min(ny - 1, ciy[(size_t)i] + 1) - ciy[(size_t)i]);
+        const int dz_lo = use_periodic_grid ? ((nz >= 3) ? -1 : 0) : (std::max(0, ciz[(size_t)i] - 1) - ciz[(size_t)i]);
+        const int dz_hi = use_periodic_grid ? ((nz >= 2) ?  1 : 0) : (std::min(nz - 1, ciz[(size_t)i] + 1) - ciz[(size_t)i]);
+        for(int ox = dx_lo; ox <= dx_hi; ox++) {
+            const int ix = use_periodic_grid ? ((cix[(size_t)i] + ox + nx) % nx) : (cix[(size_t)i] + ox);
+            for(int oy = dy_lo; oy <= dy_hi; oy++) {
+                const int iy = use_periodic_grid ? ((ciy[(size_t)i] + oy + ny) % ny) : (ciy[(size_t)i] + oy);
+                for(int oz = dz_lo; oz <= dz_hi; oz++) {
+                    const int iz = use_periodic_grid ? ((ciz[(size_t)i] + oz + nz) % nz) : (ciz[(size_t)i] + oz);
                     for(int j = head[(size_t)((ix * ny + iy) * nz + iz)]; j >= 0; j = next[(size_t)j]) {
                         if(j == i) { continue; }
                         double dx = core_w[(size_t)j].pos[0] - core_w[(size_t)i].pos[0];
@@ -1617,6 +1673,17 @@ void cr_implicit_schur_reset_stats(void)
 
 void cr_implicit_schur_finalize(void)
 {
+    if(g_cr_imp_stats.tsub_calls > 0ULL && ThisTask == 0) {
+        fprintf(stdout,
+                "CR_IMPLICIT_SCHUR summary: calls=%llu tsub_calls=%llu vetoes=%llu pcg_iters=%llu sum_pcg=%llu max_rel_res=%.3e eval_ms=%.2f\n",
+                (unsigned long long)g_cr_imp_stats.calls,
+                (unsigned long long)g_cr_imp_stats.tsub_calls,
+                (unsigned long long)g_cr_imp_stats.vetoes,
+                (unsigned long long)g_cr_imp_stats.pcg_iters_tot,
+                (unsigned long long)g_cr_imp_stats.sum_pcg_iters_tot,
+                g_cr_imp_stats.max_rel_res_seen,
+                g_cr_imp_stats.eval_ms);
+    }
     if(g_cr_imp_ws) {
         g_cr_imp_ws->release();
         delete g_cr_imp_ws;
@@ -1648,7 +1715,8 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
                                                double a0,
                                                double a1,
                                                double H_mid,
-                                               const CrImplicitWarmStartHooks *hooks)
+                                               const CrImplicitWarmStartHooks *hooks,
+                                               bool transport_only_subcycle)
 {
     res_out = CrImplicitWindowResult{};
     const bool is_comov = (All.ComovingIntegrationOn != 0);
@@ -1695,7 +1763,7 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
                r_end > CR_IMP_MAX_RHO_RATIO * r_beg || r_beg > CR_IMP_MAX_RHO_RATIO * r_end) {
                 loc_fence = 1;
             }
-        } else {
+        } else if(!transport_only_subcycle) {
             if(std::fabs((double)P[i].Particle_DivVel) * dt_w > CR_IMP_MAX_NONSLAB_DIV) {
                 loc_nonslab_comp = 1;
             }
@@ -1777,17 +1845,26 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
             kap_tmp[b] = 0.0;
         }
         const double rho0_c = (double)CellP[i].Density;
-        const double rho0_p = rho0_c / a0_3;
-        const double div_t0_p = (double)P[i].Particle_DivVel * (double)All.cf_a2inv
-                              + (is_comov ? 3.0 * (double)All.cf_hubble_a : 0.0);
-        const double rho1_p = (core_rho_end != nullptr)
-                            ? (core_rho_end[g] / a1_3)
-                            : (rho0_p * std::exp(-std::max(-CR_IMP_MAX_NONSLAB_DIV, std::min(CR_IMP_MAX_NONSLAB_DIV, div_t0_p * dt_w))));
-        const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1_p) / std::max(1.0e-30, rho0_p));
         double du_h1 = 0.0, de_ad1 = 0.0;
-        if(!apply_local_cr_strang_halfstep(P[i], CellP[i], 0.5 * dt_w, rho_ratio_half, /*reverse_order=*/false,
-                                           cr_e_tmp, cr_n_tmp, cr_f_tmp, kap_tmp, du_h1, de_ad1)) {
-            loc_strang1_bad = 1;
+        if(transport_only_subcycle) {
+            /* Standalone TRANSPORT_SUBCYCLE: cooling_parent_routine() runs separately for
+             * CR_cooling_and_losses & gas heating; compute fresh M1 Schur diffusivity only. */
+            struct particle_data p_tmp = P[i];
+            struct gas_cell_data c_tmp = CellP[i];
+            c_tmp.InternalEnergyPred = c_tmp.InternalEnergy;
+            cr_compute_schur_kappa_local(p_tmp, c_tmp, dt_w, kap_tmp);
+        } else {
+            const double rho0_p = rho0_c / a0_3;
+            const double div_t0_p = (double)P[i].Particle_DivVel * (double)All.cf_a2inv
+                                  + (is_comov ? 3.0 * (double)All.cf_hubble_a : 0.0);
+            const double rho1_p = (core_rho_end != nullptr)
+                                ? (core_rho_end[g] / a1_3)
+                                : (rho0_p * std::exp(-std::max(-CR_IMP_MAX_NONSLAB_DIV, std::min(CR_IMP_MAX_NONSLAB_DIV, div_t0_p * dt_w))));
+            const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1_p) / std::max(1.0e-30, rho0_p));
+            if(!apply_local_cr_strang_halfstep(P[i], CellP[i], 0.5 * dt_w, rho_ratio_half, /*reverse_order=*/false,
+                                               cr_e_tmp, cr_n_tmp, cr_f_tmp, kap_tmp, du_h1, de_ad1)) {
+                loc_strang1_bad = 1;
+            }
         }
         loc_du_heat1[(size_t)g]  = du_h1;
         loc_de_adiab1[(size_t)g] = de_ad1;
@@ -1903,9 +1980,11 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
 
         std::vector<int> row_off;
         std::vector<CrImplicitCsrEdge> edges;
-        const bool csr_ok = cr_build_core_csr(sorted_core, row_off, edges);
+        const bool csr_ok = cr_build_core_csr(sorted_core, row_off, edges, /*allow_full_periodic_box=*/transport_only_subcycle);
 
-        int fcode = csr_ok ? check_cr_pressure_dynamical_gate(sorted_core, row_off, edges, dt_w) : CR_IMP_VETO_MAX_CORE;
+        int fcode = csr_ok ? (transport_only_subcycle ? CR_IMP_VETO_NONE
+                                                      : check_cr_pressure_dynamical_gate(sorted_core, row_off, edges, dt_w))
+                           : CR_IMP_VETO_MAX_CORE;
         bool ok0 = (fcode == 0);
         int mit = 0, sit = 0, wbins = 0;
         double mres = 0.0, mbf = 0.0;
@@ -1973,22 +2052,42 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
     for(int g = 0; g < n_core_gas_loc; g++) {
         const int i = core_gas_idx[g];
         CrOutWire &ow = loc_out[(size_t)g];
-        struct gas_cell_data c_end = CellP[i];
-        const double rho0_c = (double)CellP[i].Density;
-        const double rho0_p = rho0_c / a0_3;
-        const double div_t0_p = (double)P[i].Particle_DivVel * (double)All.cf_a2inv
-                              + (is_comov ? 3.0 * (double)All.cf_hubble_a : 0.0);
-        const double rho1_p = (core_rho_end != nullptr)
-                            ? (core_rho_end[g] / a1_3)
-                            : (rho0_p * std::exp(-std::max(-CR_IMP_MAX_NONSLAB_DIV, std::min(CR_IMP_MAX_NONSLAB_DIV, div_t0_p * dt_w))));
-        c_end.Density = (MyFloat)(rho1_p * a0_3);
-        c_end.InternalEnergy = (MyFloat)std::max((double)All.MinEgySpec,
-                                                 (double)CellP[i].InternalEnergy + loc_du_heat1[(size_t)g]);
-        const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1_p) / std::max(1.0e-30, rho0_p));
         double du_h2 = 0.0, de_ad2 = 0.0;
-        if(!apply_local_cr_strang_halfstep(P[i], c_end, 0.5 * dt_w, rho_ratio_half, /*reverse_order=*/true,
-                                           ow.cr_e, ow.cr_n, ow.cr_f, nullptr, du_h2, de_ad2)) {
-            loc_strang2_bad = 1;
+        if(transport_only_subcycle) {
+            /* Clamp CR number to exact native bin energy bounds (cosmic_ray_functions.h:1638-1650) */
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+            for(int b = 0; b < nb; b++) {
+                const double e_b = ow.cr_e[b];
+                const double E_GeV = (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b);
+                const double xm = (double)All.CR_global_min_rigidity_in_bin[b] / (double)All.CR_global_rigidity_at_bin_center[b];
+                const double xp = (double)All.CR_global_max_rigidity_in_bin[b] / (double)All.CR_global_rigidity_at_bin_center[b];
+                const bool nr = (CR_check_if_bin_is_nonrelativistic(b) != 0);
+                const double xm_e = nr ? (xm * xm) : xm;
+                const double xp_e = nr ? (xp * xp) : xp;
+                const double N_min = e_b / (E_GeV * xp_e * (1.0 - 1.0e-4));
+                const double N_max = e_b / (E_GeV * xm_e * (1.0 + 1.0e-4));
+                double n_new = std::min(std::max(ow.cr_n[b], N_min), N_max);
+                if(!(n_new > 0.0) || !std::isfinite(n_new)) { n_new = 0.0; }
+                ow.cr_n[b] = n_new;
+            }
+#endif
+        } else {
+            struct gas_cell_data c_end = CellP[i];
+            const double rho0_c = (double)CellP[i].Density;
+            const double rho0_p = rho0_c / a0_3;
+            const double div_t0_p = (double)P[i].Particle_DivVel * (double)All.cf_a2inv
+                                  + (is_comov ? 3.0 * (double)All.cf_hubble_a : 0.0);
+            const double rho1_p = (core_rho_end != nullptr)
+                                ? (core_rho_end[g] / a1_3)
+                                : (rho0_p * std::exp(-std::max(-CR_IMP_MAX_NONSLAB_DIV, std::min(CR_IMP_MAX_NONSLAB_DIV, div_t0_p * dt_w))));
+            c_end.Density = (MyFloat)(rho1_p * a0_3);
+            c_end.InternalEnergy = (MyFloat)std::max((double)All.MinEgySpec,
+                                                     (double)CellP[i].InternalEnergy + loc_du_heat1[(size_t)g]);
+            const double rho_ratio_half = std::sqrt(std::max(1.0e-30, rho1_p) / std::max(1.0e-30, rho0_p));
+            if(!apply_local_cr_strang_halfstep(P[i], c_end, 0.5 * dt_w, rho_ratio_half, /*reverse_order=*/true,
+                                               ow.cr_e, ow.cr_n, ow.cr_f, nullptr, du_h2, de_ad2)) {
+                loc_strang2_bad = 1;
+            }
         }
         const double du_tot = loc_du_heat1[(size_t)g] + du_h2;
         res_out.du_cr_heat[(size_t)g] = du_tot;
@@ -2259,6 +2358,100 @@ void cr_implicit_schur_replay_crosscut_recovery(const int *p_idx, int ng,
             }
         }
     }
+}
+
+bool cr_implicit_try_transport_subcycle_step(bool (*skip_cell_fn)(int))
+{
+#if !defined(CR_IMPLICIT_SCHUR) || !defined(TRANSPORT_SUBCYCLE) || defined(RADTRANSFER) || defined(TRANSPORT_SUBCYCLE_COOLING) || defined(COOLING_OPERATOR_SPLIT) || defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    (void)skip_cell_fn;
+    return false;
+#else
+    if(All.Transport_Subcycle_N <= 1) { return false; }
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+
+    int n_gas_total_loc = 0;
+    for(int i = 0; i < N_gas; i++) {
+        if(P[i].Type == 0 && P[i].Mass > 0.0) { n_gas_total_loc++; }
+    }
+
+    std::vector<int> act_gas;
+    act_gas.reserve(ActiveParticleList.size());
+    int n_skipped_loc = 0;
+    int bad_bin_loc = 0;
+    uint64_t bin_mask_loc = 0ULL;
+    double dt_min_loc = 1.0e300, dt_max_loc = 0.0;
+    for(int i : ActiveParticleList) {
+        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) { continue; }
+        if(skip_cell_fn && skip_cell_fn(i)) { n_skipped_loc++; continue; }
+        const double dti = get_particle_timestep_in_physical(i, P);
+        if(!(dti > 0.0) || !std::isfinite(dti)) { continue; }
+        const int tb = (int)P[i].TimeBin;
+        if(tb < 0 || tb >= 64) { bad_bin_loc = 1; continue; }
+        act_gas.push_back(i);
+        bin_mask_loc |= (1ULL << (unsigned)tb);
+        if(dti < dt_min_loc) { dt_min_loc = dti; }
+        if(dti > dt_max_loc) { dt_max_loc = dti; }
+    }
+
+    int loc_ns[4]  = {(int)act_gas.size(), n_skipped_loc, bad_bin_loc, n_gas_total_loc};
+    int glob_ns[4] = {0, 0, 0, 0};
+    MPI_Allreduce(loc_ns, glob_ns, 4, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    if(glob_ns[2] != 0) { return false; }
+    const int n_glob = glob_ns[0];
+    if(n_glob == 0 && glob_ns[1] > 0) { return true; }
+    /* Require exact full-gas closure with zero skipped cells (n_skipped==0 && n_glob==n_gas_total)
+     * so zero active-to-inactive or super-stepped boundary faces exist, plus <= CR_IMP_MAX_CORE. */
+    if(n_glob <= 0 || n_glob > CR_IMP_MAX_CORE || glob_ns[1] != 0 || n_glob != glob_ns[3]) {
+        return false;
+    }
+
+    /* Strict uniform-active-timebin contract */
+    uint64_t bin_mask_glob = 0ULL;
+    MPI_Allreduce(&bin_mask_loc, &bin_mask_glob, 1, MPI_UINT64_T, MPI_BOR, MPI_COMM_WORLD);
+    int n_active_bins = 0;
+    for(int b = 0; b < 64; b++) {
+        if((bin_mask_glob & (1ULL << (unsigned)b)) != 0ULL) { n_active_bins++; }
+    }
+    if(n_active_bins != 1) { return false; }
+
+    double dt_min_g = 0.0, dt_max_g = 0.0;
+    MPI_Allreduce(&dt_min_loc, &dt_min_g, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&dt_max_loc, &dt_max_g, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    if(!(dt_min_g > 0.0) || !std::isfinite(dt_max_g) || (dt_max_g - dt_min_g) > 1.0e-9 * dt_max_g) {
+        return false;
+    }
+
+    const int nb_loc = (int)act_gas.size();
+    const double v_zero[3] = {0.0, 0.0, 0.0};
+    const double a_now = (All.ComovingIntegrationOn != 0) ? (double)All.Time : 1.0;
+    const double H_now = (All.ComovingIntegrationOn != 0) ? (double)All.cf_hubble_a : 0.0;
+
+    CrImplicitWindowResult res{};
+    const bool ok = cr_implicit_schur_solve_window_collective(
+        MPI_COMM_WORLD, 0ULL, dt_max_g,
+        act_gas.empty() ? nullptr : act_gas.data(), nb_loc,
+        nullptr, v_zero, res, a_now, a_now, H_now,
+        /*hooks=*/nullptr, /*transport_only_subcycle=*/true);
+    if(!ok || !res.valid) { return false; }
+
+    const int loc_pre = cr_implicit_schur_prevalidate_commit(
+        act_gas.empty() ? nullptr : act_gas.data(), nb_loc,
+        &res, N_CR_PARTICLE_BINS,
+        nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0.0, nullptr) ? 1 : 0;
+    int glob_pre = 0;
+    MPI_Allreduce(&loc_pre, &glob_pre, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!glob_pre) { return false; }
+
+    if(!cr_implicit_schur_apply_window_commit(
+            act_gas.empty() ? nullptr : act_gas.data(), nb_loc,
+            &res, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0.0, nullptr)) {
+        endrun(90009004);
+    }
+
+    g_cr_imp_stats.tsub_calls++;
+    return true;
+#endif
 }
 
 #endif /* CR_IMPLICIT_SCHUR_CORE && COSMIC_RAY_FLUID */
