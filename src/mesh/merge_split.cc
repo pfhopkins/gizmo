@@ -700,11 +700,13 @@ void merge_and_split_particles(void)
                         }
                     }
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+                    /* Escape clause for a donor trapped at tiny timestep (dti < dt0); do not trigger on dtj < dt0,
+                       which would let a healthy supersonic wind donor bypass kinematic checks beside a fine-bin target. */
                     if (P[i].Type==0 && P[j].Type==0) {
                         if ((P[j].Mass >= P[i].Mass) && (P[i].Mass+P[j].Mass < All.MaxMassForParticleSplit)) {
-                            double dti = get_particle_timestep_in_physical(i, P), dtj=get_particle_timestep_in_physical(j, P);
+                            double dti = get_particle_timestep_in_physical(i, P);
                             double dt0 = 1.e-7;
-                            if (dti<dt0 || dtj<dt0) {do_allow_merger = 1;}
+                            if (dti < dt0) {do_allow_merger = 1;}
                         }}
 #endif
                     if (P[j].ID==All.SpawnedWindCellID && P[j].Type==0) {m_eff *= 1.0e10;}
