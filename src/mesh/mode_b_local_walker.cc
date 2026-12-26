@@ -560,6 +560,37 @@ static inline int mode_b_leaf_may_pass(int j, const double pos[3], double h_q, u
                                             w, w, w, reach, reach * reach);
 }
 
+/* Host-L3-only shadow pre-prune for raw_leaves_only walks (Wave 74W v2):
+ * NEVER dereferences P[j] or CellP[j] (zero XNACK/HBM traffic on discrete GPUs).
+ * When the host walk shadow has a valid leaf entry, prunes wrong-type leaves (e.g.
+ * DM/stars on gas-only DensitySpec) and out-of-range current/straight-drift leaves
+ * in 3-cycle L3; defers any missing-shadow or non-straight-drift stale leaf (return 1)
+ * to the GPU HBM filter kernel. */
+static inline int mode_b_raw_leaf_shadow_may_pass(
+    int j, const double pos[3], double h_q, unsigned int type_mask,
+    int search_mode, mode_b_radius_policy_t radius_policy, double j_reach_scale,
+    integertime ti_now, const struct DriftKickTableView *drift_tables,
+    const HostWalkShadowParticle *leaf, bool tracks_shadow)
+{
+    if(!leaf) {return 1;}
+    const int type = leaf->Type;
+    if(type < 0 || type >= 32 || !(type_mask & (1u << type))) {return 0;}
+    if(leaf->Ti_current == ti_now) {
+        return mode_b_leaf_in_range(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, leaf) &&
+               (tracks_shadow || leaf->Mass > 0);
+    }
+    const bool stale_shadow = !tracks_shadow && leaf->Ti_current < ti_now;
+    if(stale_shadow && !(leaf->Mass > 0)) {return 0;}
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    if(stale_shadow && leaf->Ti_current >= 0 && host_walk_shadow_has_straight_drift(*leaf)) {
+        return mode_b_leaf_may_pass(j, pos, h_q, type_mask, search_mode, radius_policy,
+                                    j_reach_scale, ti_now, drift_tables, leaf, tracks_shadow);
+    }
+#endif
+    (void)drift_tables;
+    return 1;
+}
+
 /* Sphere-vs-AABB pruning test using a caller-supplied (possibly read-only predicted)
  * node box side length `node_len`. Returns 1 if the sphere of radius R centered at
  * pos overlaps the AABB defined by node center + 0.5*node_len.
@@ -1319,12 +1350,17 @@ static void mode_b_walk_impl(const double pos[3],
              * ghost import). cand_out==nullptr on a pure export-discovery walk.
              * Recorded if it may be a neighbour once drifted; the exact test
              * waits for the drift. */
-            if(cand_out && no < num_local &&
-               (raw_leaves_only || mode_b_leaf_may_pass(no, pos, h_q, type_mask, search_mode,
-                                                     radius_policy, j_reach_scale, ti_now, &drift_tables,
-                                                     host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, no, radius_policy),
-                                                     tracks_shadow))) {
-                cand_out->push_back(no);
+            if(cand_out && no < num_local) {
+                const HostWalkShadowParticle *sh =
+                    host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, no, radius_policy);
+                const int pass = raw_leaves_only
+                    ? mode_b_raw_leaf_shadow_may_pass(no, pos, h_q, type_mask, search_mode,
+                                                      radius_policy, j_reach_scale, ti_now,
+                                                      &drift_tables, sh, tracks_shadow)
+                    : mode_b_leaf_may_pass(no, pos, h_q, type_mask, search_mode,
+                                           radius_policy, j_reach_scale, ti_now,
+                                           &drift_tables, sh, tracks_shadow);
+                if(pass) {cand_out->push_back(no);}
             }
             no = hv ? hv->nextnode[no] : Nextnode[no];
         } else if(no < pseudo_start) {

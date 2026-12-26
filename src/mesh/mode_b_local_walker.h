@@ -472,6 +472,49 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host,
                                    std::vector<int>& out_row_off,
                                    std::vector<int>& out_cands);
 
+/* RAII lease for 1-fence HBM-resident fused Mode-B filter+drift+eval (Wave 74W).
+ * Enqueued asynchronously on Kokkos::DefaultExecutionSpace; caller runs pair eval
+ * directly against d_off/d_cands, copies d_hdr->h_hdr and accums async, fences ONCE,
+ * and calls mode_b_gpu_filter_drift_finish_device(lease, eval_ok). If an early return
+ * or exception skips explicit finish while active, the destructor calls finish(false),
+ * which runs conservative post-drift invalidations and hard-exits rather than silently
+ * abandoning drifted device state. */
+struct ModeBDeviceFilteredLease;
+bool mode_b_gpu_filter_drift_finish_device(ModeBDeviceFilteredLease &lease, bool eval_ok);
+
+struct ModeBDeviceFilteredLease {
+    const int *d_off     = nullptr; /* device [n_queries + 1] */
+    const int *d_cands   = nullptr; /* device [0..d_hdr[1]) */
+    const int *d_hdr     = nullptr; /* device [4]: [0]=n_stale, [1]=n_out, [2]=outside, [3]=oob_or_mismatch */
+    int       *h_hdr     = nullptr; /* pinned host [4]; caller copies d_hdr->h_hdr before terminal fence */
+    size_t     n_raw     = 0;
+    int        n_queries = 0;
+    bool       active    = false;
+    bool       fused_eval = false;
+
+    ModeBDeviceFilteredLease() = default;
+    ModeBDeviceFilteredLease(const ModeBDeviceFilteredLease&) = delete;
+    ModeBDeviceFilteredLease& operator=(const ModeBDeviceFilteredLease&) = delete;
+    ~ModeBDeviceFilteredLease() {
+        if(active) { (void)mode_b_gpu_filter_drift_finish_device(*this, false); }
+    }
+};
+
+/* Enqueue discrete-HBM stream-ordered filter+drift+compact without fencing or copying
+ * filtered candidates back to host. Returns 1 with lease_out.active=true on success,
+ * or 0 (pre-drift, zero mutations) when unavailable/below threshold/OOM. */
+int mode_b_gpu_filter_drift_enqueue_device(const ModeBDeviceQuery *queries_host,
+                                           int n_queries,
+                                           const int *raw_row_off_host,
+                                           const int *raw_leaves_host,
+                                           size_t n_raw,
+                                           unsigned int type_mask,
+                                           int search_mode,
+                                           mode_b_radius_policy_t radius_policy,
+                                           double j_reach_scale,
+                                           size_t min_raw_override,
+                                           ModeBDeviceFilteredLease &lease_out);
+
 /* Exact one-way overlap test between query sphere (pos, h_q) and a single tree
  * node's widened AABB at All.Ti_Current. Used to prune cached export start-nodes
  * when an iterative one-way search shrinks h_q below its cached envelope radius. */

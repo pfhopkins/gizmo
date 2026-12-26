@@ -539,6 +539,12 @@ struct DensitySpec {
     static constexpr int  modeb_omp_work_per_active          = 4;      /* one-way gas walk (~32-64 ngbs/cell) parallelizes from N >= 16 */
     static constexpr bool modeb_envelope_iter_cache          = true;   /* one-way KernelRadiusOnly read-only pair kernel: monotone superset cache valid across Newton-Raphson iterations */
     static constexpr bool independent_local_epochs = true;   /* fixed pair inputs, per-slot bisection, and idempotent AGS defaults */
+    /* Discrete-HBM fused 1-fence Mode-B filter+drift+eval opt-in (Wave 74W):
+     * Wave-71W NODE_TYPE_PRESENCE pruning removes non-gas raw leaf bloat on host L3 walks;
+     * fused-only (does NOT enable standalone post-host-drift device eval, avoiding XNACK
+     * ping-pong and keeping host-coherent paths untouched); guarded by gas_mirror==nullptr. */
+    static constexpr bool mode_b_raw_gpu_filter_supported    = true;
+    static constexpr bool mode_b_fused_gpu_eval_supported    = true;
 
     /* Search policy: legacy density CSR builder uses NGB_SEARCH_ONEWAY
      * with j-bitmask = 1 (gas only) per density_gpu.cc:256. Pair predicate
@@ -630,6 +636,7 @@ struct DensitySpec {
      * Host & device hooks. Bodies in hydro/density_loop.cc.
      * ==================================================================== */
     static bool        is_active(int particle_index) { return density_isactive(particle_index) != 0; }
+    static bool        mode_b_device_eval_allowed(const DeviceContext& ctx) { return ctx.gas_mirror == nullptr; }
     static double      search_radius(const neighbor_loop_args& args, int active_slot, int i);
     KOKKOS_INLINE_FUNCTION
     static double      search_radius_device(const DeviceContext& ctx, int /*active_slot*/, int i, const CallScalars& /*cs*/) {
