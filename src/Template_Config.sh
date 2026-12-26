@@ -533,7 +533,7 @@
 #TRANSPORT_SUBCYCLE_COOLING             # also subcycle cooling within the transport subcycle loop (otherwise cooling runs once per hydro step)
 #TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS   # recompute the cosmic-ray and radiation gradients before every transport subcycle (otherwise they are held from the start of the hydro step)
 #TRANSPORT_SUBCYCLE_PER_CELL_LEVELS     # each cell takes only the transport subcycles its own (and its neighbours') transport timestep needs, instead of every cell taking all of them
-#RT_IMPLICIT_SCHUR                      # GPU-resident implicit multi-group M1 Schur-PCG transport & Strang-split coupled RT-thermo solver (non-comoving or comoving |d(ln a)|<=0.01 under TRANSPORT_SUBCYCLE on compact uniform-timestep active sets <= 32768 gas cells, falling back seamlessly to native subcycling otherwise)
+#RT_IMPLICIT_SCHUR                      # GPU-resident implicit multi-group M1 Schur-PCG transport & Strang-split coupled RT-thermo solver (non-comoving or comoving |d(ln a)|<=0.01 under TRANSPORT_SUBCYCLE on compact uniform-timestep active sets <= 32768 gas cells, not with BOX_SHEARING, falling back seamlessly to native subcycling otherwise)
 #CR_IMPLICIT_SCHUR                      # GPU-resident implicit anisotropic field-aligned (k_perp=0) Mimetic D^T W D cosmic-ray Schur-PCG transport solver (single-bin or CRFLUID_EVOLVE_SPECTRUM, non-comoving or comoving |d(ln a)|<=0.01 under TRANSPORT_SUBCYCLE on uniform full-gas steps <= 32768 cells, falling back seamlessly to native subcycling otherwise)
 ####################################################################################################
 

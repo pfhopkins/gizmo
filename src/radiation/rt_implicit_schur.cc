@@ -93,6 +93,20 @@ double rt_fmax(double a, double b) {return (a > b) ? a : b;}
 KOKKOS_INLINE_FUNCTION
 double rt_fmin(double a, double b) {return (a < b) ? a : b;}
 
+/* Volume-based physical cell length matching native hydro_functions.h & gradient_functions.h */
+KOKKOS_INLINE_FUNCTION
+double rt_cell_vol_phys_size(double V_comov)
+{
+    const double vc = rt_fmax(1.0e-30, V_comov);
+#if (NUMDIMS == 3)
+    return cbrt(vc) * All.cf_atime;
+#elif (NUMDIMS == 2)
+    return sqrt(vc) * All.cf_atime;
+#else
+    return vc * All.cf_atime;
+#endif
+}
+
 KOKKOS_INLINE_FUNCTION
 void rt_wrap_delta(double &dx, double &dy, double &dz)
 {
@@ -1486,7 +1500,7 @@ static void rt_precompute_csr_edge_geom_dev(const struct particle_data *d_P,
             RtImpPairLocal loc = {};
             rt_pack_pair_local(i, d_P, d_C, loc);
             const double V_i_c = (double)d_P[i].Mass / rt_fmax(1.0e-30, (double)d_C[i].Density);
-            const double L_i = d_P[i].Get_Particle_Size() * All.cf_atime;
+            const double L_i = rt_cell_vol_phys_size(V_i_c);
             const double hi = rt_fmax(1.0e-30, (double)d_P[i].KernelRadius);
             double hinv_i = 0.0, hinv3_i = 0.0, hinv4_i = 0.0;
             kernel_hinv(hi, &hinv_i, &hinv3_i, &hinv4_i);
@@ -1520,7 +1534,7 @@ static void rt_precompute_csr_edge_geom_dev(const struct particle_data *d_P,
                 const double cnumcrit2 = ((double)CONDITION_NUMBER_DANGER) * ((double)CONDITION_NUMBER_DANGER)
                                        - (double)loc.ConditionNumber * (double)loc.ConditionNumber;
                 compute_finitevol_faces(loc, d_C[j], kern, rinv, r2, V_i_c, V_j_c,
-                                        L_i, d_P[j].Get_Particle_Size() * All.cf_atime, cnumcrit2,
+                                        L_i, rt_cell_vol_phys_size(V_j_c), cnumcrit2,
                                         Face_Area_Vec, Face_Area_Norm, vc1, vc2);
                 if(!(Face_Area_Norm > 0.0) || !isfinite(Face_Area_Norm)) {continue;}
                 d_edge_A[p]     = Face_Area_Norm;
@@ -1598,7 +1612,7 @@ static void rt_eval_compact_flux_register_step_dev(struct particle_data *d_P,
                 RtImpPairOut out = {};
 
                 const double V_a = (double)d_P[a].Mass / (double)d_C[a].Density;
-                const double Particle_Size_a = d_P[a].Get_Particle_Size() * All.cf_atime;
+                const double Particle_Size_a = rt_cell_vol_phys_size(V_a);
                 const double ha = rt_fmax(1.0e-30, (double)d_P[a].KernelRadius);
                 double hinv_a = 0.0, hinv3_a = 0.0, hinv4_a = 0.0;
                 kernel_hinv(ha, &hinv_a, &hinv3_a, &hinv4_a);
@@ -1628,7 +1642,7 @@ static void rt_eval_compact_flux_register_step_dev(struct particle_data *d_P,
                 if(kern.wk_i == 0.0 && kern.wk_j == 0.0) {continue;}
 
                 const double V_b = (double)d_P[b].Mass / (double)d_C[b].Density;
-                const double Particle_Size_b = d_P[b].Get_Particle_Size() * All.cf_atime;
+                const double Particle_Size_b = rt_cell_vol_phys_size(V_b);
                 Vec3<double> Face_Area_Vec = {};
                 double Face_Area_Norm = 0.0, Va_corr = 1.0, Vb_corr = 1.0;
                 compute_finitevol_faces(loc, d_C[b], kern, rinv, r2, V_a, V_b,
@@ -3580,7 +3594,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
             }
         }
         RtImpCsrGraph gr{};
-        rt_build_csr_graph(Ps, nc, nc, gr);
+        if(!rt_build_csr_graph(Ps, nc, nc, gr)) {return false;}
         const size_t nnz = gr.col_idx.size();
         if(!ws.ensure_edges(nnz, false)) {return false;}
         rt_copy_h2d(ws.d_P_sub, Ps, (size_t)nc);
@@ -3637,7 +3651,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
         std::vector<double> corrupt_warm((size_t)N_RT_FREQ_BINS * (size_t)nc, 1.0e18);
         rt_copy_h2d(ws.d_warm_u, corrupt_warm.data(), corrupt_warm.size());
         RtImpCsrGraph gr{};
-        rt_build_csr_graph(ws.h_P_sub.data(), nc, nc, gr);
+        if(!rt_build_csr_graph(ws.h_P_sub.data(), nc, nc, gr)) {return false;}
         int iters_u = 0;
         double r_res = 0.0;
         rt_schur_assemble_dev(ws, nc, nc, gr.col_idx.size(), 1.0e-5);
@@ -3693,7 +3707,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
             }
         }
         RtImpCsrGraph gr{};
-        rt_build_csr_graph(Ps, nc, ntot, gr);
+        if(!rt_build_csr_graph(Ps, nc, ntot, gr)) {return false;}
         const size_t nnz = gr.col_idx.size();
         const size_t nge = gr.ghost_edge_idx.size();
         if(!ws.ensure_edges(nnz, true, nge)) {return false;}
@@ -3882,7 +3896,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
             }
         }
         RtImpCsrGraph gr{};
-        rt_build_csr_graph(Ps, nc, nc, gr);
+        if(!rt_build_csr_graph(Ps, nc, nc, gr)) {return false;}
         const size_t nnz = gr.col_idx.size();
         if(!ws.ensure_edges(nnz, true)) {return false;}
         rt_copy_h2d(ws.d_P_sub, Ps, (size_t)nc);
@@ -3955,7 +3969,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
                     }
                 }
                 RtImpCsrGraph grg{};
-                rt_build_csr_graph(Pg, nc_g, ntot_g, grg);
+                if(!rt_build_csr_graph(Pg, nc_g, ntot_g, grg)) {return false;}
                 if(ws.ensure_edges(grg.col_idx.size(), false, grg.ghost_edge_idx.size())) {
                     rt_copy_h2d(ws.d_P_sub, Pg, (size_t)ntot_g);
                     rt_copy_h2d(ws.d_C_sub, Cg, (size_t)ntot_g);
@@ -4037,7 +4051,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
                     e0_sum += (double)Cf[i].Rad_E_gamma[0];
                 }
                 RtImpCsrGraph grf{};
-                rt_build_csr_graph(Pf, nc_f, nc_f, grf);
+                if(!rt_build_csr_graph(Pf, nc_f, nc_f, grf)) {return false;}
                 if(!ws.ensure_edges(grf.col_idx.size(), false, 0u)) {return false;}
                 rt_copy_h2d(ws.d_P_sub, Pf, (size_t)nc_f);
                 rt_copy_h2d(ws.d_C_sub, Cf, (size_t)nc_f);
@@ -4156,11 +4170,13 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
         }
     }
 
-    /* Test H: Comoving physical-state invariance (a=0.5 vs a=1.0) for BOTH Schur-PCG
-     * (face area, inv_r, volume, Schur G_ij, Dt_Rad_E_gamma, Dt_Rad_Flux) AND explicit FCT
-     * (Particle_Size*cf_atime, tau_c_a, compute_finitevol_faces, rt_diffusion_explicit_compute_pair_impl). */
+    /* Test H: Comoving physical-state invariance (non-power-of-two a=0.37 vs a=1.0) for BOTH
+     * Schur-PCG (face area, inv_r, volume, Schur G_ij, Dt_Rad_E_gamma, Dt_Rad_Flux) AND explicit FCT
+     * (cbrt(V)*cf_atime, tau_c_a, compute_finitevol_faces, rt_diffusion_explicit_compute_pair_impl),
+     * plus periodic-seam CSR wrap verification across +/-L/2. */
     {
         bool h_ok = false;
+        bool per_ok = true;
         double rel_schur_dE = 1.0, rel_schur_dF = 1.0, rel_fct_E = 1.0;
         RtImpDevWs &ws = g_rt_imp_ctx.ws;
         const int nc_h = 16;
@@ -4194,6 +4210,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
                 std::memset(Ch, 0, (size_t)nc_h * sizeof(struct gas_cell_data));
                 const double inv_a = 1.0 / a_val;
                 const double a3    = a_val * a_val * a_val;
+                const double ngb_cbrt = cbrt(32.0);
                 for(int i = 0; i < nc_h; i++) {
                     const int ix = i % 4, iy = (i / 4) % 2, iz = i / 8;
                     Ph[i].Type = 0; Ph[i].ID = (MyIDType)(7000 + i); Ph[i].Mass = 1.0e-5;
@@ -4202,7 +4219,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
                     Ph[i].Pos[1] = (0.01 * (double)iy + 0.0005 * ((i * 7) % 3)) * inv_a;
                     Ph[i].Pos[2] = (0.01 * (double)iz + 0.0006 * ((i * 11) % 3)) * inv_a;
                     Ph[i].KernelRadius = 0.028 * inv_a;
-                    Ph[i].NumNgb = 32.0; Ph[i].DrkernNgbFactor = 1.0;
+                    Ph[i].NumNgb = (MyFloat)ngb_cbrt; Ph[i].DrkernNgbFactor = 1.0;
                     Ch[i].Mass = Ph[i].Mass;
                     Ch[i].Density = 10.0 * a3; /* same physical rho_phys = 10.0 */
                     Ch[i].InternalEnergy = 50.0; Ch[i].InternalEnergyPred = 50.0;
@@ -4259,7 +4276,7 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
                     }
                 }
 
-                /* 2. Explicit FCT pair-flux evaluation (exercises Particle_Size*cf_atime, tau_c_a, compute_finitevol_faces) */
+                /* 2. Explicit FCT pair-flux evaluation (exercises cbrt(V)*cf_atime, tau_c_a, compute_finitevol_faces) */
                 rt_refresh_compact_gradients_dev(ws.d_P_sub, ws.d_C_sub, nc_h, ws.d_row_ptr, ws.d_col_idx, nullptr);
                 std::vector<int> stride1((size_t)nc_h, 1);
                 std::vector<double> z_regE((size_t)nc_h * (size_t)N_RT_FREQ_BINS, 0.0);
@@ -4277,8 +4294,8 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
                 return true;
             };
 
-            std::vector<double> dE1, dF1, fct1, dE05, dF05, fct05;
-            if(run_at_a(1.0, dE1, dF1, fct1) && run_at_a(0.5, dE05, dF05, fct05)) {
+            std::vector<double> dE1, dF1, fct1, dE037, dF037, fct037;
+            if(run_at_a(1.0, dE1, dF1, fct1) && run_at_a(0.37, dE037, dF037, fct037)) {
                 auto rel_l2 = [](const std::vector<double> &a, const std::vector<double> &b) -> double {
                     double d2 = 0.0, r2 = 0.0;
                     for(size_t i = 0; i < a.size(); i++) {
@@ -4287,20 +4304,46 @@ bool rt_implicit_schur_self_test_all(MPI_Comm comm)
                     }
                     return (r2 > 0.0) ? sqrt(d2 / r2) : sqrt(d2);
                 };
-                rel_schur_dE = rel_l2(dE1, dE05);
-                rel_schur_dF = rel_l2(dF1, dF05);
-                rel_fct_E    = rel_l2(fct1, fct05);
-                double n_dE = 0.0, n_fct = 0.0;
+                rel_schur_dE = rel_l2(dE1, dE037);
+                rel_schur_dF = rel_l2(dF1, dF037);
+                rel_fct_E    = rel_l2(fct1, fct037);
+                double n_dE = 0.0, n_dF = 0.0, n_fct = 0.0;
                 for(double v : dE1) {n_dE += v * v;}
+                for(double v : dF1) {n_dF += v * v;}
                 for(double v : fct1) {n_fct += v * v;}
-                h_ok = (n_dE > 0.0) && (n_fct > 0.0) &&
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                const bool df_nz = (n_dF > 0.0);
+#else
+                const bool df_nz = true;
+                (void)n_dF;
+#endif
+#ifdef BOX_PERIODIC
+                /* 3. Periodic-seam CSR wrap check across +/-L/2: anchor at x=0.5*L so cells at
+                 *    x=0.01 and x=L-0.01 map to rx ~ +/-0.5*L and MUST connect via per[0]=true. */
+                if(boxSize_X > 1.0) {
+                    struct particle_data Pp[3];
+                    std::memset(Pp, 0, sizeof(Pp));
+                    Pp[0].Pos[0] = 0.5 * boxSize_X; Pp[0].KernelRadius = 0.05;
+                    Pp[1].Pos[0] = 0.01;            Pp[1].KernelRadius = 0.05;
+                    Pp[2].Pos[0] = boxSize_X - 0.01; Pp[2].KernelRadius = 0.05;
+                    RtImpCsrGraph grp{};
+                    per_ok = rt_build_csr_graph(Pp, 3, 3, grp);
+                    if(per_ok) {
+                        bool has_12 = false, has_21 = false;
+                        for(int p = grp.row_ptr[1]; p < grp.row_ptr[2]; p++) {if(grp.col_idx[(size_t)p] == 2) {has_12 = true;}}
+                        for(int p = grp.row_ptr[2]; p < grp.row_ptr[3]; p++) {if(grp.col_idx[(size_t)p] == 1) {has_21 = true;}}
+                        per_ok = has_12 && has_21;
+                    }
+                }
+#endif
+                h_ok = (n_dE > 0.0) && df_nz && (n_fct > 0.0) && per_ok &&
                        (rel_schur_dE < 1.0e-11) && (rel_schur_dF < 1.0e-11) && (rel_fct_E < 1.0e-11);
             }
         }
         if(!h_ok) {all_ok = false;}
         if(rank == 0) {
-            printf("RT_IMPLICIT_SCHUR_UNIT_COMOVING_INVARIANCE ok=%d rel_dE=%.3e rel_dF=%.3e rel_fct=%.3e\n",
-                   h_ok ? 1 : 0, rel_schur_dE, rel_schur_dF, rel_fct_E);
+            printf("RT_IMPLICIT_SCHUR_UNIT_COMOVING_INVARIANCE ok=%d per_ok=%d rel_dE=%.3e rel_dF=%.3e rel_fct=%.3e\n",
+                   h_ok ? 1 : 0, per_ok ? 1 : 0, rel_schur_dE, rel_schur_dF, rel_fct_E);
         }
     }
 
