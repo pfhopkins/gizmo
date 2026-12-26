@@ -2757,8 +2757,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                             MPI_Bcast(g2, 2, MPI_DOUBLE, 0, MPI_COMM_WORLD);
                             const CfAlphaRejectReason sh_br = cf_alpha_budget_check(
                                 cb.cum_abs_alpha, cb.cum_signed_alpha, cb.cum_sq_alpha, cb.headroom_recal_used,
-                                cb.keys, cb.alpha_budget_ti,
-                                glob_keys_sorted, (int64_t)All.Ti_Current, ti_cooldown,
+                                cb.keys, cb.alpha_budget_time,
+                                glob_keys_sorted, (double)All.Time, dt_cooldown,
                                 g2[0], budget_cap, has_gas_b, mode);
                             if(sh_br != CF_ALPHA_OK) {b_sh--; continue;}
                             sh_signed_a = g2[0];
@@ -3250,7 +3250,10 @@ static void cf_close_due_windows(void)
                  * topology epoch, NumPart, no force_rebuild, no unapplied event spheres, drift <= cell_w_min);
                  * if coverage is invalid OR the sparse visit cap exhausts, route fail-closed to recovery! */
                 if(!loc_ic) {
-                    if(!g_cf_spatial_grid.is_valid_for_query(ml_engine_topology_epoch())) {
+                    long long dc_c = 0, rr_c = 0;
+                    ghost_exchange_topology_stamp(&dc_c, &rr_c);
+                    const uint64_t topo_c = ml_engine_pack_topology_epoch(dc_c, rr_c);
+                    if(!g_cf_spatial_grid.is_valid_for_query(topo_c)) {
                         loc_ic = 1;
                     } else {
                         const double r_inact_chk = glob_ienv[0] + std::max(glob_ienv[1], g_cf_spatial_grid.h_gas_max_loc);
