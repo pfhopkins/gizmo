@@ -835,9 +835,9 @@ bool ml_op_rt_init(void)
     sp.arch.layers[0]       = {ML_LAYER_DENSE, ML_RT_NN_IN, ML_RT_NN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp.arch.layers[1]       = {ML_LAYER_DENSE, ML_RT_NN_H,  ML_RT_NN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp.arch.layers[2]       = {ML_LAYER_DENSE, ML_RT_NN_H,  ML_RT_NN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
-    sp.loss                 = {ML_LOSS_HUBER_ABS, 0.1, 0.0, 1.0, 0.0};
-    sp.opt                  = {ML_OPT_ADAM, 0.005, 0.0, 10.0};
-    sp.gate                 = {0.15, 0.30, 0.80, 2.0, 0.05};
+    sp.loss                 = {ML_LOSS_HUBER_ABS, 0.1, 0.25, 1.0, 0.0};
+    sp.opt                  = {ML_OPT_ADAM, 0.01, 1.0e-4, 10.0};
+    sp.gate                 = {0.20, 0.45, 1.20, 0.1, 0.05};
     const int id = ml_engine_register_operator(sp, false);
     if(id < 0) {return false;}
     g_ml_rt_ctx.op_id     = id;
@@ -975,7 +975,10 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
 #ifdef RT_IMPLICIT_SCHUR_SELF_TEST
     if(!rt_implicit_schur_self_test_all(comm)) {ok = 0;}
 #endif
-    /* 1. ML warm-start registration + 12->24->24->1 MLP & norm-aux pack/unpack sanity */
+    /* 1. Reset Engine 1 cleanly + ML warm-start registration + 12->24->24->1 MLP & norm-aux pack/unpack sanity */
+    ml_engine_finalize();
+    ml_engine_init();
+    g_ml_rt_ctx.op_id = -1;
     if(!ml_op_rt_init()) {ok = 0;}
     double par[ML_RT_NN_H * ML_RT_NN_IN + ML_RT_NN_H +
                ML_RT_NN_H * ML_RT_NN_H  + ML_RT_NN_H +
@@ -989,8 +992,9 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
 
     /* 2. Stage 4.5 S45-A: End-to-end async Engine 1 DAG submit -> idle pump -> collective publish
      *    -> zero-copy device lease parity + negative-control bad-model RMSE rejection */
-    if(ok && ml_engine_alloc_generic_pools()) {
-        constexpr int N_SYN = 256;
+    if(!ml_engine_alloc_generic_pools()) {ok = 0;}
+    if(ok) {
+        constexpr int N_SYN = 512;
         std::vector<double> X_syn((size_t)N_SYN * (size_t)ML_RT_NN_IN, 0.0);
         std::vector<double> Y_syn((size_t)N_SYN, 0.0);
         for(int s = 0; s < N_SYN; s++) {

@@ -1094,7 +1094,7 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_k.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
     sp_k.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.5, 1.0, 0.0};
     sp_k.opt                  = {ML_OPT_ADAM, 0.012, 1.0e-4, 10.0};
-    sp_k.gate                 = {0.20, 0.45, 1.20, 0.0, 0.10};
+    sp_k.gate                 = {0.20, 0.45, 1.20, 0.1, 0.10};
 
     /* 2. cf_thermo_3d: 10 -> 16 -> 16 -> 2 (482 params, stride = 13 <= 16) */
     MlOperatorSpec sp_t{};
@@ -1113,7 +1113,7 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_t.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
     sp_t.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.5, 1.0, 0.0};
     sp_t.opt                  = {ML_OPT_ADAM, 0.012, 1.0e-4, 10.0};
-    sp_t.gate                 = {0.20, 0.45, 1.20, 0.0, 0.10};
+    sp_t.gate                 = {0.20, 0.45, 1.20, 0.1, 0.10};
 
     g_cf_ctx.op_kin    = ml_engine_register_operator(sp_k, false);
     g_cf_ctx.op_thermo = ml_engine_register_operator(sp_t, false);
@@ -1659,7 +1659,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
      *               Exact (M, P, L, E) Conservation + Mode 1 Beats Mode 3 + Multi-Rank Parity! */
     double m1_err = 1.0, m3_err = 0.0, dP_err = 1.0, dL_err = 1.0, dE_err = 1.0;
     if(ok) {
-        constexpr int N_TOT = 128;
+        constexpr int N_TOT = 256;
         const double dt_cal = 0.12;
         const double cool_rate = 2.0; /* exact analytic exponential cooling exp(-cool_rate * dt) */
         const double cool_fac  = std::exp(-cool_rate * dt_cal);
