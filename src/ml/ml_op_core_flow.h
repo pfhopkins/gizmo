@@ -38,10 +38,10 @@
 
 constexpr int ML_CF_MAX_POCKETS = 4;
 constexpr int ML_CF_KIN_IN      = 9;
-constexpr int ML_CF_KIN_H       = 24;
+constexpr int ML_CF_KIN_H       = 16;
 constexpr int ML_CF_KIN_OUT     = 6;
 constexpr int ML_CF_TH_IN       = 10;
-constexpr int ML_CF_TH_H        = 20;
+constexpr int ML_CF_TH_H        = 16;
 constexpr int ML_CF_TH_OUT      = 2;
 constexpr int ML_CF_AUX_COUNT   = 32;
 constexpr int ML_CF_MAX_MEMBERS = 16384;

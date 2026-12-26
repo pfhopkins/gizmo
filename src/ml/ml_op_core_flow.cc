@@ -1092,11 +1092,11 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_k.arch.layers[0]       = {ML_LAYER_DENSE, ML_CF_KIN_IN, ML_CF_KIN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_k.arch.layers[1]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_k.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
-    sp_k.loss                 = {ML_LOSS_HUBER_ABS, 0.2, 0.0, 1.0, 0.0};
-    sp_k.opt                  = {ML_OPT_ADAM, 0.008, 0.0, 10.0};
-    sp_k.gate                 = {0.25, 0.50, 1.50, 1.0, 0.10};
+    sp_k.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.5, 1.0, 0.0};
+    sp_k.opt                  = {ML_OPT_ADAM, 0.012, 1.0e-4, 10.0};
+    sp_k.gate                 = {0.20, 0.45, 1.20, 0.0, 0.10};
 
-    /* 2. cf_thermo_3d: 10 -> 20 -> 20 -> 2 (682 params, stride = 13 <= 16) */
+    /* 2. cf_thermo_3d: 10 -> 16 -> 16 -> 2 (482 params, stride = 13 <= 16) */
     MlOperatorSpec sp_t{};
     std::snprintf(sp_t.name, sizeof(sp_t.name), "cf_thermo_3d");
     sp_t.n_slots              = ML_CF_MAX_POCKETS;
@@ -1111,9 +1111,9 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_t.arch.layers[0]       = {ML_LAYER_DENSE, ML_CF_TH_IN, ML_CF_TH_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_t.arch.layers[1]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_t.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
-    sp_t.loss                 = {ML_LOSS_HUBER_ABS, 0.2, 0.0, 1.0, 0.0};
-    sp_t.opt                  = {ML_OPT_ADAM, 0.008, 0.0, 10.0};
-    sp_t.gate                 = {0.25, 0.50, 1.50, 1.0, 0.10};
+    sp_t.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.5, 1.0, 0.0};
+    sp_t.opt                  = {ML_OPT_ADAM, 0.012, 1.0e-4, 10.0};
+    sp_t.gate                 = {0.20, 0.45, 1.20, 0.0, 0.10};
 
     g_cf_ctx.op_kin    = ml_engine_register_operator(sp_k, false);
     g_cf_ctx.op_thermo = ml_engine_register_operator(sp_t, false);
