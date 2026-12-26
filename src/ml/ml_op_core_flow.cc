@@ -915,7 +915,8 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
                     d_acc(i, 2) = agz + apz + d_aext(i, 2);
                     if(mi.is_gas) {
                         const double lim = 0.5 * d_u(i) / hdt;
-                        const double u_n = d_u(i) + hdt * (ml_cf_clamp(du_rate, -lim, lim) + d_duext(i));
+                        const double du_cool_sub = d_duc(i) / (double)n_sub;
+                        const double u_n = d_u(i) + hdt * (ml_cf_clamp(du_rate, -lim, lim) + d_duext(i)) + du_cool_sub;
                         d_u_new(i) = ml_cf_fmax(u_min, u_n);
                         const double dln_r = ml_cf_clamp((drho_rate / ml_cf_fmax(1.0e-30, d_rho(i))) * hdt, -0.25, 0.25);
                         d_rho_new(i) = ml_cf_fmax(1.0e-30, d_rho(i) * exp(dln_r));
@@ -959,7 +960,7 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
                 o.v1[d] = d_vel(i, d);
             }
             const double du_cool = d_duc(i);
-            const double u_final = mi.is_gas ? ml_cf_fmax(u_min, d_u(i) + du_cool) : 0.0;
+            const double u_final = mi.is_gas ? ml_cf_fmax(u_min, d_u(i)) : 0.0;
             o.u1             = u_final;
             o.rho1           = d_rho(i);
             o.du_cool_signed = du_cool;

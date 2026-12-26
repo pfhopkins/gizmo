@@ -1907,6 +1907,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                         }
                         double g2[2] = {sa_t, rd_t};
                         MPI_Bcast(g2, 2, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+                        const CfAlphaRejectReason sh_br = cf_alpha_budget_check(
+                            pc.cum_abs_alpha, pc.cum_signed_alpha, pc.cum_sq_alpha, pc.headroom_recal_used,
+                            pc.alpha_budget_keys, pc.alpha_budget_ti,
+                            glob_keys_sorted, (int64_t)All.Ti_Current, ti_cooldown,
+                            g2[0], budget_cap, has_gas_b, mode);
+                        if(sh_br != CF_ALPHA_OK) {b_sh--; continue;}
                         sh_signed_a = g2[0];
                         sh_rel_de   = g2[1];
                     }
@@ -2346,13 +2352,54 @@ static void cf_close_due_windows(void)
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.window_open || (int64_t)All.Ti_Current < pc.open_ti_end) {continue;}
+        /* For gas pockets at the closing tick, verify across the full domain that NO active
+         * exterior gas/density cell (including 2x density trial-radius headroom) reaches an
+         * interior (is_bndry==0) member whose boundary hydro was not coupled over [t_0, t_1]. */
+        int glob_int_contact = 0;
+        if(pc.meta.has_gas) {
+            const double dt_el = std::max(0.0, (double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval);
+            const double xc1[3] = {
+                pc.meta.x_com[0] + pc.meta.v_com[0] * dt_el + 0.5 * pc.meta.a_com[0] * dt_el * dt_el,
+                pc.meta.x_com[1] + pc.meta.v_com[1] * dt_el + 0.5 * pc.meta.a_com[1] * dt_el * dt_el,
+                pc.meta.x_com[2] + pc.meta.v_com[2] * dt_el + 0.5 * pc.meta.a_com[2] * dt_el * dt_el
+            };
+            double loc_ienv[2] = {-1.0, 0.0}; /* [0]=max |x_int - xc1|, [1]=max h_int */
+            for(size_t k = 0; k < pc.member_indices.size() && k < pc.open_states.size(); k++) {
+                if(!pc.open_states[k].is_gas || pc.open_states[k].is_bndry != 0) {continue;}
+                const int i = pc.member_indices[k];
+                if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+                double pi[3];
+                cf_current_pos(i, pi);
+                const double ri = cf_wrapped_dist(pi, xc1);
+                const double hi = std::max(0.0, (double)P[i].KernelRadius);
+                if(ri > loc_ienv[0]) {loc_ienv[0] = ri;}
+                if(hi > loc_ienv[1]) {loc_ienv[1] = hi;}
+            }
+            double glob_ienv[2] = {-1.0, 0.0};
+            MPI_Allreduce(loc_ienv, glob_ienv, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            int loc_ic = 0;
+            if(glob_ienv[0] >= 0.0) {
+                for(int j : ActiveParticleList) {
+                    if(j < 0 || j >= NumPart || !(P[j].Mass > 0.0)) {continue;}
+                    if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {continue;}
+                    if(P[j].Type != 0 && !density_isactive(j)) {continue;}
+                    double pj[3];
+                    cf_current_pos(j, pj);
+                    const double rj = cf_wrapped_dist(pj, xc1);
+                    const double hj_2x = 2.0 * std::max(0.0, (double)P[j].KernelRadius);
+                    if(rj <= glob_ienv[0] + std::max(hj_2x, glob_ienv[1])) {loc_ic = 1; break;}
+                }
+            }
+            MPI_Allreduce(&loc_ic, &glob_int_contact, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        }
         bool committed = false;
         bool did_rec   = false;
         if(pc.mode == 1) {
+            if(glob_int_contact) {ml_deploy_signal_interrupt(pc.region_id, ML_DEPLOY_INT_HYDRO_FLUX);}
             uint64_t gint = 0ULL;
             const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
-                MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, /*finish_window=*/true, &gint);
-            if(po == ML_DEPLOY_POLL_COMMITTED) {pc.stat_committed++; committed = true;}
+                MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, /*finish_window=*/!glob_int_contact, &gint);
+            if(!glob_int_contact && po == ML_DEPLOY_POLL_COMMITTED) {pc.stat_committed++; committed = true;}
             else if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                 cf_fatal_recovery_stop("ml_superstep:cf_close_mode1", "ml_superstep core-flow: fatal Engine 2 close");
             } else {
@@ -2361,7 +2408,7 @@ static void cf_close_due_windows(void)
                 pc.stat_rejected++;
             }
         } else {
-            int val_loc = cf_validate_members_match(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), &pc.proposed_out) ? 1 : 0;
+            int val_loc = (!glob_int_contact && cf_validate_members_match(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), &pc.proposed_out)) ? 1 : 0;
             int val_all = 0;
             MPI_Allreduce(&val_loc, &val_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             if(val_all && cf_ad_apply_scratch(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr)) {
@@ -2393,7 +2440,7 @@ static void cf_close_due_windows(void)
         cf_clear_pocket_flags(&pc, /*clear_closing=*/!keep_supp, /*clear_cooling=*/!keep_supp);
         gpu_particles_arena_invalidate();
 #ifndef SELFGRAVITY_OFF
-        if(committed) {
+        if(committed || did_rec) {
             TreeReconstructFlag = 1;
             gpu_step_sidx_invalidate();
         }

@@ -379,6 +379,20 @@ void ml_rt_compute_features_dev(int i, int kf, int n_core, int n_tot,
     xf[11] = log(ml_rt_fmax(1.0e-6, C_LIGHT_CODE_REDUCED * dt_macro / hi));
 }
 
+/* Shared SSOT inference & holdout postprocessing: clamps predicted log-ratio correction to [-4, 4]
+ * and enforces the source-free upper bound wu <= max(u_2hop, max(u_n, u_j * exp(nb_max - nb_min))). */
+KOKKOS_INLINE_FUNCTION
+double ml_rt_postprocess_dlog_u_dev(double y_raw, double y_scale,
+                                    double xf0, double xf1, double xf4, double xf7, double xf10)
+{
+    double dlog_u = ml_rt_fmax(-4.0, ml_rt_fmin(4.0, y_raw * y_scale));
+    if(!(xf7 > 1.0e-12)) {
+        const double max_ln_cap = ml_rt_fmax(xf4, ml_rt_fmax(xf0 - xf1, xf10));
+        if(dlog_u > max_ln_cap) {dlog_u = max_ln_cap;}
+    }
+    return dlog_u;
+}
+
 ML_RT_NOINLINE
 static void ml_rt_predict_warm_kernel_dev(MlRtNnDevWs &ws, const RtImplicitDevView &dv,
                                           const double *d_nn_par,
@@ -416,14 +430,11 @@ static void ml_rt_predict_warm_kernel_dev(MlRtNnDevWs &ws, const RtImplicitDevVi
                 xn[f] = ml_rt_fmax(-4.0, ml_rt_fmin(4.0, z));
             }
             ml_rt_mlp_eval_dev(d_nn_par, xn, yo);
-            const double dlog_u = ml_rt_fmax(-4.0, ml_rt_fmin(4.0, yo[0] * norm.y_scale[0]));
+            const double dlog_u = ml_rt_postprocess_dlog_u_dev(
+                yo[0], norm.y_scale[0], xf[0], xf[1], xf[4], xf[7], xf[10]);
             const double u_j_i  = d_u_jac[(size_t)kf * (size_t)n_tot + (size_t)i];
             const double u_2_i  = d_u_2hop[(size_t)kf * (size_t)n_core + (size_t)i];
-            double wu = u_j_i * exp(dlog_u);
-            if(!(xf[7] > 1.0e-12)) {
-                const double u_cap = ml_rt_fmax(u_2_i, exp(ml_rt_fmax(xf[0], xf[1] + xf[10])));
-                if(wu > u_cap) {wu = u_cap;}
-            }
+            const double wu     = u_j_i * exp(dlog_u);
             d_warm_u[(size_t)kf * (size_t)n_core + (size_t)i] = (isfinite(wu) && wu >= 0.0) ? wu : u_2_i;
         });
 }
@@ -550,7 +561,14 @@ static bool ml_rt_verify_new_generation_rmse_collective(MPI_Comm comm, MlOpRtCtx
                     const double *row = &matched->recs[(size_t)k * (size_t)rec_w];
                     double yo[ML_RT_NN_OUT] = {0.0};
                     ml_rt_mlp_eval_dev(cpar.data(), row, yo);
-                    const double err = (yo[0] - row[ML_RT_NN_IN]) * nb.y_scale[0];
+                    const double xf0  = row[0]  * nb.half[0]  + nb.mid[0];
+                    const double xf1  = row[1]  * nb.half[1]  + nb.mid[1];
+                    const double xf4  = row[4]  * nb.half[4]  + nb.mid[4];
+                    const double xf7  = row[7]  * nb.half[7]  + nb.mid[7];
+                    const double xf10 = row[10] * nb.half[10] + nb.mid[10];
+                    const double pred_dlog = ml_rt_postprocess_dlog_u_dev(
+                        yo[0], nb.y_scale[0], xf0, xf1, xf4, xf7, xf10);
+                    const double err = pred_dlog - row[ML_RT_NN_IN] * nb.y_scale[0];
                     if(std::isfinite(err)) {mse += err * err; nv++;} else {all_fin = false; break;}
                 }
                 if(all_fin && nv > 0) {
@@ -1049,7 +1067,8 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
         for(int s = 0; s < N_SYN; s++) {
             double y_acc = 0.0;
             for(int f = 0; f < ML_RT_NN_IN; f++) {
-                const double v = std::sin(0.13 * (double)(s + 1) * (double)(f + 1));
+                double v = std::sin(0.13 * (double)(s + 1) * (double)(f + 1));
+                if(f == 7) {v = 0.5 + 0.5 * std::fabs(v);} /* non-negative source feature */
                 X_syn[(size_t)s * (size_t)ML_RT_NN_IN + (size_t)f] = v;
                 if(f < 4) {y_acc += 0.25 * v;}
             }
