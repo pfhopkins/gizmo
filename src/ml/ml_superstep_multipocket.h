@@ -1024,10 +1024,6 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.pending_b_cut = b_cut;
         if(pc.is_inflight.size()     < (size_t)NumPart) {pc.is_inflight.resize((size_t)NumPart, 0u);}
         if(pc.is_opening_supp.size() < (size_t)NumPart) {pc.is_opening_supp.resize((size_t)NumPart, 0u);}
-        if(committed) {
-            pc.cum_abs_alpha += pc.pending_abs_alpha;
-            if(pc.pending_abs_alpha > pc.max_abs_alpha) {pc.max_abs_alpha = pc.pending_abs_alpha;}
-        }
         if(pc.is_closing_supp.size() < (size_t)NumPart) {pc.is_closing_supp.resize((size_t)NumPart, 0u);}
         if(pc.is_cooling_supp.size() < (size_t)NumPart) {pc.is_cooling_supp.resize((size_t)NumPart, 0u);}
         for(int idx : pc.member_indices) {
