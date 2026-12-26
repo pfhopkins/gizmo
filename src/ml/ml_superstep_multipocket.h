@@ -68,10 +68,12 @@ struct CfPocketCtx {
     int64_t                      cal_ti_beg = 0;
     int                          cal_attempts = 0;
     double                       last_eval_ms = 0.01;
-    double                       pending_abs_alpha = 0.0;
+    double                       pending_signed_alpha = 0.0;
     double                       cum_abs_alpha = 0.0;
+    double                       cum_signed_alpha = 0.0;
+    double                       cum_sq_alpha = 0.0;
     int64_t                      alpha_budget_ti = 0;
-    std::vector<MlParticleKey>   alpha_budget_keys; /* sorted global member cohort keys anchored to cum_abs_alpha */
+    std::vector<MlParticleKey>   alpha_budget_keys; /* sorted global member cohort keys anchored to cum_signed/sq/abs_alpha */
     int                          last_jump_bins = 2;
     std::vector<MlCfMemberState> cal_open_states;
 
@@ -132,34 +134,59 @@ static inline double cf_key_overlap_frac(const std::vector<MlParticleKey> &cur,
     return (double)shared / (double)std::max(cur.size(), anchor.size());
 }
 
-/* Member-cohort anchored cumulative |alpha| budget helper (shared by production and unit test):
+/* Member-cohort anchored energy-drift & thermostat budget helper (shared by production & unit test):
  * Anchored to the sorted member-key set rather than COM position, so an orbiting core carrying the
  * same particles does NOT reset its secular drift budget by translating.
- * - New cohort (key overlap < 0.50): re-anchors and resets budget for all modes.
- * - Gas pockets (allow_cooldown_reset=true): also reset after ti_cooldown ticks.
- * - Collisionless pockets (allow_cooldown_reset=false): NEVER reset on cooldown; Mode 1 re-anchors
- *   via fresh calibration (`cal_epoch++`), while Modes 2/3 cleanly hand the saturated cohort back
- *   to native GIZMO until the member cohort turns over (< 50% key overlap). */
+ * - New cohort (key overlap < 0.50): re-anchors and resets cum_abs_alpha, cum_signed_alpha, cum_sq_alpha.
+ * - Gas pockets (has_gas=true): thermostat activity cum_abs_alpha <= 0.50 per cooldown/recal epoch.
+ * - Collisionless pockets (has_gas=false) — unified across Modes 1, 2, AND 3:
+ *     1. Cohort-lifetime signed net drift |cum_signed_alpha| <= cap (0.02 Mode 2, 0.04 Mode 1),
+ *        NEVER reset by cooldown OR Mode 1 recalibration while cohort overlap >= 50%.
+ *     2. Cohort-lifetime quadratic RMS drift sum(alpha^2) <= cap^2 (RMS <= 2% Mode 2, <= 4% Mode 1),
+ *        bounding high-amplitude alternating flapping near the per-window gate while allowing hundreds
+ *        of tiny (~0.1%) zero-mean oscillations on stable cores!
+ *     3. Rejected hypothetical proposals NEVER mutate cum_signed/cum_sq (only committed windows accumulate),
+ *        allowing the retry loop to step b_try down cleanly without prematurely locking a cohort.
+ *     4. Mode 1 per-epoch jitter |alpha| (cum_abs_alpha) <= cap triggers fresh recalibration
+ *        (recalibration resets cum_abs_alpha=0 on publish while preserving cum_signed_alpha & cum_sq_alpha). */
 static inline bool cf_alpha_budget_check(double &cum_abs_alpha,
+                                         double &cum_signed_alpha,
+                                         double &cum_sq_alpha,
                                          std::vector<MlParticleKey> &budget_keys,
                                          int64_t &budget_ti,
                                          const std::vector<MlParticleKey> &cur_keys_sorted,
                                          int64_t ti_cur, int64_t ti_cooldown,
-                                         double abs_a_try, double cap = 0.50,
-                                         bool allow_cooldown_reset = true)
+                                         double signed_a_try, double cap,
+                                         bool has_gas, int mode)
 {
     const bool new_cohort = budget_keys.empty() || (cf_key_overlap_frac(cur_keys_sorted, budget_keys) < 0.50);
-    const bool cooled     = allow_cooldown_reset && ((ti_cur - budget_ti) > ti_cooldown);
+    const bool cooled     = has_gas && ((ti_cur - budget_ti) > ti_cooldown);
     if(new_cohort || cooled) {
-        cum_abs_alpha = 0.0;
-        budget_keys   = cur_keys_sorted;
-        budget_ti     = ti_cur;
+        cum_abs_alpha    = 0.0;
+        cum_signed_alpha = 0.0;
+        cum_sq_alpha     = 0.0;
+        budget_keys      = cur_keys_sorted;
+        budget_ti        = ti_cur;
     }
-    if(cum_abs_alpha >= cap || (cum_abs_alpha + abs_a_try) > cap) {
-        if(cum_abs_alpha < cap) {
-            cum_abs_alpha = cap + 1.0e-9;
-            budget_ti     = ti_cur;
+    const double abs_a_try = std::fabs(signed_a_try);
+    if(has_gas) {
+        if(cum_abs_alpha >= cap || (cum_abs_alpha + abs_a_try) > cap) {
+            if(cum_abs_alpha < cap) {
+                cum_abs_alpha = cap + 1.0e-9;
+                budget_ti     = ti_cur;
+            }
+            return false;
         }
+        return true;
+    }
+    const double cap_sq = cap * cap;
+    if(std::fabs(cum_signed_alpha) >= cap || std::fabs(cum_signed_alpha + signed_a_try) > cap) {
+        return false;
+    }
+    if(cum_sq_alpha >= cap_sq || (cum_sq_alpha + signed_a_try * signed_a_try) > cap_sq) {
+        return false;
+    }
+    if(mode == 1 && (cum_abs_alpha >= cap || (cum_abs_alpha + abs_a_try) > cap)) {
         return false;
     }
     return true;
@@ -716,7 +743,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 MPI_COMM_WORLD, r, topo_ep, dt_actual, end_loc.data(), (int)end_loc.size(),
                 pc.meta.has_gas ? cal_ub.data() : nullptr);
             pc.cal_open_states.clear();
-            pc.cum_abs_alpha   = 0.0;
+            pc.cum_abs_alpha = 0.0;
+            if(pc.meta.has_gas) {pc.cum_signed_alpha = 0.0; pc.cum_sq_alpha = 0.0;} /* Collisionless lifetime drift survives recal! */
             pc.alpha_budget_ti = (int64_t)All.Ti_Current;
         }
     }
@@ -1047,7 +1075,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_txn_id    = pc.next_txn_id++;
         pc.proposed_out.assign(loc_idx.size(), MlCfMemberOut{});
 
-        /* Gather global sorted member keys across ranks for member-cohort budget anchoring (O(M_pocket)) */
+        /* Gather global sorted member keys across ranks for member-cohort budget anchoring.
+         * Bounded strictly by n_tot_k <= ML_CF_MAX_MEMBERS (16384 << 89M int-byte limit). */
         std::vector<MlParticleKey> glob_keys_sorted;
         {
             int n_ranks_w = 1;
@@ -1057,6 +1086,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             MPI_Allgather(&n_loc_k, 1, MPI_INT, kcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
             int n_tot_k = 0;
             for(int rk = 0; rk < n_ranks_w; rk++) {kdisp[(size_t)rk] = n_tot_k; n_tot_k += kcnt[(size_t)rk];}
+            if(n_tot_k <= 0 || n_tot_k > ML_CF_MAX_MEMBERS) {continue;}
             std::vector<int> bcnt((size_t)n_ranks_w), bdisp((size_t)n_ranks_w);
             for(int rk = 0; rk < n_ranks_w; rk++) {
                 bcnt[(size_t)rk]  = kcnt[(size_t)rk]  * (int)sizeof(MlParticleKey);
@@ -1068,43 +1098,52 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             std::sort(glob_keys_sorted.begin(), glob_keys_sorted.end(), cf_key_less);
         }
 
-        const int64_t ti_cooldown  = 20LL * (1LL << b_cut);
-        const double  budget_cap   = cf_alpha_budget_cap(pm.has_gas != 0, mode);
-        const bool    cool_reset   = (pm.has_gas != 0);
-        if(!cf_alpha_budget_check(pc.cum_abs_alpha, pc.alpha_budget_keys, pc.alpha_budget_ti,
+        const int64_t ti_cooldown = 20LL * (1LL << b_cut);
+        const bool    has_gas_b   = (pm.has_gas != 0);
+        const double  budget_cap  = cf_alpha_budget_cap(has_gas_b, mode);
+        const double  cap_sq_b    = budget_cap * budget_cap;
+        if(!cf_alpha_budget_check(pc.cum_abs_alpha, pc.cum_signed_alpha, pc.cum_sq_alpha,
+                                  pc.alpha_budget_keys, pc.alpha_budget_ti,
                                   glob_keys_sorted, (int64_t)All.Ti_Current, ti_cooldown,
-                                  0.0, budget_cap, cool_reset)) {
-            if(mode == 1) {pc.cal_epoch++;}
+                                  0.0, budget_cap, has_gas_b, mode)) {
+            if(mode == 1 && (has_gas_b || (std::fabs(pc.cum_signed_alpha) < budget_cap && pc.cum_sq_alpha < cap_sq_b))) {
+                pc.cal_epoch++;
+            }
             continue;
         }
         const auto t_prop_loop0 = std::chrono::steady_clock::now();
         bool prop_ok = false;
         bool hit_alpha_budget = false;
-        double accepted_abs_alpha = 0.0;
+        double accepted_signed_alpha = 0.0;
         int b_try = b_cut;
         double dt_try = dt_w;
         for(int attempt = 0; attempt < 5 && b_try >= glob_min_in + 2; attempt++) {
             dt_try = (double)(1LL << b_try) * All.Timebase_interval;
             mark_bndry_for_dt(dt_try);
             eval_cool_baseline(dt_try);
-            double ev_ms_try = 0.0, abs_a_try = 0.0;
+            double ev_ms_try = 0.0, signed_a_try = 0.0;
             const bool ok_try = ml_op_core_flow_propose_collective(
                 MPI_COMM_WORLD, mode, pm, dt_try,
                 loc_states.data(), (int)loc_states.size(),
                 pm.has_gas ? loc_ub.data() : nullptr,
                 pm.has_gas ? loc_duc.data() : nullptr,
-                pc.proposed_out.data(), &ev_ms_try, &abs_a_try);
+                pc.proposed_out.data(), &ev_ms_try, &signed_a_try);
             if(ok_try) {
-                double glob_abs_a = 0.0;
-                MPI_Allreduce(&abs_a_try, &glob_abs_a, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-                if(!cf_alpha_budget_check(pc.cum_abs_alpha, pc.alpha_budget_keys, pc.alpha_budget_ti,
+                /* cdiag.alpha is identically computed on every rank from globally sorted all_mem/all_out;
+                 * MPI_Bcast from rank 0 enforces bit-exact rank agreement without masking sign. */
+                double glob_signed_a = signed_a_try;
+                MPI_Bcast(&glob_signed_a, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+                if(!cf_alpha_budget_check(pc.cum_abs_alpha, pc.cum_signed_alpha, pc.cum_sq_alpha,
+                                          pc.alpha_budget_keys, pc.alpha_budget_ti,
                                           glob_keys_sorted, (int64_t)All.Ti_Current, ti_cooldown,
-                                          glob_abs_a, budget_cap, cool_reset)) {
+                                          glob_signed_a, budget_cap, has_gas_b, mode)) {
                     hit_alpha_budget = true;
-                    break;
+                    if(has_gas_b) {break;} /* gas cooldown tripped */
+                    b_try--;
+                    continue; /* collisionless: step down b_try rather than prematurely locking cohort */
                 }
                 prop_ok = true;
-                accepted_abs_alpha = glob_abs_a;
+                accepted_signed_alpha = glob_signed_a;
                 break;
             }
             b_try--;
@@ -1113,21 +1152,22 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             std::chrono::steady_clock::now() - t_prop_loop0).count();
         if(!prop_ok) {
             pc.stat_rejected++;
-            if(hit_alpha_budget && mode == 1) {
-                /* Keep pocket closed until recalibration finishes (which resets cum_abs_alpha) */
+            if(hit_alpha_budget && mode == 1 &&
+               (has_gas_b || (std::fabs(pc.cum_signed_alpha) < budget_cap && pc.cum_sq_alpha < cap_sq_b))) {
+                /* Keep pocket closed until recalibration finishes (resets cum_abs_alpha; collisionless lifetime drift preserved) */
                 pc.cal_epoch++;
             }
             continue;
         }
-        pc.open_states       = loc_states; /* copied AFTER accepted dt_try so is_bndry flags match */
-        b_cut                = b_try;
-        dt_w                 = dt_try;
-        pc.open_dt_phys      = dt_w;
-        pc.open_ti_beg       = (int64_t)All.Ti_Current;
-        pc.open_ti_end       = (int64_t)All.Ti_Current + (1LL << b_cut);
-        pc.last_eval_ms      = ev_ms_tot;
-        pc.pending_abs_alpha = accepted_abs_alpha;
-        pc.last_jump_bins    = b_cut - glob_min_in;
+        pc.open_states          = loc_states; /* copied AFTER accepted dt_try so is_bndry flags match */
+        b_cut                   = b_try;
+        dt_w                    = dt_try;
+        pc.open_dt_phys         = dt_w;
+        pc.open_ti_beg          = (int64_t)All.Ti_Current;
+        pc.open_ti_end          = (int64_t)All.Ti_Current + (1LL << b_cut);
+        pc.last_eval_ms         = ev_ms_tot;
+        pc.pending_signed_alpha = accepted_signed_alpha;
+        pc.last_jump_bins       = b_cut - glob_min_in;
 
         if(mode == 1) {
             MlDeployRegionStatus st{};
@@ -1358,7 +1398,10 @@ static void cf_close_due_windows(void)
             }
         }
         if(committed) {
-            pc.cum_abs_alpha += pc.pending_abs_alpha;
+            pc.cum_abs_alpha    += std::fabs(pc.pending_signed_alpha);
+            pc.cum_signed_alpha += pc.pending_signed_alpha;
+            pc.cum_sq_alpha     += pc.pending_signed_alpha * pc.pending_signed_alpha;
+            pc.pending_signed_alpha = 0.0;
         }
         if(pc.is_closing_supp.size() < (size_t)NumPart) {pc.is_closing_supp.resize((size_t)NumPart, 0u);}
         for(int idx : pc.member_indices) {
@@ -1697,61 +1740,99 @@ static bool self_test_multipocket(MPI_Comm comm)
         ml_deploy_reset();
     }
 
-    /* 4. Known-positive member-cohort |alpha| budget hold check + boundary classifier check */
+    /* 4. Known-positive member-cohort signed/sq/abs |alpha| budget + Mode 1 recalibration + boundary classifier */
     {
         std::vector<MlParticleKey> cohort_a, cohort_b;
         for(int k = 1; k <= 8; k++)  {cohort_a.push_back({(uint64_t)k, 0ULL, 0ULL});}
         for(int k = 10; k <= 17; k++){cohort_b.push_back({(uint64_t)k, 0ULL, 0ULL});}
 
-        double cum = 0.0;
+        double cum = 0.0, sgn = 0.0, sq = 0.0;
         std::vector<MlParticleKey> bkeys;
         int64_t bti = 0;
-        if(!cf_alpha_budget_check(cum, bkeys, bti, cohort_a, 100, 1000, 0.30, 0.50, true)) {ok = 0;}
-        cum += 0.30;
-        if(cf_alpha_budget_check(cum, bkeys, bti, cohort_a, 200, 1000, 0.25, 0.50, true))  {ok = 0;} /* saturates & stamps bti=200 */
-        if(cf_alpha_budget_check(cum, bkeys, bti, cohort_a, 1150, 1000, 0.0, 0.50, true))  {ok = 0;} /* held closed for full cooldown */
-        if(!cf_alpha_budget_check(cum, bkeys, bti, cohort_a, 1250, 1000, 0.05, 0.50, true)){ok = 0;} /* gas cooldown reopens */
+        if(!cf_alpha_budget_check(cum, sgn, sq, bkeys, bti, cohort_a, 100, 1000, 0.30, 0.50, true, 1)) {ok = 0;}
+        cum += 0.30; sgn += 0.30; sq += 0.09;
+        if(cf_alpha_budget_check(cum, sgn, sq, bkeys, bti, cohort_a, 200, 1000, 0.25, 0.50, true, 1))  {ok = 0;} /* saturates */
+        if(cf_alpha_budget_check(cum, sgn, sq, bkeys, bti, cohort_a, 1150, 1000, 0.0, 0.50, true, 1))  {ok = 0;} /* held during cooldown */
+        if(!cf_alpha_budget_check(cum, sgn, sq, bkeys, bti, cohort_a, 1250, 1000, 0.05, 0.50, true, 1)){ok = 0;} /* gas cooldown reopens */
         cum = 0.51;
-        if(!cf_alpha_budget_check(cum, bkeys, bti, cohort_b, 1260, 1000, 0.05, 0.50, true)){ok = 0;} /* disjoint cohort reopens */
+        if(!cf_alpha_budget_check(cum, sgn, sq, bkeys, bti, cohort_b, 1260, 1000, 0.05, 0.50, true, 1)){ok = 0;} /* disjoint cohort reopens */
 
-        /* Verify cap selector and member-cohort total-drift bound for collisionless pockets
-         * (same orbiting cohort NEVER resets by moving or aging; only a genuinely disjoint cohort resets) */
         if(cf_alpha_budget_cap(true, 1) != 0.50 || cf_alpha_budget_cap(false, 2) != 0.02 ||
            cf_alpha_budget_cap(false, 1) != 0.04) {ok = 0;}
         {
-            double dm_cum = 0.0; std::vector<MlParticleKey> dm_k; int64_t dm_ti = 0;
-            int dm_accepted = 0;
-            const double dy_step = 1.0 / 256.0;
-            for(int w = 0; w < 10; w++) {
-                if(cf_alpha_budget_check(dm_cum, dm_k, dm_ti, cohort_a, 100 + w * 10, 1000,
-                                         dy_step, cf_alpha_budget_cap(false, 2), false)) {
-                    dm_cum += dy_step; dm_accepted++;
-                }
-            }
-            if(dm_accepted != 5) {ok = 0;}
-            /* Long-horizon secular drift: 0.09% over 100 windows spanning 5x cooldown MUST trip & stay closed */
-            double sec_cum = 0.0; std::vector<MlParticleKey> sec_k; int64_t sec_ti = 0;
-            int sec_accepted = 0;
+            /* (a) Small zero-mean oscillations (+0.001, -0.001) on a stable collisionless core in Mode 2:
+             *     ALL 100 windows accepted (sum(a^2)=1e-4 <= 4e-4) AND a rejected oversized attempt (0.05)
+             *     does NOT prematurely lock the cohort (next small 0.001 attempt still accepted)! */
+            double osc_a = 0.0, osc_s = 0.0, osc_q = 0.0; std::vector<MlParticleKey> osc_k; int64_t osc_ti = 0;
+            int osc_acc = 0;
             for(int w = 0; w < 100; w++) {
-                if(cf_alpha_budget_check(sec_cum, sec_k, sec_ti, cohort_a, 100 + w * 100, 1000,
-                                         0.0009, cf_alpha_budget_cap(false, 2), false)) {
-                    sec_cum += 0.0009; sec_accepted++;
+                const double da = (w % 2 == 0) ? 0.001 : -0.001;
+                if(cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_k, osc_ti, cohort_a, 100 + w * 100, 1000,
+                                         da, cf_alpha_budget_cap(false, 2), false, 2)) {
+                    osc_a += std::fabs(da); osc_s += da; osc_q += da * da; osc_acc++;
                 }
             }
-            if(sec_accepted != 22) {ok = 0;}
-            /* Same cohort STILL held closed; genuinely disjoint cohort_b cleanly resets! */
-            if(cf_alpha_budget_check(sec_cum, sec_k, sec_ti, cohort_a, 99999, 1000, 0.0, 0.02, false))  {ok = 0;}
-            if(!cf_alpha_budget_check(sec_cum, sec_k, sec_ti, cohort_b, 99999, 1000, 0.001, 0.02, false)){ok = 0;}
-            /* Mode 1 collisionless 0.04 cap check */
-            double m1_cum = 0.0; std::vector<MlParticleKey> m1_k; int64_t m1_ti = 0;
-            int m1_accepted = 0;
+            if(osc_acc != 100) {ok = 0;}
+            if(cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_k, osc_ti, cohort_a, 20000, 1000, 0.05, 0.02, false, 2))  {ok = 0;}
+            if(!cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_k, osc_ti, cohort_a, 20010, 1000, 0.001, 0.02, false, 2)){ok = 0;}
+
+            /* (b) High-amplitude alternating flapping near Mode 2 per-window gate (+0.0045, -0.0045):
+             *     Quadratic RMS bound sum(a^2) <= 4e-4 trips cleanly after 19 windows (19*2.025e-5=3.85e-4)! */
+            double flp_a = 0.0, flp_s = 0.0, flp_q = 0.0; std::vector<MlParticleKey> flp_k; int64_t flp_ti = 0;
+            int flp_acc = 0;
+            for(int w = 0; w < 40; w++) {
+                const double da = (w % 2 == 0) ? 0.0045 : -0.0045;
+                if(cf_alpha_budget_check(flp_a, flp_s, flp_q, flp_k, flp_ti, cohort_a, 100 + w * 100, 1000,
+                                         da, cf_alpha_budget_cap(false, 2), false, 2)) {
+                    flp_a += std::fabs(da); flp_s += da; flp_q += da * da; flp_acc++;
+                }
+            }
+            if(flp_acc != 19) {ok = 0;}
+
+            /* (c) Monotonic secular drift (+0.0009/window) in Mode 2: trips at 23rd window & STAYS closed
+             *     on cohort_a for any further +0.0009 even at ti=99999; disjoint cohort_b cleanly reopens! */
+            double sec_a = 0.0, sec_s = 0.0, sec_q = 0.0; std::vector<MlParticleKey> sec_k; int64_t sec_ti = 0;
+            int sec_acc = 0;
+            for(int w = 0; w < 100; w++) {
+                if(cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_k, sec_ti, cohort_a, 100 + w * 100, 1000,
+                                         0.0009, cf_alpha_budget_cap(false, 2), false, 2)) {
+                    sec_a += 0.0009; sec_s += 0.0009; sec_q += 0.0009 * 0.0009; sec_acc++;
+                }
+            }
+            if(sec_acc != 22) {ok = 0;}
+            if(cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_k, sec_ti, cohort_a, 99999, 1000, 0.0009, 0.02, false, 2)) {ok = 0;}
+            if(!cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_k, sec_ti, cohort_b, 99999, 1000, 0.001, 0.02, false, 2)) {ok = 0;}
+
+            /* (d) Mode 1 collisionless full hold -> recalibrate -> reopen cycle:
+             *     - Alternating jitter (+1/128, -1/128): cum_abs hits 0.04 after 5 windows while |cum_signed|
+             *       and cum_sq stay well below cap -> recalibration resets cum_abs=0 -> cohort_a REOPENS!
+             *     - Monotonic secular drift (+0.009): |cum_signed| hits 0.04 after 4 windows -> EVEN AFTER
+             *       recalibration resets cum_abs=0, cohort_a rejects further +0.009 (bounded lifetime drift)! */
+            double j_a = 0.0, j_s = 0.0, j_q = 0.0; std::vector<MlParticleKey> j_k; int64_t j_ti = 0;
+            int j_acc = 0;
             for(int w = 0; w < 10; w++) {
-                if(cf_alpha_budget_check(m1_cum, m1_k, m1_ti, cohort_a, 100 + w * 50, 1000,
-                                         1.0 / 128.0, cf_alpha_budget_cap(false, 1), false)) {
-                    m1_cum += 1.0 / 128.0; m1_accepted++;
+                const double da = (w % 2 == 0) ? (1.0 / 128.0) : (-1.0 / 128.0);
+                if(cf_alpha_budget_check(j_a, j_s, j_q, j_k, j_ti, cohort_a, 100 + w * 50, 1000,
+                                         da, cf_alpha_budget_cap(false, 1), false, 1)) {
+                    j_a += std::fabs(da); j_s += da; j_q += da * da; j_acc++;
                 }
             }
-            if(m1_accepted != 5) {ok = 0;}
+            if(j_acc != 5 || !(std::fabs(j_s) < 0.04)) {ok = 0;}
+            j_a = 0.0; /* simulate Mode 1 recalibration finish (resets cum_abs_alpha, preserves cum_signed/cum_sq) */
+            if(!cf_alpha_budget_check(j_a, j_s, j_q, j_k, j_ti, cohort_a, 900, 1000, 0.002, 0.04, false, 1)) {ok = 0;}
+
+            double m1s_a = 0.0, m1s_s = 0.0, m1s_q = 0.0; std::vector<MlParticleKey> m1s_k; int64_t m1s_ti = 0;
+            int m1s_acc = 0;
+            for(int w = 0; w < 10; w++) {
+                if(cf_alpha_budget_check(m1s_a, m1s_s, m1s_q, m1s_k, m1s_ti, cohort_a, 100 + w * 50, 1000,
+                                         0.009, cf_alpha_budget_cap(false, 1), false, 1)) {
+                    m1s_a += 0.009; m1s_s += 0.009; m1s_q += 0.009 * 0.009; m1s_acc++;
+                }
+            }
+            if(m1s_acc != 4) {ok = 0;}
+            m1s_a = 0.0; /* recalibration cannot bypass cohort-lifetime signed secular drift lock! */
+            if(cf_alpha_budget_check(m1s_a, m1s_s, m1s_q, m1s_k, m1s_ti, cohort_a, 99999, 1000, 0.009, 0.04, false, 1)) {ok = 0;}
+            if(!cf_alpha_budget_check(m1s_a, m1s_s, m1s_q, m1s_k, m1s_ti, cohort_b, 99999, 1000, 0.001, 0.04, false, 1)){ok = 0;}
         }
         /* Verify shared boundary classifier: interior, edge, off-center COM, and opposing-velocity SUM */
         if(ml_cf_classify_boundary_gas(0.10, 0.10, 0.08, 0.12, 0.5, 0.5, 0.05, 1.0) != 0) {ok = 0;}

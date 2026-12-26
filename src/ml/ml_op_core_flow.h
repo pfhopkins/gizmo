@@ -29,6 +29,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <math.h>
 #include <mpi.h>
 #include <vector>
 
@@ -68,7 +69,8 @@ struct MlCfMemberState {
 
 /* Shared member length scale (SSOT for tau_dyn, feature scaling, and OOD position cap):
  * Gas always uses its particle size h; collisionless members with h=0 fall back to the
- * gravitational softening kernel 2.8*eps_grav (never inflating gas caps or using v*dt_w). */
+ * gravitational softening kernel 2.8*eps_grav (never inflating gas caps or using v*dt_w).
+ * Note: uses raw __CUDACC__/__HIPCC__ guards intentionally to avoid pulling Kokkos headers into host-only TUs. */
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif
@@ -78,6 +80,29 @@ static inline double ml_cf_member_length(const MlCfMemberState &m)
     if(m.h > 1.0e-10) {return m.h;}
     const double soft_k = (m.eps_grav > 0.0) ? (2.8 * m.eps_grav) : 0.0;
     return (soft_k > 1.0e-12) ? soft_k : 1.0e-12;
+}
+
+/* Shared 2nd-order dynamically saturated Lagrangian kinematic baseline (SSOT across BOTH
+ * calibration teaching residuals AND live GPU deployment so they can never drift apart). */
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+static inline void ml_cf_kinematic_baseline(const MlCfMemberState &m, double v_sc, double dt_w,
+                                            double &dtk_out, double xb[3], double vb[3])
+{
+    const double hi   = ml_cf_member_length(m);
+    const double dtl0 = (m.dt_loc > 0.0) ? m.dt_loc : (0.1 * dt_w);
+    const double dtl  = (dtl0 > 1.0e-30) ? dtl0 : 1.0e-30;
+    const double vden = ((m.cs + v_sc) > 1.0e-6) ? (m.cs + v_sc) : 1.0e-6;
+    const double td0  = 0.5 * hi / vden;
+    const double tdyn = (td0 > dtl) ? td0 : dtl;
+    const double dtk  = tdyn * tanh(dt_w / tdyn);
+    dtk_out = dtk;
+    for(int d = 0; d < 3; d++) {
+        const double a0 = m.a_grav[d] + m.a_hyd[d];
+        xb[d] = m.x[d] + m.v[d] * dt_w + 0.5 * a0 * dtk * dt_w;
+        vb[d] = m.v[d] + a0 * dtk;
+    }
 }
 
 /* Shared boundary-shell classifier (used identically by production discovery and unit tests):
@@ -162,7 +187,7 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
                                         const double *loc_duc_opt,
                                         MlCfMemberOut *loc_out,
                                         double *eval_ms_out = nullptr,
-                                        double *abs_alpha_out = nullptr);
+                                        double *signed_alpha_out = nullptr);
 
 void ml_op_core_flow_get_stats(uint64_t *calls, uint64_t *cals, uint64_t *async_subs,
                                double *train_ms, double *eval_ms);
