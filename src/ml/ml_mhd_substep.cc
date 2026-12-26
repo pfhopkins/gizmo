@@ -1296,6 +1296,15 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                 const double R0  = sqrt(R0x * R0x + R0y * R0y + R0z * R0z);
                 const double R1  = sqrt(R1x * R1x + R1y * R1y + R1z * R1z);
 
+                /* Fail closed on magnetically dominated cells everywhere (including on/near axis):
+                 * beta < 1.0 => Emag0 = 0.5 * |VB0|^2 / V > Pgas0 * V = (gamma-1) * m * u */
+                const double VB0_mag2 = B0x * B0x + B0y * B0y + B0z * B0z;
+                const double Emag0 = 0.5 * VB0_mag2 / vol;
+                const double Pgas0_V = (gamma_val - 1.0) * mi * ui;
+                if(Emag0 > 1.0 * Pgas0_V) {
+                    bad_acc += 1;
+                }
+
                 double B1x = B0x, B1y = B0y, B1z = B0z;
                 if(R0 > r_eps && R1 > r_eps) {
                     const double er0x = R0x / R0, er0y = R0y / R0, er0z = R0z / R0;
@@ -1310,7 +1319,6 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                     const double VBr0 = B0x * er0x + B0y * er0y + B0z * er0z;
                     const double VBp0 = B0x * ep0x + B0y * ep0y + B0z * ep0z;
                     const double VBz0 = B0x * ez0  + B0y * ez1  + B0z * ez2;
-                    const double VB0_mag = sqrt(B0x * B0x + B0y * B0y + B0z * B0z);
 
                     /* Midpoint cylindrical radius R_mid for spline differential rotation shear */
                     const double R_mid = mhd_fmax(0.5 * (R0 + R1), r_eps);
@@ -1330,12 +1338,6 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                     const double dVBp_fluc = sgn_om * shear_mag * eff_dt_fl * (VBr0 - vbr_ax);
 
                     if(vbm_ax > 1.0e-30 && fabs(dVBp_sec) > shear_max * vbm_ax) {
-                        bad_acc += 1;
-                    }
-                    /* Fail closed on magnetically dominated cores (beta < 1.0 => Emag > Pgas*V) */
-                    const double Emag0 = 0.5 * (VB0_mag * VB0_mag) / vol;
-                    const double Pgas0_V = (gamma_val - 1.0) * mi * ui;
-                    if(Emag0 > 1.0 * Pgas0_V) {
                         bad_acc += 1;
                     }
 
