@@ -77,6 +77,13 @@ void compute_hydro_densities_and_forces(void)
   if(All.TotN_gas > 0)
     {
         PRINT_STATUS("Start hydrodynamics computation...");
+#ifdef HYDRO_PSEUDOSPECTRAL
+        double t_bench_ps_start = my_second(); double child0_ps = CPU_ChildCharged;
+        gizmo_pseudospectral_hydro_forces();
+        cpu_charge(CPU_HYDCOMPUTE, cpu_minus_children(timediff(t_bench_ps_start, my_second()), child0_ps));
+        compute_additional_forces_for_all_particles();
+        PRINT_STATUS(" ..pseudospectral hydro computation done.");
+#else
         /* Hydro corridor entry: decide Mode A vs Mode B once for the whole
          * corridor span (density → cellcorrections → gradients → hydro_force),
          * so every consumer in the span dispatches coherently. */
@@ -191,6 +198,7 @@ void compute_hydro_densities_and_forces(void)
         gizmo_hydro_corridor_end();
         compute_additional_forces_for_all_particles(); /* other accelerations that need to be computed are done here */
         PRINT_STATUS(" ..hydro force computation done.");
+#endif /* HYDRO_PSEUDOSPECTRAL */
 
     } else {
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE

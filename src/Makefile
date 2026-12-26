@@ -1372,6 +1372,12 @@ endif
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
+# Standalone classical GPU-resident implicit multi-group M1 Schur-PCG solver
+ifneq (,$(filter RT_IMPLICIT_SCHUR,$(CONFIGVARS)))
+GPU_OBJS += radiation/rt_implicit_schur.o
+INCL     += radiation/rt_implicit_schur.h
+endif
+
 # history-based subhalo finder (SUBFIND_HBT): host driver, Kokkos kernels of the unbinding in a device object
 ifeq (SUBFIND_HBT,$(findstring SUBFIND_HBT,$(CONFIGVARS)))
 INCL     += structure/hbt/hbt_key.h
@@ -1410,6 +1416,12 @@ endif
 ifeq (GALSF_RESOLVEDISM_RADPRESSURE,$(findstring GALSF_RESOLVEDISM_RADPRESSURE,$(CONFIGVARS)))
 GPU_OBJS += galaxy_sf/stella_radpressure.o
 INCL     += galaxy_sf/stella_radpressure_loop.h
+endif
+
+# periodic Cartesian pseudospectral Euler hydrodynamics (HYDRO_PSEUDOSPECTRAL): Kokkos pencil FFTs + RK4 kernels
+ifneq (,$(filter HYDRO_PSEUDOSPECTRAL,$(CONFIGVARS)))
+GPU_OBJS += hydro/pseudospectral_hydro.o
+INCL     += hydro/pseudospectral_hydro.h
 endif
 
 # nuclear reaction network — nuclear.o is GPU-compiled; physics functions are header-only
@@ -1567,6 +1579,8 @@ mesh/neighbor_loop_runner.o: mesh/neighbor_loop_runner.cc $(INCL) $(CONFIG) comp
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 radiation/rt_chem.o: radiation/rt_chem.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+radiation/rt_implicit_schur.o: radiation/rt_implicit_schur.cc radiation/rt_implicit_schur.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 turb/turb_driving.o: turb/turb_driving.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 turb/difffilter_loop.o: turb/difffilter_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
@@ -1587,6 +1601,8 @@ hydro/cellcorrections_loop.o: hydro/cellcorrections_loop.cc $(INCL) $(CONFIG) co
 hydro/gradients_loop.o: hydro/gradients_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/hydro_force_loop.o: hydro/hydro_force_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+hydro/pseudospectral_hydro.o: hydro/pseudospectral_hydro.cc hydro/pseudospectral_hydro.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/ags_force_loop.o: gravity/ags_force_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

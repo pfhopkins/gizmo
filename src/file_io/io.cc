@@ -132,6 +132,9 @@ void savepositions(int num)
     {
         if(ThisTask == 0)
             printf("\nwriting snapshot file #%d... \n", num);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+        swept_volume_limiter_report();
+#endif
 
         bytes = comm_chunk_bytes();
         /* Collective OOM preflight (mirrors allocate_memory): mymalloc() does

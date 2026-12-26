@@ -75,7 +75,7 @@ static double grain_stopping_rate(double rho_gas_phys, double sound_speed,
                     / (radius_code*density_code);
         const double drift_over_cs=drift_speed/sound_speed;
         coul /= (1.0 + a_coul*drift_over_cs*drift_over_cs*drift_over_cs) * sqrt(1.0+x0*x0);
-        coul *= (Z/tau)*(Z/tau)/17.0;
+        coul *= (Z/tau)*(Z/tau)*17.0; /* (e U / k T)^2 ln(Lambda), with the Coulomb logarithm ln(Lambda) ~ 17 (15-20): Hopkins & Squire 2018, eq. 10 */
         const double fion = gas_ion_fraction >= 0 ? DMAX(0.0, DMIN(1.0, gas_ion_fraction))
                           : ((gas_temperature > 1000) ? exp(-15000.0/gas_temperature) : 0.0);
         rate += coul * fion;

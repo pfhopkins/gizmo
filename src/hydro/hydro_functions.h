@@ -666,7 +666,9 @@ void hydro_accumulate_neighbor(
         }
         out.DtMass += Fluxes.rho;
 #ifdef METALS
-        if(Fluxes.rho > 0) { for(k=0;k<NUM_METAL_SPECIES;k++) {out.Dyield[k] += (P[j].Metallicity[k] - local.Metallicity[k]) * dmass_holder;} }
+        /* the metals cross the face with the mass, at the metallicity of the cell the mass leaves: booked from both cells with the
+           weights of dMass (the j side below), so each pair exchanges exactly opposite metal masses, committed with the mass in the kick */
+        for(k=0;k<NUM_METAL_SPECIES;k++) {out.dMetalMass[k] += dmass_holder * (double)((Fluxes.rho > 0) ? P[j].Metallicity[k] : local.Metallicity[k]);}
 #else
         (void)dmass_holder;
 #endif
@@ -718,7 +720,11 @@ void hydro_accumulate_neighbor(
         sv_in.riemann_P_M       = (double)Riemann_out.P_M;
         sv_in.riemann_S_M       = (double)Riemann_out.S_M;
 #if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF)
+#ifdef MAGNETIC
+        sv_in.kernel_vsig       = magneticspeed_i + magneticspeed_j; /* kernel.vsig holds the signed contact speed here; the regulariser needs a symmetric speed: the fast magnetosonic speeds along the pair */
+#else
         sv_in.kernel_vsig       = kernel.sound_i + kernel.sound_j; /* kernel.vsig holds the signed contact speed here; the regulariser needs a symmetric speed */
+#endif
 #else
         sv_in.kernel_vsig       = kernel.vsig;
 #endif
@@ -829,6 +835,12 @@ void hydro_accumulate_neighbor(
                 HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[1], (MyDouble)(w_j * Fluxes.v[1]));
                 HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[2], (MyDouble)(w_j * Fluxes.v[2]));
                 HYDRO_ATOMIC_ADD(&CellP[j].dHydroEnergy, (MyDouble)(w_j * Fluxes.p));
+#ifdef METALS
+                for(int k_z = 0; k_z < NUM_METAL_SPECIES; k_z++) {
+                    const double z_up = (double)((Fluxes.rho > 0) ? P[j].Metallicity[k_z] : local.Metallicity[k_z]); /* as on the i side */
+                    HYDRO_ATOMIC_ADD(&CellP[j].dMetalMass[k_z], (MyDouble)(w_j * Fluxes.rho * z_up));
+                }
+#endif
             }
         }
 #else
@@ -849,11 +861,17 @@ void hydro_accumulate_neighbor(
     }
     }
 #endif
-#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1) && !defined(FREEZE_HYDRO)
     /* Pairwise conservative swept-volume transfer across unequal timestep bins:
        when dt_i < dt_j, i advances on a smaller bin while j is inactive, so transfer
-       the strictly antisymmetric volume change -dV_ij to j via atomic add + ghost writeback. */
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+       the strictly antisymmetric volume change -dV_ij to j via atomic add + ghost writeback.
+       Frozen hydro accumulates no volume change on the i side either, and a boundary cell
+       (BOX_BND_PARTICLES, ID 0) never takes one: its own dVolume is zeroed after its force pass. */
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS
+#ifdef BOX_BND_PARTICLES
+       && P[j].ID != 0
+#endif
+      ) {
         const double dt_hydrostep_j_vol = get_particle_timestep_in_physical(j, P);
         if(local.dt_hydrostep_i < dt_hydrostep_j_vol) {
             hydro_swept_volume_pair_in sv_in = {};
@@ -864,7 +882,11 @@ void hydro_accumulate_neighbor(
             sv_in.riemann_P_M       = (double)Riemann_out.P_M;
             sv_in.riemann_S_M       = (double)Riemann_out.S_M;
 #if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF)
+#ifdef MAGNETIC
+            sv_in.kernel_vsig       = magneticspeed_i + magneticspeed_j; /* as on the i side: the fast magnetosonic speeds along the pair */
+#else
             sv_in.kernel_vsig       = kernel.sound_i + kernel.sound_j; /* kernel.vsig holds the signed contact speed here; the regulariser needs a symmetric speed */
+#endif
 #else
             sv_in.kernel_vsig       = kernel.vsig;
 #endif

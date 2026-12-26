@@ -43,12 +43,12 @@ double rt_photoion_chem_return_temperature(int i, double internal_energy, struct
  * and multi-freq paths via compile-time #ifdef RT_PHOTOION_MULTIFREQUENCY.
  * Operates on compact arrays pp[i] and cell[i] (not global P/CellP). */
 KOKKOS_FUNCTION
-void rt_update_chemistry_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
+void rt_update_chemistry_for_particle_dt(int i, double dtime_override, struct particle_data *pp, struct gas_cell_data *cell)
 {
     if(pp[i].Type != 0) return;
-    double dtime = get_particle_timestep_in_physical(i, pp);
+    double dtime = (dtime_override >= 0.0) ? dtime_override : get_particle_timestep_in_physical(i, pp);
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
-    dtime *= All.Transport_Subcycle_dt_fraction; /* called N times in the subcycle loop, each with dt/N, as cooling is */
+    if(dtime_override < 0.0) {dtime *= All.Transport_Subcycle_dt_fraction;} /* called N times in the subcycle loop, each with dt/N, as cooling is */
 #endif
     if(dtime <= 0 || cell[i].Mass <= 0) return;
 
@@ -160,6 +160,12 @@ void rt_update_chemistry_for_particle(int i, struct particle_data *pp, struct ga
     if(cell[i].HeI < 0) {cell[i].HeI = 0.0;}
     if(cell[i].HeI > y_fac) {cell[i].HeI = y_fac;}
 #endif
+}
+
+KOKKOS_FUNCTION
+void rt_update_chemistry_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    rt_update_chemistry_for_particle_dt(i, -1.0, pp, cell);
 }
 
 
@@ -605,6 +611,30 @@ void rt_write_chemistry_stats(void)
 #endif
 }
 
+
+#ifdef RT_IMPLICIT_SCHUR_CORE
+/* Device-resident scratch batch entry point calling native rt_update_chemistry_for_particle_dt()
+ * directly on compact scratch (P_sub, C_sub) arrays (single owning TU: rt_chem.cc). */
+bool rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                    struct gas_cell_data *d_C_sub, const double *d_dt_phys)
+{
+    if(n_cells <= 0) {return true;}
+    if(!d_P_sub || !d_C_sub || !d_dt_phys) {return false;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        Kokkos::parallel_for("rt_chem_scratch_dev",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_cells),
+            KOKKOS_LAMBDA(const int i) {
+                if(d_P_sub[i].Type != 0 || !(d_P_sub[i].Mass > 0.0) || !(d_dt_phys[i] > 0.0)) {return;}
+                rt_update_chemistry_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub);
+            });
+        Kokkos::fence("rt_chem_scratch_dev_fence");
+    } catch(...) {
+        return false;
+    }
+    return !gizmo_gpu_device_has_error();
+}
+#endif /* RT_IMPLICIT_SCHUR_CORE */
 
 /* Per-TU init function: sets this TU's All_ptr to the shared UVM allocation */
 

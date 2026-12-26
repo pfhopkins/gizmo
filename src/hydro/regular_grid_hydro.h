@@ -62,7 +62,7 @@
  * cell update on static regular Cartesian grids. Kept off for MAGNETIC and
  * GENERAL_RELATIVITY so those builds stay on GIZMO's full MHD/GR update paths. */
 #ifndef HYDRO_REGULAR_GRID_CONSERVED_UPDATE
-#if HYDRO_REGULAR_GRID_STATIC && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY)
+#if HYDRO_REGULAR_GRID_STATIC && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY) && !defined(HYDRO_PSEUDOSPECTRAL) /* as in precompiler_logic.h */
 #define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 1
 #else
 #define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 0

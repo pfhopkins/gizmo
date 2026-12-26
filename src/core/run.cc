@@ -20,6 +20,9 @@
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
 #include "../solids/grain_promotion.h"
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+#include "../radiation/rt_implicit_schur.h"
+#endif
 
 
 /*! \file run.c
@@ -110,6 +113,12 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 [[noreturn]] void gizmo_clean_exit(int status)
 {
     mg_free_kept_amg_hierarchy(0);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    swept_volume_limiter_free();    /* Kokkos shared space: before Kokkos is finalised */
+#endif
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+    rt_implicit_schur_finalize();   /* Kokkos device workspace: before Kokkos is finalised */
+#endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
     single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
 #endif
@@ -411,6 +420,9 @@ void run(void)
         gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
         HermiteOnlyFlag = 0;
 #endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+        gizmo_pseudospectral_before_first_kick();	/* snapshot pre-kick velocities so mid-step snapshots do not start from a full-step half-kick */
+#endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
@@ -438,6 +450,10 @@ void run(void)
                                              * at the desired time.
                                              */
         cpu_charge(CPU_DRIFT, measure_time());
+#ifdef HYDRO_PSEUDOSPECTRAL
+        gizmo_pseudospectral_advance_to_ti(All.Ti_Current);	/* advance spectral Euler state before tree/gravity so self-gravity sees rho(t_1) */
+        cpu_charge(CPU_HYDCOMPUTE, measure_time());
+#endif
         {   /* new sync point: the gas SIDX is kept across the drift (every walk
              * reads it at the time of the search); the all-types SIDX is
              * released. domain_decomp boundary below triggers the full rebuild
@@ -469,6 +485,12 @@ void run(void)
            global, so folding this in here rather than testing it below costs nothing and keeps one
            flag, reduced once, as the single statement of whether a tree is wanted this step. */
         if(GlobNumForceUpdate > All.TreeRebuild_ActiveFraction * All.TotNumPart) {TreeReconstructFlag_local = 1;}
+#if defined(HYDRO_PSEUDOSPECTRAL) && !defined(SELFGRAVITY_OFF)
+        /* The spectral advance above changed every gas cell's mass; a reused tree would keep node masses
+           from before it, so the gravity tree is rebuilt every step (with synchronous timesteps every
+           particle is active, and the default TreeRebuild_ActiveFraction rebuilds it every step anyway). */
+        TreeReconstructFlag_local = 1;
+#endif
         /* Pick up a rebuild raised since the local copy was taken above. The drift/output in between
            can discard the tree (group finding on a snapshot does), and the reduce below overwrites
            the flag with that older copy, which would leave the reuse branch updating a tree that is
@@ -870,8 +892,8 @@ void calculate_non_standard_physics(void)
     }
 #endif
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-    rt_update_chemistry(); /* the ionization states, when no cooling chemistry evolves them (none, or grackle's tables). with subcycled cooling it runs in the sub-steps instead, below */
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) && !(defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION))
+    rt_update_chemistry(); /* the ionization states, when no cooling chemistry evolves them (none, or grackle's tables). with subcycled cooling or standalone implicit Schur (without per-direction photoion) it runs in the subcycle block below */
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     if(Flag_FullStep) {rt_write_chemistry_stats();}
 #endif
@@ -884,6 +906,29 @@ void calculate_non_standard_physics(void)
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+    bool rt_implicit_did_cooling = false;
+    bool rt_implicit_did_step = rt_implicit_try_transport_subcycle_step(&rt_implicit_did_cooling);
+    if(rt_implicit_did_step) {
+        /* Release any hydro ghost pool kept alive for TRANSPORT_SUBCYCLE before
+         * rt_source_injection() / star_formation_parent_routine() mutate local layout. */
+        transport_subcycle_finish_topology();
+        cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && defined(OUTPUT_ADDITIONAL_RUNINFO)
+        if(Flag_FullStep) {rt_write_chemistry_stats();}
+#endif
+    }
+#else
+    const bool rt_implicit_did_step = false;
+#endif
+    if(!rt_implicit_did_step) {
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+    rt_update_chemistry(); /* standalone implicit Schur declined this step; run native chemistry before subcycle topology build */
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+    if(Flag_FullStep) {rt_write_chemistry_stats();}
+#endif
+    cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+#endif
     /* Build the topology the subcycle consumes (active list + gas ghost pool +
        shared symmetric CSR) — AFTER sink accretion / wind spawning / rearrange
        and the RT block above, so nothing mutates the particle array or the
@@ -962,6 +1007,7 @@ void calculate_non_standard_physics(void)
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     cpu_charge(CPU_COOLINGSFR, measure_time());
 #endif
+    } /* end if(!rt_implicit_did_step) */
 #endif
 
 #ifdef NUCLEAR_NETWORK
@@ -970,8 +1016,13 @@ void calculate_non_standard_physics(void)
 #endif
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+    if(!rt_implicit_did_cooling)
+#endif
+    {
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
+    }
 #endif
 #ifdef COOL_DISK_BETA
     disk_betacool_parent_routine(); // simple beta-cooling for disk problems (mutually exclusive with COOLING) //
@@ -1125,7 +1176,20 @@ void find_next_sync_point_and_drift(void)
          * legacy compute_potential() (gravity/potential.cc) and
          * OUTPUT_RECOMPUTE_POTENTIAL flag are retired. */
         gizmo_full_drift_to(All.Ti_Current); /* lazy-drift sync: snapshot writes all-particle predicted state */
+#ifdef HYDRO_PSEUDOSPECTRAL
+        const int ps_midstep_snap = (All.Ti_Current < ti_next_kick_global);
+        if(ps_midstep_snap) {
+            gizmo_pseudospectral_prepare_midstep_snapshot(All.Ti_Current, ti_next_kick_global);
+        } else {
+            gizmo_pseudospectral_advance_to_ti(All.Ti_Current); /* advance RK4 pseudospectral state to exact step-end snapshot time */
+        }
+#endif
         savepositions(All.SnapshotFileCount++);	/* write snapshot file */
+#ifdef HYDRO_PSEUDOSPECTRAL
+        if(ps_midstep_snap) {
+            gizmo_pseudospectral_restore_after_midstep_snapshot();
+        }
+#endif
         All.Ti_nextoutput = find_next_outputtime(All.Ti_nextoutput + 1);
     }
 

@@ -852,6 +852,11 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
     struct gas_cell_data *kc = CellP;
     const int kmode = mode;
     const bool kregular_closing = (mode != 0);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    unsigned long long *ksv_counts = swept_volume_limiter_counts();
+#else
+    unsigned long long *ksv_counts = NULL;
+#endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     int shadow_n = 0;
     HostWalkShadowParticle *shadow_d = nullptr;
@@ -881,7 +886,7 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
             const integertime ti_step = kp[i].integertime_step();
             const integertime tstart = (kmode == 0) ? kp[i].Ti_begstep : (kp[i].Ti_begstep + ti_step / 2);
             const integertime tend   = (kmode == 0) ? (kp[i].Ti_begstep + ti_step / 2) : (kp[i].Ti_begstep + ti_step);
-            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing);
+            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing, ksv_counts);
             if(kmode != 0) {
                 set_predicted_quantities_for_extra_physics_impl(i, kp, kc, &eos_tables);
             }
@@ -1363,6 +1368,7 @@ int gizmo_gpu_merge_split_has_any_candidate(int *out_has_cand)
     *out_has_cand = 0;
     return 1;
 #elif !defined(PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT) && \
+      !defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) && \
       !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && \
       !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
     if(NumPart <= 0) {*out_has_cand = 0; return 1;}

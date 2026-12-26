@@ -435,6 +435,29 @@ void set_eos_pressure(int i, struct particle_data *pp, struct gas_cell_data *cel
 #define STATE_COPY_COMMITTED 1
 #define STATE_COPY_PREDICTED 2
 void refresh_eos_and_project(int i, int state_copies);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+/* How often the two swept-volume safety limiters that change the total volume act: the kick's
+   floor on a large decrement (applied to one cell, not to its partner) and the density finalise
+   clamp of a committed volume to [lo, hi] times the kernel volume. Counted on host and device into
+   host- and device-accessible memory (null if it could not be had: then nothing is counted), and
+   reported, summed over ranks, with every snapshot (hydro/hydro_toplevel.cc). */
+#define SWEPT_VOLUME_LIMITER_KICK_DECREMENT 0
+#define SWEPT_VOLUME_LIMITER_CLAMP_LOW      1
+#define SWEPT_VOLUME_LIMITER_CLAMP_HIGH     2
+#define SWEPT_VOLUME_LIMITER_N              3
+unsigned long long *swept_volume_limiter_counts(void);
+void swept_volume_limiter_report(void);
+void swept_volume_limiter_free(void);
+GIZMO_GPU_FUNCTION static inline void swept_volume_limiter_count(unsigned long long *counts, int which)
+{
+    if(!counts) {return;}
+#if defined(KOKKOS_VERSION)
+    Kokkos::atomic_add(&counts[which], 1ULL);
+#else
+    __atomic_fetch_add(&counts[which], 1ULL, __ATOMIC_RELAXED);
+#endif
+}
+#endif
 #ifdef HYDRO_GENERATE_TARGET_MESH
 /* Declared under the same flag the definitions in eos/eos_functions.h carry: they
    used to be defined unconditionally in eos.cc, so an unguarded declaration would
@@ -1978,6 +2001,7 @@ GIZMO_GPU_FUNCTION inline double rt_diffusion_coefficient(int i, int k_freq, str
 GIZMO_GPU_FUNCTION void rt_eddington_update_calculation(int j, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef RADTRANSFER
 GIZMO_GPU_FUNCTION void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void rt_apply_radpressure_work_cell(int i, double dt_rt, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
 void cbe_rad_packet_ambient_gather(void);
 void cbe_rad_packet_material_update_and_return(void);
@@ -2026,6 +2050,10 @@ GIZMO_GPU_FUNCTION double rt_photoion_chem_return_temperature(int i, double inte
 void rt_update_chemistry(void);
 void rt_get_sigma(void);
 void rt_write_chemistry_stats(void);
+#ifdef RT_IMPLICIT_SCHUR_CORE
+bool rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                    struct gas_cell_data *d_C_sub, const double *d_dt_phys);
+#endif
 #endif
 
 #endif
@@ -2186,6 +2214,15 @@ void gizmo_kokkos_finalize(void);
 void gizmo_kokkos_fence(void);   /* best-effort device drain for normal (non-fatal) sync points */
 int  gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes);   /* advisory free/total device memory; 0 = unknown */
 void gizmo_gpu_sync_all(void);
+#ifdef HYDRO_PSEUDOSPECTRAL
+void gizmo_pseudospectral_init(void);
+void gizmo_pseudospectral_hydro_forces(void);
+void gizmo_pseudospectral_advance_to_ti(integertime target_ti);
+void gizmo_pseudospectral_before_first_kick(void);
+void gizmo_pseudospectral_prepare_midstep_snapshot(integertime snap_ti, integertime step_end_ti);
+void gizmo_pseudospectral_restore_after_midstep_snapshot(void);
+void gizmo_pseudospectral_release(void);
+#endif
 #ifdef SUBFIND_HBT /* structure/hbt/hbt_subfind.cc: where SUBFIND_HBT enters begrun, init, run, read_ic and fof */
 void hbt_check_parameters(void);
 void hbt_restart_parameters(double time_between_catalogues);

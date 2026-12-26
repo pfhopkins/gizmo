@@ -52,6 +52,10 @@
 #HYDRO_MESHLESS_FINITE_MASS     # solve hydro using the mesh-free Lagrangian (fixed-mass) finite-volume Godunov method
 #HYDRO_MESHLESS_FINITE_VOLUME   # solve hydro using the mesh-free (quasi-Lagrangian) finite-volume Godunov method (control mesh motion with HYDRO_FIX_MESH_MOTION)
 #HYDRO_REGULAR_GRID             # solve hydro equations on a regular (recti-linear) Cartesian mesh (grid) with a MUSCL-Hancock finite-volume Godunov method
+#HYDRO_PSEUDOSPECTRAL           # replicated small-box periodic Cartesian ideal-gas compressible (or incompressible) Euler solver via C++17/Kokkos Fourier pseudospectral RK4 (each rank holds and advances the full global grid; guarded by a startup memory check)
+#HYDRO_PSEUDOSPECTRAL_SPLIT=1   # convective split form for HYDRO_PSEUDOSPECTRAL: 1=Kennedy & Gruber (2008) skew-symmetric energy/momentum-consistent split (default), 0=direct conservative Fourier flux divergence
+#HYDRO_PSEUDOSPECTRAL_FILTER=1  # spectral mode filter for HYDRO_PSEUDOSPECTRAL: 1=smooth 36th-order Hou & Li (2007) exponential filter (default), 2=sharp Orszag 2/3-rule dealiasing, 3=both Hou-Li + 2/3-rule, 0=unfiltered (Nyquist-zeroed)
+#HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE # evolve incompressible Euler in Leray-projected rotational form u_t = P[u x omega] with exact spectral Poisson pressure recovery
 ## -----------------------------------------------------------------------------------------------------
 # --------------------------------------- Options to explicitly control the mesh motion (for use with the MFV or grid solvers): only set for non-standard behavior
 #HYDRO_FIX_MESH_MOTION=0        # mesh with arbitrarily-defined mesh-generating velocities: (0=non-moving, 1=fixed-v [set in ICs] cartesian, 2=fixed-v [ICs] cylindrical, 3=fixed-v [ICs] spherical, 4=analytic function, 5=smoothed-Lagrangian, 6=glass-generating, 7=fully-Lagrangian)
@@ -533,6 +537,7 @@
 #TRANSPORT_SUBCYCLE_COOLING             # also subcycle cooling within the transport subcycle loop (otherwise cooling runs once per hydro step)
 #TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS   # recompute the cosmic-ray and radiation gradients before every transport subcycle (otherwise they are held from the start of the hydro step)
 #TRANSPORT_SUBCYCLE_PER_CELL_LEVELS     # each cell takes only the transport subcycles its own (and its neighbours') transport timestep needs, instead of every cell taking all of them
+#RT_IMPLICIT_SCHUR                      # GPU-resident implicit multi-group M1 Schur-PCG transport & Strang-split coupled RT-thermo solver (compact active sets <= 32768 gas cells under TRANSPORT_SUBCYCLE, falling back seamlessly to native subcycling on larger or mixed-timestep steps)
 ####################################################################################################
 
 
@@ -750,6 +755,7 @@
 #PARTICLE_EXCISION                        # enable dynamical excision (remove particles within some radius)
 #MERGE_SPLIT_HARDCODE_MAX_MASS=(1.0e-6)   # manually set maximum mass for particle merge-split operations (in code units): useful for snapshot restarts and other special circumstances
 #MERGE_SPLIT_HARDCODE_MIN_MASS=(1.0e-7)   # manually set minimum mass for particle merge-split operations (in code units): useful for snapshot restarts and other special circumstances
+#MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION=(0.5) # gas cells split to keep their size (Mass/Density)^(1/3) below about this value (physical, in code length units), on top of all other merge/split criteria. with FIRE_BHS: only within 100 kpc of the most massive black hole, if >1e5 Msun. experimental
 #MHD_CONSERVE_B_ON_REFINEMENT             # redefine B after density step after a refinement/de-refinement operation so as to exactly conserve "B" between the steps, as compared to conserving the code "VB" between the steps [the default conserved integrated quantity]
 # --------------------
 # ----- Radiation-Hydrodynamics Special Options for Test Problems + Disabled or Other Special Features
