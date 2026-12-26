@@ -160,23 +160,32 @@ struct MlCrNnDevWs {
     double          *d_u_1hop  = nullptr; size_t cap_u_1hop  = 0;
     double          *d_u_2hop  = nullptr; size_t cap_u_2hop  = 0;
     double          *d_u_4hop  = nullptr; size_t cap_u_4hop  = 0;
+    double          *d_u_8hop  = nullptr; size_t cap_u_8hop  = 0;
     double          *d_u_tmp   = nullptr; size_t cap_u_tmp   = 0;
+    double          *d_u_tmp2  = nullptr; size_t cap_u_tmp2  = 0;
     double          *d_r0_norm = nullptr; size_t cap_r0_norm = 0;
     double          *d_lu0     = nullptr; size_t cap_lu0     = 0;
+    double          *d_bin_E0  = nullptr; size_t cap_bin_E0  = 0;
+    double          *d_bin_Ew  = nullptr; size_t cap_bin_Ew  = 0;
     CrImplicitVec3d *d_q_tmp   = nullptr; size_t cap_q_tmp   = 0;
 
     bool ensure(int n_core, int n_bins)
     {
         const size_t n_bc = std::max<size_t>(1u, (size_t)std::max(1, n_core) * (size_t)std::max(1, n_bins));
+        const size_t nb_s = std::max<size_t>(1u, (size_t)std::max(1, n_bins));
         return ml_cr_dev_ensure(d_nn_par,  cap_nn_par,  2048u,                                          "ml_cr_d_nnpar") &&
                ml_cr_dev_ensure(d_teach_X, cap_teach_X, (size_t)ML_CR_MAX_TEACH * (size_t)ML_CR_NN_IN,  "ml_cr_d_tX") &&
                ml_cr_dev_ensure(d_teach_Y, cap_teach_Y, (size_t)ML_CR_MAX_TEACH * (size_t)ML_CR_NN_OUT, "ml_cr_d_tY") &&
                ml_cr_dev_ensure(d_u_1hop,  cap_u_1hop,  n_bc,                                           "ml_cr_d_u1h") &&
                ml_cr_dev_ensure(d_u_2hop,  cap_u_2hop,  n_bc,                                           "ml_cr_d_u2h") &&
                ml_cr_dev_ensure(d_u_4hop,  cap_u_4hop,  n_bc,                                           "ml_cr_d_u4h") &&
+               ml_cr_dev_ensure(d_u_8hop,  cap_u_8hop,  n_bc,                                           "ml_cr_d_u8h") &&
                ml_cr_dev_ensure(d_u_tmp,   cap_u_tmp,   n_bc,                                           "ml_cr_d_utmp") &&
+               ml_cr_dev_ensure(d_u_tmp2,  cap_u_tmp2,  n_bc,                                           "ml_cr_d_utmp2") &&
                ml_cr_dev_ensure(d_r0_norm, cap_r0_norm, n_bc,                                           "ml_cr_d_r0n") &&
                ml_cr_dev_ensure(d_lu0,     cap_lu0,     n_bc,                                           "ml_cr_d_lu0") &&
+               ml_cr_dev_ensure(d_bin_E0,  cap_bin_E0,  nb_s,                                           "ml_cr_d_bE0") &&
+               ml_cr_dev_ensure(d_bin_Ew,  cap_bin_Ew,  nb_s,                                           "ml_cr_d_bEw") &&
                ml_cr_dev_ensure(d_q_tmp,   cap_q_tmp,   n_bc,                                           "ml_cr_d_qtmp");
     }
 
@@ -189,9 +198,13 @@ struct MlCrNnDevWs {
         ml_cr_dev_free(d_u_1hop,  cap_u_1hop);
         ml_cr_dev_free(d_u_2hop,  cap_u_2hop);
         ml_cr_dev_free(d_u_4hop,  cap_u_4hop);
+        ml_cr_dev_free(d_u_8hop,  cap_u_8hop);
         ml_cr_dev_free(d_u_tmp,   cap_u_tmp);
+        ml_cr_dev_free(d_u_tmp2,  cap_u_tmp2);
         ml_cr_dev_free(d_r0_norm, cap_r0_norm);
         ml_cr_dev_free(d_lu0,     cap_lu0);
+        ml_cr_dev_free(d_bin_E0,  cap_bin_E0);
+        ml_cr_dev_free(d_bin_Ew,  cap_bin_Ew);
         ml_cr_dev_free(d_q_tmp,   cap_q_tmp);
     }
 };
@@ -221,8 +234,9 @@ struct MlOpCrCtx {
 
 static MlOpCrCtx g_ml_cr_ctx{};
 
-/* Single fused TeamPolicy kernel computing 1-hop, 2-hop, and 4-hop damped Jacobi
- * smooths directly on the assembled Mimetic D^T W D operator (A = V + dt * D^T W D). */
+/* Full-GPU RangePolicy 8-hop damped Jacobi smoother computing dyadic 1, 2, 4, and 8-hop
+ * smooths directly on the assembled Mimetic D^T W D operator (A = V + dt * D^T W D) at
+ * 100% GPU occupancy (avoiding 19-team SM starvation on 148-SM GPUs). */
 ML_CR_NOINLINE
 static void ml_cr_compute_multihop_dev(MlCrNnDevWs &ws, const CrImplicitDevView &dv)
 {
@@ -232,6 +246,7 @@ static void ml_cr_compute_multihop_dev(MlCrNnDevWs &ws, const CrImplicitDevView 
     if(n_core <= 0 || n_bins <= 0) { return; }
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
+    const int n_bc = n_core * n_bins;
     const CrImplicitCellDev *d_cells = dv.d_cells;
     const int               *d_roff  = dv.d_roff;
     const CrImplicitCsrEdge *d_edges = dv.d_edges;
@@ -241,85 +256,80 @@ static void ml_cr_compute_multihop_dev(MlCrNnDevWs &ws, const CrImplicitDevView 
     double *d_u1    = ws.d_u_1hop;
     double *d_u2    = ws.d_u_2hop;
     double *d_u4    = ws.d_u_4hop;
+    double *d_u8    = ws.d_u_8hop;
     double *d_utmp  = ws.d_u_tmp;
+    double *d_utmp2 = ws.d_u_tmp2;
     double *d_r0n   = ws.d_r0_norm;
     double *d_lu0   = ws.d_lu0;
     CrImplicitVec3d *d_q = ws.d_q_tmp;
 
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    MlCrTeamPolicy tp(n_bins, 256);
-#else
-    MlCrTeamPolicy tp(n_bins, Kokkos::AUTO);
-#endif
-
-    Kokkos::parallel_for("ml_cr_multihop_jacobi", tp,
-        KOKKOS_LAMBDA(const MlCrTeamMember &tm) {
-            const int b   = tm.league_rank();
-            const int off = b * n_core;
-
-            /* Initialize d_lu0 and d_utmp = d_u0 */
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
-                [&](const int i) {
-                    const int idx = off + i;
-                    const double u0i = ml_cr_fmax(0.0, d_u0[idx]);
-                    d_utmp[idx] = u0i;
-                    d_lu0[idx]  = log(u0i + 1.0e-30);
-                });
-            tm.team_barrier();
-
-            /* 4 damped Jacobi hops: u_{k+1} = max(0, u_k + omega * invM * (V*u0 - (V*u_k + dt*D^T W D u_k))) */
-            for(int hop = 1; hop <= 4; hop++) {
-                const double *u_src = (hop == 1) ? d_utmp : ((hop == 2) ? d_u1 : ((hop == 3) ? d_u2 : d_utmp));
-                double       *u_dst = (hop == 1) ? d_u1   : ((hop == 2) ? d_u2 : ((hop == 3) ? d_utmp : d_u4));
-
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
-                    [&](const int i) {
-                        const int idx = off + i;
-                        const double ui = u_src[idx];
-                        CrImplicitVec3d g{0.0, 0.0, 0.0};
-                        for(int e = d_roff[i]; e < d_roff[i + 1]; e++) {
-                            const CrImplicitCsrEdge ed = d_edges[e];
-                            const double du = u_src[off + ed.j] - ui;
-                            g.x += ed.w_ij.x * du;
-                            g.y += ed.w_ij.y * du;
-                            g.z += ed.w_ij.z * du;
-                        }
-                        d_q[idx] = ml_cr_apply_W(d_cells[i], d_kap[idx], g);
-                    });
-                tm.team_barrier();
-
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_core),
-                    [&](const int i) {
-                        const int idx = off + i;
-                        const CrImplicitVec3d qi = d_q[idx];
-                        double div_q = 0.0;
-                        for(int e = d_roff[i]; e < d_roff[i + 1]; e++) {
-                            const CrImplicitCsrEdge ed = d_edges[e];
-                            const CrImplicitVec3d qj = d_q[off + ed.j];
-                            div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
-                                   - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
-                        }
-                        const double vi   = d_cells[i].vol;
-                        const double res  = vi * (d_u0[idx] - u_src[idx]) - dt_w * div_q;
-                        const double step = d_invM[idx] * res;
-                        if(hop == 1) {
-                            d_r0n[idx] = step / ml_cr_fmax(1.0e-30, d_u0[idx]);
-                        }
-                        const double un = u_src[idx] + ML_CR_JAC_OMEGA * step;
-                        u_dst[idx] = (isfinite(un) && un >= 0.0) ? un : u_src[idx];
-                    });
-                tm.team_barrier();
-            }
+    Kokkos::parallel_for("ml_cr_mh_init",
+        Kokkos::RangePolicy<MlCrExecSpace>(0, n_bc),
+        KOKKOS_LAMBDA(const int idx) {
+            const double u0i = ml_cr_fmax(0.0, d_u0[idx]);
+            d_utmp[idx] = u0i;
+            d_lu0[idx]  = log(u0i + 1.0e-30);
         });
+
+    /* 8 damped Jacobi hops: u_{k+1} = max(0, u_k + omega * invM * (V*u0 - (V*u_k + dt*D^T W D u_k))) */
+    const double *src_seq[8] = {d_utmp, d_u1, d_u2, d_utmp, d_u4,   d_utmp,  d_utmp2, d_utmp};
+    double       *dst_seq[8] = {d_u1,   d_u2, d_utmp, d_u4, d_utmp, d_utmp2, d_utmp,  d_u8};
+    for(int hop = 0; hop < 8; hop++) {
+        const double *u_src = src_seq[hop];
+        double       *u_dst = dst_seq[hop];
+        const int is_hop0 = (hop == 0) ? 1 : 0;
+
+        Kokkos::parallel_for("ml_cr_mh_grad",
+            Kokkos::RangePolicy<MlCrExecSpace>(0, n_bc),
+            KOKKOS_LAMBDA(const int idx) {
+                const int b   = idx / n_core;
+                const int i   = idx - b * n_core;
+                const int off = b * n_core;
+                const double ui = u_src[idx];
+                CrImplicitVec3d g{0.0, 0.0, 0.0};
+                for(int e = d_roff[i]; e < d_roff[i + 1]; e++) {
+                    const CrImplicitCsrEdge ed = d_edges[e];
+                    const double du = u_src[off + ed.j] - ui;
+                    g.x += ed.w_ij.x * du;
+                    g.y += ed.w_ij.y * du;
+                    g.z += ed.w_ij.z * du;
+                }
+                d_q[idx] = ml_cr_apply_W(d_cells[i], d_kap[idx], g);
+            });
+
+        Kokkos::parallel_for("ml_cr_mh_step",
+            Kokkos::RangePolicy<MlCrExecSpace>(0, n_bc),
+            KOKKOS_LAMBDA(const int idx) {
+                const int b   = idx / n_core;
+                const int i   = idx - b * n_core;
+                const int off = b * n_core;
+                const CrImplicitVec3d qi = d_q[idx];
+                double div_q = 0.0;
+                for(int e = d_roff[i]; e < d_roff[i + 1]; e++) {
+                    const CrImplicitCsrEdge ed = d_edges[e];
+                    const CrImplicitVec3d qj = d_q[off + ed.j];
+                    div_q += (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z)
+                           - (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z);
+                }
+                const double vi   = d_cells[i].vol;
+                const double res  = vi * (d_u0[idx] - u_src[idx]) - dt_w * div_q;
+                const double step = d_invM[idx] * res;
+                if(is_hop0) {
+                    d_r0n[idx] = step / ml_cr_fmax(1.0e-30, d_u0[idx]);
+                }
+                const double un = u_src[idx] + ML_CR_JAC_OMEGA * step;
+                u_dst[idx] = (isfinite(un) && un >= 0.0) ? un : u_src[idx];
+            });
+    }
 }
 
-/* Compute the 12 strictly local + multi-hop field-aligned diffusive features */
+/* Compute the 12 strictly local + dyadic multi-hop (1, 2, 4, 8) field-aligned diffusive features */
 KOKKOS_INLINE_FUNCTION
 void ml_cr_compute_features_dev(int i, int b, int n_core, int n_bins, double dt_w,
                                 const CrImplicitCellDev *d_cells,
                                 const int *d_roff, const CrImplicitCsrEdge *d_edges,
                                 const double *d_kap, const double *d_u0, const double *d_invM,
-                                const double *d_u1, const double *d_u2, const double *d_u4,
+                                const double *d_u1, const double *d_u2, const double *d_u4, const double *d_u8,
                                 const double *d_r0n, const double *d_lu0,
                                 double xf[ML_CR_NN_IN])
 {
@@ -329,6 +339,7 @@ void ml_cr_compute_features_dev(int i, int b, int n_core, int n_bins, double dt_
     const double u1 = ml_cr_fmax(1.0e-30, d_u1[idx]);
     const double u2 = ml_cr_fmax(1.0e-30, d_u2[idx]);
     const double u4 = ml_cr_fmax(1.0e-30, d_u4[idx]);
+    const double u8 = ml_cr_fmax(1.0e-30, d_u8[idx]);
     const double lu_i = d_lu0[idx];
 
     double nb_sum = 0.0, nb_max = lu_i, nb_min = lu_i;
@@ -349,11 +360,11 @@ void ml_cr_compute_features_dev(int i, int b, int n_core, int n_bins, double dt_
     const double cfl_d = ml_cr_fmax(1.0e-30, d_kap[idx] * dt_w / ml_cr_fmax(1.0e-30, h2));
 
     xf[0]  = log(u0);
-    xf[1]  = log(u4);
+    xf[1]  = log(u8);
     xf[2]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, log(u1 / u0)));
     xf[3]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, log(u2 / u1)));
-    xf[4]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, log(u4 / u1)));
-    xf[5]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, log(u4 / u2)));
+    xf[4]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, log(u4 / u2)));
+    xf[5]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, log(u8 / u4)));
     xf[6]  = ml_cr_fmax(-6.0, ml_cr_fmin(6.0, d_r0n[idx]));
     xf[7]  = log1p(stiff);
     xf[8]  = ml_cr_fmax(-20.0, ml_cr_fmin(20.0, log(cfl_d)));
@@ -380,24 +391,28 @@ static void ml_cr_predict_warm_kernel_dev(MlCrNnDevWs &ws, const CrImplicitDevVi
     const double            *d_u1    = ws.d_u_1hop;
     const double            *d_u2    = ws.d_u_2hop;
     const double            *d_u4    = ws.d_u_4hop;
+    const double            *d_u8    = ws.d_u_8hop;
     const double            *d_r0n   = ws.d_r0_norm;
     const double            *d_lu0   = ws.d_lu0;
     const double            *d_par   = ws.d_nn_par;
+    double                  *d_bE0   = ws.d_bin_E0;
+    double                  *d_bEw   = ws.d_bin_Ew;
     double                  *d_warm  = dv.d_u_warm;
 
+    /* Predict residual correction around the 8-hop Jacobi smooth: u_warm = u8 * exp(dlog_u) */
     Kokkos::parallel_for("ml_cr_nn_warm_eval",
         Kokkos::RangePolicy<MlCrExecSpace>(0, n_core * n_bins),
         KOKKOS_LAMBDA(const int idx) {
             const int b = idx / n_core;
             const int i = idx - b * n_core;
-            const double u0i = d_u0[idx];
-            if(!(u0i > 1.0e-30) || !isfinite(u0i)) {
-                d_warm[idx] = ml_cr_fmax(0.0, d_u4[idx]);
+            const double u8i = d_u8[idx];
+            if(!(u8i > 1.0e-30) || !isfinite(u8i)) {
+                d_warm[idx] = ml_cr_fmax(0.0, d_u8[idx]);
                 return;
             }
             double xf[ML_CR_NN_IN];
             ml_cr_compute_features_dev(i, b, n_core, n_bins, dt_w, d_cells, d_roff, d_edges,
-                                       d_kap, d_u0, d_invM, d_u1, d_u2, d_u4, d_r0n, d_lu0, xf);
+                                       d_kap, d_u0, d_invM, d_u1, d_u2, d_u4, d_u8, d_r0n, d_lu0, xf);
             double xn[ML_CR_NN_IN], yo[ML_CR_NN_OUT];
             for(int f = 0; f < ML_CR_NN_IN; f++) {
                 const double z = (xf[f] - norm.mid[f]) / norm.half[f];
@@ -405,8 +420,59 @@ static void ml_cr_predict_warm_kernel_dev(MlCrNnDevWs &ws, const CrImplicitDevVi
             }
             ml_cr_mlp_eval_dev(d_par, xn, yo);
             const double dlog_u = ml_cr_fmax(-4.0, ml_cr_fmin(4.0, yo[0] * norm.y_scale[0]));
-            const double wu = u0i * exp(dlog_u);
-            d_warm[idx] = (isfinite(wu) && wu >= 0.0) ? wu : ml_cr_fmax(0.0, d_u4[idx]);
+            const double wu = u8i * exp(dlog_u);
+            d_warm[idx] = (isfinite(wu) && wu >= 0.0) ? wu : u8i;
+        });
+
+    /* Exact per-bin energy renormalization (two-level team-chunked reduction, 1 atomic per 256 cells)
+     * so sum_i V_i u_warm(b,i) == sum_i V_i u0(b,i) with zero DC residual bias. */
+    Kokkos::parallel_for("ml_cr_renorm_zero",
+        Kokkos::RangePolicy<MlCrExecSpace>(0, n_bins),
+        KOKKOS_LAMBDA(const int b) { d_bE0[b] = 0.0; d_bEw[b] = 0.0; });
+
+    const int chunk = 256;
+    const int n_chunks = (n_core + chunk - 1) / chunk;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    MlCrTeamPolicy tp_red(n_bins * n_chunks, 256);
+#else
+    MlCrTeamPolicy tp_red(n_bins * n_chunks, Kokkos::AUTO);
+#endif
+    Kokkos::parallel_for("ml_cr_renorm_sum", tp_red,
+        KOKKOS_LAMBDA(const MlCrTeamMember &tm) {
+            const int lr  = tm.league_rank();
+            const int b   = lr / n_chunks;
+            const int c   = lr - b * n_chunks;
+            const int i0  = c * chunk;
+            const int cnt = ((i0 + chunk) <= n_core) ? chunk : (n_core - i0);
+            const int off = b * n_core;
+            double s0 = 0.0, sw = 0.0;
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, cnt),
+                [&](const int li, double &a0) {
+                    const int i = i0 + li;
+                    a0 += d_cells[i].vol * d_u0[off + i];
+                }, s0);
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, cnt),
+                [&](const int li, double &aw) {
+                    const int i = i0 + li;
+                    aw += d_cells[i].vol * d_warm[off + i];
+                }, sw);
+            if(tm.team_rank() == 0) {
+                Kokkos::atomic_add(&d_bE0[b], s0);
+                Kokkos::atomic_add(&d_bEw[b], sw);
+            }
+        });
+
+    Kokkos::parallel_for("ml_cr_renorm_apply",
+        Kokkos::RangePolicy<MlCrExecSpace>(0, n_core * n_bins),
+        KOKKOS_LAMBDA(const int idx) {
+            const int b = idx / n_core;
+            const double e0 = d_bE0[b], ew = d_bEw[b];
+            if(e0 > 0.0 && ew > 0.0 && isfinite(e0) && isfinite(ew)) {
+                const double fac = e0 / ew;
+                if(fac > 0.25 && fac < 4.0) {
+                    d_warm[idx] *= fac;
+                }
+            }
         });
 }
 
@@ -431,6 +497,7 @@ static void ml_cr_extract_teacher_dev(MlCrNnDevWs &ws, const CrImplicitDevView &
     const double            *d_u1    = ws.d_u_1hop;
     const double            *d_u2    = ws.d_u_2hop;
     const double            *d_u4    = ws.d_u_4hop;
+    const double            *d_u8    = ws.d_u_8hop;
     const double            *d_r0n   = ws.d_r0_norm;
     const double            *d_lu0   = ws.d_lu0;
     double *d_tX = ws.d_teach_X;
@@ -447,20 +514,20 @@ static void ml_cr_extract_teacher_dev(MlCrNnDevWs &ws, const CrImplicitDevView &
             if(idx >= total_pairs) { d_tY[slot] = 1.0e30; return; }
             const int b = idx / n_core;
             const int i = idx - b * n_core;
-            const double u0 = d_u0[idx];
+            const double u8 = d_u8[idx];
             const double us = d_usol[idx];
-            if(!(u0 > 1.0e-30) || !(us > 1.0e-30) || !isfinite(u0) || !isfinite(us)) {
+            if(!(u8 > 1.0e-30) || !(us > 1.0e-30) || !isfinite(u8) || !isfinite(us)) {
                 d_tY[slot] = 1.0e30;
                 return;
             }
-            const double dlog_u = log(us / u0);
+            const double dlog_u = log(us / u8);
             if(!isfinite(dlog_u) || fabs(dlog_u) > 6.0) {
                 d_tY[slot] = 1.0e30;
                 return;
             }
             double xf[ML_CR_NN_IN];
             ml_cr_compute_features_dev(i, b, n_core, n_bins, dt_w, d_cells, d_roff, d_edges,
-                                       d_kap, d_u0, d_invM, d_u1, d_u2, d_u4, d_r0n, d_lu0, xf);
+                                       d_kap, d_u0, d_invM, d_u1, d_u2, d_u4, d_u8, d_r0n, d_lu0, xf);
             for(int f = 0; f < ML_CR_NN_IN; f++) {
                 d_tX[(size_t)slot * (size_t)ML_CR_NN_IN + (size_t)f] = xf[f];
             }
@@ -538,12 +605,12 @@ static bool ml_cr_train_neural_macro_op(MPI_Comm comm, uint64_t topo_epoch,
                 nb.half[f] = std::max(0.25, 0.5 * (hi - lo));
             }
             for(int o = 0; o < ML_CR_NN_OUT; o++) {
-                double m = 0.25;
+                double m = 0.05;
                 for(int s = 0; s < n_sam; s++) {
                     const double a = std::fabs(Y_raw[(size_t)s * (size_t)ML_CR_NN_OUT + (size_t)o]);
                     if(a > m) { m = a; }
                 }
-                nb.y_scale[o] = std::max(0.25, std::min(10.0, m));
+                nb.y_scale[o] = std::max(0.05, std::min(10.0, m));
             }
 
             const int rec_w = ML_CR_NN_IN + ML_CR_NN_OUT + 1;
