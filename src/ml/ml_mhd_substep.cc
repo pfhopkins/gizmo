@@ -1332,10 +1332,10 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                     if(vbm_ax > 1.0e-30 && fabs(dVBp_sec) > shear_max * vbm_ax) {
                         bad_acc += 1;
                     }
-                    /* Fail closed on magnetically dominated cores (beta < 2.0 => Emag > 0.5*Eth/(gamma-1)) */
+                    /* Fail closed on magnetically dominated cores (beta < 1.0 => Emag > Pgas*V) */
                     const double Emag0 = 0.5 * (VB0_mag * VB0_mag) / vol;
                     const double Pgas0_V = (gamma_val - 1.0) * mi * ui;
-                    if(Emag0 > 0.5 * Pgas0_V) {
+                    if(Emag0 > 1.0 * Pgas0_V) {
                         bad_acc += 1;
                     }
 
