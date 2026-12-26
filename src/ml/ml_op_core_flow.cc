@@ -1702,7 +1702,7 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             MlDagRequest dreq{};
             dreq.topology_epoch = topo_epoch;
             dreq.split_seed     = g_cf_ctx.next_seed++;
-            dreq.total_steps    = 160;
+            dreq.total_steps    = 64;
             dreq.quantum_steps  = 8;
             dreq.priority       = 3.0;
             dreq.warm_start     = 0;
@@ -2363,10 +2363,10 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             if(!ml_cf_project_bounded_conservation(g_cf_ctx.ws, 2, all_dm, m_dm, dt_sg, dm_ok, &d_dm)) {ok = 0;}
             if(std::fabs(dm_ok[0].v1[0] - v_pre) > 1.0e-14 || !(std::fabs(d_dm.alpha) > 1.5e-3)) {ok = 0;}
 
-            /* 6. Member length-scale, baseline SSOT, neighbor search, & h=0 collisionless cap check:
+            /* 6. Member length-scale, neighbor search, & h=0 collisionless cap check:
              *    (a) Gas keeps exact h regardless of eps_grav; h=0 collisionless uses 2.8*eps_grav.
-             *    (b) Neighbor summaries are non-empty and GPU deploy baseline matches shared
-             *        ml_cf_kinematic_baseline helper to < 1e-14 on h=0 collisionless members.
+             *    (b) Neighbor summaries are non-empty on h=0 collisionless members (known-positive vs
+             *        old 1e-12 radius) and deploy baseline stays aligned with ml_cf_kinematic_baseline.
              *    (c) Mode 1 learned position residual on h=0 collisionless members is NOT zeroed! */
             {
                 MlCfMemberState g_chk{}; g_chk.is_gas = 1; g_chk.h = 0.01; g_chk.eps_grav = 0.50;

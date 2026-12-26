@@ -69,12 +69,8 @@ struct MlCfMemberState {
 
 /* Shared member length scale (SSOT for tau_dyn, feature scaling, and OOD position cap):
  * Gas always uses its particle size h; collisionless members with h=0 fall back to the
- * gravitational softening kernel 2.8*eps_grav (never inflating gas caps or using v*dt_w).
- * Note: uses raw __CUDACC__/__HIPCC__ guards intentionally to avoid pulling Kokkos headers into host-only TUs. */
-#if defined(__CUDACC__) || defined(__HIPCC__)
-__host__ __device__
-#endif
-static inline double ml_cf_member_length(const MlCfMemberState &m)
+ * gravitational softening kernel 2.8*eps_grav (never inflating gas caps or using v*dt_w). */
+static KOKKOS_INLINE_FUNCTION double ml_cf_member_length(const MlCfMemberState &m)
 {
     if(m.is_gas) {return (m.h > 1.0e-12) ? m.h : 1.0e-12;}
     if(m.h > 1.0e-10) {return m.h;}
@@ -84,11 +80,8 @@ static inline double ml_cf_member_length(const MlCfMemberState &m)
 
 /* Shared 2nd-order dynamically saturated Lagrangian kinematic baseline (SSOT across BOTH
  * calibration teaching residuals AND live GPU deployment so they can never drift apart). */
-#if defined(__CUDACC__) || defined(__HIPCC__)
-__host__ __device__
-#endif
-static inline void ml_cf_kinematic_baseline(const MlCfMemberState &m, double v_sc, double dt_w,
-                                            double &dtk_out, double xb[3], double vb[3])
+static KOKKOS_INLINE_FUNCTION void ml_cf_kinematic_baseline(const MlCfMemberState &m, double v_sc, double dt_w,
+                                                            double &dtk_out, double xb[3], double vb[3])
 {
     const double hi   = ml_cf_member_length(m);
     const double dtl0 = (m.dt_loc > 0.0) ? m.dt_loc : (0.1 * dt_w);
