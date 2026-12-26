@@ -1351,6 +1351,12 @@ endif
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
+# Standalone classical GPU-resident implicit multi-group M1 Schur-PCG solver
+ifneq (,$(filter RT_IMPLICIT_SCHUR,$(CONFIGVARS)))
+GPU_OBJS += radiation/rt_implicit_schur.o
+INCL     += radiation/rt_implicit_schur.h
+endif
+
 # history-based subhalo finder (SUBFIND_HBT): host driver, Kokkos kernels of the unbinding in a device object
 ifeq (SUBFIND_HBT,$(findstring SUBFIND_HBT,$(CONFIGVARS)))
 INCL     += structure/hbt/hbt_key.h
@@ -1545,6 +1551,8 @@ mesh/gpu_neighbor_list.o: mesh/gpu_neighbor_list.cc $(INCL) $(CONFIG) compile_ti
 mesh/neighbor_loop_runner.o: mesh/neighbor_loop_runner.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 radiation/rt_chem.o: radiation/rt_chem.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+radiation/rt_implicit_schur.o: radiation/rt_implicit_schur.cc radiation/rt_implicit_schur.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 turb/turb_driving.o: turb/turb_driving.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

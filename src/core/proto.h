@@ -1978,6 +1978,7 @@ GIZMO_GPU_FUNCTION inline double rt_diffusion_coefficient(int i, int k_freq, str
 GIZMO_GPU_FUNCTION void rt_eddington_update_calculation(int j, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef RADTRANSFER
 GIZMO_GPU_FUNCTION void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void rt_apply_radpressure_work_cell(int i, double dt_rt, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
 void cbe_rad_packet_ambient_gather(void);
 void cbe_rad_packet_material_update_and_return(void);
@@ -2026,6 +2027,10 @@ GIZMO_GPU_FUNCTION double rt_photoion_chem_return_temperature(int i, double inte
 void rt_update_chemistry(void);
 void rt_get_sigma(void);
 void rt_write_chemistry_stats(void);
+#ifdef RT_IMPLICIT_SCHUR_CORE
+bool rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                    struct gas_cell_data *d_C_sub, const double *d_dt_phys);
+#endif
 #endif
 
 #endif
