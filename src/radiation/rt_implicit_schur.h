@@ -70,14 +70,33 @@ struct RtImplicitRegionResult {
     std::vector<double> f_mol_nh;     /* [g] MolecularMassFraction_perNeutralH (COOL_MOLECFRAC_NONEQM) */
     std::vector<double> u_new;        /* [g] */
     std::vector<double> du_rt_cool;   /* [g] net thermal delta from coupled RT + cooling */
+    std::vector<double> mu_new;       /* [g] MeanMolecularWeight from scratch cooling (COOLING) */
+    std::vector<double> temp_new;     /* [g] Temperature from scratch cooling (COOLING) */
+    std::vector<double> gamma_new;    /* [g] Gamma from scratch cooling (COOLING) */
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    std::vector<double> u_anchor_new; /* [g] u_anchor from scratch cooling (EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS) */
+#endif
+#if defined(EOS_GENERAL) && defined(EOS_CARRIES_YE)
+    std::vector<double> ye_new;       /* [g] electron fraction Ye (NUCLEAR_NETWORK_NEUTRINOS / EOS_CARRIES_YE) */
+#endif
     std::vector<double> ne_new;       /* [g] */
     std::vector<double> hi_new;       /* [g] */
     std::vector<double> hii_new;      /* [g] */
-    std::vector<double> dv_rad;       /* [g * 3 + d] radiation-pressure velocity increment */
+#ifdef RT_CHEM_PHOTOION_HE
+    std::vector<double> hei_new;      /* [g] */
+    std::vector<double> heii_new;     /* [g] */
+    std::vector<double> heiii_new;    /* [g] */
+#endif
+    std::vector<double> dv_rad;       /* [g * 3 + d] radiation-pressure & emission/absorption Vel increment */
+    std::vector<double> dv_pred_cool; /* [g * 3 + d] cooling-only VelPred recoil increment */
 
-    /* Conservative two-way 1-ring exterior ghost return (local owned exterior indices) */
+    /* Conservative two-way 1-ring exterior ghost return (unique local owned exterior gas indices) */
     std::vector<int>    ext_ghost_idx;
-    std::vector<double> ext_ghost_dE; /* [k * n_bands + b] */
+    std::vector<double> ext_ghost_dE;      /* [k * n_bands + b] */
+#ifdef RT_INFRARED
+    std::vector<double> ext_ghost_ir_tw;   /* [k] signed T-weighted IR exchange (dE_IR / T_donor) */
+    std::vector<double> ext_ghost_ir_tmax; /* [k] max incoming core donor Radiation_Temperature */
+#endif
 };
 
 /* Device pointer view into the assembled multi-band Schur-PCG linear system,
