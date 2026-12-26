@@ -108,10 +108,9 @@ KOKKOS_INLINE_FUNCTION void ml_cf_wrap_delta(double &dx, double &dy, double &dz,
 }
 
 /* Native GIZMO gravitational pair potential wp (<0) and force factor fac (>0, a = G*m*fac*dr)
- * matching gravtree_force_kernel.h:kernel_gravity(u, h_inv, h3_inv, -1/+1) and TreePM erfc
- * short-range truncation exactly (so d(wp)/dr == r * fac identically). */
+ * matching gravtree_force_kernel.h:kernel_gravity(u, h_inv, h3_inv, -1/+1) bit-for-bit
+ * (so d(wp)/dr == r * fac identically). */
 KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_dev(double r2, double hi_grav, double hj_grav,
-                                                       double pm_asmth,
                                                        double &wp_out, double &fac_out)
 {
     const double h_grav = (hi_grav > hj_grav) ? hi_grav : hj_grav;
@@ -145,13 +144,36 @@ KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_dev(double r2, double hi_grav
         fac_out = fac;
 #endif
     }
-    if(pm_asmth > 0.0 && r2 > 1.0e-60) {
-        const double r = sqrt(r2);
-        const double u_pm = 0.5 * r / pm_asmth;
-        const double erfc_u = erfc(u_pm);
-        wp_out  *= erfc_u;
-        fac_out *= (erfc_u + 1.1283791670955126 * u_pm * exp(-u_pm * u_pm));
+}
+
+/* Shared SSOT pairwise-symmetric SPH pressure + Monaghan artificial viscosity (alpha=1, beta=2)
+ * helper used identically by Mode 2 KDK and the conservation work projection. */
+KOKKOS_INLINE_FUNCTION void ml_cf_sph_pair_terms_dev(double r2, double dv_dr,
+                                                     double hi, double hj,
+                                                     double ri, double rj,
+                                                     double Pi, double Pj,
+                                                     double csi, double csj,
+                                                     double ri2_inv, double mj_mass,
+                                                     double &pterm_out, double &du_out, double &drho_out)
+{
+    pterm_out = 0.0; du_out = 0.0; drho_out = 0.0;
+    const double h_hyd = 0.5 * (hi + hj);
+    const double hh2   = h_hyd * h_hyd;
+    if(!(r2 > 1.0e-30 && r2 < 4.0 * hh2)) {return;}
+    const double r = sqrt(r2);
+    const double q = r / (2.0 * h_hyd);
+    const double dW = -45.0 * (1.0 - q) * (1.0 - q) / (16.0 * 3.14159265358979323846 * hh2 * hh2);
+    double pi_visc = 0.0;
+    if(dv_dr < 0.0) {
+        const double c_ij   = 0.5 * (csi + csj);
+        const double rho_ij = 0.5 * (ri + rj) + 1.0e-30;
+        const double mu_ij  = h_hyd * dv_dr / (r2 + 0.01 * hh2);
+        pi_visc = (-1.0 * c_ij * mu_ij + 2.0 * mu_ij * mu_ij) / rho_ij;
     }
+    const double pterm = mj_mass * (Pi * ri2_inv + Pj / (rj * rj + 1.0e-60) + pi_visc) * dW / r;
+    pterm_out = pterm;
+    du_out    = 0.5 * pterm * dv_dr;
+    drho_out  = mj_mass * dv_dr * (dW / r);
 }
 
 /* Pack/unpack cal_epoch + normalization scales into MlDagRequest::aux[0..31] */
@@ -804,7 +826,6 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
     auto d_out   = ws.d_out;
     const double bx = meta.box_L[0], by = meta.box_L[1], bz = meta.box_L[2];
     const double Gc = meta.G_const;
-    const double pm_a = meta.pm_asmth;
     const double gam = meta.gamma_gas;
     const double u_min = meta.u_min;
 
@@ -855,33 +876,21 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
                     if(Gc > 0.0) {
                         const double hg_j = 2.8 * ((mj.eps_grav > 0.0) ? mj.eps_grav : hj);
                         double wp_dummy = 0.0, fac_g = 0.0;
-                        ml_cf_native_grav_pair_dev(r2, hg_i, hg_j, pm_a, wp_dummy, fac_g);
+                        ml_cf_native_grav_pair_dev(r2, hg_i, hg_j, wp_dummy, fac_g);
                         const double gfac = Gc * mj.mass * fac_g;
                         agx += gfac * dx; agy += gfac * dy; agz += gfac * dz;
                     }
-                    const double h_hyd = 0.5 * (hi + hj);
-                    if(mi.is_gas && mj.is_gas && r2 > 1.0e-30 && r2 < 4.0 * h_hyd * h_hyd) {
-                        const double r = sqrt(r2);
-                        const double q = r / (2.0 * h_hyd);
-                        /* Normalized 3D cubic kernel W(r) = 15/(pi*H^3)*(1-r/H)^3 (H=2*h_hyd),
-                         * dW/dr = -45/(16*pi*h_hyd^4)*(1-q)^2 (satisfies integral 4*pi*r^2*W dr = 1). */
-                        const double dW = -45.0 * (1.0 - q) * (1.0 - q) / (16.0 * 3.14159265358979323846 * h_hyd * h_hyd * h_hyd * h_hyd);
+                    if(mi.is_gas && mj.is_gas) {
                         const double Pj = (gam - 1.0) * d_rho(j) * d_u(j);
-                        const double dvx = d_vel(j, 0) - vxi, dvy = d_vel(j, 1) - vyi, dvz = d_vel(j, 2) - vzi;
-                        const double dv_dr = dvx * dx + dvy * dy + dvz * dz;
-                        /* Pairwise-symmetric Monaghan artificial viscosity for approaching pairs */
-                        double pi_visc = 0.0;
-                        if(dv_dr < 0.0) {
-                            const double csj    = sqrt(gam * (gam - 1.0) * d_u(j));
-                            const double c_ij   = 0.5 * (csi + csj);
-                            const double rho_ij = 0.5 * (d_rho(i) + d_rho(j)) + 1.0e-30;
-                            const double mu_ij  = h_hyd * dv_dr / (r2 + 0.01 * h_hyd * h_hyd);
-                            pi_visc = (-1.0 * c_ij * mu_ij + 2.0 * mu_ij * mu_ij) / rho_ij;
-                        }
-                        const double pterm = mj.mass * (Pi * ri2_inv + Pj / (d_rho(j) * d_rho(j) + 1.0e-60) + pi_visc) * dW / r;
+                        const double csj = sqrt(gam * (gam - 1.0) * d_u(j));
+                        const double dv_dr = (d_vel(j, 0) - vxi) * dx + (d_vel(j, 1) - vyi) * dy + (d_vel(j, 2) - vzi) * dz;
+                        double pterm = 0.0, du_p = 0.0, drho_p = 0.0;
+                        ml_cf_sph_pair_terms_dev(r2, dv_dr, hi, hj, d_rho(i), d_rho(j),
+                                                 Pi, Pj, csi, csj, ri2_inv, mj.mass,
+                                                 pterm, du_p, drho_p);
                         apx += pterm * dx; apy += pterm * dy; apz += pterm * dz;
-                        du_rate   += 0.5 * pterm * dv_dr;
-                        drho_rate += mj.mass * dv_dr * (dW / r);
+                        du_rate   += du_p;
+                        drho_rate += drho_p;
                     }
                 }
                 if(subtract_to_ext) {
@@ -1124,7 +1133,6 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
     auto d_r0_e  = ws.d_r0_rel;
     auto d_r1_e  = ws.d_r1_rel;
     const double Gc      = meta.G_const;
-    const double pm_a    = meta.pm_asmth;
     const double gam     = meta.gamma_gas;
     const double u_min_c = meta.u_min;
     const double ac0 = meta.a_com[0], ac1 = meta.a_com[1], ac2 = meta.a_com[2];
@@ -1171,8 +1179,8 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                         const double hg_j = 2.8 * ((mj.eps_grav > 0.0) ? mj.eps_grav : hj);
                         const double r1sq = dx1*dx1 + dy1*dy1 + dz1*dz1;
                         double wp0 = 0.0, fac0 = 0.0, wp1 = 0.0, fac1 = 0.0;
-                        ml_cf_native_grav_pair_dev(r0sq, hg_i, hg_j, pm_a, wp0, fac0);
-                        ml_cf_native_grav_pair_dev(r1sq, hg_i, hg_j, pm_a, wp1, fac1);
+                        ml_cf_native_grav_pair_dev(r0sq, hg_i, hg_j, wp0, fac0);
+                        ml_cf_native_grav_pair_dev(r1sq, hg_i, hg_j, wp1, fac1);
                         const double gf0 = Gc * mj.mass * fac0;
                         loc.dphi      += 0.5 * Gc * m_i * mj.mass * (wp1 - wp0);
                         loc.ag_int[0] += gf0 * dx0;
@@ -1180,30 +1188,19 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                         loc.ag_int[2] += gf0 * dz0;
                     }
                     if(b_hyd && mj.is_gas) {
-                        const double h_hyd = 0.5 * (hi + hj);
-                        const double hh2   = h_hyd * h_hyd;
-                        if(r0sq > 1.0e-30 && r0sq < 4.0 * hh2) {
-                            const double r = sqrt(r0sq);
-                            const double q = r / (2.0 * h_hyd);
-                            const double dW = -45.0 * (1.0 - q) * (1.0 - q) / (16.0 * 3.14159265358979323846 * hh2 * hh2);
-                            const double rj = ml_cf_fmax(1.0e-30, mj.rho);
-                            const double uj = ml_cf_fmax(u_min_c, mj.u);
-                            const double Pj = (gam - 1.0) * rj * uj;
-                            const double dv_dr = (mj.v[0] - mi.v[0]) * dx0 + (mj.v[1] - mi.v[1]) * dy0 + (mj.v[2] - mi.v[2]) * dz0;
-                            double pi_visc = 0.0;
-                            if(dv_dr < 0.0) {
-                                const double csj    = sqrt(gam * (gam - 1.0) * uj);
-                                const double c_ij   = 0.5 * (csi + csj);
-                                const double rho_ij = 0.5 * (ri_safe + rj) + 1.0e-30;
-                                const double mu_ij  = h_hyd * dv_dr / (r0sq + 0.01 * hh2);
-                                pi_visc = (-1.0 * c_ij * mu_ij + 2.0 * mu_ij * mu_ij) / rho_ij;
-                            }
-                            const double pterm = mj.mass * (Pi * ri2_inv + Pj / (rj * rj + 1.0e-60) + pi_visc) * dW / r;
-                            loc.ap_int[0] += pterm * dx0;
-                            loc.ap_int[1] += pterm * dy0;
-                            loc.ap_int[2] += pterm * dz0;
-                            loc.du_int    += 0.5 * pterm * dv_dr;
-                        }
+                        const double rj = ml_cf_fmax(1.0e-30, mj.rho);
+                        const double uj = ml_cf_fmax(u_min_c, mj.u);
+                        const double Pj = (gam - 1.0) * rj * uj;
+                        const double csj = sqrt(gam * (gam - 1.0) * uj);
+                        const double dv_dr = (mj.v[0] - mi.v[0]) * dx0 + (mj.v[1] - mi.v[1]) * dy0 + (mj.v[2] - mi.v[2]) * dz0;
+                        double pterm = 0.0, du_p = 0.0, drho_dummy = 0.0;
+                        ml_cf_sph_pair_terms_dev(r0sq, dv_dr, hi, hj, ri_safe, rj,
+                                                 Pi, Pj, csi, csj, ri2_inv, mj.mass,
+                                                 pterm, du_p, drho_dummy);
+                        loc.ap_int[0] += pterm * dx0;
+                        loc.ap_int[1] += pterm * dy0;
+                        loc.ap_int[2] += pterm * dz0;
+                        loc.du_int    += du_p;
                     }
                 }, pa);
 
@@ -1266,12 +1263,14 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
         meta.x_com[2] + meta.v_com[2] * dt_w + 0.5 * meta.a_com[2] * dt_w * dt_w
     };
 
-    /* Compute periodic-wrapped relative coordinates relative to pocket reference center */
+    /* Compute periodic-wrapped relative coordinates relative to pocket reference center;
+     * agree collectively on endpoint validity & M_tot BEFORE entering sharded work MPI_Allreduce! */
     std::vector<double> r0_rel((size_t)n * 3u, 0.0), r1_rel((size_t)n * 3u, 0.0);
     double M_tot = 0.0;
     double P0[3] = {0,0,0}, P1[3] = {0,0,0}, dX0_m[3] = {0,0,0}, dX1_m[3] = {0,0,0};
-    for(int i = 0; i < n; i++) {
-        if(!all_out[(size_t)i].ok) {return false;}
+    bool pre_ok_loc = (n > 0);
+    for(int i = 0; i < n && pre_ok_loc; i++) {
+        if(!all_out[(size_t)i].ok) {pre_ok_loc = false; break;}
         const double m = all_mem[(size_t)i].mass;
         M_tot += m;
         double dx0 = all_mem[(size_t)i].x[0] - ref0[0];
@@ -1291,7 +1290,14 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
             P1[d] += m * all_out[(size_t)i].v1[d];
         }
     }
-    if(!(M_tot > 0.0)) {return false;}
+    if(!(M_tot > 0.0)) {pre_ok_loc = false;}
+    int pre_i = pre_ok_loc ? 1 : 0;
+    if(comm != MPI_COMM_NULL) {
+        int pre_all = 0;
+        MPI_Allreduce(&pre_i, &pre_all, 1, MPI_INT, MPI_LAND, comm);
+        pre_i = pre_all;
+    }
+    if(!pre_i) {return false;}
 
     /* Compute external gravitational+boundary-hydro work W_grav_work and external torque impulse
      * dL_ext (meta.a_com already carries the exact MFM+gravity net COM acceleration via pairwise
@@ -2372,7 +2378,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 const double r2 = dx*dx + dy*dy + dz*dz;
                 const double hg_j = 2.8 * all_sg[(size_t)j].eps_grav;
                 double wp_d = 0.0, fac_g = 0.0;
-                ml_cf_native_grav_pair_dev(r2, hg_i, hg_j, 0.0, wp_d, fac_g);
+                ml_cf_native_grav_pair_dev(r2, hg_i, hg_j, wp_d, fac_g);
                 const double gf = all_sg[(size_t)j].mass * fac_g;
                 all_sg[(size_t)i].a_grav[0] += gf * dx;
                 all_sg[(size_t)i].a_grav[1] += gf * dy;
@@ -2420,8 +2426,8 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                     const double r0sq = dx0*dx0 + dy0*dy0 + dz0*dz0;
                     const double r1sq = dx1*dx1 + dy1*dy1 + dz1*dz1;
                     double wp0 = 0.0, fac0 = 0.0, wp1 = 0.0, fac1 = 0.0;
-                    ml_cf_native_grav_pair_dev(r0sq, hg_i, hg_j, 0.0, wp0, fac0);
-                    ml_cf_native_grav_pair_dev(r1sq, hg_i, hg_j, 0.0, wp1, fac1);
+                    ml_cf_native_grav_pair_dev(r0sq, hg_i, hg_j, wp0, fac0);
+                    ml_cf_native_grav_pair_dev(r1sq, hg_i, hg_j, wp1, fac1);
                     const double dx0_dr = dx0*drx + dy0*dry + dz0*drz;
                     dp += 0.5 * m_sg.G_const * mi.mass * mj.mass * (wp1 - wp0);
                     ag_dx += (m_sg.G_const * mj.mass * fac0) * dx0_dr;
@@ -2454,13 +2460,28 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             if(!(std::fabs(w_host) > 1.0e-3) || !(w_rel < 1.0e-10)) {ok = 0;}
         }
 
-        /* 2. Mode 2 KDK (SPH+AV interior + boundary hydro) positive pass + truncation |dE_pre|/E_ref < 5e-3 */
+        /* 2. Mode 2 KDK (SPH+AV interior + boundary hydro) positive pass + truncation |dE_pre|/E_ref < 5e-3,
+         *    plus asymmetric single-rank invalid-endpoint collective rejection check (zero MPI deadlock). */
         std::vector<MlCfMemberState> loc_sg;
         for(int i = 0; i < N_SG; i++) {if(i % n_ranks == rank) {loc_sg.push_back(all_sg[(size_t)i]);}}
         std::vector<MlCfMemberOut> out_sg(loc_sg.size());
         if(!ml_op_core_flow_propose_collective(comm, 2, m_sg, dt_sg, loc_sg.data(), (int)loc_sg.size(),
                                                nullptr, nullptr, out_sg.data())) {
             ok = 0;
+        }
+        {
+            std::vector<MlCfMemberOut> asym_out((size_t)N_SG);
+            for(int i = 0; i < N_SG; i++) {
+                for(int d = 0; d < 3; d++) {
+                    asym_out[(size_t)i].x1[d] = all_sg[(size_t)i].x[d];
+                    asym_out[(size_t)i].v1[d] = all_sg[(size_t)i].v[d];
+                }
+                asym_out[(size_t)i].u1 = all_sg[(size_t)i].u;
+                asym_out[(size_t)i].rho1 = all_sg[(size_t)i].rho;
+                asym_out[(size_t)i].ok = 1;
+            }
+            if(rank == 0) {asym_out[0].ok = 0;} /* invalidate on rank 0 ONLY -> ALL ranks must unanimously reject! */
+            if(ml_cf_project_bounded_conservation(comm, g_cf_ctx.ws, 1, all_sg, m_sg, dt_sg, asym_out)) {ok = 0;}
         }
         if(ok && rank == 0 && g_cf_ctx.ws.ensure((size_t)N_SG)) {
             (void)ml_cf_build_grid_and_upload(g_cf_ctx.ws, all_sg, m_sg);

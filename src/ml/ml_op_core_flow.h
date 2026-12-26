@@ -147,7 +147,6 @@ struct MlCfPocketMeta {
     double   gamma_gas     = 5.0 / 3.0;
     double   u_min         = 1.0e-12;
     double   G_const       = 1.0;
-    double   pm_asmth      = 0.0; /* >0 under PMGRID: native TreePM short-range erfc(r/(2*pm_asmth)) factor */
     double   box_L[3]      = {0.0, 0.0, 0.0}; /* >0 enables periodic minimum-image wrap per axis */
     int      has_gas       = 0;
     int      use_cooling   = 0;
