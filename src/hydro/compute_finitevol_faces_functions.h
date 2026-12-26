@@ -37,6 +37,21 @@
 #include "regular_grid_hydro.h"
 #endif
 
+/* area-weighted face-volume factor: weights V_i, V_j by A_k = L_k^(D-1) so |A_ij| ~ wt / L_max -> O(L_min^(D-1)) */
+KOKKOS_INLINE_FUNCTION
+double face_area_weighted_volume(double V_i, double V_j, double L_i, double L_j)
+{
+#if (NUMDIMS == 3)
+    double A_i = L_i * L_i, A_j = L_j * L_j;
+#elif (NUMDIMS == 2)
+    double A_i = L_i, A_j = L_j;
+#else
+    (void)L_i; (void)L_j;
+    double A_i = 1.0, A_j = 1.0;
+#endif
+    return (V_i * A_j + V_j * A_i) / (A_i + A_j);
+}
+
 /* the kernel-gradient (RSPH) face of a pair: a scalar along dp */
 template <typename KernelT>
 KOKKOS_INLINE_FUNCTION
@@ -89,16 +104,7 @@ void compute_finitevol_faces(
 #if defined(COOLING) || (SLOPE_LIMITER_TOLERANCE == 0)
     if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) {wt_i = wt_j = 2.*V_i*V_j / (V_i + V_j);}
 #else
-    if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.50) {
-#if (NUMDIMS == 3)
-        double A_i = Particle_Size_i * Particle_Size_i, A_j = Particle_Size_j * Particle_Size_j;
-#elif (NUMDIMS == 2)
-        double A_i = Particle_Size_i, A_j = Particle_Size_j;
-#else
-        double A_i = 1.0, A_j = 1.0;
-#endif
-        wt_i = wt_j = (V_i * A_j + V_j * A_i) / (A_i + A_j);
-    }
+    if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.50) {wt_i = wt_j = face_area_weighted_volume(V_i, V_j, Particle_Size_i, Particle_Size_j);}
 #endif
 #else
     /* nonlinear area-weighted disparity limiter for extreme cell-size contrasts (|ln(V_i/V_j)|/D > 1.25, i.e. L_max/L_min > ~3.49):
@@ -108,14 +114,7 @@ void compute_finitevol_faces(
        O(h_j^3/h_i) -> 0 as the old kernel-weighted form did. Limiting only the larger side keeps the smaller cell's weight at V_small,
        preserves exact antisymmetry (A_ji = -A_ij), and avoids any discontinuity at kernel.wk == 0 for mutual-kernel extreme contrasts. */
     if(log(DMAX(V_i, V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) {
-#if (NUMDIMS == 3)
-        double A_i = Particle_Size_i * Particle_Size_i, A_j = Particle_Size_j * Particle_Size_j;
-#elif (NUMDIMS == 2)
-        double A_i = Particle_Size_i, A_j = Particle_Size_j;
-#else
-        double A_i = 1.0, A_j = 1.0;
-#endif
-        double w_area = (V_i * A_j + V_j * A_i) / (A_i + A_j);
+        double w_area = face_area_weighted_volume(V_i, V_j, Particle_Size_i, Particle_Size_j);
         if(V_i > V_j) { wt_i = w_area; } else { wt_j = w_area; }
     }
 #endif
