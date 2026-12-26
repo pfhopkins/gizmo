@@ -5958,9 +5958,9 @@ static inline bool ml_superstep_runtime_config_supported(void)
     return false;
 #endif
     if(g_ss_ctx.pot_kind == 0) {
-        /* Comoving gas runs are unconditionally excluded at O(1); pure collisionless comoving runs
-         * still reach primary's existing Mode A eligibility checks while core-flow stays non-comoving. */
-        if(All.ComovingIntegrationOn != 0 && All.TotN_gas > 0) {return false;}
+        /* Stage 4.5E enables comoving (ComovingIntegrationOn != 0) gas & collisionless windows
+         * when All.Time > 0.0 (bounded fail-closed by ComovingWindowFrame::MAX_DLN_A). */
+        if(All.ComovingIntegrationOn != 0 && !(All.Time > 0.0)) {return false;}
     }
     return true;
 #endif

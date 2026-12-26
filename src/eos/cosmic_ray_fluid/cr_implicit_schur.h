@@ -84,6 +84,9 @@ struct CrImplicitWarmStartHooks {
     void (*prepare_window)(void *ctx, MPI_Comm comm, double e_cr_tot_now,
                            bool *want_warm_out, bool *collect_sample_out, bool *need_xval_out) = nullptr;
     bool (*predict_warm_dev)(void *ctx, const CrImplicitDevView *dv) = nullptr;
+    /* Optional verified residual tolerance for neural-accelerated bins that pass the exact SPD
+     * residual check (r2_warm < r2_cold). Returns <= 0.0 (or nullptr) for exact 1e-7 PCG. */
+    double (*get_surrogate_rtol)(void *ctx) = nullptr;
     void (*after_solve_dev)(void *ctx, const CrImplicitDevView *dv,
                             bool do_xval, bool do_sample) = nullptr;
     void (*finish_window)(void *ctx, MPI_Comm comm, uint64_t topo_epoch, double e_cr_tot_now) = nullptr;

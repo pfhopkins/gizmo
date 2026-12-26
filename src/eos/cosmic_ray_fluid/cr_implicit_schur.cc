@@ -2172,6 +2172,13 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 have_warm = hooks->predict_warm_dev(hooks->ctx, &dv);
             }
 
+            double surr_rtol = 0.0;
+            if(have_warm && hooks && hooks->get_surrogate_rtol) {
+                const double sr = hooks->get_surrogate_rtol(hooks->ctx);
+                if(std::isfinite(sr) && sr > CR_IMP_PCG_RTOL && sr <= 0.05) { surr_rtol = sr; }
+            }
+            const double surr_rtol2 = (surr_rtol > CR_IMP_PCG_RTOL) ? (surr_rtol * surr_rtol) : rtol2;
+
             const int use_warm_flag = have_warm ? 1 : 0;
             if(use_fused_team) {
                 /* Single-kernel Team-per-Bin Mimetic D^T W D PCG for tiny workloads (n_bc <= 2048) */
@@ -2258,6 +2265,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         }
 
                         const int take_warm = sh_i(2);
+                        const double b_rtol2 = take_warm ? surr_rtol2 : rtol2;
                         double s_rz0 = 0.0;
                         Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_core),
                             [&](const int i, double &acc) {
@@ -2276,7 +2284,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                             int cnv = 0;
                             if(!brk) {
                                 if(b2_0 <= 0.0) { cnv = (r2_0 <= 0.0) ? 1 : 0; if(r2_0 > 0.0) { brk = 1; } }
-                                else            { cnv = (r2_0 <= rtol2 * b2_0) ? 1 : 0; }
+                                else            { cnv = (r2_0 <= b_rtol2 * b2_0) ? 1 : 0; }
                             }
                             sh_i(0) = cnv; sh_i(1) = brk;
                         }
@@ -2339,7 +2347,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                             if(tm.team_rank() == 0) {
                                 sh_d(0) = s_rz; sh_d(2) = s_r2; sh_i(3) = it + 1;
                                 if(!isfinite(s_rz) || !isfinite(s_r2)) { sh_i(1) = 1; }
-                                else if(s_r2 <= rtol2 * sh_d(3))       { sh_i(0) = 1; }
+                                else if(s_r2 <= b_rtol2 * sh_d(3))     { sh_i(0) = 1; }
                                 else if(!(sh_d(1) > 0.0))              { sh_i(1) = 1; }
                                 else                                   { sh_d(5) = s_rz / sh_d(1); }
                             }
@@ -2726,11 +2734,12 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                 }
                                 d_rz_mb(b) = s_rz;
                                 const double s_r2 = d_r2(b), s_b2 = d_b2(b);
+                                const double b_rtol2 = d_warm_used(b) ? surr_rtol2 : rtol2;
                                 int brk = (!isfinite(s_rz) || !isfinite(s_r2) || !isfinite(s_b2)) ? 1 : 0;
                                 int cnv = 0;
                                 if(!brk) {
                                     if(s_b2 <= 0.0) { cnv = (s_r2 <= 0.0) ? 1 : 0; if(s_r2 > 0.0) { brk = 1; } }
-                                    else            { cnv = (s_r2 <= rtol2 * s_b2) ? 1 : 0; }
+                                    else            { cnv = (s_r2 <= b_rtol2 * s_b2) ? 1 : 0; }
                                 }
                                 d_conv(b) = cnv; d_broken(b) = brk; d_pAp_mb(b) = 0.0;
                             });
@@ -2774,11 +2783,12 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                             for(int c = 0; c < n_chunks; c++) { s_rz += d_part1(base + c); }
                             d_rz_mb(b) = s_rz;
                             const double s_r2 = d_r2(b), s_b2 = d_b2(b);
+                            const double b_rtol2 = d_warm_used(b) ? surr_rtol2 : rtol2;
                             int brk = (!isfinite(s_rz) || !isfinite(s_r2) || !isfinite(s_b2)) ? 1 : 0;
                             int cnv = 0;
                             if(!brk) {
                                 if(s_b2 <= 0.0) { cnv = (s_r2 <= 0.0) ? 1 : 0; if(s_r2 > 0.0) { brk = 1; } }
-                                else            { cnv = (s_r2 <= rtol2 * s_b2) ? 1 : 0; }
+                                else            { cnv = (s_r2 <= b_rtol2 * s_b2) ? 1 : 0; }
                             }
                             d_conv(b) = cnv; d_broken(b) = brk; d_pAp_mb(b) = 0.0;
                         });
@@ -3043,8 +3053,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                     d_rz_mb(b) = s_rz;
                                     d_r2(b)    = s_r2;
                                     d_iters(b) = it + 1;
+                                    const double b_rtol2 = d_warm_used(b) ? surr_rtol2 : rtol2;
                                     if(!isfinite(s_rz) || !isfinite(s_r2)) { d_broken(b) = 1; }
-                                    else if(s_r2 <= rtol2 * d_b2(b))       { d_conv(b) = 1; }
+                                    else if(s_r2 <= b_rtol2 * d_b2(b))     { d_conv(b) = 1; }
                                     else if(!(d_rzo_mb(b) > 0.0))          { d_broken(b) = 1; }
                                     else                                   { d_bet_mb(b) = s_rz / d_rzo_mb(b); }
                                 });
@@ -3106,8 +3117,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                                 d_rz_mb(b) = s_rz;
                                 d_r2(b)    = s_r2;
                                 d_iters(b) = it + 1;
+                                const double b_rtol2 = d_warm_used(b) ? surr_rtol2 : rtol2;
                                 if(!isfinite(s_rz) || !isfinite(s_r2)) { d_broken(b) = 1; }
-                                else if(s_r2 <= rtol2 * d_b2(b))       { d_conv(b) = 1; }
+                                else if(s_r2 <= b_rtol2 * d_b2(b))     { d_conv(b) = 1; }
                                 else if(!(d_rzo_mb(b) > 0.0))          { d_broken(b) = 1; }
                                 else                                   { d_bet_mb(b) = s_rz / d_rzo_mb(b); }
                             });
@@ -3145,7 +3157,8 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                     continue;
                 }
                 const double rel = (h_b2(b) > 0.0) ? std::sqrt(h_r2(b) / h_b2(b)) : 0.0;
-                if(!std::isfinite(rel) || rel > CR_IMP_PCG_RTOL * 1.01) {
+                const double b_rtol_chk = (h_warm_used(b) && surr_rtol > CR_IMP_PCG_RTOL) ? surr_rtol : CR_IMP_PCG_RTOL;
+                if(!std::isfinite(rel) || rel > b_rtol_chk * 1.01) {
                     h_bin_act(b) = 0;
                     bin_fail[(size_t)b] = CR_IMP_VETO_PCG_NOCONV;
                     mask_dirty = true;
