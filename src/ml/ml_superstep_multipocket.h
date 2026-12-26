@@ -387,6 +387,7 @@ static bool cf_ad_propose_into_scratch(void *user_ctx, const MlModelLease &lease
                                        MlDeployProposalReport &rep, const void *fg_exec)
 {
     (void)lease; (void)keys; (void)window_dt; (void)multi_step; (void)scratch_buf; (void)scratch_cap; (void)fg_exec;
+    const auto t_cb0 = std::chrono::steady_clock::now();
     CfPocketCtx *pc = static_cast<CfPocketCtx *>(user_ctx);
     rep = MlDeployProposalReport{};
     if(!pc || n_local != (int)pc->proposed_out.size()) {
@@ -398,9 +399,11 @@ static bool cf_ad_propose_into_scratch(void *user_ctx, const MlModelLease &lease
     for(int k = 0; k < n_local; k++) {
         if(!pc->proposed_out[(size_t)k].ok) {all_ok = 0; break;}
     }
+    const double cb_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_cb0).count();
     rep.valid              = 1;
     rep.veto_mask          = all_ok ? 0ULL : ML_DEPLOY_VETO_OOD;
-    rep.eval_ms            = std::max(0.001, pc->acc_overhead_ms);
+    rep.eval_ms            = std::max(0.001, pc->acc_overhead_ms + cb_ms);
     pc->acc_overhead_ms    = 0.0; /* consumed once by shadow step or ml_deploy_propose; zero double-charge or drop */
     /* Telemetry-only: never fabricate or floor saved_est_ms at eval_ms. */
     rep.saved_est_ms       = 0.0;
@@ -1142,7 +1145,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         };
 
         /* Execute collective GPU-batched core-flow proposal with adaptive window-width step-down:
-         * times the ENTIRE retry loop (including all cooling baselines & rejected attempts) into last_eval_ms. */
+         * times readiness, key gather, budget checks, and retry loop into stat_overhead_ms & acc_overhead_ms. */
         pc.member_indices = loc_idx;
         pc.member_keys    = loc_keys;
         pc.meta           = pm;
@@ -1269,7 +1272,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const MlDeployVoteOutcome vo = ml_deploy_global_vote(MPI_COMM_WORLD, pc.region_id, &gveto);
             if(!b_ok || vo != ML_DEPLOY_VOTE_ACCEPTED) {
                 pc.stat_rejected++;
-                continue; /* if propose did not run, acc_overhead_ms remains intact for next call */
+                continue; /* on vetoing ranks where propose did not run, acc_overhead_ms stays pending */
             }
         } else {
             /* Modes 2 & 3 classical controls: capture snapshot directly for rollback parity */
@@ -1757,11 +1760,25 @@ static bool self_test_multipocket(MPI_Comm comm)
             }
             if(!ml_deploy_finalize_registry(comm)) {ok = 0;}
 
-            /* Open all 3 pockets concurrently (collective-safe begin -> propose -> global_vote) */
+            /* Open all 3 pockets concurrently (collective-safe begin -> propose -> global_vote).
+             * Immediately after Pocket 0 opens and Pocket 1 reaches READY, verify asymmetric single-rank
+             * begin_window_raw veto: rank 0 passes keys overlapping open Pocket 0 while other ranks pass
+             * valid Pocket 1 keys; all ranks complete ml_deploy_global_vote cleanly without deadlock,
+             * clear in_proposing, and then open Pocket 1 cleanly on the next call. */
             for(int p = 0; p < 3 && ok; p++) {
                 uint64_t gv = 0ULL;
                 const bool r_ok = ml_deploy_sync_readiness(comm, rids[p], topo) &&
                                   ml_deploy_shadow_step_raw(comm, rids[p], st[p].keys, 4, 0.1, topo, nullptr, true);
+                if(p == 1 && r_ok) {
+                    MlDeployRegionStatus st_pre{};
+                    if(!ml_deploy_get_region_status(rids[1], st_pre) || st_pre.state != ML_DEPLOY_READY) {ok = 0;}
+                    const MlParticleKey *asym_keys = (rank == 0) ? st[0].keys : st[1].keys;
+                    uint64_t gv_a = 0ULL;
+                    const bool b_a = ml_deploy_begin_window_raw(rids[1], 99ULL, asym_keys, 4, 0.1, 1, topo, nullptr, true);
+                    if(b_a) {(void)ml_deploy_propose(rids[1]);}
+                    const MlDeployVoteOutcome vo_a = ml_deploy_global_vote(comm, rids[1], &gv_a);
+                    if(vo_a != ML_DEPLOY_VOTE_REJECTED || (gv_a & ML_DEPLOY_VETO_OVERLAPPING_MEMBERS) == 0ULL) {ok = 0;}
+                }
                 const bool b_ok = r_ok && ml_deploy_begin_window_raw(rids[p], (uint64_t)(20 + p), st[p].keys, 4, 0.1, 1, topo, nullptr, true);
                 if(b_ok) {(void)ml_deploy_propose(rids[p]);}
                 const MlDeployVoteOutcome vo = ml_deploy_global_vote(comm, rids[p], &gv);
@@ -1788,27 +1805,6 @@ static bool self_test_multipocket(MPI_Comm comm)
             if(st[1].open != 0 || st[0].open != 1 || st[2].open != 1) {ok = 0;}
             for(int k = 0; k < 4; k++) {
                 if(std::fabs(st[1].val[k] - st[1].snap[k]) > 1.0e-15) {ok = 0;}
-            }
-
-            /* Asymmetric single-rank begin_window_raw veto check (rank 0 passes key overlapping open Pocket 0
-             * while other ranks pass valid Pocket 1 keys): all ranks must complete ml_deploy_global_vote
-             * cleanly without deadlock, clear in_proposing, and allow a subsequent valid Pocket 1 window. */
-            {
-                const MlParticleKey *asym_keys = (rank == 0) ? st[0].keys : st[1].keys;
-                uint64_t gv_a = 0ULL;
-                const bool b_a = ml_deploy_begin_window_raw(rids[1], 99ULL, asym_keys, 4, 0.1, 1, topo, nullptr, true);
-                if(b_a) {(void)ml_deploy_propose(rids[1]);}
-                const MlDeployVoteOutcome vo_a = ml_deploy_global_vote(comm, rids[1], &gv_a);
-                if(vo_a != ML_DEPLOY_VOTE_REJECTED || (gv_a & ML_DEPLOY_VETO_OVERLAPPING_MEMBERS) == 0ULL) {ok = 0;}
-                /* Confirm rank 0 cleared in_proposing so a valid follow-up window on Pocket 1 opens & commits */
-                uint64_t gv_b = 0ULL, gi_b = 0ULL;
-                const bool b_b = ml_deploy_begin_window_raw(rids[1], 100ULL, st[1].keys, 4, 0.1, 1, topo, nullptr, true);
-                if(b_b) {(void)ml_deploy_propose(rids[1]);}
-                if(!b_b || ml_deploy_global_vote(comm, rids[1], &gv_b) != ML_DEPLOY_VOTE_ACCEPTED ||
-                   ml_deploy_poll_interrupt_or_commit(comm, rids[1], 100ULL, 0ULL, true, &gi_b) != ML_DEPLOY_POLL_COMMITTED) {
-                    ok = 0;
-                }
-                st[1].open = 0;
             }
 
             /* Simulated particle permutation while Pockets 0 & 2 remain open -> Mode B union mask remap */
