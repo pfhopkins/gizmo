@@ -2316,6 +2316,14 @@ void ml_ss_launch_interior_self_grav_pot_kernel(
     int n_all, int loc_offset, int n_local, double G_const);
 #endif /* !GIZMO_ML_STANDALONE_TEST */
 
+void ml_ss_launch_gas_thermo_mlp_kernel(
+    const Kokkos::DefaultExecutionSpace &exec,
+    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
+    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
+    int n_gas, double dt_w, double r_cut, double v_circ_ref, double u_ref, double u_min,
+    const MlArchSpec &th_arch, const double *d_th_params,
+    const MlSsAnchorTraj &anc_traj);
+
 void ml_ss_launch_neural_gas_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
     const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,

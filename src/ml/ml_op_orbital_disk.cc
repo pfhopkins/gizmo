@@ -40,20 +40,28 @@
 bool ml_ss_evolve_disk_vert_slab_host(
     MlSsDiskVertSlab &vs, double dt_w, int beta_on, double beta_v, double u_irr, double u_min)
 {
-    if(!vs.valid || vs.n_shells <= 0) {return false;}
+    if(!vs.valid || vs.n_shells <= 0 || vs.n_shells > ML_SS_VSHELLS) {return false;}
+    if(!std::isfinite(dt_w) || dt_w < 0.0) {vs.valid = 0; return false;}
     vs.dt_solved = dt_w;
     const double gam1 = ML_SS_GAS_GAMMA - 1.0;
     constexpr int MAX_SLAB_STEPS = 400000;
-    for(int b = 0; b < vs.n_shells; b++) {
+    int shell_ok[ML_SS_VSHELLS];
+    for(int b = 0; b < ML_SS_VSHELLS; b++) {shell_ok[b] = 1;}
+
+    const int n_sh = vs.n_shells;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if(n_sh >= 4 && dt_w > 1.0e-30)
+#endif
+    for(int b = 0; b < n_sh; b++) {
         const double H0   = vs.H0[b];
         const double vH0  = vs.vH0[b];
         const double sw0  = (vs.sw0_sq[b] > 0.0) ? vs.sw0_sq[b] : 0.0;
         const double u0s  = (vs.u0_s[b] > u_min) ? vs.u0_s[b] : u_min;
         const double om   = vs.om_s[b];
         if(!(H0 > 1.0e-30) || !(om > 1.0e-30) || !std::isfinite(H0) || !std::isfinite(vH0) ||
-           !std::isfinite(sw0) || !std::isfinite(u0s) || !std::isfinite(om) || !std::isfinite(dt_w) || dt_w < 0.0) {
-            vs.valid = 0;
-            return false;
+           !std::isfinite(sw0) || !std::isfinite(u0s) || !std::isfinite(om)) {
+            shell_ok[b] = 0;
+            continue;
         }
         if(!(dt_w > 1.0e-30)) {
             vs.H1[b] = H0; vs.vH1[b] = vH0;
@@ -68,6 +76,7 @@ bool ml_ss_evolve_disk_vert_slab_host(
         const double eff_rate   = (beta_on && beta_v > 0.0) ? (om / beta_v) : vs.cool_rate[b];
         const double eff_ueq    = (beta_on && beta_v > 0.0) ? u_irr : std::max(u_min, vs.cool_ueq[b]);
         int steps_used = 0;
+        bool b_ok = true;
 
         auto step_interval = [&](double dt_seg, double &H, double &vH, double &u,
                                  double &A, double &B, double &C, double &D,
@@ -76,7 +85,7 @@ bool ml_ss_evolve_disk_vert_slab_host(
             double t_s = 0.0;
             const double h_max = dt_seg / 200.0;
             while(t_s < dt_seg - 1.0e-15 * dt_seg) {
-                if(steps_used >= MAX_SLAB_STEPS) {return false;} /* Never clamp step count into instability! */
+                if(steps_used >= MAX_SLAB_STEPS) {return false;}
                 const double om_loc2 = om*om + ML_SS_GAS_GAMMA*gam1*std::max(u, eff_ueq)/(H*H) +
                                        3.0*sw_H02/(H*H*H*H);
                 if(!std::isfinite(om_loc2) || !(om_loc2 > 0.0)) {return false;}
@@ -105,7 +114,6 @@ bool ml_ss_evolve_disk_vert_slab_host(
                 if(A * u0s + B < Amin * u0s + Bmin) {Amin = A; Bmin = B;}
                 const double acc1 = -om*om*H + gam1*u / H + sw_H02 / (H*H*H);
                 vH += 0.5 * ds * acc1;
-                /* Post-step Verlet stability check (limit is 2.0 -> 8x safety margin 0.25!) */
                 const double om_post2 = om*om + ML_SS_GAS_GAMMA*gam1*u/(H*H) + 3.0*sw_H02/(H*H*H*H);
                 if(!std::isfinite(om_post2) || (ds * ds * om_post2 > 0.0625) || !std::isfinite(u) || !std::isfinite(vH)) {
                     return false;
@@ -125,16 +133,14 @@ bool ml_ss_evolve_disk_vert_slab_host(
             const double E_eq  = 0.5 * sw_H02 / (H_eq * H_eq) + 0.5 * om * om * H_eq * H_eq + eff_ueq;
             double t_rem = dt_w;
             const double dt_chunk = 50.0 / om;
-            while(t_rem > 1.0e-30) {
+            while(t_rem > 1.0e-30 && b_ok) {
                 const double dt_s = (t_rem > dt_chunk) ? dt_chunk : t_rem;
                 if(!step_interval(dt_s, H, vH, u, A, B, C, D, Amin, Bmin)) {
-                    vs.valid = 0;
-                    return false;
+                    b_ok = false;
+                    break;
                 }
                 t_rem -= dt_s;
                 if(t_rem > 1.0e-30) {
-                    /* ONLY fold remaining tail into damped equilibrium attractor when oscillation
-                     * amplitude, velocity, temperature, AND mechanical energy excess are ALL < 1e-3! */
                     const double rel_H   = fabs(H - H_eq) / (H_eq + 1.0e-30);
                     const double rel_v   = fabs(vH) / (om * H_eq + 1.0e-30);
                     const double rel_u   = fabs(u - eff_ueq) / (eff_ueq + u_min + 1.0e-30);
@@ -156,13 +162,10 @@ bool ml_ss_evolve_disk_vert_slab_host(
                 }
             }
         } else if(om * dt_w > 60.0) {
-            /* Adiabatic periodic folding: detect exact fixed point or certified period T_H! */
             const double acc_init = -om*om*H0 + gam1*u0s/H0 + sw_H02/(H0*H0*H0);
             if(fabs(vH0) <= 1.0e-12 * om * H0 && fabs(acc_init) <= 1.0e-12 * om * om * H0) {
                 /* Exact hydrostatic equilibrium fixed point */
             } else {
-                /* Compute oscillation period T_H at step factor c_step and verify against c_step/2
-                 * so Richardson period error times folded period count N_per stays strictly < 5%. */
                 auto find_period = [&](double c_step, double &T_out) -> bool {
                     const double ds_p_max = (ML_SS_TWO_PI / om) / (160.0 * (0.025 / c_step));
                     double Hp = H0, vHp = vH0, up = u0s, t_p = 0.0;
@@ -200,44 +203,46 @@ bool ml_ss_evolve_disk_vert_slab_host(
                 const double T_lo = 0.25 * ML_SS_PI / om, T_hi = 4.0 * ML_SS_PI / om;
                 if(!find_period(0.025, T_coarse) || !find_period(0.0125, T_H) ||
                    !(T_H > T_lo && T_H < T_hi) || !(T_coarse > T_lo && T_coarse < T_hi)) {
-                    vs.valid = 0;
-                    return false;
-                }
-                /* 2nd-order leapfrog Richardson error estimate on T_H: |T_H - T_exact| ~ |T_H - T_coarse|/3 */
-                const double rel_T_err = fabs(T_H - T_coarse) / (3.0 * T_H);
-                const double n_periods = dt_w / T_H;
-                if(!std::isfinite(rel_T_err) || rel_T_err * n_periods > 0.05) {
-                    vs.valid = 0;
-                    return false;
-                }
-                const double dt_fold = fmod(dt_w, T_H);
-                if(!step_interval(dt_fold, H, vH, u, A, B, C, D, Amin, Bmin)) {
-                    vs.valid = 0;
-                    return false;
+                    b_ok = false;
+                } else {
+                    const double rel_T_err = fabs(T_H - T_coarse) / (3.0 * T_H);
+                    const double n_periods = dt_w / T_H;
+                    if(!std::isfinite(rel_T_err) || rel_T_err * n_periods > 0.05) {
+                        b_ok = false;
+                    } else {
+                        const double dt_fold = fmod(dt_w, T_H);
+                        if(!step_interval(dt_fold, H, vH, u, A, B, C, D, Amin, Bmin)) {
+                            b_ok = false;
+                        }
+                    }
                 }
             }
         } else {
             if(!step_interval(dt_w, H, vH, u, A, B, C, D, Amin, Bmin)) {
-                vs.valid = 0;
-                return false;
+                b_ok = false;
             }
         }
-        /* Final per-shell Virial energy + cooling closure check (< 1%) */
-        const double E1_b  = 0.5*vH*vH + 0.5*sw_H02/(H*H) + 0.5*om*om*H*H + u;
-        const double Q1_b  = C * u0s + D;
-        const double dE_cl = fabs((E1_b - E0_b) - Q1_b) / (fabs(E0_b) + fabs(E1_b) + fabs(Q1_b) + u_irr + 1.0e-12);
-        if(!std::isfinite(dE_cl) || dE_cl > 1.0e-2) {
-            vs.valid = 0;
-            return false;
+        if(b_ok) {
+            const double E1_b  = 0.5*vH*vH + 0.5*sw_H02/(H*H) + 0.5*om*om*H*H + u;
+            const double Q1_b  = C * u0s + D;
+            const double dE_cl = fabs((E1_b - E0_b) - Q1_b) / (fabs(E0_b) + fabs(E1_b) + fabs(Q1_b) + u_irr + 1.0e-12);
+            if(!std::isfinite(dE_cl) || dE_cl > 1.0e-2) {b_ok = false;}
         }
-        vs.H1[b]    = H;
-        vs.vH1[b]   = vH;
-        vs.A_u[b]   = A;
-        vs.B_u[b]   = B;
-        vs.C_q[b]   = C;
-        vs.D_q[b]   = D;
-        vs.A_min[b] = Amin;
-        vs.B_min[b] = Bmin;
+        if(!b_ok) {
+            shell_ok[b] = 0;
+        } else {
+            vs.H1[b]    = H;
+            vs.vH1[b]   = vH;
+            vs.A_u[b]   = A;
+            vs.B_u[b]   = B;
+            vs.C_q[b]   = C;
+            vs.D_q[b]   = D;
+            vs.A_min[b] = Amin;
+            vs.B_min[b] = Bmin;
+        }
+    }
+    for(int b = 0; b < n_sh; b++) {
+        if(!shell_ok[b]) {vs.valid = 0; return false;}
     }
     return true;
 }
@@ -1725,6 +1730,7 @@ void ml_ss_launch_interior_self_grav_pot_kernel(
  * Evaluates the actual propagated orbit position r(t_m) (eccentric radial + azimuthal + vertical
  * adiabatic oscillation) at N_COOL = 16 midpoint nodes along [0, dt_w] in registers on GPU,
  * querying gravity-only (sp_grav, sh_grav) for exact Omega(r_m) and 2nd-order Strang-split thermo! */
+template <bool AllowInlineKdk = true>
 KOKKOS_INLINE_FUNCTION
 static bool ml_ss_eval_neural_gas_one_dev(
     const double r0_com[3], const double v0[3], double u0_raw, double lam_h, double pdv_scale_in,
@@ -1740,9 +1746,10 @@ static bool ml_ss_eval_neural_gas_one_dev(
     const MlSsAnchorTraj &anc_traj,
     double r1_out[3], double v1_out[3], double &E0_out, double &E1_out,
     double L0_out[3], double L1_out[3], double &u1_out, double &du_cool_out,
-    int *path_out = nullptr)
+    int *path_out = nullptr, int *need_kdk_out = nullptr)
 {
     if(path_out) {*path_out = 0;}
+    if(need_kdk_out) {*need_kdk_out = 0;}
     if(!isfinite(u0_raw) || !isfinite(lam_h) || !isfinite(dt_w) || !(dt_w >= 0.0)) {return false;}
     double rb0[3] = {0.0, 0.0, 0.0}, vb0[3] = {0.0, 0.0, 0.0};
     double rb1[3] = {0.0, 0.0, 0.0}, vb1[3] = {0.0, 0.0, 0.0};
@@ -1772,6 +1779,10 @@ static bool ml_ss_eval_neural_gas_one_dev(
     const double ln_a_half = 0.5 * (ln_a_max - ln_a_min);
 
     auto kdk_fallback = [&]() -> bool {
+        if constexpr (!AllowInlineKdk) {
+            if(need_kdk_out) {*need_kdk_out = 1;}
+            return false;
+        }
         if(path_out) {*path_out = 3;}
         if(sh_eff.gas_disk_vert && sh_eff.vert_slab.valid) {
             const double nx = sh_eff.disk_axis[0], ny = sh_eff.disk_axis[1], nz = sh_eff.disk_axis[2];
@@ -1973,6 +1984,9 @@ static bool ml_ss_eval_neural_gas_one_dev(
         return isfinite(E1_out) && isfinite(u1_out) && isfinite(du_cool_out);
     };
 
+    if constexpr (AllowInlineKdk) {
+        return kdk_fallback();
+    } else {
     if(anc_traj.active && anc_traj.use_kdk_mode) {return kdk_fallback();}
 
     constexpr int N_COOL = 16;
@@ -2655,6 +2669,71 @@ static bool ml_ss_eval_neural_gas_one_dev(
     L1_out[2] = r1_out[0]*v1_out[1] - r1_out[1]*v1_out[0];
     u1_out = u_cur; du_cool_out = duc_tot;
     return isfinite(E1_out) && isfinite(r1_out[0]) && isfinite(v1_out[0]) && isfinite(u1_out) && isfinite(du_cool_out);
+    } /* !AllowInlineKdk */
+}
+
+void ml_ss_launch_gas_thermo_mlp_kernel(
+    const Kokkos::DefaultExecutionSpace &exec,
+    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
+    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
+    int n_gas, double dt_w, double r_cut, double v_circ_ref, double u_ref, double u_min,
+    const MlArchSpec &th_arch, const double *d_th_params,
+    const MlSsAnchorTraj &anc_traj)
+{
+    if(n_gas <= 0 || !d_th_params) {return;}
+    const double r_sc = (r_cut > 1.0e-6) ? r_cut : 1.0e-6;
+    const double v_sc = (v_circ_ref > 1.0e-6) ? v_circ_ref : 1.0e-6;
+    const double u_sc = (u_ref > 1.0e-12) ? u_ref : 1.0e-12;
+    const double cap_lam = (dt_w > 1.0e-30) ? (0.35 / dt_w) : 0.0;
+    Kokkos::parallel_for("ml_ss_gas_thermo_mlp",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_gas),
+        KOKKOS_LAMBDA(const int g) {
+            double rb0[3] = {0.0, 0.0, 0.0}, vb0[3] = {0.0, 0.0, 0.0};
+            if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, 0.0, rb0, vb0);}
+            const double rx = d_in(g, 0) - rb0[0], ry = d_in(g, 1) - rb0[1], rz = d_in(g, 2) - rb0[2];
+            const double vx = d_in(g, 3) - vb0[0], vy = d_in(g, 4) - vb0[1], vz = d_in(g, 5) - vb0[2];
+            const double r  = sqrt(rx*rx + ry*ry + rz*rz) + 1.0e-12;
+            const double vr = (rx*vx + ry*vy + rz*vz) / r;
+            const double u0 = (d_gas_in(g, 0) > u_min) ? d_gas_in(g, 0) : u_min;
+            double f0 = log(r / r_sc);
+            if(f0 < -3.0) {f0 = -3.0;} else if(f0 > 1.0) {f0 = 1.0;}
+            double f1 = vr / v_sc;
+            if(f1 < -2.0) {f1 = -2.0;} else if(f1 > 2.0) {f1 = 2.0;}
+            double f2 = rz / r;
+            if(f2 < -1.0) {f2 = -1.0;} else if(f2 > 1.0) {f2 = 1.0;}
+            double f3 = log(u0 / u_sc);
+            if(f3 < -3.0) {f3 = -3.0;} else if(f3 > 3.0) {f3 = 3.0;}
+            double feat[4] = {f0, f1, f2, f3};
+            double b0[ML_MAX_ONLINE_WIDTH], b1[ML_MAX_ONLINE_WIDTH];
+            const int in0 = (th_arch.in_dim <= 4) ? th_arch.in_dim : 4;
+            for(int j = 0; j < in0; j++) {b0[j] = feat[j];}
+            const double *in_p = b0;
+            double *out_p = b1;
+            int off = 0;
+            for(int l = 0; l < th_arch.n_layers; l++) {
+                const int id = th_arch.layers[l].in_dim;
+                const int od = th_arch.layers[l].out_dim;
+                const int act = th_arch.layers[l].act_kind;
+                const double *W = d_th_params + off;
+                const double *B = W + id * od;
+                off += id * od + od;
+                for(int o = 0; o < od; o++) {
+                    double s = B[o];
+                    const double *wo = W + o * id;
+                    for(int j = 0; j < id; j++) {s += wo[j] * in_p[j];}
+                    if(act == ML_ACT_TANH)      {s = tanh(s);}
+                    else if(act == ML_ACT_SILU) {s = s / (1.0 + exp(-s));}
+                    out_p[o] = s;
+                }
+                const double *tmp = in_p; in_p = out_p; out_p = (double *)tmp;
+            }
+            double lam = isfinite(in_p[0]) ? in_p[0] : 0.0;
+            if(cap_lam > 0.0) {
+                if(lam >  cap_lam) {lam =  cap_lam;}
+                if(lam < -cap_lam) {lam = -cap_lam;}
+            }
+            d_gas_in(g, 1) = lam;
+        });
 }
 
 void ml_ss_launch_neural_gas_propose_kernel(
@@ -2676,29 +2755,76 @@ void ml_ss_launch_neural_gas_propose_kernel(
     const MlSsAnchorTraj &anc_traj,
     int *d_path_out)
 {
-    Kokkos::parallel_for("ml_ss_neural_gas_propose",
+    if(n_local <= 0) {return;}
+    /* Two-pass compacted GPU dispatch (Stage 4.5):
+     *   Pass 1: Ultra-lean O(1) neural action-angle + vertical-slab kernel with ZERO KDK loop compiled in,
+     *           eliminating Blackwell/MI250X register spills and warp divergence on fallback cells.
+     *   Pass 2: Executed strictly on cells flagged d_need_kdk(k)==1 using original d_in/d_gas_in. */
+    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_need_kdk("ml_ss_need_kdk", n_local);
+    int n_kdk = 0;
+    Kokkos::parallel_reduce("ml_ss_neural_gas_propose_p1",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_local),
-        KOKKOS_LAMBDA(const int k) {
+        KOKKOS_LAMBDA(const int k, int &lkdk) {
             const double r0[3] = {d_in(k, 0), d_in(k, 1), d_in(k, 2)};
             const double v0[3] = {d_in(k, 3), d_in(k, 4), d_in(k, 5)};
             double r1[3] = {0, 0, 0}, v1[3] = {0, 0, 0}, L0[3] = {0, 0, 0}, L1[3] = {0, 0, 0};
             double E0 = 0.0, E1 = 0.0, u1 = 0.0, duc = 0.0;
-            int path_k = 0;
-            const bool ok = ml_ss_eval_neural_gas_one_dev(
+            int path_k = 0, nk = 0;
+            const bool ok = ml_ss_eval_neural_gas_one_dev<false>(
                 r0, v0, d_gas_in(k, 0), d_gas_in(k, 1), d_gas_in(k, 2), dt_w, r_cut, F_max_phys,
                 sp_eff, sh_eff, sp_grav, sh_grav, tor_arch, d_tor_params, sec_arch, d_sec_params,
                 xc0_0, xc0_1, xc0_2, vc0_0, vc0_1, vc0_2, ac0_0, ac0_1, ac0_2,
-                beta_on, beta_v, u_irr, u_min, anc_traj, r1, v1, E0, E1, L0, L1, u1, duc, &path_k);
-            d_out(k, 0) = r1[0]; d_out(k, 1) = r1[1]; d_out(k, 2) = r1[2];
-            d_out(k, 3) = v1[0]; d_out(k, 4) = v1[1]; d_out(k, 5) = v1[2];
-            d_out(k, 6) = E0;    d_out(k, 7) = E1;
-            d_out(k, 8) = L0[0]; d_out(k, 9) = L0[1]; d_out(k, 10) = L0[2];
-            d_out(k, 11) = L1[0]; d_out(k, 12) = L1[1]; d_out(k, 13) = L1[2];
-            d_gas_out(k, 0) = u1;
-            d_gas_out(k, 1) = duc;
-            d_ok(k) = ok ? 1 : 0;
-            if(d_path_out) {d_path_out[k] = path_k;}
-        });
+                beta_on, beta_v, u_irr, u_min, anc_traj, r1, v1, E0, E1, L0, L1, u1, duc, &path_k, &nk);
+            d_need_kdk(k) = nk;
+            lkdk += nk;
+            if(!nk) {
+                d_out(k, 0) = r1[0]; d_out(k, 1) = r1[1]; d_out(k, 2) = r1[2];
+                d_out(k, 3) = v1[0]; d_out(k, 4) = v1[1]; d_out(k, 5) = v1[2];
+                d_out(k, 6) = E0;    d_out(k, 7) = E1;
+                d_out(k, 8) = L0[0]; d_out(k, 9) = L0[1]; d_out(k, 10) = L0[2];
+                d_out(k, 11) = L1[0]; d_out(k, 12) = L1[1]; d_out(k, 13) = L1[2];
+                d_gas_out(k, 0) = u1;
+                d_gas_out(k, 1) = duc;
+                d_ok(k) = ok ? 1 : 0;
+                if(d_path_out) {d_path_out[k] = path_k;}
+            }
+        }, n_kdk);
+
+    if(n_kdk > 0) {
+        /* Compact flagged indices on host mirror only if small, or dispatch directly over flagged slots */
+        auto h_flag = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_need_kdk);
+        Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_kidx("ml_ss_kdk_idx", n_kdk);
+        auto h_kidx = Kokkos::create_mirror_view(d_kidx);
+        int q = 0;
+        for(int k = 0; k < n_local && q < n_kdk; k++) {
+            if(h_flag(k)) {h_kidx(q++) = k;}
+        }
+        Kokkos::deep_copy(exec, d_kidx, h_kidx);
+        Kokkos::parallel_for("ml_ss_neural_gas_propose_p2_kdk",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, q),
+            KOKKOS_LAMBDA(const int idx) {
+                const int k = d_kidx(idx);
+                const double r0[3] = {d_in(k, 0), d_in(k, 1), d_in(k, 2)};
+                const double v0[3] = {d_in(k, 3), d_in(k, 4), d_in(k, 5)};
+                double r1[3] = {0, 0, 0}, v1[3] = {0, 0, 0}, L0[3] = {0, 0, 0}, L1[3] = {0, 0, 0};
+                double E0 = 0.0, E1 = 0.0, u1 = 0.0, duc = 0.0;
+                int path_k = 0;
+                const bool ok = ml_ss_eval_neural_gas_one_dev<true>(
+                    r0, v0, d_gas_in(k, 0), d_gas_in(k, 1), d_gas_in(k, 2), dt_w, r_cut, F_max_phys,
+                    sp_eff, sh_eff, sp_grav, sh_grav, tor_arch, d_tor_params, sec_arch, d_sec_params,
+                    xc0_0, xc0_1, xc0_2, vc0_0, vc0_1, vc0_2, ac0_0, ac0_1, ac0_2,
+                    beta_on, beta_v, u_irr, u_min, anc_traj, r1, v1, E0, E1, L0, L1, u1, duc, &path_k, nullptr);
+                d_out(k, 0) = r1[0]; d_out(k, 1) = r1[1]; d_out(k, 2) = r1[2];
+                d_out(k, 3) = v1[0]; d_out(k, 4) = v1[1]; d_out(k, 5) = v1[2];
+                d_out(k, 6) = E0;    d_out(k, 7) = E1;
+                d_out(k, 8) = L0[0]; d_out(k, 9) = L0[1]; d_out(k, 10) = L0[2];
+                d_out(k, 11) = L1[0]; d_out(k, 12) = L1[1]; d_out(k, 13) = L1[2];
+                d_gas_out(k, 0) = u1;
+                d_gas_out(k, 1) = duc;
+                d_ok(k) = ok ? 1 : 0;
+                if(d_path_out) {d_path_out[k] = path_k;}
+            });
+    }
 }
 
 #ifndef GIZMO_ML_STANDALONE_TEST

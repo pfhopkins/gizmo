@@ -1,0 +1,149 @@
+/* ============================================================================
+ * GIZMO-ML General Geometry-Agnostic 3D Learned Core-Flow Super-Stepper
+ * (`src/ml/ml_op_core_flow.{h,cc}`)
+ *
+ * Strictly geometry- and IC-agnostic 3D multiphysics super-stepping operator
+ * with ZERO central-BH, axisymmetry, or thin-disk assumptions. Built natively
+ * on Engine 1 (`ml_engine.{h,cc}`) async idle-GPU DAG training and Engine 2
+ * (`ml_deploy_engine.{h,cc}`) transaction/conservation contracts, with 0 bytes
+ * added to `particle_data` / `gas_cell_data`.
+ *
+ * Physics-factorized Engine 1 operators (both strictly <= ML_MAX_ONLINE_SAMPLE_STRIDE=16):
+ *   1. `cf_kin_3d`    (9 -> 24 -> 24 -> 6, 990 params, stride=16, 4 pocket slots):
+ *      SO(3)-equivariant, Galilean-invariant 3D position + velocity residual
+ *      expressed in each member's intrinsic local orthonormal frame R_i
+ *      (explicitly handling rank-0 rest, rank-1 axial/radial collapse/outflow,
+ *      and rank-2 general 3D turbulent flows).
+ *   2. `cf_thermo_3d` (10 -> 20 -> 20 -> 2, 682 params, stride=13, 4 pocket slots):
+ *      3D gas internal-energy & density residual beyond the exact SSOT
+ *      adiabatic + Strang-split cooling baseline (zero double-counting).
+ *
+ * Supports all 3 comparison modes through one unified interface:
+ *   - mode == 1: Engine 1 async-trained SO(3)-equivariant neural residual (O(1) GPU)
+ *   - mode == 2: Classical GPU local self-gravity + pressure-gradient KDK sub-stepper
+ *   - mode == 3: Classical zero-residual O(1) kinematic + Strang-cooling predictor
+ * ============================================================================ */
+
+#ifndef GIZMO_ML_OP_CORE_FLOW_H
+#define GIZMO_ML_OP_CORE_FLOW_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <mpi.h>
+#include <vector>
+
+#ifdef ML_NEURAL_POTENTIAL
+#include "ml_engine.h"
+#include "ml_deploy_engine.h"
+
+constexpr int ML_CF_MAX_POCKETS = 4;
+constexpr int ML_CF_KIN_IN      = 9;
+constexpr int ML_CF_KIN_H       = 24;
+constexpr int ML_CF_KIN_OUT     = 6;
+constexpr int ML_CF_TH_IN       = 10;
+constexpr int ML_CF_TH_H        = 20;
+constexpr int ML_CF_TH_OUT      = 2;
+constexpr int ML_CF_AUX_COUNT   = 32;
+constexpr int ML_CF_MAX_MEMBERS = 16384;
+
+/* Per-member opening multiphysics state gathered across ranks for a compact 3D pocket. */
+struct MlCfMemberState {
+    MlParticleKey key{};
+    double x[3]      = {0.0, 0.0, 0.0};
+    double v[3]      = {0.0, 0.0, 0.0};
+    double a_grav[3] = {0.0, 0.0, 0.0};
+    double a_hyd[3]  = {0.0, 0.0, 0.0};
+    double mass      = 0.0;
+    double rho       = 0.0;
+    double u         = 0.0;
+    double h         = 0.0;
+    double dtu_hyd   = 0.0;
+    double cs        = 0.0;
+    double Z_met     = 0.0;
+    double dt_loc    = 0.0;
+    int    is_gas    = 0;
+};
+
+/* Per-member proposed endpoint state returned by ml_op_core_flow_propose_collective(). */
+struct MlCfMemberOut {
+    double x1[3]          = {0.0, 0.0, 0.0};
+    double v1[3]          = {0.0, 0.0, 0.0};
+    double u1             = 0.0;
+    double rho1           = 0.0;
+    double du_cool_signed = 0.0;
+    double E0             = 0.0;
+    double E1             = 0.0;
+    double L0[3]          = {0.0, 0.0, 0.0};
+    double L1[3]          = {0.0, 0.0, 0.0};
+    int    ok             = 0;
+};
+
+/* Global pocket physical context passed to calibration & proposal routines. */
+struct MlCfPocketMeta {
+    int      pocket_slot   = 0;
+    uint64_t cal_epoch     = 1ULL;
+    double   x_com[3]      = {0.0, 0.0, 0.0};
+    double   v_com[3]      = {0.0, 0.0, 0.0};
+    double   a_com[3]      = {0.0, 0.0, 0.0};
+    double   r_cut         = 1.0;
+    double   gamma_gas     = 5.0 / 3.0;
+    double   u_min         = 1.0e-12;
+    double   G_const       = 1.0;
+    double   box_L[3]      = {0.0, 0.0, 0.0}; /* >0 enables periodic minimum-image wrap per axis */
+    int      has_gas       = 0;
+    int      use_cooling   = 0;
+    int      use_rt        = 0;
+};
+
+/* Lifecycle & Engine 1 registration (registers cf_kin_3d and cf_thermo_3d). */
+bool ml_op_core_flow_register_operators(MPI_Comm comm);
+int  ml_op_core_flow_kin_op_id(void);
+int  ml_op_core_flow_thermo_op_id(void);
+void ml_op_core_flow_reset_pocket(int pocket_slot);
+void ml_op_core_flow_finalize(void);
+
+/* Query whether pocket_slot has published Engine 1 models matching cal_epoch. */
+bool ml_op_core_flow_is_ready(int pocket_slot, uint64_t cal_epoch, bool need_thermo);
+
+/* Online Self-Supervised Calibration Burst API:
+ *   1. begin_calibration(): captures compact opening state at ti_open during native steps.
+ *   2. finish_calibration_and_submit_async(): at ti_end > ti_open, matches surviving members by
+ *      MlParticleKey, computes exact ground-truth residuals at exact elapsed `dt_cal_actual`
+ *      against the identical deployment baseline `u_base`, and submits non-blocking async
+ *      Engine 1 DAG chains (`ml_engine_dag_submit`) for `cf_kin_3d` and `cf_thermo_3d`. */
+bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t cal_epoch,
+                                       int64_t ti_open, int64_t ti_target,
+                                       const MlCfPocketMeta &meta,
+                                       const MlCfMemberState *loc_members, int n_loc);
+
+bool ml_op_core_flow_has_active_calibration(int pocket_slot, int64_t *ti_target_out = nullptr);
+
+bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
+                                              uint64_t topo_epoch,
+                                              double dt_cal_actual,
+                                              const MlCfMemberState *loc_end_members, int n_loc_end,
+                                              const double *loc_u_base_end = nullptr);
+
+/* Collective GPU-batched 3D core-flow proposal across all ranks for pocket_slot.
+ * `loc_u_base_opt` (optional, size n_loc): precomputed SSOT cooling baseline u_base(dt_w) for gas
+ * members (when nullptr, uses pure adiabatic baseline). `loc_duc_opt` carries corresponding cooling
+ * energy loss so cooling is applied strictly ONCE (zero double-counting).
+ * Returns true on all ranks if proposal is finite and within physical safety bounds. */
+bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
+                                        const MlCfPocketMeta &meta,
+                                        double dt_w,
+                                        const MlCfMemberState *loc_members, int n_loc,
+                                        const double *loc_u_base_opt,
+                                        const double *loc_duc_opt,
+                                        MlCfMemberOut *loc_out,
+                                        double *eval_ms_out = nullptr);
+
+void ml_op_core_flow_get_stats(uint64_t *calls, uint64_t *cals, uint64_t *async_subs,
+                               double *train_ms, double *eval_ms);
+
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+bool ml_op_core_flow_self_test_all(MPI_Comm comm);
+#endif
+
+#endif /* ML_NEURAL_POTENTIAL */
+#endif /* GIZMO_ML_OP_CORE_FLOW_H */
