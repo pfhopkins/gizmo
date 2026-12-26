@@ -7409,10 +7409,28 @@ template <typename Spec>
 struct nlr_has_threshold_max<Spec, decltype((void)Spec::modeb_threshold_max)>
     : std::true_type {};
 
+template <typename Spec, typename = void>
+struct nlr_has_threshold_discrete_per_rank_avg : std::false_type {};
+template <typename Spec>
+struct nlr_has_threshold_discrete_per_rank_avg<Spec, decltype((void)Spec::modeb_threshold_discrete_per_rank_avg)>
+    : std::true_type {};
+
+template <typename Spec, typename = void>
+struct nlr_has_threshold_discrete_per_rank_max : std::false_type {};
+template <typename Spec>
+struct nlr_has_threshold_discrete_per_rank_max<Spec, decltype((void)Spec::modeb_threshold_discrete_per_rank_max)>
+    : std::true_type {};
+
 template <typename Spec>
 static int nlr_spec_threshold_sum(int fallback) {
     if constexpr (nlr_has_threshold_sum<Spec>::value) {
         return (int)Spec::modeb_threshold_sum;
+    } else if constexpr (nlr_has_threshold_discrete_per_rank_avg<Spec>::value) {
+        if(nlr_mode_d_discrete_hbm()) {
+            const long long sum = (long long)Spec::modeb_threshold_discrete_per_rank_avg * (long long)NTask;
+            return (sum > INT_MAX) ? INT_MAX : (int)sum;
+        }
+        return fallback;
     } else {
         return fallback;
     }
@@ -7421,6 +7439,11 @@ template <typename Spec>
 static int nlr_spec_threshold_max(int fallback) {
     if constexpr (nlr_has_threshold_max<Spec>::value) {
         return (int)Spec::modeb_threshold_max;
+    } else if constexpr (nlr_has_threshold_discrete_per_rank_max<Spec>::value) {
+        if(nlr_mode_d_discrete_hbm()) {
+            return (int)Spec::modeb_threshold_discrete_per_rank_max;
+        }
+        return fallback;
     } else {
         return fallback;
     }

@@ -501,7 +501,10 @@ int mode_b_gpu_filter_drift_enqueue_device(const ModeBDeviceQuery *queries_host,
         if(pool.stale_bits_dirty) {
             Kokkos::deep_copy(exec, DU32(d_stale_bits, pool.stale_bits_cap), (uint32_t)0u);
         }
-        Kokkos::deep_copy(exec, DI(d_hdr, 4u), 0);
+        /* Zero the 16-byte device header via async pinned H2D DMA instead of a
+         * Kokkos scalar-fill kernel launch (~7,680 launches saved on M13). */
+        pool.h_hdr[0] = 0; pool.h_hdr[1] = 0; pool.h_hdr[2] = 0; pool.h_hdr[3] = 0;
+        Kokkos::deep_copy(exec, DI(d_hdr, 4u), HI(pool.h_hdr, 4u));
         pool.stale_bits_dirty = true;
 
         const double growth_fac = kernel_radius_drift_max_growth_factor();
@@ -550,65 +553,101 @@ int mode_b_gpu_filter_drift_enqueue_device(const ModeBDeviceQuery *queries_host,
         }
         drift_in_flight = true;
 
-        using CountTeamPol = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
-        Kokkos::parallel_for("modeb_raw_counts_postdrift", CountTeamPol(exec, n_queries, Kokkos::AUTO),
-            KOKKOS_LAMBDA(const CountTeamPol::member_type &team) {
-                const int aa = team.league_rank();
-                const int n_st = d_hdr[0];
-                if(aa == 0 && n_st > 0) {
-                    const int n_clr = ((size_t)n_st < n_raw) ? n_st : (int)n_raw;
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 0, n_clr),
-                        [&](const int m) {
-                            const int js = d_out[m];
-                            if(js >= 0 && (size_t)js < bitmap_slots) {
-                                Kokkos::atomic_store(&d_stale_bits[(size_t)js >> 5], (uint32_t)0u);
-                            }
-                        });
-                }
-                const int lo = d_ro[aa];
-                const int hi = d_ro[aa + 1];
-                int sum = 0;
-                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, lo, hi),
-                    [&](const int k, int &acc) {
-                        unsigned char kv = d_keep[k];
-                        if(kv && n_st > 0) {
-                            kv = (unsigned char)mode_b_gpu_leaf_accept(
-                                d_q[aa], d_leaves[k], type_mask, search_mode, radius_policy,
-                                j_reach_scale, growth_fac, min_kr, pp, cell, ti_now, &tables, 0);
-                            d_keep[k] = kv;
+        if(n_queries == 1) {
+            /* Single-query fast path (e.g. >90% of SinkEnv1Spec self/peer batches):
+             * collapse modeb_raw_counts_postdrift + modeb_raw_counts_to_off +
+             * modeb_raw_keep_compact into one parallel_scan over [0, n_raw).
+             * Invariant: d_keep[k] is read-only here (never mutated during pass 1),
+             * pp/cell are immutable post-drift, and d_stale_bits is cleared only in
+             * final_pass for every k whose initial d_keep[k] == 1 (a superset of all
+             * stale IDs marked in pass 1) without reading d_out. */
+            Kokkos::parallel_scan("modeb_raw_keep_compact_single_q", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
+                KOKKOS_LAMBDA(const size_t k, int64_t &pos, const bool final_pass) {
+                    const int n_st = d_hdr[0];
+                    const int j = d_leaves[k];
+                    const unsigned char init_keep = d_keep[k];
+                    unsigned char kv = init_keep;
+                    if(kv && n_st > 0) {
+                        kv = (unsigned char)mode_b_gpu_leaf_accept(
+                            d_q[0], j, type_mask, search_mode, radius_policy,
+                            j_reach_scale, growth_fac, min_kr, pp, cell, ti_now, &tables, 0);
+                    }
+                    const int64_t keep = kv ? 1 : 0;
+                    if(final_pass) {
+                        if(n_st > 0 && init_keep && j >= 0 && (size_t)j < bitmap_slots) {
+                            Kokkos::atomic_store(&d_stale_bits[(size_t)j >> 5], (uint32_t)0u);
                         }
-                        acc += kv ? 1 : 0;
-                    }, sum);
-                if(team.team_rank() == 0) { d_counts[aa] = sum; }
-            });
-
-        /* Overwrite d_ro[0..n_queries] with exclusive filtered prefix offsets in stream order
-         * (safe: modeb_raw_counts_postdrift finished reading raw d_ro before this scan starts). */
-        Kokkos::parallel_scan("modeb_raw_counts_to_off", Kokkos::RangePolicy<int>(exec, 0, n_queries),
-            KOKKOS_LAMBDA(const int aa, int &pos, const bool final_pass) {
-                const int c = d_counts[aa];
-                if(final_pass) {
-                    d_ro_mut[aa] = pos;
-                    if(aa + 1 == n_queries) { d_ro_mut[n_queries] = pos + c; }
-                }
-                pos += c;
-            });
-
-        Kokkos::parallel_scan("modeb_raw_keep_compact", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
-            KOKKOS_LAMBDA(const size_t k, int64_t &pos, const bool final_pass) {
-                const int64_t keep = d_keep[k] ? 1 : 0;
-                if(final_pass) {
-                    if(keep && (size_t)pos < n_raw) { d_out[pos] = d_leaves[k]; }
-                    if(k + 1u == n_raw) {
-                        const int64_t total_out = pos + keep;
-                        d_hdr[1] = (int)total_out;
-                        if(total_out != (int64_t)d_ro_mut[n_queries]) {
-                            Kokkos::atomic_store(&d_hdr[3], 2);
+                        if(keep && (size_t)pos < n_raw) { d_out[pos] = j; }
+                        if(k + 1u == n_raw) {
+                            const int64_t total_out = pos + keep;
+                            d_ro_mut[0] = 0;
+                            d_ro_mut[1] = (int)total_out;
+                            d_hdr[1] = (int)total_out;
                         }
                     }
-                }
-                pos += keep;
-            });
+                    pos += keep;
+                });
+        } else {
+            using CountTeamPol = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+            Kokkos::parallel_for("modeb_raw_counts_postdrift", CountTeamPol(exec, n_queries, Kokkos::AUTO),
+                KOKKOS_LAMBDA(const CountTeamPol::member_type &team) {
+                    const int aa = team.league_rank();
+                    const int n_st = d_hdr[0];
+                    if(aa == 0 && n_st > 0) {
+                        const int n_clr = ((size_t)n_st < n_raw) ? n_st : (int)n_raw;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 0, n_clr),
+                            [&](const int m) {
+                                const int js = d_out[m];
+                                if(js >= 0 && (size_t)js < bitmap_slots) {
+                                    Kokkos::atomic_store(&d_stale_bits[(size_t)js >> 5], (uint32_t)0u);
+                                }
+                            });
+                    }
+                    const int lo = d_ro[aa];
+                    const int hi = d_ro[aa + 1];
+                    int sum = 0;
+                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, lo, hi),
+                        [&](const int k, int &acc) {
+                            unsigned char kv = d_keep[k];
+                            if(kv && n_st > 0) {
+                                kv = (unsigned char)mode_b_gpu_leaf_accept(
+                                    d_q[aa], d_leaves[k], type_mask, search_mode, radius_policy,
+                                    j_reach_scale, growth_fac, min_kr, pp, cell, ti_now, &tables, 0);
+                                d_keep[k] = kv;
+                            }
+                            acc += kv ? 1 : 0;
+                        }, sum);
+                    if(team.team_rank() == 0) { d_counts[aa] = sum; }
+                });
+
+            /* Overwrite d_ro[0..n_queries] with exclusive filtered prefix offsets in stream order
+             * (safe: modeb_raw_counts_postdrift finished reading raw d_ro before this scan starts). */
+            Kokkos::parallel_scan("modeb_raw_counts_to_off", Kokkos::RangePolicy<int>(exec, 0, n_queries),
+                KOKKOS_LAMBDA(const int aa, int &pos, const bool final_pass) {
+                    const int c = d_counts[aa];
+                    if(final_pass) {
+                        d_ro_mut[aa] = pos;
+                        if(aa + 1 == n_queries) { d_ro_mut[n_queries] = pos + c; }
+                    }
+                    pos += c;
+                });
+
+            Kokkos::parallel_scan("modeb_raw_keep_compact", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
+                KOKKOS_LAMBDA(const size_t k, int64_t &pos, const bool final_pass) {
+                    const int64_t keep = d_keep[k] ? 1 : 0;
+                    if(final_pass) {
+                        if(keep && (size_t)pos < n_raw) { d_out[pos] = d_leaves[k]; }
+                        if(k + 1u == n_raw) {
+                            const int64_t total_out = pos + keep;
+                            d_hdr[1] = (int)total_out;
+                            if(total_out != (int64_t)d_ro_mut[n_queries]) {
+                                Kokkos::atomic_store(&d_hdr[3], 2);
+                            }
+                        }
+                    }
+                    pos += keep;
+                });
+        }
 
         lease_out.d_off      = pool.ro;
         lease_out.d_cands    = pool.out;

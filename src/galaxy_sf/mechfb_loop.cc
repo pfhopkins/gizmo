@@ -89,6 +89,9 @@ void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
     aux.home_touched           = mechfb_get_persistent_home_touched();
     aux.ghost_touched          = {nullptr, nullptr, 0};
     aux.used_device_path       = 0;
+    aux.wb_open                = 0;
+    aux.wb_open_num_ghosts     = 0;
+    aux.wb_open_pool_epoch     = 0ULL;
 }
 
 /* ============================================================================
@@ -293,6 +296,11 @@ static inline int mechfb_touched_usable(const struct MechFBTouchedList &tl) {
     return (tl.indices != nullptr && tl.cap > 0 && tl.count != nullptr && tl.count[1] == 0);
 }
 
+namespace mechfb_writeback_detail {
+static void cleanup_abandoned_writeback(void);
+static void release_touched_flags(void);
+}
+
 void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
                                           DeviceContext& ctx) {
     auto *aux = static_cast<Aux*>(args.aux);
@@ -397,7 +405,11 @@ void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
         aux->d_gas_iter    = nullptr;
         aux->n_ghost_alloc = 0;
         aux->ghost_touched = {nullptr, nullptr, 0};
+        aux->wb_open       = 0;
+        aux->wb_open_num_ghosts = 0;
+        aux->wb_open_pool_epoch = 0ULL;
     }
+    mechfb_writeback_detail::cleanup_abandoned_writeback();
     ctx.d_gas_iter      = nullptr;
     ctx.n_ghost_alloc   = 0;
     ctx.home_touched    = {nullptr, nullptr, 0};
@@ -625,7 +637,38 @@ struct Ctx {
     int                       num_local_gas;       /* = aux->num_local_gas (apply bound)   */
     int                       num_ghosts;          /* set by snapshot_fn                   */
 };
-static Ctx s_ctx{nullptr, nullptr, {nullptr, nullptr, 0}, {nullptr, nullptr, 0}, 0, 0};
+    /* Host-only O(N_touched_ghosts) flag mirror for delta_for_ghost_fn so
+     * ghost_writeback_end_bundle never XNACK-scans untouched SharedSpace
+     * s_mechfb_d_gas_iter slots across HBM -> host. Set only for touched ghost
+     * indices right before ghost_writeback_end_bundle and cleared in cleanup_fn. */
+    static std::vector<uint8_t> s_ghost_touched_flags;
+    static int                  s_use_touched_flags = 0;
+    static bool                 s_flags_dirty = false;
+
+    static void reset_touched_flags_all(void) {
+        if (s_flags_dirty && !s_ghost_touched_flags.empty()) {
+            std::fill(s_ghost_touched_flags.begin(), s_ghost_touched_flags.end(), (uint8_t)0u);
+        }
+        s_flags_dirty = false;
+        s_use_touched_flags = 0;
+    }
+
+    static Ctx s_ctx{nullptr, nullptr, {nullptr, nullptr, 0}, {nullptr, nullptr, 0}, 0, 0};
+
+    static void cleanup_abandoned_writeback(void) {
+        reset_touched_flags_all();
+        s_ctx.d_gas_iter = nullptr;
+        s_ctx.num_ghosts = 0;
+    }
+
+    static void release_touched_flags(void) {
+        s_ghost_touched_flags.clear();
+        s_ghost_touched_flags.shrink_to_fit();
+        s_flags_dirty = false;
+        s_use_touched_flags = 0;
+        s_ctx.d_gas_iter = nullptr;
+        s_ctx.num_ghosts = 0;
+    }
 
 static void snapshot_fn(void * /*vctx — using static s_ctx*/, int num_ghosts, int /*num_local*/) {
     s_ctx.num_ghosts = num_ghosts;
@@ -633,6 +676,10 @@ static void snapshot_fn(void * /*vctx — using static s_ctx*/, int num_ghosts, 
 
 static int delta_for_ghost_fn(void * /*vctx*/, int g, int /*num_local*/) {
     if (s_ctx.d_gas_iter == nullptr) return 0;
+    if (s_use_touched_flags) {
+        if (g < 0 || (size_t)g >= s_ghost_touched_flags.size() || !s_ghost_touched_flags[(size_t)g]) return 0;
+        return mechfb_gas_delta_nonzero(&s_ctx.d_gas_iter[g]);
+    }
     if (mechfb_touched_usable(s_ctx.ghost_touched) && s_ctx.ghost_touched.count[0] == 0) return 0;
     return mechfb_gas_delta_nonzero(&s_ctx.d_gas_iter[g]);
 }
@@ -679,9 +726,16 @@ static void cleanup_fn(void * /*vctx*/) {
             if (ngt > s_ctx.ghost_touched.cap) {ngt = s_ctx.ghost_touched.cap;}
             for (int k = 0; k < ngt; ++k) {
                 const int g = s_ctx.ghost_touched.indices[k];
-                if (g >= 0 && g < s_ctx.num_ghosts) {mechfb_gas_delta_zero(&s_ctx.d_gas_iter[g]);}
+                if (g >= 0 && g < s_ctx.num_ghosts) {
+                    mechfb_gas_delta_zero(&s_ctx.d_gas_iter[g]);
+                    if (s_use_touched_flags && (size_t)g < s_ghost_touched_flags.size()) {
+                        s_ghost_touched_flags[(size_t)g] = 0u;
+                    }
+                }
             }
             s_ctx.ghost_touched.count[0] = 0;
+            s_flags_dirty = false;
+            s_use_touched_flags = 0;
         } else {
             MechFBGasDelta *d = s_ctx.d_gas_iter;
             const int n = s_ctx.num_ghosts;
@@ -695,7 +749,10 @@ static void cleanup_fn(void * /*vctx*/) {
                 s_ctx.ghost_touched.count[0] = 0;
                 s_ctx.ghost_touched.count[1] = 0;
             }
+            reset_touched_flags_all();
         }
+    } else {
+        reset_touched_flags_all();
     }
     s_ctx.num_ghosts = 0;
 }
@@ -720,8 +777,17 @@ void MechFBSpec::ghost_writeback_begin(const neighbor_loop_args& args,
     auto *aux = static_cast<Aux*>(args.aux);
     /* Modes -2 and -1 are area-weighting passes only; pair_kernel returns
      * before writing LocalGasMechFBInfoTemp or d_gas_iter. Collective-safe:
-     * aux->modes[aux->mode_idx] is identical on every rank. */
+     * aux->modes[aux->mode_idx] is identical on every rank. Coupling modes
+     * (mode >= 0) only atomic-add/max into d_gas_iter without reading it, so
+     * open the bundle once on the first coupling mode and accumulate across
+     * all coupling modes until the final mode closes it. */
     if (aux && aux->num_modes > 0 && aux->modes[aux->mode_idx] < 0) { return; }
+    if (aux && aux->wb_open) { return; }
+    if (aux) {
+        aux->wb_open            = 1;
+        aux->wb_open_num_ghosts = ghost_get_num_ghosts();
+        aux->wb_open_pool_epoch = ghost_provenance_epoch();
+    }
     mechfb_writeback_detail::s_ctx.d_gas_iter        = aux ? aux->d_gas_iter            : nullptr;
     mechfb_writeback_detail::s_ctx.home_buf          = aux ? aux->LocalGasMechFBInfoTemp : nullptr;
     mechfb_writeback_detail::s_ctx.home_touched      = aux ? aux->home_touched          : MechFBTouchedList{nullptr, nullptr, 0};
@@ -734,6 +800,13 @@ void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& args,
                                       const NeighborLoopPlan& /*plan*/) {
     auto *aux = static_cast<Aux*>(args.aux);
     if (aux && aux->num_modes > 0 && aux->modes[aux->mode_idx] < 0) { return; }
+    if (aux) {
+        if (!aux->wb_open) { return; }
+        /* Defer reverse-comm and d_gas_iter zeroing to the final coupling mode
+         * (aux->mode_idx and aux->num_modes are identical on every rank). */
+        if (aux->mode_idx < aux->num_modes - 1) { return; }
+        aux->wb_open = 0;
+    }
 #ifdef OTH_P0_SCOREBOARD
     const double t0_wb = MPI_Wtime();
 #endif
@@ -753,6 +826,32 @@ void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& args,
             s_mechfb_wb_end_s += (MPI_Wtime() - t0_wb);
 #endif
             return;
+        }
+    }
+    /* Populate host-only touched flags from ghost_touched so delta_for_ghost_fn
+     * skips untouched SharedSpace d_gas_iter[g] slots without HBM->CPU page faults. */
+    mechfb_writeback_detail::s_use_touched_flags = 0;
+    if (aux && aux->d_gas_iter && mechfb_writeback_detail::s_ctx.num_ghosts > 0 &&
+        mechfb_touched_usable(aux->ghost_touched)) {
+        const int ng = mechfb_writeback_detail::s_ctx.num_ghosts;
+        int ngt = aux->ghost_touched.count[0];
+        if (ngt > aux->ghost_touched.cap) { ngt = aux->ghost_touched.cap; }
+        try {
+            if ((int)mechfb_writeback_detail::s_ghost_touched_flags.size() < ng) {
+                mechfb_writeback_detail::s_ghost_touched_flags.resize((size_t)ng, (uint8_t)0u);
+            }
+            if (ngt > 0) {
+                mechfb_writeback_detail::s_flags_dirty = true;
+                for (int k = 0; k < ngt; ++k) {
+                    const int g = aux->ghost_touched.indices[k];
+                    if (g >= 0 && g < ng) {
+                        mechfb_writeback_detail::s_ghost_touched_flags[(size_t)g] = 1u;
+                    }
+                }
+            }
+            mechfb_writeback_detail::s_use_touched_flags = 1;
+        } catch (const std::bad_alloc &) {
+            mechfb_writeback_detail::reset_touched_flags_all();
         }
     }
     ghost_writeback_end_bundle(&mechfb_writeback_detail::bundle);
@@ -799,8 +898,40 @@ void MechFBSpec::reset_per_iter_device_context(
 #endif
 
     /* Persistent grow-only d_gas_iter + ghost_touched pool: allocated and zeroed
-     * only when num_ghosts_now exceeds prior high-water capacity. */
+     * only when num_ghosts_now exceeds prior high-water capacity. When a Mode-A
+     * coupling writeback is already open across modes >= 0, the ghost pool must
+     * remain invariant (mode_a_rebuild_csr_every_iter = false); never free or
+     * re-index live accumulated deltas. */
     const int num_ghosts_now = ghost_get_num_ghosts();
+    if (aux->wb_open) {
+        const unsigned long long epoch_now = ghost_provenance_epoch();
+        if (num_ghosts_now != aux->wb_open_num_ghosts ||
+            epoch_now != aux->wb_open_pool_epoch ||
+            (num_ghosts_now > 0 && (!s_mechfb_d_gas_iter || num_ghosts_now > s_mechfb_d_gas_iter_cap))) {
+            /* Detach stale ghost buffers immediately so no subsequent kernel or
+             * pack callback indexes against the old ghost pool before the stop drains,
+             * while keeping wb_open=1 so ghost_writeback_end still joins collectives. */
+            aux->d_gas_iter    = nullptr;
+            aux->n_ghost_alloc = 0;
+            aux->ghost_touched = {nullptr, nullptr, 0};
+            ctx.d_gas_iter     = nullptr;
+            ctx.n_ghost_alloc  = 0;
+            ctx.ghost_touched  = {nullptr, nullptr, 0};
+            mechfb_writeback_detail::s_ctx.d_gas_iter = nullptr;
+            mechfb_writeback_detail::s_ctx.num_ghosts = 0;
+            gizmo_request_controlled_stop(7731,
+                "mechanical feedback: ghost pool changed while coupling writeback was open",
+                __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        aux->d_gas_iter    = (num_ghosts_now > 0) ? s_mechfb_d_gas_iter : nullptr;
+        aux->n_ghost_alloc = (num_ghosts_now > 0) ? s_mechfb_d_gas_iter_cap : 0;
+        aux->ghost_touched = (num_ghosts_now > 0) ? s_mechfb_ghost_touched : MechFBTouchedList{nullptr, nullptr, 0};
+        ctx.d_gas_iter     = aux->d_gas_iter;
+        ctx.n_ghost_alloc  = aux->n_ghost_alloc;
+        ctx.ghost_touched  = aux->ghost_touched;
+        return;
+    }
     if (num_ghosts_now > 0) {
         bool grew_ghost_buf = false;
         if (num_ghosts_now > s_mechfb_d_gas_iter_cap || !s_mechfb_d_gas_iter) {
@@ -964,6 +1095,7 @@ int mechfb_take_touched_local_gas(int **out_buf, int *out_count) {
 }
 
 void mechfb_release_touched_tracker(void) {
+    mechfb_writeback_detail::release_touched_flags();
     if (s_mechfb_home_touched.indices) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.indices);
         s_mechfb_home_touched.indices = nullptr;

@@ -137,6 +137,9 @@ double target_mass_for_wind_spawning(int i);
 double* active_unspawned_mass_ptr(int i);
 double sink_spawnable_wind_mass(int i);
 double sink_wind_spawn_threshold(int i, double spendable_mass);
+void sink_spawn_ready_reset(void);
+void sink_spawn_ready_record(int pindex);
+bool sink_spawn_ready_take(const int **ids_out, int *count_out);
 #ifndef SINGLE_STAR_SINK_DYNAMICS
 int sink_bh_wind_packet_size();
 double sink_bh_wind_mdot(const struct particle_data& sink);
