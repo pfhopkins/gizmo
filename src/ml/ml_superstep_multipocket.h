@@ -68,6 +68,7 @@ struct CfPocketCtx {
     int64_t                      cal_ti_beg = 0;
     int                          cal_attempts = 0;
     double                       last_eval_ms = 0.01;
+    double                       acc_overhead_ms = 0.0; /* uncharged gather/pre-check/rejected overhead rolled into next rep.eval_ms */
     double                       pending_signed_alpha = 0.0;
     double                       cum_abs_alpha = 0.0;
     double                       cum_signed_alpha = 0.0;
@@ -134,29 +135,37 @@ static inline double cf_key_overlap_frac(const std::vector<MlParticleKey> &cur,
     return (double)shared / (double)std::max(cur.size(), anchor.size());
 }
 
-/* Typed rejection reason for cf_alpha_budget_check() so Mode 1 only triggers recalibration
- * on recoverable per-epoch thermostat/jitter caps, NEVER on cohort-lifetime signed secular locks. */
+/* Typed rejection reason for cf_alpha_budget_check():
+ * - CF_ALPHA_LIFETIME_LOCKED: committed |cum_signed_alpha| >= cap (truly unrecoverable until cohort turnover).
+ * - CF_ALPHA_SIGNED_HEADROOM: committed drift < cap, but this single proposal would overshoot cap (recoverable
+ *   via Mode 1 recalibration while preserving cum_signed_alpha, so a badly behaved model can refit!).
+ * - CF_ALPHA_GAS_CAP / CF_ALPHA_JITTER_ABS / CF_ALPHA_JITTER_SQ: recoverable per-epoch thermostat/jitter caps. */
 enum CfAlphaRejectReason {
     CF_ALPHA_OK = 0,
     CF_ALPHA_GAS_CAP,
     CF_ALPHA_JITTER_ABS,
     CF_ALPHA_JITTER_SQ,
-    CF_ALPHA_LIFETIME_SIGNED
+    CF_ALPHA_SIGNED_HEADROOM,
+    CF_ALPHA_LIFETIME_LOCKED
 };
 
 static inline bool cf_alpha_reason_recoverable(CfAlphaRejectReason r)
 {
-    return (r == CF_ALPHA_GAS_CAP || r == CF_ALPHA_JITTER_ABS || r == CF_ALPHA_JITTER_SQ);
+    return (r == CF_ALPHA_GAS_CAP || r == CF_ALPHA_JITTER_ABS ||
+            r == CF_ALPHA_JITTER_SQ || r == CF_ALPHA_SIGNED_HEADROOM);
 }
 
 /* Member-cohort anchored energy-drift & thermostat budget helper (shared by production & unit test):
  * Anchored to the sorted member-key set rather than COM position, so an orbiting core carrying the
  * same particles does NOT reset its secular drift budget by translating.
  * - New cohort (key overlap < 0.50): re-anchors and resets cum_abs_alpha, cum_signed_alpha, cum_sq_alpha.
- * - Gas pockets (has_gas=true): thermostat activity cum_abs_alpha <= 0.50 per cooldown/recal epoch.
+ * - Gas pockets (has_gas=true): thermostat activity cum_abs_alpha <= 0.50 per cooldown/recal epoch
+ *   (cooldown refreshes budget_keys alongside resetting counters).
  * - Collisionless pockets (has_gas=false) — unified across Modes 1, 2, AND 3:
  *     1. Cohort-lifetime signed net drift |cum_signed_alpha| <= cap (0.02 Mode 2, 0.04 Mode 1),
  *        NEVER reset by cooldown OR Mode 1 recalibration while cohort overlap >= 50%.
+ *        Distinguishes committed lock (CF_ALPHA_LIFETIME_LOCKED, non-recoverable) from single-try
+ *        headroom overshoot (CF_ALPHA_SIGNED_HEADROOM, recoverable so bad Mode 1 models recalibrate).
  *     2. Per-cooldown-epoch root-sum-square (RSS) jitter sqrt(sum(alpha^2)) <= cap (sum(alpha^2) <= cap^2):
  *        bounds rapid high-amplitude alternating flapping near the per-window gate within an epoch,
  *        while resetting cleanly after ti_cooldown ticks (or Mode 1 recalibration) so long-lived
@@ -184,11 +193,14 @@ static inline CfAlphaRejectReason cf_alpha_budget_check(double &cum_abs_alpha,
         budget_keys      = cur_keys_sorted;
         budget_ti        = ti_cur;
     } else if(cooled) {
-        /* Gas: cooldown resets all per-epoch counters.
+        /* Gas: cooldown resets counters and refreshes cohort anchor keys.
          * Collisionless: cooldown resets ONLY per-epoch RSS/abs jitter — NEVER cohort-lifetime cum_signed_alpha! */
         cum_abs_alpha = 0.0;
         cum_sq_alpha  = 0.0;
-        if(has_gas) {cum_signed_alpha = 0.0;}
+        if(has_gas) {
+            cum_signed_alpha = 0.0;
+            budget_keys      = cur_keys_sorted;
+        }
         budget_ti     = ti_cur;
     }
     const double abs_a_try = std::fabs(signed_a_try);
@@ -202,8 +214,11 @@ static inline CfAlphaRejectReason cf_alpha_budget_check(double &cum_abs_alpha,
         }
         return CF_ALPHA_OK;
     }
-    if(std::fabs(cum_signed_alpha) >= cap || std::fabs(cum_signed_alpha + signed_a_try) > cap) {
-        return CF_ALPHA_LIFETIME_SIGNED;
+    if(std::fabs(cum_signed_alpha) >= cap) {
+        return CF_ALPHA_LIFETIME_LOCKED;
+    }
+    if(std::fabs(cum_signed_alpha + signed_a_try) > cap) {
+        return CF_ALPHA_SIGNED_HEADROOM;
     }
     const double cap_sq = cap * cap;
     if(cum_sq_alpha >= cap_sq || (cum_sq_alpha + signed_a_try * signed_a_try) > cap_sq) {
@@ -1099,8 +1114,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_txn_id    = pc.next_txn_id++;
         pc.proposed_out.assign(loc_idx.size(), MlCfMemberOut{});
 
-        /* Start ML proposal timer BEFORE key gather & budget check so all collective overhead is charged. */
+        /* Start ML proposal timer BEFORE key gather & budget check so all collective overhead is charged,
+         * including early exits (accumulated into pc.acc_overhead_ms and folded into next rep.eval_ms). */
         const auto t_prop_loop0 = std::chrono::steady_clock::now();
+        auto charge_exit_ms = [&]() {
+            pc.acc_overhead_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_prop_loop0).count();
+        };
 
         /* Gather global sorted member keys across ranks for member-cohort budget anchoring.
          * Discovery already bounds n_tot_k <= ML_CF_MAX_MEMBERS (16384 << 89M int-byte limit). */
@@ -1113,7 +1133,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             MPI_Allgather(&n_loc_k, 1, MPI_INT, kcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
             int n_tot_k = 0;
             for(int rk = 0; rk < n_ranks_w; rk++) {kdisp[(size_t)rk] = n_tot_k; n_tot_k += kcnt[(size_t)rk];}
-            if(n_tot_k <= 0) {continue;} /* empty pocket has no member keys to anchor */
+            if(n_tot_k <= 0) {charge_exit_ms(); continue;} /* empty pocket has no member keys to anchor */
             std::vector<int> bcnt((size_t)n_ranks_w), bdisp((size_t)n_ranks_w);
             for(int rk = 0; rk < n_ranks_w; rk++) {
                 bcnt[(size_t)rk]  = kcnt[(size_t)rk]  * (int)sizeof(MlParticleKey);
@@ -1135,10 +1155,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             0.0, budget_cap, has_gas_b, mode);
         if(pre_r != CF_ALPHA_OK) {
             if(mode == 1 && cf_alpha_reason_recoverable(pre_r)) {pc.cal_epoch++;}
+            charge_exit_ms();
             continue;
         }
         bool prop_ok = false;
-        CfAlphaRejectReason last_budget_r = CF_ALPHA_OK;
+        bool any_recoverable = false;
         double accepted_signed_alpha = 0.0;
         int b_try = b_cut;
         double dt_try = dt_w;
@@ -1164,7 +1185,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     glob_keys_sorted, (int64_t)All.Ti_Current, ti_cooldown,
                     glob_signed_a, budget_cap, has_gas_b, mode);
                 if(try_r != CF_ALPHA_OK) {
-                    last_budget_r = try_r;
+                    if(cf_alpha_reason_recoverable(try_r)) {any_recoverable = true;}
                     if(has_gas_b) {break;} /* gas cooldown tripped */
                     b_try--;
                     continue; /* collisionless: step down b_try rather than prematurely locking cohort */
@@ -1179,8 +1200,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             std::chrono::steady_clock::now() - t_prop_loop0).count();
         if(!prop_ok) {
             pc.stat_rejected++;
-            if(mode == 1 && cf_alpha_reason_recoverable(last_budget_r)) {
-                /* Only recalibrate on recoverable per-epoch jitter/gas caps, NEVER on lifetime signed locks! */
+            pc.acc_overhead_ms += ev_ms_tot;
+            if(mode == 1 && any_recoverable) {
+                /* Recalibrate on recoverable jitter/gas/headroom caps, NEVER on committed lifetime locks! */
                 pc.cal_epoch++;
             }
             continue;
@@ -1191,7 +1213,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_dt_phys         = dt_w;
         pc.open_ti_beg          = (int64_t)All.Ti_Current;
         pc.open_ti_end          = (int64_t)All.Ti_Current + (1LL << b_cut);
-        pc.last_eval_ms         = ev_ms_tot;
+        pc.last_eval_ms         = ev_ms_tot + pc.acc_overhead_ms;
+        pc.acc_overhead_ms      = 0.0;
         pc.pending_signed_alpha = accepted_signed_alpha;
         pc.last_jump_bins       = b_cut - glob_min_in;
 
@@ -1788,7 +1811,7 @@ static bool self_test_multipocket(MPI_Comm comm)
         {
             /* (a) Small zero-mean oscillations (+0.001, -0.001) on a stable collisionless core across 600 windows:
              *     Per-epoch RSS resets on cooldown -> ALL 600 windows accepted (never permanently retires a stable core!),
-             *     and a rejected oversized attempt (0.05 -> LIFETIME_SIGNED) does NOT prematurely lock the cohort! */
+             *     and a rejected oversized attempt (0.05 -> SIGNED_HEADROOM, recoverable!) does NOT lock the cohort! */
             double osc_a = 0.0, osc_s = 0.0, osc_q = 0.0; std::vector<MlParticleKey> osc_k; int64_t osc_ti = 0;
             int osc_acc = 0;
             for(int w = 0; w < 600; w++) {
@@ -1799,7 +1822,8 @@ static bool self_test_multipocket(MPI_Comm comm)
                 }
             }
             if(osc_acc != 600) {ok = 0;}
-            if(cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_k, osc_ti, cohort_a, 20000, 1000, 0.05, 0.02, false, 2) != CF_ALPHA_LIFETIME_SIGNED) {ok = 0;}
+            const CfAlphaRejectReason ov_r = cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_k, osc_ti, cohort_a, 20000, 1000, 0.05, 0.02, false, 2);
+            if(ov_r != CF_ALPHA_SIGNED_HEADROOM || !cf_alpha_reason_recoverable(ov_r)) {ok = 0;}
             if(cf_alpha_budget_check(osc_a, osc_s, osc_q, osc_k, osc_ti, cohort_a, 20010, 1000, 0.001, 0.02, false, 2) != CF_ALPHA_OK) {ok = 0;}
 
             /* (b) High-amplitude alternating flapping near Mode 2 per-window gate (+0.0045, -0.0045) within one epoch:
@@ -1820,7 +1844,8 @@ static bool self_test_multipocket(MPI_Comm comm)
             if(cf_alpha_budget_check(flp_a, flp_s, flp_q, flp_k, flp_ti, cohort_a, 2000, 1000, 0.001, 0.02, false, 2) != CF_ALPHA_OK) {ok = 0;}
 
             /* (c) Monotonic secular drift (+0.0009/window) in Mode 2 across 5x cooldown: trips at 23rd window
-             *     with CF_ALPHA_LIFETIME_SIGNED (NOT recoverable!) & stays locked even after cooldown; cohort_b reopens! */
+             *     with CF_ALPHA_SIGNED_HEADROOM (bounded <= 0.02 even across cooldown!); exact 0.02 committed
+             *     trips CF_ALPHA_LIFETIME_LOCKED (non-recoverable!); disjoint cohort_b cleanly reopens! */
             double sec_a = 0.0, sec_s = 0.0, sec_q = 0.0; std::vector<MlParticleKey> sec_k; int64_t sec_ti = 0;
             int sec_acc = 0;
             for(int w = 0; w < 100; w++) {
@@ -1830,15 +1855,17 @@ static bool self_test_multipocket(MPI_Comm comm)
                 }
             }
             if(sec_acc != 22) {ok = 0;}
-            const CfAlphaRejectReason sec_r = cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_k, sec_ti, cohort_a, 99999, 1000, 0.0009, 0.02, false, 2);
-            if(sec_r != CF_ALPHA_LIFETIME_SIGNED || cf_alpha_reason_recoverable(sec_r)) {ok = 0;}
+            if(cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_k, sec_ti, cohort_a, 99999, 1000, 0.0009, 0.02, false, 2) != CF_ALPHA_SIGNED_HEADROOM) {ok = 0;}
+            sec_s = 0.02; /* committed drift reaches cap -> permanent non-recoverable lock until cohort turnover */
+            const CfAlphaRejectReason lock_r = cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_k, sec_ti, cohort_a, 99999, 1000, 0.0, 0.02, false, 2);
+            if(lock_r != CF_ALPHA_LIFETIME_LOCKED || cf_alpha_reason_recoverable(lock_r)) {ok = 0;}
             if(cf_alpha_budget_check(sec_a, sec_s, sec_q, sec_k, sec_ti, cohort_b, 99999, 1000, 0.001, 0.02, false, 2) != CF_ALPHA_OK) {ok = 0;}
 
             /* (d) Mode 1 collisionless typed reason & full hold -> recalibrate -> reopen cycle:
              *     - Alternating jitter (+1/128, -1/128): trips CF_ALPHA_JITTER_ABS (recoverable!) -> recalibration
              *       resets cum_abs & cum_sq -> cohort_a REOPENS!
-             *     - Monotonic secular drift (+0.009): trips CF_ALPHA_LIFETIME_SIGNED (NOT recoverable!) -> EVEN AFTER
-             *       recalibration resets cum_abs & cum_sq, cohort_a STILL rejects +0.009 (bounded lifetime drift)! */
+             *     - Monotonic secular drift (+0.010): 4 windows reach committed 0.04 -> 5th trips CF_ALPHA_LIFETIME_LOCKED
+             *       (NOT recoverable!) -> EVEN AFTER recalibration resets cum_abs & cum_sq, cohort_a STAYS LOCKED! */
             double j_a = 0.0, j_s = 0.0, j_q = 0.0; std::vector<MlParticleKey> j_k; int64_t j_ti = 0;
             int j_acc = 0;
             CfAlphaRejectReason j_last = CF_ALPHA_OK;
@@ -1860,13 +1887,13 @@ static bool self_test_multipocket(MPI_Comm comm)
             for(int w = 0; w < 10; w++) {
                 const CfAlphaRejectReason rr = cf_alpha_budget_check(
                     m1s_a, m1s_s, m1s_q, m1s_k, m1s_ti, cohort_a, 100 + w * 20, 1000,
-                    0.009, cf_alpha_budget_cap(false, 1), false, 1);
-                if(rr == CF_ALPHA_OK) {m1s_a += 0.009; m1s_s += 0.009; m1s_q += 0.009 * 0.009; m1s_acc++;}
+                    0.010, cf_alpha_budget_cap(false, 1), false, 1);
+                if(rr == CF_ALPHA_OK) {m1s_a += 0.010; m1s_s += 0.010; m1s_q += 0.010 * 0.010; m1s_acc++;}
                 else {m1s_last = rr;}
             }
-            if(m1s_acc != 4 || m1s_last != CF_ALPHA_LIFETIME_SIGNED || cf_alpha_reason_recoverable(m1s_last)) {ok = 0;}
+            if(m1s_acc != 4 || m1s_last != CF_ALPHA_LIFETIME_LOCKED || cf_alpha_reason_recoverable(m1s_last)) {ok = 0;}
             m1s_a = 0.0; m1s_q = 0.0;
-            if(cf_alpha_budget_check(m1s_a, m1s_s, m1s_q, m1s_k, m1s_ti, cohort_a, 99999, 1000, 0.009, 0.04, false, 1) != CF_ALPHA_LIFETIME_SIGNED) {ok = 0;}
+            if(cf_alpha_budget_check(m1s_a, m1s_s, m1s_q, m1s_k, m1s_ti, cohort_a, 99999, 1000, 0.0, 0.04, false, 1) != CF_ALPHA_LIFETIME_LOCKED) {ok = 0;}
             if(cf_alpha_budget_check(m1s_a, m1s_s, m1s_q, m1s_k, m1s_ti, cohort_b, 99999, 1000, 0.001, 0.04, false, 1) != CF_ALPHA_OK) {ok = 0;}
         }
         /* Verify shared boundary classifier: interior, edge, off-center COM, and opposing-velocity SUM */
