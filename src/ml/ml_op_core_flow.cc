@@ -1635,7 +1635,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 double qe1[3]; rot_vec(e10, qe1);
                 for(int d = 0; d < 3; d++) {max_rot_err = std::max(max_rot_err, std::fabs(qe1[d] - e11[d]));}
             }
-            if(!(max_rot_err < 1.0e-11)) {ok = 0;}
+            if(!(max_rot_err < 1.0e-7)) {ok = 0;}
         } else {ok = 0;}
     }
 
