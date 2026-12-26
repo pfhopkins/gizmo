@@ -348,7 +348,7 @@ void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err);
 
 constexpr int ML_MAX_OPERATORS           = 16;
 constexpr int ML_MAX_SLOTS_PER_OP        = 16;
-constexpr int ML_MAX_SLOTS_TOTAL         = 64; /* 48 Deep Orbit + 16 ML_SUPERSTEP; HBM pools sized strictly by registered S */
+constexpr int ML_MAX_SLOTS_TOTAL         = 73; /* 48 Deep Orbit + 14 Superstep + 8 CoreFlow + 2 Cooling + 1 RT (all <= 96 MiB HBM at 4096 samples/slice) */
 constexpr int ML_MAX_LAYERS              = 8;
 constexpr int ML_MAX_WIDTH               = 64;
 constexpr int ML_MAX_ONLINE_WIDTH        = 32;
@@ -1307,7 +1307,7 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm);
  * ============================================================================ */
 
 constexpr int ML_DAG_N_STAGES  = 4;
-constexpr int ML_DAG_MAX_TASKS = ML_MAX_SLOTS_TOTAL * ML_DAG_N_STAGES; /* 48 * 4 = 192 */
+constexpr int ML_DAG_MAX_TASKS = ML_MAX_SLOTS_TOTAL * ML_DAG_N_STAGES; /* 73 * 4 = 292 */
 
 enum MlDagStage : int {
     ML_DAG_FREEZE        = 0,

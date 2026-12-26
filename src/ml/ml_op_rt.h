@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <mpi.h>
+#include <vector>
 
 #if defined(ML_NEURAL_POTENTIAL) && defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE)
 
@@ -31,6 +32,8 @@ using MlRtWindowResult = RtImplicitRegionResult;
 bool ml_op_rt_init(void);
 void ml_op_rt_reset_published(void);
 void ml_op_rt_finalize(void);
+bool ml_op_rt_serialize_restart_blob(std::vector<uint8_t> &out);
+bool ml_op_rt_restore_restart_blob(const uint8_t *data, size_t len);
 void ml_op_rt_get_stats(uint64_t *calls, uint64_t *substeps, uint64_t *cap_vetoes,
                         uint64_t *guard_fallbacks, double *train_ms, double *eval_ms);
 

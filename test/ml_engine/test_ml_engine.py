@@ -108,14 +108,22 @@ int main(int argc, char **argv)
         op_nan.n_slots = 1;
         op_nan.loss.val_weight = NAN; /* tested BEFORE capacity is full so loss-weight validation runs */
         int id_nan = ml_engine_register_operator(op_nan, false);
-        MlOperatorSpec op_c = op_b;
-        snprintf(op_c.name, sizeof(op_c.name), "compact_cap_op");
-        op_c.n_slots = 16; /* 16 + 16 + 16 = 48 */
-        int id_c = ml_engine_register_operator(op_c, false);
-        MlOperatorSpec op_d = op_b;
-        snprintf(op_d.name, sizeof(op_d.name), "superstep_cap_op");
-        op_d.n_slots = 16; /* 16 + 16 + 16 + 16 == 64 == ML_MAX_SLOTS_TOTAL */
-        int id_d = ml_engine_register_operator(op_d, false);
+        const int n_full_16 = ML_MAX_SLOTS_TOTAL / 16;
+        const int rem_slots = ML_MAX_SLOTS_TOTAL % 16;
+        const int n_fill_ops = n_full_16 + (rem_slots > 0 ? 1 : 0);
+        bool fill_ok = (id_a == 0 && id_b == 1 && n_full_16 >= 2);
+        for(int fi = 2; fi < n_full_16; fi++) {
+            MlOperatorSpec op_f = op_b;
+            snprintf(op_f.name, sizeof(op_f.name), "cap_fill_op_%d", fi);
+            op_f.n_slots = 16;
+            if(ml_engine_register_operator(op_f, false) != fi) {fill_ok = false;}
+        }
+        if(rem_slots > 0) {
+            MlOperatorSpec op_r = op_b;
+            snprintf(op_r.name, sizeof(op_r.name), "cap_fill_rem");
+            op_r.n_slots = rem_slots;
+            if(ml_engine_register_operator(op_r, false) != n_full_16) {fill_ok = false;}
+        }
         MlOperatorSpec op_over = op_b;
         snprintf(op_over.name, sizeof(op_over.name), "slot_overflow");
         op_over.n_slots = 1; /* ML_MAX_SLOTS_TOTAL + 1 -> must reject */
@@ -124,8 +132,9 @@ int main(int argc, char **argv)
         snprintf(op_intmax.name, sizeof(op_intmax.name), "slot_intmax");
         op_intmax.n_slots = 2147483647; /* INT_MAX overflow -> must reject */
         int id_intmax = ml_engine_register_operator(op_intmax, false);
-        bool reg_ok = (id_a == 0 && id_b == 1 && id_c == 2 && id_d == 3 && id_bad1 == -1 && id_dup == -1 &&
-                       id_over == -1 && id_intmax == -1 && id_nan == -1 && ml_engine_num_operators() == 4);
+        bool reg_ok = (fill_ok && id_bad1 == -1 && id_dup == -1 &&
+                       id_over == -1 && id_intmax == -1 && id_nan == -1 &&
+                       ml_engine_num_operators() == n_fill_ops);
         ml_engine_reset_registry();
         printf("AUTODIFF max_grad_err=%.3e max_hess_err=%.3e\n", g_err, h_err);
         printf("GENERIC_AUTODIFF ok=%d reg=%d g=%.3e h=%.3e pg=%.3e phys=%.3e\n",

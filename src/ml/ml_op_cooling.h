@@ -78,7 +78,9 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                                      const int *p_idx, int ng,
                                      const double *u0_g, const double *u_adiab_g,
                                      double dt_w, double gamma_gas,
-                                     double *u1_out, double *duc_out, double *ne1_out);
+                                     double *u1_out, double *duc_out, double *ne1_out,
+                                     const double *rho0_override_opt = nullptr,
+                                     const double *ne0_override_opt = nullptr);
 #endif /* COOLING */
 
 #endif /* ML_NEURAL_POTENTIAL */

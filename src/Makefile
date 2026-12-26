@@ -1375,7 +1375,7 @@ ifneq (,$(filter ML_SUPERSTEP,$(CONFIGVARS)))
 ifeq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 $(error ML_SUPERSTEP requires ML_NEURAL_POTENTIAL)
 endif
-GPU_OBJS += ml/ml_superstep.o ml/ml_op_orbital_disk.o ml/ml_mhd_substep.o ml/ml_op_cr.o
+GPU_OBJS += ml/ml_superstep.o ml/ml_op_orbital_disk.o ml/ml_op_core_flow.o ml/ml_mhd_substep.o ml/ml_op_cr.o
 INCL     += ml/ml_superstep.h
 endif
 
@@ -1707,11 +1707,13 @@ ml/ml_boundary_ledger.o: ml/ml_boundary_ledger.cc ml/ml_boundary_ledger.h $(INCL
 	$(CXX) $(CFLAGS) -c $< -o $@
 ml/ml_op_orbital_disk.o: ml/ml_op_orbital_disk.cc ml/ml_op_orbital_disk.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/ml_op_core_flow.o: ml/ml_op_core_flow.cc ml/ml_op_core_flow.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_mhd_substep.o: ml/ml_mhd_substep.cc ml/ml_mhd_substep.h ml/ml_op_orbital_disk.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_op_cr.o: ml/ml_op_cr.cc ml/ml_op_cr.h eos/cosmic_ray_fluid/cr_implicit_schur.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-ml/ml_superstep.o: ml/ml_superstep.cc ml/ml_op_orbital_disk.h ml/ml_mhd_substep.h ml/ml_op_cr.h ml/ml_superstep_mp.h ml/ml_state_registry.h ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
+ml/ml_superstep.o: ml/ml_superstep.cc ml/ml_op_orbital_disk.h ml/ml_op_core_flow.h ml/ml_superstep_multipocket.h ml/ml_mhd_substep.h ml/ml_op_cr.h ml/ml_superstep_mp.h ml/ml_state_registry.h ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_halo_surrogate.o: ml/ml_halo_surrogate.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

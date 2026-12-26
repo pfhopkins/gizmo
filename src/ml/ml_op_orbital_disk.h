@@ -1124,10 +1124,10 @@ static inline double ss_opening_per_target_a_ext(
  * and truncated recovery. When super-stepping across multiple native steps (dt_nat < dt_window),
  * weights instantaneous opening DtInternalEnergy by dt_nat / dt_window so a single-step acoustic
  * or Riemann startup transient is never exponentially extrapolated across 64..32768 steps! */
-static inline double ss_select_gas_hydro_rate(double u_safe, double dtu_h,
-                                              double dt_window, double dt_nat = 0.0)
+static KOKKOS_INLINE_FUNCTION double ss_select_gas_hydro_rate(double u_safe, double dtu_h,
+                                                              double dt_window, double dt_nat = 0.0)
 {
-    if(!(u_safe > 0.0) || !std::isfinite(u_safe) || !std::isfinite(dtu_h)) {return 0.0;}
+    if(!(u_safe > 0.0) || !isfinite(u_safe) || !isfinite(dtu_h)) {return 0.0;}
     double lam = dtu_h / u_safe;
     if(dt_nat > 0.0 && dt_window > 1.0e-30 && dt_nat < dt_window) {
         lam *= (dt_nat / dt_window);
@@ -2315,6 +2315,14 @@ void ml_ss_launch_interior_self_grav_pot_kernel(
     const Kokkos::View<double *, Kokkos::DefaultExecutionSpace> &d_w_loc,
     int n_all, int loc_offset, int n_local, double G_const);
 #endif /* !GIZMO_ML_STANDALONE_TEST */
+
+bool ml_ss_launch_gas_thermo_mlp_kernel(
+    const Kokkos::DefaultExecutionSpace &exec,
+    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
+    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
+    int n_gas, double dt_w, double r_cut, double v_circ_ref, double u_ref, double u_min,
+    const MlArchSpec &th_arch, const double *d_th_params,
+    const MlSsAnchorTraj &anc_traj);
 
 void ml_ss_launch_neural_gas_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,

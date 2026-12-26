@@ -202,10 +202,16 @@ struct GmldStaged
 {
     int                     status = GMLD_STAGE_NONE;
     std::vector<GmldRecord> recs;
+    std::vector<uint8_t>    blob;
     uint64_t                digest = 0;
 };
 
 static GmldStaged g_staged_gmld;
+static MlDeployBeforeRestartHookFn g_before_restart_hook  = nullptr;
+static void                       *g_before_restart_ctx   = nullptr;
+static MlDeploySaveBlobHookFn      g_restart_save_blob_fn = nullptr;
+static MlDeployLoadBlobHookFn      g_restart_load_blob_fn = nullptr;
+static void                       *g_restart_blob_ctx     = nullptr;
 
 static bool valid_region_id(int region_id)
 {
@@ -648,6 +654,11 @@ void ml_deploy_reset(void)
     g_last_fence_probes             = 0;
 #endif
     g_staged_gmld                   = GmldStaged{};
+    g_before_restart_hook           = nullptr;
+    g_before_restart_ctx            = nullptr;
+    g_restart_save_blob_fn          = nullptr;
+    g_restart_load_blob_fn          = nullptr;
+    g_restart_blob_ctx              = nullptr;
 }
 
 int ml_deploy_register_region(const char *region_name, int op_id, int slot_id,
@@ -1564,17 +1575,44 @@ bool ml_deploy_get_region_status(int region_id, MlDeployRegionStatus &out)
     return true;
 }
 
+void ml_deploy_register_before_restart_hook(MlDeployBeforeRestartHookFn fn, void *user_ctx)
+{
+    g_before_restart_hook = fn;
+    g_before_restart_ctx  = user_ctx;
+}
+
+void ml_deploy_register_restart_blob_hooks(MlDeploySaveBlobHookFn save_fn,
+                                           MlDeployLoadBlobHookFn load_fn,
+                                           void *user_ctx)
+{
+    g_restart_save_blob_fn = save_fn;
+    g_restart_load_blob_fn = load_fn;
+    g_restart_blob_ctx     = user_ctx;
+}
+
 bool ml_deploy_before_restart_write(MPI_Comm comm)
 {
-    /* Collective agreement on fatal fault & region count BEFORE any zero-region return (prevents 0/1 deadlock). */
-    const int chk_loc[2] = {g_fatal_recovery_fault ? 1 : 0, g_n_regions};
-    int chk_mn[2] = {0, 0}, chk_mx[2] = {0, 0};
-    MPI_Allreduce(chk_loc, chk_mn, 2, MPI_INT, MPI_MIN, comm);
-    MPI_Allreduce(chk_loc, chk_mx, 2, MPI_INT, MPI_MAX, comm);
-    if(chk_mx[0] != 0 || chk_mn[1] != chk_mx[1]) {
+    /* Collective agreement on fatal fault, region count, AND pre-restart hook registration BEFORE
+     * any early return or callback invocation (prevents 0/1 or asymmetric-hook deadlock). */
+    const int chk_loc[3] = {g_fatal_recovery_fault ? 1 : 0, g_n_regions, g_before_restart_hook ? 1 : 0};
+    int chk_mn[3] = {0, 0, 0}, chk_mx[3] = {0, 0, 0};
+    MPI_Allreduce(chk_loc, chk_mn, 3, MPI_INT, MPI_MIN, comm);
+    MPI_Allreduce(chk_loc, chk_mx, 3, MPI_INT, MPI_MAX, comm);
+    if(chk_mx[0] != 0 || chk_mn[1] != chk_mx[1] || chk_mn[2] != chk_mx[2]) {
         g_fatal_recovery_fault = true;
         discard_all_proposing_local();
         return false;
+    }
+    /* Invoke registered pre-restart coordinator drain hook (unanimously agreed across all ranks). */
+    if(chk_mn[2] != 0) {
+        int hk_loc = g_before_restart_hook(comm, g_before_restart_ctx) ? 1 : 0;
+        int hk_all = 0;
+        MPI_Allreduce(&hk_loc, &hk_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!hk_all) {
+            g_fatal_recovery_fault = true;
+            discard_all_proposing_local();
+            return false;
+        }
     }
     if(chk_mx[1] == 0) {return true;}
 
@@ -1655,6 +1693,24 @@ bool ml_deploy_save_state(FILE *fd)
         if(!write_gmld_record(fd, rec, chk)) {return false;}
     }
     if(fwrite(&chk, sizeof(chk), 1, fd) != 1) {return false;}
+    /* Optional GMLB outer framing envelope ('GMLB' magic + uint32 len + payload + uint64 FNV-1a64).
+     * The outer envelope is unversioned; format versioning lives inside the coordinator payload. */
+    if(g_restart_save_blob_fn) {
+        std::vector<uint8_t> blob;
+        if(!g_restart_save_blob_fn(blob, g_restart_blob_ctx) || blob.size() > (4u << 20)) {return false;}
+        const char bmagic[4] = {'G', 'M', 'L', 'B'};
+        const uint32_t blen  = (uint32_t)blob.size();
+        uint64_t bchk = 14695981039346656037ULL;
+        if(fwrite(bmagic, 1, 4, fd) != 4) {return false;}
+        bchk = ml_fnv1a64_bytes(bmagic, 4, bchk);
+        if(fwrite(&blen, sizeof(blen), 1, fd) != 1) {return false;}
+        bchk = ml_fnv1a64_bytes(&blen, sizeof(blen), bchk);
+        if(blen > 0u) {
+            if(fwrite(blob.data(), 1, blen, fd) != blen) {return false;}
+            bchk = ml_fnv1a64_bytes(blob.data(), blen, bchk);
+        }
+        if(fwrite(&bchk, sizeof(bchk), 1, fd) != 1) {return false;}
+    }
     return true;
 }
 
@@ -1737,7 +1793,51 @@ bool ml_deploy_load_state_staged(FILE *fd, bool saw_eof)
     uint64_t dig = 14695981039346656037ULL;
     for(const GmldRecord &rec : recs) {dig = hash_gmld_record(rec, dig);}
 
+    /* Optional GMLB outer framing envelope (clean EOF when absent; I/O read errors strictly rejected;
+     * payload format version is validated by the registered coordinator load hook). */
+    std::vector<uint8_t> staged_blob;
+    char bmagic[4] = {0};
+    const size_t n_bm = fread(bmagic, 1, 4, fd);
+    if(n_bm == 0u) {
+        if(ferror(fd) || !feof(fd)) {
+            g_staged_gmld.status = GMLD_STAGE_CORRUPT;
+            return false;
+        }
+    } else {
+        if(n_bm != 4u || memcmp(bmagic, "GMLB", 4) != 0) {
+            g_staged_gmld.status = GMLD_STAGE_CORRUPT;
+            return false;
+        }
+        uint32_t blen = 0u;
+        if(fread(&blen, sizeof(blen), 1, fd) != 1 || blen > (4u << 20)) {
+            g_staged_gmld.status = GMLD_STAGE_CORRUPT;
+            return false;
+        }
+        staged_blob.resize(blen);
+        if(blen > 0u && fread(staged_blob.data(), 1, blen, fd) != blen) {
+            g_staged_gmld.status = GMLD_STAGE_CORRUPT;
+            return false;
+        }
+        uint64_t bchk = 14695981039346656037ULL;
+        bchk = ml_fnv1a64_bytes(bmagic, 4, bchk);
+        bchk = ml_fnv1a64_bytes(&blen, sizeof(blen), bchk);
+        if(blen > 0u) {bchk = ml_fnv1a64_bytes(staged_blob.data(), blen, bchk);}
+        uint64_t stored_bchk = 0ULL;
+        if(fread(&stored_bchk, sizeof(stored_bchk), 1, fd) != 1 || stored_bchk != bchk) {
+            g_staged_gmld.status = GMLD_STAGE_CORRUPT;
+            return false;
+        }
+        /* Reject trailing bytes or I/O errors after a valid GMLB checksum (require clean EOF). */
+        uint8_t extra_b = 0u;
+        if(fread(&extra_b, 1, 1, fd) != 0u || ferror(fd) || !feof(fd)) {
+            g_staged_gmld.status = GMLD_STAGE_CORRUPT;
+            return false;
+        }
+        dig = ml_fnv1a64_bytes(&bchk, sizeof(bchk), dig);
+    }
+
     g_staged_gmld.recs   = std::move(recs);
+    g_staged_gmld.blob   = std::move(staged_blob);
     g_staged_gmld.digest = dig;
     g_staged_gmld.status = GMLD_STAGE_OK;
     return true;
@@ -1796,7 +1896,7 @@ bool ml_deploy_rebind_after_restart(MPI_Comm comm, uint64_t current_topo_epoch, 
     /* If zero regions are registered yet, retain validated non-empty staged records so late
      * post-restart region registration can bind them in a subsequent collective rebind call! */
     if(n_max == 0) {
-        if(g_staged_gmld.recs.empty()) {g_staged_gmld = GmldStaged{};}
+        if(g_staged_gmld.recs.empty() && g_staged_gmld.blob.empty()) {g_staged_gmld = GmldStaged{};}
         return true;
     }
 
@@ -1892,6 +1992,27 @@ bool ml_deploy_rebind_after_restart(MPI_Comm comm, uint64_t current_topo_epoch, 
             r.verified_id       = MlModelIdentity{};
             r.pending_verify_id = target_id;
             r.shadow_passes     = policy_same ? match->shadow_passes : 0;
+        }
+    }
+
+    /* Restore optional coordinator state blob (e.g., keyed collisionless drift budgets) collectively. */
+    const int has_b_loc = (!g_staged_gmld.blob.empty() && g_restart_load_blob_fn != nullptr) ? 1 : 0;
+    int has_b_mn = 0, has_b_mx = 0;
+    MPI_Allreduce(&has_b_loc, &has_b_mn, 1, MPI_INT, MPI_MIN, comm);
+    MPI_Allreduce(&has_b_loc, &has_b_mx, 1, MPI_INT, MPI_MAX, comm);
+    if(has_b_mn != has_b_mx) {
+        demote_all_regions_to_training();
+        g_staged_gmld = GmldStaged{};
+        return false;
+    }
+    if(has_b_mn != 0) {
+        int b_ok_loc = g_restart_load_blob_fn(g_staged_gmld.blob.data(), g_staged_gmld.blob.size(), g_restart_blob_ctx) ? 1 : 0;
+        int b_ok_all = 0;
+        MPI_Allreduce(&b_ok_loc, &b_ok_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!b_ok_all) {
+            demote_all_regions_to_training();
+            g_staged_gmld = GmldStaged{};
+            return false;
         }
     }
 
