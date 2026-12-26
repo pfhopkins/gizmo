@@ -805,7 +805,13 @@ static double get_spawned_cell_launch_speed(int i, struct particle_data *pp, dou
     if(pp[i].ProtoStellarStage == 6) {v_magnitude = single_star_SN_velocity(i);} // this star is about to go SNe: get velocity from fancy model
 #endif
 #ifdef CHO_JET
+    /* Mathematically should never happen given the preceding checks. */
+    if(pp[i].unspawned_wind_mass <= 0 || !isfinite(pp[i].unspawned_wind_mass))
+        {endrun(55553); return 0.;}
+
     const double kappa_now=pp[i].unspawned_wind_kappa/pp[i].unspawned_wind_mass;
+    if(kappa_now <= 0 || kappa_now >= 1 || !isfinite(kappa_now))
+        {endrun(55554); return 0.;}
     const double mdot=pp[i].Sink_Mdot/sink_eddington_mdot(pp[i].Sink_Mass);
     double sink_eta=0.38*pow(pp[i].Sink_Spin,2)+0.011;
     if((mdot<1) && (mdot>0.01)) {sink_eta *= pow(0.33,2);}
@@ -1115,11 +1121,33 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     const CHOProfile &profile = cho_profiles[cho_profile_index(P[i].Sink_Spin)];
     const double jet_mu_min = cos(profile.theta_coeff[0][3]);
     const double maximum_cell_mass = mass_of_new_particle_default * profile.max_cell_mass_factor;
-    const double kappa_to_spawn=P[i].unspawned_wind_kappa/P[i].unspawned_wind_mass;
+    /* Should not occur given the upstream spawning threshold and mass-weighted
+     * kappa bookkeeping. Fall back to instantaneous kappa; skip spawning if still invalid. */
+    if(P[i].unspawned_wind_mass <= 0 || !isfinite(P[i].unspawned_wind_mass)) {return 0;}
+
+    double kappa_to_spawn = P[i].unspawned_wind_kappa / P[i].unspawned_wind_mass;
+    if(kappa_to_spawn <= 0 || kappa_to_spawn >= 1 || !isfinite(kappa_to_spawn))
+    {
+        if(P[i].BH_kappa <= 0 || P[i].BH_kappa >= 1 || !isfinite(P[i].BH_kappa)) {return 0;}
+        P[i].unspawned_wind_kappa = P[i].BH_kappa * P[i].unspawned_wind_mass;
+        kappa_to_spawn = P[i].unspawned_wind_kappa / P[i].unspawned_wind_mass;
+        if(kappa_to_spawn <= 0 || kappa_to_spawn >= 1 || !isfinite(kappa_to_spawn)) {return 0;}
+    }
     double internal_energy_code_prev=0., BH_tospawn_bin_prev=0.;
 #endif
     double sne_cr_source_speed;
     const double v_magnitude_physical_default = get_spawned_cell_launch_speed(i, P, ssp_ejecta_age, sne_cr_source_speed);
+#ifdef CHO_JET
+    const double x0 = v_magnitude_physical_default / C_LIGHT_CODE;
+    /* Mathematically should never happen for valid kappa and spin. */
+    if(x0 <= 0 || !isfinite(x0)) {endrun(55555); return 0;}
+
+    const double z = log10(x0);
+    double cho_mass_norm = 0.;
+    for(int kcoeff = 0; kcoeff < 16; kcoeff++) {
+        cho_mass_norm += profile.mass_norm_coeff[kcoeff] * pow(z, kcoeff);
+    }
+#endif
     double v_magnitude_physical = v_magnitude_physical_default, v_magnitude_physical_prev = v_magnitude_physical;
     
 #if (defined(SINK_TEST_WIND_MIXED_FASTSLOW) || defined(SINK_RIAF_SUBEDDINGTON_MODEL)) && !defined(CHO_JET)
@@ -1190,6 +1218,13 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     v_magnitude_physical = v_magnitude_physical_default * vel_fac;
     internal_energy_code = pow(v_magnitude_physical_default * th_fac, 2)/2.;
 
+    /* Mathematically should never happen for valid velocity profiles. */
+    if(v_magnitude_physical <= 0 || !isfinite(v_magnitude_physical)) {
+        endrun(55556);
+        n_particles_split = (int)cho_draw;
+        break;
+    }
+
     // Apply velocity caps and their mass/thermal corrections.
     if(v_magnitude_physical > 0.3*C_LIGHT_CODE) {
         mass_of_new_particle *= pow(v_magnitude_physical/(0.3*C_LIGHT_CODE), 2);
@@ -1203,12 +1238,6 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     }
 
     // Apply this spin profile's mass normalization.
-    double x0 = v_magnitude_physical_default / C_LIGHT_CODE;
-    double z = log10(x0);
-    double cho_mass_norm = 0.;
-    for(int kcoeff = 0; kcoeff < 16; kcoeff++) {
-        cho_mass_norm += profile.mass_norm_coeff[kcoeff] * pow(z, kcoeff);
-    }
     mass_of_new_particle *= cho_mass_norm;
 if((j-(NumPart+num_already_spawned))%2) {
     P[i].BH_tospawn_bin=BH_tospawn_bin_prev;
@@ -1229,6 +1258,15 @@ BH_tospawn_bin_prev=P[i].BH_tospawn_bin;
                 n_particles_split = launched;
                 break;
             }
+#ifdef CHO_JET
+            /* Mathematically should never happen given the upper bound above. */
+            if(mass_of_new_particle <= 0 || !isfinite(mass_of_new_particle) ||
+               !(packet_size * mass_of_new_particle <= total_mass_in_winds)) {
+                endrun(55557);
+                n_particles_split = launched;
+                break;
+            }
+#endif
             total_mass_in_winds -= packet_size * mass_of_new_particle;
         }
 #endif

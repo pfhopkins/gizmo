@@ -2468,7 +2468,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             dt_accr *= DMAX(0.1, All.Sink_accreted_fraction);
 #endif
 #else
-#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP_TEST)
+#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP)
             dt_accr = 0.01 * DMIN(pp[p].Sink_Mass, All.MaxMassForParticleSplit) / pp[p].Sink_Mdot;
 #else
             dt_accr = 0.1 * DMIN(pp[p].Sink_Mass, All.MaxMassForParticleSplit) / pp[p].Sink_Mdot;
@@ -2543,7 +2543,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         }
 #endif
 #endif
-#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP_TEST)
+#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP)
         const auto& bh = pp[p];
         if(bh.Sink_Mass > 0 && bh.KernelRadius > 0 && (bh.unspawned_wind_mass > 0 || bh.Sink_Mdot_ROI > bh.Sink_Mdot)) {
             const double kappa = (bh.unspawned_wind_mass > 0) ? bh.unspawned_wind_kappa / bh.unspawned_wind_mass : bh.BH_kappa;
@@ -2594,7 +2594,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     if(pp[p].Type == 5) {
         const double wind_mdot = sink_bh_wind_mdot(pp[p]);
         if(wind_mdot > 0.) {
-#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP_TEST)
+#if defined(CHO_JET) && defined(CHO_STRICTER_TIMESTEP)
             const double packet_mass = 0.5 * sink_bh_wind_packet_size() * target_mass_for_wind_spawning(p);
 #else
             // Accrue approximately one STARFORGE-style launch packet per step.
@@ -2700,7 +2700,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     ti_step = (integertime) (dt_timeline / All.Timebase_interval);
 #ifdef CHO_JET
     if(cho_ti_step_old > 0) {
-#ifdef CHO_STRICTER_TIMESTEP_TEST
+#ifdef CHO_STRICTER_TIMESTEP
         if(pp[p].Type == 5 && ti_step > 2 * cho_ti_step_old) ti_step = 2 * cho_ti_step_old;
 #endif
         if(pp[p].Type == 0 && pp[p].ID == All.SpawnedWindCellID && cell[p].IniDen < 0 && ti_step > cho_ti_step_old) ti_step = cho_ti_step_old;

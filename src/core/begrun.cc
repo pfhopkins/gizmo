@@ -2680,9 +2680,11 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.SinkAccretionFactor;
         id[nt++] = REAL;
 
+#ifdef SINK_ENFORCE_EDDINGTON_LIMIT
         strcpy(tag[nt], "SinkEddingtonFactor");
         addr[nt] = &All.SinkEddingtonFactor;
         id[nt++] = REAL;
+#endif
 
         strcpy(tag[nt], "SeedSinkMass");
         addr[nt] = &All.SeedSinkMass;
@@ -3928,6 +3930,12 @@ void read_parameter_file(char *fname)
             printf("ERROR: the sampled IMF needs %g <= IMFSampleMinMass < IMFSampleMaxMass [Msun], both finite; IMFSampleMinMass = %g, IMFSampleMaxMass = %g\n",
                    SINGLE_STAR_IMF_MASS_MIN, All.IMFSampleMinMass, All.IMFSampleMaxMass);
             errorFlag = 1;}
+#endif
+#ifdef SINK_SPIN_IN_PARAMS
+        if(All.Sink_spin < 0 || All.Sink_spin > 1 || !isfinite(All.Sink_spin)) {
+            printf("ERROR: Sink_spin must be finite and in [0, 1]. Sink_spin = %g\n", All.Sink_spin);
+            errorFlag = 1;
+        }
 #endif
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         errorFlag += read_agetracerlist(All.AgeTracerListFilename);

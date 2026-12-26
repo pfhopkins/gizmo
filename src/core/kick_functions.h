@@ -764,8 +764,8 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 #endif
                 cell[i].InternalEnergyPred = cell[i].InternalEnergy;
             }
-#ifdef END_AT_OVERHEAT
-            double vmax = (END_AT_OVERHEAT) * C_LIGHT_CODE;
+#ifdef END_AT_EXCESSIVE_VELOCITY_OR_ENERGY
+            double vmax = (END_AT_EXCESSIVE_VELOCITY_OR_ENERGY) * C_LIGHT_CODE;
             double v2 = pp[i].Vel.norm_sq();
             double vmax_code = vmax * All.cf_atime;
             if(v2 > vmax_code * vmax_code) {

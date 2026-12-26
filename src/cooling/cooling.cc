@@ -2398,8 +2398,8 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
          if the flag is not set (default), then the full hydro-heating is accounted for in the cooling loop, so it should be re-zeroed here */
         cell[i].InternalEnergy = unew;
         cell[i].InternalEnergyPred = cell[i].InternalEnergy;
-#ifdef END_AT_OVERHEAT
-        if(cell[i].InternalEnergy > (END_AT_OVERHEAT) * C_LIGHT_CODE * C_LIGHT_CODE) {
+#ifdef END_AT_EXCESSIVE_VELOCITY_OR_ENERGY
+        if(cell[i].InternalEnergy > (END_AT_EXCESSIVE_VELOCITY_OR_ENERGY) * C_LIGHT_CODE * C_LIGHT_CODE) {
             printf("Likely weird temperature happened at time=%.17g ,time=%lld, ID=%llu, childID=%llu, hsml=%g, density=%g, position=(%5.4f,%5.4f,%5.4f),vel=(%g,%g,%g),internal energy=%g\n",
                    All.Time, (long long)All.Ti_Current, (unsigned long long)pp[i].ID,
                    (unsigned long long)pp[i].ID_child_number, pp[i].KernelRadius, cell[i].Density,

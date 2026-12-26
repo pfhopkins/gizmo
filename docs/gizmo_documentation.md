@@ -2202,7 +2202,7 @@ The flags above make no assumptions about what, physically, the sinks are intend
 #SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST=(1.0)  # max |ln(u_cell/u_ambient)| for a spawned cell to count as having joined the ambient medium
 #SINK_SPAWN_MERGE_ANY_NEIGHBOR  # disable the default ambient retirement check where STARFORGE or FIRE Type-4 ejecta enable it
 #SINK_SPAWN_NO_MERGE            # never merge spawned jet/wind cells, in either direction (compare merged vs unmerged outflows). Diagnostic: removes retirement, so cell counts grow without bound
-#DISABLE_SPAWN_SPAWN_MERGER=0   # spawned pairs: 0 forbid; 1/2 veto below the wind promotion mass unless the RIAF timestep escape applies; 3 no extra veto. Modes 1/3 keep the wind ID only below the promotion mass after merging.
+#SINK_SPAWN_PAIR_MERGER_MODE=0  # spawned pairs: 0 forbid; 1/2 veto below the wind promotion mass unless the RIAF timestep escape applies; 3 no extra veto. Modes 1/3 keep the wind ID only below the promotion mass after merging.
 #MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION  # never retire a spawned cell into a target if that would thermalize the majority of the energy involved, which is an unresolved shock. auto-set with the STARFORGE protostellar model
 #MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION=(0.5)  # max KE_com/(KE_com+E_light) allowed by the above; lower is stricter (~0.34 is Mach 1 on the lighter cell)
 #MERGE_SPLIT_ALLOW_KINETIC_DISSIPATION  # disable the default kinetic retirement check where STARFORGE or FIRE Type-4 ejecta enable it
@@ -2234,7 +2234,7 @@ Again a reminder some of the STARFORGE-specific modules are under-development, t
 
 **SINK\_SPAWN\_NO\_MERGE**: Never merges a spawned jet or wind cell, in either direction, so spawned cells are never retired and their number grows without bound. Ordinary gas still merges and splits as usual. Meant for comparing merged against unmerged outflows (e.g. the `jets_nomerge` arm of `test/shu_jets`), not for production runs. Compare `PREVENT_PARTICLE_MERGE`, which stops all gas merging.
 
-**DISABLE\_SPAWN\_SPAWN\_MERGER**: Applies only to pairs of spawned wind cells. Mode 0 strictly forbids spawn-spawn mergers. Mode 1 allows spawn-spawn mergers through the RIAF small-timestep escape while preserving the wind identity after merging. Mode 2 is the same as mode 1, but the merged cell loses its wind identity. Mode 3 imposes no additional spawn-spawn merger veto while preserving the wind identity after merging.
+**SINK\_SPAWN\_PAIR\_MERGER\_MODE**: Applies only to pairs of spawned wind cells. Mode 0 strictly forbids spawn-spawn mergers. Mode 1 allows spawn-spawn mergers through the RIAF small-timestep escape while preserving the wind identity after merging. Mode 2 is the same as mode 1, but the merged cell loses its wind identity. Mode 3 imposes no additional spawn-spawn merger veto while preserving the wind identity after merging.
 
 **MERGE\_SPLIT\_LIMIT\_KINETIC\_DISSIPATION**: Refuses to retire a spawned cell into a target if doing so would thermalize the majority of the energy involved. Merging two cells carrying a large relative velocity converts their relative kinetic energy into heat in a single step, which is an unresolved shock rather than a physical one, and this prevents it. Set automatically with the STARFORGE protostellar model.
 
@@ -3115,8 +3115,8 @@ These are miscellaneous flags for de-bugging and special purpose behaviors. If y
 #SINK_RIAF_SUBEDDINGTON_MODEL=(0.01) # modular low-Eddington radiative-efficiency and jet/outflow prescription; the value is the transition in mdot/mdot_crit. Cite Hopkins et al., arXiv:2611.38339, for the resolved low-Eddington regime; the sub-grid prescription remains specialized.
 #CHO_JET                         # Spin-dependent BH accretion and mechanical feedback (under development; replaces much of the RIAF prescription)
 #CHO_SEPARATE_HOT_COLD           # Unresolved CHO_JET accretion: Bondi for hot gas, gravitational torque for cold gas. If off, gravitational torque only.
-#CHO_STRICTER_TIMESTEP_TEST      # Stricter timesteps for CHO_JET (currently being tested).
-#END_AT_OVERHEAT=(0.5)           # Stop if a gas cell's physical speed exceeds 0.5 c or its specific internal energy exceeds 0.5 c^2.
+#CHO_STRICTER_TIMESTEP           # Stricter timesteps for CHO_JET (currently being tested).
+#END_AT_EXCESSIVE_VELOCITY_OR_ENERGY=(0.5)  # Stop if a gas cell's physical speed exceeds 0.5 c or its specific internal energy exceeds 0.5 c^2.
 #SINK_SPIN_IN_PARAMS             # Set the BH spin magnitude at seeding with Sink_spin (0 to 1). No spin evolution yet.
 #SINK_TEST_WIND_MIXED_FASTSLOW=(1.e5) # specialized mixed slow-wind/fast-jet model: each fast cell has 1/100 the mass of a slow cell and this speed in km/s. Cite Hopkins et al., arXiv:2611.38339, for resolved multi-regime outflows.
 #SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS # rescale the cell spawning mass criterion to scale with the initial sink mass for any sink and sink feedback model (instead of setting the spawning mass to a fixed universal constant in code units).
@@ -3302,11 +3302,11 @@ These are miscellaneous flags for de-bugging and special purpose behaviors. If y
 
 **CHO\_SEPARATE\_HOT\_COLD**: For unresolved accretion with `CHO_JET`, use Bondi accretion for hot gas and gravitational torque for cold gas. With this flag off, use gravitational torque only. This option requires `COOLING`.
 
-**CHO\_STRICTER\_TIMESTEP\_TEST**: Stricter timesteps for `CHO_JET` (currently being tested).
+**CHO\_STRICTER\_TIMESTEP**: Stricter timesteps for `CHO_JET` (currently being tested).
 
 **SINK\_SPIN\_IN\_PARAMS**: Set the BH spin magnitude at seeding with `Sink_spin`. No spin evolution yet.
 
-**END\_AT\_OVERHEAT**: With `END_AT_OVERHEAT=(0.5)`, stop if a gas cell's physical speed exceeds $0.5c$ or its specific internal energy exceeds $0.5c^2$.
+**END\_AT\_EXCESSIVE\_VELOCITY\_OR\_ENERGY**: With `END_AT_EXCESSIVE_VELOCITY_OR_ENERGY=(0.5)`, stop if a gas cell's physical speed exceeds $0.5c$ or its specific internal energy exceeds $0.5c^2$.
 
 **SINK\_TEST\_WIND\_MIXED\_FASTSLOW**: Test module for `SINK_WIND_SPAWN` from BH/sink (type 5) particles, which launches a mixed slow outflow and fast jet. Spawned cells are launched in pairs. For each pair there is a 10% chance it is a collimated jet pair, with cells of 1/100 the mass of the other cells, launched at this value (in km/s; default $10^{5}$). Otherwise the pair is the usual broad-angle wind at the standard launch velocity. Cell masses are normalized so the total spawned mass is unchanged. With `SINK_COSMIC_RAYS`, CR energy is carried only by the jet cells, boosted by the mass ratio to keep the total. A specialized sink prescription. Cite Hopkins et al., arXiv:2611.38339, for the resolved outflow regimes.
 

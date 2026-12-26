@@ -62,8 +62,8 @@ static Vec3<double> merged_position(int i, int j);
 
 
 #ifdef SINK_WIND_SPAWN
-#if defined(DISABLE_SPAWN_SPAWN_MERGER) && (DISABLE_SPAWN_SPAWN_MERGER < 0 || DISABLE_SPAWN_SPAWN_MERGER > 3)
-#error "DISABLE_SPAWN_SPAWN_MERGER must be 0, 1, 2 or 3"
+#if defined(SINK_SPAWN_PAIR_MERGER_MODE) && (SINK_SPAWN_PAIR_MERGER_MODE < 0 || SINK_SPAWN_PAIR_MERGER_MODE > 3)
+#error "SINK_SPAWN_PAIR_MERGER_MODE must be 0, 1, 2 or 3"
 #endif
 #define MASS_THRESHOLD_FOR_WINDPROMO(i) (DMAX(5.*target_mass_for_wind_spawning(i),0.25*All.MaxMassForParticleSplit))
 #ifndef SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST
@@ -643,7 +643,7 @@ void merge_and_split_particles(void)
                             if (vr_tmp > 0) {do_allow_merger = 0;}
                             if (v2_tmp > 0) {v2_tmp=sqrt(v2_tmp*All.cf_a2inv);} else {v2_tmp=0;}
                             if (v2_tmp > DMIN(CellP[i].effective_soundspeed(),CellP[j].effective_soundspeed())) {do_allow_merger = 0;}
-#if defined(DISABLE_SPAWN_SPAWN_MERGER) && (DISABLE_SPAWN_SPAWN_MERGER == 1 || DISABLE_SPAWN_SPAWN_MERGER == 2)
+#if defined(SINK_SPAWN_PAIR_MERGER_MODE) && (SINK_SPAWN_PAIR_MERGER_MODE == 1 || SINK_SPAWN_PAIR_MERGER_MODE == 2)
                             if (P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
 #endif
 #if !defined(SINK_RIAF_SUBEDDINGTON_MODEL) && !defined(SINGLE_STAR_SINK_DYNAMICS)
@@ -724,7 +724,7 @@ void merge_and_split_particles(void)
 #if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
                     if (do_allow_merger && (P[i].Type == 0) && (CellP[i].CompositionType != CellP[j].CompositionType)) {do_allow_merger = 0;} /* never merge two materials (gas into a solid, iron into rock) */
 #endif
-#if defined(SINK_WIND_SPAWN) && defined(DISABLE_SPAWN_SPAWN_MERGER) && (DISABLE_SPAWN_SPAWN_MERGER == 0)
+#if defined(SINK_WIND_SPAWN) && defined(SINK_SPAWN_PAIR_MERGER_MODE) && (SINK_SPAWN_PAIR_MERGER_MODE == 0)
                     if (is_spawned_i && P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
 #endif
                     if (do_allow_merger) {threshold_val=m_eff; target_for_merger=j;}
@@ -1294,7 +1294,7 @@ int merge_particles_ij(int i, int j, double target_share)
     int swap_ids = 0; if(P[i].Mass > P[j].Mass) {swap_ids = 1;} /* retain the IDs of the more massive progenitor */
 #ifdef SINK_WIND_SPAWN
     if(P[i].ID == All.SpawnedWindCellID) {swap_ids = 0;} /* don't copy an agn wind id */
-#if defined(DISABLE_SPAWN_SPAWN_MERGER) && (DISABLE_SPAWN_SPAWN_MERGER == 1 || DISABLE_SPAWN_SPAWN_MERGER == 3)
+#if defined(SINK_SPAWN_PAIR_MERGER_MODE) && (SINK_SPAWN_PAIR_MERGER_MODE == 1 || SINK_SPAWN_PAIR_MERGER_MODE == 3)
     if(P[j].ID == All.SpawnedWindCellID && (P[i].Type != 0 || P[i].ID != All.SpawnedWindCellID || mtot >= MASS_THRESHOLD_FOR_WINDPROMO(j))) {
 #else
     if(P[j].ID == All.SpawnedWindCellID) {

@@ -739,7 +739,7 @@
 #PREVENT_PARTICLE_MERGE_SPLIT       # don't allow gas particle splitting/merging operations
 #PREVENT_PARTICLE_MERGE             # don't allow gas merging but still allow splitting: diffusion-free, finest-resolution reference for spawned outflows (cf. SINK_SPAWN_NO_MERGE, which protects only spawned cells)
 #SINK_SPAWN_NO_MERGE                # never merge spawned jet/wind cells, in either direction (compare merged vs unmerged outflows). Diagnostic: removes retirement, so cell counts grow without bound
-#DISABLE_SPAWN_SPAWN_MERGER=0       # spawned pairs: 0 forbid; 1/2 veto below the wind promotion mass unless the RIAF timestep escape applies; 3 no extra veto. Modes 1/3 keep the wind ID only below the promotion mass after merging.
+#SINK_SPAWN_PAIR_MERGER_MODE=0      # spawned pairs: 0 forbid; 1/2 veto below the wind promotion mass unless the RIAF timestep escape applies; 3 no extra veto. Modes 1/3 keep the wind ID only below the promotion mass after merging.
 # ----- spawned-cell retirement checks default on with the STARFORGE protostellar model and for Type-4 ejecta. Each has an opt-out.
 #SINK_SPAWN_MERGE_WHEN_AMBIENT            # retire a spawned jet/wind cell only once it is subsonic and thermally equilibrated with the non-spawned gas around it, not merely subsonic wrt its merge target. auto-set with the STARFORGE protostellar model
 #SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST=(1.0) # max |ln(u_cell/u_ambient)| for a spawned cell to count as having joined the ambient medium
@@ -768,8 +768,8 @@
 #SINK_RIAF_SUBEDDINGTON_MODEL=(0.01)       # modular low-Eddington radiative-efficiency and jet/outflow prescription; the value is the transition in mdot/mdot_crit. Cite Hopkins et al., arXiv:2611.38339, for the resolved low-Eddington regime; the sub-grid prescription remains specialized.
 #CHO_JET                                   # Spin-dependent BH accretion and mechanical feedback (under development; replaces much of the RIAF prescription)
 #CHO_SEPARATE_HOT_COLD                     # Unresolved CHO_JET accretion: Bondi for hot gas, gravitational torque for cold gas. If off, gravitational torque only.
-#CHO_STRICTER_TIMESTEP_TEST                # With CHO_JET, tighten BH accretion, wind production, step growth and launch crossing-time limits.
-#END_AT_OVERHEAT=(0.5)                     # Stop if a gas cell's physical speed exceeds 0.5 c or its specific internal energy exceeds 0.5 c^2.
+#CHO_STRICTER_TIMESTEP                     # With CHO_JET, tighten BH accretion, wind production, step growth and launch crossing-time limits.
+#END_AT_EXCESSIVE_VELOCITY_OR_ENERGY=(0.5)  # Stop if a gas cell's physical speed exceeds 0.5 c or its specific internal energy exceeds 0.5 c^2.
 #SINK_SPIN_IN_PARAMS                       # Set the BH spin magnitude at seeding with Sink_spin (0 to 1). No spin evolution yet.
 #SINK_TEST_WIND_MIXED_FASTSLOW=(1.e5)      # specialized mixed slow-wind/fast-jet model: each fast cell has 1/100 the mass of a slow cell and this speed in km/s. Cite Hopkins et al., arXiv:2611.38339, for resolved multi-regime outflows.
 #SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS  # rescale the cell spawning mass criterion to scale with the initial sink mass for any sink and sink feedback model (instead of setting the spawning mass to a fixed universal constant in code units).
