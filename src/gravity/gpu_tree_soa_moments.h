@@ -93,4 +93,45 @@ KOKKOS_INLINE_FUNCTION static void gpu_tree_soa_moments_to_aos(const struct gpu_
 #endif
 }
 
+/* Single source of truth for copying a local node's time and pending-kick state from SoA[k]
+ * into AoS NODE/extNODE (used by both whole-tree AoS materialization and targeted SoA-native
+ * LET shortfall patching so the two never drift). */
+KOKKOS_INLINE_FUNCTION static void gpu_tree_soa_writeback_time_and_kick(const struct gpu_gravity_tree_soa_t &soa,
+                                                                        struct NODE &nd, struct extNODE &ex,
+                                                                        int k, integertime ti_cur, int glob_flag)
+{
+    const bool kick = soa.dp && soa.ti_lastkicked && soa.flag && k < soa.hmax_per_type_cap;
+    nd.Ti_current    = soa.node_ti ? soa.node_ti[k] : ti_cur;
+    ex.dp            = kick ? soa.dp[k] : Vec3<MyDouble>{};
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    ex.rt_source_lum_dp = kick ? soa.rt_dp[k] : Vec3<MyDouble>{};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    ex.dp_dm         = kick ? soa.dp_dm[k] : Vec3<MyDouble>{};
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    ex.sink_dp       = kick ? soa.sink_dp[k] : Vec3<MyDouble>{};
+#endif
+    ex.Ti_lastkicked = kick ? soa.ti_lastkicked[k] : ti_cur;
+    ex.Flag          = kick ? soa.flag[k] : glob_flag;
+}
+
+/* Single source of truth for packing a complete local AoS NODE + extNODE record from SoA[k]. */
+KOKKOS_INLINE_FUNCTION static void gpu_tree_soa_pack_aos_node(const struct gpu_gravity_tree_soa_t &soa,
+                                                              struct NODE &node, struct extNODE &ext,
+                                                              int k, integertime ti, int flag, bool copy_hpt)
+{
+    node.center = soa.center[k];
+    node.len = soa.len[k];
+    node.u.d.sibling = soa.sibling[k];
+    node.u.d.nextnode = soa.nextnode[k];
+    node.u.d.father = soa.father[k];
+    gpu_tree_soa_writeback_time_and_kick(soa, node, ext, k, ti, flag);
+    const bool have_hpt = copy_hpt && soa.hmax_per_type && k < soa.hmax_per_type_cap;
+    for(int t = 0; t < 6; ++t) {
+        ext.hmax_per_type[t] = have_hpt ? soa.hmax_per_type[(size_t)k * 6 + t] : (MyFloat)0;
+    }
+    gpu_tree_soa_moments_to_aos(soa, node, ext, k);
+}
+
 #endif

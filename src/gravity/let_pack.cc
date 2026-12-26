@@ -1991,15 +1991,9 @@ static int let_bucket_scratch_ready(struct LETPackContext *pk)
  * Returns the member count and fills `slot_out`/`boundary_out`/`members_out`; 0 if this particle
  * is not a child slot of `no` (nothing to aggregate); -1 if the chain does not close on the
  * boundary within a leaf's worth of members, which is a malformed local tree. */
-static int let_bucket_members(int no, int head, int sib_terminator,
-                              int *slot_out, int *boundary_out, int *members_out)
+static int let_bucket_members_from_suns(const int suns[8], int head, int sib_terminator,
+                                        int *slot_out, int *boundary_out, int *members_out)
 {
-    const int psoa = no - All.TreeNodeIndexBase;
-    if(psoa < 0 || psoa >= Numnodestree) {return 0;}
-    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->suns_backup) {return 0;}
-    const int *suns = soa->suns_backup + (long) psoa * 8;
-
     int slot = -1;
     for(int k = 0; k < 8; k++) {if(suns[k] == head) {slot = k; break;}}
     if(slot < 0) {return 0;}   /* not a direct child of this node */
@@ -2018,6 +2012,17 @@ static int let_bucket_members(int no, int head, int sib_terminator,
     if(n < 1) {return -1;}
     *slot_out = slot; *boundary_out = boundary;
     return n;
+}
+
+static int let_bucket_members(int no, int head, int sib_terminator,
+                              int *slot_out, int *boundary_out, int *members_out)
+{
+    const int psoa = no - All.TreeNodeIndexBase;
+    if(psoa < 0 || psoa >= Numnodestree) {return 0;}
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->suns_backup) {return 0;}
+    return let_bucket_members_from_suns(soa->suns_backup + (long) psoa * 8, head, sib_terminator,
+                                        slot_out, boundary_out, members_out);
 }
 
 /* A CANDIDATE cube for this leaf, derived from the parent's CURRENT geometry: the octant offset and
@@ -10321,14 +10326,16 @@ static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableVi
     return 1;
 }
 
-static int let_patch_emit_internal_child(int c, const struct DriftKickTableView &tables, std::vector<struct LETNodeWire> &out)
+static int let_patch_emit_internal_child_from_record(int c, const struct NODE &nd, const struct extNODE &ex,
+                                                     const struct DriftKickTableView &tables,
+                                                     std::vector<struct LETNodeWire> &out)
 {
     if(c < All.TreeNodeIndexBase || c >= All.TreeNodeIndexBase + MaxNodes) {return 0;}
-    if(!(Nodes[c].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
+    if(!(nd.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
     {
         if(g_let_rearrange_overflow || g_let_rearranged_parents.count(c) != 0) {return 0;}
-        const int p = Nodes[c].u.d.nextnode;
-        if(p >= 0 && p < All.TreeParticleSlots && p != Nodes[c].u.d.sibling && Father[p] == c)
+        const int p = nd.u.d.nextnode;
+        if(p >= 0 && p < All.TreeParticleSlots && p != nd.u.d.sibling && Father[p] == c)
         {
             return let_patch_emit_particle_wire(p, tables, out);
         }
@@ -10338,7 +10345,7 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
     memset(&w, 0, sizeof(w));
     w.remote_id = c;
     w.leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
-    w.node = Nodes[c];
+    w.node = nd;
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     if(!(w.node.u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
        NODE_TYPE_PRESENCE(w.node.u.d.bitflags) == (1u << 4)) {
@@ -10346,7 +10353,7 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
     }
 #endif
     w.node.u.d.bitflags &= ~BITFLAG_TYPEPRESENT_MASK;
-    w.extnode = Extnodes[c];
+    w.extnode = ex;
     if(w.node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
     {
         /* Fold a pending kick only when the node is strictly behind the walk time;
@@ -10366,11 +10373,17 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
     return 1;
 }
 
+static int let_patch_emit_internal_child(int c, const struct DriftKickTableView &tables, std::vector<struct LETNodeWire> &out)
+{
+    if(c < All.TreeNodeIndexBase || c >= All.TreeNodeIndexBase + MaxNodes) {return 0;}
+    return let_patch_emit_internal_child_from_record(c, Nodes[c], Extnodes[c], tables, out);
+}
+
 static bool let_require_host_aos_scoped(const char *operation, bool need_local)
 {
     int missing = 0;
     if(need_local) {
-        if(!gizmo_gpu_is_host_backend()) {++g_let_host_fallbacks;}
+        if(!gizmo_gpu_is_host_backend() && gpu_gravity_tree_host_aos_stale()) {++g_let_host_fallbacks;}
         missing = (!gpu_gravity_tree_ensure_host_aos("let_fallback") || !let_has_host_aos()) ? 1 : 0;
     }
     MPI_Allreduce(MPI_IN_PLACE, &missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -10394,15 +10407,45 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     if(overflow) {local_ok = 0; decline_mask |= (1u << 0);}
     if(gravity_incomplete_import_count() > 0 && n_local == 0) {local_ok = 0; decline_mask |= (1u << 1);}
 
-    /* Collective scoped host AoS check: ONLY ranks with local shortfalls materialize local AoS
-     * (and foreign AoS) in Phase 1; non-shortfall ranks avoid eager whole-tree D2H copies. */
+    /* Phase 1 (OTH-03 SoA-native): on GPU backends where local AoS is stale and/or foreign AoS
+     * is lazy, inspect ONLY the <=512 shortfall slots from HBM mirror without materializing
+     * whole-tree local or foreign host AoS. Always enter let_require_host_aos_scoped collectively
+     * on every rank so collective order can never diverge across ranks with mixed AoS state. */
     const bool has_local_sf = (local_ok && n_local > 0);
-    if(!let_require_host_aos_scoped("targeted shortfall repair", has_local_sf)) {
+    const bool gpu_backend  = !gizmo_gpu_is_host_backend();
+    const bool local_stale  = (gpu_gravity_tree_host_aos_stale() != 0);
+    const bool foreign_lazy = (let_foreign_aos_is_lazy() != 0);
+    const bool phase1_soa   = gpu_backend && (local_stale || foreign_lazy);
+    if(!let_require_host_aos_scoped("targeted shortfall repair", has_local_sf && !phase1_soa)) {
         gizmo_exit_bad_stop_if_requested("LET targeted shortfall repair");
         return 0;
     }
-    if(has_local_sf && let_ensure_foreign_aos_materialized() != 0) {local_ok = 0; decline_mask |= (1u << 2);}
+    if(has_local_sf && !phase1_soa && foreign_lazy && let_ensure_foreign_aos_materialized() != 0) {
+        local_ok = 0; decline_mask |= (1u << 2);
+    }
     if(gizmo_controlled_stop_local_reason()) {local_ok = 0; decline_mask |= (1u << 11);}
+
+    std::vector<struct GpuLetPatchShortfallInfo> sf_info;
+    std::unordered_map<int, int> shortfall_exit_to;
+    if(local_ok && has_local_sf && phase1_soa)
+    {
+        try
+        {
+            sf_info.resize((size_t) n_local);
+        }
+        catch(const std::bad_alloc &)
+        {
+            local_ok = 0;
+            decline_mask |= (1u << 10);
+        }
+        if(local_ok && gpu_let_patch_inspect_shortfalls(local_nodes, n_local,
+                                                        g_foreign_remote_ids_on_host ? 1 : 0,
+                                                        sf_info.data()) != 0)
+        {
+            local_ok = 0;
+            decline_mask |= (1u << 2);
+        }
+    }
 
     auto report_decline = [&](unsigned int local_mask) {
         unsigned int global_mask = 0u;
@@ -10428,25 +10471,60 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
         req_rdis.assign((size_t) NTask, 0);
         if(local_ok)
         {
+            const bool eff_local_stale  = (gpu_gravity_tree_host_aos_stale() != 0);
+            const bool eff_foreign_lazy = (let_foreign_aos_is_lazy() != 0);
             for(int k = 0; k < n_local; k++)
             {
                 const int no = local_nodes[k];
                 if(no >= All.TreeNodeIndexBase + MaxNodes && no < All.TreeNodeIndexBase + MaxNodes + Numforeignnodes)
                 {
                     const int foff = no - (All.TreeNodeIndexBase + MaxNodes);
-                    if(!ForeignLeafTag || ForeignLeafTag[foff] != LET_LEAF_TAG_TRUNCATED_AGGREGATE) {local_ok = 0; decline_mask |= (1u << 3); break;}
+                    int fl_tag = -1;
+                    int rid = INT_MIN;
+                    int sib = -1;
+                    if(eff_foreign_lazy)
+                    {
+                        if(k >= (int) sf_info.size() || !sf_info[(size_t) k].valid) {local_ok = 0; decline_mask |= (1u << 3); break;}
+                        fl_tag = sf_info[(size_t) k].foreign_leaf_tag;
+                        sib    = sf_info[(size_t) k].sibling;
+                        rid    = g_foreign_remote_ids_on_host
+                               ? ((foff < (int) g_foreign_remote_id.size()) ? g_foreign_remote_id[(size_t) foff] : INT_MIN)
+                               : sf_info[(size_t) k].remote_id;
+                    }
+                    else
+                    {
+                        if(!ForeignLeafTag || !Nodes) {local_ok = 0; decline_mask |= (1u << 3); break;}
+                        fl_tag = ForeignLeafTag[foff];
+                        sib    = Nodes[no].u.d.sibling;
+                        rid    = (foff < (int) g_foreign_remote_id.size()) ? g_foreign_remote_id[(size_t) foff] : INT_MIN;
+                    }
+                    if(fl_tag != LET_LEAF_TAG_TRUNCATED_AGGREGATE) {local_ok = 0; decline_mask |= (1u << 3); break;}
                     const int sender = let_foreign_sender_rank(no);
-                    const int rid = (foff < (int) g_foreign_remote_id.size()) ? g_foreign_remote_id[(size_t) foff] : INT_MIN;
                     if(sender < 0 || sender >= NTask || sender == ThisTask || rid == INT_MIN) {local_ok = 0; decline_mask |= (1u << 3); break;}
                     /* rid belongs to the sender's tree arena; the owning rank validates its upper bound
                      * against its own MaxNodes when fulfilling the request below. */
                     if(rid >= 0 && rid < All.TreeNodeIndexBase) {local_ok = 0; decline_mask |= (1u << 3); break;}
+                    shortfall_exit_to[no] = sib;
                     struct LETPatchRequest req = {no, rid, 0, 0};
                     req_by_sender[(size_t) sender].push_back(req);
                 }
-                else if(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes
-                        && (Nodes[no].u.d.bitflags & (1u << BITFLAG_SUBTREE_NOT_IMPORTED)))
+                else if(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes)
                 {
+                    unsigned int bf = 0u;
+                    int sib = -1;
+                    if(eff_local_stale)
+                    {
+                        if(k >= (int) sf_info.size() || !sf_info[(size_t) k].valid) {local_ok = 0; decline_mask |= (1u << 4); break;}
+                        bf  = sf_info[(size_t) k].bitflags;
+                        sib = sf_info[(size_t) k].sibling;
+                    }
+                    else
+                    {
+                        if(!Nodes) {local_ok = 0; decline_mask |= (1u << 4); break;}
+                        bf  = Nodes[no].u.d.bitflags;
+                        sib = Nodes[no].u.d.sibling;
+                    }
+                    if(!(bf & (1u << BITFLAG_SUBTREE_NOT_IMPORTED))) {local_ok = 0; decline_mask |= (1u << 4); break;}
                     /* O(1) node-to-topleaf lookup cached per treebuild generation (built lazily on first
                      * top-leaf shortfall so normal steps pay zero overhead). */
                     static long g_tl_lookup_gen = -1;
@@ -10468,6 +10546,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                     {
                         local_ok = 0; decline_mask |= (1u << 4); break;
                     }
+                    shortfall_exit_to[no] = sib;
                     struct LETPatchRequest req = {no, found_tl, 1, 0};
                     req_by_sender[(size_t) DomainTask[found_tl]].push_back(req);
                 }
@@ -10494,9 +10573,13 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     MPI_Alltoall(req_scnt.data(), 1, MPI_INT, req_rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
     for(int r = 0; r < NTask; r++) {req_rdis[(size_t) r] = req_rtot; req_rtot += req_rcnt[(size_t) r];}
 
-    /* Phase 2 collective scoped host AoS check: ONLY sender ranks with req_rtot > 0 that
-     * did not already materialize in Phase 1 acquire local host AoS. */
-    if(!let_require_host_aos_scoped("targeted shortfall repair sender", req_rtot > 0 && !has_local_sf)) {
+    /* Phase 2 collective check: sender ranks with canonical device mirror gather ONLY the
+     * requested parents and their direct internal children from HBM SoA (zero whole-tree AoS
+     * materialization). Collective is still entered unconditionally on every rank. */
+    const bool sender_local_stale = (gpu_gravity_tree_host_aos_stale() != 0);
+    const bool sender_soa = (req_rtot > 0) && sender_local_stale && gpu_backend && (gpu_gravity_tree_mirror_canonical() != 0);
+    if(!let_require_host_aos_scoped("targeted shortfall repair sender",
+                                    req_rtot > 0 && !sender_soa && (sender_local_stale || !let_has_host_aos()))) {
         gizmo_exit_bad_stop_if_requested("LET targeted shortfall repair");
         return 0;
     }
@@ -10555,6 +10638,89 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     int sender_total_wires = 0;
     try
     {
+        std::unordered_map<int, struct GpuLetPatchParentInfo> soa_parents;
+        std::unordered_map<int, std::pair<struct NODE, struct extNODE>> soa_children;
+        if(sender_soa && req_rtot > 0)
+        {
+            std::vector<int> parent_nos;
+            std::unordered_set<int> parent_seen;
+            parent_nos.reserve((size_t) req_rtot);
+            for(int q = 0; q < req_rtot && sender_ok; q++)
+            {
+                const struct LETPatchRequest &req = req_rbuf[(size_t) q];
+                int pno = -1;
+                if(!req.is_topleaf && req.remote_id < 0)
+                {
+#if TREE_LEAF_BUCKET_SIZE > 1
+                    const int head = -1 - req.remote_id;
+                    if(g_let_rearrange_overflow || g_let_rearranged_slots.count(head) != 0)
+                    {
+                        sender_ok = 0; decline_mask |= (1u << 5); break;
+                    }
+                    if(head < 0 || head >= All.TreeParticleSlots) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                    pno = Father[head];
+#else
+                    sender_ok = 0; decline_mask |= (1u << 6); break;
+#endif
+                }
+                else
+                {
+                    pno = req.is_topleaf
+                        ? ((req.remote_id >= 0 && req.remote_id < NTopleaves) ? DomainNodeIndex[req.remote_id] : -1)
+                        : req.remote_id;
+                }
+                if(pno < All.TreeNodeIndexBase || pno >= All.TreeNodeIndexBase + Numnodestree)
+                {
+                    sender_ok = 0; decline_mask |= (1u << 6); break;
+                }
+                if(parent_seen.insert(pno).second) {parent_nos.push_back(pno);}
+            }
+            if(sender_ok && !parent_nos.empty())
+            {
+                std::vector<struct GpuLetPatchParentInfo> pinfo(parent_nos.size());
+                if(gpu_let_patch_gather_parents(parent_nos.data(), (int) parent_nos.size(), pinfo.data()) != 0)
+                {
+                    sender_ok = 0; decline_mask |= (1u << 2);
+                }
+                else
+                {
+                    std::vector<int> child_nos;
+                    std::unordered_set<int> child_seen;
+                    for(size_t i = 0; i < parent_nos.size(); i++)
+                    {
+                        if(!pinfo[i].valid) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                        soa_parents[parent_nos[i]] = pinfo[i];
+                        for(int s = 0; s < 8; s++)
+                        {
+                            const int c = pinfo[i].suns[s];
+                            if(c >= All.TreeNodeIndexBase && c < All.TreeNodeIndexBase + Numnodestree)
+                            {
+                                if(child_seen.insert(c).second) {child_nos.push_back(c);}
+                            }
+                        }
+                    }
+                    if(sender_ok && !child_nos.empty())
+                    {
+                        std::vector<struct NODE> c_nodes(child_nos.size());
+                        std::vector<struct extNODE> c_ext(child_nos.size());
+                        std::vector<int> c_valid(child_nos.size(), 0);
+                        if(gpu_let_patch_gather_nodes(child_nos.data(), (int) child_nos.size(),
+                                                      c_nodes.data(), c_ext.data(), c_valid.data()) != 0)
+                        {
+                            sender_ok = 0; decline_mask |= (1u << 2);
+                        }
+                        else
+                        {
+                            for(size_t i = 0; i < child_nos.size(); i++)
+                            {
+                                if(c_valid[i]) {soa_children[child_nos[i]] = {c_nodes[i], c_ext[i]};}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         for(int r = 0; r < NTask && sender_ok; r++)
         {
             for(int q = 0; q < req_rcnt[(size_t) r] && sender_ok; q++)
@@ -10584,7 +10750,17 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                     }
                     int slot = -1, boundary = -1;
                     int member_idx[TREE_LEAF_BUCKET_SIZE];
-                    const int nm = let_bucket_members(parent, head, Nodes[parent].u.d.sibling, &slot, &boundary, member_idx);
+                    int nm = 0;
+                    if(sender_soa)
+                    {
+                        auto pit = soa_parents.find(parent);
+                        if(pit == soa_parents.end()) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                        nm = let_bucket_members_from_suns(pit->second.suns, head, pit->second.sibling, &slot, &boundary, member_idx);
+                    }
+                    else
+                    {
+                        nm = let_bucket_members(parent, head, Nodes[parent].u.d.sibling, &slot, &boundary, member_idx);
+                    }
                     if(nm < 1 || sender_total_wires + nm > max_wires_per_sender) {sender_ok = 0; decline_mask |= (1u << 8); break;}
                     for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}}
 #else
@@ -10597,9 +10773,23 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                         ? ((req.remote_id >= 0 && req.remote_id < NTopleaves) ? DomainNodeIndex[req.remote_id] : -1)
                         : req.remote_id;
                     if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) {sender_ok = 0; decline_mask |= (1u << 6); break;}
-                    const int sib_term = Nodes[no].u.d.sibling;
-                    int child = Nodes[no].u.d.nextnode;
+                    const struct GpuLetPatchParentInfo *pinfo_ptr = nullptr;
+                    int sib_term = -1, child = -1;
+                    if(sender_soa)
+                    {
+                        auto pit = soa_parents.find(no);
+                        if(pit == soa_parents.end()) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                        pinfo_ptr = &pit->second;
+                        sib_term = pinfo_ptr->sibling;
+                        child = pinfo_ptr->nextnode;
+                    }
+                    else
+                    {
+                        sib_term = Nodes[no].u.d.sibling;
+                        child = Nodes[no].u.d.nextnode;
+                    }
                     if(child < 0 || child == sib_term) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                    int miss_gathers = 0;
                     while(child != sib_term && child >= 0)
                     {
                         if(child < All.TreeParticleSlots)
@@ -10611,7 +10801,9 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
 #if TREE_LEAF_BUCKET_SIZE > 1
                             int slot = -1, boundary = -1;
                             int member_idx[TREE_LEAF_BUCKET_SIZE];
-                            const int nm = let_bucket_members(no, child, sib_term, &slot, &boundary, member_idx);
+                            const int nm = sender_soa
+                                ? let_bucket_members_from_suns(pinfo_ptr->suns, child, sib_term, &slot, &boundary, member_idx)
+                                : let_bucket_members(no, child, sib_term, &slot, &boundary, member_idx);
                             if(nm < 0) {sender_ok = 0; decline_mask |= (1u << 6); break;}
                             if(nm >= 2)
                             {
@@ -10627,8 +10819,32 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                         }
                         else if(child >= All.TreeNodeIndexBase && child < All.TreeNodeIndexBase + MaxNodes)
                         {
-                            if(!let_patch_emit_internal_child(child, patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}
-                            child = Nodes[child].u.d.sibling;
+                            if(sender_soa)
+                            {
+                                auto cit = soa_children.find(child);
+                                if(cit == soa_children.end())
+                                {
+                                    if(++miss_gathers > 8) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                                    struct NODE tmp_nd;
+                                    struct extNODE tmp_ex;
+                                    int tmp_ok = 0;
+                                    if(gpu_let_patch_gather_nodes(&child, 1, &tmp_nd, &tmp_ex, &tmp_ok) != 0 || !tmp_ok)
+                                    {
+                                        sender_ok = 0; decline_mask |= (1u << 6); break;
+                                    }
+                                    cit = soa_children.emplace(child, std::make_pair(tmp_nd, tmp_ex)).first;
+                                }
+                                if(!let_patch_emit_internal_child_from_record(child, cit->second.first, cit->second.second, patch_tables, sub))
+                                {
+                                    sender_ok = 0; decline_mask |= (1u << 6); break;
+                                }
+                                child = cit->second.first.u.d.sibling;
+                            }
+                            else
+                            {
+                                if(!let_patch_emit_internal_child(child, patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                                child = Nodes[child].u.d.sibling;
+                            }
                         }
                         else
                         {
@@ -10690,31 +10906,61 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
         if(w_rcnt[(size_t) r] > 0 && h_rcnt[(size_t) r] > 0) {recv_nonempty_senders++;}
     }
 
+    const bool post_foreign_lazy = (let_foreign_aos_is_lazy() != 0);
+    const bool post_local_stale  = (gpu_gravity_tree_host_aos_stale() != 0);
+    const bool use_gpu_install   = (w_rtot > 0 && gpu_backend);
+    struct PatchPoolReserveGuard {
+        bool held = false;
+        ~PatchPoolReserveGuard() {if(held) {gpu_let_patch_install_end_reserve();}}
+    } patch_pool_guard;
+
     int room_ok = 1;
     if(w_rtot > 0)
     {
         const long long post_foreign = (long long) Numforeignnodes + (long long) w_rtot;
-        if(post_foreign <= (long long) AllocatedForeignNodes
-           && post_foreign > (long long) force_tree_host_foreign_slots())
+        if(!post_foreign_lazy)
         {
-            if(force_tree_ensure_host_foreign_backing((int) post_foreign) != 0) {room_ok = 0;}
+            if(post_foreign <= (long long) AllocatedForeignNodes
+               && post_foreign > (long long) force_tree_host_foreign_slots())
+            {
+                if(force_tree_ensure_host_foreign_backing((int) post_foreign) != 0) {room_ok = 0;}
+            }
+            if(room_ok)
+            {
+                room_ok = (Nodes_base && Extnodes_base && ForeignLeafTag && mirror->foreign_leaf_tag
+                           && post_foreign <= (long long) force_tree_host_foreign_slots()
+                           && post_foreign <= (long long) AllocatedForeignNodes
+                           && (long long) MaxNodes + post_foreign <= (long long) gpu_gravity_tree_capacity()
+                           && post_foreign <= (long long) mirror->foreign_leaf_cap) ? 1 : 0;
+            }
         }
-        if(room_ok)
+        else
         {
-            room_ok = (let_has_host_aos() && ForeignLeafTag && mirror->foreign_leaf_tag
-                       && post_foreign <= (long long) force_tree_host_foreign_slots()
+            room_ok = (mirror->foreign_leaf_tag
                        && post_foreign <= (long long) AllocatedForeignNodes
                        && (long long) MaxNodes + post_foreign <= (long long) gpu_gravity_tree_capacity()
                        && post_foreign <= (long long) mirror->foreign_leaf_cap) ? 1 : 0;
+            if(room_ok && !g_foreign_remote_ids_on_host && post_foreign > (long long) gpu_let_soa_async_remote_id_cap())
+            {
+                room_ok = 0;
+            }
         }
 #ifdef LET_FOREIGN_LEAF_IDS
-        if(Numforeignnodes + w_rtot > ForeignLeafIDCap) {room_ok = 0;}
+        if(!ForeignLeafID || Numforeignnodes + w_rtot > ForeignLeafIDCap) {room_ok = 0;}
 #endif
+        if(room_ok && use_gpu_install)
+        {
+            if(gpu_let_patch_install_supported() && gpu_let_patch_install_begin_reserve(w_rtot, h_rtot)) {patch_pool_guard.held = true;}
+            else {room_ok = 0;}
+        }
         if(!room_ok) {decline_mask |= (1u << 9);}
     }
     std::vector<struct LETNodeWire> w_sbuf, w_rbuf;
     std::vector<struct LETPatchHeader> h_sbuf, h_rbuf;
     std::vector<MPI_Request> reply_p2p_reqs;
+    std::vector<int> gpu_wire_abs_idx;
+    std::vector<struct LETNodeWire> gpu_wire_recs;
+    std::vector<struct GpuLetPatchParentOp> gpu_parent_ops;
     if(room_ok)
     {
         const uint64_t w_nreqs = gizmo_mpi_alltoallv_p2p_req_count(
@@ -10738,6 +10984,12 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                 g_patch_slot_ranges.reserve(g_patch_slot_ranges.size() + (size_t) recv_nonempty_senders);
                 const size_t needed_ids = size_t(Numforeignnodes) + (size_t) w_rtot;
                 if(g_foreign_remote_id.size() < needed_ids) {g_foreign_remote_id.resize(needed_ids, INT_MIN);}
+                if(use_gpu_install)
+                {
+                    gpu_wire_abs_idx.reserve((size_t) w_rtot);
+                    gpu_wire_recs.reserve((size_t) w_rtot);
+                    gpu_parent_ops.reserve((size_t) h_rtot);
+                }
             }
             catch(const std::bad_alloc &)
             {
@@ -10771,39 +11023,89 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                                       sizeof(struct LETPatchHeader), MPI_COMM_WORLD,
                                       reply_p2p_reqs.data(), reply_p2p_reqs.size());
 
-    /* Install patched children in place into existing foreign headroom */
-    let_install_sink sink = {mirror};
+    /* Install patched children in place into existing foreign headroom.
+     * On GPU backends, write HBM mirror (and device remote_ids when canonical) via one batched
+     * GPU kernel; sync host AoS / remote_ids only for ranges currently materialized on host. */
+    let_install_sink host_only_sink = {use_gpu_install ? NULL : mirror};
+    const int foreign_base = All.TreeNodeIndexBase + MaxNodes;
     for(int r = 0; r < NTask; r++)
     {
         const int rwc = w_rcnt[(size_t) r];
         const int rhc = h_rcnt[(size_t) r];
         if(rwc == 0 || rhc == 0) {continue;}
         const int slot_start_off = Numforeignnodes;
-        const int sender_slot_base = All.TreeNodeIndexBase + MaxNodes + slot_start_off;
+        const int sender_slot_base = foreign_base + slot_start_off;
         for(int hh = 0; hh < rhc; hh++)
         {
             const struct LETPatchHeader &h = h_rbuf[(size_t)(h_rdis[(size_t) r] + hh)];
-            const int exit_to = Nodes[h.foreign_no].u.d.sibling;
+            auto exit_it = shortfall_exit_to.find(h.foreign_no);
+            if(exit_it == shortfall_exit_to.end())
+            {
+                gizmo_fatal_hard_exit_reviewed(7713, "let_patch_shortfalls: reply header target missing from local shortfall table",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            const int exit_to = exit_it->second;
             const int sub_base = sender_slot_base + h.wire_offset;
             for(int k = 0; k < h.count; k++)
             {
                 struct LETNodeWire rec = w_rbuf[(size_t)(w_rdis[(size_t) r] + h.wire_offset + k)];
                 rec.node.u.d.sibling  = (rec.node.u.d.sibling  == LET_WIRE_EXIT) ? exit_to : (sub_base + rec.node.u.d.sibling);
                 rec.node.u.d.nextnode = (rec.node.u.d.nextnode == LET_WIRE_EXIT) ? exit_to : (sub_base + rec.node.u.d.nextnode);
-                sink.put(sub_base + k, rec);
+                const int abs_idx = sub_base + k;
+                const int fslot = abs_idx - foreign_base;
+                if(use_gpu_install)
+                {
+                    gpu_wire_abs_idx.push_back(abs_idx);
+                    gpu_wire_recs.push_back(rec);
+                }
+                if(!post_foreign_lazy)
+                {
+                    host_only_sink.put(abs_idx, rec);
+                }
+                else
+                {
+                    if(g_foreign_remote_ids_on_host && fslot >= 0 && fslot < (int) g_foreign_remote_id.size())
+                    {
+                        g_foreign_remote_id[(size_t) fslot] = rec.remote_id;
+                    }
+#ifdef LET_FOREIGN_LEAF_IDS
+                    if(ForeignLeafID && fslot >= 0 && fslot < ForeignLeafIDCap)
+                    {
+                        ForeignLeafID[fslot] = rec.leaf_id;
+                    }
+#endif
+                }
             }
-            Nodes[h.foreign_no].u.d.nextnode = sub_base;
-            gpu_set_soa_nextnode(h.foreign_no, sub_base);
-            if(h.is_topleaf)
+            if(use_gpu_install)
             {
-                Nodes[h.foreign_no].u.d.bitflags &= ~(1u << BITFLAG_SUBTREE_NOT_IMPORTED);
-                gpu_set_soa_bitflags(h.foreign_no, Nodes[h.foreign_no].u.d.bitflags);
+                gpu_parent_ops.push_back({h.foreign_no, sub_base, h.is_topleaf});
             }
             else
             {
-                const int foff = h.foreign_no - (All.TreeNodeIndexBase + MaxNodes);
+                gpu_set_soa_nextnode(h.foreign_no, sub_base);
+                if(h.is_topleaf)
+                {
+                    const unsigned int new_bf = Nodes[h.foreign_no].u.d.bitflags & ~(1u << BITFLAG_SUBTREE_NOT_IMPORTED);
+                    gpu_set_soa_bitflags(h.foreign_no, new_bf);
+                }
+                else
+                {
+                    gpu_set_soa_foreign_leaf_tag(h.foreign_no, LET_LEAF_TAG_NODE);
+                }
+            }
+            if(h.is_topleaf)
+            {
+                if(!post_local_stale)
+                {
+                    Nodes[h.foreign_no].u.d.nextnode = sub_base;
+                    Nodes[h.foreign_no].u.d.bitflags &= ~(1u << BITFLAG_SUBTREE_NOT_IMPORTED);
+                }
+            }
+            else if(!post_foreign_lazy)
+            {
+                const int foff = h.foreign_no - foreign_base;
+                Nodes[h.foreign_no].u.d.nextnode = sub_base;
                 ForeignLeafTag[foff] = LET_LEAF_TAG_NODE;
-                gpu_set_soa_foreign_leaf_tag(h.foreign_no, LET_LEAF_TAG_NODE);
             }
         }
         struct LETPatchSlotRange range = {slot_start_off, slot_start_off + rwc, r};
@@ -10811,9 +11113,19 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
         Numforeignnodes += rwc;
         if((long long) Numforeignnodes > Numforeignnodes_highwater) {Numforeignnodes_highwater = Numforeignnodes;}
     }
+    if(use_gpu_install && (!gpu_wire_recs.empty() || !gpu_parent_ops.empty()))
+    {
+        if(gpu_let_patch_install_soa(gpu_wire_abs_idx.data(), gpu_wire_recs.data(), (int) gpu_wire_recs.size(),
+                                     gpu_parent_ops.data(), (int) gpu_parent_ops.size(),
+                                     (!g_foreign_remote_ids_on_host && post_foreign_lazy) ? 1 : 0) != 0)
+        {
+            gizmo_fatal_hard_exit_reviewed(7713, "let_patch_shortfalls: device mirror install failed after reply exchange",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
     if(w_rtot > 0 || h_rtot > 0) {grav_host_tree_invalidate();}
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
-    if(w_rtot > 0 && Numforeignnodes >= w_rtot) {
+    if(!use_gpu_install && w_rtot > 0 && Numforeignnodes >= w_rtot) {
         gpu_gravity_tree_prefetch_foreign_soa(Numforeignnodes - w_rtot, w_rtot);
     }
 #endif

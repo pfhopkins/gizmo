@@ -987,7 +987,28 @@ void gravity_note_inserted_motion_bound(int i)
      * and settles the type afterwards): its speed cannot be read yet, and its creator calls this again
      * once the type is final. */
     if(P[i].Type == 0 && i >= All.MaxPartGas) {return;}
-    gpu_gravity_tree_ensure_host_aos("gravity_note_inserted_motion_bound");
+    if(gpu_gravity_tree_mirror_canonical()) {
+        struct gpu_gravity_tree_soa_t *tree = gpu_gravity_tree_soa();
+        if(tree && tree->vmax && tree->father && tree->bitflags) {
+            pending_topnodes_ensure();
+            const MyGravFloat v = (MyGravFloat) particle_motion_speed_bound(i, P, CellP);
+            const int base = All.TreeNodeIndexBase;
+            int raised = 0;
+            for(int no = Father[i]; no >= base && no - base < Numnodestree; ) {
+                const int slot = no - base;
+                if(tree->vmax[slot] < v) {
+                    tree->vmax[slot] = v;
+                    mode_b_host_tree_sync_node(no);
+                    raised = 1;
+                }
+                if(tree->bitflags[slot] & (1u << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
+                no = tree->father[slot];
+            }
+            if(raised) {mode_b_tree_note_bound_change();}
+            return;
+        }
+    }
+    if(!gpu_gravity_tree_ensure_host_aos("gravity_note_inserted_motion_bound")) {return;}
     pending_topnodes_ensure();
     if(raise_chain_motion_bound(i, 0)) {mode_b_tree_note_bound_change();}
 }

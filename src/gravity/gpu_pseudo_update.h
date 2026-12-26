@@ -302,6 +302,43 @@ int       gpu_let_install_soa_async_begin(const unsigned char *recv_buf, size_t 
 long long gpu_let_install_soa_async_finish(void);
 int       gpu_let_foreign_device_resident_supported(void);
 int       gpu_let_install_soa_async_remote_ids_from_host(int slot0, const int *src, int n);
+int       gpu_let_soa_async_remote_id_cap(void);
+
+/* SoA-native targeted LET shortfall patching (OTH-03): inspect, sender-gather, and receiver-install
+ * operate directly on HBM mirror slots without materializing whole-tree host local/foreign AoS. */
+struct GpuLetPatchShortfallInfo {
+    unsigned int bitflags;
+    int sibling;
+    int foreign_leaf_tag;
+    int remote_id;
+    int valid;
+};
+
+struct GpuLetPatchParentInfo {
+    int sibling;
+    int nextnode;
+    int suns[8];
+    int valid;
+};
+
+struct GpuLetPatchParentOp {
+    int foreign_no;
+    int new_nextnode;
+    int is_topleaf;
+};
+
+int  gpu_let_patch_inspect_shortfalls(const int *local_nodes, int n_local, int remote_ids_on_host,
+                                      struct GpuLetPatchShortfallInfo *out_info);
+int  gpu_let_patch_gather_parents(const int *parent_nos, int n_parents,
+                                  struct GpuLetPatchParentInfo *out_parents);
+int  gpu_let_patch_gather_nodes(const int *node_nos, int n_nodes,
+                                struct NODE *out_nodes, struct extNODE *out_ext, int *out_valid);
+int  gpu_let_patch_install_supported(void);
+int  gpu_let_patch_install_begin_reserve(int n_wires, int n_parents);
+void gpu_let_patch_install_end_reserve(void);
+int  gpu_let_patch_install_soa(const int *wire_abs_idx, const struct LETNodeWire *wires, int n_wires,
+                               const struct GpuLetPatchParentOp *parents, int n_parents,
+                               int write_dev_remote_ids);
 
 /* Rebuild host foreign records from the device mirror when lazy LET install is
  * active.  The remote-id sidecar is copied back with the same operation. */

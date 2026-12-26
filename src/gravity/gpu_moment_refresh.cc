@@ -1282,35 +1282,13 @@ KOKKOS_INLINE_FUNCTION static void mr_writeback_node_(const struct gpu_gravity_t
 KOKKOS_INLINE_FUNCTION static void mr_writeback_time_and_kick_(const struct gpu_gravity_tree_soa_t &soa, struct NODE &nd,
                                                                struct extNODE &ex, int k, integertime ti_cur, int glob_flag)
 {
-    const bool kick = soa.dp && soa.ti_lastkicked && soa.flag && k < soa.hmax_per_type_cap;
-    nd.Ti_current    = soa.node_ti ? soa.node_ti[k] : ti_cur;
-    ex.dp            = kick ? soa.dp[k] : Vec3<MyDouble>{};
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-    ex.rt_source_lum_dp = kick ? soa.rt_dp[k] : Vec3<MyDouble>{};
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-    ex.dp_dm         = kick ? soa.dp_dm[k] : Vec3<MyDouble>{};
-#endif
-#ifdef SINK_NODE_MOTION_TRACKED
-    ex.sink_dp       = kick ? soa.sink_dp[k] : Vec3<MyDouble>{};
-#endif
-    ex.Ti_lastkicked = kick ? soa.ti_lastkicked[k] : ti_cur;
-    ex.Flag          = kick ? soa.flag[k] : glob_flag;
+    gpu_tree_soa_writeback_time_and_kick(soa, nd, ex, k, ti_cur, glob_flag);
 }
 
 KOKKOS_INLINE_FUNCTION static void mr_pack_aos_node_(const gpu_gravity_tree_soa_t &soa, NODE &node,
                                                        extNODE &ext, int k, integertime ti, int flag, bool copy_hpt)
 {
-    node.center = soa.center[k];
-    node.len = soa.len[k];
-    node.u.d.sibling = soa.sibling[k];
-    node.u.d.nextnode = soa.nextnode[k];
-    node.u.d.father = soa.father[k];
-    mr_writeback_time_and_kick_(soa, node, ext, k, ti, flag);
-    for(int t = 0; t < 6; ++t) {
-        ext.hmax_per_type[t] = copy_hpt ? soa.hmax_per_type[(size_t)k * 6 + t] : (MyFloat)0;
-    }
-    gpu_tree_soa_moments_to_aos(soa, node, ext, k);
+    gpu_tree_soa_pack_aos_node(soa, node, ext, k, ti, flag, copy_hpt);
 }
 
 /* A cold lease can still materialize the canonical image when HBM has no

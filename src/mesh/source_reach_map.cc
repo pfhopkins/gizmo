@@ -1349,7 +1349,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         constexpr int SRM_WALK_TEAM_SIZE = 1;
 #endif
         constexpr int SRM_WALK_STK_CAP = 512;
-        constexpr int SRM_WALK_SCRATCH_INTS = SRM_WALK_STK_CAP + 3 * 64 + 8;
+        constexpr int SRM_WALK_SCRATCH_INTS = SRM_WALK_STK_CAP + 3 * 64 + 16;
         const int walk_team_size = gizmo_gpu_default_space_is_host() ? 1 : SRM_WALK_TEAM_SIZE;
         using WalkTeam = Kokkos::TeamPolicy<SrmExec>;
         using WalkScratch = Kokkos::View<int *, typename SrmExec::scratch_memory_space, Kokkos::MemoryUnmanaged>;
@@ -1380,11 +1380,11 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                     return;
                 }
                 const WalkScratch sh(team.team_scratch(0), SRM_WALK_SCRATCH_INTS);
-                int *stk       = sh.data();
-                int *lane_hits = stk + SRM_WALK_STK_CAP;
-                int *lane_nch  = lane_hits + 64;
-                int *lane_node = lane_nch + 64;
-                int *meta      = lane_node + 64;
+                int *stk          = sh.data();
+                int *lane_hits    = stk + SRM_WALK_STK_CAP;
+                uint32_t *packed  = reinterpret_cast<uint32_t *>(lane_hits + 64);
+                int *lane_node    = reinterpret_cast<int *>(packed + 64);
+                int *meta         = lane_node + 64;
                 const TopTreeWalkNode &src = walk.top[walk.leaves[t].node];
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
                     stk[0] = 0;
@@ -1396,6 +1396,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                     meta[5] = 0;  /* error */
                     meta[6] = -1; /* g_off (or -1 if overflow/disabled) */
                     meta[7] = 0;  /* b_hits */
+                    meta[8] = 0;  /* packed scan total */
                 });
                 team.team_barrier();
                 while(meta[0] > 0 && !meta[3] && !meta[4] && !meta[5]) {
@@ -1407,57 +1408,68 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                     const int base = top - batch;
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, walk_team_size), [&](int lane) {
                         lane_hits[lane] = -1;
-                        lane_nch[lane] = 0;
                         lane_node[lane] = -1;
-                        if(lane >= batch) {return;}
-                        const int at = stk[base + lane];
-                        if(at < 0 || at >= walk.ntop) {lane_nch[lane] = -1; return;}
-                        const TopTreeWalkNode &dst = walk.top[at];
-                        const double half = (double) dst.half_enclose + src.half_len;
-                        const bool near = map_overlap(dst.center[0] - src.center[0], dst.center[1] - src.center[1],
-                                                      dst.center[2] - src.center[2], half, half, half, reach);
-                        if(!near) {return;}
-                        const int u = dst.leaf;
-                        if(u >= 0) {
-                            if(walk.leaves[u].owner != walk.own_rank) {lane_hits[lane] = u;}
-                        } else {
-                            int nch = 0;
-                            int c = dst.next_rel;
-                            const int sib = dst.sib_rel;
-                            while(c >= 0 && c != sib) {
-                                if(c >= walk.ntop || nch >= 16) {nch = -1; break;}
-                                ++nch;
-                                c = walk.top[c].sib_rel;
+                        uint32_t word = 0u;
+                        if(lane < batch) {
+                            const int at = stk[base + lane];
+                            if(at < 0 || at >= walk.ntop) {
+                                word = (1u << 20);
+                            } else {
+                                const TopTreeWalkNode &dst = walk.top[at];
+                                const double half = (double) dst.half_enclose + src.half_len;
+                                const bool near = map_overlap(dst.center[0] - src.center[0], dst.center[1] - src.center[1],
+                                                              dst.center[2] - src.center[2], half, half, half, reach);
+                                if(near) {
+                                    const int u = dst.leaf;
+                                    if(u >= 0) {
+                                        if(walk.leaves[u].owner != walk.own_rank) {
+                                            lane_hits[lane] = u;
+                                            word = (1u << 12);
+                                        }
+                                    } else {
+                                        int nch = 0;
+                                        int c = dst.next_rel;
+                                        const int sib = dst.sib_rel;
+                                        while(c >= 0 && c != sib) {
+                                            if(c >= walk.ntop || nch >= 16) {nch = -1; break;}
+                                            ++nch;
+                                            c = walk.top[c].sib_rel;
+                                        }
+                                        if(nch < 0) {
+                                            word = (1u << 20);
+                                        } else if(nch > 0) {
+                                            lane_node[lane] = at;
+                                            word = (uint32_t) nch;
+                                        }
+                                    }
+                                }
                             }
-                            lane_nch[lane] = nch;
-                            if(nch > 0) {lane_node[lane] = at;}
                         }
+                        packed[lane] = word;
+                    });
+                    team.team_barrier();
+                    /* Wavefront-parallel packed prefix scan: bits [0..11]=nch (<=1024),
+                     * [12..19]=hits (<=64), [20..27]=err (<=64) — zero carry across fields. */
+                    Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, walk_team_size),
+                                          [&](const int lane, uint32_t &upd, const bool final) {
+                        const uint32_t v = packed[lane];
+                        if(final) {
+                            packed[lane] = upd;
+                            if(lane == walk_team_size - 1) {meta[8] = (int)(upd + v);}
+                        }
+                        upd += v;
                     });
                     team.team_barrier();
                     Kokkos::single(Kokkos::PerTeam(team), [&]() {
                         meta[2] += batch;
-                        if(meta[2] > walk.ntop) {meta[5] = 1; return;}
-                        int b_hits = 0, b_ch = 0;
-                        for(int k = 0; k < batch; ++k) {
-                            if(lane_nch[k] < 0) {meta[5] = 1; return;}
-                            if(lane_hits[k] >= 0) {++b_hits;}
-                            b_ch += lane_nch[k];
-                        }
-                        if(meta[1] + b_hits > SRM_DEVICE_WIDE_LEAF_CANDS) {
-                            meta[4] = 1;
-                            return;
-                        }
-                        if(base + b_ch > SRM_WALK_STK_CAP) {
-                            meta[3] = 1;
-                            return;
-                        }
-                        int pos = base;
-                        for(int k = 0; k < batch; ++k) {
-                            const int nc = lane_nch[k];
-                            lane_nch[k] = (nc > 0) ? pos : -1;
-                            pos += nc;
-                        }
-                        meta[0] = pos;
+                        const uint32_t tot = (uint32_t) meta[8];
+                        const int b_ch   = (int)(tot & 0xFFFu);
+                        const int b_hits = (int)((tot >> 12) & 0xFFu);
+                        const int b_err  = (int)((tot >> 20) & 0xFFu);
+                        if(meta[2] > walk.ntop || b_err > 0) {meta[5] = 1; return;}
+                        if(meta[1] + b_hits > SRM_DEVICE_WIDE_LEAF_CANDS) {meta[4] = 1; return;}
+                        if(base + b_ch > SRM_WALK_STK_CAP) {meta[3] = 1; return;}
+                        meta[0] = base + b_ch;
                         meta[1] += b_hits;
                         int g_off = -1;
                         if(b_hits > 0 && d_pairs_spec) {
@@ -1468,25 +1480,21 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                                 Kokkos::atomic_exchange(&d_ctrl[1], 1ULL);
                             }
                         }
-                        if(g_off >= 0) {
-                            int hpos = 0;
-                            for(int k = 0; k < batch; ++k) {
-                                if(lane_hits[k] >= 0) {lane_hits[hpos++] = lane_hits[k];}
-                            }
-                        }
                         meta[6] = g_off;
                         meta[7] = b_hits;
                     });
                     team.team_barrier();
                     if(meta[3] || meta[4] || meta[5]) {break;}
                     const int g_off = meta[6];
-                    const int b_hits = meta[7];
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, walk_team_size), [&](int lane) {
-                        if(lane < b_hits && g_off >= 0) {
-                            d_pairs_spec[g_off + lane] = walk.key(t, lane_hits[lane]);
+                        if(lane >= batch) {return;}
+                        const uint32_t off = packed[lane];
+                        if(lane_hits[lane] >= 0 && g_off >= 0) {
+                            const int hit_off = (int)((off >> 12) & 0xFFu);
+                            d_pairs_spec[g_off + hit_off] = walk.key(t, lane_hits[lane]);
                         }
-                        if(lane < batch && lane_nch[lane] >= 0) {
-                            int dst_pos = lane_nch[lane];
+                        if(lane_node[lane] >= 0) {
+                            int dst_pos = base + (int)(off & 0xFFFu);
                             const int at = lane_node[lane];
                             const int sib = walk.top[at].sib_rel;
                             for(int c = walk.top[at].next_rel; c >= 0 && c != sib; c = walk.top[c].sib_rel) {
@@ -1579,16 +1587,16 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                         const double reach = walk.max_test[t];
                         if(reach < 0.0) {return;}
                         const WalkScratch sh(team.team_scratch(0), SRM_WALK_SCRATCH_INTS);
-                        int *stk       = sh.data();
-                        int *lane_hits = stk + SRM_WALK_STK_CAP;
-                        int *lane_nch  = lane_hits + 64;
-                        int *lane_node = lane_nch + 64;
-                        int *meta      = lane_node + 64;
+                        int *stk          = sh.data();
+                        int *lane_hits    = stk + SRM_WALK_STK_CAP;
+                        uint32_t *packed  = reinterpret_cast<uint32_t *>(lane_hits + 64);
+                        int *lane_node    = reinterpret_cast<int *>(packed + 64);
+                        int *meta         = lane_node + 64;
                         const TopTreeWalkNode &src = walk.top[walk.leaves[t].node];
                         uint64_t *out_keys = d_pairs + d_offsets[t];
                         Kokkos::single(Kokkos::PerTeam(team), [&]() {
                             stk[0] = 0;
-                            meta[0] = 1; meta[1] = 0; meta[2] = 0; meta[3] = 0; meta[4] = 0; meta[5] = 0; meta[6] = 0; meta[7] = 0;
+                            meta[0] = 1; meta[1] = 0; meta[2] = 0; meta[3] = 0; meta[4] = 0; meta[5] = 0; meta[6] = 0; meta[7] = 0; meta[8] = 0;
                         });
                         team.team_barrier();
                         while(meta[0] > 0 && !meta[3] && !meta[5]) {
@@ -1600,66 +1608,81 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                             const int base = top - batch;
                             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, walk_team_size), [&](int lane) {
                                 lane_hits[lane] = -1;
-                                lane_nch[lane] = 0;
                                 lane_node[lane] = -1;
-                                if(lane >= batch) {return;}
-                                const int at = stk[base + lane];
-                                if(at < 0 || at >= walk.ntop) {lane_nch[lane] = -1; return;}
-                                const TopTreeWalkNode &dst = walk.top[at];
-                                const double half = (double) dst.half_enclose + src.half_len;
-                                const bool near = map_overlap(dst.center[0] - src.center[0], dst.center[1] - src.center[1],
-                                                              dst.center[2] - src.center[2], half, half, half, reach);
-                                if(!near) {return;}
-                                const int u = dst.leaf;
-                                if(u >= 0) {
-                                    if(walk.leaves[u].owner != walk.own_rank) {lane_hits[lane] = u;}
-                                } else {
-                                    int nch = 0;
-                                    int c = dst.next_rel;
-                                    const int sib = dst.sib_rel;
-                                    while(c >= 0 && c != sib) {
-                                        if(c >= walk.ntop || nch >= 16) {nch = -1; break;}
-                                        ++nch;
-                                        c = walk.top[c].sib_rel;
+                                uint32_t word = 0u;
+                                if(lane < batch) {
+                                    const int at = stk[base + lane];
+                                    if(at < 0 || at >= walk.ntop) {
+                                        word = (1u << 20);
+                                    } else {
+                                        const TopTreeWalkNode &dst = walk.top[at];
+                                        const double half = (double) dst.half_enclose + src.half_len;
+                                        const bool near = map_overlap(dst.center[0] - src.center[0], dst.center[1] - src.center[1],
+                                                                      dst.center[2] - src.center[2], half, half, half, reach);
+                                        if(near) {
+                                            const int u = dst.leaf;
+                                            if(u >= 0) {
+                                                if(walk.leaves[u].owner != walk.own_rank) {
+                                                    lane_hits[lane] = u;
+                                                    word = (1u << 12);
+                                                }
+                                            } else {
+                                                int nch = 0;
+                                                int c = dst.next_rel;
+                                                const int sib = dst.sib_rel;
+                                                while(c >= 0 && c != sib) {
+                                                    if(c >= walk.ntop || nch >= 16) {nch = -1; break;}
+                                                    ++nch;
+                                                    c = walk.top[c].sib_rel;
+                                                }
+                                                if(nch < 0) {
+                                                    word = (1u << 20);
+                                                } else if(nch > 0) {
+                                                    lane_node[lane] = at;
+                                                    word = (uint32_t) nch;
+                                                }
+                                            }
+                                        }
                                     }
-                                    lane_nch[lane] = nch;
-                                    if(nch > 0) {lane_node[lane] = at;}
                                 }
+                                packed[lane] = word;
+                            });
+                            team.team_barrier();
+                            Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, walk_team_size),
+                                                  [&](const int lane, uint32_t &upd, const bool final) {
+                                const uint32_t v = packed[lane];
+                                if(final) {
+                                    packed[lane] = upd;
+                                    if(lane == walk_team_size - 1) {meta[8] = (int)(upd + v);}
+                                }
+                                upd += v;
                             });
                             team.team_barrier();
                             Kokkos::single(Kokkos::PerTeam(team), [&]() {
                                 meta[2] += batch;
-                                if(meta[2] > walk.ntop) {meta[5] = 1; return;}
-                                int b_hits = 0, b_ch = 0;
-                                for(int k = 0; k < batch; ++k) {
-                                    if(lane_nch[k] < 0) {meta[5] = 1; return;}
-                                    if(lane_hits[k] >= 0) {++b_hits;}
-                                    b_ch += lane_nch[k];
-                                }
+                                const uint32_t tot = (uint32_t) meta[8];
+                                const int b_ch   = (int)(tot & 0xFFFu);
+                                const int b_hits = (int)((tot >> 12) & 0xFFu);
+                                const int b_err  = (int)((tot >> 20) & 0xFFu);
+                                if(meta[2] > walk.ntop || b_err > 0) {meta[5] = 1; return;}
                                 if(base + b_ch > SRM_WALK_STK_CAP) {meta[3] = 1; return;}
-                                int pos = base;
-                                for(int k = 0; k < batch; ++k) {
-                                    const int nc = lane_nch[k];
-                                    lane_nch[k] = (nc > 0) ? pos : -1;
-                                    pos += nc;
-                                }
-                                meta[0] = pos;
+                                meta[0] = base + b_ch;
                                 meta[6] = meta[1];
                                 meta[1] += b_hits;
                                 meta[7] = b_hits;
-                                int hpos = 0;
-                                for(int k = 0; k < batch; ++k) {
-                                    if(lane_hits[k] >= 0) {lane_hits[hpos++] = lane_hits[k];}
-                                }
                             });
                             team.team_barrier();
                             if(meta[3] || meta[5]) {break;}
                             const int w_off = meta[6];
-                            const int b_hits = meta[7];
                             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, walk_team_size), [&](int lane) {
-                                if(lane < b_hits) {out_keys[w_off + lane] = walk.key(t, lane_hits[lane]);}
-                                if(lane < batch && lane_nch[lane] >= 0) {
-                                    int dst_pos = lane_nch[lane];
+                                if(lane >= batch) {return;}
+                                const uint32_t off = packed[lane];
+                                if(lane_hits[lane] >= 0) {
+                                    const int hit_off = (int)((off >> 12) & 0xFFu);
+                                    out_keys[w_off + hit_off] = walk.key(t, lane_hits[lane]);
+                                }
+                                if(lane_node[lane] >= 0) {
+                                    int dst_pos = base + (int)(off & 0xFFFu);
                                     const int at = lane_node[lane];
                                     const int sib = walk.top[at].sib_rel;
                                     for(int c = walk.top[at].next_rel; c >= 0 && c != sib; c = walk.top[c].sib_rel) {

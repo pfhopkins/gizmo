@@ -2876,8 +2876,32 @@ void force_add_element_to_tree(int iparent, int ichild)
         return;
     }
 #endif
-    gpu_gravity_tree_ensure_host_aos("force_add_element_to_tree");   /* raises the parent chain's node records */
     int father = Father[iparent];
+    if(father < All.TreeNodeIndexBase || father >= All.TreeNodeIndexBase + MaxNodes)
+    {
+        static unsigned long long s_bad_father_prints = 0;
+        if(++s_bad_father_prints <= 5) {
+            printf("force_add_element_to_tree: task=%d parent=%d has out-of-range father=%d for child=%d; scheduling tree rebuild.\n",
+                   ThisTask, iparent, father, ichild);
+            fflush(stdout);
+        }
+        Father[ichild] = -1;
+        TreeReconstructFlag = 1;
+        ForceAddElementToTree_CallsSinceBuild++;
+        mode_b_host_tree_invalidate();
+        return;
+    }
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const int k_soa = gpu_gravity_tree_mirror_slot(father);
+    const bool mirror_only = gpu_gravity_tree_mirror_canonical()
+                          && soa && k_soa >= 0 && soa->hmax
+                          && soa->hmax_per_type && k_soa < soa->hmax_per_type_cap;
+    if(!mirror_only && !gpu_gravity_tree_ensure_host_aos("force_add_element_to_tree"))
+    {
+        Father[ichild] = -1;
+        mode_b_host_tree_invalidate();
+        return;
+    }
     int no = Nextnode[iparent];
     Nextnode[iparent] = ichild; // insert new particle into linked list
     Nextnode[ichild] = no; // order correctly
@@ -2889,26 +2913,41 @@ void force_add_element_to_tree(int iparent, int ichild)
        from the PARENT's radius and type, not the inserted child's: a spawned child's own band reaches the tree when it is
        next active (force_update_hmax) or at the next build. Known and accepted: measured on a FIRE galaxy run, no neighbour pair depended on the stale band
        (checks after 13 spawns, none locally or remotely); change this only if a missed pair is shown. */
-    MyFloat new_hmax = DMAX(Extnodes[father].hmax, (MyFloat) moment_gas_hmax_from_kernelradius(P[iparent].KernelRadius, All.MaxKernelRadius));
-    Extnodes[father].hmax = new_hmax;
-    /* Mode B per-type incremental update -- the band of the parent's type, as for the bound above. */
+    const MyFloat parent_hmax = (MyFloat) moment_gas_hmax_from_kernelradius(P[iparent].KernelRadius, All.MaxKernelRadius);
+    const int ptype = (int) P[iparent].Type;
+    const double htmp = force_hmax_per_type_particle_radius(iparent);
+    if(mirror_only)
     {
-        int ptype = (int)P[iparent].Type;
-        double htmp = force_hmax_per_type_particle_radius(iparent);
-        if(htmp > Extnodes[father].hmax_per_type[ptype]) {
-            Extnodes[father].hmax_per_type[ptype] = (MyFloat)htmp;
+        const MyFloat cur_hmax = (MyFloat) soa->hmax[k_soa];
+        const MyFloat new_hmax = DMAX(cur_hmax, parent_hmax);
+        soa->hmax[k_soa] = (MyGravFloat) new_hmax;
+        if(ptype >= 0 && ptype < 6)
+        {
+            MyFloat &hpt = soa->hmax_per_type[(size_t)k_soa * 6ULL + (size_t)ptype];
+            if(htmp > hpt) {hpt = (MyFloat) htmp;}
         }
+        /* Invalidate the host gravity shadow BEFORE mode_b_host_tree_on_insert so its
+         * internal grav_host_tree_sync_node(father) becomes a no-op instead of reading
+         * stale host AoS Nodes[]/Extnodes[] while the mirror is canonical. */
+        grav_host_tree_invalidate();
         mode_b_host_tree_on_insert(iparent, ichild, no, father, ptype, htmp, (double) new_hmax);
     }
-    /* Keep SoA walk-mirror coherent with the AoS Extnodes
-     * change above.  hmax is read by the walk's opening criteria (vmax was
-     * mirrored by the chain raise above).  Indexing matches the local-or-foreign convention from gpu_force_drift_nodes:
-     * SoA slot k = father - All.TreeNodeIndexBase for both local nodes (k < MaxNodes) and
-     * foreign nodes (MaxNodes <= k < MaxNodes + AllocatedForeignNodes) -- bounded by the mirror
-     * that exists, not by the index range it sits in. */
+    else
     {
-        struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-        const int k_soa = gpu_gravity_tree_mirror_slot(father);
+        MyFloat new_hmax = DMAX(Extnodes[father].hmax, parent_hmax);
+        Extnodes[father].hmax = new_hmax;
+        /* Mode B per-type incremental update -- the band of the parent's type, as for the bound above. */
+        if(ptype >= 0 && ptype < 6 && htmp > Extnodes[father].hmax_per_type[ptype])
+        {
+            Extnodes[father].hmax_per_type[ptype] = (MyFloat) htmp;
+        }
+        mode_b_host_tree_on_insert(iparent, ichild, no, father, ptype, htmp, (double) new_hmax);
+        /* Keep SoA walk-mirror coherent with the AoS Extnodes
+         * change above.  hmax is read by the walk's opening criteria (vmax was
+         * mirrored by the chain raise above).  Indexing matches the local-or-foreign convention from gpu_force_drift_nodes:
+         * SoA slot k = father - All.TreeNodeIndexBase for both local nodes (k < MaxNodes) and
+         * foreign nodes (MaxNodes <= k < MaxNodes + AllocatedForeignNodes) -- bounded by the mirror
+         * that exists, not by the index range it sits in. */
         if(soa && k_soa >= 0) {
             if(soa->hmax) {soa->hmax[k_soa] = (MyGravFloat) new_hmax;}
             if(soa->hmax_per_type && k_soa < soa->hmax_per_type_cap) {

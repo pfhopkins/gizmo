@@ -357,7 +357,7 @@ struct LetDirectInstallPool {
     }
 };
 
-LetDirectInstallPool let_direct_install_pool, pseudo_top_pool;
+LetDirectInstallPool let_direct_install_pool, pseudo_top_pool, let_patch_pool;
 
 struct LetScratchBorrow {
     LetDirectInstallPool &pool;
@@ -2742,7 +2742,8 @@ extern "C" int gpu_let_install_ring_trim_if_idle(void)
         && (g_let_soa_async.arena_dev.base || g_let_soa_async.arena_pin.base);
     const bool direct_can_trim = !let_direct_install_pool.busy && let_direct_install_pool.data;
     const bool pseudo_can_trim = !pseudo_top_pool.busy && pseudo_top_pool.data;
-    if(!ring_can_trim && !async_can_trim && !direct_can_trim && !pseudo_can_trim) {return trimmed;}
+    const bool patch_can_trim  = !let_patch_pool.busy && let_patch_pool.data;
+    if(!ring_can_trim && !async_can_trim && !direct_can_trim && !pseudo_can_trim && !patch_can_trim) {return trimmed;}
     try {
         Kokkos::DefaultExecutionSpace().fence(g_let_ring_fence_lbl);
     } catch(...) {
@@ -2759,6 +2760,7 @@ extern "C" int gpu_let_install_ring_trim_if_idle(void)
     }
     if(direct_can_trim) {let_direct_install_pool.release(); trimmed = 1;}
     if(pseudo_can_trim) {pseudo_top_pool.release(); trimmed = 1;}
+    if(patch_can_trim)  {let_patch_pool.release(); trimmed = 1;}
     return trimmed;
 }
 
@@ -2770,6 +2772,7 @@ extern "C" void gpu_let_install_ring_release(void)
     topnode_resum_pool_release_();
     let_direct_install_pool.release();
     pseudo_top_pool.release();
+    let_patch_pool.release();
     g_let_ring.closed = 1;
     let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
     for(LetSoaAsyncSlot &s : g_let_soa_async.slots) {
@@ -3074,6 +3077,304 @@ extern "C" int gpu_let_install_soa_async_remote_ids_from_host(int slot0, const i
         return 1;
     }
     return 0;
+}
+
+extern "C" int gpu_let_soa_async_remote_id_cap(void)
+{
+    return (g_let_soa_async.d_foreign_remote_id && g_let_soa_async.foreign_remote_id_cap > 0)
+        ? g_let_soa_async.foreign_remote_id_cap : 0;
+}
+
+extern "C" int gpu_let_patch_inspect_shortfalls(const int *local_nodes, int n_local, int remote_ids_on_host,
+                                                struct GpuLetPatchShortfallInfo *out_info)
+{
+    if(n_local <= 0) {return 0;}
+    if(!local_nodes || !out_info || let_patch_pool.busy) {return 1;}
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const int soa_cap = gpu_gravity_tree_capacity();
+    if(!soa || !soa->bitflags || !soa->sibling || soa_cap <= 0) {return 1;}
+
+    const auto m = *soa;
+    const int tree_base = gizmo_host_all_ptr()->TreeNodeIndexBase;
+    const int max_nodes = MaxNodes;
+    const int n_local_nodes = Numnodestree;
+    const int n_foreign = Numforeignnodes;
+    const int *d_rid = g_let_soa_async.d_foreign_remote_id;
+    const int d_rid_cap = d_rid ? g_let_soa_async.foreign_remote_id_cap : 0;
+
+    LetScratchBorrow borrow(let_patch_pool);
+    LetScratchLayout layout;
+    const size_t nodes_off = layout.add<int>((size_t) n_local);
+    const size_t info_off  = layout.add<GpuLetPatchShortfallInfo>((size_t) n_local);
+    try {
+        if(!let_patch_pool.reserve(layout.bytes, "let_patch_inspect", false)) {return 1;}
+        int *d_nodes = reinterpret_cast<int *>(let_patch_pool.data + nodes_off);
+        GpuLetPatchShortfallInfo *d_info = reinterpret_cast<GpuLetPatchShortfallInfo *>(let_patch_pool.data + info_off);
+        if(!gizmo_gpu_copy_to_device_staged(d_nodes, local_nodes, (size_t) n_local * sizeof(int))) {return 1;}
+        Kokkos::parallel_for("let_patch_inspect_shortfalls", n_local, KOKKOS_LAMBDA(int i) {
+            GpuLetPatchShortfallInfo info;
+            info.bitflags = 0u;
+            info.sibling = -1;
+            info.foreign_leaf_tag = -1;
+            info.remote_id = INT_MIN;
+            info.valid = 0;
+            const int no = d_nodes[i];
+            if(no >= tree_base + max_nodes && no < tree_base + max_nodes + n_foreign) {
+                const int foff = no - (tree_base + max_nodes);
+                const int k = max_nodes + foff;
+                if(k >= 0 && k < soa_cap && m.foreign_leaf_tag && foff >= 0 && foff < m.foreign_leaf_cap) {
+                    info.bitflags = m.bitflags[k];
+                    info.sibling = m.sibling[k];
+                    info.foreign_leaf_tag = m.foreign_leaf_tag[foff];
+                    info.remote_id = (!remote_ids_on_host && d_rid && foff < d_rid_cap) ? d_rid[foff] : INT_MIN;
+                    info.valid = 1;
+                }
+            } else if(no >= tree_base && no < tree_base + n_local_nodes) {
+                const int k = no - tree_base;
+                if(k >= 0 && k < soa_cap) {
+                    info.bitflags = m.bitflags[k];
+                    info.sibling = m.sibling[k];
+                    info.valid = 1;
+                }
+            }
+            d_info[i] = info;
+        });
+        Kokkos::fence("let_patch_inspect_shortfalls");
+        return gizmo_gpu_check_last_error("let_patch_inspect_shortfalls", n_local) != 0
+            || !gizmo_gpu_copy_from_device_staged(out_info, d_info, (size_t) n_local * sizeof(GpuLetPatchShortfallInfo));
+    } catch(...) {
+        try {Kokkos::fence("let_patch_inspect_recover");} catch(...) {}
+        return 1;
+    }
+}
+
+extern "C" int gpu_let_patch_gather_parents(const int *parent_nos, int n_parents,
+                                            struct GpuLetPatchParentInfo *out_parents)
+{
+    if(n_parents <= 0) {return 0;}
+    if(!parent_nos || !out_parents || let_patch_pool.busy) {return 1;}
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const int soa_cap = gpu_gravity_tree_capacity();
+    if(!soa || !soa->sibling || !soa->nextnode || !soa->suns_backup
+       || Numnodestree <= 0 || Numnodestree > soa_cap || Numnodestree > soa->hmax_per_type_cap) {return 1;}
+
+    const auto m = *soa;
+    const int tree_base = gizmo_host_all_ptr()->TreeNodeIndexBase;
+    const int n_local_nodes = Numnodestree;
+
+    LetScratchBorrow borrow(let_patch_pool);
+    LetScratchLayout layout;
+    const size_t nos_off = layout.add<int>((size_t) n_parents);
+    const size_t out_off = layout.add<GpuLetPatchParentInfo>((size_t) n_parents);
+    try {
+        if(!let_patch_pool.reserve(layout.bytes, "let_patch_parents", false)) {return 1;}
+        int *d_nos = reinterpret_cast<int *>(let_patch_pool.data + nos_off);
+        GpuLetPatchParentInfo *d_out = reinterpret_cast<GpuLetPatchParentInfo *>(let_patch_pool.data + out_off);
+        if(!gizmo_gpu_copy_to_device_staged(d_nos, parent_nos, (size_t) n_parents * sizeof(int))) {return 1;}
+        Kokkos::parallel_for("let_patch_gather_parents", n_parents, KOKKOS_LAMBDA(int i) {
+            GpuLetPatchParentInfo p;
+            p.sibling = -1;
+            p.nextnode = -1;
+            for(int s = 0; s < 8; ++s) {p.suns[s] = -1;}
+            p.valid = 0;
+            const int no = d_nos[i];
+            const int k = no - tree_base;
+            if(k >= 0 && k < n_local_nodes) {
+                p.sibling = m.sibling[k];
+                p.nextnode = m.nextnode[k];
+                const int *suns = m.suns_backup + (size_t) k * 8ULL;
+                for(int s = 0; s < 8; ++s) {p.suns[s] = suns[s];}
+                p.valid = 1;
+            }
+            d_out[i] = p;
+        });
+        Kokkos::fence("let_patch_gather_parents");
+        return gizmo_gpu_check_last_error("let_patch_gather_parents", n_parents) != 0
+            || !gizmo_gpu_copy_from_device_staged(out_parents, d_out, (size_t) n_parents * sizeof(GpuLetPatchParentInfo));
+    } catch(...) {
+        try {Kokkos::fence("let_patch_parents_recover");} catch(...) {}
+        return 1;
+    }
+}
+
+extern "C" int gpu_let_patch_gather_nodes(const int *node_nos, int n_nodes,
+                                          struct NODE *out_nodes, struct extNODE *out_ext, int *out_valid)
+{
+    if(n_nodes <= 0) {return 0;}
+    if(!node_nos || !out_nodes || !out_ext || !out_valid || let_patch_pool.busy) {return 1;}
+    if(!gpu_gravity_tree_mirror_canonical()) {return 1;}
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const int soa_cap = gpu_gravity_tree_capacity();
+    if(!soa || !soa->center || !soa->len || !soa->sibling || !soa->nextnode || !soa->father
+       || Numnodestree <= 0 || Numnodestree > soa_cap || Numnodestree > soa->hmax_per_type_cap) {return 1;}
+
+    const auto m = *soa;
+    const int tree_base = gizmo_host_all_ptr()->TreeNodeIndexBase;
+    const int n_local_nodes = Numnodestree;
+    const integertime ti_cur = gizmo_host_all_ptr()->Ti_Current;
+    const int glob_flag = GlobFlag;
+
+    LetScratchBorrow borrow(let_patch_pool);
+    LetScratchLayout layout;
+    const size_t nos_off   = layout.add<int>((size_t) n_nodes);
+    const size_t nodes_off = layout.add<NODE>((size_t) n_nodes);
+    const size_t ext_off   = layout.add<extNODE>((size_t) n_nodes);
+    const size_t valid_off = layout.add<int>((size_t) n_nodes);
+    try {
+        if(!let_patch_pool.reserve(layout.bytes, "let_patch_nodes", false)) {return 1;}
+        int *d_nos       = reinterpret_cast<int *>(let_patch_pool.data + nos_off);
+        NODE *d_nodes    = reinterpret_cast<NODE *>(let_patch_pool.data + nodes_off);
+        extNODE *d_ext   = reinterpret_cast<extNODE *>(let_patch_pool.data + ext_off);
+        int *d_valid     = reinterpret_cast<int *>(let_patch_pool.data + valid_off);
+        if(!gizmo_gpu_copy_to_device_staged(d_nos, node_nos, (size_t) n_nodes * sizeof(int))) {return 1;}
+        Kokkos::parallel_for("let_patch_gather_nodes", n_nodes, KOKKOS_LAMBDA(int i) {
+            const int no = d_nos[i];
+            const int k = no - tree_base;
+            if(k >= 0 && k < n_local_nodes) {
+                memset(&d_nodes[i], 0, sizeof(NODE));
+                memset(&d_ext[i], 0, sizeof(extNODE));
+                gpu_tree_soa_pack_aos_node(m, d_nodes[i], d_ext[i], k, ti_cur, glob_flag, true);
+                d_valid[i] = 1;
+            } else {
+                d_valid[i] = 0;
+            }
+        });
+        Kokkos::fence("let_patch_gather_nodes");
+        if(gizmo_gpu_check_last_error("let_patch_gather_nodes", n_nodes) != 0) {return 1;}
+        return !(gizmo_gpu_copy_from_device_staged(out_nodes, d_nodes, (size_t) n_nodes * sizeof(NODE))
+              && gizmo_gpu_copy_from_device_staged(out_ext, d_ext, (size_t) n_nodes * sizeof(extNODE))
+              && gizmo_gpu_copy_from_device_staged(out_valid, d_valid, (size_t) n_nodes * sizeof(int)));
+    } catch(...) {
+        try {Kokkos::fence("let_patch_nodes_recover");} catch(...) {}
+        return 1;
+    }
+}
+
+static size_t let_patch_install_layout_(int n_wires, int n_parents,
+                                        size_t *idx_off_out, size_t *wire_off_out, size_t *par_off_out)
+{
+    LetScratchLayout layout;
+    const size_t idx_off  = layout.add<int>((size_t)(n_wires > 0 ? n_wires : 1));
+    const size_t wire_off = layout.add<LETNodeWire>((size_t)(n_wires > 0 ? n_wires : 1));
+    const size_t par_off  = layout.add<GpuLetPatchParentOp>((size_t)(n_parents > 0 ? n_parents : 1));
+    if(idx_off_out)  {*idx_off_out = idx_off;}
+    if(wire_off_out) {*wire_off_out = wire_off;}
+    if(par_off_out)  {*par_off_out = par_off;}
+    return layout.bytes;
+}
+
+extern "C" int gpu_let_patch_install_supported(void)
+{
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    return (soa && soa->center && soa->nextnode && soa->bitflags && soa->foreign_leaf_tag
+            && gpu_gravity_tree_capacity() > 0) ? 1 : 0;
+}
+
+extern "C" int gpu_let_patch_install_begin_reserve(int n_wires, int n_parents)
+{
+    if(n_wires <= 0 && n_parents <= 0) {return 1;}
+    if(let_patch_pool.busy || !gpu_let_patch_install_supported()) {return 0;}
+    const size_t bytes = let_patch_install_layout_(n_wires, n_parents, nullptr, nullptr, nullptr);
+    try {
+        if(!let_patch_pool.reserve(bytes, "let_patch_install", true)) {return 0;}
+    } catch(...) {
+        return 0;
+    }
+    let_patch_pool.busy = true;
+    return 1;
+}
+
+extern "C" void gpu_let_patch_install_end_reserve(void)
+{
+    let_patch_pool.busy = false;
+}
+
+extern "C" int gpu_let_patch_install_soa(const int *wire_abs_idx, const struct LETNodeWire *wires, int n_wires,
+                                         const struct GpuLetPatchParentOp *parents, int n_parents,
+                                         int write_dev_remote_ids)
+{
+    if(n_wires <= 0 && n_parents <= 0) {return 0;}
+    size_t idx_off = 0, wire_off = 0, par_off = 0;
+    const size_t bytes = let_patch_install_layout_(n_wires, n_parents, &idx_off, &wire_off, &par_off);
+    if(!let_patch_pool.busy || !let_patch_pool.data || let_patch_pool.capacity < bytes) {return 1;}
+    if(!gpu_let_patch_install_supported()) {return 1;}
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const int soa_cap = gpu_gravity_tree_capacity();
+    if((n_wires > 0 && (!wire_abs_idx || !wires)) || (n_parents > 0 && !parents)) {return 1;}
+
+    const int tree_base = gizmo_host_all_ptr()->TreeNodeIndexBase;
+    const int max_nodes = MaxNodes;
+    int *d_rid = g_let_soa_async.d_foreign_remote_id;
+    const int d_rid_cap = d_rid ? g_let_soa_async.foreign_remote_id_cap : 0;
+    if(write_dev_remote_ids && n_wires > 0 && !d_rid) {return 1;}
+
+    /* Validate all destination bounds before launching any mutating kernel. */
+    for(int i = 0; i < n_wires; ++i) {
+        const int abs_idx = wire_abs_idx[i];
+        const int k = abs_idx - tree_base;
+        const int foff = abs_idx - (tree_base + max_nodes);
+        if(k < max_nodes || k >= soa_cap || foff < 0 || foff >= soa->foreign_leaf_cap) {return 1;}
+        if(write_dev_remote_ids && foff >= d_rid_cap) {return 1;}
+    }
+    for(int j = 0; j < n_parents; ++j) {
+        const int no = parents[j].foreign_no;
+        const int k = no - tree_base;
+        if(k < 0 || k >= soa_cap) {return 1;}
+        if(!parents[j].is_topleaf) {
+            const int foff = no - (tree_base + max_nodes);
+            if(foff < 0 || foff >= soa->foreign_leaf_cap) {return 1;}
+        }
+    }
+
+    const auto m = *soa;
+    int *d_idx = reinterpret_cast<int *>(let_patch_pool.data + idx_off);
+    LETNodeWire *d_wires = reinterpret_cast<LETNodeWire *>(let_patch_pool.data + wire_off);
+    GpuLetPatchParentOp *d_parents = reinterpret_cast<GpuLetPatchParentOp *>(let_patch_pool.data + par_off);
+    try {
+        struct gizmo_gpu_copy_region uploads[3];
+        int nu = 0;
+        if(n_wires > 0) {
+            uploads[nu++] = {d_idx, wire_abs_idx, (size_t) n_wires * sizeof(int)};
+            uploads[nu++] = {d_wires, wires, (size_t) n_wires * sizeof(LETNodeWire)};
+        }
+        if(n_parents > 0) {
+            uploads[nu++] = {d_parents, parents, (size_t) n_parents * sizeof(GpuLetPatchParentOp)};
+        }
+        if(nu > 0 && !gizmo_gpu_copy_to_device_staged_batch(uploads, nu)) {return 1;}
+
+        Kokkos::DefaultExecutionSpace ex;
+        if(n_wires > 0) {
+            Kokkos::parallel_for("let_patch_install_wires", Kokkos::RangePolicy<>(ex, 0, n_wires),
+                                 KOKKOS_LAMBDA(int i) {
+                const int abs_idx = d_idx[i];
+                const LETNodeWire &rec = d_wires[i];
+                struct gpu_gravity_tree_soa_t mv = m;
+                mirror_put_imported_node(&mv, abs_idx, &rec, tree_base, max_nodes);
+                if(write_dev_remote_ids) {
+                    d_rid[abs_idx - (tree_base + max_nodes)] = rec.remote_id;
+                }
+            });
+        }
+        if(n_parents > 0) {
+            Kokkos::parallel_for("let_patch_install_parents", Kokkos::RangePolicy<>(ex, 0, n_parents),
+                                 KOKKOS_LAMBDA(int j) {
+                const GpuLetPatchParentOp op = d_parents[j];
+                const int k = op.foreign_no - tree_base;
+                m.nextnode[k] = op.new_nextnode;
+                if(op.is_topleaf) {
+                    m.bitflags[k] &= ~(1u << BITFLAG_SUBTREE_NOT_IMPORTED);
+                } else {
+                    const int foff = op.foreign_no - (tree_base + max_nodes);
+                    m.foreign_leaf_tag[foff] = LET_LEAF_TAG_NODE;
+                }
+            });
+        }
+        ex.fence("let_patch_install_soa");
+        return gizmo_gpu_check_last_error("let_patch_install_soa", n_wires + n_parents) != 0;
+    } catch(...) {
+        try {Kokkos::fence("let_patch_install_soa_recover");} catch(...) {}
+        return 1;
+    }
 }
 
 extern "C" int gpu_let_install_soa_async_begin(const unsigned char *recv_buf, size_t recv_bytes,
