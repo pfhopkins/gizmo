@@ -8,6 +8,7 @@
  * ============================================================================ */
 
 #include <Kokkos_Core.hpp>
+#include <mpi.h>
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
