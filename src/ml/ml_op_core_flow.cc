@@ -1537,7 +1537,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
     /* Reset Engine 1 & Engine 2 cleanly so cf_kin_3d & cf_thermo_3d register independently of prior unit suites */
     ml_deploy_reset();
     ml_engine_finalize();
-    ml_engine_init(0, 1);
+    ml_engine_init();
     g_cf_ctx.op_kin    = -1;
     g_cf_ctx.op_thermo = -1;
     for(int p = 0; p < ML_CF_MAX_POCKETS; p++) {g_cf_ctx.cal[p] = MlCfCalSnap{};}

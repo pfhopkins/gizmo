@@ -1027,7 +1027,7 @@ static bool self_test_multipocket(MPI_Comm comm)
         /* Reset Engine 1 & Engine 2 cleanly for isolated K=3 multi-pocket unit suite */
         ml_deploy_reset();
         ml_engine_finalize();
-        ml_engine_init(0, 1);
+        ml_engine_init();
 
         MlOperatorSpec sp{};
         std::snprintf(sp.name, sizeof(sp.name), "ss_mp_unit_op");

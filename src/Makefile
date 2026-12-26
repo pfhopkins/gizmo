@@ -1370,7 +1370,7 @@ ifeq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 $(error ML_SUPERSTEP requires ML_NEURAL_POTENTIAL)
 endif
 GPU_OBJS += ml/ml_superstep.o ml/ml_op_orbital_disk.o ml/ml_op_core_flow.o
-INCL     += ml/ml_superstep.h ml/ml_op_core_flow.h ml/ml_superstep_multipocket.h
+INCL     += ml/ml_superstep.h
 endif
 
 # classical shared softened-field spatial patches (GRAVITY_SHARED_FIELD_PATCHES or GRAVITY_NBODY_ACCELERATION)
