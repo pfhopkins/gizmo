@@ -1611,11 +1611,15 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
         if(g_cf_ctx.ws.ensure((size_t)N_ROT)) {
             MlCfGridParams gp0 = ml_cf_build_grid_and_upload(g_cf_ctx.ws, base, m0);
             ml_cf_compute_ngb_summaries_dev(g_cf_ctx.ws, N_ROT, gp0, m0);
+            Kokkos::fence();
             auto h_ngb0 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_cf_ctx.ws.d_ngb);
+            std::vector<MlCfNgbSummary> ngb0_copy((size_t)N_ROT);
+            for(int i = 0; i < N_ROT; i++) {ngb0_copy[(size_t)i] = h_ngb0(i);}
             MlCfScales sc0 = ml_cf_compute_scales(base, m0);
 
             MlCfGridParams gp1 = ml_cf_build_grid_and_upload(g_cf_ctx.ws, rot, m1);
             ml_cf_compute_ngb_summaries_dev(g_cf_ctx.ws, N_ROT, gp1, m1);
+            Kokkos::fence();
             auto h_ngb1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_cf_ctx.ws.d_ngb);
             MlCfScales sc1 = ml_cf_compute_scales(rot, m1);
 
@@ -1623,7 +1627,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 double e10[3], e20[3], e30[3], sx0, sv0, fk0[ML_CF_KIN_IN], ft0[ML_CF_TH_IN];
                 double e11[3], e21[3], e31[3], sx1, sv1, fk1[ML_CF_KIN_IN], ft1[ML_CF_TH_IN];
                 int rk0 = 0, rk1 = 0;
-                ml_cf_build_features_dev(base[(size_t)i], h_ngb0(i), m0, sc0, 0.05, e10, e20, e30, rk0, sx0, sv0, fk0, ft0);
+                ml_cf_build_features_dev(base[(size_t)i], ngb0_copy[(size_t)i], m0, sc0, 0.05, e10, e20, e30, rk0, sx0, sv0, fk0, ft0);
                 ml_cf_build_features_dev(rot[(size_t)i],  h_ngb1(i), m1, sc1, 0.05, e11, e21, e31, rk1, sx1, sv1, fk1, ft1);
                 if(rk0 != rk1) {ok = 0;}
                 for(int f = 0; f < ML_CF_KIN_IN; f++) {max_rot_err = std::max(max_rot_err, std::fabs(fk0[f] - fk1[f]));}
