@@ -217,6 +217,94 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
     return ev_idx;
 }
 
+/* Serialize / restore slot-independent cohort-lifetime energy-drift budgets AND per-slot calibration
+ * cohort bindings across restart (GMLB v2 trailer; standalone-safe, zero P[]/All dependency). */
+static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
+{
+    out.clear();
+    auto push_raw = [&](const void *p, size_t n) {
+        const uint8_t *b = static_cast<const uint8_t *>(p);
+        out.insert(out.end(), b, b + n);
+    };
+    const uint32_t ver = 2u;
+    const uint32_t n_budgets = (uint32_t)std::min(g_cf_cohort_budgets.size(), ML_CF_MAX_COHORT_BUDGETS);
+    const uint32_t n_slots   = (uint32_t)ML_CF_MAX_POCKETS;
+    push_raw(&ver, sizeof(ver));
+    push_raw(&n_budgets, sizeof(n_budgets));
+    push_raw(&n_slots, sizeof(n_slots));
+    for(uint32_t b = 0u; b < n_budgets; b++) {
+        const CfCohortBudget &cb = g_cf_cohort_budgets[b];
+        const uint32_t hr = cb.headroom_recal_used ? 1u : 0u;
+        const uint32_t nk = (uint32_t)cb.keys.size();
+        push_raw(&cb.cum_abs_alpha, sizeof(double));
+        push_raw(&cb.cum_signed_alpha, sizeof(double));
+        push_raw(&cb.cum_sq_alpha, sizeof(double));
+        push_raw(&cb.alpha_budget_ti, sizeof(int64_t));
+        push_raw(&hr, sizeof(hr));
+        push_raw(&nk, sizeof(nk));
+        if(nk > 0u) {push_raw(cb.keys.data(), (size_t)nk * sizeof(MlParticleKey));}
+    }
+    for(uint32_t r = 0u; r < n_slots; r++) {
+        const CfPocketCtx &pc = g_cf_pockets[r];
+        const uint32_t nck = (uint32_t)pc.cal_cohort_keys.size();
+        push_raw(&pc.cal_epoch, sizeof(uint64_t));
+        push_raw(&nck, sizeof(nck));
+        if(nck > 0u) {push_raw(pc.cal_cohort_keys.data(), (size_t)nck * sizeof(MlParticleKey));}
+    }
+    return true;
+}
+
+static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
+{
+    if(!data || len < 3u * sizeof(uint32_t)) {return false;}
+    size_t off = 0u;
+    auto pop_raw = [&](void *dst, size_t n) -> bool {
+        if(off + n > len) {return false;}
+        std::memcpy(dst, data + off, n);
+        off += n;
+        return true;
+    };
+    uint32_t ver = 0u, n_budgets = 0u, n_slots = 0u;
+    if(!pop_raw(&ver, sizeof(ver)) || !pop_raw(&n_budgets, sizeof(n_budgets)) || !pop_raw(&n_slots, sizeof(n_slots))) {
+        return false;
+    }
+    if(ver != 2u || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
+        return false;
+    }
+    std::vector<CfCohortBudget> tmp_b(n_budgets);
+    for(uint32_t b = 0u; b < n_budgets; b++) {
+        uint32_t hr = 0u, nk = 0u;
+        if(!pop_raw(&tmp_b[b].cum_abs_alpha, sizeof(double)) ||
+           !pop_raw(&tmp_b[b].cum_signed_alpha, sizeof(double)) ||
+           !pop_raw(&tmp_b[b].cum_sq_alpha, sizeof(double)) ||
+           !pop_raw(&tmp_b[b].alpha_budget_ti, sizeof(int64_t)) ||
+           !pop_raw(&hr, sizeof(hr)) || !pop_raw(&nk, sizeof(nk))) {return false;}
+        if(!std::isfinite(tmp_b[b].cum_abs_alpha) || !std::isfinite(tmp_b[b].cum_signed_alpha) ||
+           !std::isfinite(tmp_b[b].cum_sq_alpha) || tmp_b[b].cum_abs_alpha < 0.0 ||
+           tmp_b[b].cum_sq_alpha < 0.0 || nk > (uint32_t)ML_CF_MAX_MEMBERS) {return false;}
+        tmp_b[b].headroom_recal_used = (hr != 0u);
+        tmp_b[b].keys.resize(nk);
+        if(nk > 0u && !pop_raw(tmp_b[b].keys.data(), (size_t)nk * sizeof(MlParticleKey))) {return false;}
+    }
+    struct SlotCalRest { uint64_t ep = 1ULL; std::vector<MlParticleKey> keys; };
+    std::vector<SlotCalRest> tmp_c(n_slots);
+    for(uint32_t r = 0u; r < n_slots; r++) {
+        uint32_t nck = 0u;
+        if(!pop_raw(&tmp_c[r].ep, sizeof(uint64_t)) || !pop_raw(&nck, sizeof(nck))) {return false;}
+        if(nck > (uint32_t)ML_CF_MAX_MEMBERS) {return false;}
+        tmp_c[r].keys.resize(nck);
+        if(nck > 0u && !pop_raw(tmp_c[r].keys.data(), (size_t)nck * sizeof(MlParticleKey))) {return false;}
+    }
+    if(off != len) {return false;}
+    g_cf_cohort_budgets = std::move(tmp_b);
+    for(uint32_t r = 0u; r < n_slots; r++) {
+        g_cf_pockets[r].cal_epoch         = tmp_c[r].ep;
+        g_cf_pockets[r].cal_cohort_keys   = std::move(tmp_c[r].keys);
+        g_cf_pockets[r].active_budget_idx = -1;
+    }
+    return true;
+}
+
 /* Typed rejection reason for cf_alpha_budget_check():
  * - CF_ALPHA_LIFETIME_LOCKED: recalibration suppressed. Committed |cum_signed_alpha| >= 0.90*cap blocks
  *   all further attempts until cohort turnover (< 50% key overlap); after headroom_recal_used is set,
@@ -2953,94 +3041,6 @@ static void cf_reconcile_closing_boundary_fluxes(void)
         pc.rec_bndry_indices.clear();
         pc.rec_bndry_keys.clear();
     }
-}
-
-/* Serialize / restore slot-independent cohort-lifetime energy-drift budgets AND per-slot calibration
- * cohort bindings across restart (GMLB v2 trailer). */
-static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
-{
-    out.clear();
-    auto push_raw = [&](const void *p, size_t n) {
-        const uint8_t *b = static_cast<const uint8_t *>(p);
-        out.insert(out.end(), b, b + n);
-    };
-    const uint32_t ver = 2u;
-    const uint32_t n_budgets = (uint32_t)std::min(g_cf_cohort_budgets.size(), ML_CF_MAX_COHORT_BUDGETS);
-    const uint32_t n_slots   = (uint32_t)ML_CF_MAX_POCKETS;
-    push_raw(&ver, sizeof(ver));
-    push_raw(&n_budgets, sizeof(n_budgets));
-    push_raw(&n_slots, sizeof(n_slots));
-    for(uint32_t b = 0u; b < n_budgets; b++) {
-        const CfCohortBudget &cb = g_cf_cohort_budgets[b];
-        const uint32_t hr = cb.headroom_recal_used ? 1u : 0u;
-        const uint32_t nk = (uint32_t)cb.keys.size();
-        push_raw(&cb.cum_abs_alpha, sizeof(double));
-        push_raw(&cb.cum_signed_alpha, sizeof(double));
-        push_raw(&cb.cum_sq_alpha, sizeof(double));
-        push_raw(&cb.alpha_budget_ti, sizeof(int64_t));
-        push_raw(&hr, sizeof(hr));
-        push_raw(&nk, sizeof(nk));
-        if(nk > 0u) {push_raw(cb.keys.data(), (size_t)nk * sizeof(MlParticleKey));}
-    }
-    for(uint32_t r = 0u; r < n_slots; r++) {
-        const CfPocketCtx &pc = g_cf_pockets[r];
-        const uint32_t nck = (uint32_t)pc.cal_cohort_keys.size();
-        push_raw(&pc.cal_epoch, sizeof(uint64_t));
-        push_raw(&nck, sizeof(nck));
-        if(nck > 0u) {push_raw(pc.cal_cohort_keys.data(), (size_t)nck * sizeof(MlParticleKey));}
-    }
-    return true;
-}
-
-static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
-{
-    if(!data || len < 3u * sizeof(uint32_t)) {return false;}
-    size_t off = 0u;
-    auto pop_raw = [&](void *dst, size_t n) -> bool {
-        if(off + n > len) {return false;}
-        std::memcpy(dst, data + off, n);
-        off += n;
-        return true;
-    };
-    uint32_t ver = 0u, n_budgets = 0u, n_slots = 0u;
-    if(!pop_raw(&ver, sizeof(ver)) || !pop_raw(&n_budgets, sizeof(n_budgets)) || !pop_raw(&n_slots, sizeof(n_slots))) {
-        return false;
-    }
-    if(ver != 2u || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
-        return false;
-    }
-    std::vector<CfCohortBudget> tmp_b(n_budgets);
-    for(uint32_t b = 0u; b < n_budgets; b++) {
-        uint32_t hr = 0u, nk = 0u;
-        if(!pop_raw(&tmp_b[b].cum_abs_alpha, sizeof(double)) ||
-           !pop_raw(&tmp_b[b].cum_signed_alpha, sizeof(double)) ||
-           !pop_raw(&tmp_b[b].cum_sq_alpha, sizeof(double)) ||
-           !pop_raw(&tmp_b[b].alpha_budget_ti, sizeof(int64_t)) ||
-           !pop_raw(&hr, sizeof(hr)) || !pop_raw(&nk, sizeof(nk))) {return false;}
-        if(!std::isfinite(tmp_b[b].cum_abs_alpha) || !std::isfinite(tmp_b[b].cum_signed_alpha) ||
-           !std::isfinite(tmp_b[b].cum_sq_alpha) || tmp_b[b].cum_abs_alpha < 0.0 ||
-           tmp_b[b].cum_sq_alpha < 0.0 || nk > (uint32_t)ML_CF_MAX_MEMBERS) {return false;}
-        tmp_b[b].headroom_recal_used = (hr != 0u);
-        tmp_b[b].keys.resize(nk);
-        if(nk > 0u && !pop_raw(tmp_b[b].keys.data(), (size_t)nk * sizeof(MlParticleKey))) {return false;}
-    }
-    struct SlotCalRest { uint64_t ep = 1ULL; std::vector<MlParticleKey> keys; };
-    std::vector<SlotCalRest> tmp_c(n_slots);
-    for(uint32_t r = 0u; r < n_slots; r++) {
-        uint32_t nck = 0u;
-        if(!pop_raw(&tmp_c[r].ep, sizeof(uint64_t)) || !pop_raw(&nck, sizeof(nck))) {return false;}
-        if(nck > (uint32_t)ML_CF_MAX_MEMBERS) {return false;}
-        tmp_c[r].keys.resize(nck);
-        if(nck > 0u && !pop_raw(tmp_c[r].keys.data(), (size_t)nck * sizeof(MlParticleKey))) {return false;}
-    }
-    if(off != len) {return false;}
-    g_cf_cohort_budgets = std::move(tmp_b);
-    for(uint32_t r = 0u; r < n_slots; r++) {
-        g_cf_pockets[r].cal_epoch         = tmp_c[r].ep;
-        g_cf_pockets[r].cal_cohort_keys   = std::move(tmp_c[r].keys);
-        g_cf_pockets[r].active_budget_idx = -1;
-    }
-    return true;
 }
 
 static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool is_topo)
