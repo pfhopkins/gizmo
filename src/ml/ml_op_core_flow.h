@@ -67,14 +67,14 @@ struct MlCfMemberState {
 };
 
 /* Shared boundary-shell classifier (used identically by production discovery and unit tests):
- * Evaluates conservative max(r_seed, r_com) against membership sphere r_cut using Galilean-invariant
- * outer-edge/collar relative speed v_edge_rel. */
+ * Evaluates conservative max(r_seed, r_com) against membership sphere r_cut using the Galilean-
+ * invariant closing-speed sum (v_mem_rel + v_col_rel) so opposing edge & collar flows are covered. */
 static inline int ml_cf_classify_boundary_gas(double r_seed, double r_com, double H_i,
-                                              double H_collar_max, double v_edge_rel,
-                                              double dt_win, double r_cut)
+                                              double H_collar_max, double v_mem_rel,
+                                              double v_col_rel, double dt_win, double r_cut)
 {
     const double r_eff = (r_seed > r_com) ? r_seed : r_com;
-    const double reach = ((H_i > H_collar_max) ? H_i : H_collar_max) + v_edge_rel * dt_win;
+    const double reach = ((H_i > H_collar_max) ? H_i : H_collar_max) + (v_mem_rel + v_col_rel) * dt_win;
     return (r_eff + reach >= r_cut) ? 1 : 0;
 }
 

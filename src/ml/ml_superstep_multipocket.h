@@ -107,28 +107,34 @@ static inline double cf_wrapped_dist(const double a[3], const double b[3])
     return std::sqrt(dx*dx + dy*dy + dz*dz);
 }
 
+static inline double cf_alpha_budget_cap(bool has_gas, int mode)
+{
+    return has_gas ? 0.50 : ((mode == 2) ? 0.02 : 0.04);
+}
+
 /* Rolling per-pocket cumulative |alpha| budget helper (shared by production and unit test):
- * Resets ONLY when the pocket moves to a new region (>0.5*r_cut) or after ti_cooldown ticks.
- * When cum + abs_a > cap, saturates cum above cap and stamps budget_ti=ti_cur so the pocket stays
- * closed for the full cooldown (or until region move / Mode 1 fresh calibration completion). */
+ * Gas pockets (allow_cooldown_reset=true) reset on region move (>0.5*r_cut) or after ti_cooldown.
+ * Collisionless pockets (allow_cooldown_reset=false) NEVER reset on cooldown alone—only on region
+ * move or fresh Mode 1 recalibration—so total secular energy drift stays strictly bounded. */
 static inline bool cf_alpha_budget_check(double &cum_abs_alpha, double &budget_r,
                                          double budget_x[3], int64_t &budget_ti,
                                          const double x_com[3], double r_cut,
                                          int64_t ti_cur, int64_t ti_cooldown,
-                                         double abs_a_try, double cap = 0.50)
+                                         double abs_a_try, double cap = 0.50,
+                                         bool allow_cooldown_reset = true)
 {
     const double dist = cf_wrapped_dist(x_com, budget_x);
     const bool moved  = (budget_r <= 0.0) || (dist > 0.5 * std::max(r_cut, budget_r));
-    const bool cooled = (ti_cur - budget_ti) > ti_cooldown;
+    const bool cooled = allow_cooldown_reset && ((ti_cur - budget_ti) > ti_cooldown);
     if(moved || cooled) {
         cum_abs_alpha = 0.0;
         budget_r      = r_cut;
         budget_ti     = ti_cur;
         for(int d = 0; d < 3; d++) {budget_x[d] = x_com[d];}
     }
-    if(cum_abs_alpha + abs_a_try > cap) {
-        if(cum_abs_alpha <= cap) {
-            cum_abs_alpha = cap + 1.0e-9; /* hold pocket closed for full cooldown from saturation */
+    if(cum_abs_alpha >= cap || (cum_abs_alpha + abs_a_try) > cap) {
+        if(cum_abs_alpha < cap) {
+            cum_abs_alpha = cap + 1.0e-9; /* hold pocket closed from saturation */
             budget_ti     = ti_cur;
         }
         return false;
@@ -902,7 +908,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         std::vector<MlCfMemberState> loc_states(loc_idx.size());
         std::vector<MlParticleKey>   loc_keys(loc_idx.size());
-        double loc_vedge = 0.0;
+        double loc_v2[2] = {0.0, 0.0}; /* [0]=outer member |v-v_com|, [1]=exterior collar gas |v-v_com| */
         for(size_t k = 0; k < loc_idx.size(); k++) {
             cf_build_member_state(loc_idx[k], act_bin_by_p, loc_states[k]);
             loc_keys[k] = loc_states[k].key;
@@ -913,7 +919,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 const double dvy = loc_states[k].v[1] - pm.v_com[1];
                 const double dvz = loc_states[k].v[2] - pm.v_com[2];
                 const double vm  = std::sqrt(dvx*dvx + dvy*dvy + dvz*dvz);
-                if(vm > loc_vedge) {loc_vedge = vm;}
+                if(vm > loc_v2[0]) {loc_v2[0] = vm;}
             }
         }
         /* Galilean-invariant exterior collar relative speed |v_j - v_com| over (r_cut, 1.5*r_cut] */
@@ -927,11 +933,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 const double dvy = (double)P[i].Vel[1] - pm.v_com[1];
                 const double dvz = (double)P[i].Vel[2] - pm.v_com[2];
                 const double vm  = std::sqrt(dvx*dvx + dvy*dvy + dvz*dvz);
-                if(vm > loc_vedge) {loc_vedge = vm;}
+                if(vm > loc_v2[1]) {loc_v2[1] = vm;}
             }
         });
-        double glob_vedge_rel = 0.0;
-        MPI_Allreduce(&loc_vedge, &glob_vedge_rel, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        double glob_v2[2] = {0.0, 0.0};
+        MPI_Allreduce(loc_v2, glob_v2, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         auto mark_bndry_for_dt = [&](double dt_win) {
             for(size_t k = 0; k < loc_idx.size(); k++) {
                 if(!loc_states[k].is_gas) {loc_states[k].is_bndry = 0; continue;}
@@ -942,7 +948,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 cf_wrap_delta(dxc, dyc, dzc);
                 const double r_com = std::sqrt(dxc*dxc + dyc*dyc + dzc*dzc);
                 loc_states[k].is_bndry = ml_cf_classify_boundary_gas(
-                    r_seed, r_com, (double)P[loc_idx[k]].KernelRadius, h_collar_max, glob_vedge_rel, dt_win, r_cut);
+                    r_seed, r_com, (double)P[loc_idx[k]].KernelRadius, h_collar_max,
+                    glob_v2[0], glob_v2[1], dt_win, r_cut);
             }
         };
         mark_bndry_for_dt(dt_w);
@@ -963,8 +970,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.cal_attempts++;
                 pc.meta            = pm;
                 pc.cal_ti_beg      = (int64_t)All.Ti_Current;
-                pc.cal_open_states = loc_states;
                 const int b_cal = std::min(b_cut, glob_min_in + 3);
+                mark_bndry_for_dt((double)(1LL << b_cal) * All.Timebase_interval);
+                pc.cal_open_states = loc_states;
                 (void)ml_op_core_flow_begin_calibration(
                     MPI_COMM_WORLD, r, pc.cal_epoch,
                     (int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cal),
@@ -1017,15 +1025,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.proposed_out.assign(loc_idx.size(), MlCfMemberOut{});
 
         const int64_t ti_cooldown = 20LL * (1LL << b_cut);
-        /* Scale cumulative drift budget to per-window tolerance: 0.50 for gas pockets,
-         * 4x per-window gate (0.02 Mode 2 / 0.04 Modes 1&3) for collisionless pockets so
-         * sustained drift actually trips the hold well within the 20-window cooldown! */
-        const double budget_cap = pm.has_gas ? 0.50 : ((mode == 2) ? 0.02 : 0.04);
-        /* Pre-check rolling |alpha| budget BEFORE launching collective GPU proposals so a held-closed
-         * saturated pocket skips GPU work cleanly until cooldown, region move, or recalibration. */
+        /* Scale cumulative drift budget to per-window tolerance: 0.50 for gas pockets (rolling),
+         * 4x per-window gate (0.02 Mode 2 / 0.04 Modes 1&3) for collisionless pockets with
+         * cooldown reset DISABLED so total secular drift is strictly capped until re-anchor. */
+        const double budget_cap    = cf_alpha_budget_cap(pm.has_gas != 0, mode);
+        const bool   cool_reset_ok = (pm.has_gas != 0);
         if(!cf_alpha_budget_check(pc.cum_abs_alpha, pc.alpha_budget_r, pc.alpha_budget_x,
                                   pc.alpha_budget_ti, pm.x_com, r_cut, (int64_t)All.Ti_Current,
-                                  ti_cooldown, 0.0, budget_cap)) {
+                                  ti_cooldown, 0.0, budget_cap, cool_reset_ok)) {
             continue;
         }
         const auto t_prop_loop0 = std::chrono::steady_clock::now();
@@ -1050,7 +1057,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 MPI_Allreduce(&abs_a_try, &glob_abs_a, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
                 if(!cf_alpha_budget_check(pc.cum_abs_alpha, pc.alpha_budget_r, pc.alpha_budget_x,
                                           pc.alpha_budget_ti, pm.x_com, r_cut, (int64_t)All.Ti_Current,
-                                          ti_cooldown, glob_abs_a, budget_cap)) {
+                                          ti_cooldown, glob_abs_a, budget_cap, cool_reset_ok)) {
                     hit_alpha_budget = true;
                     break;
                 }
@@ -1661,21 +1668,55 @@ static bool self_test_multipocket(MPI_Comm comm)
         if(!cf_alpha_budget_check(cum, br, bx, bti, x0, 0.1, 1250, 1000, 0.05, 0.50)){ok = 0;} /* cooldown (>200+1000) reopens */
         cum = 0.51;
         if(!cf_alpha_budget_check(cum, br, bx, bti, x_moved, 0.1, 1260, 1000, 0.05, 0.50)) {ok = 0;} /* moved region reopens */
-        /* Verify collisionless cumulative cap (0.02) actually trips after repeated 0.4% windows */
-        double dm_cum = 0.0, dm_r = 0.0, dm_x[3] = {0.0, 0.0, 0.0};
-        int64_t dm_ti = 0;
-        int dm_accepted = 0;
-        for(int w = 0; w < 10; w++) {
-            if(cf_alpha_budget_check(dm_cum, dm_r, dm_x, dm_ti, x0, 0.1, 100 + w * 10, 1000, 0.004, 0.02)) {
-                dm_cum += 0.004;
-                dm_accepted++;
+        /* Verify cap selector and total-drift bound for collisionless pockets across 100 windows
+         * spanning multiple cooldown intervals (0.09% per window MUST trip even without cooldown reset!) */
+        if(cf_alpha_budget_cap(true, 1) != 0.50 || cf_alpha_budget_cap(false, 2) != 0.02 ||
+           cf_alpha_budget_cap(false, 1) != 0.04) {ok = 0;}
+        {
+            /* Dyadic step 1/256 against Mode 2 cap 0.02 (5/256=0.01953125 <= 0.02, 6/256=0.0234375 > 0.02) */
+            double dm_cum = 0.0, dm_r = 0.0, dm_x[3] = {0.0, 0.0, 0.0};
+            int64_t dm_ti = 0;
+            int dm_accepted = 0;
+            const double dy_step = 1.0 / 256.0;
+            for(int w = 0; w < 10; w++) {
+                if(cf_alpha_budget_check(dm_cum, dm_r, dm_x, dm_ti, x0, 0.1, 100 + w * 10, 1000,
+                                         dy_step, cf_alpha_budget_cap(false, 2), /*allow_cooldown_reset=*/false)) {
+                    dm_cum += dy_step;
+                    dm_accepted++;
+                }
             }
+            if(dm_accepted != 5) {ok = 0;}
+            /* Long-horizon secular drift: 0.09% per window over 100 windows spanning 5x cooldown MUST trip! */
+            double sec_cum = 0.0, sec_r = 0.0, sec_x[3] = {0.0, 0.0, 0.0};
+            int64_t sec_ti = 0;
+            int sec_accepted = 0;
+            for(int w = 0; w < 100; w++) {
+                if(cf_alpha_budget_check(sec_cum, sec_r, sec_x, sec_ti, x0, 0.1, 100 + w * 100, 1000,
+                                         0.0009, cf_alpha_budget_cap(false, 2), /*allow_cooldown_reset=*/false)) {
+                    sec_cum += 0.0009;
+                    sec_accepted++;
+                }
+            }
+            if(sec_accepted != 22) {ok = 0;} /* 22*0.0009=0.0198 <= 0.02; 23rd trips and stays closed! */
+            /* Mode 1 collisionless 0.04 cap check (step 1/128 = 0.0078125 -> 5 accepted, 6th trips) */
+            double m1_cum = 0.0, m1_r = 0.0, m1_x[3] = {0.0, 0.0, 0.0};
+            int64_t m1_ti = 0;
+            int m1_accepted = 0;
+            for(int w = 0; w < 10; w++) {
+                if(cf_alpha_budget_check(m1_cum, m1_r, m1_x, m1_ti, x0, 0.1, 100 + w * 50, 1000,
+                                         1.0 / 128.0, cf_alpha_budget_cap(false, 1), /*allow_cooldown_reset=*/false)) {
+                    m1_cum += 1.0 / 128.0;
+                    m1_accepted++;
+                }
+            }
+            if(m1_accepted != 5) {ok = 0;}
         }
-        if(dm_accepted != 5) {ok = 0;} /* 5 * 0.004 = 0.020 accepted; 6th MUST trip & hold closed! */
-        /* Verify shared boundary classifier handles off-center COM (r_seed=0.92, r_com=0.60 -> boundary!) */
-        if(ml_cf_classify_boundary_gas(0.10, 0.10, 0.08, 0.12, 1.0, 0.05, 1.0) != 0) {ok = 0;}
-        if(ml_cf_classify_boundary_gas(0.85, 0.85, 0.08, 0.12, 1.0, 0.05, 1.0) != 1) {ok = 0;}
-        if(ml_cf_classify_boundary_gas(0.92, 0.60, 0.05, 0.05, 0.5, 0.08, 1.0) != 1) {ok = 0;} /* off-center COM still caught via r_seed! */
+        /* Verify shared boundary classifier: interior, edge, off-center COM, and opposing-velocity SUM */
+        if(ml_cf_classify_boundary_gas(0.10, 0.10, 0.08, 0.12, 0.5, 0.5, 0.05, 1.0) != 0) {ok = 0;}
+        if(ml_cf_classify_boundary_gas(0.85, 0.85, 0.08, 0.12, 0.5, 0.5, 0.05, 1.0) != 1) {ok = 0;}
+        if(ml_cf_classify_boundary_gas(0.92, 0.60, 0.05, 0.05, 0.2, 0.2, 0.08, 1.0) != 1) {ok = 0;} /* off-center COM */
+        /* Opposing speeds v_mem=0.6, v_col=0.6, dt=0.1: max gives 0.06 (0.80+0.10+0.06=0.96<1), sum gives 0.12 (1.02>=1)! */
+        if(ml_cf_classify_boundary_gas(0.80, 0.80, 0.10, 0.10, 0.6, 0.6, 0.10, 1.0) != 1) {ok = 0;}
     }
 
     int g_ok = 0;
