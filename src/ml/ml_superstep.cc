@@ -5340,6 +5340,17 @@ bool ml_superstep_should_vote_this_step(void)
 #endif
 }
 
+#ifndef GIZMO_ML_STANDALONE_TEST
+static std::vector<int> g_ss_act_bin_scratch;
+
+static inline void ss_presize_act_bin_scratch(void)
+{
+    if((int)g_ss_act_bin_scratch.size() < NumPart) {
+        g_ss_act_bin_scratch.assign((size_t)std::max(0, NumPart), -1);
+    }
+}
+#endif
+
 void ml_superstep_pre_timestep_layout(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -5361,6 +5372,10 @@ void ml_superstep_pre_timestep_layout(void)
     if(glob_chg) {
         reconstruct_timebins();
         make_list_of_active_particles();
+    }
+    if(ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {
+        ss_presize_act_bin_scratch();
+        ml_ss_mp_coord::cf_presize_pocket_masks();
     }
 #endif
 }
@@ -6938,11 +6953,21 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                              ? All.Ti_nextoutput : TIMEBASE;
     if(ti_cap <= All.Ti_Current) {return;}
 
-    static std::vector<int> g_act_bin_scratch;
-    if((int)g_act_bin_scratch.size() < NumPart) {g_act_bin_scratch.assign((size_t)NumPart, -1);}
+    /* Zero whole-domain NumPart allocations on sparse active steps: only grow scratch/pocket-mask
+     * arrays during existing full-particle phases (step 0, >=25% active, or post-domain-decomp),
+     * and collectively skip sparse discovery if any rank's capacity is below NumPart. */
+    if(ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {
+        ss_presize_act_bin_scratch();
+        ml_ss_mp_coord::cf_presize_pocket_masks();
+    } else {
+        int cap_loc = ((int)g_ss_act_bin_scratch.size() >= NumPart && ml_ss_mp_coord::cf_pocket_masks_ready()) ? 1 : 0;
+        int cap_all = 0;
+        MPI_Allreduce(&cap_loc, &cap_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!cap_all) {return;}
+    }
     for(int k = 0; k < n_act; k++) {
         const int i = ActiveParticleList[(size_t)k];
-        g_act_bin_scratch[(size_t)i] = native_bins[k];
+        g_ss_act_bin_scratch[(size_t)i] = native_bins[k];
     }
     struct ActBinClearGuard {
         std::vector<int> &buf;
@@ -6953,8 +6978,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 if(idx >= 0 && (size_t)idx < buf.size()) {buf[(size_t)idx] = -1;}
             }
         }
-    } act_bin_guard{g_act_bin_scratch, n_act};
-    const std::vector<int> &act_bin_by_p = g_act_bin_scratch;
+    } act_bin_guard{g_ss_act_bin_scratch, n_act};
+    const std::vector<int> &act_bin_by_p = g_ss_act_bin_scratch;
 
     if(!g_ss_ctx.window_open) {
     auto try_open_primary_orbital = [&]() {
@@ -10936,8 +10961,12 @@ static void ml_ss_remap_cooling_suppression_collective(MPI_Comm comm,
 void ml_superstep_after_domain_decomp(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    /* Migration-aware bounded pre-cooling cache cleanup (P1-2) */
+    /* Migration-aware bounded pre-cooling cache cleanup (P1-2) & full-particle scratch presize */
     g_ss_ctx.cached_hydro_dtu.clear();
+    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
+        ss_presize_act_bin_scratch();
+        ml_ss_mp_coord::cf_presize_pocket_masks();
+    }
 
     /* Refresh core-flow spatial index during this existing full-particle domain-decomp phase
      * (only when core-flow is eligible: !PMGRID, pot_kind==0, non-comoving, stage41_admission_allowed)
