@@ -170,6 +170,7 @@ bool cr_implicit_schur_prevalidate_commit(const int *p_idx, int ng,
                                           const double *e_cr_committed_glob);
 
 /* Strictly MPI-free, key-verified, member-only commit helper.
+ * Precondition: all ng entries of p_idx[] must be distinct (required for OpenMP-parallel writes to CellP[]).
  * If dt_for_rate > 0, preserves effective DtCosmicRayEnergy = (e_new - e_old) / dt_for_rate
  * (and DtCosmicRay_Number_in_Bin) for downstream GALSF CR timestep evaluation instead of zeroing. */
 bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
