@@ -117,6 +117,25 @@ struct CfPocketCtx {
     std::vector<MlParticleKey>   rec_bndry_keys;
     std::vector<MlCfMemberState> rec_bndry_open_states;
 
+    /* Read-only snapshot staging buffer (preserves live in-flight chord state, TimeBin, Ti_begstep,
+     * dt_step, and Engine 2 state across intermediate savepositions() calls in run.cc:1455!) */
+    struct SnapStageEntry {
+        int    idx      = -1;
+        double pos[3]   = {0.0, 0.0, 0.0};
+        double vel[3]   = {0.0, 0.0, 0.0};
+        double vpred[3] = {0.0, 0.0, 0.0};
+        double rho      = 0.0;
+        double hkern    = 0.0;
+        double u        = 0.0;
+        double upred    = 0.0;
+        double ne       = -1.0;
+        double fmol     = -1.0;
+        double fmol_n   = -1.0;
+        int    is_gas   = 0;
+    };
+    std::vector<SnapStageEntry>  snap_stage_saved;
+    bool                         snap_staged = false;
+
     /* Telemetry */
     uint64_t stat_windows        = 0ULL;
     uint64_t stat_committed      = 0ULL;
@@ -148,7 +167,37 @@ static int         g_cf_density_rerun_needed = 0;
 static int         g_cf_grav_rerun_needed    = 0;
 static double      g_cf_discovery_overhead_ms = 0.0;
 
-/* Helper: wrap delta under BOX_PERIODIC */
+/* Native per-axis periodicity helpers matching src/declarations/macros.h:67-100 bit-for-bit
+ * (BOX_REFLECT_{X,Y,Z} and BOX_OUTFLOW_{X,Y,Z} are non-periodic even when BOX_PERIODIC is set!). */
+static inline bool cf_axis_is_periodic(int d)
+{
+#if defined(BOX_PERIODIC) && !defined(GIZMO_ML_STANDALONE_TEST)
+#if !(defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X))
+    if(d == 0) {return true;}
+#endif
+#if !(defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y))
+    if(d == 1) {return true;}
+#endif
+#if !(defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z))
+    if(d == 2) {return true;}
+#endif
+#endif
+    (void)d;
+    return false;
+}
+
+static inline double cf_periodic_box_len(int d)
+{
+#if defined(BOX_PERIODIC) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(!cf_axis_is_periodic(d)) {return 0.0;}
+    return (d == 0) ? (double)boxSize_X : ((d == 1) ? (double)boxSize_Y : (double)boxSize_Z);
+#else
+    (void)d;
+    return 0.0;
+#endif
+}
+
+/* Helper: wrap delta under BOX_PERIODIC respecting BOX_REFLECT_* / BOX_OUTFLOW_* */
 static inline void cf_wrap_delta(double &dx, double &dy, double &dz)
 {
 #if defined(BOX_PERIODIC) && !defined(GIZMO_ML_STANDALONE_TEST)
@@ -592,16 +641,14 @@ static inline void cf_current_pos(int i, double pos_out[3])
 static inline void cf_current_pos_wrapped(int i, double pos_out[3])
 {
     cf_current_pos(i, pos_out);
-#ifdef BOX_PERIODIC
-    const double bL[3] = {(double)boxSize_X, (double)boxSize_Y, (double)boxSize_Z};
     for(int d = 0; d < 3; d++) {
-        if(bL[d] > 0.0 && std::isfinite(pos_out[d])) {
-            pos_out[d] = std::fmod(pos_out[d], bL[d]);
-            if(pos_out[d] < 0.0)   {pos_out[d] += bL[d];}
-            if(pos_out[d] >= bL[d]) {pos_out[d] -= bL[d];}
+        const double bL = cf_periodic_box_len(d);
+        if(bL > 0.0 && std::isfinite(pos_out[d])) {
+            pos_out[d] = std::fmod(pos_out[d], bL);
+            if(pos_out[d] < 0.0)   {pos_out[d] += bL;}
+            if(pos_out[d] >= bL)   {pos_out[d] -= bL;}
         }
     }
-#endif
 }
 
 static inline void cf_notify_native_pos_h_dirty(const std::vector<int> &indices)
@@ -800,7 +847,7 @@ static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, 
     for(int d = 0; d < 3; d++) {
         double xp = o.x1[d];
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
-        const double bL = (d == 0) ? (double)boxSize_X : ((d == 1) ? (double)boxSize_Y : (double)boxSize_Z);
+        const double bL = cf_periodic_box_len(d);
         if(bL > 0.0) {
             xp = std::fmod(xp, bL);
             if(xp < 0.0) {xp += bL;}
@@ -1295,7 +1342,7 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
     return true;
 }
 
-static void cf_complete_all_pending_recoveries_or_stop(const char *ctx_tag)
+static bool cf_complete_all_pending_recoveries_or_stop(const char *ctx_tag)
 {
     bool any_rec = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -1309,6 +1356,7 @@ static void cf_complete_all_pending_recoveries_or_stop(const char *ctx_tag)
     if(any_rec) {
         make_list_of_active_particles();
     }
+    return any_rec;
 }
 
 static bool cf_register_deploy_regions(int mode)
@@ -1461,32 +1509,33 @@ struct CfSpatialGrid {
             v_max_loc      = 0.0;
             h_gas_max_loc  = 0.0;
             if(NumPart <= 0) {return true;}
-#ifdef BOX_PERIODIC
-            gmin[0] = 0.0; gmin[1] = 0.0; gmin[2] = 0.0;
-            inv_w[0] = (double)G / std::max(1.0e-12, (double)boxSize_X);
-            inv_w[1] = (double)G / std::max(1.0e-12, (double)boxSize_Y);
-            inv_w[2] = (double)G / std::max(1.0e-12, (double)boxSize_Z);
-            cell_w_min = std::min({1.0 / inv_w[0], 1.0 / inv_w[1], 1.0 / inv_w[2]});
-#else
             double lo[3] = {1.0e30, 1.0e30, 1.0e30}, hi[3] = {-1.0e30, -1.0e30, -1.0e30};
-            for(int i = 0; i < NumPart; i++) {
-                double pos_c[3];
-                cf_current_pos_wrapped(i, pos_c);
-                for(int d = 0; d < 3; d++) {
-                    if(std::isfinite(pos_c[d])) {
-                        if(pos_c[d] < lo[d]) {lo[d] = pos_c[d];}
-                        if(pos_c[d] > hi[d]) {hi[d] = pos_c[d];}
+            const bool any_nonper = !cf_axis_is_periodic(0) || !cf_axis_is_periodic(1) || !cf_axis_is_periodic(2);
+            if(any_nonper) {
+                for(int i = 0; i < NumPart; i++) {
+                    double pos_c[3];
+                    cf_current_pos_wrapped(i, pos_c);
+                    for(int d = 0; d < 3; d++) {
+                        if(!cf_axis_is_periodic(d) && std::isfinite(pos_c[d])) {
+                            if(pos_c[d] < lo[d]) {lo[d] = pos_c[d];}
+                            if(pos_c[d] > hi[d]) {hi[d] = pos_c[d];}
+                        }
                     }
                 }
             }
             cell_w_min = 1.0e30;
             for(int d = 0; d < 3; d++) {
-                const double span = std::max(1.0e-6, hi[d] - lo[d]);
-                gmin[d]  = lo[d] - 0.05 * span;
-                inv_w[d] = (double)G / (1.10 * span);
+                const double bL = cf_periodic_box_len(d);
+                if(bL > 0.0) {
+                    gmin[d]  = 0.0;
+                    inv_w[d] = (double)G / std::max(1.0e-12, bL);
+                } else {
+                    const double span = std::max(1.0e-6, hi[d] - lo[d]);
+                    gmin[d]  = lo[d] - 0.05 * span;
+                    inv_w[d] = (double)G / (1.10 * span);
+                }
                 if(1.0 / inv_w[d] < cell_w_min) {cell_w_min = 1.0 / inv_w[d];}
             }
-#endif
             double v2_max = 0.0;
             double h_gmax = 0.0;
             for(int i = 0; i < NumPart; i++) {
@@ -1538,28 +1587,23 @@ struct CfSpatialGrid {
         for(int d = 0; d < 3; d++) {
             lo[d] = (int)std::floor((ctr[d] - rad_eff - gmin[d]) * inv_w[d]);
             hi[d] = (int)std::floor((ctr[d] + rad_eff - gmin[d]) * inv_w[d]);
-#ifndef BOX_PERIODIC
-            lo[d] = std::max(0, std::min(G - 1, lo[d]));
-            hi[d] = std::max(0, std::min(G - 1, hi[d]));
-#endif
+            if(!cf_axis_is_periodic(d)) {
+                lo[d] = std::max(0, std::min(G - 1, lo[d]));
+                hi[d] = std::max(0, std::min(G - 1, hi[d]));
+            }
         }
         auto clamp_len = [](int a, int b) {return (b - a + 1 >= G) ? G : std::max(0, b - a + 1);};
         const int nx = clamp_len(lo[0], hi[0]), ny = clamp_len(lo[1], hi[1]), nz = clamp_len(lo[2], hi[2]);
+        const bool per_x = cf_axis_is_periodic(0), per_y = cf_axis_is_periodic(1), per_z = cf_axis_is_periodic(2);
         for(int dz = 0; dz < nz; dz++) {
             int iz = lo[2] + dz;
-#ifdef BOX_PERIODIC
-            iz = ((iz % G) + G) % G;
-#endif
+            if(per_z) {iz = ((iz % G) + G) % G;}
             for(int dy = 0; dy < ny; dy++) {
                 int iy = lo[1] + dy;
-#ifdef BOX_PERIODIC
-                iy = ((iy % G) + G) % G;
-#endif
+                if(per_y) {iy = ((iy % G) + G) % G;}
                 for(int dx = 0; dx < nx; dx++) {
                     int ix = lo[0] + dx;
-#ifdef BOX_PERIODIC
-                    ix = ((ix % G) + G) % G;
-#endif
+                    if(per_x) {ix = ((ix % G) + G) % G;}
                     for(int i = head[(size_t)((iz * G + iy) * G + ix)]; i >= 0; i = next[(size_t)i]) {
                         fn(i);
                     }
@@ -2174,11 +2218,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(pm.has_gas) {continue;}
         pm.use_rt      = 0;
 #endif
-#ifdef BOX_PERIODIC
-        pm.box_L[0] = (double)boxSize_X; pm.box_L[1] = (double)boxSize_Y; pm.box_L[2] = (double)boxSize_Z;
-#ifndef GRAVITY_NOT_PERIODIC
+        /* Per-axis native periodicity: non-periodic reflecting/outflow axes receive box_L[d]=0.0 */
+        pm.box_L[0] = cf_periodic_box_len(0);
+        pm.box_L[1] = cf_periodic_box_len(1);
+        pm.box_L[2] = cf_periodic_box_len(2);
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
         pm.grav_periodic = 1;
-#endif
 #endif
         for(int d = 0; d < 3; d++) {
             pm.x_com[d] = seed_x[d] + glob_m[1 + d] / glob_m[0];
@@ -3383,12 +3428,176 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
     return need_force_rerun;
 }
 
+/* Stage physically consistent CoreFlow member states for snapshot output WITHOUT draining
+ * live windows or mutating TimeBin/Ti_begstep/dt_step/Engine 2 (preserves run.cc:1463
+ * ti_next_kick_global across intermediate savepositions()!). Paired with cf_unstage_after_snapshot_write(). */
+static void cf_stage_for_snapshot_write(void)
+{
+    if(g_cf_open_count == 0) {return;}
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        CfPocketCtx &pc = g_cf_pockets[r];
+        pc.snap_stage_saved.clear();
+        pc.snap_staged = false;
+        if(!pc.window_open) {continue;}
+        const int n_local = (int)pc.member_indices.size();
+        const int64_t dti = (int64_t)All.Ti_Current - pc.open_ti_beg;
+        const double dt_el = std::max(0.0, (double)dti * All.Timebase_interval);
+
+        /* Save live in-flight chord state for exact bit-for-bit restoration after savepositions() */
+        pc.snap_stage_saved.resize((size_t)n_local);
+        for(int k = 0; k < n_local; k++) {
+            const int i = pc.member_indices[(size_t)k];
+            auto &sv = pc.snap_stage_saved[(size_t)k];
+            sv.idx = i;
+            if(i < 0 || i >= NumPart) {continue;}
+            for(int d = 0; d < 3; d++) {
+                sv.pos[d] = (double)P[i].Pos[d];
+                sv.vel[d] = (double)P[i].Vel[d];
+            }
+            if(P[i].Type == 0 && i < N_gas) {
+                sv.is_gas = 1;
+                for(int d = 0; d < 3; d++) {sv.vpred[d] = (double)CellP[i].VelPred[d];}
+                sv.rho   = (double)CellP[i].Density;
+                sv.hkern = (double)P[i].KernelRadius;
+                sv.u     = (double)CellP[i].InternalEnergy;
+                sv.upred = (double)CellP[i].InternalEnergyPred;
+#ifdef COOLING
+                sv.ne = (double)CellP[i].Ne;
+#ifdef COOL_MOLECFRAC_NONEQM
+                sv.fmol   = (double)CellP[i].MolecularMassFraction;
+                sv.fmol_n = (double)CellP[i].MolecularMassFraction_perNeutralH;
+#endif
+#endif
+            }
+        }
+        pc.snap_staged = true;
+
+        if(dti <= 0) {
+            /* At window open tick: write exact opening velocities/thermodynamics (keeping Pos) */
+            for(int k = 0; k < n_local && (size_t)k < pc.open_states.size(); k++) {
+                const int i = pc.member_indices[(size_t)k];
+                if(i < 0 || i >= NumPart) {continue;}
+                for(int d = 0; d < 3; d++) {P[i].Vel[d] = pc.open_states[(size_t)k].v[d];}
+                if(P[i].Type == 0 && i < N_gas) {
+                    for(int d = 0; d < 3; d++) {CellP[i].VelPred[d] = P[i].Vel[d];}
+                }
+            }
+        } else if((int64_t)All.Ti_Current >= pc.open_ti_end &&
+                  (int)pc.proposed_out.size() == n_local) {
+            /* At window close tick: stage the validated endpoint proposal for snapshot write */
+            for(int k = 0; k < n_local; k++) {
+                const int i = pc.member_indices[(size_t)k];
+                if(i < 0 || i >= NumPart) {continue;}
+                const double ne_k = ((size_t)k < pc.proposed_ne.size()) ? pc.proposed_ne[(size_t)k] : -1.0;
+                cf_write_evolved_member_state(i, pc.proposed_out[(size_t)k], ne_k, pc.open_dt_phys);
+            }
+        } else {
+            /* Strict interior intermediate snapshot: evaluate read-only elapsed physical state
+             * (zero budget charge, zero TimeBin/Ti_begstep mutation, zero Engine 2 interrupt!). */
+            std::vector<double> st_ub((size_t)n_local, -1.0), st_duc((size_t)n_local, 0.0), st_ne((size_t)n_local, -1.0);
+#if defined(COOLING) && !defined(RADTRANSFER)
+            if(pc.meta.has_gas && n_local > 0) {
+                std::vector<int> g_idx, g_pos;
+                std::vector<double> ua_v, r0_v, n0_v, u1_v, dc_v, ne_v;
+                for(int k = 0; k < n_local; k++) {
+                    const int i = pc.member_indices[(size_t)k];
+                    if(i >= 0 && i < N_gas && P[i].Type == 0 && (size_t)k < pc.open_states.size()) {
+                        const double dtk_k = ml_cf_eval_dt_kick(pc.open_states[(size_t)k], pc.meta.v_scale, dt_el);
+                        g_idx.push_back(i); g_pos.push_back(k);
+                        ua_v.push_back(ml_cf_thermal_baseline(pc.open_states[(size_t)k].u, pc.open_states[(size_t)k].dtu_hyd,
+                                                              dtk_k, (double)All.MinEgySpec));
+                        r0_v.push_back(pc.open_states[(size_t)k].rho);
+                        n0_v.push_back(pc.open_states[(size_t)k].ne);
+                    }
+                }
+                if(!g_idx.empty()) {
+                    u1_v.resize(g_idx.size()); dc_v.resize(g_idx.size()); ne_v.resize(g_idx.size(), -1.0);
+                    if(ml_op_cooling_eval_strang_batch(g_idx.data(), (int)g_idx.size(), dt_el,
+                                                       ua_v.data(), u1_v.data(), dc_v.data(), ne_v.data(),
+                                                       r0_v.data(), n0_v.data())) {
+                        for(size_t g = 0; g < g_idx.size(); g++) {
+                            st_ub[(size_t)g_pos[g]]  = u1_v[g];
+                            st_duc[(size_t)g_pos[g]] = dc_v[g];
+                            st_ne[(size_t)g_pos[g]]  = ne_v[g];
+                        }
+                    }
+                }
+            }
+#endif
+            std::vector<MlCfMemberOut> st_out((size_t)n_local);
+            double ev_dummy = 0.0;
+            bool ok_st = ml_op_core_flow_propose_collective(
+                MPI_COMM_WORLD, /*mode=*/2, pc.meta, dt_el,
+                pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
+                pc.meta.has_gas ? st_ub.data() : nullptr,
+                pc.meta.has_gas ? st_duc.data() : nullptr,
+                st_out.empty() ? nullptr : st_out.data(), &ev_dummy);
+            if(!ok_st) {
+                ok_st = ml_op_core_flow_propose_collective(
+                    MPI_COMM_WORLD, /*mode=*/3, pc.meta, dt_el,
+                    pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
+                    pc.meta.has_gas ? st_ub.data() : nullptr,
+                    pc.meta.has_gas ? st_duc.data() : nullptr,
+                    st_out.empty() ? nullptr : st_out.data(), &ev_dummy);
+            }
+            if(ok_st) {
+                for(int k = 0; k < n_local; k++) {
+                    const int i = pc.member_indices[(size_t)k];
+                    if(i >= 0 && i < NumPart && st_out[(size_t)k].ok) {
+                        cf_write_evolved_member_state(i, st_out[(size_t)k], st_ne[(size_t)k], dt_el);
+                    }
+                }
+            }
+        }
+    }
+    gpu_particles_arena_invalidate();
+}
+
+static void cf_unstage_after_snapshot_write(void)
+{
+    bool any_unstaged = false;
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        CfPocketCtx &pc = g_cf_pockets[r];
+        if(!pc.snap_staged) {continue;}
+        for(const auto &sv : pc.snap_stage_saved) {
+            const int i = sv.idx;
+            if(i < 0 || i >= NumPart) {continue;}
+            for(int d = 0; d < 3; d++) {
+                P[i].Pos[d] = sv.pos[d];
+                P[i].Vel[d] = sv.vel[d];
+            }
+            if(sv.is_gas && P[i].Type == 0 && i < N_gas) {
+                for(int d = 0; d < 3; d++) {CellP[i].VelPred[d] = sv.vpred[d];}
+                CellP[i].Density            = (MyFloat)sv.rho;
+                P[i].KernelRadius           = (MyFloat)sv.hkern;
+                CellP[i].InternalEnergy     = sv.u;
+                CellP[i].InternalEnergyPred = sv.upred;
+#ifdef COOLING
+                if(sv.ne >= 0.0) {CellP[i].Ne = (MyFloat)sv.ne;}
+#ifdef COOL_MOLECFRAC_NONEQM
+                if(sv.fmol >= 0.0)   {CellP[i].MolecularMassFraction = (MyFloat)sv.fmol;}
+                if(sv.fmol_n >= 0.0) {CellP[i].MolecularMassFraction_perNeutralH = (MyFloat)sv.fmol_n;}
+#endif
+#endif
+                refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+            }
+        }
+        pc.snap_stage_saved.clear();
+        pc.snap_staged = false;
+        any_unstaged = true;
+    }
+    if(any_unstaged) {gpu_particles_arena_invalidate();}
+}
+
 /* Returns true iff any open pocket was closed or elapsed-recovered (so callers such as the
- * pre-restart hook can collectively refresh gravity & source-free hydro before serialization!). */
-static bool cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool is_topo)
+ * pre-restart hook can collectively refresh gravity & source-free hydro before serialization!).
+ * When defer_mode1_to_deploy==true, leaves Engine 2 Mode 1 pockets for ml_deploy_emergency_abort_all()
+ * LIFO rollback so post-drain hooks recover & refresh forces on the final completely restored state. */
+static bool cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool is_topo,
+                                                 bool defer_mode1_to_deploy = false)
 {
     (void)next_topo_epoch;
-    /* Clear any pending side-effect-free native-MFM gas shadow windows on drain so snapshots/restarts
+    /* Clear any pending side-effect-free native-MFM gas shadow windows on drain so restarts
      * and topology changes never carry stale pre-migration shadow buffers. */
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         if(g_cf_pockets[r].shadow_pending) {
@@ -3401,9 +3610,7 @@ static bool cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
     if(g_cf_open_count == 0) {return false;}
     const int open_before = g_cf_open_count;
     bool any_advanced = false;
-    /* Before a scheduled snapshot/restart write (!is_topo), commit any pocket whose endpoint matches
-     * All.Ti_Current (since run.cc:1455 writes snapshots before run.cc:574 closes due windows). */
-    if(!is_topo) {
+    if(!is_topo && !defer_mode1_to_deploy) {
         cf_close_due_windows();
         if(g_cf_open_count < open_before) {any_advanced = true;}
     }
@@ -3413,7 +3620,7 @@ static bool cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.window_open) {continue;}
         if(pc.mode == 1) {
-            if(!is_topo) {
+            if(!is_topo && !defer_mode1_to_deploy) {
                 ml_deploy_signal_interrupt(pc.region_id, ML_DEPLOY_INT_USER);
                 uint64_t gint = 0ULL;
                 const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
@@ -3426,9 +3633,8 @@ static bool cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
                 cf_clear_pocket_flags(&pc, /*clear_closing=*/true, /*clear_cooling=*/true);
                 any_restored = true;
             }
-            /* When is_topo==true, ml_superstep_before_domain_decomp() calls ml_deploy_on_topology_change()
-             * once collectively (invoking MPI-free cf_ad_restore_snapshot in LIFO order) followed immediately
-             * by cf_complete_all_pending_recoveries_or_stop(). */
+            /* When is_topo==true or defer_mode1_to_deploy==true, Engine 2's collective LIFO rollback
+             * invokes cf_ad_restore_snapshot followed by cf_complete_all_pending_recoveries_or_stop(). */
         } else {
             int r_loc = cf_ad_restore_snapshot(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr) ? 1 : 0;
             int r_all = 0;
