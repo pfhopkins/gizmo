@@ -169,7 +169,9 @@ bool cr_implicit_schur_prevalidate_commit(const int *p_idx, int ng,
                                           double m_gas_committed_glob,
                                           const double *e_cr_committed_glob);
 
-/* Strictly MPI-free, key-verified, member-only commit helper. */
+/* Strictly MPI-free, key-verified, member-only commit helper.
+ * If dt_for_rate > 0, preserves effective DtCosmicRayEnergy = (e_new - e_old) / dt_for_rate
+ * (and DtCosmicRay_Number_in_Bin) for downstream GALSF CR timestep evaluation instead of zeroing. */
 bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
                                            const CrImplicitWindowResult *cr_res,
                                            const CrImplicitParticleKey *cc_keys, int n_cc_keys,
@@ -178,7 +180,8 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
                                            const double *cr_e_cross_bin_glob,
                                            const double *cr_n_cross_bin_glob,
                                            double m_gas_committed_glob,
-                                           const double *e_cr_committed_glob);
+                                           const double *e_cr_committed_glob,
+                                           double dt_for_rate = 0.0);
 
 /* Strictly MPI-free recovery helper replaying cross-cut CR E+N credits after abort. */
 void cr_implicit_schur_replay_crosscut_recovery(const int *p_idx, int ng,

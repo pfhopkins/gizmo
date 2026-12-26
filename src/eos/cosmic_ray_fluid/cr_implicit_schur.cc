@@ -489,7 +489,11 @@ static bool cr_build_core_csr(const std::vector<CrGasWire> &core_w,
     int nx = 1, ny = 1, nz = 1;
     double cwx = 1.0, cwy = 1.0, cwz = 1.0;
     if(use_periodic_grid) {
-#ifdef BOX_PERIODIC
+#ifdef BOX_SHEARING
+        /* Shearing-box periodic wraps apply a time-dependent y-shear across x boundaries;
+         * fail closed here rather than missing sheared neighbor buckets. */
+        return false;
+#elif defined(BOX_PERIODIC)
         const double h_safe = std::max(h_max, 1.0e-12);
         nx = std::max(1, std::min(64, (int)std::floor((double)boxSize_X / h_safe)));
         ny = std::max(1, std::min(64, (int)std::floor((double)boxSize_Y / h_safe)));
@@ -1764,10 +1768,25 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
                 loc_fence = 1;
             }
         } else if(!transport_only_subcycle) {
+            /* Only safe to skip compact-core compression guard in transport_only_subcycle
+             * because cr_implicit_try_transport_subcycle_step enforces full uniform-timebin gas closure. */
             if(std::fabs((double)P[i].Particle_DivVel) * dt_w > CR_IMP_MAX_NONSLAB_DIV) {
                 loc_nonslab_comp = 1;
             }
         }
+#if defined(TRANSPORT_SUBCYCLE) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
+        /* Non-spectrum builds store CR streaming energy drain in DtCosmicRayEnergy_StreamingLoss
+         * (while gas heating enters DtInternalEnergy); fail closed to native kick if nonzero so
+         * energy is never created by skipping Strang streaming loss. */
+        if(transport_only_subcycle) {
+            for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+                if(CellP[i].DtCosmicRayEnergy_StreamingLoss[b] != 0) { loc_fence = 1; break; }
+            }
+        }
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
+        if(CellP[i].DtCREgyNewInjectionFromShocks != 0) { loc_fence = 1; }
+#endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
         if(CellP[i].CRShock.available(All.Ti_Current) > 0.0) { loc_fence = 1; }
 #endif
@@ -1982,6 +2001,8 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
         std::vector<CrImplicitCsrEdge> edges;
         const bool csr_ok = cr_build_core_csr(sorted_core, row_off, edges, /*allow_full_periodic_box=*/transport_only_subcycle);
 
+        /* Skipping super-step dynamical P_CR gate is valid only for transport_only_subcycle
+         * (uniform single-step full-gas hydro subcycling, not multi-level frozen-hydro super-steps). */
         int fcode = csr_ok ? (transport_only_subcycle ? CR_IMP_VETO_NONE
                                                       : check_cr_pressure_dynamical_gate(sorted_core, row_off, edges, dt_w))
                            : CR_IMP_VETO_MAX_CORE;
@@ -2058,6 +2079,10 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
 #ifdef CRFLUID_EVOLVE_SPECTRUM
             for(int b = 0; b < nb; b++) {
                 const double e_b = ow.cr_e[b];
+                if(!std::isfinite(e_b) || e_b < 0.0 || !std::isfinite(ow.cr_n[b])) {
+                    loc_strang2_bad = 1;
+                    break;
+                }
                 const double E_GeV = (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b);
                 const double xm = (double)All.CR_global_min_rigidity_in_bin[b] / (double)All.CR_global_rigidity_at_bin_center[b];
                 const double xp = (double)All.CR_global_max_rigidity_in_bin[b] / (double)All.CR_global_rigidity_at_bin_center[b];
@@ -2210,7 +2235,8 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
                                            const double *cr_e_cross_bin_glob,
                                            const double *cr_n_cross_bin_glob,
                                            double m_gas_committed_glob,
-                                           const double *e_cr_committed_glob)
+                                           const double *e_cr_committed_glob,
+                                           double dt_for_rate)
 {
     if(!cr_implicit_schur_prevalidate_commit(p_idx, ng, cr_res, N_CR_PARTICLE_BINS,
                                              cc_keys, n_cc_keys, cc_cell_e_glob, cc_cell_n_glob,
@@ -2219,14 +2245,17 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
         return false;
     }
     const int nb = N_CR_PARTICLE_BINS;
+    const bool keep_rate = (dt_for_rate > 0.0 && std::isfinite(dt_for_rate));
+    const double inv_dt_rate = keep_rate ? (1.0 / dt_for_rate) : 0.0;
 
     for(int g = 0; g < ng; g++) {
         const int i = p_idx[g];
         for(int b = 0; b < nb; b++) {
+            const double e_old = (double)CellP[i].CosmicRayEnergy[b];
             const double e_val = cr_res->cr_e_new[(size_t)g * (size_t)nb + (size_t)b];
             CellP[i].CosmicRayEnergy[b]     = (MyFloat)e_val;
             CellP[i].CosmicRayEnergyPred[b] = (MyFloat)e_val;
-            CellP[i].DtCosmicRayEnergy[b]   = 0;
+            CellP[i].DtCosmicRayEnergy[b]   = keep_rate ? (MyFloat)((e_val - e_old) * inv_dt_rate) : (MyFloat)0;
 #if defined(TRANSPORT_SUBCYCLE) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
             CellP[i].DtCosmicRayEnergy_StreamingLoss[b] = 0;
 #endif
@@ -2236,9 +2265,10 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
                 CellP[i].CosmicRayFluxPred[b][d] = (MyFloat)fv;
             }
 #ifdef CRFLUID_EVOLVE_SPECTRUM
+            const double n_old = (double)CellP[i].CosmicRay_Number_in_Bin[b];
             const double n_val = cr_res->cr_n_new[(size_t)g * (size_t)nb + (size_t)b];
             CellP[i].CosmicRay_Number_in_Bin[b]   = (MyFloat)n_val;
-            CellP[i].DtCosmicRay_Number_in_Bin[b] = 0;
+            CellP[i].DtCosmicRay_Number_in_Bin[b] = keep_rate ? (MyFloat)((n_val - n_old) * inv_dt_rate) : (MyFloat)0;
 #endif
         }
         const double du_h = cr_res->du_cr_heat[(size_t)g];
@@ -2445,7 +2475,8 @@ bool cr_implicit_try_transport_subcycle_step(bool (*skip_cell_fn)(int))
 
     if(!cr_implicit_schur_apply_window_commit(
             act_gas.empty() ? nullptr : act_gas.data(), nb_loc,
-            &res, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0.0, nullptr)) {
+            &res, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0.0, nullptr,
+            /*dt_for_rate=*/dt_max_g)) {
         endrun(90009004);
     }
 
