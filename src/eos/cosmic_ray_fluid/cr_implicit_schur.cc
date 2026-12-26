@@ -385,10 +385,11 @@ double cr_quad_W_tensor(const CrImplicitCellDev &c, double kap, const CrImplicit
     return v.x * Wv.x + v.y * Wv.y + v.z * Wv.z;
 }
 
-/* Bin-global constants precomputed once per call (avoids repeating 19xN_core transcendental calls). */
+/* Bin-global constants precomputed once per call (avoids repeating 19xN_core transcendental calls
+ * while keeping exact original floating-point operations for bit-for-bit parity). */
 struct CrBinConsts {
     double gamma_cr[N_CR_PARTICLE_BINS];
-    double inv_gm1[N_CR_PARTICLE_BINS];
+    double gm1_floor[N_CR_PARTICLE_BINS];
     double rsol[N_CR_PARTICLE_BINS];
     double beta_b[N_CR_PARTICLE_BINS];
     double c_red_b[N_CR_PARTICLE_BINS];
@@ -397,23 +398,24 @@ struct CrBinConsts {
     int    kCR_m[N_CR_PARTICLE_BINS];
     int    kCR_p[N_CR_PARTICLE_BINS];
     int    has_xi_pm[N_CR_PARTICLE_BINS];
-    double beta_p2_over_m2[N_CR_PARTICLE_BINS];
-    double two_over_log_xi_pm_sq[N_CR_PARTICLE_BINS];
+    double beta_p2[N_CR_PARTICLE_BINS];
+    double beta_m2[N_CR_PARTICLE_BINS];
+    double log_xi_pm_sq[N_CR_PARTICLE_BINS];
     double alpha_v[N_CR_PARTICLE_BINS];
     double alpha_qE[N_CR_PARTICLE_BINS];
-    double inv_E_xp_clamp[N_CR_PARTICLE_BINS];
-    double inv_E_xm_clamp[N_CR_PARTICLE_BINS];
+    double E_xp_clamp[N_CR_PARTICLE_BINS];
+    double E_xm_clamp[N_CR_PARTICLE_BINS];
 #endif
 };
 
 static void cr_init_bin_consts(CrBinConsts &bc, struct gas_cell_data *cell_for_beta)
 {
     for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
-        bc.gamma_cr[b] = (double)GAMMA_COSMICRAY(b);
-        bc.inv_gm1[b]  = 1.0 / std::max(1.0e-30, bc.gamma_cr[b] - 1.0);
-        bc.rsol[b]     = (double)cosmicrayfluid_rsol_corrfac(b);
-        bc.beta_b[b]   = (double)return_CRbin_beta_factor(-1, b, cell_for_beta);
-        bc.c_red_b[b]  = (double)CRFLUID_REDUCED_C_CODE(b);
+        bc.gamma_cr[b]  = (double)GAMMA_COSMICRAY(b);
+        bc.gm1_floor[b] = std::max(1.0e-30, bc.gamma_cr[b] - 1.0);
+        bc.rsol[b]      = (double)cosmicrayfluid_rsol_corrfac(b);
+        bc.beta_b[b]    = (double)return_CRbin_beta_factor(-1, b, cell_for_beta);
+        bc.c_red_b[b]   = (double)CRFLUID_REDUCED_C_CODE(b);
     }
 #ifdef CRFLUID_EVOLVE_SPECTRUM
     for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
@@ -428,16 +430,18 @@ static void cr_init_bin_consts(CrBinConsts &bc, struct gas_cell_data *cell_for_b
         bc.kCR_m[b] = km;
         bc.kCR_p[b] = kp;
         bc.has_xi_pm[b] = 0;
-        bc.beta_p2_over_m2[b] = 1.0;
-        bc.two_over_log_xi_pm_sq[b] = 0.0;
+        bc.beta_p2[b] = 1.0;
+        bc.beta_m2[b] = 1.0;
+        bc.log_xi_pm_sq[b] = 1.0;
         if(km >= 0 && kp >= 0) {
             const double xi_pm_sq = ((double)All.CR_global_min_rigidity_in_bin[kp] * (double)All.CR_global_max_rigidity_in_bin[kp])
                                   / ((double)All.CR_global_min_rigidity_in_bin[km] * (double)All.CR_global_max_rigidity_in_bin[km]);
             const double bp = bc.beta_b[kp], bm = bc.beta_b[km];
             if(xi_pm_sq > 0.0 && xi_pm_sq != 1.0 && bp > 0.0 && bm > 0.0) {
-                bc.has_xi_pm[b] = 1;
-                bc.beta_p2_over_m2[b] = (bp * bp) / (bm * bm);
-                bc.two_over_log_xi_pm_sq[b] = 2.0 / std::log(xi_pm_sq);
+                bc.has_xi_pm[b]    = 1;
+                bc.beta_p2[b]      = bp * bp;
+                bc.beta_m2[b]      = bm * bm;
+                bc.log_xi_pm_sq[b] = std::log(xi_pm_sq);
             }
         }
         double av = 0.0, aqE = 1.0;
@@ -457,8 +461,8 @@ static void cr_init_bin_consts(CrBinConsts &bc, struct gas_cell_data *cell_for_b
         const bool nr = (CR_check_if_bin_is_nonrelativistic(b) != 0);
         const double xm_e = nr ? (xm * xm) : xm;
         const double xp_e = nr ? (xp * xp) : xp;
-        bc.inv_E_xp_clamp[b] = 1.0 / (E_GeV * xp_e * (1.0 - 1.0e-4));
-        bc.inv_E_xm_clamp[b] = 1.0 / (E_GeV * xm_e * (1.0 + 1.0e-4));
+        bc.E_xp_clamp[b] = E_GeV * xp_e * (1.0 - 1.0e-4);
+        bc.E_xm_clamp[b] = E_GeV * xm_e * (1.0 + 1.0e-4);
     }
 #endif
 }
@@ -473,7 +477,6 @@ struct CrCellSpectralCtx {
     Vec3<double> B0;
     Vec3<double> bhat;
     double Bmag2;
-    double inv_Bmag2;
     double bbGB;
 #endif
 };
@@ -494,7 +497,6 @@ static inline CrCellSpectralCtx cr_build_cell_spectral_ctx(const struct particle
     ctx.Bmag2 = ctx.B0.norm_sq();
     if(ctx.Bmag2 > 0.0) {
         const double inv_Bmag = 1.0 / std::sqrt(ctx.Bmag2);
-        ctx.inv_Bmag2 = 1.0 / ctx.Bmag2;
         ctx.bhat = ctx.B0 * inv_Bmag;
         ctx.bbGB = -dot(ctx.bhat, cell[i].Gradients.B.matvec(ctx.bhat)) * inv_Bmag;
     }
@@ -524,12 +526,12 @@ static inline void cr_compute_spectral_flux_factors_fast(const struct gas_cell_d
     const double closure_f1 = 3.0 - 2.0 * three_chi;
     const double closure_f2 = 1.0 - three_chi;
     const double P0_cr = (double)Get_Gas_CosmicRayPressure(i, b, const_cast<struct gas_cell_data *>(cell));
-    const double fac_f = -rsol * kap_abs * (ctx.V_i * ctx.inv_a_fac) * bc.inv_gm1[b];
+    const double fac_f = -rsol * kap_abs * (ctx.V_i * ctx.inv_a_fac) / bc.gm1_floor[b];
     Vec3<double> df = cell[i].Gradients.CosmicRayPressure[b];
 #ifdef MAGNETIC
     if(ctx.Bmag2 > 0.0) {
         const double gdotB = dot(df, ctx.B0);
-        df = fac_f * ((closure_f1 * gdotB * ctx.inv_Bmag2) * ctx.B0 + ctx.bhat * (closure_f2 * P0_cr * ctx.bbGB));
+        df = fac_f * ((closure_f1 * gdotB / ctx.Bmag2) * ctx.B0 + ctx.bhat * (closure_f2 * P0_cr * ctx.bbGB));
     } else {
         df = fac_f * closure_f1 * df;
     }
@@ -552,7 +554,7 @@ static inline void cr_compute_spectral_flux_factors_fast(const struct gas_cell_d
         const double kap_m = std::fabs((double)cell[i].CosmicRayDiffusionCoeff[bc.kCR_m[b]]);
         const double kap_p = std::fabs((double)cell[i].CosmicRayDiffusionCoeff[bc.kCR_p[b]]);
         if(kap_m > 0.0 && kap_p > 0.0) {
-            const double cand = bc.two_over_log_xi_pm_sq[b] * std::log(bc.beta_p2_over_m2[b] * (kap_m / kap_p));
+            const double cand = 2.0 * std::log((bc.beta_p2[b] * kap_m) / (bc.beta_m2[b] * kap_p)) / bc.log_xi_pm_sq[b];
             if(std::isfinite(cand)) { alpha_nu = cand; }
         }
     }
@@ -1415,6 +1417,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
         Kokkos::deep_copy(exec, d_E0,    d_E);
         Kokkos::deep_copy(exec, d_N0,    d_N);
         upload_vec(d_roff, row_off);
+        /* Always upload d_edges (needed by cr_imp_init_diag for non-Schwarz/Cholesky fallback
+         * and by ML warm-start hooks dv.d_edges) via zero-copy unmanaged view. */
+        if(n_edges > 0) { upload_vec(d_edges, edges); }
         /* Fence before local mirror views h_cells..h_rmax leave scope (safe on HIP & pinned host memory). */
         exec.fence("cr_imp_core_h2d");
     }
@@ -1431,11 +1436,6 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     const bool use_schwarz    = (use_scalar_csr && n_core >= 64);
     constexpr int kChunk = 256;
     const int n_chunks = (n_core + kChunk - 1) / kChunk;
-
-    /* Only upload 56-byte Vec3d d_edges when the scalar-CSR path is NOT used (saves ~28 MB H2D/call). */
-    if(!use_scalar_csr && n_edges > 0) {
-        upload_vec(d_edges, edges);
-    }
 
     int n_blk       = 0;
     int blk_mat_nnz = 0;
@@ -1564,52 +1564,89 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 c_vol[(size_t)c] = vc;
             }
 
-            /* Block-stencil CSR + Coarse boundary stencil CSR: compute per-cell stencils in parallel
-             * across OpenMP threads, then deterministically scatter in ascending cell order m=0..n_core-1. */
-            std::vector<std::vector<int>> cell_touched((size_t)n_core);
-            std::vector<std::vector<std::pair<int, double>>> cell_cbnd((size_t)n_core);
+            /* Block-stencil CSR + Coarse boundary stencil CSR: flat zero-allocation OpenMP pass
+             * (slot [row_off[m]+m .. row_off[m+1]+m] holds at most deg(m)+1 entries per cell m),
+             * followed by deterministic ascending-m scatter into blk_st_cells and cbnd CSRs. */
+            const size_t flat_cap = (size_t)n_edges + (size_t)n_core;
+            std::vector<int>    touched_flat(flat_cap);
+            std::vector<int>    touched_len((size_t)n_core, 0);
+            std::vector<int>    cbnd_c_flat(flat_cap);
+            std::vector<double> cbnd_g_flat(flat_cap);
+            std::vector<int>    cbnd_len((size_t)n_core, 0);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if(n_core >= 256)
 #endif
             for(int m = 0; m < n_core; m++) {
-                auto &t = cell_touched[(size_t)m];
                 const int e0 = row_off[(size_t)m], e1 = row_off[(size_t)m + 1u];
-                t.reserve((size_t)(e1 - e0 + 1));
-                t.push_back(blk_id[(size_t)m]);
+                const size_t base = (size_t)e0 + (size_t)m;
+                int nt = 0;
+                touched_flat[base + (size_t)(nt++)] = blk_id[(size_t)m];
                 const int cm = c_id[(size_t)m];
-                auto &g_loc = cell_cbnd[(size_t)m];
+                int ng = 0;
                 double g_self = 0.0;
                 bool has_cross = false;
                 for(int e = e0; e < e1; e++) {
                     const CrParEdge &pe = par_edges[(size_t)e];
-                    t.push_back(blk_id[(size_t)pe.j]);
+                    touched_flat[base + (size_t)(nt++)] = blk_id[(size_t)pe.j];
                     const int cj = c_id[(size_t)pe.j];
                     if(cj == cm || pe.wb_ij == 0.0) { continue; }
                     has_cross = true;
                     g_self -= pe.wb_ij;
                     bool found = false;
-                    for(auto &kv : g_loc) {
-                        if(kv.first == cj) { kv.second += pe.wb_ij; found = true; break; }
+                    for(int q = 0; q < ng; q++) {
+                        if(cbnd_c_flat[base + (size_t)q] == cj) {
+                            cbnd_g_flat[base + (size_t)q] += pe.wb_ij;
+                            found = true;
+                            break;
+                        }
                     }
-                    if(!found) { g_loc.push_back({cj, pe.wb_ij}); }
+                    if(!found) {
+                        cbnd_c_flat[base + (size_t)ng] = cj;
+                        cbnd_g_flat[base + (size_t)ng] = pe.wb_ij;
+                        ng++;
+                    }
                 }
-                std::sort(t.begin(), t.end());
-                t.erase(std::unique(t.begin(), t.end()), t.end());
+                std::sort(touched_flat.begin() + (ptrdiff_t)base,
+                          touched_flat.begin() + (ptrdiff_t)(base + (size_t)nt));
+                nt = (int)(std::unique(touched_flat.begin() + (ptrdiff_t)base,
+                                       touched_flat.begin() + (ptrdiff_t)(base + (size_t)nt))
+                           - (touched_flat.begin() + (ptrdiff_t)base));
+                touched_len[(size_t)m] = nt;
+
                 if(has_cross) {
-                    g_loc.push_back({cm, g_self});
-                    std::sort(g_loc.begin(), g_loc.end(),
-                              [](const std::pair<int, double> &a, const std::pair<int, double> &b) {
-                                  return a.first < b.first;
-                              });
-                    g_loc.erase(std::remove_if(g_loc.begin(), g_loc.end(),
-                                               [](const std::pair<int, double> &kv) { return kv.second == 0.0; }),
-                                g_loc.end());
+                    cbnd_c_flat[base + (size_t)ng] = cm;
+                    cbnd_g_flat[base + (size_t)ng] = g_self;
+                    ng++;
+                    /* Small insertion sort by coarse index (ng <= ~16 typically) */
+                    for(int a = 1; a < ng; a++) {
+                        const int kc = cbnd_c_flat[base + (size_t)a];
+                        const double kg = cbnd_g_flat[base + (size_t)a];
+                        int b_idx = a - 1;
+                        while(b_idx >= 0 && cbnd_c_flat[base + (size_t)b_idx] > kc) {
+                            cbnd_c_flat[base + (size_t)(b_idx + 1)] = cbnd_c_flat[base + (size_t)b_idx];
+                            cbnd_g_flat[base + (size_t)(b_idx + 1)] = cbnd_g_flat[base + (size_t)b_idx];
+                            b_idx--;
+                        }
+                        cbnd_c_flat[base + (size_t)(b_idx + 1)] = kc;
+                        cbnd_g_flat[base + (size_t)(b_idx + 1)] = kg;
+                    }
+                    int kept = 0;
+                    for(int a = 0; a < ng; a++) {
+                        if(cbnd_g_flat[base + (size_t)a] != 0.0) {
+                            cbnd_c_flat[base + (size_t)kept] = cbnd_c_flat[base + (size_t)a];
+                            cbnd_g_flat[base + (size_t)kept] = cbnd_g_flat[base + (size_t)a];
+                            kept++;
+                        }
+                    }
+                    cbnd_len[(size_t)m] = kept;
                 }
             }
 
             std::vector<int> blk_st_cnt((size_t)n_blk, 0);
             for(int m = 0; m < n_core; m++) {
-                for(int k : cell_touched[(size_t)m]) { blk_st_cnt[(size_t)k]++; }
+                const size_t base = (size_t)row_off[(size_t)m] + (size_t)m;
+                const int nt = touched_len[(size_t)m];
+                for(int q = 0; q < nt; q++) { blk_st_cnt[(size_t)touched_flat[base + (size_t)q]]++; }
             }
             std::vector<int> blk_st_off((size_t)n_blk + 1u, 0);
             int n_blk_st = 0;
@@ -1621,7 +1658,10 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             std::vector<int> blk_st_cells((size_t)n_blk_st);
             std::vector<int> blk_st_cur = blk_st_off;
             for(int m = 0; m < n_core; m++) {
-                for(int k : cell_touched[(size_t)m]) {
+                const size_t base = (size_t)row_off[(size_t)m] + (size_t)m;
+                const int nt = touched_len[(size_t)m];
+                for(int q = 0; q < nt; q++) {
+                    const int k = touched_flat[base + (size_t)q];
                     blk_st_cells[(size_t)blk_st_cur[(size_t)k]++] = m;
                 }
             }
@@ -1633,13 +1673,16 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             std::vector<std::vector<std::pair<int, double>>> by_c((size_t)nc);
             cbnd_off.push_back(0);
             for(int m = 0; m < n_core; m++) {
-                const auto &g_loc = cell_cbnd[(size_t)m];
-                if(g_loc.empty()) { continue; }
+                const int ng = cbnd_len[(size_t)m];
+                if(ng <= 0) { continue; }
+                const size_t base = (size_t)row_off[(size_t)m] + (size_t)m;
                 const int idx_b = (int)cbnd_m.size();
-                for(const auto &kv : g_loc) {
-                    cbnd_c.push_back(kv.first);
-                    cbnd_g.push_back(kv.second);
-                    by_c[(size_t)kv.first].push_back({idx_b, kv.second});
+                for(int q = 0; q < ng; q++) {
+                    const int cc = cbnd_c_flat[base + (size_t)q];
+                    const double cg = cbnd_g_flat[base + (size_t)q];
+                    cbnd_c.push_back(cc);
+                    cbnd_g.push_back(cg);
+                    by_c[(size_t)cc].push_back({idx_b, cg});
                 }
                 cbnd_m.push_back(m);
                 cbnd_off.push_back((int)cbnd_c.size());
@@ -3712,8 +3755,8 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
                     loc_strang2_bad |= 1;
                     break;
                 }
-                const double N_min = e_b * bin_consts.inv_E_xp_clamp[b];
-                const double N_max = e_b * bin_consts.inv_E_xm_clamp[b];
+                const double N_min = e_b / bin_consts.E_xp_clamp[b];
+                const double N_max = e_b / bin_consts.E_xm_clamp[b];
                 double n_new = std::min(std::max(ow.cr_n[b], N_min), N_max);
                 if(!(n_new > 0.0) || !std::isfinite(n_new)) { n_new = 0.0; }
                 ow.cr_n[b] = n_new;
