@@ -1792,11 +1792,16 @@ bool ml_deploy_load_state_staged(FILE *fd, bool saw_eof)
     uint64_t dig = 14695981039346656037ULL;
     for(const GmldRecord &rec : recs) {dig = hash_gmld_record(rec, dig);}
 
-    /* Optional GMLB v1 trailer (clean EOF when absent for full backward compatibility). */
+    /* Optional GMLB v1 trailer (clean EOF when absent; I/O read errors strictly rejected!). */
     std::vector<uint8_t> staged_blob;
     char bmagic[4] = {0};
     const size_t n_bm = fread(bmagic, 1, 4, fd);
-    if(n_bm != 0u) {
+    if(n_bm == 0u) {
+        if(ferror(fd) || !feof(fd)) {
+            g_staged_gmld.status = GMLD_STAGE_CORRUPT;
+            return false;
+        }
+    } else {
         if(n_bm != 4u || memcmp(bmagic, "GMLB", 4) != 0) {
             g_staged_gmld.status = GMLD_STAGE_CORRUPT;
             return false;

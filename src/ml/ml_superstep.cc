@@ -9739,8 +9739,17 @@ void ml_superstep_before_closing_kick(void)
     /* Capture pre-cooling hydro DtInternalEnergy on active gas cells BEFORE cooling zeroes it (P1-1!) */
     ss_capture_pre_cool_hydro_dtu();
     /* Exact trapezoidal cross-boundary MFM impulse & energy reconciliation for any just-committed
-     * open-boundary embedded gas core-flow pocket (matching exterior opening+closing half-kicks). */
-    ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
+     * open-boundary embedded gas core-flow pocket (if a boundary shock triggers KDK recovery, refresh
+     * native gravity + hydro and re-verify before do_second_halfstep_kick() with zero energy clipping!). */
+    if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
+        ml_ss_mp_coord::g_cf_grav_rerun_needed = 1;
+        cf_run_fresh_grav_if_needed();
+        compute_hydro_densities_and_forces();
+        ml_ss_mp_coord::g_cf_grav_rerun_needed = 1;
+        cf_run_fresh_grav_if_needed();
+        ss_capture_pre_cool_hydro_dtu();
+        (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
+    }
 
     const ml_ss_mp::PreKickBranch br = ml_ss_mp::select_pre_kick_branch(
         g_ss_ctx.pending_recovery_unmask_grav,

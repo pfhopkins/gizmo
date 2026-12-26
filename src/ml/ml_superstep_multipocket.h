@@ -105,12 +105,15 @@ struct CfPocketCtx {
 
     /* Closing trapezoidal boundary MFM flux reconciliation state (embedded gas pockets) */
     bool                         pending_bndry_reconcile = false;
+    bool                         rec_bndry_can_recover   = false;
     int                          rec_bndry_tot_members   = 0;
     double                       rec_bndry_dt            = 0.0;
     double                       rec_bndry_F0[3]         = {0.0, 0.0, 0.0};
     double                       rec_bndry_Erate0        = 0.0;
+    MlCfPocketMeta               rec_bndry_meta{};
     std::vector<int>             rec_bndry_indices;
     std::vector<MlParticleKey>   rec_bndry_keys;
+    std::vector<MlCfMemberState> rec_bndry_open_states;
 
     /* Telemetry */
     uint64_t stat_windows        = 0ULL;
@@ -186,7 +189,8 @@ static inline double cf_key_overlap_frac(const std::vector<MlParticleKey> &cur,
 }
 
 /* Resolve cohort budget across ALL stored cohorts by >=50% key overlap (slot-independent!).
- * Never evicts a lifetime-locked collisionless cohort while any unlocked entry exists. */
+ * Strictly excludes entries referenced by any open/calibrating/shadow pocket AND all lifetime-locked
+ * collisionless cohorts from eviction; returns -1 (fail-closed admission veto) if no slot is eligible! */
 static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKey> &cur_keys_sorted,
                                                   int64_t ti_cur)
 {
@@ -204,15 +208,25 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
         g_cf_cohort_budgets.push_back(std::move(nb));
         return (int)g_cf_cohort_budgets.size() - 1;
     }
-    /* Evict oldest unlocked entry (preserving locked collisionless cohorts whenever possible) */
+    /* Evict oldest unlocked entry not referenced by any active pocket; NEVER overwrite locked/in-use entries! */
     int ev_idx = -1;
     int64_t ev_ti = INT64_MAX;
     for(size_t b = 0; b < g_cf_cohort_budgets.size(); b++) {
+        bool in_use = false;
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            const CfPocketCtx &pc = g_cf_pockets[r];
+            if(pc.active_budget_idx == (int)b &&
+               (pc.window_open || pc.shadow_pending || pc.pending_elapsed_recovery ||
+                ml_op_core_flow_has_active_calibration(r))) {
+                in_use = true; break;
+            }
+        }
+        if(in_use) {continue;}
         const auto &cb = g_cf_cohort_budgets[b];
         const bool locked_like = cb.headroom_recal_used || (std::fabs(cb.cum_signed_alpha) >= 0.018);
         if(!locked_like && cb.alpha_budget_ti < ev_ti) {ev_ti = cb.alpha_budget_ti; ev_idx = (int)b;}
     }
-    if(ev_idx < 0) {ev_idx = 0;}
+    if(ev_idx < 0) {return -1;} /* All 32 entries are in-use or lifetime-locked: fail closed! */
     g_cf_cohort_budgets[(size_t)ev_idx] = std::move(nb);
     return ev_idx;
 }
@@ -1008,41 +1022,50 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         const bool has_cb = (!pc.meta.has_gas && pc.active_budget_idx >= 0 &&
                              (size_t)pc.active_budget_idx < g_cf_cohort_budgets.size());
         const double rec_cap = cf_alpha_budget_cap(pc.meta.has_gas != 0, pc.mode);
-        prop_rec_ok = ml_op_core_flow_propose_collective(
-            MPI_COMM_WORLD, /*mode=*/2, pc.meta, dt_el,
-            pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
-            pc.meta.has_gas ? rec_ub.data() : nullptr,
-            pc.meta.has_gas ? rec_duc.data() : nullptr,
-            rec_out.empty() ? nullptr : rec_out.data(), &ev_dummy, &alpha_rec, nullptr, /*kdk_sub_mult=*/1);
-        if(prop_rec_ok && has_cb) {
-            MPI_Bcast(&alpha_rec, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-            const auto &cb = g_cf_cohort_budgets[(size_t)pc.active_budget_idx];
-            if(std::fabs(cb.cum_signed_alpha + alpha_rec) > rec_cap) {
-                /* Tighten recovery with 2x finer KDK substeps when 1x defect would exceed remaining headroom */
-                std::vector<MlCfMemberOut> rec_2x((size_t)n_local);
-                double alpha_2x = 0.0;
-                if(ml_op_core_flow_propose_collective(
-                       MPI_COMM_WORLD, /*mode=*/2, pc.meta, dt_el,
-                       pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
-                       nullptr, nullptr, rec_2x.empty() ? nullptr : rec_2x.data(),
-                       &ev_dummy, &alpha_2x, nullptr, /*kdk_sub_mult=*/2)) {
-                    MPI_Bcast(&alpha_2x, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-                    if(std::fabs(alpha_2x) < std::fabs(alpha_rec)) {
-                        rec_out   = std::move(rec_2x);
-                        alpha_rec = alpha_2x;
-                    }
+        auto fits_cb = [&](double a_cand) -> bool {
+            if(!has_cb) {return true;}
+            if(!std::isfinite(a_cand)) {return false;}
+            return (std::fabs(g_cf_cohort_budgets[(size_t)pc.active_budget_idx].cum_signed_alpha + a_cand) <= rec_cap);
+        };
+        /* Try Mode 2 KDK at 1x, then 2x/4x refinement if needed to fit remaining collisionless headroom */
+        const int mults[3] = {1, 2, 4};
+        for(int mi = 0; mi < 3; mi++) {
+            std::vector<MlCfMemberOut> cand_out((size_t)n_local);
+            double a_cand = 0.0;
+            if(ml_op_core_flow_propose_collective(
+                   MPI_COMM_WORLD, /*mode=*/2, pc.meta, dt_el,
+                   pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
+                   pc.meta.has_gas ? rec_ub.data() : nullptr,
+                   pc.meta.has_gas ? rec_duc.data() : nullptr,
+                   cand_out.empty() ? nullptr : cand_out.data(), &ev_dummy, &a_cand, nullptr, mults[mi])) {
+                MPI_Bcast(&a_cand, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+                if(fits_cb(a_cand)) {
+                    rec_out     = std::move(cand_out);
+                    alpha_rec   = a_cand;
+                    prop_rec_ok = true;
+                    break;
                 }
+            } else if(!has_cb) {
+                break;
             }
         }
         if(!prop_rec_ok) {
-            prop_rec_ok = ml_op_core_flow_propose_collective(
-                MPI_COMM_WORLD, /*mode=*/3, pc.meta, dt_el,
-                pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
-                pc.meta.has_gas ? rec_ub.data() : nullptr,
-                pc.meta.has_gas ? rec_duc.data() : nullptr,
-                rec_out.empty() ? nullptr : rec_out.data(), &ev_dummy, &alpha_rec);
+            std::vector<MlCfMemberOut> cand_m3((size_t)n_local);
+            double a_m3 = 0.0;
+            if(ml_op_core_flow_propose_collective(
+                   MPI_COMM_WORLD, /*mode=*/3, pc.meta, dt_el,
+                   pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
+                   pc.meta.has_gas ? rec_ub.data() : nullptr,
+                   pc.meta.has_gas ? rec_duc.data() : nullptr,
+                   cand_m3.empty() ? nullptr : cand_m3.data(), &ev_dummy, &a_m3)) {
+                MPI_Bcast(&a_m3, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+                if(fits_cb(a_m3)) {
+                    rec_out     = std::move(cand_m3);
+                    alpha_rec   = a_m3;
+                    prop_rec_ok = true;
+                }
+            }
         }
-        if(prop_rec_ok) {MPI_Bcast(&alpha_rec, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);}
     }
     int apply_loc = (prop_rec_ok && cf_validate_members_match(&pc, pc.member_keys.data(), n_local, &rec_out)) ? 1 : 0;
     int apply_all = 0;
@@ -2047,6 +2070,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         /* Bind slot r to cohort-keyed global budget registry BEFORE readiness/calibration checks
          * so a locked cohort retains its lifetime drift budget even if assigned to a different slot! */
         const int b_idx = cf_find_or_create_cohort_budget(glob_keys_sorted, (int64_t)All.Ti_Current);
+        if(b_idx < 0) {charge_exit_ms(); continue;} /* Registry saturated with locked/in-use cohorts: fail closed */
         pc.active_budget_idx = b_idx;
         CfCohortBudget &cb = g_cf_cohort_budgets[(size_t)b_idx];
 
@@ -2884,14 +2908,17 @@ static void cf_close_due_windows(void)
                 MPI_Allreduce(loc_fe, glob_fe, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
                 MPI_Allreduce(&loc_nm, &glob_nm, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
                 pc.pending_bndry_reconcile = (glob_nm > 0);
+                pc.rec_bndry_can_recover   = (glob_nm > 0);
                 pc.rec_bndry_tot_members   = glob_nm;
                 pc.rec_bndry_dt            = pc.open_dt_phys;
                 pc.rec_bndry_F0[0]         = glob_fe[0];
                 pc.rec_bndry_F0[1]         = glob_fe[1];
                 pc.rec_bndry_F0[2]         = glob_fe[2];
                 pc.rec_bndry_Erate0        = glob_fe[3];
+                pc.rec_bndry_meta          = pc.meta;
                 pc.rec_bndry_indices       = pc.member_indices;
                 pc.rec_bndry_keys          = pc.member_keys;
+                pc.rec_bndry_open_states   = pc.open_states;
             }
             cf_arm_post_advance_suppression(pc, /*arm_closing=*/true, /*arm_cooling=*/false);
         } else if(!did_rec) {
@@ -2913,17 +2940,20 @@ static void cf_close_due_windows(void)
 /* Exact trapezoidal cross-boundary MFM momentum & energy reconciliation at closing tick t_1
  * (called inside ml_superstep_before_closing_kick() immediately after fresh closing hydro_force()
  * and before do_second_halfstep_kick()). Closes the opening-vs-closing boundary flux difference
- * dP = 0.5*dt*(F1 - F0) and dE = 0.5*dt*(Erate1 - Erate0) so pocket + exterior conservation
- * matches native leapfrog opening+closing half-kicks to machine precision! */
-static void cf_reconcile_closing_boundary_fluxes(void)
+ * dP = 0.5*dt*(F1 - F0) and dE = 0.5*dt*(Erate1 - Erate0) with ZERO clipping or dropped energy:
+ * if a violent cross-boundary shock exceeds thermal slack or the 15% bound, rolls back to the
+ * opening state, recovers via Mode 2 KDK (2x), and returns true so caller refreshes gravity + hydro
+ * before re-checking (stopping fail-closed if even the recovered endpoint cannot close!). */
+static bool cf_reconcile_closing_boundary_fluxes(void)
 {
+    bool need_force_rerun = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.pending_bndry_reconcile) {continue;}
         pc.pending_bndry_reconcile = false;
         const double dt_w = pc.rec_bndry_dt;
         if(!(dt_w > 0.0) || pc.rec_bndry_tot_members <= 0) {
-            pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); continue;
+            pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear(); continue;
         }
         /* Verify 100% exact key match & collective cohort coverage (guards against migration/deletion
          * between cf_close_due_windows and cf_reconcile_closing_boundary_fluxes!). */
@@ -2943,7 +2973,7 @@ static void cf_reconcile_closing_boundary_fluxes(void)
         const int loc_chk[2] = {loc_matched, loc_mismatch};
         MPI_Allreduce(loc_chk, glob_chk, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         if(glob_chk[1] != 0 || glob_chk[0] != pc.rec_bndry_tot_members) {
-            pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); continue;
+            pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear(); continue;
         }
 
         /* Pass 1: total mass, COM velocity, and thermal slack at closing t_1 */
@@ -2964,7 +2994,9 @@ static void cf_reconcile_closing_boundary_fluxes(void)
             }
         }
         MPI_Allreduce(loc_m6, glob_m6, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        if(!(glob_m6[0] > 0.0)) {pc.rec_bndry_indices.clear(); continue;}
+        if(!(glob_m6[0] > 0.0)) {
+            pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear(); continue;
+        }
         const double vc1[3] = {glob_m6[1] / glob_m6[0], glob_m6[2] / glob_m6[0], glob_m6[3] / glob_m6[0]};
 
         /* Pass 2: exact closing MFM Gauss-divergence telescoping F_bndry(t_1) & Erate_bndry(t_1) */
@@ -2998,21 +3030,102 @@ static void cf_reconcile_closing_boundary_fluxes(void)
         const double E_pock  = std::max(1.0e-30, glob_m6[5] + glob_f5[4]);
         const double u_slack = glob_m6[4];
 
-        /* Apply exact rigid COM velocity shift (preserves internal K, L, x1 identically!) */
-        double s_u = 1.0;
-        bool shock_exceeded = false;
-        if(std::isfinite(dE_rec) && std::fabs(dE_rec) > 1.0e-14 * E_pock) {
-            if(u_slack > 1.0e-30 && (u_slack + dE_rec) > 0.0 && std::fabs(dE_rec) <= 0.15 * E_pock) {
-                s_u = 1.0 + dE_rec / u_slack;
-            } else {
-                shock_exceeded = true;
-                if(u_slack > 1.0e-30) {
-                    const double lim = 0.15 * E_pock;
-                    const double dE_c = std::max(-0.9 * u_slack, std::max(-lim, std::min(lim, dE_rec)));
-                    s_u = std::max(0.1, 1.0 + dE_c / u_slack);
+        const bool energy_fits = std::isfinite(dE_rec) &&
+                                 (std::fabs(dE_rec) <= 1.0e-14 * E_pock ||
+                                  (u_slack > 1.0e-30 && (u_slack + dE_rec) > 0.0 &&
+                                   std::fabs(dE_rec) <= 0.15 * E_pock));
+        if(!energy_fits) {
+            /* NEVER clip or drop an energy imbalance! Roll back to opening state, recover via 2x
+             * Mode 2 KDK, and refresh native gravity + hydro BEFORE closing kick (fail-closed if
+             * even the recovered endpoint cannot close within the bounded trapezoidal energy gate). */
+            if(pc.mode == 1) {
+                pc.cal_epoch++;
+                pc.shadow_verified_dt = 0.0;
+                pc.shadow_b_cap       = (pc.last_b_cut > 2) ? (pc.last_b_cut - 1) : 2;
+            }
+            const int n_loc_r = (int)pc.rec_bndry_indices.size();
+            int can_rec_loc = (pc.rec_bndry_can_recover &&
+                               (int)pc.rec_bndry_open_states.size() == n_loc_r) ? 1 : 0;
+            if(can_rec_loc) {
+                for(int k = 0; k < n_loc_r; k++) {
+                    if(pc.rec_bndry_open_states[(size_t)k].key != pc.rec_bndry_keys[(size_t)k]) {
+                        can_rec_loc = 0; break;
+                    }
                 }
             }
+            int can_rec_all = 0;
+            MPI_Allreduce(&can_rec_loc, &can_rec_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            pc.rec_bndry_can_recover = false;
+            if(!can_rec_all) {
+                cf_fatal_recovery_stop("ml_superstep:cf_bndry_reconcile",
+                                       "ml_superstep core-flow: unclosable closing boundary energy flux");
+                pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear();
+                return false;
+            }
+            std::vector<double> rec_ub((size_t)n_loc_r, -1.0), rec_duc((size_t)n_loc_r, 0.0), rec_ne((size_t)n_loc_r, -1.0);
+            int cool_loc = 1;
+#if defined(COOLING) && !defined(RADTRANSFER)
+            {
+                const double v_sc_r = cf_compute_v_scale_collective(pc.rec_bndry_open_states, pc.rec_bndry_meta);
+                std::vector<int> g_idx, g_pos;
+                std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
+                for(int k = 0; k < n_loc_r; k++) {
+                    if(pc.rec_bndry_open_states[(size_t)k].is_gas) {
+                        const double dtk_k = ml_cf_eval_dt_kick(pc.rec_bndry_open_states[(size_t)k], v_sc_r, dt_w);
+                        g_pos.push_back(k); g_idx.push_back(pc.rec_bndry_indices[(size_t)k]);
+                        u0_v.push_back(pc.rec_bndry_open_states[(size_t)k].u);
+                        ua_v.push_back(ml_cf_thermal_baseline(pc.rec_bndry_open_states[(size_t)k].u,
+                                                              pc.rec_bndry_open_states[(size_t)k].dtu_hyd,
+                                                              dtk_k, (double)All.MinEgySpec));
+                        rho0_v.push_back(pc.rec_bndry_open_states[(size_t)k].rho);
+                        ne0_v.push_back(pc.rec_bndry_open_states[(size_t)k].ne);
+                    }
+                }
+                if(!g_idx.empty()) {
+                    std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
+                    if(ml_op_cooling_eval_strang_batch(false, g_idx.data(), (int)g_idx.size(),
+                                                       u0_v.data(), ua_v.data(), dt_w, CF_GAS_GAMMA,
+                                                       u1_v.data(), dc_v.data(), ne_v.data(),
+                                                       rho0_v.data(), ne0_v.data())) {
+                        for(size_t g = 0; g < g_idx.size(); g++) {
+                            rec_ub[(size_t)g_pos[g]]  = u1_v[g];
+                            rec_duc[(size_t)g_pos[g]] = dc_v[g];
+                            rec_ne[(size_t)g_pos[g]]  = ne_v[g];
+                        }
+                    } else {cool_loc = 0;}
+                }
+            }
+#endif
+            int cool_all = 0;
+            MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            std::vector<MlCfMemberOut> rec_out((size_t)n_loc_r);
+            const bool r_ok = (cool_all != 0) && ml_op_core_flow_propose_collective(
+                MPI_COMM_WORLD, /*mode=*/2, pc.rec_bndry_meta, dt_w,
+                pc.rec_bndry_open_states.empty() ? nullptr : pc.rec_bndry_open_states.data(), n_loc_r,
+                rec_ub.data(), rec_duc.data(), rec_out.empty() ? nullptr : rec_out.data(),
+                nullptr, nullptr, nullptr, /*kdk_sub_mult=*/2);
+            if(!r_ok) {
+                cf_fatal_recovery_stop("ml_superstep:cf_bndry_reconcile_kdk",
+                                       "ml_superstep core-flow: boundary-shock KDK recovery failed");
+                pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear();
+                return false;
+            }
+            for(int k = 0; k < n_loc_r; k++) {
+                cf_write_evolved_member_state(pc.rec_bndry_indices[(size_t)k], rec_out[(size_t)k],
+                                              rec_ne[(size_t)k], dt_w);
+            }
+            if(n_loc_r > 0) {
+                cf_spatial_grid_relink_members(pc.rec_bndry_indices);
+                cf_notify_native_pos_h_dirty(pc.rec_bndry_indices);
+            }
+            gpu_particles_arena_invalidate();
+            pc.pending_bndry_reconcile = true; /* Re-check exact trapezoidal flux after fresh gravity+hydro! */
+            need_force_rerun = true;
+            continue;
         }
+
+        /* Exact unclipped trapezoidal COM momentum & thermal energy closure (zero clipping!) */
+        const double s_u = (std::fabs(dE_rec) > 1.0e-14 * E_pock) ? (1.0 + dE_rec / u_slack) : 1.0;
         bool modified_any = false;
         for(int i : pc.rec_bndry_indices) {
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
@@ -3032,15 +3145,11 @@ static void cf_reconcile_closing_boundary_fluxes(void)
             modified_any = true;
         }
         if(modified_any) {gpu_particles_arena_invalidate();}
-        if(shock_exceeded && pc.mode == 1) {
-            /* Large opening-to-closing boundary flux shift: step down future horizon & recalibrate. */
-            pc.cal_epoch++;
-            pc.shadow_verified_dt = 0.0;
-            pc.shadow_b_cap       = (pc.last_b_cut > 2) ? (pc.last_b_cut - 1) : 2;
-        }
         pc.rec_bndry_indices.clear();
         pc.rec_bndry_keys.clear();
+        pc.rec_bndry_open_states.clear();
     }
+    return need_force_rerun;
 }
 
 static void cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool is_topo)
