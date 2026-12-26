@@ -83,7 +83,7 @@ using MlCfMemSpace  = MlCfExecSpace::memory_space;
 
 constexpr int    ML_CF_MAX_GRID_AXIS = 16;
 constexpr int    ML_CF_MAX_CELLS     = ML_CF_MAX_GRID_AXIS * ML_CF_MAX_GRID_AXIS * ML_CF_MAX_GRID_AXIS; /* 4096 */
-constexpr int    ML_CF_MAX_TEACH     = 2048;
+constexpr int    ML_CF_MAX_TEACH     = 512;
 constexpr double ML_CF_NGB_RAD_FAC   = 2.2;
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -114,7 +114,6 @@ struct MlCfNormAux {
     double   y_scale[6]  = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
     int      n_in        = 0;
     int      n_out       = 0;
-    int      use_scaffold = 0;
 };
 
 static inline void ml_cf_pack_aux(const MlCfNormAux &na, double aux[ML_CF_AUX_COUNT])
@@ -132,7 +131,6 @@ static inline void ml_cf_pack_aux(const MlCfNormAux &na, double aux[ML_CF_AUX_CO
     for(int o = 0; o < na.n_out && o < 6; o++) {
         aux[25 + o]     = na.y_scale[o];
     }
-    aux[31] = na.use_scaffold ? 1.0 : 0.0;
 }
 
 static inline bool ml_cf_unpack_aux(const double *aux, uint32_t n_aux, int expect_in, int expect_out, MlCfNormAux &na)
@@ -154,7 +152,6 @@ static inline bool ml_cf_unpack_aux(const double *aux, uint32_t n_aux, int expec
         na.y_scale[o] = aux[25 + o];
         if(!std::isfinite(na.y_scale[o]) || !(na.y_scale[o] > 1.0e-12)) {return false;}
     }
-    na.use_scaffold = (aux[31] > 0.5) ? 1 : 0;
     return true;
 }
 
@@ -261,7 +258,6 @@ struct MlCfDevWs {
     Kokkos::View<double*[3],       MlCfMemSpace> d_r0_rel;
     Kokkos::View<double*[3],       MlCfMemSpace> d_r1_rel;
     Kokkos::View<MlCfMemberOut*,   MlCfMemSpace> d_out;
-    Kokkos::View<MlCfMemberOut*,   MlCfMemSpace> d_scaf;
     size_t cap_mem = 0u;
 
     bool ensure(size_t n_all)
@@ -278,7 +274,6 @@ struct MlCfDevWs {
             d_r0_rel     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r0rel", ncap);
             d_r1_rel     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r1rel", ncap);
             d_out        = Kokkos::View<MlCfMemberOut*,   MlCfMemSpace>("ml_cf_out", ncap);
-            d_scaf       = Kokkos::View<MlCfMemberOut*,   MlCfMemSpace>("ml_cf_scaf", ncap);
             d_cell_off   = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_coff", ML_CF_MAX_CELLS + 1);
             cap_mem      = ncap;
             return true;
@@ -300,7 +295,6 @@ struct MlCfDevWs {
         d_r0_rel     = {};
         d_r1_rel     = {};
         d_out        = {};
-        d_scaf       = {};
         cap_mem      = 0u;
     }
 };
@@ -728,33 +722,16 @@ static bool ml_cf_gather_members_sorted(MPI_Comm comm,
     return true;
 }
 
-/* Experimental hybrid-regime predicate: use a fixed 4-step symplectic GPU KDK scaffold as the
- * SO(3)-equivariant baseline for self-gravitating moderate-jump windows (dt_w / dt_min <= 20),
- * seamlessly falling back to the direct O(1) bounded neural state-transition operator on
- * non-self-gravitating or deep (>20 t_dyn, 100+ t_dyn) long-horizon jumps. */
-static inline bool ml_cf_want_coarse_scaffold(const std::vector<MlCfMemberState> &all_mem,
-                                              const MlCfPocketMeta &meta, double dt_w)
-{
-    if(!(meta.G_const > 0.0) || all_mem.size() < 16u || !(dt_w > 0.0)) {return false;}
-    double dt_min = 1.0e300;
-    for(const auto &m : all_mem) {
-        if(m.dt_loc > 0.0 && m.dt_loc < dt_min) {dt_min = m.dt_loc;}
-    }
-    return (dt_min < 1.0e299 && dt_min > 1.0e-30 && (dt_w / dt_min) <= 256.0);
-}
-
-/* Mode 2 Classical Local Core KDK Sub-Stepper (also reused at fixed max_sub_cap=4 as Mode 1's
- * experimental O(1) coarse GPU scaffold when clamp_to_cap=true). */
+/* Mode 2 Classical Local Core KDK Sub-Stepper (internal classical control benchmark only) */
 ML_CF_NOINLINE
 static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
-                                            const MlCfPocketMeta &meta, double dt_w,
-                                            int max_sub_cap = 256, bool clamp_to_cap = false)
+                                            const MlCfPocketMeta &meta, double dt_w)
 {
     if(n_all <= 0) {return;}
 #ifndef GIZMO_ML_STANDALONE_TEST
     GIZMO_GPU_ENSURE_ALL_FRESH();
 #endif
-    /* Sub-step count scaled to local dynamical/Courant time; fail closed if dt_loc <= 0 or n_sub > cap */
+    /* Sub-step count scaled to local dynamical/Courant time; fail closed if dt_loc <= 0 or n_sub > 256 */
     auto h_mem = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ws.d_mem);
     double dt_min_loc = 1.0e300;
     for(int i = 0; i < n_all; i++) {
@@ -762,14 +739,13 @@ static void ml_cf_propose_classical_kdk_dev(MlCfDevWs &ws, int n_all,
     }
     const bool valid_dt = (dt_min_loc < 1.0e299 && dt_min_loc > 1.0e-30);
     const double req_sub = valid_dt ? std::ceil(dt_w / dt_min_loc) : 1.0e9;
-    if(!valid_dt || (!clamp_to_cap && req_sub > (double)max_sub_cap)) {
+    if(!valid_dt || req_sub > 256.0) {
         auto d_out_fail = ws.d_out;
         Kokkos::parallel_for("ml_cf_kdk_fail", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
             KOKKOS_LAMBDA(const int i) {MlCfMemberOut o{}; o.ok = 0; d_out_fail(i) = o;});
         return;
     }
     int n_sub = (int)req_sub;
-    if(clamp_to_cap && n_sub > max_sub_cap) {n_sub = max_sub_cap;}
     if(n_sub < 4) {n_sub = 4;}
     const double hdt = dt_w / (double)n_sub;
 
@@ -944,8 +920,7 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
                                      bool use_kin_nn, const MlArchSpec &kin_arch, const double *d_kin_par,
                                      const MlCfNormAux &na_kin,
                                      bool use_th_nn, const MlArchSpec &th_arch, const double *d_th_par,
-                                     const MlCfNormAux &na_th,
-                                     bool use_scaffold = false)
+                                     const MlCfNormAux &na_th)
 {
     if(n_all <= 0) {return;}
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -956,7 +931,6 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
     auto d_ubase = ws.d_u_base;
     auto d_duc   = ws.d_duc;
     auto d_out   = ws.d_out;
-    auto d_scaf  = ws.d_scaf;
     const double xc0 = meta.x_com[0], xc1 = meta.x_com[1], xc2 = meta.x_com[2];
     const double vc0 = meta.v_com[0], vc1 = meta.v_com[1], vc2 = meta.v_com[2];
     const double xc1_end = xc0 + vc0 * dt_w + 0.5 * meta.a_com[0] * dt_w * dt_w;
@@ -977,23 +951,11 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
             ml_cf_build_features_dev(mi, ns, meta, sc, dt_w, e1, e2, e3, frame_rank,
                                      sig_x, sig_v, f_kin, f_th);
 
-            /* Baseline anchor: either experimental 4-step coarse GPU KDK scaffold OR direct O(1)
-             * dynamically saturated Lagrangian kinematic baseline (SSOT with calibration). */
+            /* Direct O(1) dynamically saturated Lagrangian kinematic baseline (SSOT with calibration,
+             * bounded for arbitrarily deep multi-hundred-t_dyn super-steps). */
             const double hi_m = ml_cf_member_length(mi);
             double dtk_m = 0.0, x1[3] = {0.0, 0.0, 0.0}, v1[3] = {0.0, 0.0, 0.0};
-            MlCfMemberOut sc_i{};
-            if(use_scaffold) {
-                sc_i = d_scaf(i);
-                if(!sc_i.ok) {
-                    MlCfMemberOut fail_o{};
-                    fail_o.ok = 0;
-                    d_out(i) = fail_o;
-                    return;
-                }
-                for(int d = 0; d < 3; d++) {x1[d] = sc_i.x1[d]; v1[d] = sc_i.v1[d];}
-            } else {
-                ml_cf_kinematic_baseline(mi, sc.v_sc, dt_w, dtk_m, x1, v1);
-            }
+            ml_cf_kinematic_baseline(mi, sc.v_sc, dt_w, dtk_m, x1, v1);
 
             double ba[ML_MAX_ONLINE_WIDTH], bb[ML_MAX_ONLINE_WIDTH];
             if(use_kin_nn && d_kin_par != nullptr && frame_rank >= 1) {
@@ -1040,18 +1002,11 @@ static void ml_cf_propose_o1_gpu_dev(MlCfDevWs &ws, int n_all,
             /* Thermodynamics (SSOT baseline u_base + learned multi-step residual; zero double-cooling!) */
             double u1 = 0.0, rho1 = mi.rho, du_cool = d_duc(i);
             if(mi.is_gas) {
-                double u_base = meta.u_min;
-                double rho_base = ml_cf_fmax(1.0e-30, mi.rho);
-                if(use_scaffold) {
-                    u_base   = ml_cf_fmax(meta.u_min, sc_i.u1); /* already includes d_duc(i) */
-                    rho_base = ml_cf_fmax(1.0e-30, sc_i.rho1);
-                } else {
-                    const double div_dt = ml_cf_clamp(ns.divv * dtk_m, -1.5, 1.5);
-                    const double u_ad   = ml_cf_fmax(meta.u_min,
-                        ml_cf_fmax(meta.u_min, mi.u) * exp(-(meta.gamma_gas - 1.0) * div_dt) + mi.dtu_hyd * dtk_m);
-                    u_base   = (d_ubase(i) > 0.0) ? ml_cf_fmax(meta.u_min, d_ubase(i)) : u_ad;
-                    rho_base = ml_cf_fmax(1.0e-30, mi.rho) * exp(ml_cf_clamp(-div_dt, -2.0, 2.0));
-                }
+                const double div_dt   = ml_cf_clamp(ns.divv * dtk_m, -1.5, 1.5);
+                const double u_ad     = ml_cf_fmax(meta.u_min,
+                    ml_cf_fmax(meta.u_min, mi.u) * exp(-(meta.gamma_gas - 1.0) * div_dt) + mi.dtu_hyd * dtk_m);
+                const double u_base   = (d_ubase(i) > 0.0) ? ml_cf_fmax(meta.u_min, d_ubase(i)) : u_ad;
+                const double rho_base = ml_cf_fmax(1.0e-30, mi.rho) * exp(ml_cf_clamp(-div_dt, -2.0, 2.0));
                 double dxi_u = 0.0, dln_rho = 0.0;
                 if(use_th_nn && d_th_par != nullptr) {
                     double xt[ML_CF_TH_IN], yt[ML_CF_TH_OUT];
@@ -1513,7 +1468,7 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_k.arch.layers[1]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_k.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_KIN_H,  ML_CF_KIN_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
     sp_k.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 1.0, 1.0, 0.0};
-    sp_k.opt                  = {ML_OPT_ADAM, 0.015, 1.0e-4, 10.0};
+    sp_k.opt                  = {ML_OPT_ADAM, 0.025, 1.0e-4, 10.0};
     sp_k.gate                 = {0.45, 0.95, 2.50, 0.1, 0.15};
 
     /* 2. cf_thermo_3d: 10 -> 16 -> 16 -> 2 (482 params, stride = 13 <= 16) */
@@ -1532,7 +1487,7 @@ bool ml_op_core_flow_register_operators(MPI_Comm comm)
     sp_t.arch.layers[1]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_H,   ML_ACT_TANH,   0, 0, 0, 0};
     sp_t.arch.layers[2]       = {ML_LAYER_DENSE, ML_CF_TH_H,  ML_CF_TH_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
     sp_t.loss                 = {ML_LOSS_HUBER_ABS, 0.5, 0.75, 1.0, 0.0};
-    sp_t.opt                  = {ML_OPT_ADAM, 0.015, 1.0e-4, 10.0};
+    sp_t.opt                  = {ML_OPT_ADAM, 0.025, 1.0e-4, 10.0};
     sp_t.gate                 = {0.45, 0.95, 2.50, 0.1, 0.15};
 
     g_cf_ctx.op_kin    = ml_engine_register_operator(sp_k, false);
@@ -1558,12 +1513,17 @@ void ml_op_core_flow_finalize(void)
     for(int p = 0; p < ML_CF_MAX_POCKETS; p++) {g_cf_ctx.cal[p] = MlCfCalSnap{};}
     int rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    if(rank == 0 && (g_cf_ctx.stat_calls > 0ULL || g_cf_ctx.stat_cals > 0ULL)) {
+    unsigned long long loc_sub = (unsigned long long)g_cf_ctx.stat_async_subs, glob_sub = 0ULL;
+    double glob_train_ms = 0.0, glob_eval_ms = 0.0;
+    MPI_Allreduce(&loc_sub, &glob_sub, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&g_cf_ctx.stat_train_ms, &glob_train_ms, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(&g_cf_ctx.stat_eval_ms,  &glob_eval_ms,  1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    if(rank == 0 && (g_cf_ctx.stat_calls > 0ULL || g_cf_ctx.stat_cals > 0ULL || glob_sub > 0ULL)) {
         printf("ML_OP_CORE_FLOW summary: calls=%llu cals=%llu async_sub=%llu train_ms=%.2f eval_ms=%.2f\n",
                (unsigned long long)g_cf_ctx.stat_calls,
                (unsigned long long)g_cf_ctx.stat_cals,
-               (unsigned long long)g_cf_ctx.stat_async_subs,
-               g_cf_ctx.stat_train_ms, g_cf_ctx.stat_eval_ms);
+               glob_sub,
+               glob_train_ms, glob_eval_ms);
         fflush(stdout);
     }
 }
@@ -1701,32 +1661,10 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
         std::vector<double> kin_X, kin_Y, th_X, th_Y;
         const int n_open = (int)cs.open_all.size();
         const int stride = std::max(1, n_open / ML_CF_MAX_TEACH);
-        bool cal_use_scaf = ml_cf_want_coarse_scaffold(cs.open_all, cs.meta, dt_cal_actual);
-        std::vector<MlCfMemberOut> scaf_cal;
-        if(cal_use_scaf && g_cf_ctx.ws.ensure((size_t)n_open)) {
-            (void)ml_cf_build_grid_and_upload(g_cf_ctx.ws, cs.open_all, cs.meta);
-            auto h_ub0 = Kokkos::create_mirror_view(g_cf_ctx.ws.d_u_base);
-            auto h_du0 = Kokkos::create_mirror_view(g_cf_ctx.ws.d_duc);
-            for(int i = 0; i < n_open; i++) {h_ub0(i) = -1.0; h_du0(i) = 0.0;}
-            Kokkos::deep_copy(g_cf_ctx.ws.d_u_base, h_ub0);
-            Kokkos::deep_copy(g_cf_ctx.ws.d_duc, h_du0);
-            ml_cf_propose_classical_kdk_dev(g_cf_ctx.ws, n_open, cs.meta, dt_cal_actual, 8, true);
-            auto h_sc = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_cf_ctx.ws.d_out);
-            scaf_cal.resize((size_t)n_open);
-            int n_ok_sc = 0;
-            for(int i = 0; i < n_open; i++) {
-                scaf_cal[(size_t)i] = h_sc(i);
-                if(h_sc(i).ok) {n_ok_sc++;}
-            }
-            if(n_ok_sc < 32) {cal_use_scaf = false; scaf_cal.clear();}
-        } else {
-            cal_use_scaf = false;
-        }
         for(int i = 0; i < n_open; i += stride) {
             const MlCfMemberState &m0 = cs.open_all[(size_t)i];
             auto it = end_map.find(m0.key);
             if(it == end_map.end()) {continue;}
-            if(cal_use_scaf && !scaf_cal[(size_t)i].ok) {continue;}
             const int j = it->second;
             const MlCfMemberState &m1 = end_all[(size_t)j];
             const MlCfNgbSummary  &ns = cs.open_ngb[(size_t)i];
@@ -1738,14 +1676,7 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
                                      e1, e2, e3, frame_rank, sig_x, sig_v, f_kin, f_th);
 
             double dtk_c = 0.0, xb_c[3] = {0.0, 0.0, 0.0}, vb_c[3] = {0.0, 0.0, 0.0};
-            if(cal_use_scaf) {
-                for(int d = 0; d < 3; d++) {
-                    xb_c[d] = scaf_cal[(size_t)i].x1[d];
-                    vb_c[d] = scaf_cal[(size_t)i].v1[d];
-                }
-            } else {
-                ml_cf_kinematic_baseline(m0, cs.scales.v_sc, dt_cal_actual, dtk_c, xb_c, vb_c);
-            }
+            ml_cf_kinematic_baseline(m0, cs.scales.v_sc, dt_cal_actual, dtk_c, xb_c, vb_c);
             if(frame_rank >= 1) {
                 double dx_res[3], dv_res[3];
                 for(int d = 0; d < 3; d++) {
@@ -1774,24 +1705,15 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
 
             if(m0.is_gas && m1.is_gas) {
                 /* Exact SSOT thermal baseline (zero cooling double-counting!):
-                 * Matches deploy-time u_base & rho_base identically for both scaffold and direct O(1)! */
-                double u_base = cs.meta.u_min;
-                double rho_base = std::max(1.0e-30, m0.rho);
-                if(cal_use_scaf) {
-                    const double u_ad_0 = std::max(cs.meta.u_min, m0.u + m0.dtu_hyd * dt_cal_actual);
-                    const double du_c   = (end_ub[(size_t)j] > 0.0) ? (end_ub[(size_t)j] - u_ad_0) : 0.0;
-                    u_base   = std::max(cs.meta.u_min, scaf_cal[(size_t)i].u1 + du_c);
-                    rho_base = std::max(1.0e-30, scaf_cal[(size_t)i].rho1);
-                } else {
-                    const double div_dt = ml_cf_clamp(ns.divv * dtk_c, -1.5, 1.5);
-                    const double u_ad   = std::max(cs.meta.u_min,
-                        std::max(cs.meta.u_min, m0.u) * std::exp(-(cs.meta.gamma_gas - 1.0) * div_dt) + m0.dtu_hyd * dtk_c);
-                    u_base   = (end_ub[(size_t)j] > 0.0) ? std::max(cs.meta.u_min, end_ub[(size_t)j]) : u_ad;
-                    rho_base = std::max(1.0e-30, m0.rho) * std::exp(ml_cf_clamp(-div_dt, -2.0, 2.0));
-                }
-                const double u_nat  = std::max(cs.meta.u_min, m1.u);
-                const double dxi_u  = std::log(u_nat / u_base);
-                const double dln_r  = std::log(std::max(1.0e-30, m1.rho) / rho_base);
+                 * Matches deploy-time u_base & rho_base identically. */
+                const double div_dt   = ml_cf_clamp(ns.divv * dtk_c, -1.5, 1.5);
+                const double u_ad     = std::max(cs.meta.u_min,
+                    std::max(cs.meta.u_min, m0.u) * std::exp(-(cs.meta.gamma_gas - 1.0) * div_dt) + m0.dtu_hyd * dtk_c);
+                const double u_base   = (end_ub[(size_t)j] > 0.0) ? std::max(cs.meta.u_min, end_ub[(size_t)j]) : u_ad;
+                const double rho_base = std::max(1.0e-30, m0.rho) * std::exp(ml_cf_clamp(-div_dt, -2.0, 2.0));
+                const double u_nat    = std::max(cs.meta.u_min, m1.u);
+                const double dxi_u    = std::log(u_nat / u_base);
+                const double dln_r    = std::log(std::max(1.0e-30, m1.rho) / rho_base);
                 if(std::isfinite(dxi_u) && std::isfinite(dln_r) && std::fabs(dxi_u) < 6.0 && std::fabs(dln_r) < 6.0) {
                     for(int f = 0; f < ML_CF_TH_IN; f++) {th_X.push_back(f_th[f]);}
                     th_Y.push_back(ml_cf_clamp(dxi_u, -2.5, 2.5));
@@ -1807,7 +1729,6 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             MlCfNormAux na{};
             na.cal_epoch = cs.cal_epoch;
             na.n_in = n_in; na.n_out = n_out;
-            na.use_scaffold = cal_use_scaf ? 1 : 0;
             for(int f = 0; f < n_in; f++) {
                 double lo = Xr[(size_t)f], hi = Xr[(size_t)f];
                 for(int s = 1; s < n_sam; s++) {
@@ -1846,7 +1767,7 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             MlDagRequest dreq{};
             dreq.topology_epoch = topo_epoch;
             dreq.split_seed     = g_cf_ctx.next_seed++;
-            dreq.total_steps    = 160;
+            dreq.total_steps    = 96;
             dreq.quantum_steps  = 8;
             dreq.priority       = 3.0;
             dreq.warm_start     = 0;
@@ -1969,28 +1890,10 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
             use_th  = (meta.has_gas != 0);
         }
 
-        bool use_scaf = false;
-        if(use_kin && na_kin.use_scaffold != 0) {
-            if(use_th && na_th.use_scaffold != na_kin.use_scaffold) {
-                if(l_kin.active) {(void)ml_engine_release_lease_raw(l_kin, &fg_exec);}
-                if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  &fg_exec);}
-                return false;
-            }
-            if(!ml_cf_want_coarse_scaffold(all_mem, meta, dt_w)) {
-                if(l_kin.active) {(void)ml_engine_release_lease_raw(l_kin, &fg_exec);}
-                if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  &fg_exec);}
-                return false;
-            }
-            ml_cf_propose_classical_kdk_dev(g_cf_ctx.ws, n_all, meta, dt_w, 8, true);
-            Kokkos::deep_copy(g_cf_ctx.ws.d_scaf, g_cf_ctx.ws.d_out);
-            use_scaf = true;
-        }
-
         MlArchSpec dummy_arch{};
         ml_cf_propose_o1_gpu_dev(g_cf_ctx.ws, n_all, meta, sc, dt_w,
                                  use_kin, use_kin ? l_kin.arch : dummy_arch, use_kin ? l_kin.dev_params : nullptr, na_kin,
-                                 use_th,  use_th  ? l_th.arch  : dummy_arch, use_th  ? l_th.dev_params  : nullptr, na_th,
-                                 use_scaf);
+                                 use_th,  use_th  ? l_th.arch  : dummy_arch, use_th  ? l_th.dev_params  : nullptr, na_th);
         Kokkos::fence();
         if(l_kin.active) {(void)ml_engine_release_lease_raw(l_kin, &fg_exec);}
         if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  &fg_exec);}

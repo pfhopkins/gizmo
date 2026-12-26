@@ -5285,12 +5285,37 @@ bool ml_superstep_force_fresh_grav_walk(void)
     return g_ss_ctx.force_fresh_walk != 0;
 }
 
+static inline bool ml_superstep_runtime_config_supported(void)
+{
+#ifdef GIZMO_ML_STANDALONE_TEST
+    return false;
+#else
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
+    return false;
+#endif
+#if defined(RADTRANSFER) && defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+    return false;
+#endif
+    if(g_ss_ctx.pot_kind == 0) {
+        if(All.ComovingIntegrationOn != 0) {return false;}
+        if(All.TotN_gas > 0) {
+            ml_ss_mp::Stage41ConfigFlags s41_cfg = ml_ss_mp::stage41_compile_flags();
+            s41_cfg.comoving   = false;
+            s41_cfg.any_wakeup = false;
+            if(!ml_ss_mp::stage41_admission_allowed(s41_cfg)) {return false;}
+        }
+    }
+    return true;
+#endif
+}
+
 bool ml_superstep_should_vote_this_step(void)
 {
 #ifdef GIZMO_ML_STANDALONE_TEST
     return false;
 #else
     if(g_ss_ctx.mode < 1 || g_ss_ctx.mode > 3 || g_ss_ctx.region_id < 0) {return false;}
+    if(!ml_superstep_runtime_config_supported()) {return false;}
     if(g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count >= ML_CF_MAX_POCKETS) {return false;}
     if(All.Ti_Current >= TIMEBASE) {return false;}
     const integertime ti_cap = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE)
@@ -5309,6 +5334,7 @@ void ml_superstep_pre_timestep_layout(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.pot_kind != 0 || g_ss_ctx.window_open || ml_ss_mp_coord::g_cf_open_count > 0) {return;}
+    if(!ml_superstep_runtime_config_supported()) {return;}
     /* Complete any pending local layout BEFORE find_timesteps() Pass 1 collects candidates so
      * ActiveParticleList, step_bin_arr, and P[] remain 100% immutable across Pass 1 -> Vote -> Pass 2.
      * Reduce layout-change flag globally across ranks so reconstruct_timebins() is never rank-divergent! */
@@ -6848,6 +6874,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #else
     g_ss_ctx.pending_b_cut = 0;
     if(g_ss_ctx.mode == 0 || g_ss_ctx.region_id < 0) {return;}
+    if(!ml_superstep_runtime_config_supported()) {return;}
     if(g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count >= ML_CF_MAX_POCKETS) {return;}
 #if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
     (void)native_bins; (void)n_act;
