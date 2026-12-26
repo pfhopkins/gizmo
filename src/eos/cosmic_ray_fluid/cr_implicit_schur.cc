@@ -103,6 +103,7 @@ struct CrImpGpuWorkspace {
     Kokkos::View<double *,            CrExecSpace> d_bet_mb;
     Kokkos::View<double *,            CrExecSpace> d_r2w_mb;
     Kokkos::View<int *,               CrExecSpace> d_badw_mb;
+    Kokkos::View<int *,               CrExecSpace> d_bin_act;
 
     void ensure(int n_core, int n_edges, int n_bins) {
         const int ne_req = std::max(1, n_edges);
@@ -145,6 +146,7 @@ struct CrImpGpuWorkspace {
             d_bet_mb    = Kokkos::View<double *,            CrExecSpace>("cr_imp_bet_mb",    (size_t)cap_bins);
             d_r2w_mb    = Kokkos::View<double *,            CrExecSpace>("cr_imp_r2w_mb",    (size_t)cap_bins);
             d_badw_mb   = Kokkos::View<int *,               CrExecSpace>("cr_imp_badw_mb",   (size_t)cap_bins);
+            d_bin_act   = Kokkos::View<int *,               CrExecSpace>("cr_imp_bin_act",   (size_t)cap_bins);
         }
         if(ne_req > cap_edges) {
             cap_edges = std::max(ne_req, 1024);
@@ -694,9 +696,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
 
     const double rtol2 = CR_IMP_PCG_RTOL * CR_IMP_PCG_RTOL;
     const size_t scratch_bytes = CrScratchD::shmem_size(10) + CrScratchI::shmem_size(4);
-    /* Empirically verified on 148-SM GB200: Team-per-Bin only uses n_bins SMs, so restrict
-     * single-team-per-bin PCG to tiny workloads (n_bc <= 2048) and use two-level team-chunked
-     * reductions (1 atomic per 256-cell team) across all SMs for larger workloads. */
+    /* Single-team-per-bin PCG launches only n_bins teams; restrict it to tiny workloads
+     * (n_bc <= 2048) and use two-level team-chunked reductions (one atomic per 256-cell team)
+     * across n_bins * ceil(n_core/256) teams for larger workloads. */
     const bool use_fused_team = ((int)n_bc <= 2048);
     constexpr int kChunk = 256;
     const int n_chunks = (n_core + kChunk - 1) / kChunk;
@@ -717,6 +719,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     auto d_bet_mb  = Kokkos::subview(g_cr_imp_ws->d_bet_mb,  std::make_pair(0, n_bins));
     auto d_r2w_mb  = Kokkos::subview(g_cr_imp_ws->d_r2w_mb,  std::make_pair(0, n_bins));
     auto d_badw_mb = Kokkos::subview(g_cr_imp_ws->d_badw_mb, std::make_pair(0, n_bins));
+    auto d_bin_act = Kokkos::subview(g_cr_imp_ws->d_bin_act, std::make_pair(0, n_bins));
 
     auto h_conv      = Kokkos::create_mirror_view(d_conv);
     auto h_broken    = Kokkos::create_mirror_view(d_broken);
@@ -725,27 +728,48 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     auto h_iters     = Kokkos::create_mirror_view(d_iters);
     auto h_warm_used = Kokkos::create_mirror_view(d_warm_used);
     auto h_donor_ok  = Kokkos::create_mirror_view(d_donor_ok);
+    auto h_bin_act   = Kokkos::create_mirror_view(d_bin_act);
 
-    /* Automatic K_sub = 1 -> 2 -> 4 strictly conservative implicit Backward-Euler sub-stepping
-     * on the already-assembled GPU CSR if single-step dispersive donor clipping exceeds 5% or PCG
-     * stalls on extreme stiffness. Zero overhead when K_sub == 1 succeeds. */
-    const int k_sub_schedule[3] = {1, 2, 4};
+    /* Per-bin independent adaptive K_sub = {1, 2, 4, 8, 16, 32} strictly conservative
+     * pure field-aligned (k_perp = 0) Mimetic D^T W D Backward-Euler sub-stepping on the
+     * already-assembled GPU CSR. Bins that satisfy CR_IMP_MAX_DONOR_BIND (5%) at K_sub=1 are
+     * locked in immediately; only stiff outlier bins retry at smaller dt_step = dt_w / K_sub. */
+    const int k_sub_schedule[6] = {1, 2, 4, 8, 16, 32};
+    std::vector<int>    bin_done((size_t)n_bins, 0);
+    std::vector<int>    bin_fail((size_t)n_bins, 0);
+    std::vector<double> bin_bf_fail((size_t)n_bins, 0.0);
     bool solved_ok = false;
-    int  best_fail = 0;
 
-    for(int attempt = 0; attempt < 3; attempt++) {
+    for(int attempt = 0; attempt < 6; attempt++) {
+        int n_undone = 0;
+        for(int b = 0; b < n_bins; b++) {
+            const int act = bin_done[(size_t)b] ? 0 : 1;
+            h_bin_act(b) = act;
+            if(act) { n_undone++; }
+        }
+        if(n_undone == 0) { solved_ok = true; break; }
+        Kokkos::deep_copy(exec, d_bin_act, h_bin_act);
+
         const int k_sub = k_sub_schedule[attempt];
         const double dt_step = dt_w / (double)k_sub;
         if(attempt > 0) {
-            Kokkos::deep_copy(exec, d_E, d_E0);
-            Kokkos::deep_copy(exec, d_N, d_N0);
+            /* Restore initial E, N from device backup ONLY for bins not yet locked in */
+            Kokkos::parallel_for("cr_imp_restore_undone", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
+                KOKKOS_LAMBDA(const int idx) {
+                    const int b = idx / n_core;
+                    if(d_bin_act(b)) {
+                        d_E(idx) = d_E0(idx);
+                        d_N(idx) = d_N0(idx);
+                    }
+                });
         }
 
-        /* Precompute exact diagonal preconditioner invM once per attempt (depends only on dt_step) */
+        /* Precompute exact diagonal preconditioner invM once per attempt for active bins */
         Kokkos::parallel_for("cr_imp_init_diag", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
             KOKKOS_LAMBDA(const int idx) {
                 const int b = idx / n_core;
-                const int i = idx % n_core;
+                if(!d_bin_act(b)) { return; }
+                const int i = idx - b * n_core;
                 const int base = b * n_core;
                 const CrImplicitCellDev ci = d_cells(i);
                 double neigh_diag = 0.0;
@@ -759,19 +783,18 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 d_invM(idx) = (Mii > 0.0) ? (1.0 / Mii) : 1.0;
             });
 
-        int    att_max_it  = 0;
-        int    att_sum_it  = 0;
-        int    att_w_cnt   = 0;
-        double att_max_res = 0.0;
-        double att_max_bf  = 0.0;
-        bool   att_ok      = true;
-        int    att_fail    = 0;
-
+        bool fatal_breakdown = false;
         for(int sub = 0; sub < k_sub; sub++) {
-            /* Update sub-step initial u0 = E/V and rhs = V*u0 */
+            int n_act_sub = 0;
+            for(int b = 0; b < n_bins; b++) { if(h_bin_act(b)) { n_act_sub++; } }
+            if(n_act_sub == 0) { break; }
+
+            /* Update sub-step initial u0 = E/V and rhs = V*u0 for active bins */
             Kokkos::parallel_for("cr_imp_init_u0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
                 KOKKOS_LAMBDA(const int idx) {
-                    const int i = idx % n_core;
+                    const int b = idx / n_core;
+                    if(!d_bin_act(b)) { return; }
+                    const int i = idx - b * n_core;
                     const CrImplicitCellDev ci = d_cells(i);
                     const double u0i = (ci.vol > 0.0) ? (d_E(idx) / ci.vol) : 0.0;
                     d_u0(idx)  = u0i;
@@ -805,6 +828,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 Kokkos::parallel_for("cr_imp_fused_pcg", tp_pcg,
                     KOKKOS_LAMBDA(const CrTeamMember &tm) {
                         const int b = tm.league_rank();
+                        if(!d_bin_act(b)) { return; }
                         const int off = b * n_core;
                         CrScratchD sh_d(tm.team_scratch(0), 10);
                         CrScratchI sh_i(tm.team_scratch(0), 4);
@@ -985,20 +1009,21 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         }
                     });
             } else {
-                /* Full-SM two-level team-chunked PCG (league = n_bins * ceil(n_core/256)):
-                 * each team reduces its 256-cell chunk in registers/shared memory and issues
-                 * only ONE atomic_add per team (256x less contention on NVIDIA L2 & AMD MI250X),
-                 * while saturating all SMs even for n_bins = 1 + SPD warm-start guard.
+                /* Two-level team-chunked PCG (league = n_bins * ceil(n_core/256)):
+                 * each team reduces its 256-cell chunk inside TeamThreadRange and issues
+                 * one atomic_add per team inside Kokkos::single(PerTeam) + SPD warm-start guard.
                  * Note: cross-team atomic summation order is non-deterministic across GPU runs. */
                 Kokkos::parallel_for("cr_imp_mb_zero0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
                     KOKKOS_LAMBDA(const int b) {
                         d_r2(b) = 0.0; d_b2(b) = 0.0; d_rz_mb(b) = 0.0; d_pAp_mb(b) = 0.0;
                         d_r2w_mb(b) = 0.0; d_badw_mb(b) = 0; d_warm_used(b) = 0;
-                        d_conv(b) = 0; d_broken(b) = 0; d_iters(b) = 0;
+                        d_conv(b) = d_bin_act(b) ? 0 : 1;
+                        d_broken(b) = 0; d_iters(b) = 0;
                     });
                 Kokkos::parallel_for("cr_imp_mb_q0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
                     KOKKOS_LAMBDA(const int idx) {
                         const int b = idx / n_core;
+                        if(!d_bin_act(b)) { return; }
                         const int i = idx - b * n_core;
                         const int off = b * n_core;
                         const double ui = d_u0(idx);
@@ -1014,6 +1039,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                     KOKKOS_LAMBDA(const CrTeamMember &tm) {
                         const int l = tm.league_rank();
                         const int b = l / n_chunks;
+                        if(!d_bin_act(b)) { return; }
                         const int c = l - b * n_chunks;
                         const int i0 = c * kChunk;
                         const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
@@ -1050,6 +1076,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         KOKKOS_LAMBDA(const CrTeamMember &tm) {
                             const int l = tm.league_rank();
                             const int b = l / n_chunks;
+                            if(!d_bin_act(b)) { return; }
                             const int c = l - b * n_chunks;
                             const int i0 = c * kChunk;
                             const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
@@ -1077,6 +1104,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         KOKKOS_LAMBDA(const CrTeamMember &tm) {
                             const int l = tm.league_rank();
                             const int b = l / n_chunks;
+                            if(!d_bin_act(b)) { return; }
                             const int c = l - b * n_chunks;
                             const int i0 = c * kChunk;
                             const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
@@ -1104,6 +1132,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         });
                     Kokkos::parallel_for("cr_imp_mb_wchoose", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
                         KOKKOS_LAMBDA(const int b) {
+                            if(!d_bin_act(b)) { return; }
                             if(d_badw_mb(b) == 0 && d_b2(b) > 0.0 && d_r2(b) > rtol2 * d_b2(b) &&
                                isfinite(d_r2w_mb(b)) && d_r2w_mb(b) < d_r2(b)) {
                                 d_warm_used(b) = 1;
@@ -1115,6 +1144,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                     KOKKOS_LAMBDA(const CrTeamMember &tm) {
                         const int l = tm.league_rank();
                         const int b = l / n_chunks;
+                        if(!d_bin_act(b)) { return; }
                         const int c = l - b * n_chunks;
                         const int i0 = c * kChunk;
                         const int len = (i0 + kChunk <= n_core) ? kChunk : (n_core - i0);
@@ -1136,6 +1166,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                     });
                 Kokkos::parallel_for("cr_imp_mb_chk0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, n_bins),
                     KOKKOS_LAMBDA(const int b) {
+                        if(!d_bin_act(b)) { return; }
                         const double s_rz = d_rz_mb(b), s_r2 = d_r2(b), s_b2 = d_b2(b);
                         int brk = (!isfinite(s_rz) || !isfinite(s_r2) || !isfinite(s_b2)) ? 1 : 0;
                         int cnv = 0;
@@ -1153,8 +1184,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         exec.fence("cr_imp_mb_chk");
                         int done_all = 1;
                         for(int b = 0; b < n_bins; b++) {
-                            if(h_broken(b)) { done_all = 1; break; }
-                            if(!h_conv(b))  { done_all = 0; }
+                            if(!h_conv(b) && !h_broken(b)) { done_all = 0; }
                         }
                         if(done_all) { break; }
                     }
@@ -1277,31 +1307,41 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             Kokkos::deep_copy(exec, h_warm_used, d_warm_used);
             exec.fence("cr_imp_pcg_done");
 
-            int sub_max_it = 0;
+            int  n_surv_pcg = 0;
+            bool mask_dirty = false;
             for(int b = 0; b < n_bins; b++) {
+                if(!h_bin_act(b)) { continue; }
                 if(h_broken(b) || !h_conv(b)) {
-                    att_ok   = false;
-                    att_fail = h_broken(b) ? CR_IMP_VETO_PCG_BREAKDOWN : CR_IMP_VETO_PCG_NOCONV;
-                    break;
+                    const int fc = h_broken(b) ? CR_IMP_VETO_PCG_BREAKDOWN : CR_IMP_VETO_PCG_NOCONV;
+                    h_bin_act(b) = 0;
+                    bin_fail[(size_t)b] = fc;
+                    mask_dirty = true;
+                    if(fc == CR_IMP_VETO_PCG_BREAKDOWN) { fatal_breakdown = true; }
+                    continue;
                 }
                 const double rel = (h_b2(b) > 0.0) ? std::sqrt(h_r2(b) / h_b2(b)) : 0.0;
                 if(!std::isfinite(rel) || rel > CR_IMP_PCG_RTOL * 1.01) {
-                    att_ok   = false;
-                    att_fail = CR_IMP_VETO_PCG_NOCONV;
-                    break;
+                    h_bin_act(b) = 0;
+                    bin_fail[(size_t)b] = CR_IMP_VETO_PCG_NOCONV;
+                    mask_dirty = true;
+                    continue;
                 }
-                if(rel > att_max_res)    { att_max_res = rel; }
-                if(h_iters(b) > sub_max_it) { sub_max_it = h_iters(b); }
-                att_sum_it += h_iters(b);
-                if(h_warm_used(b))       { att_w_cnt++; }
+                if(rel > max_rel_res_out)    { max_rel_res_out = rel; }
+                if(h_iters(b) > max_iters_out) { max_iters_out = h_iters(b); }
+                sum_iters_out += h_iters(b);
+                if(h_warm_used(b))           { warm_bins_out++; }
+                n_surv_pcg++;
             }
-            if(sub_max_it > att_max_it) { att_max_it = sub_max_it; }
-            if(!att_ok) { break; }
+            if(mask_dirty) {
+                Kokkos::deep_copy(exec, d_bin_act, h_bin_act);
+            }
+            if(n_surv_pcg == 0) { break; }
 
             /* Fused final q* = W D u* + Team-per-Bin Jacobi coupled E+N donor positivity limiter */
             Kokkos::parallel_for("cr_imp_fused_donor_commit", tp_pcg,
                 KOKKOS_LAMBDA(const CrTeamMember &tm) {
                     const int b = tm.league_rank();
+                    if(!d_bin_act(b)) { return; }
                     const int off = b * n_core;
                     CrScratchD sh_d(tm.team_scratch(0), 10);
                     CrScratchI sh_i(tm.team_scratch(0), 4);
@@ -1419,33 +1459,42 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             Kokkos::deep_copy(exec, h_b2,       d_b2);
             exec.fence("cr_imp_commit_fence");
 
-            double max_bf = 0.0;
+            int  n_surv_donor = 0;
+            bool donor_mask_dirty = false;
             for(int b = 0; b < n_bins; b++) {
-                if(!h_donor_ok(b)) { att_ok = false; att_fail = CR_IMP_VETO_DONOR_UNSET; break; }
+                if(!h_bin_act(b)) { continue; }
                 const double bf = (h_b2(b) > 0.0) ? (h_r2(b) / h_b2(b)) : 0.0;
-                if(!std::isfinite(bf)) { att_ok = false; att_fail = CR_IMP_VETO_DONOR_BIND; break; }
-                if(bf > max_bf) { max_bf = bf; }
+                if(!h_donor_ok(b) || !std::isfinite(bf) || bf > CR_IMP_MAX_DONOR_BIND) {
+                    h_bin_act(b) = 0;
+                    bin_fail[(size_t)b]    = (!h_donor_ok(b)) ? CR_IMP_VETO_DONOR_UNSET : CR_IMP_VETO_DONOR_BIND;
+                    bin_bf_fail[(size_t)b] = bf;
+                    donor_mask_dirty = true;
+                    continue;
+                }
+                if(bf > max_donor_bind_out) { max_donor_bind_out = bf; }
+                n_surv_donor++;
             }
-            if(att_ok && (max_bf > CR_IMP_MAX_DONOR_BIND || !std::isfinite(max_bf))) {
-                att_ok   = false;
-                att_fail = CR_IMP_VETO_DONOR_BIND;
+            if(donor_mask_dirty) {
+                Kokkos::deep_copy(exec, d_bin_act, h_bin_act);
             }
-            if(max_bf > att_max_bf) { att_max_bf = max_bf; }
-            if(!att_ok) { break; }
 
-            /* Run neural teacher sampling / xval ONLY after K_sub == 1 passes donor positivity */
-            if(k_sub == 1 && sub == 0) {
+            /* Run neural teacher sampling / xval ONLY when all bins pass K_sub == 1 donor positivity */
+            if(k_sub == 1 && sub == 0 && n_surv_donor == n_bins) {
                 const bool run_xval_now = (have_warm && do_xval);
                 if(hooks && hooks->after_solve_dev && (run_xval_now || do_sample)) {
                     hooks->after_solve_dev(hooks->ctx, &dv, run_xval_now, do_sample);
                 }
             }
 
-            /* Advance d_E, d_N in place on GPU for this conservative implicit sub-step.
+            if(n_surv_donor == 0) { break; }
+
+            /* Advance d_E, d_N in place on GPU for active bins that passed this sub-step.
              * Only snap machine-epsilon negative roundoff to 0; preserve NaN / real negatives so
              * the post-solve fail-closed negativity check catches them! */
             Kokkos::parallel_for("cr_imp_sub_adv", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
                 KOKKOS_LAMBDA(const int idx) {
+                    const int b = idx / n_core;
+                    if(!d_bin_act(b)) { return; }
                     const double e0 = d_E(idx);
                     const double n0 = d_N(idx);
                     const double en = e0 + d_dE(idx);
@@ -1455,24 +1504,38 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                 });
         }
 
-        if(att_ok) {
-            max_iters_out      = att_max_it;
-            sum_iters_out      = att_sum_it;
-            warm_bins_out      = att_w_cnt;
-            max_rel_res_out    = att_max_res;
-            max_donor_bind_out = att_max_bf;
-            solved_ok          = true;
+        /* Lock in every bin that survived all k_sub conservative sub-steps of this attempt */
+        int n_done_tot = 0;
+        for(int b = 0; b < n_bins; b++) {
+            if(!bin_done[(size_t)b] && h_bin_act(b)) {
+                bin_done[(size_t)b]    = 1;
+                bin_fail[(size_t)b]    = 0;
+                bin_bf_fail[(size_t)b] = 0.0;
+            }
+            if(bin_done[(size_t)b]) { n_done_tot++; }
+        }
+        if(n_done_tot == n_bins) {
+            solved_ok = true;
             break;
         }
-        best_fail = att_fail;
-        if(att_fail != CR_IMP_VETO_DONOR_BIND &&
-           att_fail != CR_IMP_VETO_DONOR_UNSET &&
-           att_fail != CR_IMP_VETO_PCG_NOCONV) {
-            break;
-        }
+        if(fatal_breakdown) { break; }
     }
     if(!solved_ok) {
-        fail_code_out = best_fail;
+        int worst_b = -1, n_left = 0;
+        double worst_bf = -1.0;
+        for(int b = 0; b < n_bins; b++) {
+            if(!bin_done[(size_t)b]) {
+                n_left++;
+                if(worst_b < 0 || bin_bf_fail[(size_t)b] > worst_bf) {
+                    worst_b  = b;
+                    worst_bf = bin_bf_fail[(size_t)b];
+                }
+            }
+        }
+        fail_code_out = (worst_b >= 0 && bin_fail[(size_t)worst_b] != 0)
+                      ? bin_fail[(size_t)worst_b] : CR_IMP_VETO_DONOR_BIND;
+        fprintf(stdout, "CR_IMPLICIT_SCHUR VETO: code=%d worst_bin=%d max_bf=%.4f undone=%d/%d\n",
+                fail_code_out, worst_b, worst_bf, n_left, n_bins);
         return false;
     }
 
