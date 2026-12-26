@@ -64,6 +64,9 @@ struct SinkSwallowLocalIn {
     MyFloat Sink_Mass;
     MyFloat Dt;
     MyFloat Mdot;
+#ifdef CHO_JET
+    MyFloat BH_kappa;
+#endif
     MyIDType ID;
     MyIDType claim_token;   /* must match what sink_feed wrote into SwallowID */
     MyIDType ID_child_number;
@@ -99,7 +102,10 @@ struct SinkSwallowOut {
     MyDouble accreted_Mass;
     MyDouble accreted_Sink_Mass;
     MyDouble accreted_Sink_Mass_reservoir;
-#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+    MyDouble accreted_unspawned_wind_mass;
+    MyDouble accreted_unspawned_wind_kappa;
+#elif defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
     MyDouble accreted_unfunded_wind_mass;
 #endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
@@ -415,6 +421,14 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
 #ifdef SINK_ALPHADISK_ACCRETION
             out.accreted_Sink_Mass_reservoir += (double)neighbor_particle.Sink_Mass_Reservoir;
 #endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+            out.accreted_unspawned_wind_mass += (double)neighbor_particle.unspawned_wind_mass;
+            if(neighbor_particle.unspawned_wind_mass > 0 && neighbor_particle.unspawned_wind_kappa <= 0) {
+                out.accreted_unspawned_wind_kappa += neighbor_particle.unspawned_wind_mass * local.BH_kappa;
+            } else {
+                out.accreted_unspawned_wind_kappa += (double)neighbor_particle.unspawned_wind_kappa;
+            }
+#else
 #ifdef SINK_WIND_SPAWN
 #ifdef SINGLE_STAR_FB_JETS
             const double swallowed_unspawned = (double)neighbor_particle.unspawned_wind_mass + (double)neighbor_particle.unspawned_jet_mass; // fold the swallowed sink's jet reservoir in too, so a merger cannot strand or lose it
@@ -435,6 +449,7 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
             out.accreted_Sink_Mass          += recycled_wind;
 #endif
 #endif
+#endif
 #ifdef SINK_COUNTPROGS
             out.Sink_CountProgs += neighbor_particle.Sink_CountProgs;
 #endif
@@ -449,6 +464,10 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
             Mass_j = 0;
 #ifdef SINK_ALPHADISK_ACCRETION
             Kokkos::atomic_store(&neighbor_particle.Sink_Mass_Reservoir, (MyFloat)0);
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+            Kokkos::atomic_store(&neighbor_particle.unspawned_wind_mass, (MyFloat)0);
+            Kokkos::atomic_store(&neighbor_particle.unspawned_wind_kappa, (MyFloat)0);
 #endif
             Kokkos::atomic_store(&neighbor_particle.Sink_Mdot, (MyFloat)0);
             Kokkos::atomic_store(&neighbor_particle.Sink_Mass, (MyFloat)0);
@@ -832,7 +851,10 @@ struct SinkSwkSpec {
         ACCUM_ADD(accreted_Mass)
         ACCUM_ADD(accreted_Sink_Mass)
         ACCUM_ADD(accreted_Sink_Mass_reservoir)
-#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        ACCUM_ADD(accreted_unspawned_wind_mass)
+        ACCUM_ADD(accreted_unspawned_wind_kappa)
+#elif defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
         ACCUM_ADD(accreted_unfunded_wind_mass)
 #endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)

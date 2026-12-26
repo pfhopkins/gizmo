@@ -7,6 +7,7 @@
 #############
 
 #SYSTYPE="github-ubuntu"
+#SYSTYPE="Anvil_CPU"     # Purdue Anvil, CPU nodes via the Kokkos OpenMP backend
 #SYSTYPE="Frontera"
 #SYSTYPE="MacBookCellar"
 SYSTYPE="MacBookCellar_Kokkos"

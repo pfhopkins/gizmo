@@ -417,6 +417,9 @@ struct DensityHbmGasMirror {
     short int     timebin_eff;
     unsigned char delay_pos;
     unsigned char is_gas;
+#ifdef CHO_JET
+    unsigned char is_wind;
+#endif
 };
 
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
@@ -426,6 +429,9 @@ static void density_pack_gas_mirror_slot(DensityHbmGasMirror &gm,
                                          const struct gas_cell_data *cells, int j)
 {
     gm.is_gas = (cells && p.Type == 0) ? (unsigned char)1 : (unsigned char)0;
+#ifdef CHO_JET
+    gm.is_wind = gm.is_gas && p.ID == All.SpawnedWindCellID;
+#endif
     if(!gm.is_gas) {
         gm.Mass = 0.0;
         gm.delay_pos = 0;
@@ -1492,6 +1498,9 @@ struct DensitySpec {
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
         if (gm != nullptr) {
             if (!gm->is_gas) return;
+#ifdef CHO_JET
+            if (i_active.Type == 5 && gm->is_wind) return;
+#endif
 #ifdef GALSF_SUBGRID_WINDS
             if (gm->delay_pos && i_active.DelayTime <= 0) return;
 #endif
@@ -1502,6 +1511,9 @@ struct DensitySpec {
             if (CellPj == nullptr) return;
 #ifdef GALSF_SUBGRID_WINDS
             if (CellPj->DelayTime > 0) { if (i_active.DelayTime <= 0) return; }
+#endif
+#ifdef CHO_JET
+            if (i_active.Type == 5 && Pj_ptr->ID == All.SpawnedWindCellID) return;
 #endif
             mass_j = (double)Pj_ptr->Mass;
         }

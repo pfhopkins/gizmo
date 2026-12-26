@@ -2700,9 +2700,11 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.SinkAccretionFactor;
         id[nt++] = REAL;
 
+#ifdef SINK_ENFORCE_EDDINGTON_LIMIT
         strcpy(tag[nt], "SinkEddingtonFactor");
         addr[nt] = &All.SinkEddingtonFactor;
         id[nt++] = REAL;
+#endif
 
         strcpy(tag[nt], "SeedSinkMass");
         addr[nt] = &All.SeedSinkMass;
@@ -3000,10 +3002,12 @@ void read_parameter_file(char *fname)
 #endif
 #endif /* MAGNETIC */
 
-#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) || defined(CHO_JET)
       strcpy(tag[nt], "Sink_spawn_injection_radius");
       addr[nt] = &All.Sink_spawn_injectionradius;
       id[nt++] = REAL;
+#endif
+#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
 
       strcpy(tag[nt], "Sink_spawn_poloidal_B");
       addr[nt] = &All.B_spawn_pol;
@@ -3011,6 +3015,10 @@ void read_parameter_file(char *fname)
 
       strcpy(tag[nt], "Sink_spawn_toroidal_B");
       addr[nt] = &All.B_spawn_tor;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "Sink_spawn_z_B");
+      addr[nt] = &All.B_spawn_z;
       id[nt++] = REAL;
 #endif
 #ifdef SINK_WIND_SPAWN_SET_JET_PRECESSION
@@ -3021,6 +3029,11 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "Sink_jet_precession_period");
       addr[nt] = &All.Sink_jet_precess_period;
       id[nt++] = REAL;
+#endif
+#ifdef SINK_SPIN_IN_PARAMS
+      strcpy(tag[nt],"Sink_spin");
+      addr[nt]=&All.Sink_spin;
+      id[nt++]=REAL;
 #endif
 
 #if defined(EOS_TABULATED) && !defined(EOS_ANEOS)
@@ -3841,6 +3854,9 @@ void read_parameter_file(char *fname)
                 if(strcmp("CritPhysDensity",tag[i])==0) {*((double *)addr[i])=100; printf("Tag %s (%s) not set in parameter file: using FIRE-1/2 default of 100/cm3 (=%g) \n",tag[i],alternate_tag[i],All.CritPhysDensity); continue;}
 #endif
 #endif
+#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
+                if(strcmp("Sink_spawn_z_B",tag[i])==0) {*((double *)addr[i])=0; continue;}
+#endif
 #if defined(FIRE_BHS)
                 if(strcmp("SinkAccretionFactor",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to Hopkins and Quataert best-estimate (=%g) \n",tag[i],alternate_tag[i],All.SinkAccretionFactor); continue;}
                 if(strcmp("SinkEddingtonFactor",tag[i])==0) {*((double *)addr[i])=100; printf("Tag %s (%s) not set in parameter file: defaulting no Eddington-limit in accretion from disk to sink (=%g) \n",tag[i],alternate_tag[i],All.SinkEddingtonFactor); continue;}
@@ -3934,6 +3950,12 @@ void read_parameter_file(char *fname)
             printf("ERROR: the sampled IMF needs %g <= IMFSampleMinMass < IMFSampleMaxMass [Msun], both finite; IMFSampleMinMass = %g, IMFSampleMaxMass = %g\n",
                    SINGLE_STAR_IMF_MASS_MIN, All.IMFSampleMinMass, All.IMFSampleMaxMass);
             errorFlag = 1;}
+#endif
+#ifdef SINK_SPIN_IN_PARAMS
+        if(All.Sink_spin < 0 || All.Sink_spin > 1 || !isfinite(All.Sink_spin)) {
+            printf("ERROR: Sink_spin must be finite and in [0, 1]. Sink_spin = %g\n", All.Sink_spin);
+            errorFlag = 1;
+        }
 #endif
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         errorFlag += read_agetracerlist(All.AgeTracerListFilename);

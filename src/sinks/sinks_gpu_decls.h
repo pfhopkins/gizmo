@@ -42,6 +42,9 @@
 struct sink_env_gpu_out {
     MyFloat Sink_SurroudingGasInternalEnergy;
     MyFloat Mgas_in_Kernel;
+#if defined(CHO_JET) && defined(CHO_SEPARATE_HOT_COLD)
+    MyDouble Gas_CoolingRate_in_Kernel;
+#endif
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
     MyDouble Mgas_available_for_inflow;
     MyDouble Density_available_for_inflow;
@@ -59,7 +62,7 @@ struct sink_env_gpu_out {
 #if defined(SINK_OUTPUT_MOREINFO)
     MyFloat Sfr_in_Kernel;
 #endif
-#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING)
+#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING) || defined(CHO_JET)
     MyFloat Sink_SurroundingGasVel[3];
 #endif
 #if defined(JET_DIRECTION_FROM_KERNEL_AND_SINK)
