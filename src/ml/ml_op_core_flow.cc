@@ -1145,7 +1145,6 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
             const double x0 = d_r0_e(i, 0), y0 = d_r0_e(i, 1), z0 = d_r0_e(i, 2);
             const double x1 = d_r1_e(i, 0), y1 = d_r1_e(i, 1), z1 = d_r1_e(i, 2);
             const double drx = x1 - x0, dry = y1 - y0, drz = z1 - z0;
-            const double rmx = 0.5 * (x0 + x1), rmy = 0.5 * (y0 + y1), rmz = 0.5 * (z0 + z1);
             const bool b_hyd = (mi.is_gas != 0) && (mi.is_bndry != 0);
             const double ui_safe = ml_cf_fmax(u_min_c, mi.u);
             const double ri_safe = ml_cf_fmax(1.0e-30, mi.rho);
@@ -1215,9 +1214,12 @@ static bool ml_cf_compute_work_dev(MlCfDevWs &ws,
                 }
                 const double w_ext = m_i * (aex * drx + aey * dry + aez * drz) + w_du;
                 wt_acc.w     += (-pa.dphi) + w_ext;
-                wt_acc.dL[0] += m_i * (rmy * aez - rmz * aey) * dt_w;
-                wt_acc.dL[1] += m_i * (rmz * aex - rmx * aez) * dt_w;
-                wt_acc.dL[2] += m_i * (rmx * aey - rmy * aex) * dt_w;
+                /* Evaluate torque r0 x a_ext(r0) at the consistent opening epoch t0 so central
+                 * radial forces produce identically zero spurious torque while anisotropic tidal
+                 * gravity and boundary pressure produce the exact opening external torque impulse. */
+                wt_acc.dL[0] += m_i * (y0 * aez - z0 * aey) * dt_w;
+                wt_acc.dL[1] += m_i * (z0 * aex - x0 * aez) * dt_w;
+                wt_acc.dL[2] += m_i * (x0 * aey - y0 * aex) * dt_w;
             });
         }, wt_tot);
     W_work_out = wt_tot.w;
@@ -1314,7 +1316,6 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
                 const double m = all_mem[(size_t)i].mass;
                 const double r0[3] = {r0_com[(size_t)i*3u+0u], r0_com[(size_t)i*3u+1u], r0_com[(size_t)i*3u+2u]};
                 const double r1[3] = {r1_com[(size_t)i*3u+0u], r1_com[(size_t)i*3u+1u], r1_com[(size_t)i*3u+2u]};
-                const double rm[3] = {0.5*(r0[0]+r1[0]), 0.5*(r0[1]+r1[1]), 0.5*(r0[2]+r1[2])};
                 const double dr[3] = {r1[0]-r0[0], r1[1]-r0[1], r1[2]-r0[2]};
                 const double ag[3] = {
                     all_mem[(size_t)i].a_grav[0] - meta.a_com[0],
@@ -1322,9 +1323,9 @@ static bool ml_cf_project_bounded_conservation(MlCfDevWs &ws, int mode,
                     all_mem[(size_t)i].a_grav[2] - meta.a_com[2]
                 };
                 W_grav_work += m * (ag[0]*dr[0] + ag[1]*dr[1] + ag[2]*dr[2]);
-                dL_ext[0]   += m * (rm[1]*ag[2] - rm[2]*ag[1]) * dt_w;
-                dL_ext[1]   += m * (rm[2]*ag[0] - rm[0]*ag[2]) * dt_w;
-                dL_ext[2]   += m * (rm[0]*ag[1] - rm[1]*ag[0]) * dt_w;
+                dL_ext[0]   += m * (r0[1]*ag[2] - r0[2]*ag[1]) * dt_w;
+                dL_ext[1]   += m * (r0[2]*ag[0] - r0[0]*ag[2]) * dt_w;
+                dL_ext[2]   += m * (r0[0]*ag[1] - r0[1]*ag[0]) * dt_w;
             }
         }
     }
@@ -2579,9 +2580,8 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                         tq_o[(size_t)i].v1[d] = tq_m[(size_t)i].a_grav[d] * dt_tq;
                     }
                     tq_o[(size_t)i].u1 = 1.0; tq_o[(size_t)i].ok = 1;
-                    const double rmx = 0.5 * (tq_m[(size_t)i].x[0] + tq_o[(size_t)i].x1[0]);
-                    const double rmy = 0.5 * (tq_m[(size_t)i].x[1] + tq_o[(size_t)i].x1[1]);
-                    dL_z_ref += tq_m[(size_t)i].mass * (rmx * tq_m[(size_t)i].a_grav[1] - rmy * tq_m[(size_t)i].a_grav[0]) * dt_tq;
+                    dL_z_ref += tq_m[(size_t)i].mass * (tq_m[(size_t)i].x[0] * tq_m[(size_t)i].a_grav[1] -
+                                                        tq_m[(size_t)i].x[1] * tq_m[(size_t)i].a_grav[0]) * dt_tq;
                 }
                 MlCfPocketMeta m_tq{};
                 m_tq.r_cut = 1.0; m_tq.G_const = 0.0; m_tq.has_gas = 1; m_tq.u_min = 1.0e-6;
