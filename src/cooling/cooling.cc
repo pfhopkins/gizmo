@@ -6096,14 +6096,15 @@ void selfshield_local_incident_uv_flux(void)
             const int n_act = active.count;
             if(n_act <= 0) {return;}
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-            int frozen_n = 0;
-            const unsigned char *h_frozen = gravity_treeforce_candidate_frozen_data(&frozen_n);
-            const bool have_frozen = (h_frozen != nullptr && frozen_n > 0);
-            const bool order_ok = !have_frozen || gravity_treeforce_candidate_frozen_matches_active(active);
             int dev_frz_n = 0;
-            const unsigned char *borrowed_d_frz = (have_frozen && order_ok)
-                ? gpu_gravtree_borrow_frozen_device(active, &dev_frz_n) : nullptr;
-            (void)dev_frz_n;
+            const unsigned char *borrowed_d_frz = gpu_gravtree_borrow_frozen_device(active, &dev_frz_n);
+            if(borrowed_d_frz && dev_frz_n < n_act) {borrowed_d_frz = nullptr;}
+            if(!borrowed_d_frz) {gravity_frozen_require_host();}
+            int frozen_n = 0;
+            const unsigned char *h_frozen = borrowed_d_frz ? nullptr : gravity_treeforce_candidate_frozen_data(&frozen_n);
+            const bool have_frozen = (borrowed_d_frz != nullptr) || (h_frozen != nullptr && frozen_n > 0);
+            const bool order_ok = (borrowed_d_frz != nullptr)
+                               || !have_frozen || gravity_treeforce_candidate_frozen_matches_active(active);
 #else
             const int frozen_n = 0;
             const unsigned char *h_frozen = nullptr;
@@ -6264,6 +6265,9 @@ void selfshield_local_incident_uv_flux(void)
     }
 
     selfshield_finish_async();
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    gravity_frozen_require_host();
+#endif
     OTH_HOST_ACQ_IF(true);
     step_materialize_active();
     const int n_act = (int)ActiveParticleList.size();

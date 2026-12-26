@@ -56,6 +56,7 @@
 #include "../mesh/source_reach_map.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
+#include "gpu_gravtree.h"
 #include "gpu_force_update.h"
 #include "gpu_topology_finalize.h"      /* gizmo_gpu_place_shared */
 #include "../mesh/ghost_writeback.h"   /* ghost_get_num_local: the rank's own element count */
@@ -6015,16 +6016,19 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
                         && step_borrow_active_device(active) && active.count == n_active && active.ids != nullptr;
     if(!borrowed && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || (!(step_discrete_particle_storage() && n_active >= 256)
+       || (!(borrowed && step_discrete_particle_storage())
            && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {
         return 0;
     }
+    const unsigned char *d_frz = nullptr;
 #if !defined(SELFGRAVITY_OFF) && !defined(RT_SELFGRAVITY_OFF)
 #ifdef HERMITE_INTEGRATION
     if(HermiteOnlyFlag) {return 0;}
 #endif
 #if !defined(GRAVACCEL_RETAINED_ON_SKIPPED_WALK) && defined(ADAPTIVE_TREEFORCE_UPDATE)
-    return 0;
+    int dev_frz_n = 0;
+    d_frz = borrowed ? gpu_gravtree_borrow_frozen_device(active, &dev_frz_n) : nullptr;
+    if(!d_frz || dev_frz_n < n_active) {return 0;}
 #endif
 #endif
     double mspecial_tot = 0.0;
@@ -6050,6 +6054,11 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
         Kokkos::parallel_for("gpu_gravaccel_special_nuclear_zoom", Kokkos::RangePolicy<>(exec, 0, n_active),
                              KOKKOS_LAMBDA(const int ii) {
             const int i = d_act[ii];
+#if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF)
+            const int adds_to_frz = 1;
+#else
+            const int adds_to_frz = (d_frz == nullptr || d_frz[ii] != 0u) ? 1 : 0;
+#endif
             for(int j = 0; j < SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM; j++) {
                 const Vec3<double> dp = (kp[i].Pos - All.SpecialParticle_Position_ForRefinement[j]) * All.cf_atime;
                 const double r2 = dp.norm_sq();
@@ -6063,7 +6072,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
 #if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF)
                     const int adds_to = 1;
 #else
-                    const int adds_to = (kp[i].Mass > 0) ? 1 : 0;
+                    const int adds_to = (kp[i].Mass > 0 && adds_to_frz) ? 1 : 0;
 #endif
                     if(adds_to) {kp[i].GravAccel += dp * (-All.G * m0 / (r2 * r * All.cf_a2inv));}
                     if(r > 2. * r_cut) {kp[i].Mass = 0;}
@@ -6077,7 +6086,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
                 r_cut = 20. / UNIT_LENGTH_IN_PC;
 #endif
                 if(r > r_cut) {kp[i].Mass = 0;}
-                if((kp[i].Type != 3) && kp[i].Mass > 0 && r > 0) {
+                if((kp[i].Type != 3) && kp[i].Mass > 0 && r > 0 && adds_to_frz) {
                     const double rG = 2. * All.G * All.Mass_of_SpecialParticle[j] / (C_LIGHT_CODE * C_LIGHT_CODE);
                     const double fac_0 = -All.G * All.Mass_of_SpecialParticle[j] / (r2 * r * All.cf_a2inv);
                     const double x = r / rG - 1.;
@@ -6097,7 +6106,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
         ok = false;
     }
     if(ok) {host_walk_shadow_update_device_indices(d_act, n_active);}
-    if(staged_ids) {gizmo_gpu_free_device(staged_ids);}
+    if(staged_ids) {gizmo_gpu_free_device_unfenced(staged_ids);}
     if(!ok && launched) {
         gizmo_request_controlled_stop(90009001, "gpu_gravaccel_special_nuclear_zoom: kernel failed after launch",
                                       __FILE__, __LINE__, __FUNCTION__);

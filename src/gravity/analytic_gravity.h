@@ -339,6 +339,7 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
     const int n_act = nzoom_resident ? active_nzoom.count : (int)ActiveParticleList.size();
     if(n_act <= 0) {return;}
     if(gpu_gravaccel_special_nuclear_zoom(nzoom_resident ? NULL : ActiveParticleList.data(), n_act)) {return;}
+    gravity_frozen_require_host();
     step_materialize_active();
     const int *act = ActiveParticleList.data();
 #ifdef _OPENMP

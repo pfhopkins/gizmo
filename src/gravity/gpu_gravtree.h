@@ -122,17 +122,33 @@ int gpu_gravtree_prewalk_init(const int *active_list, int n_active, int hermite_
                               float *grav_work_out, signed char *grav_work_bin_out,
                               MyFloat *feedback_time_out,
                               MyFloat *stellar_r_out, MyFloat *stellar_cand_out);
+int gpu_gravtree_prewalk_init_resident(int n_active, int hermite_only,
+                                       int want_frz, int want_wrk, int want_fb, int want_st);
 int gpu_gravtree_finalize(const int *active_list, int n_active, int hermite_only,
                           int update_old_acc, const unsigned char *frozen_cand,
                           int *binary_replay_ii_out, int binary_replay_cap,
                           int *n_binary_replay_out);
+int gpu_gravtree_finalize_ex(const int *active_list, int n_active, int hermite_only,
+                             int update_old_acc, const unsigned char *frozen_cand,
+                             int *binary_replay_ii_out, int binary_replay_cap,
+                             int *n_binary_replay_out, int defer_fence);
 const unsigned char *gravity_treeforce_candidate_frozen_data(int *n_out);
+void gravity_frozen_require_host(void);
+int  gpu_gravtree_materialize_frozen_host(unsigned char *frozen_out, int n_active);
+int  gpu_gravtree_materialize_work_host(float *grav_work_out, signed char *grav_work_bin_out,
+                                        MyFloat *feedback_time_out,
+                                        MyFloat *stellar_r_out, MyFloat *stellar_cand_out,
+                                        int n_active);
 
 #ifdef __cplusplus
 }
 struct StepActiveDeviceView;
 /* True iff TreeforceCandidateFrozen was frozen for the exact same active-list view/order. */
 bool gravity_treeforce_candidate_frozen_matches_active(const StepActiveDeviceView &view);
+/* True iff a device-resident frozen receipt is live for `view` (or !ADAPTIVE_TREEFORCE_UPDATE). */
+bool gpu_gravtree_has_resident_frozen(const StepActiveDeviceView &view);
+/* Pin/unpin live active receipt against mid-call HBM trims while device-only snapshots are sole truth. */
+void gpu_gravtree_pin_active_receipt(bool pin);
 /* Borrow device-resident TreeforceCandidateFrozen retained across gravity_tree() -> selfshield. */
 const unsigned char *gpu_gravtree_borrow_frozen_device(const StepActiveDeviceView &view, int *n_out);
 /* Record an asynchronous default-stream consumer of the borrowed device_frozen buffer. */

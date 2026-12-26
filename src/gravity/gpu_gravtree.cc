@@ -443,29 +443,61 @@ static inline bool gravtree_discrete_device_storage()
         && gizmo_particle_storage_device_reads_in_place();
 }
 
-/* One ordinary gravity call owns these prewalk outputs. The host mirrors still
- * serve the primary walk, fallback, and callers after the receipt is closed.
- * device_frozen may remain live after gravity_tree() until selfshield_local_incident_uv_flux()
- * finishes; frozen_user_event guarantees gpu_gravtree_end_active_receipt() (including
- * HBM trim under memory pressure) never recycles device_frozen while an async reader is in flight. */
+/* One ordinary gravity call owns these prewalk outputs in persistent cached HBM slabs
+ * (zero per-step alloc/free or global free-fence). On discrete HBM, host mirrors stay lazy
+ * and are materialized ONLY on explicit serial boundaries (host fallback, LET retry, or
+ * host-only analytic/selfshield paths). `pinned` and `device_only_frozen` protect live sole
+ * copies from mid-call HBM trims; `frozen_user_event` is drained inside slab reuse before
+ * overwriting or resizing `device_frozen`. */
 struct GravityActiveReceipt {
     StepActiveDeviceView active;
-    const unsigned char *host_frozen = nullptr;
-    const float *host_work = nullptr;
+    uint64_t gen = 0;
     unsigned char *device_frozen = nullptr;
+    size_t frozen_cap = 0;
     float *device_work = nullptr;
+    size_t work_cap = 0;
+    signed char *device_bin = nullptr;
+    size_t bin_cap = 0;
+    MyFloat *device_fb = nullptr;
+    size_t fb_cap = 0;
+    MyFloat *device_sr = nullptr;
+    size_t sr_cap = 0;
+    MyFloat *device_sc = nullptr;
+    size_t sc_cap = 0;
+    int valid_count = 0;
+    bool valid_frozen = false;
+    bool valid_work = false;
+    bool valid_bin = false;
+    bool valid_fb = false;
+    bool valid_st = false;
+    bool pinned = false;
+    bool device_only_frozen = false;
     void *frozen_user_event = nullptr;
     bool frozen_user_pending = false;
 
     bool matches(const StepActiveDeviceView &view) const
     {
-        return active.ids && view.is_discrete_device()
+        return gen != 0 && active.ids && view.is_discrete_device()
             && active.ids == view.ids && active.count == view.count
             && active.layout.generation == view.layout.generation
             && active.time == view.time && active.step == view.step;
     }
 };
 static GravityActiveReceipt g_gravity_active_receipt;
+static uint64_t g_gravity_receipt_gen_seq = 0;
+static bool     g_grav_fin_fence_pending = false;
+
+/* Persistent device/pinned scratch for gravity_last_ninter_note_active_means (eliminates
+ * 4x per-step gizmo_gpu_alloc_device / gizmo_gpu_free_device global fences). */
+static unsigned long long *g_grav_means_d_red = nullptr;
+static double             *g_grav_means_d_sum = nullptr;
+static unsigned long long *g_grav_means_h_red_pin = nullptr;
+static double             *g_grav_means_h_sum_pin = nullptr;
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+static int *g_grav_fin_d_bin_ii = nullptr;
+static size_t g_grav_fin_d_bin_cap = 0;
+static int *g_grav_fin_d_bin_cnt = nullptr;
+#endif
 
 static void gravity_require_recovery_drain()
 {
@@ -477,21 +509,114 @@ static void gravity_require_recovery_drain()
     }
 }
 
-void gpu_gravtree_end_work_receipt()
+static void grav_fin_flush_pending_fence(const char *tag)
+{
+    if(!g_grav_fin_fence_pending) {return;}
+    try {Kokkos::DefaultExecutionSpace().fence(tag);}
+    catch(...) {gravity_require_recovery_drain();}
+    (void) gizmo_gpu_check_last_error(tag, 0, 0);
+    g_grav_fin_fence_pending = false;
+}
+
+static void grav_receipt_drain_frozen_user()
 {
     auto &receipt = g_gravity_active_receipt;
-    if(receipt.device_work) {
-        gizmo_gpu_free_device_unfenced(receipt.device_work);
-        receipt.device_work = nullptr;
+    if(receipt.device_frozen && receipt.frozen_user_pending) {
+        const bool done = receipt.frozen_user_event
+            && gizmo_gpu_stream_event_query(receipt.frozen_user_event) == 1;
+        if(!done) {
+            try {Kokkos::DefaultExecutionSpace().fence("grav_frozen_user_drain");}
+            catch(...) {gravity_require_recovery_drain();}
+        }
+        receipt.frozen_user_pending = false;
     }
-    receipt.host_work = nullptr;
+}
+
+template <typename T>
+static bool grav_receipt_ensure_slab(T *&ptr, size_t &cap, size_t need, const char *tag, bool is_frozen = false)
+{
+    if(is_frozen) {grav_receipt_drain_frozen_user();}
+    if(need == 0) {return true;}
+    if(ptr && cap >= need) {return true;}
+    size_t want = need + (need >> 2) + 256u;
+    if(!gizmo_device_has_room(want * sizeof(T) + 64u, 0.5)) {
+        want = need;
+        if(!gizmo_device_has_room(want * sizeof(T) + 64u, 0.5)) {return false;}
+    }
+    T *fresh = (T *) gizmo_gpu_alloc_device(want * sizeof(T), tag);
+    if(!fresh && want != need) {
+        want = need;
+        fresh = (T *) gizmo_gpu_alloc_device(want * sizeof(T), tag);
+    }
+    if(!fresh) {return false;}
+    if(ptr) {
+        /* Replacing a cached slab: drain default stream before unfenced free so no prior
+         * stream consumer can read the old slab. */
+        try {Kokkos::DefaultExecutionSpace().fence("grav_receipt_slab_grow");}
+        catch(...) {gravity_require_recovery_drain();}
+        gizmo_gpu_free_device_unfenced(ptr);
+    }
+    ptr = fresh;
+    cap = want;
+    return true;
+}
+
+static void grav_receipt_free_work_slabs_unfenced()
+{
+    auto &r = g_gravity_active_receipt;
+    if(r.device_work) {gizmo_gpu_free_device_unfenced(r.device_work); r.device_work = nullptr; r.work_cap = 0;}
+    if(r.device_bin)  {gizmo_gpu_free_device_unfenced(r.device_bin);  r.device_bin = nullptr;  r.bin_cap = 0;}
+    if(r.device_fb)   {gizmo_gpu_free_device_unfenced(r.device_fb);   r.device_fb = nullptr;   r.fb_cap = 0;}
+    if(r.device_sr)   {gizmo_gpu_free_device_unfenced(r.device_sr);   r.device_sr = nullptr;   r.sr_cap = 0;}
+    if(r.device_sc)   {gizmo_gpu_free_device_unfenced(r.device_sc);   r.device_sc = nullptr;   r.sc_cap = 0;}
+}
+
+static void grav_means_scratch_release_unfenced(bool free_pinned_host)
+{
+    if(g_grav_means_d_red) {gizmo_gpu_free_device_unfenced(g_grav_means_d_red); g_grav_means_d_red = nullptr;}
+    if(g_grav_means_d_sum) {gizmo_gpu_free_device_unfenced(g_grav_means_d_sum); g_grav_means_d_sum = nullptr;}
+    if(free_pinned_host) {
+        if(g_grav_means_h_red_pin) {gizmo_gpu_free_pinned_host(g_grav_means_h_red_pin); g_grav_means_h_red_pin = nullptr;}
+        if(g_grav_means_h_sum_pin) {gizmo_gpu_free_pinned_host(g_grav_means_h_sum_pin); g_grav_means_h_sum_pin = nullptr;}
+    }
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+    if(g_grav_fin_d_bin_ii)  {gizmo_gpu_free_device_unfenced(g_grav_fin_d_bin_ii);  g_grav_fin_d_bin_ii = nullptr; g_grav_fin_d_bin_cap = 0;}
+    if(g_grav_fin_d_bin_cnt) {gizmo_gpu_free_device_unfenced(g_grav_fin_d_bin_cnt); g_grav_fin_d_bin_cnt = nullptr;}
+#endif
+}
+
+void gpu_gravtree_pin_active_receipt(bool pin)
+{
+    g_gravity_active_receipt.pinned = pin;
+}
+
+bool gpu_gravtree_has_resident_frozen(const StepActiveDeviceView &view)
+{
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    const auto &r = g_gravity_active_receipt;
+    return r.valid_frozen && r.device_frozen != nullptr && r.matches(view) && r.valid_count >= view.count;
+#else
+    (void) view;
+    return true;
+#endif
+}
+
+void gpu_gravtree_end_work_receipt()
+{
+    grav_fin_flush_pending_fence("gpu_gravtree_finalize_end_work");
+    auto &r = g_gravity_active_receipt;
+    r.valid_work = false;
+    r.valid_bin  = false;
+    r.valid_fb   = false;
+    r.valid_st   = false;
+    r.pinned     = false;
 }
 
 const unsigned char *gpu_gravtree_borrow_frozen_device(const StepActiveDeviceView &view, int *n_out)
 {
     if(n_out) {*n_out = 0;}
     const auto &receipt = g_gravity_active_receipt;
-    if(!receipt.device_frozen || !receipt.matches(view)) {return nullptr;}
+    if(!receipt.valid_frozen || !receipt.device_frozen || !receipt.matches(view) || receipt.valid_count < view.count) {return nullptr;}
     if(n_out) {*n_out = view.count;}
     return receipt.device_frozen;
 }
@@ -515,44 +640,115 @@ void gpu_gravtree_note_frozen_device_use()
 
 void gpu_gravtree_end_active_receipt()
 {
-    auto &receipt = g_gravity_active_receipt;
-    if(receipt.device_frozen && receipt.frozen_user_pending) {
-        const bool done = receipt.frozen_user_event
-            && gizmo_gpu_stream_event_query(receipt.frozen_user_event) == 1;
-        if(!done) {
-            try {Kokkos::DefaultExecutionSpace().fence("grav_frozen_user_drain");}
-            catch(...) {gravity_require_recovery_drain();}
-        }
-        receipt.frozen_user_pending = false;
-    }
-    if(receipt.device_frozen) {gizmo_gpu_free_device_unfenced(receipt.device_frozen);}
-    if(receipt.device_work) {gizmo_gpu_free_device_unfenced(receipt.device_work);}
-    void *const saved_event = receipt.frozen_user_event;
-    receipt = GravityActiveReceipt{};
-    receipt.frozen_user_event = saved_event;
+    grav_fin_flush_pending_fence("gpu_gravtree_finalize_end_active");
+    auto &r = g_gravity_active_receipt;
+    r.active = StepActiveDeviceView{};
+    r.gen = 0;
+    r.valid_count = 0;
+    r.valid_frozen = false;
+    r.valid_work = false;
+    r.valid_bin = false;
+    r.valid_fb = false;
+    r.valid_st = false;
+    r.pinned = false;
+    r.device_only_frozen = false;
 }
 
 void gpu_gravtree_begin_active_receipt(const StepActiveDeviceView &view)
 {
     gpu_gravtree_end_active_receipt();
-#ifdef ADAPTIVE_TREEFORCE_UPDATE
     if(view.ids && view.count > 0 && view.is_discrete_device() && gravtree_discrete_device_storage()
        && gizmo_particle_storage_is_device_resident()) {
         g_gravity_active_receipt.active = view;
+        g_gravity_active_receipt.gen = ++g_gravity_receipt_gen_seq;
+        if(g_gravity_active_receipt.gen == 0) {g_gravity_active_receipt.gen = ++g_gravity_receipt_gen_seq;}
     }
-#else
-    (void) view;
-#endif
+}
+
+extern "C" int gpu_gravtree_materialize_frozen_host(unsigned char *frozen_out, int n_active)
+{
+    grav_fin_flush_pending_fence("gpu_gravtree_finalize_mat_frz");
+    auto &r = g_gravity_active_receipt;
+    if(n_active <= 0) {r.device_only_frozen = false; return 1;}
+    if(!frozen_out || !r.valid_frozen || !r.device_frozen || r.valid_count < n_active) {return 0;}
+    const Kokkos::DefaultExecutionSpace exec;
+    try {
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<unsigned char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(frozen_out, (size_t) n_active),
+                          Kokkos::View<const unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(r.device_frozen, (size_t) n_active));
+        exec.fence("grav_materialize_frozen_host");
+        if(gizmo_gpu_check_last_error("grav_materialize_frozen_host", n_active, 0)) {return 0;}
+        r.device_only_frozen = false;
+        return 1;
+    } catch(const std::exception &) {
+        try {exec.fence("grav_materialize_frozen_host_err");}
+        catch(...) {gravity_require_recovery_drain();}
+        return 0;
+    }
+}
+
+extern "C" int gpu_gravtree_materialize_work_host(float *grav_work_out, signed char *grav_work_bin_out,
+                                                  MyFloat *feedback_time_out,
+                                                  MyFloat *stellar_r_out, MyFloat *stellar_cand_out,
+                                                  int n_active)
+{
+    grav_fin_flush_pending_fence("gpu_gravtree_finalize_mat_wrk");
+    const auto &r = g_gravity_active_receipt;
+    if(n_active <= 0) {return 1;}
+    if(r.valid_count < n_active) {return 0;}
+    if(grav_work_out && (!r.valid_work || !r.device_work)) {return 0;}
+    if(grav_work_bin_out && (!r.valid_bin || !r.device_bin)) {return 0;}
+    if(feedback_time_out && (!r.valid_fb || !r.device_fb)) {return 0;}
+    if((stellar_r_out || stellar_cand_out) && (!r.valid_st || !r.device_sr || !r.device_sc)) {return 0;}
+    const Kokkos::DefaultExecutionSpace exec;
+    try {
+        if(grav_work_out) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<float*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(grav_work_out, (size_t) n_active),
+                              Kokkos::View<const float*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(r.device_work, (size_t) n_active));
+        }
+        if(grav_work_bin_out) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<signed char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(grav_work_bin_out, (size_t) n_active),
+                              Kokkos::View<const signed char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(r.device_bin, (size_t) n_active));
+        }
+        if(feedback_time_out) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<MyFloat*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(feedback_time_out, (size_t) n_active),
+                              Kokkos::View<const MyFloat*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(r.device_fb, (size_t) n_active));
+        }
+        if(stellar_r_out) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<MyFloat*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(stellar_r_out, (size_t) n_active),
+                              Kokkos::View<const MyFloat*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(r.device_sr, (size_t) n_active));
+        }
+        if(stellar_cand_out) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<MyFloat*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(stellar_cand_out, (size_t) n_active),
+                              Kokkos::View<const MyFloat*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(r.device_sc, (size_t) n_active));
+        }
+        exec.fence("grav_materialize_work_host");
+        return gizmo_gpu_check_last_error("grav_materialize_work_host", n_active, 0) == 0 ? 1 : 0;
+    } catch(const std::exception &) {
+        try {exec.fence("grav_materialize_work_host_err");}
+        catch(...) {gravity_require_recovery_drain();}
+        return 0;
+    }
 }
 
 extern "C" void gravity_last_ninter_note_active_means(const int *active_list, int n_active, const float *grav_work_start,
                                                        double *gravwork_delta_sum_out)
 {
     if(gravwork_delta_sum_out) {*gravwork_delta_sum_out = 0.0;}
-    if(!grav_work_start || n_active <= 0) {return;}
+    if(n_active <= 0) {grav_fin_flush_pending_fence("gpu_gravtree_finalize_means_empty"); return;}
     StepActiveDeviceView active_view;
     const bool borrowed_ids = (active_list == nullptr) && step_borrow_active_device(active_view)
         && active_view.count == n_active && active_view.ids != nullptr;
+    const auto &receipt = g_gravity_active_receipt;
+    const float *resident_work = (borrowed_ids && receipt.matches(active_view) && receipt.valid_work
+                                  && receipt.device_work != nullptr && receipt.valid_count >= n_active)
+        ? receipt.device_work : nullptr;
+    if(!grav_work_start && !resident_work) {grav_fin_flush_pending_fence("gpu_gravtree_finalize_means_nowrk"); return;}
     if(!borrowed_ids && !active_list) {
         step_materialize_active();
         active_list = ActiveParticleList.data();
@@ -562,28 +758,45 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
     long long bin_cnt[TIMEBINS] = {0};
     bool reduced_on_gpu = false;
     const bool allow_gpu = gizmo_particle_storage_is_device_resident()
-        && ((borrowed_ids && gravtree_discrete_device_storage() && n_active >= 256)
+        && ((borrowed_ids && gravtree_discrete_device_storage())
             || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active));
     if(allow_gpu)
     {
         const size_t idx_b = borrowed_ids ? 0u : (size_t) n_active * sizeof(int);
-        const size_t wrk_b = (size_t) n_active * sizeof(float);
+        const size_t wrk_b = resident_work ? 0u : (size_t) n_active * sizeof(float);
         const size_t red_b = (size_t) (2 * TIMEBINS) * sizeof(unsigned long long);
-        /* The stock preflight may trim the idle receipt, so borrow after it. */
-        if(gizmo_device_has_room(idx_b + wrk_b + red_b + sizeof(double) + 64u, 0.5)) {
-            const auto &receipt = g_gravity_active_receipt;
-            const float *resident_work = borrowed_ids && receipt.matches(active_view) && receipt.host_work == grav_work_start
+        const bool have_persistent = (g_grav_means_d_red != nullptr && g_grav_means_d_sum != nullptr && receipt.valid_work);
+        const size_t room_need = idx_b + wrk_b + (have_persistent ? 0u : (red_b + sizeof(double))) + 64u;
+        /* The stock preflight may trim idle buffers, so re-check receipt after it. */
+        if(room_need <= 64u || gizmo_device_has_room(room_need, 0.5)) {
+            resident_work = (borrowed_ids && receipt.matches(active_view) && receipt.valid_work
+                             && receipt.device_work != nullptr && receipt.valid_count >= n_active)
                 ? receipt.device_work : nullptr;
+            if(!g_grav_means_d_red) {
+                g_grav_means_d_red = (unsigned long long *) gizmo_gpu_alloc_device(red_b, "grav_means_red");
+            }
+            if(!g_grav_means_d_sum) {
+                g_grav_means_d_sum = (double *) gizmo_gpu_alloc_device(sizeof(double), "grav_means_sum");
+            }
+            if(!g_grav_means_h_red_pin && !gizmo_gpu_is_host_backend()) {
+                g_grav_means_h_red_pin = (unsigned long long *) gizmo_gpu_alloc_pinned_host(red_b, "grav_means_h_red");
+            }
+            if(!g_grav_means_h_sum_pin && !gizmo_gpu_is_host_backend()) {
+                g_grav_means_h_sum_pin = (double *) gizmo_gpu_alloc_pinned_host(sizeof(double), "grav_means_h_sum");
+            }
             int *d_idx_alloc = borrowed_ids ? nullptr : (int *) gizmo_gpu_alloc_device(idx_b, "grav_means_idx");
             const int *d_idx = borrowed_ids ? active_view.ids : d_idx_alloc;
-            float *d_wrk_alloc = (d_idx && !resident_work) ? (float *) gizmo_gpu_alloc_device(wrk_b, "grav_means_wrk") : nullptr;
+            float *d_wrk_alloc = (d_idx && !resident_work && grav_work_start)
+                ? (float *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(float), "grav_means_wrk") : nullptr;
             const float *d_wrk = resident_work ? resident_work : d_wrk_alloc;
-            unsigned long long *d_red = d_wrk ? (unsigned long long *) gizmo_gpu_alloc_device(red_b, "grav_means_red") : nullptr;
-            double *d_sum = d_red ? (double *) gizmo_gpu_alloc_device(sizeof(double), "grav_means_sum") : nullptr;
-            if(d_sum) {
+            unsigned long long *d_red = g_grav_means_d_red;
+            double *d_sum = g_grav_means_d_sum;
+            if(d_idx && d_wrk && d_red && d_sum) {
                 const Kokkos::DefaultExecutionSpace exec;
-                unsigned long long h_red[2 * TIMEBINS] = {0};
-                double h_sum = 0.0;
+                unsigned long long h_red_stack[2 * TIMEBINS] = {0};
+                double h_sum_stack = 0.0;
+                unsigned long long *h_red = g_grav_means_h_red_pin ? g_grav_means_h_red_pin : h_red_stack;
+                double *h_sum_ptr = g_grav_means_h_sum_pin ? g_grav_means_h_sum_pin : &h_sum_stack;
                 try {
                     GIZMO_GPU_ENSURE_ALL_FRESH();
                     if(d_idx_alloc) {
@@ -596,11 +809,6 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                                           Kokkos::View<float*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_wrk_alloc, (size_t) n_active),
                                           Kokkos::View<const float*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(grav_work_start, (size_t) n_active));
                     }
-                    Kokkos::deep_copy(exec,
-                                      Kokkos::View<unsigned long long*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_red, (size_t) (2 * TIMEBINS)),
-                                      0ULL);
-                    Kokkos::deep_copy(exec,
-                                      Kokkos::View<double, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sum), 0.0);
                     const struct particle_data *kp = P;
                     const int team_sz = gizmo_gpu_default_space_is_host() ? 1 : 256;
                     const int n_teams = (n_active > 65536) ? 256 : ((n_active + 255) / 256);
@@ -612,70 +820,125 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                         Kokkos::DefaultExecutionSpace::scratch_memory_space,
                         Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                     const size_t shmem_b = ScratchView::shmem_size(2 * TIMEBINS) + SumScratchView::shmem_size(1);
-                    TeamPol pol(exec, n_teams, team_sz);
-                    pol.set_scratch_size(0, Kokkos::PerTeam(shmem_b));
-                    Kokkos::parallel_for("gpu_grav_note_active_means", pol,
-                                         KOKKOS_LAMBDA(const TeamPol::member_type &team) {
-                        ScratchView s_red(team.team_scratch(0), 2 * TIMEBINS);
-                        SumScratchView s_sum(team.team_scratch(0), 1);
-                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 2 * TIMEBINS),
-                                             [&](const int k) { s_red(k) = 0ULL; });
-                        Kokkos::single(Kokkos::PerTeam(team), [&]() {s_sum(0) = 0.0;});
-                        team.team_barrier();
-                        const int tid = team.league_rank();
-                        const int ntm = team.league_size();
-                        const int lo = (int) (((long long) tid * (long long) n_active) / (long long) ntm);
-                        const int hi = (int) (((long long) (tid + 1) * (long long) n_active) / (long long) ntm);
-                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, lo, hi),
-                                             [&](const int ii) {
-                            const int i = d_idx[ii];
-                            const double dw = (double) kp[i].GravWork - (double) d_wrk[ii];
-                            Kokkos::atomic_add(&s_sum(0), dw);
-                            if(dw > 0.0) {
-                                const int tb = (int) kp[i].TimeBin;
-                                if(tb >= 0 && tb < TIMEBINS) {
-                                    Kokkos::atomic_add(&s_red(tb), (unsigned long long) (dw + 0.5));
-                                    Kokkos::atomic_add(&s_red(TIMEBINS + tb), 1ULL);
+                    if(n_teams == 1) {
+                        /* Single-team fast path (all <= 256 active ranks): zero + reduce + write
+                         * d_red/d_sum in ONE kernel with ZERO prior deep_copy(0) launches! */
+                        TeamPol pol(exec, 1, team_sz);
+                        pol.set_scratch_size(0, Kokkos::PerTeam(shmem_b));
+                        Kokkos::parallel_for("gpu_grav_note_active_means_1t", pol,
+                                             KOKKOS_LAMBDA(const TeamPol::member_type &team) {
+                            ScratchView s_red(team.team_scratch(0), 2 * TIMEBINS);
+                            SumScratchView s_sum(team.team_scratch(0), 1);
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 2 * TIMEBINS),
+                                                 [&](const int k) { s_red(k) = 0ULL; });
+                            Kokkos::single(Kokkos::PerTeam(team), [&]() {s_sum(0) = 0.0;});
+                            team.team_barrier();
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_active),
+                                                 [&](const int ii) {
+                                const int i = d_idx[ii];
+                                const double dw = (double) kp[i].GravWork - (double) d_wrk[ii];
+                                Kokkos::atomic_add(&s_sum(0), dw);
+                                if(dw > 0.0) {
+                                    const int tb = (int) kp[i].TimeBin;
+                                    if(tb >= 0 && tb < TIMEBINS) {
+                                        Kokkos::atomic_add(&s_red(tb), (unsigned long long) (dw + 0.5));
+                                        Kokkos::atomic_add(&s_red(TIMEBINS + tb), 1ULL);
+                                    }
                                 }
-                            }
+                            });
+                            team.team_barrier();
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 2 * TIMEBINS),
+                                                 [&](const int k) { d_red[k] = s_red(k); });
+                            Kokkos::single(Kokkos::PerTeam(team), [&]() { *d_sum = s_sum(0); });
                         });
-                        team.team_barrier();
-                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 2 * TIMEBINS),
-                                             [&](const int k) {
-                            const unsigned long long v = s_red(k);
-                            if(v) {Kokkos::atomic_add(&d_red[k], v);}
+                    } else {
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<unsigned long long*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_red, (size_t) (2 * TIMEBINS)),
+                                          0ULL);
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<double, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sum), 0.0);
+                        TeamPol pol(exec, n_teams, team_sz);
+                        pol.set_scratch_size(0, Kokkos::PerTeam(shmem_b));
+                        Kokkos::parallel_for("gpu_grav_note_active_means", pol,
+                                             KOKKOS_LAMBDA(const TeamPol::member_type &team) {
+                            ScratchView s_red(team.team_scratch(0), 2 * TIMEBINS);
+                            SumScratchView s_sum(team.team_scratch(0), 1);
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 2 * TIMEBINS),
+                                                 [&](const int k) { s_red(k) = 0ULL; });
+                            Kokkos::single(Kokkos::PerTeam(team), [&]() {s_sum(0) = 0.0;});
+                            team.team_barrier();
+                            const int tid = team.league_rank();
+                            const int ntm = team.league_size();
+                            const int lo = (int) (((long long) tid * (long long) n_active) / (long long) ntm);
+                            const int hi = (int) (((long long) (tid + 1) * (long long) n_active) / (long long) ntm);
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, lo, hi),
+                                                 [&](const int ii) {
+                                const int i = d_idx[ii];
+                                const double dw = (double) kp[i].GravWork - (double) d_wrk[ii];
+                                Kokkos::atomic_add(&s_sum(0), dw);
+                                if(dw > 0.0) {
+                                    const int tb = (int) kp[i].TimeBin;
+                                    if(tb >= 0 && tb < TIMEBINS) {
+                                        Kokkos::atomic_add(&s_red(tb), (unsigned long long) (dw + 0.5));
+                                        Kokkos::atomic_add(&s_red(TIMEBINS + tb), 1ULL);
+                                    }
+                                }
+                            });
+                            team.team_barrier();
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 2 * TIMEBINS),
+                                                 [&](const int k) {
+                                const unsigned long long v = s_red(k);
+                                if(v) {Kokkos::atomic_add(&d_red[k], v);}
+                            });
+                            team.team_barrier();
+                            Kokkos::single(Kokkos::PerTeam(team), [&]() {Kokkos::atomic_add(d_sum, s_sum(0));});
                         });
-                        team.team_barrier();
-                        Kokkos::single(Kokkos::PerTeam(team), [&]() {Kokkos::atomic_add(d_sum, s_sum(0));});
-                    });
-                    Kokkos::deep_copy(exec,
-                                      Kokkos::View<unsigned long long*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_red, (size_t) (2 * TIMEBINS)),
-                                      Kokkos::View<const unsigned long long*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_red, (size_t) (2 * TIMEBINS)));
-                    Kokkos::deep_copy(exec,
-                                      Kokkos::View<double, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_sum),
-                                      Kokkos::View<const double, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sum));
+                    }
+                    if(g_grav_means_h_red_pin && g_grav_means_h_sum_pin) {
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<unsigned long long*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_red, (size_t) (2 * TIMEBINS)),
+                                          Kokkos::View<const unsigned long long*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_red, (size_t) (2 * TIMEBINS)));
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<double, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_sum_ptr),
+                                          Kokkos::View<const double, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sum));
+                    } else {
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<unsigned long long*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_red, (size_t) (2 * TIMEBINS)),
+                                          Kokkos::View<const unsigned long long*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_red, (size_t) (2 * TIMEBINS)));
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<double, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_sum_ptr),
+                                          Kokkos::View<const double, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sum));
+                    }
                     exec.fence("gpu_grav_note_active_means");
+                    g_grav_fin_fence_pending = false;
                     if(!gizmo_gpu_check_last_error("gpu_grav_note_active_means", n_active, 0)) {
                         for(int tb = 0; tb < TIMEBINS; tb++) {
                             bin_sum[tb] = (long long) h_red[tb];
                             bin_cnt[tb] = (long long) h_red[TIMEBINS + tb];
                         }
                         reduced_on_gpu = true;
-                        if(gravwork_delta_sum_out) {*gravwork_delta_sum_out = h_sum;}
+                        if(gravwork_delta_sum_out) {*gravwork_delta_sum_out = *h_sum_ptr;}
                     }
                 } catch(const std::exception &) {
                     try {exec.fence("gpu_grav_note_active_means_err");}
                     catch(...) {gravity_require_recovery_drain();}
                 }
             }
-            if(d_red) {gizmo_gpu_free_device(d_red);}
-            if(d_sum) {gizmo_gpu_free_device(d_sum);}
-            if(d_wrk_alloc) {gizmo_gpu_free_device(d_wrk_alloc);}
-            if(d_idx_alloc) {gizmo_gpu_free_device(d_idx_alloc);}
+            if(d_wrk_alloc) {gizmo_gpu_free_device_unfenced(d_wrk_alloc);}
+            if(d_idx_alloc) {gizmo_gpu_free_device_unfenced(d_idx_alloc);}
         }
     }
     if(!reduced_on_gpu)
     {
+    grav_fin_flush_pending_fence("gpu_gravtree_finalize_means_host");
+    std::vector<float> lazy_work_host;
+    if(!grav_work_start) {
+        lazy_work_host.resize((size_t) n_active, 0.0f);
+        if(!gpu_gravtree_materialize_work_host(lazy_work_host.data(), nullptr, nullptr, nullptr, nullptr, n_active)) {
+            return;
+        }
+        grav_work_start = lazy_work_host.data();
+    }
     if(!active_list) {
         step_materialize_active();
         active_list = ActiveParticleList.data();
@@ -1101,10 +1364,27 @@ extern "C" int gpu_gravtree_hbm_trim_if_idle(void)
 #ifdef GIZMO_GRAV_S3_LEASE_ENABLED
     trimmed |= grav_s3_trim_if_idle();
 #endif
-    /* Receipt consumers complete their room checks before borrowing. */
-    if(g_gravity_active_receipt.device_frozen || g_gravity_active_receipt.device_work) {
-        gpu_gravtree_end_active_receipt();
-        trimmed = 1;
+    /* Receipt consumers pin live device-only copies against mid-call trims (P0-2). */
+    auto &r = g_gravity_active_receipt;
+    if(!r.pinned) {
+        if(!r.valid_work && (r.device_work || r.device_bin || r.device_fb || r.device_sr || r.device_sc)) {
+            if(!trimmed) {Kokkos::fence("grav_receipt_work_trim");}
+            grav_receipt_free_work_slabs_unfenced();
+            trimmed = 1;
+        }
+        if(!r.valid_frozen && !r.device_only_frozen && r.device_frozen) {
+            grav_receipt_drain_frozen_user();
+            if(!trimmed) {Kokkos::fence("grav_receipt_frozen_trim");}
+            gizmo_gpu_free_device_unfenced(r.device_frozen);
+            r.device_frozen = nullptr;
+            r.frozen_cap = 0;
+            trimmed = 1;
+        }
+        if(!r.valid_work && (g_grav_means_d_red || g_grav_means_d_sum)) {
+            if(!trimmed) {Kokkos::fence("grav_means_trim");}
+            grav_means_scratch_release_unfenced(/*free_pinned_host=*/false);
+            trimmed = 1;
+        }
     }
     return trimmed;
 }
@@ -1142,7 +1422,18 @@ static void gpu_grav_pbfs_split_release(void);
 
 extern "C" void gpu_gravtree_tables_release(void)
 {
+    /* Materialize any device-only frozen candidacy before closing the receipt (P1-1). */
+    gravity_frozen_require_host();
+    grav_receipt_drain_frozen_user();
     gpu_gravtree_end_active_receipt();
+    try {Kokkos::fence("grav_tables_release");} catch(...) {}
+    if(g_gravity_active_receipt.device_frozen) {
+        gizmo_gpu_free_device_unfenced(g_gravity_active_receipt.device_frozen);
+        g_gravity_active_receipt.device_frozen = nullptr;
+        g_gravity_active_receipt.frozen_cap = 0;
+    }
+    grav_receipt_free_work_slabs_unfenced();
+    grav_means_scratch_release_unfenced(/*free_pinned_host=*/true);
     if(g_gravity_active_receipt.frozen_user_event) {
         gizmo_gpu_stream_event_destroy(g_gravity_active_receipt.frozen_user_event);
         g_gravity_active_receipt.frozen_user_event = nullptr;
@@ -3985,10 +4276,15 @@ static int gpu_gravtree_walk_packets_as(const gpu_grav_walk_ctx_t &ctx, const in
  * CellP_dev, d_acc, import notes, or shortfalls on any capacity/pseudo/malformed
  * failure -> existing flat/host replay chain).
  * ---------------------------------------------------------------------- */
-static constexpr int GRAV_PBFS_SCAP         = 6144;
+/* Compact LDS profile (<= 32 KiB -> 2 WG/CU on MI250X) for builds whose member sums fit in
+ * <= 256 VGPRs (e.g. CAAR: vgpr=184, agpr=0); keep full 6144/2048 headroom on heavy tidal/RT
+ * builds already register-limited to 1 WG/CU (e.g. M13 FIRE-3: vgpr+agpr=484). */
+static constexpr bool GRAV_PBFS_COMPACT_LDS =
+    (!grav_pair_carries_tidal_tensor_and_jerk && sizeof(gpu_grav_member_sums_t) <= 192u);
+static constexpr int GRAV_PBFS_SCAP         = GRAV_PBFS_COMPACT_LDS ? 4096 : 6144;
 static constexpr int GRAV_PBFS_DFS_RESERVE  = 64;   /* guaranteed 1-wide DFS headroom (64 * 7 = 448 slots) */
-static constexpr int GRAV_PBFS_RCAP         = 2048;
-static constexpr int GRAV_PBFS_FLUSH_THRESH = 1024;
+static constexpr int GRAV_PBFS_RCAP         = GRAV_PBFS_COMPACT_LDS ? 1536 : 2048;
+static constexpr int GRAV_PBFS_FLUSH_THRESH = GRAV_PBFS_COMPACT_LDS ? 768  : 1024;
 static constexpr int GRAV_PBFS_MAX_HOPS     = 1024;
 static constexpr int GRAV_PBFS_MAX_ITERS    = 65536;
 static constexpr int GRAV_PBFS_PEND_SF_CAP  = 64;
@@ -6668,10 +6964,25 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     int *idx_host = nullptr;
     int num_active = 0;
     int scratch_rows = 0;
-    #if !defined(HERMITE_INTEGRATION) && !defined(ADAPTIVE_TREEFORCE_UPDATE)
-    // The ordinary prewalk predicate is positive mass. Recheck it after drift,
-    // since an outflow boundary may have removed some of the published targets.
-    if(active && !gravity_walk_route_to_host(num_active_total)) {
+    bool scratch_zeroed_on_device = false;
+    #if !defined(HERMITE_INTEGRATION)
+    // The ordinary prewalk predicate is positive mass (and resident frozen candidacy under
+    // ADAPTIVE_TREEFORCE_UPDATE). Recheck Mass > 0 after drift, since an outflow boundary may
+    // have removed some of the published targets.
+    const unsigned char *d_frz_sel = nullptr;
+    #ifdef ADAPTIVE_TREEFORCE_UPDATE
+    if(active) {
+        const auto &sel_rcpt = g_gravity_active_receipt;
+        if(sel_rcpt.valid_frozen && sel_rcpt.device_frozen && sel_rcpt.matches(*active)
+           && sel_rcpt.valid_count >= num_active_total) {
+            d_frz_sel = sel_rcpt.device_frozen;
+        }
+    }
+    const bool adaptive_sel_ready = (d_frz_sel != nullptr);
+    #else
+    const bool adaptive_sel_ready = true;
+    #endif
+    if(active && adaptive_sel_ready && !gravity_walk_route_to_host(num_active_total)) {
         const auto plan = grav_walk_scratch_plan_for(num_active_total, 1);
         if(char *storage = gpu_grav_walk_scratch_acquire(plan.bytes)) {
             int *candidates = reinterpret_cast<int *>(storage + plan.idx);
@@ -6681,7 +6992,12 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                 Kokkos::parallel_scan("gravtree_select_active_device", num_active_total,
                     KOKKOS_LAMBDA(int k, int &count, bool final) {
                         const int i = ids[k];
-                        if(p[i].Mass > 0) {
+                        const bool keep = (p[i].Mass > 0)
+                        #ifdef ADAPTIVE_TREEFORCE_UPDATE
+                            && (d_frz_sel[k] != 0u)
+                        #endif
+                            ;
+                        if(keep) {
                             if(final) {candidates[count] = i;}
                             ++count;
                         }
@@ -6695,29 +7011,81 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                     if(!gravity_walk_route_to_host(num_active)) {
                         using CandidateView = Kokkos::View<int *, GIZMO_KOKKOS_SHARED_SPACE,
                                                             Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-                        /* The scan has completed to return num_active on the host.
-                         * Sort at most one KiB in shared scratch without a GPU launch. */
-                        if(num_active > 1 && num_active <= 256) {
-                            std::sort(candidates, candidates + num_active);
+                        if(num_active <= 256) {
+                            if(!gizmo_gpu_default_space_is_host()) {
+                                /* Single-team 256-lane LDS bitonic sort + scratch-metadata zeroing
+                                 * on device: avoids host HIPManagedSpace page migration and host
+                                 * memsets with zero extra fence (stream-ordered into the walk). */
+                                int *d_failed_s = reinterpret_cast<int *>(storage + plan.failed);
+                                int *d_fbr_s    = reinterpret_cast<int *>(storage + plan.fail_by_reason);
+                                int *d_strag_s  = reinterpret_cast<int *>(storage + plan.strag_count);
+                                struct gpu_grav_time_fault_t *d_tf_s =
+                                    reinterpret_cast<struct gpu_grav_time_fault_t *>(storage + plan.time_fault);
+                                using SortPol = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+                                using SortScratch = Kokkos::View<int *,
+                                    Kokkos::DefaultExecutionSpace::scratch_memory_space,
+                                    Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                                SortPol spol(Kokkos::DefaultExecutionSpace(), 1, 256);
+                                spol.set_scratch_size(0, Kokkos::PerTeam(SortScratch::shmem_size(256)));
+                                const int n_sort = num_active;
+                                Kokkos::parallel_for("gravtree_sort_active_small", spol,
+                                    KOKKOS_LAMBDA(const SortPol::member_type &team) {
+                                        SortScratch s(team.team_scratch(0), 256);
+                                        const int tid = team.team_rank();
+                                        if(tid < n_sort) {d_failed_s[tid] = 0;}
+                                        if(tid < GRAV_PACKET_FAIL_REASONS) {d_fbr_s[tid] = 0;}
+                                        if(tid == 0) {
+                                            d_strag_s[0] = 0;
+                                            *d_tf_s = gpu_grav_time_fault_t{};
+                                        }
+                                        if(n_sort > 1) {
+                                            s(tid) = (tid < n_sort) ? candidates[tid] : INT_MAX;
+                                            team.team_barrier();
+                                            for(int k = 2; k <= 256; k <<= 1) {
+                                                for(int j = k >> 1; j > 0; j >>= 1) {
+                                                    const int ixj = tid ^ j;
+                                                    if(ixj > tid) {
+                                                        const int a = s(tid), b = s(ixj);
+                                                        const bool asc = ((tid & k) == 0);
+                                                        if((asc && a > b) || (!asc && a < b)) {
+                                                            s(tid) = b; s(ixj) = a;
+                                                        }
+                                                    }
+                                                    team.team_barrier();
+                                                }
+                                            }
+                                            if(tid < n_sort) {candidates[tid] = s(tid);}
+                                        }
+                                    });
+                                scratch_zeroed_on_device = true;
+                            } else if(num_active > 1) {
+                                std::sort(candidates, candidates + num_active);
+                            }
                         } else if(num_active > 256) {
                             Kokkos::sort(Kokkos::DefaultExecutionSpace(), CandidateView(candidates, num_active));
                             Kokkos::fence("gravtree_sort_active_device");
                         }
                         if(!gizmo_gpu_check_last_error("gravtree_sort_active_device", num_active)) {
                             scratch_rows = num_active_total;
+                        } else {
+                            scratch_zeroed_on_device = false;
                         }
                     }
                 }
             } catch(const std::exception &) {
+                scratch_zeroed_on_device = false;
                 Kokkos::fence("gravtree_active_selection_recover");
             }
         }
     }
     #endif
     if(scratch_rows == 0) {
-    /* Host/fallback selection reads ActiveParticleList and ProcessedFlag directly:
-     * materialize the host vector and establish ProcessedFlag[ActiveParticleList[a]] == 0
-     * BEFORE any selector reads them (P0 fix: prevents stale ActiveParticleList/ProcessedFlag). */
+    scratch_zeroed_on_device = false;
+    /* Host/fallback selection reads ActiveParticleList, ProcessedFlag, and host frozen
+     * candidacy directly: materialize host snapshots BEFORE any selector/OpenMP loop (P0-1). */
+    #ifdef ADAPTIVE_TREEFORCE_UPDATE
+    gravity_frozen_require_host();
+    #endif
     if(active) {
         step_materialize_active();
         if((int)ActiveParticleList.size() < num_active_total) {
@@ -6759,8 +7127,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
         if(gizmo_device_has_room(3u * act_b + frz_b + flg_b + 64u, 0.5)) {
             const auto &receipt = g_gravity_active_receipt;
             StepActiveDeviceView live_active;
-            const unsigned char *resident_frozen = have_frozen && receipt.device_frozen
-                && receipt.host_frozen == h_frozen && active && receipt.matches(*active)
+            const unsigned char *resident_frozen = have_frozen && receipt.valid_frozen
+                && receipt.device_frozen && receipt.valid_count >= num_active_total
+                && active && receipt.matches(*active)
                 && step_borrow_active_device(live_active) && receipt.matches(live_active)
                 ? receipt.device_frozen : nullptr;
             int *d_act_alloc = resident_frozen ? nullptr
@@ -7115,9 +7484,11 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     if(idx_host) {
         memcpy(d_idx, idx_host, num_active * sizeof(int));
     }
-    memset(d_failed, 0, num_active * sizeof(int));
-    memset(d_fail_by_reason, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
-    d_strag_count[0] = 0;
+    if(!scratch_zeroed_on_device) {
+        memset(d_failed, 0, num_active * sizeof(int));
+        memset(d_fail_by_reason, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
+        d_strag_count[0] = 0;
+    }
     for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = 0;}
 
     /* The tables a prediction reads, refreshed once for the call: every source is read at the walk
@@ -7128,7 +7499,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
         return 1;
     }
     struct gpu_grav_time_fault_t *time_fault = (struct gpu_grav_time_fault_t *) (scratch_block + scratch.time_fault);
-    memset(time_fault, 0, sizeof(struct gpu_grav_time_fault_t));
+    if(!scratch_zeroed_on_device) {
+        memset(time_fault, 0, sizeof(struct gpu_grav_time_fault_t));
+    }
 
     gpu_grav_walk_ctx_t ctx{};
     ctx.treeBase = treeBase; ctx.treeParticleSlots = treeParticleSlots_snap;
@@ -8250,6 +8623,7 @@ extern "C" int gpu_ewald_walk_primary(void)
 #ifdef PMGRID
     return 0; /* Ewald walk not needed under TreePM (gravtree.cc:734 gate) */
 #else
+    gravity_frozen_require_host();
     int num_active_total = (int) ActiveParticleList.size();
     if(num_active_total <= 0) {return 0;}
 
@@ -8393,6 +8767,104 @@ extern "C" int gpu_refresh_old_acc(void)
     }
 }
 
+extern "C" int gpu_gravtree_prewalk_init_resident(int n_active, int hermite_only,
+                                                  int want_frz_i, int want_wrk_i, int want_fb_i, int want_st_i)
+{
+    if(n_active <= 0) {return 1;}
+    if(!P || hermite_only) {return 0;}
+    StepActiveDeviceView active_view;
+    if(!step_borrow_active_device(active_view) || active_view.count != n_active || !active_view.ids) {return 0;}
+    if(!gizmo_particle_storage_is_device_resident() || !gravtree_discrete_device_storage()) {return 0;}
+    auto &receipt = g_gravity_active_receipt;
+    if(!receipt.matches(active_view)) {return 0;}
+
+    const bool want_frz = (want_frz_i != 0);
+    const bool want_wrk = (want_wrk_i != 0);
+    const bool want_fb  = (want_fb_i  != 0);
+    const bool want_st  = (want_st_i  != 0);
+    const size_t n = (size_t) n_active;
+
+    /* Ensure persistent slabs (draining frozen_user_event inside device_frozen acquire — P1-5).
+     * Pin the receipt during slab checks so an internal HBM trim cannot clear our own active view. */
+    receipt.pinned = true;
+    bool slabs_ok = true;
+    if(want_frz && !grav_receipt_ensure_slab(receipt.device_frozen, receipt.frozen_cap, n, "grav_pre_frz", /*is_frozen=*/true)) {slabs_ok = false;}
+    if(slabs_ok && want_wrk && !grav_receipt_ensure_slab(receipt.device_work, receipt.work_cap, n, "grav_pre_wrk")) {slabs_ok = false;}
+    if(slabs_ok && want_wrk && !grav_receipt_ensure_slab(receipt.device_bin, receipt.bin_cap, n, "grav_pre_bin")) {slabs_ok = false;}
+    if(slabs_ok && want_fb  && !grav_receipt_ensure_slab(receipt.device_fb, receipt.fb_cap, n, "grav_pre_fb")) {slabs_ok = false;}
+    if(slabs_ok && want_st  && !grav_receipt_ensure_slab(receipt.device_sr, receipt.sr_cap, n, "grav_pre_sr")) {slabs_ok = false;}
+    if(slabs_ok && want_st  && !grav_receipt_ensure_slab(receipt.device_sc, receipt.sc_cap, n, "grav_pre_sc")) {slabs_ok = false;}
+    if(!slabs_ok) {
+        receipt.pinned = false;
+        return 0;
+    }
+
+    const int *d_act = active_view.ids;
+    unsigned char *d_frz = want_frz ? receipt.device_frozen : nullptr;
+    float *d_wrk = want_wrk ? receipt.device_work : nullptr;
+    signed char *d_bin = want_wrk ? receipt.device_bin : nullptr;
+    MyFloat *d_fb = want_fb ? receipt.device_fb : nullptr;
+    MyFloat *d_sr = want_st ? receipt.device_sr : nullptr;
+    MyFloat *d_sc = want_st ? receipt.device_sc : nullptr;
+
+    const Kokkos::DefaultExecutionSpace exec;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        struct particle_data *kp = P;
+        Kokkos::parallel_for("gpu_gravtree_prewalk_init_resident", Kokkos::RangePolicy<>(exec, 0, n_active),
+                             KOKKOS_LAMBDA(const int ii) {
+            const int i = d_act[ii];
+            if(want_wrk) {
+                d_wrk[ii] = kp[i].GravWork;
+                d_bin[ii] = kp[i].MinGravWorkBin;
+            }
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+            if(want_frz) {
+                unsigned char need = 0u;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                if(kp[i].Type == 4
+#ifdef HERMITE_INTEGRATION
+                   && !eligible_for_hermite(i, kp)
+#endif
+                   && (timestep_dilation_factor(i, kp) < 1. || kp[i].StellarDilationCandidate < 1.)) {need = 1u;}
+#endif
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+                if(!need && kp[i].Type == 5) {need = 1u;}
+#endif
+                if(!need && kp[i].time_since_last_treeforce >= kp[i].tdyn_step_for_treeforce * ADAPTIVE_TREEFORCE_UPDATE) {need = 1u;}
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+                else if(!need && kp[i].Type == 0 && kp[i].time_since_last_treeforce >= kp[i].Min_Sink_FeedbackTime) {need = 1u;}
+#endif
+                d_frz[ii] = need;
+            }
+#if defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+            if(want_fb) {d_fb[ii] = kp[i].Min_Sink_FeedbackTime;}
+#endif
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            if(want_st) {
+                d_sr[ii] = kp[i].StellarDilationRadius;
+                d_sc[ii] = kp[i].StellarDilationCandidate;
+            }
+#endif
+        });
+        /* Zero D2H copies and zero fence: stream-ordered directly ahead of move_particles and
+         * gravtree_select_active_device on Kokkos::DefaultExecutionSpace. */
+        receipt.valid_count = n_active;
+        if(want_frz) {receipt.valid_frozen = true; receipt.device_only_frozen = true;}
+        if(want_wrk) {receipt.valid_work = true; receipt.valid_bin = true;}
+        if(want_fb)  {receipt.valid_fb = true;}
+        if(want_st)  {receipt.valid_st = true;}
+        receipt.pinned = false;
+        return 1;
+    } catch(const std::exception &) {
+        try {exec.fence("gpu_gravtree_prewalk_init_resident_err");}
+        catch(...) {gravity_require_recovery_drain();}
+        receipt.pinned = false;
+        return 0;
+    }
+}
+
 extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, int hermite_only,
                                          unsigned char *frozen_cand_out,
                                          float *grav_work_out, signed char *grav_work_bin_out,
@@ -8400,9 +8872,6 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
                                          MyFloat *stellar_r_out, MyFloat *stellar_cand_out)
 {
     auto &receipt = g_gravity_active_receipt;
-    /* A repeated producer can rewrite its host output even on GPU fallback. */
-    if((frozen_cand_out && receipt.host_frozen == frozen_cand_out)
-       || (grav_work_out && receipt.host_work == grav_work_out)) {gpu_gravtree_end_active_receipt();}
     if(n_active <= 0) {return 1;}
     if(!P) {return 0;}
     StepActiveDeviceView active_view;
@@ -8410,7 +8879,7 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
         && active_view.count == n_active && active_view.ids != nullptr;
     if(!borrowed_ids && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || (!(borrowed_ids && gravtree_discrete_device_storage() && n_active >= 256)
+       || (!(borrowed_ids && gravtree_discrete_device_storage())
            && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {return 0;}
 
     const bool want_frz = (frozen_cand_out != nullptr);
@@ -8418,26 +8887,49 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
     const bool want_fb  = (feedback_time_out != nullptr);
     const bool want_st  = (stellar_r_out != nullptr && stellar_cand_out != nullptr);
     const size_t n = (size_t) n_active;
-    const size_t need_b = n * ((borrowed_ids ? 0u : sizeof(int))
-                               + (want_frz ? sizeof(unsigned char) : 0u)
-                               + (want_wrk ? (sizeof(float) + sizeof(signed char)) : 0u)
-                               + (want_fb ? sizeof(MyFloat) : 0u)
-                               + (want_st ? (2u * sizeof(MyFloat)) : 0u)) + 64u;
-    if(!gizmo_device_has_room(need_b, 0.5)) {return 0;}
+    const bool store_in_receipt = borrowed_ids && !hermite_only && receipt.matches(active_view);
 
-    int *d_act_alloc = borrowed_ids ? nullptr : (int *) gizmo_gpu_alloc_device(n * sizeof(int), "grav_pre_act");
-    const int *d_act = borrowed_ids ? active_view.ids : d_act_alloc;
-    unsigned char *d_frz = (d_act && want_frz) ? (unsigned char *) gizmo_gpu_alloc_device(n * sizeof(unsigned char), "grav_pre_frz") : nullptr;
-    float *d_wrk = (d_act && want_wrk) ? (float *) gizmo_gpu_alloc_device(n * sizeof(float), "grav_pre_wrk") : nullptr;
-    signed char *d_bin = (d_wrk && want_wrk) ? (signed char *) gizmo_gpu_alloc_device(n * sizeof(signed char), "grav_pre_bin") : nullptr;
-    MyFloat *d_fb = (d_act && want_fb) ? (MyFloat *) gizmo_gpu_alloc_device(n * sizeof(MyFloat), "grav_pre_fb") : nullptr;
-    MyFloat *d_sr = (d_act && want_st) ? (MyFloat *) gizmo_gpu_alloc_device(n * sizeof(MyFloat), "grav_pre_sr") : nullptr;
-    MyFloat *d_sc = (d_sr && want_st) ? (MyFloat *) gizmo_gpu_alloc_device(n * sizeof(MyFloat), "grav_pre_sc") : nullptr;
-    const bool alloc_ok = (d_act != nullptr)
-        && (!want_frz || d_frz != nullptr)
-        && (!want_wrk || (d_wrk != nullptr && d_bin != nullptr))
-        && (!want_fb  || d_fb  != nullptr)
-        && (!want_st  || (d_sr != nullptr && d_sc != nullptr));
+    int *d_act_alloc = nullptr;
+    unsigned char *d_frz_tmp = nullptr;
+    float *d_wrk_tmp = nullptr;
+    signed char *d_bin_tmp = nullptr;
+    MyFloat *d_fb_tmp = nullptr;
+    MyFloat *d_sr_tmp = nullptr;
+    MyFloat *d_sc_tmp = nullptr;
+
+    const int *d_act = borrowed_ids ? active_view.ids : nullptr;
+    unsigned char *d_frz = nullptr;
+    float *d_wrk = nullptr;
+    signed char *d_bin = nullptr;
+    MyFloat *d_fb = nullptr;
+    MyFloat *d_sr = nullptr;
+    MyFloat *d_sc = nullptr;
+
+    bool alloc_ok = true;
+    if(!borrowed_ids) {
+        if(!gizmo_device_has_room(n * sizeof(int) + 64u, 0.5)) {alloc_ok = false;}
+        else {d_act_alloc = (int *) gizmo_gpu_alloc_device(n * sizeof(int), "grav_pre_act"); d_act = d_act_alloc; if(!d_act) {alloc_ok = false;}}
+    }
+    if(alloc_ok && store_in_receipt) {
+        if(want_frz) {alloc_ok = grav_receipt_ensure_slab(receipt.device_frozen, receipt.frozen_cap, n, "grav_pre_frz", /*is_frozen=*/true); d_frz = receipt.device_frozen;}
+        if(alloc_ok && want_wrk) {alloc_ok = grav_receipt_ensure_slab(receipt.device_work, receipt.work_cap, n, "grav_pre_wrk"); d_wrk = receipt.device_work;}
+        if(alloc_ok && want_wrk) {alloc_ok = grav_receipt_ensure_slab(receipt.device_bin, receipt.bin_cap, n, "grav_pre_bin"); d_bin = receipt.device_bin;}
+        if(alloc_ok && want_fb)  {alloc_ok = grav_receipt_ensure_slab(receipt.device_fb, receipt.fb_cap, n, "grav_pre_fb"); d_fb = receipt.device_fb;}
+        if(alloc_ok && want_st)  {alloc_ok = grav_receipt_ensure_slab(receipt.device_sr, receipt.sr_cap, n, "grav_pre_sr"); d_sr = receipt.device_sr;}
+        if(alloc_ok && want_st)  {alloc_ok = grav_receipt_ensure_slab(receipt.device_sc, receipt.sc_cap, n, "grav_pre_sc"); d_sc = receipt.device_sc;}
+    } else if(alloc_ok) {
+        const size_t need_b = n * ((want_frz ? sizeof(unsigned char) : 0u)
+                                   + (want_wrk ? (sizeof(float) + sizeof(signed char)) : 0u)
+                                   + (want_fb ? sizeof(MyFloat) : 0u)
+                                   + (want_st ? (2u * sizeof(MyFloat)) : 0u)) + 64u;
+        if(!gizmo_device_has_room(need_b, 0.5)) {alloc_ok = false;}
+        if(alloc_ok && want_frz) {d_frz_tmp = (unsigned char *) gizmo_gpu_alloc_device(n * sizeof(unsigned char), "grav_pre_frz"); d_frz = d_frz_tmp; if(!d_frz) {alloc_ok = false;}}
+        if(alloc_ok && want_wrk) {d_wrk_tmp = (float *) gizmo_gpu_alloc_device(n * sizeof(float), "grav_pre_wrk"); d_wrk = d_wrk_tmp; if(!d_wrk) {alloc_ok = false;}}
+        if(alloc_ok && want_wrk) {d_bin_tmp = (signed char *) gizmo_gpu_alloc_device(n * sizeof(signed char), "grav_pre_bin"); d_bin = d_bin_tmp; if(!d_bin) {alloc_ok = false;}}
+        if(alloc_ok && want_fb)  {d_fb_tmp  = (MyFloat *) gizmo_gpu_alloc_device(n * sizeof(MyFloat), "grav_pre_fb"); d_fb = d_fb_tmp; if(!d_fb) {alloc_ok = false;}}
+        if(alloc_ok && want_st)  {d_sr_tmp  = (MyFloat *) gizmo_gpu_alloc_device(n * sizeof(MyFloat), "grav_pre_sr"); d_sr = d_sr_tmp; if(!d_sr) {alloc_ok = false;}}
+        if(alloc_ok && want_st)  {d_sc_tmp  = (MyFloat *) gizmo_gpu_alloc_device(n * sizeof(MyFloat), "grav_pre_sc"); d_sc = d_sc_tmp; if(!d_sc) {alloc_ok = false;}}
+    }
 
     int ok = 0;
     if(alloc_ok) {
@@ -8521,50 +9013,33 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
             ok = 0;
         }
     }
-    if(d_sc)  {gizmo_gpu_free_device(d_sc);}
-    if(d_sr)  {gizmo_gpu_free_device(d_sr);}
-    if(d_fb)  {gizmo_gpu_free_device(d_fb);}
-    if(d_bin) {gizmo_gpu_free_device(d_bin);}
-    if(d_act_alloc) {gizmo_gpu_free_device(d_act_alloc);}
-    if(ok && (d_frz || d_wrk) && borrowed_ids && !hermite_only && receipt.matches(active_view)) {
-        /* Reserve replacement cache slabs, including the allocator's size-class rounding. */
-        size_t replacement_bytes = 0;
-        const size_t cache_class_min = 64u << 10;
-        if(d_frz || receipt.device_frozen) {
-            replacement_bytes += std::max(cache_class_min, 2 * n * sizeof(unsigned char));
-        }
-        if(d_wrk || receipt.device_work) {
-            replacement_bytes += std::max(cache_class_min, 2 * n * sizeof(float));
-        }
-        if((d_frz && receipt.device_frozen) || (d_wrk && receipt.device_work)) {gpu_gravtree_end_active_receipt();}
-        else if(gizmo_gpu_let_hbm_fits(replacement_bytes)) {
-            if(d_frz) {
-                receipt.host_frozen = frozen_cand_out;
-                receipt.device_frozen = d_frz;
-                d_frz = nullptr;
-            }
-            if(d_wrk) {
-                receipt.host_work = grav_work_out;
-                receipt.device_work = d_wrk;
-                d_wrk = nullptr;
-            }
-        }
+    if(d_sc_tmp)  {gizmo_gpu_free_device_unfenced(d_sc_tmp);}
+    if(d_sr_tmp)  {gizmo_gpu_free_device_unfenced(d_sr_tmp);}
+    if(d_fb_tmp)  {gizmo_gpu_free_device_unfenced(d_fb_tmp);}
+    if(d_bin_tmp) {gizmo_gpu_free_device_unfenced(d_bin_tmp);}
+    if(d_wrk_tmp) {gizmo_gpu_free_device_unfenced(d_wrk_tmp);}
+    if(d_frz_tmp) {gizmo_gpu_free_device_unfenced(d_frz_tmp);}
+    if(d_act_alloc) {gizmo_gpu_free_device_unfenced(d_act_alloc);}
+    if(ok && store_in_receipt) {
+        receipt.valid_count = n_active;
+        if(want_frz) {receipt.valid_frozen = true; receipt.device_only_frozen = false;}
+        if(want_wrk) {receipt.valid_work = true; receipt.valid_bin = true;}
+        if(want_fb)  {receipt.valid_fb = true;}
+        if(want_st)  {receipt.valid_st = true;}
     }
-    if(d_wrk) {gizmo_gpu_free_device(d_wrk);}
-    if(d_frz) {gizmo_gpu_free_device(d_frz);}
     return ok;
 }
 
-extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int hermite_only,
-                                     int update_old_acc, const unsigned char *frozen_cand,
-                                     int *binary_replay_ii_out, int binary_replay_cap,
-                                     int *n_binary_replay_out)
+extern "C" int gpu_gravtree_finalize_ex(const int *active_list, int n_active, int hermite_only,
+                                        int update_old_acc, const unsigned char *frozen_cand,
+                                        int *binary_replay_ii_out, int binary_replay_cap,
+                                        int *n_binary_replay_out, int defer_fence)
 {
     if(n_binary_replay_out) {*n_binary_replay_out = 0;}
 #if defined(SELFGRAVITY_OFF) || defined(COUNT_MASS_IN_GRAVTREE) || defined(SPECIAL_POINT_WEIGHTED_MOTION) \
     || (defined(COSMIC_RAY_SUBGRID_LEBRON) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
     (void) active_list; (void) n_active; (void) hermite_only; (void) update_old_acc;
-    (void) frozen_cand; (void) binary_replay_ii_out; (void) binary_replay_cap;
+    (void) frozen_cand; (void) binary_replay_ii_out; (void) binary_replay_cap; (void) defer_fence;
     return 0;
 #else
     if(n_active <= 0) {return 1;}
@@ -8574,38 +9049,58 @@ extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int h
         && active_view.count == n_active && active_view.ids != nullptr;
     if(!borrowed_ids && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || (!(borrowed_ids && gravtree_discrete_device_storage() && n_active >= 256)
+       || (!(borrowed_ids && gravtree_discrete_device_storage())
            && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {return 0;}
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     if(!binary_replay_ii_out || binary_replay_cap <= 0 || !n_binary_replay_out) {return 0;}
 #else
     (void) binary_replay_ii_out; (void) binary_replay_cap;
 #endif
-    const bool have_frz = (frozen_cand != nullptr);
+    const auto &receipt = g_gravity_active_receipt;
+    const unsigned char *resident_frozen = (!hermite_only && borrowed_ids && receipt.matches(active_view)
+        && receipt.valid_frozen && receipt.device_frozen && receipt.valid_count >= n_active)
+        ? receipt.device_frozen : nullptr;
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    /* P0-4 fail-closed guard: never run finalize without a verified frozen candidacy source! */
+    if(!resident_frozen && !frozen_cand) {return 0;}
+#endif
+    const bool have_frz = (resident_frozen != nullptr || frozen_cand != nullptr);
     const size_t n = (size_t) n_active;
     const size_t need_b = (borrowed_ids ? 0u : n * sizeof(int))
-        + (have_frz ? n * sizeof(unsigned char) : 0u)
+        + ((have_frz && !resident_frozen) ? n * sizeof(unsigned char) : 0u)
 #if (SINGLE_STAR_TIMESTEPPING > 0)
-        + (size_t) (binary_replay_cap + 1) * sizeof(int)
+        + (((size_t) binary_replay_cap > g_grav_fin_d_bin_cap || !g_grav_fin_d_bin_cnt)
+           ? (size_t) (binary_replay_cap + 1) * sizeof(int) : 0u)
 #endif
         + 64u;
-    if(!gizmo_device_has_room(need_b, 0.5)) {return 0;}
+    if(need_b > 64u && !gizmo_device_has_room(need_b, 0.5)) {return 0;}
 
-    const auto &receipt = g_gravity_active_receipt;
-    const unsigned char *resident_frozen = have_frz && !hermite_only && borrowed_ids && receipt.matches(active_view)
-        && receipt.host_frozen == frozen_cand ? receipt.device_frozen : nullptr;
     int *d_act_alloc = borrowed_ids ? nullptr : (int *) gizmo_gpu_alloc_device(n * sizeof(int), "grav_fin_act");
     const int *d_act = borrowed_ids ? active_view.ids : d_act_alloc;
     unsigned char *d_frz_alloc = (d_act && have_frz && !resident_frozen)
         ? (unsigned char *) gizmo_gpu_alloc_device(n * sizeof(unsigned char), "grav_fin_frz") : nullptr;
     const unsigned char *d_frz = resident_frozen ? resident_frozen : d_frz_alloc;
 #if (SINGLE_STAR_TIMESTEPPING > 0)
-    int *d_bin_ii = (d_act && (!have_frz || d_frz)) ? (int *) gizmo_gpu_alloc_device((size_t) binary_replay_cap * sizeof(int), "grav_fin_bin") : nullptr;
-    int *d_bin_cnt = d_bin_ii ? (int *) gizmo_gpu_alloc_device(sizeof(int), "grav_fin_bcnt") : nullptr;
-    const bool alloc_ok = (d_bin_cnt != nullptr);
+    if(d_act && (!have_frz || d_frz)) {
+        if(!g_grav_fin_d_bin_ii || g_grav_fin_d_bin_cap < (size_t) binary_replay_cap) {
+            int *fresh = (int *) gizmo_gpu_alloc_device((size_t) binary_replay_cap * sizeof(int), "grav_fin_bin");
+            if(fresh) {
+                if(g_grav_fin_d_bin_ii) {gizmo_gpu_free_device(g_grav_fin_d_bin_ii);}
+                g_grav_fin_d_bin_ii = fresh;
+                g_grav_fin_d_bin_cap = (size_t) binary_replay_cap;
+            }
+        }
+        if(!g_grav_fin_d_bin_cnt) {
+            g_grav_fin_d_bin_cnt = (int *) gizmo_gpu_alloc_device(sizeof(int), "grav_fin_bcnt");
+        }
+    }
+    int *d_bin_ii = (g_grav_fin_d_bin_cap >= (size_t) binary_replay_cap) ? g_grav_fin_d_bin_ii : nullptr;
+    int *d_bin_cnt = d_bin_ii ? g_grav_fin_d_bin_cnt : nullptr;
+    const bool alloc_ok = (d_act != nullptr) && (!have_frz || d_frz != nullptr) && (d_bin_cnt != nullptr);
 #else
     const bool alloc_ok = (d_act != nullptr) && (!have_frz || d_frz != nullptr);
 #endif
+    const bool do_defer = (defer_fence != 0) && !d_act_alloc && !d_frz_alloc;
     int ok = 0;
     bool finalize_attempted = false;
     if(alloc_ok) {
@@ -8817,8 +9312,14 @@ extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int h
                 }
             }
 #else
-            exec.fence("gpu_gravtree_finalize");
-            if(!gizmo_gpu_check_last_error("gpu_gravtree_finalize", n_active, 0)) {ok = 1;}
+            if(!do_defer) {
+                exec.fence("gpu_gravtree_finalize");
+                g_grav_fin_fence_pending = false;
+                if(!gizmo_gpu_check_last_error("gpu_gravtree_finalize", n_active, 0)) {ok = 1;}
+            } else {
+                g_grav_fin_fence_pending = true;
+                ok = 1;
+            }
 #endif
         } catch(const std::exception &) {
             if(!finalize_attempted) {
@@ -8833,14 +9334,19 @@ extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int h
                                           __FILE__, __LINE__, __FUNCTION__);
         }
     }
-#if (SINGLE_STAR_TIMESTEPPING > 0)
-    if(d_bin_cnt) {gizmo_gpu_free_device(d_bin_cnt);}
-    if(d_bin_ii)  {gizmo_gpu_free_device(d_bin_ii);}
-#endif
-    if(d_frz_alloc) {gizmo_gpu_free_device(d_frz_alloc);}
-    if(d_act_alloc) {gizmo_gpu_free_device(d_act_alloc);}
+    if(d_frz_alloc) {gizmo_gpu_free_device_unfenced(d_frz_alloc);}
+    if(d_act_alloc) {gizmo_gpu_free_device_unfenced(d_act_alloc);}
     return ok;
 #endif
+}
+
+extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int hermite_only,
+                                     int update_old_acc, const unsigned char *frozen_cand,
+                                     int *binary_replay_ii_out, int binary_replay_cap,
+                                     int *n_binary_replay_out)
+{
+    return gpu_gravtree_finalize_ex(active_list, n_active, hermite_only, update_old_acc, frozen_cand,
+                                    binary_replay_ii_out, binary_replay_cap, n_binary_replay_out, 0);
 }
 
 
