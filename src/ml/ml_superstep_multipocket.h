@@ -2578,8 +2578,12 @@ struct CfSpatialGrid {
     {
         if(nodes[(size_t)nid].count <= 0 && nodes[(size_t)nid].child_base < 0) {return true;}
         const double node_drift = drift_for_vmax(nodes[(size_t)nid].v_max);
+        /* Expand cached node h_gas_max by the exact native single-drift exp(0.1) clamp so
+         * lazy-drifted exterior gas cells whose support grows before sync cannot be pruned out. */
+        const double h_node_eff = std::min((double)All.MaxKernelRadius,
+                                           nodes[(size_t)nid].h_gas_max * std::exp(0.1) * (1.0 + 1.0e-12));
         const double r_chk = use_sym_h
-            ? (std::max(1.5 * sym_core_r, sym_core_r + std::max(sym_h_in, nodes[(size_t)nid].h_gas_max)) + node_drift)
+            ? (std::max(1.5 * sym_core_r, sym_core_r + std::max(sym_h_in, h_node_eff)) + node_drift)
             : (rad_raw + node_drift);
         if(box_min_dist_sq(ctr, nodes[(size_t)nid].cmin, nodes[(size_t)nid].cmax) > r_chk * r_chk) {return true;}
         if(nodes[(size_t)nid].child_base < 0 && nodes[(size_t)nid].count > SPLIT_THR &&
@@ -4678,6 +4682,11 @@ static void cf_close_due_windows(void)
             double glob_ienv[2] = {-1.0, 0.0};
             MPI_Allreduce(loc_ienv, glob_ienv, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
             int loc_ic = 0;
+            auto cf_ext_gas_h_cur = [](int j) -> double {
+                const double hs = std::max(0.0, (double)P[j].KernelRadius);
+                if(P[j].Ti_current >= All.Ti_Current) {return hs;}
+                return std::min((double)All.MaxKernelRadius, hs * std::exp(0.1) * (1.0 + 1.0e-12));
+            };
             if(glob_ienv[0] >= 0.0) {
                 for(int j : ActiveParticleList) {
                     if(j < 0 || j >= NumPart || !(P[j].Mass > 0.0)) {continue;}
@@ -4686,7 +4695,7 @@ static void cf_close_due_windows(void)
                     double pj[3];
                     cf_current_pos(j, pj);
                     const double rj = cf_wrapped_dist(pj, xc1);
-                    const double hj_2x = 2.0 * std::max(0.0, (double)P[j].KernelRadius);
+                    const double hj_2x = 2.0 * ((P[j].Type == 0) ? cf_ext_gas_h_cur(j) : std::max(0.0, (double)P[j].KernelRadius));
                     if(rj <= glob_ienv[0] + std::max(hj_2x, glob_ienv[1])) {loc_ic = 1; break;}
                 }
                 /* Also check inactive exterior gas cells in local spatial grid against interior members
@@ -4698,23 +4707,27 @@ static void cf_close_due_windows(void)
                     ghost_exchange_topology_stamp(&dc_c, &rr_c);
                     const uint64_t topo_c = ml_engine_pack_topology_epoch(dc_c, rr_c);
                     if(g_cf_spatial_grid.ti_built != (int64_t)All.Ti_Current) {
-                        /* Native drift ran after grid build and may have grown exterior gas KernelRadius
-                         * beyond cached node h_gas_max: perform an exact OpenMP live-state gas check. */
-                        int hit_live = 0;
+                        if(cf_allow_full_grid_rebuild()) {
+                            /* Large-active step: exact OpenMP live-state gas check with exp(0.1) drift bound. */
+                            int hit_live = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(|:hit_live) if(N_gas >= 4096)
 #endif
-                        for(int j = 0; j < N_gas; j++) {
-                            if(hit_live) {continue;}
-                            if(P[j].Type != 0 || !(P[j].Mass > 0.0)) {continue;}
-                            if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {continue;}
-                            double pj[3];
-                            cf_current_pos(j, pj);
-                            const double rj = cf_wrapped_dist(pj, xc1);
-                            const double hj = std::max(0.0, (double)P[j].KernelRadius);
-                            if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {hit_live = 1;}
+                            for(int j = 0; j < N_gas; j++) {
+                                if(hit_live) {continue;}
+                                if(P[j].Type != 0 || !(P[j].Mass > 0.0)) {continue;}
+                                if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {continue;}
+                                double pj[3];
+                                cf_current_pos(j, pj);
+                                const double rj = cf_wrapped_dist(pj, xc1);
+                                const double hj = cf_ext_gas_h_cur(j);
+                                if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {hit_live = 1;}
+                            }
+                            if(hit_live) {loc_ic = 1;}
+                        } else {
+                            /* Sparse step with stale grid: never run an O(N_gas) scan; route fail-closed to recovery. */
+                            loc_ic = 1;
                         }
-                        if(hit_live) {loc_ic = 1;}
                     } else if(!g_cf_spatial_grid.is_valid_for_query(topo_c)) {
                         loc_ic = 1;
                     } else {
@@ -4727,7 +4740,7 @@ static void cf_close_due_windows(void)
                             double pj[3];
                             cf_current_pos(j, pj);
                             const double rj = cf_wrapped_dist(pj, xc1);
-                            const double hj = std::max(0.0, (double)P[j].KernelRadius);
+                            const double hj = cf_ext_gas_h_cur(j);
                             if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {loc_ic = 1; return false;}
                             return true;
                         });

@@ -697,8 +697,9 @@ static bool run_hlld_gpu_interior(const std::vector<MhdCellState> &cells_init,
             auto h_edges = Kokkos::create_mirror_view(d_edges);
             for(int e = 0; e < n_edges; e++) { h_edges(e) = edges[(size_t)e]; }
             Kokkos::deep_copy(exec, d_edges, h_edges);
+            exec.fence(); /* keep h_edges alive until edge H2D copy completes */
         }
-        exec.fence(); /* keep host mirrors alive until H2D copies complete */
+        exec.fence(); /* keep h_cells alive until cell H2D copy completes */
     }
 
     const double cfl            = ML_MHD_HLLD_CFL;
@@ -1091,13 +1092,15 @@ static bool run_mhd_neural_gpu_interior(const std::vector<MhdCellState> &cells,
     double max_dr = 0.0;
     for(int i = 0; i < n_core; i++) {
         const double vi = std::max(1.0e-30, cells[(size_t)i].vol);
-        const double divb_i = divb_num[(size_t)i] / vi;
-        out_wires[(size_t)i].divB = divb_i;
+        /* Store integrated face sum sum_f (B_f . A_f) matching HLLD & native Dedner CellP[i].divB,
+         * and divide by volume only for the dimensionless |divB|*h/|B| stability diagnostic. */
+        out_wires[(size_t)i].divB = divb_num[(size_t)i];
+        const double divb_vol = divb_num[(size_t)i] / vi;
         const double bmag_i = sqrt(out_wires[(size_t)i].VB[0]*out_wires[(size_t)i].VB[0] +
                                    out_wires[(size_t)i].VB[1]*out_wires[(size_t)i].VB[1] +
                                    out_wires[(size_t)i].VB[2]*out_wires[(size_t)i].VB[2]) / vi;
         if(bmag_i > 1.0e-30 && cells[(size_t)i].h > 0.0) {
-            const double dr = std::fabs(divb_i) * cells[(size_t)i].h / bmag_i;
+            const double dr = std::fabs(divb_vol) * cells[(size_t)i].h / bmag_i;
             if(!std::isfinite(dr)) { return false; }
             if(dr > max_dr) { max_dr = dr; }
         }

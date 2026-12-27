@@ -106,6 +106,7 @@ struct CrImpGpuWorkspace {
     Kokkos::View<double *,            CrExecSpace> d_fne;
     Kokkos::View<double *,            CrExecSpace> d_rmin;
     Kokkos::View<double *,            CrExecSpace> d_rmax;
+    Kokkos::View<double *,            CrExecSpace> d_cred;
     Kokkos::View<double *,            CrExecSpace> d_E;
     Kokkos::View<double *,            CrExecSpace> d_N;
     Kokkos::View<double *,            CrExecSpace> d_E0;
@@ -199,6 +200,7 @@ struct CrImpGpuWorkspace {
             d_fne       = Kokkos::View<double *,            CrExecSpace>("cr_imp_fne",       n_bc);
             d_rmin      = Kokkos::View<double *,            CrExecSpace>("cr_imp_rmin",      (size_t)cap_bins);
             d_rmax      = Kokkos::View<double *,            CrExecSpace>("cr_imp_rmax",      (size_t)cap_bins);
+            d_cred      = Kokkos::View<double *,            CrExecSpace>("cr_imp_cred",      (size_t)cap_bins);
             d_E         = Kokkos::View<double *,            CrExecSpace>("cr_imp_E",         n_bc);
             d_N         = Kokkos::View<double *,            CrExecSpace>("cr_imp_N",         n_bc);
             d_E0        = Kokkos::View<double *,            CrExecSpace>("cr_imp_E0",        n_bc);
@@ -1335,6 +1337,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     auto d_fne       = Kokkos::subview(g_cr_imp_ws->d_fne,       std::make_pair((size_t)0, n_bc));
     auto d_rmin      = Kokkos::subview(g_cr_imp_ws->d_rmin,      std::make_pair(0, n_bins));
     auto d_rmax      = Kokkos::subview(g_cr_imp_ws->d_rmax,      std::make_pair(0, n_bins));
+    auto d_cred      = Kokkos::subview(g_cr_imp_ws->d_cred,      std::make_pair(0, n_bins));
     auto d_E         = Kokkos::subview(g_cr_imp_ws->d_E,         std::make_pair((size_t)0, n_bc));
     auto d_N         = Kokkos::subview(g_cr_imp_ws->d_N,         std::make_pair((size_t)0, n_bc));
     auto d_E0        = Kokkos::subview(g_cr_imp_ws->d_E0,        std::make_pair((size_t)0, n_bc));
@@ -1391,8 +1394,10 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
         auto h_fne   = Kokkos::create_mirror_view(d_fne);
         auto h_rmin  = Kokkos::create_mirror_view(d_rmin);
         auto h_rmax  = Kokkos::create_mirror_view(d_rmax);
+        auto h_cred  = Kokkos::create_mirror_view(d_cred);
         const double inv_a_flux = (a_flux_scale > 1.0e-30) ? (1.0 / a_flux_scale) : 1.0;
         for(int b = 0; b < n_bins; b++) {
+            h_cred(b) = (double)CRFLUID_REDUCED_C_CODE(b) * inv_a_flux;
 #ifdef CRFLUID_EVOLVE_SPECTRUM
             const double E_GeV = (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b);
             const double xm = (double)All.CR_global_min_rigidity_in_bin[b] / (double)All.CR_global_rigidity_at_bin_center[b];
@@ -1446,6 +1451,7 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
         Kokkos::deep_copy(exec, d_fne,   h_fne);
         Kokkos::deep_copy(exec, d_rmin,  h_rmin);
         Kokkos::deep_copy(exec, d_rmax,  h_rmax);
+        Kokkos::deep_copy(exec, d_cred,  h_cred);
         Kokkos::deep_copy(exec, d_E,     h_E_init);
         Kokkos::deep_copy(exec, d_N,     h_N_init);
         /* Device-side backup views so K_sub retry restore works identically on GPU and host/OpenMP builds */
@@ -3300,10 +3306,25 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                         const int i = idx - b * n_core;
                         const double qf = d_qrel(idx);
                         const double qs = (qf > 0.0) ? pow(qf, inv_ksub) : 0.0;
-                        const CrImplicitVec3d qp = d_q(idx);
+                        const CrImplicitCellDev ci = d_cells(i);
+                        CrImplicitVec3d qp = d_q(idx);
+                        if(ci.has_b) {
+                            const double qdb = qp.x * ci.bhat.x + qp.y * ci.bhat.y + qp.z * ci.bhat.z;
+                            qp = {qdb * ci.bhat.x, qdb * ci.bhat.y, qdb * ci.bhat.z};
+                        }
+                        /* Enforce M1 realizability |F| <= c_red * E_new (|q| <= (c_red/a) * E_new)
+                         * against the accepted substep energy before seeding the next substep RHS. */
+                        const double e_acc = d_E(idx);
+                        const double qmax  = (e_acc > 0.0) ? (d_cred(b) * e_acc) : 0.0;
+                        const double qmag  = sqrt(qp.x * qp.x + qp.y * qp.y + qp.z * qp.z);
+                        if(!(e_acc > 0.0) || !(qmax > 0.0)) {
+                            qp = {0.0, 0.0, 0.0};
+                        } else if(qmag > qmax && qmag > 0.0) {
+                            const double sc = qmax / qmag;
+                            qp = {qp.x * sc, qp.y * sc, qp.z * sc};
+                        }
                         const CrImplicitVec3d qin{qs * qp.x, qs * qp.y, qs * qp.z};
                         d_qin(idx) = qin;
-                        const CrImplicitCellDev ci = d_cells(i);
                         d_qin_s(idx) = ci.has_b ? (qin.x * ci.bhat.x + qin.y * ci.bhat.y + qin.z * ci.bhat.z) : 0.0;
                     }
                 });
