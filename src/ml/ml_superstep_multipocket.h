@@ -172,6 +172,7 @@ struct CfPocketCtx {
      * Modes 1, 2, & 3 so rollback NEVER erases the interior half of a native pairwise exchange
      * and commit/rollback each replay the exact metal mass delta exactly once! */
     std::unordered_map<MlParticleKey, std::array<double, NUM_METAL_SPECIES>, CfSnapKeyHash> harvested_metal_dy;
+    int metal_faulted = 0;
 #endif
 
     /* Telemetry */
@@ -1363,6 +1364,16 @@ static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, 
     P[i].Ti_current = All.Ti_Current;
 }
 
+static inline bool cf_has_metal_fault_local(void)
+{
+#if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(g_cf_pockets[r].window_open && g_cf_pockets[r].metal_faulted != 0) {return true;}
+    }
+#endif
+    return false;
+}
+
 static inline bool cf_harvest_metal_exchange_cell(int i)
 {
 #if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
@@ -1370,24 +1381,38 @@ static inline bool cf_harvest_metal_exchange_cell(int i)
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.window_open || (size_t)i >= pc.is_inflight.size() || !pc.is_inflight[(size_t)i]) {continue;}
-        const MlParticleKey ki = cf_make_key(i);
-        auto it = pc.harvested_metal_dy.find(ki);
-        if(it == pc.harvested_metal_dy.end()) {
-            std::array<double, NUM_METAL_SPECIES> zero_a{};
-            it = pc.harvested_metal_dy.emplace(ki, zero_a).first;
-        }
         const double m_inv = 1.0 / (double)P[i].Mass;
+        /* Validate the FULL cell transfer BEFORE consuming Dyield or mutating Metallicity! */
+        double z_cand[NUM_METAL_SPECIES];
         for(int s = 0; s < NUM_METAL_SPECIES; s++) {
             const double dy = (double)CellP[i].Dyield[s];
-            it->second[(size_t)s] += dy;
-            CellP[i].Dyield[s] = 0;
-            if(dy != 0.0) {
-                double z_next = (double)P[i].Metallicity[s] + dy * m_inv;
-                if(z_next < 0.0 && z_next > -1.0e-12) {z_next = 0.0;}
-                if(z_next >= 0.0 && std::isfinite(z_next)) {P[i].Metallicity[s] = (MyFloat)z_next;}
+            double z_next = (double)P[i].Metallicity[s] + dy * m_inv;
+            if(!std::isfinite(z_next) || z_next < -1.0e-12) {
+                pc.metal_faulted = 1;
+                ml_deploy_signal_interrupt(pc.region_id, ML_DEPLOY_INT_HYDRO_FLUX);
+                return true;
             }
+            if(z_next < 0.0) {z_next = 0.0;} /* strictly tiny FP roundoff in (-1e-12, 0) */
+            z_cand[s] = z_next;
         }
-        CellP[i].MetalExchangeNumPairs = 0;
+        const MlParticleKey ki = cf_make_key(i);
+        try {
+            auto it = pc.harvested_metal_dy.find(ki);
+            if(it == pc.harvested_metal_dy.end()) {
+                std::array<double, NUM_METAL_SPECIES> zero_a{};
+                it = pc.harvested_metal_dy.emplace(ki, zero_a).first;
+            }
+            for(int s = 0; s < NUM_METAL_SPECIES; s++) {
+                const double dy = (double)CellP[i].Dyield[s];
+                it->second[(size_t)s] += dy;
+                CellP[i].Dyield[s] = 0;
+                if(dy != 0.0) {P[i].Metallicity[s] = (MyFloat)z_cand[s];}
+            }
+            CellP[i].MetalExchangeNumPairs = 0;
+        } catch(...) {
+            pc.metal_faulted = 1;
+            ml_deploy_signal_interrupt(pc.region_id, ML_DEPLOY_INT_HYDRO_FLUX);
+        }
         return true;
     }
 #else
@@ -1399,6 +1424,7 @@ static inline bool cf_harvest_metal_exchange_cell(int i)
 static inline bool cf_apply_harvested_metal_dy(CfPocketCtx &pc, bool update_open_states, bool clear_after)
 {
 #if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    if(pc.metal_faulted != 0) {return false;}
     if(pc.harvested_metal_dy.empty()) {return true;}
     /* First validate every species balance against live restored holdings (fail closed on any
      * nonfinite or materially negative overdraw < -1e-12 without mutating or clearing!). */
@@ -1449,6 +1475,9 @@ static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n
     (void)scratch_buf; (void)scratch_used; (void)fg_exec;
     CfPocketCtx *pc = static_cast<CfPocketCtx *>(user_ctx);
     if(!cf_validate_members_match(pc, keys, n_local, pc ? &pc->proposed_out : nullptr)) {return false;}
+#if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    if(pc->metal_faulted != 0) {return false;}
+#endif
     for(int k = 0; k < n_local; k++) {
         const int i = pc->member_indices[(size_t)k];
         const double ne_k = ((size_t)k < pc->proposed_ne.size()) ? pc->proposed_ne[(size_t)k] : -1.0;
@@ -1459,6 +1488,7 @@ static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n
      * simply clear the rollback ledger without double-applying harvested_metal_dy! */
 #if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
     pc->harvested_metal_dy.clear();
+    pc->metal_faulted = 0;
 #endif
     cf_spatial_grid_relink_members(pc->member_indices);
     cf_notify_native_pos_h_dirty(pc->member_indices);
@@ -4437,6 +4467,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.window_open   = 1;
 #if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
         pc.harvested_metal_dy.clear();
+        pc.metal_faulted = 0;
 #endif
         if(pm.has_gas && pm.has_bndry_collar) {
             /* Keep face-resolved tracker armed over [t_0, t_1] so closing native hydro_force()

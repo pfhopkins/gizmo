@@ -6848,6 +6848,17 @@ void ml_superstep_harvest_metal_exchange(const int *touched, int n_touched)
         }
     }
     if(any_met_updated) {gpu_particles_arena_invalidate();}
+    if(cf_active) {
+        int cf_mf_loc = ml_ss_mp_coord::cf_has_metal_fault_local() ? 1 : 0, cf_mf_any = 0;
+        MPI_Allreduce(&cf_mf_loc, &cf_mf_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(cf_mf_any != 0) {
+            gizmo_request_controlled_stop(7898, "ml_superstep: CoreFlow pairwise metal exchange balance fault before native apply",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:cf_metal_fault");
+            endrun(7898);
+            return;
+        }
+    }
 #else
     (void)touched; (void)n_touched;
 #endif
@@ -7244,41 +7255,96 @@ static void ss_clear_recovery_cohort(MlSsLiveCtx *c)
     c->recovery_cohort_mask.clear();
 }
 
-static void ss_remap_recovery_cohort_collective(MPI_Comm comm, const MlParticleKey *local_keys, int n_local)
+static bool ss_remap_recovery_cohort_collective(MPI_Comm comm, const MlParticleKey *local_keys, int n_local)
 {
-    if(!g_ss_ctx.recovery_cohort_active) {return;}
+    if(!g_ss_ctx.recovery_cohort_active) {return true;}
     int n_tasks = 1;
     MPI_Comm_size(comm, &n_tasks);
-    const int n_loc_u64 = (int)g_ss_ctx.recovery_cohort_keys.size() * 3;
-    std::vector<uint64_t> send_buf((size_t)n_loc_u64);
-    for(size_t k = 0; k < g_ss_ctx.recovery_cohort_keys.size(); k++) {
-        send_buf[3u * k + 0u] = g_ss_ctx.recovery_cohort_keys[k].id;
-        send_buf[3u * k + 1u] = g_ss_ctx.recovery_cohort_keys[k].id_child;
-        send_buf[3u * k + 2u] = g_ss_ctx.recovery_cohort_keys[k].id_gen;
+    int p1_loc = 1;
+    int n_loc_u64 = 0;
+    std::vector<uint64_t> send_buf;
+    std::vector<int> rcounts, rdispls;
+    try {
+        if(g_ss_ctx.recovery_cohort_keys.size() > (size_t)(std::numeric_limits<int>::max() / 3)) {
+            p1_loc = 0;
+        } else {
+            n_loc_u64 = (int)g_ss_ctx.recovery_cohort_keys.size() * 3;
+            send_buf.resize((size_t)n_loc_u64);
+            for(size_t k = 0; k < g_ss_ctx.recovery_cohort_keys.size(); k++) {
+                send_buf[3u * k + 0u] = g_ss_ctx.recovery_cohort_keys[k].id;
+                send_buf[3u * k + 1u] = g_ss_ctx.recovery_cohort_keys[k].id_child;
+                send_buf[3u * k + 2u] = g_ss_ctx.recovery_cohort_keys[k].id_gen;
+            }
+            rcounts.assign((size_t)n_tasks, 0);
+            rdispls.assign((size_t)n_tasks, 0);
+        }
+    } catch(...) {
+        p1_loc = 0;
     }
-    std::vector<int> rcounts((size_t)n_tasks, 0), rdispls((size_t)n_tasks, 0);
+    int p1_all = 0;
+    MPI_Allreduce(&p1_loc, &p1_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!p1_all) {return false;}
+
     MPI_Allgather(&n_loc_u64, 1, MPI_INT, rcounts.data(), 1, MPI_INT, comm);
-    int tot_u64 = 0;
-    for(int r = 0; r < n_tasks; r++) {rdispls[(size_t)r] = tot_u64; tot_u64 += rcounts[(size_t)r];}
-    std::vector<uint64_t> recv_buf((size_t)tot_u64);
+    int64_t tot_u64_64 = 0;
+    int p2_loc = 1;
+    for(int r = 0; r < n_tasks; r++) {
+        if(rcounts[(size_t)r] < 0 ||
+           tot_u64_64 > (int64_t)std::numeric_limits<int>::max() - (int64_t)rcounts[(size_t)r]) {
+            p2_loc = 0;
+            break;
+        }
+        rdispls[(size_t)r] = (int)tot_u64_64;
+        tot_u64_64 += (int64_t)rcounts[(size_t)r];
+    }
+    const int tot_u64 = p2_loc ? (int)tot_u64_64 : 0;
+    const size_t n_glob = p2_loc ? (size_t)(tot_u64 / 3) : 0u;
+    const size_t n_loc_u = (n_local > 0) ? (size_t)n_local : 0u;
+    std::vector<uint64_t>      recv_buf;
+    std::vector<MlParticleKey> all_keys;
+    std::vector<uint8_t>       rec_mask_tmp;
+    std::vector<MlParticleKey> rec_keys_tmp;
+    if(p2_loc) {
+        try {
+            recv_buf.resize((size_t)tot_u64);
+            all_keys.resize(n_glob);
+            rec_mask_tmp.assign(n_loc_u, 0u);
+            rec_keys_tmp.reserve(std::min(n_loc_u, n_glob));
+        } catch(...) {
+            p2_loc = 0;
+        }
+    }
+    int p2_all = 0;
+    MPI_Allreduce(&p2_loc, &p2_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!p2_all) {return false;}
+
     if(tot_u64 > 0) {
         MPI_Allgatherv(send_buf.empty() ? nullptr : send_buf.data(), n_loc_u64, MPI_UINT64_T,
                        recv_buf.data(), rcounts.data(), rdispls.data(), MPI_UINT64_T, comm);
     }
-    const size_t n_glob = (size_t)(tot_u64 / 3);
-    std::vector<MlParticleKey> all_keys(n_glob);
     for(size_t k = 0; k < n_glob; k++) {
         all_keys[k] = {recv_buf[3u * k + 0u], recv_buf[3u * k + 1u], recv_buf[3u * k + 2u]};
     }
     std::sort(all_keys.begin(), all_keys.end(), ml_ss_key_less);
-    g_ss_ctx.recovery_cohort_mask.assign((size_t)std::max(0, n_local), 0u);
-    g_ss_ctx.recovery_cohort_keys.clear();
-    for(int i = 0; i < n_local; i++) {
-        if(std::binary_search(all_keys.begin(), all_keys.end(), local_keys[i], ml_ss_key_less)) {
-            g_ss_ctx.recovery_cohort_mask[(size_t)i] = 1u;
-            g_ss_ctx.recovery_cohort_keys.push_back(local_keys[i]);
+
+    int p3_loc = 1;
+    try {
+        for(int i = 0; i < n_local; i++) {
+            if(std::binary_search(all_keys.begin(), all_keys.end(), local_keys[i], ml_ss_key_less)) {
+                rec_mask_tmp[(size_t)i] = 1u;
+                rec_keys_tmp.push_back(local_keys[i]);
+            }
         }
+    } catch(...) {
+        p3_loc = 0;
     }
+    int p3_all = 0;
+    MPI_Allreduce(&p3_loc, &p3_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!p3_all) {return false;}
+
+    g_ss_ctx.recovery_cohort_mask.swap(rec_mask_tmp);
+    g_ss_ctx.recovery_cohort_keys.swap(rec_keys_tmp);
+    return true;
 }
 
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -10612,7 +10678,23 @@ void ml_superstep_before_opening_kick(void)
          * hydro corridor on restored core + active exterior, assign native core bins & rebuild
          * timebins/active list BEFORE do_first_halfstep_kick()! */
         const int was_gas_lpd = g_ss_ctx.window_has_gas;
-        const std::vector<MlParticleKey> lpd_cohort = g_ss_ctx.member_keys;
+        std::vector<MlParticleKey> lpd_cohort;
+        int lpd_cp_loc = 1;
+        try {
+            lpd_cohort = g_ss_ctx.member_keys;
+        } catch(...) {
+            lpd_cp_loc = 0;
+            lpd_cohort.clear();
+        }
+        int lpd_cp_all = 0;
+        MPI_Allreduce(&lpd_cp_loc, &lpd_cp_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!lpd_cp_all) {
+            gizmo_request_controlled_stop(7894, "ml_superstep: failed to stage Late Pre-Drift cohort keys",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:lpd_cohort_copy");
+            endrun(7894);
+            return;
+        }
         g_ss_ctx.stat_tier1_handoffs++;
         g_ss_ctx.ood_retrain_needed = 1;
         if(!ss_prepare_recovery_anchor_traj_collective()) {
@@ -10666,15 +10748,35 @@ void ml_superstep_before_opening_kick(void)
         compute_grav_accelerations();
         g_ss_ctx.force_fresh_walk = 0;
 
-        /* P0-1: Rebuild local member_indices/member_keys from keyed recovery_cohort_mask AFTER gravity! */
-        g_ss_ctx.member_indices.clear();
-        g_ss_ctx.member_keys.clear();
-        for(int i = 0; i < NumPart; i++) {
-            if(i < (int)g_ss_ctx.recovery_cohort_mask.size() && g_ss_ctx.recovery_cohort_mask[(size_t)i] != 0u) {
-                g_ss_ctx.member_indices.push_back(i);
-                g_ss_ctx.member_keys.push_back(make_particle_key(i));
+        /* P0-1: Rebuild local member_indices/member_keys from keyed recovery_cohort_mask AFTER gravity
+         * under collective readiness vote so a single-rank OOM on a rank that gained members never
+         * strands MPI peers before the count reduction! */
+        std::vector<int>           lpd_idx_tmp;
+        std::vector<MlParticleKey> lpd_keys_tmp;
+        int lpd_rb_loc = 1;
+        try {
+            for(int i = 0; i < NumPart; i++) {
+                if(i < (int)g_ss_ctx.recovery_cohort_mask.size() && g_ss_ctx.recovery_cohort_mask[(size_t)i] != 0u) {
+                    lpd_idx_tmp.push_back(i);
+                    lpd_keys_tmp.push_back(make_particle_key(i));
+                }
             }
+        } catch(...) {
+            lpd_rb_loc = 0;
+            lpd_idx_tmp.clear();
+            lpd_keys_tmp.clear();
         }
+        int lpd_rb_all = 0;
+        MPI_Allreduce(&lpd_rb_loc, &lpd_rb_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!lpd_rb_all) {
+            gizmo_request_controlled_stop(7897, "ml_superstep: Late Pre-Drift failed to allocate rebuilt cohort vectors",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:lpd_rebuild_alloc");
+            endrun(7897);
+            return;
+        }
+        g_ss_ctx.member_indices.swap(lpd_idx_tmp);
+        g_ss_ctx.member_keys.swap(lpd_keys_tmp);
         long long loc_lpd_got = (long long)g_ss_ctx.member_indices.size(), glob_lpd_got = 0;
         MPI_Allreduce(&loc_lpd_got, &glob_lpd_got, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         if(glob_lpd_got != glob_lpd_exp) {
@@ -13463,8 +13565,14 @@ void ml_superstep_after_domain_decomp(void)
         }
     }
     if(g_ss_ctx.recovery_cohort_active) {
-        ss_remap_recovery_cohort_collective(
-            MPI_COMM_WORLD, cur_keys.empty() ? nullptr : cur_keys.data(), NumPart);
+        if(!ss_remap_recovery_cohort_collective(
+                MPI_COMM_WORLD, cur_keys.empty() ? nullptr : cur_keys.data(), NumPart)) {
+            gizmo_request_controlled_stop(7898, "ml_superstep: failed to remap Primary recovery cohort",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:prim_rec_remap");
+            endrun(7898);
+            return;
+        }
     }
 #endif
 }

@@ -1249,10 +1249,16 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
 
     /* Unanimous accept! Handle exterior proposal publication if exterior-coupled. */
     if(r.policy.exterior_mode != ML_EXTERIOR_NONE) {
-        const bool pub_ok = r.adapter.publish_exterior_proposal(
-            r.adapter.user_ctx,
-            r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
-            r.scratch_bytes, r.active_fg_exec);
+        bool pub_ok = false;
+        try {
+            pub_ok = r.adapter.publish_exterior_proposal(
+                r.adapter.user_ctx,
+                r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
+                r.scratch_bytes, r.active_fg_exec);
+            fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+        } catch(...) {
+            pub_ok = false;
+        }
         r.exterior_published = true; /* Attempted on every rank -> undo every attempted publication on failure! */
         int pub_i = pub_ok ? 1 : 0, pub_all = 0;
         MPI_Allreduce(&pub_i, &pub_all, 1, MPI_INT, MPI_LAND, comm);
@@ -1291,30 +1297,60 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
     r.last_veto_mask = 0ULL;
 
     if(r.active_desc.multi_step == 0) {
-        /* Single-step immediate commit. */
-        const bool ok_app = r.adapter.apply_scratch(
-            r.adapter.user_ctx,
-            r.local_keys.empty() ? nullptr : r.local_keys.data(),
-            (int)r.local_keys.size(),
-            r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
-            r.scratch_bytes, r.active_fg_exec);
-        fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
-        bool ok_ext = true;
-        if(ok_app && r.policy.exterior_mode == ML_EXTERIOR_STAGED && r.adapter.apply_exterior_commit) {
-            ok_ext = r.adapter.apply_exterior_commit(
+        /* Single-step immediate commit (callbacks + fences guarded inside voted phase!). */
+        bool ok_app   = false;
+        bool fence_ok = true;
+        try {
+            ok_app = r.adapter.apply_scratch(
                 r.adapter.user_ctx,
+                r.local_keys.empty() ? nullptr : r.local_keys.data(),
+                (int)r.local_keys.size(),
                 r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
                 r.scratch_bytes, r.active_fg_exec);
-            fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+        } catch(...) {
+            ok_app = false;
         }
-        int ok_i = (ok_app && ok_ext) ? 1 : 0, ok_all = 0;
-        MPI_Allreduce(&ok_i, &ok_all, 1, MPI_INT, MPI_LAND, comm);
+        try {
+            fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+        } catch(...) {
+            fence_ok = false;
+        }
+        bool ok_ext = true;
+        if(ok_app && fence_ok && r.policy.exterior_mode == ML_EXTERIOR_STAGED && r.adapter.apply_exterior_commit) {
+            try {
+                ok_ext = r.adapter.apply_exterior_commit(
+                    r.adapter.user_ctx,
+                    r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
+                    r.scratch_bytes, r.active_fg_exec);
+            } catch(...) {
+                ok_ext = false;
+            }
+            try {
+                fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+            } catch(...) {
+                fence_ok = false;
+            }
+        }
+        int loc_v[2] = {(ok_app && ok_ext && fence_ok) ? 1 : 0, fence_ok ? 1 : 0};
+        int all_v[2] = {0, 0};
+        MPI_Allreduce(loc_v, all_v, 2, MPI_INT, MPI_LAND, comm);
+        const bool ok_all    = (all_v[0] != 0);
+        const bool fence_all = (all_v[1] != 0);
         if(!ok_all) {
-            const bool rb_ok = rollback_open_region_collective(comm, r, ML_DEPLOY_VETO_PROPOSAL_FAILED);
             if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;}
+            if(!fence_all) {
+                /* Unconfirmed foreground fence: leave transaction storage allocated and latch fatal! */
+                r.in_proposing       = false;
+                r.proposal_completed = false;
+                r.exterior_published = false;
+                if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
+                g_fatal_recovery_fault = true;
+                return ML_DEPLOY_VOTE_FATAL_RECOVERY;
+            }
+            const bool rb_ok = rollback_open_region_collective(comm, r, ML_DEPLOY_VETO_PROPOSAL_FAILED);
             return rb_ok ? ML_DEPLOY_VOTE_REJECTED : ML_DEPLOY_VOTE_FATAL_RECOVERY;
         }
-        clear_txn_resources(r);
+        clear_txn_resources(r, /*already_fenced=*/true);
         r.econ.committed++;
         r.econ.total_saved_ms += min_saved_ms;
         r.consec_rejections = 0;
