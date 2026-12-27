@@ -7215,6 +7215,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
     if(!g_ss_ctx.window_open) {
     auto try_open_primary_orbital = [&]() {
+    /* Defer primary whole-domain NumPart discovery strictly to existing full/large-active
+     * phases (step 0 or >=25% active) so sparse tiny-N steps NEVER scan NumPart! */
+    if(!ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {return;}
     if(g_ss_ctx.pot_kind == 0) {
         const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL;
         if(GlobNumForceUpdate < min_act_gate) {return;}

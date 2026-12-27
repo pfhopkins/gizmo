@@ -50,6 +50,8 @@ struct CfPocketCtx {
     int64_t        open_ti_beg   = 0;
     int64_t        open_ti_end   = 0;
     double         open_dt_phys  = 0.0;
+    double         open_M_tot    = 0.0;
+    double         open_v_char   = 1.0;
     int            pending_b_cut = 0;
     MlCfPocketMeta meta{};
 
@@ -1951,6 +1953,8 @@ struct CfSpatialGrid {
     long long last_sync_step = -1;
     bool      force_rebuild  = true;
     double    v_max_loc      = 0.0;
+    double    a_max_loc      = 0.0;
+    double    m_tot_loc      = 0.0;
     double    h_gas_max_loc  = 0.0;
     double    cell_w_min     = 1.0;
     double    gmin[3]        = {0.0, 0.0, 0.0};
@@ -1985,6 +1989,8 @@ struct CfSpatialGrid {
         if(i < 0 || i >= built_n || i >= NumPart || (int)cell.size() != built_n) {return;}
         const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
         if(std::isfinite(v2) && v2 > v_max_loc * v_max_loc) {v_max_loc = std::sqrt(v2);}
+        const double a2 = (double)P[i].GravAccel[0]*P[i].GravAccel[0] + (double)P[i].GravAccel[1]*P[i].GravAccel[1] + (double)P[i].GravAccel[2]*P[i].GravAccel[2];
+        if(std::isfinite(a2) && a2 > a_max_loc * a_max_loc) {a_max_loc = std::sqrt(a2);}
         if(P[i].Type == 0) {
             const double hk = (double)P[i].KernelRadius;
             if(std::isfinite(hk) && hk > h_gas_max_loc) {h_gas_max_loc = hk;}
@@ -2040,6 +2046,8 @@ struct CfSpatialGrid {
             force_rebuild  = false;
             pending_ev_spheres.clear();
             v_max_loc      = 0.0;
+            a_max_loc      = 0.0;
+            m_tot_loc      = 0.0;
             h_gas_max_loc  = 0.0;
             if(NumPart <= 0) {return true;}
             double lo[3] = {1.0e30, 1.0e30, 1.0e30}, hi[3] = {-1.0e30, -1.0e30, -1.0e30};
@@ -2070,10 +2078,16 @@ struct CfSpatialGrid {
                 if(1.0 / inv_w[d] < cell_w_min) {cell_w_min = 1.0 / inv_w[d];}
             }
             double v2_max = 0.0;
+            double a2_max = 0.0;
+            double m_sum  = 0.0;
             double h_gmax = 0.0;
             for(int i = 0; i < NumPart; i++) {
+                const double mi = (double)P[i].Mass;
+                if(std::isfinite(mi) && mi > 0.0) {m_sum += mi;}
                 const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
                 if(std::isfinite(v2) && v2 > v2_max) {v2_max = v2;}
+                const double a2 = (double)P[i].GravAccel[0]*P[i].GravAccel[0] + (double)P[i].GravAccel[1]*P[i].GravAccel[1] + (double)P[i].GravAccel[2]*P[i].GravAccel[2];
+                if(std::isfinite(a2) && a2 > a2_max) {a2_max = a2;}
                 if(P[i].Type == 0) {
                     const double hk = (double)P[i].KernelRadius;
                     if(std::isfinite(hk) && hk > h_gmax) {h_gmax = hk;}
@@ -2089,6 +2103,8 @@ struct CfSpatialGrid {
                 head[(size_t)c] = i;
             }
             v_max_loc     = std::sqrt(v2_max);
+            a_max_loc     = std::sqrt(a2_max);
+            m_tot_loc     = m_sum;
             h_gas_max_loc = h_gmax;
             return true;
         }
@@ -2205,10 +2221,102 @@ static CfSpatialGrid g_cf_spatial_grid;
 static inline bool cf_allow_full_grid_rebuild(void)
 {
     /* Full-particle grid build/refresh is ONLY permitted during an existing full/large-active
-     * phase (step 0 or >= max(256, 25% of TotNumPart) active); sparse active steps stay strictly O(N_active)! */
+     * phase (step 0 or >= min(TotNumPart, max(256, 25% of TotNumPart)) active); sparse active
+     * steps stay strictly O(N_active)! */
     if(All.NumCurrentTiStep == 0) {return true;}
-    const long long thresh = std::max<long long>(256LL, All.TotNumPart / 4LL);
+    const long long thresh = std::min<long long>(All.TotNumPart, std::max<long long>(256LL, All.TotNumPart / 4LL));
     return (GlobNumForceUpdate >= thresh);
+}
+
+/* Rigorous exterior-gravity impulse & close-approach certification (used at BOTH window opening
+ * and pre-commit closing!). Bounds the omitted impulse 0.5 * |a_ext(t1) - a_ext(t0)| * dt_w from
+ * holding opening exterior gravity fixed across [t0, t1], combining exact near-field per-particle
+ * drift/tide bounds (via CfSpatialGrid) with a rigorous global far-field remainder mass bound.
+ * Fails closed whenever the spatial grid is invalid, truncated on a sparse step, or any fast
+ * massive perturber can penetrate 1.25 * r_cut or exceed v_tol_frac * v_char! */
+static bool cf_certify_exterior_gravity_bound(const double xc[3], const double vc[3], const double ac[3],
+                                              double r_cut, double M_pock, double G_const, double dt_w,
+                                              double v_char, double v_tol_frac, int visit_cap,
+                                              const uint8_t *excl_mask, size_t excl_mask_n,
+                                              const double *excl_seed_ctr, double excl_seed_r)
+{
+#if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF) || defined(GIZMO_ML_STANDALONE_TEST)
+    (void)xc; (void)vc; (void)ac; (void)r_cut; (void)M_pock; (void)G_const; (void)dt_w;
+    (void)v_char; (void)v_tol_frac; (void)visit_cap; (void)excl_mask; (void)excl_mask_n;
+    (void)excl_seed_ctr; (void)excl_seed_r;
+    return true;
+#else
+    if(!(G_const > 0.0) || !(dt_w > 0.0)) {return true;}
+    long long dc_g = 0, rr_g = 0;
+    ghost_exchange_topology_stamp(&dc_g, &rr_g);
+    const uint64_t topo_g = ml_engine_pack_topology_epoch(dc_g, rr_g);
+    int vgrid_loc = g_cf_spatial_grid.is_valid_for_query(topo_g) ? 1 : 0, vgrid_all = 0;
+    MPI_Allreduce(&vgrid_loc, &vgrid_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!vgrid_all) {return false;}
+
+    double loc_va[2] = {g_cf_spatial_grid.v_max_loc, g_cf_spatial_grid.a_max_loc};
+    for(int idx : ActiveParticleList) {
+        if(idx < 0 || idx >= NumPart || !(P[idx].Mass > 0.0)) {continue;}
+        const double v2 = (double)P[idx].Vel[0]*P[idx].Vel[0] + (double)P[idx].Vel[1]*P[idx].Vel[1] + (double)P[idx].Vel[2]*P[idx].Vel[2];
+        if(std::isfinite(v2) && v2 > loc_va[0] * loc_va[0]) {loc_va[0] = std::sqrt(v2);}
+        const double a2 = (double)P[idx].GravAccel[0]*P[idx].GravAccel[0] + (double)P[idx].GravAccel[1]*P[idx].GravAccel[1] + (double)P[idx].GravAccel[2]*P[idx].GravAccel[2];
+        if(std::isfinite(a2) && a2 > loc_va[1] * loc_va[1]) {loc_va[1] = std::sqrt(a2);}
+    }
+    double glob_va[2] = {0.0, 0.0};
+    double m_dom_loc = g_cf_spatial_grid.m_tot_loc, m_dom_glob = 0.0;
+    MPI_Allreduce(loc_va, glob_va, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(&m_dom_loc, &m_dom_glob, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    if(m_dom_glob <= M_pock * (1.0 + 1.0e-12)) {return true;} /* isolated pocket: zero exterior mass */
+
+    const double v_com_mag = std::sqrt(vc[0]*vc[0] + vc[1]*vc[1] + vc[2]*vc[2]);
+    const double a_com_mag = std::sqrt(ac[0]*ac[0] + ac[1]*ac[1] + ac[2]*ac[2]);
+    const double dr_dom    = (glob_va[0] + v_com_mag) * dt_w + 0.5 * (glob_va[1] + a_com_mag) * dt_w * dt_w;
+    const double dr_in     = std::min(r_cut, v_char * dt_w);
+    const double R_scan    = std::max(4.0 * r_cut, 1.5 * r_cut + dr_dom);
+
+    double loc_sum[2] = {0.0, 0.0}; /* [0]=m_scanned, [1]=da_near */
+    int pen_loc = 0;
+    bool trunc_loc = false;
+    g_cf_spatial_grid.for_each_in_range_until(xc, R_scan, visit_cap, trunc_loc, [&](int j) -> bool {
+        if(j < 0 || j >= NumPart || !(P[j].Mass > 0.0)) {return true;}
+        if(excl_mask && (size_t)j < excl_mask_n && excl_mask[(size_t)j] != 0u) {return true;}
+        double pj[3];
+        cf_current_pos(j, pj);
+        if(excl_seed_ctr && excl_seed_r > 0.0 && cf_wrapped_dist(pj, excl_seed_ctr) <= excl_seed_r) {return true;}
+        const double r_j = cf_wrapped_dist(pj, xc);
+        const double mj  = (double)P[j].Mass;
+        loc_sum[0] += mj;
+        const double vrx = (double)P[j].Vel[0] - vc[0], vry = (double)P[j].Vel[1] - vc[1], vrz = (double)P[j].Vel[2] - vc[2];
+        const double v_rel = std::sqrt(vrx*vrx + vry*vry + vrz*vrz);
+        const double arx = (double)P[j].GravAccel[0] - ac[0], ary = (double)P[j].GravAccel[1] - ac[1], arz = (double)P[j].GravAccel[2] - ac[2];
+        const double a_rel = std::sqrt(arx*arx + ary*ary + arz*arz);
+        const double dr_j  = v_rel * dt_w + 0.5 * a_rel * dt_w * dt_w;
+        const double r_min_j = r_j - dr_j;
+        const double h_sj  = std::max(1.0e-6 * r_cut, (double)ForceSoftening_KernelRadius(j));
+        if(r_min_j <= 1.25 * r_cut && (G_const * mj / std::max(1.0e-12, r_cut * r_cut)) * dt_w > 0.005 * v_char) {
+            pen_loc = 1;
+            return false;
+        }
+        const double d_min_j = std::max(h_sj, r_min_j - r_cut);
+        const double d_now_j = std::max(h_sj, r_j - r_cut);
+        const double da_cap  = 4.0 * G_const * mj / (h_sj * h_sj);
+        const double da_tri  = G_const * mj * (1.0 / (d_min_j * d_min_j) + 1.0 / (d_now_j * d_now_j));
+        const double da_dip  = 2.0 * G_const * mj * (dr_j + dr_in) / (d_min_j * d_min_j * d_min_j);
+        loc_sum[1] += std::min(da_cap, std::min(da_tri, da_dip));
+        return true;
+    });
+    int loc_bad[2] = {pen_loc, trunc_loc ? 1 : 0}, glob_bad[2] = {0, 0};
+    MPI_Allreduce(loc_bad, glob_bad, 2, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(glob_bad[0] != 0 || glob_bad[1] != 0) {return false;}
+
+    double glob_sum[2] = {0.0, 0.0};
+    MPI_Allreduce(loc_sum, glob_sum, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    const double M_rem = std::max(0.0, m_dom_glob - M_pock - glob_sum[0]);
+    const double d_far = std::max(0.5 * r_cut, R_scan - r_cut - dr_dom);
+    const double da_far = (M_rem > 0.0) ? (2.0 * G_const * M_rem * (dr_dom + dr_in) / (d_far * d_far * d_far)) : 0.0;
+    const double dv_ext_bound = 0.5 * (glob_sum[1] + da_far) * dt_w;
+    return std::isfinite(dv_ext_bound) && (dv_ext_bound <= v_tol_frac * v_char);
+#endif
 }
 
 static void cf_presize_pocket_masks(void)
@@ -3006,29 +3114,67 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         /* Gather global sorted member keys across ranks BEFORE readiness checks so slot
          * reassignment to a disjoint cohort ALWAYS advances cal_epoch instead of reusing
-         * a model calibrated on a different pocket (and anchors the member-cohort budget). */
+         * a model calibrated on a different pocket (and anchors the member-cohort budget).
+         * Collective try/catch + MPI_Allreduce(MPI_LAND) before EVERY collective prevents
+         * single-rank std::bad_alloc from stranding MPI peers! */
         std::vector<MlParticleKey> glob_keys_sorted;
         {
             int n_ranks_w = 1;
             MPI_Comm_size(MPI_COMM_WORLD, &n_ranks_w);
             const int n_loc_k = (int)loc_keys.size();
-            std::vector<int> kcnt((size_t)n_ranks_w, 0), kdisp((size_t)n_ranks_w, 0);
+            std::vector<int> kcnt, kdisp;
+            int alloc1_loc = 1, alloc1_all = 0;
+            try {
+                kcnt.assign((size_t)n_ranks_w, 0);
+                kdisp.assign((size_t)n_ranks_w, 0);
+            } catch(...) {alloc1_loc = 0;}
+            MPI_Allreduce(&alloc1_loc, &alloc1_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!alloc1_all) {charge_exit_ms(); continue;}
             MPI_Allgather(&n_loc_k, 1, MPI_INT, kcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
             int n_tot_k = 0;
             for(int rk = 0; rk < n_ranks_w; rk++) {kdisp[(size_t)rk] = n_tot_k; n_tot_k += kcnt[(size_t)rk];}
             if(n_tot_k <= 0) {charge_exit_ms(); continue;} /* empty pocket has no member keys to anchor */
-            std::vector<int> bcnt((size_t)n_ranks_w), bdisp((size_t)n_ranks_w);
-            for(int rk = 0; rk < n_ranks_w; rk++) {
-                bcnt[(size_t)rk]  = kcnt[(size_t)rk]  * (int)sizeof(MlParticleKey);
-                bdisp[(size_t)rk] = kdisp[(size_t)rk] * (int)sizeof(MlParticleKey);
-            }
-            glob_keys_sorted.resize((size_t)n_tot_k);
+            std::vector<int> bcnt, bdisp;
+            int alloc2_loc = 1, alloc2_all = 0;
+            try {
+                bcnt.resize((size_t)n_ranks_w);
+                bdisp.resize((size_t)n_ranks_w);
+                for(int rk = 0; rk < n_ranks_w; rk++) {
+                    bcnt[(size_t)rk]  = kcnt[(size_t)rk]  * (int)sizeof(MlParticleKey);
+                    bdisp[(size_t)rk] = kdisp[(size_t)rk] * (int)sizeof(MlParticleKey);
+                }
+                glob_keys_sorted.resize((size_t)n_tot_k);
+            } catch(...) {alloc2_loc = 0;}
+            MPI_Allreduce(&alloc2_loc, &alloc2_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!alloc2_all) {charge_exit_ms(); continue;}
             MPI_Allgatherv(loc_keys.data(), n_loc_k * (int)sizeof(MlParticleKey), MPI_BYTE,
                            glob_keys_sorted.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
             std::sort(glob_keys_sorted.begin(), glob_keys_sorted.end(), cf_key_less);
             /* Fail-closed on non-unique particle keys (e.g., spawned wind cells sharing SpawnedWindCellID),
              * since keyed snapshot restore and calibration pairing require unique member identities. */
             if(!cf_keys_all_unique_sorted(glob_keys_sorted)) {charge_exit_ms(); continue;}
+        }
+
+        /* Certify exterior-gravity impulse & close-approach bound BEFORE calibration or window
+         * opening so a fast massive perturber outside the opening collar shrinks b_cut or vetoes
+         * cleanly (NEVER relies on frozen-field shadow agreement alone!). */
+        const double v_sc_open   = cf_compute_v_scale_collective(loc_states, pm);
+        const double v_grav_open = (pm.G_const > 0.0) ? std::sqrt(pm.G_const * glob_m[0] / std::max(1.0e-6, r_cut)) : 0.0;
+        const double v_char_open = std::max(1.0e-6, std::sqrt(v_sc_open * v_sc_open + v_grav_open * v_grav_open));
+        const int ext_g_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act);
+        if(pm.G_const > 0.0) {
+            while(b_cut > glob_min_in + 1) {
+                const double dt_chk = (double)(1LL << b_cut) * All.Timebase_interval;
+                if(cf_certify_exterior_gravity_bound(pm.x_com, pm.v_com, pm.a_com, r_cut, glob_m[0],
+                                                     pm.G_const, dt_chk, v_char_open, /*v_tol_frac=*/0.02,
+                                                     ext_g_visit_cap, nullptr, 0u, seed_x, r_cut)) {
+                    break;
+                }
+                b_cut--;
+            }
+            if(b_cut <= glob_min_in + 1) {charge_exit_ms(); continue;}
+            dt_w = (double)(1LL << b_cut) * All.Timebase_interval;
+            mark_bndry_for_dt(dt_w);
         }
 
         /* Bind slot r to cohort-keyed global budget registry BEFORE readiness/calibration checks
@@ -3360,6 +3506,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         b_cut                     = b_try;
         dt_w                      = dt_try;
         pc.open_dt_phys           = dt_w;
+        pc.open_M_tot             = glob_m[0];
+        pc.open_v_char            = v_char_open;
         pc.open_ti_beg            = (int64_t)All.Ti_Current;
         pc.open_ti_end            = (int64_t)All.Ti_Current + (1LL << b_cut);
         pc.pending_signed_alpha   = accepted_signed_alpha;
@@ -4076,14 +4224,47 @@ static void cf_close_due_windows(void)
             }
             MPI_Allreduce(&loc_ic, &glob_int_contact, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         }
+        /* Re-verify exterior-gravity drift/tide bound at closing tick t_1 BEFORE committing
+         * (covers both gas AND collisionless pockets against mid-window exterior perturbers!). */
+        int glob_ext_grav_bad = 0;
+        if(pc.meta.G_const > 0.0 && pc.open_dt_phys > 0.0) {
+            const double dt_el_g = std::max(0.0, (double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval);
+            const double xc1_g[3] = {
+                pc.meta.x_com[0] + pc.meta.v_com[0] * dt_el_g + 0.5 * pc.meta.a_com[0] * dt_el_g * dt_el_g,
+                pc.meta.x_com[1] + pc.meta.v_com[1] * dt_el_g + 0.5 * pc.meta.a_com[1] * dt_el_g * dt_el_g,
+                pc.meta.x_com[2] + pc.meta.v_com[2] * dt_el_g + 0.5 * pc.meta.a_com[2] * dt_el_g * dt_el_g
+            };
+            const double vc1_g[3] = {
+                pc.meta.v_com[0] + pc.meta.a_com[0] * dt_el_g,
+                pc.meta.v_com[1] + pc.meta.a_com[1] * dt_el_g,
+                pc.meta.v_com[2] + pc.meta.a_com[2] * dt_el_g
+            };
+            const int close_g_cap = cf_allow_full_grid_rebuild()
+                                  ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
+            if(!cf_certify_exterior_gravity_bound(xc1_g, vc1_g, pc.meta.a_com, pc.meta.r_cut,
+                                                  pc.open_M_tot, pc.meta.G_const, pc.open_dt_phys,
+                                                  std::max(1.0e-6, pc.open_v_char), /*v_tol_frac=*/0.05,
+                                                  close_g_cap,
+                                                  pc.is_inflight.empty() ? nullptr : pc.is_inflight.data(),
+                                                  pc.is_inflight.size(), nullptr, 0.0)) {
+                glob_ext_grav_bad = 1;
+            }
+        }
+        const bool veto_commit = (glob_int_contact != 0) || (glob_ext_grav_bad != 0);
+        if(glob_ext_grav_bad && pc.mode == 1) {
+            pc.shadow_b_cap = (pc.last_b_cut > 2) ? (pc.last_b_cut - 1) : 2;
+        }
         bool committed = false;
         bool did_rec   = false;
         if(pc.mode == 1) {
-            if(glob_int_contact) {ml_deploy_signal_interrupt(pc.region_id, ML_DEPLOY_INT_HYDRO_FLUX);}
+            if(veto_commit) {
+                ml_deploy_signal_interrupt(pc.region_id,
+                    glob_int_contact ? ML_DEPLOY_INT_HYDRO_FLUX : ML_DEPLOY_INT_USER);
+            }
             uint64_t gint = 0ULL;
             const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
-                MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, /*finish_window=*/!glob_int_contact, &gint);
-            if(!glob_int_contact && po == ML_DEPLOY_POLL_COMMITTED) {pc.stat_committed++; committed = true;}
+                MPI_COMM_WORLD, pc.region_id, pc.open_txn_id, 0ULL, /*finish_window=*/!veto_commit, &gint);
+            if(!veto_commit && po == ML_DEPLOY_POLL_COMMITTED) {pc.stat_committed++; committed = true;}
             else if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                 cf_fatal_recovery_stop("ml_superstep:cf_close_mode1", "ml_superstep core-flow: fatal Engine 2 close");
             } else {
@@ -4093,7 +4274,7 @@ static void cf_close_due_windows(void)
                 pc.stat_rejected++;
             }
         } else {
-            int val_loc = (!glob_int_contact && cf_validate_members_match(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), &pc.proposed_out)) ? 1 : 0;
+            int val_loc = (!veto_commit && cf_validate_members_match(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), &pc.proposed_out)) ? 1 : 0;
             int val_all = 0;
             MPI_Allreduce(&val_loc, &val_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             if(val_all && cf_ad_apply_scratch(&pc, pc.member_keys.data(), (int)pc.member_keys.size(), nullptr, 0u, nullptr)) {
