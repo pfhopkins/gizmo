@@ -941,50 +941,82 @@ static bool ss_compute_exact_interior_self_grav_w(const double *x_loc, const dou
                                                   const double *h_loc, const uint8_t *t_loc, int n_local,
                                                   std::vector<double> &w_out)
 {
+#if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF)
+    (void)x_loc; (void)m_loc; (void)h_loc; (void)t_loc;
+    int a0_loc = 1, a0_all = 0;
+    try {w_out.assign((size_t)std::max(0, n_local), 0.0);} catch(...) {a0_loc = 0;}
+    MPI_Allreduce(&a0_loc, &a0_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    return (a0_all != 0);
+#else
     int n_tasks = 1, my_rank = 0;
     MPI_Comm_size(MPI_COMM_WORLD, &n_tasks);
     MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
-    std::vector<int> counts((size_t)n_tasks, 0), displs((size_t)n_tasks, 0);
+    std::vector<int> counts, displs;
+    int a1_loc = 1;
+    try {
+        counts.assign((size_t)n_tasks, 0);
+        displs.assign((size_t)n_tasks, 0);
+        w_out.assign((size_t)std::max(0, n_local), 0.0);
+    } catch(...) {a1_loc = 0;}
+    int a1_all = 0;
+    MPI_Allreduce(&a1_loc, &a1_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!a1_all) {return false;}
+
     MPI_Allgather(&n_local, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
     int n_all = 0;
     for(int r = 0; r < n_tasks; r++) {
         displs[(size_t)r] = n_all;
         n_all += counts[(size_t)r];
     }
-    w_out.assign((size_t)n_local, 0.0);
     if(n_all > ML_SS_MAX_EXACT_SELFGRAV_COHORT) {return false;} /* P1-3 fail-closed cohort bound */
     if(n_all <= 1) {return true;}
 
-    std::vector<double> send6((size_t)n_local * 6u, 0.0);
-    for(int k = 0; k < n_local; k++) {
-        send6[6u * (size_t)k + 0u] = x_loc[3u * (size_t)k + 0u];
-        send6[6u * (size_t)k + 1u] = x_loc[3u * (size_t)k + 1u];
-        send6[6u * (size_t)k + 2u] = x_loc[3u * (size_t)k + 2u];
-        send6[6u * (size_t)k + 3u] = m_loc[k];
-        send6[6u * (size_t)k + 4u] = h_loc[k];
-        send6[6u * (size_t)k + 5u] = t_loc ? (double)t_loc[k] : 0.0;
-    }
-    std::vector<int> rc6((size_t)n_tasks, 0), rd6((size_t)n_tasks, 0);
-    for(int r = 0; r < n_tasks; r++) {rc6[(size_t)r] = counts[(size_t)r] * 6; rd6[(size_t)r] = displs[(size_t)r] * 6;}
-    std::vector<double> all6((size_t)n_all * 6u, 0.0);
+    std::vector<double> send6, all6;
+    std::vector<int> rc6, rd6;
+    int a2_loc = 1;
+    try {
+        send6.assign((size_t)n_local * 6u, 0.0);
+        for(int k = 0; k < n_local; k++) {
+            send6[6u * (size_t)k + 0u] = x_loc[3u * (size_t)k + 0u];
+            send6[6u * (size_t)k + 1u] = x_loc[3u * (size_t)k + 1u];
+            send6[6u * (size_t)k + 2u] = x_loc[3u * (size_t)k + 2u];
+            send6[6u * (size_t)k + 3u] = m_loc[k];
+            send6[6u * (size_t)k + 4u] = h_loc[k];
+            send6[6u * (size_t)k + 5u] = t_loc ? (double)t_loc[k] : 0.0;
+        }
+        rc6.assign((size_t)n_tasks, 0);
+        rd6.assign((size_t)n_tasks, 0);
+        for(int r = 0; r < n_tasks; r++) {rc6[(size_t)r] = counts[(size_t)r] * 6; rd6[(size_t)r] = displs[(size_t)r] * 6;}
+        all6.assign((size_t)n_all * 6u, 0.0);
+    } catch(...) {a2_loc = 0;}
+    int a2_all = 0;
+    MPI_Allreduce(&a2_loc, &a2_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!a2_all) {return false;}
+
     MPI_Allgatherv(send6.empty() ? nullptr : send6.data(), n_local * 6, MPI_DOUBLE,
                    all6.data(), rc6.data(), rd6.data(), MPI_DOUBLE, MPI_COMM_WORLD);
 
+    int dev_loc = 1;
     if(n_local > 0) {
-        Kokkos::DefaultExecutionSpace exec;
-        Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_all("ml_ss_sg_all", n_all);
-        Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_w("ml_ss_sg_w", n_local);
-        auto h_all = Kokkos::create_mirror_view(d_all);
-        for(int j = 0; j < n_all; j++) {
-            for(int q = 0; q < 6; q++) {h_all(j, q) = all6[6u * (size_t)j + (size_t)q];}
-        }
-        Kokkos::deep_copy(exec, d_all, h_all);
-        ml_ss_launch_interior_self_grav_pot_kernel(exec, d_all, d_w, n_all, displs[(size_t)my_rank], n_local, (double)All.G);
-        auto h_w = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_w);
-        exec.fence();
-        for(int k = 0; k < n_local; k++) {w_out[(size_t)k] = h_w(k);}
+        try {
+            Kokkos::DefaultExecutionSpace exec;
+            Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_all("ml_ss_sg_all", n_all);
+            Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_w("ml_ss_sg_w", n_local);
+            auto h_all = Kokkos::create_mirror_view(d_all);
+            for(int j = 0; j < n_all; j++) {
+                for(int q = 0; q < 6; q++) {h_all(j, q) = all6[6u * (size_t)j + (size_t)q];}
+            }
+            Kokkos::deep_copy(exec, d_all, h_all);
+            ml_ss_launch_interior_self_grav_pot_kernel(exec, d_all, d_w, n_all, displs[(size_t)my_rank], n_local, (double)All.G);
+            auto h_w = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_w);
+            exec.fence();
+            for(int k = 0; k < n_local; k++) {w_out[(size_t)k] = h_w(k);}
+        } catch(...) {dev_loc = 0;}
     }
-    return true;
+    int dev_all = 0;
+    MPI_Allreduce(&dev_loc, &dev_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    return (dev_all != 0);
+#endif
 }
 
 /* Unified collective candidate conservation projection for BOTH Endpoint Commit (from_props=true)
@@ -1031,12 +1063,24 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         return false;
     }
 
-    std::vector<double> m_arr(n_local, 0.0), h0_arr(n_local, 0.0), h1_arr(n_local, 0.0);
-    std::vector<double> u0_arr(n_local, 0.0), u1_arr(n_local, 0.0);
-    std::vector<double> w0_arr(n_local, 0.0), w1_arr(n_local, 0.0), duc_arr(n_local, 0.0);
-    std::vector<uint8_t> g_arr(n_local, 0u), bh_arr(n_local, 0u), pt_arr(n_local, 0u);
-    std::vector<double> x0_flat(n_local * 3u, 0.0), v0_flat(n_local * 3u, 0.0);
-    std::vector<double> x1_flat(n_local * 3u, 0.0), v1_flat(n_local * 3u, 0.0);
+    std::vector<double> m_arr, h0_arr, h1_arr;
+    std::vector<double> u0_arr, u1_arr;
+    std::vector<double> w0_arr, w1_arr, duc_arr;
+    std::vector<uint8_t> g_arr, bh_arr, pt_arr;
+    std::vector<double> x0_flat, v0_flat;
+    std::vector<double> x1_flat, v1_flat;
+    int pa_loc = 1;
+    try {
+        m_arr.assign(n_local, 0.0);   h0_arr.assign(n_local, 0.0);  h1_arr.assign(n_local, 0.0);
+        u0_arr.assign(n_local, 0.0);  u1_arr.assign(n_local, 0.0);
+        w0_arr.assign(n_local, 0.0);  w1_arr.assign(n_local, 0.0);  duc_arr.assign(n_local, 0.0);
+        g_arr.assign(n_local, 0u);    bh_arr.assign(n_local, 0u);   pt_arr.assign(n_local, 0u);
+        x0_flat.assign(n_local * 3u, 0.0); v0_flat.assign(n_local * 3u, 0.0);
+        x1_flat.assign(n_local * 3u, 0.0); v1_flat.assign(n_local * 3u, 0.0);
+    } catch(...) {pa_loc = 0;}
+    int pa_all = 0;
+    MPI_Allreduce(&pa_loc, &pa_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!pa_all) {return false;}
 
     for(size_t k = 0; k < n_local; k++) {
         const MlSsMemberSnap &sn = c->open_snaps_local[k];
@@ -7212,24 +7256,32 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
                 if(l_tg0.active) {(void)ml_engine_release_lease_raw(l_tg0, fg_exec_p);}
                 return false;
             }
-            Kokkos::deep_copy(exec, d_sums, 0.0);
-            Kokkos::deep_copy(exec, d_sub_j, 0.0);
-            Kokkos::deep_copy(exec, d_need, 0);
-            if(n_other > 0) {
-                ml_ss_launch_neural_anchor_knots_kernel(
-                    exec, d_mem, d_sums, d_sub_j, M_grid, d_need, n_other, dt_w, All.G, h_bh,
-                    r0_bh[0], r0_bh[1], r0_bh[2], v0_bh[0], v0_bh[1], v0_bh[2],
-                    g_ss_ctx.open_sp, sh_g, l_tg0.arch, l_tg0.dev_params,
-                    has_gas_p ? g_ss_ctx.open_gas_sp : g_ss_ctx.open_sp, has_gas_p ? sh_f : sh_g,
-                    has_gas_p ? l_tg1.arch : l_tg0.arch, has_gas_p ? l_tg1.dev_params : l_tg0.dev_params,
-                    has_gas_p);
+            int run_loc = 1;
+            try {
+                Kokkos::deep_copy(exec, d_sums, 0.0);
+                Kokkos::deep_copy(exec, d_sub_j, 0.0);
+                Kokkos::deep_copy(exec, d_need, 0);
+                if(n_other > 0) {
+                    ml_ss_launch_neural_anchor_knots_kernel(
+                        exec, d_mem, d_sums, d_sub_j, M_grid, d_need, n_other, dt_w, All.G, h_bh,
+                        r0_bh[0], r0_bh[1], r0_bh[2], v0_bh[0], v0_bh[1], v0_bh[2],
+                        g_ss_ctx.open_sp, sh_g, l_tg0.arch, l_tg0.dev_params,
+                        has_gas_p ? g_ss_ctx.open_gas_sp : g_ss_ctx.open_sp, has_gas_p ? sh_f : sh_g,
+                        has_gas_p ? l_tg1.arch : l_tg0.arch, has_gas_p ? l_tg1.dev_params : l_tg0.dev_params,
+                        has_gas_p);
+                }
+                Kokkos::deep_copy(exec, h_sums, d_sums);
+                Kokkos::deep_copy(exec, h_sub_j, d_sub_j);
+                Kokkos::deep_copy(exec, h_need, d_need);
+                exec.fence();
+            } catch(...) {
+                run_loc = 0;
             }
-            Kokkos::deep_copy(exec, h_sums, d_sums);
-            Kokkos::deep_copy(exec, h_sub_j, d_sub_j);
-            Kokkos::deep_copy(exec, h_need, d_need);
-            exec.fence();
             if(l_tg1.active) {(void)ml_engine_release_lease_raw(l_tg1, fg_exec_p);}
             if(l_tg0.active) {(void)ml_engine_release_lease_raw(l_tg0, fg_exec_p);}
+            int run_all = 0;
+            MPI_Allreduce(&run_loc, &run_all, 1, MPI_INT, MPI_LAND, comm);
+            if(!run_all) {return false;}
 
             int loc_nk = h_need(0), glob_nk = 0;
             MPI_Allreduce(&loc_nk, &glob_nk, 1, MPI_INT, MPI_SUM, comm);
@@ -8592,24 +8644,29 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
 
     if(g_ss_ctx.window_has_gas) {
+        auto rollback_pre_open_t0 = [&](const char *tag, const char *msg) {
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
-        auto rollback_pre_open_rt = [&]() {
             g_ss_ctx.open_rt_res = MlRtWindowResult{};
+#endif
             g_ss_ctx.open_ti_beg = (int64_t)All.Ti_Current;
             g_ss_ctx.e2_commit_point_of_no_return = 0;
             ml_deploy_signal_interrupt(rid, ML_DEPLOY_INT_USER);
-            uint64_t gint_rt = 0ULL;
-            const MlDeployPollOutcome po_rt = ml_deploy_poll_interrupt_or_commit(
-                MPI_COMM_WORLD, rid, txn_id, 0ULL, /*finish_window=*/false, &gint_rt);
+            uint64_t gint_rb = 0ULL;
+            const MlDeployPollOutcome po_rb = ml_deploy_poll_interrupt_or_commit(
+                MPI_COMM_WORLD, rid, txn_id, 0ULL, /*finish_window=*/false, &gint_rb);
             abort_open_cleanup();
-            if(po_rt == ML_DEPLOY_POLL_FATAL_RECOVERY || po_rt == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
-                gizmo_request_controlled_stop(7891, "ml_superstep: fatal recovery in t0 pre-open RT veto",
-                                              __FILE__, __LINE__, __FUNCTION__);
-                gizmo_exit_bad_stop_if_requested("ml_superstep:pre_open_rt");
+            if(po_rb == ML_DEPLOY_POLL_FATAL_RECOVERY || po_rb == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+                gizmo_request_controlled_stop(7891, msg, __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested(tag);
                 return;
             }
             g_ss_ctx.stat_ood_vetoes++;
         };
+#if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+        auto rollback_pre_open_rt = [&]() {
+            rollback_pre_open_t0("ml_superstep:pre_open_rt", "ml_superstep: fatal recovery in t0 pre-open RT veto");
+        };
+#if !defined(SELFGRAVITY_OFF) && !defined(RT_SELFGRAVITY_OFF)
         /* Collective 2nd-order symplectic Velocity-Verlet self-gravity kick correction for
          * window_rt_subhydro: updates v1 += 0.5 * (a_grav_core(x1) - a_grav_core(x0)) * dt_phys
          * on GPU via Kokkos::parallel_for (< 0.2 ms, identical across 1 & N MPI ranks!) so
@@ -8671,58 +8728,66 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     MPI_Allgatherv(loc_w.empty() ? nullptr : loc_w.data(), my_b, MPI_BYTE,
                                    all_w.data(), rcnts.data(), rdispls.data(), MPI_BYTE, MPI_COMM_WORLD);
                 }
+                int run_rtg_loc = 1;
                 if(n_loc > 0) {
-                    const int my_off = rdispls[(size_t)rk] / (int)sizeof(RtGravWire);
-                    for(int j = 0; j < n_all; j++) {
-                        h_w(j, 0) = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
-                        h_w(j, 3) = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
-                        h_w(j, 6) = all_w[(size_t)j].m;     h_w(j, 7) = all_w[(size_t)j].h;
-                    }
-                    Kokkos::deep_copy(*fg_exec_p, d_w, h_w);
-                    const double G_val = All.G;
-                    const double hdt = 0.5 * dt_phys;
+                    try {
+                        const int my_off = rdispls[(size_t)rk] / (int)sizeof(RtGravWire);
+                        for(int j = 0; j < n_all; j++) {
+                            h_w(j, 0) = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
+                            h_w(j, 3) = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
+                            h_w(j, 6) = all_w[(size_t)j].m;     h_w(j, 7) = all_w[(size_t)j].h;
+                        }
+                        Kokkos::deep_copy(*fg_exec_p, d_w, h_w);
+                        const double G_val = All.G;
+                        const double hdt = 0.5 * dt_phys;
 #ifdef BOX_PERIODIC
-                    const double bx = (double)boxSize_X, by = (double)boxSize_Y, bz = (double)boxSize_Z;
+                        const double bx = (double)boxSize_X, by = (double)boxSize_Y, bz = (double)boxSize_Z;
 #else
-                    const double bx = 0.0, by = 0.0, bz = 0.0;
+                        const double bx = 0.0, by = 0.0, bz = 0.0;
 #endif
-                    Kokkos::parallel_for("ml_ss_rt_verlet_grav",
-                        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(*fg_exec_p, 0, n_loc),
-                        KOKKOS_LAMBDA(const int k) {
-                            const int ig = my_off + k;
-                            const double x0i = d_w(ig, 0), y0i = d_w(ig, 1), z0i = d_w(ig, 2);
-                            const double x1i = d_w(ig, 3), y1i = d_w(ig, 4), z1i = d_w(ig, 5);
-                            const double hi  = d_w(ig, 7);
-                            double dax = 0.0, day = 0.0, daz = 0.0;
-                            for(int j = 0; j < n_all; j++) {
-                                if(j == ig) {continue;}
-                                const double mj = d_w(j, 6);
-                                const double hij = (hi > d_w(j, 7)) ? hi : d_w(j, 7);
-                                const double eps2 = (0.357 * hij) * (0.357 * hij);
-                                double dx0 = d_w(j, 0) - x0i, dy0 = d_w(j, 1) - y0i, dz0 = d_w(j, 2) - z0i;
-                                double dx1 = d_w(j, 3) - x1i, dy1 = d_w(j, 4) - y1i, dz1 = d_w(j, 5) - z1i;
-                                if(bx > 0.0) {
-                                    if(dx0 >  0.5 * bx) dx0 -= bx; else if(dx0 < -0.5 * bx) dx0 += bx;
-                                    if(dy0 >  0.5 * by) dy0 -= by; else if(dy0 < -0.5 * by) dy0 += by;
-                                    if(dz0 >  0.5 * bz) dz0 -= bz; else if(dz0 < -0.5 * bz) dz0 += bz;
-                                    if(dx1 >  0.5 * bx) dx1 -= bx; else if(dx1 < -0.5 * bx) dx1 += bx;
-                                    if(dy1 >  0.5 * by) dy1 -= by; else if(dy1 < -0.5 * by) dy1 += by;
-                                    if(dz1 >  0.5 * bz) dz1 -= bz; else if(dz1 < -0.5 * bz) dz1 += bz;
+                        Kokkos::parallel_for("ml_ss_rt_verlet_grav",
+                            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(*fg_exec_p, 0, n_loc),
+                            KOKKOS_LAMBDA(const int k) {
+                                const int ig = my_off + k;
+                                const double x0i = d_w(ig, 0), y0i = d_w(ig, 1), z0i = d_w(ig, 2);
+                                const double x1i = d_w(ig, 3), y1i = d_w(ig, 4), z1i = d_w(ig, 5);
+                                const double hi  = d_w(ig, 7);
+                                double dax = 0.0, day = 0.0, daz = 0.0;
+                                for(int j = 0; j < n_all; j++) {
+                                    if(j == ig) {continue;}
+                                    const double mj = d_w(j, 6);
+                                    const double hij = (hi > d_w(j, 7)) ? hi : d_w(j, 7);
+                                    const double eps2 = (0.357 * hij) * (0.357 * hij);
+                                    double dx0 = d_w(j, 0) - x0i, dy0 = d_w(j, 1) - y0i, dz0 = d_w(j, 2) - z0i;
+                                    double dx1 = d_w(j, 3) - x1i, dy1 = d_w(j, 4) - y1i, dz1 = d_w(j, 5) - z1i;
+                                    if(bx > 0.0) {
+                                        if(dx0 >  0.5 * bx) dx0 -= bx; else if(dx0 < -0.5 * bx) dx0 += bx;
+                                        if(dy0 >  0.5 * by) dy0 -= by; else if(dy0 < -0.5 * by) dy0 += by;
+                                        if(dz0 >  0.5 * bz) dz0 -= bz; else if(dz0 < -0.5 * bz) dz0 += bz;
+                                        if(dx1 >  0.5 * bx) dx1 -= bx; else if(dx1 < -0.5 * bx) dx1 += bx;
+                                        if(dy1 >  0.5 * by) dy1 -= by; else if(dy1 < -0.5 * by) dy1 += by;
+                                        if(dz1 >  0.5 * bz) dz1 -= bz; else if(dz1 < -0.5 * bz) dz1 += bz;
+                                    }
+                                    const double r0_2 = dx0*dx0 + dy0*dy0 + dz0*dz0 + eps2;
+                                    const double r1_2 = dx1*dx1 + dy1*dy1 + dz1*dz1 + eps2;
+                                    const double f0 = mj / (r0_2 * sqrt(r0_2));
+                                    const double f1 = mj / (r1_2 * sqrt(r1_2));
+                                    dax += f1 * dx1 - f0 * dx0;
+                                    day += f1 * dy1 - f0 * dy0;
+                                    daz += f1 * dz1 - f0 * dz0;
                                 }
-                                const double r0_2 = dx0*dx0 + dy0*dy0 + dz0*dz0 + eps2;
-                                const double r1_2 = dx1*dx1 + dy1*dy1 + dz1*dz1 + eps2;
-                                const double f0 = mj / (r0_2 * sqrt(r0_2));
-                                const double f1 = mj / (r1_2 * sqrt(r1_2));
-                                dax += f1 * dx1 - f0 * dx0;
-                                day += f1 * dy1 - f0 * dy0;
-                                daz += f1 * dz1 - f0 * dz0;
-                            }
-                            d_dv(k, 0) = hdt * G_val * dax;
-                            d_dv(k, 1) = hdt * G_val * day;
-                            d_dv(k, 2) = hdt * G_val * daz;
-                        });
-                    Kokkos::deep_copy(*fg_exec_p, h_dv, d_dv);
-                    fg_exec_p->fence();
+                                d_dv(k, 0) = hdt * G_val * dax;
+                                d_dv(k, 1) = hdt * G_val * day;
+                                d_dv(k, 2) = hdt * G_val * daz;
+                            });
+                        Kokkos::deep_copy(*fg_exec_p, h_dv, d_dv);
+                        fg_exec_p->fence();
+                    } catch(...) {run_rtg_loc = 0;}
+                }
+                int run_rtg_all = 0;
+                MPI_Allreduce(&run_rtg_loc, &run_rtg_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                if(!run_rtg_all) {rollback_pre_open_rt(); return;}
+                if(n_loc > 0) {
                     for(int k = 0; k < n_loc; k++) {
                         for(int d = 0; d < 3; d++) {
                             if(std::isfinite(h_dv(k, d))) {
@@ -8733,6 +8798,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 }
             }
         }
+#endif
         /* Stage 4.3: Pre-projection collective multi-group M1 RT + coupled thermochemistry solve!
          * Runs BEFORE Engine 2 energy/momentum projection so coupled RT heating/cooling and RP
          * momentum enter the conservation projection cleanly, and any fail-closed cap/source/cut
@@ -8807,7 +8873,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
          * gas candidate satisfies the 2% energy and above-floor slack contracts. If infeasible (e.g.,
          * post-flyby shock or Jeans-collapsed clump), cleanly rolls back at t_0 (dt_el == 0 -> bitwise
          * restore, zero KDK!) and runs natively with ood_veto++! */
-        const std::vector<MlSsMemberProp> saved_props = g_ss_ctx.open_props_local;
+        std::vector<MlSsMemberProp> saved_props;
+        int sp_loc = 1;
+        try {saved_props = g_ss_ctx.open_props_local;} catch(...) {sp_loc = 0;}
+        int sp_all = 0;
+        MPI_Allreduce(&sp_loc, &sp_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!sp_all) {
+            rollback_pre_open_t0("ml_superstep:pre_open_cons_alloc",
+                                 "ml_superstep: fatal recovery in t0 pre-open conservation staging");
+            return;
+        }
         const double x_c1_pre[3] = {
             x_com[0] + v_com[0] * dt_phys,
             x_com[1] + v_com[1] * dt_phys,
@@ -8819,22 +8894,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         sh_pre.any_nonzero = sh_pre.mp_has_quad;
         const bool ok_pre_cons = ss_project_collective_conservation(
             &g_ss_ctx, /*from_props=*/true, x_c1_pre, zero_p, 0.0, sh_pre);
-        g_ss_ctx.open_props_local = saved_props;
+        g_ss_ctx.open_props_local.swap(saved_props);
         if(!ok_pre_cons) {
-            g_ss_ctx.open_ti_beg = (int64_t)All.Ti_Current;
-            g_ss_ctx.e2_commit_point_of_no_return = 0;
-            ml_deploy_signal_interrupt(rid, ML_DEPLOY_INT_USER);
-            uint64_t gint_pre_c = 0ULL;
-            const MlDeployPollOutcome po_c = ml_deploy_poll_interrupt_or_commit(
-                MPI_COMM_WORLD, rid, txn_id, 0ULL, /*finish_window=*/false, &gint_pre_c);
-            abort_open_cleanup();
-            if(po_c == ML_DEPLOY_POLL_FATAL_RECOVERY || po_c == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
-                gizmo_request_controlled_stop(7891, "ml_superstep: fatal recovery in t0 pre-open conservation veto",
-                                              __FILE__, __LINE__, __FUNCTION__);
-                gizmo_exit_bad_stop_if_requested("ml_superstep:pre_open_cons");
-                return;
-            }
-            g_ss_ctx.stat_ood_vetoes++;
+            rollback_pre_open_t0("ml_superstep:pre_open_cons",
+                                 "ml_superstep: fatal recovery in t0 pre-open conservation veto");
             return;
         }
     }
