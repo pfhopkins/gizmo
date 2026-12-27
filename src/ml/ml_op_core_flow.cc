@@ -997,11 +997,12 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     GIZMO_GPU_ENSURE_ALL_FRESH();
 #endif
     const int sub_mult_eff = (sub_mult < 1) ? 1 : sub_mult;
-    /* Sub-step count scaled to local dynamical/Courant time; fail closed if dt_loc <= 0 or n_sub > cap */
+    /* Sub-step count scaled to local dynamical/Courant time; 4096 base / 8192 refined covers CoreFlow's
+     * entire <=12-bin (2^12 = 4096 local steps) admission ceiling for resolved interruption recovery. */
     const bool valid_dt = (dt_min_loc < 1.0e299 && dt_min_loc > 1.0e-30);
     const double req_sub_base = valid_dt ? std::ceil(dt_w / dt_min_loc) : 1.0e9;
     const double req_sub = req_sub_base * (double)sub_mult_eff;
-    if(!valid_dt || req_sub_base > 256.0 || req_sub > 512.0) {
+    if(!valid_dt || req_sub_base > 4096.0 || req_sub > 8192.0) {
         auto d_out_fail = ws.d_out;
         Kokkos::parallel_for("ml_cf_kdk_fail", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
             KOKKOS_LAMBDA(const int i) {MlCfMemberOut o{}; o.ok = 0; d_out_fail(i) = o;});

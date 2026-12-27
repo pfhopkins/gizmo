@@ -1752,7 +1752,9 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
                                                cb.headroom_recal_used, a_cand, rec_cap,
                                                pc.meta.has_gas != 0, pc.mode) == CF_ALPHA_OK;
         };
-        /* Try Mode 2 KDK at 1x, then 2x/4x refinement if needed to fit remaining collisionless headroom */
+        /* Try Mode 2 2nd-order Heun-KDK at 1x, then 2x/4x refinement (up to 4096 base / 8192 refined
+         * substeps, covering the entire admitted <=12-bin window!). Never commit an unvalidated
+         * saturated Mode 3 predictor on recovery failure — fail closed via cf_fatal_recovery_stop! */
         const int mults[3] = {1, 2, 4};
         for(int mi = 0; mi < 3; mi++) {
             std::vector<MlCfMemberOut> cand_out((size_t)n_local);
@@ -1772,23 +1774,6 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
                 }
             } else if(!has_cb) {
                 break;
-            }
-        }
-        if(!prop_rec_ok) {
-            std::vector<MlCfMemberOut> cand_m3((size_t)n_local);
-            double a_m3 = 0.0;
-            if(ml_op_core_flow_propose_collective(
-                   MPI_COMM_WORLD, /*mode=*/3, pc.meta, dt_el,
-                   pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
-                   pc.meta.has_gas ? rec_ub.data() : nullptr,
-                   pc.meta.has_gas ? rec_duc.data() : nullptr,
-                   cand_m3.empty() ? nullptr : cand_m3.data(), &ev_dummy, &a_m3)) {
-                MPI_Bcast(&a_m3, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-                if(fits_cb(a_m3)) {
-                    rec_out     = std::move(cand_m3);
-                    alpha_rec   = a_m3;
-                    prop_rec_ok = true;
-                }
             }
         }
     }
@@ -2807,6 +2792,16 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #endif
 #if defined(COOLING) && defined(GALSF_FB_TURNOFF_COOLING)
                     if(CellP[idx].DelayTimeCoolingSNe > 0) {loc_dil_bad = 1; break;}
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+                    /* Hydrodynamically decoupled wind cells (hydro_toplevel.cc:365) have native hydro
+                     * accelerations & thermal work zeroed; decline cohorts containing them. */
+                    if(CellP[idx].DelayTime > 0) {loc_dil_bad = 1; break;}
+#endif
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_HIIHEATING)
+                    /* Active or just-recombined FIRE HII heating clocks (cooling.cc:2269,2593) advance
+                     * inside native cooling; keep affected cells on native stepping. */
+                    if(CellP[idx].DelayTimeHII != 0) {loc_dil_bad = 1; break;}
 #endif
                 }
             }
@@ -4658,14 +4653,6 @@ static void cf_stage_for_snapshot_write(void)
                 pc.meta.has_gas ? st_ub.data() : nullptr,
                 pc.meta.has_gas ? st_duc.data() : nullptr,
                 st_out.empty() ? nullptr : st_out.data(), &ev_dummy);
-            if(!ok_st && cool_all != 0) {
-                ok_st = ml_op_core_flow_propose_collective(
-                    MPI_COMM_WORLD, /*mode=*/3, pc.meta, dt_el,
-                    pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
-                    pc.meta.has_gas ? st_ub.data() : nullptr,
-                    pc.meta.has_gas ? st_duc.data() : nullptr,
-                    st_out.empty() ? nullptr : st_out.data(), &ev_dummy);
-            }
             int st_loc = (ok_st && cf_validate_members_match(&pc, pc.member_keys.data(), n_local, &st_out)) ? 1 : 0;
             int st_all = 0;
             MPI_Allreduce(&st_loc, &st_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
