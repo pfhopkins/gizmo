@@ -523,9 +523,9 @@ void run(void)
             }
             /* Reclaim deferred GPU frees strictly at this synchronized step boundary (never in hot poll hooks). */
             ml_engine_drain_deferred_frees_safe();
-#if defined(GRAVITY_DEEP_ORBIT) || defined(ML_SUPERSTEP)
-            /* Bounded CPU/OpenMP training entry point outside the foreground idle hooks for Deep Orbit
-             * and ML_SUPERSTEP builds; returns at once on GPU builds where idle hooks do this work. */
+#if defined(GRAVITY_DEEP_ORBIT) || defined(ML_SUPERSTEP) || defined(COOLING)
+            /* Bounded CPU/OpenMP training entry point outside the foreground idle hooks for Deep Orbit,
+             * ML_SUPERSTEP, and standalone ML cooling builds; returns at once on GPU builds (or empty queue). */
             (void)ml_engine_step_cpu_bounded();
 #endif
         }
@@ -936,6 +936,10 @@ void run(void)
             }
             MPI_Bcast(&need_drain, 1, MPI_INT, 0, MPI_COMM_WORLD);
             ml_superstep_set_drain_for_restart(need_drain != 0);
+        }
+        else
+        {
+            ml_superstep_set_drain_for_restart(false);
         }
 #endif
         int stopflag = 0;
