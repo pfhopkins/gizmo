@@ -1977,6 +1977,18 @@ struct CfSpatialGrid {
     std::vector<int> cell;
     std::vector<CfPendingEventSphere> pending_ev_spheres;
 
+    void invalidate(void) noexcept
+    {
+        force_rebuild  = true;
+        built_n        = -1;
+        last_sync_step = -1;
+        head.clear();
+        prev.clear();
+        next.clear();
+        cell.clear();
+        pending_ev_spheres.clear();
+    }
+
     inline int cell_of_pos(double x, double y, double z) const
     {
         if(!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {return 0;}
@@ -2157,6 +2169,11 @@ struct CfSpatialGrid {
         return true;
     }
 
+    double drift_at_extra_dt(double extra_dt) const
+    {
+        return current_max_drift() + v_max_loc * std::max(0.0, extra_dt);
+    }
+
     bool is_valid_for_query(uint64_t topo_ep) const
     {
         return !force_rebuild &&
@@ -2240,31 +2257,37 @@ static inline bool cf_allow_full_grid_rebuild(void)
     return (GlobNumForceUpdate >= thresh);
 }
 
+enum CfExtGravCert {
+    CF_EXT_GRAV_OK        = 0,
+    CF_EXT_GRAV_UNCERTAIN = 1,
+    CF_EXT_GRAV_VIOLATED  = 2
+};
+
 /* Rigorous exterior-gravity impulse & close-approach certification (used at BOTH window opening
  * and pre-commit closing!). Bounds the omitted impulse 0.5 * |a_ext(t1) - a_ext(t0)| * dt_w from
  * holding opening exterior gravity fixed across [t0, t1], combining exact near-field per-particle
  * drift/tide bounds (via CfSpatialGrid) with a rigorous global far-field remainder mass bound.
- * Zero-exterior-mass (isolated pocket) certification runs BEFORE spatial-grid validity so an
- * isolated translating pocket NEVER spuriously fails on grid drift expiry; at closing (is_closing),
- * an expired or topology-invalidated grid is refreshed collectively so a valid window is never
- * falsely aborted while genuine mid-window exterior perturbers still fail closed! */
-static bool cf_certify_exterior_gravity_bound(const double xc[3], const double vc[3], const double ac[3],
-                                              double r_cut, long long n_pock_tot, double M_pock,
-                                              double G_const, double dt_w,
-                                              double v_char, double h_pock_soft_min, double h_pock_soft_max,
-                                              double v_tol_frac, int visit_cap, bool is_closing,
-                                              const uint8_t *excl_mask, size_t excl_mask_n,
-                                              const double *excl_seed_ctr, double excl_seed_r)
+ * Pocket softening bounds h_pock_soft_min/max MUST be in native kernel-radius units matching
+ * ForceSoftening_KernelRadius(j). Zero-exterior-mass (isolated pocket) certification runs BEFORE
+ * spatial-grid validity; sparse steps strictly honor cf_allow_full_grid_rebuild() and visit_cap,
+ * distinguishing CF_EXT_GRAV_UNCERTAIN (grid stale / truncated) from CF_EXT_GRAV_VIOLATED! */
+static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const double vc[3], const double ac[3],
+                                                       double r_cut, long long n_pock_tot, double M_pock,
+                                                       double G_const, double dt_w,
+                                                       double v_char, double h_pock_soft_min, double h_pock_soft_max,
+                                                       double v_tol_frac, int visit_cap, bool is_closing,
+                                                       const uint8_t *excl_mask, size_t excl_mask_n,
+                                                       const double *excl_seed_ctr, double excl_seed_r)
 {
 #if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF) || defined(GIZMO_ML_STANDALONE_TEST)
     (void)xc; (void)vc; (void)ac; (void)r_cut; (void)n_pock_tot; (void)M_pock; (void)G_const; (void)dt_w;
     (void)v_char; (void)h_pock_soft_min; (void)h_pock_soft_max; (void)v_tol_frac; (void)visit_cap;
     (void)is_closing; (void)excl_mask; (void)excl_mask_n; (void)excl_seed_ctr; (void)excl_seed_r;
-    return true;
+    return CF_EXT_GRAV_OK;
 #else
-    if(!(G_const > 0.0) || !(dt_w > 0.0)) {return true;}
+    if(!(G_const > 0.0) || !(dt_w > 0.0)) {return CF_EXT_GRAV_OK;}
     /* 1. Exact O(1) isolated-pocket short-circuit (independent of CfSpatialGrid validity/expiry): */
-    if(n_pock_tot >= All.TotNumPart) {return true;}
+    if(n_pock_tot >= All.TotNumPart) {return CF_EXT_GRAV_OK;}
 
     long long dc_g = 0, rr_g = 0;
     ghost_exchange_topology_stamp(&dc_g, &rr_g);
@@ -2279,24 +2302,31 @@ static bool cf_certify_exterior_gravity_bound(const double xc[3], const double v
     if(mfresh_all) {
         double m_chk_loc = g_cf_spatial_grid.m_tot_loc, m_chk_glob = 0.0;
         MPI_Allreduce(&m_chk_loc, &m_chk_glob, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        if(m_chk_glob <= M_pock * (1.0 + 1.0e-12)) {return true;} /* zero exterior mass */
+        if(m_chk_glob <= M_pock * (1.0 + 1.0e-12)) {return CF_EXT_GRAV_OK;} /* zero exterior mass */
     }
 
-    int vgrid_loc = g_cf_spatial_grid.is_valid_for_query(topo_g) ? 1 : 0, vgrid_all = 0;
+    int vgrid_loc = g_cf_spatial_grid.is_valid_for_query(topo_g) ? 1 : 0;
+    if(!is_closing && vgrid_loc) {
+        /* At opening, require grid drift validity to remain intact through t_open + dt_w! */
+        if(!(g_cf_spatial_grid.drift_at_extra_dt(dt_w) <= g_cf_spatial_grid.cell_w_min)) {vgrid_loc = 0;}
+    }
+    int vgrid_all = 0;
     MPI_Allreduce(&vgrid_loc, &vgrid_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!vgrid_all) {
-        if(!is_closing) {return false;}
-        /* At window closing, refresh an expired or topology-changed spatial grid collectively so a
-         * valid pocket is NEVER spuriously aborted by drift expiry or mid-window domain_Decomposition! */
+        if(!is_closing || !cf_allow_full_grid_rebuild()) {return CF_EXT_GRAV_UNCERTAIN;}
+        /* Full-rebuild-eligible closing step only: refresh spatial grid collectively (respecting sparse bound!). */
         int reb_loc = 0, reb_all = 0;
         try {
             reb_loc = g_cf_spatial_grid.sync_active(topo_g, (int)ActiveParticleList.size(), /*allow_full_rebuild=*/true) ? 1 : 0;
-        } catch(...) {reb_loc = 0;}
+        } catch(...) {
+            g_cf_spatial_grid.invalidate();
+            reb_loc = 0;
+        }
         MPI_Allreduce(&reb_loc, &reb_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-        if(!reb_all) {return false;}
+        if(!reb_all) {return CF_EXT_GRAV_UNCERTAIN;}
         vgrid_loc = g_cf_spatial_grid.is_valid_for_query(topo_g) ? 1 : 0;
         MPI_Allreduce(&vgrid_loc, &vgrid_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-        if(!vgrid_all) {return false;}
+        if(!vgrid_all) {return CF_EXT_GRAV_UNCERTAIN;}
     }
 
     double loc_va[2] = {g_cf_spatial_grid.v_max_loc, g_cf_spatial_grid.a_max_loc};
@@ -2311,7 +2341,7 @@ static bool cf_certify_exterior_gravity_bound(const double xc[3], const double v
     double m_dom_loc = g_cf_spatial_grid.m_tot_loc, m_dom_glob = 0.0;
     MPI_Allreduce(loc_va, glob_va, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     MPI_Allreduce(&m_dom_loc, &m_dom_glob, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    if(m_dom_glob <= M_pock * (1.0 + 1.0e-12)) {return true;} /* isolated pocket: zero exterior mass */
+    if(m_dom_glob <= M_pock * (1.0 + 1.0e-12)) {return CF_EXT_GRAV_OK;} /* isolated pocket: zero exterior mass */
 
     const double v_com_mag = std::sqrt(vc[0]*vc[0] + vc[1]*vc[1] + vc[2]*vc[2]);
     const double a_com_mag = std::sqrt(ac[0]*ac[0] + ac[1]*ac[1] + ac[2]*ac[2]);
@@ -2373,7 +2403,8 @@ static bool cf_certify_exterior_gravity_bound(const double xc[3], const double v
     });
     int loc_bad[2] = {pen_loc, trunc_loc ? 1 : 0}, glob_bad[2] = {0, 0};
     MPI_Allreduce(loc_bad, glob_bad, 2, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
-    if(glob_bad[0] != 0 || glob_bad[1] != 0) {return false;}
+    if(glob_bad[0] != 0) {return CF_EXT_GRAV_VIOLATED;}
+    if(glob_bad[1] != 0) {return CF_EXT_GRAV_UNCERTAIN;}
 
     double glob_sum[2] = {0.0, 0.0};
     MPI_Allreduce(loc_sum, glob_sum, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -2381,7 +2412,8 @@ static bool cf_certify_exterior_gravity_bound(const double xc[3], const double v
     const double d_far = std::max(0.5 * r_cut, R_scan - r_cut - dr_dom);
     const double da_far = (M_rem > 0.0) ? (2.0 * G_const * M_rem * (dr_dom + dr_in) / (d_far * d_far * d_far)) : 0.0;
     const double dv_ext_bound = 0.5 * (glob_sum[1] + da_far) * dt_w;
-    return std::isfinite(dv_ext_bound) && (dv_ext_bound <= v_tol_frac * v_char);
+    return (std::isfinite(dv_ext_bound) && (dv_ext_bound <= v_tol_frac * v_char))
+               ? CF_EXT_GRAV_OK : CF_EXT_GRAV_VIOLATED;
 #endif
 }
 
@@ -2577,8 +2609,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     ghost_exchange_topology_stamp(&dc, &rr);
     const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
     const bool allow_full = cf_allow_full_grid_rebuild();
-    if(allow_full) {cf_presize_pocket_masks();}
-    const bool grid_ready_loc = g_cf_spatial_grid.sync_active(topo_ep, n_act, allow_full);
+    bool grid_ready_loc = false;
+    try {
+        if(allow_full) {cf_presize_pocket_masks();}
+        grid_ready_loc = g_cf_spatial_grid.sync_active(topo_ep, n_act, allow_full);
+    } catch(...) {
+        g_cf_spatial_grid.invalidate();
+        grid_ready_loc = false;
+    }
     int gr_loc = grid_ready_loc ? 1 : 0, gr_all = 0;
     MPI_Allreduce(&gr_loc, &gr_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
 
@@ -3236,9 +3274,19 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         const double v_char_open = std::max(1.0e-6, std::sqrt(v_sc_open * v_sc_open + v_grav_open * v_grav_open));
         double loc_hs_min = 1.0e30, loc_hs_max = 0.0, loc_renv = r_cut;
         for(const auto &ms : loc_states) {
-            if(ms.eps_grav > 0.0 && std::isfinite(ms.eps_grav)) {
-                if(ms.eps_grav < loc_hs_min) {loc_hs_min = ms.eps_grav;}
-                if(ms.eps_grav > loc_hs_max) {loc_hs_max = ms.eps_grav;}
+            /* Compute pocket softening bounds in native kernel-radius units matching ForceSoftening_KernelRadius(j),
+             * carrying a conservative window-evolution envelope for adaptive gas softening! */
+            const double hk_open = ml_cf_evolved_grav_soft_kernel(ms, 0.0);
+            if(hk_open > 0.0 && std::isfinite(hk_open)) {
+                double hk_lo = hk_open, hk_hi = hk_open;
+                if(ms.is_gas) {
+                    const double hk_fl = (ms.h_soft_floor > 0.0) ? std::max(ms.h_soft_floor, 0.25 * hk_open) : (0.25 * hk_open);
+                    hk_lo = std::min(hk_open, hk_fl);
+                    hk_hi = (ms.h_kern_max > 0.0) ? std::min(ms.h_kern_max, 2.5 * hk_open) : (2.5 * hk_open);
+                    if(hk_hi < hk_open) {hk_hi = hk_open;}
+                }
+                if(hk_lo < loc_hs_min) {loc_hs_min = hk_lo;}
+                if(hk_hi > loc_hs_max) {loc_hs_max = hk_hi;}
             }
             const double d_com = cf_wrapped_dist(ms.x, pm.x_com);
             if(std::isfinite(d_com) && d_com > loc_renv) {loc_renv = d_com;}
@@ -3261,7 +3309,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                                      pm.G_const, dt_chk, v_char_open,
                                                      h_pock_soft_min, h_pock_soft_max, /*v_tol_frac=*/0.02,
                                                      ext_g_visit_cap, /*is_closing=*/false,
-                                                     nullptr, 0u, seed_x, r_cut)) {
+                                                     nullptr, 0u, seed_x, r_cut) == CF_EXT_GRAV_OK) {
                     break;
                 }
                 b_cut--;
@@ -4324,7 +4372,7 @@ static void cf_close_due_windows(void)
         }
         /* Re-verify exterior-gravity drift/tide bound at closing tick t_1 BEFORE committing
          * (covers both gas AND collisionless pockets against mid-window exterior perturbers!). */
-        int glob_ext_grav_bad = 0;
+        CfExtGravCert ext_grav_cert = CF_EXT_GRAV_OK;
         if(pc.meta.G_const > 0.0 && pc.open_dt_phys > 0.0) {
             const double dt_el_g = std::max(0.0, (double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval);
             const double xc1_g[3] = {
@@ -4338,8 +4386,10 @@ static void cf_close_due_windows(void)
                 pc.meta.v_com[2] + pc.meta.a_com[2] * dt_el_g
             };
             /* Collectively reduce exact max member radius about closing certification center xc1_g
-             * across live positions, proposed endpoints, and opening envelope + displacement allowance! */
+             * and native kernel-radius softening bounds across live & proposed states! */
             double loc_r1_env = std::max(pc.meta.r_cut, pc.open_r_env);
+            double loc_h1_min = (pc.open_h_soft_min > 0.0) ? pc.open_h_soft_min : 1.0e30;
+            double loc_h1_max = pc.open_h_soft_max;
             for(size_t k = 0; k < pc.member_indices.size(); k++) {
                 const int i = pc.member_indices[k];
                 if(i >= 0 && i < NumPart && P[i].Mass > 0.0) {
@@ -4347,28 +4397,45 @@ static void cf_close_due_windows(void)
                     cf_current_pos(i, pi_c);
                     const double d_live = cf_wrapped_dist(pi_c, xc1_g);
                     if(std::isfinite(d_live) && d_live > loc_r1_env) {loc_r1_env = d_live;}
+                    const double h_live = (double)ForceSoftening_KernelRadius(i);
+                    if(h_live > 0.0 && std::isfinite(h_live)) {
+                        if(h_live < loc_h1_min) {loc_h1_min = h_live;}
+                        if(h_live > loc_h1_max) {loc_h1_max = h_live;}
+                    }
                 }
                 if(k < pc.proposed_out.size()) {
                     const double d_prop = cf_wrapped_dist(pc.proposed_out[k].x1, xc1_g);
                     if(std::isfinite(d_prop) && d_prop > loc_r1_env) {loc_r1_env = d_prop;}
+                    if(k < pc.open_states.size()) {
+                        const double h_prop = ml_cf_evolved_grav_soft_kernel(pc.open_states[k], pc.proposed_out[k].rho1);
+                        if(h_prop > 0.0 && std::isfinite(h_prop)) {
+                            if(h_prop < loc_h1_min) {loc_h1_min = h_prop;}
+                            if(h_prop > loc_h1_max) {loc_h1_max = h_prop;}
+                        }
+                    }
                 }
             }
-            double glob_r1_env = loc_r1_env;
+            double glob_r1_env = loc_r1_env, glob_h1_min = loc_h1_min, glob_h1_max = loc_h1_max;
             MPI_Allreduce(&loc_r1_env, &glob_r1_env, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            MPI_Allreduce(&loc_h1_min, &glob_h1_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+            MPI_Allreduce(&loc_h1_max, &glob_h1_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            if(!(glob_h1_min < 1.0e29)) {glob_h1_min = 0.0;}
             const double r_cert_close = 1.01 * glob_r1_env + std::min(0.65 * pc.meta.r_cut, std::max(1.0e-6, pc.open_v_char) * pc.open_dt_phys);
-            if(!cf_certify_exterior_gravity_bound(xc1_g, vc1_g, pc.meta.a_com, r_cert_close,
-                                                  pc.open_n_members, pc.open_M_tot,
-                                                  pc.meta.G_const, pc.open_dt_phys,
-                                                  std::max(1.0e-6, pc.open_v_char),
-                                                  pc.open_h_soft_min, pc.open_h_soft_max, /*v_tol_frac=*/0.05,
-                                                  /*visit_cap=*/0, /*is_closing=*/true,
-                                                  pc.is_inflight.empty() ? nullptr : pc.is_inflight.data(),
-                                                  pc.is_inflight.size(), nullptr, 0.0)) {
-                glob_ext_grav_bad = 1;
-            }
+            const int close_g_cap = cf_allow_full_grid_rebuild()
+                                  ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
+            ext_grav_cert = cf_certify_exterior_gravity_bound(xc1_g, vc1_g, pc.meta.a_com, r_cert_close,
+                                                              pc.open_n_members, pc.open_M_tot,
+                                                              pc.meta.G_const, pc.open_dt_phys,
+                                                              std::max(1.0e-6, pc.open_v_char),
+                                                              glob_h1_min, glob_h1_max, /*v_tol_frac=*/0.05,
+                                                              close_g_cap, /*is_closing=*/true,
+                                                              pc.is_inflight.empty() ? nullptr : pc.is_inflight.data(),
+                                                              pc.is_inflight.size(), nullptr, 0.0);
         }
-        const bool veto_commit = (glob_int_contact != 0) || (glob_ext_grav_bad != 0);
-        if(glob_ext_grav_bad && pc.mode == 1) {
+        const bool ext_grav_violated = (ext_grav_cert == CF_EXT_GRAV_VIOLATED);
+        const bool ext_grav_not_ok   = (ext_grav_cert != CF_EXT_GRAV_OK);
+        const bool veto_commit = (glob_int_contact != 0) || ext_grav_not_ok;
+        if(ext_grav_not_ok && pc.mode == 1) {
             pc.shadow_b_cap = (pc.last_b_cut > 2) ? (pc.last_b_cut - 1) : 2;
         }
         bool committed = false;
@@ -4385,9 +4452,10 @@ static void cf_close_due_windows(void)
             else if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                 cf_fatal_recovery_stop("ml_superstep:cf_close_mode1", "ml_superstep core-flow: fatal Engine 2 close");
             } else {
-                if(glob_ext_grav_bad != 0) {
-                    /* Mode 2 elapsed recovery freezes opening exterior gravity and therefore CANNOT
-                     * replay an unpredicted mid-window exterior gravity perturbation: fail closed! */
+                if(ext_grav_violated) {
+                    /* Confirmed mid-window exterior gravity perturbation: Mode 2 elapsed recovery freezes
+                     * opening exterior gravity and therefore CANNOT replay it; fail closed!
+                     * (Uncertified sparse-step grid expiry/truncation routes cleanly to elapsed recovery.) */
                     cf_fatal_recovery_stop("ml_superstep:cf_close_ext_grav_veto",
                                            "ml_superstep core-flow: unmodeled mid-window exterior gravity perturbation exceeded closing bound");
                 }
@@ -4410,7 +4478,7 @@ static void cf_close_due_windows(void)
                 if(!r_all) {
                     cf_fatal_recovery_stop("ml_superstep:cf_close_cls", "ml_superstep core-flow: fatal classical close restore");
                 }
-                if(glob_ext_grav_bad != 0) {
+                if(ext_grav_violated) {
                     cf_fatal_recovery_stop("ml_superstep:cf_close_ext_grav_veto",
                                            "ml_superstep core-flow: unmodeled mid-window exterior gravity perturbation exceeded closing bound");
                 }
