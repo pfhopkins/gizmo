@@ -359,8 +359,34 @@ void ml_superstep_on_particle_merge(uint64_t id_i, uint64_t ch_i, uint64_t gn_i,
 /* Endpoint close & intermediate Mode B sub-sync polling (Pre-Kick Tier-2 & Phase E2 close). */
 void ml_superstep_close_due_windows(void);
 void ml_superstep_after_gravity_before_closing_kick(void);
+/* Exact analytic global suprema for softened gravity kernels |a_ij| <= C_kern * G * m / h^2 (SSOT). */
+static inline constexpr double ss_grav_kernel_peak_ceiling_for(int kf)
+{
+    switch(kf) {
+        case 1: return 1.34; /* Linear ramp exact global sup = 1.333333 < 1.34 */
+        case 2: return 2.02; /* Quadratic exact global sup = 2.010019 < 2.02 */
+        case 3: return 2.64; /* Cubic spline exact global sup = 2.63126613 at u*=0.41415532 < 2.64 */
+        case 4: return 3.27; /* Quartic spline exact global sup = 3.268506 < 3.27 */
+        case 5: return 3.92; /* Quintic spline exact global sup = 3.910746 < 3.92 */
+        case 6: return 2.99; /* Wendland C2 exact global sup = 2.980085 < 2.99 */
+        case 7: return 3.95; /* Wendland C4 exact global sup = 3.943027 < 3.95 */
+        case 9: return 4.91; /* Wendland C6 exact global sup = 4.904402 < 4.91 */
+        default: return 8.0; /* Conservative ceiling for any other kernel */
+    }
+}
+
+static inline constexpr double ss_grav_kernel_peak_ceiling(void)
+{
+#if defined(KERNEL_FUNCTION)
+    return ss_grav_kernel_peak_ceiling_for(KERNEL_FUNCTION);
+#else
+    return ss_grav_kernel_peak_ceiling_for(3);
+#endif
+}
+
 bool ml_superstep_is_window_open(void);
 bool ml_superstep_is_primary_window_open(void);
+bool ml_superstep_has_cf_closing_at(int64_t ti_target);
 bool ml_superstep_is_inflight_member(int i);
 
 /* Mode B 5-path tree-only source mask (NEVER modifies P[i].Mass; NULL/false when inactive). */

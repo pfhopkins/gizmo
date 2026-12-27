@@ -851,6 +851,13 @@ void run(void)
 
 #ifdef ML_SUPERSTEP
         ml_superstep_before_closing_kick();
+        if(All.Ti_nextoutput >= 0 && All.Ti_nextoutput < TIMEBASE && All.Ti_Current == All.Ti_nextoutput) {
+            gizmo_full_drift_to(All.Ti_Current);
+            ml_superstep_before_snapshot_write();
+            savepositions(All.SnapshotFileCount++);
+            ml_superstep_after_snapshot_write();
+            All.Ti_nextoutput = find_next_outputtime(All.Ti_nextoutput + 1);
+        }
 #endif
         do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
 #ifdef ML_SUPERSTEP
@@ -1429,9 +1436,13 @@ void find_next_sync_point_and_drift(void)
   while(ti_next_kick_global >= All.Ti_nextoutput && All.Ti_nextoutput >= 0)
     {
 #ifdef ML_SUPERSTEP
-        /* Defer final TIMEBASE snapshot until after ml_superstep Phase E2 commits at the end of
-         * this step (run.cc:401 writes the exact post-commit snapshot when Ti_lastoutput != TIMEBASE). */
-        if(All.Ti_nextoutput == TIMEBASE && ml_superstep_is_window_open()) {break;}
+        /* Defer final TIMEBASE snapshot, OR any output tick coinciding with a due CoreFlow window
+         * close (All.Ti_nextoutput == ti_next_kick_global), until AFTER ml_superstep_close_due_windows(),
+         * closing gravity/hydro, and boundary reconciliation settle at All.Ti_Current! */
+        if((All.Ti_nextoutput == TIMEBASE && ml_superstep_is_window_open()) ||
+           (All.Ti_nextoutput == ti_next_kick_global && ml_superstep_has_cf_closing_at((int64_t)All.Ti_nextoutput))) {
+            break;
+        }
 #endif
         All.Ti_Current = All.Ti_nextoutput;
 

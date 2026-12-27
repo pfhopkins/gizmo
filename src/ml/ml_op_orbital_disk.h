@@ -1085,29 +1085,7 @@ static double ml_ss_soft_dphi_dr_over_r_dev(double r2, double h)
  * for |a_ij| <= C_kern * G * m / h^2 across all admitted GIZMO kernels (R11 P0-1 + R12 P0-3).
  * Exact analytic global maxima from kernel.h: KF1=1.3333, KF2=2.0100, KF3=2.631266 (u*=0.414155),
  * KF4=3.2685, KF5=3.9107, KF6=2.9801, KF7=3.9430, KF9=4.9044 (u*=0.290). */
-static inline constexpr double ss_grav_kernel_peak_ceiling_for(int kf)
-{
-    switch(kf) {
-        case 1: return 1.34; /* Linear ramp exact global sup = 1.333333 < 1.34 */
-        case 2: return 2.02; /* Quadratic exact global sup = 2.010019 < 2.02 */
-        case 3: return 2.64; /* Cubic spline exact global sup = 2.63126613 at u*=0.41415532 < 2.64 */
-        case 4: return 3.27; /* Quartic spline exact global sup = 3.268506 < 3.27 */
-        case 5: return 3.92; /* Quintic spline exact global sup = 3.910746 < 3.92 */
-        case 6: return 2.99; /* Wendland C2 exact global sup = 2.980085 < 2.99 */
-        case 7: return 3.95; /* Wendland C4 exact global sup = 3.943027 < 3.95 */
-        case 9: return 4.91; /* Wendland C6 exact global sup = 4.904402 < 4.91 */
-        default: return 8.0; /* Conservative ceiling for any other kernel */
-    }
-}
-
-static inline constexpr double ss_grav_kernel_peak_ceiling(void)
-{
-#if defined(KERNEL_FUNCTION)
-    return ss_grav_kernel_peak_ceiling_for(KERNEL_FUNCTION);
-#else
-    return ss_grav_kernel_peak_ceiling_for(3);
-#endif
-}
+/* ss_grav_kernel_peak_ceiling_for() and ss_grav_kernel_peak_ceiling() live in ml_superstep.h (SSOT). */
 
 static inline double ss_opening_per_target_a_ext(
     double a_ext_cap_all, double G_const, double m_ext_all, double hi_soft, int kf)

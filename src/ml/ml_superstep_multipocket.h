@@ -49,10 +49,12 @@ struct CfPocketCtx {
     uint64_t       open_txn_id   = 0ULL;
     int64_t        open_ti_beg   = 0;
     int64_t        open_ti_end   = 0;
-    double         open_dt_phys  = 0.0;
-    double         open_M_tot    = 0.0;
-    double         open_v_char   = 1.0;
-    int            pending_b_cut = 0;
+    double         open_dt_phys    = 0.0;
+    double         open_M_tot      = 0.0;
+    double         open_v_char     = 1.0;
+    double         open_h_soft_min = 0.0;
+    double         open_h_soft_max = 0.0;
+    int            pending_b_cut   = 0;
     MlCfPocketMeta meta{};
 
     /* O(M_local) sparse member membership & suppression flags (0 bytes in P/CellP) */
@@ -1772,10 +1774,16 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
 #endif
     int cool_all = 0;
     MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    std::vector<MlCfMemberOut> rec_out((size_t)n_local);
+    std::vector<MlCfMemberOut> rec_out, cand_out;
+    int rec_alloc_loc = 1, rec_alloc_all = 0;
+    try {
+        rec_out.resize((size_t)n_local);
+        cand_out.resize((size_t)n_local);
+    } catch(...) {rec_alloc_loc = 0;}
+    MPI_Allreduce(&rec_alloc_loc, &rec_alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     bool prop_rec_ok = false;
     double alpha_rec = 0.0;
-    if(cool_all) {
+    if(cool_all && rec_alloc_all) {
         double ev_dummy = 0.0;
         const bool has_cb = (pc.active_budget_idx >= 0 &&
                              (size_t)pc.active_budget_idx < g_cf_cohort_budgets.size());
@@ -1794,7 +1802,6 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
          * saturated Mode 3 predictor on recovery failure — fail closed via cf_fatal_recovery_stop! */
         const int mults[3] = {1, 2, 4};
         for(int mi = 0; mi < 3; mi++) {
-            std::vector<MlCfMemberOut> cand_out((size_t)n_local);
             double a_cand = 0.0;
             if(ml_op_core_flow_propose_collective(
                    MPI_COMM_WORLD, /*mode=*/2, pc.meta, dt_el,
@@ -1804,7 +1811,7 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
                    cand_out.empty() ? nullptr : cand_out.data(), &ev_dummy, &a_cand, nullptr, mults[mi])) {
                 MPI_Bcast(&a_cand, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
                 if(fits_cb(a_cand)) {
-                    rec_out     = std::move(cand_out);
+                    rec_out.swap(cand_out);
                     alpha_rec   = a_cand;
                     prop_rec_ok = true;
                     break;
@@ -2236,14 +2243,15 @@ static inline bool cf_allow_full_grid_rebuild(void)
  * massive perturber can penetrate 1.25 * r_cut or exceed v_tol_frac * v_char! */
 static bool cf_certify_exterior_gravity_bound(const double xc[3], const double vc[3], const double ac[3],
                                               double r_cut, double M_pock, double G_const, double dt_w,
-                                              double v_char, double v_tol_frac, int visit_cap,
+                                              double v_char, double h_pock_soft_min, double h_pock_soft_max,
+                                              double v_tol_frac, int visit_cap,
                                               const uint8_t *excl_mask, size_t excl_mask_n,
                                               const double *excl_seed_ctr, double excl_seed_r)
 {
 #if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF) || defined(GIZMO_ML_STANDALONE_TEST)
     (void)xc; (void)vc; (void)ac; (void)r_cut; (void)M_pock; (void)G_const; (void)dt_w;
-    (void)v_char; (void)v_tol_frac; (void)visit_cap; (void)excl_mask; (void)excl_mask_n;
-    (void)excl_seed_ctr; (void)excl_seed_r;
+    (void)v_char; (void)h_pock_soft_min; (void)h_pock_soft_max; (void)v_tol_frac; (void)visit_cap;
+    (void)excl_mask; (void)excl_mask_n; (void)excl_seed_ctr; (void)excl_seed_r;
     return true;
 #else
     if(!(G_const > 0.0) || !(dt_w > 0.0)) {return true;}
@@ -2273,6 +2281,9 @@ static bool cf_certify_exterior_gravity_bound(const double xc[3], const double v
     const double dr_dom    = (glob_va[0] + v_com_mag) * dt_w + 0.5 * (glob_va[1] + a_com_mag) * dt_w * dt_w;
     const double dr_in     = std::min(r_cut, v_char * dt_w);
     const double R_scan    = std::max(4.0 * r_cut, 1.5 * r_cut + dr_dom);
+    /* Exact compiled gravity kernel origin slope (e.g. 32/3 for cubic spline, never Newtonian 2!) */
+    const double c_kern_slope = std::max(12.0, std::fabs((double)kernel_gravity(0.0, 1.0, 1.0, 1)));
+    const double c_kern_peak  = ss_grav_kernel_peak_ceiling();
 
     double loc_sum[2] = {0.0, 0.0}; /* [0]=m_scanned, [1]=da_near */
     int pen_loc = 0;
@@ -2297,12 +2308,30 @@ static bool cf_certify_exterior_gravity_bound(const double xc[3], const double v
             pen_loc = 1;
             return false;
         }
-        const double d_min_j = std::max(h_sj, r_min_j - r_cut);
-        const double d_now_j = std::max(h_sj, r_j - r_cut);
-        const double da_cap  = 4.0 * G_const * mj / (h_sj * h_sj);
-        const double da_tri  = G_const * mj * (1.0 / (d_min_j * d_min_j) + 1.0 / (d_now_j * d_now_j));
-        const double da_dip  = 2.0 * G_const * mj * (dr_j + dr_in) / (d_min_j * d_min_j * d_min_j);
-        loc_sum[1] += std::min(da_cap, std::min(da_tri, da_dip));
+        const double h_pair_max = std::max(h_sj, h_pock_soft_max);
+        const double d_raw_min  = r_min_j - r_cut;
+        if(d_raw_min > h_pair_max && (r_j - r_cut) > h_pair_max) {
+            /* Strictly outside BOTH particles' softening support: exact Newtonian 1/r^2 bound (0 AGS zeta!) */
+            const double d_now_j = r_j - r_cut;
+            const double da_tri  = G_const * mj * (1.0 / (d_raw_min * d_raw_min) + 1.0 / (d_now_j * d_now_j));
+            const double da_dip  = 2.0 * G_const * mj * (dr_j + dr_in) / (d_raw_min * d_raw_min * d_raw_min);
+            loc_sum[1] += std::min(da_tri, da_dip);
+        } else {
+            /* Inside softening support: NEVER apply Newtonian 2*G*m/h^3! Under AGS, veto any
+             * non-negligible perturber entering softening support; otherwise bound with exact
+             * compiled kernel slope (2*kernel_gravity(0,1,1,1)) capped by 2*c_peak*G*m/h_eff^2. */
+            const double h_eff = std::max(1.0e-6 * r_cut,
+                (h_pock_soft_min > 0.0) ? std::min(h_sj, h_pock_soft_min) : h_sj);
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
+            if((c_kern_peak * G_const * mj / (h_eff * h_eff)) * dt_w > 0.005 * v_char) {
+                pen_loc = 1;
+                return false;
+            }
+#endif
+            const double da_peak  = 2.0 * c_kern_peak * G_const * mj / (h_eff * h_eff);
+            const double da_slope = 2.0 * c_kern_slope * G_const * mj * (dr_j + dr_in) / (h_eff * h_eff * h_eff);
+            loc_sum[1] += std::min(da_peak, da_slope);
+        }
         return true;
     });
     int loc_bad[2] = {pen_loc, trunc_loc ? 1 : 0}, glob_bad[2] = {0, 0};
@@ -3161,12 +3190,24 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         const double v_sc_open   = cf_compute_v_scale_collective(loc_states, pm);
         const double v_grav_open = (pm.G_const > 0.0) ? std::sqrt(pm.G_const * glob_m[0] / std::max(1.0e-6, r_cut)) : 0.0;
         const double v_char_open = std::max(1.0e-6, std::sqrt(v_sc_open * v_sc_open + v_grav_open * v_grav_open));
+        double loc_hs_min = 1.0e30, loc_hs_max = 0.0;
+        for(const auto &ms : loc_states) {
+            if(ms.eps_grav > 0.0 && std::isfinite(ms.eps_grav)) {
+                if(ms.eps_grav < loc_hs_min) {loc_hs_min = ms.eps_grav;}
+                if(ms.eps_grav > loc_hs_max) {loc_hs_max = ms.eps_grav;}
+            }
+        }
+        double h_pock_soft_min = 0.0, h_pock_soft_max = 0.0;
+        MPI_Allreduce(&loc_hs_min, &h_pock_soft_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_hs_max, &h_pock_soft_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(!(h_pock_soft_min < 1.0e29)) {h_pock_soft_min = 0.0;}
         const int ext_g_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act);
         if(pm.G_const > 0.0) {
             while(b_cut > glob_min_in + 1) {
                 const double dt_chk = (double)(1LL << b_cut) * All.Timebase_interval;
                 if(cf_certify_exterior_gravity_bound(pm.x_com, pm.v_com, pm.a_com, r_cut, glob_m[0],
-                                                     pm.G_const, dt_chk, v_char_open, /*v_tol_frac=*/0.02,
+                                                     pm.G_const, dt_chk, v_char_open,
+                                                     h_pock_soft_min, h_pock_soft_max, /*v_tol_frac=*/0.02,
                                                      ext_g_visit_cap, nullptr, 0u, seed_x, r_cut)) {
                     break;
                 }
@@ -3508,6 +3549,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_dt_phys           = dt_w;
         pc.open_M_tot             = glob_m[0];
         pc.open_v_char            = v_char_open;
+        pc.open_h_soft_min        = h_pock_soft_min;
+        pc.open_h_soft_max        = h_pock_soft_max;
         pc.open_ti_beg            = (int64_t)All.Ti_Current;
         pc.open_ti_end            = (int64_t)All.Ti_Current + (1LL << b_cut);
         pc.pending_signed_alpha   = accepted_signed_alpha;
@@ -4243,7 +4286,8 @@ static void cf_close_due_windows(void)
                                   ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
             if(!cf_certify_exterior_gravity_bound(xc1_g, vc1_g, pc.meta.a_com, pc.meta.r_cut,
                                                   pc.open_M_tot, pc.meta.G_const, pc.open_dt_phys,
-                                                  std::max(1.0e-6, pc.open_v_char), /*v_tol_frac=*/0.05,
+                                                  std::max(1.0e-6, pc.open_v_char),
+                                                  pc.open_h_soft_min, pc.open_h_soft_max, /*v_tol_frac=*/0.05,
                                                   close_g_cap,
                                                   pc.is_inflight.empty() ? nullptr : pc.is_inflight.data(),
                                                   pc.is_inflight.size(), nullptr, 0.0)) {
@@ -4854,19 +4898,10 @@ static void cf_stage_for_snapshot_write(void)
                     for(int d = 0; d < 3; d++) {CellP[i].VelPred[d] = P[i].Vel[d];}
                 }
             }
-        } else if((int64_t)All.Ti_Current >= pc.open_ti_end &&
-                  (int)pc.proposed_out.size() == n_local) {
-            /* At window close tick: stage the validated endpoint proposal for snapshot write */
-            for(int k = 0; k < n_local; k++) {
-                const int i = pc.member_indices[(size_t)k];
-                if(i < 0 || i >= NumPart) {continue;}
-                const double ne_k = ((size_t)k < pc.proposed_ne.size()) ? pc.proposed_ne[(size_t)k] : -1.0;
-                const MlCfMemberState *ost_c = ((size_t)k < pc.open_states.size()) ? &pc.open_states[(size_t)k] : nullptr;
-                cf_write_evolved_member_state(i, pc.proposed_out[(size_t)k], ne_k, pc.open_dt_phys, ost_c);
-            }
         } else {
-            /* Strict interior intermediate snapshot: evaluate read-only elapsed physical state
-             * (zero budget charge, zero TimeBin/Ti_begstep mutation, zero Engine 2 interrupt!). */
+            /* Interior intermediate snapshot (closing-tick outputs are deferred in run.cc until
+             * after close, veto/recovery, and boundary settlement complete): evaluate read-only
+             * elapsed physical state (NEVER publish unvetoed proposed_out prior to close!). */
             std::vector<double> st_ub((size_t)n_local, -1.0), st_duc((size_t)n_local, 0.0), st_ne((size_t)n_local, -1.0);
             int cool_loc = 1;
 #if defined(COOLING) && !defined(RADTRANSFER)
@@ -5114,6 +5149,15 @@ static inline int cf_maybe_promote_bin(int i, int native_bin)
     return 0;
 }
 
+static inline bool cf_has_window_closing_at(int64_t ti_target)
+{
+    if(g_cf_open_count == 0) {return false;}
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(g_cf_pockets[r].window_open && g_cf_pockets[r].open_ti_end <= ti_target) {return true;}
+    }
+    return false;
+}
+
 static inline bool cf_is_inflight_member(int i)
 {
     if(g_cf_open_count == 0 || i < 0) {return false;}
@@ -5320,6 +5364,7 @@ static void cf_remap_post_decomp_suppression_collective(MPI_Comm comm, const MlP
 }
 #else /* GIZMO_ML_STANDALONE_TEST */
 static inline int  cf_maybe_promote_bin(int, int)       {return 0;}
+static inline bool cf_has_window_closing_at(int64_t)    {return false;}
 static inline bool cf_is_inflight_member(int)           {return false;}
 static inline bool cf_is_kick_suppressed(int, int)      {return false;}
 static inline bool cf_has_kick_suppression(int)         {return false;}

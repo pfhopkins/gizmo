@@ -5289,7 +5289,7 @@ bool ml_superstep_register_operators(MPI_Comm comm)
 
     MlOperatorSpec op_tor{};
     snprintf(op_tor.name, sizeof(op_tor.name), "ss_torus_map");
-    op_tor.n_slots = 2; /* 6 + 2 + 2 + 2 + 2 = 14 <= 16 free Engine 1 slots! */
+    op_tor.n_slots = 2; /* Slot budget accounted under ML_MAX_SLOTS_TOTAL in ml_engine.h */
     op_tor.topology_invariant = 1;
     op_tor.arch.in_dim = 2; op_tor.arch.raw_out_dim = 10;
     op_tor.arch.val_target_dim = 10; op_tor.arch.grad_target_dim = 0;
@@ -5599,6 +5599,11 @@ bool ml_superstep_is_window_open(void)
 bool ml_superstep_is_primary_window_open(void)
 {
     return (g_ss_ctx.window_open != 0);
+}
+
+bool ml_superstep_has_cf_closing_at(int64_t ti_target)
+{
+    return ml_ss_mp_coord::cf_has_window_closing_at(ti_target);
 }
 
 bool ml_superstep_is_inflight_member(int i)
