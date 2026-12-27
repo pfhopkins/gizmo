@@ -2810,15 +2810,25 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
         }
     }
 
-    /* Single H2D upload at window open + fresh GPU All mirrors */
-    GIZMO_GPU_ENSURE_ALL_FRESH();
-    rt_copy_h2d(ws.d_P_sub,    h_P,                  (size_t)n_tot);
-    rt_copy_h2d(ws.d_C_sub,    h_C,                  (size_t)n_tot);
-    rt_copy_h2d(ws.d_du_hydro, du_hydro_rate.data(), (size_t)n_core_glob);
-    if(n_src_glob > 0) {rt_copy_h2d(ws.d_srcs, glob_srcs.data(), (size_t)n_src_glob);}
-
-    rt_copy_h2d(ws.d_dv_rad,   zero_dv.data(),  zero_dv.size());
-    rt_copy_h2d(ws.d_ghost_dE, ghost_dE.data(), ghost_dE.size());
+    /* Single H2D upload at window open + fresh GPU All mirrors (collectively voted before hooks!) */
+    int h2d0_ok_loc = 1, h2d0_ok_glob = 1;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        rt_copy_h2d(ws.d_P_sub,    h_P,                  (size_t)n_tot);
+        rt_copy_h2d(ws.d_C_sub,    h_C,                  (size_t)n_tot);
+        rt_copy_h2d(ws.d_du_hydro, du_hydro_rate.data(), (size_t)n_core_glob);
+        if(n_src_glob > 0) {rt_copy_h2d(ws.d_srcs, glob_srcs.data(), (size_t)n_src_glob);}
+        rt_copy_h2d(ws.d_dv_rad,   zero_dv.data(),  zero_dv.size());
+        rt_copy_h2d(ws.d_ghost_dE, ghost_dE.data(), ghost_dE.size());
+    } catch(...) {
+        h2d0_ok_loc = 0;
+    }
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&h2d0_ok_loc, &h2d0_ok_glob, 1, MPI_INT, MPI_LAND, comm);
+    } else {
+        h2d0_ok_glob = h2d0_ok_loc;
+    }
+    if(!h2d0_ok_glob) {return false;}
 
     /* 5. Geometry segments & solver mode */
     const int K_geo = (!use_eulerian_rot_mesh && max_disp_over_h > 0.5)
@@ -2861,25 +2871,36 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
 
     for(int seg = 0; seg < K_geo && solver_ok; seg++) {
         if(seg > 0) {
-            rt_copy_d2h(h_P, ws.d_P_sub, (size_t)n_core_glob);
-            rt_copy_d2h(h_C, ws.d_C_sub, (size_t)n_core_glob);
-            const double frac = (double)seg / (double)K_geo;
-            for(int i = 0; i < n_core_glob; i++) {
-                for(int d = 0; d < 3; d++) {
-                    double dp_d = glob_core[(size_t)i].pos_end[d] - (double)glob_core[(size_t)i].p_row.Pos[d];
+            int seg_mv_loc = 1, seg_mv_glob = 1;
+            try {
+                rt_copy_d2h(h_P, ws.d_P_sub, (size_t)n_core_glob);
+                rt_copy_d2h(h_C, ws.d_C_sub, (size_t)n_core_glob);
+                const double frac = (double)seg / (double)K_geo;
+                for(int i = 0; i < n_core_glob; i++) {
+                    for(int d = 0; d < 3; d++) {
+                        double dp_d = glob_core[(size_t)i].pos_end[d] - (double)glob_core[(size_t)i].p_row.Pos[d];
 #ifdef BOX_PERIODIC
-                    const double bs = (d == 0) ? boxSize_X : ((d == 1) ? boxSize_Y : boxSize_Z);
-                    if(dp_d >  0.5 * bs) {dp_d -= bs;}
-                    if(dp_d < -0.5 * bs) {dp_d += bs;}
+                        const double bs = (d == 0) ? boxSize_X : ((d == 1) ? boxSize_Y : boxSize_Z);
+                        if(dp_d >  0.5 * bs) {dp_d -= bs;}
+                        if(dp_d < -0.5 * bs) {dp_d += bs;}
 #endif
-                    h_P[i].Pos[d] = (MyDouble)((double)glob_core[(size_t)i].p_row.Pos[d] + frac * dp_d);
-                    h_P[i].Vel[d] = (MyFloat)((double)glob_core[(size_t)i].p_row.Vel[d] +
-                                              frac * (glob_core[(size_t)i].vel_end[d] - (double)glob_core[(size_t)i].p_row.Vel[d]));
-                    h_C[i].VelPred[d] = h_P[i].Vel[d];
+                        h_P[i].Pos[d] = (MyDouble)((double)glob_core[(size_t)i].p_row.Pos[d] + frac * dp_d);
+                        h_P[i].Vel[d] = (MyFloat)((double)glob_core[(size_t)i].p_row.Vel[d] +
+                                                  frac * (glob_core[(size_t)i].vel_end[d] - (double)glob_core[(size_t)i].p_row.Vel[d]));
+                        h_C[i].VelPred[d] = h_P[i].Vel[d];
+                    }
                 }
+                rt_copy_h2d(ws.d_P_sub, h_P, (size_t)n_core_glob);
+                rt_copy_h2d(ws.d_C_sub, h_C, (size_t)n_core_glob);
+            } catch(...) {
+                seg_mv_loc = 0;
             }
-            rt_copy_h2d(ws.d_P_sub, h_P, (size_t)n_core_glob);
-            rt_copy_h2d(ws.d_C_sub, h_C, (size_t)n_core_glob);
+            if(comm != MPI_COMM_NULL && n_ranks > 1) {
+                MPI_Allreduce(&seg_mv_loc, &seg_mv_glob, 1, MPI_INT, MPI_LAND, comm);
+            } else {
+                seg_mv_glob = seg_mv_loc;
+            }
+            if(!seg_mv_glob) {solver_ok = false; break;}
         }
 
         size_t nnz = 0u, nge = 0u;
@@ -2895,39 +2916,61 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
         int ed_ok_glob = 0;
         MPI_Allreduce(&ed_ok_loc, &ed_ok_glob, 1, MPI_INT, MPI_LAND, comm);
         if(!ed_ok_glob) {solver_ok = false; break;}
-        rt_copy_h2d(ws.d_row_ptr, graph.row_ptr.data(), (size_t)(n_tot + 1));
-        if(nnz > 0) {rt_copy_h2d(ws.d_col_idx, graph.col_idx.data(), nnz);}
-        if(n_ghost_glob > 0) {
-            rt_copy_h2d(ws.d_ghost_row_ptr, graph.ghost_row_ptr.data(), (size_t)(n_ghost_glob + 1));
-            if(nge > 0) {rt_copy_h2d(ws.d_ghost_edge_idx, graph.ghost_edge_idx.data(), nge);}
-        }
 
-        if(seg > 0) {
-            rt_recompute_compact_density_nvt_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx);
+        int stg_ok_loc = 1, stg_ok_glob = 1;
+        try {
+            rt_copy_h2d(ws.d_row_ptr, graph.row_ptr.data(), (size_t)(n_tot + 1));
+            if(nnz > 0) {rt_copy_h2d(ws.d_col_idx, graph.col_idx.data(), nnz);}
+            if(n_ghost_glob > 0) {
+                rt_copy_h2d(ws.d_ghost_row_ptr, graph.ghost_row_ptr.data(), (size_t)(n_ghost_glob + 1));
+                if(nge > 0) {rt_copy_h2d(ws.d_ghost_edge_idx, graph.ghost_edge_idx.data(), nge);}
+            }
+            if(seg > 0) {
+                rt_recompute_compact_density_nvt_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx);
+            }
+            if(n_src_glob > 0 || seg == 0) {
+                rt_recompute_source_kernel_sums_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob);
+                rt_compute_cell_src_rates_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob,
+                                              ws.d_src_rates, ws.d_band_src);
+            }
+            Kokkos::fence();
+        } catch(...) {
+            stg_ok_loc = 0;
         }
-        if(n_src_glob > 0 || seg == 0) {
-            rt_recompute_source_kernel_sums_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob);
-            rt_compute_cell_src_rates_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob,
-                                          ws.d_src_rates, ws.d_band_src);
+        if(comm != MPI_COMM_NULL && n_ranks > 1) {
+            MPI_Allreduce(&stg_ok_loc, &stg_ok_glob, 1, MPI_INT, MPI_LAND, comm);
+        } else {
+            stg_ok_glob = stg_ok_loc;
         }
+        if(!stg_ok_glob) {solver_ok = false; break;}
 
         if(want_schur_pcg) {
-            rt_precompute_csr_edge_geom_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx,
-                                            ws.d_edge_A, ws.d_edge_inv_r, ws.d_edge_nx, ws.d_edge_ny, ws.d_edge_nz);
-
-            rt_copy_d2d(ws.d_P_bak,      ws.d_P_sub,  (size_t)n_core_glob);
-            rt_copy_d2d(ws.d_C_bak,      ws.d_C_sub,  (size_t)n_core_glob);
-            rt_copy_d2d(ws.d_dv_rad_bak, ws.d_dv_rad, (size_t)n_core_glob * 3u);
-            if(track_ghost) {rt_copy_d2d(ws.d_ghost_bak, ws.d_ghost_dE, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}
+            const int K_macro = (k_macro_override > 0) ? k_macro_override : rt_choose_k_macro(h_P, n_core_glob, dt_seg, ws.h_km_ratios.data());
+            const double dt_m = dt_seg / (double)K_macro;
             double floor_bak[N_RT_FREQ_BINS];
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {floor_bak[kf] = floor_added[kf];}
 
-            const int K_macro = (k_macro_override > 0) ? k_macro_override : rt_choose_k_macro(h_P, n_core_glob, dt_seg, ws.h_km_ratios.data());
-            const double dt_m = dt_seg / (double)K_macro;
-
-            std::fill(h_all_dt.begin(), h_all_dt.end(), dt_m);
-            rt_copy_h2d(ws.d_act, h_all_act.data(), (size_t)n_core_glob);
-            rt_copy_h2d(ws.d_cdt, h_all_dt.data(),  (size_t)n_core_glob);
+            int pre_sch_loc = 1, pre_sch_glob = 1;
+            try {
+                rt_precompute_csr_edge_geom_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx,
+                                                ws.d_edge_A, ws.d_edge_inv_r, ws.d_edge_nx, ws.d_edge_ny, ws.d_edge_nz);
+                rt_copy_d2d(ws.d_P_bak,      ws.d_P_sub,  (size_t)n_core_glob);
+                rt_copy_d2d(ws.d_C_bak,      ws.d_C_sub,  (size_t)n_core_glob);
+                rt_copy_d2d(ws.d_dv_rad_bak, ws.d_dv_rad, (size_t)n_core_glob * 3u);
+                if(track_ghost) {rt_copy_d2d(ws.d_ghost_bak, ws.d_ghost_dE, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}
+                std::fill(h_all_dt.begin(), h_all_dt.end(), dt_m);
+                rt_copy_h2d(ws.d_act, h_all_act.data(), (size_t)n_core_glob);
+                rt_copy_h2d(ws.d_cdt, h_all_dt.data(),  (size_t)n_core_glob);
+                Kokkos::fence();
+            } catch(...) {
+                pre_sch_loc = 0;
+            }
+            if(comm != MPI_COMM_NULL && n_ranks > 1) {
+                MPI_Allreduce(&pre_sch_loc, &pre_sch_glob, 1, MPI_INT, MPI_LAND, comm);
+            } else {
+                pre_sch_glob = pre_sch_loc;
+            }
+            if(!pre_sch_glob) {solver_ok = false; break;}
 
             bool all_bands_ok = true;
             bool seg_used_warm = false;
@@ -2936,14 +2979,26 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                 const bool sample_km  = collect_sample && (km == 0 || km == K_macro - 1);
                 const bool do_xval_km = (warm_active && need_xval && seg == 0 && km == 0);
 
-                rt_apply_compact_source_injection_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs,
+                int asm_ok_loc = 1, asm_ok_glob = 1;
+                try {
+                    rt_apply_compact_source_injection_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs,
 #ifdef RT_SOURCE_INJECTION
-                                                      ws.d_src_locs,
+                                                          ws.d_src_locs,
 #endif
-                                                      n_src_glob, dt_m, ws.d_act, ws.d_cdt, ws.d_dv_rad,
-                                                      /*as_continuous_je=*/true, ws.d_band_src);
-                rt_refresh_compact_gradients_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx, nullptr);
-                rt_schur_assemble_dev(ws, n_core_glob, n_tot, nnz, dt_m);
+                                                          n_src_glob, dt_m, ws.d_act, ws.d_cdt, ws.d_dv_rad,
+                                                          /*as_continuous_je=*/true, ws.d_band_src);
+                    rt_refresh_compact_gradients_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx, nullptr);
+                    rt_schur_assemble_dev(ws, n_core_glob, n_tot, nnz, dt_m);
+                    Kokkos::fence();
+                } catch(...) {
+                    asm_ok_loc = 0;
+                }
+                if(comm != MPI_COMM_NULL && n_ranks > 1) {
+                    MPI_Allreduce(&asm_ok_loc, &asm_ok_glob, 1, MPI_INT, MPI_LAND, comm);
+                } else {
+                    asm_ok_glob = asm_ok_loc;
+                }
+                if(!asm_ok_glob) {all_bands_ok = false; break;}
 
                 RtImplicitDevView dv{};
                 dv.d_P_sub     = ws.d_P_sub;
@@ -2969,7 +3024,12 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
 
                 bool run_warm = false;
                 if(warm_active && warm_hooks && warm_hooks->predict_warm_dev) {
-                    int pw_loc = warm_hooks->predict_warm_dev(warm_hooks->ctx, &dv, n_core_glob, n_tot, dt_m) ? 1 : 0;
+                    int pw_loc = 0;
+                    try {
+                        pw_loc = warm_hooks->predict_warm_dev(warm_hooks->ctx, &dv, n_core_glob, n_tot, dt_m) ? 1 : 0;
+                    } catch(...) {
+                        pw_loc = 0;
+                    }
                     int pw_glob = 0;
                     MPI_Allreduce(&pw_loc, &pw_glob, 1, MPI_INT, MPI_LAND, comm);
                     run_warm = (pw_glob != 0);
@@ -2978,9 +3038,14 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
 
                 int pcg_iters_km = 0;
                 double r_res_km  = 1.0;
-                const bool ok_km = rt_schur_solve_and_commit_dev(
-                    ws, n_core_glob, n_tot, nnz, dt_m, run_warm, track_ghost,
-                    RT_IMP_PCG_MAX_IT, pcg_iters_km, r_res_km);
+                bool ok_km = false;
+                try {
+                    ok_km = rt_schur_solve_and_commit_dev(
+                        ws, n_core_glob, n_tot, nnz, dt_m, run_warm, track_ghost,
+                        RT_IMP_PCG_MAX_IT, pcg_iters_km, r_res_km);
+                } catch(...) {
+                    ok_km = false;
+                }
                 total_pcg += pcg_iters_km;
                 if(r_res_km > seg_max_rel_res) {seg_max_rel_res = r_res_km;}
                 if(r_res_km > max_rel_res) {max_rel_res = r_res_km;}
@@ -2996,23 +3061,33 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                     warm_active = keep_warm;
                 }
 
-                const bool cool_ok = rt_kick_and_coupled_cooling_step_dev(
-                    ws, n_core_glob, floor_added, /*use_ebar=*/true, /*use_strang=*/true, allow_nonfatal_probe, apply_rad_pressure);
+                bool cool_ok = false;
+                try {
+                    cool_ok = rt_kick_and_coupled_cooling_step_dev(
+                        ws, n_core_glob, floor_added, /*use_ebar=*/true, /*use_strang=*/true, allow_nonfatal_probe, apply_rad_pressure);
+                } catch(...) {
+                    cool_ok = false;
+                }
                 int ck_loc = cool_ok ? 1 : 0, ck_glob = 0;
                 MPI_Allreduce(&ck_loc, &ck_glob, 1, MPI_INT, MPI_LAND, comm);
                 if(!ck_glob) {all_bands_ok = false; break;}
             }
 
             double max_fl_frac = 0.0;
+            int guard_dev_ok = 1;
             struct gas_cell_data *d_C = ws.d_C_sub;
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                double e_tot_b = 0.0;
-                Kokkos::parallel_reduce("rt_imp_guard_etot", Kokkos::RangePolicy<RtExecSpace>(0, n_core_glob),
-                    KOKKOS_LAMBDA(const int i, double &ls) {ls += (double)d_C[i].Rad_E_gamma[kf];}, e_tot_b);
-                const double denom = std::max(1.0e-30, e_tot_b + lum_tot_now * dt_w);
-                max_fl_frac = std::max(max_fl_frac, floor_added[kf] / denom);
+            try {
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    double e_tot_b = 0.0;
+                    Kokkos::parallel_reduce("rt_imp_guard_etot", Kokkos::RangePolicy<RtExecSpace>(0, n_core_glob),
+                        KOKKOS_LAMBDA(const int i, double &ls) {ls += (double)d_C[i].Rad_E_gamma[kf];}, e_tot_b);
+                    const double denom = std::max(1.0e-30, e_tot_b + lum_tot_now * dt_w);
+                    max_fl_frac = std::max(max_fl_frac, floor_added[kf] / denom);
+                }
+            } catch(...) {
+                guard_dev_ok = 0;
             }
-            int loc_guard_ok = (all_bands_ok && seg_max_rel_res <= 0.01 && max_fl_frac <= RT_IMP_FLOOR_MAX_FRAC) ? 1 : 0;
+            int loc_guard_ok = (guard_dev_ok && all_bands_ok && seg_max_rel_res <= 0.01 && max_fl_frac <= RT_IMP_FLOOR_MAX_FRAC) ? 1 : 0;
             int glob_guard_ok = 0;
             MPI_Allreduce(&loc_guard_ok, &glob_guard_ok, 1, MPI_INT, MPI_LAND, comm);
             if(glob_guard_ok && seg_used_warm) {used_warm = true;}

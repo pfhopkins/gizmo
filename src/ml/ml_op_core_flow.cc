@@ -1465,7 +1465,6 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     const int n_all = (int)all_mem.size();
     if(n_all <= 0) {return false;}
 #ifndef GIZMO_ML_STANDALONE_TEST
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     const double cfl_fac = (All.CourantFac > 0.0 && All.CourantFac <= 0.5) ? (double)All.CourantFac : 0.2;
 #else
     const double cfl_fac = 0.2;
@@ -1478,18 +1477,12 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     const double req_sub_base = valid_dt ? std::ceil(dt_w / dt_min_loc) : 1.0e9;
     const double req_sub = req_sub_base * (double)sub_mult_eff;
     if(!valid_dt || req_sub_base > (double)ML_CF_MAX_KDK_BASE_SUB || req_sub > (double)ML_CF_MAX_KDK_REF_SUB) {
-        auto d_out_fail = ws.d_out;
-        Kokkos::parallel_for("ml_cf_kdk_fail", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-            KOKKOS_LAMBDA(const int i) {MlCfMemberOut o{}; o.ok = 0; d_out_fail(i) = o;});
         return false;
     }
     int n_sub = (int)req_sub_base;
     if(n_sub < 4) {n_sub = 4;}
     n_sub *= sub_mult_eff;
     if(n_sub > ML_CF_MAX_KDK_REF_SUB) {
-        auto d_out_fail = ws.d_out;
-        Kokkos::parallel_for("ml_cf_kdk_fail", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-            KOKKOS_LAMBDA(const int i) {MlCfMemberOut o{}; o.ok = 0; d_out_fail(i) = o;});
         return false;
     }
     const double hdt = dt_w / (double)n_sub;
@@ -1628,6 +1621,9 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
 
     int init_ok = 1;
     try {
+#ifndef GIZMO_ML_STANDALONE_TEST
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+#endif
         Kokkos::parallel_for("ml_cf_kdk_init", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
             KOKKOS_LAMBDA(const int i) {
                 const MlCfMemberState mi = d_mem(i);

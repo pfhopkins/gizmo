@@ -1376,9 +1376,16 @@ static inline bool cf_harvest_metal_exchange_cell(int i)
             std::array<double, NUM_METAL_SPECIES> zero_a{};
             it = pc.harvested_metal_dy.emplace(ki, zero_a).first;
         }
+        const double m_inv = 1.0 / (double)P[i].Mass;
         for(int s = 0; s < NUM_METAL_SPECIES; s++) {
-            it->second[(size_t)s] += (double)CellP[i].Dyield[s];
+            const double dy = (double)CellP[i].Dyield[s];
+            it->second[(size_t)s] += dy;
             CellP[i].Dyield[s] = 0;
+            if(dy != 0.0) {
+                double z_next = (double)P[i].Metallicity[s] + dy * m_inv;
+                if(z_next < 0.0 && z_next > -1.0e-12) {z_next = 0.0;}
+                if(z_next >= 0.0 && std::isfinite(z_next)) {P[i].Metallicity[s] = (MyFloat)z_next;}
+            }
         }
         CellP[i].MetalExchangeNumPairs = 0;
         return true;
@@ -1404,8 +1411,8 @@ static inline void cf_apply_harvested_metal_dy(CfPocketCtx &pc, bool update_open
             const double dy = it->second[(size_t)s];
             if(dy == 0.0) {continue;}
             double x = (double)P[i].Metallicity[s] + dy * m_inv;
-            if(x < 0.0 && dy < 0.0) {x = 0.0;}
-            P[i].Metallicity[s] = (MyFloat)x;
+            if(x < 0.0 && x > -1.0e-12) {x = 0.0;} /* strictly tiny FP roundoff */
+            if(x >= 0.0 && std::isfinite(x)) {P[i].Metallicity[s] = (MyFloat)x;}
         }
         if(update_open_states && k < pc.open_states.size()) {
             pc.open_states[k].Z_met = (double)P[i].Metallicity[0];
@@ -1430,7 +1437,11 @@ static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n
         const MlCfMemberState *ost = ((size_t)k < pc->open_states.size()) ? &pc->open_states[(size_t)k] : nullptr;
         cf_write_evolved_member_state(i, pc->proposed_out[(size_t)k], ne_k, pc->open_dt_phys, ost);
     }
-    cf_apply_harvested_metal_dy(*pc, /*update_open_states=*/false, /*clear_after=*/true);
+    /* Live P[i].Metallicity already holds the exact net inventory from each harvested pass;
+     * simply clear the rollback ledger without double-applying harvested_metal_dy! */
+#if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    pc->harvested_metal_dy.clear();
+#endif
     cf_spatial_grid_relink_members(pc->member_indices);
     cf_notify_native_pos_h_dirty(pc->member_indices);
     return true;
@@ -4864,7 +4875,7 @@ static void cf_intercept_core_wakeups(void)
                 } else if(P[i].wakeup == 0) {
                     P[i].wakeup = (short int)saved_wk[k];
                 }
-                if(WakeupDirty) {WakeupDirty[i] = 1;}
+                wakeup_sidecar_mark(i);
                 NeedToWakeupParticles_local = 1;
             }
         }
@@ -4872,10 +4883,16 @@ static void cf_intercept_core_wakeups(void)
         any_rb = true;
     }
     if(any_rb) {
-        /* Triggering member wakeup requests were already restored into P[i].wakeup + WakeupDirty
+        /* Triggering member wakeup requests were already restored into P[i].wakeup + wakeup_sidecar_mark
          * with NeedToWakeupParticles_local = 1 above; timebins were relinked in O(M_local). */
         gpu_particles_arena_invalidate();
         make_list_of_active_particles();
+        NumForceUpdate = (int)ActiveParticleList.size();
+        {
+            long long glob_sum = 0;
+            sumup_large_ints(1, &NumForceUpdate, &glob_sum);
+            GlobNumForceUpdate = glob_sum;
+        }
 #ifndef SELFGRAVITY_OFF
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
@@ -5770,9 +5787,8 @@ static void cf_stage_for_snapshot_write(void)
                 }
             }
         }
-        /* Include harvested pairwise metal exchanges in the read-only staged snapshot (without
-         * clearing harvested_metal_dy; unstage restores live Metallicity[s] before resume!). */
-        cf_apply_harvested_metal_dy(pc, /*update_open_states=*/false, /*clear_after=*/false);
+        /* Live P[i].Metallicity already includes all harvested pairwise exchanges (updated per pass);
+         * cf_write_evolved_member_state does not touch Metallicity, so no replay is needed here. */
     }
     gpu_particles_arena_invalidate();
 }
