@@ -490,10 +490,17 @@ void domain_init_timebin_costs(void)
        minimax swap optimizer on all coarser bins and pinning domain_leaf_share_after_full so
        lightweight repartition can never give way to a full top-tree rebuild. */
     long long cum_count[TIMEBINS], cum_count_gas[TIMEBINS];
+    long long run_count = 0, run_count_gas = 0;
     for(int b = 0; b < TIMEBINS; b++)
     {
-        cum_count[b]     = tot_count[b]     + ((b > 0) ? cum_count[b - 1]     : 0);
-        cum_count_gas[b] = tot_count_gas[b] + ((b > 0) ? cum_count_gas[b - 1] : 0);
+        /* Use scalar running accumulators rather than ((b > 0) ? cum_count[b - 1] : 0):
+           nvc++ 26.9 (-tp neoverse-v2) misses the loop-carried dependence across the
+           ternary and SVE-vectorizes the prefix sum across lanes, reading uninitialized
+           stack memory and diverging across ranks. */
+        run_count        += tot_count[b];
+        run_count_gas    += tot_count_gas[b];
+        cum_count[b]     = run_count;
+        cum_count_gas[b] = run_count_gas;
     }
     const long long min_active_to_balance = (long long) ceil(((double) DOMAIN_COST_REFINE_MIN_COUNT / LIGHT_REPARTITION_LEAF_SHARE_LIMIT) * (double) NTask);
 
