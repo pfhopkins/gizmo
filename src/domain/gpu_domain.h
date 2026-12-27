@@ -5,6 +5,10 @@
 
 constexpr int GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES = 256 * 1024 * 1024;
 constexpr int DOMAIN_MAX_SUBCYCLE_BANDS = 4;
+constexpr int DOMAIN_MAX_COOLING_BANDS = 2;
+#if defined(COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(SGCHEM_ACTS_ON_GAS) && !(DOMAIN_TIMEBINS == 1)
+#define DOMAIN_COOLING_WORK_BALANCED 1
+#endif
 
 /* Generate resident keys, with explicit publication for a host consumer. */
 int gpu_domain_build_keys(int n);
@@ -19,6 +23,11 @@ struct GpuDomainCostTotals {
     double subcycle_total;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)
     double subcycle_raw_by_bin[TIMEBINS];
+#endif
+#ifdef DOMAIN_COOLING_WORK_BALANCED
+    double cooling_raw_by_bin[TIMEBINS];
+    long long cooling_hinted_count;
+    long long cooling_gas_count;
 #endif
     int    ntype[6];
 };
@@ -42,15 +51,20 @@ struct GpuDomainSumCostParams {
     int n_sub_bands;
     const signed char *sub_band_for_bin;
     int add_subcycle_to_work;
+    double cooling_norm_factor;
+    int cooling_ref_bin;
+    int n_cool_bands;
+    const signed char *cool_band_for_bin;
+    int add_cooling_to_work;
     int ntb;
     const int *last_k_for_bin;
 };
-int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int n_sub_bands);
+int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int n_sub_bands, int n_cool_bands);
 int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
                               float *local_work_out, float *local_work_gas_out,
-                              float *local_work_sub_out, int *local_count_out,
-                              int *local_count_gas_out, float *bin_grav_out,
-                              float *bin_hydro_out);
+                              float *local_work_sub_out, float *local_work_cool_out,
+                              int *local_count_out, int *local_count_gas_out,
+                              float *bin_grav_out, float *bin_hydro_out);
 
 struct GizmoDomainMpiWindows;
 /* Agree on the slab size on the first eligible exchange, then reuse the fixed pool. */

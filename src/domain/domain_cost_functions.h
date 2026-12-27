@@ -67,12 +67,60 @@ struct domain_particle_record
     float hydro_work;           /*!< CellP[].HydroWorkEstimate (gas only, else 0) */
     int subcycle_work;          /*!< domain_subcycle_raw_work_core (gas with TRANSPORT_SUBCYCLE_CELL_LEVELS, else 0) */
     short type;                 /*!< P[].Type, flag bits included */
-    short timebin;              /*!< P[].TimeBin */
+    signed char timebin;        /*!< P[].TimeBin (TIMEBINS <= 64) */
+    unsigned char cool_bucket;  /*!< CellP[].CoolingEvalBucket (gas only, else 0xFF) */
     signed char min_grav_bin;   /*!< P[].MinGravWorkBin */
     signed char min_extra_bin;  /*!< P[].MinExtraWorkBin (GALSF without CHIMES, else -1) */
     signed char min_hydro_bin;  /*!< CellP[].MinHydroWorkBin (gas only, else -1) */
     signed char skip;           /*!< 1 if a SUBFIND group decomposition leaves this particle out */
 };
+static_assert(TIMEBINS <= 127, "domain_particle_record::timebin requires TIMEBINS <= 127");
+static_assert(sizeof(struct domain_particle_record) == 32, "domain_particle_record must remain 32 bytes");
+
+/* Activity-frequency weight multiplier for gas timebin tb relative to ref_bin
+ * (clamped to [0, 6] => [1x, 64x] so coarse-bin work persists without letting ultra-fine single cells
+ * create indivisible top-leaf floors). Scale-invariant under normalization for 0 <= ref_bin - tb <= 6. */
+DOMAIN_COST_FUNCTION double domain_gas_freq_scale(int tb, int ref_bin)
+{
+    if(ref_bin < 0) {return 1.0;}
+    int diff = ref_bin - tb;
+    if(diff < 0) {diff = 0;}
+    if(diff > 6) {diff = 6;}
+    return (double)(1 << diff);
+}
+
+/* Pure predicate: 1 if persistent CellP[].CoolingEvalBucket holds a recorded GPU solve bucket [0..15]. */
+DOMAIN_COST_FUNCTION int domain_cooling_hinted_core(unsigned char bucket)
+{
+    return (bucket < (unsigned char) 16) ? 1 : 0;
+}
+
+/* Empirically fitted per-cell cooling work estimate from CoolingEvalBucket (fixed per-cell overhead
+ * plus midpoint of cooling_evals_to_bucket() inner evals; abandoned b=15 capped at budget+overhead;
+ * unhinted >=16 uses empirical mean). Pure switch avoids function-local static device storage. */
+DOMAIN_COST_FUNCTION double domain_cooling_raw_work_from_bucket(unsigned char bucket)
+{
+    switch(bucket)
+    {
+        case 0:  return 20.0;
+        case 1:  return 26.5;
+        case 2:  return 32.5;
+        case 3:  return 39.5;
+        case 4:  return 47.5;
+        case 5:  return 57.5;
+        case 6:  return 71.5;
+        case 7:  return 89.5;
+        case 8:  return 111.5;
+        case 9:  return 137.5;
+        case 10: return 169.5;
+        case 11: return 209.5;
+        case 12: return 257.5;
+        case 13: return 309.5;
+        case 14: return 350.0;
+        case 15: return 365.0;
+        default: return 48.0;
+    }
+}
 
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 /* Transport sub-steps gas cell i needs this step (1 if none beyond the hydro step). */
@@ -93,16 +141,9 @@ DOMAIN_COST_FUNCTION double domain_subcycle_raw_work_core(int i, struct particle
     return (n_need > 1) ? (double)(n_need - 1) : 0.0;
 }
 
-/* Activity-frequency-weighted s>0 subcycle work multiplier for timebin tb relative to ref_bin
- * (clamped to [0, 6] => [1x, 64x] so coarse-bin work persists without letting ultra-fine single cells
- * create indivisible top-leaf floors). Scale-invariant under normalization for 0 <= ref_bin - tb <= 6. */
 DOMAIN_COST_FUNCTION double domain_subcycle_freq_scale(int tb, int ref_bin)
 {
-    if(ref_bin < 0) {return 1.0;}
-    int diff = ref_bin - tb;
-    if(diff < 0) {diff = 0;}
-    if(diff > 6) {diff = 6;}
-    return (double)(1 << diff);
+    return domain_gas_freq_scale(tb, ref_bin);
 }
 
 /* Unified time-invariant s>0 transport subcycle work predicate shared by host and device totals/leaf sums. */
@@ -151,7 +192,8 @@ DOMAIN_COST_FUNCTION void domain_particle_record_fill(struct domain_particle_rec
 {
     const int is_gas = (pp[i].Type == 0);
     r->type = pp[i].Type;
-    r->timebin = pp[i].TimeBin;
+    r->timebin = (signed char) pp[i].TimeBin;
+    r->cool_bucket = is_gas ? cp[i].CoolingEvalBucket : (unsigned char) 0xFF;
     r->grav_work = pp[i].GravWork;
     r->min_grav_bin = pp[i].MinGravWorkBin;
 #if defined(GALSF) && !defined(CHIMES)
