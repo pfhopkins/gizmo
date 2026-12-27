@@ -195,6 +195,7 @@ static int g_test_inject_fail_tail_query  = 0;
 static int g_test_freeze_dp_calls         = 0;
 #endif
 
+/* Engine 1 is a single-instance MPI_COMM_WORLD runtime (initialized via ml_engine_init(MPI_COMM_WORLD)). */
 static int ml_engine_mpi_ntask(void)
 {
     static int cached_ntask = 0;

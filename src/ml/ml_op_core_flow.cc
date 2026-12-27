@@ -369,7 +369,8 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
 
 #if defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(HYDRO_DISABLE_ENTROPIC_FACE_SWITCH) && \
     (SLOPE_LIMITER_TOLERANCE < 2) && !defined(GENERAL_RELATIVITY)
-    /* Native MFM entropic face switch matching hydro_core_meshless_functions.h:1119-1180 bit-for-bit!
+    /* Native MFM slow-face / condition-number entropic face switch matching
+     * hydro_core_meshless_functions.h:1119-1180 (without the separate FaceClosureError pass).
      * Strictly symmetric trigger & strictly antisymmetric energy shift (dK + dU == 0 to machine precision). */
     {
         double eps_big = 0.5, eps_small = 1.0e-3;

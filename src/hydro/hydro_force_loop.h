@@ -102,6 +102,7 @@ struct HydroForceActiveData
     uint64_t ml_id;
     uint64_t ml_child;
     uint64_t ml_gen;
+    uint32_t ml_cf_pocket_mask; /* bitmask of armed CoreFlow face-tracked pockets containing this active cell */
 #endif
 };
 
@@ -271,9 +272,11 @@ struct HydroForceSpec
         active.pos             = kp[i].Pos;
         active.h_search        = h_search;
 #ifdef ML_SUPERSTEP
-        active.ml_id           = (uint64_t)kp[i].ID;
-        active.ml_child        = (uint64_t)kp[i].ID_child_number;
-        active.ml_gen          = (uint64_t)kp[i].ID_generation;
+        active.ml_id             = (uint64_t)kp[i].ID;
+        active.ml_child          = (uint64_t)kp[i].ID_child_number;
+        active.ml_gen            = (uint64_t)kp[i].ID_generation;
+        active.ml_cf_pocket_mask = ml_ss_cf_active_pocket_mask(ctx.ml_crosscut,
+                                                               active.ml_id, active.ml_child, active.ml_gen);
 #endif
 
         local.Pos = kp[i].Pos;
@@ -680,17 +683,17 @@ struct HydroForceSpec
                 }
             }
         }
-        if(neighbor.ml_crosscut.cf_n_pockets > 0 &&
+        if(active.ml_cf_pocket_mask != 0u &&
            (Fluxes.v[0] != 0.0 || Fluxes.v[1] != 0.0 || Fluxes.v[2] != 0.0)) {
             const double fx = (double)Fluxes.v[0], fy = (double)Fluxes.v[1], fz = (double)Fluxes.v[2];
             const uint64_t nid  = (uint64_t)neighbor.P[neighbor.j].ID;
             const uint64_t nch  = (uint64_t)neighbor.P[neighbor.j].ID_child_number;
             const uint64_t ngen = (uint64_t)neighbor.P[neighbor.j].ID_generation;
             for(int cf_p = 0; cf_p < neighbor.ml_crosscut.cf_n_pockets; cf_p++) {
+                if((active.ml_cf_pocket_mask & (1u << cf_p)) == 0u) {continue;}
                 double cf_rx = 0.0, cf_ry = 0.0, cf_rz = 0.0;
-                if(ml_ss_cf_face_match_one(neighbor.ml_crosscut, cf_p,
+                if(ml_ss_cf_face_match_nbr(neighbor.ml_crosscut, cf_p,
                                            (double)active.pos[0], (double)active.pos[1], (double)active.pos[2],
-                                           active.ml_id, active.ml_child, active.ml_gen,
                                            nid, nch, ngen, cf_rx, cf_ry, cf_rz)) {
                     double *dst = &neighbor.ml_crosscut.cf_ft_accum[cf_p * 6];
                     HYDRO_ATOMIC_ADD(&dst[0], fx);

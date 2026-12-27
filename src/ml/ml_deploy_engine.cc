@@ -1666,39 +1666,51 @@ bool ml_deploy_save_state(FILE *fd)
     }
 
     std::vector<GmldRecord> recs;
-    if(g_n_regions == 0 && g_staged_gmld.status == GMLD_STAGE_OK && !g_staged_gmld.recs.empty()) {
-        recs = g_staged_gmld.recs;
-    } else {
-        recs.reserve((size_t)g_n_regions);
-        for(int i = 0; i < g_n_regions; i++) {
-            const MlDeployRegionState &r = g_regions[i];
-            if(!r.used) {continue;}
-            GmldRecord rec{};
-            memcpy(rec.region_name, r.name, sizeof(rec.region_name));
-            memcpy(rec.op_name, r.op_name, sizeof(rec.op_name));
-            rec.slot_id        = (int32_t)r.slot_id;
-            rec.state          = (int32_t)r.state;
-            rec.shadow_passes  = (int32_t)r.shadow_passes;
-            rec.consec_rej     = (int32_t)r.consec_rejections;
-            rec.cooldown_steps = (int32_t)r.cooldown_steps;
-            rec.cooldown_rem   = (int32_t)r.cooldown_remaining;
-            rec.policy_hash    = r.policy_hash;
-            rec.ver_gen        = r.verified_id.generation;
-            rec.ver_topo       = r.verified_id.topology_epoch;
-            rec.ver_hash       = r.verified_id.content_hash;
-            rec.pend_gen       = r.pending_verify_id.generation;
-            rec.pend_topo      = r.pending_verify_id.topology_epoch;
-            rec.pend_hash      = r.pending_verify_id.content_hash;
-            rec.econ_u64[0]    = r.econ.proposals;
-            rec.econ_u64[1]    = r.econ.accepted;
-            rec.econ_u64[2]    = r.econ.rejected;
-            rec.econ_u64[3]    = r.econ.committed;
-            rec.econ_u64[4]    = r.econ.rolled_back;
-            rec.econ_u64[5]    = r.econ.shadow_evals;
-            rec.econ_f64[0]    = r.econ.total_eval_ms;
-            rec.econ_f64[1]    = r.econ.total_rollback_ms;
-            rec.econ_f64[2]    = r.econ.total_saved_ms;
-            recs.push_back(rec);
+    recs.reserve((size_t)g_n_regions + g_staged_gmld.recs.size());
+    for(int i = 0; i < g_n_regions; i++) {
+        const MlDeployRegionState &r = g_regions[i];
+        if(!r.used) {continue;}
+        GmldRecord rec{};
+        memcpy(rec.region_name, r.name, sizeof(rec.region_name));
+        memcpy(rec.op_name, r.op_name, sizeof(rec.op_name));
+        rec.slot_id        = (int32_t)r.slot_id;
+        rec.state          = (int32_t)r.state;
+        rec.shadow_passes  = (int32_t)r.shadow_passes;
+        rec.consec_rej     = (int32_t)r.consec_rejections;
+        rec.cooldown_steps = (int32_t)r.cooldown_steps;
+        rec.cooldown_rem   = (int32_t)r.cooldown_remaining;
+        rec.policy_hash    = r.policy_hash;
+        rec.ver_gen        = r.verified_id.generation;
+        rec.ver_topo       = r.verified_id.topology_epoch;
+        rec.ver_hash       = r.verified_id.content_hash;
+        rec.pend_gen       = r.pending_verify_id.generation;
+        rec.pend_topo      = r.pending_verify_id.topology_epoch;
+        rec.pend_hash      = r.pending_verify_id.content_hash;
+        rec.econ_u64[0]    = r.econ.proposals;
+        rec.econ_u64[1]    = r.econ.accepted;
+        rec.econ_u64[2]    = r.econ.rejected;
+        rec.econ_u64[3]    = r.econ.committed;
+        rec.econ_u64[4]    = r.econ.rolled_back;
+        rec.econ_u64[5]    = r.econ.shadow_evals;
+        rec.econ_f64[0]    = r.econ.total_eval_ms;
+        rec.econ_f64[1]    = r.econ.total_rollback_ms;
+        rec.econ_f64[2]    = r.econ.total_saved_ms;
+        recs.push_back(rec);
+    }
+    /* Preserve any unmatched validated dormant records from restart alongside live regions so
+     * Mode X -> Mode 0 -> Mode X restarts never drop dormant region state even if other regions live! */
+    if(g_staged_gmld.status == GMLD_STAGE_OK && !g_staged_gmld.recs.empty()) {
+        for(const GmldRecord &drec : g_staged_gmld.recs) {
+            bool dup = false;
+            for(const GmldRecord &lrec : recs) {
+                if(strncmp(drec.region_name, lrec.region_name, 32u) == 0 &&
+                   strncmp(drec.op_name, lrec.op_name, 32u) == 0 &&
+                   drec.slot_id == lrec.slot_id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if(!dup) {recs.push_back(drec);}
         }
     }
     /* Canonical deterministic order by (region_name, op_name, slot_id). */
@@ -2051,9 +2063,30 @@ bool ml_deploy_rebind_after_restart(MPI_Comm comm, uint64_t current_topo_epoch, 
             g_staged_gmld = GmldStaged{};
             return false;
         }
+        g_staged_gmld.blob.clear();
     }
 
-    g_staged_gmld = GmldStaged{};
+    /* Retain any unmatched staged records and any unconsumed GMLB blob so dormant subsystems
+     * survive intermediate restarts even when other regions are registered! */
+    std::vector<GmldRecord> rem_recs;
+    for(const GmldRecord &rec : g_staged_gmld.recs) {
+        bool bound = false;
+        for(int i = 0; i < g_n_regions; i++) {
+            const MlDeployRegionState &r = g_regions[i];
+            if(r.used &&
+               strncmp(rec.region_name, r.name, 32u) == 0 &&
+               strncmp(rec.op_name, r.op_name, 32u) == 0 &&
+               rec.slot_id == r.slot_id) {
+                bound = true;
+                break;
+            }
+        }
+        if(!bound) {rem_recs.push_back(rec);}
+    }
+    g_staged_gmld.recs = std::move(rem_recs);
+    if(g_staged_gmld.recs.empty() && g_staged_gmld.blob.empty()) {
+        g_staged_gmld = GmldStaged{};
+    }
     return true;
 }
 
