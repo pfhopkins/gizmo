@@ -7102,34 +7102,50 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
     const Kokkos::DefaultExecutionSpace default_exec{};
     const Kokkos::DefaultExecutionSpace &exec = fg_exec_p ? *fg_exec_p : default_exec;
 
-    std::vector<int> other_idx;
-    other_idx.reserve(g_ss_ctx.member_indices.size());
-    for(size_t k = 0; k < g_ss_ctx.member_indices.size(); k++) {
-        const int i = g_ss_ctx.member_indices[k];
-        if(i < 0 || i >= NumPart) {return false;}
-        if(g_ss_ctx.member_keys[k] == g_ss_ctx.anchor_bh_key) {continue;}
-        other_idx.push_back(i);
+    int n_other = 0;
+    Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> d_mem;
+    int st_loc = 1;
+    try {
+        std::vector<int> other_idx;
+        other_idx.reserve(g_ss_ctx.member_indices.size());
+        for(size_t k = 0; k < g_ss_ctx.member_indices.size(); k++) {
+            const int i = g_ss_ctx.member_indices[k];
+            if(i < 0 || i >= NumPart) {st_loc = 0; break;}
+            if(g_ss_ctx.member_keys[k] == g_ss_ctx.anchor_bh_key) {continue;}
+            other_idx.push_back(i);
+        }
+        if(st_loc) {
+            n_other = (int)other_idx.size();
+            d_mem = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>("ml_ss_wanc_mem", std::max(1, n_other));
+            auto h_mem = Kokkos::create_mirror_view(d_mem);
+            for(int q = 0; q < n_other; q++) {
+                const int i = other_idx[(size_t)q];
+                double dx = (double)P[i].Pos[0] - g_ss_ctx.open_x_com[0];
+                double dy = (double)P[i].Pos[1] - g_ss_ctx.open_x_com[1];
+                double dz = (double)P[i].Pos[2] - g_ss_ctx.open_x_com[2];
+                ss_wrap_delta(dx, dy, dz);
+                h_mem(q, 0) = dx;
+                h_mem(q, 1) = dy;
+                h_mem(q, 2) = dz;
+                h_mem(q, 3) = (double)P[i].Vel[0] - g_ss_ctx.open_v_com[0];
+                h_mem(q, 4) = (double)P[i].Vel[1] - g_ss_ctx.open_v_com[1];
+                h_mem(q, 5) = (double)P[i].Vel[2] - g_ss_ctx.open_v_com[2];
+                h_mem(q, 6) = (double)P[i].Mass;
+                h_mem(q, 7) = (double)ForceSoftening_KernelRadius(i);
+                h_mem(q, 8) = (P[i].Type == 0) ? 1.0 : 0.0;
+            }
+            if(n_other > 0) {
+                Kokkos::deep_copy(exec, d_mem, h_mem);
+                exec.fence();
+            }
+        }
+    } catch(...) {
+        st_loc = 0;
+        d_mem = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>();
     }
-    const int n_other = (int)other_idx.size();
-    Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> d_mem("ml_ss_wanc_mem", std::max(1, n_other));
-    auto h_mem = Kokkos::create_mirror_view(d_mem);
-    for(int q = 0; q < n_other; q++) {
-        const int i = other_idx[(size_t)q];
-        double dx = (double)P[i].Pos[0] - g_ss_ctx.open_x_com[0];
-        double dy = (double)P[i].Pos[1] - g_ss_ctx.open_x_com[1];
-        double dz = (double)P[i].Pos[2] - g_ss_ctx.open_x_com[2];
-        ss_wrap_delta(dx, dy, dz);
-        h_mem(q, 0) = dx;
-        h_mem(q, 1) = dy;
-        h_mem(q, 2) = dz;
-        h_mem(q, 3) = (double)P[i].Vel[0] - g_ss_ctx.open_v_com[0];
-        h_mem(q, 4) = (double)P[i].Vel[1] - g_ss_ctx.open_v_com[1];
-        h_mem(q, 5) = (double)P[i].Vel[2] - g_ss_ctx.open_v_com[2];
-        h_mem(q, 6) = (double)P[i].Mass;
-        h_mem(q, 7) = (double)ForceSoftening_KernelRadius(i);
-        h_mem(q, 8) = (P[i].Type == 0) ? 1.0 : 0.0;
-    }
-    if(n_other > 0) {Kokkos::deep_copy(exec, d_mem, h_mem);}
+    int st_all = 0;
+    MPI_Allreduce(&st_loc, &st_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!st_all) {return false;}
 
     double bh_dx = g_ss_ctx.open_anchor_pos0[0] - g_ss_ctx.open_x_com[0];
     double bh_dy = g_ss_ctx.open_anchor_pos0[1] - g_ss_ctx.open_x_com[1];
@@ -7169,12 +7185,33 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
         if(nn_ok_all) {
             const int M_grid = ml_ss_choose_anchor_subgrid_collective(
                 comm, exec, d_mem, n_other, r0_bh, m_bh, All.G, h_bh, dt_w);
-            Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace> d_sums("ml_ss_nn_ak_sums");
-            Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_sub_j("ml_ss_nn_ak_subj", M_grid);
-            Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_need("ml_ss_nn_ak_need");
-            auto h_sums  = Kokkos::create_mirror_view(d_sums);
-            auto h_sub_j = Kokkos::create_mirror_view(d_sub_j);
-            auto h_need  = Kokkos::create_mirror_view(d_need);
+            Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace> d_sums;
+            Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_sub_j;
+            Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_need;
+            Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace>::HostMirror h_sums;
+            Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>::HostMirror h_sub_j;
+            Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>::HostMirror h_need;
+            std::vector<double> loc_sj, glob_sj;
+            int ak_loc = 1;
+            try {
+                d_sums  = Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace>("ml_ss_nn_ak_sums");
+                d_sub_j = Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>("ml_ss_nn_ak_subj", M_grid);
+                d_need  = Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>("ml_ss_nn_ak_need");
+                h_sums  = Kokkos::create_mirror_view(d_sums);
+                h_sub_j = Kokkos::create_mirror_view(d_sub_j);
+                h_need  = Kokkos::create_mirror_view(d_need);
+                loc_sj.assign((size_t)M_grid * 3u, 0.0);
+                glob_sj.assign((size_t)M_grid * 3u, 0.0);
+            } catch(...) {
+                ak_loc = 0;
+            }
+            int ak_all = 0;
+            MPI_Allreduce(&ak_loc, &ak_all, 1, MPI_INT, MPI_LAND, comm);
+            if(!ak_all) {
+                if(l_tg1.active) {(void)ml_engine_release_lease_raw(l_tg1, fg_exec_p);}
+                if(l_tg0.active) {(void)ml_engine_release_lease_raw(l_tg0, fg_exec_p);}
+                return false;
+            }
             Kokkos::deep_copy(exec, d_sums, 0.0);
             Kokkos::deep_copy(exec, d_sub_j, 0.0);
             Kokkos::deep_copy(exec, d_need, 0);
@@ -7201,7 +7238,6 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
                 for(int c = 0; c < ML_SS_ANC_SUM_COLS; c++) {loc_f[m * ML_SS_ANC_SUM_COLS + c] = h_sums(m, c);}
             }
             MPI_Allreduce(loc_f, glob_f, ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS, MPI_DOUBLE, MPI_SUM, comm);
-            std::vector<double> loc_sj((size_t)M_grid * 3u, 0.0), glob_sj((size_t)M_grid * 3u, 0.0);
             for(int j = 0; j < M_grid; j++) {
                 for(int d = 0; d < 3; d++) {loc_sj[(size_t)j * 3u + (size_t)d] = h_sub_j(j, d);}
             }
@@ -7209,14 +7245,17 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
 
             if(glob_nk == 0) {
                 MlSsAnchorTraj tr{};
-                if(ml_ss_certify_stationary_anchor_knots(
-                       glob_f, glob_sj.data(), M_grid,
-                       m_bh, dt_w, All.G, r_ref, g_ss_ctx.open_r_cut, r0_bh, v0_bh, tr)) {
+                int cert_loc = ml_ss_certify_stationary_anchor_knots(
+                    glob_f, glob_sj.data(), M_grid,
+                    m_bh, dt_w, All.G, r_ref, g_ss_ctx.open_r_cut, r0_bh, v0_bh, tr) ? 1 : 0;
+                int cert_all = 0;
+                MPI_Allreduce(&cert_loc, &cert_all, 1, MPI_INT, MPI_LAND, comm);
+                if(cert_all != 0) {
                     g_ss_ctx.open_anc_traj = tr;
                     return true;
                 }
-                /* Exact stationary cert genuinely failed: latch moving-anchor
-                 * KDK mode so the fallback Picard solver can never silently flip use_kdk_mode back to 0! */
+                /* Exact stationary cert genuinely failed (or failed allocation on any rank):
+                 * latch moving-anchor KDK mode collectively across ALL ranks! */
                 force_kdk_after_cert_fail = true;
             } else {
                 force_kdk_after_cert_fail = true;
@@ -8554,6 +8593,23 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
     if(g_ss_ctx.window_has_gas) {
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+        auto rollback_pre_open_rt = [&]() {
+            g_ss_ctx.open_rt_res = MlRtWindowResult{};
+            g_ss_ctx.open_ti_beg = (int64_t)All.Ti_Current;
+            g_ss_ctx.e2_commit_point_of_no_return = 0;
+            ml_deploy_signal_interrupt(rid, ML_DEPLOY_INT_USER);
+            uint64_t gint_rt = 0ULL;
+            const MlDeployPollOutcome po_rt = ml_deploy_poll_interrupt_or_commit(
+                MPI_COMM_WORLD, rid, txn_id, 0ULL, /*finish_window=*/false, &gint_rt);
+            abort_open_cleanup();
+            if(po_rt == ML_DEPLOY_POLL_FATAL_RECOVERY || po_rt == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+                gizmo_request_controlled_stop(7891, "ml_superstep: fatal recovery in t0 pre-open RT veto",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("ml_superstep:pre_open_rt");
+                return;
+            }
+            g_ss_ctx.stat_ood_vetoes++;
+        };
         /* Collective 2nd-order symplectic Velocity-Verlet self-gravity kick correction for
          * window_rt_subhydro: updates v1 += 0.5 * (a_grav_core(x1) - a_grav_core(x0)) * dt_phys
          * on GPU via Kokkos::parallel_for (< 0.2 ms, identical across 1 & N MPI ranks!) so
@@ -8561,27 +8617,55 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         if(g_ss_ctx.window_rt_subhydro) {
             struct RtGravWire { double x0[3]; double x1[3]; double m; double h; };
             const int n_loc = (int)g_ss_ctx.open_props_local.size();
-            std::vector<RtGravWire> loc_w((size_t)n_loc);
-            for(int k = 0; k < n_loc; k++) {
-                const int i = g_ss_ctx.open_props_local[(size_t)k].p_idx;
-                for(int d = 0; d < 3; d++) {
-                    loc_w[(size_t)k].x0[d] = (double)P[i].Pos[d];
-                    loc_w[(size_t)k].x1[d] = g_ss_ctx.open_props_local[(size_t)k].x1[d];
-                }
-                loc_w[(size_t)k].m = (double)P[i].Mass;
-                loc_w[(size_t)k].h = std::max(1.0e-6, (double)ForceSoftening_KernelRadius(i));
-            }
             int nr = 1, rk = 0;
             MPI_Comm_size(MPI_COMM_WORLD, &nr);
             MPI_Comm_rank(MPI_COMM_WORLD, &rk);
-            std::vector<int> rcnts((size_t)nr, 0), rdispls((size_t)nr, 0);
+            std::vector<RtGravWire> loc_w;
+            std::vector<int> rcnts, rdispls;
+            int p1_loc = 1;
+            try {
+                loc_w.resize((size_t)n_loc);
+                rcnts.assign((size_t)nr, 0);
+                rdispls.assign((size_t)nr, 0);
+                for(int k = 0; k < n_loc; k++) {
+                    const int i = g_ss_ctx.open_props_local[(size_t)k].p_idx;
+                    for(int d = 0; d < 3; d++) {
+                        loc_w[(size_t)k].x0[d] = (double)P[i].Pos[d];
+                        loc_w[(size_t)k].x1[d] = g_ss_ctx.open_props_local[(size_t)k].x1[d];
+                    }
+                    loc_w[(size_t)k].m = (double)P[i].Mass;
+                    loc_w[(size_t)k].h = std::max(1.0e-6, (double)ForceSoftening_KernelRadius(i));
+                }
+            } catch(...) {p1_loc = 0;}
+            int p1_all = 0;
+            MPI_Allreduce(&p1_loc, &p1_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!p1_all) {rollback_pre_open_rt(); return;}
+
             int my_b = n_loc * (int)sizeof(RtGravWire);
             MPI_Allgather(&my_b, 1, MPI_INT, rcnts.data(), 1, MPI_INT, MPI_COMM_WORLD);
             int tot_b = 0;
             for(int r = 0; r < nr; r++) {rdispls[(size_t)r] = tot_b; tot_b += rcnts[(size_t)r];}
             const int n_all = tot_b / (int)sizeof(RtGravWire);
             if(n_all > 1 && n_all <= 16384) {
-                std::vector<RtGravWire> all_w((size_t)n_all);
+                std::vector<RtGravWire> all_w;
+                Kokkos::View<double *[8], Kokkos::DefaultExecutionSpace> d_w;
+                Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_dv;
+                Kokkos::View<double *[8], Kokkos::DefaultExecutionSpace>::HostMirror h_w;
+                Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>::HostMirror h_dv;
+                int p2_loc = 1;
+                try {
+                    all_w.resize((size_t)n_all);
+                    if(n_loc > 0) {
+                        d_w  = Kokkos::View<double *[8], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_w", n_all);
+                        d_dv = Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_dv", n_loc);
+                        h_w  = Kokkos::create_mirror_view(d_w);
+                        h_dv = Kokkos::create_mirror_view(d_dv);
+                    }
+                } catch(...) {p2_loc = 0;}
+                int p2_all = 0;
+                MPI_Allreduce(&p2_loc, &p2_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                if(!p2_all) {rollback_pre_open_rt(); return;}
+
                 if(nr == 1) {all_w = loc_w;}
                 else {
                     MPI_Allgatherv(loc_w.empty() ? nullptr : loc_w.data(), my_b, MPI_BYTE,
@@ -8589,10 +8673,6 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 }
                 if(n_loc > 0) {
                     const int my_off = rdispls[(size_t)rk] / (int)sizeof(RtGravWire);
-                    Kokkos::View<double *[8], Kokkos::DefaultExecutionSpace> d_w("ml_ss_rtg_w", n_all);
-                    Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_dv("ml_ss_rtg_dv", n_loc);
-                    auto h_w = Kokkos::create_mirror_view(d_w);
-                    auto h_dv = Kokkos::create_mirror_view(d_dv);
                     for(int j = 0; j < n_all; j++) {
                         h_w(j, 0) = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
                         h_w(j, 3) = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
@@ -8661,26 +8741,32 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             g_ss_ctx.open_rt_res = MlRtWindowResult{};
             std::vector<int> core_gas_idx, core_src_idx, core_gas_prop_k;
             std::vector<double> core_pos_end, core_vel_end, core_u_end;
-            const size_t n_mem = g_ss_ctx.member_indices.size();
-            for(size_t k = 0; k < n_mem; k++) {
-                const int i = g_ss_ctx.member_indices[k];
-                if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
-                if(P[i].Type == 0) {
-                    core_gas_idx.push_back(i);
-                    core_gas_prop_k.push_back((int)k);
-                    for(int d = 0; d < 3; d++) {
-                        core_pos_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].x1[d] : (double)P[i].Pos[d]);
-                        core_vel_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].v1[d] : (double)P[i].Vel[d]);
+            int rt_prep_loc = 1;
+            try {
+                const size_t n_mem = g_ss_ctx.member_indices.size();
+                for(size_t k = 0; k < n_mem; k++) {
+                    const int i = g_ss_ctx.member_indices[k];
+                    if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+                    if(P[i].Type == 0) {
+                        core_gas_idx.push_back(i);
+                        core_gas_prop_k.push_back((int)k);
+                        for(int d = 0; d < 3; d++) {
+                            core_pos_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].x1[d] : (double)P[i].Pos[d]);
+                            core_vel_end.push_back((k < g_ss_ctx.open_props_local.size()) ? g_ss_ctx.open_props_local[k].v1[d] : (double)P[i].Vel[d]);
+                        }
+                        const double u_hyd_only = (k < g_ss_ctx.open_props_local.size())
+                                                ? std::max((double)All.MinEgySpec,
+                                                           g_ss_ctx.open_props_local[k].u1 - g_ss_ctx.open_props_local[k].du_cool_signed)
+                                                : (double)CellP[i].InternalEnergy;
+                        core_u_end.push_back(u_hyd_only);
+                    } else {
+                        core_src_idx.push_back(i);
                     }
-                    const double u_hyd_only = (k < g_ss_ctx.open_props_local.size())
-                                            ? std::max((double)All.MinEgySpec,
-                                                       g_ss_ctx.open_props_local[k].u1 - g_ss_ctx.open_props_local[k].du_cool_signed)
-                                            : (double)CellP[i].InternalEnergy;
-                    core_u_end.push_back(u_hyd_only);
-                } else {
-                    core_src_idx.push_back(i);
                 }
-            }
+            } catch(...) {rt_prep_loc = 0;}
+            int rt_prep_all = 0;
+            MPI_Allreduce(&rt_prep_loc, &rt_prep_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!rt_prep_all) {rollback_pre_open_rt(); return;}
             const bool rt_ok = ml_op_rt_solve_window_collective(
                 MPI_COMM_WORLD, topo_ep, g_ss_ctx.mode, want_modeb, dt_phys,
                 x_com, R_CUT,
@@ -8690,24 +8776,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 core_u_end.empty()   ? nullptr : core_u_end.data(),
                 core_src_idx.empty() ? nullptr : core_src_idx.data(), (int)core_src_idx.size(),
                 g_ss_ctx.open_rt_res);
-            if(!rt_ok) {
-                g_ss_ctx.open_rt_res = MlRtWindowResult{};
-                g_ss_ctx.open_ti_beg = (int64_t)All.Ti_Current;
-                g_ss_ctx.e2_commit_point_of_no_return = 0;
-                ml_deploy_signal_interrupt(rid, ML_DEPLOY_INT_USER);
-                uint64_t gint_rt = 0ULL;
-                const MlDeployPollOutcome po_rt = ml_deploy_poll_interrupt_or_commit(
-                    MPI_COMM_WORLD, rid, txn_id, 0ULL, /*finish_window=*/false, &gint_rt);
-                abort_open_cleanup();
-                if(po_rt == ML_DEPLOY_POLL_FATAL_RECOVERY || po_rt == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
-                    gizmo_request_controlled_stop(7891, "ml_superstep: fatal recovery in t0 pre-open RT veto",
-                                                  __FILE__, __LINE__, __FUNCTION__);
-                    gizmo_exit_bad_stop_if_requested("ml_superstep:pre_open_rt");
-                    return;
-                }
-                g_ss_ctx.stat_ood_vetoes++;
-                return;
-            }
+            if(!rt_ok) {rollback_pre_open_rt(); return;}
             /* Fold coupled RT+cooling thermal state & RP velocity increment into open_props_local BEFORE projection! */
             for(size_t g = 0; g < core_gas_prop_k.size(); g++) {
                 const size_t k = (size_t)core_gas_prop_k[g];
