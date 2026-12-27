@@ -7943,7 +7943,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         ml_ss_mp::Stage41ConfigFlags s41_cfg = ml_ss_mp::stage41_compile_flags();
         s41_cfg.comoving   = (All.ComovingIntegrationOn != 0);
         s41_cfg.any_wakeup = (glob_any_wakeup != 0);
-        const bool gas_stage41_ok = (glob_any_gas == 0) || ml_ss_mp::stage41_admission_allowed(s41_cfg);
+        /* Cohort-aware gas admission: apply Stage 4.1 gas/cooling/RT compile checks only when the
+         * resolved pocket cohort contains gas (glob_has_gas_in), while preserving all exterior
+         * separation, gap, tidal, softening, and dilation checks for collisionless pockets. */
+        const bool gas_stage41_ok = (glob_has_gas_in == 0) || ml_ss_mp::stage41_admission_allowed(s41_cfg);
         g_ss_ctx.has_gas_core      = glob_has_gas_in;
         g_ss_ctx.open_h_core_max   = glob_h_core_max;
         g_ss_ctx.open_h_ext_max    = glob_h_ext_max;
@@ -7971,7 +7974,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             has_clean_gap && !has_continuous_gas_collar && far_field_ok &&
             (All.ComovingIntegrationOn == 0) && gas_stage41_ok &&
             (glob_bad_soft == 0) && (glob_bad_dil == 0);
-        if(glob_any_gas && !gas_stage41_ok) {return;}
+        if(glob_has_gas_in && !gas_stage41_ok) {return;}
     }
 
     if(glob_n_in <= 0 || glob_min_in_bin >= TIMEBINS - 1) {return;}
@@ -8153,15 +8156,23 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
      * member capture, and Mode B source masking (zero predicate disagreement!).
      * Allocate is_member_cand ONLY when want_modeb needs complement masks (0 NumPart alloc on sparse Mode A!). */
     std::vector<uint8_t> is_member_cand;
-    if(want_modeb) {is_member_cand.assign((size_t)NumPart, 0u);}
     std::vector<int> cand_indices;
     std::vector<int> cand_native_bins;
     std::vector<int64_t> cand_native_dt_steps;
     std::vector<MlParticleKey> cand_keys;
-    cand_indices.reserve((size_t)n_act);
-    cand_native_bins.reserve((size_t)n_act);
-    cand_native_dt_steps.reserve((size_t)n_act);
-    cand_keys.reserve((size_t)n_act);
+    int cand_alloc_loc = 1;
+    try {
+        if(want_modeb) {is_member_cand.assign((size_t)NumPart, 0u);}
+        cand_indices.reserve((size_t)n_act);
+        cand_native_bins.reserve((size_t)n_act);
+        cand_native_dt_steps.reserve((size_t)n_act);
+        cand_keys.reserve((size_t)n_act);
+    } catch(...) {
+        cand_alloc_loc = 0;
+    }
+    int cand_alloc_all = 0;
+    MPI_Allreduce(&cand_alloc_loc, &cand_alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!cand_alloc_all) {return;}
     for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
         const int i = ActiveParticleList[(size_t)k];
         /* For Certified Sync Mode A with Gas (allow_sync_modea_gas), promote ALL core particles
@@ -8419,12 +8430,26 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     g_ss_ctx.member_keys            = std::move(cand_keys);
 
     /* Derive candidate gas state collectively from the EXACT resolved member cohort BEFORE
-     * training, shadow verification, and proposal (P0-5!), and clear cleanly on every rejection! */
+     * training, shadow verification, and proposal (P0-5!), and clear cleanly on every rejection!
+     * Fixed-potential primary path (pot_kind != 0) is strictly collisionless; live-gravity gas
+     * cohorts must satisfy full Stage 4.1 admission (incl. COOLING_SOLVE_IN_HOST_LIBRARY / RT). */
     int loc_cand_gas = 0, glob_cand_gas = 0;
     for(int i : g_ss_ctx.member_indices) {
         if(i >= 0 && i < NumPart && P[i].Type == 0 && P[i].Mass > 0.0) {loc_cand_gas = 1; break;}
     }
     MPI_Allreduce(&loc_cand_gas, &glob_cand_gas, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(glob_cand_gas != 0) {
+        ml_ss_mp::Stage41ConfigFlags cand_s41 = ml_ss_mp::stage41_compile_flags();
+        cand_s41.comoving   = (All.ComovingIntegrationOn != 0);
+        cand_s41.any_wakeup = false;
+        if(g_ss_ctx.pot_kind != 0 || !ml_ss_mp::stage41_admission_allowed(cand_s41)) {
+            g_ss_ctx.has_gas_core              = 0;
+            g_ss_ctx.window_has_gas            = 0;
+            g_ss_ctx.window_continuous_gas_cut = 0;
+            g_ss_ctx.stat_ood_vetoes++;
+            return;
+        }
+    }
     g_ss_ctx.has_gas_core   = glob_cand_gas;
     g_ss_ctx.window_has_gas = (glob_cand_gas && g_ss_ctx.pot_kind == 0) ? 1 : 0;
     g_ss_ctx.window_continuous_gas_cut = (has_continuous_gas_collar && g_ss_ctx.window_has_gas) ? 1 : 0;

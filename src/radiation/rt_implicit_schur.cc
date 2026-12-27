@@ -329,9 +329,13 @@ struct RtImpDevWs {
     int    *d_band_conv    = nullptr; size_t cap_band_conv    = 0; /* [NB] */
     int    *d_kick_lim_hits= nullptr; size_t cap_kick_lim_hits= 0; /* [1] */
 
-    /* Host staging buffers for P_sub / C_sub (avoids repeated heap allocs) */
+    /* Host staging & scratch buffers (pre-sized inside voted ensure_cells; zero post-vote heap allocs) */
     std::vector<struct particle_data> h_P_sub;
     std::vector<struct gas_cell_data> h_C_sub;
+    std::vector<double>               h_km_ratios;
+    std::vector<double>               h_fct_dt_cfl;
+    std::vector<double>               h_fct_dt_eff;
+    std::vector<int>                  h_fct_stride;
 
     bool ensure_cells(int n_core, int n_tot, int n_src)
     {
@@ -340,8 +344,16 @@ struct RtImpDevWs {
         const size_t ng  = (size_t)std::max(1, n_tot - n_core);
         const size_t ns  = (size_t)std::max(1, n_src);
         const size_t nb  = (size_t)N_RT_FREQ_BINS;
-        if(h_P_sub.size() < nt) {h_P_sub.resize(nt);}
-        if(h_C_sub.size() < nt) {h_C_sub.resize(nt);}
+        try {
+            if(h_P_sub.size() < nt)      {h_P_sub.resize(nt);}
+            if(h_C_sub.size() < nt)      {h_C_sub.resize(nt);}
+            if(h_km_ratios.size() < nc)  {h_km_ratios.resize(nc);}
+            if(h_fct_dt_cfl.size() < nc) {h_fct_dt_cfl.resize(nc);}
+            if(h_fct_dt_eff.size() < nc) {h_fct_dt_eff.resize(nc);}
+            if(h_fct_stride.size() < nc) {h_fct_stride.resize(nc);}
+        } catch(...) {
+            return false;
+        }
         return rt_dev_ensure(d_P_sub,        cap_P_sub,        nt,             "rt_imp_d_P") &&
                rt_dev_ensure(d_C_sub,        cap_C_sub,        nt,             "rt_imp_d_C") &&
                rt_dev_ensure(d_P_bak,        cap_P_bak,        nc,             "rt_imp_d_P_bak") &&
@@ -499,6 +511,10 @@ struct RtImpDevWs {
         rt_dev_free(d_kick_lim_hits, cap_kick_lim_hits);
         h_P_sub.clear(); h_P_sub.shrink_to_fit();
         h_C_sub.clear(); h_C_sub.shrink_to_fit();
+        h_km_ratios.clear(); h_km_ratios.shrink_to_fit();
+        h_fct_dt_cfl.clear(); h_fct_dt_cfl.shrink_to_fit();
+        h_fct_dt_eff.clear(); h_fct_dt_eff.shrink_to_fit();
+        h_fct_stride.clear(); h_fct_stride.shrink_to_fit();
     }
 };
 
@@ -1729,9 +1745,15 @@ static int rt_run_explicit_fct_segment_dev(RtImpDevWs &ws,
     if(n_pow2 > RT_IMP_MAX_SUBSTEPS) {return -1;}
     const double dt_base = dt_seg / (double)n_pow2;
 
-    std::vector<double> dt_cfl((size_t)n_core, dt_seg);
-    rt_copy_d2h(dt_cfl.data(), d_dt_cfl, (size_t)n_core);
-    std::vector<double> dt_eff((size_t)n_core, dt_seg);
+    if((int)ws.h_fct_dt_cfl.size() < n_core ||
+       (int)ws.h_fct_dt_eff.size() < n_core ||
+       (int)ws.h_fct_stride.size() < n_core) {
+        return -1;
+    }
+    double *dt_cfl = ws.h_fct_dt_cfl.data();
+    double *dt_eff = ws.h_fct_dt_eff.data();
+    int    *stride = ws.h_fct_stride.data();
+    rt_copy_d2h(dt_cfl, d_dt_cfl, (size_t)n_core);
     for(int i = 0; i < n_core; i++) {
         double d_i = dt_cfl[(size_t)i];
         for(int p = g.row_ptr[(size_t)i]; p < g.row_ptr[(size_t)(i + 1)]; p++) {
@@ -1740,7 +1762,6 @@ static int rt_run_explicit_fct_segment_dev(RtImpDevWs &ws,
         }
         dt_eff[(size_t)i] = d_i;
     }
-    std::vector<int> stride((size_t)n_core, 1);
     for(int i = 0; i < n_core; i++) {
         int s = 1;
         while((s << 1) <= n_pow2 && (double)(s << 1) * dt_base <= 0.25 * dt_eff[(size_t)i]) {s <<= 1;}
@@ -1759,7 +1780,7 @@ static int rt_run_explicit_fct_segment_dev(RtImpDevWs &ws,
         }
         if(!changed) {break;}
     }
-    rt_copy_h2d(ws.d_stride, stride.data(), (size_t)n_core);
+    rt_copy_h2d(ws.d_stride, stride, (size_t)n_core);
 
     int *d_stride    = ws.d_stride;
     uint8_t *d_act   = ws.d_act;
@@ -2349,18 +2370,19 @@ static bool rt_schur_solve_and_commit_dev(RtImpDevWs &ws,
 }
 
 
-/* Compute p99 of c * dt_seg / h_i so one single tiny cell does not force excessive K_macro */
-static int rt_choose_k_macro(const struct particle_data *h_P, int n_core, double dt_seg)
+/* Compute p99 of c * dt_seg / h_i so one single tiny cell does not force excessive K_macro
+ * (uses pre-allocated workspace scratch ratios_scratch[0..n_core-1]; zero heap allocs). */
+static int rt_choose_k_macro(const struct particle_data *h_P, int n_core, double dt_seg,
+                             double *ratios_scratch)
 {
-    if(n_core <= 0) {return 4;}
-    std::vector<double> ratios((size_t)n_core, 0.0);
+    if(n_core <= 0 || !ratios_scratch) {return 4;}
     for(int i = 0; i < n_core; i++) {
         const double hi = std::max(1.0e-30, (double)h_P[i].Get_Particle_Size() * All.cf_atime);
-        ratios[(size_t)i] = C_LIGHT_CODE_REDUCED * dt_seg / hi;
+        ratios_scratch[(size_t)i] = C_LIGHT_CODE_REDUCED * dt_seg / hi;
     }
-    const size_t idx99 = std::min(ratios.size() - 1u, (size_t)(0.99 * (double)ratios.size()));
-    std::nth_element(ratios.begin(), ratios.begin() + (ptrdiff_t)idx99, ratios.end());
-    const double p99 = ratios[idx99];
+    const size_t idx99 = std::min((size_t)n_core - 1u, (size_t)(0.99 * (double)n_core));
+    std::nth_element(ratios_scratch, ratios_scratch + (ptrdiff_t)idx99, ratios_scratch + (ptrdiff_t)n_core);
+    const double p99 = ratios_scratch[idx99];
     const int km = (int)std::ceil(p99 / 4.0);
     return std::max(4, std::min(8, km));
 }
@@ -2896,7 +2918,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
             double floor_bak[N_RT_FREQ_BINS];
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {floor_bak[kf] = floor_added[kf];}
 
-            const int K_macro = (k_macro_override > 0) ? k_macro_override : rt_choose_k_macro(h_P, n_core_glob, dt_seg);
+            const int K_macro = (k_macro_override > 0) ? k_macro_override : rt_choose_k_macro(h_P, n_core_glob, dt_seg, ws.h_km_ratios.data());
             const double dt_m = dt_seg / (double)K_macro;
 
             std::fill(h_all_dt.begin(), h_all_dt.end(), dt_m);
@@ -3009,13 +3031,21 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {floor_added[kf] = floor_bak[kf];}
                     const int ns = rt_run_explicit_fct_segment_dev(ws, n_core_glob, n_tot, n_src_glob, graph,
                                                                    dt_seg, track_ghost, floor_added, allow_nonfatal_probe, apply_rad_pressure);
-                    if(ns < 0) {solver_ok = false;} else {total_substeps += ns;}
+                    int fct_ok_loc = (ns >= 0) ? 1 : 0, fct_ok_glob = fct_ok_loc;
+                    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+                        MPI_Allreduce(&fct_ok_loc, &fct_ok_glob, 1, MPI_INT, MPI_LAND, comm);
+                    }
+                    if(!fct_ok_glob) {solver_ok = false;} else {total_substeps += ns;}
                 }
             }
         } else {
             const int ns = rt_run_explicit_fct_segment_dev(ws, n_core_glob, n_tot, n_src_glob, graph,
                                                            dt_seg, track_ghost, floor_added, allow_nonfatal_probe, apply_rad_pressure);
-            if(ns < 0) {solver_ok = false;} else {total_substeps += ns;}
+            int fct_ok_loc = (ns >= 0) ? 1 : 0, fct_ok_glob = fct_ok_loc;
+            if(comm != MPI_COMM_NULL && n_ranks > 1) {
+                MPI_Allreduce(&fct_ok_loc, &fct_ok_glob, 1, MPI_INT, MPI_LAND, comm);
+            }
+            if(!fct_ok_glob) {solver_ok = false;} else {total_substeps += ns;}
         }
     }
 
