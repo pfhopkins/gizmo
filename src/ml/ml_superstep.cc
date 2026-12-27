@@ -8693,80 +8693,100 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 double pm_asmthfac0; double pm_asmthfac1;
                 int ptype; int ags_bf;
             };
-            const int n_loc = (int)g_ss_ctx.open_props_local.size();
-            int nr = 1, rk = 0;
-            MPI_Comm_size(MPI_COMM_WORLD, &nr);
-            MPI_Comm_rank(MPI_COMM_WORLD, &rk);
-            std::vector<RtGravWire> loc_w;
-            std::vector<int> rcnts, rdispls;
-            int p1_loc = 1;
-            try {
-                loc_w.resize((size_t)n_loc);
-                rcnts.assign((size_t)nr, 0);
-                rdispls.assign((size_t)nr, 0);
-                for(int k = 0; k < n_loc; k++) {
-                    const int i = g_ss_ctx.open_props_local[(size_t)k].p_idx;
-                    for(int d = 0; d < 3; d++) {
-                        loc_w[(size_t)k].x0[d] = (double)P[i].Pos[d];
-                        loc_w[(size_t)k].x1[d] = g_ss_ctx.open_props_local[(size_t)k].x1[d];
-                    }
-                    loc_w[(size_t)k].m = (double)P[i].Mass;
-                    double h0_i = compute_force_softening_kernel_radius_P(P[i]);
-                    double z0_i = 0.0;
-                    struct particle_data p1_tmp = P[i];
-                    p1_tmp.Pos[0] = loc_w[(size_t)k].x1[0];
-                    p1_tmp.Pos[1] = loc_w[(size_t)k].x1[1];
-                    p1_tmp.Pos[2] = loc_w[(size_t)k].x1[2];
-                    double h1_i = compute_force_softening_kernel_radius_P(p1_tmp);
-                    double z1_i = 0.0;
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
-                    grav_target_select_soft_and_zeta(P[i].Type, (double)P[i].AGS_zeta, h0_i, z0_i);
-                    grav_target_select_soft_and_zeta(p1_tmp.Type, (double)p1_tmp.AGS_zeta, h1_i, z1_i);
-#endif
-                    loc_w[(size_t)k].h0    = std::max(0.0, h0_i);
-                    loc_w[(size_t)k].zeta0 = z0_i;
-                    loc_w[(size_t)k].h1    = std::max(0.0, h1_i);
-                    loc_w[(size_t)k].zeta1 = z1_i;
-#ifdef PMGRID
-                    double asmth0_i = (double)All.Asmth[0];
-                    double asmth1_i = (double)All.Asmth[0];
-#ifdef PM_PLACEHIGHRESREGION
-                    if(pmforce_is_particle_high_res(P[i].Type, P[i].Pos)) {
-                        asmth0_i = (double)All.Asmth[1];
-                    }
-                    if(pmforce_is_particle_high_res(p1_tmp.Type, p1_tmp.Pos)) {
-                        asmth1_i = (double)All.Asmth[1];
-                    }
-#endif
-                    loc_w[(size_t)k].pm_asmthfac0 = grav_pm_asmthfac(asmth0_i);
-                    loc_w[(size_t)k].pm_asmthfac1 = grav_pm_asmthfac(asmth1_i);
-#else
-                    loc_w[(size_t)k].pm_asmthfac0 = 0.0;
-                    loc_w[(size_t)k].pm_asmthfac1 = 0.0;
-#endif
-                    loc_w[(size_t)k].ptype = (int)P[i].Type;
-#if defined(ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING)
-                    loc_w[(size_t)k].ags_bf = gravtree_ags_kernel_shared_bitflag(P[i].Type);
-#else
-                    loc_w[(size_t)k].ags_bf = 0;
-#endif
-                }
-            } catch(...) {p1_loc = 0;}
-            int p1_all = 0;
-            MPI_Allreduce(&p1_loc, &p1_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            if(!p1_all) {rollback_pre_open_rt(); return;}
-
-            int my_b = n_loc * (int)sizeof(RtGravWire);
-            MPI_Allgather(&my_b, 1, MPI_INT, rcnts.data(), 1, MPI_INT, MPI_COMM_WORLD);
-            int tot_b = 0;
-            for(int r = 0; r < nr; r++) {rdispls[(size_t)r] = tot_b; tot_b += rcnts[(size_t)r];}
-            const int n_all = tot_b / (int)sizeof(RtGravWire);
-            if(n_all > 16384) {
+            const uint64_t n_loc_u64 = (uint64_t)g_ss_ctx.open_props_local.size();
+            uint64_t n_all_u64 = 0ULL;
+            MPI_Allreduce(&n_loc_u64, &n_all_u64, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+            if(n_all_u64 > 16384ULL) {
                 /* Fail closed to native when cohort exceeds pairwise RT Verlet gravity cap. */
                 rollback_pre_open_rt();
                 return;
             }
-            if(n_all > 1) {
+            if(n_all_u64 > 1ULL) {
+                const int n_loc = (int)n_loc_u64;
+                const int n_all = (int)n_all_u64;
+                int nr = 1, rk = 0;
+                MPI_Comm_size(MPI_COMM_WORLD, &nr);
+                MPI_Comm_rank(MPI_COMM_WORLD, &rk);
+                std::vector<RtGravWire> loc_w;
+                std::vector<int> rcnts, rdispls;
+                int p1_loc = 1;
+                try {
+                    loc_w.resize((size_t)n_loc);
+                    rcnts.assign((size_t)nr, 0);
+                    rdispls.assign((size_t)nr, 0);
+                    for(int k = 0; k < n_loc; k++) {
+                        const int i = g_ss_ctx.open_props_local[(size_t)k].p_idx;
+                        for(int d = 0; d < 3; d++) {
+                            loc_w[(size_t)k].x0[d] = (double)P[i].Pos[d];
+                            loc_w[(size_t)k].x1[d] = g_ss_ctx.open_props_local[(size_t)k].x1[d];
+                        }
+                        loc_w[(size_t)k].m = (double)P[i].Mass;
+                        double h0_i = compute_force_softening_kernel_radius_P(P[i]);
+                        double z0_i = 0.0;
+                        struct particle_data p1_tmp = P[i];
+                        p1_tmp.Pos[0] = loc_w[(size_t)k].x1[0];
+                        p1_tmp.Pos[1] = loc_w[(size_t)k].x1[1];
+                        p1_tmp.Pos[2] = loc_w[(size_t)k].x1[2];
+                        double h1_i = compute_force_softening_kernel_radius_P(p1_tmp);
+                        double z1_i = 0.0;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
+                        grav_target_select_soft_and_zeta(P[i].Type, (double)P[i].AGS_zeta, h0_i, z0_i);
+                        grav_target_select_soft_and_zeta(p1_tmp.Type, (double)p1_tmp.AGS_zeta, h1_i, z1_i);
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+                        if(P[i].Type == 0) {
+                            const bool free0 = ((double)P[i].KernelRadius > All.ForceSoftening[0]) &&
+                                               ((double)P[i].KernelRadius < gas_adaptive_softening_upper_limit(P[i].Pos));
+                            const bool free1 = ((double)p1_tmp.KernelRadius > All.ForceSoftening[0]) &&
+                                               ((double)p1_tmp.KernelRadius < gas_adaptive_softening_upper_limit(p1_tmp.Pos));
+                            if(!free0) {z0_i = 0.0;}
+                            if(!free1) {z1_i = 0.0;}
+                            if(!free0 && free1) {p1_loc = 0; break;}
+                        }
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
+                        if(P[i].Type != 0 && ((1 << P[i].Type) & (ADAPTIVE_GRAVSOFT_FORALL)) && (h1_i != h0_i)) {
+                            p1_loc = 0; break;
+                        }
+#endif
+#endif
+                        loc_w[(size_t)k].h0    = std::max(0.0, h0_i);
+                        loc_w[(size_t)k].zeta0 = z0_i;
+                        loc_w[(size_t)k].h1    = std::max(0.0, h1_i);
+                        loc_w[(size_t)k].zeta1 = z1_i;
+#ifdef PMGRID
+                        double asmth0_i = (double)All.Asmth[0];
+                        double asmth1_i = (double)All.Asmth[0];
+#ifdef PM_PLACEHIGHRESREGION
+                        if(pmforce_is_particle_high_res(P[i].Type, P[i].Pos)) {
+                            asmth0_i = (double)All.Asmth[1];
+                        }
+                        if(pmforce_is_particle_high_res(p1_tmp.Type, p1_tmp.Pos)) {
+                            asmth1_i = (double)All.Asmth[1];
+                        }
+#endif
+                        loc_w[(size_t)k].pm_asmthfac0 = grav_pm_asmthfac(asmth0_i);
+                        loc_w[(size_t)k].pm_asmthfac1 = grav_pm_asmthfac(asmth1_i);
+#else
+                        loc_w[(size_t)k].pm_asmthfac0 = 0.0;
+                        loc_w[(size_t)k].pm_asmthfac1 = 0.0;
+#endif
+                        loc_w[(size_t)k].ptype = (int)P[i].Type;
+#if defined(ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING)
+                        loc_w[(size_t)k].ags_bf = gravtree_ags_kernel_shared_bitflag(P[i].Type);
+#else
+                        loc_w[(size_t)k].ags_bf = 0;
+#endif
+                    }
+                } catch(...) {p1_loc = 0;}
+                int p1_all = 0;
+                MPI_Allreduce(&p1_loc, &p1_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                if(!p1_all) {rollback_pre_open_rt(); return;}
+
+                int my_b = n_loc * (int)sizeof(RtGravWire);
+                MPI_Allgather(&my_b, 1, MPI_INT, rcnts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+                int tot_b = 0;
+                for(int r = 0; r < nr; r++) {rdispls[(size_t)r] = tot_b; tot_b += rcnts[(size_t)r];}
+
                 std::vector<RtGravWire> all_w;
                 Kokkos::View<double *[13], Kokkos::DefaultExecutionSpace> d_w;
                 Kokkos::View<int *[2],     Kokkos::DefaultExecutionSpace> d_wi;
@@ -8890,6 +8910,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             });
                         Kokkos::deep_copy(*fg_exec_p, h_dv, d_dv);
                         fg_exec_p->fence();
+                        for(int k = 0; k < n_loc && run_rtg_loc; k++) {
+                            for(int d = 0; d < 3; d++) {
+                                const double dv_kd = h_dv(k, d);
+                                const double v1_kd = g_ss_ctx.open_props_local[(size_t)k].v1[d] + dv_kd;
+                                if(!std::isfinite(dv_kd) || !std::isfinite(v1_kd)) {run_rtg_loc = 0; break;}
+                            }
+                        }
                     } catch(...) {run_rtg_loc = 0;}
                 }
                 int run_rtg_all = 0;
@@ -8898,9 +8925,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 if(n_loc > 0) {
                     for(int k = 0; k < n_loc; k++) {
                         for(int d = 0; d < 3; d++) {
-                            if(std::isfinite(h_dv(k, d))) {
-                                g_ss_ctx.open_props_local[(size_t)k].v1[d] += h_dv(k, d);
-                            }
+                            g_ss_ctx.open_props_local[(size_t)k].v1[d] += h_dv(k, d);
                         }
                     }
                 }
