@@ -23,7 +23,8 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
-#if !defined(HYDRO_SPH) && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY) && !defined(EOS_GENERAL)
+#if !defined(HYDRO_SPH) && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY) && \
+    (!defined(EOS_GENERAL) || (defined(COOL_MOLECFRAC_NONEQM) && !defined(EOS_ELASTIC) && !defined(EOS_TILLOTSON) && !defined(EOS_HELMHOLTZ) && !defined(EOS_ANEOS)))
 #include "../hydro/hydro_structs.h"
 #include "../hydro/reimann.h"
 #if (defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_MESHLESS_FINITE_VOLUME)) && \
@@ -329,9 +330,11 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
                                                     double vR_rel_x, double vR_rel_y, double vR_rel_z,
                                                     double mi_mass, double ri_cell, double rj_cell,
                                                     double Pi_cell, double Pj_cell,
+                                                    double ui_cell, double uj_cell,
                                                     double csi_cell, double csj_cell,
                                                     double ri_f, double rj_f,
                                                     double Pi_f, double Pj_f,
+                                                    double ui_f, double uj_f,
                                                     double csi_f, double csj_f,
                                                     double vdotr2_phys, double dwkV2_i, double dwkV2_j,
                                                     double cnum_i, double cnum_j, double leak_vs_tol,
@@ -350,7 +353,9 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     const double vL_cell   = -0.5 * dv_n_cell;
 
 #ifdef ML_CF_USE_NATIVE_RIEMANN
-    (void)csi_f; (void)csj_f;
+#ifndef EOS_GENERAL
+    (void)ui_cell; (void)uj_cell; (void)ui_f; (void)uj_f; (void)csi_f; (void)csj_f;
+#endif
     bool use_1st_order = (leak_vs_tol > 1.0);
 #if defined(GALSF) || defined(COOLING)
     if(fabs(vdotr2_phys) * UNIT_VEL_IN_KMS > 1000.0) {use_1st_order = true;}
@@ -368,17 +373,24 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     const double ri_f_eff = ri_f,    Pi_f_eff = Pi_f;
     const double rj_f_eff = rj_f,    Pj_f_eff = Pj_f;
 #endif
-    const double v_app = (dv_n_cell < 0.0) ? (-dv_n_cell) : 0.0;
-    const double v2_app = v_app * v_app;
-    const double p_i_tot = Pi_c_eff + ri_c_eff * v2_app;
-    const double p_j_tot = Pj_c_eff + rj_c_eff * v2_app;
+    /* Exact native approach speed (hydro_core_meshless_functions.h:536-540):
+     * max of radial vdotr2_phys and face-normal dv_n_cell approach speeds! */
+    double v2_app = 0.0;
+    if(vdotr2_phys < 0.0) {v2_app = vdotr2_phys * vdotr2_phys;}
+    if(dv_n_cell   < 0.0) {const double vf2 = dv_n_cell * dv_n_cell; if(vf2 > v2_app) {v2_app = vf2;}}
+    /* Exact native press_tot_limiter using unscaled cell-centered state (hydro_core_meshless_functions.h:912-934) */
+    const double p_i_tot = Pi_cell + ri_cell * v2_app;
+    const double p_j_tot = Pj_cell + rj_cell * v2_app;
     double press_tot_limiter = 1.1 * ((p_i_tot > p_j_tot) ? p_i_tot : p_j_tot);
+#if defined(EOS_GENERAL) || defined(HYDRO_MESHLESS_FINITE_VOLUME)
+    press_tot_limiter *= 2.0;
+#endif
 #if (SLOPE_LIMITER_TOLERANCE == 2)
     press_tot_limiter *= 100.0;
 #endif
     if(use_1st_order) {
-        const double p_max = (Pi_c_eff > Pj_c_eff) ? Pi_c_eff : Pj_c_eff;
-        const double p_ram = 2.0 * ((ri_c_eff > rj_c_eff) ? ri_c_eff : rj_c_eff) * v2_app;
+        const double p_max = (Pi_cell > Pj_cell) ? Pi_cell : Pj_cell;
+        const double p_ram = 2.0 * ((ri_cell > rj_cell) ? ri_cell : rj_cell) * v2_app;
         if(p_max > press_tot_limiter) {press_tot_limiter = p_max;}
         if(p_ram > press_tot_limiter) {press_tot_limiter = p_ram;}
     }
@@ -388,22 +400,38 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     if(use_1st_order) {
         rv.L.rho = ri_c_eff; rv.L.p = Pi_c_eff; rv.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
         rv.R.rho = rj_c_eff; rv.R.p = Pj_c_eff; rv.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
+#ifdef EOS_GENERAL
+        rv.L.u = ui_cell; rv.L.cs = csi_cell;
+        rv.R.u = uj_cell; rv.R.cs = csj_cell;
+#endif
     } else {
         rv.L.rho = ri_f_eff; rv.L.p = Pi_f_eff; rv.L.v = Vec3<double>{vL_rel_x, vL_rel_y, vL_rel_z};
         rv.R.rho = rj_f_eff; rv.R.p = Pj_f_eff; rv.R.v = Vec3<double>{vR_rel_x, vR_rel_y, vR_rel_z};
+#ifdef EOS_GENERAL
+        rv.L.u = ui_f; rv.L.cs = csi_f;
+        rv.R.u = uj_f; rv.R.cs = csj_f;
+#endif
     }
     Riemann_solver<false>(rv, &ro, n_unit, press_tot_limiter);
     if((ro.P_M < 0.0) || isnan(ro.P_M) || (ro.P_M > 1.4 * press_tot_limiter)) {
-        /* Exact native 1st-order cell-centered retry matching hydro_core_meshless_functions.h:946 */
+        /* Exact native 1st-order cell-centered retry reloading unscaled cell states (hydro_core_meshless_functions.h:948) */
         rv = {}; ro = {};
-        rv.L.rho = ri_c_eff; rv.L.p = Pi_c_eff; rv.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
-        rv.R.rho = rj_c_eff; rv.R.p = Pj_c_eff; rv.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
+        rv.L.rho = ri_cell; rv.L.p = Pi_cell; rv.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
+        rv.R.rho = rj_cell; rv.R.p = Pj_cell; rv.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
+#ifdef EOS_GENERAL
+        rv.L.u = ui_cell; rv.L.cs = csi_cell;
+        rv.R.u = uj_cell; rv.R.cs = csj_cell;
+#endif
         Riemann_solver<false>(rv, &ro, n_unit, 1.4 * press_tot_limiter);
         if((ro.P_M < 0.0) || isnan(ro.P_M)) {
-            /* Exact native zero-velocity 2nd retry matching hydro_core_meshless_functions.h:974 */
+            /* Exact native zero-velocity 2nd retry reloading unscaled cell states (hydro_core_meshless_functions.h:974) */
             rv = {}; ro = {};
-            rv.L.rho = ri_c_eff; rv.L.p = Pi_c_eff; rv.L.v = Vec3<double>{0.0, 0.0, 0.0};
-            rv.R.rho = rj_c_eff; rv.R.p = Pj_c_eff; rv.R.v = Vec3<double>{0.0, 0.0, 0.0};
+            rv.L.rho = ri_cell; rv.L.p = Pi_cell; rv.L.v = Vec3<double>{0.0, 0.0, 0.0};
+            rv.R.rho = rj_cell; rv.R.p = Pj_cell; rv.R.v = Vec3<double>{0.0, 0.0, 0.0};
+#ifdef EOS_GENERAL
+            rv.L.u = ui_cell; rv.L.cs = csi_cell;
+            rv.R.u = uj_cell; rv.R.cs = csj_cell;
+#endif
             Riemann_solver<false>(rv, &ro, n_unit, 2.0 * press_tot_limiter);
         }
     }
@@ -479,7 +507,8 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     dlnr_out = (ri_cell * inv_m) * vL_cell * A_mag;
     return true;
 #else
-    (void)rj_cell; (void)Pi_cell; (void)Pj_cell; (void)csi_cell; (void)csj_cell;
+    (void)rj_cell; (void)Pi_cell; (void)Pj_cell; (void)ui_cell; (void)uj_cell; (void)ui_f; (void)uj_f;
+    (void)csi_cell; (void)csj_cell;
     (void)vdotr2_phys; (void)dwkV2_i; (void)dwkV2_j; (void)cnum_i; (void)cnum_j; (void)leak_vs_tol;
     (void)vi_corr; (void)vj_corr;
     /* Standalone/non-gas fallback: exact HLLC Riemann solver */
@@ -1862,6 +1891,8 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                     const double vR_rz =  0.5*dv_cz - (d_mfm_grad(j,12)*fx + d_mfm_grad(j,13)*fy + d_mfm_grad(j,14)*fz);
                                     const double csi_f = sqrt(gi * Pi_f / ml_cf_fmax(1.0e-30, ri_f));
                                     const double csj_f = sqrt(gj * Pj_f / ml_cf_fmax(1.0e-30, rj_f));
+                                    const double ui_f  = Pi_f / ml_cf_fmax(1.0e-30, (gi - 1.0) * ri_f);
+                                    const double uj_f  = Pj_f / ml_cf_fmax(1.0e-30, (gj - 1.0) * rj_f);
                                     const double csj_c = sqrt(gj * Pj / ml_cf_fmax(1.0e-30, rj));
                                     const double vdotr2_phys = (dv_cx * dx_h + dv_cy * dy_h + dv_cz * dz_h) / r;
                                     /* Enforce evolving native MFM Courant limit (timestep_functions.h:1442):
@@ -1880,8 +1911,8 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                                                 dv_cx, dv_cy, dv_cz,
                                                                 vL_rx, vL_ry, vL_rz,
                                                                 vR_rx, vR_ry, vR_rz,
-                                                                mi.mass, ri, rj, Pi, Pj, csi_c, csj_c,
-                                                                ri_f, rj_f, Pi_f, Pj_f, csi_f, csj_f,
+                                                                mi.mass, ri, rj, Pi, Pj, d_u(i), d_u(j), csi_c, csj_c,
+                                                                ri_f, rj_f, Pi_f, Pj_f, ui_f, uj_f, csi_f, csj_f,
                                                                 vdotr2_phys, dwkV2_i, dwkV2_j, cnum_i, cnum_j, leak_vs_tol,
                                                                 vi_corr, vj_corr,
                                                                 ax_p, ay_p, az_p, du_p, dlnr_p)) {
@@ -4202,23 +4233,24 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 /* Test with non-zero reconstructed face velocity offsets to verify exact conservation! */
                 const double dvLx = -0.5*dvx_t + 0.08, dvLy = -0.5*dvy_t - 0.03, dvLz = -0.5*dvz_t + 0.02;
                 const double dvRx =  0.5*dvx_t - 0.05, dvRy =  0.5*dvy_t + 0.04, dvRz =  0.5*dvz_t - 0.01;
+                const double ui_t = Pi_t / ((2.0/3.0) * ri_t), uj_t = Pj_t / ((2.0/3.0) * rj_t);
                 const bool ok_ij = ml_cf_mfm_hllc_pair_dev( Ax_t,  Ay_t,  Az_t,  dvx_t,  dvy_t,  dvz_t,
                                                             dvLx,  dvLy,  dvLz,  dvRx,  dvRy,  dvRz,
-                                                           mi_t, ri_t, rj_t, Pi_t, Pj_t, csi_t, csj_t,
-                                                           ri_t, rj_t, Pi_t, Pj_t, csi_t, csj_t,
+                                                           mi_t, ri_t, rj_t, Pi_t, Pj_t, ui_t, uj_t, csi_t, csj_t,
+                                                           ri_t, rj_t, Pi_t, Pj_t, ui_t, uj_t, csi_t, csj_t,
                                                            -1.0, -0.05, -0.03, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                            aix, aiy, aiz, dui, dlnri);
                 const bool ok_ji = ml_cf_mfm_hllc_pair_dev(-Ax_t, -Ay_t, -Az_t, -dvx_t, -dvy_t, -dvz_t,
                                                             dvRx,  dvRy,  dvRz,  dvLx,  dvLy,  dvLz,
-                                                           mj_t, rj_t, ri_t, Pj_t, Pi_t, csj_t, csi_t,
-                                                           rj_t, ri_t, Pj_t, Pi_t, csj_t, csi_t,
+                                                           mj_t, rj_t, ri_t, Pj_t, Pi_t, uj_t, ui_t, csj_t, csi_t,
+                                                           rj_t, ri_t, Pj_t, Pi_t, uj_t, ui_t, csj_t, csi_t,
                                                            -1.0, -0.03, -0.05, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                            ajx, ajy, ajz, duj, dlnrj);
                 double bx_f = 0.0, by_f = 0.0, bz_f = 0.0, bdu_f = 0.0, bdr_f = 0.0;
                 const bool ok_bad = ml_cf_mfm_hllc_pair_dev(Ax_t, Ay_t, Az_t, 0.0, 0.0, 0.0,
                                                             0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                                                            mi_t, ri_t, rj_t, -1.0, -1.0, csi_t, csj_t,
-                                                            ri_t, rj_t, -1.0, -1.0, csi_t, csj_t,
+                                                            mi_t, ri_t, rj_t, -1.0, -1.0, 0.0, 0.0, csi_t, csj_t,
+                                                            ri_t, rj_t, -1.0, -1.0, 0.0, 0.0, csi_t, csj_t,
                                                             0.0, 0.0, 0.0, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                             bx_f, by_f, bz_f, bdu_f, bdr_f);
                 /* Stationary equal-pressure unequal-density contact: MUST produce zero density drift
@@ -4228,8 +4260,8 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 const double sc_csj = std::sqrt((5.0/3.0) * 1.0 / 4.0);
                 const bool ok_sc = ml_cf_mfm_hllc_pair_dev(Ax_t, Ay_t, Az_t, 0.0, 0.0, 0.0,
                                                            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                                                           1.0, 1.0, 4.0, 1.0, 1.0, sc_csi, sc_csj,
-                                                           1.0, 4.0, 1.0, 1.0, sc_csi, sc_csj,
+                                                           1.0, 1.0, 4.0, 1.0, 1.0, 1.5, 0.375, sc_csi, sc_csj,
+                                                           1.0, 4.0, 1.0, 1.0, 1.5, 0.375, sc_csi, sc_csj,
                                                            0.0, -0.05, -0.02, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                            sc_ax, sc_ay, sc_az, sc_du, sc_dlnr);
                 /* Slow contact pair verifying symmetric entropic face switch & machine-precision dK+dU==0! */
@@ -4239,16 +4271,17 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 const double es_dvx = es_vj[0] - es_vi[0];
                 const double es_csi = std::sqrt((5.0/3.0) * 1.005 / 1.0);
                 const double es_csj = std::sqrt((5.0/3.0) * 1.000 / 1.2);
+                const double es_ui  = 1.005 / ((2.0/3.0) * 1.0), es_uj = 1.000 / ((2.0/3.0) * 1.2);
                 const bool ok_esi = ml_cf_mfm_hllc_pair_dev( 0.5, 0.0, 0.0,  es_dvx, 0.0, 0.0,
                                                             -0.5*es_dvx, 0.0, 0.0,  0.5*es_dvx, 0.0, 0.0,
-                                                            0.9, 1.0, 1.2, 1.005, 1.000, es_csi, es_csj,
-                                                            1.0, 1.2, 1.005, 1.000, es_csi, es_csj,
+                                                            0.9, 1.0, 1.2, 1.005, 1.000, es_ui, es_uj, es_csi, es_csj,
+                                                            1.0, 1.2, 1.005, 1.000, es_ui, es_uj, es_csi, es_csj,
                                                             -0.02, -0.06, -0.04, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                             es_aix, es_aiy, es_aiz, es_dui, es_dri);
                 const bool ok_esj = ml_cf_mfm_hllc_pair_dev(-0.5, 0.0, 0.0, -es_dvx, 0.0, 0.0,
                                                              0.5*es_dvx, 0.0, 0.0, -0.5*es_dvx, 0.0, 0.0,
-                                                            1.1, 1.2, 1.0, 1.000, 1.005, es_csj, es_csi,
-                                                            1.2, 1.0, 1.000, 1.005, es_csj, es_csi,
+                                                            1.1, 1.2, 1.0, 1.000, 1.005, es_uj, es_ui, es_csj, es_csi,
+                                                            1.2, 1.0, 1.000, 1.005, es_uj, es_ui, es_csj, es_csi,
                                                             -0.02, -0.04, -0.06, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                             es_ajx, es_ajy, es_ajz, es_duj, es_drj);
                 const double es_dK = 0.9 * (es_vi[0] * es_aix) + 1.1 * (es_vj[0] * es_ajx);
