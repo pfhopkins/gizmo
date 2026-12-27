@@ -739,7 +739,6 @@ static float *domainWorkSubcycle = NULL; /* [NTopleaves] per-leaf normalized s>0
 static float *g_subcycle_cost_buf = NULL;
 static size_t g_subcycle_cost_cap = 0;
 static int    SubcycleWorkRefBin = -1;
-static double g_domain_subcycle_max_leaf_share = 0.0;
 
 /* Select the coarsest populated gas timebin (>= 1% of global gas, fallback largest non-empty)
  * as the scale-invariant frequency reference bin for activity-weighted subcycle balancing. */
@@ -4474,6 +4473,16 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
         else {domain_keep_owners_diag_fresh++;}
         if(ThisTask == 0 && (domain_keep_owners_diag_calls % 20ULL) == 0ULL)
         {
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+            double max_sub_leaf = 0.0;
+            if(domainWorkSubcycle != NULL && SubcycleWorkNormFactor > 0.0)
+            {
+                for(int no = 0; no < NTopleaves; no++)
+                {
+                    if((double) domainWorkSubcycle[no] > max_sub_leaf) {max_sub_leaf = (double) domainWorkSubcycle[no];}
+                }
+            }
+#endif
             printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand2=%llu cand2_hung_win=%llu cand3=%llu fresh=%llu prev_kept=%llu"
                    " cand1_rep=%llu cand2_pol=%llu cand2_snap=%llu"
                    " prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu"
@@ -4497,7 +4506,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    cand1_fail_qty[0], cand1_fail_qty[1], cand1_fail_qty[2], cand1_fail_qty[3],
                    cand1_fail_qty[4], cand1_fail_qty[5]
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-                   , SubcycleWorkRefBin, g_domain_subcycle_max_leaf_share
+                   , SubcycleWorkRefBin, max_sub_leaf
 #endif
             );
             printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu direct_ok=%llu direct_rounds=%llu win_mb=%d direct_GB=%.3f"
@@ -10353,19 +10362,6 @@ void domain_sumCost_ex(int skip_walk_toptree)
       for(int no = 0; no < NTopleaves; no++) {domainWork[no] += domainWorkSubcycle[no];}
     }
 #endif
-#endif
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    {
-      double max_sub_leaf = 0.0;
-      if(domainWorkSubcycle != NULL && SubcycleWorkNormFactor > 0.0)
-      {
-        for(int no = 0; no < NTopleaves; no++)
-        {
-          if((double) domainWorkSubcycle[no] > max_sub_leaf) {max_sub_leaf = (double) domainWorkSubcycle[no];}
-        }
-      }
-      g_domain_subcycle_max_leaf_share = max_sub_leaf;
-    }
 #endif
   }
 

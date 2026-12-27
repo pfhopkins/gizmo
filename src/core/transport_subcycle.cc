@@ -2365,8 +2365,6 @@ static double transport_level_own_step(int i, double dt_i)
     return tdt_now;
 }
 
-/* Collective. Per active cell: its transport step (own and neighbours'), the sub-steps it needs (at most N), its stride, the
-   2:1 smoothing over the list, the rows sorted by stride, and the smallest stride on any rank. Work O(rows + their pairs + ghosts). */
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 static void transport_level_host_record_last_subcycle_work(const int *h_active, const int *h_stride, int stride_len,
                                                            int n_rows, int n_sub, int sentinel, int n_gas)
@@ -2390,6 +2388,8 @@ static void transport_level_host_record_last_subcycle_work(const int *h_active, 
 }
 #endif
 
+/* Collective. Per active cell: its transport step (own and neighbours'), the sub-steps it needs (at most N), its stride, the
+   2:1 smoothing over the list, the rows sorted by stride, and the smallest stride on any rank. Work O(rows + their pairs + ghosts). */
 static void transport_level_assign(void)
 {
     const int tdt_precomputed = g_tsub_tdt_precomputed_in_restore;

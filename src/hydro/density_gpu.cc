@@ -7245,7 +7245,7 @@ void transport_level_gpu_record_last_subcycle_work(int n_sub, int sentinel, int 
             });
         g_level_device.stride_pending = true;
     } catch(...) {
-        /* Scheduling/load-balance hint only; leave previous hint intact on launch error. */
+        (void)transport_level_gpu_error("tsub last-subcycle-work launch failed");
     }
 }
 
