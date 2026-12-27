@@ -126,7 +126,8 @@ enum CrImplicitVetoReason : int {
     CR_IMP_VETO_DONOR_BIND    = 10,
     CR_IMP_VETO_NEG_OUTPUT    = 11,
     CR_IMP_VETO_STRANG2       = 12,
-    CR_IMP_VETO_NONSLAB_COMP  = 13
+    CR_IMP_VETO_NONSLAB_COMP  = 13,
+    CR_IMP_VETO_NONDIFFUSIVE_FLUX = 14
 };
 
 /* Lifecycle & diagnostics */
@@ -170,7 +171,8 @@ bool cr_implicit_schur_prevalidate_commit(const int *p_idx, int ng,
                                           const double *cr_e_cross_bin_glob,
                                           const double *cr_n_cross_bin_glob,
                                           double m_gas_committed_glob,
-                                          const double *e_cr_committed_glob);
+                                          const double *e_cr_committed_glob,
+                                          const double *n_cr_committed_glob = nullptr);
 
 /* Strictly MPI-free, key-verified, member-only commit helper.
  * Precondition: all ng entries of p_idx[] must be distinct (required for OpenMP-parallel writes to CellP[]).
@@ -185,14 +187,19 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
                                            const double *cr_n_cross_bin_glob,
                                            double m_gas_committed_glob,
                                            const double *e_cr_committed_glob,
-                                           double dt_for_rate = 0.0);
+                                           double dt_for_rate = 0.0,
+                                           const double *n_cr_committed_glob = nullptr);
 
-/* Strictly MPI-free recovery helper replaying cross-cut CR E+N credits after abort. */
-void cr_implicit_schur_replay_crosscut_recovery(const int *p_idx, int ng,
+/* Strictly MPI-free recovery helper replaying cross-cut CR E+N credits after abort.
+ * Requires global eligible energy/number totals (e_cr_rec_glob, n_cr_rec_glob) so negative
+ * debits apply ONE common global factor across all MPI ranks instead of debiting per rank. */
+bool cr_implicit_schur_replay_crosscut_recovery(const int *p_idx, int ng,
                                                 int n_bins,
                                                 const double *cr_e_rec_glob,
                                                 const double *cr_n_rec_glob,
-                                                double m_gas_rec_glob);
+                                                double m_gas_rec_glob,
+                                                const double *e_cr_rec_glob,
+                                                const double *n_cr_rec_glob = nullptr);
 
 #endif /* CR_IMPLICIT_SCHUR_CORE && COSMIC_RAY_FLUID */
 

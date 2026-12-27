@@ -315,6 +315,7 @@ struct MlSsLiveCtx
     std::vector<double>      cc_cr_cell_e_glob;
     std::vector<double>      cc_cr_cell_n_glob;
     std::vector<double>      open_ecr_committed;
+    std::vector<double>      open_ncr_committed;
     std::vector<double>      rec_cr_loc;
     std::vector<double>      rec_cr_n_loc;
     int                      rec_cr_valid = 0;
@@ -430,11 +431,6 @@ struct MlSsLiveCtx
 };
 
 static MlSsLiveCtx g_ss_ctx;
-
-extern "C" void ss_record_carried_chord_dp(int idx)
-{
-    if(idx >= 0) {g_ss_ctx.carried_dp_idx.push_back(idx);}
-}
 
 #ifndef GIZMO_ML_STANDALONE_TEST
 static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, bool is_commit);
@@ -906,21 +902,41 @@ static inline bool ss_coreflow_eligible(void)
     return false;
 }
 
-/* Clear any unconsumed chord-velocity P[i].dp after a tree step or before domain decomposition
- * (on a reused-tree step, force_update_tree() already consumed & zeroed P[i].dp; on a rebuild
- * step, force_treebuild() built the tree from P[i].Vel directly so zeroing prevents double-apply). */
-static inline void ss_clear_carried_chord_dp(void)
+/* Clear any unconsumed chord-velocity P[i].dp ONLY after a tree rebuild or before domain
+ * decomposition (never discard unconsumed dp of inactive particles on a reused-tree step). */
+static inline void ss_clear_carried_chord_dp(bool force_clear = false)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.carried_dp_idx.empty()) {return;}
     long long d_now = -1, r_now = -1;
     ghost_exchange_topology_stamp(&d_now, &r_now);
-    if(d_now == g_ss_ctx.carried_dp_decomps && r_now == g_ss_ctx.carried_dp_rearranges) {
+    const bool topo_same = (d_now == g_ss_ctx.carried_dp_decomps && r_now == g_ss_ctx.carried_dp_rearranges);
+    if(!topo_same) {
+        g_ss_ctx.carried_dp_idx.clear();
+        return;
+    }
+    if(force_clear) {
         for(int i : g_ss_ctx.carried_dp_idx) {
             if(i >= 0 && i < NumPart) {P[i].dp = Vec3<double>{0.0, 0.0, 0.0};}
         }
+        g_ss_ctx.carried_dp_idx.clear();
+        return;
     }
-    g_ss_ctx.carried_dp_idx.clear();
+    /* On a non-rebuild step, force_update_tree() only consumed P[i].dp for active particles;
+     * retain inactive entries until they become active or a full tree rebuild/decomp runs. */
+    size_t keep = 0;
+    for(size_t k = 0; k < g_ss_ctx.carried_dp_idx.size(); k++) {
+        const int i = g_ss_ctx.carried_dp_idx[k];
+        if(i < 0 || i >= NumPart) {continue;}
+        if(TimeBinActive[P[i].TimeBin]) {
+            P[i].dp = Vec3<double>{0.0, 0.0, 0.0};
+        } else {
+            g_ss_ctx.carried_dp_idx[keep++] = i;
+        }
+    }
+    g_ss_ctx.carried_dp_idx.resize(keep);
+#else
+    (void)force_clear;
 #endif
 }
 
@@ -1146,6 +1162,8 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
     std::vector<double> rec_cr_glob_apply;
     std::vector<double> rec_cr_n_glob_apply;
+    std::vector<double> rec_cr_etot_glob;
+    std::vector<double> rec_cr_ntot_glob;
     double rec_cr_mgas_glob = 0.0;
     std::vector<int> rec_cr_gas_idx;
     if(from_props && c->open_cr_res.valid && std::isfinite(c->open_cr_res.dE_adiab_glob)) {
@@ -1155,7 +1173,7 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         e_work_eff -= c->open_cr_res.dE_adiab_glob;
     } else if(!from_props && c->rec_cr_valid && N_CR_PARTICLE_BINS > 0) {
         const int nb_cr = N_CR_PARTICLE_BINS;
-        std::vector<double> loc_rc((size_t)(2 * nb_cr + 1), 0.0), glob_rc((size_t)(2 * nb_cr + 1), 0.0);
+        std::vector<double> loc_rc((size_t)(4 * nb_cr + 1), 0.0), glob_rc((size_t)(4 * nb_cr + 1), 0.0);
         for(int b = 0; b < nb_cr; b++) {
             if(b < (int)c->rec_cr_loc.size()) {
                 loc_rc[(size_t)b] = c->rec_cr_loc[(size_t)b];
@@ -1172,12 +1190,20 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
             if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0) {
                 rec_cr_gas_idx.push_back(i);
                 loc_rc[(size_t)(2 * nb_cr)] += (double)P[i].Mass;
+                for(int b = 0; b < nb_cr; b++) {
+                    loc_rc[(size_t)(2 * nb_cr + 1 + b)] += std::max(0.0, (double)CellP[i].CosmicRayEnergy[b]);
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                    loc_rc[(size_t)(3 * nb_cr + 1 + b)] += std::max(0.0, (double)CellP[i].CosmicRay_Number_in_Bin[b]);
+#endif
+                }
             }
         }
-        MPI_Allreduce(loc_rc.data(), glob_rc.data(), 2 * nb_cr + 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_rc.data(), glob_rc.data(), 4 * nb_cr + 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         rec_cr_glob_apply.assign(glob_rc.begin(), glob_rc.begin() + nb_cr);
         rec_cr_n_glob_apply.assign(glob_rc.begin() + nb_cr, glob_rc.begin() + 2 * nb_cr);
         rec_cr_mgas_glob = glob_rc[(size_t)(2 * nb_cr)];
+        rec_cr_etot_glob.assign(glob_rc.begin() + 2 * nb_cr + 1, glob_rc.begin() + 3 * nb_cr + 1);
+        rec_cr_ntot_glob.assign(glob_rc.begin() + 3 * nb_cr + 1, glob_rc.begin() + 4 * nb_cr + 1);
     }
 #endif
 
@@ -1248,12 +1274,19 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         }
 #endif
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
-        if(rec_cr_mgas_glob > 0.0 && !rec_cr_gas_idx.empty() && !rec_cr_glob_apply.empty()) {
-            ml_op_cr_replay_crosscut_recovery(rec_cr_gas_idx.data(), (int)rec_cr_gas_idx.size(),
-                                              (int)rec_cr_glob_apply.size(),
-                                              rec_cr_glob_apply.data(),
-                                              rec_cr_n_glob_apply.empty() ? nullptr : rec_cr_n_glob_apply.data(),
-                                              rec_cr_mgas_glob);
+        if(rec_cr_mgas_glob > 0.0 && !rec_cr_glob_apply.empty()) {
+            const bool cr_rec_ok = ml_op_cr_replay_crosscut_recovery(
+                rec_cr_gas_idx.empty() ? nullptr : rec_cr_gas_idx.data(),
+                (int)rec_cr_gas_idx.size(),
+                (int)rec_cr_glob_apply.size(),
+                rec_cr_glob_apply.data(),
+                rec_cr_n_glob_apply.empty() ? nullptr : rec_cr_n_glob_apply.data(),
+                rec_cr_mgas_glob,
+                rec_cr_etot_glob.empty() ? nullptr : rec_cr_etot_glob.data(),
+                rec_cr_ntot_glob.empty() ? nullptr : rec_cr_ntot_glob.data());
+            int loc_crok = cr_rec_ok ? 1 : 0, glob_crok = 0;
+            MPI_Allreduce(&loc_crok, &glob_crok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if(!glob_crok) {return false;}
         }
 #endif
     }
@@ -1530,7 +1563,11 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
 #if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
     {
         /* Do NOT zero cc_mhd_accum_tot here: if projection fails afterward, rollback
-         * recovery needs the accumulated cross-cut flux intact (cleared only at commit/close). */
+         * recovery needs the accumulated cross-cut flux intact (cleared only at commit/close).
+         * Use endpoint comoving density rho_end = rho * (a1/a0)^3 matching commit rescaling
+         * so preparation, demag energy closure, and commit weights all sum identically to 1. */
+        const double a_rat_m = c->open_cosmo.active ? (c->open_cosmo.a1 / c->open_cosmo.a0) : 1.0;
+        const double rho_scale_m = a_rat_m * a_rat_m * a_rat_m;
         double loc_m[5] = {c->cc_mhd_accum_tot[0], c->cc_mhd_accum_tot[1],
                            c->cc_mhd_accum_tot[2], c->cc_mhd_accum_tot[3], 0.0};
         std::vector<int> gas_idx_m;
@@ -1538,7 +1575,7 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
         for(int i : c->member_indices) {
             if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0 && CellP[i].Density > 0.0) {
                 gas_idx_m.push_back(i);
-                loc_m[4] += (double)P[i].Mass / (double)CellP[i].Density;
+                loc_m[4] += (double)P[i].Mass / ((double)CellP[i].Density * rho_scale_m);
             }
         }
         double glob_m[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
@@ -1548,7 +1585,7 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
         c->open_mhd_cc_demag_glob = ml_op_mhd_compute_crosscut_demag_collective(
             MPI_COMM_WORLD, gas_idx_m.empty() ? nullptr : gas_idx_m.data(),
             (int)gas_idx_m.size(), c->open_mhd_res.valid ? &c->open_mhd_res : nullptr,
-            c->cc_mhd_glob, c->open_v_gas_committed);
+            c->cc_mhd_glob, c->open_v_gas_committed, rho_scale_m);
     }
 #endif
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
@@ -1560,7 +1597,8 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
             if((int)c->cc_cr_glob.size() < nb_cr)        {c->cc_cr_glob.assign((size_t)nb_cr, 0.0);}
             if((int)c->cc_cr_n_glob.size() < nb_cr)      {c->cc_cr_n_glob.assign((size_t)nb_cr, 0.0);}
             if((int)c->open_ecr_committed.size() < nb_cr) {c->open_ecr_committed.assign((size_t)nb_cr, 0.0);}
-            std::vector<double> loc_c((size_t)(3 * nb_cr + 1), 0.0), glob_c((size_t)(3 * nb_cr + 1), 0.0);
+            if((int)c->open_ncr_committed.size() < nb_cr) {c->open_ncr_committed.assign((size_t)nb_cr, 0.0);}
+            std::vector<double> loc_c((size_t)(4 * nb_cr + 1), 0.0), glob_c((size_t)(4 * nb_cr + 1), 0.0);
             for(int b = 0; b < nb_cr; b++) {
                 loc_c[(size_t)b]             = c->cc_cr_accum_tot[(size_t)b];
                 loc_c[(size_t)(nb_cr + b)]   = c->cc_cr_n_accum_tot[(size_t)b];
@@ -1578,15 +1616,22 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
                                         ? c->open_cr_res.cr_e_new[(size_t)g_slot * (size_t)nb_cr + (size_t)b]
                                         : (double)CellP[i].CosmicRayEnergy[b];
                         loc_c[(size_t)(2 * nb_cr + 1 + b)] += std::max(0.0, eb);
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                        const double nbv = (has_cr_res && g_slot < c->open_cr_res.n_local_gas)
+                                         ? c->open_cr_res.cr_n_new[(size_t)g_slot * (size_t)nb_cr + (size_t)b]
+                                         : (double)CellP[i].CosmicRay_Number_in_Bin[b];
+                        loc_c[(size_t)(3 * nb_cr + 1 + b)] += std::max(0.0, nbv);
+#endif
                     }
                     g_slot++;
                 }
             }
-            MPI_Allreduce(loc_c.data(), glob_c.data(), 3 * nb_cr + 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            MPI_Allreduce(loc_c.data(), glob_c.data(), 4 * nb_cr + 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
             for(int b = 0; b < nb_cr; b++) {
                 c->cc_cr_glob[(size_t)b]         = glob_c[(size_t)b];
                 c->cc_cr_n_glob[(size_t)b]       = glob_c[(size_t)(nb_cr + b)];
                 c->open_ecr_committed[(size_t)b] = glob_c[(size_t)(2 * nb_cr + 1 + b)];
+                c->open_ncr_committed[(size_t)b] = glob_c[(size_t)(3 * nb_cr + 1 + b)];
             }
             c->open_m_gas_cr_committed = glob_c[(size_t)(2 * nb_cr)];
 
@@ -1618,7 +1663,8 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
                 c->cc_cr_cell_e_glob.empty() ? nullptr : c->cc_cr_cell_e_glob.data(),
                 c->cc_cr_cell_n_glob.empty() ? nullptr : c->cc_cr_cell_n_glob.data(),
                 c->cc_cr_glob.data(), c->cc_cr_n_glob.data(),
-                c->open_m_gas_cr_committed, c->open_ecr_committed.data()) ? 1 : 0;
+                c->open_m_gas_cr_committed, c->open_ecr_committed.data(),
+                c->open_ncr_committed.data()) ? 1 : 0;
             int glob_cr_ok = 0;
             MPI_Allreduce(&loc_cr_ok, &glob_cr_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
             if(!glob_cr_ok) {
@@ -2808,7 +2854,8 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
                 c->cc_cr_glob.empty() ? nullptr : c->cc_cr_glob.data(),
                 c->cc_cr_n_glob.empty() ? nullptr : c->cc_cr_n_glob.data(),
                 c->open_m_gas_cr_committed,
-                c->open_ecr_committed.empty() ? nullptr : c->open_ecr_committed.data())) {
+                c->open_ecr_committed.empty() ? nullptr : c->open_ecr_committed.data(),
+                c->open_ncr_committed.empty() ? nullptr : c->open_ncr_committed.data())) {
             return false;
         }
         for(int ci : committed_gas_idx) {
@@ -10541,11 +10588,23 @@ static void ss_execute_phase_b2_mp_recovery(void)
 }
 #endif /* !GIZMO_ML_STANDALONE_TEST */
 
+void ml_superstep_on_tree_step(int tree_rebuilt)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    /* Match deep_orbit.cc: clear carried chord P[i].dp ONLY on an actual tree rebuild
+     * (so force_treebuild uses P[i].Vel directly without double-applying dp later); on a
+     * non-rebuild step, leave inactive P[i].dp intact until consumed by force_update_tree(). */
+    if(tree_rebuilt) {ss_clear_carried_chord_dp(/*force_clear=*/true);}
+#else
+    (void)tree_rebuilt;
+#endif
+}
+
 void ml_superstep_after_gravity_before_closing_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    /* Clear any unconsumed chord-velocity P[i].dp after tree rebuild (idempotent if force_update_tree ran). */
-    ss_clear_carried_chord_dp();
+    /* Drop only entries already consumed by force_update_tree() on active particles. */
+    ss_clear_carried_chord_dp(/*force_clear=*/false);
     /* Track distinct sync-point drifts while a window is open (exact upper bound on member drifts!) */
     if(g_ss_ctx.window_open && (int64_t)All.Ti_Current > g_ss_ctx.open_last_sync_ti) {
         g_ss_ctx.open_mem_drift_count++;
@@ -11821,7 +11880,7 @@ void ml_superstep_before_discrete_event(int event_kind)
 void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    ss_clear_carried_chord_dp();
+    ss_clear_carried_chord_dp(/*force_clear=*/true);
     ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(next_topo_epoch, /*is_topo=*/true);
     const bool mp_pre_grav_b1 = (g_ss_ctx.window_open != 0 && g_ss_ctx.window_is_modeb != 0 &&
                                  g_ss_ctx.window_has_gas != 0 && (int64_t)All.Ti_Current > g_ss_ctx.open_ti_beg);

@@ -79,7 +79,8 @@ double ml_op_mhd_compute_crosscut_demag_collective(MPI_Comm comm,
                                                    const int *p_idx, int ng,
                                                    const MlMhdWindowResult *mhd_res,
                                                    const double *cc_mhd_b_glob,
-                                                   double v_gas_committed_glob);
+                                                   double v_gas_committed_glob,
+                                                   double rho_scale = 1.0);
 
 /* Strictly MPI-free, key-verified, member-only commit helper. Returns false
  * (fail-closed) on any local slot or key mismatch instead of silently dropping

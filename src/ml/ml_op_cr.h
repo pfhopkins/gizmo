@@ -82,7 +82,8 @@ bool ml_op_cr_prevalidate_commit(const int *p_idx, int ng,
                                  const double *cr_e_cross_bin_glob,
                                  const double *cr_n_cross_bin_glob,
                                  double m_gas_committed_glob,
-                                 const double *e_cr_committed_glob);
+                                 const double *e_cr_committed_glob,
+                                 const double *n_cr_committed_glob = nullptr);
 
 /* Strictly MPI-free, key-verified, member-only commit helper. */
 bool ml_op_cr_apply_window_commit(const int *p_idx, int ng,
@@ -93,14 +94,17 @@ bool ml_op_cr_apply_window_commit(const int *p_idx, int ng,
                                   const double *cr_e_cross_bin_glob,
                                   const double *cr_n_cross_bin_glob,
                                   double m_gas_committed_glob,
-                                  const double *e_cr_committed_glob);
+                                  const double *e_cr_committed_glob,
+                                  const double *n_cr_committed_glob = nullptr);
 
 /* Strictly MPI-free recovery helper replaying cross-cut CR energy & number credits. */
-void ml_op_cr_replay_crosscut_recovery(const int *p_idx, int ng,
+bool ml_op_cr_replay_crosscut_recovery(const int *p_idx, int ng,
                                        int n_bins,
                                        const double *cr_e_rec_glob,
                                        const double *cr_n_rec_glob,
-                                       double m_gas_rec_glob);
+                                       double m_gas_rec_glob,
+                                       const double *e_cr_rec_glob,
+                                       const double *n_cr_rec_glob = nullptr);
 
 #endif /* ML_SUPERSTEP && COSMIC_RAY_FLUID && !GIZMO_ML_STANDALONE_TEST */
 

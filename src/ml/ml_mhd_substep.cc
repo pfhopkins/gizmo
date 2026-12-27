@@ -698,6 +698,7 @@ static bool run_hlld_gpu_interior(const std::vector<MhdCellState> &cells_init,
             for(int e = 0; e < n_edges; e++) { h_edges(e) = edges[(size_t)e]; }
             Kokkos::deep_copy(exec, d_edges, h_edges);
         }
+        exec.fence(); /* keep host mirrors alive until H2D copies complete */
     }
 
     const double cfl            = ML_MHD_HLLD_CFL;
@@ -966,11 +967,14 @@ void ml_mhd_build_triad_and_features_dev(const MhdCellState &cs, double dt_w, do
  * conservation (sum dVB == 0), exact global Lorentz momentum conservation (sum m*dv == 0),
  * analytical Dedner parabolic damping, and strict fail-closed OOD/energy guards. */
 static bool run_mhd_neural_gpu_interior(const std::vector<MhdCellState> &cells,
+                                        const std::vector<MhdFaceEdge> &edges,
                                         double dt_w, double gamma_val, double u_floor,
                                         int enable_dedner, double par_sigma, double hyp_sigma,
                                         const double *dev_params, const MlMhdNormBox &nb,
+                                        double &max_divb_out,
                                         std::vector<MhdCoreOutWire> &out_wires)
 {
+    max_divb_out = 0.0;
     const int n_core = (int)cells.size();
     if(n_core <= 0 || !dev_params) { return false; }
 
@@ -979,6 +983,7 @@ static bool run_mhd_neural_gpu_interior(const std::vector<MhdCellState> &cells,
     auto h_cells = Kokkos::create_mirror_view(d_cells);
     for(int i = 0; i < n_core; i++) { h_cells(i) = cells[(size_t)i]; }
     Kokkos::deep_copy(exec, d_cells, h_cells);
+    exec.fence();
 
     Kokkos::View<double *[7], MhdExecSpace> d_pred("ml_mhd_nn_pred", (size_t)n_core); /* dVB[3], dv[3], du */
     Kokkos::View<double *,    MhdExecSpace> d_phi1("ml_mhd_nn_phi1", (size_t)n_core);
@@ -1064,12 +1069,41 @@ static bool run_mhd_neural_gpu_interior(const std::vector<MhdCellState> &cells,
         ow.dv_mhd[2] = h_pred(i, 5) - dp_sum[2] / m_tot;
         ow.du_mhd    = std::max(u_floor - cs.u, h_pred(i, 6));
         ow.phi_mass  = h_phi1(i);
-        ow.divB      = cs.divB;
+        ow.divB      = 0.0;
         ow.vol_new   = cs.vol;
         const double b1_2 = ow.VB[0]*ow.VB[0] + ow.VB[1]*ow.VB[1] + ow.VB[2]*ow.VB[2];
-        if(!std::isfinite(b1_2)) { return false; }
+        if(!std::isfinite(b1_2) || !std::isfinite(ow.du_mhd) || !std::isfinite(ow.phi_mass)) { return false; }
         emag1 += 0.5 * b1_2 / std::max(1.0e-30, cs.vol);
     }
+    /* Recompute divB directly from the proposed magnetic field across the core edge stencil
+     * and enforce the same divB/B stability bound as HLLD (fail closed to HLLD fallback if violated). */
+    std::vector<double> divb_num((size_t)n_core, 0.0);
+    for(const MhdFaceEdge &e : edges) {
+        const double vi = std::max(1.0e-30, cells[(size_t)e.i].vol);
+        const double vj = std::max(1.0e-30, cells[(size_t)e.j].vol);
+        const double bfx = 0.5 * (out_wires[(size_t)e.i].VB[0] / vi + out_wires[(size_t)e.j].VB[0] / vj);
+        const double bfy = 0.5 * (out_wires[(size_t)e.i].VB[1] / vi + out_wires[(size_t)e.j].VB[1] / vj);
+        const double bfz = 0.5 * (out_wires[(size_t)e.i].VB[2] / vi + out_wires[(size_t)e.j].VB[2] / vj);
+        const double flux_b = bfx * e.A_vec.x + bfy * e.A_vec.y + bfz * e.A_vec.z;
+        divb_num[(size_t)e.i] += flux_b;
+        divb_num[(size_t)e.j] -= flux_b;
+    }
+    double max_dr = 0.0;
+    for(int i = 0; i < n_core; i++) {
+        const double vi = std::max(1.0e-30, cells[(size_t)i].vol);
+        const double divb_i = divb_num[(size_t)i] / vi;
+        out_wires[(size_t)i].divB = divb_i;
+        const double bmag_i = sqrt(out_wires[(size_t)i].VB[0]*out_wires[(size_t)i].VB[0] +
+                                   out_wires[(size_t)i].VB[1]*out_wires[(size_t)i].VB[1] +
+                                   out_wires[(size_t)i].VB[2]*out_wires[(size_t)i].VB[2]) / vi;
+        if(bmag_i > 1.0e-30 && cells[(size_t)i].h > 0.0) {
+            const double dr = std::fabs(divb_i) * cells[(size_t)i].h / bmag_i;
+            if(!std::isfinite(dr)) { return false; }
+            if(dr > max_dr) { max_dr = dr; }
+        }
+    }
+    max_divb_out = max_dr;
+    if(max_dr > ML_MHD_DIVB_RATIO_MAX) { return false; }
     /* Fail closed if global magnetic energy jumps > 50% on a single macro-step */
     if(emag0 > 1.0e-30 && std::fabs(emag1 - emag0) > 0.50 * emag0) { return false; }
     return true;
@@ -1639,18 +1673,19 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                 cs.grad_phi = {w.grad_phi[0], w.grad_phi[1], w.grad_phi[2]};
             }
 
+            std::vector<MhdFaceEdge> edges;
+            mhd_build_core_edges(glob_core, edges, a0_e);
+
             if(have_nn && !need_xval && g_ml_mhd_ctx.win_lease.active && g_ml_mhd_ctx.win_lease.dev_params) {
                 /* Verified O(1) GPU SO(3)-equivariant neural MHD macro-step (skips 50-256 HLLD substeps!) */
-                if(run_mhd_neural_gpu_interior(cells, dt_w, gamma_val, u_floor, en_ded, par_sig, hyp_sig,
-                                               g_ml_mhd_ctx.win_lease.dev_params, nb, out_wires)) {
+                if(run_mhd_neural_gpu_interior(cells, edges, dt_w, gamma_val, u_floor, en_ded, par_sig, hyp_sig,
+                                               g_ml_mhd_ctx.win_lease.dev_params, nb, max_divb, out_wires)) {
                     hdr[0] = 1;
                     hdr[1] = 1;
                     hdr[2] = 1;
                 }
             }
             if(!hdr[0]) {
-                std::vector<MhdFaceEdge> edges;
-                mhd_build_core_edges(glob_core, edges, a0_e);
                 int n_sub = 0;
                 const bool ok0 = run_hlld_gpu_interior(cells, edges, dt_w, gamma_val, u_floor,
                                                        en_ded, par_sig, hyp_sig,
@@ -1660,22 +1695,47 @@ bool ml_op_mhd_solve_window_collective(MPI_Comm comm,
                 hdr[2] = 0;
                 if(ok0 && have_nn && need_xval && g_ml_mhd_ctx.win_lease.active && g_ml_mhd_ctx.win_lease.dev_params) {
                     std::vector<MhdCoreOutWire> nn_wires;
+                    double nn_divb = 0.0;
                     xval_res[0] = 1;
                     xval_res[1] = 0;
-                    if(run_mhd_neural_gpu_interior(cells, dt_w, gamma_val, u_floor, en_ded, par_sig, hyp_sig,
-                                                   g_ml_mhd_ctx.win_lease.dev_params, nb, nn_wires) &&
+                    if(run_mhd_neural_gpu_interior(cells, edges, dt_w, gamma_val, u_floor, en_ded, par_sig, hyp_sig,
+                                                   g_ml_mhd_ctx.win_lease.dev_params, nb, nn_divb, nn_wires) &&
                        nn_wires.size() == out_wires.size()) {
-                        double mse = 0.0;
-                        int nv = 0;
+                        double mse_vb = 0.0, mse_dv = 0.0, mse_du = 0.0, mse_phi = 0.0;
+                        int nv_vb = 0, nv_dv = 0, nv_du = 0, nv_phi = 0;
+                        int xval_fin = 1;
                         for(int i = 0; i < n_core_glob; i++) {
-                            const double vb_sc = std::max(1.0e-30, sqrt(v_n2(cells[(size_t)i].VB)));
+                            const MhdCellState &cs = cells[(size_t)i];
+                            const double rho_i = cs.mass / std::max(1.0e-30, cs.vol);
+                            const double cs2_i = gamma_val * (gamma_val - 1.0) * std::max(u_floor, cs.u);
+                            const double B2_i  = v_n2(cs.VB) / std::max(1.0e-30, cs.vol * cs.vol);
+                            const double cf_i  = sqrt(std::max(1.0e-30, cs2_i + B2_i / std::max(1.0e-30, rho_i)));
+                            const double vb_sc = std::max(1.0e-30, sqrt(v_n2(cs.VB)));
+                            const double u_sc  = std::max(u_floor, cs.u);
                             for(int d = 0; d < 3; d++) {
-                                const double e = (nn_wires[(size_t)i].VB[d] - out_wires[(size_t)i].VB[d]) / vb_sc;
-                                if(std::isfinite(e)) { mse += e * e; nv++; }
+                                const double eb = (nn_wires[(size_t)i].VB[d] - out_wires[(size_t)i].VB[d]) / vb_sc;
+                                const double ev = (nn_wires[(size_t)i].dv_mhd[d] - out_wires[(size_t)i].dv_mhd[d]) / cf_i;
+                                if(!std::isfinite(eb) || !std::isfinite(ev)) { xval_fin = 0; break; }
+                                mse_vb += eb * eb; nv_vb++;
+                                mse_dv += ev * ev; nv_dv++;
+                            }
+                            const double eu = (nn_wires[(size_t)i].du_mhd - out_wires[(size_t)i].du_mhd) / u_sc;
+                            if(!std::isfinite(eu)) { xval_fin = 0; break; }
+                            mse_du += eu * eu; nv_du++;
+                            if(en_ded) {
+                                const double phi_sc = std::max(1.0e-30, std::max(std::fabs(out_wires[(size_t)i].phi_mass),
+                                                                                 cf_i * rho_i * vb_sc));
+                                const double ep = (nn_wires[(size_t)i].phi_mass - out_wires[(size_t)i].phi_mass) / phi_sc;
+                                if(!std::isfinite(ep)) { xval_fin = 0; break; }
+                                mse_phi += ep * ep; nv_phi++;
                             }
                         }
-                        xval_rmse = (nv > 0) ? sqrt(mse / (double)nv) : 1.0;
-                        if(std::isfinite(xval_rmse) && xval_rmse < ML_MHD_XVAL_TOL) { xval_res[1] = 1; }
+                        const double r_vb  = (nv_vb  > 0) ? sqrt(mse_vb  / (double)nv_vb)  : 1.0;
+                        const double r_dv  = (nv_dv  > 0) ? sqrt(mse_dv  / (double)nv_dv)  : 1.0;
+                        const double r_du  = (nv_du  > 0) ? sqrt(mse_du  / (double)nv_du)  : 1.0;
+                        const double r_phi = (nv_phi > 0) ? sqrt(mse_phi / (double)nv_phi) : 0.0;
+                        xval_rmse = std::max(std::max(r_vb, r_dv), std::max(r_du, r_phi));
+                        if(xval_fin && std::isfinite(xval_rmse) && xval_rmse < ML_MHD_XVAL_TOL) { xval_res[1] = 1; }
                     }
                 }
             }
@@ -2043,9 +2103,11 @@ double ml_op_mhd_compute_crosscut_demag_collective(MPI_Comm comm,
                                                    const int *p_idx, int ng,
                                                    const MlMhdWindowResult *mhd_res,
                                                    const double *cc_mhd_b_glob,
-                                                   double v_gas_committed_glob)
+                                                   double v_gas_committed_glob,
+                                                   double rho_scale)
 {
     double loc_de = 0.0;
+    const double rs = (std::isfinite(rho_scale) && rho_scale > 0.0) ? rho_scale : 1.0;
     if(cc_mhd_b_glob && v_gas_committed_glob > 0.0 && ng > 0) {
         const bool any_cc = (cc_mhd_b_glob[0] != 0.0 || cc_mhd_b_glob[1] != 0.0 || cc_mhd_b_glob[2] != 0.0);
         if(any_cc) {
@@ -2054,7 +2116,7 @@ double ml_op_mhd_compute_crosscut_demag_collective(MPI_Comm comm,
             for(int g = 0; g < ng; g++) {
                 const int i = p_idx[g];
                 if(i < 0 || i >= N_gas || P[i].Type != 0 || !(CellP[i].Density > 0.0)) { continue; }
-                const double vol = (double)P[i].Mass / (double)CellP[i].Density;
+                const double vol = (double)P[i].Mass / ((double)CellP[i].Density * rs);
                 const double w   = vol * inv_v;
                 double b0[3], b1[3];
                 for(int d = 0; d < 3; d++) {

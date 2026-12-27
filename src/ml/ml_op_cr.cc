@@ -64,7 +64,7 @@ constexpr double ML_CR_NN_VAL_TOL     = 0.35;
 constexpr double ML_CR_XVAL_TOL       = 0.45;
 constexpr double ML_CR_JAC_OMEGA      = 0.65;
 constexpr double ML_CR_ECR_DRIFT      = 0.35;
-constexpr double ML_CR_SURROGATE_RTOL = 1.0e-2;
+constexpr double ML_CR_SURROGATE_RTOL = 1.0e-7; /* exact matched tolerance with Classical CR_IMP_PCG_RTOL (no accuracy downgrade) */
 
 #if defined(__GNUC__) || defined(__clang__)
 #define ML_CR_NOINLINE __attribute__((noinline))
@@ -1156,7 +1156,6 @@ void ml_op_cr_finalize(void)
 {
     g_ml_cr_ctx.release_win_lease();
     g_ml_cr_ctx.ws.free_all();
-    cr_implicit_schur_finalize();
 }
 
 void ml_op_cr_get_stats(uint64_t *calls, uint64_t *vetoes, uint64_t *pcg_iters_tot,
@@ -1226,14 +1225,15 @@ bool ml_op_cr_prevalidate_commit(const int *p_idx, int ng,
                                  const double *cr_e_cross_bin_glob,
                                  const double *cr_n_cross_bin_glob,
                                  double m_gas_committed_glob,
-                                 const double *e_cr_committed_glob)
+                                 const double *e_cr_committed_glob,
+                                 const double *n_cr_committed_glob)
 {
     const std::vector<CrImplicitParticleKey> ck = ml_cr_convert_cc_keys(cc_keys, n_cc_keys);
     return cr_implicit_schur_prevalidate_commit(
         p_idx, ng, cr_res, n_bins,
         ck.empty() ? nullptr : ck.data(), (int)ck.size(),
         cc_cell_e_glob, cc_cell_n_glob, cr_e_cross_bin_glob, cr_n_cross_bin_glob,
-        m_gas_committed_glob, e_cr_committed_glob);
+        m_gas_committed_glob, e_cr_committed_glob, n_cr_committed_glob);
 }
 
 bool ml_op_cr_apply_window_commit(const int *p_idx, int ng,
@@ -1244,24 +1244,28 @@ bool ml_op_cr_apply_window_commit(const int *p_idx, int ng,
                                   const double *cr_e_cross_bin_glob,
                                   const double *cr_n_cross_bin_glob,
                                   double m_gas_committed_glob,
-                                  const double *e_cr_committed_glob)
+                                  const double *e_cr_committed_glob,
+                                  const double *n_cr_committed_glob)
 {
     const std::vector<CrImplicitParticleKey> ck = ml_cr_convert_cc_keys(cc_keys, n_cc_keys);
     return cr_implicit_schur_apply_window_commit(
         p_idx, ng, cr_res,
         ck.empty() ? nullptr : ck.data(), (int)ck.size(),
         cc_cell_e_glob, cc_cell_n_glob, cr_e_cross_bin_glob, cr_n_cross_bin_glob,
-        m_gas_committed_glob, e_cr_committed_glob);
+        m_gas_committed_glob, e_cr_committed_glob, 0.0, n_cr_committed_glob);
 }
 
-void ml_op_cr_replay_crosscut_recovery(const int *p_idx, int ng,
+bool ml_op_cr_replay_crosscut_recovery(const int *p_idx, int ng,
                                        int n_bins,
                                        const double *cr_e_rec_glob,
                                        const double *cr_n_rec_glob,
-                                       double m_gas_rec_glob)
+                                       double m_gas_rec_glob,
+                                       const double *e_cr_rec_glob,
+                                       const double *n_cr_rec_glob)
 {
-    cr_implicit_schur_replay_crosscut_recovery(
-        p_idx, ng, n_bins, cr_e_rec_glob, cr_n_rec_glob, m_gas_rec_glob);
+    return cr_implicit_schur_replay_crosscut_recovery(
+        p_idx, ng, n_bins, cr_e_rec_glob, cr_n_rec_glob, m_gas_rec_glob,
+        e_cr_rec_glob, n_cr_rec_glob);
 }
 
 #endif /* ML_SUPERSTEP && COSMIC_RAY_FLUID && !GIZMO_ML_STANDALONE_TEST */

@@ -25,11 +25,6 @@
 #include <cmath>
 #include <vector>
 
-#ifndef GIZMO_ML_STANDALONE_TEST
-extern "C" void ss_record_carried_chord_dp(int idx);
-#else
-static inline void ss_record_carried_chord_dp(int) {}
-#endif
 
 namespace ml_ss_mp_coord {
 
@@ -238,7 +233,7 @@ static inline void cf_record_reject_cooldown(const double x[3], double r, int se
     const int b_cl = std::min(TIMEBINS - 2, std::max(0, seed_bin + 3));
     const int64_t ti_u = (int64_t)All.Ti_Current + (1LL << b_cl);
     if(g_cf_reject_cooldowns.size() >= 32u) {g_cf_reject_cooldowns.erase(g_cf_reject_cooldowns.begin());}
-    g_cf_reject_cooldowns.push_back({{x[0], x[1], x[2]}, std::max(0.05, r), ti_u});
+    g_cf_reject_cooldowns.push_back({{x[0], x[1], x[2]}, std::max(0.0, r), ti_u});
 #else
     (void)x; (void)r; (void)seed_bin;
 #endif
@@ -1460,18 +1455,12 @@ static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n
     double max_dx = 0.0;
     for(int k = 0; k < n_local; k++) {
         const int i = pc->member_indices[(size_t)k];
-        const double v_old[3] = {(double)P[i].Vel[0], (double)P[i].Vel[1], (double)P[i].Vel[2]};
         const double p_old[3] = {(double)P[i].Pos[0], (double)P[i].Pos[1], (double)P[i].Pos[2]};
         const double dx_i = cf_wrapped_dist(p_old, pc->proposed_out[(size_t)k].x1);
         if(std::isfinite(dx_i) && dx_i > max_dx) {max_dx = dx_i;}
         const double ne_k = ((size_t)k < pc->proposed_ne.size()) ? pc->proposed_ne[(size_t)k] : -1.0;
         const MlCfMemberState *ost = ((size_t)k < pc->open_states.size()) ? &pc->open_states[(size_t)k] : nullptr;
         cf_write_evolved_member_state(i, pc->proposed_out[(size_t)k], ne_k, pc->open_dt_phys, ost);
-        const double m_i = (double)P[i].Mass;
-        for(int d = 0; d < 3; d++) {
-            P[i].dp[d] += ((double)P[i].Vel[d] - v_old[d]) * m_i;
-        }
-        ::ss_record_carried_chord_dp(i);
     }
     pc->last_commit_max_dx = max_dx;
     cf_apply_harvested_metal_dy(*pc, /*update_open_states=*/false, /*clear_after=*/true);
@@ -4708,7 +4697,25 @@ static void cf_close_due_windows(void)
                     long long dc_c = 0, rr_c = 0;
                     ghost_exchange_topology_stamp(&dc_c, &rr_c);
                     const uint64_t topo_c = ml_engine_pack_topology_epoch(dc_c, rr_c);
-                    if(!g_cf_spatial_grid.is_valid_for_query(topo_c)) {
+                    if(g_cf_spatial_grid.ti_built != (int64_t)All.Ti_Current) {
+                        /* Native drift ran after grid build and may have grown exterior gas KernelRadius
+                         * beyond cached node h_gas_max: perform an exact OpenMP live-state gas check. */
+                        int hit_live = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:hit_live) if(N_gas >= 4096)
+#endif
+                        for(int j = 0; j < N_gas; j++) {
+                            if(hit_live) {continue;}
+                            if(P[j].Type != 0 || !(P[j].Mass > 0.0)) {continue;}
+                            if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {continue;}
+                            double pj[3];
+                            cf_current_pos(j, pj);
+                            const double rj = cf_wrapped_dist(pj, xc1);
+                            const double hj = std::max(0.0, (double)P[j].KernelRadius);
+                            if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {hit_live = 1;}
+                        }
+                        if(hit_live) {loc_ic = 1;}
+                    } else if(!g_cf_spatial_grid.is_valid_for_query(topo_c)) {
                         loc_ic = 1;
                     } else {
                         const int close_visit_cap = cf_allow_full_grid_rebuild()
@@ -4788,15 +4795,10 @@ static void cf_close_due_windows(void)
         gpu_particles_arena_invalidate();
 #ifndef SELFGRAVITY_OFF
         if(committed || did_rec) {
-            double loc_dx = (committed && !did_rec) ? pc.last_commit_max_dx : 1.0e30;
-            double glob_dx = 0.0;
-            MPI_Allreduce(&loc_dx, &glob_dx, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-            const bool need_tree_rebuild = did_rec || (pc.meta.has_gas != 0) ||
-                                           (glob_dx > 1.0e-3 * std::max(1.0e-6, pc.meta.r_cut));
-            if(need_tree_rebuild) {
-                TreeReconstructFlag = 1;
-                gpu_step_sidx_invalidate();
-            }
+            /* Always rebuild the gravity tree after any pocket commit or recovery so
+             * tree node positions, moments, and bulk velocities reflect the new state cleanly. */
+            TreeReconstructFlag = 1;
+            gpu_step_sidx_invalidate();
         }
 #endif
     }

@@ -322,6 +322,8 @@ struct CrGasWire {
     double   nv_t[6];
     double   cr_e[N_CR_PARTICLE_BINS];
     double   cr_n[N_CR_PARTICLE_BINS];
+    double   cr_f[N_CR_PARTICLE_BINS][3];
+    double   q_cr[N_CR_PARTICLE_BINS];
     double   kappa[N_CR_PARTICLE_BINS];
     double   f_ne[N_CR_PARTICLE_BINS];
 };
@@ -2175,9 +2177,10 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             double surr_rtol = 0.0;
             if(have_warm && hooks && hooks->get_surrogate_rtol) {
                 const double sr = hooks->get_surrogate_rtol(hooks->ctx);
-                if(std::isfinite(sr) && sr > CR_IMP_PCG_RTOL && sr <= 0.05) { surr_rtol = sr; }
+                /* Never loosen solver convergence beyond classical CR_IMP_PCG_RTOL (1e-7). */
+                if(std::isfinite(sr) && sr > 0.0 && sr <= CR_IMP_PCG_RTOL) { surr_rtol = sr; }
             }
-            const double surr_rtol2 = (surr_rtol > CR_IMP_PCG_RTOL) ? (surr_rtol * surr_rtol) : rtol2;
+            const double surr_rtol2 = (surr_rtol > 0.0 && surr_rtol < CR_IMP_PCG_RTOL) ? (surr_rtol * surr_rtol) : rtol2;
 
             const int use_warm_flag = have_warm ? 1 : 0;
             if(use_fused_team) {
@@ -3300,10 +3303,14 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             }
             ow.cr_e[b] = (Enew > 0.0) ? Enew : 0.0;
             ow.cr_n[b] = (Nnew > 0.0) ? Nnew : 0.0;
-            /* Reconstruct physical volume-integrated flux V_phys * F_phys = -a_mid * qv
-             * (since qv = V_c * (kappa_phys / a_mid^2) * grad_x u_c and V_phys * F_phys = -a_mid^{-1} V_c * kappa_phys * grad_x u_c). */
+            /* Reconstruct physical volume-integrated flux blending surviving incoming M1 flux
+             * q_cr * f_init with diffusive equilibrium (1 - q_cr) * (-a_mid * qv), matching
+             * native CosmicRay_Update_DriftKick() M1 relaxation. */
             const CrImplicitVec3d qv = h_q(idx);
-            double fx = -a_flux_scale * qv.x, fy = -a_flux_scale * qv.y, fz = -a_flux_scale * qv.z;
+            const double q_rel = std::max(0.0, std::min(1.0, w.q_cr[b]));
+            double fx = q_rel * w.cr_f[b][0] + (1.0 - q_rel) * (-a_flux_scale * qv.x);
+            double fy = q_rel * w.cr_f[b][1] + (1.0 - q_rel) * (-a_flux_scale * qv.y);
+            double fz = q_rel * w.cr_f[b][2] + (1.0 - q_rel) * (-a_flux_scale * qv.z);
             if(w.has_b) {
                 const double fdotb = fx * w.bhat[0] + fy * w.bhat[1] + fz * w.bhat[2];
                 fx = fdotb * w.bhat[0];
@@ -3602,16 +3609,37 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
         for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
             w.cr_e[b]  = cr_e_tmp[b];
             w.cr_n[b]  = cr_n_tmp[b];
+            for(int d = 0; d < 3; d++) { w.cr_f[b][d] = cr_f_tmp[b][d]; }
+            const double beta_c = bin_consts.beta_b[b] * bin_consts.c_red_b[b];
+            const double kap_abs = std::fabs(kap_tmp[b]);
+            const double dt_cr_dim = (kap_abs > 1.0e-30) ? (dt_w * (1.0 / 3.0) * beta_c * beta_c / kap_abs) : 0.0;
+            const double q_cr = (dt_cr_dim > 0.0 && dt_cr_dim < 20.0) ? std::exp(-dt_cr_dim) : ((dt_cr_dim >= 20.0) ? 0.0 : 1.0);
+            w.q_cr[b]  = q_cr;
             w.kappa[b] = kap_tmp[b] * inv_am2;
             w.f_ne[b]  = fne_tmp[b];
+            /* Fail closed when an incoming M1 flux moment persists significantly across dt_w
+             * (non-diffusive free-streaming regime where Schur diffusion omits incoming flux divergence). */
+            if(q_cr > 1.0e-3 && cr_e_tmp[b] > 0.0) {
+                double f0x = cr_f_tmp[b][0], f0y = cr_f_tmp[b][1], f0z = cr_f_tmp[b][2];
+                if(w.has_b) {
+                    const double fdb = f0x * w.bhat[0] + f0y * w.bhat[1] + f0z * w.bhat[2];
+                    f0x = fdb * w.bhat[0]; f0y = fdb * w.bhat[1]; f0z = fdb * w.bhat[2];
+                }
+                const double f0_mag = std::sqrt(f0x * f0x + f0y * f0y + f0z * f0z);
+                const double h_phys = std::max(1.0e-30, w.h * a_mid);
+                if(f0_mag > 1.0e-3 * bin_consts.c_red_b[b] * cr_e_tmp[b] &&
+                   (dt_w * q_cr * f0_mag) > 1.0e-2 * h_phys * cr_e_tmp[b]) {
+                    loc_strang1_bad |= 2;
+                }
+            }
         }
     }
 
     int glob_strang1_bad = 0;
-    MPI_Allreduce(&loc_strang1_bad, &glob_strang1_bad, 1, MPI_INT, MPI_SUM, comm);
+    MPI_Allreduce(&loc_strang1_bad, &glob_strang1_bad, 1, MPI_INT, MPI_BOR, comm);
     if(glob_strang1_bad != 0) {
         g_cr_imp_stats.vetoes++;
-        g_cr_imp_stats.last_veto_reason = CR_IMP_VETO_STRANG1;
+        g_cr_imp_stats.last_veto_reason = (glob_strang1_bad & 1) ? CR_IMP_VETO_STRANG1 : CR_IMP_VETO_NONDIFFUSIVE_FLUX;
         return false;
     }
 
@@ -3853,7 +3881,8 @@ bool cr_implicit_schur_prevalidate_commit(const int *p_idx, int ng,
                                           const double *cr_e_cross_bin_glob,
                                           const double *cr_n_cross_bin_glob,
                                           double m_gas_committed_glob,
-                                          const double *e_cr_committed_glob)
+                                          const double *e_cr_committed_glob,
+                                          const double *n_cr_committed_glob)
 {
     if(!cr_res || !cr_res->valid) { return false; }
     const int nb = N_CR_PARTICLE_BINS;
@@ -3870,7 +3899,7 @@ bool cr_implicit_schur_prevalidate_commit(const int *p_idx, int ng,
             return false;
         }
         if(!std::isfinite(cr_res->du_cr_heat[(size_t)g])) { return false; }
-        const int cc_slot = (cc_keys && n_cc_keys > 0 && cc_cell_e_glob)
+        const int cc_slot = (cc_keys && n_cc_keys > 0 && (cc_cell_e_glob || cc_cell_n_glob))
                           ? cr_imp_key_find(cc_keys, n_cc_keys,
                                             (uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number, (uint64_t)P[i].ID_generation)
                           : -1;
@@ -3879,8 +3908,10 @@ bool cr_implicit_schur_prevalidate_commit(const int *p_idx, int ng,
             const double nv = cr_res->cr_n_new[(size_t)g * (size_t)nb + (size_t)b];
             if(!std::isfinite(ev) || ev < 0.0 || !std::isfinite(nv) || nv < 0.0) { return false; }
             if(cc_slot >= 0) {
-                const double dE = cc_cell_e_glob[(size_t)cc_slot * (size_t)nb + (size_t)b];
-                if(!std::isfinite(dE) || (ev + dE) < -1.0e-12 * std::max(ev, 1.0e-30)) { return false; }
+                if(cc_cell_e_glob) {
+                    const double dE = cc_cell_e_glob[(size_t)cc_slot * (size_t)nb + (size_t)b];
+                    if(!std::isfinite(dE) || (ev + dE) < -1.0e-12 * std::max(ev, 1.0e-30)) { return false; }
+                }
 #ifdef CRFLUID_EVOLVE_SPECTRUM
                 if(cc_cell_n_glob) {
                     const double dN = cc_cell_n_glob[(size_t)cc_slot * (size_t)nb + (size_t)b];
@@ -3905,9 +3936,17 @@ bool cr_implicit_schur_prevalidate_commit(const int *p_idx, int ng,
         }
         for(int b = 0; b < n_bins; b++) {
             if(!std::isfinite(cr_e_cross_bin_glob[b])) { return false; }
-            if(cr_n_cross_bin_glob && !std::isfinite(cr_n_cross_bin_glob[b])) { return false; }
             if(cr_e_cross_bin_glob[b] < 0.0 && (-cr_e_cross_bin_glob[b]) > 0.99 * std::max(0.0, e_cr_committed_glob[b])) {
                 return false;
+            }
+            if(cr_n_cross_bin_glob) {
+                if(!std::isfinite(cr_n_cross_bin_glob[b])) { return false; }
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                if(cr_n_cross_bin_glob[b] < 0.0) {
+                    const double n_avail = n_cr_committed_glob ? std::max(0.0, n_cr_committed_glob[b]) : 0.0;
+                    if((-cr_n_cross_bin_glob[b]) > 0.99 * n_avail) { return false; }
+                }
+#endif
             }
         }
     }
@@ -3923,12 +3962,14 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
                                            const double *cr_n_cross_bin_glob,
                                            double m_gas_committed_glob,
                                            const double *e_cr_committed_glob,
-                                           double dt_for_rate)
+                                           double dt_for_rate,
+                                           const double *n_cr_committed_glob)
 {
     if(!cr_implicit_schur_prevalidate_commit(p_idx, ng, cr_res, N_CR_PARTICLE_BINS,
                                              cc_keys, n_cc_keys, cc_cell_e_glob, cc_cell_n_glob,
                                              cr_e_cross_bin_glob, cr_n_cross_bin_glob,
-                                             m_gas_committed_glob, e_cr_committed_glob)) {
+                                             m_gas_committed_glob, e_cr_committed_glob,
+                                             n_cr_committed_glob)) {
         return false;
     }
     const int nb = N_CR_PARTICLE_BINS;
@@ -3980,7 +4021,7 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
         }
     }
 
-    if(ng > 0 && cc_keys && n_cc_keys > 0 && cc_cell_e_glob) {
+    if(ng > 0 && cc_keys && n_cc_keys > 0 && (cc_cell_e_glob || cc_cell_n_glob)) {
         for(int g = 0; g < ng; g++) {
             const int i = p_idx[g];
             const int slot = cr_imp_key_find(
@@ -3988,107 +4029,170 @@ bool cr_implicit_schur_apply_window_commit(const int *p_idx, int ng,
                 (uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number, (uint64_t)P[i].ID_generation);
             if(slot < 0) { continue; }
             for(int b = 0; b < nb; b++) {
-                const double dE = cc_cell_e_glob[(size_t)slot * (size_t)nb + (size_t)b];
+                const double e_old = std::max(0.0, (double)CellP[i].CosmicRayEnergy[b]);
+                double e_new = e_old;
+                const double dE = cc_cell_e_glob ? cc_cell_e_glob[(size_t)slot * (size_t)nb + (size_t)b] : 0.0;
                 if(dE != 0.0 && std::isfinite(dE)) {
-                    const double e_old = std::max(0.0, (double)CellP[i].CosmicRayEnergy[b]);
-                    const double e_new = std::max(0.0, e_old + dE);
+                    e_new = std::max(0.0, e_old + dE);
                     CellP[i].CosmicRayEnergy[b]     = (MyFloat)e_new;
                     CellP[i].CosmicRayEnergyPred[b] = (MyFloat)e_new;
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-                    const double dN = cc_cell_n_glob ? cc_cell_n_glob[(size_t)slot * (size_t)nb + (size_t)b] : 0.0;
-                    const double n_old = std::max(0.0, (double)CellP[i].CosmicRay_Number_in_Bin[b]);
-                    double n_new = n_old;
-                    if(dN != 0.0 && std::isfinite(dN)) {
-                        n_new = std::max(0.0, n_old + dN);
-                    } else if(e_old > 0.0) {
-                        n_new = n_old * (e_new / e_old);
-                    } else {
-                        n_new = e_new / (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b);
-                    }
-                    CellP[i].CosmicRay_Number_in_Bin[b] = (MyFloat)n_new;
-#endif
                 }
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                const double n_old = std::max(0.0, (double)CellP[i].CosmicRay_Number_in_Bin[b]);
+                if(cc_cell_n_glob) {
+                    /* Apply recorded spectral-number credit independently of dE (preserves dE==0, dN!=0 and opposite signs). */
+                    const double dN = cc_cell_n_glob[(size_t)slot * (size_t)nb + (size_t)b];
+                    if(dN != 0.0 && std::isfinite(dN)) {
+                        CellP[i].CosmicRay_Number_in_Bin[b] = (MyFloat)std::max(0.0, n_old + dN);
+                    }
+                } else if(dE != 0.0 && std::isfinite(dE)) {
+                    const double n_new = (e_old > 0.0)
+                                       ? (n_old * (e_new / e_old))
+                                       : (e_new / (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b));
+                    CellP[i].CosmicRay_Number_in_Bin[b] = (MyFloat)n_new;
+                }
+#endif
             }
         }
     } else if(cr_e_cross_bin_glob && e_cr_committed_glob && ng > 0) {
         for(int b = 0; b < nb; b++) {
             const double dE = cr_e_cross_bin_glob[b];
-            const double dN = cr_n_cross_bin_glob ? cr_n_cross_bin_glob[b] : 0.0;
-            if(dE == 0.0 || !std::isfinite(dE)) { continue; }
-            if(dE > 0.0 && m_gas_committed_glob > 0.0) {
+            if(dE > 0.0 && std::isfinite(dE) && m_gas_committed_glob > 0.0) {
                 const double inv_m = 1.0 / m_gas_committed_glob;
                 for(int g = 0; g < ng; g++) {
                     const int i = p_idx[g];
                     const double w_i = (double)P[i].Mass * inv_m;
                     CellP[i].CosmicRayEnergy[b]     += (MyFloat)(dE * w_i);
                     CellP[i].CosmicRayEnergyPred[b] += (MyFloat)(dE * w_i);
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-                    const double add_n = (dN > 0.0 && std::isfinite(dN))
-                                       ? (dN * w_i)
-                                       : ((dE * w_i) / (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b));
-                    CellP[i].CosmicRay_Number_in_Bin[b] += (MyFloat)add_n;
-#endif
                 }
-            } else if(dE < 0.0 && e_cr_committed_glob[b] > 0.0) {
+            } else if(dE < 0.0 && std::isfinite(dE) && e_cr_committed_glob[b] > 0.0) {
                 const double fac = std::max(0.0, 1.0 + dE / e_cr_committed_glob[b]);
                 for(int g = 0; g < ng; g++) {
                     const int i = p_idx[g];
                     CellP[i].CosmicRayEnergy[b]     *= (MyFloat)fac;
                     CellP[i].CosmicRayEnergyPred[b] *= (MyFloat)fac;
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-                    CellP[i].CosmicRay_Number_in_Bin[b] *= (MyFloat)fac;
-#endif
                 }
             }
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+            if(cr_n_cross_bin_glob) {
+                const double dN = cr_n_cross_bin_glob[b];
+                if(dN > 0.0 && std::isfinite(dN) && m_gas_committed_glob > 0.0) {
+                    const double inv_m = 1.0 / m_gas_committed_glob;
+                    for(int g = 0; g < ng; g++) {
+                        const int i = p_idx[g];
+                        const double w_i = (double)P[i].Mass * inv_m;
+                        CellP[i].CosmicRay_Number_in_Bin[b] += (MyFloat)(dN * w_i);
+                    }
+                } else if(dN < 0.0 && std::isfinite(dN) && n_cr_committed_glob && n_cr_committed_glob[b] > 0.0) {
+                    const double fac_n = std::max(0.0, 1.0 + dN / n_cr_committed_glob[b]);
+                    for(int g = 0; g < ng; g++) {
+                        const int i = p_idx[g];
+                        CellP[i].CosmicRay_Number_in_Bin[b] *= (MyFloat)fac_n;
+                    }
+                }
+            } else if(dE > 0.0 && std::isfinite(dE) && m_gas_committed_glob > 0.0) {
+                const double inv_m = 1.0 / m_gas_committed_glob;
+                const double inv_eg = 1.0 / (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b);
+                for(int g = 0; g < ng; g++) {
+                    const int i = p_idx[g];
+                    CellP[i].CosmicRay_Number_in_Bin[b] += (MyFloat)(dE * ((double)P[i].Mass * inv_m) * inv_eg);
+                }
+            } else if(dE < 0.0 && std::isfinite(dE) && e_cr_committed_glob[b] > 0.0) {
+                const double fac = std::max(0.0, 1.0 + dE / e_cr_committed_glob[b]);
+                for(int g = 0; g < ng; g++) {
+                    const int i = p_idx[g];
+                    CellP[i].CosmicRay_Number_in_Bin[b] *= (MyFloat)fac;
+                }
+            }
+#endif
         }
     }
     return true;
 }
 
-void cr_implicit_schur_replay_crosscut_recovery(const int *p_idx, int ng,
+bool cr_implicit_schur_replay_crosscut_recovery(const int *p_idx, int ng,
                                                 int n_bins,
                                                 const double *cr_e_rec_glob,
                                                 const double *cr_n_rec_glob,
-                                                double m_gas_rec_glob)
+                                                double m_gas_rec_glob,
+                                                const double *e_cr_rec_glob,
+                                                const double *n_cr_rec_glob)
 {
-    if(!cr_e_rec_glob || !(m_gas_rec_glob > 0.0) || ng <= 0 || n_bins <= 0) { return; }
+    if(!cr_e_rec_glob || !(m_gas_rec_glob > 0.0) || n_bins <= 0) { return true; }
     const int nb = std::min(n_bins, (int)N_CR_PARTICLE_BINS);
+    /* Feasibility pre-check across ALL bins BEFORE mutating any CellP state! */
+    for(int b = 0; b < nb; b++) {
+        const double dE = cr_e_rec_glob[b];
+        if(!std::isfinite(dE)) { return false; }
+        if(dE < 0.0) {
+            if(!e_cr_rec_glob || !(e_cr_rec_glob[b] > 0.0) || (-dE) > e_cr_rec_glob[b] * (1.0 + 1.0e-12)) {
+                return false;
+            }
+        }
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+        if(cr_n_rec_glob) {
+            const double dN = cr_n_rec_glob[b];
+            if(!std::isfinite(dN)) { return false; }
+            if(dN < 0.0) {
+                if(!n_cr_rec_glob || !(n_cr_rec_glob[b] > 0.0) || (-dN) > n_cr_rec_glob[b] * (1.0 + 1.0e-12)) {
+                    return false;
+                }
+            }
+        }
+#endif
+    }
+    if(ng <= 0 || !p_idx) { return true; }
     const double inv_m = 1.0 / m_gas_rec_glob;
     for(int b = 0; b < nb; b++) {
         const double dE = cr_e_rec_glob[b];
-        const double dN = cr_n_rec_glob ? cr_n_rec_glob[b] : 0.0;
-        if(dE == 0.0 || !std::isfinite(dE)) { continue; }
         if(dE > 0.0) {
             for(int g = 0; g < ng; g++) {
                 const int i = p_idx[g];
                 const double w_i = (double)P[i].Mass * inv_m;
                 CellP[i].CosmicRayEnergy[b]     += (MyFloat)(dE * w_i);
                 CellP[i].CosmicRayEnergyPred[b] += (MyFloat)(dE * w_i);
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-                const double add_n = (dN > 0.0 && std::isfinite(dN))
-                                   ? (dN * w_i)
-                                   : ((dE * w_i) / (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b));
-                CellP[i].CosmicRay_Number_in_Bin[b] += (MyFloat)add_n;
-#endif
             }
-        } else {
-            double e_tot_loc = 0.0;
+        } else if(dE < 0.0) {
+            /* ONE common global debit factor across all MPI ranks (never divide by local e_tot_loc!). */
+            const double fac_e = std::max(0.0, 1.0 + dE / e_cr_rec_glob[b]);
             for(int g = 0; g < ng; g++) {
-                e_tot_loc += std::max(0.0, (double)CellP[p_idx[g]].CosmicRayEnergy[b]);
-            }
-            if(e_tot_loc > 0.0) {
-                const double fac = std::max(0.0, 1.0 + dE / e_tot_loc);
-                for(int g = 0; g < ng; g++) {
-                    const int i = p_idx[g];
-                    CellP[i].CosmicRayEnergy[b]     *= (MyFloat)fac;
-                    CellP[i].CosmicRayEnergyPred[b] *= (MyFloat)fac;
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-                    CellP[i].CosmicRay_Number_in_Bin[b] *= (MyFloat)fac;
-#endif
-                }
+                const int i = p_idx[g];
+                CellP[i].CosmicRayEnergy[b]     *= (MyFloat)fac_e;
+                CellP[i].CosmicRayEnergyPred[b] *= (MyFloat)fac_e;
             }
         }
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+        if(cr_n_rec_glob) {
+            const double dN = cr_n_rec_glob[b];
+            if(dN > 0.0) {
+                for(int g = 0; g < ng; g++) {
+                    const int i = p_idx[g];
+                    const double w_i = (double)P[i].Mass * inv_m;
+                    CellP[i].CosmicRay_Number_in_Bin[b] += (MyFloat)(dN * w_i);
+                }
+            } else if(dN < 0.0) {
+                const double fac_n = std::max(0.0, 1.0 + dN / n_cr_rec_glob[b]);
+                for(int g = 0; g < ng; g++) {
+                    const int i = p_idx[g];
+                    CellP[i].CosmicRay_Number_in_Bin[b] *= (MyFloat)fac_n;
+                }
+            }
+        } else if(dE > 0.0) {
+            const double inv_eg = 1.0 / (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b);
+            for(int g = 0; g < ng; g++) {
+                const int i = p_idx[g];
+                CellP[i].CosmicRay_Number_in_Bin[b] += (MyFloat)(dE * ((double)P[i].Mass * inv_m) * inv_eg);
+            }
+        } else if(dE < 0.0) {
+            const double fac_e = std::max(0.0, 1.0 + dE / e_cr_rec_glob[b]);
+            for(int g = 0; g < ng; g++) {
+                const int i = p_idx[g];
+                CellP[i].CosmicRay_Number_in_Bin[b] *= (MyFloat)fac_e;
+            }
+        }
+#endif
     }
+    return true;
 }
 
 bool cr_implicit_try_transport_subcycle_step(bool (*skip_cell_fn)(int))

@@ -686,6 +686,9 @@ void run(void)
 #ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
 #endif
+#ifdef ML_SUPERSTEP
+        ml_superstep_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
+#endif
         /* A decomposition always brings a new tree with it, but a new tree does not need a
          * decomposition: redistributing particles between tasks is a cost and balance question,
          * while how long a tree may be reused is an accuracy one.  The tree the rebuild below
