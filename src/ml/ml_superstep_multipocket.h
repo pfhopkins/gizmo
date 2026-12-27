@@ -2654,6 +2654,56 @@ static void cf_invalidate_shadows_overlapping_keys(const std::vector<MlParticleK
     }
 }
 
+/* Allocation-free overlap invalidation using already-sorted global pocket keys (for post-vote
+ * window arming so arming is 100% noexcept and cannot fail or strand MPI peers!). */
+static void cf_invalidate_shadows_overlapping_sorted_keys(const std::vector<MlParticleKey> &glob_sorted_keys,
+                                                          int skip_slot = -1)
+{
+    bool any_pend = false;
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(r != skip_slot && (g_cf_pockets[r].shadow_pending || ml_op_core_flow_has_active_calibration(r))) {
+            any_pend = true;
+            break;
+        }
+    }
+    if(!any_pend) {return;}
+    int ov_loc[2 * ML_CF_MAX_POCKETS] = {0}, ov_any[2 * ML_CF_MAX_POCKETS] = {0};
+    if(!glob_sorted_keys.empty()) {
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            if(r == skip_slot) {continue;}
+            if(g_cf_pockets[r].shadow_pending) {
+                for(const auto &sk : g_cf_pockets[r].shadow_keys) {
+                    if(std::binary_search(glob_sorted_keys.begin(), glob_sorted_keys.end(), sk, cf_key_less)) {
+                        ov_loc[r] = 1; break;
+                    }
+                }
+            }
+            if(ml_op_core_flow_has_active_calibration(r)) {
+                for(const auto &ck : g_cf_pockets[r].cal_cohort_keys) {
+                    if(std::binary_search(glob_sorted_keys.begin(), glob_sorted_keys.end(), ck, cf_key_less)) {
+                        ov_loc[ML_CF_MAX_POCKETS + r] = 1; break;
+                    }
+                }
+            }
+        }
+    }
+    MPI_Allreduce(ov_loc, ov_any, 2 * ML_CF_MAX_POCKETS, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        CfPocketCtx &pc = g_cf_pockets[r];
+        if(ov_any[r] != 0) {
+            pc.shadow_pending = false;
+            pc.shadow_keys.clear();
+            pc.shadow_open_states.clear();
+            pc.shadow_m1_pred.clear();
+        }
+        if(ov_any[ML_CF_MAX_POCKETS + r] != 0) {
+            (void)ml_op_core_flow_finish_calibration_async(MPI_COMM_WORLD, r, 0ULL, -1.0, nullptr, 0, nullptr);
+            pc.cal_open_states.clear();
+            cf_disarm_face_track(r);
+        }
+    }
+}
+
 /* Iterative O(1)-byte collective disjoint multi-pocket discovery & step driver.
  * Excludes any candidate overlapping an already-open primary pocket (x_p0, r_p0)
  * or any already-open / already-accepted core-flow pocket. */
@@ -2707,21 +2757,34 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const double dt_actual = (double)((int64_t)All.Ti_Current - pc.cal_ti_beg) * All.Timebase_interval;
             std::vector<MlCfMemberState> end_loc;
             std::vector<int> end_pidx;
-            /* Galilean-invariant O(N_active * log M) keyed collection of synchronized active opening
-             * cohort members across all ranks (immune to bulk COM translation and rank migration!). */
-            for(int ka = 0; ka < n_act; ka++) {
-                const int i = ActiveParticleList[(size_t)ka];
-                if(i < 0 || i >= NumPart || act_bin_by_p[i] < 0) {continue;}
-                const MlParticleKey ki = cf_make_key(i);
-                if(std::binary_search(pc.cal_cohort_keys.begin(), pc.cal_cohort_keys.end(), ki, cf_key_less)) {
-                    MlCfMemberState ms{};
-                    cf_build_member_state(i, act_bin_by_p, ms);
-                    end_loc.push_back(ms);
-                    end_pidx.push_back(i);
+            std::vector<double> cal_ub;
+            int cal_prep_ok_loc = 1;
+            try {
+                /* Galilean-invariant O(N_active * log M) keyed collection of synchronized active opening
+                 * cohort members across all ranks (immune to bulk COM translation and rank migration!). */
+                for(int ka = 0; ka < n_act; ka++) {
+                    const int i = ActiveParticleList[(size_t)ka];
+                    if(i < 0 || i >= NumPart || act_bin_by_p[i] < 0) {continue;}
+                    const MlParticleKey ki = cf_make_key(i);
+                    if(std::binary_search(pc.cal_cohort_keys.begin(), pc.cal_cohort_keys.end(), ki, cf_key_less)) {
+                        MlCfMemberState ms{};
+                        cf_build_member_state(i, act_bin_by_p, ms);
+                        end_loc.push_back(ms);
+                        end_pidx.push_back(i);
+                    }
                 }
+                cal_ub.assign(end_loc.size(), -1.0);
+            } catch(...) {
+                cal_prep_ok_loc = 0;
+            }
+            int cal_prep_ok_all = 0;
+            MPI_Allreduce(&cal_prep_ok_loc, &cal_prep_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!cal_prep_ok_all) {
+                (void)ml_op_core_flow_finish_calibration_async(MPI_COMM_WORLD, r, topo_ep, -1.0, nullptr, 0, nullptr);
+                pc.cal_open_states.clear();
+                continue;
             }
             /* Compute SSOT classical Strang cooling baseline over dt_actual when COOLING && !RADTRANSFER */
-            std::vector<double> cal_ub(end_loc.size(), -1.0);
             int cal_cool_ok_loc = 1;
 #if defined(COOLING) && !defined(RADTRANSFER)
             if(pc.meta.has_gas && dt_actual > 0.0) {
@@ -3482,8 +3545,18 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
 
         /* Shared classical Strang cooling baseline helper (identical across calibration & proposal attempts).
-         * Returns collective success across all MPI ranks so a failed cooling solve NEVER arms suppression. */
-        std::vector<double> loc_ub(loc_idx.size(), -1.0), loc_duc(loc_idx.size(), 0.0), loc_ne(loc_idx.size(), -1.0);
+         * Preflight rank-local staging vectors collectively BEFORE cf_compute_v_scale_collective()! */
+        std::vector<double> loc_ub, loc_duc, loc_ne;
+        int cool_buf_loc = 1, cool_buf_all = 0;
+        try {
+            loc_ub.assign(loc_idx.size(), -1.0);
+            loc_duc.assign(loc_idx.size(), 0.0);
+            loc_ne.assign(loc_idx.size(), -1.0);
+        } catch(...) {
+            cool_buf_loc = 0;
+        }
+        MPI_Allreduce(&cool_buf_loc, &cool_buf_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!cool_buf_all) {charge_exit_ms(); continue;}
         const double v_sc_prop = pm.has_gas ? cf_compute_v_scale_collective(loc_states, pm) : 1.0;
         auto eval_cool_baseline = [&](double dt_eval) -> bool {
             std::fill(loc_ub.begin(), loc_ub.end(), -1.0);
@@ -3929,6 +4002,46 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             MPI_Allreduce(&vm_loc, &vm_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             if(!vm_all) {continue;}
             pc.pending_shadow_rel_err = pc.verified_shadow_rel_err;
+        }
+
+        /* Collectively preflight ALL post-vote arming buffers BEFORE the Engine 2 / classical
+         * acceptance vote so window arming itself is 100% noexcept & allocation-free! */
+#if defined(COOLING) && !defined(RADTRANSFER)
+        const bool arm_cool_supp = (pm.has_gas != 0);
+#else
+        const bool arm_cool_supp = false;
+#endif
+        std::vector<double> chord_vel_pre;
+        int arm_pre_loc = 1, arm_pre_all = 0;
+        try {
+            const double inv_dt_w = (dt_w > 1.0e-30) ? (1.0 / dt_w) : 0.0;
+            chord_vel_pre.assign(loc_idx.size() * 3u, 0.0);
+            for(size_t k = 0; k < loc_idx.size(); k++) {
+                const double dx = pc.proposed_out[k].x1[0] - pc.open_states[k].x[0];
+                const double dy = pc.proposed_out[k].x1[1] - pc.open_states[k].x[1];
+                const double dz = pc.proposed_out[k].x1[2] - pc.open_states[k].x[2];
+                chord_vel_pre[k * 3u + 0u] = dx * inv_dt_w;
+                chord_vel_pre[k * 3u + 1u] = dy * inv_dt_w;
+                chord_vel_pre[k * 3u + 2u] = dz * inv_dt_w;
+            }
+            pc.opening_supp_idx.reserve(pc.member_indices.size());
+            if(arm_cool_supp) {
+                pc.cooling_supp_idx.reserve(pc.member_indices.size());
+                pc.cooling_supp_keys.reserve(pc.member_indices.size());
+            }
+            if(pm.has_gas && pm.has_bndry_collar && r >= 0 && r < ML_CF_MAX_POCKETS) {
+                g_cf_face_slots[r].keys.reserve(glob_keys_sorted.size());
+            }
+        } catch(...) {
+            arm_pre_loc = 0;
+        }
+        MPI_Allreduce(&arm_pre_loc, &arm_pre_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!arm_pre_all) {
+            pc.stat_rejected++;
+            continue;
+        }
+
+        if(mode == 1) {
             /* Always invoke collective ml_deploy_global_vote across all ranks even if begin_window_raw
              * or propose vetoed rank-locally (prevents MPI collective deadlock and clears in_proposing). */
             uint64_t gveto = 0ULL;
@@ -3954,23 +4067,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             }
         }
 
-        /* Arm chord velocities at window OPEN for smooth native drift across [ti_beg, ti_end].
-         * Because ml_cf_project_bounded_conservation preserves each member's opening coordinate
-         * image (never wrapping by +-box_L), raw (x1 - x0) / dt_w yields the exact unwrapped chord
-         * velocity even when a pocket's coherent bulk translation exceeds 0.5*box_L. */
-        const double inv_dt_w = (dt_w > 1.0e-30) ? (1.0 / dt_w) : 0.0;
-        pc.pending_chord_vel.assign(loc_idx.size() * 3u, 0.0);
-        for(size_t k = 0; k < loc_idx.size(); k++) {
-            const double dx = pc.proposed_out[k].x1[0] - pc.open_states[k].x[0];
-            const double dy = pc.proposed_out[k].x1[1] - pc.open_states[k].x[1];
-            const double dz = pc.proposed_out[k].x1[2] - pc.open_states[k].x[2];
-            pc.pending_chord_vel[k * 3u + 0u] = dx * inv_dt_w;
-            pc.pending_chord_vel[k * 3u + 1u] = dy * inv_dt_w;
-            pc.pending_chord_vel[k * 3u + 2u] = dz * inv_dt_w;
-        }
-
-        /* Arm per-pocket membership & suppression flags (0 bytes in P/CellP; masks already pre-sized
-         * at full-particle layout refresh & verified collectively before discovery — zero sparse NumPart resize!) */
+        /* Arm chord velocities & per-pocket membership/suppression flags (100% allocation-free
+         * post-vote: all vectors pre-reserved/preflighted above, sorted binary_search overlap!). */
+        pc.pending_chord_vel.swap(chord_vel_pre);
         pc.window_open   = 1;
 #if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
         pc.harvested_metal_dy.clear();
@@ -3980,23 +4079,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
              * measures the exact closing cross-boundary exterior torque at t_1! */
             cf_arm_face_track(r, glob_keys_sorted, pm.x_com);
         }
-        cf_invalidate_shadows_overlapping_keys(pc.member_keys, r);
+        cf_invalidate_shadows_overlapping_sorted_keys(glob_keys_sorted, r);
         pc.pending_b_cut = b_cut;
         pc.opening_supp_idx.clear();
-        pc.opening_supp_idx.reserve(pc.member_indices.size());
-#if defined(COOLING) && !defined(RADTRANSFER)
-        const bool arm_cool_supp = (pm.has_gas != 0);
-#else
-        const bool arm_cool_supp = false;
-#endif
         if(arm_cool_supp) {
             for(int idx : pc.cooling_supp_idx) {
                 if(idx >= 0 && (size_t)idx < pc.is_cooling_supp.size()) {pc.is_cooling_supp[(size_t)idx] = 0u;}
             }
             pc.cooling_supp_idx.clear();
             pc.cooling_supp_keys.clear();
-            pc.cooling_supp_idx.reserve(pc.member_indices.size());
-            pc.cooling_supp_keys.reserve(pc.member_indices.size());
         }
         for(int idx : pc.member_indices) {
             pc.is_inflight[(size_t)idx]     = 1u;

@@ -8876,11 +8876,12 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
                                  const double *dt_in, const double *ne_in,
                                  double *u_out, double *ne_out,
                                  double *net_cool_rate_out, double *dlnL_dlnT_out,
-                                 const double *du_hydro_in)
+                                 const double *du_hydro_in,
+                                 uint8_t *probe_valid_out)
 {
 #if defined(CHIMES) || defined(COOL_GRACKLE)
     (void)n_cells; (void)p_idx; (void)u_in; (void)rho_in; (void)dt_in; (void)ne_in;
-    (void)u_out; (void)ne_out; (void)net_cool_rate_out; (void)dlnL_dlnT_out; (void)du_hydro_in;
+    (void)u_out; (void)ne_out; (void)net_cool_rate_out; (void)dlnL_dlnT_out; (void)du_hydro_in; (void)probe_valid_out;
     return false;
 #else
     if(n_cells <= 0) {return true;}
@@ -8939,11 +8940,14 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
         if(ne_out) {
             ne_out[k] = isfinite(ne_eval) ? ne_eval : ne_g;
         }
-        if(net_cool_rate_out || dlnL_dlnT_out) {
+        if(net_cool_rate_out || dlnL_dlnT_out || probe_valid_out) {
             double ne_r = ne_g;
             const double L0 = GetNetCoolingRate(u0, rho_phys, ne_g, &ne_r, 0, &p_tmp, &c_tmp);
-            if(!u_out && ne_out) {ne_out[k] = isfinite(ne_r) ? ne_r : ne_g;}
-            if(net_cool_rate_out) {net_cool_rate_out[k] = isfinite(L0) ? L0 : 0.0;}
+            const bool rate_ok = (isfinite(L0) != 0);
+            const bool ne_ok   = (isfinite(ne_r) != 0);
+            if(probe_valid_out) {probe_valid_out[k] = (rate_ok && ne_ok) ? 1u : 0u;}
+            if(!u_out && ne_out) {ne_out[k] = ne_ok ? ne_r : ne_g;}
+            if(net_cool_rate_out) {net_cool_rate_out[k] = rate_ok ? L0 : 0.0;}
             if(dlnL_dlnT_out) {
                 double slope = 2.0; /* stable default when not net cooling */
                 if(isfinite(L0) && L0 > 0.0) {

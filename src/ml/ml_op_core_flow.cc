@@ -50,6 +50,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
@@ -1500,6 +1501,7 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     std::vector<double> cool_ne, cool_u_in, cool_rho_in, cool_dt_in, cool_dt_half;
     std::vector<double> cool_u1, cool_ne1, cool_umid, cool_nemid, cool_u2, cool_ne2;
     std::vector<double> cool_ucand, cool_rate_cand, cool_ne_cand;
+    std::vector<uint8_t> cool_probe_ok;
     std::vector<double> cool_u_sync, cool_du_sync, cool_duc_acc;
     if(use_substep_cool) {
         int ca_loc = 1;
@@ -1530,6 +1532,7 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             cool_ucand.resize(nlg, 0.0);
             cool_rate_cand.resize(nlg, 0.0);
             cool_ne_cand.resize(nlg, 0.0);
+            cool_probe_ok.resize(nlg, 0u);
         } catch(...) {
             ca_loc = 0;
         }
@@ -2217,7 +2220,8 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                                 cool_ucand.data(), cool_rho_in.data(),
                                                 nullptr, cool_ne2.data(),
                                                 nullptr, cool_ne_cand.data(),
-                                                cool_rate_cand.data(), nullptr, nullptr)) {
+                                                cool_rate_cand.data(), nullptr, nullptr,
+                                                cool_probe_ok.data())) {
                     c_ok_loc = 0;
                 }
             }
@@ -2233,10 +2237,15 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             const int si = cool_si[(size_t)g];
             const double u_old = cool_u_in[(size_t)g];
             bool acc_extrap = false;
-            /* GetNetCoolingRate returns +(cooling - heating) = -du/dt, so du_dt_cand = -rate. */
+            /* GetNetCoolingRate returns +(cooling - heating) = -du/dt, so du_dt_cand = -rate.
+             * If strict probe status indicates nonfinite rate OR nonfinite refreshed Ne, pass NaN
+             * so ml_cf_richardson_accept_noncrossing rejects extrapolation and retains (u2, ne2). */
+            const double du_dt_cand = (cool_probe_ok[(size_t)g] != 0u)
+                                      ? (-cool_rate_cand[(size_t)g])
+                                      : std::numeric_limits<double>::quiet_NaN();
             const double u_new = ml_cf_richardson_accept_noncrossing(
                 u_old, cool_u2[(size_t)g], cool_ucand[(size_t)g],
-                -cool_rate_cand[(size_t)g], u_min, &acc_extrap);
+                du_dt_cand, u_min, &acc_extrap);
             const double du_g = u_new - u_old;
             cool_u_sync[(size_t)si]  = u_new;
             cool_du_sync[(size_t)si] = du_g;
@@ -4799,13 +4808,15 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                    !(e8 / e16 >= 3.5) || !(e8 < 0.25 * e_be8)) {
                     ok = 0;
                 }
-                /* Stiff linear relaxation du/dt = -10*(u - 1) at dt=1 (lambda*dt=10): cooling & heating */
+                /* Stiff linear relaxation du/dt = -10*(u - 1) at dt=1 (lambda*dt=10):
+                 * Explicitly assert BOTH raw candidates cross u_eq=1.0 AND both guarded calls reject
+                 * extrapolation and return exact u2 (plus NaN probe status rejects extrapolation!). */
                 {
                     const double u0 = 2.0, u1 = 12.0 / 11.0, u2 = 37.0 / 36.0;
                     const double uc = ml_cf_richardson_log_candidate(u0, u1, u2, 1.0e-6);
                     bool acc_c = true;
                     const double uf = ml_cf_richardson_accept_noncrossing(u0, u2, uc, -10.0 * (uc - 1.0), 1.0e-6, &acc_c);
-                    if(acc_c || !(uf > 1.0) || std::fabs(uf - u2) > 1.0e-14) {ok = 0;}
+                    if(!(uc < 1.0) || acc_c || !(uf > 1.0) || std::fabs(uf - u2) > 1.0e-14) {ok = 0;}
                 }
                 {
                     const double u0 = 0.5, u1 = (u0 + 10.0) / 11.0;
@@ -4813,7 +4824,15 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                     const double uc = ml_cf_richardson_log_candidate(u0, u1, u2, 1.0e-6);
                     bool acc_h = true;
                     const double uf = ml_cf_richardson_accept_noncrossing(u0, u2, uc, -10.0 * (uc - 1.0), 1.0e-6, &acc_h);
-                    if(!(uf <= 1.0 + 1.0e-14) || (uc > 1.0 && acc_h)) {ok = 0;}
+                    if(!(uc > 1.0) || acc_h || !(uf < 1.0) || std::fabs(uf - u2) > 1.0e-14) {ok = 0;}
+                }
+                {
+                    /* Nonfinite probe (NaN du_dt_cand) MUST reject extrapolation even for smooth valid uc */
+                    const double u0 = 2.0, u1 = 1.9, u2 = 1.85;
+                    const double uc = ml_cf_richardson_log_candidate(u0, u1, u2, 1.0e-6);
+                    bool acc_n = true;
+                    const double uf = ml_cf_richardson_accept_noncrossing(u0, u2, uc, std::numeric_limits<double>::quiet_NaN(), 1.0e-6, &acc_n);
+                    if(!(uc < u2) || acc_n || std::fabs(uf - u2) > 1.0e-14) {ok = 0;}
                 }
             }
         }
