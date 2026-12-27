@@ -2085,10 +2085,11 @@ bool ml_deploy_rebind_after_restart(MPI_Comm comm, uint64_t current_topo_epoch, 
         g_staged_gmld.blob.clear();
     }
 
-    /* Retain any unmatched staged records and any unconsumed GMLB blob so dormant subsystems
-     * survive intermediate restarts even when other regions are registered! */
-    std::vector<GmldRecord> rem_recs;
-    for(const GmldRecord &rec : g_staged_gmld.recs) {
+    /* Compact unmatched staged records IN PLACE (zero post-vote heap allocations!) so dormant
+     * subsystems survive intermediate restarts even when other regions are registered. */
+    size_t keep_n = 0u;
+    for(size_t idx = 0u; idx < g_staged_gmld.recs.size(); idx++) {
+        const GmldRecord &rec = g_staged_gmld.recs[idx];
         bool bound = false;
         for(int i = 0; i < g_n_regions; i++) {
             const MlDeployRegionState &r = g_regions[i];
@@ -2100,9 +2101,12 @@ bool ml_deploy_rebind_after_restart(MPI_Comm comm, uint64_t current_topo_epoch, 
                 break;
             }
         }
-        if(!bound) {rem_recs.push_back(rec);}
+        if(!bound) {
+            if(keep_n != idx) {g_staged_gmld.recs[keep_n] = g_staged_gmld.recs[idx];}
+            keep_n++;
+        }
     }
-    g_staged_gmld.recs = std::move(rem_recs);
+    g_staged_gmld.recs.resize(keep_n);
     if(g_staged_gmld.recs.empty() && g_staged_gmld.blob.empty()) {
         g_staged_gmld = GmldStaged{};
     }

@@ -6333,19 +6333,33 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
         }
     }
 
+    /* Collectively pre-reserve dormant record storage BEFORE the final H2D vote so retaining
+     * dormant records on commit moves into pre-reserved capacity with ZERO post-vote allocations! */
+    if(h2d_ok == 1) {
+        size_t n_dormant = 0u;
+        for(size_t i = 0; i < g_gml2_staged_records.size(); i++) {
+            if(resolved_gslots[i] == GML2_DORMANT_SENTINEL) {n_dormant++;}
+        }
+        try {
+            g_gml2_dormant_records.reserve(n_dormant);
+        } catch(...) {
+            h2d_ok = 0;
+        }
+    }
+
     int all_h2d_ok = 0;
     MPI_Allreduce(&h2d_ok, &all_h2d_ok, 1, MPI_INT, MPI_MIN, comm);
     if(all_h2d_ok == 1) {
         g_gml2_dormant_records.clear();
         uint64_t max_tok = 0ULL;
         for(size_t i = 0; i < g_gml2_staged_records.size(); i++) {
-            const auto &rec = g_gml2_staged_records[i];
+            auto &rec = g_gml2_staged_records[i];
             const int gslot = resolved_gslots[i];
             if(gslot == GML2_DORMANT_SENTINEL) {
                 if(rec.head.last_committed_request_token > max_tok) {
                     max_tok = rec.head.last_committed_request_token;
                 }
-                g_gml2_dormant_records.push_back(rec);
+                g_gml2_dormant_records.push_back(std::move(rec));
                 continue;
             }
             if(gslot < 0) {

@@ -1431,6 +1431,23 @@ static inline double ml_cf_richardson_accept_noncrossing(double u_old, double u2
     if(accepted_extrap_out) {*accepted_extrap_out = false;}
     return u2;
 }
+
+/* Shared SSOT probe-handoff selector used identically by production apply_substep_cooling() and
+ * unit tests: maps native GetNetCoolingRate (+cooling, -heating) + strict probe_valid_out status
+ * to exact (u_out, ne_out), guaranteeing invalid probes (probe_ok==0, even with rate_cand==0)
+ * ALWAYS fall back to (u2, ne2)! */
+static inline void ml_cf_richardson_select_with_probe(double u_old, double u2_in, double u_cand_in,
+                                                      double ne2_in, double ne_cand_in,
+                                                      double net_cool_rate_cand, uint8_t probe_ok,
+                                                      double u_min, double &u_out, double &ne_out)
+{
+    bool acc_extrap = false;
+    const double du_dt_cand = (probe_ok != 0u)
+                              ? (-net_cool_rate_cand)
+                              : std::numeric_limits<double>::quiet_NaN();
+    u_out  = ml_cf_richardson_accept_noncrossing(u_old, u2_in, u_cand_in, du_dt_cand, u_min, &acc_extrap);
+    ne_out = acc_extrap ? ne_cand_in : ne2_in;
+}
 #endif
 
 /* Mode 2 Classical Local Core KDK Sub-Stepper (internal classical control benchmark & shadow reference).
@@ -2236,20 +2253,15 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
         for(int g = 0; g < nlg; g++) {
             const int si = cool_si[(size_t)g];
             const double u_old = cool_u_in[(size_t)g];
-            bool acc_extrap = false;
-            /* GetNetCoolingRate returns +(cooling - heating) = -du/dt, so du_dt_cand = -rate.
-             * If strict probe status indicates nonfinite rate OR nonfinite refreshed Ne, pass NaN
-             * so ml_cf_richardson_accept_noncrossing rejects extrapolation and retains (u2, ne2). */
-            const double du_dt_cand = (cool_probe_ok[(size_t)g] != 0u)
-                                      ? (-cool_rate_cand[(size_t)g])
-                                      : std::numeric_limits<double>::quiet_NaN();
-            const double u_new = ml_cf_richardson_accept_noncrossing(
-                u_old, cool_u2[(size_t)g], cool_ucand[(size_t)g],
-                du_dt_cand, u_min, &acc_extrap);
+            double u_new = 0.0, ne_new = 0.0;
+            ml_cf_richardson_select_with_probe(u_old, cool_u2[(size_t)g], cool_ucand[(size_t)g],
+                                               cool_ne2[(size_t)g], cool_ne_cand[(size_t)g],
+                                               cool_rate_cand[(size_t)g], cool_probe_ok[(size_t)g],
+                                               u_min, u_new, ne_new);
             const double du_g = u_new - u_old;
             cool_u_sync[(size_t)si]  = u_new;
             cool_du_sync[(size_t)si] = du_g;
-            cool_ne[(size_t)g]       = acc_extrap ? cool_ne_cand[(size_t)g] : cool_ne2[(size_t)g];
+            cool_ne[(size_t)g]       = ne_new;
         }
         if(comm != MPI_COMM_NULL && n_ranks > 1) {
             MPI_Allreduce(MPI_IN_PLACE, cool_u_sync.data(),  n_all, MPI_DOUBLE, MPI_SUM, comm);
@@ -4827,12 +4839,23 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                     if(!(uc > 1.0) || acc_h || !(uf < 1.0) || std::fabs(uf - u2) > 1.0e-14) {ok = 0;}
                 }
                 {
-                    /* Nonfinite probe (NaN du_dt_cand) MUST reject extrapolation even for smooth valid uc */
-                    const double u0 = 2.0, u1 = 1.9, u2 = 1.85;
+                    /* Production probe_valid_out handoff regression:
+                     * (a) Invalid probe (probe_ok=0) with finite default rate=0.0 MUST reject
+                     *     extrapolation and return exact (u2, ne2) (never u_cand or ne_cand!).
+                     * (b) Valid non-crossing probe (probe_ok=1, rate=+0.5 cooling) accepts (u_cand, ne_cand).
+                     * (c) Valid crossing probe (probe_ok=1, rate=-0.5 heating on cooling step) returns (u2, ne2). */
+                    const double u0 = 2.0, u1 = 1.9, u2 = 1.85, ne2 = 0.42, ne_cand = 0.77;
                     const double uc = ml_cf_richardson_log_candidate(u0, u1, u2, 1.0e-6);
-                    bool acc_n = true;
-                    const double uf = ml_cf_richardson_accept_noncrossing(u0, u2, uc, std::numeric_limits<double>::quiet_NaN(), 1.0e-6, &acc_n);
-                    if(!(uc < u2) || acc_n || std::fabs(uf - u2) > 1.0e-14) {ok = 0;}
+                    double u_inv = 0.0, ne_inv = 0.0, u_ok = 0.0, ne_ok = 0.0, u_x = 0.0, ne_x = 0.0;
+                    ml_cf_richardson_select_with_probe(u0, u2, uc, ne2, ne_cand, 0.0, 0u, 1.0e-6, u_inv, ne_inv);
+                    ml_cf_richardson_select_with_probe(u0, u2, uc, ne2, ne_cand, +0.5, 1u, 1.0e-6, u_ok, ne_ok);
+                    ml_cf_richardson_select_with_probe(u0, u2, uc, ne2, ne_cand, -0.5, 1u, 1.0e-6, u_x, ne_x);
+                    if(!(uc < u2) ||
+                       std::fabs(u_inv - u2) > 1.0e-14 || std::fabs(ne_inv - ne2) > 1.0e-14 ||
+                       std::fabs(u_ok  - uc) > 1.0e-14 || std::fabs(ne_ok  - ne_cand) > 1.0e-14 ||
+                       std::fabs(u_x   - u2) > 1.0e-14 || std::fabs(ne_x   - ne2) > 1.0e-14) {
+                        ok = 0;
+                    }
                 }
             }
         }

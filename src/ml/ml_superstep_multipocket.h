@@ -1567,11 +1567,24 @@ static inline void cf_charge_cohort_budget_once(int budget_idx, double signed_al
  * reconciliation confirms or replaces the final accepted endpoint!). When zero_opening_flux==true
  * (pocket was isolated at opening and first contacted exterior gas before/at closing), opening
  * boundary force/power are identically 0 so reconciliation applies the exact closing half-step flux! */
-static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_interval,
-                                                  double pending_alpha, int budget_idx,
-                                                  bool zero_opening_flux = false)
+/* Pre-staged closing MFM boundary-flux reconciliation payload: prepared collectively BEFORE
+ * advancing any endpoint so post-advance installation is 100% noexcept & allocation-free! */
+struct CfBndryReconcilePrep {
+    bool                         prepared = false;
+    int                          glob_nm  = 0;
+    double                       glob_fe[6]      = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double                       glob_tau_om0[3] = {0.0, 0.0, 0.0};
+    std::vector<int>             rec_indices;
+    std::vector<MlParticleKey>   rec_keys;
+    std::vector<MlParticleKey>   glob_rec_keys;
+    std::vector<MlCfMemberState> rec_open_states;
+};
+
+static inline bool cf_prepare_closing_bndry_reconcile(CfPocketCtx &pc, bool zero_opening_flux,
+                                                      CfBndryReconcilePrep &out)
 {
-    double loc_fe[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, glob_fe[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    out = CfBndryReconcilePrep{};
+    double loc_fe[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     if(!zero_opening_flux) {
         for(const auto &s0 : pc.open_states) {
             if(!s0.is_gas) {continue;}
@@ -1584,16 +1597,15 @@ static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_int
             loc_fe[5] += m;
         }
     }
-    int loc_nm = (int)pc.member_indices.size(), glob_nm = 0;
-    MPI_Allreduce(loc_fe, glob_fe, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&loc_nm, &glob_nm, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    double glob_tau_om0[3] = {0.0, 0.0, 0.0};
+    int loc_nm = (int)pc.member_indices.size();
+    MPI_Allreduce(loc_fe, out.glob_fe, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_nm, &out.glob_nm, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(!zero_opening_flux && pc.meta.has_face_torque) {
         double loc_ta0[3] = {0.0, 0.0, 0.0}, glob_ta0[3] = {0.0, 0.0, 0.0};
-        const bool use_bsub = (glob_fe[4] > 1.0e-30);
-        const double mb_eff = use_bsub ? glob_fe[4] : glob_fe[5];
+        const bool use_bsub = (out.glob_fe[4] > 1.0e-30);
+        const double mb_eff = use_bsub ? out.glob_fe[4] : out.glob_fe[5];
         if(mb_eff > 1.0e-30) {
-            const double ab0[3] = {glob_fe[0] / mb_eff, glob_fe[1] / mb_eff, glob_fe[2] / mb_eff};
+            const double ab0[3] = {out.glob_fe[0] / mb_eff, out.glob_fe[1] / mb_eff, out.glob_fe[2] / mb_eff};
             for(const auto &s0 : pc.open_states) {
                 if(!s0.is_gas || (use_bsub && s0.is_bndry == 0)) {continue;}
                 double rx = s0.x[0] - pc.meta.x_com[0], ry = s0.x[1] - pc.meta.x_com[1], rz = s0.x[2] - pc.meta.x_com[2];
@@ -1604,55 +1616,82 @@ static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_int
             }
             MPI_Allreduce(loc_ta0, glob_ta0, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         }
-        for(int d = 0; d < 3; d++) {glob_tau_om0[d] = pc.meta.tau_bndry_face[d] - glob_ta0[d];}
+        for(int d = 0; d < 3; d++) {out.glob_tau_om0[d] = pc.meta.tau_bndry_face[d] - glob_ta0[d];}
     }
-    /* Gather globally sorted keys for closing face-resolved cross-boundary torque lookup */
-    std::vector<MlParticleKey> glob_rec_keys;
-    if(glob_nm > 0) {
+    if(out.glob_nm > 0) {
         int nr_r = 1;
         MPI_Comm_size(MPI_COMM_WORLD, &nr_r);
-        std::vector<int> rcnt((size_t)nr_r, 0), rdisp((size_t)nr_r, 0);
+        std::vector<int> rcnt, rdisp, bcnt, bdisp;
+        int a1_loc = 1, a1_all = 0;
+        try {
+            rcnt.assign((size_t)nr_r, 0);
+            rdisp.assign((size_t)nr_r, 0);
+            bcnt.resize((size_t)nr_r);
+            bdisp.resize((size_t)nr_r);
+        } catch(...) {a1_loc = 0;}
+        MPI_Allreduce(&a1_loc, &a1_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!a1_all) {return false;}
         const int nlk = (int)pc.member_keys.size();
         MPI_Allgather(&nlk, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
         int tot_k = 0;
-        for(int rk = 0; rk < nr_r; rk++) {rdisp[(size_t)rk] = tot_k; tot_k += rcnt[(size_t)rk];}
-        std::vector<int> bcnt((size_t)nr_r), bdisp((size_t)nr_r);
         for(int rk = 0; rk < nr_r; rk++) {
+            rdisp[(size_t)rk] = tot_k;
+            tot_k += rcnt[(size_t)rk];
             bcnt[(size_t)rk]  = rcnt[(size_t)rk]  * (int)sizeof(MlParticleKey);
             bdisp[(size_t)rk] = rdisp[(size_t)rk] * (int)sizeof(MlParticleKey);
         }
-        glob_rec_keys.resize((size_t)tot_k);
+        int a2_loc = 1, a2_all = 0;
+        try {
+            out.glob_rec_keys.resize((size_t)tot_k);
+            out.rec_indices     = pc.member_indices;
+            out.rec_keys        = pc.member_keys;
+            out.rec_open_states = pc.open_states;
+            if(pc.slot_id >= 0 && pc.slot_id < ML_CF_MAX_POCKETS) {
+                g_cf_face_slots[pc.slot_id].keys.reserve((size_t)tot_k);
+            }
+        } catch(...) {a2_loc = 0;}
+        MPI_Allreduce(&a2_loc, &a2_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!a2_all) {out = CfBndryReconcilePrep{}; return false;}
         if(tot_k > 0) {
             MPI_Allgatherv(pc.member_keys.empty() ? nullptr : pc.member_keys.data(),
                            nlk * (int)sizeof(MlParticleKey), MPI_BYTE,
-                           glob_rec_keys.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
-            std::sort(glob_rec_keys.begin(), glob_rec_keys.end(), cf_key_less);
+                           out.glob_rec_keys.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+            std::sort(out.glob_rec_keys.begin(), out.glob_rec_keys.end(), cf_key_less);
         }
-        /* Keep face tracker armed for closing hydro_force() measurement on this pocket! */
-        cf_arm_face_track(pc.slot_id, glob_rec_keys, pc.meta.x_com);
     }
-    if(glob_nm > 0) {
+    out.prepared = true;
+    return true;
+}
+
+static inline void cf_install_closing_bndry_reconcile(CfPocketCtx &pc, double dt_interval,
+                                                      double pending_alpha, int budget_idx,
+                                                      CfBndryReconcilePrep &prep) noexcept
+{
+    if(prep.prepared && prep.glob_nm > 0) {
+        /* Keys capacity already reserved in cf_prepare_closing_bndry_reconcile -> 0 allocations! */
+        cf_arm_face_track(pc.slot_id, prep.glob_rec_keys, pc.meta.x_com);
         pc.pending_bndry_reconcile = true;
         pc.rec_bndry_can_recover   = true;
-        pc.rec_bndry_tot_members   = glob_nm;
+        pc.rec_bndry_tot_members   = prep.glob_nm;
         pc.rec_bndry_budget_idx    = budget_idx;
         pc.rec_bndry_pending_alpha = pending_alpha;
         pc.rec_bndry_dt            = dt_interval;
-        pc.rec_bndry_F0[0]         = glob_fe[0];
-        pc.rec_bndry_F0[1]         = glob_fe[1];
-        pc.rec_bndry_F0[2]         = glob_fe[2];
-        pc.rec_bndry_Erate0        = glob_fe[3];
-        pc.rec_bndry_tau0[0]       = glob_tau_om0[0];
-        pc.rec_bndry_tau0[1]       = glob_tau_om0[1];
-        pc.rec_bndry_tau0[2]       = glob_tau_om0[2];
+        pc.rec_bndry_F0[0]         = prep.glob_fe[0];
+        pc.rec_bndry_F0[1]         = prep.glob_fe[1];
+        pc.rec_bndry_F0[2]         = prep.glob_fe[2];
+        pc.rec_bndry_Erate0        = prep.glob_fe[3];
+        pc.rec_bndry_tau0[0]       = prep.glob_tau_om0[0];
+        pc.rec_bndry_tau0[1]       = prep.glob_tau_om0[1];
+        pc.rec_bndry_tau0[2]       = prep.glob_tau_om0[2];
         pc.rec_bndry_meta          = pc.meta;
-        pc.rec_bndry_indices       = pc.member_indices;
-        pc.rec_bndry_keys          = pc.member_keys;
-        pc.rec_bndry_glob_keys     = std::move(glob_rec_keys);
-        pc.rec_bndry_open_states   = pc.open_states;
+        pc.rec_bndry_indices.swap(prep.rec_indices);
+        pc.rec_bndry_keys.swap(prep.rec_keys);
+        pc.rec_bndry_glob_keys.swap(prep.glob_rec_keys);
+        pc.rec_bndry_open_states.swap(prep.rec_open_states);
     } else {
         cf_charge_cohort_budget_once(budget_idx, pending_alpha);
     }
+    prep.prepared = false;
 }
 
 /* Arm keyed closing-kick and/or cooling suppression for a pocket whose members were just
@@ -1906,13 +1945,20 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
             return false;
         }
     }
-    /* Settle recovery energy defect: if pocket has an embedded gas collar OR newly contacted
-     * exterior gas before/at closing, defer charging into cf_arm_closing_bndry_reconcile() so
-     * closing flux is reconciled (with zero opening flux if previously isolated) and charged ONCE! */
+    /* Collectively prepare closing boundary reconciliation BEFORE writing any evolved member state
+     * so an OOM during key gather or state copy fails closed cleanly before advancing the endpoint! */
     const int rec_bidx = pc.active_budget_idx;
-    if(pc.meta.has_gas && (pc.meta.has_bndry_collar || force_bndry_reconcile)) {
-        cf_arm_closing_bndry_reconcile(pc, dt_el, alpha_rec, rec_bidx,
-                                       /*zero_opening_flux=*/(pc.meta.has_bndry_collar == 0));
+    const bool need_rec_bndry = (pc.meta.has_gas && (pc.meta.has_bndry_collar || force_bndry_reconcile));
+    CfBndryReconcilePrep rec_bndry_prep{};
+    if(need_rec_bndry) {
+        if(!cf_prepare_closing_bndry_reconcile(pc, /*zero_opening_flux=*/(pc.meta.has_bndry_collar == 0),
+                                               rec_bndry_prep)) {
+            cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: boundary reconciliation staging alloc failed during elapsed recovery");
+            return false;
+        }
+    }
+    if(need_rec_bndry) {
+        cf_install_closing_bndry_reconcile(pc, dt_el, alpha_rec, rec_bidx, rec_bndry_prep);
     } else {
         cf_charge_cohort_budget_once(rec_bidx, alpha_rec);
     }
@@ -3509,17 +3555,31 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     charge_exit_ms();
                     continue;
                 }
+                const int b_cal = std::min(b_cut, glob_min_in + 4);
+                mark_bndry_for_dt((double)(1LL << b_cal) * All.Timebase_interval);
+                std::vector<MlParticleKey> cal_keys_tmp;
+                std::vector<MlCfMemberState> cal_open_tmp;
+                int cal_st_loc = 1, cal_st_all = 0;
+                try {
+                    cal_keys_tmp = glob_keys_sorted;
+                    cal_open_tmp = loc_states;
+                    if(pm.has_gas && pm.has_bndry_collar && r >= 0 && r < ML_CF_MAX_POCKETS) {
+                        g_cf_face_slots[r].keys.reserve(glob_keys_sorted.size());
+                    }
+                } catch(...) {cal_st_loc = 0;}
+                MPI_Allreduce(&cal_st_loc, &cal_st_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                if(!cal_st_all) {
+                    charge_exit_ms();
+                    continue;
+                }
                 pc.cal_attempts++;
-                pc.cal_cohort_keys = glob_keys_sorted;
+                pc.cal_cohort_keys.swap(cal_keys_tmp);
                 pc.cal_budget_id   = cb.budget_id;
                 pc.meta            = pm;
                 pc.cal_ti_beg      = (int64_t)All.Ti_Current;
-                const int b_cal = std::min(b_cut, glob_min_in + 4);
-                mark_bndry_for_dt((double)(1LL << b_cal) * All.Timebase_interval);
-                pc.cal_open_states = loc_states;
+                pc.cal_open_states.swap(cal_open_tmp);
                 if(pm.has_gas && pm.has_bndry_collar) {
-                    /* Arm native MFM cross-boundary face tracker alongside calibration so face-resolved
-                     * exterior torque is ready on the very first deploy step after calibration! */
+                    /* Arm native MFM cross-boundary face tracker alongside calibration (pre-reserved!). */
                     cf_arm_face_track(r, glob_keys_sorted, pm.x_com);
                 }
                 (void)ml_op_core_flow_begin_calibration(
@@ -3614,7 +3674,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
              * the next native hydro_force() pass and keep this pocket on native stepping! */
             double F_f0[3] = {0.0, 0.0, 0.0}, tau_f0[3] = {0.0, 0.0, 0.0};
             if(!cf_lookup_face_torque_at_com(r, glob_keys_sorted, pm.x_com, F_f0, tau_f0)) {
-                cf_arm_face_track(r, glob_keys_sorted, pm.x_com);
+                int ft_loc = 1, ft_all = 0;
+                try {
+                    if(r >= 0 && r < ML_CF_MAX_POCKETS) {
+                        g_cf_face_slots[r].keys.reserve(glob_keys_sorted.size());
+                    }
+                } catch(...) {ft_loc = 0;}
+                MPI_Allreduce(&ft_loc, &ft_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                if(ft_all) {cf_arm_face_track(r, glob_keys_sorted, pm.x_com);}
                 charge_exit_ms();
                 continue;
             }
@@ -3622,14 +3689,26 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             for(int d = 0; d < 3; d++) {pm.tau_bndry_face[d] = tau_f0[d];}
         }
 
-        /* Execute collective GPU-batched core-flow proposal with adaptive window-width step-down:
-         * times readiness, key gather, budget checks, and retry loop into stat_overhead_ms & acc_overhead_ms. */
-        pc.member_indices = loc_idx;
-        pc.member_keys    = loc_keys;
-        pc.meta           = pm;
-        pc.open_txn_id    = pc.next_txn_id++;
-        pc.proposed_out.assign(loc_idx.size(), MlCfMemberOut{});
-        pc.proposed_ne.assign(loc_idx.size(), -1.0);
+        /* Stage proposal member/output buffers under a collective OOM vote BEFORE proposal collectives! */
+        std::vector<int> mi_tmp;
+        std::vector<MlParticleKey> mk_tmp;
+        std::vector<MlCfMemberOut> pout_tmp;
+        std::vector<double> pne_tmp;
+        int pst_loc = 1, pst_all = 0;
+        try {
+            mi_tmp   = loc_idx;
+            mk_tmp   = loc_keys;
+            pout_tmp.assign(loc_idx.size(), MlCfMemberOut{});
+            pne_tmp.assign(loc_idx.size(), -1.0);
+        } catch(...) {pst_loc = 0;}
+        MPI_Allreduce(&pst_loc, &pst_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!pst_all) {charge_exit_ms(); continue;}
+        pc.member_indices.swap(mi_tmp);
+        pc.member_keys.swap(mk_tmp);
+        pc.meta        = pm;
+        pc.open_txn_id = pc.next_txn_id++;
+        pc.proposed_out.swap(pout_tmp);
+        pc.proposed_ne.swap(pne_tmp);
 
         const double  dt_cooldown = 20.0 * dt_w;
         const bool    has_gas_b   = (pm.has_gas != 0);
@@ -3810,8 +3889,18 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             MPI_Allreduce(&stable_loc, &stable_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             if(!stable_all) {continue;}
         }
-        pc.open_states            = loc_states; /* copied after accepted dt_try so is_bndry flags match */
-        pc.proposed_ne            = loc_ne;     /* matched to accepted dt_try cooling solve */
+        /* Collectively stage open_states & proposed_ne BEFORE readiness/shadow/vote collectives! */
+        std::vector<MlCfMemberState> os_tmp;
+        std::vector<double> pne_acc_tmp;
+        int os_loc = 1, os_all = 0;
+        try {
+            os_tmp      = loc_states;
+            pne_acc_tmp = loc_ne;
+        } catch(...) {os_loc = 0;}
+        MPI_Allreduce(&os_loc, &os_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!os_all) {pc.stat_rejected++; continue;}
+        pc.open_states.swap(os_tmp);      /* copied after accepted dt_try so is_bndry flags match */
+        pc.proposed_ne.swap(pne_acc_tmp); /* matched to accepted dt_try cooling solve */
         b_cut                     = b_try;
         dt_w                      = dt_try;
         pc.open_dt_phys           = dt_w;
@@ -4707,7 +4796,16 @@ static void cf_close_due_windows(void)
                                                               pc.is_inflight.size(), nullptr, 0.0);
         }
         const bool ext_grav_not_ok   = (ext_grav_cert != CF_EXT_GRAV_OK);
-        const bool veto_commit = (glob_int_contact != 0) || ext_grav_not_ok;
+        bool veto_commit = (glob_int_contact != 0) || ext_grav_not_ok;
+        /* Collectively prepare closing boundary reconciliation BEFORE committing/advancing the
+         * endpoint so an OOM during key gather or copy vetoes/fails cleanly prior to mutation! */
+        const bool need_close_bndry = (pc.meta.has_gas && pc.meta.has_bndry_collar);
+        CfBndryReconcilePrep close_bndry_prep{};
+        if(!veto_commit && need_close_bndry) {
+            if(!cf_prepare_closing_bndry_reconcile(pc, /*zero_opening_flux=*/false, close_bndry_prep)) {
+                veto_commit = true;
+            }
+        }
         if(ext_grav_not_ok && pc.mode == 1) {
             pc.shadow_b_cap = (pc.last_b_cut > 2) ? (pc.last_b_cut - 1) : 2;
         }
@@ -4766,10 +4864,9 @@ static void cf_close_due_windows(void)
             const int    comm_bidx  = pc.active_budget_idx;
             pc.pending_signed_alpha = 0.0;
             pc.last_b_cut       = (pc.pending_b_cut > 0) ? pc.pending_b_cut : pc.last_b_cut;
-            if(pc.meta.has_gas && pc.meta.has_bndry_collar) {
-                /* Defer budget charge into cf_arm_closing_bndry_reconcile() so any boundary-shock
-                 * replacement checks against the cohort budget and settles ONCE for the accepted endpoint! */
-                cf_arm_closing_bndry_reconcile(pc, pc.open_dt_phys, comm_alpha, comm_bidx);
+            if(need_close_bndry) {
+                /* Install pre-staged closing reconciliation (100% noexcept & allocation-free!). */
+                cf_install_closing_bndry_reconcile(pc, pc.open_dt_phys, comm_alpha, comm_bidx, close_bndry_prep);
             } else {
                 cf_charge_cohort_budget_once(comm_bidx, comm_alpha);
             }
