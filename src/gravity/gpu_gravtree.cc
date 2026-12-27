@@ -4806,6 +4806,44 @@ struct GpuGravPbfsWalk {
         }
     }
 
+    KOKKOS_INLINE_FUNCTION int commit_split_meta(int p) const
+    {
+        int any_fail = 0, any_broken = 0, first_reason = 0;
+        for(int gg = 0; gg < split_k; ++gg) {
+            const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
+            if(sgg.fail) {
+                if(!any_fail) {first_reason = sgg.fail_reason;}
+                any_fail = 1;
+                if(sgg.broken) {any_broken = 1;}
+            }
+        }
+        if(any_fail) {
+            if(d_fail_by_reason) {
+                const int r = (first_reason > 0 && first_reason < GRAV_PACKET_FAIL_REASONS) ? first_reason : 0;
+                Kokkos::atomic_fetch_add(&d_fail_by_reason[r], 1);
+            }
+            if(d_failed) {d_failed[p] = any_broken ? 4 : 1;}
+            return 1;
+        }
+        int tot_inc = 0, tot_unship = 0, any_sf_ovf = 0;
+        for(int gg = 0; gg < split_k; ++gg) {
+            const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
+            tot_inc    += sgg.note_inc;
+            tot_unship += sgg.note_unship;
+            if(sgg.sf_ovf) {any_sf_ovf = 1;}
+        }
+        gpu_grav_note_commit(tot_inc, tot_unship);
+        if(any_sf_ovf) {
+            Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
+        } else {
+            for(int gg = 0; gg < split_k; ++gg) {
+                const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
+                for(int s = 0; s < sgg.sf_cnt; ++s) {gpu_grav_record_shortfall_node(sgg.pend_sf[s]);}
+            }
+        }
+        return 0;
+    }
+
     KOKKOS_INLINE_FUNCTION int evaluate_record(int no, const gpu_grav_member_inputs_t &in,
                                                gpu_grav_member_sums_t &sums) const
     {
@@ -5032,11 +5070,6 @@ struct GpuGravPbfsWalk {
                                         got_cnt = -1;
                                         break;
                                     }
-#if defined(__HIP_DEVICE_COMPILE__)
-                                    __builtin_amdgcn_s_sleep(2);
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-                                    __nanosleep(64);
-#endif
                                 }
                                 ws_bcast[1] = got_pos;
                                 ws_bcast[2] = got_cnt;
@@ -5576,37 +5609,36 @@ struct GpuGravPbfsWalk {
                 if(!failed) {
                     d_split_slots[p * split_k + g].sums = sums;
                 }
+                /* Release-acquire inter-WG handoff: flush slot/pool writes before atomic arrive;
+                 * last-arriving lane 0 acquires peer writes immediately after observing final arrival
+                 * and broadcasts is_last + used_tail before the team barrier. */
                 Kokkos::memory_fence();
                 const int arrived = Kokkos::atomic_fetch_add(&d_split_arrive[p], 1);
-                ws_bcast[3] = (arrived == split_k - 1) ? 1 : 0;
+                const int is_last = (arrived == split_k - 1) ? 1 : 0;
+                int used_tail = 0;
+                if(is_last) {
+                    Kokkos::memory_fence();
+                    if(ws_active) {
+                        used_tail = ws_meta->tail;
+                        if(used_tail > GRAV_PBFS_WS_POOL_CAP) {used_tail = GRAV_PBFS_WS_POOL_CAP;}
+                    }
+                }
+                ws_bcast[1] = used_tail;
+                ws_bcast[3] = is_last;
             }
             team.team_barrier();
             if(!ws_bcast[3]) {return;}
-            /* Every lane acquires published slot payloads and pool metadata before reading. */
+            /* Ensure every lane's local cache observes all peer slot/pool stores prior to reading/resetting. */
             Kokkos::memory_fence();
             if(ws_active) {
-                int used_tail = ws_meta->tail;
-                if(used_tail > GRAV_PBFS_WS_POOL_CAP) {used_tail = GRAV_PBFS_WS_POOL_CAP;}
+                const int used_tail = ws_bcast[1];
                 for(int k = t; k < used_tail; k += TeamSize) {ws_pool[k] = -1;}
                 team.team_barrier();
             }
-            /* Use ws_bcast[0] (disjoint from ws_bcast[3] used for is_last) so !ws_active cannot race on ws_bcast[3]. */
+            /* Use ws_bcast[0] (disjoint from ws_bcast[3] used for is_last) to broadcast failure status. */
             if(t == 0) {
-                int any_fail = 0, any_broken = 0, first_reason = 0;
-                for(int gg = 0; gg < split_k; ++gg) {
-                    const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
-                    if(sgg.fail) {
-                        if(!any_fail) {first_reason = sgg.fail_reason;}
-                        any_fail = 1;
-                        if(sgg.broken) {any_broken = 1;}
-                    }
-                }
+                const int any_fail = commit_split_meta(p);
                 if(any_fail) {
-                    if(d_fail_by_reason) {
-                        const int r = (first_reason > 0 && first_reason < GRAV_PACKET_FAIL_REASONS) ? first_reason : 0;
-                        Kokkos::atomic_fetch_add(&d_fail_by_reason[r], 1);
-                    }
-                    if(d_failed) {d_failed[p] = any_broken ? 4 : 1;}
                     if(ws_active) {
                         ws_meta->tail = 0;
                         ws_meta->head = 0;
@@ -5614,26 +5646,8 @@ struct GpuGravPbfsWalk {
                         ws_meta->failed = 0;
                     }
                     d_split_arrive[p] = 0;
-                    ws_bcast[0] = 1;
-                } else {
-                    int tot_inc = 0, tot_unship = 0, any_sf_ovf = 0;
-                    for(int gg = 0; gg < split_k; ++gg) {
-                        const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
-                        tot_inc    += sgg.note_inc;
-                        tot_unship += sgg.note_unship;
-                        if(sgg.sf_ovf) {any_sf_ovf = 1;}
-                    }
-                    gpu_grav_note_commit(tot_inc, tot_unship);
-                    if(any_sf_ovf) {
-                        Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
-                    } else {
-                        for(int gg = 0; gg < split_k; ++gg) {
-                            const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
-                            for(int s = 0; s < sgg.sf_cnt; ++s) {gpu_grav_record_shortfall_node(sgg.pend_sf[s]);}
-                        }
-                    }
-                    ws_bcast[0] = 0;
                 }
+                ws_bcast[0] = any_fail;
             }
             team.team_barrier();
             if(ws_bcast[0]) {return;}
@@ -5681,38 +5695,7 @@ struct GpuGravPbfsWalk {
                 const int arrived = Kokkos::atomic_fetch_add(&d_split_arrive[p], 1);
                 if(arrived == split_k - 1) {
                     Kokkos::memory_fence();
-                    int any_fail = 0, any_broken = 0, first_reason = 0;
-                    for(int gg = 0; gg < split_k; ++gg) {
-                        const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
-                        if(sgg.fail) {
-                            if(!any_fail) {first_reason = sgg.fail_reason;}
-                            any_fail = 1;
-                            if(sgg.broken) {any_broken = 1;}
-                        }
-                    }
-                    if(any_fail) {
-                        if(d_fail_by_reason) {
-                            const int r = (first_reason > 0 && first_reason < GRAV_PACKET_FAIL_REASONS) ? first_reason : 0;
-                            Kokkos::atomic_fetch_add(&d_fail_by_reason[r], 1);
-                        }
-                        if(d_failed) {d_failed[p] = any_broken ? 4 : 1;}
-                    } else {
-                        int tot_inc = 0, tot_unship = 0, any_sf_ovf = 0;
-                        for(int gg = 0; gg < split_k; ++gg) {
-                            const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
-                            tot_inc    += sgg.note_inc;
-                            tot_unship += sgg.note_unship;
-                            if(sgg.sf_ovf) {any_sf_ovf = 1;}
-                        }
-                        gpu_grav_note_commit(tot_inc, tot_unship);
-                        if(any_sf_ovf) {
-                            Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
-                        } else {
-                            for(int gg = 0; gg < split_k; ++gg) {
-                                const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
-                                for(int s = 0; s < sgg.sf_cnt; ++s) {gpu_grav_record_shortfall_node(sgg.pend_sf[s]);}
-                            }
-                        }
+                    if(!commit_split_meta(p)) {
                         /* Fold all K group sums in deterministic ascending order into LDS partials[0]
                          * (disjoint from *m_in at kPlanMIn -> zero stack copy of gpu_grav_member_sums_t). */
                         partials[0] = d_split_slots[p * split_k + 0].sums;
@@ -5750,7 +5733,10 @@ static int gpu_gravtree_walk_pbfs_as(const gpu_grav_walk_ctx_t &ctx, const int *
     f.split_k = MultiWg ? split_k : 1;
     f.d_split_slots  = MultiWg ? g_pbfs_split_slots  : nullptr;
     f.d_split_arrive = MultiWg ? g_pbfs_split_arrive : nullptr;
-    const bool use_ws_pool = (MultiWg && TeamSize == 256) && gpu_grav_pbfs_ws_ensure();
+    constexpr bool use_ws_pool = (MultiWg && TeamSize == 256);
+    if constexpr (use_ws_pool) {
+        if(!gpu_grav_pbfs_ws_ensure()) {return 1;}
+    }
     f.d_ws_pool      = use_ws_pool ? g_pbfs_ws_pool : nullptr;
     f.d_ws_meta      = use_ws_pool ? g_pbfs_ws_meta : nullptr;
     const size_t sbytes = GpuGravPbfsWalk<TeamSize, MultiWg, false>::plan.bytes;
