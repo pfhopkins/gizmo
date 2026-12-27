@@ -1182,7 +1182,7 @@ struct DomainPhaseDiag {
     double gpu_encode = 0, gpu_decode = 0;
     double post_tree = 0, post_pref = 0, post_tb = 0, post_lay = 0;
     unsigned long long pin_hits = 0, pin_fallbacks = 0;
-    unsigned long long direct_ok = 0, direct_rounds = 0, direct_bytes = 0;
+    unsigned long long direct_ok = 0, direct_rounds = 0, direct_bytes = 0, xpmem_bytes = 0;
     unsigned long long gpu_cost_ok = 0, gpu_sumcost_ok = 0, leaf_host_fb = 0;
     int win_mb = 0;
     unsigned long long fb_dev = 0, fb_ord = 0, fb_win = 0, fb_park = 0, fb_r0 = 0, fb_reuse = 0;   /* direct declines; fallback packs reusing its order */
@@ -4990,7 +4990,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    , CoolingWorkActive, g_cooling_bands_filled, max_cool_leaf, cool_band_diag
 #endif
             );
-            printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu direct_ok=%llu direct_rounds=%llu win_mb=%d direct_GB=%.3f"
+            printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu direct_ok=%llu direct_rounds=%llu win_mb=%d direct_GB=%.3f xpmem_GB=%.3f"
                    " fb_dev=%llu fb_ord=%llu fb_win=%llu fb_park=%llu fb_r0=%llu fb_reuse=%llu"
                    " | post_tree=%.3f post_pref=%.3f post_tb=%.3f post_lay=%.3f"
                    " | split_c1=%.3f split_c1_solve=%.3f split_c2=%.3f split_c3=%.3f split_eval=%.3f split_c1r=%.3f split_c2p=%.3f"
@@ -5000,7 +5000,8 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    g_domain_phase_diag.exch_alloc, g_domain_phase_diag.exch_pack, g_domain_phase_diag.exch_comp,
                    g_domain_phase_diag.exch_mpi, g_domain_phase_diag.exch_post, g_domain_phase_diag.pin_hits,
                    g_domain_phase_diag.pin_fallbacks, g_domain_phase_diag.direct_ok, g_domain_phase_diag.direct_rounds,
-                   g_domain_phase_diag.win_mb, g_domain_phase_diag.direct_bytes / 1.0e9, g_domain_phase_diag.fb_dev, g_domain_phase_diag.fb_ord,
+                   g_domain_phase_diag.win_mb, g_domain_phase_diag.direct_bytes / 1.0e9,
+                   g_domain_phase_diag.xpmem_bytes / 1.0e9, g_domain_phase_diag.fb_dev, g_domain_phase_diag.fb_ord,
                    g_domain_phase_diag.fb_win, g_domain_phase_diag.fb_park, g_domain_phase_diag.fb_r0,
                    g_domain_phase_diag.fb_reuse, g_domain_phase_diag.post_tree, g_domain_phase_diag.post_pref,
                    g_domain_phase_diag.post_tb, g_domain_phase_diag.post_lay,
@@ -6944,8 +6945,55 @@ static bool domain_migration_finish_gpu(Progress progress)
 struct DomainMigrationBatch {
   std::vector<DomainMigrationSlice> slices;
   std::vector<DomainMigrationCredit> credits;
+  std::vector<int> pin_off;
+  std::vector<DomainMigrationPinRun> pin_runs;
+  unsigned char *pin_buf = nullptr;
   int pending = 0, receiving = 0;
 };
+
+static size_t domain_plan_hybrid_slices(const std::vector<DomainMigrationSlice> &slices,
+                                        int slab, bool is_send,
+                                        std::vector<int> &pin_off,
+                                        std::vector<DomainMigrationPinRun> &runs,
+                                        unsigned char **pin_buf_out)
+{
+  pin_off.assign(slices.size(), -1);
+  runs.clear();
+  if(pin_buf_out) {*pin_buf_out = nullptr;}
+  if(slices.empty() || !gizmo_use_intranode_xpmem_pin()) {return 0;}
+  bool any_same = false;
+  for(const auto &s : slices) {
+    if(s.bytes > 0 && gizmo_peer_is_same_node(s.peer)) {any_same = true; break;}
+  }
+  if(!any_same) {return 0;}
+  unsigned char *ps = nullptr, *pr = nullptr;
+  size_t cap = 0;
+  if(!gpu_domain_migration_pin_slab(slab, &ps, &pr, &cap) || cap == 0) {return 0;}
+  unsigned char *pbuf = is_send ? ps : pr;
+  if(!pbuf) {return 0;}
+  size_t cur = 0;
+  for(size_t i = 0; i < slices.size(); ++i)
+    {
+      const auto &s = slices[i];
+      if(s.bytes <= 0 || !gizmo_peer_is_same_node(s.peer)) {continue;}
+      if(cur + (size_t) s.bytes > cap) {continue;}
+      pin_off[i] = (int) cur;
+      const size_t dev_off = (size_t) s.offset;
+      const size_t n = (size_t) s.bytes;
+      if(!runs.empty() && runs.back().dev_off + runs.back().bytes == dev_off
+         && runs.back().pin_off + runs.back().bytes == cur)
+        {
+          runs.back().bytes += n;
+        }
+      else
+        {
+          runs.push_back({dev_off, cur, n});
+        }
+      cur += n;
+    }
+  if(cur > 0 && pin_buf_out) {*pin_buf_out = pbuf;}
+  return cur;
+}
 
 /* Send and receive slabs rotate independently. Each receive slab owns its credits,
  * the matching receives and their descriptors until both MPI and decode finish.
@@ -7088,7 +7136,11 @@ public:
                   try {
                     const auto &s = recv[w].slices;
                     const bool async = pending != 0;
+                    const bool need_pin_h2d = !recv[w].pin_runs.empty() && recv[w].pin_buf != nullptr;
                     if(!gpu_domain_exchange_prepare(nullptr, 0, s.data(), (int) s.size()) ||
+                       (need_pin_h2d && !gpu_domain_migration_copy_runs_async(recv[w].pin_buf, windows.recv[w],
+                                                                              recv[w].pin_runs.data(),
+                                                                              (int) recv[w].pin_runs.size(), 0)) ||
                        !gpu_domain_exchange_decode(windows.recv[w], async) ||
                        (async && !domain_migration_finish_gpu(poll))) {failed = true;}
                   } catch(...) {(void) gpu_domain_exchange_query(true); failed = true;}
@@ -7098,6 +7150,9 @@ public:
               g_domain_phase_diag.exch_post += elapsed;
               g_domain_phase_diag.gpu_decode += elapsed;
               recv[w].slices.clear();
+              recv[w].pin_off.clear();
+              recv[w].pin_runs.clear();
+              recv[w].pin_buf = nullptr;
             }
 
         for(int n = 0, first = rw; n < domain_migration_slabs && recv_left; ++n)
@@ -7112,13 +7167,18 @@ public:
                 offset = domain_migration_append(batch.slices, incoming[p], batch.credits[p], offset);
                 domain_migration_advance(incoming[p], batch.credits[p], recv_left);
               }
+            (void) domain_plan_hybrid_slices(batch.slices, w, false, batch.pin_off, batch.pin_runs, &batch.pin_buf);
             const double t0 = my_second();
             const int base = recv_base(w);
             int request = base;
-            for(const auto &s : batch.slices)
+            for(size_t si = 0; si < batch.slices.size(); ++si)
               {
+                const auto &s = batch.slices[si];
                 expected[request] = s.bytes;
-                domain_migration_mpi_check(MPI_Irecv(windows.recv[w] + s.offset, s.bytes, MPI_BYTE, s.peer,
+                unsigned char *dst = (batch.pin_buf && batch.pin_off[si] >= 0)
+                    ? (batch.pin_buf + batch.pin_off[si])
+                    : (windows.recv[w] + s.offset);
+                domain_migration_mpi_check(MPI_Irecv(dst, s.bytes, MPI_BYTE, s.peer,
                                                      domain_migration_tag(s), MPI_COMM_WORLD, &requests[request++]));
               }
             for(int p = 0; p < in_peers; ++p)
@@ -7161,14 +7221,22 @@ public:
               }
             if(batch.slices.empty()) {break;}
             next_peer = deferred >= 0 ? deferred : (last + 1) % out_peers;
+            const size_t xpmem_s = !failed
+                ? domain_plan_hybrid_slices(batch.slices, w, true, batch.pin_off, batch.pin_runs, &batch.pin_buf) : 0;
             const double pack_t0 = my_second();
             if(!failed)
               {
                 try {
                   const bool async = pending != 0;
+                  const bool need_pin_d2h = (xpmem_s > 0 && batch.pin_buf != nullptr && !batch.pin_runs.empty());
+                  const bool encode_async = async || need_pin_d2h;
                   if(!gpu_domain_exchange_prepare(batch.slices.data(), (int) batch.slices.size(), nullptr, 0) ||
-                     !gpu_domain_exchange_encode(windows.send[w], remapped, async) ||
-                     (async && !domain_migration_finish_gpu(poll))) {failed = true;}
+                     !gpu_domain_exchange_encode(windows.send[w], remapped, encode_async) ||
+                     (need_pin_d2h && !gpu_domain_migration_copy_runs_async(batch.pin_buf, windows.send[w],
+                                                                            batch.pin_runs.data(),
+                                                                            (int) batch.pin_runs.size(), 1)) ||
+                     (async ? !domain_migration_finish_gpu(poll)
+                            : (need_pin_d2h && gpu_domain_exchange_query(true) != 1))) {failed = true;}
                 } catch(...) {(void) gpu_domain_exchange_query(true); failed = true;}
               }
             const double pack = timediff(pack_t0, my_second());
@@ -7177,13 +7245,18 @@ public:
             g_domain_phase_diag.gpu_encode += pack;
             const double post_t0 = my_second();
             int request = send_base(w);
-            for(const auto &s : batch.slices)
+            for(size_t si = 0; si < batch.slices.size(); ++si)
               {
+                const auto &s = batch.slices[si];
                 /* Keep every advertised receive matched even after a local device failure. */
-                const void *payload = failed ? (const void *) &failed_payload : windows.send[w] + s.offset;
+                const void *src = (batch.pin_buf && batch.pin_off[si] >= 0)
+                    ? (const void *) (batch.pin_buf + batch.pin_off[si])
+                    : (const void *) (windows.send[w] + s.offset);
+                const void *payload = failed ? (const void *) &failed_payload : src;
                 domain_migration_mpi_check(MPI_Isend(payload, failed ? 0 : s.bytes, MPI_BYTE, s.peer,
                                                      domain_migration_tag(s), MPI_COMM_WORLD, &requests[request++]));
               }
+            if(!failed && xpmem_s > 0) {g_domain_phase_diag.xpmem_bytes += xpmem_s;}
             batch.pending = (int) batch.slices.size();
             pending += batch.pending;
             g_domain_phase_diag.exch_mpi_post += timediff(post_t0, my_second());
@@ -7444,6 +7517,10 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
   };
   int out = 0, in = 0;
   bool defer_encode = false;
+  std::vector<int> r0_send_pin_off, r0_recv_pin_off;
+  std::vector<DomainMigrationPinRun> r0_send_runs, r0_recv_runs;
+  unsigned char *r0_pin_send = nullptr, *r0_pin_recv = nullptr;
+  size_t r0_xpmem_s = 0;
   if(!reason)
     {
       for(const auto &p : outgoing) {out = domain_migration_append(sends, p, credit(p, true), out);}
@@ -7453,13 +7530,31 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
       const double plan = timediff(plan_t0, my_second());
       non_mpi_time += plan;
       g_domain_phase_diag.exch_alloc += plan;
+      if(!reason)
+        {
+          r0_xpmem_s = domain_plan_hybrid_slices(sends, 0, true, r0_send_pin_off, r0_send_runs, &r0_pin_send);
+          (void) domain_plan_hybrid_slices(recvs, 0, false, r0_recv_pin_off, r0_recv_runs, &r0_pin_recv);
+        }
       const double pack_t0 = my_second();
       if(!reason && (!sends.empty() || !recvs.empty()))
         {
           try {
             defer_encode = !recvs.empty() && out >= domain_migration_overlap_bytes;
-            if(!gpu_domain_exchange_prepare(sends.data(), (int) sends.size(), recvs.data(), (int) recvs.size()) ||
-               (!defer_encode && !gpu_domain_exchange_encode(windows.send[0], false, false))) {reason = DD_FB_R0;}
+            const bool need_pin_d2h = (r0_xpmem_s > 0 && r0_pin_send != nullptr && !r0_send_runs.empty());
+            if(!gpu_domain_exchange_prepare(sends.data(), (int) sends.size(), recvs.data(), (int) recvs.size()))
+              {
+                reason = DD_FB_R0;
+              }
+            else if(!defer_encode)
+              {
+                const bool sync_encode_ok =
+                    gpu_domain_exchange_encode(windows.send[0], false, need_pin_d2h) &&
+                    (!need_pin_d2h || (gpu_domain_migration_copy_runs_async(r0_pin_send, windows.send[0],
+                                                                            r0_send_runs.data(),
+                                                                            (int) r0_send_runs.size(), 1) &&
+                                       gpu_domain_exchange_query(true) == 1));
+                if(!sync_encode_ok) {reason = DD_FB_R0;}
+              }
           } catch(...) {reason = DD_FB_R0;}
         }
       const double pack = timediff(pack_t0, my_second());
@@ -7488,9 +7583,13 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
 
   double post_t0 = my_second();
   int nreq = 0;
-  for(const auto &r : recvs)
+  for(size_t ri = 0; ri < recvs.size(); ++ri)
     {
-      domain_migration_mpi_check(MPI_Irecv(windows.recv[0] + r.offset, r.bytes, MPI_BYTE, r.peer,
+      const auto &r = recvs[ri];
+      unsigned char *dst = (r0_pin_recv && r0_recv_pin_off[ri] >= 0)
+          ? (r0_pin_recv + r0_recv_pin_off[ri])
+          : (windows.recv[0] + r.offset);
+      domain_migration_mpi_check(MPI_Irecv(dst, r.bytes, MPI_BYTE, r.peer,
                                            domain_migration_tag(r), MPI_COMM_WORLD, &reqs[nreq++]));
     }
   g_domain_phase_diag.exch_mpi_post += timediff(post_t0, my_second());
@@ -7506,7 +7605,12 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
   if(defer_encode)
     {
       const double pack_t0 = my_second();
-      failed = !gpu_domain_exchange_encode(windows.send[0], false, true) || !domain_migration_finish_gpu(poll_recv);
+      const bool need_pin_d2h = (r0_xpmem_s > 0 && r0_pin_send != nullptr && !r0_send_runs.empty());
+      failed = !gpu_domain_exchange_encode(windows.send[0], false, true) ||
+               (need_pin_d2h && !gpu_domain_migration_copy_runs_async(r0_pin_send, windows.send[0],
+                                                                      r0_send_runs.data(),
+                                                                      (int) r0_send_runs.size(), 1)) ||
+               !domain_migration_finish_gpu(poll_recv);
       const double pack = timediff(pack_t0, my_second());
       non_mpi_time += pack;
       g_domain_phase_diag.exch_pack += pack;
@@ -7514,12 +7618,17 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
     }
   post_t0 = my_second();
   char failed_payload = 0;
-  for(const auto &slice : sends)
+  for(size_t si = 0; si < sends.size(); ++si)
     {
-      const void *payload = failed ? (const void *) &failed_payload : windows.send[0] + slice.offset;
+      const auto &slice = sends[si];
+      const void *src = (r0_pin_send && r0_send_pin_off[si] >= 0)
+          ? (const void *) (r0_pin_send + r0_send_pin_off[si])
+          : (const void *) (windows.send[0] + slice.offset);
+      const void *payload = failed ? (const void *) &failed_payload : src;
       domain_migration_mpi_check(MPI_Isend(payload, failed ? 0 : slice.bytes, MPI_BYTE, slice.peer,
                                            domain_migration_tag(slice), MPI_COMM_WORLD, &reqs[nreq++]));
     }
+  if(!failed && r0_xpmem_s > 0) {g_domain_phase_diag.xpmem_bytes += r0_xpmem_s;}
   g_domain_phase_diag.exch_mpi_post += timediff(post_t0, my_second());
 
   /* Encode fenced before posting, so compaction can reuse the particle slots
@@ -7582,7 +7691,11 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
         sent = done != 0;
         return !sent;
       };
-      failed = !gpu_domain_exchange_decode(windows.recv[0], overlap_decode) ||
+      const bool need_pin_h2d = (!r0_recv_runs.empty() && r0_pin_recv != nullptr);
+      failed = (need_pin_h2d && !gpu_domain_migration_copy_runs_async(r0_pin_recv, windows.recv[0],
+                                                                      r0_recv_runs.data(),
+                                                                      (int) r0_recv_runs.size(), 0)) ||
+               !gpu_domain_exchange_decode(windows.recv[0], overlap_decode) ||
                (overlap_decode && !domain_migration_finish_gpu(poll));
     }
   const double unpack = timediff(unpack_t0, my_second());

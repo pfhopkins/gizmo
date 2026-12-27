@@ -70,6 +70,15 @@ struct GizmoDomainMpiWindows;
 /* Agree on the slab size on the first eligible exchange, then reuse the fixed pool. */
 int gpu_domain_migration_window_bytes(void);
 int gpu_domain_migration_windows(struct GizmoDomainMpiWindows *windows);
+/* Fixed-address pinned staging slab for intra-node migration slices (freed with migration windows). */
+struct DomainMigrationPinRun {
+    size_t dev_off;
+    size_t pin_off;
+    size_t bytes;
+};
+int gpu_domain_migration_pin_slab(int slab, unsigned char **pin_send, unsigned char **pin_recv, size_t *cap_bytes);
+int gpu_domain_migration_copy_runs_async(unsigned char *pin_buf, unsigned char *dev_buf,
+                                         const struct DomainMigrationPinRun *runs, int n_runs, int d2h);
 
 /* One message: the rows [first, first + count) of a stream (gas streams < NTask), packed as
  * particle_data[count] | (gas) gas_cell_data[count] at gas_offset | peanokey[count] at key_offset.

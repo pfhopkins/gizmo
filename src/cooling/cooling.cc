@@ -12102,6 +12102,9 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                         g_kick_exp_dl_pending = 1;
                         if(n_exp_now > g_kick_exp_dev_dirty_hi) {g_kick_exp_dev_dirty_hi = n_exp_now;}
                     }
+                    if(tot_send > 0) {
+                        (void)ghost_refresh_stride_plan_async_stage_send_enqueue(overlap_c_max, wire_rb);
+                    }
                     transport_substep_kick_hbm_copy_warn_async();
                     const double halo_fence_t0 = my_second();
                     exec.fence(g_tsub_kick_halo_fence_lbl);

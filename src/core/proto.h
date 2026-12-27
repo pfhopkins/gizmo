@@ -604,6 +604,8 @@ extern "C" int gizmo_gpu_get_pci_bus_id(char *buf, int len);
 void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, size_t count);
 void gizmo_mpi_allreduce_sum_hier_float_inplace(float *buf, size_t count);
 int  gizmo_mpi_gpu_direct_enabled(void);
+int  gizmo_peer_is_same_node(int peer);
+int  gizmo_use_intranode_xpmem_pin(void);
 /* Allocation families the memory ledger tracks outside the central Base arena.
    Each family updates its byte counter at its own allocation seam. */
 enum {
@@ -1469,6 +1471,8 @@ const unsigned char *ghost_send_home_device_bitmap(int n_gas, int *span_out);
 int  ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
                                                   const int **d_send_slots_out, char **d_send_buf_out,
                                                   int *tot_send_out);
+/* Allocation-free async D2H staging of intra-node packed sends ahead of the producer's fence. */
+int  ghost_refresh_stride_plan_async_stage_send_enqueue(int max_class, size_t rb);
 /* A successful producer fences the default stream before posting packed sends. */
 int  ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted);
 double ghost_refresh_stride_plan_wait_cum_s(void);

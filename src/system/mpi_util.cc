@@ -10,6 +10,11 @@
  */
 
 #include <mpi.h>
+#if defined(__has_include)
+#if __has_include(<Kokkos_Macros.hpp>)
+#include <Kokkos_Macros.hpp>
+#endif
+#endif
 #if defined(OPEN_MPI) && defined(__has_include)
 #if __has_include(<mpi-ext.h>)
 #include <mpi-ext.h>
@@ -19,6 +24,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <vector>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 
@@ -40,6 +46,7 @@ int      GizmoHierCommEnabled = 0;  /* communicator-wide: >1 nodes AND >1 rank o
 int      GizmoUniformNodeSize = 0;  /* >1 iff all nodes have identical rank count K and GizmoNodeLaneComm is ready */
 int      GizmoNodeStripeAllgatherOk = 0; /* 1 iff uniform K>1, pow2 GizmoNodeCount>1, and contiguous ThisTask==node*K+lane */
 int      GizmoMpiGpuDirectEnabled = 0; /* communicator-wide: discrete GPU backend + verified GPU-aware MPI runtime */
+static std::vector<unsigned char> g_same_node_peer;
 
 /** Build the persistent node-local communicator and its derived counts. The first
     (initializing) call is COLLECTIVE over MPI_COMM_WORLD -- it does an Allreduce to
@@ -102,11 +109,54 @@ void gizmo_node_comm_init(void)
 #endif
     }
     MPI_Allreduce(&local_gpu_mpi, &GizmoMpiGpuDirectEnabled, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+
+    g_same_node_peer.clear();
+    if(NTask > 1 && GizmoNodeComm != MPI_COMM_NULL && GizmoRanksThisNode > 1) {
+        try {
+            std::vector<unsigned char> map((size_t)NTask, 0u);
+            std::vector<int> world_ranks((size_t)NTask), node_ranks((size_t)NTask, MPI_UNDEFINED);
+            for(int p = 0; p < NTask; ++p) {world_ranks[(size_t)p] = p;}
+            MPI_Group world_grp = MPI_GROUP_NULL, node_grp = MPI_GROUP_NULL;
+            if(MPI_Comm_group(MPI_COMM_WORLD, &world_grp) == MPI_SUCCESS
+               && MPI_Comm_group(GizmoNodeComm, &node_grp) == MPI_SUCCESS
+               && MPI_Group_translate_ranks(world_grp, NTask, world_ranks.data(),
+                                            node_grp, node_ranks.data()) == MPI_SUCCESS) {
+                for(int p = 0; p < NTask; ++p) {
+                    if(p != ThisTask && node_ranks[(size_t)p] != MPI_UNDEFINED) {
+                        map[(size_t)p] = 1u;
+                    }
+                }
+                g_same_node_peer.swap(map);
+            }
+            if(node_grp != MPI_GROUP_NULL) {MPI_Group_free(&node_grp);}
+            if(world_grp != MPI_GROUP_NULL) {MPI_Group_free(&world_grp);}
+        } catch(...) {
+            g_same_node_peer.clear();
+        }
+    }
 }
 
 int gizmo_mpi_gpu_direct_enabled(void)
 {
     return GizmoMpiGpuDirectEnabled;
+}
+
+int gizmo_peer_is_same_node(int peer)
+{
+    if(peer < 0 || (size_t)peer >= g_same_node_peer.size()) {return 0;}
+    return (int)g_same_node_peer[(size_t)peer];
+}
+
+int gizmo_use_intranode_xpmem_pin(void)
+{
+#if defined(CRAY_MPICH_VERSION) && defined(KOKKOS_ENABLE_HIP)
+    return (!gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent()
+            && GizmoMpiGpuDirectEnabled != 0
+            && GizmoNodeComm != MPI_COMM_NULL && GizmoRanksThisNode > 1
+            && !g_same_node_peer.empty()) ? 1 : 0;
+#else
+    return 0;
+#endif
 }
 
 /** Group the MPI ranks sharing each physical GPU/GCD on this node.

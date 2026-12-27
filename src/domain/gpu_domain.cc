@@ -1797,12 +1797,80 @@ static size_t dd_xdesc_bytes(int slices)
 
 static GizmoDomainMpiWindows g_domain_migration_windows = {};
 static int g_domain_migration_window_bytes = 0;
+static unsigned char *g_domain_pin_send[GIZMO_DOMAIN_WINDOW_SLABS] = {};
+static unsigned char *g_domain_pin_recv[GIZMO_DOMAIN_WINDOW_SLABS] = {};
+static bool g_domain_pin_tried[GIZMO_DOMAIN_WINDOW_SLABS] = {};
 
 static void gpu_domain_free_migration_windows()
 {
     for(auto *p : g_domain_migration_windows.send) {gizmo_gpu_free_mpi_direct(p);}
     for(auto *p : g_domain_migration_windows.recv) {gizmo_gpu_free_mpi_direct(p);}
     g_domain_migration_windows = {};
+    for(int i = 0; i < GIZMO_DOMAIN_WINDOW_SLABS; ++i)
+    {
+        if(g_domain_pin_send[i]) {gizmo_gpu_free_pinned_host(g_domain_pin_send[i]); g_domain_pin_send[i] = nullptr;}
+        if(g_domain_pin_recv[i]) {gizmo_gpu_free_pinned_host(g_domain_pin_recv[i]); g_domain_pin_recv[i] = nullptr;}
+        g_domain_pin_tried[i] = false;
+    }
+}
+
+int gpu_domain_migration_pin_slab(int slab, unsigned char **pin_send, unsigned char **pin_recv, size_t *cap_bytes)
+{
+    if(pin_send) {*pin_send = nullptr;}
+    if(pin_recv) {*pin_recv = nullptr;}
+    if(cap_bytes) {*cap_bytes = 0;}
+    if(!gizmo_use_intranode_xpmem_pin() || slab < 0 || slab >= GIZMO_DOMAIN_WINDOW_SLABS) {return 0;}
+    constexpr size_t cap = (size_t) GIZMO_LET_WINDOW_BYTES;
+    if(!g_domain_pin_send[slab] || !g_domain_pin_recv[slab])
+    {
+        if(g_domain_pin_tried[slab]) {return 0;}
+        g_domain_pin_tried[slab] = true;
+        unsigned char *sb = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(cap, "domain_pin_send"));
+        unsigned char *rb = sb ? static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(cap, "domain_pin_recv")) : nullptr;
+        if(!rb)
+        {
+            if(sb) {gizmo_gpu_free_pinned_host(sb);}
+            return 0;
+        }
+        g_domain_pin_send[slab] = sb;
+        g_domain_pin_recv[slab] = rb;
+    }
+    if(pin_send) {*pin_send = g_domain_pin_send[slab];}
+    if(pin_recv) {*pin_recv = g_domain_pin_recv[slab];}
+    if(cap_bytes) {*cap_bytes = cap;}
+    return 1;
+}
+
+int gpu_domain_migration_copy_runs_async(unsigned char *pin_buf, unsigned char *dev_buf,
+                                         const struct DomainMigrationPinRun *runs, int n_runs, int d2h)
+{
+    if(n_runs <= 0) {return 1;}
+    if(!pin_buf || !dev_buf || !runs) {return 0;}
+    const DdExec exec;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    try {
+        for(int i = 0; i < n_runs; ++i)
+        {
+            const size_t n = runs[i].bytes;
+            if(n == 0) {continue;}
+            if(d2h)
+            {
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(pin_buf + runs[i].pin_off, n),
+                    Kokkos::View<const unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(dev_buf + runs[i].dev_off, n));
+            }
+            else
+            {
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(dev_buf + runs[i].dev_off, n),
+                    Kokkos::View<const unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(pin_buf + runs[i].pin_off, n));
+            }
+        }
+        return 1;
+    } catch(...) {
+        dd_recover();
+        return 0;
+    }
 }
 
 int gpu_domain_migration_window_bytes(void)

@@ -191,16 +191,20 @@ static inline uint64_t gizmo_mpi_alltoallv_p2p_req_count(const int *sendcount,
  * ordering to avoid NIC hot-spotting. Idle ranks with zero messages return
  * immediately without any collective sync. When ext_reqs_cap >= required
  * request count (or when required count <= 2048), zero heap allocations occur. */
-static inline void gizmo_mpi_alltoallv_p2p_with_reqs(const void  *sendbuf,
-                                                     const int   *sendcount,
-                                                     const int   *senddisp,
-                                                     void        *recvbuf,
-                                                     const int   *recvcount,
-                                                     const int   *recvdisp,
-                                                     size_t       elem_size,
-                                                     MPI_Comm     comm,
-                                                     MPI_Request *ext_reqs,
-                                                     size_t       ext_reqs_cap)
+static inline void gizmo_mpi_alltoallv_p2p_impl(const void  *sendbuf,
+                                                const int   *sendcount,
+                                                const int   *senddisp,
+                                                void        *recvbuf,
+                                                const int   *recvcount,
+                                                const int   *recvdisp,
+                                                size_t       elem_size,
+                                                MPI_Comm     comm,
+                                                MPI_Request *ext_reqs,
+                                                size_t       ext_reqs_cap,
+                                                const void  *alt_sendbuf,
+                                                const int   *alt_senddisp,
+                                                void        *alt_recvbuf,
+                                                const int   *alt_recvdisp)
 {
     if(elem_size == 0) {return;}
     int ntask = 0, my_rank = 0, rc = MPI_SUCCESS;
@@ -213,26 +217,33 @@ static inline void gizmo_mpi_alltoallv_p2p_with_reqs(const void  *sendbuf,
     const uint64_t elem_u64 = (uint64_t) elem_size;
     const uint64_t max_elems = UINT64_MAX / elem_u64;
     uint64_t n_reqs = 0;
-    uint64_t tot_send = 0, tot_recv = 0;
+    uint64_t tot_send_pri = 0, tot_recv_pri = 0;
+    uint64_t tot_send_alt = 0, tot_recv_alt = 0;
     for(int r = 0; r < ntask; r++)
     {
-        if(sendcount[r] < 0 || recvcount[r] < 0
-           || (sendcount[r] > 0 && senddisp[r] < 0)
-           || (recvcount[r] > 0 && recvdisp[r] < 0))
+        if(sendcount[r] < 0 || recvcount[r] < 0)
+            gizmo_fatal_fast_exit(90009203, "gizmo_mpi_alltoallv_p2p: negative count or displacement");
+        const int use_alt_s = (r != my_rank && alt_sendbuf != NULL && alt_senddisp != NULL && alt_senddisp[r] >= 0);
+        const int use_alt_r = (r != my_rank && alt_recvbuf != NULL && alt_recvdisp != NULL && alt_recvdisp[r] >= 0);
+        const int sdisp = use_alt_s ? alt_senddisp[r] : senddisp[r];
+        const int rdisp = use_alt_r ? alt_recvdisp[r] : recvdisp[r];
+        if((sendcount[r] > 0 && sdisp < 0) || (recvcount[r] > 0 && rdisp < 0))
             gizmo_fatal_fast_exit(90009203, "gizmo_mpi_alltoallv_p2p: negative count or displacement");
         if(sendcount[r] > 0)
         {
-            const uint64_t end_e = (uint64_t) senddisp[r] + (uint64_t) sendcount[r];
+            const uint64_t end_e = (uint64_t) sdisp + (uint64_t) sendcount[r];
             if(end_e > max_elems)
                 gizmo_fatal_fast_exit(90009207, "gizmo_mpi_alltoallv_p2p: send byte extent overflows uint64");
-            tot_send += (uint64_t) sendcount[r];
+            if(use_alt_s) {tot_send_alt += (uint64_t) sendcount[r];}
+            else {tot_send_pri += (uint64_t) sendcount[r];}
         }
         if(recvcount[r] > 0)
         {
-            const uint64_t end_e = (uint64_t) recvdisp[r] + (uint64_t) recvcount[r];
+            const uint64_t end_e = (uint64_t) rdisp + (uint64_t) recvcount[r];
             if(end_e > max_elems)
                 gizmo_fatal_fast_exit(90009208, "gizmo_mpi_alltoallv_p2p: recv byte extent overflows uint64");
-            tot_recv += (uint64_t) recvcount[r];
+            if(use_alt_r) {tot_recv_alt += (uint64_t) recvcount[r];}
+            else {tot_recv_pri += (uint64_t) recvcount[r];}
         }
         if(r == my_rank) {continue;}
         if(recvcount[r] > 0)
@@ -247,7 +258,8 @@ static inline void gizmo_mpi_alltoallv_p2p_with_reqs(const void  *sendbuf,
         }
     }
 
-    if((tot_send > 0 && sendbuf == NULL) || (tot_recv > 0 && recvbuf == NULL))
+    if((tot_send_pri > 0 && sendbuf == NULL) || (tot_recv_pri > 0 && recvbuf == NULL)
+       || (tot_send_alt > 0 && alt_sendbuf == NULL) || (tot_recv_alt > 0 && alt_recvbuf == NULL))
         gizmo_fatal_fast_exit(90009209, "gizmo_mpi_alltoallv_p2p: null buffer with nonzero count");
 
     if(sendcount[my_rank] != recvcount[my_rank])
@@ -290,7 +302,10 @@ static inline void gizmo_mpi_alltoallv_p2p_with_reqs(const void  *sendbuf,
         const int peer = (my_rank + d) % ntask;
         if(recvcount[peer] <= 0) {continue;}
         const uint64_t total = (uint64_t) recvcount[peer] * elem_u64;
-        char *base = (char *) recvbuf + (size_t) ((uint64_t) recvdisp[peer] * elem_u64);
+        const int use_alt = (alt_recvbuf != NULL && alt_recvdisp != NULL && alt_recvdisp[peer] >= 0);
+        char *base = use_alt
+            ? ((char *) alt_recvbuf + (size_t) ((uint64_t) alt_recvdisp[peer] * elem_u64))
+            : ((char *) recvbuf + (size_t) ((uint64_t) recvdisp[peer] * elem_u64));
         uint64_t off = 0;
         while(off < total)
         {
@@ -306,7 +321,10 @@ static inline void gizmo_mpi_alltoallv_p2p_with_reqs(const void  *sendbuf,
         const int peer = (my_rank + d) % ntask;
         if(sendcount[peer] <= 0) {continue;}
         const uint64_t total = (uint64_t) sendcount[peer] * elem_u64;
-        const char *base = (const char *) sendbuf + (size_t) ((uint64_t) senddisp[peer] * elem_u64);
+        const int use_alt = (alt_sendbuf != NULL && alt_senddisp != NULL && alt_senddisp[peer] >= 0);
+        const char *base = use_alt
+            ? ((const char *) alt_sendbuf + (size_t) ((uint64_t) alt_senddisp[peer] * elem_u64))
+            : ((const char *) sendbuf + (size_t) ((uint64_t) senddisp[peer] * elem_u64));
         uint64_t off = 0;
         while(off < total)
         {
@@ -323,6 +341,43 @@ static inline void gizmo_mpi_alltoallv_p2p_with_reqs(const void  *sendbuf,
     free(heap_reqs);
 }
 
+static inline void gizmo_mpi_alltoallv_p2p_with_reqs(const void  *sendbuf,
+                                                     const int   *sendcount,
+                                                     const int   *senddisp,
+                                                     void        *recvbuf,
+                                                     const int   *recvcount,
+                                                     const int   *recvdisp,
+                                                     size_t       elem_size,
+                                                     MPI_Comm     comm,
+                                                     MPI_Request *ext_reqs,
+                                                     size_t       ext_reqs_cap)
+{
+    gizmo_mpi_alltoallv_p2p_impl(sendbuf, sendcount, senddisp,
+                                 recvbuf, recvcount, recvdisp,
+                                 elem_size, comm, ext_reqs, ext_reqs_cap,
+                                 NULL, NULL, NULL, NULL);
+}
+
+static inline void gizmo_mpi_alltoallv_p2p_hybrid(const void *sendbuf,
+                                                  const int  *sendcount,
+                                                  const int  *senddisp,
+                                                  const void *alt_sendbuf,
+                                                  const int  *alt_senddisp,
+                                                  void       *recvbuf,
+                                                  const int  *recvcount,
+                                                  const int  *recvdisp,
+                                                  void       *alt_recvbuf,
+                                                  const int  *alt_recvdisp,
+                                                  size_t      elem_size,
+                                                  MPI_Comm    comm)
+{
+    gizmo_mpi_alltoallv_p2p_impl(sendbuf, sendcount, senddisp,
+                                 recvbuf, recvcount, recvdisp,
+                                 elem_size, comm, NULL, 0,
+                                 alt_sendbuf, alt_senddisp,
+                                 alt_recvbuf, alt_recvdisp);
+}
+
 static inline void gizmo_mpi_alltoallv_p2p(const void *sendbuf,
                                            const int  *sendcount,
                                            const int  *senddisp,
@@ -332,9 +387,10 @@ static inline void gizmo_mpi_alltoallv_p2p(const void *sendbuf,
                                            size_t      elem_size,
                                            MPI_Comm    comm)
 {
-    gizmo_mpi_alltoallv_p2p_with_reqs(sendbuf, sendcount, senddisp,
-                                      recvbuf, recvcount, recvdisp,
-                                      elem_size, comm, NULL, 0);
+    gizmo_mpi_alltoallv_p2p_impl(sendbuf, sendcount, senddisp,
+                                 recvbuf, recvcount, recvdisp,
+                                 elem_size, comm, NULL, 0,
+                                 NULL, NULL, NULL, NULL);
 }
 
 #endif /* MPI_ALLTOALLV_TYPED_H */
