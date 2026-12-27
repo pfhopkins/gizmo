@@ -246,7 +246,27 @@ struct MlSsAncKnotWs
     VSums d_sums;  VSums::HostMirror h_sums;
     V3    d_sub_j; V3::HostMirror    h_sub_j;
     V1I   d_need;  V1I::HostMirror   h_need;
+    using V6 = Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace>;
+    using V1 = Kokkos::View<double *,    Kokkos::DefaultExecutionSpace>;
+    V6    d_sg_all; V6::HostMirror   h_sg_all;
+    V1    d_sg_w;   V1::HostMirror   h_sg_w;
     bool  fixed_init = false;
+
+    void ensure_sg(int n_all, int n_loc)
+    {
+        if((int)d_sg_all.extent(0) < n_all || (int)h_sg_all.extent(0) < n_all) {
+            V6 td("ml_ss_sg_all", n_all);
+            auto th = Kokkos::create_mirror_view(td);
+            d_sg_all = std::move(td);
+            h_sg_all = std::move(th);
+        }
+        if((int)d_sg_w.extent(0) < n_loc || (int)h_sg_w.extent(0) < n_loc) {
+            V1 td("ml_ss_sg_w", n_loc);
+            auto th = Kokkos::create_mirror_view(td);
+            d_sg_w = std::move(td);
+            h_sg_w = std::move(th);
+        }
+    }
 
     void ensure_mem(int n)
     {
@@ -1181,26 +1201,75 @@ static bool ss_compute_exact_interior_self_grav_w(const double *x_loc, const dou
     MPI_Allgatherv(send6.empty() ? nullptr : send6.data(), n_local * 6, MPI_DOUBLE,
                    all6.data(), rc6.data(), rd6.data(), MPI_DOUBLE, MPI_COMM_WORLD);
 
-    int dev_loc = 1;
+    {
+        int ff_loc = g_ss_ctx.anc_fence_faulted ? 1 : 0, ff_any = 0;
+        MPI_Allreduce(&ff_loc, &ff_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(ff_any) {
+            g_ss_ctx.anc_fence_faulted = 1;
+            gizmo_request_controlled_stop(7898, "ml_superstep: unconfirmed device fence in self-gravity potential helper",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:sg_pot_fence_fault");
+            endrun(7898);
+            return false;
+        }
+    }
+
+    int alloc_sg_loc = 1;
     if(n_local > 0) {
         try {
-            Kokkos::DefaultExecutionSpace exec;
-            Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_all("ml_ss_sg_all", n_all);
-            Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_w("ml_ss_sg_w", n_local);
-            auto h_all = Kokkos::create_mirror_view(d_all);
+            if(!g_ss_ctx.anc_knot_ws) {g_ss_ctx.anc_knot_ws = std::make_unique<MlSsAncKnotWs>();}
+            g_ss_ctx.anc_knot_ws->ensure_sg(n_all, n_local);
+        } catch(...) {
+            alloc_sg_loc = 0;
+        }
+    }
+    int alloc_sg_all = 0;
+    MPI_Allreduce(&alloc_sg_loc, &alloc_sg_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!alloc_sg_all) {return false;}
+
+    const Kokkos::DefaultExecutionSpace sg_exec_default{};
+    const Kokkos::DefaultExecutionSpace &sg_exec = g_ss_ctx.fg_exec_ptr ? *g_ss_ctx.fg_exec_ptr : sg_exec_default;
+    int dev_loc = 1;
+    bool sg_enqueued = false;
+    if(n_local > 0) {
+        try {
+            auto d_all = Kokkos::subview(g_ss_ctx.anc_knot_ws->d_sg_all, std::make_pair(0, n_all), Kokkos::ALL);
+            auto h_all = Kokkos::subview(g_ss_ctx.anc_knot_ws->h_sg_all, std::make_pair(0, n_all), Kokkos::ALL);
+            auto d_w   = Kokkos::subview(g_ss_ctx.anc_knot_ws->d_sg_w,   std::make_pair(0, n_local));
+            auto h_w   = Kokkos::subview(g_ss_ctx.anc_knot_ws->h_sg_w,   std::make_pair(0, n_local));
             for(int j = 0; j < n_all; j++) {
                 for(int q = 0; q < 6; q++) {h_all(j, q) = all6[6u * (size_t)j + (size_t)q];}
             }
-            Kokkos::deep_copy(exec, d_all, h_all);
-            ml_ss_launch_interior_self_grav_pot_kernel(exec, d_all, d_w, n_all, displs[(size_t)my_rank], n_local, (double)All.G);
-            auto h_w = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_w);
-            exec.fence();
-            for(int k = 0; k < n_local; k++) {w_out[(size_t)k] = h_w(k);}
-        } catch(...) {dev_loc = 0;}
+            sg_enqueued = true;
+            Kokkos::deep_copy(sg_exec, d_all, h_all);
+            ml_ss_launch_interior_self_grav_pot_kernel(sg_exec, d_all, d_w, n_all, displs[(size_t)my_rank], n_local, (double)All.G);
+            Kokkos::deep_copy(sg_exec, h_w, d_w);
+        } catch(...) {
+            dev_loc = 0;
+        }
+    }
+    int sg_f_loc = 1;
+    if(sg_enqueued) {
+        try { sg_exec.fence(); } catch(...) { sg_f_loc = 0; }
+    }
+    int sg_f_all = 0;
+    MPI_Allreduce(&sg_f_loc, &sg_f_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!sg_f_all) {
+        g_ss_ctx.anc_fence_faulted = 1;
+        gizmo_request_controlled_stop(7898, "ml_superstep: unconfirmed device fence in self-gravity potential computation",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:sg_pot_fence_fault");
+        endrun(7898);
+        return false;
     }
     int dev_all = 0;
     MPI_Allreduce(&dev_loc, &dev_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    return (dev_all != 0);
+    if(!dev_all) {return false;}
+    if(n_local > 0) {
+        auto h_w = g_ss_ctx.anc_knot_ws->h_sg_w;
+        for(int k = 0; k < n_local; k++) {w_out[(size_t)k] = h_w(k);}
+    }
+    return true;
 #endif
 }
 
