@@ -2388,13 +2388,18 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
            (mode == 1 && glob_cnts[1] > 0 && glob_cnts[1] < 32)) {
             continue;
         }
-        /* Unit-clock invariant (identical to primary orbital pocket): core-flow advances all members
-         * over undilated All.Timebase_interval, so veto collectively if any member has dilation != 1.0. */
+        /* Unit-clock invariant & MaxKernelRadius limiter veto (hydro_toplevel.cc:259 zeroes
+         * DtInternalEnergy when KernelRadius >= 0.99*All.MaxKernelRadius, breaking MFM boundary
+         * energy telescoping): veto collectively if any member has dilation != 1.0 or hits MaxKernelRadius. */
         {
+            const double h_max_lim = (All.MaxKernelRadius > 0.0) ? (0.99 * (double)All.MaxKernelRadius) : 0.0;
             int loc_dil_bad = 0, glob_dil_bad = 0;
             for(int idx : loc_idx) {
                 const double dil_c = timestep_dilation_factor(idx, P);
                 if(std::fabs(dil_c - 1.0) > 1.0e-12 || !std::isfinite(dil_c)) {loc_dil_bad = 1; break;}
+                if(P[idx].Type == 0 && h_max_lim > 0.0 && (double)P[idx].KernelRadius >= h_max_lim) {
+                    loc_dil_bad = 1; break;
+                }
             }
             MPI_Allreduce(&loc_dil_bad, &glob_dil_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
             if(glob_dil_bad) {continue;}
@@ -2799,7 +2804,20 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pm.has_gas ? loc_ub.data() : nullptr,
                 pm.has_gas ? loc_duc.data() : nullptr,
                 pc.proposed_out.data(), &ev_ms_try, &signed_a_try, &rel_de_try);
-            if(ok_try && !touches_special_boundary(dt_try, &pc.proposed_out)) {
+            bool end_hmax_hit = false;
+            if(ok_try && pm.has_gas && All.MaxKernelRadius > 0.0) {
+                const double h_max_lim = 0.99 * (double)All.MaxKernelRadius;
+                int hm_loc = 0, hm_any = 0;
+                for(size_t k = 0; k < loc_states.size(); k++) {
+                    if(!loc_states[k].is_gas) {continue;}
+                    const double h_end = ml_cf_evolved_kernel_radius(
+                        loc_states[k].h_kernel, loc_states[k].rho, pc.proposed_out[k].rho1);
+                    if(!std::isfinite(h_end) || h_end >= h_max_lim) {hm_loc = 1; break;}
+                }
+                MPI_Allreduce(&hm_loc, &hm_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+                end_hmax_hit = (hm_any != 0);
+            }
+            if(ok_try && !end_hmax_hit && !touches_special_boundary(dt_try, &pc.proposed_out)) {
                 /* cdiag is computed on every rank from globally sorted all_mem/all_out;
                  * MPI_Bcast from rank 0 enforces exact rank agreement without masking sign. */
                 double glob_diag[2] = {signed_a_try, rel_de_try};
@@ -3672,38 +3690,42 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         }
         const double vc1[3] = {glob_m6[1] / glob_m6[0], glob_m6[2] / glob_m6[0], glob_m6[3] / glob_m6[0]};
 
-        /* Pass 2: exact closing MFM Gauss-divergence telescoping F_bndry(t_1) & Erate_bndry(t_1) */
-        double loc_f5[5] = {0.0, 0.0, 0.0, 0.0, 0.0}, glob_f5[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        /* Pass 2: exact closing MFM Gauss-divergence telescoping F_bndry(t_1) & Erate_bndry(t_1).
+         * Track loc_f6[5] if any gas member hit hydro_toplevel.cc:259's 0.99*All.MaxKernelRadius
+         * DtInternalEnergy zeroing limiter (which breaks interior face-energy cancellation). */
+        const double h_max_lim_c = (All.MaxKernelRadius > 0.0) ? (0.99 * (double)All.MaxKernelRadius) : 0.0;
+        double loc_f6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, glob_f6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         for(int i : pc.rec_bndry_indices) {
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
             const double m = (double)P[i].Mass;
             const double vrx = (double)P[i].Vel[0] - vc1[0];
             const double vry = (double)P[i].Vel[1] - vc1[1];
             const double vrz = (double)P[i].Vel[2] - vc1[2];
-            loc_f5[4] += 0.5 * m * (vrx*vrx + vry*vry + vrz*vrz);
+            loc_f6[4] += 0.5 * m * (vrx*vrx + vry*vry + vrz*vrz);
             if(P[i].Type == 0 && i < N_gas) {
+                if(h_max_lim_c > 0.0 && (double)P[i].KernelRadius >= h_max_lim_c) {loc_f6[5] += 1.0;}
                 const double ah0 = (double)CellP[i].HydroAccel[0];
                 const double ah1 = (double)CellP[i].HydroAccel[1];
                 const double ah2 = (double)CellP[i].HydroAccel[2];
                 const double etot_r = ss_lookup_pre_cool_hydro_etot_rate(i);
-                loc_f5[0] += m * ah0;
-                loc_f5[1] += m * ah1;
-                loc_f5[2] += m * ah2;
-                loc_f5[3] += m * (etot_r - (ah0*vc1[0] + ah1*vc1[1] + ah2*vc1[2]));
+                loc_f6[0] += m * ah0;
+                loc_f6[1] += m * ah1;
+                loc_f6[2] += m * ah2;
+                loc_f6[3] += m * (etot_r - (ah0*vc1[0] + ah1*vc1[1] + ah2*vc1[2]));
             }
         }
-        MPI_Allreduce(loc_f5, glob_f5, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_f6, glob_f6, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
         const double dv_com[3] = {
-            0.5 * dt_w * (glob_f5[0] - pc.rec_bndry_F0[0]) / glob_m6[0],
-            0.5 * dt_w * (glob_f5[1] - pc.rec_bndry_F0[1]) / glob_m6[0],
-            0.5 * dt_w * (glob_f5[2] - pc.rec_bndry_F0[2]) / glob_m6[0]
+            0.5 * dt_w * (glob_f6[0] - pc.rec_bndry_F0[0]) / glob_m6[0],
+            0.5 * dt_w * (glob_f6[1] - pc.rec_bndry_F0[1]) / glob_m6[0],
+            0.5 * dt_w * (glob_f6[2] - pc.rec_bndry_F0[2]) / glob_m6[0]
         };
-        const double dE_rec  = 0.5 * dt_w * (glob_f5[3] - pc.rec_bndry_Erate0);
-        const double E_pock  = std::max(1.0e-30, glob_m6[5] + glob_f5[4]);
+        const double dE_rec  = 0.5 * dt_w * (glob_f6[3] - pc.rec_bndry_Erate0);
+        const double E_pock  = std::max(1.0e-30, glob_m6[5] + glob_f6[4]);
         const double u_slack = glob_m6[4];
 
-        const bool energy_fits = std::isfinite(dE_rec) &&
+        const bool energy_fits = (glob_f6[5] == 0.0) && std::isfinite(dE_rec) &&
                                  (std::fabs(dE_rec) <= 1.0e-14 * E_pock ||
                                   (u_slack > 1.0e-30 && (u_slack + dE_rec) > 0.0 &&
                                    std::fabs(dE_rec) <= 0.15 * E_pock));

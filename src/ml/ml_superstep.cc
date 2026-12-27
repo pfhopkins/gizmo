@@ -9910,15 +9910,20 @@ void ml_superstep_before_closing_kick(void)
         g_ss_ctx.force_fresh_walk = 0;
 #endif
     };
+    const bool did_cf_rerun = (ml_ss_mp_coord::g_cf_grav_rerun_needed != 0 ||
+                               ml_ss_mp_coord::g_cf_density_rerun_needed != 0);
     cf_run_fresh_grav_if_needed();
+    /* When post-density interruption exited accel.cc BEFORE compute_stellar_feedback() and
+     * hydro_force(), retry through the FULL normal compute_hydro_densities_and_forces() path
+     * (without in_source_free_hydro_refresh) so stellar feedback and pairwise metal exchange
+     * run exactly once for the step! Reserve compute_hydro_derived_fields_source_free() strictly
+     * for post-hydro refreshes (ss_refresh_forces_for_cf_reconcile) where sources already ran. */
     for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
         ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
-        g_ss_ctx.in_source_free_hydro_refresh = 1;
-        compute_hydro_derived_fields_source_free();
-        g_ss_ctx.in_source_free_hydro_refresh = 0;
+        compute_hydro_densities_and_forces();
         cf_run_fresh_grav_if_needed();
     }
-    {
+    if(did_cf_rerun) {
         const int rem_loc = (ml_ss_mp_coord::g_cf_density_rerun_needed ||
                              ml_ss_mp_coord::g_cf_grav_rerun_needed) ? 1 : 0;
         int rem_any = 0;
