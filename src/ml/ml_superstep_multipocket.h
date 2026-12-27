@@ -4128,20 +4128,35 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     (ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_READY &&
                      pc.open_dt_phys > pc.shadow_verified_dt * (1.0 + 1.0e-9));
                 if(need_nat_shadow) {
-                    pc.shadow_pending     = true;
-                    pc.shadow_ti_beg      = (int64_t)All.Ti_Current;
-                    pc.shadow_ti_end      = (int64_t)All.Ti_Current + (1LL << b_cut);
-                    pc.shadow_b_cut       = b_cut;
-                    pc.shadow_cal_epoch   = pc.cal_epoch;
-                    pc.shadow_topo_ep     = topo_ep;
-                    pc.shadow_kin_id      = prop_kin_id;
-                    pc.shadow_th_id       = prop_th_id;
-                    pc.shadow_dt          = dt_w;
-                    pc.shadow_rel_de      = accepted_rel_de;
-                    pc.shadow_meta        = pm;
-                    pc.shadow_keys        = loc_keys;
-                    pc.shadow_open_states = loc_states;
-                    pc.shadow_m1_pred     = pc.proposed_out;
+                    std::vector<MlParticleKey> sh_keys_tmp;
+                    std::vector<MlCfMemberState> sh_states_tmp;
+                    std::vector<MlCfMemberOut> sh_pred_tmp;
+                    int sh_alloc_loc = 1;
+                    try {
+                        sh_keys_tmp   = loc_keys;
+                        sh_states_tmp = loc_states;
+                        sh_pred_tmp   = pc.proposed_out;
+                    } catch(...) {
+                        sh_alloc_loc = 0;
+                    }
+                    int sh_alloc_all = 0;
+                    MPI_Allreduce(&sh_alloc_loc, &sh_alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                    if(sh_alloc_all) {
+                        pc.shadow_pending     = true;
+                        pc.shadow_ti_beg      = (int64_t)All.Ti_Current;
+                        pc.shadow_ti_end      = (int64_t)All.Ti_Current + (1LL << b_cut);
+                        pc.shadow_b_cut       = b_cut;
+                        pc.shadow_cal_epoch   = pc.cal_epoch;
+                        pc.shadow_topo_ep     = topo_ep;
+                        pc.shadow_kin_id      = prop_kin_id;
+                        pc.shadow_th_id       = prop_th_id;
+                        pc.shadow_dt          = dt_w;
+                        pc.shadow_rel_de      = accepted_rel_de;
+                        pc.shadow_meta        = pm;
+                        pc.shadow_keys        = std::move(sh_keys_tmp);
+                        pc.shadow_open_states = std::move(sh_states_tmp);
+                        pc.shadow_m1_pred     = std::move(sh_pred_tmp);
+                    }
                     continue;
                 }
             } else {
@@ -4161,7 +4176,20 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                                     const std::vector<double> &ub_cmp,
                                                     const std::vector<double> &duc_cmp,
                                                     double &sh_err_out) -> bool {
-                    std::vector<MlCfMemberOut> ref_1x(loc_idx.size()), ref_2x(loc_idx.size());
+                    std::vector<MlCfMemberOut> ref_1x, ref_2x;
+                    int ref_alloc_loc = 1;
+                    try {
+                        ref_1x.resize(loc_idx.size());
+                        ref_2x.resize(loc_idx.size());
+                    } catch(...) {
+                        ref_alloc_loc = 0;
+                    }
+                    int ref_alloc_all = 0;
+                    MPI_Allreduce(&ref_alloc_loc, &ref_alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                    if(!ref_alloc_all) {
+                        sh_err_out = 1.0;
+                        return false;
+                    }
                     const auto t_sh0 = std::chrono::steady_clock::now();
                     const bool ok1 = ml_op_core_flow_propose_collective(
                         MPI_COMM_WORLD, /*mode=*/2, pm, dt_cmp,
@@ -4185,7 +4213,16 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     return true;
                 };
                 if(ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_SHADOW_VERIFY) {
-                    std::vector<MlCfMemberOut> m1_sh_out = pc.proposed_out;
+                    std::vector<MlCfMemberOut> m1_sh_out;
+                    int m1_cp_loc = 1;
+                    try {
+                        m1_sh_out = pc.proposed_out;
+                    } catch(...) {
+                        m1_cp_loc = 0;
+                    }
+                    int m1_cp_all = 0;
+                    MPI_Allreduce(&m1_cp_loc, &m1_cp_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                    if(!m1_cp_all) {continue;}
                     int b_sh = b_cut;
                     double dt_sh = dt_w;
                     double sh_signed_a = accepted_signed_alpha;

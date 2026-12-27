@@ -6366,11 +6366,10 @@ static inline bool ml_superstep_runtime_config_supported(void)
 #if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
     return false;
 #endif
-    if(g_ss_ctx.pot_kind == 0) {
-        /* Comoving gas runs are unconditionally excluded at O(1); pure collisionless comoving runs
-         * still reach primary's existing Mode A eligibility checks while core-flow stays non-comoving. */
-        if(All.ComovingIntegrationOn != 0 && All.TotN_gas > 0) {return false;}
-    }
+    /* Primary & CoreFlow orbital maps currently integrate physical time dt = ticks * Timebase_interval;
+     * keep cosmological comoving runs (ComovingIntegrationOn != 0, where ticks are d ln a) on native
+     * integration until cosmological drift/kick equations are owned and verified. */
+    if(All.ComovingIntegrationOn != 0) {return false;}
     return true;
 #endif
 }
@@ -9104,7 +9103,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     {
         ml_ss_mp::Stage41ConfigFlags cand_s41 = ml_ss_mp::stage41_compile_flags();
         ml_ss_mp::Stage41ConfigFlags cand_coll = cand_s41;
-        cand_coll.comoving   = false;
+        cand_coll.comoving   = (All.ComovingIntegrationOn != 0);
         cand_coll.any_wakeup = false;
         const bool coll_ok = ml_ss_mp::stage41_collisionless_allowed(cand_coll);
         cand_s41.comoving   = (All.ComovingIntegrationOn != 0);
