@@ -1721,6 +1721,7 @@ struct CfSpatialGrid {
         double cmax[3]    = {0.0, 0.0, 0.0};
         double inv_w[3]   = {1.0, 1.0, 1.0};
         double h_gas_max  = 0.0;
+        double v_max      = 0.0;
         int    parent     = -1;
         int    child_base = -1; /* -1 => leaf (particles in head..next); >=0 => SUB_NC children */
         int    head       = -1;
@@ -1773,15 +1774,20 @@ struct CfSpatialGrid {
         return n;
     }
 
-    inline double current_max_drift(void) const
+    inline double drift_for_vmax(double vm) const
     {
         const int64_t dti = (int64_t)All.Ti_Current - ti_built;
-        if(dti <= 0 || !(v_max_loc > 0.0)) {return 0.0;}
+        if(dti <= 0 || !(vm > 0.0)) {return 0.0;}
         if(All.ComovingIntegrationOn != 0) {
             const double dtd = get_drift_factor_undilated((integertime)ti_built, (integertime)All.Ti_Current);
-            return (dtd > 0.0 && std::isfinite(dtd)) ? (v_max_loc * dtd) : 0.0;
+            return (dtd > 0.0 && std::isfinite(dtd)) ? (vm * dtd) : 0.0;
         }
-        return v_max_loc * (double)dti * All.Timebase_interval;
+        return vm * (double)dti * All.Timebase_interval;
+    }
+
+    inline double current_max_drift(void) const
+    {
+        return drift_for_vmax(v_max_loc);
     }
 
     static inline double box_min_dist_sq(const double ctr[3], const double bmin[3], const double bmax[3])
@@ -1820,11 +1826,21 @@ struct CfSpatialGrid {
         }
     }
 
+    inline void propagate_v_up(int n, double vm)
+    {
+        while(n >= 0 && n < (int)nodes.size()) {
+            if(vm <= nodes[(size_t)n].v_max) {break;}
+            nodes[(size_t)n].v_max = vm;
+            n = nodes[(size_t)n].parent;
+        }
+    }
+
     inline void relink_one(int i)
     {
         if(i < 0 || i >= built_n || i >= NumPart || (int)cell.size() != built_n || (int)nodes.size() < NC) {return;}
         const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
-        if(std::isfinite(v2) && v2 > v_max_loc * v_max_loc) {v_max_loc = std::sqrt(v2);}
+        const double vm = std::isfinite(v2) ? std::sqrt(v2) : 0.0;
+        if(vm > v_max_loc) {v_max_loc = vm;}
         double hk_i = 0.0;
         if(P[i].Type == 0) {
             hk_i = (double)P[i].KernelRadius;
@@ -1834,6 +1850,7 @@ struct CfSpatialGrid {
         cf_current_pos_wrapped(i, pos_c);
         const int c_old = cell[(size_t)i];
         const int c_new = leaf_of_pos(pos_c[0], pos_c[1], pos_c[2]);
+        if(vm > 0.0) {propagate_v_up(c_new, vm);}
         if(P[i].Type == 0 && std::isfinite(hk_i) && hk_i > 0.0) {propagate_h_up(c_new, hk_i);}
         if(c_new == c_old) {return;}
         const int p = prev[(size_t)i], nx = next[(size_t)i];
@@ -1882,11 +1899,18 @@ struct CfSpatialGrid {
             h_gas_max_loc = h_gm;
             for(int a = 0; a < n_act_e; a++) {
                 const int i = ActiveParticleList[(size_t)a];
-                if(i < 0 || i >= built_n || i >= NumPart || P[i].Type != 0) {continue;}
+                if(i < 0 || i >= built_n || i >= NumPart) {continue;}
                 const int c = cell[(size_t)i];
                 if(c >= 0 && c < nnodes) {
-                    const double hk = (double)P[i].KernelRadius;
-                    if(std::isfinite(hk) && hk > nodes[(size_t)c].h_gas_max) {propagate_h_up(c, hk);}
+                    const double vx = (double)P[i].Vel[0], vy = (double)P[i].Vel[1], vz = (double)P[i].Vel[2];
+                    const double v2 = vx*vx + vy*vy + vz*vz;
+                    if(std::isfinite(v2) && v2 > nodes[(size_t)c].v_max * nodes[(size_t)c].v_max) {
+                        propagate_v_up(c, std::sqrt(v2));
+                    }
+                    if(P[i].Type == 0) {
+                        const double hk = (double)P[i].KernelRadius;
+                        if(std::isfinite(hk) && hk > nodes[(size_t)c].h_gas_max) {propagate_h_up(c, hk);}
+                    }
                 }
             }
             last_sync_step = cur_step;
@@ -1969,7 +1993,7 @@ struct CfSpatialGrid {
                         nd.inv_w[1] = (double)SUB_G / cw[1];
                         nd.inv_w[2] = (double)SUB_G / cw[2];
                         nd.parent = -1; nd.child_base = -1; nd.head = -1; nd.count = 0; nd.depth = 0;
-                        nd.h_gas_max = 0.0;
+                        nd.h_gas_max = 0.0; nd.v_max = 0.0;
                     }
                 }
             }
@@ -2016,6 +2040,9 @@ struct CfSpatialGrid {
                 if(h >= 0) {prev[(size_t)h] = i;}
                 nd.head = i;
                 nd.count++;
+                const double vx = (double)P[i].Vel[0], vy = (double)P[i].Vel[1], vz = (double)P[i].Vel[2];
+                const double v2 = vx*vx + vy*vy + vz*vz;
+                if(std::isfinite(v2) && v2 > nd.v_max * nd.v_max) {nd.v_max = std::sqrt(v2);}
                 if(P[i].Type == 0) {
                     const double hk = (double)P[i].KernelRadius;
                     if(std::isfinite(hk) && hk > nd.h_gas_max) {nd.h_gas_max = hk;}
@@ -2099,7 +2126,7 @@ struct CfSpatialGrid {
                     ch.inv_w[1] = (double)SUB_G / pcw[1];
                     ch.inv_w[2] = (double)SUB_G / pcw[2];
                     ch.parent = nid; ch.child_base = -1; ch.head = -1; ch.count = 0;
-                    ch.depth = pdepth + 1; ch.h_gas_max = 0.0;
+                    ch.depth = pdepth + 1; ch.h_gas_max = 0.0; ch.v_max = 0.0;
                 }
             }
         }
@@ -2125,6 +2152,9 @@ struct CfSpatialGrid {
             if(h >= 0) {prev[(size_t)h] = cur;}
             ch.head = cur;
             ch.count++;
+            const double vx = (double)P[cur].Vel[0], vy = (double)P[cur].Vel[1], vz = (double)P[cur].Vel[2];
+            const double v2 = vx*vx + vy*vy + vz*vz;
+            if(std::isfinite(v2) && v2 > ch.v_max * ch.v_max) {ch.v_max = std::sqrt(v2);}
             if(P[cur].Type == 0) {
                 const double hk = (double)P[cur].KernelRadius;
                 if(std::isfinite(hk) && hk > ch.h_gas_max) {ch.h_gas_max = hk;}
@@ -2134,15 +2164,16 @@ struct CfSpatialGrid {
     }
 
     template <typename Fn>
-    bool walk_node_range_until(int nid, const double ctr[3], double rad_eff,
-                               double sym_core_r, double sym_h_in, double drift_pad,
+    bool walk_node_range_until(int nid, const double ctr[3], double rad_raw,
+                               double sym_core_r, double sym_h_in,
                                bool use_sym_h, int max_visits, int &visits,
                                bool &truncated_out, Fn &&fn)
     {
         if(nodes[(size_t)nid].count <= 0 && nodes[(size_t)nid].child_base < 0) {return true;}
+        const double node_drift = drift_for_vmax(nodes[(size_t)nid].v_max);
         const double r_chk = use_sym_h
-            ? (std::max(1.5 * sym_core_r, sym_core_r + std::max(sym_h_in, nodes[(size_t)nid].h_gas_max)) + drift_pad)
-            : rad_eff;
+            ? (std::max(1.5 * sym_core_r, sym_core_r + std::max(sym_h_in, nodes[(size_t)nid].h_gas_max)) + node_drift)
+            : (rad_raw + node_drift);
         if(box_min_dist_sq(ctr, nodes[(size_t)nid].cmin, nodes[(size_t)nid].cmax) > r_chk * r_chk) {return true;}
         if(nodes[(size_t)nid].child_base < 0 && nodes[(size_t)nid].count > SPLIT_THR &&
            nodes[(size_t)nid].depth < MAX_DEPTH) {
@@ -2160,8 +2191,8 @@ struct CfSpatialGrid {
             return true;
         }
         for(int s = 0; s < SUB_NC; s++) {
-            if(!walk_node_range_until(cbase + s, ctr, rad_eff, sym_core_r, sym_h_in,
-                                      drift_pad, use_sym_h, max_visits, visits, truncated_out, fn)) {
+            if(!walk_node_range_until(cbase + s, ctr, rad_raw, sym_core_r, sym_h_in,
+                                      use_sym_h, max_visits, visits, truncated_out, fn)) {
                 return false;
             }
         }
@@ -2198,7 +2229,7 @@ struct CfSpatialGrid {
                     int ix = lo[0] + dx;
                     if(per_x) {ix = ((ix % G) + G) % G;}
                     const int nid = (iz * G + iy) * G + ix;
-                    if(!walk_node_range_until(nid, ctr, rad_eff, 0.0, 0.0, 0.0, false,
+                    if(!walk_node_range_until(nid, ctr, rad, 0.0, 0.0, false,
                                               max_visits, visits, truncated_out, fn)) {
                         return;
                     }
@@ -2208,7 +2239,7 @@ struct CfSpatialGrid {
     }
 
     /* Per-node h_gas_max symmetric hydro-reach query:
-     * Visits ONLY nodes where d_box(ctr, node) <= max(1.5*r_core, r_core + max(h_in_max, node.h_gas_max)) + drift,
+     * Visits ONLY nodes where d_box(ctr, node) <= max(1.5*r_core, r_core + max(h_in_max, node.h_gas_max)) + node_drift,
      * eliminating O(NumPart) scans when distant void cells have h_void >> h_core. */
     template <typename Fn>
     void for_each_sym_touch_until(const double ctr[3], double r_core, double h_in_max,
@@ -2241,7 +2272,7 @@ struct CfSpatialGrid {
                     int ix = lo[0] + dx;
                     if(per_x) {ix = ((ix % G) + G) % G;}
                     const int nid = (iz * G + iy) * G + ix;
-                    if(!walk_node_range_until(nid, ctr, r_glob, r_core, h_in_max, drift_pad, true,
+                    if(!walk_node_range_until(nid, ctr, r_glob, r_core, h_in_max, true,
                                               max_visits, visits, truncated_out, fn)) {
                         return;
                     }
