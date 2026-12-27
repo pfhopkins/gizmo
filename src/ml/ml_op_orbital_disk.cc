@@ -1438,8 +1438,9 @@ void ml_ss_launch_torus_probe_kernel(
     Kokkos::parallel_for("ml_ss_torus_probes",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_probes),
         KOKKOS_LAMBDA(const int idx) {
-            /* Stratified 32 x 32 grid over (ln a_eff, e_eff), including exact e = 0 and e = 1e-4! */
-            const int n_a = 32;
+            /* Stratified n_a x n_e grid (16 x 32 at 512 probes) over (ln a_eff, e_eff),
+             * with exact e = 0, e = 1e-4, and quadratically refined near-circular spacing. */
+            const int n_a = 16;
             const int n_e = (n_probes + n_a - 1) / n_a;
             const int ia  = idx % n_a;
             const int ie  = idx / n_a;
@@ -1450,8 +1451,8 @@ void ml_ss_launch_torus_probe_kernel(
             if(ie == 0)      {e_eff = 0.0;}
             else if(ie == 1) {e_eff = 1.0e-4;}
             else {
-                const double fe = (double)(ie - 1) / (double)(n_e - 1 > 1 ? n_e - 1 : 1);
-                e_eff = 0.85 * fe;
+                const double fe = (double)(ie - 1) / (double)(n_e - 2 > 1 ? n_e - 2 : 1);
+                e_eff = 0.85 * (0.25 * fe + 0.75 * fe * fe);
             }
             const double rp = a_eff * (1.0 - e_eff);
             const double ra = a_eff * (1.0 + e_eff);
