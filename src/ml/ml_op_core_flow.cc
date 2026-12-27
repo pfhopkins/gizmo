@@ -3317,11 +3317,11 @@ bool ml_op_core_flow_is_training_inflight(MPI_Comm comm, int pocket_slot)
     int busy_loc = 0, busy_glob = 0;
     MlDagSlotStatus sk{};
     if(ml_engine_dag_get_slot_status(g_cf_ctx.op_kin, pocket_slot, sk) &&
-       (sk.chain_running || sk.has_coalesced_pending)) {busy_loc = 1;}
+       ml_dag_slot_has_pending_work(sk)) {busy_loc = 1;}
     if(!busy_loc && g_cf_ctx.op_thermo >= 0) {
         MlDagSlotStatus st{};
         if(ml_engine_dag_get_slot_status(g_cf_ctx.op_thermo, pocket_slot, st) &&
-           (st.chain_running || st.has_coalesced_pending)) {busy_loc = 1;}
+           ml_dag_slot_has_pending_work(st)) {busy_loc = 1;}
     }
     MPI_Allreduce(&busy_loc, &busy_glob, 1, MPI_INT, MPI_LOR, comm);
     return (busy_glob != 0);

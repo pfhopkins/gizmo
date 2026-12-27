@@ -4506,6 +4506,16 @@ void ml_engine_dag_reset(void)
     g_dag_has_work = 0;
 }
 
+uint64_t ml_engine_alloc_request_token(void)
+{
+    for(int s = 0; s < g_gen_slots_alloc; s++) {
+        if(g_gen_slots[s].last_committed_request_token >= g_dag_next_token) {
+            g_dag_next_token = g_gen_slots[s].last_committed_request_token + 1ULL;
+        }
+    }
+    return g_dag_next_token++;
+}
+
 uint64_t ml_engine_dag_submit(int op_id, int slot_id, const MlDagRequest &req)
 {
     MlOperatorSpec spec{};
@@ -4521,7 +4531,7 @@ uint64_t ml_engine_dag_submit(int op_id, int slot_id, const MlDagRequest &req)
     if(gst_chk.slot_mode == 0) {gst_chk.slot_mode = req_mode;}
 
     MlDagSlot &ds = g_dag_slots[gslot];
-    const uint64_t tok = g_dag_next_token++;
+    const uint64_t tok = ml_engine_alloc_request_token();
     g_dag_stats.submitted++;
 
     if(ds.chain_running) {

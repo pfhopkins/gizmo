@@ -660,8 +660,9 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
     /* Phase 1 (Rank 0): build normalized training & holdout buffers WITHOUT queueing a DAG job yet! */
     if(ThisTask == 0) {
         MlDagSlotStatus dst{};
-        if(ml_engine_dag_get_slot_status(g_ml_rt_ctx.op_id, 0, dst) && dst.chain_running) {
-            /* Already training asynchronously in background -> keep current chain running */
+        if(ml_engine_dag_get_slot_status(g_ml_rt_ctx.op_id, 0, dst) &&
+           ml_dag_slot_has_pending_work(dst)) {
+            /* Already training/queued asynchronously in background -> keep current chain running */
             need_submit = 0;
             prep_ok     = 1;
             sub_ok      = 1;

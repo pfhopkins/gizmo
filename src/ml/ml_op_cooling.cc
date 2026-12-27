@@ -123,6 +123,7 @@ struct MlOpCoolingCtx {
     /* Non-blocking Engine 1 DAG state for composable super-step slot 1 */
     int                 async_ss_pending  = 0;
     uint64_t            async_ss_tgen     = 0ULL;
+    uint64_t            async_ss_dag_tok  = 0ULL;
     int64_t             async_ss_req_tok  = 0LL;
     double              async_ss_rmse_tol = 0.05;
     MlCoolNormBox       async_ss_box{};
@@ -198,18 +199,26 @@ static bool cool_build_samples_collective(MPI_Comm comm,
     /* Pass 0: gather global reference density and timestep across active/selected gas cells */
     double loc_ref[3] = {0.0, 0.0, 0.0}, glob_ref[3] = {0.0, 0.0, 0.0};
     std::vector<int> valid_cells;
-    valid_cells.reserve((size_t)std::max(1, n_cells));
-    for(int k = 0; k < n_cells; k++) {
-        const int i = cell_indices[k];
-        if(i < 0 || i >= N_gas || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
-        const double rho_p = (double)CellP[i].Density * All.cf_a3inv;
-        const double dt_i  = (dt_ref_hint > 0.0) ? dt_ref_hint : get_particle_timestep_in_physical(i, P);
-        if(!(rho_p > 0.0) || !(dt_i > 0.0) || !std::isfinite(rho_p) || !std::isfinite(dt_i)) {continue;}
-        valid_cells.push_back(i);
-        loc_ref[0] += log(rho_p);
-        loc_ref[1] += log(dt_i);
-        loc_ref[2] += 1.0;
+    int p0_loc = 1;
+    try {
+        valid_cells.reserve((size_t)std::max(1, n_cells));
+        for(int k = 0; k < n_cells; k++) {
+            const int i = cell_indices[k];
+            if(i < 0 || i >= N_gas || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+            const double rho_p = (double)CellP[i].Density * All.cf_a3inv;
+            const double dt_i  = (dt_ref_hint > 0.0) ? dt_ref_hint : get_particle_timestep_in_physical(i, P);
+            if(!(rho_p > 0.0) || !(dt_i > 0.0) || !std::isfinite(rho_p) || !std::isfinite(dt_i)) {continue;}
+            valid_cells.push_back(i);
+            loc_ref[0] += log(rho_p);
+            loc_ref[1] += log(dt_i);
+            loc_ref[2] += 1.0;
+        }
+    } catch(...) {
+        p0_loc = 0;
     }
+    int p0_all = 0;
+    MPI_Allreduce(&p0_loc, &p0_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!p0_all) {return false;}
     MPI_Allreduce(loc_ref, glob_ref, 3, MPI_DOUBLE, MPI_SUM, comm);
     if(!(glob_ref[2] >= 16.0)) {return false;}
 
@@ -221,51 +230,58 @@ static bool cool_build_samples_collective(MPI_Comm comm,
      * cover the exact same full density/temperature/metallicity manifold (~3,600 total samples). */
     int n_tasks_tr = 1;
     MPI_Comm_size(comm, &n_tasks_tr);
-    std::sort(valid_cells.begin(), valid_cells.end(), [](int a, int b) {
-        return (double)CellP[a].Density < (double)CellP[b].Density;
-    });
-    const int max_loc = std::max(48, 224 / std::max(1, n_tasks_tr));
-    const int n_vc    = (int)valid_cells.size();
-    const int stride  = (n_vc > max_loc) ? (n_vc / max_loc) : 1;
     std::vector<int> base_idx;
     std::vector<double> base_u0, base_rho_code, base_ne0, base_z, base_dt, base_duh;
     std::vector<double> base_dt_mid, base_dt_eq;
-    for(int k = 0; k < n_vc; k += stride) {
-        const int i = valid_cells[(size_t)k];
-        const double u0 = std::max(u_min, (double)CellP[i].InternalEnergy);
-        const double rho_c = std::max(1.0e-30, (double)CellP[i].Density);
-        const double ne0 = std::max(0.0, std::min(2.0, (double)CellP[i].Ne));
-#ifdef METALS
-        const double z0 = std::max(0.0, (double)P[i].Metallicity[0]);
-#else
-        const double z0 = 0.02;
-#endif
-        const double dt_i = (dt_ref_hint > 0.0) ? dt_ref_hint : std::max(1.0e-12, get_particle_timestep_in_physical(i, P));
-        const double duh  = include_unsplit_hydro ? cool_compute_unsplit_du_hydro(i, P, CellP, dt_i) : 0.0;
-        base_idx.push_back(i);
-        base_u0.push_back(u0);
-        base_rho_code.push_back(rho_c);
-        base_ne0.push_back(ne0);
-        base_z.push_back(z0);
-        base_dt.push_back(dt_i);
-        base_duh.push_back(duh);
-        base_dt_mid.push_back(0.5 * dt_i);
-        base_dt_eq.push_back(2.0 * dt_i);
-    }
-
-    const int nb_loc = (int)base_idx.size();
-    std::vector<double> mid_u((size_t)nb_loc, 0.0), mid_ne((size_t)nb_loc, 0.0);
-    std::vector<double> eq_u((size_t)nb_loc, 0.0), eq_ne((size_t)nb_loc, 0.0);
+    std::vector<double> mid_u, mid_ne, eq_u, eq_ne;
     int pre_ok = 1;
-    if(nb_loc > 0) {
-        if(!ml_cooling_eval_exact_batch(nb_loc, base_idx.data(), base_u0.data(), base_rho_code.data(),
-                                        base_dt_mid.data(), base_ne0.data(), mid_u.data(), mid_ne.data(),
-                                        nullptr, nullptr, nullptr) ||
-           !ml_cooling_eval_exact_batch(nb_loc, base_idx.data(), mid_u.data(), base_rho_code.data(),
-                                        base_dt_eq.data(), mid_ne.data(), eq_u.data(), eq_ne.data(),
-                                        nullptr, nullptr, nullptr)) {
-            pre_ok = 0;
+    try {
+        std::sort(valid_cells.begin(), valid_cells.end(), [](int a, int b) {
+            return (double)CellP[a].Density < (double)CellP[b].Density;
+        });
+        const int max_loc = std::max(48, 224 / std::max(1, n_tasks_tr));
+        const int n_vc    = (int)valid_cells.size();
+        const int stride  = (n_vc > max_loc) ? (n_vc / max_loc) : 1;
+        for(int k = 0; k < n_vc; k += stride) {
+            const int i = valid_cells[(size_t)k];
+            const double u0 = std::max(u_min, (double)CellP[i].InternalEnergy);
+            const double rho_c = std::max(1.0e-30, (double)CellP[i].Density);
+            const double ne0 = std::max(0.0, std::min(2.0, (double)CellP[i].Ne));
+#ifdef METALS
+            const double z0 = std::max(0.0, (double)P[i].Metallicity[0]);
+#else
+            const double z0 = 0.02;
+#endif
+            const double dt_i = (dt_ref_hint > 0.0) ? dt_ref_hint : std::max(1.0e-12, get_particle_timestep_in_physical(i, P));
+            const double duh  = include_unsplit_hydro ? cool_compute_unsplit_du_hydro(i, P, CellP, dt_i) : 0.0;
+            base_idx.push_back(i);
+            base_u0.push_back(u0);
+            base_rho_code.push_back(rho_c);
+            base_ne0.push_back(ne0);
+            base_z.push_back(z0);
+            base_dt.push_back(dt_i);
+            base_duh.push_back(duh);
+            base_dt_mid.push_back(0.5 * dt_i);
+            base_dt_eq.push_back(2.0 * dt_i);
         }
+
+        const int nb_loc = (int)base_idx.size();
+        mid_u.assign((size_t)nb_loc, 0.0);
+        mid_ne.assign((size_t)nb_loc, 0.0);
+        eq_u.assign((size_t)nb_loc, 0.0);
+        eq_ne.assign((size_t)nb_loc, 0.0);
+        if(nb_loc > 0) {
+            if(!ml_cooling_eval_exact_batch(nb_loc, base_idx.data(), base_u0.data(), base_rho_code.data(),
+                                            base_dt_mid.data(), base_ne0.data(), mid_u.data(), mid_ne.data(),
+                                            nullptr, nullptr, nullptr) ||
+               !ml_cooling_eval_exact_batch(nb_loc, base_idx.data(), mid_u.data(), base_rho_code.data(),
+                                            base_dt_eq.data(), mid_ne.data(), eq_u.data(), eq_ne.data(),
+                                            nullptr, nullptr, nullptr)) {
+                pre_ok = 0;
+            }
+        }
+    } catch(...) {
+        pre_ok = 0;
     }
     int pre_all = 0;
     MPI_Allreduce(&pre_ok, &pre_all, 1, MPI_INT, MPI_LAND, comm);
@@ -277,44 +293,51 @@ static bool cool_build_samples_collective(MPI_Comm comm,
      * so a single training pass spans the full multi-bin thermodynamic manifold without retrain thrashing. */
     std::vector<int> s_idx;
     std::vector<double> s_u0, s_rho_code, s_dt, s_ne0, s_z, s_duh;
-    const double h_mult[2]   = {0.25, include_unsplit_hydro ? 1.5 : 0.5};
-    const double rho_mult[3] = {0.5, 1.0, 6.0};
-    const double duh_pert[3] = {-0.10, 0.0, 0.10};
-    for(int q = 0; q < nb_loc; q++) {
-        for(int stage = 0; stage < 3; stage++) {
-            const double u_st  = (stage == 0) ? base_u0[(size_t)q] : ((stage == 1) ? mid_u[(size_t)q] : eq_u[(size_t)q]);
-            const double ne_st = (stage == 0) ? base_ne0[(size_t)q] : ((stage == 1) ? mid_ne[(size_t)q] : eq_ne[(size_t)q]);
-            for(int rm = 0; rm < 3; rm++) {
-                for(int h = 0; h < 2; h++) {
-                    const double dt_s  = h_mult[h] * base_dt[(size_t)q];
-                    double duh_s = 0.0;
-                    if(include_unsplit_hydro) {
-                        const double raw_d = h_mult[h] * base_duh[(size_t)q];
-                        if(fabs(raw_d) > 1.0e-3 * u_st) {duh_s = raw_d;}
-                        else if(u_st > 2.0 * u_min)     {duh_s = duh_pert[rm] * u_st;}
+    std::vector<double> s_u1, s_ne1;
+    int eval_ok = 1;
+    try {
+        const int nb_loc = (int)base_idx.size();
+        const double h_mult[2]   = {0.25, include_unsplit_hydro ? 1.5 : 0.5};
+        const double rho_mult[3] = {0.5, 1.0, 6.0};
+        const double duh_pert[3] = {-0.10, 0.0, 0.10};
+        for(int q = 0; q < nb_loc; q++) {
+            for(int stage = 0; stage < 3; stage++) {
+                const double u_st  = (stage == 0) ? base_u0[(size_t)q] : ((stage == 1) ? mid_u[(size_t)q] : eq_u[(size_t)q]);
+                const double ne_st = (stage == 0) ? base_ne0[(size_t)q] : ((stage == 1) ? mid_ne[(size_t)q] : eq_ne[(size_t)q]);
+                for(int rm = 0; rm < 3; rm++) {
+                    for(int h = 0; h < 2; h++) {
+                        const double dt_s  = h_mult[h] * base_dt[(size_t)q];
+                        double duh_s = 0.0;
+                        if(include_unsplit_hydro) {
+                            const double raw_d = h_mult[h] * base_duh[(size_t)q];
+                            if(fabs(raw_d) > 1.0e-3 * u_st) {duh_s = raw_d;}
+                            else if(u_st > 2.0 * u_min)     {duh_s = duh_pert[rm] * u_st;}
+                        }
+                        s_idx.push_back(base_idx[(size_t)q]);
+                        s_u0.push_back(u_st);
+                        s_rho_code.push_back(base_rho_code[(size_t)q] * rho_mult[rm]);
+                        s_dt.push_back(dt_s);
+                        s_ne0.push_back(ne_st);
+                        s_z.push_back(base_z[(size_t)q]);
+                        s_duh.push_back(duh_s);
                     }
-                    s_idx.push_back(base_idx[(size_t)q]);
-                    s_u0.push_back(u_st);
-                    s_rho_code.push_back(base_rho_code[(size_t)q] * rho_mult[rm]);
-                    s_dt.push_back(dt_s);
-                    s_ne0.push_back(ne_st);
-                    s_z.push_back(base_z[(size_t)q]);
-                    s_duh.push_back(duh_s);
                 }
             }
         }
-    }
 
-    const int ns_loc = (int)s_idx.size();
-    std::vector<double> s_u1((size_t)ns_loc, 0.0), s_ne1((size_t)ns_loc, 0.0);
-    int eval_ok = 1;
-    if(ns_loc > 0) {
-        if(!ml_cooling_eval_exact_batch(ns_loc, s_idx.data(), s_u0.data(), s_rho_code.data(),
-                                        s_dt.data(), s_ne0.data(), s_u1.data(), s_ne1.data(),
-                                        nullptr, nullptr,
-                                        include_unsplit_hydro ? s_duh.data() : nullptr)) {
-            eval_ok = 0;
+        const int ns_loc = (int)s_idx.size();
+        s_u1.assign((size_t)ns_loc, 0.0);
+        s_ne1.assign((size_t)ns_loc, 0.0);
+        if(ns_loc > 0) {
+            if(!ml_cooling_eval_exact_batch(ns_loc, s_idx.data(), s_u0.data(), s_rho_code.data(),
+                                            s_dt.data(), s_ne0.data(), s_u1.data(), s_ne1.data(),
+                                            nullptr, nullptr,
+                                            include_unsplit_hydro ? s_duh.data() : nullptr)) {
+                eval_ok = 0;
+            }
         }
+    } catch(...) {
+        eval_ok = 0;
     }
     int eval_all = 0;
     MPI_Allreduce(&eval_ok, &eval_all, 1, MPI_INT, MPI_LAND, comm);
@@ -323,35 +346,43 @@ static bool cool_build_samples_collective(MPI_Comm comm,
     /* Compute global [-1, +1] normalization box across all ranks */
     struct RawRec { double x[ML_COOL_IN_DIM]; double y0; double ne1; };
     std::vector<RawRec> raw_s;
-    raw_s.reserve((size_t)ns_loc);
     double loc_min[ML_COOL_IN_DIM], loc_max[ML_COOL_IN_DIM];
     double glob_min[ML_COOL_IN_DIM], glob_max[ML_COOL_IN_DIM];
     for(int d = 0; d < ML_COOL_IN_DIM; d++) {loc_min[d] = 1.0e30; loc_max[d] = -1.0e30;}
-
-    for(int k = 0; k < ns_loc; k++) {
-        const double xi0 = cool_u_to_xi(s_u0[(size_t)k], u_min);
-        const double xi1 = cool_u_to_xi(s_u1[(size_t)k], u_min);
-        const double u_post = std::max(u_min, s_u0[(size_t)k] + (include_unsplit_hydro ? s_duh[(size_t)k] : 0.0));
-        const double xi_post = cool_u_to_xi(u_post, u_min);
-        const double rho_p = s_rho_code[(size_t)k] * All.cf_a3inv;
-        RawRec r{};
-        r.x[0]  = log(rho_p / ref_rho);
-        r.x[1]  = xi0;
-        r.x[2]  = log((s_z[(size_t)k] + 1.0e-4) / 0.02);
-        r.x[3]  = log((s_dt[(size_t)k] + 1.0e-12) / ref_dt);
-        r.x[4]  = s_ne0[(size_t)k];
-        r.x[5]  = include_unsplit_hydro ? asinh(s_duh[(size_t)k] / std::max(u_min, s_u0[(size_t)k])) : 0.0;
-        r.y0    = xi1 - xi_post; /* pure radiative residual dxi (== 0 in slow-cooling limit) */
-        r.ne1   = std::max(0.0, std::min(1.5, s_ne1[(size_t)k]));
-        bool fin = std::isfinite(r.y0) && std::isfinite(r.ne1) && fabs(r.y0) < 20.0;
-        for(int d = 0; d < ML_COOL_IN_DIM; d++) {if(!std::isfinite(r.x[d])) {fin = false;}}
-        if(!fin) {continue;}
-        for(int d = 0; d < ML_COOL_IN_DIM; d++) {
-            if(r.x[d] < loc_min[d]) {loc_min[d] = r.x[d];}
-            if(r.x[d] > loc_max[d]) {loc_max[d] = r.x[d];}
+    int raw_ok = 1;
+    try {
+        const int ns_loc = (int)s_idx.size();
+        raw_s.reserve((size_t)ns_loc);
+        for(int k = 0; k < ns_loc; k++) {
+            const double xi0 = cool_u_to_xi(s_u0[(size_t)k], u_min);
+            const double xi1 = cool_u_to_xi(s_u1[(size_t)k], u_min);
+            const double u_post = std::max(u_min, s_u0[(size_t)k] + (include_unsplit_hydro ? s_duh[(size_t)k] : 0.0));
+            const double xi_post = cool_u_to_xi(u_post, u_min);
+            const double rho_p = s_rho_code[(size_t)k] * All.cf_a3inv;
+            RawRec r{};
+            r.x[0]  = log(rho_p / ref_rho);
+            r.x[1]  = xi0;
+            r.x[2]  = log((s_z[(size_t)k] + 1.0e-4) / 0.02);
+            r.x[3]  = log((s_dt[(size_t)k] + 1.0e-12) / ref_dt);
+            r.x[4]  = s_ne0[(size_t)k];
+            r.x[5]  = include_unsplit_hydro ? asinh(s_duh[(size_t)k] / std::max(u_min, s_u0[(size_t)k])) : 0.0;
+            r.y0    = xi1 - xi_post; /* pure radiative residual dxi (== 0 in slow-cooling limit) */
+            r.ne1   = std::max(0.0, std::min(1.5, s_ne1[(size_t)k]));
+            bool fin = std::isfinite(r.y0) && std::isfinite(r.ne1) && fabs(r.y0) < 20.0;
+            for(int d = 0; d < ML_COOL_IN_DIM; d++) {if(!std::isfinite(r.x[d])) {fin = false;}}
+            if(!fin) {continue;}
+            for(int d = 0; d < ML_COOL_IN_DIM; d++) {
+                if(r.x[d] < loc_min[d]) {loc_min[d] = r.x[d];}
+                if(r.x[d] > loc_max[d]) {loc_max[d] = r.x[d];}
+            }
+            raw_s.push_back(r);
         }
-        raw_s.push_back(r);
+    } catch(...) {
+        raw_ok = 0;
     }
+    int raw_all = 0;
+    MPI_Allreduce(&raw_ok, &raw_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!raw_all) {return false;}
 
     MPI_Allreduce(loc_min, glob_min, ML_COOL_IN_DIM, MPI_DOUBLE, MPI_MIN, comm);
     MPI_Allreduce(loc_max, glob_max, ML_COOL_IN_DIM, MPI_DOUBLE, MPI_MAX, comm);
@@ -369,27 +400,46 @@ static bool cool_build_samples_collective(MPI_Comm comm,
     box_out = box;
 
     /* Pack 9 doubles per record: [x0..x5, dxi, ne1, weight=1.0] */
-    std::vector<double> loc_s;
-    loc_s.reserve(raw_s.size() * 9u);
-    for(const RawRec &r : raw_s) {
-        for(int d = 0; d < ML_COOL_IN_DIM; d++) {
-            loc_s.push_back((r.x[d] - box.mid[d]) / box.half[d]);
-        }
-        loc_s.push_back(r.y0);
-        loc_s.push_back(r.ne1);
-        loc_s.push_back(1.0);
-    }
-
     int n_tasks = 1;
     MPI_Comm_size(comm, &n_tasks);
+    std::vector<double> loc_s;
+    std::vector<int> rcounts, rdispls;
+    int pack_ok = 1;
+    try {
+        loc_s.reserve(raw_s.size() * 9u);
+        for(const RawRec &r : raw_s) {
+            for(int d = 0; d < ML_COOL_IN_DIM; d++) {
+                loc_s.push_back((r.x[d] - box.mid[d]) / box.half[d]);
+            }
+            loc_s.push_back(r.y0);
+            loc_s.push_back(r.ne1);
+            loc_s.push_back(1.0);
+        }
+        rcounts.assign((size_t)n_tasks, 0);
+        rdispls.assign((size_t)n_tasks, 0);
+    } catch(...) {
+        pack_ok = 0;
+    }
+    int pack_all = 0;
+    MPI_Allreduce(&pack_ok, &pack_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!pack_all) {return false;}
+
     const int n_loc_d = (int)loc_s.size();
-    std::vector<int> rcounts((size_t)n_tasks, 0), rdispls((size_t)n_tasks, 0);
     MPI_Gather(&n_loc_d, 1, MPI_INT, rcounts.data(), 1, MPI_INT, 0, comm);
     int tot_d = 0;
-    if(ThisTask == 0) {
-        for(int r = 0; r < n_tasks; r++) {rdispls[(size_t)r] = tot_d; tot_d += rcounts[(size_t)r];}
+    int rcv_ok = 1;
+    try {
+        if(ThisTask == 0) {
+            for(int r = 0; r < n_tasks; r++) {rdispls[(size_t)r] = tot_d; tot_d += rcounts[(size_t)r];}
+        }
+        all_s_out.assign((size_t)(ThisTask == 0 ? std::max(1, tot_d) : 1), 0.0);
+    } catch(...) {
+        rcv_ok = 0;
     }
-    all_s_out.assign((size_t)(ThisTask == 0 ? std::max(1, tot_d) : 1), 0.0);
+    int rcv_all = 0;
+    MPI_Allreduce(&rcv_ok, &rcv_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!rcv_all) {all_s_out.clear(); return false;}
+
     MPI_Gatherv(loc_s.empty() ? nullptr : loc_s.data(), n_loc_d, MPI_DOUBLE,
                 all_s_out.data(), rcounts.data(), rdispls.data(), MPI_DOUBLE, 0, comm);
     tot_d_out = tot_d;
@@ -417,10 +467,12 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
     }
 
     int st_ok = ml_engine_set_slot_owner(g_cool_ctx.op_id, slot_id, 0) ? 1 : 0;
+    uint64_t sync_tok = 0ULL;
     if(st_ok && ThisTask == 0) {
         const int n_sam = tot_d / 9;
         const uint64_t pgen = cool_prev_gen(g_cool_ctx.op_id, slot_id);
-        const uint64_t tok  = ++g_cool_ctx.next_pub_tok;
+        sync_tok = ml_engine_alloc_request_token();
+        const uint64_t tok = sync_tok;
         MlModelMeta mm{};
         mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 5.0; mm.topology_epoch = topo_epoch;
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {mm.in_min[d] = -1.25; mm.in_max[d] = 1.25;}
@@ -477,7 +529,7 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
                 const int n_sam = tot_d / 9;
                 std::vector<int> perm((size_t)n_sam);
                 for(int k = 0; k < n_sam; k++) {perm[(size_t)k] = k;}
-                uint64_t rng_s = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n_sam ^ (g_cool_ctx.next_pub_tok << 1);
+                uint64_t rng_s = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n_sam ^ (sync_tok << 1);
                 for(int k = n_sam - 1; k > 0; k--) {
                     rng_s ^= rng_s >> 12; rng_s ^= rng_s << 25; rng_s ^= rng_s >> 27;
                     const int j = (int)((rng_s * 0x2545F4914F6CDD1DULL) % (uint64_t)(k + 1));
@@ -1057,6 +1109,7 @@ void ml_op_cooling_cancel_async(void)
     }
     g_cool_ctx.async_ss_pending  = 0;
     g_cool_ctx.async_ss_tgen     = 0ULL;
+    g_cool_ctx.async_ss_dag_tok  = 0ULL;
     g_cool_ctx.async_ss_req_tok  = 0LL;
     g_cool_ctx.async_ss_val_recs.clear();
 }
@@ -1068,7 +1121,7 @@ bool ml_op_cooling_slot1_busy_collective(MPI_Comm comm)
         (void)ml_engine_dag_cancel(g_cool_ctx.op_id, 1, 0ULL);
         MlDagSlotStatus st{};
         if(ml_engine_dag_get_slot_status(g_cool_ctx.op_id, 1, st) &&
-           (st.chain_running != 0 || st.has_coalesced_pending != 0)) {
+           ml_dag_slot_has_pending_work(st)) {
             busy = 1;
         }
     }
@@ -1101,12 +1154,13 @@ bool ml_op_cooling_submit_async_on_cells(MPI_Comm comm, uint64_t topo_epoch,
 
     int st_ok = ml_engine_set_slot_owner(g_cool_ctx.op_id, 1, 0) ? 1 : 0;
     uint64_t tgen = 0ULL;
+    uint64_t dag_tok = 0ULL;
     std::vector<double> val_recs;
     if(st_ok && ThisTask == 0) {
         try {
             const int n_sam = tot_d / 9;
             const uint64_t pgen = cool_prev_gen(g_cool_ctx.op_id, 1);
-            const uint64_t tok  = ++g_cool_ctx.next_pub_tok;
+            const uint64_t seed_tok = (uint64_t)req_tok ^ (pgen << 1);
             MlModelMeta mm{};
             mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 5.0;
             mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
@@ -1116,7 +1170,7 @@ bool ml_op_cooling_submit_async_on_cells(MPI_Comm comm, uint64_t topo_epoch,
             } else {
                 std::vector<int> perm((size_t)n_sam);
                 for(int k = 0; k < n_sam; k++) {perm[(size_t)k] = k;}
-                uint64_t rng_s = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n_sam ^ (tok << 1);
+                uint64_t rng_s = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n_sam ^ (seed_tok << 1);
                 for(int k = n_sam - 1; k > 0; k--) {
                     rng_s ^= rng_s >> 12; rng_s ^= rng_s << 25; rng_s ^= rng_s >> 27;
                     const int j = (int)((rng_s * 0x2545F4914F6CDD1DULL) % (uint64_t)(k + 1));
@@ -1137,7 +1191,7 @@ bool ml_op_cooling_submit_async_on_cells(MPI_Comm comm, uint64_t topo_epoch,
                 }
                 MlDagRequest dreq{};
                 dreq.topology_epoch = topo_epoch;
-                dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ (uint64_t)tok;
+                dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ seed_tok;
                 dreq.total_steps    = 2000;
                 dreq.quantum_steps  = 50;
                 dreq.priority       = 3.0;
@@ -1146,11 +1200,12 @@ bool ml_op_cooling_submit_async_on_cells(MPI_Comm comm, uint64_t topo_epoch,
                 dreq.n_aux          = 0u;
                 dreq.meta           = mm;
                 if(keys.size() < 32u || val_recs.size() < 9u ||
-                   !ml_engine_stage_samples_host(g_cool_ctx.op_id, 1, recs.data(), keys.data(), nullptr, (int)keys.size(), false) ||
-                   ml_engine_dag_submit(g_cool_ctx.op_id, 1, dreq) == 0ULL) {
+                   !ml_engine_stage_samples_host(g_cool_ctx.op_id, 1, recs.data(), keys.data(), nullptr, (int)keys.size(), false)) {
                     st_ok = 0;
                 } else {
-                    tgen = pgen + 1ULL;
+                    dag_tok = ml_engine_dag_submit(g_cool_ctx.op_id, 1, dreq);
+                    if(dag_tok == 0ULL) {st_ok = 0;}
+                    else {tgen = pgen + 1ULL;}
                 }
             }
         } catch(...) {
@@ -1160,6 +1215,7 @@ bool ml_op_cooling_submit_async_on_cells(MPI_Comm comm, uint64_t topo_epoch,
     int st_all = 0;
     MPI_Allreduce(&st_ok, &st_all, 1, MPI_INT, MPI_LAND, comm);
     MPI_Bcast(&tgen, 1, MPI_UINT64_T, 0, comm);
+    MPI_Bcast(&dag_tok, 1, MPI_UINT64_T, 0, comm);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     g_cool_ctx.stat_train_ms += ms;
     if(!st_all || tgen == 0ULL) {
@@ -1168,6 +1224,7 @@ bool ml_op_cooling_submit_async_on_cells(MPI_Comm comm, uint64_t topo_epoch,
     }
     g_cool_ctx.async_ss_pending  = 1;
     g_cool_ctx.async_ss_tgen     = tgen;
+    g_cool_ctx.async_ss_dag_tok  = dag_tok;
     g_cool_ctx.async_ss_req_tok  = req_tok;
     g_cool_ctx.async_ss_rmse_tol = 0.05;
     g_cool_ctx.async_ss_box      = box;
@@ -1201,7 +1258,7 @@ int ml_op_cooling_poll_certify_async(MPI_Comm comm)
         if(ThisTask == 0) {
             MlDagSlotStatus st{};
             const bool have_st = ml_engine_dag_get_slot_status(g_cool_ctx.op_id, 1, st);
-            if((have_st && (st.chain_running != 0 || st.has_coalesced_pending != 0)) ||
+            if((have_st && ml_dag_slot_has_pending_work(st, g_cool_ctx.async_ss_dag_tok)) ||
                ml_engine_has_staged_publish()) {
                 inflight = 1;
             }
@@ -1263,6 +1320,7 @@ int ml_op_cooling_poll_certify_async(MPI_Comm comm)
     g_cool_ctx.last_rmse_ne = rmse_ne;
     g_cool_ctx.async_ss_pending = 0;
     g_cool_ctx.async_ss_tgen    = 0ULL;
+    g_cool_ctx.async_ss_dag_tok = 0ULL;
     g_cool_ctx.async_ss_req_tok = 0LL;
     g_cool_ctx.async_ss_val_recs.clear();
     if(!acc_ok) {

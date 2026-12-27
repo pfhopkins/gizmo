@@ -1351,6 +1351,23 @@ struct MlDagSlotStatus
     uint64_t stage_token[ML_DAG_N_STAGES];
 };
 
+/* True if a DAG slot currently has an active, queued, or coalesced request pending.
+ * Engine 1 initializes freshly submitted chains with chain_running=0 and
+ * stage_state[ML_DAG_FREEZE]=ML_TASK_QUEUED until first dispatch; callers polling for
+ * completion MUST treat a matching queued FREEZE as pending rather than failed. */
+static inline bool ml_dag_slot_has_pending_work(const MlDagSlotStatus &st,
+                                                uint64_t expected_token = 0ULL)
+{
+    if(st.chain_running != 0 || st.has_coalesced_pending != 0) {return true;}
+    if(st.stage_state[ML_DAG_FREEZE] == ML_TASK_QUEUED) {
+        if(expected_token == 0ULL || st.stage_token[ML_DAG_FREEZE] == expected_token ||
+           st.active_token == expected_token) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct MlDagStats
 {
     long long submitted;
@@ -1363,6 +1380,10 @@ struct MlDagStats
     double    est_fixed_ms;
     double    est_step_ms;
 };
+
+/* Allocate the next strictly monotonic publication request token from Engine 1's unified
+ * sequence (shared with ml_engine_dag_submit() and reseeded above restored GML2 tokens). */
+uint64_t ml_engine_alloc_request_token(void);
 
 /* Submit or coalesce a 4-stage DAG chain for (op_id, slot_id).
  * Returns monotonic request_token (>0) on acceptance, or 0 on refusal. */
