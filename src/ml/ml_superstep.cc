@@ -7296,7 +7296,10 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
             h_mem(q, 7) = hi;
             h_mem(q, 8) = sn.is_gas ? 1.0 : 0.0;
         }
-        if(n_other > 0) {Kokkos::deep_copy(exec, d_mem, h_mem);}
+        if(n_other > 0) {
+            Kokkos::deep_copy(exec, d_mem, h_mem);
+            exec.fence();
+        }
     } catch(...) {
         alloc_loc = 0;
         d_mem = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>();

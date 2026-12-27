@@ -481,7 +481,7 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     Kokkos::View<double[16],  Kokkos::DefaultExecutionSpace>::HostMirror h_seg_sum;
     Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>::HostMirror h_seg_sub;
     Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>::HostMirror h_seg_unr, h_bad;
-    std::vector<double> all_sub_j, seg_sub_loc, seg_sub_glob;
+    std::vector<double> all_sub_j, seg_sub_loc, seg_sub_glob, rg_pts;
     int alloc_loc = 1;
     try {
         d_st       = Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace>("ml_ss_anc_st", n_alloc);
@@ -497,6 +497,7 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
         all_sub_j.assign((size_t)M_grid * 3u, 0.0);
         seg_sub_loc.assign((size_t)n_sub_seg * 3u, 0.0);
         seg_sub_glob.assign((size_t)n_sub_seg * 3u, 0.0);
+        rg_pts.assign((size_t)(M_grid + 1) * 3u, 0.0);
     } catch(...) {
         alloc_loc = 0;
     }
@@ -814,7 +815,6 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     const double h_grid = dt_w / (double)M_grid;
     double dv_grid_max = 0.0, dr_grid_chord = 0.0;
     double vg_run[3] = {0.0, 0.0, 0.0}, rg_run[3] = {0.0, 0.0, 0.0};
-    std::vector<double> rg_pts((size_t)(M_grid + 1) * 3u, 0.0);
     for(int j = 0; j < M_grid; j++) {
         for(int d = 0; d < 3; d++) {
             const double Jj = all_sub_j[(size_t)j * 3u + (size_t)d];
@@ -4080,7 +4080,8 @@ bool ml_ss_certify_stationary_anchor_knots(
     const double h_grid = dt_w / (double)M_grid;
     double dv_grid_max = 0.0, dr_grid_chord = 0.0;
     double vg_run[3] = {0.0, 0.0, 0.0}, rg_run[3] = {0.0, 0.0, 0.0};
-    std::vector<double> rg_pts((size_t)(M_grid + 1) * 3u, 0.0);
+    std::vector<double> rg_pts;
+    try {rg_pts.assign((size_t)(M_grid + 1) * 3u, 0.0);} catch(...) {return false;}
     for(int j = 0; j < M_grid; j++) {
         for(int d = 0; d < 3; d++) {
             const double Jj = glob_sub_j[(size_t)j * 3u + (size_t)d];
