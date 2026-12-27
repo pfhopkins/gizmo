@@ -4745,6 +4745,15 @@ struct GpuGravPbfsWalk {
                 const GravS3TargetIn tgt = s3_targets[p];
                 *m_in = tgt.in;
                 m_in->open.alive = tgt.alive;
+#ifdef PMGRID
+                m_in->tgt.pm.shortrange_tab = ctx.pm.shortrange_tab;
+#ifdef EVALPOTENTIAL
+                m_in->tgt.pm.shortrange_pot_tab = ctx.pm.shortrange_pot_tab;
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+                m_in->tgt.pm.shortrange_tidal_tab = ctx.pm.shortrange_tidal_tab;
+#endif
+#endif
             } else
 #endif
             {
@@ -6590,6 +6599,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
                || !donor_s3_soa.dp) {
                 prep_ok = false;
             } else {
+                donor_s3_soa.nextnode_aux_size = ctx.treeParticleSlots;
                 prep_ok = true;
                 const int n_local_ext = IMIN(Numnodestree, IMIN(desc.nnodes, desc.suns_cap - 1));
                 const struct extNODE *ext_src = ctx.Extnodes;
@@ -6992,6 +7002,7 @@ extern "C" void gpu_gravtree_s3_node_finish(void)
                     (msg.foreign_cap > 0) ? ((char *) peer_tree_raw + msg.off_foreign) : nullptr,
                     (int *) ((char *) peer_tree_raw + msg.off_nextnode),
                     &peer_soa);
+            if(soa_ok) {peer_soa.nextnode_aux_size = msg.treeParticleSlots;}
 
             struct DriftKickTableView tables_snap{};
             const bool tables_ok = soa_ok && (drift_kick_table_mirror_refresh(&tu_drift_kick_table_dev, &tables_snap, /*stop_on_oom=*/false) == 0);
