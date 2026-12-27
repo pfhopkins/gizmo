@@ -522,8 +522,7 @@ struct MlCfDevWs {
         h_work_h1     = {};
         h_kdk_pack    = {};
         h_out         = {};
-        d_out        = {};
-        cap_mem      = 0u;
+        cap_mem       = 0u;
         open_cache_valid = false;
     }
 };
@@ -1864,40 +1863,47 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
     }
     const double dE    = (E0_tot + Q_cool + W_grav_work) - E1_tot;
     const double E_ref = std::max(1.0e-30, 0.5 * (std::fabs(E0_tot) + std::fabs(E1_tot)));
-    /* Open-boundary gas pocket cross-boundary torque veto: when exterior boundary-shell gas
-     * carries a net twisting couple (even if net force F_bndry == 0!) that uniform boundary-force
-     * distribution omits, reject any pocket whose omitted boundary angular impulse exceeds L_tol! */
+    /* Open-boundary gas pocket face-resolved cross-boundary torque veto:
+     * Uses ONLY native MFM faces with strictly ONE endpoint in the pocket (zero shell-to-interior
+     * cancellation!), minus the exact torque applied by uniform boundary acceleration a_b.
+     * Fails closed if an open-boundary gas pocket lacks a face-resolved exterior torque measurement! */
     if(meta.has_gas && meta.has_bndry_collar) {
-        double Fb[3] = {0.0, 0.0, 0.0}, Mb = 0.0;
+        if(!meta.has_face_torque) {return false;}
+        double Fb[3] = {0.0, 0.0, 0.0}, Mb = 0.0, Mg = 0.0;
+        int use_bsub = 0;
         for(int i = 0; i < n; i++) {
             const auto &mi = all_mem[(size_t)i];
             if(!mi.is_gas) {continue;}
             Fb[0] += mi.mass * mi.a_hyd[0];
             Fb[1] += mi.mass * mi.a_hyd[1];
             Fb[2] += mi.mass * mi.a_hyd[2];
-            if(mi.is_bndry != 0) {Mb += mi.mass;}
+            Mg    += mi.mass;
+            if(mi.is_bndry != 0) {Mb += mi.mass; use_bsub = 1;}
         }
-        if(Mb > 1.0e-30) {
-            const double ab[3] = {Fb[0] / Mb, Fb[1] / Mb, Fb[2] / Mb};
-            double tau_res[3] = {0.0, 0.0, 0.0};
+        double tau_app[3] = {0.0, 0.0, 0.0};
+        const double Mb_eff = use_bsub ? Mb : Mg;
+        if(Mb_eff > 1.0e-30) {
+            const double ab[3] = {Fb[0] / Mb_eff, Fb[1] / Mb_eff, Fb[2] / Mb_eff};
             for(int i = 0; i < n; i++) {
                 const auto &mi = all_mem[(size_t)i];
-                if(!mi.is_gas || mi.is_bndry == 0) {continue;}
+                if(!mi.is_gas || (use_bsub && mi.is_bndry == 0)) {continue;}
                 const double rx = r0_rel[(size_t)i*3u + 0u] - dX0_m[0] / M_tot;
                 const double ry = r0_rel[(size_t)i*3u + 1u] - dX0_m[1] / M_tot;
                 const double rz = r0_rel[(size_t)i*3u + 2u] - dX0_m[2] / M_tot;
-                const double dax = mi.a_hyd[0] - ab[0];
-                const double day = mi.a_hyd[1] - ab[1];
-                const double daz = mi.a_hyd[2] - ab[2];
-                tau_res[0] += mi.mass * (ry * daz - rz * day);
-                tau_res[1] += mi.mass * (rz * dax - rx * daz);
-                tau_res[2] += mi.mass * (rx * day - ry * dax);
+                tau_app[0] += mi.mass * (ry * ab[2] - rz * ab[1]);
+                tau_app[1] += mi.mass * (rz * ab[0] - rx * ab[2]);
+                tau_app[2] += mi.mass * (rx * ab[1] - ry * ab[0]);
             }
-            const double dL_bndry_omitted = std::sqrt(tau_res[0]*tau_res[0] + tau_res[1]*tau_res[1] + tau_res[2]*tau_res[2]) * dt_w;
-            const double L_scale = std::max(L_ref, std::max(1.0e-30, meta.r_cut * std::sqrt(M_tot * E_ref)));
-            const double L_tol   = (mode == 2) ? 0.02 : 0.05;
-            if(!std::isfinite(dL_bndry_omitted) || dL_bndry_omitted > L_tol * L_scale) {return false;}
         }
+        const double tau_om[3] = {
+            meta.tau_bndry_face[0] - tau_app[0],
+            meta.tau_bndry_face[1] - tau_app[1],
+            meta.tau_bndry_face[2] - tau_app[2]
+        };
+        const double dL_bndry_omitted = std::sqrt(tau_om[0]*tau_om[0] + tau_om[1]*tau_om[1] + tau_om[2]*tau_om[2]) * dt_w;
+        const double L_scale = std::max(L_ref, std::max(1.0e-30, meta.r_cut * std::sqrt(M_tot * E_ref)));
+        const double L_tol   = (mode == 2) ? 0.02 : 0.05;
+        if(!std::isfinite(dL_bndry_omitted) || dL_bndry_omitted > L_tol * L_scale) {return false;}
     }
     const double dE_tol    = meta.has_gas ? ((mode == 2) ? 0.02 : 0.10) : ((mode == 2) ? 0.005 : 0.01);
     const double alpha_tol = (mode == 2) ? 0.05 : 0.15;
@@ -3220,7 +3226,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                     nc_o[(size_t)i].u1 = 1.0; nc_o[(size_t)i].rho1 = 1.0; nc_o[(size_t)i].ok = 1;
                 }
                 MlCfPocketMeta m_nc{};
-                m_nc.r_cut = 1.0; m_nc.G_const = 0.0; m_nc.has_gas = 1; m_nc.has_bndry_collar = 1; m_nc.u_min = 1.0e-6;
+                m_nc.r_cut = 1.0; m_nc.G_const = 0.0; m_nc.has_gas = 1; m_nc.has_bndry_collar = 1; m_nc.has_face_torque = 1; m_nc.u_min = 1.0e-6;
                 std::vector<double> r0_nc(12, 0.0), r1_nc(12, 0.0);
                 for(int i = 0; i < 4; i++) {r0_nc[(size_t)i*3u] = r1_nc[(size_t)i*3u] = px[i]; r0_nc[(size_t)i*3u+1u] = r1_nc[(size_t)i*3u+1u] = py[i];}
                 double w_nc = 0.0, dL_nc[3] = {1.0, 1.0, 1.0};
@@ -3238,21 +3244,21 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 }
             }
 
-            /* 5e. Open-boundary gas cross-boundary shear/twist torque veto check:
-             *     Equal-and-opposite tangential forces on opposite boundary-shell cells (is_bndry=1,
-             *     F_bndry == 0, E_bndry == 0, nonzero omitted boundary torque) MUST be rejected! */
+            /* 5e. Open-boundary gas face-resolved cross-boundary torque veto check:
+             *     Even when interior shell-to-interior forces cancel cell-total a_hyd to ZERO,
+             *     a nonzero exterior face-resolved couple tau_bndry_face (AND missing has_face_torque)
+             *     MUST be rejected by ml_cf_project_bounded_conservation()! */
             {
                 std::vector<MlCfMemberState> bt_m(4);
                 std::vector<MlCfMemberOut>   bt_o(4);
                 const double dt_bt = 0.05;
                 const double px[4] = { 0.8, -0.8,  0.0,  0.0};
                 const double py[4] = { 0.0,  0.0,  0.8, -0.8};
-                const double ay[4] = {20.0, -20.0, 0.0,  0.0};
                 for(int i = 0; i < 4; i++) {
                     bt_m[(size_t)i].key  = {(uint64_t)(8400 + i), 0ULL, 0ULL};
                     bt_m[(size_t)i].mass = 0.25;
                     bt_m[(size_t)i].x[0] = px[i]; bt_m[(size_t)i].x[1] = py[i]; bt_m[(size_t)i].x[2] = 0.0;
-                    bt_m[(size_t)i].a_hyd[1] = ay[i];
+                    /* Cell-total a_hyd == 0 (simulating exact shell-to-interior cancellation!) */
                     bt_m[(size_t)i].u = 1.0; bt_m[(size_t)i].rho = 1.0; bt_m[(size_t)i].h = 0.1;
                     bt_m[(size_t)i].is_gas = 1; bt_m[(size_t)i].is_bndry = 1;
                     bt_o[(size_t)i].x1[0] = px[i]; bt_o[(size_t)i].x1[1] = py[i]; bt_o[(size_t)i].x1[2] = 0.0;
@@ -3260,9 +3266,11 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 }
                 MlCfPocketMeta m_bt{};
                 m_bt.r_cut = 1.0; m_bt.G_const = 0.0; m_bt.has_gas = 1; m_bt.has_bndry_collar = 1; m_bt.u_min = 1.0e-6;
-                if(ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 1, bt_m, m_bt, dt_bt, bt_o)) {
-                    ok = 0;
-                }
+                /* Unmeasured face torque must fail closed: */
+                if(ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 1, bt_m, m_bt, dt_bt, bt_o)) {ok = 0;}
+                /* Nonzero exterior face couple despite a_hyd == 0 must also fail closed: */
+                m_bt.has_face_torque = 1; m_bt.tau_bndry_face[2] = 8.0;
+                if(ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 1, bt_m, m_bt, dt_bt, bt_o)) {ok = 0;}
             }
 
             /* 5b. Internal MFM face total-energy cancellation with unequal committed vs predicted velocities:

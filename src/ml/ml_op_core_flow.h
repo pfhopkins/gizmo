@@ -224,6 +224,8 @@ struct MlCfPocketMeta {
     int      grav_periodic = 0;               /* 1 iff gravity is also periodic (BOX_PERIODIC && !GRAVITY_NOT_PERIODIC) */
     int      has_gas          = 0;
     int      has_bndry_collar = 0; /* 1 iff exterior gas collar exists (embedded pocket); 0 iff vacuum-isolated */
+    int      has_face_torque  = 0; /* 1 iff native MFM face-resolved exterior torque tau_bndry_face was measured */
+    double   tau_bndry_face[3]= {0.0, 0.0, 0.0}; /* exact face-resolved exterior MFM torque around x_com (0 internal faces!) */
     int      use_cooling      = 0;
     int      use_rt        = 0;
 };

@@ -5340,10 +5340,12 @@ bool ml_superstep_register_operators(MPI_Comm comm)
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(!ml_op_rt_init()) {return false;}
 #endif
+#ifndef GIZMO_ML_STANDALONE_TEST
     /* Register restart-compatible ml_op_cooling_6d schema unconditionally (even in Mode 0,
      * idempotent if begrun already registered it) so Mode 1 -> Mode 0 restarts never fail GML2
      * before GMLD/GMLB retention; cooling execution stays strictly controlled by MLCoolingOpMode. */
     if(!ml_op_cooling_init()) {return false;}
+#endif
     if(!ml_op_core_flow_register_operators(comm)) {return false;}
     return (g_ss_op_pot3d >= 0 && g_ss_op_torus >= 0 &&
             g_ss_op_secular >= 0 && g_ss_op_classical >= 0 &&
@@ -5703,6 +5705,7 @@ MlCrossCutFluxView ml_superstep_get_crosscut_flux_view(void)
         v.rad_e_accum = g_ss_ctx.cc_rad_uvm;
         v.n_rad_bins  = g_ss_ctx.cc_rad_bins;
     }
+    ml_ss_mp_coord::cf_populate_crosscut_face_view(v);
 #endif
     return v;
 }
@@ -5710,6 +5713,7 @@ MlCrossCutFluxView ml_superstep_get_crosscut_flux_view(void)
 void ml_superstep_harvest_crosscut_hydro_flux(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    ml_ss_mp_coord::cf_harvest_crosscut_face_flux();
     if(!g_ss_ctx.cc_pe_uvm) {return;}
     double pe[4] = {g_ss_ctx.cc_pe_uvm[0], g_ss_ctx.cc_pe_uvm[1], g_ss_ctx.cc_pe_uvm[2], g_ss_ctx.cc_pe_uvm[3]};
     for(int q = 0; q < 4; q++) {g_ss_ctx.cc_pe_uvm[q] = 0.0;}
@@ -11498,6 +11502,7 @@ void ml_superstep_finalize(void)
     if(g_ss_ctx.cc_keys_uvm) {gizmo_gpu_free_shared(g_ss_ctx.cc_keys_uvm); g_ss_ctx.cc_keys_uvm = nullptr; g_ss_ctx.cc_keys_cap = 0; g_ss_ctx.cc_keys_cnt = 0;}
     if(g_ss_ctx.cc_pe_uvm)   {gizmo_gpu_free_shared(g_ss_ctx.cc_pe_uvm);   g_ss_ctx.cc_pe_uvm   = nullptr;}
     if(g_ss_ctx.cc_rad_uvm)  {gizmo_gpu_free_shared(g_ss_ctx.cc_rad_uvm);  g_ss_ctx.cc_rad_uvm  = nullptr; g_ss_ctx.cc_rad_bins = 0;}
+    ml_ss_mp_coord::cf_free_face_track_uvm();
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
     ml_op_rt_finalize();
 #endif
