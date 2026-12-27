@@ -70,7 +70,13 @@ static bool ml_rt_dev_ensure(T *&ptr, size_t &cap, size_t need, const char *labe
     if(ptr) {Kokkos::kokkos_free<MlRtMemSpace>(ptr); ptr = nullptr; cap = 0;}
     if(need == 0) {return true;}
     size_t ncap = (need < 64u) ? 64u : (need + (need >> 2));
-    ptr = (T *)Kokkos::kokkos_malloc<MlRtMemSpace>(label, ncap * sizeof(T));
+    try {
+        ptr = (T *)Kokkos::kokkos_malloc<MlRtMemSpace>(label, ncap * sizeof(T));
+    } catch(...) {
+        ptr = nullptr;
+        cap = 0;
+        return false;
+    }
     if(!ptr) {cap = 0; return false;}
     cap = ncap;
     return true;

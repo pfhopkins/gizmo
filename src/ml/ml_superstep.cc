@@ -8678,7 +8678,19 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
          * on GPU via Kokkos::parallel_for (< 0.2 ms, identical across 1 & N MPI ranks!) so
          * mechanical energy T + W is conserved to O(dt^3) < 0.1% on self-gravitating clouds. */
         if(g_ss_ctx.window_rt_subhydro) {
-            struct RtGravWire { double x0[3]; double x1[3]; double m; double h; double zeta; int ptype; int ags_bf; };
+#if defined(GRAVITY_SPHERICAL_SYMMETRY)
+            /* Spherical-symmetry override is not supported in RT Verlet endpoint kick: fail closed to native. */
+            rollback_pre_open_rt();
+            return;
+#else
+#ifdef PMGRID
+            extern float shortrange_table[GRAVTREE_SHORTRANGE_NTAB];
+#endif
+            struct RtGravWire {
+                double x0[3]; double x1[3]; double m; double h; double zeta;
+                double pm_asmthfac; double pm_rcut;
+                int ptype; int ags_bf;
+            };
             const int n_loc = (int)g_ss_ctx.open_props_local.size();
             int nr = 1, rk = 0;
             MPI_Comm_size(MPI_COMM_WORLD, &nr);
@@ -8704,6 +8716,21 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
                     loc_w[(size_t)k].h     = std::max(0.0, h_i);
                     loc_w[(size_t)k].zeta  = z_i;
+#ifdef PMGRID
+                    double asmth_i = (double)All.Asmth[0];
+                    double rcut_i  = (double)All.Rcut[0];
+#ifdef PM_PLACEHIGHRESREGION
+                    if(pmforce_is_particle_high_res(P[i].Type, P[i].Pos)) {
+                        asmth_i = (double)All.Asmth[1];
+                        rcut_i  = (double)All.Rcut[1];
+                    }
+#endif
+                    loc_w[(size_t)k].pm_asmthfac = grav_pm_asmthfac(asmth_i);
+                    loc_w[(size_t)k].pm_rcut     = rcut_i;
+#else
+                    loc_w[(size_t)k].pm_asmthfac = 0.0;
+                    loc_w[(size_t)k].pm_rcut     = 0.0;
+#endif
                     loc_w[(size_t)k].ptype = (int)P[i].Type;
 #if defined(ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING)
                     loc_w[(size_t)k].ags_bf = gravtree_ags_kernel_shared_bitflag(P[i].Type);
@@ -8723,22 +8750,31 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             const int n_all = tot_b / (int)sizeof(RtGravWire);
             if(n_all > 1 && n_all <= 16384) {
                 std::vector<RtGravWire> all_w;
-                Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> d_w;
-                Kokkos::View<int *[2],    Kokkos::DefaultExecutionSpace> d_wi;
-                Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_dv;
-                Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>::HostMirror h_w;
-                Kokkos::View<int *[2],    Kokkos::DefaultExecutionSpace>::HostMirror h_wi;
-                Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>::HostMirror h_dv;
+                Kokkos::View<double *[11], Kokkos::DefaultExecutionSpace> d_w;
+                Kokkos::View<int *[2],     Kokkos::DefaultExecutionSpace> d_wi;
+                Kokkos::View<double *[3],  Kokkos::DefaultExecutionSpace> d_dv;
+                Kokkos::View<double *[11], Kokkos::DefaultExecutionSpace>::HostMirror h_w;
+                Kokkos::View<int *[2],     Kokkos::DefaultExecutionSpace>::HostMirror h_wi;
+                Kokkos::View<double *[3],  Kokkos::DefaultExecutionSpace>::HostMirror h_dv;
+#ifdef PMGRID
+                Kokkos::View<float[GRAVTREE_SHORTRANGE_NTAB], Kokkos::DefaultExecutionSpace> d_srtab;
+                Kokkos::View<float[GRAVTREE_SHORTRANGE_NTAB], Kokkos::DefaultExecutionSpace>::HostMirror h_srtab;
+#endif
                 int p2_loc = 1;
                 try {
                     all_w.resize((size_t)n_all);
                     if(n_loc > 0) {
-                        d_w  = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_w", n_all);
-                        d_wi = Kokkos::View<int *[2],    Kokkos::DefaultExecutionSpace>("ml_ss_rtg_wi", n_all);
-                        d_dv = Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_dv", n_loc);
+                        d_w  = Kokkos::View<double *[11], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_w", n_all);
+                        d_wi = Kokkos::View<int *[2],     Kokkos::DefaultExecutionSpace>("ml_ss_rtg_wi", n_all);
+                        d_dv = Kokkos::View<double *[3],  Kokkos::DefaultExecutionSpace>("ml_ss_rtg_dv", n_loc);
                         h_w  = Kokkos::create_mirror_view(d_w);
                         h_wi = Kokkos::create_mirror_view(d_wi);
                         h_dv = Kokkos::create_mirror_view(d_dv);
+#ifdef PMGRID
+                        d_srtab = Kokkos::View<float[GRAVTREE_SHORTRANGE_NTAB], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_srtab");
+                        h_srtab = Kokkos::create_mirror_view(d_srtab);
+                        for(int q = 0; q < GRAVTREE_SHORTRANGE_NTAB; q++) {h_srtab(q) = shortrange_table[q];}
+#endif
                     }
                 } catch(...) {p2_loc = 0;}
                 int p2_all = 0;
@@ -8758,10 +8794,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             h_w(j, 0)  = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
                             h_w(j, 3)  = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
                             h_w(j, 6)  = all_w[(size_t)j].m;     h_w(j, 7) = all_w[(size_t)j].h;     h_w(j, 8) = all_w[(size_t)j].zeta;
+                            h_w(j, 9)  = all_w[(size_t)j].pm_asmthfac;
+                            h_w(j, 10) = all_w[(size_t)j].pm_rcut;
                             h_wi(j, 0) = all_w[(size_t)j].ptype; h_wi(j, 1) = all_w[(size_t)j].ags_bf;
                         }
                         Kokkos::deep_copy(*fg_exec_p, d_w, h_w);
                         Kokkos::deep_copy(*fg_exec_p, d_wi, h_wi);
+#ifdef PMGRID
+                        Kokkos::deep_copy(*fg_exec_p, d_srtab, h_srtab);
+#endif
                         const double G_val = All.G;
                         const double hdt = 0.5 * dt_phys;
 #ifdef BOX_PERIODIC
@@ -8777,6 +8818,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                 const double x1i = d_w(ig, 3), y1i = d_w(ig, 4), z1i = d_w(ig, 5);
                                 const double mi  = d_w(ig, 6), hi  = d_w(ig, 7), zi  = d_w(ig, 8);
                                 const int pti    = d_wi(ig, 0), bfi = d_wi(ig, 1);
+#ifdef PMGRID
+                                grav_pm_shortrange_t pm_i{};
+                                pm_i.asmthfac = d_w(ig, 9);
+                                pm_i.rcut     = d_w(ig, 10);
+                                pm_i.rcut2    = pm_i.rcut * pm_i.rcut;
+                                pm_i.shortrange_tab = d_srtab.data();
+#ifdef EVALPOTENTIAL
+                                pm_i.shortrange_pot_tab = d_srtab.data();
+#endif
+#endif
                                 double dax = 0.0, day = 0.0, daz = 0.0;
                                 for(int j = 0; j < n_all; j++) {
                                     if(j == ig) {continue;}
@@ -8794,8 +8845,25 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                     }
                                     const double r0_2 = dx0*dx0 + dy0*dy0 + dz0*dz0;
                                     const double r1_2 = dx1*dx1 + dy1*dy1 + dz1*dz1;
-                                    const double f0 = (r0_2 > 0.0) ? grav_force_pair(sqrt(r0_2), r0_2, mj, hi, hj, pti, ptj, mi, zi, zj, bfi).fac_accel : 0.0;
-                                    const double f1 = (r1_2 > 0.0) ? grav_force_pair(sqrt(r1_2), r1_2, mj, hi, hj, pti, ptj, mi, zi, zj, bfi).fac_accel : 0.0;
+                                    const double r0 = (r0_2 > 0.0) ? sqrt(r0_2) : 0.0;
+                                    const double r1 = (r1_2 > 0.0) ? sqrt(r1_2) : 0.0;
+                                    double f0 = (r0_2 > 0.0) ? grav_force_pair(r0, r0_2, mj, hi, hj, pti, ptj, mi, zi, zj, bfi).fac_accel : 0.0;
+                                    double f1 = (r1_2 > 0.0) ? grav_force_pair(r1, r1_2, mj, hi, hj, pti, ptj, mi, zi, zj, bfi).fac_accel : 0.0;
+#ifdef PMGRID
+                                    double fpot_tmp = 0.0;
+                                    if(r0_2 > 0.0) {
+                                        const int tab0 = grav_pm_shortrange_tabindex(pm_i.asmthfac, r0);
+                                        if(r0 < pm_i.rcut && grav_pm_shortrange_in_range(tab0)) {
+                                            grav_force_apply_pm_truncation(pm_i, tab0, fpot_tmp, f0);
+                                        } else {f0 = 0.0;}
+                                    }
+                                    if(r1_2 > 0.0) {
+                                        const int tab1 = grav_pm_shortrange_tabindex(pm_i.asmthfac, r1);
+                                        if(r1 < pm_i.rcut && grav_pm_shortrange_in_range(tab1)) {
+                                            grav_force_apply_pm_truncation(pm_i, tab1, fpot_tmp, f1);
+                                        } else {f1 = 0.0;}
+                                    }
+#endif
                                     dax += f1 * dx1 - f0 * dx0;
                                     day += f1 * dy1 - f0 * dy0;
                                     daz += f1 * dz1 - f0 * dz0;
@@ -8821,6 +8889,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     }
                 }
             }
+#endif /* GRAVITY_SPHERICAL_SYMMETRY */
         }
 #endif
         /* Stage 4.3: Pre-projection collective multi-group M1 RT + coupled thermochemistry solve!
@@ -13854,6 +13923,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                                                   std::vector<double> &g_sj, int &M_g_out, int &nk_out) {
                             const int M_g = ml_ss_choose_anchor_subgrid_collective(
                                 comm, exec_t, dk_p, np_t, r0_b, m_bh_t, G_t, h_bh_c, dt_c_t);
+                            if(M_g <= 0) {M_g_out = 0; nk_out = 1; g_sj.clear(); return;}
                             Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> dk_sj("ml_ss_u8e_ksj", M_g);
                             auto hk_sj = Kokkos::create_mirror_view(dk_sj);
                             Kokkos::deep_copy(exec_t, dk_sum, 0.0);
@@ -14073,6 +14143,9 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         Kokkos::deep_copy(exec_t, dk_acc, hk_acc);
                         const int M_p5 = ml_ss_choose_anchor_subgrid_collective(
                             comm, exec_t, dk_acc, 1, r0_k, m_bh_t, G_t, h_p5, dt_p5);
+                        if(M_p5 <= 0) {
+                            ok = 0;
+                        } else {
                         Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> dk_sj5("ml_ss_u8e_sj5", M_p5);
                         Kokkos::deep_copy(exec_t, dk_sum, 0.0);
                         Kokkos::deep_copy(exec_t, dk_sj5, 0.0);
@@ -14099,6 +14172,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                                 fflush(stdout);
                             }
                             ok = 0;
+                        }
                         }
                     }
 
