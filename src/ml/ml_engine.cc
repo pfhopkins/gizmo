@@ -1454,6 +1454,8 @@ static int            g_builtin_op_orbit_flow = -1;
 static int            g_builtin_op_neural_pot_compact = -1;
 } /* anonymous namespace */
 
+namespace { void ml_gml2_clear_dormant(void); }
+
 void ml_engine_reset_registry(void)
 {
     g_num_operators = 0;
@@ -1463,6 +1465,7 @@ void ml_engine_reset_registry(void)
     g_builtin_op_neural_pot_compact = -1;
     g_stat_gen_published = 0;
     memset(g_op_registry, 0, sizeof(g_op_registry));
+    ml_gml2_clear_dormant();
 }
 
 int ml_engine_num_operators(void)
@@ -5870,6 +5873,28 @@ struct MlGml2StagedRecord
 
 static int                            g_gml2_staged_mode = 0; /* 0=none, 1=legacy_eof, 2=valid_gml2, -1=corrupt */
 static std::vector<MlGml2StagedRecord> g_gml2_staged_records;
+/* Host-only retention of validated GML2 records belonging to known optional superstep/cooling/RT/CoreFlow
+ * operators that are dormant (not registered) in e.g. a native Mode 0 restart -> 0 extra HBM slots! */
+static std::vector<MlGml2StagedRecord> g_gml2_dormant_records;
+static constexpr int                   GML2_DORMANT_SENTINEL = -1000000;
+
+void ml_gml2_clear_dormant(void)
+{
+    g_gml2_dormant_records.clear();
+}
+
+static bool ml_gml2_is_known_optional_op(const char *name)
+{
+    if(!name) {return false;}
+    static const char *const kOptOps[] = {
+        "ss_pot_3d", "ss_torus_map", "ss_secular_3d", "ss_classical_field",
+        "ss_mp_thermo_3d", "ml_op_cooling_6d", "ml_op_rt_macro", "cf_kin_3d", "cf_thermo_3d"
+    };
+    for(const char *k : kOptOps) {
+        if(strcmp(name, k) == 0) {return true;}
+    }
+    return false;
+}
 
 static bool ml_fwrite_hashed(const void *ptr, size_t n_bytes, FILE *fd, uint64_t &h)
 {
@@ -5979,6 +6004,19 @@ bool ml_engine_save_gml2(FILE *fd)
                 recs.push_back(std::move(rec));
             }
         }
+    }
+    /* Re-emit validated dormant optional-operator records (e.g. from Mode 1 -> Mode 0 restart)
+     * so Mode 1 -> Mode 0 -> Mode 1 preserves trained weights bit-identically with 0 Mode 0 HBM! */
+    for(const auto &drec : g_gml2_dormant_records) {
+        bool already_live = false;
+        for(const auto &lrec : recs) {
+            if(lrec.head.slot_id == drec.head.slot_id &&
+               strncmp(lrec.head.op_name, drec.head.op_name, sizeof(lrec.head.op_name)) == 0) {
+                already_live = true;
+                break;
+            }
+        }
+        if(!already_live) {recs.push_back(drec);}
     }
 
     MlGml2Header hdr{{'G', 'M', 'L', '2'}, 2u, (uint32_t)recs.size(), 0u};
@@ -6143,16 +6181,16 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
     MPI_Bcast(&ref_digest, 1, MPI_UINT64_T, 0, comm);
 
     int local_ok = (digest == ref_digest) ? 1 : 0;
-    if(local_ok && !g_gml2_staged_records.empty()) {
-        if(!g_gen_pools_alloc && !ml_engine_alloc_generic_pools()) {local_ok = 0;}
-    }
 
     int my_rank = 0, n_ranks = 1;
     MPI_Comm_rank(comm, &my_rank);
     MPI_Comm_size(comm, &n_ranks);
 
-    /* Verify every staged record matches a registered operator, valid owner_rank, & consistent opt_n_params */
+    /* Verify every staged record matches a registered operator (or a validated dormant optional
+     * operator when e.g. restarting Mode 1 -> Mode 0 with 0 extra device slots!), valid owner_rank,
+     * and consistent opt_n_params. Allocate generic device pools ONLY if at least one live slot restores! */
     std::vector<int> resolved_gslots;
+    bool need_device_pools = false;
     if(local_ok) {
         resolved_gslots.reserve(g_gml2_staged_records.size());
         const int n_ops = ml_engine_num_operators();
@@ -6161,53 +6199,67 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
             if(rec.head.has_opt_state && rec.head.opt_n_params != rec.arch.n_params) {local_ok = 0; break;}
             int found_gslot = -1;
             int retired_gslot = -1;
+            bool name_registered = false;
             for(int op = 0; op < n_ops; op++) {
                 MlOperatorSpec sp{};
                 if(ml_engine_get_operator_spec(op, sp) &&
-                   strncmp(sp.name, rec.head.op_name, sizeof(sp.name)) == 0 &&
-                   rec.head.slot_id >= 0 && rec.head.slot_id < sp.n_slots) {
-                    if(ml_arch_equal(sp.arch, rec.arch)) {
-                        found_gslot = sp.slot_base + rec.head.slot_id;
-                        break;
-                    }
-                    /* Legacy ml_op_rt_macro schema migration: retire published 14->28->28->1 (n_aux=0)
-                     * record cleanly so RT starts cold on 12->24->24->1 (n_aux=32) while all other
-                     * valid GML2 records restore intact. Any other arch mismatch still fails closed. */
-                    if(strncmp(rec.head.op_name, "ml_op_rt_macro", sizeof(rec.head.op_name)) == 0 &&
-                       rec.head.slot_id == 0) {
-                        MlArchSpec legacy_rt{};
-                        legacy_rt.in_dim          = 14;
-                        legacy_rt.raw_out_dim     = 1;
-                        legacy_rt.val_target_dim  = 1;
-                        legacy_rt.grad_target_dim = 0;
-                        legacy_rt.head_kind       = ML_HEAD_VECTOR;
-                        legacy_rt.n_layers        = 3;
-                        legacy_rt.n_aux           = 0;
-                        legacy_rt.layers[0]       = {ML_LAYER_DENSE, 14, 28, ML_ACT_TANH,   0, 0, 0, 0};
-                        legacy_rt.layers[1]       = {ML_LAYER_DENSE, 28, 28, ML_ACT_TANH,   0, 0, 0, 0};
-                        legacy_rt.layers[2]       = {ML_LAYER_DENSE, 28,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
-                        if(ml_arch_finalize(legacy_rt, false) && ml_arch_equal(legacy_rt, rec.arch)) {
-                            retired_gslot = sp.slot_base + rec.head.slot_id;
+                   strncmp(sp.name, rec.head.op_name, sizeof(sp.name)) == 0) {
+                    name_registered = true;
+                    if(rec.head.slot_id >= 0 && rec.head.slot_id < sp.n_slots) {
+                        if(ml_arch_equal(sp.arch, rec.arch)) {
+                            found_gslot = sp.slot_base + rec.head.slot_id;
                             break;
+                        }
+                        /* Legacy ml_op_rt_macro schema migration: retire published 14->28->28->1 (n_aux=0)
+                         * record cleanly so RT starts cold on 12->24->24->1 (n_aux=32) while all other
+                         * valid GML2 records restore intact. Any other arch mismatch still fails closed. */
+                        if(strncmp(rec.head.op_name, "ml_op_rt_macro", sizeof(rec.head.op_name)) == 0 &&
+                           rec.head.slot_id == 0) {
+                            MlArchSpec legacy_rt{};
+                            legacy_rt.in_dim          = 14;
+                            legacy_rt.raw_out_dim     = 1;
+                            legacy_rt.val_target_dim  = 1;
+                            legacy_rt.grad_target_dim = 0;
+                            legacy_rt.head_kind       = ML_HEAD_VECTOR;
+                            legacy_rt.n_layers        = 3;
+                            legacy_rt.n_aux           = 0;
+                            legacy_rt.layers[0]       = {ML_LAYER_DENSE, 14, 28, ML_ACT_TANH,   0, 0, 0, 0};
+                            legacy_rt.layers[1]       = {ML_LAYER_DENSE, 28, 28, ML_ACT_TANH,   0, 0, 0, 0};
+                            legacy_rt.layers[2]       = {ML_LAYER_DENSE, 28,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
+                            if(ml_arch_finalize(legacy_rt, false) && ml_arch_equal(legacy_rt, rec.arch)) {
+                                retired_gslot = sp.slot_base + rec.head.slot_id;
+                                break;
+                            }
                         }
                     }
                 }
             }
-            if(retired_gslot >= 0 && retired_gslot < g_gen_slots_alloc) {
-                if(g_gen_slots[retired_gslot].slot_mode == 2 || g_gen_slots[retired_gslot].local_priv_valid) {
-                    local_ok = 0;
-                    break;
-                }
+            if(!name_registered && ml_gml2_is_known_optional_op(rec.head.op_name)) {
+                resolved_gslots.push_back(GML2_DORMANT_SENTINEL);
+                continue;
+            }
+            if(retired_gslot >= 0) {
+                need_device_pools = true;
                 resolved_gslots.push_back(-(retired_gslot + 1)); /* sentinel for collective legacy retirement */
                 continue;
             }
-            if(found_gslot < 0 || found_gslot >= g_gen_slots_alloc) {local_ok = 0; break;}
-            /* Enforce slot-mode exclusivity: never restore a collective GML2 record into a private-bound slot! */
-            if(g_gen_slots[found_gslot].slot_mode == 2 || g_gen_slots[found_gslot].local_priv_valid) {
-                local_ok = 0;
-                break;
-            }
+            if(found_gslot < 0) {local_ok = 0; break;}
+            need_device_pools = true;
             resolved_gslots.push_back(found_gslot);
+        }
+        if(local_ok && need_device_pools) {
+            if(!g_gen_pools_alloc && !ml_engine_alloc_generic_pools()) {local_ok = 0;}
+            if(local_ok) {
+                for(int gs : resolved_gslots) {
+                    if(gs == GML2_DORMANT_SENTINEL) {continue;}
+                    const int chk = (gs < 0) ? -(gs + 1) : gs;
+                    if(chk < 0 || chk >= g_gen_slots_alloc ||
+                       g_gen_slots[chk].slot_mode == 2 || g_gen_slots[chk].local_priv_valid) {
+                        local_ok = 0;
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -6224,12 +6276,12 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
     ml_clear_staged_candidates();
 
     int h2d_ok = 1;
-    if(!g_gml2_staged_records.empty()) {
+    if(need_device_pools && !g_gml2_staged_records.empty()) {
         const ExecSpace &exec = *g_train_space;
         for(size_t i = 0; i < g_gml2_staged_records.size() && h2d_ok; i++) {
             const auto &rec = g_gml2_staged_records[i];
             const int gslot = resolved_gslots[i];
-            if(gslot < 0) {continue;} /* retired legacy record: start operator cold */
+            if(gslot < 0) {continue;} /* dormant optional or retired legacy record: no device copy */
             const int dst_buf = 0;
             const int p_off = (gslot * ML_SLOT_BUFFERS + dst_buf) * ML_MAX_EXPORT_PARAMS;
             const int a_off = (gslot * ML_SLOT_BUFFERS + dst_buf) * ML_MAX_AUX_PER_MODEL;
@@ -6283,10 +6335,18 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
     int all_h2d_ok = 0;
     MPI_Allreduce(&h2d_ok, &all_h2d_ok, 1, MPI_INT, MPI_MIN, comm);
     if(all_h2d_ok == 1) {
+        g_gml2_dormant_records.clear();
         uint64_t max_tok = 0ULL;
         for(size_t i = 0; i < g_gml2_staged_records.size(); i++) {
             const auto &rec = g_gml2_staged_records[i];
             const int gslot = resolved_gslots[i];
+            if(gslot == GML2_DORMANT_SENTINEL) {
+                if(rec.head.last_committed_request_token > max_tok) {
+                    max_tok = rec.head.last_committed_request_token;
+                }
+                g_gml2_dormant_records.push_back(rec);
+                continue;
+            }
             if(gslot < 0) {
                 /* Collectively retire legacy migrated slot so operator starts cleanly cold. */
                 const int rslot = -(gslot + 1);

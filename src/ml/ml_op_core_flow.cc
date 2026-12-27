@@ -274,8 +274,10 @@ KOKKOS_INLINE_FUNCTION void ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     double S_star = 0.0, P_star = 0.5 * (Pi + Pj);
     if(fabs(denom) > 1.0e-30) {
         S_star = (Pj - Pi + ri * vL * (SL - vL) - rj * vR * (SR - vR)) / denom;
-        const double PL_s = Pi + ri * (SL - vL) * (vL - S_star);
-        const double PR_s = Pj + rj * (SR - vR) * (vR - S_star);
+        /* Exact Toro Eq. 10.36 / GIZMO reimann.h:433 Rankine-Hugoniot star pressure:
+         * P* = P_L + rho_L * (S_L - v_L) * (S* - v_L) == P_R + rho_R * (S_R - v_R) * (S* - v_R). */
+        const double PL_s = Pi + ri * (SL - vL) * (S_star - vL);
+        const double PR_s = Pj + rj * (SR - vR) * (S_star - vR);
         P_star = 0.5 * (PL_s + PR_s);
     }
     if(!(P_star > 0.0)) {P_star = 0.0;}
@@ -978,9 +980,20 @@ static bool ml_cf_gather_members_sorted(MPI_Comm comm,
     MPI_Comm_size(comm, &n_ranks);
     MPI_Comm_rank(comm, &my_rank);
 
-    std::vector<int> counts((size_t)n_ranks, 0);
+    std::vector<int> counts;
+    std::vector<int> displs;
+    int loc_prep_ok = 1;
+    try {
+        counts.assign((size_t)n_ranks, 0);
+        displs.assign((size_t)n_ranks, 0);
+    } catch(...) {
+        loc_prep_ok = 0;
+    }
+    int all_prep_ok = 0;
+    MPI_Allreduce(&loc_prep_ok, &all_prep_ok, 1, MPI_INT, MPI_LAND, comm);
+    if(!all_prep_ok) {return false;}
+
     MPI_Allgather(&n_loc, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
-    std::vector<int> displs((size_t)n_ranks, 0);
     int n_tot = 0;
     for(int r = 0; r < n_ranks; r++) {
         displs[(size_t)r] = n_tot;
@@ -988,25 +1001,41 @@ static bool ml_cf_gather_members_sorted(MPI_Comm comm,
     }
     if(n_tot <= 0 || n_tot > ML_CF_MAX_MEMBERS) {return false;}
 
-    std::vector<int> bcounts((size_t)n_ranks), bdispls((size_t)n_ranks);
-    for(int r = 0; r < n_ranks; r++) {
-        bcounts[(size_t)r] = counts[(size_t)r] * (int)sizeof(MlCfMemberState);
-        bdispls[(size_t)r] = displs[(size_t)r] * (int)sizeof(MlCfMemberState);
-    }
-    std::vector<MlCfMemberState> raw_all((size_t)n_tot);
-    MPI_Allgatherv(loc_mem, n_loc * (int)sizeof(MlCfMemberState), MPI_BYTE,
-                   raw_all.data(), bcounts.data(), bdispls.data(), MPI_BYTE, comm);
-
     int has_ub_loc = (loc_u_base != nullptr) ? 1 : 0, has_ub_any = 0;
     MPI_Allreduce(&has_ub_loc, &has_ub_any, 1, MPI_INT, MPI_LOR, comm);
-    std::vector<double> raw_ub((size_t)n_tot, -1.0), raw_duc((size_t)n_tot, 0.0);
-    if(has_ub_any) {
-        std::vector<double> loc_ub_buf((size_t)std::max(1, n_loc), -1.0);
-        std::vector<double> loc_du_buf((size_t)std::max(1, n_loc), 0.0);
-        for(int k = 0; k < n_loc; k++) {
-            loc_ub_buf[(size_t)k] = loc_u_base ? loc_u_base[k] : -1.0;
-            loc_du_buf[(size_t)k] = loc_duc    ? loc_duc[k]    : 0.0;
+
+    std::vector<int> bcounts, bdispls;
+    std::vector<MlCfMemberState> raw_all;
+    std::vector<double> raw_ub, raw_duc, loc_ub_buf, loc_du_buf;
+    int loc_alloc_ok = 1;
+    try {
+        bcounts.resize((size_t)n_ranks);
+        bdispls.resize((size_t)n_ranks);
+        for(int r = 0; r < n_ranks; r++) {
+            bcounts[(size_t)r] = counts[(size_t)r] * (int)sizeof(MlCfMemberState);
+            bdispls[(size_t)r] = displs[(size_t)r] * (int)sizeof(MlCfMemberState);
         }
+        raw_all.resize((size_t)n_tot);
+        raw_ub.assign((size_t)n_tot, -1.0);
+        raw_duc.assign((size_t)n_tot, 0.0);
+        if(has_ub_any) {
+            loc_ub_buf.assign((size_t)std::max(1, n_loc), -1.0);
+            loc_du_buf.assign((size_t)std::max(1, n_loc), 0.0);
+            for(int k = 0; k < n_loc; k++) {
+                loc_ub_buf[(size_t)k] = loc_u_base ? loc_u_base[k] : -1.0;
+                loc_du_buf[(size_t)k] = loc_duc    ? loc_duc[k]    : 0.0;
+            }
+        }
+    } catch(...) {
+        loc_alloc_ok = 0;
+    }
+    int all_alloc_ok = 0;
+    MPI_Allreduce(&loc_alloc_ok, &all_alloc_ok, 1, MPI_INT, MPI_LAND, comm);
+    if(!all_alloc_ok) {return false;}
+
+    MPI_Allgatherv(loc_mem, n_loc * (int)sizeof(MlCfMemberState), MPI_BYTE,
+                   raw_all.data(), bcounts.data(), bdispls.data(), MPI_BYTE, comm);
+    if(has_ub_any) {
         MPI_Allgatherv(loc_ub_buf.data(), n_loc, MPI_DOUBLE, raw_ub.data(), counts.data(), displs.data(), MPI_DOUBLE, comm);
         MPI_Allgatherv(loc_du_buf.data(), n_loc, MPI_DOUBLE, raw_duc.data(), counts.data(), displs.data(), MPI_DOUBLE, comm);
     }
@@ -2654,19 +2683,26 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
         return false;
     }
     const int n_all = (int)all_mem.size();
-    int ws_ok = g_cf_ctx.ws.ensure((size_t)n_all) ? 1 : 0, ws_all = 0;
+    /* Collectively guard workspace ensure, host spatial-hash grid build, and device upload so a
+     * rank-local std::bad_alloc NEVER exits early and strands MPI peers on later reductions! */
+    MlCfGridParams gp{};
+    int ws_ok = 0;
+    try {
+        if(g_cf_ctx.ws.ensure((size_t)n_all)) {
+            gp = ml_cf_build_grid_and_upload(g_cf_ctx.ws, all_mem, meta);
+            auto h_ub = g_cf_ctx.ws.h_u_base;
+            auto h_du = g_cf_ctx.ws.h_duc;
+            for(int i = 0; i < n_all; i++) {h_ub(i) = all_ub[(size_t)i]; h_du(i) = all_duc[(size_t)i];}
+            Kokkos::deep_copy(g_cf_ctx.ws.d_u_base, h_ub);
+            Kokkos::deep_copy(g_cf_ctx.ws.d_duc, h_du);
+            ws_ok = 1;
+        }
+    } catch(...) {
+        ws_ok = 0;
+    }
+    int ws_all = 0;
     MPI_Allreduce(&ws_ok, &ws_all, 1, MPI_INT, MPI_LAND, comm);
     if(!ws_all) {return false;}
-
-    /* Upload opening state + cooling baseline + spatial hash grid (zero post-check mirror allocs!) */
-    const MlCfGridParams gp = ml_cf_build_grid_and_upload(g_cf_ctx.ws, all_mem, meta);
-    {
-        auto h_ub = g_cf_ctx.ws.h_u_base;
-        auto h_du = g_cf_ctx.ws.h_duc;
-        for(int i = 0; i < n_all; i++) {h_ub(i) = all_ub[(size_t)i]; h_du(i) = all_duc[(size_t)i];}
-        Kokkos::deep_copy(g_cf_ctx.ws.d_u_base, h_ub);
-        Kokkos::deep_copy(g_cf_ctx.ws.d_duc, h_du);
-    }
 
     if(mode == 2) {
         /* Classical local core KDK sub-stepper (compute dt_min_loc on host directly from all_mem) */
@@ -3578,7 +3614,10 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 const double dK_dt  = mi_t*(vi_t[0]*aix + vi_t[1]*aiy + vi_t[2]*aiz)
                                     + mj_t*(vj_t[0]*ajx + vj_t[1]*ajy + vj_t[2]*ajz);
                 const double dU_dt  = mi_t*dui + mj_t*duj;
-                if(!(aix < 0.0) || !(ajx > 0.0) || !(dU_dt > 0.0) || !(dlnri + dlnrj > 0.0) ||
+                /* Verify exact HLLC Rankine-Hugoniot shock star pressure P* > max(Pi, Pj) under compression! */
+                const double P_star_eff = -(mi_t * aix) / Ax_t;
+                if(!(P_star_eff > std::max(Pi_t, Pj_t)) || !(aix < 0.0) || !(ajx > 0.0) ||
+                   !(dU_dt > 0.0) || !(dlnri + dlnrj > 0.0) ||
                    dp_err > 1.0e-13 || std::fabs(dK_dt + dU_dt) > 1.0e-13 * std::fabs(dU_dt)) {
                     ok = 0;
                 }

@@ -404,7 +404,10 @@ void begrun(void)
 #endif
 #ifdef ML_SUPERSTEP
   ml_superstep_set_params(g_ml_superstep_mode_param, g_ml_superstep_max_jump_param);
-  if(!ml_superstep_register_operators(MPI_COMM_WORLD))
+  /* Only register live ML_SUPERSTEP/CoreFlow/Cooling/RT operator slots when MLSuperstepMode != 0
+   * so native Mode 0 runs (including with GRAVITY_DEEP_ORBIT) pay ZERO extra Engine 1 pool slots;
+   * Engine 1 GML2 host-retains dormant checkpoint records cleanly across Mode 1 -> Mode 0 -> Mode 1. */
+  if(g_ml_superstep_mode_param != 0 && !ml_superstep_register_operators(MPI_COMM_WORLD))
     {
       gizmo_request_controlled_stop(7888, "begrun: failed to register ML_SUPERSTEP operators",
                                     __FILE__, __LINE__, __FUNCTION__);
