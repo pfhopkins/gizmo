@@ -1172,18 +1172,26 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         bool any_mhd_nz = false;
         for(int q = 0; q < 4; q++) {
             rec_mhd_glob_apply[q] = glob_rm[q];
-            if(!std::isfinite(glob_rm[q])) {return false;}
+            if(!std::isfinite(glob_rm[q])) {
+                if(ThisTask == 0) {printf("ML_SS_PROJ_FAIL reason=rec_mhd_nonfinite\n"); fflush(stdout);}
+                return false;
+            }
             if(glob_rm[q] != 0.0) {any_mhd_nz = true;}
         }
         rec_v_gas_glob = glob_rm[4];
         if(!std::isfinite(rec_v_gas_glob) || (any_mhd_nz && !(rec_v_gas_glob > 0.0))) {
             /* Refuse nonzero magnetic/cleaning recovery ledger when no finite positive gas volume remains. */
+            if(ThisTask == 0) {printf("ML_SS_PROJ_FAIL reason=rec_mhd_no_gas_volume\n"); fflush(stdout);}
             return false;
         }
         const double de_rec_mhd = ml_op_mhd_compute_crosscut_demag_collective(
             MPI_COMM_WORLD, rec_gas_idx.empty() ? nullptr : rec_gas_idx.data(),
             (int)rec_gas_idx.size(), nullptr, rec_mhd_glob_apply, rec_v_gas_glob);
-        if(std::isfinite(de_rec_mhd)) {e_work_eff -= de_rec_mhd;}
+        if(!std::isfinite(de_rec_mhd)) {
+            if(ThisTask == 0) {printf("ML_SS_PROJ_FAIL reason=rec_mhd_demag_nonfinite\n"); fflush(stdout);}
+            return false;
+        }
+        e_work_eff -= de_rec_mhd;
     }
 #endif
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)

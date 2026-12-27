@@ -4788,23 +4788,30 @@ static void cf_close_due_windows(void)
                 return std::min((double)All.MaxKernelRadius, hs * max_fac);
             };
             if(glob_ienv[0] >= 0.0) {
-                for(int j : ActiveParticleList) {
-                    if(j < 0 || j >= NumPart || !(P[j].Mass > 0.0)) {continue;}
-                    if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {continue;}
-                    if(P[j].Type != 0 && !density_isactive(j)) {continue;}
-                    double pj[3];
-                    cf_current_pos(j, pj);
-                    const double rj = cf_wrapped_dist(pj, xc1);
-                    bool h_bad = false;
-                    double hj_base = 0.0;
-                    if(P[j].Type == 0) {
-                        hj_base = cf_ext_gas_h_cur(j, h_bad);
-                    } else {
-                        const double h_ng = (double)P[j].KernelRadius;
-                        if(!std::isfinite(h_ng) || h_ng < 0.0) {h_bad = true;} else {hj_base = h_ng;}
+                /* Walk the closing tick's active time bins directly: cf_close_due_windows() runs
+                 * right after find_next_sync_point_and_drift() BEFORE make_list_of_active_particles(),
+                 * so ActiveParticleList still holds the previous tick's active set while TimeBinActive[]
+                 * and FirstInTimeBin[]/NextInTimeBin[] hold the closing tick's exact active particles. */
+                for(int b = 0; b < TIMEBINS && !loc_ic; b++) {
+                    if(!TimeBinActive[b]) {continue;}
+                    for(int j = FirstInTimeBin[b]; j >= 0; j = NextInTimeBin[j]) {
+                        if(j < 0 || j >= NumPart || !(P[j].Mass > 0.0)) {continue;}
+                        if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {continue;}
+                        if(P[j].Type != 0 && !density_isactive(j)) {continue;}
+                        double pj[3];
+                        cf_current_pos(j, pj);
+                        const double rj = cf_wrapped_dist(pj, xc1);
+                        bool h_bad = false;
+                        double hj_base = 0.0;
+                        if(P[j].Type == 0) {
+                            hj_base = cf_ext_gas_h_cur(j, h_bad);
+                        } else {
+                            const double h_ng = (double)P[j].KernelRadius;
+                            if(!std::isfinite(h_ng) || h_ng < 0.0) {h_bad = true;} else {hj_base = h_ng;}
+                        }
+                        if(h_bad || !std::isfinite(rj) || !std::isfinite(hj_base) ||
+                           rj <= glob_ienv[0] + std::max(2.0 * hj_base, glob_ienv[1])) {loc_ic = 1; break;}
                     }
-                    if(h_bad || !std::isfinite(rj) || !std::isfinite(hj_base) ||
-                       rj <= glob_ienv[0] + std::max(2.0 * hj_base, glob_ienv[1])) {loc_ic = 1; break;}
                 }
                 /* Also check inactive exterior gas cells in local spatial grid against interior members
                  * (native symmetric reach max(h_j, h_int)). Require strictly valid grid coverage (matching
@@ -4818,7 +4825,7 @@ static void cf_close_due_windows(void)
                         /* Certified across ticks via aggregate_radius_bound(h_max, divv_max, dt_undilated)
                          * with All.MinKernelRadius floor in r_glob & every octree node, plus per-cell pending drift. */
                         const int close_visit_cap = cf_allow_full_grid_rebuild()
-                                                        ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
+                                                        ? 0 : (int)std::min<long long>(100000000LL, std::max<long long>(4096LL, 16LL * (long long)std::max(0, NumForceUpdateAtSyncPoint)));
                         bool close_trunc = false;
                         g_cf_spatial_grid.for_each_sym_touch_until(xc1, glob_ienv[0], glob_ienv[1], close_visit_cap, close_trunc, [&](int j) -> bool {
                             if(j < 0 || j >= NumPart || P[j].Type != 0 || !(P[j].Mass > 0.0)) {return true;}
