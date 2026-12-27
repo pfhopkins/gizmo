@@ -356,8 +356,8 @@ KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_ags_dev(double r2, double hi_
  * in the moving face frame v_f = 0.5*(v_i+v_j). In full GIZMO builds, dispatches directly
  * through native src/hydro/reimann.h Riemann_solver<false>() (supporting HYDRO_REPLACE_RIEMANN_KT,
  * HLLC, KT fallback, exact Riemann fallback, 1st-order cell-centered retry, zero-velocity
- * retry, and the native MFM entropic face switch matching hydro_core_meshless_functions.h:922-1180
- * bit-for-bit!). Geometric cell-volume density evolution uses the moving MFM face speed
+ * retry, and a symmetric pair-once MFM entropic face switch using cnum_i^2 + cnum_j^2,
+ * closely mirroring hydro_core_meshless_functions.h:922-1180). Geometric cell-volume density evolution uses the moving MFM face speed
  * v_f = 0.5*(v_i+v_j) directly (never Fluxes.p/P_M, so KT enthalpy diffusion cannot induce
  * spurious density drift at stationary contacts!). Returns false if all Riemann attempts still
  * fail to yield positive finite pressure so the caller rejects the entire proposal collectively. */
@@ -393,12 +393,12 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
 #ifndef EOS_GENERAL
     (void)ui_cell; (void)uj_cell; (void)ui_f; (void)uj_f; (void)csi_f; (void)csj_f;
 #endif
-    bool use_1st_order = (leak_vs_tol > 1.0);
+    volatile int use_1st_order = (leak_vs_tol > 1.0) ? 1 : 0;
 #if defined(GALSF) || defined(COOLING)
-    if(fabs(vdotr2_phys) * UNIT_VEL_IN_KMS > 1000.0) {use_1st_order = true;}
+    if(fabs(vdotr2_phys) * UNIT_VEL_IN_KMS > 1000.0) {use_1st_order = 1;}
 #endif
 #if defined(HYDRO_FACE_VOLUME_RECONSTRUCTION_CORRECTION)
-    if(vi_corr * vj_corr < 0.999) {use_1st_order = true;}
+    if(vi_corr * vj_corr < 0.999) {use_1st_order = 1;}
     const double ri_c_eff = ri_cell * vi_corr, Pi_c_eff = Pi_cell * vi_corr;
     const double rj_c_eff = rj_cell * vj_corr, Pj_c_eff = Pj_cell * vj_corr;
 #else
@@ -413,11 +413,11 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     if(dv_n_cell   < 0.0) {const double vf2 = dv_n_cell * dv_n_cell; if(vf2 > v2_app) {v2_app = vf2;}}
     /* Shared native press_tot_limiter & 3-stage Riemann retry policy (src/hydro/hydro_riemann_policy.h) */
     const double press_tot_limiter = hydro_mfm_compute_press_tot_limiter(
-        Pi_cell, Pj_cell, ri_cell, rj_cell, v2_app, 0.0, 0.0, 1.0, use_1st_order ? 0 : 1);
+        Pi_cell, Pj_cell, ri_cell, rj_cell, v2_app, 0.0, 0.0, 1.0, (use_1st_order != 0) ? 0 : 1);
     const Vec3<double> n_unit{nx, ny, nz};
     struct Input_vec_Riemann rv{};
     struct Riemann_outputs ro{};
-    if(use_1st_order) {
+    if(use_1st_order != 0) {
         rv.L.rho = ri_c_eff; rv.L.p = Pi_c_eff; rv.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
         rv.R.rho = rj_c_eff; rv.R.p = Pj_c_eff; rv.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
 #ifdef EOS_GENERAL

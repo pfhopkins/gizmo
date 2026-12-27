@@ -103,6 +103,16 @@ struct MlCoolNormBox {
     double ood_box;
 };
 
+struct MlCoolAsyncSlot {
+    int                 pending  = 0;
+    uint64_t            tgen     = 0ULL;
+    uint64_t            dag_tok  = 0ULL;
+    int64_t             req_tok  = 0LL;
+    double              rmse_tol = 0.05;
+    MlCoolNormBox       box{};
+    std::vector<double> val_recs; /* Rank 0 only: 9 doubles per held-out sample */
+};
+
 struct MlOpCoolingCtx {
     int       op_id          = -1;
     int       mode           = 0;
@@ -120,14 +130,8 @@ struct MlOpCoolingCtx {
     MlCoolNormBox norm_sa{};
     MlCoolNormBox norm_ss{};
 
-    /* Non-blocking Engine 1 DAG state for composable super-step slot 1 */
-    int                 async_ss_pending  = 0;
-    uint64_t            async_ss_tgen     = 0ULL;
-    uint64_t            async_ss_dag_tok  = 0ULL;
-    int64_t             async_ss_req_tok  = 0LL;
-    double              async_ss_rmse_tol = 0.05;
-    MlCoolNormBox       async_ss_box{};
-    std::vector<double> async_ss_val_recs; /* Rank 0 only: 9 doubles per held-out sample */
+    /* Non-blocking Engine 1 DAG state for BOTH standalone (slot 0) and super-step (slot 1) */
+    MlCoolAsyncSlot async_slot[2];
 
     /* Persistent device scratch buffers for GPU standalone compaction (0 bytes in P/CellP) */
     uint8_t  *d_ood_flag     = nullptr;
@@ -457,17 +461,31 @@ static bool cool_build_samples_collective(MPI_Comm comm,
     return true;
 }
 
-static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
-                            Kokkos::DefaultExecutionSpace *fg_exec,
-                            int slot_id,
-                            const int *cell_indices, int n_cells,
-                            double dt_ref_hint, bool include_unsplit_hydro,
-                            double rmse_tol)
+static void cool_cancel_async_slot(int slot_id)
 {
+    if(slot_id < 0 || slot_id > 1) {return;}
+    if(ThisTask == 0 && g_cool_ctx.op_id >= 0) {
+        (void)ml_engine_dag_cancel(g_cool_ctx.op_id, slot_id, 0ULL);
+    }
+    MlCoolAsyncSlot &as = g_cool_ctx.async_slot[slot_id];
+    as.pending = 0;
+    as.tgen    = 0ULL;
+    as.dag_tok = 0ULL;
+    as.req_tok = 0LL;
+    as.val_recs.clear();
+}
+
+static bool cool_submit_async_slot_impl(MPI_Comm comm, int slot_id, uint64_t topo_epoch,
+                                        const int *cell_indices, int n_cells,
+                                        double dt_ref_hint, bool include_unsplit_hydro,
+                                        int64_t req_tok, double rmse_tol)
+{
+    if(slot_id < 0 || slot_id > 1) {return false;}
     if(g_cool_ctx.op_id < 0) {
         if(!ml_op_cooling_init()) {return false;}
     }
     const auto t0 = std::chrono::steady_clock::now();
+    cool_cancel_async_slot(slot_id);
 
     MlCoolNormBox box{};
     std::vector<double> all_s;
@@ -478,141 +496,166 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
     }
 
     int st_ok = ml_engine_set_slot_owner(g_cool_ctx.op_id, slot_id, 0) ? 1 : 0;
-    uint64_t sync_tok = 0ULL;
-    uint64_t target_gen = 0ULL;
-    int64_t  sync_tag   = 0LL;
+    uint64_t tgen = 0ULL;
+    uint64_t dag_tok = 0ULL;
+    std::vector<double> val_recs;
     if(st_ok && ThisTask == 0) {
-        bool frozen_held = false;
         try {
             const int n_sam = tot_d / 9;
             const uint64_t pgen = cool_prev_gen(g_cool_ctx.op_id, slot_id);
-            sync_tok = ml_engine_alloc_request_token();
-            const uint64_t tok = sync_tok;
-            sync_tag = (int64_t)(sync_tok & 0x7fffffffffffffffULL);
-            if(sync_tag == 0LL) {sync_tag = 1LL;}
+            const uint64_t seed_tok = (uint64_t)req_tok ^ (pgen << 1);
             MlModelMeta mm{};
             mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 5.0;
-            mm.topology_epoch = topo_epoch; mm.ti_ref = sync_tag;
+            mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {mm.in_min[d] = -1.25; mm.in_max[d] = 1.25;}
             if(n_sam < 48) {
                 st_ok = 0;
             } else {
-                /* Deterministic Fisher-Yates shuffle before 85%/15% train/val split so density-sorted
-                 * samples are uniformly mixed across all mini-batches and MPI rank counts. */
                 std::vector<int> perm((size_t)n_sam);
                 for(int k = 0; k < n_sam; k++) {perm[(size_t)k] = k;}
-                uint64_t rng_s = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n_sam ^ (tok << 1);
+                uint64_t rng_s = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n_sam ^ (seed_tok << 1);
                 for(int k = n_sam - 1; k > 0; k--) {
                     rng_s ^= rng_s >> 12; rng_s ^= rng_s << 25; rng_s ^= rng_s >> 27;
                     const int j = (int)((rng_s * 0x2545F4914F6CDD1DULL) % (uint64_t)(k + 1));
                     std::swap(perm[(size_t)k], perm[(size_t)j]);
                 }
-                /* Split 85% train / 15% held-out validation by deterministic modulo stride */
                 const int stride_g = (n_sam > 2400) ? (n_sam / 2400) : 1;
                 std::vector<double> recs;
                 std::vector<uint64_t> keys;
                 int idx_seen = 0;
                 for(int p = 0; p < n_sam; p += stride_g) {
                     const int k = perm[(size_t)p];
-                    if((idx_seen++ % 7) == 0) {continue;} /* held-out validation */
+                    if((idx_seen++ % 7) == 0) {
+                        for(int j = 0; j < 9; j++) {val_recs.push_back(all_s[(size_t)(9 * k + j)]);}
+                        continue;
+                    }
                     for(int j = 0; j < 9; j++) {recs.push_back(all_s[(size_t)(9 * k + j)]);}
                     keys.push_back((uint64_t)(k + 1));
                 }
-                if(keys.size() < 32u ||
-                   !ml_engine_stage_samples_host(g_cool_ctx.op_id, slot_id, recs.data(), keys.data(), nullptr, (int)keys.size(), false) ||
-                   !ml_engine_freeze_samples_raw(g_cool_ctx.op_id, slot_id, fg_exec, topo_epoch, tok)) {
+                MlDagRequest dreq{};
+                dreq.topology_epoch = topo_epoch;
+                dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ seed_tok;
+                dreq.total_steps    = 2000;
+                dreq.quantum_steps  = 50;
+                dreq.priority       = 3.0;
+                dreq.warm_start     = 0;
+                dreq.local_only     = 0;
+                dreq.n_aux          = 0u;
+                dreq.meta           = mm;
+                if(keys.size() < 32u || val_recs.size() < 9u ||
+                   !ml_engine_stage_samples_host(g_cool_ctx.op_id, slot_id, recs.data(), keys.data(), nullptr, (int)keys.size(), false)) {
                     st_ok = 0;
                 } else {
-                    frozen_held = true;
-                    const bool tr_ok = ml_engine_train_generic_quantum_device(g_cool_ctx.op_id, slot_id, 2000, true, false, nullptr, true);
-                    const bool rel_ok = ml_engine_release_frozen_samples_raw(g_cool_ctx.op_id, slot_id, nullptr);
-                    frozen_held = false;
-                    if(!tr_ok || !rel_ok ||
-                       !ml_engine_stage_trained_candidate(g_cool_ctx.op_id, slot_id, tok, pgen, topo_epoch, mm, nullptr, 2000u)) {
-                        st_ok = 0;
-                    } else {
-                        target_gen = pgen + 1ULL;
-                    }
+                    dag_tok = ml_engine_dag_submit(g_cool_ctx.op_id, slot_id, dreq);
+                    if(dag_tok == 0ULL) {st_ok = 0;}
+                    else {tgen = pgen + 1ULL;}
                 }
             }
         } catch(...) {
-            if(frozen_held) {(void)ml_engine_release_frozen_samples_raw(g_cool_ctx.op_id, slot_id, nullptr);}
             st_ok = 0;
         }
     }
     int st_all = 0;
     MPI_Allreduce(&st_ok, &st_all, 1, MPI_INT, MPI_LAND, comm);
-    MPI_Bcast(&target_gen, 1, MPI_UINT64_T, 0, comm);
-    MPI_Bcast(&sync_tag, 1, MPI_INT64_T, 0, comm);
-    if(!st_all || target_gen == 0ULL || ml_engine_collective_publish(comm, topo_epoch) < 1) {return false;}
+    MPI_Bcast(&tgen, 1, MPI_UINT64_T, 0, comm);
+    MPI_Bcast(&dag_tok, 1, MPI_UINT64_T, 0, comm);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    g_cool_ctx.stat_train_ms += ms;
+    if(!st_all || tgen == 0ULL) {
+        cool_cancel_async_slot(slot_id);
+        return false;
+    }
+    MlCoolAsyncSlot &as = g_cool_ctx.async_slot[slot_id];
+    as.pending  = 1;
+    as.tgen     = tgen;
+    as.dag_tok  = dag_tok;
+    as.req_tok  = req_tok;
+    as.rmse_tol = rmse_tol;
+    as.box      = box;
+    if(ThisTask == 0) {as.val_recs.swap(val_recs);}
+    return true;
+}
 
-    /* Verify collectively that THIS cooling candidate (matching expected generation & sync_tag)
-     * actually published on every rank before certifying or installing the new normalization box! */
+static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
+{
+    if(slot_id < 0 || slot_id > 1) {return -1;}
+    MlCoolAsyncSlot &as = g_cool_ctx.async_slot[slot_id];
+    int &pub_flag = (slot_id == 0) ? g_cool_ctx.published_sa : g_cool_ctx.published_ss;
+    if(!as.pending) {
+        return pub_flag ? 1 : -1;
+    }
+    if(g_cool_ctx.op_id < 0) {
+        cool_cancel_async_slot(slot_id);
+        return -1;
+    }
+
     int pub_loc = 0;
-    {
-        MlModelIdentity id_v{};
-        MlModelLease l_v{};
-        if(ml_engine_get_published_identity(g_cool_ctx.op_id, slot_id, id_v) &&
-           id_v.generation >= target_gen &&
-           ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, slot_id, nullptr, id_v, l_v, true)) {
-            if(l_v.meta.ti_ref == sync_tag) {pub_loc = 1;}
-            (void)ml_engine_release_lease_raw(l_v, nullptr);
-        }
+    MlModelIdentity id_chk{};
+    MlModelLease l_chk{};
+    if(ml_engine_get_published_identity(g_cool_ctx.op_id, slot_id, id_chk) &&
+       id_chk.generation >= as.tgen &&
+       ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, slot_id, nullptr, id_chk, l_chk, true)) {
+        if(l_chk.meta.ti_ref == as.req_tok) {pub_loc = 1;}
+        (void)ml_engine_release_lease_raw(l_chk, nullptr);
     }
     int pub_all = 0;
     MPI_Allreduce(&pub_loc, &pub_all, 1, MPI_INT, MPI_LAND, comm);
-    if(!pub_all) {return false;}
+    if(!pub_all) {
+        int inflight = 0;
+        if(ThisTask == 0) {
+            MlDagSlotStatus st{};
+            const bool have_st = ml_engine_dag_get_slot_status(g_cool_ctx.op_id, slot_id, st);
+            if((have_st && ml_dag_slot_has_pending_work(st, as.dag_tok)) ||
+               ml_engine_has_staged_publish()) {
+                inflight = 1;
+            }
+        }
+        MPI_Bcast(&inflight, 1, MPI_INT, 0, comm);
+        if(inflight) {return 0;}
+        cool_cancel_async_slot(slot_id);
+        pub_flag = 0;
+        return -1;
+    }
 
-    /* Fail-closed held-out physical xi1 AND ne1 RMSE certification on rank 0 */
+    /* Published with exact matching req_tok: run held-out physical xi1 & ne1 certification on Rank 0 */
+    const auto t0 = std::chrono::steady_clock::now();
     int acc_ok = 1;
     double rmse_val = 1.0, rmse_ne = 1.0;
-    if(ThisTask == 0 && tot_d >= 9) {
-        MlModelIdentity id_chk{};
-        MlModelLease l_chk{};
-        MlOperatorSpec sp_chk{};
+    if(ThisTask == 0) {
+        MlModelLease l_val{};
         try {
-            if(ml_engine_get_operator_spec(g_cool_ctx.op_id, sp_chk) &&
+            MlOperatorSpec sp_chk{};
+            if(!as.val_recs.empty() &&
+               ml_engine_get_operator_spec(g_cool_ctx.op_id, sp_chk) &&
                ml_engine_get_published_identity(g_cool_ctx.op_id, slot_id, id_chk) &&
-               id_chk.generation >= target_gen &&
-               ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, slot_id, nullptr, id_chk, l_chk, true) &&
-               l_chk.meta.ti_ref == sync_tag) {
-                std::vector<double> cpar(l_chk.arch.n_params, 0.0);
-                if(ml_engine_copy_leased_params_host(l_chk, cpar.data(), l_chk.arch.n_params)) {
-                    const int n_sam = tot_d / 9;
-                    std::vector<int> perm((size_t)n_sam);
-                    for(int k = 0; k < n_sam; k++) {perm[(size_t)k] = k;}
-                    uint64_t rng_s = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n_sam ^ (sync_tok << 1);
-                    for(int k = n_sam - 1; k > 0; k--) {
-                        rng_s ^= rng_s >> 12; rng_s ^= rng_s << 25; rng_s ^= rng_s >> 27;
-                        const int j = (int)((rng_s * 0x2545F4914F6CDD1DULL) % (uint64_t)(k + 1));
-                        std::swap(perm[(size_t)k], perm[(size_t)j]);
-                    }
-                    const int stride_g = (n_sam > 2400) ? (n_sam / 2400) : 1;
+               ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, slot_id, nullptr, id_chk, l_val, true) &&
+               l_val.meta.ti_ref == as.req_tok) {
+                std::vector<double> cpar(l_val.arch.n_params, 0.0);
+                if(ml_engine_copy_leased_params_host(l_val, cpar.data(), l_val.arch.n_params)) {
+                    const int n_v_tot = (int)(as.val_recs.size() / 9u);
                     double sq_err = 0.0, sq_ne = 0.0;
-                    int n_v = 0, idx_seen = 0;
-                    for(int p = 0; p < n_sam; p += stride_g) {
-                        const int k = perm[(size_t)p];
-                        if((idx_seen++ % 7) != 0) {continue;} /* evaluate ONLY on held-out 15%! */
-                        const double *r9 = &all_s[(size_t)(9 * k)];
+                    int n_v = 0;
+                    for(int q = 0; q < n_v_tot; q++) {
+                        const double *r9 = &as.val_recs[(size_t)(9 * q)];
                         double yo[2] = {0.0, 0.0}, aa[ML_MAX_WIDTH], ab[ML_MAX_WIDTH];
                         ml_eval_forward(sp_chk.arch, cpar.data(), nullptr, r9, yo, aa, ab);
-                        const double e  = yo[0] - r9[6]; /* physical xi1 error */
-                        const double en = yo[1] - r9[7]; /* electron abundance ne1 error */
+                        const double e  = yo[0] - r9[6];
+                        const double en = yo[1] - r9[7];
                         if(std::isfinite(e) && std::isfinite(en)) {sq_err += e * e; sq_ne += en * en; n_v++;}
                         else {acc_ok = 0; break;}
                     }
                     rmse_val = (n_v > 0) ? sqrt(sq_err / (double)n_v) : 1.0;
                     rmse_ne  = (n_v > 0) ? sqrt(sq_ne  / (double)n_v) : 1.0;
-                    if(!(rmse_val <= rmse_tol) || !(rmse_ne <= 0.05)) {acc_ok = 0;}
-                    printf("ML_OP_COOLING trained slot=%d n_sam=%d val_n=%d rmse_xi1=%.4f rmse_ne1=%.4f tol=%.3f ok=%d\n",
-                           slot_id, n_sam, n_v, rmse_val, rmse_ne, rmse_tol, acc_ok);
+                    if(!(n_v > 0) || !(rmse_val <= as.rmse_tol) || !(rmse_ne <= 0.05)) {acc_ok = 0;}
+                    printf("ML_OP_COOLING async trained slot=%d val_n=%d rmse_xi1=%.4f rmse_ne1=%.4f tol=%.3f ok=%d\n",
+                           slot_id, n_v, rmse_val, rmse_ne, as.rmse_tol, acc_ok);
                     fflush(stdout);
                 } else {acc_ok = 0;}
             } else {acc_ok = 0;}
         } catch(...) {
             acc_ok = 0;
         }
-        if(l_chk.active) {(void)ml_engine_release_lease_raw(l_chk, nullptr);}
+        if(l_val.active) {(void)ml_engine_release_lease_raw(l_val, nullptr);}
     }
     MPI_Bcast(&acc_ok, 1, MPI_INT, 0, comm);
     MPI_Bcast(&rmse_val, 1, MPI_DOUBLE, 0, comm);
@@ -622,16 +665,23 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
     g_cool_ctx.train_attempts++;
     g_cool_ctx.last_rmse    = rmse_val;
     g_cool_ctx.last_rmse_ne = rmse_ne;
-    if(!acc_ok) {return false;}
-
+    as.pending = 0;
+    as.tgen    = 0ULL;
+    as.dag_tok = 0ULL;
+    as.req_tok = 0LL;
+    as.val_recs.clear();
+    if(!acc_ok) {
+        pub_flag = 0;
+        return -1;
+    }
     if(slot_id == 0) {
-        g_cool_ctx.norm_sa      = box;
+        g_cool_ctx.norm_sa      = as.box;
         g_cool_ctx.published_sa = 1;
     } else {
-        g_cool_ctx.norm_ss      = box;
+        g_cool_ctx.norm_ss      = as.box;
         g_cool_ctx.published_ss = 1;
     }
-    return true;
+    return 1;
 }
 
 /* Periodic exact in-place spot-check audit: evaluates exact native DoCooling on a stratified
@@ -779,7 +829,8 @@ void ml_op_cooling_reset_published(void)
     g_cool_ctx.published_ss   = 0;
     g_cool_ctx.cooldown_steps = 0;
 #ifdef COOLING
-    ml_op_cooling_cancel_async();
+    cool_cancel_async_slot(0);
+    cool_cancel_async_slot(1);
 #endif
 }
 
@@ -787,6 +838,10 @@ void ml_op_cooling_finalize(void)
 {
     if(g_cool_ctx.finalized) {return;}
     g_cool_ctx.finalized = 1;
+#ifdef COOLING
+    cool_cancel_async_slot(0);
+    cool_cancel_async_slot(1);
+#endif
     if(g_cool_ctx.d_ood_flag) {gizmo_gpu_free_device(g_cool_ctx.d_ood_flag); g_cool_ctx.d_ood_flag = nullptr;}
     if(g_cool_ctx.d_ood_map)  {gizmo_gpu_free_device(g_cool_ctx.d_ood_map);  g_cool_ctx.d_ood_map  = nullptr;}
     g_cool_ctx.d_buf_cap = 0;
@@ -870,27 +925,48 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
         g_cool_ctx.published_sa = 0;
         if(g_cool_ctx.retrains < 4) {g_cool_ctx.retrains++;}
     }
+    /* Poll any in-flight asynchronous Engine 1 idle-GPU training for standalone slot 0 first! */
+    if(g_cool_ctx.async_slot[0].pending) {
+        const int rc = cool_poll_certify_slot_impl(MPI_COMM_WORLD, 0);
+        if(rc == 1) {
+            g_cool_ctx.cooldown_steps    = 10;
+            g_cool_ctx.steps_since_audit = 0;
+        } else if(rc < 0) {
+            g_cool_ctx.cooldown_steps = 8;
+        }
+        return;
+    }
+
     /* Skip step 0 (before first hydro step populates DtInternalEnergy) so initial train spans real du_hydro */
     if(g_cool_ctx.published_sa || All.NumCurrentTiStep < 1 || glob_io[2] < 64 || g_cool_ctx.train_attempts >= 6) {return;}
     if(g_cool_ctx.cooldown_steps > 0) {return;}
 
-    /* Sample across ALL local gas cells (0..N_gas-1) so one training pass covers every phase and
-     * every adaptive timestep bin in the entire simulation (bounded to <= 6 training attempts total). */
+    /* Sample across local gas cells and submit strictly ASYNCHRONOUSLY to Engine 1 idle-GPU DAG slot 0
+     * (zero synchronous training on the critical path; next steps poll & certify on publish!). */
     std::vector<int> all_gas;
-    all_gas.reserve((size_t)std::max(1, N_gas));
-    for(int i = 0; i < N_gas; i++) {
-        if(P[i].Type == 0 && P[i].Mass > 0.0) {all_gas.push_back(i);}
+    int g_ok = 1;
+    try {
+        all_gas.reserve((size_t)std::max(1, N_gas));
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0 && P[i].Mass > 0.0) {all_gas.push_back(i);}
+        }
+    } catch(...) {
+        g_ok = 0;
+    }
+    int g_all = 0;
+    MPI_Allreduce(&g_ok, &g_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!g_all) {
+        g_cool_ctx.cooldown_steps = 8;
+        return;
     }
     long long dc = 0, rr = 0;
     ghost_exchange_topology_stamp(&dc, &rr);
     const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
-    Kokkos::DefaultExecutionSpace ex_tr{};
-    if(cool_train_impl(MPI_COMM_WORLD, topo_ep, &ex_tr, /*slot_id=*/0,
-                       all_gas.empty() ? nullptr : all_gas.data(), (int)all_gas.size(),
-                       /*dt_ref_hint=*/0.0, /*include_unsplit_hydro=*/true, /*rmse_tol=*/0.040)) {
-        g_cool_ctx.cooldown_steps    = 10;
-        g_cool_ctx.steps_since_audit = 0;
-    } else {
+    const int64_t req_tok = (int64_t)(++g_cool_ctx.next_pub_tok);
+    if(!cool_submit_async_slot_impl(MPI_COMM_WORLD, /*slot_id=*/0, topo_ep,
+                                    all_gas.empty() ? nullptr : all_gas.data(), (int)all_gas.size(),
+                                    /*dt_ref_hint=*/0.0, /*include_unsplit_hydro=*/true,
+                                    req_tok, /*rmse_tol=*/0.040)) {
         g_cool_ctx.cooldown_steps = 8;
     }
 }
@@ -1146,27 +1222,9 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
     return true;
 }
 
-bool ml_op_cooling_train_on_cells(MPI_Comm comm, uint64_t topo_epoch,
-                                  void *fg_exec_opaque,
-                                  const int *cell_indices, int n_cells,
-                                  double dt_ref)
-{
-    Kokkos::DefaultExecutionSpace *fg_exec = static_cast<Kokkos::DefaultExecutionSpace *>(fg_exec_opaque);
-    return cool_train_impl(comm, topo_epoch, fg_exec, /*slot_id=*/1, cell_indices, n_cells,
-                           std::max(1.0e-6, dt_ref), /*include_unsplit_hydro=*/false,
-                           /*rmse_tol=*/0.05);
-}
-
 void ml_op_cooling_cancel_async(void)
 {
-    if(ThisTask == 0 && g_cool_ctx.op_id >= 0) {
-        (void)ml_engine_dag_cancel(g_cool_ctx.op_id, 1, 0ULL);
-    }
-    g_cool_ctx.async_ss_pending  = 0;
-    g_cool_ctx.async_ss_tgen     = 0ULL;
-    g_cool_ctx.async_ss_dag_tok  = 0ULL;
-    g_cool_ctx.async_ss_req_tok  = 0LL;
-    g_cool_ctx.async_ss_val_recs.clear();
+    cool_cancel_async_slot(1);
 }
 
 bool ml_op_cooling_slot1_busy_collective(MPI_Comm comm)
@@ -1193,198 +1251,14 @@ bool ml_op_cooling_submit_async_on_cells(MPI_Comm comm, uint64_t topo_epoch,
                                          const int *cell_indices, int n_cells,
                                          double dt_ref, int64_t req_tok)
 {
-    if(g_cool_ctx.op_id < 0) {
-        if(!ml_op_cooling_init()) {return false;}
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    ml_op_cooling_cancel_async();
-
-    MlCoolNormBox box{};
-    std::vector<double> all_s;
-    int tot_d = 0;
-    if(!cool_build_samples_collective(comm, cell_indices, n_cells, std::max(1.0e-6, dt_ref),
-                                      /*include_unsplit_hydro=*/false, box, all_s, tot_d)) {
-        return false;
-    }
-
-    int st_ok = ml_engine_set_slot_owner(g_cool_ctx.op_id, 1, 0) ? 1 : 0;
-    uint64_t tgen = 0ULL;
-    uint64_t dag_tok = 0ULL;
-    std::vector<double> val_recs;
-    if(st_ok && ThisTask == 0) {
-        try {
-            const int n_sam = tot_d / 9;
-            const uint64_t pgen = cool_prev_gen(g_cool_ctx.op_id, 1);
-            const uint64_t seed_tok = (uint64_t)req_tok ^ (pgen << 1);
-            MlModelMeta mm{};
-            mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 5.0;
-            mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
-            for(int d = 0; d < ML_COOL_IN_DIM; d++) {mm.in_min[d] = -1.25; mm.in_max[d] = 1.25;}
-            if(n_sam < 48) {
-                st_ok = 0;
-            } else {
-                std::vector<int> perm((size_t)n_sam);
-                for(int k = 0; k < n_sam; k++) {perm[(size_t)k] = k;}
-                uint64_t rng_s = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n_sam ^ (seed_tok << 1);
-                for(int k = n_sam - 1; k > 0; k--) {
-                    rng_s ^= rng_s >> 12; rng_s ^= rng_s << 25; rng_s ^= rng_s >> 27;
-                    const int j = (int)((rng_s * 0x2545F4914F6CDD1DULL) % (uint64_t)(k + 1));
-                    std::swap(perm[(size_t)k], perm[(size_t)j]);
-                }
-                const int stride_g = (n_sam > 2400) ? (n_sam / 2400) : 1;
-                std::vector<double> recs;
-                std::vector<uint64_t> keys;
-                int idx_seen = 0;
-                for(int p = 0; p < n_sam; p += stride_g) {
-                    const int k = perm[(size_t)p];
-                    if((idx_seen++ % 7) == 0) {
-                        for(int j = 0; j < 9; j++) {val_recs.push_back(all_s[(size_t)(9 * k + j)]);}
-                        continue;
-                    }
-                    for(int j = 0; j < 9; j++) {recs.push_back(all_s[(size_t)(9 * k + j)]);}
-                    keys.push_back((uint64_t)(k + 1));
-                }
-                MlDagRequest dreq{};
-                dreq.topology_epoch = topo_epoch;
-                dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ seed_tok;
-                dreq.total_steps    = 2000;
-                dreq.quantum_steps  = 50;
-                dreq.priority       = 3.0;
-                dreq.warm_start     = 0;
-                dreq.local_only     = 0;
-                dreq.n_aux          = 0u;
-                dreq.meta           = mm;
-                if(keys.size() < 32u || val_recs.size() < 9u ||
-                   !ml_engine_stage_samples_host(g_cool_ctx.op_id, 1, recs.data(), keys.data(), nullptr, (int)keys.size(), false)) {
-                    st_ok = 0;
-                } else {
-                    dag_tok = ml_engine_dag_submit(g_cool_ctx.op_id, 1, dreq);
-                    if(dag_tok == 0ULL) {st_ok = 0;}
-                    else {tgen = pgen + 1ULL;}
-                }
-            }
-        } catch(...) {
-            st_ok = 0;
-        }
-    }
-    int st_all = 0;
-    MPI_Allreduce(&st_ok, &st_all, 1, MPI_INT, MPI_LAND, comm);
-    MPI_Bcast(&tgen, 1, MPI_UINT64_T, 0, comm);
-    MPI_Bcast(&dag_tok, 1, MPI_UINT64_T, 0, comm);
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    g_cool_ctx.stat_train_ms += ms;
-    if(!st_all || tgen == 0ULL) {
-        ml_op_cooling_cancel_async();
-        return false;
-    }
-    g_cool_ctx.async_ss_pending  = 1;
-    g_cool_ctx.async_ss_tgen     = tgen;
-    g_cool_ctx.async_ss_dag_tok  = dag_tok;
-    g_cool_ctx.async_ss_req_tok  = req_tok;
-    g_cool_ctx.async_ss_rmse_tol = 0.05;
-    g_cool_ctx.async_ss_box      = box;
-    if(ThisTask == 0) {g_cool_ctx.async_ss_val_recs.swap(val_recs);}
-    return true;
+    return cool_submit_async_slot_impl(comm, /*slot_id=*/1, topo_epoch,
+                                       cell_indices, n_cells, std::max(1.0e-6, dt_ref),
+                                       /*include_unsplit_hydro=*/false, req_tok, /*rmse_tol=*/0.05);
 }
 
 int ml_op_cooling_poll_certify_async(MPI_Comm comm)
 {
-    if(!g_cool_ctx.async_ss_pending) {
-        return g_cool_ctx.published_ss ? 1 : -1;
-    }
-    if(g_cool_ctx.op_id < 0) {
-        ml_op_cooling_cancel_async();
-        return -1;
-    }
-
-    int pub_loc = 0;
-    MlModelIdentity id_chk{};
-    MlModelLease l_chk{};
-    if(ml_engine_get_published_identity(g_cool_ctx.op_id, 1, id_chk) &&
-       id_chk.generation >= g_cool_ctx.async_ss_tgen &&
-       ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, 1, nullptr, id_chk, l_chk, true)) {
-        if(l_chk.meta.ti_ref == g_cool_ctx.async_ss_req_tok) {pub_loc = 1;}
-        (void)ml_engine_release_lease_raw(l_chk, nullptr);
-    }
-    int pub_all = 0;
-    MPI_Allreduce(&pub_loc, &pub_all, 1, MPI_INT, MPI_LAND, comm);
-    if(!pub_all) {
-        int inflight = 0;
-        if(ThisTask == 0) {
-            MlDagSlotStatus st{};
-            const bool have_st = ml_engine_dag_get_slot_status(g_cool_ctx.op_id, 1, st);
-            if((have_st && ml_dag_slot_has_pending_work(st, g_cool_ctx.async_ss_dag_tok)) ||
-               ml_engine_has_staged_publish()) {
-                inflight = 1;
-            }
-        }
-        MPI_Bcast(&inflight, 1, MPI_INT, 0, comm);
-        if(inflight) {return 0;}
-        ml_op_cooling_cancel_async();
-        g_cool_ctx.published_ss = 0;
-        return -1;
-    }
-
-    /* Published with exact matching req_tok: run held-out physical xi1 & ne1 certification on Rank 0 */
-    const auto t0 = std::chrono::steady_clock::now();
-    int acc_ok = 1;
-    double rmse_val = 1.0, rmse_ne = 1.0;
-    if(ThisTask == 0) {
-        MlModelLease l_val{};
-        try {
-            MlOperatorSpec sp_chk{};
-            if(!g_cool_ctx.async_ss_val_recs.empty() &&
-               ml_engine_get_operator_spec(g_cool_ctx.op_id, sp_chk) &&
-               ml_engine_get_published_identity(g_cool_ctx.op_id, 1, id_chk) &&
-               ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, 1, nullptr, id_chk, l_val, true) &&
-               l_val.meta.ti_ref == g_cool_ctx.async_ss_req_tok) {
-                std::vector<double> cpar(l_val.arch.n_params, 0.0);
-                if(ml_engine_copy_leased_params_host(l_val, cpar.data(), l_val.arch.n_params)) {
-                    const int n_v_tot = (int)(g_cool_ctx.async_ss_val_recs.size() / 9u);
-                    double sq_err = 0.0, sq_ne = 0.0;
-                    int n_v = 0;
-                    for(int q = 0; q < n_v_tot; q++) {
-                        const double *r9 = &g_cool_ctx.async_ss_val_recs[(size_t)(9 * q)];
-                        double yo[2] = {0.0, 0.0}, aa[ML_MAX_WIDTH], ab[ML_MAX_WIDTH];
-                        ml_eval_forward(sp_chk.arch, cpar.data(), nullptr, r9, yo, aa, ab);
-                        const double e  = yo[0] - r9[6];
-                        const double en = yo[1] - r9[7];
-                        if(std::isfinite(e) && std::isfinite(en)) {sq_err += e * e; sq_ne += en * en; n_v++;}
-                        else {acc_ok = 0; break;}
-                    }
-                    rmse_val = (n_v > 0) ? sqrt(sq_err / (double)n_v) : 1.0;
-                    rmse_ne  = (n_v > 0) ? sqrt(sq_ne  / (double)n_v) : 1.0;
-                    if(!(n_v > 0) || !(rmse_val <= g_cool_ctx.async_ss_rmse_tol) || !(rmse_ne <= 0.05)) {acc_ok = 0;}
-                    printf("ML_OP_COOLING async trained slot=1 val_n=%d rmse_xi1=%.4f rmse_ne1=%.4f tol=%.3f ok=%d\n",
-                           n_v, rmse_val, rmse_ne, g_cool_ctx.async_ss_rmse_tol, acc_ok);
-                    fflush(stdout);
-                } else {acc_ok = 0;}
-            } else {acc_ok = 0;}
-        } catch(...) {
-            acc_ok = 0;
-        }
-        if(l_val.active) {(void)ml_engine_release_lease_raw(l_val, nullptr);}
-    }
-    MPI_Bcast(&acc_ok, 1, MPI_INT, 0, comm);
-    MPI_Bcast(&rmse_val, 1, MPI_DOUBLE, 0, comm);
-    MPI_Bcast(&rmse_ne, 1, MPI_DOUBLE, 0, comm);
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    g_cool_ctx.stat_train_ms += ms;
-    g_cool_ctx.train_attempts++;
-    g_cool_ctx.last_rmse    = rmse_val;
-    g_cool_ctx.last_rmse_ne = rmse_ne;
-    g_cool_ctx.async_ss_pending = 0;
-    g_cool_ctx.async_ss_tgen    = 0ULL;
-    g_cool_ctx.async_ss_dag_tok = 0ULL;
-    g_cool_ctx.async_ss_req_tok = 0LL;
-    g_cool_ctx.async_ss_val_recs.clear();
-    if(!acc_ok) {
-        g_cool_ctx.published_ss = 0;
-        return -1;
-    }
-    g_cool_ctx.norm_ss      = g_cool_ctx.async_ss_box;
-    g_cool_ctx.published_ss = 1;
-    return 1;
+    return cool_poll_certify_slot_impl(comm, /*slot_id=*/1);
 }
 
 bool ml_op_cooling_eval_strang_batch(bool use_neural,

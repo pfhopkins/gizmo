@@ -67,15 +67,8 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
  * compacts ONLY OOD cells in-place. */
 bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out);
 
-/* Composable Super-Step API: train purely-local cooling operator on a caller-supplied cell list
- * and evaluate multiplicative Strang-split PdV + cooling with exact substep radiated energy. */
-bool ml_op_cooling_train_on_cells(MPI_Comm comm, uint64_t topo_epoch,
-                                  void *fg_exec_opaque,
-                                  const int *cell_indices, int n_cells,
-                                  double dt_ref);
-
 /* Non-blocking Engine 1 DAG async slot-1 training + held-out certification for Super-Stepping
- * (zero synchronous foreground training!). */
+ * (zero synchronous foreground training on either standalone slot 0 or super-step slot 1!). */
 bool ml_op_cooling_submit_async_on_cells(MPI_Comm comm, uint64_t topo_epoch,
                                          const int *cell_indices, int n_cells,
                                          double dt_ref, int64_t req_tok);

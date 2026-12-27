@@ -920,19 +920,22 @@ void run(void)
             if(ThisTask == 0)
             {
                 static double t_last_drain_stopcheck = -1;
+                static int stop_file_latched = 0;
                 double t_now_d = MPI_Wtime();
                 if((t_last_drain_stopcheck < 0) || (t_now_d - t_last_drain_stopcheck >= STOP_FILE_CHECK_MIN_WALL_SECONDS))
                 {
                     t_last_drain_stopcheck = t_now_d;
                     char stopfname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
                     snprintf(stopfname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%sstop", All.OutputDir);
-                    if(FILE *fd = fopen(stopfname, "r")) {fclose(fd); need_drain = 1;}
+                    if(FILE *fd = fopen(stopfname, "r")) {fclose(fd); stop_file_latched = 1;}
+                    else {stop_file_latched = 0;}
                 }
+                if(stop_file_latched) {need_drain = 1;}
                 if(CPUThisRun > 0.85 * All.TimeLimitCPU) {need_drain = 1;}
                 if((CPUThisRun - All.TimeLastRestartFile) >= All.CpuTimeBetRestartFile) {need_drain = 1;}
             }
             MPI_Bcast(&need_drain, 1, MPI_INT, 0, MPI_COMM_WORLD);
-            if(need_drain) {ml_superstep_set_drain_for_restart(true);}
+            ml_superstep_set_drain_for_restart(need_drain != 0);
         }
 #endif
         int stopflag = 0;
