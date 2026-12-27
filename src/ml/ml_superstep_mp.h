@@ -46,6 +46,7 @@ struct Stage41ConfigFlags
     bool unowned_mhd_rt_fb      = false; /* MAGNETIC, non-explicit/unsupported RADTRANSFER, TURB_DRIVING, COSMIC_RAY_FLUID, single-star per-direction photoion */
     bool unowned_diff_metals    = false; /* TURB_DIFF_ENERGY/VELOCITY/MASS, CONDUCTION, VISCOSITY, METALS_NON_LOCAL_EXCHANGE */
     bool unowned_ags_solid_sub  = false; /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE, EOS_TYPES_DEFAULTGAS_AND_SOLIDS, BOX_SHEARING, unowned TRANSPORT_SUBCYCLE */
+    bool unowned_collisionless_domain = false; /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE, BOX_SHEARING, CBE_INTEGRATOR (collisionless-affecting subset) */
     bool unowned_grav_domain    = false; /* FREEZE_HYDRO, GRAVITY_ANALYTIC, SINGLE_STAR_TIMESTEPPING, GENERAL_RELATIVITY, SPECIAL_BOUNDARY_CONDITIONS, HERMITE, FEWBODY */
     bool cool_disk_beta         = false;
     bool cool_tabulated         = false; /* COOLING + COOL_METAL_LINES_BY_SPECIES (owned in Stage 4.2B) */
@@ -59,6 +60,15 @@ static inline bool stage41_admission_allowed(const Stage41ConfigFlags &f)
 {
     if(f.mfv_or_sph || f.eos_general || f.unowned_thermal || f.unowned_mhd_rt_fb ||
        f.unowned_diff_metals || f.unowned_ags_solid_sub || f.unowned_grav_domain ||
+       f.comoving || f.any_wakeup || f.max_boundary_db > 2) {
+        return false;
+    }
+    return true;
+}
+
+static inline bool stage41_collisionless_allowed(const Stage41ConfigFlags &f)
+{
+    if(f.unowned_collisionless_domain || f.unowned_grav_domain ||
        f.comoving || f.any_wakeup || f.max_boundary_db > 2) {
         return false;
     }
@@ -98,6 +108,9 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     defined(TURB_DIFF_DYNAMIC) || \
     defined(CONDUCTION) || defined(VISCOSITY) || defined(METALS_NON_LOCAL_EXCHANGE)
     f.unowned_diff_metals = true;
+#endif
+#if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) || defined(BOX_SHEARING) || defined(CBE_INTEGRATOR)
+    f.unowned_collisionless_domain = true;
 #endif
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) || defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS) || \
     defined(BOX_SHEARING) || defined(CBE_INTEGRATOR) || \

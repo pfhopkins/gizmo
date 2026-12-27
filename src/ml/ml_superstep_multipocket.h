@@ -151,6 +151,7 @@ struct CfPocketCtx {
         double        vpred[3] = {0.0, 0.0, 0.0};
         double        rho      = 0.0;
         double        hkern    = 0.0;
+        double        fsoft    = 0.0;
         double        ags_zeta = 0.0;
         double        u        = 0.0;
         double        upred    = 0.0;
@@ -1317,7 +1318,10 @@ static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, 
         {
             const double h_end  = (double)P[i].KernelRadius;
             const double h_ulim = (double)gas_adaptive_softening_upper_limit(P[i].Pos);
-            const bool free_end = (h_end > (double)All.ForceSoftening[0]) && (h_end < h_ulim);
+            const double h_cap  = (std::isfinite(h_ulim) && h_ulim > 0.0 && h_ulim < 0.5 * (double)MAX_REAL_NUMBER) ? h_ulim : 0.0;
+            const bool free_end = ml_cf_gas_ags_zeta_radius_eligible(
+                h_end, (double)All.ForceSoftening[0], h_cap,
+                (double)All.MinKernelRadius, (double)All.MaxKernelRadius);
             if(!free_end) {
                 P[i].AGS_zeta = 0;
             } else if(open_st_opt) {
@@ -3516,12 +3520,23 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * gas ADAPTIVE_GRAVSOFT_FORGAS is natively supported via averaged kernel_gravity + AGS_zeta + h(rho). */
         if(glob_cnts[0] > glob_cnts[1]) {continue;}
 #endif
-#if defined(RADTRANSFER) || defined(COOL_DISK_BETA)
-        /* Core-flow gas pockets are declined when RADTRANSFER or COOL_DISK_BETA is enabled
-         * (collisionless N-body pockets remain supported; the primary pocket handles FIRE-3 RT and beta cooling). */
-        if(pm.has_gas) {continue;}
-        pm.use_rt      = 0;
+        if(pm.has_gas) {
+#if defined(RADTRANSFER) || defined(COOL_DISK_BETA) || \
+    defined(KERNEL_CRK_FACES) || defined(HYDRO_REGULAR_GRID) || \
+    defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || \
+    defined(HYDRO_LLOYD_STEERING_CHI)
+            /* Core-flow gas pockets are declined when RADTRANSFER, COOL_DISK_BETA, or unsupported
+             * gas-hydro extensions are enabled (collisionless N-body pockets remain supported;
+             * the primary pocket handles FIRE-3 RT and beta cooling). */
+            continue;
+#else
+            ml_ss_mp::Stage41ConfigFlags cf_gas_s41 = ml_ss_mp::stage41_compile_flags();
+            cf_gas_s41.comoving   = (All.ComovingIntegrationOn != 0);
+            cf_gas_s41.any_wakeup = false;
+            if(!ml_ss_mp::stage41_admission_allowed(cf_gas_s41)) {continue;}
 #endif
+        }
+        pm.use_rt = 0;
         /* Per-axis native periodicity: non-periodic reflecting/outflow axes receive box_L[d]=0.0 */
         pm.box_L[0] = cf_periodic_box_len(0);
         pm.box_L[1] = cf_periodic_box_len(1);
@@ -5612,6 +5627,7 @@ static void cf_stage_for_snapshot_write(void)
                 sv.pos[d] = (double)P[i].Pos[d];
                 sv.vel[d] = (double)P[i].Vel[d];
             }
+            sv.fsoft = (double)P[i].ForceSoftening;
             if(P[i].Type == 0 && i < N_gas) {
                 sv.is_gas = 1;
                 for(int d = 0; d < 3; d++) {sv.vpred[d] = (double)CellP[i].VelPred[d];}
@@ -5681,6 +5697,7 @@ static void cf_stage_for_snapshot_write(void)
                 if(i >= 0 && i < NumPart) {
                     const MlCfMemberState *ost_s = ((size_t)k < pc.open_states.size()) ? &pc.open_states[(size_t)k] : nullptr;
                     cf_write_evolved_member_state(i, st_out[(size_t)k], st_ne[(size_t)k], dt_el, ost_s);
+                    P[i].ForceSoftening = compute_force_softening_kernel_radius(i);
                 }
             }
         }
@@ -5779,7 +5796,7 @@ static void cf_unstage_after_snapshot_write(void)
 #endif
                 refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
             }
-            P[i].ForceSoftening = compute_force_softening_kernel_radius(i);
+            P[i].ForceSoftening = (MyFloat)sv.fsoft;
             host_walk_shadow_update_particle(i);
         }
         if(need_key_resolve) {

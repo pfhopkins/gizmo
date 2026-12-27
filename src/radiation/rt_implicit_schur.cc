@@ -2988,28 +2988,60 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     res_out.boundary_rel_change = bndry_rel_max;
     if(is_modeb && bndry_rel_max > RT_IMP_MODEB_CUT_TOL) {return false;}
 
-    /* 7. Optional post-window hook (e.g. external warm-start update) */
+    /* 7a. Collectively stage and reserve all per-rank RtImplicitRegionResult buffers BEFORE
+     * post-window hooks or scatter so any single-rank std::bad_alloc fails closed identically
+     * on every MPI rank (zero stranding before subsequent collectives). */
+    size_t n_own_ghost = 0u;
+    if(track_ghost) {
+        for(int k = 0; k < n_ghost_glob; k++) {
+            if(glob_ghost[(size_t)k].owner_rank == rank) {
+                const int lslot = glob_ghost[(size_t)k].local_slot;
+                if(lslot >= 0 && lslot < (int)ext_ghost_local.size()) {n_own_ghost++;}
+            }
+        }
+    }
+    int res_alloc_loc = 1;
+    try {
+        res_out.rad_e.assign((size_t)n_core_gas_loc * (size_t)N_RT_FREQ_BINS, 0.0);
+        res_out.rad_flux.assign((size_t)n_core_gas_loc * (size_t)N_RT_FREQ_BINS * 3u, 0.0);
+        res_out.rad_kappa.assign((size_t)n_core_gas_loc * (size_t)N_RT_FREQ_BINS, 0.0);
+        res_out.t_dust.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.t_rad.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.ir_pending.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.sink_e_pend.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.delay_hii.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.f_mol.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.f_mol_nh.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.u_new.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.du_rt_cool.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.ne_new.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.hi_new.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.hii_new.assign((size_t)n_core_gas_loc, 0.0);
+        res_out.dv_rad.assign((size_t)n_core_gas_loc * 3u, 0.0);
+        res_out.ext_ghost_idx.clear();
+        res_out.ext_ghost_dE.clear();
+        if(n_own_ghost > 0u) {
+            res_out.ext_ghost_idx.reserve(n_own_ghost);
+            res_out.ext_ghost_dE.reserve(n_own_ghost * (size_t)N_RT_FREQ_BINS);
+        }
+    } catch(...) {
+        res_alloc_loc = 0;
+    }
+    int res_alloc_all = res_alloc_loc;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&res_alloc_loc, &res_alloc_all, 1, MPI_INT, MPI_LAND, comm);
+    }
+    if(!res_alloc_all) {
+        res_out = RtImplicitRegionResult{};
+        return false;
+    }
+
+    /* 7b. Optional post-window hook (e.g. external warm-start update) */
     if(warm_hooks && warm_hooks->finish_window) {
         warm_hooks->finish_window(warm_hooks->ctx, comm, topo_epoch, lum_tot_now);
     }
 
-    /* 8. Scatter owned core gas + exterior ghost return into local RtImplicitRegionResult */
-    res_out.rad_e.assign((size_t)n_core_gas_loc * (size_t)N_RT_FREQ_BINS, 0.0);
-    res_out.rad_flux.assign((size_t)n_core_gas_loc * (size_t)N_RT_FREQ_BINS * 3u, 0.0);
-    res_out.rad_kappa.assign((size_t)n_core_gas_loc * (size_t)N_RT_FREQ_BINS, 0.0);
-    res_out.t_dust.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.t_rad.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.ir_pending.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.sink_e_pend.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.delay_hii.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.f_mol.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.f_mol_nh.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.u_new.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.du_rt_cool.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.ne_new.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.hi_new.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.hii_new.assign((size_t)n_core_gas_loc, 0.0);
-    res_out.dv_rad.assign((size_t)n_core_gas_loc * 3u, 0.0);
+    /* 8. Scatter owned core gas + exterior ghost return into pre-sized local RtImplicitRegionResult */
 
     for(int i = 0; i < n_core_glob; i++) {
         if(glob_core[(size_t)i].owner_rank != rank) {continue;}

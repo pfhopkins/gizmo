@@ -897,23 +897,22 @@ void ss_record_carried_dp_indices(const std::vector<int> &indices)
 
 /* Shared CoreFlow eligibility predicate (gates discovery, grid rebuild, AND per-pocket mask presizing
  * so PMGRID, periodic Ewald tree gravity, 1D/2D, comoving, and primary-only runs incur zero
- * 16-byte/particle mask allocation and stay on native gravity!). */
+ * 16-byte/particle mask allocation and stay on native gravity! Cohort-aware gas-only compile checks
+ * like RADTRANSFER/TRANSPORT_SUBCYCLE/MHD/hydro extensions are enforced per pocket when pm.has_gas!=0
+ * so pure collisionless N-body pockets remain eligible in RT_M1 builds without RT_IMPLICIT_SCHUR). */
 static inline bool ss_coreflow_eligible(void)
 {
 #if !defined(GIZMO_ML_STANDALONE_TEST) && !defined(PMGRID) && (NUMDIMS == 3) && \
     !(defined(GRAVITY_SPHERICAL_SYMMETRY) && !defined(SELFGRAVITY_OFF)) && \
     !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) && \
     !defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) && \
-    !defined(KERNEL_CRK_FACES) && !defined(HYDRO_REGULAR_GRID) && \
-    !defined(HYDRO_SHIFTED_FACE_CENTROID) && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && \
-    !defined(HYDRO_LLOYD_STEERING_CHI) && \
     !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) && !defined(DM_FUZZY) && !defined(DM_SIDM)
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
         ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
         cf_s41.comoving   = false;
         cf_s41.any_wakeup = false;
-        return ml_ss_mp::stage41_admission_allowed(cf_s41);
+        return ml_ss_mp::stage41_collisionless_allowed(cf_s41);
     }
 #endif
     return false;
@@ -8738,10 +8737,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                         grav_target_select_soft_and_zeta(p1_tmp.Type, (double)p1_tmp.AGS_zeta, h1_tgt_i, z1_i);
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
                         if(P[i].Type == 0) {
-                            const bool free0 = ((double)P[i].KernelRadius > All.ForceSoftening[0]) &&
-                                               ((double)P[i].KernelRadius < gas_adaptive_softening_upper_limit(P[i].Pos));
-                            const bool free1 = ((double)p1_tmp.KernelRadius > All.ForceSoftening[0]) &&
-                                               ((double)p1_tmp.KernelRadius < gas_adaptive_softening_upper_limit(p1_tmp.Pos));
+                            const double h_ul0 = (double)gas_adaptive_softening_upper_limit(P[i].Pos);
+                            const double h_ul1 = (double)gas_adaptive_softening_upper_limit(p1_tmp.Pos);
+                            const double cap0  = (std::isfinite(h_ul0) && h_ul0 > 0.0 && h_ul0 < 0.5 * (double)MAX_REAL_NUMBER) ? h_ul0 : 0.0;
+                            const double cap1  = (std::isfinite(h_ul1) && h_ul1 > 0.0 && h_ul1 < 0.5 * (double)MAX_REAL_NUMBER) ? h_ul1 : 0.0;
+                            const bool free0 = ml_cf_gas_ags_zeta_radius_eligible(
+                                (double)P[i].KernelRadius, (double)All.ForceSoftening[0], cap0,
+                                (double)All.MinKernelRadius, (double)All.MaxKernelRadius);
+                            const bool free1 = ml_cf_gas_ags_zeta_radius_eligible(
+                                (double)p1_tmp.KernelRadius, (double)All.ForceSoftening[0], cap1,
+                                (double)All.MinKernelRadius, (double)All.MaxKernelRadius);
                             if(!free0) {z0_i = 0.0;}
                             if(!free1) {z1_i = 0.0;}
                             if(!free0 && free1) {p1_loc = 0; break;}
