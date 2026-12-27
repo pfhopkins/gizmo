@@ -190,7 +190,6 @@ struct CfFaceTrackSlot {
     bool                       armed       = false;
     int64_t                    ti_measured = -1;
     double                     xc_ref[3]   = {0.0, 0.0, 0.0};
-    double                     rb          = 0.0;
     double                     F_face[3]   = {0.0, 0.0, 0.0};
     double                     tau_face[3] = {0.0, 0.0, 0.0};
     std::vector<MlParticleKey> keys; /* globally sorted unique pocket keys */
@@ -227,7 +226,7 @@ static inline void cf_free_face_track_uvm(void)
 }
 
 static inline void cf_arm_face_track(int slot, const std::vector<MlParticleKey> &glob_keys_sorted,
-                                     const double xc[3], double r_cut)
+                                     const double xc[3])
 {
     if(slot < 0 || slot >= ML_CF_MAX_POCKETS || glob_keys_sorted.empty()) {return;}
     CfFaceTrackSlot &fs = g_cf_face_slots[slot];
@@ -239,7 +238,6 @@ static inline void cf_arm_face_track(int slot, const std::vector<MlParticleKey> 
     }
     fs.armed = true;
     for(int d = 0; d < 3; d++) {fs.xc_ref[d] = xc[d];}
-    fs.rb = std::max(0.5, 4.0 * r_cut);
 }
 
 static inline bool cf_lookup_face_torque_at_com(int slot, const std::vector<MlParticleKey> &glob_keys_sorted,
@@ -274,7 +272,7 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
 {
     v.cf_keys      = nullptr;
     v.cf_key_off   = nullptr;
-    v.cf_xc_rb2    = nullptr;
+    v.cf_xc        = nullptr;
     v.cf_ft_accum  = nullptr;
     v.cf_n_pockets = 0;
     for(int d = 0; d < 3; d++) {v.cf_box_L[d] = 0.0;}
@@ -305,7 +303,7 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
         g_cf_face_off_uvm = (int *)gizmo_gpu_alloc_shared((size_t)(ML_CF_MAX_POCKETS + 1) * sizeof(int), "ml_cf_face_off");
     }
     if(!g_cf_face_xc_uvm) {
-        g_cf_face_xc_uvm = (double *)gizmo_gpu_alloc_shared((size_t)(ML_CF_MAX_POCKETS * 4) * sizeof(double), "ml_cf_face_xc");
+        g_cf_face_xc_uvm = (double *)gizmo_gpu_alloc_shared((size_t)(ML_CF_MAX_POCKETS * 3) * sizeof(double), "ml_cf_face_xc");
     }
     if(!g_cf_face_accum_uvm) {
         g_cf_face_accum_uvm = (double *)gizmo_gpu_alloc_shared((size_t)(ML_CF_MAX_POCKETS * 6) * sizeof(double), "ml_cf_face_acc");
@@ -341,11 +339,9 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
         for(const auto &mk : fs.keys) {
             g_cf_face_keys_uvm[koff++] = {mk.id, mk.id_child, mk.id_gen};
         }
-        g_cf_face_xc_uvm[p_out * 4 + 0] = fs.xc_ref[0];
-        g_cf_face_xc_uvm[p_out * 4 + 1] = fs.xc_ref[1];
-        g_cf_face_xc_uvm[p_out * 4 + 2] = fs.xc_ref[2];
-        /* rb2 == 0 disables spatial cutoff so drifted/translated members can never be missed! */
-        g_cf_face_xc_uvm[p_out * 4 + 3] = 0.0;
+        g_cf_face_xc_uvm[p_out * 3 + 0] = fs.xc_ref[0];
+        g_cf_face_xc_uvm[p_out * 3 + 1] = fs.xc_ref[1];
+        g_cf_face_xc_uvm[p_out * 3 + 2] = fs.xc_ref[2];
         for(int q = 0; q < 6; q++) {g_cf_face_accum_uvm[p_out * 6 + q] = 0.0;}
         p_out++;
     }
@@ -354,7 +350,7 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
     g_cf_face_stage_ok       = true;
     v.cf_keys      = g_cf_face_keys_uvm;
     v.cf_key_off   = g_cf_face_off_uvm;
-    v.cf_xc_rb2    = g_cf_face_xc_uvm;
+    v.cf_xc        = g_cf_face_xc_uvm;
     v.cf_ft_accum  = g_cf_face_accum_uvm;
     v.cf_n_pockets = p_out;
     for(int d = 0; d < 3; d++) {
@@ -1505,7 +1501,7 @@ static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_int
             std::sort(glob_rec_keys.begin(), glob_rec_keys.end(), cf_key_less);
         }
         /* Keep face tracker armed for closing hydro_force() measurement on this pocket! */
-        cf_arm_face_track(pc.slot_id, glob_rec_keys, pc.meta.x_com, pc.meta.r_cut);
+        cf_arm_face_track(pc.slot_id, glob_rec_keys, pc.meta.x_com);
     }
     if(glob_nm > 0) {
         pc.pending_bndry_reconcile = true;
@@ -2696,11 +2692,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
 #if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) || \
     defined(COOL_MOLECFRAC_NONEQM) || defined(EOS_ENFORCE_ADIABAT) || defined(EOS_MHD_CORE_BAROTROPIC) || \
-    defined(HYDRO_GENERATE_TARGET_MESH)
+    defined(HYDRO_GENERATE_TARGET_MESH) || defined(TWO_TEMPERATURE_PLASMA) || \
+    defined(GIZMO_TRACK_ELECTRON_STATE) || defined(MHD_BATTERY_MECHANISMS) || \
+    defined(EOS_TABULATED) || defined(EOS_DAMAGE_POROSITY) || defined(EOS_ELASTIC_MELT)
         /* Keep gas cohorts on native stepping when Volume_ExplicitInt/Density_ExplicitInt is authoritative
-         * in kick_functions.h:745, when COOL_MOLECFRAC_NONEQM dynamically evolves f_H2/gamma_eos during
-         * substeps, or when EOS_ENFORCE_ADIABAT/EOS_MHD_CORE_BAROTROPIC/HYDRO_GENERATE_TARGET_MESH
-         * imposes a target P(rho) curve that overwrites InternalEnergy at commit (eos_functions.h:1337,1421). */
+         * in kick_functions.h:745, when COOL_MOLECFRAC_NONEQM/TWO_TEMPERATURE_PLASMA/GIZMO_TRACK_ELECTRON_STATE
+         * evolves auxiliary thermal/electron/chemistry state during native cooling (cooling.cc:2565,2862),
+         * or when non-ideal/target EOS macros overwrite InternalEnergy at commit (eos_functions.h:1337,1421). */
         if(glob_cnts[1] > 0) {continue;}
 #endif
         if(glob_cnts[0] < 32 || glob_cnts[0] > ML_CF_MAX_MEMBERS || glob_cnts[2] > 0 || !(glob_m[0] > 0.0) ||
@@ -2973,7 +2971,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 if(pm.has_gas && pm.has_bndry_collar) {
                     /* Arm native MFM cross-boundary face tracker alongside calibration so face-resolved
                      * exterior torque is ready on the very first deploy step after calibration! */
-                    cf_arm_face_track(r, glob_keys_sorted, pm.x_com, pm.r_cut);
+                    cf_arm_face_track(r, glob_keys_sorted, pm.x_com);
                 }
                 (void)ml_op_core_flow_begin_calibration(
                     MPI_COMM_WORLD, r, pc.cal_epoch,
@@ -3053,7 +3051,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
              * the next native hydro_force() pass and keep this pocket on native stepping! */
             double F_f0[3] = {0.0, 0.0, 0.0}, tau_f0[3] = {0.0, 0.0, 0.0};
             if(!cf_lookup_face_torque_at_com(r, glob_keys_sorted, pm.x_com, F_f0, tau_f0)) {
-                cf_arm_face_track(r, glob_keys_sorted, pm.x_com, pm.r_cut);
+                cf_arm_face_track(r, glob_keys_sorted, pm.x_com);
                 charge_exit_ms();
                 continue;
             }
@@ -3474,7 +3472,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(pm.has_gas && pm.has_bndry_collar) {
             /* Keep face-resolved tracker armed over [t_0, t_1] so closing native hydro_force()
              * measures the exact closing cross-boundary exterior torque at t_1! */
-            cf_arm_face_track(r, glob_keys_sorted, pm.x_com, pm.r_cut);
+            cf_arm_face_track(r, glob_keys_sorted, pm.x_com);
         }
         cf_invalidate_shadows_overlapping_keys(pc.member_keys, r);
         pc.pending_b_cut = b_cut;
@@ -4013,12 +4011,11 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         double u_min     = 1.0e-30;
     };
     CfRecPlan plans[ML_CF_MAX_POCKETS];
-    bool need_force_rerun = false;
 
     /* Phase 1: Evaluate ALL pending pockets against the current fresh hydro & face measurements
-     * WITHOUT settling any pocket yet! If any pocket fails and replaces its endpoint, NO other
-     * pocket settles against the discarded neighbor endpoint; all pending pockets stay armed and
-     * re-evaluate together after the caller refreshes native gravity + hydro + face measurements. */
+     * WITHOUT settling any pocket yet! If any pocket fails and replaces its endpoint, return true
+     * IMMEDIATELY so neither earlier pockets settle nor later pockets (which may have already used
+     * their single retry) are evaluated against stale forces/faces containing the discarded endpoint. */
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.pending_bndry_reconcile) {continue;}
@@ -4299,8 +4296,7 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             }
             gpu_particles_arena_invalidate();
             pc.pending_bndry_reconcile = true; /* Re-check exact trapezoidal flux after fresh gravity+hydro! */
-            need_force_rerun = true;
-            continue;
+            return true;
         }
 
         /* Defer settlement until ALL pending pockets fit simultaneously (no pocket may settle against
@@ -4310,8 +4306,6 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         plans[r].s_u    = (std::fabs(dE_rec) > 1.0e-14 * E_pock) ? (1.0 + dE_rec / u_slack) : 1.0;
         plans[r].u_min  = u_min;
     }
-
-    if(need_force_rerun) {return true;}
 
     /* Phase 2: ALL pending pockets simultaneously fit against the final converged force/face state;
      * apply exact unclipped trapezoidal COM momentum & thermal energy closure and settle budgets! */

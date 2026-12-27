@@ -211,7 +211,7 @@ struct MlCrossCutFluxView {
     /* CoreFlow face-resolved cross-boundary MFM force & torque accumulators (strictly 1 endpoint in pocket!) */
     const MlCrossCutKey *cf_keys;      /* concatenated sorted keys across up to 4 CoreFlow pockets (shared/UVM) */
     const int           *cf_key_off;   /* 5 ints [off_0..off_4] (shared/UVM) */
-    const double        *cf_xc_rb2;    /* 4*4 doubles [xc0,xc1,xc2,rb2] per pocket (shared/UVM) */
+    const double        *cf_xc;        /* 4*3 doubles [xc0,xc1,xc2] measurement center per pocket (shared/UVM) */
     double              *cf_ft_accum;  /* 4*6 doubles [Fx,Fy,Fz,taux,tauy,tauz] per pocket (shared/UVM) */
     double               cf_box_L[3];  /* >0 periodic wrap length per axis for lever arm (0 = non-periodic) */
     int                  cf_n_pockets; /* 0..4 active CoreFlow face-tracked pockets (0 when idle -> 1-branch bypass) */
@@ -265,20 +265,18 @@ bool ml_ss_cf_face_match_one(const MlCrossCutFluxView &v, int p,
                              double &rx_out, double &ry_out, double &rz_out)
 {
     if(p < 0 || p >= v.cf_n_pockets || v.cf_keys == nullptr || v.cf_key_off == nullptr ||
-       v.cf_xc_rb2 == nullptr || v.cf_ft_accum == nullptr) {return false;}
+       v.cf_xc == nullptr || v.cf_ft_accum == nullptr) {return false;}
     const int off = v.cf_key_off[p];
     const int n_p = v.cf_key_off[p + 1] - off;
     if(n_p <= 0) {return false;}
-    double rx = ax - v.cf_xc_rb2[p * 4 + 0];
-    double ry = ay - v.cf_xc_rb2[p * 4 + 1];
-    double rz = az - v.cf_xc_rb2[p * 4 + 2];
+    if(!ml_ss_crosscut_key_hit(v.cf_keys + off, n_p, aid, ach, agen)) {return false;}
+    if(ml_ss_crosscut_key_hit(v.cf_keys + off, n_p, nid, nch, ngen)) {return false;}
+    double rx = ax - v.cf_xc[p * 3 + 0];
+    double ry = ay - v.cf_xc[p * 3 + 1];
+    double rz = az - v.cf_xc[p * 3 + 2];
     if(v.cf_box_L[0] > 0.0) {if(rx > 0.5*v.cf_box_L[0]) rx -= v.cf_box_L[0]; else if(rx < -0.5*v.cf_box_L[0]) rx += v.cf_box_L[0];}
     if(v.cf_box_L[1] > 0.0) {if(ry > 0.5*v.cf_box_L[1]) ry -= v.cf_box_L[1]; else if(ry < -0.5*v.cf_box_L[1]) ry += v.cf_box_L[1];}
     if(v.cf_box_L[2] > 0.0) {if(rz > 0.5*v.cf_box_L[2]) rz -= v.cf_box_L[2]; else if(rz < -0.5*v.cf_box_L[2]) rz += v.cf_box_L[2];}
-    const double rb2 = v.cf_xc_rb2[p * 4 + 3];
-    if(rb2 > 0.0 && (rx*rx + ry*ry + rz*rz > rb2)) {return false;}
-    if(!ml_ss_crosscut_key_hit(v.cf_keys + off, n_p, aid, ach, agen)) {return false;}
-    if(ml_ss_crosscut_key_hit(v.cf_keys + off, n_p, nid, nch, ngen)) {return false;}
     rx_out = rx; ry_out = ry; rz_out = rz;
     return true;
 }
