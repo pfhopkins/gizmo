@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -1168,8 +1169,17 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         }
         double glob_rm[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
         MPI_Allreduce(loc_rm, glob_rm, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        for(int q = 0; q < 4; q++) {rec_mhd_glob_apply[q] = glob_rm[q];}
+        bool any_mhd_nz = false;
+        for(int q = 0; q < 4; q++) {
+            rec_mhd_glob_apply[q] = glob_rm[q];
+            if(!std::isfinite(glob_rm[q])) {return false;}
+            if(glob_rm[q] != 0.0) {any_mhd_nz = true;}
+        }
         rec_v_gas_glob = glob_rm[4];
+        if(!std::isfinite(rec_v_gas_glob) || (any_mhd_nz && !(rec_v_gas_glob > 0.0))) {
+            /* Refuse nonzero magnetic/cleaning recovery ledger when no finite positive gas volume remains. */
+            return false;
+        }
         const double de_rec_mhd = ml_op_mhd_compute_crosscut_demag_collective(
             MPI_COMM_WORLD, rec_gas_idx.empty() ? nullptr : rec_gas_idx.data(),
             (int)rec_gas_idx.size(), nullptr, rec_mhd_glob_apply, rec_v_gas_glob);
