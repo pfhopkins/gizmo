@@ -8872,6 +8872,125 @@ static int ngb_slice_trim_keep_pred(int j, int first_ex, const struct particle_d
                                         R, h_j, smode_t) ? 1 : 0;
 }
 
+/* Direct small-ghost slice scan for ngl_build_impl() (Wave 93W):
+ * Scans contiguous chunk slice_idx in [0, ghost_S) of [ghost_base, ghost_base + n_ghost_src)
+ * directly from device-resident P[]/CellP[] without a 1-CU ghost bitonic sort + BVH build.
+ * When kValidate && validate_row (aa == 0 && d_err_out != nullptr), calls sidx_describe_member
+ * with exact=1 verbatim so 7740/7742 refusal/not-current semantics match the BVH builder 1:1.
+ * Exact leaf pair test matches tile_member_accepted (exact frame) bit-for-bit. */
+template <bool kValidate, class Member>
+KOKKOS_INLINE_FUNCTION
+int ngl_direct_ghost_slice_scan(const Member &team,
+                                struct particle_data *P_dev,
+                                const struct gas_cell_data *CellP_dev,
+                                int ghost_base, int n_ghost_src,
+                                int slice_idx, int ghost_S,
+                                int type_bitmask, mode_b_radius_policy_t pol,
+                                integertime ti_ref,
+                                const struct DriftKickTableView &tables,
+                                double growth, double kernel_floor,
+                                const double pos_i[3], double h_i,
+                                double j_rad_scale, int smode,
+                                int *store, int cap, int vlen,
+                                bool validate_row, int *d_err_out)
+{
+    if(n_ghost_src <= 0 || ghost_S <= 0 || slice_idx < 0 || slice_idx >= ghost_S) {return 0;}
+    const int chunk = (n_ghost_src + ghost_S - 1) / ghost_S;
+    const int s_lo = slice_idx * chunk;
+    const int s_hi = (s_lo + chunk < n_ghost_src) ? (s_lo + chunk) : n_ghost_src;
+    const int s_len = (s_hi > s_lo) ? (s_hi - s_lo) : 0;
+    if(s_len <= 0) {return 0;}
+    const double h2_i = h_i * h_i;
+    return ngl_vector_ballot_compact(team, s_len, vlen, 0,
+        [&](const int k) -> int {
+            const int j = ghost_base + s_lo + k;
+            if(!sfc_pool_member(&P_dev[j], type_bitmask)) {return -1;}
+            double cx, cy, cz, r_j;
+            if constexpr (kValidate) {
+                if(validate_row && d_err_out) {
+                    struct SidxMember m;
+                    if(sidx_describe_member(j, P_dev, CellP_dev, pol, ti_ref, tables, growth, kernel_floor, /*exact=*/1, m)) {
+                        Kokkos::atomic_inc(&d_err_out[0]);
+                        return -1;
+                    }
+                    if(!m.current) {
+                        Kokkos::atomic_inc(&d_err_out[1]);
+                        return -1;
+                    }
+                    cx = m.center[0]; cy = m.center[1]; cz = m.center[2];
+                    r_j = m.r;
+                } else {
+                    cx = (double)P_dev[j].Pos[0];
+                    cy = (double)P_dev[j].Pos[1];
+                    cz = (double)P_dev[j].Pos[2];
+                    r_j = (smode == NGB_SEARCH_ONEWAY) ? 0.0 : nlr_particle_symmetric_radius(P_dev[j], pol);
+                }
+            } else {
+                (void)CellP_dev; (void)ti_ref; (void)tables; (void)growth; (void)kernel_floor;
+                (void)validate_row; (void)d_err_out;
+                cx = (double)P_dev[j].Pos[0];
+                cy = (double)P_dev[j].Pos[1];
+                cz = (double)P_dev[j].Pos[2];
+                r_j = (smode == NGB_SEARCH_ONEWAY) ? 0.0 : nlr_particle_symmetric_radius(P_dev[j], pol);
+            }
+            const double h_max = (smode == NGB_SEARCH_ONEWAY)
+                               ? h_i
+                               : ((h_i > r_j * j_rad_scale) ? h_i : (r_j * j_rad_scale));
+            const double pair_search_r2 = (smode == NGB_SEARCH_ONEWAY) ? h2_i : (h_max * h_max);
+            MyDouble xtmp = 0;
+            const double dx_raw = pos_i[0] - cx;
+            const double dy_raw = pos_i[1] - cy;
+            const double dz_raw = pos_i[2] - cz;
+            const double adx = NGB_PERIODIC_BOX_LONG_X(dx_raw, dy_raw, dz_raw, 1);
+            if(adx >= h_max) {return -1;}
+            const double ady = NGB_PERIODIC_BOX_LONG_Y(dx_raw, dy_raw, dz_raw, 1);
+            if(ady >= h_max) {return -1;}
+            const double adz = NGB_PERIODIC_BOX_LONG_Z(dx_raw, dy_raw, dz_raw, 1);
+            if(adz >= h_max) {return -1;}
+            return (adx * adx + ady * ady + adz * adz < pair_search_r2) ? j : -1;
+        },
+        [&](const int j, const int pos) {
+            if(store && pos < cap) {store[pos] = j;}
+        });
+}
+
+/* Unified per-slice walk dispatch shared by slice_count, slice_single, slice_single_exact,
+ * and slice_fill: routes direct-ghost slices to ngl_direct_ghost_slice_scan<kValidate> and
+ * all other slices to bvh_subtree_root_for_slice + sidx_search_segment_root_team_lds. */
+template <bool kValidate, class Member>
+KOKKOS_INLINE_FUNCTION
+int ngl_slice_eval_one(const Member &team, bool is_ghost, bool use_direct_ghost,
+                       int s, int own_d, int ghost_d,
+                       const struct SidxSegmentView &own_walk,
+                       const struct SidxSegmentView &ghost_walk,
+                       struct particle_data *P_exact,
+                       const struct gas_cell_data *CellP_exact,
+                       int dg_base, int dg_cnt, int dg_S,
+                       int tbm_exact, mode_b_radius_policy_t pol_exact,
+                       integertime dg_ti, const struct DriftKickTableView &dg_tables,
+                       double dg_growth, double dg_kfloor,
+                       const double pos_i[3], double h_i,
+                       double j_rad_scale, int smode,
+                       int *store, int cap, int *row_stack, int vlen,
+                       bool validate_row, int *direct_err_out)
+{
+    if(is_ghost && use_direct_ghost) {
+        return ngl_direct_ghost_slice_scan<kValidate>(team, P_exact, CellP_exact, dg_base, dg_cnt,
+                                                      s, dg_S, tbm_exact, pol_exact, dg_ti, dg_tables,
+                                                      dg_growth, dg_kfloor, pos_i, h_i, j_rad_scale, smode,
+                                                      store, cap, vlen, validate_row, direct_err_out);
+    }
+    const int s_depth = is_ghost ? ghost_d : own_d;
+    const struct SidxSegmentView &seg = is_ghost ? ghost_walk : own_walk;
+    const int root = bvh_subtree_root_for_slice(pos_i, h_i, j_rad_scale, smode,
+                                                seg.bvh, seg.root, nullptr, (1u << 6) - 1u,
+                                                seg.frame, s_depth, s);
+    return (root >= 0)
+        ? sidx_search_segment_root_team_lds(team, seg, root, pos_i, h_i, j_rad_scale, smode,
+                                            store, cap, row_stack, vlen, 1)
+        : 0;
+}
+
 static void ngl_build_impl(struct particle_data *P_shared, int num_total, int *active_indices_host, int num_active,
                            int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl, gpu_spatial_index_t *cached_idx,
                            double search_radius_factor, const double *search_radii_host, const double *source_positions_host,
@@ -10070,6 +10189,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         bool raise_async = false;
         bool query_async = false;
         bool ghost_pending = false;
+        bool direct_ghost_check_pending = false;
         bool status_pinned = false;
         bool small_meta_pinned = false;
         bool readbacks_staged = false;
@@ -10083,7 +10203,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         int num_active = 0;
         long queries_bad_out = 0;
 
-        bool has_pending() const { return raise_async || query_async || ghost_pending; }
+        bool has_pending() const { return raise_async || query_async || ghost_pending || direct_ghost_check_pending; }
 
         void arm_status_clear(const Kokkos::DefaultExecutionSpace &ex) {
             if(status_pinned) {return;}
@@ -10118,7 +10238,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 Kokkos::deep_copy(ex, UmPinI(g_ngl_scratch_pool.ngl_status_pin, 4),
                                       UmDevCI(g_ngl_scratch_pool.ngl_status_d, 4));
             }
-            if(ghost_pending && small_meta_pinned && g_sidx_ghost_pool.d_small_meta && g_sidx_ghost_pool.h_small_meta_pin) {
+            if((ghost_pending || direct_ghost_check_pending) && small_meta_pinned && g_sidx_ghost_pool.d_small_meta && g_sidx_ghost_pool.h_small_meta_pin) {
                 Kokkos::deep_copy(ex, UmPinI(g_sidx_ghost_pool.h_small_meta_pin, 4),
                                       UmDevCI(g_sidx_ghost_pool.d_small_meta, 4));
                 readbacks_staged = true;
@@ -10136,6 +10256,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 sidx_segment_free(&fresh_ghost);
                 ghost_pending = false;
             }
+            direct_ghost_check_pending = false;
             query_async = false;
             readbacks_staged = false;
             release_small_meta();
@@ -10160,9 +10281,11 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             const bool had_raise = raise_async;
             const bool had_query = query_async;
             const bool had_ghost = ghost_pending;
+            const bool had_direct = direct_ghost_check_pending;
             const bool meta_ready = readbacks_staged && small_meta_pinned && (g_sidx_ghost_pool.h_small_meta_pin != nullptr);
             raise_async = false;
             query_async = false;
+            direct_ghost_check_pending = false;
             readbacks_staged = false;
 
             const int raise_fault = (status_pinned && g_ngl_scratch_pool.ngl_status_pin) ? g_ngl_scratch_pool.ngl_status_pin[0] : 0;
@@ -10175,7 +10298,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             release_small_meta();
             if(status_pinned) {g_ngl_scratch_pool.status_in_use = 0; status_pinned = false;}
 
-            if(dev_err || (had_ghost && !meta_ready)) {
+            if(dev_err || ((had_ghost || had_direct) && !meta_ready)) {
                 if(had_raise && own_seg) {own_seg->rebuild_needed = 1;}
                 if(had_ghost) {sidx_segment_free(&fresh_ghost); ghost_pending = false;}
                 if(gizmo_controlled_stop_local_reason() == NULL) {
@@ -10191,10 +10314,10 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                               "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
                 return 1;
             }
-            if(had_ghost) {
+            if(had_ghost || had_direct) {
                 ghost_pending = false;
                 if(gh_refused > 0) {
-                    sidx_segment_free(&fresh_ghost);
+                    if(had_ghost) {sidx_segment_free(&fresh_ghost);}
                     char msg[320];
                     snprintf(msg, sizeof(msg), "spatial index build (caller '%s') on the device route: a member's clock is outside [0, now] or its "
                              "position or velocity is not finite, so no search can bound where it is; spatial index left unbuilt",
@@ -10203,7 +10326,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     return 1;
                 }
                 if(gh_not_cur > 0) {
-                    sidx_segment_free(&fresh_ghost);
+                    if(had_ghost) {sidx_segment_free(&fresh_ghost);}
                     char msg[320];
                     snprintf(msg, sizeof(msg), "gpu_ngb_list_build (caller '%s'): an imported particle is "
                              "not at the time of this search although its import was certified current; neighbour list left empty",
@@ -10211,18 +10334,20 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     gizmo_request_controlled_stop(7742, msg, __FILE__, __LINE__, __FUNCTION__);
                     return 1;
                 }
-                fresh_ghost.ntiles = gh_ntiles;
-                fresh_ghost.bvh_nnodes = gh_nnodes;
-                fresh_ghost.num_pool = gh_ntiles * TILE_TARGET_SIZE;
-                fresh_ghost.bvh_root = 0;
-                fresh_ghost.rows_are_positions = 1;
-                fresh_ghost.rebuild_needed = 0;
-                fresh_ghost.ghost_provenance_when_built = ghost_provenance_epoch();
-                fresh_ghost.valid = 1;
-                *ghost_dst = fresh_ghost;
-                fresh_ghost = gpu_index_segment_t{};
-                idx_dst->cache_tbm = type_bitmask;
-                idx_dst->cache_radius_policy = radius_policy;
+                if(had_ghost) {
+                    fresh_ghost.ntiles = gh_ntiles;
+                    fresh_ghost.bvh_nnodes = gh_nnodes;
+                    fresh_ghost.num_pool = gh_ntiles * TILE_TARGET_SIZE;
+                    fresh_ghost.bvh_root = 0;
+                    fresh_ghost.rows_are_positions = 1;
+                    fresh_ghost.rebuild_needed = 0;
+                    fresh_ghost.ghost_provenance_when_built = ghost_provenance_epoch();
+                    fresh_ghost.valid = 1;
+                    *ghost_dst = fresh_ghost;
+                    fresh_ghost = gpu_index_segment_t{};
+                    idx_dst->cache_tbm = type_bitmask;
+                    idx_dst->cache_radius_policy = radius_policy;
+                }
             }
             if(had_query && query_bad > 0) {
                 queries_bad_out = (long)query_bad;
@@ -10241,6 +10366,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 }
                 if(ghost_pending) {sidx_segment_free(&fresh_ghost); ghost_pending = false;}
                 if(raise_async) {g_sidx_raise_ws.idx_in_use = 0; raise_async = false;}
+                direct_ghost_check_pending = false;
                 query_async = false;
             }
             release_small_meta();
@@ -10294,38 +10420,71 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                        "list left empty", caller_label ? caller_label : "?");
         return;
     }
+    const int n_ghost_src = walk_ghosts ? (ghost_end - ghost_base) : 0;
+    bool direct_ghost_scan = false;
+    struct DriftKickTableView direct_ghost_tables{};
+    double direct_ghost_growth = 1.0;
+    double direct_ghost_kfloor = 0.0;
     if(walk_ghosts && !ghost->valid) {
-        /* Built aside and published only whole: a build that fails leaves no part of a
-         * segment visible, and the owned segment untouched. For small exact device ghost
-         * segments (<= 2048 ghosts), launch single-kernel fused builder and verify/publish
-         * at ngl_build_impl's end-of-build fence (1 launch, 0 intermediate fences). */
-        const struct SidxParticleSource src = {P_shared, CellP, ghost_base, ghost_end - ghost_base, ghost_base, type_bitmask, 1, 0};
-        if(!callers_array && P_shared == P) {pending.arm_status_clear(Kokkos::DefaultExecutionSpace());}
-        const bool try_fused_ghost = pending.status_pinned
-            && !gizmo_gpu_default_space_is_host()
-            && src.count > 0 && src.count <= SIDX_FUSED_GHOST_MAX_SOURCE
-            && pending.pin_small_meta();
-        if(try_fused_ghost && sidx_try_build_ghost_small_fused_async(
-                src, radius_policy, t_now, caller_label, &pending.fresh_ghost, g_sidx_ghost_pool.d_small_meta)) {
-            pending.ghost_pending = true;
-        } else {
-            pending.release_small_meta();
-            gpu_index_segment_t fresh;
-            if(sidx_build_segment_now(src, 0, 0, radius_policy, caller_label, &fresh, &report)) {
-                ngl_leave_csr_empty(gnl, num_active);
-                return;
+        /* For small active + small ghost sets on GPU, bypass the 1-CU ghost bitonic sort + BVH
+         * build entirely and scan [ghost_base, ghost_end) directly inside the slice kernel across
+         * CUs with aa==0 SSOT sidx_describe_member validation. Any fallback out of slice mode
+         * builds idx->ghost synchronously before entering the non-slice GPU path. */
+        const int dg_S_init = (n_ghost_src <= 256) ? 1 : ((n_ghost_src <= 1024) ? 2 : 4);
+        const bool can_direct_ghost =
+            !gizmo_gpu_default_space_is_host()
+            && !callers_array && P_shared == P
+            && gizmo_particle_storage_device_reads_in_place()
+            && max_pairs < 0 && fit_sources == nullptr
+            && num_active >= 1 && num_active <= 256
+            && n_ghost_src >= 1 && n_ghost_src <= 2048
+            && (int64_t)num_active * (int64_t)n_ghost_src <= 524288LL
+            && own->valid && own->ntiles >= 64 && own->bvh_root >= 0
+            && ngl_walk_lanes_per_query(num_active) >= 8
+            && (int64_t)num_active * (int64_t)(8 + dg_S_init) <= (int64_t)NGL_SLICE_MAX_TOTAL;
+        if(can_direct_ghost) {
+            gx_walk_drift_tables_refresh();
+            if(g_walk_drift_tables_ok) {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                direct_ghost_tables = g_walk_drift_tables;
+                direct_ghost_growth = kernel_radius_drift_max_growth_factor();
+                direct_ghost_kfloor = All.MinKernelRadius;
+                direct_ghost_scan = true;
             }
-            if(!fresh.rows_are_positions) {
-                sidx_segment_free(&fresh);
-                ngl_stop_empty(gnl, num_active, 7742, __LINE__, "gpu_ngb_list_build (caller '%s'): an imported particle is "
-                               "not at the time of this search although its import was certified current; neighbour list "
-                               "left empty", caller_label ? caller_label : "?");
-                return;
+        }
+        if(!direct_ghost_scan) {
+            /* Built aside and published only whole: a build that fails leaves no part of a
+             * segment visible, and the owned segment untouched. For small exact device ghost
+             * segments (<= 2048 ghosts), launch single-kernel fused builder and verify/publish
+             * at ngl_build_impl's end-of-build fence (1 launch, 0 intermediate fences). */
+            const struct SidxParticleSource src = {P_shared, CellP, ghost_base, ghost_end - ghost_base, ghost_base, type_bitmask, 1, 0};
+            if(!callers_array && P_shared == P) {pending.arm_status_clear(Kokkos::DefaultExecutionSpace());}
+            const bool try_fused_ghost = pending.status_pinned
+                && !gizmo_gpu_default_space_is_host()
+                && src.count > 0 && src.count <= SIDX_FUSED_GHOST_MAX_SOURCE
+                && pending.pin_small_meta();
+            if(try_fused_ghost && sidx_try_build_ghost_small_fused_async(
+                    src, radius_policy, t_now, caller_label, &pending.fresh_ghost, g_sidx_ghost_pool.d_small_meta)) {
+                pending.ghost_pending = true;
+            } else {
+                pending.release_small_meta();
+                gpu_index_segment_t fresh;
+                if(sidx_build_segment_now(src, 0, 0, radius_policy, caller_label, &fresh, &report)) {
+                    ngl_leave_csr_empty(gnl, num_active);
+                    return;
+                }
+                if(!fresh.rows_are_positions) {
+                    sidx_segment_free(&fresh);
+                    ngl_stop_empty(gnl, num_active, 7742, __LINE__, "gpu_ngb_list_build (caller '%s'): an imported particle is "
+                                   "not at the time of this search although its import was certified current; neighbour list "
+                                   "left empty", caller_label ? caller_label : "?");
+                    return;
+                }
+                fresh.ghost_provenance_when_built = ghost_provenance_epoch();
+                *ghost = fresh;
+                idx->cache_tbm = type_bitmask;
+                idx->cache_radius_policy = radius_policy;
             }
-            fresh.ghost_provenance_when_built = ghost_provenance_epoch();
-            *ghost = fresh;
-            idx->cache_tbm = type_bitmask;
-            idx->cache_radius_policy = radius_policy;
         }
     }
 
@@ -10856,14 +11015,18 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             const int own_max_d   = has_own_seg   ? max_seg_depth(own_view.ntiles)   : 0;
             /* Never descend into an async pending ghost BVH (host max_ntiles may exceed actual device ntiles):
              * walk it unsliced from root 0 (ghost_d = 0 -> 1 slice) while slicing own_view across CUs. */
-            const int ghost_max_d = (has_ghost_seg && !pending.ghost_pending) ? max_seg_depth(ghost_view.ntiles) : 0;
+            const int ghost_max_d = (!direct_ghost_scan && has_ghost_seg && !pending.ghost_pending) ? max_seg_depth(ghost_view.ntiles) : 0;
             int own_d   = has_own_seg   ? (own_max_d < 3 ? own_max_d : 3)     : 0;
-            int ghost_d = (has_ghost_seg && !pending.ghost_pending) ? (ghost_max_d < 3 ? ghost_max_d : 3) : 0;
+            int ghost_d = (!direct_ghost_scan && has_ghost_seg && !pending.ghost_pending) ? (ghost_max_d < 3 ? ghost_max_d : 3) : 0;
+            const int direct_ghost_S = direct_ghost_scan
+                ? ((n_ghost_src <= 256) ? 1 : ((n_ghost_src <= 1024) ? 2 : 4))
+                : 0;
             auto seg_slices = [&](bool en, int d) { return en ? (1 << d) : 0; };
-            while(num_active * (seg_slices(has_own_seg, own_d) + seg_slices(has_ghost_seg, ghost_d)) < 2048) {
+            auto cur_ghost_slices = [&]() { return direct_ghost_scan ? direct_ghost_S : seg_slices(has_ghost_seg, ghost_d); };
+            while(num_active * (seg_slices(has_own_seg, own_d) + cur_ghost_slices()) < 2048) {
                 const bool can_own   = has_own_seg   && (own_d < own_max_d)
-                    && (num_active * ((1 << (own_d + 1)) + seg_slices(has_ghost_seg, ghost_d)) <= NGL_SLICE_MAX_TOTAL);
-                const bool can_ghost = has_ghost_seg && (ghost_d < ghost_max_d)
+                    && (num_active * ((1 << (own_d + 1)) + cur_ghost_slices()) <= NGL_SLICE_MAX_TOTAL);
+                const bool can_ghost = !direct_ghost_scan && has_ghost_seg && (ghost_d < ghost_max_d)
                     && (num_active * (seg_slices(has_own_seg, own_d) + (1 << (ghost_d + 1))) <= NGL_SLICE_MAX_TOTAL);
                 if(!can_own && !can_ghost) {break;}
                 if(can_own && (!can_ghost || (own_view.ntiles >> own_d) >= (ghost_view.ntiles >> ghost_d))) {
@@ -10873,15 +11036,16 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 }
             }
             const int own_S = seg_slices(has_own_seg, own_d);
-            const int ghost_S = seg_slices(has_ghost_seg, ghost_d);
+            const int ghost_S = cur_ghost_slices();
             const int slices_per_row = own_S + ghost_S;
             const int total_slices = num_active * slices_per_row;
             const int vlen = ngl_walk_lanes_per_query(num_active);
             int *d_sc = nullptr;
             int64_t *d_so = nullptr;
-            if((own_d >= 1 || ghost_d >= 1) && slices_per_row >= 2
+            if((own_d >= 1 || ghost_d >= 1 || direct_ghost_S >= 1) && slices_per_row >= 2
                && total_slices > 0 && total_slices <= NGL_SLICE_MAX_TOTAL && vlen >= 8
-               && ngl_scratch_pool_ensure_slice(&d_sc, &d_so)) {
+               && ngl_scratch_pool_ensure_slice(&d_sc, &d_so)
+               && (!direct_ghost_scan || pending.pin_small_meta())) {
                 int *d_slice_cand = nullptr;
                 int *d_slice_meta = nullptr;
                 int *h_slice_meta_pin = nullptr;
@@ -10895,35 +11059,48 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 const double *radii = d_radii;
                 const double *src_pos = d_source_pos;
                 const struct SidxSegmentView own_walk = own_view, ghost_walk = ghost_view;
-                const int *const status_chk = pending.status_pinned ? g_ngl_scratch_pool.ngl_status_d : nullptr;
-                const int *const gmeta_chk  = pending.ghost_pending ? g_sidx_ghost_pool.d_small_meta : nullptr;
+                const int *const status_chk     = pending.status_pinned ? g_ngl_scratch_pool.ngl_status_d : nullptr;
+                const int *const gmeta_chk      = pending.ghost_pending ? g_sidx_ghost_pool.d_small_meta : nullptr;
+                const int *const gmeta_scan_chk = (pending.ghost_pending || direct_ghost_scan) ? g_sidx_ghost_pool.d_small_meta : nullptr;
+                int *const d_direct_err_dev     = direct_ghost_scan ? g_sidx_ghost_pool.d_small_meta : nullptr;
+                struct particle_data *const P_exact = P_shared;
+                const struct gas_cell_data *const CellP_exact = CellP;
+                const int tbm_exact = type_bitmask;
+                const mode_b_radius_policy_t pol_exact = radius_policy;
+                const int first_ex_exact = walk_ghosts ? ghost_base : num_total;
+                const bool use_direct_ghost = direct_ghost_scan;
+                const int dg_base = ghost_base;
+                const int dg_cnt = n_ghost_src;
+                const int dg_S = direct_ghost_S;
+                const integertime dg_ti = t_now;
+                const struct DriftKickTableView dg_tables = direct_ghost_tables;
+                const double dg_growth = direct_ghost_growth;
+                const double dg_kfloor = direct_ghost_kfloor;
                 using NglScratchI = Kokkos::View<int *, Kokkos::DefaultExecutionSpace::scratch_memory_space,
                                                  Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                 const size_t per_row_sh = NglScratchI::shmem_size(TILE_BVH_STACK_SIZE);
-                const auto slice_count_fn = KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
-                    const int idx = team.league_rank();
-                    if((status_chk && (status_chk[0] || status_chk[1]))
-                       || (gmeta_chk && (gmeta_chk[0] || gmeta_chk[1]))) {
-                        Kokkos::single(Kokkos::PerThread(team), [&]() {d_sc[idx] = 0;});
-                        return;
-                    }
-                    const int aa = idx / slices_per_row;
-                    const int rem = idx - aa * slices_per_row;
-                    const bool is_ghost = (rem >= own_S);
-                    const int s = is_ghost ? (rem - own_S) : rem;
-                    const int s_depth = is_ghost ? ghost_d : own_d;
-                    const struct SidxSegmentView &seg = is_ghost ? ghost_walk : own_walk;
-                    const double h_i = radii[aa] * sr_fac;
-                    const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
-                    const int root = bvh_subtree_root_for_slice(pos_i, h_i, j_rad_scale, smode,
-                                                                seg.bvh, seg.root, nullptr, (1u << 6) - 1u,
-                                                                seg.frame, s_depth, s);
-                    NglScratchI row_stack(team.thread_scratch(0), TILE_BVH_STACK_SIZE);
-                    const int cnt = (root >= 0)
-                        ? sidx_search_segment_root_team_lds(team, seg, root, pos_i, h_i, j_rad_scale, smode,
-                                                            nullptr, 0, row_stack.data(), vlen, 1)
-                        : 0;
-                    Kokkos::single(Kokkos::PerThread(team), [&]() {d_sc[idx] = cnt;});
+                const auto make_slice_count = [&](int *direct_err_out) {
+                    return KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                        const int idx = team.league_rank();
+                        if((status_chk && (status_chk[0] || status_chk[1]))
+                           || (gmeta_chk && (gmeta_chk[0] || gmeta_chk[1]))) {
+                            Kokkos::single(Kokkos::PerThread(team), [&]() {d_sc[idx] = 0;});
+                            return;
+                        }
+                        const int aa = idx / slices_per_row;
+                        const int rem = idx - aa * slices_per_row;
+                        const bool is_ghost = (rem >= own_S);
+                        const int s = is_ghost ? (rem - own_S) : rem;
+                        const double h_i = radii[aa] * sr_fac;
+                        const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
+                        NglScratchI row_stack(team.thread_scratch(0), TILE_BVH_STACK_SIZE);
+                        const int cnt = ngl_slice_eval_one<true>(
+                            team, is_ghost, use_direct_ghost, s, own_d, ghost_d, own_walk, ghost_walk,
+                            P_exact, CellP_exact, dg_base, dg_cnt, dg_S, tbm_exact, pol_exact,
+                            dg_ti, dg_tables, dg_growth, dg_kfloor, pos_i, h_i, j_rad_scale, smode,
+                            nullptr, 0, row_stack.data(), vlen, (aa == 0), direct_err_out);
+                        Kokkos::single(Kokkos::PerThread(team), [&]() {d_sc[idx] = cnt;});
+                    };
                 };
                 const auto slice_single_fn = KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
                     const int idx = team.league_rank();
@@ -10936,29 +11113,21 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     const int rem = idx - aa * slices_per_row;
                     const bool is_ghost = (rem >= own_S);
                     const int s = is_ghost ? (rem - own_S) : rem;
-                    const int s_depth = is_ghost ? ghost_d : own_d;
-                    const struct SidxSegmentView &seg = is_ghost ? ghost_walk : own_walk;
                     const double h_i = radii[aa] * sr_fac;
                     const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
-                    const int root = bvh_subtree_root_for_slice(pos_i, h_i, j_rad_scale, smode,
-                                                                seg.bvh, seg.root, nullptr, (1u << 6) - 1u,
-                                                                seg.frame, s_depth, s);
-                    NglScratchI row_stack(team.thread_scratch(0), TILE_BVH_STACK_SIZE);
                     int *const dst_slice = d_slice_cand ? (&d_slice_cand[(size_t)idx * (size_t)slice_stride]) : nullptr;
                     const int cap_slice = d_slice_cand ? slice_stride : 0;
-                    const int cnt = (root >= 0)
-                        ? sidx_search_segment_root_team_lds(team, seg, root, pos_i, h_i, j_rad_scale, smode,
-                                                            dst_slice, cap_slice, row_stack.data(), vlen, 1)
-                        : 0;
+                    NglScratchI row_stack(team.thread_scratch(0), TILE_BVH_STACK_SIZE);
+                    const int cnt = ngl_slice_eval_one<true>(
+                        team, is_ghost, use_direct_ghost, s, own_d, ghost_d, own_walk, ghost_walk,
+                        P_exact, CellP_exact, dg_base, dg_cnt, dg_S, tbm_exact, pol_exact,
+                        dg_ti, dg_tables, dg_growth, dg_kfloor, pos_i, h_i, j_rad_scale, smode,
+                        dst_slice, cap_slice, row_stack.data(), vlen, (aa == 0), d_direct_err_dev);
                     Kokkos::single(Kokkos::PerThread(team), [&]() {
                         d_sc[idx] = cnt;
                         if(d_slice_meta && cnt > slice_stride) {Kokkos::atomic_store(&d_slice_meta[1], 1);}
                     });
                 };
-                const struct particle_data *const P_exact = P_shared;
-                const int tbm_exact = type_bitmask;
-                const mode_b_radius_policy_t pol_exact = radius_policy;
-                const int first_ex_exact = walk_ghosts ? ghost_base : num_total;
                 const auto slice_single_exact_fn = KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
                     const int idx = team.league_rank();
                     if((status_chk && (status_chk[0] || status_chk[1]))
@@ -10970,20 +11139,16 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     const int rem = idx - aa * slices_per_row;
                     const bool is_ghost = (rem >= own_S);
                     const int s = is_ghost ? (rem - own_S) : rem;
-                    const int s_depth = is_ghost ? ghost_d : own_d;
-                    const struct SidxSegmentView &seg = is_ghost ? ghost_walk : own_walk;
                     const double h_i = radii[aa] * sr_fac;
                     const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
-                    const int root = bvh_subtree_root_for_slice(pos_i, h_i, j_rad_scale, smode,
-                                                                seg.bvh, seg.root, nullptr, (1u << 6) - 1u,
-                                                                seg.frame, s_depth, s);
-                    NglScratchI row_stack(team.thread_scratch(0), TILE_BVH_STACK_SIZE);
                     int *const dst_slice = d_slice_cand ? (&d_slice_cand[(size_t)idx * (size_t)slice_stride]) : nullptr;
                     const int cap_slice = d_slice_cand ? slice_stride : 0;
-                    int cnt = (root >= 0)
-                        ? sidx_search_segment_root_team_lds(team, seg, root, pos_i, h_i, j_rad_scale, smode,
-                                                            dst_slice, cap_slice, row_stack.data(), vlen, 1)
-                        : 0;
+                    NglScratchI row_stack(team.thread_scratch(0), TILE_BVH_STACK_SIZE);
+                    int cnt = ngl_slice_eval_one<true>(
+                        team, is_ghost, use_direct_ghost, s, own_d, ghost_d, own_walk, ghost_walk,
+                        P_exact, CellP_exact, dg_base, dg_cnt, dg_S, tbm_exact, pol_exact,
+                        dg_ti, dg_tables, dg_growth, dg_kfloor, pos_i, h_i, j_rad_scale, smode,
+                        dst_slice, cap_slice, row_stack.data(), vlen, (aa == 0), d_direct_err_dev);
                     if(cnt > slice_stride) {
                         Kokkos::single(Kokkos::PerThread(team), [&]() {
                             d_sc[idx] = cnt;
@@ -10991,7 +11156,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         });
                         return;
                     }
-                    if(cnt > 0 && dst_slice) {
+                    if(!is_ghost && cnt > 0 && dst_slice) {
                         /* cnt is row-uniform across all vlen lanes (TileCandidateStoreTeam::count);
                          * team_barrier ensures cross-lane stores into dst_slice[0..cnt-1] are visible. */
                         team.team_barrier();
@@ -11018,17 +11183,14 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         const int rem = idx - aa * slices_per_row;
                         const bool is_ghost = (rem >= own_S);
                         const int s = is_ghost ? (rem - own_S) : rem;
-                        const int s_depth = is_ghost ? ghost_d : own_d;
-                        const struct SidxSegmentView &seg = is_ghost ? ghost_walk : own_walk;
                         const double h_i = radii[aa] * sr_fac;
                         const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
-                        const int root = bvh_subtree_root_for_slice(pos_i, h_i, j_rad_scale, smode,
-                                                                    seg.bvh, seg.root, nullptr, (1u << 6) - 1u,
-                                                                    seg.frame, s_depth, s);
-                        if(root < 0) {return;}
                         NglScratchI row_stack(team.thread_scratch(0), TILE_BVH_STACK_SIZE);
-                        (void)sidx_search_segment_root_team_lds(team, seg, root, pos_i, h_i, j_rad_scale, smode,
-                                                                &neighbors_ptr[dst], sc, row_stack.data(), vlen, 1);
+                        (void)ngl_slice_eval_one<false>(
+                            team, is_ghost, use_direct_ghost, s, own_d, ghost_d, own_walk, ghost_walk,
+                            P_exact, CellP_exact, dg_base, dg_cnt, dg_S, tbm_exact, pol_exact,
+                            dg_ti, dg_tables, dg_growth, dg_kfloor, pos_i, h_i, j_rad_scale, smode,
+                            &neighbors_ptr[dst], sc, row_stack.data(), vlen, false, nullptr);
                     };
                 };
                 static int s_ngb_slice_count_rows_max[7]  = {-1, -1, -1, -1, -1, -1, -1};
@@ -11038,7 +11200,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 for(int w = vlen; w > 1 && vslot < 6; w >>= 1) {++vslot;}
                 int count_rows_max = s_ngb_slice_count_rows_max[vslot];
                 if(count_rows_max < 0) {
-                    const int cmax = gizmo_gpu_team_size_max_rows(slice_count_fn, vlen, per_row_sh);
+                    const int cmax = gizmo_gpu_team_size_max_rows(make_slice_count(nullptr), vlen, per_row_sh);
                     const int fmax = (cmax >= 1) ? gizmo_gpu_team_size_max_rows(make_slice_fill(nullptr), vlen, per_row_sh) : 0;
                     count_rows_max = (cmax < fmax) ? cmax : fmax;
                     if(count_rows_max > 0) {s_ngb_slice_count_rows_max[vslot] = count_rows_max;}
@@ -11108,7 +11270,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                     if(drift_cnt_clr) {drift_cnt_clr[0] = 0; drift_cnt_clr[1] = 0;}
                                     if(write_meta) {
                                         const bool prod_bad = (status_chk && (status_chk[0] || status_chk[1]))
-                                            || (gmeta_chk && (gmeta_chk[0] || gmeta_chk[1]));
+                                            || (gmeta_scan_chk && (gmeta_scan_chk[0] || gmeta_scan_chk[1]));
                                         const int ovf_flag = d_slice_meta[1];
                                         const bool fast_ok = !prod_bad && (ovf_flag == 0)
                                             && (grand >= 0) && (grand <= meta_cap);
@@ -11166,7 +11328,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                              * make_slice_fill (covers Path B, drift-refused, and post-drift realloc sites). */
                             Kokkos::TeamPolicy<> rpol(slice_exec, total_slices, 1, vlen);
                             rpol.set_scratch_size(0, Kokkos::PerThread(per_row_sh));
-                            Kokkos::parallel_for("ngb_slice_recount", rpol, slice_count_fn);
+                            Kokkos::parallel_for("ngb_slice_recount", rpol, make_slice_count(nullptr));
                             launch_slice_scan("ngb_slice_scan_recount", /*write_meta=*/false, 0, nullptr);
                             OTH_CONTROL_SITE(NglBuildFence);
                             slice_exec.fence("ngb_slice_recount");
@@ -11240,6 +11402,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         return false;
                     };
 
+                    if(direct_ghost_scan) {
+                        Kokkos::deep_copy(slice_exec,
+                            Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                                g_sidx_ghost_pool.d_small_meta, 4), 0);
+                        pending.direct_ghost_check_pending = true;
+                    }
                     if(use_slice_single) {
                         const bool need_drift_sl = !pool_current;
                         const bool need_trim_sl  = !own_frame.exact;
@@ -11920,7 +12088,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         /* Fallback when 4 MiB candidate buffer was declined by HBM budget: original 2-pass count/fill. */
                         Kokkos::TeamPolicy<> cpol(slice_exec, total_slices, 1, vlen);
                         cpol.set_scratch_size(0, Kokkos::PerThread(per_row_sh));
-                        Kokkos::parallel_for("ngb_slice_count", cpol, slice_count_fn);
+                        Kokkos::parallel_for("ngb_slice_count", cpol, make_slice_count(d_direct_err_dev));
                         if(gizmo_gpu_check_launch_error("ngb_slice_count", num_active) != 0) {
                             slice_exec.fence("ngb_slice_count_launch_err");
                             pending.discard_after_fence(true);
@@ -11950,9 +12118,52 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     }
                 } else {
                     slice_guard.release();
+                    if(direct_ghost_scan && !pending.ghost_pending) {pending.release_small_meta();}
                 }
             }
         }
+    }
+    if(!slice_done && direct_ghost_scan && !ghost->valid) {
+        if(pending.direct_ghost_check_pending) {
+            const int drc = pending.drain_and_verify(Kokkos::DefaultExecutionSpace(), false);
+            if(drc == 2) {
+                ngl_stop_empty(gnl, num_active, 7743, __LINE__,
+                    "gpu_ngb_list_build (caller '%s'): %ld of %d queries named by "
+                    "particle index are not at the time of the search, so they have no position the rest of the step "
+                    "agrees on; neighbour list left empty", caller_label ? caller_label : "?",
+                    pending.queries_bad_out, num_active);
+                cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+                return;
+            }
+            if(drc != 0) {
+                ngl_leave_csr_empty(gnl, num_active);
+                cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+                return;
+            }
+        } else if(!pending.ghost_pending) {
+            pending.release_small_meta();
+        }
+        const struct SidxParticleSource ghost_src = {P_shared, CellP, ghost_base, n_ghost_src, ghost_base, type_bitmask, 1, 0};
+        gpu_index_segment_t fresh;
+        if(sidx_build_segment_now(ghost_src, 0, 0, radius_policy, caller_label, &fresh, &report)) {
+            ngl_leave_csr_empty(gnl, num_active);
+            cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+            return;
+        }
+        if(!fresh.rows_are_positions) {
+            sidx_segment_free(&fresh);
+            ngl_stop_empty(gnl, num_active, 7742, __LINE__, "gpu_ngb_list_build (caller '%s'): an imported particle is "
+                           "not at the time of this search although its import was certified current; neighbour list "
+                           "left empty", caller_label ? caller_label : "?");
+            cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+            return;
+        }
+        fresh.ghost_provenance_when_built = ghost_provenance_epoch();
+        *ghost = fresh;
+        idx->cache_tbm = type_bitmask;
+        idx->cache_radius_policy = radius_policy;
+        ghost_view = sidx_segment_view(*ghost, ghost_frame, walk_ghosts);
+        direct_ghost_scan = false;
     }
     if(!slice_done) {
     /* size_t cast required: int * int overflows for num_active > ~4.19M (e.g. fire_m11i

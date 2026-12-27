@@ -2505,9 +2505,14 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 
 #ifdef MHD_CONSTRAINED_GRADIENT
         if(gizmo_controlled_stop_local_reason() == NULL) {
-            if(n_act > 0) {
+            const bool is_last_iter = (grad_iter + 1 == NUMBER_OF_GRADIENT_ITERATIONS);
+            /* On the final iteration, fuse MHD-CG directly into the first post-iter
+             * finalize/construct kernel below (pure per-row, zero neighbor reads on
+             * Gradients.B/Phi), eliminating 1 GPU launch + device_begin/end per step.
+             * Non-last iterations still execute standalone before mhd_cg_iter ghost refresh. */
+            if(!is_last_iter && n_act > 0) {
             const int ip = in_place ? 1 : 0;
-            const int need_cg_sync = (!in_place && (grad_iter + 1 < NUMBER_OF_GRADIENT_ITERATIONS)) ? 1 : 0;
+            const int need_cg_sync = !in_place ? 1 : 0;
             GIZMO_GPU_ENSURE_ALL_FRESH();
             auto phase = in_place ? device_begin(gradient_reads, gradient_writes, "grad_gpu_mhd_cg") : DevicePhase{};
             [[maybe_unused]] auto *phase_p = phase.p;
@@ -2556,17 +2561,13 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     (void)gPhi;
                 });
 #ifndef GIZMO_GPU_ARENA_DEBUG
-                const bool is_last_iter = (grad_iter + 1 == NUMBER_OF_GRADIENT_ITERATIONS);
                 const bool skip_cg_fence = in_place && !need_cg_sync && zero_mass_gas.empty()
-                    && (is_last_iter || NTask > 1)
+                    && (NTask > 1)
                     && !gizmo_gpu_memory_is_host_coherent();
 #else
                 const bool skip_cg_fence = false;
 #endif
                 if(skip_cg_fence) {
-                    /* Final-iter CG shares the stream drain with grad_gpu_finalize below
-                     * (or the explicit stop drain if finalize is skipped); any CG device
-                     * error is caught by that drain. */
                     cg_fence_deferred = true;
                     if(gizmo_gpu_check_launch_error("grad_gpu_mhd_cg", n_act)) {
                         gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: MHD-CG kernel launch failed", __FILE__, __LINE__, __FUNCTION__);
@@ -2690,6 +2691,34 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 
                 [[maybe_unused]] struct temporary_data_topass &pass = d_passer[aa];
                 auto &G = ip ? phase_cell[i].Gradients : d_out[aa].Gradients;
+
+#ifdef MHD_CONSTRAINED_GRADIENT
+                {
+                    const Vec3<MyDouble> BPred_cg = ip ? phase_cell[i].BPred : d_in[aa].BPred;
+                    const double divB_cg = ip ? (double)phase_cell[i].divB : (double)d_in[aa].divB;
+                    const Vec3<MyFloat> Face_Area_cg = ip ? phase_cell[i].Face_Area : d_out[aa].Face_Area;
+                    Mat3<MyDouble> gB{};
+                    Vec3<MyDouble> gPhi{};
+                    int flag_cg = 1;
+                    gradient_mhd_cg_apply_cell_impl(mass_i, h_i, drk_i, psize, rho_i, P_i, cnum_i,
+                                                    nv_t_i, BPred_cg, divB_cg, Face_Area_cg, pass,
+                                                    gB, gPhi, flag_cg);
+                    if(ip) {
+                        phase_cell[i].FlagForConstrainedGradients = flag_cg;
+                        phase_cell[i].Gradients.B = gB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                        phase_cell[i].Gradients.Phi = gPhi;
+#endif
+                    } else {
+                        d_out[aa].FlagForConstrainedGradients = flag_cg;
+                        d_out[aa].Gradients.B = gB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                        d_out[aa].Gradients.Phi = gPhi;
+#endif
+                    }
+                    (void)gPhi;
+                }
+#endif
 
                 gradient_construct_core_grads_impl(G, cnum_i, rho_i, drk_i, nv_t_i);
 #if HYDRO_REGULAR_GRID_STATIC
