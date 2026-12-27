@@ -2846,6 +2846,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
 
             bool all_bands_ok = true;
             bool warm_active  = want_warm;
+            double seg_max_rel_res = 0.0;
             for(int km = 0; km < K_macro; km++) {
                 const bool sample_km  = collect_sample && (km == 0 || km == K_macro - 1);
                 const bool do_xval_km = (warm_active && need_xval && seg == 0 && km == 0);
@@ -2896,6 +2897,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                     ws, n_core_glob, n_tot, nnz, dt_m, run_warm, track_ghost,
                     RT_IMP_PCG_MAX_IT, pcg_iters_km, r_res_km);
                 total_pcg += pcg_iters_km;
+                if(r_res_km > seg_max_rel_res) {seg_max_rel_res = r_res_km;}
                 if(r_res_km > max_rel_res) {max_rel_res = r_res_km;}
 
                 int ok_loc = ok_km ? 1 : 0, ok_glob = 0;
@@ -2925,7 +2927,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                 const double denom = std::max(1.0e-30, e_tot_b + lum_tot_now * dt_w);
                 max_fl_frac = std::max(max_fl_frac, floor_added[kf] / denom);
             }
-            int loc_guard_ok = (all_bands_ok && max_rel_res <= 0.01 && max_fl_frac <= RT_IMP_FLOOR_MAX_FRAC) ? 1 : 0;
+            int loc_guard_ok = (all_bands_ok && seg_max_rel_res <= 0.01 && max_fl_frac <= RT_IMP_FLOOR_MAX_FRAC) ? 1 : 0;
             int glob_guard_ok = 0;
             MPI_Allreduce(&loc_guard_ok, &glob_guard_ok, 1, MPI_INT, MPI_LAND, comm);
             if(warm_hooks && warm_hooks->on_segment_guard) {

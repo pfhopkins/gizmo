@@ -1752,8 +1752,8 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
                                                cb.headroom_recal_used, a_cand, rec_cap,
                                                pc.meta.has_gas != 0, pc.mode) == CF_ALPHA_OK;
         };
-        /* Try Mode 2 2nd-order Heun-KDK at 1x, then 2x/4x refinement (up to 4096 base / 8192 refined
-         * substeps, covering the entire admitted <=12-bin window!). Never commit an unvalidated
+        /* Try Mode 2 2nd-order MFM-HLLC Heun-KDK at 1x, 2x, 4x refinement (up to 4096 base / 16384
+         * refined substeps, covering the entire admitted <=12-bin window!). Never commit an unvalidated
          * saturated Mode 3 predictor on recovery failure — fail closed via cf_fatal_recovery_stop! */
         const int mults[3] = {1, 2, 4};
         for(int mi = 0; mi < 3; mi++) {
