@@ -5299,8 +5299,21 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         plans[r].u_min  = u_min;
     }
 
-    /* Phase 2: ALL pending pockets simultaneously fit against the final converged force/face state;
-     * apply exact unclipped trapezoidal COM momentum & thermal energy closure and settle budgets! */
+    /* Phase 2: ALL pending pockets simultaneously fit against the final converged force/face state.
+     * Collectively pre-reserve carried_dp_idx for ALL active plans BEFORE modifying any particle! */
+    size_t add_dp_tot = 0u;
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(plans[r].active) {add_dp_tot += g_cf_pockets[r].rec_bndry_indices.size();}
+    }
+    int dp_res_loc = ss_reserve_carried_dp_indices(add_dp_tot) ? 1 : 0;
+    int dp_res_all = 0;
+    MPI_Allreduce(&dp_res_loc, &dp_res_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!dp_res_all) {
+        cf_fatal_recovery_stop("ml_superstep:cf_bndry_dp_reserve",
+                               "ml_superstep core-flow: failed to reserve carried_dp_idx before boundary settlement");
+        return false;
+    }
+
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         if(!plans[r].active) {continue;}
         CfPocketCtx &pc = g_cf_pockets[r];
@@ -5453,13 +5466,17 @@ static void cf_stage_for_snapshot_write(void)
     }
     int rb_loc = 1;
     if(need_pre_rebind) {
-        std::unordered_map<MlParticleKey, int, CfSnapKeyHash> k2p;
-        k2p.reserve((size_t)NumPart * 2u + 8u);
-        for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
-        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-            if(g_cf_pockets[r].window_open && !cf_rebind_pocket_indices_by_key(g_cf_pockets[r], k2p)) {rb_loc = 0;}
+        try {
+            std::unordered_map<MlParticleKey, int, CfSnapKeyHash> k2p;
+            k2p.reserve((size_t)NumPart * 2u + 8u);
+            for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
+            for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+                if(g_cf_pockets[r].window_open && !cf_rebind_pocket_indices_by_key(g_cf_pockets[r], k2p)) {rb_loc = 0;}
+            }
+            g_cf_spatial_grid.force_rebuild = true;
+        } catch(...) {
+            rb_loc = 0;
         }
-        g_cf_spatial_grid.force_rebuild = true;
     }
     int rb_all = 0;
     MPI_Allreduce(&rb_loc, &rb_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
@@ -5468,18 +5485,43 @@ static void cf_stage_for_snapshot_write(void)
                                "ml_superstep core-flow: lost live pocket member key before snapshot stage");
         return;
     }
+    /* Collectively preflight snap_stage_saved storage for EVERY open pocket BEFORE mutating any particle! */
+    int ss_alloc_loc = 1;
+    try {
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            CfPocketCtx &pc = g_cf_pockets[r];
+            pc.snap_stage_saved.clear();
+            pc.snap_staged = false;
+            if(pc.window_open) {
+                pc.snap_stage_saved.resize(pc.member_indices.size());
+            }
+        }
+    } catch(...) {
+        ss_alloc_loc = 0;
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            g_cf_pockets[r].snap_stage_saved.clear();
+            g_cf_pockets[r].snap_staged = false;
+        }
+    }
+    int ss_alloc_all = 0;
+    MPI_Allreduce(&ss_alloc_loc, &ss_alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!ss_alloc_all) {
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            g_cf_pockets[r].snap_stage_saved.clear();
+            g_cf_pockets[r].snap_staged = false;
+        }
+        cf_fatal_recovery_stop("ml_superstep:cf_snapshot_stage_alloc",
+                               "ml_superstep core-flow: failed to allocate snapshot stage buffers");
+        return;
+    }
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
-        pc.snap_stage_saved.clear();
-        pc.snap_staged = false;
         if(!pc.window_open) {continue;}
         const int n_local = (int)pc.member_indices.size();
         const int64_t dti = (int64_t)All.Ti_Current - pc.open_ti_beg;
         const double dt_el = std::max(0.0, (double)dti * All.Timebase_interval);
 
-        /* Save live in-flight chord state keyed by MlParticleKey for exact restoration after
-         * savepositions() even if rearrange_particle_sequence() permutes P[]/CellP[]! */
-        pc.snap_stage_saved.resize((size_t)n_local);
+        /* Save live in-flight chord state keyed by MlParticleKey (pre-allocated above!). */
         pc.snap_stage_decomps    = cur_dec;
         pc.snap_stage_rearranges = cur_rearr;
         for(int k = 0; k < n_local; k++) {
@@ -5601,9 +5643,22 @@ static void cf_unstage_after_snapshot_write(void)
     if(!need_any) {return;}
 
     std::unordered_map<MlParticleKey, int, CfSnapKeyHash> k2p;
+    int k2p_ok_loc = 1;
     if(need_key_resolve) {
-        k2p.reserve((size_t)NumPart * 2u + 8u);
-        for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
+        try {
+            k2p.reserve((size_t)NumPart * 2u + 8u);
+            for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
+        } catch(...) {
+            k2p_ok_loc = 0;
+            k2p.clear();
+        }
+    }
+    int k2p_ok_all = 0;
+    MPI_Allreduce(&k2p_ok_loc, &k2p_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!k2p_ok_all) {
+        cf_fatal_recovery_stop("ml_superstep:cf_snapshot_unstage_alloc",
+                               "ml_superstep core-flow: failed to allocate snapshot unstage key map");
+        return;
     }
 
     int ok_loc = 1;
@@ -5642,7 +5697,11 @@ static void cf_unstage_after_snapshot_write(void)
             }
         }
         if(need_key_resolve) {
-            if(!cf_rebind_pocket_indices_by_key(pc, k2p)) {ok_loc = 0;}
+            try {
+                if(!cf_rebind_pocket_indices_by_key(pc, k2p)) {ok_loc = 0;}
+            } catch(...) {
+                ok_loc = 0;
+            }
         }
         pc.snap_stage_saved.clear();
         pc.snap_staged = false;
@@ -5652,7 +5711,11 @@ static void cf_unstage_after_snapshot_write(void)
         for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
             CfPocketCtx &pc = g_cf_pockets[r];
             if(!pc.window_open && (pc.has_closing_supp || pc.has_cooling_supp || pc.pending_bndry_reconcile)) {
-                if(!cf_rebind_pocket_indices_by_key(pc, k2p)) {ok_loc = 0;}
+                try {
+                    if(!cf_rebind_pocket_indices_by_key(pc, k2p)) {ok_loc = 0;}
+                } catch(...) {
+                    ok_loc = 0;
+                }
             }
         }
         g_cf_spatial_grid.force_rebuild = true;
