@@ -2351,8 +2351,8 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             MlDagRequest dreq{};
             dreq.topology_epoch = topo_epoch;
             dreq.split_seed     = g_cf_ctx.next_seed++;
-            dreq.total_steps    = 64;
-            dreq.quantum_steps  = 4;
+            dreq.total_steps    = 128;
+            dreq.quantum_steps  = 16;
             dreq.priority       = 3.0;
             dreq.warm_start     = 0;
             dreq.local_only     = 0;

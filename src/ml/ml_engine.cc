@@ -4722,8 +4722,7 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
                 cand_q_steps = 1;
                 whole = true;
             }
-            if(!whole && !multi_blk && !slot_meas && cand.rows_done == 0 &&
-               (q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS || half_avail_ms >= 0.05)) {
+            if(!whole && !multi_blk && !slot_meas && cand.rows_done == 0 && q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
                 cand_q_steps = 1;
                 whole = true;
             }
@@ -4749,7 +4748,7 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
                                                                              : r - ML_TRAIN_ROW_BLOCK;
                     }
                     chunk_rows = (r >= min_rows) ? r : ((chunk_cost(min_rows) <= q_hard_ms) ? min_rows : 0);
-                } else if(q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS || half_avail_ms >= 0.05) {
+                } else if(q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
                     chunk_rows = min_rows;
                 }
                 if(chunk_rows < min_rows) {
@@ -4772,15 +4771,9 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
                 return res;
             }
             constexpr double ML_ENGINE_FREEZE_CAP_MS = 0.50;
-            const double freeze_ms = std::min(ML_ENGINE_FREEZE_CAP_MS,
-                g_dag_stats.est_fixed_ms + 0.00005 * (double)std::max(0, gst.collect_n));
-            const double freeze_budget_ms = (cand.freeze_defers >= 64)
-                ? ML_ENGINE_FREEZE_CAP_MS
-                : std::min(ML_ENGINE_FREEZE_CAP_MS, half_avail_ms);
-            if(freeze_budget_ms < freeze_ms) {
-                if(cand.freeze_defers < 64) {res.mutates_freeze_defers = true;}
-                return res;
-            }
+            const double freeze_ms = g_dag_stats.est_fixed_ms + 0.00005 * (double)std::max(0, gst.collect_n);
+            const double freeze_budget_ms = std::min(ML_ENGINE_FREEZE_CAP_MS, half_avail_ms);
+            if(freeze_budget_ms < freeze_ms) {return res;}
         } else if(stg == ML_DAG_VALIDATE) {
             constexpr int    ML_VAL_MAX_CHUNK    = 512;
             constexpr int    ML_VAL_MIN_CHUNK    = 64;
