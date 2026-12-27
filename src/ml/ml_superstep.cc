@@ -350,11 +350,18 @@ struct MlSsLiveCtx
     int                      active_window_region_id = -1;
     int                      window_is_warmup_cls    = 0;
     /* Async Engine 1 DAG state for Primary orbital bundle (ZERO blocking foreground training!) */
-    int                      nn_async_phase          = 0; /* 0=idle, 1=stage1(pot3d+torus+thermo), 2=stage2(secular) */
+    int                      nn_async_phase          = 0; /* 0=idle, 1=stage1(pot3d+torus+thermo+cool), 2=stage2(secular) */
+    int64_t                  nn_async_epoch          = 0; /* Monotonic token bound into MlModelMeta::ti_ref */
     int                      nn_async_has_gas        = 0;
+    int                      nn_async_cool_submitted = 0;
+    int                      nn_async_gas_pot_valid  = 0;
     int                      nn_async_pot_nonzero    = 0;
     int                      nn_async_mp_has_quad    = 0;
     int                      nn_async_axisym_z       = 0;
+    MlSsPot3dShells          nn_async_mp_state{};
+    MlSsMonopoleSpline       nn_async_open_sp{};
+    MlSsPot3dShells          nn_async_mp_gas_state{};
+    MlSsMonopoleSpline       nn_async_open_gas_sp{};
     double                   nn_async_M_c            = 1.0;
     double                   nn_async_eps_c          = 0.0;
     double                   nn_async_r_min          = 1.0e-3;
@@ -4100,8 +4107,11 @@ static bool fit_live_gas_effective_potential(MPI_Comm comm, const double ctr[3],
 /* Stage 4.1: Train Engine 1 `ss_mp_thermo_3d` (slot 0) on live gas cells' d(ln u)/dt_hydro! */
 static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
                                            Kokkos::DefaultExecutionSpace *fg_exec,
-                                           const double ctr[3], const double v_ctr[3], double r_cut)
+                                           const double ctr[3], const double v_ctr[3], double r_cut,
+                                           int64_t req_tok, int *n_imm_out)
 {
+    (void)fg_exec;
+    if(n_imm_out) {*n_imm_out = 0;}
     if(g_ss_op_thermo < 0) {return false;}
     double loc_u[2] = {0.0, 0.0}, glob_u[2] = {0.0, 0.0};
     for(int i = 0; i < NumPart; i++) {
@@ -4164,47 +4174,53 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
     uint64_t th_tgen = 0ULL;
     int need_pub_zero = 0;
     if(st_ok && ThisTask == 0) {
-        const int n_sam = tot_n / 6;
-        const uint64_t pgen = ss_prev_gen(g_ss_op_thermo, 0);
-        const uint64_t tok  = ++g_ss_ctx.next_pub_tok;
-        MlModelMeta mm{};
-        mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 8.0; mm.topology_epoch = topo_epoch;
-        for(int d = 0; d < 4; d++) {mm.in_min[d] = -4.0; mm.in_max[d] = 4.0;}
-        if(n_sam < 32) {
-            std::vector<double> zpar(op_th.arch.n_params, 0.0);
-            if(!ml_engine_stage_publish_candidate(g_ss_op_thermo, 0, tok, pgen, topo_epoch,
-                                                  mm, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
-                st_ok = 0;
+        try {
+            const int n_sam = tot_n / 6;
+            const uint64_t pgen = ss_prev_gen(g_ss_op_thermo, 0);
+            const uint64_t tok  = ++g_ss_ctx.next_pub_tok;
+            MlModelMeta mm{};
+            mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 8.0;
+            mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
+            for(int d = 0; d < 4; d++) {mm.in_min[d] = -4.0; mm.in_max[d] = 4.0;}
+            if(n_sam < 32) {
+                std::vector<double> zpar(op_th.arch.n_params, 0.0);
+                if(!ml_engine_stage_publish_candidate(g_ss_op_thermo, 0, tok, pgen, topo_epoch,
+                                                      mm, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
+                    st_ok = 0;
+                } else {
+                    need_pub_zero = 1;
+                    th_tgen = pgen + 1ULL;
+                }
             } else {
-                need_pub_zero = 1;
+                const int n_take = std::min(n_sam, ML_MAX_SAMPLES_PER_SLICE);
+                std::vector<double> recs;
+                std::vector<uint64_t> keys;
+                recs.reserve((size_t)n_take * 6u);
+                keys.reserve((size_t)n_take);
+                for(int j = 0; j < n_take; j++) {
+                    const int k = (int)((int64_t)j * (int64_t)n_sam / (int64_t)n_take);
+                    for(int f = 0; f < 6; f++) {recs.push_back(all_s[(size_t)(6 * k + f)]);}
+                    keys.push_back((uint64_t)(k + 1));
+                }
+                MlDagRequest dreq{};
+                dreq.topology_epoch = topo_epoch;
+                dreq.split_seed     = 0x517cc1b727220a95ULL ^ (pgen << 3) ^ (uint64_t)n_take;
+                dreq.total_steps    = 600;
+                dreq.quantum_steps  = 50;
+                dreq.priority       = 3.0;
+                dreq.warm_start     = 0;
+                dreq.local_only     = 0;
+                dreq.n_aux          = 0u;
+                dreq.meta           = mm;
+                if(!ml_engine_stage_samples_host(g_ss_op_thermo, 0, recs.data(), keys.data(), nullptr, n_take, false) ||
+                   ml_engine_dag_submit(g_ss_op_thermo, 0, dreq) == 0ULL) {
+                    st_ok = 0;
+                } else {
+                    th_tgen = pgen + 1ULL;
+                }
             }
-        } else {
-            const int n_take = std::min(n_sam, ML_MAX_SAMPLES_PER_SLICE);
-            std::vector<double> recs;
-            std::vector<uint64_t> keys;
-            recs.reserve((size_t)n_take * 6u);
-            keys.reserve((size_t)n_take);
-            for(int j = 0; j < n_take; j++) {
-                const int k = (int)((int64_t)j * (int64_t)n_sam / (int64_t)n_take);
-                for(int f = 0; f < 6; f++) {recs.push_back(all_s[(size_t)(6 * k + f)]);}
-                keys.push_back((uint64_t)(k + 1));
-            }
-            MlDagRequest dreq{};
-            dreq.topology_epoch = topo_epoch;
-            dreq.split_seed     = 0x517cc1b727220a95ULL ^ (pgen << 3) ^ (uint64_t)n_take;
-            dreq.total_steps    = 600;
-            dreq.quantum_steps  = 50;
-            dreq.priority       = 3.0;
-            dreq.warm_start     = 0;
-            dreq.local_only     = 0;
-            dreq.n_aux          = 0u;
-            dreq.meta           = mm;
-            if(!ml_engine_stage_samples_host(g_ss_op_thermo, 0, recs.data(), keys.data(), nullptr, n_take, false) ||
-               ml_engine_dag_submit(g_ss_op_thermo, 0, dreq) == 0ULL) {
-                st_ok = 0;
-            } else {
-                th_tgen = pgen + 1ULL;
-            }
+        } catch(...) {
+            st_ok = 0;
         }
     }
     int st_all = 0;
@@ -4212,10 +4228,7 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
     if(!st_all) {return false;}
     MPI_Bcast(&th_tgen, 1, MPI_UINT64_T, 0, comm);
     MPI_Bcast(&need_pub_zero, 1, MPI_INT, 0, comm);
-    if(need_pub_zero) {
-        if(ml_engine_collective_publish(comm, topo_epoch) < 1) {return false;}
-        g_ss_ctx.thermo_published = 1;
-    }
+    if(n_imm_out) {*n_imm_out = need_pub_zero;}
     g_ss_ctx.nn_async_th0_tgen = th_tgen;
     return true;
 }
@@ -4729,17 +4742,69 @@ static bool ensure_classical_field_published(MPI_Comm comm, uint64_t topo_epoch)
  * Live GIZMO Particle Accelerations (ZERO hardcoded analytic formulas!)
  * ============================================================================ */
 
-/* Collective status query for one async Engine 1 DAG slot:
- *   returns  1 if published (gen >= target_gen, or target_gen == 0),
+/* Cancel queued/coalesced Primary async Engine 1 DAG work and reset phase cleanly. */
+static void ss_cancel_primary_async_dag(void)
+{
+    if(ThisTask == 0) {
+        for(int s = 0; s < ML_SS_POT_SHELLS; s++) {(void)ml_engine_dag_cancel(g_ss_op_pot3d, s, 0ULL);}
+        (void)ml_engine_dag_cancel(g_ss_op_torus, 0, 0ULL);
+        (void)ml_engine_dag_cancel(g_ss_op_torus, 1, 0ULL);
+        (void)ml_engine_dag_cancel(g_ss_op_thermo, 0, 0ULL);
+        (void)ml_engine_dag_cancel(g_ss_op_secular, 0, 0ULL);
+        (void)ml_engine_dag_cancel(g_ss_op_secular, 1, 0ULL);
+    }
+#if defined(COOLING) && !defined(RADTRANSFER)
+    ml_op_cooling_cancel_async();
+#endif
+    g_ss_ctx.nn_async_phase          = 0;
+    g_ss_ctx.nn_async_cool_submitted = 0;
+}
+
+/* Check whether any Primary slot (or non-RT cooling slot 1) still has an in-flight quantum draining
+ * from a cancelled prior epoch; cancels queued/coalesced chains on Rank 0 before querying. */
+static bool ss_primary_dag_draining_collective(MPI_Comm comm)
+{
+    int busy = 0;
+    if(ThisTask == 0) {
+        auto chk = [&](int op_id, int slot_id) {
+            (void)ml_engine_dag_cancel(op_id, slot_id, 0ULL);
+            MlDagSlotStatus st{};
+            if(ml_engine_dag_get_slot_status(op_id, slot_id, st) &&
+               (st.chain_running != 0 || st.has_coalesced_pending != 0)) {
+                busy = 1;
+            }
+        };
+        for(int s = 0; s < ML_SS_POT_SHELLS; s++) {chk(g_ss_op_pot3d, s);}
+        chk(g_ss_op_torus, 0);
+        chk(g_ss_op_torus, 1);
+        chk(g_ss_op_thermo, 0);
+        chk(g_ss_op_secular, 0);
+        chk(g_ss_op_secular, 1);
+    }
+    MPI_Bcast(&busy, 1, MPI_INT, 0, comm);
+#if defined(COOLING) && !defined(RADTRANSFER)
+    if(ml_op_cooling_slot1_busy_collective(comm)) {busy = 1;}
+#endif
+    return busy != 0;
+}
+
+/* Collective status query for one async Engine 1 DAG slot bound to exact request token req_tok:
+ *   returns  1 if published with gen >= target_gen AND lease.meta.ti_ref == req_tok,
  *            0 if still running / queued / staged for collective publish,
- *           -1 if DAG chain terminated without publishing (e.g., holdout reject -> retry cleanly). */
+ *           -1 if DAG chain terminated without publishing matching req_tok -> retry cleanly. */
 static int ss_dag_slot_progress_collective(MPI_Comm comm, int op_id, int slot_id,
-                                           int owner_rank, uint64_t target_gen)
+                                           int owner_rank, uint64_t target_gen, int64_t req_tok)
 {
     if(target_gen == 0ULL) {return 1;}
     MlModelIdentity id{};
-    int pub_loc = (ml_engine_get_published_identity(op_id, slot_id, id) &&
-                   id.generation >= target_gen) ? 1 : 0;
+    MlModelLease l{};
+    int pub_loc = 0;
+    if(ml_engine_get_published_identity(op_id, slot_id, id) &&
+       id.generation >= target_gen &&
+       ml_engine_acquire_lease_pinned_raw(op_id, slot_id, nullptr, id, l, true)) {
+        if(l.meta.ti_ref == req_tok) {pub_loc = 1;}
+        (void)ml_engine_release_lease_raw(l, nullptr);
+    }
     int pub_all = 0;
     MPI_Allreduce(&pub_loc, &pub_all, 1, MPI_INT, MPI_LAND, comm);
     if(pub_all) {return 1;}
@@ -4762,6 +4827,13 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
 {
     use_cls_warmup_out = false;
     (void)ml_engine_dag_poll();
+    /* Drain any already-staged async DAG publications immediately so completed slots become
+     * visible on this very window and stale staged candidates never leak into Phase 0! */
+    int any_staged_loc = ml_engine_has_staged_publish() ? 1 : 0, any_staged_all = 0;
+    MPI_Allreduce(&any_staged_loc, &any_staged_all, 1, MPI_INT, MPI_LOR, comm);
+    if(any_staged_all) {
+        (void)ml_engine_collective_publish(comm, topo_epoch);
+    }
     if(g_ss_ctx.window_rt_subhydro) {
         if(g_ss_ctx.nn_published) {return true;}
         MlOperatorSpec sp{};
@@ -4812,7 +4884,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         }
         g_ss_ctx.nn_published         = 0;
         g_ss_ctx.nn_has_gas_published = 0;
-        g_ss_ctx.nn_async_phase       = 0;
+        ss_cancel_primary_async_dag();
     }
 
     const auto t_start = std::chrono::steady_clock::now();
@@ -4822,12 +4894,19 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
     ml_engine_get_operator_spec(g_ss_op_secular, op_sec);
 
     if(g_ss_ctx.nn_async_phase > 0 && g_ss_ctx.nn_async_has_gas != (g_ss_ctx.has_gas_core ? 1 : 0)) {
-        g_ss_ctx.nn_async_phase = 0;
+        ss_cancel_primary_async_dag();
     }
 
     /* PHASE 0 -> 1: Fit monopole+quadrupole B-spline & submit Stage-1 operators asynchronously
      * via Engine 1 ml_engine_dag_submit() (zero blocking foreground training!). */
     if(g_ss_ctx.nn_async_phase == 0) {
+        /* If an old cancelled epoch still has a mid-flight quantum draining on any Primary slot,
+         * wait cleanly on Classical C2b warmup so we never race or overwrite its staged slots. */
+        if(ss_primary_dag_draining_collective(comm)) {
+            use_cls_warmup_out = true;
+            return true;
+        }
+
         const double R_CUT = (g_ss_ctx.pot_kind == 0) ? g_ss_ctx.open_r_cut : 1.0;
         const double *ctr_src = (g_ss_ctx.pot_kind == 0 && g_ss_ctx.has_anchor_bh)
                               ? g_ss_ctx.open_anchor_pos0 : g_ss_ctx.open_x_com;
@@ -4858,7 +4937,6 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
 
         MlSsMonopoleSpline sp{};
         if(!ml_ss_spline_build_ex(M_c, eps_c, r_min, r_max, phi_res_knots, sp)) {return false;}
-        g_ss_ctx.open_sp = sp;
 
         double sh_r_lo[ML_SS_POT_SHELLS], sh_r_hi[ML_SS_POT_SHELLS];
         const double u_sh0 = log(r_min), u_sh1 = log(r_max);
@@ -4869,7 +4947,39 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             sh_r_lo[s] = exp(uc - 1.1 * hw);
             sh_r_hi[s] = exp(uc + 1.1 * hw);
         }
+
+        /* Save live classical fields temporarily while running gas effective potential fit
+         * BEFORE staging any Engine 1 slots, so a gas veto leaves zero half-staged slots and
+         * warmup classical fits never clobber the pending neural fit snapshot! */
+        const MlSsMonopoleSpline saved_open_sp        = g_ss_ctx.open_sp;
+        const MlSsPot3dShells    saved_mp_state       = g_ss_ctx.mp_state;
+        const MlSsMonopoleSpline saved_open_gas_sp    = g_ss_ctx.open_gas_sp;
+        const MlSsPot3dShells    saved_mp_gas_state   = g_ss_ctx.mp_gas_state;
+        const int                saved_gas_pot_valid  = g_ss_ctx.gas_pot_valid;
+        auto restore_live_fits = [&]() {
+            g_ss_ctx.open_sp       = saved_open_sp;
+            g_ss_ctx.mp_state      = saved_mp_state;
+            g_ss_ctx.open_gas_sp   = saved_open_gas_sp;
+            g_ss_ctx.mp_gas_state  = saved_mp_gas_state;
+            g_ss_ctx.gas_pot_valid = saved_gas_pot_valid;
+        };
+
+        g_ss_ctx.open_sp  = sp;
         g_ss_ctx.mp_state = mp_tmp;
+        MlSsMonopoleSpline gas_sp_fit{};
+        MlSsPot3dShells    mp_gas_fit{};
+        int                gas_pot_fit_valid = 0;
+        if(g_ss_ctx.has_gas_core) {
+            if(!fit_live_gas_effective_potential(comm, ctr_use, a_ctr_use, R_CUT)) {
+                restore_live_fits();
+                return false;
+            }
+            gas_sp_fit        = g_ss_ctx.open_gas_sp;
+            mp_gas_fit        = g_ss_ctx.mp_gas_state;
+            gas_pot_fit_valid = g_ss_ctx.gas_pot_valid;
+        }
+
+        const int64_t req_tok = ++g_ss_ctx.nn_async_epoch;
 
         int stage1_ok = 1;
         for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
@@ -4888,177 +4998,185 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         uint64_t tor0_tgen_r0 = 0ULL;
 
         if(stage1_ok && ThisTask == 0) {
-            const int n_all = tot_cnt / 6;
-            double a2_diag_floor = 1.0e-30;
-            if(g_ss_ctx.pot_kind == 0 && n_all > 0) {
-                std::vector<double> a2_d((size_t)n_all, 0.0);
-                for(int k = 0; k < n_all; k++) {
-                    const double ax = all_pa[6*k+3], ay = all_pa[6*k+4], az = all_pa[6*k+5];
-                    a2_d[(size_t)k] = ax*ax + ay*ay + az*az;
-                }
-                const size_t im = a2_d.size() / 2u;
-                std::nth_element(a2_d.begin(), a2_d.begin() + (ptrdiff_t)im, a2_d.end());
-                a2_diag_floor = std::max(1.0e-30, 0.02 * a2_d[im]);
-            }
-            double res_sq = 0.0, tot_sq = 0.0;
-            for(int k = 0; k < n_all; k++) {
-                const double x = all_pa[6*k+0], y = all_pa[6*k+1], z = all_pa[6*k+2];
-                const double ax = all_pa[6*k+3], ay = all_pa[6*k+4], az = all_pa[6*k+5];
-                double pl = 0.0, al[3] = {0, 0, 0};
-                ml_ss_eval_learned_3d_dev(sp, mp_tmp, x, y, z, pl, al);
-                double p3 = 0.0, a3[3] = {0, 0, 0};
-                ml_ss_eval_pot3d_dev(mp_tmp, x, y, z, p3, a3);
-                const double a3n = sqrt(a3[0]*a3[0] + a3[1]*a3[1] + a3[2]*a3[2]);
-                if(a3n > F_max_mp) {F_max_mp = a3n;}
-                if(fabs(p3) > phi3d_max_mp) {phi3d_max_mp = fabs(p3);}
-                const double rx = ax - al[0], ry = ay - al[1], rz = az - al[2];
-                const double a2 = ax*ax + ay*ay + az*az;
-                res_sq += (rx*rx + ry*ry + rz*rz) / (a2 > a2_diag_floor ? a2 : a2_diag_floor);
-                tot_sq += 1.0;
-            }
-            pot3d_diag_rms = sqrt(res_sq / (tot_sq > 0.0 ? tot_sq : 1.0));
-            pot_nonzero = (g_ss_ctx.pot_kind != 0 && pot3d_diag_rms > 1.0e-3) ? 1 : 0;
-            if(pot_nonzero) {axisym_z = 0; mp_tmp.axisym_z = 0; g_ss_ctx.mp_state.axisym_z = 0;}
-
-            for(int s = 0; s < ML_SS_POT_SHELLS && stage1_ok; s++) {
-                const uint64_t pgen_s = ss_prev_gen(g_ss_op_pot3d, s);
-                const uint64_t tok_s  = ++g_ss_ctx.next_pub_tok;
-                MlModelMeta mm{};
-                mm.valid = 1; mm.topology_epoch = topo_epoch; mm.ood_max_norm = 4.0;
-                const double inv_rh = 1.0 / sh_r_hi[s];
-                for(int d = 0; d < 3; d++) {
-                    mm.A_coord[d][d] = inv_rh;
-                    mm.in_min[d] = -2.0; mm.in_max[d] = 2.0;
-                }
-                if(!pot_nonzero) {
-                    mm.phi_scale = 1.0;
-                    std::vector<double> zpar(op_pot.arch.n_params, 0.0);
-                    if(!ml_engine_stage_publish_candidate(g_ss_op_pot3d, s, tok_s, pgen_s, topo_epoch,
-                                                          mm, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
-                        stage1_ok = 0;
-                    } else {
-                        n_imm_staged++;
-                    }
-                } else {
-                    std::vector<int> sh_idx;
-                    sh_idx.reserve(1024);
-                    double a_sc_sum = 0.0;
+            try {
+                const int n_all = tot_cnt / 6;
+                double a2_diag_floor = 1.0e-30;
+                if(g_ss_ctx.pot_kind == 0 && n_all > 0) {
+                    std::vector<double> a2_d((size_t)n_all, 0.0);
                     for(int k = 0; k < n_all; k++) {
-                        const double x = all_pa[6*k+0], y = all_pa[6*k+1], z = all_pa[6*k+2];
-                        const double r = sqrt(x*x + y*y + z*z);
-                        if(r < sh_r_lo[s] || r > sh_r_hi[s]) {continue;}
                         const double ax = all_pa[6*k+3], ay = all_pa[6*k+4], az = all_pa[6*k+5];
-                        double pl = 0.0, al[3];
-                        ml_ss_eval_learned_3d_dev(sp, mp_tmp, x, y, z, pl, al);
-                        const double rx = ax - al[0], ry = ay - al[1], rz = az - al[2];
-                        a_sc_sum += sqrt(rx*rx + ry*ry + rz*rz);
-                        sh_idx.push_back(k);
+                        a2_d[(size_t)k] = ax*ax + ay*ay + az*az;
                     }
-                    const int n_sh = (int)sh_idx.size();
-                    const double a_scale = (n_sh > 0 && a_sc_sum > 1.0e-30) ? (a_sc_sum / (double)n_sh) : 1.0;
-                    mm.phi_scale = a_scale * sh_r_hi[s];
-                    const int max_samp = 1024;
-                    const int n_take = (n_sh < max_samp) ? n_sh : max_samp;
-                    if(n_take < 64) {
+                    const size_t im = a2_d.size() / 2u;
+                    std::nth_element(a2_d.begin(), a2_d.begin() + (ptrdiff_t)im, a2_d.end());
+                    a2_diag_floor = std::max(1.0e-30, 0.02 * a2_d[im]);
+                }
+                double res_sq = 0.0, tot_sq = 0.0;
+                for(int k = 0; k < n_all; k++) {
+                    const double x = all_pa[6*k+0], y = all_pa[6*k+1], z = all_pa[6*k+2];
+                    const double ax = all_pa[6*k+3], ay = all_pa[6*k+4], az = all_pa[6*k+5];
+                    double pl = 0.0, al[3] = {0, 0, 0};
+                    ml_ss_eval_learned_3d_dev(sp, mp_tmp, x, y, z, pl, al);
+                    double p3 = 0.0, a3[3] = {0, 0, 0};
+                    ml_ss_eval_pot3d_dev(mp_tmp, x, y, z, p3, a3);
+                    const double a3n = sqrt(a3[0]*a3[0] + a3[1]*a3[1] + a3[2]*a3[2]);
+                    if(a3n > F_max_mp) {F_max_mp = a3n;}
+                    if(fabs(p3) > phi3d_max_mp) {phi3d_max_mp = fabs(p3);}
+                    const double rx = ax - al[0], ry = ay - al[1], rz = az - al[2];
+                    const double a2 = ax*ax + ay*ay + az*az;
+                    res_sq += (rx*rx + ry*ry + rz*rz) / (a2 > a2_diag_floor ? a2 : a2_diag_floor);
+                    tot_sq += 1.0;
+                }
+                pot3d_diag_rms = sqrt(res_sq / (tot_sq > 0.0 ? tot_sq : 1.0));
+                pot_nonzero = (g_ss_ctx.pot_kind != 0 && pot3d_diag_rms > 1.0e-3) ? 1 : 0;
+                if(pot_nonzero) {axisym_z = 0; mp_tmp.axisym_z = 0;}
+
+                for(int s = 0; s < ML_SS_POT_SHELLS && stage1_ok; s++) {
+                    const uint64_t pgen_s = ss_prev_gen(g_ss_op_pot3d, s);
+                    const uint64_t tok_s  = ++g_ss_ctx.next_pub_tok;
+                    MlModelMeta mm{};
+                    mm.valid = 1; mm.topology_epoch = topo_epoch; mm.ood_max_norm = 4.0; mm.ti_ref = req_tok;
+                    const double inv_rh = 1.0 / sh_r_hi[s];
+                    for(int d = 0; d < 3; d++) {
+                        mm.A_coord[d][d] = inv_rh;
+                        mm.in_min[d] = -2.0; mm.in_max[d] = 2.0;
+                    }
+                    if(!pot_nonzero) {
+                        mm.phi_scale = 1.0;
                         std::vector<double> zpar(op_pot.arch.n_params, 0.0);
                         if(!ml_engine_stage_publish_candidate(g_ss_op_pot3d, s, tok_s, pgen_s, topo_epoch,
                                                               mm, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
                             stage1_ok = 0;
                         } else {
                             n_imm_staged++;
+                            pot_tgen_r0[s] = pgen_s + 1ULL;
                         }
                     } else {
-                        std::vector<double> s_recs;
-                        std::vector<uint64_t> s_keys;
-                        s_recs.reserve((size_t)n_take * 7u);
-                        s_keys.reserve((size_t)n_take);
-                        for(int j = 0; j < n_take; j++) {
-                            const int k = sh_idx[(size_t)((int64_t)j * (int64_t)n_sh / (int64_t)n_take)];
+                        std::vector<int> sh_idx;
+                        sh_idx.reserve(1024);
+                        double a_sc_sum = 0.0;
+                        for(int k = 0; k < n_all; k++) {
                             const double x = all_pa[6*k+0], y = all_pa[6*k+1], z = all_pa[6*k+2];
+                            const double r = sqrt(x*x + y*y + z*z);
+                            if(r < sh_r_lo[s] || r > sh_r_hi[s]) {continue;}
                             const double ax = all_pa[6*k+3], ay = all_pa[6*k+4], az = all_pa[6*k+5];
                             double pl = 0.0, al[3];
                             ml_ss_eval_learned_3d_dev(sp, mp_tmp, x, y, z, pl, al);
                             const double rx = ax - al[0], ry = ay - al[1], rz = az - al[2];
-                            s_recs.push_back(x * inv_rh); s_recs.push_back(y * inv_rh); s_recs.push_back(z * inv_rh);
-                            s_recs.push_back(rx / a_scale); s_recs.push_back(ry / a_scale); s_recs.push_back(rz / a_scale);
-                            s_recs.push_back(1.0);
-                            s_keys.push_back((uint64_t)(j + 1));
+                            a_sc_sum += sqrt(rx*rx + ry*ry + rz*rz);
+                            sh_idx.push_back(k);
                         }
+                        const int n_sh = (int)sh_idx.size();
+                        const double a_scale = (n_sh > 0 && a_sc_sum > 1.0e-30) ? (a_sc_sum / (double)n_sh) : 1.0;
+                        mm.phi_scale = a_scale * sh_r_hi[s];
+                        const int max_samp = 1024;
+                        const int n_take = (n_sh < max_samp) ? n_sh : max_samp;
+                        if(n_take < 64) {
+                            std::vector<double> zpar(op_pot.arch.n_params, 0.0);
+                            if(!ml_engine_stage_publish_candidate(g_ss_op_pot3d, s, tok_s, pgen_s, topo_epoch,
+                                                                  mm, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
+                                stage1_ok = 0;
+                            } else {
+                                n_imm_staged++;
+                                pot_tgen_r0[s] = pgen_s + 1ULL;
+                            }
+                        } else {
+                            std::vector<double> s_recs;
+                            std::vector<uint64_t> s_keys;
+                            s_recs.reserve((size_t)n_take * 7u);
+                            s_keys.reserve((size_t)n_take);
+                            for(int j = 0; j < n_take; j++) {
+                                const int k = sh_idx[(size_t)((int64_t)j * (int64_t)n_sh / (int64_t)n_take)];
+                                const double x = all_pa[6*k+0], y = all_pa[6*k+1], z = all_pa[6*k+2];
+                                const double ax = all_pa[6*k+3], ay = all_pa[6*k+4], az = all_pa[6*k+5];
+                                double pl = 0.0, al[3];
+                                ml_ss_eval_learned_3d_dev(sp, mp_tmp, x, y, z, pl, al);
+                                const double rx = ax - al[0], ry = ay - al[1], rz = az - al[2];
+                                s_recs.push_back(x * inv_rh); s_recs.push_back(y * inv_rh); s_recs.push_back(z * inv_rh);
+                                s_recs.push_back(rx / a_scale); s_recs.push_back(ry / a_scale); s_recs.push_back(rz / a_scale);
+                                s_recs.push_back(1.0);
+                                s_keys.push_back((uint64_t)(j + 1));
+                            }
+                            MlDagRequest dreq{};
+                            dreq.topology_epoch = topo_epoch;
+                            dreq.split_seed     = 0x9e3779b97f4a7c15ULL ^ (uint64_t)s ^ (pgen_s << 4);
+                            dreq.total_steps    = 600;
+                            dreq.quantum_steps  = 50;
+                            dreq.priority       = 3.0;
+                            dreq.warm_start     = 0;
+                            dreq.local_only     = 0;
+                            dreq.n_aux          = 0u;
+                            dreq.meta           = mm;
+                            if(!ml_engine_stage_samples_host(g_ss_op_pot3d, s, s_recs.data(), s_keys.data(), nullptr, n_take, false) ||
+                               ml_engine_dag_submit(g_ss_op_pot3d, s, dreq) == 0ULL) {
+                                stage1_ok = 0;
+                            } else {
+                                pot_tgen_r0[s] = pgen_s + 1ULL;
+                            }
+                        }
+                    }
+                }
+
+                if(stage1_ok) {
+                    constexpr int N_TOR_PROBES = 2560;
+                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_trecs("ml_ss_trecs", N_TOR_PROBES * 13);
+                    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tval("ml_ss_tval", N_TOR_PROBES);
+                    ml_ss_launch_torus_probe_kernel(*fg_exec, d_trecs, d_tval, N_TOR_PROBES, sp);
+                    auto h_trecs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_trecs);
+                    auto h_tval  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_tval);
+                    fg_exec->fence();
+
+                    std::vector<double> recs;
+                    std::vector<uint64_t> keys;
+                    double max_y = 0.0;
+                    for(int idx = 0; idx < N_TOR_PROBES; idx++) {
+                        if(!h_tval(idx)) {continue;}
+                        for(int j = 0; j < 13; j++) {
+                            const double v = h_trecs(idx * 13 + j);
+                            recs.push_back(v);
+                            if(j >= 2 && j < 12 && fabs(v) > max_y) {max_y = fabs(v);}
+                        }
+                        keys.push_back((uint64_t)(idx + 1));
+                    }
+                    const int n_ok = (int)keys.size();
+                    MlModelMeta mm{};
+                    mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 4.0;
+                    mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
+                    mm.in_min[0] = -1.5; mm.in_max[0] = 1.5;
+                    mm.in_min[1] = -1.5; mm.in_max[1] = 1.5;
+                    const uint64_t pgen_tor = ss_prev_gen(g_ss_op_torus, 0);
+                    const uint64_t tok_tor  = ++g_ss_ctx.next_pub_tok;
+                    double tor_aux_tmp[ML_SS_USER_AUX_COUNT] = {0.0};
+                    if(max_y < 1.0e-8 || n_ok < 64) {
+                        std::vector<double> ztor(op_tor.arch.n_params, 0.0);
+                        if(!ml_engine_stage_publish_candidate(g_ss_op_torus, 0, tok_tor, pgen_tor, topo_epoch,
+                                                              mm, tor_aux_tmp, ztor.data(), nullptr, nullptr, 0u, 1u)) {
+                            stage1_ok = 0;
+                        } else {
+                            n_imm_staged++;
+                            tor0_tgen_r0 = pgen_tor + 1ULL;
+                        }
+                    } else {
                         MlDagRequest dreq{};
                         dreq.topology_epoch = topo_epoch;
-                        dreq.split_seed     = 0x9e3779b97f4a7c15ULL ^ (uint64_t)s ^ (pgen_s << 4);
-                        dreq.total_steps    = 600;
+                        dreq.split_seed     = 0x243f6a8885a308d3ULL ^ (pgen_tor << 3);
+                        dreq.total_steps    = 1200;
                         dreq.quantum_steps  = 50;
                         dreq.priority       = 3.0;
                         dreq.warm_start     = 0;
                         dreq.local_only     = 0;
-                        dreq.n_aux          = 0u;
+                        dreq.n_aux          = (uint32_t)ML_SS_USER_AUX_COUNT;
                         dreq.meta           = mm;
-                        if(!ml_engine_stage_samples_host(g_ss_op_pot3d, s, s_recs.data(), s_keys.data(), nullptr, n_take, false) ||
-                           ml_engine_dag_submit(g_ss_op_pot3d, s, dreq) == 0ULL) {
+                        if(!ml_engine_stage_samples_host(g_ss_op_torus, 0, recs.data(), keys.data(), nullptr, n_ok, false) ||
+                           ml_engine_dag_submit(g_ss_op_torus, 0, dreq) == 0ULL) {
                             stage1_ok = 0;
                         } else {
-                            pot_tgen_r0[s] = pgen_s + 1ULL;
+                            tor0_tgen_r0 = pgen_tor + 1ULL;
                         }
                     }
                 }
-            }
-
-            if(stage1_ok) {
-                constexpr int N_TOR_PROBES = 2560;
-                Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_trecs("ml_ss_trecs", N_TOR_PROBES * 13);
-                Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tval("ml_ss_tval", N_TOR_PROBES);
-                ml_ss_launch_torus_probe_kernel(*fg_exec, d_trecs, d_tval, N_TOR_PROBES, sp);
-                auto h_trecs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_trecs);
-                auto h_tval  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_tval);
-                fg_exec->fence();
-
-                std::vector<double> recs;
-                std::vector<uint64_t> keys;
-                double max_y = 0.0;
-                for(int idx = 0; idx < N_TOR_PROBES; idx++) {
-                    if(!h_tval(idx)) {continue;}
-                    for(int j = 0; j < 13; j++) {
-                        const double v = h_trecs(idx * 13 + j);
-                        recs.push_back(v);
-                        if(j >= 2 && j < 12 && fabs(v) > max_y) {max_y = fabs(v);}
-                    }
-                    keys.push_back((uint64_t)(idx + 1));
-                }
-                const int n_ok = (int)keys.size();
-                MlModelMeta mm{};
-                mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 4.0; mm.topology_epoch = topo_epoch;
-                mm.in_min[0] = -1.5; mm.in_max[0] = 1.5;
-                mm.in_min[1] = -1.5; mm.in_max[1] = 1.5;
-                const uint64_t pgen_tor = ss_prev_gen(g_ss_op_torus, 0);
-                const uint64_t tok_tor  = ++g_ss_ctx.next_pub_tok;
-                double tor_aux_tmp[ML_SS_USER_AUX_COUNT] = {0.0};
-                if(max_y < 1.0e-8 || n_ok < 64) {
-                    std::vector<double> ztor(op_tor.arch.n_params, 0.0);
-                    if(!ml_engine_stage_publish_candidate(g_ss_op_torus, 0, tok_tor, pgen_tor, topo_epoch,
-                                                          mm, tor_aux_tmp, ztor.data(), nullptr, nullptr, 0u, 1u)) {
-                        stage1_ok = 0;
-                    } else {
-                        n_imm_staged++;
-                    }
-                } else {
-                    MlDagRequest dreq{};
-                    dreq.topology_epoch = topo_epoch;
-                    dreq.split_seed     = 0x243f6a8885a308d3ULL ^ (pgen_tor << 3);
-                    dreq.total_steps    = 1200;
-                    dreq.quantum_steps  = 50;
-                    dreq.priority       = 3.0;
-                    dreq.warm_start     = 0;
-                    dreq.local_only     = 0;
-                    dreq.n_aux          = (uint32_t)ML_SS_USER_AUX_COUNT;
-                    dreq.meta           = mm;
-                    if(!ml_engine_stage_samples_host(g_ss_op_torus, 0, recs.data(), keys.data(), nullptr, n_ok, false) ||
-                       ml_engine_dag_submit(g_ss_op_torus, 0, dreq) == 0ULL) {
-                        stage1_ok = 0;
-                    } else {
-                        tor0_tgen_r0 = pgen_tor + 1ULL;
-                    }
-                }
+            } catch(...) {
+                stage1_ok = 0;
             }
         }
 
@@ -5072,71 +5190,85 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         MPI_Bcast(&tor0_tgen_r0, 1, MPI_UINT64_T, 0, comm);
         int s1_all = 0;
         MPI_Allreduce(&stage1_ok, &s1_all, 1, MPI_INT, MPI_LAND, comm);
-        if(!s1_all) {return false;}
+        if(!s1_all) {
+            restore_live_fits();
+            ss_cancel_primary_async_dag();
+            return false;
+        }
 
         uint64_t tor1_tgen_r0 = 0ULL;
-        int n_imm_gas = 0;
+        int n_imm_gas = 0, n_imm_th = 0;
+        int cool_submitted = 0;
         if(g_ss_ctx.has_gas_core) {
-            if(!fit_live_gas_effective_potential(comm, ctr_use, a_ctr_use, R_CUT)) {return false;}
             int st_tg_ok = ml_engine_set_slot_owner(g_ss_op_torus, 1, 0) ? 1 : 0;
             if(st_tg_ok && ThisTask == 0) {
-                constexpr int N_TOR_G = 2560;
-                Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_tgr("ml_ss_tgrecs", N_TOR_G * 13);
-                Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tgv("ml_ss_tgval", N_TOR_G);
-                ml_ss_launch_torus_probe_kernel(*fg_exec, d_tgr, d_tgv, N_TOR_G, g_ss_ctx.open_gas_sp);
-                auto h_tgr = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_tgr);
-                auto h_tgv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_tgv);
-                fg_exec->fence();
-                std::vector<double> recs;
-                std::vector<uint64_t> keys;
-                double max_y = 0.0;
-                for(int idx = 0; idx < N_TOR_G; idx++) {
-                    if(!h_tgv(idx)) {continue;}
-                    for(int j = 0; j < 13; j++) {
-                        const double v = h_tgr(idx * 13 + j);
-                        recs.push_back(v);
-                        if(j >= 2 && j < 12 && fabs(v) > max_y) {max_y = fabs(v);}
+                try {
+                    constexpr int N_TOR_G = 2560;
+                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_tgr("ml_ss_tgrecs", N_TOR_G * 13);
+                    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tgv("ml_ss_tgval", N_TOR_G);
+                    ml_ss_launch_torus_probe_kernel(*fg_exec, d_tgr, d_tgv, N_TOR_G, gas_sp_fit);
+                    auto h_tgr = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_tgr);
+                    auto h_tgv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_tgv);
+                    fg_exec->fence();
+                    std::vector<double> recs;
+                    std::vector<uint64_t> keys;
+                    double max_y = 0.0;
+                    for(int idx = 0; idx < N_TOR_G; idx++) {
+                        if(!h_tgv(idx)) {continue;}
+                        for(int j = 0; j < 13; j++) {
+                            const double v = h_tgr(idx * 13 + j);
+                            recs.push_back(v);
+                            if(j >= 2 && j < 12 && fabs(v) > max_y) {max_y = fabs(v);}
+                        }
+                        keys.push_back((uint64_t)(idx + 1));
                     }
-                    keys.push_back((uint64_t)(idx + 1));
-                }
-                const int n_ok = (int)keys.size();
-                MlModelMeta mm{};
-                mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 4.0; mm.topology_epoch = topo_epoch;
-                mm.in_min[0] = -1.5; mm.in_max[0] = 1.5;
-                mm.in_min[1] = -1.5; mm.in_max[1] = 1.5;
-                const uint64_t pgen_tg = ss_prev_gen(g_ss_op_torus, 1);
-                const uint64_t tok_tg  = ++g_ss_ctx.next_pub_tok;
-                double zaux[ML_SS_USER_AUX_COUNT] = {0.0};
-                if(max_y < 1.0e-8 || n_ok < 64) {
-                    std::vector<double> zp(op_tor.arch.n_params, 0.0);
-                    if(!ml_engine_stage_publish_candidate(g_ss_op_torus, 1, tok_tg, pgen_tg, topo_epoch,
-                                                          mm, zaux, zp.data(), nullptr, nullptr, 0u, 1u)) {
-                        st_tg_ok = 0;
+                    const int n_ok = (int)keys.size();
+                    MlModelMeta mm{};
+                    mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 4.0;
+                    mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
+                    mm.in_min[0] = -1.5; mm.in_max[0] = 1.5;
+                    mm.in_min[1] = -1.5; mm.in_max[1] = 1.5;
+                    const uint64_t pgen_tg = ss_prev_gen(g_ss_op_torus, 1);
+                    const uint64_t tok_tg  = ++g_ss_ctx.next_pub_tok;
+                    double zaux[ML_SS_USER_AUX_COUNT] = {0.0};
+                    if(max_y < 1.0e-8 || n_ok < 64) {
+                        std::vector<double> zp(op_tor.arch.n_params, 0.0);
+                        if(!ml_engine_stage_publish_candidate(g_ss_op_torus, 1, tok_tg, pgen_tg, topo_epoch,
+                                                              mm, zaux, zp.data(), nullptr, nullptr, 0u, 1u)) {
+                            st_tg_ok = 0;
+                        } else {
+                            n_imm_gas++;
+                            tor1_tgen_r0 = pgen_tg + 1ULL;
+                        }
                     } else {
-                        n_imm_gas++;
+                        MlDagRequest dreq{};
+                        dreq.topology_epoch = topo_epoch;
+                        dreq.split_seed     = 0x13198a2e03707344ULL ^ (pgen_tg << 3);
+                        dreq.total_steps    = 1200;
+                        dreq.quantum_steps  = 50;
+                        dreq.priority       = 3.0;
+                        dreq.warm_start     = 0;
+                        dreq.local_only     = 0;
+                        dreq.n_aux          = (uint32_t)ML_SS_USER_AUX_COUNT;
+                        dreq.meta           = mm;
+                        if(!ml_engine_stage_samples_host(g_ss_op_torus, 1, recs.data(), keys.data(), nullptr, n_ok, false) ||
+                           ml_engine_dag_submit(g_ss_op_torus, 1, dreq) == 0ULL) {
+                            st_tg_ok = 0;
+                        } else {
+                            tor1_tgen_r0 = pgen_tg + 1ULL;
+                        }
                     }
-                } else {
-                    MlDagRequest dreq{};
-                    dreq.topology_epoch = topo_epoch;
-                    dreq.split_seed     = 0x13198a2e03707344ULL ^ (pgen_tg << 3);
-                    dreq.total_steps    = 1200;
-                    dreq.quantum_steps  = 50;
-                    dreq.priority       = 3.0;
-                    dreq.warm_start     = 0;
-                    dreq.local_only     = 0;
-                    dreq.n_aux          = (uint32_t)ML_SS_USER_AUX_COUNT;
-                    dreq.meta           = mm;
-                    if(!ml_engine_stage_samples_host(g_ss_op_torus, 1, recs.data(), keys.data(), nullptr, n_ok, false) ||
-                       ml_engine_dag_submit(g_ss_op_torus, 1, dreq) == 0ULL) {
-                        st_tg_ok = 0;
-                    } else {
-                        tor1_tgen_r0 = pgen_tg + 1ULL;
-                    }
+                } catch(...) {
+                    st_tg_ok = 0;
                 }
             }
             int tg_all = 0;
             MPI_Allreduce(&st_tg_ok, &tg_all, 1, MPI_INT, MPI_LAND, comm);
-            if(!tg_all) {return false;}
+            if(!tg_all) {
+                restore_live_fits();
+                ss_cancel_primary_async_dag();
+                return false;
+            }
             MPI_Bcast(&tor1_tgen_r0, 1, MPI_UINT64_T, 0, comm);
             MPI_Bcast(&n_imm_gas, 1, MPI_INT, 0, comm);
 
@@ -5145,33 +5277,70 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             const double v_ctr_use[3] = {(g_ss_ctx.pot_kind == 0) ? v_ctr_src[0] : 0.0,
                                          (g_ss_ctx.pot_kind == 0) ? v_ctr_src[1] : 0.0,
                                          (g_ss_ctx.pot_kind == 0) ? v_ctr_src[2] : 0.0};
-            if(!train_live_gas_thermo_operator(comm, topo_epoch, fg_exec, ctr_use, v_ctr_use, R_CUT)) {
+            if(!train_live_gas_thermo_operator(comm, topo_epoch, fg_exec, ctr_use, v_ctr_use, R_CUT,
+                                               req_tok, &n_imm_th)) {
+                restore_live_fits();
+                ss_cancel_primary_async_dag();
+                return false;
+            }
+#if defined(COOLING) && !defined(RADTRANSFER)
+            {
+                std::vector<int> core_gas;
+                for(int i = 0; i < N_gas; i++) {
+                    if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+                    double dx = P[i].Pos[0] - ctr_use[0], dy = P[i].Pos[1] - ctr_use[1], dz = P[i].Pos[2] - ctr_use[2];
+                    ss_wrap_delta(dx, dy, dz);
+                    if(dx*dx + dy*dy + dz*dz <= R_CUT * R_CUT) {core_gas.push_back(i);}
+                }
+                const double cool_dt_ref = (g_ss_ctx.open_dt_phys > 0.0) ? g_ss_ctx.open_dt_phys : 0.02;
+                if(ml_op_cooling_submit_async_on_cells(comm, topo_epoch,
+                                                       core_gas.empty() ? nullptr : core_gas.data(),
+                                                       (int)core_gas.size(), cool_dt_ref, req_tok)) {
+                    cool_submitted = 1;
+                } else {
+                    ml_op_cooling_reset_published();
+                    cool_submitted = 0;
+                }
+            }
+#endif
+        }
+
+        const int tot_imm_p0 = n_imm_staged + n_imm_gas + n_imm_th;
+        if(tot_imm_p0 > 0) {
+            if(ml_engine_collective_publish(comm, topo_epoch) < tot_imm_p0) {
+                restore_live_fits();
+                ss_cancel_primary_async_dag();
                 return false;
             }
         }
 
-        if(n_imm_staged + n_imm_gas > 0) {
-            if(ml_engine_collective_publish(comm, topo_epoch) < 1) {return false;}
-        }
+        /* Snapshot pending neural fit state into dedicated nn_async_* copies and restore live
+         * classical fields so Classical C2b warmup windows NEVER overwrite the pending fit! */
+        mp_tmp.nn_nonzero  = pot_nonzero;
+        mp_tmp.axisym_z    = axisym_z;
+        mp_tmp.any_nonzero = (mp_has_quad || pot_nonzero) ? 1 : 0;
+        g_ss_ctx.nn_async_open_sp        = sp;
+        g_ss_ctx.nn_async_mp_state       = mp_tmp;
+        g_ss_ctx.nn_async_open_gas_sp    = gas_sp_fit;
+        g_ss_ctx.nn_async_mp_gas_state   = mp_gas_fit;
+        g_ss_ctx.nn_async_gas_pot_valid  = gas_pot_fit_valid;
+        restore_live_fits();
 
-        g_ss_ctx.nn_pot_nonzero        = pot_nonzero;
-        g_ss_ctx.mp_state.nn_nonzero   = pot_nonzero;
-        g_ss_ctx.mp_state.axisym_z     = axisym_z;
-        g_ss_ctx.mp_state.any_nonzero  = (mp_has_quad || pot_nonzero) ? 1 : 0;
-        g_ss_ctx.nn_async_has_gas      = g_ss_ctx.has_gas_core ? 1 : 0;
-        g_ss_ctx.nn_async_pot_nonzero  = pot_nonzero;
-        g_ss_ctx.nn_async_mp_has_quad  = mp_has_quad;
-        g_ss_ctx.nn_async_axisym_z     = axisym_z;
-        g_ss_ctx.nn_async_M_c          = M_c;
-        g_ss_ctx.nn_async_eps_c        = eps_c;
-        g_ss_ctx.nn_async_r_min        = r_min;
-        g_ss_ctx.nn_async_r_max        = r_max;
-        g_ss_ctx.nn_async_r_cut        = R_CUT;
-        g_ss_ctx.nn_async_F_max_mp     = F_max_mp;
-        g_ss_ctx.nn_async_phi3d_max_mp = phi3d_max_mp;
-        g_ss_ctx.nn_async_pot3d_rms    = pot3d_diag_rms;
-        g_ss_ctx.nn_async_F_max_all    = F_max_mp;
-        g_ss_ctx.nn_async_phi3d_max_all= phi3d_max_mp;
+        g_ss_ctx.nn_async_has_gas        = g_ss_ctx.has_gas_core ? 1 : 0;
+        g_ss_ctx.nn_async_cool_submitted = cool_submitted;
+        g_ss_ctx.nn_async_pot_nonzero    = pot_nonzero;
+        g_ss_ctx.nn_async_mp_has_quad    = mp_has_quad;
+        g_ss_ctx.nn_async_axisym_z       = axisym_z;
+        g_ss_ctx.nn_async_M_c            = M_c;
+        g_ss_ctx.nn_async_eps_c          = eps_c;
+        g_ss_ctx.nn_async_r_min          = r_min;
+        g_ss_ctx.nn_async_r_max          = r_max;
+        g_ss_ctx.nn_async_r_cut          = R_CUT;
+        g_ss_ctx.nn_async_F_max_mp       = F_max_mp;
+        g_ss_ctx.nn_async_phi3d_max_mp   = phi3d_max_mp;
+        g_ss_ctx.nn_async_pot3d_rms      = pot3d_diag_rms;
+        g_ss_ctx.nn_async_F_max_all      = F_max_mp;
+        g_ss_ctx.nn_async_phi3d_max_all  = phi3d_max_mp;
         for(int k = 0; k < ML_SS_SPLINE_KNOTS; k++) {g_ss_ctx.nn_async_phi_knots[k] = phi_res_knots[k];}
         for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
             g_ss_ctx.nn_async_sh_r_lo[s]    = sh_r_lo[s];
@@ -5188,9 +5357,10 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
     /* PHASE 1 -> 2: Poll Stage-1 publication; stay on Classical C2b warmup while training runs
      * asynchronously on unfilled GPU cycles; once ready, submit Stage-2 secular asynchronously. */
     if(g_ss_ctx.nn_async_phase == 1) {
+        const int64_t req_tok = g_ss_ctx.nn_async_epoch;
         int s1_ready = 1, s1_failed = 0;
         auto check_slot = [&](int op_id, int slot_id, uint64_t tgen) {
-            const int st = ss_dag_slot_progress_collective(comm, op_id, slot_id, 0, tgen);
+            const int st = ss_dag_slot_progress_collective(comm, op_id, slot_id, 0, tgen, req_tok);
             if(st == 0) {s1_ready = 0;}
             else if(st < 0) {s1_ready = 0; s1_failed = 1;}
         };
@@ -5199,9 +5369,23 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         if(g_ss_ctx.nn_async_has_gas) {
             check_slot(g_ss_op_torus, 1, g_ss_ctx.nn_async_tor1_tgen);
             check_slot(g_ss_op_thermo, 0, g_ss_ctx.nn_async_th0_tgen);
+#if defined(COOLING) && !defined(RADTRANSFER)
+            if(g_ss_ctx.nn_async_cool_submitted) {
+                const int cst = ml_op_cooling_poll_certify_async(comm);
+                if(cst == 0) {
+                    s1_ready = 0;
+                } else if(cst < 0) {
+                    /* Fail-closed to native DoCooling fallback without blocking orbital bundle */
+                    ml_op_cooling_reset_published();
+                    g_ss_ctx.nn_async_cool_submitted = 0;
+                } else {
+                    g_ss_ctx.nn_async_cool_submitted = 0;
+                }
+            }
+#endif
         }
         if(s1_failed) {
-            g_ss_ctx.nn_async_phase = 0;
+            ss_cancel_primary_async_dag();
             use_cls_warmup_out = true;
             return true;
         }
@@ -5211,26 +5395,65 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         }
 
         MlModelIdentity id_pot_all[ML_SS_POT_SHELLS]{};
-        MlModelLease l_pot[ML_SS_POT_SHELLS];
+        MlModelLease l_pot[ML_SS_POT_SHELLS]{};
+        MlModelIdentity id_tor_pre{}, id_tg1{};
+        MlModelLease l_tor_pre{}, l_tg1{};
         std::vector<double> h_pot_par[ML_SS_POT_SHELLS];
+        int lease1_ok_loc = 1;
+        try {
+            for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
+                if(!ml_engine_get_published_identity(g_ss_op_pot3d, s, id_pot_all[s]) ||
+                   !ml_engine_acquire_lease_pinned_raw(g_ss_op_pot3d, s, fg_exec, id_pot_all[s], l_pot[s], false) ||
+                   l_pot[s].meta.ti_ref != req_tok) {
+                    lease1_ok_loc = 0;
+                    break;
+                }
+                h_pot_par[s].assign(l_pot[s].arch.n_params, 0.0);
+                if(g_ss_ctx.nn_async_pot_nonzero &&
+                   !ml_engine_copy_leased_params_host(l_pot[s], h_pot_par[s].data(), l_pot[s].arch.n_params)) {
+                    lease1_ok_loc = 0;
+                    break;
+                }
+            }
+            if(lease1_ok_loc &&
+               (!ml_engine_get_published_identity(g_ss_op_torus, 0, id_tor_pre) ||
+                !ml_engine_acquire_lease_pinned_raw(g_ss_op_torus, 0, fg_exec, id_tor_pre, l_tor_pre, false) ||
+                l_tor_pre.meta.ti_ref != req_tok)) {
+                lease1_ok_loc = 0;
+            }
+            if(lease1_ok_loc && g_ss_ctx.nn_async_has_gas &&
+               (!ml_engine_get_published_identity(g_ss_op_torus, 1, id_tg1) ||
+                !ml_engine_acquire_lease_pinned_raw(g_ss_op_torus, 1, fg_exec, id_tg1, l_tg1, false) ||
+                l_tg1.meta.ti_ref != req_tok)) {
+                lease1_ok_loc = 0;
+            }
+        } catch(...) {
+            lease1_ok_loc = 0;
+        }
+        auto release_p1_leases = [&]() {
+            if(l_tg1.active)     {(void)ml_engine_release_lease_raw(l_tg1, fg_exec);}
+            if(l_tor_pre.active) {(void)ml_engine_release_lease_raw(l_tor_pre, fg_exec);}
+            for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
+                if(l_pot[s].active) {(void)ml_engine_release_lease_raw(l_pot[s], fg_exec);}
+            }
+        };
+        int lease1_ok_all = 0;
+        MPI_Allreduce(&lease1_ok_loc, &lease1_ok_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!lease1_ok_all) {
+            release_p1_leases();
+            ss_cancel_primary_async_dag();
+            return false;
+        }
+
         double F_max_phys_all = g_ss_ctx.nn_async_F_max_mp;
         double phi3d_max_all  = g_ss_ctx.nn_async_phi3d_max_mp;
         double shell_phi_offset[ML_SS_POT_SHELLS] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
-            if(!ml_engine_get_published_identity(g_ss_op_pot3d, s, id_pot_all[s]) ||
-               !ml_engine_acquire_lease_pinned_raw(g_ss_op_pot3d, s, fg_exec, id_pot_all[s], l_pot[s], false)) {
-                for(int j = 0; j < s; j++) {(void)ml_engine_release_lease_raw(l_pot[j], fg_exec);}
-                return false;
-            }
-            h_pot_par[s].assign(l_pot[s].arch.n_params, 0.0);
-            if(g_ss_ctx.nn_async_pot_nonzero &&
-               ml_engine_copy_leased_params_host(l_pot[s], h_pot_par[s].data(), l_pot[s].arch.n_params)) {
+        if(g_ss_ctx.nn_async_pot_nonzero) {
+            for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
                 const double f_s = ml_ss_compute_network_force_bound(l_pot[s].arch, h_pot_par[s].data(),
                                                                      l_pot[s].meta.A_coord, l_pot[s].meta.phi_scale);
                 if(f_s > F_max_phys_all) {F_max_phys_all = f_s;}
             }
-        }
-        if(g_ss_ctx.nn_async_pot_nonzero) {
             auto sphere_avg_shell = [&](int s, double rad) -> double {
                 double sum = 0.0;
                 int cnt = 0;
@@ -5268,10 +5491,9 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             }
             const double f_cap_ok = std::max(10.0 * g_ss_ctx.nn_async_F_max_mp, 1.0e3);
             if(F_max_phys_all > f_cap_ok) {
-                g_ss_ctx.nn_async_pot_nonzero = 0;
-                g_ss_ctx.nn_pot_nonzero       = 0;
-                g_ss_ctx.mp_state.nn_nonzero  = 0;
-                g_ss_ctx.mp_state.any_nonzero = g_ss_ctx.nn_async_mp_has_quad ? 1 : 0;
+                g_ss_ctx.nn_async_pot_nonzero          = 0;
+                g_ss_ctx.nn_async_mp_state.nn_nonzero  = 0;
+                g_ss_ctx.nn_async_mp_state.any_nonzero = g_ss_ctx.nn_async_mp_has_quad ? 1 : 0;
                 F_max_phys_all = g_ss_ctx.nn_async_F_max_mp;
                 phi3d_max_all  = g_ss_ctx.nn_async_phi3d_max_mp;
                 for(int s = 0; s < ML_SS_POT_SHELLS; s++) {shell_phi_offset[s] = 0.0;}
@@ -5281,114 +5503,101 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         g_ss_ctx.nn_async_phi3d_max_all = phi3d_max_all;
         for(int s = 0; s < ML_SS_POT_SHELLS; s++) {g_ss_ctx.nn_async_sh_phi_off[s] = shell_phi_offset[s];}
 
-        MlModelIdentity id_tor_pre{};
-        MlModelLease l_tor_pre{};
-        if(!ml_engine_get_published_identity(g_ss_op_torus, 0, id_tor_pre) ||
-           !ml_engine_acquire_lease_pinned_raw(g_ss_op_torus, 0, fg_exec, id_tor_pre, l_tor_pre, false)) {
-            for(int s = 0; s < ML_SS_POT_SHELLS; s++) {(void)ml_engine_release_lease_raw(l_pot[s], fg_exec);}
-            return false;
-        }
-
         int stage2_ok = ml_engine_set_slot_owner(g_ss_op_secular, 0, 0) ? 1 : 0;
         if(g_ss_ctx.nn_async_has_gas && !ml_engine_set_slot_owner(g_ss_op_secular, 1, 0)) {stage2_ok = 0;}
         int n_imm_s2 = 0;
         uint64_t sec0_tgen_r0 = 0ULL, sec1_tgen_r0 = 0ULL;
 
         if(stage2_ok && ThisTask == 0) {
-            const uint64_t pgen_sec = ss_prev_gen(g_ss_op_secular, 0);
-            const uint64_t tok_sec  = ++g_ss_ctx.next_pub_tok;
-            MlModelMeta mm{};
-            mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 6.0; mm.topology_epoch = topo_epoch;
-            for(int d = 0; d < 8; d++) {mm.in_min[d] = -1.5; mm.in_max[d] = 1.5;}
-            const bool sec_has_nonmono = (g_ss_ctx.nn_async_mp_has_quad || g_ss_ctx.nn_async_pot_nonzero);
-            if(!sec_has_nonmono) {
-                std::vector<double> zsec(op_sec.arch.n_params, 0.0);
-                if(!ml_engine_stage_publish_candidate(g_ss_op_secular, 0, tok_sec, pgen_sec, topo_epoch,
-                                                      mm, nullptr, zsec.data(), nullptr, nullptr, 0u, 1u)) {
-                    stage2_ok = 0;
-                } else {
-                    n_imm_s2++;
-                }
-            } else {
-                MlSsPot3dShells sh = g_ss_ctx.mp_state;
-                sh.arch        = l_pot[0].arch;
-                sh.nn_nonzero  = g_ss_ctx.nn_async_pot_nonzero;
-                sh.any_nonzero = 1;
-                for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
-                    sh.meta[s]       = l_pot[s].meta;
-                    sh.params[s]     = l_pot[s].dev_params;
-                    sh.phi_offset[s] = shell_phi_offset[s];
-                }
-                constexpr int N_SEC_PROBES = 2048;
-                Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_srecs("ml_ss_srecs", N_SEC_PROBES * 15);
-                Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_sval("ml_ss_sval", N_SEC_PROBES);
-                ml_ss_launch_secular_probe_kernel(*fg_exec, d_srecs, d_sval, N_SEC_PROBES,
-                                                  g_ss_ctx.open_sp, sh, l_tor_pre.arch, l_tor_pre.dev_params);
-                auto h_srecs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_srecs);
-                auto h_sval  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_sval);
-                fg_exec->fence();
-                std::vector<double> recs;
-                std::vector<uint64_t> keys;
-                for(int idx = 0; idx < N_SEC_PROBES; idx++) {
-                    if(!h_sval(idx)) {continue;}
-                    for(int j = 0; j < 15; j++) {recs.push_back(h_srecs(idx * 15 + j));}
-                    keys.push_back((uint64_t)(idx + 1));
-                }
-                const int n_ok = (int)keys.size();
-                if(n_ok < 64) {
-                    stage2_ok = 0;
-                } else {
-                    MlDagRequest dreq{};
-                    dreq.topology_epoch = topo_epoch;
-                    dreq.split_seed     = 0xa4093822299f31d0ULL ^ (pgen_sec << 3);
-                    dreq.total_steps    = 1200;
-                    dreq.quantum_steps  = 50;
-                    dreq.priority       = 3.0;
-                    dreq.warm_start     = 0;
-                    dreq.local_only     = 0;
-                    dreq.n_aux          = 0u;
-                    dreq.meta           = mm;
-                    if(!ml_engine_stage_samples_host(g_ss_op_secular, 0, recs.data(), keys.data(), nullptr, n_ok, false) ||
-                       ml_engine_dag_submit(g_ss_op_secular, 0, dreq) == 0ULL) {
+            try {
+                const uint64_t pgen_sec = ss_prev_gen(g_ss_op_secular, 0);
+                const uint64_t tok_sec  = ++g_ss_ctx.next_pub_tok;
+                MlModelMeta mm{};
+                mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 6.0;
+                mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
+                for(int d = 0; d < 8; d++) {mm.in_min[d] = -1.5; mm.in_max[d] = 1.5;}
+                const bool sec_has_nonmono = (g_ss_ctx.nn_async_mp_has_quad || g_ss_ctx.nn_async_pot_nonzero);
+                if(!sec_has_nonmono) {
+                    std::vector<double> zsec(op_sec.arch.n_params, 0.0);
+                    if(!ml_engine_stage_publish_candidate(g_ss_op_secular, 0, tok_sec, pgen_sec, topo_epoch,
+                                                          mm, nullptr, zsec.data(), nullptr, nullptr, 0u, 1u)) {
                         stage2_ok = 0;
                     } else {
+                        n_imm_s2++;
                         sec0_tgen_r0 = pgen_sec + 1ULL;
                     }
+                } else {
+                    MlSsPot3dShells sh = g_ss_ctx.nn_async_mp_state;
+                    sh.arch        = l_pot[0].arch;
+                    sh.nn_nonzero  = g_ss_ctx.nn_async_pot_nonzero;
+                    sh.any_nonzero = 1;
+                    for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
+                        sh.meta[s]       = l_pot[s].meta;
+                        sh.params[s]     = l_pot[s].dev_params;
+                        sh.phi_offset[s] = shell_phi_offset[s];
+                    }
+                    constexpr int N_SEC_PROBES = 2048;
+                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_srecs("ml_ss_srecs", N_SEC_PROBES * 15);
+                    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_sval("ml_ss_sval", N_SEC_PROBES);
+                    ml_ss_launch_secular_probe_kernel(*fg_exec, d_srecs, d_sval, N_SEC_PROBES,
+                                                      g_ss_ctx.nn_async_open_sp, sh, l_tor_pre.arch, l_tor_pre.dev_params);
+                    auto h_srecs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_srecs);
+                    auto h_sval  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_sval);
+                    fg_exec->fence();
+                    std::vector<double> recs;
+                    std::vector<uint64_t> keys;
+                    for(int idx = 0; idx < N_SEC_PROBES; idx++) {
+                        if(!h_sval(idx)) {continue;}
+                        for(int j = 0; j < 15; j++) {recs.push_back(h_srecs(idx * 15 + j));}
+                        keys.push_back((uint64_t)(idx + 1));
+                    }
+                    const int n_ok = (int)keys.size();
+                    if(n_ok < 64) {
+                        stage2_ok = 0;
+                    } else {
+                        MlDagRequest dreq{};
+                        dreq.topology_epoch = topo_epoch;
+                        dreq.split_seed     = 0xa4093822299f31d0ULL ^ (pgen_sec << 3);
+                        dreq.total_steps    = 1200;
+                        dreq.quantum_steps  = 50;
+                        dreq.priority       = 3.0;
+                        dreq.warm_start     = 0;
+                        dreq.local_only     = 0;
+                        dreq.n_aux          = 0u;
+                        dreq.meta           = mm;
+                        if(!ml_engine_stage_samples_host(g_ss_op_secular, 0, recs.data(), keys.data(), nullptr, n_ok, false) ||
+                           ml_engine_dag_submit(g_ss_op_secular, 0, dreq) == 0ULL) {
+                            stage2_ok = 0;
+                        } else {
+                            sec0_tgen_r0 = pgen_sec + 1ULL;
+                        }
+                    }
                 }
-            }
-        }
-        (void)ml_engine_release_lease_raw(l_tor_pre, fg_exec);
-        for(int s = 0; s < ML_SS_POT_SHELLS; s++) {(void)ml_engine_release_lease_raw(l_pot[s], fg_exec);}
 
-        if(stage2_ok && g_ss_ctx.nn_async_has_gas) {
-            MlModelIdentity id_tg1{};
-            MlModelLease l_tg1{};
-            if(!ml_engine_get_published_identity(g_ss_op_torus, 1, id_tg1) ||
-               !ml_engine_acquire_lease_pinned_raw(g_ss_op_torus, 1, fg_exec, id_tg1, l_tg1, false)) {
-                stage2_ok = 0;
-            } else {
-                if(ThisTask == 0) {
+                if(stage2_ok && g_ss_ctx.nn_async_has_gas) {
                     const uint64_t pgen_sg = ss_prev_gen(g_ss_op_secular, 1);
                     const uint64_t tok_sg  = ++g_ss_ctx.next_pub_tok;
-                    MlModelMeta mm{};
-                    mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 6.0; mm.topology_epoch = topo_epoch;
-                    for(int d = 0; d < 8; d++) {mm.in_min[d] = -1.5; mm.in_max[d] = 1.5;}
-                    if(!g_ss_ctx.mp_gas_state.mp_has_quad) {
+                    MlModelMeta mmg{};
+                    mmg.valid = 1; mmg.phi_scale = 1.0; mmg.ood_max_norm = 6.0;
+                    mmg.topology_epoch = topo_epoch; mmg.ti_ref = req_tok;
+                    for(int d = 0; d < 8; d++) {mmg.in_min[d] = -1.5; mmg.in_max[d] = 1.5;}
+                    if(!g_ss_ctx.nn_async_mp_gas_state.mp_has_quad) {
                         std::vector<double> zsec(op_sec.arch.n_params, 0.0);
                         if(!ml_engine_stage_publish_candidate(g_ss_op_secular, 1, tok_sg, pgen_sg, topo_epoch,
-                                                              mm, nullptr, zsec.data(), nullptr, nullptr, 0u, 1u)) {
+                                                              mmg, nullptr, zsec.data(), nullptr, nullptr, 0u, 1u)) {
                             stage2_ok = 0;
                         } else {
                             n_imm_s2++;
+                            sec1_tgen_r0 = pgen_sg + 1ULL;
                         }
                     } else {
-                        MlSsPot3dShells shg = g_ss_ctx.mp_gas_state;
+                        MlSsPot3dShells shg = g_ss_ctx.nn_async_mp_gas_state;
                         shg.nn_nonzero = 0; shg.any_nonzero = 1;
                         constexpr int N_SEC_G = 2048;
                         Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_sgr("ml_ss_sgrecs", N_SEC_G * 15);
                         Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_sgv("ml_ss_sgval", N_SEC_G);
                         ml_ss_launch_secular_probe_kernel(*fg_exec, d_sgr, d_sgv, N_SEC_G,
-                                                          g_ss_ctx.open_gas_sp, shg, l_tg1.arch, l_tg1.dev_params);
+                                                          g_ss_ctx.nn_async_open_gas_sp, shg, l_tg1.arch, l_tg1.dev_params);
                         auto h_sgr = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_sgr);
                         auto h_sgv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_sgv);
                         fg_exec->fence();
@@ -5409,7 +5618,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         dreq.warm_start     = 0;
                         dreq.local_only     = 0;
                         dreq.n_aux          = 0u;
-                        dreq.meta           = mm;
+                        dreq.meta           = mmg;
                         if(n_ok < 64 ||
                            !ml_engine_stage_samples_host(g_ss_op_secular, 1, recs.data(), keys.data(), nullptr, n_ok, false) ||
                            ml_engine_dag_submit(g_ss_op_secular, 1, dreq) == 0ULL) {
@@ -5419,18 +5628,20 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         }
                     }
                 }
-                (void)ml_engine_release_lease_raw(l_tg1, fg_exec);
+            } catch(...) {
+                stage2_ok = 0;
             }
         }
+        release_p1_leases();
 
         int s2_all = 0;
         MPI_Allreduce(&stage2_ok, &s2_all, 1, MPI_INT, MPI_LAND, comm);
-        if(!s2_all) {g_ss_ctx.nn_async_phase = 0; return false;}
+        if(!s2_all) {ss_cancel_primary_async_dag(); return false;}
         MPI_Bcast(&n_imm_s2, 1, MPI_INT, 0, comm);
         MPI_Bcast(&sec0_tgen_r0, 1, MPI_UINT64_T, 0, comm);
         MPI_Bcast(&sec1_tgen_r0, 1, MPI_UINT64_T, 0, comm);
         if(n_imm_s2 > 0) {
-            if(ml_engine_collective_publish(comm, topo_epoch) < 1) {g_ss_ctx.nn_async_phase = 0; return false;}
+            if(ml_engine_collective_publish(comm, topo_epoch) < n_imm_s2) {ss_cancel_primary_async_dag(); return false;}
         }
         g_ss_ctx.nn_async_sec0_tgen = sec0_tgen_r0;
         g_ss_ctx.nn_async_sec1_tgen = sec1_tgen_r0;
@@ -5440,15 +5651,16 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
 
     /* PHASE 2 -> PUBLISHED: Poll Stage-2 secular publication; publish companion-pinned bundle_aux */
     if(g_ss_ctx.nn_async_phase == 2) {
+        const int64_t req_tok = g_ss_ctx.nn_async_epoch;
         int s2_ready = 1, s2_failed = 0;
-        const int st0 = ss_dag_slot_progress_collective(comm, g_ss_op_secular, 0, 0, g_ss_ctx.nn_async_sec0_tgen);
+        const int st0 = ss_dag_slot_progress_collective(comm, g_ss_op_secular, 0, 0, g_ss_ctx.nn_async_sec0_tgen, req_tok);
         if(st0 == 0) {s2_ready = 0;} else if(st0 < 0) {s2_ready = 0; s2_failed = 1;}
         if(g_ss_ctx.nn_async_has_gas) {
-            const int st1 = ss_dag_slot_progress_collective(comm, g_ss_op_secular, 1, 0, g_ss_ctx.nn_async_sec1_tgen);
+            const int st1 = ss_dag_slot_progress_collective(comm, g_ss_op_secular, 1, 0, g_ss_ctx.nn_async_sec1_tgen, req_tok);
             if(st1 == 0) {s2_ready = 0;} else if(st1 < 0) {s2_ready = 0; s2_failed = 1;}
         }
         if(s2_failed) {
-            g_ss_ctx.nn_async_phase = 0;
+            ss_cancel_primary_async_dag();
             use_cls_warmup_out = true;
             return true;
         }
@@ -5458,19 +5670,45 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         }
 
         MlModelIdentity id_pot_all[ML_SS_POT_SHELLS]{};
-        for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
-            if(!ml_engine_get_published_identity(g_ss_op_pot3d, s, id_pot_all[s])) {return false;}
-        }
         MlModelIdentity id_sec0{}, id_tor_pre{};
         MlModelLease l_tor_pre{};
-        if(!ml_engine_get_published_identity(g_ss_op_secular, 0, id_sec0) ||
-           !ml_engine_get_published_identity(g_ss_op_torus, 0, id_tor_pre) ||
-           !ml_engine_acquire_lease_pinned_raw(g_ss_op_torus, 0, fg_exec, id_tor_pre, l_tor_pre, false)) {
+        std::vector<double> tor_params_trained;
+        int p2_lease_loc = 1;
+        try {
+            for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
+                MlModelLease l_chk{};
+                if(!ml_engine_get_published_identity(g_ss_op_pot3d, s, id_pot_all[s]) ||
+                   !ml_engine_acquire_lease_pinned_raw(g_ss_op_pot3d, s, nullptr, id_pot_all[s], l_chk, true)) {
+                    p2_lease_loc = 0;
+                    break;
+                }
+                const bool ok_t = (l_chk.meta.ti_ref == req_tok);
+                (void)ml_engine_release_lease_raw(l_chk, nullptr);
+                if(!ok_t) {p2_lease_loc = 0; break;}
+            }
+            if(p2_lease_loc &&
+               (!ml_engine_get_published_identity(g_ss_op_secular, 0, id_sec0) ||
+                !ml_engine_get_published_identity(g_ss_op_torus, 0, id_tor_pre) ||
+                !ml_engine_acquire_lease_pinned_raw(g_ss_op_torus, 0, fg_exec, id_tor_pre, l_tor_pre, false) ||
+                l_tor_pre.meta.ti_ref != req_tok)) {
+                p2_lease_loc = 0;
+            }
+            if(p2_lease_loc) {
+                tor_params_trained.assign(op_tor.arch.n_params, 0.0);
+                if(!ml_engine_copy_leased_params_host(l_tor_pre, tor_params_trained.data(), l_tor_pre.arch.n_params)) {
+                    p2_lease_loc = 0;
+                }
+            }
+        } catch(...) {
+            p2_lease_loc = 0;
+        }
+        if(l_tor_pre.active) {(void)ml_engine_release_lease_raw(l_tor_pre, fg_exec);}
+        int p2_lease_all = 0;
+        MPI_Allreduce(&p2_lease_loc, &p2_lease_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!p2_lease_all) {
+            ss_cancel_primary_async_dag();
             return false;
         }
-        std::vector<double> tor_params_trained(op_tor.arch.n_params, 0.0);
-        (void)ml_engine_copy_leased_params_host(l_tor_pre, tor_params_trained.data(), l_tor_pre.arch.n_params);
-        (void)ml_engine_release_lease_raw(l_tor_pre, fg_exec);
 
         double bundle_aux[ML_SS_USER_AUX_COUNT] = {0.0};
         ml_ss_encode_identity(id_pot_all[0], &bundle_aux[0]);
@@ -5485,34 +5723,69 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         bundle_aux[19] = 1.0;
         for(int k = 0; k < ML_SS_SPLINE_KNOTS; k++) {bundle_aux[20 + k] = g_ss_ctx.nn_async_phi_knots[k];}
         for(int s = 0; s < ML_SS_POT_SHELLS; s++)   {bundle_aux[40 + s] = g_ss_ctx.nn_async_sh_phi_off[s];}
-        const uint64_t bun_digest = ml_ss_compute_bundle_digest(g_ss_ctx.mp_state, id_pot_all);
+        const uint64_t bun_digest = ml_ss_compute_bundle_digest(g_ss_ctx.nn_async_mp_state, id_pot_all);
         ml_ss_encode_u64_pair(bun_digest, bundle_aux[46], bundle_aux[47]);
         for(int s = 0; s < ML_SS_POT_SHELLS; s++)   {bundle_aux[48 + s] = (double)id_pot_all[s].generation;}
         bundle_aux[55] = g_ss_ctx.nn_async_F_max_all;
         bundle_aux[56] = 0.0;
         bundle_aux[57] = 0.85;
         bundle_aux[62] = g_ss_ctx.nn_async_phi3d_max_all;
-        bundle_aux[63] = ml_ss_spline_global_min(g_ss_ctx.open_sp, g_ss_ctx.nn_async_r_cut) - g_ss_ctx.nn_async_phi3d_max_all;
+        bundle_aux[63] = ml_ss_spline_global_min(g_ss_ctx.nn_async_open_sp, g_ss_ctx.nn_async_r_cut) - g_ss_ctx.nn_async_phi3d_max_all;
 
         int stage_bun_ok = 1;
         if(ThisTask == 0) {
-            const uint64_t tok_bun = ++g_ss_ctx.next_pub_tok;
-            MlModelMeta mm{};
-            mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 4.0; mm.topology_epoch = topo_epoch;
-            mm.in_min[0] = -1.5; mm.in_max[0] = 1.5;
-            mm.in_min[1] = -1.5; mm.in_max[1] = 1.5;
-            if(!ml_engine_stage_publish_candidate(g_ss_op_torus, 0, tok_bun, id_tor_pre.generation, topo_epoch,
-                                                  mm, bundle_aux, tor_params_trained.data(), nullptr, nullptr, 0u, 1200u)) {
+            try {
+                const uint64_t tok_bun = ++g_ss_ctx.next_pub_tok;
+                MlModelMeta mm{};
+                mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 4.0;
+                mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
+                mm.in_min[0] = -1.5; mm.in_max[0] = 1.5;
+                mm.in_min[1] = -1.5; mm.in_max[1] = 1.5;
+                if(!ml_engine_stage_publish_candidate(g_ss_op_torus, 0, tok_bun, id_tor_pre.generation, topo_epoch,
+                                                      mm, bundle_aux, tor_params_trained.data(), nullptr, nullptr, 0u, 1200u)) {
+                    stage_bun_ok = 0;
+                }
+            } catch(...) {
                 stage_bun_ok = 0;
             }
         }
         int bun_all = 0;
         MPI_Allreduce(&stage_bun_ok, &bun_all, 1, MPI_INT, MPI_LAND, comm);
-        if(!bun_all || ml_engine_collective_publish(comm, topo_epoch) < 1) {return false;}
+        if(!bun_all || ml_engine_collective_publish(comm, topo_epoch) < 1) {
+            ss_cancel_primary_async_dag();
+            return false;
+        }
 
+        /* Install the exact pending neural fit snapshot back into live fields BEFORE the very
+         * first neural anchor solve & proposal run! */
+        g_ss_ctx.open_sp        = g_ss_ctx.nn_async_open_sp;
+        g_ss_ctx.mp_state       = g_ss_ctx.nn_async_mp_state;
+        g_ss_ctx.nn_pot_nonzero = g_ss_ctx.nn_async_pot_nonzero;
         if(g_ss_ctx.nn_async_has_gas) {
+            g_ss_ctx.open_gas_sp          = g_ss_ctx.nn_async_open_gas_sp;
+            g_ss_ctx.mp_gas_state         = g_ss_ctx.nn_async_mp_gas_state;
+            g_ss_ctx.gas_pot_valid        = g_ss_ctx.nn_async_gas_pot_valid;
             g_ss_ctx.thermo_published     = 1;
             g_ss_ctx.nn_has_gas_published = 1;
+            if(g_ss_ctx.mp_gas_state.gas_disk_vert) {
+                const double *ctr_f = (g_ss_ctx.pot_kind == 0 && g_ss_ctx.has_anchor_bh)
+                                    ? g_ss_ctx.open_anchor_pos0 : g_ss_ctx.open_x_com;
+                const double *vtr_f = (g_ss_ctx.pot_kind == 0 && g_ss_ctx.has_anchor_bh)
+                                    ? g_ss_ctx.open_anchor_vel0 : g_ss_ctx.open_v_com;
+                MlSsPot3dShells sh_kg = g_ss_ctx.mp_state;
+                sh_kg.nn_nonzero = 0; sh_kg.any_nonzero = sh_kg.mp_has_quad;
+                double live_rms = 1.0;
+                if(!measure_and_gate_live_disk_vert_slab(comm, ctr_f, vtr_f, g_ss_ctx.open_a_com,
+                                                         g_ss_ctx.open_r_cut, g_ss_ctx.open_gas_sp,
+                                                         g_ss_ctx.open_sp, sh_kg, g_ss_ctx.mp_gas_state, live_rms)) {
+                    g_ss_ctx.gas_baroclinic_rms = live_rms;
+                    g_ss_ctx.gas_pot_valid      = 0;
+                    g_ss_ctx.nn_published       = 1;
+                    g_ss_ctx.nn_async_phase     = 0;
+                    return false;
+                }
+                g_ss_ctx.gas_baroclinic_rms = live_rms;
+            }
         } else {
             g_ss_ctx.nn_has_gas_published = 0;
         }
@@ -7393,9 +7666,10 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
     sh_f.any_nonzero = sh_f.mp_has_quad;
     const int has_gas_p = (g_ss_ctx.window_has_gas && g_ss_ctx.gas_pot_valid) ? 1 : 0;
 
-    /* Mode 1 O(1) GPU 33-knot cycle-decomposed stationary-anchor fast check (< 3 ms even at L=15..25+!) */
+    /* Mode 1 O(1) GPU 33-knot cycle-decomposed stationary-anchor fast check (< 3 ms even at L=15..25+!)
+     * Skipped during Classical C2b warmup windows so provisional Stage-1 torus weights are never used! */
     bool force_kdk_after_cert_fail = false;
-    if(g_ss_ctx.mode == 1 && dt_w > 1.0e-30) {
+    if(g_ss_ctx.mode == 1 && !g_ss_ctx.window_is_warmup_cls && dt_w > 1.0e-30) {
         MlModelIdentity id_tg0{}, id_tg1{};
         MlModelLease l_tg0{}, l_tg1{};
         bool nn_ok = ml_engine_get_published_identity(g_ss_op_torus, 0, id_tg0) &&
@@ -8060,7 +8334,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 return;
             }
             g_ss_ctx.nn_published          = 0;
-            g_ss_ctx.nn_async_phase        = 0;
+            ss_cancel_primary_async_dag();
             g_ss_ctx.cls_published         = 0;
             g_ss_ctx.cls_has_gas_published = 0;
             g_ss_ctx.nn_has_gas_published  = 0;
@@ -8804,6 +9078,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
     }
 
+    const int rid = (g_ss_ctx.mode == 1 && use_cls_warmup && g_ss_ctx.cls_warmup_region_id >= 0)
+                  ? g_ss_ctx.cls_warmup_region_id : g_ss_ctx.region_id;
+    g_ss_ctx.active_window_region_id = rid;
+    g_ss_ctx.window_is_warmup_cls    = (g_ss_ctx.mode == 1 && use_cls_warmup) ? 1 : 0;
+
     /* R9 P0-2: Solve collective coupled moving-anchor trajectory & exact 32-segment work-energy
      * integral BEFORE shadow verification and ml_deploy_global_vote (fail-closed if non-convergent)! */
     if(!ss_solve_window_anchor_traj_collective(MPI_COMM_WORLD, fg_exec_p, dt_phys)) {
@@ -8811,14 +9090,6 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         return;
     }
 
-    const int rid = (g_ss_ctx.mode == 1 && use_cls_warmup && g_ss_ctx.cls_warmup_region_id >= 0)
-                  ? g_ss_ctx.cls_warmup_region_id : g_ss_ctx.region_id;
-    g_ss_ctx.active_window_region_id = rid;
-    g_ss_ctx.window_is_warmup_cls    = (g_ss_ctx.mode == 1 && use_cls_warmup) ? 1 : 0;
-    if(g_ss_ctx.mode == 1) {
-        if(use_cls_warmup) {g_ss_ctx.stat_prim_warmup_wins++;}
-        else               {g_ss_ctx.stat_prim_neural_wins++;}
-    }
     MlDeployRegionStatus st{};
     if(!ml_deploy_get_region_status(rid, st)) {abort_open_cleanup(); return;}
     /* Sync readiness on BOTH initial startup AND after online OOD retrain (new published gen!) */
@@ -9347,6 +9618,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         g_ss_ctx.open_h0_mem_max    = 0.0;
     }
     g_ss_ctx.stat_windows++;
+    if(g_ss_ctx.mode == 1) {
+        if(g_ss_ctx.window_is_warmup_cls) {g_ss_ctx.stat_prim_warmup_wins++;}
+        else                              {g_ss_ctx.stat_prim_neural_wins++;}
+    }
     if(b_cut - glob_min_in_bin > g_ss_ctx.stat_max_jump) {
         g_ss_ctx.stat_max_jump = b_cut - glob_min_in_bin;
     }

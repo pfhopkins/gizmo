@@ -74,6 +74,16 @@ bool ml_op_cooling_train_on_cells(MPI_Comm comm, uint64_t topo_epoch,
                                   const int *cell_indices, int n_cells,
                                   double dt_ref);
 
+/* Non-blocking Engine 1 DAG async slot-1 training + held-out certification for Super-Stepping
+ * (zero synchronous foreground training!). */
+bool ml_op_cooling_submit_async_on_cells(MPI_Comm comm, uint64_t topo_epoch,
+                                         const int *cell_indices, int n_cells,
+                                         double dt_ref, int64_t req_tok);
+int  ml_op_cooling_poll_certify_async(MPI_Comm comm);
+void ml_op_cooling_cancel_async(void);
+bool ml_op_cooling_slot1_busy_collective(MPI_Comm comm);
+bool ml_op_cooling_is_ss_published(void);
+
 bool ml_op_cooling_eval_strang_batch(bool use_neural,
                                      const int *p_idx, int ng,
                                      const double *u0_g, const double *u_adiab_g,
