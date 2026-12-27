@@ -5305,7 +5305,7 @@ bool ml_superstep_register_operators(MPI_Comm comm)
 
     MlOperatorSpec op_cls{};
     snprintf(op_cls.name, sizeof(op_cls.name), "ss_classical_field");
-    op_cls.n_slots = 2;
+    op_cls.n_slots = 1;
     op_cls.topology_invariant = 1;
     op_cls.arch.in_dim = 1; op_cls.arch.raw_out_dim = 1;
     op_cls.arch.val_target_dim = 1; op_cls.arch.grad_target_dim = 0;
@@ -5319,7 +5319,7 @@ bool ml_superstep_register_operators(MPI_Comm comm)
 
     MlOperatorSpec op_th{};
     snprintf(op_th.name, sizeof(op_th.name), "ss_mp_thermo_3d");
-    op_th.n_slots = 2;
+    op_th.n_slots = 1;
     op_th.topology_invariant = 1;
     op_th.arch.in_dim = 4; op_th.arch.raw_out_dim = 1;
     op_th.arch.val_target_dim = 1; op_th.arch.grad_target_dim = 0;
@@ -5645,12 +5645,18 @@ void ml_superstep_harvest_metal_exchange(const int *touched, int n_touched)
         }
         return;
     }
-    if(!g_ss_ctx.window_open || !g_ss_ctx.window_has_gas || !g_ss_ctx.mp_metal_open) {return;}
+    const bool prim_active = (g_ss_ctx.window_open && g_ss_ctx.window_has_gas && g_ss_ctx.mp_metal_open);
+    const bool cf_active   = (ml_ss_mp_coord::g_cf_open_count > 0);
+    if(!prim_active && !cf_active) {return;}
     double dy_vals[NUM_METAL_SPECIES];
     for(int n = 0; n < n_loop; n++) {
         const int i = (n_touched >= 0) ? touched[n] : n;
         if(i < 0 || i >= N_gas || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
         if(CellP[i].MetalExchangeNumPairs == 0) {continue;}
+        /* Route any CoreFlow open-pocket member (Modes 1, 2, & 3) to its owning pocket's exact
+         * metal-exchange ledger so rollback never erases the interior half of a pairwise exchange! */
+        if(cf_active && ml_ss_mp_coord::cf_harvest_metal_exchange_cell(i)) {continue;}
+        if(!prim_active) {continue;}
         const MlParticleKey ki = make_particle_key(i);
         if(ml_deploy_find_fenced_region(ki) < 0) {continue;}
         bool any_nz = false;

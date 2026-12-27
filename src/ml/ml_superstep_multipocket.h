@@ -21,6 +21,7 @@
 #include "ml_state_registry.h"
 #include <unordered_map>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -31,6 +32,12 @@ static constexpr double CF_GAS_GAMMA = (double)(GAMMA_DEFAULT);
 #else
 static constexpr double CF_GAS_GAMMA = 5.0 / 3.0;
 #endif
+
+struct CfSnapKeyHash {
+    size_t operator()(const MlParticleKey &k) const noexcept {
+        return (size_t)ml_deploy_hash_particle_key(k);
+    }
+};
 
 struct CfPocketCtx {
     int            slot_id       = -1;
@@ -143,12 +150,21 @@ struct CfPocketCtx {
         double        ne       = -1.0;
         double        fmol     = -1.0;
         double        fmol_n   = -1.0;
+#if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+        double        met[NUM_METAL_SPECIES] = {};
+#endif
         int           is_gas   = 0;
     };
     std::vector<SnapStageEntry>  snap_stage_saved;
     bool                         snap_staged           = false;
     long long                    snap_stage_decomps    = 0LL;
     long long                    snap_stage_rearranges = 0LL;
+#if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    /* Exact pairwise metal-exchange Dyield deltas harvested for open CoreFlow members across
+     * Modes 1, 2, & 3 so rollback NEVER erases the interior half of a native pairwise exchange
+     * and commit/rollback each replay the exact metal mass delta exactly once! */
+    std::unordered_map<MlParticleKey, std::array<double, NUM_METAL_SPECIES>, CfSnapKeyHash> harvested_metal_dy;
+#endif
 
     /* Telemetry */
     uint64_t stat_windows        = 0ULL;
@@ -1203,6 +1219,60 @@ static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, 
     P[i].Ti_current = All.Ti_Current;
 }
 
+static inline bool cf_harvest_metal_exchange_cell(int i)
+{
+#if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    if(g_cf_open_count == 0 || i < 0 || i >= N_gas || P[i].Type != 0 || P[i].Mass <= 0.0) {return false;}
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        CfPocketCtx &pc = g_cf_pockets[r];
+        if(!pc.window_open || (size_t)i >= pc.is_inflight.size() || !pc.is_inflight[(size_t)i]) {continue;}
+        const MlParticleKey ki = cf_make_key(i);
+        auto it = pc.harvested_metal_dy.find(ki);
+        if(it == pc.harvested_metal_dy.end()) {
+            std::array<double, NUM_METAL_SPECIES> zero_a{};
+            it = pc.harvested_metal_dy.emplace(ki, zero_a).first;
+        }
+        for(int s = 0; s < NUM_METAL_SPECIES; s++) {
+            it->second[(size_t)s] += (double)CellP[i].Dyield[s];
+            CellP[i].Dyield[s] = 0;
+        }
+        CellP[i].MetalExchangeNumPairs = 0;
+        return true;
+    }
+#else
+    (void)i;
+#endif
+    return false;
+}
+
+static inline void cf_apply_harvested_metal_dy(CfPocketCtx &pc, bool update_open_states, bool clear_after)
+{
+#if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    if(pc.harvested_metal_dy.empty()) {return;}
+    for(size_t k = 0; k < pc.member_indices.size(); k++) {
+        const int i = pc.member_indices[k];
+        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+        const MlParticleKey ki = (k < pc.member_keys.size()) ? pc.member_keys[k] : cf_make_key(i);
+        auto it = pc.harvested_metal_dy.find(ki);
+        if(it == pc.harvested_metal_dy.end()) {continue;}
+        const double m_inv = 1.0 / (double)P[i].Mass;
+        for(int s = 0; s < NUM_METAL_SPECIES; s++) {
+            const double dy = it->second[(size_t)s];
+            if(dy == 0.0) {continue;}
+            double x = (double)P[i].Metallicity[s] + dy * m_inv;
+            if(x < 0.0 && dy < 0.0) {x = 0.0;}
+            P[i].Metallicity[s] = (MyFloat)x;
+        }
+        if(update_open_states && k < pc.open_states.size()) {
+            pc.open_states[k].Z_met = (double)P[i].Metallicity[0];
+        }
+    }
+    if(clear_after) {pc.harvested_metal_dy.clear();}
+#else
+    (void)pc; (void)update_open_states; (void)clear_after;
+#endif
+}
+
 static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n_local,
                                 const void *scratch_buf, size_t scratch_used,
                                 const void *fg_exec)
@@ -1216,6 +1286,7 @@ static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n
         const MlCfMemberState *ost = ((size_t)k < pc->open_states.size()) ? &pc->open_states[(size_t)k] : nullptr;
         cf_write_evolved_member_state(i, pc->proposed_out[(size_t)k], ne_k, pc->open_dt_phys, ost);
     }
+    cf_apply_harvested_metal_dy(*pc, /*update_open_states=*/false, /*clear_after=*/true);
     cf_spatial_grid_relink_members(pc->member_indices);
     cf_notify_native_pos_h_dirty(pc->member_indices);
     return true;
@@ -1387,9 +1458,15 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
                                            pre_sfr[(size_t)k], pre_sm[(size_t)k],
                                            pre_sdm[(size_t)k], pre_smd[(size_t)k]);
             }
+            /* Replay any native pairwise metal exchange harvested while the pocket was open
+             * AFTER opening Metallicity is restored and BEFORE elapsed recovery evaluates cooling! */
+            cf_apply_harvested_metal_dy(*pc, /*update_open_states=*/true, /*clear_after=*/true);
         }
     } else {
         pc->member_indices.clear();
+#if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+        pc->harvested_metal_dy.clear();
+#endif
     }
 
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
@@ -3469,6 +3546,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         /* Arm per-pocket membership & suppression flags (0 bytes in P/CellP; masks already pre-sized
          * at full-particle layout refresh & verified collectively before discovery — zero sparse NumPart resize!) */
         pc.window_open   = 1;
+#if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+        pc.harvested_metal_dy.clear();
+#endif
         if(pm.has_gas && pm.has_bndry_collar) {
             /* Keep face-resolved tracker armed over [t_0, t_1] so closing native hydro_force()
              * measures the exact closing cross-boundary exterior torque at t_1! */
@@ -4363,11 +4443,6 @@ static bool cf_reconcile_all_pending_or_fail(bool &refresh_failed)
  * cf_unstage_after_snapshot_write(), which resolves post-rearrange_particle_sequence() indices
  * by MlParticleKey and rebinds all live pocket indices & masks cleanly! */
 static void cf_unstage_after_snapshot_write(void);
-struct CfSnapKeyHash {
-    size_t operator()(const MlParticleKey &k) const noexcept {
-        return (size_t)ml_deploy_hash_particle_key(k);
-    }
-};
 static bool cf_rebind_pocket_indices_by_key(CfPocketCtx &pc,
                                             const std::unordered_map<MlParticleKey, int, CfSnapKeyHash> &k2p)
 {
@@ -4507,6 +4582,9 @@ static void cf_stage_for_snapshot_write(void)
                 sv.fmol_n = (double)CellP[i].MolecularMassFraction_perNeutralH;
 #endif
 #endif
+#if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+                for(int s = 0; s < NUM_METAL_SPECIES; s++) {sv.met[s] = (double)P[i].Metallicity[s];}
+#endif
             }
         }
         pc.snap_staged = true;
@@ -4606,6 +4684,9 @@ static void cf_stage_for_snapshot_write(void)
                 }
             }
         }
+        /* Include harvested pairwise metal exchanges in the read-only staged snapshot (without
+         * clearing harvested_metal_dy; unstage restores live Metallicity[s] before resume!). */
+        cf_apply_harvested_metal_dy(pc, /*update_open_states=*/false, /*clear_after=*/false);
     }
     gpu_particles_arena_invalidate();
 }
@@ -4667,6 +4748,9 @@ static void cf_unstage_after_snapshot_write(void)
                 if(sv.fmol >= 0.0)   {CellP[i].MolecularMassFraction = (MyFloat)sv.fmol;}
                 if(sv.fmol_n >= 0.0) {CellP[i].MolecularMassFraction_perNeutralH = (MyFloat)sv.fmol_n;}
 #endif
+#endif
+#if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+                for(int s = 0; s < NUM_METAL_SPECIES; s++) {P[i].Metallicity[s] = (MyFloat)sv.met[s];}
 #endif
                 refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
             }
