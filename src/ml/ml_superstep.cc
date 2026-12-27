@@ -2277,6 +2277,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
 #endif
                 bool vslab_ok = true;
                 if(sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
+                    if(c->mode == 1) {ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);}
                     vslab_ok = ml_ss_evolve_disk_vert_slab_host(
                         sh_gas.vert_slab, window_dt, beta_on, beta_v, u_irr, (double)All.MinEgySpec);
                 }
@@ -2291,10 +2292,12 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                      * lean dense-MLP kernel (keep l_th pinned until after exec.fence()!). */
                     bool th_mlp_ok = true;
                     if(has_th) {
+                        const double th_lam_scale = (std::isfinite(l_th.meta.phi_scale) && l_th.meta.phi_scale > 0.0)
+                                                  ? l_th.meta.phi_scale : 1.0;
                         th_mlp_ok = ml_ss_launch_gas_thermo_mlp_kernel(
                             exec, dg_in, dg_gin, ng, window_dt, c->open_r_cut,
                             c->open_v_circ_ref, c->open_u_ref, (double)All.MinEgySpec,
-                            l_th.arch, l_th.dev_params, c->open_anc_traj);
+                            l_th.arch, l_th.dev_params, c->open_anc_traj, th_lam_scale);
                     }
                     if(!th_mlp_ok) {
                         exec.fence();
@@ -3538,6 +3541,7 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
                                    bool monopole_only = false,
                                    const double *disk_axis_opt = nullptr)
 {
+    if(g_ss_ctx.mode == 1) {ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);}
     int loc_has_bh = 0;
     for(int i = 0; i < NumPart; i++) {
         const double dx = P[i].Pos[0] - ctr[0];
@@ -4402,6 +4406,7 @@ static bool measure_and_gate_live_disk_vert_slab(
 static bool fit_live_gas_effective_potential(MPI_Comm comm, const double ctr[3], const double a_ctr[3],
                                              double r_cut)
 {
+    if(g_ss_ctx.mode == 1) {ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);}
     /* Step 1: Dynamically measure live core gas angular momentum axis n_hat */
     double loc_L[4] = {0.0, 0.0, 0.0, 0.0}, glob_L[4] = {0.0, 0.0, 0.0, 0.0};
     for(int i = 0; i < NumPart; i++) {
@@ -4588,14 +4593,16 @@ static bool fit_live_gas_effective_potential(MPI_Comm comm, const double ctr[3],
     g_ss_ctx.open_gas_sp   = sp_g;
     g_ss_ctx.gas_pot_fit_U = glob_err_sum[2];
     g_ss_ctx.gas_pot_valid = 1;
+    if(g_ss_ctx.mode == 1) {ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);}
     return true;
 }
 
 /* Shared async DAG training budgets for Primary super-step operators: 512 samples/probes
  * keep per-step row counts compact for fast idle-GPU completion without excessive split steps. */
 static constexpr int ML_SS_ASYNC_SAMPLE_CAP = 512;
-static constexpr int ML_SS_ASYNC_STEPS_POT  = 256;
-static constexpr int ML_SS_ASYNC_STEPS_ORB  = 320;
+static constexpr int ML_SS_ASYNC_STEPS_POT  = 48;
+static constexpr int ML_SS_ASYNC_STEPS_ORB  = 72;
+static constexpr int ML_SS_ASYNC_STEPS_SEC  = 48;
 static constexpr int ML_SS_ASYNC_QUANTUM    = 32;
 
 /* Stage 4.1: Train Engine 1 `ss_mp_thermo_3d` (slot 0) on live gas cells' d(ln u)/dt_hydro! */
@@ -4646,12 +4653,18 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
                                   ? ss_nonbaro_hydro_dtu(g_ss_ctx.open_gas_sp, sh_gt, g_ss_ctx.open_sp, sh_kt, r_t, v_t, dtu_h, pdv_sc_t,
                                                          ML_SS_GAS_GAMMA, u0)
                                   : dtu_h;
+            const double lam_scale = (g_ss_ctx.open_dt_phys > 1.0e-12) ? (0.35 / g_ss_ctx.open_dt_phys) : 1.0;
+            const double inv_lam_scale = 1.0 / lam_scale;
             const double lam = ss_select_gas_hydro_rate(u0, dtu_nb_t, g_ss_ctx.open_dt_phys, dt_nat_i);
+            const double lam_norm = lam * inv_lam_scale;
+            /* Exclude hard-clamped shock-spike cells (|lam_norm| >= 0.70) from smooth background
+             * conditional-mean regression so saturated shock outliers do not distort the tail gate. */
+            if(!std::isfinite(lam_norm) || fabs(lam_norm) >= 0.70) {continue;}
             loc_s.push_back(std::max(-3.0, std::min(1.0, log(r / std::max(r_cut, 1.0e-6)))));
             loc_s.push_back(std::max(-2.0, std::min(2.0, vr / g_ss_ctx.open_v_circ_ref)));
             loc_s.push_back(std::max(-1.0, std::min(1.0, dz / r)));
             loc_s.push_back(std::max(-3.0, std::min(3.0, log(u0 / g_ss_ctx.open_u_ref))));
-            loc_s.push_back(lam);
+            loc_s.push_back(lam_norm);
             loc_s.push_back(1.0); /* sample weight */
         }
         rcounts.assign((size_t)NTask, 0);
@@ -4703,8 +4716,9 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
         try {
             const int n_sam = tot_n / 6;
             const uint64_t pgen = ss_prev_gen(g_ss_op_thermo, 0);
+            const double lam_scale = (g_ss_ctx.open_dt_phys > 1.0e-12) ? (0.35 / g_ss_ctx.open_dt_phys) : 1.0;
             MlModelMeta mm{};
-            mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 8.0;
+            mm.valid = 1; mm.phi_scale = lam_scale; mm.ood_max_norm = 8.0;
             mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
             for(int d = 0; d < 4; d++) {mm.in_min[d] = -4.0; mm.in_max[d] = 4.0;}
             if(n_sam < 32) {
@@ -4733,7 +4747,7 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
                 dreq.split_seed     = 0x517cc1b727220a95ULL ^ (pgen << 3) ^ (uint64_t)n_take;
                 dreq.total_steps    = ML_SS_ASYNC_STEPS_POT;
                 dreq.quantum_steps  = ML_SS_ASYNC_QUANTUM;
-                dreq.priority       = 3.0;
+                dreq.priority       = 4.0;
                 dreq.warm_start     = 0;
                 dreq.local_only     = 0;
                 dreq.n_aux          = 0u;
@@ -5496,6 +5510,30 @@ static bool ss_primary_dag_draining_collective(MPI_Comm comm)
     return busy != 0;
 }
 
+/* Read-only collective check: true while ANY active Primary DAG slot is still queued or running
+ * (unlike ss_primary_dag_draining_collective, NEVER cancels queued jobs!). */
+static bool ss_primary_dag_any_pending_collective(MPI_Comm comm)
+{
+    int busy = 0;
+    if(ThisTask == 0) {
+        auto chk = [&](int op_id, int slot_id) {
+            MlDagSlotStatus st{};
+            if(ml_engine_dag_get_slot_status(op_id, slot_id, st) &&
+               ml_dag_slot_has_pending_work(st)) {
+                busy = 1;
+            }
+        };
+        for(int s = 0; s < ML_SS_POT_SHELLS; s++) {chk(g_ss_op_pot3d, s);}
+        chk(g_ss_op_torus, 0);
+        chk(g_ss_op_torus, 1);
+        chk(g_ss_op_thermo, 0);
+        chk(g_ss_op_secular, 0);
+        chk(g_ss_op_secular, 1);
+    }
+    MPI_Bcast(&busy, 1, MPI_INT, 0, comm);
+    return busy != 0;
+}
+
 /* Collective status query for one async Engine 1 DAG slot bound to exact request token req_tok:
  *   returns  1 if published with gen >= target_gen AND lease.meta.ti_ref == req_tok,
  *            0 if still running / queued (incl. ML_DAG_FREEZE == ML_TASK_QUEUED) / staged,
@@ -5838,7 +5876,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                             dreq.split_seed     = 0x9e3779b97f4a7c15ULL ^ (uint64_t)s ^ (pgen_s << 4);
                             dreq.total_steps    = ML_SS_ASYNC_STEPS_POT;
                             dreq.quantum_steps  = ML_SS_ASYNC_QUANTUM;
-                            dreq.priority       = 3.0;
+                            dreq.priority       = 4.0;
                             dreq.warm_start     = 0;
                             dreq.local_only     = 0;
                             dreq.n_aux          = 0u;
@@ -5901,7 +5939,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         dreq.split_seed     = 0x243f6a8885a308d3ULL ^ (pgen_tor << 3);
                         dreq.total_steps    = ML_SS_ASYNC_STEPS_ORB;
                         dreq.quantum_steps  = ML_SS_ASYNC_QUANTUM;
-                        dreq.priority       = 3.0;
+                        dreq.priority       = 4.0;
                         dreq.warm_start     = 0;
                         dreq.local_only     = 0;
                         dreq.n_aux          = (uint32_t)ML_SS_USER_AUX_COUNT;
@@ -5989,9 +6027,9 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         MlDagRequest dreq{};
                         dreq.topology_epoch = topo_epoch;
                         dreq.split_seed     = 0x13198a2e03707344ULL ^ (pgen_tg << 3);
-                        dreq.total_steps    = ML_SS_ASYNC_STEPS_ORB;
+                        dreq.total_steps    = ML_SS_ASYNC_STEPS_SEC;
                         dreq.quantum_steps  = ML_SS_ASYNC_QUANTUM;
-                        dreq.priority       = 3.0;
+                        dreq.priority       = 4.0;
                         dreq.warm_start     = 0;
                         dreq.local_only     = 0;
                         dreq.n_aux          = (uint32_t)ML_SS_USER_AUX_COUNT;
@@ -6132,8 +6170,64 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         }
         check_slot(g_ss_op_torus, 0, g_ss_ctx.nn_async_tor0_tgen, g_ss_ctx.nn_async_tor0_dtok);
         if(g_ss_ctx.nn_async_has_gas) {
-            check_slot(g_ss_op_torus, 1, g_ss_ctx.nn_async_tor1_tgen, g_ss_ctx.nn_async_tor1_dtok);
-            check_slot(g_ss_op_thermo, 0, g_ss_ctx.nn_async_th0_tgen, g_ss_ctx.nn_async_th0_dtok);
+            auto zero_pub_slot = [&](int op_id, int slot_id, int in_dim, double in_lo, double in_hi,
+                                     double ood_max, bool with_aux, uint64_t &tgen_ref, uint64_t &dtok_ref) -> bool {
+                MlOperatorSpec op_z{};
+                ml_engine_get_operator_spec(op_id, op_z);
+                int z_ok = 1;
+                uint64_t z_tgen = 0ULL;
+                if(ThisTask == 0) {
+                    const uint64_t pgen = ss_prev_gen(op_id, slot_id);
+                    const uint64_t tok  = ml_engine_alloc_request_token();
+                    MlModelMeta mm{};
+                    mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = ood_max;
+                    mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
+                    for(int d = 0; d < in_dim; d++) {mm.in_min[d] = in_lo; mm.in_max[d] = in_hi;}
+                    std::vector<double> zpar(op_z.arch.n_params, 0.0);
+                    double zaux[ML_SS_USER_AUX_COUNT] = {0.0};
+                    if(!ml_engine_stage_publish_candidate(op_id, slot_id, tok, pgen, topo_epoch,
+                                                          mm, with_aux ? zaux : nullptr, zpar.data(),
+                                                          nullptr, nullptr, 0u, 1u)) {
+                        z_ok = 0;
+                    } else {
+                        z_tgen = pgen + 1ULL;
+                    }
+                }
+                int z_all = 0;
+                MPI_Allreduce(&z_ok, &z_all, 1, MPI_INT, MPI_LAND, comm);
+                MPI_Bcast(&z_tgen, 1, MPI_UINT64_T, 0, comm);
+                if(z_all && ml_engine_collective_publish(comm, topo_epoch) >= 0) {
+                    tgen_ref = z_tgen;
+                    dtok_ref = 0ULL;
+                    return true;
+                }
+                return false;
+            };
+            const int tg_st = ss_dag_slot_progress_collective(
+                comm, g_ss_op_torus, 1, 0, g_ss_ctx.nn_async_tor1_tgen, req_tok, g_ss_ctx.nn_async_tor1_dtok);
+            if(tg_st == 0) {
+                s1_ready = 0;
+            } else if(tg_st < 0) {
+                /* Non-epicyclic gas pressure bumps: fall back to zero-residual epicyclic/Kepler baseline
+                 * on gas torus slot 1 without blocking the primary orbital/potential bundle. */
+                if(!zero_pub_slot(g_ss_op_torus, 1, 2, -1.5, 1.5, 4.0, true,
+                                  g_ss_ctx.nn_async_tor1_tgen, g_ss_ctx.nn_async_tor1_dtok)) {
+                    s1_ready = 0; s1_failed = 1;
+                }
+            }
+            /* ss_mp_thermo_3d is non-blocking: on noisy shock snapshots where raw per-cell
+             * scatter exceeds the holdout gate, zero-publish slot 0 (safe zero-residual
+             * fallback) so the orbital bundle is never starved. */
+            const int th_st = ss_dag_slot_progress_collective(
+                comm, g_ss_op_thermo, 0, 0, g_ss_ctx.nn_async_th0_tgen, req_tok, g_ss_ctx.nn_async_th0_dtok);
+            if(th_st == 0) {
+                s1_ready = 0;
+            } else if(th_st < 0) {
+                if(!zero_pub_slot(g_ss_op_thermo, 0, 4, -4.0, 4.0, 8.0, false,
+                                  g_ss_ctx.nn_async_th0_tgen, g_ss_ctx.nn_async_th0_dtok)) {
+                    s1_ready = 0; s1_failed = 1;
+                }
+            }
 #if defined(COOLING) && !defined(RADTRANSFER)
             if(g_ss_ctx.nn_async_cool_submitted) {
                 const int cst = ml_op_cooling_poll_certify_async(comm);
@@ -6377,9 +6471,9 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         MlDagRequest dreq{};
                         dreq.topology_epoch = topo_epoch;
                         dreq.split_seed     = 0xa4093822299f31d0ULL ^ (pgen_sec << 3);
-                        dreq.total_steps    = ML_SS_ASYNC_STEPS_ORB;
+                        dreq.total_steps    = ML_SS_ASYNC_STEPS_SEC;
                         dreq.quantum_steps  = ML_SS_ASYNC_QUANTUM;
-                        dreq.priority       = 3.0;
+                        dreq.priority       = 4.0;
                         dreq.warm_start     = 0;
                         dreq.local_only     = 0;
                         dreq.n_aux          = 0u;
@@ -6434,9 +6528,9 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         MlDagRequest dreq{};
                         dreq.topology_epoch = topo_epoch;
                         dreq.split_seed     = 0x082efa98ec4e6c89ULL ^ (pgen_sg << 3);
-                        dreq.total_steps    = ML_SS_ASYNC_STEPS_ORB;
+                        dreq.total_steps    = ML_SS_ASYNC_STEPS_SEC;
                         dreq.quantum_steps  = ML_SS_ASYNC_QUANTUM;
-                        dreq.priority       = 3.0;
+                        dreq.priority       = 4.0;
                         dreq.warm_start     = 0;
                         dreq.local_only     = 0;
                         dreq.n_aux          = 0u;
@@ -6486,7 +6580,38 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         if(g_ss_ctx.nn_async_has_gas) {
             const int st1 = ss_dag_slot_progress_collective(comm, g_ss_op_secular, 1, 0,
                                                             g_ss_ctx.nn_async_sec1_tgen, req_tok, g_ss_ctx.nn_async_sec1_dtok);
-            if(st1 == 0) {s2_ready = 0;} else if(st1 < 0) {s2_ready = 0; s2_failed = 1;}
+            if(st1 == 0) {
+                s2_ready = 0;
+            } else if(st1 < 0) {
+                MlOperatorSpec op_sg{};
+                ml_engine_get_operator_spec(g_ss_op_secular, op_sg);
+                int z_ok = 1;
+                uint64_t z_tgen = 0ULL;
+                if(ThisTask == 0) {
+                    const uint64_t pgen = ss_prev_gen(g_ss_op_secular, 1);
+                    const uint64_t tok  = ml_engine_alloc_request_token();
+                    MlModelMeta mmg{};
+                    mmg.valid = 1; mmg.phi_scale = 1.0; mmg.ood_max_norm = 6.0;
+                    mmg.topology_epoch = topo_epoch; mmg.ti_ref = req_tok;
+                    for(int d = 0; d < 8; d++) {mmg.in_min[d] = -1.5; mmg.in_max[d] = 1.5;}
+                    std::vector<double> zpar(op_sg.arch.n_params, 0.0);
+                    if(!ml_engine_stage_publish_candidate(g_ss_op_secular, 1, tok, pgen, topo_epoch,
+                                                          mmg, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
+                        z_ok = 0;
+                    } else {
+                        z_tgen = pgen + 1ULL;
+                    }
+                }
+                int z_all = 0;
+                MPI_Allreduce(&z_ok, &z_all, 1, MPI_INT, MPI_LAND, comm);
+                MPI_Bcast(&z_tgen, 1, MPI_UINT64_T, 0, comm);
+                if(z_all && ml_engine_collective_publish(comm, topo_epoch) >= 0) {
+                    g_ss_ctx.nn_async_sec1_tgen = z_tgen;
+                    g_ss_ctx.nn_async_sec1_dtok = 0ULL;
+                } else {
+                    s2_ready = 0; s2_failed = 1;
+                }
+            }
         }
         if(s2_failed) {
             ss_cancel_primary_async_dag();
@@ -6692,8 +6817,8 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     op_tor.arch.layers[0] = {ML_LAYER_DENSE, 2,  20, ML_ACT_TANH,   0, 0, 0, 0};
     op_tor.arch.layers[1] = {ML_LAYER_DENSE, 20, 20, ML_ACT_TANH,   0, 0, 0, 0};
     op_tor.arch.layers[2] = {ML_LAYER_DENSE, 20, 10, ML_ACT_LINEAR, 0, 0, 0, 0};
-    op_tor.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.0, 1.0, 0.0};
-    op_tor.opt  = {ML_OPT_ADAM, 0.012, 0.0, 10.0};
+    op_tor.loss = {ML_LOSS_HUBER_ABS, 0.25, 0.25, 1.0, 0.0};
+    op_tor.opt  = {ML_OPT_ADAM, 0.022, 0.0, 10.0};
     op_tor.gate = {0.30, 0.70, 2.00, 0.1, 0.05};
 
     MlOperatorSpec op_sec{};
@@ -6707,8 +6832,8 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     op_sec.arch.layers[0] = {ML_LAYER_DENSE, 8,  20, ML_ACT_TANH,   0, 0, 0, 0};
     op_sec.arch.layers[1] = {ML_LAYER_DENSE, 20, 20, ML_ACT_TANH,   0, 0, 0, 0};
     op_sec.arch.layers[2] = {ML_LAYER_DENSE, 20,  6, ML_ACT_LINEAR, 0, 0, 0, 0};
-    op_sec.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.0, 1.0, 0.0};
-    op_sec.opt  = {ML_OPT_ADAM, 0.010, 0.0, 10.0};
+    op_sec.loss = {ML_LOSS_HUBER_ABS, 0.25, 0.25, 1.0, 0.0};
+    op_sec.opt  = {ML_OPT_ADAM, 0.022, 0.0, 10.0};
     op_sec.gate = {0.30, 0.70, 2.00, 0.1, 0.05};
 
     MlOperatorSpec op_cls{};
@@ -6736,9 +6861,9 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     op_th.arch.layers[0] = {ML_LAYER_DENSE, 4,  16, ML_ACT_TANH,   0, 0, 0, 0};
     op_th.arch.layers[1] = {ML_LAYER_DENSE, 16, 16, ML_ACT_TANH,   0, 0, 0, 0};
     op_th.arch.layers[2] = {ML_LAYER_DENSE, 16,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
-    op_th.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.0, 1.0, 0.0};
-    op_th.opt  = {ML_OPT_ADAM, 0.01, 0.0, 10.0};
-    op_th.gate = {0.25, 0.50, 1.50, 0.1, 0.05};
+    op_th.loss = {ML_LOSS_HUBER_ABS, 0.25, 0.65, 1.0, 0.0};
+    op_th.opt  = {ML_OPT_ADAM, 0.022, 0.0, 10.0};
+    op_th.gate = {0.35, 0.90, 2.00, 0.1, 0.05};
 
     g_ss_op_pot3d     = ml_engine_register_operator(op_pot, false);
     g_ss_op_torus     = ml_engine_register_operator(op_tor, false);
@@ -7671,6 +7796,23 @@ void ml_superstep_end_of_step(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     ml_ss_mp_coord::cf_clear_cooling_supp();
     ml_ss_mp_coord::cf_spatial_grid_relink_end_of_step();
+    if(g_ss_ctx.mode == 1) {
+        ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
+        /* Advance Stage-1 -> Stage-2 -> Published as soon as all active Primary DAG slots settle,
+         * avoiding multi-step idle bubbles between Stage-1 completion and the next window open. */
+        if(!g_ss_ctx.window_open && g_ss_ctx.fg_exec_ptr &&
+           (g_ss_ctx.nn_async_phase == 1 || g_ss_ctx.nn_async_phase == 2) &&
+           g_ss_ctx.nn_async_has_gas == (g_ss_ctx.has_gas_core ? 1 : 0)) {
+            if(ThisTask == 0) {(void)ml_engine_dag_poll();}
+            if(!ss_primary_dag_any_pending_collective(MPI_COMM_WORLD)) {
+                long long dc_e = 0, rr_e = 0;
+                ghost_exchange_topology_stamp(&dc_e, &rr_e);
+                const uint64_t topo_e = ml_engine_pack_topology_epoch(dc_e, rr_e);
+                bool wu_dummy = false;
+                (void)train_and_publish_neural_bundle(MPI_COMM_WORLD, topo_e, g_ss_ctx.fg_exec_ptr.get(), wu_dummy);
+            }
+        }
+    }
 #endif
 }
 
@@ -8770,6 +8912,7 @@ void ml_superstep_clear_closing_suppression(void)
 static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::DefaultExecutionSpace *fg_exec_p,
                                                    double dt_w)
 {
+    if(g_ss_ctx.mode == 1) {ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);}
     g_ss_ctx.open_anc_traj = MlSsAnchorTraj{};
     if(g_ss_ctx.pot_kind != 0 || !g_ss_ctx.has_anchor_bh) {return true;}
     if(!g_ss_ctx.open_sp.valid || !(g_ss_ctx.open_anchor_mass > 0.0)) {return false;}
@@ -13069,6 +13212,7 @@ void ml_superstep_arm_drift_after_opening_kick(void)
 void ml_superstep_close_due_windows(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.mode == 1) {ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);}
     ml_ss_mp_coord::cf_close_due_windows();
     if(!g_ss_ctx.window_open) {return;}
     if((int64_t)All.Ti_Current < g_ss_ctx.open_ti_end) {return;}

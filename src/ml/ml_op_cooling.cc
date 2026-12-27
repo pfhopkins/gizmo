@@ -519,11 +519,14 @@ static bool cool_submit_async_slot_impl(MPI_Comm comm, int slot_id, uint64_t top
                     const int j = (int)((rng_s * 0x2545F4914F6CDD1DULL) % (uint64_t)(k + 1));
                     std::swap(perm[(size_t)k], perm[(size_t)j]);
                 }
-                const int stride_g = (n_sam > 2400) ? (n_sam / 2400) : 1;
+                /* Cap async batch at 512 samples so idle-GPU training completes without split-step starvation. */
+                constexpr int ML_COOL_ASYNC_SAMPLE_CAP = 512;
+                const int n_cap = (n_sam > ML_COOL_ASYNC_SAMPLE_CAP) ? ML_COOL_ASYNC_SAMPLE_CAP : n_sam;
                 std::vector<double> recs;
                 std::vector<uint64_t> keys;
                 int idx_seen = 0;
-                for(int p = 0; p < n_sam; p += stride_g) {
+                for(int j_cap = 0; j_cap < n_cap; j_cap++) {
+                    const int p = (int)((int64_t)j_cap * (int64_t)n_sam / (int64_t)n_cap);
                     const int k = perm[(size_t)p];
                     if((idx_seen++ % 7) == 0) {
                         for(int j = 0; j < 9; j++) {val_recs.push_back(all_s[(size_t)(9 * k + j)]);}
@@ -535,9 +538,9 @@ static bool cool_submit_async_slot_impl(MPI_Comm comm, int slot_id, uint64_t top
                 MlDagRequest dreq{};
                 dreq.topology_epoch = topo_epoch;
                 dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ seed_tok;
-                dreq.total_steps    = 2000;
-                dreq.quantum_steps  = 50;
-                dreq.priority       = 3.0;
+                dreq.total_steps    = 256;
+                dreq.quantum_steps  = 32;
+                dreq.priority       = 2.0;
                 dreq.warm_start     = 0;
                 dreq.local_only     = 0;
                 dreq.n_aux          = 0u;
@@ -816,8 +819,8 @@ bool ml_op_cooling_init(void)
     op.arch.layers[1]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_H_DIM, ML_ACT_TANH,   0, 0, 0, 0};
     op.arch.layers[2]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_OUT_DIM, ML_ACT_LINEAR, 0, 0, 0, 0};
     op.loss               = {ML_LOSS_HUBER_ABS, 0.05, 0.0, 1.0, 0.0};
-    op.opt                = {ML_OPT_ADAM, 0.005, 0.0, 10.0};
-    op.gate               = {0.15, 0.30, 0.80, 2.0, 0.05};
+    op.opt                = {ML_OPT_ADAM, 0.012, 0.0, 10.0};
+    op.gate               = {0.30, 0.70, 2.00, 0.1, 0.05};
     g_cool_ctx.op_id      = ml_engine_register_operator(op, false);
     g_cool_ctx.mode       = g_ml_cooling_op_mode_param;
     return (g_cool_ctx.op_id >= 0);

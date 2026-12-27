@@ -824,6 +824,7 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
 static void ml_rt_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double lum_tot_now,
                                       bool *want_warm_out, bool *collect_sample_out, bool *need_xval_out)
 {
+    ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
     ctx->release_win_lease();
     ctx->win_used_warm     = false;
@@ -1054,6 +1055,7 @@ static void ml_rt_hook_on_guard_fallback(void *ctx_ptr, bool was_warm)
 
 static void ml_rt_hook_finish_window(void *ctx_ptr, MPI_Comm comm, uint64_t topo_epoch, double lum_tot_now)
 {
+    ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
     /* All accepted segments were already committed by ml_rt_hook_on_segment_guard;
      * never flush unguarded rows at window finish (discard defensively if non-empty). */

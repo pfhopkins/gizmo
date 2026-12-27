@@ -2300,7 +2300,7 @@ bool ml_ss_launch_gas_thermo_mlp_kernel(
     const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
     int n_gas, double dt_w, double r_cut, double v_circ_ref, double u_ref, double u_min,
     const MlArchSpec &th_arch, const double *d_th_params,
-    const MlSsAnchorTraj &anc_traj);
+    const MlSsAnchorTraj &anc_traj, double lam_scale = 1.0);
 
 void ml_ss_launch_neural_gas_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,

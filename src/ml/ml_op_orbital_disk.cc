@@ -1439,7 +1439,9 @@ void ml_ss_launch_torus_probe_kernel(
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_probes),
         KOKKOS_LAMBDA(const int idx) {
             /* Stratified n_a x n_e grid (16 x 32 at 512 probes) over (ln a_eff, e_eff),
-             * with exact e = 0, e = 1e-4, and quadratically refined near-circular spacing. */
+             * with smooth quadratically refined near-circular spacing starting at e_min = 0.005
+             * (avoiding the 1/e finite-difference curvature spike at e -> 0; inference multiplies
+             * all torus residuals by e_eff so the circular limit vanishes identically). */
             const int n_a = 16;
             const int n_e = (n_probes + n_a - 1) / n_a;
             const int ia  = idx % n_a;
@@ -1447,13 +1449,8 @@ void ml_ss_launch_torus_probe_kernel(
             const double fa = ((double)ia + 0.5) / (double)n_a;
             const double ln_a = ln_a_min + fa * (ln_a_max - ln_a_min);
             const double a_eff = exp(ln_a);
-            double e_eff = 0.0;
-            if(ie == 0)      {e_eff = 0.0;}
-            else if(ie == 1) {e_eff = 1.0e-4;}
-            else {
-                const double fe = (double)(ie - 1) / (double)(n_e - 2 > 1 ? n_e - 2 : 1);
-                e_eff = 0.85 * (0.25 * fe + 0.75 * fe * fe);
-            }
+            const double fe = (double)ie / (double)(n_e - 1 > 1 ? n_e - 1 : 1);
+            const double e_eff = 0.005 + 0.845 * (0.25 * fe + 0.75 * fe * fe);
             const double rp = a_eff * (1.0 - e_eff);
             const double ra = a_eff * (1.0 + e_eff);
             if(rp < sp.r_min * 0.5 || ra > sp.r_max * 0.98) {d_valid(idx) = 0; return;}
@@ -1517,11 +1514,22 @@ void ml_ss_launch_torus_probe_kernel(
                     if(!(half_T > 0.0) || !isfinite(half_T)) {d_valid(idx) = 0; return;}
                     const double om_r   = ML_SS_PI / half_T;
                     const double om_phi = half_psi / half_T;
+                    if(!(om_r > 1.0e-12) || !(om_phi > 1.0e-12) ||
+                       !(om_r_ref > 1.0e-12) || !(om_phi_ref > 1.0e-12) ||
+                       !isfinite(om_r) || !isfinite(om_phi) ||
+                       !isfinite(om_r_ref) || !isfinite(om_phi_ref)) {
+                        d_valid(idx) = 0;
+                        return;
+                    }
                     const double inv_e  = 1.0 / e_eff;
-                    double y0_e = log(om_r   / om_r_ref)   * inv_e;
-                    double y1_e = log(om_phi / om_phi_ref) * inv_e;
-                    if(y0_e >  4.0) {y0_e =  4.0;} else if(y0_e < -4.0) {y0_e = -4.0;}
-                    if(y1_e >  4.0) {y1_e =  4.0;} else if(y1_e < -4.0) {y1_e = -4.0;}
+                    const double y0_e   = log(om_r   / om_r_ref)   * inv_e;
+                    const double y1_e   = log(om_phi / om_phi_ref) * inv_e;
+                    /* Reject probes where a local spline-curvature inflection breaks the epicyclic
+                     * reference (clamping would inject +/-4 cliff outliers into training & holdout). */
+                    if(!isfinite(y0_e) || !isfinite(y1_e) || fabs(y0_e) > 3.5 || fabs(y1_e) > 3.5) {
+                        d_valid(idx) = 0;
+                        return;
+                    }
                     y[0] = y0_e;
                     y[1] = y1_e;
 
@@ -2830,7 +2838,7 @@ bool ml_ss_launch_gas_thermo_mlp_kernel(
     const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
     int n_gas, double dt_w, double r_cut, double v_circ_ref, double u_ref, double u_min,
     const MlArchSpec &th_arch, const double *d_th_params,
-    const MlSsAnchorTraj &anc_traj)
+    const MlSsAnchorTraj &anc_traj, double lam_scale)
 {
     if(n_gas <= 0) {return true;}
     /* Strict fail-closed architecture, layer-chain, and parameter-bounds validation */
@@ -2871,7 +2879,8 @@ bool ml_ss_launch_gas_thermo_mlp_kernel(
             double y_out[ML_MAX_ONLINE_WIDTH];
             double b0[ML_MAX_ONLINE_WIDTH], b1[ML_MAX_ONLINE_WIDTH];
             ml_eval_forward(th_arch, d_th_params, nullptr, x_in, y_out, b0, b1);
-            d_gas_in(g, 1) = ss_select_gas_hydro_rate(1.0, y_out[0], dt_w);
+            const double sc_out = (isfinite(lam_scale) && lam_scale > 0.0) ? lam_scale : 1.0;
+            d_gas_in(g, 1) = ss_select_gas_hydro_rate(1.0, y_out[0] * sc_out, dt_w);
         });
     return true;
 }

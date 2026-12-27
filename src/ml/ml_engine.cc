@@ -544,6 +544,8 @@ extern "C" int ml_engine_bg_stream_is_busy(void)
     return g_bg_stream.query_is_idle() ? 0 : 1;
 }
 
+namespace { void ml_dag_print_op_summary_rank0(void); }
+
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
 namespace { static void ml_engine_smoke_print_summary(void); }
 #endif
@@ -621,6 +623,9 @@ void ml_engine_finalize(void)
         }
         printf("\n");
         fflush(stdout);
+    }
+    if(ThisTask == 0 && glob[9] > 0) {
+        ml_dag_print_op_summary_rank0();
     }
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
     ml_engine_smoke_print_summary();
@@ -1455,12 +1460,13 @@ static int            g_builtin_op_orbit_flow = -1;
 static int            g_builtin_op_neural_pot_compact = -1;
 } /* anonymous namespace */
 
-namespace { void ml_gml2_clear_dormant(void); }
+namespace { void ml_gml2_clear_dormant(void); void ml_dag_reset_op_diag(void); }
 
 void ml_engine_reset_registry(void)
 {
     g_num_operators = 0;
     g_next_slot_base = 0;
+    ml_dag_reset_op_diag();
     g_builtin_op_neural_pot = -1;
     g_builtin_op_orbit_flow = -1;
     g_builtin_op_neural_pot_compact = -1;
@@ -3992,6 +3998,46 @@ static bool          g_dag_timing_valid = false;
 static MlDagStats    g_dag_stats = {0, 0, 0, 0, 0, 0, 0, 0.02, 0.03};
 static bool          g_dag_inflight_had_init = false;
 
+struct MlOpDagDiag
+{
+    long long sub = 0;
+    long long done = 0;
+    long long fail = 0;
+    int       last_fail_stage = -1;
+    int       last_fail_reason = 0;
+    double    last_med = -1.0;
+    double    last_p95 = -1.0;
+    double    last_emax = -1.0;
+};
+static MlOpDagDiag   g_op_dag_diag[ML_MAX_OPERATORS];
+
+void ml_dag_reset_op_diag(void)
+{
+    for(int k = 0; k < ML_MAX_OPERATORS; k++) {g_op_dag_diag[k] = MlOpDagDiag{};}
+}
+
+void ml_dag_print_op_summary_rank0(void)
+{
+    bool any = false;
+    const int n_ops = std::min(ml_engine_num_operators(), ML_MAX_OPERATORS);
+    for(int k = 0; k < n_ops; k++) {
+        if(g_op_dag_diag[k].sub > 0) {any = true; break;}
+    }
+    if(!any) {return;}
+    printf("ML_ENGINE dag_ops_rank0:");
+    for(int k = 0; k < n_ops; k++) {
+        const MlOpDagDiag &d = g_op_dag_diag[k];
+        if(d.sub <= 0) {continue;}
+        MlOperatorSpec sp{};
+        if(!ml_engine_get_operator_spec(k, sp)) {continue;}
+        printf(" %s(s=%lld/d=%lld/f=%lld,st=%d,r=%d,med=%.3f,p95=%.3f,max=%.3f)",
+               sp.name, d.sub, d.done, d.fail, d.last_fail_stage, d.last_fail_reason,
+               d.last_med, d.last_p95, d.last_emax);
+    }
+    printf("\n");
+    fflush(stdout);
+}
+
 /* Double-buffered private snapshot offsets inside exclusive local_only slot's unused g_gen_d_pub_params:
  *   buf 0: [0..1535]=snap0 params, [1536..3071]=snap0 m
  *   buf 1: [0..1535]=snap1 params, [1536..3071]=snap1 m
@@ -4099,6 +4145,10 @@ static void ml_dag_fail_chain(MlDagSlot &ds, int failed_stage, bool proven_idle 
     }
     ds.chain_running = false;
     g_dag_stats.chains_failed++;
+    if(ds.op_id >= 0 && ds.op_id < ML_MAX_OPERATORS) {
+        g_op_dag_diag[ds.op_id].fail++;
+        g_op_dag_diag[ds.op_id].last_fail_stage = failed_stage;
+    }
     const int gs_fail = ml_resolve_global_slot(ds.op_id, ds.slot_id);
     if(gs_fail >= 0 && gs_fail == g_dag_val_owner_gslot) {g_dag_val_owner_gslot = -1;}
     if(gs_fail >= 0 && gs_fail == g_dag_train_owner_gslot) {g_dag_train_owner_gslot = -1;}
@@ -4256,6 +4306,12 @@ static void ml_dag_finish_inflight_stage(void)
         g_gen_slots[gs].frozen_meta.frozen = 0;
         g_gen_slots[gs].frozen_rel_ev_recorded = false;
         g_stage_host_lat[ML_DAG_VALIDATE].record((MPI_Wtime() - th0) * 1000.0);
+        if(ds.op_id >= 0 && ds.op_id < ML_MAX_OPERATORS) {
+            g_op_dag_diag[ds.op_id].last_fail_reason = gres.fail_reason;
+            g_op_dag_diag[ds.op_id].last_med         = gres.med;
+            g_op_dag_diag[ds.op_id].last_p95         = gres.p95;
+            g_op_dag_diag[ds.op_id].last_emax        = gres.emax;
+        }
         if(!gate_ok || !gres.passed) {
             ml_dag_fail_chain(ds, ML_DAG_VALIDATE, true);
             return;
@@ -4286,6 +4342,7 @@ static void ml_dag_finish_inflight_stage(void)
             ds.nodes[ML_DAG_PUBLISH].state = ML_TASK_DONE;
             ds.chain_running = false;
             g_dag_stats.chains_completed++;
+            if(ds.op_id >= 0 && ds.op_id < ML_MAX_OPERATORS) {g_op_dag_diag[ds.op_id].done++;}
             const int c_op = ds.op_id, c_sl = ds.slot_id;
             const uint64_t c_gen = st.local_priv_gen;
             const uint32_t c_t   = st.local_priv_adam_t;
@@ -4319,6 +4376,7 @@ static void ml_dag_finish_inflight_stage(void)
         ds.nodes[ML_DAG_PUBLISH].state = ML_TASK_DONE;
         ds.chain_running = false;
         g_dag_stats.chains_completed++;
+        if(ds.op_id >= 0 && ds.op_id < ML_MAX_OPERATORS) {g_op_dag_diag[ds.op_id].done++;}
         ml_dag_promote_coalesced_if_pending(ds);
         ml_dag_recompute_has_work();
         return;
@@ -4533,6 +4591,7 @@ uint64_t ml_engine_dag_submit(int op_id, int slot_id, const MlDagRequest &req)
     MlDagSlot &ds = g_dag_slots[gslot];
     const uint64_t tok = ml_engine_alloc_request_token();
     g_dag_stats.submitted++;
+    if(op_id >= 0 && op_id < ML_MAX_OPERATORS) {g_op_dag_diag[op_id].sub++;}
 
     if(ds.chain_running) {
         /* Anti-starvation coalescing: never cancel a running chain mid-flight! */
