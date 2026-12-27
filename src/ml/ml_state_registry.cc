@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace ml_state {
@@ -17,10 +18,80 @@ namespace {
 template<class T>
 constexpr size_t element_count = sizeof(T) / sizeof(std::remove_all_extents_t<T>);
 
+template<class T>
+constexpr NativeScalar scalar_kind()
+{
+    if constexpr(std::is_same_v<T, bool>) {return NativeScalar::Boolean;}
+    else if constexpr(std::is_floating_point_v<T>) {return NativeScalar::Floating;}
+    else if constexpr(std::is_enum_v<T>) {return scalar_kind<std::underlying_type_t<T>>();}
+    else if constexpr(std::is_integral_v<T> && std::is_signed_v<T>) {return NativeScalar::SignedInteger;}
+    else if constexpr(std::is_integral_v<T>) {return NativeScalar::UnsignedInteger;}
+    else {return NativeScalar::Opaque;}
+}
+
+template<class T>
+struct NativeComponents {
+    using Scalar = T;
+    static constexpr auto layout = scalar_kind<T>() == NativeScalar::Opaque ? NativeElement::Opaque : NativeElement::Scalar;
+    static constexpr size_t count = 1;
+};
+
+template<class T>
+struct NativeComponents<Vec3<T>> {
+    using Array = decltype(Vec3<T>::data);
+    using Scalar = std::remove_extent_t<Array>;
+    static constexpr auto layout = NativeElement::Vector;
+    static constexpr size_t count = std::extent_v<Array>;
+};
+
+template<class T>
+struct NativeComponents<Mat3<T>> {
+    using Rows = decltype(Mat3<T>::row);
+    using Row = NativeComponents<std::remove_extent_t<Rows>>;
+    using Scalar = typename Row::Scalar;
+    static constexpr auto layout = NativeElement::Matrix;
+    static constexpr size_t count = std::extent_v<Rows> * Row::count;
+};
+
+template<class T>
+struct NativeComponents<SymmetricTensor2<T>> {
+    using Array = decltype(SymmetricTensor2<T>::data);
+    using Scalar = std::remove_extent_t<Array>;
+    static constexpr auto layout = NativeElement::PackedSymmetric;
+    static constexpr size_t count = std::extent_v<Array>;
+};
+
+template<class T, size_t... Axes>
+constexpr std::array<size_t, sizeof...(Axes)> native_extents(std::index_sequence<Axes...>)
+{
+    return {std::extent_v<T, Axes>...};
+}
+
+template<class T>
+constexpr auto field_extents = native_extents<T>(std::make_index_sequence<std::rank_v<T>>{});
+
+template<class T>
+constexpr NativeShape native_shape()
+{
+    using Element = std::remove_all_extents_t<T>;
+    using Components = NativeComponents<Element>;
+    using Scalar = typename Components::Scalar;
+    constexpr auto kind = scalar_kind<Scalar>();
+    static_assert(kind == NativeScalar::Opaque || sizeof(Element) == sizeof(Scalar) * Components::count);
+    return {kind, Components::layout, kind == NativeScalar::Opaque ? 0 : sizeof(Scalar),
+            Components::count, field_extents<T>.data(), field_extents<T>.size()};
+}
+
+static_assert(native_shape<Mat3<float>[2]>().element == NativeElement::Matrix &&
+              native_shape<Mat3<float>[2]>().components == 9 &&
+              native_shape<Mat3<float>[2]>().scalar_bytes == sizeof(float) &&
+              native_shape<Mat3<float>[2]>().rank == 1 &&
+              native_shape<Mat3<float>[2]>().extents[0] == 2);
+
 #define STATE_FIELD(type, column, member, units, category, scale, clock)                       \
     {#member, units, Storage::column, Role::category, Scaling::scale, clock,                   \
      offsetof(type, member), sizeof(std::remove_all_extents_t<decltype(type::member)>),         \
-     element_count<decltype(type::member)>}
+     element_count<decltype(type::member)>, native_shape<decltype(type::member)>()}
 #define P_FIELD(...) STATE_FIELD(particle_data, Particle, __VA_ARGS__)
 #define C_FIELD(...) STATE_FIELD(gas_cell_data, Cell, __VA_ARGS__)
 
@@ -374,8 +445,24 @@ constexpr Field catalogue[] = {
     C_FIELD(HeII, "native helium abundance", Primary, Intensive, "chemistry update"),
     C_FIELD(HeIII, "native helium abundance", Primary, Intensive, "chemistry update"),
 #endif
+#ifdef GALSF
+    C_FIELD(Sfr, "solar masses per year", Rebuildable, Extensive, "last native star formation evaluation"),
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    C_FIELD(DelayTime, "native physical time", Clock, Intensive, "wind decoupling countdown"),
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    C_FIELD(PhotoionizedUntil, "integer clock", Clock, Discrete, "directional photoionization stamp on the current timebase"),
+#endif
 #ifdef GALSF_FB_FIRE_RT_HIIHEATING
     C_FIELD(DelayTimeHII, "native physical time", Clock, Intensive, "HII heating countdown or pending recombination"),
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+    C_FIELD(SingleStarSFCooldown, "native physical time", Clock, Intensive, "star formation cooldown"),
+    C_FIELD(SingleStarSpawnBlock, "phase flag", Clock, Discrete, "birth through first subsequent star formation step"),
+#endif
+#ifdef GALSF_FB_TURNOFF_COOLING
+    C_FIELD(DelayTimeCoolingSNe, "native physical time", Clock, Intensive, "supernova cooling suppression countdown"),
 #endif
 #ifdef CHIMES_TURB_DIFF_IONS
     /* Ion diffusion carries its latest update here. The catalogue reports the array
@@ -591,8 +678,13 @@ uint64_t layout_identity()
         for(const Field &field : catalogue) {
             h = ml_fnv1a64_bytes(field.name, std::strlen(field.name) + 1, h);
             const size_t extent[] = {
-                static_cast<size_t>(field.storage), field.offset, field.element_bytes, field.elements};
+                static_cast<size_t>(field.storage), field.offset, field.element_bytes, field.elements,
+                static_cast<size_t>(field.shape.scalar), static_cast<size_t>(field.shape.element),
+                field.shape.scalar_bytes, field.shape.components, field.shape.rank};
             h = ml_fnv1a64_bytes(extent, sizeof(extent), h);
+            if(field.shape.rank) {
+                h = ml_fnv1a64_bytes(field.shape.extents, field.shape.rank * sizeof(size_t), h);
+            }
         }
         return h ? h : 1;
     }();

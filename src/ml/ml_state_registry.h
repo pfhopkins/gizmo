@@ -35,6 +35,18 @@ namespace ml_state {
 enum class Storage : uint8_t { Particle, Cell };
 enum class Role : uint8_t { Primary, Rebuildable, Predicted, Pending, Identity, Clock };
 enum class Scaling : uint8_t { Extensive, Intensive, Discrete };
+enum class NativeScalar : uint8_t { Opaque, Floating, SignedInteger, UnsignedInteger, Boolean };
+enum class NativeElement : uint8_t { Scalar, Vector, PackedSymmetric, Opaque, Matrix };
+
+struct NativeShape {
+    NativeScalar scalar;
+    NativeElement element;
+    size_t scalar_bytes;
+    size_t components;
+    /* Ordered C-array extents outside each element. The catalogue owns this host metadata. */
+    const size_t *extents;
+    size_t rank;
+};
 
 struct Field {
     const char *name;
@@ -47,6 +59,7 @@ struct Field {
     /* Native C-array elements; Vec3/Mat3/SymmetricTensor2 count as one element. */
     size_t element_bytes;
     size_t elements;
+    NativeShape shape;
 };
 
 /* Compile-time catalogue describing native particle and gas-cell byte ranges. */
