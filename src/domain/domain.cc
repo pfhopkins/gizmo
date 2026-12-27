@@ -1091,13 +1091,20 @@ static void domain_init_cooling_work_total(void)
     MPI_Allreduce(local_buf, glob_buf, TIMEBINS + 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     const double glob_hinted = glob_buf[TIMEBINS];
     const double glob_gas    = glob_buf[TIMEBINS + 1];
+#ifdef SUBFIND
+    const bool persist_hyst = (GrNr < 0);
+#else
+    const bool persist_hyst = true;
+#endif
+    /* Coverage hysteresis: enter at >=25% hinted gas, stay active down to >=12.5% so cell spawn/reset jitter does not thrash. */
+    const bool was_active = persist_hyst && (g_prev_cool_active != 0);
     const bool coverage_ok = (glob_gas > 0.0) &&
-        (g_prev_cool_active ? (glob_hinted * 8.0 >= glob_gas) : (glob_hinted * 4.0 >= glob_gas));
+        (was_active ? (glob_hinted * 8.0 >= glob_gas) : (glob_hinted * 4.0 >= glob_gas));
 
     if(!coverage_ok)
     {
         CoolingWorkActive = 0;
-        g_prev_cool_active = 0;
+        if(persist_hyst) {g_prev_cool_active = 0; g_prev_cool_band_mask = 0ULL;}
         CoolingWorkTotal = 0.0;
         CoolingWorkNormFactor = 0.0;
         NumCoolingBands = 0;
@@ -1107,23 +1114,23 @@ static void domain_init_cooling_work_total(void)
             CoolingBandNormFactor[b] = 0.0;
         }
         for(int b = 0; b < TIMEBINS; b++) {CoolingBandForBin[b] = 0;}
-        g_prev_cool_band_mask = 0ULL;
         return;
     }
 
+    uint64_t cool_mask = persist_hyst ? g_prev_cool_band_mask : 0ULL;
     domain_select_cumulative_bands(glob_buf, GasWorkRefBin, DOMAIN_MAX_COOLING_BANDS,
-                                   /*raw_single_band=*/true, &g_prev_cool_band_mask,
+                                   /*raw_single_band=*/true, &cool_mask,
                                    &CoolingWorkTotal, &CoolingWorkNormFactor, &NumCoolingBands,
                                    CoolingBandMaxBin, CoolingBandNormFactor, CoolingBandForBin);
     if(CoolingWorkTotal > 0.0 && CoolingWorkNormFactor > 0.0 && NumCoolingBands > 0)
     {
         CoolingWorkActive = 1;
-        g_prev_cool_active = 1;
+        if(persist_hyst) {g_prev_cool_active = 1; g_prev_cool_band_mask = cool_mask;}
     }
     else
     {
         CoolingWorkActive = 0;
-        g_prev_cool_active = 0;
+        if(persist_hyst) {g_prev_cool_active = 0; g_prev_cool_band_mask = 0ULL;}
         NumCoolingBands = 0;
     }
 }
@@ -4866,32 +4873,36 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             double qty_imbal[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0}; /* grav, part, hydro, gas, sub_max, cool_max */
             if(NTopleaves > 0 && NTask > 0)
             {
-                std::vector<double> th((size_t) NTask, 0.0);
-                for(int q = 0; q < n_quantities; q++)
+                try
                 {
-                    const float *farr = NULL;
-                    const int   *iarr = NULL;
-                    domain_keep_owners_select_array(q, base_quantities, has_subcycle, has_cooling, &farr, &iarr);
-                    std::fill(th.begin(), th.end(), 0.0);
-                    double tot_q = 0.0;
-                    for(int lf = 0; lf < NTopleaves; lf++)
+                    std::vector<double> th((size_t) NTask, 0.0);
+                    for(int q = 0; q < n_quantities; q++)
                     {
-                        const int ow = DomainTask[lf];
-                        if(ow < 0 || ow >= NTask) {continue;}
-                        const double val = farr ? (double) farr[lf] : (iarr ? (double) iarr[lf] : 0.0);
-                        tot_q += val;
-                        th[(size_t) ow] += val;
+                        const float *farr = NULL;
+                        const int   *iarr = NULL;
+                        domain_keep_owners_select_array(q, base_quantities, has_subcycle, has_cooling, &farr, &iarr);
+                        std::fill(th.begin(), th.end(), 0.0);
+                        double tot_q = 0.0;
+                        for(int lf = 0; lf < NTopleaves; lf++)
+                        {
+                            const int ow = DomainTask[lf];
+                            if(ow < 0 || ow >= NTask) {continue;}
+                            const double val = farr ? (double) farr[lf] : (iarr ? (double) iarr[lf] : 0.0);
+                            tot_q += val;
+                            th[(size_t) ow] += val;
+                        }
+                        if(tot_q <= 0.0) {continue;}
+                        double mx = 0.0;
+                        for(int t = 0; t < NTask; t++) {if(th[(size_t) t] > mx) {mx = th[(size_t) t];}}
+                        const double ratio = mx / (tot_q / (double) NTask);
+                        int slot = q;
+                        if(has_cooling > 0 && q >= base_quantities + has_subcycle) {slot = 5;}
+                        else if(has_subcycle > 0 && q >= base_quantities) {slot = 4;}
+                        else if(q >= 4) {slot = (q < 4 + (base_quantities - 4) / 2) ? 0 : 2;}
+                        if(ratio > qty_imbal[slot]) {qty_imbal[slot] = ratio;}
                     }
-                    if(tot_q <= 0.0) {continue;}
-                    double mx = 0.0;
-                    for(int t = 0; t < NTask; t++) {if(th[(size_t) t] > mx) {mx = th[(size_t) t];}}
-                    const double ratio = mx / (tot_q / (double) NTask);
-                    int slot = q;
-                    if(has_cooling > 0 && q >= base_quantities + has_subcycle) {slot = 5;}
-                    else if(has_subcycle > 0 && q >= base_quantities) {slot = 4;}
-                    else if(q >= 4) {slot = (q < 4 + (base_quantities - 4) / 2) ? 0 : 2;}
-                    if(ratio > qty_imbal[slot]) {qty_imbal[slot] = ratio;}
                 }
+                catch(const std::bad_alloc &) {}
             }
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             double max_sub_leaf = 0.0;
@@ -10239,6 +10250,9 @@ static void domain_trim_sumcost_retained(int allow_leaf_free)
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     kept += g_subcycle_cost_cap * sizeof(float);
+#endif
+#ifdef DOMAIN_COOLING_WORK_BALANCED
+    kept += g_cooling_cost_cap * sizeof(float);
 #endif
     kept += g_domain_particle_leaf_cap * sizeof(int) + g_local_leaf_counts_cap * sizeof(int);
     if(kept <= GIZMO_SUMCOST_RETAIN_CAP_BYTES) {return;}

@@ -67,7 +67,7 @@ struct domain_particle_record
     float hydro_work;           /*!< CellP[].HydroWorkEstimate (gas only, else 0) */
     int subcycle_work;          /*!< domain_subcycle_raw_work_core (gas with TRANSPORT_SUBCYCLE_CELL_LEVELS, else 0) */
     short type;                 /*!< P[].Type, flag bits included */
-    signed char timebin;        /*!< P[].TimeBin (TIMEBINS <= 64) */
+    signed char timebin;        /*!< P[].TimeBin (TIMEBINS <= 127) */
     unsigned char cool_bucket;  /*!< CellP[].CoolingEvalBucket (gas only, else 0xFF) */
     signed char min_grav_bin;   /*!< P[].MinGravWorkBin */
     signed char min_extra_bin;  /*!< P[].MinExtraWorkBin (GALSF without CHIMES, else -1) */
@@ -95,9 +95,10 @@ DOMAIN_COST_FUNCTION int domain_cooling_hinted_core(unsigned char bucket)
     return (bucket < (unsigned char) 16) ? 1 : 0;
 }
 
-/* Empirically fitted per-cell cooling work estimate from CoolingEvalBucket (fixed per-cell overhead
- * plus midpoint of cooling_evals_to_bucket() inner evals; abandoned b=15 capped at budget+overhead;
- * unhinted >=16 uses empirical mean). Pure switch avoids function-local static device storage. */
+/* Empirically fitted per-cell cooling work estimate from CoolingEvalBucket (Frontier MI250X
+ * CAAR wall_clock64 probe: fixed pre/post/final + outer-call overhead = 15.0 eval-eq plus
+ * midpoint of cooling_evals_to_bucket() inner evals; abandoned b=15 capped at 15+350=365;
+ * unhinted >=16 uses empirical mean 48.0). Pure switch avoids function-local static device storage. */
 DOMAIN_COST_FUNCTION double domain_cooling_raw_work_from_bucket(unsigned char bucket)
 {
     switch(bucket)
