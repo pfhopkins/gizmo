@@ -223,18 +223,33 @@ constexpr auto particle_exclusions = sort_ranges(particle_exclusions_raw);
 constexpr auto cell_exclusions = sort_ranges(cell_exclusions_raw);
 
 template<size_t N>
-inline void copy_row_with_exclusions(std::byte *dst, const std::byte *src, size_t row_size,
-                                     const std::array<ByteRange, N> &exclusions)
+struct RestorePlan {
+    std::array<RestoreSpan, N + 1> spans{};
+    size_t count = 0;
+};
+
+template<size_t N>
+constexpr RestorePlan<N> restore_plan(size_t row_size, const std::array<ByteRange, N> &exclusions)
 {
+    RestorePlan<N> plan;
     size_t cursor = 0;
-    for(size_t i = 0; i < N; ++i) {
-        if(exclusions[i].begin > cursor) {
-            std::memcpy(dst + cursor, src + cursor, exclusions[i].begin - cursor);
-        }
-        if(exclusions[i].end > cursor) {cursor = exclusions[i].end;}
+    for(const ByteRange &range : exclusions) {
+        if(range.begin > cursor) {plan.spans[plan.count++] = {cursor, range.begin - cursor};}
+        cursor = range.end;
     }
-    if(cursor < row_size) {
-        std::memcpy(dst + cursor, src + cursor, row_size - cursor);
+    if(cursor < row_size) {plan.spans[plan.count++] = {cursor, row_size - cursor};}
+    return plan;
+}
+
+constexpr auto particle_restore_plan = restore_plan(sizeof(particle_data), particle_exclusions);
+constexpr auto cell_restore_plan = restore_plan(sizeof(gas_cell_data), cell_exclusions);
+
+template<size_t N>
+inline void copy_restore_spans(std::byte *dst, const std::byte *src, const RestorePlan<N> &plan)
+{
+    for(size_t i = 0; i < plan.count; ++i) {
+        const auto &span = plan.spans[i];
+        std::memcpy(dst + span.offset, src + span.offset, span.bytes);
     }
 }
 
@@ -845,6 +860,20 @@ const Field *find_field(const char *name, Storage storage)
     return nullptr;
 }
 
+const RestoreSpan *full_restore_spans(Storage storage, size_t &count)
+{
+    if(storage == Storage::Particle) {
+        count = particle_restore_plan.count;
+        return particle_restore_plan.spans.data();
+    }
+    if(storage == Storage::Cell) {
+        count = cell_restore_plan.count;
+        return cell_restore_plan.spans.data();
+    }
+    count = 0;
+    return nullptr;
+}
+
 bool required_bytes(size_t num_members, size_t num_gas, ByteCounts &bytes)
 {
     bytes = {};
@@ -985,7 +1014,7 @@ bool PreparedRestore::apply()
         auto &particle = arrays_.particles[row];
         auto *target = reinterpret_cast<std::byte *>(&particle);
         if(particle_mode_ == ParticleRestore::FullPhysics) {
-            copy_row_with_exclusions(target, particle_bytes, sizeof(particle_data), particle_exclusions);
+            copy_restore_spans(target, particle_bytes, particle_restore_plan);
         } else {
             for(size_t f = 0; f < field_count_; ++f) {
                 const Field &field = catalogue[fields_[f]];
@@ -995,8 +1024,8 @@ bool PreparedRestore::apply()
         }
         if(restore_cells_ && read_field<decltype(particle_data::Type)>(
                                   particle_bytes, offsetof(particle_data, Type)) == 0) {
-            copy_row_with_exclusions(reinterpret_cast<std::byte *>(&arrays_.cells[row]),
-                                     cell_bytes, sizeof(gas_cell_data), cell_exclusions);
+            copy_restore_spans(reinterpret_cast<std::byte *>(&arrays_.cells[row]),
+                               cell_bytes, cell_restore_plan);
             cell_bytes += sizeof(gas_cell_data);
         }
         particle_bytes += sizeof(particle_data);

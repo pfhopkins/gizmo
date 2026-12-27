@@ -66,6 +66,15 @@ struct Field {
 const Field *fields(size_t &count);
 const Field *find_field(const char *name, Storage storage);
 
+struct RestoreSpan {
+    size_t offset;
+    size_t bytes;
+};
+
+/* Immutable FullPhysics copy plan derived from native-owned exclusions.
+ * Device consumers upload the plan once for their configured layout. */
+const RestoreSpan *full_restore_spans(Storage storage, size_t &count);
+
 struct OwnedArrays {
     particle_data *particles = nullptr;
     size_t num_owned = 0;
