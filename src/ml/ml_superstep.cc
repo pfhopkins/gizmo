@@ -40,6 +40,7 @@
 #include "../system/gpu_particles_arena.h"
 #include "../gravity/forcetree.h"
 #include "../gravity/force_node_drift_sync.h"
+#include "../gravity/pm_highres_region.h"
 #include "../gravity/gravtree_force_kernel.h"
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 #include "../system/eigen_symmetric.h"
@@ -8688,7 +8689,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
             struct RtGravWire {
                 double x0[3]; double x1[3]; double m; double h; double zeta;
-                double pm_asmthfac; double pm_rcut;
+                double pm_asmthfac0; double pm_asmthfac1;
                 int ptype; int ags_bf;
             };
             const int n_loc = (int)g_ss_ctx.open_props_local.size();
@@ -8717,19 +8718,22 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     loc_w[(size_t)k].h     = std::max(0.0, h_i);
                     loc_w[(size_t)k].zeta  = z_i;
 #ifdef PMGRID
-                    double asmth_i = (double)All.Asmth[0];
-                    double rcut_i  = (double)All.Rcut[0];
+                    double asmth0_i = (double)All.Asmth[0];
+                    double asmth1_i = (double)All.Asmth[0];
 #ifdef PM_PLACEHIGHRESREGION
                     if(pmforce_is_particle_high_res(P[i].Type, P[i].Pos)) {
-                        asmth_i = (double)All.Asmth[1];
-                        rcut_i  = (double)All.Rcut[1];
+                        asmth0_i = (double)All.Asmth[1];
+                    }
+                    const Vec3<double> pos1_i{loc_w[(size_t)k].x1[0], loc_w[(size_t)k].x1[1], loc_w[(size_t)k].x1[2]};
+                    if(pmforce_is_particle_high_res(P[i].Type, pos1_i)) {
+                        asmth1_i = (double)All.Asmth[1];
                     }
 #endif
-                    loc_w[(size_t)k].pm_asmthfac = grav_pm_asmthfac(asmth_i);
-                    loc_w[(size_t)k].pm_rcut     = rcut_i;
+                    loc_w[(size_t)k].pm_asmthfac0 = grav_pm_asmthfac(asmth0_i);
+                    loc_w[(size_t)k].pm_asmthfac1 = grav_pm_asmthfac(asmth1_i);
 #else
-                    loc_w[(size_t)k].pm_asmthfac = 0.0;
-                    loc_w[(size_t)k].pm_rcut     = 0.0;
+                    loc_w[(size_t)k].pm_asmthfac0 = 0.0;
+                    loc_w[(size_t)k].pm_asmthfac1 = 0.0;
 #endif
                     loc_w[(size_t)k].ptype = (int)P[i].Type;
 #if defined(ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING)
@@ -8794,8 +8798,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             h_w(j, 0)  = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
                             h_w(j, 3)  = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
                             h_w(j, 6)  = all_w[(size_t)j].m;     h_w(j, 7) = all_w[(size_t)j].h;     h_w(j, 8) = all_w[(size_t)j].zeta;
-                            h_w(j, 9)  = all_w[(size_t)j].pm_asmthfac;
-                            h_w(j, 10) = all_w[(size_t)j].pm_rcut;
+                            h_w(j, 9)  = all_w[(size_t)j].pm_asmthfac0;
+                            h_w(j, 10) = all_w[(size_t)j].pm_asmthfac1;
                             h_wi(j, 0) = all_w[(size_t)j].ptype; h_wi(j, 1) = all_w[(size_t)j].ags_bf;
                         }
                         Kokkos::deep_copy(*fg_exec_p, d_w, h_w);
@@ -8805,11 +8809,6 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
                         const double G_val = All.G;
                         const double hdt = 0.5 * dt_phys;
-#ifdef BOX_PERIODIC
-                        const double bx = (double)boxSize_X, by = (double)boxSize_Y, bz = (double)boxSize_Z;
-#else
-                        const double bx = 0.0, by = 0.0, bz = 0.0;
-#endif
                         Kokkos::parallel_for("ml_ss_rt_verlet_grav",
                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(*fg_exec_p, 0, n_loc),
                             KOKKOS_LAMBDA(const int k) {
@@ -8819,13 +8818,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                 const double mi  = d_w(ig, 6), hi  = d_w(ig, 7), zi  = d_w(ig, 8);
                                 const int pti    = d_wi(ig, 0), bfi = d_wi(ig, 1);
 #ifdef PMGRID
-                                grav_pm_shortrange_t pm_i{};
-                                pm_i.asmthfac = d_w(ig, 9);
-                                pm_i.rcut     = d_w(ig, 10);
-                                pm_i.rcut2    = pm_i.rcut * pm_i.rcut;
-                                pm_i.shortrange_tab = d_srtab.data();
+                                grav_pm_shortrange_t pm_i0{};
+                                pm_i0.asmthfac = d_w(ig, 9);
+                                pm_i0.shortrange_tab = d_srtab.data();
+                                grav_pm_shortrange_t pm_i1{};
+                                pm_i1.asmthfac = d_w(ig, 10);
+                                pm_i1.shortrange_tab = d_srtab.data();
 #ifdef EVALPOTENTIAL
-                                pm_i.shortrange_pot_tab = d_srtab.data();
+                                pm_i0.shortrange_pot_tab = d_srtab.data();
+                                pm_i1.shortrange_pot_tab = d_srtab.data();
 #endif
 #endif
                                 double dax = 0.0, day = 0.0, daz = 0.0;
@@ -8835,14 +8836,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                     const int ptj = d_wi(j, 0);
                                     double dx0 = d_w(j, 0) - x0i, dy0 = d_w(j, 1) - y0i, dz0 = d_w(j, 2) - z0i;
                                     double dx1 = d_w(j, 3) - x1i, dy1 = d_w(j, 4) - y1i, dz1 = d_w(j, 5) - z1i;
-                                    if(bx > 0.0) {
-                                        if(dx0 >  0.5 * bx) dx0 -= bx; else if(dx0 < -0.5 * bx) dx0 += bx;
-                                        if(dy0 >  0.5 * by) dy0 -= by; else if(dy0 < -0.5 * by) dy0 += by;
-                                        if(dz0 >  0.5 * bz) dz0 -= bz; else if(dz0 < -0.5 * bz) dz0 += bz;
-                                        if(dx1 >  0.5 * bx) dx1 -= bx; else if(dx1 < -0.5 * bx) dx1 += bx;
-                                        if(dy1 >  0.5 * by) dy1 -= by; else if(dy1 < -0.5 * by) dy1 += by;
-                                        if(dz1 >  0.5 * bz) dz1 -= bz; else if(dz1 < -0.5 * bz) dz1 += bz;
-                                    }
+                                    gravity_box_nearest_image(dx0, dy0, dz0, -1);
+                                    gravity_box_nearest_image(dx1, dy1, dz1, -1);
                                     const double r0_2 = dx0*dx0 + dy0*dy0 + dz0*dz0;
                                     const double r1_2 = dx1*dx1 + dy1*dy1 + dz1*dz1;
                                     const double r0 = (r0_2 > 0.0) ? sqrt(r0_2) : 0.0;
@@ -8852,15 +8847,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #ifdef PMGRID
                                     double fpot_tmp = 0.0;
                                     if(r0_2 > 0.0) {
-                                        const int tab0 = grav_pm_shortrange_tabindex(pm_i.asmthfac, r0);
-                                        if(r0 < pm_i.rcut && grav_pm_shortrange_in_range(tab0)) {
-                                            grav_force_apply_pm_truncation(pm_i, tab0, fpot_tmp, f0);
+                                        const int tab0 = grav_pm_shortrange_tabindex(pm_i0.asmthfac, r0);
+                                        if(grav_pm_shortrange_in_range(tab0)) {
+                                            grav_force_apply_pm_truncation(pm_i0, tab0, fpot_tmp, f0);
                                         } else {f0 = 0.0;}
                                     }
                                     if(r1_2 > 0.0) {
-                                        const int tab1 = grav_pm_shortrange_tabindex(pm_i.asmthfac, r1);
-                                        if(r1 < pm_i.rcut && grav_pm_shortrange_in_range(tab1)) {
-                                            grav_force_apply_pm_truncation(pm_i, tab1, fpot_tmp, f1);
+                                        const int tab1 = grav_pm_shortrange_tabindex(pm_i1.asmthfac, r1);
+                                        if(grav_pm_shortrange_in_range(tab1)) {
+                                            grav_force_apply_pm_truncation(pm_i1, tab1, fpot_tmp, f1);
                                         } else {f1 = 0.0;}
                                     }
 #endif
@@ -13920,10 +13915,10 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                                                   const double r0_b[3], const double v0_b[3],
                                                   const MlSsMonopoleSpline &sp_c,
                                                   double gf_l[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS],
-                                                  std::vector<double> &g_sj, int &M_g_out, int &nk_out) {
+                                                  std::vector<double> &g_sj, int &M_g_out, int &nk_out) -> bool {
                             const int M_g = ml_ss_choose_anchor_subgrid_collective(
                                 comm, exec_t, dk_p, np_t, r0_b, m_bh_t, G_t, h_bh_c, dt_c_t);
-                            if(M_g <= 0) {M_g_out = 0; nk_out = 1; g_sj.clear(); return;}
+                            if(M_g <= 0) {M_g_out = 0; nk_out = 0; g_sj.clear(); return false;}
                             Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> dk_sj("ml_ss_u8e_ksj", M_g);
                             auto hk_sj = Kokkos::create_mirror_view(dk_sj);
                             Kokkos::deep_copy(exec_t, dk_sum, 0.0);
@@ -13946,6 +13941,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                             }
                             M_g_out = M_g;
                             nk_out  = hk_nk(0);
+                            return true;
                         };
                         auto run_anc_cert = [&](const Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> &dk_p,
                                                 int np_t, double dt_c_t, double h_bh_c, double r_ref_c, double r_cut_c,
@@ -13954,7 +13950,9 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                             double gf_l[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS];
                             std::vector<double> g_sj;
                             int M_g = 0, nk_l = 0;
-                            eval_anc_knots(dk_p, np_t, dt_c_t, h_bh_c, r0_b, v0_b, sp_c, gf_l, g_sj, M_g, nk_l);
+                            if(!eval_anc_knots(dk_p, np_t, dt_c_t, h_bh_c, r0_b, v0_b, sp_c, gf_l, g_sj, M_g, nk_l)) {
+                                return false;
+                            }
                             return (nk_l == 0) &&
                                 ml_ss_certify_stationary_anchor_knots(
                                     gf_l, g_sj.data(), M_g,
@@ -14088,13 +14086,13 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         double gf_2f[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS];
                         std::vector<double> gsj_2f;
                         int M_2f = 0, nk_2f = 0;
-                        eval_anc_knots(dk_2f, 4, dt_cr1, 1.0e-4, r0_k, v0_zero, sp_hi, gf_2f, gsj_2f, M_2f, nk_2f);
+                        const bool ok_2f_eval = eval_anc_knots(dk_2f, 4, dt_cr1, 1.0e-4, r0_k, v0_zero, sp_hi, gf_2f, gsj_2f, M_2f, nk_2f);
                         std::vector<double> zero_sj((size_t)M_2f * 3u, 0.0);
                         /* R15 P1-1: Isolate the new dv_grid_max gate: legacy-only (zero_sj) MUST PASS (true),
                          * while real Nyquist gsj_2f MUST FAIL (false) with nk_2f == 0! */
-                        const bool cert_2f_leg = ml_ss_certify_stationary_anchor_knots(
+                        const bool cert_2f_leg = ok_2f_eval && ml_ss_certify_stationary_anchor_knots(
                             gf_2f, zero_sj.data(), M_2f, m_bh_t, dt_cr1, G_t, r_2f2, 1.0, r0_k, v0_zero, tr_2f_leg);
-                        const bool cert_2f = (nk_2f == 0) && ml_ss_certify_stationary_anchor_knots(
+                        const bool cert_2f = ok_2f_eval && (nk_2f == 0) && ml_ss_certify_stationary_anchor_knots(
                             gf_2f, gsj_2f.data(), M_2f, m_bh_t, dt_cr1, G_t, r_2f2, 1.0, r0_k, v0_zero, tr_2f_nn);
                         const bool ok_2f_kdk = ml_ss_solve_coupled_anchor_traj_kdk_collective(
                             comm, exec_t, dk_2f, (rank == 0) ? 4 : 0, r0_k, v0_zero, m_bh_t, 1.0e-4, G_t, dt_cr1, 0.004, r_2f2,
@@ -14109,15 +14107,15 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         double gf_unr[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS];
                         std::vector<double> gsj_unr;
                         int M_unr = 0, nk_unr = 0;
-                        eval_anc_knots(dk_sym, 2, dt_unr, 1.0e-4, r0_k, v0_zero, sp_hi, gf_unr, gsj_unr, M_unr, nk_unr);
+                        const bool ok_unr_eval = eval_anc_knots(dk_sym, 2, dt_unr, 1.0e-4, r0_k, v0_zero, sp_hi, gf_unr, gsj_unr, M_unr, nk_unr);
                         MlSsAnchorTraj tr_unr_kdk{};
                         const bool ok_unr_kdk = ml_ss_solve_coupled_anchor_traj_kdk_collective(
                             comm, exec_t, dk_sym, (rank == 0) ? 2 : 0, r0_k, v0_zero, m_bh_t, 1.0e-4, G_t, dt_unr, 0.01, r_unr,
                             sp_hi, sh_bh, sp_hi, sh_bh, 0, 12, tr_unr_kdk, 1.0, /*force_kdk_mode=*/false);
                         if(!(!cert_cr_cos && !cert_cr_sin && ok_cr_kdk && tr_cr_kdk.use_kdk_mode == 1 &&
-                             nk_2f == 0 && cert_2f_leg && !cert_2f &&
+                             ok_2f_eval && nk_2f == 0 && cert_2f_leg && !cert_2f &&
                              ok_2f_kdk && tr_2f_kdk.use_kdk_mode == 1 && tr_2f_kdk.disp_max < 5.0e-3 * 1.0 &&
-                             nk_unr > 0 && ok_unr_kdk && tr_unr_kdk.use_kdk_mode == 1)) {
+                             ok_unr_eval && nk_unr > 0 && ok_unr_kdk && tr_unr_kdk.use_kdk_mode == 1)) {
                             if(rank == 0) {
                                 printf("ML_SS_U8E_FAIL r15_anc cos=%d sin=%d kdk1=%d nk2f=%d c2leg=%d c2f=%d kdk2f=%d d2f=%.3e nkunr=%d okunr=%d kdkunr=%d\n",
                                        (int)cert_cr_cos, (int)cert_cr_sin, tr_cr_kdk.use_kdk_mode,
