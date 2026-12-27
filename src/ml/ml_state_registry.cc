@@ -528,10 +528,11 @@ constexpr Field catalogue[] = {
 #endif
 #endif
 #ifdef COSMIC_RAY_FLUID
-    C_FIELD(CosmicRayEnergy, "energy per bin", Primary, Extensive, "last transport update"),
+    /* Thermal losses and injection can revise the committed spectrum between transport updates. */
+    C_FIELD(CosmicRayEnergy, "energy per bin", Primary, Extensive, "last committed CR source or transport update"),
     C_FIELD(CosmicRayEnergyPred, "energy per bin", Predicted, Extensive, "prediction time"),
     C_FIELD(DtCosmicRayEnergy, "energy per bin per time", Pending, Extensive, "transport source interval"),
-    C_FIELD(CosmicRayFlux, "volume-integrated CR flux per bin", Primary, Extensive, "last transport update"),
+    C_FIELD(CosmicRayFlux, "volume-integrated CR flux per bin", Primary, Extensive, "last committed CR source or transport update"),
     C_FIELD(CosmicRayFluxPred, "volume-integrated CR flux per bin", Predicted, Extensive, "prediction time"),
     C_FIELD(CosmicRayDiffusionCoeff, "area per time per bin", Rebuildable, Intensive, "transport diffusivity evaluation"),
     C_FIELD(Face_DivVel_ForAdOps, "inverse time", Rebuildable, Intensive, "hydro face divergence"),
@@ -552,7 +553,7 @@ constexpr Field catalogue[] = {
     C_FIELD(DtCosmicRayAlfvenEnergy, "forward/backward Alfven wave energy per time", Pending, Extensive, "transport source interval"),
 #endif
 #ifdef CRFLUID_EVOLVE_SPECTRUM
-    C_FIELD(CosmicRay_Number_in_Bin, "CR particle number per bin", Primary, Extensive, "last transport update"),
+    C_FIELD(CosmicRay_Number_in_Bin, "CR particle number per bin", Primary, Extensive, "last committed CR source or transport update"),
     C_FIELD(DtCosmicRay_Number_in_Bin, "CR particle number per time per bin", Pending, Extensive, "transport source interval"),
     C_FIELD(Flux_Number_to_Energy_Correction_Factor, "dimensionless", Rebuildable, Intensive, "spectral bin slope"),
 #endif
