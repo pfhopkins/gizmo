@@ -1618,19 +1618,34 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     const double gam = meta.gamma_gas;
     const double u_min = meta.u_min;
 
-    Kokkos::parallel_for("ml_cf_kdk_init", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-        KOKKOS_LAMBDA(const int i) {
-            const MlCfMemberState mi = d_mem(i);
-            for(int d = 0; d < 3; d++) {
-                d_pos(i, d) = mi.x[d];
-                d_vel(i, d) = mi.v[d];
-                d_acc(i, d) = 0.0;
-            }
-            d_u(i)    = ml_cf_fmax(u_min, mi.u);
-            d_rho(i)  = ml_cf_fmax(1.0e-30, mi.rho);
-            if(use_substep_cool) {d_duc(i) = 0.0;}
-            d_fail(i) = 0;
-        });
+    auto all_ok_vote = [&](int ok_loc) -> bool {
+        int ok_all = ok_loc;
+        if(comm != MPI_COMM_NULL && n_ranks > 1) {
+            MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, comm);
+        }
+        return ok_all != 0;
+    };
+
+    int init_ok = 1;
+    try {
+        Kokkos::parallel_for("ml_cf_kdk_init", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+            KOKKOS_LAMBDA(const int i) {
+                const MlCfMemberState mi = d_mem(i);
+                for(int d = 0; d < 3; d++) {
+                    d_pos(i, d) = mi.x[d];
+                    d_vel(i, d) = mi.v[d];
+                    d_acc(i, d) = 0.0;
+                }
+                d_u(i)    = ml_cf_fmax(u_min, mi.u);
+                d_rho(i)  = ml_cf_fmax(1.0e-30, mi.rho);
+                if(use_substep_cool) {d_duc(i) = 0.0;}
+                d_fail(i) = 0;
+            });
+        Kokkos::fence();
+    } catch(...) {
+        init_ok = 0;
+    }
+    if(!all_ok_vote(init_ok)) {return false;}
 
     auto d_aext      = ws.d_kdk_aext;
     auto d_vel_half  = ws.d_kdk_vel_half;
@@ -1654,20 +1669,22 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     using MfmLimAcc  = ml_cf_detail::MlCfMfmLimAcc;
     const int n_loc_rows = (n_all > my_rank) ? ((n_all - my_rank + n_ranks - 1) / n_ranks) : 0;
 
-    auto compute_internal_accel = [&](bool subtract_to_ext) {
+    auto compute_internal_accel = [&](bool subtract_to_ext) -> bool {
         /* Step A (gas pockets only): build per-cell Hopkins (2015) MFM inverse gradient matrix B_i,
          * native FaceClosureError (matching density_loop.h:170-185), native DrkernNgbFactor grad-h
          * correction (matching density_loop.cc:749-769), and evolved support radius h_sup_i. */
         if(has_gas_pocket) {
-            if(n_ranks > 1) {
-                Kokkos::parallel_for("ml_cf_kdk_zero_Bpack",
-                    Kokkos::RangePolicy<MlCfExecSpace>(0, n_all * 10),
-                    KOKKOS_LAMBDA(const int idx) {d_pack(idx) = 0.0;});
-            }
-            if(n_loc_rows > 0) {
-                Kokkos::parallel_for("ml_cf_kdk_mfm_B", TeamPol(n_loc_rows, Kokkos::AUTO),
-                    KOKKOS_LAMBDA(const TeamMem &tm) {
-                        const int i = my_rank + tm.league_rank() * n_ranks;
+            int b_ok = 1;
+            try {
+                if(n_ranks > 1) {
+                    Kokkos::parallel_for("ml_cf_kdk_zero_Bpack",
+                        Kokkos::RangePolicy<MlCfExecSpace>(0, n_all * 10),
+                        KOKKOS_LAMBDA(const int idx) {d_pack(idx) = 0.0;});
+                }
+                if(n_loc_rows > 0) {
+                    Kokkos::parallel_for("ml_cf_kdk_mfm_B", TeamPol(n_loc_rows, Kokkos::AUTO),
+                        KOKKOS_LAMBDA(const TeamMem &tm) {
+                            const int i = my_rank + tm.league_rank() * n_ranks;
                         const MlCfMemberState mi = d_mem(i);
                         if(!mi.is_gas) {
                             Kokkos::single(Kokkos::PerTeam(tm), [&]() {
@@ -1754,29 +1771,48 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                         });
                     });
             }
+                if(n_ranks > 1) {
+                    const auto d_sub = Kokkos::subview(d_pack, std::make_pair(0, n_all * 10));
+                    const auto h_sub = Kokkos::subview(h_pack, std::make_pair(0, n_all * 10));
+                    Kokkos::deep_copy(h_sub, d_sub);
+                } else {
+                    Kokkos::fence();
+                }
+            } catch(...) {
+                b_ok = 0;
+            }
+            if(!all_ok_vote(b_ok)) {return false;}
             if(n_ranks > 1) {
                 const auto d_sub = Kokkos::subview(d_pack, std::make_pair(0, n_all * 10));
                 const auto h_sub = Kokkos::subview(h_pack, std::make_pair(0, n_all * 10));
-                Kokkos::deep_copy(h_sub, d_sub);
                 MPI_Allreduce(MPI_IN_PLACE, h_sub.data(), n_all * 10, MPI_DOUBLE, MPI_SUM, comm);
-                Kokkos::deep_copy(d_sub, h_sub);
-                Kokkos::parallel_for("ml_cf_kdk_unpack_B", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-                    KOKKOS_LAMBDA(const int i) {
-                        for(int q = 0; q < 10; q++) {d_mfm_B(i, q) = d_pack(i * 10 + q);}
-                    });
+                int bu_ok = 1;
+                try {
+                    Kokkos::deep_copy(d_sub, h_sub);
+                    Kokkos::parallel_for("ml_cf_kdk_unpack_B", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+                        KOKKOS_LAMBDA(const int i) {
+                            for(int q = 0; q < 10; q++) {d_mfm_B(i, q) = d_pack(i * 10 + q);}
+                        });
+                    Kokkos::fence();
+                } catch(...) {
+                    bu_ok = 0;
+                }
+                if(!all_ok_vote(bu_ok)) {return false;}
             }
 
             /* Step A2 (gas pockets): Hopkins (2015) least-squares primitive gradients (rho, P, vx, vy, vz)
              * with exact Barth-Jespersen TVD slope limiting for 2nd-order MUSCL face reconstruction! */
-            if(n_ranks > 1) {
-                Kokkos::parallel_for("ml_cf_kdk_zero_Gpack",
-                    Kokkos::RangePolicy<MlCfExecSpace>(0, n_all * 15),
-                    KOKKOS_LAMBDA(const int idx) {d_pack(idx) = 0.0;});
-            }
-            if(n_loc_rows > 0) {
-                Kokkos::parallel_for("ml_cf_kdk_mfm_grad", TeamPol(n_loc_rows, Kokkos::AUTO),
-                    KOKKOS_LAMBDA(const TeamMem &tm) {
-                        const int i = my_rank + tm.league_rank() * n_ranks;
+            int g_ok = 1;
+            try {
+                if(n_ranks > 1) {
+                    Kokkos::parallel_for("ml_cf_kdk_zero_Gpack",
+                        Kokkos::RangePolicy<MlCfExecSpace>(0, n_all * 15),
+                        KOKKOS_LAMBDA(const int idx) {d_pack(idx) = 0.0;});
+                }
+                if(n_loc_rows > 0) {
+                    Kokkos::parallel_for("ml_cf_kdk_mfm_grad", TeamPol(n_loc_rows, Kokkos::AUTO),
+                        KOKKOS_LAMBDA(const TeamMem &tm) {
+                            const int i = my_rank + tm.league_rank() * n_ranks;
                         const MlCfMemberState mi = d_mem(i);
                         if(!mi.is_gas || !(d_mfm_B(i, 6) > 0.0 && d_mfm_B(i, 6) < 100.0)) {
                             Kokkos::single(Kokkos::PerTeam(tm), [&]() {
@@ -1874,29 +1910,48 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                         });
                     });
             }
+                if(n_ranks > 1) {
+                    const auto d_sub = Kokkos::subview(d_pack, std::make_pair(0, n_all * 15));
+                    const auto h_sub = Kokkos::subview(h_pack, std::make_pair(0, n_all * 15));
+                    Kokkos::deep_copy(h_sub, d_sub);
+                } else {
+                    Kokkos::fence();
+                }
+            } catch(...) {
+                g_ok = 0;
+            }
+            if(!all_ok_vote(g_ok)) {return false;}
             if(n_ranks > 1) {
                 const auto d_sub = Kokkos::subview(d_pack, std::make_pair(0, n_all * 15));
                 const auto h_sub = Kokkos::subview(h_pack, std::make_pair(0, n_all * 15));
-                Kokkos::deep_copy(h_sub, d_sub);
                 MPI_Allreduce(MPI_IN_PLACE, h_sub.data(), n_all * 15, MPI_DOUBLE, MPI_SUM, comm);
-                Kokkos::deep_copy(d_sub, h_sub);
-                Kokkos::parallel_for("ml_cf_kdk_unpack_G", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-                    KOKKOS_LAMBDA(const int i) {
-                        for(int q = 0; q < 15; q++) {d_mfm_grad(i, q) = d_pack(i * 15 + q);}
-                    });
+                int gu_ok = 1;
+                try {
+                    Kokkos::deep_copy(d_sub, h_sub);
+                    Kokkos::parallel_for("ml_cf_kdk_unpack_G", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+                        KOKKOS_LAMBDA(const int i) {
+                            for(int q = 0; q < 15; q++) {d_mfm_grad(i, q) = d_pack(i * 15 + q);}
+                        });
+                    Kokkos::fence();
+                } catch(...) {
+                    gu_ok = 0;
+                }
+                if(!all_ok_vote(gu_ok)) {return false;}
             }
         }
 
         const int stride = subtract_to_ext ? 9 : 6;
-        if(n_ranks > 1) {
-            Kokkos::parallel_for("ml_cf_kdk_zero_pack",
-                Kokkos::RangePolicy<MlCfExecSpace>(0, n_all * stride),
-                KOKKOS_LAMBDA(const int idx) {d_pack(idx) = 0.0;});
-        }
-        if(n_loc_rows > 0) {
-            Kokkos::parallel_for("ml_cf_kdk_pair", TeamPol(n_loc_rows, Kokkos::AUTO),
-                KOKKOS_LAMBDA(const TeamMem &tm) {
-                    const int i = my_rank + tm.league_rank() * n_ranks;
+        int p_ok = 1;
+        try {
+            if(n_ranks > 1) {
+                Kokkos::parallel_for("ml_cf_kdk_zero_pack",
+                    Kokkos::RangePolicy<MlCfExecSpace>(0, n_all * stride),
+                    KOKKOS_LAMBDA(const int idx) {d_pack(idx) = 0.0;});
+            }
+            if(n_loc_rows > 0) {
+                Kokkos::parallel_for("ml_cf_kdk_pair", TeamPol(n_loc_rows, Kokkos::AUTO),
+                    KOKKOS_LAMBDA(const TeamMem &tm) {
+                        const int i = my_rank + tm.league_rank() * n_ranks;
                     const MlCfMemberState mi = d_mem(i);
                     const double xi = d_pos(i, 0), yi = d_pos(i, 1), zi = d_pos(i, 2);
                     const double vxi = d_vel(i, 0), vyi = d_vel(i, 1), vzi = d_vel(i, 2);
@@ -2156,31 +2211,49 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     });
                 });
         }
+            if(n_ranks > 1) {
+                const auto d_sub = Kokkos::subview(d_pack, std::make_pair(0, n_all * stride));
+                const auto h_sub = Kokkos::subview(h_pack, std::make_pair(0, n_all * stride));
+                Kokkos::deep_copy(h_sub, d_sub);
+            } else {
+                Kokkos::fence();
+            }
+        } catch(...) {
+            p_ok = 0;
+        }
+        if(!all_ok_vote(p_ok)) {return false;}
         if(n_ranks > 1) {
             const auto d_sub = Kokkos::subview(d_pack, std::make_pair(0, n_all * stride));
             const auto h_sub = Kokkos::subview(h_pack, std::make_pair(0, n_all * stride));
-            Kokkos::deep_copy(h_sub, d_sub);
             MPI_Allreduce(MPI_IN_PLACE, h_sub.data(), n_all * stride, MPI_DOUBLE, MPI_SUM, comm);
-            Kokkos::deep_copy(d_sub, h_sub);
-            if(subtract_to_ext) {
-                Kokkos::parallel_for("ml_cf_kdk_unpack_ext", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-                    KOKKOS_LAMBDA(const int i) {
-                        d_aext(i, 0)   = d_pack(i * 9 + 0); d_aext(i, 1) = d_pack(i * 9 + 1); d_aext(i, 2) = d_pack(i * 9 + 2);
-                        d_acc(i, 0)    = d_pack(i * 9 + 3); d_acc(i, 1)  = d_pack(i * 9 + 4); d_acc(i, 2)  = d_pack(i * 9 + 5);
-                        d_du_rate(i)   = d_pack(i * 9 + 6);
-                        d_drho_rate(i) = d_pack(i * 9 + 7);
-                        if(d_pack(i * 9 + 8) > 0.0) {d_fail(i) = 1;}
-                    });
-            } else {
-                Kokkos::parallel_for("ml_cf_kdk_unpack_step", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-                    KOKKOS_LAMBDA(const int i) {
-                        d_acc(i, 0)    = d_pack(i * 6 + 0); d_acc(i, 1) = d_pack(i * 6 + 1); d_acc(i, 2) = d_pack(i * 6 + 2);
-                        d_du_rate(i)   = d_pack(i * 6 + 3);
-                        d_drho_rate(i) = d_pack(i * 6 + 4);
-                        if(d_pack(i * 6 + 5) > 0.0) {d_fail(i) = 1;}
-                    });
+            int pu_ok = 1;
+            try {
+                Kokkos::deep_copy(d_sub, h_sub);
+                if(subtract_to_ext) {
+                    Kokkos::parallel_for("ml_cf_kdk_unpack_ext", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+                        KOKKOS_LAMBDA(const int i) {
+                            d_aext(i, 0)   = d_pack(i * 9 + 0); d_aext(i, 1) = d_pack(i * 9 + 1); d_aext(i, 2) = d_pack(i * 9 + 2);
+                            d_acc(i, 0)    = d_pack(i * 9 + 3); d_acc(i, 1)  = d_pack(i * 9 + 4); d_acc(i, 2)  = d_pack(i * 9 + 5);
+                            d_du_rate(i)   = d_pack(i * 9 + 6);
+                            d_drho_rate(i) = d_pack(i * 9 + 7);
+                            if(d_pack(i * 9 + 8) > 0.0) {d_fail(i) = 1;}
+                        });
+                } else {
+                    Kokkos::parallel_for("ml_cf_kdk_unpack_step", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+                        KOKKOS_LAMBDA(const int i) {
+                            d_acc(i, 0)    = d_pack(i * 6 + 0); d_acc(i, 1) = d_pack(i * 6 + 1); d_acc(i, 2) = d_pack(i * 6 + 2);
+                            d_du_rate(i)   = d_pack(i * 6 + 3);
+                            d_drho_rate(i) = d_pack(i * 6 + 4);
+                            if(d_pack(i * 6 + 5) > 0.0) {d_fail(i) = 1;}
+                        });
+                }
+                Kokkos::fence();
+            } catch(...) {
+                pu_ok = 0;
             }
+            if(!all_ok_vote(pu_ok)) {return false;}
         }
+        return true;
     };
 
     /* 2nd-order time-centered Heun-KDK substepper with symmetric Strang-split 2nd-order L-stable
@@ -2197,19 +2270,25 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
         const auto h_r_sub   = Kokkos::subview(ws.h_kdk_rho,std::make_pair(0, n_all));
         const auto d_duc_sub = Kokkos::subview(d_duc,       std::make_pair(0, n_all));
         const auto h_duc_sub = Kokkos::subview(ws.h_duc,    std::make_pair(0, n_all));
-        Kokkos::deep_copy(h_u_sub, d_u_sub);
-        Kokkos::deep_copy(h_r_sub, d_r_sub);
+        int c_ok_loc = 1;
+        try {
+            Kokkos::deep_copy(h_u_sub, d_u_sub);
+            Kokkos::deep_copy(h_r_sub, d_r_sub);
+        } catch(...) {
+            c_ok_loc = 0;
+        }
         const int nlg = (int)cool_pidx.size();
         const double dt_half = 0.5 * dt_cool;
-        for(int g = 0; g < nlg; g++) {
-            const int si = cool_si[(size_t)g];
-            cool_u_in[(size_t)g]    = std::max(u_min, h_u_sub(si));
-            cool_rho_in[(size_t)g]  = std::max(1.0e-30, h_r_sub(si));
-            cool_dt_in[(size_t)g]   = dt_cool;
-            cool_dt_half[(size_t)g] = dt_half;
+        if(c_ok_loc) {
+            for(int g = 0; g < nlg; g++) {
+                const int si = cool_si[(size_t)g];
+                cool_u_in[(size_t)g]    = std::max(u_min, h_u_sub(si));
+                cool_rho_in[(size_t)g]  = std::max(1.0e-30, h_r_sub(si));
+                cool_dt_in[(size_t)g]   = dt_cool;
+                cool_dt_half[(size_t)g] = dt_half;
+            }
         }
-        int c_ok_loc = 1;
-        if(nlg > 0) {
+        if(c_ok_loc && nlg > 0) {
             /* 2nd-order L-stable log-Richardson implicit cooling built on native DoCooling:
              * 1 full step B(u0, dt) -> u1 AND 2 half steps B(B(u0, dt/2), dt/2) -> u2. */
             if(!ml_cooling_eval_exact_batch(nlg, cool_pidx.data(),
@@ -2278,9 +2357,14 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                 h_duc_sub(i)            = 0.0;
             }
         }
-        Kokkos::deep_copy(d_u_sub,   h_u_sub);
-        Kokkos::deep_copy(d_duc_sub, h_duc_sub);
-        return true;
+        int cu_ok = 1;
+        try {
+            Kokkos::deep_copy(d_u_sub,   h_u_sub);
+            Kokkos::deep_copy(d_duc_sub, h_duc_sub);
+        } catch(...) {
+            cu_ok = 0;
+        }
+        return all_ok_vote(cu_ok);
 #else
         (void)dt_cool;
         return true;
@@ -2292,80 +2376,94 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     if(use_substep_cool) {
         if(!apply_substep_cooling(0.5 * hdt)) {return false;}
     }
-    compute_internal_accel(true);
+    if(!compute_internal_accel(true)) {return false;}
     for(int s = 0; s < n_sub; s++) {
         const double t_s     = (double)(s + 1) * hdt;
         const double dcom_s0 = meta.v_com[0] * t_s + 0.5 * meta.a_com[0] * t_s * t_s;
         const double dcom_s1 = meta.v_com[1] * t_s + 0.5 * meta.a_com[1] * t_s * t_s;
         const double dcom_s2 = meta.v_com[2] * t_s + 0.5 * meta.a_com[2] * t_s * t_s;
-        Kokkos::parallel_for("ml_cf_kdk_drift_pred", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-            KOKKOS_LAMBDA(const int i) {
-                const MlCfMemberState mi = d_mem(i);
-                for(int d = 0; d < 3; d++) {
-                    const double vh  = d_vel(i, d) + 0.5 * hdt * d_acc(i, d);
-                    d_vel_half(i, d) = vh;
-                    d_pos(i, d)     += hdt * vh;
-                    d_vel(i, d)      = vh + 0.5 * hdt * d_acc(i, d);
-                }
-                double dx_s = (d_pos(i, 0) - mi.x[0]) - dcom_s0;
-                double dy_s = (d_pos(i, 1) - mi.x[1]) - dcom_s1;
-                double dz_s = (d_pos(i, 2) - mi.x[2]) - dcom_s2;
-                ml_cf_wrap_delta(dx_s, dy_s, dz_s, bx, by, bz);
-                if(!isfinite(dx_s) || !isfinite(dy_s) || !isfinite(dz_s) ||
-                   (dx_s*dx_s + dy_s*dy_s + dz_s*dz_s > max_disp2)) {
-                    d_fail(i) = 1;
-                }
-                if(mi.is_gas) {
-                    const double u0   = d_u(i);
-                    const double rho0 = d_rho(i);
-                    const double du0  = d_du_rate(i);
-                    const double dr0  = d_drho_rate(i);
-                    d_u_save(i)    = u0;
-                    d_rho_save(i)  = rho0;
-                    d_du_prev(i)   = du0;
-                    d_drho_prev(i) = dr0;
-                    const bool is_b_target = (apply_bndry_hyd != 0) && (!use_bndry_subset || (mi.is_bndry != 0));
-                    const double lim = 0.5 * u0 / hdt;
-                    const double du_cool_sub = use_substep_cool ? 0.0 : (d_duc(i) / (double)n_sub);
-                    const double du_b_i = is_b_target ? dub_ext : 0.0;
-                    /* Enforce native hydro_toplevel.cc:259 PdV cutoff when kernel radius >= 0.99*MaxKernelRadius */
-                    const bool hit_hmax_p = (mi.h_kern_max > 0.0 && d_mfm_B(i, 7) >= 0.99 * mi.h_kern_max);
-                    const double du_hyd_p = hit_hmax_p ? 0.0 : (ml_cf_clamp(du0, -lim, lim) + du_b_i);
-                    d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * du_hyd_p + du_cool_sub);
-                    /* d_drho_rate holds exact MFM log-density rate d(ln rho)/dt (rho0 * exp(dlnr*hdt))!
-                     * Never silently clamp away an unstable substep: flag d_fail(i) so caller refines/rejects! */
-                    const double dln_r_raw = dr0 * hdt;
-                    if(!isfinite(dln_r_raw) || fabs(dln_r_raw) > 0.25 || !isfinite(du0)) {d_fail(i) = 1;}
-                    const double dln_r = ml_cf_clamp(dln_r_raw, -0.25, 0.25);
-                    d_rho(i) = ml_cf_fmax(1.0e-30, rho0 * exp(dln_r));
-                }
-            });
-        compute_internal_accel(false);
-        Kokkos::parallel_for("ml_cf_kdk_kick_corr", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-            KOKKOS_LAMBDA(const int i) {
-                const MlCfMemberState mi = d_mem(i);
-                for(int d = 0; d < 3; d++) {
-                    d_vel(i, d) = d_vel_half(i, d) + 0.5 * hdt * d_acc(i, d);
-                }
-                if(mi.is_gas) {
-                    const double u0      = d_u_save(i);
-                    const double rho0    = d_rho_save(i);
-                    const double du_mid  = 0.5 * (d_du_prev(i) + d_du_rate(i));
-                    /* Exact 2nd-order trapezoidal log-density rate average: 0.5*(dlnr(t0) + dlnr(t1))! */
-                    const double dlnr_m  = 0.5 * (d_drho_prev(i) + d_drho_rate(i));
-                    const bool is_b_target = (apply_bndry_hyd != 0) && (!use_bndry_subset || (mi.is_bndry != 0));
-                    const double lim = 0.5 * u0 / hdt;
-                    const double du_cool_sub = use_substep_cool ? 0.0 : (d_duc(i) / (double)n_sub);
-                    const double du_b_i = is_b_target ? dub_ext : 0.0;
-                    const bool hit_hmax_c = (mi.h_kern_max > 0.0 && d_mfm_B(i, 7) >= 0.99 * mi.h_kern_max);
-                    const double du_hyd_c = hit_hmax_c ? 0.0 : (ml_cf_clamp(du_mid, -lim, lim) + du_b_i);
-                    d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * du_hyd_c + du_cool_sub);
-                    const double dln_r_raw = dlnr_m * hdt;
-                    if(!isfinite(dln_r_raw) || fabs(dln_r_raw) > 0.25 || !isfinite(du_mid)) {d_fail(i) = 1;}
-                    const double dln_r = ml_cf_clamp(dln_r_raw, -0.25, 0.25);
-                    d_rho(i) = ml_cf_fmax(1.0e-30, rho0 * exp(dln_r));
-                }
-            });
+        int dp_ok = 1;
+        try {
+            Kokkos::parallel_for("ml_cf_kdk_drift_pred", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+                KOKKOS_LAMBDA(const int i) {
+                    const MlCfMemberState mi = d_mem(i);
+                    for(int d = 0; d < 3; d++) {
+                        const double vh  = d_vel(i, d) + 0.5 * hdt * d_acc(i, d);
+                        d_vel_half(i, d) = vh;
+                        d_pos(i, d)     += hdt * vh;
+                        d_vel(i, d)      = vh + 0.5 * hdt * d_acc(i, d);
+                    }
+                    double dx_s = (d_pos(i, 0) - mi.x[0]) - dcom_s0;
+                    double dy_s = (d_pos(i, 1) - mi.x[1]) - dcom_s1;
+                    double dz_s = (d_pos(i, 2) - mi.x[2]) - dcom_s2;
+                    ml_cf_wrap_delta(dx_s, dy_s, dz_s, bx, by, bz);
+                    if(!isfinite(dx_s) || !isfinite(dy_s) || !isfinite(dz_s) ||
+                       (dx_s*dx_s + dy_s*dy_s + dz_s*dz_s > max_disp2)) {
+                        d_fail(i) = 1;
+                    }
+                    if(mi.is_gas) {
+                        const double u0   = d_u(i);
+                        const double rho0 = d_rho(i);
+                        const double du0  = d_du_rate(i);
+                        const double dr0  = d_drho_rate(i);
+                        d_u_save(i)    = u0;
+                        d_rho_save(i)  = rho0;
+                        d_du_prev(i)   = du0;
+                        d_drho_prev(i) = dr0;
+                        const bool is_b_target = (apply_bndry_hyd != 0) && (!use_bndry_subset || (mi.is_bndry != 0));
+                        const double lim = 0.5 * u0 / hdt;
+                        const double du_cool_sub = use_substep_cool ? 0.0 : (d_duc(i) / (double)n_sub);
+                        const double du_b_i = is_b_target ? dub_ext : 0.0;
+                        /* Enforce native hydro_toplevel.cc:259 PdV cutoff when kernel radius >= 0.99*MaxKernelRadius */
+                        const bool hit_hmax_p = (mi.h_kern_max > 0.0 && d_mfm_B(i, 7) >= 0.99 * mi.h_kern_max);
+                        const double du_hyd_p = hit_hmax_p ? 0.0 : (ml_cf_clamp(du0, -lim, lim) + du_b_i);
+                        d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * du_hyd_p + du_cool_sub);
+                        /* d_drho_rate holds exact MFM log-density rate d(ln rho)/dt (rho0 * exp(dlnr*hdt))!
+                         * Never silently clamp away an unstable substep: flag d_fail(i) so caller refines/rejects! */
+                        const double dln_r_raw = dr0 * hdt;
+                        if(!isfinite(dln_r_raw) || fabs(dln_r_raw) > 0.25 || !isfinite(du0)) {d_fail(i) = 1;}
+                        const double dln_r = ml_cf_clamp(dln_r_raw, -0.25, 0.25);
+                        d_rho(i) = ml_cf_fmax(1.0e-30, rho0 * exp(dln_r));
+                    }
+                });
+            Kokkos::fence();
+        } catch(...) {
+            dp_ok = 0;
+        }
+        if(!all_ok_vote(dp_ok)) {return false;}
+        if(!compute_internal_accel(false)) {return false;}
+        int kc_ok = 1;
+        try {
+            Kokkos::parallel_for("ml_cf_kdk_kick_corr", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+                KOKKOS_LAMBDA(const int i) {
+                    const MlCfMemberState mi = d_mem(i);
+                    for(int d = 0; d < 3; d++) {
+                        d_vel(i, d) = d_vel_half(i, d) + 0.5 * hdt * d_acc(i, d);
+                    }
+                    if(mi.is_gas) {
+                        const double u0      = d_u_save(i);
+                        const double rho0    = d_rho_save(i);
+                        const double du_mid  = 0.5 * (d_du_prev(i) + d_du_rate(i));
+                        /* Exact 2nd-order trapezoidal log-density rate average: 0.5*(dlnr(t0) + dlnr(t1))! */
+                        const double dlnr_m  = 0.5 * (d_drho_prev(i) + d_drho_rate(i));
+                        const bool is_b_target = (apply_bndry_hyd != 0) && (!use_bndry_subset || (mi.is_bndry != 0));
+                        const double lim = 0.5 * u0 / hdt;
+                        const double du_cool_sub = use_substep_cool ? 0.0 : (d_duc(i) / (double)n_sub);
+                        const double du_b_i = is_b_target ? dub_ext : 0.0;
+                        const bool hit_hmax_c = (mi.h_kern_max > 0.0 && d_mfm_B(i, 7) >= 0.99 * mi.h_kern_max);
+                        const double du_hyd_c = hit_hmax_c ? 0.0 : (ml_cf_clamp(du_mid, -lim, lim) + du_b_i);
+                        d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * du_hyd_c + du_cool_sub);
+                        const double dln_r_raw = dlnr_m * hdt;
+                        if(!isfinite(dln_r_raw) || fabs(dln_r_raw) > 0.25 || !isfinite(du_mid)) {d_fail(i) = 1;}
+                        const double dln_r = ml_cf_clamp(dln_r_raw, -0.25, 0.25);
+                        d_rho(i) = ml_cf_fmax(1.0e-30, rho0 * exp(dln_r));
+                    }
+                });
+            Kokkos::fence();
+        } catch(...) {
+            kc_ok = 0;
+        }
+        if(!all_ok_vote(kc_ok)) {return false;}
         /* Closing Strang cooling half-step for substep s (preserved as separate half-call!). */
         if(use_substep_cool) {
             if(!apply_substep_cooling(0.5 * hdt)) {return false;}
@@ -2378,7 +2476,7 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                 if(!apply_substep_cooling(0.5 * hdt)) {return false;}
             }
             if(has_gas_pocket) {
-                compute_internal_accel(false);
+                if(!compute_internal_accel(false)) {return false;}
             }
         }
     }
@@ -2386,38 +2484,41 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     const double dcom0 = meta.v_com[0] * dt_w + 0.5 * meta.a_com[0] * dt_w * dt_w;
     const double dcom1 = meta.v_com[1] * dt_w + 0.5 * meta.a_com[1] * dt_w * dt_w;
     const double dcom2 = meta.v_com[2] * dt_w + 0.5 * meta.a_com[2] * dt_w * dt_w;
-    Kokkos::parallel_for("ml_cf_kdk_pack", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-        KOKKOS_LAMBDA(const int i) {
-            const MlCfMemberState mi = d_mem(i);
-            MlCfMemberOut o{};
-            for(int d = 0; d < 3; d++) {
-                o.x1[d] = d_pos(i, d);
-                o.v1[d] = d_vel(i, d);
-            }
-            const double du_cool = d_duc(i);
-            const double u_final = mi.is_gas ? ml_cf_fmax(u_min, d_u(i)) : 0.0;
-            o.u1             = u_final;
-            o.rho1           = d_rho(i);
-            o.du_cool_signed = du_cool;
-            /* Galilean-invariant moving-frame internal displacement gate (invariant under uniform V_boost) */
-            double dx = (o.x1[0] - mi.x[0]) - dcom0;
-            double dy = (o.x1[1] - mi.x[1]) - dcom1;
-            double dz = (o.x1[2] - mi.x[2]) - dcom2;
-            ml_cf_wrap_delta(dx, dy, dz, bx, by, bz);
-            const double disp2 = dx*dx + dy*dy + dz*dz;
-            o.ok = (d_fail(i) == 0 &&
-                    isfinite(o.x1[0]) && isfinite(o.x1[1]) && isfinite(o.x1[2]) &&
-                    isfinite(o.v1[0]) && isfinite(o.v1[1]) && isfinite(o.v1[2]) &&
-                    isfinite(o.u1) && isfinite(o.rho1) && (disp2 <= max_disp * max_disp)) ? 1 : 0;
-            d_out(i) = o;
-        });
-
     int loc_any_fail = 0;
-    Kokkos::parallel_reduce("ml_cf_kdk_fail_chk", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
-        KOKKOS_LAMBDA(const int i, int &mx) {
-            const int f = (d_fail(i) != 0) ? 1 : 0;
-            if(f > mx) {mx = f;}
-        }, Kokkos::Max<int>(loc_any_fail));
+    try {
+        Kokkos::parallel_for("ml_cf_kdk_pack", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+            KOKKOS_LAMBDA(const int i) {
+                const MlCfMemberState mi = d_mem(i);
+                MlCfMemberOut o{};
+                for(int d = 0; d < 3; d++) {
+                    o.x1[d] = d_pos(i, d);
+                    o.v1[d] = d_vel(i, d);
+                }
+                const double du_cool = d_duc(i);
+                const double u_final = mi.is_gas ? ml_cf_fmax(u_min, d_u(i)) : 0.0;
+                o.u1             = u_final;
+                o.rho1           = d_rho(i);
+                o.du_cool_signed = du_cool;
+                /* Galilean-invariant moving-frame internal displacement gate (invariant under uniform V_boost) */
+                double dx = (o.x1[0] - mi.x[0]) - dcom0;
+                double dy = (o.x1[1] - mi.x[1]) - dcom1;
+                double dz = (o.x1[2] - mi.x[2]) - dcom2;
+                ml_cf_wrap_delta(dx, dy, dz, bx, by, bz);
+                const double disp2 = dx*dx + dy*dy + dz*dz;
+                o.ok = (d_fail(i) == 0 &&
+                        isfinite(o.x1[0]) && isfinite(o.x1[1]) && isfinite(o.x1[2]) &&
+                        isfinite(o.v1[0]) && isfinite(o.v1[1]) && isfinite(o.v1[2]) &&
+                        isfinite(o.u1) && isfinite(o.rho1) && (disp2 <= max_disp * max_disp)) ? 1 : 0;
+                d_out(i) = o;
+            });
+        Kokkos::parallel_reduce("ml_cf_kdk_fail_chk", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+            KOKKOS_LAMBDA(const int i, int &mx) {
+                const int f = (d_fail(i) != 0) ? 1 : 0;
+                if(f > mx) {mx = f;}
+            }, Kokkos::Max<int>(loc_any_fail));
+    } catch(...) {
+        loc_any_fail = 1;
+    }
     int glob_any_fail = loc_any_fail;
     if(comm != MPI_COMM_NULL && n_ranks > 1) {
         MPI_Allreduce(&loc_any_fail, &glob_any_fail, 1, MPI_INT, MPI_MAX, comm);
@@ -2619,10 +2720,20 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
         MPI_Allreduce(&c2f_loc, &c2f_any, 1, MPI_INT, MPI_LOR, comm);
     }
     if(c2f_any != 0) {return false;}
-    Kokkos::deep_copy(ws.d_mem,    h_mem);
-    Kokkos::deep_copy(ws.d_r0_rel, h_r0);
-    Kokkos::deep_copy(ws.d_r1_rel, h_r1);
-    Kokkos::deep_copy(d_h1,        h_h1);
+    int wk_up_ok = 1;
+    try {
+        Kokkos::deep_copy(ws.d_mem,    h_mem);
+        Kokkos::deep_copy(ws.d_r0_rel, h_r0);
+        Kokkos::deep_copy(ws.d_r1_rel, h_r1);
+        Kokkos::deep_copy(d_h1,        h_h1);
+    } catch(...) {
+        wk_up_ok = 0;
+    }
+    int wk_up_all = wk_up_ok;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&wk_up_ok, &wk_up_all, 1, MPI_INT, MPI_LAND, comm);
+    }
+    if(!wk_up_all) {return false;}
 
     /* Exact opening self-gravity hash (hoists & reuses O(M^2) opening wp0 + ag_int0 across all
      * proposal retries & Mode 2 1x/2x/4x refinements; remaining endpoint sweep is O(M^2) capped at
@@ -2673,8 +2784,10 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
     WTAcc wt_loc{0.0, {0.0, 0.0, 0.0}};
 
     const int n_loc_rows = (n > my_rank) ? ((n - my_rank + n_ranks - 1) / n_ranks) : 0;
+    int wk_red_ok = 1;
     if(n_loc_rows > 0) {
-    Kokkos::parallel_reduce("ml_cf_grav_work_exact", TeamPol(n_loc_rows, Kokkos::AUTO),
+      try {
+        Kokkos::parallel_reduce("ml_cf_grav_work_exact", TeamPol(n_loc_rows, Kokkos::AUTO),
         KOKKOS_LAMBDA(const TeamMem &tm, WTAcc &wt_acc) {
             const int i = my_rank + tm.league_rank() * n_ranks;
             const MlCfMemberState mi = d_mem_e(i);
@@ -2812,6 +2925,17 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                 wt_acc.dL[2] += dLz;
             });
         }, wt_loc);
+      } catch(...) {
+        wk_red_ok = 0;
+      }
+    }
+    int wk_red_all = wk_red_ok;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&wk_red_ok, &wk_red_all, 1, MPI_INT, MPI_LAND, comm);
+    }
+    if(!wk_red_all) {
+        if(!use_open_cache) {ws.open_cache_valid = false;}
+        return false;
     }
     if(!use_open_cache) {
         ws.open_cache_n      = n;
@@ -3680,8 +3804,17 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
         }
         if(!kdk_ok) {return false;}
     } else {
-        /* Compute complete-radius SO(3)-invariant neighbor summaries on GPU */
-        ml_cf_compute_ngb_summaries_dev(g_cf_ctx.ws, n_all, gp, meta);
+        /* Compute complete-radius SO(3)-invariant neighbor summaries on GPU (collectively guarded!) */
+        int ngb_ok = 1;
+        try {
+            ml_cf_compute_ngb_summaries_dev(g_cf_ctx.ws, n_all, gp, meta);
+            Kokkos::fence();
+        } catch(...) {
+            ngb_ok = 0;
+        }
+        int ngb_all = 0;
+        MPI_Allreduce(&ngb_ok, &ngb_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!ngb_all) {return false;}
         const MlCfScales sc = ml_cf_compute_scales(all_mem, meta);
 
         MlModelLease l_kin{}, l_th{};
@@ -3722,15 +3855,31 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
         }
 
         MlArchSpec dummy_arch{};
-        ml_cf_propose_o1_gpu_dev(g_cf_ctx.ws, n_all, meta, sc, dt_w,
-                                 use_kin, use_kin ? l_kin.arch : dummy_arch, use_kin ? l_kin.dev_params : nullptr, na_kin,
-                                 use_th,  use_th  ? l_th.arch  : dummy_arch, use_th  ? l_th.dev_params  : nullptr, na_th);
-        Kokkos::fence();
+        int o1_ok = 1;
+        try {
+            ml_cf_propose_o1_gpu_dev(g_cf_ctx.ws, n_all, meta, sc, dt_w,
+                                     use_kin, use_kin ? l_kin.arch : dummy_arch, use_kin ? l_kin.dev_params : nullptr, na_kin,
+                                     use_th,  use_th  ? l_th.arch  : dummy_arch, use_th  ? l_th.dev_params  : nullptr, na_th);
+            Kokkos::fence();
+        } catch(...) {
+            o1_ok = 0;
+        }
         if(l_kin.active) {(void)ml_engine_release_lease_raw(l_kin, &fg_exec);}
         if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  &fg_exec);}
+        int o1_all = 0;
+        MPI_Allreduce(&o1_ok, &o1_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!o1_all) {return false;}
     }
 
-    Kokkos::deep_copy(g_cf_ctx.ws.h_out, g_cf_ctx.ws.d_out);
+    int rd_ok = 1;
+    try {
+        Kokkos::deep_copy(g_cf_ctx.ws.h_out, g_cf_ctx.ws.d_out);
+    } catch(...) {
+        rd_ok = 0;
+    }
+    int rd_all = 0;
+    MPI_Allreduce(&rd_ok, &rd_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!rd_all) {return false;}
     std::vector<MlCfMemberOut> &all_out = g_cf_ctx.ws.h_all_out;
     for(int i = 0; i < n_all; i++) {all_out[(size_t)i] = g_cf_ctx.ws.h_out(i);}
 
