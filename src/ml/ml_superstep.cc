@@ -828,13 +828,13 @@ bool ss_refresh_forces_for_cf_reconcile(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     auto run_fresh_grav = [&]() {
-#ifndef SELFGRAVITY_OFF
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
         g_ss_ctx.force_fresh_walk = 1;
+        g_ss_ctx.skip_gravtree_rearrange = 1;
         compute_grav_accelerations();
+        g_ss_ctx.skip_gravtree_rearrange = 0;
         g_ss_ctx.force_fresh_walk = 0;
-#endif
     };
     ml_ss_mp_coord::g_cf_grav_rerun_needed = 0;
     run_fresh_grav();
@@ -5486,45 +5486,119 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
     g_ss_region_ids[0] = ml_deploy_register_region("ss_core_0", op_use, 0, pol, ad);
     g_ss_ctx.region_id = g_ss_region_ids[0];
     if(!ml_ss_mp_coord::cf_register_deploy_regions(g_ml_superstep_mode_param)) {return false;}
-    static bool s_cf_restart_adv = false;
+    struct SsRestartDrainState {
+        bool cf_adv     = false;
+        bool prim_open  = false;
+        bool prim_modeb = false;
+    };
+    static SsRestartDrainState s_restart_drain_st;
     ml_deploy_register_before_restart_hook(
-        /* Phase 1 (pre-drain): drain non-Engine-2 classical CoreFlow pockets; defer Mode 1 pockets
-         * to Engine 2's LIFO ml_deploy_emergency_abort_all() so post-drain runs on final restored state. */
+        /* Phase 1 (pre-drain): capture open Primary recovery metadata and prepare its moving-anchor
+         * elapsed trajectory BEFORE Engine 2 LIFO rollback; also drain classical CoreFlow pockets
+         * while deferring Mode 1 pockets to Engine 2's LIFO ml_deploy_emergency_abort_all(). */
         [](MPI_Comm, void *ctx) -> bool {
-            *static_cast<bool *>(ctx) = ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(
+            SsRestartDrainState &st = *static_cast<SsRestartDrainState *>(ctx);
+            st = SsRestartDrainState{};
+            st.prim_open  = (g_ss_ctx.window_open != 0);
+            st.prim_modeb = (g_ss_ctx.window_is_modeb != 0 || g_ss_modeb_active != 0);
+            if(st.prim_open) {
+                g_ss_ctx.staged_dp_close_valid = 0;
+                if(!ss_prepare_recovery_anchor_traj_collective()) {
+                    st = SsRestartDrainState{};
+                    return false;
+                }
+            }
+            st.cf_adv = ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(
                 0ULL, /*is_topo=*/false, /*defer_mode1_to_deploy=*/true);
             return true;
         },
-        &s_cf_restart_adv,
+        &s_restart_drain_st,
         /* Phase 2 (post-drain): runs AFTER Engine 2 LIFO rollback of all remaining OPEN_WINDOW regions
-         * (including primary orbital + Mode 1 CoreFlow) and deferred-write replay, so elapsed recovery,
-         * native gravity + source-free hydro refresh, and boundary reconciliation operate on FINAL state! */
+         * (including Primary orbital + Mode 1 CoreFlow) and deferred-write replay, so Primary collective
+         * conservation projection, temporary mask teardown, CoreFlow elapsed recovery, native gravity +
+         * source-free hydro refresh, and boundary reconciliation ALL operate on FINAL pre-restart state! */
         [](MPI_Comm comm, void *ctx) -> bool {
-            bool &adv = *static_cast<bool *>(ctx);
-            if(ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:cf_restart_m1_recover")) {
-                adv = true;
+            SsRestartDrainState &st = *static_cast<SsRestartDrainState *>(ctx);
+            bool prim_adv = false;
+            if(st.prim_open) {
+                if(!ss_project_recovered_state_collective(st.prim_modeb)) {
+                    st = SsRestartDrainState{};
+                    return false;
+                }
+                ss_clear_modeb_mask(&g_ss_ctx);
+                g_ss_ctx.pending_modeb_e2_close       = 0;
+                g_ss_ctx.pending_modeb_e2_refresh     = 0;
+                g_ss_ctx.e2_commit_point_of_no_return = 0;
+                g_ss_ctx.pending_recovery_unmask_grav = 0;
+                g_ss_ctx.pending_pre_grav_recovery_pair = 0;
+                g_ss_ctx.cross_cut_contact            = 0;
+                g_ss_ctx.has_opening_supp             = 0;
+                g_ss_ctx.has_closing_supp             = 0;
+                g_ss_ctx.has_closing_supp_global      = 0;
+                g_ss_ctx.cooling_suppressed_this_step = 0;
+                if(!g_ss_ctx.is_opening_suppressed.empty()) {
+                    std::fill(g_ss_ctx.is_opening_suppressed.begin(), g_ss_ctx.is_opening_suppressed.end(), 0u);
+                }
+                if(!g_ss_ctx.is_closing_suppressed.empty()) {
+                    std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
+                }
+                if(!g_ss_ctx.is_cooling_suppressed.empty()) {
+                    std::fill(g_ss_ctx.is_cooling_suppressed.begin(), g_ss_ctx.is_cooling_suppressed.end(), 0u);
+                }
+                g_ss_ctx.closing_keys_local.clear();
+                g_ss_ctx.closing_idx_local.clear();
+                g_ss_ctx.cooling_keys_local.clear();
+                g_ss_ctx.cooling_idx_local.clear();
+                g_ss_ctx.window_has_gas             = 0;
+                g_ss_ctx.window_continuous_gas_cut  = 0;
+                g_ss_ctx.window_rt_subhydro         = 0;
+                wakeup_sidecar_invalidate();
+                gpu_particles_arena_invalidate();
+                gpu_step_sidx_invalidate();
+                nlr_mode_b_sym_step_cache_invalidate();
+                reconstruct_timebins();
+                make_list_of_active_particles();
+                prim_adv = true;
             }
-            const int need_loc = (adv || ml_ss_mp_coord::cf_has_pending_bndry_reconcile()) ? 1 : 0;
+            {
+                int had_dp_loc = g_ss_ctx.carried_dp_idx.empty() ? 0 : 1, had_dp_any = 0;
+                MPI_Allreduce(&had_dp_loc, &had_dp_any, 1, MPI_INT, MPI_LOR, comm);
+                if(had_dp_any != 0) {
+                    ss_clear_carried_chord_dp();
+                    TreeReconstructFlag = 1;
+                }
+            }
+            if(ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:cf_restart_m1_recover")) {
+                st.cf_adv = true;
+            }
+            const int need_loc = (prim_adv || st.cf_adv || ml_ss_mp_coord::cf_has_pending_bndry_reconcile()) ? 1 : 0;
             int need_any = 0;
             MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, comm);
             if(need_any != 0) {
-                if(!ss_refresh_forces_for_cf_reconcile()) {return false;}
+                if(!ss_refresh_forces_for_cf_reconcile()) {
+                    st = SsRestartDrainState{};
+                    return false;
+                }
                 bool refresh_failed = false;
                 if(!ml_ss_mp_coord::cf_reconcile_all_pending_or_fail(refresh_failed)) {
                     (void)refresh_failed;
+                    st = SsRestartDrainState{};
                     return false;
                 }
                 for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
                     ml_ss_mp_coord::cf_clear_pocket_flags(&ml_ss_mp_coord::g_cf_pockets[r],
                                                           /*clear_closing=*/true, /*clear_cooling=*/true);
                 }
-                adv = false;
                 /* Propagate settlement failure to restart writer if any pending boundary flux remains! */
                 int rem_loc = ml_ss_mp_coord::cf_has_pending_bndry_reconcile() ? 1 : 0;
                 int rem_any = 0;
                 MPI_Allreduce(&rem_loc, &rem_any, 1, MPI_INT, MPI_LOR, comm);
-                if(rem_any != 0) {return false;}
+                if(rem_any != 0) {
+                    st = SsRestartDrainState{};
+                    return false;
+                }
             }
+            st = SsRestartDrainState{};
             return true;
         });
     ml_deploy_register_restart_blob_hooks(

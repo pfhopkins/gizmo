@@ -4574,13 +4574,19 @@ static bool cf_check_and_interrupt_gas_pockets_density(bool is_post_density,
                                                        bool trials_complete)
 {
     if(!cf_has_open_gas_pocket()) {return false;}
+    bool local_trials_ok = trials_complete;
     std::vector<std::pair<int, double>> sorted_trials;
-    if(is_post_density && !trials.empty()) {
-        sorted_trials = trials;
-        std::sort(sorted_trials.begin(), sorted_trials.end(),
-                  [](const std::pair<int, double> &a, const std::pair<int, double> &b) {
-                      return a.first < b.first;
-                  });
+    if(is_post_density && local_trials_ok && !trials.empty()) {
+        try {
+            sorted_trials = trials;
+            std::sort(sorted_trials.begin(), sorted_trials.end(),
+                      [](const std::pair<int, double> &a, const std::pair<int, double> &b) {
+                          return a.first < b.first;
+                      });
+        } catch(...) {
+            sorted_trials.clear();
+            local_trials_ok = false;
+        }
     }
     auto lookup_trial_h = [&](int idx) -> double {
         if(!is_post_density || sorted_trials.empty()) {return 0.0;}
@@ -4615,7 +4621,7 @@ static bool cf_check_and_interrupt_gas_pockets_density(bool is_post_density,
         double glob_env[2] = {0.0, 0.0};
         MPI_Allreduce(loc_env, glob_env, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
-        int loc_contact = (is_post_density && !trials_complete) ? 1 : 0;
+        int loc_contact = (is_post_density && !local_trials_ok) ? 1 : 0;
         if(!loc_contact) {
             for(int j : ActiveParticleList) {
                 if(j < 0 || j >= NumPart || !(P[j].Mass > 0.0)) {continue;}
