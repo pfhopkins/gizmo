@@ -6699,7 +6699,10 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
                     return false;
                 }
                 ss_clear_modeb_mask(&g_ss_ctx);
-                if(g_ss_ctx.modeb_mask_fence_faulted) {
+                int mf_loc = g_ss_ctx.modeb_mask_fence_faulted ? 1 : 0, mf_any = 0;
+                MPI_Allreduce(&mf_loc, &mf_any, 1, MPI_INT, MPI_LOR, comm);
+                if(mf_any) {
+                    g_ss_ctx.modeb_mask_fence_faulted = 1;
                     st = SsRestartDrainState{};
                     return false;
                 }
