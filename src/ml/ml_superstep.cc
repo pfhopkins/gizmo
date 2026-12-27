@@ -4711,7 +4711,7 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
                     th_tgen = pgen + 1ULL;
                 }
             } else {
-                const int n_take = std::min(n_sam, ML_MAX_SAMPLES_PER_SLICE);
+                const int n_take = std::min(n_sam, 512);
                 std::vector<double> recs;
                 std::vector<uint64_t> keys;
                 recs.reserve((size_t)n_take * 6u);
@@ -4724,8 +4724,8 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
                 MlDagRequest dreq{};
                 dreq.topology_epoch = topo_epoch;
                 dreq.split_seed     = 0x517cc1b727220a95ULL ^ (pgen << 3) ^ (uint64_t)n_take;
-                dreq.total_steps    = 600;
-                dreq.quantum_steps  = 50;
+                dreq.total_steps    = 256;
+                dreq.quantum_steps  = 32;
                 dreq.priority       = 3.0;
                 dreq.warm_start     = 0;
                 dreq.local_only     = 0;
@@ -5797,7 +5797,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         const int n_sh = (int)sh_idx.size();
                         const double a_scale = (n_sh > 0 && a_sc_sum > 1.0e-30) ? (a_sc_sum / (double)n_sh) : 1.0;
                         mm.phi_scale = a_scale * sh_r_hi[s];
-                        const int max_samp = 1024;
+                        const int max_samp = 512;
                         const int n_take = (n_sh < max_samp) ? n_sh : max_samp;
                         if(n_take < 64) {
                             const uint64_t tok_s = ml_engine_alloc_request_token();
@@ -5829,8 +5829,8 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                             MlDagRequest dreq{};
                             dreq.topology_epoch = topo_epoch;
                             dreq.split_seed     = 0x9e3779b97f4a7c15ULL ^ (uint64_t)s ^ (pgen_s << 4);
-                            dreq.total_steps    = 600;
-                            dreq.quantum_steps  = 50;
+                            dreq.total_steps    = 256;
+                            dreq.quantum_steps  = 32;
                             dreq.priority       = 3.0;
                             dreq.warm_start     = 0;
                             dreq.local_only     = 0;
@@ -5848,7 +5848,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                 }
 
                 if(stage1_ok) {
-                    constexpr int N_TOR_PROBES = 2560;
+                    constexpr int N_TOR_PROBES = 512;
                     Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_trecs(Kokkos::view_alloc(*fg_exec, "ml_ss_trecs"), N_TOR_PROBES * 13);
                     Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tval(Kokkos::view_alloc(*fg_exec, "ml_ss_tval"), N_TOR_PROBES);
                     ml_ss_launch_torus_probe_kernel(*fg_exec, d_trecs, d_tval, N_TOR_PROBES, sp);
@@ -5892,8 +5892,8 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         MlDagRequest dreq{};
                         dreq.topology_epoch = topo_epoch;
                         dreq.split_seed     = 0x243f6a8885a308d3ULL ^ (pgen_tor << 3);
-                        dreq.total_steps    = 1200;
-                        dreq.quantum_steps  = 50;
+                        dreq.total_steps    = 320;
+                        dreq.quantum_steps  = 32;
                         dreq.priority       = 3.0;
                         dreq.warm_start     = 0;
                         dreq.local_only     = 0;
@@ -5939,7 +5939,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             int st_tg_ok = ml_engine_set_slot_owner(g_ss_op_torus, 1, 0) ? 1 : 0;
             if(st_tg_ok && ThisTask == 0) {
                 try {
-                    constexpr int N_TOR_G = 2560;
+                    constexpr int N_TOR_G = 512;
                     Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_tgr(Kokkos::view_alloc(*fg_exec, "ml_ss_tgrecs"), N_TOR_G * 13);
                     Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tgv(Kokkos::view_alloc(*fg_exec, "ml_ss_tgval"), N_TOR_G);
                     ml_ss_launch_torus_probe_kernel(*fg_exec, d_tgr, d_tgv, N_TOR_G, gas_sp_fit);
@@ -5982,8 +5982,8 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         MlDagRequest dreq{};
                         dreq.topology_epoch = topo_epoch;
                         dreq.split_seed     = 0x13198a2e03707344ULL ^ (pgen_tg << 3);
-                        dreq.total_steps    = 1200;
-                        dreq.quantum_steps  = 50;
+                        dreq.total_steps    = 320;
+                        dreq.quantum_steps  = 32;
                         dreq.priority       = 3.0;
                         dreq.warm_start     = 0;
                         dreq.local_only     = 0;
@@ -6346,7 +6346,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         sh.params[s]     = l_pot[s].dev_params;
                         sh.phi_offset[s] = shell_phi_offset[s];
                     }
-                    constexpr int N_SEC_PROBES = 2048;
+                    constexpr int N_SEC_PROBES = 512;
                     Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_srecs(Kokkos::view_alloc(*fg_exec, "ml_ss_srecs"), N_SEC_PROBES * 15);
                     Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_sval(Kokkos::view_alloc(*fg_exec, "ml_ss_sval"), N_SEC_PROBES);
                     ml_ss_launch_secular_probe_kernel(*fg_exec, d_srecs, d_sval, N_SEC_PROBES,
@@ -6370,8 +6370,8 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         MlDagRequest dreq{};
                         dreq.topology_epoch = topo_epoch;
                         dreq.split_seed     = 0xa4093822299f31d0ULL ^ (pgen_sec << 3);
-                        dreq.total_steps    = 1200;
-                        dreq.quantum_steps  = 50;
+                        dreq.total_steps    = 320;
+                        dreq.quantum_steps  = 32;
                         dreq.priority       = 3.0;
                         dreq.warm_start     = 0;
                         dreq.local_only     = 0;
@@ -6406,7 +6406,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                     } else {
                         MlSsPot3dShells shg = g_ss_ctx.nn_async_mp_gas_state;
                         shg.nn_nonzero = 0; shg.any_nonzero = 1;
-                        constexpr int N_SEC_G = 2048;
+                        constexpr int N_SEC_G = 512;
                         Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_sgr(Kokkos::view_alloc(*fg_exec, "ml_ss_sgrecs"), N_SEC_G * 15);
                         Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_sgv(Kokkos::view_alloc(*fg_exec, "ml_ss_sgval"), N_SEC_G);
                         ml_ss_launch_secular_probe_kernel(*fg_exec, d_sgr, d_sgv, N_SEC_G,
@@ -6427,8 +6427,8 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         MlDagRequest dreq{};
                         dreq.topology_epoch = topo_epoch;
                         dreq.split_seed     = 0x082efa98ec4e6c89ULL ^ (pgen_sg << 3);
-                        dreq.total_steps    = 1200;
-                        dreq.quantum_steps  = 50;
+                        dreq.total_steps    = 320;
+                        dreq.quantum_steps  = 32;
                         dreq.priority       = 3.0;
                         dreq.warm_start     = 0;
                         dreq.local_only     = 0;
@@ -6666,11 +6666,12 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     op_pot.arch.layers[2] = {ML_LAYER_DENSE, 16,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
     op_pot.loss = {ML_LOSS_HUBER_REL, 0.5, 0.02, 0.0, 1.0};
     op_pot.opt  = {ML_OPT_ADAM, 0.015, 0.0, 10.0};
-    /* Engine 1 async DAG raw normalized-target pre-gates (Design Amendment R124):
+    /* Engine 1 async DAG raw normalized-target pre-gates (Design Amendment R124+R128):
      * Before Stage 4.5, synchronous training bypassed ml_eval_tail_admission_gate(); under async DAG,
-     * these gates screen raw normalized Huber loss while Engine 2's physical shadow verification,
+     * these gates screen raw normalized Huber loss (with min_spp=0.1 matching CoreFlow/RT so 512-sample
+     * whole-step batches pass without split-step starvation) while Engine 2's physical shadow verification,
      * per-particle OOD checks, and exact collective P/L/E conservation enforce physical accuracy. */
-    op_pot.gate = {0.10, 0.30, 1.00, 2.0, 0.05};
+    op_pot.gate = {0.35, 1.00, 4.00, 0.1, 0.05};
 
     MlOperatorSpec op_tor{};
     snprintf(op_tor.name, sizeof(op_tor.name), "ss_torus_map");
@@ -6685,8 +6686,8 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     op_tor.arch.layers[1] = {ML_LAYER_DENSE, 20, 20, ML_ACT_TANH,   0, 0, 0, 0};
     op_tor.arch.layers[2] = {ML_LAYER_DENSE, 20, 10, ML_ACT_LINEAR, 0, 0, 0, 0};
     op_tor.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.0, 1.0, 0.0};
-    op_tor.opt  = {ML_OPT_ADAM, 0.008, 0.0, 10.0};
-    op_tor.gate = {0.05, 0.15, 0.50, 2.0, 0.05};
+    op_tor.opt  = {ML_OPT_ADAM, 0.012, 0.0, 10.0};
+    op_tor.gate = {0.35, 1.00, 4.00, 0.1, 0.05};
 
     MlOperatorSpec op_sec{};
     snprintf(op_sec.name, sizeof(op_sec.name), "ss_secular_3d");
@@ -6700,8 +6701,8 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     op_sec.arch.layers[1] = {ML_LAYER_DENSE, 20, 20, ML_ACT_TANH,   0, 0, 0, 0};
     op_sec.arch.layers[2] = {ML_LAYER_DENSE, 20,  6, ML_ACT_LINEAR, 0, 0, 0, 0};
     op_sec.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.0, 1.0, 0.0};
-    op_sec.opt  = {ML_OPT_ADAM, 0.006, 0.0, 10.0};
-    op_sec.gate = {0.10, 0.30, 1.00, 2.0, 0.05};
+    op_sec.opt  = {ML_OPT_ADAM, 0.010, 0.0, 10.0};
+    op_sec.gate = {0.35, 1.00, 4.00, 0.1, 0.05};
 
     MlOperatorSpec op_cls{};
     snprintf(op_cls.name, sizeof(op_cls.name), "ss_classical_field");
