@@ -474,16 +474,38 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
         comm, exec, d_mem, n_other_local, r0_bh, m_bh, G_const, h_bh, dt_w);
     const int n_sub_seg = M_grid / NSEG;
     const int n_alloc = std::max(1, n_other_local);
-    Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st("ml_ss_anc_st", n_alloc);
-    Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st_nxt("ml_ss_anc_st_nxt", n_alloc);
-    Kokkos::View<double[16],  Kokkos::DefaultExecutionSpace> d_seg_sum("ml_ss_anc_seg_sum");
-    Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_seg_sub("ml_ss_anc_seg_sub", n_sub_seg);
-    Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_seg_unr("ml_ss_anc_seg_unr");
-    Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_bad("ml_ss_anc_kdk_bad");
-    auto h_seg_sum = Kokkos::create_mirror_view(d_seg_sum);
-    auto h_seg_sub = Kokkos::create_mirror_view(d_seg_sub);
-    auto h_seg_unr = Kokkos::create_mirror_view(d_seg_unr);
-    auto h_bad     = Kokkos::create_mirror_view(d_bad);
+    Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st, d_st_nxt;
+    Kokkos::View<double[16],  Kokkos::DefaultExecutionSpace> d_seg_sum;
+    Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_seg_sub;
+    Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_seg_unr, d_bad;
+    Kokkos::View<double[16],  Kokkos::DefaultExecutionSpace>::HostMirror h_seg_sum;
+    Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>::HostMirror h_seg_sub;
+    Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>::HostMirror h_seg_unr, h_bad;
+    std::vector<double> all_sub_j, seg_sub_loc, seg_sub_glob;
+    int alloc_loc = 1;
+    try {
+        d_st       = Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace>("ml_ss_anc_st", n_alloc);
+        d_st_nxt   = Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace>("ml_ss_anc_st_nxt", n_alloc);
+        d_seg_sum  = Kokkos::View<double[16],  Kokkos::DefaultExecutionSpace>("ml_ss_anc_seg_sum");
+        d_seg_sub  = Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>("ml_ss_anc_seg_sub", n_sub_seg);
+        d_seg_unr  = Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>("ml_ss_anc_seg_unr");
+        d_bad      = Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>("ml_ss_anc_kdk_bad");
+        h_seg_sum  = Kokkos::create_mirror_view(d_seg_sum);
+        h_seg_sub  = Kokkos::create_mirror_view(d_seg_sub);
+        h_seg_unr  = Kokkos::create_mirror_view(d_seg_unr);
+        h_bad      = Kokkos::create_mirror_view(d_bad);
+        all_sub_j.assign((size_t)M_grid * 3u, 0.0);
+        seg_sub_loc.assign((size_t)n_sub_seg * 3u, 0.0);
+        seg_sub_glob.assign((size_t)n_sub_seg * 3u, 0.0);
+    } catch(...) {
+        alloc_loc = 0;
+    }
+    int alloc_all = 0;
+    MPI_Allreduce(&alloc_loc, &alloc_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!alloc_all) {
+        traj_out = MlSsAnchorTraj{};
+        return false;
+    }
 
     /* Initialize d_st from d_mem and compute exact initial self-excluded anchor acceleration g_bh(0) */
     Kokkos::deep_copy(exec, d_seg_sum, 0.0);
@@ -515,8 +537,6 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     double r_gimp_k[ML_SS_ANC_KNOTS][3] = {{0.0}};
     double dv_grav_max = 0.0;
     int any_unres_kdk = 0;
-    std::vector<double> all_sub_j((size_t)M_grid * 3u, 0.0);
-    std::vector<double> seg_sub_loc((size_t)n_sub_seg * 3u, 0.0), seg_sub_glob((size_t)n_sub_seg * 3u, 0.0);
     const double dt_seg = dt_w / (double)NSEG;
     const int n_iters = (max_picard > 0) ? std::max(max_picard, 12) : 12;
 

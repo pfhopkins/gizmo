@@ -5597,6 +5597,17 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
                     st = SsRestartDrainState{};
                     return false;
                 }
+                /* Retire any freshly carried boundary-reconciliation P[].dp AFTER final settlement
+                 * and strictly BEFORE restart(0) serializes P[], so post-restart tree updates cannot
+                 * double-apply impulses already folded into P[].Vel! */
+                {
+                    int post_dp_loc = g_ss_ctx.carried_dp_idx.empty() ? 0 : 1, post_dp_any = 0;
+                    MPI_Allreduce(&post_dp_loc, &post_dp_any, 1, MPI_INT, MPI_LOR, comm);
+                    if(post_dp_any != 0) {
+                        ss_clear_carried_chord_dp();
+                        TreeReconstructFlag = 1;
+                    }
+                }
             }
             st = SsRestartDrainState{};
             return true;
@@ -7250,38 +7261,50 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
         g_ss_ctx.rec_anc_reuse_open = 1;
         return true;
     }
-    if(!g_ss_ctx.fg_exec_ptr) {
-        g_ss_ctx.fg_exec_ptr = std::make_unique<Kokkos::DefaultExecutionSpace>();
+    int alloc_loc = 1;
+    int n_other = 0;
+    Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> d_mem;
+    try {
+        if(!g_ss_ctx.fg_exec_ptr) {
+            g_ss_ctx.fg_exec_ptr = std::make_unique<Kokkos::DefaultExecutionSpace>();
+        }
+        const Kokkos::DefaultExecutionSpace &exec = *g_ss_ctx.fg_exec_ptr;
+        std::vector<size_t> other_s;
+        other_s.reserve(g_ss_ctx.open_snaps_local.size());
+        for(size_t k = 0; k < g_ss_ctx.open_snaps_local.size(); k++) {
+            if(!g_ss_ctx.open_snaps_local[k].is_bh) {other_s.push_back(k);}
+        }
+        n_other = (int)other_s.size();
+        d_mem = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>("ml_ss_ranc_mem", std::max(1, n_other));
+        auto h_mem = Kokkos::create_mirror_view(d_mem);
+        for(int q = 0; q < n_other; q++) {
+            const MlSsMemberSnap &sn = g_ss_ctx.open_snaps_local[other_s[(size_t)q]];
+            const int i = sn.p_idx;
+            const double mi = (i >= 0 && i < NumPart) ? (double)P[i].Mass : 0.0;
+            const double hi = (i >= 0 && i < NumPart) ? (double)ForceSoftening_KernelRadius(i) : 0.0;
+            double dx = sn.pos[0] - g_ss_ctx.open_x_com[0];
+            double dy = sn.pos[1] - g_ss_ctx.open_x_com[1];
+            double dz = sn.pos[2] - g_ss_ctx.open_x_com[2];
+            ss_wrap_delta(dx, dy, dz);
+            h_mem(q, 0) = dx;
+            h_mem(q, 1) = dy;
+            h_mem(q, 2) = dz;
+            h_mem(q, 3) = sn.vel[0] - g_ss_ctx.open_v_com[0];
+            h_mem(q, 4) = sn.vel[1] - g_ss_ctx.open_v_com[1];
+            h_mem(q, 5) = sn.vel[2] - g_ss_ctx.open_v_com[2];
+            h_mem(q, 6) = mi;
+            h_mem(q, 7) = hi;
+            h_mem(q, 8) = sn.is_gas ? 1.0 : 0.0;
+        }
+        if(n_other > 0) {Kokkos::deep_copy(exec, d_mem, h_mem);}
+    } catch(...) {
+        alloc_loc = 0;
+        d_mem = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>();
     }
+    int alloc_all = 0;
+    MPI_Allreduce(&alloc_loc, &alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!alloc_all) {return false;}
     const Kokkos::DefaultExecutionSpace &exec = *g_ss_ctx.fg_exec_ptr;
-    std::vector<size_t> other_s;
-    other_s.reserve(g_ss_ctx.open_snaps_local.size());
-    for(size_t k = 0; k < g_ss_ctx.open_snaps_local.size(); k++) {
-        if(!g_ss_ctx.open_snaps_local[k].is_bh) {other_s.push_back(k);}
-    }
-    const int n_other = (int)other_s.size();
-    Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> d_mem("ml_ss_ranc_mem", std::max(1, n_other));
-    auto h_mem = Kokkos::create_mirror_view(d_mem);
-    for(int q = 0; q < n_other; q++) {
-        const MlSsMemberSnap &sn = g_ss_ctx.open_snaps_local[other_s[(size_t)q]];
-        const int i = sn.p_idx;
-        const double mi = (i >= 0 && i < NumPart) ? (double)P[i].Mass : 0.0;
-        const double hi = (i >= 0 && i < NumPart) ? (double)ForceSoftening_KernelRadius(i) : 0.0;
-        double dx = sn.pos[0] - g_ss_ctx.open_x_com[0];
-        double dy = sn.pos[1] - g_ss_ctx.open_x_com[1];
-        double dz = sn.pos[2] - g_ss_ctx.open_x_com[2];
-        ss_wrap_delta(dx, dy, dz);
-        h_mem(q, 0) = dx;
-        h_mem(q, 1) = dy;
-        h_mem(q, 2) = dz;
-        h_mem(q, 3) = sn.vel[0] - g_ss_ctx.open_v_com[0];
-        h_mem(q, 4) = sn.vel[1] - g_ss_ctx.open_v_com[1];
-        h_mem(q, 5) = sn.vel[2] - g_ss_ctx.open_v_com[2];
-        h_mem(q, 6) = mi;
-        h_mem(q, 7) = hi;
-        h_mem(q, 8) = sn.is_gas ? 1.0 : 0.0;
-    }
-    if(n_other > 0) {Kokkos::deep_copy(exec, d_mem, h_mem);}
     double rbh_dx = g_ss_ctx.open_anchor_pos0[0] - g_ss_ctx.open_x_com[0];
     double rbh_dy = g_ss_ctx.open_anchor_pos0[1] - g_ss_ctx.open_x_com[1];
     double rbh_dz = g_ss_ctx.open_anchor_pos0[2] - g_ss_ctx.open_x_com[2];

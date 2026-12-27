@@ -1484,57 +1484,67 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
                 }
             }
         }
-        if(!indices_unchanged) {
-            struct KeyHash {
-                size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
-            };
-            std::unordered_map<MlParticleKey, int, KeyHash> k2p;
-            k2p.reserve((size_t)NumPart + 16u);
-            for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
-            pc->member_indices.resize((size_t)n_local);
-            for(int k = 0; k < n_local; k++) {
-                auto it = k2p.find(keys[k]);
-                if(it == k2p.end()) {loc_restore_ok = false; break;}
-                pc->member_indices[(size_t)k] = it->second;
-            }
-        }
+        std::vector<int>    staged_idx;
         std::vector<int>    pre_tb;
         std::vector<double> pre_sfr, pre_sm, pre_sdm, pre_smd;
-        if(loc_restore_ok) {
-            pre_tb.resize((size_t)n_local, 0);
-            pre_sfr.resize((size_t)n_local, 0.0);
-            pre_sm.resize((size_t)n_local, 0.0);
-            pre_sdm.resize((size_t)n_local, 0.0);
-            pre_smd.resize((size_t)n_local, 0.0);
-            for(int k = 0; k < n_local; k++) {
-                const int i = pc->member_indices[(size_t)k];
-                pre_tb[(size_t)k] = (int)P[i].TimeBin;
+        ml_state::PreparedRestore prep{};
+        try {
+            if(!indices_unchanged) {
+                struct KeyHash {
+                    size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
+                };
+                std::unordered_map<MlParticleKey, int, KeyHash> k2p;
+                k2p.reserve((size_t)NumPart + 16u);
+                for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
+                staged_idx.resize((size_t)n_local);
+                for(int k = 0; k < n_local; k++) {
+                    auto it = k2p.find(keys[k]);
+                    if(it == k2p.end()) {loc_restore_ok = false; break;}
+                    staged_idx[(size_t)k] = it->second;
+                }
+            }
+            const int *use_idx = indices_unchanged ? pc->member_indices.data() : staged_idx.data();
+            if(loc_restore_ok) {
+                pre_tb.resize((size_t)n_local, 0);
+                pre_sfr.resize((size_t)n_local, 0.0);
+                pre_sm.resize((size_t)n_local, 0.0);
+                pre_sdm.resize((size_t)n_local, 0.0);
+                pre_smd.resize((size_t)n_local, 0.0);
+                for(int k = 0; k < n_local; k++) {
+                    const int i = use_idx[k];
+                    pre_tb[(size_t)k] = (int)P[i].TimeBin;
 #ifdef GALSF
-                if(P[i].Type == 0 && i < N_gas) {pre_sfr[(size_t)k] = (double)CellP[i].Sfr;}
+                    if(P[i].Type == 0 && i < N_gas) {pre_sfr[(size_t)k] = (double)CellP[i].Sfr;}
 #endif
 #ifdef SINK_PARTICLES
-                if(P[i].Type == 5) {
-                    pre_sm[(size_t)k]  = (double)P[i].Sink_Mass;
-                    pre_sdm[(size_t)k] = (double)P[i].Mass;
-                    pre_smd[(size_t)k] = (double)P[i].Sink_Mdot;
-                }
+                    if(P[i].Type == 5) {
+                        pre_sm[(size_t)k]  = (double)P[i].Sink_Mass;
+                        pre_sdm[(size_t)k] = (double)P[i].Mass;
+                        pre_smd[(size_t)k] = (double)P[i].Sink_Mdot;
+                    }
 #endif
-            }
-            ml_state::ByteCounts bc_r{};
-            if(!ml_state::required_bytes((size_t)n_local, 0u, bc_r)) {loc_restore_ok = false;}
-            if(loc_restore_ok) {
-                ml_state::OwnedArrays arr{P, (size_t)NumPart, CellP, (size_t)std::max(0, N_gas)};
-                ml_state::Members mem{keys, pc->member_indices.data(), (size_t)n_local};
-                ml_state::RestoreFields rf{};
-                rf.particle_mode = ml_state::ParticleRestore::FullPhysics;
-                rf.cells         = ml_state::CellRestore::Physics;
-                pc->snap_val_ws.resize(std::max<size_t>(1u, bc_r.validation_entries));
-                ml_state::ValidationWorkspace vw{pc->snap_val_ws.data(), pc->snap_val_ws.size()};
-                ml_state::PreparedRestore prep{};
-                if(!ml_state::prepare_restore(arr, mem, pc->snap_image, rf, vw, prep) || !prep.apply()) {
-                    loc_restore_ok = false;
+                }
+                ml_state::ByteCounts bc_r{};
+                if(!ml_state::required_bytes((size_t)n_local, 0u, bc_r)) {loc_restore_ok = false;}
+                if(loc_restore_ok) {
+                    ml_state::OwnedArrays arr{P, (size_t)NumPart, CellP, (size_t)std::max(0, N_gas)};
+                    ml_state::Members mem{keys, use_idx, (size_t)n_local};
+                    ml_state::RestoreFields rf{};
+                    rf.particle_mode = ml_state::ParticleRestore::FullPhysics;
+                    rf.cells         = ml_state::CellRestore::Physics;
+                    pc->snap_val_ws.resize(std::max<size_t>(1u, bc_r.validation_entries));
+                    ml_state::ValidationWorkspace vw{pc->snap_val_ws.data(), pc->snap_val_ws.size()};
+                    if(!ml_state::prepare_restore(arr, mem, pc->snap_image, rf, vw, prep)) {
+                        loc_restore_ok = false;
+                    }
                 }
             }
+        } catch(...) {
+            loc_restore_ok = false;
+        }
+        if(loc_restore_ok) {
+            if(!prep.apply()) {loc_restore_ok = false;}
+            else if(!indices_unchanged) {pc->member_indices.swap(staged_idx);}
         }
         if(loc_restore_ok) {
             /* Restore opening TimeBin and monotonic wakeup (excluded from registry native-field copy)
@@ -1565,7 +1575,7 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
     }
 
     cf_clear_pocket_flags(pc, /*clear_closing=*/true, /*clear_cooling=*/true);
-    if(n_local > 0) {
+    if(n_local > 0 && loc_restore_ok) {
         cf_spatial_grid_relink_members(pc->member_indices);
         cf_notify_native_pos_h_dirty(pc->member_indices);
     }
@@ -2685,7 +2695,11 @@ static bool cf_spatial_grid_rebuild_after_decomp(void)
 
 static void cf_spatial_grid_relink_members(const std::vector<int> &indices)
 {
-    for(int idx : indices) {g_cf_spatial_grid.relink_one(idx);}
+    try {
+        for(int idx : indices) {g_cf_spatial_grid.relink_one(idx);}
+    } catch(...) {
+        g_cf_spatial_grid.invalidate();
+    }
 }
 
 static void cf_spatial_grid_relink_end_of_step(void)
