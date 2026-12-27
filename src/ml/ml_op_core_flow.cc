@@ -782,6 +782,7 @@ struct MlCfDevWs {
     std::vector<double>        h_proj_r1_com;
     std::vector<double>        h_proj_rho1;
     size_t   cap_mem          = 0u;
+    int      alloc_fence_faulted = 0;
     bool     open_cache_valid = false;
     int      open_cache_n     = 0;
     int      open_cache_rank  = -1;
@@ -790,6 +791,7 @@ struct MlCfDevWs {
 
     bool ensure(size_t n_all)
     {
+        if(alloc_fence_faulted) {return false;}
         const size_t need = std::max<size_t>(1u, n_all);
         if(need <= cap_mem && d_cell_off.extent(0) == (size_t)(ML_CF_MAX_CELLS + 1)) {return true;}
         const size_t ncap = std::max<size_t>(64u, need + (need >> 2));
@@ -842,6 +844,16 @@ struct MlCfDevWs {
             h_proj_r0_com.assign(ncap * 3u, 0.0);
             h_proj_r1_com.assign(ncap * 3u, 0.0);
             h_proj_rho1.assign(ncap, 1.0);
+            /* Confirm foreground zero-init completion before any host write through potentially
+             * aliased host mirrors (e.g., KOKKOS_ENABLE_CUDA_UVM / unified memory spaces). */
+            bool init_f_ok = true;
+            try { fg_exec.fence(); } catch(...) { init_f_ok = false; }
+            if(!init_f_ok) {
+                alloc_fence_faulted = 1;
+                cap_mem = 0u;
+                open_cache_valid = false;
+                return false;
+            }
             cap_mem       = ncap;
             open_cache_valid = false;
             return true;
@@ -903,6 +915,7 @@ struct MlCfDevWs {
         h_proj_r1_com.clear();
         h_proj_rho1.clear();
         cap_mem       = 0u;
+        alloc_fence_faulted = 0;
         open_cache_valid = false;
     }
 };
@@ -3409,7 +3422,7 @@ void ml_op_core_flow_reset_pocket(int pocket_slot)
 
 bool ml_op_core_flow_has_fatal_fence_fault(void)
 {
-    return (g_cf_ctx.fence_faulted != 0);
+    return (g_cf_ctx.fence_faulted != 0 || g_cf_ctx.ws.alloc_fence_faulted != 0);
 }
 
 void ml_op_core_flow_finalize(void)
@@ -3417,7 +3430,7 @@ void ml_op_core_flow_finalize(void)
     if(g_cf_ctx.finalized) {return;}
     g_cf_ctx.finalized = 1;
     bool drain_ok = true;
-    if(g_cf_ctx.fence_faulted) {
+    if(g_cf_ctx.fence_faulted || g_cf_ctx.ws.alloc_fence_faulted) {
         try {
             Kokkos::fence();
         } catch(...) {
@@ -3428,6 +3441,7 @@ void ml_op_core_flow_finalize(void)
         if(g_cf_ctx.retained_l_kin.active) {(void)ml_engine_release_lease_raw(g_cf_ctx.retained_l_kin, nullptr);}
         if(g_cf_ctx.retained_l_th.active)  {(void)ml_engine_release_lease_raw(g_cf_ctx.retained_l_th,  nullptr);}
         g_cf_ctx.fence_faulted = 0;
+        g_cf_ctx.ws.alloc_fence_faulted = 0;
         g_cf_ctx.ws.free_all();
     }
     for(int p = 0; p < ML_CF_MAX_POCKETS; p++) {g_cf_ctx.cal[p] = MlCfCalSnap{};}
@@ -3561,8 +3575,10 @@ bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t 
     } catch(...) {
         prep_ok = 0;
     }
-    int prep_f_ok = 1;
-    try { fg_exec.fence(); } catch(...) { prep_f_ok = 0; }
+    int prep_f_ok = g_cf_ctx.ws.alloc_fence_faulted ? 0 : 1;
+    if(prep_f_ok) {
+        try { fg_exec.fence(); } catch(...) { prep_f_ok = 0; }
+    }
     int prep_f_all = 0;
     MPI_Allreduce(&prep_f_ok, &prep_f_all, 1, MPI_INT, MPI_LAND, comm);
     if(!prep_f_all) {
@@ -3877,11 +3893,13 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
     } catch(...) {
         ws_ok = 0;
     }
-    int ws_f_ok = 1;
-    try {
-        fg_exec.fence();
-    } catch(...) {
-        ws_f_ok = 0;
+    int ws_f_ok = g_cf_ctx.ws.alloc_fence_faulted ? 0 : 1;
+    if(ws_f_ok) {
+        try {
+            fg_exec.fence();
+        } catch(...) {
+            ws_f_ok = 0;
+        }
     }
     int ws_f_all = 0;
     MPI_Allreduce(&ws_f_ok, &ws_f_all, 1, MPI_INT, MPI_LAND, comm);

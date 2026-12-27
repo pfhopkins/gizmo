@@ -1801,6 +1801,13 @@ static bool ss_modeb_scatter_dev_mask(MlSsLiveCtx *c, const std::vector<int> &id
                 Kokkos::create_mirror_view(*td));
             c->d_modeb_idx_ptr = std::move(td);
             c->h_modeb_idx_ptr = std::move(th);
+            /* Confirm foreground zero-init before writing through a potentially aliased host mirror (UVM). */
+            bool init_f_ok = true;
+            try { fg.fence(); } catch(...) { init_f_ok = false; }
+            if(!init_f_ok) {
+                c->modeb_mask_fence_faulted = 1;
+                return false;
+            }
         }
         auto h_idx = *c->h_modeb_idx_ptr;
         for(size_t k = 0; k < m; k++) {h_idx(k) = idxs[k];}
@@ -15163,6 +15170,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             g_ss_ctx.d_source_mask_ptr = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>(
                 Kokkos::view_alloc(fg_u, "ml_ss_unit_mask"), 4u);
             auto hm = Kokkos::create_mirror_view(*g_ss_ctx.d_source_mask_ptr);
+            fg_u.fence();
             for(int ii = 0; ii < 4; ii++) {hm(ii) = g_ss_ctx.source_mask_host[(size_t)ii];}
             Kokkos::deep_copy(fg_u, *g_ss_ctx.d_source_mask_ptr, hm);
             fg_u.fence();
