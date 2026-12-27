@@ -15,6 +15,7 @@
 #include <math.h>
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <vector>
 
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -382,6 +383,73 @@ bool ml_ss_kepler_propagate_3d(double gm, const double r0[3], const double v0[3]
     return ml_ss_kepler_propagate_3d_dev(gm, r0, v0, dt, r1, v1);
 }
 
+namespace {
+
+struct MlSsAncSolveWs
+{
+    using V6  = Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace>;
+    using V16 = Kokkos::View<double[16],  Kokkos::DefaultExecutionSpace>;
+    using V3  = Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>;
+    using V1I = Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>;
+
+    V6  d_st, d_st_nxt;
+    V16 d_seg_sum;
+    V3  d_seg_sub;
+    V1I d_seg_unr, d_bad;
+    V16::HostMirror h_seg_sum;
+    V3::HostMirror  h_seg_sub;
+    V1I::HostMirror h_seg_unr, h_bad;
+    bool fixed_init = false;
+
+    void ensure(int n_alloc, int n_sub_seg)
+    {
+        if(!fixed_init) {
+            V16 t_sum("ml_ss_anc_seg_sum");
+            V1I t_unr("ml_ss_anc_seg_unr");
+            V1I t_bad("ml_ss_anc_kdk_bad");
+            auto th_sum = Kokkos::create_mirror_view(t_sum);
+            auto th_unr = Kokkos::create_mirror_view(t_unr);
+            auto th_bad = Kokkos::create_mirror_view(t_bad);
+            d_seg_sum  = std::move(t_sum); h_seg_sum = std::move(th_sum);
+            d_seg_unr  = std::move(t_unr); h_seg_unr = std::move(th_unr);
+            d_bad      = std::move(t_bad); h_bad     = std::move(th_bad);
+            fixed_init = true;
+        }
+        if((int)d_st.extent(0) < n_alloc || (int)d_st_nxt.extent(0) < n_alloc) {
+            V6 t_st("ml_ss_anc_st", n_alloc);
+            V6 t_nx("ml_ss_anc_st_nxt", n_alloc);
+            d_st     = std::move(t_st);
+            d_st_nxt = std::move(t_nx);
+        }
+        if((int)d_seg_sub.extent(0) < n_sub_seg || (int)h_seg_sub.extent(0) < n_sub_seg) {
+            V3 t_sub("ml_ss_anc_seg_sub", n_sub_seg);
+            auto th_sub = Kokkos::create_mirror_view(t_sub);
+            d_seg_sub = std::move(t_sub);
+            h_seg_sub = std::move(th_sub);
+        }
+    }
+};
+
+static std::unique_ptr<MlSsAncSolveWs> g_anc_ws;
+static int g_anc_fence_faulted = 0;
+
+} /* anonymous namespace */
+
+bool ml_op_orbital_disk_has_fatal_fence_fault(void)
+{
+    return (g_anc_fence_faulted != 0);
+}
+
+void ml_op_orbital_disk_finalize(void)
+{
+    if(g_anc_fence_faulted) {
+        bool drain_ok = true;
+        try { Kokkos::fence(); } catch(...) { drain_ok = false; }
+        if(drain_ok) {g_anc_fence_faulted = 0;}
+    }
+    if(!g_anc_fence_faulted) {g_anc_ws.reset();}
+}
+
 /* Choose Nyquist-resolved partial-segment sub-grid M_grid (multiple of NSEG=32, in [128, 4096])
  * from the global shortest orbital period T_min (4 samples per shortest period!), paired with an
  * unconditional per-particle triangle bound for any super-fast unresolved tail T_k < 4*dt_w/M_grid
@@ -415,11 +483,15 @@ int ml_ss_choose_anchor_subgrid_collective(
                     const double om  = (om2 > 0.0 && isfinite(om2)) ? sqrt(om2) : 0.0;
                     if(om > om_mx) {om_mx = om;}
                 }, Kokkos::Max<double>(loc_om_max));
-            exec.fence();
         } catch(...) {
             sub_loc = 0;
         }
     }
+    int sub_f_loc = 1;
+    try { exec.fence(); } catch(...) { sub_f_loc = 0; }
+    int sub_f_all = 0;
+    MPI_Allreduce(&sub_f_loc, &sub_f_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!sub_f_all) {g_anc_fence_faulted = 1; return -1;}
     int sub_all = 0;
     MPI_Allreduce(&sub_loc, &sub_all, 1, MPI_INT, MPI_LAND, comm);
     if(!sub_all) {return -1;}
@@ -456,6 +528,11 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     bool force_kdk_mode)
 {
     traj_out = MlSsAnchorTraj{};
+    {
+        int ff_loc = g_anc_fence_faulted ? 1 : 0, ff_any = 0;
+        MPI_Allreduce(&ff_loc, &ff_any, 1, MPI_INT, MPI_LOR, comm);
+        if(ff_any) {g_anc_fence_faulted = 1; return false;}
+    }
     if(!(m_bh > 0.0) || !(dt_w >= 0.0) || !std::isfinite(dt_w) || !std::isfinite(m_bh)) {return false;}
     const double r_ref = (r_min_ref > 1.0e-5) ? r_min_ref : 1.0e-3;
     const double v_ref = sqrt(std::max(1.0e-12, G_const * m_bh / r_ref));
@@ -486,26 +563,11 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     }
     const int n_sub_seg = M_grid / NSEG;
     const int n_alloc = std::max(1, n_other_local);
-    Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st, d_st_nxt;
-    Kokkos::View<double[16],  Kokkos::DefaultExecutionSpace> d_seg_sum;
-    Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_seg_sub;
-    Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_seg_unr, d_bad;
-    Kokkos::View<double[16],  Kokkos::DefaultExecutionSpace>::HostMirror h_seg_sum;
-    Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>::HostMirror h_seg_sub;
-    Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>::HostMirror h_seg_unr, h_bad;
     std::vector<double> all_sub_j, seg_sub_loc, seg_sub_glob, rg_pts;
     int alloc_loc = 1;
     try {
-        d_st       = Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace>("ml_ss_anc_st", n_alloc);
-        d_st_nxt   = Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace>("ml_ss_anc_st_nxt", n_alloc);
-        d_seg_sum  = Kokkos::View<double[16],  Kokkos::DefaultExecutionSpace>("ml_ss_anc_seg_sum");
-        d_seg_sub  = Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>("ml_ss_anc_seg_sub", n_sub_seg);
-        d_seg_unr  = Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>("ml_ss_anc_seg_unr");
-        d_bad      = Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>("ml_ss_anc_kdk_bad");
-        h_seg_sum  = Kokkos::create_mirror_view(d_seg_sum);
-        h_seg_sub  = Kokkos::create_mirror_view(d_seg_sub);
-        h_seg_unr  = Kokkos::create_mirror_view(d_seg_unr);
-        h_bad      = Kokkos::create_mirror_view(d_bad);
+        if(!g_anc_ws) {g_anc_ws = std::make_unique<MlSsAncSolveWs>();}
+        g_anc_ws->ensure(n_alloc, n_sub_seg);
         all_sub_j.assign((size_t)M_grid * 3u, 0.0);
         seg_sub_loc.assign((size_t)n_sub_seg * 3u, 0.0);
         seg_sub_glob.assign((size_t)n_sub_seg * 3u, 0.0);
@@ -519,6 +581,31 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
         traj_out = MlSsAnchorTraj{};
         return false;
     }
+    MlSsAncSolveWs &aws = *g_anc_ws;
+    auto &d_st       = aws.d_st;
+    auto &d_st_nxt   = aws.d_st_nxt;
+    auto d_seg_sum   = aws.d_seg_sum;
+    auto d_seg_sub   = Kokkos::subview(aws.d_seg_sub, std::make_pair(0, n_sub_seg), Kokkos::ALL);
+    auto d_seg_unr   = aws.d_seg_unr;
+    auto d_bad       = aws.d_bad;
+    auto h_seg_sum   = aws.h_seg_sum;
+    auto h_seg_sub   = Kokkos::subview(aws.h_seg_sub, std::make_pair(0, n_sub_seg), Kokkos::ALL);
+    auto h_seg_unr   = aws.h_seg_unr;
+    auto h_bad       = aws.h_bad;
+
+    auto anc_fence_and_vote = [&](int launch_ok) -> bool {
+        int f_loc = 1;
+        try { exec.fence(); } catch(...) { f_loc = 0; }
+        int f_all = 0;
+        MPI_Allreduce(&f_loc, &f_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!f_all) {
+            g_anc_fence_faulted = 1;
+            return false;
+        }
+        int l_all = 0;
+        MPI_Allreduce(&launch_ok, &l_all, 1, MPI_INT, MPI_LAND, comm);
+        return (l_all != 0);
+    };
 
     /* Initialize d_st from d_mem and compute exact initial self-excluded anchor acceleration g_bh(0) */
     int init_loc = 1;
@@ -541,13 +628,10 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                 });
         }
         Kokkos::deep_copy(exec, h_seg_sum, d_seg_sum);
-        exec.fence();
     } catch(...) {
         init_loc = 0;
     }
-    int init_all = 0;
-    MPI_Allreduce(&init_loc, &init_all, 1, MPI_INT, MPI_LAND, comm);
-    if(!init_all) {
+    if(!anc_fence_and_vote(init_loc)) {
         traj_out = MlSsAnchorTraj{};
         return false;
     }
@@ -733,13 +817,10 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                 }
                 Kokkos::deep_copy(exec, h_seg_sum, d_seg_sum);
                 Kokkos::deep_copy(exec, h_bad, d_bad);
-                exec.fence();
             } catch(...) {
                 it_loc = 0;
             }
-            int it_all = 0;
-            MPI_Allreduce(&it_loc, &it_all, 1, MPI_INT, MPI_LAND, comm);
-            if(!it_all) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
+            if(!anc_fence_and_vote(it_loc)) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
 
             int loc_bad = h_bad(0), glob_bad = 0;
             MPI_Allreduce(&loc_bad, &glob_bad, 1, MPI_INT, MPI_SUM, comm);
@@ -773,13 +854,10 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                 try {
                     Kokkos::deep_copy(exec, h_seg_sub, d_seg_sub);
                     Kokkos::deep_copy(exec, h_seg_unr, d_seg_unr);
-                    exec.fence();
                 } catch(...) {
                     cp_loc = 0;
                 }
-                int cp_all = 0;
-                MPI_Allreduce(&cp_loc, &cp_all, 1, MPI_INT, MPI_LAND, comm);
-                if(!cp_all) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
+                if(!anc_fence_and_vote(cp_loc)) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
                 for(int b = 0; b < n_sub_seg; b++) {
                     for(int d = 0; d < 3; d++) {seg_sub_loc[(size_t)b * 3u + (size_t)d] = h_seg_sub(b, d);}
                 }

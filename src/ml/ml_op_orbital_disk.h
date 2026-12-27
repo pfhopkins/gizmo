@@ -2357,5 +2357,8 @@ bool ml_ss_certify_stationary_anchor_knots(
     double r_ref, double r_cut, const double r0_bh[3], const double v0_bh[3],
     MlSsAnchorTraj &tr_out);
 
+bool ml_op_orbital_disk_has_fatal_fence_fault(void);
+void ml_op_orbital_disk_finalize(void);
+
 #endif /* ML_SUPERSTEP */
 #endif /* GIZMO_ML_OP_ORBITAL_DISK_H */

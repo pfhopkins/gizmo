@@ -235,6 +235,48 @@ struct MlSsPropWs
     }
 };
 
+struct MlSsAncKnotWs
+{
+    using V9    = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>;
+    using VSums = Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace>;
+    using V3    = Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>;
+    using V1I   = Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>;
+
+    V9    d_mem;   V9::HostMirror    h_mem;
+    VSums d_sums;  VSums::HostMirror h_sums;
+    V3    d_sub_j; V3::HostMirror    h_sub_j;
+    V1I   d_need;  V1I::HostMirror   h_need;
+    bool  fixed_init = false;
+
+    void ensure_mem(int n)
+    {
+        if((int)d_mem.extent(0) < n || (int)h_mem.extent(0) < n) {
+            V9 td("ml_ss_anc_mem", n);
+            auto th = Kokkos::create_mirror_view(td);
+            d_mem = std::move(td);
+            h_mem = std::move(th);
+        }
+    }
+    void ensure_knots(int m_grid)
+    {
+        if(!fixed_init) {
+            VSums ts("ml_ss_nn_ak_sums");
+            V1I   tn("ml_ss_nn_ak_need");
+            auto ths = Kokkos::create_mirror_view(ts);
+            auto thn = Kokkos::create_mirror_view(tn);
+            d_sums = std::move(ts); h_sums = std::move(ths);
+            d_need = std::move(tn); h_need = std::move(thn);
+            fixed_init = true;
+        }
+        if((int)d_sub_j.extent(0) < m_grid || (int)h_sub_j.extent(0) < m_grid) {
+            V3 td("ml_ss_nn_ak_subj", m_grid);
+            auto th = Kokkos::create_mirror_view(td);
+            d_sub_j = std::move(td);
+            h_sub_j = std::move(th);
+        }
+    }
+};
+
 struct MlSsLiveCtx
 {
     int                      mode          = 0;
@@ -488,10 +530,12 @@ struct MlSsLiveCtx
     std::unique_ptr<Kokkos::View<int *, Kokkos::DefaultExecutionSpace>::HostMirror> h_modeb_idx_ptr;
     int                      modeb_dev_mask_dirty    = 0;
     int                      modeb_mask_fence_faulted = 0;
-    std::unique_ptr<MlSsPropWs> prop_ws;
-    MlModelLease                retained_prop_leases[ML_SS_POT_SHELLS + 4];
+    std::unique_ptr<MlSsPropWs>    prop_ws;
+    std::unique_ptr<MlSsAncKnotWs> anc_knot_ws;
+    MlModelLease                retained_prop_leases[ML_SS_POT_SHELLS + 6];
     int                         n_retained_prop_leases = 0;
     int                      prop_fence_faulted      = 0;
+    int                      anc_fence_faulted       = 0;
     int                      has_opening_supp        = 0;
     int                      has_closing_supp        = 0;
     int                      has_closing_supp_global = 0;
@@ -2539,7 +2583,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         c->prop_fence_faulted = 1;
         auto retain_l = [&](MlModelLease &l) {
             if(!l.active) {return;}
-            if(c->n_retained_prop_leases < ML_SS_POT_SHELLS + 4) {
+            if(c->n_retained_prop_leases < ML_SS_POT_SHELLS + 6) {
                 c->retained_prop_leases[c->n_retained_prop_leases++] = std::move(l);
             }
         };
@@ -8513,13 +8557,25 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
     g_ss_ctx.open_anc_traj = MlSsAnchorTraj{};
     if(g_ss_ctx.pot_kind != 0 || !g_ss_ctx.has_anchor_bh) {return true;}
     if(!g_ss_ctx.open_sp.valid || !(g_ss_ctx.open_anchor_mass > 0.0)) {return false;}
+    {
+        int ff_loc = (g_ss_ctx.anc_fence_faulted || ml_op_orbital_disk_has_fatal_fence_fault()) ? 1 : 0, ff_any = 0;
+        MPI_Allreduce(&ff_loc, &ff_any, 1, MPI_INT, MPI_LOR, comm);
+        if(ff_any) {
+            g_ss_ctx.anc_fence_faulted = 1;
+            gizmo_request_controlled_stop(7898, "ml_superstep: unconfirmed device fence in anchor trajectory solver",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:anc_fence_fault");
+            endrun(7898);
+            return false;
+        }
+    }
 
     const Kokkos::DefaultExecutionSpace default_exec{};
     const Kokkos::DefaultExecutionSpace &exec = fg_exec_p ? *fg_exec_p : default_exec;
 
     int n_other = 0;
-    Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> d_mem;
     int st_loc = 1;
+    bool mem_copied = false;
     try {
         std::vector<int> other_idx;
         other_idx.reserve(g_ss_ctx.member_indices.size());
@@ -8531,8 +8587,9 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
         }
         if(st_loc) {
             n_other = (int)other_idx.size();
-            d_mem = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>("ml_ss_wanc_mem", std::max(1, n_other));
-            auto h_mem = Kokkos::create_mirror_view(d_mem);
+            if(!g_ss_ctx.anc_knot_ws) {g_ss_ctx.anc_knot_ws = std::make_unique<MlSsAncKnotWs>();}
+            g_ss_ctx.anc_knot_ws->ensure_mem(std::max(1, n_other));
+            auto h_mem = g_ss_ctx.anc_knot_ws->h_mem;
             for(int q = 0; q < n_other; q++) {
                 const int i = other_idx[(size_t)q];
                 double dx = (double)P[i].Pos[0] - g_ss_ctx.open_x_com[0];
@@ -8550,17 +8607,33 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
                 h_mem(q, 8) = (P[i].Type == 0) ? 1.0 : 0.0;
             }
             if(n_other > 0) {
-                Kokkos::deep_copy(exec, d_mem, h_mem);
-                exec.fence();
+                mem_copied = true;
+                Kokkos::deep_copy(exec,
+                    Kokkos::subview(g_ss_ctx.anc_knot_ws->d_mem, std::make_pair(0, n_other), Kokkos::ALL),
+                    Kokkos::subview(h_mem, std::make_pair(0, n_other), Kokkos::ALL));
             }
         }
     } catch(...) {
         st_loc = 0;
-        d_mem = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>();
+    }
+    int st_f_loc = 1;
+    if(mem_copied) {
+        try { exec.fence(); } catch(...) { st_f_loc = 0; }
+    }
+    int st_f_all = 0;
+    MPI_Allreduce(&st_f_loc, &st_f_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!st_f_all) {
+        g_ss_ctx.anc_fence_faulted = 1;
+        gizmo_request_controlled_stop(7898, "ml_superstep: unconfirmed device fence staging window anchor members",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:anc_mem_fence_fault");
+        endrun(7898);
+        return false;
     }
     int st_all = 0;
     MPI_Allreduce(&st_loc, &st_all, 1, MPI_INT, MPI_LAND, comm);
     if(!st_all) {return false;}
+    auto d_mem = Kokkos::subview(g_ss_ctx.anc_knot_ws->d_mem, std::make_pair(0, std::max(1, n_other)), Kokkos::ALL);
 
     double bh_dx = g_ss_ctx.open_anchor_pos0[0] - g_ss_ctx.open_x_com[0];
     double bh_dy = g_ss_ctx.open_anchor_pos0[1] - g_ss_ctx.open_x_com[1];
@@ -8602,25 +8675,28 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
             const int M_grid = ml_ss_choose_anchor_subgrid_collective(
                 comm, exec, d_mem, n_other, r0_bh, m_bh, All.G, h_bh, dt_w);
             if(M_grid <= 0) {
+                if(ml_op_orbital_disk_has_fatal_fence_fault()) {
+                    g_ss_ctx.anc_fence_faulted = 1;
+                    if(l_tg1.active && g_ss_ctx.n_retained_prop_leases < ML_SS_POT_SHELLS + 6) {
+                        g_ss_ctx.retained_prop_leases[g_ss_ctx.n_retained_prop_leases++] = std::move(l_tg1);
+                    }
+                    if(l_tg0.active && g_ss_ctx.n_retained_prop_leases < ML_SS_POT_SHELLS + 6) {
+                        g_ss_ctx.retained_prop_leases[g_ss_ctx.n_retained_prop_leases++] = std::move(l_tg0);
+                    }
+                    gizmo_request_controlled_stop(7898, "ml_superstep: unconfirmed device fence in anchor subgrid selection",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    gizmo_exit_bad_stop_if_requested("ml_superstep:anc_subgrid_fence_fault");
+                    endrun(7898);
+                    return false;
+                }
                 if(l_tg1.active) {(void)ml_engine_release_lease_raw(l_tg1, fg_exec_p);}
                 if(l_tg0.active) {(void)ml_engine_release_lease_raw(l_tg0, fg_exec_p);}
                 return false;
             }
-            Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace> d_sums;
-            Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_sub_j;
-            Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_need;
-            Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace>::HostMirror h_sums;
-            Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>::HostMirror h_sub_j;
-            Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>::HostMirror h_need;
             std::vector<double> loc_sj, glob_sj;
             int ak_loc = 1;
             try {
-                d_sums  = Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace>("ml_ss_nn_ak_sums");
-                d_sub_j = Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>("ml_ss_nn_ak_subj", M_grid);
-                d_need  = Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>("ml_ss_nn_ak_need");
-                h_sums  = Kokkos::create_mirror_view(d_sums);
-                h_sub_j = Kokkos::create_mirror_view(d_sub_j);
-                h_need  = Kokkos::create_mirror_view(d_need);
+                g_ss_ctx.anc_knot_ws->ensure_knots(M_grid);
                 loc_sj.assign((size_t)M_grid * 3u, 0.0);
                 glob_sj.assign((size_t)M_grid * 3u, 0.0);
             } catch(...) {
@@ -8633,6 +8709,12 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
                 if(l_tg0.active) {(void)ml_engine_release_lease_raw(l_tg0, fg_exec_p);}
                 return false;
             }
+            auto d_sums  = g_ss_ctx.anc_knot_ws->d_sums;
+            auto d_sub_j = Kokkos::subview(g_ss_ctx.anc_knot_ws->d_sub_j, std::make_pair(0, M_grid), Kokkos::ALL);
+            auto d_need  = g_ss_ctx.anc_knot_ws->d_need;
+            auto h_sums  = g_ss_ctx.anc_knot_ws->h_sums;
+            auto h_sub_j = Kokkos::subview(g_ss_ctx.anc_knot_ws->h_sub_j, std::make_pair(0, M_grid), Kokkos::ALL);
+            auto h_need  = g_ss_ctx.anc_knot_ws->h_need;
             int run_loc = 1;
             try {
                 Kokkos::deep_copy(exec, d_sums, 0.0);
@@ -8650,9 +8732,27 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
                 Kokkos::deep_copy(exec, h_sums, d_sums);
                 Kokkos::deep_copy(exec, h_sub_j, d_sub_j);
                 Kokkos::deep_copy(exec, h_need, d_need);
-                exec.fence();
             } catch(...) {
                 run_loc = 0;
+            }
+            int run_f_loc = 1;
+            try { exec.fence(); } catch(...) { run_f_loc = 0; }
+            int run_f_all = 0;
+            MPI_Allreduce(&run_f_loc, &run_f_all, 1, MPI_INT, MPI_LAND, comm);
+            if(!run_f_all) {
+                /* Unconfirmed device fence: pin BOTH anc_knot_ws AND companion leases until shutdown drain! */
+                g_ss_ctx.anc_fence_faulted = 1;
+                if(l_tg1.active && g_ss_ctx.n_retained_prop_leases < ML_SS_POT_SHELLS + 6) {
+                    g_ss_ctx.retained_prop_leases[g_ss_ctx.n_retained_prop_leases++] = std::move(l_tg1);
+                }
+                if(l_tg0.active && g_ss_ctx.n_retained_prop_leases < ML_SS_POT_SHELLS + 6) {
+                    g_ss_ctx.retained_prop_leases[g_ss_ctx.n_retained_prop_leases++] = std::move(l_tg0);
+                }
+                gizmo_request_controlled_stop(7898, "ml_superstep: unconfirmed device fence in neural anchor knots check",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("ml_superstep:anc_knots_fence_fault");
+                endrun(7898);
+                return false;
             }
             if(l_tg1.active) {(void)ml_engine_release_lease_raw(l_tg1, fg_exec_p);}
             if(l_tg0.active) {(void)ml_engine_release_lease_raw(l_tg0, fg_exec_p);}
@@ -8697,13 +8797,22 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
 
     /* Coupled multi-member KDK Picard solver (Mode 2, or Mode 1 whenever O(1) cert defers/rejects!) */
     const double kdk_fac = sqrt(2.0 * g_ss_ctx.eta_acc * g_ss_ctx.eps_soft_kdk);
-    return ml_ss_solve_coupled_anchor_traj_kdk_collective(
+    const bool kdk_ok = ml_ss_solve_coupled_anchor_traj_kdk_collective(
         comm, exec, d_mem, n_other, r0_bh, v0_bh, m_bh, h_bh,
         All.G, dt_w, kdk_fac, r_ref,
         g_ss_ctx.open_sp, sh_g,
         has_gas_p ? g_ss_ctx.open_gas_sp : g_ss_ctx.open_sp, has_gas_p ? sh_f : sh_g,
         has_gas_p, /*max_picard=*/10, g_ss_ctx.open_anc_traj,
         g_ss_ctx.open_r_cut, /*force_kdk_mode=*/force_kdk_after_cert_fail);
+    if(!kdk_ok && ml_op_orbital_disk_has_fatal_fence_fault()) {
+        g_ss_ctx.anc_fence_faulted = 1;
+        gizmo_request_controlled_stop(7898, "ml_superstep: unconfirmed device fence in coupled anchor KDK solver",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:anc_kdk_fence_fault");
+        endrun(7898);
+        return false;
+    }
+    return kdk_ok;
 }
 
 static bool ss_prepare_recovery_anchor_traj_collective(void)
@@ -8729,9 +8838,14 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
         g_ss_ctx.rec_anc_reuse_open = 1;
         return true;
     }
+    {
+        int ff_loc = (g_ss_ctx.anc_fence_faulted || ml_op_orbital_disk_has_fatal_fence_fault()) ? 1 : 0, ff_any = 0;
+        MPI_Allreduce(&ff_loc, &ff_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(ff_any) {g_ss_ctx.anc_fence_faulted = 1; return false;}
+    }
     int alloc_loc = 1;
     int n_other = 0;
-    Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> d_mem;
+    bool mem_copied = false;
     try {
         if(!g_ss_ctx.fg_exec_ptr) {
             g_ss_ctx.fg_exec_ptr = std::make_unique<Kokkos::DefaultExecutionSpace>();
@@ -8743,8 +8857,9 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
             if(!g_ss_ctx.open_snaps_local[k].is_bh) {other_s.push_back(k);}
         }
         n_other = (int)other_s.size();
-        d_mem = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>("ml_ss_ranc_mem", std::max(1, n_other));
-        auto h_mem = Kokkos::create_mirror_view(d_mem);
+        if(!g_ss_ctx.anc_knot_ws) {g_ss_ctx.anc_knot_ws = std::make_unique<MlSsAncKnotWs>();}
+        g_ss_ctx.anc_knot_ws->ensure_mem(std::max(1, n_other));
+        auto h_mem = g_ss_ctx.anc_knot_ws->h_mem;
         for(int q = 0; q < n_other; q++) {
             const MlSsMemberSnap &sn = g_ss_ctx.open_snaps_local[other_s[(size_t)q]];
             const int i = sn.p_idx;
@@ -8765,16 +8880,25 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
             h_mem(q, 8) = sn.is_gas ? 1.0 : 0.0;
         }
         if(n_other > 0) {
-            Kokkos::deep_copy(exec, d_mem, h_mem);
-            exec.fence();
+            mem_copied = true;
+            Kokkos::deep_copy(exec,
+                Kokkos::subview(g_ss_ctx.anc_knot_ws->d_mem, std::make_pair(0, n_other), Kokkos::ALL),
+                Kokkos::subview(h_mem, std::make_pair(0, n_other), Kokkos::ALL));
         }
     } catch(...) {
         alloc_loc = 0;
-        d_mem = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>();
     }
+    int f_loc = 1;
+    if(mem_copied && g_ss_ctx.fg_exec_ptr) {
+        try { g_ss_ctx.fg_exec_ptr->fence(); } catch(...) { f_loc = 0; }
+    }
+    int f_all = 0;
+    MPI_Allreduce(&f_loc, &f_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!f_all) {g_ss_ctx.anc_fence_faulted = 1; return false;}
     int alloc_all = 0;
     MPI_Allreduce(&alloc_loc, &alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!alloc_all) {return false;}
+    auto d_mem = Kokkos::subview(g_ss_ctx.anc_knot_ws->d_mem, std::make_pair(0, std::max(1, n_other)), Kokkos::ALL);
     const Kokkos::DefaultExecutionSpace &exec = *g_ss_ctx.fg_exec_ptr;
     double rbh_dx = g_ss_ctx.open_anchor_pos0[0] - g_ss_ctx.open_x_com[0];
     double rbh_dy = g_ss_ctx.open_anchor_pos0[1] - g_ss_ctx.open_x_com[1];
@@ -14468,7 +14592,8 @@ void ml_superstep_finalize(void)
     ml_op_rt_finalize();
 #endif
     ml_op_core_flow_finalize();
-    if(g_ss_ctx.prop_fence_faulted || g_ss_ctx.modeb_mask_fence_faulted) {
+    ml_op_orbital_disk_finalize();
+    if(g_ss_ctx.prop_fence_faulted || g_ss_ctx.anc_fence_faulted || g_ss_ctx.modeb_mask_fence_faulted) {
         bool drain_ok = true;
         try {
             if(g_ss_ctx.fg_exec_ptr) {g_ss_ctx.fg_exec_ptr->fence();}
@@ -14484,10 +14609,12 @@ void ml_superstep_finalize(void)
             }
             g_ss_ctx.n_retained_prop_leases   = 0;
             g_ss_ctx.prop_fence_faulted       = 0;
+            g_ss_ctx.anc_fence_faulted        = 0;
             g_ss_ctx.modeb_mask_fence_faulted = 0;
         }
     }
     if(!g_ss_ctx.prop_fence_faulted) {g_ss_ctx.prop_ws.reset();}
+    if(!g_ss_ctx.anc_fence_faulted)  {g_ss_ctx.anc_knot_ws.reset();}
     if(!g_ss_ctx.modeb_mask_fence_faulted) {
         g_ss_ctx.d_modeb_idx_ptr.reset();
         g_ss_ctx.h_modeb_idx_ptr.reset();
@@ -14497,7 +14624,8 @@ void ml_superstep_finalize(void)
     g_ss_ctx.fg_exec_ptr.reset();
 #else
     ml_op_core_flow_finalize();
-    if(g_ss_ctx.prop_fence_faulted || g_ss_ctx.modeb_mask_fence_faulted) {
+    ml_op_orbital_disk_finalize();
+    if(g_ss_ctx.prop_fence_faulted || g_ss_ctx.anc_fence_faulted || g_ss_ctx.modeb_mask_fence_faulted) {
         bool drain_ok = true;
         try {
             Kokkos::fence();
@@ -14506,10 +14634,12 @@ void ml_superstep_finalize(void)
         }
         if(drain_ok) {
             g_ss_ctx.prop_fence_faulted       = 0;
+            g_ss_ctx.anc_fence_faulted        = 0;
             g_ss_ctx.modeb_mask_fence_faulted = 0;
         }
     }
     if(!g_ss_ctx.prop_fence_faulted) {g_ss_ctx.prop_ws.reset();}
+    if(!g_ss_ctx.anc_fence_faulted)  {g_ss_ctx.anc_knot_ws.reset();}
     if(!g_ss_ctx.modeb_mask_fence_faulted) {
         g_ss_ctx.d_modeb_idx_ptr.reset();
         g_ss_ctx.h_modeb_idx_ptr.reset();

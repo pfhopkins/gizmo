@@ -2697,6 +2697,13 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
         MPI_Comm_rank(comm, &my_rank);
         MPI_Comm_size(comm, &n_ranks);
     }
+    {
+        int ff_loc = g_cf_ctx.fence_faulted ? 1 : 0, ff_any = ff_loc;
+        if(comm != MPI_COMM_NULL && n_ranks > 1) {
+            MPI_Allreduce(&ff_loc, &ff_any, 1, MPI_INT, MPI_LOR, comm);
+        }
+        if(ff_any) {g_cf_ctx.fence_faulted = 1; return false;}
+    }
     int ws_ok_loc = (n > 0 && ws.ensure((size_t)n)) ? 1 : 0;
     int ws_ok_all = ws_ok_loc;
     if(comm != MPI_COMM_NULL && n_ranks > 1) {
@@ -2737,6 +2744,13 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
     } catch(...) {
         wk_up_ok = 0;
     }
+    int wk_up_f_ok = 1;
+    try { Kokkos::fence(); } catch(...) { wk_up_f_ok = 0; }
+    int wk_up_f_all = wk_up_f_ok;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&wk_up_f_ok, &wk_up_f_all, 1, MPI_INT, MPI_LAND, comm);
+    }
+    if(!wk_up_f_all) {g_cf_ctx.fence_faulted = 1; return false;}
     int wk_up_all = wk_up_ok;
     if(comm != MPI_COMM_NULL && n_ranks > 1) {
         MPI_Allreduce(&wk_up_ok, &wk_up_all, 1, MPI_INT, MPI_LAND, comm);
@@ -2936,6 +2950,17 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
       } catch(...) {
         wk_red_ok = 0;
       }
+    }
+    int wk_red_f_ok = 1;
+    try { Kokkos::fence(); } catch(...) { wk_red_f_ok = 0; }
+    int wk_red_f_all = wk_red_f_ok;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&wk_red_f_ok, &wk_red_f_all, 1, MPI_INT, MPI_LAND, comm);
+    }
+    if(!wk_red_f_all) {
+        if(!use_open_cache) {ws.open_cache_valid = false;}
+        g_cf_ctx.fence_faulted = 1;
+        return false;
     }
     int wk_red_all = wk_red_ok;
     if(comm != MPI_COMM_NULL && n_ranks > 1) {
@@ -3499,6 +3524,11 @@ bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t 
                                        const MlCfMemberState *loc_members, int n_loc)
 {
     if(pocket_slot < 0 || pocket_slot >= ML_CF_MAX_POCKETS || ti_target <= ti_open) {return false;}
+    {
+        int ff_loc = g_cf_ctx.fence_faulted ? 1 : 0, ff_any = 0;
+        MPI_Allreduce(&ff_loc, &ff_any, 1, MPI_INT, MPI_LOR, comm);
+        if(ff_any) {g_cf_ctx.fence_faulted = 1; return false;}
+    }
     std::vector<MlCfMemberState> all_mem;
     std::vector<double> all_ub, all_duc;
     std::vector<int> loc_map;
@@ -3507,7 +3537,8 @@ bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t 
     }
     const int n_all = (int)all_mem.size();
     /* Stage workspace, spatial hash grid, GPU neighbor summaries, and open_ngb collectively
-     * BEFORE marking cs.active=true so a rank-local allocation failure never desynchronizes MPI! */
+     * BEFORE marking cs.active=true; confirm Kokkos::fence() separately so unconfirmed GPU
+     * work never allows workspace reuse! */
     std::vector<MlCfNgbSummary> staged_ngb;
     MlCfScales staged_scales{};
     int prep_ok = 0;
@@ -3523,6 +3554,14 @@ bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t 
         }
     } catch(...) {
         prep_ok = 0;
+    }
+    int prep_f_ok = 1;
+    try { Kokkos::fence(); } catch(...) { prep_f_ok = 0; }
+    int prep_f_all = 0;
+    MPI_Allreduce(&prep_f_ok, &prep_f_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!prep_f_all) {
+        g_cf_ctx.fence_faulted = 1;
+        return false;
     }
     int prep_all = 0;
     MPI_Allreduce(&prep_ok, &prep_all, 1, MPI_INT, MPI_LAND, comm);

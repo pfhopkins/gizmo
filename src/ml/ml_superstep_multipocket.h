@@ -114,6 +114,7 @@ struct CfPocketCtx {
     double                       shadow_rel_de      = 0.0;
     MlCfPocketMeta               shadow_meta{};
     std::vector<MlParticleKey>   shadow_keys;
+    std::vector<MlParticleKey>   shadow_keys_sorted;
     std::vector<MlCfMemberState> shadow_open_states;
     std::vector<MlCfMemberOut>   shadow_m1_pred;
     int                          active_budget_idx = -1; /* index into cohort-keyed g_cf_cohort_budgets (slot-independent!) */
@@ -851,7 +852,8 @@ enum CfAlphaRejectReason {
     CF_ALPHA_JITTER_ABS,
     CF_ALPHA_JITTER_SQ,
     CF_ALPHA_SIGNED_HEADROOM,
-    CF_ALPHA_LIFETIME_LOCKED
+    CF_ALPHA_LIFETIME_LOCKED,
+    CF_ALPHA_ALLOC_FAIL
 };
 
 static inline bool cf_alpha_reason_recoverable(CfAlphaRejectReason r)
@@ -933,16 +935,32 @@ static inline CfAlphaRejectReason cf_alpha_budget_check(double &cum_abs_alpha,
                                                         const std::vector<MlParticleKey> &cur_keys_sorted,
                                                         double t_cur, double dt_cooldown,
                                                         double signed_a_try, double cap,
-                                                        bool has_gas, int mode)
+                                                        bool has_gas, int mode,
+                                                        MPI_Comm comm = MPI_COMM_NULL)
 {
-    const bool new_cohort = budget_keys.empty() || (cf_key_overlap_frac(cur_keys_sorted, budget_keys) < 0.50);
-    const bool cooled     = (t_cur - budget_time) > dt_cooldown;
+    const bool new_cohort    = budget_keys.empty() || (cf_key_overlap_frac(cur_keys_sorted, budget_keys) < 0.50);
+    const bool cooled        = (t_cur - budget_time) > dt_cooldown;
+    const bool need_key_copy = new_cohort || (cooled && has_gas);
+    std::vector<MlParticleKey> staged_keys;
+    if(need_key_copy) {
+        int cp_loc = 1;
+        try {
+            staged_keys = cur_keys_sorted;
+        } catch(...) {
+            cp_loc = 0;
+        }
+        int cp_all = cp_loc;
+        if(comm != MPI_COMM_NULL) {
+            MPI_Allreduce(&cp_loc, &cp_all, 1, MPI_INT, MPI_LAND, comm);
+        }
+        if(!cp_all) {return CF_ALPHA_ALLOC_FAIL;}
+    }
     if(new_cohort) {
         cum_abs_alpha       = 0.0;
         cum_signed_alpha    = 0.0;
         cum_sq_alpha        = 0.0;
         headroom_recal_used = false;
-        budget_keys         = cur_keys_sorted;
+        budget_keys.swap(staged_keys);
         budget_time         = t_cur;
     } else if(cooled) {
         /* Gas: cooldown resets counters and refreshes cohort anchor keys.
@@ -951,7 +969,7 @@ static inline CfAlphaRejectReason cf_alpha_budget_check(double &cum_abs_alpha,
         cum_sq_alpha  = 0.0;
         if(has_gas) {
             cum_signed_alpha = 0.0;
-            budget_keys      = cur_keys_sorted;
+            budget_keys.swap(staged_keys);
         }
         budget_time   = t_cur;
     }
@@ -2883,24 +2901,22 @@ static void cf_invalidate_shadows_overlapping_keys(const std::vector<MlParticleK
         }
     }
     if(!any_pend) {return;}
-    struct ShKHash {
-        size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
-    };
+    /* Strictly allocation-free overlap check against pre-sorted shadow_keys_sorted and cal_cohort_keys
+     * so a rank-local std::bad_alloc can NEVER escape after window_open is armed! */
     int ov_loc[2 * ML_CF_MAX_POCKETS] = {0}, ov_any[2 * ML_CF_MAX_POCKETS] = {0};
     if(!cand_keys.empty()) {
-        std::unordered_map<MlParticleKey, uint8_t, ShKHash> cset;
-        cset.reserve(cand_keys.size() * 2u + 8u);
-        for(const auto &k : cand_keys) {cset[k] = 1u;}
         for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
             if(r == skip_slot) {continue;}
             if(g_cf_pockets[r].shadow_pending) {
-                for(const auto &sk : g_cf_pockets[r].shadow_keys) {
-                    if(cset.find(sk) != cset.end()) {ov_loc[r] = 1; break;}
+                const auto &sks = g_cf_pockets[r].shadow_keys_sorted;
+                for(const auto &k : cand_keys) {
+                    if(std::binary_search(sks.begin(), sks.end(), k, cf_key_less)) {ov_loc[r] = 1; break;}
                 }
             }
             if(ml_op_core_flow_has_active_calibration(r)) {
-                for(const auto &ck : g_cf_pockets[r].cal_cohort_keys) {
-                    if(cset.find(ck) != cset.end()) {ov_loc[ML_CF_MAX_POCKETS + r] = 1; break;}
+                const auto &cks = g_cf_pockets[r].cal_cohort_keys;
+                for(const auto &k : cand_keys) {
+                    if(std::binary_search(cks.begin(), cks.end(), k, cf_key_less)) {ov_loc[ML_CF_MAX_POCKETS + r] = 1; break;}
                 }
             }
         }
@@ -2911,6 +2927,7 @@ static void cf_invalidate_shadows_overlapping_keys(const std::vector<MlParticleK
         if(ov_any[r] != 0) {
             pc.shadow_pending = false;
             pc.shadow_keys.clear();
+            pc.shadow_keys_sorted.clear();
             pc.shadow_open_states.clear();
             pc.shadow_m1_pred.clear();
         }
@@ -2961,6 +2978,7 @@ static void cf_invalidate_shadows_overlapping_sorted_keys(const std::vector<MlPa
         if(ov_any[r] != 0) {
             pc.shadow_pending = false;
             pc.shadow_keys.clear();
+            pc.shadow_keys_sorted.clear();
             pc.shadow_open_states.clear();
             pc.shadow_m1_pred.clear();
         }
@@ -3214,6 +3232,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             }
         }
         pc.shadow_keys.clear();
+        pc.shadow_keys_sorted.clear();
         pc.shadow_open_states.clear();
         pc.shadow_m1_pred.clear();
     }
@@ -3850,10 +3869,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     /* Arm native MFM cross-boundary face tracker alongside calibration (pre-reserved!). */
                     cf_arm_face_track(r, glob_keys_sorted, pm.x_com);
                 }
-                (void)ml_op_core_flow_begin_calibration(
-                    MPI_COMM_WORLD, r, pc.cal_epoch,
-                    (int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cal),
-                    pm, loc_states.data(), (int)loc_states.size());
+                if(!ml_op_core_flow_begin_calibration(
+                       MPI_COMM_WORLD, r, pc.cal_epoch,
+                       (int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cal),
+                       pm, loc_states.data(), (int)loc_states.size()) &&
+                   ml_op_core_flow_has_fatal_fence_fault()) {
+                    cf_fatal_recovery_stop("ml_superstep:cf_cal_fence_fault",
+                                           "ml_superstep core-flow: unconfirmed device fence during calibration");
+                    return;
+                }
                 charge_exit_ms();
                 continue;
             }
@@ -3985,7 +4009,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             cb.cum_abs_alpha, cb.cum_signed_alpha, cb.cum_sq_alpha, cb.headroom_recal_used,
             cb.keys, cb.alpha_budget_time,
             glob_keys_sorted, (double)All.Time, dt_cooldown,
-            0.0, budget_cap, has_gas_b, mode);
+            0.0, budget_cap, has_gas_b, mode, MPI_COMM_WORLD);
         if(pre_r != CF_ALPHA_OK) {
             if(mode == 1 && cf_alpha_reason_recoverable(pre_r)) {
                 pc.cal_epoch++;
@@ -4117,7 +4141,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     cb.cum_abs_alpha, cb.cum_signed_alpha, cb.cum_sq_alpha, cb.headroom_recal_used,
                     cb.keys, cb.alpha_budget_time,
                     glob_keys_sorted, (double)All.Time, dt_cooldown,
-                    glob_signed_a, budget_cap, has_gas_b, mode);
+                    glob_signed_a, budget_cap, has_gas_b, mode, MPI_COMM_WORLD);
                 if(try_r != CF_ALPHA_OK) {
                     if(try_r == CF_ALPHA_GAS_CAP || try_r == CF_ALPHA_JITTER_ABS || try_r == CF_ALPHA_JITTER_SQ) {
                         hit_jitter_or_gas = true;
@@ -4210,12 +4234,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     (ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_READY &&
                      pc.open_dt_phys > pc.shadow_verified_dt * (1.0 + 1.0e-9));
                 if(need_nat_shadow) {
-                    std::vector<MlParticleKey> sh_keys_tmp;
+                    std::vector<MlParticleKey> sh_keys_tmp, sh_keys_sorted_tmp;
                     std::vector<MlCfMemberState> sh_states_tmp;
                     std::vector<MlCfMemberOut> sh_pred_tmp;
                     int sh_alloc_loc = 1;
                     try {
-                        sh_keys_tmp   = loc_keys;
+                        sh_keys_tmp        = loc_keys;
+                        sh_keys_sorted_tmp = loc_keys;
+                        std::sort(sh_keys_sorted_tmp.begin(), sh_keys_sorted_tmp.end(), cf_key_less);
                         sh_states_tmp = loc_states;
                         sh_pred_tmp   = pc.proposed_out;
                     } catch(...) {
@@ -4236,6 +4262,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                         pc.shadow_rel_de      = accepted_rel_de;
                         pc.shadow_meta        = pm;
                         pc.shadow_keys        = std::move(sh_keys_tmp);
+                        pc.shadow_keys_sorted = std::move(sh_keys_sorted_tmp);
                         pc.shadow_open_states = std::move(sh_states_tmp);
                         pc.shadow_m1_pred     = std::move(sh_pred_tmp);
                     }
@@ -4338,7 +4365,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                 cb.cum_abs_alpha, cb.cum_signed_alpha, cb.cum_sq_alpha, cb.headroom_recal_used,
                                 cb.keys, cb.alpha_budget_time,
                                 glob_keys_sorted, (double)All.Time, dt_cooldown,
-                                g2[0], budget_cap, has_gas_b, mode);
+                                g2[0], budget_cap, has_gas_b, mode, MPI_COMM_WORLD);
                             if(sh_br != CF_ALPHA_OK) {b_sh--; continue;}
                             sh_signed_a = g2[0];
                             sh_rel_de   = g2[1];
@@ -6202,6 +6229,7 @@ static bool cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
         if(g_cf_pockets[r].shadow_pending) {
             g_cf_pockets[r].shadow_pending = false;
             g_cf_pockets[r].shadow_keys.clear();
+            g_cf_pockets[r].shadow_keys_sorted.clear();
             g_cf_pockets[r].shadow_open_states.clear();
             g_cf_pockets[r].shadow_m1_pred.clear();
         }
