@@ -10432,4 +10432,77 @@ extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int h
                                     binary_replay_ii_out, binary_replay_cap, n_binary_replay_out, 0);
 }
 
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+bool gpu_gravtree_compute_stellar_dilation_candidate(void)
+{
+#ifndef HAVE_KOKKOS
+    return false;
+#else
+    if(gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_device_reads_in_place()) {return false;}
+#ifdef HERMITE_INTEGRATION
+    if(HermiteOnlyFlag) {return false;}
+#endif
+    StepActiveDeviceView active;
+    if(!step_borrow_active_device(active)) {return false;}
+    if(active.count <= 0) {return true;}
+    if(!active.ids) {return false;}
+    const unsigned char *d_frozen = nullptr;
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    int frz_n = 0;
+    d_frozen = gpu_gravtree_borrow_frozen_device(active, &frz_n);
+    if(!d_frozen || frz_n < active.count) {return false;}
+#endif
+    grav_fin_flush_pending_fence("grav_stellar_dilation_pre");
+    using namespace particle_arena;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    auto phase = device_begin(fields(FG_GEOM), fields(FG_GEOM), "grav_stellar_dilation");
+    auto *p = phase.p;
+    const int *ids = active.ids;
+    const Kokkos::DefaultExecutionSpace exec;
+    bool launched = false;
+    bool ok = false;
+    try {
+        launched = true;
+        Kokkos::parallel_for("grav_stellar_dilation", Kokkos::RangePolicy<>(exec, 0, active.count),
+            KOKKOS_LAMBDA(const int ii) {
+                const int i = ids[ii];
+                if(p[i].Type != 4 || p[i].Mass <= 0) {return;}
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                if(!d_frozen[ii]) {return;}
+#endif
+                const double b = (double)p[i].StellarDilationBoundWeight;
+                const double a_char = (double)p[i].StellarDilationCharAccel;
+                if(b > 0. && a_char > 0.) {
+                    Vec3<double> a_ext_vec = p[i].GravAccel - p[i].acc_of_nearest_special;
+#ifdef PMGRID
+                    a_ext_vec += p[i].GravPM;
+#endif
+                    const double a_ext = a_ext_vec.norm();
+                    const double f_raw = DMAX(0.25, sqrt(a_ext / (a_ext + a_char)));
+                    p[i].StellarDilationCandidate = (MyFloat)(1.0 - b * (1.0 - f_raw));
+                } else {
+                    p[i].StellarDilationCandidate = 1;
+                }
+            });
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+        gpu_gravtree_note_frozen_device_use();
+#endif
+        exec.fence("grav_stellar_dilation");
+        ok = !gizmo_gpu_check_last_error("grav_stellar_dilation", active.count);
+    } catch(const std::exception &) {
+        try {exec.fence("grav_stellar_dilation_err");}
+        catch(...) {gravity_require_recovery_drain();}
+        ok = false;
+    }
+    device_end(phase);
+    if(!ok && launched) {
+        gizmo_fatal_hard_exit_reviewed(90009001,
+            "gpu_gravtree_compute_stellar_dilation_candidate failed after submitting writes",
+            __FILE__, __LINE__, __FUNCTION__);
+    }
+    return ok;
+#endif
+}
+#endif
+
 

@@ -155,6 +155,10 @@ const unsigned char *gpu_gravtree_borrow_frozen_device(const StepActiveDeviceVie
 void gpu_gravtree_note_frozen_device_use(void);
 /* Release only device_work at the end of gravity_tree(), keeping device_frozen for selfshield. */
 void gpu_gravtree_end_work_receipt(void);
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+/* Device-resident StellarDilationCandidate evaluation after analytic/PM forces. */
+bool gpu_gravtree_compute_stellar_dilation_candidate(void);
+#endif
 #endif
 
 /* One committed walk of target p, as work for the next domain decomposition: its interactions added

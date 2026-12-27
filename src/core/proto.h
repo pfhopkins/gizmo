@@ -201,6 +201,12 @@ void step_timebins_host_edit();
 bool step_prepare_timestep_membership(bool &host_bins);
 void step_finish_timestep_membership(const int *counts, bool host_bins);
 bool step_zoom_bounds(int count, integertime &lower, integertime &upper);
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+bool step_reset_sink_gas_search_device(void);
+#endif
+#if defined(PARTICLE_EXCISION) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+bool step_apply_excision_nuclear_zoom_device(void);
+#endif
 void step_materialize_active();
 void step_invalidate_active();
 int step_active_iteration_count();
@@ -1455,6 +1461,9 @@ int ghost_refresh_values_compact_filtered_restore(const struct ghost_compact_rec
    collective validation, then executed per sub-step as pure nearest-neighbor P2P with zero
    per-substep MPI_Allreduce or NTask scans. */
 int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len, int n_classes, size_t max_rec_bytes);
+int  ghost_refresh_stride_plan_build_device(const uint64_t *d_tagged_strides, uint32_t stamp_gen,
+                                            int stride_span, int n_classes, size_t max_rec_bytes,
+                                            const int *h_slot_stride = nullptr, int h_slot_stride_len = 0);
 void ghost_refresh_stride_plan_preupload_device(void);
 int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
 struct GhostStrideKickSend {

@@ -24,6 +24,18 @@ struct StepActiveDeviceView {
 bool step_borrow_active_device(StepActiveDeviceView &view);
 // After the sync clock advances, borrow the successful preceding native publication.
 bool step_borrow_previous_active_device(StepActiveDeviceView &view);
+// Conservative O(1) upper bound on active non-gas (Type != 0) particles on this rank.
+static inline long long step_active_nongas_count_est(void)
+{
+    long long total = 0, gas = 0;
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if(TimeBinActive[b]) {
+            total += TimeBinCount[b];
+            gas += TimeBinCountGas[b];
+        }
+    }
+    return (total > gas) ? (total - gas) : 0;
+}
 #ifdef TRANSPORT_SUBCYCLE
 void step_transport_timestep_bounds(const StepActiveDeviceView &active, double &min_transport, double &max_hydro);
 #endif

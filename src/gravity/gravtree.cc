@@ -1409,13 +1409,15 @@ gravity_walk_attempt:
 #ifdef SELFGRAVITY_OFF
     step_materialize_active();
 #endif
-#if defined(GRAVITY_ANALYTIC) || defined(STARFORGE_GMC_TURBINIT) || defined(STARFORGE_FILAMENT_TURBINIT) \
+#if defined(GRAVITY_TESTPROBLEM_RT) || defined(GRAVITY_TESTPROBLEM_KEPLERIAN) \
+    || defined(STARFORGE_GMC_TURBINIT) || defined(STARFORGE_FILAMENT_TURBINIT) \
     || defined(BOX_SHEARING) || defined(GRAIN_RDI_TESTPROBLEM) || defined(GRAVITY_ANALYTIC_HARMONIC)
     gravity_frozen_require_host();
 #endif
     add_analytic_gravitational_forces(); /* add analytic terms, which -CAN- be enabled even if self-gravity is not */
 
 #ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(!gpu_gravtree_compute_stellar_dilation_candidate()) {
     gravity_frozen_require_host();
     step_materialize_active();
     /* Compute the final stellar dilation candidate after G scaling and analytic/PM
@@ -1439,6 +1441,7 @@ gravity_walk_attempt:
         } else {
             P[i].StellarDilationCandidate = 1;
         }
+    }
     }
 #endif
 
@@ -1566,8 +1569,11 @@ gravity_walk_attempt:
     constexpr int int_slots = report_slots + 3;
     long long packet_fail[int_slots] = {0};
     long long packet_fail_sum[int_slots] = {0};
-    /* One sum/max record per counter keeps the timings report on one integer reduction. */
-    long long packet_stats[2 * int_slots], reduced_stats[2 * int_slots] = {};
+    /* One sum/max record per counter + double timings report in a single MPI_Reduce. */
+    struct GravTimingsReduce {
+        long long packet_stats[2 * int_slots];
+        double report[10];
+    };
     gpu_gravtree_packet_failures(packet_fail, GRAV_PACKET_FAIL_REASON_SLOTS);
     packet_fail[GRAV_PACKET_FAIL_REASON_SLOTS + 0] = gpu_node_dirty_unsafe_events();
     packet_fail[GRAV_PACKET_FAIL_REASON_SLOTS + 1] = gx_touched_set_refused_epochs();
@@ -1584,50 +1590,58 @@ gravity_walk_attempt:
     packet_fail[slot_exported] = 0;   /* no export round-trip remains to count */
     packet_fail[slot_nodesinlist] = N_nodesinlist;
     packet_fail[slot_numnodes] = Numnodestree;
-    static MPI_Datatype packet_stat_type = MPI_DATATYPE_NULL;
-    static MPI_Op packet_stat_op = MPI_OP_NULL;
-    if(packet_stat_type == MPI_DATATYPE_NULL) {
-        MPI_Type_contiguous(2, MPI_LONG_LONG, &packet_stat_type);
-        MPI_Type_commit(&packet_stat_type);
-        MPI_Op_create([](void *in, void *inout, int *len, MPI_Datatype *) {
-            const auto *src = static_cast<const long long *>(in);
-            auto *dst = static_cast<long long *>(inout);
-            for(int k = 0; k < 2 * *len; k += 2) {
-                dst[k] += src[k];
-                dst[k + 1] = std::max(dst[k + 1], src[k + 1]);
-            }
-        }, 1, &packet_stat_op);
+    const double timetree = timetree1 + timetree2, plb = (NumPart / ((double) All.TotNumPart)) * NTask;
+    GravTimingsReduce timings_in = {}, timings_out = {};
+    for(int k = 0; k < int_slots; ++k) {
+        timings_in.packet_stats[2 * k] = timings_in.packet_stats[2 * k + 1] = packet_fail[k];
     }
-    for(int k = 0; k < int_slots; ++k) {packet_stats[2*k] = packet_stats[2*k + 1] = packet_fail[k];}
-    MPI_Reduce(packet_stats, reduced_stats, int_slots, packet_stat_type, packet_stat_op, 0, MPI_COMM_WORLD);
+    timings_in.report[0] = timetree;
+    timings_in.report[1] = timetree1;
+    timings_in.report[2] = timetree2;
+    timings_in.report[3] = Costtotal;
+    timings_in.report[4] = gravwork_new;
+    timings_in.report[5] = Ewaldcount;
+    timings_in.report[6] = timetree;
+    timings_in.report[7] = timetree1;
+    timings_in.report[8] = timetree2;
+    timings_in.report[9] = plb;
+    static MPI_Datatype grav_timings_type = MPI_DATATYPE_NULL;
+    static MPI_Op grav_timings_op = MPI_OP_NULL;
+    if(grav_timings_type == MPI_DATATYPE_NULL) {
+        int block_lengths[2] = {2 * int_slots, 10};
+        MPI_Datatype types[2] = {MPI_LONG_LONG, MPI_DOUBLE};
+        MPI_Aint base_addr = 0, addr0 = 0, addr1 = 0;
+        MPI_Get_address(&timings_in, &base_addr);
+        MPI_Get_address(&timings_in.packet_stats[0], &addr0);
+        MPI_Get_address(&timings_in.report[0], &addr1);
+        MPI_Aint disps[2] = {addr0 - base_addr, addr1 - base_addr};
+        MPI_Datatype raw_type = MPI_DATATYPE_NULL;
+        MPI_Type_create_struct(2, block_lengths, disps, types, &raw_type);
+        MPI_Type_create_resized(raw_type, 0, (MPI_Aint)sizeof(GravTimingsReduce), &grav_timings_type);
+        MPI_Type_free(&raw_type);
+        MPI_Type_commit(&grav_timings_type);
+        MPI_Op_create([](void *in, void *inout, int *len, MPI_Datatype *) {
+            const auto *src = static_cast<const GravTimingsReduce *>(in);
+            auto *dst = static_cast<GravTimingsReduce *>(inout);
+            for(int e = 0; e < *len; ++e) {
+                for(int k = 0; k < 2 * int_slots; k += 2) {
+                    dst[e].packet_stats[k] += src[e].packet_stats[k];
+                    dst[e].packet_stats[k + 1] = std::max(dst[e].packet_stats[k + 1], src[e].packet_stats[k + 1]);
+                }
+                for(int j = 0; j < 6; ++j) {dst[e].report[j] += src[e].report[j];}
+                for(int j = 6; j < 10; ++j) {dst[e].report[j] = std::max(dst[e].report[j], src[e].report[j]);}
+            }
+        }, 1, &grav_timings_op);
+    }
+    MPI_Reduce(&timings_in, &timings_out, 1, grav_timings_type, grav_timings_op, 0, MPI_COMM_WORLD);
     long long packet_fail_max[int_slots] = {};
     for(int k = 0; k < int_slots; ++k) {
-        packet_fail_sum[k] = reduced_stats[2*k];
-        packet_fail_max[k] = reduced_stats[2*k + 1];
+        packet_fail_sum[k] = timings_out.packet_stats[2 * k];
+        packet_fail_max[k] = timings_out.packet_stats[2 * k + 1];
     }
     const long long n_exported = packet_fail_sum[slot_exported], nodesinlist_tot = packet_fail_sum[slot_nodesinlist];
     const int maxnumnodes = (int) packet_fail_max[slot_numnodes];
-    /* The real-valued report combines sums and maxima. The interaction total the walks recorded into GravWork
-     * is summed beside Costtotal for the consistency check below. */
-    const double timetree = timetree1 + timetree2, plb = (NumPart / ((double) All.TotNumPart)) * NTask;
-    double report[10] = {timetree, timetree1, timetree2, Costtotal, gravwork_new, Ewaldcount,
-                         timetree, timetree1, timetree2, plb}, reduced_report[10] = {};
-    static MPI_Datatype report_type = MPI_DATATYPE_NULL;
-    static MPI_Op report_op = MPI_OP_NULL;
-    if(report_type == MPI_DATATYPE_NULL) {
-        MPI_Type_contiguous(10, MPI_DOUBLE, &report_type);
-        MPI_Type_commit(&report_type);
-        MPI_Op_create([](void *in, void *inout, int *len, MPI_Datatype *) {
-            const auto *src = static_cast<const double *>(in);
-            auto *dst = static_cast<double *>(inout);
-            for(int k = 0; k < 10 * *len; k += 10) {
-                for(int j = 0; j < 6; ++j) {dst[k + j] += src[k + j];}
-                for(int j = 6; j < 10; ++j) {dst[k + j] = std::max(dst[k + j], src[k + j]);}
-            }
-        }, 1, &report_op);
-    }
-    MPI_Reduce(report, reduced_report, 1, report_type, report_op, 0, MPI_COMM_WORLD);
-    const double *sum_tot = reduced_report, *max_tot = reduced_report + 6;
+    const double *sum_tot = timings_out.report, *max_tot = timings_out.report + 6;
     const double sumt = sum_tot[0], sumt1 = sum_tot[1], sumt2 = sum_tot[2], sum_costtotal = sum_tot[3], sum_costtotal_new = sum_tot[4], ewaldtot = sum_tot[5];
     const double maxt = max_tot[0], maxt1 = max_tot[1], maxt2 = max_tot[2], plb_max = max_tot[3];
     if(ThisTask == 0)

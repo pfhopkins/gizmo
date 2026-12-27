@@ -2042,8 +2042,8 @@ void mechfb_run_iterative(int *active_list, int num_active,
  * the six log-file values. Work and memory are O(N_active): the active ids come from the native device publication
  * when there is one (only the ids cross otherwise), and no particle record is read or written on the host.
  * ========================================================================== */
-#if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED)
 namespace mechfb_eventrate_detail {
+#if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED)
 struct EventSums {
     double diag[6];
     long bad_age_bins;
@@ -2054,6 +2054,7 @@ struct EventSums {
         return *this;
     }
 };
+#endif
 
 struct SelectSummary {
     int count;
@@ -2098,17 +2099,23 @@ struct ScratchTrim {
 }  /* namespace mechfb_eventrate_detail */
 
 namespace Kokkos {
+#if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED)
 template <> struct reduction_identity<mechfb_eventrate_detail::EventSums> {
     KOKKOS_FORCEINLINE_FUNCTION static mechfb_eventrate_detail::EventSums sum() {return mechfb_eventrate_detail::EventSums();}
 };
+#endif
 template <> struct reduction_identity<mechfb_eventrate_detail::SelectSummary> {
     KOKKOS_FORCEINLINE_FUNCTION static mechfb_eventrate_detail::SelectSummary sum() {return mechfb_eventrate_detail::SelectSummary();}
 };
 }
-#endif
 
 int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
 {
+    if (!gizmo_controlled_stop_local_reason() && step_active_nongas_count_est() == 0) {
+        for (int q = 0; q < 6; ++q) {diag[q] = 0.0;}
+        if (bad_age_bins) {*bad_age_bins = 0;}
+        return 1;
+    }
 #if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED)
     using namespace mechfb_eventrate_detail;
     if (gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return 0;}
@@ -2211,13 +2218,108 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
 #endif
 }
 
+int mechfb_filter_event_candidates_device(int **selected_out, int *num_selected_out)
+{
+    if (selected_out) {*selected_out = nullptr;}
+    if (num_selected_out) {*num_selected_out = 0;}
+    if (!selected_out || !num_selected_out) {return 0;}
+    if (!gizmo_controlled_stop_local_reason() && step_active_nongas_count_est() == 0) {
+        return 1;
+    }
+    using namespace mechfb_eventrate_detail;
+    if (gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return 0;}
+    StepActiveDeviceView step_active;
+    const bool native = step_borrow_active_device(step_active);
+    if (!native) {return 0;}
+    const int n_act = step_active.count;
+    if (n_act <= 0) {return 1;}
+    const bool allow_discrete = step_discrete_particle_storage()
+        && n_act >= 256
+        && All.GPUParticleLoopOffloadMinCount != INT_MAX;
+    if (!allow_discrete && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {return 0;}
+    try { GIZMO_GPU_ENSURE_ALL_FRESH(); } catch (...) {return 0;}
+
+    using namespace particle_arena;
+    DevicePhase phase = device_begin(fields(FG_GEOM), 0, "mechfb_event_filter");
+    const struct particle_data *kp = phase.p;
+    const int *d_in = step_active.ids;
+    const Kokkos::DefaultExecutionSpace exec;
+    int n_cand = 0;
+    int *h_sel = nullptr;
+    bool ok = false;
+    ScratchTrim trim;
+    (void) trim;
+    try {
+        Kokkos::parallel_reduce("mechfb_event_filter_count", Kokkos::RangePolicy<>(exec, 0, n_act),
+                                KOKKOS_LAMBDA(const int k, int &acc) {
+            const int tp = kp[d_in[k]].Type;
+#if defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+            acc += (tp != 0) ? 1 : 0;
+#else
+            acc += (tp > 1) ? 1 : 0;
+#endif
+        }, n_cand);
+        if (!gizmo_gpu_check_last_error("mechfb_event_filter_count", n_act, 0)
+            && n_cand >= 0 && n_cand <= n_act) {
+            if (n_cand == 0) {
+                ok = true;
+            } else if (s_scratch.ensure(n_cand)) {
+                int *d_sel = s_scratch.candidates;
+                int *d_cnt = s_scratch.count;
+                const int cap_sel = n_cand;
+                Kokkos::parallel_scan("mechfb_event_filter_compact", Kokkos::RangePolicy<>(exec, 0, n_act),
+                                      KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
+                    const int i = d_in[k];
+                    const int tp = kp[i].Type;
+#if defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+                    const int take = (tp != 0) ? 1 : 0;
+#else
+                    const int take = (tp > 1) ? 1 : 0;
+#endif
+                    if (final_pass) {
+                        if (take && before < cap_sel) {d_sel[before] = i;}
+                        if (k == n_act - 1) {d_cnt[0] = before + take;}
+                    }
+                    before += take;
+                });
+                h_sel = (int *) malloc((size_t) n_cand * sizeof(int));
+                int h_cnt = -1;
+                if (h_sel) {
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_sel, (size_t) n_cand),
+                                      Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sel, (size_t) n_cand));
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_cnt),
+                                      Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt));
+                    exec.fence("mechfb_event_filter_d2h");
+                    ok = (!gizmo_gpu_check_last_error("mechfb_event_filter_compact", n_cand, 0) && h_cnt == n_cand);
+                }
+            }
+        }
+    } catch (const std::exception &) {
+        try { exec.fence("mechfb_event_filter_err"); } catch (...) {}
+        ok = false;
+    }
+    device_end(phase);
+    if (!ok) {
+        free(h_sel);
+        return 0;
+    }
+    *selected_out = h_sel;
+    *num_selected_out = n_cand;
+    return 1;
+}
+
 int mechfb_select_active_device(int **selected_out, int *num_selected_out,
                                 int mode_loc[6], int max_modes)
 {
     if (selected_out) {*selected_out = nullptr;}
     if (num_selected_out) {*num_selected_out = 0;}
     for (int m = 0; m < 6; ++m) {mode_loc[m] = 0;}
-#if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED) && !(defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))
+    if (!gizmo_controlled_stop_local_reason() && step_active_nongas_count_est() == 0) {
+        return 1;
+    }
+#if !(defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))
     using namespace mechfb_eventrate_detail;
     if (!selected_out || !num_selected_out || max_modes < 2 || max_modes > 6) {return 0;}
     if (gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return 0;}
@@ -2226,10 +2328,10 @@ int mechfb_select_active_device(int **selected_out, int *num_selected_out,
     if (!native) {return 0;}
     const int n_act = step_active.count;
     if (n_act <= 0) {return 1;}
-    /* Discrete device-resident storage stays on device for n_act >= 1024; tiny-N steps
-     * (<1024) stay on the fast host scan to avoid ~20k launches / ~28k fences on quiet steps. */
+    /* Discrete device-resident storage stays on device for n_act >= 256 when non-gas
+     * particles are active; gas-only steps already returned in O(1) above. */
     const bool allow_discrete = step_discrete_particle_storage()
-        && n_act >= 1024
+        && n_act >= 256
         && All.GPUParticleLoopOffloadMinCount != INT_MAX;
     if (!allow_discrete && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {return 0;}
     try { GIZMO_GPU_ENSURE_ALL_FRESH(); } catch (...) {return 0;}
@@ -2266,7 +2368,7 @@ int mechfb_select_active_device(int **selected_out, int *num_selected_out,
             && summary.count >= 0 && summary.count <= n_act) {
             if (summary.count == 0) {
                 ok = true;
-            } else if (s_scratch.ensure(n_act)) {
+            } else if (s_scratch.ensure(summary.count)) {
                 int *d_sel = s_scratch.candidates;
                 int *d_cnt = s_scratch.count;
                 const int cap_sel = summary.count;
@@ -2317,9 +2419,7 @@ int mechfb_select_active_device(int **selected_out, int *num_selected_out,
 
 void mechfb_eventrates_release(void)
 {
-#if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED)
     mechfb_eventrate_detail::s_scratch.release();
-#endif
 }
 
 #endif /* GALSF_FB_MECHANICAL */

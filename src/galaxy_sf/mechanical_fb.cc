@@ -66,12 +66,24 @@ void determine_where_SNe_occur(void)
     long bad_age_bins = 0;
     if(!mechfb_eventrates_device(loc_fb_diag, &bad_age_bins))
     {
-        step_materialize_active();
+        int *gpu_ev_cands = NULL;
+        int gpu_n_ev_cands = 0;
+        const bool used_gpu_ev_filter =
+            (!gizmo_controlled_stop_local_reason()
+             && mechfb_filter_event_candidates_device(&gpu_ev_cands, &gpu_n_ev_cands) != 0);
+        if(used_gpu_ev_filter) {
+            gpu_finish_second_halfstep_kick();
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+            selfshield_finish_async();
+#endif
+        } else {
+            step_materialize_active();
+        }
         double dtmean=0, rmean=0, ptotal=0, nhosttotal=0, ntotal=0, npossible=0;
-        const long n_act = (long) ActiveParticleList.size();
-        const int *act = ActiveParticleList.data();
+        const long n_act = used_gpu_ev_filter ? (long) gpu_n_ev_cands : (long) ActiveParticleList.size();
+        const int *act = used_gpu_ev_filter ? gpu_ev_cands : ActiveParticleList.data();
         int shadow_n = 0;
-        const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+        const HostWalkShadowParticle *walk_shadow = used_gpu_ev_filter ? NULL : host_walk_shadow_ptr(&shadow_n);
         const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act);
 #ifdef _OPENMP
         const int sn_chunk = gizmo_omp_particle_chunk((long long) n_act);
@@ -94,6 +106,7 @@ void determine_where_SNe_occur(void)
             bad_age_bins += mechfb_draw_events_core(i, P, d);
             dtmean += d[0]; rmean += d[1]; ptotal += d[2]; nhosttotal += d[3]; ntotal += d[4]; npossible += d[5];
         } // for each active particle //
+        free(gpu_ev_cands);
         loc_fb_diag[0] = dtmean; loc_fb_diag[1] = rmean; loc_fb_diag[2] = ptotal;
         loc_fb_diag[3] = nhosttotal; loc_fb_diag[4] = ntotal; loc_fb_diag[5] = npossible;
     }

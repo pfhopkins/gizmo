@@ -1002,11 +1002,17 @@ void run(void)
                 printf("reaching time-limit. stopping.\n");
                 stopflag = 2;
             }
+            if(stopflag == 0 && (CPUThisRun - All.TimeLastRestartFile) >= All.CpuTimeBetRestartFile)
+            {
+                /* is it time to write one of the regularly spaced restart-files? */
+                All.TimeLastRestartFile = CPUThisRun;
+                stopflag = 3;
+            }
         }
 
         MPI_Bcast(&stopflag, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
-        if(stopflag)
+        if(stopflag == 1 || stopflag == 2)
         {
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* fold this step's promoted grains into the gas block, so the restart carries their cells */
@@ -1031,20 +1037,6 @@ void run(void)
 #endif
             return;
         }
-
-        if(ThisTask == 0)
-        {
-            /* is it time to write one of the regularly space restart-files? */
-            if((CPUThisRun - All.TimeLastRestartFile) >= All.CpuTimeBetRestartFile)
-            {
-                All.TimeLastRestartFile = CPUThisRun;
-                stopflag = 3;
-            }
-            else
-                stopflag = 0;
-        }
-
-        MPI_Bcast(&stopflag, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
         if(stopflag == 3)
         {
@@ -1405,8 +1397,10 @@ void calculate_non_standard_physics(void)
 #endif
 
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-    step_materialize_active();
-    int i; for (int i : ActiveParticleList){if(P[i].Type == 5 && P[i].do_gas_search_this_timestep){P[i].dt_since_last_gas_search = 0;}}
+    if(!step_reset_sink_gas_search_device()) {
+        step_materialize_active();
+        for (int i : ActiveParticleList){if(P[i].Type == 5 && P[i].do_gas_search_this_timestep){P[i].dt_since_last_gas_search = 0;}}
+    }
 #endif
 
 }

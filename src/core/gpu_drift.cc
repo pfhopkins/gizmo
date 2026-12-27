@@ -2007,6 +2007,174 @@ bool step_zoom_bounds(int count, integertime &lower, integertime &upper)
 }
 #endif
 
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+bool step_reset_sink_gas_search_device(void)
+{
+    long long active_sinks_est = 0;
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if(TimeBinActive[b]) {active_sinks_est += TimeBinCountSink[b];}
+    }
+    if(active_sinks_est == 0 && !gizmo_controlled_stop_local_reason()) {
+        return true;
+    }
+    StepActiveDeviceView active;
+    if(!step_borrow_active_device(active) || !step_device_storage_accessible()) {return false;}
+    if(active.count <= 0) {return true;}
+    using namespace particle_arena;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_SINK),
+                              fields(FG_SINK), "step_reset_sink_gas_search");
+    auto *p = phase.p;
+    const int *ids = active.ids;
+    const Kokkos::DefaultExecutionSpace exec;
+    bool ok = false;
+    try {
+        Kokkos::parallel_for("step_reset_sink_gas_search", Kokkos::RangePolicy<>(exec, 0, active.count),
+            KOKKOS_LAMBDA(int k) {
+                const int i = ids[k];
+                if(p[i].Type == 5 && p[i].do_gas_search_this_timestep) {
+                    p[i].dt_since_last_gas_search = 0;
+                }
+            });
+        exec.fence("step_reset_sink_gas_search");
+        ok = !gizmo_gpu_check_last_error("step_reset_sink_gas_search", active.count);
+    } catch(const std::exception &) {
+        try {exec.fence("step_reset_sink_gas_search_err");}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90001022,
+                "step_reset_sink_gas_search_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90001022, "step_reset_sink_gas_search_device failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        ok = true; /* stop latched; do not replay on host */
+    }
+    device_end(phase);
+    return ok;
+}
+#endif
+
+#if defined(PARTICLE_EXCISION) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+namespace {
+struct NuclearZoomExcisionResult {
+    double accreted_mass[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM];
+    int excised_gas;
+};
+NuclearZoomExcisionResult *g_nzoom_excision_dev = nullptr;
+NuclearZoomExcisionResult *g_nzoom_excision_pin = nullptr;
+void release_nzoom_excision_scratch()
+{
+    if(g_nzoom_excision_dev) {gizmo_gpu_free_device_unfenced(g_nzoom_excision_dev); g_nzoom_excision_dev = nullptr;}
+    if(g_nzoom_excision_pin) {gizmo_gpu_free_pinned_host(g_nzoom_excision_pin); g_nzoom_excision_pin = nullptr;}
+}
+}
+
+bool step_apply_excision_nuclear_zoom_device(void)
+{
+    StepActiveDeviceView active;
+    if(!step_borrow_active_device(active) || !step_device_storage_accessible()) {return false;}
+    if(active.count <= 0) {return true;}
+    const double excision_radius = All.ForceSoftening[3];
+    const double excision_radius2 = excision_radius * excision_radius;
+    struct SpecialPosCopy {
+        Vec3<MyDouble> pos[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM];
+        int valid[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM];
+    } sp{};
+    int any_valid = 0;
+    for(int j = 0; j < SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM; ++j) {
+        sp.pos[j] = All.SpecialParticle_Position_ForRefinement[j];
+        sp.valid[j] = (sp.pos[j][0] > -1.e10) ? 1 : 0;
+        any_valid |= sp.valid[j];
+    }
+    if(!any_valid) {return true;}
+    if(!g_nzoom_excision_dev) {
+        g_nzoom_excision_dev = static_cast<NuclearZoomExcisionResult *>(
+            gizmo_gpu_alloc_device(sizeof(NuclearZoomExcisionResult), "nzoom_excision_dev"));
+        if(g_nzoom_excision_dev) {
+            g_nzoom_excision_pin = static_cast<NuclearZoomExcisionResult *>(
+                gizmo_gpu_alloc_pinned_host(sizeof(NuclearZoomExcisionResult), "nzoom_excision_pin"));
+        }
+        if(!g_nzoom_excision_dev || !g_nzoom_excision_pin) {
+            release_nzoom_excision_scratch();
+            return false;
+        }
+        try {Kokkos::push_finalize_hook(release_nzoom_excision_scratch);}
+        catch(const std::bad_alloc &) {
+            release_nzoom_excision_scratch();
+            return false;
+        }
+    }
+    using namespace particle_arena;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    auto phase = device_begin(fields(FG_GEOM), fields(FG_GEOM), "apply_excision_nzoom");
+    auto *p = phase.p;
+    const int *ids = active.ids;
+    int shadow_count = 0;
+    HostWalkShadowParticle *shadow = nullptr;
+    if constexpr (Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        shadow = host_walk_shadow_writable_ptr(&shadow_count);
+    }
+    *g_nzoom_excision_pin = {};
+    auto *d_res = g_nzoom_excision_dev;
+    const Kokkos::DefaultExecutionSpace exec;
+    bool launched = false;
+    bool ok = false;
+    try {
+        Kokkos::deep_copy(exec,
+            Kokkos::View<NuclearZoomExcisionResult*, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_res, 1),
+            Kokkos::View<const NuclearZoomExcisionResult*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_nzoom_excision_pin, 1));
+        launched = true;
+        Kokkos::parallel_for("apply_excision_nzoom", Kokkos::RangePolicy<>(exec, 0, active.count),
+            KOKKOS_LAMBDA(int k) {
+                const int i = ids[k];
+                if(p[i].Type == 3) {return;} /* special zoom target itself */
+                for(int j = 0; j < SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM; ++j) {
+                    if(!sp.valid[j]) {continue;}
+                    const double r2 = (p[i].Pos - sp.pos[j]).norm_sq();
+                    if(r2 < excision_radius2) {
+                        const double m = (double)p[i].Mass;
+                        if(p[i].Type == 0 && m > 0) {Kokkos::atomic_fetch_or(&d_res->excised_gas, 1);}
+                        if(m != 0.0) {Kokkos::atomic_add(&d_res->accreted_mass[j], m);}
+                        p[i].Mass = 0;
+                        if(shadow && i >= 0 && i < shadow_count) {shadow[i].Mass = 0;}
+                    }
+                }
+            });
+        Kokkos::deep_copy(exec,
+            Kokkos::View<NuclearZoomExcisionResult*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_nzoom_excision_pin, 1),
+            Kokkos::View<const NuclearZoomExcisionResult*, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_res, 1));
+        exec.fence("apply_excision_nzoom");
+        ok = !gizmo_gpu_check_last_error("apply_excision_nzoom", active.count);
+    } catch(const std::exception &) {
+        try {exec.fence("apply_excision_nzoom_err");}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90001023,
+                "step_apply_excision_nuclear_zoom_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        ok = false;
+    }
+    device_end(phase);
+    if(!ok) {
+        if(launched) {
+            host_walk_shadow_invalidate();
+            gizmo_request_controlled_stop(90001023, "step_apply_excision_nuclear_zoom_device failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return true;
+        }
+        return false;
+    }
+    for(int j = 0; j < SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM; ++j) {
+        All.Mass_Accreted_By_SpecialParticle[j] += g_nzoom_excision_pin->accreted_mass[j];
+    }
+    if(g_nzoom_excision_pin->excised_gas) {
+        ghost_exchange_gas_eligibility_changed("apply_excision");
+    }
+    return true;
+}
+#endif
+
 void step_materialize_active()
 {
     gpu_finish_second_halfstep_kick();

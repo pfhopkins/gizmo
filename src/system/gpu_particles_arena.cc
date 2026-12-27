@@ -69,6 +69,11 @@ constexpr Member members[] = {
     PMEMBER(FG_GEOM, Type), PMEMBER(FG_GEOM, KernelRadius),
     PMEMBER(FG_GEOM, ForceSoftening), PMEMBER(FG_GEOM, OldAcc), PMEMBER(FG_GEOM, OldAcc_LatestWalk),
     PMEMBER(FG_GEOM, Particle_DivVel), PMEMBER(FG_GEOM, GravAccel), PMEMBER(FG_GEOM, dp),
+    PMEMBER(FG_GEOM, acc_of_nearest_special),
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    PMEMBER(FG_GEOM, StellarDilationCandidate), PMEMBER(FG_GEOM, StellarDilationRadius),
+    PMEMBER(FG_GEOM, StellarDilationCharAccel), PMEMBER(FG_GEOM, StellarDilationBoundWeight),
+#endif
     CMEMBER(FG_GEOM, Mass), CMEMBER(FG_GEOM, VelPred),
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
     CMEMBER(FG_GEOM, ParticleVel),
@@ -115,6 +120,9 @@ constexpr Member members[] = {
     PMEMBER(FG_TIMEBIN, ExtraWorkEstimate), PMEMBER(FG_TIMEBIN, MinExtraWorkBin),
 #endif
     PMEMBER(FG_HYDRO_PRIM, NumNgb), PMEMBER(FG_HYDRO_PRIM, DrkernNgbFactor),
+#ifdef RT_SOURCE_INJECTION
+    PMEMBER(FG_HYDRO_PRIM, KernelSum_Around_RT_Source),
+#endif
     CMEMBER(FG_HYDRO_PRIM, Density), CMEMBER(FG_HYDRO_PRIM, Pressure),
     CMEMBER(FG_HYDRO_PRIM, NV_T), CMEMBER(FG_HYDRO_PRIM, NV_T_face_weights),
     CMEMBER(FG_HYDRO_PRIM, recent_refinement_flag), CMEMBER(FG_HYDRO_PRIM, FaceClosureError),

@@ -21,6 +21,9 @@ extern "C" void tsub_hbm_mirror_mark_dirty(int index);
 extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *indices, int count);
 extern "C" int  tsub_hbm_mirror_is_valid(void);
 bool transport_subcycle_require_host_rows(void);
+bool transport_subcycle_rows_sorted_on_device(void);
+int64_t transport_subcycle_prefix_pairs(int n_rows);
+int transport_subcycle_level_row_bounds(int *bounds_out, int max_bounds, int n_rows_limit);
 int transport_subcycle_round_step(void);        /* the sub-step loop advances by this (> 1 only with per-cell levels, where the skipped sub-steps update no cell on any rank) */
 
 /* the number of sub-steps of length <= tdt that a step dt_hydro needs, at most n_cap (1 if tdt is unset or >= dt_hydro) */

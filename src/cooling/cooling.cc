@@ -9759,7 +9759,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 int *d_r2e_out = g_kick_dev_row_to_exp_slot;
                 int *d_meta    = g_kick_dev_part_meta;
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-                const bool have_long_meta = (hydro_substep_long_row_ids(n_rows_all) != nullptr);
+                const bool have_long_meta = hydro_substep_long_row_ids_valid(n_rows_all);
                 int n_long = 0;
                 const int *d_sub_long = have_long_meta ? hydro_substep_long_row_ids_device(n_rows_all, &n_long) : nullptr;
                 bool run_long_part = false;
@@ -12149,9 +12149,9 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             }
             /* Receives are already posted and the wire buffer is now ready. */
             const double begin_async_t0 = my_second();
-            const int64_t *off_w = gizmo_sym_csr_offsets();
-            const unsigned long long pairs_act = (off_w && n_act <= gizmo_sym_neighbor_list.num_active)
-                ? (unsigned long long)off_w[n_act] : 0ULL;
+            extern int64_t transport_subcycle_prefix_pairs(int n_rows);
+            const int64_t p_act_i64 = transport_subcycle_prefix_pairs(n_act);
+            const unsigned long long pairs_act = (p_act_i64 > 0) ? (unsigned long long)p_act_i64 : 0ULL;
             transport_substep_kick_note_window_stats((unsigned long long)n_act,
                                                      (unsigned long long)n_exp_now,
                                                      (unsigned long long)(defer_boundary_publish ? n_int_now : 0),

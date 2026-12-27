@@ -41,6 +41,7 @@ struct TransportLongRowSlice {
 
 bool hydro_substep_upload_long_row_batch(const gizmo_gpu_copy_region *regions, int required, int total,
                                          bool &long_ids_valid);
+bool hydro_substep_long_row_ids_valid(int n_act);
 const std::vector<int> *hydro_substep_long_row_ids(int n_act);
 const int *hydro_substep_long_row_ids_device(int n_act, int *count_out);
 TransportLongRowSlice hydro_substep_long_row_slice(const std::vector<int> &long_ids,

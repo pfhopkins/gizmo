@@ -50,14 +50,12 @@
 #include "../mesh/ghost_symlist_lifecycle.h"   /* gizmo_ghost_safety_factor */
 #include "radfb_rp_loop.h"
 
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LOCALRP)
 #include <climits>
 #include "../core/timestep_control.h"
 #include "../declarations/gpu_error_check.h"
 
 namespace {
-/* One bounded prefix transfer. Below twice this size the host path avoids an
- * extra selector launch and the device copy would save little bandwidth. */
 constexpr int hii_candidate_capacity = 256;
 int *hii_candidate_device = nullptr;
 int *hii_candidate_pinned = nullptr;
@@ -68,15 +66,24 @@ void release_hii_candidate_scratch()
     if(hii_candidate_pinned) {gizmo_gpu_free_pinned_host(hii_candidate_pinned);}
     hii_candidate_device = hii_candidate_pinned = nullptr;
 }
-}
 
-bool hii_borrow_device_candidates(const int *&selected, size_t &count)
+bool borrow_device_star_candidates_impl(const int *&selected, size_t &count, bool include_sinks)
 {
+    if(!gizmo_controlled_stop_local_reason() && step_active_nongas_count_est() == 0) {
+        selected = nullptr;
+        count = 0;
+        return true;
+    }
     StepActiveDeviceView active;
     if(!step_borrow_active_device(active) || !active.is_discrete_device()
        || active.count <= 2 * hii_candidate_capacity
        || !step_discrete_particle_storage()
        || gizmo_gpu_offload_min_count(GPU_OFFLOAD_PARTICLE_LOOP) == INT_MAX) {return false;}
+    if(active.count <= 0) {
+        selected = nullptr;
+        count = 0;
+        return true;
+    }
 
     if(!hii_candidate_device) {
         constexpr size_t bytes = (hii_candidate_capacity + 1) * sizeof(int);
@@ -113,15 +120,12 @@ bool hii_borrow_device_candidates(const int *&selected, size_t &count)
                 const int i = ids[k];
                 const int type = particles[i].Type;
                 const bool keep = is_galsf_stellar_candidate_type(type, comoving)
-#ifdef SINK_HII_HEATING
-                    || type == 5
-#endif
-                    ;
+                    || (include_sinks && type == 5);
                 if(final && keep && prefix < hii_candidate_capacity) {out[1 + prefix] = i;}
                 prefix += keep;
                 if(final && k == n_active - 1) {out[0] = prefix;}
             });
-        constexpr int transfer_rows = 1 + hii_candidate_capacity;
+        const int transfer_rows = 1 + (n_active < hii_candidate_capacity ? n_active : hii_candidate_capacity);
         Kokkos::deep_copy(exec, PinnedRows(hii_candidate_pinned, transfer_rows), DeviceRows(out, transfer_rows));
         exec.fence("hii_candidate_types");
         completed = !gizmo_gpu_check_last_error("hii_candidate_types", active.count);
@@ -147,6 +151,20 @@ bool hii_borrow_device_candidates(const int *&selected, size_t &count)
     count = static_cast<size_t>(selected_count);
     return true;
 }
+}
+
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+bool hii_borrow_device_candidates(const int *&selected, size_t &count)
+{
+    const bool include_sinks =
+#ifdef SINK_HII_HEATING
+        true;
+#else
+        false;
+#endif
+    return borrow_device_star_candidates_impl(selected, count, include_sinks);
+}
+#endif
 #endif
 
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
@@ -714,11 +732,27 @@ void radiation_pressure_winds_consolidated(void)
         const struct global_data_all_processes *HostAll = gizmo_host_all_ptr();
         if (HostAll->RP_Local_Momentum_Renormalization > 0)
         {
-            step_materialize_active();
-            const int num_active_global_in = (int)ActiveParticleList.size();
+            const int *act_data = nullptr;
+            size_t n_act = 0;
+            bool device_candidates = false;
+            if (!gizmo_controlled_stop_local_reason()) {
+                device_candidates = borrow_device_star_candidates_impl(act_data, n_act, /*include_sinks=*/false);
+            }
+            if (device_candidates) {
+                /* Preserve exact drain semantics previously triggered via step_materialize_active(). */
+                gpu_finish_second_halfstep_kick();
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+                selfshield_finish_async();
+#endif
+            } else if (!gizmo_controlled_stop_local_reason()) {
+                step_materialize_active();
+                act_data = ActiveParticleList.data();
+                n_act = ActiveParticleList.size();
+            }
+            const int num_active_global_in = (int)n_act;
             const int use_omp = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_active_global_in);
             int shadow_n = 0;
-            const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+            const HostWalkShadowParticle *walk_shadow = device_candidates ? nullptr : host_walk_shadow_ptr(&shadow_n);
             const int comoving_on = HostAll->ComovingIntegrationOn;
             if (use_omp) {
 #ifdef _OPENMP
@@ -744,7 +778,7 @@ void radiation_pressure_winds_consolidated(void)
 #pragma omp for schedule(static)
 #endif
                     for (int a = 0; a < num_active_global_in; a++) {
-                        const int i = ActiveParticleList[a];
+                        const int i = act_data[a];
                         const int tp = (walk_shadow && i >= 0 && i < shadow_n) ? (int)walk_shadow[i].Type : (int)P[i].Type;
                         if (!is_galsf_stellar_candidate_type(tp, comoving_on)) {continue;}
                         loc_checked += 1.0;
@@ -776,7 +810,7 @@ void radiation_pressure_winds_consolidated(void)
                 active_src.reserve(num_active_global_in);
                 host_locals.reserve(num_active_global_in);
                 for (int a = 0; a < num_active_global_in; a++) {
-                    const int i = ActiveParticleList[a];
+                    const int i = act_data[a];
                     const int tp = (walk_shadow && i >= 0 && i < shadow_n) ? (int)walk_shadow[i].Type : (int)P[i].Type;
                     if (!is_galsf_stellar_candidate_type(tp, comoving_on)) {continue;}
                     radfb_rp_log_n_checked += 1.0;

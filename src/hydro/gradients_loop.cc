@@ -1687,9 +1687,8 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
 #endif
 #ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
     if(n_rows > 0) {
-        const int64_t csr_pairs_now = (n_rows == gizmo_sym_num_active)
-            ? gizmo_sym_neighbor_list.total_pairs
-            : gizmo_sym_csr_offsets()[n_rows];
+        extern int64_t transport_subcycle_prefix_pairs(int n_rows);
+        const int64_t csr_pairs_now = transport_subcycle_prefix_pairs(n_rows);
         const bool device_opacity = transport_gradients_evaluate_gpu(P, CellP, NumPart,
                                          gizmo_sym_active_indices, n_rows,
                                          gizmo_sym_csr_offsets(),

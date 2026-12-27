@@ -587,8 +587,9 @@ void GravAccel_PaczynskiWiita()
 #ifdef PARTICLE_EXCISION
 void apply_excision(void)
 {
-    step_materialize_active();
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+    if(step_apply_excision_nuclear_zoom_device()) {return;}
+    step_materialize_active();
     /* we will excise -any- cells or particles which fall inside the force softening kernel of the central special particle */
     int j, excised_gas = 0; double excision_radius = All.ForceSoftening[3]; // ??? type_j?
     double excision_radius2 = excision_radius*excision_radius;
@@ -610,6 +611,7 @@ void apply_excision(void)
     }
     if(excised_gas) {ghost_exchange_gas_eligibility_changed("apply_excision");}
 #elif defined(GENERAL_RELATIVITY)
+    step_materialize_active();
     /* GR: remove the cells inside GR_EXCISION_RADIUS horizon radii of the black hole(s) (check_boundary, gr/gr_utils.cc) */
     for (int i : ActiveParticleList)
     {
@@ -617,6 +619,7 @@ void apply_excision(void)
         check_boundary(i);
     }
 #else
+    step_materialize_active();
     double EXCISION_MASS = 0; // mass of the excised object. Used to move the excision boundary so as to capture bound objects. If zero the excision boundary will not move
     double EXCISION_INIT_RADIUS = 0; // initial excision radius
     double EXCISION_ETA = 1; // remove particles with radius < EXCISION_ETA R_excision
