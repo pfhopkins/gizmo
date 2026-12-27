@@ -7225,10 +7225,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
     if(!g_ss_ctx.window_open) {
     auto try_open_primary_orbital = [&]() {
-    /* Defer primary whole-domain NumPart discovery strictly to existing full/large-active
-     * phases (step 0 or >=25% active) so sparse tiny-N steps NEVER scan NumPart! */
-    if(!ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {return;}
     if(g_ss_ctx.pot_kind == 0) {
+        /* Defer live self-gravity whole-domain NumPart discovery strictly to existing full/large-active
+         * phases (step 0 or >=25% active) so sparse tiny-N steps NEVER scan NumPart! */
+        if(!ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {return;}
         const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL;
         if(GlobNumForceUpdate < min_act_gate) {return;}
     }
@@ -7247,20 +7247,25 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(g_ss_ctx.pot_kind != 0) {
         g_ss_ctx.has_anchor_bh = 0;
         g_ss_ctx.anchor_bh_key = MlParticleKey{};
-        /* Fixed analytic potential rungs (1a / 1b): exact Phase 3.2 Mode A path */
+        /* Fixed analytic potential rungs (1a / 1b): exact O(N_active + TIMEBINS) discovery with
+         * ZERO NumPart scan! Active particles classify directly via ActiveParticleList, and EVERY
+         * inactive particle has P[i].TimeBin > All.HighestActiveTimeBin (tracked exactly by TimeBinCount)! */
         int loc_min_in_bin = TIMEBINS, loc_min_ext_bin = TIMEBINS, loc_n_in = 0;
-        for(int i = 0; i < NumPart; i++) {
+        for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
+            const int i = ActiveParticleList[(size_t)k];
             const double r2 = P[i].Pos[0]*P[i].Pos[0] + P[i].Pos[1]*P[i].Pos[1] + P[i].Pos[2]*P[i].Pos[2];
-            const int b = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
+            const int b = native_bins[k];
             if(r2 <= R_CUT * R_CUT) {
-                if(act_bin_by_p[(size_t)i] >= 0) {
-                    if(b < loc_min_in_bin) {loc_min_in_bin = b;}
-                    loc_n_in++;
-                } else {
-                    if(b < loc_min_ext_bin) {loc_min_ext_bin = b;}
-                }
+                if(b < loc_min_in_bin) {loc_min_in_bin = b;}
+                loc_n_in++;
             } else {
                 if(b < loc_min_ext_bin) {loc_min_ext_bin = b;}
+            }
+        }
+        for(int b = All.HighestActiveTimeBin + 1; b < TIMEBINS; b++) {
+            if(TimeBinCount[b] > 0) {
+                if(b < loc_min_ext_bin) {loc_min_ext_bin = b;}
+                break;
             }
         }
         MPI_Allreduce(&loc_min_in_bin,  &glob_min_in_bin,  1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
@@ -7867,8 +7872,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
 
     /* Single canonical member set used identically for admission, Tier-1 certification,
-     * member capture, and Mode B source masking (zero predicate disagreement!). */
-    std::vector<uint8_t> is_member_cand((size_t)NumPart, 0u);
+     * member capture, and Mode B source masking (zero predicate disagreement!).
+     * Allocate is_member_cand ONLY when want_modeb needs complement masks (0 NumPart alloc on sparse Mode A!). */
+    std::vector<uint8_t> is_member_cand;
+    if(want_modeb) {is_member_cand.assign((size_t)NumPart, 0u);}
     std::vector<int> cand_indices;
     std::vector<int> cand_native_bins;
     std::vector<int64_t> cand_native_dt_steps;
@@ -7891,7 +7898,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         double dx = pi_pos[0] - x_com[0], dy = pi_pos[1] - x_com[1], dz = pi_pos[2] - x_com[2];
         ss_wrap_delta(dx, dy, dz);
         if(dx*dx + dy*dy + dz*dz <= R_CUT * R_CUT) {
-            is_member_cand[(size_t)i] = 1u;
+            if(want_modeb) {is_member_cand[(size_t)i] = 1u;}
             int nb = native_bins[k];
             integertime nts = GET_INTEGERTIME_FROM_TIMEBIN(nb);
             if(All.Ti_Current < TIMEBASE && (TIMEBASE - All.Ti_Current) < nts) {
@@ -11089,7 +11096,9 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
                                       __FILE__, __LINE__, __FUNCTION__);
         gizmo_exit_bad_stop_if_requested("ml_superstep:before_domain_decomp");
     }
-    ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:before_decomp_cf_recover");
+    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
+        ml_ss_mp_coord::cf_complete_all_pending_recoveries_or_stop("ml_superstep:before_decomp_cf_recover");
+    }
 #else
     (void)next_topo_epoch;
 #endif
@@ -11295,7 +11304,7 @@ void ml_superstep_after_domain_decomp(void)
         ml_ss_mp_coord::cf_presize_pocket_masks();
         ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
     }
-    {
+    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         const bool cf_has_supp = ml_ss_mp_coord::cf_has_any_post_decomp_suppression_global(MPI_COMM_WORLD);
         if(cf_has_supp) {
             std::vector<MlParticleKey> cf_cur_keys((size_t)NumPart);
@@ -11424,6 +11433,7 @@ void ml_superstep_after_domain_decomp(void)
 void ml_superstep_before_snapshot_write(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.mode == 0) {return;}
     /* Stage physically consistent CoreFlow member states for snapshot output WITHOUT draining
      * live windows or mutating TimeBin/Ti_begstep/dt_step (preserves run.cc ti_next_kick_global!). */
     ml_ss_mp_coord::cf_stage_for_snapshot_write();
@@ -11467,6 +11477,7 @@ void ml_superstep_before_snapshot_write(void)
 void ml_superstep_after_snapshot_write(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.mode == 0) {return;}
     ml_ss_mp_coord::cf_unstage_after_snapshot_write();
     if(g_ss_ctx.snap_supp_stamp_valid) {
         long long cdec = 0LL, crearr = 0LL;

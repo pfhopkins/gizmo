@@ -2777,6 +2777,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     int total_pcg      = 0;
     double max_rel_res = 0.0;
     bool used_warm     = false;
+    bool warm_active   = want_warm;
     bool solver_ok     = true;
 
     for(int seg = 0; seg < K_geo && solver_ok; seg++) {
@@ -2845,7 +2846,6 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
             rt_copy_h2d(ws.d_cdt, h_all_dt.data(),  (size_t)n_core_glob);
 
             bool all_bands_ok = true;
-            bool warm_active  = want_warm;
             double seg_max_rel_res = 0.0;
             for(int km = 0; km < K_macro; km++) {
                 const bool sample_km  = collect_sample && (km == 0 || km == K_macro - 1);

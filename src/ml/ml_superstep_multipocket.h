@@ -5037,7 +5037,10 @@ static void cf_unstage_after_snapshot_write(void)
             }
         }
     }
-    if(!any_staged && !(need_key_resolve && any_nonopen_supp)) {return;}
+    int need_loc = (any_staged || (need_key_resolve && any_nonopen_supp)) ? 1 : 0;
+    int need_any = 0;
+    MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(!need_any) {return;}
 
     std::unordered_map<MlParticleKey, int, CfSnapKeyHash> k2p;
     if(need_key_resolve) {
