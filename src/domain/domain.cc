@@ -7214,6 +7214,9 @@ public:
             auto &batch = send[w];
             if(batch.pending) {continue;}
             batch.slices.clear();
+            batch.pin_off.clear();
+            batch.pin_runs.clear();
+            batch.pin_buf = nullptr;
             int offset = 0, last = -1, deferred = -1;
             for(int visited = 0; visited < out_peers; ++visited)
               {
@@ -7261,10 +7264,11 @@ public:
               {
                 const auto &s = batch.slices[si];
                 /* Keep every advertised receive matched even after a local device failure. */
-                const void *src = (batch.pin_buf && batch.pin_off[si] >= 0)
-                    ? (const void *) (batch.pin_buf + batch.pin_off[si])
-                    : (const void *) (windows.send[w] + s.offset);
-                const void *payload = failed ? (const void *) &failed_payload : src;
+                const void *payload = failed
+                    ? (const void *) &failed_payload
+                    : ((batch.pin_buf && si < batch.pin_off.size() && batch.pin_off[si] >= 0)
+                       ? (const void *) (batch.pin_buf + batch.pin_off[si])
+                       : (const void *) (windows.send[w] + s.offset));
                 domain_migration_mpi_check(MPI_Isend(payload, failed ? 0 : s.bytes, MPI_BYTE, s.peer,
                                                      domain_migration_tag(s), MPI_COMM_WORLD, &requests[request++]));
               }
