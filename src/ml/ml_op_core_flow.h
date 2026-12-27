@@ -224,6 +224,8 @@ struct MlCfPocketMeta {
     int      grav_periodic = 0;               /* 1 iff gravity is also periodic (BOX_PERIODIC && !GRAVITY_NOT_PERIODIC) */
     int      has_gas          = 0;
     int      has_bndry_collar = 0; /* 1 iff exterior gas collar exists (embedded pocket); 0 iff vacuum-isolated */
+    int      has_face_torque  = 0; /* 1 iff native MFM face-resolved exterior torque tau_bndry_face was measured */
+    double   tau_bndry_face[3]= {0.0, 0.0, 0.0}; /* exact face-resolved exterior MFM torque around x_com (0 internal faces!) */
     int      use_cooling      = 0;
     int      use_rt        = 0;
 };
@@ -255,6 +257,7 @@ bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t 
                                        const MlCfMemberState *loc_members, int n_loc);
 
 bool ml_op_core_flow_has_active_calibration(int pocket_slot, int64_t *ti_target_out = nullptr);
+const std::vector<MlCfMemberState> *ml_op_core_flow_get_cal_open_all(int pocket_slot);
 bool ml_op_core_flow_is_training_inflight(MPI_Comm comm, int pocket_slot);
 
 bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
