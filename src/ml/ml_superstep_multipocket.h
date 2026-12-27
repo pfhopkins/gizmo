@@ -4409,7 +4409,13 @@ static void cf_record_discrete_event_grid_spheres(int event_kind)
                     break;
                 }
                 const double r_ev = 2.0 * std::max((double)P[i].KernelRadius, (double)ForceSoftening_KernelRadius(i));
-                g_cf_spatial_grid.pending_ev_spheres.push_back({{P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]}, r_ev});
+                try {
+                    g_cf_spatial_grid.pending_ev_spheres.push_back({{P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]}, r_ev});
+                } catch(...) {
+                    g_cf_spatial_grid.pending_ev_spheres.clear();
+                    g_cf_spatial_grid.force_rebuild = true;
+                    break;
+                }
             }
         } else if(event_kind != ML_SS_EVENT_RT_INJECT && event_kind != ML_SS_EVENT_SINK_SPAWN) {
             g_cf_spatial_grid.pending_ev_spheres.clear();
@@ -5409,25 +5415,35 @@ static bool cf_rebind_pocket_indices_by_key(CfPocketCtx &pc,
     std::fill(pc.is_closing_supp.begin(), pc.is_closing_supp.end(), 0u);
     pc.closing_supp_idx.clear();
     if(pc.has_closing_supp && !pc.closing_supp_keys.empty()) {
+        std::vector<MlParticleKey> live_ck;
+        live_ck.reserve(pc.closing_supp_keys.size());
         for(const auto &ck : pc.closing_supp_keys) {
             auto it = k2p.find(ck);
             if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
                 pc.is_closing_supp[(size_t)it->second] = 1u;
                 pc.closing_supp_idx.push_back(it->second);
+                live_ck.push_back(ck);
             }
         }
+        pc.closing_supp_keys.swap(live_ck);
+        pc.has_closing_supp = !pc.closing_supp_idx.empty();
     }
     if((int)pc.is_cooling_supp.size() < NumPart) {pc.is_cooling_supp.resize((size_t)NumPart, 0u);}
     std::fill(pc.is_cooling_supp.begin(), pc.is_cooling_supp.end(), 0u);
     pc.cooling_supp_idx.clear();
     if(pc.has_cooling_supp && !pc.cooling_supp_keys.empty()) {
+        std::vector<MlParticleKey> live_ck;
+        live_ck.reserve(pc.cooling_supp_keys.size());
         for(const auto &ck : pc.cooling_supp_keys) {
             auto it = k2p.find(ck);
             if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
                 pc.is_cooling_supp[(size_t)it->second] = 1u;
                 pc.cooling_supp_idx.push_back(it->second);
+                live_ck.push_back(ck);
             }
         }
+        pc.cooling_supp_keys.swap(live_ck);
+        pc.has_cooling_supp = !pc.cooling_supp_idx.empty();
     }
     if(pc.pending_bndry_reconcile && !pc.rec_bndry_keys.empty()) {
         pc.rec_bndry_indices.resize(pc.rec_bndry_keys.size());
@@ -5729,41 +5745,201 @@ static void cf_unstage_after_snapshot_write(void)
     }
 }
 
-/* Rebind ALL open CoreFlow pockets and armed closing/cooling/reconcile suppression masks by
- * stable MlParticleKey after a rank-local rearrange_particle_sequence() (e.g. sink wind spawn). */
-static bool cf_rebind_all_after_local_rearrange(void)
+/* Sparsely rebind ALL open CoreFlow pockets and armed closing/cooling/reconcile suppression masks
+ * by stable MlParticleKey after a rank-local rearrange_particle_sequence(0, true) (e.g. sink wind
+ * spawn). Strictly O(M_local + N_spawned) on unchanged/sparse-append ranks: ZERO O(NumPart) hash
+ * table allocation, ZERO O(NumPart) std::fill, and ZERO work on ranks where !loc_chg! */
+static bool cf_rebind_all_after_local_rearrange(bool loc_chg, int orig_numpart, int orig_ngas)
 {
-    bool any_need = (g_cf_open_count > 0);
-    for(int r = 0; r < ML_CF_MAX_POCKETS && !any_need; r++) {
-        const CfPocketCtx &pc = g_cf_pockets[r];
-        if(pc.window_open || pc.has_opening_supp || pc.has_closing_supp ||
-           pc.has_cooling_supp || pc.pending_bndry_reconcile) {
-            any_need = true;
+    bool any_need = false;
+    if(loc_chg) {
+        g_cf_spatial_grid.force_rebuild = true;
+        for(int r = 0; r < ML_CF_MAX_POCKETS && !any_need; r++) {
+            const CfPocketCtx &pc = g_cf_pockets[r];
+            if(pc.window_open || pc.has_opening_supp || pc.has_closing_supp ||
+               pc.has_cooling_supp || pc.pending_bndry_reconcile) {
+                any_need = true;
+            }
         }
     }
     int need_loc = any_need ? 1 : 0, need_any = 0;
     MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     if(!need_any) {return true;}
 
+    struct StagedPocketRebind {
+        bool active = false;
+        bool has_mem = false;
+        bool has_open = false;
+        bool has_close = false;
+        bool has_cool = false;
+        bool has_rec = false;
+        std::vector<int> mem_idx;
+        std::vector<int> open_idx;
+        std::vector<int> close_idx;
+        std::vector<MlParticleKey> close_keys;
+        std::vector<int> cool_idx;
+        std::vector<MlParticleKey> cool_keys;
+        std::vector<int> rec_idx;
+    };
+    StagedPocketRebind st[ML_CF_MAX_POCKETS];
+
     int ok_loc = 1;
-    try {
-        std::unordered_map<MlParticleKey, int, CfSnapKeyHash> k2p;
-        k2p.reserve((size_t)NumPart * 2u + 8u);
-        for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
-        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-            CfPocketCtx &pc = g_cf_pockets[r];
-            if(pc.window_open || pc.has_opening_supp || pc.has_closing_supp ||
-               pc.has_cooling_supp || pc.pending_bndry_reconcile) {
-                if(!cf_rebind_pocket_indices_by_key(pc, k2p)) {ok_loc = 0;}
+    if(any_need) {
+        try {
+            std::unordered_map<MlParticleKey, int, CfSnapKeyHash> moved_k2p;
+            auto collect_moved = [&](const std::vector<MlParticleKey> &keys, const std::vector<int> &old_idx) {
+                for(size_t k = 0; k < keys.size(); k++) {
+                    const int oi = (k < old_idx.size()) ? old_idx[k] : -1;
+                    if(oi >= 0 && oi < NumPart && cf_make_key(oi) == keys[k]) {continue;}
+                    moved_k2p.emplace(keys[k], -1);
+                }
+            };
+            for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+                const CfPocketCtx &pc = g_cf_pockets[r];
+                if(pc.window_open) {collect_moved(pc.member_keys, pc.member_indices);}
+                if(pc.has_closing_supp) {collect_moved(pc.closing_supp_keys, pc.closing_supp_idx);}
+                if(pc.has_cooling_supp) {collect_moved(pc.cooling_supp_keys, pc.cooling_supp_idx);}
+                if(pc.pending_bndry_reconcile) {collect_moved(pc.rec_bndry_keys, pc.rec_bndry_indices);}
             }
+
+            if(!moved_k2p.empty()) {
+                size_t rem = moved_k2p.size();
+                auto probe_range = [&](int lo, int hi) {
+                    lo = std::max(0, lo);
+                    hi = std::min(NumPart, hi);
+                    for(int i = lo; i < hi && rem > 0; i++) {
+                        auto it = moved_k2p.find(cf_make_key(i));
+                        if(it != moved_k2p.end() && it->second < 0) {
+                            it->second = i;
+                            rem--;
+                        }
+                    }
+                };
+                /* Fast O(N_spawned + |dN_gas|) probe of newly appended/swapped boundary slices first. */
+                if(orig_numpart < NumPart) {probe_range(orig_numpart, NumPart);}
+                if(orig_ngas != N_gas) {probe_range(std::min(orig_ngas, N_gas), std::max(orig_ngas, N_gas));}
+                /* Rare compaction fallback (only if a tracked tail slot moved into an interior dead hole):
+                 * scans P[] against the tiny moved_k2p set with ZERO O(NumPart) map allocation! */
+                if(rem > 0) {probe_range(0, NumPart);}
+            }
+
+            auto resolve_key = [&](const MlParticleKey &key, int oi) -> int {
+                if(oi >= 0 && oi < NumPart && cf_make_key(oi) == key) {return oi;}
+                auto it = moved_k2p.find(key);
+                return (it != moved_k2p.end()) ? it->second : -1;
+            };
+
+            const size_t np_sz = (size_t)std::max(0, NumPart);
+            for(int r = 0; r < ML_CF_MAX_POCKETS && ok_loc; r++) {
+                CfPocketCtx &pc = g_cf_pockets[r];
+                if(!(pc.window_open || pc.has_opening_supp || pc.has_closing_supp ||
+                     pc.has_cooling_supp || pc.pending_bndry_reconcile)) {continue;}
+                st[r].active = true;
+                if(pc.window_open) {
+                    if(pc.is_inflight.size() < np_sz) {pc.is_inflight.resize(np_sz, 0u);}
+                    st[r].has_mem = true;
+                    st[r].mem_idx.resize(pc.member_keys.size());
+                    for(size_t k = 0; k < pc.member_keys.size(); k++) {
+                        const int oi = (k < pc.member_indices.size()) ? pc.member_indices[k] : -1;
+                        const int ni = resolve_key(pc.member_keys[k], oi);
+                        if(ni < 0 || ni >= NumPart) {ok_loc = 0; break;}
+                        st[r].mem_idx[k] = ni;
+                    }
+                }
+                if(ok_loc && pc.has_opening_supp) {
+                    if(pc.is_opening_supp.size() < np_sz) {pc.is_opening_supp.resize(np_sz, 0u);}
+                    st[r].has_open = true;
+                    st[r].open_idx = st[r].has_mem ? st[r].mem_idx : pc.member_indices;
+                }
+                if(ok_loc && pc.has_closing_supp) {
+                    if(pc.is_closing_supp.size() < np_sz) {pc.is_closing_supp.resize(np_sz, 0u);}
+                    st[r].has_close = true;
+                    st[r].close_idx.reserve(pc.closing_supp_keys.size());
+                    st[r].close_keys.reserve(pc.closing_supp_keys.size());
+                    for(size_t k = 0; k < pc.closing_supp_keys.size(); k++) {
+                        const int oi = (k < pc.closing_supp_idx.size()) ? pc.closing_supp_idx[k] : -1;
+                        const int ni = resolve_key(pc.closing_supp_keys[k], oi);
+                        if(ni >= 0 && ni < NumPart) {
+                            st[r].close_idx.push_back(ni);
+                            st[r].close_keys.push_back(pc.closing_supp_keys[k]);
+                        }
+                    }
+                }
+                if(ok_loc && pc.has_cooling_supp) {
+                    if(pc.is_cooling_supp.size() < np_sz) {pc.is_cooling_supp.resize(np_sz, 0u);}
+                    st[r].has_cool = true;
+                    st[r].cool_idx.reserve(pc.cooling_supp_keys.size());
+                    st[r].cool_keys.reserve(pc.cooling_supp_keys.size());
+                    for(size_t k = 0; k < pc.cooling_supp_keys.size(); k++) {
+                        const int oi = (k < pc.cooling_supp_idx.size()) ? pc.cooling_supp_idx[k] : -1;
+                        const int ni = resolve_key(pc.cooling_supp_keys[k], oi);
+                        if(ni >= 0 && ni < NumPart) {
+                            st[r].cool_idx.push_back(ni);
+                            st[r].cool_keys.push_back(pc.cooling_supp_keys[k]);
+                        }
+                    }
+                }
+                if(ok_loc && pc.pending_bndry_reconcile && !pc.rec_bndry_keys.empty()) {
+                    st[r].has_rec = true;
+                    st[r].rec_idx.resize(pc.rec_bndry_keys.size());
+                    for(size_t k = 0; k < pc.rec_bndry_keys.size(); k++) {
+                        const int oi = (k < pc.rec_bndry_indices.size()) ? pc.rec_bndry_indices[k] : -1;
+                        const int ni = resolve_key(pc.rec_bndry_keys[k], oi);
+                        if(ni < 0 || ni >= NumPart) {ok_loc = 0; break;}
+                        st[r].rec_idx[k] = ni;
+                    }
+                }
+            }
+        } catch(...) {
+            ok_loc = 0;
         }
-        g_cf_spatial_grid.force_rebuild = true;
-    } catch(...) {
-        ok_loc = 0;
     }
+
     int ok_all = 0;
     MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    return (ok_all != 0);
+    if(!ok_all) {return false;}
+
+    if(any_need) {
+        const size_t np_sz = (size_t)std::max(0, NumPart);
+        auto sparse_update_mask = [&](std::vector<uint8_t> &mask, const std::vector<int> &old_idx,
+                                      const std::vector<int> &new_idx) noexcept {
+            for(int oi : old_idx) {
+                if(oi >= 0 && (size_t)oi < mask.size()) {mask[(size_t)oi] = 0u;}
+            }
+            if(mask.size() > np_sz) {mask.resize(np_sz);}
+            for(int ni : new_idx) {
+                if(ni >= 0 && (size_t)ni < mask.size()) {mask[(size_t)ni] = 1u;}
+            }
+        };
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            if(!st[r].active) {continue;}
+            CfPocketCtx &pc = g_cf_pockets[r];
+            if(st[r].has_mem) {
+                sparse_update_mask(pc.is_inflight, pc.member_indices, st[r].mem_idx);
+                pc.member_indices.swap(st[r].mem_idx);
+            }
+            if(st[r].has_open) {
+                sparse_update_mask(pc.is_opening_supp, pc.opening_supp_idx, st[r].open_idx);
+                pc.opening_supp_idx.swap(st[r].open_idx);
+            }
+            if(st[r].has_close) {
+                sparse_update_mask(pc.is_closing_supp, pc.closing_supp_idx, st[r].close_idx);
+                pc.closing_supp_idx.swap(st[r].close_idx);
+                pc.closing_supp_keys.swap(st[r].close_keys);
+                pc.has_closing_supp = !pc.closing_supp_idx.empty();
+            }
+            if(st[r].has_cool) {
+                sparse_update_mask(pc.is_cooling_supp, pc.cooling_supp_idx, st[r].cool_idx);
+                pc.cooling_supp_idx.swap(st[r].cool_idx);
+                pc.cooling_supp_keys.swap(st[r].cool_keys);
+                pc.has_cooling_supp = !pc.cooling_supp_idx.empty();
+            }
+            if(st[r].has_rec) {
+                pc.rec_bndry_indices.swap(st[r].rec_idx);
+            }
+        }
+    }
+    return true;
 }
 
 /* Returns true iff any open pocket was closed or elapsed-recovered (so callers such as the

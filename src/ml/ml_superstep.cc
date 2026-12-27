@@ -330,6 +330,7 @@ struct MlSsLiveCtx
     std::vector<MlParticleKey> recovery_cohort_keys;
     std::vector<uint8_t>     recovery_cohort_mask;
     std::vector<MlParticleKey> cooling_keys_local;
+    std::vector<int>         cooling_idx_local;
     std::vector<uint8_t>     is_cooling_suppressed;
     int                      last_density_trial_h_complete = 1;
     std::vector<std::pair<int, double>> last_density_trials;
@@ -353,6 +354,7 @@ struct MlSsLiveCtx
     std::vector<int64_t>     member_native_dt_steps;
     std::vector<MlParticleKey> member_keys;
     std::vector<MlParticleKey> closing_keys_local;
+    std::vector<int>         closing_idx_local;
     std::vector<MlSsMemberSnap> open_snaps_local;
     std::vector<MlSsMemberProp> open_props_local;
     std::vector<double>      pending_chord_vel;
@@ -390,6 +392,9 @@ struct MlSsLiveCtx
     std::vector<MlParticleKey> snap_closing_supp_keys;
     std::vector<MlParticleKey> snap_cooling_supp_keys;
     std::vector<MlParticleKey> snap_carried_dp_keys;
+    std::vector<int>         snap_carried_dp_old_idx;
+    int                      local_rearr_orig_numpart = 0;
+    int                      local_rearr_orig_ngas    = 0;
     std::unique_ptr<Kokkos::DefaultExecutionSpace> fg_exec_ptr;
 };
 
@@ -2386,6 +2391,8 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     else {std::fill(c->is_closing_suppressed.begin(), c->is_closing_suppressed.end(), 0u);}
     if((int)c->is_inflight.size() < NumPart) {c->is_inflight.assign((size_t)NumPart, 0u);}
     c->closing_keys_local.assign(keys, keys + n_local);
+    c->closing_idx_local.clear();
+    c->closing_idx_local.reserve((size_t)n_local);
 
     /* Mode B atomic E2 commit at t_1 (still fenced inside Engine 2 until BOTH opening/intermediate
      * AND closing reciprocal impulses have been folded into core (x1, v1)!). */
@@ -2410,6 +2417,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
         if((int)c->is_cooling_suppressed.size() < NumPart) {c->is_cooling_suppressed.assign((size_t)NumPart, 0u);}
         else {std::fill(c->is_cooling_suppressed.begin(), c->is_cooling_suppressed.end(), 0u);}
         c->cooling_keys_local.clear();
+        c->cooling_idx_local.clear();
     }
 
     const bool use_proj = (c->open_props_projected != 0 && (int)c->open_props_local.size() == n_local);
@@ -2451,6 +2459,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             if(i < (int)c->is_cooling_suppressed.size()) {
                 c->is_cooling_suppressed[(size_t)i] = 1u;
                 c->cooling_keys_local.push_back(keys[k]);
+                c->cooling_idx_local.push_back(i);
             }
         } else if(c->window_has_gas && i < (int)c->is_cooling_suppressed.size()) {
             /* Also mark committed non-gas core members (e.g. Type 4/5 RT sources) in is_cooling_suppressed
@@ -2458,9 +2467,11 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
              * already injected and evolved over [t_0, t_1] by ml_op_rt! */
             c->is_cooling_suppressed[(size_t)i] = 1u;
             c->cooling_keys_local.push_back(keys[k]);
+            c->cooling_idx_local.push_back(i);
         }
         P[i].Ti_current = All.Ti_Current;
         c->is_closing_suppressed[(size_t)i] = 1u;
+        c->closing_idx_local.push_back(i);
         c->is_inflight[(size_t)i] = 0u;
     }
     /* Stage 4.2B: exact-once cross-cut metal ledger replay + thermo refresh (100% MPI-free!) */
@@ -2831,10 +2842,13 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                 if((int)c->is_closing_suppressed.size() < NumPart) {c->is_closing_suppressed.assign((size_t)NumPart, 0u);}
                 else {std::fill(c->is_closing_suppressed.begin(), c->is_closing_suppressed.end(), 0u);}
                 c->closing_keys_local.assign(keys, keys + n_local);
+                c->closing_idx_local.clear();
+                c->closing_idx_local.reserve((size_t)n_local);
                 if(c->window_has_gas) {
                     if((int)c->is_cooling_suppressed.size() < NumPart) {c->is_cooling_suppressed.assign((size_t)NumPart, 0u);}
                     else {std::fill(c->is_cooling_suppressed.begin(), c->is_cooling_suppressed.end(), 0u);}
                     c->cooling_keys_local.clear();
+                    c->cooling_idx_local.clear();
                 }
             }
 
@@ -2872,6 +2886,7 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                     if(!c->restore_is_late_pre_drift && i < (int)c->is_cooling_suppressed.size()) {
                         c->is_cooling_suppressed[(size_t)i] = 1u;
                         c->cooling_keys_local.push_back(keys[k]);
+                        c->cooling_idx_local.push_back(i);
                     }
                 }
                 P[i].Ti_current = All.Ti_Current;
@@ -2884,6 +2899,7 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                     P[i].dt_step    = dt_sync;
                     P[i].TimeBin    = b_sync;
                     c->is_closing_suppressed[(size_t)i] = 1u;
+                    c->closing_idx_local.push_back(i);
                 }
                 if(i < (int)c->is_inflight.size()) {c->is_inflight[(size_t)i] = 0u;}
             }
@@ -2911,6 +2927,7 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
 #endif
         } else if(!c->restore_is_late_pre_drift) {
             c->closing_keys_local.clear();
+            c->closing_idx_local.clear();
             c->has_closing_supp        = 0;
             c->has_closing_supp_global = 1;
             if(c->window_has_gas) {c->cooling_suppressed_this_step = 1;}
@@ -5986,6 +6003,7 @@ void ml_superstep_end_of_step(void)
             std::fill(g_ss_ctx.is_cooling_suppressed.begin(), g_ss_ctx.is_cooling_suppressed.end(), 0u);
         }
         g_ss_ctx.cooling_keys_local.clear();
+        g_ss_ctx.cooling_idx_local.clear();
         g_ss_ctx.cooling_suppressed_this_step = 0;
     }
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -6671,6 +6689,7 @@ void ml_superstep_clear_closing_suppression(void)
                 std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
             }
             g_ss_ctx.closing_keys_local.clear();
+            g_ss_ctx.closing_idx_local.clear();
             g_ss_ctx.has_closing_supp        = 0;
             g_ss_ctx.has_closing_supp_global = 0;
         }
@@ -6826,6 +6845,7 @@ void ml_superstep_clear_closing_suppression(void)
             std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
         }
         g_ss_ctx.closing_keys_local.clear();
+        g_ss_ctx.closing_idx_local.clear();
         g_ss_ctx.has_closing_supp        = 0;
         g_ss_ctx.has_closing_supp_global = 0;
     }
@@ -10384,8 +10404,13 @@ void ml_superstep_before_closing_kick(void)
             std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
         }
         g_ss_ctx.closing_keys_local = g_ss_ctx.member_keys;
+        g_ss_ctx.closing_idx_local.clear();
+        g_ss_ctx.closing_idx_local.reserve(g_ss_ctx.member_indices.size());
         for(int i : g_ss_ctx.member_indices) {
-            if(i >= 0 && i < NumPart) {g_ss_ctx.is_closing_suppressed[(size_t)i] = 1u;}
+            if(i >= 0 && i < NumPart) {
+                g_ss_ctx.is_closing_suppressed[(size_t)i] = 1u;
+                g_ss_ctx.closing_idx_local.push_back(i);
+            }
         }
         g_ss_ctx.has_closing_supp             = g_ss_ctx.member_indices.empty() ? 0 : 1;
         g_ss_ctx.has_closing_supp_global      = 1;
@@ -10921,6 +10946,7 @@ void ml_superstep_before_discrete_event(int event_kind)
             std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
         }
         g_ss_ctx.closing_keys_local.clear();
+        g_ss_ctx.closing_idx_local.clear();
     }
 
     wakeup_sidecar_invalidate();
@@ -11337,14 +11363,17 @@ static void ml_ss_remap_closing_suppression_collective(MPI_Comm comm,
     g_ss_ctx.is_closing_suppressed.assign((size_t)std::max(0, n_local), 0u);
     if(g_ss_ctx.cooling_suppressed_this_step) {
         g_ss_ctx.is_cooling_suppressed.assign((size_t)std::max(0, n_local), 0u);
+        g_ss_ctx.cooling_idx_local.clear();
     }
     g_ss_ctx.closing_keys_local.clear();
+    g_ss_ctx.closing_idx_local.clear();
     int n_matched = 0;
     for(int i = 0; i < n_local; i++) {
         const MlParticleKey &k = local_keys[i];
         if(std::binary_search(all_keys.begin(), all_keys.end(), k, key_less)) {
             g_ss_ctx.is_closing_suppressed[(size_t)i] = 1u;
             g_ss_ctx.closing_keys_local.push_back(k);
+            g_ss_ctx.closing_idx_local.push_back(i);
             if(g_ss_ctx.cooling_suppressed_this_step) {
                 bool is_g = false;
                 if(local_is_gas) {
@@ -11355,7 +11384,10 @@ static void ml_ss_remap_closing_suppression_collective(MPI_Comm comm,
                     is_g = (P[i].Type == 0);
                 }
 #endif
-                if(is_g) {g_ss_ctx.is_cooling_suppressed[(size_t)i] = 1u;}
+                if(is_g) {
+                    g_ss_ctx.is_cooling_suppressed[(size_t)i] = 1u;
+                    g_ss_ctx.cooling_idx_local.push_back(i);
+                }
             }
             n_matched++;
         }
@@ -11398,6 +11430,7 @@ static void ml_ss_remap_cooling_suppression_collective(MPI_Comm comm,
 
     g_ss_ctx.is_cooling_suppressed.assign((size_t)std::max(0, n_local), 0u);
     g_ss_ctx.cooling_keys_local.clear();
+    g_ss_ctx.cooling_idx_local.clear();
     for(int i = 0; i < n_local; i++) {
         const MlParticleKey &k = local_keys[i];
         if(std::binary_search(all_keys.begin(), all_keys.end(), k, ml_ss_key_less)) {
@@ -11413,6 +11446,7 @@ static void ml_ss_remap_cooling_suppression_collective(MPI_Comm comm,
             if(is_g) {
                 g_ss_ctx.is_cooling_suppressed[(size_t)i] = 1u;
                 g_ss_ctx.cooling_keys_local.push_back(k);
+                g_ss_ctx.cooling_idx_local.push_back(i);
             }
         }
     }
@@ -11491,14 +11525,18 @@ void ml_superstep_after_domain_decomp(void)
         g_ss_ctx.is_closing_suppressed.assign((size_t)std::max(0, NumPart), 0u);
         g_ss_ctx.is_cooling_suppressed.assign((size_t)std::max(0, NumPart), 0u);
         g_ss_ctx.closing_keys_local = g_ss_ctx.member_keys;
+        g_ss_ctx.closing_idx_local.clear();
         g_ss_ctx.cooling_keys_local.clear();
+        g_ss_ctx.cooling_idx_local.clear();
         for(size_t k = 0; k < g_ss_ctx.member_indices.size(); k++) {
             const int i = g_ss_ctx.member_indices[k];
             if(i >= 0 && i < NumPart) {
                 g_ss_ctx.is_closing_suppressed[(size_t)i] = 1u;
+                g_ss_ctx.closing_idx_local.push_back(i);
                 if(P[i].Type == 0) {
                     g_ss_ctx.is_cooling_suppressed[(size_t)i] = 1u;
                     g_ss_ctx.cooling_keys_local.push_back(g_ss_ctx.member_keys[k]);
+                    g_ss_ctx.cooling_idx_local.push_back(i);
                 }
             }
         }
@@ -11686,7 +11724,7 @@ void ml_superstep_after_snapshot_write(void)
     MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     if(need_any) {
         std::vector<uint8_t> close_tmp, cool_tmp;
-        std::vector<int> dp_tmp, mem_idx_tmp;
+        std::vector<int> close_idx_tmp, cool_idx_tmp, dp_tmp, mem_idx_tmp;
         int rm_loc = 1;
         if(loc_rearr) {
             struct SsSnapKHash {
@@ -11698,18 +11736,22 @@ void ml_superstep_after_snapshot_write(void)
                 for(int i = 0; i < NumPart; i++) {k2p[make_particle_key(i)] = i;}
                 if(g_ss_ctx.has_closing_supp) {
                     close_tmp.assign((size_t)std::max(0, NumPart), 0u);
+                    close_idx_tmp.reserve(g_ss_ctx.snap_closing_supp_keys.size());
                     for(const auto &k : g_ss_ctx.snap_closing_supp_keys) {
                         auto it = k2p.find(k);
                         if(it == k2p.end() || it->second < 0 || it->second >= NumPart) {rm_loc = 0; break;}
                         close_tmp[(size_t)it->second] = 1u;
+                        close_idx_tmp.push_back(it->second);
                     }
                 }
                 if(rm_loc && g_ss_ctx.cooling_suppressed_this_step) {
                     cool_tmp.assign((size_t)std::max(0, NumPart), 0u);
+                    cool_idx_tmp.reserve(g_ss_ctx.snap_cooling_supp_keys.size());
                     for(const auto &k : g_ss_ctx.snap_cooling_supp_keys) {
                         auto it = k2p.find(k);
                         if(it == k2p.end() || it->second < 0 || it->second >= NumPart) {rm_loc = 0; break;}
                         cool_tmp[(size_t)it->second] = 1u;
+                        cool_idx_tmp.push_back(it->second);
                     }
                 }
                 if(rm_loc && !g_ss_ctx.snap_carried_dp_keys.empty()) {
@@ -11746,8 +11788,14 @@ void ml_superstep_after_snapshot_write(void)
             return;
         }
         if(loc_rearr) {
-            if(g_ss_ctx.has_closing_supp) {g_ss_ctx.is_closing_suppressed.swap(close_tmp);}
-            if(g_ss_ctx.cooling_suppressed_this_step) {g_ss_ctx.is_cooling_suppressed.swap(cool_tmp);}
+            if(g_ss_ctx.has_closing_supp) {
+                g_ss_ctx.is_closing_suppressed.swap(close_tmp);
+                g_ss_ctx.closing_idx_local.swap(close_idx_tmp);
+            }
+            if(g_ss_ctx.cooling_suppressed_this_step) {
+                g_ss_ctx.is_cooling_suppressed.swap(cool_tmp);
+                g_ss_ctx.cooling_idx_local.swap(cool_idx_tmp);
+            }
             if(!g_ss_ctx.snap_carried_dp_keys.empty()) {
                 g_ss_ctx.carried_dp_idx.swap(dp_tmp);
                 g_ss_ctx.carried_dp_decomps    = cdec;
@@ -11760,10 +11808,17 @@ void ml_superstep_after_snapshot_write(void)
     g_ss_ctx.snap_cooling_supp_keys.clear();
     g_ss_ctx.snap_carried_dp_keys.clear();
     g_ss_ctx.snap_supp_stamp_valid = false;
-    /* Retire carried chord/boundary P[].dp now while rebound slots are valid: savepositions()
-     * already forces a full tree rebuild (and FoF/SUBFIND discards the tree via domain_Decomposition),
-     * so clearing P[].dp here prevents stale leftover impulses from being re-applied later! */
-    ss_clear_carried_chord_dp();
+    /* Retire carried chord/boundary P[].dp now while rebound slots are valid; if ANY rank
+     * actually carried pending P[].dp, force a full tree rebuild so reused gravity-tree node
+     * moments cannot lose the retired chord-velocity impulse when FOF is not active. */
+    {
+        int had_dp_loc = g_ss_ctx.carried_dp_idx.empty() ? 0 : 1, had_dp_any = 0;
+        MPI_Allreduce(&had_dp_loc, &had_dp_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(had_dp_any != 0) {
+            ss_clear_carried_chord_dp();
+            TreeReconstructFlag = 1;
+        }
+    }
 
     if(!g_ss_ctx.snap_vel_swapped) {return;}
     const size_t n = std::min(g_ss_ctx.member_indices.size(), g_ss_ctx.snap_saved_vel.size() / 3u);
@@ -11782,28 +11837,37 @@ void ml_superstep_before_local_rearrange(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.mode == 0) {return;}
     g_ss_ctx.snap_carried_dp_keys.clear();
+    g_ss_ctx.snap_carried_dp_old_idx.clear();
     long long cdec0 = 0LL, crearr0 = 0LL;
     ghost_exchange_topology_stamp(&cdec0, &crearr0);
-    g_ss_ctx.snap_supp_decomps     = cdec0;
-    g_ss_ctx.snap_supp_rearranges  = crearr0;
-    g_ss_ctx.snap_supp_stamp_valid = true;
+    g_ss_ctx.local_rearr_orig_numpart = NumPart;
+    g_ss_ctx.local_rearr_orig_ngas    = N_gas;
+    g_ss_ctx.snap_supp_decomps        = cdec0;
+    g_ss_ctx.snap_supp_rearranges     = crearr0;
+    g_ss_ctx.snap_supp_stamp_valid    = true;
     int pre_loc = 1;
     if(!g_ss_ctx.carried_dp_idx.empty() &&
        cdec0 == g_ss_ctx.carried_dp_decomps && crearr0 == g_ss_ctx.carried_dp_rearranges) {
         try {
             g_ss_ctx.snap_carried_dp_keys.reserve(g_ss_ctx.carried_dp_idx.size());
+            g_ss_ctx.snap_carried_dp_old_idx.reserve(g_ss_ctx.carried_dp_idx.size());
             for(int idx : g_ss_ctx.carried_dp_idx) {
-                if(idx >= 0 && idx < NumPart) {g_ss_ctx.snap_carried_dp_keys.push_back(make_particle_key(idx));}
+                if(idx >= 0 && idx < NumPart) {
+                    g_ss_ctx.snap_carried_dp_keys.push_back(make_particle_key(idx));
+                    g_ss_ctx.snap_carried_dp_old_idx.push_back(idx);
+                }
             }
         } catch(...) {
             pre_loc = 0;
             g_ss_ctx.snap_carried_dp_keys.clear();
+            g_ss_ctx.snap_carried_dp_old_idx.clear();
         }
     }
     int pre_all = 0;
     MPI_Allreduce(&pre_loc, &pre_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!pre_all) {
         g_ss_ctx.snap_carried_dp_keys.clear();
+        g_ss_ctx.snap_carried_dp_old_idx.clear();
         g_ss_ctx.snap_supp_stamp_valid = false;
         gizmo_request_controlled_stop(7898, "ml_superstep: failed to save carried_dp_idx keys before local rearrange",
                                       __FILE__, __LINE__, __FUNCTION__);
@@ -11821,16 +11885,20 @@ void ml_superstep_after_local_rearrange(void)
     ghost_exchange_topology_stamp(&cdec, &crearr);
     const bool loc_chg = !g_ss_ctx.snap_supp_stamp_valid ||
                          (cdec != g_ss_ctx.snap_supp_decomps || crearr != g_ss_ctx.snap_supp_rearranges);
+    const int orig_np = g_ss_ctx.local_rearr_orig_numpart;
+    const int orig_ng = g_ss_ctx.local_rearr_orig_ngas;
     g_ss_ctx.snap_supp_stamp_valid = false;
     int chg_loc = loc_chg ? 1 : 0, chg_any = 0;
     MPI_Allreduce(&chg_loc, &chg_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     if(!chg_any) {
         g_ss_ctx.snap_carried_dp_keys.clear();
+        g_ss_ctx.snap_carried_dp_old_idx.clear();
         return;
     }
 
-    if(!ml_ss_mp_coord::cf_rebind_all_after_local_rearrange()) {
+    if(!ml_ss_mp_coord::cf_rebind_all_after_local_rearrange(loc_chg, orig_np, orig_ng)) {
         g_ss_ctx.snap_carried_dp_keys.clear();
+        g_ss_ctx.snap_carried_dp_old_idx.clear();
         gizmo_request_controlled_stop(7898, "ml_superstep: failed to rebind CoreFlow suppression/members after local rearrange",
                                       __FILE__, __LINE__, __FUNCTION__);
         gizmo_exit_bad_stop_if_requested("ml_superstep:cf_local_rearrange");
@@ -11838,55 +11906,112 @@ void ml_superstep_after_local_rearrange(void)
         return;
     }
 
-    const bool need_prim = loc_chg && (g_ss_ctx.window_open || g_ss_ctx.has_closing_supp ||
+    const bool need_prim = loc_chg && (g_ss_ctx.window_open || g_ss_ctx.has_opening_supp ||
+                                       g_ss_ctx.has_closing_supp ||
                                        g_ss_ctx.cooling_suppressed_this_step ||
                                        !g_ss_ctx.snap_carried_dp_keys.empty());
-    std::vector<uint8_t> inf_tmp, close_tmp, cool_tmp;
-    std::vector<int> mem_tmp, dp_tmp;
+    std::vector<int> mem_tmp, close_idx_tmp, cool_idx_tmp, dp_tmp;
+    std::vector<MlParticleKey> close_keys_tmp, cool_keys_tmp;
+    bool close_old_exact = false, cool_old_exact = false;
     int ok_loc = 1;
     if(need_prim) {
         struct SsRearrKHash {
             size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
         };
         try {
-            std::unordered_map<MlParticleKey, int, SsRearrKHash> k2p;
-            k2p.reserve((size_t)NumPart * 2u + 8u);
-            for(int i = 0; i < NumPart; i++) {k2p[make_particle_key(i)] = i;}
+            std::unordered_map<MlParticleKey, int, SsRearrKHash> moved_k2p;
+            auto collect_moved = [&](const std::vector<MlParticleKey> &keys, const std::vector<int> &old_idx) {
+                for(size_t k = 0; k < keys.size(); k++) {
+                    const int oi = (k < old_idx.size()) ? old_idx[k] : -1;
+                    if(oi >= 0 && oi < NumPart && make_particle_key(oi) == keys[k]) {continue;}
+                    moved_k2p.emplace(keys[k], -1);
+                }
+            };
+            close_old_exact = (g_ss_ctx.closing_idx_local.size() == g_ss_ctx.closing_keys_local.size());
+            cool_old_exact  = (g_ss_ctx.cooling_idx_local.size() == g_ss_ctx.cooling_keys_local.size());
+            if(g_ss_ctx.window_open) {collect_moved(g_ss_ctx.member_keys, g_ss_ctx.member_indices);}
+            if(g_ss_ctx.has_closing_supp) {
+                collect_moved(g_ss_ctx.closing_keys_local,
+                              close_old_exact ? g_ss_ctx.closing_idx_local : std::vector<int>{});
+            }
+            if(g_ss_ctx.cooling_suppressed_this_step) {
+                collect_moved(g_ss_ctx.cooling_keys_local,
+                              cool_old_exact ? g_ss_ctx.cooling_idx_local : std::vector<int>{});
+            }
+            if(!g_ss_ctx.snap_carried_dp_keys.empty()) {
+                collect_moved(g_ss_ctx.snap_carried_dp_keys, g_ss_ctx.snap_carried_dp_old_idx);
+            }
+
+            if(!moved_k2p.empty()) {
+                size_t rem = moved_k2p.size();
+                auto probe_range = [&](int lo, int hi) {
+                    lo = std::max(0, lo);
+                    hi = std::min(NumPart, hi);
+                    for(int i = lo; i < hi && rem > 0; i++) {
+                        auto it = moved_k2p.find(make_particle_key(i));
+                        if(it != moved_k2p.end() && it->second < 0) {
+                            it->second = i;
+                            rem--;
+                        }
+                    }
+                };
+                if(orig_np < NumPart) {probe_range(orig_np, NumPart);}
+                if(orig_ng != N_gas) {probe_range(std::min(orig_ng, N_gas), std::max(orig_ng, N_gas));}
+                if(rem > 0) {probe_range(0, NumPart);}
+            }
+
+            auto resolve_key = [&](const MlParticleKey &key, int oi) -> int {
+                if(oi >= 0 && oi < NumPart && make_particle_key(oi) == key) {return oi;}
+                auto it = moved_k2p.find(key);
+                return (it != moved_k2p.end()) ? it->second : -1;
+            };
+
+            const size_t np_sz = (size_t)std::max(0, NumPart);
             if(g_ss_ctx.window_open) {
-                inf_tmp.assign((size_t)std::max(0, NumPart), 0u);
-                mem_tmp.reserve(g_ss_ctx.member_keys.size());
-                for(const auto &k : g_ss_ctx.member_keys) {
-                    auto it = k2p.find(k);
-                    if(it == k2p.end() || it->second < 0 || it->second >= NumPart) {ok_loc = 0; break;}
-                    mem_tmp.push_back(it->second);
-                    inf_tmp[(size_t)it->second] = 1u;
+                if(g_ss_ctx.is_inflight.size() < np_sz) {g_ss_ctx.is_inflight.resize(np_sz, 0u);}
+                if(g_ss_ctx.has_opening_supp && g_ss_ctx.is_opening_suppressed.size() < np_sz) {
+                    g_ss_ctx.is_opening_suppressed.resize(np_sz, 0u);
+                }
+                mem_tmp.resize(g_ss_ctx.member_keys.size());
+                for(size_t k = 0; k < g_ss_ctx.member_keys.size(); k++) {
+                    const int oi = (k < g_ss_ctx.member_indices.size()) ? g_ss_ctx.member_indices[k] : -1;
+                    const int ni = resolve_key(g_ss_ctx.member_keys[k], oi);
+                    if(ni < 0 || ni >= NumPart) {ok_loc = 0; break;}
+                    mem_tmp[k] = ni;
                 }
             }
             if(ok_loc && g_ss_ctx.has_closing_supp) {
-                close_tmp.assign((size_t)std::max(0, NumPart), 0u);
-                for(const auto &k : g_ss_ctx.closing_keys_local) {
-                    auto it = k2p.find(k);
-                    if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
-                        close_tmp[(size_t)it->second] = 1u;
+                if(g_ss_ctx.is_closing_suppressed.size() < np_sz) {g_ss_ctx.is_closing_suppressed.resize(np_sz, 0u);}
+                close_idx_tmp.reserve(g_ss_ctx.closing_keys_local.size());
+                close_keys_tmp.reserve(g_ss_ctx.closing_keys_local.size());
+                for(size_t k = 0; k < g_ss_ctx.closing_keys_local.size(); k++) {
+                    const int oi = (close_old_exact && k < g_ss_ctx.closing_idx_local.size()) ? g_ss_ctx.closing_idx_local[k] : -1;
+                    const int ni = resolve_key(g_ss_ctx.closing_keys_local[k], oi);
+                    if(ni >= 0 && ni < NumPart) {
+                        close_idx_tmp.push_back(ni);
+                        close_keys_tmp.push_back(g_ss_ctx.closing_keys_local[k]);
                     }
                 }
             }
             if(ok_loc && g_ss_ctx.cooling_suppressed_this_step) {
-                cool_tmp.assign((size_t)std::max(0, NumPart), 0u);
-                for(const auto &k : g_ss_ctx.cooling_keys_local) {
-                    auto it = k2p.find(k);
-                    if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
-                        cool_tmp[(size_t)it->second] = 1u;
+                if(g_ss_ctx.is_cooling_suppressed.size() < np_sz) {g_ss_ctx.is_cooling_suppressed.resize(np_sz, 0u);}
+                cool_idx_tmp.reserve(g_ss_ctx.cooling_keys_local.size());
+                cool_keys_tmp.reserve(g_ss_ctx.cooling_keys_local.size());
+                for(size_t k = 0; k < g_ss_ctx.cooling_keys_local.size(); k++) {
+                    const int oi = (cool_old_exact && k < g_ss_ctx.cooling_idx_local.size()) ? g_ss_ctx.cooling_idx_local[k] : -1;
+                    const int ni = resolve_key(g_ss_ctx.cooling_keys_local[k], oi);
+                    if(ni >= 0 && ni < NumPart) {
+                        cool_idx_tmp.push_back(ni);
+                        cool_keys_tmp.push_back(g_ss_ctx.cooling_keys_local[k]);
                     }
                 }
             }
             if(ok_loc && !g_ss_ctx.snap_carried_dp_keys.empty()) {
                 dp_tmp.reserve(g_ss_ctx.snap_carried_dp_keys.size());
-                for(const auto &k : g_ss_ctx.snap_carried_dp_keys) {
-                    auto it = k2p.find(k);
-                    if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
-                        dp_tmp.push_back(it->second);
-                    }
+                for(size_t k = 0; k < g_ss_ctx.snap_carried_dp_keys.size(); k++) {
+                    const int oi = (k < g_ss_ctx.snap_carried_dp_old_idx.size()) ? g_ss_ctx.snap_carried_dp_old_idx[k] : -1;
+                    const int ni = resolve_key(g_ss_ctx.snap_carried_dp_keys[k], oi);
+                    if(ni >= 0 && ni < NumPart) {dp_tmp.push_back(ni);}
                 }
             }
         } catch(...) {
@@ -11897,6 +12022,7 @@ void ml_superstep_after_local_rearrange(void)
     MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!ok_all) {
         g_ss_ctx.snap_carried_dp_keys.clear();
+        g_ss_ctx.snap_carried_dp_old_idx.clear();
         gizmo_request_controlled_stop(7898, "ml_superstep: failed to rebind Primary state after local rearrange",
                                       __FILE__, __LINE__, __FUNCTION__);
         gizmo_exit_bad_stop_if_requested("ml_superstep:prim_local_rearrange");
@@ -11904,12 +12030,39 @@ void ml_superstep_after_local_rearrange(void)
         return;
     }
     if(need_prim) {
+        const size_t np_sz = (size_t)std::max(0, NumPart);
+        auto sparse_update_mask = [&](std::vector<uint8_t> &mask, const std::vector<int> &old_idx,
+                                      bool old_exact, const std::vector<int> &new_idx) noexcept {
+            if(old_exact) {
+                for(int oi : old_idx) {
+                    if(oi >= 0 && (size_t)oi < mask.size()) {mask[(size_t)oi] = 0u;}
+                }
+            } else {
+                std::fill(mask.begin(), mask.end(), 0u);
+            }
+            if(mask.size() > np_sz) {mask.resize(np_sz);}
+            for(int ni : new_idx) {
+                if(ni >= 0 && (size_t)ni < mask.size()) {mask[(size_t)ni] = 1u;}
+            }
+        };
         if(g_ss_ctx.window_open) {
+            sparse_update_mask(g_ss_ctx.is_inflight, g_ss_ctx.member_indices, true, mem_tmp);
+            if(g_ss_ctx.has_opening_supp) {
+                sparse_update_mask(g_ss_ctx.is_opening_suppressed, g_ss_ctx.member_indices, true, mem_tmp);
+            }
             g_ss_ctx.member_indices.swap(mem_tmp);
-            g_ss_ctx.is_inflight.swap(inf_tmp);
         }
-        if(g_ss_ctx.has_closing_supp) {g_ss_ctx.is_closing_suppressed.swap(close_tmp);}
-        if(g_ss_ctx.cooling_suppressed_this_step) {g_ss_ctx.is_cooling_suppressed.swap(cool_tmp);}
+        if(g_ss_ctx.has_closing_supp) {
+            sparse_update_mask(g_ss_ctx.is_closing_suppressed, g_ss_ctx.closing_idx_local, close_old_exact, close_idx_tmp);
+            g_ss_ctx.closing_idx_local.swap(close_idx_tmp);
+            g_ss_ctx.closing_keys_local.swap(close_keys_tmp);
+            g_ss_ctx.has_closing_supp = g_ss_ctx.closing_idx_local.empty() ? 0 : 1;
+        }
+        if(g_ss_ctx.cooling_suppressed_this_step) {
+            sparse_update_mask(g_ss_ctx.is_cooling_suppressed, g_ss_ctx.cooling_idx_local, cool_old_exact, cool_idx_tmp);
+            g_ss_ctx.cooling_idx_local.swap(cool_idx_tmp);
+            g_ss_ctx.cooling_keys_local.swap(cool_keys_tmp);
+        }
         if(!g_ss_ctx.snap_carried_dp_keys.empty()) {
             g_ss_ctx.carried_dp_idx.swap(dp_tmp);
             g_ss_ctx.carried_dp_decomps    = cdec;
@@ -11917,6 +12070,7 @@ void ml_superstep_after_local_rearrange(void)
         }
     }
     g_ss_ctx.snap_carried_dp_keys.clear();
+    g_ss_ctx.snap_carried_dp_old_idx.clear();
 #endif
 }
 
