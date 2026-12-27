@@ -5593,10 +5593,6 @@ void ml_superstep_pre_timestep_layout(void)
         reconstruct_timebins();
         make_list_of_active_particles();
     }
-    if(ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {
-        ss_presize_act_bin_scratch();
-        if(ss_coreflow_eligible()) {ml_ss_mp_coord::cf_presize_pocket_masks();}
-    }
 #endif
 }
 
@@ -10473,6 +10469,47 @@ int ml_superstep_maybe_promote_bin(int i, int native_bin)
 void ml_superstep_arm_drift_after_opening_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    /* Collectively pre-reserve carried_dp_idx capacity for ALL newly opening CoreFlow + Primary
+     * cohorts BEFORE mutating any P[].dp or P[].Vel so opening-kick bookkeeping is 100% noexcept! */
+    bool any_new_open = false;
+    size_t add_dp_need = 0u;
+    if(ml_ss_mp_coord::g_cf_open_count > 0) {
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            const auto &pc = ml_ss_mp_coord::g_cf_pockets[r];
+            if(pc.window_open && pc.has_opening_supp) {
+                any_new_open = true;
+                if(pc.pending_chord_vel.size() == pc.member_indices.size() * 3u) {
+                    add_dp_need += pc.member_indices.size();
+                }
+            }
+        }
+    }
+    if(g_ss_ctx.window_open && (int64_t)All.Ti_Current == g_ss_ctx.open_ti_beg) {
+        any_new_open = true;
+        if(g_ss_ctx.has_opening_supp && g_ss_ctx.pending_chord_vel.size() == g_ss_ctx.member_indices.size() * 3u) {
+            add_dp_need += g_ss_ctx.member_indices.size();
+        }
+    }
+    if(any_new_open) {
+        int res_ok_loc = 1;
+        if(add_dp_need > 0u) {
+            try {
+                g_ss_ctx.carried_dp_idx.reserve(g_ss_ctx.carried_dp_idx.size() + add_dp_need);
+            } catch(...) {
+                res_ok_loc = 0;
+            }
+        }
+        int res_ok_all = 0;
+        MPI_Allreduce(&res_ok_loc, &res_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!res_ok_all) {
+            gizmo_request_controlled_stop(7898, "ml_superstep: failed to reserve carried_dp_idx before publishing chord velocities",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:arm_drift_reserve");
+            endrun(7898);
+            return;
+        }
+    }
+
     /* Arm chord velocities for any newly opened core-flow multi-pockets, publishing
      * P[idx].dp += (v_chord - P[idx].Vel) * P[idx].Mass so reused gravity-tree node moments
      * drift with v_chord identically to deep_orbit.cc:5073! */
@@ -11372,8 +11409,14 @@ void ml_superstep_after_domain_decomp(void)
                 endrun(7898);
                 return;
             }
-            ml_ss_mp_coord::cf_remap_post_decomp_suppression_collective(
-                MPI_COMM_WORLD, cf_cur_keys.empty() ? nullptr : cf_cur_keys.data(), NumPart);
+            if(!ml_ss_mp_coord::cf_remap_post_decomp_suppression_collective(
+                   MPI_COMM_WORLD, cf_cur_keys.empty() ? nullptr : cf_cur_keys.data(), NumPart)) {
+                gizmo_request_controlled_stop(7898, "ml_superstep: failed to remap CoreFlow post-decomp suppression masks",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("ml_superstep:cf_post_decomp_remap");
+                endrun(7898);
+                return;
+            }
         }
     }
 

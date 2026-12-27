@@ -5868,103 +5868,192 @@ static bool cf_has_any_post_decomp_suppression_global(MPI_Comm comm)
     return (glob_any != 0);
 }
 
-/* Remap retained closing-kick and cooling suppression masks by stable MlParticleKey across
- * domain decomposition so migrated/reordered particles keep their exact suppression ownership. */
-static void cf_remap_post_decomp_suppression_collective(MPI_Comm comm, const MlParticleKey *cur_keys, int n_cur)
+/* Remap retained closing-kick, cooling, and closing-reconciliation masks by stable MlParticleKey
+ * across domain decomposition so migrated/reordered particles keep their exact suppression ownership.
+ * Stages every allocation phase under collective OOM votes and installs staged buffers via swaps
+ * ONLY after unanimous success (returns false on any rank's allocation failure so caller can stop!). */
+static bool cf_remap_post_decomp_suppression_collective(MPI_Comm comm, const MlParticleKey *cur_keys, int n_cur)
 {
     int n_ranks = 1;
     MPI_Comm_size(comm, &n_ranks);
     struct KeyHash {
         size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
     };
-    std::unordered_map<MlParticleKey, int, KeyHash> k2p;
-    k2p.reserve((size_t)std::max(1, n_cur) + 16u);
-    for(int i = 0; i < n_cur; i++) {k2p[cur_keys[i]] = i;}
+    auto vote_all = [&](int loc_ok) -> bool {
+        int all_ok = 0;
+        MPI_Allreduce(&loc_ok, &all_ok, 1, MPI_INT, MPI_LAND, comm);
+        return (all_ok != 0);
+    };
 
-    auto remap_one_mask = [&](std::vector<uint8_t> &mask, std::vector<int> &idx_list,
-                              std::vector<MlParticleKey> &key_list, int &has_flag) {
-        int loc_has = (has_flag || !key_list.empty()) ? 1 : 0;
+    std::unordered_map<MlParticleKey, int, KeyHash> k2p;
+    int map_ok = 1;
+    try {
+        k2p.reserve((size_t)std::max(1, n_cur) + 16u);
+        for(int i = 0; i < n_cur; i++) {k2p[cur_keys[i]] = i;}
+    } catch(...) {
+        map_ok = 0;
+        k2p.clear();
+    }
+    if(!vote_all(map_ok)) {return false;}
+
+    auto remap_one_mask = [&](const std::vector<MlParticleKey> &in_keys, int in_has_flag,
+                              std::vector<uint8_t> &out_mask, std::vector<int> &out_idx,
+                              std::vector<MlParticleKey> &out_keys, int &out_has_flag,
+                              bool &did_remap) -> bool {
+        did_remap = false;
+        int loc_has = (in_has_flag || !in_keys.empty()) ? 1 : 0;
         int glob_has = 0;
         MPI_Allreduce(&loc_has, &glob_has, 1, MPI_INT, MPI_LOR, comm);
-        if(!glob_has) {return;}
+        if(!glob_has) {return true;}
+        did_remap = true;
 
-        const int n_loc_k = (int)key_list.size();
-        std::vector<int> cnt((size_t)n_ranks, 0), disp((size_t)n_ranks, 0);
+        std::vector<int> cnt, disp, bcnt, bdisp;
+        int a1 = 1;
+        try {
+            cnt.assign((size_t)n_ranks, 0);
+            disp.assign((size_t)n_ranks, 0);
+            bcnt.resize((size_t)n_ranks);
+            bdisp.resize((size_t)n_ranks);
+        } catch(...) {a1 = 0;}
+        if(!vote_all(a1)) {return false;}
+
+        const int n_loc_k = (int)in_keys.size();
         MPI_Allgather(&n_loc_k, 1, MPI_INT, cnt.data(), 1, MPI_INT, comm);
         int n_tot = 0;
-        for(int rk = 0; rk < n_ranks; rk++) {disp[(size_t)rk] = n_tot; n_tot += cnt[(size_t)rk];}
-        std::vector<int> bcnt((size_t)n_ranks), bdisp((size_t)n_ranks);
         for(int rk = 0; rk < n_ranks; rk++) {
+            disp[(size_t)rk]  = n_tot;
+            n_tot += cnt[(size_t)rk];
             bcnt[(size_t)rk]  = cnt[(size_t)rk]  * (int)sizeof(MlParticleKey);
             bdisp[(size_t)rk] = disp[(size_t)rk] * (int)sizeof(MlParticleKey);
         }
-        std::vector<MlParticleKey> all_k((size_t)n_tot);
+        std::vector<MlParticleKey> all_k;
+        int a2 = 1;
+        try {all_k.resize((size_t)n_tot);} catch(...) {a2 = 0;}
+        if(!vote_all(a2)) {return false;}
         if(n_tot > 0) {
-            MPI_Allgatherv(key_list.empty() ? nullptr : key_list.data(),
+            MPI_Allgatherv(in_keys.empty() ? nullptr : in_keys.data(),
                            n_loc_k * (int)sizeof(MlParticleKey), MPI_BYTE,
                            all_k.data(), bcnt.data(), bdisp.data(), MPI_BYTE, comm);
         }
-        mask.assign((size_t)std::max(0, n_cur), 0u);
-        idx_list.clear();
-        key_list.clear();
-        for(int m = 0; m < n_tot; m++) {
-            auto it = k2p.find(all_k[(size_t)m]);
-            if(it != k2p.end()) {
-                const int p_idx = it->second;
-                if(p_idx >= 0 && p_idx < n_cur && !mask[(size_t)p_idx]) {
-                    mask[(size_t)p_idx] = 1u;
-                    idx_list.push_back(p_idx);
-                    key_list.push_back(all_k[(size_t)m]);
+
+        int a3 = 1;
+        try {
+            out_mask.assign((size_t)std::max(0, n_cur), 0u);
+            out_idx.clear();
+            out_keys.clear();
+            for(int m = 0; m < n_tot; m++) {
+                auto it = k2p.find(all_k[(size_t)m]);
+                if(it != k2p.end()) {
+                    const int p_idx = it->second;
+                    if(p_idx >= 0 && p_idx < n_cur && !out_mask[(size_t)p_idx]) {
+                        out_mask[(size_t)p_idx] = 1u;
+                        out_idx.push_back(p_idx);
+                        out_keys.push_back(all_k[(size_t)m]);
+                    }
                 }
             }
-        }
-        has_flag = !idx_list.empty() ? 1 : 0;
+            out_has_flag = !out_idx.empty() ? 1 : 0;
+        } catch(...) {a3 = 0;}
+        return vote_all(a3);
     };
 
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
-        remap_one_mask(pc.is_closing_supp, pc.closing_supp_idx, pc.closing_supp_keys, pc.has_closing_supp);
-        remap_one_mask(pc.is_cooling_supp, pc.cooling_supp_idx, pc.cooling_supp_keys, pc.has_cooling_supp);
         {
-            /* Remap pending closing boundary reconciliation indices, keys, AND opening states in exact lockstep! */
+            std::vector<uint8_t> m_tmp; std::vector<int> i_tmp; std::vector<MlParticleKey> k_tmp;
+            int h_tmp = 0; bool did = false;
+            if(!remap_one_mask(pc.closing_supp_keys, pc.has_closing_supp, m_tmp, i_tmp, k_tmp, h_tmp, did)) {return false;}
+            if(did) {
+                pc.is_closing_supp.swap(m_tmp);
+                pc.closing_supp_idx.swap(i_tmp);
+                pc.closing_supp_keys.swap(k_tmp);
+                pc.has_closing_supp = h_tmp;
+            }
+        }
+        {
+            std::vector<uint8_t> m_tmp; std::vector<int> i_tmp; std::vector<MlParticleKey> k_tmp;
+            int h_tmp = 0; bool did = false;
+            if(!remap_one_mask(pc.cooling_supp_keys, pc.has_cooling_supp, m_tmp, i_tmp, k_tmp, h_tmp, did)) {return false;}
+            if(did) {
+                pc.is_cooling_supp.swap(m_tmp);
+                pc.cooling_supp_idx.swap(i_tmp);
+                pc.cooling_supp_keys.swap(k_tmp);
+                pc.has_cooling_supp = h_tmp;
+            }
+        }
+        {
+            /* Remap pending closing boundary reconciliation indices, keys, AND opening states in lockstep! */
             int loc_has_r = (pc.pending_bndry_reconcile || !pc.rec_bndry_keys.empty()) ? 1 : 0;
             int glob_has_r = 0;
             MPI_Allreduce(&loc_has_r, &glob_has_r, 1, MPI_INT, MPI_LOR, comm);
             if(glob_has_r) {
+                std::vector<int> scnt, sdisp, bscnt, bsdisp;
+                int s1 = 1;
+                try {
+                    scnt.assign((size_t)n_ranks, 0);
+                    sdisp.assign((size_t)n_ranks, 0);
+                    bscnt.resize((size_t)n_ranks);
+                    bsdisp.resize((size_t)n_ranks);
+                } catch(...) {s1 = 0;}
+                if(!vote_all(s1)) {return false;}
+
                 const int n_loc_s = (int)pc.rec_bndry_open_states.size();
-                std::vector<int> scnt((size_t)n_ranks, 0), sdisp((size_t)n_ranks, 0);
                 MPI_Allgather(&n_loc_s, 1, MPI_INT, scnt.data(), 1, MPI_INT, comm);
                 int n_tot_s = 0;
-                for(int rk = 0; rk < n_ranks; rk++) {sdisp[(size_t)rk] = n_tot_s; n_tot_s += scnt[(size_t)rk];}
-                std::vector<int> bscnt((size_t)n_ranks), bsdisp((size_t)n_ranks);
                 for(int rk = 0; rk < n_ranks; rk++) {
+                    sdisp[(size_t)rk]  = n_tot_s;
+                    n_tot_s += scnt[(size_t)rk];
                     bscnt[(size_t)rk]  = scnt[(size_t)rk]  * (int)sizeof(MlCfMemberState);
                     bsdisp[(size_t)rk] = sdisp[(size_t)rk] * (int)sizeof(MlCfMemberState);
                 }
-                std::vector<MlCfMemberState> all_os((size_t)n_tot_s);
+                std::vector<MlCfMemberState> all_os;
+                int s2 = 1;
+                try {all_os.resize((size_t)n_tot_s);} catch(...) {s2 = 0;}
+                if(!vote_all(s2)) {return false;}
                 if(n_tot_s > 0) {
                     MPI_Allgatherv(pc.rec_bndry_open_states.empty() ? nullptr : pc.rec_bndry_open_states.data(),
                                    n_loc_s * (int)sizeof(MlCfMemberState), MPI_BYTE,
                                    all_os.data(), bscnt.data(), bsdisp.data(), MPI_BYTE, comm);
                 }
+
                 std::unordered_map<MlParticleKey, size_t, KeyHash> os_by_k;
-                os_by_k.reserve((size_t)n_tot_s * 2u + 8u);
-                for(int m = 0; m < n_tot_s; m++) {os_by_k[all_os[(size_t)m].key] = (size_t)m;}
+                int s3 = 1;
+                try {
+                    os_by_k.reserve((size_t)n_tot_s * 2u + 8u);
+                    for(int m = 0; m < n_tot_s; m++) {os_by_k[all_os[(size_t)m].key] = (size_t)m;}
+                } catch(...) {s3 = 0;}
+                if(!vote_all(s3)) {return false;}
 
                 std::vector<uint8_t> tmp_rmask;
-                int has_rec = pc.pending_bndry_reconcile ? 1 : 0;
-                remap_one_mask(tmp_rmask, pc.rec_bndry_indices, pc.rec_bndry_keys, has_rec);
-                pc.rec_bndry_open_states.clear();
-                pc.rec_bndry_open_states.reserve(pc.rec_bndry_keys.size());
-                for(const auto &rk : pc.rec_bndry_keys) {
-                    auto it_os = os_by_k.find(rk);
-                    if(it_os != os_by_k.end()) {
-                        pc.rec_bndry_open_states.push_back(all_os[it_os->second]);
+                std::vector<int> rec_idx_tmp;
+                std::vector<MlParticleKey> rec_keys_tmp;
+                int has_rec = 0;
+                bool did_rec = false;
+                if(!remap_one_mask(pc.rec_bndry_keys, pc.pending_bndry_reconcile ? 1 : 0,
+                                   tmp_rmask, rec_idx_tmp, rec_keys_tmp, has_rec, did_rec)) {
+                    return false;
+                }
+                std::vector<MlCfMemberState> rec_os_tmp;
+                int s4 = 1;
+                try {
+                    rec_os_tmp.reserve(rec_keys_tmp.size());
+                    for(const auto &rk : rec_keys_tmp) {
+                        auto it_os = os_by_k.find(rk);
+                        if(it_os != os_by_k.end()) {
+                            rec_os_tmp.push_back(all_os[it_os->second]);
+                        }
                     }
+                } catch(...) {s4 = 0;}
+                if(!vote_all(s4)) {return false;}
+                if(did_rec) {
+                    pc.rec_bndry_indices.swap(rec_idx_tmp);
+                    pc.rec_bndry_keys.swap(rec_keys_tmp);
+                    pc.rec_bndry_open_states.swap(rec_os_tmp);
                 }
             }
         }
     }
+    return true;
 }
 #else /* GIZMO_ML_STANDALONE_TEST */
 static inline int  cf_maybe_promote_bin(int, int)       {return 0;}
