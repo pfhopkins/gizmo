@@ -5703,9 +5703,10 @@ struct GhostStridePlan {
 };
 /* Stable wire ownership. Parking a corridor plan moves only its maps and stamps. */
 struct GhostPlanBuffers : GxMpiBuffers {
-    GhostPlanBuffers() = default;
+    GhostPlanBuffers(size_t xpmem_cap = GX_PLAN_STRIDE_XPMEM_CAP_BYTES) : xpmem_cap_bytes(xpmem_cap) {}
     GhostPlanBuffers(const GhostPlanBuffers &) = delete;
     GhostPlanBuffers &operator=(const GhostPlanBuffers &) = delete;
+    size_t xpmem_cap_bytes = GX_PLAN_STRIDE_XPMEM_CAP_BYTES;
     unsigned int seq = 0;
     unsigned int unfiltered_seq = 0;
     std::vector<MPI_Request> reqs;
@@ -5730,7 +5731,8 @@ struct GhostPlanBuffers : GxMpiBuffers {
     size_t d_stage_send_cap = 0;
     RecvSlot stage_recv;
 };
-static GhostPlanBuffers g_stride_bufs, g_corridor_bufs;
+static GhostPlanBuffers g_stride_bufs(GX_PLAN_STRIDE_XPMEM_CAP_BYTES);
+static GhostPlanBuffers g_corridor_bufs(GX_PLAN_CORRIDOR_XPMEM_CAP_BYTES);
 static GhostStridePlan  g_stride_plan;
 static GhostStridePlan  g_corridor_plan, g_parked_corridor_plan;
 static constexpr size_t GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES = 64ULL * 1024ULL * 1024ULL;
@@ -7064,7 +7066,7 @@ static void gx_corridor_wire_require(bool success, const char *reason)
 
 static inline size_t gx_wire_xpmem_cap(const GhostPlanBuffers &wire)
 {
-    return (&wire == &g_corridor_bufs) ? GX_PLAN_CORRIDOR_XPMEM_CAP_BYTES : GX_PLAN_STRIDE_XPMEM_CAP_BYTES;
+    return wire.xpmem_cap_bytes;
 }
 
 static inline size_t gx_wire_pin_recv_alloc_cap(const GhostPlanBuffers &wire)

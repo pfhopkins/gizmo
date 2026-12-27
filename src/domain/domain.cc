@@ -6957,7 +6957,7 @@ static size_t domain_plan_hybrid_slices(const std::vector<DomainMigrationSlice> 
                                         std::vector<DomainMigrationPinRun> &runs,
                                         unsigned char **pin_buf_out)
 {
-  pin_off.assign(slices.size(), -1);
+  pin_off.clear();
   runs.clear();
   if(pin_buf_out) {*pin_buf_out = nullptr;}
   if(slices.empty() || !gizmo_use_intranode_xpmem_pin()) {return 0;}
@@ -6971,28 +6971,36 @@ static size_t domain_plan_hybrid_slices(const std::vector<DomainMigrationSlice> 
   if(!gpu_domain_migration_pin_slab(slab, &ps, &pr, &cap) || cap == 0) {return 0;}
   unsigned char *pbuf = is_send ? ps : pr;
   if(!pbuf) {return 0;}
-  size_t cur = 0;
-  for(size_t i = 0; i < slices.size(); ++i)
-    {
-      const auto &s = slices[i];
-      if(s.bytes <= 0 || !gizmo_peer_is_same_node(s.peer)) {continue;}
-      if(cur + (size_t) s.bytes > cap) {continue;}
-      pin_off[i] = (int) cur;
-      const size_t dev_off = (size_t) s.offset;
-      const size_t n = (size_t) s.bytes;
-      if(!runs.empty() && runs.back().dev_off + runs.back().bytes == dev_off
-         && runs.back().pin_off + runs.back().bytes == cur)
-        {
-          runs.back().bytes += n;
-        }
-      else
-        {
-          runs.push_back({dev_off, cur, n});
-        }
-      cur += n;
-    }
-  if(cur > 0 && pin_buf_out) {*pin_buf_out = pbuf;}
-  return cur;
+  try {
+    pin_off.assign(slices.size(), -1);
+    size_t cur = 0;
+    for(size_t i = 0; i < slices.size(); ++i)
+      {
+        const auto &s = slices[i];
+        if(s.bytes <= 0 || !gizmo_peer_is_same_node(s.peer)) {continue;}
+        if(cur + (size_t) s.bytes > cap) {continue;}
+        pin_off[i] = (int) cur;
+        const size_t dev_off = (size_t) s.offset;
+        const size_t n = (size_t) s.bytes;
+        if(!runs.empty() && runs.back().dev_off + runs.back().bytes == dev_off
+           && runs.back().pin_off + runs.back().bytes == cur)
+          {
+            runs.back().bytes += n;
+          }
+        else
+          {
+            runs.push_back({dev_off, cur, n});
+          }
+        cur += n;
+      }
+    if(cur > 0 && pin_buf_out) {*pin_buf_out = pbuf;}
+    return cur;
+  } catch(...) {
+    pin_off.clear();
+    runs.clear();
+    if(pin_buf_out) {*pin_buf_out = nullptr;}
+    return 0;
+  }
 }
 
 /* Send and receive slabs rotate independently. Each receive slab owns its credits,
@@ -7097,7 +7105,11 @@ public:
     for(int w = 0; w < domain_migration_slabs; ++w)
       {
         send[w].slices.reserve(2 * no);
+        send[w].pin_off.reserve(2 * no);
+        send[w].pin_runs.reserve(2 * no);
         recv[w].slices.reserve(2 * ni);
+        recv[w].pin_off.reserve(2 * ni);
+        recv[w].pin_runs.reserve(2 * ni);
         recv[w].credits.resize(ni);
       }
   }
