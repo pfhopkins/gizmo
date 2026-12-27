@@ -151,6 +151,7 @@ struct CfPocketCtx {
         double        vpred[3] = {0.0, 0.0, 0.0};
         double        rho      = 0.0;
         double        hkern    = 0.0;
+        double        ags_zeta = 0.0;
         double        u        = 0.0;
         double        upred    = 0.0;
         double        ne       = -1.0;
@@ -1061,6 +1062,12 @@ static inline void cf_current_pos_wrapped(int i, double pos_out[3])
 static inline void cf_notify_native_pos_h_dirty(const std::vector<int> &indices)
 {
     if(indices.empty()) {return;}
+    for(int i : indices) {
+        if(i >= 0 && i < NumPart) {
+            P[i].ForceSoftening = compute_force_softening_kernel_radius(i);
+            host_walk_shadow_update_particle(i);
+        }
+    }
     gizmo_mark_position_dirty_indices(indices.data(), (int)indices.size());
     gizmo_mark_kernel_radius_dirty_indices(indices.data(), (int)indices.size());
 }
@@ -1082,7 +1089,12 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
     ms.h_kernel      = (P[i].Type == 0) ? std::max(0.0, (double)P[i].KernelRadius) : 0.0;
     ms.h_kern_min    = (P[i].Type == 0) ? std::max(0.0, (double)All.MinKernelRadius) : 0.0;
     ms.h_kern_max    = (P[i].Type == 0) ? std::max(0.0, (double)All.MaxKernelRadius) : 0.0;
+    ms.h_soft_floor  = 0.0;
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
     ms.h_soft_floor  = std::max(0.0, (double)All.ForceSoftening[P[i].Type]);
+#elif defined(ADAPTIVE_GRAVSOFT_FORGAS)
+    if(P[i].Type == 0) {ms.h_soft_floor = std::max(0.0, (double)All.ForceSoftening[0]);}
+#endif
     ms.h_soft_cap    = 0.0;
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(SELFGRAVITY_OFF) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
     if(P[i].Type == 0) {
@@ -1301,6 +1313,18 @@ static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, 
                 P[i].KernelRadius = (MyFloat)ml_cf_evolved_kernel_radius(h_old, rho_old, rho_new, h_lo, h_hi);
             }
         }
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+        {
+            const double h_end  = (double)P[i].KernelRadius;
+            const double h_ulim = (double)gas_adaptive_softening_upper_limit(P[i].Pos);
+            const bool free_end = (h_end > (double)All.ForceSoftening[0]) && (h_end < h_ulim);
+            if(!free_end) {
+                P[i].AGS_zeta = 0;
+            } else if(open_st_opt) {
+                P[i].AGS_zeta = (MyFloat)open_st_opt->ags_zeta;
+            }
+        }
+#endif
 #ifdef COOLING
         if(ne_opt >= 0.0 && std::isfinite(ne_opt)) {
             CellP[i].Ne = (MyFloat)ne_opt;
@@ -5593,6 +5617,9 @@ static void cf_stage_for_snapshot_write(void)
                 for(int d = 0; d < 3; d++) {sv.vpred[d] = (double)CellP[i].VelPred[d];}
                 sv.rho   = (double)CellP[i].Density;
                 sv.hkern = (double)P[i].KernelRadius;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
+                sv.ags_zeta = (double)P[i].AGS_zeta;
+#endif
                 sv.u     = (double)CellP[i].InternalEnergy;
                 sv.upred = (double)CellP[i].InternalEnergyPred;
 #ifdef COOLING
@@ -5735,6 +5762,9 @@ static void cf_unstage_after_snapshot_write(void)
                 for(int d = 0; d < 3; d++) {CellP[i].VelPred[d] = sv.vpred[d];}
                 CellP[i].Density            = (MyFloat)sv.rho;
                 P[i].KernelRadius           = (MyFloat)sv.hkern;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
+                P[i].AGS_zeta               = (MyFloat)sv.ags_zeta;
+#endif
                 CellP[i].InternalEnergy     = sv.u;
                 CellP[i].InternalEnergyPred = sv.upred;
 #ifdef COOLING
@@ -5749,6 +5779,8 @@ static void cf_unstage_after_snapshot_write(void)
 #endif
                 refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
             }
+            P[i].ForceSoftening = compute_force_softening_kernel_radius(i);
+            host_walk_shadow_update_particle(i);
         }
         if(need_key_resolve) {
             try {
