@@ -119,6 +119,11 @@ struct CrImpGpuWorkspace {
     Kokkos::View<double *,            CrExecSpace> d_p;
     Kokkos::View<double *,            CrExecSpace> d_Ap;
     Kokkos::View<double *,            CrExecSpace> d_invM;
+    Kokkos::View<double *,            CrExecSpace> d_kap0;
+    Kokkos::View<double *,            CrExecSpace> d_qrel;
+    Kokkos::View<CrImplicitVec3d *,   CrExecSpace> d_qin0;
+    Kokkos::View<CrImplicitVec3d *,   CrExecSpace> d_qin;
+    Kokkos::View<double *,            CrExecSpace> d_qin_s;
     Kokkos::View<CrImplicitVec3d *,   CrExecSpace> d_q;
     Kokkos::View<double *,            CrExecSpace> d_qs;
     Kokkos::View<double *,            CrExecSpace> d_r2;
@@ -207,6 +212,11 @@ struct CrImpGpuWorkspace {
             d_p         = Kokkos::View<double *,            CrExecSpace>("cr_imp_p",         n_bc);
             d_Ap        = Kokkos::View<double *,            CrExecSpace>("cr_imp_Ap",        n_bc);
             d_invM      = Kokkos::View<double *,            CrExecSpace>("cr_imp_invM",      n_bc);
+            d_kap0      = Kokkos::View<double *,            CrExecSpace>("cr_imp_kap0",      n_bc);
+            d_qrel      = Kokkos::View<double *,            CrExecSpace>("cr_imp_qrel",      n_bc);
+            d_qin0      = Kokkos::View<CrImplicitVec3d *,   CrExecSpace>("cr_imp_qin0",      n_bc);
+            d_qin       = Kokkos::View<CrImplicitVec3d *,   CrExecSpace>("cr_imp_qin",       n_bc);
+            d_qin_s     = Kokkos::View<double *,            CrExecSpace>("cr_imp_qin_s",     n_bc);
             d_q         = Kokkos::View<CrImplicitVec3d *,   CrExecSpace>("cr_imp_q",         n_bc);
             d_qs        = Kokkos::View<double *,            CrExecSpace>("cr_imp_qs",        n_bc);
             d_r2        = Kokkos::View<double *,            CrExecSpace>("cr_imp_r2",        (size_t)cap_bins);
@@ -1062,6 +1072,8 @@ static void launch_cr_imp_fused_donor_commit(const CrImpGpuWorkspace &ws,
     auto d_edges     = ws.d_edges;
     auto d_cells     = ws.d_cells;
     auto d_kap       = ws.d_kap;
+    auto d_qin       = ws.d_qin;
+    auto d_qin_s     = ws.d_qin_s;
     auto d_qs        = ws.d_qs;
     auto d_q         = ws.d_q;
     auto d_s         = ws.d_s;
@@ -1102,7 +1114,7 @@ static void launch_cr_imp_fused_donor_commit(const CrImpGpuWorkspace &ws,
                             gb += ed.wb_ij * (d_u(off + ed.j) - ui);
                         }
                         const CrImplicitCellDev ci = d_cells(i);
-                        const double qsi = ci.vol * d_kap(idx) * gb;
+                        const double qsi = ci.vol * d_kap(idx) * gb + d_qin_s(idx);
                         d_qs(idx) = qsi;
                         d_q(idx)  = {qsi * ci.bhat.x, qsi * ci.bhat.y, qsi * ci.bhat.z};
                     } else {
@@ -1112,7 +1124,9 @@ static void launch_cr_imp_fused_donor_commit(const CrImpGpuWorkspace &ws,
                             const double du = d_u(off + ed.j) - ui;
                             g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
                         }
-                        d_q(idx) = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
+                        const CrImplicitVec3d qd = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
+                        const CrImplicitVec3d qi_in = d_qin(idx);
+                        d_q(idx) = {qd.x + qi_in.x, qd.y + qi_in.y, qd.z + qi_in.z};
                     }
                     d_s(idx) = 1.0; d_s_next(idx) = 1.0;
                     const double e_i0 = d_E(idx), n_i0 = d_N(idx);
@@ -1333,6 +1347,11 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     auto d_p         = Kokkos::subview(g_cr_imp_ws->d_p,         std::make_pair((size_t)0, n_bc));
     auto d_Ap        = Kokkos::subview(g_cr_imp_ws->d_Ap,        std::make_pair((size_t)0, n_bc));
     auto d_invM      = Kokkos::subview(g_cr_imp_ws->d_invM,      std::make_pair((size_t)0, n_bc));
+    auto d_kap0      = Kokkos::subview(g_cr_imp_ws->d_kap0,      std::make_pair((size_t)0, n_bc));
+    auto d_qrel      = Kokkos::subview(g_cr_imp_ws->d_qrel,      std::make_pair((size_t)0, n_bc));
+    auto d_qin0      = Kokkos::subview(g_cr_imp_ws->d_qin0,      std::make_pair((size_t)0, n_bc));
+    auto d_qin       = Kokkos::subview(g_cr_imp_ws->d_qin,       std::make_pair((size_t)0, n_bc));
+    auto d_qin_s     = Kokkos::subview(g_cr_imp_ws->d_qin_s,     std::make_pair((size_t)0, n_bc));
     auto d_q         = Kokkos::subview(g_cr_imp_ws->d_q,         std::make_pair((size_t)0, n_bc));
     auto d_qs        = Kokkos::subview(g_cr_imp_ws->d_qs,        std::make_pair((size_t)0, n_bc));
     auto d_r2        = Kokkos::subview(g_cr_imp_ws->d_r2,        std::make_pair(0, n_bins));
@@ -1366,9 +1385,12 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
     {
         auto h_cells = Kokkos::create_mirror_view(d_cells);
         auto h_kap   = Kokkos::create_mirror_view(d_kap);
+        auto h_qrel  = Kokkos::create_mirror_view(d_qrel);
+        auto h_qin0  = Kokkos::create_mirror_view(d_qin0);
         auto h_fne   = Kokkos::create_mirror_view(d_fne);
         auto h_rmin  = Kokkos::create_mirror_view(d_rmin);
         auto h_rmax  = Kokkos::create_mirror_view(d_rmax);
+        const double inv_a_flux = (a_flux_scale > 1.0e-30) ? (1.0 / a_flux_scale) : 1.0;
         for(int b = 0; b < n_bins; b++) {
 #ifdef CRFLUID_EVOLVE_SPECTRUM
             const double E_GeV = (double)return_CRbin_kinetic_energy_in_GeV_binvalsNRR(b);
@@ -1395,6 +1417,13 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             for(int b = 0; b < n_bins; b++) {
                 const size_t idx = (size_t)b * (size_t)n_core + (size_t)i;
                 h_kap(idx)    = w.kappa[b];
+                h_qrel(idx)   = std::max(0.0, std::min(1.0, w.q_cr[b]));
+                double fx0 = w.cr_f[b][0], fy0 = w.cr_f[b][1], fz0 = w.cr_f[b][2];
+                if(w.has_b) {
+                    const double fdb = fx0 * w.bhat[0] + fy0 * w.bhat[1] + fz0 * w.bhat[2];
+                    fx0 = fdb * w.bhat[0]; fy0 = fdb * w.bhat[1]; fz0 = fdb * w.bhat[2];
+                }
+                h_qin0(idx)   = {-fx0 * inv_a_flux, -fy0 * inv_a_flux, -fz0 * inv_a_flux};
                 h_fne(idx)    = (w.f_ne[b] > 0.0 && std::isfinite(w.f_ne[b])) ? w.f_ne[b] : 1.0;
                 h_E_init(idx) = w.cr_e[b];
                 h_N_init(idx) = w.cr_n[b];
@@ -1409,7 +1438,10 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             }
         }
         Kokkos::deep_copy(exec, d_cells, h_cells);
+        Kokkos::deep_copy(exec, d_kap0,  h_kap);
         Kokkos::deep_copy(exec, d_kap,   h_kap);
+        Kokkos::deep_copy(exec, d_qrel,  h_qrel);
+        Kokkos::deep_copy(exec, d_qin0,  h_qin0);
         Kokkos::deep_copy(exec, d_fne,   h_fne);
         Kokkos::deep_copy(exec, d_rmin,  h_rmin);
         Kokkos::deep_copy(exec, d_rmax,  h_rmax);
@@ -1846,17 +1878,28 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
 
         const int k_sub = k_sub_schedule[attempt];
         const double dt_step = dt_w / (double)k_sub;
-        if(attempt > 0) {
-            /* Restore initial E, N from device backup ONLY for bins not yet locked in */
-            Kokkos::parallel_for("cr_imp_restore_undone", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
-                KOKKOS_LAMBDA(const int idx) {
-                    const int b = idx / n_core;
-                    if(d_bin_act(b)) {
-                        d_E(idx) = d_E0(idx);
-                        d_N(idx) = d_N0(idx);
-                    }
-                });
-        }
+        const double inv_ksub = 1.0 / (double)k_sub;
+        /* Set exact sub-step M1 relaxation factor q_sub = q_full^(1/k_sub), effective diffusive
+         * coefficient d_kap = (1 - q_sub)*d_kap0, and initial surviving incoming flux d_qin = q_sub*d_qin0
+         * (plus restore initial E, N from device backup for undone bins on retries). */
+        Kokkos::parallel_for("cr_imp_init_m1_sub", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
+            KOKKOS_LAMBDA(const int idx) {
+                const int b = idx / n_core;
+                if(!d_bin_act(b)) { return; }
+                const int i = idx - b * n_core;
+                if(attempt > 0) {
+                    d_E(idx) = d_E0(idx);
+                    d_N(idx) = d_N0(idx);
+                }
+                const double qf = d_qrel(idx);
+                const double qs = (qf > 0.0) ? ((k_sub == 1) ? qf : pow(qf, inv_ksub)) : 0.0;
+                d_kap(idx) = (1.0 - qs) * d_kap0(idx);
+                const CrImplicitVec3d q0 = d_qin0(idx);
+                const CrImplicitVec3d qin{qs * q0.x, qs * q0.y, qs * q0.z};
+                d_qin(idx) = qin;
+                const CrImplicitCellDev ci = d_cells(i);
+                d_qin_s(idx) = ci.has_b ? (qin.x * ci.bhat.x + qin.y * ci.bhat.y + qin.z * ci.bhat.z) : 0.0;
+            });
 
         /* Precompute exact diagonal preconditioner invM once per attempt for active bins */
         Kokkos::parallel_for("cr_imp_init_diag", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
@@ -2141,16 +2184,34 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             for(int b = 0; b < n_bins; b++) { if(h_bin_act(b)) { n_act_sub++; } }
             if(n_act_sub == 0) { break; }
 
-            /* Update sub-step initial u0 = E/V and rhs = V*u0 for active bins */
+            /* Update sub-step initial u0 = E/V and rhs = V*u0 + dt_step * D^T(q_in) for active bins,
+             * carrying the surviving incoming M1 flux moment directly into the Schur RHS. */
             Kokkos::parallel_for("cr_imp_init_u0", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
                 KOKKOS_LAMBDA(const int idx) {
                     const int b = idx / n_core;
                     if(!d_bin_act(b)) { return; }
                     const int i = idx - b * n_core;
+                    const int base = b * n_core;
                     const CrImplicitCellDev ci = d_cells(i);
                     const double u0i = (ci.vol > 0.0) ? (d_E(idx) / ci.vol) : 0.0;
+                    double div_in = 0.0;
+                    if(use_scalar_csr) {
+                        const double qsi = d_qin_s(idx);
+                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                            const CrParEdge ed = d_par_edges(e);
+                            div_in += ed.wb_ij * qsi - ed.wb_ji * d_qin_s(base + ed.j);
+                        }
+                    } else {
+                        const CrImplicitVec3d qi = d_qin(idx);
+                        for(int e = d_roff(i); e < d_roff(i + 1); e++) {
+                            const CrImplicitCsrEdge ed = d_edges(e);
+                            const CrImplicitVec3d qj = d_qin(base + ed.j);
+                            div_in += (ed.w_ij.x * qi.x + ed.w_ij.y * qi.y + ed.w_ij.z * qi.z)
+                                    - (ed.w_ji.x * qj.x + ed.w_ji.y * qj.y + ed.w_ji.z * qj.z);
+                        }
+                    }
                     d_u0(idx)  = u0i;
-                    d_rhs(idx) = ci.vol * u0i;
+                    d_rhs(idx) = ci.vol * u0i + dt_step * div_in;
                 });
 
             CrImplicitDevView dv{};
@@ -3220,9 +3281,10 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
 
             if(n_surv_donor == 0) { break; }
 
-            /* Advance d_E, d_N in place on GPU for active bins that passed this sub-step.
+            /* Advance d_E, d_N (and relaxed incoming flux d_qin for next sub-step) in place on GPU.
              * Only snap machine-epsilon negative roundoff to 0; preserve NaN / real negatives so
              * the post-solve fail-closed negativity check catches them! */
+            const bool more_subs = (sub + 1 < k_sub);
             Kokkos::parallel_for("cr_imp_sub_adv", Kokkos::RangePolicy<CrExecSpace>(exec, 0, (int)n_bc),
                 KOKKOS_LAMBDA(const int idx) {
                     const int b = idx / n_core;
@@ -3233,6 +3295,16 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                     const double nn = n0 + d_dN(idx);
                     d_E(idx) = (en < 0.0 && en >= -1.0e-15 * fabs(e0)) ? 0.0 : en;
                     d_N(idx) = (nn < 0.0 && nn >= -1.0e-15 * fabs(n0)) ? 0.0 : nn;
+                    if(more_subs) {
+                        const int i = idx - b * n_core;
+                        const double qf = d_qrel(idx);
+                        const double qs = (qf > 0.0) ? pow(qf, inv_ksub) : 0.0;
+                        const CrImplicitVec3d qp = d_q(idx);
+                        const CrImplicitVec3d qin{qs * qp.x, qs * qp.y, qs * qp.z};
+                        d_qin(idx) = qin;
+                        const CrImplicitCellDev ci = d_cells(i);
+                        d_qin_s(idx) = ci.has_b ? (qin.x * ci.bhat.x + qin.y * ci.bhat.y + qin.z * ci.bhat.z) : 0.0;
+                    }
                 });
             /* Fence before next sub-step/attempt can mutate h_bin_act (prevents async H2D / host-alias race) */
             exec.fence("cr_imp_sub_done");
@@ -3303,14 +3375,11 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             }
             ow.cr_e[b] = (Enew > 0.0) ? Enew : 0.0;
             ow.cr_n[b] = (Nnew > 0.0) ? Nnew : 0.0;
-            /* Reconstruct physical volume-integrated flux blending surviving incoming M1 flux
-             * q_cr * f_init with diffusive equilibrium (1 - q_cr) * (-a_mid * qv), matching
-             * native CosmicRay_Update_DriftKick() M1 relaxation. */
+            /* Reconstruct physical volume-integrated flux V_phys * F_phys = -a_mid * q_tot,
+             * where q_tot = (1 - q_sub) * W D u^{n+1} + q_in ALREADY combines surviving incoming M1 flux
+             * and implicit diffusive flux consistently with the Schur RHS and conservative donor update. */
             const CrImplicitVec3d qv = h_q(idx);
-            const double q_rel = std::max(0.0, std::min(1.0, w.q_cr[b]));
-            double fx = q_rel * w.cr_f[b][0] + (1.0 - q_rel) * (-a_flux_scale * qv.x);
-            double fy = q_rel * w.cr_f[b][1] + (1.0 - q_rel) * (-a_flux_scale * qv.y);
-            double fz = q_rel * w.cr_f[b][2] + (1.0 - q_rel) * (-a_flux_scale * qv.z);
+            double fx = -a_flux_scale * qv.x, fy = -a_flux_scale * qv.y, fz = -a_flux_scale * qv.z;
             if(w.has_b) {
                 const double fdotb = fx * w.bhat[0] + fy * w.bhat[1] + fz * w.bhat[2];
                 fx = fdotb * w.bhat[0];
@@ -3613,33 +3682,17 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
             const double beta_c = bin_consts.beta_b[b] * bin_consts.c_red_b[b];
             const double kap_abs = std::fabs(kap_tmp[b]);
             const double dt_cr_dim = (kap_abs > 1.0e-30) ? (dt_w * (1.0 / 3.0) * beta_c * beta_c / kap_abs) : 0.0;
-            const double q_cr = (dt_cr_dim > 0.0 && dt_cr_dim < 20.0) ? std::exp(-dt_cr_dim) : ((dt_cr_dim >= 20.0) ? 0.0 : 1.0);
-            w.q_cr[b]  = q_cr;
+            w.q_cr[b]  = (dt_cr_dim > 0.0 && dt_cr_dim < 20.0) ? std::exp(-dt_cr_dim) : ((dt_cr_dim >= 20.0) ? 0.0 : 1.0);
             w.kappa[b] = kap_tmp[b] * inv_am2;
             w.f_ne[b]  = fne_tmp[b];
-            /* Fail closed when an incoming M1 flux moment persists significantly across dt_w
-             * (non-diffusive free-streaming regime where Schur diffusion omits incoming flux divergence). */
-            if(q_cr > 1.0e-3 && cr_e_tmp[b] > 0.0) {
-                double f0x = cr_f_tmp[b][0], f0y = cr_f_tmp[b][1], f0z = cr_f_tmp[b][2];
-                if(w.has_b) {
-                    const double fdb = f0x * w.bhat[0] + f0y * w.bhat[1] + f0z * w.bhat[2];
-                    f0x = fdb * w.bhat[0]; f0y = fdb * w.bhat[1]; f0z = fdb * w.bhat[2];
-                }
-                const double f0_mag = std::sqrt(f0x * f0x + f0y * f0y + f0z * f0z);
-                const double h_phys = std::max(1.0e-30, w.h * a_mid);
-                if(f0_mag > 1.0e-3 * bin_consts.c_red_b[b] * cr_e_tmp[b] &&
-                   (dt_w * q_cr * f0_mag) > 1.0e-2 * h_phys * cr_e_tmp[b]) {
-                    loc_strang1_bad |= 2;
-                }
-            }
         }
     }
 
     int glob_strang1_bad = 0;
-    MPI_Allreduce(&loc_strang1_bad, &glob_strang1_bad, 1, MPI_INT, MPI_BOR, comm);
+    MPI_Allreduce(&loc_strang1_bad, &glob_strang1_bad, 1, MPI_INT, MPI_SUM, comm);
     if(glob_strang1_bad != 0) {
         g_cr_imp_stats.vetoes++;
-        g_cr_imp_stats.last_veto_reason = (glob_strang1_bad & 1) ? CR_IMP_VETO_STRANG1 : CR_IMP_VETO_NONDIFFUSIVE_FLUX;
+        g_cr_imp_stats.last_veto_reason = CR_IMP_VETO_STRANG1;
         return false;
     }
 

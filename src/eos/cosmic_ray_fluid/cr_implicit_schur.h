@@ -126,8 +126,7 @@ enum CrImplicitVetoReason : int {
     CR_IMP_VETO_DONOR_BIND    = 10,
     CR_IMP_VETO_NEG_OUTPUT    = 11,
     CR_IMP_VETO_STRANG2       = 12,
-    CR_IMP_VETO_NONSLAB_COMP  = 13,
-    CR_IMP_VETO_NONDIFFUSIVE_FLUX = 14
+    CR_IMP_VETO_NONSLAB_COMP  = 13
 };
 
 /* Lifecycle & diagnostics */
