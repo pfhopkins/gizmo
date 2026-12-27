@@ -1666,6 +1666,7 @@ bool ml_deploy_save_state(FILE *fd)
     }
 
     std::vector<GmldRecord> recs;
+  try {
     recs.reserve((size_t)g_n_regions + g_staged_gmld.recs.size());
     for(int i = 0; i < g_n_regions; i++) {
         const MlDeployRegionState &r = g_regions[i];
@@ -1737,6 +1738,9 @@ bool ml_deploy_save_state(FILE *fd)
         if(!write_gmld_record(fd, rec, chk)) {return false;}
     }
     if(fwrite(&chk, sizeof(chk), 1, fd) != 1) {return false;}
+  } catch(...) {
+    return false;
+  }
     /* Optional GMLB outer framing envelope ('GMLB' magic + uint32 len + payload + uint64 FNV-1a64).
      * The outer envelope is unversioned; format versioning lives inside the coordinator payload.
      * When Superstep is disabled (Mode 0, no live blob hook), re-emit any validated staged GMLB

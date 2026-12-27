@@ -7215,8 +7215,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
      * primary-only runs allocate zero CoreFlow masks and never block on them. */
     const bool cf_elig_masks = ss_coreflow_eligible();
     if(ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {
-        ss_presize_act_bin_scratch();
-        if(cf_elig_masks) {ml_ss_mp_coord::cf_presize_pocket_masks();}
+        int cap_loc = 1;
+        try {
+            ss_presize_act_bin_scratch();
+            if(cf_elig_masks && !ml_ss_mp_coord::cf_presize_pocket_masks()) {cap_loc = 0;}
+        } catch(...) {
+            cap_loc = 0;
+        }
+        int cap_all = 0;
+        MPI_Allreduce(&cap_loc, &cap_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!cap_all) {return;}
     } else {
         int cap_loc = ((int)g_ss_act_bin_scratch.size() >= NumPart &&
                        (!cf_elig_masks || ml_ss_mp_coord::cf_pocket_masks_ready())) ? 1 : 0;
@@ -11329,21 +11337,41 @@ void ml_superstep_after_domain_decomp(void)
     g_ss_ctx.cached_hydro_dtu_raw.clear();
     g_ss_ctx.cached_hydro_etot_rate.clear();
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
-        ss_presize_act_bin_scratch();
+        try {ss_presize_act_bin_scratch();} catch(...) {}
     }
 
     /* Refresh core-flow per-pocket masks & spatial index during this existing full-particle domain-decomp
      * phase ONLY when CoreFlow is eligible (zero 16-byte/particle allocation in PMGRID/primary-only runs!)
      * AND remap any armed core-flow closing/cooling masks BEFORE the primary recovery branch can return! */
+    int cf_mask_ok_loc = 1;
     if(ss_coreflow_eligible()) {
-        ml_ss_mp_coord::cf_presize_pocket_masks();
-        ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
+        if(!ml_ss_mp_coord::cf_presize_pocket_masks()) {cf_mask_ok_loc = 0;}
+        if(cf_mask_ok_loc) {(void)ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();}
     }
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         const bool cf_has_supp = ml_ss_mp_coord::cf_has_any_post_decomp_suppression_global(MPI_COMM_WORLD);
         if(cf_has_supp) {
-            std::vector<MlParticleKey> cf_cur_keys((size_t)NumPart);
-            for(int i = 0; i < NumPart; i++) {cf_cur_keys[(size_t)i] = make_particle_key(i);}
+            std::vector<MlParticleKey> cf_cur_keys;
+            int remap_prep_loc = cf_mask_ok_loc;
+            if(remap_prep_loc && !ml_ss_mp_coord::cf_presize_pocket_masks()) {remap_prep_loc = 0;}
+            if(remap_prep_loc) {
+                try {
+                    cf_cur_keys.resize((size_t)std::max(0, NumPart));
+                    for(int i = 0; i < NumPart; i++) {cf_cur_keys[(size_t)i] = make_particle_key(i);}
+                } catch(...) {
+                    remap_prep_loc = 0;
+                    cf_cur_keys.clear();
+                }
+            }
+            int remap_prep_all = 0;
+            MPI_Allreduce(&remap_prep_loc, &remap_prep_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!remap_prep_all) {
+                gizmo_request_controlled_stop(7898, "ml_superstep: failed to allocate CoreFlow post-decomp suppression remap buffers",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("ml_superstep:cf_post_decomp_remap_alloc");
+                endrun(7898);
+                return;
+            }
             ml_ss_mp_coord::cf_remap_post_decomp_suppression_collective(
                 MPI_COMM_WORLD, cf_cur_keys.empty() ? nullptr : cf_cur_keys.data(), NumPart);
         }

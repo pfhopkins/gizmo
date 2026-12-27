@@ -5944,6 +5944,7 @@ void ml_engine_before_restart_write(void)
 bool ml_engine_save_gml2(FILE *fd)
 {
     if(!fd) {return false;}
+  try {
     std::vector<MlGml2StagedRecord> recs;
     const int n_ops = ml_engine_num_operators();
     if(g_gen_pools_alloc && n_ops > 0) {
@@ -6037,6 +6038,9 @@ bool ml_engine_save_gml2(FILE *fd)
     }
     if(fwrite(&fhash, sizeof(fhash), 1, fd) != 1) {return false;}
     return true;
+  } catch(...) {
+    return false;
+  }
 }
 
 bool ml_engine_load_gml2_staged(FILE *fd, bool saw_eof)

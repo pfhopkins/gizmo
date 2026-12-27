@@ -562,8 +562,13 @@ static inline bool cf_budget_in_use_by_other(int b_idx, int self_r)
 /* Resolve cohort budget across ALL stored cohorts by >=50% key overlap (slot-independent!).
  * Strictly excludes entries referenced by any open/calibrating/shadow pocket AND ANY charged
  * collisionless cohort (preserving exact lifetime drift!) from eviction; returns -1 if full! */
+/* Collective-safe cohort budget lookup/creation:
+ * Stages the candidate CfCohortBudget and reserves vector capacity BEFORE voting across `comm`
+ * on BOTH allocation success AND exact matching target slot/mode; installs the entry and
+ * advances `g_cf_next_budget_id` ONLY on unanimous agreement (zero cross-rank registry drift!). */
 static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKey> &cur_keys_sorted,
-                                                  double t_cur, bool has_gas = false)
+                                                  double t_cur, bool has_gas = false,
+                                                  MPI_Comm comm = MPI_COMM_NULL)
 {
     int best_idx = -1;
     double best_ov = 0.0;
@@ -572,40 +577,79 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
         const double ov = cf_key_overlap_frac(cur_keys_sorted, g_cf_cohort_budgets[b].keys);
         if(ov >= 0.50 && ov > best_ov) {best_ov = ov; best_idx = (int)b;}
     }
-    if(best_idx >= 0) {return best_idx;}
-    CfCohortBudget nb{};
-    nb.budget_id         = g_cf_next_budget_id++;
-    nb.has_gas           = has_gas;
-    nb.alpha_budget_time = t_cur;
-    nb.keys              = cur_keys_sorted;
-    if(g_cf_cohort_budgets.size() < ML_CF_MAX_COHORT_BUDGETS) {
-        g_cf_cohort_budgets.push_back(std::move(nb));
-        return (int)g_cf_cohort_budgets.size() - 1;
-    }
-    /* Evict oldest reclaimable entry: NEVER evict any in-use entry OR any charged collisionless entry! */
-    int ev_idx = -1;
-    double ev_t = 1.0e300;
-    for(size_t b = 0; b < g_cf_cohort_budgets.size(); b++) {
-        bool in_use = cf_budget_in_use_by_other((int)b, -1);
-        if(!in_use) {
-            for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-                if((g_cf_pockets[r].active_budget_idx == (int)b && ml_op_core_flow_has_active_calibration(r)) ||
-                   (g_cf_pockets[r].pending_recal_budget_reset &&
-                    g_cf_pockets[r].pending_recal_budget_id == g_cf_cohort_budgets[b].budget_id)) {
-                    in_use = true; break;
+
+    int target_idx = best_idx;
+    int is_create  = 0;
+    if(best_idx < 0) {
+        if(g_cf_cohort_budgets.size() < ML_CF_MAX_COHORT_BUDGETS) {
+            target_idx = (int)g_cf_cohort_budgets.size();
+            is_create  = 1;
+        } else {
+            /* Evict oldest reclaimable entry: NEVER evict any in-use entry OR any charged collisionless entry! */
+            int ev_idx = -1;
+            double ev_t = 1.0e300;
+            for(size_t b = 0; b < g_cf_cohort_budgets.size(); b++) {
+                bool in_use = cf_budget_in_use_by_other((int)b, -1);
+                if(!in_use) {
+                    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+                        if((g_cf_pockets[r].active_budget_idx == (int)b && ml_op_core_flow_has_active_calibration(r)) ||
+                           (g_cf_pockets[r].pending_recal_budget_reset &&
+                            g_cf_pockets[r].pending_recal_budget_id == g_cf_cohort_budgets[b].budget_id)) {
+                            in_use = true; break;
+                        }
+                    }
                 }
+                if(in_use) {continue;}
+                const auto &cb = g_cf_cohort_budgets[b];
+                const bool charged_collisionless =
+                    (!cb.has_gas) && (cb.headroom_recal_used || std::fabs(cb.cum_signed_alpha) > 0.0 ||
+                                      cb.cum_abs_alpha > 0.0 || cb.cum_sq_alpha > 0.0);
+                if(!charged_collisionless && cb.alpha_budget_time < ev_t) {ev_t = cb.alpha_budget_time; ev_idx = (int)b;}
+            }
+            if(ev_idx >= 0) {
+                target_idx = ev_idx;
+                is_create  = 1;
             }
         }
-        if(in_use) {continue;}
-        const auto &cb = g_cf_cohort_budgets[b];
-        const bool charged_collisionless =
-            (!cb.has_gas) && (cb.headroom_recal_used || std::fabs(cb.cum_signed_alpha) > 0.0 ||
-                              cb.cum_abs_alpha > 0.0 || cb.cum_sq_alpha > 0.0);
-        if(!charged_collisionless && cb.alpha_budget_time < ev_t) {ev_t = cb.alpha_budget_time; ev_idx = (int)b;}
     }
-    if(ev_idx < 0) {return -1;} /* All 32 entries are in-use or charged collisionless: fail closed! */
-    g_cf_cohort_budgets[(size_t)ev_idx] = std::move(nb);
-    return ev_idx;
+
+    CfCohortBudget nb{};
+    int loc_ok = (target_idx >= 0) ? 1 : 0;
+    if(is_create && target_idx >= 0) {
+        try {
+            nb.budget_id         = g_cf_next_budget_id; /* advance ONLY after unanimous vote! */
+            nb.has_gas           = has_gas;
+            nb.alpha_budget_time = t_cur;
+            nb.keys              = cur_keys_sorted;
+            if(target_idx == (int)g_cf_cohort_budgets.size()) {
+                g_cf_cohort_budgets.reserve(g_cf_cohort_budgets.size() + 1u);
+            }
+        } catch(...) {
+            loc_ok = 0;
+        }
+    }
+
+    if(comm != MPI_COMM_NULL) {
+        int loc_v[5] = {loc_ok, target_idx, -target_idx, is_create, -is_create};
+        int min_v[5] = {0, 0, 0, 0, 0};
+        MPI_Allreduce(loc_v, min_v, 5, MPI_INT, MPI_MIN, comm);
+        const bool all_ok    = (min_v[0] == 1);
+        const bool same_idx  = (min_v[1] == -min_v[2]) && (min_v[1] >= 0);
+        const bool same_mode = (min_v[3] == -min_v[4]);
+        if(!all_ok || !same_idx || !same_mode) {return -1;}
+    } else if(!loc_ok) {
+        return -1;
+    }
+
+    if(is_create) {
+        g_cf_next_budget_id++;
+        if(target_idx == (int)g_cf_cohort_budgets.size()) {
+            g_cf_cohort_budgets.push_back(std::move(nb)); /* pre-reserved: 0 allocs! */
+        } else {
+            g_cf_cohort_budgets[(size_t)target_idx] = std::move(nb); /* noexcept move-assign! */
+        }
+    }
+    return target_idx;
 }
 
 /* Serialize / restore slot-independent cohort-lifetime energy-drift budgets (physical-time cooldowns),
@@ -2572,15 +2616,20 @@ static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const
 #endif
 }
 
-static void cf_presize_pocket_masks(void)
+static bool cf_presize_pocket_masks(void)
 {
     const size_t n_req = (size_t)std::max(0, NumPart);
-    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-        CfPocketCtx &pc = g_cf_pockets[r];
-        if(pc.is_inflight.size()     < n_req) {pc.is_inflight.resize(n_req, 0u);}
-        if(pc.is_opening_supp.size() < n_req) {pc.is_opening_supp.resize(n_req, 0u);}
-        if(pc.is_closing_supp.size() < n_req) {pc.is_closing_supp.resize(n_req, 0u);}
-        if(pc.is_cooling_supp.size() < n_req) {pc.is_cooling_supp.resize(n_req, 0u);}
+    try {
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            CfPocketCtx &pc = g_cf_pockets[r];
+            if(pc.is_inflight.size()     < n_req) {pc.is_inflight.resize(n_req, 0u);}
+            if(pc.is_opening_supp.size() < n_req) {pc.is_opening_supp.resize(n_req, 0u);}
+            if(pc.is_closing_supp.size() < n_req) {pc.is_closing_supp.resize(n_req, 0u);}
+            if(pc.is_cooling_supp.size() < n_req) {pc.is_cooling_supp.resize(n_req, 0u);}
+        }
+        return true;
+    } catch(...) {
+        return false;
     }
 }
 
@@ -2607,14 +2656,22 @@ static void cf_spatial_grid_sync_active(int n_act)
     (void)g_cf_spatial_grid.sync_active(topo_ep, n_act, allow_full);
 }
 
-static void cf_spatial_grid_rebuild_after_decomp(void)
+static bool cf_spatial_grid_rebuild_after_decomp(void)
 {
     long long dc = 0, rr = 0;
     ghost_exchange_topology_stamp(&dc, &rr);
     const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
-    cf_presize_pocket_masks();
-    g_cf_spatial_grid.force_rebuild = true;
-    (void)g_cf_spatial_grid.sync_active(topo_ep, (int)ActiveParticleList.size(), /*allow_full_rebuild=*/true);
+    if(!cf_presize_pocket_masks()) {
+        g_cf_spatial_grid.invalidate();
+        return false;
+    }
+    try {
+        g_cf_spatial_grid.force_rebuild = true;
+        return g_cf_spatial_grid.sync_active(topo_ep, (int)ActiveParticleList.size(), /*allow_full_rebuild=*/true);
+    } catch(...) {
+        g_cf_spatial_grid.invalidate();
+        return false;
+    }
 }
 
 static void cf_spatial_grid_relink_members(const std::vector<int> &indices)
@@ -3575,14 +3632,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * Budget class (has_gas) is matched immutably inside cf_find_or_create_cohort_budget, AND
          * each cohort budget is strictly exclusive to at most ONE open/shadow/recovering pocket so
          * two concurrent pockets overlapping the same anchor can NEVER double-spend its headroom! */
-        int b_idx_loc = -1;
-        try {
-            b_idx_loc = cf_find_or_create_cohort_budget(glob_keys_sorted, (double)All.Time, pm.has_gas != 0);
-        } catch(...) {
-            b_idx_loc = -1;
-        }
-        int b_idx = -1;
-        MPI_Allreduce(&b_idx_loc, &b_idx, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        const int b_idx = cf_find_or_create_cohort_budget(glob_keys_sorted, (double)All.Time, pm.has_gas != 0, MPI_COMM_WORLD);
         if(b_idx < 0 || cf_budget_in_use_by_other(b_idx, r)) {charge_exit_ms(); continue;}
         pc.active_budget_idx = b_idx;
         CfCohortBudget &cb = g_cf_cohort_budgets[(size_t)b_idx];
