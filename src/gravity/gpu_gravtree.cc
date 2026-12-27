@@ -4938,7 +4938,7 @@ struct GpuGravPbfsWalk {
                     if(ws_active && split_done && top == bot) {
                         bot = 0;
                         top = 0;
-                        /* Step A: try an immediate steal while still holding a working token. */
+                        /* Immediate steal attempt while holding a working token. */
                         if(t == 0) {
                             int st_pos = 0, st_cnt = 0;
                             if(grav_pbfs_ws_load_acquire(&ws_meta->failed) != 0) {
@@ -4981,13 +4981,15 @@ struct GpuGravPbfsWalk {
                             do_flush_now = true;
                             done_after_flush = false;
                         } else {
-                            /* Step B: pool appears empty and rec_n == 0; enter idle wait until steal, quiescence, or safety exit. */
+                            /* Barrier ensures all lanes finished reading ws_bcast[2] from the immediate-steal
+                             * check before lane 0 overwrites ws_bcast[1..2] after idle polling. */
+                            team.team_barrier();
+                            /* Pool empty and rec_n == 0: wait for donated work, quiescence, or safety timeout. */
                             if(t == 0) {
                                 grav_pbfs_ws_fetch_add_acqrel(&ws_meta->idle_state, 1);
                                 int last_tail = grav_pbfs_ws_load_acquire(&ws_meta->tail);
                                 int idle_polls = 0;
                                 int got_pos = 0, got_cnt = 0;
-                                unsigned int backoff_rng = (unsigned int)(lr * 2654435761u + 1u);
                                 while(true) {
                                     if(grav_pbfs_ws_load_acquire(&ws_meta->failed) != 0) {
                                         got_cnt = -1;
@@ -5030,9 +5032,11 @@ struct GpuGravPbfsWalk {
                                         got_cnt = -1;
                                         break;
                                     }
-                                    /* Short portable arithmetic backoff to avoid hammering the L2 cacheline. */
-                                    for(int b = 0; b < 32; ++b) {backoff_rng = backoff_rng * 1664525u + 1013904223u;}
-                                    if(backoff_rng == 0xFFFFFFFFu && idle_polls < 0) {got_pos ^= 1;}
+#if defined(__HIP_DEVICE_COMPILE__)
+                                    __builtin_amdgcn_s_sleep(2);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                                    __nanosleep(64);
+#endif
                                 }
                                 ws_bcast[1] = got_pos;
                                 ws_bcast[2] = got_cnt;
@@ -5408,8 +5412,10 @@ struct GpuGravPbfsWalk {
                                     bot += d_cnt;
                                     team.team_barrier();
                                 }
+                                /* When d_cnt == 0, live_now >= GRAV_PBFS_WS_DONATE_MIN > 0, so the next loop
+                                 * iteration skips top == bot and passes a flush/scan barrier before reusing ws_bcast[1..2]. */
                             }
-                            if(bot >= TeamSize && (GRAV_PBFS_SCAP - top) < 7 * (GRAV_PBFS_DFS_RESERVE + TeamSize)) {
+                            if(bot > 0 && (GRAV_PBFS_SCAP - top) < 7 * (GRAV_PBFS_DFS_RESERVE + TeamSize)) {
                                 const int live_c = top - bot;
                                 for(int off = 0; off < live_c; off += TeamSize) {
                                     const int v = (off + t < live_c) ? stack[bot + off + t] : 0;
@@ -5579,10 +5585,12 @@ struct GpuGravPbfsWalk {
             /* Every lane acquires published slot payloads and pool metadata before reading. */
             Kokkos::memory_fence();
             if(ws_active) {
-                const int used_tail = ws_meta->tail;
+                int used_tail = ws_meta->tail;
+                if(used_tail > GRAV_PBFS_WS_POOL_CAP) {used_tail = GRAV_PBFS_WS_POOL_CAP;}
                 for(int k = t; k < used_tail; k += TeamSize) {ws_pool[k] = -1;}
                 team.team_barrier();
             }
+            /* Use ws_bcast[0] (disjoint from ws_bcast[3] used for is_last) so !ws_active cannot race on ws_bcast[3]. */
             if(t == 0) {
                 int any_fail = 0, any_broken = 0, first_reason = 0;
                 for(int gg = 0; gg < split_k; ++gg) {
@@ -5606,7 +5614,7 @@ struct GpuGravPbfsWalk {
                         ws_meta->failed = 0;
                     }
                     d_split_arrive[p] = 0;
-                    ws_bcast[3] = 1;
+                    ws_bcast[0] = 1;
                 } else {
                     int tot_inc = 0, tot_unship = 0, any_sf_ovf = 0;
                     for(int gg = 0; gg < split_k; ++gg) {
@@ -5624,11 +5632,11 @@ struct GpuGravPbfsWalk {
                             for(int s = 0; s < sgg.sf_cnt; ++s) {gpu_grav_record_shortfall_node(sgg.pend_sf[s]);}
                         }
                     }
-                    ws_bcast[3] = 0;
+                    ws_bcast[0] = 0;
                 }
             }
             team.team_barrier();
-            if(ws_bcast[3]) {return;}
+            if(ws_bcast[0]) {return;}
             /* Parallel ascending tree-reduction across split_k <= 32 group sums in LDS partials[0..split_k-1]. */
             if(t < split_k) {
                 sums = d_split_slots[p * split_k + t].sums;
