@@ -3067,9 +3067,20 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     MPI_Allreduce(&loc_ok, &glob_ok, 1, MPI_INT, MPI_LAND, comm);
     if(!glob_ok) {return false;}
 
-    rt_copy_d2h(h_C, ws.d_C_sub, (size_t)n_core_glob);
-    rt_copy_d2h(dv_rad.data(), ws.d_dv_rad, dv_rad.size());
-    if(track_ghost) {rt_copy_d2h(ghost_dE.data(), ws.d_ghost_dE, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}
+    int rd_ok_loc = 1, rd_ok_glob = 1;
+    try {
+        rt_copy_d2h(h_C, ws.d_C_sub, (size_t)n_core_glob);
+        rt_copy_d2h(dv_rad.data(), ws.d_dv_rad, dv_rad.size());
+        if(track_ghost) {rt_copy_d2h(ghost_dE.data(), ws.d_ghost_dE, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}
+    } catch(...) {
+        rd_ok_loc = 0;
+    }
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&rd_ok_loc, &rd_ok_glob, 1, MPI_INT, MPI_LAND, comm);
+    } else {
+        rd_ok_glob = rd_ok_loc;
+    }
+    if(!rd_ok_glob) {return false;}
 
     /* 6. Cut-flux consistency gate for frozen-boundary Mode B windows (collectively reduced so
      * FP rounding differences across ranks can never split MPI control flow!). */

@@ -464,6 +464,9 @@ static inline int ss_open_region_id(void)
 }
 
 #ifndef GIZMO_ML_STANDALONE_TEST
+static void ss_mp_stage_metal_ledger_targets(MlSsLiveCtx *c, int64_t ti_cutoff, bool is_commit,
+                                             std::vector<int> &dst_idx_out, bool &prepared_out);
+static void ss_mp_apply_staged_metal_ledger(MlSsLiveCtx *c, const std::vector<int> &dst_idx, bool prepared);
 static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, bool is_commit);
 static void ss_mp_sum_crosscut_pe_ledger(MlSsLiveCtx *c, int64_t ti_cutoff, double dp_out[3], double &dE_out);
 static void ss_mp_close_crosscut_pe_ledger(MlSsLiveCtx *c, bool is_commit, int64_t ti_cutoff);
@@ -2534,6 +2537,9 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
         committed_gas_idx.reserve(n_loc_u);
     }
     if(c->is_inflight.size() < n_part_u) {c->is_inflight.resize(n_part_u, 0u);}
+    std::vector<int> staged_metal_idx;
+    bool metal_prepared = false;
+    ss_mp_stage_metal_ledger_targets(c, c->open_ti_end, /*is_commit=*/true, staged_metal_idx, metal_prepared);
     c->is_closing_suppressed.swap(closing_supp_tmp);
     c->closing_keys_local.swap(closing_keys_tmp);
     c->closing_idx_local.swap(closing_idx_tmp);
@@ -2613,8 +2619,8 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
         c->closing_idx_local.push_back(i);
         c->is_inflight[(size_t)i] = 0u;
     }
-    /* Stage 4.2B: exact-once cross-cut metal ledger replay + thermo refresh (100% MPI-free!) */
-    ss_mp_close_metal_ledger_replay(c, c->open_ti_end, /*is_commit=*/true);
+    /* Stage 4.2B: exact-once cross-cut metal ledger replay from pre-staged slots (zero allocations, 100% MPI-free!) */
+    ss_mp_apply_staged_metal_ledger(c, staged_metal_idx, metal_prepared);
     ss_mp_close_crosscut_pe_ledger(c, /*is_commit=*/true, c->open_ti_end);
     if(c->window_has_gas) {
 #ifdef COOLING
@@ -4431,8 +4437,11 @@ static bool ss_mp_open_metal_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_id,
 #endif
 }
 
-static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, bool is_commit)
+static void ss_mp_stage_metal_ledger_targets(MlSsLiveCtx *c, int64_t ti_cutoff, bool is_commit,
+                                             std::vector<int> &dst_idx_out, bool &prepared_out)
 {
+    dst_idx_out.clear();
+    prepared_out = false;
 #if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
     if(!c || !c->mp_metal_open) {return;}
     if(!is_commit && ti_cutoff <= (int64_t)c->mp_metal_win.ticks.begin) {
@@ -4441,10 +4450,14 @@ static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, b
         return;
     }
     auto val_ok = [](const ml_boundary::Entry &, const double *, size_t, void *) noexcept -> bool { return true; };
-    auto pub_noop = [](const ml_boundary::Ledger &, void *) noexcept {};
-    if(c->mp_metal_ledger_active().prepare(c->mp_metal_win, val_ok, nullptr)) {
-        const size_t n_rec = c->mp_metal_ledger_active().prepared_count();
-        if(n_rec > 0u) {
+    if(!c->mp_metal_ledger_active().prepare(c->mp_metal_win, val_ok, nullptr)) {
+        (void)c->mp_metal_ledger_active().rollback(c->mp_metal_win);
+        c->mp_metal_open = 0;
+        return;
+    }
+    const size_t n_rec = c->mp_metal_ledger_active().prepared_count();
+    if(n_rec > 0u) {
+        try {
             std::unordered_map<MlParticleKey, int, MlParticleKeyHash> key_to_row;
             key_to_row.reserve(c->member_indices.size() * 2u + 16u);
             for(size_t k = 0; k < c->member_indices.size(); k++) {
@@ -4453,6 +4466,7 @@ static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, b
                     key_to_row[make_particle_key(idx)] = idx;
                 }
             }
+            dst_idx_out.assign(n_rec, -1);
             /* Inclusive cutoff: hydro_force() at ti_cutoff already applied collar -Dyield! */
             const ml_boundary::Tick cut_tick = (ml_boundary::Tick)std::max<int64_t>(0, ti_cutoff) + 1ULL;
             for(size_t ord = 0; ord < n_rec; ord++) {
@@ -4461,15 +4475,40 @@ static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, b
                 if(!e || !vals) {continue;}
                 if(ml_boundary::classify_prefix(e->ticks, cut_tick) != ml_boundary::Prefix::Included) {continue;}
                 auto it = key_to_row.find(e->interior);
-                if(it == key_to_row.end()) {continue;}
-                const int i = it->second;
-                const double inv_m = 1.0 / (double)P[i].Mass;
-                for(int s = 0; s < NUM_METAL_SPECIES; s++) {
-                    if(vals[s] == 0.0) {continue;}
-                    double z_new = (double)P[i].Metallicity[s] + vals[s] * inv_m;
-                    if(z_new < 0.0) {z_new = 0.0;}
-                    P[i].Metallicity[s] = (MyFloat)z_new;
-                }
+                if(it != key_to_row.end()) {dst_idx_out[ord] = it->second;}
+            }
+        } catch(...) {
+            dst_idx_out.clear();
+            (void)c->mp_metal_ledger_active().rollback(c->mp_metal_win);
+            c->mp_metal_open = 0;
+            throw;
+        }
+    }
+    prepared_out = true;
+#else
+    (void)c; (void)ti_cutoff; (void)is_commit;
+#endif
+}
+
+static void ss_mp_apply_staged_metal_ledger(MlSsLiveCtx *c, const std::vector<int> &dst_idx, bool prepared)
+{
+#if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    if(!c || !c->mp_metal_open) {return;}
+    auto pub_noop = [](const ml_boundary::Ledger &, void *) noexcept {};
+    if(prepared) {
+        const size_t n_rec = dst_idx.size();
+        for(size_t ord = 0; ord < n_rec; ord++) {
+            const int i = dst_idx[ord];
+            if(i < 0 || i >= NumPart || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+            const double *vals = nullptr;
+            const ml_boundary::Entry *e = c->mp_metal_ledger_active().prepared_entry(ord, vals);
+            if(!e || !vals) {continue;}
+            const double inv_m = 1.0 / (double)P[i].Mass;
+            for(int s = 0; s < NUM_METAL_SPECIES; s++) {
+                if(vals[s] == 0.0) {continue;}
+                double z_new = (double)P[i].Metallicity[s] + vals[s] * inv_m;
+                if(z_new < 0.0) {z_new = 0.0;}
+                P[i].Metallicity[s] = (MyFloat)z_new;
             }
         }
         (void)c->mp_metal_ledger_active().commit(c->mp_metal_win, pub_noop, nullptr);
@@ -4478,8 +4517,16 @@ static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, b
     }
     c->mp_metal_open = 0;
 #else
-    (void)c; (void)ti_cutoff; (void)is_commit;
+    (void)c; (void)dst_idx; (void)prepared;
 #endif
+}
+
+static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, bool is_commit)
+{
+    std::vector<int> staged_idx;
+    bool prepared = false;
+    ss_mp_stage_metal_ledger_targets(c, ti_cutoff, is_commit, staged_idx, prepared);
+    ss_mp_apply_staged_metal_ledger(c, staged_idx, prepared);
 }
 
 static bool ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_id,
@@ -6833,13 +6880,41 @@ void ml_superstep_intercept_core_wakeups(void)
     MPI_Allreduce(&loc_core_wk, &glob_core_wk, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     if(!glob_core_wk) {return;}
 
-    /* Stage sorted recovery cohort keys (O(M_local), zero NumPart allocation or scan!) BEFORE
-     * clearing live wakeup flags so ANY allocation failure stops cleanly with original flags intact! */
+    /* Stage sorted recovery cohort keys + pre-recovery timebin snapshot (O(M_local), zero NumPart
+     * allocation or scan!) BEFORE clearing live wakeup flags so ANY allocation failure stops cleanly
+     * with original flags intact! */
+    struct SavedWkBin {
+        int    idx;
+        int    binold;
+        double old_sfr;
+        double old_sm;
+        double old_sdm;
+        double old_smd;
+    };
     std::vector<MlParticleKey> wk_cohort;
+    std::vector<SavedWkBin>    saved_bins;
     int coh_loc = 1;
     try {
         wk_cohort = g_ss_ctx.member_keys;
         std::sort(wk_cohort.begin(), wk_cohort.end(), ml_ss_key_less);
+        saved_bins.reserve(g_ss_ctx.member_indices.size());
+        for(int idx : g_ss_ctx.member_indices) {
+            if(idx < 0 || idx >= NumPart) {continue;}
+            SavedWkBin sb{};
+            sb.idx    = idx;
+            sb.binold = (int)P[idx].TimeBin;
+#ifdef GALSF
+            if(P[idx].Type == 0 && idx < N_gas) {sb.old_sfr = (double)CellP[idx].Sfr;}
+#endif
+#ifdef SINK_PARTICLES
+            if(P[idx].Type == 5) {
+                sb.old_sm  = (double)P[idx].Sink_Mass;
+                sb.old_sdm = (double)P[idx].Mass;
+                sb.old_smd = (double)P[idx].Sink_Mdot;
+            }
+#endif
+            saved_bins.push_back(sb);
+        }
     } catch(...) {
         coh_loc = 0;
     }
@@ -6857,15 +6932,8 @@ void ml_superstep_intercept_core_wakeups(void)
         P[i].wakeup = 0;
         if(WakeupDirty) {WakeupDirty[i] = 0;}
     }
-
-    /* Recompute whether any non-member particle still needs wakeup on this rank */
-    if(NeedToWakeupParticles_local) {
-        int still_ext_wk = 0;
-        for(int i = 0; i < NumPart; i++) {
-            if(P[i].wakeup != 0) {still_ext_wk = 1; break;}
-        }
-        NeedToWakeupParticles_local = still_ext_wk;
-    }
+    /* Preserve NeedToWakeupParticles_local conservatively through recovery (O(1), zero NumPart scan;
+     * woken member flags are restored immediately below before process_wake_ups() runs!). */
 
     /* Collective Path B post-kick mid-window recovery BEFORE find_timesteps() & process_wake_ups()! */
     const int was_gas_wk = g_ss_ctx.window_has_gas;
@@ -6920,11 +6988,17 @@ void ml_superstep_intercept_core_wakeups(void)
         NeedToWakeupParticles_local = 1;
         NeedToWakeupParticles = 1;
     }
+    /* O(M_local) per-member timebin relink (zero O(NumPart) reconstruct_timebins() scan!). */
+    for(const SavedWkBin &sb : saved_bins) {
+        if(sb.idx >= 0 && sb.idx < NumPart) {
+            ml_ss_mp_coord::cf_relink_particle_timebin(sb.idx, sb.binold, (int)P[sb.idx].TimeBin,
+                                                       sb.old_sfr, sb.old_sm, sb.old_sdm, sb.old_smd);
+        }
+    }
     wakeup_sidecar_invalidate();
     gpu_particles_arena_invalidate();
     gpu_step_sidx_invalidate();
     nlr_mode_b_sym_step_cache_invalidate();
-    reconstruct_timebins();
     make_list_of_active_particles();
     TreeReconstructFlag = 1;
     g_ss_ctx.force_fresh_walk = 1;
@@ -6942,8 +7016,6 @@ void ml_superstep_intercept_core_wakeups(void)
     g_ss_ctx.window_has_gas = 0;
     g_ss_ctx.window_continuous_gas_cut = 0;
     g_ss_ctx.window_rt_subhydro = 0;
-    reconstruct_timebins();
-    make_list_of_active_particles();
 #endif
 }
 
@@ -7871,15 +7943,15 @@ void ml_superstep_clear_closing_suppression(void)
         g_ss_ctx.skip_gravtree_rearrange = 0;
         g_ss_ctx.force_fresh_walk = 0;
         if(had_gas_commit && All.TotN_gas > 0) {
-            /* R9 P0-1: Temporarily zero BOTH P[idx].TimeBin AND P[idx].dt_step around source-free
-             * hydro refresh! hydro_force_loop.h:309 reads get_particle_timestep_in_physical() which
-             * returns P[idx].dt_step (NOT TimeBin!), so zeroing both ensures instantaneous dt_face = 0
-             * (matching t=0 startup) instead of extrapolating Riemann faces over the promoted dt! */
+            /* R9 P0-1 & R112 P0-1: Temporarily zero BOTH P[idx].TimeBin AND P[idx].dt_step around
+             * source-free hydro refresh! Iterate over the domain-decomp-remapped cooling_idx_local
+             * (NOT stale member_indices!) so extent/ownership repairs during compute_grav_accelerations()
+             * never zero an unrelated gas cell or miss a migrated cohort member. */
             struct SavedCoreClock { int idx; int bin; integertime dt_step; double h_pre; double cond_pre; };
             std::vector<SavedCoreClock> saved_core_clocks;
-            saved_core_clocks.reserve(g_ss_ctx.member_indices.size());
-            for(size_t k = 0; k < g_ss_ctx.member_indices.size(); k++) {
-                const int idx = g_ss_ctx.member_indices[k];
+            saved_core_clocks.reserve(g_ss_ctx.cooling_idx_local.size());
+            for(size_t k = 0; k < g_ss_ctx.cooling_idx_local.size(); k++) {
+                const int idx = g_ss_ctx.cooling_idx_local[k];
                 if(idx >= 0 && idx < NumPart && P[idx].Type == 0) {
                     saved_core_clocks.push_back({idx, (int)P[idx].TimeBin, P[idx].dt_step,
                                                  (double)P[idx].KernelRadius, (double)CellP[idx].ConditionNumber});
@@ -12683,33 +12755,27 @@ static void ml_ss_remap_closing_suppression_collective(MPI_Comm comm,
             g_ss_ctx.closing_keys_local.push_back(k);
             g_ss_ctx.closing_idx_local.push_back(i);
             if(g_ss_ctx.cooling_suppressed_this_step) {
-                bool is_g = false;
-                if(local_is_gas) {
-                    is_g = (local_is_gas[i] != 0u);
-                }
-#ifndef GIZMO_ML_STANDALONE_TEST
-                else if(i < NumPart) {
-                    is_g = (P[i].Type == 0);
-                }
-#endif
-                if(is_g) {
-                    g_ss_ctx.is_cooling_suppressed[(size_t)i] = 1u;
-                    g_ss_ctx.cooling_idx_local.push_back(i);
-                }
+                g_ss_ctx.is_cooling_suppressed[(size_t)i] = 1u;
+                g_ss_ctx.cooling_idx_local.push_back(i);
             }
             n_matched++;
         }
     }
+    (void)local_is_gas;
     g_ss_ctx.has_closing_supp = (n_matched > 0) ? 1 : 0;
 }
 
 /* Independent keyed cooling-suppression remapper (survives post-kick gravity refresh /
- * ownership repairs even AFTER closing_keys_local and has_closing_supp_global are cleared — P0-5!). */
+ * ownership repairs even AFTER closing_keys_local and has_closing_supp_global are cleared — P0-5!).
+ * Restores suppression for EVERY matching key (gas AND non-gas stellar/sink RT sources so native
+ * rt_source_injection() never double-injects photons after ownership repair; gas-only consumers
+ * filter P[i].Type == 0 explicitly). */
 static void ml_ss_remap_cooling_suppression_collective(MPI_Comm comm,
                                                        const MlParticleKey *local_keys,
                                                        int n_local,
                                                        const uint8_t *local_is_gas = nullptr)
 {
+    (void)local_is_gas;
     if(!g_ss_ctx.cooling_suppressed_this_step) {return;}
     int n_tasks = 1;
     MPI_Comm_size(comm, &n_tasks);
@@ -12742,20 +12808,9 @@ static void ml_ss_remap_cooling_suppression_collective(MPI_Comm comm,
     for(int i = 0; i < n_local; i++) {
         const MlParticleKey &k = local_keys[i];
         if(std::binary_search(all_keys.begin(), all_keys.end(), k, ml_ss_key_less)) {
-            bool is_g = false;
-            if(local_is_gas) {
-                is_g = (local_is_gas[i] != 0u);
-            }
-#ifndef GIZMO_ML_STANDALONE_TEST
-            else if(i < NumPart) {
-                is_g = (P[i].Type == 0);
-            }
-#endif
-            if(is_g) {
-                g_ss_ctx.is_cooling_suppressed[(size_t)i] = 1u;
-                g_ss_ctx.cooling_keys_local.push_back(k);
-                g_ss_ctx.cooling_idx_local.push_back(i);
-            }
+            g_ss_ctx.is_cooling_suppressed[(size_t)i] = 1u;
+            g_ss_ctx.cooling_keys_local.push_back(k);
+            g_ss_ctx.cooling_idx_local.push_back(i);
         }
     }
 }
