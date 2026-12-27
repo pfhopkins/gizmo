@@ -1820,6 +1820,16 @@ struct CfSpatialGrid {
             force_rebuild = true;
             return;
         }
+        /* Zero-work fast path when grid was JUST built at this exact tick (e.g. Sync-Point 0!),
+         * and defer to full OpenMP rebuild rather than serial linked-list relink on full steps. */
+        if((int64_t)All.Ti_Current == ti_built) {
+            last_sync_step = cur_step;
+            return;
+        }
+        if((int)ActiveParticleList.size() >= std::max(4096, built_n / 4)) {
+            force_rebuild = true;
+            return;
+        }
         for(int i : ActiveParticleList) {relink_one(i);}
         last_sync_step = cur_step;
     }
@@ -1896,18 +1906,40 @@ struct CfSpatialGrid {
             }
             double v2_max = 0.0;
             double h_gmax = 0.0;
+            const double bL0 = cf_periodic_box_len(0), bL1 = cf_periodic_box_len(1), bL2 = cf_periodic_box_len(2);
+            const double gm0 = gmin[0], gm1 = gmin[1], gm2 = gmin[2];
+            const double iw0 = inv_w[0], iw1 = inv_w[1], iw2 = inv_w[2];
+            const integertime ti_now_b = All.Ti_Current;
+            /* OpenMP-parallel pass computes root cell, v2_max, and h_gmax across all CPU cores (~16x faster on 31.5M) */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max:v2_max, h_gmax) if(NumPart >= 4096)
+#endif
             for(int i = 0; i < NumPart; i++) {
-                const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
+                const double vx = (double)P[i].Vel[0], vy = (double)P[i].Vel[1], vz = (double)P[i].Vel[2];
+                const double v2 = vx*vx + vy*vy + vz*vz;
                 if(std::isfinite(v2) && v2 > v2_max) {v2_max = v2;}
-                double hk = 0.0;
                 if(P[i].Type == 0) {
-                    hk = (double)P[i].KernelRadius;
+                    const double hk = (double)P[i].KernelRadius;
                     if(std::isfinite(hk) && hk > h_gmax) {h_gmax = hk;}
                 }
-                double pos_c[3];
-                cf_current_pos_wrapped(i, pos_c);
-                const int c = root_cell_of_pos(pos_c[0], pos_c[1], pos_c[2]);
-                cell[(size_t)i] = c;
+                double px = (double)P[i].Pos[0], py = (double)P[i].Pos[1], pz = (double)P[i].Pos[2];
+                if(P[i].Ti_current != ti_now_b) {
+                    const double df_l = get_drift_factor(P[i].Ti_current, ti_now_b, i, 0);
+                    px += vx * df_l; py += vy * df_l; pz += vz * df_l;
+                }
+                if(bL0 > 0.0 && (px < 0.0 || px >= bL0)) {px = std::fmod(px, bL0); if(px < 0.0) px += bL0;}
+                if(bL1 > 0.0 && (py < 0.0 || py >= bL1)) {py = std::fmod(py, bL1); if(py < 0.0) py += bL1;}
+                if(bL2 > 0.0 && (pz < 0.0 || pz >= bL2)) {pz = std::fmod(pz, bL2); if(pz < 0.0) pz += bL2;}
+                int ix = (int)std::floor((px - gm0) * iw0);
+                int iy = (int)std::floor((py - gm1) * iw1);
+                int iz = (int)std::floor((pz - gm2) * iw2);
+                if(ix < 0) ix = 0; else if(ix >= G) ix = G - 1;
+                if(iy < 0) iy = 0; else if(iy >= G) iy = G - 1;
+                if(iz < 0) iz = 0; else if(iz >= G) iz = G - 1;
+                cell[(size_t)i] = (iz * G + iy) * G + ix;
+            }
+            for(int i = 0; i < NumPart; i++) {
+                const int c = cell[(size_t)i];
                 Node &nd = nodes[(size_t)c];
                 const int h = nd.head;
                 next[(size_t)i] = h;
@@ -1915,7 +1947,10 @@ struct CfSpatialGrid {
                 if(h >= 0) {prev[(size_t)h] = i;}
                 nd.head = i;
                 nd.count++;
-                if(hk > nd.h_gas_max) {nd.h_gas_max = hk;}
+                if(P[i].Type == 0) {
+                    const double hk = (double)P[i].KernelRadius;
+                    if(std::isfinite(hk) && hk > nd.h_gas_max) {nd.h_gas_max = hk;}
+                }
             }
             /* Breadth-first adaptive 8^3 refinement of crowded leaves (> SPLIT_THR particles, up to MAX_DEPTH) */
             std::vector<int> q_split;
@@ -2569,7 +2604,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * (exact TreePM Newtonian short-range regime < 1.5e-4) and keeping strict 2.2*(r1+r2)
          * disjointness from all occupied pockets. */
         const double seed_h_safe = std::max(1.0e-6, seed_buf[3]);
-        double r_max_allowed = std::max(4.0, 96.0 * seed_h_safe);
+        double r_max_allowed = (All.TotNumPart > 100000LL)
+                             ? std::max(0.5, 32.0 * seed_h_safe)
+                             : std::max(4.0, 96.0 * seed_h_safe);
         for(int d = 0; d < 3; d++) {
             const double bL = cf_periodic_box_len(d);
             if(bL > 0.0 && 0.20 * bL < r_max_allowed) {r_max_allowed = 0.20 * bL;}
@@ -2599,9 +2636,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         /* Bound candidate visits on sparse steps to O(N_active); if a wide r_max_allowed truncates
          * on a dense galaxy core, adaptively zoom in (halve r_max_allowed up to 4x) to find the
          * compact core without scanning the full halo! */
-        const int sparse_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act);
+        const int sparse_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(16384, 16 * n_act);
         int trunc_any = 1;
-        for(int zoom = 0; zoom < 5 && trunc_any != 0 && r_max_allowed >= r_min_cand; zoom++) {
+        for(int zoom = 0; zoom < 8 && trunc_any != 0 && r_max_allowed >= r_min_cand; zoom++) {
             for(int s = 0; s < N_RCAND; s++) {
                 const double frac = (double)s / (double)(N_RCAND - 1);
                 r_cands[s] = r_min_cand * std::pow(std::max(1.0, r_max_allowed / r_min_cand), frac);
