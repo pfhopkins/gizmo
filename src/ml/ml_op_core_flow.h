@@ -62,8 +62,11 @@ struct MlCfMemberState {
     double h_soft_floor  = 0.0; /* native All.ForceSoftening[ptype] softening kernel floor */
     double eps_grav      = 0.0; /* Plummer-equivalent gravity softening; <=0 falls back to h in kernels (cf_build_member_state sets ForceSoftening_KernelRadius/2.8) */
     double dtu_hyd       = 0.0; /* per-cell hydro thermal rate (entropy-switched when ENERGY_ENTROPY_SWITCH_IS_ACTIVE) */
-    double dtu_hyd_raw   = 0.0; /* raw conservative MFM hydro energy rate (exact Gauss-divergence telescoping boundary flux) */
+    double dtu_hyd_raw   = 0.0; /* raw conservative MFM hydro energy rate (pre-cooling) */
+    double etot_hyd_rate = 0.0; /* exact conserved lab-frame MFM total-energy flux rate per unit mass: dtu_hyd_raw + a_hyd.(VelPred/cf_atime) */
+    int    has_etot_hyd_rate = 0; /* 1 when etot_hyd_rate was reconstructed with native hydro_toplevel.cc VelPred */
     double cs        = 0.0;
+    double gamma_eos = 0.0; /* per-cell native EOS adiabatic index CellP[i].gamma_eos_value() (<=1 falls back to meta.gamma_gas) */
     double ne            = 0.0;
     double fmol_h2       = -1.0; /* opening MolecularMassFraction when COOL_MOLECFRAC_NONEQM active */
     double fmol_h2_neut  = -1.0; /* opening MolecularMassFraction_perNeutralH when COOL_MOLECFRAC_NONEQM active */
@@ -76,6 +79,22 @@ struct MlCfMemberState {
     int    is_gas        = 0;
     int    is_bndry  = 0; /* 1 if gas member sits within exterior hydro kernel + edge-drift reach of membership sphere (copied POD struct, not raw P[]) */
 };
+
+/* Shared COM-frame conserved hydro boundary power rate per unit mass (SSOT across opening
+ * energy gate, Mode 2 boundary forcing, and closing trapezoidal reconciliation).
+ * Native hydro_toplevel.cc:227 subtracts (VelPred / cf_atime) when converting total-energy flux
+ * to DtInternalEnergy; reconstructing etot_hyd_rate = DtInternalEnergy_raw + a_hyd.(VelPred/cf_atime)
+ * guarantees exact machine-precision cancellation over ALL internal MFM faces (i,j) in Omega x Omega
+ * even when committed P[i].Vel != predicted CellP[i].VelPred. */
+static KOKKOS_INLINE_FUNCTION double ml_cf_com_bndry_power_rate(const MlCfMemberState &m,
+                                                                double vc0, double vc1, double vc2)
+{
+    if(m.has_etot_hyd_rate != 0) {
+        return m.etot_hyd_rate - (m.a_hyd[0]*vc0 + m.a_hyd[1]*vc1 + m.a_hyd[2]*vc2);
+    }
+    return m.dtu_hyd_raw +
+           m.a_hyd[0]*(m.v[0] - vc0) + m.a_hyd[1]*(m.v[1] - vc1) + m.a_hyd[2]*(m.v[2] - vc2);
+}
 
 /* Shared endpoint gas KernelRadius update (SSOT between commit and gravitational work gate). */
 static KOKKOS_INLINE_FUNCTION double ml_cf_evolved_kernel_radius(double h0, double rho0, double rho1)
@@ -218,6 +237,11 @@ void ml_op_core_flow_finalize(void);
 
 /* Query whether pocket_slot has published Engine 1 models matching cal_epoch. */
 bool ml_op_core_flow_is_ready(int pocket_slot, uint64_t cal_epoch, bool need_thermo);
+
+/* Query current published Engine 1 model identities for kinematic and (optionally) thermal operators. */
+bool ml_op_core_flow_get_published_ids(int pocket_slot, bool need_thermo,
+                                       MlModelIdentity &kin_id_out,
+                                       MlModelIdentity &th_id_out);
 
 /* Online Self-Supervised Calibration Burst API:
  *   1. begin_calibration(): captures compact opening state at ti_open during native steps.

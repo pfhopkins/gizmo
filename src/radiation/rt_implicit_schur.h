@@ -135,6 +135,7 @@ struct RtImplicitWarmStartHooks {
                             int n_core, int n_tot, double dt_macro,
                             bool do_xval, bool do_sample, MPI_Comm comm,
                             bool *keep_warm_out) = nullptr;
+    void (*on_segment_guard)(void *ctx, int seg_idx, bool guard_ok) = nullptr;
     void (*on_guard_fallback)(void *ctx, bool was_warm) = nullptr;
     void (*finish_window)(void *ctx, MPI_Comm comm, uint64_t topo_epoch, double lum_tot_now) = nullptr;
 };

@@ -57,7 +57,12 @@
 #include "ml_mhd_substep.h"
 #include "ml_op_cr.h"
 #if defined(ML_SUPERSTEP) && !defined(GIZMO_ML_STANDALONE_TEST)
-namespace { double ss_lookup_pre_cool_hydro_dtu(int i); double ss_lookup_pre_cool_hydro_dtu_raw(int i); }
+namespace {
+double ss_lookup_pre_cool_hydro_dtu(int i);
+double ss_lookup_pre_cool_hydro_dtu_raw(int i);
+double ss_lookup_pre_cool_hydro_etot_rate(int i);
+bool   ss_refresh_forces_for_cf_reconcile(void);
+}
 #endif
 #include "ml_superstep_multipocket.h"
 
@@ -345,6 +350,14 @@ struct MlSsLiveCtx
     std::vector<double>      rec_du_cool_local;
     std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu;
     std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu_raw;
+    std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_etot_rate;
+
+    /* Carried P[i].dp indices published when chord velocities replace P[i].Vel on window open
+     * (mirrors deep_orbit.cc:5073 so reused gravity-tree node moments drift with v_chord, and
+     * clears unconsumed dp on tree-rebuild / domain-decomp paths so it is never double-applied!). */
+    std::vector<int> carried_dp_idx;
+    long long        carried_dp_decomps    = -1;
+    long long        carried_dp_rearranges = -1;
     MlSsPot3dShells          mp_gas_state{};
     MlSsMonopoleSpline       open_gas_sp{};
     ml_ss_mp::RefinementCohortTracker ref_tracker{};
@@ -716,7 +729,9 @@ static void ss_capture_pre_cool_hydro_dtu(void)
     if(g_ss_ctx.cached_hydro_dtu.size() > cap_max) {
         g_ss_ctx.cached_hydro_dtu.clear();
         g_ss_ctx.cached_hydro_dtu_raw.clear();
+        g_ss_ctx.cached_hydro_etot_rate.clear();
     }
+    const double inv_a = (All.cf_atime > 1.0e-30) ? (1.0 / All.cf_atime) : 1.0;
     for(int a = 0; a < n_act; a++) {
         const int i = ActiveParticleList[(size_t)a];
         if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
@@ -728,8 +743,15 @@ static void ss_capture_pre_cool_hydro_dtu(void)
             i, dtu_raw, ga, (double)P[i].Particle_DivVel,
             (double)CellP[i].InternalEnergy, (double)CellP[i].Pressure,
             (double)CellP[i].Density, (double)CellP[i].Gamma, (double)CellP[i].InternalEnergyPred);
-        g_ss_ctx.cached_hydro_dtu[key]     = dtu;
-        g_ss_ctx.cached_hydro_dtu_raw[key] = dtu_raw;
+        /* Reconstruct exact pre-conversion conserved lab-frame MFM total-energy flux rate per unit mass
+         * matching src/hydro/hydro_toplevel.cc:227 (VelPred / cf_atime) BEFORE cooling or kick! */
+        const double etot_rate = dtu_raw +
+            ((double)CellP[i].HydroAccel[0] * (double)CellP[i].VelPred[0] +
+             (double)CellP[i].HydroAccel[1] * (double)CellP[i].VelPred[1] +
+             (double)CellP[i].HydroAccel[2] * (double)CellP[i].VelPred[2]) * inv_a;
+        g_ss_ctx.cached_hydro_dtu[key]       = dtu;
+        g_ss_ctx.cached_hydro_dtu_raw[key]   = dtu_raw;
+        g_ss_ctx.cached_hydro_etot_rate[key] = std::isfinite(etot_rate) ? etot_rate : dtu_raw;
     }
 }
 
@@ -780,6 +802,103 @@ double ss_lookup_pre_cool_hydro_dtu_raw(int i)
 #else
     const double live_raw = (double)CellP[i].DtInternalEnergy;
     return std::isfinite(live_raw) ? live_raw : 0.0;
+#endif
+}
+
+double ss_lookup_pre_cool_hydro_etot_rate(int i)
+{
+    if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
+    if(!g_ss_ctx.cached_hydro_etot_rate.empty()) {
+        auto it = g_ss_ctx.cached_hydro_etot_rate.find(make_particle_key(i));
+        if(it != g_ss_ctx.cached_hydro_etot_rate.end() && std::isfinite(it->second)) {
+            return it->second;
+        }
+    }
+    const double inv_a = (All.cf_atime > 1.0e-30) ? (1.0 / All.cf_atime) : 1.0;
+    const double etot = ss_lookup_pre_cool_hydro_dtu_raw(i) +
+        ((double)CellP[i].HydroAccel[0] * (double)CellP[i].VelPred[0] +
+         (double)CellP[i].HydroAccel[1] * (double)CellP[i].VelPred[1] +
+         (double)CellP[i].HydroAccel[2] * (double)CellP[i].VelPred[2]) * inv_a;
+    return std::isfinite(etot) ? etot : 0.0;
+}
+
+/* Shared collective native gravity + source-free hydro refresh used to settle CoreFlow closing
+ * boundary flux reconciliation before overlapping feedback writes or restart serialization.
+ * Sets in_source_free_hydro_refresh around every trial hydro pass (preventing double metal exchange)
+ * and loops through any mid-density pocket interruptions, returning false fail-closed if any
+ * pending density or gravity rerun remains unresolved across MPI ranks. */
+bool ss_refresh_forces_for_cf_reconcile(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    auto run_fresh_grav = [&]() {
+#ifndef SELFGRAVITY_OFF
+        TreeReconstructFlag = 1;
+        gpu_step_sidx_invalidate();
+        g_ss_ctx.force_fresh_walk = 1;
+        compute_grav_accelerations();
+        g_ss_ctx.force_fresh_walk = 0;
+#endif
+    };
+    ml_ss_mp_coord::g_cf_grav_rerun_needed = 0;
+    run_fresh_grav();
+    if(All.TotN_gas > 0) {
+        ml_ss_mp_coord::g_cf_density_rerun_needed = 1;
+        for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
+            ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
+            g_ss_ctx.in_source_free_hydro_refresh = 1;
+            compute_hydro_derived_fields_source_free();
+            g_ss_ctx.in_source_free_hydro_refresh = 0;
+            if(ml_ss_mp_coord::g_cf_grav_rerun_needed) {
+                ml_ss_mp_coord::g_cf_grav_rerun_needed = 0;
+                run_fresh_grav();
+            }
+        }
+        const int rem_loc = (ml_ss_mp_coord::g_cf_density_rerun_needed ||
+                             ml_ss_mp_coord::g_cf_grav_rerun_needed) ? 1 : 0;
+        int rem_any = 0;
+        MPI_Allreduce(&rem_loc, &rem_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(rem_any != 0) {
+            return false;
+        }
+        ss_capture_pre_cool_hydro_dtu();
+    }
+#endif
+    return true;
+}
+
+/* Shared CoreFlow eligibility predicate (gates discovery, grid rebuild, AND per-pocket mask presizing
+ * so 1D/2D and primary-only runs incur zero 16-byte/particle mask allocation; supports compact-pocket
+ * PMGRID r_cut <= 0.05*r_s and ComovingWindowFrame dln_a <= 0.005). */
+static inline bool ss_coreflow_eligible(void)
+{
+#if !defined(GIZMO_ML_STANDALONE_TEST) && (NUMDIMS == 3)
+    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
+       g_ss_ctx.pot_kind == 0 && (All.ComovingIntegrationOn == 0 || All.Time > 0.0)) {
+        ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
+        cf_s41.comoving          = (All.ComovingIntegrationOn != 0);
+        cf_s41.comoving_dln_a_ok = (All.ComovingIntegrationOn == 0 || All.Time > 0.0);
+        cf_s41.any_wakeup        = false;
+        return ml_ss_mp::stage41_admission_allowed(cf_s41);
+    }
+#endif
+    return false;
+}
+
+/* Clear any unconsumed chord-velocity P[i].dp after a tree step or before domain decomposition
+ * (on a reused-tree step, force_update_tree() already consumed & zeroed P[i].dp; on a rebuild
+ * step, force_treebuild() built the tree from P[i].Vel directly so zeroing prevents double-apply). */
+static inline void ss_clear_carried_chord_dp(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.carried_dp_idx.empty()) {return;}
+    long long d_now = -1, r_now = -1;
+    ghost_exchange_topology_stamp(&d_now, &r_now);
+    if(d_now == g_ss_ctx.carried_dp_decomps && r_now == g_ss_ctx.carried_dp_rearranges) {
+        for(int i : g_ss_ctx.carried_dp_idx) {
+            if(i >= 0 && i < NumPart) {P[i].dp = Vec3<double>{0.0, 0.0, 0.0};}
+        }
+    }
+    g_ss_ctx.carried_dp_idx.clear();
 #endif
 }
 
@@ -5923,22 +6042,9 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
             int need_any = 0;
             MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, comm);
             if(need_any != 0) {
-                auto refresh_forces = []() {
-#ifndef SELFGRAVITY_OFF
-                    TreeReconstructFlag = 1;
-                    gpu_step_sidx_invalidate();
-                    g_ss_ctx.force_fresh_walk = 1;
-                    compute_grav_accelerations();
-                    g_ss_ctx.force_fresh_walk = 0;
-#endif
-                    if(All.TotN_gas > 0) {
-                        compute_hydro_derived_fields_source_free();
-                        ss_capture_pre_cool_hydro_dtu();
-                    }
-                };
-                refresh_forces();
+                if(!ss_refresh_forces_for_cf_reconcile()) {return false;}
                 if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
-                    refresh_forces();
+                    if(!ss_refresh_forces_for_cf_reconcile()) {return false;}
                     (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
                 }
                 for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -6073,7 +6179,7 @@ void ml_superstep_pre_timestep_layout(void)
     }
     if(ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {
         ss_presize_act_bin_scratch();
-        ml_ss_mp_coord::cf_presize_pocket_masks();
+        if(ss_coreflow_eligible()) {ml_ss_mp_coord::cf_presize_pocket_masks();}
     }
 #endif
 }
@@ -7761,12 +7867,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
     /* Zero whole-domain NumPart allocations on sparse active steps: only grow scratch/pocket-mask
      * arrays during existing full-particle phases (step 0, >=25% active, or post-domain-decomp),
-     * and collectively skip sparse discovery if any rank's capacity is below NumPart. */
+     * and gate CoreFlow mask allocation + readiness strictly on ss_coreflow_eligible() so
+     * primary-only runs allocate zero CoreFlow masks and never block on them. */
+    const bool cf_elig_masks = ss_coreflow_eligible();
     if(ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {
         ss_presize_act_bin_scratch();
-        ml_ss_mp_coord::cf_presize_pocket_masks();
+        if(cf_elig_masks) {ml_ss_mp_coord::cf_presize_pocket_masks();}
     } else {
-        int cap_loc = ((int)g_ss_act_bin_scratch.size() >= NumPart && ml_ss_mp_coord::cf_pocket_masks_ready()) ? 1 : 0;
+        int cap_loc = ((int)g_ss_act_bin_scratch.size() >= NumPart &&
+                       (!cf_elig_masks || ml_ss_mp_coord::cf_pocket_masks_ready())) ? 1 : 0;
         int cap_all = 0;
         MPI_Allreduce(&cap_loc, &cap_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(!cap_all) {return;}
@@ -8992,72 +9101,74 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             int tot_b = 0;
             for(int r = 0; r < nr; r++) {rdispls[(size_t)r] = tot_b; tot_b += rcnts[(size_t)r];}
             const int n_all = tot_b / (int)sizeof(RtGravWire);
-            if(n_all > 1 && n_all <= 16384 && n_loc > 0) {
+            if(n_all > 1 && n_all <= 16384) {
                 std::vector<RtGravWire> all_w((size_t)n_all);
                 if(nr == 1) {all_w = loc_w;}
                 else {
                     MPI_Allgatherv(loc_w.empty() ? nullptr : loc_w.data(), my_b, MPI_BYTE,
                                    all_w.data(), rcnts.data(), rdispls.data(), MPI_BYTE, MPI_COMM_WORLD);
                 }
-                const int my_off = rdispls[(size_t)rk] / (int)sizeof(RtGravWire);
-                Kokkos::View<double *[8], Kokkos::DefaultExecutionSpace> d_w("ml_ss_rtg_w", n_all);
-                Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_dv("ml_ss_rtg_dv", n_loc);
-                auto h_w = Kokkos::create_mirror_view(d_w);
-                auto h_dv = Kokkos::create_mirror_view(d_dv);
-                for(int j = 0; j < n_all; j++) {
-                    h_w(j, 0) = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
-                    h_w(j, 3) = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
-                    h_w(j, 6) = all_w[(size_t)j].m;     h_w(j, 7) = all_w[(size_t)j].h;
-                }
-                Kokkos::deep_copy(*fg_exec_p, d_w, h_w);
-                const double G_val = All.G;
-                const double hdt = 0.5 * dt_phys;
+                if(n_loc > 0) {
+                    const int my_off = rdispls[(size_t)rk] / (int)sizeof(RtGravWire);
+                    Kokkos::View<double *[8], Kokkos::DefaultExecutionSpace> d_w("ml_ss_rtg_w", n_all);
+                    Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_dv("ml_ss_rtg_dv", n_loc);
+                    auto h_w = Kokkos::create_mirror_view(d_w);
+                    auto h_dv = Kokkos::create_mirror_view(d_dv);
+                    for(int j = 0; j < n_all; j++) {
+                        h_w(j, 0) = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
+                        h_w(j, 3) = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
+                        h_w(j, 6) = all_w[(size_t)j].m;     h_w(j, 7) = all_w[(size_t)j].h;
+                    }
+                    Kokkos::deep_copy(*fg_exec_p, d_w, h_w);
+                    const double G_val = All.G;
+                    const double hdt = 0.5 * dt_phys;
 #ifdef BOX_PERIODIC
-                const double bx = (double)boxSize_X, by = (double)boxSize_Y, bz = (double)boxSize_Z;
+                    const double bx = (double)boxSize_X, by = (double)boxSize_Y, bz = (double)boxSize_Z;
 #else
-                const double bx = 0.0, by = 0.0, bz = 0.0;
+                    const double bx = 0.0, by = 0.0, bz = 0.0;
 #endif
-                Kokkos::parallel_for("ml_ss_rt_verlet_grav",
-                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(*fg_exec_p, 0, n_loc),
-                    KOKKOS_LAMBDA(const int k) {
-                        const int ig = my_off + k;
-                        const double x0i = d_w(ig, 0), y0i = d_w(ig, 1), z0i = d_w(ig, 2);
-                        const double x1i = d_w(ig, 3), y1i = d_w(ig, 4), z1i = d_w(ig, 5);
-                        const double hi  = d_w(ig, 7);
-                        double dax = 0.0, day = 0.0, daz = 0.0;
-                        for(int j = 0; j < n_all; j++) {
-                            if(j == ig) {continue;}
-                            const double mj = d_w(j, 6);
-                            const double hij = (hi > d_w(j, 7)) ? hi : d_w(j, 7);
-                            const double eps2 = (0.357 * hij) * (0.357 * hij);
-                            double dx0 = d_w(j, 0) - x0i, dy0 = d_w(j, 1) - y0i, dz0 = d_w(j, 2) - z0i;
-                            double dx1 = d_w(j, 3) - x1i, dy1 = d_w(j, 4) - y1i, dz1 = d_w(j, 5) - z1i;
-                            if(bx > 0.0) {
-                                if(dx0 >  0.5 * bx) dx0 -= bx; else if(dx0 < -0.5 * bx) dx0 += bx;
-                                if(dy0 >  0.5 * by) dy0 -= by; else if(dy0 < -0.5 * by) dy0 += by;
-                                if(dz0 >  0.5 * bz) dz0 -= bz; else if(dz0 < -0.5 * bz) dz0 += bz;
-                                if(dx1 >  0.5 * bx) dx1 -= bx; else if(dx1 < -0.5 * bx) dx1 += bx;
-                                if(dy1 >  0.5 * by) dy1 -= by; else if(dy1 < -0.5 * by) dy1 += by;
-                                if(dz1 >  0.5 * bz) dz1 -= bz; else if(dz1 < -0.5 * bz) dz1 += bz;
+                    Kokkos::parallel_for("ml_ss_rt_verlet_grav",
+                        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(*fg_exec_p, 0, n_loc),
+                        KOKKOS_LAMBDA(const int k) {
+                            const int ig = my_off + k;
+                            const double x0i = d_w(ig, 0), y0i = d_w(ig, 1), z0i = d_w(ig, 2);
+                            const double x1i = d_w(ig, 3), y1i = d_w(ig, 4), z1i = d_w(ig, 5);
+                            const double hi  = d_w(ig, 7);
+                            double dax = 0.0, day = 0.0, daz = 0.0;
+                            for(int j = 0; j < n_all; j++) {
+                                if(j == ig) {continue;}
+                                const double mj = d_w(j, 6);
+                                const double hij = (hi > d_w(j, 7)) ? hi : d_w(j, 7);
+                                const double eps2 = (0.357 * hij) * (0.357 * hij);
+                                double dx0 = d_w(j, 0) - x0i, dy0 = d_w(j, 1) - y0i, dz0 = d_w(j, 2) - z0i;
+                                double dx1 = d_w(j, 3) - x1i, dy1 = d_w(j, 4) - y1i, dz1 = d_w(j, 5) - z1i;
+                                if(bx > 0.0) {
+                                    if(dx0 >  0.5 * bx) dx0 -= bx; else if(dx0 < -0.5 * bx) dx0 += bx;
+                                    if(dy0 >  0.5 * by) dy0 -= by; else if(dy0 < -0.5 * by) dy0 += by;
+                                    if(dz0 >  0.5 * bz) dz0 -= bz; else if(dz0 < -0.5 * bz) dz0 += bz;
+                                    if(dx1 >  0.5 * bx) dx1 -= bx; else if(dx1 < -0.5 * bx) dx1 += bx;
+                                    if(dy1 >  0.5 * by) dy1 -= by; else if(dy1 < -0.5 * by) dy1 += by;
+                                    if(dz1 >  0.5 * bz) dz1 -= bz; else if(dz1 < -0.5 * bz) dz1 += bz;
+                                }
+                                const double r0_2 = dx0*dx0 + dy0*dy0 + dz0*dz0 + eps2;
+                                const double r1_2 = dx1*dx1 + dy1*dy1 + dz1*dz1 + eps2;
+                                const double f0 = mj / (r0_2 * sqrt(r0_2));
+                                const double f1 = mj / (r1_2 * sqrt(r1_2));
+                                dax += f1 * dx1 - f0 * dx0;
+                                day += f1 * dy1 - f0 * dy0;
+                                daz += f1 * dz1 - f0 * dz0;
                             }
-                            const double r0_2 = dx0*dx0 + dy0*dy0 + dz0*dz0 + eps2;
-                            const double r1_2 = dx1*dx1 + dy1*dy1 + dz1*dz1 + eps2;
-                            const double f0 = mj / (r0_2 * sqrt(r0_2));
-                            const double f1 = mj / (r1_2 * sqrt(r1_2));
-                            dax += f1 * dx1 - f0 * dx0;
-                            day += f1 * dy1 - f0 * dy0;
-                            daz += f1 * dz1 - f0 * dz0;
-                        }
-                        d_dv(k, 0) = hdt * G_val * dax;
-                        d_dv(k, 1) = hdt * G_val * day;
-                        d_dv(k, 2) = hdt * G_val * daz;
-                    });
-                Kokkos::deep_copy(*fg_exec_p, h_dv, d_dv);
-                fg_exec_p->fence();
-                for(int k = 0; k < n_loc; k++) {
-                    for(int d = 0; d < 3; d++) {
-                        if(std::isfinite(h_dv(k, d))) {
-                            g_ss_ctx.open_props_local[(size_t)k].v1[d] += h_dv(k, d);
+                            d_dv(k, 0) = hdt * G_val * dax;
+                            d_dv(k, 1) = hdt * G_val * day;
+                            d_dv(k, 2) = hdt * G_val * daz;
+                        });
+                    Kokkos::deep_copy(*fg_exec_p, h_dv, d_dv);
+                    fg_exec_p->fence();
+                    for(int k = 0; k < n_loc; k++) {
+                        for(int d = 0; d < 3; d++) {
+                            if(std::isfinite(h_dv(k, d))) {
+                                g_ss_ctx.open_props_local[(size_t)k].v1[d] += h_dv(k, d);
+                            }
                         }
                     }
                 }
@@ -9329,6 +9440,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
 
     g_ss_ctx.window_open           = 1;
+    ml_ss_mp_coord::cf_invalidate_shadows_overlapping_keys(g_ss_ctx.member_keys);
     g_ss_ctx.cross_cut_contact     = 0;
     g_ss_ctx.staged_dp_close_valid = 0;
     g_ss_ctx.open_props_projected  = 0;
@@ -9442,24 +9554,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
 #if (NUMDIMS == 3)
     /* Concurrent geometry-agnostic 3D core-flow spatial-grid sync & multi-pocket discovery
-     * (strictly gated on NUMDIMS == 3 so 1D/2D runs preserve native integration; supports
-     *  compact-pocket PMGRID r_cut <= 0.05*r_s and ComovingWindowFrame dln_a <= 0.005). */
-    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
-       g_ss_ctx.pot_kind == 0 && (All.ComovingIntegrationOn == 0 || All.Time > 0.0)) {
-        ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
-        cf_s41.comoving        = (All.ComovingIntegrationOn != 0);
-        cf_s41.comoving_dln_a_ok = (All.ComovingIntegrationOn == 0 || All.Time > 0.0);
-        cf_s41.any_wakeup      = false;
-        const bool cf_cfg_ok = ml_ss_mp::stage41_admission_allowed(cf_s41);
-        if(cf_cfg_ok) {
-            if(ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
-                /* Discovery owns the single per-step spatial-grid sync. */
-                ml_ss_mp_coord::cf_discover_and_step_pockets(
-                    g_ss_ctx.mode, act_bin_by_p.data(), n_act,
-                    g_ss_ctx.window_open != 0, g_ss_ctx.open_x_com, g_ss_ctx.open_r_cut, cf_cfg_ok);
-            } else {
-                ml_ss_mp_coord::cf_spatial_grid_sync_active(n_act);
-            }
+     * (shared ss_coreflow_eligible() predicate: NUMDIMS==3, pot_kind==0, compact-pocket PMGRID & comoving). */
+    if(ss_coreflow_eligible()) {
+        if(ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
+            /* Discovery owns the single per-step spatial-grid sync. */
+            ml_ss_mp_coord::cf_discover_and_step_pockets(
+                g_ss_ctx.mode, act_bin_by_p.data(), n_act,
+                g_ss_ctx.window_open != 0, g_ss_ctx.open_x_com, g_ss_ctx.open_r_cut, true);
+        } else {
+            ml_ss_mp_coord::cf_spatial_grid_sync_active(n_act);
         }
     }
 #else
@@ -10376,6 +10479,8 @@ static void ss_execute_phase_b2_mp_recovery(void)
 void ml_superstep_after_gravity_before_closing_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    /* Clear any unconsumed chord-velocity P[i].dp after tree rebuild (idempotent if force_update_tree ran). */
+    ss_clear_carried_chord_dp();
     /* Track distinct sync-point drifts while a window is open (exact upper bound on member drifts!) */
     if(g_ss_ctx.window_open && (int64_t)All.Ti_Current > g_ss_ctx.open_last_sync_ti) {
         g_ss_ctx.open_mem_drift_count++;
@@ -10784,8 +10889,23 @@ void ml_superstep_before_closing_kick(void)
     cf_run_fresh_grav_if_needed();
     for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
         ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
+        g_ss_ctx.in_source_free_hydro_refresh = 1;
         compute_hydro_derived_fields_source_free();
+        g_ss_ctx.in_source_free_hydro_refresh = 0;
         cf_run_fresh_grav_if_needed();
+    }
+    {
+        const int rem_loc = (ml_ss_mp_coord::g_cf_density_rerun_needed ||
+                             ml_ss_mp_coord::g_cf_grav_rerun_needed) ? 1 : 0;
+        int rem_any = 0;
+        MPI_Allreduce(&rem_loc, &rem_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(rem_any != 0) {
+            gizmo_request_controlled_stop(7897, "ml_superstep: incomplete CoreFlow hydro refresh before closing kick",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:cf_pre_kick_refresh");
+            endrun(7897);
+            return;
+        }
     }
     /* Capture pre-cooling hydro DtInternalEnergy on active gas cells BEFORE cooling zeroes it (P1-1!) */
     ss_capture_pre_cool_hydro_dtu();
@@ -10794,15 +10914,13 @@ void ml_superstep_before_closing_kick(void)
      * native gravity + source-free hydro and re-verify before do_second_halfstep_kick() with zero
      * discrete-source double-application and zero energy clipping!). */
     if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
-        ml_ss_mp_coord::g_cf_grav_rerun_needed = 1;
-        cf_run_fresh_grav_if_needed();
-        ml_ss_mp_coord::g_cf_density_rerun_needed = 1;
-        for(int cf_rr = 0; cf_rr <= ML_CF_MAX_POCKETS && ml_ss_mp_coord::g_cf_density_rerun_needed; cf_rr++) {
-            ml_ss_mp_coord::g_cf_density_rerun_needed = 0;
-            compute_hydro_derived_fields_source_free();
-            cf_run_fresh_grav_if_needed();
+        if(!ss_refresh_forces_for_cf_reconcile()) {
+            gizmo_request_controlled_stop(7897, "ml_superstep: incomplete CoreFlow hydro refresh after boundary reconcile",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:cf_bndry_refresh");
+            endrun(7897);
+            return;
         }
-        ss_capture_pre_cool_hydro_dtu();
         (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
     }
 
@@ -11216,7 +11334,10 @@ int ml_superstep_maybe_promote_bin(int i, int native_bin)
 void ml_superstep_arm_drift_after_opening_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    /* Arm chord velocities for any newly opened core-flow multi-pockets */
+    /* Arm chord velocities for any newly opened core-flow multi-pockets, publishing
+     * P[idx].dp += (v_chord - P[idx].Vel) * P[idx].Mass so reused gravity-tree node moments
+     * drift with v_chord identically to deep_orbit.cc:5073! */
+    bool any_carried_dp = false;
     if(ml_ss_mp_coord::g_cf_open_count > 0) {
         bool touched_cf = false;
         for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -11226,19 +11347,32 @@ void ml_superstep_arm_drift_after_opening_kick(void)
             if(pc.pending_chord_vel.size() == n_m * 3u) {
                 for(size_t k = 0; k < n_m; k++) {
                     const int idx = pc.member_indices[k];
-                    for(int d = 0; d < 3; d++) {P[idx].Vel[d] = pc.pending_chord_vel[k * 3u + (size_t)d];}
+                    const double m_i = (double)P[idx].Mass;
+                    for(int d = 0; d < 3; d++) {
+                        const double vc = pc.pending_chord_vel[k * 3u + (size_t)d];
+                        P[idx].dp[d] += (vc - (double)P[idx].Vel[d]) * m_i;
+                        P[idx].Vel[d] = vc;
+                    }
+                    g_ss_ctx.carried_dp_idx.push_back(idx);
                     if(P[idx].Type == 0) {
                         for(int d = 0; d < 3; d++) {CellP[idx].VelPred[d] = P[idx].Vel[d]; CellP[idx].HydroAccel[d] = 0;}
                         CellP[idx].DtInternalEnergy = 0;
                     }
                 }
-                if(n_m > 0u) {gizmo_motion_bound_raise(pc.member_indices.data(), (int)n_m);}
+                if(n_m > 0u) {
+                    gizmo_motion_bound_raise(pc.member_indices.data(), (int)n_m);
+                    ml_ss_mp_coord::cf_spatial_grid_relink_members(pc.member_indices);
+                    any_carried_dp = true;
+                }
                 touched_cf = true;
             }
             pc.pending_b_cut = 0;
         }
         ml_ss_mp_coord::cf_clear_opening_supp();
         if(touched_cf) {gpu_particles_arena_invalidate();}
+    }
+    if(any_carried_dp) {
+        ghost_exchange_topology_stamp(&g_ss_ctx.carried_dp_decomps, &g_ss_ctx.carried_dp_rearranges);
     }
     if(!g_ss_ctx.window_open) {return;}
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
@@ -11261,9 +11395,13 @@ void ml_superstep_arm_drift_after_opening_kick(void)
     if(g_ss_ctx.pending_chord_vel.size() == n_mem * 3u) {
         for(size_t k = 0; k < n_mem; k++) {
             const int i = g_ss_ctx.member_indices[k];
+            const double m_i = (double)P[i].Mass;
             for(int d = 0; d < 3; d++) {
-                P[i].Vel[d] = g_ss_ctx.pending_chord_vel[k * 3u + (size_t)d];
+                const double vc = g_ss_ctx.pending_chord_vel[k * 3u + (size_t)d];
+                P[i].dp[d] += (vc - (double)P[i].Vel[d]) * m_i;
+                P[i].Vel[d] = vc;
             }
+            g_ss_ctx.carried_dp_idx.push_back(i);
             if(P[i].Type == 0) {
                 for(int d = 0; d < 3; d++) {
                     CellP[i].VelPred[d]    = P[i].Vel[d];
@@ -11272,7 +11410,11 @@ void ml_superstep_arm_drift_after_opening_kick(void)
                 CellP[i].DtInternalEnergy = 0;
             }
         }
-        if(n_mem > 0u) {gizmo_motion_bound_raise(g_ss_ctx.member_indices.data(), (int)n_mem);}
+        if(n_mem > 0u) {
+            gizmo_motion_bound_raise(g_ss_ctx.member_indices.data(), (int)n_mem);
+            ml_ss_mp_coord::cf_spatial_grid_relink_members(g_ss_ctx.member_indices);
+            ghost_exchange_topology_stamp(&g_ss_ctx.carried_dp_decomps, &g_ss_ctx.carried_dp_rearranges);
+        }
         gpu_particles_arena_invalidate();
     }
     std::fill(g_ss_ctx.is_opening_suppressed.begin(), g_ss_ctx.is_opening_suppressed.end(), 0u);
@@ -11590,6 +11732,7 @@ void ml_superstep_before_discrete_event(int event_kind)
 void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    ss_clear_carried_chord_dp();
     ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(next_topo_epoch, /*is_topo=*/true);
     const bool mp_pre_grav_b1 = (g_ss_ctx.window_open != 0 && g_ss_ctx.window_is_modeb != 0 &&
                                  g_ss_ctx.window_has_gas != 0 && (int64_t)All.Ti_Current > g_ss_ctx.open_ti_beg);
@@ -12044,26 +12187,18 @@ void ml_superstep_after_domain_decomp(void)
     /* Migration-aware bounded pre-cooling cache cleanup (P1-2) & full-particle scratch presize */
     g_ss_ctx.cached_hydro_dtu.clear();
     g_ss_ctx.cached_hydro_dtu_raw.clear();
+    g_ss_ctx.cached_hydro_etot_rate.clear();
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         ss_presize_act_bin_scratch();
-        ml_ss_mp_coord::cf_presize_pocket_masks();
     }
 
-    /* Refresh core-flow spatial index during this existing full-particle domain-decomp phase
-     * (only when core-flow is eligible: !PMGRID, pot_kind==0, non-comoving, stage41_admission_allowed)
+    /* Refresh core-flow per-pocket masks & spatial index during this existing full-particle domain-decomp
+     * phase ONLY when CoreFlow is eligible (zero 16-byte/particle allocation in PMGRID/primary-only runs!)
      * AND remap any armed core-flow closing/cooling masks BEFORE the primary recovery branch can return! */
-#if (NUMDIMS == 3)
-    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
-       g_ss_ctx.pot_kind == 0 && (All.ComovingIntegrationOn == 0 || All.Time > 0.0)) {
-        ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
-        cf_s41.comoving        = (All.ComovingIntegrationOn != 0);
-        cf_s41.comoving_dln_a_ok = (All.ComovingIntegrationOn == 0 || All.Time > 0.0);
-        cf_s41.any_wakeup      = false;
-        if(ml_ss_mp::stage41_admission_allowed(cf_s41)) {
-            ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
-        }
+    if(ss_coreflow_eligible()) {
+        ml_ss_mp_coord::cf_presize_pocket_masks();
+        ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
     }
-#endif
     {
         const bool cf_has_supp = ml_ss_mp_coord::cf_has_any_post_decomp_suppression_global(MPI_COMM_WORLD);
         if(cf_has_supp) {
