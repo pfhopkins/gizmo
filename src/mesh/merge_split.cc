@@ -2324,6 +2324,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     if(ghost_require_no_live_pool_for_layout_change("rearrange_particle_sequence")) {return;}
     particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_COLD_ALL), "rearrange_particle_sequence");
     gravity_last_ninter_invalidate();
+    sync_point_invalidate_active_gas_receipt();
     int i, j, flag = 0, flag_sum, j_next;
     int count_elim, count_gaselim, count_sink_elim;
     long long tot_elim, tot_gaselim, tot_sink_elim;   /* summed over ranks */

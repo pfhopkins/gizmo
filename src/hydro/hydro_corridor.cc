@@ -145,14 +145,24 @@ global_active_gas_counts(long long *out_sum, int *out_max, long long *out_sum_al
  * correction is used. Deciding it here, before density, is what lets the gradients
  * pass (which skips the CG correction on MG steps) and the hydro pass of the same
  * step agree on the choice. */
-static void decide_mg_step(long long sum_active_gas, long long sum_active_all_gas)
+static double corridor_min_all_gas_threshold(void)
+{
+    double min_thresh = 2.0;
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+    const double fc_thresh = (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC);
+    if(fc_thresh < min_thresh) {min_thresh = fc_thresh;}
+#endif
+#ifdef MHD_MODIFIED_GRADIENT
+    if(All.ActiveFractionForMGSweep < min_thresh) {min_thresh = All.ActiveFractionForMGSweep;}
+#endif
+    return min_thresh;
+}
+
+static void decide_mg_step(long long sum_active_gas, long long sum_active_all_gas, bool is_upper_bound = false)
 {
     g_mg_step = false;
     g_mg_needs_all_gas = false;
 #if defined(HYDRO_EXACT_FACE_CLOSURE)
-#ifndef HYDRO_FACE_CLOSURE_ACTIVE_FRAC
-#define HYDRO_FACE_CLOSURE_ACTIVE_FRAC 0.05
-#endif
     const double fc_active_frac = (All.TotN_gas > 0) ? ((double)sum_active_all_gas / (double)All.TotN_gas) : 0.0;
     const double fc_thresh = (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC);
     g_mg_step = (sum_active_gas > 0) && (fc_active_frac >= fc_thresh);
@@ -167,14 +177,18 @@ static void decide_mg_step(long long sum_active_gas, long long sum_active_all_ga
         All.Flag_SkipMGSolve = 0;
     }
 #endif
+    (void)is_upper_bound;
 #elif defined(MHD_MODIFIED_GRADIENT)
     double active_gas_fraction = (All.TotN_gas > 0) ? ((double)sum_active_all_gas / (double)All.TotN_gas) : 0.0;
     g_mg_step = (sum_active_gas > 0) && (active_gas_fraction >= All.ActiveFractionForMGSweep);
     g_mg_needs_all_gas = g_mg_step && (sum_active_all_gas < (long long)All.TotN_gas);
     All.Flag_SkipMGSolve = g_mg_step ? 0 : 1;
-    if(!g_mg_step && ThisTask == 0) {PRINT_STATUS("Skipping MG global solve (active gas fraction %g < %g), using CG fallback for active cells", active_gas_fraction, All.ActiveFractionForMGSweep);}
+    if(!g_mg_step && ThisTask == 0) {
+        PRINT_STATUS("Skipping MG global solve (%sactive gas fraction %g < %g), using CG fallback for active cells",
+                     is_upper_bound ? "upper-bound " : "", active_gas_fraction, All.ActiveFractionForMGSweep);
+    }
 #else
-    (void)sum_active_gas; (void)sum_active_all_gas;
+    (void)sum_active_gas; (void)sum_active_all_gas; (void)is_upper_bound;
 #endif
 }
 
@@ -275,8 +289,25 @@ void gizmo_hydro_corridor_decide_mode(void)
 {
 #if defined(TRANSPORT_SUBCYCLE) || defined(HYDRO_DIFFERENTIABLE)
 #if defined(MHD_MODIFIED_GRADIENT) || defined(HYDRO_EXACT_FACE_CLOSURE)
-    {long long sum_active_gas = 0, sum_active_all_gas = 0;
-     global_active_gas_counts(&sum_active_gas, nullptr, &sum_active_all_gas); decide_mg_step(sum_active_gas, sum_active_all_gas);}
+    {
+        /* sync_point_global_active_gas_count() is rank-uniform from this step's sync-point
+         * time-bin vote (invalidated collectively on any intervening domain/rearrange step)
+         * and upper-bounds both active gas and positive-mass active gas. Whenever that bound
+         * is zero or strictly below every active MG/face-closure threshold, g_mg_step is
+         * provably false with zero GPU work and zero MPI collectives. */
+        const double min_thresh = corridor_min_all_gas_threshold();
+        long long sync_active_gas = 0;
+        if(sync_point_global_active_gas_count(&sync_active_gas)
+           && (sync_active_gas == 0
+               || (All.TotN_gas > 0 && min_thresh > 0.0
+                   && ((double)sync_active_gas / (double)All.TotN_gas) < min_thresh))) {
+            decide_mg_step(0, sync_active_gas, /*is_upper_bound=*/true);
+        } else {
+            long long sum_active_gas = 0, sum_active_all_gas = 0;
+            global_active_gas_counts(&sum_active_gas, nullptr, &sum_active_all_gas);
+            decide_mg_step(sum_active_gas, sum_active_all_gas);
+        }
+    }
 #endif
     /* Transport subcycling reuses the shared symmetric gas CSR
      * (gizmo_sym_neighbor_list) across every subcycle iteration

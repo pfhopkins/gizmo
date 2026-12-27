@@ -2064,6 +2064,8 @@ int         gizmo_collect_controlled_stop_and_max(int value);   /* the same coll
 #endif
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_stop_poll_local_drains(void);  /* drain async GPU completions that may flag a local controlled stop */
+bool        sync_point_global_active_gas_count(long long *out);  /* global active gas count (incl. Mass==0) from this step's sync-point bin vote */
+void        sync_point_invalidate_active_gas_receipt(void);      /* collective invalidation when particle population/order mutates after the sync-point vote */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
 [[noreturn]] void gizmo_clean_exit(int status);  /* collective clean teardown (AMG + Kokkos + MPI_Finalize) then exit(status) */
 void let_pack_free_node_arena(); /* collective on the node, before MPI_Finalize */

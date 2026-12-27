@@ -196,6 +196,8 @@ TimebinLogHistogram read_timebin_log_histogram()
 struct SyncPointLogReceipt {
     long long step = -1;
     integertime tick = -1;
+    long long tot_n_gas = -1;
+    std::array<char, TIMEBINS> active_bins{};
     TimebinLogHistogram local{};
     TimebinLogHistogram global{};
 };
@@ -246,6 +248,8 @@ void reduce_sync_point_bins(StepControlReduction &values)
     auto &receipt = sync_point_log_receipt;
     receipt.step = All.NumCurrentTiStep;
     receipt.tick = All.Ti_Current;
+    receipt.tot_n_gas = (long long)All.TotN_gas;
+    for(int b = 0; b < TIMEBINS; ++b) {receipt.active_bins[b] = TimeBinActive[b] ? 1 : 0;}
     receipt.local = read_timebin_log_histogram();
     SyncPointBinVote vote{values, receipt.local};
     vote.control.stop = ControlledStop_LocalCode.load();
@@ -255,6 +259,28 @@ void reduce_sync_point_bins(StepControlReduction &values)
     receipt.global = vote.histogram;
 }
 } // namespace
+
+bool sync_point_global_active_gas_count(long long *out)
+{
+    if(!out) {return false;}
+    const auto &receipt = sync_point_log_receipt;
+    if(receipt.step != All.NumCurrentTiStep || receipt.tick != All.Ti_Current
+       || receipt.tot_n_gas != (long long)All.TotN_gas) {
+        return false;
+    }
+    long long total = 0;
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if((TimeBinActive[b] ? 1 : 0) != receipt.active_bins[b]) {return false;}
+        if(receipt.active_bins[b]) {total += receipt.global[b + TIMEBINS];}
+    }
+    *out = total;
+    return true;
+}
+
+void sync_point_invalidate_active_gas_receipt(void)
+{
+    sync_point_log_receipt.step = -1;
+}
 
 #ifdef KETJU_REGULARIZATION
 int gizmo_collect_controlled_stop_and_max(int value)
@@ -770,10 +796,13 @@ void run(void)
         if(!TreeReconstructFlag && !DomainReconstructFlag && !domain_cadence_reached && All.TotN_gas > 0 && all_gas_sweep_frac <= 1.0 &&
            (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * all_gas_sweep_frac * (double)All.TotN_gas)
         {
-            long long active_gas_loc = 0, active_gas_glob = 0;
-            for(int b = 0; b < TIMEBINS; b++) {if(TimeBinActive[b]) {active_gas_loc += TimeBinCountGas[b];}}
-            if(NTask > 1) {MPI_Allreduce(&active_gas_loc, &active_gas_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);}
-            else {active_gas_glob = active_gas_loc;}
+            long long active_gas_glob = 0;
+            if(!sync_point_global_active_gas_count(&active_gas_glob)) {
+                long long active_gas_loc = 0;
+                for(int b = 0; b < TIMEBINS; b++) {if(TimeBinActive[b]) {active_gas_loc += TimeBinCountGas[b];}}
+                if(NTask > 1) {MPI_Allreduce(&active_gas_loc, &active_gas_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);}
+                else {active_gas_glob = active_gas_loc;}
+            }
             const double active_gas_frac = (double)active_gas_glob / (double)All.TotN_gas;
             if(active_gas_glob > 0 && (active_gas_frac >= mg_sweep_frac || (active_gas_frac >= fc_sweep_frac && active_gas_glob < (long long)All.TotN_gas))) /* the closure drifts all gas only when some is inactive */
             {
@@ -830,6 +859,7 @@ void run(void)
 #endif
             {domain_Decomposition(0, 0, 1, 1);}  /* full decomposition needed */
             domain_arm_step_prepay(0);
+            sync_point_invalidate_active_gas_receipt();
             /* Cleared here rather than inside the decomposition, because the request is made to
                this loop: group finding raises it and then runs decompositions of its own, which
                would otherwise consume it and leave the tree storage it later frees unclaimed. */
