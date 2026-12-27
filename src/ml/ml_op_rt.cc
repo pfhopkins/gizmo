@@ -955,13 +955,27 @@ static void ml_rt_hook_after_solve_dev(void *ctx_ptr, const RtImplicitDevView *d
     }
 }
 
-static void ml_rt_hook_on_segment_guard(void *ctx_ptr, int seg_idx, bool guard_ok)
+static void ml_rt_hook_on_segment_guard(void *ctx_ptr, MPI_Comm comm, int seg_idx, bool guard_ok)
 {
     MlOpRtCtx *ctx = (MlOpRtCtx *)ctx_ptr;
-    if(ctx->seg_teach_idx != seg_idx) {return;}
-    if(guard_ok) {
+    const bool has_match = (ctx->seg_teach_idx == seg_idx && guard_ok &&
+                            !ctx->seg_teach_X.empty() && !ctx->seg_teach_Y.empty());
+    int loc_res_ok = 1;
+    if(has_match) {
+        try {
+            ctx->win_teach_X.reserve(ctx->win_teach_X.size() + ctx->seg_teach_X.size());
+            ctx->win_teach_Y.reserve(ctx->win_teach_Y.size() + ctx->seg_teach_Y.size());
+        } catch(...) {
+            loc_res_ok = 0;
+        }
+    }
+    int all_res_ok = loc_res_ok;
+    if(comm != MPI_COMM_NULL) {
+        MPI_Allreduce(&loc_res_ok, &all_res_ok, 1, MPI_INT, MPI_LAND, comm);
+    }
+    if(has_match && all_res_ok != 0) {
         ctx->flush_staged_seg_teach();
-    } else {
+    } else if(ctx->seg_teach_idx == seg_idx) {
         ctx->seg_teach_X.clear();
         ctx->seg_teach_Y.clear();
         ctx->seg_teach_idx = -1;

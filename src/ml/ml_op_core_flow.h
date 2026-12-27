@@ -293,7 +293,9 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
                                         double *eval_ms_out = nullptr,
                                         double *signed_alpha_out = nullptr,
                                         double *rel_de_out = nullptr,
-                                        int kdk_sub_mult = 1);
+                                        int kdk_sub_mult = 1,
+                                        const int *loc_pidx_opt = nullptr,
+                                        double *loc_ne_out_opt = nullptr);
 
 void ml_op_core_flow_get_stats(uint64_t *calls, uint64_t *cals, uint64_t *async_subs,
                                double *train_ms, double *eval_ms);

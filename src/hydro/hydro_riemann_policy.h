@@ -46,6 +46,7 @@ static inline GIZMO_GPU_FUNCTION double hydro_mfm_compute_press_tot_limiter(
     return press_tot_limiter;
 }
 
+#ifndef HYDRO_SPH
 template <typename SolveFn, typename Build1stFn, typename BuildZeroFn>
 static inline GIZMO_GPU_FUNCTION bool hydro_mfm_riemann_solve_with_retries(
     struct Input_vec_Riemann &Riemann_vec,
@@ -74,6 +75,7 @@ static inline GIZMO_GPU_FUNCTION bool hydro_mfm_riemann_solve_with_retries(
     }
     return true;
 }
+#endif
 
 static inline GIZMO_GPU_FUNCTION void hydro_mfm_entropic_eps_bounds(
     double &eps_big, double &eps_small)

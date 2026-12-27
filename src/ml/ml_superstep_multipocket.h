@@ -1763,62 +1763,19 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         return false;
     }
 
-    std::vector<double> rec_ub, rec_duc, rec_ne;
-    int cool_loc = 1;
-    try {
-        rec_ub.assign((size_t)n_local, -1.0);
-        rec_duc.assign((size_t)n_local, 0.0);
-        rec_ne.assign((size_t)n_local, -1.0);
-#if defined(COOLING) && !defined(RADTRANSFER)
-        if(pc.meta.has_gas) {
-            const double v_sc_rec = cf_compute_v_scale_collective(pc.open_states, pc.meta);
-            std::vector<int> g_idx, g_pos;
-            std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
-            for(int k = 0; k < n_local; k++) {
-                if(pc.open_states[(size_t)k].is_gas) {
-                    const double dtk_k = ml_cf_eval_dt_kick(pc.open_states[(size_t)k], v_sc_rec, dt_el);
-                    g_pos.push_back(k);
-                    g_idx.push_back(pc.member_indices[(size_t)k]);
-                    u0_v.push_back(pc.open_states[(size_t)k].u);
-                    ua_v.push_back(ml_cf_thermal_baseline(pc.open_states[(size_t)k].u,
-                                                          pc.open_states[(size_t)k].dtu_hyd,
-                                                          dtk_k, (double)All.MinEgySpec));
-                    rho0_v.push_back(pc.open_states[(size_t)k].rho);
-                    ne0_v.push_back(pc.open_states[(size_t)k].ne);
-                }
-            }
-            if(!g_idx.empty()) {
-                std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
-                if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
-                                                   u0_v.data(), ua_v.data(), dt_el, CF_GAS_GAMMA,
-                                                   u1_v.data(), dc_v.data(), ne_v.data(),
-                                                   rho0_v.data(), ne0_v.data())) {
-                    for(size_t g = 0; g < g_idx.size(); g++) {
-                        rec_ub[(size_t)g_pos[g]]  = u1_v[g];
-                        rec_duc[(size_t)g_pos[g]] = dc_v[g];
-                        rec_ne[(size_t)g_pos[g]]  = ne_v[g];
-                    }
-                } else {
-                    cool_loc = 0;
-                }
-            }
-        }
-#endif
-    } catch(...) {
-        cool_loc = 0;
-    }
-    int cool_all = 0;
-    MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    std::vector<double> rec_ne, cand_ne;
     std::vector<MlCfMemberOut> rec_out, cand_out;
     int rec_alloc_loc = 1, rec_alloc_all = 0;
     try {
+        rec_ne.assign((size_t)n_local, -1.0);
+        cand_ne.assign((size_t)n_local, -1.0);
         rec_out.resize((size_t)n_local);
         cand_out.resize((size_t)n_local);
     } catch(...) {rec_alloc_loc = 0;}
     MPI_Allreduce(&rec_alloc_loc, &rec_alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     bool prop_rec_ok = false;
     double alpha_rec = 0.0;
-    if(cool_all && rec_alloc_all) {
+    if(rec_alloc_all) {
         double ev_dummy = 0.0;
         const bool has_cb = (pc.active_budget_idx >= 0 &&
                              (size_t)pc.active_budget_idx < g_cf_cohort_budgets.size());
@@ -1832,21 +1789,24 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
                                                cb.headroom_recal_used, a_cand, rec_cap,
                                                pc.meta.has_gas != 0, pc.mode) == CF_ALPHA_OK;
         };
-        /* Try Mode 2 2nd-order MFM-HLLC Heun-KDK at 1x, 2x, 4x refinement (up to 4096 base / 16384
-         * refined substeps, covering the entire admitted <=12-bin window!). Never commit an unvalidated
-         * saturated Mode 3 predictor on recovery failure — fail closed via cf_fatal_recovery_stop! */
+        /* Try Mode 2 2nd-order MFM-HLLC Heun-KDK with substep-coupled Strang cooling at 1x, 2x, 4x
+         * refinement (up to 4096 base / 16384 refined substeps, covering the entire admitted <=12-bin
+         * window!). Never commit an unvalidated saturated Mode 3 predictor on recovery failure! */
         const int mults[3] = {1, 2, 4};
         for(int mi = 0; mi < 3; mi++) {
             double a_cand = 0.0;
+            std::fill(cand_ne.begin(), cand_ne.end(), -1.0);
             if(ml_op_core_flow_propose_collective(
                    MPI_COMM_WORLD, /*mode=*/2, pc.meta, dt_el,
                    pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
-                   pc.meta.has_gas ? rec_ub.data() : nullptr,
-                   pc.meta.has_gas ? rec_duc.data() : nullptr,
-                   cand_out.empty() ? nullptr : cand_out.data(), &ev_dummy, &a_cand, nullptr, mults[mi])) {
+                   nullptr, nullptr,
+                   cand_out.empty() ? nullptr : cand_out.data(), &ev_dummy, &a_cand, nullptr, mults[mi],
+                   pc.member_indices.empty() ? nullptr : pc.member_indices.data(),
+                   cand_ne.empty() ? nullptr : cand_ne.data())) {
                 MPI_Bcast(&a_cand, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
                 if(fits_cb(a_cand)) {
                     rec_out.swap(cand_out);
+                    rec_ne.swap(cand_ne);
                     alpha_rec   = a_cand;
                     prop_rec_ok = true;
                     break;
@@ -3674,17 +3634,23 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 continue;
             }
             mark_bndry_for_dt(dt_try);
-            if(!eval_cool_baseline(dt_try)) {
-                b_try--;
-                continue;
+            if(mode != 2) {
+                if(!eval_cool_baseline(dt_try)) {
+                    b_try--;
+                    continue;
+                }
+            } else {
+                std::fill(loc_ne.begin(), loc_ne.end(), -1.0);
             }
             double ev_ms_try = 0.0, signed_a_try = 0.0, rel_de_try = 0.0;
             const bool ok_try = ml_op_core_flow_propose_collective(
                 MPI_COMM_WORLD, mode, pm, dt_try,
                 loc_states.data(), (int)loc_states.size(),
-                pm.has_gas ? loc_ub.data() : nullptr,
-                pm.has_gas ? loc_duc.data() : nullptr,
-                pc.proposed_out.data(), &ev_ms_try, &signed_a_try, &rel_de_try);
+                (mode != 2 && pm.has_gas) ? loc_ub.data() : nullptr,
+                (mode != 2 && pm.has_gas) ? loc_duc.data() : nullptr,
+                pc.proposed_out.data(), &ev_ms_try, &signed_a_try, &rel_de_try, 1,
+                (mode == 2 && !loc_idx.empty()) ? loc_idx.data() : nullptr,
+                (mode == 2 && !loc_ne.empty())  ? loc_ne.data()  : nullptr);
             bool end_hmax_hit = false;
             if(ok_try && pm.has_gas) {
                 const double h_max_lim = (All.MaxKernelRadius > 0.0) ? (0.99 * (double)All.MaxKernelRadius) : 0.0;
@@ -4939,49 +4905,22 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
                 pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear();
                 return false;
             }
-            std::vector<double> rec_ub((size_t)n_loc_r, -1.0), rec_duc((size_t)n_loc_r, 0.0), rec_ne((size_t)n_loc_r, -1.0);
-            int cool_loc = 1;
-#if defined(COOLING) && !defined(RADTRANSFER)
-            {
-                const double v_sc_r = cf_compute_v_scale_collective(pc.rec_bndry_open_states, pc.rec_bndry_meta);
-                std::vector<int> g_idx, g_pos;
-                std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
-                for(int k = 0; k < n_loc_r; k++) {
-                    if(pc.rec_bndry_open_states[(size_t)k].is_gas) {
-                        const double dtk_k = ml_cf_eval_dt_kick(pc.rec_bndry_open_states[(size_t)k], v_sc_r, dt_w);
-                        g_pos.push_back(k); g_idx.push_back(pc.rec_bndry_indices[(size_t)k]);
-                        u0_v.push_back(pc.rec_bndry_open_states[(size_t)k].u);
-                        ua_v.push_back(ml_cf_thermal_baseline(pc.rec_bndry_open_states[(size_t)k].u,
-                                                              pc.rec_bndry_open_states[(size_t)k].dtu_hyd,
-                                                              dtk_k, (double)All.MinEgySpec));
-                        rho0_v.push_back(pc.rec_bndry_open_states[(size_t)k].rho);
-                        ne0_v.push_back(pc.rec_bndry_open_states[(size_t)k].ne);
-                    }
-                }
-                if(!g_idx.empty()) {
-                    std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
-                    if(ml_op_cooling_eval_strang_batch(false, g_idx.data(), (int)g_idx.size(),
-                                                       u0_v.data(), ua_v.data(), dt_w, CF_GAS_GAMMA,
-                                                       u1_v.data(), dc_v.data(), ne_v.data(),
-                                                       rho0_v.data(), ne0_v.data())) {
-                        for(size_t g = 0; g < g_idx.size(); g++) {
-                            rec_ub[(size_t)g_pos[g]]  = u1_v[g];
-                            rec_duc[(size_t)g_pos[g]] = dc_v[g];
-                            rec_ne[(size_t)g_pos[g]]  = ne_v[g];
-                        }
-                    } else {cool_loc = 0;}
-                }
-            }
-#endif
-            int cool_all = 0;
-            MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            std::vector<MlCfMemberOut> rec_out((size_t)n_loc_r);
+            std::vector<double> rec_ne;
+            std::vector<MlCfMemberOut> rec_out;
+            int ra_loc = 1, ra_all = 0;
+            try {
+                rec_ne.assign((size_t)n_loc_r, -1.0);
+                rec_out.resize((size_t)n_loc_r);
+            } catch(...) {ra_loc = 0;}
+            MPI_Allreduce(&ra_loc, &ra_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             double a_rep = 0.0;
-            bool r_ok = (cool_all != 0) && ml_op_core_flow_propose_collective(
+            bool r_ok = (ra_all != 0) && ml_op_core_flow_propose_collective(
                 MPI_COMM_WORLD, /*mode=*/2, pc.rec_bndry_meta, dt_w,
                 pc.rec_bndry_open_states.empty() ? nullptr : pc.rec_bndry_open_states.data(), n_loc_r,
-                rec_ub.data(), rec_duc.data(), rec_out.empty() ? nullptr : rec_out.data(),
-                nullptr, &a_rep, nullptr, /*kdk_sub_mult=*/2);
+                nullptr, nullptr, rec_out.empty() ? nullptr : rec_out.data(),
+                nullptr, &a_rep, nullptr, /*kdk_sub_mult=*/2,
+                pc.rec_bndry_indices.empty() ? nullptr : pc.rec_bndry_indices.data(),
+                rec_ne.empty() ? nullptr : rec_ne.data());
             if(r_ok) {
                 MPI_Bcast(&a_rep, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
                 if(pc.rec_bndry_budget_idx >= 0 &&
@@ -5267,52 +5206,22 @@ static void cf_stage_for_snapshot_write(void)
             /* Interior intermediate snapshot (closing-tick outputs are deferred in run.cc until
              * after close, veto/recovery, and boundary settlement complete): evaluate read-only
              * elapsed physical state (NEVER publish unvetoed proposed_out prior to close!). */
-            std::vector<double> st_ub((size_t)n_local, -1.0), st_duc((size_t)n_local, 0.0), st_ne((size_t)n_local, -1.0);
-            int cool_loc = 1;
-#if defined(COOLING) && !defined(RADTRANSFER)
-            if(pc.meta.has_gas) {
-                const double v_sc_st = cf_compute_v_scale_collective(pc.open_states, pc.meta);
-                std::vector<int> g_idx, g_pos;
-                std::vector<double> u0_v, ua_v, r0_v, n0_v, u1_v, dc_v, ne_v;
-                for(int k = 0; k < n_local; k++) {
-                    const int i = pc.member_indices[(size_t)k];
-                    if(i >= 0 && i < N_gas && P[i].Type == 0 && (size_t)k < pc.open_states.size()) {
-                        const double dtk_k = ml_cf_eval_dt_kick(pc.open_states[(size_t)k], v_sc_st, dt_el);
-                        g_idx.push_back(i); g_pos.push_back(k);
-                        u0_v.push_back(pc.open_states[(size_t)k].u);
-                        ua_v.push_back(ml_cf_thermal_baseline(pc.open_states[(size_t)k].u, pc.open_states[(size_t)k].dtu_hyd,
-                                                              dtk_k, (double)All.MinEgySpec));
-                        r0_v.push_back(pc.open_states[(size_t)k].rho);
-                        n0_v.push_back(pc.open_states[(size_t)k].ne);
-                    }
-                }
-                if(!g_idx.empty()) {
-                    u1_v.resize(g_idx.size()); dc_v.resize(g_idx.size()); ne_v.resize(g_idx.size(), -1.0);
-                    if(ml_op_cooling_eval_strang_batch(false, g_idx.data(), (int)g_idx.size(),
-                                                       u0_v.data(), ua_v.data(), dt_el, CF_GAS_GAMMA,
-                                                       u1_v.data(), dc_v.data(), ne_v.data(),
-                                                       r0_v.data(), n0_v.data())) {
-                        for(size_t g = 0; g < g_idx.size(); g++) {
-                            st_ub[(size_t)g_pos[g]]  = u1_v[g];
-                            st_duc[(size_t)g_pos[g]] = dc_v[g];
-                            st_ne[(size_t)g_pos[g]]  = ne_v[g];
-                        }
-                    } else {
-                        cool_loc = 0;
-                    }
-                }
-            }
-#endif
-            int cool_all = 0;
-            MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            std::vector<MlCfMemberOut> st_out((size_t)n_local);
+            std::vector<double> st_ne;
+            std::vector<MlCfMemberOut> st_out;
+            int sa_loc = 1, sa_all = 0;
+            try {
+                st_ne.assign((size_t)n_local, -1.0);
+                st_out.resize((size_t)n_local);
+            } catch(...) {sa_loc = 0;}
+            MPI_Allreduce(&sa_loc, &sa_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             double ev_dummy = 0.0;
-            bool ok_st = (cool_all != 0) && ml_op_core_flow_propose_collective(
+            bool ok_st = (sa_all != 0) && ml_op_core_flow_propose_collective(
                 MPI_COMM_WORLD, /*mode=*/2, pc.meta, dt_el,
                 pc.open_states.empty() ? nullptr : pc.open_states.data(), n_local,
-                pc.meta.has_gas ? st_ub.data() : nullptr,
-                pc.meta.has_gas ? st_duc.data() : nullptr,
-                st_out.empty() ? nullptr : st_out.data(), &ev_dummy);
+                nullptr, nullptr,
+                st_out.empty() ? nullptr : st_out.data(), &ev_dummy, nullptr, nullptr, 1,
+                pc.member_indices.empty() ? nullptr : pc.member_indices.data(),
+                st_ne.empty() ? nullptr : st_ne.data());
             int st_loc = (ok_st && cf_validate_members_match(&pc, pc.member_keys.data(), n_local, &st_out)) ? 1 : 0;
             int st_all = 0;
             MPI_Allreduce(&st_loc, &st_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);

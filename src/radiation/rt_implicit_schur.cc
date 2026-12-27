@@ -2846,6 +2846,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
             rt_copy_h2d(ws.d_cdt, h_all_dt.data(),  (size_t)n_core_glob);
 
             bool all_bands_ok = true;
+            bool seg_used_warm = false;
             double seg_max_rel_res = 0.0;
             for(int km = 0; km < K_macro; km++) {
                 const bool sample_km  = collect_sample && (km == 0 || km == K_macro - 1);
@@ -2888,7 +2889,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                     int pw_glob = 0;
                     MPI_Allreduce(&pw_loc, &pw_glob, 1, MPI_INT, MPI_LAND, comm);
                     run_warm = (pw_glob != 0);
-                    if(run_warm) {used_warm = true;}
+                    if(run_warm) {seg_used_warm = true;}
                 }
 
                 int pcg_iters_km = 0;
@@ -2930,18 +2931,19 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
             int loc_guard_ok = (all_bands_ok && seg_max_rel_res <= 0.01 && max_fl_frac <= RT_IMP_FLOOR_MAX_FRAC) ? 1 : 0;
             int glob_guard_ok = 0;
             MPI_Allreduce(&loc_guard_ok, &glob_guard_ok, 1, MPI_INT, MPI_LAND, comm);
+            if(glob_guard_ok && seg_used_warm) {used_warm = true;}
             if(warm_hooks && warm_hooks->on_segment_guard) {
-                warm_hooks->on_segment_guard(warm_hooks->ctx, seg, glob_guard_ok != 0);
+                warm_hooks->on_segment_guard(warm_hooks->ctx, comm, seg, glob_guard_ok != 0);
             }
             if(!glob_guard_ok) {
                 g_rt_imp_ctx.stat_guard_fallbacks++;
                 if(warm_hooks && warm_hooks->on_guard_fallback) {
-                    warm_hooks->on_guard_fallback(warm_hooks->ctx, used_warm);
+                    warm_hooks->on_guard_fallback(warm_hooks->ctx, seg_used_warm);
                 }
+                if(seg_used_warm) {warm_active = false;}
                 if(!allow_explicit_fallback) {
                     solver_ok = false;
                 } else {
-                    used_warm = false;
                     rt_copy_d2d(ws.d_P_sub,  ws.d_P_bak,      (size_t)n_core_glob);
                     rt_copy_d2d(ws.d_C_sub,  ws.d_C_bak,      (size_t)n_core_glob);
                     rt_copy_d2d(ws.d_dv_rad, ws.d_dv_rad_bak, (size_t)n_core_glob * 3u);
