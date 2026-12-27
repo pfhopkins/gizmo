@@ -5555,7 +5555,7 @@ void ml_superstep_pre_timestep_layout(void)
     }
     if(ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {
         ss_presize_act_bin_scratch();
-        ml_ss_mp_coord::cf_presize_pocket_masks();
+        if(ss_coreflow_eligible()) {ml_ss_mp_coord::cf_presize_pocket_masks();}
     }
 #endif
 }

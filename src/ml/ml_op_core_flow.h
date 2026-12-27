@@ -66,6 +66,7 @@ struct MlCfMemberState {
     double etot_hyd_rate = 0.0; /* exact conserved lab-frame MFM total-energy flux rate per unit mass: dtu_hyd_raw + a_hyd.(VelPred/cf_atime) */
     int    has_etot_hyd_rate = 0; /* 1 when etot_hyd_rate was reconstructed with native hydro_toplevel.cc VelPred */
     double cs        = 0.0;
+    double gamma_eos = 0.0; /* per-cell native EOS adiabatic index CellP[i].gamma_eos_value() (<=1 falls back to meta.gamma_gas) */
     double ne            = 0.0;
     double fmol_h2       = -1.0; /* opening MolecularMassFraction when COOL_MOLECFRAC_NONEQM active */
     double fmol_h2_neut  = -1.0; /* opening MolecularMassFraction_perNeutralH when COOL_MOLECFRAC_NONEQM active */

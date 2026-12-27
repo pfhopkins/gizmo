@@ -1666,36 +1666,40 @@ bool ml_deploy_save_state(FILE *fd)
     }
 
     std::vector<GmldRecord> recs;
-    recs.reserve((size_t)g_n_regions);
-    for(int i = 0; i < g_n_regions; i++) {
-        const MlDeployRegionState &r = g_regions[i];
-        if(!r.used) {continue;}
-        GmldRecord rec{};
-        memcpy(rec.region_name, r.name, sizeof(rec.region_name));
-        memcpy(rec.op_name, r.op_name, sizeof(rec.op_name));
-        rec.slot_id        = (int32_t)r.slot_id;
-        rec.state          = (int32_t)r.state;
-        rec.shadow_passes  = (int32_t)r.shadow_passes;
-        rec.consec_rej     = (int32_t)r.consec_rejections;
-        rec.cooldown_steps = (int32_t)r.cooldown_steps;
-        rec.cooldown_rem   = (int32_t)r.cooldown_remaining;
-        rec.policy_hash    = r.policy_hash;
-        rec.ver_gen        = r.verified_id.generation;
-        rec.ver_topo       = r.verified_id.topology_epoch;
-        rec.ver_hash       = r.verified_id.content_hash;
-        rec.pend_gen       = r.pending_verify_id.generation;
-        rec.pend_topo      = r.pending_verify_id.topology_epoch;
-        rec.pend_hash      = r.pending_verify_id.content_hash;
-        rec.econ_u64[0]    = r.econ.proposals;
-        rec.econ_u64[1]    = r.econ.accepted;
-        rec.econ_u64[2]    = r.econ.rejected;
-        rec.econ_u64[3]    = r.econ.committed;
-        rec.econ_u64[4]    = r.econ.rolled_back;
-        rec.econ_u64[5]    = r.econ.shadow_evals;
-        rec.econ_f64[0]    = r.econ.total_eval_ms;
-        rec.econ_f64[1]    = r.econ.total_rollback_ms;
-        rec.econ_f64[2]    = r.econ.total_saved_ms;
-        recs.push_back(rec);
+    if(g_n_regions == 0 && g_staged_gmld.status == GMLD_STAGE_OK && !g_staged_gmld.recs.empty()) {
+        recs = g_staged_gmld.recs;
+    } else {
+        recs.reserve((size_t)g_n_regions);
+        for(int i = 0; i < g_n_regions; i++) {
+            const MlDeployRegionState &r = g_regions[i];
+            if(!r.used) {continue;}
+            GmldRecord rec{};
+            memcpy(rec.region_name, r.name, sizeof(rec.region_name));
+            memcpy(rec.op_name, r.op_name, sizeof(rec.op_name));
+            rec.slot_id        = (int32_t)r.slot_id;
+            rec.state          = (int32_t)r.state;
+            rec.shadow_passes  = (int32_t)r.shadow_passes;
+            rec.consec_rej     = (int32_t)r.consec_rejections;
+            rec.cooldown_steps = (int32_t)r.cooldown_steps;
+            rec.cooldown_rem   = (int32_t)r.cooldown_remaining;
+            rec.policy_hash    = r.policy_hash;
+            rec.ver_gen        = r.verified_id.generation;
+            rec.ver_topo       = r.verified_id.topology_epoch;
+            rec.ver_hash       = r.verified_id.content_hash;
+            rec.pend_gen       = r.pending_verify_id.generation;
+            rec.pend_topo      = r.pending_verify_id.topology_epoch;
+            rec.pend_hash      = r.pending_verify_id.content_hash;
+            rec.econ_u64[0]    = r.econ.proposals;
+            rec.econ_u64[1]    = r.econ.accepted;
+            rec.econ_u64[2]    = r.econ.rejected;
+            rec.econ_u64[3]    = r.econ.committed;
+            rec.econ_u64[4]    = r.econ.rolled_back;
+            rec.econ_u64[5]    = r.econ.shadow_evals;
+            rec.econ_f64[0]    = r.econ.total_eval_ms;
+            rec.econ_f64[1]    = r.econ.total_rollback_ms;
+            rec.econ_f64[2]    = r.econ.total_saved_ms;
+            recs.push_back(rec);
+        }
     }
     /* Canonical deterministic order by (region_name, op_name, slot_id). */
     std::sort(recs.begin(), recs.end(), [](const GmldRecord &a, const GmldRecord &b) {
@@ -1718,10 +1722,19 @@ bool ml_deploy_save_state(FILE *fd)
     }
     if(fwrite(&chk, sizeof(chk), 1, fd) != 1) {return false;}
     /* Optional GMLB outer framing envelope ('GMLB' magic + uint32 len + payload + uint64 FNV-1a64).
-     * The outer envelope is unversioned; format versioning lives inside the coordinator payload. */
-    if(g_restart_save_blob_fn) {
+     * The outer envelope is unversioned; format versioning lives inside the coordinator payload.
+     * When Superstep is disabled (Mode 0, no live blob hook), re-emit any validated staged GMLB
+     * blob retained from restart so Mode 2 -> Mode 0 -> Mode 2 NEVER drops lifetime drift budgets! */
+    const bool have_live_blob = (g_restart_save_blob_fn != nullptr);
+    const bool have_retained_blob = (!have_live_blob && g_staged_gmld.status == GMLD_STAGE_OK && !g_staged_gmld.blob.empty());
+    if(have_live_blob || have_retained_blob) {
         std::vector<uint8_t> blob;
-        if(!g_restart_save_blob_fn(blob, g_restart_blob_ctx) || blob.size() > (4u << 20)) {return false;}
+        if(have_live_blob) {
+            if(!g_restart_save_blob_fn(blob, g_restart_blob_ctx) || blob.size() > (4u << 20)) {return false;}
+        } else {
+            blob = g_staged_gmld.blob;
+            if(blob.size() > (4u << 20)) {return false;}
+        }
         const char bmagic[4] = {'G', 'M', 'L', 'B'};
         const uint32_t blen  = (uint32_t)blob.size();
         uint64_t bchk = 14695981039346656037ULL;

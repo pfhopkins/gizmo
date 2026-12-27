@@ -760,7 +760,9 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
         ms.dtu_hyd_raw       = ss_lookup_pre_cool_hydro_dtu_raw(i);
         ms.etot_hyd_rate     = ss_lookup_pre_cool_hydro_etot_rate(i);
         ms.has_etot_hyd_rate = 1;
-        ms.cs      = std::sqrt(std::max(1.0e-30, (CF_GAS_GAMMA - 1.0) * CF_GAS_GAMMA * ms.u));
+        const double g_i     = (double)CellP[i].gamma_eos_value();
+        ms.gamma_eos         = (std::isfinite(g_i) && g_i > 1.0) ? g_i : CF_GAS_GAMMA;
+        ms.cs      = std::sqrt(std::max(1.0e-30, (ms.gamma_eos - 1.0) * ms.gamma_eos * ms.u));
 #ifdef COOLING
         ms.ne      = std::max(0.0, (double)CellP[i].Ne);
 #ifdef COOL_MOLECFRAC_NONEQM
@@ -2376,9 +2378,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * In Mode 1, also reject mixed pockets with 0 < n_gas < 32 (structurally unable to satisfy
          * ml_op_core_flow's 32-row thermal training threshold); Modes 2 & 3 admit valid mixed pockets. */
         excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
-#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME)
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) || defined(COOL_MOLECFRAC_NONEQM)
         /* Keep gas cohorts on native stepping when Volume_ExplicitInt/Density_ExplicitInt is authoritative
-         * in kick_functions.h:745 so CoreFlow never commits density that the next native step discards. */
+         * in kick_functions.h:745 OR when COOL_MOLECFRAC_NONEQM dynamically evolves f_H2/gamma_eos during
+         * substeps so CoreFlow never integrates molecular gas with frozen non-equilibrium H2 fractions. */
         if(glob_cnts[1] > 0) {continue;}
 #endif
         if(glob_cnts[0] < 32 || glob_cnts[0] > ML_CF_MAX_MEMBERS || glob_cnts[2] > 0 || !(glob_m[0] > 0.0) ||

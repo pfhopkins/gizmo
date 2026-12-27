@@ -411,6 +411,17 @@ struct MlCfDevWs {
     Kokkos::View<double*[3],       MlCfMemSpace> d_r0_rel;
     Kokkos::View<double*[3],       MlCfMemSpace> d_r1_rel;
     Kokkos::View<double*[4],       MlCfMemSpace> d_open_ag0; /* cached opening (ag_int0[3], wp0_row_sum) hoisted across retries */
+    Kokkos::View<double*,          MlCfMemSpace> d_work_h1;  /* pre-allocated endpoint grav softening kernel for work reduction */
+    Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_pos;  /* pre-allocated Mode 2 KDK buffers (zero rank-local alloc before MPI!) */
+    Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_vel;
+    Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_acc;
+    Kokkos::View<double*,          MlCfMemSpace> d_kdk_u;
+    Kokkos::View<double*,          MlCfMemSpace> d_kdk_rho;
+    Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_aext;
+    Kokkos::View<double*,          MlCfMemSpace> d_kdk_u_new;
+    Kokkos::View<double*,          MlCfMemSpace> d_kdk_rho_new;
+    Kokkos::View<double*,          MlCfMemSpace> d_kdk_pack;
+    Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_kdk_pack;
     Kokkos::View<MlCfMemberOut*,   MlCfMemSpace> d_out;
     size_t   cap_mem          = 0u;
     bool     open_cache_valid = false;
@@ -425,17 +436,28 @@ struct MlCfDevWs {
         if(need <= cap_mem && d_cell_off.extent(0) == (size_t)(ML_CF_MAX_CELLS + 1)) {return true;}
         const size_t ncap = std::max<size_t>(64u, need + (need >> 2));
         try {
-            d_mem        = Kokkos::View<MlCfMemberState*, MlCfMemSpace>("ml_cf_mem", ncap);
-            d_ngb        = Kokkos::View<MlCfNgbSummary*,  MlCfMemSpace>("ml_cf_ngb", ncap);
-            d_sorted_idx = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_sidx", ncap);
-            d_u_base     = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_ubase", ncap);
-            d_duc        = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_duc", ncap);
-            d_r0_rel     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r0rel", ncap);
-            d_r1_rel     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r1rel", ncap);
-            d_open_ag0   = Kokkos::View<double*[4],       MlCfMemSpace>("ml_cf_open_ag0", ncap);
-            d_out        = Kokkos::View<MlCfMemberOut*,   MlCfMemSpace>("ml_cf_out", ncap);
-            d_cell_off   = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_coff", ML_CF_MAX_CELLS + 1);
-            cap_mem      = ncap;
+            d_mem         = Kokkos::View<MlCfMemberState*, MlCfMemSpace>("ml_cf_mem", ncap);
+            d_ngb         = Kokkos::View<MlCfNgbSummary*,  MlCfMemSpace>("ml_cf_ngb", ncap);
+            d_sorted_idx  = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_sidx", ncap);
+            d_u_base      = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_ubase", ncap);
+            d_duc         = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_duc", ncap);
+            d_r0_rel      = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r0rel", ncap);
+            d_r1_rel      = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r1rel", ncap);
+            d_open_ag0    = Kokkos::View<double*[4],       MlCfMemSpace>("ml_cf_open_ag0", ncap);
+            d_work_h1     = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_work_h1", ncap);
+            d_kdk_pos     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_pos", ncap);
+            d_kdk_vel     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_vel", ncap);
+            d_kdk_acc     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_acc", ncap);
+            d_kdk_u       = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_u", ncap);
+            d_kdk_rho     = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_rho", ncap);
+            d_kdk_aext    = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_aext", ncap);
+            d_kdk_u_new   = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_unew", ncap);
+            d_kdk_rho_new = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_rnew", ncap);
+            d_kdk_pack    = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_pack", ncap * 6u);
+            h_kdk_pack    = Kokkos::create_mirror_view(d_kdk_pack);
+            d_out         = Kokkos::View<MlCfMemberOut*,   MlCfMemSpace>("ml_cf_out", ncap);
+            d_cell_off    = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_coff", ML_CF_MAX_CELLS + 1);
+            cap_mem       = ncap;
             open_cache_valid = false;
             return true;
         } catch(...) {
@@ -448,15 +470,26 @@ struct MlCfDevWs {
     void free_all()
     {
         Kokkos::fence();
-        d_mem        = {};
-        d_ngb        = {};
-        d_cell_off   = {};
-        d_sorted_idx = {};
-        d_u_base     = {};
-        d_duc        = {};
-        d_r0_rel     = {};
-        d_r1_rel     = {};
-        d_open_ag0   = {};
+        d_mem         = {};
+        d_ngb         = {};
+        d_cell_off    = {};
+        d_sorted_idx  = {};
+        d_u_base      = {};
+        d_duc         = {};
+        d_r0_rel      = {};
+        d_r1_rel      = {};
+        d_open_ag0    = {};
+        d_work_h1     = {};
+        d_kdk_pos     = {};
+        d_kdk_vel     = {};
+        d_kdk_acc     = {};
+        d_kdk_u       = {};
+        d_kdk_rho     = {};
+        d_kdk_aext    = {};
+        d_kdk_u_new   = {};
+        d_kdk_rho_new = {};
+        d_kdk_pack    = {};
+        h_kdk_pack    = {};
         d_out        = {};
         cap_mem      = 0u;
         open_cache_valid = false;
@@ -974,11 +1007,11 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     }
     const int apply_bndry_hyd = (M_b_eff > 1.0e-30) ? 1 : 0;
 
-    Kokkos::View<double*[3], MlCfMemSpace> d_pos("ml_cf_kdk_pos", n_all);
-    Kokkos::View<double*[3], MlCfMemSpace> d_vel("ml_cf_kdk_vel", n_all);
-    Kokkos::View<double*[3], MlCfMemSpace> d_acc("ml_cf_kdk_acc", n_all);
-    Kokkos::View<double*,    MlCfMemSpace> d_u  ("ml_cf_kdk_u",   n_all);
-    Kokkos::View<double*,    MlCfMemSpace> d_rho("ml_cf_kdk_rho", n_all);
+    auto d_pos   = ws.d_kdk_pos;
+    auto d_vel   = ws.d_kdk_vel;
+    auto d_acc   = ws.d_kdk_acc;
+    auto d_u     = ws.d_kdk_u;
+    auto d_rho   = ws.d_kdk_rho;
     auto d_mem   = ws.d_mem;
     auto d_duc   = ws.d_duc;
     auto d_out   = ws.d_out;
@@ -1000,11 +1033,11 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             d_rho(i) = ml_cf_fmax(1.0e-30, mi.rho);
         });
 
-    Kokkos::View<double*[3], MlCfMemSpace> d_aext("ml_cf_kdk_aext", n_all);
-    Kokkos::View<double*,    MlCfMemSpace> d_u_new("ml_cf_kdk_unew", n_all);
-    Kokkos::View<double*,    MlCfMemSpace> d_rho_new("ml_cf_kdk_rnew", n_all);
-    Kokkos::View<double*,    MlCfMemSpace> d_pack("ml_cf_kdk_pack", (n_ranks > 1) ? (size_t)n_all * 6u : 1u);
-    auto h_pack = Kokkos::create_mirror_view(d_pack);
+    auto d_aext    = ws.d_kdk_aext;
+    auto d_u_new   = ws.d_kdk_u_new;
+    auto d_rho_new = ws.d_kdk_rho_new;
+    auto d_pack    = ws.d_kdk_pack;
+    auto h_pack    = ws.h_kdk_pack;
 
     using TeamPol    = Kokkos::TeamPolicy<MlCfExecSpace>;
     using TeamMem    = typename TeamPol::member_type;
@@ -1028,8 +1061,9 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     const double hi = ml_cf_fmax(1.0e-6, mi.h);
                     double hg_i = 0.0, zi_eff = 0.0;
                     ml_cf_evolved_grav_soft_and_zeta(mi, subtract_to_ext ? 0.0 : d_rho(i), hg_i, zi_eff);
-                    const double Pi = mi.is_gas ? ((gam - 1.0) * d_rho(i) * d_u(i)) : 0.0;
-                    const double csi = mi.is_gas ? sqrt(gam * (gam - 1.0) * d_u(i)) : 0.0;
+                    const double gi  = (mi.gamma_eos > 1.0) ? mi.gamma_eos : gam;
+                    const double Pi  = mi.is_gas ? ((gi - 1.0) * d_rho(i) * d_u(i)) : 0.0;
+                    const double csi = mi.is_gas ? sqrt(gi * (gi - 1.0) * d_u(i)) : 0.0;
                     const double ri2_inv = mi.is_gas ? (1.0 / (d_rho(i) * d_rho(i) + 1.0e-60)) : 0.0;
 
                     KdkPairAcc pa{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, 0.0, 0.0};
@@ -1060,8 +1094,9 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                 loc.ag[0] += gfac * dx_g; loc.ag[1] += gfac * dy_g; loc.ag[2] += gfac * dz_g;
                             }
                             if(mi.is_gas && mj.is_gas) {
-                                const double Pj = (gam - 1.0) * d_rho(j) * d_u(j);
-                                const double csj = sqrt(gam * (gam - 1.0) * d_u(j));
+                                const double gj  = (mj.gamma_eos > 1.0) ? mj.gamma_eos : gam;
+                                const double Pj  = (gj - 1.0) * d_rho(j) * d_u(j);
+                                const double csj = sqrt(gj * (gj - 1.0) * d_u(j));
                                 const double dv_dr = (d_vel(j, 0) - vxi) * dx_h + (d_vel(j, 1) - vyi) * dy_h + (d_vel(j, 2) - vzi) * dz_h;
                                 double pterm = 0.0, du_p = 0.0, drho_p = 0.0;
                                 ml_cf_sph_pair_terms_dev(r2_h, dv_dr, hi, hj, d_rho(i), d_rho(j),
@@ -1118,9 +1153,11 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                 });
         }
         if(n_ranks > 1) {
-            Kokkos::deep_copy(h_pack, d_pack);
-            MPI_Allreduce(MPI_IN_PLACE, h_pack.data(), n_all * stride, MPI_DOUBLE, MPI_SUM, comm);
-            Kokkos::deep_copy(d_pack, h_pack);
+            const auto d_sub = Kokkos::subview(d_pack, std::make_pair(0, n_all * stride));
+            const auto h_sub = Kokkos::subview(h_pack, std::make_pair(0, n_all * stride));
+            Kokkos::deep_copy(h_sub, d_sub);
+            MPI_Allreduce(MPI_IN_PLACE, h_sub.data(), n_all * stride, MPI_DOUBLE, MPI_SUM, comm);
+            Kokkos::deep_copy(d_sub, h_sub);
             if(subtract_to_ext) {
                 Kokkos::parallel_for("ml_cf_kdk_unpack_ext", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
                     KOKKOS_LAMBDA(const int i) {
@@ -1342,16 +1379,21 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
     const int n = (int)all_mem.size();
     W_work_out = 0.0;
     if(dL_ext_out) {dL_ext_out[0] = dL_ext_out[1] = dL_ext_out[2] = 0.0;}
-    if(n <= 0 || !ws.ensure((size_t)n)) {return false;}
     int my_rank = 0, n_ranks = 1;
     if(comm != MPI_COMM_NULL) {
         MPI_Comm_rank(comm, &my_rank);
         MPI_Comm_size(comm, &n_ranks);
     }
+    int ws_ok_loc = (n > 0 && ws.ensure((size_t)n)) ? 1 : 0;
+    int ws_ok_all = ws_ok_loc;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&ws_ok_loc, &ws_ok_all, 1, MPI_INT, MPI_LAND, comm);
+    }
+    if(!ws_ok_all) {return false;}
     auto h_mem = Kokkos::create_mirror_view(ws.d_mem);
     auto h_r0  = Kokkos::create_mirror_view(ws.d_r0_rel);
     auto h_r1  = Kokkos::create_mirror_view(ws.d_r1_rel);
-    Kokkos::View<double*, MlCfMemSpace> d_h1("ml_cf_work_h1", n);
+    auto d_h1  = ws.d_work_h1;
     auto h_h1  = Kokkos::create_mirror_view(d_h1);
     for(int i = 0; i < n; i++) {
         h_mem(i) = all_mem[(size_t)i];
