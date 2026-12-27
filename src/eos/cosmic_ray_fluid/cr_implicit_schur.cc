@@ -1107,6 +1107,8 @@ static void launch_cr_imp_fused_donor_commit(const CrImpGpuWorkspace &ws,
                 [&](const int i) {
                     const int idx = off + i;
                     const double ui = d_u(idx);
+                    const double qin_si = d_qin_s(idx);
+                    const CrImplicitVec3d qin_vi = d_qin(idx);
                     if constexpr (SCAL) {
                         double gb = 0.0;
                         for(int e = d_roff(i); e < d_roff(i + 1); e++) {
@@ -1114,7 +1116,7 @@ static void launch_cr_imp_fused_donor_commit(const CrImpGpuWorkspace &ws,
                             gb += ed.wb_ij * (d_u(off + ed.j) - ui);
                         }
                         const CrImplicitCellDev ci = d_cells(i);
-                        const double qsi = ci.vol * d_kap(idx) * gb + d_qin_s(idx);
+                        const double qsi = ci.vol * d_kap(idx) * gb + qin_si;
                         d_qs(idx) = qsi;
                         d_q(idx)  = {qsi * ci.bhat.x, qsi * ci.bhat.y, qsi * ci.bhat.z};
                     } else {
@@ -1125,8 +1127,7 @@ static void launch_cr_imp_fused_donor_commit(const CrImpGpuWorkspace &ws,
                             g.x += ed.w_ij.x * du; g.y += ed.w_ij.y * du; g.z += ed.w_ij.z * du;
                         }
                         const CrImplicitVec3d qd = cr_apply_W_tensor(d_cells(i), d_kap(idx), g);
-                        const CrImplicitVec3d qi_in = d_qin(idx);
-                        d_q(idx) = {qd.x + qi_in.x, qd.y + qi_in.y, qd.z + qi_in.z};
+                        d_q(idx) = {qd.x + qin_vi.x, qd.y + qin_vi.y, qd.z + qin_vi.z};
                     }
                     d_s(idx) = 1.0; d_s_next(idx) = 1.0;
                     const double e_i0 = d_E(idx), n_i0 = d_N(idx);
