@@ -456,12 +456,12 @@ static void ml_rt_predict_warm_kernel_dev(MlRtNnDevWs &ws, const RtImplicitDevVi
 }
 
 ML_RT_NOINLINE
-static void ml_rt_extract_teacher_dev(MlRtNnDevWs &ws, const RtImplicitDevView &dv,
+static bool ml_rt_extract_teacher_dev(MlRtNnDevWs &ws, const RtImplicitDevView &dv,
                                       int n_core, int n_tot, double dt_macro,
                                       std::vector<double> &teach_X,
                                       std::vector<double> &teach_Y)
 {
-    if(n_core <= 0 || n_tot <= 0) {return;}
+    if(n_core <= 0 || n_tot <= 0) {return true;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const struct particle_data *d_P = dv.d_P_sub;
     const struct gas_cell_data *d_C = dv.d_C_sub;
@@ -510,17 +510,29 @@ static void ml_rt_extract_teacher_dev(MlRtNnDevWs &ws, const RtImplicitDevView &
             d_tY[slot] = dlog_u;
         });
 
-    std::vector<double> h_tX((size_t)n_slots * (size_t)ML_RT_NN_IN);
-    std::vector<double> h_tY((size_t)n_slots);
-    ml_rt_copy_d2h(h_tX.data(), d_tX, h_tX.size());
-    ml_rt_copy_d2h(h_tY.data(), d_tY, h_tY.size());
-    for(int slot = 0; slot < n_slots; slot++) {
-        const double yv = h_tY[(size_t)slot];
-        if(!std::isfinite(yv) || std::fabs(yv) > 10.0) {continue;}
-        for(int f = 0; f < ML_RT_NN_IN; f++) {
-            teach_X.push_back(h_tX[(size_t)slot * (size_t)ML_RT_NN_IN + (size_t)f]);
+    try {
+        std::vector<double> h_tX((size_t)n_slots * (size_t)ML_RT_NN_IN);
+        std::vector<double> h_tY((size_t)n_slots);
+        ml_rt_copy_d2h(h_tX.data(), d_tX, h_tX.size());
+        ml_rt_copy_d2h(h_tY.data(), d_tY, h_tY.size());
+        size_t n_valid = 0u;
+        for(int slot = 0; slot < n_slots; slot++) {
+            const double yv = h_tY[(size_t)slot];
+            if(std::isfinite(yv) && std::fabs(yv) <= 10.0) {n_valid++;}
         }
-        teach_Y.push_back(yv);
+        teach_X.reserve(teach_X.size() + n_valid * (size_t)ML_RT_NN_IN);
+        teach_Y.reserve(teach_Y.size() + n_valid);
+        for(int slot = 0; slot < n_slots; slot++) {
+            const double yv = h_tY[(size_t)slot];
+            if(!std::isfinite(yv) || std::fabs(yv) > 10.0) {continue;}
+            for(int f = 0; f < ML_RT_NN_IN; f++) {
+                teach_X.push_back(h_tX[(size_t)slot * (size_t)ML_RT_NN_IN + (size_t)f]);
+            }
+            teach_Y.push_back(yv);
+        }
+        return true;
+    } catch(...) {
+        return false;
     }
 }
 
@@ -951,7 +963,15 @@ static void ml_rt_hook_after_solve_dev(void *ctx_ptr, const RtImplicitDevView *d
             ctx->win_hop_seg   = dv->seg_idx;
             ctx->win_hop_km    = dv->k_macro_idx;
         }
-        ml_rt_extract_teacher_dev(ctx->ws, *dv, n_core, n_tot, dt_macro, ctx->seg_teach_X, ctx->seg_teach_Y);
+        int ex_loc = ml_rt_extract_teacher_dev(ctx->ws, *dv, n_core, n_tot, dt_macro,
+                                               ctx->seg_teach_X, ctx->seg_teach_Y) ? 1 : 0;
+        int ex_all = 0;
+        MPI_Allreduce(&ex_loc, &ex_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!ex_all) {
+            ctx->seg_teach_X.clear();
+            ctx->seg_teach_Y.clear();
+            ctx->seg_teach_idx = -1;
+        }
     }
 }
 
