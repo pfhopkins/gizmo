@@ -901,6 +901,7 @@ void ss_record_carried_dp_indices(const std::vector<int> &indices)
 static inline bool ss_coreflow_eligible(void)
 {
 #if !defined(GIZMO_ML_STANDALONE_TEST) && !defined(PMGRID) && (NUMDIMS == 3) && \
+    !(defined(GRAVITY_SPHERICAL_SYMMETRY) && !defined(SELFGRAVITY_OFF)) && \
     !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) && \
     !defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) && \
     !defined(KERNEL_CRK_FACES) && !defined(HYDRO_REGULAR_GRID) && \
@@ -8689,7 +8690,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
             struct RtGravWire {
                 double x0[3]; double x1[3]; double m;
-                double h0; double zeta0; double h1; double zeta1;
+                double h0_tgt; double h0_src; double zeta0;
+                double h1_tgt; double h1_src; double zeta1;
                 double pm_asmthfac0; double pm_asmthfac1;
                 int ptype; int ags_bf;
             };
@@ -8721,17 +8723,19 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             loc_w[(size_t)k].x1[d] = g_ss_ctx.open_props_local[(size_t)k].x1[d];
                         }
                         loc_w[(size_t)k].m = (double)P[i].Mass;
-                        double h0_i = compute_force_softening_kernel_radius_P(P[i]);
+                        const double h0_src_i = std::max(0.0, compute_force_softening_kernel_radius_P(P[i]));
+                        double h0_tgt_i = h0_src_i;
                         double z0_i = 0.0;
                         struct particle_data p1_tmp = P[i];
                         p1_tmp.Pos[0] = loc_w[(size_t)k].x1[0];
                         p1_tmp.Pos[1] = loc_w[(size_t)k].x1[1];
                         p1_tmp.Pos[2] = loc_w[(size_t)k].x1[2];
-                        double h1_i = compute_force_softening_kernel_radius_P(p1_tmp);
+                        const double h1_src_i = std::max(0.0, compute_force_softening_kernel_radius_P(p1_tmp));
+                        double h1_tgt_i = h1_src_i;
                         double z1_i = 0.0;
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
-                        grav_target_select_soft_and_zeta(P[i].Type, (double)P[i].AGS_zeta, h0_i, z0_i);
-                        grav_target_select_soft_and_zeta(p1_tmp.Type, (double)p1_tmp.AGS_zeta, h1_i, z1_i);
+                        grav_target_select_soft_and_zeta(P[i].Type, (double)P[i].AGS_zeta, h0_tgt_i, z0_i);
+                        grav_target_select_soft_and_zeta(p1_tmp.Type, (double)p1_tmp.AGS_zeta, h1_tgt_i, z1_i);
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
                         if(P[i].Type == 0) {
                             const bool free0 = ((double)P[i].KernelRadius > All.ForceSoftening[0]) &&
@@ -8744,15 +8748,18 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                         }
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORALL)
-                        if(P[i].Type != 0 && ((1 << P[i].Type) & (ADAPTIVE_GRAVSOFT_FORALL)) && (h1_i != h0_i)) {
+                        if(P[i].Type != 0 && ((1 << P[i].Type) & (ADAPTIVE_GRAVSOFT_FORALL)) &&
+                           (h1_tgt_i != h0_tgt_i || h1_src_i != h0_src_i)) {
                             p1_loc = 0; break;
                         }
 #endif
 #endif
-                        loc_w[(size_t)k].h0    = std::max(0.0, h0_i);
-                        loc_w[(size_t)k].zeta0 = z0_i;
-                        loc_w[(size_t)k].h1    = std::max(0.0, h1_i);
-                        loc_w[(size_t)k].zeta1 = z1_i;
+                        loc_w[(size_t)k].h0_tgt = std::max(0.0, h0_tgt_i);
+                        loc_w[(size_t)k].h0_src = h0_src_i;
+                        loc_w[(size_t)k].zeta0  = z0_i;
+                        loc_w[(size_t)k].h1_tgt = std::max(0.0, h1_tgt_i);
+                        loc_w[(size_t)k].h1_src = h1_src_i;
+                        loc_w[(size_t)k].zeta1  = z1_i;
 #ifdef PMGRID
                         double asmth0_i = (double)All.Asmth[0];
                         double asmth1_i = (double)All.Asmth[0];
@@ -8788,10 +8795,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 for(int r = 0; r < nr; r++) {rdispls[(size_t)r] = tot_b; tot_b += rcnts[(size_t)r];}
 
                 std::vector<RtGravWire> all_w;
-                Kokkos::View<double *[13], Kokkos::DefaultExecutionSpace> d_w;
+                Kokkos::View<double *[15], Kokkos::DefaultExecutionSpace> d_w;
                 Kokkos::View<int *[2],     Kokkos::DefaultExecutionSpace> d_wi;
                 Kokkos::View<double *[3],  Kokkos::DefaultExecutionSpace> d_dv;
-                Kokkos::View<double *[13], Kokkos::DefaultExecutionSpace>::HostMirror h_w;
+                Kokkos::View<double *[15], Kokkos::DefaultExecutionSpace>::HostMirror h_w;
                 Kokkos::View<int *[2],     Kokkos::DefaultExecutionSpace>::HostMirror h_wi;
                 Kokkos::View<double *[3],  Kokkos::DefaultExecutionSpace>::HostMirror h_dv;
 #ifdef PMGRID
@@ -8802,7 +8809,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 try {
                     all_w.resize((size_t)n_all);
                     if(n_loc > 0) {
-                        d_w  = Kokkos::View<double *[13], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_w", n_all);
+                        d_w  = Kokkos::View<double *[15], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_w", n_all);
                         d_wi = Kokkos::View<int *[2],     Kokkos::DefaultExecutionSpace>("ml_ss_rtg_wi", n_all);
                         d_dv = Kokkos::View<double *[3],  Kokkos::DefaultExecutionSpace>("ml_ss_rtg_dv", n_loc);
                         h_w  = Kokkos::create_mirror_view(d_w);
@@ -8832,11 +8839,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             h_w(j, 0)  = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
                             h_w(j, 3)  = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
                             h_w(j, 6)  = all_w[(size_t)j].m;
-                            h_w(j, 7)  = all_w[(size_t)j].h0;    h_w(j, 8)  = all_w[(size_t)j].zeta0;
+                            h_w(j, 7)  = all_w[(size_t)j].h0_tgt; h_w(j, 8)  = all_w[(size_t)j].zeta0;
                             h_w(j, 9)  = all_w[(size_t)j].pm_asmthfac0;
                             h_w(j, 10) = all_w[(size_t)j].pm_asmthfac1;
-                            h_w(j, 11) = all_w[(size_t)j].h1;    h_w(j, 12) = all_w[(size_t)j].zeta1;
-                            h_wi(j, 0) = all_w[(size_t)j].ptype; h_wi(j, 1) = all_w[(size_t)j].ags_bf;
+                            h_w(j, 11) = all_w[(size_t)j].h1_tgt; h_w(j, 12) = all_w[(size_t)j].zeta1;
+                            h_w(j, 13) = all_w[(size_t)j].h0_src; h_w(j, 14) = all_w[(size_t)j].h1_src;
+                            h_wi(j, 0) = all_w[(size_t)j].ptype;  h_wi(j, 1) = all_w[(size_t)j].ags_bf;
                         }
                         Kokkos::deep_copy(*fg_exec_p, d_w, h_w);
                         Kokkos::deep_copy(*fg_exec_p, d_wi, h_wi);
@@ -8872,8 +8880,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                 for(int j = 0; j < n_all; j++) {
                                     if(j == ig) {continue;}
                                     const double mj  = d_w(j, 6);
-                                    const double h0j = d_w(j, 7),  zeta0j = d_w(j, 8);
-                                    const double h1j = d_w(j, 11), zeta1j = d_w(j, 12);
+                                    const double h0j = d_w(j, 13), zeta0j = d_w(j, 8);
+                                    const double h1j = d_w(j, 14), zeta1j = d_w(j, 12);
                                     const int ptj = d_wi(j, 0);
                                     double dx0 = d_w(j, 0) - x0i, dy0 = d_w(j, 1) - y0i, dz0 = d_w(j, 2) - z0i;
                                     double dx1 = d_w(j, 3) - x1i, dy1 = d_w(j, 4) - y1i, dz1 = d_w(j, 5) - z1i;

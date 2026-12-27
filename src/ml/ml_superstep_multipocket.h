@@ -1083,6 +1083,15 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
     ms.h_kern_min    = (P[i].Type == 0) ? std::max(0.0, (double)All.MinKernelRadius) : 0.0;
     ms.h_kern_max    = (P[i].Type == 0) ? std::max(0.0, (double)All.MaxKernelRadius) : 0.0;
     ms.h_soft_floor  = std::max(0.0, (double)All.ForceSoftening[P[i].Type]);
+    ms.h_soft_cap    = 0.0;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(SELFGRAVITY_OFF) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+    if(P[i].Type == 0) {
+        const double h_ulim = (double)gas_adaptive_softening_upper_limit(P[i].Pos);
+        if(std::isfinite(h_ulim) && h_ulim > 0.0 && h_ulim < 0.5 * (double)MAX_REAL_NUMBER) {
+            ms.h_soft_cap = h_ulim;
+        }
+    }
+#endif
     ms.eps_grav      = std::max(1.0e-12, (double)ForceSoftening_KernelRadius(i) / 2.8);
     ms.ptype         = (int)P[i].Type;
     ms.ags_zeta      = 0.0;

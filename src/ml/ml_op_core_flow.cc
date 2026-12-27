@@ -1901,7 +1901,9 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     const double xi = d_pos(i, 0), yi = d_pos(i, 1), zi = d_pos(i, 2);
                     const double vxi = d_vel(i, 0), vyi = d_vel(i, 1), vzi = d_vel(i, 2);
                     double hg_i = 0.0, zi_eff = 0.0;
-                    ml_cf_evolved_grav_soft_and_zeta(mi, subtract_to_ext ? 0.0 : d_rho(i), hg_i, zi_eff);
+                    bool c2f_i = false;
+                    ml_cf_evolved_grav_soft_and_zeta(mi, subtract_to_ext ? 0.0 : d_rho(i), hg_i, zi_eff, &c2f_i);
+                    if(!subtract_to_ext && c2f_i && tm.team_rank() == 0) {d_fail(i) = 1;}
                     const double gi  = (mi.gamma_eos > 1.0) ? mi.gamma_eos : gam;
                     const double ri  = d_rho(i);
                     const double Pi  = mi.is_gas ? ((gi - 1.0) * ri * d_u(i)) : 0.0;
@@ -2600,7 +2602,11 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
     for(int i = 0; i < n; i++) {
         h_mem(i) = all_mem[(size_t)i];
         const double rho1_i = (rho1_opt && (int)rho1_opt->size() >= n) ? (*rho1_opt)[(size_t)i] : 0.0;
-        h_h1(i) = ml_cf_evolved_grav_soft_kernel(all_mem[(size_t)i], rho1_i);
+        double hg1_i = 0.0, z1_unused = 0.0;
+        bool c2f_i = false;
+        ml_cf_evolved_grav_soft_and_zeta(all_mem[(size_t)i], rho1_i, hg1_i, z1_unused, &c2f_i);
+        if(c2f_i) {return false;}
+        h_h1(i) = hg1_i;
         for(int d = 0; d < 3; d++) {
             h_r0(i, d) = r0_com[(size_t)i*3u + (size_t)d];
             h_r1(i, d) = r1_com[(size_t)i*3u + (size_t)d];
@@ -2631,6 +2637,7 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
         hash_bytes(&m.h, sizeof(m.h));
         hash_bytes(&m.h_kernel, sizeof(m.h_kernel));
         hash_bytes(&m.h_soft_floor, sizeof(m.h_soft_floor));
+        hash_bytes(&m.h_soft_cap, sizeof(m.h_soft_cap));
         hash_bytes(&m.eps_grav, sizeof(m.eps_grav));
         hash_bytes(&m.ags_zeta, sizeof(m.ags_zeta));
         hash_bytes(&m.ptype, sizeof(m.ptype));
