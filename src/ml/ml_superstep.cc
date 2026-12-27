@@ -363,9 +363,10 @@ struct MlSsLiveCtx
     /* Carried P[i].dp indices published when chord velocities replace P[i].Vel on window open
      * (mirrors deep_orbit.cc:5073 so reused gravity-tree node moments drift with v_chord, and
      * clears unconsumed dp on tree-rebuild / domain-decomp paths so it is never double-applied!). */
-    std::vector<int> carried_dp_idx;
-    long long        carried_dp_decomps    = -1;
-    long long        carried_dp_rearranges = -1;
+    std::vector<int>           carried_dp_idx;
+    std::vector<MlParticleKey> carried_dp_keys;
+    long long                  carried_dp_decomps    = -1;
+    long long                  carried_dp_rearranges = -1;
     MlSsPot3dShells          mp_gas_state{};
     MlSsMonopoleSpline       open_gas_sp{};
     ml_ss_mp::RefinementCohortTracker ref_tracker{};
@@ -912,15 +913,20 @@ static inline void ss_clear_carried_chord_dp(bool force_clear = false)
     ghost_exchange_topology_stamp(&d_now, &r_now);
     const bool topo_same = (d_now == g_ss_ctx.carried_dp_decomps && r_now == g_ss_ctx.carried_dp_rearranges);
     if(!topo_same) {
-        /* If particles were rearranged without a domain decomposition on a tree-rebuild step,
-         * clear P[i].dp across current pocket members (indices already remapped after rearrange)
-         * so stale chord dp cannot double-apply in force_update_tree(). */
-        if(force_clear && d_now == g_ss_ctx.carried_dp_decomps) {
-            for(int i : g_ss_ctx.member_indices) {
-                if(i >= 0 && i < NumPart) {P[i].dp = Vec3<double>{0.0, 0.0, 0.0};}
+        /* If particles were rearranged without a domain decomposition on an O(N) tree-rebuild step,
+         * resolve the exact surviving carried keys (covers BOTH legacy window and CoreFlow pocket
+         * members) and clear only those entries so stale chord dp cannot double-apply later. */
+        if(force_clear && d_now == g_ss_ctx.carried_dp_decomps && !g_ss_ctx.carried_dp_keys.empty()) {
+            std::unordered_set<MlParticleKey, MlParticleKeyHash> key_set(
+                g_ss_ctx.carried_dp_keys.begin(), g_ss_ctx.carried_dp_keys.end());
+            for(int i = 0; i < NumPart; i++) {
+                if(key_set.find(make_particle_key(i)) != key_set.end()) {
+                    P[i].dp = Vec3<double>{0.0, 0.0, 0.0};
+                }
             }
         }
         g_ss_ctx.carried_dp_idx.clear();
+        g_ss_ctx.carried_dp_keys.clear();
         return;
     }
     if(force_clear) {
@@ -928,21 +934,26 @@ static inline void ss_clear_carried_chord_dp(bool force_clear = false)
             if(i >= 0 && i < NumPart) {P[i].dp = Vec3<double>{0.0, 0.0, 0.0};}
         }
         g_ss_ctx.carried_dp_idx.clear();
+        g_ss_ctx.carried_dp_keys.clear();
         return;
     }
     /* On a non-rebuild step, force_update_tree() only consumed P[i].dp for active particles;
      * retain inactive entries until they become active or a full tree rebuild/decomp runs. */
     size_t keep = 0;
+    const bool have_keys = (g_ss_ctx.carried_dp_keys.size() == g_ss_ctx.carried_dp_idx.size());
     for(size_t k = 0; k < g_ss_ctx.carried_dp_idx.size(); k++) {
         const int i = g_ss_ctx.carried_dp_idx[k];
         if(i < 0 || i >= NumPart) {continue;}
         if(TimeBinActive[P[i].TimeBin]) {
             P[i].dp = Vec3<double>{0.0, 0.0, 0.0};
         } else {
-            g_ss_ctx.carried_dp_idx[keep++] = i;
+            g_ss_ctx.carried_dp_idx[keep] = i;
+            if(have_keys) {g_ss_ctx.carried_dp_keys[keep] = g_ss_ctx.carried_dp_keys[k];}
+            keep++;
         }
     }
     g_ss_ctx.carried_dp_idx.resize(keep);
+    if(have_keys) {g_ss_ctx.carried_dp_keys.resize(keep);}
 #else
     (void)force_clear;
 #endif
@@ -1148,8 +1159,6 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         e_work_eff -= (c->open_mhd_res.dE_mag_glob + de_cc);
     } else if(!from_props && c->rec_mhd_valid) {
         double loc_rm[5] = {c->rec_mhd_loc[0], c->rec_mhd_loc[1], c->rec_mhd_loc[2], c->rec_mhd_loc[3], 0.0};
-        for(int q = 0; q < 4; q++) {c->rec_mhd_loc[q] = 0.0;}
-        c->rec_mhd_valid = 0;
         for(size_t k = 0; k < n_local; k++) {
             const int i = c->member_indices[k];
             if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0 && CellP[i].Density > 0.0) {
@@ -1209,22 +1218,16 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         rec_cr_mgas_glob = glob_rc[(size_t)(2 * nb_cr)];
         rec_cr_etot_glob.assign(glob_rc.begin() + 2 * nb_cr + 1, glob_rc.begin() + 3 * nb_cr + 1);
         rec_cr_ntot_glob.assign(glob_rc.begin() + 3 * nb_cr + 1, glob_rc.begin() + 4 * nb_cr + 1);
-        /* Pre-check global CR debit feasibility BEFORE any P/CellP mutation or ledger clearing! */
-        if(rec_cr_mgas_glob > 0.0) {
-            for(int b = 0; b < nb_cr; b++) {
-                const double dE = rec_cr_glob_apply[(size_t)b];
-                if(!std::isfinite(dE)) {return false;}
-                if(dE < 0.0 && (!(rec_cr_etot_glob[(size_t)b] > 0.0) || (-dE) > rec_cr_etot_glob[(size_t)b] * (1.0 + 1.0e-12))) {
-                    return false;
-                }
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-                const double dN = rec_cr_n_glob_apply[(size_t)b];
-                if(!std::isfinite(dN)) {return false;}
-                if(dN < 0.0 && (!(rec_cr_ntot_glob[(size_t)b] > 0.0) || (-dN) > rec_cr_ntot_glob[(size_t)b] * (1.0 + 1.0e-12))) {
-                    return false;
-                }
-#endif
-            }
+        /* Pre-check global CR debit feasibility using the single-source-of-truth replay validator
+         * BEFORE any P/CellP/MHD mutation or ledger clearing (also rejects nonzero ledger with zero gas)! */
+        if(!ml_op_cr_replay_crosscut_recovery(
+                nullptr, 0, nb_cr,
+                rec_cr_glob_apply.data(),
+                rec_cr_n_glob_apply.empty() ? nullptr : rec_cr_n_glob_apply.data(),
+                rec_cr_mgas_glob,
+                rec_cr_etot_glob.data(),
+                rec_cr_ntot_glob.empty() ? nullptr : rec_cr_ntot_glob.data())) {
+            return false;
         }
     }
 #endif
@@ -1290,9 +1293,13 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         }
         gpu_particles_arena_invalidate();
 #if defined(MAGNETIC) && !defined(GIZMO_ML_STANDALONE_TEST)
-        if(rec_v_gas_glob > 0.0 && !rec_gas_idx.empty()) {
-            ml_op_mhd_replay_crosscut_recovery(rec_gas_idx.data(), (int)rec_gas_idx.size(),
-                                               rec_mhd_glob_apply, rec_v_gas_glob);
+        if(c->rec_mhd_valid) {
+            if(rec_v_gas_glob > 0.0 && !rec_gas_idx.empty()) {
+                ml_op_mhd_replay_crosscut_recovery(rec_gas_idx.data(), (int)rec_gas_idx.size(),
+                                                   rec_mhd_glob_apply, rec_v_gas_glob);
+            }
+            for(int q = 0; q < 4; q++) {c->rec_mhd_loc[q] = 0.0;}
+            c->rec_mhd_valid = 0;
         }
 #endif
 #if defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
@@ -11531,6 +11538,7 @@ void ml_superstep_arm_drift_after_opening_kick(void)
                         P[idx].Vel[d] = vc;
                     }
                     g_ss_ctx.carried_dp_idx.push_back(idx);
+                    g_ss_ctx.carried_dp_keys.push_back(make_particle_key(idx));
                     if(P[idx].Type == 0) {
                         for(int d = 0; d < 3; d++) {CellP[idx].VelPred[d] = P[idx].Vel[d]; CellP[idx].HydroAccel[d] = 0;}
                         CellP[idx].DtInternalEnergy = 0;
@@ -11579,6 +11587,7 @@ void ml_superstep_arm_drift_after_opening_kick(void)
                 P[i].Vel[d] = vc;
             }
             g_ss_ctx.carried_dp_idx.push_back(i);
+            g_ss_ctx.carried_dp_keys.push_back(make_particle_key(i));
             if(P[i].Type == 0) {
                 for(int d = 0; d < 3; d++) {
                     CellP[i].VelPred[d]    = P[i].Vel[d];

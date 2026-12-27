@@ -4199,8 +4199,17 @@ bool cr_implicit_schur_replay_crosscut_recovery(const int *p_idx, int ng,
                                                 const double *e_cr_rec_glob,
                                                 const double *n_cr_rec_glob)
 {
-    if(!cr_e_rec_glob || !(m_gas_rec_glob > 0.0) || n_bins <= 0) { return true; }
+    if(!cr_e_rec_glob || n_bins <= 0) { return true; }
     const int nb = std::min(n_bins, (int)N_CR_PARTICLE_BINS);
+    if(!(m_gas_rec_glob > 0.0)) {
+        for(int b = 0; b < nb; b++) {
+            if(!std::isfinite(cr_e_rec_glob[b]) || cr_e_rec_glob[b] != 0.0) { return false; }
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+            if(cr_n_rec_glob && (!std::isfinite(cr_n_rec_glob[b]) || cr_n_rec_glob[b] != 0.0)) { return false; }
+#endif
+        }
+        return true;
+    }
     /* Feasibility pre-check across ALL bins BEFORE mutating any CellP state! */
     for(int b = 0; b < nb; b++) {
         const double dE = cr_e_rec_glob[b];

@@ -2232,6 +2232,9 @@ struct CfSpatialGrid {
     inline double gas_h_bound(double h_max, double divv_max, int64_t ti_min, int &inv_out) const
     {
         if(!(h_max > 0.0)) {return 0.0;}
+        /* Include All.MinKernelRadius floor because native drift raises any below-floor
+         * committed gas radius to All.MinKernelRadius even when divv_max == 0. */
+        const double h_base = std::max(h_max, (double)All.MinKernelRadius);
         const int64_t ti0 = (ti_min >= 0) ? ti_min : ti_built;
         const int64_t dti = (int64_t)All.Ti_Current - ti0;
         double dt_u = 0.0;
@@ -2240,7 +2243,7 @@ struct CfSpatialGrid {
                  ? get_drift_factor_undilated((integertime)ti0, (integertime)All.Ti_Current)
                  : ((double)dti * All.Timebase_interval);
         }
-        return aggregate_radius_bound(h_max, divv_max, dt_u, (double)All.MaxKernelRadius, &inv_out);
+        return aggregate_radius_bound(h_base, divv_max, dt_u, (double)All.MaxKernelRadius, &inv_out);
     }
 
     inline void propagate_h_up(int n, double hk, double dv_pos, int64_t ti_cur)
@@ -2318,9 +2321,10 @@ struct CfSpatialGrid {
             double v2_m = v_max_loc * v_max_loc;
             double h_gm = h_gas_max_loc;
             double dv_gm = divv_gas_max_loc;
+            int nf_h = 0;
             const int nnodes = (int)nodes.size();
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(max:v2_m, h_gm, dv_gm) if(n_act_e >= 4096)
+#pragma omp parallel for schedule(static) reduction(max:v2_m, h_gm, dv_gm) reduction(|:nf_h) if(n_act_e >= 4096)
 #endif
             for(int a = 0; a < n_act_e; a++) {
                 const int i = ActiveParticleList[(size_t)a];
@@ -2330,11 +2334,13 @@ struct CfSpatialGrid {
                 if(std::isfinite(v2) && v2 > v2_m) {v2_m = v2;}
                 if(P[i].Type == 0) {
                     const double hk = (double)P[i].KernelRadius;
-                    if(std::isfinite(hk) && hk > h_gm) {h_gm = hk;}
                     const double raw_dv = (double)P[i].Particle_DivVel;
+                    if(!std::isfinite(hk) || !std::isfinite(raw_dv)) {nf_h |= 1;}
+                    if(std::isfinite(hk) && hk > h_gm) {h_gm = hk;}
                     if(std::isfinite(raw_dv) && raw_dv > dv_gm) {dv_gm = raw_dv;}
                 }
             }
+            if(nf_h) {has_nonfinite_h = true;}
             v_max_loc        = std::sqrt(v2_m);
             h_gas_max_loc    = h_gm;
             divv_gas_max_loc = dv_gm;
@@ -2351,6 +2357,7 @@ struct CfSpatialGrid {
                     if(P[i].Type == 0) {
                         const double hk = (double)P[i].KernelRadius;
                         const double raw_dv = (double)P[i].Particle_DivVel;
+                        if(!std::isfinite(hk) || !std::isfinite(raw_dv)) {has_nonfinite_h = true;}
                         const double dv_p = (std::isfinite(raw_dv) && raw_dv > 0.0) ? raw_dv : 0.0;
                         const int64_t tic = (int64_t)P[i].Ti_current;
                         if(ti_min_gas_loc < 0 || tic < ti_min_gas_loc) {ti_min_gas_loc = tic;}
@@ -2379,7 +2386,7 @@ struct CfSpatialGrid {
          * in O(N_active) with exact v_max_loc; step_skipped remains as a fail-closed safety net! */
         const bool step_skipped  = (last_sync_step < 0) ||
                                    (cur_step != last_sync_step && cur_step != last_sync_step + 1);
-        const bool need_rebuild  = force_rebuild || step_skipped ||
+        const bool need_rebuild  = force_rebuild || has_nonfinite_h || step_skipped ||
                                    (topo_ep != built_topo_ep) || (NumPart != built_n) ||
                                    ((int)nodes.size() < NC) || (current_max_drift() > cell_w_min);
         if(need_rebuild) {
@@ -2622,8 +2629,9 @@ struct CfSpatialGrid {
             if(std::isfinite(v2) && v2 > ch.v_max * ch.v_max) {ch.v_max = std::sqrt(v2);}
             if(P[cur].Type == 0) {
                 const double hk = (double)P[cur].KernelRadius;
-                if(std::isfinite(hk) && hk > ch.h_gas_max) {ch.h_gas_max = hk;}
                 const double raw_dv = (double)P[cur].Particle_DivVel;
+                if(!std::isfinite(hk) || !std::isfinite(raw_dv)) {has_nonfinite_h = true;}
+                if(std::isfinite(hk) && hk > ch.h_gas_max) {ch.h_gas_max = hk;}
                 if(std::isfinite(raw_dv) && raw_dv > ch.divv_gas_max) {ch.divv_gas_max = raw_dv;}
                 const int64_t tic = (int64_t)P[cur].Ti_current;
                 if(ch.ti_min_gas < 0 || tic < ch.ti_min_gas) {ch.ti_min_gas = tic;}
@@ -2724,6 +2732,7 @@ struct CfSpatialGrid {
     {
         truncated_out = false;
         if(built_n <= 0 || (int)nodes.size() < NC) {return;}
+        if(has_nonfinite_h) {truncated_out = true; return;}
         const double drift_pad = current_max_drift();
         int h_inv_glob = 0;
         const double h_glob_eff = (h_gas_max_loc > 0.0)
@@ -4757,8 +4766,11 @@ static void cf_close_due_windows(void)
             double glob_ienv[2] = {-1.0, 0.0};
             MPI_Allreduce(loc_ienv, glob_ienv, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
             int loc_ic = 0;
-            auto cf_ext_gas_h_cur = [](int j) -> double {
-                const double hs = std::max(0.0, (double)P[j].KernelRadius);
+            auto cf_ext_gas_h_cur = [](int j, bool &bad_out) -> double {
+                const double hs_raw = (double)P[j].KernelRadius;
+                const double dv_raw = (double)P[j].Particle_DivVel;
+                if(!std::isfinite(hs_raw) || hs_raw < 0.0 || !std::isfinite(dv_raw)) {bad_out = true; return 0.0;}
+                const double hs = std::max(hs_raw, (double)All.MinKernelRadius);
                 if(P[j].Ti_current >= All.Ti_Current) {return hs;}
                 return std::min((double)All.MaxKernelRadius, hs * std::exp(0.1) * (1.0 + 1.0e-12));
             };
@@ -4770,20 +4782,22 @@ static void cf_close_due_windows(void)
                     double pj[3];
                     cf_current_pos(j, pj);
                     const double rj = cf_wrapped_dist(pj, xc1);
-                    const double hj_2x = 2.0 * ((P[j].Type == 0) ? cf_ext_gas_h_cur(j) : std::max(0.0, (double)P[j].KernelRadius));
-                    if(rj <= glob_ienv[0] + std::max(hj_2x, glob_ienv[1])) {loc_ic = 1; break;}
+                    bool h_bad = false;
+                    const double hj_base = (P[j].Type == 0) ? cf_ext_gas_h_cur(j, h_bad) : std::max(0.0, (double)P[j].KernelRadius);
+                    if(h_bad || !std::isfinite(rj) || !std::isfinite(hj_base) ||
+                       rj <= glob_ienv[0] + std::max(2.0 * hj_base, glob_ienv[1])) {loc_ic = 1; break;}
                 }
                 /* Also check inactive exterior gas cells in local spatial grid against interior members
                  * (native symmetric reach max(h_j, h_int)). Require strictly valid grid coverage (matching
-                 * topology epoch, NumPart, no force_rebuild, no unapplied event spheres, drift <= cell_w_min);
-                 * if coverage is invalid OR the sparse visit cap exhausts, route fail-closed to recovery! */
+                 * topology epoch, NumPart, no force_rebuild/has_nonfinite_h, no unapplied event spheres,
+                 * drift <= cell_w_min); if uncertified or truncated, route fail-closed to recovery! */
                 if(!loc_ic) {
                     long long dc_c = 0, rr_c = 0;
                     ghost_exchange_topology_stamp(&dc_c, &rr_c);
                     const uint64_t topo_c = ml_engine_pack_topology_epoch(dc_c, rr_c);
                     if(g_cf_spatial_grid.is_valid_for_query(topo_c)) {
-                        /* Certified across ticks via last_sync_step + 1 (at most one un-relinked drift),
-                         * current_max_drift() <= cell_w_min, and exact exp(0.1) support expansion bound. */
+                        /* Certified across ticks via aggregate_radius_bound(h_max, divv_max, dt_undilated)
+                         * with All.MinKernelRadius floor in r_glob & every octree node, plus per-cell pending drift. */
                         const int close_visit_cap = cf_allow_full_grid_rebuild()
                                                         ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
                         bool close_trunc = false;
@@ -4793,8 +4807,9 @@ static void cf_close_due_windows(void)
                             double pj[3];
                             cf_current_pos(j, pj);
                             const double rj = cf_wrapped_dist(pj, xc1);
-                            const double hj = cf_ext_gas_h_cur(j);
-                            if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {loc_ic = 1; return false;}
+                            bool h_bad = false;
+                            const double hj = cf_ext_gas_h_cur(j, h_bad);
+                            if(h_bad || !std::isfinite(rj) || rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {loc_ic = 1; return false;}
                             return true;
                         });
                         if(close_trunc) {loc_ic = 1;}
@@ -4811,8 +4826,9 @@ static void cf_close_due_windows(void)
                             double pj[3];
                             cf_current_pos(j, pj);
                             const double rj = cf_wrapped_dist(pj, xc1);
-                            const double hj = cf_ext_gas_h_cur(j);
-                            if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {hit_live = 1;}
+                            bool h_bad = false;
+                            const double hj = cf_ext_gas_h_cur(j, h_bad);
+                            if(h_bad || !std::isfinite(rj) || rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {hit_live = 1;}
                         }
                         if(hit_live) {loc_ic = 1;}
                     } else {
