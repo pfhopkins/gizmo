@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -64,6 +65,7 @@ double ss_lookup_pre_cool_hydro_etot_rate(int i);
 bool   ss_refresh_forces_for_cf_reconcile(void);
 bool   ss_reserve_carried_dp_indices(size_t add_count);
 void   ss_record_carried_dp_indices(const std::vector<int> &indices);
+bool   ss_key_is_ambiguous_at_admission(int i, const MlParticleKey &k);
 }
 #endif
 #include "ml_superstep_multipocket.h"
@@ -589,6 +591,13 @@ struct MlSsLiveCtx
     bool                     local_rearr_recording    = false;
     bool                     local_rearr_overflow     = false;
     std::vector<int>         local_rearr_dsts;
+    struct SsRankDupHash {
+        size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
+    };
+    std::unordered_set<MlParticleKey, SsRankDupHash> rank_dup_keys;
+    long long                rank_dup_decomps         = -1LL;
+    int                      rank_dup_numpart         = -1;
+    int                      rank_dup_scan_failed     = 0;
     std::unique_ptr<Kokkos::DefaultExecutionSpace> fg_exec_ptr;
 };
 
@@ -6629,6 +6638,10 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     op_pot.arch.layers[2] = {ML_LAYER_DENSE, 16,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
     op_pot.loss = {ML_LOSS_HUBER_REL, 0.5, 0.02, 0.0, 1.0};
     op_pot.opt  = {ML_OPT_ADAM, 0.015, 0.0, 10.0};
+    /* Engine 1 async DAG raw normalized-target pre-gates (Design Amendment R124):
+     * Before Stage 4.5, synchronous training bypassed ml_eval_tail_admission_gate(); under async DAG,
+     * these gates screen raw normalized Huber loss while Engine 2's physical shadow verification,
+     * per-particle OOD checks, and exact collective P/L/E conservation enforce physical accuracy. */
     op_pot.gate = {0.10, 0.30, 1.00, 2.0, 0.05};
 
     MlOperatorSpec op_tor{};
@@ -6689,7 +6702,7 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     op_th.arch.layers[2] = {ML_LAYER_DENSE, 16,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
     op_th.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.0, 1.0, 0.0};
     op_th.opt  = {ML_OPT_ADAM, 0.01, 0.0, 10.0};
-    op_th.gate = {0.25, 0.50, 1.50, 0.0, 0.05};
+    op_th.gate = {0.25, 0.50, 1.50, 0.1, 0.05};
 
     g_ss_op_pot3d     = ml_engine_register_operator(op_pot, false);
     g_ss_op_torus     = ml_engine_register_operator(op_tor, false);
@@ -6994,8 +7007,50 @@ bool ml_superstep_should_vote_this_step(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
 static std::vector<int> g_ss_act_bin_scratch;
 
+static inline void ss_refresh_rank_dup_keys(void)
+{
+    long long cur_dec = 0LL, cur_rearr = 0LL;
+    ghost_exchange_topology_stamp(&cur_dec, &cur_rearr);
+    if(cur_dec == g_ss_ctx.rank_dup_decomps && NumPart == g_ss_ctx.rank_dup_numpart && !g_ss_ctx.rank_dup_scan_failed) {
+        return;
+    }
+    try {
+        std::unordered_set<MlParticleKey, MlSsLiveCtx::SsRankDupHash> seen;
+        std::unordered_set<MlParticleKey, MlSsLiveCtx::SsRankDupHash> dups;
+        seen.reserve((size_t)std::max(1, NumPart) * 2u);
+        for(int i = 0; i < NumPart; i++) {
+            const MlParticleKey k = make_particle_key(i);
+            if(!seen.insert(k).second) {dups.insert(k);}
+        }
+        g_ss_ctx.rank_dup_keys.swap(dups);
+        g_ss_ctx.rank_dup_decomps     = cur_dec;
+        g_ss_ctx.rank_dup_numpart     = NumPart;
+        g_ss_ctx.rank_dup_scan_failed = 0;
+    } catch(...) {
+        g_ss_ctx.rank_dup_keys.clear();
+        g_ss_ctx.rank_dup_scan_failed = 1;
+    }
+}
+
+namespace {
+bool ss_key_is_ambiguous_at_admission(int i, const MlParticleKey &k)
+{
+    if(g_ss_ctx.rank_dup_scan_failed) {return true;}
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    if(i >= 0 && i < NumPart && P[i].ID == All.SpawnedWindCellID) {return true;}
+#else
+    (void)i;
+#endif
+    if(!g_ss_ctx.rank_dup_keys.empty() && g_ss_ctx.rank_dup_keys.find(k) != g_ss_ctx.rank_dup_keys.end()) {
+        return true;
+    }
+    return false;
+}
+} /* anonymous namespace */
+
 static inline void ss_presize_act_bin_scratch(void)
 {
+    ss_refresh_rank_dup_keys();
     const size_t n_req = (size_t)std::max(0, NumPart);
     const size_t n_cap = (size_t)std::max<long long>((long long)n_req, (long long)All.MaxPart);
     if(g_ss_act_bin_scratch.capacity() < n_cap) {g_ss_act_bin_scratch.reserve(n_cap);}
@@ -9998,6 +10053,39 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     g_ss_ctx.member_native_bins     = std::move(cand_native_bins);
     g_ss_ctx.member_native_dt_steps = std::move(cand_native_dt_steps);
     g_ss_ctx.member_keys            = std::move(cand_keys);
+
+    /* Fail closed on ambiguous/duplicate particle keys (e.g., SINK_WIND_SPAWN SpawnedWindCellID or
+     * non-unique keys anywhere on the rank or within the cohort) so keyed restore/rebind is always 1-to-1. */
+    {
+        int amb_loc = 0;
+        for(size_t k = 0; k < g_ss_ctx.member_keys.size(); k++) {
+            const int i = (k < g_ss_ctx.member_indices.size()) ? g_ss_ctx.member_indices[k] : -1;
+            if(ss_key_is_ambiguous_at_admission(i, g_ss_ctx.member_keys[k])) {amb_loc = 1; break;}
+        }
+        if(!amb_loc && g_ss_ctx.member_keys.size() > 1u) {
+            try {
+                std::vector<MlParticleKey> chk_k = g_ss_ctx.member_keys;
+                std::sort(chk_k.begin(), chk_k.end(), [](const MlParticleKey &a, const MlParticleKey &b) {
+                    if(a.id != b.id) {return a.id < b.id;}
+                    if(a.id_child != b.id_child) {return a.id_child < b.id_child;}
+                    return a.id_gen < b.id_gen;
+                });
+                if(std::adjacent_find(chk_k.begin(), chk_k.end()) != chk_k.end()) {amb_loc = 1;}
+            } catch(...) {
+                amb_loc = 1;
+            }
+        }
+        int amb_any = 0;
+        MPI_Allreduce(&amb_loc, &amb_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(amb_any != 0) {
+            g_ss_ctx.member_indices.clear();
+            g_ss_ctx.member_native_bins.clear();
+            g_ss_ctx.member_native_dt_steps.clear();
+            g_ss_ctx.member_keys.clear();
+            g_ss_ctx.stat_ood_vetoes++;
+            return;
+        }
+    }
 
     /* Derive candidate gas state collectively from the EXACT resolved member cohort BEFORE
      * training, shadow verification, and proposal (P0-5!), and clear cleanly on every rejection!
@@ -14143,7 +14231,10 @@ void ml_superstep_after_snapshot_write(void)
             try {
                 std::unordered_map<MlParticleKey, int, SsSnapKHash> k2p;
                 k2p.reserve((size_t)NumPart * 2u + 8u);
-                for(int i = 0; i < NumPart; i++) {k2p[make_particle_key(i)] = i;}
+                for(int i = 0; i < NumPart; i++) {
+                    auto ins = k2p.emplace(make_particle_key(i), i);
+                    if(!ins.second && ins.first->second != i) {ins.first->second = -2;} /* ambiguous duplicate */
+                }
                 const size_t snap_cap = (size_t)std::max<long long>((long long)std::max(0, NumPart), (long long)All.MaxPart);
                 if(g_ss_ctx.has_closing_supp) {
                     close_tmp.reserve(snap_cap);
@@ -14399,56 +14490,55 @@ void ml_superstep_after_local_rearrange(void)
             size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
         };
         try {
-            std::unordered_map<MlParticleKey, int, SsRearrKHash> moved_k2p;
-            auto collect_moved = [&](const std::vector<MlParticleKey> &keys, const std::vector<int> &old_idx) {
+            std::unordered_map<MlParticleKey, int, SsRearrKHash> tracked_k2p;
+            auto collect_tracked = [&](const std::vector<MlParticleKey> &keys, const std::vector<int> &old_idx) {
                 for(size_t k = 0; k < keys.size(); k++) {
                     const int oi = (k < old_idx.size()) ? old_idx[k] : -1;
-                    if(oi >= 0 && oi < NumPart && make_particle_key(oi) == keys[k]) {continue;}
-                    moved_k2p.emplace(keys[k], -1);
+                    const int cur = (oi >= 0 && oi < NumPart && make_particle_key(oi) == keys[k]) ? oi : -1;
+                    auto ins = tracked_k2p.emplace(keys[k], cur);
+                    if(!ins.second && cur >= 0) {
+                        if(ins.first->second == -1) {ins.first->second = cur;}
+                        else if(ins.first->second != cur) {ins.first->second = -2;}
+                    }
                 }
             };
             close_old_exact = (g_ss_ctx.closing_idx_local.size() == g_ss_ctx.closing_keys_local.size());
             cool_old_exact  = (g_ss_ctx.cooling_idx_local.size() == g_ss_ctx.cooling_keys_local.size());
-            if(g_ss_ctx.window_open) {collect_moved(g_ss_ctx.member_keys, g_ss_ctx.member_indices);}
+            if(g_ss_ctx.window_open) {collect_tracked(g_ss_ctx.member_keys, g_ss_ctx.member_indices);}
             if(g_ss_ctx.has_closing_supp) {
-                collect_moved(g_ss_ctx.closing_keys_local,
-                              close_old_exact ? g_ss_ctx.closing_idx_local : std::vector<int>{});
+                collect_tracked(g_ss_ctx.closing_keys_local,
+                                close_old_exact ? g_ss_ctx.closing_idx_local : std::vector<int>{});
             }
             if(g_ss_ctx.cooling_suppressed_this_step) {
-                collect_moved(g_ss_ctx.cooling_keys_local,
-                              cool_old_exact ? g_ss_ctx.cooling_idx_local : std::vector<int>{});
+                collect_tracked(g_ss_ctx.cooling_keys_local,
+                                cool_old_exact ? g_ss_ctx.cooling_idx_local : std::vector<int>{});
             }
             if(!g_ss_ctx.snap_carried_dp_keys.empty()) {
-                collect_moved(g_ss_ctx.snap_carried_dp_keys, g_ss_ctx.snap_carried_dp_old_idx);
+                collect_tracked(g_ss_ctx.snap_carried_dp_keys, g_ss_ctx.snap_carried_dp_old_idx);
             }
 
-            if(!moved_k2p.empty()) {
-                size_t rem = moved_k2p.size();
+            if(!tracked_k2p.empty()) {
                 auto probe_slot = [&](int i) {
-                    if(i < 0 || i >= NumPart || rem == 0) {return;}
-                    auto it = moved_k2p.find(make_particle_key(i));
-                    if(it != moved_k2p.end() && it->second < 0) {
-                        it->second = i;
-                        rem--;
+                    if(i < 0 || i >= NumPart) {return;}
+                    auto it = tracked_k2p.find(make_particle_key(i));
+                    if(it != tracked_k2p.end()) {
+                        if(it->second == -1) {it->second = i;}
+                        else if(it->second >= 0 && it->second != i) {it->second = -2;} /* ambiguous duplicate */
                     }
                 };
-                for(int dst : g_ss_ctx.local_rearr_dsts) {
-                    probe_slot(dst);
-                    if(rem == 0) {break;}
-                }
-                if(rem > 0 && orig_np < NumPart) {
+                for(int dst : g_ss_ctx.local_rearr_dsts) {probe_slot(dst);}
+                if(orig_np < NumPart) {
                     const int lo = std::max(0, orig_np);
-                    for(int i = lo; i < NumPart && rem > 0; i++) {probe_slot(i);}
+                    for(int i = lo; i < NumPart; i++) {probe_slot(i);}
                 }
-                if(rearr_overflow && rem > 0) {
-                    for(int i = 0; i < NumPart && rem > 0; i++) {probe_slot(i);}
+                if(rearr_overflow) {
+                    for(int i = 0; i < NumPart; i++) {probe_slot(i);}
                 }
             }
 
-            auto resolve_key = [&](const MlParticleKey &key, int oi) -> int {
-                if(oi >= 0 && oi < NumPart && make_particle_key(oi) == key) {return oi;}
-                auto it = moved_k2p.find(key);
-                return (it != moved_k2p.end()) ? it->second : -1;
+            auto resolve_key = [&](const MlParticleKey &key, int /*oi*/) -> int {
+                auto it = tracked_k2p.find(key);
+                return (it != tracked_k2p.end()) ? it->second : -1;
             };
 
             const size_t np_sz = (size_t)std::max(0, NumPart);
@@ -14478,6 +14568,7 @@ void ml_superstep_after_local_rearrange(void)
                 for(size_t k = 0; k < g_ss_ctx.closing_keys_local.size(); k++) {
                     const int oi = (close_old_exact && k < g_ss_ctx.closing_idx_local.size()) ? g_ss_ctx.closing_idx_local[k] : -1;
                     const int ni = resolve_key(g_ss_ctx.closing_keys_local[k], oi);
+                    if(ni == -2) {ok_loc = 0; break;}
                     if(ni >= 0 && ni < NumPart) {
                         close_idx_tmp.push_back(ni);
                         close_keys_tmp.push_back(g_ss_ctx.closing_keys_local[k]);
@@ -14491,6 +14582,7 @@ void ml_superstep_after_local_rearrange(void)
                 for(size_t k = 0; k < g_ss_ctx.cooling_keys_local.size(); k++) {
                     const int oi = (cool_old_exact && k < g_ss_ctx.cooling_idx_local.size()) ? g_ss_ctx.cooling_idx_local[k] : -1;
                     const int ni = resolve_key(g_ss_ctx.cooling_keys_local[k], oi);
+                    if(ni == -2) {ok_loc = 0; break;}
                     if(ni >= 0 && ni < NumPart) {
                         cool_idx_tmp.push_back(ni);
                         cool_keys_tmp.push_back(g_ss_ctx.cooling_keys_local[k]);
@@ -14502,6 +14594,7 @@ void ml_superstep_after_local_rearrange(void)
                 for(size_t k = 0; k < g_ss_ctx.snap_carried_dp_keys.size(); k++) {
                     const int oi = (k < g_ss_ctx.snap_carried_dp_old_idx.size()) ? g_ss_ctx.snap_carried_dp_old_idx[k] : -1;
                     const int ni = resolve_key(g_ss_ctx.snap_carried_dp_keys[k], oi);
+                    if(ni == -2) {ok_loc = 0; break;}
                     if(ni >= 0 && ni < NumPart) {dp_tmp.push_back(ni);}
                 }
             }

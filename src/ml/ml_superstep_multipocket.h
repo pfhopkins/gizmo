@@ -3735,9 +3735,17 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             MPI_Allgatherv(loc_keys.data(), n_loc_k * (int)sizeof(MlParticleKey), MPI_BYTE,
                            glob_keys_sorted.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
             std::sort(glob_keys_sorted.begin(), glob_keys_sorted.end(), cf_key_less);
-            /* Fail-closed on non-unique particle keys (e.g., spawned wind cells sharing SpawnedWindCellID),
-             * since keyed snapshot restore and calibration pairing require unique member identities. */
-            if(!cf_keys_all_unique_sorted(glob_keys_sorted)) {charge_exit_ms(); continue;}
+            /* Fail-closed on non-unique particle keys BOTH within the pocket cohort AND anywhere
+             * on the rank (e.g., SINK_WIND_SPAWN SpawnedWindCellID), since keyed restore/rebind
+             * and hydro face attribution require globally unique 1-to-1 member identities. */
+            int amb_loc = 0;
+            for(size_t k = 0; k < loc_keys.size(); k++) {
+                const int i = (k < loc_idx.size()) ? loc_idx[k] : -1;
+                if(ss_key_is_ambiguous_at_admission(i, loc_keys[k])) {amb_loc = 1; break;}
+            }
+            int amb_any = 0;
+            MPI_Allreduce(&amb_loc, &amb_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+            if(amb_any != 0 || !cf_keys_all_unique_sorted(glob_keys_sorted)) {charge_exit_ms(); continue;}
         }
 
         /* Certify exterior-gravity impulse & close-approach bound BEFORE calibration or window
@@ -5923,7 +5931,10 @@ static void cf_unstage_after_snapshot_write(void)
     if(need_key_resolve) {
         try {
             k2p.reserve((size_t)NumPart * 2u + 8u);
-            for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
+            for(int i = 0; i < NumPart; i++) {
+                auto ins = k2p.emplace(cf_make_key(i), i);
+                if(!ins.second && ins.first->second != i) {ins.first->second = -2;} /* ambiguous duplicate */
+            }
         } catch(...) {
             k2p_ok_loc = 0;
             k2p.clear();
@@ -6054,52 +6065,52 @@ static bool cf_rebind_all_after_local_rearrange(bool loc_chg, int orig_numpart,
     int ok_loc = 1;
     if(any_need) {
         try {
-            std::unordered_map<MlParticleKey, int, CfSnapKeyHash> moved_k2p;
-            auto collect_moved = [&](const std::vector<MlParticleKey> &keys, const std::vector<int> &old_idx) {
+            std::unordered_map<MlParticleKey, int, CfSnapKeyHash> tracked_k2p;
+            auto collect_tracked = [&](const std::vector<MlParticleKey> &keys, const std::vector<int> &old_idx) {
                 for(size_t k = 0; k < keys.size(); k++) {
                     const int oi = (k < old_idx.size()) ? old_idx[k] : -1;
-                    if(oi >= 0 && oi < NumPart && cf_make_key(oi) == keys[k]) {continue;}
-                    moved_k2p.emplace(keys[k], -1);
+                    const int cur = (oi >= 0 && oi < NumPart && cf_make_key(oi) == keys[k]) ? oi : -1;
+                    auto ins = tracked_k2p.emplace(keys[k], cur);
+                    if(!ins.second && cur >= 0) {
+                        if(ins.first->second == -1) {ins.first->second = cur;}
+                        else if(ins.first->second != cur) {ins.first->second = -2;}
+                    }
                 }
             };
             for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
                 const CfPocketCtx &pc = g_cf_pockets[r];
-                if(pc.window_open) {collect_moved(pc.member_keys, pc.member_indices);}
-                if(pc.has_closing_supp) {collect_moved(pc.closing_supp_keys, pc.closing_supp_idx);}
-                if(pc.has_cooling_supp) {collect_moved(pc.cooling_supp_keys, pc.cooling_supp_idx);}
-                if(pc.pending_bndry_reconcile) {collect_moved(pc.rec_bndry_keys, pc.rec_bndry_indices);}
+                if(pc.window_open) {collect_tracked(pc.member_keys, pc.member_indices);}
+                if(pc.has_closing_supp) {collect_tracked(pc.closing_supp_keys, pc.closing_supp_idx);}
+                if(pc.has_cooling_supp) {collect_tracked(pc.cooling_supp_keys, pc.cooling_supp_idx);}
+                if(pc.pending_bndry_reconcile) {collect_tracked(pc.rec_bndry_keys, pc.rec_bndry_indices);}
             }
 
-            if(!moved_k2p.empty()) {
-                size_t rem = moved_k2p.size();
+            if(!tracked_k2p.empty()) {
                 auto probe_slot = [&](int i) {
-                    if(i < 0 || i >= NumPart || rem == 0) {return;}
-                    auto it = moved_k2p.find(cf_make_key(i));
-                    if(it != moved_k2p.end() && it->second < 0) {
-                        it->second = i;
-                        rem--;
+                    if(i < 0 || i >= NumPart) {return;}
+                    auto it = tracked_k2p.find(cf_make_key(i));
+                    if(it != tracked_k2p.end()) {
+                        if(it->second == -1) {it->second = i;}
+                        else if(it->second >= 0 && it->second != i) {it->second = -2;} /* ambiguous duplicate */
                     }
                 };
-                /* Exact O(N_moved + N_spawned) probe of recorded rearrange move destinations + appended tail. */
-                for(int dst : rearr_dsts) {
-                    probe_slot(dst);
-                    if(rem == 0) {break;}
-                }
-                if(rem > 0 && orig_numpart < NumPart) {
+                /* Exact O(N_moved + N_spawned) probe of ALL recorded rearrange move destinations + appended tail
+                 * (no early break so any duplicate landing in a moved/spawned slot is caught and marked -2!). */
+                for(int dst : rearr_dsts) {probe_slot(dst);}
+                if(orig_numpart < NumPart) {
                     const int lo = std::max(0, orig_numpart);
-                    for(int i = lo; i < NumPart && rem > 0; i++) {probe_slot(i);}
+                    for(int i = lo; i < NumPart; i++) {probe_slot(i);}
                 }
                 /* Full scan ONLY when move log overflowed (non-sparse >= max(4096, NumPart/8) moves or GPU error);
                  * when !rearr_overflow, any unresolved key was proven deleted during compaction! */
-                if(rearr_overflow && rem > 0) {
-                    for(int i = 0; i < NumPart && rem > 0; i++) {probe_slot(i);}
+                if(rearr_overflow) {
+                    for(int i = 0; i < NumPart; i++) {probe_slot(i);}
                 }
             }
 
-            auto resolve_key = [&](const MlParticleKey &key, int oi) -> int {
-                if(oi >= 0 && oi < NumPart && cf_make_key(oi) == key) {return oi;}
-                auto it = moved_k2p.find(key);
-                return (it != moved_k2p.end()) ? it->second : -1;
+            auto resolve_key = [&](const MlParticleKey &key, int /*oi*/) -> int {
+                auto it = tracked_k2p.find(key);
+                return (it != tracked_k2p.end()) ? it->second : -1;
             };
 
             const size_t np_sz = (size_t)std::max(0, NumPart);
@@ -6132,6 +6143,7 @@ static bool cf_rebind_all_after_local_rearrange(bool loc_chg, int orig_numpart,
                     for(size_t k = 0; k < pc.closing_supp_keys.size(); k++) {
                         const int oi = (k < pc.closing_supp_idx.size()) ? pc.closing_supp_idx[k] : -1;
                         const int ni = resolve_key(pc.closing_supp_keys[k], oi);
+                        if(ni == -2) {ok_loc = 0; break;}
                         if(ni >= 0 && ni < NumPart) {
                             st[r].close_idx.push_back(ni);
                             st[r].close_keys.push_back(pc.closing_supp_keys[k]);
@@ -6146,6 +6158,7 @@ static bool cf_rebind_all_after_local_rearrange(bool loc_chg, int orig_numpart,
                     for(size_t k = 0; k < pc.cooling_supp_keys.size(); k++) {
                         const int oi = (k < pc.cooling_supp_idx.size()) ? pc.cooling_supp_idx[k] : -1;
                         const int ni = resolve_key(pc.cooling_supp_keys[k], oi);
+                        if(ni == -2) {ok_loc = 0; break;}
                         if(ni >= 0 && ni < NumPart) {
                             st[r].cool_idx.push_back(ni);
                             st[r].cool_keys.push_back(pc.cooling_supp_keys[k]);

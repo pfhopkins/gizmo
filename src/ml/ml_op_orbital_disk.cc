@@ -396,10 +396,23 @@ struct MlSsAncSolveWs
     V16 d_seg_sum;
     V3  d_seg_sub;
     V1I d_seg_unr, d_bad;
+    using VI = Kokkos::View<int *, Kokkos::DefaultExecutionSpace>;
+    VI  d_need_kdk, d_kidx;
     V16::HostMirror h_seg_sum;
     V3::HostMirror  h_seg_sub;
     V1I::HostMirror h_seg_unr, h_bad;
     bool fixed_init = false;
+
+    void ensure_gas_kdk(int n_loc)
+    {
+        const int n_req = (n_loc > 0) ? n_loc : 1;
+        if((int)d_need_kdk.extent(0) < n_req || (int)d_kidx.extent(0) < n_req) {
+            VI t_need("ml_ss_need_kdk", n_req);
+            VI t_kidx("ml_ss_kdk_idx",  n_req);
+            d_need_kdk = std::move(t_need);
+            d_kidx     = std::move(t_kidx);
+        }
+    }
 
     void ensure(int n_alloc, int n_sub_seg)
     {
@@ -2882,11 +2895,13 @@ void ml_ss_launch_neural_gas_propose_kernel(
     int *d_path_out)
 {
     if(n_local <= 0) {return;}
-    /* Two-pass compacted GPU dispatch:
+    /* Two-pass compacted GPU dispatch using persistent g_anc_ws views (zero per-window device allocs!):
      *   Pass 1: Ultra-lean O(1) neural action-angle + vertical-slab kernel with ZERO KDK loop compiled in,
      *           eliminating Blackwell/MI250X register spills and warp divergence on fallback cells.
      *   Pass 2: Executed strictly on cells flagged d_need_kdk(k)==1 using original d_in/d_gas_in. */
-    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_need_kdk("ml_ss_need_kdk", n_local);
+    if(!g_anc_ws) {g_anc_ws = std::make_unique<MlSsAncSolveWs>();}
+    g_anc_ws->ensure_gas_kdk(n_local);
+    auto d_need_kdk = Kokkos::subview(g_anc_ws->d_need_kdk, std::make_pair(0, n_local));
     int n_kdk = 0;
     Kokkos::parallel_reduce("ml_ss_neural_gas_propose_p1",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_local),
@@ -2918,8 +2933,8 @@ void ml_ss_launch_neural_gas_propose_kernel(
 
     if(n_kdk > 0) {
         /* Compact fallback indices strictly on device via Kokkos::parallel_scan (ZERO host flag copy,
-         * ZERO host scan, ZERO host-to-device index copy — 100% GPU-resident fallback compaction!). */
-        Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_kidx("ml_ss_kdk_idx", n_kdk);
+         * ZERO host scan, ZERO host-to-device index copy, ZERO per-window device allocation!). */
+        auto d_kidx = Kokkos::subview(g_anc_ws->d_kidx, std::make_pair(0, n_kdk));
         Kokkos::parallel_scan("ml_ss_neural_gas_compact_kdk",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_local),
             KOKKOS_LAMBDA(const int k, int &update, const bool final_pass) {
@@ -2953,8 +2968,6 @@ void ml_ss_launch_neural_gas_propose_kernel(
                 d_ok(k) = ok ? 1 : 0;
                 if(d_path_out) {d_path_out[k] = path_k;}
             });
-        /* Fence exec before local d_kidx view leaves scope while async scan/kernel execute. */
-        exec.fence();
     }
 }
 
