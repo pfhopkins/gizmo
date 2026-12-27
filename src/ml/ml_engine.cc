@@ -9521,9 +9521,14 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
             const double den = pow(1.0 + c[0]*c[0] + c[1]*c[1] + c[2]*c[2], 1.5);
             c[3] = -c[0] / den; c[4] = -c[1] / den; c[5] = -c[2] / den; c[6] = 1.0;
         }
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        const int n_c_samples = 240;
+#else
+        const int n_c_samples = 20; /* lanes=1 on CPU: n_train=16 <= 16 teams -> step_rows=1 */
+#endif
         if(!ml_engine_stage_samples_host(ida, 0, rec.data(), keys.data(), nullptr, N, false) ||
            !ml_engine_stage_samples_host(idb, 0, rec.data(), keys.data(), nullptr, N, false) ||
-           !ml_engine_stage_samples_host(idc, 0, rec.data(), keys.data(), nullptr, 240, false)) {fail("stage");}
+           !ml_engine_stage_samples_host(idc, 0, rec.data(), keys.data(), nullptr, n_c_samples, false)) {fail("stage");}
         MlDagRequest rq{};
         rq.topology_epoch = 600ULL; rq.split_seed = 9ULL;
         rq.total_steps = 2; rq.quantum_steps = 1; rq.warm_start = 0; rq.local_only = 1;
@@ -9913,8 +9918,9 @@ bool ml_engine_self_test_epoch1_precheck_and_lease(MPI_Comm comm)
             restore_phase(ML_IDLE_PHASE_TIMESTEP, saved_ts, saved_ts_cnt);
         }
 
-        /* Drive chain to completion so we have a published model to test MlModelLease safety. */
-        for(int g = 0; g < 16 && !ml_engine_has_staged_publish(); g++) {
+        /* Drive chain to completion so we have a published model to test MlModelLease safety.
+         * CPU builds (lanes=1) split N=128 (n_train=102) into 7 chunks/step -> ~30 dispatches. */
+        for(int g = 0; g < 64 && !ml_engine_has_staged_publish(); g++) {
             (void)ml_engine_dag_dispatch(ML_IDLE_PHASE_TREEWAIT, false);
             settle();
         }

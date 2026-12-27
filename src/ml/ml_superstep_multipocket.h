@@ -230,6 +230,7 @@ static long long   g_cf_snap_rearranges      = 0LL;
 struct CfFaceTrackSlot {
     bool                       armed       = false;
     int64_t                    ti_measured = -1;
+    int64_t                    ti_expire   = -1; /* >=0: pre-open arming horizon; <0: governed by window/reconcile/cal */
     double                     xc_ref[3]   = {0.0, 0.0, 0.0};
     double                     F_face[3]   = {0.0, 0.0, 0.0};
     double                     tau_face[3] = {0.0, 0.0, 0.0};
@@ -265,7 +266,7 @@ static inline void cf_free_face_track_uvm(void)
 }
 
 static inline void cf_arm_face_track(int slot, const std::vector<MlParticleKey> &glob_keys_sorted,
-                                     const double xc[3])
+                                     const double xc[3], int64_t ti_expire = -1)
 {
     if(slot < 0 || slot >= ML_CF_MAX_POCKETS || glob_keys_sorted.empty()) {return;}
     CfFaceTrackSlot &fs = g_cf_face_slots[slot];
@@ -275,7 +276,8 @@ static inline void cf_arm_face_track(int slot, const std::vector<MlParticleKey> 
         fs.ti_measured = -1;
         for(int d = 0; d < 3; d++) {fs.F_face[d] = 0.0; fs.tau_face[d] = 0.0;}
     }
-    fs.armed = true;
+    fs.armed     = true;
+    fs.ti_expire = ti_expire;
     for(int d = 0; d < 3; d++) {fs.xc_ref[d] = xc[d];}
 }
 
@@ -317,7 +319,9 @@ static inline int cf_retire_stale_and_count_armed_face_slots(int &tot_keys_out)
      * across ALL MPI ranks, including Mode A ranks with zero local active rows!). */
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfFaceTrackSlot &fs = g_cf_face_slots[r];
+        const bool past_expire = (fs.ti_expire < 0) || ((int64_t)All.Ti_Current > fs.ti_expire);
         if(fs.armed && fs.ti_measured >= 0 && fs.ti_measured < (int64_t)All.Ti_Current &&
+           past_expire &&
            !g_cf_pockets[r].window_open && !g_cf_pockets[r].pending_bndry_reconcile &&
            !ml_op_core_flow_has_active_calibration(r)) {
             fs = CfFaceTrackSlot{};
@@ -1984,7 +1988,8 @@ static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const
                                                        double v_char, double h_pock_soft_min, double h_pock_soft_max,
                                                        double v_tol_frac, int visit_cap, bool is_closing,
                                                        const uint8_t *excl_mask, size_t excl_mask_n,
-                                                       const double *excl_seed_ctr, double excl_seed_r);
+                                                       const double *excl_seed_ctr, double excl_seed_r,
+                                                       const std::vector<MlParticleKey> *excl_keys_sorted = nullptr);
 
 static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ctx_tag,
                                                  bool arm_closing_if_recovered = false,
@@ -2604,12 +2609,14 @@ static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const
                                                        double v_char, double h_pock_soft_min, double h_pock_soft_max,
                                                        double v_tol_frac, int visit_cap, bool is_closing,
                                                        const uint8_t *excl_mask, size_t excl_mask_n,
-                                                       const double *excl_seed_ctr, double excl_seed_r)
+                                                       const double *excl_seed_ctr, double excl_seed_r,
+                                                       const std::vector<MlParticleKey> *excl_keys_sorted)
 {
 #if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF) || defined(GIZMO_ML_STANDALONE_TEST)
     (void)xc; (void)vc; (void)ac; (void)r_cut; (void)n_pock_tot; (void)M_pock; (void)G_const; (void)dt_w;
     (void)v_char; (void)h_pock_soft_min; (void)h_pock_soft_max; (void)v_tol_frac; (void)visit_cap;
     (void)is_closing; (void)excl_mask; (void)excl_mask_n; (void)excl_seed_ctr; (void)excl_seed_r;
+    (void)excl_keys_sorted;
     return CF_EXT_GRAV_OK;
 #else
     if(!(G_const > 0.0) || !(dt_w > 0.0)) {return CF_EXT_GRAV_OK;}
@@ -2697,6 +2704,10 @@ static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const
     g_cf_spatial_grid.for_each_in_range_until(xc, R_scan, visit_cap, trunc_loc, [&](int j) -> bool {
         if(j < 0 || j >= NumPart || !(P[j].Mass > 0.0)) {return true;}
         if(excl_mask && (size_t)j < excl_mask_n && excl_mask[(size_t)j] != 0u) {return true;}
+        if(excl_keys_sorted && !excl_keys_sorted->empty() &&
+           std::binary_search(excl_keys_sorted->begin(), excl_keys_sorted->end(), cf_make_key(j), cf_key_less)) {
+            return true;
+        }
         double pj[3];
         cf_current_pos(j, pj);
         if(excl_seed_ctr && excl_seed_r > 0.0 && cf_wrapped_dist(pj, excl_seed_ctr) <= excl_seed_r) {return true;}
@@ -3394,11 +3405,63 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_min_cand});
             continue;
         }
-        const double r_cut = r_cands[best_s];
+        double r_cut = r_cands[best_s];
         double h_collar_max = glob_s_hcol[best_s];
         int glob_min_col_best = (glob_s_min_col[best_s] < TIMEBINS) ? glob_s_min_col[best_s] : glob_max_b;
 
-        /* Gather pocket member indices & COM moments inside chosen r_cut via O(M_pocket) spatial query
+        /* If slot r ALREADY has a freshly measured native MFM face-torque cohort on All.Ti_Current
+         * that still overlaps >=75% with the newly discovered sphere and whose members are 100% active,
+         * non-inflight, and within min(r_max_allowed, 1.35*r_cut), adopt that exact measured key set
+         * so boundary particle drift across r_cut cannot cause infinite re-arming livelock (exact
+         * 100% face-set identity with hydro_force() on All.Ti_Current!). */
+        bool use_armed_face_cohort = false;
+        const std::vector<MlParticleKey> *fs_snap_keys = nullptr;
+        {
+            const CfFaceTrackSlot &fs_cand = g_cf_face_slots[r];
+            const int fs_ready_loc = (fs_cand.armed && fs_cand.ti_measured == (int64_t)All.Ti_Current &&
+                                      fs_cand.keys.size() >= 32u && fs_cand.keys.size() <= (size_t)ML_CF_MAX_MEMBERS) ? 1 : 0;
+            int fs_ready_all = 0;
+            MPI_Allreduce(&fs_ready_loc, &fs_ready_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(fs_ready_all) {
+                const double r_snap_lim = std::min(r_max_allowed * (1.0 - 1.0e-6), 1.35 * r_cut);
+                int loc_fs[3] = {0, 0, 0}; /* [0]=n_fs_act_in_lim, [1]=n_overlap_rcut, [2]=n_act_in_rcut */
+                double loc_fs_rmax = 0.0;
+                for(int ka = 0; ka < n_act; ka++) {
+                    const int i = ActiveParticleList[(size_t)ka];
+                    if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0) ||
+                       act_bin_by_p[i] < 0 || ml_superstep_is_inflight_member(i)) {continue;}
+                    double pos_c[3];
+                    cf_current_pos(i, pos_c);
+                    double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
+                    cf_wrap_delta(dx, dy, dz);
+                    const double r_i = std::sqrt(dx*dx + dy*dy + dz*dz);
+                    const bool in_rcut = (r_i <= r_cut);
+                    if(in_rcut) {loc_fs[2]++;}
+                    if(r_i <= r_snap_lim &&
+                       std::binary_search(fs_cand.keys.begin(), fs_cand.keys.end(), cf_make_key(i), cf_key_less)) {
+                        loc_fs[0]++;
+                        if(in_rcut) {loc_fs[1]++;}
+                        if(r_i > loc_fs_rmax) {loc_fs_rmax = r_i;}
+                    }
+                }
+                int glob_fs[3] = {0, 0, 0};
+                double glob_fs_rmax = 0.0;
+                MPI_Allreduce(loc_fs, glob_fs, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+                MPI_Allreduce(&loc_fs_rmax, &glob_fs_rmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+                const int denom = std::max(glob_fs[2], (int)fs_cand.keys.size());
+                if(glob_fs[0] == (int)fs_cand.keys.size() && denom > 0 &&
+                   ((double)glob_fs[1] / (double)denom) >= 0.75 &&
+                   glob_fs_rmax <= r_snap_lim) {
+                    use_armed_face_cohort = true;
+                    fs_snap_keys          = &fs_cand.keys;
+                    if(glob_fs_rmax * (1.0 + 1.0e-9) > r_cut) {
+                        r_cut = std::min(r_max_allowed, glob_fs_rmax * (1.0 + 1.0e-9));
+                    }
+                }
+            }
+        }
+
+        /* Gather pocket member indices & COM moments inside chosen r_cut (or exact armed face cohort)
          * with collective OOM guard around loc_idx growth BEFORE entering moments/count reductions! */
         std::vector<int> loc_idx;
         int loc_idx_ok = 1;
@@ -3407,39 +3470,58 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         int loc_min_in = TIMEBINS;
         double loc_h_in_max = 0.0;
         try {
-            g_cf_spatial_grid.for_each_in_range(seed_x, r_cut, [&](int i) {
-                if(!(P[i].Mass > 0.0)) {return;}
-                double pos_c[3];
-                cf_current_pos(i, pos_c);
-                double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
-                cf_wrap_delta(dx, dy, dz);
-                const double r2 = dx*dx + dy*dy + dz*dz;
-                const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
-                if(r2 <= r_cut * r_cut) {
-                    if(act_bin_by_p[i] >= 0 && !ml_superstep_is_inflight_member(i)) {
-                        loc_idx.push_back(i);
-                        loc_cnts[0]++;
-                        if(P[i].Type == 0) {
-                            loc_cnts[1]++;
-                            const double hki = std::max(0.0, (double)P[i].KernelRadius);
-                            if(hki > loc_h_in_max) {loc_h_in_max = hki;}
-                        }
-                        if(b < loc_min_in) {loc_min_in = b;}
-                        const double m = (double)P[i].Mass;
-                        const double ah0 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[0] : 0.0;
-                        const double ah1 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[1] : 0.0;
-                        const double ah2 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[2] : 0.0;
-                        loc_m[0] += m;
-                        loc_m[1] += m * dx; loc_m[2] += m * dy; loc_m[3] += m * dz;
-                        loc_m[4] += m * P[i].Vel[0]; loc_m[5] += m * P[i].Vel[1]; loc_m[6] += m * P[i].Vel[2];
-                        loc_m[7] += m * ((double)P[i].GravAccel[0] + ah0);
-                        loc_m[8] += m * ((double)P[i].GravAccel[1] + ah1);
-                        loc_m[9] += m * ((double)P[i].GravAccel[2] + ah2);
-                    } else {
-                        loc_cnts[2]++;
-                    }
+            auto accum_member = [&](int i, double dx, double dy, double dz, int b) {
+                loc_idx.push_back(i);
+                loc_cnts[0]++;
+                if(P[i].Type == 0) {
+                    loc_cnts[1]++;
+                    const double hki = std::max(0.0, (double)P[i].KernelRadius);
+                    if(hki > loc_h_in_max) {loc_h_in_max = hki;}
                 }
-            });
+                if(b < loc_min_in) {loc_min_in = b;}
+                const double m = (double)P[i].Mass;
+                const double ah0 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[0] : 0.0;
+                const double ah1 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[1] : 0.0;
+                const double ah2 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[2] : 0.0;
+                loc_m[0] += m;
+                loc_m[1] += m * dx; loc_m[2] += m * dy; loc_m[3] += m * dz;
+                loc_m[4] += m * P[i].Vel[0]; loc_m[5] += m * P[i].Vel[1]; loc_m[6] += m * P[i].Vel[2];
+                loc_m[7] += m * ((double)P[i].GravAccel[0] + ah0);
+                loc_m[8] += m * ((double)P[i].GravAccel[1] + ah1);
+                loc_m[9] += m * ((double)P[i].GravAccel[2] + ah2);
+            };
+            if(use_armed_face_cohort && fs_snap_keys) {
+                for(int ka = 0; ka < n_act; ka++) {
+                    const int i = ActiveParticleList[(size_t)ka];
+                    if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0) ||
+                       act_bin_by_p[i] < 0 || ml_superstep_is_inflight_member(i)) {continue;}
+                    if(!std::binary_search(fs_snap_keys->begin(), fs_snap_keys->end(), cf_make_key(i), cf_key_less)) {
+                        continue;
+                    }
+                    double pos_c[3];
+                    cf_current_pos(i, pos_c);
+                    double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
+                    cf_wrap_delta(dx, dy, dz);
+                    accum_member(i, dx, dy, dz, act_bin_by_p[i]);
+                }
+            } else {
+                g_cf_spatial_grid.for_each_in_range(seed_x, r_cut, [&](int i) {
+                    if(!(P[i].Mass > 0.0)) {return;}
+                    double pos_c[3];
+                    cf_current_pos(i, pos_c);
+                    double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
+                    cf_wrap_delta(dx, dy, dz);
+                    const double r2 = dx*dx + dy*dy + dz*dz;
+                    const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
+                    if(r2 <= r_cut * r_cut) {
+                        if(act_bin_by_p[i] >= 0 && !ml_superstep_is_inflight_member(i)) {
+                            accum_member(i, dx, dy, dz, b);
+                        } else {
+                            loc_cnts[2]++;
+                        }
+                    }
+                });
+            }
         } catch(...) {
             loc_idx_ok = 0;
             loc_idx.clear();
@@ -3527,24 +3609,37 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         const double v_com_pre[3] = {glob_m[4] / glob_m[0], glob_m[5] / glob_m[0], glob_m[6] / glob_m[0]};
         double loc_v2[2] = {0.0, 0.0}; /* [0]=outer member |v-v_com|, [1]=exterior collar gas |v-v_com| */
         int has_bndry_collar_exact = (h_collar_max > 0.0) ? 1 : 0;
-        if(glob_cnts[1] > 0) {
+        if(glob_cnts[1] > 0 || use_armed_face_cohort) {
             /* Exact native symmetric hydro reach check across ALL exterior gas cells (active AND inactive!)
-             * matching src/hydro/hydro_force_loop.h: r_ij <= max(h_i, h_j). Uses rank-local h_gas_max_loc
-             * upper bound so NO distant large-KernelRadius inactive neighbor can evade collar detection,
-             * boundary flux accounting, exterior speed margin, or b_cut clamping. */
-            const double r_sym_search = std::max(1.5 * r_cut, r_cut + std::max(glob_h_in_max, g_cf_spatial_grid.h_gas_max_loc));
-            double loc_hcol_exact = h_collar_max;
-            int loc_has_ext = (h_collar_max > 0.0) ? 1 : 0;
-            int loc_min_col_sym = glob_min_col_best;
+             * matching src/hydro/hydro_force_loop.h: r_ij <= max(h_i, h_j). When adopting an armed face
+             * cohort, membership exclusion uses exact sorted key lookup so ANY non-member particle (even
+             * one inside r_cut) is accounted for in both exterior collar timebins and hydro reach! */
+            const double r_sym_search = std::max(use_armed_face_cohort ? (2.5 * r_cut) : (1.5 * r_cut),
+                                                 r_cut + std::max(glob_h_in_max, g_cf_spatial_grid.h_gas_max_loc));
+            double loc_hcol_exact = use_armed_face_cohort ? 0.0 : h_collar_max;
+            int loc_has_ext = (use_armed_face_cohort ? 0 : ((h_collar_max > 0.0) ? 1 : 0));
+            int loc_min_col_sym = use_armed_face_cohort ? TIMEBINS : glob_min_col_best;
             bool sym_trunc_loc = false;
             g_cf_spatial_grid.for_each_in_range_bounded(seed_x, r_sym_search, sparse_visit_cap, sym_trunc_loc, [&](int j) {
-                if(P[j].Type != 0 || !(P[j].Mass > 0.0)) {return;}
+                if(!(P[j].Mass > 0.0)) {return;}
+                if(use_armed_face_cohort && fs_snap_keys) {
+                    if(std::binary_search(fs_snap_keys->begin(), fs_snap_keys->end(), cf_make_key(j), cf_key_less)) {
+                        return;
+                    }
+                } else if(P[j].Type != 0) {
+                    return;
+                }
                 double pos_j[3];
                 cf_current_pos(j, pos_j);
                 double dx = pos_j[0] - seed_x[0], dy = pos_j[1] - seed_x[1], dz = pos_j[2] - seed_x[2];
                 cf_wrap_delta(dx, dy, dz);
                 const double r_j = std::sqrt(dx*dx + dy*dy + dz*dz);
-                if(r_j <= r_cut) {return;}
+                if(!use_armed_face_cohort && r_j <= r_cut) {return;}
+                if(use_armed_face_cohort && r_j <= 2.5 * r_cut) {
+                    const int bj = (act_bin_by_p[j] >= 0) ? act_bin_by_p[j] : (int)P[j].TimeBin;
+                    if(bj < loc_min_col_sym) {loc_min_col_sym = bj;}
+                }
+                if(P[j].Type != 0 || glob_cnts[1] == 0) {return;}
                 const double hj = std::max(0.0, (double)P[j].KernelRadius);
                 const bool sym_touch = (r_j <= r_cut + std::max(hj, glob_h_in_max));
                 if(sym_touch || r_j <= 1.5 * r_cut) {
@@ -3572,7 +3667,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             MPI_Allreduce(&loc_has_ext,     &glob_has_ext,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
             MPI_Allreduce(&loc_hcol_exact,  &glob_hcol_exact,  1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
             MPI_Allreduce(&loc_min_col_sym, &glob_min_col_sym, 1, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
-            if(glob_has_ext) {
+            if(use_armed_face_cohort) {
+                has_bndry_collar_exact = glob_has_ext ? 1 : 0;
+                h_collar_max           = glob_hcol_exact;
+                glob_min_col_best      = (glob_min_col_sym < TIMEBINS) ? glob_min_col_sym : glob_max_b;
+            } else if(glob_has_ext) {
                 has_bndry_collar_exact = 1;
                 if(glob_hcol_exact > h_collar_max) {h_collar_max = glob_hcol_exact;}
                 if(glob_min_col_sym < glob_min_col_best) {glob_min_col_best = glob_min_col_sym;}
@@ -3789,7 +3888,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                                      pm.G_const, dt_chk, v_char_open,
                                                      h_pock_soft_min, h_pock_soft_max, /*v_tol_frac=*/0.02,
                                                      ext_g_visit_cap, /*is_closing=*/false,
-                                                     nullptr, 0u, seed_x, r_cut) == CF_EXT_GRAV_OK) {
+                                                     nullptr, 0u,
+                                                     use_armed_face_cohort ? nullptr : seed_x,
+                                                     use_armed_face_cohort ? 0.0 : r_cut,
+                                                     use_armed_face_cohort ? &glob_keys_sorted : nullptr) == CF_EXT_GRAV_OK) {
                     break;
                 }
                 b_cut--;
@@ -3871,8 +3973,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.cal_ti_beg      = (int64_t)All.Ti_Current;
                 pc.cal_open_states.swap(cal_open_tmp);
                 if(pm.has_gas && pm.has_bndry_collar) {
-                    /* Arm native MFM cross-boundary face tracker alongside calibration (pre-reserved!). */
-                    cf_arm_face_track(r, glob_keys_sorted, pm.x_com);
+                    /* Arm native MFM cross-boundary face tracker alongside calibration with bounded
+                     * expiry spanning calibration + opening alignment (pre-reserved!). */
+                    const int64_t ti_cal_exp = std::min<int64_t>(
+                        (int64_t)TIMEBASE, (int64_t)All.Ti_Current + (1LL << b_cal) + 2LL * (1LL << b_cut));
+                    cf_arm_face_track(r, glob_keys_sorted, pm.x_com, ti_cal_exp);
                 }
                 if(!ml_op_core_flow_begin_calibration(
                        MPI_COMM_WORLD, r, pc.cal_epoch,
@@ -3978,7 +4083,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     }
                 } catch(...) {ft_loc = 0;}
                 MPI_Allreduce(&ft_loc, &ft_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-                if(ft_all) {cf_arm_face_track(r, glob_keys_sorted, pm.x_com);}
+                if(ft_all) {
+                    const int64_t ti_pre_exp = std::min<int64_t>(
+                        (int64_t)TIMEBASE, (int64_t)All.Ti_Current + 2LL * (1LL << b_cut));
+                    cf_arm_face_track(r, glob_keys_sorted, pm.x_com, ti_pre_exp);
+                }
                 charge_exit_ms();
                 continue;
             }
