@@ -253,6 +253,10 @@ KOKKOS_INLINE_FUNCTION void ml_cf_sph_pair_terms_dev(double r2, double dv_dr,
         const double mu_ij  = h_hyd * dv_dr / (r2 + 0.01 * hh2);
         pi_visc = (-1.0 * c_ij * mu_ij + 2.0 * mu_ij * mu_ij) / rho_ij;
     }
+    /* Sign convention (verified by unit test 5d): dW_over_r = (dW/dr)/r < 0 and caller multiplies
+     * by dx = x_j - x_i, so pterm < 0 yields REPULSIVE acceleration a_i = |pterm|*(x_i - x_j),
+     * positive compressional/viscous heating du_out > 0 for dv_dr = (v_j - v_i).(x_j - x_i) < 0,
+     * positive drho_out > 0 under compression, and exact work balance d(K_i+K_j)/dt + d(U_i+U_j)/dt == 0. */
     const double pterm = mj_mass * (Pi * ri2_inv + Pj / (rj * rj + 1.0e-60) + pi_visc) * dW_over_r;
     pterm_out = pterm;
     du_out    = 0.5 * pterm * dv_dr;
@@ -3317,8 +3321,11 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 }
             }
 
-            /* 5d. Close-pair cubic-spline pressure kernel regularity check:
-             *     Force magnitude |pterm * r| must vanish linearly as r -> 0 (NOT blow up or stay constant!). */
+            /* 5d. Close-pair cubic-spline pressure kernel regularity & exact 2-particle work/sign check:
+             *     (a) Force magnitude |pterm * r| must vanish linearly as r -> 0 (NOT blow up or stay constant!).
+             *     (b) For an approaching pair x_i=0, x_j=+r, v_i=+1, v_j=-1 (dx = x_j-x_i = +r, dv_dr = -2r < 0):
+             *         a_i = pterm * dx < 0 (REPULSIVE, decelerating i away from j!), du_i > 0 (heating),
+             *         drho_i > 0 (compression), and pairwise kinetic+thermal work dK/dt + dU/dt == 0! */
             {
                 double pt1 = 0.0, du1 = 0.0, dr1 = 0.0, pt2 = 0.0, du2 = 0.0, dr2 = 0.0;
                 const double r_small = 1.0e-4, r_med = 1.0e-3;
@@ -3327,6 +3334,18 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 const double f_small = std::fabs(pt1 * r_small);
                 const double f_med   = std::fabs(pt2 * r_med);
                 if(!(pt1 < 0.0) || !(pt2 < 0.0) || !(f_med > 0.0) || std::fabs((f_small / f_med) - 0.1) > 1.0e-2) {
+                    ok = 0;
+                }
+                const double r_app = 0.25, dx_ij = +r_app, vi_x = +1.0, vj_x = -1.0;
+                const double dv_dr_app = (vj_x - vi_x) * dx_ij; /* -0.5 < 0 (approaching) */
+                double pt_a = 0.0, du_a = 0.0, dr_a = 0.0;
+                ml_cf_sph_pair_terms_dev(r_app * r_app, dv_dr_app, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, pt_a, du_a, dr_a);
+                const double ai_x = pt_a * dx_ij;       /* must be < 0 (repulsive, away from x_j=+r) */
+                const double aj_x = pt_a * (-dx_ij);    /* must be > 0 (repulsive, away from x_i=0)  */
+                const double dK_dt = vi_x * ai_x + vj_x * aj_x;
+                const double dU_dt = du_a + du_a;
+                if(!(ai_x < 0.0) || !(aj_x > 0.0) || !(dK_dt < 0.0) || !(du_a > 0.0) || !(dr_a > 0.0) ||
+                   std::fabs(dK_dt + dU_dt) > 1.0e-13 * std::fabs(dU_dt)) {
                     ok = 0;
                 }
             }

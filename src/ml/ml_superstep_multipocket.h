@@ -1417,6 +1417,7 @@ static void cf_fatal_recovery_stop(const char *ctx_tag, const char *msg)
 }
 
 static bool cf_reconcile_closing_boundary_fluxes(void);
+static bool cf_reconcile_all_pending_or_fail(bool &refresh_failed);
 
 static inline bool cf_has_pending_bndry_reconcile(void)
 {
@@ -3654,13 +3655,13 @@ static void cf_before_discrete_event(int event_kind)
                                        "ml_superstep core-flow: incomplete hydro refresh before event boundary reconcile");
                 return;
             }
-            if(cf_reconcile_closing_boundary_fluxes()) {
-                if(!ss_refresh_forces_for_cf_reconcile()) {
-                    cf_fatal_recovery_stop("ml_superstep:cf_event_bndry_reconcile",
-                                           "ml_superstep core-flow: incomplete hydro refresh after event KDK reconcile");
-                    return;
-                }
-                (void)cf_reconcile_closing_boundary_fluxes();
+            bool refresh_failed = false;
+            if(!cf_reconcile_all_pending_or_fail(refresh_failed)) {
+                cf_fatal_recovery_stop("ml_superstep:cf_event_bndry_reconcile",
+                                       refresh_failed ?
+                                       "ml_superstep core-flow: incomplete hydro refresh after event KDK reconcile" :
+                                       "ml_superstep core-flow: unresolved closing boundary reconcile before event");
+                return;
             }
             g_cf_grav_rerun_needed = 0;
         }
@@ -4005,7 +4006,19 @@ static void cf_close_due_windows(void)
  * before re-checking (stopping fail-closed if even the recovered endpoint cannot close!). */
 static bool cf_reconcile_closing_boundary_fluxes(void)
 {
+    struct CfRecPlan {
+        bool   active = false;
+        double dv_com[3] = {0.0, 0.0, 0.0};
+        double s_u       = 1.0;
+        double u_min     = 1.0e-30;
+    };
+    CfRecPlan plans[ML_CF_MAX_POCKETS];
     bool need_force_rerun = false;
+
+    /* Phase 1: Evaluate ALL pending pockets against the current fresh hydro & face measurements
+     * WITHOUT settling any pocket yet! If any pocket fails and replaces its endpoint, NO other
+     * pocket settles against the discarded neighbor endpoint; all pending pockets stay armed and
+     * re-evaluate together after the caller refreshes native gravity + hydro + face measurements. */
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.pending_bndry_reconcile) {continue;}
@@ -4038,7 +4051,6 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
                                        "ml_superstep core-flow: fatal closing boundary cohort coverage loss");
             }
         }
-        pc.pending_bndry_reconcile = false;
 
         /* Pass 1: total mass, COM velocity, and thermal slack at closing t_1 */
         double loc_m6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; /* M, M*v[3], U_slack, E_tot */
@@ -4059,6 +4071,7 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         }
         MPI_Allreduce(loc_m6, glob_m6, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         if(!(glob_m6[0] > 0.0)) {
+            pc.pending_bndry_reconcile = false;
             pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear(); continue;
         }
         const double vc1[3] = {glob_m6[1] / glob_m6[0], glob_m6[2] / glob_m6[0], glob_m6[3] / glob_m6[0]};
@@ -4193,6 +4206,7 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             if(!can_rec_all) {
                 cf_fatal_recovery_stop("ml_superstep:cf_bndry_reconcile",
                                        "ml_superstep core-flow: unclosable closing boundary energy flux");
+                pc.pending_bndry_reconcile = false;
                 pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear();
                 return false;
             }
@@ -4255,6 +4269,7 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             if(!r_ok) {
                 cf_fatal_recovery_stop("ml_superstep:cf_bndry_reconcile_kdk",
                                        "ml_superstep core-flow: boundary-shock KDK recovery failed or exceeded drift budget");
+                pc.pending_bndry_reconcile = false;
                 pc.rec_bndry_budget_idx = -1; pc.rec_bndry_pending_alpha = 0.0;
                 pc.rec_bndry_indices.clear(); pc.rec_bndry_keys.clear(); pc.rec_bndry_open_states.clear();
                 return false;
@@ -4288,19 +4303,33 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             continue;
         }
 
-        /* Exact unclipped trapezoidal COM momentum & thermal energy closure (zero clipping!) */
-        const double s_u = (std::fabs(dE_rec) > 1.0e-14 * E_pock) ? (1.0 + dE_rec / u_slack) : 1.0;
+        /* Defer settlement until ALL pending pockets fit simultaneously (no pocket may settle against
+         * a discarded neighbor endpoint before the collective gravity+hydro+face refresh!). */
+        plans[r].active = true;
+        for(int d = 0; d < 3; d++) {plans[r].dv_com[d] = dv_com[d];}
+        plans[r].s_u    = (std::fabs(dE_rec) > 1.0e-14 * E_pock) ? (1.0 + dE_rec / u_slack) : 1.0;
+        plans[r].u_min  = u_min;
+    }
+
+    if(need_force_rerun) {return true;}
+
+    /* Phase 2: ALL pending pockets simultaneously fit against the final converged force/face state;
+     * apply exact unclipped trapezoidal COM momentum & thermal energy closure and settle budgets! */
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+        if(!plans[r].active) {continue;}
+        CfPocketCtx &pc = g_cf_pockets[r];
+        const CfRecPlan &pl = plans[r];
         bool modified_any = false;
         for(int i : pc.rec_bndry_indices) {
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
             for(int d = 0; d < 3; d++) {
-                if(std::isfinite(dv_com[d])) {P[i].Vel[d] += dv_com[d];}
+                if(std::isfinite(pl.dv_com[d])) {P[i].Vel[d] += pl.dv_com[d];}
             }
             if(P[i].Type == 0 && i < N_gas) {
                 for(int d = 0; d < 3; d++) {CellP[i].VelPred[d] = P[i].Vel[d];}
-                if(std::fabs(s_u - 1.0) > 1.0e-14) {
-                    const double ui = std::max(u_min, (double)CellP[i].InternalEnergy);
-                    const double un = std::max(u_min, u_min + s_u * (ui - u_min));
+                if(std::fabs(pl.s_u - 1.0) > 1.0e-14) {
+                    const double ui = std::max(pl.u_min, (double)CellP[i].InternalEnergy);
+                    const double un = std::max(pl.u_min, pl.u_min + pl.s_u * (ui - pl.u_min));
                     CellP[i].InternalEnergy     = un;
                     CellP[i].InternalEnergyPred = un;
                     refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
@@ -4311,13 +4340,27 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         if(modified_any) {gpu_particles_arena_invalidate();}
         /* Settle cohort drift budget ONCE for the final accepted (original or replacement) endpoint! */
         cf_charge_cohort_budget_once(pc.rec_bndry_budget_idx, pc.rec_bndry_pending_alpha);
+        pc.pending_bndry_reconcile = false;
         pc.rec_bndry_budget_idx    = -1;
         pc.rec_bndry_pending_alpha = 0.0;
         pc.rec_bndry_indices.clear();
         pc.rec_bndry_keys.clear();
         pc.rec_bndry_open_states.clear();
+        if(!pc.window_open && !ml_op_core_flow_has_active_calibration(r)) {
+            cf_disarm_face_track(r);
+        }
     }
-    return need_force_rerun;
+    return false;
+}
+
+static bool cf_reconcile_all_pending_or_fail(bool &refresh_failed)
+{
+    refresh_failed = false;
+    for(int rpass = 0; rpass <= ML_CF_MAX_POCKETS; rpass++) {
+        if(!cf_reconcile_closing_boundary_fluxes()) {return true;}
+        if(!ss_refresh_forces_for_cf_reconcile()) {refresh_failed = true; return false;}
+    }
+    return !cf_has_pending_bndry_reconcile();
 }
 
 /* Read-only snapshot staging helper: resolves pocket member keys across any layout change,

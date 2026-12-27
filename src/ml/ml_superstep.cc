@@ -5429,9 +5429,10 @@ bool ml_superstep_register_deploy_regions(MPI_Comm comm)
             MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, comm);
             if(need_any != 0) {
                 if(!ss_refresh_forces_for_cf_reconcile()) {return false;}
-                if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
-                    if(!ss_refresh_forces_for_cf_reconcile()) {return false;}
-                    (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
+                bool refresh_failed = false;
+                if(!ml_ss_mp_coord::cf_reconcile_all_pending_or_fail(refresh_failed)) {
+                    (void)refresh_failed;
+                    return false;
                 }
                 for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
                     ml_ss_mp_coord::cf_clear_pocket_flags(&ml_ss_mp_coord::g_cf_pockets[r],
@@ -10365,15 +10366,16 @@ void ml_superstep_before_closing_kick(void)
             return;
         }
         ss_capture_pre_cool_hydro_dtu();
-        if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
-            if(!ss_refresh_forces_for_cf_reconcile()) {
-                gizmo_request_controlled_stop(7897, "ml_superstep: incomplete CoreFlow hydro refresh after boundary reconcile",
-                                              __FILE__, __LINE__, __FUNCTION__);
-                gizmo_exit_bad_stop_if_requested("ml_superstep:cf_bndry_refresh");
-                endrun(7897);
-                return;
-            }
-            (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
+        bool refresh_failed = false;
+        if(!ml_ss_mp_coord::cf_reconcile_all_pending_or_fail(refresh_failed)) {
+            gizmo_request_controlled_stop(7897,
+                                          refresh_failed ?
+                                          "ml_superstep: incomplete CoreFlow hydro refresh after boundary reconcile" :
+                                          "ml_superstep: unresolved CoreFlow closing boundary reconcile",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:cf_bndry_refresh");
+            endrun(7897);
+            return;
         }
     }
 #endif
