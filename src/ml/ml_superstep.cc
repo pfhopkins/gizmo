@@ -14988,10 +14988,20 @@ void ml_superstep_finalize(void)
             }
             if(cf_win > 0 || cf_rej > 0 || ml_ss_mp_coord::g_cf_max_concurrent > 0 || max_cf_ovh_ms > 0.0) {
                 printf("ML_CF_MULTIPOCKET summary: mode=%d max_conc=%d cf_windows=%llu cf_committed=%llu "
-                       "cf_rejected=%llu cf_ev_bypass=%llu cf_ev_int=%llu cf_max_jump_bins=%d cf_overhead_maxrank_ms=%.2f\n",
+                       "cf_rejected=%llu cf_ev_bypass=%llu cf_ev_int=%llu cf_max_jump_bins=%d cf_overhead_maxrank_ms=%.2f "
+                       "veto=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
                        g_ss_ctx.mode, ml_ss_mp_coord::g_cf_max_concurrent,
-                       cf_win, cf_com, cf_rej, cf_evb, cf_evi, cf_max_j, max_cf_ovh_ms);
+                       cf_win, cf_com, cf_rej, cf_evb, cf_evi, cf_max_j, max_cf_ovh_ms,
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_veto[0],
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_veto[1],
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_veto[2],
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_veto[3],
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_veto[4],
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_veto[5],
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_veto[6],
+                       (unsigned long long)ml_ss_mp_coord::g_cf_disc_veto[7]);
             }
+            for(int q = 0; q < 8; q++) {ml_ss_mp_coord::g_cf_disc_veto[q] = 0ULL;}
             fflush(stdout);
         }
     } else if(ThisTask == 0 && glob_q3[2] != 0.0) {

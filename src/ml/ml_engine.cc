@@ -9524,7 +9524,7 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
         const int n_c_samples = 240;
 #else
-        const int n_c_samples = 20; /* lanes=1 on CPU: n_train=16 <= 16 teams -> step_rows=1 */
+        const int n_c_samples = 24; /* lanes=1 on CPU: N=24 -> n_hold=8, n_train=16 <= 16 teams -> step_rows=1 */
 #endif
         if(!ml_engine_stage_samples_host(ida, 0, rec.data(), keys.data(), nullptr, N, false) ||
            !ml_engine_stage_samples_host(idb, 0, rec.data(), keys.data(), nullptr, N, false) ||
