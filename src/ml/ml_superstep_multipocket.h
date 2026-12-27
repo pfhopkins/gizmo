@@ -1108,9 +1108,13 @@ static bool cf_ad_capture_snapshot(void *user_ctx, const MlParticleKey *keys, in
     }
     ml_state::ByteCounts bc{};
     if(!ml_state::required_bytes((size_t)n_local, n_gas, bc)) {return false;}
-    pc->snap_part_buf.resize(std::max<size_t>(1u, bc.particles));
-    pc->snap_cell_buf.resize(std::max<size_t>(1u, bc.cells));
-    pc->snap_val_ws.resize(std::max<size_t>(1u, bc.validation_entries));
+    try {
+        pc->snap_part_buf.resize(std::max<size_t>(1u, bc.particles));
+        pc->snap_cell_buf.resize(std::max<size_t>(1u, bc.cells));
+        pc->snap_val_ws.resize(std::max<size_t>(1u, bc.validation_entries));
+    } catch(...) {
+        return false;
+    }
     ml_state::OwnedArrays arr{P, (size_t)NumPart, CellP, (size_t)std::max(0, N_gas)};
     ml_state::Members mem{keys, pc->member_indices.data(), (size_t)n_local};
     ml_state::CaptureBuffers cb{pc->snap_part_buf.data(), pc->snap_part_buf.size(),
@@ -3931,25 +3935,50 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 /* Independent per-pocket collective discrete-event write-fence:
  * Iterates deterministically over r = 0..ML_CF_MAX_POCKETS-1; rolls back ONLY overlapping
  * pocket(s) while leaving all other open pockets completely undisturbed! */
-static inline bool cf_is_discrete_vel_writer(int i, int event_kind)
+/* Shared event-specific discrete writer predicate matching Primary ml_superstep.cc:10680-10715
+ * so non-writer active particles (e.g. gas cells during stellar feedback) NEVER spuriously drain
+ * an unrelated open CoreFlow pocket! */
+static inline bool cf_is_discrete_event_writer(int i, int event_kind)
 {
     if(event_kind == ML_SS_EVENT_MECH_FB)      {return (P[i].Type == 4);}
     if(event_kind == ML_SS_EVENT_SINK_SWALLOW) {return (P[i].Type == 5);}
+    if(event_kind == ML_SS_EVENT_LOCAL_FB) {
+#if defined(GALSF_FB_THERMAL) || defined(GALSF_RESOLVEDISM_RADPRESSURE) || \
+    (defined(GALSF_FB_FIRE_RT_LOCALRP) && (defined(SINGLE_STAR_SINK_DYNAMICS) || (GALSF_FB_FIRE_STELLAREVOLUTION > 2)))
+        if(P[i].Type == 4) {return true;}
+#elif defined(GALSF_FB_FIRE_RT_LOCALRP)
+        if(P[i].Type == 4) {
+            const double age_l = evaluate_stellar_age_Gyr(i);
+            if(std::isfinite(age_l) && age_l < 0.15) {return true;}
+        }
+#elif defined(GALSF_FB_FIRE_RT_HIIHEATING)
+        if(P[i].Type == 4) {
+            const double age_l = evaluate_stellar_age_Gyr(i);
+            if(std::isfinite(age_l) && age_l < 0.05) {return true;}
+        }
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+        if(P[i].Type == 5 && (double)P[i].Sink_Mdot > 0.0) {return true;}
+#endif
+        return false;
+    }
+    if(event_kind == ML_SS_EVENT_RT_INJECT) {
+#ifdef RT_SOURCES
+        return (P[i].Type != 0) && (((1 << P[i].Type) & (RT_SOURCES)) != 0);
+#else
+        return (P[i].Type == 4 || P[i].Type == 5);
+#endif
+    }
     if(event_kind == ML_SS_EVENT_STARFORM) {
 #ifdef GALSF
-        return (P[i].Type == 0 && i < N_gas && CellP[i].Sfr > 0);
+        return (P[i].Type == 0 && i < N_gas &&
+                ((double)CellP[i].Density * All.cf_a3inv >= 0.5 * (double)All.PhysDensThresh ||
+                 (double)CellP[i].Sfr > 0.0));
 #else
         return false;
 #endif
     }
-    if(event_kind == ML_SS_EVENT_LOCAL_FB) {
-        if(P[i].Type == 4) {return true;}
-#ifdef SINK_PHOTONMOMENTUM
-        if(P[i].Type == 5 && P[i].Sink_Mdot > 0) {return true;}
-#endif
-        return false;
-    }
-    return false;
+    return true; /* unrecognized event kind: conservatively assume writer */
 }
 
 static void cf_before_discrete_event(int event_kind)
@@ -3970,7 +3999,7 @@ static void cf_before_discrete_event(int event_kind)
             const size_t sphere_cap = std::max<size_t>(64u, (size_t)(NumPart / 16));
             for(int i : ActiveParticleList) {
                 if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
-                if(!cf_is_discrete_vel_writer(i, event_kind)) {continue;}
+                if(!cf_is_discrete_event_writer(i, event_kind)) {continue;}
                 if(g_cf_spatial_grid.pending_ev_spheres.size() >= sphere_cap) {
                     g_cf_spatial_grid.pending_ev_spheres.clear();
                     g_cf_spatial_grid.force_rebuild = true;
@@ -3992,7 +4021,29 @@ static void cf_before_discrete_event(int event_kind)
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.window_open) {continue;}
         int loc_ov = (event_kind == ML_SS_EVENT_SINK_SPAWN) ? 1 : 0;
-        if(!loc_ov) {
+        if(!loc_ov && event_kind == ML_SS_EVENT_STARFORM) {
+#ifdef GALSF
+            /* Match Primary ml_superstep.cc:10664: drain ONLY if a pocket gas member is near
+             * PhysDensThresh or has Sfr > 0 (or if GALSF_SUBGRID_WINDS can launch a wind into it). */
+            for(int idx : pc.member_indices) {
+                if(idx < 0 || idx >= N_gas || P[idx].Type != 0 || !(P[idx].Mass > 0.0)) {continue;}
+                if((double)CellP[idx].Density * All.cf_a3inv >= 0.5 * (double)All.PhysDensThresh ||
+                   (double)CellP[idx].Sfr > 0.0) {
+                    loc_ov = 1;
+                    break;
+                }
+            }
+#ifdef GALSF_SUBGRID_WINDS
+            if(!loc_ov) {
+                for(int i : ActiveParticleList) {
+                    if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0 && cf_is_discrete_event_writer(i, event_kind)) {
+                        loc_ov = 1; break;
+                    }
+                }
+            }
+#endif
+#endif
+        } else if(!loc_ov) {
             /* Build live drifted member envelope (immune to bulk COM drift along chord trajectories!) */
             const double dt_el = std::max(0.0, (double)((int64_t)All.Ti_Current - pc.open_ti_beg) * All.Timebase_interval);
             const double xc_now[3] = {
@@ -4013,6 +4064,7 @@ static void cf_before_discrete_event(int event_kind)
             MPI_Allreduce(&loc_r_env, &glob_r_env, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
             for(int i : ActiveParticleList) {
                 if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+                if(!cf_is_discrete_event_writer(i, event_kind)) {continue;}
                 if((size_t)i < pc.is_inflight.size() && pc.is_inflight[(size_t)i]) {loc_ov = 1; break;}
                 double pi[3];
                 cf_current_pos(i, pi);

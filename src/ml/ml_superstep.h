@@ -386,6 +386,7 @@ static inline constexpr double ss_grav_kernel_peak_ceiling(void)
 
 bool ml_superstep_is_window_open(void);
 bool ml_superstep_is_primary_window_open(void);
+void ml_superstep_set_drain_for_restart(bool drain);
 bool ml_superstep_has_cf_closing_at(int64_t ti_target);
 bool ml_superstep_is_inflight_member(int i);
 

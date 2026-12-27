@@ -912,6 +912,28 @@ void run(void)
         cpu_charge(CPU_KICKS, measure_time());
 #endif
         /* Check whether we need to interrupt the run */
+#ifdef ML_SUPERSTEP
+        if(ml_superstep_is_window_open())
+        {
+            int need_drain = 0;
+            if(ThisTask == 0)
+            {
+                static double t_last_drain_stopcheck = -1;
+                double t_now_d = MPI_Wtime();
+                if((t_last_drain_stopcheck < 0) || (t_now_d - t_last_drain_stopcheck >= STOP_FILE_CHECK_MIN_WALL_SECONDS))
+                {
+                    t_last_drain_stopcheck = t_now_d;
+                    char stopfname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
+                    snprintf(stopfname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%sstop", All.OutputDir);
+                    if(FILE *fd = fopen(stopfname, "r")) {fclose(fd); need_drain = 1;}
+                }
+                if(CPUThisRun > 0.85 * All.TimeLimitCPU) {need_drain = 1;}
+                if((CPUThisRun - All.TimeLastRestartFile) >= All.CpuTimeBetRestartFile) {need_drain = 1;}
+            }
+            MPI_Bcast(&need_drain, 1, MPI_INT, 0, MPI_COMM_WORLD);
+            if(need_drain) {ml_superstep_set_drain_for_restart(true);}
+        }
+#endif
         int stopflag = 0;
         if(ThisTask == 0
 #ifdef GRAVITY_DEEP_ORBIT
@@ -921,7 +943,7 @@ void run(void)
            && !ml_fewbody_is_window_open()
 #endif
 #ifdef ML_SUPERSTEP
-           && !ml_superstep_is_primary_window_open()
+           && !ml_superstep_is_window_open()
 #endif
            )
         {
@@ -995,6 +1017,9 @@ void run(void)
 #ifdef GRAVITY_FEWBODY_MULTIPLES
                && !ml_fewbody_is_window_open()
 #endif
+#ifdef ML_SUPERSTEP
+               && !ml_superstep_is_window_open()
+#endif
                )
             {
                 All.TimeLastRestartFile = CPUThisRun;
@@ -1024,6 +1049,9 @@ void run(void)
             restart(0);		/* write an occasional restart file */
             stopflag = 0;
             All.TimeLastRestartFile += report_time();
+#ifdef ML_SUPERSTEP
+            ml_superstep_set_drain_for_restart(false);
+#endif
         }
 
         report_memory_usage(&HighMark_run, "RUN");

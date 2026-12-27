@@ -858,6 +858,8 @@ static inline bool ss_coreflow_eligible(void)
     !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) && \
     !defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) && \
     !defined(KERNEL_CRK_FACES) && !defined(HYDRO_REGULAR_GRID) && \
+    !defined(HYDRO_SHIFTED_FACE_CENTROID) && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && \
+    !defined(HYDRO_LLOYD_STEERING_CHI) && \
     !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) && !defined(DM_FUZZY) && !defined(DM_SIDM)
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
@@ -5598,6 +5600,10 @@ void ml_superstep_pre_timestep_layout(void)
 #endif
 }
 
+#ifndef GIZMO_ML_STANDALONE_TEST
+static bool g_ss_drain_for_restart = false;
+#endif
+
 bool ml_superstep_is_window_open(void)
 {
     return (g_ss_ctx.window_open != 0) || (ml_ss_mp_coord::g_cf_open_count > 0);
@@ -5606,6 +5612,15 @@ bool ml_superstep_is_window_open(void)
 bool ml_superstep_is_primary_window_open(void)
 {
     return (g_ss_ctx.window_open != 0);
+}
+
+void ml_superstep_set_drain_for_restart(bool drain)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    g_ss_drain_for_restart = drain;
+#else
+    (void)drain;
+#endif
 }
 
 bool ml_superstep_has_cf_closing_at(int64_t ti_target)
@@ -8692,13 +8707,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         g_ss_ctx.last_ext_core_acc.assign((size_t)NumPart * 3u, 0.0);
     }
     };
-    try_open_primary_orbital();
+    if(!g_ss_drain_for_restart) {
+        try_open_primary_orbital();
+    }
     } /* !g_ss_ctx.window_open */
 
     /* Concurrent geometry-agnostic 3D core-flow spatial-grid sync & multi-pocket discovery
      * (shared ss_coreflow_eligible() predicate: !PMGRID, NUMDIMS==3, pot_kind==0, non-comoving). */
     if(ss_coreflow_eligible()) {
-        if(ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
+        if(!g_ss_drain_for_restart && ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
             /* Discovery owns the single per-step spatial-grid sync. */
             ml_ss_mp_coord::cf_discover_and_step_pockets(
                 g_ss_ctx.mode, act_bin_by_p.data(), n_act,

@@ -99,9 +99,6 @@ struct HydroForceActiveData
     unsigned char FluidType;  /* packed P[i].FluidType — for same_lagrangian_fluid_id() */
 #endif
 #ifdef ML_SUPERSTEP
-    uint64_t ml_id;
-    uint64_t ml_child;
-    uint64_t ml_gen;
     uint32_t ml_cf_pocket_mask; /* bitmask of armed CoreFlow face-tracked pockets containing this active cell */
 #endif
 };
@@ -274,11 +271,8 @@ struct HydroForceSpec
 #ifdef ML_SUPERSTEP
         active.ml_cf_pocket_mask = 0u;
         if(ctx.ml_crosscut.cf_n_pockets > 0) {
-            active.ml_id             = (uint64_t)kp[i].ID;
-            active.ml_child          = (uint64_t)kp[i].ID_child_number;
-            active.ml_gen            = (uint64_t)kp[i].ID_generation;
-            active.ml_cf_pocket_mask = ml_ss_cf_active_pocket_mask(ctx.ml_crosscut,
-                                                                   active.ml_id, active.ml_child, active.ml_gen);
+            active.ml_cf_pocket_mask = ml_ss_cf_active_pocket_mask(
+                ctx.ml_crosscut, (uint64_t)kp[i].ID, (uint64_t)kp[i].ID_child_number, (uint64_t)kp[i].ID_generation);
         }
 #endif
 

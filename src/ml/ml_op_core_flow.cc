@@ -26,6 +26,7 @@
 #if !defined(HYDRO_SPH) && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY) && \
     (!defined(EOS_GENERAL) || (defined(COOL_MOLECFRAC_NONEQM) && !defined(EOS_ELASTIC) && !defined(EOS_TILLOTSON) && !defined(EOS_HELMHOLTZ) && !defined(EOS_ANEOS)))
 #include "../hydro/hydro_structs.h"
+#include "../hydro/reconstruct_face_states.h"
 #include "../hydro/reimann.h"
 #if (defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_MESHLESS_FINITE_VOLUME)) && \
     !defined(KERNEL_CRK_FACES) && !defined(EOS_ELASTIC) && !defined(HYDRO_REGULAR_GRID)
@@ -405,8 +406,10 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
         rv.R.u = uj_cell; rv.R.cs = csj_cell;
 #endif
     } else {
-        rv.L.rho = ri_f_eff; rv.L.p = Pi_f_eff; rv.L.v = Vec3<double>{vL_rel_x, vL_rel_y, vL_rel_z};
-        rv.R.rho = rj_f_eff; rv.R.p = Pj_f_eff; rv.R.v = Vec3<double>{vR_rel_x, vR_rel_y, vR_rel_z};
+        /* Caller already reconstructed (ri_f, rj_f, Pi_f, Pj_f, vL_rel, vR_rel) via native
+         * reconstruct_face_states() on volume-corrected states when applicable! */
+        rv.L.rho = ri_f; rv.L.p = Pi_f; rv.L.v = Vec3<double>{vL_rel_x, vL_rel_y, vL_rel_z};
+        rv.R.rho = rj_f; rv.R.p = Pj_f; rv.R.v = Vec3<double>{vR_rel_x, vR_rel_y, vR_rel_z};
 #ifdef EOS_GENERAL
         rv.L.u = ui_f; rv.L.cs = csi_f;
         rv.R.u = uj_f; rv.R.cs = csj_f;
@@ -1876,25 +1879,63 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
 #endif
                                     const double gj  = (mj.gamma_eos > 1.0) ? mj.gamma_eos : gam;
                                     const double Pj  = (gj - 1.0) * rj * d_u(j);
-                                    /* 2nd-order piecewise-linear MUSCL face reconstruction at x_f = 0.5*(x_i+x_j) */
-                                    const double fx = 0.5 * dx_h, fy = 0.5 * dy_h, fz = 0.5 * dz_h;
-                                    const double ri_f = ml_cf_clamp(ri + (d_mfm_grad(i,0)*fx + d_mfm_grad(i,1)*fy + d_mfm_grad(i,2)*fz), 0.25*ri, 4.0*ri);
-                                    const double Pi_f = ml_cf_clamp(Pi + (d_mfm_grad(i,3)*fx + d_mfm_grad(i,4)*fy + d_mfm_grad(i,5)*fz), 0.25*Pi, 4.0*Pi);
-                                    const double rj_f = ml_cf_clamp(rj - (d_mfm_grad(j,0)*fx + d_mfm_grad(j,1)*fy + d_mfm_grad(j,2)*fz), 0.25*rj, 4.0*rj);
-                                    const double Pj_f = ml_cf_clamp(Pj - (d_mfm_grad(j,3)*fx + d_mfm_grad(j,4)*fy + d_mfm_grad(j,5)*fz), 0.25*Pj, 4.0*Pj);
+                                    const double csj_c = sqrt(gj * Pj / ml_cf_fmax(1.0e-30, rj));
                                     const double dv_cx = d_vel(j, 0) - vxi, dv_cy = d_vel(j, 1) - vyi, dv_cz = d_vel(j, 2) - vzi;
-                                    const double vL_rx = -0.5*dv_cx + (d_mfm_grad(i,6)*fx  + d_mfm_grad(i,7)*fy  + d_mfm_grad(i,8)*fz);
-                                    const double vL_ry = -0.5*dv_cy + (d_mfm_grad(i,9)*fx  + d_mfm_grad(i,10)*fy + d_mfm_grad(i,11)*fz);
-                                    const double vL_rz = -0.5*dv_cz + (d_mfm_grad(i,12)*fx + d_mfm_grad(i,13)*fy + d_mfm_grad(i,14)*fz);
-                                    const double vR_rx =  0.5*dv_cx - (d_mfm_grad(j,6)*fx  + d_mfm_grad(j,7)*fy  + d_mfm_grad(j,8)*fz);
-                                    const double vR_ry =  0.5*dv_cy - (d_mfm_grad(j,9)*fx  + d_mfm_grad(j,10)*fy + d_mfm_grad(j,11)*fz);
-                                    const double vR_rz =  0.5*dv_cz - (d_mfm_grad(j,12)*fx + d_mfm_grad(j,13)*fy + d_mfm_grad(j,14)*fz);
+                                    const double vdotr2_phys = (dv_cx * dx_h + dv_cy * dy_h + dv_cz * dz_h) / r;
+                                    const double leak_vs_tol = 0.5 * (d_mfm_B(i, 8) + d_mfm_B(j, 8));
+                                    /* Shared native MFM pairwise slope-limited face reconstruction at x_f = 0.5*(x_i+x_j)
+                                     * matching hydro_core_meshless_functions.h:667-805 bit-for-bit! */
+                                    const double fx = 0.5 * dx_h, fy = 0.5 * dy_h, fz = 0.5 * dz_h;
+                                    double ri_f = ri, rj_f = rj, Pi_f = Pi, Pj_f = Pj;
+                                    double vL_rx = -0.5*dv_cx, vL_ry = -0.5*dv_cy, vL_rz = -0.5*dv_cz;
+                                    double vR_rx =  0.5*dv_cx, vR_ry =  0.5*dv_cy, vR_rz =  0.5*dv_cz;
+#ifdef ML_CF_USE_NATIVE_RIEMANN
+                                    int recon_mode = (leak_vs_tol > 1.0) ? 0 : 1;
+#if defined(GALSF) || defined(COOLING)
+                                    if(fabs(vdotr2_phys) * UNIT_VEL_IN_KMS > 1000.0) {recon_mode = 0;}
+#endif
+#if defined(HYDRO_FACE_VOLUME_RECONSTRUCTION_CORRECTION)
+                                    if(vi_corr * vj_corr < 0.999) {recon_mode = 0;}
+                                    const double ri_rc = ri * vi_corr, Pi_rc = Pi * vi_corr;
+                                    const double rj_rc = rj * vj_corr, Pj_rc = Pj * vj_corr;
+#else
+                                    const double ri_rc = ri, Pi_rc = Pi;
+                                    const double rj_rc = rj, Pj_rc = Pj;
+#endif
+                                    double dist_i[3] = { fx,  fy,  fz};
+                                    double dist_j[3] = {-fx, -fy, -fz};
+                                    MyFloat gr_i[3] = {(MyFloat)d_mfm_grad(i,0), (MyFloat)d_mfm_grad(i,1), (MyFloat)d_mfm_grad(i,2)};
+                                    MyFloat gr_j[3] = {(MyFloat)d_mfm_grad(j,0), (MyFloat)d_mfm_grad(j,1), (MyFloat)d_mfm_grad(j,2)};
+                                    MyFloat gp_i[3] = {(MyFloat)d_mfm_grad(i,3), (MyFloat)d_mfm_grad(i,4), (MyFloat)d_mfm_grad(i,5)};
+                                    MyFloat gp_j[3] = {(MyFloat)d_mfm_grad(j,3), (MyFloat)d_mfm_grad(j,4), (MyFloat)d_mfm_grad(j,5)};
+                                    MyFloat gvxi[3] = {(MyFloat)d_mfm_grad(i,6), (MyFloat)d_mfm_grad(i,7), (MyFloat)d_mfm_grad(i,8)};
+                                    MyFloat gvxj[3] = {(MyFloat)d_mfm_grad(j,6), (MyFloat)d_mfm_grad(j,7), (MyFloat)d_mfm_grad(j,8)};
+                                    MyFloat gvyi[3] = {(MyFloat)d_mfm_grad(i,9), (MyFloat)d_mfm_grad(i,10),(MyFloat)d_mfm_grad(i,11)};
+                                    MyFloat gvyj[3] = {(MyFloat)d_mfm_grad(j,9), (MyFloat)d_mfm_grad(j,10),(MyFloat)d_mfm_grad(j,11)};
+                                    MyFloat gvzi[3] = {(MyFloat)d_mfm_grad(i,12),(MyFloat)d_mfm_grad(i,13),(MyFloat)d_mfm_grad(i,14)};
+                                    MyFloat gvzj[3] = {(MyFloat)d_mfm_grad(j,12),(MyFloat)d_mfm_grad(j,13),(MyFloat)d_mfm_grad(j,14)};
+                                    /* reconstruct_face_states writes cell i into *Q_R and cell j into *Q_L */
+                                    reconstruct_face_states(ri_rc, gr_i, rj_rc, gr_j, dist_i, dist_j, &rj_f, &ri_f, recon_mode);
+                                    reconstruct_face_states(Pi_rc, gp_i, Pj_rc, gp_j, dist_i, dist_j, &Pj_f, &Pi_f, recon_mode);
+                                    reconstruct_face_states(-0.5*dv_cx, gvxi, 0.5*dv_cx, gvxj, dist_i, dist_j, &vR_rx, &vL_rx, recon_mode);
+                                    reconstruct_face_states(-0.5*dv_cy, gvyi, 0.5*dv_cy, gvyj, dist_i, dist_j, &vR_ry, &vL_ry, recon_mode);
+                                    reconstruct_face_states(-0.5*dv_cz, gvzi, 0.5*dv_cz, gvzj, dist_i, dist_j, &vR_rz, &vL_rz, recon_mode);
+#else
+                                    ri_f  = ml_cf_clamp(ri + (d_mfm_grad(i,0)*fx + d_mfm_grad(i,1)*fy + d_mfm_grad(i,2)*fz), 0.25*ri, 4.0*ri);
+                                    Pi_f  = ml_cf_clamp(Pi + (d_mfm_grad(i,3)*fx + d_mfm_grad(i,4)*fy + d_mfm_grad(i,5)*fz), 0.25*Pi, 4.0*Pi);
+                                    rj_f  = ml_cf_clamp(rj - (d_mfm_grad(j,0)*fx + d_mfm_grad(j,1)*fy + d_mfm_grad(j,2)*fz), 0.25*rj, 4.0*rj);
+                                    Pj_f  = ml_cf_clamp(Pj - (d_mfm_grad(j,3)*fx + d_mfm_grad(j,4)*fy + d_mfm_grad(j,5)*fz), 0.25*Pj, 4.0*Pj);
+                                    vL_rx = -0.5*dv_cx + (d_mfm_grad(i,6)*fx  + d_mfm_grad(i,7)*fy  + d_mfm_grad(i,8)*fz);
+                                    vL_ry = -0.5*dv_cy + (d_mfm_grad(i,9)*fx  + d_mfm_grad(i,10)*fy + d_mfm_grad(i,11)*fz);
+                                    vL_rz = -0.5*dv_cz + (d_mfm_grad(i,12)*fx + d_mfm_grad(i,13)*fy + d_mfm_grad(i,14)*fz);
+                                    vR_rx =  0.5*dv_cx - (d_mfm_grad(j,6)*fx  + d_mfm_grad(j,7)*fy  + d_mfm_grad(j,8)*fz);
+                                    vR_ry =  0.5*dv_cy - (d_mfm_grad(j,9)*fx  + d_mfm_grad(j,10)*fy + d_mfm_grad(j,11)*fz);
+                                    vR_rz =  0.5*dv_cz - (d_mfm_grad(j,12)*fx + d_mfm_grad(j,13)*fy + d_mfm_grad(j,14)*fz);
+#endif
                                     const double csi_f = sqrt(gi * Pi_f / ml_cf_fmax(1.0e-30, ri_f));
                                     const double csj_f = sqrt(gj * Pj_f / ml_cf_fmax(1.0e-30, rj_f));
                                     const double ui_f  = Pi_f / ml_cf_fmax(1.0e-30, (gi - 1.0) * ri_f);
                                     const double uj_f  = Pj_f / ml_cf_fmax(1.0e-30, (gj - 1.0) * rj_f);
-                                    const double csj_c = sqrt(gj * Pj / ml_cf_fmax(1.0e-30, rj));
-                                    const double vdotr2_phys = (dv_cx * dx_h + dv_cy * dy_h + dv_cz * dz_h) / r;
                                     /* Enforce evolving native MFM Courant limit (timestep_functions.h:1442):
                                      * if mid-window shock/collapse shrinks psize or boosts vsig past CFL, flag failure
                                      * so the caller automatically doubles substeps (2x -> 4x) or rejects cleanly! */
@@ -1905,7 +1946,6 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                     }
                                     const double dwkV2_i = dwk_i * Vi * Vi * drk_i;
                                     const double dwkV2_j = dwk_j * Vj * Vj * d_mfm_B(j, 9);
-                                    const double leak_vs_tol = 0.5 * (d_mfm_B(i, 8) + d_mfm_B(j, 8));
                                     double ax_p = 0.0, ay_p = 0.0, az_p = 0.0, du_p = 0.0, dlnr_p = 0.0;
                                     if(!ml_cf_mfm_hllc_pair_dev(Ax, Ay, Az,
                                                                 dv_cx, dv_cy, dv_cz,
