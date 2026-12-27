@@ -562,12 +562,9 @@ struct DomainLastKMap {
 struct DomainSubBandMap {
     signed char map[TIMEBINS];
     KOKKOS_INLINE_FUNCTION int lookup(int bin, int nsub) const {
-        if(nsub <= 0) {return -1;}
-        if(bin >= 0 && bin < TIMEBINS) {
-            const int b = (int) map[bin];
-            return (b >= 0 && b < nsub) ? b : -1;
-        }
-        return (bin < 0) ? (nsub - 1) : -1;
+        if(nsub <= 0 || bin < 0 || bin >= TIMEBINS) {return -1;}
+        const int b = (int) map[bin];
+        return (b >= 0 && b < nsub) ? b : -1;
     }
 };
 
