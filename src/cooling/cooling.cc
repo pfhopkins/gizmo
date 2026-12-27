@@ -8942,6 +8942,7 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
         if(net_cool_rate_out || dlnL_dlnT_out) {
             double ne_r = ne_g;
             const double L0 = GetNetCoolingRate(u0, rho_phys, ne_g, &ne_r, 0, &p_tmp, &c_tmp);
+            if(!u_out && ne_out) {ne_out[k] = isfinite(ne_r) ? ne_r : ne_g;}
             if(net_cool_rate_out) {net_cool_rate_out[k] = isfinite(L0) ? L0 : 0.0;}
             if(dlnL_dlnT_out) {
                 double slope = 2.0; /* stable default when not net cooling */

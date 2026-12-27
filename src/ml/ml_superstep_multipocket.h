@@ -2735,34 +2735,38 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 struct KHash {
                     size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
                 };
-                std::unordered_map<MlParticleKey, size_t, KHash> open_map;
-                open_map.reserve(open_src.size() * 2u + 8u);
-                for(size_t k = 0; k < open_src.size(); k++) {open_map[open_src[k].key] = k;}
-                std::vector<int> g_pos, g_idx;
-                std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
-                for(size_t k = 0; k < end_loc.size(); k++) {
-                    if(!end_loc[k].is_gas) {continue;}
-                    auto it = open_map.find(end_loc[k].key);
-                    if(it == open_map.end()) {continue;}
-                    const MlCfMemberState &s0 = open_src[it->second];
-                    const double dtk_k = ml_cf_eval_dt_kick(s0, v_sc_cal, dt_actual);
-                    g_pos.push_back((int)k);
-                    g_idx.push_back(end_pidx[k]);
-                    u0_v.push_back(s0.u);
-                    ua_v.push_back(ml_cf_thermal_baseline(s0.u, s0.dtu_hyd, dtk_k, (double)All.MinEgySpec));
-                    rho0_v.push_back(s0.rho);
-                    ne0_v.push_back(s0.ne);
-                }
-                if(!g_idx.empty()) {
-                    std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
-                    if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
-                                                       u0_v.data(), ua_v.data(), dt_actual, CF_GAS_GAMMA,
-                                                       u1_v.data(), dc_v.data(), ne_v.data(),
-                                                       rho0_v.data(), ne0_v.data())) {
-                        for(size_t g = 0; g < g_idx.size(); g++) {cal_ub[(size_t)g_pos[g]] = u1_v[g];}
-                    } else {
-                        cal_cool_ok_loc = 0;
+                try {
+                    std::unordered_map<MlParticleKey, size_t, KHash> open_map;
+                    open_map.reserve(open_src.size() * 2u + 8u);
+                    for(size_t k = 0; k < open_src.size(); k++) {open_map[open_src[k].key] = k;}
+                    std::vector<int> g_pos, g_idx;
+                    std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
+                    for(size_t k = 0; k < end_loc.size(); k++) {
+                        if(!end_loc[k].is_gas) {continue;}
+                        auto it = open_map.find(end_loc[k].key);
+                        if(it == open_map.end()) {continue;}
+                        const MlCfMemberState &s0 = open_src[it->second];
+                        const double dtk_k = ml_cf_eval_dt_kick(s0, v_sc_cal, dt_actual);
+                        g_pos.push_back((int)k);
+                        g_idx.push_back(end_pidx[k]);
+                        u0_v.push_back(s0.u);
+                        ua_v.push_back(ml_cf_thermal_baseline(s0.u, s0.dtu_hyd, dtk_k, (double)All.MinEgySpec));
+                        rho0_v.push_back(s0.rho);
+                        ne0_v.push_back(s0.ne);
                     }
+                    if(!g_idx.empty()) {
+                        std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
+                        if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
+                                                           u0_v.data(), ua_v.data(), dt_actual, CF_GAS_GAMMA,
+                                                           u1_v.data(), dc_v.data(), ne_v.data(),
+                                                           rho0_v.data(), ne0_v.data())) {
+                            for(size_t g = 0; g < g_idx.size(); g++) {cal_ub[(size_t)g_pos[g]] = u1_v[g];}
+                        } else {
+                            cal_cool_ok_loc = 0;
+                        }
+                    }
+                } catch(...) {
+                    cal_cool_ok_loc = 0;
                 }
             }
 #endif
@@ -3488,34 +3492,38 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             int loc_ok = 1;
 #if defined(COOLING) && !defined(RADTRANSFER)
             if(pm.has_gas) {
-                std::vector<int> g_idx, g_pos;
-                std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
-                for(size_t k = 0; k < loc_idx.size(); k++) {
-                    if(loc_states[k].is_gas) {
-                        const double dtk_k = ml_cf_eval_dt_kick(loc_states[k], v_sc_prop, dt_eval);
-                        g_pos.push_back((int)k);
-                        g_idx.push_back(loc_idx[k]);
-                        u0_v.push_back(loc_states[k].u);
-                        ua_v.push_back(ml_cf_thermal_baseline(loc_states[k].u, loc_states[k].dtu_hyd,
-                                                              dtk_k, (double)All.MinEgySpec));
-                        rho0_v.push_back(loc_states[k].rho);
-                        ne0_v.push_back(loc_states[k].ne);
-                    }
-                }
-                if(!g_idx.empty()) {
-                    std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
-                    if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
-                                                       u0_v.data(), ua_v.data(), dt_eval, CF_GAS_GAMMA,
-                                                       u1_v.data(), dc_v.data(), ne_v.data(),
-                                                       rho0_v.data(), ne0_v.data())) {
-                        for(size_t g = 0; g < g_idx.size(); g++) {
-                            loc_ub[(size_t)g_pos[g]]  = u1_v[g];
-                            loc_duc[(size_t)g_pos[g]] = dc_v[g];
-                            loc_ne[(size_t)g_pos[g]]  = ne_v[g];
+                try {
+                    std::vector<int> g_idx, g_pos;
+                    std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
+                    for(size_t k = 0; k < loc_idx.size(); k++) {
+                        if(loc_states[k].is_gas) {
+                            const double dtk_k = ml_cf_eval_dt_kick(loc_states[k], v_sc_prop, dt_eval);
+                            g_pos.push_back((int)k);
+                            g_idx.push_back(loc_idx[k]);
+                            u0_v.push_back(loc_states[k].u);
+                            ua_v.push_back(ml_cf_thermal_baseline(loc_states[k].u, loc_states[k].dtu_hyd,
+                                                                  dtk_k, (double)All.MinEgySpec));
+                            rho0_v.push_back(loc_states[k].rho);
+                            ne0_v.push_back(loc_states[k].ne);
                         }
-                    } else {
-                        loc_ok = 0;
                     }
+                    if(!g_idx.empty()) {
+                        std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
+                        if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
+                                                           u0_v.data(), ua_v.data(), dt_eval, CF_GAS_GAMMA,
+                                                           u1_v.data(), dc_v.data(), ne_v.data(),
+                                                           rho0_v.data(), ne0_v.data())) {
+                            for(size_t g = 0; g < g_idx.size(); g++) {
+                                loc_ub[(size_t)g_pos[g]]  = u1_v[g];
+                                loc_duc[(size_t)g_pos[g]] = dc_v[g];
+                                loc_ne[(size_t)g_pos[g]]  = ne_v[g];
+                            }
+                        } else {
+                            loc_ok = 0;
+                        }
+                    }
+                } catch(...) {
+                    loc_ok = 0;
                 }
             }
 #else

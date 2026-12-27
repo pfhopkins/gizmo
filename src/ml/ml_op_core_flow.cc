@@ -1392,25 +1392,43 @@ static bool ml_cf_gather_members_sorted(MPI_Comm comm,
 }
 
 #if (defined(COOLING) && !defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)) || defined(ML_ENGINE_ENABLE_SELF_TESTS)
-/* Shared SSOT positivity-preserving, L-stable 2nd-order log-Richardson implicit cooling combiner:
- * Given 1 full backward-Euler step u1 = B(u_old, dt) and 2 half steps u2 = B(B(u_old, dt/2), dt/2),
- * cancels the O(dt^2) local truncation error via u_R = u2^2 / u1 = exp(2*ln(u2) - ln(u1)), achieving
- * O(dt^2) global convergence while staying strictly positive and L-stable as dt / t_cool -> inf. */
-static inline double ml_cf_richardson_log_combine(double u_old, double u1_in, double u2_in, double u_min)
+/* Shared SSOT positivity-preserving, equilibrium-safe 2nd-order log-Richardson implicit cooling helpers:
+ *   1. ml_cf_richardson_log_candidate(): computes u_R = u2^2 / u1 = exp(2*ln(u2) - ln(u1)) from
+ *      1 full backward-Euler step u1 = B(u_old, dt) and 2 half steps u2 = B(B(u_old, dt/2), dt/2).
+ *   2. ml_cf_richardson_accept_noncrossing(): verifies the native net rate du_dt_cand at u_cand
+ *      has NOT reversed sign relative to (u2 - u_old) (rejecting any stiff equilibrium crossing
+ *      such as du/dt=-lambda*(u-u_eq) at lambda*dt=10 by falling back cleanly to u2!). */
+static inline double ml_cf_richardson_log_candidate(double u_old, double u1_in, double u2_in, double u_min)
 {
     const double u1 = std::max(u_min, u1_in);
     const double u2 = std::max(u_min, u2_in);
-    double u_new = u2;
+    double u_cand = u2;
     if(u1 > 1.01 * u_min && u2 > 1.01 * u_min && (u2 - u_old) * (u1 - u_old) > 0.0) {
         const double lrat = std::log(u2 / u1);
         if(std::isfinite(lrat) && std::fabs(lrat) <= 0.5) {
             const double u_rich = u2 * (u2 / u1);
             if(std::isfinite(u_rich) && u_rich > 0.0) {
-                u_new = std::max(u_min, u_rich);
+                u_cand = std::max(u_min, u_rich);
             }
         }
     }
-    return u_new;
+    return u_cand;
+}
+
+static inline double ml_cf_richardson_accept_noncrossing(double u_old, double u2_in, double u_cand_in,
+                                                         double du_dt_cand, double u_min,
+                                                         bool *accepted_extrap_out = nullptr)
+{
+    const double u2     = std::max(u_min, u2_in);
+    const double u_cand = std::max(u_min, u_cand_in);
+    const bool is_extrap = (u_cand != u2);
+    const bool crossed_eq = !std::isfinite(du_dt_cand) || ((u2 - u_old) * du_dt_cand < 0.0);
+    if(is_extrap && !crossed_eq) {
+        if(accepted_extrap_out) {*accepted_extrap_out = true;}
+        return u_cand;
+    }
+    if(accepted_extrap_out) {*accepted_extrap_out = false;}
+    return u2;
 }
 #endif
 
@@ -1481,6 +1499,7 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     std::vector<int>    cool_loc_k, cool_pidx, cool_si;
     std::vector<double> cool_ne, cool_u_in, cool_rho_in, cool_dt_in, cool_dt_half;
     std::vector<double> cool_u1, cool_ne1, cool_umid, cool_nemid, cool_u2, cool_ne2;
+    std::vector<double> cool_ucand, cool_rate_cand, cool_ne_cand;
     std::vector<double> cool_u_sync, cool_du_sync, cool_duc_acc;
     if(use_substep_cool) {
         int ca_loc = 1;
@@ -1508,6 +1527,9 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             cool_nemid.resize(nlg, 0.0);
             cool_u2.resize(nlg, 0.0);
             cool_ne2.resize(nlg, 0.0);
+            cool_ucand.resize(nlg, 0.0);
+            cool_rate_cand.resize(nlg, 0.0);
+            cool_ne_cand.resize(nlg, 0.0);
         } catch(...) {
             ca_loc = 0;
         }
@@ -2184,6 +2206,20 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                             cool_u2.data(), cool_ne2.data(),
                                             nullptr, nullptr, nullptr)) {
                 c_ok_loc = 0;
+            } else {
+                /* Verify each extrapolated candidate against native GetNetCoolingRate at the same
+                 * density (rejecting any stiff equilibrium crossing) and refresh Ne at u_cand! */
+                for(int g = 0; g < nlg; g++) {
+                    cool_ucand[(size_t)g] = ml_cf_richardson_log_candidate(
+                        cool_u_in[(size_t)g], cool_u1[(size_t)g], cool_u2[(size_t)g], u_min);
+                }
+                if(!ml_cooling_eval_exact_batch(nlg, cool_pidx.data(),
+                                                cool_ucand.data(), cool_rho_in.data(),
+                                                nullptr, cool_ne2.data(),
+                                                nullptr, cool_ne_cand.data(),
+                                                cool_rate_cand.data(), nullptr, nullptr)) {
+                    c_ok_loc = 0;
+                }
             }
         }
         int c_ok_all = c_ok_loc;
@@ -2196,11 +2232,15 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
         for(int g = 0; g < nlg; g++) {
             const int si = cool_si[(size_t)g];
             const double u_old = cool_u_in[(size_t)g];
-            const double u_new = ml_cf_richardson_log_combine(u_old, cool_u1[(size_t)g], cool_u2[(size_t)g], u_min);
+            bool acc_extrap = false;
+            /* GetNetCoolingRate returns +(cooling - heating) = -du/dt, so du_dt_cand = -rate. */
+            const double u_new = ml_cf_richardson_accept_noncrossing(
+                u_old, cool_u2[(size_t)g], cool_ucand[(size_t)g],
+                -cool_rate_cand[(size_t)g], u_min, &acc_extrap);
             const double du_g = u_new - u_old;
             cool_u_sync[(size_t)si]  = u_new;
             cool_du_sync[(size_t)si] = du_g;
-            cool_ne[(size_t)g]       = cool_ne2[(size_t)g];
+            cool_ne[(size_t)g]       = acc_extrap ? cool_ne_cand[(size_t)g] : cool_ne2[(size_t)g];
         }
         if(comm != MPI_COMM_NULL && n_ranks > 1) {
             MPI_Allreduce(MPI_IN_PLACE, cool_u_sync.data(),  n_all, MPI_DOUBLE, MPI_SUM, comm);
@@ -4715,11 +4755,16 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 if(got_lease) {(void)ml_engine_release_lease_raw(l_k, &fg_e);}
             }
 
-            /* 7. Second-order convergence check for log-Richardson implicit cooling combiner:
-             *    Solve stiff nonlinear radiative cooling du/dt = -2.0 * (u^1.5 - 0.1^1.5) over T=0.4
-             *    using a 1st-order Backward-Euler oracle (matching DoCooling) + ml_cf_richardson_log_combine.
-             *    Halving dt (N=8 -> N=16) must drop error against N=512 reference by >= 3.5x (O(dt^2))! */
+            /* 7. Second-order convergence + stiff equilibrium-crossing guard for log-Richardson cooling:
+             *    (a) Smooth nonlinear cooling du/dt = -2.0 * (u^1.5 - 0.1^1.5) over T=0.4:
+             *        halving dt (N=8 -> N=16) must drop error against N=512 reference by >= 3.5x (O(dt^2)).
+             *    (b) Stiff equilibrium-crossing regression: du/dt = -lambda*(u - 1), u0=2, lambda*dt=10
+             *        (u1=12/11, u2=37/36 -> raw u2^2/u1=0.9683 < 1.0): rate-sign check MUST reject
+             *        crossing and return exact u2=37/36 > 1.0 (plus heating mirror u0=0.5 <= 1.0)! */
             {
+                auto cool_rate_nl = [](double u) -> double {
+                    return -2.0 * (std::pow(std::max(1.0e-6, u), 1.5) - std::pow(0.1, 1.5));
+                };
                 auto be_cool_step = [](double u0, double dt) -> double {
                     const double u_eq = 0.1, k_c = 2.0, eq15 = std::pow(u_eq, 1.5);
                     double u = u0;
@@ -4734,10 +4779,11 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                     const double dt = 0.4 / (double)n_steps;
                     double u = 1.0;
                     for(int s = 0; s < n_steps; s++) {
-                        const double u1 = be_cool_step(u, dt);
-                        const double um = be_cool_step(u, 0.5 * dt);
-                        const double u2 = be_cool_step(um, 0.5 * dt);
-                        u = ml_cf_richardson_log_combine(u, u1, u2, 1.0e-6);
+                        const double u1    = be_cool_step(u, dt);
+                        const double um    = be_cool_step(u, 0.5 * dt);
+                        const double u2    = be_cool_step(um, 0.5 * dt);
+                        const double ucand = ml_cf_richardson_log_candidate(u, u1, u2, 1.0e-6);
+                        u = ml_cf_richardson_accept_noncrossing(u, u2, ucand, cool_rate_nl(ucand), 1.0e-6);
                     }
                     return u;
                 };
@@ -4752,6 +4798,22 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 if(!std::isfinite(e8) || !std::isfinite(e16) || !(e16 > 0.0) ||
                    !(e8 / e16 >= 3.5) || !(e8 < 0.25 * e_be8)) {
                     ok = 0;
+                }
+                /* Stiff linear relaxation du/dt = -10*(u - 1) at dt=1 (lambda*dt=10): cooling & heating */
+                {
+                    const double u0 = 2.0, u1 = 12.0 / 11.0, u2 = 37.0 / 36.0;
+                    const double uc = ml_cf_richardson_log_candidate(u0, u1, u2, 1.0e-6);
+                    bool acc_c = true;
+                    const double uf = ml_cf_richardson_accept_noncrossing(u0, u2, uc, -10.0 * (uc - 1.0), 1.0e-6, &acc_c);
+                    if(acc_c || !(uf > 1.0) || std::fabs(uf - u2) > 1.0e-14) {ok = 0;}
+                }
+                {
+                    const double u0 = 0.5, u1 = (u0 + 10.0) / 11.0;
+                    const double um = (u0 + 5.0) / 6.0, u2 = (um + 5.0) / 6.0;
+                    const double uc = ml_cf_richardson_log_candidate(u0, u1, u2, 1.0e-6);
+                    bool acc_h = true;
+                    const double uf = ml_cf_richardson_accept_noncrossing(u0, u2, uc, -10.0 * (uc - 1.0), 1.0e-6, &acc_h);
+                    if(!(uf <= 1.0 + 1.0e-14) || (uc > 1.0 && acc_h)) {ok = 0;}
                 }
             }
         }
