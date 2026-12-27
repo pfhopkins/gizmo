@@ -757,8 +757,18 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
         hydro_reverse_require(n_motion >= 1 && n_motion <= nr, "hydro reverse motion count is invalid");
 
         hydro_reverse_reserve(wire.motion_rows, n_motion, "hydro_reverse_motion");
-        Kokkos::deep_copy(exec, wire.bad_flag, 0);
-        int *d_bad = wire.bad_flag.data();
+        constexpr bool pin_bad_dev_ok =
+            Kokkos::SpaceAccessibility<HydroReverseExec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+        int *d_bad = nullptr;
+        if constexpr (pin_bad_dev_ok) {
+            /* Safe to clear on host: previous commit fenced before returning. Plain store on device
+             * (portable over PCIe without system-scope atomics); every fault lane stores 1. */
+            wire.pin_bad_flag[0] = 0;
+            d_bad = wire.pin_bad_flag.data();
+        } else {
+            Kokkos::deep_copy(exec, wire.bad_flag, 0);
+            d_bad = wire.bad_flag.data();
+        }
         int *d_motion = wire.motion_rows.data();
         const HydroReverseRecord *pin_recs = wire.pin_recv_rec.data();
         const int *pin_owners = wire.pin_motion_rows.data();
@@ -774,7 +784,8 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
                 const int owner = pin_owners[u];
                 d_motion[u] = owner;
                 if(owner_p[owner].Type != 0) {
-                    Kokkos::atomic_store(d_bad, 1);
+                    if constexpr (pin_bad_dev_ok) {*d_bad = 1;}
+                    else {Kokkos::atomic_store(d_bad, 1);}
                     return;
                 }
                 int wake = owner_p[owner].wakeup;
@@ -802,12 +813,15 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
         particle_arena::device_end(commit);
         hydro_reverse_require(gizmo_gpu_check_launch_error("hydro_reverse_commit_small", n_motion) == 0,
                               "hydro reverse small owner commit launch failed");
-        Kokkos::deep_copy(exec, Kokkos::subview(wire.pin_bad_flag, std::make_pair(size_t(0), size_t(1))),
-                          HydroReverseSlice<int>(d_bad, 1));
+        if constexpr (!pin_bad_dev_ok) {
+            Kokkos::deep_copy(exec, Kokkos::subview(wire.pin_bad_flag, std::make_pair(size_t(0), size_t(1))),
+                              HydroReverseSlice<int>(d_bad, 1));
+        }
         gpu_step_sidx_raise_motion_device(d_motion, n_motion);
         bool bounds_drained = false;
         const bool raised = gpu_step_raise_tree_bounds(d_motion, n_motion, true, bounds_drained);
         if(!bounds_drained) {exec.fence("hydro reverse owner commit complete");}
+        gpu_sidx_drain_async_motion(/*already_fenced=*/true);
         hydro_reverse_require(gizmo_gpu_check_last_error("hydro_reverse_commit_small", n_motion, 0) == 0,
                               "hydro reverse small owner commit failed");
         hydro_reverse_require(wire.pin_bad_flag[0] == 0, "hydro reverse invalid owner type");
@@ -955,6 +969,7 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
         // known count its fence also drains the owner commit. Early returns
         // still need a drain before host fallback or reuse of receive storage.
         if(one_owner && !bounds_drained) {exec.fence("hydro reverse owner commit complete");}
+        gpu_sidx_drain_async_motion(/*already_fenced=*/bounds_drained || one_owner);
         if(!raised) {
             std::vector<int> owners(n_motion);
             hydro_reverse_require(gizmo_gpu_copy_from_device_staged(owners.data(), motion.list,
@@ -970,7 +985,9 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
     finish_diag();
 }
 
-void ghost_writeback_hydro_device_end(bool extract_wakeups) try
+void ghost_writeback_hydro_device_end(bool extract_wakeups,
+                                      void (*on_r1_posted)(void *),
+                                      void *on_r1_ctx) try
 {
     auto &wire = hydro_reverse;
     hydro_reverse_require(wire.active, "hydro reverse exchange was not opened");
@@ -1461,6 +1478,12 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
 #ifdef OTH_P0_SCOREBOARD
     st.t_post = (ThisTask == 0) ? MPI_Wtime() : 0.0;
 #endif
+    /* Overlap caller-provided GPU work (e.g. hydro_force_final_gpu on strictly disjoint
+     * field groups) with Round-1 MPI_Waitall once all peer Isend/Irecv calls are posted and
+     * no arena phase is open in this routine. */
+    if(on_r1_posted && n_req > 0 && !phase_open) {
+        on_r1_posted(on_r1_ctx);
+    }
     ghost_writeback_hydro_device_complete(st, &phase, &phase_open);
 } catch(...) {
     gizmo_fatal_hard_exit_reviewed(90009004, "hydro reverse device exchange failed",

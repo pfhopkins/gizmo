@@ -1864,10 +1864,59 @@ struct SidxRadixSortPool {
 };
 static SidxRadixSortPool g_sidx_radix_pool;
 
+/* Persistent state for stream-ordered async gpu_step_sidx_raise_motion_device().
+ * Eliminates blocking host Kokkos::parallel_reduce fences at kicks, wakeups, and
+ * hydro reverse commits while coalescing !walk BVH widens into ngl_build_impl.
+ * Freed in gpu_ngb_scratch_release(). */
+struct SidxAsyncMotionState {
+    int  *fault_d     = nullptr; /* [0]=nonfinite fault, [1]=tile widened while !walk */
+    int  *fault_pin   = nullptr; /* [0]=nonfinite fault, [1]=tile widened while !walk */
+    void *event       = nullptr;
+    bool  pending     = false;
+    bool  needs_widen = false;
+
+    bool ensure() {
+        if(gizmo_gpu_default_space_is_host()) {return false;}
+        constexpr bool pin_dev_ok =
+            Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+        if(!fault_pin) {
+            fault_pin = (int *)gizmo_gpu_alloc_pinned_host(2u * sizeof(int), "sidx_motion_fault_pin");
+            if(!fault_pin) {return false;}
+            fault_pin[0] = 0;
+            fault_pin[1] = 0;
+        }
+        if constexpr (!pin_dev_ok) {
+            if(!fault_d) {
+                fault_d = (int *)gizmo_gpu_alloc_device(2u * sizeof(int), "sidx_motion_fault_d");
+                if(!fault_d) {return false;}
+                Kokkos::deep_copy(Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(fault_d, 2), 0);
+            }
+        }
+        if(!event) {
+            event = gizmo_gpu_stream_event_create();
+            if(!event) {return false;}
+        }
+        return true;
+    }
+
+    void release() {
+        gpu_sidx_drain_async_motion(/*already_fenced=*/false);
+        needs_widen = false;
+        if(event) {gizmo_gpu_stream_event_destroy(event); event = nullptr;}
+        if(fault_d) {gizmo_gpu_free_device(fault_d); fault_d = nullptr;}
+        if(fault_pin) {gizmo_gpu_free_pinned_host(fault_pin); fault_pin = nullptr;}
+    }
+};
+static SidxAsyncMotionState g_sidx_async_motion;
+
 /* Release one segment.  Its own dirty-tracker registration goes with it, so releasing one segment never
  * touches another's. */
 static void sidx_segment_free(gpu_index_segment_t *seg)
 {
+    if(seg == &g_step_sidx.owned) {
+        gpu_sidx_drain_async_motion(/*already_fenced=*/false);
+        g_sidx_async_motion.needs_widen = false;
+    }
     if(g_sidx_ghost_pool.owns(seg)) {
         g_sidx_ghost_pool.in_use = false;
         if(seg->dirty_handle >= 0) {gpu_dirty_tracker_unregister(seg->dirty_handle);}
@@ -1930,7 +1979,20 @@ static void *ngl_alloc_device(size_t bytes, const char *label)
 
 static constexpr size_t NGL_CSR_RETAIN_CAP = 256ULL * 1024 * 1024;
 static gpu_neighbor_list_t g_ngl_idle_csr{};
+static void *g_ngl_idle_csr_event = nullptr;
+static bool  g_ngl_idle_csr_needs_sync = false;
 static std::mutex g_ngl_idle_csr_mutex;
+
+static void ngl_idle_csr_wait_for_host_locked(const char *label)
+{
+    if(!g_ngl_idle_csr_needs_sync) {return;}
+    if(!g_ngl_idle_csr_event || gizmo_gpu_stream_event_query(g_ngl_idle_csr_event) != 1) {
+        if(!g_ngl_idle_csr_event || gizmo_gpu_stream_event_sync(g_ngl_idle_csr_event) != 0) {
+            Kokkos::fence(label);
+        }
+    }
+    g_ngl_idle_csr_needs_sync = false;
+}
 
 static void ngl_shared_pool_release(void *p);
 static void ngl_ngb_pool_release(void *p, bool unfenced);
@@ -1960,15 +2022,25 @@ size_t gpu_ngb_list_storage_bytes(const gpu_neighbor_list_t &csr)
 int gpu_ngb_csr_trim_if_idle()
 {
     const std::lock_guard<std::mutex> lock(g_ngl_idle_csr_mutex);
-    if(!g_ngl_idle_csr.offsets) {return 0;}
+    if(!g_ngl_idle_csr.offsets && !g_ngl_idle_csr.neighbors && !g_ngl_idle_csr.d_active) {return 0;}
+    ngl_idle_csr_wait_for_host_locked("gpu_ngb_csr_trim_if_idle");
     gpu_ngb_list_free_unfenced(g_ngl_idle_csr);
     return 1;
 }
 
 extern "C" void gpu_ngb_scratch_release(void)
 {
+    g_sidx_async_motion.release();
     gpu_ngb_build_scratch_release();
     gpu_ngb_csr_trim_if_idle();
+    {
+        const std::lock_guard<std::mutex> lock(g_ngl_idle_csr_mutex);
+        if(g_ngl_idle_csr_event) {
+            gizmo_gpu_stream_event_destroy(g_ngl_idle_csr_event);
+            g_ngl_idle_csr_event = nullptr;
+        }
+        g_ngl_idle_csr_needs_sync = false;
+    }
     gx_sender_workspace_release();
 }
 
@@ -5072,7 +5144,7 @@ static void sidx_launch_bvh_top_levels(const Exec &ex, const char *label,
 /* Re-establish, level by level from the leaves, that every node covers its children.  Each node of a
  * level has one writer, and its children were finished at the level before, so the union is plain.
  * Returns 0 on success, 1 if any level reported a GPU error (segment is marked rebuild_needed). */
-static int sidx_widen_all_levels(gpu_index_segment_t *seg)
+static int sidx_widen_all_levels(gpu_index_segment_t *seg, bool defer_fence = false)
 {
     const sfc_tile_t *tiles = seg->d_tiles;
     tile_bvh_node_t *bvh = seg->d_bvh;
@@ -5115,7 +5187,7 @@ static int sidx_widen_all_levels(gpu_index_segment_t *seg)
             sidx_launch_bvh_top_levels<true>(Kokkos::DefaultExecutionSpace(), "sidx_widen_top_levels",
                                              seg->h_level_offsets, l_top, nlevels, bvh, tiles, level_nodes);
         }
-        Kokkos::fence(fence_label);
+        if(!defer_fence) {Kokkos::fence(fence_label);}
     } catch(...) {
         try { Kokkos::fence(recover_label); }
         catch(...) {
@@ -5127,7 +5199,10 @@ static int sidx_widen_all_levels(gpu_index_segment_t *seg)
                                       __FILE__, __LINE__, __FUNCTION__);
         return 1;
     }
-    if(gizmo_gpu_check_last_error("sidx_widen_level", seg->nlevels)) {
+    const int err = defer_fence
+        ? gizmo_gpu_check_launch_error("sidx_widen_level", seg->nlevels)
+        : gizmo_gpu_check_last_error("sidx_widen_level", seg->nlevels);
+    if(err) {
         seg->rebuild_needed = 1;
         return 1;
     }
@@ -7789,6 +7864,71 @@ static inline int sidx_prepare_motion_record(SidxRaiseRecord &r, int j,
  * of a particle's velocity through gizmo_motion_bound_raise.  Motion bounds are captured immediately on
  * the host (preserving peak velocities and non-finite checks) and uploaded in one batch only if the gas
  * index is later queried by a GPU neighbour-list build. */
+/* SSOT field-group mask for sfc_member_motion_range() / particle_transport_velocity(). */
+static constexpr particle_arena::FieldMask sidx_motion_read_fields()
+{
+    using namespace particle_arena;
+    return fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM)
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+        | fields(FG_SINK)
+#endif
+        ;
+}
+
+void gpu_sidx_drain_async_motion(bool already_fenced)
+{
+    if(!g_sidx_async_motion.pending) {return;}
+    const Kokkos::DefaultExecutionSpace exec;
+    constexpr bool pin_dev_ok =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+    if(!already_fenced) {
+        if(!g_sidx_async_motion.event || gizmo_gpu_stream_event_query(g_sidx_async_motion.event) != 1) {
+            exec.fence("sidx_raise_motion_drain");
+        }
+    }
+    int fault_v = 0;
+    int changed_v = 0;
+    if constexpr (pin_dev_ok) {
+        if(g_sidx_async_motion.fault_pin) {
+            fault_v   = g_sidx_async_motion.fault_pin[0];
+            changed_v = g_sidx_async_motion.fault_pin[1];
+            if(fault_v)   {g_sidx_async_motion.fault_pin[0] = 0;}
+            if(changed_v) {g_sidx_async_motion.fault_pin[1] = 0;}
+        }
+    } else {
+        if(g_sidx_async_motion.fault_d && g_sidx_async_motion.fault_pin) {
+            Kokkos::deep_copy(exec,
+                Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_sidx_async_motion.fault_pin, 2),
+                Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_sidx_async_motion.fault_d, 2));
+            exec.fence("sidx_raise_motion_fault_d2h");
+            fault_v   = g_sidx_async_motion.fault_pin[0];
+            changed_v = g_sidx_async_motion.fault_pin[1];
+            if(fault_v || changed_v) {
+                g_sidx_async_motion.fault_pin[0] = 0;
+                g_sidx_async_motion.fault_pin[1] = 0;
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_sidx_async_motion.fault_d, 2), 0);
+            }
+        }
+    }
+    g_sidx_async_motion.pending = false;
+    auto *seg = &g_step_sidx.owned;
+    if(gizmo_gpu_check_last_error("sidx_raise_resident_motion_async", 1, 0)) {
+        seg->rebuild_needed = 1;
+        g_sidx_async_motion.needs_widen = false;
+        return;
+    }
+    if(fault_v != 0) {
+        seg->rebuild_needed = 1;
+        g_sidx_async_motion.needs_widen = false;
+        gizmo_request_controlled_stop(7740, "non-finite particle motion in the kept neighbour index", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    if(changed_v != 0) {
+        g_sidx_async_motion.needs_widen = true;
+    }
+}
+
 void gpu_step_sidx_raise_motion_device(const int *ids, int n)
 {
     auto *idx = &g_step_sidx;
@@ -7801,10 +7941,93 @@ void gpu_step_sidx_raise_motion_device(const int *ids, int n)
     auto *tiles = seg->d_tiles;
     auto *bvh = seg->d_bvh;
     auto *looseness = seg->looseness;
+    const double touched_tiles = double(IMIN(n, seg->ntiles));
+    const bool walk = !g_sidx_async_motion.needs_widen
+        && (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * double(seg->ntiles + seg->bvh_nnodes));
+
+    /* Stream-ordered zero-fence async path on GPU backends: caller's immediately following
+     * gpu_step_raise_tree_bounds / flush_batch / ghost_writeback fence drains both kernels
+     * together and calls gpu_sidx_drain_async_motion(true). Any !walk BVH widen is coalesced
+     * and deferred until the next ngl_build_impl (or skipped if the segment is rebuilt/freed).
+     * Lifetime invariant: caller keeps ids[0..n) valid through the matching drain fence
+     * (step_active_device_ids / step_woken_device_ids / wire.motion_rows). */
+#if !defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY)
+    const bool can_async = !gizmo_gpu_default_space_is_host()
+        && gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_memory_is_host_coherent()
+        && g_sidx_async_motion.ensure();
+#else
+    const bool can_async = false;
+#endif
+    if(can_async) {
+        const Kokkos::DefaultExecutionSpace exec;
+        constexpr bool pin_dev_ok =
+            Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+        int *const fault_out = pin_dev_ok ? g_sidx_async_motion.fault_pin : g_sidx_async_motion.fault_d;
+        particle_arena::DevicePhase phase{};
+        bool phase_open = false;
+        const struct particle_data *p = P;
+        const struct gas_cell_data *cell = CellP;
+        if(gizmo_particle_storage_device_reads_in_place()) {
+            phase = particle_arena::device_begin(sidx_motion_read_fields(), 0, "sidx_raise_resident_motion_async");
+            phase_open = true;
+            p = phase.p;
+            cell = phase.cell;
+        }
+        try {
+            Kokkos::parallel_for("sidx_raise_resident_motion_async", Kokkos::RangePolicy<>(exec, 0, n),
+                KOKKOS_LAMBDA(int k) {
+                    const int i = ids[k];
+                    if(i < base || i >= end) {return;}
+                    const int type = p[i].Type;
+                    if(type < 0 || type >= TILE_NUM_PTYPES || !sfc_pool_member(p + i, type_mask)) {return;}
+                    SidxRaise m{};
+                    if(sfc_member_motion_range(i, p, cell, m.u_min, m.u_max, &m.rho)) {
+                        if constexpr (pin_dev_ok) {*fault_out = 1;}
+                        else {Kokkos::atomic_or(fault_out, 1);}
+                        return;
+                    }
+                    const int slot = slot_of[i - base];
+                    if(slot < 0) {return;}
+                    if(folds && m.u_min[0] <= m.u_max[0]) {
+                        sidx_image_velocity_union(m.u_min, m.u_max, folds[2 * size_t(slot)], folds[2 * size_t(slot) + 1]);
+                    }
+                    auto *tile = &tiles[slot / TILE_TARGET_SIZE];
+                    if(!sidx_widen(tile, m)) {return;}
+                    Kokkos::atomic_max(looseness, sidx_tile_looseness_atomic(tile));
+                    if(walk) {
+                        for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
+                    } else {
+                        if constexpr (pin_dev_ok) {fault_out[1] = 1;}
+                        else {Kokkos::atomic_or(&fault_out[1], 1);}
+                    }
+                });
+            if(phase_open) {particle_arena::device_end(phase); phase_open = false;}
+            if(gizmo_gpu_check_launch_error("sidx_raise_resident_motion_async", n)) {
+                exec.fence("sidx_raise_motion_launch_err");
+                gpu_sidx_drain_async_motion(/*already_fenced=*/true);
+                seg->rebuild_needed = 1;
+                g_sidx_async_motion.needs_widen = false;
+                return;
+            }
+            g_sidx_async_motion.pending = true;
+            if(gizmo_gpu_stream_event_record(g_sidx_async_motion.event) != 0) {
+                gpu_sidx_drain_async_motion(/*already_fenced=*/false);
+            }
+            return;
+        } catch(...) {
+            if(phase_open) {particle_arena::device_end(phase); phase_open = false;}
+            try {exec.fence("sidx_raise_motion_recover");} catch(...) {}
+            gpu_sidx_drain_async_motion(/*already_fenced=*/true);
+            seg->rebuild_needed = 1;
+            g_sidx_async_motion.needs_widen = false;
+            return;
+        }
+    }
+
+    gpu_sidx_drain_async_motion(/*already_fenced=*/false);
     auto *p = P;
     auto *cell = CellP;
-    const double touched_tiles = double(IMIN(n, seg->ntiles));
-    const bool walk = touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * double(seg->ntiles + seg->bvh_nnodes);
     const long long faults = [&] {
         long long bad = 0;
         Kokkos::parallel_reduce("sidx_raise_resident_motion", n, KOKKOS_LAMBDA(int k, long long &status) {
@@ -7836,14 +8059,22 @@ void gpu_step_sidx_raise_motion_device(const int *ids, int n)
         gizmo_request_controlled_stop(7740, "non-finite particle motion in the kept neighbour index", __FILE__, __LINE__, __FUNCTION__);
         return;
     }
-    if(!walk && (faults >> 32)) {sidx_widen_all_levels(seg);}
+    if(!walk && (faults >> 32)) {
+        g_sidx_async_motion.needs_widen = false;
+        sidx_widen_all_levels(seg);
+    }
 }
 
 void gpu_step_sidx_raise_motion(const int *idx_host, int n)
 {
+    gpu_sidx_drain_async_motion(/*already_fenced=*/false);
     gpu_spatial_index_t *idx = &g_step_sidx;
     gpu_index_segment_t *seg = &idx->owned;
     if(!seg->valid || seg->rebuild_needed || seg->owned_epoch_when_built != g_sidx_owned_epoch || n <= 0 || !idx_host) {return;}
+    if(g_sidx_async_motion.needs_widen) {
+        g_sidx_async_motion.needs_widen = false;
+        if(sidx_widen_all_levels(seg) != 0) {return;}
+    }
     const int source_base = seg->source_base, source_end = seg->source_base + seg->source_count;
     const int type_bitmask = idx->cache_tbm;
 
@@ -8093,8 +8324,13 @@ static int       s_motion_chunk_needs_sweep = 0;
 
 void gpu_step_sidx_raise_motion_chunk(const int *idx_host, int n)
 {
+    gpu_sidx_drain_async_motion(/*already_fenced=*/false);
     gpu_spatial_index_t *idx = &g_step_sidx;
     if(!idx->owned.valid || idx->owned.rebuild_needed || n <= 0 || !idx_host) {return;}
+    if(g_sidx_async_motion.needs_widen) {
+        g_sidx_async_motion.needs_widen = false;
+        s_motion_chunk_needs_sweep = 1;
+    }
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const gpu_index_segment_t *seg = &idx->owned;
     s_motion_chunk_total += (long long) n;
@@ -8108,10 +8344,12 @@ void gpu_step_sidx_raise_motion_chunk(const int *idx_host, int n)
 
 void gpu_step_sidx_finish_motion_raise(void)
 {
+    gpu_sidx_drain_async_motion(/*already_fenced=*/false);
     gpu_spatial_index_t *idx = &g_step_sidx;
-    const int do_sweep = s_motion_chunk_needs_sweep;
+    const int do_sweep = s_motion_chunk_needs_sweep || (g_sidx_async_motion.needs_widen ? 1 : 0);
     s_motion_chunk_total = 0;
     s_motion_chunk_needs_sweep = 0;
+    g_sidx_async_motion.needs_widen = false;
     if(!do_sweep || !idx->owned.valid || idx->owned.rebuild_needed) {return;}
     (void) sidx_widen_all_levels(&idx->owned);
 }
@@ -8699,6 +8937,10 @@ struct NglBuildScratchPool {
     int           *slice_cand      = nullptr; /* 4 MiB adaptive single-pass slice candidate store (NGL_SLICE_CAND_INTS) */
     int           *slice_meta_d    = nullptr; /* [0]=fast_ok, [1]=ovf */
     int           *slice_meta_pin  = nullptr;
+    int           *active_pin      = nullptr; /* persistent pinned staging for async !device_ids H2D upload */
+    size_t         active_pin_cap  = 0;
+    void          *active_pin_ev   = nullptr;
+    bool           active_pin_busy = false;
     std::vector<int> drift_behind_host;
     int    *active_gas        = nullptr;
     size_t  active_gas_cap    = 0;
@@ -8777,6 +9019,8 @@ static void ngl_scratch_pool_free_slice_unfenced(void)
     if(g_ngl_scratch_pool.slice_cand)     {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.slice_cand);     g_ngl_scratch_pool.slice_cand     = nullptr;}
     if(g_ngl_scratch_pool.slice_meta_d)   {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.slice_meta_d);   g_ngl_scratch_pool.slice_meta_d   = nullptr;}
     if(g_ngl_scratch_pool.slice_meta_pin) {gizmo_gpu_free_pinned_host(g_ngl_scratch_pool.slice_meta_pin);     g_ngl_scratch_pool.slice_meta_pin = nullptr;}
+    if(g_ngl_scratch_pool.active_pin_ev)  {gizmo_gpu_stream_event_destroy(g_ngl_scratch_pool.active_pin_ev); g_ngl_scratch_pool.active_pin_ev = nullptr; g_ngl_scratch_pool.active_pin_busy = false;}
+    if(g_ngl_scratch_pool.active_pin)     {gizmo_gpu_free_pinned_host(g_ngl_scratch_pool.active_pin);         g_ngl_scratch_pool.active_pin     = nullptr; g_ngl_scratch_pool.active_pin_cap = 0;}
 }
 
 static bool ngl_scratch_pool_ensure_slice_single(int **cand_out, int **meta_d_out, int **meta_pin_out)
@@ -9474,7 +9718,8 @@ extern "C" int gpu_ngb_build_scratch_trim_if_idle(void)
                               && (g_ngl_scratch_pool.ovf_rows || g_ngl_scratch_pool.ovf_cnt);
     const bool trim_slice_dev  = !g_ngl_scratch_pool.acquiring && !g_ngl_scratch_pool.slice_in_use
                               && (g_ngl_scratch_pool.slice_buf != nullptr || g_ngl_scratch_pool.slice_cand != nullptr
-                                  || g_ngl_scratch_pool.slice_meta_d != nullptr || g_ngl_scratch_pool.slice_meta_pin != nullptr);
+                                  || g_ngl_scratch_pool.slice_meta_d != nullptr || g_ngl_scratch_pool.slice_meta_pin != nullptr
+                                  || g_ngl_scratch_pool.active_pin != nullptr);
     const bool trim_active_gas = !g_ngl_scratch_pool.active_gas_in_use && g_ngl_scratch_pool.active_gas;
     const bool any_dev = (trim_scratch || trim_query || trim_drift_dev || trim_trim_dev || trim_status_dev || trim_ovf_dev || trim_slice_dev || trim_active_gas);
     if(!any_dev && !trim_drift_host) {return trimmed;}
@@ -9891,7 +10136,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
      * a drift, which no count can show).  A drift changes neither: the segment is read at the
      * time of the search (sfc_tiles.h), so reuse across a drift is the common path, and an
      * import or its cleanup does not touch it. */
+    /* Drain any in-flight async motion raise on g_step_sidx.owned BEFORE inspecting staleness,
+     * freeing, flushing pending host motion, or reading host *own->looseness. */
     gpu_index_segment_t *own = &idx->owned;
+    if(own == &g_step_sidx.owned) {
+        gpu_sidx_drain_async_motion(/*already_fenced=*/false);
+    }
     /* The all-types index holds sinks, stars and dark matter, whose positions and membership can be
      * written in place between two of its searches (sink repositioning, accretion, mergers) without
      * advancing the owned epoch; its owned segment is therefore rebuilt at every import, as the whole
@@ -9910,6 +10160,16 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     if(own->valid && own->ti_ref < t_now) {
         const int fresh_repays = owned_current && (double)num_active >= SIDX_FRESH_SEARCH_FRACTION * (double)owned_end;
         if(fresh_repays) {
+            sidx_segment_free(own);
+        }
+    }
+    /* Run any coalesced deferred !walk BVH widen AFTER staleness/rebuild checks (so discarded
+     * segments skip the widen completely) and BEFORE sidx_flush_pending_motion / dirty-radius
+     * raises (whose ancestor walks rely on parent bounds covering their children). */
+    if(own == &g_step_sidx.owned && own->valid && !own->rebuild_needed && g_sidx_async_motion.needs_widen) {
+        g_sidx_async_motion.needs_widen = false;
+        const bool defer_w = !gizmo_gpu_default_space_is_host() && (g_step_sidx_pending_motion == nullptr || g_step_sidx_pending_motion->empty());
+        if(sidx_widen_all_levels(own, defer_w) != 0) {
             sidx_segment_free(own);
         }
     }
@@ -10076,34 +10336,101 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     /* Refill only the live rows, even when a tiny step borrows a large workspace. */
     const bool host_ngl = gizmo_gpu_default_space_is_host();
     recycle_csr = recycle_csr && !host_ngl;
+    bool gnl_needs_host_sync = false;
     if(recycle_csr) {
         const std::lock_guard<std::mutex> lock(g_ngl_idle_csr_mutex);
         if(g_ngl_idle_csr.row_capacity >= num_active) {
             *gnl = g_ngl_idle_csr;
             g_ngl_idle_csr = {};
+            gnl_needs_host_sync = g_ngl_idle_csr_needs_sync;
+            g_ngl_idle_csr_needs_sync = false;
             gnl->num_active = num_active;
             gnl->total_pairs = 0;
         } else {
-            /* On row growth the old pair storage can still service the scan. */
+            /* On row growth the old pair storage can still service the scan, but old
+             * d_active/offsets are being freed right now — sync idle event first. */
+            ngl_idle_csr_wait_for_host_locked("ngl_idle_csr_row_grow");
             gnl->neighbors = g_ngl_idle_csr.neighbors;
             gnl->pair_capacity = g_ngl_idle_csr.pair_capacity;
             g_ngl_idle_csr.neighbors = nullptr;
             gpu_ngb_list_free_unfenced(g_ngl_idle_csr);
         }
     }
+    auto ensure_gnl_host_ready = [&]() {
+        if(!gnl_needs_host_sync) {return;}
+        const std::lock_guard<std::mutex> lock(g_ngl_idle_csr_mutex);
+        if(!g_ngl_idle_csr_event || gizmo_gpu_stream_event_query(g_ngl_idle_csr_event) != 1) {
+            if(!g_ngl_idle_csr_event || gizmo_gpu_stream_event_sync(g_ngl_idle_csr_event) != 0) {
+                Kokkos::fence("ngl_idle_csr_host_reuse");
+            }
+        }
+        gnl_needs_host_sync = false;
+    };
+    const int canonical_q_min = !gizmo_gpu_memory_is_host_coherent() ? 1 : 512;
+    canonical_query_rows = gizmo_particle_storage_device_reads_in_place() && (canonical_query_rows ||
+        (!host_ngl && !callers_array && !search_radii_host && !source_positions_host && num_active >= canonical_q_min
+         && (gizmo_particle_storage_is_device_resident()
+             || own_frame.exact)));
     size_t active_bytes = (size_t)std::max(1, num_active) * sizeof(int);
     if(!gnl->d_active) {
         gnl->d_active = (int *)(recycle_csr ? ngl_alloc_shared(active_bytes, "ngl_pairs_active")
                                            : ngl_shared_pool_acquire(active_bytes, "ngl_pairs_active"));
     }
-    if(!gnl->d_active) {ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the active-index list", active_bytes); return;}
-    if(!device_ids) {
-        if(pending.has_pending()) {
-            const int drc = pending.drain_and_verify(Kokkos::DefaultExecutionSpace(), false);
-            if(drc != 0) {ngl_leave_csr_empty(gnl, num_active); return;}
-        }
-        memcpy(gnl->d_active, active_indices_host, num_active * sizeof(int));
+    if(!gnl->d_active) {
+        ensure_gnl_host_ready();
+        ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the active-index list", active_bytes);
+        return;
     }
+    if(!device_ids) {
+        bool uploaded_async = false;
+        constexpr size_t kActivePinMaxInts = 4194304ULL; /* 16 MiB cap */
+        if(num_active > 0 && canonical_query_rows && !host_ngl && (pending.has_pending() || gnl_needs_host_sync)
+           && (size_t)num_active <= kActivePinMaxInts && !g_ngl_scratch_pool.closed) {
+            if(g_ngl_scratch_pool.active_pin_busy) {
+                if(!g_ngl_scratch_pool.active_pin_ev || gizmo_gpu_stream_event_query(g_ngl_scratch_pool.active_pin_ev) != 1) {
+                    if(!g_ngl_scratch_pool.active_pin_ev || gizmo_gpu_stream_event_sync(g_ngl_scratch_pool.active_pin_ev) != 0) {
+                        Kokkos::DefaultExecutionSpace().fence("ngl_active_pin_reuse");
+                    }
+                }
+                g_ngl_scratch_pool.active_pin_busy = false;
+            }
+            if(!g_ngl_scratch_pool.active_pin || g_ngl_scratch_pool.active_pin_cap < (size_t)num_active) {
+                const size_t grow_n = std::min<size_t>(kActivePinMaxInts,
+                    std::max<size_t>((size_t)num_active, g_ngl_scratch_pool.active_pin_cap + (g_ngl_scratch_pool.active_pin_cap >> 1)));
+                int *np = (int *)gizmo_gpu_alloc_pinned_host(grow_n * sizeof(int), "ngl_active_pin");
+                if(np) {
+                    if(g_ngl_scratch_pool.active_pin) {
+                        gizmo_gpu_free_pinned_host(g_ngl_scratch_pool.active_pin);
+                    }
+                    g_ngl_scratch_pool.active_pin = np;
+                    g_ngl_scratch_pool.active_pin_cap = grow_n;
+                }
+            }
+            if(g_ngl_scratch_pool.active_pin && g_ngl_scratch_pool.active_pin_cap >= (size_t)num_active) {
+                memcpy(g_ngl_scratch_pool.active_pin, active_indices_host, (size_t)num_active * sizeof(int));
+                const Kokkos::DefaultExecutionSpace cp_ex;
+                Kokkos::deep_copy(cp_ex,
+                    Kokkos::View<int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(gnl->d_active, (size_t)num_active),
+                    Kokkos::View<const int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_ngl_scratch_pool.active_pin, (size_t)num_active));
+                if(!g_ngl_scratch_pool.active_pin_ev) {g_ngl_scratch_pool.active_pin_ev = gizmo_gpu_stream_event_create();}
+                if(g_ngl_scratch_pool.active_pin_ev && gizmo_gpu_stream_event_record(g_ngl_scratch_pool.active_pin_ev) == 0) {
+                    g_ngl_scratch_pool.active_pin_busy = true;
+                } else {
+                    cp_ex.fence("ngl_active_pin_no_ev");
+                }
+                uploaded_async = true;
+            }
+        }
+        if(!uploaded_async) {
+            ensure_gnl_host_ready();
+            if(pending.has_pending()) {
+                const int drc = pending.drain_and_verify(Kokkos::DefaultExecutionSpace(), false);
+                if(drc != 0) {ngl_leave_csr_empty(gnl, num_active); return;}
+            }
+            if(num_active > 0) {memcpy(gnl->d_active, active_indices_host, (size_t)num_active * sizeof(int));}
+        }
+    }
+    if(!canonical_query_rows || host_ngl) {ensure_gnl_host_ready();}
 
     /* Each query's radius and position.  A caller may supply either (a loop with a
      * different kernel than the particle's own, e.g. KernelRadiusDM or AGS_Hsml; a
@@ -10137,11 +10464,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     const int scratch_stride = ngl_scratch_stride_for(na_safe);
     const size_t scratch_bytes = na_safe * (size_t)scratch_stride * sizeof(int);
     const size_t counts_bytes = na_safe * sizeof(int);
-    const int canonical_q_min = !gizmo_gpu_memory_is_host_coherent() ? 1 : 512;
-    canonical_query_rows = gizmo_particle_storage_device_reads_in_place() && (canonical_query_rows ||
-        (!host_ngl && !callers_array && !search_radii_host && !source_positions_host && num_active >= canonical_q_min
-         && (gizmo_particle_storage_is_device_resident()
-             || own_frame.exact)));
 
     struct NglBuildLease {
         int &in_use;
@@ -10190,6 +10512,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     query_lease.first = d_radii;
     query_lease.second = d_source_pos;
     if(!d_radii || !d_source_pos) {
+        ensure_gnl_host_ready();
         ngl_build_leave_empty(gnl, num_active, nullptr, nullptr, nullptr, nullptr,
                               "the per-active queries", radii_bytes + srcpos_bytes);
         return;
@@ -10207,6 +10530,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         if(recycle_csr && gnl->offsets) {gnl->row_capacity = num_active;}
     }
     if(!gnl->offsets) {
+        ensure_gnl_host_ready();
         ngl_build_leave_empty(gnl, num_active, nullptr, nullptr,
                               NULL, NULL, "the CSR row offsets", offsets_bytes); return;
     }
@@ -10931,7 +11255,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                     if(post_b > add_b) {pre_ok = (gizmo_device_has_room(post_b, 0.25) != 0);}
                                 }
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-                                const bool skip_keep_for_fused = (num_active <= 64) && (s_fused_slice_trim_waves != 0);
+                                const bool skip_keep_for_fused = (num_active <= 128) && (s_fused_slice_trim_waves != 0);
 #else
                                 const bool skip_keep_for_fused = false;
 #endif
@@ -11169,7 +11493,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
 
                                     bool fused_slice_trim_launched = false;
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-                                    constexpr int kFusedSliceTrimMaxRows = 64;
+                                    constexpr int kFusedSliceTrimMaxRows = 128;
                                     if(na_t <= kFusedSliceTrimMaxRows) {
 #if defined(KOKKOS_ENABLE_HIP)
                                         constexpr int kTrimWaves = 8;
@@ -13431,9 +13755,34 @@ void gpu_ngb_list_free(gpu_neighbor_list_t *gnl)
         gpu_ngb_list_free_unfenced(*gnl);
         return;
     }
-    if(gnl->neighbors || gnl->offsets || gnl->d_active) {Kokkos::fence("gpu_ngb_list_free");}
-    if(gnl->row_capacity > 0 && gnl->pair_capacity > 0 && gpu_ngb_list_storage_bytes(*gnl) <= NGL_CSR_RETAIN_CAP) {
+    const bool can_retain = gnl->row_capacity > 0 && gnl->pair_capacity > 0
+        && gpu_ngb_list_storage_bytes(*gnl) <= NGL_CSR_RETAIN_CAP;
+    if(can_retain && !gizmo_gpu_default_space_is_host()) {
         const std::lock_guard<std::mutex> lock(g_ngl_idle_csr_mutex);
+        const bool slot_empty = !g_ngl_idle_csr.offsets && !g_ngl_idle_csr.neighbors && !g_ngl_idle_csr.d_active;
+        if(slot_empty) {
+            if(!g_ngl_idle_csr_event) {g_ngl_idle_csr_event = gizmo_gpu_stream_event_create();}
+            if(g_ngl_idle_csr_event && gizmo_gpu_stream_event_record(g_ngl_idle_csr_event) == 0) {
+                g_ngl_idle_csr = *gnl;
+                *gnl = {};
+                g_ngl_idle_csr_needs_sync = true;
+                return;
+            }
+        }
+        /* Non-empty slot or event unavailable: fence before freeing previous idle CSR. */
+        if(gnl->neighbors || gnl->offsets || gnl->d_active || !slot_empty) {
+            Kokkos::fence("gpu_ngb_list_free");
+        }
+        g_ngl_idle_csr_needs_sync = false;
+        gpu_ngb_list_free_unfenced(g_ngl_idle_csr);
+        g_ngl_idle_csr = *gnl;
+        *gnl = {};
+        return;
+    }
+    if(gnl->neighbors || gnl->offsets || gnl->d_active) {Kokkos::fence("gpu_ngb_list_free");}
+    if(can_retain) {
+        const std::lock_guard<std::mutex> lock(g_ngl_idle_csr_mutex);
+        g_ngl_idle_csr_needs_sync = false;
         gpu_ngb_list_free_unfenced(g_ngl_idle_csr);
         g_ngl_idle_csr = *gnl;
         *gnl = {};

@@ -146,6 +146,7 @@ void gpu_step_sidx_invalidate(void);
  * had their velocity changed (host indices; non-members are skipped).  Called
  * after the kick of the active set and from gizmo_motion_bound_raise. */
 void gpu_step_sidx_raise_motion_device(const int *ids, int n);
+void gpu_sidx_drain_async_motion(bool already_fenced = false);
 void gpu_step_sidx_raise_motion(const int *idx, int n);
 
 /* Full invalidate: free SIDXes so the next gpu_ngb_list_build does a

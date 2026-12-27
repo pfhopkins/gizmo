@@ -73,6 +73,7 @@
 #include "ags_functions.h"                /* particle_radius_drifts_with_divergence_P */
 #include "../mesh/nlr_radius_policy.h"    /* force_hmax_per_type_radius */
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
+#include "../mesh/gpu_neighbor_list.h"            /* gpu_sidx_drain_async_motion */
 
 #if defined(GIZMO_PM_ROCFFT) && defined(KOKKOS_ENABLE_HIP) && defined(PMGRID)
 #include <new>
@@ -3050,6 +3051,7 @@ void finish_motion_bound_flush(bool mirror, bool dev_mode, int top_cap, int laun
     OTH_CONTROL_SITE(BoundsFence);
     exec.fence("step_raise_tree_motion");
     if(drained) {*drained = true;}
+    gpu_sidx_drain_async_motion(/*already_fenced=*/true);
     if(gizmo_gpu_check_last_error("step_raise_tree_motion", launch_count)) {return;}
     const int *status_h = dev_mode ? motion_bound_pin : motion_bound_scratch;
     int *top_h = dev_mode ? (motion_bound_pin + 4) : (motion_bound_scratch + 4);
@@ -3089,7 +3091,10 @@ void flush_motion_bound_batch(bool *drained = nullptr)
     const int top_cap = motion_bound_batch.top_cap;
     const int total_launch = motion_bound_batch.total_launch_count;
     motion_bound_batch = {};
-    if(!was_launched || (dev_mode ? (!motion_bound_dev || !motion_bound_pin) : !motion_bound_scratch)) {return;}
+    if(!was_launched || (dev_mode ? (!motion_bound_dev || !motion_bound_pin) : !motion_bound_scratch)) {
+        gpu_sidx_drain_async_motion(/*already_fenced=*/false);
+        return;
+    }
     finish_motion_bound_flush(mirror, dev_mode, top_cap, total_launch, drained);
 }
 
