@@ -4435,7 +4435,6 @@ static void cf_close_due_windows(void)
                                                               pc.is_inflight.empty() ? nullptr : pc.is_inflight.data(),
                                                               pc.is_inflight.size(), nullptr, 0.0);
         }
-        const bool ext_grav_violated = (ext_grav_cert == CF_EXT_GRAV_VIOLATED);
         const bool ext_grav_not_ok   = (ext_grav_cert != CF_EXT_GRAV_OK);
         const bool veto_commit = (glob_int_contact != 0) || ext_grav_not_ok;
         if(ext_grav_not_ok && pc.mode == 1) {
@@ -4455,12 +4454,12 @@ static void cf_close_due_windows(void)
             else if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                 cf_fatal_recovery_stop("ml_superstep:cf_close_mode1", "ml_superstep core-flow: fatal Engine 2 close");
             } else {
-                if(ext_grav_violated) {
-                    /* Confirmed mid-window exterior gravity perturbation: Mode 2 elapsed recovery freezes
-                     * opening exterior gravity and therefore CANNOT replay it; fail closed!
-                     * (Uncertified sparse-step grid expiry/truncation routes cleanly to elapsed recovery.) */
+                if(ext_grav_not_ok) {
+                    /* Mode 2 elapsed recovery holds opening exterior gravity fixed and therefore
+                     * CANNOT safely commit without a passing closing exterior-gravity certificate
+                     * (neither CF_EXT_GRAV_VIOLATED nor CF_EXT_GRAV_UNCERTAIN): fail closed! */
                     cf_fatal_recovery_stop("ml_superstep:cf_close_ext_grav_veto",
-                                           "ml_superstep core-flow: unmodeled mid-window exterior gravity perturbation exceeded closing bound");
+                                           "ml_superstep core-flow: closing exterior-gravity certification failed or unavailable");
                 }
                 did_rec = cf_complete_elapsed_recovery_or_stop(
                     pc, "ml_superstep:cf_close_m1_recover", /*arm_closing=*/true, /*arm_cooling=*/true,
@@ -4481,9 +4480,9 @@ static void cf_close_due_windows(void)
                 if(!r_all) {
                     cf_fatal_recovery_stop("ml_superstep:cf_close_cls", "ml_superstep core-flow: fatal classical close restore");
                 }
-                if(ext_grav_violated) {
+                if(ext_grav_not_ok) {
                     cf_fatal_recovery_stop("ml_superstep:cf_close_ext_grav_veto",
-                                           "ml_superstep core-flow: unmodeled mid-window exterior gravity perturbation exceeded closing bound");
+                                           "ml_superstep core-flow: closing exterior-gravity certification failed or unavailable");
                 }
                 did_rec = cf_complete_elapsed_recovery_or_stop(
                     pc, "ml_superstep:cf_close_cls_recover", /*arm_closing=*/true, /*arm_cooling=*/true,

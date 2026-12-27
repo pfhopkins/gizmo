@@ -572,29 +572,34 @@ static bool ml_rt_verify_new_generation_rmse_collective(MPI_Comm comm, MlOpRtCtx
             }
         }
         if(matched) {
-            std::vector<double> cpar(lease.arch.n_params, 0.0);
-            if(ml_engine_copy_leased_params_host(lease, cpar.data(), lease.arch.n_params)) {
-                double mse = 0.0;
-                int nv = 0;
-                bool all_fin = true;
-                for(int k = 0; k < matched->cnt; k++) {
-                    const double *row = &matched->recs[(size_t)k * (size_t)rec_w];
-                    double yo[ML_RT_NN_OUT] = {0.0};
-                    ml_rt_mlp_eval_dev(cpar.data(), row, yo);
-                    const double xf0  = row[0]  * nb.half[0]  + nb.mid[0];
-                    const double xf1  = row[1]  * nb.half[1]  + nb.mid[1];
-                    const double xf4  = row[4]  * nb.half[4]  + nb.mid[4];
-                    const double xf7  = row[7]  * nb.half[7]  + nb.mid[7];
-                    const double xf10 = row[10] * nb.half[10] + nb.mid[10];
-                    const double pred_dlog = ml_rt_postprocess_dlog_u_dev(
-                        yo[0], nb.y_scale[0], xf0, xf1, xf4, xf7, xf10);
-                    const double err = pred_dlog - row[ML_RT_NN_IN] * nb.y_scale[0];
-                    if(std::isfinite(err)) {mse += err * err; nv++;} else {all_fin = false; break;}
+            try {
+                std::vector<double> cpar(lease.arch.n_params, 0.0);
+                if(ml_engine_copy_leased_params_host(lease, cpar.data(), lease.arch.n_params)) {
+                    double mse = 0.0;
+                    int nv = 0;
+                    bool all_fin = true;
+                    for(int k = 0; k < matched->cnt; k++) {
+                        const double *row = &matched->recs[(size_t)k * (size_t)rec_w];
+                        double yo[ML_RT_NN_OUT] = {0.0};
+                        ml_rt_mlp_eval_dev(cpar.data(), row, yo);
+                        const double xf0  = row[0]  * nb.half[0]  + nb.mid[0];
+                        const double xf1  = row[1]  * nb.half[1]  + nb.mid[1];
+                        const double xf4  = row[4]  * nb.half[4]  + nb.mid[4];
+                        const double xf7  = row[7]  * nb.half[7]  + nb.mid[7];
+                        const double xf10 = row[10] * nb.half[10] + nb.mid[10];
+                        const double pred_dlog = ml_rt_postprocess_dlog_u_dev(
+                            yo[0], nb.y_scale[0], xf0, xf1, xf4, xf7, xf10);
+                        const double err = pred_dlog - row[ML_RT_NN_IN] * nb.y_scale[0];
+                        if(std::isfinite(err)) {mse += err * err; nv++;} else {all_fin = false; break;}
+                    }
+                    if(all_fin && nv > 0) {
+                        rmse = sqrt(mse / (double)nv);
+                        if(std::isfinite(rmse) && rmse < ML_RT_NN_VAL_TOL) {acc_ok = 1;}
+                    }
                 }
-                if(all_fin && nv > 0) {
-                    rmse = sqrt(mse / (double)nv);
-                    if(std::isfinite(rmse) && rmse < ML_RT_NN_VAL_TOL) {acc_ok = 1;}
-                }
+            } catch(...) {
+                acc_ok = 0;
+                rmse = 1.0;
             }
         }
     }
@@ -623,17 +628,26 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
     if(!all_ok) {return false;}
 
     const auto t0 = std::chrono::steady_clock::now();
-    int sub_ok = 1;
-    int pushed_ho = 0;
-    uint64_t pushed_htok = 0ULL;
-    int pushed_cnt = 0;
-    std::vector<double> pushed_recs;
+    int need_submit = 0;
+    int prep_ok     = 0;
+    int sub_ok      = 0;
+    uint64_t htok_cand = 0ULL;
+    int ho_cnt         = 0;
+    std::vector<double>   tr_recs;
+    std::vector<uint64_t> tr_keys;
+    std::vector<double>   pushed_recs;
+    MlDagRequest dreq{};
+
+    /* Phase 1 (Rank 0): build normalized training & holdout buffers WITHOUT queueing a DAG job yet! */
     if(ThisTask == 0) {
         MlDagSlotStatus dst{};
         if(ml_engine_dag_get_slot_status(g_ml_rt_ctx.op_id, 0, dst) && dst.chain_running) {
             /* Already training asynchronously in background -> keep current chain running */
-            sub_ok = 1;
+            need_submit = 0;
+            prep_ok     = 1;
+            sub_ok      = 1;
         } else {
+            need_submit = 1;
             MlRtNormBox nb{};
             nb.train_lum_tot = lum_tot;
             for(int f = 0; f < ML_RT_NN_IN; f++) {
@@ -658,16 +672,12 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
             const int rec_w = ML_RT_NN_IN + ML_RT_NN_OUT + 1;
             const int n_use = std::min(n_sam, ML_RT_MAX_TEACH);
             const int stride = std::max(1, n_sam / n_use);
-            const uint64_t htok = g_ml_rt_ctx.next_holdout_tok;
-            nb.holdout_token = htok;
+            htok_cand = g_ml_rt_ctx.next_holdout_tok;
+            nb.holdout_token = htok_cand;
             try {
-                std::vector<double> tr_recs;
-                std::vector<uint64_t> tr_keys;
                 tr_recs.reserve((size_t)n_use * (size_t)rec_w);
                 tr_keys.reserve((size_t)n_use);
                 std::vector<double> ho_recs;
-                int ho_cnt = 0;
-
                 int w_cnt = 0;
                 for(int s = 0; s < n_sam && w_cnt < n_use; s += stride) {
                     double row[ML_RT_NN_IN + ML_RT_NN_OUT + 1];
@@ -687,16 +697,9 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
                     }
                     w_cnt++;
                 }
-
-                if(tr_keys.size() < 32u || ho_cnt <= 0 ||
-                   !ml_engine_set_slot_owner(g_ml_rt_ctx.op_id, 0, 0) ||
-                   !ml_engine_stage_samples_host(g_ml_rt_ctx.op_id, 0, tr_recs.data(), tr_keys.data(),
-                                                 nullptr, (int)tr_keys.size(), false)) {
-                    sub_ok = 0;
-                } else {
-                    MlDagRequest dreq{};
+                if(tr_keys.size() >= 32u && ho_cnt > 0) {
                     dreq.topology_epoch = topo_epoch;
-                    dreq.split_seed     = g_ml_rt_ctx.next_pub_tok++;
+                    dreq.split_seed     = g_ml_rt_ctx.next_pub_tok;
                     dreq.total_steps    = 160;
                     dreq.quantum_steps  = 8;
                     dreq.priority       = 3.0;
@@ -712,59 +715,78 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
                         dreq.meta.in_min[f] = -4.0;
                         dreq.meta.in_max[f] =  4.0;
                     }
-                    if(ml_engine_dag_submit(g_ml_rt_ctx.op_id, 0, dreq) == 0ULL) {
-                        sub_ok = 0;
-                    } else {
-                        g_ml_rt_ctx.stat_async_submits++;
-                        pushed_ho   = 1;
-                        pushed_htok = htok;
-                        pushed_cnt  = ho_cnt;
-                        pushed_recs = std::move(ho_recs);
-                    }
+                    pushed_recs = std::move(ho_recs);
+                    prep_ok = 1;
                 }
             } catch(...) {
-                sub_ok = 0;
-                pushed_ho = 0;
-                pushed_cnt = 0;
+                prep_ok = 0;
+                ho_cnt  = 0;
+                tr_recs.clear();
+                tr_keys.clear();
                 pushed_recs.clear();
             }
         }
     }
-    /* Keep generation-bound holdout ring & token counter rank-identical across all MPI ranks so
-     * GMLB restart trailer digests match identically across ranks and warm-start survives restart!
-     * Guard receive-buffer allocation collectively BEFORE the payload broadcast and publish on
-     * ALL ranks ONLY after every rank succeeded! */
-    uint64_t sync_u64[4] = {
-        (uint64_t)(pushed_ho ? 1 : 0),
-        g_ml_rt_ctx.next_holdout_tok + (uint64_t)(pushed_ho ? 1 : 0),
-        pushed_htok,
-        (uint64_t)(pushed_cnt > 0 ? pushed_cnt : 0)
+
+    /* Phase 2 (Collective preflight BEFORE submission): verify ALL ranks can allocate the holdout
+     * receive buffer BEFORE Rank 0 queues any DAG request (zero orphaned tokens or reused slots!). */
+    uint64_t hdr_u64[4] = {
+        (uint64_t)(need_submit ? 1 : 0),
+        (uint64_t)(prep_ok ? 1 : 0),
+        htok_cand,
+        (uint64_t)(ho_cnt > 0 ? ho_cnt : 0)
     };
-    MPI_Bcast(&sub_ok, 1, MPI_INT, 0, comm);
-    MPI_Bcast(sync_u64, 4, MPI_UINT64_T, 0, comm);
-    if(sync_u64[0] != 0ULL && sync_u64[3] > 0ULL) {
-        const size_t n_dbl = (size_t)sync_u64[3] * (size_t)(ML_RT_NN_IN + ML_RT_NN_OUT + 1);
-        int rx_ok_loc = 1;
-        if(ThisTask != 0) {
-            try {
-                pushed_recs.resize(n_dbl);
-            } catch(...) {
-                rx_ok_loc = 0;
-                pushed_recs.clear();
-            }
+    MPI_Bcast(hdr_u64, 4, MPI_UINT64_T, 0, comm);
+    if(hdr_u64[0] == 0ULL) {
+        g_ml_rt_ctx.stat_train_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true; /* background chain already running */
+    }
+    if(hdr_u64[1] == 0ULL || hdr_u64[3] == 0ULL) {
+        g_ml_rt_ctx.stat_train_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return false;
+    }
+
+    const size_t n_dbl = (size_t)hdr_u64[3] * (size_t)(ML_RT_NN_IN + ML_RT_NN_OUT + 1);
+    int rx_ok_loc = 1;
+    if(ThisTask != 0) {
+        try {
+            pushed_recs.resize(n_dbl);
+        } catch(...) {
+            rx_ok_loc = 0;
+            pushed_recs.clear();
         }
-        int rx_ok_all = 0;
-        MPI_Allreduce(&rx_ok_loc, &rx_ok_all, 1, MPI_INT, MPI_LAND, comm);
-        if(rx_ok_all) {
-            MPI_Bcast(pushed_recs.data(), (int)n_dbl, MPI_DOUBLE, 0, comm);
-            g_ml_rt_ctx.next_holdout_tok = sync_u64[1];
-            auto &sl = g_ml_rt_ctx.holdout_ring[sync_u64[2] % (uint64_t)MlOpRtCtx::HOLDOUT_RING_SZ];
-            sl.token = sync_u64[2];
-            sl.cnt   = (int)sync_u64[3];
-            sl.recs  = std::move(pushed_recs);
-        } else {
+    }
+    int rx_ok_all = 0;
+    MPI_Allreduce(&rx_ok_loc, &rx_ok_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!rx_ok_all) {
+        g_ml_rt_ctx.stat_train_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return false;
+    }
+
+    /* Phase 3 (Submit on Rank 0 & install matching holdout rows + advance token on EVERY rank): */
+    if(ThisTask == 0) {
+        try {
+            if(ml_engine_set_slot_owner(g_ml_rt_ctx.op_id, 0, 0) &&
+               ml_engine_stage_samples_host(g_ml_rt_ctx.op_id, 0, tr_recs.data(), tr_keys.data(),
+                                            nullptr, (int)tr_keys.size(), false) &&
+               ml_engine_dag_submit(g_ml_rt_ctx.op_id, 0, dreq) != 0ULL) {
+                g_ml_rt_ctx.next_pub_tok++;
+                g_ml_rt_ctx.stat_async_submits++;
+                sub_ok = 1;
+            }
+        } catch(...) {
             sub_ok = 0;
         }
+    }
+    MPI_Bcast(&sub_ok, 1, MPI_INT, 0, comm);
+    if(sub_ok != 0) {
+        MPI_Bcast(pushed_recs.data(), (int)n_dbl, MPI_DOUBLE, 0, comm);
+        const uint64_t htok_use = hdr_u64[2];
+        g_ml_rt_ctx.next_holdout_tok = htok_use + 1ULL;
+        auto &sl = g_ml_rt_ctx.holdout_ring[htok_use % (uint64_t)MlOpRtCtx::HOLDOUT_RING_SZ];
+        sl.token = htok_use;
+        sl.cnt   = (int)hdr_u64[3];
+        sl.recs  = std::move(pushed_recs);
     }
     g_ml_rt_ctx.stat_train_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return (sub_ok != 0);
