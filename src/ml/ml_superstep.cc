@@ -430,6 +430,11 @@ struct MlSsLiveCtx
 
 static MlSsLiveCtx g_ss_ctx;
 
+extern "C" void ss_record_carried_chord_dp(int idx)
+{
+    if(idx >= 0) {g_ss_ctx.carried_dp_idx.push_back(idx);}
+}
+
 #ifndef GIZMO_ML_STANDALONE_TEST
 static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, bool is_commit);
 static void ss_mp_sum_crosscut_pe_ledger(MlSsLiveCtx *c, int64_t ti_cutoff, double dp_out[3], double &dE_out);

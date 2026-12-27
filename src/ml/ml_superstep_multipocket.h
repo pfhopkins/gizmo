@@ -24,6 +24,12 @@
 #include <cmath>
 #include <vector>
 
+#ifndef GIZMO_ML_STANDALONE_TEST
+extern "C" void ss_record_carried_chord_dp(int idx);
+#else
+static inline void ss_record_carried_chord_dp(int) {}
+#endif
+
 namespace ml_ss_mp_coord {
 
 #ifdef GAMMA_DEFAULT
@@ -163,6 +169,7 @@ struct CfPocketCtx {
     long long                    snap_stage_rearranges = 0LL;
 
     /* Telemetry */
+    double   last_commit_max_dx  = 0.0;
     uint64_t stat_windows        = 0ULL;
     uint64_t stat_committed      = 0ULL;
     uint64_t stat_rejected       = 0ULL;
@@ -195,6 +202,21 @@ static double      g_cf_discovery_overhead_ms = 0.0;
 static uint64_t    g_cf_disc_rej_trunc       = 0ULL;
 static uint64_t    g_cf_disc_rej_cand        = 0ULL;
 static uint64_t    g_cf_disc_rej_bcut        = 0ULL;
+
+struct CfRejectCooldown {
+    double  x[3]     = {0.0, 0.0, 0.0};
+    double  r        = 0.0;
+    int64_t ti_until = 0LL;
+};
+static std::vector<CfRejectCooldown> g_cf_reject_cooldowns;
+
+static inline void cf_record_reject_cooldown(const double x[3], double r, int seed_bin)
+{
+    const int b_cl = std::min(TIMEBINS - 2, std::max(0, seed_bin + 3));
+    const int64_t ti_u = (int64_t)All.Ti_Current + (1LL << b_cl);
+    if(g_cf_reject_cooldowns.size() >= 32u) {g_cf_reject_cooldowns.erase(g_cf_reject_cooldowns.begin());}
+    g_cf_reject_cooldowns.push_back({{x[0], x[1], x[2]}, std::max(0.05, r), ti_u});
+}
 
 /* Native per-axis periodicity helpers matching src/declarations/macros.h:67-100 bit-for-bit
  * (BOX_REFLECT_{X,Y,Z} and BOX_OUTFLOW_{X,Y,Z} are non-periodic even when BOX_PERIODIC is set!). */
@@ -1108,12 +1130,23 @@ static bool cf_ad_apply_scratch(void *user_ctx, const MlParticleKey *keys, int n
     (void)scratch_buf; (void)scratch_used; (void)fg_exec;
     CfPocketCtx *pc = static_cast<CfPocketCtx *>(user_ctx);
     if(!cf_validate_members_match(pc, keys, n_local, pc ? &pc->proposed_out : nullptr)) {return false;}
+    double max_dx = 0.0;
     for(int k = 0; k < n_local; k++) {
         const int i = pc->member_indices[(size_t)k];
+        const double v_old[3] = {(double)P[i].Vel[0], (double)P[i].Vel[1], (double)P[i].Vel[2]};
+        const double p_old[3] = {(double)P[i].Pos[0], (double)P[i].Pos[1], (double)P[i].Pos[2]};
+        const double dx_i = cf_wrapped_dist(p_old, pc->proposed_out[(size_t)k].x1);
+        if(std::isfinite(dx_i) && dx_i > max_dx) {max_dx = dx_i;}
         const double ne_k = ((size_t)k < pc->proposed_ne.size()) ? pc->proposed_ne[(size_t)k] : -1.0;
         const MlCfMemberState *ost = ((size_t)k < pc->open_states.size()) ? &pc->open_states[(size_t)k] : nullptr;
         cf_write_evolved_member_state(i, pc->proposed_out[(size_t)k], ne_k, pc->open_dt_phys, ost);
+        const double m_i = (double)P[i].Mass;
+        for(int d = 0; d < 3; d++) {
+            P[i].dp[d] += ((double)P[i].Vel[d] - v_old[d]) * m_i;
+        }
+        ::ss_record_carried_chord_dp(i);
     }
+    pc->last_commit_max_dx = max_dx;
     cf_spatial_grid_relink_members(pc->member_indices);
     cf_notify_native_pos_h_dirty(pc->member_indices);
     return true;
@@ -2715,6 +2748,18 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             excl.push_back({{em.x_com[0], em.x_com[1], em.x_com[2]}, em.r_cut});
         }
     }
+    {
+        const int64_t ti_cur = (int64_t)All.Ti_Current;
+        size_t w_i = 0u;
+        for(size_t k = 0u; k < g_cf_reject_cooldowns.size(); k++) {
+            if(ti_cur < g_cf_reject_cooldowns[k].ti_until) {
+                g_cf_reject_cooldowns[w_i++] = g_cf_reject_cooldowns[k];
+                excl.push_back({{g_cf_reject_cooldowns[k].x[0], g_cf_reject_cooldowns[k].x[1], g_cf_reject_cooldowns[k].x[2]},
+                                g_cf_reject_cooldowns[k].r});
+            }
+        }
+        g_cf_reject_cooldowns.resize(w_i);
+    }
 
     /* 3. Iterative O(1)-byte MAXLOC discovery across free core-flow pocket slots */
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -2847,6 +2892,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         if(trunc_any != 0) {
             g_cf_disc_rej_trunc++;
+            cf_record_reject_cooldown(seed_x, std::max(0.05, r_min_cand), loc_seed_bin);
             excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, std::max(0.05, r_min_cand)});
             continue;
         }
@@ -2878,6 +2924,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         if(best_s < 0) {
             g_cf_disc_rej_cand++;
+            cf_record_reject_cooldown(seed_x, r_min_cand, loc_seed_bin);
             excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_min_cand});
             continue;
         }
@@ -3447,6 +3494,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(mode == 1) {pc.acc_overhead_ms += ev_ms_tot;}
         if(!prop_ok) {
             pc.stat_rejected++;
+            cf_record_reject_cooldown(seed_x, r_cut, loc_seed_bin);
             if(mode == 1 && cf_decide_recal_on_reject(hit_jitter_or_gas, hit_headroom, cb.headroom_recal_used)) {
                 pc.cal_epoch++;
                 pc.shadow_verified_dt      = 0.0;
@@ -4220,8 +4268,15 @@ static void cf_close_due_windows(void)
         gpu_particles_arena_invalidate();
 #ifndef SELFGRAVITY_OFF
         if(committed || did_rec) {
-            TreeReconstructFlag = 1;
-            gpu_step_sidx_invalidate();
+            double loc_dx = (committed && !did_rec) ? pc.last_commit_max_dx : 1.0e30;
+            double glob_dx = 0.0;
+            MPI_Allreduce(&loc_dx, &glob_dx, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            const bool need_tree_rebuild = did_rec || (pc.meta.has_gas != 0) ||
+                                           (glob_dx > 1.0e-3 * std::max(1.0e-6, pc.meta.r_cut));
+            if(need_tree_rebuild) {
+                TreeReconstructFlag = 1;
+                gpu_step_sidx_invalidate();
+            }
         }
 #endif
     }
