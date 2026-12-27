@@ -443,6 +443,9 @@ void spawn_sink_wind_feedback(void)
 #ifndef SINGLE_STAR_SINK_DYNAMICS
                 if(P[i].Type == 5) {wind_template_id = All.SpawnedWindCellID;}
 #endif
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                if(P[i].Type == 4) {wind_template_id = All.SpawnedWindCellID;}
+#endif
                 if(!gizmo_gpu_find_nearest_gas(sink_position[0], sink_position[1], sink_position[2],
                                                ng, wind_template_id, &dummy_gas_tag))
                 {
@@ -882,7 +885,16 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     if(is_particle_a_special_zoom_target(i)) {double rmin=All.ForceSoftening[3], r=sqrt(r2), r0=0.5*(rmin+r)*(1.+0.1*particle_random_number(i, SPAWN_RADIUS_RNG_SALT, (uint64_t)All.Ti_Current, 0)); d_r=r0;} // make sure to spawn OUTSIDE of the excision radius!
 #endif
 #if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
-    if(P[i].Type == 4) {double rmin=All.ForceSoftening[4], r=sqrt(r2), r0=0.5*(rmin+r)*(0.5+1.5*particle_random_number(i, SPAWN_RADIUS_RNG_SALT, (uint64_t)All.Ti_Current, 1)); d_r=r0;} // need a generous padding to ensure no overlaps
+    /* The template is the nearest usable gas on this rank only. If it lies beyond the star's own kernel (which counts gas on every rank), or
+     * is an earlier spawned cell, it supplies storage only: the star's kernel then sets the launch distance and the initial gas state. */
+    bool ssp_template_not_local = false;
+    if(P[i].Type == 4) {
+        if(!(launch_kernel > 0.)) {launch_kernel = ForceSoftening_KernelRadius(i);}
+        ssp_template_not_local = (r2 > launch_kernel * launch_kernel) || (P[dummy_cell_i_to_clone].ID == All.SpawnedWindCellID);
+        double rmin = All.ForceSoftening[4], r = sqrt(r2);
+        if(ssp_template_not_local) {r = (P[i].KernelRadius > 0. && P[i].NumNgb > 0.) ? DMIN(launch_kernel, P[i].Get_Particle_Size()) : KERNEL_CORE_SIZE * launch_kernel;}
+        d_r = 0.5*(rmin+r)*(0.5+1.5*particle_random_number(i, SPAWN_RADIUS_RNG_SALT, (uint64_t)All.Ti_Current, 1)); // need a generous padding to ensure no overlaps
+    }
 #endif
     long bin, bin_0; for(bin = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin] > 0) break;} /* gives minimum active timebin of any particle */
     bin_0 = bin; int i0 = i; /* save minimum timebin, also save ID of sink particle for use below */
@@ -1247,6 +1259,16 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
             gizmo_mark_kernel_radius_only_dirty_indices(&j, 1);
         }
 #endif
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        if(ssp_template_not_local) {
+            P[j].KernelRadius = launch_kernel;
+#ifdef ADAPTIVE_GRAVSOFT_FORALL
+            P[j].AGS_KernelRadius = P[j].KernelRadius;
+#endif
+            CellP[j].Density = 0; // use the isolated-cell seed below
+            gizmo_mark_kernel_radius_only_dirty_indices(&j, 1);
+        }
+#endif
         /* The density above is only a guess for the single timestep before this cell's first density
            pass, but it has to be positive and finite: a zero seed -- which is what the spawning sink
            hands over whenever no gas lies inside its own kernel, so its density estimator is empty --
@@ -1308,8 +1330,13 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         get_wind_spawn_magnetic_field(j, dummy_cell_i_to_clone, mode, jy, jz, dpdir, d_r);
 #endif
         set_eos_pressure(j, P, CellP); /* the clone carries the template's cached pressure: recompute it for this cell's own energy and density */
+#if !defined(SINGLE_STAR_SINK_DYNAMICS) || defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
 #ifndef SINGLE_STAR_SINK_DYNAMICS
-        if(bh_wind) {
+        if(bh_wind || P[i].Type == 4)
+#else
+        if(P[i].Type == 4)
+#endif
+        {
             // The first drift precedes the newborn's first hydro signal estimate.
             const double signal = DMAX(CellP[j].effective_soundspeed(), CellP[j].fast_MHD_wavespeed());
             CellP[j].MaxSignalVel = DMAX(CellP[j].MaxSignalVel, 2. * DMAX(v_magnitude_physical, signal));
