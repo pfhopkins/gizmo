@@ -1423,7 +1423,9 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
             for(int b = 0; b < n_bins; b++) {
                 const size_t idx = (size_t)b * (size_t)n_core + (size_t)i;
                 h_kap(idx)    = w.kappa[b];
-                h_qrel(idx)   = std::max(0.0, std::min(1.0, w.q_cr[b]));
+                /* Store full-window dimensionless M1 relaxation optical depth tau_cr >= 0
+                 * so retry substeps evaluate exp(-tau_cr / k_sub) without premature cutoff clipping. */
+                h_qrel(idx)   = (std::isfinite(w.q_cr[b]) && w.q_cr[b] > 0.0) ? w.q_cr[b] : 0.0;
                 double fx0 = w.cr_f[b][0], fy0 = w.cr_f[b][1], fz0 = w.cr_f[b][2];
                 if(w.has_b) {
                     const double fdb = fx0 * w.bhat[0] + fy0 * w.bhat[1] + fz0 * w.bhat[2];
@@ -1898,8 +1900,8 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                     d_E(idx) = d_E0(idx);
                     d_N(idx) = d_N0(idx);
                 }
-                const double qf = d_qrel(idx);
-                const double qs = (qf > 0.0) ? ((k_sub == 1) ? qf : pow(qf, inv_ksub)) : 0.0;
+                const double tau_sub = d_qrel(idx) * inv_ksub;
+                const double qs = (tau_sub > 0.0) ? ((tau_sub < 700.0) ? exp(-tau_sub) : 0.0) : 1.0;
                 d_kap(idx) = (1.0 - qs) * d_kap0(idx);
                 const CrImplicitVec3d q0 = d_qin0(idx);
                 const CrImplicitVec3d qin{qs * q0.x, qs * q0.y, qs * q0.z};
@@ -3304,8 +3306,8 @@ static bool run_cr_mimetic_gpu_core(const std::vector<CrGasWire> &core_w,
                     d_N(idx) = (nn < 0.0 && nn >= -1.0e-15 * fabs(n0)) ? 0.0 : nn;
                     if(more_subs) {
                         const int i = idx - b * n_core;
-                        const double qf = d_qrel(idx);
-                        const double qs = (qf > 0.0) ? pow(qf, inv_ksub) : 0.0;
+                        const double tau_sub = d_qrel(idx) * inv_ksub;
+                        const double qs = (tau_sub > 0.0) ? ((tau_sub < 700.0) ? exp(-tau_sub) : 0.0) : 1.0;
                         const CrImplicitCellDev ci = d_cells(i);
                         CrImplicitVec3d qp = d_q(idx);
                         if(ci.has_b) {
@@ -3703,8 +3705,12 @@ bool cr_implicit_schur_solve_window_collective(MPI_Comm comm,
             for(int d = 0; d < 3; d++) { w.cr_f[b][d] = cr_f_tmp[b][d]; }
             const double beta_c = bin_consts.beta_b[b] * bin_consts.c_red_b[b];
             const double kap_abs = std::fabs(kap_tmp[b]);
-            const double dt_cr_dim = (kap_abs > 1.0e-30) ? (dt_w * (1.0 / 3.0) * beta_c * beta_c / kap_abs) : 0.0;
-            w.q_cr[b]  = (dt_cr_dim > 0.0 && dt_cr_dim < 20.0) ? std::exp(-dt_cr_dim) : ((dt_cr_dim >= 20.0) ? 0.0 : 1.0);
+            /* Store full-window dimensionless M1 relaxation optical depth tau_cr = dt_w * beta^2 * c_red^2 / (3 * kappa)
+             * (never pre-clipped at 20) so shorter k_sub retries evaluate exp(-tau_cr / k_sub) faithfully. */
+            const double dt_cr_dim = (kap_abs > 1.0e-30)
+                                   ? (dt_w * (1.0 / 3.0) * beta_c * beta_c / kap_abs)
+                                   : ((beta_c > 0.0 && dt_w > 0.0) ? 1.0e12 : 0.0);
+            w.q_cr[b]  = (std::isfinite(dt_cr_dim) && dt_cr_dim > 0.0) ? dt_cr_dim : 0.0;
             w.kappa[b] = kap_tmp[b] * inv_am2;
             w.f_ne[b]  = fne_tmp[b];
         }

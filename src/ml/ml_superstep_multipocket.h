@@ -2498,12 +2498,15 @@ struct CfSpatialGrid {
 
     bool is_valid_for_query(uint64_t topo_ep) const
     {
+        const long long cur_step = (long long)All.NumCurrentTiStep;
         return !force_rebuild &&
                pending_ev_spheres.empty() &&
                (topo_ep == built_topo_ep) &&
                (built_n == NumPart) &&
                ((int)nodes.size() >= NC) &&
                (last_sync_step >= 0) &&
+               (cur_step >= last_sync_step) &&
+               (cur_step <= last_sync_step + 1) &&
                (current_max_drift() <= cell_w_min);
     }
 
@@ -2659,7 +2662,9 @@ struct CfSpatialGrid {
         truncated_out = false;
         if(built_n <= 0 || (int)nodes.size() < NC) {return;}
         const double drift_pad = current_max_drift();
-        const double r_glob = std::max(1.5 * r_core, r_core + std::max(h_in_max, h_gas_max_loc)) + drift_pad;
+        const double h_glob_eff = std::min((double)All.MaxKernelRadius,
+                                           h_gas_max_loc * std::exp(0.1) * (1.0 + 1.0e-12));
+        const double r_glob = std::max(1.5 * r_core, r_core + std::max(h_in_max, h_glob_eff)) + drift_pad;
         int lo[3], hi[3];
         for(int d = 0; d < 3; d++) {
             lo[d] = (int)std::floor((ctr[d] - r_glob - gmin[d]) * inv_w[d]);
@@ -4666,10 +4671,14 @@ static void cf_close_due_windows(void)
                 if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
                 double pi[3];
                 cf_current_pos(i, pi);
-                const double ri = cf_wrapped_dist(pi, xc1);
-                /* Cover BOTH live closing KernelRadius AND the exact committed endpoint radius
-                 * ml_cf_evolved_kernel_radius(open.h_kernel, open.rho, proposed.rho1) so the
-                 * pre-commit contact check can NEVER miss a neighbor reached by the committed radius! */
+                double ri = cf_wrapped_dist(pi, xc1);
+                /* Cover BOTH live drifted position/radius AND the exact committed endpoint
+                 * proposed_out[k].x1 / ml_cf_evolved_kernel_radius() so pre-commit contact
+                 * checks can NEVER miss a neighbor reached by the committed state! */
+                if(k < pc.proposed_out.size()) {
+                    const double ri_prop = cf_wrapped_dist(pc.proposed_out[k].x1, xc1);
+                    if(std::isfinite(ri_prop) && ri_prop > ri) {ri = ri_prop;}
+                }
                 double hi = std::max(0.0, (double)P[i].KernelRadius);
                 if(k < pc.proposed_out.size() && std::isfinite(pc.proposed_out[k].rho1) && pc.proposed_out[k].rho1 > 1.0e-30) {
                     const double h_comm = ml_cf_evolved_kernel_radius(
@@ -4706,31 +4715,9 @@ static void cf_close_due_windows(void)
                     long long dc_c = 0, rr_c = 0;
                     ghost_exchange_topology_stamp(&dc_c, &rr_c);
                     const uint64_t topo_c = ml_engine_pack_topology_epoch(dc_c, rr_c);
-                    if(g_cf_spatial_grid.ti_built != (int64_t)All.Ti_Current) {
-                        if(cf_allow_full_grid_rebuild()) {
-                            /* Large-active step: exact OpenMP live-state gas check with exp(0.1) drift bound. */
-                            int hit_live = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:hit_live) if(N_gas >= 4096)
-#endif
-                            for(int j = 0; j < N_gas; j++) {
-                                if(hit_live) {continue;}
-                                if(P[j].Type != 0 || !(P[j].Mass > 0.0)) {continue;}
-                                if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {continue;}
-                                double pj[3];
-                                cf_current_pos(j, pj);
-                                const double rj = cf_wrapped_dist(pj, xc1);
-                                const double hj = cf_ext_gas_h_cur(j);
-                                if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {hit_live = 1;}
-                            }
-                            if(hit_live) {loc_ic = 1;}
-                        } else {
-                            /* Sparse step with stale grid: never run an O(N_gas) scan; route fail-closed to recovery. */
-                            loc_ic = 1;
-                        }
-                    } else if(!g_cf_spatial_grid.is_valid_for_query(topo_c)) {
-                        loc_ic = 1;
-                    } else {
+                    if(g_cf_spatial_grid.is_valid_for_query(topo_c)) {
+                        /* Certified across ticks via last_sync_step + 1 (at most one un-relinked drift),
+                         * current_max_drift() <= cell_w_min, and exact exp(0.1) support expansion bound. */
                         const int close_visit_cap = cf_allow_full_grid_rebuild()
                                                         ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
                         bool close_trunc = false;
@@ -4745,6 +4732,26 @@ static void cf_close_due_windows(void)
                             return true;
                         });
                         if(close_trunc) {loc_ic = 1;}
+                    } else if(cf_allow_full_grid_rebuild()) {
+                        /* Large-active step with uncertified grid: exact OpenMP live-state gas check. */
+                        int hit_live = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:hit_live) if(N_gas >= 4096)
+#endif
+                        for(int j = 0; j < N_gas; j++) {
+                            if(hit_live) {continue;}
+                            if(P[j].Type != 0 || !(P[j].Mass > 0.0)) {continue;}
+                            if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {continue;}
+                            double pj[3];
+                            cf_current_pos(j, pj);
+                            const double rj = cf_wrapped_dist(pj, xc1);
+                            const double hj = cf_ext_gas_h_cur(j);
+                            if(rj <= glob_ienv[0] + std::max(hj, glob_ienv[1])) {hit_live = 1;}
+                        }
+                        if(hit_live) {loc_ic = 1;}
+                    } else {
+                        /* Sparse step with uncertified grid: never scan O(N_gas); route fail-closed to recovery. */
+                        loc_ic = 1;
                     }
                 }
             }
