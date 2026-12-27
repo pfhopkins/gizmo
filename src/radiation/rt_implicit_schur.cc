@@ -2447,35 +2447,45 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     double max_disp_over_h_loc = 0.0;
     double max_rad_disp_over_h_loc = 0.0;
     std::vector<int> core_sorted;
-    core_sorted.reserve((size_t)std::max(0, n_core_gas_loc));
-    for(int g = 0; g < n_core_gas_loc; g++) {
-        const int i = core_gas_idx[g];
-        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
-        core_sorted.push_back(i);
-        const double hi = std::max(1.0e-30, (double)P[i].KernelRadius);
-        double rx_c = (double)P[i].Pos[0] - x_cut[0];
-        double ry_c = (double)P[i].Pos[1] - x_cut[1];
-        double rz_c = (double)P[i].Pos[2] - x_cut[2];
-        rt_wrap_delta(rx_c, ry_c, rz_c);
-        const double r_c = sqrt(rx_c*rx_c + ry_c*ry_c + rz_c*rz_c);
-        if(r_c > r_core_max_loc) {r_core_max_loc = r_c;}
-        if(r_c + hi > r_core_h_max_loc) {r_core_h_max_loc = r_c + hi;}
-        if(core_pos_end) {
-            double dx = core_pos_end[g * 3 + 0] - (double)P[i].Pos[0];
-            double dy = core_pos_end[g * 3 + 1] - (double)P[i].Pos[1];
-            double dz = core_pos_end[g * 3 + 2] - (double)P[i].Pos[2];
-            rt_wrap_delta(dx, dy, dz);
-            const double disp_h = sqrt(dx*dx + dy*dy + dz*dz) / hi;
-            if(disp_h > max_disp_over_h_loc) {max_disp_over_h_loc = disp_h;}
-            double rx1 = core_pos_end[g * 3 + 0] - x_cut[0];
-            double ry1 = core_pos_end[g * 3 + 1] - x_cut[1];
-            double rz1 = core_pos_end[g * 3 + 2] - x_cut[2];
-            rt_wrap_delta(rx1, ry1, rz1);
-            const double dr_h = std::fabs(sqrt(rx1*rx1 + ry1*ry1 + rz1*rz1) - r_c) / hi;
-            if(dr_h > max_rad_disp_over_h_loc) {max_rad_disp_over_h_loc = dr_h;}
+    int p1_alloc_loc = 1;
+    try {
+        core_sorted.reserve((size_t)std::max(0, n_core_gas_loc));
+        for(int g = 0; g < n_core_gas_loc; g++) {
+            const int i = core_gas_idx[g];
+            if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+            core_sorted.push_back(i);
+            const double hi = std::max(1.0e-30, (double)P[i].KernelRadius);
+            double rx_c = (double)P[i].Pos[0] - x_cut[0];
+            double ry_c = (double)P[i].Pos[1] - x_cut[1];
+            double rz_c = (double)P[i].Pos[2] - x_cut[2];
+            rt_wrap_delta(rx_c, ry_c, rz_c);
+            const double r_c = sqrt(rx_c*rx_c + ry_c*ry_c + rz_c*rz_c);
+            if(r_c > r_core_max_loc) {r_core_max_loc = r_c;}
+            if(r_c + hi > r_core_h_max_loc) {r_core_h_max_loc = r_c + hi;}
+            if(core_pos_end) {
+                double dx = core_pos_end[g * 3 + 0] - (double)P[i].Pos[0];
+                double dy = core_pos_end[g * 3 + 1] - (double)P[i].Pos[1];
+                double dz = core_pos_end[g * 3 + 2] - (double)P[i].Pos[2];
+                rt_wrap_delta(dx, dy, dz);
+                const double disp_h = sqrt(dx*dx + dy*dy + dz*dz) / hi;
+                if(disp_h > max_disp_over_h_loc) {max_disp_over_h_loc = disp_h;}
+                double rx1 = core_pos_end[g * 3 + 0] - x_cut[0];
+                double ry1 = core_pos_end[g * 3 + 1] - x_cut[1];
+                double rz1 = core_pos_end[g * 3 + 2] - x_cut[2];
+                rt_wrap_delta(rx1, ry1, rz1);
+                const double dr_h = std::fabs(sqrt(rx1*rx1 + ry1*ry1 + rz1*rz1) - r_c) / hi;
+                if(dr_h > max_rad_disp_over_h_loc) {max_rad_disp_over_h_loc = dr_h;}
+            }
         }
+        std::sort(core_sorted.begin(), core_sorted.end());
+    } catch(...) {
+        p1_alloc_loc = 0;
     }
-    std::sort(core_sorted.begin(), core_sorted.end());
+    int p1_alloc_all = p1_alloc_loc;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&p1_alloc_loc, &p1_alloc_all, 1, MPI_INT, MPI_LAND, comm);
+    }
+    if(!p1_alloc_all) {return false;}
     auto is_core_idx = [&](int idx) -> bool {
         return std::binary_search(core_sorted.begin(), core_sorted.end(), idx);
     };
@@ -2494,70 +2504,76 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
         return false;
     }
 
+    int loc_veto_flag = 0;
     if(!is_modeb) {
-        auto check_add_ghost = [&](int i) {
-            if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0) || is_core_idx(i)) {return;}
-            double dx = (double)P[i].Pos[0] - x_cut[0];
-            double dy = (double)P[i].Pos[1] - x_cut[1];
-            double dz = (double)P[i].Pos[2] - x_cut[2];
-            rt_wrap_delta(dx, dy, dz);
-            const double r = sqrt(dx*dx + dy*dy + dz*dz);
-            if(r <= r_core_h_max || (r - (double)P[i].KernelRadius) <= r_core_max) {
-                ext_ghost_local.push_back(i);
-            }
-        };
-        /* Prefer O(N_active log N_gas) BH tree range walk when a valid tree is built;
-         * fall back to direct N_gas scan only on unit tests without a tree or if tree walk aborts. */
-        bool tree_walk_ok = false;
-        if(Nodes && Extnodes && Nextnode && All.TreeNodeIndexBase > 0 && MaxNodes > 0 && Numnodestree > 0) {
-            tree_walk_ok = true;
-            const int t_slots   = All.TreeParticleSlots;
-            const int t_base    = All.TreeNodeIndexBase;
-            const int t_loc_end = t_base + std::min(Numnodestree, MaxNodes);
-            const int t_for_end = t_base + MaxNodes + MaxForeignNodes;
-            int no = t_base;
-            while(no >= 0) {
-                if(no < t_slots) {
-                    const int j = no;
-                    no = Nextnode[no];
-                    if(j < N_gas) {check_add_ghost(j);}
-                } else if(no < t_base) {
-                    tree_walk_ok = false;
-                    ext_ghost_local.clear();
-                    break;
-                } else if(no < t_loc_end) {
-                    tree_node_bring_current(no, All.Ti_Current);
-                    const struct NODE *nd = &Nodes[no];
-                    const double half   = 0.5 * (double)nd->len;
-                    const double hmax_n = (double)Extnodes[no].hmax;
-                    double dx = (double)nd->center[0] - x_cut[0];
-                    double dy = (double)nd->center[1] - x_cut[1];
-                    double dz = (double)nd->center[2] - x_cut[2];
-                    rt_wrap_delta(dx, dy, dz);
-                    const double ax = std::max(0.0, std::fabs(dx) - half);
-                    const double ay = std::max(0.0, std::fabs(dy) - half);
-                    const double az = std::max(0.0, std::fabs(dz) - half);
-                    const double r_node_min = sqrt(ax*ax + ay*ay + az*az);
-                    if(r_node_min > r_core_h_max && (r_node_min - hmax_n) > r_core_max) {
-                        no = nd->u.d.sibling;
+        try {
+            auto check_add_ghost = [&](int i) {
+                if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0) || is_core_idx(i)) {return;}
+                double dx = (double)P[i].Pos[0] - x_cut[0];
+                double dy = (double)P[i].Pos[1] - x_cut[1];
+                double dz = (double)P[i].Pos[2] - x_cut[2];
+                rt_wrap_delta(dx, dy, dz);
+                const double r = sqrt(dx*dx + dy*dy + dz*dz);
+                if(r <= r_core_h_max || (r - (double)P[i].KernelRadius) <= r_core_max) {
+                    ext_ghost_local.push_back(i);
+                }
+            };
+            /* Prefer O(N_active log N_gas) BH tree range walk when a valid tree is built;
+             * fall back to direct N_gas scan only on unit tests without a tree or if tree walk aborts. */
+            bool tree_walk_ok = false;
+            if(Nodes && Extnodes && Nextnode && All.TreeNodeIndexBase > 0 && MaxNodes > 0 && Numnodestree > 0) {
+                tree_walk_ok = true;
+                const int t_slots   = All.TreeParticleSlots;
+                const int t_base    = All.TreeNodeIndexBase;
+                const int t_loc_end = t_base + std::min(Numnodestree, MaxNodes);
+                const int t_for_end = t_base + MaxNodes + MaxForeignNodes;
+                int no = t_base;
+                while(no >= 0) {
+                    if(no < t_slots) {
+                        const int j = no;
+                        no = Nextnode[no];
+                        if(j < N_gas) {check_add_ghost(j);}
+                    } else if(no < t_base) {
+                        tree_walk_ok = false;
+                        ext_ghost_local.clear();
+                        break;
+                    } else if(no < t_loc_end) {
+                        tree_node_bring_current(no, All.Ti_Current);
+                        const struct NODE *nd = &Nodes[no];
+                        const double half   = 0.5 * (double)nd->len;
+                        const double hmax_n = (double)Extnodes[no].hmax;
+                        double dx = (double)nd->center[0] - x_cut[0];
+                        double dy = (double)nd->center[1] - x_cut[1];
+                        double dz = (double)nd->center[2] - x_cut[2];
+                        rt_wrap_delta(dx, dy, dz);
+                        const double ax = std::max(0.0, std::fabs(dx) - half);
+                        const double ay = std::max(0.0, std::fabs(dy) - half);
+                        const double az = std::max(0.0, std::fabs(dz) - half);
+                        const double r_node_min = sqrt(ax*ax + ay*ay + az*az);
+                        if(r_node_min > r_core_h_max && (r_node_min - hmax_n) > r_core_max) {
+                            no = nd->u.d.sibling;
+                        } else {
+                            no = nd->u.d.nextnode;
+                        }
+                    } else if(no < t_for_end) {
+                        no = Nodes[no].u.d.sibling;
                     } else {
-                        no = nd->u.d.nextnode;
+                        no = Nextnode[t_slots + (no - t_for_end)];
                     }
-                } else if(no < t_for_end) {
-                    no = Nodes[no].u.d.sibling;
-                } else {
-                    no = Nextnode[t_slots + (no - t_for_end)];
                 }
             }
-        }
-        if(!tree_walk_ok) {
-            for(int i = 0; i < N_gas; i++) {check_add_ghost(i);}
+            if(!tree_walk_ok) {
+                for(int i = 0; i < N_gas; i++) {check_add_ghost(i);}
+            }
+        } catch(...) {
+            ext_ghost_local.clear();
+            loc_veto_flag = 1;
         }
     }
 
     /* 2. Collect local interior RT sources & check straddling/accreted/drift fail-closed gates */
-    int loc_veto_flag = 0;
     std::vector<RtImpSrcWire> loc_srcs;
+    try {
     for(int s = 0; s < n_core_src_loc; s++) {
         const int i = core_src_idx[s];
         if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0) || P[i].Type == 0) {continue;}
@@ -2607,6 +2623,10 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {sw.lum_rate[kf] = lum[kf];}
         loc_srcs.push_back(sw);
     }
+    } catch(...) {
+        loc_srcs.clear();
+        loc_veto_flag = 1;
+    }
 
     /* 3. Collective cap & veto check (guarding 32-bit MPI byte counts) */
     int loc_cnts[4]  = {n_core_gas_loc, (int)ext_ghost_local.size(), (int)loc_srcs.size(), loc_veto_flag};
@@ -2629,21 +2649,46 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     }
     if(glob_cnts[3] != 0) {return false;}
 
-    /* 4. Collective MPI_Allgatherv of compact gas & source wires (deterministic global ID order) */
+    /* 4. Collective MPI_Allgatherv of compact gas & source wires (deterministic global ID order).
+     * Pre-allocate ALL local & global wire buffers and MPI count/displ vectors under a collective
+     * OOM vote BEFORE invoking any MPI_Allgather / MPI_Allgatherv! */
+    std::vector<RtImpGasWire> loc_core_wires, loc_ghost_wires, glob_core, glob_ghost;
+    std::vector<RtImpSrcWire> glob_srcs;
+    std::vector<int> wire_rcnts, wire_rdispls;
+    int wire_alloc_loc = 1;
+    try {
+        loc_core_wires.resize((size_t)n_core_gas_loc);
+        loc_ghost_wires.resize(ext_ghost_local.size());
+        glob_core.resize((size_t)n_core_glob);
+        glob_ghost.resize((size_t)n_ghost_glob);
+        glob_srcs.resize((size_t)n_src_glob);
+        if(n_ranks > 1) {
+            wire_rcnts.assign((size_t)n_ranks, 0);
+            wire_rdispls.assign((size_t)n_ranks, 0);
+        }
+    } catch(...) {
+        wire_alloc_loc = 0;
+    }
+    int wire_alloc_all = wire_alloc_loc;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&wire_alloc_loc, &wire_alloc_all, 1, MPI_INT, MPI_LAND, comm);
+    }
+    if(!wire_alloc_all) {return false;}
+
     auto gather_wires = [&](const auto &loc_vec, auto &glob_vec) {
         using T = typename std::decay<decltype(loc_vec)>::type::value_type;
-        if(n_ranks == 1) {glob_vec = loc_vec; return;}
-        std::vector<int> rcnts((size_t)n_ranks, 0), rdispls((size_t)n_ranks, 0);
+        if(n_ranks == 1) {
+            if(!loc_vec.empty()) {std::memcpy(glob_vec.data(), loc_vec.data(), loc_vec.size() * sizeof(T));}
+            return;
+        }
         int my_bytes = (int)(loc_vec.size() * sizeof(T));
-        MPI_Allgather(&my_bytes, 1, MPI_INT, rcnts.data(), 1, MPI_INT, comm);
+        MPI_Allgather(&my_bytes, 1, MPI_INT, wire_rcnts.data(), 1, MPI_INT, comm);
         int tot_bytes = 0;
-        for(int r = 0; r < n_ranks; r++) {rdispls[(size_t)r] = tot_bytes; tot_bytes += rcnts[(size_t)r];}
-        glob_vec.resize((size_t)tot_bytes / sizeof(T));
+        for(int r = 0; r < n_ranks; r++) {wire_rdispls[(size_t)r] = tot_bytes; tot_bytes += wire_rcnts[(size_t)r];}
         MPI_Allgatherv(loc_vec.empty() ? nullptr : loc_vec.data(), my_bytes, MPI_BYTE,
-                       glob_vec.empty() ? nullptr : glob_vec.data(), rcnts.data(), rdispls.data(), MPI_BYTE, comm);
+                       glob_vec.empty() ? nullptr : glob_vec.data(), wire_rcnts.data(), wire_rdispls.data(), MPI_BYTE, comm);
     };
 
-    std::vector<RtImpGasWire> loc_core_wires((size_t)n_core_gas_loc);
     for(int g = 0; g < n_core_gas_loc; g++) {
         const int i = core_gas_idx[g];
         RtImpGasWire &w = loc_core_wires[(size_t)g];
@@ -2656,7 +2701,6 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
         }
         w.u_hydro_end = core_u_hydro_end ? core_u_hydro_end[g] : (double)CellP[i].InternalEnergy;
     }
-    std::vector<RtImpGasWire> loc_ghost_wires(ext_ghost_local.size());
     for(size_t k = 0; k < ext_ghost_local.size(); k++) {
         const int i = ext_ghost_local[k];
         RtImpGasWire &w = loc_ghost_wires[k];
@@ -2667,8 +2711,6 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
         w.u_hydro_end = (double)CellP[i].InternalEnergy;
     }
 
-    std::vector<RtImpGasWire> glob_core, glob_ghost;
-    std::vector<RtImpSrcWire> glob_srcs;
     gather_wires(loc_core_wires, glob_core);
     gather_wires(loc_ghost_wires, glob_ghost);
     gather_wires(loc_srcs, glob_srcs);
@@ -2684,17 +2726,30 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
 
     const int n_tot = n_core_glob + n_ghost_glob;
     RtImpDevWs &ws = g_rt_imp_ctx.ws;
-    int ws_ok_loc = ws.ensure_cells(n_core_glob, n_tot, n_src_glob) ? 1 : 0;
+    std::vector<double>  u_open, du_hydro_rate, e_open, zero_dv, ghost_dE, dv_rad, h_all_dt;
+    std::vector<uint8_t> is_bndry_ring, h_all_act;
+    int ws_ok_loc = 1;
+    try {
+        if(!ws.ensure_cells(n_core_glob, n_tot, n_src_glob)) {ws_ok_loc = 0;}
+        if(ws_ok_loc) {
+            u_open.assign((size_t)n_core_glob, 0.0);
+            du_hydro_rate.assign((size_t)n_core_glob, 0.0);
+            e_open.assign((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS, 0.0);
+            is_bndry_ring.assign((size_t)n_core_glob, 0u);
+            zero_dv.assign((size_t)n_core_glob * 3u, 0.0);
+            ghost_dE.assign((size_t)std::max(1, n_ghost_glob) * (size_t)N_RT_FREQ_BINS, 0.0);
+            dv_rad.assign((size_t)n_core_glob * 3u, 0.0);
+            h_all_act.assign((size_t)n_core_glob, 1u);
+            h_all_dt.assign((size_t)n_core_glob, 0.0);
+        }
+    } catch(...) {
+        ws_ok_loc = 0;
+    }
     int ws_ok_glob = 0;
     MPI_Allreduce(&ws_ok_loc, &ws_ok_glob, 1, MPI_INT, MPI_LAND, comm);
     if(!ws_ok_glob) {return false;}
     struct particle_data *h_P = ws.h_P_sub.data();
     struct gas_cell_data *h_C = ws.h_C_sub.data();
-
-    std::vector<double> u_open((size_t)n_core_glob, 0.0);
-    std::vector<double> du_hydro_rate((size_t)n_core_glob, 0.0);
-    std::vector<double> e_open((size_t)n_core_glob * (size_t)N_RT_FREQ_BINS, 0.0);
-    std::vector<uint8_t> is_bndry_ring((size_t)n_core_glob, 0u);
     for(int i = 0; i < n_core_glob; i++) {
         h_P[i] = glob_core[(size_t)i].p_row;
         h_C[i] = glob_core[(size_t)i].c_row;
@@ -2736,8 +2791,6 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     rt_copy_h2d(ws.d_du_hydro, du_hydro_rate.data(), (size_t)n_core_glob);
     if(n_src_glob > 0) {rt_copy_h2d(ws.d_srcs, glob_srcs.data(), (size_t)n_src_glob);}
 
-    std::vector<double> zero_dv((size_t)n_core_glob * 3u, 0.0);
-    std::vector<double> ghost_dE((size_t)std::max(1, n_ghost_glob) * (size_t)N_RT_FREQ_BINS, 0.0);
     rt_copy_h2d(ws.d_dv_rad,   zero_dv.data(),  zero_dv.size());
     rt_copy_h2d(ws.d_ghost_dE, ghost_dE.data(), ghost_dE.size());
 
@@ -2803,10 +2856,16 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
             rt_copy_h2d(ws.d_C_sub, h_C, (size_t)n_core_glob);
         }
 
-        rt_build_csr_graph(h_P, n_core_glob, n_tot, graph);
-        const size_t nnz = graph.col_idx.size();
-        const size_t nge = graph.ghost_edge_idx.size();
-        int ed_ok_loc = ws.ensure_edges(nnz, /*need_explicit_edges=*/(!want_schur_pcg || allow_explicit_fallback), nge) ? 1 : 0;
+        size_t nnz = 0u, nge = 0u;
+        int ed_ok_loc = 1;
+        try {
+            rt_build_csr_graph(h_P, n_core_glob, n_tot, graph);
+            nnz = graph.col_idx.size();
+            nge = graph.ghost_edge_idx.size();
+            ed_ok_loc = ws.ensure_edges(nnz, /*need_explicit_edges=*/(!want_schur_pcg || allow_explicit_fallback), nge) ? 1 : 0;
+        } catch(...) {
+            ed_ok_loc = 0;
+        }
         int ed_ok_glob = 0;
         MPI_Allreduce(&ed_ok_loc, &ed_ok_glob, 1, MPI_INT, MPI_LAND, comm);
         if(!ed_ok_glob) {solver_ok = false; break;}
@@ -2840,8 +2899,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
             const int K_macro = (k_macro_override > 0) ? k_macro_override : rt_choose_k_macro(h_P, n_core_glob, dt_seg);
             const double dt_m = dt_seg / (double)K_macro;
 
-            std::vector<uint8_t> h_all_act((size_t)n_core_glob, 1u);
-            std::vector<double>  h_all_dt((size_t)n_core_glob, dt_m);
+            std::fill(h_all_dt.begin(), h_all_dt.end(), dt_m);
             rt_copy_h2d(ws.d_act, h_all_act.data(), (size_t)n_core_glob);
             rt_copy_h2d(ws.d_cdt, h_all_dt.data(),  (size_t)n_core_glob);
 
@@ -2965,7 +3023,6 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     MPI_Allreduce(&loc_ok, &glob_ok, 1, MPI_INT, MPI_LAND, comm);
     if(!glob_ok) {return false;}
 
-    std::vector<double> dv_rad((size_t)n_core_glob * 3u, 0.0);
     rt_copy_d2h(h_C, ws.d_C_sub, (size_t)n_core_glob);
     rt_copy_d2h(dv_rad.data(), ws.d_dv_rad, dv_rad.size());
     if(track_ghost) {rt_copy_d2h(ghost_dE.data(), ws.d_ghost_dE, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}

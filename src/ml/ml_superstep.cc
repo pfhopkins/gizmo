@@ -5709,9 +5709,6 @@ static inline bool ml_superstep_runtime_config_supported(void)
 #if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
     return false;
 #endif
-#if defined(RADTRANSFER) && defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-    return false;
-#endif
     if(g_ss_ctx.pot_kind == 0) {
         /* Comoving gas runs are unconditionally excluded at O(1); pure collisionless comoving runs
          * still reach primary's existing Mode A eligibility checks while core-flow stays non-comoving. */
@@ -7447,12 +7444,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     (void)native_bins; (void)n_act;
     return;
 #endif
-#if defined(RADTRANSFER) && defined(COOLING) && defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-    /* Host-library cooling (CHIMES/Grackle/SGChem) has no device scratch path: decline at compile time
-     * before any per-window work or collectives. */
-    (void)native_bins; (void)n_act;
-    return;
-#endif
+    /* Note: host-library cooling (COOLING_SOLVE_IN_HOST_LIBRARY) is enforced cohort-aware via
+     * stage41_admission_allowed() on gas pockets (primary glob_any_gas and CoreFlow pm.has_gas),
+     * so pure collisionless N-body pockets remain eligible while gas stays on native RT+cooling. */
     /* Strict O(1) tiny-N fast-return (ZERO NumPart scans, ZERO MPI collectives on tiny-N fallback steps!):
      * GlobNumForceUpdate is already globally synchronized in make_list_of_active_particles(). */
     const long long vote_min_act = ss_coreflow_eligible() ? 32LL : (g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL);
