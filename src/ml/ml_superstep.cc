@@ -394,7 +394,9 @@ struct MlSsLiveCtx
     std::vector<MlParticleKey> snap_carried_dp_keys;
     std::vector<int>         snap_carried_dp_old_idx;
     int                      local_rearr_orig_numpart = 0;
-    int                      local_rearr_orig_ngas    = 0;
+    bool                     local_rearr_recording    = false;
+    bool                     local_rearr_overflow     = false;
+    std::vector<int>         local_rearr_dsts;
     std::unique_ptr<Kokkos::DefaultExecutionSpace> fg_exec_ptr;
 };
 
@@ -5619,9 +5621,15 @@ static std::vector<int> g_ss_act_bin_scratch;
 
 static inline void ss_presize_act_bin_scratch(void)
 {
-    if((int)g_ss_act_bin_scratch.size() < NumPart) {
-        g_ss_act_bin_scratch.assign((size_t)std::max(0, NumPart), -1);
-    }
+    const size_t n_req = (size_t)std::max(0, NumPart);
+    const size_t n_cap = (size_t)std::max<long long>((long long)n_req, (long long)All.MaxPart);
+    if(g_ss_act_bin_scratch.capacity() < n_cap) {g_ss_act_bin_scratch.reserve(n_cap);}
+    if(g_ss_act_bin_scratch.size() < n_req) {g_ss_act_bin_scratch.assign(n_req, -1);}
+    if(g_ss_ctx.is_inflight.capacity()           < n_cap) {g_ss_ctx.is_inflight.reserve(n_cap);}
+    if(g_ss_ctx.is_opening_suppressed.capacity() < n_cap) {g_ss_ctx.is_opening_suppressed.reserve(n_cap);}
+    if(g_ss_ctx.is_closing_suppressed.capacity() < n_cap) {g_ss_ctx.is_closing_suppressed.reserve(n_cap);}
+    if(g_ss_ctx.is_cooling_suppressed.capacity() < n_cap) {g_ss_ctx.is_cooling_suppressed.reserve(n_cap);}
+    if(g_ss_ctx.local_rearr_dsts.capacity() < 256u) {g_ss_ctx.local_rearr_dsts.reserve(256u);}
 }
 #endif
 
@@ -11734,7 +11742,9 @@ void ml_superstep_after_snapshot_write(void)
                 std::unordered_map<MlParticleKey, int, SsSnapKHash> k2p;
                 k2p.reserve((size_t)NumPart * 2u + 8u);
                 for(int i = 0; i < NumPart; i++) {k2p[make_particle_key(i)] = i;}
+                const size_t snap_cap = (size_t)std::max<long long>((long long)std::max(0, NumPart), (long long)All.MaxPart);
                 if(g_ss_ctx.has_closing_supp) {
+                    close_tmp.reserve(snap_cap);
                     close_tmp.assign((size_t)std::max(0, NumPart), 0u);
                     close_idx_tmp.reserve(g_ss_ctx.snap_closing_supp_keys.size());
                     for(const auto &k : g_ss_ctx.snap_closing_supp_keys) {
@@ -11745,6 +11755,7 @@ void ml_superstep_after_snapshot_write(void)
                     }
                 }
                 if(rm_loc && g_ss_ctx.cooling_suppressed_this_step) {
+                    cool_tmp.reserve(snap_cap);
                     cool_tmp.assign((size_t)std::max(0, NumPart), 0u);
                     cool_idx_tmp.reserve(g_ss_ctx.snap_cooling_supp_keys.size());
                     for(const auto &k : g_ss_ctx.snap_cooling_supp_keys) {
@@ -11832,16 +11843,44 @@ void ml_superstep_after_snapshot_write(void)
 #endif
 }
 
+void ml_superstep_note_rearrange_dst(int slot)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(!g_ss_ctx.local_rearr_recording || g_ss_ctx.local_rearr_overflow) {return;}
+    const size_t cap = std::max<size_t>(4096u, (size_t)std::max(0, NumPart) / 8u);
+    if(g_ss_ctx.local_rearr_dsts.size() >= cap) {
+        g_ss_ctx.local_rearr_overflow = true;
+        return;
+    }
+    try {
+        g_ss_ctx.local_rearr_dsts.push_back(slot);
+    } catch(...) {
+        g_ss_ctx.local_rearr_overflow = true;
+    }
+#else
+    (void)slot;
+#endif
+}
+
+void ml_superstep_note_rearrange_overflow(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.local_rearr_recording) {g_ss_ctx.local_rearr_overflow = true;}
+#endif
+}
+
 void ml_superstep_before_local_rearrange(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.mode == 0) {return;}
     g_ss_ctx.snap_carried_dp_keys.clear();
     g_ss_ctx.snap_carried_dp_old_idx.clear();
+    g_ss_ctx.local_rearr_dsts.clear();
+    g_ss_ctx.local_rearr_overflow     = false;
+    g_ss_ctx.local_rearr_recording    = true;
     long long cdec0 = 0LL, crearr0 = 0LL;
     ghost_exchange_topology_stamp(&cdec0, &crearr0);
     g_ss_ctx.local_rearr_orig_numpart = NumPart;
-    g_ss_ctx.local_rearr_orig_ngas    = N_gas;
     g_ss_ctx.snap_supp_decomps        = cdec0;
     g_ss_ctx.snap_supp_rearranges     = crearr0;
     g_ss_ctx.snap_supp_stamp_valid    = true;
@@ -11866,6 +11905,8 @@ void ml_superstep_before_local_rearrange(void)
     int pre_all = 0;
     MPI_Allreduce(&pre_loc, &pre_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!pre_all) {
+        g_ss_ctx.local_rearr_recording = false;
+        g_ss_ctx.local_rearr_dsts.clear();
         g_ss_ctx.snap_carried_dp_keys.clear();
         g_ss_ctx.snap_carried_dp_old_idx.clear();
         g_ss_ctx.snap_supp_stamp_valid = false;
@@ -11881,22 +11922,26 @@ void ml_superstep_after_local_rearrange(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.mode == 0) {return;}
+    g_ss_ctx.local_rearr_recording = false;
     long long cdec = 0LL, crearr = 0LL;
     ghost_exchange_topology_stamp(&cdec, &crearr);
     const bool loc_chg = !g_ss_ctx.snap_supp_stamp_valid ||
                          (cdec != g_ss_ctx.snap_supp_decomps || crearr != g_ss_ctx.snap_supp_rearranges);
-    const int orig_np = g_ss_ctx.local_rearr_orig_numpart;
-    const int orig_ng = g_ss_ctx.local_rearr_orig_ngas;
+    const int  orig_np        = g_ss_ctx.local_rearr_orig_numpart;
+    const bool rearr_overflow = g_ss_ctx.local_rearr_overflow;
     g_ss_ctx.snap_supp_stamp_valid = false;
     int chg_loc = loc_chg ? 1 : 0, chg_any = 0;
     MPI_Allreduce(&chg_loc, &chg_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     if(!chg_any) {
+        g_ss_ctx.local_rearr_dsts.clear();
         g_ss_ctx.snap_carried_dp_keys.clear();
         g_ss_ctx.snap_carried_dp_old_idx.clear();
         return;
     }
 
-    if(!ml_ss_mp_coord::cf_rebind_all_after_local_rearrange(loc_chg, orig_np, orig_ng)) {
+    if(!ml_ss_mp_coord::cf_rebind_all_after_local_rearrange(loc_chg, orig_np,
+                                                            g_ss_ctx.local_rearr_dsts, rearr_overflow)) {
+        g_ss_ctx.local_rearr_dsts.clear();
         g_ss_ctx.snap_carried_dp_keys.clear();
         g_ss_ctx.snap_carried_dp_old_idx.clear();
         gizmo_request_controlled_stop(7898, "ml_superstep: failed to rebind CoreFlow suppression/members after local rearrange",
@@ -11944,20 +11989,25 @@ void ml_superstep_after_local_rearrange(void)
 
             if(!moved_k2p.empty()) {
                 size_t rem = moved_k2p.size();
-                auto probe_range = [&](int lo, int hi) {
-                    lo = std::max(0, lo);
-                    hi = std::min(NumPart, hi);
-                    for(int i = lo; i < hi && rem > 0; i++) {
-                        auto it = moved_k2p.find(make_particle_key(i));
-                        if(it != moved_k2p.end() && it->second < 0) {
-                            it->second = i;
-                            rem--;
-                        }
+                auto probe_slot = [&](int i) {
+                    if(i < 0 || i >= NumPart || rem == 0) {return;}
+                    auto it = moved_k2p.find(make_particle_key(i));
+                    if(it != moved_k2p.end() && it->second < 0) {
+                        it->second = i;
+                        rem--;
                     }
                 };
-                if(orig_np < NumPart) {probe_range(orig_np, NumPart);}
-                if(orig_ng != N_gas) {probe_range(std::min(orig_ng, N_gas), std::max(orig_ng, N_gas));}
-                if(rem > 0) {probe_range(0, NumPart);}
+                for(int dst : g_ss_ctx.local_rearr_dsts) {
+                    probe_slot(dst);
+                    if(rem == 0) {break;}
+                }
+                if(rem > 0 && orig_np < NumPart) {
+                    const int lo = std::max(0, orig_np);
+                    for(int i = lo; i < NumPart && rem > 0; i++) {probe_slot(i);}
+                }
+                if(rearr_overflow && rem > 0) {
+                    for(int i = 0; i < NumPart && rem > 0; i++) {probe_slot(i);}
+                }
             }
 
             auto resolve_key = [&](const MlParticleKey &key, int oi) -> int {
@@ -12021,6 +12071,7 @@ void ml_superstep_after_local_rearrange(void)
     int ok_all = 0;
     MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!ok_all) {
+        g_ss_ctx.local_rearr_dsts.clear();
         g_ss_ctx.snap_carried_dp_keys.clear();
         g_ss_ctx.snap_carried_dp_old_idx.clear();
         gizmo_request_controlled_stop(7898, "ml_superstep: failed to rebind Primary state after local rearrange",
@@ -12069,6 +12120,7 @@ void ml_superstep_after_local_rearrange(void)
             g_ss_ctx.carried_dp_rearranges = crearr;
         }
     }
+    g_ss_ctx.local_rearr_dsts.clear();
     g_ss_ctx.snap_carried_dp_keys.clear();
     g_ss_ctx.snap_carried_dp_old_idx.clear();
 #endif

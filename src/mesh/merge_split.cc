@@ -2334,6 +2334,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     std::vector<int> shadow_touched;
     const bool track_shadow = host_walk_shadow_is_populated();
     auto note_shadow_write = [&](int slot) {
+#ifdef ML_SUPERSTEP
+        ml_superstep_note_rearrange_dst(slot);
+#endif
         if(!track_shadow || shadow_overflow) {return;}
         if(shadow_touched.size() >= 4096) {shadow_overflow = true; return;}
         try {shadow_touched.push_back(slot);}
@@ -2944,6 +2947,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         }
     if(repair_walk_links) {tree_batch.flush();}
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */
+#ifdef ML_SUPERSTEP
+    if(post_launch_gpu_err || gizmo_controlled_stop_local_reason() != NULL) {ml_superstep_note_rearrange_overflow();}
+#endif
 
     {
         long long local[3] = {count_elim, count_gaselim, count_sink_elim}, total[3];

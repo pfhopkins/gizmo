@@ -405,6 +405,8 @@ void ml_superstep_before_snapshot_write(void);
 void ml_superstep_after_snapshot_write(void);
 void ml_superstep_before_local_rearrange(void);
 void ml_superstep_after_local_rearrange(void);
+void ml_superstep_note_rearrange_dst(int slot);
+void ml_superstep_note_rearrange_overflow(void);
 void ml_superstep_finalize(void);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS

@@ -2619,9 +2619,14 @@ static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const
 static bool cf_presize_pocket_masks(void)
 {
     const size_t n_req = (size_t)std::max(0, NumPart);
+    const size_t n_cap = (size_t)std::max<long long>((long long)n_req, (long long)All.MaxPart);
     try {
         for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
             CfPocketCtx &pc = g_cf_pockets[r];
+            if(pc.is_inflight.capacity()     < n_cap) {pc.is_inflight.reserve(n_cap);}
+            if(pc.is_opening_supp.capacity() < n_cap) {pc.is_opening_supp.reserve(n_cap);}
+            if(pc.is_closing_supp.capacity() < n_cap) {pc.is_closing_supp.reserve(n_cap);}
+            if(pc.is_cooling_supp.capacity() < n_cap) {pc.is_cooling_supp.reserve(n_cap);}
             if(pc.is_inflight.size()     < n_req) {pc.is_inflight.resize(n_req, 0u);}
             if(pc.is_opening_supp.size() < n_req) {pc.is_opening_supp.resize(n_req, 0u);}
             if(pc.is_closing_supp.size() < n_req) {pc.is_closing_supp.resize(n_req, 0u);}
@@ -2652,8 +2657,12 @@ static void cf_spatial_grid_sync_active(int n_act)
     ghost_exchange_topology_stamp(&dc, &rr);
     const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
     const bool allow_full = cf_allow_full_grid_rebuild();
-    if(allow_full) {cf_presize_pocket_masks();}
-    (void)g_cf_spatial_grid.sync_active(topo_ep, n_act, allow_full);
+    try {
+        if(allow_full) {(void)cf_presize_pocket_masks();}
+        (void)g_cf_spatial_grid.sync_active(topo_ep, n_act, allow_full);
+    } catch(...) {
+        g_cf_spatial_grid.invalidate();
+    }
 }
 
 static bool cf_spatial_grid_rebuild_after_decomp(void)
@@ -5747,9 +5756,12 @@ static void cf_unstage_after_snapshot_write(void)
 
 /* Sparsely rebind ALL open CoreFlow pockets and armed closing/cooling/reconcile suppression masks
  * by stable MlParticleKey after a rank-local rearrange_particle_sequence(0, true) (e.g. sink wind
- * spawn). Strictly O(M_local + N_spawned) on unchanged/sparse-append ranks: ZERO O(NumPart) hash
- * table allocation, ZERO O(NumPart) std::fill, and ZERO work on ranks where !loc_chg! */
-static bool cf_rebind_all_after_local_rearrange(bool loc_chg, int orig_numpart, int orig_ngas)
+ * spawn). Strictly O(M_local + N_moved + N_spawned) on sparse steps: probes ONLY exact move
+ * destinations recorded by rearrange_particle_sequence (+ appended tail) without full NumPart
+ * scans, even when compaction moves tail particles into interior holes or deletes tracked keys! */
+static bool cf_rebind_all_after_local_rearrange(bool loc_chg, int orig_numpart,
+                                                const std::vector<int> &rearr_dsts,
+                                                bool rearr_overflow)
 {
     bool any_need = false;
     if(loc_chg) {
@@ -5804,23 +5816,28 @@ static bool cf_rebind_all_after_local_rearrange(bool loc_chg, int orig_numpart, 
 
             if(!moved_k2p.empty()) {
                 size_t rem = moved_k2p.size();
-                auto probe_range = [&](int lo, int hi) {
-                    lo = std::max(0, lo);
-                    hi = std::min(NumPart, hi);
-                    for(int i = lo; i < hi && rem > 0; i++) {
-                        auto it = moved_k2p.find(cf_make_key(i));
-                        if(it != moved_k2p.end() && it->second < 0) {
-                            it->second = i;
-                            rem--;
-                        }
+                auto probe_slot = [&](int i) {
+                    if(i < 0 || i >= NumPart || rem == 0) {return;}
+                    auto it = moved_k2p.find(cf_make_key(i));
+                    if(it != moved_k2p.end() && it->second < 0) {
+                        it->second = i;
+                        rem--;
                     }
                 };
-                /* Fast O(N_spawned + |dN_gas|) probe of newly appended/swapped boundary slices first. */
-                if(orig_numpart < NumPart) {probe_range(orig_numpart, NumPart);}
-                if(orig_ngas != N_gas) {probe_range(std::min(orig_ngas, N_gas), std::max(orig_ngas, N_gas));}
-                /* Rare compaction fallback (only if a tracked tail slot moved into an interior dead hole):
-                 * scans P[] against the tiny moved_k2p set with ZERO O(NumPart) map allocation! */
-                if(rem > 0) {probe_range(0, NumPart);}
+                /* Exact O(N_moved + N_spawned) probe of recorded rearrange move destinations + appended tail. */
+                for(int dst : rearr_dsts) {
+                    probe_slot(dst);
+                    if(rem == 0) {break;}
+                }
+                if(rem > 0 && orig_numpart < NumPart) {
+                    const int lo = std::max(0, orig_numpart);
+                    for(int i = lo; i < NumPart && rem > 0; i++) {probe_slot(i);}
+                }
+                /* Full scan ONLY when move log overflowed (non-sparse >= max(4096, NumPart/8) moves or GPU error);
+                 * when !rearr_overflow, any unresolved key was proven deleted during compaction! */
+                if(rearr_overflow && rem > 0) {
+                    for(int i = 0; i < NumPart && rem > 0; i++) {probe_slot(i);}
+                }
             }
 
             auto resolve_key = [&](const MlParticleKey &key, int oi) -> int {
@@ -6214,6 +6231,7 @@ static bool cf_remap_post_decomp_suppression_collective(MPI_Comm comm, const MlP
 
         int a3 = 1;
         try {
+            out_mask.reserve((size_t)std::max<long long>((long long)std::max(0, n_cur), (long long)All.MaxPart));
             out_mask.assign((size_t)std::max(0, n_cur), 0u);
             out_idx.clear();
             out_keys.clear();
