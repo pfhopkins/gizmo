@@ -193,28 +193,44 @@ struct MlSsPropWs
 
     void ensure_main(int n)
     {
-        if((int)d_in.extent(0) < n) {
-            d_in  = V7("ml_ss_prop_in", n);   h_in  = Kokkos::create_mirror_view(d_in);
-            d_out = V14("ml_ss_prop_out", n); h_out = Kokkos::create_mirror_view(d_out);
-            d_ok  = VI("ml_ss_prop_ok", n);   h_ok  = Kokkos::create_mirror_view(d_ok);
+        if((int)d_in.extent(0) < n || (int)d_out.extent(0) < n || (int)d_ok.extent(0) < n ||
+           (int)h_in.extent(0) < n || (int)h_out.extent(0) < n || (int)h_ok.extent(0) < n) {
+            V7  td_in("ml_ss_prop_in", n);   V7::HostMirror  th_in  = Kokkos::create_mirror_view(td_in);
+            V14 td_out("ml_ss_prop_out", n); V14::HostMirror th_out = Kokkos::create_mirror_view(td_out);
+            VI  td_ok("ml_ss_prop_ok", n);   VI::HostMirror  th_ok  = Kokkos::create_mirror_view(td_ok);
+            d_in  = std::move(td_in);  h_in  = std::move(th_in);
+            d_out = std::move(td_out); h_out = std::move(th_out);
+            d_ok  = std::move(td_ok);  h_ok  = std::move(th_ok);
         }
     }
     void ensure_ng(int n)
     {
-        if((int)dn_in.extent(0) < n) {
-            dn_in  = V7("ml_ss_ng_in", n);   hn_in  = Kokkos::create_mirror_view(dn_in);
-            dn_out = V14("ml_ss_ng_out", n); hn_out = Kokkos::create_mirror_view(dn_out);
-            dn_ok  = VI("ml_ss_ng_ok", n);   hn_ok  = Kokkos::create_mirror_view(dn_ok);
+        if((int)dn_in.extent(0) < n || (int)dn_out.extent(0) < n || (int)dn_ok.extent(0) < n ||
+           (int)hn_in.extent(0) < n || (int)hn_out.extent(0) < n || (int)hn_ok.extent(0) < n) {
+            V7  td_in("ml_ss_ng_in", n);   V7::HostMirror  th_in  = Kokkos::create_mirror_view(td_in);
+            V14 td_out("ml_ss_ng_out", n); V14::HostMirror th_out = Kokkos::create_mirror_view(td_out);
+            VI  td_ok("ml_ss_ng_ok", n);   VI::HostMirror  th_ok  = Kokkos::create_mirror_view(td_ok);
+            dn_in  = std::move(td_in);  hn_in  = std::move(th_in);
+            dn_out = std::move(td_out); hn_out = std::move(th_out);
+            dn_ok  = std::move(td_ok);  hn_ok  = std::move(th_ok);
         }
     }
     void ensure_gas(int n)
     {
-        if((int)dg_in.extent(0) < n) {
-            dg_in   = V7("ml_ss_gas_in", n);    hg_in   = Kokkos::create_mirror_view(dg_in);
-            dg_gin  = V3("ml_ss_gas_gin", n);   hg_gin  = Kokkos::create_mirror_view(dg_gin);
-            dg_out  = V14("ml_ss_gas_out", n);  hg_out  = Kokkos::create_mirror_view(dg_out);
-            dg_gout = V2("ml_ss_gas_gout", n);  hg_gout = Kokkos::create_mirror_view(dg_gout);
-            dg_ok   = VI("ml_ss_gas_ok", n);    hg_ok   = Kokkos::create_mirror_view(dg_ok);
+        if((int)dg_in.extent(0) < n || (int)dg_gin.extent(0) < n || (int)dg_out.extent(0) < n ||
+           (int)dg_gout.extent(0) < n || (int)dg_ok.extent(0) < n ||
+           (int)hg_in.extent(0) < n || (int)hg_gin.extent(0) < n || (int)hg_out.extent(0) < n ||
+           (int)hg_gout.extent(0) < n || (int)hg_ok.extent(0) < n) {
+            V7  td_in("ml_ss_gas_in", n);     V7::HostMirror  th_in   = Kokkos::create_mirror_view(td_in);
+            V3  td_gin("ml_ss_gas_gin", n);   V3::HostMirror  th_gin  = Kokkos::create_mirror_view(td_gin);
+            V14 td_out("ml_ss_gas_out", n);   V14::HostMirror th_out  = Kokkos::create_mirror_view(td_out);
+            V2  td_gout("ml_ss_gas_gout", n); V2::HostMirror  th_gout = Kokkos::create_mirror_view(td_gout);
+            VI  td_ok("ml_ss_gas_ok", n);     VI::HostMirror  th_ok   = Kokkos::create_mirror_view(td_ok);
+            dg_in   = std::move(td_in);   hg_in   = std::move(th_in);
+            dg_gin  = std::move(td_gin);  hg_gin  = std::move(th_gin);
+            dg_out  = std::move(td_out);  hg_out  = std::move(th_out);
+            dg_gout = std::move(td_gout); hg_gout = std::move(th_gout);
+            dg_ok   = std::move(td_ok);   hg_ok   = std::move(th_ok);
         }
     }
 };
@@ -465,9 +481,15 @@ struct MlSsLiveCtx
     std::vector<uint8_t>     is_closing_suppressed;
     std::vector<uint8_t>     is_inflight;
     std::vector<uint8_t>     source_mask_host;
+    std::vector<int>         modeb_mask_armed_idx;
     std::vector<double>      last_ext_core_acc; /* 3 * NumPart when Mode B active */
     std::unique_ptr<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>> d_source_mask_ptr;
+    std::unique_ptr<Kokkos::View<int *, Kokkos::DefaultExecutionSpace>>     d_modeb_idx_ptr;
+    std::unique_ptr<Kokkos::View<int *, Kokkos::DefaultExecutionSpace>::HostMirror> h_modeb_idx_ptr;
+    int                      modeb_dev_mask_dirty    = 0;
     std::unique_ptr<MlSsPropWs> prop_ws;
+    MlModelLease                retained_prop_leases[ML_SS_POT_SHELLS + 4];
+    int                         n_retained_prop_leases = 0;
     int                      prop_fence_faulted      = 0;
     int                      has_opening_supp        = 0;
     int                      has_closing_supp        = 0;
@@ -1630,6 +1652,40 @@ static bool ss_prepare_crosscut_rad_commit_collective(MlSsLiveCtx *c)
 #endif
 }
 
+static bool ss_modeb_scatter_dev_mask(MlSsLiveCtx *c, const std::vector<int> &idxs, uint8_t val)
+{
+    if(idxs.empty() || !c->d_source_mask_ptr) {return true;}
+    try {
+        const size_t m = idxs.size();
+        if(!c->d_modeb_idx_ptr || !c->h_modeb_idx_ptr ||
+           c->d_modeb_idx_ptr->extent(0) < m || c->h_modeb_idx_ptr->extent(0) < m) {
+            auto td = std::make_unique<Kokkos::View<int *, Kokkos::DefaultExecutionSpace>>("ml_ss_mb_idx", m);
+            auto th = std::make_unique<Kokkos::View<int *, Kokkos::DefaultExecutionSpace>::HostMirror>(
+                Kokkos::create_mirror_view(*td));
+            c->d_modeb_idx_ptr = std::move(td);
+            c->h_modeb_idx_ptr = std::move(th);
+        }
+        auto h_idx = *c->h_modeb_idx_ptr;
+        for(size_t k = 0; k < m; k++) {h_idx(k) = idxs[k];}
+        auto d_sub = Kokkos::subview(*c->d_modeb_idx_ptr, std::make_pair((size_t)0, m));
+        auto h_sub = Kokkos::subview(h_idx, std::make_pair((size_t)0, m));
+        Kokkos::deep_copy(d_sub, h_sub);
+        auto d_mask = *c->d_source_mask_ptr;
+        const int n_mask = (int)d_mask.extent(0);
+        Kokkos::parallel_for("ml_ss_modeb_mask_scatter",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, (int)m),
+            KOKKOS_LAMBDA(const int k) {
+                const int idx = d_sub(k);
+                if(idx >= 0 && idx < n_mask) {d_mask(idx) = val;}
+            });
+        Kokkos::fence();
+        return true;
+    } catch(...) {
+        c->modeb_dev_mask_dirty = 1;
+        return false;
+    }
+}
+
 static void ss_clear_modeb_mask(MlSsLiveCtx *c)
 {
     g_ss_modeb_active = 0;
@@ -1637,23 +1693,49 @@ static void ss_clear_modeb_mask(MlSsLiveCtx *c)
     c->just_opened_modeb = 0;
     c->pending_modeb_e2_close = 0;
     c->skip_gravtree_rearrange = 0;
-    if(!c->source_mask_host.empty()) {
-        std::fill(c->source_mask_host.begin(), c->source_mask_host.end(), 0u);
+    for(int idx : c->modeb_mask_armed_idx) {
+        if(idx >= 0 && (size_t)idx < c->source_mask_host.size()) {
+            c->source_mask_host[(size_t)idx] = 0u;
+        }
     }
+    if(c->d_source_mask_ptr && !c->modeb_mask_armed_idx.empty()) {
+        (void)ss_modeb_scatter_dev_mask(c, c->modeb_mask_armed_idx, 0u);
+    }
+    c->modeb_mask_armed_idx.clear();
 }
 
-static bool ss_sync_modeb_mask_device_from(MlSsLiveCtx *c, const std::vector<uint8_t> &host_mask)
+static bool ss_sync_modeb_mask_sparse(MlSsLiveCtx *c, const std::vector<int> &new_idxs, bool update_host = true)
 {
     try {
-        const size_t n = (NumPart > 0) ? (size_t)NumPart : 1u;
-        if(!c->d_source_mask_ptr || c->d_source_mask_ptr->extent(0) < n) {
-            c->d_source_mask_ptr = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>("ml_ss_src_mask", n);
+        const size_t n_req = (NumPart > 0) ? (size_t)NumPart : 1u;
+        const size_t n_cap = (size_t)std::max<long long>((long long)n_req, (long long)All.MaxPart);
+        const bool need_fresh_dev = (!c->d_source_mask_ptr ||
+                                     c->d_source_mask_ptr->extent(0) < n_req ||
+                                     c->modeb_dev_mask_dirty != 0);
+        if(need_fresh_dev) {
+            /* Kokkos::View default-initializes device buffer to 0u; allocate into temp first! */
+            auto td = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>("ml_ss_src_mask", n_cap);
+            c->d_source_mask_ptr    = std::move(td);
+            c->modeb_dev_mask_dirty = 0;
+        } else if(!c->modeb_mask_armed_idx.empty()) {
+            if(!ss_modeb_scatter_dev_mask(c, c->modeb_mask_armed_idx, 0u)) {return false;}
         }
-        auto h_view = Kokkos::create_mirror_view(*c->d_source_mask_ptr);
-        for(size_t i = 0; i < n; i++) {h_view(i) = (i < host_mask.size()) ? host_mask[i] : 0u;}
-        Kokkos::deep_copy(*c->d_source_mask_ptr, h_view);
+        if(!new_idxs.empty()) {
+            if(!ss_modeb_scatter_dev_mask(c, new_idxs, 1u)) {return false;}
+        }
+        if(update_host) {
+            if(c->source_mask_host.size() < n_req) {c->source_mask_host.resize(n_req, 0u);}
+            for(int oi : c->modeb_mask_armed_idx) {
+                if(oi >= 0 && (size_t)oi < c->source_mask_host.size()) {c->source_mask_host[(size_t)oi] = 0u;}
+            }
+            for(int ni : new_idxs) {
+                if(ni >= 0 && (size_t)ni < c->source_mask_host.size()) {c->source_mask_host[(size_t)ni] = 1u;}
+            }
+        }
+        c->modeb_mask_armed_idx = new_idxs;
         return true;
     } catch(...) {
+        c->modeb_dev_mask_dirty = 1;
         return false;
     }
 }
@@ -1713,7 +1795,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
   try {
     if(c->prop_fence_faulted) {
         rep.valid = 0;
-        rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+        rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED | ML_DEPLOY_VETO_FENCE_FAULT;
         return false;
     }
     if(!c->prop_ws) {c->prop_ws = std::make_unique<MlSsPropWs>();}
@@ -2400,17 +2482,28 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
     return true;
   } catch(...) {
     /* Persistent c->prop_ws keeps ALL host & device views alive across exception unwinding!
-     * Confirm exec.fence() BEFORE releasing companion leases; if fence fails, latch prop_fence_faulted
-     * so BOTH prop_ws views AND companion leases remain pinned until safe shutdown! */
+     * Confirm exec.fence() BEFORE releasing companion leases; if fence fails, latch prop_fence_faulted,
+     * stash companion leases into c->retained_prop_leases, and propagate ML_DEPLOY_VETO_FENCE_FAULT
+     * so Engine 2 routes to collective fatal handling instead of treating it as an ordinary rejection! */
     bool fence_ok = true;
     try { exec.fence(); } catch(...) { fence_ok = false; }
     if(fence_ok) {
         release_companions();
+        rep.valid     = 0;
+        rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
     } else {
         c->prop_fence_faulted = 1;
+        auto retain_l = [&](MlModelLease &l) {
+            if(!l.active) {return;}
+            if(c->n_retained_prop_leases < ML_SS_POT_SHELLS + 4) {
+                c->retained_prop_leases[c->n_retained_prop_leases++] = std::move(l);
+            }
+        };
+        retain_l(l_th); retain_l(l_tg); retain_l(l_sg); retain_l(l_sec);
+        for(int s = ML_SS_POT_SHELLS - 1; s >= 0; s--) {retain_l(l_pot[s]);}
+        rep.valid     = 0;
+        rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED | ML_DEPLOY_VETO_FENCE_FAULT;
     }
-    rep.valid     = 0;
-    rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
     return false;
   }
 }
@@ -6751,6 +6844,17 @@ static inline void ss_presize_act_bin_scratch(void)
     if(g_ss_ctx.is_closing_suppressed.size() < n_req) {g_ss_ctx.is_closing_suppressed.resize(n_req, 0u);}
     if(g_ss_ctx.is_cooling_suppressed.size() < n_req) {g_ss_ctx.is_cooling_suppressed.resize(n_req, 0u);}
     if(g_ss_ctx.source_mask_host.size()      < n_req) {g_ss_ctx.source_mask_host.resize(n_req, 0u);}
+    if(!g_ss_ctx.d_source_mask_ptr || g_ss_ctx.d_source_mask_ptr->extent(0) < std::max<size_t>(1u, n_req)) {
+        try {
+            const size_t n_dev = std::max<size_t>(1u, n_cap);
+            auto td = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>("ml_ss_src_mask", n_dev);
+            g_ss_ctx.d_source_mask_ptr = std::move(td);
+            g_ss_ctx.modeb_dev_mask_dirty = 0;
+            g_ss_ctx.modeb_mask_armed_idx.clear();
+        } catch(...) {
+            g_ss_ctx.modeb_dev_mask_dirty = 1;
+        }
+    }
     if(g_ss_ctx.local_rearr_dsts.capacity() < 256u) {g_ss_ctx.local_rearr_dsts.reserve(256u);}
 }
 #endif
@@ -10316,12 +10420,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         if(g_ss_ctx.is_opening_suppressed.size() < n_part_u) {g_ss_ctx.is_opening_suppressed.resize(n_part_u, 0u);}
         if(g_ss_ctx.is_inflight.size()           < n_part_u) {g_ss_ctx.is_inflight.resize(n_part_u, 0u);}
         if(want_modeb) {
-            if(g_ss_ctx.source_mask_host.size()  < n_part_u) {g_ss_ctx.source_mask_host.resize(n_part_u, 0u);}
             if(g_ss_ctx.last_ext_core_acc.size() < n_part_u * 3u) {g_ss_ctx.last_ext_core_acc.resize(n_part_u * 3u, 0.0);}
-            for(int i : g_ss_ctx.member_indices) {
-                if(i >= 0 && (size_t)i < n_part_u) {g_ss_ctx.source_mask_host[(size_t)i] = 1u;}
-            }
-            if(!ss_sync_modeb_mask_device_from(&g_ss_ctx, g_ss_ctx.source_mask_host)) {
+            if(!ss_sync_modeb_mask_sparse(&g_ss_ctx, g_ss_ctx.member_indices, /*update_host=*/true)) {
                 arm_loc = 0;
             }
         }
@@ -10331,11 +10431,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     int arm_all = 0;
     MPI_Allreduce(&arm_loc, &arm_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!arm_all) {
-        if(want_modeb) {
-            for(int i : g_ss_ctx.member_indices) {
-                if(i >= 0 && (size_t)i < g_ss_ctx.source_mask_host.size()) {g_ss_ctx.source_mask_host[(size_t)i] = 0u;}
-            }
-        }
+        if(want_modeb) {ss_clear_modeb_mask(&g_ss_ctx);}
         rollback_pre_open_t0("ml_superstep:pre_open_mask_alloc",
                              "ml_superstep: fatal recovery in t0 pre-open mask staging");
         return;
@@ -10345,11 +10441,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(g_ss_ctx.window_has_gas) {
         if(!ss_mp_open_metal_ledger(&g_ss_ctx, rid, txn_id, topo_ep, cand_ti_beg, cand_ti_end) ||
            !ss_mp_open_crosscut_pe_ledger(&g_ss_ctx, rid, txn_id, topo_ep, cand_ti_beg, cand_ti_end)) {
-            if(want_modeb) {
-                for(int i : g_ss_ctx.member_indices) {
-                    if(i >= 0 && (size_t)i < g_ss_ctx.source_mask_host.size()) {g_ss_ctx.source_mask_host[(size_t)i] = 0u;}
-                }
-            }
+            if(want_modeb) {ss_clear_modeb_mask(&g_ss_ctx);}
             rollback_pre_open_t0("ml_superstep:pre_open_ledger_alloc",
                                  "ml_superstep: fatal recovery in t0 pre-open ledger staging");
             return;
@@ -11069,7 +11161,7 @@ static bool ss_reresolve_modeb_cohort_collective(const std::vector<MlParticleKey
         return false;
     }
     if(g_ss_modeb_active) {
-        int dev_loc = ss_sync_modeb_mask_device_from(&g_ss_ctx, src_mask_tmp) ? 1 : 0;
+        int dev_loc = ss_sync_modeb_mask_sparse(&g_ss_ctx, mem_idx_tmp, /*update_host=*/false) ? 1 : 0;
         int dev_all = 0;
         MPI_Allreduce(&dev_loc, &dev_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(!dev_all) {return false;}
@@ -12503,7 +12595,11 @@ void ml_superstep_arm_drift_after_opening_kick(void)
         }
         gpu_particles_arena_invalidate();
     }
-    std::fill(g_ss_ctx.is_opening_suppressed.begin(), g_ss_ctx.is_opening_suppressed.end(), 0u);
+    for(int i_o : g_ss_ctx.member_indices) {
+        if(i_o >= 0 && (size_t)i_o < g_ss_ctx.is_opening_suppressed.size()) {
+            g_ss_ctx.is_opening_suppressed[(size_t)i_o] = 0u;
+        }
+    }
     g_ss_ctx.has_opening_supp = 0;
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(!g_dil_probe_armed && g_ss_ctx.window_is_modeb) {
@@ -13848,7 +13944,7 @@ void ml_superstep_after_snapshot_write(void)
                         }
                     }
                     if(rm_loc && g_ss_ctx.window_open && g_ss_modeb_active) {
-                        if(!ss_sync_modeb_mask_device_from(&g_ss_ctx, src_mask_tmp)) {rm_loc = 0;}
+                        if(!ss_sync_modeb_mask_sparse(&g_ss_ctx, mem_idx_tmp, /*update_host=*/false)) {rm_loc = 0;}
                     }
                 }
             } catch(...) {
@@ -14104,12 +14200,18 @@ void ml_superstep_after_local_rearrange(void)
                 if(g_ss_ctx.has_opening_supp && g_ss_ctx.is_opening_suppressed.size() < np_sz) {
                     g_ss_ctx.is_opening_suppressed.resize(np_sz, 0u);
                 }
+                if(g_ss_modeb_active && g_ss_ctx.source_mask_host.size() < np_sz) {
+                    g_ss_ctx.source_mask_host.resize(np_sz, 0u);
+                }
                 mem_tmp.resize(g_ss_ctx.member_keys.size());
                 for(size_t k = 0; k < g_ss_ctx.member_keys.size(); k++) {
                     const int oi = (k < g_ss_ctx.member_indices.size()) ? g_ss_ctx.member_indices[k] : -1;
                     const int ni = resolve_key(g_ss_ctx.member_keys[k], oi);
                     if(ni < 0 || ni >= NumPart) {ok_loc = 0; break;}
                     mem_tmp[k] = ni;
+                }
+                if(ok_loc && g_ss_modeb_active) {
+                    if(!ss_sync_modeb_mask_sparse(&g_ss_ctx, mem_tmp, /*update_host=*/false)) {ok_loc = 0;}
                 }
             }
             if(ok_loc && g_ss_ctx.has_closing_supp) {
@@ -14182,6 +14284,9 @@ void ml_superstep_after_local_rearrange(void)
             sparse_update_mask(g_ss_ctx.is_inflight, g_ss_ctx.member_indices, true, mem_tmp);
             if(g_ss_ctx.has_opening_supp) {
                 sparse_update_mask(g_ss_ctx.is_opening_suppressed, g_ss_ctx.member_indices, true, mem_tmp);
+            }
+            if(g_ss_modeb_active) {
+                sparse_update_mask(g_ss_ctx.source_mask_host, g_ss_ctx.member_indices, true, mem_tmp);
             }
             g_ss_ctx.member_indices.swap(mem_tmp);
         }
@@ -14299,8 +14404,37 @@ void ml_superstep_finalize(void)
     ml_op_rt_finalize();
 #endif
     ml_op_core_flow_finalize();
+    if(g_ss_ctx.prop_fence_faulted) {
+        bool drain_ok = true;
+        try {
+            if(g_ss_ctx.fg_exec_ptr) {g_ss_ctx.fg_exec_ptr->fence();}
+            Kokkos::fence();
+        } catch(...) {
+            drain_ok = false;
+        }
+        if(drain_ok) {
+            for(int ri = 0; ri < g_ss_ctx.n_retained_prop_leases; ri++) {
+                if(g_ss_ctx.retained_prop_leases[ri].active) {
+                    (void)ml_engine_release_lease_raw(g_ss_ctx.retained_prop_leases[ri], nullptr);
+                }
+            }
+            g_ss_ctx.n_retained_prop_leases = 0;
+            g_ss_ctx.prop_fence_faulted = 0;
+        }
+    }
     if(!g_ss_ctx.prop_fence_faulted) {g_ss_ctx.prop_ws.reset();}
+    g_ss_ctx.d_modeb_idx_ptr.reset();
+    g_ss_ctx.h_modeb_idx_ptr.reset();
     g_ss_ctx.d_source_mask_ptr.reset();
+    g_ss_ctx.modeb_mask_armed_idx.clear();
+    g_ss_ctx.fg_exec_ptr.reset();
+#else
+    ml_op_core_flow_finalize();
+    if(!g_ss_ctx.prop_fence_faulted) {g_ss_ctx.prop_ws.reset();}
+    g_ss_ctx.d_modeb_idx_ptr.reset();
+    g_ss_ctx.h_modeb_idx_ptr.reset();
+    g_ss_ctx.d_source_mask_ptr.reset();
+    g_ss_ctx.modeb_mask_armed_idx.clear();
     g_ss_ctx.fg_exec_ptr.reset();
 #endif
 }

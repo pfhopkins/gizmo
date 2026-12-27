@@ -282,11 +282,19 @@ static void clear_txn_resources(MlDeployRegionState &r, bool already_fenced = fa
 
 /* Discard rank-local PROPOSING scratch/snapshot/hash/lease WITHOUT calling restore_snapshot
  * and WITHOUT mutating any region's replicated lifecycle state or counters.
- * (clear_txn_resources fences active_fg_exec before releasing buffers/leases.) */
-static void discard_proposing_local(MlDeployRegionState &r)
+ * If r.local_fence_fault is latched, retain buffers & leases until safe shutdown! */
+static void discard_proposing_local(MlDeployRegionState &r, bool already_fenced = false)
 {
     if(!r.in_proposing) {return;}
-    clear_txn_resources(r);
+    if(r.local_fence_fault) {
+        r.in_proposing       = false;
+        r.proposal_completed = false;
+        r.exterior_published = false;
+        if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
+        g_fatal_recovery_fault = true;
+        return;
+    }
+    clear_txn_resources(r, already_fenced);
 }
 
 static void abandon_model_identity_to_training(MlDeployRegionState &r)
@@ -300,11 +308,11 @@ static void abandon_model_identity_to_training(MlDeployRegionState &r)
     r.state              = ML_DEPLOY_TRAINING;
 }
 
-static void discard_all_proposing_local(void)
+static void discard_all_proposing_local(bool already_fenced = false)
 {
     for(int i = 0; i < g_n_regions; i++) {
         if(g_regions[i].used && g_regions[i].in_proposing) {
-            discard_proposing_local(g_regions[i]);
+            discard_proposing_local(g_regions[i], already_fenced);
         }
     }
     g_active_proposing_region = -1;
@@ -1002,8 +1010,13 @@ bool ml_deploy_shadow_step_raw(MPI_Comm comm, int region_id, const MlParticleKey
         } catch(...) {
             ok_prop = false;
         }
-        if(!ok_prop) {veto |= ML_DEPLOY_VETO_PROPOSAL_FAILED;}
-        else {veto |= validate_proposal_report(r.policy, rep);}
+        if(!ok_prop) {
+            veto |= ML_DEPLOY_VETO_PROPOSAL_FAILED;
+            if((rep.veto_mask & ML_DEPLOY_VETO_FENCE_FAULT) != 0ULL) {fence_ok_1 = false;}
+        } else {
+            veto |= validate_proposal_report(r.policy, rep);
+            if((rep.veto_mask & ML_DEPLOY_VETO_FENCE_FAULT) != 0ULL) {fence_ok_1 = false;}
+        }
         try {
             fence_exec_if_needed(fg_exec_space, host_sync_only);
         } catch(...) {
@@ -1241,6 +1254,11 @@ bool ml_deploy_propose(int region_id)
         r.local_veto_mask  |= ML_DEPLOY_VETO_PROPOSAL_FAILED;
         return false;
     }
+    if((rep.veto_mask & ML_DEPLOY_VETO_FENCE_FAULT) != 0ULL) {
+        r.local_fence_fault = true;
+        r.local_veto_mask  |= ML_DEPLOY_VETO_PROPOSAL_FAILED;
+        return false;
+    }
     const double measured_ms = elapsed_ms_since(t0);
 
     r.local_eval_ms      = (rep.eval_ms > 0.0 && std::isfinite(rep.eval_ms)) ? rep.eval_ms : measured_ms;
@@ -1283,7 +1301,7 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
             }
             if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;}
         } else {
-            discard_all_proposing_local();
+            discard_all_proposing_local(/*already_fenced=*/true);
             if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROTOCOL_MISMATCH;}
         }
         return ML_DEPLOY_VOTE_FATAL_RECOVERY;
@@ -1354,7 +1372,7 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
                                  (desc_mn[1] != desc_mx[1]) || (desc_mn[1] == UINT64_MAX) ||
                                  (desc_mn[2] != desc_mx[2]) || (desc_mn[2] == UINT64_MAX);
     if(region_mismatch) {
-        discard_all_proposing_local();
+        discard_all_proposing_local(/*already_fenced=*/true);
         if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROTOCOL_MISMATCH;}
         return ML_DEPLOY_VOTE_PROTOCOL_ERROR;
     }
@@ -1402,7 +1420,7 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
 
     if(global_veto != 0ULL) {
         if(out_global_veto_mask) {*out_global_veto_mask = global_veto;}
-        clear_txn_resources(r);
+        clear_txn_resources(r, /*already_fenced=*/true);
         r.econ.rejected++;
         /* Preserve lifecycle & cooldown on NOT_READY admission refusal; only charge model rejections from READY! */
         if((global_veto & ML_DEPLOY_VETO_NOT_READY) != 0ULL || r.state != ML_DEPLOY_READY) {
@@ -1691,11 +1709,11 @@ bool ml_deploy_emergency_abort_all(MPI_Comm comm, uint64_t reason_mask)
     MPI_Allreduce(chk_loc, chk_mx, 2, MPI_INT, MPI_MAX, comm);
     if(chk_mx[0] != 0 || chk_mn[1] != chk_mx[1]) {
         g_fatal_recovery_fault = true;
-        discard_all_proposing_local();
+        discard_all_proposing_local(/*already_fenced=*/true);
         return false;
     }
     if(chk_mx[1] == 0) {return true;}
-    discard_all_proposing_local();
+    discard_all_proposing_local(/*already_fenced=*/true);
     /* Verify identical open-window count across ranks, then pop in strict LIFO order. */
     int n_open = g_ml_deploy_active_open_windows;
     int n_min = 0, n_max = 0;
@@ -1725,7 +1743,7 @@ bool ml_deploy_on_topology_change(MPI_Comm comm, uint64_t new_topo_epoch)
     MPI_Allreduce(chk_loc, chk_mx, 2, MPI_INT, MPI_MAX, comm);
     if(chk_mx[0] != 0 || chk_mn[1] != chk_mx[1]) {
         g_fatal_recovery_fault = true;
-        discard_all_proposing_local();
+        discard_all_proposing_local(/*already_fenced=*/true);
         return false;
     }
     if(chk_mx[1] == 0) {return true;}
@@ -1880,7 +1898,7 @@ bool ml_deploy_before_restart_write(MPI_Comm comm)
     MPI_Allreduce(chk_loc, chk_mx, 4, MPI_INT, MPI_MAX, comm);
     if(chk_mx[0] != 0 || chk_mn[1] != chk_mx[1] || chk_mn[2] != chk_mx[2] || chk_mn[3] != chk_mx[3]) {
         g_fatal_recovery_fault = true;
-        discard_all_proposing_local();
+        discard_all_proposing_local(/*already_fenced=*/true);
         return false;
     }
     /* Step 0: Pre-drain hook (drains non-Engine-2 classical pockets & closes due windows). */
@@ -1890,13 +1908,13 @@ bool ml_deploy_before_restart_write(MPI_Comm comm)
         MPI_Allreduce(&hk_loc, &hk_all, 1, MPI_INT, MPI_LAND, comm);
         if(!hk_all) {
             g_fatal_recovery_fault = true;
-            discard_all_proposing_local();
+            discard_all_proposing_local(/*already_fenced=*/true);
             return false;
         }
     }
     if(chk_mx[1] > 0) {
         /* Step 1: Discard any PROPOSING regions (never call restore_snapshot on PROPOSING!). */
-        discard_all_proposing_local();
+        discard_all_proposing_local(/*already_fenced=*/true);
 
         /* Step 2: Roll back ALL OPEN_WINDOW regions in strict LIFO order BEFORE any deferred replay. */
         const bool ok_rb = ml_deploy_emergency_abort_all(comm, ML_DEPLOY_INT_RESTART);

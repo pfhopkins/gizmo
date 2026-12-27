@@ -66,7 +66,8 @@ enum MlDeployVetoBits : uint64_t {
     ML_DEPLOY_VETO_WINDOW_DT              = 1ULL << 12,
     ML_DEPLOY_VETO_PROTOCOL_MISMATCH      = 1ULL << 13,
     ML_DEPLOY_VETO_EXTERIOR_PUBLISH_FAIL  = 1ULL << 14,
-    ML_DEPLOY_VETO_EMPTY_REGION           = 1ULL << 15
+    ML_DEPLOY_VETO_EMPTY_REGION           = 1ULL << 15,
+    ML_DEPLOY_VETO_FENCE_FAULT            = 1ULL << 16
 };
 
 enum MlDeployInterruptBits : uint64_t {

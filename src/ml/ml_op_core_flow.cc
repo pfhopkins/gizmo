@@ -1263,12 +1263,15 @@ struct MlCfCalSnap {
 };
 
 struct MlCfCtx {
-    int           op_kin       = -1;
-    int           op_thermo    = -1;
-    int           finalized    = 0;
-    uint64_t      next_seed    = 910000ULL;
+    int           op_kin        = -1;
+    int           op_thermo     = -1;
+    int           finalized     = 0;
+    int           fence_faulted = 0;
+    uint64_t      next_seed     = 910000ULL;
     MlCfDevWs     ws{};
     MlCfCalSnap   cal[ML_CF_MAX_POCKETS];
+    MlModelLease  retained_l_kin{};
+    MlModelLease  retained_l_th{};
 
     uint64_t stat_calls      = 0ULL;
     uint64_t stat_cals       = 0ULL;
@@ -3362,11 +3365,29 @@ void ml_op_core_flow_reset_pocket(int pocket_slot)
     g_cf_ctx.cal[pocket_slot] = MlCfCalSnap{};
 }
 
+bool ml_op_core_flow_has_fatal_fence_fault(void)
+{
+    return (g_cf_ctx.fence_faulted != 0);
+}
+
 void ml_op_core_flow_finalize(void)
 {
     if(g_cf_ctx.finalized) {return;}
     g_cf_ctx.finalized = 1;
-    g_cf_ctx.ws.free_all();
+    bool drain_ok = true;
+    if(g_cf_ctx.fence_faulted) {
+        try {
+            Kokkos::fence();
+        } catch(...) {
+            drain_ok = false;
+        }
+    }
+    if(drain_ok) {
+        if(g_cf_ctx.retained_l_kin.active) {(void)ml_engine_release_lease_raw(g_cf_ctx.retained_l_kin, nullptr);}
+        if(g_cf_ctx.retained_l_th.active)  {(void)ml_engine_release_lease_raw(g_cf_ctx.retained_l_th,  nullptr);}
+        g_cf_ctx.fence_faulted = 0;
+        g_cf_ctx.ws.free_all();
+    }
     for(int p = 0; p < ML_CF_MAX_POCKETS; p++) {g_cf_ctx.cal[p] = MlCfCalSnap{};}
     int rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -3750,6 +3771,14 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
     if(meta.pocket_slot < 0 || meta.pocket_slot >= ML_CF_MAX_POCKETS || !(dt_w >= 0.0) || !std::isfinite(dt_w)) {
         return false;
     }
+    {
+        int ff_loc = g_cf_ctx.fence_faulted ? 1 : 0, ff_all = 0;
+        MPI_Allreduce(&ff_loc, &ff_all, 1, MPI_INT, MPI_LOR, comm);
+        if(ff_all) {
+            g_cf_ctx.fence_faulted = 1;
+            return false;
+        }
+    }
 
     std::vector<MlCfMemberState> all_mem;
     std::vector<double> all_ub, all_duc;
@@ -3800,16 +3829,27 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
         }
         if(!kdk_ok) {return false;}
     } else {
-        /* Compute complete-radius SO(3)-invariant neighbor summaries on GPU (collectively guarded!) */
-        int ngb_ok = 1;
+        /* Compute complete-radius SO(3)-invariant neighbor summaries on GPU (launch & fence guarded separately!) */
+        int ngb_launch_ok = 1;
         try {
             ml_cf_compute_ngb_summaries_dev(g_cf_ctx.ws, n_all, gp, meta);
+        } catch(...) {
+            ngb_launch_ok = 0;
+        }
+        int ngb_fence_ok = 1;
+        try {
             Kokkos::fence();
         } catch(...) {
-            ngb_ok = 0;
+            ngb_fence_ok = 0;
+        }
+        int ngb_f_all = 0;
+        MPI_Allreduce(&ngb_fence_ok, &ngb_f_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!ngb_f_all) {
+            g_cf_ctx.fence_faulted = 1;
+            return false;
         }
         int ngb_all = 0;
-        MPI_Allreduce(&ngb_ok, &ngb_all, 1, MPI_INT, MPI_LAND, comm);
+        MPI_Allreduce(&ngb_launch_ok, &ngb_all, 1, MPI_INT, MPI_LAND, comm);
         if(!ngb_all) {return false;}
         const MlCfScales sc = ml_cf_compute_scales(all_mem, meta);
 
@@ -3851,19 +3891,33 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
         }
 
         MlArchSpec dummy_arch{};
-        int o1_ok = 1;
+        int o1_launch_ok = 1;
         try {
             ml_cf_propose_o1_gpu_dev(g_cf_ctx.ws, n_all, meta, sc, dt_w,
                                      use_kin, use_kin ? l_kin.arch : dummy_arch, use_kin ? l_kin.dev_params : nullptr, na_kin,
                                      use_th,  use_th  ? l_th.arch  : dummy_arch, use_th  ? l_th.dev_params  : nullptr, na_th);
+        } catch(...) {
+            o1_launch_ok = 0;
+        }
+        int o1_fence_ok = 1;
+        try {
             Kokkos::fence();
         } catch(...) {
-            o1_ok = 0;
+            o1_fence_ok = 0;
+        }
+        int o1_f_all = 0;
+        MPI_Allreduce(&o1_fence_ok, &o1_f_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!o1_f_all) {
+            /* Unconfirmed device fence: latch fatal fault and retain both workspace & leases until shutdown drain! */
+            g_cf_ctx.fence_faulted = 1;
+            if(l_kin.active) {g_cf_ctx.retained_l_kin = std::move(l_kin);}
+            if(l_th.active)  {g_cf_ctx.retained_l_th  = std::move(l_th);}
+            return false;
         }
         if(l_kin.active) {(void)ml_engine_release_lease_raw(l_kin, &fg_exec);}
         if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  &fg_exec);}
         int o1_all = 0;
-        MPI_Allreduce(&o1_ok, &o1_all, 1, MPI_INT, MPI_LAND, comm);
+        MPI_Allreduce(&o1_launch_ok, &o1_all, 1, MPI_INT, MPI_LAND, comm);
         if(!o1_all) {return false;}
     }
 
@@ -4317,7 +4371,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
         }
         MlCfPocketMeta m_sg{};
         m_sg.pocket_slot = 0; m_sg.r_cut = 0.55; m_sg.G_const = 1.0; m_sg.has_gas = 1;
-        m_sg.has_bndry_collar = 1; m_sg.u_min = 1.0e-6;
+        m_sg.has_bndry_collar = 1; m_sg.has_face_torque = 1; m_sg.u_min = 1.0e-6;
         for(int i = 0; i < N_SG; i++) {
             for(int d = 0; d < 3; d++) {
                 m_sg.a_com[d] += all_sg[(size_t)i].mass * (all_sg[(size_t)i].a_grav[d] + all_sg[(size_t)i].a_hyd[d]);
@@ -4481,6 +4535,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             }
             MlCfPocketMeta m_dm = m_sg;
             m_dm.has_gas = 0; m_dm.G_const = 0.0;
+            m_dm.a_com[0] = m_dm.a_com[1] = m_dm.a_com[2] = 0.0;
             std::vector<MlCfMemberOut> dm_ok((size_t)N_SG), dm_bad((size_t)N_SG);
             for(int i = 0; i < N_SG; i++) {
                 for(int d = 0; d < 3; d++) {
@@ -4523,7 +4578,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                         tq_o[(size_t)i].x1[d] = tq_m[(size_t)i].x[d] + 0.5 * tq_m[(size_t)i].a_grav[d] * dt_tq * dt_tq;
                         tq_o[(size_t)i].v1[d] = tq_m[(size_t)i].a_grav[d] * dt_tq;
                     }
-                    tq_o[(size_t)i].u1 = 1.0; tq_o[(size_t)i].ok = 1;
+                    tq_o[(size_t)i].u1 = 1.0; tq_o[(size_t)i].rho1 = 1.0; tq_o[(size_t)i].ok = 1;
                     dL_z_ref += tq_m[(size_t)i].mass * (tq_m[(size_t)i].x[0] * tq_m[(size_t)i].a_grav[1] -
                                                         tq_m[(size_t)i].x[1] * tq_m[(size_t)i].a_grav[0]) * dt_tq;
                 }

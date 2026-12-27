@@ -4079,6 +4079,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.proposed_out.data(), &ev_ms_try, &signed_a_try, &rel_de_try, 1,
                 (mode == 2 && !loc_idx.empty()) ? loc_idx.data() : nullptr,
                 (mode == 2 && !loc_ne.empty())  ? loc_ne.data()  : nullptr);
+            if(!ok_try && ml_op_core_flow_has_fatal_fence_fault()) {
+                cf_fatal_recovery_stop("ml_superstep:cf_propose_fence_fault",
+                                       "ml_superstep core-flow: unconfirmed device fence during proposal");
+                return;
+            }
             bool end_hmax_hit = false;
             if(ok_try && pm.has_gas) {
                 const double h_max_lim = (All.MaxKernelRadius > 0.0) ? (0.99 * (double)All.MaxKernelRadius) : 0.0;
@@ -4276,6 +4281,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                         MPI_COMM_WORLD, /*mode=*/2, pm, dt_cmp,
                         st_cmp.data(), (int)st_cmp.size(),
                         nullptr, nullptr, ref_2x.data(), nullptr, nullptr, nullptr, /*kdk_sub_mult=*/2);
+                    if(!ok2 && ml_op_core_flow_has_fatal_fence_fault()) {
+                        cf_fatal_recovery_stop("ml_superstep:cf_shadow_ref_fence_fault",
+                                               "ml_superstep core-flow: unconfirmed device fence during shadow reference");
+                        return false;
+                    }
                     (void)ub_cmp; (void)duc_cmp;
                     const double sh_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_sh0).count();
@@ -4314,6 +4324,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                    MPI_COMM_WORLD, /*mode=*/1, pm, dt_sh,
                                    loc_states.data(), (int)loc_states.size(),
                                    nullptr, nullptr, m1_sh_out.data(), nullptr, &sa_t, &rd_t)) {
+                                if(ml_op_core_flow_has_fatal_fence_fault()) {
+                                    cf_fatal_recovery_stop("ml_superstep:cf_shadow_m1_fence_fault",
+                                                           "ml_superstep core-flow: unconfirmed device fence during shadow M1 proposal");
+                                    return;
+                                }
                                 b_sh--;
                                 continue;
                             }

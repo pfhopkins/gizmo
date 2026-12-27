@@ -30,6 +30,7 @@ int main(int argc, char **argv)
     bool ok = ml_deploy_self_test_all(MPI_COMM_WORLD);
 #ifdef ML_SUPERSTEP
     if(ok) {ok = ml_superstep_self_test_all(MPI_COMM_WORLD);}
+    ml_superstep_finalize();
 #endif
     ml_engine_finalize();
 

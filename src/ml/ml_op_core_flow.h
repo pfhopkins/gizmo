@@ -287,6 +287,7 @@ int  ml_op_core_flow_kin_op_id(void);
 int  ml_op_core_flow_thermo_op_id(void);
 void ml_op_core_flow_reset_pocket(int pocket_slot);
 void ml_op_core_flow_finalize(void);
+bool ml_op_core_flow_has_fatal_fence_fault(void);
 
 /* Query whether pocket_slot has published Engine 1 models matching cal_epoch. */
 bool ml_op_core_flow_is_ready(int pocket_slot, uint64_t cal_epoch, bool need_thermo);
