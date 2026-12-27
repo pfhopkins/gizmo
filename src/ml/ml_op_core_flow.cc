@@ -544,6 +544,13 @@ struct MlCfDevWs {
     Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_work_h1;
     Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_kdk_pack;
     Kokkos::View<MlCfMemberOut*,   MlCfMemSpace>::HostMirror h_out;
+    /* Pre-sized host staging buffers for proposal & conservation projection (0 post-check allocs!) */
+    std::vector<MlCfMemberOut> h_all_out;
+    std::vector<double>        h_proj_r0_rel;
+    std::vector<double>        h_proj_r1_rel;
+    std::vector<double>        h_proj_r0_com;
+    std::vector<double>        h_proj_r1_com;
+    std::vector<double>        h_proj_rho1;
     size_t   cap_mem          = 0u;
     bool     open_cache_valid = false;
     int      open_cache_n     = 0;
@@ -595,6 +602,12 @@ struct MlCfDevWs {
             h_work_h1     = Kokkos::create_mirror_view(d_work_h1);
             h_kdk_pack    = Kokkos::create_mirror_view(d_kdk_pack);
             h_out         = Kokkos::create_mirror_view(d_out);
+            h_all_out.resize(ncap);
+            h_proj_r0_rel.assign(ncap * 3u, 0.0);
+            h_proj_r1_rel.assign(ncap * 3u, 0.0);
+            h_proj_r0_com.assign(ncap * 3u, 0.0);
+            h_proj_r1_com.assign(ncap * 3u, 0.0);
+            h_proj_rho1.assign(ncap, 1.0);
             cap_mem       = ncap;
             open_cache_valid = false;
             return true;
@@ -646,6 +659,12 @@ struct MlCfDevWs {
         h_work_h1     = {};
         h_kdk_pack    = {};
         h_out         = {};
+        h_all_out.clear();
+        h_proj_r0_rel.clear();
+        h_proj_r1_rel.clear();
+        h_proj_r0_com.clear();
+        h_proj_r1_com.clear();
+        h_proj_rho1.clear();
         cap_mem       = 0u;
         open_cache_valid = false;
     }
@@ -1655,7 +1674,10 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     const double lim = 0.5 * u0 / hdt;
                     const double du_cool_sub = d_duc(i) / (double)n_sub;
                     const double du_b_i = is_b_target ? dub_ext : 0.0;
-                    d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * (ml_cf_clamp(du0, -lim, lim) + du_b_i) + du_cool_sub);
+                    /* Enforce native hydro_toplevel.cc:259 PdV cutoff when kernel radius >= 0.99*MaxKernelRadius */
+                    const bool hit_hmax_p = (mi.h_kern_max > 0.0 && d_mfm_B(i, 7) >= 0.99 * mi.h_kern_max);
+                    const double du_hyd_p = hit_hmax_p ? 0.0 : (ml_cf_clamp(du0, -lim, lim) + du_b_i);
+                    d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * du_hyd_p + du_cool_sub);
                     /* d_drho_rate holds exact MFM log-density rate d(ln rho)/dt (rho0 * exp(dlnr*hdt))! */
                     const double dln_r = ml_cf_clamp(dr0 * hdt, -0.25, 0.25);
                     d_rho(i) = ml_cf_fmax(1.0e-30, rho0 * exp(dln_r));
@@ -1678,7 +1700,9 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     const double lim = 0.5 * u0 / hdt;
                     const double du_cool_sub = d_duc(i) / (double)n_sub;
                     const double du_b_i = is_b_target ? dub_ext : 0.0;
-                    d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * (ml_cf_clamp(du_mid, -lim, lim) + du_b_i) + du_cool_sub);
+                    const bool hit_hmax_c = (mi.h_kern_max > 0.0 && d_mfm_B(i, 7) >= 0.99 * mi.h_kern_max);
+                    const double du_hyd_c = hit_hmax_c ? 0.0 : (ml_cf_clamp(du_mid, -lim, lim) + du_b_i);
+                    d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * du_hyd_c + du_cool_sub);
                     const double dln_r = ml_cf_clamp(dlnr_m * hdt, -0.25, 0.25);
                     d_rho(i) = ml_cf_fmax(1.0e-30, rho0 * exp(dln_r));
                 }
@@ -1883,7 +1907,7 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
     auto h_h1  = ws.h_work_h1;
     for(int i = 0; i < n; i++) {
         h_mem(i) = all_mem[(size_t)i];
-        const double rho1_i = (rho1_opt && (int)rho1_opt->size() == n) ? (*rho1_opt)[(size_t)i] : 0.0;
+        const double rho1_i = (rho1_opt && (int)rho1_opt->size() >= n) ? (*rho1_opt)[(size_t)i] : 0.0;
         h_h1(i) = ml_cf_evolved_grav_soft_kernel(all_mem[(size_t)i], rho1_i);
         for(int d = 0; d < 3; d++) {
             h_r0(i, d) = r0_com[(size_t)i*3u + (size_t)d];
@@ -2127,14 +2151,25 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
 
     /* Compute periodic-wrapped opening coordinates relative to ref0, then lift each closing
      * coordinate x1 into its opening image via minimum-image moving-frame displacement so a
-     * member crossing +-0.5*box_L from ref0/ref1 NEVER jumps by +-box_L! Agree collectively on
-     * endpoint validity & M_tot BEFORE entering sharded work MPI_Allreduce. */
-    std::vector<double> r0_rel((size_t)n * 3u, 0.0), r1_rel((size_t)n * 3u, 0.0);
+     * member crossing +-0.5*box_L from ref0/ref1 NEVER jumps by +-box_L! Uses pre-sized workspace
+     * buffers (0 post-check heap allocations) and agrees collectively on endpoint validity,
+     * 0.99*MaxKernelRadius cutoff across ALL modes/isolated pockets, and M_tot BEFORE MPI_Allreduce! */
+    bool pre_ok_loc = (n > 0) && ws.ensure((size_t)n) && ((int)all_out.size() >= n);
+    std::vector<double> &r0_rel = ws.h_proj_r0_rel;
+    std::vector<double> &r1_rel = ws.h_proj_r1_rel;
     double M_tot = 0.0;
     double P0[3] = {0,0,0}, P1[3] = {0,0,0}, dX0_m[3] = {0,0,0}, dX1_m[3] = {0,0,0};
-    bool pre_ok_loc = (n > 0);
     for(int i = 0; i < n && pre_ok_loc; i++) {
         if(!all_out[(size_t)i].ok) {pre_ok_loc = false; break;}
+        /* Reject any gas endpoint reaching the native 0.99*MaxKernelRadius PdV cutoff in ANY mode! */
+        if(all_mem[(size_t)i].is_gas && all_mem[(size_t)i].h_kern_max > 0.0) {
+            const double h_end = ml_cf_evolved_kernel_radius(
+                all_mem[(size_t)i].h_kernel, all_mem[(size_t)i].rho, all_out[(size_t)i].rho1,
+                all_mem[(size_t)i].h_kern_min, all_mem[(size_t)i].h_kern_max);
+            if(!std::isfinite(h_end) || h_end >= 0.99 * all_mem[(size_t)i].h_kern_max) {
+                pre_ok_loc = false; break;
+            }
+        }
         const double m = all_mem[(size_t)i].mass;
         M_tot += m;
         double dx0 = all_mem[(size_t)i].x[0] - ref0[0];
@@ -2172,7 +2207,9 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
     double W_grav_work = 0.0;
     double dL_ext[3]   = {0.0, 0.0, 0.0};
     {
-        std::vector<double> r0_com((size_t)n * 3u, 0.0), r1_com((size_t)n * 3u, 0.0), rho1_v((size_t)n, 1.0);
+        std::vector<double> &r0_com = ws.h_proj_r0_com;
+        std::vector<double> &r1_com = ws.h_proj_r1_com;
+        std::vector<double> &rho1_v = ws.h_proj_rho1;
         for(int i = 0; i < n; i++) {
             rho1_v[(size_t)i] = all_out[(size_t)i].rho1;
             for(int d = 0; d < 3; d++) {
@@ -2959,7 +2996,7 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
     }
 
     Kokkos::deep_copy(g_cf_ctx.ws.h_out, g_cf_ctx.ws.d_out);
-    std::vector<MlCfMemberOut> all_out((size_t)n_all);
+    std::vector<MlCfMemberOut> &all_out = g_cf_ctx.ws.h_all_out;
     for(int i = 0; i < n_all; i++) {all_out[(size_t)i] = g_cf_ctx.ws.h_out(i);}
 
     MlCfConsDiag cdiag{};

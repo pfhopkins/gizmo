@@ -2744,6 +2744,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         int loc_min_in = TIMEBINS;
         double loc_h_in_max = 0.0;
         g_cf_spatial_grid.for_each_in_range(seed_x, r_cut, [&](int i) {
+            if(!(P[i].Mass > 0.0)) {return;}
             double pos_c[3];
             cf_current_pos(i, pos_c);
             double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
@@ -2791,11 +2792,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     defined(HYDRO_GENERATE_TARGET_MESH) || defined(TWO_TEMPERATURE_PLASMA) || \
     defined(GIZMO_TRACK_ELECTRON_STATE) || defined(MHD_BATTERY_MECHANISMS) || \
     defined(EOS_TABULATED) || defined(EOS_DAMAGE_POROSITY) || defined(EOS_ELASTIC_MELT) || \
-    defined(KERNEL_CRK_FACES)
+    defined(KERNEL_CRK_FACES) || defined(HYDRO_EXACT_FACE_CLOSURE) || defined(HYDRO_DUAL_MOMENT_CLOSURE) || \
+    defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_LLOYD_STEERING_CHI) || \
+    defined(HYDRO_KERNEL_SURFACE_VOLCORR)
         /* Keep gas cohorts on native stepping when Volume_ExplicitInt/Density_ExplicitInt is authoritative
          * in kick_functions.h:745, when COOL_MOLECFRAC_NONEQM/TWO_TEMPERATURE_PLASMA/GIZMO_TRACK_ELECTRON_STATE
          * evolves auxiliary thermal/electron/chemistry state during native cooling (cooling.cc:2565,2862),
-         * when KERNEL_CRK_FACES uses reproducing-kernel tensor face corrections (compute_finitevol_faces_functions.h:113),
+         * when non-default MFM face-closure/centroid/volume-correction geometry is enabled
+         * (KERNEL_CRK_FACES/HYDRO_EXACT_FACE_CLOSURE/HYDRO_DUAL_MOMENT_CLOSURE/HYDRO_SHIFTED_FACE_CENTROID/
+         *  HYDRO_LLOYD_STEERING_CHI/HYDRO_KERNEL_SURFACE_VOLCORR),
          * or when non-ideal/target EOS macros overwrite InternalEnergy at commit (eos_functions.h:1337,1421). */
         if(glob_cnts[1] > 0) {continue;}
 #endif
