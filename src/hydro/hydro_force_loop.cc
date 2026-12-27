@@ -138,6 +138,8 @@ static int *g_hf_act_dev = nullptr;
 static int  g_hf_act_cap = 0;
 static void *g_hf_final_done = nullptr;
 static bool g_hf_final_pending = false;
+static bool g_hf_overlap_armed = false;
+static bool g_hf_final_overlapped_ran = false;
 static const int HF_ACT_DEV_RETAIN_CAP = 2 * 1024 * 1024; /* 8 MiB retention cap */
 static int  g_hf_last_call_had_wakeup = 1;   /* conservative default; cleared by cleanup_device_context when *need_wakeup_uvm==0 */
 
@@ -388,11 +390,17 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
     ghost_writeback_begin_bundle(hydro_force_ghost_writeback_bundle_ptr());
 }
 
+static void hf_overlap_final_r1_callback(void *);
+
 void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                           const NeighborLoopPlan& /*plan*/)
 {
     if(hf_uses_native_reverse()) {
-        ghost_writeback_hydro_device_end(g_hf_last_call_had_wakeup != 0);
+        if(g_hf_overlap_armed) {
+            ghost_writeback_hydro_device_end(g_hf_last_call_had_wakeup != 0, hf_overlap_final_r1_callback, nullptr);
+        } else {
+            ghost_writeback_hydro_device_end(g_hf_last_call_had_wakeup != 0);
+        }
         return;
     }
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
@@ -647,7 +655,39 @@ constexpr FieldMask hf_pair_writes = fields(FG_HYDRO_ACCUM) | fields(FG_TIMEBIN)
     | fields(FG_RT)
 #endif
     ;
-constexpr FieldMask hf_final_writes = hf_pair_writes | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL);
+constexpr FieldMask hf_final_writes = fields(FG_HYDRO_ACCUM) | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL)
+#ifdef MAGNETIC
+    | fields(FG_GRAD)
+#endif
+#ifdef RADTRANSFER
+    | fields(FG_RT)
+#endif
+    ;
+static_assert((hf_final_writes & fields(FG_TIMEBIN)) == 0,
+              "hf_final_writes must stay disjoint from hydro_reverse FG_TIMEBIN writes");
+
+/* Field-level disjointness invariant for overlapping hydro_force_final_gpu() with
+ * hydro_reverse Round-1 MPI_Waitall (strictly sequential arena phases on default exec):
+ *   - Under the guards below, hydro_reverse writes ONLY P[owner].wakeup (FG_TIMEBIN)
+ *     and runs AFTER hydro_force_final_gpu() on the same default execution stream.
+ *   - hydro_force_final_one() reads P[i].TimeBin (via get_particle_timestep_in_physical,
+ *     never P[i].wakeup) and writes ONLY hf_final_writes (zero FG_TIMEBIN writes).
+ *   - Kept active under GIZMO_GPU_ARENA_DEBUG so arena checks validate the overlap. */
+#if HYDRO_FORCE_GPU_ACTIVE_SUPPORTED \
+    && !defined(HYDRO_MESHLESS_FINITE_VOLUME) \
+    && !defined(HYDRO_REGULAR_GRID_CONSERVED_UPDATE) \
+    && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME) \
+    && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) \
+    && !defined(BOX_BND_PARTICLES) \
+    && !defined(TURB_DRIVING) \
+    && !defined(HYDRO_DIFFERENTIABLE) \
+    && !defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS) \
+    && !(defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)) \
+    && !defined(GHOST_WRITE_DETECTOR)
+#define HF_OVERLAP_FINAL_WITH_REVERSE_SUPPORTED 1
+#else
+#define HF_OVERLAP_FINAL_WITH_REVERSE_SUPPORTED 0
+#endif
 }
 bool HydroForceSpec::device_writeback_enabled(const neighbor_loop_args& /*args*/, int num_active)
 {
@@ -1415,6 +1455,10 @@ int hydro_force_final_gpu(void)
 #if !HYDRO_FORCE_GPU_ACTIVE_SUPPORTED
     return 0;
 #else
+    if(g_hf_final_overlapped_ran) {
+        g_hf_final_overlapped_ran = false;
+        return 1;
+    }
     if(!gizmo_particle_storage_device_reads_in_place() || gizmo_gpu_default_space_is_host()) {return 0;}
     StepActiveDeviceView step_active;
     const bool native = step_borrow_active_device(step_active);
@@ -1465,6 +1509,19 @@ int hydro_force_final_gpu(void)
         hf_trim_oversized_act_dev();
         gizmo_request_controlled_stop(90009001, "hf_final_gpu: kernel launch or fence failed", __FILE__, __LINE__, __FUNCTION__);
         return 1;
+    }
+#endif
+}
+
+static void hf_overlap_final_r1_callback(void *)
+{
+#if HF_OVERLAP_FINAL_WITH_REVERSE_SUPPORTED
+    if(g_hf_final_overlapped_ran) {return;}
+    if(gizmo_controlled_stop_local_reason() != NULL) {return;}
+    if(!gizmo_particle_storage_device_reads_in_place() || gizmo_gpu_default_space_is_host()
+       || gizmo_gpu_memory_is_host_coherent()) {return;}
+    if(hydro_force_final_gpu()) {
+        g_hf_final_overlapped_ran = true;
     }
 #endif
 }
@@ -2374,6 +2431,17 @@ void hydro_force(void)
 
     const bool nothing_to_do =
         (corridor_csr == nullptr) && (!gizmo_sym_any_active_global);
+
+    struct HfOverlapGuard {
+        HfOverlapGuard() {
+            g_hf_final_overlapped_ran = false;
+            g_hf_overlap_armed = (HF_OVERLAP_FINAL_WITH_REVERSE_SUPPORTED != 0);
+        }
+        ~HfOverlapGuard() {
+            g_hf_overlap_armed = false;
+            g_hf_final_overlapped_ran = false;
+        }
+    } hf_overlap_guard;
 
     if(!nothing_to_do) {
         neighbor_loop_args args = nlr_default_args();

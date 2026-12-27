@@ -177,9 +177,17 @@ struct MechFBSpec {
     static constexpr int     max_iters   = 6;
 
     /* Mode A CSR policy. mode_a_rebuild_csr_every_iter=false is LOAD-BEARING
-     * (design §F): preserves legacy 1-CSR-shared-across-6-modes optimization. */
-    static constexpr double mode_a_csr_buffer_factor      = 1.0;   /* fixed radius across its iterations: no AdjustRadius */
-    static constexpr bool   mode_a_rebuild_csr_every_iter = false;
+     * (design §F): preserves legacy 1-CSR-shared-across-6-modes optimization.
+     * Because Mode A amortizes 1 ghost import + 1 CSR build across 4-6 passes
+     * (with 1 deferred sparse ghost writeback at the final coupling mode), the
+     * discrete-HBM Mode-B crossover is ~5x lower than 1-pass symmetric defaults
+     * (measured on 4N M13: 174-220 stars/rank takes 80-150 ms in Mode B vs
+     * 30-40 ms in Mode A at 648-828 stars/rank). Parameterfile overrides retain
+     * precedence #1; CPU OpenMP & coherent GPUs keep search-mode defaults. */
+    static constexpr double mode_a_csr_buffer_factor               = 1.0;   /* fixed radius across its iterations: no AdjustRadius */
+    static constexpr bool   mode_a_rebuild_csr_every_iter          = false;
+    static constexpr int    modeb_threshold_discrete_per_rank_avg  = 64;
+    static constexpr int    modeb_threshold_discrete_per_rank_max  = 160;
 
     /* Single j-mask subgroup (gas-only). SupportsSubgroups OMITTED (default
      * false_type — runner runtime-asserts single subgroup at entry). */
@@ -214,6 +222,9 @@ struct MechFBSpec {
         struct MechFBTouchedList     home_touched;              /* borrowed from persistent home buffer */
         struct MechFBTouchedList     ghost_touched;             /* borrowed from persistent ghost buffer */
         int                          used_device_path;          /* 1 if Mode A ran on device and needs post-call fence */
+        int                          wb_open;                   /* 1 while Mode-A coupling ghost writeback is open across modes >= 0 */
+        int                          wb_open_num_ghosts;        /* ghost count captured when wb_open became 1 */
+        unsigned long long           wb_open_pool_epoch;        /* ghost provenance epoch captured when wb_open became 1 */
 
     };
 

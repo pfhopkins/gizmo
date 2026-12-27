@@ -137,7 +137,34 @@ double target_mass_for_wind_spawning(int i);
 double* active_unspawned_mass_ptr(int i);
 double sink_spawnable_wind_mass(int i);
 double sink_wind_spawn_threshold(int i, double spendable_mass);
+void sink_spawn_ready_reset(void);
+void sink_spawn_ready_record(int pindex);
+bool sink_spawn_ready_take(const int **ids_out, int *count_out);
 #ifndef SINGLE_STAR_SINK_DYNAMICS
+GIZMO_GPU_FUNCTION static inline int sink_bh_wind_packet_size_core()
+{
+    const int configured = DMAX(2, (int)SINK_WIND_SPAWN);
+    return configured + configured % 2;
+}
+GIZMO_GPU_FUNCTION static inline double sink_bh_wind_mdot_core(const struct particle_data& sink, double sink_accreted_fraction)
+{
+#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+    (void)sink_accreted_fraction;
+    return DMAX(sink.Sink_Mdot_ROI - sink.Sink_Mdot, 0.);
+#else
+    return (1. - sink_accreted_fraction) / sink_accreted_fraction * sink.Sink_Mdot;
+#endif
+}
+GIZMO_GPU_FUNCTION static inline double target_mass_for_wind_spawning_bh_core(const struct particle_data& sink,
+                                                                               double sink_outflow_particlemass)
+{
+#ifdef SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS
+    return sink_outflow_particlemass * sink.Sink_Formation_Mass;
+#else
+    (void)sink;
+    return sink_outflow_particlemass;
+#endif
+}
 int sink_bh_wind_packet_size();
 double sink_bh_wind_mdot(const struct particle_data& sink);
 #endif
@@ -163,6 +190,8 @@ void sink_feed_reset_swallow_tracker(void);
 bool sink_feed_swallow_tracker_type5_or_overflow(void);
 int  sink_feed_clear_tracked_swallow_ids(void);
 void sink_feed_release_swallow_tracker(void);
+void sink_swk_release_ctx_pool(void);
+void sink_env2_release_ctx_pool(void);
 
 void set_sink_mdot(int i, int n, double dt);
 void set_sink_new_mass(int i, int n, double dt);

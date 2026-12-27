@@ -560,6 +560,37 @@ static inline int mode_b_leaf_may_pass(int j, const double pos[3], double h_q, u
                                             w, w, w, reach, reach * reach);
 }
 
+/* Host-L3-only shadow pre-prune for raw_leaves_only walks (Wave 74W v2):
+ * NEVER dereferences P[j] or CellP[j] (zero XNACK/HBM traffic on discrete GPUs).
+ * When the host walk shadow has a valid leaf entry, prunes wrong-type leaves (e.g.
+ * DM/stars on gas-only DensitySpec) and out-of-range current/straight-drift leaves
+ * in 3-cycle L3; defers any missing-shadow or non-straight-drift stale leaf (return 1)
+ * to the GPU HBM filter kernel. */
+static inline int mode_b_raw_leaf_shadow_may_pass(
+    int j, const double pos[3], double h_q, unsigned int type_mask,
+    int search_mode, mode_b_radius_policy_t radius_policy, double j_reach_scale,
+    integertime ti_now, const struct DriftKickTableView *drift_tables,
+    const HostWalkShadowParticle *leaf, bool tracks_shadow)
+{
+    if(!leaf) {return 1;}
+    const int type = leaf->Type;
+    if(type < 0 || type >= 32 || !(type_mask & (1u << type))) {return 0;}
+    if(leaf->Ti_current == ti_now) {
+        return mode_b_leaf_in_range(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, leaf) &&
+               (tracks_shadow || leaf->Mass > 0);
+    }
+    const bool stale_shadow = !tracks_shadow && leaf->Ti_current < ti_now;
+    if(stale_shadow && !(leaf->Mass > 0)) {return 0;}
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    if(stale_shadow && leaf->Ti_current >= 0 && host_walk_shadow_has_straight_drift(*leaf)) {
+        return mode_b_leaf_may_pass(j, pos, h_q, type_mask, search_mode, radius_policy,
+                                    j_reach_scale, ti_now, drift_tables, leaf, tracks_shadow);
+    }
+#endif
+    (void)drift_tables;
+    return 1;
+}
+
 /* Sphere-vs-AABB pruning test using a caller-supplied (possibly read-only predicted)
  * node box side length `node_len`. Returns 1 if the sphere of radius R centered at
  * pos overlaps the AABB defined by node center + 0.5*node_len.
@@ -1319,12 +1350,17 @@ static void mode_b_walk_impl(const double pos[3],
              * ghost import). cand_out==nullptr on a pure export-discovery walk.
              * Recorded if it may be a neighbour once drifted; the exact test
              * waits for the drift. */
-            if(cand_out && no < num_local &&
-               (raw_leaves_only || mode_b_leaf_may_pass(no, pos, h_q, type_mask, search_mode,
-                                                     radius_policy, j_reach_scale, ti_now, &drift_tables,
-                                                     host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, no, radius_policy),
-                                                     tracks_shadow))) {
-                cand_out->push_back(no);
+            if(cand_out && no < num_local) {
+                const HostWalkShadowParticle *sh =
+                    host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, no, radius_policy);
+                const int pass = raw_leaves_only
+                    ? mode_b_raw_leaf_shadow_may_pass(no, pos, h_q, type_mask, search_mode,
+                                                      radius_policy, j_reach_scale, ti_now,
+                                                      &drift_tables, sh, tracks_shadow)
+                    : mode_b_leaf_may_pass(no, pos, h_q, type_mask, search_mode,
+                                           radius_policy, j_reach_scale, ti_now,
+                                           &drift_tables, sh, tracks_shadow);
+                if(pass) {cand_out->push_back(no);}
             }
             no = hv ? hv->nextnode[no] : Nextnode[no];
         } else if(no < pseudo_start) {
@@ -1334,7 +1370,19 @@ static void mode_b_walk_impl(const double pos[3],
             if(const auto *hnp = mode_b_read_node(hv, sparse_soa, off, scratch)) {
                 const auto &hn = *hnp;
                 if(stop_at_toplevel && (hn.bitflags & (1u << BITFLAG_TOPLEVEL))) return;
-                if(export_out == nullptr && type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(hn.bitflags) & type_mask)) {
+                const bool is_top = (hn.bitflags & (1u << BITFLAG_TOPLEVEL)) != 0;
+                const int leaf = (export_out && is_top) ? topleaf_map->topleaf_of(no, tree_base) : -1;
+#ifdef GHOST_WRITE_DETECTOR
+        if(export_out && !is_top && topleaf_map->topleaf_of(no, tree_base) >= 0) {endrun(90001024); return;}
+#endif
+                if(leaf >= 0 && DomainTask[leaf] == ThisTask) {
+                    if(cand_out == nullptr ||
+                       (type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(hn.bitflags) & type_mask))) {
+                        no = hn.sibling;
+                        continue;
+                    }
+                } else if((export_out == nullptr || !is_top) &&
+                          type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(hn.bitflags) & type_mask)) {
                     no = hn.sibling;
                     continue;
                 }
@@ -1343,21 +1391,12 @@ static void mode_b_walk_impl(const double pos[3],
                                                 &last_node_ti, &last_dt_widen, &node_len, &node_h);
                 const double R_open = (!oneway && node_h > h_q) ? node_h : h_q;
                 int do_open = sphere_aabb_overlap_center_len(pos, hn.center, node_len, R_open);
-                if(do_open && export_out) {
-                    const int leaf = topleaf_map->topleaf_of(no, tree_base);
-                    if(leaf >= 0) {
-                        if(DomainTask[leaf] != ThisTask) {
-                            if(oneway || source_reach_map_verdict(reach_map_leaf, leaf, no, pos, h_q, type_mask, j_reach_scale) != 0) {
-                                export_out->add(DomainTask[leaf], DomainNodeIndex[leaf]);
-                            }
-                            no = hn.sibling;
-                            continue;
-                        }
-                        if(cand_out == nullptr) {
-                            no = hn.sibling;
-                            continue;
-                        }
+                if(do_open && leaf >= 0 && DomainTask[leaf] != ThisTask) {
+                    if(oneway || source_reach_map_verdict(reach_map_leaf, leaf, no, pos, h_q, type_mask, j_reach_scale) != 0) {
+                        export_out->add(DomainTask[leaf], DomainNodeIndex[leaf]);
                     }
+                    no = hn.sibling;
+                    continue;
                 }
                 if(do_open) {
                     const int child = hn.nextnode;
@@ -1375,7 +1414,19 @@ static void mode_b_walk_impl(const double pos[3],
                 /* Receiver (legacy mode==1): re-entering the top-level tree means
                  * the exported branch is done. */
                 if(stop_at_toplevel && (nop->u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) return;
-                if(export_out == nullptr && type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(nop->u.d.bitflags) & type_mask)) {
+                const bool is_top = (nop->u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) != 0;
+                const int leaf = (export_out && is_top) ? topleaf_map->topleaf_of(no, tree_base) : -1;
+#ifdef GHOST_WRITE_DETECTOR
+        if(export_out && !is_top && topleaf_map->topleaf_of(no, tree_base) >= 0) {endrun(90001024); return;}
+#endif
+                if(leaf >= 0 && DomainTask[leaf] == ThisTask) {
+                    if(cand_out == nullptr ||
+                       (type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(nop->u.d.bitflags) & type_mask))) {
+                        no = nop->u.d.sibling;
+                        continue;
+                    }
+                } else if((export_out == nullptr || !is_top) &&
+                          type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(nop->u.d.bitflags) & type_mask)) {
                     no = nop->u.d.sibling;
                     continue;
                 }
@@ -1388,22 +1439,13 @@ static void mode_b_walk_impl(const double pos[3],
                  * remote reach), h_q for ONEWAY.  No scalar/per-type dual path. */
                 const double R_open = (!oneway && node_h > h_q) ? node_h : h_q;
                 int do_open = sphere_aabb_overlap_len(pos, nop, node_len, R_open);
-                if(do_open && export_out) {
-                    const int leaf = topleaf_map->topleaf_of(no, tree_base);
-                    if(leaf >= 0) {
-                        if(DomainTask[leaf] != ThisTask) {
-                            /* the node bound opened it; the source-reach map may show no member can pair with this query */
-                            if(oneway || source_reach_map_verdict(reach_map_leaf, leaf, no, pos, h_q, type_mask, j_reach_scale) != 0) {
-                                export_out->add(DomainTask[leaf], DomainNodeIndex[leaf]);
-                            }
-                            no = nop->u.d.sibling;
-                            continue;
-                        }
-                        if(cand_out == nullptr) {
-                            no = nop->u.d.sibling;
-                            continue;
-                        }
+                if(do_open && leaf >= 0 && DomainTask[leaf] != ThisTask) {
+                    /* the node bound opened it; the source-reach map may show no member can pair with this query */
+                    if(oneway || source_reach_map_verdict(reach_map_leaf, leaf, no, pos, h_q, type_mask, j_reach_scale) != 0) {
+                        export_out->add(DomainTask[leaf], DomainNodeIndex[leaf]);
                     }
+                    no = nop->u.d.sibling;
+                    continue;
                 }
                 if(do_open) {
                     const int child = nop->u.d.nextnode;

@@ -227,7 +227,9 @@ void hydro_ghost_touch(const HydroGhostTouches &touches, int index)
 
 void ghost_writeback_hydro_device_begin();
 HydroGhostTouches ghost_writeback_hydro_device_view();
-void ghost_writeback_hydro_device_end(bool extract_wakeups);
+void ghost_writeback_hydro_device_end(bool extract_wakeups,
+                                      void (*on_r1_posted)(void *) = nullptr,
+                                      void *on_r1_ctx = nullptr);
 void ghost_writeback_hydro_device_release();
 
 /* Accessors from ghost_exchange.cc */

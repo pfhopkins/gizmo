@@ -140,4 +140,6 @@
 #define TAG_LET_COVER_ORPHANS        334      /*!< let_pack.cc: node-shared receiver orphan records */
 #define TAG_KETJU_BODY               335      /*!< gravity/ketju/ketju_coupling.cc: region members to the task that integrates them */
 #define TAG_KETJU_RESULT             336      /*!< gravity/ketju/ketju_coupling.cc: their end states back */
+#define TAG_PM_ROCFFT_FWD            337      /*!< gravity/gpu_force_update.cc: pipelined non-periodic PM forward x->y slab transpose */
+#define TAG_PM_ROCFFT_REV            338      /*!< gravity/gpu_force_update.cc: pipelined non-periodic PM reverse y->x slab transpose */
 

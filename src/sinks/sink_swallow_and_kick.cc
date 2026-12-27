@@ -266,6 +266,40 @@ void sink_swallow_and_kick_loop(void)
 
 
 #ifdef SINK_WIND_SPAWN
+static std::vector<int> g_sink_spawn_ready_ids;
+static bool             g_sink_spawn_ready_valid = false;
+
+void sink_spawn_ready_reset(void)
+{
+    g_sink_spawn_ready_ids.clear();
+    g_sink_spawn_ready_valid = true;
+}
+
+void sink_spawn_ready_record(int pindex)
+{
+    if(!g_sink_spawn_ready_valid) {return;}
+    try {
+        g_sink_spawn_ready_ids.push_back(pindex);
+    } catch(const std::bad_alloc &) {
+        g_sink_spawn_ready_ids.clear();
+        g_sink_spawn_ready_valid = false;
+    }
+}
+
+bool sink_spawn_ready_take(const int **ids_out, int *count_out)
+{
+    const bool valid = g_sink_spawn_ready_valid;
+    g_sink_spawn_ready_valid = false;
+    if(!valid) {
+        if(ids_out)   {*ids_out = nullptr;}
+        if(count_out) {*count_out = 0;}
+        return false;
+    }
+    if(ids_out)   {*ids_out = g_sink_spawn_ready_ids.empty() ? nullptr : g_sink_spawn_ready_ids.data();}
+    if(count_out) {*count_out = (int)g_sink_spawn_ready_ids.size();}
+    return true;
+}
+
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
 /* Avoid turning a floating-point residual into two vanishing-mass cells. */
 static constexpr double fire_sn_spawn_mass_roundoff = 1.e-12;
@@ -363,8 +397,7 @@ static SinkWindMix sink_wind_mix(int i, double target_mass)
 #ifndef SINGLE_STAR_SINK_DYNAMICS
 int sink_bh_wind_packet_size()
 {
-    const int configured = DMAX(2, (int)SINK_WIND_SPAWN);
-    return configured + configured % 2;
+    return sink_bh_wind_packet_size_core();
 }
 #endif
 
@@ -400,10 +433,34 @@ void spawn_sink_wind_feedback(void)
     const HostWalkShadowParticle *walk_shadow = nullptr;
 
     /* Avoid materializing ActiveParticleList on host when this rank can certify
-     * zero active sinks from TimeBinCountSink or filter active spawners directly
-     * from the borrowed device active publication. */
+     * zero active sinks from TimeBinCountSink, reuse the exact spawn-ready sink
+     * list recorded by sink_final_operations() (zero GPU filter launch on all
+     * ranks when only Type-5 active sinks can spawn), or filter active spawners
+     * directly from the borrowed device active publication. */
     bool zero_local_spawners = false;
+    const int *recorded_spawners = nullptr;
+    int n_recorded_spawners = 0;
+    bool use_recorded_spawners = false;
+#if !defined(GALSF_FB_MECHANICAL_SNE_SPAWN) \
+    && !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4) \
+    && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) \
+    && !defined(SINK_INTERACT_ON_GAS_TIMESTEP)
+    /* Always consume the single-use list even on a controlled stop; under the
+     * guarded build options above, sink_final_operations records the exact
+     * eligible spawn-ready sink set. */
+    const bool has_recorded_spawners = sink_spawn_ready_take(&recorded_spawners, &n_recorded_spawners);
+    if(!gizmo_controlled_stop_local_reason() && has_recorded_spawners) {
+        if(n_recorded_spawners == 0) {
+            zero_local_spawners = true;
+        } else {
+            use_recorded_spawners = true;
+        }
+    }
+#else
+    (void)sink_spawn_ready_take(nullptr, nullptr);
+#endif
 #if !defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
+    if(!zero_local_spawners && !use_recorded_spawners)
     {
         long long active_sinks_est = 0;
         for(int b = 0; b < TIMEBINS; ++b) {
@@ -414,7 +471,7 @@ void spawn_sink_wind_feedback(void)
         }
     }
 #endif
-    if(!zero_local_spawners) {
+    if(!zero_local_spawners && !use_recorded_spawners) {
         StepActiveDeviceView spawn_active;
         const bool spawn_resident = step_borrow_active_device(spawn_active);
         if(spawn_resident && spawn_active.count > 0 && gizmo_particle_storage_is_device_resident()) {
@@ -434,13 +491,15 @@ void spawn_sink_wind_feedback(void)
         }
     }
     const size_t scan_count = zero_local_spawners ? 0u
-                            : (use_gpu_spawn_cands ? (size_t)n_gpu_spawn_candidates : ActiveParticleList.size());
+                            : (use_recorded_spawners ? (size_t)n_recorded_spawners
+                            : (use_gpu_spawn_cands ? (size_t)n_gpu_spawn_candidates : ActiveParticleList.size()));
     for (size_t active_index = 0; active_index < scan_count; ++active_index)
     {
         /* Index ActiveParticleList directly on the host fallback so a push_back()
          * reallocation inside sink_spawn_particle_wind_shell cannot dangle a cached pointer. */
-        const int i = use_gpu_spawn_cands ? gpu_spawn_candidates[active_index]
-                                          : ActiveParticleList[active_index];
+        const int i = use_recorded_spawners ? recorded_spawners[active_index]
+                    : (use_gpu_spawn_cands ? gpu_spawn_candidates[active_index]
+                                           : ActiveParticleList[active_index]);
         long nmax = (int)(0.99*All.MaxPart); if(All.MaxPart-20 < nmax) nmax=All.MaxPart-20; int ptype_can_spawn = 0;
         const int ptype_i = (walk_shadow && i >= 0 && i < shadow_n) ? (int)walk_shadow[i].Type : (int)P[i].Type;
         if(ptype_i == 5) {ptype_can_spawn = 1;}
@@ -1536,7 +1595,9 @@ double target_mass_for_wind_spawning(int i)
     }
 #endif // single-star if above 
 
-#if defined(SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS)
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+    return target_mass_for_wind_spawning_bh_core(P[i], All.Sink_outflow_particlemass);
+#elif defined(SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS)
     return All.Sink_outflow_particlemass * P[i].Sink_Formation_Mass;
 #else
     return All.Sink_outflow_particlemass;

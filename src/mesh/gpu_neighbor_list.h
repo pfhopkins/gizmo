@@ -146,6 +146,7 @@ void gpu_step_sidx_invalidate(void);
  * had their velocity changed (host indices; non-members are skipped).  Called
  * after the kick of the active set and from gizmo_motion_bound_raise. */
 void gpu_step_sidx_raise_motion_device(const int *ids, int n);
+void gpu_sidx_drain_async_motion(bool already_fenced = false);
 void gpu_step_sidx_raise_motion(const int *idx, int n);
 
 /* Full invalidate: free SIDXes so the next gpu_ngb_list_build does a
@@ -431,6 +432,18 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
                                   int num_src,
                                   double uion,
                                   gpu_hii_filtered_cands_t *out);
+/* Direct tile-parallel HII candidate builder over cached owned gas SIDX (discrete GPU,
+ * FIRE > 2, non-CHIMES, 1 <= num_src <= 64). Bypasses raw CSR build + kept_mask when
+ * admitted; returns 1 with borrowed_pool output on success or 0 for seamless legacy fallback. */
+int gpu_ngb_hii_build_filtered_direct(struct particle_data *P_shared,
+                                      struct gas_cell_data *CellP_shared,
+                                      int local_count,
+                                      const double *src_pos_host,
+                                      const double *src_radii_host,
+                                      int num_src,
+                                      double uion,
+                                      gpu_spatial_index_t *cached_idx,
+                                      gpu_hii_filtered_cands_t *out);
 void gpu_ngb_filter_hii_free(gpu_hii_filtered_cands_t *out);
 void gpu_ngb_filter_hii_release(void);
 #endif

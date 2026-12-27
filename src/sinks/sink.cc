@@ -45,6 +45,9 @@ void sink_accretion(void)
      * cycle re-imports fresh ghosts from home and downstream layout-changing
      * callers never see a live pool. */
     ghost_exchange_cleanup();
+#ifdef SINK_WIND_SPAWN
+    sink_spawn_ready_reset();
+#endif
     sink_start();              /* allocates and cleans SinkTempInfo struct */
 
     int any_active_sink_local = gizmo_controlled_stop_local_reason() ? 2 : (N_active_loc_Sink > 0);
@@ -680,11 +683,7 @@ int sink_isactive(int i)
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
 double sink_bh_wind_mdot(const struct particle_data& sink)
 {
-#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
-    return DMAX(sink.Sink_Mdot_ROI - sink.Sink_Mdot, 0.);
-#else
-    return (1. - All.Sink_accreted_fraction) / All.Sink_accreted_fraction * sink.Sink_Mdot;
-#endif
+    return sink_bh_wind_mdot_core(sink, All.Sink_accreted_fraction);
 }
 #endif
 
@@ -907,6 +906,7 @@ void sink_final_operations(void)
         const double wind_threshold = sink_wind_spawn_threshold(n, spendable_mass);
         if(wind_threshold > 0. && spendable_mass >= wind_threshold) {
             Max_Unspawned_MassUnits_fromSink = DMAX(2., Max_Unspawned_MassUnits_fromSink);
+            sink_spawn_ready_record(n);
         }
 #endif
 

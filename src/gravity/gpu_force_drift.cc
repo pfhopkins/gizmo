@@ -45,6 +45,9 @@
 #include "gpu_topology_finalize.h"    /* gizmo_gpu_prefetch_shared_to_device */
 #include "forcetree.h"
 #include "gravtree_moment_kernel.h"   /* the shared node-motion arithmetic */
+#define GIZMO_GPU_MIRROR_DRIFT_INLINE
+#include "gpu_force_update.h"         /* SSOT canonical-mirror drift & receipt helpers */
+#undef GIZMO_GPU_MIRROR_DRIFT_INLINE
 
 
 /* --- Drift/GravKick table mirror (cosmological only) ---------------------
@@ -635,107 +638,9 @@ static KOKKOS_INLINE_FUNCTION int gpu_foreign_node_drift_in_mirror(const struct 
     return bad;
 }
 
-/* ============================================================================
- * THE CANONICAL-MIRROR UNIT (host AoS retired: gpu_gravity_tree_host_aos_stale).  The local tree's
- * canonical state then lives in the mirror at the AoS precision (the retirement requires
- * MyGravFloat == MyFloat, and the pending kicks are the mirror's dp / ti_lastkicked arrays), so a
- * node is advanced IN the mirror by the same shared node-motion arithmetic and the same kernel-length
- * growth the AoS unit above runs, and there is nothing left to publish.  Local nodes only: a foreign
- * node keeps the foreign range's own lease.
- * ========================================================================== */
-struct node_motion_in_mirror {
-    const struct gpu_gravity_tree_soa_t *m; int k;
-    KOKKOS_INLINE_FUNCTION MyGravFloat &s(int j)  const {return m->s[k][j];}
-    KOKKOS_INLINE_FUNCTION MyGravFloat &vs(int j) const {return m->node_vs[k][j];}
-    KOKKOS_INLINE_FUNCTION MyDouble    &dp(int j) const {return m->dp[k][j];}
-    KOKKOS_INLINE_FUNCTION MyFloat     &len()     const {return m->len[k];}
-    KOKKOS_INLINE_FUNCTION double       mass()    const {return (double) m->mass[k];}
-    KOKKOS_INLINE_FUNCTION double       vmax()    const {return (double) m->vmax[k];}
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-    KOKKOS_INLINE_FUNCTION MyGravFloat &rt_s(int j)  const {return m->rt_source_lum_s[k][j];}
-    KOKKOS_INLINE_FUNCTION MyGravFloat &rt_vs(int j) const {return m->rt_source_lum_vs[k][j];}
-    KOKKOS_INLINE_FUNCTION MyDouble    &rt_dp(int j) const {return m->rt_dp[k][j];}
-    KOKKOS_INLINE_FUNCTION double       lum_tot()    const {double l = 0; for(int b = 0; b < N_RT_FREQ_BINS; b++) {l += (double) m->stellar_lum[(long) k * N_RT_FREQ_BINS + b];} return l;}
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-    KOKKOS_INLINE_FUNCTION MyGravFloat &s_dm(int j)  const {return m->s_dm[k][j];}
-    KOKKOS_INLINE_FUNCTION MyGravFloat &vs_dm(int j) const {return m->vs_dm[k][j];}
-    KOKKOS_INLINE_FUNCTION MyDouble    &dp_dm(int j) const {return m->dp_dm[k][j];}
-    KOKKOS_INLINE_FUNCTION double       mass_dm()    const {return (double) m->mass_dm[k];}
-#endif
-#ifdef SINK_NODE_MOTION_TRACKED
-    KOKKOS_INLINE_FUNCTION MyGravFloat &sink_pos(int j) const {return m->sink_pos[k][j];}
-    KOKKOS_INLINE_FUNCTION MyGravFloat &sink_vel(int j) const {return m->sink_vel[k][j];}
-    KOKKOS_INLINE_FUNCTION MyDouble    &sink_dp(int j)  const {return m->sink_dp[k][j];}
-    KOKKOS_INLINE_FUNCTION double       sink_mass()     const {return (double) m->sink_mass[k];}
-#endif
-};
-
-/* return_node_timestep_dilation_factor_P, reading the node centre from the mirror. */
-static KOKKOS_INLINE_FUNCTION double mirror_node_dilation(const struct gpu_gravity_tree_soa_t &m, int k)
-{
-#if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY)
-    Vec3<double> pos = {};
-#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-    pos = Vec3<double>{(double) m.s[k][0], (double) m.s[k][1], (double) m.s[k][2]};
-#else
-    (void) m; (void) k;
-#endif
-    return node_timestep_dilation_factor_at(pos);
-#else
-    (void) m; (void) k; return 1.0;
-#endif
-}
-
-/* kick_node_time_valid on the mirror's canonical state. */
-static KOKKOS_INLINE_FUNCTION bool mirror_kick_time_valid(const struct gpu_gravity_tree_soa_t &m, int k, integertime target)
-{
-    return m.node_ti[k] <= target &&
-           (!(m.bitflags[k] & (1u << BITFLAG_NODEHASBEENKICKED)) || m.ti_lastkicked[k] == m.node_ti[k]);
-}
-
-/* gpu_node_drift_apply on the mirror: fold (when asked and kicked), advance, grow the kernel-length
- * bounds through the shared node_hmax_drift, stamp the time.  Nonzero: bounds set to the ceiling. */
-static KOKKOS_INLINE_FUNCTION int
-mirror_node_drift_apply(const struct gpu_gravity_tree_soa_t &m, int k, integertime ti_target,
-                        double dt_drift, double dt_widen, int fold_kick, double max_kernel_radius)
-{
-    const unsigned int kicked = (1u << BITFLAG_NODEHASBEENKICKED);
-    const node_motion_in_mirror node = {&m, k};
-    if(fold_kick && (m.bitflags[k] & kicked)) {
-        node_motion_fold_kick(node);
-        m.bitflags[k] &= ~kicked;
-    }
-    node_motion_advance(node, dt_drift, dt_widen);
-    struct extNODE e;
-    memset(&e, 0, sizeof(e));
-    e.hmax = (MyFloat) m.hmax[k]; e.divVmax = (MyFloat) m.divVmax[k];
-    const bool bands = m.hmax_per_type && k < m.hmax_per_type_cap;
-    for(int t = 0; t < 6; t++) {e.hmax_per_type[t] = bands ? m.hmax_per_type[(size_t) k * 6ULL + (size_t) t] : (MyFloat) 0;}
-    const int invalid = node_hmax_drift(e, dt_widen, max_kernel_radius);
-    m.hmax[k] = (MyGravFloat) e.hmax;
-    if(bands) {for(int t = 0; t < 6; t++) {m.hmax_per_type[(size_t) k * 6ULL + (size_t) t] = e.hmax_per_type[t];}}
-    m.node_ti[k] = ti_target;
-    return invalid;
-}
-
-/* Bring one local mirror slot to ti_target (a node already there keeps its pending kick).  When
- * `preflight`, a node whose time or kick stamp is inconsistent is reported instead of drifted.  When
- * `refresh_current` (the full-refresh sweep), a node already there takes the AoS unit's zero-time
- * apply: no motion and no fold, but its kernel-length bounds are validated exactly as the sweep does. */
-static KOKKOS_INLINE_FUNCTION int
-mirror_node_bring_current(const struct gpu_gravity_tree_soa_t &m, int k, integertime ti_target,
-                          const struct DriftKickTableView &table_view, double max_kernel_radius, bool preflight,
-                          bool refresh_current = false)
-{
-    if(preflight && !mirror_kick_time_valid(m, k, ti_target)) {return 1;}
-    if(m.node_ti[k] == ti_target) {
-        return refresh_current ? mirror_node_drift_apply(m, k, ti_target, 0.0, 0.0, /*fold_kick=*/0, max_kernel_radius) : 0;
-    }
-    double dt_drift, dt_widen;
-    node_motion_intervals(m.node_ti[k], ti_target, mirror_node_dilation(m, k), &table_view, dt_drift, dt_widen);
-    return mirror_node_drift_apply(m, k, ti_target, dt_drift, dt_widen, /*fold_kick=*/1, max_kernel_radius);
-}
+/* Canonical-mirror drift helpers (node_motion_in_mirror, mirror_node_dilation,
+ * mirror_kick_time_valid, mirror_node_drift_apply, mirror_node_bring_current) live in
+ * gpu_force_update.h under GIZMO_GPU_MIRROR_DRIFT_INLINE (SSOT with gpu_force_update.cc). */
 
 /* The local mirror is canonical and complete enough to drift in place (soa is the mirror in hand). */
 static int mirror_is_canonical(const struct gpu_gravity_tree_soa_t *soa)
@@ -1175,41 +1080,14 @@ extern "C" bool gpu_hmax_enqueue_tiny_claim_drift(const Kokkos::DefaultExecution
      * claimed it or it already stands at ti. Only scratch stamps change here. */
     Kokkos::parallel_for("gpu_hmax_tiny_claim_validate", Kokkos::RangePolicy<>(exec, 0, nactive),
         KOKKOS_LAMBDA(int idx) {
-            const int i = active[idx];
-            if(i < 0 || i >= particles_count) {Kokkos::atomic_store(&status->invalid, 1); return;}
-            if(!(particles[i].Mass > 0)) {
-                Kokkos::atomic_inc(&status->validated);
-                return;
-            }
-            int node = father[i];
-            bool claim_stale_prefix = true;
-            for(int visited = 0; node >= 0; ++visited) {
-                if(visited == depth) {Kokkos::atomic_store(&status->overflow, 1); return;}
-                const int off = node - base;
-                if(off < 0 || off >= nodes || tree.node_ti[off] < 0 || !mirror_kick_time_valid(tree, off, ti) ||
-                   (current && tree.node_ti[off] != ti)) {
-                    Kokkos::atomic_store(&status->invalid, 1);
-                    return;
-                }
-                if(tree.node_ti[off] == ti) {claim_stale_prefix = false;}
-                if(claim_stale_prefix && Kokkos::atomic_exchange(&tree.flag[off], stamp) != stamp) {
-                    const int slot = Kokkos::atomic_fetch_add(&status->count, 1);
-                    if(slot < cap) {claimed[slot] = node;}
-                    else {Kokkos::atomic_store(&status->overflow, 1);}
-                }
-                node = tree.father[off];
-            }
-            Kokkos::atomic_inc(&status->validated);
+            gpu_hmax_tiny_claim_one(idx, active, particles, father, tree, claimed, cap, depth,
+                                    base, nodes, particles_count, stamp, ti, current, status);
         });
     if(!current) {
         Kokkos::parallel_for("gpu_hmax_tiny_drift", Kokkos::RangePolicy<>(exec, 0, cap),
             KOKKOS_LAMBDA(int idx) {
                 if(status->invalid || status->overflow || status->validated != nactive || idx >= status->count) {return;}
-                if(mirror_node_bring_current(tree, claimed[idx] - base, ti, tables, max_radius, false)) {
-                    Kokkos::atomic_store(&status->drift_failed, 1);
-                } else {
-                    Kokkos::atomic_inc(&status->drifted);
-                }
+                gpu_hmax_claimed_drift_one(idx, claimed, tree, base, ti, tables, max_radius, status);
             });
     }
     return true;
@@ -1223,35 +1101,8 @@ extern "C" int gpu_hmax_enqueue_remote_claim_drift(const Kokkos::DefaultExecutio
 {
     Kokkos::parallel_for("gpu_hmax_remote_claim_validate", Kokkos::RangePolicy<>(exec, 0, count),
         KOKKOS_LAMBDA(int i) {
-            int node = records[i].node;
-            if(node < base || node - base >= ntop) {Kokkos::atomic_store(&status->invalid, 1); return;}
-            if(tree.bitflags[node - base] & (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {
-                node = tree.father[node - base];
-            }
-            bool stale_prefix = !certified;
-            for(int visited = 0; node >= 0; ++visited) {
-                if(visited == depth) {Kokkos::atomic_store(&status->overflow, 1); return;}
-                if(node < base || node - base >= ntop) {Kokkos::atomic_store(&status->invalid, 1); return;}
-                const int k = node - base;
-                if(tree.node_ti[k] < 0 || !mirror_kick_time_valid(tree, k, ti) ||
-                   (certified && tree.node_ti[k] != ti)) {
-                    Kokkos::atomic_store(&status->invalid, 1);
-                    return;
-                }
-                /* The original claim stops at the first current or claimed node.
-                 * Validation continues because the subsequent raise can go farther. */
-                if(stale_prefix) {
-                    if(tree.node_ti[k] == ti || Kokkos::atomic_exchange(&tree.flag[k], stamp) == stamp) {
-                        stale_prefix = false;
-                    } else {
-                        const int slot = Kokkos::atomic_fetch_add(&status->count, 1);
-                        if(slot < cap) {claimed[slot] = node;}
-                        else {Kokkos::atomic_store(&status->overflow, 1);}
-                    }
-                }
-                node = tree.father[k];
-            }
-            Kokkos::atomic_inc(&status->validated);
+            gpu_hmax_remote_claim_one(i, records, tree, claimed, cap, depth, base, ntop,
+                                      stamp, ti, certified, status);
         });
     if(gpu_force_kick_peek_launch_error("gpu_hmax_remote_claim_validate", count)) {return 1;}
     if(certified) {return 0;}
@@ -1259,11 +1110,7 @@ extern "C" int gpu_hmax_enqueue_remote_claim_drift(const Kokkos::DefaultExecutio
     Kokkos::parallel_for("gpu_hmax_remote_drift", Kokkos::RangePolicy<>(exec, 0, cap),
         KOKKOS_LAMBDA(int i) {
             if(status->invalid || status->overflow || status->validated != count || i >= status->count) {return;}
-            if(mirror_node_bring_current(tree, claimed[i] - base, ti, tables, max_radius, false)) {
-                Kokkos::atomic_store(&status->drift_failed, 1);
-            } else {
-                Kokkos::atomic_inc(&status->drifted);
-            }
+            gpu_hmax_claimed_drift_one(i, claimed, tree, base, ti, tables, max_radius, status);
         });
     return gpu_force_kick_peek_launch_error("gpu_hmax_remote_drift", cap);
 }
@@ -1282,18 +1129,7 @@ extern "C" int gpu_force_kick_enqueue_sparse_drift(const Kokkos::DefaultExecutio
     Kokkos::parallel_for("gpu_force_kick_sparse_validate", Kokkos::RangePolicy<>(exec, 0, cap),
         KOKKOS_LAMBDA(int i) {
             if(claims->overflow || claims->rows != nactive || i >= claims->count) {return;}
-            const int no = list[i];
-            if(no < base || no - base >= nodes) {
-                Kokkos::atomic_store(&claims->invalid, 1);
-                return;
-            }
-            const int k = no - base;
-            if((pending && pending[k] != 0) || !mirror_kick_time_valid(mirror, k, ti) ||
-               (certified && mirror.node_ti[k] != ti)) {
-                Kokkos::atomic_store(&claims->invalid, 1);
-                return;
-            }
-            Kokkos::atomic_inc(&claims->validated);
+            gpu_force_kick_sparse_validate_one(i, mirror, list, pending, base, nodes, ti, certified, claims);
         });
     if(gpu_force_kick_peek_launch_error("gpu_force_kick_sparse_validate", cap)) {
         return 1;
@@ -1303,13 +1139,7 @@ extern "C" int gpu_force_kick_enqueue_sparse_drift(const Kokkos::DefaultExecutio
     Kokkos::parallel_for("gpu_force_kick_sparse_drift", Kokkos::RangePolicy<>(exec, 0, cap),
         KOKKOS_LAMBDA(int i) {
             if(!claims->ready(nactive) || i >= claims->count) {return;}
-            const int k = list[i] - base;
-            if(drifted) {drifted[i] = mirror.node_ti[k] != ti;}
-            if(mirror_node_bring_current(mirror, k, ti, tables, max_radius, false)) {
-                Kokkos::atomic_store(&claims->drift_failed, 1);
-            } else {
-                Kokkos::atomic_inc(&claims->drifted);
-            }
+            gpu_force_kick_sparse_drift_one(i, mirror, list, base, ti, drifted, tables, max_radius, claims);
         });
     return gpu_force_kick_peek_launch_error("gpu_force_kick_sparse_drift", cap);
 }

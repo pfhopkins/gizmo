@@ -150,14 +150,17 @@ enum ModeDRoundFlag { MODE_D_MORE_ACTIVES = 1, MODE_D_STOP = 2, MODE_D_MORE_SLIC
  * Query and reply phases use the same record offsets in opposite directions. */
 class ModeDWindowExchange {
 public:
-    struct Slice {int peer, count, offset, first;};
+    struct Slice {int peer, count, offset, first, pin_offset; bool same_node;};
     std::vector<Slice> outgoing, incoming;
     int sent = 0, received = 0;
+    int pin_sent = 0, pin_received = 0;
 
-    bool reserve(int ntask);
+    bool reserve(int ntask, MPI_Comm node_comm = MPI_COMM_NULL);
     int begin(const int *counts, int capacity, int flags);
     int next(int flags);
     void post(const void *send, void *recv, size_t record_bytes, bool replies);
+    void post_hybrid(const void *dev_send, const void *pin_send, void *dev_recv, void *pin_recv,
+                     size_t record_bytes, bool replies);
     void wait(size_t record_bytes, bool replies, double *wait_s);
     void transfer(const void *send, void *recv, size_t record_bytes, bool replies, double *wait_s);
 
@@ -165,6 +168,8 @@ private:
     BoundedPeerExchangeCore core;
     void build_slices(const int *send, const int *recv, bool sliced);
     int capacity_ = 0;
+    MPI_Comm cached_node_comm_ = MPI_COMM_NULL;
+    std::vector<unsigned char> same_node_peer;
     std::vector<int> pending, offers, send_slice, recv_slice;
     std::vector<MPI_Request> requests;
     std::vector<MPI_Status> statuses;
