@@ -1686,7 +1686,8 @@ static void cf_arm_post_advance_suppression(CfPocketCtx &pc, bool arm_closing, b
 
 /* Coordinator-level collective elapsed-interval recovery after snapshot restore:
  * Advances restored pocket members across [open_ti_beg, All.Ti_Current] via Strang cooling +
- * symplectic KDK (with Mode 3 bounded-conservation fallback if dt_el/dt_min > 256).
+ * Mode 2 2nd-order MFM-HLLC Heun-KDK (trying 1x, 2x, and 4x substep refinements across the full
+ * <=12-bin admitted range, up to 16,384 substeps).
  * Returns true iff elapsed recovery actually advanced the pocket across dt_el > 0, and arms
  * keyed closing-kick / cooling suppression whenever those native phases are still ahead.
  * Fails closed via controlled stop (7898) if unanimous recovery fails on any rank. */
@@ -2924,7 +2925,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pm.r_cut       = r_cut;
         pm.gamma_gas   = CF_GAS_GAMMA;
         pm.u_min       = (double)All.MinEgySpec;
-#ifdef SELFGRAVITY_OFF
+#if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF)
         pm.G_const     = 0.0;
 #else
         pm.G_const     = (double)All.G;

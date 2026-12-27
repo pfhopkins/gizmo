@@ -23,6 +23,11 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
+#if !defined(HYDRO_SPH) && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY) && !defined(EOS_GENERAL)
+#include "../hydro/hydro_structs.h"
+#include "../hydro/reimann.h"
+#define ML_CF_USE_NATIVE_RIEMANN 1
+#endif
 #endif
 
 #ifdef ML_NEURAL_POTENTIAL
@@ -282,16 +287,19 @@ KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_ags_dev(double r2, double hi_
     }
 }
 
-/* Exact Hopkins (2015) MFM HLLC Riemann pair flux across antisymmetric face area A_ij (pointing
+/* Exact Hopkins (2015) MFM Riemann pair flux across antisymmetric face area A_ij (pointing
  * from i -> j, A_ji = -A_ij) using piecewise-linear slope-limited face-reconstructed states
- * (vL_f, vR_f, ri_f, rj_f, Pi_f, Pj_f, csi_f, csj_f) in the moving face frame v_f = 0.5*(v_i+v_j).
- * Conserves pairwise momentum (m_i a_i + m_j a_j = 0) and pairwise total energy (dK + dU = 0) to
- * machine precision even with full 2nd-order MUSCL reconstruction! */
+ * in the moving face frame v_f = 0.5*(v_i+v_j). In full GIZMO builds, dispatches directly
+ * through native src/hydro/reimann.h Riemann_solver<false>() (supporting HYDRO_REPLACE_RIEMANN_KT,
+ * HLLC, KT fallback, exact Riemann fallback, and 1st-order retry against press_tot_limiter,
+ * matching hydro_core_meshless_functions.h:922-960 bit-for-bit!). Conserves pairwise momentum
+ * and pairwise total energy (dK + dU == 0) to machine precision across all Riemann solvers. */
 KOKKOS_INLINE_FUNCTION void ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double Az,
                                                     double dv_cell_x, double dv_cell_y, double dv_cell_z,
                                                     double vL_rel_x, double vL_rel_y, double vL_rel_z,
                                                     double vR_rel_x, double vR_rel_y, double vR_rel_z,
-                                                    double mi_mass, double rho_i_cell,
+                                                    double mi_mass, double ri_cell, double rj_cell,
+                                                    double Pi_cell, double Pj_cell,
                                                     double ri_f, double rj_f,
                                                     double Pi_f, double Pj_f,
                                                     double csi_f, double csj_f,
@@ -304,7 +312,54 @@ KOKKOS_INLINE_FUNCTION void ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     const double A_mag = sqrt(A2);
     const double invA  = 1.0 / A_mag;
     const double nx = Ax * invA, ny = Ay * invA, nz = Az * invA;
-    /* Reconstructed normal velocities relative to face frame v_f = 0.5*(v_i + v_j) */
+    const double dv_n_cell = dv_cell_x * nx + dv_cell_y * ny + dv_cell_z * nz;
+    const double vL_cell   = -0.5 * dv_n_cell;
+
+#ifdef ML_CF_USE_NATIVE_RIEMANN
+    (void)csi_f; (void)csj_f;
+    const double v_app = (dv_n_cell < 0.0) ? (-dv_n_cell) : 0.0;
+    const double v2_app = v_app * v_app;
+    const double p_i_tot = Pi_cell + ri_cell * v2_app;
+    const double p_j_tot = Pj_cell + rj_cell * v2_app;
+    double press_tot_limiter = 1.1 * ((p_i_tot > p_j_tot) ? p_i_tot : p_j_tot);
+#if (SLOPE_LIMITER_TOLERANCE == 2)
+    press_tot_limiter *= 100.0;
+#endif
+    const Vec3<double> n_unit{nx, ny, nz};
+    struct Input_vec_Riemann rv{};
+    struct Riemann_outputs ro{};
+    rv.L.rho = ri_f; rv.L.p = Pi_f; rv.L.v = Vec3<double>{vL_rel_x, vL_rel_y, vL_rel_z};
+    rv.R.rho = rj_f; rv.R.p = Pj_f; rv.R.v = Vec3<double>{vR_rel_x, vR_rel_y, vR_rel_z};
+    Riemann_solver<false>(rv, &ro, n_unit, press_tot_limiter);
+    if((ro.P_M < 0.0) || isnan(ro.P_M) || (ro.P_M > 1.4 * press_tot_limiter)) {
+        /* Exact native 1st-order cell-centered retry matching hydro_core_meshless_functions.h:946 */
+        const double p_lim_1 = (press_tot_limiter > (Pi_cell > Pj_cell ? Pi_cell : Pj_cell))
+                               ? press_tot_limiter : (Pi_cell > Pj_cell ? Pi_cell : Pj_cell);
+        const double p_lim_2 = 2.0 * ((ri_cell > rj_cell) ? ri_cell : rj_cell) * v2_app;
+        const double p_lim_eff = (p_lim_1 > p_lim_2) ? p_lim_1 : p_lim_2;
+        rv = {}; ro = {};
+        rv.L.rho = ri_cell; rv.L.p = Pi_cell; rv.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
+        rv.R.rho = rj_cell; rv.R.p = Pj_cell; rv.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
+        Riemann_solver<false>(rv, &ro, n_unit, p_lim_eff);
+    }
+    if(!(ro.P_M > 0.0) || !isfinite(ro.P_M) || !isfinite(ro.Fluxes.p) ||
+       !isfinite(ro.Fluxes.v[0]) || !isfinite(ro.Fluxes.v[1]) || !isfinite(ro.Fluxes.v[2])) {
+        return;
+    }
+    const double inv_m = 1.0 / mi_mass;
+    const double fx = (double)ro.Fluxes.v[0], fy = (double)ro.Fluxes.v[1], fz = (double)ro.Fluxes.v[2];
+    const double fp = (double)ro.Fluxes.p;
+    ax_out = -(A_mag * inv_m) * fx;
+    ay_out = -(A_mag * inv_m) * fy;
+    az_out = -(A_mag * inv_m) * fz;
+    /* Exact pairwise-conserving thermal work: m_i du_i/dt = -(Fluxes.p + Fluxes.v . (v_f - v_i)) * A_mag */
+    du_out = -(A_mag * inv_m) * (fp + 0.5 * (fx * dv_cell_x + fy * dv_cell_y + fz * dv_cell_z));
+    /* Signed effective contact speed S_eff = Fluxes.p / P_M (exact S_M for HLLC/Exact, signed for KT!) */
+    const double S_eff = fp / (double)ro.P_M;
+    dlnr_out = (ri_cell * inv_m) * (vL_cell - S_eff) * A_mag;
+#else
+    (void)rj_cell; (void)Pi_cell; (void)Pj_cell;
+    /* Standalone/non-gas fallback: exact HLLC Riemann solver */
     const double vL = vL_rel_x * nx + vL_rel_y * ny + vL_rel_z * nz;
     const double vR = vR_rel_x * nx + vR_rel_y * ny + vR_rel_z * nz;
     const double SL = (vL - csi_f < vR - csj_f) ? (vL - csi_f) : (vR - csj_f);
@@ -313,24 +368,20 @@ KOKKOS_INLINE_FUNCTION void ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     double S_star = 0.0, P_star = 0.5 * (Pi_f + Pj_f);
     if(fabs(denom) > 1.0e-30) {
         S_star = (Pj_f - Pi_f + ri_f * vL * (SL - vL) - rj_f * vR * (SR - vR)) / denom;
-        /* Exact Toro Eq. 10.36 / GIZMO reimann.h:433 Rankine-Hugoniot star pressure:
-         * P* = P_L + rho_L * (S_L - v_L) * (S* - v_L) == P_R + rho_R * (S_R - v_R) * (S* - v_R). */
         const double PL_s = Pi_f + ri_f * (SL - vL) * (S_star - vL);
         const double PR_s = Pj_f + rj_f * (SR - vR) * (S_star - vR);
         P_star = 0.5 * (PL_s + PR_s);
     }
-    if(!(P_star > 0.0)) {P_star = 0.0;}
+    if(!(P_star > 0.0) || !isfinite(P_star) || !isfinite(S_star)) {return;}
     const double inv_m = 1.0 / mi_mass;
     const double ffac  = -P_star * inv_m;
     ax_out   = ffac * Ax;
     ay_out   = ffac * Ay;
     az_out   = ffac * Az;
-    /* Cell-centered relative normal velocity vL_cell = (v_i - v_f).n = -0.5*(v_j - v_i).n guarantees
-     * exact pairwise total energy conservation dK_i + dK_j + dU_i + dU_j == 0 with F_E = P*(v_f.A + S*|A|)! */
-    const double vL_cell   = -0.5 * (dv_cell_x * nx + dv_cell_y * ny + dv_cell_z * nz);
     const double dvol_rate = (vL_cell - S_star) * A_mag;
     du_out   = (P_star * inv_m) * dvol_rate;
-    dlnr_out = (rho_i_cell * inv_m) * dvol_rate;
+    dlnr_out = (ri_cell * inv_m) * dvol_rate;
+#endif
 }
 
 /* Invert symmetric 3x3 MFM matrix E = [e00,e01,e02,e11,e12,e22] with Hopkins (2015) Appendix C
@@ -1575,7 +1626,8 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                                             dv_cx, dv_cy, dv_cz,
                                                             vL_rx, vL_ry, vL_rz,
                                                             vR_rx, vR_ry, vR_rz,
-                                                            mi.mass, ri, ri_f, rj_f, Pi_f, Pj_f, csi_f, csj_f,
+                                                            mi.mass, ri, rj, Pi, Pj,
+                                                            ri_f, rj_f, Pi_f, Pj_f, csi_f, csj_f,
                                                             ax_p, ay_p, az_p, du_p, dlnr_p);
                                     loc.ap[0] += ax_p; loc.ap[1] += ay_p; loc.ap[2] += az_p;
                                     loc.du    += du_p;
@@ -2650,13 +2702,27 @@ bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t 
         return false;
     }
     const int n_all = (int)all_mem.size();
-    int ws_ok = g_cf_ctx.ws.ensure((size_t)n_all) ? 1 : 0, ws_all = 0;
-    MPI_Allreduce(&ws_ok, &ws_all, 1, MPI_INT, MPI_LAND, comm);
-    if(!ws_all) {return false;}
-
-    const MlCfGridParams gp = ml_cf_build_grid_and_upload(g_cf_ctx.ws, all_mem, meta);
-    ml_cf_compute_ngb_summaries_dev(g_cf_ctx.ws, n_all, gp, meta);
-    Kokkos::deep_copy(g_cf_ctx.ws.h_ngb, g_cf_ctx.ws.d_ngb);
+    /* Stage workspace, spatial hash grid, GPU neighbor summaries, and open_ngb collectively
+     * BEFORE marking cs.active=true so a rank-local allocation failure never desynchronizes MPI! */
+    std::vector<MlCfNgbSummary> staged_ngb;
+    MlCfScales staged_scales{};
+    int prep_ok = 0;
+    try {
+        if(g_cf_ctx.ws.ensure((size_t)n_all)) {
+            const MlCfGridParams gp = ml_cf_build_grid_and_upload(g_cf_ctx.ws, all_mem, meta);
+            ml_cf_compute_ngb_summaries_dev(g_cf_ctx.ws, n_all, gp, meta);
+            Kokkos::deep_copy(g_cf_ctx.ws.h_ngb, g_cf_ctx.ws.d_ngb);
+            staged_scales = ml_cf_compute_scales(all_mem, meta);
+            staged_ngb.resize((size_t)n_all);
+            for(int i = 0; i < n_all; i++) {staged_ngb[(size_t)i] = g_cf_ctx.ws.h_ngb(i);}
+            prep_ok = 1;
+        }
+    } catch(...) {
+        prep_ok = 0;
+    }
+    int prep_all = 0;
+    MPI_Allreduce(&prep_ok, &prep_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!prep_all) {return false;}
 
     MlCfCalSnap &cs = g_cf_ctx.cal[pocket_slot];
     cs.active    = true;
@@ -2664,10 +2730,9 @@ bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t 
     cs.ti_open   = ti_open;
     cs.ti_target = ti_target;
     cs.meta      = meta;
-    cs.scales    = ml_cf_compute_scales(all_mem, meta);
+    cs.scales    = staged_scales;
     cs.open_all  = std::move(all_mem);
-    cs.open_ngb.resize((size_t)n_all);
-    for(int i = 0; i < n_all; i++) {cs.open_ngb[(size_t)i] = g_cf_ctx.ws.h_ngb(i);}
+    cs.open_ngb  = std::move(staged_ngb);
     return true;
 }
 
@@ -2708,6 +2773,7 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
     }
 
     if(sub_ok && my_rank == owner) {
+      try {
         /* Build exact key -> end-index lookup */
         struct KeyHash {
             size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
@@ -2867,6 +2933,9 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
             }
         }
         if(sub_ok) {g_cf_ctx.stat_async_subs++;}
+      } catch(...) {
+        sub_ok = 0;
+      }
     }
 
     int all_sub_ok = 0;
@@ -3843,10 +3912,12 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 const double dvRx =  0.5*dvx_t - 0.05, dvRy =  0.5*dvy_t + 0.04, dvRz =  0.5*dvz_t - 0.01;
                 ml_cf_mfm_hllc_pair_dev( Ax_t,  Ay_t,  Az_t,  dvx_t,  dvy_t,  dvz_t,
                                          dvLx,  dvLy,  dvLz,  dvRx,  dvRy,  dvRz,
-                                        mi_t, ri_t, ri_t, rj_t, Pi_t, Pj_t, csi_t, csj_t, aix, aiy, aiz, dui, dlnri);
+                                        mi_t, ri_t, rj_t, Pi_t, Pj_t,
+                                        ri_t, rj_t, Pi_t, Pj_t, csi_t, csj_t, aix, aiy, aiz, dui, dlnri);
                 ml_cf_mfm_hllc_pair_dev(-Ax_t, -Ay_t, -Az_t, -dvx_t, -dvy_t, -dvz_t,
                                          dvRx,  dvRy,  dvRz,  dvLx,  dvLy,  dvLz,
-                                        mj_t, rj_t, rj_t, ri_t, Pj_t, Pi_t, csj_t, csi_t, ajx, ajy, ajz, duj, dlnrj);
+                                        mj_t, rj_t, ri_t, Pj_t, Pi_t,
+                                        rj_t, ri_t, Pj_t, Pi_t, csj_t, csi_t, ajx, ajy, ajz, duj, dlnrj);
                 const double dp_err = std::fabs(mi_t*aix + mj_t*ajx) + std::fabs(mi_t*aiy + mj_t*ajy) + std::fabs(mi_t*aiz + mj_t*ajz);
                 const double dK_dt  = mi_t*(vi_t[0]*aix + vi_t[1]*aiy + vi_t[2]*aiz)
                                     + mj_t*(vj_t[0]*ajx + vj_t[1]*ajy + vj_t[2]*ajz);
