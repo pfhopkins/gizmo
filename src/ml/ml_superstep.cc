@@ -12587,6 +12587,8 @@ void ml_superstep_finalize(void)
     ml_op_core_flow_finalize();
     g_ss_ctx.d_source_mask_ptr.reset();
     g_ss_ctx.fg_exec_ptr.reset();
+#else
+    ml_op_core_flow_finalize();
 #endif
 }
 

@@ -3106,6 +3106,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
             }
             MlCfPocketMeta m_dm = m_sg;
             m_dm.has_gas = 0; m_dm.G_const = 0.0;
+            m_dm.a_com[0] = m_dm.a_com[1] = m_dm.a_com[2] = 0.0;
             std::vector<MlCfMemberOut> dm_ok((size_t)N_SG), dm_bad((size_t)N_SG);
             for(int i = 0; i < N_SG; i++) {
                 for(int d = 0; d < 3; d++) {
@@ -3148,7 +3149,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                         tq_o[(size_t)i].x1[d] = tq_m[(size_t)i].x[d] + 0.5 * tq_m[(size_t)i].a_grav[d] * dt_tq * dt_tq;
                         tq_o[(size_t)i].v1[d] = tq_m[(size_t)i].a_grav[d] * dt_tq;
                     }
-                    tq_o[(size_t)i].u1 = 1.0; tq_o[(size_t)i].ok = 1;
+                    tq_o[(size_t)i].u1 = 1.0; tq_o[(size_t)i].rho1 = 1.0; tq_o[(size_t)i].ok = 1;
                     dL_z_ref += tq_m[(size_t)i].mass * (tq_m[(size_t)i].x[0] * tq_m[(size_t)i].a_grav[1] -
                                                         tq_m[(size_t)i].x[1] * tq_m[(size_t)i].a_grav[0]) * dt_tq;
                 }
