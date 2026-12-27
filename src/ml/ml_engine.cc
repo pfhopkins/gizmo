@@ -4772,9 +4772,11 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
                 return res;
             }
             constexpr double ML_ENGINE_FREEZE_CAP_MS = 0.50;
-            const double freeze_ms = g_dag_stats.est_fixed_ms + 0.00005 * (double)std::max(0, gst.collect_n);
-            const double freeze_budget_ms = std::min(ML_ENGINE_FREEZE_CAP_MS,
-                (cand.freeze_defers >= 64) ? std::max(0.15, 2.0 * half_avail_ms) : half_avail_ms);
+            const double freeze_ms = std::min(ML_ENGINE_FREEZE_CAP_MS,
+                g_dag_stats.est_fixed_ms + 0.00005 * (double)std::max(0, gst.collect_n));
+            const double freeze_budget_ms = (cand.freeze_defers >= 64)
+                ? ML_ENGINE_FREEZE_CAP_MS
+                : std::min(ML_ENGINE_FREEZE_CAP_MS, half_avail_ms);
             if(freeze_budget_ms < freeze_ms) {
                 if(cand.freeze_defers < 64) {res.mutates_freeze_defers = true;}
                 return res;

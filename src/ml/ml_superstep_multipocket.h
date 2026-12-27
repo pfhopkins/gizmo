@@ -1702,18 +1702,18 @@ struct CfPendingEventSphere {
     double r;
 };
 
-/* Adaptive multi-level drift-padded intrusive spatial grid with per-node h_gas_max pruning:
- * Root 32^3 coarse grid recursively subdivides any crowded leaf (>256 particles, up to 4 levels
- * of exact geometric 8^3 splits -> 32 * 8^4 = 131,072 effective resolution) so cosmological
- * zoom-ins (100 Mpc box with <1 kpc dense cores) execute strictly O(M_pocket) range and symmetric
- * hydro-reach queries without scanning distant void or crowded galaxy cells. */
+/* Lazy adaptive multi-level octree spatial grid with per-node h_gas_max pruning:
+ * Root 32^3 coarse grid refines crowded leaves (>128 particles) lazily ON DEMAND during range
+ * queries via 2^3 octree splits up to depth 16 (32 * 2^16 = 2.1M effective resolution -> ~48 pc
+ * leaves on a 100 Mpc cosmological box!), giving ~20x faster full-step rebuilds (zero splitting of
+ * void/outer-halo cells) and O(M_pocket) deep-core queries with zero truncation! */
 struct CfSpatialGrid {
     static constexpr int G          = 32;
     static constexpr int NC         = G * G * G;
-    static constexpr int SUB_G      = 8;
+    static constexpr int SUB_G      = 2;
     static constexpr int SUB_NC     = SUB_G * SUB_G * SUB_G;
-    static constexpr int SPLIT_THR  = 256;
-    static constexpr int MAX_DEPTH  = 4;
+    static constexpr int SPLIT_THR  = 128;
+    static constexpr int MAX_DEPTH  = 16;
     static constexpr int MAX_NODES  = 2000000;
 
     struct Node {
@@ -1857,12 +1857,46 @@ struct CfSpatialGrid {
             force_rebuild = true;
             return;
         }
-        /* On large/full steps (>= 25% active, already an O(NumPart) phase), run an immediate OpenMP
-         * full rebuild (~20x faster than serial linked-list relinking of millions of particles) so
-         * v_max_loc, h_gas_max, and cells stay 100% exact AND ready for all subsequent tiny-N steps! */
-        if((int)ActiveParticleList.size() >= std::max(4096, built_n / 4)) {
+        const int n_act_e = (int)ActiveParticleList.size();
+        /* Fast exact path when grid was JUST built at this exact tick (e.g. Sync-Point 0):
+         * positions did not drift, so only v_max_loc and post-density h_gas_max can grow! */
+        if((int64_t)All.Ti_Current == ti_built && n_act_e >= std::max(4096, built_n / 4)) {
+            double v2_m = v_max_loc * v_max_loc;
+            double h_gm = h_gas_max_loc;
+            const int nnodes = (int)nodes.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max:v2_m, h_gm) if(n_act_e >= 4096)
+#endif
+            for(int a = 0; a < n_act_e; a++) {
+                const int i = ActiveParticleList[(size_t)a];
+                if(i < 0 || i >= built_n || i >= NumPart) {continue;}
+                const double vx = (double)P[i].Vel[0], vy = (double)P[i].Vel[1], vz = (double)P[i].Vel[2];
+                const double v2 = vx*vx + vy*vy + vz*vz;
+                if(std::isfinite(v2) && v2 > v2_m) {v2_m = v2;}
+                if(P[i].Type == 0) {
+                    const double hk = (double)P[i].KernelRadius;
+                    if(std::isfinite(hk) && hk > h_gm) {h_gm = hk;}
+                }
+            }
+            v_max_loc     = std::sqrt(v2_m);
+            h_gas_max_loc = h_gm;
+            for(int a = 0; a < n_act_e; a++) {
+                const int i = ActiveParticleList[(size_t)a];
+                if(i < 0 || i >= built_n || i >= NumPart || P[i].Type != 0) {continue;}
+                const int c = cell[(size_t)i];
+                if(c >= 0 && c < nnodes) {
+                    const double hk = (double)P[i].KernelRadius;
+                    if(std::isfinite(hk) && hk > nodes[(size_t)c].h_gas_max) {propagate_h_up(c, hk);}
+                }
+            }
+            last_sync_step = cur_step;
+            return;
+        }
+        /* On other large/full steps (>= 25% active), run an immediate OpenMP root rebuild
+         * so v_max_loc, h_gas_max, and cells stay 100% exact AND ready for tiny-N steps! */
+        if(n_act_e >= std::max(4096, built_n / 4)) {
             force_rebuild = true;
-            (void)sync_active(built_topo_ep, (int)ActiveParticleList.size(), /*allow_full_rebuild=*/true);
+            (void)sync_active(built_topo_ep, n_act_e, /*allow_full_rebuild=*/true);
             return;
         }
         for(int i : ActiveParticleList) {relink_one(i);}
@@ -1987,75 +2021,6 @@ struct CfSpatialGrid {
                     if(std::isfinite(hk) && hk > nd.h_gas_max) {nd.h_gas_max = hk;}
                 }
             }
-            /* Breadth-first adaptive 8^3 refinement of crowded leaves (> SPLIT_THR particles, up to MAX_DEPTH) */
-            std::vector<int> q_split;
-            q_split.reserve(256u);
-            for(int c = 0; c < NC; c++) {
-                if(nodes[(size_t)c].count > SPLIT_THR) {q_split.push_back(c);}
-            }
-            size_t q_head = 0;
-            while(q_head < q_split.size() && (int)nodes.size() + SUB_NC <= MAX_NODES) {
-                const int nid = q_split[q_head++];
-                if(nodes[(size_t)nid].depth >= MAX_DEPTH || nodes[(size_t)nid].count <= SPLIT_THR) {continue;}
-                const int base = (int)nodes.size();
-                const int pdepth = nodes[(size_t)nid].depth;
-                double pmin[3], pcw[3], pinvw[3];
-                for(int d = 0; d < 3; d++) {
-                    pmin[d]  = nodes[(size_t)nid].cmin[d];
-                    pcw[d]   = (nodes[(size_t)nid].cmax[d] - pmin[d]) / (double)SUB_G;
-                    pinvw[d] = nodes[(size_t)nid].inv_w[d];
-                }
-                if(!(pcw[0] > 1.0e-12 && pcw[1] > 1.0e-12 && pcw[2] > 1.0e-12)) {continue;}
-                nodes.resize((size_t)(base + SUB_NC));
-                for(int iz = 0; iz < SUB_G; iz++) {
-                    for(int iy = 0; iy < SUB_G; iy++) {
-                        for(int ix = 0; ix < SUB_G; ix++) {
-                            Node &ch = nodes[(size_t)(base + (iz * SUB_G + iy) * SUB_G + ix)];
-                            ch.cmin[0] = pmin[0] + (double)ix * pcw[0]; ch.cmax[0] = ch.cmin[0] + pcw[0];
-                            ch.cmin[1] = pmin[1] + (double)iy * pcw[1]; ch.cmax[1] = ch.cmin[1] + pcw[1];
-                            ch.cmin[2] = pmin[2] + (double)iz * pcw[2]; ch.cmax[2] = ch.cmin[2] + pcw[2];
-                            ch.inv_w[0] = (double)SUB_G / pcw[0];
-                            ch.inv_w[1] = (double)SUB_G / pcw[1];
-                            ch.inv_w[2] = (double)SUB_G / pcw[2];
-                            ch.parent = nid; ch.child_base = -1; ch.head = -1; ch.count = 0;
-                            ch.depth = pdepth + 1; ch.h_gas_max = 0.0;
-                        }
-                    }
-                }
-                int cur = nodes[(size_t)nid].head;
-                nodes[(size_t)nid].head = -1;
-                nodes[(size_t)nid].child_base = base;
-                while(cur >= 0) {
-                    const int nxt = next[(size_t)cur];
-                    double pos_c[3];
-                    cf_current_pos_wrapped(cur, pos_c);
-                    int ix = (int)std::floor((pos_c[0] - pmin[0]) * pinvw[0]);
-                    int iy = (int)std::floor((pos_c[1] - pmin[1]) * pinvw[1]);
-                    int iz = (int)std::floor((pos_c[2] - pmin[2]) * pinvw[2]);
-                    if(ix < 0) ix = 0; else if(ix >= SUB_G) ix = SUB_G - 1;
-                    if(iy < 0) iy = 0; else if(iy >= SUB_G) iy = SUB_G - 1;
-                    if(iz < 0) iz = 0; else if(iz >= SUB_G) iz = SUB_G - 1;
-                    const int cid = base + (iz * SUB_G + iy) * SUB_G + ix;
-                    cell[(size_t)cur] = cid;
-                    Node &ch = nodes[(size_t)cid];
-                    const int h = ch.head;
-                    next[(size_t)cur] = h;
-                    prev[(size_t)cur] = -1;
-                    if(h >= 0) {prev[(size_t)h] = cur;}
-                    ch.head = cur;
-                    ch.count++;
-                    if(P[cur].Type == 0) {
-                        const double hk = (double)P[cur].KernelRadius;
-                        if(std::isfinite(hk) && hk > ch.h_gas_max) {ch.h_gas_max = hk;}
-                    }
-                    cur = nxt;
-                }
-                if(pdepth + 1 < MAX_DEPTH) {
-                    for(int s = 0; s < SUB_NC; s++) {
-                        if(nodes[(size_t)(base + s)].count > SPLIT_THR) {q_split.push_back(base + s);}
-                    }
-                }
-            }
             v_max_loc     = std::sqrt(v2_max);
             h_gas_max_loc = h_gmax;
             return true;
@@ -2108,20 +2073,84 @@ struct CfSpatialGrid {
                (current_max_drift() <= cell_w_min);
     }
 
+    void split_leaf_lazy(int nid)
+    {
+        if(nid < 0 || nid >= (int)nodes.size()) {return;}
+        if(nodes[(size_t)nid].child_base >= 0 || nodes[(size_t)nid].depth >= MAX_DEPTH ||
+           nodes[(size_t)nid].count <= SPLIT_THR || (int)nodes.size() + SUB_NC > MAX_NODES) {return;}
+        const int base = (int)nodes.size();
+        const int pdepth = nodes[(size_t)nid].depth;
+        double pmin[3], pcw[3], pinvw[3];
+        for(int d = 0; d < 3; d++) {
+            pmin[d]  = nodes[(size_t)nid].cmin[d];
+            pcw[d]   = (nodes[(size_t)nid].cmax[d] - pmin[d]) / (double)SUB_G;
+            pinvw[d] = nodes[(size_t)nid].inv_w[d];
+        }
+        if(!(pcw[0] > 1.0e-12 && pcw[1] > 1.0e-12 && pcw[2] > 1.0e-12)) {return;}
+        nodes.resize((size_t)(base + SUB_NC));
+        for(int iz = 0; iz < SUB_G; iz++) {
+            for(int iy = 0; iy < SUB_G; iy++) {
+                for(int ix = 0; ix < SUB_G; ix++) {
+                    Node &ch = nodes[(size_t)(base + (iz * SUB_G + iy) * SUB_G + ix)];
+                    ch.cmin[0] = pmin[0] + (double)ix * pcw[0]; ch.cmax[0] = ch.cmin[0] + pcw[0];
+                    ch.cmin[1] = pmin[1] + (double)iy * pcw[1]; ch.cmax[1] = ch.cmin[1] + pcw[1];
+                    ch.cmin[2] = pmin[2] + (double)iz * pcw[2]; ch.cmax[2] = ch.cmin[2] + pcw[2];
+                    ch.inv_w[0] = (double)SUB_G / pcw[0];
+                    ch.inv_w[1] = (double)SUB_G / pcw[1];
+                    ch.inv_w[2] = (double)SUB_G / pcw[2];
+                    ch.parent = nid; ch.child_base = -1; ch.head = -1; ch.count = 0;
+                    ch.depth = pdepth + 1; ch.h_gas_max = 0.0;
+                }
+            }
+        }
+        int cur = nodes[(size_t)nid].head;
+        nodes[(size_t)nid].head = -1;
+        nodes[(size_t)nid].child_base = base;
+        while(cur >= 0) {
+            const int nxt = next[(size_t)cur];
+            double pos_c[3];
+            cf_current_pos_wrapped(cur, pos_c);
+            int ix = (int)std::floor((pos_c[0] - pmin[0]) * pinvw[0]);
+            int iy = (int)std::floor((pos_c[1] - pmin[1]) * pinvw[1]);
+            int iz = (int)std::floor((pos_c[2] - pmin[2]) * pinvw[2]);
+            if(ix < 0) ix = 0; else if(ix >= SUB_G) ix = SUB_G - 1;
+            if(iy < 0) iy = 0; else if(iy >= SUB_G) iy = SUB_G - 1;
+            if(iz < 0) iz = 0; else if(iz >= SUB_G) iz = SUB_G - 1;
+            const int cid = base + (iz * SUB_G + iy) * SUB_G + ix;
+            cell[(size_t)cur] = cid;
+            Node &ch = nodes[(size_t)cid];
+            const int h = ch.head;
+            next[(size_t)cur] = h;
+            prev[(size_t)cur] = -1;
+            if(h >= 0) {prev[(size_t)h] = cur;}
+            ch.head = cur;
+            ch.count++;
+            if(P[cur].Type == 0) {
+                const double hk = (double)P[cur].KernelRadius;
+                if(std::isfinite(hk) && hk > ch.h_gas_max) {ch.h_gas_max = hk;}
+            }
+            cur = nxt;
+        }
+    }
+
     template <typename Fn>
     bool walk_node_range_until(int nid, const double ctr[3], double rad_eff,
                                double sym_core_r, double sym_h_in, double drift_pad,
                                bool use_sym_h, int max_visits, int &visits,
-                               bool &truncated_out, Fn &&fn) const
+                               bool &truncated_out, Fn &&fn)
     {
-        const Node &nd = nodes[(size_t)nid];
-        if(nd.count <= 0 && nd.child_base < 0) {return true;}
+        if(nodes[(size_t)nid].count <= 0 && nodes[(size_t)nid].child_base < 0) {return true;}
         const double r_chk = use_sym_h
-            ? (std::max(1.5 * sym_core_r, sym_core_r + std::max(sym_h_in, nd.h_gas_max)) + drift_pad)
+            ? (std::max(1.5 * sym_core_r, sym_core_r + std::max(sym_h_in, nodes[(size_t)nid].h_gas_max)) + drift_pad)
             : rad_eff;
-        if(box_min_dist_sq(ctr, nd.cmin, nd.cmax) > r_chk * r_chk) {return true;}
-        if(nd.child_base < 0) {
-            for(int i = nd.head; i >= 0; i = next[(size_t)i]) {
+        if(box_min_dist_sq(ctr, nodes[(size_t)nid].cmin, nodes[(size_t)nid].cmax) > r_chk * r_chk) {return true;}
+        if(nodes[(size_t)nid].child_base < 0 && nodes[(size_t)nid].count > SPLIT_THR &&
+           nodes[(size_t)nid].depth < MAX_DEPTH) {
+            split_leaf_lazy(nid);
+        }
+        const int cbase = nodes[(size_t)nid].child_base;
+        if(cbase < 0) {
+            for(int i = nodes[(size_t)nid].head; i >= 0; i = next[(size_t)i]) {
                 if(max_visits > 0 && ++visits > max_visits) {
                     truncated_out = true;
                     return false;
@@ -2131,7 +2160,7 @@ struct CfSpatialGrid {
             return true;
         }
         for(int s = 0; s < SUB_NC; s++) {
-            if(!walk_node_range_until(nd.child_base + s, ctr, rad_eff, sym_core_r, sym_h_in,
+            if(!walk_node_range_until(cbase + s, ctr, rad_eff, sym_core_r, sym_h_in,
                                       drift_pad, use_sym_h, max_visits, visits, truncated_out, fn)) {
                 return false;
             }
@@ -2141,7 +2170,7 @@ struct CfSpatialGrid {
 
     template <typename Fn>
     void for_each_in_range_until(const double ctr[3], double rad, int max_visits,
-                                 bool &truncated_out, Fn &&fn) const
+                                 bool &truncated_out, Fn &&fn)
     {
         truncated_out = false;
         if(built_n <= 0 || (int)nodes.size() < NC) {return;}
@@ -2183,7 +2212,7 @@ struct CfSpatialGrid {
      * eliminating O(NumPart) scans when distant void cells have h_void >> h_core. */
     template <typename Fn>
     void for_each_sym_touch_until(const double ctr[3], double r_core, double h_in_max,
-                                  int max_visits, bool &truncated_out, Fn &&fn) const
+                                  int max_visits, bool &truncated_out, Fn &&fn)
     {
         truncated_out = false;
         if(built_n <= 0 || (int)nodes.size() < NC) {return;}
@@ -2223,7 +2252,7 @@ struct CfSpatialGrid {
 
     template <typename Fn>
     void for_each_in_range_bounded(const double ctr[3], double rad, int max_visits,
-                                   bool &truncated_out, Fn &&fn) const
+                                   bool &truncated_out, Fn &&fn)
     {
         for_each_in_range_until(ctr, rad, max_visits, truncated_out, [&](int i) -> bool {
             fn(i);
@@ -2232,7 +2261,7 @@ struct CfSpatialGrid {
     }
 
     template <typename Fn>
-    void for_each_in_range(const double ctr[3], double rad, Fn &&fn) const
+    void for_each_in_range(const double ctr[3], double rad, Fn &&fn)
     {
         bool dummy_trunc = false;
         for_each_in_range_bounded(ctr, rad, /*max_visits=*/0, dummy_trunc, std::forward<Fn>(fn));

@@ -348,9 +348,15 @@ struct MlSsLiveCtx
     double                   rec_x_c_s[3]         = {0.0, 0.0, 0.0};
     double                   rec_v_c_s[3]         = {0.0, 0.0, 0.0};
     std::vector<double>      rec_du_cool_local;
-    std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu;
-    std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu_raw;
-    std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_etot_rate;
+    struct CachedHydroDtuSlot {
+        MlParticleKey key{};
+        double        dtu   = 0.0;
+        double        raw   = 0.0;
+        double        etot  = 0.0;
+        uint64_t      epoch = 0ULL;
+    };
+    std::vector<CachedHydroDtuSlot> cached_hydro_slots;
+    uint64_t                        cached_hydro_epoch = 1ULL;
 
     /* Carried P[i].dp indices published when chord velocities replace P[i].Vel on window open
      * (mirrors deep_orbit.cc:5073 so reused gravity-tree node moments drift with v_chord, and
@@ -724,17 +730,22 @@ static void ss_capture_pre_cool_hydro_dtu(void)
 {
     if(g_ss_ctx.mode == 0 || All.TotN_gas <= 0) {return;}
     const int n_act = (int)ActiveParticleList.size();
-    if(n_act <= 0) {return;}
-    const size_t cap_max = (size_t)std::max(1024, 2 * std::max(1, NumPart));
-    if(g_ss_ctx.cached_hydro_dtu.size() > cap_max) {
-        g_ss_ctx.cached_hydro_dtu.clear();
-        g_ss_ctx.cached_hydro_dtu_raw.clear();
-        g_ss_ctx.cached_hydro_etot_rate.clear();
+    if(n_act <= 0 || NumPart <= 0) {return;}
+    if((int)g_ss_ctx.cached_hydro_slots.size() < NumPart) {
+        if(n_act >= std::max(4096, NumPart / 4) || g_ss_ctx.cached_hydro_slots.empty()) {
+            g_ss_ctx.cached_hydro_slots.resize((size_t)NumPart);
+        }
     }
+    const int n_slots = (int)g_ss_ctx.cached_hydro_slots.size();
+    if(n_slots <= 0) {return;}
+    const uint64_t ep = g_ss_ctx.cached_hydro_epoch;
     const double inv_a = (All.cf_atime > 1.0e-30) ? (1.0 / All.cf_atime) : 1.0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_act >= 4096)
+#endif
     for(int a = 0; a < n_act; a++) {
         const int i = ActiveParticleList[(size_t)a];
-        if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+        if(i < 0 || i >= NumPart || i >= n_slots || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
         const MlParticleKey key = make_particle_key(i);
         const double dtu_raw = std::isfinite((double)CellP[i].DtInternalEnergy)
                                    ? (double)CellP[i].DtInternalEnergy : 0.0;
@@ -749,9 +760,12 @@ static void ss_capture_pre_cool_hydro_dtu(void)
             ((double)CellP[i].HydroAccel[0] * (double)CellP[i].VelPred[0] +
              (double)CellP[i].HydroAccel[1] * (double)CellP[i].VelPred[1] +
              (double)CellP[i].HydroAccel[2] * (double)CellP[i].VelPred[2]) * inv_a;
-        g_ss_ctx.cached_hydro_dtu[key]       = dtu;
-        g_ss_ctx.cached_hydro_dtu_raw[key]   = dtu_raw;
-        g_ss_ctx.cached_hydro_etot_rate[key] = std::isfinite(etot_rate) ? etot_rate : dtu_raw;
+        auto &sl = g_ss_ctx.cached_hydro_slots[(size_t)i];
+        sl.key   = key;
+        sl.dtu   = dtu;
+        sl.raw   = dtu_raw;
+        sl.etot  = std::isfinite(etot_rate) ? etot_rate : dtu_raw;
+        sl.epoch = ep;
     }
 }
 
@@ -760,10 +774,10 @@ double ss_lookup_pre_cool_hydro_dtu(int i)
     if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
     /* Check cached pre-cooling code-unit hydro DtInternalEnergy FIRST (general COOLING overwrites
      * CellP[i].DtInternalEnergy with CGS rates during cooling_parent_routine()!). */
-    if(!g_ss_ctx.cached_hydro_dtu.empty()) {
-        auto it = g_ss_ctx.cached_hydro_dtu.find(make_particle_key(i));
-        if(it != g_ss_ctx.cached_hydro_dtu.end() && std::isfinite(it->second)) {
-            return it->second;
+    if(i < (int)g_ss_ctx.cached_hydro_slots.size()) {
+        const auto &sl = g_ss_ctx.cached_hydro_slots[(size_t)i];
+        if(sl.epoch == g_ss_ctx.cached_hydro_epoch && sl.key == make_particle_key(i) && std::isfinite(sl.dtu)) {
+            return sl.dtu;
         }
     }
 #if defined(COOLING) && !defined(COOL_DISK_BETA)
@@ -791,10 +805,10 @@ double ss_lookup_pre_cool_hydro_dtu(int i)
 double ss_lookup_pre_cool_hydro_dtu_raw(int i)
 {
     if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
-    if(!g_ss_ctx.cached_hydro_dtu_raw.empty()) {
-        auto it = g_ss_ctx.cached_hydro_dtu_raw.find(make_particle_key(i));
-        if(it != g_ss_ctx.cached_hydro_dtu_raw.end() && std::isfinite(it->second)) {
-            return it->second;
+    if(i < (int)g_ss_ctx.cached_hydro_slots.size()) {
+        const auto &sl = g_ss_ctx.cached_hydro_slots[(size_t)i];
+        if(sl.epoch == g_ss_ctx.cached_hydro_epoch && sl.key == make_particle_key(i) && std::isfinite(sl.raw)) {
+            return sl.raw;
         }
     }
 #if defined(COOLING) && !defined(COOL_DISK_BETA)
@@ -808,10 +822,10 @@ double ss_lookup_pre_cool_hydro_dtu_raw(int i)
 double ss_lookup_pre_cool_hydro_etot_rate(int i)
 {
     if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
-    if(!g_ss_ctx.cached_hydro_etot_rate.empty()) {
-        auto it = g_ss_ctx.cached_hydro_etot_rate.find(make_particle_key(i));
-        if(it != g_ss_ctx.cached_hydro_etot_rate.end() && std::isfinite(it->second)) {
-            return it->second;
+    if(i < (int)g_ss_ctx.cached_hydro_slots.size()) {
+        const auto &sl = g_ss_ctx.cached_hydro_slots[(size_t)i];
+        if(sl.epoch == g_ss_ctx.cached_hydro_epoch && sl.key == make_particle_key(i) && std::isfinite(sl.etot)) {
+            return sl.etot;
         }
     }
     const double inv_a = (All.cf_atime > 1.0e-30) ? (1.0 / All.cf_atime) : 1.0;
@@ -12184,11 +12198,15 @@ static void ml_ss_remap_cooling_suppression_collective(MPI_Comm comm,
 void ml_superstep_after_domain_decomp(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    /* Migration-aware bounded pre-cooling cache cleanup (P1-2) & full-particle scratch presize */
-    g_ss_ctx.cached_hydro_dtu.clear();
-    g_ss_ctx.cached_hydro_dtu_raw.clear();
-    g_ss_ctx.cached_hydro_etot_rate.clear();
+    /* Migration-aware O(1) pre-cooling cache invalidation & full-particle scratch presize */
+    if(++g_ss_ctx.cached_hydro_epoch == 0ULL) {
+        g_ss_ctx.cached_hydro_slots.clear();
+        g_ss_ctx.cached_hydro_epoch = 1ULL;
+    }
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
+        if(All.TotN_gas > 0 && NumPart > (int)g_ss_ctx.cached_hydro_slots.size()) {
+            g_ss_ctx.cached_hydro_slots.resize((size_t)NumPart);
+        }
         ss_presize_act_bin_scratch();
     }
 
