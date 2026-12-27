@@ -4851,9 +4851,9 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                     ml_cf_richardson_select_with_probe(u0, u2, uc, ne2, ne_cand, +0.5, 1u, 1.0e-6, u_ok, ne_ok);
                     ml_cf_richardson_select_with_probe(u0, u2, uc, ne2, ne_cand, -0.5, 1u, 1.0e-6, u_x, ne_x);
                     if(!(uc < u2) ||
-                       std::fabs(u_inv - u2) > 1.0e-14 || std::fabs(ne_inv - ne2) > 1.0e-14 ||
-                       std::fabs(u_ok  - uc) > 1.0e-14 || std::fabs(ne_ok  - ne_cand) > 1.0e-14 ||
-                       std::fabs(u_x   - u2) > 1.0e-14 || std::fabs(ne_x   - ne2) > 1.0e-14) {
+                       !(u_inv == u2) || !(ne_inv == ne2) ||
+                       !(u_ok  == uc) || !(ne_ok  == ne_cand) ||
+                       !(u_x   == u2) || !(ne_x   == ne2)) {
                         ok = 0;
                     }
                 }

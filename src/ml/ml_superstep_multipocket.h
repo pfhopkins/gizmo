@@ -1694,21 +1694,50 @@ static inline void cf_install_closing_bndry_reconcile(CfPocketCtx &pc, double dt
     prep.prepared = false;
 }
 
-/* Arm keyed closing-kick and/or cooling suppression for a pocket whose members were just
- * evolved to All.Ti_Current (either by normal endpoint commit or by elapsed-interval recovery). */
-static void cf_arm_post_advance_suppression(CfPocketCtx &pc, bool arm_closing, bool arm_cooling)
+/* Collectively preflight closing-kick and/or cooling suppression storage BEFORE advancing any
+ * endpoint so cf_arm_post_advance_suppression() itself is 100% noexcept & allocation-free! */
+static inline bool cf_prepare_post_advance_suppression(CfPocketCtx &pc, bool arm_closing, bool arm_cooling)
+{
+    int loc_ok = 1;
+    try {
+        if(arm_closing) {
+            if(pc.is_closing_supp.size() < (size_t)std::max(0, NumPart)) {
+                pc.is_closing_supp.resize((size_t)std::max(0, NumPart), 0u);
+            }
+            pc.closing_supp_idx.reserve(pc.member_indices.size());
+            pc.closing_supp_keys.reserve(pc.member_indices.size());
+        }
+#if defined(COOLING) && !defined(RADTRANSFER)
+        if(arm_cooling && pc.meta.has_gas) {
+            if(pc.is_cooling_supp.size() < (size_t)std::max(0, NumPart)) {
+                pc.is_cooling_supp.resize((size_t)std::max(0, NumPart), 0u);
+            }
+            pc.cooling_supp_idx.reserve(pc.member_indices.size());
+            pc.cooling_supp_keys.reserve(pc.member_indices.size());
+        }
+#else
+        (void)arm_cooling;
+#endif
+    } catch(...) {
+        loc_ok = 0;
+    }
+    int all_ok = 0;
+    MPI_Allreduce(&loc_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    return (all_ok != 0);
+}
+
+/* Arm keyed closing-kick and/or cooling suppression (100% allocation-free post-advance: all masks
+ * & vector capacities were preflighted collectively in cf_prepare_post_advance_suppression!). */
+static void cf_arm_post_advance_suppression(CfPocketCtx &pc, bool arm_closing, bool arm_cooling) noexcept
 {
     if(arm_closing) {
-        if(pc.is_closing_supp.size() < (size_t)NumPart) {pc.is_closing_supp.resize((size_t)NumPart, 0u);}
         for(int idx : pc.closing_supp_idx) {
             if(idx >= 0 && (size_t)idx < pc.is_closing_supp.size()) {pc.is_closing_supp[(size_t)idx] = 0u;}
         }
         pc.closing_supp_idx.clear();
         pc.closing_supp_keys.clear();
-        pc.closing_supp_idx.reserve(pc.member_indices.size());
-        pc.closing_supp_keys.reserve(pc.member_indices.size());
         for(int idx : pc.member_indices) {
-            if(idx >= 0 && idx < NumPart) {
+            if(idx >= 0 && idx < NumPart && (size_t)idx < pc.is_closing_supp.size()) {
                 pc.is_closing_supp[(size_t)idx] = 1u;
                 pc.closing_supp_idx.push_back(idx);
                 pc.closing_supp_keys.push_back(cf_make_key(idx));
@@ -1718,16 +1747,13 @@ static void cf_arm_post_advance_suppression(CfPocketCtx &pc, bool arm_closing, b
     }
 #if defined(COOLING) && !defined(RADTRANSFER)
     if(arm_cooling && pc.meta.has_gas) {
-        if(pc.is_cooling_supp.size() < (size_t)NumPart) {pc.is_cooling_supp.resize((size_t)NumPart, 0u);}
         for(int idx : pc.cooling_supp_idx) {
             if(idx >= 0 && (size_t)idx < pc.is_cooling_supp.size()) {pc.is_cooling_supp[(size_t)idx] = 0u;}
         }
         pc.cooling_supp_idx.clear();
         pc.cooling_supp_keys.clear();
-        pc.cooling_supp_idx.reserve(pc.member_indices.size());
-        pc.cooling_supp_keys.reserve(pc.member_indices.size());
         for(int idx : pc.member_indices) {
-            if(idx >= 0 && idx < NumPart) {
+            if(idx >= 0 && idx < NumPart && (size_t)idx < pc.is_cooling_supp.size()) {
                 pc.is_cooling_supp[(size_t)idx] = 1u;
                 pc.cooling_supp_idx.push_back(idx);
                 pc.cooling_supp_keys.push_back(cf_make_key(idx));
@@ -1945,8 +1971,8 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
             return false;
         }
     }
-    /* Collectively prepare closing boundary reconciliation BEFORE writing any evolved member state
-     * so an OOM during key gather or state copy fails closed cleanly before advancing the endpoint! */
+    /* Collectively prepare closing boundary reconciliation AND post-advance suppression storage
+     * BEFORE writing any evolved member state so any OOM fails closed cleanly prior to mutation! */
     const int rec_bidx = pc.active_budget_idx;
     const bool need_rec_bndry = (pc.meta.has_gas && (pc.meta.has_bndry_collar || force_bndry_reconcile));
     CfBndryReconcilePrep rec_bndry_prep{};
@@ -1956,6 +1982,10 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
             cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: boundary reconciliation staging alloc failed during elapsed recovery");
             return false;
         }
+    }
+    if(!cf_prepare_post_advance_suppression(pc, arm_closing_if_recovered, arm_cooling_if_recovered)) {
+        cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: post-advance suppression alloc failed during elapsed recovery");
+        return false;
     }
     if(need_rec_bndry) {
         cf_install_closing_bndry_reconcile(pc, dt_el, alpha_rec, rec_bidx, rec_bndry_prep);
@@ -2914,31 +2944,37 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                               (pc.cal_epoch == pc.shadow_cal_epoch) &&
                               ids_match;
         int match_loc = exact_ep ? 1 : 0;
-        std::vector<MlCfMemberOut> nat_end(pc.shadow_keys.size());
+        std::vector<MlCfMemberOut> nat_end;
         if(match_loc) {
             struct KHash {
                 size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
             };
-            std::unordered_map<MlParticleKey, int, KHash> key_to_p;
-            key_to_p.reserve((size_t)n_act * 2u + 8u);
-            for(int k = 0; k < n_act; k++) {
-                const int i = ActiveParticleList[(size_t)k];
-                if(i >= 0 && i < NumPart) {key_to_p[cf_make_key(i)] = i;}
-            }
-            for(size_t k = 0; k < pc.shadow_keys.size(); k++) {
-                auto it = key_to_p.find(pc.shadow_keys[k]);
-                if(it == key_to_p.end()) {match_loc = 0; break;}
-                const int i = it->second;
-                double pos_i[3];
-                cf_current_pos(i, pos_i);
-                MlCfMemberOut o{};
-                for(int d = 0; d < 3; d++) {o.x1[d] = pos_i[d]; o.v1[d] = (double)P[i].Vel[d];}
-                if(P[i].Type == 0 && i < N_gas) {
-                    o.u1   = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
-                    o.rho1 = std::max(1.0e-30, (double)CellP[i].Density);
+            try {
+                nat_end.resize(pc.shadow_keys.size());
+                std::unordered_map<MlParticleKey, int, KHash> key_to_p;
+                key_to_p.reserve((size_t)n_act * 2u + 8u);
+                for(int k = 0; k < n_act; k++) {
+                    const int i = ActiveParticleList[(size_t)k];
+                    if(i >= 0 && i < NumPart) {key_to_p[cf_make_key(i)] = i;}
                 }
-                o.ok = 1;
-                nat_end[k] = o;
+                for(size_t k = 0; k < pc.shadow_keys.size(); k++) {
+                    auto it = key_to_p.find(pc.shadow_keys[k]);
+                    if(it == key_to_p.end()) {match_loc = 0; break;}
+                    const int i = it->second;
+                    double pos_i[3];
+                    cf_current_pos(i, pos_i);
+                    MlCfMemberOut o{};
+                    for(int d = 0; d < 3; d++) {o.x1[d] = pos_i[d]; o.v1[d] = (double)P[i].Vel[d];}
+                    if(P[i].Type == 0 && i < N_gas) {
+                        o.u1   = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+                        o.rho1 = std::max(1.0e-30, (double)CellP[i].Density);
+                    }
+                    o.ok = 1;
+                    nat_end[k] = o;
+                }
+            } catch(...) {
+                match_loc = 0;
+                nat_end.clear();
             }
         }
         int match_all = 0;
@@ -2949,13 +2985,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             MlDeployRegionStatus st{};
             (void)ml_deploy_sync_readiness(MPI_COMM_WORLD, pc.region_id, topo_ep);
             if(ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_SHADOW_VERIFY) {
-                pc.member_keys            = pc.shadow_keys;
-                pc.proposed_out           = pc.shadow_m1_pred;
+                /* Swap pre-owned shadow buffers (0 allocations before ml_deploy_shadow_step_raw!) */
+                pc.member_keys.swap(pc.shadow_keys);
+                pc.proposed_out.swap(pc.shadow_m1_pred);
                 pc.open_dt_phys           = pc.shadow_dt;
                 pc.pending_rel_de         = pc.shadow_rel_de;
                 pc.pending_shadow_rel_err = sh_err;
                 (void)ml_deploy_shadow_step_raw(MPI_COMM_WORLD, pc.region_id,
-                                                pc.shadow_keys.data(), (int)pc.shadow_keys.size(),
+                                                pc.member_keys.data(), (int)pc.member_keys.size(),
                                                 pc.shadow_dt, topo_ep, nullptr, true);
                 if(ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_READY) {
                     pc.shadow_verified_dt      = pc.shadow_dt;
@@ -3003,9 +3040,17 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     MPI_Allreduce(&loc_max_b, &glob_max_b, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(glob_max_b < 4) {return;}
 
-    /* Collect all currently occupied/pinned spatial exclusion zones */
+    /* Collect all currently occupied/pinned spatial exclusion zones (stack-backed, 0 heap allocs!) */
     struct ExclZone { double x[3]; double r; };
-    std::vector<ExclZone> excl;
+    struct ExclList {
+        ExclZone data[ML_CF_MAX_POCKETS * 2 + 8];
+        int n = 0;
+        void push_back(const ExclZone &z) noexcept {
+            if(n < (int)(ML_CF_MAX_POCKETS * 2 + 8)) {data[n++] = z;}
+        }
+        const ExclZone *begin() const noexcept {return data;}
+        const ExclZone *end()   const noexcept {return data + n;}
+    } excl;
     if(p0_open) {excl.push_back({{p0_x[0], p0_x[1], p0_x[2]}, p0_r});}
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         if(g_cf_pockets[r].window_open || g_cf_pockets[r].shadow_pending || ml_op_core_flow_has_active_calibration(r)) {
@@ -3142,45 +3187,58 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         double h_collar_max = glob_s_hcol[best_s];
         int glob_min_col_best = (glob_s_min_col[best_s] < TIMEBINS) ? glob_s_min_col[best_s] : glob_max_b;
 
-        /* Gather pocket member indices & COM moments inside chosen r_cut via O(M_pocket) spatial query */
+        /* Gather pocket member indices & COM moments inside chosen r_cut via O(M_pocket) spatial query
+         * with collective OOM guard around loc_idx growth BEFORE entering moments/count reductions! */
         std::vector<int> loc_idx;
+        int loc_idx_ok = 1;
         double loc_m[10] = {0.0}, glob_m[10] = {0.0};
         int loc_cnts[3] = {0, 0, 0}, glob_cnts[3] = {0, 0, 0}; /* [n_in, n_gas, n_inact] */
         int loc_min_in = TIMEBINS;
         double loc_h_in_max = 0.0;
-        g_cf_spatial_grid.for_each_in_range(seed_x, r_cut, [&](int i) {
-            if(!(P[i].Mass > 0.0)) {return;}
-            double pos_c[3];
-            cf_current_pos(i, pos_c);
-            double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
-            cf_wrap_delta(dx, dy, dz);
-            const double r2 = dx*dx + dy*dy + dz*dz;
-            const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
-            if(r2 <= r_cut * r_cut) {
-                if(act_bin_by_p[i] >= 0 && !ml_superstep_is_inflight_member(i)) {
-                    loc_idx.push_back(i);
-                    loc_cnts[0]++;
-                    if(P[i].Type == 0) {
-                        loc_cnts[1]++;
-                        const double hki = std::max(0.0, (double)P[i].KernelRadius);
-                        if(hki > loc_h_in_max) {loc_h_in_max = hki;}
+        try {
+            g_cf_spatial_grid.for_each_in_range(seed_x, r_cut, [&](int i) {
+                if(!(P[i].Mass > 0.0)) {return;}
+                double pos_c[3];
+                cf_current_pos(i, pos_c);
+                double dx = pos_c[0] - seed_x[0], dy = pos_c[1] - seed_x[1], dz = pos_c[2] - seed_x[2];
+                cf_wrap_delta(dx, dy, dz);
+                const double r2 = dx*dx + dy*dy + dz*dz;
+                const int b = (act_bin_by_p[i] >= 0) ? act_bin_by_p[i] : (int)P[i].TimeBin;
+                if(r2 <= r_cut * r_cut) {
+                    if(act_bin_by_p[i] >= 0 && !ml_superstep_is_inflight_member(i)) {
+                        loc_idx.push_back(i);
+                        loc_cnts[0]++;
+                        if(P[i].Type == 0) {
+                            loc_cnts[1]++;
+                            const double hki = std::max(0.0, (double)P[i].KernelRadius);
+                            if(hki > loc_h_in_max) {loc_h_in_max = hki;}
+                        }
+                        if(b < loc_min_in) {loc_min_in = b;}
+                        const double m = (double)P[i].Mass;
+                        const double ah0 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[0] : 0.0;
+                        const double ah1 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[1] : 0.0;
+                        const double ah2 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[2] : 0.0;
+                        loc_m[0] += m;
+                        loc_m[1] += m * dx; loc_m[2] += m * dy; loc_m[3] += m * dz;
+                        loc_m[4] += m * P[i].Vel[0]; loc_m[5] += m * P[i].Vel[1]; loc_m[6] += m * P[i].Vel[2];
+                        loc_m[7] += m * ((double)P[i].GravAccel[0] + ah0);
+                        loc_m[8] += m * ((double)P[i].GravAccel[1] + ah1);
+                        loc_m[9] += m * ((double)P[i].GravAccel[2] + ah2);
+                    } else {
+                        loc_cnts[2]++;
                     }
-                    if(b < loc_min_in) {loc_min_in = b;}
-                    const double m = (double)P[i].Mass;
-                    const double ah0 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[0] : 0.0;
-                    const double ah1 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[1] : 0.0;
-                    const double ah2 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].HydroAccel[2] : 0.0;
-                    loc_m[0] += m;
-                    loc_m[1] += m * dx; loc_m[2] += m * dy; loc_m[3] += m * dz;
-                    loc_m[4] += m * P[i].Vel[0]; loc_m[5] += m * P[i].Vel[1]; loc_m[6] += m * P[i].Vel[2];
-                    loc_m[7] += m * ((double)P[i].GravAccel[0] + ah0);
-                    loc_m[8] += m * ((double)P[i].GravAccel[1] + ah1);
-                    loc_m[9] += m * ((double)P[i].GravAccel[2] + ah2);
-                } else {
-                    loc_cnts[2]++;
                 }
-            }
-        });
+            });
+        } catch(...) {
+            loc_idx_ok = 0;
+            loc_idx.clear();
+        }
+        int loc_idx_all = 0;
+        MPI_Allreduce(&loc_idx_ok, &loc_idx_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!loc_idx_all) {
+            excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
+            continue;
+        }
         MPI_Allreduce(loc_m, glob_m, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(loc_cnts, glob_cnts, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         int glob_min_in = TIMEBINS;
@@ -3517,7 +3575,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * Budget class (has_gas) is matched immutably inside cf_find_or_create_cohort_budget, AND
          * each cohort budget is strictly exclusive to at most ONE open/shadow/recovering pocket so
          * two concurrent pockets overlapping the same anchor can NEVER double-spend its headroom! */
-        const int b_idx = cf_find_or_create_cohort_budget(glob_keys_sorted, (double)All.Time, pm.has_gas != 0);
+        int b_idx_loc = -1;
+        try {
+            b_idx_loc = cf_find_or_create_cohort_budget(glob_keys_sorted, (double)All.Time, pm.has_gas != 0);
+        } catch(...) {
+            b_idx_loc = -1;
+        }
+        int b_idx = -1;
+        MPI_Allreduce(&b_idx_loc, &b_idx, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(b_idx < 0 || cf_budget_in_use_by_other(b_idx, r)) {charge_exit_ms(); continue;}
         pc.active_budget_idx = b_idx;
         CfCohortBudget &cb = g_cf_cohort_budgets[(size_t)b_idx];
@@ -3527,6 +3592,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * so a restored Engine 1 model with epoch 1 can NEVER be reused for an unrelated cohort! */
         if(mode == 1) {
             if(pc.cal_cohort_keys.empty() || cf_key_overlap_frac(glob_keys_sorted, pc.cal_cohort_keys) < 0.50) {
+                std::vector<MlParticleKey> ck_chg_tmp;
+                int ck_loc = 1, ck_all = 0;
+                try {ck_chg_tmp = glob_keys_sorted;} catch(...) {ck_loc = 0;}
+                MPI_Allreduce(&ck_loc, &ck_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                if(!ck_all) {charge_exit_ms(); continue;}
                 pc.cal_epoch++;
                 pc.cal_attempts               = 0;
                 pc.shadow_verified_dt         = 0.0;
@@ -3539,7 +3609,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.cal_budget_id              = 0ULL;
                 pc.shadow_b_cap               = 0;
                 pc.shadow_pending             = false;
-                pc.cal_cohort_keys            = glob_keys_sorted;
+                pc.cal_cohort_keys.swap(ck_chg_tmp);
                 pm.cal_epoch                  = pc.cal_epoch;
                 cf_disarm_face_track(r);
             }
@@ -4803,6 +4873,11 @@ static void cf_close_due_windows(void)
         CfBndryReconcilePrep close_bndry_prep{};
         if(!veto_commit && need_close_bndry) {
             if(!cf_prepare_closing_bndry_reconcile(pc, /*zero_opening_flux=*/false, close_bndry_prep)) {
+                veto_commit = true;
+            }
+        }
+        if(!veto_commit) {
+            if(!cf_prepare_post_advance_suppression(pc, /*arm_closing=*/true, /*arm_cooling=*/false)) {
                 veto_commit = true;
             }
         }

@@ -6193,6 +6193,7 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
     std::vector<int> resolved_gslots;
     bool need_device_pools = false;
     if(local_ok) {
+      try {
         resolved_gslots.reserve(g_gml2_staged_records.size());
         const int n_ops = ml_engine_num_operators();
         for(const auto &rec : g_gml2_staged_records) {
@@ -6262,6 +6263,9 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
                 }
             }
         }
+      } catch(...) {
+        local_ok = 0;
+      }
     }
 
     int all_ok = 0;
