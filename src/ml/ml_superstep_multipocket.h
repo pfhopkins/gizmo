@@ -2124,26 +2124,31 @@ struct CfSpatialGrid {
     static constexpr int MAX_NODES  = 2000000;
 
     struct Node {
-        double cmin[3]    = {0.0, 0.0, 0.0};
-        double cmax[3]    = {0.0, 0.0, 0.0};
-        double inv_w[3]   = {1.0, 1.0, 1.0};
-        double h_gas_max  = 0.0;
-        double v_max      = 0.0;
-        int    parent     = -1;
-        int    child_base = -1; /* -1 => leaf (particles in head..next); >=0 => SUB_NC children */
-        int    head       = -1;
-        int    count      = 0;
-        int    depth      = 0;
+        double  cmin[3]      = {0.0, 0.0, 0.0};
+        double  cmax[3]      = {0.0, 0.0, 0.0};
+        double  inv_w[3]     = {1.0, 1.0, 1.0};
+        double  h_gas_max    = 0.0;
+        double  divv_gas_max = 0.0;
+        int64_t ti_min_gas   = -1;
+        double  v_max        = 0.0;
+        int     parent       = -1;
+        int     child_base   = -1; /* -1 => leaf (particles in head..next); >=0 => SUB_NC children */
+        int     head         = -1;
+        int     count        = 0;
+        int     depth        = 0;
     };
 
-    uint64_t  built_topo_ep  = 0ULL;
-    int       built_n        = -1;
-    int64_t   ti_built       = 0;
-    long long last_sync_step = -1;
-    bool      force_rebuild  = true;
-    double    v_max_loc      = 0.0;
-    double    h_gas_max_loc  = 0.0;
-    double    cell_w_min     = 1.0;
+    uint64_t  built_topo_ep    = 0ULL;
+    int       built_n          = -1;
+    int64_t   ti_built         = 0;
+    long long last_sync_step   = -1;
+    bool      force_rebuild    = true;
+    bool      has_nonfinite_h  = false;
+    double    v_max_loc        = 0.0;
+    double    h_gas_max_loc    = 0.0;
+    double    divv_gas_max_loc = 0.0;
+    int64_t   ti_min_gas_loc   = -1;
+    double    cell_w_min       = 1.0;
     double    gmin[3]        = {0.0, 0.0, 0.0};
     double    inv_w[3]       = {1.0, 1.0, 1.0};
     std::vector<Node> nodes;
@@ -2224,12 +2229,30 @@ struct CfSpatialGrid {
         return d2;
     }
 
-    inline void propagate_h_up(int n, double hk)
+    inline double gas_h_bound(double h_max, double divv_max, int64_t ti_min, int &inv_out) const
+    {
+        if(!(h_max > 0.0)) {return 0.0;}
+        const int64_t ti0 = (ti_min >= 0) ? ti_min : ti_built;
+        const int64_t dti = (int64_t)All.Ti_Current - ti0;
+        double dt_u = 0.0;
+        if(dti > 0) {
+            dt_u = (All.ComovingIntegrationOn != 0)
+                 ? get_drift_factor_undilated((integertime)ti0, (integertime)All.Ti_Current)
+                 : ((double)dti * All.Timebase_interval);
+        }
+        return aggregate_radius_bound(h_max, divv_max, dt_u, (double)All.MaxKernelRadius, &inv_out);
+    }
+
+    inline void propagate_h_up(int n, double hk, double dv_pos, int64_t ti_cur)
     {
         while(n >= 0 && n < (int)nodes.size()) {
-            if(hk <= nodes[(size_t)n].h_gas_max) {break;}
-            nodes[(size_t)n].h_gas_max = hk;
-            n = nodes[(size_t)n].parent;
+            Node &nd = nodes[(size_t)n];
+            bool changed = false;
+            if(hk > nd.h_gas_max) {nd.h_gas_max = hk; changed = true;}
+            if(dv_pos > nd.divv_gas_max) {nd.divv_gas_max = dv_pos; changed = true;}
+            if(ti_cur >= 0 && (nd.ti_min_gas < 0 || ti_cur < nd.ti_min_gas)) {nd.ti_min_gas = ti_cur; changed = true;}
+            if(!changed) {break;}
+            n = nd.parent;
         }
     }
 
@@ -2248,17 +2271,24 @@ struct CfSpatialGrid {
         const double v2 = (double)P[i].Vel[0]*P[i].Vel[0] + (double)P[i].Vel[1]*P[i].Vel[1] + (double)P[i].Vel[2]*P[i].Vel[2];
         const double vm = std::isfinite(v2) ? std::sqrt(v2) : 0.0;
         if(vm > v_max_loc) {v_max_loc = vm;}
-        double hk_i = 0.0;
+        double hk_i = 0.0, dv_i = 0.0;
+        int64_t ti_i = -1;
         if(P[i].Type == 0) {
             hk_i = (double)P[i].KernelRadius;
+            const double raw_dv = (double)P[i].Particle_DivVel;
+            if(!std::isfinite(hk_i) || !std::isfinite(raw_dv)) {has_nonfinite_h = true;}
             if(std::isfinite(hk_i) && hk_i > h_gas_max_loc) {h_gas_max_loc = hk_i;}
+            dv_i = (std::isfinite(raw_dv) && raw_dv > 0.0) ? raw_dv : 0.0;
+            if(dv_i > divv_gas_max_loc) {divv_gas_max_loc = dv_i;}
+            ti_i = (int64_t)P[i].Ti_current;
+            if(ti_min_gas_loc < 0 || ti_i < ti_min_gas_loc) {ti_min_gas_loc = ti_i;}
         }
         double pos_c[3];
         cf_current_pos_wrapped(i, pos_c);
         const int c_old = cell[(size_t)i];
         const int c_new = leaf_of_pos(pos_c[0], pos_c[1], pos_c[2]);
         if(vm > 0.0) {propagate_v_up(c_new, vm);}
-        if(P[i].Type == 0 && std::isfinite(hk_i) && hk_i > 0.0) {propagate_h_up(c_new, hk_i);}
+        if(P[i].Type == 0 && std::isfinite(hk_i) && hk_i > 0.0) {propagate_h_up(c_new, hk_i, dv_i, ti_i);}
         if(c_new == c_old) {return;}
         const int p = prev[(size_t)i], nx = next[(size_t)i];
         if(p >= 0) {next[(size_t)p] = nx;} else if(c_old >= 0 && c_old < (int)nodes.size()) {nodes[(size_t)c_old].head = nx;}
@@ -2287,9 +2317,10 @@ struct CfSpatialGrid {
         if((int64_t)All.Ti_Current == ti_built && n_act_e >= std::max(4096, built_n / 4)) {
             double v2_m = v_max_loc * v_max_loc;
             double h_gm = h_gas_max_loc;
+            double dv_gm = divv_gas_max_loc;
             const int nnodes = (int)nodes.size();
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(max:v2_m, h_gm) if(n_act_e >= 4096)
+#pragma omp parallel for schedule(static) reduction(max:v2_m, h_gm, dv_gm) if(n_act_e >= 4096)
 #endif
             for(int a = 0; a < n_act_e; a++) {
                 const int i = ActiveParticleList[(size_t)a];
@@ -2300,10 +2331,13 @@ struct CfSpatialGrid {
                 if(P[i].Type == 0) {
                     const double hk = (double)P[i].KernelRadius;
                     if(std::isfinite(hk) && hk > h_gm) {h_gm = hk;}
+                    const double raw_dv = (double)P[i].Particle_DivVel;
+                    if(std::isfinite(raw_dv) && raw_dv > dv_gm) {dv_gm = raw_dv;}
                 }
             }
-            v_max_loc     = std::sqrt(v2_m);
-            h_gas_max_loc = h_gm;
+            v_max_loc        = std::sqrt(v2_m);
+            h_gas_max_loc    = h_gm;
+            divv_gas_max_loc = dv_gm;
             for(int a = 0; a < n_act_e; a++) {
                 const int i = ActiveParticleList[(size_t)a];
                 if(i < 0 || i >= built_n || i >= NumPart) {continue;}
@@ -2316,7 +2350,11 @@ struct CfSpatialGrid {
                     }
                     if(P[i].Type == 0) {
                         const double hk = (double)P[i].KernelRadius;
-                        if(std::isfinite(hk) && hk > nodes[(size_t)c].h_gas_max) {propagate_h_up(c, hk);}
+                        const double raw_dv = (double)P[i].Particle_DivVel;
+                        const double dv_p = (std::isfinite(raw_dv) && raw_dv > 0.0) ? raw_dv : 0.0;
+                        const int64_t tic = (int64_t)P[i].Ti_current;
+                        if(ti_min_gas_loc < 0 || tic < ti_min_gas_loc) {ti_min_gas_loc = tic;}
+                        if(std::isfinite(hk) && hk > 0.0) {propagate_h_up(c, hk, dv_p, tic);}
                     }
                 }
             }
@@ -2355,10 +2393,13 @@ struct CfSpatialGrid {
             built_n        = NumPart;
             ti_built       = (int64_t)All.Ti_Current;
             last_sync_step = cur_step;
-            force_rebuild  = false;
+            force_rebuild    = false;
+            has_nonfinite_h  = false;
             pending_ev_spheres.clear();
-            v_max_loc      = 0.0;
-            h_gas_max_loc  = 0.0;
+            v_max_loc        = 0.0;
+            h_gas_max_loc    = 0.0;
+            divv_gas_max_loc = 0.0;
+            ti_min_gas_loc   = -1;
             if(NumPart <= 0) {return true;}
             double lo[3] = {1.0e30, 1.0e30, 1.0e30}, hi[3] = {-1.0e30, -1.0e30, -1.0e30};
             const bool any_nonper = !cf_axis_is_periodic(0) || !cf_axis_is_periodic(1) || !cf_axis_is_periodic(2);
@@ -2400,19 +2441,21 @@ struct CfSpatialGrid {
                         nd.inv_w[1] = (double)SUB_G / cw[1];
                         nd.inv_w[2] = (double)SUB_G / cw[2];
                         nd.parent = -1; nd.child_base = -1; nd.head = -1; nd.count = 0; nd.depth = 0;
-                        nd.h_gas_max = 0.0; nd.v_max = 0.0;
+                        nd.h_gas_max = 0.0; nd.divv_gas_max = 0.0; nd.ti_min_gas = -1; nd.v_max = 0.0;
                     }
                 }
             }
             double v2_max = 0.0;
             double h_gmax = 0.0;
+            double dv_gmax = 0.0;
+            int64_t ti_gmin = (int64_t)All.Ti_Current;
             const double bL0 = cf_periodic_box_len(0), bL1 = cf_periodic_box_len(1), bL2 = cf_periodic_box_len(2);
             const double gm0 = gmin[0], gm1 = gmin[1], gm2 = gmin[2];
             const double iw0 = inv_w[0], iw1 = inv_w[1], iw2 = inv_w[2];
             const integertime ti_now_b = All.Ti_Current;
-            /* OpenMP-parallel pass computes root cell, v2_max, and h_gmax across all CPU cores (~16x faster on 31.5M) */
+            /* OpenMP-parallel pass computes root cell, v2_max, h_gmax, divv_gmax, and ti_gmin across all CPU cores */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(max:v2_max, h_gmax) if(NumPart >= 4096)
+#pragma omp parallel for schedule(static) reduction(max:v2_max, h_gmax, dv_gmax) reduction(min:ti_gmin) if(NumPart >= 4096)
 #endif
             for(int i = 0; i < NumPart; i++) {
                 const double vx = (double)P[i].Vel[0], vy = (double)P[i].Vel[1], vz = (double)P[i].Vel[2];
@@ -2421,6 +2464,10 @@ struct CfSpatialGrid {
                 if(P[i].Type == 0) {
                     const double hk = (double)P[i].KernelRadius;
                     if(std::isfinite(hk) && hk > h_gmax) {h_gmax = hk;}
+                    const double raw_dv = (double)P[i].Particle_DivVel;
+                    if(std::isfinite(raw_dv) && raw_dv > dv_gmax) {dv_gmax = raw_dv;}
+                    const int64_t tic = (int64_t)P[i].Ti_current;
+                    if(tic < ti_gmin) {ti_gmin = tic;}
                 }
                 double px = (double)P[i].Pos[0], py = (double)P[i].Pos[1], pz = (double)P[i].Pos[2];
                 if(P[i].Ti_current != ti_now_b) {
@@ -2452,11 +2499,18 @@ struct CfSpatialGrid {
                 if(std::isfinite(v2) && v2 > nd.v_max * nd.v_max) {nd.v_max = std::sqrt(v2);}
                 if(P[i].Type == 0) {
                     const double hk = (double)P[i].KernelRadius;
+                    const double raw_dv = (double)P[i].Particle_DivVel;
+                    if(!std::isfinite(hk) || !std::isfinite(raw_dv)) {has_nonfinite_h = true;}
                     if(std::isfinite(hk) && hk > nd.h_gas_max) {nd.h_gas_max = hk;}
+                    if(std::isfinite(raw_dv) && raw_dv > nd.divv_gas_max) {nd.divv_gas_max = raw_dv;}
+                    const int64_t tic = (int64_t)P[i].Ti_current;
+                    if(nd.ti_min_gas < 0 || tic < nd.ti_min_gas) {nd.ti_min_gas = tic;}
                 }
             }
-            v_max_loc     = std::sqrt(v2_max);
-            h_gas_max_loc = h_gmax;
+            v_max_loc        = std::sqrt(v2_max);
+            h_gas_max_loc    = h_gmax;
+            divv_gas_max_loc = dv_gmax;
+            ti_min_gas_loc   = (h_gmax > 0.0) ? ti_gmin : -1;
             return true;
         }
         /* Incremental O(N_active) relink for active particles and any local discrete-event spheres.
@@ -2500,6 +2554,7 @@ struct CfSpatialGrid {
     {
         const long long cur_step = (long long)All.NumCurrentTiStep;
         return !force_rebuild &&
+               !has_nonfinite_h &&
                pending_ev_spheres.empty() &&
                (topo_ep == built_topo_ep) &&
                (built_n == NumPart) &&
@@ -2536,7 +2591,7 @@ struct CfSpatialGrid {
                     ch.inv_w[1] = (double)SUB_G / pcw[1];
                     ch.inv_w[2] = (double)SUB_G / pcw[2];
                     ch.parent = nid; ch.child_base = -1; ch.head = -1; ch.count = 0;
-                    ch.depth = pdepth + 1; ch.h_gas_max = 0.0; ch.v_max = 0.0;
+                    ch.depth = pdepth + 1; ch.h_gas_max = 0.0; ch.divv_gas_max = 0.0; ch.ti_min_gas = -1; ch.v_max = 0.0;
                 }
             }
         }
@@ -2568,6 +2623,10 @@ struct CfSpatialGrid {
             if(P[cur].Type == 0) {
                 const double hk = (double)P[cur].KernelRadius;
                 if(std::isfinite(hk) && hk > ch.h_gas_max) {ch.h_gas_max = hk;}
+                const double raw_dv = (double)P[cur].Particle_DivVel;
+                if(std::isfinite(raw_dv) && raw_dv > ch.divv_gas_max) {ch.divv_gas_max = raw_dv;}
+                const int64_t tic = (int64_t)P[cur].Ti_current;
+                if(ch.ti_min_gas < 0 || tic < ch.ti_min_gas) {ch.ti_min_gas = tic;}
             }
             cur = nxt;
         }
@@ -2581,15 +2640,19 @@ struct CfSpatialGrid {
     {
         if(nodes[(size_t)nid].count <= 0 && nodes[(size_t)nid].child_base < 0) {return true;}
         const double node_drift = drift_for_vmax(nodes[(size_t)nid].v_max);
-        /* Expand cached node h_gas_max by the exact native single-drift exp(0.1) clamp so
-         * lazy-drifted exterior gas cells whose support grows before sync cannot be pruned out. */
-        const double h_node_eff = std::min((double)All.MaxKernelRadius,
-                                           nodes[(size_t)nid].h_gas_max * std::exp(0.1) * (1.0 + 1.0e-12));
+        double h_node_eff = 0.0;
+        if(use_sym_h && nodes[(size_t)nid].h_gas_max > 0.0) {
+            int h_inv = 0;
+            h_node_eff = gas_h_bound(nodes[(size_t)nid].h_gas_max, nodes[(size_t)nid].divv_gas_max,
+                                     nodes[(size_t)nid].ti_min_gas, h_inv);
+            if(h_inv) {truncated_out = true; return false;}
+        }
         const double r_chk = use_sym_h
             ? (std::max(1.5 * sym_core_r, sym_core_r + std::max(sym_h_in, h_node_eff)) + node_drift)
             : (rad_raw + node_drift);
         if(box_min_dist_sq(ctr, nodes[(size_t)nid].cmin, nodes[(size_t)nid].cmax) > r_chk * r_chk) {return true;}
-        if(nodes[(size_t)nid].child_base < 0 && nodes[(size_t)nid].count > SPLIT_THR &&
+        /* Never run O(leaf_count) split_leaf_lazy() under a bounded sparse visit cap (max_visits > 0). */
+        if(max_visits == 0 && nodes[(size_t)nid].child_base < 0 && nodes[(size_t)nid].count > SPLIT_THR &&
            nodes[(size_t)nid].depth < MAX_DEPTH) {
             split_leaf_lazy(nid);
         }
@@ -2662,8 +2725,11 @@ struct CfSpatialGrid {
         truncated_out = false;
         if(built_n <= 0 || (int)nodes.size() < NC) {return;}
         const double drift_pad = current_max_drift();
-        const double h_glob_eff = std::min((double)All.MaxKernelRadius,
-                                           h_gas_max_loc * std::exp(0.1) * (1.0 + 1.0e-12));
+        int h_inv_glob = 0;
+        const double h_glob_eff = (h_gas_max_loc > 0.0)
+                                ? gas_h_bound(h_gas_max_loc, divv_gas_max_loc, ti_min_gas_loc, h_inv_glob)
+                                : 0.0;
+        if(h_inv_glob) {truncated_out = true; return;}
         const double r_glob = std::max(1.5 * r_core, r_core + std::max(h_in_max, h_glob_eff)) + drift_pad;
         int lo[3], hi[3];
         for(int d = 0; d < 3; d++) {

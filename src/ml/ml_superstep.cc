@@ -912,6 +912,14 @@ static inline void ss_clear_carried_chord_dp(bool force_clear = false)
     ghost_exchange_topology_stamp(&d_now, &r_now);
     const bool topo_same = (d_now == g_ss_ctx.carried_dp_decomps && r_now == g_ss_ctx.carried_dp_rearranges);
     if(!topo_same) {
+        /* If particles were rearranged without a domain decomposition on a tree-rebuild step,
+         * clear P[i].dp across current pocket members (indices already remapped after rearrange)
+         * so stale chord dp cannot double-apply in force_update_tree(). */
+        if(force_clear && d_now == g_ss_ctx.carried_dp_decomps) {
+            for(int i : g_ss_ctx.member_indices) {
+                if(i >= 0 && i < NumPart) {P[i].dp = Vec3<double>{0.0, 0.0, 0.0};}
+            }
+        }
         g_ss_ctx.carried_dp_idx.clear();
         return;
     }
@@ -1177,14 +1185,11 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         for(int b = 0; b < nb_cr; b++) {
             if(b < (int)c->rec_cr_loc.size()) {
                 loc_rc[(size_t)b] = c->rec_cr_loc[(size_t)b];
-                c->rec_cr_loc[(size_t)b] = 0.0;
             }
             if(b < (int)c->rec_cr_n_loc.size()) {
                 loc_rc[(size_t)(nb_cr + b)] = c->rec_cr_n_loc[(size_t)b];
-                c->rec_cr_n_loc[(size_t)b] = 0.0;
             }
         }
-        c->rec_cr_valid = 0;
         for(size_t k = 0; k < n_local; k++) {
             const int i = c->member_indices[k];
             if(i >= 0 && i < N_gas && P[i].Type == 0 && P[i].Mass > 0.0) {
@@ -1204,6 +1209,23 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
         rec_cr_mgas_glob = glob_rc[(size_t)(2 * nb_cr)];
         rec_cr_etot_glob.assign(glob_rc.begin() + 2 * nb_cr + 1, glob_rc.begin() + 3 * nb_cr + 1);
         rec_cr_ntot_glob.assign(glob_rc.begin() + 3 * nb_cr + 1, glob_rc.begin() + 4 * nb_cr + 1);
+        /* Pre-check global CR debit feasibility BEFORE any P/CellP mutation or ledger clearing! */
+        if(rec_cr_mgas_glob > 0.0) {
+            for(int b = 0; b < nb_cr; b++) {
+                const double dE = rec_cr_glob_apply[(size_t)b];
+                if(!std::isfinite(dE)) {return false;}
+                if(dE < 0.0 && (!(rec_cr_etot_glob[(size_t)b] > 0.0) || (-dE) > rec_cr_etot_glob[(size_t)b] * (1.0 + 1.0e-12))) {
+                    return false;
+                }
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                const double dN = rec_cr_n_glob_apply[(size_t)b];
+                if(!std::isfinite(dN)) {return false;}
+                if(dN < 0.0 && (!(rec_cr_ntot_glob[(size_t)b] > 0.0) || (-dN) > rec_cr_ntot_glob[(size_t)b] * (1.0 + 1.0e-12))) {
+                    return false;
+                }
+#endif
+            }
+        }
     }
 #endif
 
@@ -1287,6 +1309,13 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
             int loc_crok = cr_rec_ok ? 1 : 0, glob_crok = 0;
             MPI_Allreduce(&loc_crok, &glob_crok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
             if(!glob_crok) {return false;}
+            std::fill(c->rec_cr_loc.begin(), c->rec_cr_loc.end(), 0.0);
+            std::fill(c->rec_cr_n_loc.begin(), c->rec_cr_n_loc.end(), 0.0);
+            c->rec_cr_valid = 0;
+        } else if(c->rec_cr_valid) {
+            std::fill(c->rec_cr_loc.begin(), c->rec_cr_loc.end(), 0.0);
+            std::fill(c->rec_cr_n_loc.begin(), c->rec_cr_n_loc.end(), 0.0);
+            c->rec_cr_valid = 0;
         }
 #endif
     }
