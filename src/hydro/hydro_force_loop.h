@@ -682,24 +682,24 @@ struct HydroForceSpec
         }
         if(neighbor.ml_crosscut.cf_n_pockets > 0 &&
            (Fluxes.v[0] != 0.0 || Fluxes.v[1] != 0.0 || Fluxes.v[2] != 0.0)) {
-            double cf_rx = 0.0, cf_ry = 0.0, cf_rz = 0.0;
-            const int cf_p = ml_ss_cf_face_find_pocket(
-                neighbor.ml_crosscut,
-                (double)active.pos[0], (double)active.pos[1], (double)active.pos[2],
-                active.ml_id, active.ml_child, active.ml_gen,
-                (uint64_t)neighbor.P[neighbor.j].ID,
-                (uint64_t)neighbor.P[neighbor.j].ID_child_number,
-                (uint64_t)neighbor.P[neighbor.j].ID_generation,
-                cf_rx, cf_ry, cf_rz);
-            if(cf_p >= 0) {
-                double *dst = &neighbor.ml_crosscut.cf_ft_accum[cf_p * 6];
-                const double fx = (double)Fluxes.v[0], fy = (double)Fluxes.v[1], fz = (double)Fluxes.v[2];
-                HYDRO_ATOMIC_ADD(&dst[0], fx);
-                HYDRO_ATOMIC_ADD(&dst[1], fy);
-                HYDRO_ATOMIC_ADD(&dst[2], fz);
-                HYDRO_ATOMIC_ADD(&dst[3], cf_ry * fz - cf_rz * fy);
-                HYDRO_ATOMIC_ADD(&dst[4], cf_rz * fx - cf_rx * fz);
-                HYDRO_ATOMIC_ADD(&dst[5], cf_rx * fy - cf_ry * fx);
+            const double fx = (double)Fluxes.v[0], fy = (double)Fluxes.v[1], fz = (double)Fluxes.v[2];
+            const uint64_t nid  = (uint64_t)neighbor.P[neighbor.j].ID;
+            const uint64_t nch  = (uint64_t)neighbor.P[neighbor.j].ID_child_number;
+            const uint64_t ngen = (uint64_t)neighbor.P[neighbor.j].ID_generation;
+            for(int cf_p = 0; cf_p < neighbor.ml_crosscut.cf_n_pockets; cf_p++) {
+                double cf_rx = 0.0, cf_ry = 0.0, cf_rz = 0.0;
+                if(ml_ss_cf_face_match_one(neighbor.ml_crosscut, cf_p,
+                                           (double)active.pos[0], (double)active.pos[1], (double)active.pos[2],
+                                           active.ml_id, active.ml_child, active.ml_gen,
+                                           nid, nch, ngen, cf_rx, cf_ry, cf_rz)) {
+                    double *dst = &neighbor.ml_crosscut.cf_ft_accum[cf_p * 6];
+                    HYDRO_ATOMIC_ADD(&dst[0], fx);
+                    HYDRO_ATOMIC_ADD(&dst[1], fy);
+                    HYDRO_ATOMIC_ADD(&dst[2], fz);
+                    HYDRO_ATOMIC_ADD(&dst[3], cf_ry * fz - cf_rz * fy);
+                    HYDRO_ATOMIC_ADD(&dst[4], cf_rz * fx - cf_rx * fz);
+                    HYDRO_ATOMIC_ADD(&dst[5], cf_rx * fy - cf_ry * fx);
+                }
             }
         }
 #endif

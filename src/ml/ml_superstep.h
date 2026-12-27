@@ -250,41 +250,37 @@ bool ml_ss_crosscut_key_hit(const MlCrossCutKey *keys, int n_keys,
     return false;
 }
 
-/* Identify whether native MFM face (active -> neighbor) crosses out of a tracked CoreFlow pocket
- * with STRICTLY ONE endpoint in the pocket (active inside, neighbor outside -> zero internal faces!).
- * Returns pocket index in [0, cf_n_pockets) and minimum-image lever arm (rx, ry, rz), or -1. */
+/* Test whether native MFM face (active -> neighbor) crosses out of tracked CoreFlow pocket p
+ * with STRICTLY ONE endpoint in pocket p (active inside p, neighbor outside p -> zero internal faces!).
+ * Evaluated independently per armed tracker p so overlapping trackers never mask each other. */
 #ifdef KOKKOS_INLINE_FUNCTION
 KOKKOS_INLINE_FUNCTION
 #else
 inline
 #endif
-int ml_ss_cf_face_find_pocket(const MlCrossCutFluxView &v,
-                              double ax, double ay, double az,
-                              uint64_t aid, uint64_t ach, uint64_t agen,
-                              uint64_t nid, uint64_t nch, uint64_t ngen,
-                              double &rx_out, double &ry_out, double &rz_out)
+bool ml_ss_cf_face_match_one(const MlCrossCutFluxView &v, int p,
+                             double ax, double ay, double az,
+                             uint64_t aid, uint64_t ach, uint64_t agen,
+                             uint64_t nid, uint64_t nch, uint64_t ngen,
+                             double &rx_out, double &ry_out, double &rz_out)
 {
-    if(v.cf_n_pockets <= 0 || v.cf_keys == nullptr || v.cf_key_off == nullptr ||
-       v.cf_xc_rb2 == nullptr || v.cf_ft_accum == nullptr) {return -1;}
-    for(int p = 0; p < v.cf_n_pockets; p++) {
-        const int off = v.cf_key_off[p];
-        const int n_p = v.cf_key_off[p + 1] - off;
-        if(n_p <= 0) {continue;}
-        double rx = ax - v.cf_xc_rb2[p * 4 + 0];
-        double ry = ay - v.cf_xc_rb2[p * 4 + 1];
-        double rz = az - v.cf_xc_rb2[p * 4 + 2];
-        if(v.cf_box_L[0] > 0.0) {if(rx > 0.5*v.cf_box_L[0]) rx -= v.cf_box_L[0]; else if(rx < -0.5*v.cf_box_L[0]) rx += v.cf_box_L[0];}
-        if(v.cf_box_L[1] > 0.0) {if(ry > 0.5*v.cf_box_L[1]) ry -= v.cf_box_L[1]; else if(ry < -0.5*v.cf_box_L[1]) ry += v.cf_box_L[1];}
-        if(v.cf_box_L[2] > 0.0) {if(rz > 0.5*v.cf_box_L[2]) rz -= v.cf_box_L[2]; else if(rz < -0.5*v.cf_box_L[2]) rz += v.cf_box_L[2];}
-        const double rb2 = v.cf_xc_rb2[p * 4 + 3];
-        if(rb2 > 0.0 && (rx*rx + ry*ry + rz*rz > rb2)) {continue;}
-        if(!ml_ss_crosscut_key_hit(v.cf_keys + off, n_p, aid, ach, agen)) {continue;}
-        /* Active cell belongs to disjoint pocket p: exclude internal faces (both endpoints in p)! */
-        if(ml_ss_crosscut_key_hit(v.cf_keys + off, n_p, nid, nch, ngen)) {return -1;}
-        rx_out = rx; ry_out = ry; rz_out = rz;
-        return p;
-    }
-    return -1;
+    if(p < 0 || p >= v.cf_n_pockets || v.cf_keys == nullptr || v.cf_key_off == nullptr ||
+       v.cf_xc_rb2 == nullptr || v.cf_ft_accum == nullptr) {return false;}
+    const int off = v.cf_key_off[p];
+    const int n_p = v.cf_key_off[p + 1] - off;
+    if(n_p <= 0) {return false;}
+    double rx = ax - v.cf_xc_rb2[p * 4 + 0];
+    double ry = ay - v.cf_xc_rb2[p * 4 + 1];
+    double rz = az - v.cf_xc_rb2[p * 4 + 2];
+    if(v.cf_box_L[0] > 0.0) {if(rx > 0.5*v.cf_box_L[0]) rx -= v.cf_box_L[0]; else if(rx < -0.5*v.cf_box_L[0]) rx += v.cf_box_L[0];}
+    if(v.cf_box_L[1] > 0.0) {if(ry > 0.5*v.cf_box_L[1]) ry -= v.cf_box_L[1]; else if(ry < -0.5*v.cf_box_L[1]) ry += v.cf_box_L[1];}
+    if(v.cf_box_L[2] > 0.0) {if(rz > 0.5*v.cf_box_L[2]) rz -= v.cf_box_L[2]; else if(rz < -0.5*v.cf_box_L[2]) rz += v.cf_box_L[2];}
+    const double rb2 = v.cf_xc_rb2[p * 4 + 3];
+    if(rb2 > 0.0 && (rx*rx + ry*ry + rz*rz > rb2)) {return false;}
+    if(!ml_ss_crosscut_key_hit(v.cf_keys + off, n_p, aid, ach, agen)) {return false;}
+    if(ml_ss_crosscut_key_hit(v.cf_keys + off, n_p, nid, nch, ngen)) {return false;}
+    rx_out = rx; ry_out = ry; rz_out = rz;
+    return true;
 }
 
 bool ml_superstep_has_cooling_suppression(void);

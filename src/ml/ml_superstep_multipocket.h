@@ -202,7 +202,15 @@ static int            *g_cf_face_off_uvm   = nullptr;
 static double         *g_cf_face_xc_uvm    = nullptr;
 static double         *g_cf_face_accum_uvm = nullptr;
 static int             g_cf_face_last_n_active = 0;
+static bool            g_cf_face_glob_armed_pass = false;
+static bool            g_cf_face_stage_ok        = false;
 static int             g_cf_face_slot_map[ML_CF_MAX_POCKETS] = {-1, -1, -1, -1};
+
+static inline void cf_disarm_face_track(int slot)
+{
+    if(slot < 0 || slot >= ML_CF_MAX_POCKETS) {return;}
+    g_cf_face_slots[slot] = CfFaceTrackSlot{};
+}
 
 static inline void cf_free_face_track_uvm(void)
 {
@@ -212,7 +220,9 @@ static inline void cf_free_face_track_uvm(void)
     if(g_cf_face_xc_uvm)    {gizmo_gpu_free_shared(g_cf_face_xc_uvm);    g_cf_face_xc_uvm    = nullptr;}
     if(g_cf_face_accum_uvm) {gizmo_gpu_free_shared(g_cf_face_accum_uvm); g_cf_face_accum_uvm = nullptr;}
 #endif
-    g_cf_face_last_n_active = 0;
+    g_cf_face_last_n_active   = 0;
+    g_cf_face_glob_armed_pass = false;
+    g_cf_face_stage_ok        = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {g_cf_face_slots[r] = CfFaceTrackSlot{}; g_cf_face_slot_map[r] = -1;}
 }
 
@@ -268,16 +278,29 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
     v.cf_ft_accum  = nullptr;
     v.cf_n_pockets = 0;
     for(int d = 0; d < 3; d++) {v.cf_box_L[d] = 0.0;}
-    g_cf_face_last_n_active = 0;
+    g_cf_face_last_n_active   = 0;
+    g_cf_face_glob_armed_pass = false;
+    g_cf_face_stage_ok        = false;
 #ifndef GIZMO_ML_STANDALONE_TEST
+    /* Retire any stale tracker whose measurement tick is already past and that no longer has an
+     * active window, pending boundary reconciliation, or active calibration (globally identical!). */
     int tot_keys = 0, n_act_p = 0;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-        if(g_cf_face_slots[r].armed && !g_cf_face_slots[r].keys.empty()) {
-            tot_keys += (int)g_cf_face_slots[r].keys.size();
+        CfFaceTrackSlot &fs = g_cf_face_slots[r];
+        if(fs.armed && fs.ti_measured >= 0 && fs.ti_measured < (int64_t)All.Ti_Current &&
+           !g_cf_pockets[r].window_open && !g_cf_pockets[r].pending_bndry_reconcile &&
+           !ml_op_core_flow_has_active_calibration(r)) {
+            fs = CfFaceTrackSlot{};
+        }
+        if(fs.armed && !fs.keys.empty()) {
+            tot_keys += (int)fs.keys.size();
             n_act_p++;
         }
     }
     if(n_act_p == 0 || tot_keys <= 0) {return;}
+    /* Globally synchronized flag: EVERY rank enters cf_harvest_crosscut_face_flux() reduction even
+     * if a rank-local UVM allocation fails below (prevents MPI deadlock & rejects measurement!). */
+    g_cf_face_glob_armed_pass = true;
     if(!g_cf_face_off_uvm) {
         g_cf_face_off_uvm = (int *)gizmo_gpu_alloc_shared((size_t)(ML_CF_MAX_POCKETS + 1) * sizeof(int), "ml_cf_face_off");
     }
@@ -328,6 +351,7 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
     }
     g_cf_face_off_uvm[p_out] = koff;
     g_cf_face_last_n_active  = p_out;
+    g_cf_face_stage_ok       = true;
     v.cf_keys      = g_cf_face_keys_uvm;
     v.cf_key_off   = g_cf_face_off_uvm;
     v.cf_xc_rb2    = g_cf_face_xc_uvm;
@@ -353,24 +377,40 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
 static inline void cf_harvest_crosscut_face_flux(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    const int n_p = g_cf_face_last_n_active;
-    g_cf_face_last_n_active = 0;
-    if(n_p <= 0 || !g_cf_face_accum_uvm) {return;}
-    double loc_ft[ML_CF_MAX_POCKETS * 6] = {0.0};
-    double glob_ft[ML_CF_MAX_POCKETS * 6] = {0.0};
-    for(int q = 0; q < n_p * 6; q++) {
-        loc_ft[q] = g_cf_face_accum_uvm[q];
-        g_cf_face_accum_uvm[q] = 0.0;
+    if(!g_cf_face_glob_armed_pass) {return;}
+    const bool ok_loc = g_cf_face_stage_ok && (g_cf_face_accum_uvm != nullptr);
+    const int  n_p    = ok_loc ? g_cf_face_last_n_active : 0;
+    g_cf_face_glob_armed_pass = false;
+    g_cf_face_stage_ok        = false;
+    g_cf_face_last_n_active   = 0;
+    /* Fixed-size collective reduction keyed by canonical pocket slot r in [0, ML_CF_MAX_POCKETS),
+     * plus trailing staging-failure counter so ANY rank-local alloc failure rejects cleanly! */
+    double loc_ft[ML_CF_MAX_POCKETS * 6 + 1]  = {0.0};
+    double glob_ft[ML_CF_MAX_POCKETS * 6 + 1] = {0.0};
+    loc_ft[ML_CF_MAX_POCKETS * 6] = ok_loc ? 0.0 : 1.0;
+    if(ok_loc) {
+        for(int p = 0; p < n_p; p++) {
+            const int r = g_cf_face_slot_map[p];
+            for(int q = 0; q < 6; q++) {
+                const double val = g_cf_face_accum_uvm[p * 6 + q];
+                g_cf_face_accum_uvm[p * 6 + q] = 0.0;
+                if(r >= 0 && r < ML_CF_MAX_POCKETS) {loc_ft[r * 6 + q] = val;}
+            }
+        }
     }
-    MPI_Allreduce(loc_ft, glob_ft, n_p * 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    for(int p = 0; p < n_p; p++) {
-        const int r = g_cf_face_slot_map[p];
-        if(r < 0 || r >= ML_CF_MAX_POCKETS) {continue;}
+    MPI_Allreduce(loc_ft, glob_ft, ML_CF_MAX_POCKETS * 6 + 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    const bool all_staged_ok = (glob_ft[ML_CF_MAX_POCKETS * 6] == 0.0);
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfFaceTrackSlot &fs = g_cf_face_slots[r];
+        if(!fs.armed) {continue;}
+        if(!all_staged_ok) {
+            fs.ti_measured = -1;
+            continue;
+        }
         fs.ti_measured = (int64_t)All.Ti_Current;
         for(int d = 0; d < 3; d++) {
-            fs.F_face[d]   = glob_ft[p * 6 + d];
-            fs.tau_face[d] = glob_ft[p * 6 + 3 + d];
+            fs.F_face[d]   = glob_ft[r * 6 + d];
+            fs.tau_face[d] = glob_ft[r * 6 + 3 + d];
         }
     }
 #endif
@@ -2230,6 +2270,7 @@ static void cf_invalidate_shadows_overlapping_keys(const std::vector<MlParticleK
         if(ov_any[ML_CF_MAX_POCKETS + r] != 0) {
             (void)ml_op_core_flow_finish_calibration_async(MPI_COMM_WORLD, r, 0ULL, -1.0, nullptr, 0, nullptr);
             pc.cal_open_states.clear();
+            cf_disarm_face_track(r);
         }
     }
 }
@@ -2673,6 +2714,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const double h_max_lim = (All.MaxKernelRadius > 0.0) ? (0.99 * (double)All.MaxKernelRadius) : 0.0;
             int loc_dil_bad = 0, glob_dil_bad = 0;
             for(int idx : loc_idx) {
+#ifdef BOX_BND_PARTICLES
+                /* Frozen boundary particles (ID == 0) have updates zeroed in hydro_force_loop.cc:1190;
+                 * never admit them into CoreFlow cohorts (keep them available as exterior neighbors). */
+                if(P[idx].ID == 0) {loc_dil_bad = 1; break;}
+#endif
                 const double dil_c = timestep_dilation_factor(idx, P);
                 if(std::fabs(dil_c - 1.0) > 1.0e-12 || !std::isfinite(dil_c)) {loc_dil_bad = 1; break;}
                 if(P[idx].Type == 0) {
@@ -2901,6 +2947,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.shadow_pending             = false;
                 pc.cal_cohort_keys            = glob_keys_sorted;
                 pm.cal_epoch                  = pc.cal_epoch;
+                cf_disarm_face_track(r);
             }
             int loc_ready = ml_op_core_flow_is_ready(r, pc.cal_epoch, pm.has_gas != 0) ? 1 : 0;
             int all_ready = 0;

@@ -2780,17 +2780,20 @@ void ml_ss_launch_neural_gas_propose_kernel(
         }, n_kdk);
 
     if(n_kdk > 0) {
-        /* Copy fallback flag array to host mirror, compact flagged indices, and dispatch KDK pass */
-        auto h_flag = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_need_kdk);
+        /* Compact fallback indices strictly on device via Kokkos::parallel_scan (ZERO host flag copy,
+         * ZERO host scan, ZERO host-to-device index copy — 100% GPU-resident fallback compaction!). */
         Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_kidx("ml_ss_kdk_idx", n_kdk);
-        auto h_kidx = Kokkos::create_mirror_view(d_kidx);
-        int q = 0;
-        for(int k = 0; k < n_local && q < n_kdk; k++) {
-            if(h_flag(k)) {h_kidx(q++) = k;}
-        }
-        Kokkos::deep_copy(exec, d_kidx, h_kidx);
+        Kokkos::parallel_scan("ml_ss_neural_gas_compact_kdk",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_local),
+            KOKKOS_LAMBDA(const int k, int &update, const bool final_pass) {
+                const int flag = d_need_kdk(k);
+                if(final_pass && flag && update < n_kdk) {
+                    d_kidx(update) = k;
+                }
+                update += flag;
+            });
         Kokkos::parallel_for("ml_ss_neural_gas_propose_p2_kdk",
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, q),
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_kdk),
             KOKKOS_LAMBDA(const int idx) {
                 const int k = d_kidx(idx);
                 const double r0[3] = {d_in(k, 0), d_in(k, 1), d_in(k, 2)};
@@ -2813,7 +2816,7 @@ void ml_ss_launch_neural_gas_propose_kernel(
                 d_ok(k) = ok ? 1 : 0;
                 if(d_path_out) {d_path_out[k] = path_k;}
             });
-        /* Fence exec before local h_kidx / d_kidx views leave scope while async copy/kernel execute. */
+        /* Fence exec before local d_kidx view leaves scope while async scan/kernel execute. */
         exec.fence();
     }
 }
