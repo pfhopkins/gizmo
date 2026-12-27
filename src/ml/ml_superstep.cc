@@ -383,6 +383,11 @@ struct MlSsLiveCtx
     double                   stat_e_work_tot       = 0.0;
     int                      snap_vel_swapped      = 0;
     std::vector<double>      snap_saved_vel;
+    bool                     snap_supp_stamp_valid = false;
+    long long                snap_supp_decomps     = 0LL;
+    long long                snap_supp_rearranges  = 0LL;
+    std::vector<MlParticleKey> snap_closing_supp_keys;
+    std::vector<MlParticleKey> snap_cooling_supp_keys;
     std::unique_ptr<Kokkos::DefaultExecutionSpace> fg_exec_ptr;
 };
 
@@ -11422,6 +11427,27 @@ void ml_superstep_before_snapshot_write(void)
     /* Stage physically consistent CoreFlow member states for snapshot output WITHOUT draining
      * live windows or mutating TimeBin/Ti_begstep/dt_step (preserves run.cc ti_next_kick_global!). */
     ml_ss_mp_coord::cf_stage_for_snapshot_write();
+    /* Snapshot any armed primary closing/cooling suppression keys so a layout-rearranging
+     * savepositions() (e.g. closing-tick deferred snapshot) remaps suppression masks by key! */
+    g_ss_ctx.snap_closing_supp_keys.clear();
+    g_ss_ctx.snap_cooling_supp_keys.clear();
+    g_ss_ctx.snap_supp_stamp_valid = false;
+    if(g_ss_ctx.has_closing_supp || g_ss_ctx.cooling_suppressed_this_step) {
+        ghost_exchange_topology_stamp(&g_ss_ctx.snap_supp_decomps, &g_ss_ctx.snap_supp_rearranges);
+        g_ss_ctx.snap_supp_stamp_valid = true;
+        if(g_ss_ctx.has_closing_supp) {
+            const int lim = std::min(NumPart, (int)g_ss_ctx.is_closing_suppressed.size());
+            for(int i = 0; i < lim; i++) {
+                if(g_ss_ctx.is_closing_suppressed[(size_t)i]) {g_ss_ctx.snap_closing_supp_keys.push_back(make_particle_key(i));}
+            }
+        }
+        if(g_ss_ctx.cooling_suppressed_this_step) {
+            const int lim = std::min(NumPart, (int)g_ss_ctx.is_cooling_suppressed.size());
+            for(int i = 0; i < lim; i++) {
+                if(g_ss_ctx.is_cooling_suppressed[(size_t)i]) {g_ss_ctx.snap_cooling_supp_keys.push_back(make_particle_key(i));}
+            }
+        }
+    }
     g_ss_ctx.snap_vel_swapped = 0;
     if(!g_ss_ctx.window_open || (int64_t)All.Ti_Current != g_ss_ctx.open_ti_beg) {return;}
     const size_t n = std::min(g_ss_ctx.member_indices.size(), g_ss_ctx.open_snaps_local.size());
@@ -11442,6 +11468,39 @@ void ml_superstep_after_snapshot_write(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     ml_ss_mp_coord::cf_unstage_after_snapshot_write();
+    if(g_ss_ctx.snap_supp_stamp_valid) {
+        long long cdec = 0LL, crearr = 0LL;
+        ghost_exchange_topology_stamp(&cdec, &crearr);
+        if(cdec != g_ss_ctx.snap_supp_decomps || crearr != g_ss_ctx.snap_supp_rearranges) {
+            struct SsSnapKHash {
+                size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
+            };
+            std::unordered_map<MlParticleKey, int, SsSnapKHash> k2p;
+            k2p.reserve((size_t)NumPart * 2u + 8u);
+            for(int i = 0; i < NumPart; i++) {k2p[make_particle_key(i)] = i;}
+            if(g_ss_ctx.has_closing_supp) {
+                g_ss_ctx.is_closing_suppressed.assign((size_t)std::max(0, NumPart), 0u);
+                for(const auto &k : g_ss_ctx.snap_closing_supp_keys) {
+                    auto it = k2p.find(k);
+                    if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
+                        g_ss_ctx.is_closing_suppressed[(size_t)it->second] = 1u;
+                    }
+                }
+            }
+            if(g_ss_ctx.cooling_suppressed_this_step) {
+                g_ss_ctx.is_cooling_suppressed.assign((size_t)std::max(0, NumPart), 0u);
+                for(const auto &k : g_ss_ctx.snap_cooling_supp_keys) {
+                    auto it = k2p.find(k);
+                    if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
+                        g_ss_ctx.is_cooling_suppressed[(size_t)it->second] = 1u;
+                    }
+                }
+            }
+        }
+        g_ss_ctx.snap_closing_supp_keys.clear();
+        g_ss_ctx.snap_cooling_supp_keys.clear();
+        g_ss_ctx.snap_supp_stamp_valid = false;
+    }
     if(!g_ss_ctx.snap_vel_swapped) {return;}
     const size_t n = std::min(g_ss_ctx.member_indices.size(), g_ss_ctx.snap_saved_vel.size() / 3u);
     for(size_t k = 0; k < n; k++) {

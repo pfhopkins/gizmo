@@ -72,6 +72,19 @@ struct MlCfKdkPairAcc {
         return *this;
     }
 };
+struct MlCfMfmBAcc {
+    double E[6];
+    double fw[3];
+    double ngb_w;
+    double ngb_rdw;
+    KOKKOS_INLINE_FUNCTION MlCfMfmBAcc& operator+=(const MlCfMfmBAcc &o) {
+        for(int k = 0; k < 6; k++) {E[k] += o.E[k];}
+        for(int k = 0; k < 3; k++) {fw[k] += o.fw[k];}
+        ngb_w   += o.ngb_w;
+        ngb_rdw += o.ngb_rdw;
+        return *this;
+    }
+};
 struct MlCfWorkTorqueAcc {
     double w;
     double dL[3];
@@ -116,6 +129,12 @@ template <>
 struct reduction_identity<ml_cf_detail::MlCfKdkPairAcc> {
     KOKKOS_FORCEINLINE_FUNCTION static ml_cf_detail::MlCfKdkPairAcc sum() {
         return {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, 0.0, 0.0, 0.0};
+    }
+};
+template <>
+struct reduction_identity<ml_cf_detail::MlCfMfmBAcc> {
+    KOKKOS_FORCEINLINE_FUNCTION static ml_cf_detail::MlCfMfmBAcc sum() {
+        return {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, 0.0, 0.0};
     }
 };
 template <>
@@ -470,36 +489,52 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
 #endif
 }
 
-/* Invert symmetric 3x3 MFM matrix E = [e00,e01,e02,e11,e12,e22] with Hopkins (2015) Appendix C
- * Frobenius condition-number guard (cond < 100); returns 1 if well-conditioned (cond_out = cond),
- * 0 for fallback (cond_out = 1e6 so entropic switch recognizes ill-conditioned stencils). */
+/* Invert symmetric 3x3 MFM matrix E = [e00,e01,e02,e11,e12,e22] using native GIZMO diagonal
+ * conditioning (matching density_loop.h:138-156) up to 10*CONDITION_NUMBER_DANGER!
+ * Returns 1 if well-conditioned (cond_out = cond < 100 for 2nd-order gradients), 0 otherwise
+ * (sets cond_out = 1e9 on complete conditioning failure so compute_finitevol_faces ALWAYS triggers
+ * its RSPH kernel-gradient fallback with cond^2 = 1e18 >> 1e12 + cnumcrit2!). */
 KOKKOS_INLINE_FUNCTION int ml_cf_invert_sym3x3_dev(const double E[6], double B_out[6], double &cond_out)
 {
     for(int q = 0; q < 6; q++) {B_out[q] = 0.0;}
-    cond_out = 1.0e6;
-    const double e00 = E[0], e01 = E[1], e02 = E[2], e11 = E[3], e12 = E[4], e22 = E[5];
-    const double tr  = e00 + e11 + e22;
-    if(!(tr > 1.0e-30)) {return 0;}
-    const double c00 = e11 * e22 - e12 * e12;
-    const double c01 = e02 * e12 - e01 * e22;
-    const double c02 = e01 * e12 - e02 * e11;
-    const double c11 = e00 * e22 - e02 * e02;
-    const double c12 = e01 * e02 - e00 * e12;
-    const double c22 = e00 * e11 - e01 * e01;
-    const double det = e00 * c00 + e01 * c01 + e02 * c02;
-    const double tr3 = (tr / 3.0);
-    if(!(det > 1.0e-12 * tr3 * tr3 * tr3)) {return 0;}
-    const double inv_det = 1.0 / det;
-    const double b00 = c00 * inv_det, b01 = c01 * inv_det, b02 = c02 * inv_det;
-    const double b11 = c11 * inv_det, b12 = c12 * inv_det, b22 = c22 * inv_det;
-    const double ef2 = e00*e00 + e11*e11 + e22*e22 + 2.0*(e01*e01 + e02*e02 + e12*e12);
-    const double bf2 = b00*b00 + b11*b11 + b22*b22 + 2.0*(b01*b01 + b02*b02 + b12*b12);
-    const double cond = sqrt(ef2 * bf2) / 3.0;
-    if(!(cond > 0.0 && cond < 100.0) || !isfinite(cond)) {return 0;}
-    B_out[0] = b00; B_out[1] = b01; B_out[2] = b02;
-    B_out[3] = b11; B_out[4] = b12; B_out[5] = b22;
-    cond_out = cond;
-    return 1;
+    cond_out = 1.0e9;
+    double e00 = E[0], e01 = E[1], e02 = E[2], e11 = E[3], e12 = E[4], e22 = E[5];
+    const double tr = e00 + e11 + e22;
+    if(!(tr > 1.0e-30) || !isfinite(tr)) {return 0;}
+#if defined(CONDITION_NUMBER_DANGER)
+    const double cond_thresh = 10.0 * (double)(CONDITION_NUMBER_DANGER);
+#else
+    const double cond_thresh = 1000.0;
+#endif
+    double cond_add = 1.05 * (tr / 3.0) / cond_thresh;
+    for(int iter = 0; iter < 200; iter++) {
+        const double c00 = e11 * e22 - e12 * e12;
+        const double c01 = e02 * e12 - e01 * e22;
+        const double c02 = e01 * e12 - e02 * e11;
+        const double c11 = e00 * e22 - e02 * e02;
+        const double c12 = e01 * e02 - e00 * e12;
+        const double c22 = e00 * e11 - e01 * e01;
+        const double det = e00 * c00 + e01 * c01 + e02 * c02;
+        const double tr_cur = (e00 + e11 + e22) / 3.0;
+        if(det > 1.0e-18 * tr_cur * tr_cur * tr_cur && isfinite(det)) {
+            const double inv_det = 1.0 / det;
+            const double b00 = c00 * inv_det, b01 = c01 * inv_det, b02 = c02 * inv_det;
+            const double b11 = c11 * inv_det, b12 = c12 * inv_det, b22 = c22 * inv_det;
+            const double ef2 = e00*e00 + e11*e11 + e22*e22 + 2.0*(e01*e01 + e02*e02 + e12*e12);
+            const double bf2 = b00*b00 + b11*b11 + b22*b22 + 2.0*(b01*b01 + b02*b02 + b12*b12);
+            const double cond = sqrt(ef2 * bf2) / 3.0;
+            if(cond > 0.0 && cond < cond_thresh && isfinite(cond)) {
+                B_out[0] = b00; B_out[1] = b01; B_out[2] = b02;
+                B_out[3] = b11; B_out[4] = b12; B_out[5] = b22;
+                cond_out = cond;
+                return (cond < 100.0) ? 1 : 0;
+            }
+        }
+        if(!(cond_add > 0.0) || !isfinite(cond_add)) {break;}
+        e00 += cond_add; e11 += cond_add; e22 += cond_add;
+        cond_add *= 1.2;
+    }
+    return 0;
 }
 
 /* Pack/unpack cal_epoch + normalization scales into MlDagRequest::aux[0..31] */
@@ -668,7 +703,7 @@ struct MlCfDevWs {
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_drho_rate;
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_du_prev;
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_drho_prev;
-    Kokkos::View<double*[9],       MlCfMemSpace> d_kdk_mfm_B;
+    Kokkos::View<double*[10],      MlCfMemSpace> d_kdk_mfm_B;
     Kokkos::View<double*[15],      MlCfMemSpace> d_kdk_mfm_grad;
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_pack;
     Kokkos::View<int*,             MlCfMemSpace> d_kdk_fail;
@@ -727,7 +762,7 @@ struct MlCfDevWs {
             d_kdk_drho_rate = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_drr", ncap);
             d_kdk_du_prev   = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_dup", ncap);
             d_kdk_drho_prev = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_drp", ncap);
-            d_kdk_mfm_B     = Kokkos::View<double*[9],       MlCfMemSpace>("ml_cf_kdk_mfmB", ncap);
+            d_kdk_mfm_B     = Kokkos::View<double*[10],      MlCfMemSpace>("ml_cf_kdk_mfmB", ncap);
             d_kdk_mfm_grad  = Kokkos::View<double*[15],      MlCfMemSpace>("ml_cf_kdk_mfmG", ncap);
             d_kdk_pack      = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_pack", ncap * 15u);
             d_kdk_fail      = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_kdk_fail", ncap);
@@ -1409,17 +1444,19 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     using TeamPol    = Kokkos::TeamPolicy<MlCfExecSpace>;
     using TeamMem    = typename TeamPol::member_type;
     using KdkPairAcc = ml_cf_detail::MlCfKdkPairAcc;
+    using MfmBAcc    = ml_cf_detail::MlCfMfmBAcc;
     using MfmGradAcc = ml_cf_detail::MlCfMfmGradAcc;
     using MfmLimAcc  = ml_cf_detail::MlCfMfmLimAcc;
     const int n_loc_rows = (n_all > my_rank) ? ((n_all - my_rank + n_ranks - 1) / n_ranks) : 0;
 
     auto compute_internal_accel = [&](bool subtract_to_ext) {
         /* Step A (gas pockets only): build per-cell Hopkins (2015) MFM inverse gradient matrix B_i,
-         * native FaceClosureError (matching density_loop.h:170-185), and evolved support radius h_sup_i. */
+         * native FaceClosureError (matching density_loop.h:170-185), native DrkernNgbFactor grad-h
+         * correction (matching density_loop.cc:749-769), and evolved support radius h_sup_i. */
         if(has_gas_pocket) {
             if(n_ranks > 1) {
                 Kokkos::parallel_for("ml_cf_kdk_zero_Bpack",
-                    Kokkos::RangePolicy<MlCfExecSpace>(0, n_all * 9),
+                    Kokkos::RangePolicy<MlCfExecSpace>(0, n_all * 10),
                     KOKKOS_LAMBDA(const int idx) {d_pack(idx) = 0.0;});
             }
             if(n_loc_rows > 0) {
@@ -1430,9 +1467,9 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                         if(!mi.is_gas) {
                             Kokkos::single(Kokkos::PerTeam(tm), [&]() {
                                 if(n_ranks > 1) {
-                                    for(int q = 0; q < 9; q++) {d_pack(i * 9 + q) = 0.0;}
+                                    for(int q = 0; q < 10; q++) {d_pack(i * 10 + q) = 0.0;}
                                 } else {
-                                    for(int q = 0; q < 9; q++) {d_mfm_B(i, q) = 0.0;}
+                                    for(int q = 0; q < 10; q++) {d_mfm_B(i, q) = 0.0;}
                                 }
                             });
                             return;
@@ -1442,10 +1479,9 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                         const double h_sup_i = subtract_to_ext ? hi_sup0
                                              : ml_cf_evolved_kernel_radius(hi_sup0, mi.rho, d_rho(i), mi.h_kern_min, mi.h_kern_max);
                         const double h2_i = h_sup_i * h_sup_i;
-                        KdkPairAcc ea{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, 0.0, 0.0, 0.0};
-                        /* Reuse KdkPairAcc's 9 slots: [ag0..2, ap0..2] = E_i[0..5], [du, drho, fail] = face_weights[0..2] */
+                        MfmBAcc ea = Kokkos::reduction_identity<MfmBAcc>::sum();
                         Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_all),
-                            [&](const int j, KdkPairAcc &loc) {
+                            [&](const int j, MfmBAcc &loc) {
                                 if(j == i) {return;}
                                 const MlCfMemberState mj = d_mem(j);
                                 if(!mj.is_gas) {return;}
@@ -1455,60 +1491,73 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                 ml_cf_wrap_delta(dx, dy, dz, bx, by, bz);
                                 const double r2 = dx*dx + dy*dy + dz*dz;
                                 if(!(r2 > 1.0e-30 && r2 < h2_i)) {return;}
-                                const double w = ml_cf_kernel_W_dev(sqrt(r2), h_sup_i);
-                                loc.ag[0] += w * dx * dx;
-                                loc.ag[1] += w * dx * dy;
-                                loc.ag[2] += w * dx * dz;
-                                loc.ap[0] += w * dy * dy;
-                                loc.ap[1] += w * dy * dz;
-                                loc.ap[2] += w * dz * dz;
-                                loc.du    += w * dx;
-                                loc.drho  += w * dy;
-                                loc.fail  += w * dz;
+                                const double r = sqrt(r2);
+                                const double w = ml_cf_kernel_W_dev(r, h_sup_i);
+                                const double r_dwdr = ml_cf_kernel_dWdr_over_r_dev(r, h_sup_i) * r2;
+                                loc.E[0]    += w * dx * dx;
+                                loc.E[1]    += w * dx * dy;
+                                loc.E[2]    += w * dx * dz;
+                                loc.E[3]    += w * dy * dy;
+                                loc.E[4]    += w * dy * dz;
+                                loc.E[5]    += w * dz * dz;
+                                loc.fw[0]   += w * dx;
+                                loc.fw[1]   += w * dy;
+                                loc.fw[2]   += w * dz;
+                                loc.ngb_w   += w;
+                                loc.ngb_rdw += r_dwdr;
                             }, ea);
                         Kokkos::single(Kokkos::PerTeam(tm), [&]() {
-                            const double E[6] = {ea.ag[0], ea.ag[1], ea.ag[2], ea.ap[0], ea.ap[1], ea.ap[2]};
                             double B[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                            double cond_i = 1.0e6;
-                            const int wc = ml_cf_invert_sym3x3_dev(E, B, cond_i);
+                            double cond_i = 1.0e9;
+                            (void)ml_cf_invert_sym3x3_dev(ea.E, B, cond_i);
                             double fce_i = 0.0;
-                            if(wc) {
+                            if(cond_i < 1.0e8) {
                                 const double ri_c = ml_cf_fmax(1.0e-30, d_rho(i));
                                 const double Vi_c = mi.mass / ri_c;
-                                const double tr_E = E[0] + E[3] + E[5];
+                                const double tr_E = ea.E[0] + ea.E[3] + ea.E[5];
                                 const double dx2  = Vi_c * tr_E;
                                 if(dx2 > 1.0e-30) {
-                                    const double fo0 = 2.0 * Vi_c * (B[0]*ea.du + B[1]*ea.drho + B[2]*ea.fail);
-                                    const double fo1 = 2.0 * Vi_c * (B[1]*ea.du + B[3]*ea.drho + B[4]*ea.fail);
-                                    const double fo2 = 2.0 * Vi_c * (B[2]*ea.du + B[4]*ea.drho + B[5]*ea.fail);
+                                    const double fo0 = 2.0 * Vi_c * (B[0]*ea.fw[0] + B[1]*ea.fw[1] + B[2]*ea.fw[2]);
+                                    const double fo1 = 2.0 * Vi_c * (B[1]*ea.fw[0] + B[3]*ea.fw[1] + B[4]*ea.fw[2]);
+                                    const double fo2 = 2.0 * Vi_c * (B[2]*ea.fw[0] + B[4]*ea.fw[1] + B[5]*ea.fw[2]);
                                     const double dl  = (fabs(fo0) + fabs(fo1) + fabs(fo2)) / 3.0;
                                     fce_i = dl / (6.0 * dx2);
                                     if(!isfinite(fce_i)) {fce_i = 0.0;}
                                 }
                             }
+                            /* Exact native DrkernNgbFactor grad-h correction (density_loop.cc:749-769) */
+                            const double w0 = ml_cf_kernel_W_dev(0.0, h_sup_i);
+                            const double ngb_tot = ea.ngb_w + w0;
+                            double drk_fac = 1.0;
+                            if(ngb_tot > 1.0e-30) {
+                                const double drk_raw = -(3.0 * ngb_tot + ea.ngb_rdw) / (3.0 * ngb_tot);
+                                if(drk_raw > -0.9 && isfinite(drk_raw)) {drk_fac = 1.0 / (1.0 + drk_raw);}
+                            }
                             if(n_ranks > 1) {
-                                for(int q = 0; q < 6; q++) {d_pack(i * 9 + q) = B[q];}
-                                d_pack(i * 9 + 6) = cond_i;
-                                d_pack(i * 9 + 7) = h_sup_i;
-                                d_pack(i * 9 + 8) = fce_i;
+                                for(int q = 0; q < 6; q++) {d_pack(i * 10 + q) = B[q];}
+                                d_pack(i * 10 + 6) = cond_i;
+                                d_pack(i * 10 + 7) = h_sup_i;
+                                d_pack(i * 10 + 8) = fce_i;
+                                d_pack(i * 10 + 9) = drk_fac;
                             } else {
                                 for(int q = 0; q < 6; q++) {d_mfm_B(i, q) = B[q];}
                                 d_mfm_B(i, 6) = cond_i;
                                 d_mfm_B(i, 7) = h_sup_i;
                                 d_mfm_B(i, 8) = fce_i;
+                                d_mfm_B(i, 9) = drk_fac;
                             }
                         });
                     });
             }
             if(n_ranks > 1) {
-                const auto d_sub = Kokkos::subview(d_pack, std::make_pair(0, n_all * 9));
-                const auto h_sub = Kokkos::subview(h_pack, std::make_pair(0, n_all * 9));
+                const auto d_sub = Kokkos::subview(d_pack, std::make_pair(0, n_all * 10));
+                const auto h_sub = Kokkos::subview(h_pack, std::make_pair(0, n_all * 10));
                 Kokkos::deep_copy(h_sub, d_sub);
-                MPI_Allreduce(MPI_IN_PLACE, h_sub.data(), n_all * 9, MPI_DOUBLE, MPI_SUM, comm);
+                MPI_Allreduce(MPI_IN_PLACE, h_sub.data(), n_all * 10, MPI_DOUBLE, MPI_SUM, comm);
                 Kokkos::deep_copy(d_sub, h_sub);
                 Kokkos::parallel_for("ml_cf_kdk_unpack_B", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
                     KOKKOS_LAMBDA(const int i) {
-                        for(int q = 0; q < 9; q++) {d_mfm_B(i, q) = d_pack(i * 9 + q);}
+                        for(int q = 0; q < 10; q++) {d_mfm_B(i, q) = d_pack(i * 10 + q);}
                     });
             }
 
@@ -1653,8 +1702,8 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     const double Pi  = mi.is_gas ? ((gi - 1.0) * ri * d_u(i)) : 0.0;
                     const double Vi  = (mi.is_gas && ri > 1.0e-30) ? (mi.mass / ri) : 0.0;
                     const double hi_sup = mi.is_gas ? d_mfm_B(i, 7) : 0.0;
-                    const double cnum_i = mi.is_gas ? d_mfm_B(i, 6) : 1.0e6;
-                    const int    wc_i   = (mi.is_gas && cnum_i > 0.0 && cnum_i < 100.0) ? 1 : 0;
+                    const double cnum_i = mi.is_gas ? d_mfm_B(i, 6) : 1.0e9;
+                    const double drk_i  = mi.is_gas ? d_mfm_B(i, 9) : 1.0;
                     const double csi_c  = mi.is_gas ? sqrt(gi * Pi / ml_cf_fmax(1.0e-30, ri)) : 0.0;
 
                     KdkPairAcc pa{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, 0.0, 0.0, 0.0};
@@ -1728,10 +1777,17 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                     compute_finitevol_faces(ci_f, cj_f, ck_f, 1.0 / r, r2_h, Vi, Vj,
                                                             psize_i, psize_j, cnum_crit2_f,
                                                             fav, fan, vi_corr, vj_corr);
+                                    /* Propagate any failed moment-matrix conditioning (or one-sided zero face)
+                                     * straight into the shared native kernel-gradient (RSPH) fallback! */
+                                    if(!(fan > 1.0e-30) || cnum_i >= 1.0e8 || cnum_j >= 1.0e8) {
+                                        const double fk = kernel_gradient_face_area(ck_f, Vi, Vj, Vi, Vj);
+                                        fav = ck_f.dp * fk;
+                                    }
                                     /* Native Face_Area_Vec points j -> i; negate for CoreFlow i -> j (strictly A_ji = -A_ij) */
                                     Ax = -fav[0]; Ay = -fav[1]; Az = -fav[2];
 #else
                                     /* Standalone fallback: antisymmetric Hopkins (2015) MFM face area A_ij (i -> j) */
+                                    const int wc_i = (cnum_i > 0.0 && cnum_i < 100.0) ? 1 : 0;
                                     if(r < hi_sup) {
                                         if(wc_i) {
                                             const double wi = Vi * ml_cf_kernel_W_dev(r, hi_sup);
@@ -1779,8 +1835,8 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                     const double csj_f = sqrt(gj * Pj_f / ml_cf_fmax(1.0e-30, rj_f));
                                     const double csj_c = sqrt(gj * Pj / ml_cf_fmax(1.0e-30, rj));
                                     const double vdotr2_phys = (dv_cx * dx_h + dv_cy * dy_h + dv_cz * dz_h) / r;
-                                    const double dwkV2_i = dwk_i * Vi * Vi;
-                                    const double dwkV2_j = dwk_j * Vj * Vj;
+                                    const double dwkV2_i = dwk_i * Vi * Vi * drk_i;
+                                    const double dwkV2_j = dwk_j * Vj * Vj * d_mfm_B(j, 9);
                                     const double leak_vs_tol = 0.5 * (d_mfm_B(i, 8) + d_mfm_B(j, 8));
                                     double ax_p = 0.0, ay_p = 0.0, az_p = 0.0, du_p = 0.0, dlnr_p = 0.0;
                                     if(!ml_cf_mfm_hllc_pair_dev(Ax, Ay, Az,

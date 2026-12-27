@@ -52,6 +52,7 @@ struct CfPocketCtx {
     double         open_dt_phys    = 0.0;
     double         open_M_tot      = 0.0;
     double         open_v_char     = 1.0;
+    double         open_r_env      = 0.0;
     double         open_h_soft_min = 0.0;
     double         open_h_soft_max = 0.0;
     int            pending_b_cut   = 0;
@@ -202,6 +203,9 @@ static int         g_cf_max_concurrent       = 0;
 static int         g_cf_density_rerun_needed = 0;
 static int         g_cf_grav_rerun_needed    = 0;
 static double      g_cf_discovery_overhead_ms = 0.0;
+static bool        g_cf_snap_stamp_valid     = false;
+static long long   g_cf_snap_decomps         = 0LL;
+static long long   g_cf_snap_rearranges      = 0LL;
 
 /* Native MFM face-resolved cross-boundary force & torque tracker (strictly 1 endpoint in pocket;
  * zero shell-to-interior face cancellation!). Populated inside hydro_force_loop.h via
@@ -3190,22 +3194,29 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         const double v_sc_open   = cf_compute_v_scale_collective(loc_states, pm);
         const double v_grav_open = (pm.G_const > 0.0) ? std::sqrt(pm.G_const * glob_m[0] / std::max(1.0e-6, r_cut)) : 0.0;
         const double v_char_open = std::max(1.0e-6, std::sqrt(v_sc_open * v_sc_open + v_grav_open * v_grav_open));
-        double loc_hs_min = 1.0e30, loc_hs_max = 0.0;
+        double loc_hs_min = 1.0e30, loc_hs_max = 0.0, loc_renv = r_cut;
         for(const auto &ms : loc_states) {
             if(ms.eps_grav > 0.0 && std::isfinite(ms.eps_grav)) {
                 if(ms.eps_grav < loc_hs_min) {loc_hs_min = ms.eps_grav;}
                 if(ms.eps_grav > loc_hs_max) {loc_hs_max = ms.eps_grav;}
             }
+            const double d_com = cf_wrapped_dist(ms.x, pm.x_com);
+            if(std::isfinite(d_com) && d_com > loc_renv) {loc_renv = d_com;}
         }
-        double h_pock_soft_min = 0.0, h_pock_soft_max = 0.0;
+        double h_pock_soft_min = 0.0, h_pock_soft_max = 0.0, r_env_open = r_cut;
         MPI_Allreduce(&loc_hs_min, &h_pock_soft_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_hs_max, &h_pock_soft_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_renv,   &r_env_open,      1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if(!(h_pock_soft_min < 1.0e29)) {h_pock_soft_min = 0.0;}
+        /* Conservative bounding sphere about certification center pm.x_com enclosing ALL members
+         * (including asymmetric pockets whose COM is offset from seed_x) plus 1% FP slack! */
+        const double r_env_cert_open = std::max(r_cut, 1.01 * r_env_open);
         const int ext_g_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act);
         if(pm.G_const > 0.0) {
             while(b_cut > glob_min_in + 1) {
                 const double dt_chk = (double)(1LL << b_cut) * All.Timebase_interval;
-                if(cf_certify_exterior_gravity_bound(pm.x_com, pm.v_com, pm.a_com, r_cut, glob_m[0],
+                const double r_cert_dt = r_env_cert_open + std::min(0.65 * r_cut, v_char_open * dt_chk);
+                if(cf_certify_exterior_gravity_bound(pm.x_com, pm.v_com, pm.a_com, r_cert_dt, glob_m[0],
                                                      pm.G_const, dt_chk, v_char_open,
                                                      h_pock_soft_min, h_pock_soft_max, /*v_tol_frac=*/0.02,
                                                      ext_g_visit_cap, nullptr, 0u, seed_x, r_cut)) {
@@ -3549,6 +3560,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.open_dt_phys           = dt_w;
         pc.open_M_tot             = glob_m[0];
         pc.open_v_char            = v_char_open;
+        pc.open_r_env             = r_env_cert_open;
         pc.open_h_soft_min        = h_pock_soft_min;
         pc.open_h_soft_max        = h_pock_soft_max;
         pc.open_ti_beg            = (int64_t)All.Ti_Current;
@@ -4282,9 +4294,28 @@ static void cf_close_due_windows(void)
                 pc.meta.v_com[1] + pc.meta.a_com[1] * dt_el_g,
                 pc.meta.v_com[2] + pc.meta.a_com[2] * dt_el_g
             };
+            /* Collectively reduce exact max member radius about closing certification center xc1_g
+             * across live positions, proposed endpoints, and opening envelope + displacement allowance! */
+            double loc_r1_env = std::max(pc.meta.r_cut, pc.open_r_env);
+            for(size_t k = 0; k < pc.member_indices.size(); k++) {
+                const int i = pc.member_indices[k];
+                if(i >= 0 && i < NumPart && P[i].Mass > 0.0) {
+                    double pi_c[3];
+                    cf_current_pos(i, pi_c);
+                    const double d_live = cf_wrapped_dist(pi_c, xc1_g);
+                    if(std::isfinite(d_live) && d_live > loc_r1_env) {loc_r1_env = d_live;}
+                }
+                if(k < pc.proposed_out.size()) {
+                    const double d_prop = cf_wrapped_dist(pc.proposed_out[k].x1, xc1_g);
+                    if(std::isfinite(d_prop) && d_prop > loc_r1_env) {loc_r1_env = d_prop;}
+                }
+            }
+            double glob_r1_env = loc_r1_env;
+            MPI_Allreduce(&loc_r1_env, &glob_r1_env, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            const double r_cert_close = 1.01 * glob_r1_env + std::min(0.65 * pc.meta.r_cut, std::max(1.0e-6, pc.open_v_char) * pc.open_dt_phys);
             const int close_g_cap = cf_allow_full_grid_rebuild()
                                   ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
-            if(!cf_certify_exterior_gravity_bound(xc1_g, vc1_g, pc.meta.a_com, pc.meta.r_cut,
+            if(!cf_certify_exterior_gravity_bound(xc1_g, vc1_g, pc.meta.a_com, r_cert_close,
                                                   pc.open_M_tot, pc.meta.G_const, pc.open_dt_phys,
                                                   std::max(1.0e-6, pc.open_v_char),
                                                   pc.open_h_soft_min, pc.open_h_soft_max, /*v_tol_frac=*/0.05,
@@ -4810,9 +4841,15 @@ static bool cf_rebind_pocket_indices_by_key(CfPocketCtx &pc,
 
 static void cf_stage_for_snapshot_write(void)
 {
-    if(g_cf_open_count == 0) {return;}
+    /* ALWAYS record pre-snapshot layout stamp even when zero pockets remain open so any
+     * armed post-close closing-kick / cooling suppression masks are remapped by key if
+     * savepositions() rearranges particle slots! */
     long long cur_dec = 0LL, cur_rearr = 0LL;
     ghost_exchange_topology_stamp(&cur_dec, &cur_rearr);
+    g_cf_snap_decomps     = cur_dec;
+    g_cf_snap_rearranges  = cur_rearr;
+    g_cf_snap_stamp_valid = true;
+    if(g_cf_open_count == 0) {return;}
     /* Verify live indices match member_keys before staging (rebind by key if layout changed). */
     bool need_pre_rebind = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS && !need_pre_rebind; r++) {
@@ -4978,9 +5015,15 @@ static void cf_unstage_after_snapshot_write(void)
     long long cur_dec = 0LL, cur_rearr = 0LL;
     ghost_exchange_topology_stamp(&cur_dec, &cur_rearr);
     bool any_staged = false;
-    bool need_key_resolve = false;
+    bool any_nonopen_supp = false;
+    bool need_key_resolve = g_cf_snap_stamp_valid &&
+                            (cur_dec != g_cf_snap_decomps || cur_rearr != g_cf_snap_rearranges);
+    g_cf_snap_stamp_valid = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         const CfPocketCtx &pc = g_cf_pockets[r];
+        if(!pc.window_open && (pc.has_closing_supp || pc.has_cooling_supp || pc.pending_bndry_reconcile)) {
+            any_nonopen_supp = true;
+        }
         if(!pc.snap_staged) {continue;}
         any_staged = true;
         if(cur_dec != pc.snap_stage_decomps || cur_rearr != pc.snap_stage_rearranges) {
@@ -4994,7 +5037,7 @@ static void cf_unstage_after_snapshot_write(void)
             }
         }
     }
-    if(!any_staged) {return;}
+    if(!any_staged && !(need_key_resolve && any_nonopen_supp)) {return;}
 
     std::unordered_map<MlParticleKey, int, CfSnapKeyHash> k2p;
     if(need_key_resolve) {
