@@ -255,7 +255,9 @@ struct MlSsLiveCtx
     int                      window_rt_subhydro = 0;
     int                      in_source_free_hydro_refresh = 0;
     int                      hydro_pass_aborted = 0;
-    ml_boundary::Ledger      mp_metal_ledger{};
+    ml_boundary::Ledger      mp_metal_ledgers[2]{};
+    int                      mp_metal_slot = 0;
+    ml_boundary::Ledger     &mp_metal_ledger_active() {return mp_metal_ledgers[mp_metal_slot];}
     ml_boundary::Window      mp_metal_win{};
     int                      mp_metal_open = 0;
     std::vector<ml_boundary::Channel> mp_metal_channels;
@@ -263,8 +265,12 @@ struct MlSsLiveCtx
     std::vector<double>               mp_metal_values;
     std::vector<size_t>               mp_metal_order;
     uint64_t                 mp_metal_seq = 0ULL;
-    /* Cross-cut MFM pairwise momentum & total-energy flux ledger (mechanism = 2, 0 bytes in P/CellP) */
-    ml_boundary::Ledger      mp_pe_ledger{};
+    /* Cross-cut MFM pairwise momentum & total-energy flux ledger (mechanism = 2, 0 bytes in P/CellP)
+     * Per-region ledger slots [0=primary, 1=cls_warmup] preserve per-region transaction monotonicity
+     * across warmup <-> neural region handoffs! */
+    ml_boundary::Ledger      mp_pe_ledgers[2]{};
+    int                      mp_pe_slot = 0;
+    ml_boundary::Ledger     &mp_pe_ledger_active() {return mp_pe_ledgers[mp_pe_slot];}
     ml_boundary::Window      mp_pe_win{};
     int                      mp_pe_open = 0;
     int                      mp_pe_prepared = 0;
@@ -2669,6 +2675,12 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
     }
     if(snap_bytes != (size_t)n_local * sizeof(MlSsMemberSnap)) {return false;}
     const MlSsMemberSnap *src = static_cast<const MlSsMemberSnap *>(snap_buf);
+
+  try {
+    /* Pre-stage restore scratch BEFORE mutating live particle state so an OOM fails cleanly
+     * and reaches Engine 2's collective fatal-recovery vote without stranding MPI peers! */
+    std::vector<double> rec_du_cool_tmp((size_t)std::max(0, n_local), 0.0);
+
     c->pending_dp_close[0] = c->pending_dp_close[1] = c->pending_dp_close[2] = 0.0;
 
     /* Primitive A FIRST: bitwise-exact restoration of all registered P[] and full CellP[] fields! */
@@ -2680,7 +2692,7 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
         (mid_window && c->window_has_gas && c->window_is_modeb && !c->restore_is_late_pre_drift);
     c->rec_was_modeb = c->window_is_modeb;
     c->rec_dt_el     = dt_el;
-    c->rec_du_cool_local.assign((size_t)n_local, 0.0);
+    c->rec_du_cool_local.swap(rec_du_cool_tmp);
     for(int d = 0; d < 3; d++) {
         c->rec_x_c_s[d] = c->open_x_com[d];
         c->rec_v_c_s[d] = c->open_v_com[d];
@@ -3097,6 +3109,9 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
     c->active_window_region_id = -1;
     c->window_is_warmup_cls    = 0;
     return true;
+  } catch(...) {
+    return false;
+  }
 }
 
 static uint64_t ss_prev_gen(int op_id, int slot_id)
@@ -4347,9 +4362,10 @@ static bool ss_mp_open_metal_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_id,
 #if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
     if(!c || txn_id == 0ULL || ti_end <= ti_beg) {return true;}
     if(c->mp_metal_open) {
-        (void)c->mp_metal_ledger.rollback(c->mp_metal_win);
+        (void)c->mp_metal_ledger_active().rollback(c->mp_metal_win);
         c->mp_metal_open = 0;
     }
+    c->mp_metal_slot = (rid >= 0 && rid == c->cls_warmup_region_id) ? 1 : 0;
     int ok_loc = 1;
     try {
         const size_t width = (size_t)NUM_METAL_SPECIES;
@@ -4375,7 +4391,7 @@ static bool ss_mp_open_metal_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_id,
         st.order           = c->mp_metal_order.data();
         st.order_capacity  = cap;
         c->mp_metal_seq = 0ULL;
-        c->mp_metal_open = c->mp_metal_ledger.begin(c->mp_metal_win, c->mp_metal_channels.data(), width, st) ? 1 : 0;
+        c->mp_metal_open = c->mp_metal_ledger_active().begin(c->mp_metal_win, c->mp_metal_channels.data(), width, st) ? 1 : 0;
         if(!c->mp_metal_open) {ok_loc = 0;}
     } catch(...) {
         ok_loc = 0;
@@ -4384,7 +4400,7 @@ static bool ss_mp_open_metal_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_id,
     MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!ok_all) {
         if(c->mp_metal_open) {
-            (void)c->mp_metal_ledger.rollback(c->mp_metal_win);
+            (void)c->mp_metal_ledger_active().rollback(c->mp_metal_win);
             c->mp_metal_open = 0;
         }
         return false;
@@ -4401,14 +4417,14 @@ static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, b
 #if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
     if(!c || !c->mp_metal_open) {return;}
     if(!is_commit && ti_cutoff <= (int64_t)c->mp_metal_win.ticks.begin) {
-        (void)c->mp_metal_ledger.rollback(c->mp_metal_win);
+        (void)c->mp_metal_ledger_active().rollback(c->mp_metal_win);
         c->mp_metal_open = 0;
         return;
     }
     auto val_ok = [](const ml_boundary::Entry &, const double *, size_t, void *) noexcept -> bool { return true; };
     auto pub_noop = [](const ml_boundary::Ledger &, void *) noexcept {};
-    if(c->mp_metal_ledger.prepare(c->mp_metal_win, val_ok, nullptr)) {
-        const size_t n_rec = c->mp_metal_ledger.prepared_count();
+    if(c->mp_metal_ledger_active().prepare(c->mp_metal_win, val_ok, nullptr)) {
+        const size_t n_rec = c->mp_metal_ledger_active().prepared_count();
         if(n_rec > 0u) {
             std::unordered_map<MlParticleKey, int, MlParticleKeyHash> key_to_row;
             key_to_row.reserve(c->member_indices.size() * 2u + 16u);
@@ -4422,7 +4438,7 @@ static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, b
             const ml_boundary::Tick cut_tick = (ml_boundary::Tick)std::max<int64_t>(0, ti_cutoff) + 1ULL;
             for(size_t ord = 0; ord < n_rec; ord++) {
                 const double *vals = nullptr;
-                const ml_boundary::Entry *e = c->mp_metal_ledger.prepared_entry(ord, vals);
+                const ml_boundary::Entry *e = c->mp_metal_ledger_active().prepared_entry(ord, vals);
                 if(!e || !vals) {continue;}
                 if(ml_boundary::classify_prefix(e->ticks, cut_tick) != ml_boundary::Prefix::Included) {continue;}
                 auto it = key_to_row.find(e->interior);
@@ -4437,9 +4453,9 @@ static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, b
                 }
             }
         }
-        (void)c->mp_metal_ledger.commit(c->mp_metal_win, pub_noop, nullptr);
+        (void)c->mp_metal_ledger_active().commit(c->mp_metal_win, pub_noop, nullptr);
     } else {
-        (void)c->mp_metal_ledger.rollback(c->mp_metal_win);
+        (void)c->mp_metal_ledger_active().rollback(c->mp_metal_win);
     }
     c->mp_metal_open = 0;
 #else
@@ -4452,9 +4468,10 @@ static bool ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_
 {
     if(!c || !c->window_continuous_gas_cut) {return true;}
     if(c->mp_pe_open) {
-        (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
+        (void)c->mp_pe_ledger_active().rollback(c->mp_pe_win);
         c->mp_pe_open = 0;
     }
+    c->mp_pe_slot = (rid >= 0 && rid == c->cls_warmup_region_id) ? 1 : 0;
     /* Gather all ranks' core member keys into a sorted shared/UVM table (0 bytes in P/CellP)
      * with collective allocation votes before EVERY collective call so single-rank OOM never strands peers! */
     int n_tasks = 1;
@@ -4577,7 +4594,7 @@ static bool ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_
         c->mp_pe_prepared = 0;
         c->rec_pe_valid   = 0;
         for(int q = 0; q < 4; q++) {c->rec_pe_loc[q] = 0.0;}
-        c->mp_pe_open = c->mp_pe_ledger.begin(c->mp_pe_win, c->mp_pe_channels.data(), width, st) ? 1 : 0;
+        c->mp_pe_open = c->mp_pe_ledger_active().begin(c->mp_pe_win, c->mp_pe_channels.data(), width, st) ? 1 : 0;
         if(!c->mp_pe_open) {p3_loc = 0;}
     } catch(...) {
         p3_loc = 0;
@@ -4586,7 +4603,7 @@ static bool ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_
     MPI_Allreduce(&p3_loc, &p3_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!p3_all) {
         if(c->mp_pe_open) {
-            (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
+            (void)c->mp_pe_ledger_active().rollback(c->mp_pe_win);
             c->mp_pe_open = 0;
         }
         c->cc_keys_cnt = 0;
@@ -4607,14 +4624,14 @@ static void ss_mp_sum_crosscut_pe_ledger(MlSsLiveCtx *c, int64_t ti_cutoff, doub
     } else if(c && c->mp_pe_open && ti_cutoff > (int64_t)c->mp_pe_win.ticks.begin) {
         auto val_ok = [](const ml_boundary::Entry &, const double *, size_t, void *) noexcept -> bool { return true; };
         if(!c->mp_pe_prepared) {
-            if(c->mp_pe_ledger.prepare(c->mp_pe_win, val_ok, nullptr)) {c->mp_pe_prepared = 1;}
+            if(c->mp_pe_ledger_active().prepare(c->mp_pe_win, val_ok, nullptr)) {c->mp_pe_prepared = 1;}
         }
         if(c->mp_pe_prepared) {
-            const size_t n_rec = c->mp_pe_ledger.prepared_count();
+            const size_t n_rec = c->mp_pe_ledger_active().prepared_count();
             const ml_boundary::Tick cut_tick = (ml_boundary::Tick)std::max<int64_t>(0, ti_cutoff) + 1ULL;
             for(size_t ord = 0; ord < n_rec; ord++) {
                 const double *vals = nullptr;
-                const ml_boundary::Entry *e = c->mp_pe_ledger.prepared_entry(ord, vals);
+                const ml_boundary::Entry *e = c->mp_pe_ledger_active().prepared_entry(ord, vals);
                 if(!e || !vals) {continue;}
                 if(ml_boundary::classify_prefix(e->ticks, cut_tick) != ml_boundary::Prefix::Included) {continue;}
                 for(int q = 0; q < 4; q++) {loc_pe[q] += vals[q];}
@@ -4638,12 +4655,12 @@ static void ss_mp_close_crosscut_pe_ledger(MlSsLiveCtx *c, bool is_commit, int64
     auto pub_noop = [](const ml_boundary::Ledger &, void *) noexcept {};
     if(is_commit) {
         if(!c->mp_pe_prepared) {
-            if(c->mp_pe_ledger.prepare(c->mp_pe_win, val_ok, nullptr)) {c->mp_pe_prepared = 1;}
+            if(c->mp_pe_ledger_active().prepare(c->mp_pe_win, val_ok, nullptr)) {c->mp_pe_prepared = 1;}
         }
         if(c->mp_pe_prepared) {
-            (void)c->mp_pe_ledger.commit(c->mp_pe_win, pub_noop, nullptr);
+            (void)c->mp_pe_ledger_active().commit(c->mp_pe_win, pub_noop, nullptr);
         } else {
-            (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
+            (void)c->mp_pe_ledger_active().rollback(c->mp_pe_win);
         }
     } else {
         /* Recovery path: sum Included prefix locally BEFORE closing/rolling back so post-restore
@@ -4652,25 +4669,25 @@ static void ss_mp_close_crosscut_pe_ledger(MlSsLiveCtx *c, bool is_commit, int64
         c->rec_pe_valid = 0;
         if(ti_cutoff > (int64_t)c->mp_pe_win.ticks.begin) {
             if(!c->mp_pe_prepared) {
-                if(c->mp_pe_ledger.prepare(c->mp_pe_win, val_ok, nullptr)) {c->mp_pe_prepared = 1;}
+                if(c->mp_pe_ledger_active().prepare(c->mp_pe_win, val_ok, nullptr)) {c->mp_pe_prepared = 1;}
             }
             if(c->mp_pe_prepared) {
-                const size_t n_rec = c->mp_pe_ledger.prepared_count();
+                const size_t n_rec = c->mp_pe_ledger_active().prepared_count();
                 const ml_boundary::Tick cut_tick = (ml_boundary::Tick)std::max<int64_t>(0, ti_cutoff) + 1ULL;
                 for(size_t ord = 0; ord < n_rec; ord++) {
                     const double *vals = nullptr;
-                    const ml_boundary::Entry *e = c->mp_pe_ledger.prepared_entry(ord, vals);
+                    const ml_boundary::Entry *e = c->mp_pe_ledger_active().prepared_entry(ord, vals);
                     if(!e || !vals) {continue;}
                     if(ml_boundary::classify_prefix(e->ticks, cut_tick) != ml_boundary::Prefix::Included) {continue;}
                     for(int q = 0; q < 4; q++) {c->rec_pe_loc[q] += vals[q];}
                 }
                 c->rec_pe_valid = 1;
-                (void)c->mp_pe_ledger.commit(c->mp_pe_win, pub_noop, nullptr);
+                (void)c->mp_pe_ledger_active().commit(c->mp_pe_win, pub_noop, nullptr);
             } else {
-                (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
+                (void)c->mp_pe_ledger_active().rollback(c->mp_pe_win);
             }
         } else {
-            (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
+            (void)c->mp_pe_ledger_active().rollback(c->mp_pe_win);
         }
     }
     c->mp_pe_open     = 0;
@@ -6653,7 +6670,7 @@ void ml_superstep_harvest_metal_exchange(const int *touched, int n_touched)
         e.interior    = ki;
         /* Distinct exterior-face sentinel key satisfying Kind::Face (interior != exterior) */
         e.exterior    = MlParticleKey{ki.id ^ 0xFFFFFFFFFFFFFFFFULL, ki.id_child, ki.id_gen ^ 1ULL};
-        if(g_ss_ctx.mp_metal_ledger.append(g_ss_ctx.mp_metal_win, e, dy_vals, (size_t)NUM_METAL_SPECIES)) {
+        if(g_ss_ctx.mp_metal_ledger_active().append(g_ss_ctx.mp_metal_win, e, dy_vals, (size_t)NUM_METAL_SPECIES)) {
             g_ss_ctx.stat_metal_harvested++;
         } else {
             /* Ledger capacity exhausted: fail closed via collective Phase (b2) recovery! */
@@ -6729,7 +6746,7 @@ void ml_superstep_harvest_crosscut_hydro_flux(void)
     e.mechanism = 2u; /* MFM cross-cut pairwise momentum & total-energy flux */
     e.interior  = MlParticleKey{(uint64_t)(ThisTask + 1), 0ULL, 0ULL};
     e.exterior  = MlParticleKey{(uint64_t)(ThisTask + 1) ^ 0xFFFFFFFFFFFFFFFFULL, 0ULL, 1ULL};
-    if(g_ss_ctx.mp_pe_ledger.append(g_ss_ctx.mp_pe_win, e, pe, 4u)) {
+    if(g_ss_ctx.mp_pe_ledger_active().append(g_ss_ctx.mp_pe_win, e, pe, 4u)) {
         g_ss_ctx.stat_pe_harvested++;
     } else {
         g_ss_ctx.cross_cut_contact = 1;
@@ -6893,7 +6910,11 @@ void ml_superstep_intercept_core_wakeups(void)
         for(int i = 0; i < NumPart; i++) {
             auto it = wmap.find(make_particle_key(i));
             if(it != wmap.end()) {
-                if(it->second > (int)P[i].wakeup) {P[i].wakeup = it->second;}
+                if(it->second > 0) {
+                    if(it->second > (int)P[i].wakeup) {P[i].wakeup = (short int)it->second;}
+                } else if(it->second < 0 && P[i].wakeup == 0) {
+                    P[i].wakeup = (short int)it->second;
+                }
                 if(WakeupDirty) {WakeupDirty[i] = 1;}
                 NeedToWakeupParticles_local = 1;
                 NeedToWakeupParticles = 1;
@@ -9375,11 +9396,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         g_ss_ctx.active_window_region_id = -1;
         g_ss_ctx.window_is_warmup_cls = 0;
         if(g_ss_ctx.mp_metal_open) {
-            (void)g_ss_ctx.mp_metal_ledger.rollback(g_ss_ctx.mp_metal_win);
+            (void)g_ss_ctx.mp_metal_ledger_active().rollback(g_ss_ctx.mp_metal_win);
             g_ss_ctx.mp_metal_open = 0;
         }
         if(g_ss_ctx.mp_pe_open) {
-            (void)g_ss_ctx.mp_pe_ledger.rollback(g_ss_ctx.mp_pe_win);
+            (void)g_ss_ctx.mp_pe_ledger_active().rollback(g_ss_ctx.mp_pe_win);
             g_ss_ctx.mp_pe_open     = 0;
             g_ss_ctx.mp_pe_prepared = 0;
             g_ss_ctx.rec_pe_valid   = 0;

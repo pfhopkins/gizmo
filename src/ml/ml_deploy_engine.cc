@@ -477,17 +477,25 @@ static bool rollback_open_region_collective(MPI_Comm comm, MlDeployRegionState &
     const SteadyClock::time_point t0 = SteadyClock::now();
     bool ok_loc = true;
     if(r.adapter.restore_snapshot) {
-        if(!r.adapter.restore_snapshot(r.adapter.user_ctx,
-                                       r.local_keys.empty() ? nullptr : r.local_keys.data(),
-                                       (int)r.local_keys.size(),
-                                       r.snap_buf.empty() ? nullptr : r.snap_buf.data(),
-                                       r.snap_bytes, r.active_fg_exec)) {
+        try {
+            if(!r.adapter.restore_snapshot(r.adapter.user_ctx,
+                                           r.local_keys.empty() ? nullptr : r.local_keys.data(),
+                                           (int)r.local_keys.size(),
+                                           r.snap_buf.empty() ? nullptr : r.snap_buf.data(),
+                                           r.snap_bytes, r.active_fg_exec)) {
+                ok_loc = false;
+            }
+        } catch(...) {
             ok_loc = false;
         }
     }
     fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
     if(r.exterior_published && r.adapter.rollback_exterior_proposal) {
-        if(!r.adapter.rollback_exterior_proposal(r.adapter.user_ctx, r.active_fg_exec)) {
+        try {
+            if(!r.adapter.rollback_exterior_proposal(r.adapter.user_ctx, r.active_fg_exec)) {
+                ok_loc = false;
+            }
+        } catch(...) {
             ok_loc = false;
         }
     }
