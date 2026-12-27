@@ -306,6 +306,32 @@ static inline int cf_retire_stale_and_count_armed_face_slots(int &tot_keys_out)
     return n_act_p;
 }
 
+static inline void cf_update_face_ref_center(int r)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(r < 0 || r >= ML_CF_MAX_POCKETS) {return;}
+    CfFaceTrackSlot &fs = g_cf_face_slots[r];
+    if(!fs.armed || fs.keys.empty()) {return;}
+    /* Compute deterministic globally synchronized measurement reference center on EVERY rank
+     * (including Mode A ranks with zero local active rows!) before parallel-axis torque shift. */
+    if(g_cf_pockets[r].window_open) {
+        const double dt_el = std::max(0.0, (double)((int64_t)All.Ti_Current - g_cf_pockets[r].open_ti_beg) * All.Timebase_interval);
+        for(int d = 0; d < 3; d++) {
+            fs.xc_ref[d] = g_cf_pockets[r].meta.x_com[d] + g_cf_pockets[r].meta.v_com[d] * dt_el +
+                           0.5 * g_cf_pockets[r].meta.a_com[d] * dt_el * dt_el;
+        }
+    } else if(g_cf_pockets[r].pending_bndry_reconcile) {
+        const double dtr = g_cf_pockets[r].rec_bndry_dt;
+        for(int d = 0; d < 3; d++) {
+            fs.xc_ref[d] = g_cf_pockets[r].rec_bndry_meta.x_com[d] + g_cf_pockets[r].rec_bndry_meta.v_com[d] * dtr +
+                           0.5 * g_cf_pockets[r].rec_bndry_meta.a_com[d] * dtr * dtr;
+        }
+    }
+#else
+    (void)r;
+#endif
+}
+
 static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
 {
     v.cf_keys      = nullptr;
@@ -346,20 +372,7 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfFaceTrackSlot &fs = g_cf_face_slots[r];
         if(!fs.armed || fs.keys.empty()) {continue;}
-        /* Update measurement reference center smoothly for open pockets drifting to closing t_1 */
-        if(g_cf_pockets[r].window_open) {
-            const double dt_el = std::max(0.0, (double)((int64_t)All.Ti_Current - g_cf_pockets[r].open_ti_beg) * All.Timebase_interval);
-            for(int d = 0; d < 3; d++) {
-                fs.xc_ref[d] = g_cf_pockets[r].meta.x_com[d] + g_cf_pockets[r].meta.v_com[d] * dt_el +
-                               0.5 * g_cf_pockets[r].meta.a_com[d] * dt_el * dt_el;
-            }
-        } else if(g_cf_pockets[r].pending_bndry_reconcile) {
-            const double dtr = g_cf_pockets[r].rec_bndry_dt;
-            for(int d = 0; d < 3; d++) {
-                fs.xc_ref[d] = g_cf_pockets[r].rec_bndry_meta.x_com[d] + g_cf_pockets[r].rec_bndry_meta.v_com[d] * dtr +
-                               0.5 * g_cf_pockets[r].rec_bndry_meta.a_com[d] * dtr * dtr;
-            }
-        }
+        cf_update_face_ref_center(r);
         g_cf_face_slot_map[p_out] = r;
         g_cf_face_off_uvm[p_out]  = koff;
         for(const auto &mk : fs.keys) {
@@ -433,6 +446,9 @@ static inline void cf_harvest_crosscut_face_flux(void)
             fs.ti_measured = -1;
             continue;
         }
+        /* Synchronize fs.xc_ref on ALL ranks (including Mode A zero-row ranks that skipped populate)
+         * so parallel-axis torque shifts are bit-identical across every rank! */
+        cf_update_face_ref_center(r);
         fs.ti_measured = (int64_t)All.Ti_Current;
         for(int d = 0; d < 3; d++) {
             fs.F_face[d]   = glob_ft[r * 6 + d];
@@ -1007,6 +1023,8 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
     ms.mass          = (double)P[i].Mass;
     ms.h             = std::max(1.0e-12, (double)P[i].Get_Particle_Size());
     ms.h_kernel      = (P[i].Type == 0) ? std::max(0.0, (double)P[i].KernelRadius) : 0.0;
+    ms.h_kern_min    = (P[i].Type == 0) ? std::max(0.0, (double)All.MinKernelRadius) : 0.0;
+    ms.h_kern_max    = (P[i].Type == 0) ? std::max(0.0, (double)All.MaxKernelRadius) : 0.0;
     ms.h_soft_floor  = std::max(0.0, (double)All.ForceSoftening[P[i].Type]);
     ms.eps_grav      = std::max(1.0e-12, (double)ForceSoftening_KernelRadius(i) / 2.8);
     ms.ptype         = (int)P[i].Type;
@@ -1208,7 +1226,9 @@ static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, 
             const double h_old = (open_st_opt && open_st_opt->h_kernel > 0.0)
                                      ? open_st_opt->h_kernel : (double)P[i].KernelRadius;
             if(std::isfinite(h_old) && h_old > 0.0) {
-                P[i].KernelRadius = (MyFloat)ml_cf_evolved_kernel_radius(h_old, rho_old, rho_new);
+                const double h_lo = open_st_opt ? open_st_opt->h_kern_min : std::max(0.0, (double)All.MinKernelRadius);
+                const double h_hi = open_st_opt ? open_st_opt->h_kern_max : std::max(0.0, (double)All.MaxKernelRadius);
+                P[i].KernelRadius = (MyFloat)ml_cf_evolved_kernel_radius(h_old, rho_old, rho_new, h_lo, h_hi);
             }
         }
 #ifdef COOLING
@@ -2770,10 +2790,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     defined(COOL_MOLECFRAC_NONEQM) || defined(EOS_ENFORCE_ADIABAT) || defined(EOS_MHD_CORE_BAROTROPIC) || \
     defined(HYDRO_GENERATE_TARGET_MESH) || defined(TWO_TEMPERATURE_PLASMA) || \
     defined(GIZMO_TRACK_ELECTRON_STATE) || defined(MHD_BATTERY_MECHANISMS) || \
-    defined(EOS_TABULATED) || defined(EOS_DAMAGE_POROSITY) || defined(EOS_ELASTIC_MELT)
+    defined(EOS_TABULATED) || defined(EOS_DAMAGE_POROSITY) || defined(EOS_ELASTIC_MELT) || \
+    defined(KERNEL_CRK_FACES)
         /* Keep gas cohorts on native stepping when Volume_ExplicitInt/Density_ExplicitInt is authoritative
          * in kick_functions.h:745, when COOL_MOLECFRAC_NONEQM/TWO_TEMPERATURE_PLASMA/GIZMO_TRACK_ELECTRON_STATE
          * evolves auxiliary thermal/electron/chemistry state during native cooling (cooling.cc:2565,2862),
+         * when KERNEL_CRK_FACES uses reproducing-kernel tensor face corrections (compute_finitevol_faces_functions.h:113),
          * or when non-ideal/target EOS macros overwrite InternalEnergy at commit (eos_functions.h:1337,1421). */
         if(glob_cnts[1] > 0) {continue;}
 #endif
@@ -3257,7 +3279,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     if(!loc_states[k].is_gas) {continue;}
                     if(h_max_lim > 0.0) {
                         const double h_end = ml_cf_evolved_kernel_radius(
-                            loc_states[k].h_kernel, loc_states[k].rho, pc.proposed_out[k].rho1);
+                            loc_states[k].h_kernel, loc_states[k].rho, pc.proposed_out[k].rho1,
+                            loc_states[k].h_kern_min, loc_states[k].h_kern_max);
                         if(!std::isfinite(h_end) || h_end >= h_max_lim) {hm_loc = 1; break;}
                     }
 #if defined(COOLING) && defined(GALSF_EFFECTIVE_EQS)
@@ -3995,7 +4018,8 @@ static void cf_close_due_windows(void)
                 double hi = std::max(0.0, (double)P[i].KernelRadius);
                 if(k < pc.proposed_out.size() && std::isfinite(pc.proposed_out[k].rho1) && pc.proposed_out[k].rho1 > 1.0e-30) {
                     const double h_comm = ml_cf_evolved_kernel_radius(
-                        pc.open_states[k].h_kernel, pc.open_states[k].rho, pc.proposed_out[k].rho1);
+                        pc.open_states[k].h_kernel, pc.open_states[k].rho, pc.proposed_out[k].rho1,
+                        pc.open_states[k].h_kern_min, pc.open_states[k].h_kern_max);
                     if(std::isfinite(h_comm) && h_comm > hi) {hi = h_comm;}
                 }
                 if(ri > loc_ienv[0]) {loc_ienv[0] = ri;}
@@ -4291,7 +4315,9 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
                                  (std::fabs(dE_rec) <= 1.0e-14 * E_pock ||
                                   (u_slack > 1.0e-30 && (u_slack + dE_rec) > 0.0 &&
                                    std::fabs(dE_rec) <= 0.15 * E_pock));
-        if(!energy_fits) {
+        int fits_loc = energy_fits ? 1 : 0, fits_all = 0;
+        MPI_Allreduce(&fits_loc, &fits_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!fits_all) {
             /* NEVER clip or drop an energy imbalance! Roll back to opening state, recover via 2x
              * Mode 2 KDK, and refresh native gravity + hydro BEFORE closing kick (fail-closed if
              * even the recovered endpoint cannot close within the bounded trapezoidal energy gate). */

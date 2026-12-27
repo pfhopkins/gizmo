@@ -1276,7 +1276,7 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                         const double xi = d_pos(i, 0), yi = d_pos(i, 1), zi = d_pos(i, 2);
                         const double hi_sup0 = (mi.h_kernel > 0.0) ? mi.h_kernel : (2.0 * ml_cf_fmax(1.0e-6, mi.h));
                         const double h_sup_i = subtract_to_ext ? hi_sup0
-                                             : ml_cf_evolved_kernel_radius(hi_sup0, mi.rho, d_rho(i));
+                                             : ml_cf_evolved_kernel_radius(hi_sup0, mi.rho, d_rho(i), mi.h_kern_min, mi.h_kern_max);
                         const double h2_i = h_sup_i * h_sup_i;
                         KdkPairAcc ea{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, 0.0, 0.0};
                         /* Reuse KdkPairAcc's 6 slots [ag[0..2], ap[0..2]] to reduce symmetric E_i[0..5] */

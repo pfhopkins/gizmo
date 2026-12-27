@@ -65,6 +65,8 @@ struct MlCfMemberState {
     double u         = 0.0;
     double h             = 0.0;
     double h_kernel      = 0.0; /* raw P[i].KernelRadius for gas (used with h_soft_floor for endpoint AGS softening) */
+    double h_kern_min    = 0.0; /* native All.MinKernelRadius lower bound for gas */
+    double h_kern_max    = 0.0; /* native All.MaxKernelRadius upper bound for gas */
     double h_soft_floor  = 0.0; /* native All.ForceSoftening[ptype] softening kernel floor */
     double eps_grav      = 0.0; /* Plummer-equivalent gravity softening; <=0 falls back to h in kernels (cf_build_member_state sets ForceSoftening_KernelRadius/2.8) */
     double dtu_hyd       = 0.0; /* per-cell hydro thermal rate (entropy-switched when ENERGY_ENTROPY_SWITCH_IS_ACTIVE) */
@@ -103,12 +105,16 @@ static KOKKOS_INLINE_FUNCTION double ml_cf_com_bndry_power_rate(const MlCfMember
 }
 
 /* Shared endpoint gas KernelRadius update (SSOT between commit and gravitational work gate). */
-static KOKKOS_INLINE_FUNCTION double ml_cf_evolved_kernel_radius(double h0, double rho0, double rho1)
+static KOKKOS_INLINE_FUNCTION double ml_cf_evolved_kernel_radius(double h0, double rho0, double rho1,
+                                                                 double h_min = 0.0, double h_max = 0.0)
 {
     if(!(h0 > 0.0) || !(rho0 > 1.0e-30) || !(rho1 > 1.0e-30)) {return h0;}
     const double s  = cbrt(rho0 / rho1);
     const double sc = (s < 0.5) ? 0.5 : ((s > 2.0) ? 2.0 : s);
-    return h0 * sc;
+    double h1 = h0 * sc;
+    if(h_min > 0.0 && h1 < h_min) {h1 = h_min;}
+    if(h_max > 0.0 && h1 > h_max) {h1 = h_max;}
+    return h1;
 }
 
 /* Shared endpoint gravitational softening kernel radius AND native per-member AGS zeta floor rule
@@ -125,7 +131,7 @@ static KOKKOS_INLINE_FUNCTION void ml_cf_evolved_grav_soft_and_zeta(const MlCfMe
     const double flr = (m.h_soft_floor > 0.0) ? m.h_soft_floor : 0.0;
     if(m.is_gas && m.ags_zeta_mask != 0 && rho_now > 1.0e-30 && m.rho > 1.0e-30) {
         const double hk0 = (m.h_kernel > 0.0) ? m.h_kernel : hg0;
-        const double hk1 = ml_cf_evolved_kernel_radius(hk0, m.rho, rho_now);
+        const double hk1 = ml_cf_evolved_kernel_radius(hk0, m.rho, rho_now, m.h_kern_min, m.h_kern_max);
         if(hk1 > flr) {
             hg_out   = hk1;
             zeta_out = m.ags_zeta;
