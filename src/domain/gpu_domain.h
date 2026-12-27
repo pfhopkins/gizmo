@@ -4,6 +4,7 @@
 #define GIZMO_GPU_DOMAIN_H
 
 constexpr int GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES = 256 * 1024 * 1024;
+constexpr int DOMAIN_MAX_SUBCYCLE_BANDS = 4;
 
 /* Generate resident keys, with explicit publication for a host consumer. */
 int gpu_domain_build_keys(int n);
@@ -16,6 +17,9 @@ struct GpuDomainCostTotals {
     double sums[5];
     double extra_all;
     double subcycle_total;
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)
+    double subcycle_raw_by_bin[TIMEBINS];
+#endif
     int    ntype[6];
 };
 int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_mask,
@@ -35,10 +39,13 @@ struct GpuDomainSumCostParams {
     double stellar_prior_scale;
     double subcycle_norm_factor;
     int subcycle_ref_bin;
+    int n_sub_bands;
+    const signed char *sub_band_for_bin;
+    int add_subcycle_to_work;
     int ntb;
     const int *last_k_for_bin;
 };
-int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int has_subcycle);
+int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int n_sub_bands);
 int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
                               float *local_work_out, float *local_work_gas_out,
                               float *local_work_sub_out, int *local_count_out,
