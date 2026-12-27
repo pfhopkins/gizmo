@@ -1369,20 +1369,29 @@ MlDeployPollOutcome ml_deploy_poll_interrupt_or_commit(MPI_Comm comm, int region
 
     if(mn[4] == 1ULL) {
         const double saved_ms = r.agreed_saved_est_ms;
-        const bool ok_app = r.adapter.apply_scratch(
-            r.adapter.user_ctx,
-            r.local_keys.empty() ? nullptr : r.local_keys.data(),
-            (int)r.local_keys.size(),
-            r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
-            r.scratch_bytes, r.active_fg_exec);
-        fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
-        bool ok_ext = true;
-        if(ok_app && r.policy.exterior_mode == ML_EXTERIOR_STAGED && r.adapter.apply_exterior_commit) {
-            ok_ext = r.adapter.apply_exterior_commit(
+        bool ok_app = false;
+        try {
+            ok_app = r.adapter.apply_scratch(
                 r.adapter.user_ctx,
+                r.local_keys.empty() ? nullptr : r.local_keys.data(),
+                (int)r.local_keys.size(),
                 r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
                 r.scratch_bytes, r.active_fg_exec);
             fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+        } catch(...) {
+            ok_app = false;
+        }
+        bool ok_ext = true;
+        if(ok_app && r.policy.exterior_mode == ML_EXTERIOR_STAGED && r.adapter.apply_exterior_commit) {
+            try {
+                ok_ext = r.adapter.apply_exterior_commit(
+                    r.adapter.user_ctx,
+                    r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
+                    r.scratch_bytes, r.active_fg_exec);
+                fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+            } catch(...) {
+                ok_ext = false;
+            }
         }
         int ok_i = (ok_app && ok_ext) ? 1 : 0, ok_all = 0;
         MPI_Allreduce(&ok_i, &ok_all, 1, MPI_INT, MPI_LAND, comm);

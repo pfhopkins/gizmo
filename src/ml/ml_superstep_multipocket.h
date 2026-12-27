@@ -201,7 +201,19 @@ static std::vector<CfCohortBudget> g_cf_cohort_budgets;
 static uint64_t                    g_cf_next_budget_id = 1ULL;
 
 static CfPocketCtx g_cf_pockets[ML_CF_MAX_POCKETS];
-static int         g_cf_open_count           = 0;
+static int         g_cf_open_count              = 0;
+#ifndef GIZMO_ML_STANDALONE_TEST
+static int         g_cf_retained_closing_global = 0;
+static bool        cf_has_any_post_decomp_suppression_global(MPI_Comm comm);
+static inline void cf_refresh_retained_closing_global(MPI_Comm comm)
+{
+    g_cf_retained_closing_global = cf_has_any_post_decomp_suppression_global(comm) ? 1 : 0;
+}
+static inline bool cf_has_retained_closing_state_global(void)
+{
+    return g_cf_retained_closing_global != 0;
+}
+#endif
 static int         g_cf_max_concurrent       = 0;
 static int         g_cf_density_rerun_needed = 0;
 static int         g_cf_grav_rerun_needed    = 0;
@@ -1835,6 +1847,7 @@ static void cf_arm_post_advance_suppression(CfPocketCtx &pc, bool arm_closing, b
             }
         }
         pc.has_closing_supp = 1;
+        g_cf_retained_closing_global = 1;
     }
 #if defined(COOLING) && !defined(RADTRANSFER)
     if(arm_cooling && pc.meta.has_gas) {
@@ -1851,6 +1864,7 @@ static void cf_arm_post_advance_suppression(CfPocketCtx &pc, bool arm_closing, b
             }
         }
         pc.has_cooling_supp = 1;
+        g_cf_retained_closing_global = 1;
     }
 #else
     (void)arm_cooling;
@@ -3522,12 +3536,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #endif
         if(pm.has_gas) {
 #if defined(RADTRANSFER) || defined(COOL_DISK_BETA) || defined(TURB_DIFF_METALS) || \
+    defined(COOL_MOLECFRAC_NONEQM) || \
     defined(KERNEL_CRK_FACES) || defined(HYDRO_REGULAR_GRID) || \
     defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || \
     defined(HYDRO_LLOYD_STEERING_CHI)
             /* Core-flow gas pockets are declined when RADTRANSFER, COOL_DISK_BETA, TURB_DIFF_METALS,
-             * or unsupported gas-hydro extensions are enabled (collisionless N-body pockets remain
-             * supported; the primary pocket handles FIRE-3 RT, beta cooling, and pairwise metal diffusion). */
+             * COOL_MOLECFRAC_NONEQM (variable molecular EOS), or unsupported gas-hydro extensions are
+             * enabled (collisionless N-body pockets remain supported; Primary handles FIRE-3 RT,
+             * beta cooling, and pairwise metal diffusion; CoreFlow gas+RT/H2 tracked for Stage 4.6). */
             continue;
 #else
             ml_ss_mp::Stage41ConfigFlags cf_gas_s41 = ml_ss_mp::stage41_compile_flags();
@@ -4418,6 +4434,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         pc.has_opening_supp = 1;
         pc.has_cooling_supp = arm_cool_supp ? 1 : 0;
+        if(arm_cool_supp) {g_cf_retained_closing_global = 1;}
         pc.stat_windows++;
         pc.stat_promoted += (uint64_t)loc_idx.size();
         const int jbins = b_cut - glob_min_in;
@@ -5124,6 +5141,7 @@ static void cf_close_due_windows(void)
             if(need_close_bndry) {
                 /* Install pre-staged closing reconciliation (100% noexcept & allocation-free!). */
                 cf_install_closing_bndry_reconcile(pc, pc.open_dt_phys, comm_alpha, comm_bidx, close_bndry_prep);
+                g_cf_retained_closing_global = 1;
             } else {
                 cf_charge_cohort_budget_once(comm_bidx, comm_alpha);
             }
@@ -5142,6 +5160,7 @@ static void cf_close_due_windows(void)
         }
 #endif
     }
+    cf_refresh_retained_closing_global(MPI_COMM_WORLD);
 }
 
 /* Exact trapezoidal cross-boundary MFM momentum & energy reconciliation at closing tick t_1
@@ -5487,6 +5506,7 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             cf_disarm_face_track(r);
         }
     }
+    if(g_cf_retained_closing_global) {cf_refresh_retained_closing_global(MPI_COMM_WORLD);}
     return false;
 }
 
@@ -6255,6 +6275,7 @@ static inline void cf_clear_closing_supp(void)
         pc.closing_supp_idx.clear();
         pc.closing_supp_keys.clear();
     }
+    if(g_cf_retained_closing_global) {cf_refresh_retained_closing_global(MPI_COMM_WORLD);}
 }
 
 static inline void cf_clear_cooling_supp(void)
@@ -6270,6 +6291,7 @@ static inline void cf_clear_cooling_supp(void)
             pc.cooling_supp_keys.clear();
         }
     }
+    if(g_cf_retained_closing_global) {cf_refresh_retained_closing_global(MPI_COMM_WORLD);}
 }
 
 static bool cf_has_any_post_decomp_suppression_global(MPI_Comm comm)
@@ -6487,6 +6509,7 @@ static inline bool cf_is_cooling_suppressed(int)        {return false;}
 static inline void cf_clear_opening_supp(void)          {}
 static inline void cf_clear_closing_supp(void)          {}
 static inline void cf_clear_cooling_supp(void)          {}
+static inline bool cf_has_retained_closing_state_global(void) {return false;}
 #endif /* !GIZMO_ML_STANDALONE_TEST */
 
 /* ============================================================================

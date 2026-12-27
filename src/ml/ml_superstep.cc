@@ -2510,12 +2510,38 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     MlSsLiveCtx *c = static_cast<MlSsLiveCtx *>(vctx);
     if(scratch_bytes != (size_t)n_local * sizeof(MlSsMemberProp)) {return false;}
     const MlSsMemberProp *src = static_cast<const MlSsMemberProp *>(scratch_buf);
-    if((int)c->is_closing_suppressed.size() < NumPart) {c->is_closing_suppressed.assign((size_t)NumPart, 0u);}
-    else {std::fill(c->is_closing_suppressed.begin(), c->is_closing_suppressed.end(), 0u);}
-    if((int)c->is_inflight.size() < NumPart) {c->is_inflight.assign((size_t)NumPart, 0u);}
-    c->closing_keys_local.assign(keys, keys + n_local);
-    c->closing_idx_local.clear();
-    c->closing_idx_local.reserve((size_t)n_local);
+  try {
+    /* Read-only key verification & full pre-allocation of ALL endpoint storage BEFORE mutating
+     * any particle P[i] / CellP[i] so a single-rank OOM fails cleanly into Engine 2's fatal vote! */
+    for(int k = 0; k < n_local; k++) {
+        const int i = src[k].p_idx;
+        if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
+    }
+    const size_t n_part_u = (NumPart > 0) ? (size_t)NumPart : 0u;
+    const size_t n_loc_u  = (n_local > 0) ? (size_t)n_local : 0u;
+    std::vector<uint8_t>       closing_supp_tmp(n_part_u, 0u);
+    std::vector<MlParticleKey> closing_keys_tmp(keys, keys + n_loc_u);
+    std::vector<int>           closing_idx_tmp;
+    closing_idx_tmp.reserve(n_loc_u);
+    std::vector<uint8_t>       cooling_supp_tmp;
+    std::vector<MlParticleKey> cooling_keys_tmp;
+    std::vector<int>           cooling_idx_tmp;
+    std::vector<int>           committed_gas_idx;
+    if(c->window_has_gas) {
+        cooling_supp_tmp.assign(n_part_u, 0u);
+        cooling_keys_tmp.reserve(n_loc_u);
+        cooling_idx_tmp.reserve(n_loc_u);
+        committed_gas_idx.reserve(n_loc_u);
+    }
+    if(c->is_inflight.size() < n_part_u) {c->is_inflight.resize(n_part_u, 0u);}
+    c->is_closing_suppressed.swap(closing_supp_tmp);
+    c->closing_keys_local.swap(closing_keys_tmp);
+    c->closing_idx_local.swap(closing_idx_tmp);
+    if(c->window_has_gas) {
+        c->is_cooling_suppressed.swap(cooling_supp_tmp);
+        c->cooling_keys_local.swap(cooling_keys_tmp);
+        c->cooling_idx_local.swap(cooling_idx_tmp);
+    }
 
     /* Mode B atomic E2 commit at t_1 (still fenced inside Engine 2 until BOTH opening/intermediate
      * AND closing reciprocal impulses have been folded into core (x1, v1)!). */
@@ -2536,19 +2562,9 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
         c->ledger.consumed = 1;
     }
 
-    if(c->window_has_gas) {
-        if((int)c->is_cooling_suppressed.size() < NumPart) {c->is_cooling_suppressed.assign((size_t)NumPart, 0u);}
-        else {std::fill(c->is_cooling_suppressed.begin(), c->is_cooling_suppressed.end(), 0u);}
-        c->cooling_keys_local.clear();
-        c->cooling_idx_local.clear();
-    }
-
     const bool use_proj = (c->open_props_projected != 0 && (int)c->open_props_local.size() == n_local);
-    std::vector<int> committed_gas_idx;
-    if(c->window_has_gas) {committed_gas_idx.reserve((size_t)n_local);}
     for(int k = 0; k < n_local; k++) {
         const int i = src[k].p_idx;
-        if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
         for(int d = 0; d < 3; d++) {
             P[i].Pos[d] = src[k].x1[d] + dx_rec[d];
             P[i].Vel[d] = use_proj ? c->open_props_local[(size_t)k].v1[d] : (src[k].v1[d] + dv_rec[d]);
@@ -2660,6 +2676,9 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     c->active_window_region_id = -1;
     c->window_is_warmup_cls    = 0;
     return true;
+  } catch(...) {
+    return false;
+  }
 }
 
 static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_local,
@@ -6451,7 +6470,8 @@ bool ml_superstep_skip_rearrange_in_gravtree(void)
 {
     return (g_ss_ctx.skip_gravtree_rearrange != 0) || (g_ss_modeb_active != 0) ||
            (g_ss_ctx.window_open != 0) || (g_ss_ctx.pending_modeb_e2_close != 0) ||
-           (ml_ss_mp_coord::g_cf_open_count > 0);
+           (ml_ss_mp_coord::g_cf_open_count > 0) ||
+           ml_ss_mp_coord::cf_has_retained_closing_state_global();
 }
 
 bool ml_superstep_force_fresh_grav_walk(void)
@@ -6813,23 +6833,13 @@ void ml_superstep_intercept_core_wakeups(void)
     MPI_Allreduce(&loc_core_wk, &glob_core_wk, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     if(!glob_core_wk) {return;}
 
-    /* Stage recovery cohort keys, NumPart mask, and wakeup replay map BEFORE clearing live wakeup
-     * flags so ANY allocation failure takes a collective controlled stop with original flags intact! */
+    /* Stage sorted recovery cohort keys (O(M_local), zero NumPart allocation or scan!) BEFORE
+     * clearing live wakeup flags so ANY allocation failure stops cleanly with original flags intact! */
     std::vector<MlParticleKey> wk_cohort;
-    std::vector<uint8_t> wk_cohort_mask;
-    std::unordered_map<MlParticleKey, int, MlParticleKeyHash> wmap;
     int coh_loc = 1;
     try {
         wk_cohort = g_ss_ctx.member_keys;
         std::sort(wk_cohort.begin(), wk_cohort.end(), ml_ss_key_less);
-        wk_cohort_mask.assign((size_t)std::max(0, NumPart), 0u);
-        if(!woken_local.empty()) {
-            wmap.reserve(woken_local.size() * 2u + 8u);
-            for(const WokenMember &wm : woken_local) {
-                auto it = wmap.find(wm.key);
-                if(it == wmap.end() || wm.flag > it->second) {wmap[wm.key] = wm.flag;}
-            }
-        }
     } catch(...) {
         coh_loc = 0;
     }
@@ -6880,21 +6890,11 @@ void ml_superstep_intercept_core_wakeups(void)
         gizmo_exit_bad_stop_if_requested("ml_superstep:wk_recovery");
         return;
     }
-    /* Install pre-staged recovery cohort keys & mask with ZERO allocations after rollback! */
+    /* Install pre-staged sorted recovery cohort keys in O(1) (zero NumPart allocation or scan;
+     * membership queries use O(log M_local) binary_search until any domain-decomp remap)! */
     g_ss_ctx.recovery_cohort_keys.swap(wk_cohort);
-    g_ss_ctx.recovery_cohort_mask.swap(wk_cohort_mask);
-    std::fill(g_ss_ctx.recovery_cohort_mask.begin(), g_ss_ctx.recovery_cohort_mask.end(), 0u);
+    g_ss_ctx.recovery_cohort_mask.clear();
     g_ss_ctx.recovery_cohort_active = 1;
-    {
-        const int n_lim = std::min(NumPart, (int)g_ss_ctx.recovery_cohort_mask.size());
-        for(int i = 0; i < n_lim; i++) {
-            const MlParticleKey ki = make_particle_key(i);
-            if(std::binary_search(g_ss_ctx.recovery_cohort_keys.begin(),
-                                  g_ss_ctx.recovery_cohort_keys.end(), ki, ml_ss_key_less)) {
-                g_ss_ctx.recovery_cohort_mask[(size_t)i] = 1u;
-            }
-        }
-    }
     if(was_gas_wk && g_ss_ctx.rec_dt_el > 0.0) {
         if(!ss_project_recovered_state_collective(was_mb_wk)) {
             gizmo_request_controlled_stop(7897, "ml_superstep: wakeup recovery conservation projection failed",
@@ -6905,21 +6905,20 @@ void ml_superstep_intercept_core_wakeups(void)
         }
     }
     ml_superstep_clear_closing_suppression();
-    /* Restore native wakeup flags from the pre-staged lookup map (zero post-clear allocations!) */
-    if(!wmap.empty()) {
-        for(int i = 0; i < NumPart; i++) {
-            auto it = wmap.find(make_particle_key(i));
-            if(it != wmap.end()) {
-                if(it->second > 0) {
-                    if(it->second > (int)P[i].wakeup) {P[i].wakeup = (short int)it->second;}
-                } else if(it->second < 0 && P[i].wakeup == 0) {
-                    P[i].wakeup = (short int)it->second;
-                }
-                if(WakeupDirty) {WakeupDirty[i] = 1;}
-                NeedToWakeupParticles_local = 1;
-                NeedToWakeupParticles = 1;
-            }
+    /* Restore native wakeup flags strictly on the O(M_local) validated woken member indices
+     * (in-place rollback never permutes P[] indices; zero NumPart scan or allocation)! */
+    for(size_t q = 0; q < woken_local.size() && q < woken_idx.size(); q++) {
+        const int i = woken_idx[q];
+        if(i < 0 || i >= NumPart || make_particle_key(i) != woken_local[q].key) {continue;}
+        const int fl = woken_local[q].flag;
+        if(fl > 0) {
+            if(fl > (int)P[i].wakeup) {P[i].wakeup = (short int)fl;}
+        } else if(fl < 0 && P[i].wakeup == 0) {
+            P[i].wakeup = (short int)fl;
         }
+        if(WakeupDirty) {WakeupDirty[i] = 1;}
+        NeedToWakeupParticles_local = 1;
+        NeedToWakeupParticles = 1;
     }
     wakeup_sidecar_invalidate();
     gpu_particles_arena_invalidate();
@@ -7106,8 +7105,13 @@ static ml_ss_mp::CertResult ss_eval_layer_b_separation(bool is_post_density, boo
 
     auto is_member_i = [&](int idx) -> bool {
         if(idx < 0 || idx >= NumPart) {return false;}
-        if(g_ss_ctx.recovery_cohort_active && idx < (int)g_ss_ctx.recovery_cohort_mask.size()) {
-            return g_ss_ctx.recovery_cohort_mask[(size_t)idx] != 0u;
+        if(g_ss_ctx.recovery_cohort_active) {
+            if(idx < (int)g_ss_ctx.recovery_cohort_mask.size()) {
+                return g_ss_ctx.recovery_cohort_mask[(size_t)idx] != 0u;
+            }
+            return std::binary_search(g_ss_ctx.recovery_cohort_keys.begin(),
+                                      g_ss_ctx.recovery_cohort_keys.end(),
+                                      make_particle_key(idx), ml_ss_key_less);
         }
         if(g_ss_modeb_active && idx < (int)g_ss_ctx.source_mask_host.size()) {
             return g_ss_ctx.source_mask_host[(size_t)idx] != 0u;
