@@ -255,6 +255,7 @@ bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t 
                                        const MlCfMemberState *loc_members, int n_loc);
 
 bool ml_op_core_flow_has_active_calibration(int pocket_slot, int64_t *ti_target_out = nullptr);
+const std::vector<MlCfMemberState> *ml_op_core_flow_get_cal_open_all(int pocket_slot);
 bool ml_op_core_flow_is_training_inflight(MPI_Comm comm, int pocket_slot);
 
 bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,

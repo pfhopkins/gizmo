@@ -2033,19 +2033,25 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #if defined(COOLING) && !defined(RADTRANSFER)
             if(pc.meta.has_gas && dt_actual > 0.0) {
                 const double v_sc_cal = cf_compute_v_scale_collective(pc.cal_open_states, pc.meta);
+                /* Resolve opening states from the bounded global opening snapshot already gathered
+                 * in ml_op_core_flow_begin_calibration() so migrated gas cells keep their exact
+                 * opening state and cooling baseline across MPI ranks (100% migration-invariant!). */
+                const std::vector<MlCfMemberState> *open_all_ptr = ml_op_core_flow_get_cal_open_all(r);
+                const std::vector<MlCfMemberState> &open_src = (open_all_ptr && !open_all_ptr->empty())
+                                                                   ? *open_all_ptr : pc.cal_open_states;
                 struct KHash {
                     size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
                 };
                 std::unordered_map<MlParticleKey, size_t, KHash> open_map;
-                open_map.reserve(pc.cal_open_states.size() * 2u + 8u);
-                for(size_t k = 0; k < pc.cal_open_states.size(); k++) {open_map[pc.cal_open_states[k].key] = k;}
+                open_map.reserve(open_src.size() * 2u + 8u);
+                for(size_t k = 0; k < open_src.size(); k++) {open_map[open_src[k].key] = k;}
                 std::vector<int> g_pos, g_idx;
                 std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
                 for(size_t k = 0; k < end_loc.size(); k++) {
                     if(!end_loc[k].is_gas) {continue;}
                     auto it = open_map.find(end_loc[k].key);
                     if(it == open_map.end()) {continue;}
-                    const MlCfMemberState &s0 = pc.cal_open_states[it->second];
+                    const MlCfMemberState &s0 = open_src[it->second];
                     const double dtk_k = ml_cf_eval_dt_kick(s0, v_sc_cal, dt_actual);
                     g_pos.push_back((int)k);
                     g_idx.push_back(end_pidx[k]);
@@ -2388,17 +2394,27 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
            (mode == 1 && glob_cnts[1] > 0 && glob_cnts[1] < 32)) {
             continue;
         }
-        /* Unit-clock invariant & MaxKernelRadius limiter veto (hydro_toplevel.cc:259 zeroes
-         * DtInternalEnergy when KernelRadius >= 0.99*All.MaxKernelRadius, breaking MFM boundary
-         * energy telescoping): veto collectively if any member has dilation != 1.0 or hits MaxKernelRadius. */
+        /* Unit-clock invariant, MaxKernelRadius limiter veto (hydro_toplevel.cc:259), and native
+         * cooling eligibility guard (cooling.cc:1231-1244: GALSF_EFFECTIVE_EQS star-forming gas
+         * and GALSF_FB_TURNOFF_COOLING supernova-delayed gas skip native cooling): decline affected
+         * cohorts collectively so CoreFlow never cools cells whose native cooling is disabled! */
         {
             const double h_max_lim = (All.MaxKernelRadius > 0.0) ? (0.99 * (double)All.MaxKernelRadius) : 0.0;
             int loc_dil_bad = 0, glob_dil_bad = 0;
             for(int idx : loc_idx) {
                 const double dil_c = timestep_dilation_factor(idx, P);
                 if(std::fabs(dil_c - 1.0) > 1.0e-12 || !std::isfinite(dil_c)) {loc_dil_bad = 1; break;}
-                if(P[idx].Type == 0 && h_max_lim > 0.0 && (double)P[idx].KernelRadius >= h_max_lim) {
-                    loc_dil_bad = 1; break;
+                if(P[idx].Type == 0) {
+                    if(h_max_lim > 0.0 && (double)P[idx].KernelRadius >= h_max_lim) {loc_dil_bad = 1; break;}
+#if defined(COOLING) && defined(GALSF_EFFECTIVE_EQS)
+                    if(((double)CellP[idx].Density * All.cf_a3inv > All.PhysDensThresh) &&
+                       ((All.ComovingIntegrationOn == 0) || ((double)CellP[idx].Density >= All.OverDensThresh))) {
+                        loc_dil_bad = 1; break;
+                    }
+#endif
+#if defined(COOLING) && defined(GALSF_FB_TURNOFF_COOLING)
+                    if(CellP[idx].DelayTimeCoolingSNe > 0) {loc_dil_bad = 1; break;}
+#endif
                 }
             }
             MPI_Allreduce(&loc_dil_bad, &glob_dil_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
@@ -2805,14 +2821,22 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pm.has_gas ? loc_duc.data() : nullptr,
                 pc.proposed_out.data(), &ev_ms_try, &signed_a_try, &rel_de_try);
             bool end_hmax_hit = false;
-            if(ok_try && pm.has_gas && All.MaxKernelRadius > 0.0) {
-                const double h_max_lim = 0.99 * (double)All.MaxKernelRadius;
+            if(ok_try && pm.has_gas) {
+                const double h_max_lim = (All.MaxKernelRadius > 0.0) ? (0.99 * (double)All.MaxKernelRadius) : 0.0;
                 int hm_loc = 0, hm_any = 0;
                 for(size_t k = 0; k < loc_states.size(); k++) {
                     if(!loc_states[k].is_gas) {continue;}
-                    const double h_end = ml_cf_evolved_kernel_radius(
-                        loc_states[k].h_kernel, loc_states[k].rho, pc.proposed_out[k].rho1);
-                    if(!std::isfinite(h_end) || h_end >= h_max_lim) {hm_loc = 1; break;}
+                    if(h_max_lim > 0.0) {
+                        const double h_end = ml_cf_evolved_kernel_radius(
+                            loc_states[k].h_kernel, loc_states[k].rho, pc.proposed_out[k].rho1);
+                        if(!std::isfinite(h_end) || h_end >= h_max_lim) {hm_loc = 1; break;}
+                    }
+#if defined(COOLING) && defined(GALSF_EFFECTIVE_EQS)
+                    if((pc.proposed_out[k].rho1 * All.cf_a3inv > All.PhysDensThresh) &&
+                       ((All.ComovingIntegrationOn == 0) || (pc.proposed_out[k].rho1 >= All.OverDensThresh))) {
+                        hm_loc = 1; break;
+                    }
+#endif
                 }
                 MPI_Allreduce(&hm_loc, &hm_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
                 end_hmax_hit = (hm_any != 0);

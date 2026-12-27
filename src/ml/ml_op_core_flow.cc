@@ -2064,6 +2064,14 @@ bool ml_op_core_flow_has_active_calibration(int pocket_slot, int64_t *ti_target_
     return true;
 }
 
+const std::vector<MlCfMemberState> *ml_op_core_flow_get_cal_open_all(int pocket_slot)
+{
+    if(pocket_slot < 0 || pocket_slot >= ML_CF_MAX_POCKETS || !g_cf_ctx.cal[pocket_slot].active) {
+        return nullptr;
+    }
+    return &g_cf_ctx.cal[pocket_slot].open_all;
+}
+
 bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t cal_epoch,
                                        int64_t ti_open, int64_t ti_target,
                                        const MlCfPocketMeta &meta,

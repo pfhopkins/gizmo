@@ -250,6 +250,7 @@ struct MlSsLiveCtx
     int                      window_continuous_gas_cut = 0;
     int                      window_rt_subhydro = 0;
     int                      in_source_free_hydro_refresh = 0;
+    int                      hydro_pass_aborted = 0;
     ml_boundary::Ledger      mp_metal_ledger{};
     ml_boundary::Window      mp_metal_win{};
     int                      mp_metal_open = 0;
@@ -816,7 +817,8 @@ bool ss_refresh_forces_for_cf_reconcile(void)
             }
         }
         const int rem_loc = (ml_ss_mp_coord::g_cf_density_rerun_needed ||
-                             ml_ss_mp_coord::g_cf_grav_rerun_needed) ? 1 : 0;
+                             ml_ss_mp_coord::g_cf_grav_rerun_needed ||
+                             g_ss_ctx.hydro_pass_aborted) ? 1 : 0;
         int rem_any = 0;
         MPI_Allreduce(&rem_loc, &rem_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         if(rem_any != 0) {
@@ -6361,6 +6363,7 @@ bool ml_superstep_before_density_check(void)
 #ifdef GIZMO_ML_STANDALONE_TEST
     return true;
 #else
+    g_ss_ctx.hydro_pass_aborted = 0;
     /* Interrupt any open core-flow gas pocket facing an active exterior hydro contact BEFORE
      * saving PreTrialDensitySnap and running density(), so restored members run native density. */
     (void)ml_ss_mp_coord::cf_check_and_interrupt_gas_pockets_density(
@@ -6398,7 +6401,8 @@ bool ml_superstep_before_density_check(void)
     if(primary_needs_b) {
         const ml_ss_mp::CertResult cr = ss_eval_layer_b_separation(/*is_post_density=*/false, is_rec);
         if(cr != ml_ss_mp::CERT_SEPARATED) {
-            g_ss_ctx.cross_cut_contact = 1;
+            g_ss_ctx.cross_cut_contact  = 1;
+            g_ss_ctx.hydro_pass_aborted = 1;
             g_ss_ctx.pre_trial_density_snaps.clear();
             return false;
         }
@@ -6502,7 +6506,8 @@ bool ml_superstep_after_density_check(void)
                 g_e4_mprb_snap_memcmp_ok = glob_mc;
             }
 #endif
-            g_ss_ctx.cross_cut_contact = 1;
+            g_ss_ctx.cross_cut_contact  = 1;
+            g_ss_ctx.hydro_pass_aborted = 1;
             return false;
         }
     }
@@ -6514,6 +6519,7 @@ bool ml_superstep_after_density_check(void)
              * to ml_superstep_before_closing_kick() BEFORE gradients()/hydro_force() can fire! */
             ss_restore_pre_trial_density_snaps();
             ml_ss_mp_coord::g_cf_density_rerun_needed = 1;
+            g_ss_ctx.hydro_pass_aborted = 1;
             return false;
         }
     }
@@ -9936,23 +9942,13 @@ void ml_superstep_before_closing_kick(void)
             return;
         }
     }
-    /* Capture pre-cooling hydro DtInternalEnergy on active gas cells BEFORE cooling zeroes it (P1-1!) */
-    ss_capture_pre_cool_hydro_dtu();
-    /* Exact trapezoidal cross-boundary MFM impulse & energy reconciliation for any just-committed
-     * open-boundary embedded gas core-flow pocket (if a boundary shock triggers KDK recovery, refresh
-     * native gravity + source-free hydro and re-verify before do_second_halfstep_kick() with zero
-     * discrete-source double-application and zero energy clipping!). */
-    if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
-        if(!ss_refresh_forces_for_cf_reconcile()) {
-            gizmo_request_controlled_stop(7897, "ml_superstep: incomplete CoreFlow hydro refresh after boundary reconcile",
-                                          __FILE__, __LINE__, __FUNCTION__);
-            gizmo_exit_bad_stop_if_requested("ml_superstep:cf_bndry_refresh");
-            endrun(7897);
-            return;
-        }
-        (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
+    /* Capture pre-cooling hydro DtInternalEnergy only if the hydro pass completed (never cache
+     * stale rates after a primary Layer B pre/post-density early return!). */
+    if(!g_ss_ctx.hydro_pass_aborted) {
+        ss_capture_pre_cool_hydro_dtu();
     }
 
+    auto run_primary_pre_kick = [&]() {
     const ml_ss_mp::PreKickBranch br = ml_ss_mp::select_pre_kick_branch(
         g_ss_ctx.pending_recovery_unmask_grav,
         g_ss_ctx.pending_modeb_e2_close,
@@ -10335,6 +10331,34 @@ void ml_superstep_before_closing_kick(void)
             }
         }
 #endif
+    }
+    }; /* end run_primary_pre_kick */
+    run_primary_pre_kick();
+
+    /* Exact trapezoidal cross-boundary MFM impulse & energy reconciliation for any just-committed
+     * open-boundary embedded gas core-flow pocket, executed strictly AFTER both CoreFlow reruns
+     * AND any primary Layer B recovery force pass have settled with hydro_pass_aborted == 0! */
+    if(ml_ss_mp_coord::cf_has_pending_bndry_reconcile()) {
+        int ab_loc = g_ss_ctx.hydro_pass_aborted ? 1 : 0, ab_any = 0;
+        MPI_Allreduce(&ab_loc, &ab_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(ab_any != 0) {
+            gizmo_request_controlled_stop(7897, "ml_superstep: CoreFlow boundary reconcile blocked by incomplete hydro pass",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:cf_bndry_stale_hydro");
+            endrun(7897);
+            return;
+        }
+        ss_capture_pre_cool_hydro_dtu();
+        if(ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes()) {
+            if(!ss_refresh_forces_for_cf_reconcile()) {
+                gizmo_request_controlled_stop(7897, "ml_superstep: incomplete CoreFlow hydro refresh after boundary reconcile",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("ml_superstep:cf_bndry_refresh");
+                endrun(7897);
+                return;
+            }
+            (void)ml_ss_mp_coord::cf_reconcile_closing_boundary_fluxes();
+        }
     }
 #endif
 }
