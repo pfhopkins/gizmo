@@ -211,6 +211,38 @@ constexpr Field catalogue[] = {
 #ifdef METALS
     P_FIELD(Metallicity, "native composition fractions and passive scalars", Primary, Intensive, "current composition"),
 #endif
+#ifdef DO_FLUID_ALTSPECIES_DRAG_CALCULATION
+#ifdef GRAIN_FLUID
+    P_FIELD(Grain_Size, "centimeters", Primary, Intensive, "last grain evolution update"),
+#endif
+    P_FIELD(Gas_Density, "native density", Rebuildable, Intensive, "last drag neighborhood evaluation"),
+    P_FIELD(Gas_Temperature, "kelvin", Rebuildable, Intensive, "last drag neighborhood evaluation"),
+    P_FIELD(Gas_fion, "ionized fraction or unavailable sentinel", Rebuildable, Intensive, "last drag neighborhood evaluation"),
+    P_FIELD(Gas_Velocity, "native velocity", Rebuildable, Intensive, "last drag neighborhood evaluation"),
+    P_FIELD(Grain_AccelTimeMin, "native time", Clock, Intensive, "last drag or backreaction timestep limit"),
+#ifdef GRAIN_BACKREACTION
+    P_FIELD(Grain_DeltaMomentum, "native momentum", Pending, Extensive, "pending drag backreaction"),
+#ifdef CBE_INTEGRATOR_DUST
+    P_FIELD(Grain_DeltaInternalEnergyDrag, "native energy", Pending, Extensive, "pending drag heating"),
+#ifdef CBE_DUST_PHASE_TRANSFER
+    P_FIELD(Grain_PhaseMass, "native mass", Pending, Extensive, "pending dust phase exchange"),
+    P_FIELD(Grain_PhaseMomentum, "native momentum", Pending, Extensive, "pending dust phase exchange"),
+    P_FIELD(Grain_PhaseKineticEnergy, "native energy", Pending, Extensive, "pending dust phase exchange"),
+#endif
+#endif
+#endif
+#ifdef DO_FLUID_DRAG_CALCULATION_WITHBFIELDS
+    P_FIELD(Gas_B, "native magnetic field", Rebuildable, Intensive, "last drag neighborhood evaluation"),
+#endif
+#ifdef GRAIN_EVOLUTION
+    P_FIELD(Composition, "species mass fraction", Primary, Intensive, "last grain evolution update"),
+#if (GRAIN_EVOLUTION & (32|64))
+    P_FIELD(Gas_VolatileSpecies, "species mass fraction", Rebuildable, Intensive, "last drag neighborhood evaluation"),
+    P_FIELD(Grain_DeltaVolatileMass, "native mass per species", Pending, Extensive, "pending gas and grain exchange"),
+    P_FIELD(Grain_DeltaInternalEnergyHeating, "native energy", Pending, Extensive, "pending latent heat transfer"),
+#endif
+#endif
+#endif
 #ifdef GALSF
     P_FIELD(StellarAge, "simulation time or scale factor", Primary, Intensive, "formation event"),
 #endif
@@ -219,6 +251,9 @@ constexpr Field catalogue[] = {
     P_FIELD(Sink_Mass, "mass", Primary, Extensive, "current sink state"),
     P_FIELD(Sink_Formation_Mass, "mass", Primary, Extensive, "formation event"),
     P_FIELD(Sink_Mdot, "mass per time", Rebuildable, Extensive, "last sink evaluation"),
+#ifdef GRAIN_FLUID
+    P_FIELD(Sink_Dust_Mass, "native mass", Primary, Extensive, "last sink capture of dust"),
+#endif
 #ifdef SINK_WIND_SPAWN
     P_FIELD(unspawned_wind_mass, "mass", Pending, Extensive, "pending wind injection"),
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
@@ -268,6 +303,17 @@ constexpr Field catalogue[] = {
     C_FIELD(DtInternalEnergy, "energy per mass per time", Pending, Intensive, "hydro source interval"),
     C_FIELD(VelPred, "native velocity", Predicted, Intensive, "prediction time"),
     C_FIELD(HydroAccel, "acceleration", Rebuildable, Intensive, "last hydro force evaluation"),
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_DUST)
+    C_FIELD(CBE_GrainNumber, "grain number proxy", Primary, Extensive, "last dust transport update"),
+    C_FIELD(CBE_GrainNumber_dt, "grain number proxy per time", Pending, Extensive, "dust transport source interval"),
+#ifdef GRAIN_EVOLUTION
+    C_FIELD(CBE_DustSpeciesMass, "native mass per species", Primary, Extensive, "last dust transport update"),
+    C_FIELD(CBE_DustSpeciesMass_dt, "native mass per species per time", Pending, Extensive, "dust transport source interval"),
+#endif
+#endif
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+    C_FIELD(VolatileSpecies, "species mass fraction", Primary, Intensive, "last gas and grain exchange"),
+#endif
     C_FIELD(MaxSignalVel, "velocity", Clock, Intensive, "retained from the last native signal-speed update"),
     C_FIELD(ConditionNumber, "dimensionless", Rebuildable, Intensive, "density evaluation"),
     C_FIELD(FaceClosureError, "native closure measure", Rebuildable, Intensive, "last hydro force evaluation"),
