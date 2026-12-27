@@ -15,6 +15,7 @@
 struct particle_data;
 struct gas_cell_data;
 struct MlParticleKey;
+struct single_star_records;
 
 namespace ml_state {
 
@@ -74,6 +75,34 @@ struct RestoreSpan {
 /* Immutable FullPhysics copy plan derived from native-owned exclusions.
  * Device consumers upload the plan once for their configured layout. */
 const RestoreSpan *full_restore_spans(Storage storage, size_t &count);
+
+struct StellarAttachmentField {
+    const char *name;
+    const char *native_meaning;
+    NativeShape shape;
+    size_t packed_offset;
+    size_t bytes;
+};
+
+struct StellarAttachmentColumn {
+    const void *values;
+    size_t packed_offset;
+    size_t bytes;
+};
+
+struct StellarAttachmentView {
+    const uint8_t *used = nullptr;
+    size_t slots = 0;
+};
+
+/* The native stellar record macro defines field order and packed shape.
+ * Builds without the attachment return an empty catalogue. */
+const StellarAttachmentField *stellar_attachment_fields(size_t &count, size_t &packed_bytes);
+
+/* Snapshot of the owner-supplied column addresses. The caller pins the native record
+ * storage and resolves each particle key against the live owner phase before reading. */
+bool bind_stellar_attachment_columns(const single_star_records &records, StellarAttachmentColumn *columns,
+                                     size_t column_capacity, StellarAttachmentView &view);
 
 struct OwnedArrays {
     particle_data *particles = nullptr;

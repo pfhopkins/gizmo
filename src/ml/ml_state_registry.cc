@@ -4,6 +4,9 @@
 #ifdef ML_NEURAL_POTENTIAL
 
 #include "ml_deploy_engine.h"
+#ifdef GALSF_RESOLVEDISM_RECORDS
+#include "../galaxy_sf/single_star_record.h"
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -87,6 +90,30 @@ static_assert(native_shape<Mat3<float>[2]>().element == NativeElement::Matrix &&
               native_shape<Mat3<float>[2]>().scalar_bytes == sizeof(float) &&
               native_shape<Mat3<float>[2]>().rank == 1 &&
               native_shape<Mat3<float>[2]>().extents[0] == 2);
+
+#ifdef GALSF_RESOLVEDISM_RECORDS
+#define COUNT_STELLAR_FIELD(type, member, comment) + 1
+constexpr size_t stellar_field_count = 0 GALSF_RESOLVEDISM_RECORD_FIELDS(COUNT_STELLAR_FIELD);
+#undef COUNT_STELLAR_FIELD
+#define SIZE_STELLAR_FIELD(type, member, comment) + sizeof(type)
+constexpr size_t stellar_packed_bytes = 0 GALSF_RESOLVEDISM_RECORD_FIELDS(SIZE_STELLAR_FIELD);
+#undef SIZE_STELLAR_FIELD
+
+constexpr auto stellar_catalogue()
+{
+    std::array<StellarAttachmentField, stellar_field_count> out{};
+    size_t field = 0, offset = 0;
+#define DESCRIBE_STELLAR_FIELD(type, member, comment)                                   \
+    static_assert(std::is_trivially_copyable_v<type> &&                                 \
+                  !std::is_pointer_v<std::remove_all_extents_t<type>>);                  \
+    out[field++] = {#member, comment, native_shape<type>(), offset, sizeof(type)};       \
+    offset += sizeof(type);
+    GALSF_RESOLVEDISM_RECORD_FIELDS(DESCRIBE_STELLAR_FIELD)
+#undef DESCRIBE_STELLAR_FIELD
+    return out;
+}
+constexpr auto stellar_fields = stellar_catalogue();
+#endif
 
 #define STATE_FIELD(type, column, member, units, category, scale, clock)                       \
     {#member, units, Storage::column, Role::category, Scaling::scale, clock,                   \
@@ -872,6 +899,46 @@ const RestoreSpan *full_restore_spans(Storage storage, size_t &count)
     }
     count = 0;
     return nullptr;
+}
+
+const StellarAttachmentField *stellar_attachment_fields(size_t &count, size_t &packed_bytes)
+{
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    count = stellar_fields.size();
+    packed_bytes = stellar_packed_bytes;
+    return stellar_fields.data();
+#else
+    count = 0;
+    packed_bytes = 0;
+    return nullptr;
+#endif
+}
+
+bool bind_stellar_attachment_columns(const single_star_records &records, StellarAttachmentColumn *columns,
+                                     size_t column_capacity, StellarAttachmentView &view)
+{
+    view = {};
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    if(records.capacity < 0 || records.n_used < 0 || records.n_used > records.capacity) {return false;}
+    if(records.capacity == 0) {return true;}
+    if(!columns || column_capacity < stellar_fields.size() || !records.used) {return false;}
+#define CHECK_STELLAR_COLUMN(type, member, comment) if(!records.member) {return false;}
+    GALSF_RESOLVEDISM_RECORD_FIELDS(CHECK_STELLAR_COLUMN)
+#undef CHECK_STELLAR_COLUMN
+    size_t field = 0;
+#define BIND_STELLAR_COLUMN(type, member, comment)                                             \
+    columns[field] = {records.member, stellar_fields[field].packed_offset, sizeof(type)};      \
+    ++field;
+    GALSF_RESOLVEDISM_RECORD_FIELDS(BIND_STELLAR_COLUMN)
+#undef BIND_STELLAR_COLUMN
+    view = {records.used, static_cast<size_t>(records.capacity)};
+    return true;
+#else
+    (void)records;
+    (void)columns;
+    (void)column_capacity;
+    return false;
+#endif
 }
 
 bool required_bytes(size_t num_members, size_t num_gas, ByteCounts &bytes)
