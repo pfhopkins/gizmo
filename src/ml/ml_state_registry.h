@@ -99,8 +99,14 @@ struct StellarAttachmentView {
  * Builds without the attachment return an empty catalogue. */
 const StellarAttachmentField *stellar_attachment_fields(size_t &count, size_t &packed_bytes);
 
-/* Snapshot of the owner-supplied column addresses. The caller pins the native record
- * storage and resolves each particle key against the live owner phase before reading. */
+/* Ordered stellar producer schema. Zero denotes an absent attachment. Include
+ * this alongside the in-row layout and physical context in the model identity. */
+uint64_t stellar_attachment_schema_identity();
+
+/* Borrow column addresses within a native owner phase. The caller must resolve
+ * each full particle key and finish the device read before the phase releases its
+ * storage. Retain the gathered payload for async work. An empty view has no
+ * readable columns, including when the attachment is absent from the build. */
 bool bind_stellar_attachment_columns(const single_star_records &records, StellarAttachmentColumn *columns,
                                      size_t column_capacity, StellarAttachmentView &view);
 

@@ -914,6 +914,30 @@ const StellarAttachmentField *stellar_attachment_fields(size_t &count, size_t &p
 #endif
 }
 
+uint64_t stellar_attachment_schema_identity()
+{
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    static const uint64_t identity = [] {
+        const size_t header[] = {stellar_fields.size(), stellar_packed_bytes};
+        uint64_t hash = ml_fnv1a64_bytes(header, sizeof(header));
+        for(const auto &field : stellar_fields) {
+            hash = ml_fnv1a64_bytes(field.name, std::strlen(field.name) + 1, hash);
+            hash = ml_fnv1a64_bytes(field.native_meaning, std::strlen(field.native_meaning) + 1, hash);
+            const auto &shape = field.shape;
+            const size_t layout[] = {
+                field.packed_offset, field.bytes, static_cast<size_t>(shape.scalar),
+                static_cast<size_t>(shape.element), shape.scalar_bytes, shape.components, shape.rank};
+            hash = ml_fnv1a64_bytes(layout, sizeof(layout), hash);
+            if(shape.rank) {hash = ml_fnv1a64_bytes(shape.extents, shape.rank * sizeof(size_t), hash);}
+        }
+        return hash ? hash : 1;
+    }();
+    return identity;
+#else
+    return 0;
+#endif
+}
+
 bool bind_stellar_attachment_columns(const single_star_records &records, StellarAttachmentColumn *columns,
                                      size_t column_capacity, StellarAttachmentView &view)
 {
@@ -937,7 +961,7 @@ bool bind_stellar_attachment_columns(const single_star_records &records, Stellar
     (void)records;
     (void)columns;
     (void)column_capacity;
-    return false;
+    return true;
 #endif
 }
 
