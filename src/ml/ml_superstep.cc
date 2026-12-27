@@ -65,7 +65,10 @@ double ss_lookup_pre_cool_hydro_etot_rate(int i);
 bool   ss_refresh_forces_for_cf_reconcile(void);
 bool   ss_reserve_carried_dp_indices(size_t add_count);
 void   ss_record_carried_dp_indices(const std::vector<int> &indices);
-bool   ss_key_is_ambiguous_at_admission(int i, const MlParticleKey &k);
+bool   ss_cohort_keys_globally_unique_at_admission(MPI_Comm comm,
+                                                   const std::vector<int> &loc_idx,
+                                                   const std::vector<MlParticleKey> &loc_keys,
+                                                   const std::vector<MlParticleKey> &glob_keys_sorted);
 }
 #endif
 #include "ml_superstep_multipocket.h"
@@ -591,17 +594,23 @@ struct MlSsLiveCtx
     bool                     local_rearr_recording    = false;
     bool                     local_rearr_overflow     = false;
     std::vector<int>         local_rearr_dsts;
-    struct SsRankDupHash {
-        size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
-    };
-    std::unordered_set<MlParticleKey, SsRankDupHash> rank_dup_keys;
-    long long                rank_dup_decomps         = -1LL;
-    int                      rank_dup_numpart         = -1;
-    int                      rank_dup_scan_failed     = 0;
+    std::vector<MlParticleKey> rank_all_keys_sorted;
+    long long                  rank_dup_decomps         = -1LL;
+    long long                  rank_dup_rearrs          = -1LL;
+    int                        rank_dup_numpart         = -1;
+    int                        rank_dup_scan_failed     = 0;
     std::unique_ptr<Kokkos::DefaultExecutionSpace> fg_exec_ptr;
 };
 
 static MlSsLiveCtx g_ss_ctx;
+
+static inline Kokkos::DefaultExecutionSpace &ss_fg_exec(void)
+{
+    if(!g_ss_ctx.fg_exec_ptr) {
+        g_ss_ctx.fg_exec_ptr = std::make_unique<Kokkos::DefaultExecutionSpace>();
+    }
+    return *g_ss_ctx.fg_exec_ptr;
+}
 
 static inline int ss_open_region_id(void)
 {
@@ -1782,10 +1791,12 @@ static bool ss_modeb_scatter_dev_mask(MlSsLiveCtx *c, const std::vector<int> &id
     const size_t m = idxs.size();
     bool enqueued = false;
     bool launch_ok = true;
+    Kokkos::DefaultExecutionSpace &fg = ss_fg_exec();
     try {
         if(!c->d_modeb_idx_ptr || !c->h_modeb_idx_ptr ||
            c->d_modeb_idx_ptr->extent(0) < m || c->h_modeb_idx_ptr->extent(0) < m) {
-            auto td = std::make_unique<Kokkos::View<int *, Kokkos::DefaultExecutionSpace>>("ml_ss_mb_idx", m);
+            auto td = std::make_unique<Kokkos::View<int *, Kokkos::DefaultExecutionSpace>>(
+                Kokkos::view_alloc(fg, "ml_ss_mb_idx"), m);
             auto th = std::make_unique<Kokkos::View<int *, Kokkos::DefaultExecutionSpace>::HostMirror>(
                 Kokkos::create_mirror_view(*td));
             c->d_modeb_idx_ptr = std::move(td);
@@ -1796,11 +1807,11 @@ static bool ss_modeb_scatter_dev_mask(MlSsLiveCtx *c, const std::vector<int> &id
         auto d_sub = Kokkos::subview(*c->d_modeb_idx_ptr, std::make_pair((size_t)0, m));
         auto h_sub = Kokkos::subview(h_idx, std::make_pair((size_t)0, m));
         enqueued = true;
-        Kokkos::deep_copy(d_sub, h_sub);
+        Kokkos::deep_copy(fg, d_sub, h_sub);
         auto d_mask = *c->d_source_mask_ptr;
         const int n_mask = (int)d_mask.extent(0);
         Kokkos::parallel_for("ml_ss_modeb_mask_scatter",
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, (int)m),
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(fg, 0, (int)m),
             KOKKOS_LAMBDA(const int k) {
                 const int idx = d_sub(k);
                 if(idx >= 0 && idx < n_mask) {d_mask(idx) = val;}
@@ -1811,7 +1822,7 @@ static bool ss_modeb_scatter_dev_mask(MlSsLiveCtx *c, const std::vector<int> &id
     if(enqueued) {
         bool fence_ok = true;
         try {
-            Kokkos::fence();
+            fg.fence();
         } catch(...) {
             fence_ok = false;
         }
@@ -1873,11 +1884,13 @@ static bool ss_sync_modeb_mask_sparse(MlSsLiveCtx *c, const std::vector<int> &ne
                                      c->d_source_mask_ptr->extent(0) < n_req ||
                                      c->modeb_dev_mask_dirty != 0);
         if(need_fresh_dev) {
-            /* Kokkos::View default-initializes device buffer to 0u; allocate into temp and confirm fence! */
-            auto td = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>("ml_ss_src_mask", n_cap);
+            /* Kokkos::View default-initializes device buffer to 0u strictly on fg_exec; confirm fence! */
+            Kokkos::DefaultExecutionSpace &fg = ss_fg_exec();
+            auto td = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>(
+                Kokkos::view_alloc(fg, "ml_ss_src_mask"), n_cap);
             c->d_source_mask_ptr = std::move(td);
             bool zf_ok = true;
-            try { Kokkos::fence(); } catch(...) { zf_ok = false; }
+            try { fg.fence(); } catch(...) { zf_ok = false; }
             if(!zf_ok) {
                 c->modeb_mask_fence_faulted = 1;
                 return false;
@@ -5829,11 +5842,13 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
 
                 if(stage1_ok) {
                     constexpr int N_TOR_PROBES = 2560;
-                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_trecs("ml_ss_trecs", N_TOR_PROBES * 13);
-                    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tval("ml_ss_tval", N_TOR_PROBES);
+                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_trecs(Kokkos::view_alloc(*fg_exec, "ml_ss_trecs"), N_TOR_PROBES * 13);
+                    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tval(Kokkos::view_alloc(*fg_exec, "ml_ss_tval"), N_TOR_PROBES);
                     ml_ss_launch_torus_probe_kernel(*fg_exec, d_trecs, d_tval, N_TOR_PROBES, sp);
-                    auto h_trecs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_trecs);
-                    auto h_tval  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_tval);
+                    auto h_trecs = Kokkos::create_mirror_view(d_trecs);
+                    auto h_tval  = Kokkos::create_mirror_view(d_tval);
+                    Kokkos::deep_copy(*fg_exec, h_trecs, d_trecs);
+                    Kokkos::deep_copy(*fg_exec, h_tval,  d_tval);
                     fg_exec->fence();
 
                     std::vector<double> recs;
@@ -5918,11 +5933,13 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             if(st_tg_ok && ThisTask == 0) {
                 try {
                     constexpr int N_TOR_G = 2560;
-                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_tgr("ml_ss_tgrecs", N_TOR_G * 13);
-                    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tgv("ml_ss_tgval", N_TOR_G);
+                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_tgr(Kokkos::view_alloc(*fg_exec, "ml_ss_tgrecs"), N_TOR_G * 13);
+                    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tgv(Kokkos::view_alloc(*fg_exec, "ml_ss_tgval"), N_TOR_G);
                     ml_ss_launch_torus_probe_kernel(*fg_exec, d_tgr, d_tgv, N_TOR_G, gas_sp_fit);
-                    auto h_tgr = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_tgr);
-                    auto h_tgv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_tgv);
+                    auto h_tgr = Kokkos::create_mirror_view(d_tgr);
+                    auto h_tgv = Kokkos::create_mirror_view(d_tgv);
+                    Kokkos::deep_copy(*fg_exec, h_tgr, d_tgr);
+                    Kokkos::deep_copy(*fg_exec, h_tgv, d_tgv);
                     fg_exec->fence();
                     std::vector<double> recs;
                     std::vector<uint64_t> keys;
@@ -6323,12 +6340,14 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         sh.phi_offset[s] = shell_phi_offset[s];
                     }
                     constexpr int N_SEC_PROBES = 2048;
-                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_srecs("ml_ss_srecs", N_SEC_PROBES * 15);
-                    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_sval("ml_ss_sval", N_SEC_PROBES);
+                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_srecs(Kokkos::view_alloc(*fg_exec, "ml_ss_srecs"), N_SEC_PROBES * 15);
+                    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_sval(Kokkos::view_alloc(*fg_exec, "ml_ss_sval"), N_SEC_PROBES);
                     ml_ss_launch_secular_probe_kernel(*fg_exec, d_srecs, d_sval, N_SEC_PROBES,
                                                       g_ss_ctx.nn_async_open_sp, sh, l_tor_pre.arch, l_tor_pre.dev_params);
-                    auto h_srecs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_srecs);
-                    auto h_sval  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_sval);
+                    auto h_srecs = Kokkos::create_mirror_view(d_srecs);
+                    auto h_sval  = Kokkos::create_mirror_view(d_sval);
+                    Kokkos::deep_copy(*fg_exec, h_srecs, d_srecs);
+                    Kokkos::deep_copy(*fg_exec, h_sval,  d_sval);
                     fg_exec->fence();
                     std::vector<double> recs;
                     std::vector<uint64_t> keys;
@@ -6381,12 +6400,14 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         MlSsPot3dShells shg = g_ss_ctx.nn_async_mp_gas_state;
                         shg.nn_nonzero = 0; shg.any_nonzero = 1;
                         constexpr int N_SEC_G = 2048;
-                        Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_sgr("ml_ss_sgrecs", N_SEC_G * 15);
-                        Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_sgv("ml_ss_sgval", N_SEC_G);
+                        Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_sgr(Kokkos::view_alloc(*fg_exec, "ml_ss_sgrecs"), N_SEC_G * 15);
+                        Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_sgv(Kokkos::view_alloc(*fg_exec, "ml_ss_sgval"), N_SEC_G);
                         ml_ss_launch_secular_probe_kernel(*fg_exec, d_sgr, d_sgv, N_SEC_G,
                                                           g_ss_ctx.nn_async_open_gas_sp, shg, l_tg1.arch, l_tg1.dev_params);
-                        auto h_sgr = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_sgr);
-                        auto h_sgv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_sgv);
+                        auto h_sgr = Kokkos::create_mirror_view(d_sgr);
+                        auto h_sgv = Kokkos::create_mirror_view(d_sgv);
+                        Kokkos::deep_copy(*fg_exec, h_sgr, d_sgr);
+                        Kokkos::deep_copy(*fg_exec, h_sgv, d_sgv);
                         fg_exec->fence();
                         std::vector<double> recs;
                         std::vector<uint64_t> keys;
@@ -7007,50 +7028,104 @@ bool ml_superstep_should_vote_this_step(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
 static std::vector<int> g_ss_act_bin_scratch;
 
-static inline void ss_refresh_rank_dup_keys(void)
+static inline bool ss_key_less_ord(const MlParticleKey &a, const MlParticleKey &b)
+{
+    if(a.id != b.id) {return a.id < b.id;}
+    if(a.id_child != b.id_child) {return a.id_child < b.id_child;}
+    return a.id_gen < b.id_gen;
+}
+
+static inline void ss_refresh_rank_keys_sorted(void)
 {
     long long cur_dec = 0LL, cur_rearr = 0LL;
     ghost_exchange_topology_stamp(&cur_dec, &cur_rearr);
-    if(cur_dec == g_ss_ctx.rank_dup_decomps && NumPart == g_ss_ctx.rank_dup_numpart && !g_ss_ctx.rank_dup_scan_failed) {
+    if(cur_dec == g_ss_ctx.rank_dup_decomps &&
+       cur_rearr == g_ss_ctx.rank_dup_rearrs &&
+       NumPart == g_ss_ctx.rank_dup_numpart &&
+       !g_ss_ctx.rank_dup_scan_failed) {
         return;
     }
     try {
-        std::unordered_set<MlParticleKey, MlSsLiveCtx::SsRankDupHash> seen;
-        std::unordered_set<MlParticleKey, MlSsLiveCtx::SsRankDupHash> dups;
-        seen.reserve((size_t)std::max(1, NumPart) * 2u);
+        std::vector<MlParticleKey> keys;
+        keys.resize((size_t)std::max(0, NumPart));
         for(int i = 0; i < NumPart; i++) {
-            const MlParticleKey k = make_particle_key(i);
-            if(!seen.insert(k).second) {dups.insert(k);}
+            keys[(size_t)i] = make_particle_key(i);
         }
-        g_ss_ctx.rank_dup_keys.swap(dups);
+        std::sort(keys.begin(), keys.end(), ss_key_less_ord);
+        g_ss_ctx.rank_all_keys_sorted.swap(keys);
         g_ss_ctx.rank_dup_decomps     = cur_dec;
+        g_ss_ctx.rank_dup_rearrs      = cur_rearr;
         g_ss_ctx.rank_dup_numpart     = NumPart;
         g_ss_ctx.rank_dup_scan_failed = 0;
     } catch(...) {
-        g_ss_ctx.rank_dup_keys.clear();
+        g_ss_ctx.rank_all_keys_sorted.clear();
         g_ss_ctx.rank_dup_scan_failed = 1;
     }
 }
 
 namespace {
-bool ss_key_is_ambiguous_at_admission(int i, const MlParticleKey &k)
+/* Collective global-uniqueness check at admission (used by BOTH Primary & CoreFlow):
+ *  1. Rejects SINK_WIND_SPAWN spawned jet/wind cells (both SpawnedWindCellID and +1, matching init.cc:2033).
+ *  2. Lazily refreshes flat sorted rank_all_keys_sorted ONLY on actual admission when (decomp, rearr, NumPart) changed.
+ *  3. Verifies every global member key appears strictly ONCE across the ENTIRE MPI simulation (count == 1 globally),
+ *     catching intra-rank duplicates, cross-rank member-vs-member duplicates, AND cross-rank member-vs-nonmember collisions! */
+bool ss_cohort_keys_globally_unique_at_admission(MPI_Comm comm,
+                                                 const std::vector<int> &loc_idx,
+                                                 const std::vector<MlParticleKey> &loc_keys,
+                                                 const std::vector<MlParticleKey> &glob_keys_sorted)
 {
-    if(g_ss_ctx.rank_dup_scan_failed) {return true;}
-#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-    if(i >= 0 && i < NumPart && P[i].ID == All.SpawnedWindCellID) {return true;}
-#else
-    (void)i;
-#endif
-    if(!g_ss_ctx.rank_dup_keys.empty() && g_ss_ctx.rank_dup_keys.find(k) != g_ss_ctx.rank_dup_keys.end()) {
-        return true;
+    ss_refresh_rank_keys_sorted();
+    int bad_loc = g_ss_ctx.rank_dup_scan_failed ? 1 : 0;
+#if defined(SINK_WIND_SPAWN)
+    if(!bad_loc) {
+        for(size_t k = 0; k < loc_idx.size(); k++) {
+            const int i = loc_idx[k];
+            if(i >= 0 && i < NumPart &&
+               (P[i].ID == All.SpawnedWindCellID || P[i].ID == All.SpawnedWindCellID + 1)) {
+                bad_loc = 1;
+                break;
+            }
+        }
     }
-    return false;
+#else
+    (void)loc_idx;
+#endif
+    (void)loc_keys;
+    if(!bad_loc && glob_keys_sorted.size() > 1u) {
+        if(std::adjacent_find(glob_keys_sorted.begin(), glob_keys_sorted.end()) != glob_keys_sorted.end()) {
+            bad_loc = 1;
+        }
+    }
+    const int n_gk = (int)glob_keys_sorted.size();
+    std::vector<int> loc_cnt, glob_cnt;
+    if(!bad_loc && n_gk > 0) {
+        try {
+            loc_cnt.assign((size_t)n_gk, 0);
+            glob_cnt.assign((size_t)n_gk, 0);
+        } catch(...) {
+            bad_loc = 1;
+        }
+    }
+    int bad_any = 0;
+    MPI_Allreduce(&bad_loc, &bad_any, 1, MPI_INT, MPI_LOR, comm);
+    if(bad_any != 0) {return false;}
+    if(n_gk == 0) {return true;}
+    const auto &rk = g_ss_ctx.rank_all_keys_sorted;
+    for(int j = 0; j < n_gk; j++) {
+        auto rng = std::equal_range(rk.begin(), rk.end(), glob_keys_sorted[(size_t)j], ss_key_less_ord);
+        const std::ptrdiff_t cnt = rng.second - rng.first;
+        loc_cnt[(size_t)j] = (cnt > 2) ? 2 : (int)cnt;
+    }
+    MPI_Allreduce(loc_cnt.data(), glob_cnt.data(), n_gk, MPI_INT, MPI_SUM, comm);
+    for(int j = 0; j < n_gk; j++) {
+        if(glob_cnt[(size_t)j] != 1) {return false;}
+    }
+    return true;
 }
 } /* anonymous namespace */
 
 static inline void ss_presize_act_bin_scratch(void)
 {
-    ss_refresh_rank_dup_keys();
     const size_t n_req = (size_t)std::max(0, NumPart);
     const size_t n_cap = (size_t)std::max<long long>((long long)n_req, (long long)All.MaxPart);
     if(g_ss_act_bin_scratch.capacity() < n_cap) {g_ss_act_bin_scratch.reserve(n_cap);}
@@ -7069,10 +7144,12 @@ static inline void ss_presize_act_bin_scratch(void)
        (!g_ss_ctx.d_source_mask_ptr || g_ss_ctx.d_source_mask_ptr->extent(0) < std::max<size_t>(1u, n_req))) {
         try {
             const size_t n_dev = std::max<size_t>(1u, n_cap);
-            auto td = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>("ml_ss_src_mask", n_dev);
+            Kokkos::DefaultExecutionSpace &fg = ss_fg_exec();
+            auto td = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>(
+                Kokkos::view_alloc(fg, "ml_ss_src_mask"), n_dev);
             g_ss_ctx.d_source_mask_ptr = std::move(td);
             bool zf_ok = true;
-            try { Kokkos::fence(); } catch(...) { zf_ok = false; }
+            try { fg.fence(); } catch(...) { zf_ok = false; }
             if(zf_ok) {
                 g_ss_ctx.modeb_dev_mask_dirty = 0;
                 g_ss_ctx.modeb_mask_armed_idx.clear();
@@ -10054,30 +10131,46 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     g_ss_ctx.member_native_dt_steps = std::move(cand_native_dt_steps);
     g_ss_ctx.member_keys            = std::move(cand_keys);
 
-    /* Fail closed on ambiguous/duplicate particle keys (e.g., SINK_WIND_SPAWN SpawnedWindCellID or
-     * non-unique keys anywhere on the rank or within the cohort) so keyed restore/rebind is always 1-to-1. */
+    /* Fail closed on ambiguous/duplicate particle keys globally across ALL MPI ranks
+     * (SINK_WIND_SPAWN SpawnedWindCellID/+1, intra-rank duplicates, cross-rank member duplicates,
+     * AND cross-rank member-vs-nonmember collisions) so keyed restore/rebind is strictly 1-to-1. */
     {
-        int amb_loc = 0;
-        for(size_t k = 0; k < g_ss_ctx.member_keys.size(); k++) {
-            const int i = (k < g_ss_ctx.member_indices.size()) ? g_ss_ctx.member_indices[k] : -1;
-            if(ss_key_is_ambiguous_at_admission(i, g_ss_ctx.member_keys[k])) {amb_loc = 1; break;}
-        }
-        if(!amb_loc && g_ss_ctx.member_keys.size() > 1u) {
+        int n_ranks_p = 1;
+        MPI_Comm_size(MPI_COMM_WORLD, &n_ranks_p);
+        const int n_loc_pk = (int)g_ss_ctx.member_keys.size();
+        std::vector<int> kcnt, kdisp, bcnt, bdisp;
+        std::vector<MlParticleKey> glob_pk_sorted;
+        int alloc1_loc = 1, alloc1_all = 0;
+        try {
+            kcnt.assign((size_t)n_ranks_p, 0);
+            kdisp.assign((size_t)n_ranks_p, 0);
+        } catch(...) {alloc1_loc = 0;}
+        MPI_Allreduce(&alloc1_loc, &alloc1_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        bool uniq_ok = false;
+        if(alloc1_all) {
+            MPI_Allgather(&n_loc_pk, 1, MPI_INT, kcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+            int n_tot_pk = 0;
+            for(int rk = 0; rk < n_ranks_p; rk++) {kdisp[(size_t)rk] = n_tot_pk; n_tot_pk += kcnt[(size_t)rk];}
+            int alloc2_loc = 1, alloc2_all = 0;
             try {
-                std::vector<MlParticleKey> chk_k = g_ss_ctx.member_keys;
-                std::sort(chk_k.begin(), chk_k.end(), [](const MlParticleKey &a, const MlParticleKey &b) {
-                    if(a.id != b.id) {return a.id < b.id;}
-                    if(a.id_child != b.id_child) {return a.id_child < b.id_child;}
-                    return a.id_gen < b.id_gen;
-                });
-                if(std::adjacent_find(chk_k.begin(), chk_k.end()) != chk_k.end()) {amb_loc = 1;}
-            } catch(...) {
-                amb_loc = 1;
+                bcnt.resize((size_t)n_ranks_p);
+                bdisp.resize((size_t)n_ranks_p);
+                for(int rk = 0; rk < n_ranks_p; rk++) {
+                    bcnt[(size_t)rk]  = kcnt[(size_t)rk]  * (int)sizeof(MlParticleKey);
+                    bdisp[(size_t)rk] = kdisp[(size_t)rk] * (int)sizeof(MlParticleKey);
+                }
+                glob_pk_sorted.resize((size_t)std::max(0, n_tot_pk));
+            } catch(...) {alloc2_loc = 0;}
+            MPI_Allreduce(&alloc2_loc, &alloc2_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(alloc2_all && n_tot_pk > 0) {
+                MPI_Allgatherv(g_ss_ctx.member_keys.data(), n_loc_pk * (int)sizeof(MlParticleKey), MPI_BYTE,
+                               glob_pk_sorted.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+                std::sort(glob_pk_sorted.begin(), glob_pk_sorted.end(), ss_key_less_ord);
+                uniq_ok = ss_cohort_keys_globally_unique_at_admission(
+                    MPI_COMM_WORLD, g_ss_ctx.member_indices, g_ss_ctx.member_keys, glob_pk_sorted);
             }
         }
-        int amb_any = 0;
-        MPI_Allreduce(&amb_loc, &amb_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
-        if(amb_any != 0) {
+        if(!uniq_ok) {
             g_ss_ctx.member_indices.clear();
             g_ss_ctx.member_native_bins.clear();
             g_ss_ctx.member_native_dt_steps.clear();
@@ -15064,12 +15157,15 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
          * and named gravtree recovery dispatch (FORCE_TREE_NEEDS_DOMAIN_REBUILD / OWNERSHIP_RESTORE) */
         {
             /* Verify live host + device source mask toggle and ml_superstep_force_fresh_grav_walk() */
+            Kokkos::DefaultExecutionSpace &fg_u = ss_fg_exec();
             g_ss_ctx.source_mask_host.assign(4u, 0u);
             g_ss_ctx.source_mask_host[1] = 1u;
-            g_ss_ctx.d_source_mask_ptr = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>("ml_ss_unit_mask", 4u);
+            g_ss_ctx.d_source_mask_ptr = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>(
+                Kokkos::view_alloc(fg_u, "ml_ss_unit_mask"), 4u);
             auto hm = Kokkos::create_mirror_view(*g_ss_ctx.d_source_mask_ptr);
             for(int ii = 0; ii < 4; ii++) {hm(ii) = g_ss_ctx.source_mask_host[(size_t)ii];}
-            Kokkos::deep_copy(*g_ss_ctx.d_source_mask_ptr, hm);
+            Kokkos::deep_copy(fg_u, *g_ss_ctx.d_source_mask_ptr, hm);
+            fg_u.fence();
             g_ss_modeb_active = 1;
             if(!ml_superstep_is_modeb_active() || !ml_superstep_tree_source_excluded(1) ||
                ml_superstep_tree_source_excluded(2) || ml_superstep_tree_source_mask_device() == nullptr) {ok = 0;}
@@ -17321,8 +17417,10 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                                     sp_e, sh_kdk_chk, sp_e, sh_kdk_chk,
                                     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                                     1, 500.0, 0.10, u_min_g, anc_z);
-                                auto hk_ok = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dk_ok);
-                                auto hk_gout = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dk_gout);
+                                auto hk_ok = Kokkos::create_mirror_view(dk_ok);
+                                auto hk_gout = Kokkos::create_mirror_view(dk_gout);
+                                Kokkos::deep_copy(exec_g, hk_ok, dk_ok);
+                                Kokkos::deep_copy(exec_g, hk_gout, dk_gout);
                                 exec_g.fence();
                                 if(hk_ok(0) && (!isfinite(hk_gout(0,0)) || !(hk_gout(0,0) >= u_min_g))) {ok = 0;}
                             }

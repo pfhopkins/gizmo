@@ -3735,17 +3735,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             MPI_Allgatherv(loc_keys.data(), n_loc_k * (int)sizeof(MlParticleKey), MPI_BYTE,
                            glob_keys_sorted.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
             std::sort(glob_keys_sorted.begin(), glob_keys_sorted.end(), cf_key_less);
-            /* Fail-closed on non-unique particle keys BOTH within the pocket cohort AND anywhere
-             * on the rank (e.g., SINK_WIND_SPAWN SpawnedWindCellID), since keyed restore/rebind
-             * and hydro face attribution require globally unique 1-to-1 member identities. */
-            int amb_loc = 0;
-            for(size_t k = 0; k < loc_keys.size(); k++) {
-                const int i = (k < loc_idx.size()) ? loc_idx[k] : -1;
-                if(ss_key_is_ambiguous_at_admission(i, loc_keys[k])) {amb_loc = 1; break;}
+            /* Fail-closed on non-unique particle keys globally across ALL MPI ranks
+             * (SINK_WIND_SPAWN SpawnedWindCellID/+1, intra-rank duplicates, cross-rank member duplicates,
+             * AND cross-rank member-vs-nonmember collisions), since keyed restore/rebind and hydro face
+             * attribution require globally unique 1-to-1 member identities. */
+            if(!ss_cohort_keys_globally_unique_at_admission(MPI_COMM_WORLD, loc_idx, loc_keys, glob_keys_sorted)) {
+                charge_exit_ms();
+                continue;
             }
-            int amb_any = 0;
-            MPI_Allreduce(&amb_loc, &amb_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
-            if(amb_any != 0 || !cf_keys_all_unique_sorted(glob_keys_sorted)) {charge_exit_ms(); continue;}
         }
 
         /* Certify exterior-gravity impulse & close-approach bound BEFORE calibration or window

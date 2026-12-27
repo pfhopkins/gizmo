@@ -193,14 +193,19 @@ struct RtImpCsrGraph {
     std::vector<int> ghost_edge_idx; /* [n_ghost_edges], edge index p into col_idx */
 };
 
-/* Portable unmanaged-view copy helpers (zero copy on HostSpace, cudaMemcpy/hipMemcpy on GPU) */
+/* Portable unmanaged-view copy helpers strictly scoped to the foreground execution instance
+ * (never calling global Kokkos::fence() so Engine 1 background training streams never stall). */
+static inline RtExecSpace rt_fg_exec() {return RtExecSpace{};}
+
 template <typename T>
 static void rt_copy_h2d(T *d_dst, const T *h_src, size_t n)
 {
     if(n == 0 || !d_dst || !h_src) {return;}
     Kokkos::View<T*, RtMemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_dst, n);
     Kokkos::View<const T*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(h_src, n);
-    Kokkos::deep_copy(dv, hv);
+    RtExecSpace ex = rt_fg_exec();
+    Kokkos::deep_copy(ex, dv, hv);
+    ex.fence();
 }
 
 template <typename T>
@@ -209,7 +214,9 @@ static void rt_copy_d2h(T *h_dst, const T *d_src, size_t n)
     if(n == 0 || !h_dst || !d_src) {return;}
     Kokkos::View<T*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(h_dst, n);
     Kokkos::View<const T*, RtMemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_src, n);
-    Kokkos::deep_copy(hv, dv);
+    RtExecSpace ex = rt_fg_exec();
+    Kokkos::deep_copy(ex, hv, dv);
+    ex.fence();
 }
 
 template <typename T>
@@ -218,7 +225,8 @@ static void rt_copy_d2d(T *d_dst, const T *d_src, size_t n)
     if(n == 0 || !d_dst || !d_src) {return;}
     Kokkos::View<T*, RtMemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dd(d_dst, n);
     Kokkos::View<const T*, RtMemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ds(d_src, n);
-    Kokkos::deep_copy(dd, ds);
+    RtExecSpace ex = rt_fg_exec();
+    Kokkos::deep_copy(ex, dd, ds);
 }
 
 template <typename T>
@@ -2933,7 +2941,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                 rt_compute_cell_src_rates_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_srcs, n_src_glob,
                                               ws.d_src_rates, ws.d_band_src);
             }
-            Kokkos::fence();
+            rt_fg_exec().fence();
         } catch(...) {
             stg_ok_loc = 0;
         }
@@ -2961,7 +2969,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                 std::fill(h_all_dt.begin(), h_all_dt.end(), dt_m);
                 rt_copy_h2d(ws.d_act, h_all_act.data(), (size_t)n_core_glob);
                 rt_copy_h2d(ws.d_cdt, h_all_dt.data(),  (size_t)n_core_glob);
-                Kokkos::fence();
+                rt_fg_exec().fence();
             } catch(...) {
                 pre_sch_loc = 0;
             }
@@ -2989,7 +2997,7 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                                                           /*as_continuous_je=*/true, ws.d_band_src);
                     rt_refresh_compact_gradients_dev(ws.d_P_sub, ws.d_C_sub, n_core_glob, ws.d_row_ptr, ws.d_col_idx, nullptr);
                     rt_schur_assemble_dev(ws, n_core_glob, n_tot, nnz, dt_m);
-                    Kokkos::fence();
+                    rt_fg_exec().fence();
                 } catch(...) {
                     asm_ok_loc = 0;
                 }

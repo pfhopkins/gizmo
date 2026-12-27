@@ -89,13 +89,17 @@ static void ml_rt_dev_free(T *&ptr, size_t &cap)
     cap = 0;
 }
 
+static inline MlRtExecSpace ml_rt_fg_exec() {return MlRtExecSpace{};}
+
 template <typename T>
 static void ml_rt_copy_d2h(T *dst, const T *src, size_t n)
 {
     if(n == 0 || !dst || !src) {return;}
     Kokkos::View<const T*, MlRtMemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(src, n);
     Kokkos::View<T*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(dst, n);
-    Kokkos::deep_copy(hv, dv);
+    MlRtExecSpace ex = ml_rt_fg_exec();
+    Kokkos::deep_copy(ex, hv, dv);
+    ex.fence();
 }
 
 /* Inline register-only 12->24->24->1 tanh-tanh-linear forward evaluation matching Engine 1 */
@@ -303,7 +307,8 @@ static void ml_rt_compute_multihop_dev(MlRtNnDevWs &ws, const RtImplicitDevView 
     const int n_work        = n_core * N_RT_FREQ_BINS;
 
     /* Pass 1: exact normalized Jacobi residual + 1-hop Jacobi smoother */
-    Kokkos::parallel_for("ml_rt_hop1_res", Kokkos::RangePolicy<MlRtExecSpace>(0, n_work),
+    MlRtExecSpace fg_exec = ml_rt_fg_exec();
+    Kokkos::parallel_for("ml_rt_hop1_res", Kokkos::RangePolicy<MlRtExecSpace>(fg_exec, 0, n_work),
         KOKKOS_LAMBDA(const int idx) {
             const int kf = idx / n_core;
             const int i  = idx - kf * n_core;
@@ -327,7 +332,7 @@ static void ml_rt_compute_multihop_dev(MlRtNnDevWs &ws, const RtImplicitDevView 
         });
 
     /* Pass 2: 2-hop Jacobi smoother reading d_u_1hop across all bands & cells */
-    Kokkos::parallel_for("ml_rt_hop2", Kokkos::RangePolicy<MlRtExecSpace>(0, n_work),
+    Kokkos::parallel_for("ml_rt_hop2", Kokkos::RangePolicy<MlRtExecSpace>(fg_exec, 0, n_work),
         KOKKOS_LAMBDA(const int idx) {
             const int kf = idx / n_core;
             const int i  = idx - kf * n_core;
@@ -438,7 +443,8 @@ static void ml_rt_predict_warm_kernel_dev(MlRtNnDevWs &ws, const RtImplicitDevVi
     const double *d_r_jac     = ws.d_r_jac;
     double       *d_warm_u    = dv.d_warm_u;
 
-    Kokkos::parallel_for("ml_rt_nn_warm_eval", Kokkos::RangePolicy<MlRtExecSpace>(0, n_core * N_RT_FREQ_BINS),
+    MlRtExecSpace fg_exec = ml_rt_fg_exec();
+    Kokkos::parallel_for("ml_rt_nn_warm_eval", Kokkos::RangePolicy<MlRtExecSpace>(fg_exec, 0, n_core * N_RT_FREQ_BINS),
         KOKKOS_LAMBDA(const int idx) {
             const int kf = idx / n_core;
             const int i  = idx - kf * n_core;
@@ -491,7 +497,8 @@ static bool ml_rt_extract_teacher_dev(MlRtNnDevWs &ws, const RtImplicitDevView &
     const int n_slots = std::min(ML_RT_MAX_TEACH, (total_pairs + stride - 1) / stride);
 
     try {
-        Kokkos::parallel_for("ml_rt_teach_extract", Kokkos::RangePolicy<MlRtExecSpace>(0, n_slots),
+        MlRtExecSpace fg_exec = ml_rt_fg_exec();
+        Kokkos::parallel_for("ml_rt_teach_extract", Kokkos::RangePolicy<MlRtExecSpace>(fg_exec, 0, n_slots),
             KOKKOS_LAMBDA(const int slot) {
                 const int idx = slot * stride;
                 if(idx >= total_pairs) {d_tY[slot] = 1.0e30; return;}
@@ -556,7 +563,8 @@ static double ml_rt_eval_xval_rmse_dev(const RtImplicitDevView &dv, int n_core, 
     int n_bad = 0;
     /* Select eligible rows strictly by reference state (uj, us > 1e-10). Any eligible row whose
      * warm prediction collapses (<= 1e-10) or produces a nonfinite log-error counts as a hard failure! */
-    Kokkos::parallel_reduce("ml_rt_xval_rmse", Kokkos::RangePolicy<MlRtExecSpace>(0, n_core * N_RT_FREQ_BINS),
+    MlRtExecSpace fg_exec = ml_rt_fg_exec();
+    Kokkos::parallel_reduce("ml_rt_xval_rmse", Kokkos::RangePolicy<MlRtExecSpace>(fg_exec, 0, n_core * N_RT_FREQ_BINS),
         KOKKOS_LAMBDA(const int idx, double &lmse, int &lnv, int &lbad) {
             const int kf = idx / n_core;
             const int i  = idx - kf * n_core;
@@ -1368,15 +1376,17 @@ bool ml_op_rt_self_test_all(MPI_Comm comm)
             if(!ml_rt_verify_new_generation_rmse_collective(comm, &g_ml_rt_ctx, lease, nb_dec)) {ok = 0;}
             /* Device-vs-host parity on leased dev_params */
             const double *d_p = lease.dev_params;
-            Kokkos::View<double*, MlRtMemSpace> d_out("ml_rt_u_out", 1);
-            Kokkos::parallel_for("ml_rt_u_eval", Kokkos::RangePolicy<MlRtExecSpace>(0, 1),
+            Kokkos::View<double*, MlRtMemSpace> d_out(Kokkos::view_alloc(fg_exec, "ml_rt_u_out"), 1);
+            Kokkos::parallel_for("ml_rt_u_eval", Kokkos::RangePolicy<MlRtExecSpace>(fg_exec, 0, 1),
                 KOKKOS_LAMBDA(const int) {
                     double xi[ML_RT_NN_IN], yo[ML_RT_NN_OUT];
                     for(int f = 0; f < ML_RT_NN_IN; f++) {xi[f] = 0.1 * (double)(f - 6);}
                     ml_rt_mlp_eval_dev(d_p, xi, yo);
                     d_out(0) = yo[0];
                 });
-            auto h_out = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_out);
+            auto h_out = Kokkos::create_mirror_view(d_out);
+            Kokkos::deep_copy(fg_exec, h_out, d_out);
+            fg_exec.fence();
             std::vector<double> h_par(lease.arch.n_params, 0.0);
             double yo_h[ML_RT_NN_OUT] = {0.0};
             if(!ml_engine_copy_leased_params_host(lease, h_par.data(), lease.arch.n_params)) {ok = 0;}
