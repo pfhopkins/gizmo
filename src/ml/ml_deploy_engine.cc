@@ -1722,6 +1722,10 @@ bool ml_deploy_save_state(FILE *fd)
         return a.slot_id < b.slot_id;
     });
 
+    /* Shared serialized GMLD record limit (sized for live + dormant records across subsystems). */
+    constexpr uint32_t GMLD_MAX_SERIALIZED_RECS = (uint32_t)(ML_DEPLOY_MAX_REGIONS * 4);
+    if(recs.size() > (size_t)GMLD_MAX_SERIALIZED_RECS) {return false;}
+
     uint64_t chk = 14695981039346656037ULL;
     const char magic[4] = {'G', 'M', 'L', 'D'};
     const uint32_t hdr[3] = {1u, (uint32_t)recs.size(), 0u};
@@ -1792,8 +1796,9 @@ bool ml_deploy_load_state_staged(FILE *fd, bool saw_eof)
         return false;
     }
     chk = ml_fnv1a64_bytes(hdr, sizeof(hdr), chk);
+    constexpr uint32_t GMLD_MAX_SERIALIZED_RECS = (uint32_t)(ML_DEPLOY_MAX_REGIONS * 4);
     const uint32_t ver = hdr[0], n_rec = hdr[1], resv = hdr[2];
-    if(ver != 1u || n_rec > (uint32_t)ML_DEPLOY_MAX_REGIONS || resv != 0u) {
+    if(ver != 1u || n_rec > GMLD_MAX_SERIALIZED_RECS || resv != 0u) {
         g_staged_gmld.status = GMLD_STAGE_CORRUPT;
         return false;
     }

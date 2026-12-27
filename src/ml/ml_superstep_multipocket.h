@@ -1763,43 +1763,50 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         return false;
     }
 
-    std::vector<double> rec_ub((size_t)n_local, -1.0), rec_duc((size_t)n_local, 0.0), rec_ne((size_t)n_local, -1.0);
+    std::vector<double> rec_ub, rec_duc, rec_ne;
     int cool_loc = 1;
+    try {
+        rec_ub.assign((size_t)n_local, -1.0);
+        rec_duc.assign((size_t)n_local, 0.0);
+        rec_ne.assign((size_t)n_local, -1.0);
 #if defined(COOLING) && !defined(RADTRANSFER)
-    if(pc.meta.has_gas) {
-        const double v_sc_rec = cf_compute_v_scale_collective(pc.open_states, pc.meta);
-        std::vector<int> g_idx, g_pos;
-        std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
-        for(int k = 0; k < n_local; k++) {
-            if(pc.open_states[(size_t)k].is_gas) {
-                const double dtk_k = ml_cf_eval_dt_kick(pc.open_states[(size_t)k], v_sc_rec, dt_el);
-                g_pos.push_back(k);
-                g_idx.push_back(pc.member_indices[(size_t)k]);
-                u0_v.push_back(pc.open_states[(size_t)k].u);
-                ua_v.push_back(ml_cf_thermal_baseline(pc.open_states[(size_t)k].u,
-                                                      pc.open_states[(size_t)k].dtu_hyd,
-                                                      dtk_k, (double)All.MinEgySpec));
-                rho0_v.push_back(pc.open_states[(size_t)k].rho);
-                ne0_v.push_back(pc.open_states[(size_t)k].ne);
-            }
-        }
-        if(!g_idx.empty()) {
-            std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
-            if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
-                                               u0_v.data(), ua_v.data(), dt_el, CF_GAS_GAMMA,
-                                               u1_v.data(), dc_v.data(), ne_v.data(),
-                                               rho0_v.data(), ne0_v.data())) {
-                for(size_t g = 0; g < g_idx.size(); g++) {
-                    rec_ub[(size_t)g_pos[g]]  = u1_v[g];
-                    rec_duc[(size_t)g_pos[g]] = dc_v[g];
-                    rec_ne[(size_t)g_pos[g]]  = ne_v[g];
+        if(pc.meta.has_gas) {
+            const double v_sc_rec = cf_compute_v_scale_collective(pc.open_states, pc.meta);
+            std::vector<int> g_idx, g_pos;
+            std::vector<double> u0_v, ua_v, rho0_v, ne0_v;
+            for(int k = 0; k < n_local; k++) {
+                if(pc.open_states[(size_t)k].is_gas) {
+                    const double dtk_k = ml_cf_eval_dt_kick(pc.open_states[(size_t)k], v_sc_rec, dt_el);
+                    g_pos.push_back(k);
+                    g_idx.push_back(pc.member_indices[(size_t)k]);
+                    u0_v.push_back(pc.open_states[(size_t)k].u);
+                    ua_v.push_back(ml_cf_thermal_baseline(pc.open_states[(size_t)k].u,
+                                                          pc.open_states[(size_t)k].dtu_hyd,
+                                                          dtk_k, (double)All.MinEgySpec));
+                    rho0_v.push_back(pc.open_states[(size_t)k].rho);
+                    ne0_v.push_back(pc.open_states[(size_t)k].ne);
                 }
-            } else {
-                cool_loc = 0;
+            }
+            if(!g_idx.empty()) {
+                std::vector<double> u1_v(g_idx.size(), 0.0), dc_v(g_idx.size(), 0.0), ne_v(g_idx.size(), 0.0);
+                if(ml_op_cooling_eval_strang_batch(/*use_neural=*/false, g_idx.data(), (int)g_idx.size(),
+                                                   u0_v.data(), ua_v.data(), dt_el, CF_GAS_GAMMA,
+                                                   u1_v.data(), dc_v.data(), ne_v.data(),
+                                                   rho0_v.data(), ne0_v.data())) {
+                    for(size_t g = 0; g < g_idx.size(); g++) {
+                        rec_ub[(size_t)g_pos[g]]  = u1_v[g];
+                        rec_duc[(size_t)g_pos[g]] = dc_v[g];
+                        rec_ne[(size_t)g_pos[g]]  = ne_v[g];
+                    }
+                } else {
+                    cool_loc = 0;
+                }
             }
         }
-    }
 #endif
+    } catch(...) {
+        cool_loc = 0;
+    }
     int cool_all = 0;
     MPI_Allreduce(&cool_loc, &cool_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     std::vector<MlCfMemberOut> rec_out, cand_out;
@@ -1903,6 +1910,24 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
         for(int b = 0; b < TIMEBINS; b++) {
             if(TimeBinActive[b]) {n_act_cur_el += TimeBinCount[b];}
         }
+        /* Populate exact restored-member exclusion mask for the near-field scan (rollback clears
+         * pc.is_inflight before calling recovery; reusing pc.is_inflight keeps O(M_local) work
+         * and prevents counting pocket members as exterior mass!). */
+        int mask_ok_loc = 1, mask_ok_all = 0;
+        try {
+            if(pc.is_inflight.size() < (size_t)std::max(0, NumPart)) {
+                pc.is_inflight.assign((size_t)std::max(0, NumPart), 0u);
+            }
+        } catch(...) {mask_ok_loc = 0;}
+        MPI_Allreduce(&mask_ok_loc, &mask_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!mask_ok_all) {
+            cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: exclusion mask alloc failed during elapsed recovery");
+            return false;
+        }
+        for(int k = 0; k < n_local; k++) {
+            const int i = pc.member_indices[(size_t)k];
+            if(i >= 0 && i < (int)pc.is_inflight.size()) {pc.is_inflight[(size_t)i] = 1u;}
+        }
         const double r_cert_el = 1.01 * glob_r_el + 0.65 * pc.meta.r_cut;
         const int rec_g_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act_cur_el);
         const CfExtGravCert rec_cert = cf_certify_exterior_gravity_bound(
@@ -1912,6 +1937,10 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
             /*v_tol_frac=*/0.05, rec_g_cap, /*is_closing=*/true,
             pc.is_inflight.empty() ? nullptr : pc.is_inflight.data(),
             pc.is_inflight.size(), nullptr, 0.0);
+        for(int k = 0; k < n_local; k++) {
+            const int i = pc.member_indices[(size_t)k];
+            if(i >= 0 && i < (int)pc.is_inflight.size()) {pc.is_inflight[(size_t)i] = 0u;}
+        }
         if(rec_cert != CF_EXT_GRAV_OK) {
             cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: elapsed-interval exterior-gravity certification failed or unavailable");
             return false;
@@ -4081,12 +4110,12 @@ static inline bool cf_is_discrete_event_writer(int i, int event_kind)
     return true; /* unrecognized event kind: conservatively assume writer */
 }
 
-static void cf_before_discrete_event(int event_kind)
+static void cf_record_discrete_event_grid_spheres(int event_kind)
 {
-    /* Record local O(N_active_sources) interaction spheres for events that kick inactive neighbor
-     * velocities or convert gas in-place (STARFORM under GALSF_SUBGRID_WINDS sets force_rebuild);
-     * SINK_SPAWN changes topo_ep automatically, RT_INJECT does not kick velocities, and any
-     * unrecognized event kind conservatively sets force_rebuild. */
+    /* Record local O(N_active_sources) interaction spheres for upcoming native writes that kick
+     * inactive neighbor velocities or convert gas in-place (STARFORM under GALSF_SUBGRID_WINDS
+     * sets force_rebuild; SINK_SPAWN changes topo_ep automatically; RT_INJECT does not kick
+     * velocities; unrecognized event kinds conservatively set force_rebuild). */
     if(g_cf_spatial_grid.built_n > 0 && !g_cf_spatial_grid.force_rebuild) {
 #ifdef GALSF_SUBGRID_WINDS
         if(event_kind == ML_SS_EVENT_STARFORM) {
@@ -4113,7 +4142,17 @@ static void cf_before_discrete_event(int event_kind)
             g_cf_spatial_grid.force_rebuild = true;
         }
     }
-    if(g_cf_open_count == 0) {return;}
+}
+
+static void cf_before_discrete_event(int event_kind)
+{
+    /* 1. Recover overlapping open pockets FIRST against the still-valid pre-event CfSpatialGrid
+     *    so elapsed-interval exterior-gravity certification is NEVER invalidated by pending spheres
+     *    for the upcoming native event write! */
+    if(g_cf_open_count == 0) {
+        cf_record_discrete_event_grid_spheres(event_kind);
+        return;
+    }
     bool any_ev_int = false;
     const bool kick2_ahead = (event_kind == ML_SS_EVENT_LOCAL_FB);
     const bool cool_ahead  = (event_kind != ML_SS_EVENT_STARFORM);
@@ -4231,6 +4270,8 @@ static void cf_before_discrete_event(int event_kind)
             g_cf_grav_rerun_needed = 0;
         }
     }
+    /* 2. Now queue interaction spheres / invalidation for the upcoming native feedback/SF write. */
+    cf_record_discrete_event_grid_spheres(event_kind);
 }
 
 /* Pre- and post-density cross-boundary hydro separation check for all open core-flow gas pockets:
