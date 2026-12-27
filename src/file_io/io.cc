@@ -12,6 +12,9 @@
 #ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
@@ -128,6 +131,9 @@ void savepositions(int num)
     if (num % N_chimes_full_output_freq == 0) {Chimes_incl_full_output = 1;} else {Chimes_incl_full_output = 0;}
 #endif
 
+#ifdef ML_SUPERSTEP
+    ml_superstep_before_snapshot_write();
+#endif
     rearrange_particle_sequence();
     gizmo_exit_bad_stop_if_requested("io:after_rearrange"); /* a refused rearrange must not be followed by a write */
     All.NumForcesSinceLastTreeBuild = (long long) (1 + All.TreeRebuild_ActiveFraction * All.TotNumPart);    /* ensures that new tree will be constructed */
@@ -265,6 +271,11 @@ void savepositions(int num)
 
         cpu_charge(CPU_SNAPSHOT, measure_time());
 }
+#ifdef ML_SUPERSTEP
+    /* Complete snapshot unstaging & rank-local rearrangement rebind STRICTLY BEFORE FoF/SUBFIND
+     * group finding, which may invoke domain_Decomposition() and migrate particles across ranks! */
+    ml_superstep_after_snapshot_write();
+#endif
 
 #ifdef FOF
     if(RestartFlag != 4)

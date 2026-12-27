@@ -851,13 +851,6 @@ void run(void)
 
 #ifdef ML_SUPERSTEP
         ml_superstep_before_closing_kick();
-        if(All.Ti_nextoutput >= 0 && All.Ti_nextoutput < TIMEBASE && All.Ti_Current == All.Ti_nextoutput) {
-            gizmo_full_drift_to(All.Ti_Current);
-            ml_superstep_before_snapshot_write();
-            savepositions(All.SnapshotFileCount++);
-            ml_superstep_after_snapshot_write();
-            All.Ti_nextoutput = find_next_outputtime(All.Ti_nextoutput + 1);
-        }
 #endif
         do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
 #ifdef ML_SUPERSTEP
@@ -895,6 +888,14 @@ void run(void)
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */
 #ifdef ML_SUPERSTEP
         ml_superstep_end_of_step();
+        /* Deferred closing-tick snapshot runs strictly AFTER closing kicks, cooling, and suppression
+         * cleanup so FoF/SUBFIND group finding inside savepositions() never migrates armed closing/cooling
+         * suppression across MPI ranks and writes the completed synchronized state! */
+        if(All.Ti_nextoutput >= 0 && All.Ti_nextoutput < TIMEBASE && All.Ti_Current == All.Ti_nextoutput) {
+            gizmo_full_drift_to(All.Ti_Current);
+            savepositions(All.SnapshotFileCount++);
+            All.Ti_nextoutput = find_next_outputtime(All.Ti_nextoutput + 1);
+        }
 #endif
         LEDGER_STEP("step_end");
 
@@ -1502,13 +1503,7 @@ void find_next_sync_point_and_drift(void)
          * legacy compute_potential() (gravity/potential.cc) and
          * OUTPUT_RECOMPUTE_POTENTIAL flag are retired. */
         gizmo_full_drift_to(All.Ti_Current); /* lazy-drift sync: snapshot writes all-particle predicted state */
-#ifdef ML_SUPERSTEP
-        ml_superstep_before_snapshot_write();
-#endif
         savepositions(All.SnapshotFileCount++);	/* write snapshot file */
-#ifdef ML_SUPERSTEP
-        ml_superstep_after_snapshot_write();
-#endif
         All.Ti_nextoutput = find_next_outputtime(All.Ti_nextoutput + 1);
     }
 

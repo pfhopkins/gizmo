@@ -11609,21 +11609,12 @@ void ml_superstep_before_snapshot_write(void)
                              ? std::min(g_ss_ctx.member_indices.size(), g_ss_ctx.open_snaps_local.size()) : 0u;
     int pre_loc = 1;
     try {
+        /* Copy existing O(M_local) keyed suppression cohorts (ZERO O(NumPart) mask scans!). */
         if(g_ss_ctx.has_closing_supp) {
-            const int lim = std::min(NumPart, (int)g_ss_ctx.is_closing_suppressed.size());
-            for(int i = 0; i < lim; i++) {
-                if(g_ss_ctx.is_closing_suppressed[(size_t)i]) {
-                    g_ss_ctx.snap_closing_supp_keys.push_back(make_particle_key(i));
-                }
-            }
+            g_ss_ctx.snap_closing_supp_keys = g_ss_ctx.closing_keys_local;
         }
         if(g_ss_ctx.cooling_suppressed_this_step) {
-            const int lim = std::min(NumPart, (int)g_ss_ctx.is_cooling_suppressed.size());
-            for(int i = 0; i < lim; i++) {
-                if(g_ss_ctx.is_cooling_suppressed[(size_t)i]) {
-                    g_ss_ctx.snap_cooling_supp_keys.push_back(make_particle_key(i));
-                }
-            }
+            g_ss_ctx.snap_cooling_supp_keys = g_ss_ctx.cooling_keys_local;
         }
         if(!g_ss_ctx.carried_dp_idx.empty() &&
            cdec0 == g_ss_ctx.carried_dp_decomps && crearr0 == g_ss_ctx.carried_dp_rearranges) {
@@ -11658,7 +11649,7 @@ void ml_superstep_before_snapshot_write(void)
         return;
     }
     if(g_ss_ctx.has_closing_supp || g_ss_ctx.cooling_suppressed_this_step ||
-       !g_ss_ctx.snap_carried_dp_keys.empty()) {
+       !g_ss_ctx.snap_carried_dp_keys.empty() || need_prim_vel) {
         g_ss_ctx.snap_supp_decomps     = cdec0;
         g_ss_ctx.snap_supp_rearranges  = crearr0;
         g_ss_ctx.snap_supp_stamp_valid = true;
@@ -11695,7 +11686,7 @@ void ml_superstep_after_snapshot_write(void)
     MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     if(need_any) {
         std::vector<uint8_t> close_tmp, cool_tmp;
-        std::vector<int> dp_tmp;
+        std::vector<int> dp_tmp, mem_idx_tmp;
         int rm_loc = 1;
         if(loc_rearr) {
             struct SsSnapKHash {
@@ -11729,6 +11720,14 @@ void ml_superstep_after_snapshot_write(void)
                         dp_tmp.push_back(it->second);
                     }
                 }
+                if(rm_loc && g_ss_ctx.snap_vel_swapped) {
+                    mem_idx_tmp.reserve(g_ss_ctx.member_keys.size());
+                    for(const auto &k : g_ss_ctx.member_keys) {
+                        auto it = k2p.find(k);
+                        if(it == k2p.end() || it->second < 0 || it->second >= NumPart) {rm_loc = 0; break;}
+                        mem_idx_tmp.push_back(it->second);
+                    }
+                }
             } catch(...) {
                 rm_loc = 0;
             }
@@ -11754,6 +11753,7 @@ void ml_superstep_after_snapshot_write(void)
                 g_ss_ctx.carried_dp_decomps    = cdec;
                 g_ss_ctx.carried_dp_rearranges = crearr;
             }
+            if(g_ss_ctx.snap_vel_swapped) {g_ss_ctx.member_indices.swap(mem_idx_tmp);}
         }
     }
     g_ss_ctx.snap_closing_supp_keys.clear();
