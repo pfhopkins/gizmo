@@ -658,95 +658,112 @@ static bool ml_rt_submit_async_dag_train(MPI_Comm comm, uint64_t topo_epoch,
             const int rec_w = ML_RT_NN_IN + ML_RT_NN_OUT + 1;
             const int n_use = std::min(n_sam, ML_RT_MAX_TEACH);
             const int stride = std::max(1, n_sam / n_use);
-            std::vector<double> tr_recs;
-            std::vector<uint64_t> tr_keys;
-            tr_recs.reserve((size_t)n_use * (size_t)rec_w);
-            tr_keys.reserve((size_t)n_use);
-            const uint64_t htok = g_ml_rt_ctx.next_holdout_tok++;
+            const uint64_t htok = g_ml_rt_ctx.next_holdout_tok;
             nb.holdout_token = htok;
-            std::vector<double> ho_recs;
-            int ho_cnt = 0;
+            try {
+                std::vector<double> tr_recs;
+                std::vector<uint64_t> tr_keys;
+                tr_recs.reserve((size_t)n_use * (size_t)rec_w);
+                tr_keys.reserve((size_t)n_use);
+                std::vector<double> ho_recs;
+                int ho_cnt = 0;
 
-            int w_cnt = 0;
-            for(int s = 0; s < n_sam && w_cnt < n_use; s += stride) {
-                double row[ML_RT_NN_IN + ML_RT_NN_OUT + 1];
-                for(int f = 0; f < ML_RT_NN_IN; f++) {
-                    row[f] = (X_raw[(size_t)s * (size_t)ML_RT_NN_IN + (size_t)f] - nb.mid[f]) / nb.half[f];
+                int w_cnt = 0;
+                for(int s = 0; s < n_sam && w_cnt < n_use; s += stride) {
+                    double row[ML_RT_NN_IN + ML_RT_NN_OUT + 1];
+                    for(int f = 0; f < ML_RT_NN_IN; f++) {
+                        row[f] = (X_raw[(size_t)s * (size_t)ML_RT_NN_IN + (size_t)f] - nb.mid[f]) / nb.half[f];
+                    }
+                    for(int o = 0; o < ML_RT_NN_OUT; o++) {
+                        row[ML_RT_NN_IN + o] = Y_raw[(size_t)s * (size_t)ML_RT_NN_OUT + (size_t)o] / nb.y_scale[o];
+                    }
+                    row[ML_RT_NN_IN + ML_RT_NN_OUT] = 1.0;
+                    if((w_cnt % 7) == 0) {
+                        for(int j = 0; j < rec_w; j++) {ho_recs.push_back(row[j]);}
+                        ho_cnt++;
+                    } else {
+                        for(int j = 0; j < rec_w; j++) {tr_recs.push_back(row[j]);}
+                        tr_keys.push_back((uint64_t)(w_cnt + 1));
+                    }
+                    w_cnt++;
                 }
-                for(int o = 0; o < ML_RT_NN_OUT; o++) {
-                    row[ML_RT_NN_IN + o] = Y_raw[(size_t)s * (size_t)ML_RT_NN_OUT + (size_t)o] / nb.y_scale[o];
-                }
-                row[ML_RT_NN_IN + ML_RT_NN_OUT] = 1.0;
-                if((w_cnt % 7) == 0) {
-                    for(int j = 0; j < rec_w; j++) {ho_recs.push_back(row[j]);}
-                    ho_cnt++;
-                } else {
-                    for(int j = 0; j < rec_w; j++) {tr_recs.push_back(row[j]);}
-                    tr_keys.push_back((uint64_t)(w_cnt + 1));
-                }
-                w_cnt++;
-            }
 
-            if(tr_keys.size() < 32u || ho_cnt <= 0 ||
-               !ml_engine_set_slot_owner(g_ml_rt_ctx.op_id, 0, 0) ||
-               !ml_engine_stage_samples_host(g_ml_rt_ctx.op_id, 0, tr_recs.data(), tr_keys.data(),
-                                             nullptr, (int)tr_keys.size(), false)) {
-                sub_ok = 0;
-            } else {
-                MlDagRequest dreq{};
-                dreq.topology_epoch = topo_epoch;
-                dreq.split_seed     = g_ml_rt_ctx.next_pub_tok++;
-                dreq.total_steps    = 160;
-                dreq.quantum_steps  = 8;
-                dreq.priority       = 3.0;
-                dreq.warm_start     = 0;
-                dreq.local_only     = 0; /* collective publish via run.cc:483,522 */
-                dreq.n_aux          = (uint32_t)ML_RT_AUX_COUNT;
-                ml_rt_pack_norm_aux(nb, dreq.aux);
-                dreq.meta.valid          = 1;
-                dreq.meta.phi_scale      = 1.0;
-                dreq.meta.ood_max_norm   = 4.0;
-                dreq.meta.topology_epoch = topo_epoch;
-                for(int f = 0; f < ML_RT_NN_IN; f++) {
-                    dreq.meta.in_min[f] = -4.0;
-                    dreq.meta.in_max[f] =  4.0;
-                }
-                if(ml_engine_dag_submit(g_ml_rt_ctx.op_id, 0, dreq) == 0ULL) {
+                if(tr_keys.size() < 32u || ho_cnt <= 0 ||
+                   !ml_engine_set_slot_owner(g_ml_rt_ctx.op_id, 0, 0) ||
+                   !ml_engine_stage_samples_host(g_ml_rt_ctx.op_id, 0, tr_recs.data(), tr_keys.data(),
+                                                 nullptr, (int)tr_keys.size(), false)) {
                     sub_ok = 0;
                 } else {
-                    auto &sl = g_ml_rt_ctx.holdout_ring[htok % (uint64_t)MlOpRtCtx::HOLDOUT_RING_SZ];
-                    sl.token = htok;
-                    sl.cnt   = ho_cnt;
-                    sl.recs  = ho_recs;
-                    g_ml_rt_ctx.stat_async_submits++;
-                    pushed_ho   = 1;
-                    pushed_htok = htok;
-                    pushed_cnt  = ho_cnt;
-                    pushed_recs = std::move(ho_recs);
+                    MlDagRequest dreq{};
+                    dreq.topology_epoch = topo_epoch;
+                    dreq.split_seed     = g_ml_rt_ctx.next_pub_tok++;
+                    dreq.total_steps    = 160;
+                    dreq.quantum_steps  = 8;
+                    dreq.priority       = 3.0;
+                    dreq.warm_start     = 0;
+                    dreq.local_only     = 0; /* collective publish via run.cc:483,522 */
+                    dreq.n_aux          = (uint32_t)ML_RT_AUX_COUNT;
+                    ml_rt_pack_norm_aux(nb, dreq.aux);
+                    dreq.meta.valid          = 1;
+                    dreq.meta.phi_scale      = 1.0;
+                    dreq.meta.ood_max_norm   = 4.0;
+                    dreq.meta.topology_epoch = topo_epoch;
+                    for(int f = 0; f < ML_RT_NN_IN; f++) {
+                        dreq.meta.in_min[f] = -4.0;
+                        dreq.meta.in_max[f] =  4.0;
+                    }
+                    if(ml_engine_dag_submit(g_ml_rt_ctx.op_id, 0, dreq) == 0ULL) {
+                        sub_ok = 0;
+                    } else {
+                        g_ml_rt_ctx.stat_async_submits++;
+                        pushed_ho   = 1;
+                        pushed_htok = htok;
+                        pushed_cnt  = ho_cnt;
+                        pushed_recs = std::move(ho_recs);
+                    }
                 }
+            } catch(...) {
+                sub_ok = 0;
+                pushed_ho = 0;
+                pushed_cnt = 0;
+                pushed_recs.clear();
             }
         }
     }
     /* Keep generation-bound holdout ring & token counter rank-identical across all MPI ranks so
-     * GMLB restart trailer digests match identically across ranks and warm-start survives restart! */
+     * GMLB restart trailer digests match identically across ranks and warm-start survives restart!
+     * Guard receive-buffer allocation collectively BEFORE the payload broadcast and publish on
+     * ALL ranks ONLY after every rank succeeded! */
     uint64_t sync_u64[4] = {
         (uint64_t)(pushed_ho ? 1 : 0),
-        g_ml_rt_ctx.next_holdout_tok,
+        g_ml_rt_ctx.next_holdout_tok + (uint64_t)(pushed_ho ? 1 : 0),
         pushed_htok,
         (uint64_t)(pushed_cnt > 0 ? pushed_cnt : 0)
     };
     MPI_Bcast(&sub_ok, 1, MPI_INT, 0, comm);
     MPI_Bcast(sync_u64, 4, MPI_UINT64_T, 0, comm);
-    g_ml_rt_ctx.next_holdout_tok = sync_u64[1];
     if(sync_u64[0] != 0ULL && sync_u64[3] > 0ULL) {
         const size_t n_dbl = (size_t)sync_u64[3] * (size_t)(ML_RT_NN_IN + ML_RT_NN_OUT + 1);
-        if(ThisTask != 0) {pushed_recs.resize(n_dbl);}
-        MPI_Bcast(pushed_recs.data(), (int)n_dbl, MPI_DOUBLE, 0, comm);
+        int rx_ok_loc = 1;
         if(ThisTask != 0) {
+            try {
+                pushed_recs.resize(n_dbl);
+            } catch(...) {
+                rx_ok_loc = 0;
+                pushed_recs.clear();
+            }
+        }
+        int rx_ok_all = 0;
+        MPI_Allreduce(&rx_ok_loc, &rx_ok_all, 1, MPI_INT, MPI_LAND, comm);
+        if(rx_ok_all) {
+            MPI_Bcast(pushed_recs.data(), (int)n_dbl, MPI_DOUBLE, 0, comm);
+            g_ml_rt_ctx.next_holdout_tok = sync_u64[1];
             auto &sl = g_ml_rt_ctx.holdout_ring[sync_u64[2] % (uint64_t)MlOpRtCtx::HOLDOUT_RING_SZ];
             sl.token = sync_u64[2];
             sl.cnt   = (int)sync_u64[3];
             sl.recs  = std::move(pushed_recs);
+        } else {
+            sub_ok = 0;
         }
     }
     g_ml_rt_ctx.stat_train_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -2346,7 +2346,9 @@ static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const
     const double v_com_mag = std::sqrt(vc[0]*vc[0] + vc[1]*vc[1] + vc[2]*vc[2]);
     const double a_com_mag = std::sqrt(ac[0]*ac[0] + ac[1]*ac[1] + ac[2]*ac[2]);
     const double dr_dom    = (glob_va[0] + v_com_mag) * dt_w + 0.5 * (glob_va[1] + a_com_mag) * dt_w * dt_w;
-    const double dr_in     = std::min(r_cut, v_char * dt_w);
+    /* Conservative per-member internal displacement bound (matches the hard 0.65*r_cut proposal cap
+     * so a single fast member in an otherwise slow cohort can NEVER escape the certified envelope!) */
+    const double dr_in     = 0.65 * r_cut;
     const double R_scan    = std::max(4.0 * r_cut, 1.5 * r_cut + dr_dom);
     /* Exact compiled gravity kernel origin slope (e.g. 32/3 for cubic spline, never Newtonian 2!) */
     const double c_kern_slope = std::max(12.0, std::fabs((double)kernel_gravity(0.0, 1.0, 1.0, 1)));
@@ -3303,7 +3305,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(pm.G_const > 0.0) {
             while(b_cut > glob_min_in + 1) {
                 const double dt_chk = (double)(1LL << b_cut) * All.Timebase_interval;
-                const double r_cert_dt = r_env_cert_open + std::min(0.65 * r_cut, v_char_open * dt_chk);
+                /* Full hard-enforced per-member trajectory envelope (0.65 * r_cut cap, never RMS v_char!) */
+                const double r_cert_dt = r_env_cert_open + 0.65 * r_cut;
                 if(cf_certify_exterior_gravity_bound(pm.x_com, pm.v_com, pm.a_com, r_cert_dt,
                                                      (long long)glob_keys_sorted.size(), glob_m[0],
                                                      pm.G_const, dt_chk, v_char_open,
@@ -4420,7 +4423,7 @@ static void cf_close_due_windows(void)
             MPI_Allreduce(&loc_h1_min, &glob_h1_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
             MPI_Allreduce(&loc_h1_max, &glob_h1_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
             if(!(glob_h1_min < 1.0e29)) {glob_h1_min = 0.0;}
-            const double r_cert_close = 1.01 * glob_r1_env + std::min(0.65 * pc.meta.r_cut, std::max(1.0e-6, pc.open_v_char) * pc.open_dt_phys);
+            const double r_cert_close = 1.01 * glob_r1_env + 0.65 * pc.meta.r_cut;
             const int close_g_cap = cf_allow_full_grid_rebuild()
                                   ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
             ext_grav_cert = cf_certify_exterior_gravity_bound(xc1_g, vc1_g, pc.meta.a_com, r_cert_close,

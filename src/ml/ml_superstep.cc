@@ -856,6 +856,7 @@ static inline bool ss_coreflow_eligible(void)
 {
 #if !defined(GIZMO_ML_STANDALONE_TEST) && !defined(PMGRID) && (NUMDIMS == 3) && \
     !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) && \
+    !defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) && \
     !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) && !defined(DM_FUZZY) && !defined(DM_SIDM)
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
