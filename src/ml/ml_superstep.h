@@ -315,6 +315,7 @@ void ml_superstep_on_particle_merge(uint64_t id_i, uint64_t ch_i, uint64_t gn_i,
 void ml_superstep_close_due_windows(void);
 void ml_superstep_after_gravity_before_closing_kick(void);
 bool ml_superstep_is_window_open(void);
+bool ml_superstep_is_primary_window_open(void);
 bool ml_superstep_is_inflight_member(int i);
 
 /* Mode B 5-path tree-only source mask (NEVER modifies P[i].Mass; NULL/false when inactive). */

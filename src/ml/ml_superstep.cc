@@ -5596,6 +5596,11 @@ bool ml_superstep_is_window_open(void)
     return (g_ss_ctx.window_open != 0) || (ml_ss_mp_coord::g_cf_open_count > 0);
 }
 
+bool ml_superstep_is_primary_window_open(void)
+{
+    return (g_ss_ctx.window_open != 0);
+}
+
 bool ml_superstep_is_inflight_member(int i)
 {
     if(i < 0) {return false;}

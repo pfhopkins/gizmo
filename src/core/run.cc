@@ -914,7 +914,7 @@ void run(void)
            && !ml_fewbody_is_window_open()
 #endif
 #ifdef ML_SUPERSTEP
-           && !ml_superstep_is_window_open()
+           && !ml_superstep_is_primary_window_open()
 #endif
            )
         {

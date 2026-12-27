@@ -293,19 +293,24 @@ KOKKOS_INLINE_FUNCTION void ml_cf_native_grav_pair_ags_dev(double r2, double hi_
  * from i -> j, A_ji = -A_ij) using piecewise-linear slope-limited face-reconstructed states
  * in the moving face frame v_f = 0.5*(v_i+v_j). In full GIZMO builds, dispatches directly
  * through native src/hydro/reimann.h Riemann_solver<false>() (supporting HYDRO_REPLACE_RIEMANN_KT,
- * HLLC, KT fallback, exact Riemann fallback, 1st-order cell-centered retry, and zero-velocity
- * retry, matching hydro_core_meshless_functions.h:922-1002 bit-for-bit!). Returns false if
- * all Riemann attempts still fail to yield positive finite pressure so the caller rejects
- * the entire proposal collectively instead of silently dropping the face. */
+ * HLLC, KT fallback, exact Riemann fallback, 1st-order cell-centered retry, zero-velocity
+ * retry, and the native MFM entropic face switch matching hydro_core_meshless_functions.h:922-1180
+ * bit-for-bit!). Geometric cell-volume density evolution uses the moving MFM face speed
+ * v_f = 0.5*(v_i+v_j) directly (never Fluxes.p/P_M, so KT enthalpy diffusion cannot induce
+ * spurious density drift at stationary contacts!). Returns false if all Riemann attempts still
+ * fail to yield positive finite pressure so the caller rejects the entire proposal collectively. */
 KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double Az,
                                                     double dv_cell_x, double dv_cell_y, double dv_cell_z,
                                                     double vL_rel_x, double vL_rel_y, double vL_rel_z,
                                                     double vR_rel_x, double vR_rel_y, double vR_rel_z,
                                                     double mi_mass, double ri_cell, double rj_cell,
                                                     double Pi_cell, double Pj_cell,
+                                                    double csi_cell, double csj_cell,
                                                     double ri_f, double rj_f,
                                                     double Pi_f, double Pj_f,
                                                     double csi_f, double csj_f,
+                                                    double vdotr2_phys, double dwkV2_i, double dwkV2_j,
+                                                    double cnum_i, double cnum_j,
                                                     double &ax_out, double &ay_out, double &az_out,
                                                     double &du_out, double &dlnr_out)
 {
@@ -361,12 +366,66 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     az_out = -(A_mag * inv_m) * fz;
     /* Exact pairwise-conserving thermal work: m_i du_i/dt = -(Fluxes.p + Fluxes.v . (v_f - v_i)) * A_mag */
     du_out = -(A_mag * inv_m) * (fp + 0.5 * (fx * dv_cell_x + fy * dv_cell_y + fz * dv_cell_z));
-    /* Signed effective contact speed S_eff = Fluxes.p / P_M (exact S_M for HLLC/Exact, signed for KT!) */
-    const double S_eff = fp / (double)ro.P_M;
-    dlnr_out = (ri_cell * inv_m) * (vL_cell - S_eff) * A_mag;
+
+#if defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(HYDRO_DISABLE_ENTROPIC_FACE_SWITCH) && \
+    (SLOPE_LIMITER_TOLERANCE < 2) && !defined(GENERAL_RELATIVITY)
+    /* Native MFM entropic face switch matching hydro_core_meshless_functions.h:1119-1180 bit-for-bit!
+     * Strictly symmetric trigger & strictly antisymmetric energy shift (dK + dU == 0 to machine precision). */
+    {
+        double eps_big = 0.5, eps_small = 1.0e-3;
+#if defined(FORCE_ENTROPIC_EOS_BELOW)
+        eps_small = (double)(FORCE_ENTROPIC_EOS_BELOW);
+#elif !defined(SELFGRAVITY_OFF)
+        eps_small = 1.0e-2; eps_big = 0.6;
+#endif
+        const double cmin_cell = (csi_cell < csj_cell) ? csi_cell : csj_cell;
+        const double SM_over_ceff = (cmin_cell > 1.0e-30) ? (fabs((double)ro.S_M) / cmin_cell) : 1.0e30;
+        if(SM_over_ceff < eps_big) {
+            int use_ent = 1;
+            const double facenorm_pm = (double)ro.P_M * A_mag;
+            const double PdV_fac     = (double)ro.P_M * vdotr2_phys;
+            const double PdV_i       = dwkV2_i * PdV_fac;
+            const double PdV_j       = dwkV2_j * PdV_fac;
+            const double du_old_rel  = -facenorm_pm * (double)ro.S_M; /* n_native = -n_cf => S_M_nat = -ro.S_M */
+            const double du_new_rel  = 0.5 * (PdV_i - PdV_j);
+            const double cnum_danger = (double)CONDITION_NUMBER_DANGER;
+            const double cnum2_pair  = cnum_i * cnum_i + cnum_j * cnum_j;
+            const double cnum_crit2  = cnum_danger * cnum_danger;
+            const double th_i        = Pi_cell / ml_cf_fmax(1.0e-30, ri_cell);
+            const double th_j        = Pj_cell / ml_cf_fmax(1.0e-30, rj_cell);
+            const double eps_th      = 1.001;
+            const double half_pm_dv  = 0.5 * facenorm_pm * dv_n_cell;
+            if(SM_over_ceff > eps_small && cnum2_pair < cnum_crit2) {
+                const double dtoj_old = -du_old_rel - half_pm_dv;
+                const double dtoj_new = -du_new_rel - half_pm_dv;
+                const double dtoi_old =  du_old_rel - half_pm_dv;
+                const double dtoi_new =  du_new_rel - half_pm_dv;
+                if(th_i > eps_th * th_j) {
+                    if(dtoj_old > 0.0 || (dtoj_old < 0.0 && dtoj_old > dtoj_new)) {use_ent = 0;}
+                } else if(eps_th * th_i < th_j) {
+                    if(dtoi_old > 0.0 || (dtoi_old < 0.0 && dtoi_old > dtoi_new)) {use_ent = 0;}
+                } else {
+                    if(dtoj_old < 0.0 && dtoj_old > dtoj_new) {use_ent = 0;}
+                    if(dtoi_old < 0.0 && dtoi_old > dtoi_new) {use_ent = 0;}
+                }
+            }
+            if(cnum2_pair >= cnum_crit2) {use_ent = 1;}
+            if(use_ent) {
+                du_out += (du_new_rel - du_old_rel) * inv_m;
+            }
+        }
+    }
+#else
+    (void)csi_cell; (void)csj_cell; (void)vdotr2_phys; (void)dwkV2_i; (void)dwkV2_j; (void)cnum_i; (void)cnum_j;
+#endif
+    /* Exact Lagrangian MFM geometric volume evolution from moving mesh face velocity v_f = 0.5*(v_i+v_j):
+     * dV_i/dt = sum_j (v_f - v_i).A_ij => d(ln rho_i)/dt = -(1/V_i) dV_i/dt = (ri_cell/m_i) * vL_cell * A_mag.
+     * Strictly decoupled from Riemann energy flux so KT enthalpy diffusion causes ZERO spurious density drift! */
+    dlnr_out = (ri_cell * inv_m) * vL_cell * A_mag;
     return true;
 #else
-    (void)rj_cell; (void)Pi_cell; (void)Pj_cell;
+    (void)rj_cell; (void)Pi_cell; (void)Pj_cell; (void)csi_cell; (void)csj_cell;
+    (void)vdotr2_phys; (void)dwkV2_i; (void)dwkV2_j; (void)cnum_i; (void)cnum_j;
     /* Standalone/non-gas fallback: exact HLLC Riemann solver */
     const double vL = vL_rel_x * nx + vL_rel_y * ny + vL_rel_z * nz;
     const double vR = vR_rel_x * nx + vR_rel_y * ny + vR_rel_z * nz;
@@ -386,18 +445,19 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     ax_out   = ffac * Ax;
     ay_out   = ffac * Ay;
     az_out   = ffac * Az;
-    const double dvol_rate = (vL_cell - S_star) * A_mag;
-    du_out   = (P_star * inv_m) * dvol_rate;
-    dlnr_out = (ri_cell * inv_m) * dvol_rate;
+    du_out   = (P_star * inv_m) * (vL_cell - S_star) * A_mag;
+    dlnr_out = (ri_cell * inv_m) * vL_cell * A_mag;
     return true;
 #endif
 }
 
 /* Invert symmetric 3x3 MFM matrix E = [e00,e01,e02,e11,e12,e22] with Hopkins (2015) Appendix C
- * Frobenius condition-number guard (cond < 100); returns 1 if well-conditioned, 0 for fallback. */
-KOKKOS_INLINE_FUNCTION int ml_cf_invert_sym3x3_dev(const double E[6], double B_out[6])
+ * Frobenius condition-number guard (cond < 100); returns 1 if well-conditioned (cond_out = cond),
+ * 0 for fallback (cond_out = 1e6 so entropic switch recognizes ill-conditioned stencils). */
+KOKKOS_INLINE_FUNCTION int ml_cf_invert_sym3x3_dev(const double E[6], double B_out[6], double &cond_out)
 {
     for(int q = 0; q < 6; q++) {B_out[q] = 0.0;}
+    cond_out = 1.0e6;
     const double e00 = E[0], e01 = E[1], e02 = E[2], e11 = E[3], e12 = E[4], e22 = E[5];
     const double tr  = e00 + e11 + e22;
     if(!(tr > 1.0e-30)) {return 0;}
@@ -419,6 +479,7 @@ KOKKOS_INLINE_FUNCTION int ml_cf_invert_sym3x3_dev(const double E[6], double B_o
     if(!(cond > 0.0 && cond < 100.0) || !isfinite(cond)) {return 0;}
     B_out[0] = b00; B_out[1] = b01; B_out[2] = b02;
     B_out[3] = b11; B_out[4] = b12; B_out[5] = b22;
+    cond_out = cond;
     return 1;
 }
 
@@ -1386,14 +1447,15 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                         Kokkos::single(Kokkos::PerTeam(tm), [&]() {
                             const double E[6] = {ea.ag[0], ea.ag[1], ea.ag[2], ea.ap[0], ea.ap[1], ea.ap[2]};
                             double B[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                            const int wc = ml_cf_invert_sym3x3_dev(E, B);
+                            double cond_i = 1.0e6;
+                            (void)ml_cf_invert_sym3x3_dev(E, B, cond_i);
                             if(n_ranks > 1) {
                                 for(int q = 0; q < 6; q++) {d_pack(i * 8 + q) = B[q];}
-                                d_pack(i * 8 + 6) = (double)wc;
+                                d_pack(i * 8 + 6) = cond_i;
                                 d_pack(i * 8 + 7) = h_sup_i;
                             } else {
                                 for(int q = 0; q < 6; q++) {d_mfm_B(i, q) = B[q];}
-                                d_mfm_B(i, 6) = (double)wc;
+                                d_mfm_B(i, 6) = cond_i;
                                 d_mfm_B(i, 7) = h_sup_i;
                             }
                         });
@@ -1423,7 +1485,7 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     KOKKOS_LAMBDA(const TeamMem &tm) {
                         const int i = my_rank + tm.league_rank() * n_ranks;
                         const MlCfMemberState mi = d_mem(i);
-                        if(!mi.is_gas || !(d_mfm_B(i, 6) > 0.5)) {
+                        if(!mi.is_gas || !(d_mfm_B(i, 6) > 0.0 && d_mfm_B(i, 6) < 100.0)) {
                             Kokkos::single(Kokkos::PerTeam(tm), [&]() {
                                 if(n_ranks > 1) {
                                     for(int q = 0; q < 15; q++) {d_pack(i * 15 + q) = 0.0;}
@@ -1552,7 +1614,9 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     const double Pi  = mi.is_gas ? ((gi - 1.0) * ri * d_u(i)) : 0.0;
                     const double Vi  = (mi.is_gas && ri > 1.0e-30) ? (mi.mass / ri) : 0.0;
                     const double hi_sup = mi.is_gas ? d_mfm_B(i, 7) : 0.0;
-                    const int    wc_i   = (mi.is_gas && d_mfm_B(i, 6) > 0.5) ? 1 : 0;
+                    const double cnum_i = mi.is_gas ? d_mfm_B(i, 6) : 1.0e6;
+                    const int    wc_i   = (mi.is_gas && cnum_i > 0.0 && cnum_i < 100.0) ? 1 : 0;
+                    const double csi_c  = mi.is_gas ? sqrt(gi * Pi / ml_cf_fmax(1.0e-30, ri)) : 0.0;
 
                     KdkPairAcc pa{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, 0.0, 0.0, 0.0};
                     Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, n_all),
@@ -1602,7 +1666,7 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                         }
                                     }
                                     if(r < hj_sup) {
-                                        if(d_mfm_B(j, 6) > 0.5) {
+                                        if(d_mfm_B(j, 6) > 0.0 && d_mfm_B(j, 6) < 100.0) {
                                             const double wj = Vj * ml_cf_kernel_W_dev(r, hj_sup);
                                             Ax += wj * (d_mfm_B(j, 0)*dx_h + d_mfm_B(j, 1)*dy_h + d_mfm_B(j, 2)*dz_h);
                                             Ay += wj * (d_mfm_B(j, 1)*dx_h + d_mfm_B(j, 3)*dy_h + d_mfm_B(j, 4)*dz_h);
@@ -1635,13 +1699,19 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                     const double vR_rz =  0.5*dv_cz - (d_mfm_grad(j,12)*fx + d_mfm_grad(j,13)*fy + d_mfm_grad(j,14)*fz);
                                     const double csi_f = sqrt(gi * Pi_f / ml_cf_fmax(1.0e-30, ri_f));
                                     const double csj_f = sqrt(gj * Pj_f / ml_cf_fmax(1.0e-30, rj_f));
+                                    const double csj_c = sqrt(gj * Pj / ml_cf_fmax(1.0e-30, rj));
+                                    const double vdotr2_phys = (dv_cx * dx_h + dv_cy * dy_h + dv_cz * dz_h) / r;
+                                    const double dwkV2_i = (r < hi_sup) ? (ml_cf_kernel_dWdr_over_r_dev(r, hi_sup) * r * Vi * Vi) : 0.0;
+                                    const double dwkV2_j = (r < hj_sup) ? (ml_cf_kernel_dWdr_over_r_dev(r, hj_sup) * r * Vj * Vj) : 0.0;
+                                    const double cnum_j  = d_mfm_B(j, 6);
                                     double ax_p = 0.0, ay_p = 0.0, az_p = 0.0, du_p = 0.0, dlnr_p = 0.0;
                                     if(!ml_cf_mfm_hllc_pair_dev(Ax, Ay, Az,
                                                                 dv_cx, dv_cy, dv_cz,
                                                                 vL_rx, vL_ry, vL_rz,
                                                                 vR_rx, vR_ry, vR_rz,
-                                                                mi.mass, ri, rj, Pi, Pj,
+                                                                mi.mass, ri, rj, Pi, Pj, csi_c, csj_c,
                                                                 ri_f, rj_f, Pi_f, Pj_f, csi_f, csj_f,
+                                                                vdotr2_phys, dwkV2_i, dwkV2_j, cnum_i, cnum_j,
                                                                 ax_p, ay_p, az_p, du_p, dlnr_p)) {
                                         loc.fail += 1.0;
                                     } else {
@@ -3936,25 +4006,63 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 const double dvRx =  0.5*dvx_t - 0.05, dvRy =  0.5*dvy_t + 0.04, dvRz =  0.5*dvz_t - 0.01;
                 const bool ok_ij = ml_cf_mfm_hllc_pair_dev( Ax_t,  Ay_t,  Az_t,  dvx_t,  dvy_t,  dvz_t,
                                                             dvLx,  dvLy,  dvLz,  dvRx,  dvRy,  dvRz,
-                                                           mi_t, ri_t, rj_t, Pi_t, Pj_t,
-                                                           ri_t, rj_t, Pi_t, Pj_t, csi_t, csj_t, aix, aiy, aiz, dui, dlnri);
+                                                           mi_t, ri_t, rj_t, Pi_t, Pj_t, csi_t, csj_t,
+                                                           ri_t, rj_t, Pi_t, Pj_t, csi_t, csj_t,
+                                                           -1.0, -0.05, -0.03, 1.5, 1.5,
+                                                           aix, aiy, aiz, dui, dlnri);
                 const bool ok_ji = ml_cf_mfm_hllc_pair_dev(-Ax_t, -Ay_t, -Az_t, -dvx_t, -dvy_t, -dvz_t,
                                                             dvRx,  dvRy,  dvRz,  dvLx,  dvLy,  dvLz,
-                                                           mj_t, rj_t, ri_t, Pj_t, Pi_t,
-                                                           rj_t, ri_t, Pj_t, Pi_t, csj_t, csi_t, ajx, ajy, ajz, duj, dlnrj);
+                                                           mj_t, rj_t, ri_t, Pj_t, Pi_t, csj_t, csi_t,
+                                                           rj_t, ri_t, Pj_t, Pi_t, csj_t, csi_t,
+                                                           -1.0, -0.03, -0.05, 1.5, 1.5,
+                                                           ajx, ajy, ajz, duj, dlnrj);
                 double bx_f = 0.0, by_f = 0.0, bz_f = 0.0, bdu_f = 0.0, bdr_f = 0.0;
                 const bool ok_bad = ml_cf_mfm_hllc_pair_dev(Ax_t, Ay_t, Az_t, 0.0, 0.0, 0.0,
                                                             0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                                                            mi_t, ri_t, rj_t, -1.0, -1.0,
+                                                            mi_t, ri_t, rj_t, -1.0, -1.0, csi_t, csj_t,
                                                             ri_t, rj_t, -1.0, -1.0, csi_t, csj_t,
+                                                            0.0, 0.0, 0.0, 1.5, 1.5,
                                                             bx_f, by_f, bz_f, bdu_f, bdr_f);
+                /* Stationary equal-pressure unequal-density contact: MUST produce zero density drift
+                 * across all Riemann solvers (including KT with SLOPE_LIMITER_TOLERANCE=0)! */
+                double sc_ax = 0.0, sc_ay = 0.0, sc_az = 0.0, sc_du = 0.0, sc_dlnr = 1.0;
+                const double sc_csi = std::sqrt((5.0/3.0) * 1.0 / 1.0);
+                const double sc_csj = std::sqrt((5.0/3.0) * 1.0 / 4.0);
+                const bool ok_sc = ml_cf_mfm_hllc_pair_dev(Ax_t, Ay_t, Az_t, 0.0, 0.0, 0.0,
+                                                           0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                                           1.0, 1.0, 4.0, 1.0, 1.0, sc_csi, sc_csj,
+                                                           1.0, 4.0, 1.0, 1.0, sc_csi, sc_csj,
+                                                           0.0, -0.05, -0.02, 1.5, 1.5,
+                                                           sc_ax, sc_ay, sc_az, sc_du, sc_dlnr);
+                /* Slow contact pair verifying symmetric entropic face switch & machine-precision dK+dU==0! */
+                double es_aix = 0.0, es_aiy = 0.0, es_aiz = 0.0, es_dui = 0.0, es_dri = 0.0;
+                double es_ajx = 0.0, es_ajy = 0.0, es_ajz = 0.0, es_duj = 0.0, es_drj = 0.0;
+                const double es_vi[3] = {0.01, 0.0, 0.0}, es_vj[3] = {-0.01, 0.0, 0.0};
+                const double es_dvx = es_vj[0] - es_vi[0];
+                const double es_csi = std::sqrt((5.0/3.0) * 1.005 / 1.0);
+                const double es_csj = std::sqrt((5.0/3.0) * 1.000 / 1.2);
+                const bool ok_esi = ml_cf_mfm_hllc_pair_dev( 0.5, 0.0, 0.0,  es_dvx, 0.0, 0.0,
+                                                            -0.5*es_dvx, 0.0, 0.0,  0.5*es_dvx, 0.0, 0.0,
+                                                            0.9, 1.0, 1.2, 1.005, 1.000, es_csi, es_csj,
+                                                            1.0, 1.2, 1.005, 1.000, es_csi, es_csj,
+                                                            -0.02, -0.06, -0.04, 1.5, 1.5,
+                                                            es_aix, es_aiy, es_aiz, es_dui, es_dri);
+                const bool ok_esj = ml_cf_mfm_hllc_pair_dev(-0.5, 0.0, 0.0, -es_dvx, 0.0, 0.0,
+                                                             0.5*es_dvx, 0.0, 0.0, -0.5*es_dvx, 0.0, 0.0,
+                                                            1.1, 1.2, 1.0, 1.000, 1.005, es_csj, es_csi,
+                                                            1.2, 1.0, 1.000, 1.005, es_csj, es_csi,
+                                                            -0.02, -0.04, -0.06, 1.5, 1.5,
+                                                            es_ajx, es_ajy, es_ajz, es_duj, es_drj);
+                const double es_dK = 0.9 * (es_vi[0] * es_aix) + 1.1 * (es_vj[0] * es_ajx);
+                const double es_dU = 0.9 * es_dui + 1.1 * es_duj;
                 const double dp_err = std::fabs(mi_t*aix + mj_t*ajx) + std::fabs(mi_t*aiy + mj_t*ajy) + std::fabs(mi_t*aiz + mj_t*ajz);
                 const double dK_dt  = mi_t*(vi_t[0]*aix + vi_t[1]*aiy + vi_t[2]*aiz)
                                     + mj_t*(vj_t[0]*ajx + vj_t[1]*ajy + vj_t[2]*ajz);
                 const double dU_dt  = mi_t*dui + mj_t*duj;
                 /* Verify exact HLLC Rankine-Hugoniot shock star pressure P* > max(Pi, Pj) under compression! */
                 const double P_star_eff = -(mi_t * aix) / Ax_t;
-                if(!ok_ij || !ok_ji || ok_bad ||
+                if(!ok_ij || !ok_ji || ok_bad || !ok_sc || std::fabs(sc_dlnr) > 1.0e-15 ||
+                   !ok_esi || !ok_esj || std::fabs(es_dK + es_dU) > 1.0e-13 * (std::fabs(es_dU) + 1.0e-12) ||
                    !(P_star_eff > std::max(Pi_t, Pj_t)) || !(aix < 0.0) || !(ajx > 0.0) ||
                    !(dU_dt > 0.0) || !(dlnri + dlnrj > 0.0) ||
                    dp_err > 1.0e-13 || std::fabs(dK_dt + dU_dt) > 1.0e-13 * std::fabs(dU_dt)) {
