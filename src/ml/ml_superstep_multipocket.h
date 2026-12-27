@@ -234,10 +234,14 @@ static std::vector<CfRejectCooldown> g_cf_reject_cooldowns;
 
 static inline void cf_record_reject_cooldown(const double x[3], double r, int seed_bin)
 {
+#ifndef GIZMO_ML_STANDALONE_TEST
     const int b_cl = std::min(TIMEBINS - 2, std::max(0, seed_bin + 3));
     const int64_t ti_u = (int64_t)All.Ti_Current + (1LL << b_cl);
     if(g_cf_reject_cooldowns.size() >= 32u) {g_cf_reject_cooldowns.erase(g_cf_reject_cooldowns.begin());}
     g_cf_reject_cooldowns.push_back({{x[0], x[1], x[2]}, std::max(0.05, r), ti_u});
+#else
+    (void)x; (void)r; (void)seed_bin;
+#endif
 }
 
 /* Native MFM face-resolved cross-boundary force & torque tracker (strictly 1 endpoint in pocket;

@@ -507,7 +507,7 @@ struct MhdCflReducer {
     KOKKOS_INLINE_FUNCTION void init(value_type &v) const {
         v.c_h = 0.0; v.h_min_core = 1.0e30; v.dt_min = 1.0e30; v.bad = 0;
     }
-    KOKKOS_INLINE_FUNCTION value_type &reference() const { return *val; }
+    [[maybe_unused]] KOKKOS_INLINE_FUNCTION value_type &reference() const { return *val; }
     KOKKOS_INLINE_FUNCTION result_view_type view() const { return result_view_type(val); }
 };
 
@@ -529,7 +529,7 @@ struct MhdStepDiagReducer {
     KOKKOS_INLINE_FUNCTION void init(value_type &v) const {
         v.max_divb_ratio = 0.0; v.fail_code = 0;
     }
-    KOKKOS_INLINE_FUNCTION value_type &reference() const { return *val; }
+    [[maybe_unused]] KOKKOS_INLINE_FUNCTION value_type &reference() const { return *val; }
     KOKKOS_INLINE_FUNCTION result_view_type view() const { return result_view_type(val); }
 };
 
