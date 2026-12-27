@@ -2813,6 +2813,8 @@ void ml_ss_launch_neural_gas_propose_kernel(
                 d_ok(k) = ok ? 1 : 0;
                 if(d_path_out) {d_path_out[k] = path_k;}
             });
+        /* Fence exec before local h_kidx / d_kidx views leave scope while async copy/kernel execute. */
+        exec.fence();
     }
 }
 

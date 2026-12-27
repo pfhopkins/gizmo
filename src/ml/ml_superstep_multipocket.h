@@ -104,8 +104,10 @@ struct CfPocketCtx {
     std::vector<MlCfMemberState> shadow_open_states;
     std::vector<MlCfMemberOut>   shadow_m1_pred;
     int                          active_budget_idx = -1; /* index into cohort-keyed g_cf_cohort_budgets (slot-independent!) */
+    uint64_t                     cal_budget_id     = 0ULL; /* stable CfCohortBudget::budget_id bound at calibration open */
     bool                         pending_recal_budget_reset = false;
     uint64_t                     pending_recal_budget_epoch = 0ULL;
+    uint64_t                     pending_recal_budget_id    = 0ULL; /* stable CfCohortBudget::budget_id authorized for reset */
     int                          last_jump_bins = 2;
     int                          last_b_cut     = 2;
     std::vector<MlCfMemberState> cal_open_states;
@@ -159,6 +161,7 @@ struct CfPocketCtx {
 /* Cohort-keyed global energy-drift budget registry (slot-independent! Prevents a locked cohort
  * from resetting its lifetime drift cap by migrating from slot 1 into a vacated slot 0). */
 struct CfCohortBudget {
+    uint64_t                   budget_id           = 0ULL; /* monotonic stable identity across slot moves & restarts */
     double                     cum_abs_alpha       = 0.0;
     double                     cum_signed_alpha    = 0.0;
     double                     cum_sq_alpha        = 0.0;
@@ -169,6 +172,7 @@ struct CfCohortBudget {
 };
 constexpr size_t ML_CF_MAX_COHORT_BUDGETS = 32u;
 static std::vector<CfCohortBudget> g_cf_cohort_budgets;
+static uint64_t                    g_cf_next_budget_id = 1ULL;
 
 static CfPocketCtx g_cf_pockets[ML_CF_MAX_POCKETS];
 static int         g_cf_open_count           = 0;
@@ -284,6 +288,7 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
     }
     if(best_idx >= 0) {return best_idx;}
     CfCohortBudget nb{};
+    nb.budget_id         = g_cf_next_budget_id++;
     nb.has_gas           = has_gas;
     nb.alpha_budget_time = t_cur;
     nb.keys              = cur_keys_sorted;
@@ -298,8 +303,9 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
         bool in_use = cf_budget_in_use_by_other((int)b, -1);
         if(!in_use) {
             for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-                if(g_cf_pockets[r].active_budget_idx == (int)b &&
-                   ml_op_core_flow_has_active_calibration(r)) {
+                if((g_cf_pockets[r].active_budget_idx == (int)b && ml_op_core_flow_has_active_calibration(r)) ||
+                   (g_cf_pockets[r].pending_recal_budget_reset &&
+                    g_cf_pockets[r].pending_recal_budget_id == g_cf_cohort_budgets[b].budget_id)) {
                     in_use = true; break;
                 }
             }
@@ -317,9 +323,9 @@ static inline int cf_find_or_create_cohort_budget(const std::vector<MlParticleKe
 }
 
 /* Serialize / restore slot-independent cohort-lifetime energy-drift budgets (physical-time cooldowns),
- * per-slot calibration cohort bindings + pending recalibration budget resets, and (when RT is compiled in)
- * generation-bound RT holdout rows inside the unversioned GMLB outer envelope (payload format v5,
- * backward-compatible with v2/v3/v4). */
+ * per-slot calibration cohort bindings + budget-ID-bound pending recalibration resets, and (when RT is
+ * compiled in) generation-bound RT holdout rows inside the unversioned GMLB outer envelope (payload
+ * format v6, backward-compatible with v2/v3/v4/v5). */
 static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
 {
     out.clear();
@@ -327,7 +333,7 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
         const uint8_t *b = static_cast<const uint8_t *>(p);
         out.insert(out.end(), b, b + n);
     };
-    const uint32_t ver = 5u;
+    const uint32_t ver = 6u;
     const uint32_t n_budgets = (uint32_t)std::min(g_cf_cohort_budgets.size(), ML_CF_MAX_COHORT_BUDGETS);
     const uint32_t n_slots   = (uint32_t)ML_CF_MAX_POCKETS;
     push_raw(&ver, sizeof(ver));
@@ -337,6 +343,7 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
         const CfCohortBudget &cb = g_cf_cohort_budgets[b];
         const uint32_t flags = (cb.headroom_recal_used ? 1u : 0u) | (cb.has_gas ? 2u : 0u);
         const uint32_t nk = (uint32_t)cb.keys.size();
+        push_raw(&cb.budget_id, sizeof(uint64_t));
         push_raw(&cb.cum_abs_alpha, sizeof(double));
         push_raw(&cb.cum_signed_alpha, sizeof(double));
         push_raw(&cb.cum_sq_alpha, sizeof(double));
@@ -352,6 +359,7 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
         push_raw(&pc.cal_epoch, sizeof(uint64_t));
         push_raw(&pr_flag, sizeof(pr_flag));
         push_raw(&pc.pending_recal_budget_epoch, sizeof(uint64_t));
+        push_raw(&pc.pending_recal_budget_id, sizeof(uint64_t));
         push_raw(&nck, sizeof(nck));
         if(nck > 0u) {push_raw(pc.cal_cohort_keys.data(), (size_t)nck * sizeof(MlParticleKey));}
     }
@@ -379,12 +387,19 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
     if(!pop_raw(&ver, sizeof(ver)) || !pop_raw(&n_budgets, sizeof(n_budgets)) || !pop_raw(&n_slots, sizeof(n_slots))) {
         return false;
     }
-    if((ver != 2u && ver != 3u && ver != 4u && ver != 5u) || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
+    if((ver != 2u && ver != 3u && ver != 4u && ver != 5u && ver != 6u) || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
         return false;
     }
     std::vector<CfCohortBudget> tmp_b(n_budgets);
+    uint64_t max_bid = 0ULL;
     for(uint32_t b = 0u; b < n_budgets; b++) {
         uint32_t hr = 0u, nk = 0u;
+        if(ver >= 6u) {
+            if(!pop_raw(&tmp_b[b].budget_id, sizeof(uint64_t)) || tmp_b[b].budget_id == 0ULL) {return false;}
+        } else {
+            tmp_b[b].budget_id = (uint64_t)(b + 1u);
+        }
+        if(tmp_b[b].budget_id > max_bid) {max_bid = tmp_b[b].budget_id;}
         if(!pop_raw(&tmp_b[b].cum_abs_alpha, sizeof(double)) ||
            !pop_raw(&tmp_b[b].cum_signed_alpha, sizeof(double)) ||
            !pop_raw(&tmp_b[b].cum_sq_alpha, sizeof(double))) {return false;}
@@ -417,6 +432,7 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         uint64_t ep = 1ULL;
         bool     pr_reset = false;
         uint64_t pr_ep = 0ULL;
+        uint64_t pr_bid = 0ULL;
         std::vector<MlParticleKey> keys;
     };
     std::vector<SlotCalRest> tmp_c(n_slots);
@@ -428,6 +444,9 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
             if(!pop_raw(&pr_flag, sizeof(pr_flag)) || pr_flag > 1u ||
                !pop_raw(&tmp_c[r].pr_ep, sizeof(uint64_t))) {return false;}
             tmp_c[r].pr_reset = (pr_flag != 0u);
+            if(ver >= 6u) {
+                if(!pop_raw(&tmp_c[r].pr_bid, sizeof(uint64_t))) {return false;}
+            }
         }
         if(!pop_raw(&nck, sizeof(nck))) {return false;}
         if(nck > (uint32_t)ML_CF_MAX_MEMBERS) {return false;}
@@ -456,10 +475,13 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
     (void)rt_len;
 #endif
     g_cf_cohort_budgets = std::move(tmp_b);
+    if(max_bid >= g_cf_next_budget_id) {g_cf_next_budget_id = max_bid + 1ULL;}
     for(uint32_t r = 0u; r < n_slots; r++) {
         g_cf_pockets[r].cal_epoch                  = tmp_c[r].ep;
+        g_cf_pockets[r].cal_budget_id              = 0ULL;
         g_cf_pockets[r].pending_recal_budget_reset = tmp_c[r].pr_reset;
         g_cf_pockets[r].pending_recal_budget_epoch = tmp_c[r].pr_ep;
+        g_cf_pockets[r].pending_recal_budget_id    = tmp_c[r].pr_bid;
         g_cf_pockets[r].cal_cohort_keys            = std::move(tmp_c[r].keys);
         g_cf_pockets[r].active_budget_idx          = -1;
     }
@@ -2090,6 +2112,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             if(cal_sub_ok) {
                 pc.pending_recal_budget_reset = true;
                 pc.pending_recal_budget_epoch = pc.cal_epoch;
+                pc.pending_recal_budget_id    = pc.cal_budget_id;
             }
         }
     }
@@ -2384,10 +2407,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * In Mode 1, also reject mixed pockets with 0 < n_gas < 32 (structurally unable to satisfy
          * ml_op_core_flow's 32-row thermal training threshold); Modes 2 & 3 admit valid mixed pockets. */
         excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
-#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) || defined(COOL_MOLECFRAC_NONEQM)
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) || \
+    defined(COOL_MOLECFRAC_NONEQM) || defined(EOS_ENFORCE_ADIABAT) || defined(EOS_MHD_CORE_BAROTROPIC)
         /* Keep gas cohorts on native stepping when Volume_ExplicitInt/Density_ExplicitInt is authoritative
-         * in kick_functions.h:745 OR when COOL_MOLECFRAC_NONEQM dynamically evolves f_H2/gamma_eos during
-         * substeps so CoreFlow never integrates molecular gas with frozen non-equilibrium H2 fractions. */
+         * in kick_functions.h:745, when COOL_MOLECFRAC_NONEQM dynamically evolves f_H2/gamma_eos during
+         * substeps, or when EOS_ENFORCE_ADIABAT/EOS_MHD_CORE_BAROTROPIC imposes a fixed P(rho) curve
+         * that overwrites InternalEnergy at commit (eos_functions.h:1337). */
         if(glob_cnts[1] > 0) {continue;}
 #endif
         if(glob_cnts[0] < 32 || glob_cnts[0] > ML_CF_MAX_MEMBERS || glob_cnts[2] > 0 || !(glob_m[0] > 0.0) ||
@@ -2624,6 +2649,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.verified_th_id             = MlModelIdentity{};
                 pc.pending_recal_budget_reset = false;
                 pc.pending_recal_budget_epoch = 0ULL;
+                pc.pending_recal_budget_id    = 0ULL;
+                pc.cal_budget_id              = 0ULL;
                 pc.shadow_b_cap               = 0;
                 pc.shadow_pending             = false;
                 pc.cal_cohort_keys            = glob_keys_sorted;
@@ -2643,6 +2670,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
                 pc.cal_attempts++;
                 pc.cal_cohort_keys = glob_keys_sorted;
+                pc.cal_budget_id   = cb.budget_id;
                 pc.meta            = pm;
                 pc.cal_ti_beg      = (int64_t)All.Ti_Current;
                 const int b_cal = std::min(b_cut, glob_min_in + 4);
@@ -2656,10 +2684,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 continue;
             }
             pc.cal_attempts = 0;
-            /* Replacement generation for this exact cal_epoch is now collectively published:
-             * reset per-epoch jitter counters (preserving collisionless cum_signed_alpha!). */
-            if(pc.pending_recal_budget_reset && pc.pending_recal_budget_epoch == pc.cal_epoch) {
+            /* Replacement generation for this exact cal_epoch AND stable budget_id is now
+             * collectively published: reset ONLY that bound cohort's per-epoch jitter counters
+             * (preserving collisionless cum_signed_alpha and never resetting a different cohort!). */
+            if(pc.pending_recal_budget_reset && pc.pending_recal_budget_epoch == pc.cal_epoch &&
+               pc.pending_recal_budget_id != 0ULL && pc.pending_recal_budget_id == cb.budget_id) {
                 pc.pending_recal_budget_reset = false;
+                pc.pending_recal_budget_id    = 0ULL;
                 cb.cum_abs_alpha = 0.0;
                 cb.cum_sq_alpha  = 0.0;
                 if(pm.has_gas) {cb.cum_signed_alpha = 0.0;}
