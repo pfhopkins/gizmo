@@ -1722,6 +1722,21 @@ static double cf_compute_v_scale_collective(const std::vector<MlCfMemberState> &
     return (glob_vn[1] > 0.0) ? std::max(1.0e-6, std::sqrt(glob_vn[0] / glob_vn[1])) : 1.0;
 }
 
+enum CfExtGravCert {
+    CF_EXT_GRAV_OK        = 0,
+    CF_EXT_GRAV_UNCERTAIN = 1,
+    CF_EXT_GRAV_VIOLATED  = 2
+};
+
+static inline bool cf_allow_full_grid_rebuild(void);
+static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const double vc[3], const double ac[3],
+                                                       double r_cut, long long n_pock_tot, double M_pock,
+                                                       double G_const, double dt_w,
+                                                       double v_char, double h_pock_soft_min, double h_pock_soft_max,
+                                                       double v_tol_frac, int visit_cap, bool is_closing,
+                                                       const uint8_t *excl_mask, size_t excl_mask_n,
+                                                       const double *excl_seed_ctr, double excl_seed_r);
+
 static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ctx_tag,
                                                  bool arm_closing_if_recovered = false,
                                                  bool arm_cooling_if_recovered = false,
@@ -1840,6 +1855,67 @@ static bool cf_complete_elapsed_recovery_or_stop(CfPocketCtx &pc, const char *ct
     if(!apply_all) {
         cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: elapsed-interval interruption recovery failed");
         return false;
+    }
+    /* Certify exterior-gravity drift/tide bound over the elapsed interval [t_open, t_now] BEFORE
+     * committing ANY frozen-exterior-gravity Mode 2 recovery (covers ordinary close, density-contact
+     * interrupt, discrete-event interrupt, domain-decomp interrupt, and pre-restart drain!). */
+    if(pc.meta.G_const > 0.0 && dt_el > 0.0) {
+        const double xc_el[3] = {
+            pc.meta.x_com[0] + pc.meta.v_com[0] * dt_el + 0.5 * pc.meta.a_com[0] * dt_el * dt_el,
+            pc.meta.x_com[1] + pc.meta.v_com[1] * dt_el + 0.5 * pc.meta.a_com[1] * dt_el * dt_el,
+            pc.meta.x_com[2] + pc.meta.v_com[2] * dt_el + 0.5 * pc.meta.a_com[2] * dt_el * dt_el
+        };
+        const double vc_el[3] = {
+            pc.meta.v_com[0] + pc.meta.a_com[0] * dt_el,
+            pc.meta.v_com[1] + pc.meta.a_com[1] * dt_el,
+            pc.meta.v_com[2] + pc.meta.a_com[2] * dt_el
+        };
+        double loc_r_el = std::max(pc.meta.r_cut, pc.open_r_env);
+        double loc_h_min = (pc.open_h_soft_min > 0.0) ? pc.open_h_soft_min : 1.0e30;
+        double loc_h_max = pc.open_h_soft_max;
+        for(int k = 0; k < n_local; k++) {
+            const int i = pc.member_indices[(size_t)k];
+            if(i >= 0 && i < NumPart && P[i].Mass > 0.0) {
+                double pi_c[3];
+                cf_current_pos(i, pi_c);
+                const double d_live = cf_wrapped_dist(pi_c, xc_el);
+                if(std::isfinite(d_live) && d_live > loc_r_el) {loc_r_el = d_live;}
+                const double h_live = (double)ForceSoftening_KernelRadius(i);
+                if(h_live > 0.0 && std::isfinite(h_live)) {
+                    if(h_live < loc_h_min) {loc_h_min = h_live;}
+                    if(h_live > loc_h_max) {loc_h_max = h_live;}
+                }
+            }
+            const double d_rec = cf_wrapped_dist(rec_out[(size_t)k].x1, xc_el);
+            if(std::isfinite(d_rec) && d_rec > loc_r_el) {loc_r_el = d_rec;}
+            const double h_rec = ml_cf_evolved_grav_soft_kernel(pc.open_states[(size_t)k], rec_out[(size_t)k].rho1);
+            if(h_rec > 0.0 && std::isfinite(h_rec)) {
+                if(h_rec < loc_h_min) {loc_h_min = h_rec;}
+                if(h_rec > loc_h_max) {loc_h_max = h_rec;}
+            }
+        }
+        double glob_r_el = loc_r_el, glob_h_min = loc_h_min, glob_h_max = loc_h_max;
+        MPI_Allreduce(&loc_r_el,  &glob_r_el,  1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_h_min, &glob_h_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_h_max, &glob_h_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(!(glob_h_min < 1.0e29)) {glob_h_min = 0.0;}
+        int n_act_cur_el = 0;
+        for(int b = 0; b < TIMEBINS; b++) {
+            if(TimeBinActive[b]) {n_act_cur_el += TimeBinCount[b];}
+        }
+        const double r_cert_el = 1.01 * glob_r_el + 0.65 * pc.meta.r_cut;
+        const int rec_g_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act_cur_el);
+        const CfExtGravCert rec_cert = cf_certify_exterior_gravity_bound(
+            xc_el, vc_el, pc.meta.a_com, r_cert_el,
+            pc.open_n_members, pc.open_M_tot, pc.meta.G_const, dt_el,
+            std::max(1.0e-6, pc.open_v_char), glob_h_min, glob_h_max,
+            /*v_tol_frac=*/0.05, rec_g_cap, /*is_closing=*/true,
+            pc.is_inflight.empty() ? nullptr : pc.is_inflight.data(),
+            pc.is_inflight.size(), nullptr, 0.0);
+        if(rec_cert != CF_EXT_GRAV_OK) {
+            cf_fatal_recovery_stop(ctx_tag, "ml_superstep core-flow: elapsed-interval exterior-gravity certification failed or unavailable");
+            return false;
+        }
     }
     /* Settle recovery energy defect: if pocket has an embedded gas collar OR newly contacted
      * exterior gas before/at closing, defer charging into cf_arm_closing_bndry_reconcile() so
@@ -2264,12 +2340,6 @@ static inline bool cf_allow_full_grid_rebuild(void)
     const long long thresh = std::min<long long>(All.TotNumPart, std::max<long long>(256LL, All.TotNumPart / 4LL));
     return (GlobNumForceUpdate >= thresh);
 }
-
-enum CfExtGravCert {
-    CF_EXT_GRAV_OK        = 0,
-    CF_EXT_GRAV_UNCERTAIN = 1,
-    CF_EXT_GRAV_VIOLATED  = 2
-};
 
 /* Rigorous exterior-gravity impulse & close-approach certification (used at BOTH window opening
  * and pre-commit closing!). Bounds the omitted impulse 0.5 * |a_ext(t1) - a_ext(t0)| * dt_w from

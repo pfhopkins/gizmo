@@ -2002,9 +2002,17 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
 
     /* 2nd-order time-centered Heun-KDK substepper: predicts (x_{s+1}, v_pred, rho_pred, u_pred)
      * BEFORE evaluating endpoint pressure/AV/gravity forces so forces never lag thermodynamics,
-     * then closes (v, rho, u) with trapezoidal rates (reduces identically to symplectic KDK when !has_gas). */
+     * then closes (v, rho, u) with trapezoidal rates (reduces identically to symplectic KDK when !has_gas).
+     * Checks per-substep internal displacement against the certified 0.65 * r_cut trajectory envelope
+     * about the time-matched COM trajectory so no member can leave and re-enter the certified ball! */
+    const double max_disp  = 0.65 * ml_cf_fmax(1.0e-6, meta.r_cut);
+    const double max_disp2 = max_disp * max_disp;
     compute_internal_accel(true);
     for(int s = 0; s < n_sub; s++) {
+        const double t_s     = (double)(s + 1) * hdt;
+        const double dcom_s0 = meta.v_com[0] * t_s + 0.5 * meta.a_com[0] * t_s * t_s;
+        const double dcom_s1 = meta.v_com[1] * t_s + 0.5 * meta.a_com[1] * t_s * t_s;
+        const double dcom_s2 = meta.v_com[2] * t_s + 0.5 * meta.a_com[2] * t_s * t_s;
         Kokkos::parallel_for("ml_cf_kdk_drift_pred", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
             KOKKOS_LAMBDA(const int i) {
                 const MlCfMemberState mi = d_mem(i);
@@ -2013,6 +2021,14 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     d_vel_half(i, d) = vh;
                     d_pos(i, d)     += hdt * vh;
                     d_vel(i, d)      = vh + 0.5 * hdt * d_acc(i, d);
+                }
+                double dx_s = (d_pos(i, 0) - mi.x[0]) - dcom_s0;
+                double dy_s = (d_pos(i, 1) - mi.x[1]) - dcom_s1;
+                double dz_s = (d_pos(i, 2) - mi.x[2]) - dcom_s2;
+                ml_cf_wrap_delta(dx_s, dy_s, dz_s, bx, by, bz);
+                if(!isfinite(dx_s) || !isfinite(dy_s) || !isfinite(dz_s) ||
+                   (dx_s*dx_s + dy_s*dy_s + dz_s*dz_s > max_disp2)) {
+                    d_fail(i) = 1;
                 }
                 if(mi.is_gas) {
                     const double u0   = d_u(i);
@@ -2067,7 +2083,6 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             });
     }
 
-    const double max_disp = 0.65 * ml_cf_fmax(1.0e-6, meta.r_cut);
     const double dcom0 = meta.v_com[0] * dt_w + 0.5 * meta.a_com[0] * dt_w * dt_w;
     const double dcom1 = meta.v_com[1] * dt_w + 0.5 * meta.a_com[1] * dt_w * dt_w;
     const double dcom2 = meta.v_com[2] * dt_w + 0.5 * meta.a_com[2] * dt_w * dt_w;

@@ -942,30 +942,42 @@ void run(void)
 #ifdef GRAVITY_FEWBODY_MULTIPLES
            && !ml_fewbody_is_window_open()
 #endif
-#ifdef ML_SUPERSTEP
-           && !ml_superstep_is_window_open()
-#endif
            )
         {
-            static double t_last_stopcheck = -1;
-            double t_now = MPI_Wtime();
-            if((t_last_stopcheck < 0) || (t_now - t_last_stopcheck >= STOP_FILE_CHECK_MIN_WALL_SECONDS))
+#ifdef ML_SUPERSTEP
+            const bool ss_open_now = ml_superstep_is_window_open();
+#else
+            const bool ss_open_now = false;
+#endif
+            if(!ss_open_now)
             {
-                t_last_stopcheck = t_now;
-                FILE *fd;
-                char stopfname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
-                snprintf(stopfname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%sstop", All.OutputDir);
-                if((fd = fopen(stopfname, "r")))	/* Is the stop-file present? If yes, interrupt the run. */
+                static double t_last_stopcheck = -1;
+                double t_now = MPI_Wtime();
+                if((t_last_stopcheck < 0) || (t_now - t_last_stopcheck >= STOP_FILE_CHECK_MIN_WALL_SECONDS))
                 {
-                    fclose(fd);
-                    stopflag = 1;
-                    unlink(stopfname);
+                    t_last_stopcheck = t_now;
+                    FILE *fd;
+                    char stopfname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
+                    snprintf(stopfname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%sstop", All.OutputDir);
+                    if((fd = fopen(stopfname, "r")))	/* Is the stop-file present? If yes, interrupt the run. */
+                    {
+                        fclose(fd);
+                        stopflag = 1;
+                        unlink(stopfname);
+                    }
+                }
+
+                if(CPUThisRun > 0.85 * All.TimeLimitCPU)	/* are we running out of CPU-time ? If yes, interrupt run. */
+                {
+                    printf("reaching time-limit. stopping.\n");
+                    stopflag = 2;
                 }
             }
-
-            if(CPUThisRun > 0.85 * All.TimeLimitCPU)	/* are we running out of CPU-time ? If yes, interrupt run. */
+            else if(CPUThisRun > 0.90 * All.TimeLimitCPU)
             {
-                printf("reaching time-limit. stopping.\n");
+                /* Bounded wall-time grace period exceeded while draining open superstep windows:
+                 * force collective pre-restart drain and checkpoint before hitting TimeLimitCPU! */
+                printf("reaching hard time-limit grace bound (90%%). draining and stopping.\n");
                 stopflag = 2;
             }
         }

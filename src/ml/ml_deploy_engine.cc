@@ -1741,11 +1741,15 @@ bool ml_deploy_save_state(FILE *fd)
     const bool have_retained_blob = (!have_live_blob && g_staged_gmld.status == GMLD_STAGE_OK && !g_staged_gmld.blob.empty());
     if(have_live_blob || have_retained_blob) {
         std::vector<uint8_t> blob;
-        if(have_live_blob) {
-            if(!g_restart_save_blob_fn(blob, g_restart_blob_ctx) || blob.size() > (4u << 20)) {return false;}
-        } else {
-            blob = g_staged_gmld.blob;
-            if(blob.size() > (4u << 20)) {return false;}
+        try {
+            if(have_live_blob) {
+                if(!g_restart_save_blob_fn(blob, g_restart_blob_ctx) || blob.size() > (4u << 20)) {return false;}
+            } else {
+                blob = g_staged_gmld.blob;
+                if(blob.size() > (4u << 20)) {return false;}
+            }
+        } catch(...) {
+            return false;
         }
         const char bmagic[4] = {'G', 'M', 'L', 'B'};
         const uint32_t blen  = (uint32_t)blob.size();
@@ -1862,7 +1866,12 @@ bool ml_deploy_load_state_staged(FILE *fd, bool saw_eof)
             g_staged_gmld.status = GMLD_STAGE_CORRUPT;
             return false;
         }
-        staged_blob.resize(blen);
+        try {
+            staged_blob.resize(blen);
+        } catch(...) {
+            g_staged_gmld.status = GMLD_STAGE_CORRUPT;
+            return false;
+        }
         if(blen > 0u && fread(staged_blob.data(), 1, blen, fd) != blen) {
             g_staged_gmld.status = GMLD_STAGE_CORRUPT;
             return false;
