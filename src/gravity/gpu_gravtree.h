@@ -157,13 +157,24 @@ void gpu_gravtree_note_frozen_device_use(void);
 void gpu_gravtree_end_work_receipt(void);
 #endif
 
-/* One committed walk of target i, as work for the next domain decomposition: its interactions added
- * to P[i].GravWork, and the timebin it walked on kept if it is the smallest so far. The host and the
- * device walk both record through here, so a step split between them adds one measure. */
+/* One committed walk of target p, as work for the next domain decomposition: its interactions added
+ * to p.GravWork, and the timebin it walked on kept if it is the smallest so far. Shared SSOT helper
+ * used by both host and device walk commits. */
+static KOKKOS_INLINE_FUNCTION void gravity_record_walk_work_P(struct particle_data &p, int n_interactions)
+{
+    p.GravWork += (float) n_interactions;
+    p.MinGravWorkBin = min_work_bin(p.MinGravWorkBin, (signed char) p.TimeBin);
+}
+
 static inline void gravity_record_walk_work(int i, int n_interactions)
 {
-    P[i].GravWork += (float) n_interactions;
-    P[i].MinGravWorkBin = min_work_bin(P[i].MinGravWorkBin, (signed char) P[i].TimeBin);
+    gravity_record_walk_work_P(P[i], n_interactions);
+}
+
+static KOKKOS_INLINE_FUNCTION uint64_t gravity_last_ninter_pack(uint32_t epoch, int n_interactions)
+{
+    const uint32_t val = (n_interactions > 0) ? (uint32_t) n_interactions : 0u;
+    return ((uint64_t) epoch << 32) | (uint64_t) val;
 }
 
 #endif /* GIZMO_GPU_GRAVTREE_H */

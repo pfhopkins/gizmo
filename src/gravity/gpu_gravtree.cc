@@ -489,25 +489,34 @@ extern "C" void gravity_last_ninter_prepare(int nslots)
                 g_last_grav_ninter_shared_len = need;
                 return;
             }
-            /* OOM fallback: stay on host vector if shared alloc failed and we have no shared buffer. */
+            /* OOM fallback: release shared pointer without clearing timebin means and fall back to host vector. */
             if(g_last_grav_ninter_shared) {
-                gravity_last_ninter_free();
-                return;
+                Kokkos::fence("grav_last_ninter_oom_release");
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_last_grav_ninter_shared);
+                g_last_grav_ninter_shared = nullptr;
+                g_last_grav_ninter_shared_len = 0;
+                g_last_grav_ninter_shared_cap = 0;
             }
         } else {
             if(need > g_last_grav_ninter_shared_len) {
                 using NinterView = Kokkos::View<uint64_t *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryUnmanaged>;
-                Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(),
+                Kokkos::DefaultExecutionSpace exec;
+                Kokkos::deep_copy(exec,
                                   NinterView(g_last_grav_ninter_shared + g_last_grav_ninter_shared_len,
                                              need - g_last_grav_ninter_shared_len), 0ULL);
+                exec.fence("grav_last_ninter_extend");
                 g_last_grav_ninter_shared_len = need;
             }
             return;
         }
     }
     if(g_last_grav_ninter_shared) {
-        /* Mode transitioned off discrete storage; release shared copy and re-init host vector. */
-        gravity_last_ninter_free();
+        /* Mode transitioned off discrete storage; release shared copy while keeping timebin means. */
+        Kokkos::fence("grav_last_ninter_mode_release");
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_last_grav_ninter_shared);
+        g_last_grav_ninter_shared = nullptr;
+        g_last_grav_ninter_shared_len = 0;
+        g_last_grav_ninter_shared_cap = 0;
     }
     if(need > g_last_grav_ninter.size()) {
         try {
@@ -526,8 +535,7 @@ extern "C" void gravity_last_ninter_record(int target, int n_interactions)
     size_t n = 0;
     uint64_t *buf = gravity_last_ninter_storage(&n);
     if(buf && (unsigned) target < n) {
-        const uint32_t val = (n_interactions > 0) ? (uint32_t) n_interactions : 0u;
-        buf[(size_t) target] = ((uint64_t) g_last_grav_ninter_epoch << 32) | (uint64_t) val;
+        buf[(size_t) target] = gravity_last_ninter_pack(g_last_grav_ninter_epoch, n_interactions);
     }
 }
 
@@ -1649,6 +1657,7 @@ extern "C" void gpu_gravtree_tables_release(void)
         grav_src_dev_release_unfenced();
     }
 #endif
+    /* Called only at shutdown/cleanup when no walk is in flight (tu_grav_walk_dev_scratch_in_use == 0). */
     if(tu_grav_walk_dev_scratch_buf) {
         gizmo_gpu_free_device_unfenced(tu_grav_walk_dev_scratch_buf);
         tu_grav_walk_dev_scratch_buf = NULL;
@@ -3362,6 +3371,7 @@ using GravWalkRangePolicy = Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic
 /* The largest team this backend allows a walk functor under its bound, asking for scratch_bytes of
  * level-0 scratch per team (the probe carries the same bound and request as the launch, since both
  * are part of what the backend reports as launchable); 0 when nothing fits (Kokkos 5 on HIP throws). */
+/* Cached per (MaxLanes, F, scratch_bytes); called only from the single host dispatch thread. */
 template <int MaxLanes, class F>
 static int gpu_grav_walk_team_size_max(const F &f, size_t scratch_bytes)
 {
@@ -5332,11 +5342,10 @@ static int gpu_gravtree_walk_pbfs(const gpu_grav_walk_ctx_t &ctx, const int *d_i
                                             d_fail_by_reason, &g_packet_shape, fence_after);
 }
 
-/* Single source of truth for single-target 256-lane PBFS eligibility (shared by primary
- * and S3 donor/helper walk mode selection). On HIP, partial-step sparse active lists in
- * [1025..8192] suffer severe Q=8 packet bounding-box bloat and lower wave occupancy under
- * T=64 GravPacketMaskedTeamPolicy, so extend PBFS up to 2 waves of lane_count / 64 (8,800
- * on MI250X, clamped to 8,192). Keep conservative 256 cap on non-HIP until measured. */
+/* Single source of truth for single-target PBFS eligibility (shared by primary and S3
+ * donor/helper walk mode selection). On HIP, partial-step sparse active lists up to two
+ * lane-waves (clamped at 8192) suffer Q=8 packet bounding-box bloat and lower wave
+ * occupancy under T=64 GravPacketMaskedTeamPolicy, so keep them on single-target PBFS. */
 static inline bool gpu_grav_use_pbfs_for_count(int n_cand)
 {
     if(gizmo_gpu_default_space_is_host() || n_cand <= 0) {return false;}
@@ -6316,7 +6325,7 @@ static int gpu_gravtree_s3_select_walk_mode(int full_num_active)
 {
     if(gpu_grav_coop_first_row(full_num_active) >= 0) {
         if(gpu_grav_use_pbfs_for_count(full_num_active)) {
-            return 1; /* GpuGravPbfsWalk (single-WG, 0-ULP parity with unleased PBFS) */
+            return 1; /* GpuGravPbfsWalk (single-WG PBFS, matching unleased n_cand > GRAV_PBFS_SPLIT_MAX_CANDS) */
         }
         return 2; /* GravPacketMaskedTeamPolicy */
     }
@@ -7319,12 +7328,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
         int *flag;
         ~GravDevScratchInUseGuard() { if(flag) {*flag = 0;} }
     } grav_dev_scratch_guard{&tu_grav_walk_dev_scratch_in_use};
-#ifdef OTH_P0_SCOREBOARD
-    const double t_w85_entry = my_second();
-    double t_w85_after_sel = t_w85_entry;
-    double t_w85_after_claim = t_w85_entry;
-    double t_w85_after_fill = t_w85_entry;
-#endif
     #if !defined(HERMITE_INTEGRATION)
     // The ordinary prewalk predicate is positive mass (and resident frozen candidacy under
     // ADAPTIVE_TREEFORCE_UPDATE). Recheck Mass > 0 after drift, since an outflow boundary may
@@ -7928,16 +7931,10 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
 #endif
     ctx.pm = pm_snap;
 
-#ifdef OTH_P0_SCOREBOARD
-    t_w85_after_sel = my_second();
-#endif
     if(gpu_grav_answer_node_claims(ti_curr_host, "gpu_gravtree_walk_primary") != 0) {
         if(idx_host) {myfree(idx_host);}   /* LIFO mymalloc cleanup before drain */
         return 1;   /* soft bad-stop: never walk a mirror that could not be brought up to date; drains at next poll */
     }
-#ifdef OTH_P0_SCOREBOARD
-    t_w85_after_claim = my_second();
-#endif
 
 
     /* Per-particle gravity source inputs (RT luminosity / sink bolometric luminosity /
@@ -7958,8 +7955,17 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
         if((long long) num_active * 64LL >= (long long) NumPart) {
             want_leaf_pack = true;
         } else if(scratch_is_device_only && !idx_host) {
-            want_leaf_pack = (gravity_walk_estimate_work_device(d_idx, num_active, P_dev, nullptr)
-                              >= leaf_pack_work_mult * (long long) NumPart);
+            if(!gravity_last_ninter_is_enabled() || g_last_grav_ninter_shared != nullptr) {
+                want_leaf_pack = (gravity_walk_estimate_work_device(d_idx, num_active, P_dev, nullptr)
+                                  >= leaf_pack_work_mult * (long long) NumPart);
+            } else {
+                std::vector<int> h_idx_est((size_t) num_active);
+                Kokkos::deep_copy(
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(h_idx_est.data(), (size_t) num_active),
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>(d_idx, (size_t) num_active));
+                want_leaf_pack = (gravity_walk_estimate_work(h_idx_est.data(), num_active, nullptr)
+                                  >= leaf_pack_work_mult * (long long) NumPart);
+            }
         } else {
             want_leaf_pack = (gravity_walk_estimate_work(idx_host ? idx_host : d_idx, num_active, nullptr)
                               >= leaf_pack_work_mult * (long long) NumPart);
@@ -8385,13 +8391,11 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
      *
      * ⛔ Neither branch is a routing decision. The host/device question was settled before this
      * point and is not reopened here: both of these run on the device. */
-#ifdef OTH_P0_SCOREBOARD
-    t_w85_after_fill = my_second();
-#endif
     const double gpu_walk_start = my_second();
     const bool p_distinct = (P_dev != P);
     const bool cell_distinct = (CellP_dev != CellP);
-    const bool can_device_commit = scratch_is_device_only && !p_distinct && !cell_distinct;
+    const bool ninter_device_ready = (!gravity_last_ninter_is_enabled() || g_last_grav_ninter_shared != nullptr);
+    const bool can_device_commit = scratch_is_device_only && !p_distinct && !cell_distinct && ninter_device_ready;
 
     auto run_device_commit = [&]() -> GravCommitSummary {
         GravCommitSummary sum{0, 0, 0, 0, 0LL};
@@ -8414,11 +8418,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                     p_dev[i].Potential = d_pot[a];
 #endif
                     const int ni = d_ninter[a];
-                    p_dev[i].GravWork += (float) ni;
-                    p_dev[i].MinGravWorkBin = min_work_bin(p_dev[i].MinGravWorkBin, (signed char) p_dev[i].TimeBin);
+                    gravity_record_walk_work_P(p_dev[i], ni);
                     if(d_last_n && (unsigned) i < n_last_n) {
-                        const uint32_t val = (ni > 0) ? (uint32_t) ni : 0u;
-                        d_last_n[(size_t) i] = ((uint64_t) last_epoch << 32) | (uint64_t) val;
+                        d_last_n[(size_t) i] = gravity_last_ninter_pack(last_epoch, ni);
                     }
                     d_failed[a] = -1;
                     loc.nsucceeded++;
@@ -8577,7 +8579,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
         }
     } else if(can_device_commit) {
         /* 1-fence fast path: launch packet/PBFS walk unfenced and immediately enqueue
-         * gravtree_commit_device() on the same stream so 99.97% of steps pay 1 fence total. */
+         * gravtree_commit_device() on the same stream so ordinary steps pay 1 fence total. */
         walked_as_packets = (gpu_gravtree_walk_packets(ctx, d_idx, walk_n, d_acc, d_ninter, d_pot, d_failed,
                                                        d_fail_by_reason, /*fence_after=*/false) == 0);
         if(walked_as_packets) {
@@ -8979,30 +8981,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     }
     Costtotal += (double)costtotal_added_ll;
     g_gpu_gravity_walk_work = (double)costtotal_added_ll;
-#ifdef OTH_P0_SCOREBOARD
-    if(ThisTask == 0) {
-        const double t_w85_end = my_second();
-        static long long s_w85_calls_s = 0, s_w85_calls_m = 0, s_w85_tot = 0;
-        static double s_w85_sel_s = 0.0, s_w85_clm_s = 0.0, s_w85_fil_s = 0.0, s_w85_wlk_s = 0.0;
-        static double s_w85_sel_m = 0.0, s_w85_clm_m = 0.0, s_w85_fil_m = 0.0, s_w85_wlk_m = 0.0;
-        const double d_sel = timediff(t_w85_entry, t_w85_after_sel);
-        const double d_clm = timediff(t_w85_after_sel, t_w85_after_claim);
-        const double d_fil = timediff(t_w85_after_claim, t_w85_after_fill);
-        const double d_wlk = timediff(t_w85_after_fill, t_w85_end);
-        if(num_active <= 256) {
-            s_w85_calls_s++; s_w85_sel_s += d_sel; s_w85_clm_s += d_clm; s_w85_fil_s += d_fil; s_w85_wlk_s += d_wlk;
-        } else {
-            s_w85_calls_m++; s_w85_sel_m += d_sel; s_w85_clm_m += d_clm; s_w85_fil_m += d_fil; s_w85_wlk_m += d_wlk;
-        }
-        if((++s_w85_tot % 500) == 0) {
-            printf("..grav_walk_split (r0 calls=%lld, <=256:%lld >256:%lld): small_s(sel=%.3f clm=%.3f fil=%.3f wlk=%.3f) med_s(sel=%.3f clm=%.3f fil=%.3f wlk=%.3f)\n",
-                   s_w85_tot, s_w85_calls_s, s_w85_calls_m,
-                   s_w85_sel_s, s_w85_clm_s, s_w85_fil_s, s_w85_wlk_s,
-                   s_w85_sel_m, s_w85_clm_m, s_w85_fil_m, s_w85_wlk_m);
-            fflush(stdout);
-        }
-    }
-#endif
 
     /* mark_clean (not invalidate): the per-active-i
      * P_dev[i]=P[i] mirror in the scatter loop above keeps arena coherent
