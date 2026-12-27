@@ -1048,25 +1048,25 @@ static void pm_nonperiodic_pack_interleaved(fftw_real *dst_interleaved, int stri
   for(long f = 0; f < n; f++) {dst_interleaved[(size_t)f * (size_t)stride + (size_t)slot] = src[f];}
 }
 
-/*! Single-source-of-truth 4-point force stencil evaluator (preserves exact fftw_real difference before double scaling). */
+/*! Single-source-of-truth 4-point force stencil evaluator (shared with GPU pm_rocfft via gpu_force_update.h). */
 static inline fftw_real pm_nonperiodic_stencil_force4(fftw_real pm1, fftw_real pp1,
                                                       fftw_real pm2, fftw_real pp2, double fac)
 {
-  return (fftw_real) (fac * ((4.0 / 3.0) * (pm1 - pp1) - (1.0 / 6.0) * (pm2 - pp2)));
+  return pm_nonperiodic_stencil_force4_t<fftw_real>(pm1, pp1, pm2, pp2, fac);
 }
 
-/*! Single-source-of-truth 2nd-order diagonal tidal stencil evaluator (preserves exact fftw_real sum before double subtraction). */
+/*! Single-source-of-truth 2nd-order diagonal tidal stencil evaluator (shared with GPU pm_rocfft). */
 static inline fftw_real pm_nonperiodic_stencil_tidal_diag(fftw_real pm1, fftw_real pp1,
                                                           fftw_real p0, double diag_prefac)
 {
-  return (fftw_real) (diag_prefac * (pm1 + pp1 - 2.0 * p0));
+  return pm_nonperiodic_stencil_tidal_diag_t<fftw_real>(pm1, pp1, p0, diag_prefac);
 }
 
-/*! Single-source-of-truth 2nd-order mixed tidal stencil evaluator (preserves exact left-to-right fftw_real sum/diff order). */
+/*! Single-source-of-truth 2nd-order mixed tidal stencil evaluator (shared with GPU pm_rocfft). */
 static inline fftw_real pm_nonperiodic_stencil_tidal_offdiag(fftw_real pmm, fftw_real ppp,
                                                              fftw_real pmp, fftw_real ppm, double offdiag_prefac)
 {
-  return (fftw_real) (offdiag_prefac * (pmm + ppp - pmp - ppm));
+  return pm_nonperiodic_stencil_tidal_offdiag_t<fftw_real>(pmm, ppp, pmp, ppm, offdiag_prefac);
 }
 
 /*! 4-point finite-difference force stencil for dimension `dim` reading `pot_grid` into `out_grid`. */
@@ -1275,7 +1275,8 @@ static constexpr size_t PM_NONPERIODIC_BATCHED_CAP_BYTES = 256ULL * 1024ULL * 10
 /*! Collective +/-2-slab x-halo exchange + single-pass sparse stencil evaluation + single batched
  *  multi-component P2P gather directly into `*recv_multi_out` (caller frees with `free()`).
  *  Leaves `pot_grid` (`rhogrid`) completely unmodified (eliminating all 3D transposes and grid copies).
- *  Returns 1 on collective success (all ranks), 0 on collective fallback to legacy transpose+gather. */
+ *  When `pot_on_device` is non-zero, reads the potential directly from the resident rocFFT device slab
+ *  (zero full-grid D2H). Returns 1 on collective success (all ranks), 0 on collective fallback. */
 static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
                                                const fftw_real *pot_grid,
                                                double fac, double diag_prefac, double offdiag_prefac,
@@ -1285,16 +1286,20 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
                                                const int *localfield_count,
                                                const int *localfield_offset,
                                                const int *localfield_recv,
-                                               fftw_real **recv_multi_out)
+                                               fftw_real **recv_multi_out,
+                                               int pot_on_device = 0,
+                                               GpuPmFftTimes *rocfft_times = NULL)
 {
   *recv_multi_out = NULL;
   const int stride = (mode == PM_NP_EVAL_FUSED9) ? 9 : ((mode == PM_NP_EVAL_TIDAL6) ? 6 : 3);
+  const int gpu_mode = (mode == PM_NP_EVAL_FUSED9) ? GPU_PM_EVAL_FUSED9
+                     : ((mode == PM_NP_EVAL_TIDAL6) ? GPU_PM_EVAL_TIDAL6 : GPU_PM_EVAL_FORCE3);
   const size_t elem_bytes = (size_t) stride * sizeof(fftw_real);
 
   /* Single-rank fast path: zero MPI halo exchange or Alltoallv needed. */
   if(NTask == 1)
     {
-      if(num_field_points < 0) {return 0;}
+      if(num_field_points < 0 || num_field_points > INT_MAX) {return 0;}
       const size_t recv_bytes = (size_t) num_field_points * elem_bytes;
       if(recv_bytes > PM_NONPERIODIC_BATCHED_CAP_BYTES) {return 0;}
       int out_of_stencil = 0;
@@ -1313,25 +1318,41 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
             {out_of_stencil = 1;}
         }
       if(out_of_stencil) {return 0;}
+      if(pot_on_device && !gpu_pm_nonperiodic_rocfft_reserve_eval(0, 0, (int) num_field_points, stride)) {return 0;}
       fftw_real *recv_multi = NULL;
       if(num_field_points > 0)
         {
           recv_multi = (fftw_real *) malloc(recv_bytes);
           if(!recv_multi) {return 0;}
-          const fftw_real *null_halo[4] = {NULL, NULL, NULL, NULL};
+          if(pot_on_device)
+            {
+              const int null_slots[4] = {-1, -1, -1, -1};
+              GpuPmFftTimes local_t{};
+              GpuPmFftTimes &t_ref = rocfft_times ? *rocfft_times : local_t;
+              if(!gpu_pm_nonperiodic_rocfft_eval_stencil(gpu_mode, null_slots, 0, NULL, (int) num_field_points,
+                                                         fac, diag_prefac, offdiag_prefac, recv_multi, t_ref))
+                {
+                  free(recv_multi);
+                  return 0;
+                }
+            }
+          else
+            {
+              const fftw_real *null_halo[4] = {NULL, NULL, NULL, NULL};
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(chk_thr)
 #endif
-          for(long k = 0; k < num_field_points; k++)
-            {
-              const large_array_offset off = localfield_globalindex[k];
-              const long z = (long) (off % (large_array_offset) GRID2);
-              const large_array_offset tmp = off / (large_array_offset) GRID2;
-              const long y = (long) (tmp % (large_array_offset) GRID);
-              const long x = (long) (tmp / (large_array_offset) GRID);
-              pm_nonperiodic_eval_point_multi(mode, pot_grid, null_halo, x, y, z,
-                                              fac, diag_prefac, offdiag_prefac,
-                                              recv_multi + (size_t) k * (size_t) stride);
+              for(long k = 0; k < num_field_points; k++)
+                {
+                  const large_array_offset off = localfield_globalindex[k];
+                  const long z = (long) (off % (large_array_offset) GRID2);
+                  const large_array_offset tmp = off / (large_array_offset) GRID2;
+                  const long y = (long) (tmp % (large_array_offset) GRID);
+                  const long x = (long) (tmp / (large_array_offset) GRID);
+                  pm_nonperiodic_eval_point_multi(mode, pot_grid, null_halo, x, y, z,
+                                                  fac, diag_prefac, offdiag_prefac,
+                                                  recv_multi + (size_t) k * (size_t) stride);
+                }
             }
         }
       *recv_multi_out = recv_multi;
@@ -1482,6 +1503,11 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
           if(!extra_reqs) {ok = 0;}
           else {extra_reqs_cap = (size_t) need_reqs;}
         }
+      if(ok && pot_on_device)
+        {
+          /* Reserve all device halo/stencil/pinned staging BEFORE collective admit so no rank can fail post-MPI. */
+          if(!gpu_pm_nonperiodic_rocfft_reserve_eval(n_owned_packed, n_recv_slots, pl->total_recv, stride)) {ok = 0;}
+        }
     }
 
   int all_ok = 0;
@@ -1500,32 +1526,47 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
   /* Pack each unique owned half-slab requested by any peer once into contiguous (GRID/2)x(GRID/2) storage. */
   const size_t half_slab_elems = (size_t) half_slab_elems_u64;
   const int half_slab_bytes_int = (int) half_slab_bytes_u64;
+  GpuPmFftTimes local_t{};
+  GpuPmFftTimes &t_ref = rocfft_times ? *rocfft_times : local_t;
   if(n_owned_packed > 0)
     {
-      const long long pack_rows = (long long) n_owned_packed * (long long) half;
-      const int pack_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, pack_rows);
+      if(pot_on_device)
+        {
+          if(!gpu_pm_nonperiodic_rocfft_pack_halos(owned_slab_lx.data(), n_owned_packed, halo_send_buf, t_ref))
+            {
+              gizmo_fatal_hard_exit_reviewed(90009005, "pm_nonperiodic: gpu_pm_nonperiodic_rocfft_pack_halos failed post-admit",
+                                             __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+      else
+        {
+          const long long pack_rows = (long long) n_owned_packed * (long long) half;
+          const int pack_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, pack_rows);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(pack_thr)
 #endif
-      for(long long row = 0; row < pack_rows; row++)
-        {
-          const int pslot = (int) (row / (long long) half);
-          const size_t y = (size_t) (row % (long long) half);
-          const int lx = owned_slab_lx[(size_t) pslot];
-          fftw_real *dst = halo_send_buf + (size_t) pslot * half_slab_elems;
-          const fftw_real *src_slab = pot_grid + (size_t) lx * (size_t) GRID * (size_t) GRID2;
-          memcpy(dst + y * half, src_slab + y * (size_t) GRID2, half * sizeof(fftw_real));
+          for(long long row = 0; row < pack_rows; row++)
+            {
+              const int pslot = (int) (row / (long long) half);
+              const size_t y = (size_t) (row % (long long) half);
+              const int lx = owned_slab_lx[(size_t) pslot];
+              fftw_real *dst = halo_send_buf + (size_t) pslot * half_slab_elems;
+              const fftw_real *src_slab = pot_grid + (size_t) lx * (size_t) GRID * (size_t) GRID2;
+              memcpy(dst + y * half, src_slab + y * (size_t) GRID2, half * sizeof(fftw_real));
+            }
         }
     }
 
   /* Post non-blocking halo recvs and sends, then wait once. */
   const fftw_real *halo_ptr[4] = {NULL, NULL, NULL, NULL};
+  int halo_slot_to_recv_idx[4] = {-1, -1, -1, -1};
   int nreq = 0;
   int ridx = 0;
   for(int slot = 0; slot < 4; slot++)
     {
       if(recv_slot_owner[slot] >= 0)
         {
+          halo_slot_to_recv_idx[slot] = ridx;
           fftw_real *rbuf = halo_recv_buf + (size_t) (ridx++) * half_slab_elems;
           halo_ptr[slot] = rbuf;
           MPI_Irecv(rbuf, half_slab_bytes_int, MPI_BYTE, recv_slot_owner[slot],
@@ -1554,23 +1595,36 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
   free(halo_reqs);
   free(halo_send_buf);
 
-  /* Single-pass OpenMP sparse stencil evaluation directly into send_multi. */
+  /* Single-pass sparse stencil evaluation directly into send_multi (device-resident or OpenMP host). */
   if(pl->total_recv > 0)
     {
-      const int eval_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) pl->total_recv * (long long) stride);
+      if(pot_on_device)
+        {
+          if(!gpu_pm_nonperiodic_rocfft_eval_stencil(gpu_mode, halo_slot_to_recv_idx, n_recv_slots,
+                                                     halo_recv_buf, pl->total_recv,
+                                                     fac, diag_prefac, offdiag_prefac, send_multi, t_ref))
+            {
+              gizmo_fatal_hard_exit_reviewed(90009005, "pm_nonperiodic: gpu_pm_nonperiodic_rocfft_eval_stencil failed post-admit",
+                                             __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+      else
+        {
+          const int eval_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) pl->total_recv * (long long) stride);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(eval_thr)
 #endif
-      for(int k = 0; k < pl->total_recv; k++)
-        {
-          const large_array_offset off = pl->import_slab_off[k];
-          const long z = (long) (off % (large_array_offset) GRID2);
-          const large_array_offset tmp = off / (large_array_offset) GRID2;
-          const long y = (long) (tmp % (large_array_offset) GRID);
-          const long lx = (long) (tmp / (large_array_offset) GRID);
-          pm_nonperiodic_eval_point_multi(mode, pot_grid, halo_ptr, lx, y, z,
-                                          fac, diag_prefac, offdiag_prefac,
-                                          send_multi + (size_t) k * (size_t) stride);
+          for(int k = 0; k < pl->total_recv; k++)
+            {
+              const large_array_offset off = pl->import_slab_off[k];
+              const long z = (long) (off % (large_array_offset) GRID2);
+              const large_array_offset tmp = off / (large_array_offset) GRID2;
+              const long y = (long) (tmp % (large_array_offset) GRID);
+              const long lx = (long) (tmp / (large_array_offset) GRID);
+              pm_nonperiodic_eval_point_multi(mode, pot_grid, halo_ptr, lx, y, z,
+                                              fac, diag_prefac, offdiag_prefac,
+                                              send_multi + (size_t) k * (size_t) stride);
+            }
         }
     }
   free(halo_recv_buf);
@@ -2582,26 +2636,43 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
       if(!gpu_mesh) {pm_nonperiodic_cic_bin(grnr, to_slab_fac, localfield_d_data, num_field_points, num_on_grid);}
       pm_prep_t += my_second() - (skip_type0 ? link_start : pm_prep_start);
 
-      /* clear local FFT-mesh density field */
-      pm_nonperiodic_zero(d_rhogrid, fftsize);
-
       /* exchange counts and build persistent sparse P2P exchange plan (exchanges globalindex ONCE) */
       pm_phase_t = my_second();
       MPI_Alltoall(localfield_count, 1, MPI_INT, localfield_recv, 1, MPI_INT, MPI_COMM_WORLD);
       struct pm_nonperiodic_p2p_plan p2p_plan;
       pm_nonperiodic_p2p_plan_init(&p2p_plan, localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
 
-      /* exchange density contributions and scatter in exact ThisTask ^ level XOR order */
-      pm_nonperiodic_scatter_density(&p2p_plan, d_rhogrid, localfield_d_data,
-                                     localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-      pm_exch_t += my_second() - pm_phase_t;
-
-      report_memory_usage(&HighMark_pmnonperiodic, "PM_NONPERIODIC");
-
-      // FFTW and rocFFT both leave the unnormalized potential in rhogrid's padded x slabs.
-      int used_rocfft = 0;
+      /* Device-resident slab path: when rocFFT is available and the sparse P2P plan is active (or NTask==1),
+       * exchange ONLY sparse densities over MPI and scatter directly into rocFFT's device x-slab, avoiding
+       * full-grid host zeroing, host scatter, and pageable 512MB H2D/D2H bounces. */
+      const int can_sparse_rocfft = (pm_rocfft_y_slabs && (NTask == 1 || p2p_plan.active)
+                                     && num_field_points >= 0 && num_field_points <= INT_MAX) ? 1 : 0;
+      int use_sparse_rocfft = 0;
       if(pm_rocfft_y_slabs)
         {
+          MPI_Allreduce(&can_sparse_rocfft, &use_sparse_rocfft, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        }
+
+      struct PmRocfftSlabGuard {
+        int active = 0;
+        ~PmRocfftSlabGuard() {if(active) {gpu_pm_nonperiodic_rocfft_release_slab();}}
+      } slab_guard;
+
+      int used_rocfft = 0;
+      int slab_on_device = 0;
+      GpuPmFftTimes rocfft_times{};
+
+      if(use_sparse_rocfft)
+        {
+          if(NTask > 1)
+            {
+              gizmo_mpi_alltoallv_p2p_with_reqs(localfield_d_data, localfield_count, localfield_offset,
+                                                p2p_plan.import_buf, localfield_recv, p2p_plan.recv_displs,
+                                                sizeof(d_fftw_real), MPI_COMM_WORLD, p2p_plan.reqs, p2p_plan.reqs_cap);
+            }
+          pm_exch_t += my_second() - pm_phase_t;
+          report_memory_usage(&HighMark_pmnonperiodic, "PM_NONPERIODIC");
+
           const GpuPmFftGeometry geom{GRID, nslab_x, slabstart_x, nslab_y, slabstart_y,
                                       slabs_per_task, first_slab_of_task, pm_rocfft_y_slabs};
           const void *green = fft_of_kernel[grnr];
@@ -2609,20 +2680,85 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 #ifdef DM_SCALARFIELD_SCREENING
           if(phase == 1) {green = fft_of_kernel_scalarfield[grnr]; kernel_id += 2;}
 #endif
-          GpuPmFftTimes times{};
+          const void *sp_off = (NTask > 1) ? (const void *) p2p_plan.import_slab_off : (const void *) localfield_globalindex;
+          const void *sp_val = (NTask > 1) ? (const void *) p2p_plan.import_buf : (const void *) localfield_d_data;
+          const int sp_total = (NTask > 1) ? p2p_plan.total_recv : (int) num_field_points;
+          const int sp_displ0 = 0;
+          const int *sp_rcnt = (NTask > 1) ? localfield_recv : &sp_total;
+          const int *sp_rdsp = (NTask > 1) ? p2p_plan.recv_displs : &sp_displ0;
+
           pm_phase_t = my_second();
-          used_rocfft = gpu_pm_nonperiodic_convolve_rocfft(geom, rhogrid, green, sizeof(fftw_real),
-                                                          kernel_id, pm_green_generation, times);
+          used_rocfft = gpu_pm_nonperiodic_rocfft_convolve_sparse(
+              geom, sp_off, sizeof(large_array_offset), sp_val, sp_total,
+              sp_rcnt, sp_rdsp, (NTask > 1) ? PTask : 0,
+              green, sizeof(fftw_real), kernel_id, pm_green_generation, rocfft_times);
           pm_fft_t += my_second() - pm_phase_t;
           pm_rocfft_last = used_rocfft;
-          if(ThisTask == 0) {pm_rocfft_split.setup_s += times.setup_s;}
-          if(ThisTask == 0 && used_rocfft)
+          if(used_rocfft)
             {
-              ++pm_rocfft_calls;
-              pm_rocfft_split.h2d += times.h2d;
-              pm_rocfft_split.fft_kern += times.fft_kern;
-              pm_rocfft_split.mpi_a2a += times.mpi_a2a;
-              pm_rocfft_split.d2h += times.d2h;
+              slab_on_device = 1;
+              slab_guard.active = 1;
+            }
+          else
+            {
+              /* Collective decline (e.g., sparse cap exceeded): materialize host d_rhogrid from
+               * already-exchanged import_buf (no second MPI exchange) and fall back cleanly. */
+              pm_phase_t = my_second();
+              pm_nonperiodic_zero(d_rhogrid, fftsize);
+              if(NTask > 1)
+                {
+                  for(int level = 0; level < (1 << PTask); level++)
+                    {
+                      const int recvTask = ThisTask ^ level;
+                      if(recvTask < NTask && localfield_recv[recvTask] > 0)
+                        {
+                          const int rdisp = p2p_plan.recv_displs[recvTask];
+                          pm_nonperiodic_scatter_into_slab_off(d_rhogrid, p2p_plan.import_buf + rdisp,
+                                                               p2p_plan.import_slab_off + rdisp, localfield_recv[recvTask]);
+                        }
+                    }
+                }
+              else
+                {
+                  pm_nonperiodic_scatter_into_slab(d_rhogrid, localfield_d_data, localfield_globalindex, (int) num_field_points);
+                }
+              pm_exch_t += my_second() - pm_phase_t;
+              pm_phase_t = my_second();
+              used_rocfft = gpu_pm_nonperiodic_convolve_rocfft(geom, rhogrid, green, sizeof(fftw_real),
+                                                              kernel_id, pm_green_generation, rocfft_times);
+              pm_fft_t += my_second() - pm_phase_t;
+              pm_rocfft_last = used_rocfft;
+            }
+          if(ThisTask == 0) {pm_rocfft_split.setup_s += rocfft_times.setup_s;}
+          if(ThisTask == 0 && used_rocfft) {++pm_rocfft_calls;}
+        }
+      else
+        {
+          /* clear local FFT-mesh density field and scatter on host */
+          pm_nonperiodic_zero(d_rhogrid, fftsize);
+          pm_nonperiodic_scatter_density(&p2p_plan, d_rhogrid, localfield_d_data,
+                                         localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+          pm_exch_t += my_second() - pm_phase_t;
+
+          report_memory_usage(&HighMark_pmnonperiodic, "PM_NONPERIODIC");
+
+          // FFTW and rocFFT both leave the unnormalized potential in rhogrid's padded x slabs.
+          if(pm_rocfft_y_slabs)
+            {
+              const GpuPmFftGeometry geom{GRID, nslab_x, slabstart_x, nslab_y, slabstart_y,
+                                          slabs_per_task, first_slab_of_task, pm_rocfft_y_slabs};
+              const void *green = fft_of_kernel[grnr];
+              int kernel_id = grnr;
+#ifdef DM_SCALARFIELD_SCREENING
+              if(phase == 1) {green = fft_of_kernel_scalarfield[grnr]; kernel_id += 2;}
+#endif
+              pm_phase_t = my_second();
+              used_rocfft = gpu_pm_nonperiodic_convolve_rocfft(geom, rhogrid, green, sizeof(fftw_real),
+                                                              kernel_id, pm_green_generation, rocfft_times);
+              pm_fft_t += my_second() - pm_phase_t;
+              pm_rocfft_last = used_rocfft;
+              if(ThisTask == 0) {pm_rocfft_split.setup_s += rocfft_times.setup_s;}
+              if(ThisTask == 0 && used_rocfft) {++pm_rocfft_calls;}
             }
         }
 
@@ -2681,8 +2817,33 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
       /* Now rhogrid holds the potential */
 
 #ifdef EVALPOTENTIAL		/* get the potential if desired (before any transpose) */
-      pm_nonperiodic_gather_field(&p2p_plan, rhogrid, localfield_data,
-                                  localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+      if(slab_on_device)
+        {
+          if(NTask > 1)
+            {
+              if(!gpu_pm_nonperiodic_rocfft_gather_sparse(p2p_plan.import_buf, p2p_plan.total_recv, rocfft_times))
+                {
+                  gizmo_fatal_hard_exit_reviewed(90009005, "pm_nonperiodic: gpu_pm_nonperiodic_rocfft_gather_sparse failed",
+                                                 __FILE__, __LINE__, __FUNCTION__);
+                }
+              gizmo_mpi_alltoallv_p2p_with_reqs(p2p_plan.import_buf, localfield_recv, p2p_plan.recv_displs,
+                                                localfield_data, localfield_count, localfield_offset,
+                                                sizeof(fftw_real), MPI_COMM_WORLD, p2p_plan.reqs, p2p_plan.reqs_cap);
+            }
+          else
+            {
+              if(!gpu_pm_nonperiodic_rocfft_gather_sparse(localfield_data, (int) num_field_points, rocfft_times))
+                {
+                  gizmo_fatal_hard_exit_reviewed(90009005, "pm_nonperiodic: gpu_pm_nonperiodic_rocfft_gather_sparse (1-rank) failed",
+                                                 __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
+        }
+      else
+        {
+          pm_nonperiodic_gather_field(&p2p_plan, rhogrid, localfield_data,
+                                      localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+        }
 
       /* read out the potential values which all have been assembled in localfield_data */
       const double pot_fac = fac * (2.0 * All.TotalMeshSize[grnr] / GRID);
@@ -2737,10 +2898,20 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	    const int halo_batched_ok = pm_nonperiodic_halo_eval_and_gather(
 	        PM_NP_EVAL_FUSED9, rhogrid, fac, diag_prefac, offdiag_prefac,
 	        num_field_points, &p2p_plan, localfield_globalindex,
-	        localfield_count, localfield_offset, localfield_recv, &fused9);
+	        localfield_count, localfield_offset, localfield_recv, &fused9,
+	        slab_on_device, &rocfft_times);
 
 	    if(!halo_batched_ok)
 	      {
+	        if(slab_on_device)
+	          {
+	            if(!gpu_pm_nonperiodic_rocfft_download_slab(rhogrid, rocfft_times))
+	              {
+	                gizmo_fatal_hard_exit_reviewed(90009005, "pm_nonperiodic: gpu_pm_nonperiodic_rocfft_download_slab (fused9 fallback) failed",
+	                                               __FILE__, __LINE__, __FUNCTION__);
+	              }
+	            slab_on_device = 0;
+	          }
 	        fused9 = pm_nonperiodic_alloc_fused_readout(num_field_points, 9);
 
 	        auto store_or_readout = [&](int slot, int is_tidal, int comp) {
@@ -2879,17 +3050,37 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	    const int halo_batched_f3 = pm_nonperiodic_halo_eval_and_gather(
 	        PM_NP_EVAL_FORCE3, rhogrid, fac, 0.0, 0.0,
 	        num_field_points, &p2p_plan, localfield_globalindex,
-	        localfield_count, localfield_offset, localfield_recv, &fused3);
+	        localfield_count, localfield_offset, localfield_recv, &fused3,
+	        slab_on_device, &rocfft_times);
 
 	    if(halo_batched_f3)
 	      {
 #if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && !defined(DM_SCALARFIELD_SCREENING)
-	        /* rhogrid was never transposed or overwritten: potential remains valid directly! */
+	        /* Standalone force call with tidal enabled: materialize host rhogrid if a later
+	         * pmtidaltensor_nonperiodic_diff() expects host potential to be valid. */
+	        if(slab_on_device)
+	          {
+	            if(!gpu_pm_nonperiodic_rocfft_download_slab(rhogrid, rocfft_times))
+	              {
+	                gizmo_fatal_hard_exit_reviewed(90009005, "pm_nonperiodic: gpu_pm_nonperiodic_rocfft_download_slab (tidal valid) failed",
+	                                               __FILE__, __LINE__, __FUNCTION__);
+	              }
+	            slab_on_device = 0;
+	          }
 	        pm_nonperiodic_potential_valid_grnr = grnr;
 #endif
 	      }
 	    else
 	      {
+	        if(slab_on_device)
+	          {
+	            if(!gpu_pm_nonperiodic_rocfft_download_slab(rhogrid, rocfft_times))
+	              {
+	                gizmo_fatal_hard_exit_reviewed(90009005, "pm_nonperiodic: gpu_pm_nonperiodic_rocfft_download_slab (force3 fallback) failed",
+	                                               __FILE__, __LINE__, __FUNCTION__);
+	              }
+	            slab_on_device = 0;
+	          }
 	        fused3 = pm_nonperiodic_alloc_fused_readout(num_field_points, 3);
 
 	        for(int dim = 2; dim >= 0; dim--)	/* Calculate each component of the force. */
@@ -2978,6 +3169,13 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
       }
 
       pm_trans_t += my_second() - pm_phase_t;
+      if(ThisTask == 0 && used_rocfft)
+        {
+          pm_rocfft_split.h2d += rocfft_times.h2d;
+          pm_rocfft_split.fft_kern += rocfft_times.fft_kern;
+          pm_rocfft_split.mpi_a2a += rocfft_times.mpi_a2a;
+          pm_rocfft_split.d2h += rocfft_times.d2h;
+        }
       pm_nonperiodic_p2p_plan_free(&p2p_plan);
 
       /* local-field buffers are retained outside mymalloc and reused next call. */

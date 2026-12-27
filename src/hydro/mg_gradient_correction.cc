@@ -119,11 +119,34 @@ static std::vector<char> MG_RowSolved;            /* 1 = unknown solved for; 0 =
 static std::vector<double> MG_RhsSolved;          /* b on solved rows, 0 elsewhere */
 static std::vector<char> MG_RowInSolvedPiece;     /* 1 = the row's piece is above the noise floor (its residual is judged) */
 
-/* The physical graph, on the device: for each local row i, its kept faces in
-   [MGd_off[i], MGd_off[i+1]), as (global column, Qnorm2) sorted by column. Kept from
-   assembly through the residual check; every solver derives its equations from it. */
+/* The physical graph and row scalars on the device: for each local row i, its kept faces in
+   [MGd_off[i], MGd_off[i+1]), as (global column, Qnorm2) sorted by column, plus persistent
+   device row vectors so HYPRE insertion, connected components, piece reductions, residual
+   judgement, and solution commit stay resident in HBM without per-phase host bounces. */
 static long long *MGd_off = NULL, *MGd_col = NULL;
 static double *MGd_q = NULL;
+static double *MGd_rdiag = NULL, *MGd_rhs = NULL, *MGd_s = NULL;
+static char *MGd_solved = NULL, *MGd_in_solved_piece = NULL;
+static double *MGd_diag = NULL;
+static long long *MGd_anchor = NULL, *MGd_piece = NULL;
+#if defined(MG_HYPRE_ON_DEVICE)
+static HYPRE_Real *MGd_rhs_solved = NULL;
+#endif
+static int *MGd_xch_send_indices = NULL;
+static long long *MGd_request_col = NULL;
+static int MG_HostRowsPopulated = 0;
+
+/* Local non-trivial piece classification (edge-less rows have MGd_off[i+1]==MGd_off[i] and are
+   handled element-wise without entering the piece exchange). When MG_FastSinglePiece is 1,
+   every row with >=1 face belongs to MG_SinglePieceLabel (0 or 1 non-trivial piece on this rank). */
+static int MG_FastSinglePiece = 0;
+static long long MG_SinglePieceLabel = -1;
+static long long MG_SinglePieceAnchor = -1;
+static std::vector<long long> MG_LocalPieceLabels;
+static std::vector<int> MG_RowPieceSlot;          /* slot in [0, MG_LocalPieceLabels.size()) for non-trivial rows, -1 for edge-less */
+static std::vector<int> MG_LocalRoot;             /* local CC root in [0, N_gas) */
+static std::vector<unsigned char> MG_HasEdge;     /* 1 iff MGd_off[i+1] > MGd_off[i] */
+static std::vector<long long> MG_RootToPiece;     /* local CC root -> global piece label (-1 if self) */
 /* Each row's cross-task faces, on the host, in the physical graph's order: what the
    labelling, the symmetry check across tasks and the exchanges need. */
 static std::vector<long long> MG_RemoteOff, MG_RemoteCol;
@@ -192,6 +215,106 @@ template<class T> static T *mg_device_alloc(size_t n, const char *label)
     return p;
 }
 template<class T> static void mg_device_free(T *&p) {gizmo_gpu_free_device((void *) p); p = NULL;}
+/* Caller MUST have executed a Kokkos::fence() after the last kernel reading p before calling this. */
+template<class T> static void mg_device_free_unfenced(T *&p) {gizmo_gpu_free_device_unfenced((void *) p); p = NULL;}
+
+static inline int mg_particle_storage_is_device_resident(void)
+{
+    return (gizmo_particle_storage_device_reads_in_place() && !gizmo_particle_storage_is_host_resident()) ? 1 : 0;
+}
+
+/* Single shared device-pipeline eligibility gate across all-gas CSR, device solve/residual, and commit. */
+static inline bool mg_use_device_pipeline(void)
+{
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    return mg_particle_storage_is_device_resident()
+        && !gizmo_gpu_default_space_is_host()
+        && (!gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas));
+#else
+    return false;
+#endif
+}
+
+/* Compensated double-double arithmetic for parallel GPU/OpenMP piece sum reductions.
+ * Uses Knuth TwoSum with FP contraction disabled so FMA never defeats error recovery. */
+struct MgDD {
+    double hi;
+    double lo;
+};
+
+KOKKOS_INLINE_FUNCTION MgDD mg_dd_add(MgDD a, double b)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double s = a.hi + b;
+    const double v = s - a.hi;
+    const double e = (a.hi - (s - v)) + (b - v);
+    const double lo = a.lo + e;
+    const double hi = s + lo;
+    return {hi, lo - (hi - s)};
+}
+
+KOKKOS_INLINE_FUNCTION MgDD mg_dd_combine(MgDD a, MgDD b)
+{
+    MgDD r = mg_dd_add(a, b.hi);
+    return mg_dd_add(r, b.lo);
+}
+
+struct MgSinglePieceNorms {
+    MgDD sum_b;
+    MgDD sum_s;
+    MgDD sum_b2;
+    MgDD sum_s2;
+    double count;
+    long long nonfinite;
+
+    KOKKOS_INLINE_FUNCTION void init() {
+        sum_b = {0.0, 0.0}; sum_s = {0.0, 0.0}; sum_b2 = {0.0, 0.0}; sum_s2 = {0.0, 0.0};
+        count = 0.0; nonfinite = 0;
+    }
+    KOKKOS_INLINE_FUNCTION void operator+=(const MgSinglePieceNorms &rhs) {
+        sum_b = mg_dd_combine(sum_b, rhs.sum_b);
+        sum_s = mg_dd_combine(sum_s, rhs.sum_s);
+        sum_b2 = mg_dd_combine(sum_b2, rhs.sum_b2);
+        sum_s2 = mg_dd_combine(sum_s2, rhs.sum_s2);
+        count += rhs.count;
+        nonfinite += rhs.nonfinite;
+    }
+};
+
+struct MgJudgeAccum {
+    double sum_r2, sum_b2, sum_s2, sum_corr2;
+    double max_M, max_M0;
+    long long unexplained;
+
+    KOKKOS_INLINE_FUNCTION void init() {
+        sum_r2 = sum_b2 = sum_s2 = sum_corr2 = 0.0;
+        max_M = max_M0 = 0.0;
+        unexplained = 0;
+    }
+    KOKKOS_INLINE_FUNCTION void operator+=(const MgJudgeAccum &rhs) {
+        sum_r2 += rhs.sum_r2; sum_b2 += rhs.sum_b2; sum_s2 += rhs.sum_s2; sum_corr2 += rhs.sum_corr2;
+        if(rhs.max_M > max_M) {max_M = rhs.max_M;}
+        if(rhs.max_M0 > max_M0) {max_M0 = rhs.max_M0;}
+        unexplained += rhs.unexplained;
+    }
+};
+
+namespace Kokkos {
+template<>
+struct reduction_identity<MgSinglePieceNorms> {
+    KOKKOS_FORCEINLINE_FUNCTION static MgSinglePieceNorms sum() {
+        MgSinglePieceNorms z; z.init(); return z;
+    }
+};
+template<>
+struct reduction_identity<MgJudgeAccum> {
+    KOKKOS_FORCEINLINE_FUNCTION static MgJudgeAccum sum() {
+        MgJudgeAccum z; z.init(); return z;
+    }
+};
+}
 
 /* first index in [a, b) whose column is not below `key` */
 KOKKOS_INLINE_FUNCTION long long mg_lower_bound(const long long *col, long long a, long long b, long long key)
@@ -292,8 +415,21 @@ static void mg_setup_exchange(void)
     MG_ExchangeValues.assign((size_t)DMAX(mg_xch_n_recv, 1), 0.0);
     MG_RemoteSlot.resize(MG_RemoteCol.size());
     for(size_t e = 0; e < MG_RemoteCol.size(); e++) {MG_RemoteSlot[e] = mg_request_slot(MG_RemoteCol[e]);}
+    if(mg_xch_n_send > 0) {
+        MGd_xch_send_indices = (int *) gizmo_gpu_alloc_device((size_t)mg_xch_n_send * sizeof(int), "mg_xch_send_idx");
+        if(MGd_xch_send_indices) {
+            gizmo_gpu_copy_to_device(MGd_xch_send_indices, mg_xch_send_indices, (size_t)mg_xch_n_send * sizeof(int));
+        }
+    }
+    if(!MG_RequestCol.empty()) {
+        MGd_request_col = (long long *) gizmo_gpu_alloc_device(MG_RequestCol.size() * sizeof(long long), "mg_xch_req_col");
+        if(MGd_request_col) {
+            gizmo_gpu_copy_to_device(MGd_request_col, MG_RequestCol.data(), MG_RequestCol.size() * sizeof(long long));
+        }
+    }
 }
 
+#ifdef MHD_MODIFIED_GRADIENT_CG_ONLY
 static void mg_exchange_values(const double *local_values)
 {
     std::vector<double> send((size_t)DMAX(mg_xch_n_send, 1));
@@ -301,9 +437,40 @@ static void mg_exchange_values(const double *local_values)
     MPI_Alltoallv(send.data(), mg_xch_send_counts, mg_xch_send_offsets, MPI_DOUBLE,
                   MG_ExchangeValues.data(), mg_xch_recv_counts, mg_xch_recv_offsets, MPI_DOUBLE, MPI_COMM_WORLD);
 }
+#endif
+
+static void mg_exchange_values_device(const double *d_local, double *d_remote)
+{
+    const Kokkos::DefaultExecutionSpace exec;
+    std::vector<double> send((size_t)DMAX(mg_xch_n_send, 1));
+    if(mg_xch_n_send > 0) {
+        double *d_send = mg_device_alloc<double>((size_t)mg_xch_n_send, "mg_xch_send_buf");
+        if(d_send && MGd_xch_send_indices) {
+            const int *sidx = MGd_xch_send_indices;
+            Kokkos::parallel_for("mg_xch_pack_dev", Kokkos::RangePolicy<>(exec, 0, mg_xch_n_send),
+                KOKKOS_LAMBDA(const int k) {d_send[k] = d_local[sidx[k]];});
+            gizmo_gpu_copy_to_host(send.data(), d_send, (size_t)mg_xch_n_send * sizeof(double));
+            mg_device_free_unfenced(d_send);
+        } else {
+            mg_device_free(d_send);
+            MG_DeviceAllocFailed = 0;
+            std::vector<double> local_h((size_t)DMAX(N_gas, 1));
+            gizmo_gpu_copy_to_host(local_h.data(), d_local, (size_t)N_gas * sizeof(double));
+            for(int k = 0; k < mg_xch_n_send; k++) {send[k] = local_h[mg_xch_send_indices[k]];}
+        }
+    }
+    MPI_Alltoallv(send.data(), mg_xch_send_counts, mg_xch_send_offsets, MPI_DOUBLE,
+                  MG_ExchangeValues.data(), mg_xch_recv_counts, mg_xch_recv_offsets, MPI_DOUBLE, MPI_COMM_WORLD);
+    if(mg_xch_n_recv > 0 && d_remote) {
+        gizmo_gpu_copy_to_device(d_remote, MG_ExchangeValues.data(), (size_t)mg_xch_n_recv * sizeof(double));
+    }
+}
 
 static void mg_cleanup_exchange(void)
 {
+    Kokkos::fence("mg_cleanup_exchange");
+    mg_device_free_unfenced(MGd_xch_send_indices);
+    mg_device_free_unfenced(MGd_request_col);
     free(mg_xch_send_indices); mg_xch_send_indices = NULL;
     free(mg_xch_recv_offsets); free(mg_xch_send_offsets); free(mg_xch_recv_counts); free(mg_xch_send_counts);
     mg_xch_recv_offsets = mg_xch_send_offsets = mg_xch_recv_counts = mg_xch_send_counts = NULL;
@@ -341,19 +508,42 @@ GIZMO_GPU_FUNCTION static inline bool mg_cell_in_graph(const struct particle_dat
     return (p.Type == 0) && (p.Mass > 0) && (c.Density > 0) && (p.KernelRadius > 0);
 }
 
-static int mg_build_graph(const struct mg_csr *csr, std::vector<unsigned char> &kept)
+/* Materializes MG_Rows[0..N_gas).{Rdiag, rhs, flux_scale} on host lazily when a host solver,
+ * multi-piece rank, or host commit needs them. No-op if already populated. */
+static void mg_ensure_host_row_scalars(void)
+{
+    if(MG_HostRowsPopulated) {return;}
+    if(!MG_Rows) {MG_Rows = (struct mg_row_data *) calloc((size_t)DMAX(N_gas, 1), sizeof(struct mg_row_data));}
+    if(N_gas > 0 && MGd_rdiag && MGd_rhs && MGd_s) {
+        std::vector<double> host_rdiag((size_t)N_gas), host_rhs((size_t)N_gas), host_s((size_t)N_gas);
+        gizmo_gpu_copy_to_host(host_rdiag.data(), MGd_rdiag, (size_t)N_gas * sizeof(double));
+        gizmo_gpu_copy_to_host(host_rhs.data(), MGd_rhs, (size_t)N_gas * sizeof(double));
+        gizmo_gpu_copy_to_host(host_s.data(), MGd_s, (size_t)N_gas * sizeof(double));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)N_gas))
+#endif
+        for(int i = 0; i < N_gas; i++) {
+            MG_Rows[i].Rdiag = host_rdiag[i];
+            MG_Rows[i].rhs = host_rhs[i];
+            MG_Rows[i].flux_scale = host_s[i];
+        }
+    }
+    MG_HostRowsPopulated = 1;
+}
+
+static int mg_build_graph(const struct mg_csr *csr, long long n_cand)
 {
     const int n_rows = csr->n_rows, n_gas = N_gas;
-    const long long n_cand = (n_rows > 0) ? (long long) csr->offsets[n_rows] : 0;
     const int num_local = ghost_get_num_local(), num_ghosts = (NTask > 1) ? ghost_get_num_ghosts() : 0;
     const long long first_local = MG_TaskRowOffsets[ThisTask], end_local = first_local + n_gas;
     MG_DeviceBytesRequested = 0;
+    MG_HostRowsPopulated = 0;
 
     double *d_cand_q = mg_device_alloc<double>((size_t)n_cand, "mg_graph_candidate_q");
     unsigned char *d_cand_kept = mg_device_alloc<unsigned char>((size_t)n_cand, "mg_graph_candidate_kept");
-    double *d_rdiag = mg_device_alloc<double>((size_t)n_gas, "mg_graph_rdiag");
-    double *d_rhs = mg_device_alloc<double>((size_t)n_gas, "mg_graph_rhs");
-    double *d_s = mg_device_alloc<double>((size_t)n_gas, "mg_graph_flux_scale");
+    MGd_rdiag = mg_device_alloc<double>((size_t)n_gas, "mg_graph_rdiag");
+    MGd_rhs = mg_device_alloc<double>((size_t)n_gas, "mg_graph_rhs");
+    MGd_s = mg_device_alloc<double>((size_t)n_gas, "mg_graph_flux_scale");
     long long *d_count = mg_device_alloc<long long>((size_t)n_gas + 1, "mg_graph_row_count");
     long long *d_task_off = mg_device_alloc<long long>((size_t)NTask + 1, "mg_graph_task_offsets");
     int *d_home_rank = mg_device_alloc<int>((size_t)num_ghosts, "mg_graph_ghost_home_rank");
@@ -362,8 +552,11 @@ static int mg_build_graph(const struct mg_csr *csr, std::vector<unsigned char> &
     int failed = MG_DeviceAllocFailed;
     MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(failed) {
-        mg_device_free(d_cand_q); mg_device_free(d_cand_kept); mg_device_free(d_rdiag); mg_device_free(d_rhs); mg_device_free(d_s);
-        mg_device_free(d_count); mg_device_free(d_task_off); mg_device_free(d_home_rank); mg_device_free(d_home_index); mg_device_free(MGd_off);
+        Kokkos::fence("mg_build_graph_fail0");
+        mg_device_free_unfenced(d_cand_q); mg_device_free_unfenced(d_cand_kept);
+        mg_device_free_unfenced(MGd_rdiag); mg_device_free_unfenced(MGd_rhs); mg_device_free_unfenced(MGd_s);
+        mg_device_free_unfenced(d_count); mg_device_free_unfenced(d_task_off);
+        mg_device_free_unfenced(d_home_rank); mg_device_free_unfenced(d_home_index); mg_device_free_unfenced(MGd_off);
         MG_DeviceAllocFailed = 0;
         return 0;
     }
@@ -377,6 +570,7 @@ static int mg_build_graph(const struct mg_csr *csr, std::vector<unsigned char> &
     struct particle_data *Pd = gpu_particles_arena_P();
     struct gas_cell_data *Cd = gpu_particles_arena_CellP();
     const int *rows = csr->d_rows; const int64_t *off = csr->d_offsets; const int *ngb = csr->d_neighbors;
+    double *d_rdiag = MGd_rdiag, *d_rhs = MGd_rhs, *d_s = MGd_s;
 
     Kokkos::parallel_for("mg_row_zero", Kokkos::RangePolicy<>(0, n_gas + 1), KOKKOS_LAMBDA(const int i) {
         d_count[i] = 0;
@@ -503,18 +697,14 @@ static int mg_build_graph(const struct mg_csr *csr, std::vector<unsigned char> &
             d_count[i] = goff[i+1] - mg_local_end(gcol, goff[i], goff[i+1], first_local, end_local);
         });
     }
-    std::vector<long long> host_count((size_t)DMAX(n_gas, 1), 0);
-    std::vector<double> host_rdiag((size_t)DMAX(n_gas, 1)), host_rhs((size_t)DMAX(n_gas, 1)), host_s((size_t)DMAX(n_gas, 1));
-    kept.assign((size_t)DMAX(n_cand, 1LL), 0);
-    gizmo_gpu_copy_to_host(host_rdiag.data(), d_rdiag, (size_t)n_gas * sizeof(double));
-    gizmo_gpu_copy_to_host(host_rhs.data(), d_rhs, (size_t)n_gas * sizeof(double));
-    gizmo_gpu_copy_to_host(host_s.data(), d_s, (size_t)n_gas * sizeof(double));
-    gizmo_gpu_copy_to_host(kept.data(), d_cand_kept, (size_t)n_cand * sizeof(unsigned char));
-    for(int i = 0; i < n_gas; i++) {MG_Rows[i].Rdiag = host_rdiag[i]; MG_Rows[i].rhs = host_rhs[i]; MG_Rows[i].flux_scale = host_s[i];}
-    mg_device_free(d_cand_q); mg_device_free(d_cand_kept); mg_device_free(d_rdiag); mg_device_free(d_rhs); mg_device_free(d_s);
-    mg_device_free(d_task_off); mg_device_free(d_home_rank); mg_device_free(d_home_index);
+    /* Fence once after mg_graph_compact / mg_graph_remote_count so candidate buffers can be freed
+       unfenced before remote extraction allocates its scratch buffers. */
+    Kokkos::fence("mg_build_graph_cand_done");
+    mg_device_free_unfenced(d_cand_q); mg_device_free_unfenced(d_cand_kept);
+    mg_device_free_unfenced(d_task_off); mg_device_free_unfenced(d_home_rank); mg_device_free_unfenced(d_home_index);
 
     if(!failed) {
+        std::vector<long long> host_count((size_t)DMAX(n_gas, 1), 0);
         gizmo_gpu_copy_to_host(host_count.data(), d_count, (size_t)n_gas * sizeof(long long));
         MG_RemoteOff.assign((size_t)n_gas + 1, 0);
         for(int i = 0; i < n_gas; i++) {MG_RemoteOff[i+1] = MG_RemoteOff[i] + host_count[i];}
@@ -532,15 +722,26 @@ static int mg_build_graph(const struct mg_csr *csr, std::vector<unsigned char> &
                 for(long long e = mg_local_end(gcol, goff[i], goff[i+1], first_local, end_local); e < goff[i+1]; e++) {d_rcol[k] = gcol[e]; d_rq[k] = gq[e]; k++;}
             });
             MG_RemoteCol.resize((size_t)DMAX(n_remote, 1LL)); MG_RemoteQ.resize((size_t)DMAX(n_remote, 1LL));
-            gizmo_gpu_copy_to_host(MG_RemoteCol.data(), d_rcol, (size_t)n_remote * sizeof(long long));
-            gizmo_gpu_copy_to_host(MG_RemoteQ.data(), d_rq, (size_t)n_remote * sizeof(double));
+            if(n_remote > 0) {
+                gizmo_gpu_copy_to_host(MG_RemoteCol.data(), d_rcol, (size_t)n_remote * sizeof(long long));
+                gizmo_gpu_copy_to_host(MG_RemoteQ.data(), d_rq, (size_t)n_remote * sizeof(double));
+            } else {
+                Kokkos::fence("mg_graph_remote_empty");
+            }
             MG_RemoteCol.resize((size_t)n_remote); MG_RemoteQ.resize((size_t)n_remote);
+        } else {
+            Kokkos::fence("mg_graph_remote_fail");
         }
-        mg_device_free(d_roff); mg_device_free(d_rcol); mg_device_free(d_rq);
+        mg_device_free_unfenced(d_roff); mg_device_free_unfenced(d_rcol); mg_device_free_unfenced(d_rq);
     }
-    mg_device_free(d_count);
+    mg_device_free_unfenced(d_count);
     MG_DeviceAllocFailed = 0;
-    if(failed) {mg_device_free(MGd_col); mg_device_free(MGd_q); mg_device_free(MGd_off); return 0;}
+    if(failed) {
+        Kokkos::fence("mg_build_graph_fail1");
+        mg_device_free_unfenced(MGd_col); mg_device_free_unfenced(MGd_q); mg_device_free_unfenced(MGd_off);
+        mg_device_free_unfenced(MGd_rdiag); mg_device_free_unfenced(MGd_rhs); mg_device_free_unfenced(MGd_s);
+        return 0;
+    }
 
 #if defined(MHD_MODIFIED_GRADIENT_CG_ONLY) || defined(MHD_MODIFIED_GRADIENT_USE_PARDISO)
     MG_HostOff.resize((size_t)n_gas + 1); MG_HostCol.resize((size_t)DMAX(n_edges, 1LL)); MG_HostQ.resize((size_t)DMAX(n_edges, 1LL));
@@ -553,7 +754,23 @@ static int mg_build_graph(const struct mg_csr *csr, std::vector<unsigned char> &
 
 static void mg_free_graph(void)
 {
-    mg_device_free(MGd_off); mg_device_free(MGd_col); mg_device_free(MGd_q);
+    Kokkos::fence("mg_free_graph");
+    mg_device_free_unfenced(MGd_off); mg_device_free_unfenced(MGd_col); mg_device_free_unfenced(MGd_q);
+    mg_device_free_unfenced(MGd_rdiag); mg_device_free_unfenced(MGd_rhs); mg_device_free_unfenced(MGd_s);
+    mg_device_free_unfenced(MGd_solved); mg_device_free_unfenced(MGd_in_solved_piece);
+    mg_device_free_unfenced(MGd_diag); mg_device_free_unfenced(MGd_anchor); mg_device_free_unfenced(MGd_piece);
+#if defined(MG_HYPRE_ON_DEVICE)
+    mg_device_free_unfenced(MGd_rhs_solved);
+#endif
+    MG_HostRowsPopulated = 0;
+    MG_FastSinglePiece = 0;
+    MG_SinglePieceLabel = -1;
+    MG_SinglePieceAnchor = -1;
+    MG_LocalPieceLabels.clear(); MG_LocalPieceLabels.shrink_to_fit();
+    MG_RowPieceSlot.clear(); MG_RowPieceSlot.shrink_to_fit();
+    MG_LocalRoot.clear(); MG_LocalRoot.shrink_to_fit();
+    MG_HasEdge.clear(); MG_HasEdge.shrink_to_fit();
+    MG_RootToPiece.clear(); MG_RootToPiece.shrink_to_fit();
     MG_RemoteOff.clear(); MG_RemoteCol.clear(); MG_RemoteQ.clear();
     MG_RemoteOff.shrink_to_fit(); MG_RemoteCol.shrink_to_fit(); MG_RemoteQ.shrink_to_fit();
 #if defined(MHD_MODIFIED_GRADIENT_CG_ONLY) || defined(MHD_MODIFIED_GRADIENT_USE_PARDISO)
@@ -617,55 +834,123 @@ static long long mg_count_asymmetric_entries(void)
 
 static int mg_find(std::vector<int> &parent, int a) {while(parent[a] != a) {parent[a] = parent[parent[a]]; a = parent[a];} return a;}
 
-struct mg_piece_graph_report {long long pieces, cross_task_links; int rounds; int replicated;};
+struct mg_piece_graph_report {long long pieces, cross_task_links; int rounds; int replicated; int cc_rounds; int ok;};
 
-/* Label each row with its piece: the smallest global row id in the piece. Pieces are
- * found on each task first (from the host CSR and the kept flag of each of its entries);
- * the links between task-local pieces across tasks are then resolved either by gathering
- * the (deduplicated) link list everywhere, when it is small enough, or by propagating the
- * smallest label along the links until nothing changes. */
-static struct mg_piece_graph_report mg_label_pieces(const struct mg_csr *csr, const std::vector<unsigned char> &kept)
+/* Label each row with its connected piece (smallest global row id in the piece).
+ * Local connected components run in parallel on the Kokkos default execution space directly
+ * over the compact device physical graph (MGd_off/MGd_col) via race-free two-array
+ * Shiloach-Vishkin hook + full compress (identical path across HIP, CUDA, and CPU OpenMP;
+ * zero host CSR or kept[] copy). Cross-task links are resolved via the existing gather or
+ * propagation protocol, and non-trivial pieces (rows with >=1 face) are indexed densely
+ * without per-row hash lookups. Edge-less rows (MGd_off[i+1]==MGd_off[i]) own themselves. */
+static struct mg_piece_graph_report mg_label_pieces(void)
 {
-    struct mg_piece_graph_report rep = {0, 0, 0, 1};
-    const int num_local = ghost_get_num_local();
-    std::vector<int> parent((size_t)DMAX(N_gas, 1));
-    for(int i = 0; i < N_gas; i++) {parent[i] = i;}
-    for(int aa = 0; aa < csr->n_rows; aa++) {
-        int i = csr->rows[aa];
-        for(int64_t nn = csr->offsets[aa]; nn < csr->offsets[aa+1]; nn++) {
-            int j = csr->neighbors[nn];
-            if(!kept[nn] || j >= num_local) continue;
-            int a = mg_find(parent, i), b = mg_find(parent, j);
-            if(a != b) {if(a < b) {parent[b] = a;} else {parent[a] = b;}}   /* the root stays the smallest row */
-        }
+    struct mg_piece_graph_report rep = {0, 0, 0, 1, 0, 1};
+    const int n_gas = N_gas;
+    const long long first_local = MG_TaskRowOffsets[ThisTask], end_local = first_local + n_gas;
+    MG_DeviceBytesRequested = 0;
+
+    int *d_ro = mg_device_alloc<int>((size_t)n_gas, "mg_cc_parent_ro");
+    int *d_wr = mg_device_alloc<int>((size_t)n_gas, "mg_cc_parent_wr");
+    unsigned char *d_has_edge = mg_device_alloc<unsigned char>((size_t)n_gas, "mg_cc_has_edge");
+    int failed = MG_DeviceAllocFailed;
+    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    MG_DeviceAllocFailed = 0;
+    if(failed) {
+        Kokkos::fence("mg_cc_alloc_fail");
+        mg_device_free_unfenced(d_ro); mg_device_free_unfenced(d_wr); mg_device_free_unfenced(d_has_edge);
+        rep.ok = 0;
+        return rep;
     }
-    std::vector<double> local_label((size_t)DMAX(N_gas, 1));
-    for(int i = 0; i < N_gas; i++) {local_label[i] = (double) mg_global_row(ThisTask, mg_find(parent, i));} /* exact in a double below 2^53 */
-    mg_exchange_values(local_label.data());
+
+    const Kokkos::DefaultExecutionSpace exec;
+    const long long *gcol = MGd_col, *goff = MGd_off;
+    Kokkos::parallel_for("mg_cc_init", Kokkos::RangePolicy<>(exec, 0, n_gas), KOKKOS_LAMBDA(const int i) {
+        d_ro[i] = i;
+        d_wr[i] = i;
+        d_has_edge[i] = (goff[i + 1] > goff[i]) ? (unsigned char)1 : (unsigned char)0;
+    });
+
+    using UmDevI = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    using UmDevCI = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    for(int iter = 0; n_gas > 0 && iter <= n_gas; ++iter) {
+        int changed = 0;
+        Kokkos::parallel_reduce("mg_cc_hook", Kokkos::RangePolicy<>(exec, 0, n_gas),
+            KOKKOS_LAMBDA(const int i, int &l_changed) {
+                const long long lend = mg_local_end(gcol, goff[i], goff[i + 1], first_local, end_local);
+                const int pi = d_ro[i];
+                for(long long e = goff[i]; e < lend; e++) {
+                    const int j = (int)(gcol[e] - first_local);
+                    const int pj = d_ro[j];
+                    if(pi != pj) {
+                        const int hi = (pi > pj) ? pi : pj;
+                        const int lo = (pi > pj) ? pj : pi;
+                        if(Kokkos::atomic_fetch_min(&d_wr[hi], lo) > lo) {l_changed |= 1;}
+                    }
+                }
+            }, Kokkos::BOr<int>(changed));
+        rep.cc_rounds++;
+        if(!changed) {break;}
+        Kokkos::parallel_for("mg_cc_compress", Kokkos::RangePolicy<>(exec, 0, n_gas), KOKKOS_LAMBDA(const int i) {
+            int r = d_wr[i];
+            while(d_wr[r] != r) {r = d_wr[r];}
+            d_ro[i] = r;
+        });
+        Kokkos::deep_copy(exec, UmDevI(d_wr, (size_t)n_gas), UmDevCI(d_ro, (size_t)n_gas));
+    }
+
+    MG_LocalRoot.resize((size_t)DMAX(n_gas, 1));
+    MG_HasEdge.resize((size_t)DMAX(n_gas, 1));
+    if(n_gas > 0) {
+        gizmo_gpu_copy_to_host(MG_LocalRoot.data(), d_ro, (size_t)n_gas * sizeof(int));
+        gizmo_gpu_copy_to_host(MG_HasEdge.data(), d_has_edge, (size_t)n_gas * sizeof(unsigned char));
+    } else {
+        Kokkos::fence("mg_cc_empty");
+    }
+    mg_device_free_unfenced(d_ro); mg_device_free_unfenced(d_wr); mg_device_free_unfenced(d_has_edge);
+
+    /* Exchange only boundary rows' local piece labels (no full N_gas double array needed). */
+    {
+        std::vector<double> send((size_t)DMAX(mg_xch_n_send, 1));
+        for(int k = 0; k < mg_xch_n_send; k++) {
+            send[k] = (double)(first_local + (long long)MG_LocalRoot[mg_xch_send_indices[k]]);
+        }
+        MPI_Alltoallv(send.data(), mg_xch_send_counts, mg_xch_send_offsets, MPI_DOUBLE,
+                      MG_ExchangeValues.data(), mg_xch_recv_counts, mg_xch_recv_offsets, MPI_DOUBLE, MPI_COMM_WORLD);
+    }
 
     struct link {long long mine, theirs; int task;};
     std::vector<link> links;
-    for(int i = 0; i < N_gas; i++) for(long long e = MG_RemoteOff[i]; e < MG_RemoteOff[i+1]; e++) {
-        long long c = MG_RemoteCol[e];
-        links.push_back({(long long) local_label[i], (long long) MG_ExchangeValues[MG_RemoteSlot[e]], mg_row_owner(c)});
+    links.reserve(MG_RemoteCol.size());
+    for(int i = 0; i < n_gas; i++) {
+        if(MG_RemoteOff[i] == MG_RemoteOff[i + 1]) {continue;}
+        const long long my_lbl = first_local + (long long)MG_LocalRoot[i];
+        for(long long e = MG_RemoteOff[i]; e < MG_RemoteOff[i + 1]; e++) {
+            long long c = MG_RemoteCol[e];
+            links.push_back({my_lbl, (long long)MG_ExchangeValues[MG_RemoteSlot[e]], mg_row_owner(c)});
+        }
     }
-    std::sort(links.begin(), links.end(), [](const link &a, const link &b) {return (a.mine != b.mine) ? (a.mine < b.mine) : ((a.theirs != b.theirs) ? (a.theirs < b.theirs) : (a.task < b.task));});
-    links.erase(std::unique(links.begin(), links.end(), [](const link &a, const link &b) {return a.mine == b.mine && a.theirs == b.theirs;}), links.end());
-    long long n_links = (long long) links.size();
+    std::sort(links.begin(), links.end(), [](const link &a, const link &b) {
+        return (a.mine != b.mine) ? (a.mine < b.mine) : ((a.theirs != b.theirs) ? (a.theirs < b.theirs) : (a.task < b.task));
+    });
+    links.erase(std::unique(links.begin(), links.end(), [](const link &a, const link &b) {
+        return a.mine == b.mine && a.theirs == b.theirs;
+    }), links.end());
+    long long n_links = (long long)links.size();
     MPI_Allreduce(&n_links, &rep.cross_task_links, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
-    std::unordered_map<long long, long long> resolved;   /* task-local piece label -> global piece label, for pieces with cross-task links */
+    std::unordered_map<long long, long long> resolved;
     for(const link &l : links) {resolved[l.mine] = l.mine;}
     if(rep.cross_task_links > 0) {
         const long long replicated_bytes = 2LL * rep.cross_task_links * (long long)sizeof(long long);
         rep.replicated = (replicated_bytes <= MG_REPLICATED_PIECE_GRAPH_MAX_BYTES) && (2LL * rep.cross_task_links < (long long)INT_MAX);
         if(rep.replicated) {
-            int my_count = 2 * (int) links.size();
+            int my_count = 2 * (int)links.size();
             std::vector<int> counts(NTask), displs(NTask);
             MPI_Allgather(&my_count, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
             int total = 0; for(int t = 0; t < NTask; t++) {displs[t] = total; total += counts[t];}
             std::vector<long long> mine_flat((size_t)DMAX(my_count, 1)), all_flat((size_t)DMAX(total, 1));
-            for(size_t k = 0; k < links.size(); k++) {mine_flat[2*k] = links[k].mine; mine_flat[2*k+1] = links[k].theirs;}
+            for(size_t k = 0; k < links.size(); k++) {mine_flat[2 * k] = links[k].mine; mine_flat[2 * k + 1] = links[k].theirs;}
             MPI_Allgatherv(mine_flat.data(), my_count, MPI_LONG_LONG, all_flat.data(), counts.data(), displs.data(), MPI_LONG_LONG, MPI_COMM_WORLD);
             std::vector<long long> labels(all_flat.begin(), all_flat.begin() + total);
             std::sort(labels.begin(), labels.end()); labels.erase(std::unique(labels.begin(), labels.end()), labels.end());
@@ -673,12 +958,11 @@ static struct mg_piece_graph_report mg_label_pieces(const struct mg_csr *csr, co
             for(size_t k = 0; k < labels.size(); k++) {lparent[k] = (int)k;}
             auto index_of = [&labels](long long v) {return (int)(std::lower_bound(labels.begin(), labels.end(), v) - labels.begin());};
             for(int k = 0; k < total; k += 2) {
-                int a = mg_find(lparent, index_of(all_flat[k])), b = mg_find(lparent, index_of(all_flat[k+1]));
-                if(a != b) {if(a < b) {lparent[b] = a;} else {lparent[a] = b;}}   /* sorted labels: the root is the smallest */
+                int a = mg_find(lparent, index_of(all_flat[k])), b = mg_find(lparent, index_of(all_flat[k + 1]));
+                if(a != b) {if(a < b) {lparent[b] = a;} else {lparent[a] = b;}}
             }
             for(auto &kv : resolved) {kv.second = labels[mg_find(lparent, index_of(kv.first))];}
         } else {
-            /* propagate the smallest label along the links (both directions are present in a symmetric graph) */
             std::vector<int> scount(NTask), rcount(NTask), soff(NTask), roff(NTask), fill(NTask);
             for(int changed_global = 1; changed_global; ) {
                 rep.rounds++;
@@ -687,93 +971,236 @@ static struct mg_piece_graph_report mg_label_pieces(const struct mg_csr *csr, co
                 MPI_Alltoall(scount.data(), 1, MPI_INT, rcount.data(), 1, MPI_INT, MPI_COMM_WORLD);
                 int ns = 0, nr = 0; for(int t = 0; t < NTask; t++) {soff[t] = ns; roff[t] = nr; ns += scount[t]; nr += rcount[t];}
                 std::vector<long long> sbuf((size_t)DMAX(ns, 1)), rbuf((size_t)DMAX(nr, 1));
-                for(const link &l : links) {size_t k = (size_t)(soff[l.task] + fill[l.task]); fill[l.task] += 2; sbuf[k] = l.theirs; sbuf[k+1] = resolved[l.mine];}
+                for(const link &l : links) {size_t k = (size_t)(soff[l.task] + fill[l.task]); fill[l.task] += 2; sbuf[k] = l.theirs; sbuf[k + 1] = resolved[l.mine];}
                 MPI_Alltoallv(sbuf.data(), scount.data(), soff.data(), MPI_LONG_LONG, rbuf.data(), rcount.data(), roff.data(), MPI_LONG_LONG, MPI_COMM_WORLD);
                 int changed = 0;
                 for(int k = 0; k < nr; k += 2) {
                     auto it = resolved.find(rbuf[k]);
-                    if(it == resolved.end()) {resolved[rbuf[k]] = rbuf[k+1]; changed = 1;}
-                    else if(rbuf[k+1] < it->second) {it->second = rbuf[k+1]; changed = 1;}
+                    if(it == resolved.end()) {resolved[rbuf[k]] = rbuf[k + 1]; changed = 1;}
+                    else if(rbuf[k + 1] < it->second) {it->second = rbuf[k + 1]; changed = 1;}
                 }
                 MPI_Allreduce(&changed, &changed_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
             }
         }
     }
-    long long pieces = 0;
-    for(int i = 0; i < N_gas; i++) {
-        long long l = (long long) local_label[i];
-        auto it = resolved.find(l);
-        MG_Rows[i].piece = (it == resolved.end()) ? l : it->second;
-        if(MG_Rows[i].piece == mg_global_row(ThisTask, i)) {pieces++;}
+
+    /* Map local roots -> global pieces densely in O(N_gas) with zero per-row hash lookups.
+     * Edge-less rows (!MG_HasEdge[i]) form trivial 1-row pieces (piece = first_local + i)
+     * and never enter MG_LocalPieceLabels or cross-task piece exchanges. */
+    MG_RootToPiece.assign((size_t)DMAX(n_gas, 1), -1LL);
+    for(const auto &kv : resolved) {
+        const long long loc = kv.first - first_local;
+        if(loc >= 0 && loc < n_gas) {MG_RootToPiece[(size_t)loc] = kv.second;}
     }
+
+    MG_LocalPieceLabels.clear();
+    long long pieces = 0;
+    for(int i = 0; i < n_gas; i++) {
+        if(!MG_HasEdge[i]) {
+            pieces++;
+            continue;
+        }
+        if(MG_LocalRoot[i] == i) {
+            const long long p = (MG_RootToPiece[i] >= 0) ? MG_RootToPiece[i] : (first_local + i);
+            MG_RootToPiece[i] = p;
+            MG_LocalPieceLabels.push_back(p);
+            if(p == first_local + i) {pieces++;}
+        }
+    }
+    std::sort(MG_LocalPieceLabels.begin(), MG_LocalPieceLabels.end());
+    MG_LocalPieceLabels.erase(std::unique(MG_LocalPieceLabels.begin(), MG_LocalPieceLabels.end()), MG_LocalPieceLabels.end());
     MPI_Allreduce(&pieces, &rep.pieces, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+
+    MG_FastSinglePiece = (MG_LocalPieceLabels.size() <= 1) ? 1 : 0;
+    MG_SinglePieceLabel = (MG_LocalPieceLabels.size() == 1) ? MG_LocalPieceLabels[0] : -1LL;
+    MG_RowPieceSlot.clear();
+    if(!MG_FastSinglePiece && n_gas > 0) {
+        std::vector<int> root_to_slot((size_t)n_gas, -1);
+        for(int i = 0; i < n_gas; i++) {
+            if(MG_HasEdge[i] && MG_LocalRoot[i] == i) {
+                const long long p = MG_RootToPiece[i];
+                root_to_slot[i] = (int)(std::lower_bound(MG_LocalPieceLabels.begin(), MG_LocalPieceLabels.end(), p) - MG_LocalPieceLabels.begin());
+            }
+        }
+        MG_RowPieceSlot.assign((size_t)n_gas, -1);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_gas))
+#endif
+        for(int i = 0; i < n_gas; i++) {
+            if(MG_HasEdge[i]) {MG_RowPieceSlot[i] = root_to_slot[MG_LocalRoot[i]];}
+        }
+    }
     return rep;
+}
+
+static void mg_populate_host_pieces(void)
+{
+    if(!MG_Rows) {MG_Rows = (struct mg_row_data *) calloc((size_t)DMAX(N_gas, 1), sizeof(struct mg_row_data));}
+    const long long first_local = MG_TaskRowOffsets[ThisTask];
+    const int n_gas = N_gas;
+    const int fast = MG_FastSinglePiece;
+    const long long sp = MG_SinglePieceLabel;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_gas))
+#endif
+    for(int i = 0; i < n_gas; i++) {
+        if(!MG_HasEdge[i]) {MG_Rows[i].piece = first_local + i;}
+        else if(fast) {MG_Rows[i].piece = sp;}
+        else {MG_Rows[i].piece = MG_LocalPieceLabels[MG_RowPieceSlot[i]];}
+    }
 }
 
 enum mg_piece_op {MG_PIECE_SUM, MG_PIECE_MAX, MG_PIECE_MIN};
 static inline double mg_piece_identity(int op) {return (op == MG_PIECE_MAX) ? -HUGE_VAL : ((op == MG_PIECE_MIN) ? HUGE_VAL : 0.0);}
 static inline void mg_piece_combine(int op, double *acc, double v) {if(op == MG_PIECE_MAX) {*acc = DMAX(*acc, v);} else if(op == MG_PIECE_MIN) {*acc = DMIN(*acc, v);} else {*acc += v;}}
 
-/* Reduce nv per-row values over each piece, across tasks (sum, max or min): row_values and
- * row_totals are N_gas x nv. Each piece is reduced at the task owning its label, which
- * returns the result to every task holding part of the piece. Local partial sums are
- * compensated (the piece sum of b is compared against roundoff). */
-static void mg_piece_reduce(int nv, const double *row_values, double *row_totals, int op)
+/* Collective MPI reduction over non-trivial pieces: each rank supplies its own sorted
+ * slot_label[0..M) and local partial values sum[0..M*nv). Ranks with M==0, M==1 (fast GPU path)
+ * and M>1 (dense host path) interoperate seamlessly on this identical wire protocol. */
+static void mg_exchange_piece_table(int nv, const std::vector<long long> &slot_label,
+                                    std::vector<double> &sum, int op)
 {
-    std::unordered_map<long long, int> slot;
-    std::vector<long long> slot_label;
-    std::vector<double> sum, comp;
-    for(int i = 0; i < N_gas; i++) {
-        auto it = slot.find(MG_Rows[i].piece);
-        int s;
-        if(it == slot.end()) {s = (int) slot_label.size(); slot[MG_Rows[i].piece] = s; slot_label.push_back(MG_Rows[i].piece); sum.resize(sum.size() + nv, mg_piece_identity(op)); comp.resize(comp.size() + nv, 0.0);}
-        else {s = it->second;}
-        for(int v = 0; v < nv; v++) {
-            double x = row_values[(size_t)i*nv + v];
-            if(op == MG_PIECE_SUM) {   /* Kahan */
-                double y = x - comp[(size_t)s*nv + v], t = sum[(size_t)s*nv + v] + y;
-                comp[(size_t)s*nv + v] = (t - sum[(size_t)s*nv + v]) - y; sum[(size_t)s*nv + v] = t;
-            } else {mg_piece_combine(op, &sum[(size_t)s*nv + v], x);}
-        }
-    }
-    /* partial results of pieces owned elsewhere go to the owner */
+    const size_t n_local = slot_label.size();
+    std::unordered_map<long long, int> extra_slot;
+    std::vector<double> extra_sum;
+    auto find_local = [&](long long lbl) -> int {
+        auto it = std::lower_bound(slot_label.begin(), slot_label.end(), lbl);
+        if(it != slot_label.end() && *it == lbl) {return (int)(it - slot_label.begin());}
+        return -1;
+    };
+
     const int rec = nv + 1;
-    std::vector<int> scount(NTask, 0), rcount(NTask), soff(NTask), roff(NTask), fill(NTask, 0);
-    for(size_t s = 0; s < slot_label.size(); s++) {int o = mg_row_owner(slot_label[s]); if(o != ThisTask) {scount[o] += rec;}}
+    std::vector<int> scount(NTask, 0), rcount(NTask, 0), soff(NTask, 0), roff(NTask, 0), fill(NTask, 0);
+    for(size_t s = 0; s < n_local; s++) {int o = mg_row_owner(slot_label[s]); if(o != ThisTask) {scount[o] += rec;}}
     MPI_Alltoall(scount.data(), 1, MPI_INT, rcount.data(), 1, MPI_INT, MPI_COMM_WORLD);
     int ns = 0, nr = 0; for(int t = 0; t < NTask; t++) {soff[t] = ns; roff[t] = nr; ns += scount[t]; nr += rcount[t];}
     std::vector<double> sbuf((size_t)DMAX(ns, 1)), rbuf((size_t)DMAX(nr, 1));
-    for(size_t s = 0; s < slot_label.size(); s++) {
+    for(size_t s = 0; s < n_local; s++) {
         int o = mg_row_owner(slot_label[s]); if(o == ThisTask) continue;
         size_t k = (size_t)(soff[o] + fill[o]); fill[o] += rec;
-        sbuf[k] = (double) slot_label[s]; for(int v = 0; v < nv; v++) {sbuf[k+1+v] = sum[s*nv + v];}
+        sbuf[k] = (double)slot_label[s]; for(int v = 0; v < nv; v++) {sbuf[k + 1 + v] = sum[s * nv + v];}
     }
     MPI_Alltoallv(sbuf.data(), scount.data(), soff.data(), MPI_DOUBLE, rbuf.data(), rcount.data(), roff.data(), MPI_DOUBLE, MPI_COMM_WORLD);
     for(int k = 0; k < nr; k += rec) {
-        long long l = (long long) rbuf[k];
-        auto it = slot.find(l);
-        int s;
-        if(it == slot.end()) {s = (int) slot_label.size(); slot[l] = s; slot_label.push_back(l); sum.resize(sum.size() + nv, mg_piece_identity(op));}
-        else {s = it->second;}
-        for(int v = 0; v < nv; v++) {mg_piece_combine(op, &sum[(size_t)s*nv + v], rbuf[k+1+v]);}
+        long long l = (long long)rbuf[k];
+        int ls = find_local(l);
+        if(ls >= 0) {
+            for(int v = 0; v < nv; v++) {mg_piece_combine(op, &sum[(size_t)ls * nv + v], rbuf[k + 1 + v]);}
+        } else {
+            auto it = extra_slot.find(l);
+            int es;
+            if(it == extra_slot.end()) {
+                es = (int)(extra_sum.size() / (size_t)nv);
+                extra_slot[l] = es;
+                extra_sum.resize(extra_sum.size() + (size_t)nv, mg_piece_identity(op));
+            } else {es = it->second;}
+            for(int v = 0; v < nv; v++) {mg_piece_combine(op, &extra_sum[(size_t)es * nv + v], rbuf[k + 1 + v]);}
+        }
     }
-    /* the owner returns the result to every task that contributed (the reverse of the send pattern) */
-    for(int k = 0; k < nr; k += rec) {int s = slot[(long long) rbuf[k]]; for(int v = 0; v < nv; v++) {rbuf[k+1+v] = sum[(size_t)s*nv + v];}}
+    for(int k = 0; k < nr; k += rec) {
+        long long l = (long long)rbuf[k];
+        int ls = find_local(l);
+        const double *src = (ls >= 0) ? &sum[(size_t)ls * nv] : &extra_sum[(size_t)extra_slot[l] * nv];
+        for(int v = 0; v < nv; v++) {rbuf[k + 1 + v] = src[v];}
+    }
     MPI_Alltoallv(rbuf.data(), rcount.data(), roff.data(), MPI_DOUBLE, sbuf.data(), scount.data(), soff.data(), MPI_DOUBLE, MPI_COMM_WORLD);
-    for(int k = 0; k < ns; k += rec) {int s = slot[(long long) sbuf[k]]; for(int v = 0; v < nv; v++) {sum[(size_t)s*nv + v] = sbuf[k+1+v];}}
-    for(int i = 0; i < N_gas; i++) {int s = slot[MG_Rows[i].piece]; for(int v = 0; v < nv; v++) {row_totals[(size_t)i*nv + v] = sum[(size_t)s*nv + v];}}
+    for(int k = 0; k < ns; k += rec) {
+        int ls = find_local((long long)sbuf[k]);
+        if(ls >= 0) {for(int v = 0; v < nv; v++) {sum[(size_t)ls * nv + v] = sbuf[k + 1 + v];}}
+    }
 }
 
-/* Each piece's anchor: its row of largest Rdiag, the smallest global row id among equal ones
- * (row ids are exact in a double below 2^53). A row without faces never anchors a piece that has them. */
-static void mg_select_anchors(void)
+/* Dense-slot piece reduction for multi-piece ranks (M > 1): zero per-row hash lookups, exact Kahan sum.
+ * Returns per-slot reduced values in piece_totals[0..M*nv). */
+static void mg_piece_reduce_multi_host(int nv, const double *row_values, std::vector<double> &piece_totals, int op)
 {
-    std::vector<double> v((size_t)DMAX(N_gas, 1)), best((size_t)DMAX(N_gas, 1));
-    for(int i = 0; i < N_gas; i++) {v[i] = (MG_Rows[i].Rdiag > 1.0e-60 && isfinite(MG_Rows[i].Rdiag)) ? MG_Rows[i].Rdiag : 0.0;}
-    mg_piece_reduce(1, v.data(), best.data(), MG_PIECE_MAX);
-    for(int i = 0; i < N_gas; i++) {v[i] = (v[i] == best[i]) ? (double) mg_global_row(ThisTask, i) : HUGE_VAL;}
-    mg_piece_reduce(1, v.data(), best.data(), MG_PIECE_MIN);
-    for(int i = 0; i < N_gas; i++) {MG_Rows[i].anchor = (long long) best[i];}
+    const size_t M = MG_LocalPieceLabels.size();
+    piece_totals.assign(M * (size_t)nv, mg_piece_identity(op));
+    std::vector<double> comp(M * (size_t)nv, 0.0);
+    for(int i = 0; i < N_gas; i++) {
+        const int s = MG_RowPieceSlot[i];
+        if(s < 0) {continue;}
+        for(int v = 0; v < nv; v++) {
+            double x = row_values[(size_t)i * nv + v];
+            if(op == MG_PIECE_SUM) {
+                double y = x - comp[(size_t)s * nv + v], t = piece_totals[(size_t)s * nv + v] + y;
+                comp[(size_t)s * nv + v] = (t - piece_totals[(size_t)s * nv + v]) - y;
+                piece_totals[(size_t)s * nv + v] = t;
+            } else {mg_piece_combine(op, &piece_totals[(size_t)s * nv + v], x);}
+        }
+    }
+    mg_exchange_piece_table(nv, MG_LocalPieceLabels, piece_totals, op);
+}
+
+/* Select each non-trivial piece's anchor (largest Rdiag, smallest global row on tie).
+ * Fast single-piece ranks reduce directly on device from MGd_rdiag; multi-piece ranks use dense slots. */
+static void mg_select_anchors(std::vector<long long> &multi_piece_anchors)
+{
+    const int n_gas = N_gas;
+    const long long first_local = MG_TaskRowOffsets[ThisTask];
+    const size_t M = MG_LocalPieceLabels.size();
+    multi_piece_anchors.clear();
+
+    if(MG_FastSinglePiece) {
+        std::vector<double> pmax(M, mg_piece_identity(MG_PIECE_MAX));
+        if(M == 1 && n_gas > 0) {
+            const long long *goff = MGd_off;
+            const double *d_rdiag = MGd_rdiag;
+            double best = -HUGE_VAL;
+            Kokkos::parallel_reduce("mg_anchor_max_rdiag", Kokkos::RangePolicy<>(0, n_gas),
+                KOKKOS_LAMBDA(const int i, double &mx) {
+                    if(goff[i + 1] == goff[i]) {return;}
+                    const double r = d_rdiag[i];
+                    const double v = (r > 1.0e-60 && isfinite(r)) ? r : 0.0;
+                    if(v > mx) {mx = v;}
+                }, Kokkos::Max<double>(best));
+            pmax[0] = best;
+        }
+        mg_exchange_piece_table(1, MG_LocalPieceLabels, pmax, MG_PIECE_MAX);
+
+        std::vector<double> pmin(M, mg_piece_identity(MG_PIECE_MIN));
+        if(M == 1 && n_gas > 0) {
+            const long long *goff = MGd_off;
+            const double *d_rdiag = MGd_rdiag;
+            const double best_rdiag = pmax[0];
+            double best_row = HUGE_VAL;
+            Kokkos::parallel_reduce("mg_anchor_min_row", Kokkos::RangePolicy<>(0, n_gas),
+                KOKKOS_LAMBDA(const int i, double &mn) {
+                    if(goff[i + 1] == goff[i]) {return;}
+                    const double r = d_rdiag[i];
+                    const double v = (r > 1.0e-60 && isfinite(r)) ? r : 0.0;
+                    if(v == best_rdiag) {
+                        const double gr = (double)(first_local + i);
+                        if(gr < mn) {mn = gr;}
+                    }
+                }, Kokkos::Min<double>(best_row));
+            pmin[0] = best_row;
+        }
+        mg_exchange_piece_table(1, MG_LocalPieceLabels, pmin, MG_PIECE_MIN);
+        MG_SinglePieceAnchor = (M == 1) ? (long long)pmin[0] : -1LL;
+        return;
+    }
+
+    mg_ensure_host_row_scalars();
+    std::vector<double> v((size_t)DMAX(n_gas, 1), 0.0);
+    for(int i = 0; i < n_gas; i++) {
+        v[i] = (MG_HasEdge[i] && MG_Rows[i].Rdiag > 1.0e-60 && isfinite(MG_Rows[i].Rdiag)) ? MG_Rows[i].Rdiag : 0.0;
+    }
+    std::vector<double> pmax;
+    mg_piece_reduce_multi_host(1, v.data(), pmax, MG_PIECE_MAX);
+    for(int i = 0; i < n_gas; i++) {
+        const int s = MG_RowPieceSlot[i];
+        v[i] = (s >= 0 && v[i] == pmax[s]) ? (double)(first_local + i) : HUGE_VAL;
+    }
+    std::vector<double> pmin;
+    mg_piece_reduce_multi_host(1, v.data(), pmin, MG_PIECE_MIN);
+    multi_piece_anchors.resize(M);
+    for(size_t s = 0; s < M; s++) {multi_piece_anchors[s] = (long long)pmin[s];}
+    mg_populate_host_pieces();
+    for(int i = 0; i < n_gas; i++) {
+        const int s = MG_RowPieceSlot[i];
+        MG_Rows[i].anchor = (s >= 0) ? multi_piece_anchors[s] : (first_local + i);
+    }
 }
 
 
@@ -781,89 +1208,93 @@ static void mg_select_anchors(void)
 /* The true (unpinned) operator on a solution: residual terms of every row               */
 /* ==================================================================================== */
 
-/* For every row i, with x_j of other-task rows exchanged: the edge form v_i = sum_j q_ij (x_i - x_j)
- * (exact for Rdiag = sum_j q_ij, and free of the cancellation of Rdiag x_i - sum_j q_ij x_j when the
- * coefficients span tens of orders of magnitude), its rounding bound e_i = 16 eps sum_j q_ij (|x_i| +
- * |x_j|) and the flux the correction puts through its faces, corr_i = sum_j q_ij |x_j - x_i|, with its largest
- * single-face term, envelope_i = max_j q_ij |x_j - x_i| (q without the matrix floor), which bounds the correction
- * reused on steps without the solve. Returns 0 if device memory could not be had on some task (collective). */
-static int mg_residual_terms(const double *x, double *v, double *e_bound, double *corr, double *envelope)
+struct mg_solve_metrics {double G, P, M, P0, M0, C; int any_rows; long long n_unexplained;};
+
+/* Fused device-resident residual evaluation and solution judgement: computes v, e_bound, corr_flux,
+ * and resid = b - v in registers, writes ONLY d_env[i] to device memory, and reduces the exact
+ * mg_solve_metrics in one kernel launch (eliminating d_v/d_e/d_c allocations and 4x N_gas D2H copies). */
+static int mg_residual_and_judge_device(const double *d_x, double *d_env, struct mg_solve_metrics *metrics_out)
 {
-    const int n_gas = N_gas, n_req = (int) MG_RequestCol.size();
+    const int n_gas = N_gas, n_req = (int)MG_RequestCol.size();
     const long long first_local = MG_TaskRowOffsets[ThisTask], end_local = first_local + n_gas;
-    mg_exchange_values(x);
     MG_DeviceBytesRequested = 0;
-    double *d_x = mg_device_alloc<double>((size_t)n_gas, "mg_graph_residual_x");
     double *d_xr = mg_device_alloc<double>((size_t)n_req, "mg_graph_residual_xremote");
-    long long *d_req = mg_device_alloc<long long>((size_t)n_req, "mg_graph_residual_requests");
-    double *d_v = mg_device_alloc<double>((size_t)n_gas, "mg_graph_residual_v");
-    double *d_e = mg_device_alloc<double>((size_t)n_gas, "mg_graph_residual_bound");
-    double *d_c = mg_device_alloc<double>((size_t)n_gas, "mg_graph_residual_corr");
-    double *d_env = mg_device_alloc<double>((size_t)n_gas, "mg_graph_residual_envelope");
+    long long *d_req_tmp = NULL;
+    const long long *d_req = MGd_request_col;
+    if(!d_req && n_req > 0) {
+        d_req_tmp = mg_device_alloc<long long>((size_t)n_req, "mg_graph_residual_requests");
+        d_req = d_req_tmp;
+    }
     int failed = MG_DeviceAllocFailed;
     MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     MG_DeviceAllocFailed = 0;
-    if(!failed) {
-        gizmo_gpu_copy_to_device(d_x, x, (size_t)n_gas * sizeof(double));
-        gizmo_gpu_copy_to_device(d_xr, MG_ExchangeValues.data(), (size_t)n_req * sizeof(double));
-        gizmo_gpu_copy_to_device(d_req, MG_RequestCol.data(), (size_t)n_req * sizeof(long long));
-        const long long *gcol = MGd_col, *goff = MGd_off; const double *gq = MGd_q;
-        Kokkos::parallel_for("mg_residual", Kokkos::RangePolicy<>(0, n_gas), KOKKOS_LAMBDA(const int i) {
-            long long lend = mg_local_end(gcol, goff[i], goff[i+1], first_local, end_local);
-            double xi = d_x[i], vi = 0, ei = 0, ci = 0, envi = 0;
-            for(long long k = goff[i]; k < goff[i+1]; k++) {
-                double xj = (k < lend) ? d_x[gcol[k] - first_local] : d_xr[mg_lower_bound(d_req, 0, n_req, gcol[k])];
-                vi += gq[k] * (xi - xj); ei += gq[k] * (fabs(xi) + fabs(xj)); ci += gq[k] * fabs(xj - xi);
-                double face_flux = (gq[k] - 1.0e-60) * fabs(xj - xi);
+    if(failed) {
+        Kokkos::fence("mg_res_judge_fail");
+        mg_device_free_unfenced(d_xr); mg_device_free_unfenced(d_req_tmp);
+        return 0;
+    }
+    if(d_req_tmp && n_req > 0) {
+        gizmo_gpu_copy_to_device(d_req_tmp, MG_RequestCol.data(), (size_t)n_req * sizeof(long long));
+    }
+    mg_exchange_values_device(d_x, d_xr);
+
+    const long long *gcol = MGd_col, *goff = MGd_off;
+    const double *gq = MGd_q, *d_rhs = MGd_rhs, *d_s = MGd_s;
+    const char *d_in_solved = MGd_in_solved_piece;
+    MgJudgeAccum loc;
+    loc.init();
+    Kokkos::parallel_reduce("mg_residual_and_judge", Kokkos::RangePolicy<>(0, n_gas),
+        KOKKOS_LAMBDA(const int i, MgJudgeAccum &acc) {
+            const long long lend = mg_local_end(gcol, goff[i], goff[i + 1], first_local, end_local);
+            const double xi = d_x[i];
+            double vi = 0.0, ei = 0.0, ci = 0.0, envi = 0.0;
+            for(long long k = goff[i]; k < goff[i + 1]; k++) {
+                const double xj = (k < lend) ? d_x[gcol[k] - first_local] : d_xr[mg_lower_bound(d_req, 0, n_req, gcol[k])];
+                vi += gq[k] * (xi - xj);
+                ei += gq[k] * (fabs(xi) + fabs(xj));
+                ci += gq[k] * fabs(xj - xi);
+                const double face_flux = (gq[k] - 1.0e-60) * fabs(xj - xi);
                 if(face_flux > envi) {envi = face_flux;}
             }
-            d_v[i] = vi; d_e[i] = ei; d_c[i] = ci; d_env[i] = envi;
-        });
-        gizmo_gpu_copy_to_host(v, d_v, (size_t)n_gas * sizeof(double));
-        gizmo_gpu_copy_to_host(e_bound, d_e, (size_t)n_gas * sizeof(double));
-        gizmo_gpu_copy_to_host(corr, d_c, (size_t)n_gas * sizeof(double));
-        gizmo_gpu_copy_to_host(envelope, d_env, (size_t)n_gas * sizeof(double));
-    }
-    mg_device_free(d_x); mg_device_free(d_xr); mg_device_free(d_req); mg_device_free(d_v); mg_device_free(d_e); mg_device_free(d_c); mg_device_free(d_env);
-    return !failed;
-}
+            d_env[i] = envi;
+            if(!d_in_solved[i]) {return;}
+            const double b = d_rhs[i], s = d_s[i];
+            const double r = b - vi;
+            acc.sum_r2 += r * r;
+            acc.sum_b2 += b * b;
+            acc.sum_s2 += s * s;
+            acc.sum_corr2 += ci * ci;
+            const double excess = DMAX(fabs(r) - 16.0 * DBL_EPSILON * ei, 0.0);
+            const double d = s + ci;
+            if(d > 0.0) {
+                const double ratio = excess / d;
+                if(ratio > acc.max_M) {acc.max_M = ratio;}
+            } else if(excess > 0.0) {
+                acc.unexplained++;
+            }
+            if(s > 0.0) {
+                const double m0 = fabs(b) / s;
+                if(m0 > acc.max_M0) {acc.max_M0 = m0;}
+            }
+        }, loc);
+    /* parallel_reduce already synchronized the execution space before returning loc. */
+    mg_device_free_unfenced(d_xr); mg_device_free_unfenced(d_req_tmp);
 
-
-/* The metrics a solve is judged by, from the true edge-form residual r = b - R x over every row of
- * a solved piece (anchor rows included: a pinned solve that has not converged leaves on the anchor
- * row minus the sum of the other rows' residuals, which a global norm can hide):
- *   G = |r|/|b|,   P = sqrt(sum r^2 / sum s^2),   M = max_i (|r_i| - e_i)+ / d_i,
- * with d_i = s_i + sum_j q_ij |x_j - x_i| the row's face-flux scale plus the flux the correction
- * itself puts through its faces (a componentwise backward-error scale: rows whose field is zero or
- * vanishing are judged against the field the correction gives them), and e_i = 16 eps sum_j q_ij
- * (|x_i| + |x_j|) the rounding bound of evaluating r_i. The uncorrected state c = 0 has r = b and
- * d = s: G0 = 1, P0 = sqrt(sum b^2 / sum s^2), M0 = max |b_i| / s_i. The correction flux relative
- * to the field's, C = sqrt(sum (d - s)^2 / sum s^2), is reported so a large correction is visible.
- * A row with d_i = 0 has b_i = 0 and no correction, so a residual there beyond e_i is a structural
- * failure (counted in n_unexplained). e_bound and corr come from mg_residual_terms. */
-struct mg_solve_metrics {double G, P, M, P0, M0, C; int any_rows; long long n_unexplained;};
-static struct mg_solve_metrics mg_judge_solution(const double *resid, const double *e_bound, const double *corr_flux)
-{
-    double sum_loc[4] = {0, 0, 0, 0}, sum[4], mx_loc[2] = {0, 0}, mx[2];   /* sum r^2, b^2, s^2, (d-s)^2; max M, M0 */
-    long long unexplained_loc = 0, unexplained = 0;
-    for(int i = 0; i < N_gas; i++) {
-        if(!MG_RowInSolvedPiece[i]) continue;
-        double b = MG_Rows[i].rhs, s = MG_Rows[i].flux_scale, e = e_bound[i], corr = corr_flux[i];
-        sum_loc[0] += resid[i] * resid[i]; sum_loc[1] += b * b; sum_loc[2] += s * s; sum_loc[3] += corr * corr;
-        double excess = DMAX(fabs(resid[i]) - 16.0 * DBL_EPSILON * e, 0.0), d = s + corr;
-        if(d > 0) {mx_loc[0] = DMAX(mx_loc[0], excess / d);} else if(excess > 0) {unexplained_loc++;}
-        if(s > 0) {mx_loc[1] = DMAX(mx_loc[1], fabs(b) / s);}
-    }
+    double sum_loc[4] = {loc.sum_r2, loc.sum_b2, loc.sum_s2, loc.sum_corr2}, sum[4];
+    double mx_loc[2] = {loc.max_M, loc.max_M0}, mx[2];
+    long long unexplained = 0;
     MPI_Allreduce(sum_loc, sum, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(mx_loc, mx, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    MPI_Allreduce(&unexplained_loc, &unexplained, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc.unexplained, &unexplained, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     struct mg_solve_metrics m;
-    m.any_rows = (sum[1] > 0);
-    m.G = m.any_rows ? sqrt(sum[0] / sum[1]) : 0;
-    m.P = (sum[2] > 0) ? sqrt(sum[0] / sum[2]) : 0; m.P0 = (sum[2] > 0) ? sqrt(sum[1] / sum[2]) : 0;
+    m.any_rows = (sum[1] > 0.0);
+    m.G = m.any_rows ? sqrt(sum[0] / sum[1]) : 0.0;
+    m.P = (sum[2] > 0.0) ? sqrt(sum[0] / sum[2]) : 0.0;
+    m.P0 = (sum[2] > 0.0) ? sqrt(sum[1] / sum[2]) : 0.0;
     m.M = mx[0]; m.M0 = mx[1]; m.n_unexplained = unexplained;
-    m.C = (sum[2] > 0) ? sqrt(sum[3] / sum[2]) : 0;
-    return m;
+    m.C = (sum[2] > 0.0) ? sqrt(sum[3] / sum[2]) : 0.0;
+    *metrics_out = m;
+    return 1;
 }
 
 
@@ -974,13 +1405,12 @@ static int mg_build_insertion(struct mg_insertion *ins)
 {
     const int n_gas = N_gas;
     const long long first_local = MG_TaskRowOffsets[ThisTask];
+    const int fast_sp = MG_FastSinglePiece;
+    const long long sp_anchor = MG_SinglePieceAnchor;
+    const char *d_solved = MGd_solved;
+    const long long *d_anchor = MGd_anchor;
+    const double *d_diag = MGd_diag;
     MG_DeviceBytesRequested = 0;
-    std::vector<long long> anchor((size_t)DMAX(n_gas, 1));
-    std::vector<double> diag((size_t)DMAX(n_gas, 1));
-    for(int i = 0; i < n_gas; i++) {anchor[i] = MG_Rows[i].anchor; diag[i] = MG_RowSolved[i] ? MG_Rows[i].Rdiag : 1.0;}
-    char *d_solved = mg_device_alloc<char>((size_t)n_gas, "mg_insert_solved");
-    long long *d_anchor = mg_device_alloc<long long>((size_t)n_gas, "mg_insert_anchor");
-    double *d_diag = mg_device_alloc<double>((size_t)n_gas, "mg_insert_diagonal");
     long long *d_ioff = mg_device_alloc<long long>((size_t)n_gas + 1, "mg_insert_offsets");
     ins->ncols = mg_device_alloc<HYPRE_Int>((size_t)n_gas, "mg_insert_ncols");
     ins->rows = mg_device_alloc<HYPRE_BigInt>((size_t)n_gas, "mg_insert_rows");
@@ -988,16 +1418,16 @@ static int mg_build_insertion(struct mg_insertion *ins)
     MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     long long nnz = 0;
     if(!failed) {
-        gizmo_gpu_copy_to_device(d_solved, MG_RowSolved.data(), (size_t)n_gas * sizeof(char));
-        gizmo_gpu_copy_to_device(d_anchor, anchor.data(), (size_t)n_gas * sizeof(long long));
-        gizmo_gpu_copy_to_device(d_diag, diag.data(), (size_t)n_gas * sizeof(double));
         const long long *gcol = MGd_col, *goff = MGd_off;
         HYPRE_Int *ncols = ins->ncols; HYPRE_BigInt *rows = ins->rows;
         Kokkos::parallel_scan("mg_insert_offsets", Kokkos::RangePolicy<>(0, n_gas + 1), KOKKOS_LAMBDA(const int i, long long &partial, const bool final) {
             long long c = 0;
             if(i < n_gas) {
                 c = 1;
-                if(d_solved[i]) {for(long long k = goff[i]; k < goff[i+1]; k++) {if(gcol[k] != d_anchor[i]) {c++;}}}
+                if(d_solved[i]) {
+                    const long long anc = fast_sp ? sp_anchor : d_anchor[i];
+                    for(long long k = goff[i]; k < goff[i+1]; k++) {if(gcol[k] != anc) {c++;}}
+                }
                 if(final) {ncols[i] = (HYPRE_Int) c; rows[i] = (HYPRE_BigInt)(first_local + i);}
             }
             if(final) {d_ioff[i] = partial;}
@@ -1016,21 +1446,28 @@ static int mg_build_insertion(struct mg_insertion *ins)
             long long p = d_ioff[i];
             cols[p] = (HYPRE_BigInt)(first_local + i); vals[p] = d_diag[i]; p++;
             if(!d_solved[i]) return;
-            for(long long k = goff[i]; k < goff[i+1]; k++) {if(gcol[k] != d_anchor[i]) {cols[p] = (HYPRE_BigInt) gcol[k]; vals[p] = -gq[k]; p++;}}
+            const long long anc = fast_sp ? sp_anchor : d_anchor[i];
+            for(long long k = goff[i]; k < goff[i+1]; k++) {if(gcol[k] != anc) {cols[p] = (HYPRE_BigInt) gcol[k]; vals[p] = -gq[k]; p++;}}
         });
         Kokkos::fence("mg_insert_fill");
+    } else {
+        Kokkos::fence("mg_insert_fail");
     }
-    mg_device_free(d_solved); mg_device_free(d_anchor); mg_device_free(d_diag); mg_device_free(d_ioff);
+    mg_device_free_unfenced(d_ioff);
     MG_DeviceAllocFailed = 0;
     return !failed;
 }
 
 static void mg_free_insertion(struct mg_insertion *ins)
 {
-    mg_device_free(ins->ncols); mg_device_free(ins->rows); mg_device_free(ins->cols); mg_device_free(ins->vals);
+    Kokkos::fence("mg_free_insertion");
+    mg_device_free_unfenced(ins->ncols); mg_device_free_unfenced(ins->rows);
+    mg_device_free_unfenced(ins->cols); mg_device_free_unfenced(ins->vals);
 }
 
-static int mg_solve_backend(double *x)
+/* Under MG_HYPRE_ON_DEVICE, writes the solution directly into caller-owned device array d_x_out
+ * (zero full-vector H2D/D2H bounce). Under host HYPRE, writes host array x_host_out. */
+static int mg_solve_backend(double *x_host_out, double *d_x_out)
 {
     static int hypre_initialized = 0;   /* HYPRE's handle (on a GPU build: device, streams, memory pools) is set up once per run */
     if(!hypre_initialized) {HYPRE_Init(); hypre_initialized = 1;}
@@ -1041,30 +1478,24 @@ static int mg_solve_backend(double *x)
         if(ThisTask == 0) {PRINT_WARNING("MG: device memory for the HYPRE system could not be allocated on some task (task 0 asked for %g MB)", MG_DeviceBytesRequested / (1024. * 1024.));}
         return -1;
     }
-    std::vector<HYPRE_Real> x_vals((size_t)DMAX(N_gas, 1), 0.0);
-    HYPRE_Real *rhs_in = MG_RhsSolved.data(), *x_in = x_vals.data();
 #ifdef MG_HYPRE_ON_DEVICE
-    /* the matrix arrays are already on the device; the right-hand side and the start go there once and the
-       solution comes back once. HYPRE's global memory location and execution policy are switched for this
-       solve only and restored to whatever they were. */
+    (void)x_host_out;
     HYPRE_Int *ncols_in = ins.ncols; HYPRE_BigInt *rows_in = ins.rows, *cols_in = ins.cols; HYPRE_Real *vals_in = ins.vals;
-    rhs_in = mg_device_alloc<HYPRE_Real>((size_t)N_gas, "mg_insert_rhs");
-    x_in   = mg_device_alloc<HYPRE_Real>((size_t)N_gas, "mg_insert_solution");
-    int alloc_failed = MG_DeviceAllocFailed;
-    MPI_Allreduce(MPI_IN_PLACE, &alloc_failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    MG_DeviceAllocFailed = 0;
-    if(alloc_failed) {
-        mg_device_free(rhs_in); mg_device_free(x_in); mg_free_insertion(&ins);
-        if(ThisTask == 0) {PRINT_WARNING("MG: device memory for the HYPRE system could not be allocated on some task (task 0 asked for %g MB)", MG_DeviceBytesRequested / (1024. * 1024.));}
-        return -1;
+    HYPRE_Real *rhs_in = MGd_rhs_solved;
+    HYPRE_Real *x_in = reinterpret_cast<HYPRE_Real *>(d_x_out);
+    if(N_gas > 0) {
+        const Kokkos::DefaultExecutionSpace exec;
+        Kokkos::deep_copy(exec, Kokkos::View<HYPRE_Real *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(x_in, (size_t)N_gas), (HYPRE_Real)0.0);
+        exec.fence("mg_hypre_x_zero");
     }
-    gizmo_gpu_copy_to_device(rhs_in, MG_RhsSolved.data(), (size_t)N_gas * sizeof(HYPRE_Real));
-    gizmo_gpu_copy_to_device(x_in, x_vals.data(), (size_t)N_gas * sizeof(HYPRE_Real));
     HYPRE_MemoryLocation prior_location; HYPRE_ExecutionPolicy prior_policy;
     HYPRE_GetMemoryLocation(&prior_location); HYPRE_GetExecutionPolicy(&prior_policy);
     HYPRE_SetMemoryLocation(HYPRE_MEMORY_DEVICE);
     HYPRE_SetExecutionPolicy(HYPRE_EXEC_DEVICE);
 #else
+    (void)d_x_out;
+    std::vector<HYPRE_Real> x_vals((size_t)DMAX(N_gas, 1), 0.0);
+    HYPRE_Real *rhs_in = MG_RhsSolved.data(), *x_in = x_vals.data();
     /* a host HYPRE reads host memory: on a device build the insertion arrays come back once */
     std::vector<HYPRE_Int> ncols_host; std::vector<HYPRE_BigInt> rows_host, cols_host; std::vector<HYPRE_Real> vals_host;
     HYPRE_Int *ncols_in = ins.ncols; HYPRE_BigInt *rows_in = ins.rows, *cols_in = ins.cols; HYPRE_Real *vals_in = ins.vals;
@@ -1091,7 +1522,8 @@ static int mg_solve_backend(double *x)
     HYPRE_ParCSRMatrix parcsr_A;
     HYPRE_IJMatrixGetObject(A, (void **)&parcsr_A);
     /* HYPRE holds its own copy of the matrix now: the insertion arrays go, except the row ids the vectors still read */
-    mg_device_free(ins.ncols); mg_device_free(ins.cols); mg_device_free(ins.vals);
+    Kokkos::fence("mg_hypre_pre_free_ins");
+    mg_device_free_unfenced(ins.ncols); mg_device_free_unfenced(ins.cols); mg_device_free_unfenced(ins.vals);
 #ifdef MG_HYPRE_ON_DEVICE
     gizmo_gpu_device_cache_drain();
 #endif
@@ -1173,11 +1605,11 @@ static int mg_solve_backend(double *x)
 #ifdef MG_HYPRE_ON_DEVICE
     HYPRE_SetMemoryLocation(prior_location);
     HYPRE_SetExecutionPolicy(prior_policy);
-    gizmo_gpu_copy_to_host(x_vals.data(), x_in, (size_t)N_gas * sizeof(HYPRE_Real));
-    mg_device_free(rhs_in); mg_device_free(x_in);
-#endif
     mg_free_insertion(&ins);
-    for(int i = 0; i < N_gas; i++) {x[i] = MG_RowSolved[i] ? x_vals[i] : 0;}
+#else
+    mg_free_insertion(&ins);
+    for(int i = 0; i < N_gas; i++) {x_host_out[i] = MG_RowSolved[i] ? x_vals[i] : 0;}
+#endif
     return (int) num_iterations;
 }
 #endif
@@ -1296,11 +1728,6 @@ static void mg_pre_mg_unpack(int index, const char *src)
     CellP[index].FlagForConstrainedGradients = p.flag_cg;
 }
 
-static inline int mg_particle_storage_is_device_resident(void)
-{
-    return (gizmo_particle_storage_device_reads_in_place() && !gizmo_particle_storage_is_host_resident()) ? 1 : 0;
-}
-
 static int mg_pre_mg_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
     if(rb != sizeof(mg_pre_mg_ghost_payload) || !mg_particle_storage_is_device_resident()) {return 0;}
@@ -1386,50 +1813,48 @@ static int mg_pre_mg_unpack_device(const int *d_slots, const char *d_buf, int n,
     return 1;
 }
 
-static void mg_commit_solution(const double *x, const double *envelope)
+static void mg_commit_solution_device(const double *d_x, const double *d_env)
 {
+    const int n_gas = N_gas;
+    const long long first_local = MG_TaskRowOffsets[ThisTask];
+    const int fast_sp = MG_FastSinglePiece;
+    const long long sp_label = MG_SinglePieceLabel;
+    const long long *goff = MGd_off;
+    const long long *d_piece = MGd_piece;
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-    if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host() && N_gas > 0
-       && (!gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas))) {
-        double *dx = mg_device_alloc<double>((size_t)N_gas, "mg_commit_x");
-        double *de = mg_device_alloc<double>((size_t)N_gas, "mg_commit_envelope");
-        long long *dp = mg_device_alloc<long long>((size_t)N_gas, "mg_commit_piece");
-        int gpu_committed = 0;
-        if(dx && de && dp) {
-            std::vector<long long> piece((size_t)N_gas);
-            for(int i = 0; i < N_gas; i++) {piece[i] = MG_Rows[i].piece + 1;}
-            gizmo_gpu_copy_to_device(dx, x, (size_t)N_gas * sizeof(double));
-            gizmo_gpu_copy_to_device(de, envelope, (size_t)N_gas * sizeof(double));
-            gizmo_gpu_copy_to_device(dp, piece.data(), (size_t)N_gas * sizeof(long long));
-            using namespace particle_arena;
-            auto phase = device_begin(fields(FG_GEOM) | fields(FG_HYDRO_PRIM), fields(FG_GRAD), "mg_commit_solution_gpu");
-            const struct particle_data *P_d = phase.p; struct gas_cell_data *C_d = phase.cell;
-            Kokkos::parallel_for("mg_commit_solution_gpu", Kokkos::RangePolicy<>(0, N_gas), KOKKOS_LAMBDA(const int i) {
-                const bool in_graph = mg_cell_in_graph(P_d[i], C_d[i]);
-                C_d[i].MG_cgcoeff = in_graph ? dx[i] : 0;
-                C_d[i].MG_piece_token = in_graph ? dp[i] : 0;
-                C_d[i].MG_envelope = in_graph ? de[i] : 0;
-            });
-            device_end(phase);
-            Kokkos::fence("mg_commit_solution_gpu_fence");
-            gpu_committed = 1;
-            mg_device_free(dx); mg_device_free(de); mg_device_free(dp);
-        } else {mg_device_free(dx); mg_device_free(de); mg_device_free(dp);}
-        if(gpu_committed) {
+    if(mg_use_device_pipeline() && n_gas > 0 && d_x && d_env && (fast_sp || d_piece)) {
+        using namespace particle_arena;
+        auto phase = device_begin(fields(FG_GEOM) | fields(FG_HYDRO_PRIM), fields(FG_GRAD), "mg_commit_solution_gpu");
+        const struct particle_data *P_d = phase.p; struct gas_cell_data *C_d = phase.cell;
+        Kokkos::parallel_for("mg_commit_solution_gpu", Kokkos::RangePolicy<>(0, n_gas), KOKKOS_LAMBDA(const int i) {
+            const bool in_graph = mg_cell_in_graph(P_d[i], C_d[i]);
+            const long long piece_lbl = (goff[i + 1] == goff[i]) ? (first_local + i) : (fast_sp ? sp_label : d_piece[i]);
+            C_d[i].MG_cgcoeff = in_graph ? d_x[i] : 0;
+            C_d[i].MG_piece_token = in_graph ? (piece_lbl + 1) : 0;
+            C_d[i].MG_envelope = in_graph ? d_env[i] : 0;
+        });
+        device_end(phase);
+        Kokkos::fence("mg_commit_solution_gpu_fence");
 #ifdef MHD_MODIFIED_GRADIENT_RELATIVE_FIELD_WEIGHT
-            All.MG_RelativeFieldInvMeanB2 = MG_CandidateInvMeanB2;
-            GIZMO_GPU_ENSURE_ALL_FRESH();
+        All.MG_RelativeFieldInvMeanB2 = MG_CandidateInvMeanB2;
+        GIZMO_GPU_ENSURE_ALL_FRESH();
 #endif
-            return;
-        }
+        return;
     }
 #endif
+    /* Host commit fallback: materialize x, envelope, and piece tokens cleanly on host. */
+    std::vector<double> x_h((size_t)DMAX(n_gas, 1), 0.0), env_h((size_t)DMAX(n_gas, 1), 0.0);
+    if(n_gas > 0 && d_x && d_env) {
+        gizmo_gpu_copy_to_host(x_h.data(), d_x, (size_t)n_gas * sizeof(double));
+        gizmo_gpu_copy_to_host(env_h.data(), d_env, (size_t)n_gas * sizeof(double));
+    }
+    mg_populate_host_pieces();
     particle_arena::layout_drain("mg_commit_solution_host");
-    for(int i = 0; i < N_gas; i++) {
+    for(int i = 0; i < n_gas; i++) {
         bool in_graph = mg_cell_in_graph(P[i], CellP[i]);
-        CellP[i].MG_cgcoeff = in_graph ? x[i] : 0;
+        CellP[i].MG_cgcoeff = in_graph ? x_h[i] : 0;
         CellP[i].MG_piece_token = in_graph ? (MG_Rows[i].piece + 1) : 0;
-        CellP[i].MG_envelope = in_graph ? envelope[i] : 0;
+        CellP[i].MG_envelope = in_graph ? env_h[i] : 0;
     }
     gpu_particles_arena_invalidate();
 #ifdef MHD_MODIFIED_GRADIENT_RELATIVE_FIELD_WEIGHT
@@ -1455,23 +1880,28 @@ void mg_gradient_correction_calc(void)
     }
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
-    MG_Rows = (struct mg_row_data *) calloc((size_t)DMAX(N_gas, 1), sizeof(struct mg_row_data));
+    MG_Rows = NULL;
+    MG_HostRowsPopulated = 0;
     MG_TaskRowOffsets.assign(NTask + 1, 0);
     {long long my_rows = N_gas, offset = 0; MPI_Exscan(&my_rows, &offset, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD); if(ThisTask == 0) {offset = 0;}
      MPI_Allgather(&offset, 1, MPI_LONG_LONG, MG_TaskRowOffsets.data(), 1, MPI_LONG_LONG, MPI_COMM_WORLD);
      long long total = 0; MPI_Allreduce(&my_rows, &total, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD); MG_TaskRowOffsets[NTask] = total;}
 
     /* The corridor's CSR is the MG graph when its rows are every local gas cell (an all-active
-       step); otherwise build one over every local gas cell on the corridor's all-gas pool. The
-       device reads the device copy each builder keeps beside the host list. */
+       step); otherwise build one over every local gas cell on the corridor's all-gas pool.
+       On GPU builds, keep both row selection and CSR strictly device-resident (zero XNACK host
+       scan of P[] and zero host CSR D2H copy). */
+    const bool dev_pipe = mg_use_device_pipeline();
     int n_eligible = 0;
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-    if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host()
-       && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas)) {
-        struct particle_data *P_d = P;
+    if(dev_pipe && N_gas > 0) {
+        using namespace particle_arena;
+        auto phase = device_begin(fields(FG_GEOM), 0, "mg_count_eligible");
+        const struct particle_data *P_d = phase.p;
         Kokkos::parallel_reduce("mg_count_eligible", Kokkos::RangePolicy<>(0, N_gas), KOKKOS_LAMBDA(const int i, int &count) {
             if(P_d[i].Type == 0 && P_d[i].Mass > 0) {count++;}
         }, n_eligible);
+        device_end(phase);
     } else
 #endif
     {for(int i = 0; i < N_gas; i++) {if(P[i].Type == 0 && P[i].Mass > 0) {n_eligible++;}}}
@@ -1484,46 +1914,101 @@ void mg_gradient_correction_calc(void)
     int *private_rows = NULL;
     const gpu_neighbor_list_t *device_list = corridor_device;
     if(reuse_all) {
-        if(!gizmo_sym_ensure_host_csr()) {MG_DeviceAllocFailed = 1;}
-        csr.neighbors = gizmo_sym_neighbor_list.neighbors;
+        const bool corridor_dev_ok = (corridor_device != NULL)
+            && (corridor_device->num_active == csr.n_rows)
+            && (csr.n_rows == 0 || (corridor_device->d_active && corridor_device->offsets))
+            && (corridor_device->total_pairs == 0 || corridor_device->neighbors);
+        if(!corridor_dev_ok) {
+            if(!gizmo_sym_ensure_host_csr()) {MG_DeviceAllocFailed = 1;}
+            csr.neighbors = gizmo_sym_neighbor_list.neighbors;
+        }
     } else {
-        private_rows = (int *) mymalloc("mg_allgas_rows", (size_t)DMAX(n_eligible, 1) * sizeof(int));
-        csr.n_rows = 0;
-        for(int i = 0; i < N_gas; i++) {if(P[i].Type == 0 && P[i].Mass > 0) {private_rows[csr.n_rows++] = i;}}
-        gpu_build_symmetric_neighbor_list(P, NumPart, private_rows, csr.n_rows, &private_list, 1.0, 0, &private_device);
-        csr.rows = private_rows; csr.offsets = private_list.offsets; csr.neighbors = private_list.neighbors;
-        device_list = &private_device;
+        bool built_device_only = false;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        if(dev_pipe) {
+            int *d_priv_rows = (n_eligible > 0) ? mg_device_alloc<int>((size_t)n_eligible, "mg_allgas_d_rows") : NULL;
+            if(!MG_DeviceAllocFailed) {
+                if(n_eligible > 0) {
+                    using namespace particle_arena;
+                    auto phase = device_begin(fields(FG_GEOM), 0, "mg_fill_eligible");
+                    const struct particle_data *P_d = phase.p;
+                    int scanned = 0;
+                    Kokkos::parallel_scan("mg_fill_eligible", Kokkos::RangePolicy<>(0, N_gas),
+                        KOKKOS_LAMBDA(const int i, int &pos, const bool final) {
+                            const int ok = (P_d[i].Type == 0 && P_d[i].Mass > 0) ? 1 : 0;
+                            if(final && ok) {d_priv_rows[pos] = i;}
+                            pos += ok;
+                        }, scanned);
+                    device_end(phase);
+                }
+                gpu_build_symmetric_neighbor_list(P, NumPart, /*active_indices=*/NULL, n_eligible, &private_list,
+                                                  1.0, 0, &private_device, /*copy_host_neighbors=*/0,
+                                                  /*raw_radii_out=*/NULL, /*device_active_indices=*/d_priv_rows);
+                Kokkos::fence("mg_allgas_d_rows_free");
+                mg_device_free_unfenced(d_priv_rows);
+                csr.n_rows = n_eligible;
+                csr.rows = NULL; csr.offsets = NULL; csr.neighbors = NULL;
+                device_list = &private_device;
+                built_device_only = true;
+            } else {
+                mg_device_free(d_priv_rows);
+                MG_DeviceAllocFailed = 0;
+            }
+        }
+#endif
+        if(!built_device_only) {
+            private_rows = (int *) mymalloc("mg_allgas_rows", (size_t)DMAX(n_eligible, 1) * sizeof(int));
+            csr.n_rows = 0;
+            for(int i = 0; i < N_gas; i++) {if(P[i].Type == 0 && P[i].Mass > 0) {private_rows[csr.n_rows++] = i;}}
+            gpu_build_symmetric_neighbor_list(P, NumPart, private_rows, csr.n_rows, &private_list, 1.0, 0, &private_device);
+            csr.rows = private_rows; csr.offsets = private_list.offsets; csr.neighbors = private_list.neighbors;
+            device_list = &private_device;
+        }
     }
-    /* the device copy built with this list (the corridor's, or the private one; the counts are a sanity check);
-       without one the list is staged from the host copy */
+    /* The device copy built with this list (the corridor's, or the private one); without one,
+       stage from the host copy without ever dereferencing NULL csr.offsets. */
     int *staged_rows = NULL; int64_t *staged_offsets = NULL; int *staged_neighbors = NULL;
-    const long long n_pairs = (csr.n_rows > 0) ? (long long) csr.offsets[csr.n_rows] : 0;
-    if(device_list && device_list->neighbors && device_list->d_active && device_list->num_active == csr.n_rows && device_list->total_pairs == n_pairs) {
+    const bool device_csr_ok = (device_list != NULL)
+        && (device_list->num_active == csr.n_rows)
+        && (csr.n_rows == 0 || (device_list->d_active && device_list->offsets))
+        && (device_list->total_pairs == 0 || device_list->neighbors);
+    const long long n_pairs = device_csr_ok
+        ? (long long)device_list->total_pairs
+        : ((csr.n_rows > 0 && csr.offsets) ? (long long)csr.offsets[csr.n_rows] : 0);
+    if(device_csr_ok) {
         csr.d_rows = device_list->d_active; csr.d_offsets = device_list->offsets; csr.d_neighbors = device_list->neighbors;
-    } else {
+    } else if(csr.rows && csr.offsets) {
         staged_rows = mg_device_alloc<int>((size_t)csr.n_rows, "mg_graph_staged_rows");
         staged_offsets = mg_device_alloc<int64_t>((size_t)csr.n_rows + 1, "mg_graph_staged_offsets");
         staged_neighbors = mg_device_alloc<int>((size_t)n_pairs, "mg_graph_staged_neighbors");
         if(!MG_DeviceAllocFailed) {
-            gizmo_gpu_copy_to_device(staged_rows, csr.rows, (size_t)csr.n_rows * sizeof(int));
-            if(csr.n_rows > 0) {gizmo_gpu_copy_to_device(staged_offsets, csr.offsets, (size_t)(csr.n_rows + 1) * sizeof(int64_t));}
-            gizmo_gpu_copy_to_device(staged_neighbors, csr.neighbors, (size_t)n_pairs * sizeof(int));
+            if(csr.n_rows > 0) {
+                gizmo_gpu_copy_to_device(staged_rows, csr.rows, (size_t)csr.n_rows * sizeof(int));
+                gizmo_gpu_copy_to_device(staged_offsets, csr.offsets, (size_t)(csr.n_rows + 1) * sizeof(int64_t));
+            }
+            if(n_pairs > 0) {gizmo_gpu_copy_to_device(staged_neighbors, csr.neighbors, (size_t)n_pairs * sizeof(int));}
         }
         csr.d_rows = staged_rows; csr.d_offsets = staged_offsets; csr.d_neighbors = staged_neighbors;
+    } else {
+        MG_DeviceAllocFailed = 1;
     }
 
-    std::vector<unsigned char> kept;
     int stop_code = 0;
-    if(!mg_build_graph(&csr, kept)) {
+    if(!mg_build_graph(&csr, n_pairs)) {
         if(ThisTask == 0) {PRINT_WARNING("MG matrix: device memory for the face graph could not be allocated on some task (task 0 asked for %g MB)", MG_DeviceBytesRequested / (1024. * 1024.));}
         stop_code = 8805;
     }
-    mg_device_free(staged_rows); mg_device_free(staged_offsets); mg_device_free(staged_neighbors);
+    if(staged_rows || staged_offsets || staged_neighbors) {
+        Kokkos::fence("mg_staged_csr_free");
+        mg_device_free_unfenced(staged_rows); mg_device_free_unfenced(staged_offsets); mg_device_free_unfenced(staged_neighbors);
+    }
     gpu_ngb_list_free(&private_device);
+    if(!reuse_all) {
+        if(private_list.offsets || private_list.neighbors) {free_neighbor_list(&private_list);}
+        if(private_rows) {myfree(private_rows); private_rows = NULL;}
+    }
 
     if(!stop_code) {mg_setup_exchange();}
-    std::vector<double> x((size_t)DMAX(N_gas, 1), 0.0), resid((size_t)DMAX(N_gas, 1), 0.0);
-    std::vector<double> e_bound((size_t)DMAX(N_gas, 1), 0.0), corr_flux((size_t)DMAX(N_gas, 1), 0.0), envelope((size_t)DMAX(N_gas, 1), 0.0);
     if(!stop_code) {
         long long asymmetric = mg_count_asymmetric_entries();
         if(asymmetric > 0) {
@@ -1531,48 +2016,212 @@ void mg_gradient_correction_calc(void)
             stop_code = 8801;
         }
     }
-    struct mg_piece_graph_report pieces = {0, 0, 0, 1};
+    struct mg_piece_graph_report pieces = {0, 0, 0, 1, 0, 1};
+    std::vector<long long> multi_piece_anchors;
     if(!stop_code) {   /* labelling and anchors assume every link has its reverse */
-        pieces = mg_label_pieces(&csr, kept);
-        mg_select_anchors();
+        pieces = mg_label_pieces();
+        if(!pieces.ok) {
+            if(ThisTask == 0) {PRINT_WARNING("MG piece labelling: device memory could not be allocated on some task (task 0 asked for %g MB)", MG_DeviceBytesRequested / (1024. * 1024.));}
+            stop_code = 8805;
+        } else {
+            mg_select_anchors(multi_piece_anchors);
+        }
     }
-    kept.clear(); kept.shrink_to_fit();
-    if(!reuse_all) {free_neighbor_list(&private_list); myfree(private_rows);}
 
-    /* per piece: sum b against sum s (b telescopes to roundoff over a closed piece), and ||b|| against ||s|| (the noise floor) */
+    /* Per non-trivial piece: sum b against sum s (b telescopes to roundoff over a closed piece),
+       and ||b|| against ||s|| (the noise floor). Edge-less rows have Rdiag=b=s=0 and are solved=0. */
     long long n_floor_pieces = 0;
     double worst_imbalance = 0;
-    MG_RowSolved.assign((size_t)DMAX(N_gas, 1), 0);
-    MG_RhsSolved.assign((size_t)DMAX(N_gas, 1), 0.0);
-    MG_RowInSolvedPiece.assign((size_t)DMAX(N_gas, 1), 0);
+    const int n_gas = N_gas;
+    const long long first_local = MG_TaskRowOffsets[ThisTask];
+    const size_t M = MG_LocalPieceLabels.size();
+#if defined(MG_HYPRE_ON_DEVICE) && !defined(MG_KEEP_AMG_HIERARCHY)
+    const bool need_host_solved = false;
+#else
+    const bool need_host_solved = true;
+#endif
+    if(need_host_solved) {
+        MG_RowSolved.assign((size_t)DMAX(n_gas, 1), 0);
+        MG_RhsSolved.assign((size_t)DMAX(n_gas, 1), 0.0);
+        MG_RowInSolvedPiece.assign((size_t)DMAX(n_gas, 1), 0);
+    }
+
     if(!stop_code) {
-        std::vector<double> v((size_t)5 * DMAX(N_gas, 1)), tot((size_t)5 * DMAX(N_gas, 1));
-        for(int i = 0; i < N_gas; i++) {double b = MG_Rows[i].rhs, s = MG_Rows[i].flux_scale; v[5*i] = b; v[5*i+1] = s; v[5*i+2] = b*b; v[5*i+3] = s*s; v[5*i+4] = 1.0;}
-        mg_piece_reduce(5, v.data(), tot.data(), MG_PIECE_SUM);
         long long floor_loc = 0, nonfinite_loc = 0, nonfinite_coeff = 0;
         double imbalance_loc = 0;
-        for(int i = 0; i < N_gas; i++) {
-            bool labels_piece = (MG_Rows[i].piece == mg_global_row(ThisTask, i));   /* one row per piece, for per-piece counts */
-            bool anchor = (MG_Rows[i].anchor == mg_global_row(ThisTask, i));
-            bool below_floor = (tot[5*i+2] <= MG_NOISE_FLOOR * MG_NOISE_FLOOR * tot[5*i+3]);
-            if(!isfinite(MG_Rows[i].Rdiag) || !isfinite(MG_Rows[i].rhs) || !isfinite(MG_Rows[i].flux_scale)) {nonfinite_loc++;}
-            if(labels_piece && tot[5*i+1] > 0) {imbalance_loc = DMAX(imbalance_loc, fabs(tot[5*i]) / tot[5*i+1]);}
-            if(labels_piece && below_floor && MG_Rows[i].Rdiag > 1.0e-60) {floor_loc++;}
-            MG_RowInSolvedPiece[i] = !below_floor;
-            MG_RowSolved[i] = (MG_Rows[i].Rdiag > 1.0e-60) && !anchor && !below_floor;
-            MG_RhsSolved[i] = MG_RowSolved[i] ? MG_Rows[i].rhs : 0.0;
+        std::vector<double> piece_tot;
+
+        if(MG_FastSinglePiece) {
+            piece_tot.assign(M * 5u, 0.0);
+            if(n_gas > 0) {
+                const long long *goff = MGd_off;
+                const double *d_rdiag = MGd_rdiag, *d_rhs = MGd_rhs, *d_s = MGd_s;
+                MgSinglePieceNorms norms;
+                norms.init();
+                Kokkos::parallel_reduce("mg_single_piece_norms", Kokkos::RangePolicy<>(0, n_gas),
+                    KOKKOS_LAMBDA(const int i, MgSinglePieceNorms &acc) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+                        const double r = d_rdiag[i], b = d_rhs[i], s = d_s[i];
+                        if(!isfinite(r) || !isfinite(b) || !isfinite(s)) {acc.nonfinite++;}
+                        if(goff[i + 1] == goff[i]) {return;}
+                        const double b2 = b * b;
+                        const double s2 = s * s;
+                        acc.sum_b = mg_dd_add(acc.sum_b, b);
+                        acc.sum_s = mg_dd_add(acc.sum_s, s);
+                        acc.sum_b2 = mg_dd_add(acc.sum_b2, b2);
+                        acc.sum_s2 = mg_dd_add(acc.sum_s2, s2);
+                        acc.count += 1.0;
+                    }, norms);
+                nonfinite_loc = norms.nonfinite;
+                if(M == 1) {
+                    piece_tot[0] = norms.sum_b.hi + norms.sum_b.lo;
+                    piece_tot[1] = norms.sum_s.hi + norms.sum_s.lo;
+                    piece_tot[2] = norms.sum_b2.hi + norms.sum_b2.lo;
+                    piece_tot[3] = norms.sum_s2.hi + norms.sum_s2.lo;
+                    piece_tot[4] = norms.count;
+                }
+            }
+            mg_exchange_piece_table(5, MG_LocalPieceLabels, piece_tot, MG_PIECE_SUM);
+
+            const bool sp_below_floor = (M == 1) ? (piece_tot[2] <= MG_NOISE_FLOOR * MG_NOISE_FLOOR * piece_tot[3]) : true;
+            if(M == 1 && mg_row_owner(MG_SinglePieceLabel) == ThisTask) {
+                if(piece_tot[1] > 0.0) {imbalance_loc = DMAX(imbalance_loc, fabs(piece_tot[0]) / piece_tot[1]);}
+                if(sp_below_floor) {
+                    const int root_i = (int)(MG_SinglePieceLabel - first_local);
+                    if(root_i >= 0 && root_i < n_gas) {
+                        double root_rdiag = 0.0;
+                        gizmo_gpu_copy_to_host(&root_rdiag, MGd_rdiag + root_i, sizeof(double));
+                        if(root_rdiag > 1.0e-60) {floor_loc++;}
+                    }
+                }
+            }
+
+            MG_DeviceBytesRequested = 0;
+            MGd_solved = mg_device_alloc<char>((size_t)n_gas, "mg_row_solved");
+            MGd_in_solved_piece = mg_device_alloc<char>((size_t)n_gas, "mg_row_in_solved");
+            MGd_diag = mg_device_alloc<double>((size_t)n_gas, "mg_row_diag");
+#if defined(MG_HYPRE_ON_DEVICE)
+            MGd_rhs_solved = mg_device_alloc<HYPRE_Real>((size_t)n_gas, "mg_row_rhs_solved");
+#endif
+            int alloc_fail = MG_DeviceAllocFailed;
+            MPI_Allreduce(MPI_IN_PLACE, &alloc_fail, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            MG_DeviceAllocFailed = 0;
+            if(alloc_fail) {
+                stop_code = 8805;
+            } else {
+                const long long *goff = MGd_off;
+                const double *d_rdiag = MGd_rdiag;
+#if defined(MG_HYPRE_ON_DEVICE)
+                const double *d_rhs = MGd_rhs;
+                HYPRE_Real *d_rhss = MGd_rhs_solved;
+#endif
+                char *d_sol = MGd_solved, *d_insp = MGd_in_solved_piece;
+                double *d_dg = MGd_diag;
+                const long long anc = MG_SinglePieceAnchor;
+                const char in_sp = sp_below_floor ? (char)0 : (char)1;
+                Kokkos::parallel_for("mg_classify_rows_fast", Kokkos::RangePolicy<>(0, n_gas), KOKKOS_LAMBDA(const int i) {
+                    const bool has_e = (goff[i + 1] > goff[i]);
+                    const bool is_anc = ((first_local + i) == anc);
+                    const char insp = has_e ? in_sp : (char)0;
+                    const char sol = (has_e && (d_rdiag[i] > 1.0e-60) && !is_anc && in_sp) ? (char)1 : (char)0;
+                    d_insp[i] = insp;
+                    d_sol[i] = sol;
+                    d_dg[i] = sol ? d_rdiag[i] : 1.0;
+#if defined(MG_HYPRE_ON_DEVICE)
+                    d_rhss[i] = sol ? (HYPRE_Real)d_rhs[i] : (HYPRE_Real)0.0;
+#endif
+                });
+                if(need_host_solved) {
+                    mg_ensure_host_row_scalars();
+                    mg_populate_host_pieces();
+                    if(n_gas > 0) {
+                        gizmo_gpu_copy_to_host(MG_RowSolved.data(), MGd_solved, (size_t)n_gas * sizeof(char));
+                        gizmo_gpu_copy_to_host(MG_RowInSolvedPiece.data(), MGd_in_solved_piece, (size_t)n_gas * sizeof(char));
+                    }
+                    for(int i = 0; i < n_gas; i++) {
+                        MG_Rows[i].anchor = MG_HasEdge[i] ? MG_SinglePieceAnchor : (first_local + i);
+                        MG_RhsSolved[i] = MG_RowSolved[i] ? MG_Rows[i].rhs : 0.0;
+                    }
+                }
+            }
+        } else {
+            /* Multi-piece rank (M > 1): dense MG_RowPieceSlot reduction (zero per-row hash lookups). */
+            mg_ensure_host_row_scalars();
+            std::vector<double> v((size_t)5 * DMAX(n_gas, 1), 0.0);
+            for(int i = 0; i < n_gas; i++) {
+                double b = MG_Rows[i].rhs, s = MG_Rows[i].flux_scale;
+                v[5 * i] = b; v[5 * i + 1] = s; v[5 * i + 2] = b * b; v[5 * i + 3] = s * s; v[5 * i + 4] = 1.0;
+            }
+            mg_piece_reduce_multi_host(5, v.data(), piece_tot, MG_PIECE_SUM);
+            std::vector<char> host_solved((size_t)DMAX(n_gas, 1), 0), host_in_sp((size_t)DMAX(n_gas, 1), 0);
+            std::vector<double> host_diag((size_t)DMAX(n_gas, 1), 1.0);
+            std::vector<long long> host_anchor((size_t)DMAX(n_gas, 1), 0), host_piece((size_t)DMAX(n_gas, 1), 0);
+#if defined(MG_HYPRE_ON_DEVICE)
+            std::vector<HYPRE_Real> host_rhs_solved((size_t)DMAX(n_gas, 1), (HYPRE_Real)0.0);
+#endif
+            for(int i = 0; i < n_gas; i++) {
+                const int s = MG_RowPieceSlot[i];
+                const bool labels_piece = (MG_Rows[i].piece == first_local + i);
+                const bool anchor = (MG_Rows[i].anchor == first_local + i);
+                const bool below_floor = (s < 0) ? true : (piece_tot[5 * s + 2] <= MG_NOISE_FLOOR * MG_NOISE_FLOOR * piece_tot[5 * s + 3]);
+                if(!isfinite(MG_Rows[i].Rdiag) || !isfinite(MG_Rows[i].rhs) || !isfinite(MG_Rows[i].flux_scale)) {nonfinite_loc++;}
+                if(s >= 0 && labels_piece && piece_tot[5 * s + 1] > 0) {imbalance_loc = DMAX(imbalance_loc, fabs(piece_tot[5 * s]) / piece_tot[5 * s + 1]);}
+                if(labels_piece && below_floor && MG_Rows[i].Rdiag > 1.0e-60) {floor_loc++;}
+                host_in_sp[i] = below_floor ? (char)0 : (char)1;
+                host_solved[i] = ((MG_Rows[i].Rdiag > 1.0e-60) && !anchor && !below_floor) ? (char)1 : (char)0;
+                host_diag[i] = host_solved[i] ? MG_Rows[i].Rdiag : 1.0;
+                host_anchor[i] = MG_Rows[i].anchor;
+                host_piece[i] = MG_Rows[i].piece;
+#if defined(MG_HYPRE_ON_DEVICE)
+                host_rhs_solved[i] = host_solved[i] ? (HYPRE_Real)MG_Rows[i].rhs : (HYPRE_Real)0.0;
+#endif
+                if(need_host_solved) {
+                    MG_RowInSolvedPiece[i] = host_in_sp[i];
+                    MG_RowSolved[i] = host_solved[i];
+                    MG_RhsSolved[i] = host_solved[i] ? MG_Rows[i].rhs : 0.0;
+                }
+            }
+            MG_DeviceBytesRequested = 0;
+            MGd_solved = mg_device_alloc<char>((size_t)n_gas, "mg_row_solved");
+            MGd_in_solved_piece = mg_device_alloc<char>((size_t)n_gas, "mg_row_in_solved");
+            MGd_diag = mg_device_alloc<double>((size_t)n_gas, "mg_row_diag");
+            MGd_anchor = mg_device_alloc<long long>((size_t)n_gas, "mg_row_anchor");
+            MGd_piece = mg_device_alloc<long long>((size_t)n_gas, "mg_row_piece");
+#if defined(MG_HYPRE_ON_DEVICE)
+            MGd_rhs_solved = mg_device_alloc<HYPRE_Real>((size_t)n_gas, "mg_row_rhs_solved");
+#endif
+            int alloc_fail = MG_DeviceAllocFailed;
+            MPI_Allreduce(MPI_IN_PLACE, &alloc_fail, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            MG_DeviceAllocFailed = 0;
+            if(alloc_fail) {
+                stop_code = 8805;
+            } else if(n_gas > 0) {
+                gizmo_gpu_copy_to_device(MGd_solved, host_solved.data(), (size_t)n_gas * sizeof(char));
+                gizmo_gpu_copy_to_device(MGd_in_solved_piece, host_in_sp.data(), (size_t)n_gas * sizeof(char));
+                gizmo_gpu_copy_to_device(MGd_diag, host_diag.data(), (size_t)n_gas * sizeof(double));
+                gizmo_gpu_copy_to_device(MGd_anchor, host_anchor.data(), (size_t)n_gas * sizeof(long long));
+                gizmo_gpu_copy_to_device(MGd_piece, host_piece.data(), (size_t)n_gas * sizeof(long long));
+#if defined(MG_HYPRE_ON_DEVICE)
+                gizmo_gpu_copy_to_device(MGd_rhs_solved, host_rhs_solved.data(), (size_t)n_gas * sizeof(HYPRE_Real));
+#endif
+            }
         }
-        MPI_Allreduce(&floor_loc, &n_floor_pieces, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&imbalance_loc, &worst_imbalance, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        MPI_Allreduce(&nonfinite_loc, &nonfinite_coeff, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        if(nonfinite_coeff > 0) {
-            if(ThisTask == 0) {PRINT_WARNING("MG matrix or right-hand side has %lld non-finite rows", nonfinite_coeff);}
-            stop_code = 8803;
-        } else if(worst_imbalance > MG_RHS_IMBALANCE_STRUCTURAL) {
-            if(ThisTask == 0) {PRINT_WARNING("MG right-hand side does not sum to roundoff on a connected piece (|sum b|/sum s = %g): the face fluxes are not antisymmetric", worst_imbalance);}
-            stop_code = 8802;
-        } else if(worst_imbalance > MG_CG_TOL && ThisTask == 0) {
-            PRINT_WARNING("MG right-hand side sums to |sum b|/sum s = %g on a connected piece, above the solve tolerance %g: that piece cannot converge below it", worst_imbalance, MG_CG_TOL);
+
+        if(!stop_code) {
+            MPI_Allreduce(&floor_loc, &n_floor_pieces, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            MPI_Allreduce(&imbalance_loc, &worst_imbalance, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            MPI_Allreduce(&nonfinite_loc, &nonfinite_coeff, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            if(nonfinite_coeff > 0) {
+                if(ThisTask == 0) {PRINT_WARNING("MG matrix or right-hand side has %lld non-finite rows", nonfinite_coeff);}
+                stop_code = 8803;
+            } else if(worst_imbalance > MG_RHS_IMBALANCE_STRUCTURAL) {
+                if(ThisTask == 0) {PRINT_WARNING("MG right-hand side does not sum to roundoff on a connected piece (|sum b|/sum s = %g): the face fluxes are not antisymmetric", worst_imbalance);}
+                stop_code = 8802;
+            } else if(worst_imbalance > MG_CG_TOL && ThisTask == 0) {
+                PRINT_WARNING("MG right-hand side sums to |sum b|/sum s = %g on a connected piece, above the solve tolerance %g: that piece cannot converge below it", worst_imbalance, MG_CG_TOL);
+            }
         }
     }
 
@@ -1582,15 +2231,53 @@ void mg_gradient_correction_calc(void)
     struct mg_solve_metrics metrics = {0, 0, 0, 0, 0, 0, 0, 0};
     int redone_on_fresh_hierarchy = 0;
     MG_LastSolveReusedAMG = 0;
+
+    double *d_x = NULL, *d_env = NULL;
+    if(!stop_code) {
+        MG_DeviceBytesRequested = 0;
+        d_x = mg_device_alloc<double>((size_t)n_gas, "mg_solution_x");
+        d_env = mg_device_alloc<double>((size_t)n_gas, "mg_solution_env");
+        int x_fail = MG_DeviceAllocFailed;
+        MPI_Allreduce(MPI_IN_PLACE, &x_fail, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        MG_DeviceAllocFailed = 0;
+        if(x_fail) {
+            if(ThisTask == 0) {PRINT_WARNING("MG: device memory for the solution/envelope could not be allocated on some task (task 0 asked for %g MB)", MG_DeviceBytesRequested / (1024. * 1024.));}
+            stop_code = 8806;
+        }
+    }
+#ifndef MG_HYPRE_ON_DEVICE
+    std::vector<double> x_host((size_t)DMAX(n_gas, 1), 0.0);
+#endif
+
     for(int attempt = 0; attempt < 2; attempt++) {
         int redo = 0;
         if(!stop_code) {
-            iterations = mg_solve_backend(x.data());
+#if defined(MHD_MODIFIED_GRADIENT_CG_ONLY) || defined(MHD_MODIFIED_GRADIENT_USE_PARDISO)
+            iterations = mg_solve_backend(x_host.data());
+#elif defined(MG_HYPRE_ON_DEVICE)
+            iterations = mg_solve_backend(NULL, d_x);
+#else
+            iterations = mg_solve_backend(x_host.data(), NULL);
+#endif
             if(iterations < 0) {stop_code = 8806;}   /* the backend could not allocate its system (same on every task) */
         }
         if(!stop_code) {
             int nonfinite_loc = 0, nonfinite = 0;
-            for(int i = 0; i < N_gas; i++) {if(!isfinite(x[i])) {nonfinite_loc = 1;}}
+#ifdef MG_HYPRE_ON_DEVICE
+            if(n_gas > 0) {
+                const char *d_sol = MGd_solved;
+                Kokkos::parallel_reduce("mg_mask_and_check_x", Kokkos::RangePolicy<>(0, n_gas),
+                    KOKKOS_LAMBDA(const int i, int &nf) {
+                        if(!d_sol[i]) {d_x[i] = 0.0;}
+                        else if(!isfinite(d_x[i])) {nf |= 1;}
+                    }, Kokkos::BOr<int>(nonfinite_loc));
+            }
+#else
+            for(int i = 0; i < n_gas; i++) {if(!isfinite(x_host[i])) {nonfinite_loc = 1;}}
+            if(!nonfinite_loc && n_gas > 0) {
+                gizmo_gpu_copy_to_device(d_x, x_host.data(), (size_t)n_gas * sizeof(double));
+            }
+#endif
             MPI_Allreduce(&nonfinite_loc, &nonfinite, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
             if(nonfinite && MG_LastSolveReusedAMG && attempt == 0) {redo = 1;}   /* redone on a fresh hierarchy below */
             else if(nonfinite) {
@@ -1598,17 +2285,11 @@ void mg_gradient_correction_calc(void)
                 stop_code = 8803;
             }
         }
-        if(!redo && !stop_code && !mg_residual_terms(x.data(), resid.data(), e_bound.data(), corr_flux.data(), envelope.data())) {
+        if(!redo && !stop_code && !mg_residual_and_judge_device(d_x, d_env, &metrics)) {
             if(ThisTask == 0) {PRINT_WARNING("MG: device memory for the residual check could not be allocated on some task (task 0 asked for %g MB)", MG_DeviceBytesRequested / (1024. * 1024.));}
             stop_code = 8806;
         }
         if(!redo && !stop_code) {
-            /* The anchored solution (c = 0 at each piece's anchor row) is the gauge kept: c spans as many decades
-               as the coefficients, so subtracting a piece mean would round away c on the large-coefficient rows
-               (measured on FIF: every such row collapsed to the same value). c enters the physics only through
-               differences across faces, so a per-piece constant changes nothing. */
-            for(int i = 0; i < N_gas; i++) {resid[i] = MG_Rows[i].rhs - resid[i];}
-            metrics = mg_judge_solution(resid.data(), e_bound.data(), corr_flux.data());
             rel_resid = metrics.G;
         }
 #ifdef MG_KEEP_AMG_HIERARCHY
@@ -1646,13 +2327,12 @@ void mg_gradient_correction_calc(void)
                 PRINT_WARNING("MG solve %s after %d iterations: |r|/|b| %g (tolerance %g), sqrt(sum r^2/sum s^2) %g -> %g, max |r|/d %g -> %g",
                               outcome, iterations, metrics.G, MG_CG_TOL, metrics.P0, metrics.P, metrics.M0, metrics.M);
             }
-            if(improves) {mg_commit_solution(x.data(), envelope.data());}
+            if(improves) {mg_commit_solution_device(d_x, d_env);}
 #ifdef DIVBCLEANING_DEDNER
             if(converged && improves) {   /* the face divergence is now zero, so the cleaning potential it sourced is spurious */
                 bool phi_reset_gpu = false;
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-                if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host() && N_gas > 0
-                   && (!gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas))) {
+                if(dev_pipe && N_gas > 0) {
                     using namespace particle_arena;
                     auto phase = device_begin(fields(FG_GEOM), fields(FG_HYDRO_PRIM) | fields(FG_HYDRO_ACCUM), "mg_reset_dedner_phi");
                     const struct particle_data *P_d = phase.p; struct gas_cell_data *C_d = phase.cell;
@@ -1677,19 +2357,21 @@ void mg_gradient_correction_calc(void)
         outcome = "stopped";
     }
     if(ThisTask == 0) {
-        PRINT_STATUS(" ..MG solve: %lld connected pieces (%lld below the noise floor), %lld cross-task piece links (%s), %d iterations%s, |r|/|b| = %g, %s",
-                     pieces.pieces, n_floor_pieces, pieces.cross_task_links, pieces.replicated ? "gathered" : "labels propagated",
+        PRINT_STATUS(" ..MG solve: %lld connected pieces (%lld below the noise floor), %lld cross-task piece links (%s, cc_rounds=%d), %d iterations%s, |r|/|b| = %g, %s",
+                     pieces.pieces, n_floor_pieces, pieces.cross_task_links, pieces.replicated ? "gathered" : "labels propagated", pieces.cc_rounds,
                      iterations, MG_LastSolveReusedAMG ? " (kept AMG hierarchy)" : (redone_on_fresh_hierarchy ? " (redone on a fresh AMG hierarchy)" : ""), rel_resid, outcome);
         if(!All.Flag_SkipMGSolve && !stop_code && (metrics.n_unexplained == 0)) {
             PRINT_STATUS(" ..MG residuals (uncorrected -> applied): sqrt(sum r^2/sum s^2) %g -> %g, max |r|/d %g -> %g; correction flux / field flux %g",
                          metrics.P0, metrics.P, metrics.M0, metrics.M, metrics.C);
         } else if(!stop_code) {
-            PRINT_STATUS(" ..MG residuals (uncorrected): sqrt(sum r^2/sum s^2) %g, max |r|/d %g; the kept MG correction is not re-evaluated on this graph",
+            PRINT_STATUS(" ..MG residuals (uncorrected): sqrt(sum r^2/sum s^2) %g -> %g; the kept MG correction is not re-evaluated on this graph",
                          metrics.P0, metrics.M0);
         }
         if(!pieces.replicated) {PRINT_STATUS(" ..MG piece labels propagated in %d rounds", pieces.rounds);}
     }
 
+    Kokkos::fence("mg_solve_teardown");
+    mg_device_free_unfenced(d_x); mg_device_free_unfenced(d_env);
     mg_cleanup_exchange();
     mg_free_graph();
     free(MG_Rows); MG_Rows = NULL;

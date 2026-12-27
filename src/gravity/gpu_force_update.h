@@ -16,11 +16,77 @@ struct GpuPmFftTimes {
     double setup_s;
 };
 
+enum GpuPmEvalMode {
+    GPU_PM_EVAL_FORCE3 = 0,
+    GPU_PM_EVAL_TIDAL6 = 1,
+    GPU_PM_EVAL_FUSED9 = 2
+};
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define GIZMO_PM_STENCIL_FN __host__ __device__ inline
+#else
+#define GIZMO_PM_STENCIL_FN static inline
+#endif
+
+/* Single-source-of-truth non-periodic PM finite-difference stencils shared between
+ * host pm_nonperiodic.cc and device pm_rocfft sparse stencil evaluation. Preserves
+ * Real-typed intermediate sums/differences before double prefactor scaling. */
+template<class Real>
+GIZMO_PM_STENCIL_FN Real pm_nonperiodic_stencil_force4_t(Real pm1, Real pp1,
+                                                         Real pm2, Real pp2, double fac)
+{
+    return static_cast<Real>(fac * ((4.0 / 3.0) * (pm1 - pp1) - (1.0 / 6.0) * (pm2 - pp2)));
+}
+
+template<class Real>
+GIZMO_PM_STENCIL_FN Real pm_nonperiodic_stencil_tidal_diag_t(Real pm1, Real pp1,
+                                                             Real p0, double diag_prefac)
+{
+    return static_cast<Real>(diag_prefac * (pm1 + pp1 - 2.0 * p0));
+}
+
+template<class Real>
+GIZMO_PM_STENCIL_FN Real pm_nonperiodic_stencil_tidal_offdiag_t(Real pmm, Real ppp,
+                                                                Real pmp, Real ppm, double offdiag_prefac)
+{
+    return static_cast<Real>(offdiag_prefac * (pmm + ppp - pmp - ppm));
+}
+
 int gpu_pm_nonperiodic_rocfft_available();
 // Collective on MPI_COMM_WORLD when available. A zero return leaves density intact for FFTW.
 int gpu_pm_nonperiodic_convolve_rocfft(const GpuPmFftGeometry &geometry,
                                       void *density, const void *green, size_t real_bytes,
                                       int kernel_id, uint64_t generation, GpuPmFftTimes &times);
+
+/* Collective device-resident slab pipeline: prepares rocFFT pool + Green's function, zeroes device
+ * x-slab (buf_a), uploads sparse (import_slab_off, import_buf) and scatters in exact ThisTask^level
+ * XOR order directly into buf_a, then executes the distributed rocFFT convolution leaving the
+ * potential resident on device (no full-grid H2D/D2H). Returns 1 on collective success (caller MUST
+ * invoke gpu_pm_nonperiodic_rocfft_release_slab()), or 0 on collective decline (host rhogrid untouched). */
+int gpu_pm_nonperiodic_rocfft_convolve_sparse(const GpuPmFftGeometry &geometry,
+                                              const void *import_slab_off, size_t offset_bytes,
+                                              const void *import_buf, int total_recv,
+                                              const int *recv_counts, const int *recv_displs, int ptask,
+                                              const void *green, size_t real_bytes,
+                                              int kernel_id, uint64_t generation, GpuPmFftTimes &times);
+/* Rank-local preflight reserve for device-resident halo pack + sparse stencil eval (call before collective admit). */
+int gpu_pm_nonperiodic_rocfft_reserve_eval(int n_owned_packed, int n_recv_slots, int total_recv, int stride);
+/* Gathers resident device potential buf_a[d_sparse_off[0..total_recv)] -> host out_buf (EVALPOTENTIAL). */
+int gpu_pm_nonperiodic_rocfft_gather_sparse(void *out_buf, int total_recv, GpuPmFftTimes &times);
+/* Packs n_owned_packed owned half-slabs [0, GRID/2)x[0, GRID/2) from resident buf_a -> host halo_send_buf. */
+int gpu_pm_nonperiodic_rocfft_pack_halos(const int *owned_slab_lx, int n_owned_packed,
+                                         void *halo_send_buf, GpuPmFftTimes &times);
+/* Uploads <=4 received half-slabs, evaluates FORCE3/TIDAL6/FUSED9 stencil at d_sparse_off[0..total_recv)
+ * directly from resident buf_a + device halos, and copies interleaved output to send_multi_out. */
+int gpu_pm_nonperiodic_rocfft_eval_stencil(int eval_mode,
+                                           const int halo_slot_to_recv_idx[4], int n_recv_slots,
+                                           const void *halo_recv_buf, int total_recv,
+                                           double fac, double diag_prefac, double offdiag_prefac,
+                                           void *send_multi_out, GpuPmFftTimes &times);
+/* Materializes resident device potential buf_a -> host dst_rhogrid (fallback or standalone tidal). */
+int gpu_pm_nonperiodic_rocfft_download_slab(void *dst_rhogrid, GpuPmFftTimes &times);
+/* Releases active device-resident slab borrow; safe to call unconditionally. */
+void gpu_pm_nonperiodic_rocfft_release_slab();
 
 /* Update canonical SoA divVmax using newly frozen growth rates from host particles. */
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
