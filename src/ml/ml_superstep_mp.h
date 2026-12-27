@@ -118,6 +118,7 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     f.unowned_ags_solid_sub = true;
 #endif
 #if defined(FREEZE_HYDRO) || defined(GRAVITY_ANALYTIC) || defined(GRAVITY_ANALYTIC_HARMONIC) || \
+    (defined(GRAVITY_ANALYTIC_3D_KEPLER) && defined(GRAVITY_ANALYTIC_3D_CUSPQ)) || \
     ((defined(GRAVITY_ANALYTIC_3D_KEPLER) || defined(GRAVITY_ANALYTIC_3D_CUSPQ)) && !defined(SELFGRAVITY_OFF)) || \
     defined(HERMITE_INTEGRATION) || \
     defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(STELLAR_DILATION_LOCAL_FRAME) || \

@@ -6028,7 +6028,19 @@ bool ml_engine_save_gml2(FILE *fd)
                 break;
             }
         }
-        if(!already_live) {recs.push_back(drec);}
+        if(!already_live) {
+            MlGml2StagedRecord copy = drec;
+            /* Legacy v1 dormant records had no persisted Adam step (opt_adam_t == 0); strip
+             * unstepped moments when re-emitting as v2 so the strict v2 loader accepts them while
+             * preserving trained weights and content_hash bit-identically! */
+            if(copy.head.has_opt_state && copy.opt_adam_t == 0u) {
+                copy.head.has_opt_state = 0;
+                copy.head.opt_n_params  = 0u;
+                copy.pub_m.clear();
+                copy.pub_v.clear();
+            }
+            recs.push_back(std::move(copy));
+        }
     }
 
     MlGml2Header hdr{{'G', 'M', 'L', '2'}, 2u, (uint32_t)recs.size(), 0u};
@@ -6062,6 +6074,7 @@ bool ml_engine_load_gml2_staged(FILE *fd, bool saw_eof)
     }
     if(!fd) {g_gml2_staged_mode = -1; return false;}
 
+  try {
     MlGml2Header hdr{};
     uint64_t fhash = 14695981039346656037ULL;
     if(!ml_fread_hashed(&hdr, sizeof(hdr), fd, fhash)) {g_gml2_staged_mode = -1; return false;}
@@ -6160,6 +6173,11 @@ bool ml_engine_load_gml2_staged(FILE *fd, bool saw_eof)
     g_gml2_staged_records = std::move(recs);
     g_gml2_staged_mode = 2;
     return true;
+  } catch(...) {
+    g_gml2_staged_records.clear();
+    g_gml2_staged_mode = -1;
+    return false;
+  }
 }
 
 bool ml_engine_after_restart_read(MPI_Comm comm)

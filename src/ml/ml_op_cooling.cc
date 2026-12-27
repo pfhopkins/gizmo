@@ -417,6 +417,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
         }
         rcounts.assign((size_t)n_tasks, 0);
         rdispls.assign((size_t)n_tasks, 0);
+        if(loc_s.size() > (size_t)std::numeric_limits<int>::max()) {pack_ok = 0;}
     } catch(...) {
         pack_ok = 0;
     }
@@ -430,9 +431,19 @@ static bool cool_build_samples_collective(MPI_Comm comm,
     int rcv_ok = 1;
     try {
         if(ThisTask == 0) {
-            for(int r = 0; r < n_tasks; r++) {rdispls[(size_t)r] = tot_d; tot_d += rcounts[(size_t)r];}
+            int64_t tot_d64 = 0;
+            for(int r = 0; r < n_tasks; r++) {
+                if(rcounts[(size_t)r] < 0 ||
+                   tot_d64 > (int64_t)std::numeric_limits<int>::max() - (int64_t)rcounts[(size_t)r]) {
+                    rcv_ok = 0;
+                    break;
+                }
+                rdispls[(size_t)r] = (int)tot_d64;
+                tot_d64 += (int64_t)rcounts[(size_t)r];
+            }
+            if(rcv_ok) {tot_d = (int)tot_d64;}
         }
-        all_s_out.assign((size_t)(ThisTask == 0 ? std::max(1, tot_d) : 1), 0.0);
+        if(rcv_ok) {all_s_out.assign((size_t)(ThisTask == 0 ? std::max(1, tot_d) : 1), 0.0);}
     } catch(...) {
         rcv_ok = 0;
     }
@@ -468,6 +479,8 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
 
     int st_ok = ml_engine_set_slot_owner(g_cool_ctx.op_id, slot_id, 0) ? 1 : 0;
     uint64_t sync_tok = 0ULL;
+    uint64_t target_gen = 0ULL;
+    int64_t  sync_tag   = 0LL;
     if(st_ok && ThisTask == 0) {
         bool frozen_held = false;
         try {
@@ -475,8 +488,11 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
             const uint64_t pgen = cool_prev_gen(g_cool_ctx.op_id, slot_id);
             sync_tok = ml_engine_alloc_request_token();
             const uint64_t tok = sync_tok;
+            sync_tag = (int64_t)(sync_tok & 0x7fffffffffffffffULL);
+            if(sync_tag == 0LL) {sync_tag = 1LL;}
             MlModelMeta mm{};
-            mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 5.0; mm.topology_epoch = topo_epoch;
+            mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 5.0;
+            mm.topology_epoch = topo_epoch; mm.ti_ref = sync_tag;
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {mm.in_min[d] = -1.25; mm.in_max[d] = 1.25;}
             if(n_sam < 48) {
                 st_ok = 0;
@@ -514,6 +530,8 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
                     if(!tr_ok || !rel_ok ||
                        !ml_engine_stage_trained_candidate(g_cool_ctx.op_id, slot_id, tok, pgen, topo_epoch, mm, nullptr, 2000u)) {
                         st_ok = 0;
+                    } else {
+                        target_gen = pgen + 1ULL;
                     }
                 }
             }
@@ -524,7 +542,26 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
     }
     int st_all = 0;
     MPI_Allreduce(&st_ok, &st_all, 1, MPI_INT, MPI_LAND, comm);
-    if(!st_all || ml_engine_collective_publish(comm, topo_epoch) < 1) {return false;}
+    MPI_Bcast(&target_gen, 1, MPI_UINT64_T, 0, comm);
+    MPI_Bcast(&sync_tag, 1, MPI_INT64_T, 0, comm);
+    if(!st_all || target_gen == 0ULL || ml_engine_collective_publish(comm, topo_epoch) < 1) {return false;}
+
+    /* Verify collectively that THIS cooling candidate (matching expected generation & sync_tag)
+     * actually published on every rank before certifying or installing the new normalization box! */
+    int pub_loc = 0;
+    {
+        MlModelIdentity id_v{};
+        MlModelLease l_v{};
+        if(ml_engine_get_published_identity(g_cool_ctx.op_id, slot_id, id_v) &&
+           id_v.generation >= target_gen &&
+           ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, slot_id, nullptr, id_v, l_v, true)) {
+            if(l_v.meta.ti_ref == sync_tag) {pub_loc = 1;}
+            (void)ml_engine_release_lease_raw(l_v, nullptr);
+        }
+    }
+    int pub_all = 0;
+    MPI_Allreduce(&pub_loc, &pub_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!pub_all) {return false;}
 
     /* Fail-closed held-out physical xi1 AND ne1 RMSE certification on rank 0 */
     int acc_ok = 1;
@@ -536,7 +573,9 @@ static bool cool_train_impl(MPI_Comm comm, uint64_t topo_epoch,
         try {
             if(ml_engine_get_operator_spec(g_cool_ctx.op_id, sp_chk) &&
                ml_engine_get_published_identity(g_cool_ctx.op_id, slot_id, id_chk) &&
-               ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, slot_id, nullptr, id_chk, l_chk, true)) {
+               id_chk.generation >= target_gen &&
+               ml_engine_acquire_lease_pinned_raw(g_cool_ctx.op_id, slot_id, nullptr, id_chk, l_chk, true) &&
+               l_chk.meta.ti_ref == sync_tag) {
                 std::vector<double> cpar(l_chk.arch.n_params, 0.0);
                 if(ml_engine_copy_leased_params_host(l_chk, cpar.data(), l_chk.arch.n_params)) {
                     const int n_sam = tot_d / 9;

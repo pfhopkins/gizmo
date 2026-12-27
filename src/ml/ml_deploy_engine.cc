@@ -1807,7 +1807,9 @@ bool ml_deploy_load_state_staged(FILE *fd, bool saw_eof)
         return false;
     }
 
-    std::vector<GmldRecord> recs(n_rec);
+    std::vector<GmldRecord> recs;
+  try {
+    recs.resize(n_rec);
     for(uint32_t i = 0; i < n_rec; i++) {
         if(!read_gmld_record(fd, recs[i], chk)) {
             g_staged_gmld.status = GMLD_STAGE_CORRUPT;
@@ -1908,6 +1910,11 @@ bool ml_deploy_load_state_staged(FILE *fd, bool saw_eof)
     g_staged_gmld.digest = dig;
     g_staged_gmld.status = GMLD_STAGE_OK;
     return true;
+  } catch(...) {
+    g_staged_gmld = {};
+    g_staged_gmld.status = GMLD_STAGE_CORRUPT;
+    return false;
+  }
 }
 
 bool ml_deploy_rebind_after_restart(MPI_Comm comm, uint64_t current_topo_epoch, bool check_topo_epoch)

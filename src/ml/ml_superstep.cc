@@ -390,6 +390,7 @@ struct MlSsLiveCtx
     uint64_t                 nn_async_sec1_dtok      = 0ULL;
     std::vector<double>      nn_async_ref_pa;        /* Rank 0 only: <= 512 x 6 ref (pos,acc) for pot3d RMS gate */
     double                   nn_async_ref_rms_before = 0.0; /* Baseline RMS on EXACT same <=512 rows */
+    double                   nn_async_ref_rms_after  = 0.0; /* Neural RMS on EXACT same <=512 rows (if accepted) */
     double                   nn_async_ref_a2_floor   = 1.0e-30; /* Matching weight floor on same rows */
     uint64_t                 stat_prim_neural_wins   = 0ULL;
     uint64_t                 stat_prim_warmup_wins   = 0ULL;
@@ -471,7 +472,9 @@ static bool ss_eval_tabulated_cooling_step(MlSsLiveCtx *c, bool use_neural,
 
 static int detect_fixed_pot_kind(void)
 {
-#if defined(GRAVITY_ANALYTIC_3D_KEPLER) && defined(SELFGRAVITY_OFF)
+#if defined(GRAVITY_ANALYTIC_3D_KEPLER) && defined(GRAVITY_ANALYTIC_3D_CUSPQ)
+    return 0; /* combined analytic potentials are unowned -> fail closed via unowned_grav_domain */
+#elif defined(GRAVITY_ANALYTIC_3D_KEPLER) && defined(SELFGRAVITY_OFF)
     return 1;
 #elif defined(GRAVITY_ANALYTIC_3D_CUSPQ) && defined(SELFGRAVITY_OFF)
     return 2;
@@ -3173,6 +3176,7 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
         }
         rcounts.assign((size_t)NTask, 0);
         rdispls.assign((size_t)NTask, 0);
+        if(loc_pa.size() > (size_t)std::numeric_limits<int>::max()) {pack_ok = 0;}
     } catch(...) {
         pack_ok = 0;
     }
@@ -3186,9 +3190,19 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
     int rcv_ok = 1;
     try {
         if(ThisTask == 0) {
-            for(int r = 0; r < NTask; r++) {rdispls[(size_t)r] = tot_cnt; tot_cnt += rcounts[(size_t)r];}
+            int64_t tot_cnt64 = 0;
+            for(int r = 0; r < NTask; r++) {
+                if(rcounts[(size_t)r] < 0 ||
+                   tot_cnt64 > (int64_t)std::numeric_limits<int>::max() - (int64_t)rcounts[(size_t)r]) {
+                    rcv_ok = 0;
+                    break;
+                }
+                rdispls[(size_t)r] = (int)tot_cnt64;
+                tot_cnt64 += (int64_t)rcounts[(size_t)r];
+            }
+            if(rcv_ok) {tot_cnt = (int)tot_cnt64;}
         }
-        all_pa_out.assign(ThisTask == 0 ? (size_t)tot_cnt : 0u, 0.0);
+        if(rcv_ok) {all_pa_out.assign(ThisTask == 0 ? (size_t)tot_cnt : 0u, 0.0);}
     } catch(...) {
         rcv_ok = 0;
     }
@@ -4201,6 +4215,7 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
         }
         rcounts.assign((size_t)NTask, 0);
         rdispls.assign((size_t)NTask, 0);
+        if(loc_s.size() > (size_t)std::numeric_limits<int>::max()) {pack_ok = 0;}
     } catch(...) {
         pack_ok = 0;
     }
@@ -4215,8 +4230,17 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
     int rcv_ok = 1;
     try {
         if(ThisTask == 0) {
-            for(int r = 0; r < NTask; r++) {rdispls[(size_t)r] = tot_n; tot_n += rcounts[(size_t)r];}
-            all_s.assign((size_t)tot_n, 0.0);
+            int64_t tot_n64 = 0;
+            for(int r = 0; r < NTask; r++) {
+                if(rcounts[(size_t)r] < 0 ||
+                   tot_n64 > (int64_t)std::numeric_limits<int>::max() - (int64_t)rcounts[(size_t)r]) {
+                    rcv_ok = 0;
+                    break;
+                }
+                rdispls[(size_t)r] = (int)tot_n64;
+                tot_n64 += (int64_t)rcounts[(size_t)r];
+            }
+            if(rcv_ok) {tot_n = (int)tot_n64; all_s.assign((size_t)tot_n, 0.0);}
         }
     } catch(...) {
         rcv_ok = 0;
@@ -5434,6 +5458,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         if(ThisTask == 0) {
             g_ss_ctx.nn_async_ref_pa.swap(ref_pa_r0);
             g_ss_ctx.nn_async_ref_rms_before = ref_rms_before_r0;
+            g_ss_ctx.nn_async_ref_rms_after  = ref_rms_before_r0;
             g_ss_ctx.nn_async_ref_a2_floor   = ref_a2_floor_r0;
         }
         restore_live_fits();
@@ -5611,15 +5636,15 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             /* Self-checking before/after live acceleration RMS gate: evaluate both baseline and
              * neural residual shells on the EXACT SAME <= 512 retained rows & weight floor! */
             int accept_nn = 1;
-            double diag_rms_out = g_ss_ctx.nn_async_pot3d_rms;
+            double ref_rms_after_out = g_ss_ctx.nn_async_ref_rms_before;
             if(ThisTask == 0) {
                 const int n_ref = (int)(g_ss_ctx.nn_async_ref_pa.size() / 6u);
                 const double rms_before_ref = g_ss_ctx.nn_async_ref_rms_before;
                 const double a2_fl          = g_ss_ctx.nn_async_ref_a2_floor;
                 const double f_cap_ok       = std::max(10.0 * g_ss_ctx.nn_async_F_max_mp, 1.0e3);
                 if(n_ref <= 0 || !(rms_before_ref > 0.0) || f_nn_max > f_cap_ok) {
-                    accept_nn    = 0;
-                    diag_rms_out = g_ss_ctx.nn_async_pot3d_rms;
+                    accept_nn         = 0;
+                    ref_rms_after_out = rms_before_ref;
                 } else {
                     MlSsPot3dShells sh_h = g_ss_ctx.nn_async_mp_state;
                     sh_h.arch        = l_pot[0].arch;
@@ -5647,16 +5672,16 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                     }
                     const double rms_after_nn = sqrt(e2 / (n2 > 0.0 ? n2 : 1.0));
                     if(!std::isfinite(rms_after_nn) || !(rms_after_nn < 0.75 * rms_before_ref)) {
-                        accept_nn    = 0;
-                        diag_rms_out = g_ss_ctx.nn_async_pot3d_rms;
+                        accept_nn         = 0;
+                        ref_rms_after_out = rms_before_ref;
                     } else {
-                        diag_rms_out = rms_after_nn;
+                        ref_rms_after_out = rms_after_nn;
                     }
                 }
             }
             MPI_Bcast(&accept_nn, 1, MPI_INT, 0, comm);
-            MPI_Bcast(&diag_rms_out, 1, MPI_DOUBLE, 0, comm);
-            g_ss_ctx.nn_async_pot3d_rms = diag_rms_out;
+            MPI_Bcast(&ref_rms_after_out, 1, MPI_DOUBLE, 0, comm);
+            g_ss_ctx.nn_async_ref_rms_after = ref_rms_after_out;
             if(!accept_nn) {
                 g_ss_ctx.nn_async_pot_nonzero          = 0;
                 g_ss_ctx.nn_async_mp_state.nn_nonzero  = 0;
@@ -5971,10 +5996,11 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         const double tr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
         g_ss_ctx.stat_train_ms += tr_ms;
         if(ThisTask == 0) {
-            printf("ML_SUPERSTEP neural bundle published asynchronously via Engine 1 DAG (finalize=%.1f ms M_c=%.6f eps_c=%.6e mp_q=%d axisym=%d nn3d=%d pot3d_rms=%.3e F_max=%.3e)\n",
+            printf("ML_SUPERSTEP neural bundle published asynchronously via Engine 1 DAG (finalize=%.1f ms M_c=%.6f eps_c=%.6e mp_q=%d axisym=%d nn3d=%d pot3d_mp_rms=%.3e pot3d_ref_rms=%.3e->%.3e F_max=%.3e)\n",
                    tr_ms, g_ss_ctx.nn_async_M_c, g_ss_ctx.nn_async_eps_c,
                    g_ss_ctx.nn_async_mp_has_quad, g_ss_ctx.nn_async_axisym_z,
-                   g_ss_ctx.nn_async_pot_nonzero, g_ss_ctx.nn_async_pot3d_rms, g_ss_ctx.nn_async_F_max_all);
+                   g_ss_ctx.nn_async_pot_nonzero, g_ss_ctx.nn_async_pot3d_rms,
+                   g_ss_ctx.nn_async_ref_rms_before, g_ss_ctx.nn_async_ref_rms_after, g_ss_ctx.nn_async_F_max_all);
             fflush(stdout);
         }
     }
