@@ -307,13 +307,7 @@ void hydro_accumulate_neighbor(
        active under HYDRO_MESHLESS_FINITE_MASS; harmless defaults otherwise. */
     double epsilon_entropic_eos_big = 0.5;
     double epsilon_entropic_eos_small = 1.e-3;
-#ifdef HYDRO_MESHLESS_FINITE_MASS
-#if defined(FORCE_ENTROPIC_EOS_BELOW)
-    epsilon_entropic_eos_small = FORCE_ENTROPIC_EOS_BELOW;
-#elif !defined(SELFGRAVITY_OFF)
-    epsilon_entropic_eos_small = 1.e-2; epsilon_entropic_eos_big = 0.6;
-#endif
-#endif
+    hydro_mfm_entropic_eps_bounds(epsilon_entropic_eos_big, epsilon_entropic_eos_small);
 
 #if defined(HYDRO_SPH)
 #ifdef HYDRO_PRESSURE_SPH

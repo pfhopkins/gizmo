@@ -676,6 +676,7 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
     if((ver != 2u && ver != 3u && ver != 4u && ver != 5u && ver != 6u) || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
         return false;
     }
+    try {
     std::vector<CfCohortBudget> tmp_b(n_budgets);
     uint64_t max_bid = 0ULL;
     for(uint32_t b = 0u; b < n_budgets; b++) {
@@ -772,6 +773,9 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         g_cf_pockets[r].active_budget_idx          = -1;
     }
     return true;
+    } catch(...) {
+        return false;
+    }
 }
 
 /* Typed rejection reason for cf_alpha_budget_check():
@@ -2334,12 +2338,22 @@ static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const
     }
 
     double loc_va[2] = {g_cf_spatial_grid.v_max_loc, g_cf_spatial_grid.a_max_loc};
-    for(int idx : ActiveParticleList) {
-        if(idx < 0 || idx >= NumPart || !(P[idx].Mass > 0.0)) {continue;}
+    auto update_va = [&](int idx) {
+        if(idx < 0 || idx >= NumPart || !(P[idx].Mass > 0.0)) {return;}
         const double v2 = (double)P[idx].Vel[0]*P[idx].Vel[0] + (double)P[idx].Vel[1]*P[idx].Vel[1] + (double)P[idx].Vel[2]*P[idx].Vel[2];
         if(std::isfinite(v2) && v2 > loc_va[0] * loc_va[0]) {loc_va[0] = std::sqrt(v2);}
         const double a2 = (double)P[idx].GravAccel[0]*P[idx].GravAccel[0] + (double)P[idx].GravAccel[1]*P[idx].GravAccel[1] + (double)P[idx].GravAccel[2]*P[idx].GravAccel[2];
         if(std::isfinite(a2) && a2 > loc_va[1] * loc_va[1]) {loc_va[1] = std::sqrt(a2);}
+    };
+    if(is_closing) {
+        /* At window closing, ActiveParticleList still holds the previous tick (for dynamic tree update);
+         * iterate current-tick active bins directly via FirstInTimeBin/NextInTimeBin! */
+        for(int b = 0; b < TIMEBINS; b++) {
+            if(!TimeBinActive[b]) {continue;}
+            for(int idx = FirstInTimeBin[b]; idx >= 0; idx = NextInTimeBin[idx]) {update_va(idx);}
+        }
+    } else {
+        for(int idx : ActiveParticleList) {update_va(idx);}
     }
     double glob_va[2] = {0.0, 0.0};
     double m_dom_loc = g_cf_spatial_grid.m_tot_loc, m_dom_glob = 0.0;
@@ -3940,22 +3954,38 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
  * an unrelated open CoreFlow pocket! */
 static inline bool cf_is_discrete_event_writer(int i, int event_kind)
 {
-    if(event_kind == ML_SS_EVENT_MECH_FB)      {return (P[i].Type == 4);}
+    if(event_kind == ML_SS_EVENT_MECH_FB) {
+#if defined(SINGLE_STAR_SINK_DYNAMICS)
+        if(P[i].Type == 0) {return false;}
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+        if(P[i].Type == 5) {return (P[i].ProtoStellarStage == 5 || P[i].ProtoStellarStage == 6);}
+        return (is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn) != 0);
+#else
+        return true;
+#endif
+#else
+        return (is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn) != 0);
+#endif
+    }
     if(event_kind == ML_SS_EVENT_SINK_SWALLOW) {return (P[i].Type == 5);}
     if(event_kind == ML_SS_EVENT_LOCAL_FB) {
+        const bool is_star_cand = (is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn) != 0);
 #if defined(GALSF_FB_THERMAL) || defined(GALSF_RESOLVEDISM_RADPRESSURE) || \
     (defined(GALSF_FB_FIRE_RT_LOCALRP) && (defined(SINGLE_STAR_SINK_DYNAMICS) || (GALSF_FB_FIRE_STELLAREVOLUTION > 2)))
-        if(P[i].Type == 4) {return true;}
+        if(is_star_cand) {return true;}
 #elif defined(GALSF_FB_FIRE_RT_LOCALRP)
-        if(P[i].Type == 4) {
+        if(is_star_cand) {
             const double age_l = evaluate_stellar_age_Gyr(i);
             if(std::isfinite(age_l) && age_l < 0.15) {return true;}
         }
 #elif defined(GALSF_FB_FIRE_RT_HIIHEATING)
-        if(P[i].Type == 4) {
+        if(is_star_cand) {
             const double age_l = evaluate_stellar_age_Gyr(i);
             if(std::isfinite(age_l) && age_l < 0.05) {return true;}
         }
+#endif
+#ifdef SINK_HII_HEATING
+        if(P[i].Type == 5) {return true;}
 #endif
 #ifdef SINK_PHOTONMOMENTUM
         if(P[i].Type == 5 && (double)P[i].Sink_Mdot > 0.0) {return true;}
@@ -4383,16 +4413,25 @@ static void cf_close_due_windows(void)
             double glob_ienv[2] = {-1.0, 0.0};
             MPI_Allreduce(loc_ienv, glob_ienv, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
             int loc_ic = 0;
+            int n_act_cur = 0;
+            for(int b = 0; b < TIMEBINS; b++) {
+                if(TimeBinActive[b]) {n_act_cur += TimeBinCount[b];}
+            }
             if(glob_ienv[0] >= 0.0) {
-                for(int j : ActiveParticleList) {
-                    if(j < 0 || j >= NumPart || !(P[j].Mass > 0.0)) {continue;}
-                    if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {continue;}
-                    if(P[j].Type != 0 && !density_isactive(j)) {continue;}
-                    double pj[3];
-                    cf_current_pos(j, pj);
-                    const double rj = cf_wrapped_dist(pj, xc1);
-                    const double hj_2x = 2.0 * std::max(0.0, (double)P[j].KernelRadius);
-                    if(rj <= glob_ienv[0] + std::max(hj_2x, glob_ienv[1])) {loc_ic = 1; break;}
+                /* ActiveParticleList still reflects the previous tick (preserved for dynamic tree update);
+                 * scan CURRENT-tick active bins directly via FirstInTimeBin/NextInTimeBin in O(N_active_cur)! */
+                for(int b = 0; b < TIMEBINS && !loc_ic; b++) {
+                    if(!TimeBinActive[b]) {continue;}
+                    for(int j = FirstInTimeBin[b]; j >= 0; j = NextInTimeBin[j]) {
+                        if(j >= NumPart || !(P[j].Mass > 0.0)) {continue;}
+                        if((size_t)j < pc.is_inflight.size() && pc.is_inflight[(size_t)j]) {continue;}
+                        if(P[j].Type != 0 && !density_isactive(j)) {continue;}
+                        double pj[3];
+                        cf_current_pos(j, pj);
+                        const double rj = cf_wrapped_dist(pj, xc1);
+                        const double hj_2x = 2.0 * std::max(0.0, (double)P[j].KernelRadius);
+                        if(rj <= glob_ienv[0] + std::max(hj_2x, glob_ienv[1])) {loc_ic = 1; break;}
+                    }
                 }
                 /* Also check inactive exterior gas cells in local spatial grid against interior members
                  * (native symmetric reach max(h_j, h_int)). Require strictly valid grid coverage (matching
@@ -4407,7 +4446,7 @@ static void cf_close_due_windows(void)
                     } else {
                         const double r_inact_chk = glob_ienv[0] + std::max(glob_ienv[1], g_cf_spatial_grid.h_gas_max_loc);
                         const int close_visit_cap = cf_allow_full_grid_rebuild()
-                                                        ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
+                                                        ? 0 : std::max(4096, 16 * n_act_cur);
                         bool close_trunc = false;
                         g_cf_spatial_grid.for_each_in_range_until(xc1, r_inact_chk, close_visit_cap, close_trunc, [&](int j) -> bool {
                             if(j < 0 || j >= NumPart || P[j].Type != 0 || !(P[j].Mass > 0.0)) {return true;}
@@ -4475,9 +4514,13 @@ static void cf_close_due_windows(void)
             MPI_Allreduce(&loc_h1_min, &glob_h1_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
             MPI_Allreduce(&loc_h1_max, &glob_h1_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
             if(!(glob_h1_min < 1.0e29)) {glob_h1_min = 0.0;}
+            int n_act_cur_g = 0;
+            for(int b = 0; b < TIMEBINS; b++) {
+                if(TimeBinActive[b]) {n_act_cur_g += TimeBinCount[b];}
+            }
             const double r_cert_close = 1.01 * glob_r1_env + 0.65 * pc.meta.r_cut;
             const int close_g_cap = cf_allow_full_grid_rebuild()
-                                  ? 0 : std::max(4096, 16 * (int)ActiveParticleList.size());
+                                  ? 0 : std::max(4096, 16 * n_act_cur_g);
             ext_grav_cert = cf_certify_exterior_gravity_bound(xc1_g, vc1_g, pc.meta.a_com, r_cert_close,
                                                               pc.open_n_members, pc.open_M_tot,
                                                               pc.meta.G_const, pc.open_dt_phys,

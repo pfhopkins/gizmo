@@ -10694,24 +10694,40 @@ void ml_superstep_before_discrete_event(int event_kind)
         for(int i : ActiveParticleList) {
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
             bool is_src = false;
-            if(event_kind == ML_SS_EVENT_MECH_FB)          {is_src = (P[i].Type == 4);}
+            if(event_kind == ML_SS_EVENT_MECH_FB) {
+#if defined(SINGLE_STAR_SINK_DYNAMICS)
+                if(P[i].Type == 0) {is_src = false;}
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+                else if(P[i].Type == 5) {is_src = (P[i].ProtoStellarStage == 5 || P[i].ProtoStellarStage == 6);}
+                else {is_src = (is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn) != 0);}
+#else
+                else {is_src = true;}
+#endif
+#else
+                is_src = (is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn) != 0);
+#endif
+            }
             else if(event_kind == ML_SS_EVENT_LOCAL_FB)    {
+                const bool is_star_cand = (is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn) != 0);
 #if defined(GALSF_FB_THERMAL) || defined(GALSF_RESOLVEDISM_RADPRESSURE) || \
     (defined(GALSF_FB_FIRE_RT_LOCALRP) && (defined(SINGLE_STAR_SINK_DYNAMICS) || (GALSF_FB_FIRE_STELLAREVOLUTION > 2)))
                 /* Native FIRE-3 local RP (radfb_rp_age_threshold_value() = 1e10 Gyr), thermal FB,
-                 * and resolved-ISM RP have no stellar age cutoff; check every active star by radius. */
-                is_src = (P[i].Type == 4);
+                 * and resolved-ISM RP have no stellar age cutoff; check every active stellar candidate by radius. */
+                is_src = is_star_cand;
 #elif defined(GALSF_FB_FIRE_RT_LOCALRP)
                 /* FIRE-2 local RP matches radfb_rp_age_threshold_value() = 0.15 Gyr (covers HII 0.05 Gyr too). */
-                if(P[i].Type == 4) {
+                if(is_star_cand) {
                     const double age_l = evaluate_stellar_age_Gyr(i);
                     is_src = (std::isfinite(age_l) && age_l < 0.15);
                 }
 #elif defined(GALSF_FB_FIRE_RT_HIIHEATING)
-                if(P[i].Type == 4) {
+                if(is_star_cand) {
                     const double age_l = evaluate_stellar_age_Gyr(i);
                     is_src = (std::isfinite(age_l) && age_l < 0.05);
                 }
+#endif
+#ifdef SINK_HII_HEATING
+                if(P[i].Type == 5) {is_src = true;}
 #endif
 #ifdef SINK_PHOTONMOMENTUM
                 if(P[i].Type == 5 && (double)P[i].Sink_Mdot > 0.0) {is_src = true;}

@@ -1089,29 +1089,33 @@ bool ml_op_rt_restore_restart_blob(const uint8_t *data, size_t len)
     if(ver != 1u || ring_sz != (uint32_t)MlOpRtCtx::HOLDOUT_RING_SZ || rec_w != exp_rec_w || next_tok == 0ULL) {
         return false;
     }
-    MlOpRtCtx::HoldoutSlot tmp_ring[MlOpRtCtx::HOLDOUT_RING_SZ];
-    for(uint32_t s = 0u; s < ring_sz; s++) {
-        uint64_t tok = 0ULL;
-        uint32_t cnt = 0u;
-        if(!pop_raw(&tok, sizeof(tok)) || !pop_raw(&cnt, sizeof(cnt))) {return false;}
-        if(cnt > (uint32_t)ML_RT_MAX_TEACH) {return false;}
-        tmp_ring[s].token = tok;
-        tmp_ring[s].cnt   = (int)cnt;
-        if(cnt > 0u) {
-            const size_t n_dbl = (size_t)cnt * (size_t)rec_w;
-            tmp_ring[s].recs.resize(n_dbl);
-            if(!pop_raw(tmp_ring[s].recs.data(), n_dbl * sizeof(double))) {return false;}
-            for(double v : tmp_ring[s].recs) {if(!std::isfinite(v)) {return false;}}
+    try {
+        MlOpRtCtx::HoldoutSlot tmp_ring[MlOpRtCtx::HOLDOUT_RING_SZ];
+        for(uint32_t s = 0u; s < ring_sz; s++) {
+            uint64_t tok = 0ULL;
+            uint32_t cnt = 0u;
+            if(!pop_raw(&tok, sizeof(tok)) || !pop_raw(&cnt, sizeof(cnt))) {return false;}
+            if(cnt > (uint32_t)ML_RT_MAX_TEACH) {return false;}
+            tmp_ring[s].token = tok;
+            tmp_ring[s].cnt   = (int)cnt;
+            if(cnt > 0u) {
+                const size_t n_dbl = (size_t)cnt * (size_t)rec_w;
+                tmp_ring[s].recs.resize(n_dbl);
+                if(!pop_raw(tmp_ring[s].recs.data(), n_dbl * sizeof(double))) {return false;}
+                for(double v : tmp_ring[s].recs) {if(!std::isfinite(v)) {return false;}}
+            }
         }
+        if(off != len) {return false;}
+        g_ml_rt_ctx.next_holdout_tok = next_tok;
+        g_ml_rt_ctx.verified_gen     = 0ULL; /* re-run exact held-out RMSE gate against persisted holdout rows */
+        g_ml_rt_ctx.rejected_gen     = rej_gen;
+        for(int s = 0; s < MlOpRtCtx::HOLDOUT_RING_SZ; s++) {
+            g_ml_rt_ctx.holdout_ring[s] = std::move(tmp_ring[s]);
+        }
+        return true;
+    } catch(...) {
+        return false;
     }
-    if(off != len) {return false;}
-    g_ml_rt_ctx.next_holdout_tok = next_tok;
-    g_ml_rt_ctx.verified_gen     = 0ULL; /* re-run exact held-out RMSE gate against persisted holdout rows */
-    g_ml_rt_ctx.rejected_gen     = rej_gen;
-    for(int s = 0; s < MlOpRtCtx::HOLDOUT_RING_SZ; s++) {
-        g_ml_rt_ctx.holdout_ring[s] = std::move(tmp_ring[s]);
-    }
-    return true;
 }
 
 void ml_op_rt_finalize(void)

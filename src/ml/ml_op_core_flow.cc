@@ -28,6 +28,7 @@
 #include "../hydro/hydro_structs.h"
 #include "../hydro/reconstruct_face_states.h"
 #include "../hydro/reimann.h"
+#include "../hydro/hydro_riemann_policy.h"
 #if (defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_MESHLESS_FINITE_VOLUME)) && \
     !defined(KERNEL_CRK_FACES) && !defined(EOS_ELASTIC) && !defined(HYDRO_REGULAR_GRID)
 #include "../hydro/compute_finitevol_faces_functions.h"
@@ -365,36 +366,19 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     if(vi_corr * vj_corr < 0.999) {use_1st_order = true;}
     const double ri_c_eff = ri_cell * vi_corr, Pi_c_eff = Pi_cell * vi_corr;
     const double rj_c_eff = rj_cell * vj_corr, Pj_c_eff = Pj_cell * vj_corr;
-    const double ri_f_eff = ri_f    * vi_corr, Pi_f_eff = Pi_f    * vi_corr;
-    const double rj_f_eff = rj_f    * vj_corr, Pj_f_eff = Pj_f    * vj_corr;
 #else
     (void)vi_corr; (void)vj_corr;
     const double ri_c_eff = ri_cell, Pi_c_eff = Pi_cell;
     const double rj_c_eff = rj_cell, Pj_c_eff = Pj_cell;
-    const double ri_f_eff = ri_f,    Pi_f_eff = Pi_f;
-    const double rj_f_eff = rj_f,    Pj_f_eff = Pj_f;
 #endif
     /* Exact native approach speed (hydro_core_meshless_functions.h:536-540):
      * max of radial vdotr2_phys and face-normal dv_n_cell approach speeds! */
     double v2_app = 0.0;
     if(vdotr2_phys < 0.0) {v2_app = vdotr2_phys * vdotr2_phys;}
     if(dv_n_cell   < 0.0) {const double vf2 = dv_n_cell * dv_n_cell; if(vf2 > v2_app) {v2_app = vf2;}}
-    /* Exact native press_tot_limiter using unscaled cell-centered state (hydro_core_meshless_functions.h:912-934) */
-    const double p_i_tot = Pi_cell + ri_cell * v2_app;
-    const double p_j_tot = Pj_cell + rj_cell * v2_app;
-    double press_tot_limiter = 1.1 * ((p_i_tot > p_j_tot) ? p_i_tot : p_j_tot);
-#if defined(EOS_GENERAL) || defined(HYDRO_MESHLESS_FINITE_VOLUME)
-    press_tot_limiter *= 2.0;
-#endif
-#if (SLOPE_LIMITER_TOLERANCE == 2)
-    press_tot_limiter *= 100.0;
-#endif
-    if(use_1st_order) {
-        const double p_max = (Pi_cell > Pj_cell) ? Pi_cell : Pj_cell;
-        const double p_ram = 2.0 * ((ri_cell > rj_cell) ? ri_cell : rj_cell) * v2_app;
-        if(p_max > press_tot_limiter) {press_tot_limiter = p_max;}
-        if(p_ram > press_tot_limiter) {press_tot_limiter = p_ram;}
-    }
+    /* Shared native press_tot_limiter & 3-stage Riemann retry policy (src/hydro/hydro_riemann_policy.h) */
+    const double press_tot_limiter = hydro_mfm_compute_press_tot_limiter(
+        Pi_cell, Pj_cell, ri_cell, rj_cell, v2_app, 0.0, 0.0, 1.0, use_1st_order ? 0 : 1);
     const Vec3<double> n_unit{nx, ny, nz};
     struct Input_vec_Riemann rv{};
     struct Riemann_outputs ro{};
@@ -415,30 +399,31 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
         rv.R.u = uj_f; rv.R.cs = csj_f;
 #endif
     }
-    Riemann_solver<false>(rv, &ro, n_unit, press_tot_limiter);
-    if((ro.P_M < 0.0) || isnan(ro.P_M) || (ro.P_M > 1.4 * press_tot_limiter)) {
-        /* Exact native 1st-order cell-centered retry reloading unscaled cell states (hydro_core_meshless_functions.h:948) */
-        rv = {}; ro = {};
-        rv.L.rho = ri_cell; rv.L.p = Pi_cell; rv.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
-        rv.R.rho = rj_cell; rv.R.p = Pj_cell; rv.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
+    const bool riemann_pos = hydro_mfm_riemann_solve_with_retries(
+        rv, &ro, press_tot_limiter,
+        [&](struct Input_vec_Riemann &v_in, struct Riemann_outputs *o_out, double ptl) {
+            *o_out = {};
+            Riemann_solver<false>(v_in, o_out, n_unit, ptl);
+        },
+        [&](struct Input_vec_Riemann &v_in) {
+            v_in = {};
+            v_in.L.rho = ri_cell; v_in.L.p = Pi_cell; v_in.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
+            v_in.R.rho = rj_cell; v_in.R.p = Pj_cell; v_in.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
 #ifdef EOS_GENERAL
-        rv.L.u = ui_cell; rv.L.cs = csi_cell;
-        rv.R.u = uj_cell; rv.R.cs = csj_cell;
+            v_in.L.u = ui_cell; v_in.L.cs = csi_cell;
+            v_in.R.u = uj_cell; v_in.R.cs = csj_cell;
 #endif
-        Riemann_solver<false>(rv, &ro, n_unit, 1.4 * press_tot_limiter);
-        if((ro.P_M < 0.0) || isnan(ro.P_M)) {
-            /* Exact native zero-velocity 2nd retry reloading unscaled cell states (hydro_core_meshless_functions.h:974) */
-            rv = {}; ro = {};
-            rv.L.rho = ri_cell; rv.L.p = Pi_cell; rv.L.v = Vec3<double>{0.0, 0.0, 0.0};
-            rv.R.rho = rj_cell; rv.R.p = Pj_cell; rv.R.v = Vec3<double>{0.0, 0.0, 0.0};
+        },
+        [&](struct Input_vec_Riemann &v_in) {
+            v_in = {};
+            v_in.L.rho = ri_cell; v_in.L.p = Pi_cell; v_in.L.v = Vec3<double>{0.0, 0.0, 0.0};
+            v_in.R.rho = rj_cell; v_in.R.p = Pj_cell; v_in.R.v = Vec3<double>{0.0, 0.0, 0.0};
 #ifdef EOS_GENERAL
-            rv.L.u = ui_cell; rv.L.cs = csi_cell;
-            rv.R.u = uj_cell; rv.R.cs = csj_cell;
+            v_in.L.u = ui_cell; v_in.L.cs = csi_cell;
+            v_in.R.u = uj_cell; v_in.R.cs = csj_cell;
 #endif
-            Riemann_solver<false>(rv, &ro, n_unit, 2.0 * press_tot_limiter);
-        }
-    }
-    if(!(ro.P_M > 0.0) || !isfinite(ro.P_M) || !isfinite(ro.Fluxes.p) ||
+        });
+    if(!riemann_pos || !(ro.P_M > 0.0) || !isfinite(ro.P_M) || !isfinite(ro.Fluxes.p) ||
        !isfinite(ro.Fluxes.v[0]) || !isfinite(ro.Fluxes.v[1]) || !isfinite(ro.Fluxes.v[2])) {
         return false;
     }
@@ -453,20 +438,14 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
 
 #if defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(HYDRO_DISABLE_ENTROPIC_FACE_SWITCH) && \
     (SLOPE_LIMITER_TOLERANCE < 2) && !defined(GENERAL_RELATIVITY)
-    /* Native MFM entropic face switch matching hydro_core_meshless_functions.h:1119-1180 bit-for-bit,
-     * including the native FaceClosureError (leak_vs_tol > 1) trigger!
+    /* Shared native MFM entropic face switch via src/hydro/hydro_riemann_policy.h!
      * Strictly symmetric trigger & strictly antisymmetric energy shift (dK + dU == 0 to machine precision). */
     {
         double eps_big = 0.5, eps_small = 1.0e-3;
-#if defined(FORCE_ENTROPIC_EOS_BELOW)
-        eps_small = (double)(FORCE_ENTROPIC_EOS_BELOW);
-#elif !defined(SELFGRAVITY_OFF)
-        eps_small = 1.0e-2; eps_big = 0.6;
-#endif
+        hydro_mfm_entropic_eps_bounds(eps_big, eps_small);
         const double cmin_cell = (csi_cell < csj_cell) ? csi_cell : csj_cell;
         const double SM_over_ceff = (cmin_cell > 1.0e-30) ? (fabs((double)ro.S_M) / cmin_cell) : 1.0e30;
         if((SM_over_ceff < eps_big) || (leak_vs_tol > 1.0)) {
-            int use_ent = 1;
             const double facenorm_pm = (double)ro.P_M * A_mag;
             const double PdV_fac     = (double)ro.P_M * vdotr2_phys;
             const double PdV_i       = dwkV2_i * PdV_fac;
@@ -478,23 +457,9 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
             const double cnum_crit2  = cnum_danger * cnum_danger;
             const double th_i        = Pi_cell / ml_cf_fmax(1.0e-30, ri_cell);
             const double th_j        = Pj_cell / ml_cf_fmax(1.0e-30, rj_cell);
-            const double eps_th      = 1.001;
-            const double half_pm_dv  = 0.5 * facenorm_pm * dv_n_cell;
-            if(SM_over_ceff > eps_small && cnum2_pair < cnum_crit2) {
-                const double dtoj_old = -du_old_rel - half_pm_dv;
-                const double dtoj_new = -du_new_rel - half_pm_dv;
-                const double dtoi_old =  du_old_rel - half_pm_dv;
-                const double dtoi_new =  du_new_rel - half_pm_dv;
-                if(th_i > eps_th * th_j) {
-                    if(dtoj_old > 0.0 || (dtoj_old < 0.0 && dtoj_old > dtoj_new)) {use_ent = 0;}
-                } else if(eps_th * th_i < th_j) {
-                    if(dtoi_old > 0.0 || (dtoi_old < 0.0 && dtoi_old > dtoi_new)) {use_ent = 0;}
-                } else {
-                    if(dtoj_old < 0.0 && dtoj_old > dtoj_new) {use_ent = 0;}
-                    if(dtoi_old < 0.0 && dtoi_old > dtoi_new) {use_ent = 0;}
-                }
-            }
-            if(cnum2_pair >= cnum_crit2) {use_ent = 1;}
+            const int use_ent = hydro_mfm_entropic_face_switch_decide(
+                SM_over_ceff, eps_small, cnum2_pair, cnum_crit2, th_i, th_j,
+                du_old_rel, du_new_rel, facenorm_pm, 0.5 * dv_n_cell, -0.5 * dv_n_cell, 1);
             if(use_ent) {
                 du_out += (du_new_rel - du_old_rel) * inv_m;
             }

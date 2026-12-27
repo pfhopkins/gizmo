@@ -1613,7 +1613,7 @@ hydro/cellcorrections_loop.o: hydro/cellcorrections_loop.cc $(INCL) $(CONFIG) co
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/gradients_loop.o: hydro/gradients_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-hydro/hydro_force_loop.o: hydro/hydro_force_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
+hydro/hydro_force_loop.o: hydro/hydro_force_loop.cc hydro/hydro_riemann_policy.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/ags_force_loop.o: gravity/ags_force_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
@@ -1699,7 +1699,7 @@ ml/ml_boundary_ledger.o: ml/ml_boundary_ledger.cc ml/ml_boundary_ledger.h $(INCL
 	$(CXX) $(CFLAGS) -c $< -o $@
 ml/ml_op_orbital_disk.o: ml/ml_op_orbital_disk.cc ml/ml_op_orbital_disk.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-ml/ml_op_core_flow.o: ml/ml_op_core_flow.cc ml/ml_op_core_flow.h hydro/reimann.h hydro/reconstruct_face_states.h hydro/compute_finitevol_faces_functions.h $(INCL) $(CONFIG) compile_time_info.cc
+ml/ml_op_core_flow.o: ml/ml_op_core_flow.cc ml/ml_op_core_flow.h hydro/reimann.h hydro/reconstruct_face_states.h hydro/compute_finitevol_faces_functions.h hydro/hydro_riemann_policy.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_superstep.o: ml/ml_superstep.cc ml/ml_op_orbital_disk.h ml/ml_op_core_flow.h ml/ml_superstep_multipocket.h ml/ml_superstep_mp.h ml/ml_state_registry.h ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

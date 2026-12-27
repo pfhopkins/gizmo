@@ -2055,7 +2055,12 @@ bool ml_deploy_rebind_after_restart(MPI_Comm comm, uint64_t current_topo_epoch, 
         return false;
     }
     if(has_b_mn != 0) {
-        int b_ok_loc = g_restart_load_blob_fn(g_staged_gmld.blob.data(), g_staged_gmld.blob.size(), g_restart_blob_ctx) ? 1 : 0;
+        int b_ok_loc = 0;
+        try {
+            b_ok_loc = g_restart_load_blob_fn(g_staged_gmld.blob.data(), g_staged_gmld.blob.size(), g_restart_blob_ctx) ? 1 : 0;
+        } catch(...) {
+            b_ok_loc = 0;
+        }
         int b_ok_all = 0;
         MPI_Allreduce(&b_ok_loc, &b_ok_all, 1, MPI_INT, MPI_LAND, comm);
         if(!b_ok_all) {

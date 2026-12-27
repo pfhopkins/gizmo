@@ -22,6 +22,7 @@
 
 #include "hydro_pair_types.h"
 #include "compute_finitevol_faces_functions.h"
+#include "hydro_riemann_policy.h"
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
 #include "../sidm/cbe_integrator_flux_functions.h"
 #endif
@@ -909,32 +910,21 @@ void hydro_core_meshless_compute_pair(
     if(v_check >= v_lim) {press_tot_limiter = 0.;} /* forces the first-order reconstruction */
     (void)v2_approach;
 #else
-    double press_i_tot = Pressure_i + local.Density * v2_approach;
-    double press_j_tot = Pressure_j + CellP[j].Density * v2_approach;
+    const double mag_p_i_lim =
 #ifdef MAGNETIC
-    press_i_tot += 0.5 * kernel.b2_i * fac_magnetic_pressure;
-    press_j_tot += 0.5 * kernel.b2_j * fac_magnetic_pressure;
-#endif
-    double press_tot_limiter;
-#ifdef MAGNETIC
-    press_tot_limiter = 2.0 * 1.1 * All.cf_a3inv * (press_i_tot + press_j_tot);
+        0.5 * kernel.b2_i * fac_magnetic_pressure;
 #else
-    press_tot_limiter = 1.1 * All.cf_a3inv * DMAX(press_i_tot, press_j_tot);
+        0.0;
 #endif
-#if defined(EOS_GENERAL) || defined(HYDRO_MESHLESS_FINITE_VOLUME)
-    press_tot_limiter *= 2.0;
+    const double mag_p_j_lim =
+#ifdef MAGNETIC
+        0.5 * kernel.b2_j * fac_magnetic_pressure;
+#else
+        0.0;
 #endif
-#if (SLOPE_LIMITER_TOLERANCE == 2)
-    press_tot_limiter *= 100.0;
-#endif
-    if(recon_mode == 0) {
-        press_tot_limiter = DMAX(press_tot_limiter,
-                                 DMAX(DMAX(Pressure_i, Pressure_j),
-                                      2. * DMAX(local.Density, CellP[j].Density) * v2_approach));
-    }
-#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
-    press_tot_limiter = 1.e10 * (press_tot_limiter + 1.);
-#endif
+    double press_tot_limiter = hydro_mfm_compute_press_tot_limiter(
+        Pressure_i, Pressure_j, local.Density, CellP[j].Density,
+        v2_approach, mag_p_i_lim, mag_p_j_lim, All.cf_a3inv, recon_mode);
 #endif /* GENERAL_RELATIVITY */
 
 #ifdef GENERAL_RELATIVITY
@@ -944,83 +934,83 @@ void hydro_core_meshless_compute_pair(
 #else
 #define HYDRO_CORE_RIEMANN_SOLVER(ptl) Riemann_solver<false>(Riemann_vec, &Riemann_out, n_unit, (ptl))
 #endif
-    HYDRO_CORE_RIEMANN_SOLVER(press_tot_limiter);
-    if((Riemann_out.P_M < 0) || (isnan(Riemann_out.P_M)) || (Riemann_out.P_M > 1.4 * press_tot_limiter))
-    {
-        /* retry with linear reconstruction */
-        Riemann_vec.R.p = Pressure_i; Riemann_vec.L.p = Pressure_j;
+    const bool riemann_ok_pol = hydro_mfm_riemann_solve_with_retries(
+        Riemann_vec, &Riemann_out, press_tot_limiter,
+        [&](struct Input_vec_Riemann & /*rv*/, struct Riemann_outputs * /*ro*/, double ptl) {
+            HYDRO_CORE_RIEMANN_SOLVER(ptl);
+        },
+        [&](struct Input_vec_Riemann &rv) {
+            /* retry with linear reconstruction */
+            rv.R.p = Pressure_i; rv.L.p = Pressure_j;
 #ifdef GENERAL_RELATIVITY
-        Riemann_vec.R.rho = rho_i; Riemann_vec.L.rho = rho_j;
-        Riemann_vec.R.v = local.FourVelocity; Riemann_vec.L.v = grj.FourVelocity_j;
-        WfaceL = sqrt(1 + Riemann_vec.gr.gamma.quad(Riemann_vec.L.v)); WfaceR = sqrt(1 + Riemann_vec.gr.gamma.quad(Riemann_vec.R.v));
-        Riemann_vec.L.v /= WfaceL; Riemann_vec.R.v /= WfaceR;
+            rv.R.rho = rho_i; rv.L.rho = rho_j;
+            rv.R.v = local.FourVelocity; rv.L.v = grj.FourVelocity_j;
+            WfaceL = sqrt(1 + rv.gr.gamma.quad(rv.L.v)); WfaceR = sqrt(1 + rv.gr.gamma.quad(rv.R.v));
+            rv.L.v /= WfaceL; rv.R.v /= WfaceR;
 #else
-        Riemann_vec.R.rho = local.Density; Riemann_vec.L.rho = CellP[j].Density;
-        Riemann_vec.R.v = local.Vel - v_frame; Riemann_vec.L.v = VelPred_j - v_frame;
+            rv.R.rho = local.Density; rv.L.rho = CellP[j].Density;
+            rv.R.v = local.Vel - v_frame; rv.L.v = VelPred_j - v_frame;
 #endif
 #ifdef MAGNETIC
-        Riemann_vec.R.B = local.BPred; Riemann_vec.L.B = BPred_j;
+            rv.R.B = local.BPred; rv.L.B = BPred_j;
 #ifdef MHD_MODIFIED_GRADIENT
-        if(mg_face_Bn_set) {mg_set_common_face_normal(Riemann_vec, n_unit, mg_face_Bn);}
+            if(mg_face_Bn_set) {mg_set_common_face_normal(rv, n_unit, mg_face_Bn);}
 #endif
 #ifdef DIVBCLEANING_DEDNER
-        Riemann_vec.R.phi = local.PhiPred; Riemann_vec.L.phi = PhiPred_j;
+            rv.R.phi = local.PhiPred; rv.L.phi = PhiPred_j;
 #endif
 #endif
 #ifdef EOS_GENERAL
-        Riemann_vec.R.u = local.InternalEnergyPred; Riemann_vec.L.u = CellP[j].InternalEnergyPred;
-        Riemann_vec.R.cs = kernel.sound_i; Riemann_vec.L.cs = kernel.sound_j;
+            rv.R.u = local.InternalEnergyPred; rv.L.u = CellP[j].InternalEnergyPred;
+            rv.R.cs = kernel.sound_i; rv.L.cs = kernel.sound_j;
 #endif
-        HYDRO_CORE_RIEMANN_SOLVER(1.4 * press_tot_limiter);
-        if((Riemann_out.P_M < 0) || (isnan(Riemann_out.P_M)))
-        {
+        },
+        [&](struct Input_vec_Riemann &rv) {
             /* zero-velocity fallback */
-            Riemann_vec.R.p = Pressure_i; Riemann_vec.L.p = Pressure_j;
+            rv.R.p = Pressure_i; rv.L.p = Pressure_j;
 #ifdef GENERAL_RELATIVITY
-            Riemann_vec.R.rho = rho_i; Riemann_vec.L.rho = rho_j;
-            Riemann_vec.R.v = Riemann_vec.v_frame; Riemann_vec.L.v = Riemann_vec.v_frame;
+            rv.R.rho = rho_i; rv.L.rho = rho_j;
+            rv.R.v = rv.v_frame; rv.L.v = rv.v_frame;
 #else
-            Riemann_vec.R.rho = local.Density; Riemann_vec.L.rho = CellP[j].Density;
-            Riemann_vec.R.v = {}; Riemann_vec.L.v = {};
+            rv.R.rho = local.Density; rv.L.rho = CellP[j].Density;
+            rv.R.v = {}; rv.L.v = {};
 #endif
 #ifdef MAGNETIC
-            Riemann_vec.R.B = local.BPred; Riemann_vec.L.B = BPred_j;
+            rv.R.B = local.BPred; rv.L.B = BPred_j;
 #ifdef MHD_MODIFIED_GRADIENT
-            if(mg_face_Bn_set) {mg_set_common_face_normal(Riemann_vec, n_unit, mg_face_Bn);}
+            if(mg_face_Bn_set) {mg_set_common_face_normal(rv, n_unit, mg_face_Bn);}
 #endif
 #ifdef DIVBCLEANING_DEDNER
-            Riemann_vec.R.phi = local.PhiPred; Riemann_vec.L.phi = PhiPred_j;
+            rv.R.phi = local.PhiPred; rv.L.phi = PhiPred_j;
 #endif
 #endif
 #ifdef EOS_GENERAL
-            Riemann_vec.R.u = local.InternalEnergyPred; Riemann_vec.L.u = CellP[j].InternalEnergyPred;
-            Riemann_vec.R.cs = kernel.sound_i; Riemann_vec.L.cs = kernel.sound_j;
+            rv.R.u = local.InternalEnergyPred; rv.L.u = CellP[j].InternalEnergyPred;
+            rv.R.cs = kernel.sound_i; rv.L.cs = kernel.sound_j;
 #endif
-            HYDRO_CORE_RIEMANN_SOLVER(2.0 * press_tot_limiter);
-            if((Riemann_out.P_M < 0) || (isnan(Riemann_out.P_M)))
-            {
+        });
+    if(!riemann_ok_pol)
+    {
 #if defined(MAGNETIC) && defined(DIVBCLEANING_DEDNER)
-                printf("Riemann Solver Failed to Find Positive Pressure!: Pmax=%g PL/M/R=%g/%g/%g Mi/j=%g/%g rhoL/R=%g/%g H_ij=%g/%g vL=%g/%g/%g vR=%g/%g/%g n_unit=%g/%g/%g BL=%g/%g/%g BR=%g/%g/%g phiL/R=%g/%g \n",
-                       press_tot_limiter, Riemann_vec.L.p, Riemann_out.P_M, Riemann_vec.R.p,
-                       local.Mass, P[j].Mass, Riemann_vec.L.rho, Riemann_vec.R.rho,
-                       local.KernelRadius, P[j].KernelRadius,
-                       local.Vel[0] - v_frame[0], local.Vel[1] - v_frame[1], local.Vel[2] - v_frame[2],
-                       VelPred_j[0] - v_frame[0], VelPred_j[1] - v_frame[1], VelPred_j[2] - v_frame[2],
-                       n_unit[0], n_unit[1], n_unit[2],
-                       Riemann_vec.L.B[0], Riemann_vec.L.B[1], Riemann_vec.L.B[2],
-                       Riemann_vec.R.B[0], Riemann_vec.R.B[1], Riemann_vec.R.B[2],
-                       Riemann_vec.L.phi, Riemann_vec.R.phi);
+        printf("Riemann Solver Failed to Find Positive Pressure!: Pmax=%g PL/M/R=%g/%g/%g Mi/j=%g/%g rhoL/R=%g/%g H_ij=%g/%g vL=%g/%g/%g vR=%g/%g/%g n_unit=%g/%g/%g BL=%g/%g/%g BR=%g/%g/%g phiL/R=%g/%g \n",
+               press_tot_limiter, Riemann_vec.L.p, Riemann_out.P_M, Riemann_vec.R.p,
+               local.Mass, P[j].Mass, Riemann_vec.L.rho, Riemann_vec.R.rho,
+               local.KernelRadius, P[j].KernelRadius,
+               local.Vel[0] - v_frame[0], local.Vel[1] - v_frame[1], local.Vel[2] - v_frame[2],
+               VelPred_j[0] - v_frame[0], VelPred_j[1] - v_frame[1], VelPred_j[2] - v_frame[2],
+               n_unit[0], n_unit[1], n_unit[2],
+               Riemann_vec.L.B[0], Riemann_vec.L.B[1], Riemann_vec.L.B[2],
+               Riemann_vec.R.B[0], Riemann_vec.R.B[1], Riemann_vec.R.B[2],
+               Riemann_vec.L.phi, Riemann_vec.R.phi);
 #else
-                printf("Riemann Solver Failed to Find Positive Pressure!: Pmax=%g PL/M/R=%g/%g/%g Mi/j=%g/%g rhoL/R=%g/%g vL=%g/%g/%g vR=%g/%g/%g n_unit=%g/%g/%g \n",
-                       press_tot_limiter, Riemann_vec.L.p, Riemann_out.P_M, Riemann_vec.R.p,
-                       local.Mass, P[j].Mass, Riemann_vec.L.rho, Riemann_vec.R.rho,
-                       Riemann_vec.L.v[0], Riemann_vec.L.v[1], Riemann_vec.L.v[2],
-                       Riemann_vec.R.v[0], Riemann_vec.R.v[1], Riemann_vec.R.v[2],
-                       n_unit[0], n_unit[1], n_unit[2]);
+        printf("Riemann Solver Failed to Find Positive Pressure!: Pmax=%g PL/M/R=%g/%g/%g Mi/j=%g/%g rhoL/R=%g/%g vL=%g/%g/%g vR=%g/%g/%g n_unit=%g/%g/%g \n",
+               press_tot_limiter, Riemann_vec.L.p, Riemann_out.P_M, Riemann_vec.R.p,
+               local.Mass, P[j].Mass, Riemann_vec.L.rho, Riemann_vec.R.rho,
+               Riemann_vec.L.v[0], Riemann_vec.L.v[1], Riemann_vec.L.v[2],
+               Riemann_vec.R.v[0], Riemann_vec.R.v[1], Riemann_vec.R.v[2],
+               n_unit[0], n_unit[1], n_unit[2]);
 #endif
-                endrun(1234);
-            }
-        }
+        endrun(1234);
     }
 
 #undef HYDRO_CORE_RIEMANN_SOLVER
@@ -1141,7 +1131,6 @@ void hydro_core_meshless_compute_pair(
             double du_old = facenorm_pm * (Riemann_out.S_M + face_area_dot_vel);
             double du_new = 0.5 * (PdV_i - PdV_j + facenorm_pm * (face_vel_i + face_vel_j));
             double cnum2 = CellP[j].ConditionNumber * CellP[j].ConditionNumber;
-            double epsilon_threshold_entropic_eos_ratio = 1.001;
             double thermal_order_i = Pressure_i / local.Density, thermal_order_j = Pressure_j / CellP[j].Density;
 #if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
             if(face_thermal_order == 1) {thermal_order_i = local.InternalEnergyPred; thermal_order_j = CellP[j].InternalEnergyPred;}
@@ -1153,25 +1142,10 @@ void hydro_core_meshless_compute_pair(
                 if(!(thermal_order_i > 0 && thermal_order_j > 0 && isfinite(thermal_order_i) && isfinite(thermal_order_j))) {use_entropic_energy_equation = 0;}
             }
 #endif
-            if(use_entropic_energy_equation && SM_over_ceff > epsilon_entropic_eos_small && cnum2 < cnumcrit2)
-            {
-                if(thermal_order_i > epsilon_threshold_entropic_eos_ratio * thermal_order_j)
-                {
-                    double dtoj = -du_old + facenorm_pm * face_vel_j;
-                    if(dtoj > 0) { use_entropic_energy_equation = 0; }
-                    else { if(dtoj < 0) { if(dtoj > -du_new + facenorm_pm * face_vel_j) { use_entropic_energy_equation = 0; } } }
-                } else if(epsilon_threshold_entropic_eos_ratio * thermal_order_i < thermal_order_j) {
-                    double dtoi = +du_old - facenorm_pm * face_vel_i;
-                    if(dtoi > 0) { use_entropic_energy_equation = 0; }
-                    else { if(dtoi < 0) { if(dtoi > +du_new - facenorm_pm * face_vel_i) { use_entropic_energy_equation = 0; } } }
-                } else {
-                    double dtoj = -du_old + facenorm_pm * face_vel_j;
-                    double dtoi = +du_old - facenorm_pm * face_vel_i;
-                    if(dtoj < 0) { if(dtoj > -du_new + facenorm_pm * face_vel_j) { use_entropic_energy_equation = 0; } }
-                    if(dtoi < 0) { if(dtoi > +du_new - facenorm_pm * face_vel_i) { use_entropic_energy_equation = 0; } }
-                }
-            }
-            if(cnum2 >= cnumcrit2) { use_entropic_energy_equation = 1; }
+            use_entropic_energy_equation = hydro_mfm_entropic_face_switch_decide(
+                SM_over_ceff, epsilon_entropic_eos_small, cnum2, cnumcrit2,
+                thermal_order_i, thermal_order_j, du_old, du_new,
+                facenorm_pm, face_vel_i, face_vel_j, use_entropic_energy_equation);
             if(use_entropic_energy_equation) { Fluxes.p += du_new - du_old; }
         }
     }
