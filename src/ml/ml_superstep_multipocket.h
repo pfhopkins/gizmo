@@ -3101,8 +3101,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             pm.a_com[d] = glob_m[7 + d] / glob_m[0];
         }
 
-        std::vector<MlCfMemberState> loc_states(loc_idx.size());
-        std::vector<MlParticleKey>   loc_keys(loc_idx.size());
+        std::vector<MlCfMemberState> loc_states;
+        std::vector<MlParticleKey>   loc_keys;
+        int st_alloc_loc = 1, st_alloc_all = 0;
+        try {
+            loc_states.resize(loc_idx.size());
+            loc_keys.resize(loc_idx.size());
+        } catch(...) {st_alloc_loc = 0;}
+        MPI_Allreduce(&st_alloc_loc, &st_alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!st_alloc_all) {continue;}
         for(size_t k = 0; k < loc_idx.size(); k++) {
             cf_build_member_state(loc_idx[k], act_bin_by_p, loc_states[k]);
             loc_keys[k] = loc_states[k].key;
@@ -4343,6 +4350,12 @@ static void cf_close_due_windows(void)
             else if(cf_poll_is_fatal(po) || po != ML_DEPLOY_POLL_ROLLED_BACK) {
                 cf_fatal_recovery_stop("ml_superstep:cf_close_mode1", "ml_superstep core-flow: fatal Engine 2 close");
             } else {
+                if(glob_ext_grav_bad != 0) {
+                    /* Mode 2 elapsed recovery freezes opening exterior gravity and therefore CANNOT
+                     * replay an unpredicted mid-window exterior gravity perturbation: fail closed! */
+                    cf_fatal_recovery_stop("ml_superstep:cf_close_ext_grav_veto",
+                                           "ml_superstep core-flow: unmodeled mid-window exterior gravity perturbation exceeded closing bound");
+                }
                 did_rec = cf_complete_elapsed_recovery_or_stop(
                     pc, "ml_superstep:cf_close_m1_recover", /*arm_closing=*/true, /*arm_cooling=*/true,
                     /*refresh_active_list=*/true, /*force_bndry_reconcile=*/(glob_int_contact != 0));
@@ -4361,6 +4374,10 @@ static void cf_close_due_windows(void)
                 MPI_Allreduce(&r_loc, &r_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
                 if(!r_all) {
                     cf_fatal_recovery_stop("ml_superstep:cf_close_cls", "ml_superstep core-flow: fatal classical close restore");
+                }
+                if(glob_ext_grav_bad != 0) {
+                    cf_fatal_recovery_stop("ml_superstep:cf_close_ext_grav_veto",
+                                           "ml_superstep core-flow: unmodeled mid-window exterior gravity perturbation exceeded closing bound");
                 }
                 did_rec = cf_complete_elapsed_recovery_or_stop(
                     pc, "ml_superstep:cf_close_cls_recover", /*arm_closing=*/true, /*arm_cooling=*/true,

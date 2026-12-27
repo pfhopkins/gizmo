@@ -335,6 +335,7 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
                                                     double csi_f, double csj_f,
                                                     double vdotr2_phys, double dwkV2_i, double dwkV2_j,
                                                     double cnum_i, double cnum_j, double leak_vs_tol,
+                                                    double vi_corr, double vj_corr,
                                                     double &ax_out, double &ay_out, double &az_out,
                                                     double &du_out, double &dlnr_out)
 {
@@ -350,18 +351,34 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
 
 #ifdef ML_CF_USE_NATIVE_RIEMANN
     (void)csi_f; (void)csj_f;
+    bool use_1st_order = (leak_vs_tol > 1.0);
+#if defined(GALSF) || defined(COOLING)
+    if(fabs(vdotr2_phys) * UNIT_VEL_IN_KMS > 1000.0) {use_1st_order = true;}
+#endif
+#if defined(HYDRO_FACE_VOLUME_RECONSTRUCTION_CORRECTION)
+    if(vi_corr * vj_corr < 0.999) {use_1st_order = true;}
+    const double ri_c_eff = ri_cell * vi_corr, Pi_c_eff = Pi_cell * vi_corr;
+    const double rj_c_eff = rj_cell * vj_corr, Pj_c_eff = Pj_cell * vj_corr;
+    const double ri_f_eff = ri_f    * vi_corr, Pi_f_eff = Pi_f    * vi_corr;
+    const double rj_f_eff = rj_f    * vj_corr, Pj_f_eff = Pj_f    * vj_corr;
+#else
+    (void)vi_corr; (void)vj_corr;
+    const double ri_c_eff = ri_cell, Pi_c_eff = Pi_cell;
+    const double rj_c_eff = rj_cell, Pj_c_eff = Pj_cell;
+    const double ri_f_eff = ri_f,    Pi_f_eff = Pi_f;
+    const double rj_f_eff = rj_f,    Pj_f_eff = Pj_f;
+#endif
     const double v_app = (dv_n_cell < 0.0) ? (-dv_n_cell) : 0.0;
     const double v2_app = v_app * v_app;
-    const double p_i_tot = Pi_cell + ri_cell * v2_app;
-    const double p_j_tot = Pj_cell + rj_cell * v2_app;
+    const double p_i_tot = Pi_c_eff + ri_c_eff * v2_app;
+    const double p_j_tot = Pj_c_eff + rj_c_eff * v2_app;
     double press_tot_limiter = 1.1 * ((p_i_tot > p_j_tot) ? p_i_tot : p_j_tot);
 #if (SLOPE_LIMITER_TOLERANCE == 2)
     press_tot_limiter *= 100.0;
 #endif
-    const bool use_1st_order = (leak_vs_tol > 1.0);
     if(use_1st_order) {
-        const double p_max = (Pi_cell > Pj_cell) ? Pi_cell : Pj_cell;
-        const double p_ram = 2.0 * ((ri_cell > rj_cell) ? ri_cell : rj_cell) * v2_app;
+        const double p_max = (Pi_c_eff > Pj_c_eff) ? Pi_c_eff : Pj_c_eff;
+        const double p_ram = 2.0 * ((ri_c_eff > rj_c_eff) ? ri_c_eff : rj_c_eff) * v2_app;
         if(p_max > press_tot_limiter) {press_tot_limiter = p_max;}
         if(p_ram > press_tot_limiter) {press_tot_limiter = p_ram;}
     }
@@ -369,24 +386,24 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
     struct Input_vec_Riemann rv{};
     struct Riemann_outputs ro{};
     if(use_1st_order) {
-        rv.L.rho = ri_cell; rv.L.p = Pi_cell; rv.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
-        rv.R.rho = rj_cell; rv.R.p = Pj_cell; rv.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
+        rv.L.rho = ri_c_eff; rv.L.p = Pi_c_eff; rv.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
+        rv.R.rho = rj_c_eff; rv.R.p = Pj_c_eff; rv.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
     } else {
-        rv.L.rho = ri_f; rv.L.p = Pi_f; rv.L.v = Vec3<double>{vL_rel_x, vL_rel_y, vL_rel_z};
-        rv.R.rho = rj_f; rv.R.p = Pj_f; rv.R.v = Vec3<double>{vR_rel_x, vR_rel_y, vR_rel_z};
+        rv.L.rho = ri_f_eff; rv.L.p = Pi_f_eff; rv.L.v = Vec3<double>{vL_rel_x, vL_rel_y, vL_rel_z};
+        rv.R.rho = rj_f_eff; rv.R.p = Pj_f_eff; rv.R.v = Vec3<double>{vR_rel_x, vR_rel_y, vR_rel_z};
     }
     Riemann_solver<false>(rv, &ro, n_unit, press_tot_limiter);
     if((ro.P_M < 0.0) || isnan(ro.P_M) || (ro.P_M > 1.4 * press_tot_limiter)) {
         /* Exact native 1st-order cell-centered retry matching hydro_core_meshless_functions.h:946 */
         rv = {}; ro = {};
-        rv.L.rho = ri_cell; rv.L.p = Pi_cell; rv.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
-        rv.R.rho = rj_cell; rv.R.p = Pj_cell; rv.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
+        rv.L.rho = ri_c_eff; rv.L.p = Pi_c_eff; rv.L.v = Vec3<double>{-0.5*dv_cell_x, -0.5*dv_cell_y, -0.5*dv_cell_z};
+        rv.R.rho = rj_c_eff; rv.R.p = Pj_c_eff; rv.R.v = Vec3<double>{ 0.5*dv_cell_x,  0.5*dv_cell_y,  0.5*dv_cell_z};
         Riemann_solver<false>(rv, &ro, n_unit, 1.4 * press_tot_limiter);
         if((ro.P_M < 0.0) || isnan(ro.P_M)) {
             /* Exact native zero-velocity 2nd retry matching hydro_core_meshless_functions.h:974 */
             rv = {}; ro = {};
-            rv.L.rho = ri_cell; rv.L.p = Pi_cell; rv.L.v = Vec3<double>{0.0, 0.0, 0.0};
-            rv.R.rho = rj_cell; rv.R.p = Pj_cell; rv.R.v = Vec3<double>{0.0, 0.0, 0.0};
+            rv.L.rho = ri_c_eff; rv.L.p = Pi_c_eff; rv.L.v = Vec3<double>{0.0, 0.0, 0.0};
+            rv.R.rho = rj_c_eff; rv.R.p = Pj_c_eff; rv.R.v = Vec3<double>{0.0, 0.0, 0.0};
             Riemann_solver<false>(rv, &ro, n_unit, 2.0 * press_tot_limiter);
         }
     }
@@ -464,6 +481,7 @@ KOKKOS_INLINE_FUNCTION bool ml_cf_mfm_hllc_pair_dev(double Ax, double Ay, double
 #else
     (void)rj_cell; (void)Pi_cell; (void)Pj_cell; (void)csi_cell; (void)csj_cell;
     (void)vdotr2_phys; (void)dwkV2_i; (void)dwkV2_j; (void)cnum_i; (void)cnum_j; (void)leak_vs_tol;
+    (void)vi_corr; (void)vj_corr;
     /* Standalone/non-gas fallback: exact HLLC Riemann solver */
     const double vL = vL_rel_x * nx + vL_rel_y * ny + vL_rel_z * nz;
     const double vR = vR_rel_x * nx + vR_rel_y * ny + vR_rel_z * nz;
@@ -1326,15 +1344,18 @@ static bool ml_cf_gather_members_sorted(MPI_Comm comm,
  * Uses TeamPolicy + MPI row-sharding across comm ranks and exact MFM Gauss-divergence telescoping for
  * external boundary hydro momentum & energy flux (zero MFM-vs-SPH interior subtraction). */
 ML_CF_NOINLINE
-static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
+static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                             const std::vector<MlCfMemberState> &all_mem,
                                             const MlCfPocketMeta &meta, double dt_w,
                                             double dt_min_loc, int sub_mult = 1)
 {
     const int n_all = (int)all_mem.size();
-    if(n_all <= 0) {return;}
+    if(n_all <= 0) {return false;}
 #ifndef GIZMO_ML_STANDALONE_TEST
     GIZMO_GPU_ENSURE_ALL_FRESH();
+    const double cfl_fac = (All.CourantFac > 0.0 && All.CourantFac <= 0.5) ? (double)All.CourantFac : 0.2;
+#else
+    const double cfl_fac = 0.2;
 #endif
     const int sub_mult_eff = (sub_mult < 1) ? 1 : sub_mult;
     /* Sub-step count scaled to local dynamical/Courant time from SSOT ML_CF_MAX_JUMP_BINS:
@@ -1347,11 +1368,17 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
         auto d_out_fail = ws.d_out;
         Kokkos::parallel_for("ml_cf_kdk_fail", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
             KOKKOS_LAMBDA(const int i) {MlCfMemberOut o{}; o.ok = 0; d_out_fail(i) = o;});
-        return;
+        return false;
     }
     int n_sub = (int)req_sub_base;
     if(n_sub < 4) {n_sub = 4;}
     n_sub *= sub_mult_eff;
+    if(n_sub > ML_CF_MAX_KDK_REF_SUB) {
+        auto d_out_fail = ws.d_out;
+        Kokkos::parallel_for("ml_cf_kdk_fail", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+            KOKKOS_LAMBDA(const int i) {MlCfMemberOut o{}; o.ok = 0; d_out_fail(i) = o;});
+        return false;
+    }
     const double hdt = dt_w / (double)n_sub;
 
     int my_rank = 0, n_ranks = 1;
@@ -1742,7 +1769,10 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                     const double dwk_i = (r < hi_sup) ? (ml_cf_kernel_dWdr_over_r_dev(r, hi_sup) * r) : 0.0;
                                     const double dwk_j = (r < hj_sup) ? (ml_cf_kernel_dWdr_over_r_dev(r, hj_sup) * r) : 0.0;
                                     const double cnum_j = d_mfm_B(j, 6);
+                                    const double psize_i = cbrt(ml_cf_fmax(1.0e-30, Vi));
+                                    const double psize_j = cbrt(ml_cf_fmax(1.0e-30, Vj));
                                     double Ax = 0.0, Ay = 0.0, Az = 0.0;
+                                    double vi_corr = 1.0, vj_corr = 1.0;
 #ifdef ML_CF_USE_NATIVE_FACES
                                     /* Exact shared native GIZMO MFM face construction via compute_finitevol_faces_functions.h! */
                                     struct CfFaceCell {
@@ -1769,11 +1799,9 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                     ck_f.wk_j  = (r < hj_sup) ? ml_cf_kernel_W_dev(r, hj_sup) : 0.0;
                                     ck_f.dwk_i = dwk_i;
                                     ck_f.dwk_j = dwk_j;
-                                    const double psize_i = cbrt(ml_cf_fmax(1.0e-30, Vi));
-                                    const double psize_j = cbrt(ml_cf_fmax(1.0e-30, Vj));
                                     const double cnum_crit2_f = ((double)CONDITION_NUMBER_DANGER) * ((double)CONDITION_NUMBER_DANGER) - cnum_i * cnum_i;
                                     Vec3<double> fav{};
-                                    double fan = 0.0, vi_corr = 1.0, vj_corr = 1.0;
+                                    double fan = 0.0;
                                     compute_finitevol_faces(ci_f, cj_f, ck_f, 1.0 / r, r2_h, Vi, Vj,
                                                             psize_i, psize_j, cnum_crit2_f,
                                                             fav, fan, vi_corr, vj_corr);
@@ -1782,6 +1810,7 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                     if(!(fan > 1.0e-30) || cnum_i >= 1.0e8 || cnum_j >= 1.0e8) {
                                         const double fk = kernel_gradient_face_area(ck_f, Vi, Vj, Vi, Vj);
                                         fav = ck_f.dp * fk;
+                                        vi_corr = 1.0; vj_corr = 1.0;
                                     }
                                     /* Native Face_Area_Vec points j -> i; negate for CoreFlow i -> j (strictly A_ji = -A_ij) */
                                     Ax = -fav[0]; Ay = -fav[1]; Az = -fav[2];
@@ -1835,6 +1864,14 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                     const double csj_f = sqrt(gj * Pj_f / ml_cf_fmax(1.0e-30, rj_f));
                                     const double csj_c = sqrt(gj * Pj / ml_cf_fmax(1.0e-30, rj));
                                     const double vdotr2_phys = (dv_cx * dx_h + dv_cy * dy_h + dv_cz * dz_h) / r;
+                                    /* Enforce evolving native MFM Courant limit (timestep_functions.h:1442):
+                                     * if mid-window shock/collapse shrinks psize or boosts vsig past CFL, flag failure
+                                     * so the caller automatically doubles substeps (2x -> 4x) or rejects cleanly! */
+                                    const double vsig_ij  = csi_c + csj_c - ((vdotr2_phys < 0.0) ? vdotr2_phys : 0.0);
+                                    const double psize_ij = (psize_i < psize_j) ? psize_i : psize_j;
+                                    if(psize_ij > 1.0e-30 && hdt * vsig_ij > 2.0 * cfl_fac * psize_ij) {
+                                        loc.fail += 1.0;
+                                    }
                                     const double dwkV2_i = dwk_i * Vi * Vi * drk_i;
                                     const double dwkV2_j = dwk_j * Vj * Vj * d_mfm_B(j, 9);
                                     const double leak_vs_tol = 0.5 * (d_mfm_B(i, 8) + d_mfm_B(j, 8));
@@ -1846,6 +1883,7 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                                                 mi.mass, ri, rj, Pi, Pj, csi_c, csj_c,
                                                                 ri_f, rj_f, Pi_f, Pj_f, csi_f, csj_f,
                                                                 vdotr2_phys, dwkV2_i, dwkV2_j, cnum_i, cnum_j, leak_vs_tol,
+                                                                vi_corr, vj_corr,
                                                                 ax_p, ay_p, az_p, du_p, dlnr_p)) {
                                         loc.fail += 1.0;
                                     } else {
@@ -1957,8 +1995,11 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     const bool hit_hmax_p = (mi.h_kern_max > 0.0 && d_mfm_B(i, 7) >= 0.99 * mi.h_kern_max);
                     const double du_hyd_p = hit_hmax_p ? 0.0 : (ml_cf_clamp(du0, -lim, lim) + du_b_i);
                     d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * du_hyd_p + du_cool_sub);
-                    /* d_drho_rate holds exact MFM log-density rate d(ln rho)/dt (rho0 * exp(dlnr*hdt))! */
-                    const double dln_r = ml_cf_clamp(dr0 * hdt, -0.25, 0.25);
+                    /* d_drho_rate holds exact MFM log-density rate d(ln rho)/dt (rho0 * exp(dlnr*hdt))!
+                     * Never silently clamp away an unstable substep: flag d_fail(i) so caller refines/rejects! */
+                    const double dln_r_raw = dr0 * hdt;
+                    if(!isfinite(dln_r_raw) || fabs(dln_r_raw) > 0.25 || !isfinite(du0)) {d_fail(i) = 1;}
+                    const double dln_r = ml_cf_clamp(dln_r_raw, -0.25, 0.25);
                     d_rho(i) = ml_cf_fmax(1.0e-30, rho0 * exp(dln_r));
                 }
             });
@@ -1982,7 +2023,9 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     const bool hit_hmax_c = (mi.h_kern_max > 0.0 && d_mfm_B(i, 7) >= 0.99 * mi.h_kern_max);
                     const double du_hyd_c = hit_hmax_c ? 0.0 : (ml_cf_clamp(du_mid, -lim, lim) + du_b_i);
                     d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * du_hyd_c + du_cool_sub);
-                    const double dln_r = ml_cf_clamp(dlnr_m * hdt, -0.25, 0.25);
+                    const double dln_r_raw = dlnr_m * hdt;
+                    if(!isfinite(dln_r_raw) || fabs(dln_r_raw) > 0.25 || !isfinite(du_mid)) {d_fail(i) = 1;}
+                    const double dln_r = ml_cf_clamp(dln_r_raw, -0.25, 0.25);
                     d_rho(i) = ml_cf_fmax(1.0e-30, rho0 * exp(dln_r));
                 }
             });
@@ -2017,6 +2060,18 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                     isfinite(o.u1) && isfinite(o.rho1) && (disp2 <= max_disp * max_disp)) ? 1 : 0;
             d_out(i) = o;
         });
+
+    int loc_any_fail = 0;
+    Kokkos::parallel_reduce("ml_cf_kdk_fail_chk", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+        KOKKOS_LAMBDA(const int i, int &mx) {
+            const int f = (d_fail(i) != 0) ? 1 : 0;
+            if(f > mx) {mx = f;}
+        }, Kokkos::Max<int>(loc_any_fail));
+    int glob_any_fail = loc_any_fail;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&loc_any_fail, &glob_any_fail, 1, MPI_INT, MPI_MAX, comm);
+    }
+    return (glob_any_fail == 0);
 }
 
 /* Mode 1 (Neural SO(3)-Equivariant O(1) GPU) & Mode 3 (Zero-Residual O(1) GPU) unified kernel */
@@ -3233,14 +3288,23 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
     if(!ws_all) {return false;}
 
     if(mode == 2) {
-        /* Classical local core KDK sub-stepper (compute dt_min_loc on host directly from all_mem) */
+        /* Classical local core KDK sub-stepper (compute dt_min_loc on host directly from all_mem).
+         * If mid-window collapse/shock trips the evolving CFL or |dln_rho| > 0.25 stability guard,
+         * automatically double substeps (1x -> 2x -> 4x up to ML_CF_MAX_KDK_REF_SUB) and fail closed
+         * if still unstable (covers BOTH Mode 2 proposals and elapsed recovery!). */
         double dt_min_loc = 1.0e300;
         for(int i = 0; i < n_all; i++) {
             if(all_mem[(size_t)i].dt_loc > 0.0 && all_mem[(size_t)i].dt_loc < dt_min_loc) {
                 dt_min_loc = all_mem[(size_t)i].dt_loc;
             }
         }
-        ml_cf_propose_classical_kdk_dev(comm, g_cf_ctx.ws, all_mem, meta, dt_w, dt_min_loc, kdk_sub_mult);
+        bool kdk_ok = false;
+        int mult_cur = std::max(1, kdk_sub_mult);
+        for(int ref = 0; ref < 3 && !kdk_ok; ref++) {
+            kdk_ok = ml_cf_propose_classical_kdk_dev(comm, g_cf_ctx.ws, all_mem, meta, dt_w, dt_min_loc, mult_cur);
+            if(!kdk_ok) {mult_cur *= 2;}
+        }
+        if(!kdk_ok) {return false;}
     } else {
         /* Compute complete-radius SO(3)-invariant neighbor summaries on GPU */
         ml_cf_compute_ngb_summaries_dev(g_cf_ctx.ws, n_all, gp, meta);
@@ -3842,7 +3906,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                     dt_min_sg = all_sg[(size_t)i].dt_loc;
                 }
             }
-            ml_cf_propose_classical_kdk_dev(MPI_COMM_SELF, g_cf_ctx.ws, all_sg, m_sg, dt_sg, dt_min_sg, 1);
+            if(!ml_cf_propose_classical_kdk_dev(MPI_COMM_SELF, g_cf_ctx.ws, all_sg, m_sg, dt_sg, dt_min_sg, 1)) {ok = 0;}
             auto h_kdk = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_cf_ctx.ws.d_out);
             std::vector<MlCfMemberOut> kdk_raw((size_t)N_SG);
             for(int i = 0; i < N_SG; i++) {kdk_raw[(size_t)i] = h_kdk(i);}
@@ -4142,20 +4206,20 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                                                             dvLx,  dvLy,  dvLz,  dvRx,  dvRy,  dvRz,
                                                            mi_t, ri_t, rj_t, Pi_t, Pj_t, csi_t, csj_t,
                                                            ri_t, rj_t, Pi_t, Pj_t, csi_t, csj_t,
-                                                           -1.0, -0.05, -0.03, 1.5, 1.5, 0.0,
+                                                           -1.0, -0.05, -0.03, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                            aix, aiy, aiz, dui, dlnri);
                 const bool ok_ji = ml_cf_mfm_hllc_pair_dev(-Ax_t, -Ay_t, -Az_t, -dvx_t, -dvy_t, -dvz_t,
                                                             dvRx,  dvRy,  dvRz,  dvLx,  dvLy,  dvLz,
                                                            mj_t, rj_t, ri_t, Pj_t, Pi_t, csj_t, csi_t,
                                                            rj_t, ri_t, Pj_t, Pi_t, csj_t, csi_t,
-                                                           -1.0, -0.03, -0.05, 1.5, 1.5, 0.0,
+                                                           -1.0, -0.03, -0.05, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                            ajx, ajy, ajz, duj, dlnrj);
                 double bx_f = 0.0, by_f = 0.0, bz_f = 0.0, bdu_f = 0.0, bdr_f = 0.0;
                 const bool ok_bad = ml_cf_mfm_hllc_pair_dev(Ax_t, Ay_t, Az_t, 0.0, 0.0, 0.0,
                                                             0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                                                             mi_t, ri_t, rj_t, -1.0, -1.0, csi_t, csj_t,
                                                             ri_t, rj_t, -1.0, -1.0, csi_t, csj_t,
-                                                            0.0, 0.0, 0.0, 1.5, 1.5, 0.0,
+                                                            0.0, 0.0, 0.0, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                             bx_f, by_f, bz_f, bdu_f, bdr_f);
                 /* Stationary equal-pressure unequal-density contact: MUST produce zero density drift
                  * across all Riemann solvers (including KT with SLOPE_LIMITER_TOLERANCE=0)! */
@@ -4166,7 +4230,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                                                            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                                                            1.0, 1.0, 4.0, 1.0, 1.0, sc_csi, sc_csj,
                                                            1.0, 4.0, 1.0, 1.0, sc_csi, sc_csj,
-                                                           0.0, -0.05, -0.02, 1.5, 1.5, 0.0,
+                                                           0.0, -0.05, -0.02, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                            sc_ax, sc_ay, sc_az, sc_du, sc_dlnr);
                 /* Slow contact pair verifying symmetric entropic face switch & machine-precision dK+dU==0! */
                 double es_aix = 0.0, es_aiy = 0.0, es_aiz = 0.0, es_dui = 0.0, es_dri = 0.0;
@@ -4179,13 +4243,13 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                                                             -0.5*es_dvx, 0.0, 0.0,  0.5*es_dvx, 0.0, 0.0,
                                                             0.9, 1.0, 1.2, 1.005, 1.000, es_csi, es_csj,
                                                             1.0, 1.2, 1.005, 1.000, es_csi, es_csj,
-                                                            -0.02, -0.06, -0.04, 1.5, 1.5, 0.0,
+                                                            -0.02, -0.06, -0.04, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                             es_aix, es_aiy, es_aiz, es_dui, es_dri);
                 const bool ok_esj = ml_cf_mfm_hllc_pair_dev(-0.5, 0.0, 0.0, -es_dvx, 0.0, 0.0,
                                                              0.5*es_dvx, 0.0, 0.0, -0.5*es_dvx, 0.0, 0.0,
                                                             1.1, 1.2, 1.0, 1.000, 1.005, es_csj, es_csi,
                                                             1.2, 1.0, 1.000, 1.005, es_csj, es_csi,
-                                                            -0.02, -0.04, -0.06, 1.5, 1.5, 0.0,
+                                                            -0.02, -0.04, -0.06, 1.5, 1.5, 0.0, 1.0, 1.0,
                                                             es_ajx, es_ajy, es_ajz, es_duj, es_drj);
                 const double es_dK = 0.9 * (es_vi[0] * es_aix) + 1.1 * (es_vj[0] * es_ajx);
                 const double es_dU = 0.9 * es_dui + 1.1 * es_duj;
@@ -4241,7 +4305,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 if(!g_cf_ctx.ws.ensure((size_t)N_CG)) {
                     ok = 0;
                 } else {
-                    auto run_cg = [&](int mult, std::vector<MlCfMemberOut> &out_v) {
+                    auto run_cg = [&](int mult, std::vector<MlCfMemberOut> &out_v) -> bool {
                         for(int i = 0; i < N_CG; i++) {
                             g_cf_ctx.ws.h_mem(i) = cg_all[(size_t)i];
                             g_cf_ctx.ws.h_duc(i) = duc_cg[(size_t)i];
@@ -4250,12 +4314,15 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                                           Kokkos::subview(g_cf_ctx.ws.h_mem, std::make_pair(0, N_CG)));
                         Kokkos::deep_copy(Kokkos::subview(g_cf_ctx.ws.d_duc, std::make_pair(0, N_CG)),
                                           Kokkos::subview(g_cf_ctx.ws.h_duc, std::make_pair(0, N_CG)));
-                        ml_cf_propose_classical_kdk_dev(MPI_COMM_SELF, g_cf_ctx.ws, cg_all, m_cg, dt_cg, 0.02, mult);
+                        const bool step_ok = ml_cf_propose_classical_kdk_dev(MPI_COMM_SELF, g_cf_ctx.ws, cg_all, m_cg, dt_cg, 0.02, mult);
                         Kokkos::deep_copy(Kokkos::subview(g_cf_ctx.ws.h_out, std::make_pair(0, N_CG)),
                                           Kokkos::subview(g_cf_ctx.ws.d_out, std::make_pair(0, N_CG)));
                         for(int i = 0; i < N_CG; i++) {out_v[(size_t)i] = g_cf_ctx.ws.h_out(i);}
+                        return step_ok;
                     };
-                    run_cg(1, o1); run_cg(2, o2); run_cg(4, o4); run_cg(16, oref);
+                    if(!run_cg(1, o1) || !run_cg(2, o2) || !run_cg(4, o4) || !run_cg(16, oref)) {ok = 0;}
+                    /* Known-negative evolving-CFL guard check: huge dt_w=2.0 with dt_loc=0.5 MUST fail CFL! */
+                    if(ml_cf_propose_classical_kdk_dev(MPI_COMM_SELF, g_cf_ctx.ws, cg_all, m_cg, 2.0, 0.5, 1)) {ok = 0;}
                     for(int i = 0; i < N_CG; i++) {
                         if(!o1[(size_t)i].ok || !o2[(size_t)i].ok || !o4[(size_t)i].ok || !oref[(size_t)i].ok) {ok = 0;}
                     }
