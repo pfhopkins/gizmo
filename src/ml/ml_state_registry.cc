@@ -328,6 +328,33 @@ constexpr Field catalogue[] = {
     C_FIELD(HeII, "native helium abundance", Primary, Intensive, "chemistry update"),
     C_FIELD(HeIII, "native helium abundance", Primary, Intensive, "chemistry update"),
 #endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+    C_FIELD(DelayTimeHII, "native physical time", Clock, Intensive, "HII heating countdown or pending recombination"),
+#endif
+#ifdef CHIMES_TURB_DIFF_IONS
+    /* Ion diffusion carries its latest update here. The catalogue reports the array
+     * capacity. Only the active prefix is copied to and from the separate CHIMES state. */
+    C_FIELD(ChimesNIons, "particle count per species", Primary, Extensive, "chemistry or ion diffusion update"),
+#endif
+#if defined(COOLING) && defined(COOL_GRACKLE)
+#if (COOL_GRACKLE_CHEMISTRY >= 1)
+    C_FIELD(grHI, "species mass fraction", Primary, Intensive, "chemistry update"),
+    C_FIELD(grHII, "species mass fraction", Primary, Intensive, "chemistry update"),
+    C_FIELD(grHM, "species mass fraction", Primary, Intensive, "chemistry update"),
+    C_FIELD(grHeI, "species mass fraction", Primary, Intensive, "chemistry update"),
+    C_FIELD(grHeII, "species mass fraction", Primary, Intensive, "chemistry update"),
+    C_FIELD(grHeIII, "species mass fraction", Primary, Intensive, "chemistry update"),
+#endif
+#if (COOL_GRACKLE_CHEMISTRY >= 2)
+    C_FIELD(grH2I, "species mass fraction", Primary, Intensive, "chemistry update"),
+    C_FIELD(grH2II, "species mass fraction", Primary, Intensive, "chemistry update"),
+#endif
+#if (COOL_GRACKLE_CHEMISTRY >= 3)
+    C_FIELD(grDI, "species mass fraction", Primary, Intensive, "chemistry update"),
+    C_FIELD(grDII, "species mass fraction", Primary, Intensive, "chemistry update"),
+    C_FIELD(grHDI, "species mass fraction", Primary, Intensive, "chemistry update"),
+#endif
+#endif
 #if defined(COOLING) && defined(SGCHEM_ACTS_ON_GAS)
     C_FIELD(TracAbund, "species per hydrogen nucleus", Primary, Intensive, "chemistry update"),
 #endif
