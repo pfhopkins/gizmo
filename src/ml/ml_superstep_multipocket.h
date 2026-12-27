@@ -2346,8 +2346,8 @@ static void cf_invalidate_shadows_overlapping_keys(const std::vector<MlParticleK
                 }
             }
             if(ml_op_core_flow_has_active_calibration(r)) {
-                for(const auto &cs : g_cf_pockets[r].cal_open_states) {
-                    if(cset.find(cs.key) != cset.end()) {ov_loc[ML_CF_MAX_POCKETS + r] = 1; break;}
+                for(const auto &ck : g_cf_pockets[r].cal_cohort_keys) {
+                    if(cset.find(ck) != cset.end()) {ov_loc[ML_CF_MAX_POCKETS + r] = 1; break;}
                 }
             }
         }

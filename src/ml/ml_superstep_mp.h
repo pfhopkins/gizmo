@@ -108,7 +108,9 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(STELLAR_DILATION_LOCAL_FRAME) || \
     defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || \
     (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) || \
-    defined(SPECIAL_BOUNDARY_CONDITIONS) || defined(GRAVITY_FEWBODY_MULTIPLES) || \
+    defined(SPECIAL_BOUNDARY_CONDITIONS) || \
+    defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) || \
+    defined(GRAVITY_FEWBODY_MULTIPLES) || \
     defined(GENERAL_RELATIVITY)
     f.unowned_grav_domain = true;
 #endif

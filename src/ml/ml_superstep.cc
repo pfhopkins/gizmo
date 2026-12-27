@@ -5352,7 +5352,7 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     g_ss_op_secular   = ml_engine_register_operator(op_sec, false);
     g_ss_op_classical = ml_engine_register_operator(op_cls, false);
     g_ss_op_thermo    = ml_engine_register_operator(op_th, false);
-#if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(!ml_op_rt_init()) {return false;}
 #endif
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -11526,7 +11526,7 @@ void ml_superstep_finalize(void)
     if(g_ss_ctx.cc_pe_uvm)   {gizmo_gpu_free_shared(g_ss_ctx.cc_pe_uvm);   g_ss_ctx.cc_pe_uvm   = nullptr;}
     if(g_ss_ctx.cc_rad_uvm)  {gizmo_gpu_free_shared(g_ss_ctx.cc_rad_uvm);  g_ss_ctx.cc_rad_uvm  = nullptr; g_ss_ctx.cc_rad_bins = 0;}
     ml_ss_mp_coord::cf_free_face_track_uvm();
-#if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GIZMO_ML_STANDALONE_TEST)
     ml_op_rt_finalize();
 #endif
     ml_op_core_flow_finalize();
