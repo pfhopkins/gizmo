@@ -118,16 +118,19 @@ static KOKKOS_INLINE_FUNCTION double ml_cf_evolved_kernel_radius(double h0, doub
     return h1;
 }
 
-/* Shared endpoint gravitational softening kernel radius AND native per-member AGS zeta floor/cap rule
- * (SSOT matching cf_write_evolved_member_state + native grav_target_select_soft_and_zeta +
- *  gradient_finalize_ags_zeta_impl: cap evolved radius at h_soft_cap before applying h_soft_floor,
- *  keep nonzero zeta ONLY when evolved radius stays strictly inside (h_soft_floor, h_soft_cap), and
- *  flag capped/floored -> free transitions where opening zeta=0 cannot reconstruct endpoint zeta). */
+/* Shared endpoint gravitational softening kernel radii (separate target & source matching
+ * native grav_target_select_soft_and_zeta vs ForceSoftening_KernelRadius in forcetree.cc:3723)
+ * AND native per-member AGS zeta floor/cap rule (matching gradient_finalize_ags_zeta_impl):
+ * cap evolved radius at h_soft_cap for both source and target, apply h_soft_floor ONLY to the
+ * target softening (never to the source softening), keep nonzero zeta ONLY when evolved radius
+ * stays strictly inside (h_soft_floor, h_soft_cap), and flag capped/floored -> free transitions
+ * where opening zeta=0 cannot reconstruct endpoint zeta. */
 static KOKKOS_INLINE_FUNCTION void ml_cf_evolved_grav_soft_and_zeta(const MlCfMemberState &m,
                                                                     double rho_now,
-                                                                    double &hg_out,
+                                                                    double &hg_tgt_out,
                                                                     double &zeta_out,
-                                                                    bool *capped_to_free_out = nullptr)
+                                                                    bool *capped_to_free_out = nullptr,
+                                                                    double *hg_src_out = nullptr)
 {
     const double hi0 = (m.h > 1.0e-6) ? m.h : 1.0e-6;
     const double hg0 = 2.8 * ((m.eps_grav > 0.0) ? m.eps_grav : hi0);
@@ -139,9 +142,11 @@ static KOKKOS_INLINE_FUNCTION void ml_cf_evolved_grav_soft_and_zeta(const MlCfMe
         const double hk1 = ml_cf_evolved_kernel_radius(hk0, m.rho, rho_now, m.h_kern_min, m.h_kern_max);
         const bool free0 = (hk0 > flr) && (cap <= 0.0 || hk0 < cap);
         const bool free1 = (hk1 > flr) && (cap <= 0.0 || hk1 < cap);
-        double h_eff = (cap > 0.0 && hk1 > cap) ? cap : hk1;
-        if(h_eff < flr) {h_eff = flr;}
-        hg_out = h_eff;
+        const double h_src = (cap > 0.0 && hk1 > cap) ? cap : hk1;
+        double h_tgt = h_src;
+        if(flr > 0.0 && h_tgt < flr) {h_tgt = flr;}
+        hg_tgt_out = h_tgt;
+        if(hg_src_out) {*hg_src_out = h_src;}
         if(free1) {
             zeta_out = free0 ? m.ags_zeta : 0.0;
             if(!free0 && capped_to_free_out) {*capped_to_free_out = true;}
@@ -151,9 +156,11 @@ static KOKKOS_INLINE_FUNCTION void ml_cf_evolved_grav_soft_and_zeta(const MlCfMe
         return;
     }
     const bool free_s = (flr <= 0.0 || hg0 > flr) && (cap <= 0.0 || hg0 < cap);
-    double h_s = (cap > 0.0 && hg0 > cap) ? cap : hg0;
-    if(flr > 0.0 && h_s < flr) {h_s = flr;}
-    hg_out   = h_s;
+    const double h_src = (cap > 0.0 && hg0 > cap) ? cap : hg0;
+    double h_tgt = h_src;
+    if(flr > 0.0 && h_tgt < flr) {h_tgt = flr;}
+    hg_tgt_out = h_tgt;
+    if(hg_src_out) {*hg_src_out = h_src;}
     zeta_out = (m.ags_zeta_mask != 0 && free_s) ? m.ags_zeta : 0.0;
 }
 

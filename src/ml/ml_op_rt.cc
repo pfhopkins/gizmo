@@ -861,7 +861,6 @@ static void ml_rt_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double lum_t
         ctx->release_win_lease();
         ctx->published      = 0;
         ctx->validated_xwin = 0;
-        ctx->stat_cold_windows++;
         *want_warm_out      = false;
         *collect_sample_out = true;
         *need_xval_out      = false;
@@ -875,7 +874,6 @@ static void ml_rt_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double lum_t
             ctx->published      = 0;
             ctx->validated_xwin = 0;
             ctx->release_win_lease();
-            ctx->stat_cold_windows++;
             *want_warm_out      = false;
             *collect_sample_out = true;
             *need_xval_out      = false;
@@ -888,7 +886,6 @@ static void ml_rt_hook_prepare_window(void *ctx_ptr, MPI_Comm comm, double lum_t
     ctx->norm          = nb;
     ctx->published     = 1;
     ctx->win_used_warm = true;
-    ctx->stat_warm_windows++;
     *want_warm_out      = true;
     *collect_sample_out = false; /* Zero D2H teacher extraction on warm-start windows */
     *need_xval_out      = (ctx->validated_xwin == 0);
@@ -1262,6 +1259,8 @@ bool ml_op_rt_solve_window_collective(MPI_Comm comm, uint64_t topo_epoch,
         res_out, hooks_ptr, 0);
     if(ok) {
         g_ml_rt_ctx.stat_calls++;
+        if(res_out.used_warm_start) {g_ml_rt_ctx.stat_warm_windows++;}
+        else                        {g_ml_rt_ctx.stat_cold_windows++;}
         g_ml_rt_ctx.stat_eval_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     return ok;

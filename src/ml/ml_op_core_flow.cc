@@ -739,7 +739,7 @@ struct MlCfDevWs {
     Kokkos::View<double*[3],       MlCfMemSpace> d_r0_rel;
     Kokkos::View<double*[3],       MlCfMemSpace> d_r1_rel;
     Kokkos::View<double*[4],       MlCfMemSpace> d_open_ag0; /* cached opening (ag_int0[3], wp0_row_sum) hoisted across retries */
-    Kokkos::View<double*,          MlCfMemSpace> d_work_h1;  /* pre-allocated endpoint grav softening kernel for work reduction */
+    Kokkos::View<double*[2],       MlCfMemSpace> d_work_h1;  /* pre-allocated endpoint grav softening [0]=tgt,[1]=src for work reduction */
     Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_pos;  /* pre-allocated Mode 2 KDK buffers (zero rank-local alloc before MPI!) */
     Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_vel;
     Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_vel_half;
@@ -767,7 +767,7 @@ struct MlCfDevWs {
     Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_duc;
     Kokkos::View<double*[3],       MlCfMemSpace>::HostMirror h_r0_rel;
     Kokkos::View<double*[3],       MlCfMemSpace>::HostMirror h_r1_rel;
-    Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_work_h1;
+    Kokkos::View<double*[2],       MlCfMemSpace>::HostMirror h_work_h1;
     Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_kdk_u;
     Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_kdk_rho;
     Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_kdk_pack;
@@ -800,7 +800,7 @@ struct MlCfDevWs {
             d_r0_rel      = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r0rel", ncap);
             d_r1_rel      = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r1rel", ncap);
             d_open_ag0    = Kokkos::View<double*[4],       MlCfMemSpace>("ml_cf_open_ag0", ncap);
-            d_work_h1     = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_work_h1", ncap);
+            d_work_h1     = Kokkos::View<double*[2],       MlCfMemSpace>("ml_cf_work_h1", ncap);
             d_kdk_pos       = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_pos", ncap);
             d_kdk_vel       = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_vel", ncap);
             d_kdk_vel_half  = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_vh", ncap);
@@ -1927,13 +1927,13 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                             const double r2_g = dx_g*dx_g + dy_g*dy_g + dz_g*dz_g;
                             const double r2_h = dx_h*dx_h + dy_h*dy_h + dz_h*dz_h;
                             if(Gc > 0.0) {
-                                double hg_j = 0.0, zj_eff = 0.0;
-                                ml_cf_evolved_grav_soft_and_zeta(mj, subtract_to_ext ? 0.0 : d_rho(j), hg_j, zj_eff);
+                                double hg_tgt_j_unused = 0.0, hg_src_j = 0.0, zj_eff = 0.0;
+                                ml_cf_evolved_grav_soft_and_zeta(mj, subtract_to_ext ? 0.0 : d_rho(j), hg_tgt_j_unused, zj_eff, nullptr, &hg_src_j);
                                 const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
                                 const int sym_avg = ((mi.ags_sym_mask  & pbit_j) != 0) ? 1 : 0;
                                 const int use_z   = (((mi.ags_zeta_mask & pbit_j) != 0) && (zi_eff != 0.0 || zj_eff != 0.0)) ? 1 : 0;
                                 double wp_dummy = 0.0, fac_accel = 0.0;
-                                ml_cf_native_grav_pair_ags_dev(r2_g, hg_i, hg_j, mi.mass, mj.mass,
+                                ml_cf_native_grav_pair_ags_dev(r2_g, hg_i, hg_src_j, mi.mass, mj.mass,
                                                                zi_eff, zj_eff, sym_avg, use_z,
                                                                wp_dummy, fac_accel);
                                 const double gfac = Gc * fac_accel;
@@ -2145,7 +2145,7 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                                 d_pack(i * 6 + 0) = acc0; d_pack(i * 6 + 1) = acc1; d_pack(i * 6 + 2) = acc2;
                                 d_pack(i * 6 + 3) = pa.du;
                                 d_pack(i * 6 + 4) = pa.drho;
-                                d_pack(i * 6 + 5) = pa.fail;
+                                d_pack(i * 6 + 5) = (pa.fail > 0.0 || c2f_i) ? 1.0 : 0.0;
                             } else {
                                 d_acc(i, 0)    = acc0; d_acc(i, 1) = acc1; d_acc(i, 2) = acc2;
                                 d_du_rate(i)   = pa.du;
@@ -2599,19 +2599,26 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
     auto h_r1  = ws.h_r1_rel;
     auto d_h1  = ws.d_work_h1;
     auto h_h1  = ws.h_work_h1;
+    int c2f_loc = 0;
     for(int i = 0; i < n; i++) {
         h_mem(i) = all_mem[(size_t)i];
         const double rho1_i = (rho1_opt && (int)rho1_opt->size() >= n) ? (*rho1_opt)[(size_t)i] : 0.0;
-        double hg1_i = 0.0, z1_unused = 0.0;
+        double hg1_tgt_i = 0.0, hg1_src_i = 0.0, z1_unused = 0.0;
         bool c2f_i = false;
-        ml_cf_evolved_grav_soft_and_zeta(all_mem[(size_t)i], rho1_i, hg1_i, z1_unused, &c2f_i);
-        if(c2f_i) {return false;}
-        h_h1(i) = hg1_i;
+        ml_cf_evolved_grav_soft_and_zeta(all_mem[(size_t)i], rho1_i, hg1_tgt_i, z1_unused, &c2f_i, &hg1_src_i);
+        if(c2f_i) {c2f_loc = 1;}
+        h_h1(i, 0) = hg1_tgt_i;
+        h_h1(i, 1) = hg1_src_i;
         for(int d = 0; d < 3; d++) {
             h_r0(i, d) = r0_com[(size_t)i*3u + (size_t)d];
             h_r1(i, d) = r1_com[(size_t)i*3u + (size_t)d];
         }
     }
+    int c2f_any = c2f_loc;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&c2f_loc, &c2f_any, 1, MPI_INT, MPI_LOR, comm);
+    }
+    if(c2f_any != 0) {return false;}
     Kokkos::deep_copy(ws.d_mem,    h_mem);
     Kokkos::deep_copy(ws.d_r0_rel, h_r0);
     Kokkos::deep_copy(ws.d_r1_rel, h_r1);
@@ -2674,7 +2681,7 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
             const double m_i  = mi.mass;
             double hg_i0 = 0.0, zi0 = 0.0;
             ml_cf_evolved_grav_soft_and_zeta(mi, 0.0, hg_i0, zi0);
-            const double hg_i1 = d_h1(i);
+            const double hg_i1 = d_h1(i, 0);
             const double x0 = d_r0_e(i, 0), y0 = d_r0_e(i, 1), z0 = d_r0_e(i, 2);
             const double x1 = d_r1_e(i, 0), y1 = d_r1_e(i, 1), z1 = d_r1_e(i, 2);
             double drx = x1 - x0, dry = y1 - y0, drz = z1 - z0;
@@ -2702,12 +2709,12 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                                 dy1_g = (mj.x[1] + drjy) - (mi.x[1] + dry);
                                 dz1_g = (mj.x[2] + drjz) - (mi.x[2] + drz);
                             }
-                            const double hg_j1 = d_h1(j);
+                            const double hg_j1_src = d_h1(j, 1);
                             const double r1sq_g = dx1_g*dx1_g + dy1_g*dy1_g + dz1_g*dz1_g;
                             const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
                             const int sym_avg = ((mi.ags_sym_mask & pbit_j) != 0) ? 1 : 0;
                             double wp1 = 0.0, fac1 = 0.0;
-                            ml_cf_native_grav_pair_ags_dev(r1sq_g, hg_i1, hg_j1, m_i, mj.mass,
+                            ml_cf_native_grav_pair_ags_dev(r1sq_g, hg_i1, hg_j1_src, m_i, mj.mass,
                                                            0.0, 0.0, sym_avg, 0, wp1, fac1);
                             lwp1 += 0.5 * Gc * m_i * mj.mass * wp1;
                         }, wp1_row);
@@ -2731,14 +2738,14 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                                 dy0_g = mj.x[1] - mi.x[1];
                                 dz0_g = mj.x[2] - mi.x[2];
                             }
-                            double hg_j0 = 0.0, zj0 = 0.0;
-                            ml_cf_evolved_grav_soft_and_zeta(mj, 0.0, hg_j0, zj0);
+                            double hg_j0_tgt_unused = 0.0, hg_j0_src = 0.0, zj0 = 0.0;
+                            ml_cf_evolved_grav_soft_and_zeta(mj, 0.0, hg_j0_tgt_unused, zj0, nullptr, &hg_j0_src);
                             const double r0sq_g = dx0_g*dx0_g + dy0_g*dy0_g + dz0_g*dz0_g;
                             const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
                             const int sym_avg = ((mi.ags_sym_mask  & pbit_j) != 0) ? 1 : 0;
                             const int use_z0  = (((mi.ags_zeta_mask & pbit_j) != 0) && (zi0 != 0.0 || zj0 != 0.0)) ? 1 : 0;
                             double wp0 = 0.0, fac0 = 0.0;
-                            ml_cf_native_grav_pair_ags_dev(r0sq_g, hg_i0, hg_j0, m_i, mj.mass,
+                            ml_cf_native_grav_pair_ags_dev(r0sq_g, hg_i0, hg_j0_src, m_i, mj.mass,
                                                            zi0, zj0, sym_avg, use_z0, wp0, fac0);
                             const double gf0 = Gc * fac0;
                             loc.dphi      += 0.5 * Gc * m_i * mj.mass * wp0;
@@ -2763,12 +2770,12 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
                                 dy1_g = (mj.x[1] + drjy) - (mi.x[1] + dry);
                                 dz1_g = (mj.x[2] + drjz) - (mi.x[2] + drz);
                             }
-                            const double hg_j1 = d_h1(j);
+                            const double hg_j1_src = d_h1(j, 1);
                             const double r1sq_g = dx1_g*dx1_g + dy1_g*dy1_g + dz1_g*dz1_g;
                             const int pbit_j  = (mj.ptype >= 0 && mj.ptype < 31) ? (1 << mj.ptype) : 0;
                             const int sym_avg = ((mi.ags_sym_mask & pbit_j) != 0) ? 1 : 0;
                             double wp1 = 0.0, fac1 = 0.0;
-                            ml_cf_native_grav_pair_ags_dev(r1sq_g, hg_i1, hg_j1, m_i, mj.mass,
+                            ml_cf_native_grav_pair_ags_dev(r1sq_g, hg_i1, hg_j1_src, m_i, mj.mass,
                                                            0.0, 0.0, sym_avg, 0, wp1, fac1);
                             lwp1 += 0.5 * Gc * m_i * mj.mass * wp1;
                         }, wp1_row);
