@@ -44,7 +44,7 @@ struct domain_particle_record
     float grav_work;            /*!< P[].GravWork */
     float extra_work;           /*!< P[].ExtraWorkEstimate (GALSF without CHIMES, else 0) */
     float hydro_work;           /*!< CellP[].HydroWorkEstimate (gas only, else 0) */
-    int subcycle_need;          /*!< domain_transport_subcycle_need_core (gas with TRANSPORT_SUBCYCLE_CELL_LEVELS, else 1) */
+    int subcycle_work;          /*!< domain_subcycle_raw_work_core (gas with TRANSPORT_SUBCYCLE_CELL_LEVELS, else 0) */
     short type;                 /*!< P[].Type, flag bits included */
     short timebin;              /*!< P[].TimeBin */
     signed char min_grav_bin;   /*!< P[].MinGravWorkBin */
@@ -61,28 +61,36 @@ DOMAIN_COST_FUNCTION int domain_transport_subcycle_need_core(int i, struct parti
     return transport_subcycle_need(dt_i, cp[i].Transport_Dt_Subcycle, TRANSPORT_SUBCYCLE);
 }
 
-/* Unified s>0 transport subcycle work predicate shared by host and device totals/leaf sums.
- * When use_hist != 0 and sub_acc covers slot i, returns accumulated smoothed-level (n_eff - 1)
- * over the epoch (plus prepay for currently active gas, matching HydroWorkEstimate). Otherwise
- * falls back to the single-step snapshot (n_need - 1). */
-DOMAIN_COST_FUNCTION double domain_subcycle_work_core(int i, struct particle_data *pp, struct gas_cell_data *cp,
-                                                      const float *sub_acc, int n_sub_acc, int use_hist,
-                                                      int prepay, uint64_t active_mask)
+/* Unweighted per-step s>0 transport subcycle work for gas cell i: persistent EMA of smoothed
+ * (n_eff - 1) stored in CellP[i].LastSubcycleWork when set (!= 0xFF), else snapshot (n_need - 1). */
+DOMAIN_COST_FUNCTION double domain_subcycle_raw_work_core(int i, struct particle_data *pp, struct gas_cell_data *cp)
 {
     if(pp[i].Type != 0) {return 0.0;}
-    if(use_hist && sub_acc != nullptr && i >= 0 && i < n_sub_acc) {
-        double w = (double) sub_acc[i];
-        if(prepay) {
-            const int tb = (int) pp[i].TimeBin;
-            if(tb >= 0 && tb < 64 && (((active_mask >> tb) & 1ULL) != 0ULL)) {
-                const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
-                if(n_need > 1) {w += (double)(n_need - 1);}
-            }
-        }
-        return w;
-    }
+    const unsigned char last = cp[i].LastSubcycleWork;
+    if(last != (unsigned char) 0xFF) {return (double) last;}
     const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
     return (n_need > 1) ? (double)(n_need - 1) : 0.0;
+}
+
+/* Activity-frequency-weighted s>0 subcycle work multiplier for timebin tb relative to ref_bin
+ * (clamped to [0, 6] => [1x, 64x] so coarse-bin work persists without letting ultra-fine single cells
+ * create indivisible top-leaf floors). Scale-invariant under normalization for 0 <= ref_bin - tb <= 6. */
+DOMAIN_COST_FUNCTION double domain_subcycle_freq_scale(int tb, int ref_bin)
+{
+    if(ref_bin < 0) {return 1.0;}
+    int diff = ref_bin - tb;
+    if(diff < 0) {diff = 0;}
+    if(diff > 6) {diff = 6;}
+    return (double)(1 << diff);
+}
+
+/* Unified time-invariant s>0 transport subcycle work predicate shared by host and device totals/leaf sums. */
+DOMAIN_COST_FUNCTION double domain_subcycle_work_core(int i, struct particle_data *pp, struct gas_cell_data *cp,
+                                                      int ref_bin)
+{
+    const double w = domain_subcycle_raw_work_core(i, pp, cp);
+    if(w <= 0.0) {return 0.0;}
+    return w * domain_subcycle_freq_scale((int) pp[i].TimeBin, ref_bin);
 }
 #endif
 
@@ -135,9 +143,9 @@ DOMAIN_COST_FUNCTION void domain_particle_record_fill(struct domain_particle_rec
     r->min_hydro_bin = is_gas ? cp[i].MinHydroWorkBin : (signed char) -1;
     r->gas_weight    = is_gas ? domain_gas_work_weight_core(i, pp, cp) : 0.0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    r->subcycle_need = is_gas ? domain_transport_subcycle_need_core(i, pp, cp) : 1;
+    r->subcycle_work = is_gas ? (int) domain_subcycle_raw_work_core(i, pp, cp) : 0;
 #else
-    r->subcycle_need = 1;
+    r->subcycle_work = 0;
 #endif
 #ifdef SUBFIND
     r->skip = (grnr >= 0 && pp[i].GrNr != grnr) ? 1 : 0;

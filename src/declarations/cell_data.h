@@ -100,7 +100,10 @@ extern struct gas_cell_data
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
     unsigned char SpawnedEjectaOrigin; /*!< zero if unknown or ordinary, one for Type-4 ejecta, two for other spawned gas */
 #endif
-    unsigned char CoolingEvalBucket; /*!< persistent 16-bucket LPT cooling stiffness hint (0xFF = unhinted; scheduling only, zero physics effect); occupies existing 2-3 B alignment padding */
+    unsigned char CoolingEvalBucket; /*!< persistent 16-bucket LPT cooling stiffness hint (0xFF = unhinted; scheduling only, zero physics effect); shares 8-byte alignment block with HydroWorkEstimate/MinHydroWorkBin/LastSubcycleWork */
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    unsigned char LastSubcycleWork;  /*!< persistent EMA of smoothed (n_eff - 1) in [0, 254], 0xFF = unset (falls back to n_need - 1); load-balance hint only, zero physics effect, preserved across domain decompositions */
+#endif
 
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
     MyDouble Density_ExplicitInt;   /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */

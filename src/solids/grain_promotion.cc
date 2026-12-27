@@ -57,6 +57,9 @@ void grain_promotion_parent_routine(void)
         }
         CellP[i].HydroWorkEstimate = 0; CellP[i].MinHydroWorkBin = -1;   /* a new cell; its gravity work history is kept */
         CellP[i].CoolingEvalBucket = (unsigned char) 0xFF;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        CellP[i].LastSubcycleWork = (unsigned char) 0xFF;
+#endif
         force_tree_note_type_presence(i);  /* the element's type is final here, so tell the standing
                                             * tree before anything walks it looking for that type */
         TimeBinCountGas[P[i].TimeBin]++;

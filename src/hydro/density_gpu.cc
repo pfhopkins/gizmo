@@ -7207,18 +7207,46 @@ int transport_level_gpu_export_strides(const int *slots, int *host_strides, bool
     return 1;
 }
 
-void transport_level_gpu_accumulate_subcycle_history(int n_sub, int sentinel, int n_gas, bool uniform_all)
+void transport_level_gpu_record_last_subcycle_work(int n_sub, int sentinel, int n_gas, bool uniform_all)
 {
-    if(g_level_device.rows <= 0 || n_sub <= 1 || !g_level_device.active || g_level_device.slots <= 0) {return;}
-    const uint64_t *strides = nullptr;
+    if(g_level_device.rows <= 0 || n_sub <= 1 || !g_level_device.active || g_level_device.slots <= 0 || n_gas <= 0) {return;}
+    const uint64_t *d_tagged_strides = nullptr;
     if(!uniform_all) {
-        strides = (g_substep_level_stride_cur == 0) ? g_substep_level_stride : g_substep_level_stride_alt;
-        if(!strides) {return;}
+        d_tagged_strides = (g_substep_level_stride_cur == 0) ? g_substep_level_stride : g_substep_level_stride_alt;
+        if(!d_tagged_strides) {return;}
     }
-    gpu_domain_subcycle_history_accumulate_device(
-        g_level_device.active, strides, g_level_device.stamp, g_level_device.slots,
-        g_level_device.rows, n_sub, sentinel, n_gas);
-    g_level_device.stride_pending = true;
+    const int *d_active = g_level_device.active;
+    const uint64_t tag_hi = g_level_device.stamp >> 32;
+    const int stride_span = g_level_device.slots;
+    const int rows = g_level_device.rows;
+    struct LastSubWorkWriteGuard {
+        particle_arena::DevicePhase phase;
+        LastSubWorkWriteGuard()
+            : phase(particle_arena::device_begin(0, particle_arena::fields(particle_arena::FG_TIMEBIN),
+                                                 "tsub_last_subcycle_work")) {}
+        ~LastSubWorkWriteGuard() {particle_arena::device_end(phase);}
+    };
+    try {
+        LastSubWorkWriteGuard arena_guard;
+        struct gas_cell_data *cp = arena_guard.phase.cell;
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("tsub_last_subcycle_work", Kokkos::RangePolicy<>(exec, 0, rows),
+            KOKKOS_LAMBDA(const int aa) {
+                const int i = d_active[aa];
+                if(i < 0 || i >= n_gas) {return;}
+                int obs = n_sub - 1;
+                if(d_tagged_strides) {
+                    if(i >= stride_span) {return;}
+                    const uint64_t tagged = d_tagged_strides[i];
+                    const int ks = ((tagged >> 32) == tag_hi) ? (int)(uint32_t)tagged : 0;
+                    obs = (ks > 0 && ks < sentinel) ? ((n_sub + ks - 1) / ks - 1) : 0;
+                }
+                cp[i].LastSubcycleWork = transport_subcycle_ema_update(cp[i].LastSubcycleWork, obs);
+            });
+        g_level_device.stride_pending = true;
+    } catch(...) {
+        /* Scheduling/load-balance hint only; leave previous hint intact on launch error. */
+    }
 }
 
 int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *changed,

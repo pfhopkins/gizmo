@@ -33,6 +33,20 @@ static KOKKOS_INLINE_FUNCTION int transport_subcycle_need(double dt_hydro, doubl
     const double need = ceil(dt_hydro / tdt);
     return (need < (double)n_cap) ? (int)need : n_cap;
 }
+
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+/* Integer half-life EMA update for CellP[].LastSubcycleWork (0..254 = smoothed n_eff - 1, 0xFF = unset).
+ * Moves by half the absolute gap rounded up toward obs so every constant integer target is reached exactly. */
+static KOKKOS_INLINE_FUNCTION unsigned char transport_subcycle_ema_update(unsigned char prev, int obs)
+{
+    const int c = (obs <= 0) ? 0 : (obs > 254 ? 254 : obs);
+    if(prev == (unsigned char) 0xFF) {return (unsigned char) c;}
+    const int p = (int) prev;
+    if(c == p) {return prev;}
+    if(c > p)  {return (unsigned char)(p + ((c - p + 1) >> 1));}
+    return (unsigned char)(p - ((p - c + 1) >> 1));
+}
+#endif
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
 struct transport_grad_pair_weight;
 void hydro_transport_gradients_refresh(int n_rows, int transport_sub,

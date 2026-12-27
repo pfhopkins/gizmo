@@ -18,7 +18,6 @@
 #include "../gravity/let_data.h"
 #include "../gravity/gpu_peano_walk.h"
 #include "../gravity/gpu_gravity_tree.h"   /* host AoS lease before the node arrays are written out */
-#include "../domain/gpu_domain.h"          /* gpu_domain_subcycle_history_reset after restart load */
 #include "../mesh/mode_b_local_walker.h"
 #include "../system/gpu_particles_arena.h"
 
@@ -845,7 +844,6 @@ void restart(int modus)
     else if(modus != 0)
       {
         gpu_particles_arena_prefetch_to_device();
-        gpu_domain_subcycle_history_reset(N_gas);
       }
   }
 }
@@ -880,7 +878,12 @@ static bool restart_read_rows(void *context, std::byte *rows, int first_row, int
     if(my_fread(rows, stream->record_bytes * (size_t) nrows, 1, fd) != 1) {stream->io_failed = true; return false;}
     if(stream->is_gas_cell) {
         auto *cells = reinterpret_cast<struct gas_cell_data *>(rows);
-        for(int k = 0; k < nrows; k++) {cells[k].CoolingEvalBucket = (unsigned char) 0xFF;}
+        for(int k = 0; k < nrows; k++) {
+            cells[k].CoolingEvalBucket = (unsigned char) 0xFF;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+            cells[k].LastSubcycleWork = (unsigned char) 0xFF;
+#endif
+        }
     }
     return true;
 }
@@ -906,7 +909,12 @@ static bool restart_records(particle_arena::Record record, int count, int modus)
           if(modus) {
               if(my_fread(base, bytes, 1, fd) != 1) {return false;}
               if(!particles) {
-                  for(int k = 0; k < count; k++) {CellP[k].CoolingEvalBucket = (unsigned char) 0xFF;}
+                  for(int k = 0; k < count; k++) {
+                      CellP[k].CoolingEvalBucket = (unsigned char) 0xFF;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                      CellP[k].LastSubcycleWork = (unsigned char) 0xFF;
+#endif
+                  }
               }
               return true;
           }

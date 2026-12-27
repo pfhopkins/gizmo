@@ -204,7 +204,12 @@ void init(void)
 #endif
 
     domain_reset_work_history(/*prefer_host=*/1);
-    for(i = 0; i < N_gas; i++) {CellP[i].CoolingEvalBucket = (unsigned char) 0xFF;}
+    for(i = 0; i < N_gas; i++) {
+        CellP[i].CoolingEvalBucket = (unsigned char) 0xFF;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        CellP[i].LastSubcycleWork = (unsigned char) 0xFF;
+#endif
+    }
 
     if(All.ComovingIntegrationOn)	/*  change to new velocity variable */
         {for(i=0;i<NumPart;i++) {P[i].Vel *= sqrt(All.Time)*All.Time;}}

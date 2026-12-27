@@ -95,7 +95,7 @@ extern int transport_level_gpu_init_strides(int, int, int);
 static int g_tsub_tdt_precomputed_in_restore = 0;
 static double transport_level_own_step(int i, double dt_i);
 extern int transport_level_gpu_export_strides(const int *, int *, bool, bool, int *exported_rows = nullptr);
-extern void transport_level_gpu_accumulate_subcycle_history(int n_sub, int sentinel, int n_gas, bool uniform_all = false);
+extern void transport_level_gpu_record_last_subcycle_work(int n_sub, int sentinel, int n_gas, bool uniform_all = false);
 extern int transport_level_gpu_smooth(int *, const int *, int *, bool, bool);
 extern void transport_level_gpu_end(const int *, int64_t);
 extern bool transport_level_gpu_sort_rows(const int *, int, int *, int64_t *, int64_t *);
@@ -2367,6 +2367,29 @@ static double transport_level_own_step(int i, double dt_i)
 
 /* Collective. Per active cell: its transport step (own and neighbours'), the sub-steps it needs (at most N), its stride, the
    2:1 smoothing over the list, the rows sorted by stride, and the smallest stride on any rank. Work O(rows + their pairs + ghosts). */
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+static void transport_level_host_record_last_subcycle_work(const int *h_active, const int *h_stride, int stride_len,
+                                                           int n_rows, int n_sub, int sentinel, int n_gas)
+{
+    if(n_rows <= 0 || n_sub <= 1 || !h_active || n_gas <= 0) {return;}
+    particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_TIMEBIN), "tsub_last_subcycle_work_host");
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+    for(int aa = 0; aa < n_rows; aa++) {
+        const int i = h_active[aa];
+        if(i < 0 || i >= n_gas) {continue;}
+        int obs = n_sub - 1;
+        if(h_stride) {
+            if(i >= stride_len) {continue;}
+            const int ks = h_stride[i];
+            obs = (ks > 0 && ks < sentinel) ? ((n_sub + ks - 1) / ks - 1) : 0;
+        }
+        CellP[i].LastSubcycleWork = transport_subcycle_ema_update(CellP[i].LastSubcycleWork, obs);
+    }
+}
+#endif
+
 static void transport_level_assign(void)
 {
     const int tdt_precomputed = g_tsub_tdt_precomputed_in_restore;
@@ -2516,6 +2539,13 @@ static void transport_level_assign(void)
                     && transport_row_lease_matches(gizmo_sym_neighbor_list_device, g_transport_rows.order))));
         if(!defer_one_round_host_rows) {
             (void)transport_require_host_rows(TransportHostRows::LevelHost);
+        }
+        if(n_sub > 1 && need_out[2]) {
+            if(gpu_levels) {
+                transport_level_gpu_record_last_subcycle_work(n_sub, n_sub, N_gas, /*uniform_all=*/true);
+            } else {
+                transport_level_host_record_last_subcycle_work(gizmo_sym_active_indices, nullptr, 0, n_rows, n_sub, n_sub, N_gas);
+            }
         }
         transport_level_gpu_end(keep_gpu_csr ? (transport_device_csr_neighbors() ? transport_device_csr_neighbors() : gizmo_sym_neighbor_list.neighbors) : nullptr, n_pairs);
         if(need_out[2] && n_sub > 1 && ThisTask == 0) {
@@ -2789,9 +2819,9 @@ static void transport_level_assign(void)
 #endif
         for(int aa = 0; aa < n_rows_now; aa++) {g_level_slot_stride[gizmo_sym_active_indices[aa]] = 1;}
         if(gpu_levels) {
-            transport_level_gpu_accumulate_subcycle_history(n_sub, sentinel, N_gas, /*uniform_all=*/true);
+            transport_level_gpu_record_last_subcycle_work(n_sub, sentinel, N_gas, /*uniform_all=*/true);
         } else {
-            gpu_domain_subcycle_history_accumulate_host(gizmo_sym_active_indices, nullptr, n_rows_now, n_sub, sentinel, N_gas);
+            transport_level_host_record_last_subcycle_work(gizmo_sym_active_indices, nullptr, 0, n_rows_now, n_sub, sentinel, N_gas);
         }
         n_classes = 1;
         g_level_round_step = 1;
@@ -2804,10 +2834,11 @@ static void transport_level_assign(void)
         transport_level_clear_strides();
     } else {
         if(gpu_levels) {
-            transport_level_gpu_accumulate_subcycle_history(n_sub, sentinel, N_gas);
+            transport_level_gpu_record_last_subcycle_work(n_sub, sentinel, N_gas);
         } else {
-            gpu_domain_subcycle_history_accumulate_host(gizmo_sym_active_indices, g_level_slot_stride.data(),
-                                                        n_rows_now, n_sub, sentinel, N_gas);
+            transport_level_host_record_last_subcycle_work(gizmo_sym_active_indices, g_level_slot_stride.data(),
+                                                           (int)g_level_slot_stride.size(),
+                                                           n_rows_now, n_sub, sentinel, N_gas);
         }
         g_level_round_step = min_out[0];
         transport_level_set_row_ends(n_classes, class_counts);
