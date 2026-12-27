@@ -459,7 +459,7 @@ void run(void)
             /* A particle lies outside the extent the restored domain was built on: re-measure it with a
              * full decomposition, without a refinement pass, and build on that. */
             if(ThisTask == 0) {printf("Restart tree build: a particle lies outside the restored domain extent; doing a full domain decomposition first.\n"); fflush(stdout);}
-            domain_Decomposition(0, 0, 0, 1);
+            domain_Decomposition(0, 0, 0, 1, /*prefer_host_rearrange=*/false, /*preserve_work_history=*/true);
             gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
             build_status = force_treebuild_gravity();
             if(build_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD) {endrun(91574);}
@@ -471,7 +471,7 @@ void run(void)
              * those back to the ranks whose top-leaves they now sit in, without a refinement pass,
              * and rebuild. */
             if(ThisTask == 0) {printf("Restart tree build: restoring geometric particle ownership first.\n"); fflush(stdout);}
-            domain_Decomposition_light(0, 0);
+            domain_Decomposition_light(0, 0, /*preserve_work_history=*/true);
             const int retry_status = force_treebuild_gravity();
             if(retry_status < 0)
             {

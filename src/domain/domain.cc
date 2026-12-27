@@ -223,12 +223,13 @@ static double domain_stellar_prior_scale = 0; /*!< C, set by domain_compute_part
    particle's cost from the a-priori estimate instead (domain_a_priori_cost_multiplier), and the per-timebin attribution
    below uses that estimate in place of the recorded work. */
 static int domain_no_work_recorded = 0;
-/* A decomposition made by the step loop is made for the step about to run, whose active set is known; the recorded work
-   only covers the steps since the previous decomposition, in which a gas cell that was not active carries no hydro
-   weight. So such a decomposition also costs its own step: one step's hydro weight for each currently active gas cell,
-   in the costs it balances on and nowhere else. The step is still recorded in the fresh history afterwards, as usual.
-   Under DOMAIN_TIMEBINS the weight is attributed with the cell's recorded work, to its finest recorded bin or, with no
-   history, its current one. */
+/* A decomposition made by the step loop is made for the step about to run, whose active set is known; under
+   DOMAIN_TIMEBINS=1 the recorded work only covers the steps since the previous decomposition (otherwise it is
+   an exponentially decayed history), in which a gas cell that has not been active yet carries no hydro weight.
+   So such a decomposition also costs its own step: one step's hydro weight for each currently active gas cell,
+   in the costs it balances on and nowhere else. The step is still recorded in the work history afterwards, as
+   usual. Under DOMAIN_TIMEBINS the weight is attributed with the cell's recorded work, to its finest recorded
+   bin or, with no history, its current one. */
 static int domain_prepay_armed = 0;
 void domain_arm_step_prepay(int on) {domain_prepay_armed = on;}
 /* The costing inputs of the decomposition in progress, one record per particle (domain_cost_functions.h), gathered by
@@ -818,6 +819,12 @@ static int    g_local_leaf_counts_valid = 0;
 
 static const double DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR = 1.02;
 static const double DOMAIN_KEEP_OWNERS_INCUMBENT_FLOOR = 1.04;
+#if !(DOMAIN_TIMEBINS == 1)
+/* Exact dyadic decay (15/16, half-life ~10.7 decompositions) applied to per-particle work history
+ * after production decompositions when DOMAIN_TIMEBINS != 1, keeping time-averaged multi-bin weights
+ * exact while damping coarse-bin phase oscillation below the incumbent owner-retention band. */
+static constexpr float DOMAIN_WORK_HISTORY_DECAY = 0.9375f;
+#endif
 static unsigned long long domain_keep_owners_diag_calls = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand1 = 0ULL;
 static unsigned long long cand1_fail_qty[6] = {}; /* grav, part, hydro, gas, subcycle, mem */
@@ -828,7 +835,21 @@ static unsigned long long domain_keep_owners_diag_fresh = 0ULL;
 static unsigned long long domain_keep_owners_diag_prev_kept = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_infeas = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_move15 = 0ULL;
-enum DomainKeepWinner {KeepFresh, KeepCand1, KeepCand2, KeepCand3, KeepCand1Repair, KeepCand2Polish, KeepCand2Snap};
+enum DomainKeepWinner {KeepFresh, KeepPrevKept, KeepCand1, KeepCand2, KeepCand3, KeepCand1Repair, KeepCand2Polish, KeepCand2Snap};
+static const char *domain_keep_winner_name(DomainKeepWinner w)
+{
+    switch(w)
+    {
+        case KeepPrevKept:    return "prev_kept";
+        case KeepCand1:       return "cand1";
+        case KeepCand2:       return "cand2";
+        case KeepCand3:       return "cand3";
+        case KeepCand1Repair: return "cand1_rep";
+        case KeepCand2Polish: return "cand2_pol";
+        case KeepCand2Snap:   return "cand2_snap";
+        default:              return "fresh";
+    }
+}
 static DomainKeepWinner domain_keep_owners_diag_last_winner = KeepFresh;
 static unsigned long long domain_keep_owners_diag_cand2_snap = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand1_rep = 0ULL, domain_keep_owners_diag_cand2_pol = 0ULL;
@@ -1397,7 +1418,7 @@ void oth_b0_print(const uint64_t *counts)
  *  With allow_peano_order_cadence set, the caller permits that final ordering to be taken on a cadence rather than on every call (see MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS);
  *  the routine-driven decompositions of the main loop set it, while startup, restart and group finding order every time. */
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence,
-                          bool prefer_host_rearrange)
+                          bool prefer_host_rearrange, bool preserve_work_history)
 {
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     b0_geometry_reset();
@@ -1756,7 +1777,12 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
              d.direct_rounds - startup_phases.direct_rounds);
     }
   DomainExtentOutgrownLocal = 0;   /* the extent was just re-measured around every particle */
+#if (DOMAIN_TIMEBINS == 1)
+  (void) preserve_work_history;
   if(UseAllTimeBins == 0) {domain_reset_work_history();}  /* group-finding decompositions do not consume it */
+#else
+  if(UseAllTimeBins == 0 && !preserve_work_history) {domain_reset_work_history(0, DOMAIN_WORK_HISTORY_DECAY);}
+#endif
 }
 
 
@@ -1769,7 +1795,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     geometric particle ownership -- a tree rebuild whose particles have drifted into top-leaves owned
     by other tasks needs their ownership back, but must not refine the fluid a second time in the
     same step. */
-void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_key)
+void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_key, bool preserve_work_history)
 {
     /* fall back to full decomposition if persistent state is not available, or if
        too many consecutive lightweight repartitions have occurred (top tree may be stale);
@@ -1788,7 +1814,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                            && domain_allocated_flag && LightRepartitionCount < MAX_LIGHT_REPARTITIONS) ? 1 : 0;
     int can_light_all = 0;
     MPI_Allreduce(&can_light_local, &can_light_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!can_light_all) {domain_Decomposition(UseAllTimeBins, 0, do_particle_mergesplit_key, 1); return;}
+    if(!can_light_all) {domain_Decomposition(UseAllTimeBins, 0, do_particle_mergesplit_key, 1, false, preserve_work_history); return;}
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
     particle_arena::layout_drain("domain_Decomposition_light");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
@@ -1902,7 +1928,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
            splitting is skipped either way: if this call was asked for it, that pass already ran at
            the top of this routine and running it twice in one step would refine twice; if it was
            not, the caller does not want it at all. */
-        domain_Decomposition(UseAllTimeBins, 0, 0, 1);
+        domain_Decomposition(UseAllTimeBins, 0, 0, 1, false, preserve_work_history);
         return;
     }
 
@@ -2250,7 +2276,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         domain_keys_device_only = false;
         Key = NULL;
         /* merge/split already ran at the top of this call */
-        domain_Decomposition(UseAllTimeBins, 0, 0, 1);
+        domain_Decomposition(UseAllTimeBins, 0, 0, 1, false, preserve_work_history);
         return;
     }
 
@@ -2266,11 +2292,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     domain_flagged_bytes_valid = 1;
     g_domain_phase_diag.total_mig_mb += (double) domain_flagged_export_bytes / 1.0e6;
     const double migrated_mb = (double) domain_flagged_export_bytes / 1.0e6;
-    if(domain_keep_owners_diag_last_winner == KeepCand1) {g_domain_phase_diag.cand1_mig_mb += migrated_mb;}
-    if(domain_keep_owners_diag_last_winner == KeepCand2) {g_domain_phase_diag.cand2_mig_mb += migrated_mb;}
-    if(domain_keep_owners_diag_last_winner == KeepCand1Repair) {g_domain_phase_diag.cand1_rep_mig_mb += migrated_mb;}
-    if(domain_keep_owners_diag_last_winner == KeepCand2Polish) {g_domain_phase_diag.cand2_pol_mig_mb += migrated_mb;}
-    if(domain_keep_owners_diag_last_winner == KeepCand2Snap) {g_domain_phase_diag.cand2_snap_mig_mb += migrated_mb;}
+    const DomainKeepWinner light_winner = domain_keep_owners_diag_last_winner;
+    if(light_winner == KeepCand1) {g_domain_phase_diag.cand1_mig_mb += migrated_mb;}
+    if(light_winner == KeepCand2) {g_domain_phase_diag.cand2_mig_mb += migrated_mb;}
+    if(light_winner == KeepCand1Repair) {g_domain_phase_diag.cand1_rep_mig_mb += migrated_mb;}
+    if(light_winner == KeepCand2Polish) {g_domain_phase_diag.cand2_pol_mig_mb += migrated_mb;}
+    if(light_winner == KeepCand2Snap) {g_domain_phase_diag.cand2_snap_mig_mb += migrated_mb;}
     domain_keep_owners_diag_last_winner = KeepFresh;
 
     /* exchange particles */
@@ -2342,8 +2369,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_domain_phase_diag.split += t_dl_split;
     const double light_post_t0 = my_second();
     t1 = my_second();
-    PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s; keys=%.3f costs=%.3f sum=%.3f split=%.3f exch=%.3f toGo0=%lld/%d)",
+    PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s; win=%s mig=%.1fMB keys=%.3f costs=%.3f sum=%.3f split=%.3f exch=%.3f toGo0=%lld/%d)",
                  timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "",
+                 domain_keep_winner_name(light_winner), migrated_mb,
                  t_dl_keys, t_dl_costs, t_dl_sum, t_dl_split, t_dl_exch, dl_togo_local, NumPart);
     cpu_charge(CPU_DOMAIN, measure_time());
 
@@ -2375,7 +2403,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_domain_phase_diag.post_lay += timediff(post_phase_t0, my_second());
     gpu_domain_retire_light();   /* timebin reconstruction can reuse scratch */
     report_memory_ledger_on_growth("post-domain-light");  /* same memory boundary as full decomposition; collective; growth-gated */
+#if (DOMAIN_TIMEBINS == 1)
+    (void) preserve_work_history;
     if(UseAllTimeBins == 0) {domain_reset_work_history();}
+#else
+    if(UseAllTimeBins == 0 && !preserve_work_history) {domain_reset_work_history(0, DOMAIN_WORK_HISTORY_DECAY);}
+#endif
     g_domain_phase_diag.post_ph += timediff(light_post_t0, my_second());
 }
 
@@ -4462,7 +4495,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     const int n_quantities = domain_keep_owners_num_quantities(&has_subcycle, &base_quantities);
     domain_keep_owners_diag_calls++;
     auto report_domain_keep_diag = [&](DomainKeepWinner winner, int prev_kept) {
-        domain_keep_owners_diag_last_winner = winner;
+        domain_keep_owners_diag_last_winner = prev_kept ? KeepPrevKept : winner;
         if(prev_kept) {domain_keep_owners_diag_prev_kept++;}
         else if(winner == KeepCand1) {domain_keep_owners_diag_cand1++;}
         else if(winner == KeepCand2) {domain_keep_owners_diag_cand2++;}
@@ -5293,12 +5326,20 @@ void domain_clear_work_history(int i)
 #endif
 }
 
-/* Clear the work recorded since the last production decomposition, which has just balanced on it.
- * Calls domain_clear_work_history_core directly so persistent CellP[].LastSubcycleWork survives
- * domain decompositions across coarse timebins. */
-void domain_reset_work_history(int prefer_host)
+/* Clear or exponentially decay per-particle work history after a production decomposition (or hard-clear
+ * at startup when decay <= 0). Calls domain_*_work_history_core directly so persistent CellP[].LastSubcycleWork
+ * survives domain decompositions across coarse timebins. */
+void domain_reset_work_history(int prefer_host, float decay)
 {
-    if(!prefer_host && gpu_domain_reset_work_history(NumPart)) {return;}
+    if(!prefer_host && gpu_domain_reset_work_history(NumPart, decay)) {return;}
+    if(decay > 0.0f)
+    {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(int i = 0; i < NumPart; i++) {domain_decay_work_history_core(i, P, CellP, decay);}
+        return;
+    }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -5348,9 +5389,10 @@ void domain_merge_work_history(int i, int j)
     }
 }
 
-/* Per-particle domain costs from the work recorded since the last production decomposition.
+/* Per-particle domain costs from the recorded work history (per-interval under DOMAIN_TIMEBINS=1,
+   exponentially decayed across production decompositions otherwise).
    Gravity work of a particle is the interactions its walks evaluated, plus the stellar-feedback prior
-   converted to the same units by a provisional factor taken from the interval,
+   converted to the same units by a provisional factor taken from the history,
    C = sum(w * GravWork) / sum(ExtraWorkEstimate) over stars, w being each star's current age weight.
    C is only roughly the interactions per star step: a step whose walk was skipped adds to the
    denominator and not the numerator, a star whose age weight changed during the interval is weighted

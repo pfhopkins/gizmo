@@ -370,9 +370,11 @@ extern ALIGN(32) struct particle_data
 #endif
 #endif
     
-    /* Work since the last domain decomposition, which the next one balances on. These predict the next
-     * interval's work rather than conserve anything: a split copies them to every child (each child walks
-     * as a full target), a merge keeps the larger. Reset after each production decomposition. */
+    /* Per-particle work history that the next domain decomposition balances on. Under DOMAIN_TIMEBINS=1
+     * these accumulate since the last production decomposition and are cleared after it; otherwise they
+     * decay exponentially across production decompositions so coarse-bin work persists without phase
+     * oscillation. These predict future work rather than conserve anything: a split copies them to every
+     * child (each child walks as a full target), and a merge keeps the larger. */
     float GravWork;                   /*!< gravity interactions evaluated for this particle as a walk target */
     signed char MinGravWorkBin;       /*!< smallest timebin it walked on, -1 if it has not walked */
 #if defined(GALSF) && !defined(CHIMES)

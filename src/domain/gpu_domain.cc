@@ -2216,13 +2216,20 @@ int gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *m
 }
 
 
-bool gpu_domain_reset_work_history(int n)
+bool gpu_domain_reset_work_history(int n, float decay)
 {
     if(n < 256 || gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()) {return false;}
     auto *p = P;
     auto *cells = CellP;
-    if(!dd_for("gpu_domain_reset_work_history", Kokkos::RangePolicy<DdExec>(0, n),
-               KOKKOS_LAMBDA(int i) {domain_clear_work_history_core(i, p, cells);}, n)) {
+    bool ok = false;
+    if(decay > 0.0f) {
+        ok = dd_for("gpu_domain_reset_work_history", Kokkos::RangePolicy<DdExec>(0, n),
+                    KOKKOS_LAMBDA(int i) {domain_decay_work_history_core(i, p, cells, decay);}, n);
+    } else {
+        ok = dd_for("gpu_domain_reset_work_history", Kokkos::RangePolicy<DdExec>(0, n),
+                    KOKKOS_LAMBDA(int i) {domain_clear_work_history_core(i, p, cells);}, n);
+    }
+    if(!ok) {
         gizmo_request_controlled_stop(7726, "device work history reset failed", __FILE__, __LINE__, __FUNCTION__);
     }
     return true;

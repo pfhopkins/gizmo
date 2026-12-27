@@ -216,7 +216,7 @@ const int *step_woken_device_ids(int *count);
 void step_release_wakeups();
 bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved_out);
 
-void domain_reset_work_history(int prefer_host = 0);
+void domain_reset_work_history(int prefer_host = 0, float decay = 0.0f);
 void domain_clear_work_history(int i);
 void domain_record_step_work(int i);
 void domain_arm_step_prepay(int on);

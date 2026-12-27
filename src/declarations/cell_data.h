@@ -95,7 +95,7 @@ extern struct gas_cell_data
 #endif
 #endif
 
-    float HydroWorkEstimate;        /*!< hydro work since the last domain decomposition: the per-step neighbour-count weight summed over active steps (an estimate, not a measurement); predictive like P[].GravWork */
+    float HydroWorkEstimate;        /*!< hydro work history for domain balance: per-step neighbour-count weight accumulated over active steps (cleared after production decompositions under DOMAIN_TIMEBINS=1, exponentially decayed otherwise); predictive like P[].GravWork */
     signed char MinHydroWorkBin;    /*!< smallest timebin it was active on, -1 if none */
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
     unsigned char SpawnedEjectaOrigin; /*!< zero if unknown or ordinary, one for Type-4 ejecta, two for other spawned gas */

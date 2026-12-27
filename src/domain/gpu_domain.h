@@ -80,7 +80,7 @@ void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix
                                     struct GpuResizeTiming *timing);
 int resize_particle_storage_at_domain_boundary(int new_maxpart);
 
-bool gpu_domain_reset_work_history(int n);
+bool gpu_domain_reset_work_history(int n, float decay = 0.0f);
 
 /* Fallback pack reusing the export order a declined direct exchange already left on the device.
  * Returns 0 (untouched) if that order is not current for (n, count_togo). */

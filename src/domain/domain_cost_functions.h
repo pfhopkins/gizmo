@@ -37,6 +37,27 @@ DOMAIN_COST_FUNCTION void domain_clear_work_history_core(int i, particle_data *p
     if(p[i].Type == 0) {cells[i].HydroWorkEstimate = 0; cells[i].MinHydroWorkBin = -1;}
 }
 
+/* Exponentially decay per-particle work history by `decay` (exact plain IEEE-754 float multiply
+ * across host and device, flushing < 1e-6f to 0.0f for subnormal hygiene) and reset Min*WorkBin
+ * to -1 so the per-interval field invariant stays intact. Preserves persistent CellP[].LastSubcycleWork. */
+DOMAIN_COST_FUNCTION void domain_decay_work_history_core(int i, particle_data *p, gas_cell_data *cells, float decay)
+{
+    float gw = p[i].GravWork * decay;
+    p[i].GravWork = (gw < 1.0e-6f) ? 0.0f : gw;
+    p[i].MinGravWorkBin = -1;
+#if defined(GALSF) && !defined(CHIMES)
+    float ew = p[i].ExtraWorkEstimate * decay;
+    p[i].ExtraWorkEstimate = (ew < 1.0e-6f) ? 0.0f : ew;
+    p[i].MinExtraWorkBin = -1;
+#endif
+    if(p[i].Type == 0)
+    {
+        float hw = cells[i].HydroWorkEstimate * decay;
+        cells[i].HydroWorkEstimate = (hw < 1.0e-6f) ? 0.0f : hw;
+        cells[i].MinHydroWorkBin = -1;
+    }
+}
+
 /* Per-particle inputs of the domain costing, gathered once per decomposition (32 bytes). */
 struct domain_particle_record
 {
