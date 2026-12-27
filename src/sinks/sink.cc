@@ -683,11 +683,7 @@ int sink_isactive(int i)
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
 double sink_bh_wind_mdot(const struct particle_data& sink)
 {
-#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
-    return DMAX(sink.Sink_Mdot_ROI - sink.Sink_Mdot, 0.);
-#else
-    return (1. - All.Sink_accreted_fraction) / All.Sink_accreted_fraction * sink.Sink_Mdot;
-#endif
+    return sink_bh_wind_mdot_core(sink, All.Sink_accreted_fraction);
 }
 #endif
 

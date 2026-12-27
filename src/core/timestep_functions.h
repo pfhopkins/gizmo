@@ -1247,6 +1247,15 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 #if defined(GALSF) && !defined(GR_TABULATED_COSMOLOGY) && !defined(GR_TABULATED_COSMOLOGY_H) && !defined(GR_TABULATED_COSMOLOGY_G)
 #define GIZMO_TIMESTEP_STELLAR_AGE_DEVICE
 #endif
+#if defined(SINK_PARTICLES) \
+    && !defined(SINGLE_STAR_TIMESTEPPING) \
+    && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) \
+    && !defined(SINGLE_STAR_FB_JETS) \
+    && !defined(TURB_DRIVING) \
+    && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES) \
+    && !defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+#define GIZMO_TIMESTEP_SINK_DEVICE
+#endif
 
 #endif /* GIZMO_TIMESTEP_FUNCTIONS_H */
 
@@ -2549,7 +2558,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
 
 
-#if defined(SINK_PARTICLES) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
+#if defined(SINK_PARTICLES) && (defined(GIZMO_TIMESTEP_ASSIGN_HOST) || defined(GIZMO_TIMESTEP_SINK_DEVICE))
     if(pp[p].Type == 5)
     {
 #if !defined(SINGLE_STAR_SINK_DYNAMICS) && defined(GALSF)
@@ -2568,13 +2577,13 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #else
             dt_accr = 0.1 * DMIN(pp[p].Sink_Mass, All.MaxMassForParticleSplit) / pp[p].Sink_Mdot;
 #endif
-#ifdef SINGLE_STAR_FB_JETS
+#if defined(SINGLE_STAR_FB_JETS) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
             dt_accr = DMIN(dt_accr, target_mass_for_wind_spawning(p) / pp[p].Sink_Mdot);
 #endif
         } // if(pp[p].Sink_Mdot > 0 && pp[p].Sink_Mass > 0)
 #if defined(FIRE_BHS)
         double dt_evol = 4.2e5 / UNIT_TIME_IN_YR; // totally arbitrary hard-coding here //
-#ifdef TURB_DRIVING
+#if defined(TURB_DRIVING) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
         if(dt_evol > 1.e-3*st_return_mode_correlation_time()) {dt_evol=1.e-3*st_return_mode_correlation_time();}
 #endif
         if(dt_accr > dt_evol) {dt_accr=dt_evol;}
@@ -2585,7 +2594,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         if(dt_ngbs > 0) {dt_ngbs = DMAX(dt_ngbs, All.MinSizeTimestep);} /* neighbours on steps below the floor only exist while a snapshot restart ramps everything up from its smallest step (IO_GRADUAL_SNAPSHOT_RESTART); that ramp, not this limiter, holds the sink's step down then */
         if(dt > dt_ngbs && dt_ngbs > 0) {dt = 1.01 * dt_ngbs; }
 
-#if defined(SINGLE_STAR_TIMESTEPPING)
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
 	    if(pp[p].DensityAroundParticle > 0)
 	    {
             double eps = DMAX( KERNEL_CORE_SIZE*ForceSoftening_KernelRadius_P(p, pp), pp[p].Sink_dr_to_NearestGasNeighbor);
@@ -2617,7 +2626,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             if(dt > dt_min && dt_min > 0) dt = 1.01 * dt_min;
         }
 #endif // SINGLE_STAR_TIMESTEPPING
-#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
 #ifdef SINGLE_STAR_FB_WINDS
         if(pp[p].ProtoStellarStage == 5) {
             double mdot_spawn = single_star_wind_mdot(p,1); // also (re)decides the star's wind_mode
@@ -2639,7 +2648,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
     } // if(pp[p].Type == 5)
 
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) /* KYSu: here for de-bugging jet injection model right now */
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) && defined(GIZMO_TIMESTEP_ASSIGN_HOST) /* KYSu: here for de-bugging jet injection model right now */
     if((pp[p].Type==5) || (pp[p].Type==0 && pp[p].ID==All.SpawnedWindCellID && cell[p].IniDen<0)) {if(dt>All.Sink_spawn_injectionradius/All.Sink_outflow_velocity && All.Sink_spawn_injectionradius>0 && All.Sink_outflow_velocity>0) {dt=All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;}}
 #endif
 #endif // SINK_PARTICLES
@@ -2655,12 +2664,17 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     /* convert the physical timestep to dloga if needed. Note: If comoving integration has not been selected, All.cf_hubble_a=1. */
     dt *= All.cf_hubble_a;
 
-#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS) && (defined(GIZMO_TIMESTEP_ASSIGN_HOST) || defined(GIZMO_TIMESTEP_SINK_DEVICE))
     if(pp[p].Type == 5) {
-        const double wind_mdot = sink_bh_wind_mdot(pp[p]);
+        const double wind_mdot = sink_bh_wind_mdot_core(pp[p], All.Sink_accreted_fraction);
         if(wind_mdot > 0.) {
             // Accrue approximately one STARFORGE-style launch packet per step.
-            const double packet_mass = sink_bh_wind_packet_size() * target_mass_for_wind_spawning(p);
+#ifdef GIZMO_TIMESTEP_ASSIGN_HOST
+            const double target_wind_mass = target_mass_for_wind_spawning(p);
+#else
+            const double target_wind_mass = target_mass_for_wind_spawning_bh_core(pp[p], All.Sink_outflow_particlemass);
+#endif
+            const double packet_mass = sink_bh_wind_packet_size_core() * target_wind_mass;
             const double min_ticks = 2. * All.Timebase_interval * timestep_dilation_factor(p, pp);
             const double min_step = 1.01 * DMAX(All.MinSizeTimestep, min_ticks);
             if(packet_mass > 0.) {

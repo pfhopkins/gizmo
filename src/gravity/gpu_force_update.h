@@ -9,6 +9,7 @@ struct GpuPmFftGeometry {
     ptrdiff_t nx, x_first, ny, y_first;
     const ptrdiff_t *x_counts, *x_starts;
     const ptrdiff_t *y_slabs;   // {count, first} pairs in MPI rank order
+    int half_grid_nonperiodic = 0; // 1 iff all deposited density lies in x < grid/2 and consumers read only x < grid/2
 };
 
 struct GpuPmFftTimes {

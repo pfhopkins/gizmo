@@ -397,8 +397,7 @@ static SinkWindMix sink_wind_mix(int i, double target_mass)
 #ifndef SINGLE_STAR_SINK_DYNAMICS
 int sink_bh_wind_packet_size()
 {
-    const int configured = DMAX(2, (int)SINK_WIND_SPAWN);
-    return configured + configured % 2;
+    return sink_bh_wind_packet_size_core();
 }
 #endif
 
@@ -1596,7 +1595,9 @@ double target_mass_for_wind_spawning(int i)
     }
 #endif // single-star if above 
 
-#if defined(SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS)
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+    return target_mass_for_wind_spawning_bh_core(P[i], All.Sink_outflow_particlemass);
+#elif defined(SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS)
     return All.Sink_outflow_particlemass * P[i].Sink_Formation_Mass;
 #else
     return All.Sink_outflow_particlemass;

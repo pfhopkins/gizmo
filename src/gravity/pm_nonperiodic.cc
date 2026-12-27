@@ -2644,13 +2644,53 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 
       /* Device-resident slab path: when rocFFT is available and the sparse P2P plan is active (or NTask==1),
        * exchange ONLY sparse densities over MPI and scatter directly into rocFFT's device x-slab, avoiding
-       * full-grid host zeroing, host scatter, and pageable 512MB H2D/D2H bounces. */
+       * full-grid host zeroing, host scatter, and pageable 512MB H2D/D2H bounces.
+       * Half-grid invariant check: verify collectively that no rank deposited any CIC cell at x >= GRID/2
+       * (O(NTask) when no rank straddles GRID/2; exact scan on any straddling bucket) and fuse into the
+       * same 2-int MPI_Allreduce as use_sparse_rocfft (zero extra collectives). */
       const int can_sparse_rocfft = (pm_rocfft_y_slabs && (NTask == 1 || p2p_plan.active)
                                      && num_field_points >= 0 && num_field_points <= INT_MAX) ? 1 : 0;
+      int local_half_grid_ok = ((GRID >= 2) && ((GRID & 1) == 0)) ? 1 : 0;
+      if(pm_rocfft_y_slabs && local_half_grid_ok)
+        {
+          const large_array_offset half_x_limit = (large_array_offset)(GRID / 2)
+                                                * (large_array_offset)GRID * (large_array_offset)GRID2;
+          for(int t = 0; t < NTask && local_half_grid_ok; t++)
+            {
+              const int cnt = localfield_count[t];
+              if(cnt <= 0 || slabs_per_task[t] <= 0) {continue;}
+              if(first_slab_of_task[t] >= GRID / 2)
+                {
+                  local_half_grid_ok = 0;
+                }
+              else if(first_slab_of_task[t] + slabs_per_task[t] > GRID / 2)
+                {
+                  const int off0 = localfield_offset[t];
+                  for(int k = 0; k < cnt; k++)
+                    {
+                      if(localfield_globalindex[off0 + k] >= half_x_limit) {local_half_grid_ok = 0; break;}
+                    }
+                }
+            }
+        }
       int use_sparse_rocfft = 0;
+      int use_half_grid_rocfft = 0;
       if(pm_rocfft_y_slabs)
         {
-          MPI_Allreduce(&can_sparse_rocfft, &use_sparse_rocfft, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+          int roc_flags_loc[2] = {can_sparse_rocfft, local_half_grid_ok};
+          int roc_flags_all[2] = {0, 0};
+          MPI_Allreduce(roc_flags_loc, roc_flags_all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+          use_sparse_rocfft = roc_flags_all[0];
+          use_half_grid_rocfft = roc_flags_all[1];
+          if(!use_half_grid_rocfft && ThisTask == 0)
+            {
+              static int warned_half_grid = 0;
+              if(!warned_half_grid)
+                {
+                  warned_half_grid = 1;
+                  PRINT_WARNING("PM non-periodic half-grid rocFFT pruning disabled on this step (deposit reached x >= GRID/2); using full-grid rocFFT");
+                }
+            }
         }
 
       struct PmRocfftSlabGuard {
@@ -2674,7 +2714,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
           report_memory_usage(&HighMark_pmnonperiodic, "PM_NONPERIODIC");
 
           const GpuPmFftGeometry geom{GRID, nslab_x, slabstart_x, nslab_y, slabstart_y,
-                                      slabs_per_task, first_slab_of_task, pm_rocfft_y_slabs};
+                                      slabs_per_task, first_slab_of_task, pm_rocfft_y_slabs, use_half_grid_rocfft};
           const void *green = fft_of_kernel[grnr];
           int kernel_id = grnr;
 #ifdef DM_SCALARFIELD_SCREENING
@@ -2746,7 +2786,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
           if(pm_rocfft_y_slabs)
             {
               const GpuPmFftGeometry geom{GRID, nslab_x, slabstart_x, nslab_y, slabstart_y,
-                                          slabs_per_task, first_slab_of_task, pm_rocfft_y_slabs};
+                                          slabs_per_task, first_slab_of_task, pm_rocfft_y_slabs, use_half_grid_rocfft};
               const void *green = fft_of_kernel[grnr];
               int kernel_id = grnr;
 #ifdef DM_SCALARFIELD_SCREENING
