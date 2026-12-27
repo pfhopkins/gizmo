@@ -418,12 +418,17 @@ struct MlCfDevWs {
     Kokkos::View<double*,          MlCfMemSpace> d_work_h1;  /* pre-allocated endpoint grav softening kernel for work reduction */
     Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_pos;  /* pre-allocated Mode 2 KDK buffers (zero rank-local alloc before MPI!) */
     Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_vel;
+    Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_vel_half;
     Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_acc;
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_u;
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_rho;
     Kokkos::View<double*[3],       MlCfMemSpace> d_kdk_aext;
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_u_new;
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_rho_new;
+    Kokkos::View<double*,          MlCfMemSpace> d_kdk_du_rate;
+    Kokkos::View<double*,          MlCfMemSpace> d_kdk_drho_rate;
+    Kokkos::View<double*,          MlCfMemSpace> d_kdk_du_prev;
+    Kokkos::View<double*,          MlCfMemSpace> d_kdk_drho_prev;
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_pack;
     Kokkos::View<MlCfMemberOut*,   MlCfMemSpace> d_out;
     /* Pre-allocated host mirrors (zero rank-local host allocation after collective ws.ensure()!) */
@@ -460,15 +465,20 @@ struct MlCfDevWs {
             d_r1_rel      = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_r1rel", ncap);
             d_open_ag0    = Kokkos::View<double*[4],       MlCfMemSpace>("ml_cf_open_ag0", ncap);
             d_work_h1     = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_work_h1", ncap);
-            d_kdk_pos     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_pos", ncap);
-            d_kdk_vel     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_vel", ncap);
-            d_kdk_acc     = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_acc", ncap);
-            d_kdk_u       = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_u", ncap);
-            d_kdk_rho     = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_rho", ncap);
-            d_kdk_aext    = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_aext", ncap);
-            d_kdk_u_new   = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_unew", ncap);
-            d_kdk_rho_new = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_rnew", ncap);
-            d_kdk_pack    = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_pack", ncap * 6u);
+            d_kdk_pos       = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_pos", ncap);
+            d_kdk_vel       = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_vel", ncap);
+            d_kdk_vel_half  = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_vh", ncap);
+            d_kdk_acc       = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_acc", ncap);
+            d_kdk_u         = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_u", ncap);
+            d_kdk_rho       = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_rho", ncap);
+            d_kdk_aext      = Kokkos::View<double*[3],       MlCfMemSpace>("ml_cf_kdk_aext", ncap);
+            d_kdk_u_new     = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_unew", ncap);
+            d_kdk_rho_new   = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_rnew", ncap);
+            d_kdk_du_rate   = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_dur", ncap);
+            d_kdk_drho_rate = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_drr", ncap);
+            d_kdk_du_prev   = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_dup", ncap);
+            d_kdk_drho_prev = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_drp", ncap);
+            d_kdk_pack      = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_pack", ncap * 8u);
             d_out         = Kokkos::View<MlCfMemberOut*,   MlCfMemSpace>("ml_cf_out", ncap);
             d_cell_off    = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_coff", ML_CF_MAX_CELLS + 1);
             h_mem         = Kokkos::create_mirror_view(d_mem);
@@ -505,15 +515,20 @@ struct MlCfDevWs {
         d_r1_rel      = {};
         d_open_ag0    = {};
         d_work_h1     = {};
-        d_kdk_pos     = {};
-        d_kdk_vel     = {};
-        d_kdk_acc     = {};
-        d_kdk_u       = {};
-        d_kdk_rho     = {};
-        d_kdk_aext    = {};
-        d_kdk_u_new   = {};
-        d_kdk_rho_new = {};
-        d_kdk_pack    = {};
+        d_kdk_pos       = {};
+        d_kdk_vel       = {};
+        d_kdk_vel_half  = {};
+        d_kdk_acc       = {};
+        d_kdk_u         = {};
+        d_kdk_rho       = {};
+        d_kdk_aext      = {};
+        d_kdk_u_new     = {};
+        d_kdk_rho_new   = {};
+        d_kdk_du_rate   = {};
+        d_kdk_drho_rate = {};
+        d_kdk_du_prev   = {};
+        d_kdk_drho_prev = {};
+        d_kdk_pack      = {};
         d_out         = {};
         h_mem         = {};
         h_ngb         = {};
@@ -1068,11 +1083,16 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             d_rho(i) = ml_cf_fmax(1.0e-30, mi.rho);
         });
 
-    auto d_aext    = ws.d_kdk_aext;
-    auto d_u_new   = ws.d_kdk_u_new;
-    auto d_rho_new = ws.d_kdk_rho_new;
-    auto d_pack    = ws.d_kdk_pack;
-    auto h_pack    = ws.h_kdk_pack;
+    auto d_aext      = ws.d_kdk_aext;
+    auto d_vel_half  = ws.d_kdk_vel_half;
+    auto d_u_save    = ws.d_kdk_u_new;
+    auto d_rho_save  = ws.d_kdk_rho_new;
+    auto d_du_rate   = ws.d_kdk_du_rate;
+    auto d_drho_rate = ws.d_kdk_drho_rate;
+    auto d_du_prev   = ws.d_kdk_du_prev;
+    auto d_drho_prev = ws.d_kdk_drho_prev;
+    auto d_pack      = ws.d_kdk_pack;
+    auto h_pack      = ws.h_kdk_pack;
 
     using TeamPol    = Kokkos::TeamPolicy<MlCfExecSpace>;
     using TeamMem    = typename TeamPol::member_type;
@@ -1080,7 +1100,7 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
     const int n_loc_rows = (n_all > my_rank) ? ((n_all - my_rank + n_ranks - 1) / n_ranks) : 0;
 
     auto compute_internal_accel = [&](bool subtract_to_ext) {
-        const int stride = subtract_to_ext ? 6 : 5;
+        const int stride = subtract_to_ext ? 8 : 5;
         if(n_ranks > 1) {
             Kokkos::parallel_for("ml_cf_kdk_zero_pack",
                 Kokkos::RangePolicy<MlCfExecSpace>(0, n_all * stride),
@@ -1154,34 +1174,28 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
                             const double acc1 = pa.ag[1] + pa.ap[1] + aex1;
                             const double acc2 = pa.ag[2] + pa.ap[2] + aex2;
                             if(n_ranks > 1) {
-                                d_pack(i * 6 + 0) = aex0; d_pack(i * 6 + 1) = aex1; d_pack(i * 6 + 2) = aex2;
-                                d_pack(i * 6 + 3) = acc0; d_pack(i * 6 + 4) = acc1; d_pack(i * 6 + 5) = acc2;
+                                d_pack(i * 8 + 0) = aex0; d_pack(i * 8 + 1) = aex1; d_pack(i * 8 + 2) = aex2;
+                                d_pack(i * 8 + 3) = acc0; d_pack(i * 8 + 4) = acc1; d_pack(i * 8 + 5) = acc2;
+                                d_pack(i * 8 + 6) = pa.du;
+                                d_pack(i * 8 + 7) = pa.drho;
                             } else {
-                                d_aext(i, 0) = aex0; d_aext(i, 1) = aex1; d_aext(i, 2) = aex2;
-                                d_acc(i, 0)  = acc0; d_acc(i, 1)  = acc1; d_acc(i, 2)  = acc2;
-                                d_u_new(i)   = d_u(i);
-                                d_rho_new(i) = d_rho(i);
+                                d_aext(i, 0)   = aex0; d_aext(i, 1) = aex1; d_aext(i, 2) = aex2;
+                                d_acc(i, 0)    = acc0; d_acc(i, 1)  = acc1; d_acc(i, 2)  = acc2;
+                                d_du_rate(i)   = pa.du;
+                                d_drho_rate(i) = pa.drho;
                             }
                         } else {
                             const double acc0 = pa.ag[0] + pa.ap[0] + d_aext(i, 0);
                             const double acc1 = pa.ag[1] + pa.ap[1] + d_aext(i, 1);
                             const double acc2 = pa.ag[2] + pa.ap[2] + d_aext(i, 2);
-                            double un = d_u(i), rn = d_rho(i);
-                            if(mi.is_gas) {
-                                const double lim = 0.5 * d_u(i) / hdt;
-                                const double du_cool_sub = d_duc(i) / (double)n_sub;
-                                const double du_b_i = is_b_target ? dub_ext : 0.0;
-                                un = ml_cf_fmax(u_min, d_u(i) + hdt * (ml_cf_clamp(pa.du, -lim, lim) + du_b_i) + du_cool_sub);
-                                const double dln_r = ml_cf_clamp((pa.drho / ml_cf_fmax(1.0e-30, d_rho(i))) * hdt, -0.25, 0.25);
-                                rn = ml_cf_fmax(1.0e-30, d_rho(i) * exp(dln_r));
-                            }
                             if(n_ranks > 1) {
                                 d_pack(i * 5 + 0) = acc0; d_pack(i * 5 + 1) = acc1; d_pack(i * 5 + 2) = acc2;
-                                d_pack(i * 5 + 3) = un;   d_pack(i * 5 + 4) = rn;
+                                d_pack(i * 5 + 3) = pa.du;
+                                d_pack(i * 5 + 4) = pa.drho;
                             } else {
-                                d_acc(i, 0)  = acc0; d_acc(i, 1) = acc1; d_acc(i, 2) = acc2;
-                                d_u_new(i)   = un;
-                                d_rho_new(i) = rn;
+                                d_acc(i, 0)    = acc0; d_acc(i, 1) = acc1; d_acc(i, 2) = acc2;
+                                d_du_rate(i)   = pa.du;
+                                d_drho_rate(i) = pa.drho;
                             }
                         }
                     });
@@ -1196,40 +1210,73 @@ static void ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             if(subtract_to_ext) {
                 Kokkos::parallel_for("ml_cf_kdk_unpack_ext", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
                     KOKKOS_LAMBDA(const int i) {
-                        d_aext(i, 0) = d_pack(i * 6 + 0); d_aext(i, 1) = d_pack(i * 6 + 1); d_aext(i, 2) = d_pack(i * 6 + 2);
-                        d_acc(i, 0)  = d_pack(i * 6 + 3); d_acc(i, 1)  = d_pack(i * 6 + 4); d_acc(i, 2)  = d_pack(i * 6 + 5);
-                        d_u_new(i)   = d_u(i);
-                        d_rho_new(i) = d_rho(i);
+                        d_aext(i, 0)   = d_pack(i * 8 + 0); d_aext(i, 1) = d_pack(i * 8 + 1); d_aext(i, 2) = d_pack(i * 8 + 2);
+                        d_acc(i, 0)    = d_pack(i * 8 + 3); d_acc(i, 1)  = d_pack(i * 8 + 4); d_acc(i, 2)  = d_pack(i * 8 + 5);
+                        d_du_rate(i)   = d_pack(i * 8 + 6);
+                        d_drho_rate(i) = d_pack(i * 8 + 7);
                     });
             } else {
                 Kokkos::parallel_for("ml_cf_kdk_unpack_step", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
                     KOKKOS_LAMBDA(const int i) {
-                        d_acc(i, 0)  = d_pack(i * 5 + 0); d_acc(i, 1) = d_pack(i * 5 + 1); d_acc(i, 2) = d_pack(i * 5 + 2);
-                        d_u_new(i)   = d_pack(i * 5 + 3);
-                        d_rho_new(i) = d_pack(i * 5 + 4);
+                        d_acc(i, 0)    = d_pack(i * 5 + 0); d_acc(i, 1) = d_pack(i * 5 + 1); d_acc(i, 2) = d_pack(i * 5 + 2);
+                        d_du_rate(i)   = d_pack(i * 5 + 3);
+                        d_drho_rate(i) = d_pack(i * 5 + 4);
                     });
             }
         }
-        if(!subtract_to_ext) {
-            std::swap(d_u, d_u_new);
-            std::swap(d_rho, d_rho_new);
-        }
     };
 
+    /* 2nd-order time-centered Heun-KDK substepper: predicts (x_{s+1}, v_pred, rho_pred, u_pred)
+     * BEFORE evaluating endpoint pressure/AV/gravity forces so forces never lag thermodynamics,
+     * then closes (v, rho, u) with trapezoidal rates (reduces identically to symplectic KDK when !has_gas). */
     compute_internal_accel(true);
     for(int s = 0; s < n_sub; s++) {
-        Kokkos::parallel_for("ml_cf_kdk_drift", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+        Kokkos::parallel_for("ml_cf_kdk_drift_pred", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
             KOKKOS_LAMBDA(const int i) {
+                const MlCfMemberState mi = d_mem(i);
                 for(int d = 0; d < 3; d++) {
-                    d_vel(i, d) += 0.5 * hdt * d_acc(i, d);
-                    d_pos(i, d) += hdt * d_vel(i, d);
+                    const double vh  = d_vel(i, d) + 0.5 * hdt * d_acc(i, d);
+                    d_vel_half(i, d) = vh;
+                    d_pos(i, d)     += hdt * vh;
+                    d_vel(i, d)      = vh + 0.5 * hdt * d_acc(i, d);
+                }
+                if(mi.is_gas) {
+                    const double u0   = d_u(i);
+                    const double rho0 = d_rho(i);
+                    const double du0  = d_du_rate(i);
+                    const double dr0  = d_drho_rate(i);
+                    d_u_save(i)    = u0;
+                    d_rho_save(i)  = rho0;
+                    d_du_prev(i)   = du0;
+                    d_drho_prev(i) = dr0;
+                    const bool is_b_target = (apply_bndry_hyd != 0) && (!use_bndry_subset || (mi.is_bndry != 0));
+                    const double lim = 0.5 * u0 / hdt;
+                    const double du_cool_sub = d_duc(i) / (double)n_sub;
+                    const double du_b_i = is_b_target ? dub_ext : 0.0;
+                    d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * (ml_cf_clamp(du0, -lim, lim) + du_b_i) + du_cool_sub);
+                    const double dln_r = ml_cf_clamp((dr0 / ml_cf_fmax(1.0e-30, rho0)) * hdt, -0.25, 0.25);
+                    d_rho(i) = ml_cf_fmax(1.0e-30, rho0 * exp(dln_r));
                 }
             });
         compute_internal_accel(false);
-        Kokkos::parallel_for("ml_cf_kdk_kick", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
+        Kokkos::parallel_for("ml_cf_kdk_kick_corr", Kokkos::RangePolicy<MlCfExecSpace>(0, n_all),
             KOKKOS_LAMBDA(const int i) {
+                const MlCfMemberState mi = d_mem(i);
                 for(int d = 0; d < 3; d++) {
-                    d_vel(i, d) += 0.5 * hdt * d_acc(i, d);
+                    d_vel(i, d) = d_vel_half(i, d) + 0.5 * hdt * d_acc(i, d);
+                }
+                if(mi.is_gas) {
+                    const double u0     = d_u_save(i);
+                    const double rho0   = d_rho_save(i);
+                    const double du_mid = 0.5 * (d_du_prev(i) + d_du_rate(i));
+                    const double dr_mid = 0.5 * (d_drho_prev(i) + d_drho_rate(i));
+                    const bool is_b_target = (apply_bndry_hyd != 0) && (!use_bndry_subset || (mi.is_bndry != 0));
+                    const double lim = 0.5 * u0 / hdt;
+                    const double du_cool_sub = d_duc(i) / (double)n_sub;
+                    const double du_b_i = is_b_target ? dub_ext : 0.0;
+                    d_u(i)   = ml_cf_fmax(u_min, u0 + hdt * (ml_cf_clamp(du_mid, -lim, lim) + du_b_i) + du_cool_sub);
+                    const double dln_r = ml_cf_clamp((dr_mid / ml_cf_fmax(1.0e-30, rho0)) * hdt, -0.25, 0.25);
+                    d_rho(i) = ml_cf_fmax(1.0e-30, rho0 * exp(dln_r));
                 }
             });
     }
@@ -3347,6 +3394,86 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 if(!(ai_x < 0.0) || !(aj_x > 0.0) || !(dK_dt < 0.0) || !(du_a > 0.0) || !(dr_a > 0.0) ||
                    std::fabs(dK_dt + dU_dt) > 1.0e-13 * std::fabs(dU_dt)) {
                     ok = 0;
+                }
+            }
+
+            /* 5e. Mode 2 Heun-KDK substep refinement convergence check on compressing gas:
+             *     Verify v, rho, and u converge monotonically under substep refinement (1x -> 2x -> 4x vs 16x)! */
+            {
+                const int N_CG = 16;
+                std::vector<MlCfMemberState> cg_all((size_t)N_CG);
+                MlCfPocketMeta m_cg{};
+                m_cg.r_cut = 1.0; m_cg.G_const = 0.0; m_cg.gamma_gas = 5.0 / 3.0;
+                m_cg.u_min = 1.0e-4; m_cg.has_gas = 1;
+                for(int i = 0; i < N_CG; i++) {
+                    const double th = 2.0 * M_PI * (double)i / (double)N_CG;
+                    const double rad = 0.35 + 0.12 * (double)(i % 3);
+                    const double zz  = 0.10 * ((i % 2 == 0) ? 1.0 : -1.0);
+                    cg_all[(size_t)i].key = {(uint64_t)(9000 + i), 0ULL, 0ULL};
+                    cg_all[(size_t)i].x[0] = rad * std::cos(th);
+                    cg_all[(size_t)i].x[1] = rad * std::sin(th);
+                    cg_all[(size_t)i].x[2] = zz;
+                    /* Uniform inward compression */
+                    cg_all[(size_t)i].v[0] = -0.6 * cg_all[(size_t)i].x[0];
+                    cg_all[(size_t)i].v[1] = -0.6 * cg_all[(size_t)i].x[1];
+                    cg_all[(size_t)i].v[2] = -0.6 * cg_all[(size_t)i].x[2];
+                    cg_all[(size_t)i].mass = 0.05;
+                    cg_all[(size_t)i].h = 0.45;
+                    cg_all[(size_t)i].h_kernel = 0.45;
+                    cg_all[(size_t)i].eps_grav = 0.05;
+                    cg_all[(size_t)i].dt_loc = 0.02;
+                    cg_all[(size_t)i].is_gas = 1;
+                    cg_all[(size_t)i].rho = 1.0;
+                    cg_all[(size_t)i].u = 0.25;
+                    cg_all[(size_t)i].gamma_eos = 5.0 / 3.0;
+                    cg_all[(size_t)i].cs = std::sqrt((5.0 / 3.0) * (2.0 / 3.0) * 0.25);
+                }
+                const double dt_cg = 0.08;
+                std::vector<double> ub_cg((size_t)N_CG, 0.25), duc_cg((size_t)N_CG, 0.0);
+                std::vector<MlCfMemberOut> o1((size_t)N_CG), o2((size_t)N_CG), o4((size_t)N_CG), oref((size_t)N_CG);
+                if(!g_cf_ctx.ws.ensure((size_t)N_CG)) {
+                    ok = 0;
+                } else {
+                    auto run_cg = [&](int mult, std::vector<MlCfMemberOut> &out_v) {
+                        for(int i = 0; i < N_CG; i++) {
+                            g_cf_ctx.ws.h_mem(i) = cg_all[(size_t)i];
+                            g_cf_ctx.ws.h_duc(i) = duc_cg[(size_t)i];
+                        }
+                        Kokkos::deep_copy(Kokkos::subview(g_cf_ctx.ws.d_mem, std::make_pair(0, N_CG)),
+                                          Kokkos::subview(g_cf_ctx.ws.h_mem, std::make_pair(0, N_CG)));
+                        Kokkos::deep_copy(Kokkos::subview(g_cf_ctx.ws.d_duc, std::make_pair(0, N_CG)),
+                                          Kokkos::subview(g_cf_ctx.ws.h_duc, std::make_pair(0, N_CG)));
+                        ml_cf_propose_classical_kdk_dev(MPI_COMM_SELF, g_cf_ctx.ws, cg_all, m_cg, dt_cg, 0.02, mult);
+                        Kokkos::deep_copy(Kokkos::subview(g_cf_ctx.ws.h_out, std::make_pair(0, N_CG)),
+                                          Kokkos::subview(g_cf_ctx.ws.d_out, std::make_pair(0, N_CG)));
+                        for(int i = 0; i < N_CG; i++) {out_v[(size_t)i] = g_cf_ctx.ws.h_out(i);}
+                    };
+                    run_cg(1, o1); run_cg(2, o2); run_cg(4, o4); run_cg(16, oref);
+                    for(int i = 0; i < N_CG; i++) {
+                        if(!o1[(size_t)i].ok || !o2[(size_t)i].ok || !o4[(size_t)i].ok || !oref[(size_t)i].ok) {ok = 0;}
+                    }
+                    auto max_errs = [&](const std::vector<MlCfMemberOut> &o, double &ev, double &er, double &eu) {
+                        ev = er = eu = 0.0;
+                        for(int i = 0; i < N_CG; i++) {
+                            const double dv = std::sqrt(
+                                (o[(size_t)i].v1[0] - oref[(size_t)i].v1[0])*(o[(size_t)i].v1[0] - oref[(size_t)i].v1[0]) +
+                                (o[(size_t)i].v1[1] - oref[(size_t)i].v1[1])*(o[(size_t)i].v1[1] - oref[(size_t)i].v1[1]) +
+                                (o[(size_t)i].v1[2] - oref[(size_t)i].v1[2])*(o[(size_t)i].v1[2] - oref[(size_t)i].v1[2]));
+                            const double dr = std::fabs(o[(size_t)i].rho1 - oref[(size_t)i].rho1);
+                            const double du = std::fabs(o[(size_t)i].u1   - oref[(size_t)i].u1);
+                            if(dv > ev) {ev = dv;} if(dr > er) {er = dr;} if(du > eu) {eu = du;}
+                        }
+                    };
+                    double ev1=0, er1=0, eu1=0, ev2=0, er2=0, eu2=0, ev4=0, er4=0, eu4=0;
+                    max_errs(o1, ev1, er1, eu1);
+                    max_errs(o2, ev2, er2, eu2);
+                    max_errs(o4, ev4, er4, eu4);
+                    /* Every quantity (v, rho, u) must show genuine non-zero compression and 2nd-order refinement! */
+                    if(!(ev1 > 0.0) || !(er1 > 0.0) || !(eu1 > 0.0) ||
+                       !(ev2 < 0.4 * ev1) || !(er2 < 0.4 * er1) || !(eu2 < 0.4 * eu1) ||
+                       !(ev4 < 0.4 * ev2) || !(er4 < 0.4 * er2) || !(eu4 < 0.4 * eu2)) {
+                        ok = 0;
+                    }
                 }
             }
 

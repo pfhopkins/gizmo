@@ -836,7 +836,8 @@ bool ss_refresh_forces_for_cf_reconcile(void)
 static inline bool ss_coreflow_eligible(void)
 {
 #if !defined(GIZMO_ML_STANDALONE_TEST) && !defined(PMGRID) && (NUMDIMS == 3) && \
-    !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC))
+    !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) && \
+    !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) && !defined(DM_FUZZY) && !defined(DM_SIDM)
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
         ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
