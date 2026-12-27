@@ -397,24 +397,32 @@ int ml_ss_choose_anchor_subgrid_collective(
     if(!(dt_w > 1.0e-30) || !(m_bh > 0.0) || !(G_const > 0.0)) {return M_MIN;}
     double loc_om_max = 0.0;
     const double r0b0 = r0_bh[0], r0b1 = r0_bh[1], r0b2 = r0_bh[2];
+    int sub_loc = 1;
     if(n_other_local > 0) {
-        Kokkos::parallel_reduce("ml_ss_anc_ommax",
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_other_local),
-            KOKKOS_LAMBDA(const int k, double &om_mx) {
-                const double mk = d_mem(k, 6), hk = d_mem(k, 7);
-                if(!(mk > 0.0)) {return;}
-                const double dx = d_mem(k, 0) - r0b0, dy = d_mem(k, 1) - r0b1, dz = d_mem(k, 2) - r0b2;
-                const double hij = (h_bh > hk) ? h_bh : hk;
-                const double r2  = dx*dx + dy*dy + dz*dz;
-                const double r_u = sqrt(r2 + (0.25 * hij) * (0.25 * hij));
-                const double om_soft2 = G_const * m_bh * ml_ss_soft_dphi_dr_over_r_dev(r2, hij);
-                const double om_un2   = (r_u > 1.0e-12) ? (G_const * m_bh / (r_u * r_u * r_u)) : 0.0;
-                const double om2 = (om_un2 > om_soft2) ? om_un2 : om_soft2;
-                const double om  = (om2 > 0.0 && isfinite(om2)) ? sqrt(om2) : 0.0;
-                if(om > om_mx) {om_mx = om;}
-            }, Kokkos::Max<double>(loc_om_max));
-        exec.fence();
+        try {
+            Kokkos::parallel_reduce("ml_ss_anc_ommax",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_other_local),
+                KOKKOS_LAMBDA(const int k, double &om_mx) {
+                    const double mk = d_mem(k, 6), hk = d_mem(k, 7);
+                    if(!(mk > 0.0)) {return;}
+                    const double dx = d_mem(k, 0) - r0b0, dy = d_mem(k, 1) - r0b1, dz = d_mem(k, 2) - r0b2;
+                    const double hij = (h_bh > hk) ? h_bh : hk;
+                    const double r2  = dx*dx + dy*dy + dz*dz;
+                    const double r_u = sqrt(r2 + (0.25 * hij) * (0.25 * hij));
+                    const double om_soft2 = G_const * m_bh * ml_ss_soft_dphi_dr_over_r_dev(r2, hij);
+                    const double om_un2   = (r_u > 1.0e-12) ? (G_const * m_bh / (r_u * r_u * r_u)) : 0.0;
+                    const double om2 = (om_un2 > om_soft2) ? om_un2 : om_soft2;
+                    const double om  = (om2 > 0.0 && isfinite(om2)) ? sqrt(om2) : 0.0;
+                    if(om > om_mx) {om_mx = om;}
+                }, Kokkos::Max<double>(loc_om_max));
+            exec.fence();
+        } catch(...) {
+            sub_loc = 0;
+        }
     }
+    int sub_all = 0;
+    MPI_Allreduce(&sub_loc, &sub_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!sub_all) {return -1;}
     double glob_om_max = 0.0;
     MPI_Allreduce(&loc_om_max, &glob_om_max, 1, MPI_DOUBLE, MPI_MAX, comm);
     if(!(glob_om_max > 1.0e-18) || !std::isfinite(glob_om_max)) {return M_MIN;}
@@ -472,6 +480,10 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
 
     const int M_grid = ml_ss_choose_anchor_subgrid_collective(
         comm, exec, d_mem, n_other_local, r0_bh, m_bh, G_const, h_bh, dt_w);
+    if(M_grid <= 0) {
+        traj_out = MlSsAnchorTraj{};
+        return false;
+    }
     const int n_sub_seg = M_grid / NSEG;
     const int n_alloc = std::max(1, n_other_local);
     Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st, d_st_nxt;
@@ -509,25 +521,36 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     }
 
     /* Initialize d_st from d_mem and compute exact initial self-excluded anchor acceleration g_bh(0) */
-    Kokkos::deep_copy(exec, d_seg_sum, 0.0);
-    const double r0b0 = r0_bh[0], r0b1 = r0_bh[1], r0b2 = r0_bh[2];
-    if(n_other_local > 0) {
-        Kokkos::parallel_for("ml_ss_anc_init",
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_other_local),
-            KOKKOS_LAMBDA(const int k) {
-                for(int c6 = 0; c6 < 6; c6++) {d_st(k, c6) = d_mem(k, c6);}
-                const double mk = d_mem(k, 6), hk = d_mem(k, 7);
-                if(!(mk > 0.0)) {return;}
-                const double hij = (h_bh > hk) ? h_bh : hk;
-                const double dx = d_mem(k, 0) - r0b0, dy = d_mem(k, 1) - r0b1, dz = d_mem(k, 2) - r0b2;
-                const double df = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(dx*dx + dy*dy + dz*dz, hij);
-                Kokkos::atomic_add(&d_seg_sum(6), dx * df);
-                Kokkos::atomic_add(&d_seg_sum(7), dy * df);
-                Kokkos::atomic_add(&d_seg_sum(8), dz * df);
-            });
+    int init_loc = 1;
+    try {
+        Kokkos::deep_copy(exec, d_seg_sum, 0.0);
+        const double r0b0 = r0_bh[0], r0b1 = r0_bh[1], r0b2 = r0_bh[2];
+        if(n_other_local > 0) {
+            Kokkos::parallel_for("ml_ss_anc_init",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_other_local),
+                KOKKOS_LAMBDA(const int k) {
+                    for(int c6 = 0; c6 < 6; c6++) {d_st(k, c6) = d_mem(k, c6);}
+                    const double mk = d_mem(k, 6), hk = d_mem(k, 7);
+                    if(!(mk > 0.0)) {return;}
+                    const double hij = (h_bh > hk) ? h_bh : hk;
+                    const double dx = d_mem(k, 0) - r0b0, dy = d_mem(k, 1) - r0b1, dz = d_mem(k, 2) - r0b2;
+                    const double df = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(dx*dx + dy*dy + dz*dz, hij);
+                    Kokkos::atomic_add(&d_seg_sum(6), dx * df);
+                    Kokkos::atomic_add(&d_seg_sum(7), dy * df);
+                    Kokkos::atomic_add(&d_seg_sum(8), dz * df);
+                });
+        }
+        Kokkos::deep_copy(exec, h_seg_sum, d_seg_sum);
+        exec.fence();
+    } catch(...) {
+        init_loc = 0;
     }
-    Kokkos::deep_copy(exec, h_seg_sum, d_seg_sum);
-    exec.fence();
+    int init_all = 0;
+    MPI_Allreduce(&init_loc, &init_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!init_all) {
+        traj_out = MlSsAnchorTraj{};
+        return false;
+    }
     double loc_g0[3] = {h_seg_sum(6), h_seg_sum(7), h_seg_sum(8)}, g_bh_a[3] = {0.0, 0.0, 0.0};
     MPI_Allreduce(loc_g0, g_bh_a, 3, MPI_DOUBLE, MPI_SUM, comm);
 
@@ -557,16 +580,18 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
         int seg_unr_glob = 0;
 
         for(int it = 0; it < n_iters; it++) {
-            Kokkos::deep_copy(exec, d_seg_sum, 0.0);
-            Kokkos::deep_copy(exec, d_seg_sub, 0.0);
-            Kokkos::deep_copy(exec, d_seg_unr, 0);
-            Kokkos::deep_copy(exec, d_bad, 0);
-            const double ra0 = rb_a[0], ra1 = rb_a[1], ra2 = rb_a[2];
-            const double va0 = vb_a[0], va1 = vb_a[1], va2 = vb_a[2];
-            const double rb0 = rb_b[0], rb1 = rb_b[1], rb2 = rb_b[2];
-            const double vb0 = vb_b[0], vb1 = vb_b[1], vb2 = vb_b[2];
-            if(n_other_local > 0) {
-                Kokkos::parallel_for("ml_ss_anc_seg_kdk",
+            int it_loc = 1;
+            try {
+                Kokkos::deep_copy(exec, d_seg_sum, 0.0);
+                Kokkos::deep_copy(exec, d_seg_sub, 0.0);
+                Kokkos::deep_copy(exec, d_seg_unr, 0);
+                Kokkos::deep_copy(exec, d_bad, 0);
+                const double ra0 = rb_a[0], ra1 = rb_a[1], ra2 = rb_a[2];
+                const double va0 = vb_a[0], va1 = vb_a[1], va2 = vb_a[2];
+                const double rb0 = rb_b[0], rb1 = rb_b[1], rb2 = rb_b[2];
+                const double vb0 = vb_b[0], vb1 = vb_b[1], vb2 = vb_b[2];
+                if(n_other_local > 0) {
+                    Kokkos::parallel_for("ml_ss_anc_seg_kdk",
                     Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_other_local),
                     KOKKOS_LAMBDA(const int k) {
                         const double mk   = d_mem(k, 6);
@@ -705,10 +730,16 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                             Kokkos::atomic_add(&d_seg_unr(0), 1);
                         }
                     });
+                }
+                Kokkos::deep_copy(exec, h_seg_sum, d_seg_sum);
+                Kokkos::deep_copy(exec, h_bad, d_bad);
+                exec.fence();
+            } catch(...) {
+                it_loc = 0;
             }
-            Kokkos::deep_copy(exec, h_seg_sum, d_seg_sum);
-            Kokkos::deep_copy(exec, h_bad, d_bad);
-            exec.fence();
+            int it_all = 0;
+            MPI_Allreduce(&it_loc, &it_all, 1, MPI_INT, MPI_LAND, comm);
+            if(!it_all) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
 
             int loc_bad = h_bad(0), glob_bad = 0;
             MPI_Allreduce(&loc_bad, &glob_bad, 1, MPI_INT, MPI_SUM, comm);
@@ -738,9 +769,17 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
             }
             work_seg_fine = glob16[9];
             if(sqrt(dr2) / r_ref < 1.0e-6 && sqrt(dv2) / v_ref < 1.0e-6) {
-                Kokkos::deep_copy(exec, h_seg_sub, d_seg_sub);
-                Kokkos::deep_copy(exec, h_seg_unr, d_seg_unr);
-                exec.fence();
+                int cp_loc = 1;
+                try {
+                    Kokkos::deep_copy(exec, h_seg_sub, d_seg_sub);
+                    Kokkos::deep_copy(exec, h_seg_unr, d_seg_unr);
+                    exec.fence();
+                } catch(...) {
+                    cp_loc = 0;
+                }
+                int cp_all = 0;
+                MPI_Allreduce(&cp_loc, &cp_all, 1, MPI_INT, MPI_LAND, comm);
+                if(!cp_all) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
                 for(int b = 0; b < n_sub_seg; b++) {
                     for(int d = 0; d < 3; d++) {seg_sub_loc[(size_t)b * 3u + (size_t)d] = h_seg_sub(b, d);}
                 }

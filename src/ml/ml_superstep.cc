@@ -40,6 +40,7 @@
 #include "../system/gpu_particles_arena.h"
 #include "../gravity/forcetree.h"
 #include "../gravity/force_node_drift_sync.h"
+#include "../gravity/gravtree_force_kernel.h"
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 #include "../system/eigen_symmetric.h"
 #endif
@@ -7229,6 +7230,11 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
         if(nn_ok_all) {
             const int M_grid = ml_ss_choose_anchor_subgrid_collective(
                 comm, exec, d_mem, n_other, r0_bh, m_bh, All.G, h_bh, dt_w);
+            if(M_grid <= 0) {
+                if(l_tg1.active) {(void)ml_engine_release_lease_raw(l_tg1, fg_exec_p);}
+                if(l_tg0.active) {(void)ml_engine_release_lease_raw(l_tg0, fg_exec_p);}
+                return false;
+            }
             Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace> d_sums;
             Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_sub_j;
             Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_need;
@@ -8672,7 +8678,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
          * on GPU via Kokkos::parallel_for (< 0.2 ms, identical across 1 & N MPI ranks!) so
          * mechanical energy T + W is conserved to O(dt^3) < 0.1% on self-gravitating clouds. */
         if(g_ss_ctx.window_rt_subhydro) {
-            struct RtGravWire { double x0[3]; double x1[3]; double m; double h; };
+            struct RtGravWire { double x0[3]; double x1[3]; double m; double h; double zeta; int ptype; int ags_bf; };
             const int n_loc = (int)g_ss_ctx.open_props_local.size();
             int nr = 1, rk = 0;
             MPI_Comm_size(MPI_COMM_WORLD, &nr);
@@ -8691,7 +8697,19 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                         loc_w[(size_t)k].x1[d] = g_ss_ctx.open_props_local[(size_t)k].x1[d];
                     }
                     loc_w[(size_t)k].m = (double)P[i].Mass;
-                    loc_w[(size_t)k].h = std::max(1.0e-6, (double)ForceSoftening_KernelRadius(i));
+                    double h_i = (double)ForceSoftening_KernelRadius(i);
+                    double z_i = 0.0;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
+                    grav_target_select_soft_and_zeta(P[i].Type, (double)P[i].AGS_zeta, h_i, z_i);
+#endif
+                    loc_w[(size_t)k].h     = std::max(0.0, h_i);
+                    loc_w[(size_t)k].zeta  = z_i;
+                    loc_w[(size_t)k].ptype = (int)P[i].Type;
+#if defined(ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING)
+                    loc_w[(size_t)k].ags_bf = gravtree_ags_kernel_shared_bitflag(P[i].Type);
+#else
+                    loc_w[(size_t)k].ags_bf = 0;
+#endif
                 }
             } catch(...) {p1_loc = 0;}
             int p1_all = 0;
@@ -8705,17 +8723,21 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             const int n_all = tot_b / (int)sizeof(RtGravWire);
             if(n_all > 1 && n_all <= 16384) {
                 std::vector<RtGravWire> all_w;
-                Kokkos::View<double *[8], Kokkos::DefaultExecutionSpace> d_w;
+                Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> d_w;
+                Kokkos::View<int *[2],    Kokkos::DefaultExecutionSpace> d_wi;
                 Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> d_dv;
-                Kokkos::View<double *[8], Kokkos::DefaultExecutionSpace>::HostMirror h_w;
+                Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>::HostMirror h_w;
+                Kokkos::View<int *[2],    Kokkos::DefaultExecutionSpace>::HostMirror h_wi;
                 Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>::HostMirror h_dv;
                 int p2_loc = 1;
                 try {
                     all_w.resize((size_t)n_all);
                     if(n_loc > 0) {
-                        d_w  = Kokkos::View<double *[8], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_w", n_all);
+                        d_w  = Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_w", n_all);
+                        d_wi = Kokkos::View<int *[2],    Kokkos::DefaultExecutionSpace>("ml_ss_rtg_wi", n_all);
                         d_dv = Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>("ml_ss_rtg_dv", n_loc);
                         h_w  = Kokkos::create_mirror_view(d_w);
+                        h_wi = Kokkos::create_mirror_view(d_wi);
                         h_dv = Kokkos::create_mirror_view(d_dv);
                     }
                 } catch(...) {p2_loc = 0;}
@@ -8733,11 +8755,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     try {
                         const int my_off = rdispls[(size_t)rk] / (int)sizeof(RtGravWire);
                         for(int j = 0; j < n_all; j++) {
-                            h_w(j, 0) = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
-                            h_w(j, 3) = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
-                            h_w(j, 6) = all_w[(size_t)j].m;     h_w(j, 7) = all_w[(size_t)j].h;
+                            h_w(j, 0)  = all_w[(size_t)j].x0[0]; h_w(j, 1) = all_w[(size_t)j].x0[1]; h_w(j, 2) = all_w[(size_t)j].x0[2];
+                            h_w(j, 3)  = all_w[(size_t)j].x1[0]; h_w(j, 4) = all_w[(size_t)j].x1[1]; h_w(j, 5) = all_w[(size_t)j].x1[2];
+                            h_w(j, 6)  = all_w[(size_t)j].m;     h_w(j, 7) = all_w[(size_t)j].h;     h_w(j, 8) = all_w[(size_t)j].zeta;
+                            h_wi(j, 0) = all_w[(size_t)j].ptype; h_wi(j, 1) = all_w[(size_t)j].ags_bf;
                         }
                         Kokkos::deep_copy(*fg_exec_p, d_w, h_w);
+                        Kokkos::deep_copy(*fg_exec_p, d_wi, h_wi);
                         const double G_val = All.G;
                         const double hdt = 0.5 * dt_phys;
 #ifdef BOX_PERIODIC
@@ -8751,13 +8775,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                 const int ig = my_off + k;
                                 const double x0i = d_w(ig, 0), y0i = d_w(ig, 1), z0i = d_w(ig, 2);
                                 const double x1i = d_w(ig, 3), y1i = d_w(ig, 4), z1i = d_w(ig, 5);
-                                const double hi  = d_w(ig, 7);
+                                const double mi  = d_w(ig, 6), hi  = d_w(ig, 7), zi  = d_w(ig, 8);
+                                const int pti    = d_wi(ig, 0), bfi = d_wi(ig, 1);
                                 double dax = 0.0, day = 0.0, daz = 0.0;
                                 for(int j = 0; j < n_all; j++) {
                                     if(j == ig) {continue;}
-                                    const double mj = d_w(j, 6);
-                                    const double hij = (hi > d_w(j, 7)) ? hi : d_w(j, 7);
-                                    const double eps2 = (0.357 * hij) * (0.357 * hij);
+                                    const double mj = d_w(j, 6), hj = d_w(j, 7), zj = d_w(j, 8);
+                                    const int ptj = d_wi(j, 0);
                                     double dx0 = d_w(j, 0) - x0i, dy0 = d_w(j, 1) - y0i, dz0 = d_w(j, 2) - z0i;
                                     double dx1 = d_w(j, 3) - x1i, dy1 = d_w(j, 4) - y1i, dz1 = d_w(j, 5) - z1i;
                                     if(bx > 0.0) {
@@ -8768,10 +8792,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                         if(dy1 >  0.5 * by) dy1 -= by; else if(dy1 < -0.5 * by) dy1 += by;
                                         if(dz1 >  0.5 * bz) dz1 -= bz; else if(dz1 < -0.5 * bz) dz1 += bz;
                                     }
-                                    const double r0_2 = dx0*dx0 + dy0*dy0 + dz0*dz0 + eps2;
-                                    const double r1_2 = dx1*dx1 + dy1*dy1 + dz1*dz1 + eps2;
-                                    const double f0 = mj / (r0_2 * sqrt(r0_2));
-                                    const double f1 = mj / (r1_2 * sqrt(r1_2));
+                                    const double r0_2 = dx0*dx0 + dy0*dy0 + dz0*dz0;
+                                    const double r1_2 = dx1*dx1 + dy1*dy1 + dz1*dz1;
+                                    const double f0 = (r0_2 > 0.0) ? grav_force_pair(sqrt(r0_2), r0_2, mj, hi, hj, pti, ptj, mi, zi, zj, bfi).fac_accel : 0.0;
+                                    const double f1 = (r1_2 > 0.0) ? grav_force_pair(sqrt(r1_2), r1_2, mj, hi, hj, pti, ptj, mi, zi, zj, bfi).fac_accel : 0.0;
                                     dax += f1 * dx1 - f0 * dx0;
                                     day += f1 * dy1 - f0 * dy0;
                                     daz += f1 * dz1 - f0 * dz0;

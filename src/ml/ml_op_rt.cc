@@ -484,33 +484,34 @@ static bool ml_rt_extract_teacher_dev(MlRtNnDevWs &ws, const RtImplicitDevView &
     const int stride  = std::max(1, (total_pairs + ML_RT_MAX_TEACH - 1) / ML_RT_MAX_TEACH);
     const int n_slots = std::min(ML_RT_MAX_TEACH, (total_pairs + stride - 1) / stride);
 
-    Kokkos::parallel_for("ml_rt_teach_extract", Kokkos::RangePolicy<MlRtExecSpace>(0, n_slots),
-        KOKKOS_LAMBDA(const int slot) {
-            const int idx = slot * stride;
-            if(idx >= total_pairs) {d_tY[slot] = 1.0e30; return;}
-            const int kf = idx / n_core;
-            const int i  = idx - kf * n_core;
-            const size_t toff = (size_t)kf * (size_t)n_tot + (size_t)i;
-            const double uj = d_u_jac[toff];
-            const double us = d_u_cur[toff];
-            if(!(uj > 1.0e-10) || !(us > 1.0e-10) || !isfinite(uj) || !isfinite(us)) {
-                d_tY[slot] = 1.0e30;
-                return;
-            }
-            const double dlog_u = log((us + 1.0e-30) / (uj + 1.0e-30));
-            if(!isfinite(dlog_u) || fabs(dlog_u) > 6.0) {
-                d_tY[slot] = 1.0e30;
-                return;
-            }
-            double xf[ML_RT_NN_IN];
-            ml_rt_compute_features_dev(i, kf, n_core, n_tot, d_P, d_C, d_row_ptr, d_col_idx,
-                                       d_V, d_u_n, d_u_jac, d_g_sum_dt, d_cell_lu, d_src_rates,
-                                       d_u_1hop, d_u_2hop, d_r_jac, dt_macro, xf);
-            for(int f = 0; f < ML_RT_NN_IN; f++) {d_tX[(size_t)slot * (size_t)ML_RT_NN_IN + (size_t)f] = xf[f];}
-            d_tY[slot] = dlog_u;
-        });
-
     try {
+        Kokkos::parallel_for("ml_rt_teach_extract", Kokkos::RangePolicy<MlRtExecSpace>(0, n_slots),
+            KOKKOS_LAMBDA(const int slot) {
+                const int idx = slot * stride;
+                if(idx >= total_pairs) {d_tY[slot] = 1.0e30; return;}
+                const int kf = idx / n_core;
+                const int i  = idx - kf * n_core;
+                const size_t toff = (size_t)kf * (size_t)n_tot + (size_t)i;
+                const double uj = d_u_jac[toff];
+                const double us = d_u_cur[toff];
+                if(!(uj > 1.0e-10) || !(us > 1.0e-10) || !isfinite(uj) || !isfinite(us)) {
+                    d_tY[slot] = 1.0e30;
+                    return;
+                }
+                const double dlog_u = log((us + 1.0e-30) / (uj + 1.0e-30));
+                if(!isfinite(dlog_u) || fabs(dlog_u) > 6.0) {
+                    d_tY[slot] = 1.0e30;
+                    return;
+                }
+                double xf[ML_RT_NN_IN];
+                ml_rt_compute_features_dev(i, kf, n_core, n_tot, d_P, d_C, d_row_ptr, d_col_idx,
+                                           d_V, d_u_n, d_u_jac, d_g_sum_dt, d_cell_lu, d_src_rates,
+                                           d_u_1hop, d_u_2hop, d_r_jac, dt_macro, xf);
+                for(int f = 0; f < ML_RT_NN_IN; f++) {d_tX[(size_t)slot * (size_t)ML_RT_NN_IN + (size_t)f] = xf[f];}
+                d_tY[slot] = dlog_u;
+            });
+        MlRtExecSpace().fence();
+
         std::vector<double> h_tX((size_t)n_slots * (size_t)ML_RT_NN_IN);
         std::vector<double> h_tY((size_t)n_slots);
         ml_rt_copy_d2h(h_tX.data(), d_tX, h_tX.size());
@@ -895,15 +896,22 @@ static bool ml_rt_hook_predict_warm_dev(void *ctx_ptr, const RtImplicitDevView *
     if(ctx->win_warm_disabled || !ctx->win_lease.active || !ctx->win_lease.dev_params || !ctx->ws.ensure(n_core)) {
         return false;
     }
-    ml_rt_compute_multihop_dev(ctx->ws, *dv, n_core, n_tot, dt_macro);
-    ctx->win_have_hops = true;
-    ctx->win_hop_seg   = dv->seg_idx;
-    ctx->win_hop_km    = dv->k_macro_idx;
-    ml_rt_predict_warm_kernel_dev(ctx->ws, *dv, ctx->win_lease.dev_params,
-                                  n_core, n_tot, dt_macro, ctx->norm);
-    ctx->win_pred_fresh = true;
-    ctx->stat_warm_uses++;
-    return true;
+    try {
+        ml_rt_compute_multihop_dev(ctx->ws, *dv, n_core, n_tot, dt_macro);
+        ctx->win_have_hops = true;
+        ctx->win_hop_seg   = dv->seg_idx;
+        ctx->win_hop_km    = dv->k_macro_idx;
+        ml_rt_predict_warm_kernel_dev(ctx->ws, *dv, ctx->win_lease.dev_params,
+                                      n_core, n_tot, dt_macro, ctx->norm);
+        MlRtExecSpace().fence();
+        ctx->win_pred_fresh = true;
+        ctx->stat_warm_uses++;
+        return true;
+    } catch(...) {
+        ctx->win_have_hops  = false;
+        ctx->win_pred_fresh = false;
+        return false;
+    }
 }
 
 static void ml_rt_hook_after_solve_dev(void *ctx_ptr, const RtImplicitDevView *dv,
@@ -919,8 +927,14 @@ static void ml_rt_hook_after_solve_dev(void *ctx_ptr, const RtImplicitDevView *d
         MPI_Allreduce(&pred_loc, &pred_all, 1, MPI_INT, MPI_LAND, comm);
         ctx->win_pred_fresh = false;
         if(pred_all) {
-            const double x_rmse = ml_rt_eval_xval_rmse_dev(*dv, n_core, n_tot);
-            int xv_loc = (std::isfinite(x_rmse) && x_rmse < ML_RT_XVAL_TOL) ? 1 : 0;
+            double x_rmse = 1.0e30;
+            int xv_loc = 0;
+            try {
+                x_rmse = ml_rt_eval_xval_rmse_dev(*dv, n_core, n_tot);
+                xv_loc = (std::isfinite(x_rmse) && x_rmse < ML_RT_XVAL_TOL) ? 1 : 0;
+            } catch(...) {
+                xv_loc = 0;
+            }
             int xv_glob = 0;
             MPI_Allreduce(&xv_loc, &xv_glob, 1, MPI_INT, MPI_LAND, comm);
             if(xv_glob) {
@@ -957,14 +971,23 @@ static void ml_rt_hook_after_solve_dev(void *ctx_ptr, const RtImplicitDevView *d
             ctx->seg_teach_Y.clear();
             ctx->seg_teach_idx = dv->seg_idx;
         }
-        if(!ctx->win_have_hops || ctx->win_hop_seg != dv->seg_idx || ctx->win_hop_km != dv->k_macro_idx) {
-            ml_rt_compute_multihop_dev(ctx->ws, *dv, n_core, n_tot, dt_macro);
-            ctx->win_have_hops = true;
-            ctx->win_hop_seg   = dv->seg_idx;
-            ctx->win_hop_km    = dv->k_macro_idx;
+        int ex_loc = 1;
+        try {
+            if(!ctx->win_have_hops || ctx->win_hop_seg != dv->seg_idx || ctx->win_hop_km != dv->k_macro_idx) {
+                ml_rt_compute_multihop_dev(ctx->ws, *dv, n_core, n_tot, dt_macro);
+                MlRtExecSpace().fence();
+                ctx->win_have_hops = true;
+                ctx->win_hop_seg   = dv->seg_idx;
+                ctx->win_hop_km    = dv->k_macro_idx;
+            }
+            if(!ml_rt_extract_teacher_dev(ctx->ws, *dv, n_core, n_tot, dt_macro,
+                                          ctx->seg_teach_X, ctx->seg_teach_Y)) {
+                ex_loc = 0;
+            }
+        } catch(...) {
+            ctx->win_have_hops = false;
+            ex_loc = 0;
         }
-        int ex_loc = ml_rt_extract_teacher_dev(ctx->ws, *dv, n_core, n_tot, dt_macro,
-                                               ctx->seg_teach_X, ctx->seg_teach_Y) ? 1 : 0;
         int ex_all = 0;
         MPI_Allreduce(&ex_loc, &ex_all, 1, MPI_INT, MPI_LAND, comm);
         if(!ex_all) {
