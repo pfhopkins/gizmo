@@ -351,6 +351,7 @@ void move_particles(integertime time1)
         if(active_dev.count <= 0) {return;}
         if(gpu_drift_active_device(active_dev.ids, active_dev.count, time1)) {return;}
     }
+    gpu_gravtree_flush_pending_fence("move_particles_host");
     step_materialize_active();
     /* When every local particle is active, drifting the active set IS the full drift: take the
        full-drift path so its stamp is published under that path's own proof (the batch completed

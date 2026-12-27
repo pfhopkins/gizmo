@@ -85,6 +85,24 @@ long long N_nodesinlist;
 int Ewald_iter;			/* global in file scope, for simplicity */
 extern "C" void gpu_gravity_walk_stats(double *walk_s, double *walk_work, int *n_active);
 static long long gravity_call_count = 0;
+
+struct GravityMomentsPrepoll {
+    bool valid = false;
+    int step = -1;
+    integertime tick = 0;
+    long long target_call = -1;
+    int stale_global = 0;
+};
+static GravityMomentsPrepoll g_grav_moments_prepoll;
+
+void gravity_note_prepolled_moments_stale(int stale_global)
+{
+    g_grav_moments_prepoll.valid = true;
+    g_grav_moments_prepoll.step = All.NumCurrentTiStep;
+    g_grav_moments_prepoll.tick = All.Ti_Current;
+    g_grav_moments_prepoll.target_call = gravity_call_count + 1;
+    g_grav_moments_prepoll.stale_global = stale_global;
+}
 static double walk_s_acc = 0.0;
 static double walk_work_acc = 0.0;
 static double walk_active_acc = 0.0;
@@ -391,6 +409,17 @@ void hermite_ghost_table_release(void)
 void gravity_tree(void)
 {
     gravity_call_count++;
+    bool have_prepolled_moments = false;
+    int prepolled_moments_stale = 0;
+    if(g_grav_moments_prepoll.valid) {
+        if(g_grav_moments_prepoll.step == All.NumCurrentTiStep
+           && g_grav_moments_prepoll.tick == All.Ti_Current
+           && g_grav_moments_prepoll.target_call == gravity_call_count) {
+            have_prepolled_moments = true;
+            prepolled_moments_stale = g_grav_moments_prepoll.stale_global;
+        }
+        g_grav_moments_prepoll = {};
+    }
     if(gravity_call_count == 1 && ThisTask == 0) {
         /* On a discrete-HBM GPU a small gravity walk is a latency-bound pointer chase (~15 ms for
          * 17 targets at ~4000 interactions each, against < 1 ms on one host core): the paired M13
@@ -421,7 +450,15 @@ void gravity_tree(void)
      * Inactive particles retain their cached value from when they were last
      * active -- inputs only mutate during active processing, so the cached
      * value is still correct. */
-    if(!gpu_gravtree_refresh_active_softening()) {
+    const bool defer_softening_fence =
+#ifdef SELFGRAVITY_OFF
+        false;
+#elif defined(HERMITE_INTEGRATION)
+        (!HermiteOnlyFlag && !TreeReconstructFlag);
+#else
+        (!TreeReconstructFlag);
+#endif
+    if(!gpu_gravtree_refresh_active_softening(defer_softening_fence)) {
         step_materialize_active();
         compute_all_force_softening(0);
     }
@@ -434,6 +471,7 @@ void gravity_tree(void)
     HermiteWalk = hermite_walk_state_snapshot();
     if(HermiteOnlyFlag) {HermiteWalkTables = drift_kick_table_view_host();}
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    gpu_gravtree_flush_pending_fence("grav_softening_hermite");
     hermite_ghost_table_build();
 #endif
 #endif
@@ -444,6 +482,8 @@ void gravity_tree(void)
 #endif
     if(TreeReconstructFlag)
     {
+        have_prepolled_moments = false;
+        gpu_gravtree_flush_pending_fence("grav_softening_rebuild");
         PRINT_STATUS("Tree construction initiated (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
         cpu_charge(CPU_MISC, measure_time());
         step_materialize_active();
@@ -515,10 +555,15 @@ void gravity_tree(void)
        refresh turns into opening-criterion noise and, in past experiments, larger force errors; and it would put an
        all-node pass on the smallest steps. A build is forced once insertions pass 1% of the particles. */
     {
-        int TreeMomentsStaleFlag_global;
-        MPI_Allreduce(&TreeMomentsStaleFlag, &TreeMomentsStaleFlag_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        int TreeMomentsStaleFlag_global = 0;
+        if(have_prepolled_moments) {
+            TreeMomentsStaleFlag_global = prepolled_moments_stale;
+        } else {
+            MPI_Allreduce(&TreeMomentsStaleFlag, &TreeMomentsStaleFlag_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        }
         if(TreeMomentsStaleFlag_global)
         {
+            gpu_gravtree_flush_pending_fence("grav_softening_moments");
             cpu_charge(CPU_MISC, measure_time());
             force_refresh_node_moments();
             gizmo_exit_bad_stop_if_requested("gravtree:after_refresh_moments"); /* drain refresh bad-stop before any gravity walk */
@@ -708,6 +753,7 @@ void gravity_tree(void)
 #endif
         );
         if(!prewalk_gpu_ok) {
+            gpu_gravtree_flush_pending_fence("grav_softening_prewalk_host");
             if(prewalk_resident) {
                 OTH_CONTROL_SITE(GravityPrewalkHostIds);
                 step_materialize_active();
@@ -741,7 +787,10 @@ void gravity_tree(void)
     }
     gravity_last_ninter_prepare(NumPart);
     bool grav_walk_retried = false;
+    long long fused_shortfall_total[3] = {0, 0, 0};
+    bool have_fused_shortfall = false;
 gravity_walk_attempt:
+    have_fused_shortfall = false;
 #ifdef GRAVTREE_STELLAR_SOURCE_CACHE
     force_treewalk_begin_stellar_source_cache();
 #endif
@@ -815,6 +864,7 @@ gravity_walk_attempt:
                 GravPrimaryLoopLen = 0;
                 NextParticle = 0;
             } else {
+                gpu_gravtree_flush_pending_fence("grav_softening_host_walk");
                 /* P0-1: materialize host frozen candidacy BEFORE entering any host OpenMP loop. */
                 gravity_frozen_require_host();
                 if(defer_processed_zero) {
@@ -857,6 +907,7 @@ gravity_walk_attempt:
                 NextParticle = GravPrimaryLoopLen;
             }
             if(NextParticle < GravPrimaryLoopLen) {
+                gpu_gravtree_flush_pending_fence("grav_softening_host_loop");
                 /* Both host walks can read the coherent shadow and compact host-DRAM gravity mirror before any leaf is drifted. */
                 host_walk_shadow_ensure_built();
                 int ght_cands = host_candidates;
@@ -937,10 +988,30 @@ gravity_walk_attempt:
              * with the site name -- rely on that trip wire instead of a
              * cargo-cult invalidate. */
             if(NextParticle >= GravPrimaryLoopLen) {ndone_flag = 1;} else {ndone_flag = 0;} /* figure out if we are done with the particular active set here */
+            gizmo_stop_poll_local_drains();
+            const long long shortfall_local = gravity_incomplete_import_count();
+            const long long unshippable_local = gravity_unshippable_import_count();
+            long long red_loc[5] = {
+                (long long) ndone_flag,
+                (gizmo_controlled_stop_local_reason() != NULL) ? 1LL : 0LL,
+                shortfall_local,
+                (shortfall_local > 0) ? 1LL : 0LL,
+                unshippable_local
+            };
+            long long red_glob[5] = {0, 0, 0, 0, 0};
             tstart = my_second();
-            MPI_Allreduce(&ndone_flag, &ndone, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD); /* call an allreduce to figure out if all tasks are also done here, otherwise we need to iterate */
+            MPI_Allreduce(red_loc, red_glob, 5, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD); /* reduce completion, stop vote, and import shortfall tally together */
             tend = my_second(); timewait2 += timediff(tstart, tend);
-            gizmo_exit_bad_stop_if_requested("gravtree:tree_export_loop"); /* drain a buffer-too-small bad-stop here instead of retrying the export with zero progress */
+            if(red_glob[1] > 0) {
+                gizmo_exit_bad_stop_if_requested("gravtree:tree_export_loop"); /* drain a buffer-too-small bad-stop here instead of retrying the export with zero progress */
+            }
+            ndone = (int) red_glob[0];
+            if(ndone >= NTask && Ewald_iter == ewald_max) {
+                fused_shortfall_total[0] = red_glob[2];
+                fused_shortfall_total[1] = red_glob[3];
+                fused_shortfall_total[2] = red_glob[4];
+                have_fused_shortfall = true;
+            }
         }
         while(ndone < NTask);
         gravity_walk_workspace_free();
@@ -951,11 +1022,17 @@ gravity_walk_attempt:
      * taken from the reduced value alone, so every rank takes the same branch and the rebuild
      * below stays collective. */
     {
-        long long shortfall_local = gravity_incomplete_import_count();
-        long long unshippable_local = gravity_unshippable_import_count();
-        long long tally[3] = {shortfall_local, (shortfall_local > 0) ? 1 : 0, unshippable_local};
         long long total[3] = {0, 0, 0};
-        MPI_Allreduce(tally, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if(have_fused_shortfall) {
+            total[0] = fused_shortfall_total[0];
+            total[1] = fused_shortfall_total[1];
+            total[2] = fused_shortfall_total[2];
+        } else {
+            long long shortfall_local = gravity_incomplete_import_count();
+            long long unshippable_local = gravity_unshippable_import_count();
+            long long tally[3] = {shortfall_local, (shortfall_local > 0) ? 1 : 0, unshippable_local};
+            MPI_Allreduce(tally, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        }
         if(total[0] > 0)
         {
             /* A shortfall is worth a rebuild only if a rebuild could answer it.  Where the walk

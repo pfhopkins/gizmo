@@ -628,11 +628,14 @@ static uint64_t g_gravity_receipt_gen_seq = 0;
 static bool     g_grav_fin_fence_pending = false;
 
 /* Persistent device/pinned scratch for gravity_last_ninter_note_active_means (eliminates
- * 4x per-step gizmo_gpu_alloc_device / gizmo_gpu_free_device global fences). */
-static unsigned long long *g_grav_means_d_red = nullptr;
-static double             *g_grav_means_d_sum = nullptr;
-static unsigned long long *g_grav_means_h_red_pin = nullptr;
-static double             *g_grav_means_h_sum_pin = nullptr;
+ * per-step device alloc/free fences and packs histogram + work sum into a single D2H copy). */
+struct GravMeansOut {
+    unsigned long long red[2 * TIMEBINS];
+    double sum;
+};
+static_assert(std::is_trivially_copyable<GravMeansOut>::value, "GravMeansOut must be trivially copyable");
+static GravMeansOut *g_grav_means_d_out = nullptr;
+static GravMeansOut *g_grav_means_h_out_pin = nullptr;
 #if (SINGLE_STAR_TIMESTEPPING > 0)
 static int *g_grav_fin_d_bin_ii = nullptr;
 static size_t g_grav_fin_d_bin_cap = 0;
@@ -656,6 +659,11 @@ static void grav_fin_flush_pending_fence(const char *tag)
     catch(...) {gravity_require_recovery_drain();}
     (void) gizmo_gpu_check_last_error(tag, 0, 0);
     g_grav_fin_fence_pending = false;
+}
+
+void gpu_gravtree_flush_pending_fence(const char *tag)
+{
+    grav_fin_flush_pending_fence(tag);
 }
 
 static void grav_receipt_drain_frozen_user()
@@ -713,11 +721,9 @@ static void grav_receipt_free_work_slabs_unfenced()
 
 static void grav_means_scratch_release_unfenced(bool free_pinned_host)
 {
-    if(g_grav_means_d_red) {gizmo_gpu_free_device_unfenced(g_grav_means_d_red); g_grav_means_d_red = nullptr;}
-    if(g_grav_means_d_sum) {gizmo_gpu_free_device_unfenced(g_grav_means_d_sum); g_grav_means_d_sum = nullptr;}
+    if(g_grav_means_d_out) {gizmo_gpu_free_device_unfenced(g_grav_means_d_out); g_grav_means_d_out = nullptr;}
     if(free_pinned_host) {
-        if(g_grav_means_h_red_pin) {gizmo_gpu_free_pinned_host(g_grav_means_h_red_pin); g_grav_means_h_red_pin = nullptr;}
-        if(g_grav_means_h_sum_pin) {gizmo_gpu_free_pinned_host(g_grav_means_h_sum_pin); g_grav_means_h_sum_pin = nullptr;}
+        if(g_grav_means_h_out_pin) {gizmo_gpu_free_pinned_host(g_grav_means_h_out_pin); g_grav_means_h_out_pin = nullptr;}
     }
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     if(g_grav_fin_d_bin_ii)  {gizmo_gpu_free_device_unfenced(g_grav_fin_d_bin_ii);  g_grav_fin_d_bin_ii = nullptr; g_grav_fin_d_bin_cap = 0;}
@@ -904,39 +910,32 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
     {
         const size_t idx_b = borrowed_ids ? 0u : (size_t) n_active * sizeof(int);
         const size_t wrk_b = resident_work ? 0u : (size_t) n_active * sizeof(float);
-        const size_t red_b = (size_t) (2 * TIMEBINS) * sizeof(unsigned long long);
-        const bool have_persistent = (g_grav_means_d_red != nullptr && g_grav_means_d_sum != nullptr && receipt.valid_work);
-        const size_t room_need = idx_b + wrk_b + (have_persistent ? 0u : (red_b + sizeof(double))) + 64u;
+        const size_t out_b = sizeof(GravMeansOut);
+        const bool have_persistent = (g_grav_means_d_out != nullptr && receipt.valid_work);
+        const size_t room_need = idx_b + wrk_b + (have_persistent ? 0u : out_b) + 64u;
         /* The stock preflight may trim idle buffers, so re-check receipt after it. */
         if(room_need <= 64u || gizmo_device_has_room(room_need, 0.5)) {
             resident_work = (borrowed_ids && receipt.matches(active_view) && receipt.valid_work
                              && receipt.device_work != nullptr && receipt.valid_count >= n_active)
                 ? receipt.device_work : nullptr;
-            if(!g_grav_means_d_red) {
-                g_grav_means_d_red = (unsigned long long *) gizmo_gpu_alloc_device(red_b, "grav_means_red");
+            if(!g_grav_means_d_out) {
+                g_grav_means_d_out = (GravMeansOut *) gizmo_gpu_alloc_device(out_b, "grav_means_out");
             }
-            if(!g_grav_means_d_sum) {
-                g_grav_means_d_sum = (double *) gizmo_gpu_alloc_device(sizeof(double), "grav_means_sum");
-            }
-            if(!g_grav_means_h_red_pin && !gizmo_gpu_is_host_backend()) {
-                g_grav_means_h_red_pin = (unsigned long long *) gizmo_gpu_alloc_pinned_host(red_b, "grav_means_h_red");
-            }
-            if(!g_grav_means_h_sum_pin && !gizmo_gpu_is_host_backend()) {
-                g_grav_means_h_sum_pin = (double *) gizmo_gpu_alloc_pinned_host(sizeof(double), "grav_means_h_sum");
+            if(!g_grav_means_h_out_pin && !gizmo_gpu_is_host_backend()) {
+                g_grav_means_h_out_pin = (GravMeansOut *) gizmo_gpu_alloc_pinned_host(out_b, "grav_means_h_out");
             }
             int *d_idx_alloc = borrowed_ids ? nullptr : (int *) gizmo_gpu_alloc_device(idx_b, "grav_means_idx");
             const int *d_idx = borrowed_ids ? active_view.ids : d_idx_alloc;
             float *d_wrk_alloc = (d_idx && !resident_work && grav_work_start)
                 ? (float *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(float), "grav_means_wrk") : nullptr;
             const float *d_wrk = resident_work ? resident_work : d_wrk_alloc;
-            unsigned long long *d_red = g_grav_means_d_red;
-            double *d_sum = g_grav_means_d_sum;
-            if(d_idx && d_wrk && d_red && d_sum) {
+            GravMeansOut *d_out = g_grav_means_d_out;
+            if(d_idx && d_wrk && d_out) {
                 const Kokkos::DefaultExecutionSpace exec;
-                unsigned long long h_red_stack[2 * TIMEBINS] = {0};
-                double h_sum_stack = 0.0;
-                unsigned long long *h_red = g_grav_means_h_red_pin ? g_grav_means_h_red_pin : h_red_stack;
-                double *h_sum_ptr = g_grav_means_h_sum_pin ? g_grav_means_h_sum_pin : &h_sum_stack;
+                GravMeansOut h_out_stack{};
+                GravMeansOut *h_out = g_grav_means_h_out_pin ? g_grav_means_h_out_pin : &h_out_stack;
+                unsigned long long *d_red = d_out->red;
+                double *d_sum = &d_out->sum;
                 try {
                     GIZMO_GPU_ENSURE_ALL_FRESH();
                     if(d_idx_alloc) {
@@ -993,10 +992,8 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                         });
                     } else {
                         Kokkos::deep_copy(exec,
-                                          Kokkos::View<unsigned long long*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_red, (size_t) (2 * TIMEBINS)),
-                                          0ULL);
-                        Kokkos::deep_copy(exec,
-                                          Kokkos::View<double, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sum), 0.0);
+                                          Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(reinterpret_cast<char *>(d_out), out_b),
+                                          (char) 0);
                         TeamPol pol(exec, n_teams, team_sz);
                         pol.set_scratch_size(0, Kokkos::PerTeam(shmem_b));
                         Kokkos::parallel_for("gpu_grav_note_active_means", pol,
@@ -1034,30 +1031,24 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                             Kokkos::single(Kokkos::PerTeam(team), [&]() {Kokkos::atomic_add(d_sum, s_sum(0));});
                         });
                     }
-                    if(g_grav_means_h_red_pin && g_grav_means_h_sum_pin) {
+                    if(g_grav_means_h_out_pin) {
                         Kokkos::deep_copy(exec,
-                                          Kokkos::View<unsigned long long*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_red, (size_t) (2 * TIMEBINS)),
-                                          Kokkos::View<const unsigned long long*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_red, (size_t) (2 * TIMEBINS)));
-                        Kokkos::deep_copy(exec,
-                                          Kokkos::View<double, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_sum_ptr),
-                                          Kokkos::View<const double, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sum));
+                                          Kokkos::View<char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(reinterpret_cast<char *>(h_out), out_b),
+                                          Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(reinterpret_cast<const char *>(d_out), out_b));
                     } else {
                         Kokkos::deep_copy(exec,
-                                          Kokkos::View<unsigned long long*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_red, (size_t) (2 * TIMEBINS)),
-                                          Kokkos::View<const unsigned long long*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_red, (size_t) (2 * TIMEBINS)));
-                        Kokkos::deep_copy(exec,
-                                          Kokkos::View<double, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_sum_ptr),
-                                          Kokkos::View<const double, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sum));
+                                          Kokkos::View<char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(reinterpret_cast<char *>(h_out), out_b),
+                                          Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(reinterpret_cast<const char *>(d_out), out_b));
                     }
                     exec.fence("gpu_grav_note_active_means");
                     g_grav_fin_fence_pending = false;
                     if(!gizmo_gpu_check_last_error("gpu_grav_note_active_means", n_active, 0)) {
                         for(int tb = 0; tb < TIMEBINS; tb++) {
-                            bin_sum[tb] = (long long) h_red[tb];
-                            bin_cnt[tb] = (long long) h_red[TIMEBINS + tb];
+                            bin_sum[tb] = (long long) h_out->red[tb];
+                            bin_cnt[tb] = (long long) h_out->red[TIMEBINS + tb];
                         }
                         reduced_on_gpu = true;
-                        if(gravwork_delta_sum_out) {*gravwork_delta_sum_out = *h_sum_ptr;}
+                        if(gravwork_delta_sum_out) {*gravwork_delta_sum_out = h_out->sum;}
                     }
                 } catch(const std::exception &) {
                     try {exec.fence("gpu_grav_note_active_means_err");}
@@ -1573,7 +1564,7 @@ extern "C" int gpu_gravtree_hbm_trim_if_idle(void)
             r.frozen_cap = 0;
             trimmed = 1;
         }
-        if(!r.valid_work && (g_grav_means_d_red || g_grav_means_d_sum)) {
+        if(!r.valid_work && g_grav_means_d_out != nullptr) {
             if(!trimmed) {Kokkos::fence("grav_means_trim");}
             grav_means_scratch_release_unfenced(/*free_pinned_host=*/false);
             trimmed = 1;
@@ -7629,7 +7620,7 @@ static int gpu_grav_answer_node_claims(integertime ti, const char *walk)
     return 1;
 }
 
-bool gpu_gravtree_refresh_active_softening()
+bool gpu_gravtree_refresh_active_softening(bool defer_fence)
 {
     StepActiveDeviceView active;
     if(!step_borrow_active_device(active)) {return false;}
@@ -7644,6 +7635,8 @@ bool gpu_gravtree_refresh_active_softening()
     if constexpr (Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
         shadow = host_walk_shadow_writable_ptr(&shadow_count);
     }
+    const bool do_defer = defer_fence && gravtree_discrete_device_storage()
+        && shadow == nullptr && active.count < NumPart;
     try {
         Kokkos::parallel_for("gravity_active_softening", active.count, KOKKOS_LAMBDA(int k) {
             const int i = ids[k];
@@ -7651,9 +7644,14 @@ bool gpu_gravtree_refresh_active_softening()
             /* The host walk can use this same field from a current shadow row. */
             if(shadow && i < shadow_count) {shadow[i].Softening = ForceSoftening_KernelRadius_P(i, p);}
         });
-        Kokkos::DefaultExecutionSpace().fence("gravity_active_softening");
-        if(gizmo_gpu_check_last_error("gravity_active_softening", active.count)) {
-            host_walk_shadow_invalidate();
+        if(!do_defer) {
+            Kokkos::DefaultExecutionSpace().fence("gravity_active_softening");
+            g_grav_fin_fence_pending = false;
+            if(gizmo_gpu_check_last_error("gravity_active_softening", active.count)) {
+                host_walk_shadow_invalidate();
+            }
+        } else {
+            g_grav_fin_fence_pending = true;
         }
     } catch(const std::exception &e) {
         host_walk_shadow_invalidate();
@@ -7838,6 +7836,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                             ++count;
                         }
                     }, num_active);
+                g_grav_fin_fence_pending = false;
                 if(!gizmo_gpu_check_last_error("gravtree_select_active_device", num_active_total)) {
                     if(num_active == 0) {
                         if(host_candidates_left) {*host_candidates_left = 0;}
@@ -7945,6 +7944,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     }
     #endif
     if(scratch_rows == 0) {
+    grav_fin_flush_pending_fence("gpu_grav_softening_host_sel");
     scratch_zeroed_on_device = false;
     scratch_is_device_only = false;
     tu_grav_walk_dev_scratch_in_use = 0;
@@ -8051,6 +8051,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                         kept += (int)keep;
                     }, h_cnt);
                     exec.fence("gpu_grav_cand_mark");
+                    g_grav_fin_fence_pending = false;
                     if(!gizmo_gpu_check_last_error("gpu_grav_cand_mark", num_active_total, 0)
                        && h_cnt >= 0 && h_cnt <= num_active_total)
                     {
@@ -10089,6 +10090,7 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
                                   Kokkos::View<const MyFloat*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sc, n));
             }
             exec.fence("gpu_gravtree_prewalk_init");
+            g_grav_fin_fence_pending = false;
             if(!gizmo_gpu_check_last_error("gpu_gravtree_prewalk_init", n_active, 0)) {ok = 1;}
         } catch(const std::exception &) {
             try {exec.fence("gpu_gravtree_prewalk_init_err");}

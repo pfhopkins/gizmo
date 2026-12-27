@@ -303,7 +303,8 @@ static size_t kick_send_host_cap = 0;
 static long kick_children_generation = -1;
 static unsigned int kick_claim_epoch = 0;
 static ForceKickClaims *kick_claims_host = nullptr;
-static constexpr int remote_tree_receipt_limit = 256;
+static constexpr int kRemoteTreeFusedLimit = 256;
+static constexpr int remote_tree_receipt_limit = 16384;
 static char *remote_tree_input_pin = nullptr;
 static bool remote_tree_input_in_flight = false;
 
@@ -1509,7 +1510,7 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
                   mirror.s && mirror.node_vs && mirror.hmax &&
                   force_kick_reserve_claims() && remote_tree_input_ready() &&
                   gpu_force_kick_prepare_sparse_drift(sparse_tables, certified);
-        const bool fused_remote = receipt && !gizmo_gpu_default_space_is_host();
+        const bool fused_remote = receipt && nuniq <= kRemoteTreeFusedLimit && !gizmo_gpu_default_space_is_host();
         const ForceKickModeB publication = force_kick_modeb_prepare(nuniq, !certified, /*zero_counts=*/!fused_remote);
         force_kick_hbm_high_water();
         auto *raw = reinterpret_cast<unsigned char *>(kick_send.data);
@@ -1614,7 +1615,6 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
             const auto &completed = *kick_claims_host;
             if(!completed.ready(nuniq)) {
                 if(completed.drifted == 0 && !completed.drift_failed) {
-                    canonical_apply_started = false;
                     return 0;
                 }
                 throw std::runtime_error("remote fused kick exited inconsistently after drift");
@@ -1678,7 +1678,12 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
         }
         if(receipt) {
             const auto &completed = *kick_claims_host;
-            if(!completed.ready(nuniq)) {return 0;}
+            if(!completed.ready(nuniq)) {
+                if(completed.drifted == 0 && !completed.drift_failed) {
+                    return 0;
+                }
+                throw std::runtime_error("remote kick exited inconsistently after drift");
+            }
             if(completed.drift_failed || (!certified && completed.drifted != nuniq)) {
                 throw std::runtime_error("remote kick drift did not complete");
             }
@@ -4552,7 +4557,7 @@ static RemoteHmaxApply hmax_try_remote_receipt(const DomainHmaxPacked *host, int
         int *raised = claimed + cap;
         auto *records = reinterpret_cast<const DomainHmaxPacked *>(g_top_bounds_dev);
         const int claim = ++GlobFlag, stamp = ++GlobFlag;
-        const bool fused_remote = !gizmo_gpu_default_space_is_host();
+        const bool fused_remote = count <= kRemoteTreeFusedLimit && !gizmo_gpu_default_space_is_host();
         if(fused_remote) {
             GIZMO_GPU_ENSURE_ALL_FRESH();
             constexpr bool hmax_rem_pin_ok =
@@ -4641,7 +4646,6 @@ static RemoteHmaxApply hmax_try_remote_receipt(const DomainHmaxPacked *host, int
             const auto &done = *remote_hmax_receipt_pin;
             if(done.drift.invalid || done.drift.overflow || done.drift.validated != count) {
                 if(done.drift.drifted == 0 && !done.drift.drift_failed) {
-                    canonical_apply_started = false;
                     return RemoteHmaxApply::Stock;
                 }
                 return RemoteHmaxApply::Failed;
@@ -4686,7 +4690,10 @@ static RemoteHmaxApply hmax_try_remote_receipt(const DomainHmaxPacked *host, int
         if(gizmo_gpu_check_last_error("gpu_hmax_remote_receipt", count)) {return RemoteHmaxApply::Failed;}
         const auto &done = *remote_hmax_receipt_pin;
         if(done.drift.invalid || done.drift.overflow || done.drift.validated != count) {
-            return RemoteHmaxApply::Stock;
+            if(done.drift.drifted == 0 && !done.drift.drift_failed) {
+                return RemoteHmaxApply::Stock;
+            }
+            return RemoteHmaxApply::Failed;
         }
         if(done.drift.drift_failed || done.drift.drifted != done.drift.count || done.raised_overflow) {
             return RemoteHmaxApply::Failed;

@@ -53,6 +53,8 @@ int  mechfb_eventrates_device(double diag[6], long *bad_age_bins);
 /* Device-side non-gas candidate filter for determine_where_SNe_occur when event draws stay on host.
  * Returns 1 on success (caller frees *selected_out via free()), 0 to fall back to host scan. */
 int  mechfb_filter_event_candidates_device(int **selected_out, int *num_selected_out);
+/* Shared admission predicate for mechfb_select_active_device (used by closing-kick overlap and selector). */
+int  mechfb_select_active_device_will_admit(int n_act);
 /* Post-kick active-source selection and per-mode activity mask for mechanical_fb_calc_toplevel on device.
  * Pure read-only: returns 1 on success (caller frees *selected_out via free()), 0 to fall back to host. */
 int  mechfb_select_active_device(int **selected_out, int *num_selected_out,

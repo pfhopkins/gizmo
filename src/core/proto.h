@@ -1828,7 +1828,8 @@ void selfshield_finish_async(void);
 
 #ifdef GALSF_FB_MECHANICAL
 void determine_where_SNe_occur(void);
-void mechanical_fb_calc_toplevel(void);
+int  mechfb_select_active_device_will_admit(int n_act);
+bool mechanical_fb_calc_toplevel(void);
 void verify_and_assign_local_mechfb_integrals(void);
 #endif
 
@@ -1946,9 +1947,11 @@ GIZMO_GPU_FUNCTION double get_particle_timestep_in_physical(int i, struct partic
 GIZMO_GPU_FUNCTION double get_particle_feedback_timestep_in_physical(int i, struct particle_data *pp);
 
 void gravity_tree(void);
+void gravity_note_prepolled_moments_stale(int stale_global);
 void refresh_old_acceleration_for_tree_opening(void);
 bool gpu_gravtree_promote_old_acceleration();
-bool gpu_gravtree_refresh_active_softening();
+bool gpu_gravtree_refresh_active_softening(bool defer_fence = false);
+void gpu_gravtree_flush_pending_fence(const char *tag);
 void gravity_note_incomplete_import(int node, unsigned long long id, int ptype, double len, double mass);
 void gravity_note_incomplete_import_count(long long n);
 void gravity_note_incomplete_import_nodes(const int *nodes, int n, int overflow);
@@ -2060,6 +2063,7 @@ void        gizmo_collect_controlled_stop(void);
 int         gizmo_collect_controlled_stop_and_max(int value);   /* the same collective; returns the largest value over the ranks */
 #endif
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
+void        gizmo_stop_poll_local_drains(void);  /* drain async GPU completions that may flag a local controlled stop */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
 [[noreturn]] void gizmo_clean_exit(int status);  /* collective clean teardown (AMG + Kokkos + MPI_Finalize) then exit(status) */
 void let_pack_free_node_arena(); /* collective on the node, before MPI_Finalize */

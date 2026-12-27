@@ -365,7 +365,7 @@ void verify_and_assign_local_mechfb_integrals(void)
 
 
 /* parent routine which calls all of the mechanical fb loops and verifies coupling, if needed */
-void mechanical_fb_calc_toplevel(void)
+bool mechanical_fb_calc_toplevel(void)
 {
     PRINT_STATUS("Start mechanical feedback computation...");
 
@@ -391,7 +391,7 @@ void mechanical_fb_calc_toplevel(void)
          * quiet steps never materialize ActiveParticleList or XNACK-scan P[]. */
         const int modes_canonical[6] = {-2, -1, 0, 1, 2, 3};
         const int max_modes = mechfb_compute_num_modes();
-        int mode_loc[6] = {0, 0, 0, 0, 0, 0};
+        int mode_loc[7] = {0, 0, 0, 0, 0, 0, 0};
         std::vector<int> nl_active_vec;
         int *gpu_sel = NULL;
         int gpu_n_sel = 0;
@@ -399,6 +399,7 @@ void mechanical_fb_calc_toplevel(void)
             (mechfb_select_active_device(&gpu_sel, &gpu_n_sel, mode_loc, max_modes) != 0);
         if(!used_gpu_sel)
         {
+            gpu_finish_second_halfstep_kick();
             step_materialize_active();
             const int n_act = (int) ActiveParticleList.size();
             int shadow_n = 0;
@@ -464,13 +465,19 @@ void mechanical_fb_calc_toplevel(void)
         did_dev_quiet = used_gpu_sel && (num_active == 0);
         diag_num_active = num_active;
 #endif
-        /* Single 6-int MPI_Allreduce replaces the prior 1-int reduce with zero extra collectives. */
-        int mode_glob[6] = {0, 0, 0, 0, 0, 0};
-        MPI_Allreduce(mode_loc, mode_glob, 6, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        /* Single 7-int MPI_Allreduce carries the 6 mode flags plus a quiet-step stop vote. */
+        gizmo_stop_poll_local_drains();
+        mode_loc[6] = gizmo_controlled_stop_local_reason() != NULL ? 1 : 0;
+        int mode_glob[7] = {0, 0, 0, 0, 0, 0, 0};
+        MPI_Allreduce(mode_loc, mode_glob, 7, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 #ifdef OTH_P0_SCOREBOARD
         const double t2_ar = MPI_Wtime();
         t_mode_ar = t2_ar - t1_sel;
 #endif
+        if(mode_glob[6] != 0) {
+            free(gpu_sel);
+            gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb");
+        }
         if(!mode_glob[0]) {
             free(gpu_sel);
 #ifdef OTH_P0_SCOREBOARD
@@ -486,7 +493,7 @@ void mechanical_fb_calc_toplevel(void)
                        s_mfb_stats.runner_s, s_mfb_stats.drain_s);
             }
 #endif
-            return;
+            return true;
         }
         int active_modes[6] = {0, 0, 0, 0, 0, 0};
         int num_active_modes = 0;
@@ -512,7 +519,7 @@ void mechanical_fb_calc_toplevel(void)
         const double t3_admit = MPI_Wtime();
         t_admit_ar = t3_admit - t2_ar;
 #endif
-        if(any_missing) { free(gpu_sel); return; }
+        if(any_missing) { free(gpu_sel); return false; }
         int dummy_active = 0;
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         single_star_feedback_prepare(num_active > 0 ? active_ptr : &dummy_active, num_active);
@@ -563,6 +570,7 @@ void mechanical_fb_calc_toplevel(void)
 #endif
     /* persistent buffer: NOT freed -- reused across steps, kept all-zero by the
      * drain-zero in verify_and_assign_local_mechfb_integrals. */
+    return false;
 }
 
 

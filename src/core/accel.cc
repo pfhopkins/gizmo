@@ -86,13 +86,19 @@ void compute_hydro_densities_and_forces(void)
            via the ghost_symlist_lifecycle helpers. Same for gradients and hydro_force. */
         double t_bench_density_start = my_second(); double child0_density = CPU_ChildCharged;
         density();		/* computes density, and pressure */
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
         gizmo_exit_bad_stop_if_requested("accel:after_density");
+#endif
         cpu_charge(CPU_DENSCOMPUTE, cpu_minus_children(timediff(t_bench_density_start, my_second()), child0_density));
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
         ags_density();
+        const bool hmax_stop_polled = force_update_hmax(false);	/* update kernel lengths in tree */
+#else
+        const bool hmax_stop_polled = force_update_hmax(true);	/* update kernel lengths in tree and carry pre-hmax stop poll */
 #endif
-        force_update_hmax();	/* update kernel lengths in tree */
-        gizmo_exit_bad_stop_if_requested("accel:after_hmax");
+        if(!hmax_stop_polled) {
+            gizmo_exit_bad_stop_if_requested("accel:after_hmax");
+        }
         source_reach_map_build_if_due();	/* build deferred map with post-density KernelRadius/divVmax before Mode A or Mode B symmetric walks */
         /*! This function updates the hmax-values in tree nodes that hold gas. These values are needed to find all neighbors in the hydro-force computation.  Since the KernelRadius-values are potentially changed in the gas-denity computation, force_update_hmax() should be carried out before the hydrodynamical forces are computed, i.e. after density(). */
 
@@ -201,8 +207,9 @@ void compute_hydro_densities_and_forces(void)
     } else {
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
         ags_density(); // if there are no gas particles but ags-all is active, still need to enter this loop //
-        force_update_hmax();    /* update kernel lengths in tree */
-        gizmo_exit_bad_stop_if_requested("accel:after_hmax");
+        if(!force_update_hmax(false)) {    /* update kernel lengths in tree */
+            gizmo_exit_bad_stop_if_requested("accel:after_hmax");
+        }
         source_reach_map_build_if_due();
 #endif
         compute_additional_forces_for_all_particles();

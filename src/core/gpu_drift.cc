@@ -2979,13 +2979,14 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
     auto *kc = phase.cell;
     const int kmode = mode;
     const bool kregular_closing = (mode != 0);
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     int shadow_n = 0;
     HostWalkShadowParticle *shadow_d = nullptr;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     if constexpr (Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
         shadow_d = host_walk_shadow_writable_ptr(&shadow_n);
     }
 #endif
+    (void) shadow_n;
 
     Kokkos::parallel_for(
         (kmode == 0) ? "gpu_kick_first_half" : "gpu_kick_second_half",
@@ -3038,11 +3039,6 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
 #endif
         });
     device_end(phase);
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
-    constexpr bool k_writes_shadow = true;
-#else
-    constexpr bool k_writes_shadow = false;
-#endif
     if(defer_completion && kmode == 0 && discrete_active) {
 #ifndef USE_TIMESTEP_DILATION_FOR_ZOOMS
         if(!first_kick_event) {first_kick_event = gizmo_gpu_stream_event_create();}
@@ -3051,7 +3047,7 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
         pending_first_kick_count = n_active;
         return 1;
     }
-    if(defer_completion && kmode == 1 && discrete_active && !k_writes_shadow) {
+    if(defer_completion && kmode == 1 && discrete_active && shadow_d == nullptr) {
 #ifndef USE_TIMESTEP_DILATION_FOR_ZOOMS
         if(!second_kick_event) {second_kick_event = gizmo_gpu_stream_event_create();}
         second_kick_event_recorded = second_kick_event && gizmo_gpu_stream_event_record(second_kick_event) == 0;

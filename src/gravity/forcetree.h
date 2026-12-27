@@ -131,7 +131,7 @@ void force_update_pseudoparticles(void);
 void force_kick_node(int i, Vec3<MyDouble>& dv);
 void force_dynamic_update(void);
 void force_dynamic_update_node(int no, int mode, MyFloat *minbound, MyFloat *maxbound);
-void force_update_hmax(void);
+bool force_update_hmax(bool absorb_pre_stop = false);
 void force_update_hmax_of_node(int no, int mode);
 void force_kick_top_shadow_on_treebuild(void);
 /* This rank's split of its latest LET exchange (let_pack.cc): microseconds in payload + cover exchange, pack, and node

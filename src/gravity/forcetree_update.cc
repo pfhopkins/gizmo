@@ -2111,7 +2111,7 @@ static HmaxRoute force_update_hmax_route(const StepActiveDeviceView &active, boo
 /*! This function updates the hmax-values in tree nodes that hold gas cells. These values are needed to find all neighbors in the
  *  hydro-force computation.  Since the KernelRadius-values are potentially changed in the fluid-density computation, force_update_hmax() should be carried
  *  out just before the hydrodynamical forces are computed, i.e. after density(). */
-void force_update_hmax(void)
+bool force_update_hmax(bool absorb_pre_stop)
 {
   int i, no, ta, totDomainNumChanged;
   int *counts, *offset_list;
@@ -2119,50 +2119,82 @@ void force_update_hmax(void)
    * flag + scalar hmax + divVmax + the 6 Mode-B per-type bands. Packing the
    * node index alongside the fields turns two MPI_Allgatherv collectives into
    * one and keeps natural 8-byte alignment (72 bytes/record). */
+  gizmo_stop_poll_local_drains();
+  const bool entry_stop = (gizmo_controlled_stop_local_reason() != NULL);
+
   GlobFlag++;
 
   DomainNumChanged = 0;
 
   const ModeBTopleafMap *topleaf_map_p = NULL;
-  StepActiveDeviceView active;
-  const bool resident = step_borrow_active_device(active);
-  const bool canonical = gpu_gravity_tree_mirror_canonical();
-  const bool no_local_work = canonical && (resident ? active.count : step_active_iteration_count()) == 0;
-  if(no_local_work) {topleaf_map_p = &mode_b_topleaf_map_current();}
-  HmaxRoute route = no_local_work ? HmaxRoute::Empty : force_update_hmax_route(active, resident, canonical);
-  const bool try_device = route == HmaxRoute::Native || route == HmaxRoute::DensityDevice
-      || route == HmaxRoute::DensityInPlace;
-  const int device_result = try_device ? force_update_hmax_local_device(&topleaf_map_p) : 0;
-  const bool on_device = no_local_work || (try_device && device_result == 0);
-  if(device_result != 0) {
-    route = device_result == GPU_HMAX_CLAIM_OVERFLOW ? HmaxRoute::ClaimOverflow : HmaxRoute::Declined;
-  }
-  hmax_count_route(gizmo_controlled_stop_local_reason() ? HmaxRoute::Stop : route,
-                   try_device ? gpu_force_hmax_tiny_receipt_records() : -1);
+  bool on_device = false;
   bool tree_readable = true;
-  if(!on_device)
+  if(entry_stop)
   {
-    if(try_device) {GlobFlag++;}   /* the device attempt that was not taken may have stamped nodes with the value in force */
-    DomainNumChanged = 0;
-    tree_readable = gpu_gravity_tree_ensure_host_aos("force_update_hmax_host");
-    if(tree_readable) {force_update_hmax_local_host(&topleaf_map_p);}
-    else {topleaf_map_p = &mode_b_topleaf_map_current(); DomainList = nullptr;}
+    topleaf_map_p = &mode_b_topleaf_map_current();
+    DomainList = nullptr;
+    hmax_count_route(HmaxRoute::Stop, -1);
+  }
+  else
+  {
+    StepActiveDeviceView active;
+    const bool resident = step_borrow_active_device(active);
+    const bool canonical = gpu_gravity_tree_mirror_canonical();
+    const bool no_local_work = canonical && (resident ? active.count : step_active_iteration_count()) == 0;
+    if(no_local_work) {topleaf_map_p = &mode_b_topleaf_map_current();}
+    HmaxRoute route = no_local_work ? HmaxRoute::Empty : force_update_hmax_route(active, resident, canonical);
+    const bool try_device = route == HmaxRoute::Native || route == HmaxRoute::DensityDevice
+        || route == HmaxRoute::DensityInPlace;
+    const int device_result = try_device ? force_update_hmax_local_device(&topleaf_map_p) : 0;
+    on_device = no_local_work || (try_device && device_result == 0);
+    if(device_result != 0) {
+      route = device_result == GPU_HMAX_CLAIM_OVERFLOW ? HmaxRoute::ClaimOverflow : HmaxRoute::Declined;
+    }
+    hmax_count_route(gizmo_controlled_stop_local_reason() ? HmaxRoute::Stop : route,
+                     try_device ? gpu_force_hmax_tiny_receipt_records() : -1);
+    if(!on_device)
+    {
+      if(try_device) {GlobFlag++;}   /* the device attempt that was not taken may have stamped nodes with the value in force */
+      DomainNumChanged = 0;
+      tree_readable = gpu_gravity_tree_ensure_host_aos("force_update_hmax_host");
+      if(tree_readable) {force_update_hmax_local_host(&topleaf_map_p);}
+      else {topleaf_map_p = &mode_b_topleaf_map_current(); DomainList = nullptr;}
+    }
   }
   const ModeBTopleafMap &topleaf_map = *topleaf_map_p;
   const bool mirror = gpu_gravity_tree_mirror_canonical();
 
-  /* share the hmax-data of the pseudo-particles accross CPUs */
+  /* Share changed-topleaf counts and carry any local stop flag via negative-sentinel encoding
+   * (-(DomainNumChanged + 1)) after resampling post-local-work stop state. */
+  gizmo_stop_poll_local_drains();
+  const bool local_stop = entry_stop || (gizmo_controlled_stop_local_reason() != NULL);
+  const int send_count = local_stop ? -(DomainNumChanged + 1) : DomainNumChanged;
 
   counts = (int *) mymalloc("counts", sizeof(int) * NTask);
   offset_list = (int *) mymalloc("offset_list", sizeof(int) * NTask);
 
-  MPI_Allgather(&DomainNumChanged, 1, MPI_INT, counts, 1, MPI_INT, MPI_COMM_WORLD);
+  MPI_Allgather(&send_count, 1, MPI_INT, counts, 1, MPI_INT, MPI_COMM_WORLD);
 
+  bool any_stop = false;
   for(ta = 0, totDomainNumChanged = 0, offset_list[0] = 0; ta < NTask; ta++)
     {
+      if(counts[ta] < 0)
+        {
+          any_stop = true;
+          counts[ta] = -(counts[ta] + 1);
+        }
       totDomainNumChanged += counts[ta];
       if(ta > 0)
         offset_list[ta] = offset_list[ta - 1] + counts[ta - 1];
+    }
+
+  if(any_stop)
+    {
+      myfree(offset_list);
+      myfree(counts);
+      if(on_device) {gpu_force_update_hmax_release();} else if(DomainList) {myfree(DomainList);}
+      gizmo_exit_bad_stop_if_requested(absorb_pre_stop ? "accel:after_density_or_hmax" : "accel:after_hmax");
+      return true;
     }
 
   PRINT_STATUS(" ..Hmax exchange: %d topleaves out of %d", totDomainNumChanged, NTopleaves);
@@ -2294,4 +2326,7 @@ void force_update_hmax(void)
   mode_b_tree_note_bound_change();
   force_bump_hmax_refresh_generation();   /* ancestor boxes re-drifted + per-type bands re-seeded */
   cpu_charge(CPU_TREEHMAXUPDATE, measure_time());
+  /* Return true iff the negative-sentinel Allgather already served as the stop poll: valid only
+   * when totDomainNumChanged == 0 because nothing after the Allgather can raise a stop on that path. */
+  return totDomainNumChanged == 0;
 }

@@ -2310,6 +2310,25 @@ int mechfb_filter_event_candidates_device(int **selected_out, int *num_selected_
     return 1;
 }
 
+int mechfb_select_active_device_will_admit(int n_act)
+{
+    if (gizmo_controlled_stop_local_reason()) {return 0;}
+    if (step_active_nongas_count_est() == 0) {return 1;}
+#if !(defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))
+    if (gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return 0;}
+    if (n_act <= 0) {return 1;}
+    /* Discrete device-resident storage stays on device for n_act >= 256 when non-gas
+     * particles are active; gas-only steps already return in O(1) above. */
+    const bool allow_discrete = step_discrete_particle_storage()
+        && n_act >= 256
+        && All.GPUParticleLoopOffloadMinCount != INT_MAX;
+    return (allow_discrete || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) ? 1 : 0;
+#else
+    (void) n_act;
+    return 0;
+#endif
+}
+
 int mechfb_select_active_device(int **selected_out, int *num_selected_out,
                                 int mode_loc[6], int max_modes)
 {
@@ -2322,18 +2341,12 @@ int mechfb_select_active_device(int **selected_out, int *num_selected_out,
 #if !(defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))
     using namespace mechfb_eventrate_detail;
     if (!selected_out || !num_selected_out || max_modes < 2 || max_modes > 6) {return 0;}
-    if (gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return 0;}
     StepActiveDeviceView step_active;
     const bool native = step_borrow_active_device(step_active);
     if (!native) {return 0;}
     const int n_act = step_active.count;
     if (n_act <= 0) {return 1;}
-    /* Discrete device-resident storage stays on device for n_act >= 256 when non-gas
-     * particles are active; gas-only steps already returned in O(1) above. */
-    const bool allow_discrete = step_discrete_particle_storage()
-        && n_act >= 256
-        && All.GPUParticleLoopOffloadMinCount != INT_MAX;
-    if (!allow_discrete && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {return 0;}
+    if (!mechfb_select_active_device_will_admit(n_act)) {return 0;}
     try { GIZMO_GPU_ENSURE_ALL_FRESH(); } catch (...) {return 0;}
 
     using namespace particle_arena;

@@ -310,12 +310,17 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
  * a collective. If ANY rank requested a bad stop earlier in the phase, every
  * rank prints a receipt and unwinds via the clean shutdown (kokkos finalize +
  * MPI_Finalize + nonzero exit) -- never MPI_Abort. No-op return otherwise. */
-void gizmo_exit_bad_stop_if_requested(const char *poll_site)
+void gizmo_stop_poll_local_drains(void)
 {
     gpu_finish_second_halfstep_kick();
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
     selfshield_finish_async();
 #endif
+}
+
+void gizmo_exit_bad_stop_if_requested(const char *poll_site)
+{
+    gizmo_stop_poll_local_drains();
     gizmo_collect_controlled_stop();
     if(gizmo_controlled_stop_code() == 0) { return; }
     report_memory_ledger("controlled-stop");  /* all ranks past the code!=0 check; show memory state at the stop */
@@ -882,8 +887,32 @@ void run(void)
         /* Every rank arrives here together: the branch above is chosen from a globally summed
            active count and an all-reduced rebuild flag. A tree that could not be updated or
            rebuilt has already asked to stop, and walking it would hang rather than return, so
-           drain the request here instead of carrying a broken tree into the force computation. */
-        gizmo_exit_bad_stop_if_requested("run:after_tree_update");
+           drain the request here instead of carrying a broken tree into the force computation.
+           On non-rebuild steps without an intervening PM or Ketju moment mutation, fold
+           TreeMomentsStaleFlag into the same collective so gravity_tree() avoids a second one. */
+        {
+            gizmo_stop_poll_local_drains();
+#ifndef KETJU_REGULARIZATION
+            const bool can_prepoll_moments = !reconstructed_tree
+#ifdef PMGRID
+                && (All.PM_Ti_endstep != All.Ti_Current)
+#endif
+                ;
+            if(can_prepoll_moments) {
+                int vote_loc[2] = {gizmo_controlled_stop_local_reason() != NULL ? 1 : 0, TreeMomentsStaleFlag};
+                int vote_glob[2] = {0, 0};
+                MPI_Allreduce(vote_loc, vote_glob, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                if(vote_glob[0] != 0) {
+                    gizmo_exit_bad_stop_if_requested("run:after_tree_update");
+                }
+                gravity_note_prepolled_moments_stale(vote_glob[1]);
+            } else {
+                gizmo_exit_bad_stop_if_requested("run:after_tree_update");
+            }
+#else
+            gizmo_exit_bad_stop_if_requested("run:after_tree_update");
+#endif
+        }
 
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
 
@@ -928,9 +957,9 @@ void run(void)
         mechanical_fb_this_step_pre = mechanical_fb_this_step_pre && (All.Dt_Since_LastFBCalc_Gyr >= All.Dt_Min_Between_FBCalc_Gyr);
 #endif
         /* Overlap closing kick with mechfb_select_active_device() on DefaultExecutionSpace
-         * only when mechfb device selection can admit this step's active count (>=1024). */
+         * whenever the device selector will admit this step's active set. */
         const bool defer_second_kick = mechanical_fb_this_step_pre
-            && (step_active_iteration_count() >= 1024);
+            && (mechfb_select_active_device_will_admit(step_active_iteration_count()) != 0);
 #else
         const bool defer_second_kick = false;
 #endif
@@ -953,9 +982,12 @@ void run(void)
         LEDGER_STEP("pre_mech_feedback");
         if(mechanical_fb_this_step)
         {
-            mechanical_fb_calc_toplevel();
+            const bool mfb_stop_polled = mechanical_fb_calc_toplevel();
             gpu_finish_second_halfstep_kick();
-            gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb"); cpu_charge(CPU_SNIIHEATING, measure_time());
+            if(!mfb_stop_polled) {
+                gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb");
+            }
+            cpu_charge(CPU_SNIIHEATING, measure_time());
         }
         gpu_finish_second_halfstep_kick();
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
@@ -1211,6 +1243,7 @@ void calculate_non_standard_physics(void)
 #endif
     {
         sink_accretion();
+        bool sink_stop_polled = false;
 #ifdef SINK_WIND_SPAWN
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
         step_materialize_active();
@@ -1218,16 +1251,30 @@ void calculate_non_standard_physics(void)
             if(fire_sn_spawn_ready(i)) {Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.); break;}
         }
 #endif
-        double Max_Unspawned_MassUnits_fromSink_global;
-        MPI_Allreduce(&Max_Unspawned_MassUnits_fromSink, &Max_Unspawned_MassUnits_fromSink_global, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        gizmo_stop_poll_local_drains();
+        double sink_red_loc[2] = {Max_Unspawned_MassUnits_fromSink,
+                                  gizmo_controlled_stop_local_reason() != NULL ? 1.0 : 0.0};
+        double sink_red_glob[2] = {0.0, 0.0};
+        MPI_Allreduce(sink_red_loc, sink_red_glob, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        double Max_Unspawned_MassUnits_fromSink_global = sink_red_glob[0];
+        if(sink_red_glob[1] > 0.0) {
+            gizmo_exit_bad_stop_if_requested("run:after_sinks");
+        }
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
         {
             spawn_sink_wind_feedback();
             rearrange_particle_sequence(0, true);
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
         }
+        else
+        {
+            sink_stop_polled = true;
+        }
 #endif
-        gizmo_exit_bad_stop_if_requested("run:after_sinks"); cpu_charge(CPU_SINKS, measure_time());
+        if(!sink_stop_polled) {
+            gizmo_exit_bad_stop_if_requested("run:after_sinks");
+        }
+        cpu_charge(CPU_SINKS, measure_time());
     }
 #endif
 
