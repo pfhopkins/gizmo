@@ -421,8 +421,19 @@ struct MlCfDevWs {
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_u_new;
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_rho_new;
     Kokkos::View<double*,          MlCfMemSpace> d_kdk_pack;
-    Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_kdk_pack;
     Kokkos::View<MlCfMemberOut*,   MlCfMemSpace> d_out;
+    /* Pre-allocated host mirrors (zero rank-local host allocation after collective ws.ensure()!) */
+    Kokkos::View<MlCfMemberState*, MlCfMemSpace>::HostMirror h_mem;
+    Kokkos::View<MlCfNgbSummary*,  MlCfMemSpace>::HostMirror h_ngb;
+    Kokkos::View<int*,             MlCfMemSpace>::HostMirror h_cell_off;
+    Kokkos::View<int*,             MlCfMemSpace>::HostMirror h_sorted_idx;
+    Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_u_base;
+    Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_duc;
+    Kokkos::View<double*[3],       MlCfMemSpace>::HostMirror h_r0_rel;
+    Kokkos::View<double*[3],       MlCfMemSpace>::HostMirror h_r1_rel;
+    Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_work_h1;
+    Kokkos::View<double*,          MlCfMemSpace>::HostMirror h_kdk_pack;
+    Kokkos::View<MlCfMemberOut*,   MlCfMemSpace>::HostMirror h_out;
     size_t   cap_mem          = 0u;
     bool     open_cache_valid = false;
     int      open_cache_n     = 0;
@@ -454,9 +465,19 @@ struct MlCfDevWs {
             d_kdk_u_new   = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_unew", ncap);
             d_kdk_rho_new = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_rnew", ncap);
             d_kdk_pack    = Kokkos::View<double*,          MlCfMemSpace>("ml_cf_kdk_pack", ncap * 6u);
-            h_kdk_pack    = Kokkos::create_mirror_view(d_kdk_pack);
             d_out         = Kokkos::View<MlCfMemberOut*,   MlCfMemSpace>("ml_cf_out", ncap);
             d_cell_off    = Kokkos::View<int*,             MlCfMemSpace>("ml_cf_coff", ML_CF_MAX_CELLS + 1);
+            h_mem         = Kokkos::create_mirror_view(d_mem);
+            h_ngb         = Kokkos::create_mirror_view(d_ngb);
+            h_sorted_idx  = Kokkos::create_mirror_view(d_sorted_idx);
+            h_cell_off    = Kokkos::create_mirror_view(d_cell_off);
+            h_u_base      = Kokkos::create_mirror_view(d_u_base);
+            h_duc         = Kokkos::create_mirror_view(d_duc);
+            h_r0_rel      = Kokkos::create_mirror_view(d_r0_rel);
+            h_r1_rel      = Kokkos::create_mirror_view(d_r1_rel);
+            h_work_h1     = Kokkos::create_mirror_view(d_work_h1);
+            h_kdk_pack    = Kokkos::create_mirror_view(d_kdk_pack);
+            h_out         = Kokkos::create_mirror_view(d_out);
             cap_mem       = ncap;
             open_cache_valid = false;
             return true;
@@ -489,7 +510,18 @@ struct MlCfDevWs {
         d_kdk_u_new   = {};
         d_kdk_rho_new = {};
         d_kdk_pack    = {};
+        d_out         = {};
+        h_mem         = {};
+        h_ngb         = {};
+        h_cell_off    = {};
+        h_sorted_idx  = {};
+        h_u_base      = {};
+        h_duc         = {};
+        h_r0_rel      = {};
+        h_r1_rel      = {};
+        h_work_h1     = {};
         h_kdk_pack    = {};
+        h_out         = {};
         d_out        = {};
         cap_mem      = 0u;
         open_cache_valid = false;
@@ -572,9 +604,9 @@ static MlCfGridParams ml_cf_build_grid_and_upload(MlCfDevWs &ws,
         sorted_idx[(size_t)(cursor[(size_t)cid]++)] = i;
     }
 
-    auto h_mem  = Kokkos::create_mirror_view(ws.d_mem);
-    auto h_sidx = Kokkos::create_mirror_view(ws.d_sorted_idx);
-    auto h_coff = Kokkos::create_mirror_view(ws.d_cell_off);
+    auto h_mem  = ws.h_mem;
+    auto h_sidx = ws.h_sorted_idx;
+    auto h_coff = ws.h_cell_off;
     for(int i = 0; i < n_all; i++) {
         h_mem(i)  = all_mem[(size_t)i];
         h_sidx(i) = sorted_idx[(size_t)i];
@@ -1390,11 +1422,11 @@ static bool ml_cf_compute_work_dev(MPI_Comm comm, MlCfDevWs &ws,
         MPI_Allreduce(&ws_ok_loc, &ws_ok_all, 1, MPI_INT, MPI_LAND, comm);
     }
     if(!ws_ok_all) {return false;}
-    auto h_mem = Kokkos::create_mirror_view(ws.d_mem);
-    auto h_r0  = Kokkos::create_mirror_view(ws.d_r0_rel);
-    auto h_r1  = Kokkos::create_mirror_view(ws.d_r1_rel);
+    auto h_mem = ws.h_mem;
+    auto h_r0  = ws.h_r0_rel;
+    auto h_r1  = ws.h_r1_rel;
     auto d_h1  = ws.d_work_h1;
-    auto h_h1  = Kokkos::create_mirror_view(d_h1);
+    auto h_h1  = ws.h_work_h1;
     for(int i = 0; i < n; i++) {
         h_mem(i) = all_mem[(size_t)i];
         const double rho1_i = (rho1_opt && (int)rho1_opt->size() == n) ? (*rho1_opt)[(size_t)i] : 0.0;
@@ -1832,6 +1864,41 @@ static bool ml_cf_project_bounded_conservation(MPI_Comm comm, MlCfDevWs &ws, int
     }
     const double dE    = (E0_tot + Q_cool + W_grav_work) - E1_tot;
     const double E_ref = std::max(1.0e-30, 0.5 * (std::fabs(E0_tot) + std::fabs(E1_tot)));
+    /* Open-boundary gas pocket cross-boundary torque veto: when exterior boundary-shell gas
+     * carries a net twisting couple (even if net force F_bndry == 0!) that uniform boundary-force
+     * distribution omits, reject any pocket whose omitted boundary angular impulse exceeds L_tol! */
+    if(meta.has_gas && meta.has_bndry_collar) {
+        double Fb[3] = {0.0, 0.0, 0.0}, Mb = 0.0;
+        for(int i = 0; i < n; i++) {
+            const auto &mi = all_mem[(size_t)i];
+            if(!mi.is_gas) {continue;}
+            Fb[0] += mi.mass * mi.a_hyd[0];
+            Fb[1] += mi.mass * mi.a_hyd[1];
+            Fb[2] += mi.mass * mi.a_hyd[2];
+            if(mi.is_bndry != 0) {Mb += mi.mass;}
+        }
+        if(Mb > 1.0e-30) {
+            const double ab[3] = {Fb[0] / Mb, Fb[1] / Mb, Fb[2] / Mb};
+            double tau_res[3] = {0.0, 0.0, 0.0};
+            for(int i = 0; i < n; i++) {
+                const auto &mi = all_mem[(size_t)i];
+                if(!mi.is_gas || mi.is_bndry == 0) {continue;}
+                const double rx = r0_rel[(size_t)i*3u + 0u] - dX0_m[0] / M_tot;
+                const double ry = r0_rel[(size_t)i*3u + 1u] - dX0_m[1] / M_tot;
+                const double rz = r0_rel[(size_t)i*3u + 2u] - dX0_m[2] / M_tot;
+                const double dax = mi.a_hyd[0] - ab[0];
+                const double day = mi.a_hyd[1] - ab[1];
+                const double daz = mi.a_hyd[2] - ab[2];
+                tau_res[0] += mi.mass * (ry * daz - rz * day);
+                tau_res[1] += mi.mass * (rz * dax - rx * daz);
+                tau_res[2] += mi.mass * (rx * day - ry * dax);
+            }
+            const double dL_bndry_omitted = std::sqrt(tau_res[0]*tau_res[0] + tau_res[1]*tau_res[1] + tau_res[2]*tau_res[2]) * dt_w;
+            const double L_scale = std::max(L_ref, std::max(1.0e-30, meta.r_cut * std::sqrt(M_tot * E_ref)));
+            const double L_tol   = (mode == 2) ? 0.02 : 0.05;
+            if(!std::isfinite(dL_bndry_omitted) || dL_bndry_omitted > L_tol * L_scale) {return false;}
+        }
+    }
     const double dE_tol    = meta.has_gas ? ((mode == 2) ? 0.02 : 0.10) : ((mode == 2) ? 0.005 : 0.01);
     const double alpha_tol = (mode == 2) ? 0.05 : 0.15;
     double alpha_used = 0.0;
@@ -2091,7 +2158,7 @@ bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t 
 
     const MlCfGridParams gp = ml_cf_build_grid_and_upload(g_cf_ctx.ws, all_mem, meta);
     ml_cf_compute_ngb_summaries_dev(g_cf_ctx.ws, n_all, gp, meta);
-    auto h_ngb = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_cf_ctx.ws.d_ngb);
+    Kokkos::deep_copy(g_cf_ctx.ws.h_ngb, g_cf_ctx.ws.d_ngb);
 
     MlCfCalSnap &cs = g_cf_ctx.cal[pocket_slot];
     cs.active    = true;
@@ -2102,7 +2169,7 @@ bool ml_op_core_flow_begin_calibration(MPI_Comm comm, int pocket_slot, uint64_t 
     cs.scales    = ml_cf_compute_scales(all_mem, meta);
     cs.open_all  = std::move(all_mem);
     cs.open_ngb.resize((size_t)n_all);
-    for(int i = 0; i < n_all; i++) {cs.open_ngb[(size_t)i] = h_ngb(i);}
+    for(int i = 0; i < n_all; i++) {cs.open_ngb[(size_t)i] = g_cf_ctx.ws.h_ngb(i);}
     return true;
 }
 
@@ -2353,11 +2420,11 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
     MPI_Allreduce(&ws_ok, &ws_all, 1, MPI_INT, MPI_LAND, comm);
     if(!ws_all) {return false;}
 
-    /* Upload opening state + cooling baseline + spatial hash grid */
+    /* Upload opening state + cooling baseline + spatial hash grid (zero post-check mirror allocs!) */
     const MlCfGridParams gp = ml_cf_build_grid_and_upload(g_cf_ctx.ws, all_mem, meta);
     {
-        auto h_ub = Kokkos::create_mirror_view(g_cf_ctx.ws.d_u_base);
-        auto h_du = Kokkos::create_mirror_view(g_cf_ctx.ws.d_duc);
+        auto h_ub = g_cf_ctx.ws.h_u_base;
+        auto h_du = g_cf_ctx.ws.h_duc;
         for(int i = 0; i < n_all; i++) {h_ub(i) = all_ub[(size_t)i]; h_du(i) = all_duc[(size_t)i];}
         Kokkos::deep_copy(g_cf_ctx.ws.d_u_base, h_ub);
         Kokkos::deep_copy(g_cf_ctx.ws.d_duc, h_du);
@@ -2423,9 +2490,9 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
         if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  &fg_exec);}
     }
 
-    auto h_out = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_cf_ctx.ws.d_out);
+    Kokkos::deep_copy(g_cf_ctx.ws.h_out, g_cf_ctx.ws.d_out);
     std::vector<MlCfMemberOut> all_out((size_t)n_all);
-    for(int i = 0; i < n_all; i++) {all_out[(size_t)i] = h_out(i);}
+    for(int i = 0; i < n_all; i++) {all_out[(size_t)i] = g_cf_ctx.ws.h_out(i);}
 
     MlCfConsDiag cdiag{};
     int proj_ok = ml_cf_project_bounded_conservation(comm, g_cf_ctx.ws, mode, all_mem, meta, dt_w, all_out, &cdiag) ? 1 : 0;
@@ -3168,6 +3235,33 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                                                           nc_o[(size_t)i].x1[1]*nc_o[(size_t)i].v1[0]);
                     }
                     if(std::fabs(L1z_nc) > 1.0e-14) {ok = 0;}
+                }
+            }
+
+            /* 5e. Open-boundary gas cross-boundary shear/twist torque veto check:
+             *     Equal-and-opposite tangential forces on opposite boundary-shell cells (is_bndry=1,
+             *     F_bndry == 0, E_bndry == 0, nonzero omitted boundary torque) MUST be rejected! */
+            {
+                std::vector<MlCfMemberState> bt_m(4);
+                std::vector<MlCfMemberOut>   bt_o(4);
+                const double dt_bt = 0.05;
+                const double px[4] = { 0.8, -0.8,  0.0,  0.0};
+                const double py[4] = { 0.0,  0.0,  0.8, -0.8};
+                const double ay[4] = {20.0, -20.0, 0.0,  0.0};
+                for(int i = 0; i < 4; i++) {
+                    bt_m[(size_t)i].key  = {(uint64_t)(8400 + i), 0ULL, 0ULL};
+                    bt_m[(size_t)i].mass = 0.25;
+                    bt_m[(size_t)i].x[0] = px[i]; bt_m[(size_t)i].x[1] = py[i]; bt_m[(size_t)i].x[2] = 0.0;
+                    bt_m[(size_t)i].a_hyd[1] = ay[i];
+                    bt_m[(size_t)i].u = 1.0; bt_m[(size_t)i].rho = 1.0; bt_m[(size_t)i].h = 0.1;
+                    bt_m[(size_t)i].is_gas = 1; bt_m[(size_t)i].is_bndry = 1;
+                    bt_o[(size_t)i].x1[0] = px[i]; bt_o[(size_t)i].x1[1] = py[i]; bt_o[(size_t)i].x1[2] = 0.0;
+                    bt_o[(size_t)i].u1 = 1.0; bt_o[(size_t)i].rho1 = 1.0; bt_o[(size_t)i].ok = 1;
+                }
+                MlCfPocketMeta m_bt{};
+                m_bt.r_cut = 1.0; m_bt.G_const = 0.0; m_bt.has_gas = 1; m_bt.has_bndry_collar = 1; m_bt.u_min = 1.0e-6;
+                if(ml_cf_project_bounded_conservation(MPI_COMM_SELF, g_cf_ctx.ws, 1, bt_m, m_bt, dt_bt, bt_o)) {
+                    ok = 0;
                 }
             }
 

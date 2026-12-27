@@ -121,6 +121,7 @@ struct CfPocketCtx {
     double                       rec_bndry_dt            = 0.0;
     double                       rec_bndry_F0[3]         = {0.0, 0.0, 0.0};
     double                       rec_bndry_Erate0        = 0.0;
+    double                       rec_bndry_tau0[3]       = {0.0, 0.0, 0.0};
     MlCfPocketMeta               rec_bndry_meta{};
     std::vector<int>             rec_bndry_indices;
     std::vector<MlParticleKey>   rec_bndry_keys;
@@ -1211,7 +1212,7 @@ static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_int
                                                   double pending_alpha, int budget_idx,
                                                   bool zero_opening_flux = false)
 {
-    double loc_fe[4] = {0.0, 0.0, 0.0, 0.0}, glob_fe[4] = {0.0, 0.0, 0.0, 0.0};
+    double loc_fe[5] = {0.0, 0.0, 0.0, 0.0, 0.0}, glob_fe[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
     if(!zero_opening_flux) {
         for(const auto &s0 : pc.open_states) {
             if(!s0.is_gas) {continue;}
@@ -1220,11 +1221,26 @@ static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_int
             loc_fe[1] += m * s0.a_hyd[1];
             loc_fe[2] += m * s0.a_hyd[2];
             loc_fe[3] += m * ml_cf_com_bndry_power_rate(s0, pc.meta.v_com[0], pc.meta.v_com[1], pc.meta.v_com[2]);
+            if(s0.is_bndry != 0) {loc_fe[4] += m;}
         }
     }
     int loc_nm = (int)pc.member_indices.size(), glob_nm = 0;
-    MPI_Allreduce(loc_fe, glob_fe, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_fe, glob_fe, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(&loc_nm, &glob_nm, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    double loc_tau0[3] = {0.0, 0.0, 0.0}, glob_tau0[3] = {0.0, 0.0, 0.0};
+    if(!zero_opening_flux && glob_fe[4] > 1.0e-30) {
+        const double ab0[3] = {glob_fe[0] / glob_fe[4], glob_fe[1] / glob_fe[4], glob_fe[2] / glob_fe[4]};
+        for(const auto &s0 : pc.open_states) {
+            if(!s0.is_gas || s0.is_bndry == 0) {continue;}
+            double rx = s0.x[0] - pc.meta.x_com[0], ry = s0.x[1] - pc.meta.x_com[1], rz = s0.x[2] - pc.meta.x_com[2];
+            cf_wrap_delta(rx, ry, rz);
+            const double dax = s0.a_hyd[0] - ab0[0], day = s0.a_hyd[1] - ab0[1], daz = s0.a_hyd[2] - ab0[2];
+            loc_tau0[0] += s0.mass * (ry * daz - rz * day);
+            loc_tau0[1] += s0.mass * (rz * dax - rx * daz);
+            loc_tau0[2] += s0.mass * (rx * day - ry * dax);
+        }
+        MPI_Allreduce(loc_tau0, glob_tau0, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    }
     if(glob_nm > 0) {
         pc.pending_bndry_reconcile = true;
         pc.rec_bndry_can_recover   = true;
@@ -1236,6 +1252,9 @@ static inline void cf_arm_closing_bndry_reconcile(CfPocketCtx &pc, double dt_int
         pc.rec_bndry_F0[1]         = glob_fe[1];
         pc.rec_bndry_F0[2]         = glob_fe[2];
         pc.rec_bndry_Erate0        = glob_fe[3];
+        pc.rec_bndry_tau0[0]       = glob_tau0[0];
+        pc.rec_bndry_tau0[1]       = glob_tau0[1];
+        pc.rec_bndry_tau0[2]       = glob_tau0[2];
         pc.rec_bndry_meta          = pc.meta;
         pc.rec_bndry_indices       = pc.member_indices;
         pc.rec_bndry_keys          = pc.member_keys;
@@ -3745,42 +3764,82 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         }
         const double vc1[3] = {glob_m6[1] / glob_m6[0], glob_m6[2] / glob_m6[0], glob_m6[3] / glob_m6[0]};
 
-        /* Pass 2: exact closing MFM Gauss-divergence telescoping F_bndry(t_1) & Erate_bndry(t_1).
-         * Track loc_f6[5] if any gas member hit hydro_toplevel.cc:259's 0.99*All.MaxKernelRadius
-         * DtInternalEnergy zeroing limiter (which breaks interior face-energy cancellation). */
+        /* Pass 2: exact closing MFM Gauss-divergence telescoping F_bndry(t_1) & Erate_bndry(t_1),
+         * plus closing boundary-shell residual torque bound so omitted cross-boundary angular impulse
+         * can NEVER slip through! Track loc_f7[5] if any gas member hit 0.99*All.MaxKernelRadius. */
         const double h_max_lim_c = (All.MaxKernelRadius > 0.0) ? (0.99 * (double)All.MaxKernelRadius) : 0.0;
-        double loc_f6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, glob_f6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        for(int i : pc.rec_bndry_indices) {
+        double loc_f7[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, glob_f7[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        for(size_t k = 0; k < pc.rec_bndry_indices.size(); k++) {
+            const int i = pc.rec_bndry_indices[k];
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
             const double m = (double)P[i].Mass;
             const double vrx = (double)P[i].Vel[0] - vc1[0];
             const double vry = (double)P[i].Vel[1] - vc1[1];
             const double vrz = (double)P[i].Vel[2] - vc1[2];
-            loc_f6[4] += 0.5 * m * (vrx*vrx + vry*vry + vrz*vrz);
+            loc_f7[4] += 0.5 * m * (vrx*vrx + vry*vry + vrz*vrz);
             if(P[i].Type == 0 && i < N_gas) {
-                if(h_max_lim_c > 0.0 && (double)P[i].KernelRadius >= h_max_lim_c) {loc_f6[5] += 1.0;}
+                if(h_max_lim_c > 0.0 && (double)P[i].KernelRadius >= h_max_lim_c) {loc_f7[5] += 1.0;}
+                if(k < pc.rec_bndry_open_states.size() && pc.rec_bndry_open_states[k].is_bndry != 0) {
+                    loc_f7[6] += m;
+                }
                 const double ah0 = (double)CellP[i].HydroAccel[0];
                 const double ah1 = (double)CellP[i].HydroAccel[1];
                 const double ah2 = (double)CellP[i].HydroAccel[2];
                 const double etot_r = ss_lookup_pre_cool_hydro_etot_rate(i);
-                loc_f6[0] += m * ah0;
-                loc_f6[1] += m * ah1;
-                loc_f6[2] += m * ah2;
-                loc_f6[3] += m * (etot_r - (ah0*vc1[0] + ah1*vc1[1] + ah2*vc1[2]));
+                loc_f7[0] += m * ah0;
+                loc_f7[1] += m * ah1;
+                loc_f7[2] += m * ah2;
+                loc_f7[3] += m * (etot_r - (ah0*vc1[0] + ah1*vc1[1] + ah2*vc1[2]));
             }
         }
-        MPI_Allreduce(loc_f6, glob_f6, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_f7, glob_f7, 7, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+        bool torque_fits = true;
+        const double E_pock = std::max(1.0e-30, glob_m6[5] + glob_f7[4]);
+        if(glob_f7[6] > 1.0e-30) {
+            const double xc1_ref[3] = {
+                pc.rec_bndry_meta.x_com[0] + pc.rec_bndry_meta.v_com[0] * dt_w + 0.5 * pc.rec_bndry_meta.a_com[0] * dt_w * dt_w,
+                pc.rec_bndry_meta.x_com[1] + pc.rec_bndry_meta.v_com[1] * dt_w + 0.5 * pc.rec_bndry_meta.a_com[1] * dt_w * dt_w,
+                pc.rec_bndry_meta.x_com[2] + pc.rec_bndry_meta.v_com[2] * dt_w + 0.5 * pc.rec_bndry_meta.a_com[2] * dt_w * dt_w
+            };
+            const double ab1[3] = {glob_f7[0] / glob_f7[6], glob_f7[1] / glob_f7[6], glob_f7[2] / glob_f7[6]};
+            double loc_t1[3] = {0.0, 0.0, 0.0}, glob_t1[3] = {0.0, 0.0, 0.0};
+            for(size_t k = 0; k < pc.rec_bndry_indices.size() && k < pc.rec_bndry_open_states.size(); k++) {
+                if(!pc.rec_bndry_open_states[k].is_gas || pc.rec_bndry_open_states[k].is_bndry == 0) {continue;}
+                const int i = pc.rec_bndry_indices[k];
+                if(i < 0 || i >= NumPart || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+                double pos_c[3];
+                cf_current_pos(i, pos_c);
+                double rx = pos_c[0] - xc1_ref[0], ry = pos_c[1] - xc1_ref[1], rz = pos_c[2] - xc1_ref[2];
+                cf_wrap_delta(rx, ry, rz);
+                const double dax = (double)CellP[i].HydroAccel[0] - ab1[0];
+                const double day = (double)CellP[i].HydroAccel[1] - ab1[1];
+                const double daz = (double)CellP[i].HydroAccel[2] - ab1[2];
+                const double m = (double)P[i].Mass;
+                loc_t1[0] += m * (ry * daz - rz * day);
+                loc_t1[1] += m * (rz * dax - rx * daz);
+                loc_t1[2] += m * (rx * day - ry * dax);
+            }
+            MPI_Allreduce(loc_t1, glob_t1, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            const double t_avg[3] = {
+                0.5 * (glob_t1[0] + pc.rec_bndry_tau0[0]),
+                0.5 * (glob_t1[1] + pc.rec_bndry_tau0[1]),
+                0.5 * (glob_t1[2] + pc.rec_bndry_tau0[2])
+            };
+            const double dL_trap = std::sqrt(t_avg[0]*t_avg[0] + t_avg[1]*t_avg[1] + t_avg[2]*t_avg[2]) * dt_w;
+            const double L_sc_c  = std::max(1.0e-30, pc.rec_bndry_meta.r_cut * std::sqrt(glob_m6[0] * E_pock));
+            torque_fits = std::isfinite(dL_trap) && (dL_trap <= 0.05 * L_sc_c);
+        }
 
         const double dv_com[3] = {
-            0.5 * dt_w * (glob_f6[0] - pc.rec_bndry_F0[0]) / glob_m6[0],
-            0.5 * dt_w * (glob_f6[1] - pc.rec_bndry_F0[1]) / glob_m6[0],
-            0.5 * dt_w * (glob_f6[2] - pc.rec_bndry_F0[2]) / glob_m6[0]
+            0.5 * dt_w * (glob_f7[0] - pc.rec_bndry_F0[0]) / glob_m6[0],
+            0.5 * dt_w * (glob_f7[1] - pc.rec_bndry_F0[1]) / glob_m6[0],
+            0.5 * dt_w * (glob_f7[2] - pc.rec_bndry_F0[2]) / glob_m6[0]
         };
-        const double dE_rec  = 0.5 * dt_w * (glob_f6[3] - pc.rec_bndry_Erate0);
-        const double E_pock  = std::max(1.0e-30, glob_m6[5] + glob_f6[4]);
+        const double dE_rec  = 0.5 * dt_w * (glob_f7[3] - pc.rec_bndry_Erate0);
         const double u_slack = glob_m6[4];
 
-        const bool energy_fits = (glob_f6[5] == 0.0) && std::isfinite(dE_rec) &&
+        const bool energy_fits = torque_fits && (glob_f7[5] == 0.0) && std::isfinite(dE_rec) &&
                                  (std::fabs(dE_rec) <= 1.0e-14 * E_pock ||
                                   (u_slack > 1.0e-30 && (u_slack + dE_rec) > 0.0 &&
                                    std::fabs(dE_rec) <= 0.15 * E_pock));

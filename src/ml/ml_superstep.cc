@@ -831,10 +831,12 @@ bool ss_refresh_forces_for_cf_reconcile(void)
 }
 
 /* Shared CoreFlow eligibility predicate (gates discovery, grid rebuild, AND per-pocket mask presizing
- * so PMGRID, 1D/2D, comoving, and primary-only runs incur zero 16-byte/particle mask allocation!). */
+ * so PMGRID, periodic Ewald tree gravity, 1D/2D, comoving, and primary-only runs incur zero
+ * 16-byte/particle mask allocation and stay on native gravity!). */
 static inline bool ss_coreflow_eligible(void)
 {
-#if !defined(GIZMO_ML_STANDALONE_TEST) && !defined(PMGRID) && (NUMDIMS == 3)
+#if !defined(GIZMO_ML_STANDALONE_TEST) && !defined(PMGRID) && (NUMDIMS == 3) && \
+    !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC))
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && All.ComovingIntegrationOn == 0) {
         ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
@@ -5338,6 +5340,10 @@ bool ml_superstep_register_operators(MPI_Comm comm)
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(!ml_op_rt_init()) {return false;}
 #endif
+    /* Register restart-compatible ml_op_cooling_6d schema unconditionally (even in Mode 0,
+     * idempotent if begrun already registered it) so Mode 1 -> Mode 0 restarts never fail GML2
+     * before GMLD/GMLB retention; cooling execution stays strictly controlled by MLCoolingOpMode. */
+    if(!ml_op_cooling_init()) {return false;}
     if(!ml_op_core_flow_register_operators(comm)) {return false;}
     return (g_ss_op_pot3d >= 0 && g_ss_op_torus >= 0 &&
             g_ss_op_secular >= 0 && g_ss_op_classical >= 0 &&
@@ -5515,9 +5521,14 @@ bool ml_superstep_should_vote_this_step(void)
     if(ti_cap <= All.Ti_Current) {return false;}
     if(ml_ss_mp_coord::cf_has_any_active_calibration()) {return true;}
     /* Globally synchronized O(1) tiny-N gate BEFORE timestep.cc allocates/copies step_bin_arr:
-     * allow 32+ active steps for core-flow pocket discovery while primary orbital keeps 256/2048
-     * strictly inside try_open_primary_orbital() and ml_superstep_pre_timestep_layout(). */
-    if(GlobNumForceUpdate < 32LL) {return false;}
+     * use 32+ threshold only when CoreFlow is eligible; keep primary-only threshold (256/2048)
+     * when CoreFlow cannot run so primary-only configs avoid unnecessary voting collectives. */
+    const long long outer_min_act = (g_ss_ctx.pot_kind != 0)
+                                        ? 1LL
+                                        : (ss_coreflow_eligible()
+                                               ? 32LL
+                                               : (g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL));
+    if(GlobNumForceUpdate < outer_min_act) {return false;}
     return true;
 #endif
 }
@@ -7127,7 +7138,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
     /* Strict O(1) tiny-N fast-return (ZERO NumPart scans, ZERO MPI collectives on tiny-N fallback steps!):
      * GlobNumForceUpdate is already globally synchronized in make_list_of_active_particles(). */
-    if(g_ss_ctx.pot_kind == 0 && GlobNumForceUpdate < 32LL && !ml_ss_mp_coord::cf_has_any_active_calibration()) {return;}
+    const long long vote_min_act = ss_coreflow_eligible() ? 32LL : (g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL);
+    if(g_ss_ctx.pot_kind == 0 && GlobNumForceUpdate < vote_min_act && !ml_ss_mp_coord::cf_has_any_active_calibration()) {return;}
 
     int bad_loc = (n_act < 0) ? 1 : 0, bad_any = 0;
     MPI_Allreduce(&bad_loc, &bad_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
