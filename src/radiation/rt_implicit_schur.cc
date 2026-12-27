@@ -1737,9 +1737,10 @@ static int rt_run_explicit_fct_segment_dev(RtImpDevWs &ws,
             if(dti < lmin) {lmin = dti;}
         }, Kokkos::Min<double>(dt_min));
 
-    int n_sub = (int)std::ceil(dt_seg / std::max(dt_min, 1.0e-30));
-    if(n_sub < 1) {n_sub = 1;}
-    if(n_sub > RT_IMP_MAX_SUBSTEPS) {return -1;}
+    if(!std::isfinite(dt_min) || !(dt_min > 0.0)) {return -1;}
+    const double n_sub_d = std::ceil(dt_seg / std::max(dt_min, 1.0e-30));
+    if(!std::isfinite(n_sub_d) || n_sub_d > (double)RT_IMP_MAX_SUBSTEPS) {return -1;}
+    const int n_sub = (n_sub_d < 1.0) ? 1 : (int)n_sub_d;
     int n_pow2 = 1;
     while(n_pow2 < n_sub && n_pow2 <= RT_IMP_MAX_SUBSTEPS) {n_pow2 <<= 1;}
     if(n_pow2 > RT_IMP_MAX_SUBSTEPS) {return -1;}
@@ -2383,8 +2384,11 @@ static int rt_choose_k_macro(const struct particle_data *h_P, int n_core, double
     const size_t idx99 = std::min((size_t)n_core - 1u, (size_t)(0.99 * (double)n_core));
     std::nth_element(ratios_scratch, ratios_scratch + (ptrdiff_t)idx99, ratios_scratch + (ptrdiff_t)n_core);
     const double p99 = ratios_scratch[idx99];
-    const int km = (int)std::ceil(p99 / 4.0);
-    return std::max(4, std::min(8, km));
+    if(!std::isfinite(p99) || p99 <= 0.0) {return 4;}
+    const double km_d = std::ceil(p99 / 4.0);
+    if(!std::isfinite(km_d) || km_d >= 8.0) {return 8;}
+    if(km_d <= 4.0) {return 4;}
+    return (int)km_d;
 }
 
 } /* anonymous namespace */
@@ -3024,13 +3028,18 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                 if(!allow_explicit_fallback) {
                     solver_ok = false;
                 } else {
-                    rt_copy_d2d(ws.d_P_sub,  ws.d_P_bak,      (size_t)n_core_glob);
-                    rt_copy_d2d(ws.d_C_sub,  ws.d_C_bak,      (size_t)n_core_glob);
-                    rt_copy_d2d(ws.d_dv_rad, ws.d_dv_rad_bak, (size_t)n_core_glob * 3u);
-                    if(track_ghost) {rt_copy_d2d(ws.d_ghost_dE, ws.d_ghost_bak, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}
-                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {floor_added[kf] = floor_bak[kf];}
-                    const int ns = rt_run_explicit_fct_segment_dev(ws, n_core_glob, n_tot, n_src_glob, graph,
-                                                                   dt_seg, track_ghost, floor_added, allow_nonfatal_probe, apply_rad_pressure);
+                    int ns = -1;
+                    try {
+                        rt_copy_d2d(ws.d_P_sub,  ws.d_P_bak,      (size_t)n_core_glob);
+                        rt_copy_d2d(ws.d_C_sub,  ws.d_C_bak,      (size_t)n_core_glob);
+                        rt_copy_d2d(ws.d_dv_rad, ws.d_dv_rad_bak, (size_t)n_core_glob * 3u);
+                        if(track_ghost) {rt_copy_d2d(ws.d_ghost_dE, ws.d_ghost_bak, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}
+                        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {floor_added[kf] = floor_bak[kf];}
+                        ns = rt_run_explicit_fct_segment_dev(ws, n_core_glob, n_tot, n_src_glob, graph,
+                                                             dt_seg, track_ghost, floor_added, allow_nonfatal_probe, apply_rad_pressure);
+                    } catch(...) {
+                        ns = -1;
+                    }
                     int fct_ok_loc = (ns >= 0) ? 1 : 0, fct_ok_glob = fct_ok_loc;
                     if(comm != MPI_COMM_NULL && n_ranks > 1) {
                         MPI_Allreduce(&fct_ok_loc, &fct_ok_glob, 1, MPI_INT, MPI_LAND, comm);
@@ -3039,8 +3048,13 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
                 }
             }
         } else {
-            const int ns = rt_run_explicit_fct_segment_dev(ws, n_core_glob, n_tot, n_src_glob, graph,
-                                                           dt_seg, track_ghost, floor_added, allow_nonfatal_probe, apply_rad_pressure);
+            int ns = -1;
+            try {
+                ns = rt_run_explicit_fct_segment_dev(ws, n_core_glob, n_tot, n_src_glob, graph,
+                                                     dt_seg, track_ghost, floor_added, allow_nonfatal_probe, apply_rad_pressure);
+            } catch(...) {
+                ns = -1;
+            }
             int fct_ok_loc = (ns >= 0) ? 1 : 0, fct_ok_glob = fct_ok_loc;
             if(comm != MPI_COMM_NULL && n_ranks > 1) {
                 MPI_Allreduce(&fct_ok_loc, &fct_ok_glob, 1, MPI_INT, MPI_LAND, comm);
