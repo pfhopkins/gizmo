@@ -24,6 +24,39 @@ bool same_window(Window a, Window b)
            a.topology == b.topology && a.schema == b.schema && same_interval(a.ticks, b.ticks);
 }
 
+bool same_phase(TopologyPhase left, TopologyPhase right)
+{
+    return left.layout_epoch == right.layout_epoch && left.mutation_phase == right.mutation_phase;
+}
+
+PreflightDecision check_live_owners(const MlParticleKey *keys, const OpeningRow *rows, size_t count,
+                                    ReadOwnerFn read_owner, void *context)
+{
+    for(size_t index = 0; index < count; ++index) {
+        const OpeningRow &opening = rows[index];
+        if(opening.row < 0 || opening.type < 0) {return PreflightDecision::Invalid;}
+        LiveOwner owner;
+        if(!read_owner(opening.row, owner, context) || !owner.alive ||
+           owner.key != keys[index] || owner.type != opening.type) {
+            return PreflightDecision::Retry;
+        }
+    }
+    return PreflightDecision::Ready;
+}
+
+bool collect_fences(const MlParticleKey *keys, size_t count, FindFenceFn find_fence,
+                    void *context, uint32_t &regions)
+{
+    static_assert(ML_DEPLOY_MAX_REGIONS <= std::numeric_limits<uint32_t>::digits);
+    for(size_t index = 0; index < count; ++index) {
+        const int region = find_fence(keys[index], context);
+        if(region == -1) {continue;}
+        if(region < 0 || region >= ML_DEPLOY_MAX_REGIONS) {return false;}
+        regions |= uint32_t{1} << region;
+    }
+    return true;
+}
+
 auto identity(const Contribution &id)
 {
     return std::tie(id.producer.id, id.producer.id_child, id.producer.id_gen, id.sequence);
@@ -316,7 +349,6 @@ PreflightResult preflight_topology(const TopologyCandidate &candidate, TopologyP
                                    ReadOwnerFn read_owner, FindFenceFn find_fence,
                                    CheckDestinationFn check_destination, void *context)
 {
-    static_assert(ML_DEPLOY_MAX_REGIONS <= std::numeric_limits<uint32_t>::digits);
     if(!read_owner || !find_fence || !check_destination || !candidate.opening_rows ||
        !valid_lineage(candidate.change, candidate.before, candidate.before_count,
                       candidate.after, candidate.after_count, candidate.retagged_progenitor)) {
@@ -324,40 +356,38 @@ PreflightResult preflight_topology(const TopologyCandidate &candidate, TopologyP
     }
 
     uint32_t regions = 0u;
-    const auto collect_fences = [&](const MlParticleKey *keys, size_t count) {
-        for(size_t index = 0; index < count; ++index) {
-            const int region = find_fence(keys[index], context);
-            if(region == -1) {continue;}
-            if(region < 0 || region >= ML_DEPLOY_MAX_REGIONS) {return false;}
-            regions |= uint32_t{1} << region;
-        }
-        return true;
-    };
-    if(!collect_fences(candidate.before, candidate.before_count) ||
-       !collect_fences(candidate.after, candidate.after_count)) {
+    if(!collect_fences(candidate.before, candidate.before_count, find_fence, context, regions) ||
+       !collect_fences(candidate.after, candidate.after_count, find_fence, context, regions)) {
         return {PreflightDecision::Invalid, 0u};
     }
     if(regions) {return {PreflightDecision::Interrupt, regions};}
 
-    if(candidate.phase.layout_epoch != current_phase.layout_epoch ||
-       candidate.phase.mutation_phase != current_phase.mutation_phase) {
-        return {PreflightDecision::Retry, 0u};
-    }
-    for(size_t index = 0; index < candidate.before_count; ++index) {
-        const OpeningRow &opening = candidate.opening_rows[index];
-        if(opening.row < 0 || opening.type < 0) {return {PreflightDecision::Invalid, 0u};}
-        LiveOwner owner;
-        if(!read_owner(opening.row, owner, context) || !owner.alive ||
-           owner.key != candidate.before[index] || owner.type != opening.type) {
-            return {PreflightDecision::Retry, 0u};
-        }
-    }
+    if(!same_phase(candidate.phase, current_phase)) {return {PreflightDecision::Retry, 0u};}
+    const PreflightDecision owners = check_live_owners(candidate.before, candidate.opening_rows,
+                                                        candidate.before_count, read_owner, context);
+    if(owners != PreflightDecision::Ready) {return {owners, 0u};}
     for(size_t ordinal = 0; ordinal < candidate.after_count; ++ordinal) {
-        if(!check_destination(candidate, ordinal, context)) {
-            return {PreflightDecision::Retry, 0u};
-        }
+        if(!check_destination(candidate, ordinal, context)) {return {PreflightDecision::Retry, 0u};}
     }
     return {PreflightDecision::Ready, 0u};
+}
+
+PreflightResult preflight_existing_owners(TopologyPhase plan_phase, TopologyPhase current_phase,
+                                          const MlParticleKey *keys, const OpeningRow *opening_rows,
+                                          size_t count, ReadOwnerFn read_owner,
+                                          FindFenceFn find_fence, void *context)
+{
+    if(count && (!keys || !opening_rows || !read_owner || !find_fence)) {
+        return {PreflightDecision::Invalid, 0u};
+    }
+    if(!same_phase(plan_phase, current_phase)) {return {PreflightDecision::Retry, 0u};}
+    const PreflightDecision owners = check_live_owners(keys, opening_rows, count, read_owner, context);
+    if(owners != PreflightDecision::Ready) {return {owners, 0u};}
+    uint32_t regions = 0u;
+    if(!collect_fences(keys, count, find_fence, context, regions)) {
+        return {PreflightDecision::Invalid, 0u};
+    }
+    return {regions ? PreflightDecision::Interrupt : PreflightDecision::Ready, regions};
 }
 
 bool within_interface_step_ratio(double first, double second)
@@ -497,6 +527,28 @@ bool self_test_all(MPI_Comm comm)
     if(r_ok.decision != PreflightDecision::Ready ||
        r_int.decision != PreflightDecision::Interrupt || r_int.fenced_regions != (1u << 2) ||
        r_ret.decision != PreflightDecision::Retry) {ok = 0;}
+
+    /* 6. Existing owners, including stale phases on an empty rank. */
+    const TopologyPhase current{7ULL, 1ULL};
+    const TopologyPhase stale{8ULL, 1ULL};
+    const OpeningRow invalid_row{-1, 0};
+    const auto matches = [](PreflightResult result, PreflightDecision decision, uint32_t mask = 0u) {
+        return result.decision == decision && result.fenced_regions == mask;
+    };
+    const auto ready = preflight_existing_owners(current, current, bef, orow, 1, rd_fn, f_miss, nullptr);
+    const auto hit = preflight_existing_owners(current, current, bef, orow, 1, rd_fn, f_hit, nullptr);
+    const auto expired = preflight_existing_owners(stale, current, bef, orow, 1, rd_fn, f_hit, nullptr);
+    const auto rekeyed = preflight_existing_owners(current, current, aft, orow, 1, rd_fn, f_miss, nullptr);
+    const auto invalid = preflight_existing_owners(current, current, bef, &invalid_row, 1, rd_fn, f_miss, nullptr);
+    const auto empty = preflight_existing_owners(current, current, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+    const auto stale_empty = preflight_existing_owners(stale, current, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+    if(!matches(ready, PreflightDecision::Ready) ||
+       !matches(hit, PreflightDecision::Interrupt, 1u << 2) ||
+       !matches(expired, PreflightDecision::Retry) ||
+       !matches(rekeyed, PreflightDecision::Retry) ||
+       !matches(invalid, PreflightDecision::Invalid) ||
+       !matches(empty, PreflightDecision::Ready) ||
+       !matches(stale_empty, PreflightDecision::Retry)) {ok = 0;}
 
     int all_ok = 0;
     MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);

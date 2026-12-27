@@ -167,6 +167,16 @@ PreflightResult preflight_topology(const TopologyCandidate &candidate, TopologyP
                                    ReadOwnerFn read_owner, FindFenceFn find_fence,
                                    CheckDestinationFn check_destination, void *context);
 
+/* Preflight a complete owner list for one native phase that reads or updates existing rows.
+ * The producer supplies all local owners, including those found by an exterior or imported
+ * source. Even an empty list (count=0) carries the phase in which it was built.
+ * This check validates the stamp and live rows before looking up fences. The caller combines
+ * rank results, retains any already raised interrupt, and rebuilds stale lists or plans after recovery. */
+PreflightResult preflight_existing_owners(TopologyPhase plan_phase, TopologyPhase current_phase,
+                                          const MlParticleKey *keys, const OpeningRow *opening_rows,
+                                          size_t count, ReadOwnerFn read_owner,
+                                          FindFenceFn find_fence, void *context);
+
 /* Bit-exact IEEE-754 binary64 check that two positive finite physical timesteps satisfy
  * max(first, second) <= 4 * min(first, second), immune to flush-to-zero on subnormals. */
 bool within_interface_step_ratio(double first, double second);
