@@ -678,28 +678,41 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src, double uion, HII
 
         next_phase(HiiGpuGeometry);
         std::vector<int> gnl_neighbors_host;
+        int used_direct_hii = 0;
         if(num_src > 0) {
             gpu_particles_arena_acquire(num_all, P, CellP);
             arena_acquired = 1;
             struct particle_data *P_gpu = gpu_particles_arena_P();
             struct gas_cell_data *CellP_gpu = gpu_particles_arena_CellP();
-            gpu_ngb_list_build(P_gpu, num_all,
-                               src_idx_flat.data(), num_src,
-                               NGB_SEARCH_ONEWAY, 1 /* gas only */,
-                               &gnl, gpu_step_sidx_ptr(), 1.0, src_radii_flat.data(), src_pos_flat.data(), "hii_fb");
-            /* Filter ineligible/already-ionized gas on device before D2H transfer so
-             * host code only copies and walks surviving candidates. Falls back cleanly
-             * to raw D2H copy for tiny pair counts or host-only Kokkos builds. */
-            /* Tracking an ionized cell is equivalent to the shared eligibility check
-             * when the stored delay is positive, including in CHIMES. */
-            const int64_t hii_filter_floor = step_discrete_particle_storage() ? 64 : 4096;
-            if(gnl.total_pairs >= hii_filter_floor &&
-               (gizmo_particle_storage_is_device_resident() || gizmo_gpu_memory_is_host_coherent())) {
-                const double delay_cap = 10. / UNIT_TIME_IN_MYR;
-                const bool positive_delays = std::all_of(src.begin(), src.end(), [delay_cap](const HIISourcePrep& a) {
-                    return (MyFloat)DMIN(a.dt, delay_cap) > 0;
-                });
-                if(positive_delays) {
+            const double delay_cap = 10. / UNIT_TIME_IN_MYR;
+            const bool positive_delays = std::all_of(src.begin(), src.end(), [delay_cap](const HIISourcePrep& a) {
+                return (MyFloat)DMIN(a.dt, delay_cap) > 0;
+            });
+            if(positive_delays &&
+               gpu_ngb_hii_build_filtered_direct(P_gpu, CellP_gpu, local_count,
+                                                 src_pos_flat.data(), src_radii_flat.data(),
+                                                 num_src, uion, gpu_step_sidx_ptr(), &hii_filtered)) {
+                used_direct_hii = 1;
+                used_gpu_filter = 1;
+            } else {
+                if(!gpu_particles_arena_valid()) {
+                    gpu_particles_arena_acquire(num_all, P, CellP);
+                    P_gpu = gpu_particles_arena_P();
+                    CellP_gpu = gpu_particles_arena_CellP();
+                }
+                gpu_ngb_list_build(P_gpu, num_all,
+                                   src_idx_flat.data(), num_src,
+                                   NGB_SEARCH_ONEWAY, 1 /* gas only */,
+                                   &gnl, gpu_step_sidx_ptr(), 1.0, src_radii_flat.data(), src_pos_flat.data(), "hii_fb");
+                /* Filter ineligible/already-ionized gas on device before D2H transfer so
+                 * host code only copies and walks surviving candidates. Falls back cleanly
+                 * to raw D2H copy for tiny pair counts or host-only Kokkos builds. */
+                /* Tracking an ionized cell is equivalent to the shared eligibility check
+                 * when the stored delay is positive, including in CHIMES. */
+                const int64_t hii_filter_floor = step_discrete_particle_storage() ? 64 : 4096;
+                if(gnl.total_pairs >= hii_filter_floor &&
+                   (gizmo_particle_storage_is_device_resident() || gizmo_gpu_memory_is_host_coherent()) &&
+                   positive_delays) {
                     used_gpu_filter = gpu_ngb_filter_hii_candidates(&gnl, P_gpu, CellP_gpu, local_count,
                                                                     src_pos_flat.data(), src_radii_flat.data(),
                                                                     num_src, uion, &hii_filtered);
@@ -786,6 +799,25 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src, double uion, HII
                     prepared.clear();
                     thr_arenas.clear();
                     use_prepared = 0;
+                }
+            }
+            /* P0-3 safety: if the direct tile path skipped building gnl and any source row
+             * requires the raw CSR fallback (density tie or prep bad_alloc), build gnl ONCE
+             * here BEFORE the greedy sweep writes any ionization state into CellP. */
+            if(used_direct_hii) {
+                bool need_raw_gnl = !use_prepared;
+                for(int aa = 0; !need_raw_gnl && aa < num_src; ++aa) {
+                    if(!prepared[(size_t)aa].valid) {need_raw_gnl = true;}
+                }
+                if(need_raw_gnl && gizmo_controlled_stop_local_reason() == NULL) {
+                    if(!gpu_particles_arena_valid()) {
+                        gpu_particles_arena_acquire(num_all, P, CellP);
+                    }
+                    gpu_ngb_list_build(gpu_particles_arena_P(), num_all,
+                                       src_idx_flat.data(), num_src,
+                                       NGB_SEARCH_ONEWAY, 1 /* gas only */,
+                                       &gnl, gpu_step_sidx_ptr(), 1.0,
+                                       src_radii_flat.data(), src_pos_flat.data(), "hii_fb");
                 }
             }
             for(int aa = 0; aa < num_src; aa++) {

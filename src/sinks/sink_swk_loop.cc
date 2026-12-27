@@ -94,10 +94,46 @@ SinkSwkSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
     return scalars;
 }
 
+namespace {
+constexpr size_t kSinkSwkPoolRetainCapBytes = 16ULL * 1024ULL * 1024ULL;
+SinkSwallowLocalIn *g_swk_local_dev         = nullptr;
+SinkSwallowLocalIn *g_swk_local_pin         = nullptr;
+size_t              g_swk_local_cap         = 0;
+bool                g_swk_local_in_use      = false;
+bool                g_swk_local_h2d_pending = false;
+
+bool sink_swk_discrete_hbm(void)
+{
+    return !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
+}
+
+bool sink_swk_ensure_local_pool(size_t need)
+{
+    if(need == 0) {return true;}
+    if(g_swk_local_dev && g_swk_local_pin && g_swk_local_cap >= need) {return true;}
+    const size_t cap = std::max(need, g_swk_local_cap ? (g_swk_local_cap * 2u) : (size_t)64u);
+    const size_t bytes = cap * sizeof(SinkSwallowLocalIn);
+    SinkSwallowLocalIn *new_dev = (SinkSwallowLocalIn *)gizmo_gpu_alloc_device(bytes, "swk_local_dev");
+    if(!new_dev) {return false;}
+    SinkSwallowLocalIn *new_pin = (SinkSwallowLocalIn *)gizmo_gpu_alloc_pinned_host(bytes, "swk_local_pin");
+    if(!new_pin) {
+        gizmo_gpu_free_device_unfenced(new_dev);
+        return false;
+    }
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long)bytes);
+    sink_swk_release_ctx_pool();
+    g_swk_local_dev = new_dev;
+    g_swk_local_pin = new_pin;
+    g_swk_local_cap = cap;
+    return true;
+}
+} // namespace
+
 void SinkSwkSpec::apply_active_writeback(const neighbor_loop_args& args,
                                           int active_slot, int /*i*/,
                                           const AccumData& accum)
 {
+    g_swk_local_h2d_pending = false;
     Aux *aux = nlr_aux<SinkSwkSpec>(args);
     aux->per_active_accum[active_slot] = accum;
 }
@@ -106,6 +142,25 @@ void SinkSwkSpec::apply_active_writeback(const neighbor_loop_args& args,
 /* ============================================================================
  * DEVICE CONTEXT LIFECYCLE
  * ========================================================================== */
+
+void sink_swk_release_ctx_pool(void)
+{
+    if(g_swk_local_dev || g_swk_local_pin) {
+        try { Kokkos::DefaultExecutionSpace().fence("swk_local_pool_release"); } catch(...) {}
+        if(g_swk_local_dev) {
+            gizmo_gpu_free_device_unfenced(g_swk_local_dev);
+            g_swk_local_dev = nullptr;
+        }
+        if(g_swk_local_pin) {
+            gizmo_gpu_free_pinned_host(g_swk_local_pin);
+            gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)(g_swk_local_cap * sizeof(SinkSwallowLocalIn)));
+            g_swk_local_pin = nullptr;
+        }
+        g_swk_local_cap = 0;
+    }
+    g_swk_local_in_use = false;
+    g_swk_local_h2d_pending = false;
+}
 
 void SinkSwkSpec::populate_device_context(const neighbor_loop_args& args,
                                            DeviceContext& ctx)
@@ -120,6 +175,42 @@ void SinkSwkSpec::populate_device_context(const neighbor_loop_args& args,
     if(ctx.host_only) {
         /* Mode B host path: read host_locals directly with zero UVM alloc/cudaFree. */
         ctx.per_active_local = aux->host_locals;
+        return;
+    }
+    if(sink_swk_discrete_hbm() && !g_swk_local_in_use) {
+        bool staged = false;
+        if(sink_swk_ensure_local_pool((size_t)N)) {
+            try {
+                const Kokkos::DefaultExecutionSpace exec;
+                if(g_swk_local_h2d_pending) {
+                    exec.fence("swk_local_h2d_prev");
+                    g_swk_local_h2d_pending = false;
+                }
+                std::memcpy(g_swk_local_pin, aux->host_locals, (size_t)N * sizeof(SinkSwallowLocalIn));
+                Kokkos::deep_copy(
+                    exec,
+                    Kokkos::View<SinkSwallowLocalIn*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                        g_swk_local_dev, (size_t)N),
+                    Kokkos::View<const SinkSwallowLocalIn*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                        g_swk_local_pin, (size_t)N));
+                g_swk_local_h2d_pending = true;
+                g_swk_local_in_use = true;
+                ctx.per_active_local = g_swk_local_dev;
+                staged = true;
+            } catch(...) {
+                staged = false;
+            }
+        }
+        if(!staged) {
+            ctx.per_active_local = nullptr;
+            ctx.populate_failed = 1;
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "sink swallow: could not stage %d active sinks (%.1f MB); "
+                     "no gas is swallowed",
+                     N, (double)((size_t) N * sizeof(SinkSwallowLocalIn)) / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(7726, msg, __FILE__, __LINE__, __FUNCTION__);
+        }
         return;
     }
     SinkSwallowLocalIn *uvm = (SinkSwallowLocalIn *)
@@ -144,10 +235,17 @@ void SinkSwkSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
 {
     if(ctx.per_active_local) {
         if(!ctx.host_only) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
-                const_cast<SinkSwallowLocalIn *>(ctx.per_active_local));
+            if(ctx.per_active_local == g_swk_local_dev) {
+                g_swk_local_in_use = false;
+            } else {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+                    const_cast<SinkSwallowLocalIn *>(ctx.per_active_local));
+            }
         }
         ctx.per_active_local = nullptr;
+    }
+    if(!g_swk_local_in_use && g_swk_local_cap * sizeof(SinkSwallowLocalIn) > kSinkSwkPoolRetainCapBytes) {
+        sink_swk_release_ctx_pool();
     }
 }
 

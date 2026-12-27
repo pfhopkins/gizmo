@@ -9784,6 +9784,130 @@ void gpu_ngb_list_build_device_rows(particle_data *p, int num_total, const int *
                    -1, nullptr, false, true, ids, radii);
 }
 
+/* Shared owned-segment preparation used by both ngl_build_impl and gpu_ngb_hii_build_filtered_direct.
+ * Keeps all staleness, fresh-search, widen, pending-motion, looseness, dirty-radius-raise, and rebuild
+ * invariants in a single authoritative implementation. When arm_raise_cb == nullptr, runs synchronously.
+ * Returns 0 on success (idx->owned.valid == 1), 1 on fatal/controlled-stop failure. */
+static int sidx_prepare_owned_for_query(
+    gpu_spatial_index_t *idx,
+    struct particle_data *P_shared,
+    struct gas_cell_data *CellP_shared,
+    int owned_end,
+    int type_bitmask,
+    mode_b_radius_policy_t radius_policy,
+    int maintained,
+    int callers_array,
+    int num_active,
+    integertime t_now,
+    int owned_current,
+    const struct DriftKickTableView &host_tables,
+    const char *caller_label,
+    bool allow_defer_widen,
+    int *(*arm_raise_cb)(void *),
+    void *arm_raise_ctx,
+    bool *raise_async_out,
+    struct SidxBuildReport *report)
+{
+    /* Drain any in-flight async motion raise on g_step_sidx.owned BEFORE inspecting staleness,
+     * freeing, flushing pending host motion, or reading host *own->looseness. */
+    gpu_index_segment_t *own = &idx->owned;
+    if(own == &g_step_sidx.owned) {
+        gpu_sidx_drain_async_motion(/*already_fenced=*/false);
+    }
+    /* The all-types index holds sinks, stars and dark matter, whose positions and membership can be
+     * written in place between two of its searches (sink repositioning, accretion, mergers) without
+     * advancing the owned epoch; its owned segment is therefore rebuilt at every import, as the whole
+     * index was before it was split. */
+    const int owned_follows_import = (idx == &g_step_sidx_alltypes);
+    if(own->valid && (own->source_count != owned_end || own->owned_epoch_when_built != g_sidx_owned_epoch ||
+                      own->ti_ref > t_now || own->rebuild_needed ||
+                      (owned_follows_import && (own->ghost_provenance_when_built != ghost_provenance_epoch() ||
+                                                own->member_loss_epoch_when_built != g_sidx_member_loss_epoch)))) {
+        sidx_segment_free(own);
+    }
+    /* A kept segment is rebuilt instead when its boxes can have grown by more than their
+     * own size, or when every member is current and the search is large enough to repay a
+     * fresh segment, which it reads exactly.  A small search reads the kept one in its
+     * drifted frame and the trim makes its list exact, for far less than a build. */
+    if(own->valid && own->ti_ref < t_now) {
+        const int fresh_repays = owned_current && (double)num_active >= SIDX_FRESH_SEARCH_FRACTION * (double)owned_end;
+        if(fresh_repays) {
+            sidx_segment_free(own);
+        }
+    }
+    /* Run any coalesced deferred !walk BVH widen AFTER staleness/rebuild checks (so discarded
+     * segments skip the widen completely) and BEFORE sidx_flush_pending_motion / dirty-radius
+     * raises (whose ancestor walks rely on parent bounds covering their children). */
+    if(own == &g_step_sidx.owned && own->valid && !own->rebuild_needed && g_sidx_async_motion.needs_widen) {
+        g_sidx_async_motion.needs_widen = false;
+        const bool defer_w = allow_defer_widen && !gizmo_gpu_default_space_is_host() &&
+                             (g_step_sidx_pending_motion == nullptr || g_step_sidx_pending_motion->empty());
+        if(sidx_widen_all_levels(own, defer_w) != 0) {
+            sidx_segment_free(own);
+        }
+    }
+    if(own->valid && sidx_flush_pending_motion(idx) != 0) {
+        sidx_segment_free(own);
+    }
+    if(own->valid && own->ti_ref < t_now) {
+        const double D_kept = get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables);
+        if(!(*own->looseness * D_kept <= SIDX_MAX_BOX_GROWTH)) {
+            sidx_segment_free(own);
+        }
+    }
+    /* Bring a kept segment's reaches up to date.  Every particle whose radius changed
+     * since was marked dirty (gizmo_mark_kernel_radius_dirty_*); its row takes its
+     * current reach and the bands above it are raised to cover it.  All-dirty refits
+     * every reach and band in place: the boxes, motion ranges and membership do not
+     * depend on the radii.  A refresh that cannot be staged rebuilds the segment
+     * instead: a fresh segment starts current.  Per-segment state means consuming-and-
+     * clearing this segment's bits leaves the other registered segments' bitsets untouched. */
+    if(own->valid && own->dirty_handle >= 0) {
+        const int handle = own->dirty_handle;
+        if(2 * (long)gpu_dirty_tracker_popcount(handle) >= (long)own->source_count && own->source_count > 0) {
+            /* most members changed: one refit, whose bands may also fall, rather than a raise per member */
+            const int rc = sidx_raise_members(idx, NULL, own->source_count, SIDX_RAISE_REACH | SIDX_REFIT_REACH);
+            if(rc == 0) {
+                gpu_dirty_tracker_clear(handle);
+                /* a fallen band shrinks a tile's size floor, so the box growth is judged again */
+                if(own->ti_ref < t_now && !(*own->looseness * get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables) <= SIDX_MAX_BOX_GROWTH)) {
+                    sidx_segment_free(own);
+                }
+            } else {
+                sidx_segment_free(own);
+                if(rc == 1) {return 1;}
+            }
+        } else if(gpu_dirty_tracker_popcount(handle) > 0) {
+            int *const raise_fault_dev = arm_raise_cb ? arm_raise_cb(arm_raise_ctx) : nullptr;
+            std::vector<int> dirty_host;
+            dirty_host.reserve(gpu_dirty_tracker_popcount(handle));
+            gpu_dirty_tracker_consume(handle,
+                [](int j, void *ud){ ((std::vector<int> *)ud)->push_back(j); },
+                &dirty_host);
+            const int rc = sidx_raise_members(idx, dirty_host.data(), (int)dirty_host.size(), SIDX_RAISE_REACH,
+                                              /*defer_bvh_sweep=*/0, raise_fault_dev, raise_async_out);
+            if(rc) {
+                sidx_segment_free(own);
+                if(rc == 1) {return 1;}
+            }
+        }
+    }
+    if(!own->valid) {
+        const struct SidxParticleSource src = {P_shared, callers_array ? NULL : CellP_shared, 0, owned_end,
+                                               callers_array ? 0 : owned_end, type_bitmask, 0, callers_array};
+        const int presorted = (P_shared == P) && (type_bitmask == 1) && sidx_particles_still_ordered(owned_end, t_now);
+        if(sidx_build_segment_now(src, maintained, presorted, radius_policy, caller_label, own, report)) {
+            return 1;
+        }
+        own->owned_epoch_when_built = g_sidx_owned_epoch;
+        own->member_loss_epoch_when_built = g_sidx_member_loss_epoch;
+        own->ghost_provenance_when_built = ghost_provenance_epoch();
+        idx->cache_tbm = type_bitmask;
+        idx->cache_radius_policy = radius_policy;
+    }
+    return 0;
+}
+
 static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                            int *active_indices_host, int num_active,
                            int search_mode, int type_bitmask,
@@ -10131,118 +10255,23 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     pending.caller_label = caller_label;
     pending.num_active = num_active;
 
-    /* The owned segment.  Released unless it still describes the rank's own particles: the
-     * same range, and the owned epoch (a change of membership or a position written outside
-     * a drift, which no count can show).  A drift changes neither: the segment is read at the
-     * time of the search (sfc_tiles.h), so reuse across a drift is the common path, and an
-     * import or its cleanup does not touch it. */
-    /* Drain any in-flight async motion raise on g_step_sidx.owned BEFORE inspecting staleness,
-     * freeing, flushing pending host motion, or reading host *own->looseness. */
+    /* The owned segment: shared preparation helper keeps ngl_build_impl and direct HII in sync. */
     gpu_index_segment_t *own = &idx->owned;
-    if(own == &g_step_sidx.owned) {
-        gpu_sidx_drain_async_motion(/*already_fenced=*/false);
-    }
-    /* The all-types index holds sinks, stars and dark matter, whose positions and membership can be
-     * written in place between two of its searches (sink repositioning, accretion, mergers) without
-     * advancing the owned epoch; its owned segment is therefore rebuilt at every import, as the whole
-     * index was before it was split. */
-    const int owned_follows_import = (idx == &g_step_sidx_alltypes);
-    if(own->valid && (own->source_count != owned_end || own->owned_epoch_when_built != g_sidx_owned_epoch ||
-                      own->ti_ref > t_now || own->rebuild_needed ||
-                      (owned_follows_import && (own->ghost_provenance_when_built != ghost_provenance_epoch() ||
-                                                own->member_loss_epoch_when_built != g_sidx_member_loss_epoch)))) {
-        sidx_segment_free(own);
-    }
-    /* A kept segment is rebuilt instead when its boxes can have grown by more than their
-     * own size, or when every member is current and the search is large enough to repay a
-     * fresh segment, which it reads exactly.  A small search reads the kept one in its
-     * drifted frame and the trim makes its list exact, for far less than a build. */
-    if(own->valid && own->ti_ref < t_now) {
-        const int fresh_repays = owned_current && (double)num_active >= SIDX_FRESH_SEARCH_FRACTION * (double)owned_end;
-        if(fresh_repays) {
-            sidx_segment_free(own);
-        }
-    }
-    /* Run any coalesced deferred !walk BVH widen AFTER staleness/rebuild checks (so discarded
-     * segments skip the widen completely) and BEFORE sidx_flush_pending_motion / dirty-radius
-     * raises (whose ancestor walks rely on parent bounds covering their children). */
-    if(own == &g_step_sidx.owned && own->valid && !own->rebuild_needed && g_sidx_async_motion.needs_widen) {
-        g_sidx_async_motion.needs_widen = false;
-        const bool defer_w = !gizmo_gpu_default_space_is_host() && (g_step_sidx_pending_motion == nullptr || g_step_sidx_pending_motion->empty());
-        if(sidx_widen_all_levels(own, defer_w) != 0) {
-            sidx_segment_free(own);
-        }
-    }
-    if(own->valid && sidx_flush_pending_motion(idx) != 0) {
-        sidx_segment_free(own);
-    }
-    if(own->valid && own->ti_ref < t_now) {
-        const double D_kept = get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables);
-        if(!(*own->looseness * D_kept <= SIDX_MAX_BOX_GROWTH)) {
-            sidx_segment_free(own);
-        }
-    }
-    /* Bring a kept segment's reaches up to date.  Every particle whose radius changed
-     * since was marked dirty (gizmo_mark_kernel_radius_dirty_*); its row takes its
-     * current reach and the bands above it are raised to cover it.  All-dirty refits
-     * every reach and band in place: the boxes, motion ranges and membership do not
-     * depend on the radii.  A refresh that cannot be staged rebuilds the segment
-     * instead: a fresh segment starts current.  Per-segment state means consuming-and-
-     * clearing this segment's bits leaves the other registered segments' bitsets untouched. */
-    if(own->valid && own->dirty_handle >= 0) {
-        const int handle = own->dirty_handle;
-        if(2 * (long)gpu_dirty_tracker_popcount(handle) >= (long)own->source_count && own->source_count > 0) {
-            /* most members changed: one refit, whose bands may also fall, rather than a raise per member */
-            const int rc = sidx_raise_members(idx, NULL, own->source_count, SIDX_RAISE_REACH | SIDX_REFIT_REACH);
-            if(rc == 0) {
-                gpu_dirty_tracker_clear(handle);
-                /* a fallen band shrinks a tile's size floor, so the box growth is judged again */
-                if(own->ti_ref < t_now && !(*own->looseness * get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables) <= SIDX_MAX_BOX_GROWTH)) {
-                    sidx_segment_free(own);
-                }
-            } else {
-                sidx_segment_free(own);
-                if(rc == 1) {ngl_leave_csr_empty(gnl, num_active); return;}
-            }
-        } else if(gpu_dirty_tracker_popcount(handle) > 0) {
-            /* Drain bitset -> host list -> raise (async on default stream; status clear runs AFTER
-             * host *own->looseness read above so CUDA concurrentManagedAccess==0 never faults). */
-            if(!callers_array && P_shared == P) {pending.arm_status_clear(Kokkos::DefaultExecutionSpace());}
-            std::vector<int> dirty_host;
-            dirty_host.reserve(gpu_dirty_tracker_popcount(handle));
-            gpu_dirty_tracker_consume(handle,
-                [](int j, void *ud){ ((std::vector<int> *)ud)->push_back(j); },
-                &dirty_host);
-            int *const raise_fault_dev = pending.status_pinned ? g_ngl_scratch_pool.ngl_status_d : nullptr;
-            const int rc = sidx_raise_members(idx, dirty_host.data(), (int)dirty_host.size(), SIDX_RAISE_REACH,
-                                              /*defer_bvh_sweep=*/0, raise_fault_dev, &pending.raise_async);
-            if(rc) {
-                sidx_segment_free(own);
-                if(rc == 1) {ngl_leave_csr_empty(gnl, num_active); return;}
-            }
-        }
-    }
-    if(!own->valid) {
-        /* A build that is refused an allocation, or meets a member no search can bound, leaves
-         * the segment invalid and has already asked for the stop, naming the cause.
-         * There is nothing to walk, so hand back the same empty list any other
-         * exhausted allocation here produces. */
-        /* none of a caller's own array is the rank's own particles, so none can outgrow the domain's extent */
-        const struct SidxParticleSource src = {P_shared, callers_array ? NULL : CellP, 0, owned_end, callers_array ? 0 : owned_end,
-                                               type_bitmask, 0, callers_array};
-        /* Only the gas index takes the order as it stands: every in-place write of a gas particle's
-         * position, and every particle that becomes gas, advances the owned epoch, which is not so for the
-         * other types.  (A particle that stops being gas leaves its slot to be retired, not the order.) */
-        const int presorted = (P_shared == P) && (type_bitmask == 1) && sidx_particles_still_ordered(owned_end, t_now);
-        if(sidx_build_segment_now(src, maintained, presorted, radius_policy, caller_label, own, &report)) {
-            ngl_leave_csr_empty(gnl, num_active);
-            return;
-        }
-        own->owned_epoch_when_built = g_sidx_owned_epoch;
-        own->member_loss_epoch_when_built = g_sidx_member_loss_epoch;
-        own->ghost_provenance_when_built = ghost_provenance_epoch();
-        idx->cache_tbm = type_bitmask;
-        idx->cache_radius_policy = radius_policy;
+    struct NglArmRaiseCtx {
+        NglPendingAsyncGuard *pending;
+        bool enable_async;
+    } arm_ctx{&pending, !callers_array && P_shared == P};
+    auto arm_raise_fn = [](void *ud) -> int * {
+        auto *c = static_cast<NglArmRaiseCtx *>(ud);
+        if(c->enable_async) {c->pending->arm_status_clear(Kokkos::DefaultExecutionSpace());}
+        return c->pending->status_pinned ? g_ngl_scratch_pool.ngl_status_d : nullptr;
+    };
+    if(sidx_prepare_owned_for_query(idx, P_shared, CellP, owned_end, type_bitmask, radius_policy,
+                                    maintained, callers_array, num_active, t_now, owned_current,
+                                    host_tables, caller_label, /*allow_defer_widen=*/true,
+                                    arm_raise_fn, &arm_ctx, &pending.raise_async, &report) != 0) {
+        ngl_leave_csr_empty(gnl, num_active);
+        return;
     }
 
     /* The ghost segment: the imported particles, exact.  An imported particle is current
@@ -13813,17 +13842,27 @@ using HiiDeviceBuffer = Kokkos::View<T*, GIZMO_KOKKOS_DEVICE_SPACE>;
 template<typename T, typename Space>
 using HiiBufferSpan = Kokkos::View<T*, Space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
+struct HiiDirectHitTile {
+    int tile_idx;
+    int pad;
+    uint64_t src_mask;
+};
+
 struct {
-    HiiDeviceBuffer<double> src_pos, src_r2;
+    HiiDeviceBuffer<double> src_pos, src_r2, direct_src_r;
     HiiDeviceBuffer<int64_t> counts, out_offsets;
     HiiDeviceBuffer<uint8_t> kept_mask;
-    HiiDeviceBuffer<gpu_hii_cand_t> out_cands;
+    HiiDeviceBuffer<gpu_hii_cand_t> out_cands, direct_cands;
+    HiiDeviceBuffer<int> direct_hdr, direct_behind_ids, direct_aa;
+    HiiDeviceBuffer<HiiDirectHitTile> direct_hit_tiles;
     HiiDeviceBuffer<signed char> row_status;
     HiiDeviceBuffer<int> host_candidate_indices;
     Kokkos::View<HIIHostCandData*, GIZMO_KOKKOS_PINNED_HOST_SPACE> host_candidates;
-    Kokkos::View<int64_t*, GIZMO_KOKKOS_PINNED_HOST_SPACE> host_offsets;
-    Kokkos::View<gpu_hii_cand_t*, GIZMO_KOKKOS_PINNED_HOST_SPACE> host_cands;
+    Kokkos::View<int64_t*, GIZMO_KOKKOS_PINNED_HOST_SPACE> host_offsets, host_direct_counts;
+    Kokkos::View<gpu_hii_cand_t*, GIZMO_KOKKOS_PINNED_HOST_SPACE> host_cands, host_direct_cands;
     Kokkos::View<signed char*, GIZMO_KOKKOS_PINNED_HOST_SPACE> host_row_status;
+    Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE> host_direct_hdr, host_direct_aa;
+    Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE> host_direct_pos, host_direct_r, host_direct_r2;
     std::vector<double> host_r2;
 } hii_buffers;
 bool hii_buffers_in_use = false;
@@ -13832,12 +13871,20 @@ int gpu_ngb_filter_hii_trim_if_idle_(void)
 {
     if(hii_buffers_in_use) {return 0;}
     const bool has_any = hii_buffers.src_pos.extent(0) > 0 || hii_buffers.src_r2.extent(0) > 0 ||
+                         hii_buffers.direct_src_r.extent(0) > 0 ||
                          hii_buffers.counts.extent(0) > 0 || hii_buffers.out_offsets.extent(0) > 0 ||
                          hii_buffers.kept_mask.extent(0) > 0 || hii_buffers.out_cands.extent(0) > 0 ||
+                         hii_buffers.direct_cands.extent(0) > 0 || hii_buffers.direct_hdr.extent(0) > 0 ||
+                         hii_buffers.direct_behind_ids.extent(0) > 0 || hii_buffers.direct_aa.extent(0) > 0 ||
+                         hii_buffers.direct_hit_tiles.extent(0) > 0 ||
                          hii_buffers.row_status.extent(0) > 0 ||
                          hii_buffers.host_candidate_indices.extent(0) > 0 || hii_buffers.host_candidates.extent(0) > 0 ||
-                         hii_buffers.host_offsets.extent(0) > 0 || hii_buffers.host_cands.extent(0) > 0 ||
-                         hii_buffers.host_row_status.extent(0) > 0 || !hii_buffers.host_r2.empty();
+                         hii_buffers.host_offsets.extent(0) > 0 || hii_buffers.host_direct_counts.extent(0) > 0 ||
+                         hii_buffers.host_cands.extent(0) > 0 || hii_buffers.host_direct_cands.extent(0) > 0 ||
+                         hii_buffers.host_row_status.extent(0) > 0 ||
+                         hii_buffers.host_direct_hdr.extent(0) > 0 || hii_buffers.host_direct_aa.extent(0) > 0 ||
+                         hii_buffers.host_direct_pos.extent(0) > 0 || hii_buffers.host_direct_r.extent(0) > 0 ||
+                         hii_buffers.host_direct_r2.extent(0) > 0 || !hii_buffers.host_r2.empty();
     if(!has_any) {return 0;}
     Kokkos::fence("gpu_ngb_filter_hii_trim");
     hii_buffers = {};
@@ -14163,6 +14210,533 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
         }
         return fallback();
     }
+}
+
+namespace {
+KOKKOS_FORCEINLINE_FUNCTION
+int hii_direct_ctz64(uint64_t x)
+{
+#if defined(__CUDA_ARCH__)
+    return __ffsll((long long)x) - 1;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return __ffsll((unsigned long long)x) - 1;
+#else
+    return __builtin_ctzll(x);
+#endif
+}
+
+constexpr int kHiiDirectMaxSrc          = 64;
+constexpr int kHiiDirectFlagInvalid     = 1 << 0;
+constexpr int kHiiDirectFlagBehindOvf   = 1 << 1;
+constexpr int kHiiDirectFlagCandOvf     = 1 << 2;
+constexpr int kHiiDirectHdrSize         = 8;
+constexpr size_t kHiiDirectBehindCap    = 131072u;
+constexpr size_t kHiiDirectInitCandCap  = 65536u;
+} // namespace
+
+int gpu_ngb_hii_build_filtered_direct(struct particle_data *P_shared,
+                                      struct gas_cell_data *CellP_shared,
+                                      int local_count,
+                                      const double *src_pos_host,
+                                      const double *src_radii_host,
+                                      int num_src,
+                                      double uion,
+                                      gpu_spatial_index_t *cached_idx,
+                                      gpu_hii_filtered_cands_t *out)
+{
+    if(!out) {return 0;}
+    *out = {};
+#if !((GALSF_FB_FIRE_STELLAREVOLUTION > 2) && !defined(CHIMES_HII_REGIONS))
+    (void)P_shared; (void)CellP_shared; (void)local_count; (void)src_pos_host;
+    (void)src_radii_host; (void)num_src; (void)uion; (void)cached_idx;
+    return 0;
+#else
+    if(!P_shared || !CellP_shared || P_shared != P || CellP_shared != CellP ||
+       !cached_idx || !src_pos_host || !src_radii_host ||
+       local_count <= 0 || num_src <= 0 || num_src > kHiiDirectMaxSrc ||
+       gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent() ||
+       !gizmo_particle_storage_is_device_resident() ||
+       hii_buffers_in_use || gizmo_controlled_stop_local_reason() != NULL) {
+        return 0;
+    }
+    /* Match ngl_build_impl cache metadata checks: on mismatch fall back so legacy emits fatal code. */
+    if((cached_idx->owned.valid || cached_idx->ghost.valid) &&
+       (cached_idx->cache_tbm != 1 || cached_idx->cache_radius_policy != MODE_B_RADIUS_DEFAULT)) {
+        return 0;
+    }
+
+    const integertime t_now = gizmo_host_ti_current();
+    const struct DriftKickTableView host_tables = drift_kick_table_view_host();
+    const int owned_current = (gizmo_full_drift_ti() == t_now) ? 1 : 0;
+
+    /* Prepare cached_idx->owned via shared helper (synchronous mode avoids NglPendingAsyncGuard coupling). */
+    gpu_index_segment_t *own = &cached_idx->owned;
+    struct SidxBuildReport report{};
+    if(sidx_prepare_owned_for_query(cached_idx, P_shared, CellP_shared, local_count,
+                                    /*type_bitmask=*/1, MODE_B_RADIUS_DEFAULT, /*maintained=*/1,
+                                    /*callers_array=*/0, num_src, t_now, owned_current,
+                                    host_tables, "hii_fb", /*allow_defer_widen=*/false,
+                                    nullptr, nullptr, nullptr, &report) != 0) {
+        return 0;
+    }
+
+    struct sfc_walk_frame own_frame{};
+    own_frame.D = (own->ti_ref < t_now) ? get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables) : 0.0;
+    own_frame.exact = (own->ti_ref == t_now) && owned_current && own->rows_are_positions;
+    own_frame.reach_current = owned_current;
+    if(!(own_frame.D >= 0.0 && own_frame.D < 1.0e30)) {return 0;}
+    const struct SidxSegmentView own_view = sidx_segment_view(*own, own_frame, 1);
+    const int ntiles = own_view.ntiles;
+
+    /* Asymptotic O(N_active) scaling guard (OTH-09): flat tile scan covers up to 16,384 tiles
+     * (~1.05M owned gas cells/rank, <25 us across MI250X CUs vs >120 us for 5-launch CSR+filter).
+     * On larger ranks, require num_src * 512 >= ntiles so tiny-N steps stay O(N_active log N_local)
+     * via the BVH walk in gpu_ngb_list_build. */
+    constexpr int kHiiDirectMaxFlatTiles = 16384;
+    constexpr int kHiiDirectTilesPerSrc  = 512;
+    if(ntiles > kHiiDirectMaxFlatTiles &&
+       (int64_t)num_src * (int64_t)kHiiDirectTilesPerSrc < (int64_t)ntiles) {
+        return 0;
+    }
+
+    struct HiiDirectBusyGuard {
+        bool &flag;
+        bool release_on_exit = true;
+        explicit HiiDirectBusyGuard(bool &f) : flag(f) {flag = true;}
+        ~HiiDirectBusyGuard() {if(release_on_exit) {flag = false;}}
+    } busy_guard(hii_buffers_in_use);
+
+    const size_t nsrc = (size_t)num_src;
+    if(hii_buffers.host_offsets.extent(0) < nsrc + 1) {
+        hii_buffers.host_offsets = decltype(hii_buffers.host_offsets)(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_offsets"), nsrc + 1);
+    }
+    if(hii_buffers.host_row_status.extent(0) < nsrc) {
+        hii_buffers.host_row_status = decltype(hii_buffers.host_row_status)(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_row_status"), nsrc);
+    }
+    if(ntiles <= 0 || own_view.root < 0) {
+        for(size_t aa = 0; aa <= nsrc; ++aa) {hii_buffers.host_offsets(aa) = 0;}
+        for(size_t aa = 0; aa < nsrc; ++aa) {hii_buffers.host_row_status(aa) = 1;}
+        out->offsets = hii_buffers.host_offsets.data();
+        out->row_status = hii_buffers.host_row_status.data();
+        out->cands = nullptr;
+        out->total_cands = 0;
+        out->borrowed_pool = 1;
+        busy_guard.release_on_exit = false;
+        return 1;
+    }
+
+    const size_t behind_cap = std::min((size_t)local_count, kHiiDirectBehindCap);
+    const size_t init_cand_cap = std::max(hii_buffers.direct_cands.extent(0), kHiiDirectInitCandCap);
+    const size_t growth_bytes =
+        (hii_buffers.src_pos.extent(0) < 3 * nsrc ? 3 * nsrc * sizeof(double) : 0) +
+        (hii_buffers.direct_src_r.extent(0) < nsrc ? nsrc * sizeof(double) : 0) +
+        (hii_buffers.src_r2.extent(0) < nsrc ? nsrc * sizeof(double) : 0) +
+        (hii_buffers.counts.extent(0) < nsrc ? nsrc * sizeof(int64_t) : 0) +
+        (hii_buffers.direct_hdr.extent(0) < (size_t)kHiiDirectHdrSize ? (size_t)kHiiDirectHdrSize * sizeof(int) : 0) +
+        (hii_buffers.direct_hit_tiles.extent(0) < (size_t)ntiles ? (size_t)ntiles * sizeof(HiiDirectHitTile) : 0) +
+        (!owned_current && hii_buffers.direct_behind_ids.extent(0) < behind_cap ? behind_cap * sizeof(int) : 0) +
+        (hii_buffers.direct_cands.extent(0) < init_cand_cap ? init_cand_cap * (sizeof(gpu_hii_cand_t) + sizeof(int)) : 0);
+    if(growth_bytes && !gizmo_device_has_room(growth_bytes, 0.5)) {return 0;}
+
+    const Kokkos::DefaultExecutionSpace exec;
+    bool drift_in_flight = false;
+    auto finalize_drift_side_effects = [&](int n_behind_seen, int drift_outside) {
+        if(!owned_current && n_behind_seen > 0) {
+            if(drift_outside != 0) {DomainExtentOutgrownLocal = 1;}
+            gpu_particles_arena_invalidate();
+#if BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+            gizmo_note_device_geometry_write();
+#endif
+            host_walk_shadow_mark_dirty_epoch();
+        }
+    };
+
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        if(!owned_current) {
+            gx_walk_drift_tables_refresh();
+            if(!g_walk_drift_tables_ok) {return 0;}
+        }
+
+        using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+        auto d_src_pos   = hii_buffer_span(hii_buffers.src_pos, 3 * nsrc, "hii_src_pos");
+        auto d_src_r     = hii_buffer_span(hii_buffers.direct_src_r, nsrc, "hii_direct_src_r");
+        auto d_src_r2    = hii_buffer_span(hii_buffers.src_r2, nsrc, "hii_src_r2");
+        auto d_counts    = hii_buffer_span(hii_buffers.counts, nsrc, "hii_counts");
+        auto d_hdr       = hii_buffer_span(hii_buffers.direct_hdr, (size_t)kHiiDirectHdrSize, "hii_direct_hdr");
+        auto d_hit_tiles = hii_buffer_span(hii_buffers.direct_hit_tiles, (size_t)ntiles, "hii_direct_hit_tiles");
+        auto d_cands     = hii_buffer_span(hii_buffers.direct_cands, init_cand_cap, "hii_direct_cands");
+        auto d_aa        = hii_buffer_span(hii_buffers.direct_aa, init_cand_cap, "hii_direct_aa");
+
+        if(hii_buffers.host_direct_pos.extent(0) < 3 * (size_t)kHiiDirectMaxSrc) {
+            hii_buffers.host_direct_pos = decltype(hii_buffers.host_direct_pos)(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_direct_pos"), 3 * (size_t)kHiiDirectMaxSrc);
+        }
+        if(hii_buffers.host_direct_r.extent(0) < (size_t)kHiiDirectMaxSrc) {
+            hii_buffers.host_direct_r = decltype(hii_buffers.host_direct_r)(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_direct_r"), (size_t)kHiiDirectMaxSrc);
+        }
+        if(hii_buffers.host_direct_r2.extent(0) < (size_t)kHiiDirectMaxSrc) {
+            hii_buffers.host_direct_r2 = decltype(hii_buffers.host_direct_r2)(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_direct_r2"), (size_t)kHiiDirectMaxSrc);
+        }
+        if(hii_buffers.host_direct_hdr.extent(0) < (size_t)kHiiDirectHdrSize) {
+            hii_buffers.host_direct_hdr = decltype(hii_buffers.host_direct_hdr)(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_direct_hdr"), (size_t)kHiiDirectHdrSize);
+        }
+        if(hii_buffers.host_direct_counts.extent(0) < (size_t)kHiiDirectMaxSrc) {
+            hii_buffers.host_direct_counts = decltype(hii_buffers.host_direct_counts)(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_direct_counts"), (size_t)kHiiDirectMaxSrc);
+        }
+
+        for(size_t aa = 0; aa < nsrc; ++aa) {
+            hii_buffers.host_direct_pos(3 * aa + 0) = src_pos_host[3 * aa + 0];
+            hii_buffers.host_direct_pos(3 * aa + 1) = src_pos_host[3 * aa + 1];
+            hii_buffers.host_direct_pos(3 * aa + 2) = src_pos_host[3 * aa + 2];
+            const double r = src_radii_host[aa];
+            hii_buffers.host_direct_r(aa)  = r;
+            hii_buffers.host_direct_r2(aa) = r * r;
+            hii_buffers.host_direct_counts(aa) = 0;
+        }
+        for(int k = 0; k < kHiiDirectHdrSize; ++k) {hii_buffers.host_direct_hdr(k) = 0;}
+
+        Kokkos::deep_copy(exec, d_src_pos, HiiBufferSpan<const double, PinSp>(hii_buffers.host_direct_pos.data(), 3 * nsrc));
+        Kokkos::deep_copy(exec, d_src_r,   HiiBufferSpan<const double, PinSp>(hii_buffers.host_direct_r.data(), nsrc));
+        Kokkos::deep_copy(exec, d_src_r2,  HiiBufferSpan<const double, PinSp>(hii_buffers.host_direct_r2.data(), nsrc));
+        Kokkos::deep_copy(exec, d_counts,  HiiBufferSpan<const int64_t, PinSp>(hii_buffers.host_direct_counts.data(), nsrc));
+        Kokkos::deep_copy(exec, d_hdr,     HiiBufferSpan<const int, PinSp>(hii_buffers.host_direct_hdr.data(), (size_t)kHiiDirectHdrSize));
+
+        using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+        using Member = TeamPolicy::member_type;
+        const int team_sz = 64;
+
+        auto launch_hit_tiles_filter = [&](int cand_cap_cur) {
+            const int kFilterTeams = std::min(ntiles, 512);
+            auto d_cands_cur = HiiBufferSpan<gpu_hii_cand_t, GIZMO_KOKKOS_DEVICE_SPACE>(
+                hii_buffers.direct_cands.data(), (size_t)cand_cap_cur);
+            auto d_aa_cur = HiiBufferSpan<int, GIZMO_KOKKOS_DEVICE_SPACE>(
+                hii_buffers.direct_aa.data(), (size_t)cand_cap_cur);
+            Kokkos::parallel_for("hii_direct_hit_tiles_filter", TeamPolicy(exec, kFilterTeams, team_sz),
+                KOKKOS_LAMBDA(const Member &team) {
+                    if((d_hdr(3) & (kHiiDirectFlagBehindOvf | kHiiDirectFlagInvalid)) != 0) {return;}
+                    const int n_hit = d_hdr(1);
+                    for(int hi = team.league_rank(); hi < n_hit; hi += team.league_size()) {
+                        const HiiDirectHitTile ht = d_hit_tiles(hi);
+                        const sfc_tile_t *tile = &own_view.tiles[ht.tile_idx];
+                        const int tcnt = tile->count;
+                        const int tfirst = tile->first;
+                        uint64_t m = ht.src_mask;
+                        while(m != 0ULL) {
+                            const int aa = hii_direct_ctz64(m);
+                            m &= (m - 1ULL);
+                            const Vec3<double> pos{d_src_pos(3 * (size_t)aa),
+                                                   d_src_pos(3 * (size_t)aa + 1),
+                                                   d_src_pos(3 * (size_t)aa + 2)};
+                            const double r2_exact = d_src_r2(aa);
+                            const double r2_check = r2_exact * (1.0 + 1.0e-12);
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, tcnt), [&](int s) {
+                                const int j = own_view.pool[tfirst + s];
+                                if(j < 0 || j >= local_count || P_shared[j].Type != 0) {return;}
+                                const double mass = P_shared[j].Mass;
+                                if(mass <= 0) {return;}
+                                Vec3<double> dr = pos - P_shared[j].Pos;
+                                nearest_xyz(dr, 1);
+                                const double r2 = hii_distance_squared(dr);
+                                if(!isfinite(r2)) {
+                                    Kokkos::atomic_or(&d_hdr(3), kHiiDirectFlagInvalid);
+                                    return;
+                                }
+                                if(r2 > r2_check) {return;}
+                                const double rho = CellP_shared[j].Density;
+                                if(!isfinite(rho)) {
+                                    Kokkos::atomic_or(&d_hdr(3), kHiiDirectFlagInvalid);
+                                    return;
+                                }
+                                if(r2 > r2_exact) {return;}
+                                if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P_shared, CellP_shared, mass)) {return;}
+                                const int slot = Kokkos::atomic_fetch_add(&d_hdr(2), 1);
+                                Kokkos::atomic_fetch_add(&d_counts(aa), (int64_t)1);
+                                if(slot >= 0 && slot < cand_cap_cur) {
+                                    d_cands_cur(slot) = {r2, rho, mass, j, 0};
+                                    d_aa_cur(slot)    = aa;
+                                } else {
+                                    Kokkos::atomic_or(&d_hdr(3), kHiiDirectFlagCandOvf);
+                                }
+                            });
+                        }
+                    }
+                });
+        };
+
+        int cand_cap_cur = (int)init_cand_cap;
+        if(owned_current) {
+            Kokkos::parallel_for("hii_direct_tile_current", TeamPolicy(exec, ntiles, team_sz),
+                KOKKOS_LAMBDA(const Member &team) {
+                    const int t = team.league_rank();
+                    const sfc_tile_t *tile = &own_view.tiles[t];
+                    uint64_t mask = 0ULL;
+                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, num_src),
+                        [&](int aa, uint64_t &acc) {
+                            const double pos_i[3] = {d_src_pos(3 * (size_t)aa),
+                                                     d_src_pos(3 * (size_t)aa + 1),
+                                                     d_src_pos(3 * (size_t)aa + 2)};
+                            if(sfc_box_may_reach(tile->lo, tile->hi, tile->u_min, tile->u_max, tile->rho,
+                                                 own_view.frame, pos_i, d_src_r(aa))) {
+                                acc |= (1ULL << (unsigned)aa);
+                            }
+                        }, Kokkos::BOr<uint64_t>(mask));
+                    if(mask == 0ULL) {return;}
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                        const int hslot = Kokkos::atomic_fetch_add(&d_hdr(1), 1);
+                        if(hslot >= 0 && hslot < ntiles) {
+                            d_hit_tiles(hslot) = {t, 0, mask};
+                        }
+                    });
+                    const int tcnt = tile->count;
+                    uint64_t m = mask;
+                    while(m != 0ULL) {
+                        const int aa = hii_direct_ctz64(m);
+                        m &= (m - 1ULL);
+                        const double pos_arr[3] = {d_src_pos(3 * (size_t)aa),
+                                                   d_src_pos(3 * (size_t)aa + 1),
+                                                   d_src_pos(3 * (size_t)aa + 2)};
+                        const Vec3<double> pos{pos_arr[0], pos_arr[1], pos_arr[2]};
+                        const double r_i = d_src_r(aa);
+                        const double r2_exact = d_src_r2(aa);
+                        const double r2_check = r2_exact * (1.0 + 1.0e-12);
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, tcnt), [&](int s) {
+                            const int j = tile_member_accepted(own_view.rows, pos_arr, r_i, r2_exact, 1.0,
+                                                               tile, own_view.pool, s, NGB_SEARCH_ONEWAY,
+                                                               own_view.frame, nullptr, 0x3fu);
+                            if(j < 0 || j >= local_count || P_shared[j].Type != 0) {return;}
+                            const double mass = P_shared[j].Mass;
+                            if(mass <= 0) {return;}
+                            Vec3<double> dr = pos - P_shared[j].Pos;
+                            nearest_xyz(dr, 1);
+                            const double r2 = hii_distance_squared(dr);
+                            if(!isfinite(r2)) {
+                                Kokkos::atomic_or(&d_hdr(3), kHiiDirectFlagInvalid);
+                                return;
+                            }
+                            if(r2 > r2_check) {return;}
+                            const double rho = CellP_shared[j].Density;
+                            if(!isfinite(rho)) {
+                                Kokkos::atomic_or(&d_hdr(3), kHiiDirectFlagInvalid);
+                                return;
+                            }
+                            if(r2 > r2_exact) {return;}
+                            if(!hii_cell_is_eligible_and_un_ionized_impl(j, uion, P_shared, CellP_shared, mass)) {return;}
+                            const int slot = Kokkos::atomic_fetch_add(&d_hdr(2), 1);
+                            Kokkos::atomic_fetch_add(&d_counts(aa), (int64_t)1);
+                            if(slot >= 0 && slot < cand_cap_cur) {
+                                d_cands(slot) = {r2, rho, mass, j, 0};
+                                d_aa(slot)    = aa;
+                            } else {
+                                Kokkos::atomic_or(&d_hdr(3), kHiiDirectFlagCandOvf);
+                            }
+                        });
+                    }
+                });
+        } else {
+            auto d_behind = hii_buffer_span(hii_buffers.direct_behind_ids, behind_cap, "hii_direct_behind_ids");
+            const int bcap_i = (int)behind_cap;
+            Kokkos::parallel_for("hii_direct_tile_scan_behind", TeamPolicy(exec, ntiles, team_sz),
+                KOKKOS_LAMBDA(const Member &team) {
+                    const int t = team.league_rank();
+                    const sfc_tile_t *tile = &own_view.tiles[t];
+                    uint64_t mask = 0ULL;
+                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, num_src),
+                        [&](int aa, uint64_t &acc) {
+                            const double pos_i[3] = {d_src_pos(3 * (size_t)aa),
+                                                     d_src_pos(3 * (size_t)aa + 1),
+                                                     d_src_pos(3 * (size_t)aa + 2)};
+                            if(sfc_box_may_reach(tile->lo, tile->hi, tile->u_min, tile->u_max, tile->rho,
+                                                 own_view.frame, pos_i, d_src_r(aa))) {
+                                acc |= (1ULL << (unsigned)aa);
+                            }
+                        }, Kokkos::BOr<uint64_t>(mask));
+                    if(mask == 0ULL) {return;}
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                        const int hslot = Kokkos::atomic_fetch_add(&d_hdr(1), 1);
+                        if(hslot >= 0 && hslot < ntiles) {
+                            d_hit_tiles(hslot) = {t, 0, mask};
+                        }
+                    });
+                    /* Tiles partition own_view.pool, so each behind particle j is visited by
+                     * at most one thread across the entire grid -> unique IDs without a bitmap. */
+                    const int tcnt = tile->count;
+                    const int tfirst = tile->first;
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, tcnt), [&](int s) {
+                        const int j = own_view.pool[tfirst + s];
+                        if(j < 0 || j >= local_count || P_shared[j].Ti_current == t_now) {return;}
+                        uint64_t m = mask;
+                        bool hit = false;
+                        while(m != 0ULL) {
+                            const int aa = hii_direct_ctz64(m);
+                            m &= (m - 1ULL);
+                            const double pos_arr[3] = {d_src_pos(3 * (size_t)aa),
+                                                       d_src_pos(3 * (size_t)aa + 1),
+                                                       d_src_pos(3 * (size_t)aa + 2)};
+                            const double r_i = d_src_r(aa);
+                            if(tile_member_accepted(own_view.rows, pos_arr, r_i, d_src_r2(aa), 1.0,
+                                                    tile, own_view.pool, s, NGB_SEARCH_ONEWAY,
+                                                    own_view.frame, nullptr, 0x3fu) >= 0) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if(hit) {
+                            const int bslot = Kokkos::atomic_fetch_add(&d_hdr(0), 1);
+                            if(bslot >= 0 && bslot < bcap_i) {
+                                d_behind(bslot) = j;
+                            } else {
+                                Kokkos::atomic_or(&d_hdr(3), kHiiDirectFlagBehindOvf);
+                            }
+                        }
+                    });
+                });
+
+            const int rc_drift = drift_particles_device_unique_async(
+                d_behind.data(), bcap_i, t_now, d_hdr.data() + 4,
+                /*mark_dirty_spatial=*/true, /*count_dev=*/d_hdr.data(),
+                /*defer_shadow_dirty=*/true, /*launch_hint=*/4096);
+            if(rc_drift < 0) {
+                exec.fence("hii_direct_drift_refuse");
+                return 0;
+            }
+            if(rc_drift > 0) {
+                try { exec.fence("hii_direct_drift_err"); } catch(...) {}
+                finalize_drift_side_effects(1, 1);
+                gizmo_fatal_hard_exit_reviewed(7792, "gpu_ngb_hii_build_filtered_direct: post-drift device error",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            drift_in_flight = true;
+            launch_hit_tiles_filter(cand_cap_cur);
+        }
+
+        Kokkos::deep_copy(exec, HiiBufferSpan<int, PinSp>(hii_buffers.host_direct_hdr.data(), (size_t)kHiiDirectHdrSize), d_hdr);
+        Kokkos::deep_copy(exec, HiiBufferSpan<int64_t, PinSp>(hii_buffers.host_direct_counts.data(), nsrc), d_counts);
+        exec.fence("hii_direct_hdr");
+        drift_in_flight = false;
+
+        int n_behind = hii_buffers.host_direct_hdr(0);
+        int total_out = hii_buffers.host_direct_hdr(2);
+        int flags = hii_buffers.host_direct_hdr(3);
+        int drift_outside = hii_buffers.host_direct_hdr(4);
+        finalize_drift_side_effects(n_behind, drift_outside);
+
+        if(gizmo_gpu_check_last_error("hii_direct_tile", ntiles, 0) != 0) {return 0;}
+        if((flags & (kHiiDirectFlagInvalid | kHiiDirectFlagBehindOvf)) != 0) {return 0;}
+
+        /* Dynamic grow & Kernel-3-only replay on CAND_OVERFLOW (drift already done & idempotent). */
+        if((flags & kHiiDirectFlagCandOvf) != 0) {
+            if(total_out <= cand_cap_cur || total_out > (int)(INT_MAX / 2)) {return 0;}
+            const size_t grow_cap = (size_t)total_out + ((size_t)total_out >> 2) + 256u;
+            const size_t grow_need = grow_cap * (sizeof(gpu_hii_cand_t) + sizeof(int));
+            if(!gizmo_device_has_room(grow_need, 0.5)) {return 0;}
+            (void)hii_buffer_span(hii_buffers.direct_cands, grow_cap, "hii_direct_cands");
+            (void)hii_buffer_span(hii_buffers.direct_aa, grow_cap, "hii_direct_aa");
+            cand_cap_cur = (int)grow_cap;
+            hii_buffers.host_direct_hdr(2) = 0;
+            hii_buffers.host_direct_hdr(3) = 0;
+            for(size_t aa = 0; aa < nsrc; ++aa) {hii_buffers.host_direct_counts(aa) = 0;}
+            Kokkos::deep_copy(exec, HiiBufferSpan<int, GIZMO_KOKKOS_DEVICE_SPACE>(d_hdr.data() + 2, 2u),
+                              HiiBufferSpan<const int, PinSp>(hii_buffers.host_direct_hdr.data() + 2, 2u));
+            Kokkos::deep_copy(exec, d_counts,
+                              HiiBufferSpan<const int64_t, PinSp>(hii_buffers.host_direct_counts.data(), nsrc));
+            launch_hit_tiles_filter(cand_cap_cur);
+            Kokkos::deep_copy(exec, HiiBufferSpan<int, PinSp>(hii_buffers.host_direct_hdr.data(), (size_t)kHiiDirectHdrSize), d_hdr);
+            Kokkos::deep_copy(exec, HiiBufferSpan<int64_t, PinSp>(hii_buffers.host_direct_counts.data(), nsrc), d_counts);
+            exec.fence("hii_direct_retry_hdr");
+            if(gizmo_gpu_check_last_error("hii_direct_retry", ntiles, 0) != 0) {return 0;}
+            total_out = hii_buffers.host_direct_hdr(2);
+            flags     = hii_buffers.host_direct_hdr(3);
+            if(flags != 0 || total_out > cand_cap_cur) {return 0;}
+        }
+
+        int64_t sum_counts = 0;
+        for(size_t aa = 0; aa < nsrc; ++aa) {
+            const int64_t c = hii_buffers.host_direct_counts(aa);
+            if(c < 0) {return 0;}
+            hii_buffers.host_offsets(aa) = sum_counts;
+            sum_counts += c;
+        }
+        hii_buffers.host_offsets(nsrc) = sum_counts;
+        if(sum_counts != (int64_t)total_out) {return 0;}
+
+        out->offsets = hii_buffers.host_offsets.data();
+        out->row_status = hii_buffers.host_row_status.data();
+        out->total_cands = sum_counts;
+        out->borrowed_pool = 1;
+        if(sum_counts == 0) {
+            for(size_t aa = 0; aa < nsrc; ++aa) {out->row_status[aa] = 1;}
+            out->cands = nullptr;
+            busy_guard.release_on_exit = false;
+            return 1;
+        }
+
+        const size_t tot_sz = (size_t)sum_counts;
+        if(hii_buffers.host_cands.extent(0) < tot_sz) {
+            hii_buffers.host_cands = decltype(hii_buffers.host_cands)(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_cands"), tot_sz);
+        }
+        if(num_src == 1) {
+            Kokkos::deep_copy(exec,
+                              HiiBufferSpan<gpu_hii_cand_t, PinSp>(hii_buffers.host_cands.data(), tot_sz),
+                              HiiBufferSpan<const gpu_hii_cand_t, GIZMO_KOKKOS_DEVICE_SPACE>(hii_buffers.direct_cands.data(), tot_sz));
+            exec.fence("hii_direct_cands_d2h");
+            if(gizmo_gpu_check_last_error("hii_direct_cands_d2h", (int)tot_sz, 0) != 0) {return 0;}
+        } else {
+            if(hii_buffers.host_direct_cands.extent(0) < tot_sz) {
+                hii_buffers.host_direct_cands = decltype(hii_buffers.host_direct_cands)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_direct_cands"), tot_sz);
+            }
+            if(hii_buffers.host_direct_aa.extent(0) < tot_sz) {
+                hii_buffers.host_direct_aa = decltype(hii_buffers.host_direct_aa)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_host_direct_aa"), tot_sz);
+            }
+            Kokkos::deep_copy(exec,
+                              HiiBufferSpan<gpu_hii_cand_t, PinSp>(hii_buffers.host_direct_cands.data(), tot_sz),
+                              HiiBufferSpan<const gpu_hii_cand_t, GIZMO_KOKKOS_DEVICE_SPACE>(hii_buffers.direct_cands.data(), tot_sz));
+            Kokkos::deep_copy(exec,
+                              HiiBufferSpan<int, PinSp>(hii_buffers.host_direct_aa.data(), tot_sz),
+                              HiiBufferSpan<const int, GIZMO_KOKKOS_DEVICE_SPACE>(hii_buffers.direct_aa.data(), tot_sz));
+            exec.fence("hii_direct_cands_d2h");
+            if(gizmo_gpu_check_last_error("hii_direct_cands_d2h", (int)tot_sz, 0) != 0) {return 0;}
+            int64_t cur_off[kHiiDirectMaxSrc];
+            for(size_t aa = 0; aa < nsrc; ++aa) {cur_off[aa] = hii_buffers.host_offsets(aa);}
+            const gpu_hii_cand_t *src_c = hii_buffers.host_direct_cands.data();
+            const int *src_a = hii_buffers.host_direct_aa.data();
+            gpu_hii_cand_t *dst_c = hii_buffers.host_cands.data();
+            for(size_t k = 0; k < tot_sz; ++k) {
+                const int aa = src_a[k];
+                if(aa < 0 || aa >= num_src) {return 0;}
+                dst_c[cur_off[aa]++] = src_c[k];
+            }
+        }
+        out->cands = hii_buffers.host_cands.data();
+        for(size_t aa = 0; aa < nsrc; ++aa) {
+            out->row_status[aa] = (hii_buffers.host_direct_counts(aa) == 0) ? (signed char)1 : (signed char)0;
+        }
+        busy_guard.release_on_exit = false;
+        return 1;
+    } catch(const std::exception &) {
+        try { exec.fence("hii_direct_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90001012,
+                "gpu_ngb_hii_build_filtered_direct: recovery fence failed; terminating without freeing in-flight buffers",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(drift_in_flight) {
+            finalize_drift_side_effects(1, 1);
+            gizmo_fatal_hard_exit_reviewed(7792, "gpu_ngb_hii_build_filtered_direct: post-drift exception",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+#endif
 }
 
 #endif

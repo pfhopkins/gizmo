@@ -33,20 +33,133 @@
 #ifdef SINK_PARTICLES
 
 /* ============================================================================
- * BOUNDED SWALLOWID DIRTY TRACKER (host + device shared)
+ * BOUNDED SWALLOWID DIRTY TRACKER + PERSISTENT SINK_FEED CONTEXT POOL
  * Records every local particle slot whose SwallowID is raised by sink_feed
  * (Mode A device, Mode-B device eval, Mode-B host local/remote, and Mode-A
  * ghost writeback apply) plus a 1-bit flag when any Type-5 sink is claimed.
- * Enables zero-XNACK SinkStage::Swallow cohort reuse and O(N_claimed) clear.
+ * On discrete non-coherent GPUs, separates plain-host and DeviceSpace/PinnedHost
+ * dirty trackers + persistent DeviceSpace/PinnedHost per_active_local staging
+ * (eliminating per-call UVM alloc/hipFree syncs and HMM XNACK faults).
  * ========================================================================== */
 namespace {
 constexpr int kSinkSwallowDirtyCap = 4096;
+constexpr size_t kSinkCtxPoolRetainCapBytes = 16ULL * 1024ULL * 1024ULL;
+
+/* Legacy SharedSpace tracker (used on coherent APUs & host-only Kokkos backends). */
 int *g_swallow_dirty_idx = nullptr;
 int *g_swallow_dirty_hdr = nullptr;   /* [0]=count, [1]=overflow, [2]=type5_claimed */
-bool g_swallow_tracker_armed = false;
+
+/* Discrete non-coherent GPU split tracker: pure host + pure DeviceSpace + PinnedHost staging. */
+int *g_swallow_dirty_idx_dev = nullptr; /* sized 2*kSinkSwallowDirtyCap: [0..n_dev) device, [n_dev..n_dev+n_host) host stage */
+int *g_swallow_dirty_idx_pin = nullptr; /* sized kSinkSwallowDirtyCap: async H2D stage for host-recorded indices */
+int *g_swallow_dirty_hdr_dev = nullptr;
+int *g_swallow_dirty_hdr_pin = nullptr;
+int  g_swallow_dirty_idx_host[kSinkSwallowDirtyCap];
+int  g_swallow_dirty_hdr_host[3] = {0, 0, 0};
+int  g_swallow_dev_hdr_mirror[3] = {0, 0, 0};
+bool g_swallow_using_discrete    = false;
+bool g_swallow_dev_used_step     = false;
+bool g_swallow_tracker_armed     = false;
+
+/* Persistent DeviceSpace + PinnedHost staging for SinkFeedLocalIn on discrete GPUs. */
+SinkFeedLocalIn *g_sf_local_dev         = nullptr;
+SinkFeedLocalIn *g_sf_local_pin         = nullptr;
+size_t           g_sf_local_cap         = 0;
+bool             g_sf_local_in_use      = false;
+bool             g_sf_local_h2d_pending = false;
+
+bool sink_feed_discrete_hbm(void)
+{
+    return !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
+}
+
+void sink_feed_release_local_pool(void)
+{
+    if(g_sf_local_dev || g_sf_local_pin) {
+        try { Kokkos::DefaultExecutionSpace().fence("sf_local_pool_release"); } catch(...) {}
+        if(g_sf_local_dev) {
+            gizmo_gpu_free_device_unfenced(g_sf_local_dev);
+            g_sf_local_dev = nullptr;
+        }
+        if(g_sf_local_pin) {
+            gizmo_gpu_free_pinned_host(g_sf_local_pin);
+            gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)(g_sf_local_cap * sizeof(SinkFeedLocalIn)));
+            g_sf_local_pin = nullptr;
+        }
+        g_sf_local_cap = 0;
+    }
+    g_sf_local_in_use = false;
+    g_sf_local_h2d_pending = false;
+}
+
+bool sink_feed_ensure_local_pool(size_t need)
+{
+    if(need == 0) {return true;}
+    if(g_sf_local_dev && g_sf_local_pin && g_sf_local_cap >= need) {return true;}
+    const size_t cap = std::max(need, g_sf_local_cap ? (g_sf_local_cap * 2u) : (size_t)64u);
+    const size_t bytes = cap * sizeof(SinkFeedLocalIn);
+    SinkFeedLocalIn *new_dev = (SinkFeedLocalIn *)gizmo_gpu_alloc_device(bytes, "sf_local_dev");
+    if(!new_dev) {return false;}
+    SinkFeedLocalIn *new_pin = (SinkFeedLocalIn *)gizmo_gpu_alloc_pinned_host(bytes, "sf_local_pin");
+    if(!new_pin) {
+        gizmo_gpu_free_device_unfenced(new_dev);
+        return false;
+    }
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long)bytes);
+    sink_feed_release_local_pool();
+    g_sf_local_dev = new_dev;
+    g_sf_local_pin = new_pin;
+    g_sf_local_cap = cap;
+    return true;
+}
 
 bool sink_feed_ensure_swallow_tracker(void)
 {
+    if(sink_feed_discrete_hbm()) {
+        if(g_swallow_dirty_idx_dev && g_swallow_dirty_idx_pin &&
+           g_swallow_dirty_hdr_dev && g_swallow_dirty_hdr_pin) {
+            g_swallow_using_discrete = true;
+            return true;
+        }
+        if(!g_swallow_dirty_idx_dev) {
+            g_swallow_dirty_idx_dev = (int *)gizmo_gpu_alloc_device((size_t)(2 * kSinkSwallowDirtyCap) * sizeof(int), "sink_swallow_dirty_idx_dev");
+        }
+        if(!g_swallow_dirty_idx_pin) {
+            g_swallow_dirty_idx_pin = (int *)gizmo_gpu_alloc_pinned_host((size_t)kSinkSwallowDirtyCap * sizeof(int), "sink_swallow_dirty_idx_pin");
+            if(g_swallow_dirty_idx_pin) {
+                gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long)((size_t)kSinkSwallowDirtyCap * sizeof(int)));
+            }
+        }
+        if(!g_swallow_dirty_hdr_dev) {
+            g_swallow_dirty_hdr_dev = (int *)gizmo_gpu_alloc_device(3u * sizeof(int), "sink_swallow_dirty_hdr_dev");
+        }
+        if(!g_swallow_dirty_hdr_pin) {
+            g_swallow_dirty_hdr_pin = (int *)gizmo_gpu_alloc_pinned_host(3u * sizeof(int), "sink_swallow_dirty_hdr_pin");
+            if(g_swallow_dirty_hdr_pin) {
+                gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long)(3u * sizeof(int)));
+            }
+        }
+        if(g_swallow_dirty_idx_dev && g_swallow_dirty_idx_pin &&
+           g_swallow_dirty_hdr_dev && g_swallow_dirty_hdr_pin) {
+            g_swallow_using_discrete = true;
+            return true;
+        }
+        if(g_swallow_dirty_idx_dev) {gizmo_gpu_free_device_unfenced(g_swallow_dirty_idx_dev); g_swallow_dirty_idx_dev = nullptr;}
+        if(g_swallow_dirty_idx_pin) {
+            gizmo_gpu_free_pinned_host(g_swallow_dirty_idx_pin);
+            gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)((size_t)kSinkSwallowDirtyCap * sizeof(int)));
+            g_swallow_dirty_idx_pin = nullptr;
+        }
+        if(g_swallow_dirty_hdr_dev) {gizmo_gpu_free_device_unfenced(g_swallow_dirty_hdr_dev); g_swallow_dirty_hdr_dev = nullptr;}
+        if(g_swallow_dirty_hdr_pin) {
+            gizmo_gpu_free_pinned_host(g_swallow_dirty_hdr_pin);
+            gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)(3u * sizeof(int)));
+            g_swallow_dirty_hdr_pin = nullptr;
+        }
+        g_swallow_using_discrete = false;
+        return false;
+    }
+    g_swallow_using_discrete = false;
     if(g_swallow_dirty_idx && g_swallow_dirty_hdr) {return true;}
     if(!g_swallow_dirty_idx) {
         g_swallow_dirty_idx = (int *)gizmo_gpu_alloc_shared((size_t)kSinkSwallowDirtyCap * sizeof(int), "sink_swallow_dirty_idx");
@@ -66,7 +179,18 @@ bool sink_feed_ensure_swallow_tracker(void)
  * atomic update still protects against any future concurrent caller. */
 void sink_feed_record_swallow_dirty_host(int home_idx, bool is_type5)
 {
-    if(!g_swallow_tracker_armed || !g_swallow_dirty_hdr) {return;}
+    if(!g_swallow_tracker_armed) {return;}
+    if(g_swallow_using_discrete) {
+        const int slot = Kokkos::atomic_fetch_add(&g_swallow_dirty_hdr_host[0], 1);
+        if(slot >= 0 && slot < kSinkSwallowDirtyCap) {
+            g_swallow_dirty_idx_host[slot] = home_idx;
+        } else {
+            Kokkos::atomic_store(&g_swallow_dirty_hdr_host[1], 1);
+        }
+        if(is_type5) {Kokkos::atomic_store(&g_swallow_dirty_hdr_host[2], 1);}
+        return;
+    }
+    if(!g_swallow_dirty_hdr) {return;}
     const int slot = Kokkos::atomic_fetch_add(&g_swallow_dirty_hdr[0], 1);
     if(slot >= 0 && slot < kSinkSwallowDirtyCap && g_swallow_dirty_idx) {
         g_swallow_dirty_idx[slot] = home_idx;
@@ -79,11 +203,36 @@ void sink_feed_record_swallow_dirty_host(int home_idx, bool is_type5)
 
 void sink_feed_reset_swallow_tracker(void)
 {
+    g_swallow_dirty_hdr_host[0] = 0;
+    g_swallow_dirty_hdr_host[1] = 0;
+    g_swallow_dirty_hdr_host[2] = 0;
+    g_swallow_dev_hdr_mirror[0] = 0;
+    g_swallow_dev_hdr_mirror[1] = 0;
+    g_swallow_dev_hdr_mirror[2] = 0;
+    g_swallow_dev_used_step     = false;
     if(sink_feed_ensure_swallow_tracker()) {
-        g_swallow_dirty_hdr[0] = 0;
-        g_swallow_dirty_hdr[1] = 0;
-        g_swallow_dirty_hdr[2] = 0;
-        g_swallow_tracker_armed = true;
+        if(g_swallow_using_discrete) {
+            g_swallow_dirty_hdr_pin[0] = 0;
+            g_swallow_dirty_hdr_pin[1] = 0;
+            g_swallow_dirty_hdr_pin[2] = 0;
+            try {
+                const Kokkos::DefaultExecutionSpace exec;
+                Kokkos::deep_copy(
+                    exec,
+                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                        g_swallow_dirty_hdr_dev, 3u),
+                    Kokkos::View<const int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                        g_swallow_dirty_hdr_pin, 3u));
+                g_swallow_tracker_armed = true;
+            } catch(...) {
+                g_swallow_tracker_armed = false;
+            }
+        } else {
+            g_swallow_dirty_hdr[0] = 0;
+            g_swallow_dirty_hdr[1] = 0;
+            g_swallow_dirty_hdr[2] = 0;
+            g_swallow_tracker_armed = true;
+        }
     } else {
         g_swallow_tracker_armed = false;
     }
@@ -91,18 +240,68 @@ void sink_feed_reset_swallow_tracker(void)
 
 bool sink_feed_swallow_tracker_type5_or_overflow(void)
 {
-    if(!g_swallow_tracker_armed || !g_swallow_dirty_hdr) {return true;}
+    if(!g_swallow_tracker_armed) {return true;}
+    if(g_swallow_using_discrete) {
+        return (g_swallow_dirty_hdr_host[1] != 0) || (g_swallow_dirty_hdr_host[2] != 0)
+            || (g_swallow_dev_hdr_mirror[1] != 0) || (g_swallow_dev_hdr_mirror[2] != 0);
+    }
+    if(!g_swallow_dirty_hdr) {return true;}
     return (g_swallow_dirty_hdr[1] != 0) || (g_swallow_dirty_hdr[2] != 0);
 }
 
 int sink_feed_clear_tracked_swallow_ids(void)
 {
-    if(!g_swallow_tracker_armed || !g_swallow_dirty_hdr || g_swallow_dirty_hdr[1] != 0) {return 0;}
+    if(!g_swallow_tracker_armed || !P) {return 0;}
+    const int n_part = NumPart;
+    if(g_swallow_using_discrete) {
+        if(g_swallow_dirty_hdr_host[1] != 0 || g_swallow_dev_hdr_mirror[1] != 0) {return 0;}
+        const int n_host = g_swallow_dirty_hdr_host[0];
+        const int n_dev  = g_swallow_dev_hdr_mirror[0];
+        if(n_host < 0 || n_host > kSinkSwallowDirtyCap || n_dev < 0 || n_dev > kSinkSwallowDirtyCap) {return 0;}
+        if(n_dev == 0 && n_host == 0) {return 1;}
+        const bool dev_res = gizmo_particle_storage_is_device_resident();
+        const int n_gpu = dev_res ? (n_dev + n_host) : n_dev;
+        if(n_gpu > 0) {
+            if(!g_swallow_dirty_idx_dev) {return 0;}
+            const Kokkos::DefaultExecutionSpace exec;
+            struct particle_data *kp = P;
+            const int *d_idx = g_swallow_dirty_idx_dev;
+            try {
+                if(dev_res && n_host > 0) {
+                    if(!g_swallow_dirty_idx_pin) {return 0;}
+                    std::memcpy(g_swallow_dirty_idx_pin, g_swallow_dirty_idx_host, (size_t)n_host * sizeof(int));
+                    Kokkos::deep_copy(
+                        exec,
+                        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                            g_swallow_dirty_idx_dev + n_dev, (size_t)n_host),
+                        Kokkos::View<const int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                            g_swallow_dirty_idx_pin, (size_t)n_host));
+                }
+                Kokkos::parallel_for("sink_swallow_clear_dirty_dev", Kokkos::RangePolicy<>(exec, 0, n_gpu),
+                    KOKKOS_LAMBDA(const int k) {
+                        const int idx = d_idx[k];
+                        if(idx >= 0 && idx < n_part) {kp[idx].SwallowID = 0;}
+                    });
+                exec.fence("sink_swallow_clear_dirty_dev");
+                if(gizmo_gpu_check_last_error("sink_swallow_clear_dirty_dev", n_gpu, 0) != 0) {return 0;}
+            } catch(...) {
+                try { exec.fence("sink_swallow_clear_dirty_dev_err"); } catch(...) {}
+                return 0;
+            }
+        }
+        if(!dev_res) {
+            for(int k = 0; k < n_host; ++k) {
+                const int idx = g_swallow_dirty_idx_host[k];
+                if(idx >= 0 && idx < n_part) {P[idx].SwallowID = 0;}
+            }
+        }
+        return 1;
+    }
+    if(!g_swallow_dirty_hdr || g_swallow_dirty_hdr[1] != 0) {return 0;}
     const int n_dirty = g_swallow_dirty_hdr[0];
     if(n_dirty < 0 || n_dirty > kSinkSwallowDirtyCap) {return 0;}
     if(n_dirty == 0) {return 1;}
-    if(!g_swallow_dirty_idx || !P) {return 0;}
-    const int n_part = NumPart;
+    if(!g_swallow_dirty_idx) {return 0;}
     constexpr bool shared_accessible =
         Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
     if(shared_accessible && gizmo_particle_storage_is_device_resident() && !gizmo_gpu_is_host_backend()) {
@@ -132,9 +331,31 @@ int sink_feed_clear_tracked_swallow_ids(void)
 
 void sink_feed_release_swallow_tracker(void)
 {
-    g_swallow_tracker_armed = false;
-    if(g_swallow_dirty_idx || g_swallow_dirty_hdr) {
+    g_swallow_tracker_armed  = false;
+    g_swallow_using_discrete = false;
+    g_swallow_dev_used_step  = false;
+    sink_feed_release_local_pool();
+    if(g_swallow_dirty_idx_dev || g_swallow_dirty_idx_pin || g_swallow_dirty_hdr_dev || g_swallow_dirty_hdr_pin ||
+       g_swallow_dirty_idx || g_swallow_dirty_hdr) {
         try { Kokkos::DefaultExecutionSpace().fence("sink_swallow_tracker_release"); } catch(...) {}
+    }
+    if(g_swallow_dirty_idx_dev) {
+        gizmo_gpu_free_device_unfenced(g_swallow_dirty_idx_dev);
+        g_swallow_dirty_idx_dev = nullptr;
+    }
+    if(g_swallow_dirty_idx_pin) {
+        gizmo_gpu_free_pinned_host(g_swallow_dirty_idx_pin);
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)((size_t)kSinkSwallowDirtyCap * sizeof(int)));
+        g_swallow_dirty_idx_pin = nullptr;
+    }
+    if(g_swallow_dirty_hdr_dev) {
+        gizmo_gpu_free_device_unfenced(g_swallow_dirty_hdr_dev);
+        g_swallow_dirty_hdr_dev = nullptr;
+    }
+    if(g_swallow_dirty_hdr_pin) {
+        gizmo_gpu_free_pinned_host(g_swallow_dirty_hdr_pin);
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)(3u * sizeof(int)));
+        g_swallow_dirty_hdr_pin = nullptr;
     }
     if(g_swallow_dirty_idx) {
         gizmo_gpu_free_shared(g_swallow_dirty_idx);
@@ -144,6 +365,8 @@ void sink_feed_release_swallow_tracker(void)
         gizmo_gpu_free_shared(g_swallow_dirty_hdr);
         g_swallow_dirty_hdr = nullptr;
     }
+    sink_swk_release_ctx_pool();
+    sink_env2_release_ctx_pool();
 }
 
 /* ============================================================================
@@ -208,6 +431,7 @@ void SinkFeedSpec::apply_active_writeback(const neighbor_loop_args& args,
                                            int active_slot, int /*i*/,
                                            const AccumData& accum)
 {
+    g_sf_local_h2d_pending = false;
     Aux *aux = nlr_aux<SinkFeedSpec>(args);
     aux->per_active_accum[active_slot] = accum;
 }
@@ -237,10 +461,28 @@ void SinkFeedSpec::populate_device_context(const neighbor_loop_args& args,
     ctx.swallow_dirty_cap = 0;
     const int n_loc = ghost_get_num_local();
     ctx.swallow_num_local = (n_loc > 0) ? n_loc : NumPart;
-    if((args.P == nullptr || args.P == P) && g_swallow_tracker_armed && g_swallow_dirty_idx && g_swallow_dirty_hdr) {
-        ctx.swallow_dirty_idx = g_swallow_dirty_idx;
-        ctx.swallow_dirty_hdr = g_swallow_dirty_hdr;
-        ctx.swallow_dirty_cap = kSinkSwallowDirtyCap;
+    const bool valid_p = (args.P == nullptr || args.P == P);
+    if(valid_p && g_swallow_tracker_armed) {
+        if(g_swallow_using_discrete) {
+            if(ctx.host_only) {
+                ctx.swallow_dirty_idx = g_swallow_dirty_idx_host;
+                ctx.swallow_dirty_hdr = g_swallow_dirty_hdr_host;
+                ctx.swallow_dirty_cap = kSinkSwallowDirtyCap;
+            } else if(g_swallow_dirty_idx_dev && g_swallow_dirty_hdr_dev) {
+                ctx.swallow_dirty_idx = g_swallow_dirty_idx_dev;
+                ctx.swallow_dirty_hdr = g_swallow_dirty_hdr_dev;
+                ctx.swallow_dirty_cap = kSinkSwallowDirtyCap;
+                g_swallow_dev_used_step = true;
+            } else {
+                g_swallow_dirty_hdr_host[1] = 1;
+            }
+        } else if(g_swallow_dirty_idx && g_swallow_dirty_hdr) {
+            ctx.swallow_dirty_idx = g_swallow_dirty_idx;
+            ctx.swallow_dirty_hdr = g_swallow_dirty_hdr;
+            ctx.swallow_dirty_cap = kSinkSwallowDirtyCap;
+        }
+    } else if(g_swallow_using_discrete) {
+        g_swallow_dirty_hdr_host[1] = 1;
     } else if(g_swallow_dirty_hdr) {
         g_swallow_dirty_hdr[1] = 1;
     }
@@ -254,6 +496,41 @@ void SinkFeedSpec::populate_device_context(const neighbor_loop_args& args,
         if(ctx.host_only) {
             /* Mode B host path: read host_locals directly with zero UVM alloc/cudaFree. */
             ctx.per_active_local = aux->host_locals;
+        } else if(sink_feed_discrete_hbm() && !g_sf_local_in_use) {
+            bool staged = false;
+            if(sink_feed_ensure_local_pool((size_t)N)) {
+                try {
+                    const Kokkos::DefaultExecutionSpace exec;
+                    if(g_sf_local_h2d_pending) {
+                        exec.fence("sf_local_h2d_prev");
+                        g_sf_local_h2d_pending = false;
+                    }
+                    std::memcpy(g_sf_local_pin, aux->host_locals, (size_t)N * sizeof(SinkFeedLocalIn));
+                    Kokkos::deep_copy(
+                        exec,
+                        Kokkos::View<SinkFeedLocalIn*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                            g_sf_local_dev, (size_t)N),
+                        Kokkos::View<const SinkFeedLocalIn*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                            g_sf_local_pin, (size_t)N));
+                    g_sf_local_h2d_pending = true;
+                    g_sf_local_in_use = true;
+                    ctx.per_active_local = g_sf_local_dev;
+                    staged = true;
+                } catch(...) {
+                    staged = false;
+                }
+            }
+            if(!staged) {
+                ctx.populate_failed = 1;
+                g_swallow_dirty_hdr_host[1] = 1;
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "sink feedback: could not stage %d active sinks (%.1f MB); "
+                         "no accretion or feedback is applied",
+                         N, (double)((size_t) N * sizeof(SinkFeedLocalIn)) / (1024.0 * 1024.0));
+                gizmo_request_controlled_stop(7730, msg, __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
         } else {
             SinkFeedLocalIn *uvm = (SinkFeedLocalIn *)
                 gizmo_gpu_alloc_shared((size_t) N * sizeof(SinkFeedLocalIn), NULL);
@@ -284,7 +561,8 @@ void SinkFeedSpec::populate_device_context(const neighbor_loop_args& args,
                 gizmo_gpu_alloc_shared((size_t) n_total * sizeof(unsigned char), NULL);
             if(!elig) {
                 ctx.populate_failed = 1;
-                if(g_swallow_dirty_hdr) {g_swallow_dirty_hdr[1] = 1;}
+                if(g_swallow_using_discrete) {g_swallow_dirty_hdr_host[1] = 1;}
+                else if(g_swallow_dirty_hdr) {g_swallow_dirty_hdr[1] = 1;}
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "sink feedback: could not stage the binary-merge eligibility "
@@ -309,13 +587,42 @@ void SinkFeedSpec::populate_device_context(const neighbor_loop_args& args,
 void SinkFeedSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                            DeviceContext& ctx)
 {
-    /* Free only device-staged allocations; host_only aliases aux->host_locals. */
+    /* Sync cumulative device swallow header mirror back to host before SinkStage::Swallow. */
+    if(!ctx.host_only && g_swallow_using_discrete && g_swallow_dev_used_step &&
+       g_swallow_dirty_hdr_dev && g_swallow_dirty_hdr_pin) {
+        try {
+            const Kokkos::DefaultExecutionSpace exec;
+            Kokkos::deep_copy(
+                exec,
+                Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    g_swallow_dirty_hdr_pin, 3u),
+                Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    g_swallow_dirty_hdr_dev, 3u));
+            exec.fence("sf_swallow_hdr_d2h");
+            g_sf_local_h2d_pending = false;
+            /* Overwrite mirror (never add) because device header accumulates across calls in a step. */
+            g_swallow_dev_hdr_mirror[0] = g_swallow_dirty_hdr_pin[0];
+            g_swallow_dev_hdr_mirror[1] = g_swallow_dirty_hdr_pin[1];
+            g_swallow_dev_hdr_mirror[2] = g_swallow_dirty_hdr_pin[2];
+        } catch(...) {
+            g_swallow_dirty_hdr_host[1] = 1;
+        }
+    }
+    /* Free only non-pooled device-staged allocations; host_only aliases aux->host_locals,
+     * and discrete HBM uses persistent g_sf_local_dev (trimmed if oversized). */
     if(ctx.per_active_local) {
         if(!ctx.host_only) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
-                const_cast<SinkFeedLocalIn *>(ctx.per_active_local));
+            if(ctx.per_active_local == g_sf_local_dev) {
+                g_sf_local_in_use = false;
+            } else {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+                    const_cast<SinkFeedLocalIn *>(ctx.per_active_local));
+            }
         }
         ctx.per_active_local = nullptr;
+    }
+    if(!g_sf_local_in_use && g_sf_local_cap * sizeof(SinkFeedLocalIn) > kSinkCtxPoolRetainCapBytes) {
+        sink_feed_release_local_pool();
     }
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
     if(ctx.binary_merge_eligible) {

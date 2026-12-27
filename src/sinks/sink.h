@@ -190,6 +190,8 @@ void sink_feed_reset_swallow_tracker(void);
 bool sink_feed_swallow_tracker_type5_or_overflow(void);
 int  sink_feed_clear_tracked_swallow_ids(void);
 void sink_feed_release_swallow_tracker(void);
+void sink_swk_release_ctx_pool(void);
+void sink_env2_release_ctx_pool(void);
 
 void set_sink_mdot(int i, int n, double dt);
 void set_sink_new_mass(int i, int n, double dt);
