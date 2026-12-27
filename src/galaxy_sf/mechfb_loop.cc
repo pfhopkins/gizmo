@@ -279,11 +279,37 @@ MechFBSpec::CallScalars MechFBSpec::populate_call_scalars(
  * mechfb_loop.h). Initial loop_iteration/mode_idx values are set here AND
  * overwritten by reset_per_iter_device_context BEFORE iter 0 — the
  * duplication is intentional belt-and-suspenders. */
+/* Static backstops: Mode B (ctx.host_only == 1) must stay host-only and Mode D
+ * must remain disabled while discrete GPUs back s_mechfb_gas_delta with plain host
+ * memory. Both hold because MechFBSpec defines bind_active_to_eval_context and keeps
+ * modeb_omp_work_per_active < 64. */
+static_assert(nlr_spec_has_bind_active_to_eval_context_v<MechFBSpec>,
+              "MechFBSpec must retain bind_active_to_eval_context so Mode B stays host-only and Mode D stays off");
+static_assert(MechFBSpec::modeb_omp_work_per_active < 64,
+              "Mode B must remain host-only while discrete GPUs back s_mechfb_gas_delta with plain host memory");
+
+static inline bool mechfb_use_discrete_dev_plane(void) {
+    return !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
+}
+
+struct MechFBIndexedDelta {
+    int idx;
+    struct MechFBGasDelta delta;
+};
+static_assert(std::is_trivially_copyable<MechFBIndexedDelta>::value,
+              "MechFBIndexedDelta must be trivially copyable for device compaction");
+
 /* Persistent grow-only staging buffers for MechFBSpec so repeated steps do not
- * thrash SharedSpace kokkos_malloc/kokkos_free and full-ghost zero kernels.
- * Invariant: s_mechfb_d_gas_iter is all-zero between iters and between calls.
+ * thrash allocations and full-buffer zero kernels.
+ * On discrete non-coherent GPUs, Mode A keeps ALL deposit/touched/local buffers
+ * in DeviceSpace HBM (zero HIPManagedSpace HMM page-fault storms) and compacts
+ * only touched entries D2H while re-zeroing device slabs in-place; Mode B and
+ * host drain use plain host memory. Coherent APUs and CPU OpenMP retain the
+ * existing SharedSpace / host-only paths.
+ * Invariant: persistent gas-delta / ghost-delta buffers are all-zero between calls.
  * Released before Kokkos::finalize() via mechfb_release_touched_tracker(). */
-static const size_t          MECHFB_LOCAL_RETAIN_MAX_BYTES = 4ULL * 1024ULL * 1024ULL;
+static const size_t          MECHFB_LOCAL_RETAIN_MAX_BYTES = 16ULL * 1024ULL * 1024ULL;
+static const size_t          MECHFB_PACK_RETAIN_MAX_BYTES  = 16ULL * 1024ULL * 1024ULL;
 static struct MechFBLocalIn *s_mechfb_local_in = nullptr;
 static int                   s_mechfb_local_in_cap = 0;
 static struct MechFBLocalIn *s_mechfb_local_in_host = nullptr;
@@ -292,11 +318,50 @@ static struct MechFBGasDelta *s_mechfb_d_gas_iter = nullptr;
 static int                   s_mechfb_d_gas_iter_cap = 0;
 static struct MechFBTouchedList s_mechfb_ghost_touched{nullptr, nullptr, 0};
 
+/* Discrete-GPU DeviceSpace Mode-A deposit plane (never dereferenced on host). */
+static struct MechFBGasDelta   *s_mechfb_gas_delta_dev = nullptr;
+static int                      s_mechfb_gas_delta_dev_cap = 0;
+static struct MechFBTouchedList s_mechfb_home_touched_dev{nullptr, nullptr, 0};
+static struct MechFBGasDelta   *s_mechfb_d_gas_iter_dev = nullptr;
+static int                      s_mechfb_d_gas_iter_dev_cap = 0;
+static struct MechFBTouchedList s_mechfb_ghost_touched_dev{nullptr, nullptr, 0};
+static struct MechFBLocalIn    *s_mechfb_local_in_dev = nullptr;
+static int                      s_mechfb_local_in_dev_cap = 0;
+static struct MechFBLocalIn    *s_mechfb_local_in_pin = nullptr;
+static int                      s_mechfb_local_in_pin_cap = 0;
+static MechFBIndexedDelta      *s_mechfb_pack_dev = nullptr;
+static int                      s_mechfb_pack_dev_cap = 0;
+static int                     *s_mechfb_hdr_pin = nullptr; /* [0]=home_cnt,[1]=home_ovf,[2]=ghost_cnt,[3]=ghost_ovf */
+static bool                     s_mechfb_modea_dev_active = false;
+static int                      s_mechfb_modea_dev_num_local_gas = 0;
+static int                      s_mechfb_modea_dev_num_ghosts = 0;
+static bool                     s_mechfb_modea_dev_ghosts_drained = false;
+
+static struct MechFBGasDelta   *s_mechfb_gas_delta = nullptr;
+static int                      s_mechfb_gas_delta_cap = 0;
+static bool                     s_mechfb_gas_delta_is_host = false;
+static struct MechFBTouchedList s_mechfb_home_touched{nullptr, nullptr, 0};
+static bool                     s_mechfb_home_touched_is_host = false;
+
 static inline int mechfb_touched_usable(const struct MechFBTouchedList &tl) {
     return (tl.indices != nullptr && tl.cap > 0 && tl.count != nullptr && tl.count[1] == 0);
 }
 
+static void mechfb_host_clear_applied_home_deltas(void);
+static void mechfb_dev_trim_oversized_transient(void);
+static bool mechfb_dev_ensure_home_plane(int n_gas);
+static bool mechfb_dev_ensure_local_in(int n_act);
+static bool mechfb_dev_ensure_ghost_plane(int num_ghosts_now);
+static bool mechfb_dev_zero_touched_hdr(int *d_cnt, int *h_pin_pair);
+static bool mechfb_dev_read_touched_hdr(const int *d_cnt, int *h_pin_pair);
+static bool mechfb_dev_compact_and_zero(struct MechFBGasDelta *d_buf, int buf_len,
+                                        struct MechFBTouchedList &d_tl, int *h_hdr,
+                                        std::vector<MechFBIndexedDelta> &host_out,
+                                        bool want_host_out,
+                                        bool hdr_already_read = false);
+
 namespace mechfb_writeback_detail {
+KOKKOS_INLINE_FUNCTION static void mechfb_gas_delta_add(struct MechFBGasDelta *dst, const struct MechFBGasDelta *src);
 static void cleanup_abandoned_writeback(void);
 static void release_touched_flags(void);
 }
@@ -304,6 +369,11 @@ static void release_touched_flags(void);
 void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
                                           DeviceContext& ctx) {
     auto *aux = static_cast<Aux*>(args.aux);
+
+    s_mechfb_modea_dev_active = false;
+    s_mechfb_modea_dev_num_local_gas = 0;
+    s_mechfb_modea_dev_num_ghosts = 0;
+    s_mechfb_modea_dev_ghosts_drained = false;
 
     ctx.mode_idx        = aux ? aux->mode_idx : 0;
     ctx.loop_iteration  = (aux && aux->num_modes > 0) ? aux->modes[ctx.mode_idx] : -2;
@@ -319,6 +389,32 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
 
     const int N = args.num_active;
     ctx.per_active_local = nullptr;
+
+    /* Discrete GPU Mode A: keep ALL deposit, touched, ghost, and per-active
+     * staging buffers in pure DeviceSpace HBM (zero HIPManagedSpace faults). */
+    if (!ctx.host_only && mechfb_use_discrete_dev_plane()) {
+        const int n_gas = aux ? aux->num_local_gas : 0;
+        if (!mechfb_dev_ensure_home_plane(n_gas)
+            || !mechfb_dev_ensure_local_in(N)
+            || !mechfb_dev_zero_touched_hdr(s_mechfb_home_touched_dev.count, s_mechfb_hdr_pin)) {
+            ctx.populate_failed = 1;
+            gizmo_request_controlled_stop(7731,
+                "mechanical feedback: could not allocate device-HBM deposit buffers; "
+                "no feedback is deposited",
+                __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        ctx.LocalGasMechFBInfoTemp = s_mechfb_gas_delta_dev;
+        ctx.home_touched           = s_mechfb_home_touched_dev;
+        ctx.per_active_local       = (N > 0) ? s_mechfb_local_in_dev : nullptr;
+        ctx.d_gas_iter             = nullptr;
+        ctx.n_ghost_alloc          = 0;
+        ctx.ghost_touched          = {nullptr, nullptr, 0};
+        s_mechfb_modea_dev_active        = true;
+        s_mechfb_modea_dev_num_local_gas = n_gas;
+        return;
+    }
+
     if (N > 0) {
         const size_t need_bytes = (size_t) N * sizeof(MechFBLocalIn);
         MechFBLocalIn *uvm = nullptr;
@@ -368,10 +464,91 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
     }
 }
 
-/* cleanup_device_context — frees any oversized per-call staging buffer and
- * detaches persistent pools; drains any residual dirty ghost slots on abnormal exit. */
+/* cleanup_device_context — drains Mode-A device home deltas into the plain-host
+ * buffer before verify_and_assign_local_mechfb_integrals() runs, guarantees all
+ * persistent device/shared buffers are left zeroed, and never throws (called
+ * from NlrDeviceContextCleanupGuard's RAII destructor). */
 void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
                                          DeviceContext& ctx) {
+    auto *aux = static_cast<Aux*>(args.aux);
+
+    if (s_mechfb_modea_dev_active) {
+        const bool stop_pending = (gizmo_controlled_stop_local_reason() != NULL) || (ctx.populate_failed != 0);
+        bool drain_ok = !stop_pending;
+        std::vector<MechFBIndexedDelta> home_compact;
+        try {
+            Kokkos::DefaultExecutionSpace().fence("mechfb_dev_cleanup");
+            if (!s_mechfb_modea_dev_ghosts_drained && s_mechfb_d_gas_iter_dev && s_mechfb_modea_dev_num_ghosts > 0) {
+                std::vector<MechFBIndexedDelta> unused_ghost;
+                (void) mechfb_dev_compact_and_zero(s_mechfb_d_gas_iter_dev, s_mechfb_modea_dev_num_ghosts,
+                                                   s_mechfb_ghost_touched_dev, s_mechfb_hdr_pin + 2,
+                                                   unused_ghost, /*want_host_out=*/false);
+            }
+            if (s_mechfb_gas_delta_dev && s_mechfb_modea_dev_num_local_gas > 0) {
+                if (!mechfb_dev_compact_and_zero(s_mechfb_gas_delta_dev, s_mechfb_modea_dev_num_local_gas,
+                                                 s_mechfb_home_touched_dev, s_mechfb_hdr_pin,
+                                                 home_compact, /*want_host_out=*/!stop_pending)) {
+                    drain_ok = false;
+                }
+            }
+        } catch (...) {
+            drain_ok = false;
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_dev_cleanup_err"); }
+            catch (...) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "MechFBSpec::cleanup_device_context: recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        if (drain_ok && !home_compact.empty() && s_mechfb_gas_delta) {
+            for (const auto &entry : home_compact) {
+                const int j = entry.idx;
+                if (j < 0 || j >= s_mechfb_gas_delta_cap || entry.delta.N_injected <= 0) { continue; }
+                const int was_zero = (s_mechfb_gas_delta[j].N_injected == 0);
+                mechfb_writeback_detail::mechfb_gas_delta_add(&s_mechfb_gas_delta[j], &entry.delta);
+                if (was_zero && s_mechfb_gas_delta[j].N_injected > 0 && s_mechfb_home_touched.count) {
+                    if (s_mechfb_home_touched.indices && s_mechfb_home_touched.cap > 0) {
+                        const int slot = s_mechfb_home_touched.count[0]++;
+                        if (slot < s_mechfb_home_touched.cap) { s_mechfb_home_touched.indices[slot] = j; }
+                        else                                  { s_mechfb_home_touched.count[1] = 1; }
+                    } else {
+                        s_mechfb_home_touched.count[1] = 1;
+                    }
+                }
+            }
+        } else if (!drain_ok) {
+            /* Never leave partial ghost deltas in host buffers when local home
+             * deltas could not be folded or a controlled stop is pending. */
+            mechfb_host_clear_applied_home_deltas();
+            if (!stop_pending) {
+                gizmo_request_controlled_stop(7731,
+                    "mechanical feedback: could not drain device-HBM home deltas to host",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        mechfb_dev_trim_oversized_transient();
+        s_mechfb_modea_dev_active         = false;
+        s_mechfb_modea_dev_num_local_gas  = 0;
+        s_mechfb_modea_dev_num_ghosts     = 0;
+        s_mechfb_modea_dev_ghosts_drained = false;
+        if (aux) {
+            aux->d_gas_iter    = nullptr;
+            aux->n_ghost_alloc = 0;
+            aux->ghost_touched = {nullptr, nullptr, 0};
+            aux->wb_open       = 0;
+            aux->wb_open_num_ghosts = 0;
+            aux->wb_open_pool_epoch = 0ULL;
+        }
+        mechfb_writeback_detail::cleanup_abandoned_writeback();
+        ctx.per_active_local       = nullptr;
+        ctx.d_gas_iter             = nullptr;
+        ctx.n_ghost_alloc          = 0;
+        ctx.home_touched           = {nullptr, nullptr, 0};
+        ctx.ghost_touched          = {nullptr, nullptr, 0};
+        ctx.LocalGasMechFBInfoTemp = nullptr;
+        return;
+    }
+
     if (ctx.per_active_local) {
         if (!ctx.host_only && ctx.per_active_local != s_mechfb_local_in) {
             Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
@@ -379,7 +556,6 @@ void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
         }
     }
     ctx.per_active_local = nullptr;
-    auto *aux = static_cast<Aux*>(args.aux);
     if (s_mechfb_d_gas_iter && s_mechfb_d_gas_iter_cap > 0) {
         if (mechfb_touched_usable(s_mechfb_ghost_touched)) {
             int ngt = s_mechfb_ghost_touched.count[0];
@@ -630,33 +806,54 @@ struct Wire {
 /* Callback context. Mirrored from Aux by MechFBSpec::ghost_writeback_begin
  * once per bundle (per iter). All pointers are non-owning. */
 struct Ctx {
-    struct MechFBGasDelta    *d_gas_iter;          /* mirror of aux->d_gas_iter            */
-    struct MechFBGasDelta    *home_buf;            /* = aux->LocalGasMechFBInfoTemp        */
-    struct MechFBTouchedList  home_touched;        /* mirror of aux->home_touched          */
-    struct MechFBTouchedList  ghost_touched;       /* mirror of aux->ghost_touched         */
+    struct MechFBGasDelta    *d_gas_iter;          /* mirror of aux->d_gas_iter (never dereferenced when use_compact_ghosts!=0) */
+    struct MechFBGasDelta    *home_buf;            /* = aux->LocalGasMechFBInfoTemp (always host-accessible) */
+    struct MechFBTouchedList  home_touched;        /* mirror of aux->home_touched (always host-accessible) */
+    struct MechFBTouchedList  ghost_touched;       /* mirror of aux->ghost_touched (never dereferenced when use_compact_ghosts!=0) */
     int                       num_local_gas;       /* = aux->num_local_gas (apply bound)   */
     int                       num_ghosts;          /* set by snapshot_fn                   */
+    int                       use_compact_ghosts;  /* 1 => read deltas strictly from s_ghost_compact_host/pos */
 };
     /* Host-only O(N_touched_ghosts) flag mirror for delta_for_ghost_fn so
      * ghost_writeback_end_bundle never XNACK-scans untouched SharedSpace
-     * s_mechfb_d_gas_iter slots across HBM -> host. Set only for touched ghost
-     * indices right before ghost_writeback_end_bundle and cleared in cleanup_fn. */
-    static std::vector<uint8_t> s_ghost_touched_flags;
-    static int                  s_use_touched_flags = 0;
-    static bool                 s_flags_dirty = false;
+     * s_mechfb_d_gas_iter slots across HBM -> host, and compact host staging
+     * for discrete DeviceSpace mode (zero host dereferences of device buffers). */
+    static std::vector<uint8_t>            s_ghost_touched_flags;
+    static std::vector<int>                s_ghost_compact_pos;
+    static std::vector<MechFBIndexedDelta> s_ghost_compact_host;
+    static int                             s_use_touched_flags = 0;
+    static bool                            s_flags_dirty = false;
 
     static void reset_touched_flags_all(void) {
-        if (s_flags_dirty && !s_ghost_touched_flags.empty()) {
-            std::fill(s_ghost_touched_flags.begin(), s_ghost_touched_flags.end(), (uint8_t)0u);
+        if (s_flags_dirty) {
+            if (!s_ghost_compact_host.empty()) {
+                for (const auto &entry : s_ghost_compact_host) {
+                    if (entry.idx >= 0 && (size_t)entry.idx < s_ghost_touched_flags.size()) {
+                        s_ghost_touched_flags[(size_t)entry.idx] = 0u;
+                    }
+                    if (entry.idx >= 0 && (size_t)entry.idx < s_ghost_compact_pos.size()) {
+                        s_ghost_compact_pos[(size_t)entry.idx] = -1;
+                    }
+                }
+            } else {
+                if (!s_ghost_touched_flags.empty()) {
+                    std::fill(s_ghost_touched_flags.begin(), s_ghost_touched_flags.end(), (uint8_t)0u);
+                }
+                if (!s_ghost_compact_pos.empty()) {
+                    std::fill(s_ghost_compact_pos.begin(), s_ghost_compact_pos.end(), -1);
+                }
+            }
         }
+        s_ghost_compact_host.clear();
         s_flags_dirty = false;
         s_use_touched_flags = 0;
     }
 
-    static Ctx s_ctx{nullptr, nullptr, {nullptr, nullptr, 0}, {nullptr, nullptr, 0}, 0, 0};
+    static Ctx s_ctx{nullptr, nullptr, {nullptr, nullptr, 0}, {nullptr, nullptr, 0}, 0, 0, 0};
 
     static void cleanup_abandoned_writeback(void) {
         reset_touched_flags_all();
+        s_ctx.use_compact_ghosts = 0;
         s_ctx.d_gas_iter = nullptr;
         s_ctx.num_ghosts = 0;
     }
@@ -664,8 +861,13 @@ struct Ctx {
     static void release_touched_flags(void) {
         s_ghost_touched_flags.clear();
         s_ghost_touched_flags.shrink_to_fit();
+        s_ghost_compact_pos.clear();
+        s_ghost_compact_pos.shrink_to_fit();
+        s_ghost_compact_host.clear();
+        s_ghost_compact_host.shrink_to_fit();
         s_flags_dirty = false;
         s_use_touched_flags = 0;
+        s_ctx.use_compact_ghosts = 0;
         s_ctx.d_gas_iter = nullptr;
         s_ctx.num_ghosts = 0;
     }
@@ -675,6 +877,10 @@ static void snapshot_fn(void * /*vctx — using static s_ctx*/, int num_ghosts, 
 }
 
 static int delta_for_ghost_fn(void * /*vctx*/, int g, int /*num_local*/) {
+    if (s_ctx.use_compact_ghosts) {
+        if (g < 0 || (size_t)g >= s_ghost_touched_flags.size()) return 0;
+        return s_ghost_touched_flags[(size_t)g] ? 1 : 0;
+    }
     if (s_ctx.d_gas_iter == nullptr) return 0;
     if (s_use_touched_flags) {
         if (g < 0 || (size_t)g >= s_ghost_touched_flags.size() || !s_ghost_touched_flags[(size_t)g]) return 0;
@@ -687,6 +893,15 @@ static int delta_for_ghost_fn(void * /*vctx*/, int g, int /*num_local*/) {
 static void pack_fn(void * /*vctx*/, int g, int /*num_local*/, void *out) {
     Wire *w = static_cast<Wire*>(out);
     w->home_index = ghost_get_home_index()[g];
+    if (s_ctx.use_compact_ghosts) {
+        const int pos = (g >= 0 && (size_t)g < s_ghost_compact_pos.size()) ? s_ghost_compact_pos[(size_t)g] : -1;
+        if (pos >= 0 && (size_t)pos < s_ghost_compact_host.size()) {
+            w->delta = s_ghost_compact_host[(size_t)pos].delta;
+        } else {
+            mechfb_gas_delta_zero(&w->delta);
+        }
+        return;
+    }
     w->delta      = s_ctx.d_gas_iter[g];                /* trivially-copyable */
 }
 
@@ -720,6 +935,20 @@ static void apply_fn(void * /*vctx*/, const void *in) {
 }
 
 static void cleanup_fn(void * /*vctx*/) {
+    if (s_ctx.use_compact_ghosts) {
+        for (const auto &entry : s_ghost_compact_host) {
+            if (entry.idx >= 0 && (size_t)entry.idx < s_ghost_touched_flags.size()) {
+                s_ghost_touched_flags[(size_t)entry.idx] = 0u;
+                s_ghost_compact_pos[(size_t)entry.idx] = -1;
+            }
+        }
+        s_ghost_compact_host.clear();
+        s_ctx.use_compact_ghosts = 0;
+        s_flags_dirty = false;
+        s_use_touched_flags = 0;
+        s_ctx.num_ghosts = 0;
+        return;
+    }
     if (s_ctx.d_gas_iter && s_ctx.num_ghosts > 0) {
         if (mechfb_touched_usable(s_ctx.ghost_touched)) {
             int ngt = s_ctx.ghost_touched.count[0];
@@ -793,6 +1022,7 @@ void MechFBSpec::ghost_writeback_begin(const neighbor_loop_args& args,
     mechfb_writeback_detail::s_ctx.home_touched      = aux ? aux->home_touched          : MechFBTouchedList{nullptr, nullptr, 0};
     mechfb_writeback_detail::s_ctx.ghost_touched     = aux ? aux->ghost_touched         : MechFBTouchedList{nullptr, nullptr, 0};
     mechfb_writeback_detail::s_ctx.num_local_gas     = aux ? aux->num_local_gas         : 0;
+    mechfb_writeback_detail::s_ctx.use_compact_ghosts = s_mechfb_modea_dev_active ? 1 : 0;
     ghost_writeback_begin_bundle(&mechfb_writeback_detail::bundle);
 }
 
@@ -810,6 +1040,80 @@ void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& args,
 #ifdef OTH_P0_SCOREBOARD
     const double t0_wb = MPI_Wtime();
 #endif
+    if (s_mechfb_modea_dev_active) {
+        const int ng = mechfb_writeback_detail::s_ctx.num_ghosts;
+        int loc_need_wb = 0;
+        bool hdr_ok = true;
+        if (s_mechfb_d_gas_iter_dev && ng > 0) {
+            hdr_ok = mechfb_dev_read_touched_hdr(s_mechfb_ghost_touched_dev.count, s_mechfb_hdr_pin + 2);
+            if (!hdr_ok || s_mechfb_hdr_pin[2] > 0 || s_mechfb_hdr_pin[3] != 0) {
+                loc_need_wb = 1;
+            }
+        }
+        int glob_need_wb = loc_need_wb;
+        if (NTask > 1) {
+            MPI_Allreduce(&loc_need_wb, &glob_need_wb, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        }
+        if (!glob_need_wb) {
+            s_mechfb_modea_dev_ghosts_drained = true;
+            ghost_write_detector_register_writeback();
+            mechfb_writeback_detail::s_ctx.use_compact_ghosts = 0;
+            mechfb_writeback_detail::s_ctx.num_ghosts = 0;
+#ifdef OTH_P0_SCOREBOARD
+            s_mechfb_wb_end_s += (MPI_Wtime() - t0_wb);
+#endif
+            return;
+        }
+        mechfb_writeback_detail::s_ctx.use_compact_ghosts = 1;
+        mechfb_writeback_detail::s_ghost_compact_host.clear();
+        if (s_mechfb_d_gas_iter_dev && ng > 0) {
+            bool pack_ok = hdr_ok
+                && mechfb_dev_compact_and_zero(s_mechfb_d_gas_iter_dev, ng,
+                                               s_mechfb_ghost_touched_dev, s_mechfb_hdr_pin + 2,
+                                               mechfb_writeback_detail::s_ghost_compact_host,
+                                               /*want_host_out=*/true,
+                                               /*hdr_already_read=*/true);
+            s_mechfb_modea_dev_ghosts_drained = true;
+            if (!pack_ok) {
+                mechfb_writeback_detail::s_ghost_compact_host.clear();
+                gizmo_request_controlled_stop(7731,
+                    "mechanical feedback: could not pack device-HBM ghost deltas",
+                    __FILE__, __LINE__, __FUNCTION__);
+            } else {
+                try {
+                    if ((int)mechfb_writeback_detail::s_ghost_touched_flags.size() < ng) {
+                        mechfb_writeback_detail::s_ghost_touched_flags.resize((size_t)ng, (uint8_t)0u);
+                    }
+                    if ((int)mechfb_writeback_detail::s_ghost_compact_pos.size() < ng) {
+                        mechfb_writeback_detail::s_ghost_compact_pos.resize((size_t)ng, -1);
+                    }
+                    const int n_pack = (int)mechfb_writeback_detail::s_ghost_compact_host.size();
+                    if (n_pack > 0) {
+                        mechfb_writeback_detail::s_flags_dirty = true;
+                        for (int k = 0; k < n_pack; ++k) {
+                            const int g = mechfb_writeback_detail::s_ghost_compact_host[(size_t)k].idx;
+                            if (g >= 0 && g < ng && mechfb_writeback_detail::s_ghost_compact_host[(size_t)k].delta.N_injected > 0) {
+                                mechfb_writeback_detail::s_ghost_touched_flags[(size_t)g] = 1u;
+                                mechfb_writeback_detail::s_ghost_compact_pos[(size_t)g] = k;
+                            }
+                        }
+                    }
+                } catch (const std::bad_alloc &) {
+                    mechfb_writeback_detail::reset_touched_flags_all();
+                    gizmo_request_controlled_stop(7731,
+                        "mechanical feedback: out of host memory staging compact ghost deltas",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
+        } else {
+            s_mechfb_modea_dev_ghosts_drained = true;
+        }
+        ghost_writeback_end_bundle(&mechfb_writeback_detail::bundle);
+#ifdef OTH_P0_SCOREBOARD
+        s_mechfb_wb_end_s += (MPI_Wtime() - t0_wb);
+#endif
+        return;
+    }
     if (NTask > 1) {
         int loc_need_wb = 0;
         if (aux && aux->d_gas_iter) {
@@ -880,16 +1184,36 @@ void MechFBSpec::reset_per_iter_device_context(
 #endif
     const int N = args_iter.num_active;
     if (N > 0 && ctx.per_active_local != nullptr && args_iter.active_list != nullptr) {
-        MechFBLocalIn *dst = const_cast<MechFBLocalIn*>(ctx.per_active_local);
+        MechFBLocalIn *dst = s_mechfb_modea_dev_active
+            ? s_mechfb_local_in_pin
+            : const_cast<MechFBLocalIn*>(ctx.per_active_local);
+        if (dst != nullptr) {
 #if defined(_OPENMP) && !defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
-        const int fill_thr = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N);
-        const int fill_chunk = gizmo_omp_particle_chunk((long long) N);
+            const int fill_thr = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N);
+            const int fill_chunk = gizmo_omp_particle_chunk((long long) N);
 #pragma omp parallel for schedule(dynamic, fill_chunk) if(fill_thr)
 #endif
-        for (int k = 0; k < N; ++k) {
-            const int i = args_iter.active_list[k];
-            if (addFB_evaluate_active_check(i, ctx.loop_iteration)) {
-                mech_fb_local_fill(i, ctx.loop_iteration, &dst[k]);
+            for (int k = 0; k < N; ++k) {
+                const int i = args_iter.active_list[k];
+                if (addFB_evaluate_active_check(i, ctx.loop_iteration)) {
+                    mech_fb_local_fill(i, ctx.loop_iteration, &dst[k]);
+                }
+            }
+            if (s_mechfb_modea_dev_active) {
+                try {
+                    const Kokkos::DefaultExecutionSpace exec;
+                    Kokkos::deep_copy(
+                        exec,
+                        Kokkos::View<MechFBLocalIn*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                            s_mechfb_local_in_dev, (size_t)N),
+                        Kokkos::View<const MechFBLocalIn*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                            s_mechfb_local_in_pin, (size_t)N));
+                    exec.fence("mechfb_local_in_h2d");
+                } catch (...) {
+                    gizmo_request_controlled_stop(7731,
+                        "mechanical feedback: could not upload per-mode source inputs to device",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
             }
         }
     }
@@ -903,6 +1227,65 @@ void MechFBSpec::reset_per_iter_device_context(
      * remain invariant (mode_a_rebuild_csr_every_iter = false); never free or
      * re-index live accumulated deltas. */
     const int num_ghosts_now = ghost_get_num_ghosts();
+    if (s_mechfb_modea_dev_active) {
+        if (aux->wb_open) {
+            const unsigned long long epoch_now = ghost_provenance_epoch();
+            if (num_ghosts_now != aux->wb_open_num_ghosts ||
+                epoch_now != aux->wb_open_pool_epoch ||
+                (num_ghosts_now > 0 && (!s_mechfb_d_gas_iter_dev || num_ghosts_now > s_mechfb_d_gas_iter_dev_cap))) {
+                aux->d_gas_iter    = nullptr;
+                aux->n_ghost_alloc = 0;
+                aux->ghost_touched = {nullptr, nullptr, 0};
+                ctx.d_gas_iter     = nullptr;
+                ctx.n_ghost_alloc  = 0;
+                ctx.ghost_touched  = {nullptr, nullptr, 0};
+                mechfb_writeback_detail::s_ctx.d_gas_iter = nullptr;
+                mechfb_writeback_detail::s_ctx.num_ghosts = 0;
+                gizmo_request_controlled_stop(7731,
+                    "mechanical feedback: ghost pool changed while coupling writeback was open",
+                    __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            aux->d_gas_iter    = (num_ghosts_now > 0) ? s_mechfb_d_gas_iter_dev : nullptr;
+            aux->n_ghost_alloc = (num_ghosts_now > 0) ? s_mechfb_d_gas_iter_dev_cap : 0;
+            aux->ghost_touched = (num_ghosts_now > 0) ? s_mechfb_ghost_touched_dev : MechFBTouchedList{nullptr, nullptr, 0};
+            ctx.d_gas_iter     = aux->d_gas_iter;
+            ctx.n_ghost_alloc  = aux->n_ghost_alloc;
+            ctx.ghost_touched  = aux->ghost_touched;
+            return;
+        }
+        if (num_ghosts_now > 0) {
+            if (!mechfb_dev_ensure_ghost_plane(num_ghosts_now)
+                || !mechfb_dev_zero_touched_hdr(s_mechfb_ghost_touched_dev.count, s_mechfb_hdr_pin + 2)) {
+                aux->d_gas_iter    = nullptr;
+                aux->n_ghost_alloc = 0;
+                aux->ghost_touched = {nullptr, nullptr, 0};
+                ctx.d_gas_iter     = nullptr;
+                ctx.n_ghost_alloc  = 0;
+                ctx.ghost_touched  = {nullptr, nullptr, 0};
+                gizmo_request_controlled_stop(7731,
+                    "mechanical feedback: could not allocate device-HBM ghost deposit buffer; "
+                    "no ghost feedback is deposited",
+                    __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            s_mechfb_modea_dev_num_ghosts     = num_ghosts_now;
+            s_mechfb_modea_dev_ghosts_drained = false;
+            aux->d_gas_iter    = s_mechfb_d_gas_iter_dev;
+            aux->n_ghost_alloc = s_mechfb_d_gas_iter_dev_cap;
+            aux->ghost_touched = s_mechfb_ghost_touched_dev;
+        } else {
+            s_mechfb_modea_dev_num_ghosts     = 0;
+            s_mechfb_modea_dev_ghosts_drained = true;
+            aux->d_gas_iter    = nullptr;
+            aux->n_ghost_alloc = 0;
+            aux->ghost_touched = {nullptr, nullptr, 0};
+        }
+        ctx.d_gas_iter    = aux->d_gas_iter;
+        ctx.n_ghost_alloc = aux->n_ghost_alloc;
+        ctx.ghost_touched = aux->ghost_touched;
+        return;
+    }
     if (aux->wb_open) {
         const unsigned long long epoch_now = ghost_provenance_epoch();
         if (num_ghosts_now != aux->wb_open_num_ghosts ||
@@ -993,29 +1376,440 @@ void MechFBSpec::reset_per_iter_device_context(
     ctx.ghost_touched = aux->ghost_touched;
 }
 
-static struct MechFBGasDelta   *s_mechfb_gas_delta = nullptr;
-static int                      s_mechfb_gas_delta_cap = 0;
-static struct MechFBTouchedList s_mechfb_home_touched{nullptr, nullptr, 0};
+static void mechfb_host_clear_applied_home_deltas(void) {
+    if (!s_mechfb_gas_delta || s_mechfb_gas_delta_cap <= 0) {
+        if (s_mechfb_home_touched.count) {
+            s_mechfb_home_touched.count[0] = 0;
+            s_mechfb_home_touched.count[1] = 0;
+        }
+        return;
+    }
+    if (mechfb_touched_usable(s_mechfb_home_touched)) {
+        int n = s_mechfb_home_touched.count[0];
+        if (n > s_mechfb_home_touched.cap) { n = s_mechfb_home_touched.cap; }
+        for (int k = 0; k < n; ++k) {
+            const int j = s_mechfb_home_touched.indices[k];
+            if (j >= 0 && j < s_mechfb_gas_delta_cap) {
+                mechfb_writeback_detail::mechfb_gas_delta_zero(&s_mechfb_gas_delta[j]);
+            }
+        }
+    } else {
+        for (int j = 0; j < s_mechfb_gas_delta_cap; ++j) {
+            mechfb_writeback_detail::mechfb_gas_delta_zero(&s_mechfb_gas_delta[j]);
+        }
+    }
+    if (s_mechfb_home_touched.count) {
+        s_mechfb_home_touched.count[0] = 0;
+        s_mechfb_home_touched.count[1] = 0;
+    }
+}
 
-struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
+static bool mechfb_dev_ensure_hdr_pin(void) {
+    if (s_mechfb_hdr_pin) { return true; }
+    s_mechfb_hdr_pin = (int *) gizmo_gpu_alloc_pinned_host(4u * sizeof(int), "mechfb_hdr_pin");
+    if (!s_mechfb_hdr_pin) { return false; }
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long)(4u * sizeof(int)));
+    for (int k = 0; k < 4; ++k) { s_mechfb_hdr_pin[k] = 0; }
+    return true;
+}
+
+static bool mechfb_dev_zero_touched_hdr(int *d_cnt, int *h_pin_pair) {
+    if (!d_cnt || !h_pin_pair) { return false; }
+    h_pin_pair[0] = 0;
+    h_pin_pair[1] = 0;
+    try {
+        const Kokkos::DefaultExecutionSpace exec;
+        Kokkos::deep_copy(
+            exec,
+            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt, 2),
+            Kokkos::View<const int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_pin_pair, 2));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool mechfb_dev_read_touched_hdr(const int *d_cnt, int *h_pin_pair) {
+    if (!d_cnt || !h_pin_pair) { return false; }
+    try {
+        const Kokkos::DefaultExecutionSpace exec;
+        Kokkos::deep_copy(
+            exec,
+            Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_pin_pair, 2),
+            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt, 2));
+        exec.fence("mechfb_hdr_d2h");
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool mechfb_dev_ensure_home_plane(int n_gas) {
+    if (!mechfb_dev_ensure_hdr_pin()) { return false; }
     const int n = (n_gas > 0) ? n_gas : 1;
     const int headroom = ((n >> 3) > 8192) ? (n >> 3) : 8192;
     int grow_n = (n <= INT_MAX - headroom) ? (n + headroom) : n;
     if (All.MaxPartGas > n && grow_n > All.MaxPartGas) { grow_n = All.MaxPartGas; }
-    if (n > s_mechfb_gas_delta_cap) {
+
+    if (n > s_mechfb_gas_delta_dev_cap || !s_mechfb_gas_delta_dev) {
+        if (s_mechfb_gas_delta_dev) {
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_gas_delta_dev_regrow"); } catch (...) {}
+            gizmo_gpu_free_device_unfenced(s_mechfb_gas_delta_dev);
+            s_mechfb_gas_delta_dev = nullptr;
+            s_mechfb_gas_delta_dev_cap = 0;
+        }
+        int alloc_n = grow_n;
+        auto *buf = (struct MechFBGasDelta *) gizmo_gpu_alloc_device((size_t)alloc_n * sizeof(struct MechFBGasDelta), "mechfb_gas_delta_dev");
+        if (!buf && alloc_n > n) {
+            alloc_n = n;
+            buf = (struct MechFBGasDelta *) gizmo_gpu_alloc_device((size_t)alloc_n * sizeof(struct MechFBGasDelta), "mechfb_gas_delta_dev");
+        }
+        if (!buf) { return false; }
+        try {
+            const Kokkos::DefaultExecutionSpace exec;
+            Kokkos::parallel_for("mechfb_gas_delta_dev_zero", Kokkos::RangePolicy<>(exec, 0, alloc_n),
+                KOKKOS_LAMBDA(const int j) {
+                    mechfb_writeback_detail::mechfb_gas_delta_zero(&buf[j]);
+                });
+            exec.fence("mechfb_gas_delta_dev_zero");
+            if (gizmo_gpu_check_last_error("mechfb_gas_delta_dev_zero", alloc_n, 0)) {
+                gizmo_gpu_free_device_unfenced(buf);
+                return false;
+            }
+        } catch (...) {
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_gas_delta_dev_zero_err"); } catch (...) {}
+            gizmo_gpu_free_device_unfenced(buf);
+            return false;
+        }
+        s_mechfb_gas_delta_dev     = buf;
+        s_mechfb_gas_delta_dev_cap = alloc_n;
+    }
+
+    if (!s_mechfb_home_touched_dev.count) {
+        s_mechfb_home_touched_dev.count = (int *) gizmo_gpu_alloc_device(2u * sizeof(int), "mechfb_home_touched_dev_hdr");
+        if (!s_mechfb_home_touched_dev.count) { return false; }
+    }
+    if (n > s_mechfb_home_touched_dev.cap || !s_mechfb_home_touched_dev.indices) {
+        if (s_mechfb_home_touched_dev.indices) {
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_home_touched_dev_regrow"); } catch (...) {}
+            gizmo_gpu_free_device_unfenced(s_mechfb_home_touched_dev.indices);
+            s_mechfb_home_touched_dev.indices = nullptr;
+            s_mechfb_home_touched_dev.cap = 0;
+        }
+        int ht_alloc_n = grow_n;
+        int *idx = (int *) gizmo_gpu_alloc_device((size_t)ht_alloc_n * sizeof(int), "mechfb_home_touched_dev");
+        if (!idx && ht_alloc_n > n) {
+            ht_alloc_n = n;
+            idx = (int *) gizmo_gpu_alloc_device((size_t)ht_alloc_n * sizeof(int), "mechfb_home_touched_dev");
+        }
+        if (!idx) { return false; }
+        s_mechfb_home_touched_dev.indices = idx;
+        s_mechfb_home_touched_dev.cap     = ht_alloc_n;
+    }
+    return true;
+}
+
+static bool mechfb_dev_ensure_local_in(int n_act) {
+    if (n_act <= 0) { return true; }
+    const int max_retain = (int)(MECHFB_LOCAL_RETAIN_MAX_BYTES / sizeof(MechFBLocalIn));
+    int want = (n_act < 256) ? 256 : n_act;
+    if (want > max_retain && n_act <= max_retain) { want = max_retain; }
+    if (n_act > s_mechfb_local_in_dev_cap || !s_mechfb_local_in_dev) {
+        if (s_mechfb_local_in_dev) {
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_local_in_dev_grow"); } catch (...) {}
+            gizmo_gpu_free_device_unfenced(s_mechfb_local_in_dev);
+            s_mechfb_local_in_dev = nullptr;
+            s_mechfb_local_in_dev_cap = 0;
+        }
+        int alloc_n = want;
+        auto *d = (MechFBLocalIn *) gizmo_gpu_alloc_device((size_t)alloc_n * sizeof(MechFBLocalIn), "mechfb_local_in_dev");
+        if (!d && alloc_n > n_act) {
+            alloc_n = n_act;
+            d = (MechFBLocalIn *) gizmo_gpu_alloc_device((size_t)alloc_n * sizeof(MechFBLocalIn), "mechfb_local_in_dev");
+        }
+        if (!d) { return false; }
+        s_mechfb_local_in_dev     = d;
+        s_mechfb_local_in_dev_cap = alloc_n;
+    }
+    if (n_act > s_mechfb_local_in_pin_cap || !s_mechfb_local_in_pin) {
+        if (s_mechfb_local_in_pin) {
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_local_in_pin_grow"); } catch (...) {}
+            gizmo_gpu_free_pinned_host(s_mechfb_local_in_pin);
+            gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)((size_t)s_mechfb_local_in_pin_cap * sizeof(MechFBLocalIn)));
+            s_mechfb_local_in_pin = nullptr;
+            s_mechfb_local_in_pin_cap = 0;
+        }
+        int alloc_n = want;
+        auto *h = (MechFBLocalIn *) gizmo_gpu_alloc_pinned_host((size_t)alloc_n * sizeof(MechFBLocalIn), "mechfb_local_in_pin");
+        if (!h && alloc_n > n_act) {
+            alloc_n = n_act;
+            h = (MechFBLocalIn *) gizmo_gpu_alloc_pinned_host((size_t)alloc_n * sizeof(MechFBLocalIn), "mechfb_local_in_pin");
+        }
+        if (!h) { return false; }
+        s_mechfb_local_in_pin     = h;
+        s_mechfb_local_in_pin_cap = alloc_n;
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long)((size_t)alloc_n * sizeof(MechFBLocalIn)));
+    }
+    return true;
+}
+
+static bool mechfb_dev_ensure_ghost_plane(int num_ghosts_now) {
+    if (!mechfb_dev_ensure_hdr_pin()) { return false; }
+    if (num_ghosts_now <= 0) { return true; }
+    if (num_ghosts_now > s_mechfb_d_gas_iter_dev_cap || !s_mechfb_d_gas_iter_dev) {
+        if (s_mechfb_d_gas_iter_dev) {
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_d_gas_iter_dev_grow"); } catch (...) {}
+            gizmo_gpu_free_device_unfenced(s_mechfb_d_gas_iter_dev);
+            s_mechfb_d_gas_iter_dev = nullptr;
+            s_mechfb_d_gas_iter_dev_cap = 0;
+        }
+        auto *buf = (MechFBGasDelta *) gizmo_gpu_alloc_device((size_t)num_ghosts_now * sizeof(MechFBGasDelta), "mechfb_d_gas_iter_dev");
+        if (!buf) { return false; }
+        try {
+            const Kokkos::DefaultExecutionSpace exec;
+            Kokkos::parallel_for("mechfb_d_gas_iter_dev_zero", Kokkos::RangePolicy<>(exec, 0, num_ghosts_now),
+                KOKKOS_LAMBDA(const int g) {
+                    mechfb_writeback_detail::mechfb_gas_delta_zero(&buf[g]);
+                });
+            exec.fence("mechfb_d_gas_iter_dev_zero");
+            if (gizmo_gpu_check_last_error("mechfb_d_gas_iter_dev_zero", num_ghosts_now, 0)) {
+                gizmo_gpu_free_device_unfenced(buf);
+                return false;
+            }
+        } catch (...) {
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_d_gas_iter_dev_zero_err"); } catch (...) {}
+            gizmo_gpu_free_device_unfenced(buf);
+            return false;
+        }
+        s_mechfb_d_gas_iter_dev     = buf;
+        s_mechfb_d_gas_iter_dev_cap = num_ghosts_now;
+    }
+    if (!s_mechfb_ghost_touched_dev.count) {
+        s_mechfb_ghost_touched_dev.count = (int *) gizmo_gpu_alloc_device(2u * sizeof(int), "mechfb_ghost_touched_dev_hdr");
+        if (!s_mechfb_ghost_touched_dev.count) { return false; }
+    }
+    if (num_ghosts_now > s_mechfb_ghost_touched_dev.cap || !s_mechfb_ghost_touched_dev.indices) {
+        if (s_mechfb_ghost_touched_dev.indices) {
+            try { Kokkos::DefaultExecutionSpace().fence("mechfb_ghost_touched_dev_grow"); } catch (...) {}
+            gizmo_gpu_free_device_unfenced(s_mechfb_ghost_touched_dev.indices);
+            s_mechfb_ghost_touched_dev.indices = nullptr;
+            s_mechfb_ghost_touched_dev.cap = 0;
+        }
+        int *idx = (int *) gizmo_gpu_alloc_device((size_t)num_ghosts_now * sizeof(int), "mechfb_ghost_touched_dev");
+        if (!idx) { return false; }
+        s_mechfb_ghost_touched_dev.indices = idx;
+        s_mechfb_ghost_touched_dev.cap     = num_ghosts_now;
+    }
+    return true;
+}
+
+static bool mechfb_dev_ensure_pack(int n_need) {
+    if (n_need <= 0) { return true; }
+    if (s_mechfb_pack_dev && s_mechfb_pack_dev_cap >= n_need) { return true; }
+    if (s_mechfb_pack_dev) {
+        try { Kokkos::DefaultExecutionSpace().fence("mechfb_pack_dev_grow"); } catch (...) {}
+        gizmo_gpu_free_device_unfenced(s_mechfb_pack_dev);
+        s_mechfb_pack_dev = nullptr;
+        s_mechfb_pack_dev_cap = 0;
+    }
+    int want = (n_need < 1024) ? 1024 : n_need;
+    const int max_retain = (int)(MECHFB_PACK_RETAIN_MAX_BYTES / sizeof(MechFBIndexedDelta));
+    if (want > max_retain && n_need <= max_retain) { want = max_retain; }
+    auto *p = (MechFBIndexedDelta *) gizmo_gpu_alloc_device((size_t)want * sizeof(MechFBIndexedDelta), "mechfb_pack_dev");
+    if (!p && want > n_need) {
+        want = n_need;
+        p = (MechFBIndexedDelta *) gizmo_gpu_alloc_device((size_t)want * sizeof(MechFBIndexedDelta), "mechfb_pack_dev");
+    }
+    if (!p) { return false; }
+    s_mechfb_pack_dev     = p;
+    s_mechfb_pack_dev_cap = want;
+    return true;
+}
+
+static void mechfb_dev_trim_oversized_transient(void) {
+    if (s_mechfb_pack_dev && (size_t)s_mechfb_pack_dev_cap * sizeof(MechFBIndexedDelta) > MECHFB_PACK_RETAIN_MAX_BYTES) {
+        gizmo_gpu_free_device_unfenced(s_mechfb_pack_dev);
+        s_mechfb_pack_dev = nullptr;
+        s_mechfb_pack_dev_cap = 0;
+    }
+    if (s_mechfb_local_in_dev && (size_t)s_mechfb_local_in_dev_cap * sizeof(MechFBLocalIn) > MECHFB_LOCAL_RETAIN_MAX_BYTES) {
+        gizmo_gpu_free_device_unfenced(s_mechfb_local_in_dev);
+        s_mechfb_local_in_dev = nullptr;
+        s_mechfb_local_in_dev_cap = 0;
+    }
+    if (s_mechfb_local_in_pin && (size_t)s_mechfb_local_in_pin_cap * sizeof(MechFBLocalIn) > MECHFB_LOCAL_RETAIN_MAX_BYTES) {
+        gizmo_gpu_free_pinned_host(s_mechfb_local_in_pin);
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)((size_t)s_mechfb_local_in_pin_cap * sizeof(MechFBLocalIn)));
+        s_mechfb_local_in_pin = nullptr;
+        s_mechfb_local_in_pin_cap = 0;
+    }
+}
+
+static bool mechfb_dev_compact_and_zero(struct MechFBGasDelta *d_buf, int buf_len,
+                                        struct MechFBTouchedList &d_tl, int *h_hdr,
+                                        std::vector<MechFBIndexedDelta> &host_out,
+                                        bool want_host_out,
+                                        bool hdr_already_read) {
+    host_out.clear();
+    if (!d_buf || buf_len <= 0 || !d_tl.count || !h_hdr) { return true; }
+    const Kokkos::DefaultExecutionSpace exec;
+    auto zero_full_recovery = [&]() {
+        try {
+            Kokkos::parallel_for("mechfb_dev_zero_all_rec", Kokkos::RangePolicy<>(exec, 0, buf_len),
+                KOKKOS_LAMBDA(const int j) {
+                    mechfb_writeback_detail::mechfb_gas_delta_zero(&d_buf[j]);
+                });
+            (void) mechfb_dev_zero_touched_hdr(d_tl.count, h_hdr);
+            exec.fence("mechfb_dev_zero_all_rec");
+        } catch (...) {}
+    };
+
+    if (!hdr_already_read && !mechfb_dev_read_touched_hdr(d_tl.count, h_hdr)) {
+        zero_full_recovery();
+        return false;
+    }
+    const int cnt = h_hdr[0];
+    const int ovf = h_hdr[1];
+    if (cnt == 0 && ovf == 0) { return true; }
+
+    const bool use_touched = (!ovf && cnt > 0 && cnt <= d_tl.cap && d_tl.indices != nullptr);
+    const int *d_idx = d_tl.indices;
+    if (!want_host_out) {
+        try {
+            if (use_touched) {
+                Kokkos::parallel_for("mechfb_dev_zero_touched", Kokkos::RangePolicy<>(exec, 0, cnt),
+                    KOKKOS_LAMBDA(const int k) {
+                        const int j = d_idx[k];
+                        if (j >= 0 && j < buf_len) {
+                            mechfb_writeback_detail::mechfb_gas_delta_zero(&d_buf[j]);
+                        }
+                    });
+            } else {
+                Kokkos::parallel_for("mechfb_dev_zero_all", Kokkos::RangePolicy<>(exec, 0, buf_len),
+                    KOKKOS_LAMBDA(const int j) {
+                        mechfb_writeback_detail::mechfb_gas_delta_zero(&d_buf[j]);
+                    });
+            }
+            if (!mechfb_dev_zero_touched_hdr(d_tl.count, h_hdr)) { return false; }
+            exec.fence("mechfb_dev_zero_done");
+            return !gizmo_gpu_check_last_error("mechfb_dev_zero", use_touched ? cnt : buf_len, 0);
+        } catch (...) {
+            zero_full_recovery();
+            return false;
+        }
+    }
+
+    try {
+        int n_pack = 0;
+        if (use_touched) {
+            n_pack = cnt;
+            if (!mechfb_dev_ensure_pack(n_pack)) {
+                zero_full_recovery();
+                return false;
+            }
+            MechFBIndexedDelta *d_pack = s_mechfb_pack_dev;
+            Kokkos::parallel_for("mechfb_dev_pack_and_zero", Kokkos::RangePolicy<>(exec, 0, n_pack),
+                KOKKOS_LAMBDA(const int k) {
+                    const int j = d_idx[k];
+                    if (j >= 0 && j < buf_len) {
+                        d_pack[k].idx   = j;
+                        d_pack[k].delta = d_buf[j];
+                        mechfb_writeback_detail::mechfb_gas_delta_zero(&d_buf[j]);
+                    } else {
+                        d_pack[k].idx = -1;
+                        mechfb_writeback_detail::mechfb_gas_delta_zero(&d_pack[k].delta);
+                    }
+                });
+        } else {
+            int n_nz = 0;
+            Kokkos::parallel_reduce("mechfb_dev_count_nz", Kokkos::RangePolicy<>(exec, 0, buf_len),
+                KOKKOS_LAMBDA(const int j, int &acc) {
+                    if (d_buf[j].N_injected > 0) { acc += 1; }
+                }, n_nz);
+            n_pack = n_nz;
+            if (n_pack > 0) {
+                if (!mechfb_dev_ensure_pack(n_pack)) {
+                    zero_full_recovery();
+                    return false;
+                }
+                MechFBIndexedDelta *d_pack = s_mechfb_pack_dev;
+                const int cap_pack = n_pack;
+                Kokkos::parallel_scan("mechfb_dev_scan_pack_and_zero", Kokkos::RangePolicy<>(exec, 0, buf_len),
+                    KOKKOS_LAMBDA(const int j, int &before, const bool final_pass) {
+                        const int take = (d_buf[j].N_injected > 0) ? 1 : 0;
+                        if (final_pass && take) {
+                            if (before < cap_pack) {
+                                d_pack[before].idx   = j;
+                                d_pack[before].delta = d_buf[j];
+                            }
+                            mechfb_writeback_detail::mechfb_gas_delta_zero(&d_buf[j]);
+                        }
+                        before += take;
+                    });
+            }
+        }
+        if (!mechfb_dev_zero_touched_hdr(d_tl.count, h_hdr)) {
+            zero_full_recovery();
+            return false;
+        }
+        if (n_pack > 0) {
+            host_out.resize((size_t)n_pack);
+            Kokkos::deep_copy(
+                exec,
+                Kokkos::View<MechFBIndexedDelta*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    host_out.data(), (size_t)n_pack),
+                Kokkos::View<const MechFBIndexedDelta*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    s_mechfb_pack_dev, (size_t)n_pack));
+        }
+        exec.fence("mechfb_dev_pack_d2h");
+        if (gizmo_gpu_check_last_error("mechfb_dev_pack_and_zero", n_pack, 0)) {
+            host_out.clear();
+            return false;
+        }
+        return true;
+    } catch (...) {
+        host_out.clear();
+        zero_full_recovery();
+        return false;
+    }
+}
+
+struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
+    const bool use_host_plane = mechfb_use_discrete_dev_plane();
+    const int n = (n_gas > 0) ? n_gas : 1;
+    const int headroom = ((n >> 3) > 8192) ? (n >> 3) : 8192;
+    int grow_n = (n <= INT_MAX - headroom) ? (n + headroom) : n;
+    if (All.MaxPartGas > n && grow_n > All.MaxPartGas) { grow_n = All.MaxPartGas; }
+    if (n > s_mechfb_gas_delta_cap || !s_mechfb_gas_delta || (s_mechfb_gas_delta_is_host != use_host_plane)) {
         if (s_mechfb_gas_delta) {
-            try { Kokkos::DefaultExecutionSpace().fence("mechfb_gas_delta_regrow"); } catch (...) {}
-            gizmo_gpu_free_shared(s_mechfb_gas_delta);
+            if (s_mechfb_gas_delta_is_host) {
+                delete[] s_mechfb_gas_delta;
+            } else {
+                try { Kokkos::DefaultExecutionSpace().fence("mechfb_gas_delta_regrow"); } catch (...) {}
+                gizmo_gpu_free_shared(s_mechfb_gas_delta);
+            }
             s_mechfb_gas_delta = nullptr;
             s_mechfb_gas_delta_cap = 0;
+            s_mechfb_gas_delta_is_host = false;
         }
         int alloc_n = grow_n;
         size_t want_bytes = (size_t) alloc_n * sizeof(struct MechFBGasDelta);
-        s_mechfb_gas_delta = (struct MechFBGasDelta *) gizmo_gpu_alloc_shared(want_bytes, "mechfb_gas_delta");
-        if (!s_mechfb_gas_delta && alloc_n > n) {
-            alloc_n = n;
-            want_bytes = (size_t) alloc_n * sizeof(struct MechFBGasDelta);
+        if (use_host_plane) {
+            s_mechfb_gas_delta = new (std::nothrow) struct MechFBGasDelta[(size_t) alloc_n];
+            if (!s_mechfb_gas_delta && alloc_n > n) {
+                alloc_n = n;
+                want_bytes = (size_t) alloc_n * sizeof(struct MechFBGasDelta);
+                s_mechfb_gas_delta = new (std::nothrow) struct MechFBGasDelta[(size_t) alloc_n];
+            }
+            s_mechfb_gas_delta_is_host = (s_mechfb_gas_delta != nullptr);
+        } else {
             s_mechfb_gas_delta = (struct MechFBGasDelta *) gizmo_gpu_alloc_shared(want_bytes, "mechfb_gas_delta");
+            if (!s_mechfb_gas_delta && alloc_n > n) {
+                alloc_n = n;
+                want_bytes = (size_t) alloc_n * sizeof(struct MechFBGasDelta);
+                s_mechfb_gas_delta = (struct MechFBGasDelta *) gizmo_gpu_alloc_shared(want_bytes, "mechfb_gas_delta");
+            }
+            s_mechfb_gas_delta_is_host = false;
         }
         if (!s_mechfb_gas_delta) {
             s_mechfb_gas_delta_cap = 0;
@@ -1027,10 +1821,6 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
             gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
             return nullptr;
         }
-        /* Zero freshly allocated SharedSpace on host OpenMP threads rather than
-         * from a GPU kernel: GPU first-touch of ~300 MiB hipMallocManaged triggers
-         * a ROCm HMM page-fault storm (~0.5-1.1 s per regrow), whereas host OpenMP
-         * zeroing populates pages locally in ~5-8 ms. */
         struct MechFBGasDelta *buf = s_mechfb_gas_delta;
 #ifdef _OPENMP
         const int zero_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) alloc_n);
@@ -1041,21 +1831,44 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
         }
         s_mechfb_gas_delta_cap = alloc_n;
     }
-    if (n > s_mechfb_home_touched.cap) {
+    if (n > s_mechfb_home_touched.cap || !s_mechfb_home_touched.indices || !s_mechfb_home_touched.count
+        || (s_mechfb_home_touched_is_host != use_host_plane)) {
         if (s_mechfb_home_touched.indices) {
-            try { Kokkos::DefaultExecutionSpace().fence("mechfb_home_touched_regrow"); } catch (...) {}
-            gizmo_gpu_free_shared(s_mechfb_home_touched.indices);
+            if (s_mechfb_home_touched_is_host) {
+                delete[] s_mechfb_home_touched.indices;
+            } else {
+                try { Kokkos::DefaultExecutionSpace().fence("mechfb_home_touched_regrow"); } catch (...) {}
+                gizmo_gpu_free_shared(s_mechfb_home_touched.indices);
+            }
             s_mechfb_home_touched.indices = nullptr;
             s_mechfb_home_touched.cap = 0;
         }
-        if (!s_mechfb_home_touched.count) {
-            s_mechfb_home_touched.count = (int *) gizmo_gpu_alloc_shared(2 * sizeof(int), "mechfb_home_touched_hdr");
+        if (s_mechfb_home_touched.count && s_mechfb_home_touched_is_host != use_host_plane) {
+            if (s_mechfb_home_touched_is_host) { delete[] s_mechfb_home_touched.count; }
+            else                               { gizmo_gpu_free_shared(s_mechfb_home_touched.count); }
+            s_mechfb_home_touched.count = nullptr;
         }
         int ht_alloc_n = grow_n;
-        s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) ht_alloc_n * sizeof(int), "mechfb_home_touched");
-        if (!s_mechfb_home_touched.indices && ht_alloc_n > n) {
-            ht_alloc_n = n;
+        if (use_host_plane) {
+            if (!s_mechfb_home_touched.count) {
+                s_mechfb_home_touched.count = new (std::nothrow) int[2];
+            }
+            s_mechfb_home_touched.indices = new (std::nothrow) int[(size_t) ht_alloc_n];
+            if (!s_mechfb_home_touched.indices && ht_alloc_n > n) {
+                ht_alloc_n = n;
+                s_mechfb_home_touched.indices = new (std::nothrow) int[(size_t) ht_alloc_n];
+            }
+            s_mechfb_home_touched_is_host = true;
+        } else {
+            if (!s_mechfb_home_touched.count) {
+                s_mechfb_home_touched.count = (int *) gizmo_gpu_alloc_shared(2 * sizeof(int), "mechfb_home_touched_hdr");
+            }
             s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) ht_alloc_n * sizeof(int), "mechfb_home_touched");
+            if (!s_mechfb_home_touched.indices && ht_alloc_n > n) {
+                ht_alloc_n = n;
+                s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) ht_alloc_n * sizeof(int), "mechfb_home_touched");
+            }
+            s_mechfb_home_touched_is_host = false;
         }
         s_mechfb_home_touched.cap = (s_mechfb_home_touched.indices && s_mechfb_home_touched.count) ? ht_alloc_n : 0;
     }
@@ -1096,15 +1909,53 @@ int mechfb_take_touched_local_gas(int **out_buf, int *out_count) {
 
 void mechfb_release_touched_tracker(void) {
     mechfb_writeback_detail::release_touched_flags();
+    if (s_mechfb_gas_delta_dev || s_mechfb_home_touched_dev.indices || s_mechfb_home_touched_dev.count
+        || s_mechfb_d_gas_iter_dev || s_mechfb_ghost_touched_dev.indices || s_mechfb_ghost_touched_dev.count
+        || s_mechfb_local_in_dev || s_mechfb_local_in_pin || s_mechfb_pack_dev || s_mechfb_hdr_pin) {
+        try { Kokkos::fence("mechfb_dev_plane_release"); } catch (...) {}
+        if (s_mechfb_gas_delta_dev) { gizmo_gpu_free_device_unfenced(s_mechfb_gas_delta_dev); s_mechfb_gas_delta_dev = nullptr; }
+        s_mechfb_gas_delta_dev_cap = 0;
+        if (s_mechfb_home_touched_dev.indices) { gizmo_gpu_free_device_unfenced(s_mechfb_home_touched_dev.indices); s_mechfb_home_touched_dev.indices = nullptr; }
+        if (s_mechfb_home_touched_dev.count)   { gizmo_gpu_free_device_unfenced(s_mechfb_home_touched_dev.count);   s_mechfb_home_touched_dev.count = nullptr; }
+        s_mechfb_home_touched_dev.cap = 0;
+        if (s_mechfb_d_gas_iter_dev) { gizmo_gpu_free_device_unfenced(s_mechfb_d_gas_iter_dev); s_mechfb_d_gas_iter_dev = nullptr; }
+        s_mechfb_d_gas_iter_dev_cap = 0;
+        if (s_mechfb_ghost_touched_dev.indices) { gizmo_gpu_free_device_unfenced(s_mechfb_ghost_touched_dev.indices); s_mechfb_ghost_touched_dev.indices = nullptr; }
+        if (s_mechfb_ghost_touched_dev.count)   { gizmo_gpu_free_device_unfenced(s_mechfb_ghost_touched_dev.count);   s_mechfb_ghost_touched_dev.count = nullptr; }
+        s_mechfb_ghost_touched_dev.cap = 0;
+        if (s_mechfb_local_in_dev) { gizmo_gpu_free_device_unfenced(s_mechfb_local_in_dev); s_mechfb_local_in_dev = nullptr; }
+        s_mechfb_local_in_dev_cap = 0;
+        if (s_mechfb_local_in_pin) {
+            gizmo_gpu_free_pinned_host(s_mechfb_local_in_pin);
+            gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)((size_t)s_mechfb_local_in_pin_cap * sizeof(MechFBLocalIn)));
+            s_mechfb_local_in_pin = nullptr;
+        }
+        s_mechfb_local_in_pin_cap = 0;
+        if (s_mechfb_pack_dev) { gizmo_gpu_free_device_unfenced(s_mechfb_pack_dev); s_mechfb_pack_dev = nullptr; }
+        s_mechfb_pack_dev_cap = 0;
+        if (s_mechfb_hdr_pin) {
+            gizmo_gpu_free_pinned_host(s_mechfb_hdr_pin);
+            gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)(4u * sizeof(int)));
+            s_mechfb_hdr_pin = nullptr;
+        }
+    }
+    s_mechfb_modea_dev_active         = false;
+    s_mechfb_modea_dev_num_local_gas  = 0;
+    s_mechfb_modea_dev_num_ghosts     = 0;
+    s_mechfb_modea_dev_ghosts_drained = false;
+
     if (s_mechfb_home_touched.indices) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.indices);
+        if (s_mechfb_home_touched_is_host) { delete[] s_mechfb_home_touched.indices; }
+        else { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.indices); }
         s_mechfb_home_touched.indices = nullptr;
     }
     if (s_mechfb_home_touched.count) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.count);
+        if (s_mechfb_home_touched_is_host) { delete[] s_mechfb_home_touched.count; }
+        else { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.count); }
         s_mechfb_home_touched.count = nullptr;
     }
     s_mechfb_home_touched.cap = 0;
+    s_mechfb_home_touched_is_host = false;
     if (s_mechfb_ghost_touched.indices) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_ghost_touched.indices);
         s_mechfb_ghost_touched.indices = nullptr;
@@ -1130,9 +1981,11 @@ void mechfb_release_touched_tracker(void) {
         s_mechfb_local_in_host_cap = 0;
     }
     if (s_mechfb_gas_delta) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_gas_delta);
+        if (s_mechfb_gas_delta_is_host) { delete[] s_mechfb_gas_delta; }
+        else { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_gas_delta); }
         s_mechfb_gas_delta = nullptr;
         s_mechfb_gas_delta_cap = 0;
+        s_mechfb_gas_delta_is_host = false;
     }
 }
 
@@ -1263,6 +2116,8 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
     const bool native = step_borrow_active_device(step_active);
     const int n_act = native ? step_active.count : (int) ActiveParticleList.size();
     if (n_act <= 0) {return 1;}  /* no active particle: nothing to clear or draw, the sums stay zero */
+    /* Discrete device-resident storage stays on device for n_act >= 1024; tiny-N steps
+     * (<1024) stay on the fast host scan to avoid ~20k launches / ~28k fences on quiet steps. */
     const bool allow_discrete = native
         && step_discrete_particle_storage()
         && n_act >= 1024
@@ -1371,6 +2226,8 @@ int mechfb_select_active_device(int **selected_out, int *num_selected_out,
     if (!native) {return 0;}
     const int n_act = step_active.count;
     if (n_act <= 0) {return 1;}
+    /* Discrete device-resident storage stays on device for n_act >= 1024; tiny-N steps
+     * (<1024) stay on the fast host scan to avoid ~20k launches / ~28k fences on quiet steps. */
     const bool allow_discrete = step_discrete_particle_storage()
         && n_act >= 1024
         && All.GPUParticleLoopOffloadMinCount != INT_MAX;
