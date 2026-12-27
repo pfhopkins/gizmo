@@ -3521,13 +3521,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(glob_cnts[0] > glob_cnts[1]) {continue;}
 #endif
         if(pm.has_gas) {
-#if defined(RADTRANSFER) || defined(COOL_DISK_BETA) || \
+#if defined(RADTRANSFER) || defined(COOL_DISK_BETA) || defined(TURB_DIFF_METALS) || \
     defined(KERNEL_CRK_FACES) || defined(HYDRO_REGULAR_GRID) || \
     defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || \
     defined(HYDRO_LLOYD_STEERING_CHI)
-            /* Core-flow gas pockets are declined when RADTRANSFER, COOL_DISK_BETA, or unsupported
-             * gas-hydro extensions are enabled (collisionless N-body pockets remain supported;
-             * the primary pocket handles FIRE-3 RT and beta cooling). */
+            /* Core-flow gas pockets are declined when RADTRANSFER, COOL_DISK_BETA, TURB_DIFF_METALS,
+             * or unsupported gas-hydro extensions are enabled (collisionless N-body pockets remain
+             * supported; the primary pocket handles FIRE-3 RT, beta cooling, and pairwise metal diffusion). */
             continue;
 #else
             ml_ss_mp::Stage41ConfigFlags cf_gas_s41 = ml_ss_mp::stage41_compile_flags();

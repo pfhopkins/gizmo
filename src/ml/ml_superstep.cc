@@ -4341,41 +4341,58 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
  *  5. Unified M1 (O(1) neural) & M2 (8-substep Strang DoCooling) cooling step
  * ============================================================================ */
 
-static void ss_mp_open_metal_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_id,
+static bool ss_mp_open_metal_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_id,
                                     uint64_t topo_epoch, int64_t ti_beg, int64_t ti_end)
 {
 #if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
-    if(!c || txn_id == 0ULL || ti_end <= ti_beg) {return;}
+    if(!c || txn_id == 0ULL || ti_end <= ti_beg) {return true;}
     if(c->mp_metal_open) {
         (void)c->mp_metal_ledger.rollback(c->mp_metal_win);
         c->mp_metal_open = 0;
     }
-    const size_t width = (size_t)NUM_METAL_SPECIES;
-    c->mp_metal_channels.resize(width);
-    for(size_t s = 0; s < width; s++) {
-        c->mp_metal_channels[s].id = (uint64_t)(s + 1u);
-        c->mp_metal_channels[s].energy_weight = 0.0;
+    int ok_loc = 1;
+    try {
+        const size_t width = (size_t)NUM_METAL_SPECIES;
+        c->mp_metal_channels.resize(width);
+        for(size_t s = 0; s < width; s++) {
+            c->mp_metal_channels[s].id = (uint64_t)(s + 1u);
+            c->mp_metal_channels[s].energy_weight = 0.0;
+        }
+        const size_t cap = std::max<size_t>(8192u, c->member_indices.size() * 8u);
+        c->mp_metal_entries.resize(cap);
+        c->mp_metal_values.resize(cap * width);
+        c->mp_metal_order.resize(cap);
+        c->mp_metal_win.region      = rid;
+        c->mp_metal_win.transaction = txn_id;
+        c->mp_metal_win.topology    = topo_epoch;
+        c->mp_metal_win.schema      = (uint64_t)(0x4D4554414C530000ULL | (uint64_t)width);
+        c->mp_metal_win.ticks       = {(ml_boundary::Tick)ti_beg, (ml_boundary::Tick)ti_end};
+        ml_boundary::Storage st{};
+        st.records         = c->mp_metal_entries.data();
+        st.record_capacity = cap;
+        st.values          = c->mp_metal_values.data();
+        st.value_capacity  = cap * width;
+        st.order           = c->mp_metal_order.data();
+        st.order_capacity  = cap;
+        c->mp_metal_seq = 0ULL;
+        c->mp_metal_open = c->mp_metal_ledger.begin(c->mp_metal_win, c->mp_metal_channels.data(), width, st) ? 1 : 0;
+        if(!c->mp_metal_open) {ok_loc = 0;}
+    } catch(...) {
+        ok_loc = 0;
     }
-    const size_t cap = std::max<size_t>(8192u, c->member_indices.size() * 8u);
-    c->mp_metal_entries.resize(cap);
-    c->mp_metal_values.resize(cap * width);
-    c->mp_metal_order.resize(cap);
-    c->mp_metal_win.region      = rid;
-    c->mp_metal_win.transaction = txn_id;
-    c->mp_metal_win.topology    = topo_epoch;
-    c->mp_metal_win.schema      = (uint64_t)(0x4D4554414C530000ULL | (uint64_t)width);
-    c->mp_metal_win.ticks       = {(ml_boundary::Tick)ti_beg, (ml_boundary::Tick)ti_end};
-    ml_boundary::Storage st{};
-    st.records         = c->mp_metal_entries.data();
-    st.record_capacity = cap;
-    st.values          = c->mp_metal_values.data();
-    st.value_capacity  = cap * width;
-    st.order           = c->mp_metal_order.data();
-    st.order_capacity  = cap;
-    c->mp_metal_seq = 0ULL;
-    c->mp_metal_open = c->mp_metal_ledger.begin(c->mp_metal_win, c->mp_metal_channels.data(), width, st) ? 1 : 0;
+    int ok_all = 0;
+    MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!ok_all) {
+        if(c->mp_metal_open) {
+            (void)c->mp_metal_ledger.rollback(c->mp_metal_win);
+            c->mp_metal_open = 0;
+        }
+        return false;
+    }
+    return true;
 #else
     (void)c; (void)rid; (void)txn_id; (void)topo_epoch; (void)ti_beg; (void)ti_end;
+    return true;
 #endif
 }
 
@@ -4430,96 +4447,152 @@ static void ss_mp_close_metal_ledger_replay(MlSsLiveCtx *c, int64_t ti_cutoff, b
 #endif
 }
 
-static void ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_id,
+static bool ss_mp_open_crosscut_pe_ledger(MlSsLiveCtx *c, int rid, uint64_t txn_id,
                                           uint64_t topo_epoch, int64_t ti_beg, int64_t ti_end)
 {
-    if(!c || !c->window_continuous_gas_cut) {return;}
+    if(!c || !c->window_continuous_gas_cut) {return true;}
     if(c->mp_pe_open) {
         (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
         c->mp_pe_open = 0;
     }
-    /* Gather all ranks' core member keys into a sorted shared/UVM table (0 bytes in P/CellP) */
-    const int n_loc = (int)c->member_keys.size();
-    std::vector<MlCrossCutKey> loc_k((size_t)n_loc);
-    for(int k = 0; k < n_loc; k++) {
-        loc_k[(size_t)k] = {c->member_keys[(size_t)k].id,
-                            c->member_keys[(size_t)k].id_child,
-                            c->member_keys[(size_t)k].id_gen};
-    }
+    /* Gather all ranks' core member keys into a sorted shared/UVM table (0 bytes in P/CellP)
+     * with collective allocation votes before EVERY collective call so single-rank OOM never strands peers! */
     int n_tasks = 1;
     MPI_Comm_size(MPI_COMM_WORLD, &n_tasks);
-    std::vector<int> rcnt((size_t)n_tasks, 0), rdsp((size_t)n_tasks, 0);
-    const int b_loc = n_loc * (int)sizeof(MlCrossCutKey);
-    MPI_Allgather(&b_loc, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
-    int b_tot = 0;
-    for(int r = 0; r < n_tasks; r++) {rdsp[(size_t)r] = b_tot; b_tot += rcnt[(size_t)r];}
-    const int n_tot = b_tot / (int)sizeof(MlCrossCutKey);
-    if(n_tot > 0) {
-        if(n_tot > c->cc_keys_cap) {
-            if(c->cc_keys_uvm) {gizmo_gpu_free_shared(c->cc_keys_uvm); c->cc_keys_uvm = nullptr; c->cc_keys_cap = 0;}
-            c->cc_keys_uvm = (MlCrossCutKey *)gizmo_gpu_alloc_shared((size_t)n_tot * sizeof(MlCrossCutKey), "ml_ss_cc_keys");
-            if(c->cc_keys_uvm) {c->cc_keys_cap = n_tot;}
-        }
-        if(!c->cc_pe_uvm) {
-            c->cc_pe_uvm = (double *)gizmo_gpu_alloc_shared(4u * sizeof(double), "ml_ss_cc_pe");
-        }
-#if defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
-        if(!c->cc_rad_uvm && N_RT_FREQ_BINS > 0) {
-            c->cc_rad_uvm = (double *)gizmo_gpu_alloc_shared((size_t)N_RT_FREQ_BINS * sizeof(double), "ml_ss_cc_rad");
-            if(c->cc_rad_uvm) {c->cc_rad_bins = N_RT_FREQ_BINS;}
-        }
-        if(c->cc_rad_uvm) {for(int b = 0; b < c->cc_rad_bins; b++) {c->cc_rad_uvm[b] = 0.0;}}
-        c->cc_rad_accum_tot.assign((size_t)std::max(0, N_RT_FREQ_BINS), 0.0);
-        c->cc_rad_glob.assign((size_t)std::max(0, N_RT_FREQ_BINS), 0.0);
-        c->open_erad_committed.assign((size_t)std::max(0, N_RT_FREQ_BINS), 0.0);
-        c->cc_rad_prepared = 0;
-#endif
-        if(c->cc_keys_uvm && c->cc_pe_uvm) {
-            MPI_Allgatherv(loc_k.empty() ? nullptr : loc_k.data(), b_loc, MPI_BYTE,
-                           c->cc_keys_uvm, rcnt.data(), rdsp.data(), MPI_BYTE, MPI_COMM_WORLD);
-            std::sort(c->cc_keys_uvm, c->cc_keys_uvm + n_tot,
-                      [](const MlCrossCutKey &a, const MlCrossCutKey &b) {
-                          if(a.id != b.id) {return a.id < b.id;}
-                          if(a.child != b.child) {return a.child < b.child;}
-                          return a.gen < b.gen;
-                      });
-            c->cc_keys_cnt = n_tot;
-            for(int q = 0; q < 4; q++) {c->cc_pe_uvm[q] = 0.0;}
+    std::vector<MlCrossCutKey> loc_k;
+    std::vector<int> rcnt, rdsp;
+    int b_loc = 0;
+    int p1_loc = 1;
+    try {
+        const size_t n_loc_u = c->member_keys.size();
+        if(n_loc_u > (size_t)(std::numeric_limits<int>::max() / (int)sizeof(MlCrossCutKey))) {
+            p1_loc = 0;
         } else {
-            c->cc_keys_cnt = 0;
+            loc_k.resize(n_loc_u);
+            for(size_t k = 0; k < n_loc_u; k++) {
+                loc_k[k] = {c->member_keys[k].id,
+                            c->member_keys[k].id_child,
+                            c->member_keys[k].id_gen};
+            }
+            rcnt.assign((size_t)n_tasks, 0);
+            rdsp.assign((size_t)n_tasks, 0);
+            b_loc = (int)(n_loc_u * sizeof(MlCrossCutKey));
         }
+    } catch(...) {
+        p1_loc = 0;
+    }
+    int p1_all = 0;
+    MPI_Allreduce(&p1_loc, &p1_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!p1_all) {c->cc_keys_cnt = 0; return false;}
+
+    MPI_Allgather(&b_loc, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int64_t b_tot64 = 0;
+    int p2_loc = 1;
+    for(int r = 0; r < n_tasks; r++) {
+        if(rcnt[(size_t)r] < 0 ||
+           b_tot64 > (int64_t)std::numeric_limits<int>::max() - (int64_t)rcnt[(size_t)r]) {
+            p2_loc = 0;
+            break;
+        }
+        rdsp[(size_t)r] = (int)b_tot64;
+        b_tot64 += (int64_t)rcnt[(size_t)r];
+    }
+    const int n_tot = p2_loc ? (int)(b_tot64 / (int64_t)sizeof(MlCrossCutKey)) : 0;
+    try {
+        if(p2_loc && n_tot > 0) {
+            if(n_tot > c->cc_keys_cap) {
+                if(c->cc_keys_uvm) {gizmo_gpu_free_shared(c->cc_keys_uvm); c->cc_keys_uvm = nullptr; c->cc_keys_cap = 0;}
+                c->cc_keys_uvm = (MlCrossCutKey *)gizmo_gpu_alloc_shared((size_t)n_tot * sizeof(MlCrossCutKey), "ml_ss_cc_keys");
+                if(c->cc_keys_uvm) {c->cc_keys_cap = n_tot;}
+            }
+            if(!c->cc_pe_uvm) {
+                c->cc_pe_uvm = (double *)gizmo_gpu_alloc_shared(4u * sizeof(double), "ml_ss_cc_pe");
+            }
+            if(!c->cc_keys_uvm || !c->cc_pe_uvm) {p2_loc = 0;}
+#if defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
+            if(p2_loc && N_RT_FREQ_BINS > 0) {
+                if(!c->cc_rad_uvm) {
+                    c->cc_rad_uvm = (double *)gizmo_gpu_alloc_shared((size_t)N_RT_FREQ_BINS * sizeof(double), "ml_ss_cc_rad");
+                    if(c->cc_rad_uvm) {c->cc_rad_bins = N_RT_FREQ_BINS;}
+                }
+                if(!c->cc_rad_uvm) {p2_loc = 0;}
+                else {for(int b = 0; b < c->cc_rad_bins; b++) {c->cc_rad_uvm[b] = 0.0;}}
+            }
+            if(p2_loc) {
+                c->cc_rad_accum_tot.assign((size_t)std::max(0, N_RT_FREQ_BINS), 0.0);
+                c->cc_rad_glob.assign((size_t)std::max(0, N_RT_FREQ_BINS), 0.0);
+                c->open_erad_committed.assign((size_t)std::max(0, N_RT_FREQ_BINS), 0.0);
+                c->cc_rad_prepared = 0;
+            }
+#endif
+        }
+    } catch(...) {
+        p2_loc = 0;
+    }
+    int p2_all = 0;
+    MPI_Allreduce(&p2_loc, &p2_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!p2_all) {c->cc_keys_cnt = 0; return false;}
+
+    if(n_tot > 0) {
+        MPI_Allgatherv(loc_k.empty() ? nullptr : loc_k.data(), b_loc, MPI_BYTE,
+                       c->cc_keys_uvm, rcnt.data(), rdsp.data(), MPI_BYTE, MPI_COMM_WORLD);
+        std::sort(c->cc_keys_uvm, c->cc_keys_uvm + n_tot,
+                  [](const MlCrossCutKey &a, const MlCrossCutKey &b) {
+                      if(a.id != b.id) {return a.id < b.id;}
+                      if(a.child != b.child) {return a.child < b.child;}
+                      return a.gen < b.gen;
+                  });
+        c->cc_keys_cnt = n_tot;
+        for(int q = 0; q < 4; q++) {c->cc_pe_uvm[q] = 0.0;}
     } else {
         c->cc_keys_cnt = 0;
     }
 
-    constexpr size_t width = 4u; /* dp_x, dp_y, dp_z, dE */
-    c->mp_pe_channels.resize(width);
-    for(size_t s = 0; s < width; s++) {
-        c->mp_pe_channels[s].id = (uint64_t)(s + 1u);
-        c->mp_pe_channels[s].energy_weight = (s == 3u) ? 1.0 : 0.0;
+    int p3_loc = 1;
+    try {
+        constexpr size_t width = 4u; /* dp_x, dp_y, dp_z, dE */
+        c->mp_pe_channels.resize(width);
+        for(size_t s = 0; s < width; s++) {
+            c->mp_pe_channels[s].id = (uint64_t)(s + 1u);
+            c->mp_pe_channels[s].energy_weight = (s == 3u) ? 1.0 : 0.0;
+        }
+        const size_t cap = 4096u;
+        c->mp_pe_entries.resize(cap);
+        c->mp_pe_values.resize(cap * width);
+        c->mp_pe_order.resize(cap);
+        c->mp_pe_win.region      = rid;
+        c->mp_pe_win.transaction = txn_id;
+        c->mp_pe_win.topology    = topo_epoch;
+        c->mp_pe_win.schema      = 0x485944524F504504ULL;
+        c->mp_pe_win.ticks       = {(ml_boundary::Tick)std::max<int64_t>(0, ti_beg),
+                                    (ml_boundary::Tick)std::max<int64_t>(ti_beg + 1, ti_end)};
+        ml_boundary::Storage st{};
+        st.records         = c->mp_pe_entries.data();
+        st.record_capacity = cap;
+        st.values          = c->mp_pe_values.data();
+        st.value_capacity  = cap * width;
+        st.order           = c->mp_pe_order.data();
+        st.order_capacity  = cap;
+        c->mp_pe_seq      = 0ULL;
+        c->mp_pe_prepared = 0;
+        c->rec_pe_valid   = 0;
+        for(int q = 0; q < 4; q++) {c->rec_pe_loc[q] = 0.0;}
+        c->mp_pe_open = c->mp_pe_ledger.begin(c->mp_pe_win, c->mp_pe_channels.data(), width, st) ? 1 : 0;
+        if(!c->mp_pe_open) {p3_loc = 0;}
+    } catch(...) {
+        p3_loc = 0;
     }
-    const size_t cap = 4096u;
-    c->mp_pe_entries.resize(cap);
-    c->mp_pe_values.resize(cap * width);
-    c->mp_pe_order.resize(cap);
-    c->mp_pe_win.region      = rid;
-    c->mp_pe_win.transaction = txn_id;
-    c->mp_pe_win.topology    = topo_epoch;
-    c->mp_pe_win.schema      = 0x485944524F504504ULL;
-    c->mp_pe_win.ticks       = {(ml_boundary::Tick)std::max<int64_t>(0, ti_beg),
-                                (ml_boundary::Tick)std::max<int64_t>(ti_beg + 1, ti_end)};
-    ml_boundary::Storage st{};
-    st.records         = c->mp_pe_entries.data();
-    st.record_capacity = cap;
-    st.values          = c->mp_pe_values.data();
-    st.value_capacity  = cap * width;
-    st.order           = c->mp_pe_order.data();
-    st.order_capacity  = cap;
-    c->mp_pe_seq      = 0ULL;
-    c->mp_pe_prepared = 0;
-    c->rec_pe_valid   = 0;
-    for(int q = 0; q < 4; q++) {c->rec_pe_loc[q] = 0.0;}
-    c->mp_pe_open = c->mp_pe_ledger.begin(c->mp_pe_win, c->mp_pe_channels.data(), width, st) ? 1 : 0;
+    int p3_all = 0;
+    MPI_Allreduce(&p3_loc, &p3_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!p3_all) {
+        if(c->mp_pe_open) {
+            (void)c->mp_pe_ledger.rollback(c->mp_pe_win);
+            c->mp_pe_open = 0;
+        }
+        c->cc_keys_cnt = 0;
+        return false;
+    }
+    return true;
 }
 
 static void ss_mp_sum_crosscut_pe_ledger(MlSsLiveCtx *c, int64_t ti_cutoff, double dp_out[3], double &dE_out)
@@ -6723,18 +6796,30 @@ void ml_superstep_intercept_core_wakeups(void)
     MPI_Allreduce(&loc_core_wk, &glob_core_wk, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     if(!glob_core_wk) {return;}
 
-    /* Stage recovery cohort copy BEFORE clearing live wakeup flags so OOM stops cleanly intact! */
+    /* Stage recovery cohort keys, NumPart mask, and wakeup replay map BEFORE clearing live wakeup
+     * flags so ANY allocation failure takes a collective controlled stop with original flags intact! */
     std::vector<MlParticleKey> wk_cohort;
+    std::vector<uint8_t> wk_cohort_mask;
+    std::unordered_map<MlParticleKey, int, MlParticleKeyHash> wmap;
     int coh_loc = 1;
     try {
         wk_cohort = g_ss_ctx.member_keys;
+        std::sort(wk_cohort.begin(), wk_cohort.end(), ml_ss_key_less);
+        wk_cohort_mask.assign((size_t)std::max(0, NumPart), 0u);
+        if(!woken_local.empty()) {
+            wmap.reserve(woken_local.size() * 2u + 8u);
+            for(const WokenMember &wm : woken_local) {
+                auto it = wmap.find(wm.key);
+                if(it == wmap.end() || wm.flag > it->second) {wmap[wm.key] = wm.flag;}
+            }
+        }
     } catch(...) {
         coh_loc = 0;
     }
     int coh_all = 0;
     MPI_Allreduce(&coh_loc, &coh_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!coh_all) {
-        gizmo_request_controlled_stop(7894, "ml_superstep: allocation failed staging wakeup recovery cohort",
+        gizmo_request_controlled_stop(7894, "ml_superstep: allocation failed staging wakeup recovery buffers",
                                       __FILE__, __LINE__, __FUNCTION__);
         gizmo_exit_bad_stop_if_requested("ml_superstep:wk_coh_alloc");
         endrun(7894);
@@ -6778,7 +6863,21 @@ void ml_superstep_intercept_core_wakeups(void)
         gizmo_exit_bad_stop_if_requested("ml_superstep:wk_recovery");
         return;
     }
-    ss_arm_recovery_cohort(&g_ss_ctx, wk_cohort);
+    /* Install pre-staged recovery cohort keys & mask with ZERO allocations after rollback! */
+    g_ss_ctx.recovery_cohort_keys.swap(wk_cohort);
+    g_ss_ctx.recovery_cohort_mask.swap(wk_cohort_mask);
+    std::fill(g_ss_ctx.recovery_cohort_mask.begin(), g_ss_ctx.recovery_cohort_mask.end(), 0u);
+    g_ss_ctx.recovery_cohort_active = 1;
+    {
+        const int n_lim = std::min(NumPart, (int)g_ss_ctx.recovery_cohort_mask.size());
+        for(int i = 0; i < n_lim; i++) {
+            const MlParticleKey ki = make_particle_key(i);
+            if(std::binary_search(g_ss_ctx.recovery_cohort_keys.begin(),
+                                  g_ss_ctx.recovery_cohort_keys.end(), ki, ml_ss_key_less)) {
+                g_ss_ctx.recovery_cohort_mask[(size_t)i] = 1u;
+            }
+        }
+    }
     if(was_gas_wk && g_ss_ctx.rec_dt_el > 0.0) {
         if(!ss_project_recovered_state_collective(was_mb_wk)) {
             gizmo_request_controlled_stop(7897, "ml_superstep: wakeup recovery conservation projection failed",
@@ -6789,15 +6888,8 @@ void ml_superstep_intercept_core_wakeups(void)
         }
     }
     ml_superstep_clear_closing_suppression();
-    /* Restore native wakeup flags on the now-native recovered members so process_wake_ups()
-     * shortens their bins natively according to the waking neighbor's exact bin! */
-    if(!woken_local.empty()) {
-        std::unordered_map<MlParticleKey, int, MlParticleKeyHash> wmap;
-        wmap.reserve(woken_local.size() * 2u + 8u);
-        for(const WokenMember &wm : woken_local) {
-            auto it = wmap.find(wm.key);
-            if(it == wmap.end() || wm.flag > it->second) {wmap[wm.key] = wm.flag;}
-        }
+    /* Restore native wakeup flags from the pre-staged lookup map (zero post-clear allocations!) */
+    if(!wmap.empty()) {
         for(int i = 0; i < NumPart; i++) {
             auto it = wmap.find(make_particle_key(i));
             if(it != wmap.end()) {
@@ -9835,6 +9927,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                              "ml_superstep: fatal recovery in t0 pre-open mask staging");
         return;
     }
+    const int64_t cand_ti_beg = (int64_t)All.Ti_Current;
+    const int64_t cand_ti_end = (int64_t)(All.Ti_Current + ti_step_cut);
+    if(g_ss_ctx.window_has_gas) {
+        if(!ss_mp_open_metal_ledger(&g_ss_ctx, rid, txn_id, topo_ep, cand_ti_beg, cand_ti_end) ||
+           !ss_mp_open_crosscut_pe_ledger(&g_ss_ctx, rid, txn_id, topo_ep, cand_ti_beg, cand_ti_end)) {
+            rollback_pre_open_t0("ml_superstep:pre_open_ledger_alloc",
+                                 "ml_superstep: fatal recovery in t0 pre-open ledger staging");
+            return;
+        }
+    }
 
     g_ss_ctx.window_open           = 1;
     ml_ss_mp_coord::cf_invalidate_shadows_overlapping_keys(g_ss_ctx.member_keys);
@@ -9846,15 +9948,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     g_ss_ctx.e2_commit_point_of_no_return = 0;
     g_ss_ctx.open_txn_id   = txn_id;
     g_ss_ctx.pending_b_cut = b_cut;
-    g_ss_ctx.open_ti_beg   = (int64_t)All.Ti_Current;
-    g_ss_ctx.open_ti_end   = (int64_t)(All.Ti_Current + ti_step_cut);
+    g_ss_ctx.open_ti_beg   = cand_ti_beg;
+    g_ss_ctx.open_ti_end   = cand_ti_end;
     g_ss_ctx.open_dt_phys  = dt_phys;
-    if(g_ss_ctx.window_has_gas) {
-        ss_mp_open_metal_ledger(&g_ss_ctx, rid, txn_id, topo_ep,
-                                g_ss_ctx.open_ti_beg, g_ss_ctx.open_ti_end);
-        ss_mp_open_crosscut_pe_ledger(&g_ss_ctx, rid, txn_id, topo_ep,
-                                      g_ss_ctx.open_ti_beg, g_ss_ctx.open_ti_end);
-    }
     for(int d = 0; d < 3; d++) {g_ss_ctx.open_cert_center[d] = x_com[d];}
     /* Precompute fixed-origin X_0 multi-drift member support envelope ONCE at window open (O(M_local))
      * using v14's provable aggregate multi-drift bound AND exact per-drift clamp components (P0-6)! */
