@@ -4539,6 +4539,55 @@ static constexpr int GRAV_PBFS_PEND_SF_CAP  = 64;
 static constexpr int GRAV_PBFS_SPLIT_MAX_SLOTS = 128;
 static constexpr int GRAV_PBFS_SPLIT_MAX_CANDS = 64;
 static constexpr int GRAV_PBFS_SPLIT_MAX_PREFIX_TILES = 6;
+static constexpr int GRAV_PBFS_WS_POOL_CAP       = 16384;
+static constexpr int GRAV_PBFS_WS_DONATE_MIN     = 32;
+static constexpr int GRAV_PBFS_WS_DONATE_MAX     = 64;
+static constexpr int GRAV_PBFS_WS_STEAL_MAX      = 64;
+static constexpr int GRAV_PBFS_WS_BACKLOG_CAP    = 512;
+static constexpr int GRAV_PBFS_WS_MAX_IDLE_POLLS = 16384;
+
+/* Two-cacheline per-particle work-stealing metadata: tail/head live on line 0,
+ * idle_state/failed live on line 1 to prevent false sharing during idle polling.
+ * idle_state packs live waiters in [0..15] and permanently retired WGs in [16..31]. */
+struct alignas(64) gpu_grav_pbfs_ws_meta_t {
+    int tail;
+    int head;
+    int _pad0[14];
+    alignas(64) int idle_state;
+    int failed;
+    int _pad1[14];
+};
+static_assert(sizeof(gpu_grav_pbfs_ws_meta_t) == 128, "gpu_grav_pbfs_ws_meta_t must span two 64-byte cachelines");
+
+KOKKOS_INLINE_FUNCTION static int grav_pbfs_ws_load_relaxed(const int *ptr)
+{
+    return Kokkos::atomic_load(const_cast<int *>(ptr));
+}
+KOKKOS_INLINE_FUNCTION static int grav_pbfs_ws_load_acquire(const int *ptr)
+{
+    const int v = Kokkos::atomic_load(const_cast<int *>(ptr));
+    Kokkos::memory_fence();
+    return v;
+}
+KOKKOS_INLINE_FUNCTION static void grav_pbfs_ws_store_release(int *ptr, int val)
+{
+    Kokkos::memory_fence();
+    Kokkos::atomic_store(ptr, val);
+}
+KOKKOS_INLINE_FUNCTION static int grav_pbfs_ws_fetch_add_acqrel(int *ptr, int val)
+{
+    Kokkos::memory_fence();
+    const int old = Kokkos::atomic_fetch_add(ptr, val);
+    Kokkos::memory_fence();
+    return old;
+}
+KOKKOS_INLINE_FUNCTION static int grav_pbfs_ws_cas_acqrel(int *ptr, int expected, int desired)
+{
+    Kokkos::memory_fence();
+    const int old = Kokkos::atomic_compare_exchange(ptr, expected, desired);
+    Kokkos::memory_fence();
+    return old;
+}
 
 struct gpu_grav_pbfs_split_slot_t {
     gpu_grav_member_sums_t sums;
@@ -4554,16 +4603,22 @@ struct gpu_grav_pbfs_split_slot_t {
 
 static gpu_grav_pbfs_split_slot_t *g_pbfs_split_slots  = nullptr;
 static int                        *g_pbfs_split_arrive = nullptr;
+static int                        *g_pbfs_ws_pool      = nullptr;
+static gpu_grav_pbfs_ws_meta_t    *g_pbfs_ws_meta      = nullptr;
 static bool                        g_pbfs_split_arrive_dirty = false;
+static bool                        g_pbfs_ws_dirty           = false;
 
 static void gpu_grav_pbfs_split_release(void)
 {
-    if(g_pbfs_split_slots || g_pbfs_split_arrive) {
+    if(g_pbfs_split_slots || g_pbfs_split_arrive || g_pbfs_ws_pool || g_pbfs_ws_meta) {
         Kokkos::fence("grav_pbfs_split_release");
         if(g_pbfs_split_slots)  {gizmo_gpu_free_device_unfenced(g_pbfs_split_slots);  g_pbfs_split_slots = nullptr;}
         if(g_pbfs_split_arrive) {gizmo_gpu_free_device_unfenced(g_pbfs_split_arrive); g_pbfs_split_arrive = nullptr;}
+        if(g_pbfs_ws_pool)      {gizmo_gpu_free_device_unfenced(g_pbfs_ws_pool);      g_pbfs_ws_pool = nullptr;}
+        if(g_pbfs_ws_meta)      {gizmo_gpu_free_device_unfenced(g_pbfs_ws_meta);      g_pbfs_ws_meta = nullptr;}
     }
     g_pbfs_split_arrive_dirty = false;
+    g_pbfs_ws_dirty = false;
 }
 
 static int gpu_grav_pbfs_device_mp_count(void)
@@ -4626,6 +4681,41 @@ static bool gpu_grav_pbfs_split_ensure(void)
     return true;
 }
 
+static bool gpu_grav_pbfs_ws_ensure(void)
+{
+    if(!g_pbfs_ws_pool || !g_pbfs_ws_meta) {
+        const size_t pool_bytes = (size_t) GRAV_PBFS_SPLIT_MAX_CANDS * (size_t) GRAV_PBFS_WS_POOL_CAP * sizeof(int);
+        const size_t meta_bytes = (size_t) GRAV_PBFS_SPLIT_MAX_CANDS * sizeof(gpu_grav_pbfs_ws_meta_t);
+        if(!gizmo_device_has_room(pool_bytes + meta_bytes, 0.25)) {return false;}
+        if(!g_pbfs_ws_pool) {
+            g_pbfs_ws_pool = (int *) gizmo_gpu_alloc_device(pool_bytes, "grav_pbfs_ws_pool");
+            if(!g_pbfs_ws_pool) {return false;}
+            g_pbfs_ws_dirty = true;
+        }
+        if(!g_pbfs_ws_meta) {
+            g_pbfs_ws_meta = (gpu_grav_pbfs_ws_meta_t *) gizmo_gpu_alloc_device(meta_bytes, "grav_pbfs_ws_meta");
+            if(!g_pbfs_ws_meta) {return false;}
+            g_pbfs_ws_dirty = true;
+        }
+    }
+    if(g_pbfs_ws_dirty) {
+        try {
+            const Kokkos::DefaultExecutionSpace exec;
+            const size_t pool_n = (size_t) GRAV_PBFS_SPLIT_MAX_CANDS * (size_t) GRAV_PBFS_WS_POOL_CAP;
+            using PoolView = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
+            using MetaByteView = Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
+            Kokkos::deep_copy(exec, PoolView(g_pbfs_ws_pool, pool_n), -1);
+            Kokkos::deep_copy(exec, MetaByteView((unsigned char *) g_pbfs_ws_meta,
+                                                 (size_t) GRAV_PBFS_SPLIT_MAX_CANDS * sizeof(gpu_grav_pbfs_ws_meta_t)),
+                              (unsigned char) 0);
+        } catch(const std::exception &) {
+            return false;
+        }
+        g_pbfs_ws_dirty = false;
+    }
+    return true;
+}
+
 enum {
     GRAV_PBFS_CTR_FAIL = 0,
     GRAV_PBFS_CTR_FAIL_REASON,
@@ -4639,10 +4729,10 @@ enum {
 };
 
 struct gpu_grav_pbfs_scratch_plan_t {
-    size_t stack, rec, scan_rec, scan_nxt, ctr, pend_sf, m_in, bytes;
+    size_t stack, rec, scan_rec, scan_nxt, ctr, pend_sf, m_in, ws_bcast, bytes;
 };
 
-template <int TeamSize>
+template <int TeamSize, bool UseWs = false>
 static constexpr gpu_grav_pbfs_scratch_plan_t gpu_grav_pbfs_scratch_plan(void)
 {
     static_assert(TeamSize >= 64 && (TeamSize % 64) == 0 && TeamSize <= 256,
@@ -4659,14 +4749,25 @@ static constexpr gpu_grav_pbfs_scratch_plan_t gpu_grav_pbfs_scratch_plan(void)
     p.pend_sf  = layout.take((size_t) GRAV_PBFS_PEND_SF_CAP * sizeof(int), alignof(int));
     p.m_in     = layout.take(sizeof(gpu_grav_member_inputs_t), alignof(gpu_grav_member_inputs_t));
     const size_t fold_bytes = 32ULL * sizeof(gpu_grav_member_sums_t);
-    p.bytes = (layout.bytes > fold_bytes) ? layout.bytes : fold_bytes;
+    size_t base_bytes = (layout.bytes > fold_bytes) ? layout.bytes : fold_bytes;
+    if constexpr (UseWs) {
+        /* Placed past both layout.bytes and fold_bytes so ws_bcast[0..3] never overlaps
+         * partials[0..31], m_in, or CPU scan_nxt across the entire walk and final fold. */
+        base_bytes = (base_bytes + alignof(int) - 1) & ~(alignof(int) - 1);
+        p.ws_bcast = base_bytes;
+        base_bytes += 4ULL * sizeof(int);
+    } else {
+        p.ws_bcast = 0;
+    }
+    p.bytes = base_bytes;
     return p;
 }
 
 template <int TeamSize, bool MultiWg = false, bool IsS3 = false>
 struct GpuGravPbfsWalk {
     using TeamMember = Kokkos::TeamPolicy<>::member_type;
-    static constexpr gpu_grav_pbfs_scratch_plan_t plan = gpu_grav_pbfs_scratch_plan<TeamSize>();
+    static constexpr bool kUseWs = (MultiWg && TeamSize == 256);
+    static constexpr gpu_grav_pbfs_scratch_plan_t plan = gpu_grav_pbfs_scratch_plan<TeamSize, kUseWs>();
     enum : size_t {
         kPlanBytes   = plan.bytes,
         kPlanStack   = plan.stack,
@@ -4675,7 +4776,8 @@ struct GpuGravPbfsWalk {
         kPlanScanNxt = plan.scan_nxt,
         kPlanCtr     = plan.ctr,
         kPlanPendSf  = plan.pend_sf,
-        kPlanMIn     = plan.m_in
+        kPlanMIn     = plan.m_in,
+        kPlanWsBcast = plan.ws_bcast
     };
 
     gpu_grav_walk_ctx_t ctx;
@@ -4689,6 +4791,8 @@ struct GpuGravPbfsWalk {
     int split_k;
     gpu_grav_pbfs_split_slot_t *d_split_slots;
     int *d_split_arrive;
+    int *d_ws_pool = nullptr;
+    gpu_grav_pbfs_ws_meta_t *d_ws_meta = nullptr;
 #ifdef GIZMO_GRAV_S3_LEASE_ENABLED
     const GravS3TargetIn *s3_targets = nullptr;
     GravS3ResultOut *s3_results = nullptr;
@@ -4738,6 +4842,7 @@ struct GpuGravPbfsWalk {
         int *ctr      = (int *) (scratch + kPlanCtr);
         int *pend_sf  = (int *) (scratch + kPlanPendSf);
         gpu_grav_member_inputs_t *m_in = (gpu_grav_member_inputs_t *) (scratch + kPlanMIn);
+        int *ws_bcast = kUseWs ? (int *) (scratch + kPlanWsBcast) : nullptr;
 
         if(t == 0) {
 #ifdef GIZMO_GRAV_S3_LEASE_ENABLED
@@ -4805,6 +4910,7 @@ struct GpuGravPbfsWalk {
          *   ZERO capacity overflows (`nocont == 0`).
          * - Wavefront-butterfly prefix scan + ballot reduces normal tiles from 20 -> 2 team barriers.
          * - Keeps evaluate_record() at a single call site (0 VGPR spills on gfx90a). */
+        int bot = 0;
         int top = 1;
         int rec_n = 0;
         int failed = 0;
@@ -4818,34 +4924,180 @@ struct GpuGravPbfsWalk {
             : 0;
         int my_action = 0, my_no = -1, my_next = -1, my_sib = -1;
         int rec_off = 0, nxt_off = 0, tile_rec_tot = 0, tile_nxt_tot = 0;
+        int ws_donate_advisory = 0;
+        int *const ws_pool = kUseWs && d_ws_pool ? (d_ws_pool + (size_t) p * (size_t) GRAV_PBFS_WS_POOL_CAP) : nullptr;
+        gpu_grav_pbfs_ws_meta_t *const ws_meta = kUseWs && d_ws_meta ? (d_ws_meta + p) : nullptr;
+        const bool ws_active = kUseWs && (ws_pool != nullptr) && (ws_meta != nullptr);
 
         while(!failed) {
             bool do_flush_now = false;
             bool done_after_flush = false;
 
             if(!write_pending) {
-                if(top == 0) {
-                    if(rec_n > 0) {
-                        do_flush_now = true;
-                        done_after_flush = true;
-                    } else {
+                if constexpr (kUseWs) {
+                    if(ws_active && split_done && top == bot) {
+                        bot = 0;
+                        top = 0;
+                        /* Step A: try an immediate steal while still holding a working token. */
+                        if(t == 0) {
+                            int st_pos = 0, st_cnt = 0;
+                            if(grav_pbfs_ws_load_acquire(&ws_meta->failed) != 0) {
+                                st_cnt = -1;
+                            } else {
+                                const int t1 = grav_pbfs_ws_load_acquire(&ws_meta->tail);
+                                const int h1 = grav_pbfs_ws_load_acquire(&ws_meta->head);
+                                if(h1 < t1) {
+                                    const int avail = t1 - h1;
+                                    int want = avail / split_k;
+                                    if(want < 1) {want = 1;}
+                                    if(want > GRAV_PBFS_WS_STEAL_MAX) {want = GRAV_PBFS_WS_STEAL_MAX;}
+                                    if(want > avail) {want = avail;}
+                                    if(grav_pbfs_ws_cas_acqrel(&ws_meta->head, h1, h1 + want) == h1) {
+                                        st_pos = h1;
+                                        st_cnt = want;
+                                    }
+                                }
+                            }
+                            ws_bcast[1] = st_pos;
+                            ws_bcast[2] = st_cnt;
+                        }
+                        team.team_barrier();
+                        const int st_cnt = ws_bcast[2];
+                        if(st_cnt < 0) {
+                            /* A peer WG already latched a walk failure; abort cleanly without altering first_reason. */
+                            break;
+                        } else if(st_cnt > 0) {
+                            const int st_pos = ws_bcast[1];
+                            if(t < st_cnt) {
+                                int nd;
+                                do {nd = Kokkos::atomic_load(&ws_pool[st_pos + t]);} while(nd < 0);
+                                stack[t] = nd;
+                            }
+                            bot = 0;
+                            top = st_cnt;
+                            team.team_barrier();
+                        } else if(rec_n > 0) {
+                            /* Flush accumulated records before entering idle wait. */
+                            do_flush_now = true;
+                            done_after_flush = false;
+                        } else {
+                            /* Step B: pool appears empty and rec_n == 0; enter idle wait until steal, quiescence, or safety exit. */
+                            if(t == 0) {
+                                grav_pbfs_ws_fetch_add_acqrel(&ws_meta->idle_state, 1);
+                                int last_tail = grav_pbfs_ws_load_acquire(&ws_meta->tail);
+                                int idle_polls = 0;
+                                int got_pos = 0, got_cnt = 0;
+                                unsigned int backoff_rng = (unsigned int)(lr * 2654435761u + 1u);
+                                while(true) {
+                                    if(grav_pbfs_ws_load_acquire(&ws_meta->failed) != 0) {
+                                        got_cnt = -1;
+                                        break;
+                                    }
+                                    const int t1 = grav_pbfs_ws_load_acquire(&ws_meta->tail);
+                                    const int h1 = grav_pbfs_ws_load_acquire(&ws_meta->head);
+                                    if(t1 != last_tail) {
+                                        last_tail = t1;
+                                        idle_polls = 0;
+                                    }
+                                    if(h1 < t1) {
+                                        /* Reacquire working token BEFORE claiming head so no observer sees quiescence while we claim. */
+                                        grav_pbfs_ws_fetch_add_acqrel(&ws_meta->idle_state, -1);
+                                        const int avail = t1 - h1;
+                                        int want = avail / split_k;
+                                        if(want < 1) {want = 1;}
+                                        if(want > GRAV_PBFS_WS_STEAL_MAX) {want = GRAV_PBFS_WS_STEAL_MAX;}
+                                        if(want > avail) {want = avail;}
+                                        if(grav_pbfs_ws_cas_acqrel(&ws_meta->head, h1, h1 + want) == h1) {
+                                            got_pos = h1;
+                                            got_cnt = want;
+                                            break;
+                                        }
+                                        grav_pbfs_ws_fetch_add_acqrel(&ws_meta->idle_state, 1);
+                                        continue;
+                                    }
+                                    const int st = grav_pbfs_ws_load_acquire(&ws_meta->idle_state);
+                                    const int quiesc = (st & 0xFFFF) + (st >> 16);
+                                    if(quiesc >= split_k) {
+                                        const int t2 = grav_pbfs_ws_load_acquire(&ws_meta->tail);
+                                        if(t2 == t1) {
+                                            got_cnt = -1;
+                                            break;
+                                        }
+                                    }
+                                    if(++idle_polls >= GRAV_PBFS_WS_MAX_IDLE_POLLS) {
+                                        /* Atomically move from live waiter to permanently retired so working peers stop donating for us. */
+                                        grav_pbfs_ws_fetch_add_acqrel(&ws_meta->idle_state, (1 << 16) - 1);
+                                        got_cnt = -1;
+                                        break;
+                                    }
+                                    /* Short portable arithmetic backoff to avoid hammering the L2 cacheline. */
+                                    for(int b = 0; b < 32; ++b) {backoff_rng = backoff_rng * 1664525u + 1013904223u;}
+                                    if(backoff_rng == 0xFFFFFFFFu && idle_polls < 0) {got_pos ^= 1;}
+                                }
+                                ws_bcast[1] = got_pos;
+                                ws_bcast[2] = got_cnt;
+                            }
+                            team.team_barrier();
+                            const int got_cnt = ws_bcast[2];
+                            if(got_cnt < 0) {
+                                break;
+                            }
+                            const int got_pos = ws_bcast[1];
+                            if(t < got_cnt) {
+                                int nd;
+                                do {nd = Kokkos::atomic_load(&ws_pool[got_pos + t]);} while(nd < 0);
+                                stack[t] = nd;
+                            }
+                            bot = 0;
+                            top = got_cnt;
+                            team.team_barrier();
+                        }
+                    }
+                }
+                if(!do_flush_now) {
+                    const int live_chk = kUseWs ? (top - bot) : top;
+                    if(live_chk == 0) {
+                        if(rec_n > 0) {
+                            do_flush_now = true;
+                            done_after_flush = true;
+                        } else {
+                            break;
+                        }
+                    } else if(++iters > GRAV_PBFS_MAX_ITERS) {
+                        if(t == 0) {latch_fail(ctr, GRAV_PACKET_FAIL_NO_CONTINUATION, /*broken=*/1);}
+                        failed = 1;
                         break;
                     }
-                } else if(++iters > GRAV_PBFS_MAX_ITERS) {
-                    if(t == 0) {latch_fail(ctr, GRAV_PACKET_FAIL_NO_CONTINUATION, /*broken=*/1);}
-                    failed = 1;
-                    break;
                 }
 
                 if(!do_flush_now) {
                     /* Reserve 7*DFS_RESERVE slots exclusively for 1-wide DFS descent so wide
                      * expansions never starve deep cores; clamp pop width smoothly in [1, TeamSize]. */
+                    const int live_avail = kUseWs ? (top - bot) : top;
                     const int free_for_wide = GRAV_PBFS_SCAP - top - 7 * GRAV_PBFS_DFS_RESERVE;
                     int pop_limit = (free_for_wide > 0) ? (free_for_wide / 7) : 1;
                     if(pop_limit < 1) {pop_limit = 1;}
                     if(pop_limit > TeamSize) {pop_limit = TeamSize;}
-                    n_pop = (top < pop_limit) ? top : pop_limit;
+                    n_pop = (live_avail < pop_limit) ? live_avail : pop_limit;
                     const int pop_base = top - n_pop;
+                    if constexpr (kUseWs) {
+                        /* Advisory donation check piggybacked onto the scan barrier below (zero extra barrier). */
+                        if(t == 0) {
+                            int adv = 0;
+                            if(ws_active && split_done && (iters & 1) == 0) {
+                                const int st = grav_pbfs_ws_load_relaxed(&ws_meta->idle_state);
+                                const int waiters = st & 0xFFFF;
+                                if(waiters > 0) {
+                                    const int cur_t = grav_pbfs_ws_load_relaxed(&ws_meta->tail);
+                                    const int cur_h = grav_pbfs_ws_load_relaxed(&ws_meta->head);
+                                    const int lim = (waiters * GRAV_PBFS_WS_DONATE_MAX < GRAV_PBFS_WS_BACKLOG_CAP)
+                                        ? (waiters * GRAV_PBFS_WS_DONATE_MAX) : GRAV_PBFS_WS_BACKLOG_CAP;
+                                    if((cur_t - cur_h) < lim && cur_t < GRAV_PBFS_WS_POOL_CAP) {adv = 1;}
+                                }
+                            }
+                            ws_bcast[0] = adv;
+                        }
+                    }
 
                     int my_rec = 0, my_nxt = 0;
                     int my_fail = 0;
@@ -5047,6 +5299,7 @@ struct GpuGravPbfsWalk {
 
                     /* Uniform capacity gate BEFORE writing anything to stack[] or rec[].
                      * All lanes evaluate identical registers (top, n_pop, tile_*_tot). */
+                    if constexpr (kUseWs) {ws_donate_advisory = ws_bcast[0];}
                     if((top - n_pop) + tile_nxt_tot > GRAV_PBFS_SCAP || tile_rec_tot > GRAV_PBFS_RCAP) {
                         if(t == 0) {latch_fail(ctr, GRAV_PACKET_FAIL_NO_CONTINUATION);}
                         failed = 1;
@@ -5112,6 +5365,65 @@ struct GpuGravPbfsWalk {
                     }
                 }
 
+                if constexpr (kUseWs) {
+                    /* Runs strictly after post-write barrier with !write_pending so stack[bot..top) is fully committed. */
+                    if(ws_active && split_done) {
+                        if(top == bot) {
+                            bot = 0;
+                            top = 0;
+                        } else {
+                            const int live_now = top - bot;
+                            if(ws_donate_advisory && live_now >= GRAV_PBFS_WS_DONATE_MIN) {
+                                if(t == 0) {
+                                    int d_pos = 0, d_cnt = 0;
+                                    const int st = grav_pbfs_ws_load_acquire(&ws_meta->idle_state);
+                                    const int waiters = st & 0xFFFF;
+                                    if(waiters > 0) {
+                                        const int cur_t = grav_pbfs_ws_load_acquire(&ws_meta->tail);
+                                        const int cur_h = grav_pbfs_ws_load_acquire(&ws_meta->head);
+                                        const int lim = (waiters * GRAV_PBFS_WS_DONATE_MAX < GRAV_PBFS_WS_BACKLOG_CAP)
+                                            ? (waiters * GRAV_PBFS_WS_DONATE_MAX) : GRAV_PBFS_WS_BACKLOG_CAP;
+                                        if((cur_t - cur_h) < lim) {
+                                            int want = live_now >> 1;
+                                            if(want > GRAV_PBFS_WS_DONATE_MAX) {want = GRAV_PBFS_WS_DONATE_MAX;}
+                                            if(want > 0 && cur_t + want <= GRAV_PBFS_WS_POOL_CAP) {
+                                                if(grav_pbfs_ws_cas_acqrel(&ws_meta->tail, cur_t, cur_t + want) == cur_t) {
+                                                    d_pos = cur_t;
+                                                    d_cnt = want;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ws_bcast[1] = d_pos;
+                                    ws_bcast[2] = d_cnt;
+                                }
+                                team.team_barrier();
+                                const int d_cnt = ws_bcast[2];
+                                if(d_cnt > 0) {
+                                    const int d_pos = ws_bcast[1];
+                                    if(t < d_cnt) {
+                                        Kokkos::atomic_store(&ws_pool[d_pos + t], stack[bot + t]);
+                                    }
+                                    Kokkos::memory_fence();
+                                    bot += d_cnt;
+                                    team.team_barrier();
+                                }
+                            }
+                            if(bot >= TeamSize && (GRAV_PBFS_SCAP - top) < 7 * (GRAV_PBFS_DFS_RESERVE + TeamSize)) {
+                                const int live_c = top - bot;
+                                for(int off = 0; off < live_c; off += TeamSize) {
+                                    const int v = (off + t < live_c) ? stack[bot + off + t] : 0;
+                                    team.team_barrier();
+                                    if(off + t < live_c) {stack[off + t] = v;}
+                                    team.team_barrier();
+                                }
+                                top = live_c;
+                                bot = 0;
+                            }
+                        }
+                    }
+                }
+
                 if(rec_n >= GRAV_PBFS_FLUSH_THRESH) {do_flush_now = true;}
             }
 
@@ -5128,6 +5440,12 @@ struct GpuGravPbfsWalk {
                 team.team_barrier();
                 rec_n = 0;
                 if(failed || done_after_flush) {break;}
+            }
+        }
+
+        if constexpr (kUseWs) {
+            if(failed && ws_active && t == 0) {
+                grav_pbfs_ws_store_release(&ws_meta->failed, 1);
             }
         }
 
@@ -5247,6 +5565,103 @@ struct GpuGravPbfsWalk {
                     d_failed[p] = 0;
                 }
             }
+        } else if constexpr (kUseWs) {
+            if(t == 0) {
+                if(!failed) {
+                    d_split_slots[p * split_k + g].sums = sums;
+                }
+                Kokkos::memory_fence();
+                const int arrived = Kokkos::atomic_fetch_add(&d_split_arrive[p], 1);
+                ws_bcast[3] = (arrived == split_k - 1) ? 1 : 0;
+            }
+            team.team_barrier();
+            if(!ws_bcast[3]) {return;}
+            /* Every lane acquires published slot payloads and pool metadata before reading. */
+            Kokkos::memory_fence();
+            if(ws_active) {
+                const int used_tail = ws_meta->tail;
+                for(int k = t; k < used_tail; k += TeamSize) {ws_pool[k] = -1;}
+                team.team_barrier();
+            }
+            if(t == 0) {
+                int any_fail = 0, any_broken = 0, first_reason = 0;
+                for(int gg = 0; gg < split_k; ++gg) {
+                    const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
+                    if(sgg.fail) {
+                        if(!any_fail) {first_reason = sgg.fail_reason;}
+                        any_fail = 1;
+                        if(sgg.broken) {any_broken = 1;}
+                    }
+                }
+                if(any_fail) {
+                    if(d_fail_by_reason) {
+                        const int r = (first_reason > 0 && first_reason < GRAV_PACKET_FAIL_REASONS) ? first_reason : 0;
+                        Kokkos::atomic_fetch_add(&d_fail_by_reason[r], 1);
+                    }
+                    if(d_failed) {d_failed[p] = any_broken ? 4 : 1;}
+                    if(ws_active) {
+                        ws_meta->tail = 0;
+                        ws_meta->head = 0;
+                        ws_meta->idle_state = 0;
+                        ws_meta->failed = 0;
+                    }
+                    d_split_arrive[p] = 0;
+                    ws_bcast[3] = 1;
+                } else {
+                    int tot_inc = 0, tot_unship = 0, any_sf_ovf = 0;
+                    for(int gg = 0; gg < split_k; ++gg) {
+                        const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
+                        tot_inc    += sgg.note_inc;
+                        tot_unship += sgg.note_unship;
+                        if(sgg.sf_ovf) {any_sf_ovf = 1;}
+                    }
+                    gpu_grav_note_commit(tot_inc, tot_unship);
+                    if(any_sf_ovf) {
+                        Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
+                    } else {
+                        for(int gg = 0; gg < split_k; ++gg) {
+                            const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
+                            for(int s = 0; s < sgg.sf_cnt; ++s) {gpu_grav_record_shortfall_node(sgg.pend_sf[s]);}
+                        }
+                    }
+                    ws_bcast[3] = 0;
+                }
+            }
+            team.team_barrier();
+            if(ws_bcast[3]) {return;}
+            /* Parallel ascending tree-reduction across split_k <= 32 group sums in LDS partials[0..split_k-1]. */
+            if(t < split_k) {
+                sums = d_split_slots[p * split_k + t].sums;
+            }
+            for(int stride = 1; stride < split_k; stride <<= 1) {
+                const int span = stride << 1;
+                if(t < split_k && (t & (span - 1)) == stride) {
+                    partials[t / span] = sums;
+                }
+                team.team_barrier();
+                if(t < split_k && (t & (span - 1)) == 0 && (t + stride) < split_k) {
+                    gpu_grav_member_sums_combine(sums, partials[t / span], tgt_ptype);
+                }
+                team.team_barrier();
+            }
+            if(t == 0) {
+                Vec3<double> acc = Vec3<double>{0, 0, 0};
+                int ninter = 0;
+                double pot = 0.0;
+                gpu_grav_member_finish(ctx, *m_in, sums.core, sums.pair, sums.optional,
+                                       acc, ninter, pot);
+                d_acc[p] = acc;
+                d_ninter[p] = ninter;
+                d_pot[p] = pot;
+                d_failed[p] = 0;
+                if(ws_active) {
+                    ws_meta->tail = 0;
+                    ws_meta->head = 0;
+                    ws_meta->idle_state = 0;
+                    ws_meta->failed = 0;
+                }
+                d_split_arrive[p] = 0;
+            }
         } else {
             if(t == 0) {
                 if(!failed) {
@@ -5327,17 +5742,24 @@ static int gpu_gravtree_walk_pbfs_as(const gpu_grav_walk_ctx_t &ctx, const int *
     f.split_k = MultiWg ? split_k : 1;
     f.d_split_slots  = MultiWg ? g_pbfs_split_slots  : nullptr;
     f.d_split_arrive = MultiWg ? g_pbfs_split_arrive : nullptr;
+    const bool use_ws_pool = (MultiWg && TeamSize == 256) && gpu_grav_pbfs_ws_ensure();
+    f.d_ws_pool      = use_ws_pool ? g_pbfs_ws_pool : nullptr;
+    f.d_ws_meta      = use_ws_pool ? g_pbfs_ws_meta : nullptr;
     const size_t sbytes = GpuGravPbfsWalk<TeamSize, MultiWg, false>::plan.bytes;
     if(gpu_grav_walk_team_size_max<TeamSize>(f, sbytes) < TeamSize) {return 1;}
     const int league = MultiWg ? (n_cand * split_k) : n_cand;
     if(gpu_grav_walk_team_launch<TeamSize>(kernel_name, league, TeamSize, sbytes, f, 0, fence_after) != 0) {
         if constexpr (MultiWg) {g_pbfs_split_arrive_dirty = true;}
+        if(use_ws_pool) {g_pbfs_ws_dirty = true;}
         return 1;
     }
     if constexpr (MultiWg) {
         /* gpu_grav_walk_team_launch returns 0 even if gizmo_gpu_check_last_error latched a controlled stop;
-         * mark arrive counters dirty so any subsequent launch re-zeroes them cleanly. */
-        if(gizmo_controlled_stop_local_reason() != NULL) {g_pbfs_split_arrive_dirty = true;}
+         * mark arrive/work-stealing state dirty so any subsequent launch re-initializes cleanly. */
+        if(gizmo_controlled_stop_local_reason() != NULL) {
+            g_pbfs_split_arrive_dirty = true;
+            if(use_ws_pool) {g_pbfs_ws_dirty = true;}
+        }
     }
     if(shape_out) {
         shape_out->mode = (int) GRAV_SCHED_COOPERATIVE;
