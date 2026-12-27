@@ -7916,6 +7916,58 @@ static void *g_mode_d_round_metadata = nullptr;
 static size_t g_mode_d_round_metadata_bytes = 0;
 static bool g_mode_d_round_metadata_in_use = false;
 
+/* Fixed-address pinned staging for intra-node Mode-D window slices on Cray MPICH discrete GPUs
+ * (assumes MPICH_GPU_IPC_ENABLED=0, matching try_device() below). Two GIZMO_LET_WINDOW_BYTES
+ * buffers (send/recv, 128 MiB/rank) retain stable virtual addresses for Cray MPICH XPMEM
+ * registration caches until shutdown; query and reply traffic never overlap within a slice. */
+struct ModeDPinnedWindowCache {
+    char *send = nullptr;
+    char *recv = nullptr;
+    size_t slot_bytes = 0;
+    bool in_use = false;
+    bool init_tried = false;
+};
+static ModeDPinnedWindowCache g_mode_d_pin_windows;
+
+static bool mode_d_use_intranode_pin(void)
+{
+#if defined(CRAY_MPICH_VERSION)
+    return !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent()
+        && GizmoNodeComm != MPI_COMM_NULL && GizmoRanksThisNode > 1;
+#else
+    return false;
+#endif
+}
+
+static bool mode_d_pin_windows_ensure(void)
+{
+    ModeDPinnedWindowCache &c = g_mode_d_pin_windows;
+    if(c.slot_bytes > 0) {return true;}
+    if(c.init_tried) {return false;}
+    c.init_tried = true;
+    const size_t bytes = (size_t) GIZMO_LET_WINDOW_BYTES;
+    char *sb = static_cast<char *>(gizmo_gpu_alloc_pinned_host(bytes, "mode_d_pin_win_send"));
+    char *rb = sb ? static_cast<char *>(gizmo_gpu_alloc_pinned_host(bytes, "mode_d_pin_win_recv")) : nullptr;
+    if(!rb) {
+        if(sb) {gizmo_gpu_free_pinned_host(sb);}
+        return false;
+    }
+    c.send = sb; c.recv = rb;
+    c.slot_bytes = bytes;
+    return true;
+}
+
+static int mode_d_pin_windows_trim_if_idle(void)
+{
+    ModeDPinnedWindowCache &c = g_mode_d_pin_windows;
+    if(!c.slot_bytes || c.in_use) {return 0;}
+    Kokkos::fence("mode_d_pin_windows_release");
+    gizmo_gpu_free_pinned_host(c.send);
+    gizmo_gpu_free_pinned_host(c.recv);
+    c = ModeDPinnedWindowCache{};
+    return 1;
+}
+
 static int mode_d_round_metadata_trim_if_idle()
 {
     if(!g_mode_d_round_metadata || g_mode_d_round_metadata_in_use) {return 0;}
@@ -7928,6 +7980,7 @@ static int mode_d_round_metadata_trim_if_idle()
 int mode_d_gpudirect_ring_trim_if_idle(void)
 {
     int trimmed = mode_d_round_metadata_trim_if_idle();
+    trimmed |= mode_d_pin_windows_trim_if_idle();
     ModeDDeviceRingCache &ring = g_mode_d_device_ring;
     if(ring.base && !ring.in_use) {
         /* Detach follows the drain of all MPI requests and device accesses. */
@@ -8040,13 +8093,13 @@ static int mode_d_copy_wait_for_metadata(const GizmoGpuEvent &event,
 struct NlrSplitCumulative {
     long long d_calls = 0, b_calls = 0, total_rounds = 0;
     long long d_win_ok = 0, d_win_rounds = 0, d_win_fb = 0;
-    unsigned long long d_win_bytes = 0;
+    unsigned long long d_win_bytes = 0, d_win_pin_bytes = 0;
     double exchange_copy_book_s = 0, exchange_gpu_wait_s = 0;
     double d_total_s = 0, b_total_s = 0;
     double admit_s = 0, after_iter_s = 0, writeback_s = 0, exchange_other_s = 0;
     double admit_vote_s = 0, admit_lease_s = 0, admit_prep_s = 0, admit_mirror_s = 0, admit_setup_s = 0;
     double dev_wb_s = 0, handoff_s = 0, host_wb_s = 0, release_s = 0;
-    double eval_walk_s = 0, meta_d2h_s = 0, progress_s = 0, round_vote_s = 0, alltoall_s = 0, merge_s = 0;
+    double eval_walk_s = 0, meta_d2h_s = 0, progress_s = 0, q_wait_s = 0, r_wait_s = 0, round_vote_s = 0, alltoall_s = 0, merge_s = 0;
 };
 static NlrSplitCumulative g_nlr_split;
 static double g_nlr_admit_tree_s = 0, g_nlr_admit_map_s = 0;
@@ -8082,17 +8135,17 @@ static void nlr_split_record_dispatch(bool mode_b, double started)
                                    &dirty_pub_s, &dirty_modeb_s, &dirty_scatter_calls);
         printf("..nlr_split (rank0, cumulative dispatch): "
                "Mode-D calls=%lld total_s=%.6f total_rounds=%lld eval_walk_s=%.6f meta_d2h_s=%.6f "
-               "progress_s=%.6f round_vote_s=%.6f alltoall_s=%.6f merge_s=%.6f exchange_other_s=%.6f "
+               "progress_s=%.6f q_wait_s=%.6f r_wait_s=%.6f round_vote_s=%.6f alltoall_s=%.6f merge_s=%.6f exchange_other_s=%.6f "
                "exchange_copy_book_s=%.6f exchange_gpu_wait_s=%.6f "
-               "d_win_ok=%lld d_win_rounds=%lld d_win_GB=%.6f d_win_fb=%lld "
+               "d_win_ok=%lld d_win_rounds=%lld d_win_GB=%.6f d_win_pin_GB=%.6f d_win_fb=%lld "
                "admit_s=%.6f admit_vote_s=%.6f admit_lease_s=%.6f admit_prep_s=%.6f admit_tree_s=%.6f admit_map_s=%.6f admit_repair_s=%.6f admit_sweep_s=%.6f admit_mirror_s=%.6f admit_setup_s=%.6f "
                "after_iter_s=%.6f writeback_s=%.6f dev_wb_s=%.6f handoff_s=%.6f host_wb_s=%.6f release_s=%.6f | "
                "Mode-B calls=%lld total_s=%.6f | D_entry=%d D_cont=%d"
                " | dirty_rep calls=%lld nodes=%lld fence=%.3f drift=%.3f pub=%.3f modeb=%.3f scat=%lld\n",
                s.d_calls, s.d_total_s, s.total_rounds, s.eval_walk_s, s.meta_d2h_s, s.progress_s,
-               s.round_vote_s, s.alltoall_s, s.merge_s, s.exchange_other_s,
+               s.q_wait_s, s.r_wait_s, s.round_vote_s, s.alltoall_s, s.merge_s, s.exchange_other_s,
                s.exchange_copy_book_s, s.exchange_gpu_wait_s,
-               s.d_win_ok, s.d_win_rounds, 1e-9 * s.d_win_bytes, s.d_win_fb,
+               s.d_win_ok, s.d_win_rounds, 1e-9 * s.d_win_bytes, 1e-9 * s.d_win_pin_bytes, s.d_win_fb,
                s.admit_s, s.admit_vote_s, s.admit_lease_s, s.admit_prep_s, g_nlr_admit_tree_s, g_nlr_admit_map_s, repair_s, sweep_s, s.admit_mirror_s, s.admit_setup_s,
                s.after_iter_s, s.writeback_s, s.dev_wb_s, s.handoff_s, s.host_wb_s, s.release_s, s.b_calls, s.b_total_s,
                nlr_mode_d_rank_bound(), nlr_mode_d_cont_rank_bound(),
@@ -9001,7 +9054,7 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
         NlrSplitPhase device_lease_split(g_nlr_split.admit_lease_s, ThisTask == 0);
         try {
             window_ok = gizmo_gpu_let_mpi_windows(&lease->windows)
-                && g_mode_d_window_exchange.reserve(NTask)
+                && g_mode_d_window_exchange.reserve(NTask, GizmoNodeComm)
                 && mode_d_reserve_window_packets(lease->tree, num_active + window_records);
         } catch(...) {window_ok = 0;}
     }
@@ -9144,13 +9197,10 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     NlrMode selected_mode = force_b ? NlrMode::B : NlrMode::A;
     long long global_num_active = -1;       /* -1 = not computed on this path */
     if(!force_a && !force_b) {
-        const long long local_act_64 = args.num_active;
-        const int local_max[2] = {args.num_active, nlr_mode_d_rank_bound()};
-        long long sum_act = 0;
-        int global_max[2];
-        MPI_Allreduce(&local_act_64, &sum_act, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(local_max, global_max, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        const int max_act = global_max[0], agreed_d_rank_bound = global_max[1];
+        long long entry_global[4] = {};
+        nlr_entry_counts(args.num_active, entry_global);
+        const long long sum_act = entry_global[0];
+        const int max_act = (int) entry_global[1], agreed_d_rank_bound = (int) entry_global[2];
         global_num_active = sum_act;
         selected_mode = nlr_select_mode<Spec>(sum_act, max_act, agreed_d_rank_bound);
         select_mode_b = (selected_mode == NlrMode::B);
@@ -11784,6 +11834,33 @@ static void mode_d_copy_async_to_device(const Kokkos::DefaultExecutionSpace &spa
     if(bytes) {Kokkos::deep_copy(space, ModeDDeviceBytes((char *) device_dst, bytes), ModeDHostBytes((char *) host_src, bytes));}
 }
 
+static void mode_d_copy_same_node_slices(const Kokkos::DefaultExecutionSpace &space,
+                                         const std::vector<ModeDWindowExchange::Slice> &slices,
+                                         void *dev_base, void *pin_base, size_t rec_bytes, bool to_host)
+{
+    const size_t n = slices.size();
+    size_t i = 0;
+    while(i < n) {
+        if(!slices[i].same_node || slices[i].count <= 0) {++i; continue;}
+        const int dev_off = slices[i].offset;
+        const int pin_off = slices[i].pin_offset;
+        int run_cnt = slices[i].count;
+        size_t j = i + 1;
+        while(j < n && slices[j].same_node && slices[j].count > 0 &&
+              slices[j].offset == dev_off + run_cnt &&
+              slices[j].pin_offset == pin_off + run_cnt) {
+            run_cnt += slices[j].count;
+            ++j;
+        }
+        char *dev_ptr = static_cast<char *>(dev_base) + (size_t) dev_off * rec_bytes;
+        char *pin_ptr = static_cast<char *>(pin_base) + (size_t) pin_off * rec_bytes;
+        const size_t bytes = (size_t) run_cnt * rec_bytes;
+        if(to_host) {mode_d_copy_async_to_host(space, pin_ptr, dev_ptr, bytes);}
+        else {mode_d_copy_async_to_device(space, dev_ptr, pin_ptr, bytes);}
+        i = j;
+    }
+}
+
 /* One export pass over a batch of frozen queries: as packets in their band, the flat device walk otherwise and for
  * the members of packets that gave up (which then start again from nothing: a packet that gave up published
  * nothing).  Device-only, whatever the batch size. */
@@ -11894,7 +11971,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const Kokkos::DefaultExecutionSpace &copy_space = gx_mode_d_copy_space();
     double device_eval_walk_s = 0, metadata_d2h_sync_s = 0, reply_merge_s = 0;
-    double progress_s = 0, round_vote_s = 0, alltoall_s = 0, exchange_gpu_wait_s = 0;
+    double progress_s = 0, q_wait_s = 0, r_wait_s = 0, round_vote_s = 0, alltoall_s = 0, exchange_gpu_wait_s = 0;
     const Kokkos::DefaultExecutionSpace exec;
     auto exchange_fence = [&](const Kokkos::DefaultExecutionSpace &space, const char *label) {
         const double t0 = measure_split ? MPI_Wtime() : 0.0;
@@ -12084,6 +12161,13 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         int round_flags = (a_end < N ? MODE_D_MORE_ACTIVES : 0) | (stop_code ? MODE_D_STOP : 0);
         if(L.window_records) {
             ModeDWindowExchange &W = g_mode_d_window_exchange;
+            struct ModeDPinWindowGuard {
+                bool active = false;
+                void engage() {if(!active) {g_mode_d_pin_windows.in_use = true; active = true;}}
+                ~ModeDPinWindowGuard() {if(active) {g_mode_d_pin_windows.in_use = false;}}
+            } pin_guard;
+            const bool want_pin = mode_d_use_intranode_pin() && mode_d_pin_windows_ensure();
+            if(want_pin) {pin_guard.engage();}
             auto *query_send = reinterpret_cast<Envelope *>(L.windows.send[0]);
             auto *query_recv = reinterpret_cast<Envelope *>(L.windows.recv[0]);
             auto *reply_send = reinterpret_cast<Reply *>(L.windows.send[1]);
@@ -12096,9 +12180,25 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                                               : W.next(all_round_flags | round_flags);
                 if(measure_split) {alltoall_s += MPI_Wtime() - count_t0;}
                 if(all_round_flags & MODE_D_STOP) {break;}
+                const size_t q_pin_send_b = (size_t) W.pin_sent * q;
+                const size_t q_pin_recv_b = (size_t) W.pin_received * q;
+                const size_t r_pin_send_b = (size_t) W.pin_received * r;
+                const size_t r_pin_recv_b = (size_t) W.pin_sent * r;
+                char *pin_send_q = (want_pin && q_pin_send_b > 0 && q_pin_send_b <= g_mode_d_pin_windows.slot_bytes)
+                    ? g_mode_d_pin_windows.send : nullptr;
+                char *pin_recv_q = (want_pin && q_pin_recv_b > 0 && q_pin_recv_b <= g_mode_d_pin_windows.slot_bytes)
+                    ? g_mode_d_pin_windows.recv : nullptr;
+                char *pin_send_r = (want_pin && r_pin_send_b > 0 && r_pin_send_b <= g_mode_d_pin_windows.slot_bytes)
+                    ? g_mode_d_pin_windows.send : nullptr;
+                char *pin_recv_r = (want_pin && r_pin_recv_b > 0 && r_pin_recv_b <= g_mode_d_pin_windows.slot_bytes)
+                    ? g_mode_d_pin_windows.recv : nullptr;
                 if(measure_split) {
                     ++g_nlr_split.d_win_rounds;
                     g_nlr_split.d_win_bytes += ((unsigned long long) W.sent + W.received) * (q + r);
+                    g_nlr_split.d_win_pin_bytes += (pin_send_q ? q_pin_send_b : 0ULL)
+                        + (pin_recv_q ? q_pin_recv_b : 0ULL)
+                        + (pin_send_r ? r_pin_send_b : 0ULL)
+                        + (pin_recv_r ? r_pin_recv_b : 0ULL);
                 }
 
                 const int feed = std::max(S, gizmo_gpu_lane_count());
@@ -12156,8 +12256,9 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                                            peer_off[s.peer] + s.first, s.count, query_send + s.offset);
                     }
                 }
+                if(pin_send_q) {mode_d_copy_same_node_slices(window_exec, W.outgoing, query_send, pin_send_q, q, true);}
                 if(W.sent) {window_ready("mode_d_window_query_ready");}
-                W.post(query_send, query_recv, q, false);   /* posts all receives before any send */
+                W.post_hybrid(query_send, pin_send_q, query_recv, pin_recv_q, q, false);   /* posts all receives before any send */
 
                 struct LocalEvalGuard {
                     const Kokkos::DefaultExecutionSpace *pending = nullptr;
@@ -12191,7 +12292,12 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     mode_d_record_copy(gx_mode_d_eval_event(0), *local_eval.pending);
                     if(measure_split) {device_eval_walk_s += MPI_Wtime() - local_t0;}
                 }
-                W.wait(q, false, measure_split ? &progress_s : nullptr);
+                {
+                    double qw = 0.0;
+                    W.wait(q, false, measure_split ? &qw : nullptr);
+                    if(measure_split) {q_wait_s += qw; progress_s += qw;}
+                }
+                if(pin_recv_q) {mode_d_copy_same_node_slices(window_exec, W.incoming, query_recv, pin_recv_q, q, false);}
 
                 const bool evaluated = W.received || with_locals;
                 const double remote_t0 = measure_split ? MPI_Wtime() : 0.0;
@@ -12201,6 +12307,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 }
                 if(measure_split) {device_eval_walk_s += MPI_Wtime() - remote_t0;}
                 if(evaluated) {
+                    if(pin_send_r) {mode_d_copy_same_node_slices(window_exec, W.incoming, reply_send, pin_send_r, r, true);}
                     mode_d_copy_async_to_host(window_exec, host_flags + MODE_D_FLAG_WALK, flags + MODE_D_FLAG_WALK, sizeof(int));
                     window_ready("mode_d_window_reply_ready");
                     if(!async_locals && gizmo_gpu_check_last_error("mode_d_window_evaluate", W.received + with_locals)) {
@@ -12215,10 +12322,11 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                                 reply_send[k].origin_slot = -1;
                                 Spec::zero_accum(reply_send[k].accum);
                             });
+                        if(pin_send_r) {mode_d_copy_same_node_slices(window_exec, W.incoming, reply_send, pin_send_r, r, true);}
                         window_ready("mode_d_window_bad_reply_ready");
                     }
                 }
-                W.post(reply_send, reply_recv, r, true);
+                W.post_hybrid(reply_send, pin_send_r, reply_recv, pin_recv_r, r, true);
                 /* Finish any packet tail on the window queue with its
                  * original batch shape and workspace. */
                 const bool finish_locals = separate_locals && async_locals < N && !stop_code;
@@ -12233,7 +12341,11 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     if(measure_split) {device_eval_walk_s += MPI_Wtime() - local_t0;}
                     mode_d_copy_async_to_host(window_exec, host_flags + MODE_D_FLAG_WALK, flags + MODE_D_FLAG_WALK, sizeof(int));
                 }
-                W.wait(r, true, measure_split ? &progress_s : nullptr);
+                {
+                    double rw = 0.0;
+                    W.wait(r, true, measure_split ? &rw : nullptr);
+                    if(measure_split) {r_wait_s += rw; progress_s += rw;}
+                }
                 if(finish_locals) {
                     window_ready("mode_d_window_locals_done");
                     walk_anomaly = host_flags[MODE_D_FLAG_WALK];
@@ -12255,6 +12367,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     }
                 }
                 locals_done = 1;
+                if(pin_recv_r && !stop_code) {mode_d_copy_same_node_slices(exec, W.outgoing, reply_recv, pin_recv_r, r, false);}
 
                 /* When a sender's exports span multiple slices, park replies
                  * at their original envelope offsets and merge once. Thus
@@ -12268,6 +12381,11 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     }
                     exchange_fence(exec, "mode_d_window_park_replies");
                     parked = true;
+                } else if(pin_recv_r && !stop_code && (all_round_flags & MODE_D_MORE_SLICES)
+                          && !(all_round_flags & MODE_D_STOP)) {
+                    /* Asymmetric multi-slice guard: another rank overflowed into the next slice,
+                     * so drain exec's H2D read of shared pin_recv before slice k+1 posts query Irecvs. */
+                    exchange_fence(exec, "mode_d_window_pin_reply_h2d");
                 }
                 if(stop_code) {round_flags |= MODE_D_STOP;}
                 first_slice = false;
@@ -12690,6 +12808,8 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         g_nlr_split.eval_walk_s += device_eval_walk_s;
         g_nlr_split.meta_d2h_s += metadata_d2h_sync_s;
         g_nlr_split.progress_s += progress_s;
+        g_nlr_split.q_wait_s += q_wait_s;
+        g_nlr_split.r_wait_s += r_wait_s;
         g_nlr_split.round_vote_s += round_vote_s;
         g_nlr_split.alltoall_s += alltoall_s;
         g_nlr_split.merge_s += reply_merge_s;

@@ -311,7 +311,7 @@ PeerWindowStep gizmo_peer_window_step(int peers, int send_capacity, int recv_cap
     return more ? PeerWindowStep::More : PeerWindowStep::Done;
 }
 
-bool ModeDWindowExchange::reserve(int ntask)
+bool ModeDWindowExchange::reserve(int ntask, MPI_Comm node_comm)
 {
     if(core.reserve(ntask)) {return false;}
     try {
@@ -319,6 +319,36 @@ bool ModeDWindowExchange::reserve(int ntask)
         send_slice.resize(ntask); recv_slice.resize(ntask);
         outgoing.reserve(ntask); incoming.reserve(ntask);
         requests.reserve(2 * (size_t) ntask); statuses.reserve(2 * (size_t) ntask);
+        if((int) same_node_peer.size() != ntask || cached_node_comm_ != node_comm) {
+            same_node_peer.assign(ntask, 0u);
+            bool translated = true;
+            if(ntask > 1 && node_comm != MPI_COMM_NULL) {
+                int node_size = 1;
+                if(MPI_Comm_size(node_comm, &node_size) != MPI_SUCCESS) {
+                    translated = false;
+                } else if(node_size > 1) {
+                    translated = false;
+                    MPI_Group world_grp = MPI_GROUP_NULL, node_grp = MPI_GROUP_NULL;
+                    if(MPI_Comm_group(MPI_COMM_WORLD, &world_grp) == MPI_SUCCESS &&
+                       MPI_Comm_group(node_comm, &node_grp) == MPI_SUCCESS) {
+                        std::vector<int> world_ranks(ntask), node_ranks(ntask, MPI_UNDEFINED);
+                        for(int p = 0; p < ntask; ++p) {world_ranks[p] = p;}
+                        if(MPI_Group_translate_ranks(world_grp, ntask, world_ranks.data(),
+                                                     node_grp, node_ranks.data()) == MPI_SUCCESS) {
+                            for(int p = 0; p < ntask; ++p) {
+                                if(p != ThisTask && node_ranks[p] != MPI_UNDEFINED) {
+                                    same_node_peer[p] = 1u;
+                                }
+                            }
+                            translated = true;
+                        }
+                    }
+                    if(node_grp != MPI_GROUP_NULL) {MPI_Group_free(&node_grp);}
+                    if(world_grp != MPI_GROUP_NULL) {MPI_Group_free(&world_grp);}
+                }
+            }
+            cached_node_comm_ = translated ? node_comm : MPI_COMM_NULL;
+        }
     } catch(const std::bad_alloc &) {return false;}
     return true;
 }
@@ -327,14 +357,23 @@ void ModeDWindowExchange::build_slices(const int *send, const int *recv, bool sl
 {
     outgoing.clear(); incoming.clear();
     sent = received = 0;
+    pin_sent = pin_received = 0;
     for(int p = 0; p < NTask; ++p) {
         const int out = send[p], in = recv[p];
+        const bool same_node = (p < (int) same_node_peer.size() && same_node_peer[p] != 0u);
         if(out) {
             const int first = sliced ? core.sent_counts[p] - pending[p] - out : 0;
-            outgoing.push_back({p, out, sent, first});
+            const int pin_off = same_node ? pin_sent : 0;
+            outgoing.push_back({p, out, sent, first, pin_off, same_node});
             sent += out;
+            if(same_node) {pin_sent += out;}
         }
-        if(in) {incoming.push_back({p, in, received, 0}); received += in;}
+        if(in) {
+            const int pin_off = same_node ? pin_received : 0;
+            incoming.push_back({p, in, received, 0, pin_off, same_node});
+            received += in;
+            if(same_node) {pin_received += in;}
+        }
     }
 }
 
@@ -375,18 +414,30 @@ void ModeDWindowExchange::transfer(const void *send, void *recv, size_t record_b
 
 void ModeDWindowExchange::post(const void *send, void *recv, size_t record_bytes, bool replies)
 {
+    post_hybrid(send, nullptr, recv, nullptr, record_bytes, replies);
+}
+
+void ModeDWindowExchange::post_hybrid(const void *dev_send, const void *pin_send, void *dev_recv, void *pin_recv,
+                                      size_t record_bytes, bool replies)
+{
     const auto &rx = replies ? outgoing : incoming;
     const auto &tx = replies ? incoming : outgoing;
     const int tag = replies ? TAG_MODE_D_REPLY_SEGMENT : TAG_MODE_D_QUERY_SEGMENT;
     requests.clear();
     for(const Slice &s : rx) {
         requests.emplace_back();
-        MPI_Irecv((char *) recv + (size_t) s.offset * record_bytes, payload_bytes_as_int(s.count, record_bytes, s.peer),
+        const bool use_pin = s.same_node && pin_recv != nullptr;
+        char *dst = use_pin ? ((char *) pin_recv + (size_t) s.pin_offset * record_bytes)
+                            : ((char *) dev_recv + (size_t) s.offset * record_bytes);
+        MPI_Irecv(dst, payload_bytes_as_int(s.count, record_bytes, s.peer),
                   MPI_BYTE, s.peer, tag, MPI_COMM_WORLD, &requests.back());
     }
     for(const Slice &s : tx) {
         requests.emplace_back();
-        MPI_Isend((const char *) send + (size_t) s.offset * record_bytes, payload_bytes_as_int(s.count, record_bytes, s.peer),
+        const bool use_pin = s.same_node && pin_send != nullptr;
+        const char *src = use_pin ? ((const char *) pin_send + (size_t) s.pin_offset * record_bytes)
+                                  : ((const char *) dev_send + (size_t) s.offset * record_bytes);
+        MPI_Isend(src, payload_bytes_as_int(s.count, record_bytes, s.peer),
                   MPI_BYTE, s.peer, tag, MPI_COMM_WORLD, &requests.back());
     }
 }

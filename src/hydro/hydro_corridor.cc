@@ -41,11 +41,57 @@ static int g_corridor_keep_for_substeps = 0;
 static bool g_mg_step = false;
 static bool g_mg_needs_all_gas = false;
 
+/* Fused 3-element commutative reduction for global_active_gas_counts:
+ * {sum(n_gas_with_mass), sum(n_gas), max(n_gas_with_mass)} in one MPI_Allreduce. */
+struct CorridorGasCountReduction {
+    MPI_Datatype type = MPI_DATATYPE_NULL;
+    MPI_Op op = MPI_OP_NULL;
+};
+static void corridor_gas_counts_reduce(void *in, void *inout, int *len, MPI_Datatype *)
+{
+    const long long *a = static_cast<const long long *>(in);
+    long long *b = static_cast<long long *>(inout);
+    for(int k = 0; k < *len; ++k, a += 3, b += 3) {
+        b[0] += a[0];
+        b[1] += a[1];
+        if(a[2] > b[2]) {b[2] = a[2];}
+    }
+}
+static int corridor_gas_counts_release(MPI_Comm, int, void *value, void *)
+{
+    auto &r = *static_cast<CorridorGasCountReduction *>(value);
+    const int op_rc = MPI_Op_free(&r.op);
+    const int ty_rc = MPI_Type_free(&r.type);
+    return op_rc == MPI_SUCCESS ? ty_rc : op_rc;
+}
+static void corridor_gas_counts_allreduce_with_max(const long long local_triple[3], long long global_triple[3])
+{
+    static CorridorGasCountReduction reduction;
+    static const bool registered = [] {
+        int initialized = 0, finalized = 0;
+        MPI_Initialized(&initialized);
+        MPI_Finalized(&finalized);
+        int key = MPI_KEYVAL_INVALID;
+        return initialized && !finalized &&
+               MPI_Type_contiguous(3, MPI_LONG_LONG, &reduction.type) == MPI_SUCCESS &&
+               MPI_Type_commit(&reduction.type) == MPI_SUCCESS &&
+               MPI_Op_create(corridor_gas_counts_reduce, 1, &reduction.op) == MPI_SUCCESS &&
+               MPI_Comm_create_keyval(MPI_COMM_NULL_COPY_FN, corridor_gas_counts_release, &key, nullptr) == MPI_SUCCESS &&
+               MPI_Comm_set_attr(MPI_COMM_SELF, key, &reduction) == MPI_SUCCESS &&
+               MPI_Comm_free_keyval(&key) == MPI_SUCCESS;
+    }();
+    if(!registered || reduction.op == MPI_OP_NULL) {
+        gizmo_fatal_hard_exit_reviewed(90002004, "corridor gas-count reduction outside its MPI lifetime or registration failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    MPI_Allreduce(local_triple, global_triple, 1, reduction.type, reduction.op, MPI_COMM_WORLD);
+}
+
 /* Global active-gas counts — collective Allreduce so every rank computes
  * the same mode (corridor coherence requires this). Fills the summed and the
  * per-rank-max counts of active gas with mass (matching the runner's sum/max
  * dispatch inputs), and the summed count of all active gas cells, which is the
- * population All.TotN_gas counts. One pass over the active list, two Allreduces.
+ * population All.TotN_gas counts. One pass over the active list, one Allreduce.
  * Caller must be inside MPI_COMM_WORLD scope. */
 static void
 global_active_gas_counts(long long *out_sum, int *out_max, long long *out_sum_all_gas)
@@ -78,8 +124,16 @@ global_active_gas_counts(long long *out_sum, int *out_max, long long *out_sum_al
     int local_max = (int) local_sums[0];
     long long sums[2] = {local_sums[0], local_sums[1]};
     if(NTask > 1) {
-        MPI_Allreduce(local_sums, sums, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        if(out_max) {MPI_Allreduce(&local_max, out_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);}
+        if(out_max) {
+            const long long local_triple[3] = {local_sums[0], local_sums[1], (long long) local_max};
+            long long global_triple[3] = {};
+            corridor_gas_counts_allreduce_with_max(local_triple, global_triple);
+            sums[0] = global_triple[0];
+            sums[1] = global_triple[1];
+            *out_max = (int) global_triple[2];
+        } else {
+            MPI_Allreduce(local_sums, sums, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        }
     } else {
         if(out_max) {*out_max = local_max;}
     }
