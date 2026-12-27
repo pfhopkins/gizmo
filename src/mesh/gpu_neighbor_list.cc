@@ -24,6 +24,11 @@
 #include <iterator>
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Sort.hpp>
+#if defined(KOKKOS_ENABLE_HIP)
+#include <rocprim/device/device_radix_sort.hpp>
+#elif defined(KOKKOS_ENABLE_CUDA)
+#include <cub/device/device_radix_sort.cuh>
+#endif
 
 /* GPU All mirror: per-TU managed pointer to shared UVM allocation. */
 #include "../declarations/gpu_all_mirror.h"
@@ -1751,6 +1756,113 @@ struct SidxGhostDevPool {
     }
 };
 static SidxGhostDevPool g_sidx_ghost_pool;
+
+/* Persistent pooled device scratch for bit-range-pruned 2-pass stable uint64_t
+ * radix sort of Morton128 keys on HIP (rocprim) and CUDA (cub). Eliminates
+ * rocprim::merge_sort (~10-15 launches + per-call hipMalloc/hipFree + fences)
+ * while staying strictly bounded in HBM and reclaimed under memory pressure. */
+struct SidxRadixSortPool {
+    uint64_t *d_k0     = nullptr;
+    uint64_t *d_k1     = nullptr;
+    int      *d_v0     = nullptr;
+    int      *d_v1     = nullptr;
+    void     *d_temp   = nullptr;
+    size_t    elem_cap = 0;
+    size_t    temp_cap = 0;
+    bool      in_use   = false;
+
+    /* Hard pool cap (larger sorts fall back cleanly to Kokkos::Experimental::sort_by_key);
+     * reclaimed under memory pressure via gpu_ngb_build_scratch_trim_if_idle(). */
+    static constexpr size_t MAX_POOL_BYTES = (size_t)32 << 20;
+
+    size_t device_bytes() const {
+        return elem_cap * (2u * sizeof(uint64_t) + 2u * sizeof(int)) + temp_cap;
+    }
+
+    bool acquire(size_t n_elem, size_t need_temp) {
+        if(in_use || gizmo_gpu_default_space_is_host()) {return false;}
+        const size_t next_e = (n_elem > elem_cap) ? std::max(n_elem, n_elem + (n_elem >> 2)) : elem_cap;
+        const size_t next_t = (need_temp > temp_cap) ? std::max(need_temp, need_temp + (need_temp >> 2)) : temp_cap;
+        const size_t proj_bytes = next_e * (2u * sizeof(uint64_t) + 2u * sizeof(int)) + next_t;
+        if(proj_bytes > MAX_POOL_BYTES) {
+            const size_t exact_bytes = std::max(n_elem, elem_cap) * (2u * sizeof(uint64_t) + 2u * sizeof(int))
+                                     + std::max(need_temp, temp_cap);
+            if(exact_bytes > MAX_POOL_BYTES) {return false;}
+        }
+        in_use = true;
+        struct Rollback {
+            bool &flag;
+            bool committed = false;
+            ~Rollback() {if(!committed) {flag = false;}}
+        } rb{in_use};
+        const bool need_grow = (n_elem > elem_cap) || (need_temp > temp_cap)
+                            || (n_elem > 0 && (!d_k0 || !d_k1 || !d_v0 || !d_v1))
+                            || (need_temp > 0 && !d_temp);
+        if(need_grow) {
+            if(device_bytes() > 0) {Kokkos::fence("sidx_radix_pool_grow");}
+            const size_t target_e = (proj_bytes <= MAX_POOL_BYTES) ? next_e : std::max(n_elem, elem_cap);
+            const size_t target_t = (proj_bytes <= MAX_POOL_BYTES) ? next_t : std::max(need_temp, temp_cap);
+            auto grow_buf = [](void **ptr, size_t &cap_out, size_t need_b, size_t target_b, const char *lbl) -> bool {
+                if(need_b == 0) {return true;}
+                size_t got_b = target_b;
+                void *fresh = gizmo_gpu_alloc_device(got_b, lbl);
+                if(!fresh && got_b > need_b) {
+                    got_b = need_b;
+                    fresh = gizmo_gpu_alloc_device(got_b, lbl);
+                }
+                if(!fresh) {return false;}
+                if(*ptr) {gizmo_gpu_free_device_unfenced(*ptr);}
+                *ptr = fresh;
+                cap_out = got_b;
+                return true;
+            };
+            if(n_elem > elem_cap || !d_k0 || !d_k1 || !d_v0 || !d_v1) {
+                const size_t alloc_e = std::max(n_elem, target_e);
+                uint64_t *nk0 = nullptr, *nk1 = nullptr;
+                int *nv0 = nullptr, *nv1 = nullptr;
+                auto fail_clean = [&]() {
+                    if(nk0) {gizmo_gpu_free_device_unfenced(nk0);}
+                    if(nk1) {gizmo_gpu_free_device_unfenced(nk1);}
+                    if(nv0) {gizmo_gpu_free_device_unfenced(nv0);}
+                    if(nv1) {gizmo_gpu_free_device_unfenced(nv1);}
+                };
+                nk0 = (uint64_t *)gizmo_gpu_alloc_device(alloc_e * sizeof(uint64_t), "ngl_sidx_radix_k0");
+                if(nk0) {nk1 = (uint64_t *)gizmo_gpu_alloc_device(alloc_e * sizeof(uint64_t), "ngl_sidx_radix_k1");}
+                if(nk1) {nv0 = (int *)gizmo_gpu_alloc_device(alloc_e * sizeof(int), "ngl_sidx_radix_v0");}
+                if(nv0) {nv1 = (int *)gizmo_gpu_alloc_device(alloc_e * sizeof(int), "ngl_sidx_radix_v1");}
+                if(!nv1) {fail_clean(); return false;}
+                if(d_k0) {gizmo_gpu_free_device_unfenced(d_k0);}
+                if(d_k1) {gizmo_gpu_free_device_unfenced(d_k1);}
+                if(d_v0) {gizmo_gpu_free_device_unfenced(d_v0);}
+                if(d_v1) {gizmo_gpu_free_device_unfenced(d_v1);}
+                d_k0 = nk0; d_k1 = nk1; d_v0 = nv0; d_v1 = nv1;
+                elem_cap = alloc_e;
+            }
+            if(need_temp > temp_cap || (need_temp > 0 && !d_temp)) {
+                const size_t alloc_t = std::max(need_temp, target_t);
+                if(!grow_buf(&d_temp, temp_cap, need_temp, alloc_t, "ngl_sidx_radix_tmp")) {return false;}
+            }
+        }
+        rb.committed = true;
+        return true;
+    }
+
+    int trim_if_idle(bool force) {
+        if(in_use && !force) {return 0;}
+        if(!d_k0 && !d_k1 && !d_v0 && !d_v1 && !d_temp) {return 0;}
+        Kokkos::fence("sidx_radix_pool_release");
+        if(d_k0)   {gizmo_gpu_free_device_unfenced(d_k0);   d_k0 = nullptr;}
+        if(d_k1)   {gizmo_gpu_free_device_unfenced(d_k1);   d_k1 = nullptr;}
+        if(d_v0)   {gizmo_gpu_free_device_unfenced(d_v0);   d_v0 = nullptr;}
+        if(d_v1)   {gizmo_gpu_free_device_unfenced(d_v1);   d_v1 = nullptr;}
+        if(d_temp) {gizmo_gpu_free_device_unfenced(d_temp); d_temp = nullptr;}
+        elem_cap = 0;
+        temp_cap = 0;
+        in_use = false;
+        return 1;
+    }
+};
+static SidxRadixSortPool g_sidx_radix_pool;
 
 /* Release one segment.  Its own dirty-tracker registration goes with it, so releasing one segment never
  * touches another's. */
@@ -4905,6 +5017,58 @@ void sidx_widen_plain(Box *b, const Src &m)
     for(int t = 0; t < TILE_NUM_PTYPES; t++) {if(m.hmax_by_type[t] > b->hmax_by_type[t]) {b->hmax_by_type[t] = m.hmax_by_type[t];}}
 }
 
+/* A BVH over at most INT_MAX tiles has at most this many levels (sidx_bvh_levels). */
+static constexpr int SIDX_BVH_MAX_LEVELS = 32;
+
+/* By-value level offset table for single-workgroup top-level BVH collapse (zero H2D copy). */
+struct SidxLevelOffs {
+    int off[SIDX_BVH_MAX_LEVELS + 1];
+};
+
+static constexpr int SIDX_TOP_LEVEL_WG_MAX_NODES = 512;
+
+static int sidx_find_top_level_collapse(const int *level_offsets, int nlevels)
+{
+    int l_top = nlevels;
+    while(l_top > 0 && (level_offsets[l_top] - level_offsets[l_top - 1]) <= SIDX_TOP_LEVEL_WG_MAX_NODES) {
+        --l_top;
+    }
+    /* Only fuse when at least 2 levels collapse into one launch. */
+    return (nlevels - l_top >= 2) ? l_top : nlevels;
+}
+
+template <class Box, class Src>
+KOKKOS_INLINE_FUNCTION void sidx_union_plain(Box *b, const Src &s);
+
+template <bool kWiden, class Exec>
+static void sidx_launch_bvh_top_levels(const Exec &ex, const char *label,
+                                       const int *level_offsets, int l_top, int nlevels,
+                                       tile_bvh_node_t *bvh_ptr, const sfc_tile_t *tiles_ptr,
+                                       const int *level_nodes_ptr)
+{
+    SidxLevelOffs loffs{};
+    for(int L = 0; L <= nlevels; ++L) {loffs.off[L] = level_offsets[L];}
+    using TopPol = Kokkos::TeamPolicy<Exec, Kokkos::LaunchBounds<256, 1>>;
+    using TopMem = typename TopPol::member_type;
+    Kokkos::parallel_for(label, TopPol(ex, 1, 256, 1),
+        KOKKOS_LAMBDA(const TopMem &team) {
+            for(int L = l_top; L < nlevels; ++L) {
+                const int beg = loffs.off[L], end = loffs.off[L + 1];
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, beg, end), [&](int q) {
+                    tile_bvh_node_t *node = &bvh_ptr[level_nodes_ptr[q]];
+                    if constexpr (kWiden) {
+                        if(node->left < 0) {sidx_widen_plain(node, tiles_ptr[-(node->left + 1)]);}
+                        else {sidx_widen_plain(node, bvh_ptr[node->left]); sidx_widen_plain(node, bvh_ptr[node->right]);}
+                    } else {
+                        if(node->left < 0) {sidx_union_plain(node, tiles_ptr[-(node->left + 1)]);}
+                        else {sidx_union_plain(node, bvh_ptr[node->left]); sidx_union_plain(node, bvh_ptr[node->right]);}
+                    }
+                });
+                team.team_barrier();
+            }
+        });
+}
+
 /* Re-establish, level by level from the leaves, that every node covers its children.  Each node of a
  * level has one writer, and its children were finished at the level before, so the union is plain.
  * Returns 0 on success, 1 if any level reported a GPU error (segment is marked rebuild_needed). */
@@ -4925,10 +5089,20 @@ static int sidx_widen_all_levels(gpu_index_segment_t *seg)
                                       __FILE__, __LINE__, __FUNCTION__);
         return 1;
     }
-    /* Each level reads the one below it.  The levels are launched in order on one execution space instance, which runs
-     * them in order, so the host waits once, after the last. */
+    /* Each level reads the one below it. Bottom levels (>512 nodes) run as parallel
+     * RangePolicy launches; trailing top levels (<=512 nodes each) collapse into a single
+     * workgroup kernel with team_barrier() between levels on GPU backends. */
     try {
-        for(int L = 0; L < seg->nlevels; L++) {
+        const int nlevels = seg->nlevels;
+        int l_top = nlevels;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        if constexpr (!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, Kokkos::HostSpace>::accessible) {
+            if(nlevels <= SIDX_BVH_MAX_LEVELS) {
+                l_top = sidx_find_top_level_collapse(seg->h_level_offsets, nlevels);
+            }
+        }
+#endif
+        for(int L = 0; L < l_top; L++) {
             Kokkos::parallel_for("sidx_widen_level",
                                  Kokkos::RangePolicy<>(seg->h_level_offsets[L], seg->h_level_offsets[L + 1]),
                                  KOKKOS_LAMBDA(int q) {
@@ -4936,6 +5110,10 @@ static int sidx_widen_all_levels(gpu_index_segment_t *seg)
                 if(node->left < 0) {sidx_widen_plain(node, tiles[-(node->left + 1)]);}
                 else {sidx_widen_plain(node, bvh[node->left]); sidx_widen_plain(node, bvh[node->right]);}
             });
+        }
+        if(l_top < nlevels) {
+            sidx_launch_bvh_top_levels<true>(Kokkos::DefaultExecutionSpace(), "sidx_widen_top_levels",
+                                             seg->h_level_offsets, l_top, nlevels, bvh, tiles, level_nodes);
         }
         Kokkos::fence(fence_label);
     } catch(...) {
@@ -5155,9 +5333,6 @@ static int sidx_tiles_bound(int num_members)
 {
     return num_members / TILE_TARGET_SIZE + (num_members % TILE_TARGET_SIZE != 0) + 1;
 }
-
-/* A BVH over at most INT_MAX tiles has at most this many levels (sidx_bvh_levels). */
-static constexpr int SIDX_BVH_MAX_LEVELS = 32;
 
 /* The levels of the BVH over ntiles tiles (sidx_bvh_shape: a midpoint split, so ceil(log2(ntiles)) + 1). */
 static int sidx_bvh_levels(int ntiles)
@@ -5480,12 +5655,23 @@ void sidx_summary_add_member(struct SidxTileSummary &b, const struct SidxMember 
     if(m.hw > b.hw) {b.hw = m.hw;}
 }
 
-/* What a build counts about its members, summed over the members of a pass. */
+/* What a build counts about its members, summed over the members of a pass.
+ * hi_and/hi_or and lo_and/lo_or track varying key bits across the key pass
+ * at zero extra fence cost so 2-pass radix sort prunes invariant bit ranges. */
 struct SidxBuildTally {
     int refused, not_current, outside, outside_owned;
-    KOKKOS_INLINE_FUNCTION SidxBuildTally() : refused(0), not_current(0), outside(0), outside_owned(0) {}
+    uint64_t hi_and, hi_or, lo_and, lo_or;
+    KOKKOS_INLINE_FUNCTION SidxBuildTally()
+        : refused(0), not_current(0), outside(0), outside_owned(0),
+          hi_and(~(uint64_t)0), hi_or(0), lo_and(~(uint64_t)0), lo_or(0) {}
     KOKKOS_INLINE_FUNCTION SidxBuildTally &operator+=(const SidxBuildTally &o)
-    {refused += o.refused; not_current += o.not_current; outside += o.outside; outside_owned += o.outside_owned; return *this;}
+    {
+        refused += o.refused; not_current += o.not_current;
+        outside += o.outside; outside_owned += o.outside_owned;
+        hi_and &= o.hi_and; hi_or |= o.hi_or;
+        lo_and &= o.lo_and; lo_or |= o.lo_or;
+        return *this;
+    }
 };
 namespace Kokkos {
 template <> struct reduction_identity<SidxBuildTally> {
@@ -5746,17 +5932,22 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
                     c.refused++; key(s).hi = 0; key(s).lo = 0; return;
                 }
                 sidx_member_image(center, hw, image, &box_hw, &folds_up, &folds_down);
-                key(s) = sidx_member_key(image, frame);
-                if(key(s).hi & SIDX_KEY_OUTSIDE) {c.outside++; if(src.is_owned(o)) {c.outside_owned++;}}
+                const Morton128 mk = sidx_member_key(image, frame);
+                key(s) = mk;
+                c.hi_and &= mk.hi; c.hi_or |= mk.hi;
+                c.lo_and &= mk.lo; c.lo_or |= mk.lo;
+                if(mk.hi & SIDX_KEY_OUTSIDE) {c.outside++; if(src.is_owned(o)) {c.outside_owned++;}}
             }, Kokkos::Sum<SidxBuildTally>(keys_tally));
             gizmo_gpu_check_last_error("sidx_build_keys", num_members);
             report->n_outside = keys_tally.outside; report->n_outside_owned = keys_tally.outside_owned;
             if(keys_tally.refused > 0) {report->refused = 1; sidx_segment_free(seg); return SIDX_REFUSED_MEMBER;}
             /* 3. sort: only the key and the member ordinal move */
             if(num_members > 1) {
-                /* Small non-maintained device ghost segments: single-team in-LDS bitonic sort
-                 * avoids Kokkos::sort_by_key's temporary allocations and multi-fence BinSort storm. */
-                if constexpr (!kStageOnHost) {
+                const uint64_t lo_diff = keys_tally.lo_or & ~keys_tally.lo_and;
+                const uint64_t hi_diff = keys_tally.hi_or & ~keys_tally.hi_and;
+                if(lo_diff == 0 && hi_diff == 0) {
+                    /* All keys identical: already stably sorted with zero launches. */
+                } else if constexpr (!kStageOnHost) {
                     if(!maintained && num_members <= 1024) {
                         int pow2 = 1;
                         while(pow2 < num_members) {pow2 <<= 1;}
@@ -5812,12 +6003,121 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
                             }
                         });
                     } else {
-                        try {
-                            Kokkos::Experimental::sort_by_key(ex, Kokkos::subview(key, std::make_pair(0, num_members)),
-                                                              Kokkos::subview(member, std::make_pair(0, num_members)), Morton128Less{});
-                        } catch(const std::bad_alloc &) {
-                            throw SidxAllocationRefused((size_t)num_members * SIDX_SORT_BYTES_PER_MEMBER,
-                                                        SIDX_MEM_DEVICE, 1);
+                        bool radix_done = false;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+                        if constexpr (!Kokkos::SpaceAccessibility<Exec, Kokkos::HostSpace>::accessible) {
+                            const unsigned int lo_beg = lo_diff ? (unsigned int)__builtin_ctzll(lo_diff) : 0u;
+                            const unsigned int lo_end = lo_diff ? (unsigned int)(64 - __builtin_clzll(lo_diff)) : 0u;
+                            const unsigned int hi_beg = hi_diff ? (unsigned int)__builtin_ctzll(hi_diff) : 0u;
+                            const unsigned int hi_end = hi_diff ? (unsigned int)(64 - __builtin_clzll(hi_diff)) : 0u;
+                            const int nm = num_members;
+                            size_t need_tmp = 0, tmp1 = 0, tmp2 = 0;
+#if defined(KOKKOS_ENABLE_HIP)
+                            const hipStream_t stream = ex.hip_stream();
+                            auto query_tmp = [&](unsigned int b0, unsigned int b1, size_t &tb) {
+                                return rocprim::radix_sort_pairs(nullptr, tb,
+                                    (const uint64_t *)nullptr, (uint64_t *)nullptr,
+                                    (const int *)nullptr, (int *)nullptr, (size_t)nm, b0, b1, stream);
+                            };
+                            hipError_t qerr = hipSuccess;
+                            if(lo_diff) {qerr = query_tmp(lo_beg, lo_end, tmp1);}
+                            if(qerr == hipSuccess && hi_diff) {qerr = query_tmp(hi_beg, hi_end, tmp2);}
+                            const bool qok = (qerr == hipSuccess);
+#else
+                            const cudaStream_t stream = ex.cuda_stream();
+                            auto query_tmp = [&](unsigned int b0, unsigned int b1, size_t &tb) {
+                                return cub::DeviceRadixSort::SortPairs(nullptr, tb,
+                                    (const uint64_t *)nullptr, (uint64_t *)nullptr,
+                                    (const int *)nullptr, (int *)nullptr, nm, (int)b0, (int)b1, stream);
+                            };
+                            cudaError_t qerr = cudaSuccess;
+                            if(lo_diff) {qerr = query_tmp(lo_beg, lo_end, tmp1);}
+                            if(qerr == cudaSuccess && hi_diff) {qerr = query_tmp(hi_beg, hi_end, tmp2);}
+                            const bool qok = (qerr == cudaSuccess);
+#endif
+                            need_tmp = std::max<size_t>(1u, std::max(tmp1, tmp2));
+                            if(qok && g_sidx_radix_pool.acquire((size_t)nm, need_tmp)) {
+                                struct SidxRadixGuard {
+                                    bool active = true;
+                                    ~SidxRadixGuard() {
+                                        if(active) {
+                                            if(std::uncaught_exceptions()) {
+                                                try { Kokkos::fence("sidx_radix_unwind"); } catch(...) {}
+                                            }
+                                            g_sidx_radix_pool.in_use = false;
+                                            active = false;
+                                        }
+                                    }
+                                } radix_guard;
+                                uint64_t *const d_k0 = g_sidx_radix_pool.d_k0;
+                                uint64_t *const d_k1 = g_sidx_radix_pool.d_k1;
+                                int *const d_v0 = g_sidx_radix_pool.d_v0;
+                                int *const d_v1 = g_sidx_radix_pool.d_v1;
+                                void *const d_tmp = g_sidx_radix_pool.d_temp;
+                                size_t tb = g_sidx_radix_pool.temp_cap;
+#if defined(KOKKOS_ENABLE_HIP)
+                                auto run_pass = [&](const uint64_t *ki, uint64_t *ko, const int *vi, int *vo,
+                                                    unsigned int b0, unsigned int b1) {
+                                    size_t pass_tb = tb;
+                                    const hipError_t e = rocprim::radix_sort_pairs(d_tmp, pass_tb, ki, ko, vi, vo,
+                                                                                   (size_t)nm, b0, b1, stream);
+                                    if(e == hipErrorMemoryAllocation) {
+                                        ex.fence("sidx_radix_oom");
+                                        throw SidxAllocationRefused((size_t)nm * SIDX_SORT_BYTES_PER_MEMBER, SIDX_MEM_DEVICE, 1);
+                                    }
+                                    if(e != hipSuccess) {
+                                        ex.fence("sidx_radix_err");
+                                        throw std::runtime_error(std::string("sidx radix_sort_pairs failed: ") + hipGetErrorString(e));
+                                    }
+                                };
+#else
+                                auto run_pass = [&](const uint64_t *ki, uint64_t *ko, const int *vi, int *vo,
+                                                    unsigned int b0, unsigned int b1) {
+                                    size_t pass_tb = tb;
+                                    const cudaError_t e = cub::DeviceRadixSort::SortPairs(d_tmp, pass_tb, ki, ko, vi, vo,
+                                                                                          nm, (int)b0, (int)b1, stream);
+                                    if(e == cudaErrorMemoryAllocation) {
+                                        ex.fence("sidx_radix_oom");
+                                        throw SidxAllocationRefused((size_t)nm * SIDX_SORT_BYTES_PER_MEMBER, SIDX_MEM_DEVICE, 1);
+                                    }
+                                    if(e != cudaSuccess) {
+                                        ex.fence("sidx_radix_err");
+                                        throw std::runtime_error(std::string("sidx DeviceRadixSort failed: ") + cudaGetErrorString(e));
+                                    }
+                                };
+#endif
+                                if(lo_diff && hi_diff) {
+                                    Kokkos::parallel_for("sidx_radix_init_lo", Kokkos::RangePolicy<Exec>(ex, 0, nm),
+                                        KOKKOS_LAMBDA(int s) { d_k0[s] = key(s).lo; d_v0[s] = s; });
+                                    run_pass(d_k0, d_k1, d_v0, d_v1, lo_beg, lo_end);
+                                    Kokkos::parallel_for("sidx_radix_gather_hi", Kokkos::RangePolicy<Exec>(ex, 0, nm),
+                                        KOKKOS_LAMBDA(int k) {
+                                            const int s = d_v1[k];
+                                            d_k0[k] = key(s).hi;
+                                            d_v0[k] = member(s);
+                                        });
+                                    run_pass(d_k0, d_k1, d_v0, member.data(), hi_beg, hi_end);
+                                } else if(hi_diff) {
+                                    Kokkos::parallel_for("sidx_radix_init_hi", Kokkos::RangePolicy<Exec>(ex, 0, nm),
+                                        KOKKOS_LAMBDA(int s) { d_k0[s] = key(s).hi; d_v0[s] = member(s); });
+                                    run_pass(d_k0, d_k1, d_v0, member.data(), hi_beg, hi_end);
+                                } else {
+                                    Kokkos::parallel_for("sidx_radix_init_lo_only", Kokkos::RangePolicy<Exec>(ex, 0, nm),
+                                        KOKKOS_LAMBDA(int s) { d_k0[s] = key(s).lo; d_v0[s] = member(s); });
+                                    run_pass(d_k0, d_k1, d_v0, member.data(), lo_beg, lo_end);
+                                }
+                                radix_done = true;
+                            }
+                        }
+#endif
+                        if(!radix_done) {
+                            try {
+                                Kokkos::Experimental::sort_by_key(ex, Kokkos::subview(key, std::make_pair(0, num_members)),
+                                                                  Kokkos::subview(member, std::make_pair(0, num_members)), Morton128Less{});
+                            } catch(const std::bad_alloc &) {
+                                throw SidxAllocationRefused((size_t)num_members * SIDX_SORT_BYTES_PER_MEMBER,
+                                                            SIDX_MEM_DEVICE, 1);
+                            }
                         }
                     }
                 } else {
@@ -5857,10 +6157,21 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
             }
         } ghost_bvh_guard;
         bool async_ghost_bvh = false;
+        bool use_dev_bvh_1wg = false;
+#if defined(KOKKOS_ENABLE_HIP)
+        constexpr int kDevBvhMaxTiles = 2048;
+#elif defined(KOKKOS_ENABLE_CUDA)
+        constexpr int kDevBvhMaxTiles = 1024;
+#else
+        constexpr int kDevBvhMaxTiles = 0;
+#endif
         if(!kStageOnHost) {
             if(sidx_alloc_kept(seg, maintained, plan, report)) {return SIDX_ALLOCATION_REFUSED;}
             if constexpr (!kStageOnHost) {
-                if(!maintained && !g_sidx_ghost_pool.bvh_in_use
+                if(!maintained && ntiles >= 1 && ntiles <= kDevBvhMaxTiles && plan.nlevels <= SIDX_BVH_MAX_LEVELS) {
+                    use_dev_bvh_1wg = true;
+                }
+                if(!maintained && !use_dev_bvh_1wg && !g_sidx_ghost_pool.bvh_in_use
                    && g_sidx_ghost_pool.ensure_bvh_upload((size_t)plan.nnodes, (size_t)ntiles)) {
                     g_sidx_ghost_pool.bvh_in_use = true;
                     ghost_bvh_guard.active = true;
@@ -5869,18 +6180,20 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
             }
             p_tiles = seg->d_tiles; p_bvh = seg->d_bvh; p_pool = seg->d_pool; p_rows = seg->d_compact_xyzh;
             p_slot = seg->d_slot_of; p_folds = seg->d_shear_folds;
-            /* the level schedule is kept by a maintained segment, borrowed from the ghost pool when
+            /* the level schedule is kept by a maintained segment, skipped when use_dev_bvh_1wg builds
+             * the ghost BVH directly in 1 workgroup on the device, borrowed from the ghost pool when
              * async_ghost_bvh is active, or taken as a working array otherwise */
             p_level = maintained ? (void *)seg->d_level_nodes
-                    : (async_ghost_bvh ? (void *)g_sidx_ghost_pool.d_level_tmp
-                                       : scratch.take(plan.level_nodes, "ngl_sidx_build_level_nodes"));
+                    : (use_dev_bvh_1wg ? nullptr
+                       : (async_ghost_bvh ? (void *)g_sidx_ghost_pool.d_level_tmp
+                                          : scratch.take(plan.level_nodes, "ngl_sidx_build_level_nodes")));
         }
         Kokkos::View<sfc_tile_t*, Mem, UV> tiles((sfc_tile_t *)p_tiles, (size_t)ntiles);
         Kokkos::View<tile_bvh_node_t*, Mem, UV> bvh((tile_bvh_node_t *)p_bvh, (size_t)plan.nnodes);
         Kokkos::View<int*, Mem, UV> pool((int *)p_pool, (size_t)nslots);
         Kokkos::View<double*, Mem, UV> rows((double *)p_rows, (size_t)nslots * SIDX_ROW_WIDTH);
         Kokkos::View<int*, Mem, UV> slot_of((int *)p_slot, n_slot_of);
-        Kokkos::View<int*, Mem, UV> level_nodes((int *)p_level, (size_t)plan.nnodes);
+        Kokkos::View<int*, Mem, UV> level_nodes((int *)p_level, p_level ? (size_t)plan.nnodes : 0u);
         Kokkos::View<int*, Mem, UV> shear_folds((int *)p_folds, p_folds ? n_folds : 0);
         Kokkos::deep_copy(ex, pool, -1);
         if(n_slot_of) {Kokkos::deep_copy(ex, slot_of, -1);}
@@ -5929,65 +6242,209 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
         /* whether every member was already at ti_ref, and any member the fold could not bound */
         report->all_current = (fold_tally.not_current == 0);
         if(fold_tally.refused > 0) {report->refused = 1; sidx_segment_free(seg); return SIDX_REFUSED_MEMBER;}
-        /* 5. Keep the host shape alive through the ordered level launches.
-         * Acquire scratch leaf_of_tile BEFORE host_side.take() so kStageOnHost=true
-         * maintains strict LIFO mymalloc ordering on both normal exit and unwind.
-         * For non-maintained device ghost segments backed by the persistent pinned upload
-         * pool, the copies and level kernels stay async on `ex` with zero trailing fence. */
-        Kokkos::View<int*, Mem, UV> bvh_level_nodes = level_nodes;
-        Kokkos::View<int*, Mem, UV> leaf_of_tile(
-            async_ghost_bvh ? g_sidx_ghost_pool.d_leaf_tmp : (int *)scratch.take(plan.leaf_of_tile, "ngl_sidx_build_leaf_of_tile"),
-            (size_t)ntiles);
-        SidxBvhShape shape;
-        SidxScratch<true> host_side;
-        sidx_bvh_shape(shape, plan, host_side.take(plan.bvh_shape, "ngl_sidx_build_bvh_shape"));
+        /* 5. Build BVH: for non-maintained device ghost segments up to kDevBvhMaxTiles,
+         * build the exact midpoint-split root-at-0 BVH in parallel level-by-level inside
+         * ONE single-workgroup device kernel (0 host shape work, 0 H2D copies, 1 launch, 0 fences).
+         * Otherwise use host sidx_bvh_shape + level launches (with top levels <=512 collapsed on GPU). */
+        bool dev_bvh_built = false;
         double looseness = 0;
-        try {
-            if constexpr (!kStageOnHost) {
-                if(async_ghost_bvh) {
-                    memcpy(g_sidx_ghost_pool.h_bvh_pin, shape.nodes, (size_t)shape.nnodes * sizeof(tile_bvh_node_t));
-                    memcpy(g_sidx_ghost_pool.h_level_pin, shape.level_nodes, (size_t)shape.nnodes * sizeof(int));
-                    memcpy(g_sidx_ghost_pool.h_leaf_pin, shape.leaf_of_tile, (size_t)ntiles * sizeof(int));
-                    Kokkos::deep_copy(ex, bvh, Kokkos::View<const tile_bvh_node_t*, GIZMO_KOKKOS_PINNED_HOST_SPACE, UV>(g_sidx_ghost_pool.h_bvh_pin, (size_t)shape.nnodes));
-                    Kokkos::deep_copy(ex, bvh_level_nodes, Kokkos::View<const int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, UV>(g_sidx_ghost_pool.h_level_pin, (size_t)shape.nnodes));
-                    Kokkos::deep_copy(ex, leaf_of_tile, Kokkos::View<const int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, UV>(g_sidx_ghost_pool.h_leaf_pin, (size_t)ntiles));
+        SidxBvhShape shape{};
+        if constexpr (!kStageOnHost) {
+            if(use_dev_bvh_1wg) {
+                const int nnodes_dev = plan.nnodes;
+                using ScratchInt = Kokkos::View<int *, typename Exec::scratch_memory_space, UV>;
+                using BvhPol = Kokkos::TeamPolicy<Exec, Kokkos::LaunchBounds<256, 1>>;
+                using BvhMem = typename BvhPol::member_type;
+                constexpr int kBvhTeam = 256;
+                const size_t shmem_b =
+                    ScratchInt::shmem_size((size_t)nnodes_dev) * 2u
+                    + ScratchInt::shmem_size((size_t)ntiles)
+                    + ScratchInt::shmem_size((size_t)kBvhTeam)
+                    + ScratchInt::shmem_size((size_t)(SIDX_BVH_MAX_LEVELS + 2));
+                BvhPol probe_pol(ex, 1, kBvhTeam, 1);
+                probe_pol.set_scratch_size(0, Kokkos::PerTeam(shmem_b));
+                if((size_t)probe_pol.scratch_size_max(0) >= shmem_b) {
+                    const auto bvh_1wg = KOKKOS_LAMBDA(const BvhMem &team) {
+                        ScratchInt s_q_t0(team.team_scratch(0), nnodes_dev);
+                        ScratchInt s_q_t1(team.team_scratch(0), nnodes_dev);
+                        ScratchInt s_scan(team.team_scratch(0), ntiles);
+                        ScratchInt s_blk(team.team_scratch(0), kBvhTeam);
+                        ScratchInt s_lvl_off(team.team_scratch(0), SIDX_BVH_MAX_LEVELS + 2);
+                        const int tid = team.team_rank();
+                        const int tsize = team.team_size();
+                        if(tid == 0) {
+                            s_q_t0(0) = 0;
+                            s_q_t1(0) = ntiles;
+                            bvh(0).parent = -1;
+                            s_lvl_off(0) = 0;
+                            s_lvl_off(SIDX_BVH_MAX_LEVELS + 1) = 0;
+                        }
+                        team.team_barrier();
+                        int lvl = 0, lvl_beg = 0, lvl_end = 1;
+                        while(lvl_beg < lvl_end) {
+                            const int lvl_cnt = lvl_end - lvl_beg;
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, lvl_cnt), [&](int i) {
+                                const int nd = lvl_beg + i;
+                                s_scan(i) = (s_q_t1(nd) - s_q_t0(nd) > 1) ? 1 : 0;
+                            });
+                            team.team_barrier();
+                            const int chunk = (lvl_cnt + tsize - 1) / tsize;
+                            const int lo = tid * chunk;
+                            const int hi = (lo + chunk < lvl_cnt) ? (lo + chunk) : lvl_cnt;
+                            int my_sum = 0;
+                            for(int k = lo; k < hi; ++k) {my_sum += s_scan(k);}
+                            s_blk(tid) = my_sum;
+                            team.team_barrier();
+                            int total_int = 0;
+                            Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, tsize),
+                                [&](int j, int &upd, bool final) {
+                                    const int v = s_blk(j);
+                                    if(final) {s_blk(j) = upd;}
+                                    upd += v;
+                                }, total_int);
+                            if(tid == 0) {s_lvl_off(SIDX_BVH_MAX_LEVELS + 1) = total_int;}
+                            team.team_barrier();
+                            int cur = s_blk(tid);
+                            for(int k = lo; k < hi; ++k) {
+                                const int v = s_scan(k);
+                                s_scan(k) = cur;
+                                cur += v;
+                            }
+                            const int n_int = s_lvl_off(SIDX_BVH_MAX_LEVELS + 1);
+                            team.team_barrier();
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, lvl_cnt), [&](int i) {
+                                const int nd = lvl_beg + i;
+                                const int t0 = s_q_t0(nd), t1 = s_q_t1(nd);
+                                sidx_box_empty(&bvh(nd));
+                                if(t1 - t0 == 1) {
+                                    bvh(nd).left = -(t0 + 1);
+                                    bvh(nd).right = -(t0 + 1);
+                                    tiles(t0).bvh_leaf = nd;
+                                } else {
+                                    const int mid = (t0 + t1) / 2;
+                                    const int l = lvl_end + 2 * s_scan(i);
+                                    const int r = l + 1;
+                                    s_q_t0(l) = t0; s_q_t1(l) = mid;
+                                    s_q_t0(r) = mid; s_q_t1(r) = t1;
+                                    bvh(nd).left = l;
+                                    bvh(nd).right = r;
+                                    bvh(l).parent = nd;
+                                    bvh(r).parent = nd;
+                                }
+                            });
+                            team.team_barrier();
+                            ++lvl;
+                            if(tid == 0 && lvl <= SIDX_BVH_MAX_LEVELS) {s_lvl_off(lvl) = lvl_end;}
+                            lvl_beg = lvl_end;
+                            lvl_end = lvl_end + 2 * n_int;
+                            team.team_barrier();
+                        }
+                        for(int L = lvl - 1; L >= 0; --L) {
+                            const int beg = s_lvl_off(L), end = s_lvl_off(L + 1);
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, beg, end), [&](int nd) {
+                                tile_bvh_node_t *node = &bvh(nd);
+                                if(node->left < 0) {sidx_union_plain(node, tiles(-(node->left + 1)));}
+                                else {sidx_union_plain(node, bvh(node->left)); sidx_union_plain(node, bvh(node->right));}
+                            });
+                            team.team_barrier();
+                        }
+                    };
+                    if(probe_pol.team_size_max(bvh_1wg, Kokkos::ParallelForTag()) >= kBvhTeam) {
+                        Kokkos::parallel_for("sidx_build_bvh_dev_1wg", probe_pol, bvh_1wg);
+                        if(gizmo_gpu_check_launch_error("sidx_build_bvh_dev_1wg", nnodes_dev) != 0) {
+                            ex.fence("sidx_bvh_1wg_err");
+                            throw std::runtime_error("sidx_build_bvh_dev_1wg launch failed");
+                        }
+                        dev_bvh_built = true;
+                    }
+                }
+                if(!dev_bvh_built) {
+                    /* Runtime LDS fallback: acquire level_nodes & optional pinned upload cleanly. */
+                    if(!g_sidx_ghost_pool.bvh_in_use
+                       && g_sidx_ghost_pool.ensure_bvh_upload((size_t)plan.nnodes, (size_t)ntiles)) {
+                        g_sidx_ghost_pool.bvh_in_use = true;
+                        ghost_bvh_guard.active = true;
+                        async_ghost_bvh = true;
+                        p_level = (void *)g_sidx_ghost_pool.d_level_tmp;
+                    } else {
+                        p_level = scratch.take(plan.level_nodes, "ngl_sidx_build_level_nodes");
+                    }
+                    level_nodes = Kokkos::View<int*, Mem, UV>((int *)p_level, (size_t)plan.nnodes);
+                }
+            }
+        }
+        if(!dev_bvh_built) {
+            Kokkos::View<int*, Mem, UV> bvh_level_nodes = level_nodes;
+            Kokkos::View<int*, Mem, UV> leaf_of_tile(
+                async_ghost_bvh ? g_sidx_ghost_pool.d_leaf_tmp : (int *)scratch.take(plan.leaf_of_tile, "ngl_sidx_build_leaf_of_tile"),
+                (size_t)ntiles);
+            SidxScratch<true> host_side;
+            sidx_bvh_shape(shape, plan, host_side.take(plan.bvh_shape, "ngl_sidx_build_bvh_shape"));
+            try {
+                if constexpr (!kStageOnHost) {
+                    if(async_ghost_bvh) {
+                        memcpy(g_sidx_ghost_pool.h_bvh_pin, shape.nodes, (size_t)shape.nnodes * sizeof(tile_bvh_node_t));
+                        memcpy(g_sidx_ghost_pool.h_level_pin, shape.level_nodes, (size_t)shape.nnodes * sizeof(int));
+                        memcpy(g_sidx_ghost_pool.h_leaf_pin, shape.leaf_of_tile, (size_t)ntiles * sizeof(int));
+                        Kokkos::deep_copy(ex, bvh, Kokkos::View<const tile_bvh_node_t*, GIZMO_KOKKOS_PINNED_HOST_SPACE, UV>(g_sidx_ghost_pool.h_bvh_pin, (size_t)shape.nnodes));
+                        Kokkos::deep_copy(ex, bvh_level_nodes, Kokkos::View<const int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, UV>(g_sidx_ghost_pool.h_level_pin, (size_t)shape.nnodes));
+                        Kokkos::deep_copy(ex, leaf_of_tile, Kokkos::View<const int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, UV>(g_sidx_ghost_pool.h_leaf_pin, (size_t)ntiles));
+                    } else {
+                        Kokkos::deep_copy(ex, bvh, Kokkos::View<const tile_bvh_node_t*, Kokkos::HostSpace, UV>(shape.nodes, (size_t)shape.nnodes));
+                        Kokkos::deep_copy(ex, bvh_level_nodes, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.level_nodes, (size_t)shape.nnodes));
+                        Kokkos::deep_copy(ex, leaf_of_tile, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.leaf_of_tile, (size_t)ntiles));
+                    }
                 } else {
                     Kokkos::deep_copy(ex, bvh, Kokkos::View<const tile_bvh_node_t*, Kokkos::HostSpace, UV>(shape.nodes, (size_t)shape.nnodes));
                     Kokkos::deep_copy(ex, bvh_level_nodes, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.level_nodes, (size_t)shape.nnodes));
                     Kokkos::deep_copy(ex, leaf_of_tile, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.leaf_of_tile, (size_t)ntiles));
                 }
-            } else {
-                Kokkos::deep_copy(ex, bvh, Kokkos::View<const tile_bvh_node_t*, Kokkos::HostSpace, UV>(shape.nodes, (size_t)shape.nnodes));
-                Kokkos::deep_copy(ex, bvh_level_nodes, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.level_nodes, (size_t)shape.nnodes));
-                Kokkos::deep_copy(ex, leaf_of_tile, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.leaf_of_tile, (size_t)ntiles));
+                Kokkos::parallel_for("sidx_build_tile_leaf", Kokkos::RangePolicy<Exec>(ex, 0, ntiles), KOKKOS_LAMBDA(int t) {
+                    tiles(t).bvh_leaf = leaf_of_tile(t);
+                });
+                int l_top = shape.nlevels;
+                if constexpr (!kStageOnHost) {
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+                    if constexpr (!Kokkos::SpaceAccessibility<Exec, Kokkos::HostSpace>::accessible) {
+                        if(shape.nlevels <= SIDX_BVH_MAX_LEVELS) {
+                            l_top = sidx_find_top_level_collapse(shape.level_offsets, shape.nlevels);
+                        }
+                    }
+#endif
+                }
+                for(int L = 0; L < l_top; L++) {
+                    Kokkos::parallel_for("sidx_build_bvh_level",
+                        Kokkos::RangePolicy<Exec>(ex, shape.level_offsets[L], shape.level_offsets[L + 1]),
+                        KOKKOS_LAMBDA(int q) {
+                            tile_bvh_node_t *node = &bvh(bvh_level_nodes(q));
+                            if(node->left < 0) {sidx_union_plain(node, tiles(-(node->left + 1)));}
+                            else {sidx_union_plain(node, bvh(node->left)); sidx_union_plain(node, bvh(node->right));}
+                        });
+                }
+                if constexpr (!kStageOnHost) {
+                    if(l_top < shape.nlevels) {
+                        sidx_launch_bvh_top_levels<false>(ex, "sidx_build_bvh_top_levels",
+                                                          shape.level_offsets, l_top, shape.nlevels,
+                                                          bvh.data(), tiles.data(), bvh_level_nodes.data());
+                    }
+                }
+                if(maintained) {
+                    Kokkos::parallel_reduce("sidx_build_looseness", Kokkos::RangePolicy<Exec>(ex, 0, ntiles),
+                                            KOKKOS_LAMBDA(int t, double &w) {const double x = sidx_tile_looseness(tiles(t)); if(x > w) {w = x;}},
+                                            Kokkos::Max<double>(looseness));
+                } else if(!async_ghost_bvh) {
+                    ex.fence("sidx_build_bvh");
+                }
+                gizmo_gpu_check_last_error("sidx_build_bvh_level", shape.nlevels);
+            } catch(...) {
+                ex.fence("sidx_bvh_shape_recover");
+                throw;
             }
-            Kokkos::parallel_for("sidx_build_tile_leaf", Kokkos::RangePolicy<Exec>(ex, 0, ntiles), KOKKOS_LAMBDA(int t) {
-                tiles(t).bvh_leaf = leaf_of_tile(t);
-            });
-            for(int L = 0; L < shape.nlevels; L++) {
-                Kokkos::parallel_for("sidx_build_bvh_level",
-                    Kokkos::RangePolicy<Exec>(ex, shape.level_offsets[L], shape.level_offsets[L + 1]),
-                    KOKKOS_LAMBDA(int q) {
-                        tile_bvh_node_t *node = &bvh(bvh_level_nodes(q));
-                        if(node->left < 0) {sidx_union_plain(node, tiles(-(node->left + 1)));}
-                        else {sidx_union_plain(node, bvh(node->left)); sidx_union_plain(node, bvh(node->right));}
-                    });
-            }
-            if(maintained) {
-                Kokkos::parallel_reduce("sidx_build_looseness", Kokkos::RangePolicy<Exec>(ex, 0, ntiles),
-                                        KOKKOS_LAMBDA(int t, double &w) {const double x = sidx_tile_looseness(tiles(t)); if(x > w) {w = x;}},
-                                        Kokkos::Max<double>(looseness));
-            } else if(!async_ghost_bvh) {
-                ex.fence("sidx_build_bvh");
-            }
-            gizmo_gpu_check_last_error("sidx_build_bvh_level", shape.nlevels);
-        } catch(...) {
-            ex.fence("sidx_bvh_shape_recover");
-            throw;
+            host_side.release_to(0);
         }
-        host_side.release_to(0);
-        /* The build's transients go now; on the host route, before the index is allocated on the device and
-         * the stage copied to it once (the stage goes when this returns). */
+        /* The build's transients (member/key, plus host-shape level/leaf if !dev_bvh_built) go now:
+         * on dev_bvh_built, every transient was last read in sidx_build_fold whose parallel_reduce
+         * already fenced ex synchronously; step 5 touches only kept seg->d_tiles and seg->d_bvh. */
         scratch.release_to(transients, /*complete=*/true);
         if(kStageOnHost) {
             if(sidx_alloc_kept(seg, maintained, plan, report)) {return SIDX_ALLOCATION_REFUSED;}
@@ -6011,8 +6468,8 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
             seg->nlevels = shape.nlevels;
         }
         seg->ntiles = ntiles;
-        seg->bvh_nnodes = shape.nnodes;
-        seg->bvh_root = shape.nnodes - 1;
+        seg->bvh_nnodes = dev_bvh_built ? plan.nnodes : shape.nnodes;
+        seg->bvh_root = dev_bvh_built ? 0 : (shape.nnodes - 1);
         seg->num_pool = nslots;
         seg->source_base = src.base;
         seg->source_count = num_source;
@@ -6271,13 +6728,22 @@ static int sidx_build_segment_now(const struct SidxParticleSource &src, int main
     return SIDX_BUILT;
 }
 
-/* Single-kernel fused device builder for small non-maintained exact ghost segments (num_source <= 1024).
- * Replaces 8-12 launches + 3 blocking fences with 1 TeamPolicy(1, nthr, 32) launch + 0 intermediate fences.
+/* Single-kernel fused device builder for small non-maintained exact ghost segments
+ * (<=4096 on HIP with 64 KiB LDS, <=2048 on CUDA with 48 KiB default shmem).
+ * Stores 8-byte key.hi in LDS (SidxLdsHiOrScan) and borrows seg->d_compact_xyzh
+ * (unused until step 3) for key.lo tie-break reads on rare hi_a == hi_b collisions
+ * (zero extra HBM). Uses LaunchBounds<256, 1> for zero VGPR spills.
  * Leaves seg->valid = 0 until caller drains status_out_dev[0..3] ({refused, not_current, ntiles, nnodes})
  * at its end-of-build fence; caller walks seg via explicit root=0 call-local SidxSegmentView and owns an
  * unwind guard that fences before sidx_segment_free(seg) on any early exit. */
-union alignas(alignof(Morton128)) SidxLdsKeyOrScan {
-    Morton128 key;
+#if defined(KOKKOS_ENABLE_HIP)
+static constexpr int SIDX_FUSED_GHOST_MAX_SOURCE = 4096;
+#else
+static constexpr int SIDX_FUSED_GHOST_MAX_SOURCE = 2048;
+#endif
+
+union alignas(alignof(uint64_t)) SidxLdsHiOrScan {
+    uint64_t hi;
     int scan;
 };
 
@@ -6294,7 +6760,7 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
         (void)src; (void)policy; (void)ti_ref; (void)caller_label; (void)seg; (void)status_out_dev;
         return false;
     } else {
-        if(!status_out_dev || !seg || !src.exact || src.count <= 0 || src.count > 2048
+        if(!status_out_dev || !seg || !src.exact || src.count <= 0 || src.count > SIDX_FUSED_GHOST_MAX_SOURCE
            || src.P != P || !gizmo_particle_storage_device_reads_in_place()
            || gizmo_gpu_default_space_is_host()) {
             return false;
@@ -6335,17 +6801,20 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
         const int max_ntiles = sidx_tiles_bound(num_source);
         const struct SidxBuildMemoryPlan plan = sidx_build_memory_plan(num_source, num_source, max_ntiles,
                                                                        /*maintained=*/0, /*presorted=*/0);
-        if(!plan.fits || max_ntiles > 33) {return false;}
+        constexpr int kMaxFusedTiles = SIDX_FUSED_GHOST_MAX_SOURCE / TILE_TARGET_SIZE + 1;
+        constexpr int kMaxFusedNodes = 2 * kMaxFusedTiles;
+        if(!plan.fits || max_ntiles > kMaxFusedTiles) {return false;}
 
         using UV = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-        using ScratchSlot = Kokkos::View<SidxLdsKeyOrScan *, typename Exec::scratch_memory_space, UV>;
+        using ScratchSlot = Kokkos::View<SidxLdsHiOrScan *, typename Exec::scratch_memory_space, UV>;
         using ScratchInt = Kokkos::View<int *, typename Exec::scratch_memory_space, UV>;
-        using TeamMember = typename Kokkos::TeamPolicy<Exec>::member_type;
+        using FusedPol = Kokkos::TeamPolicy<Exec, Kokkos::LaunchBounds<256, 1>>;
+        using TeamMember = typename FusedPol::member_type;
         const size_t shmem_bytes =
             ScratchSlot::shmem_size(pow2)
             + ScratchInt::shmem_size(pow2)
-            + ScratchInt::shmem_size(65)
-            + ScratchInt::shmem_size(65)
+            + ScratchInt::shmem_size(kMaxFusedNodes)
+            + ScratchInt::shmem_size(kMaxFusedNodes)
             + ScratchInt::shmem_size(16)
             + ScratchInt::shmem_size(8);
 
@@ -6379,12 +6848,17 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
         tile_bvh_node_t *const d_bvh = seg->d_bvh;
         int *const d_pool = seg->d_pool;
         double *const d_rows = seg->d_compact_xyzh;
+        /* Reuse d_rows (nslots * 5 doubles >= num_source * 40 B, completely unused until step 3)
+         * to hold key.lo indexed by source ordinal o in [0, num_source) during step 2 bitonic sort. */
+        static_assert(sizeof(double) == sizeof(uint64_t) && alignof(double) == alignof(uint64_t),
+                      "d_rows reuse for key.lo requires matching size and alignment");
+        uint64_t *const d_lo_scratch = reinterpret_cast<uint64_t *>(d_rows);
 
         const auto fused_kernel = KOKKOS_LAMBDA(const TeamMember &team) {
             ScratchSlot s_slot(team.team_scratch(0), pow2);
             ScratchInt s_member(team.team_scratch(0), pow2);
-            ScratchInt s_q_t0(team.team_scratch(0), 65);
-            ScratchInt s_q_t1(team.team_scratch(0), 65);
+            ScratchInt s_q_t0(team.team_scratch(0), kMaxFusedNodes);
+            ScratchInt s_q_t1(team.team_scratch(0), kMaxFusedNodes);
             ScratchInt s_lvl_off(team.team_scratch(0), 16);
             ScratchInt s_meta(team.team_scratch(0), 8); /* [0]=nm,[1]=n_out,[2]=refused,[3]=not_cur,[4]=ntiles,[5]=nnodes,[6]=nlevels,[7]=unused */
 
@@ -6394,7 +6868,7 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
                 Kokkos::parallel_for(Kokkos::ThreadVectorRange(team, TILE_TARGET_SIZE), [&](int vl) {
                     const int i = blk * TILE_TARGET_SIZE + vl;
                     if(i < pow2) {
-                        s_slot(i) = SidxLdsKeyOrScan{};
+                        s_slot(i) = SidxLdsHiOrScan{};
                         s_slot(i).scan = (i < num_source && src.is_member(i)) ? 1 : 0;
                     }
                 });
@@ -6463,22 +6937,23 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
                             int current = 0, folds_up = 0, folds_down = 0;
                             if(src.position(o, ti_ref, tables, center, &hw, &current)) {
                                 Kokkos::atomic_inc(&s_meta(2));
-                                s_slot(i).key = {0ULL, 0ULL};
+                                s_slot(i).hi = 0ULL;
+                                d_lo_scratch[o] = 0ULL;
                             } else {
                                 sidx_member_image(center, hw, image, &box_hw, &folds_up, &folds_down);
                                 const Morton128 key = sidx_member_key(image, frame);
-                                s_slot(i).key = key;
+                                s_slot(i).hi = key.hi;
+                                d_lo_scratch[o] = key.lo;
                                 if(key.hi & SIDX_KEY_OUTSIDE) {Kokkos::atomic_inc(&s_meta(1));}
                             }
                         } else if(i < pow2) {
-                            s_slot(i).key = {UINT64_MAX, UINT64_MAX};
+                            s_slot(i).hi = UINT64_MAX;
                             s_member(i) = -1;
                         }
                     });
                 });
                 team.team_barrier();
                 if(s_meta(2) == 0 && pow2 > 1) {
-                    Morton128Less less{};
                     for(int k = 2; k <= pow2; k <<= 1) {
                         for(int j = k >> 1; j > 0; j >>= 1) {
                             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_blks_p2), [&](int blk) {
@@ -6489,16 +6964,24 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
                                         if(ixj > i) {
                                             const bool asc = ((i & k) == 0);
                                             const int ma = s_member(i), mb = s_member(ixj);
-                                            const bool a_lt_b = (ma >= 0 && mb < 0) ? true
-                                                              : (ma < 0 && mb >= 0) ? false
-                                                              : (ma < 0 && mb < 0) ? false
-                                                              : less(s_slot(i).key, s_slot(ixj).key);
-                                            const bool b_lt_a = (mb >= 0 && ma < 0) ? true
-                                                              : (mb < 0 && ma >= 0) ? false
-                                                              : (ma < 0 && mb < 0) ? false
-                                                              : less(s_slot(ixj).key, s_slot(i).key);
+                                            bool a_lt_b = false, b_lt_a = false;
+                                            if(ma >= 0 && mb < 0) {
+                                                a_lt_b = true;
+                                            } else if(ma < 0 && mb >= 0) {
+                                                b_lt_a = true;
+                                            } else if(ma >= 0 && mb >= 0) {
+                                                const uint64_t ha = s_slot(i).hi, hb = s_slot(ixj).hi;
+                                                if(ha != hb) {
+                                                    a_lt_b = (ha < hb);
+                                                    b_lt_a = (hb < ha);
+                                                } else {
+                                                    const uint64_t la = d_lo_scratch[ma], lb = d_lo_scratch[mb];
+                                                    a_lt_b = (la < lb);
+                                                    b_lt_a = (lb < la);
+                                                }
+                                            }
                                             if(asc ? b_lt_a : a_lt_b) {
-                                                const Morton128 tk = s_slot(i).key; s_slot(i).key = s_slot(ixj).key; s_slot(ixj).key = tk;
+                                                const uint64_t th = s_slot(i).hi; s_slot(i).hi = s_slot(ixj).hi; s_slot(ixj).hi = th;
                                                 s_member(i) = mb; s_member(ixj) = ma;
                                             }
                                         }
@@ -6639,10 +7122,10 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
         /* Explicit vector_length <= 32 for HIP+CUDA portability (CUDA max vector_length is 32;
          * TILE_TARGET_SIZE is 64 and ThreadVectorRange strides cleanly over 64 with 32 lanes). */
         try {
-            const int vmax = Kokkos::TeamPolicy<Exec>::vector_length_max();
+            const int vmax = FusedPol::vector_length_max();
             const int vlen = (vmax < 32) ? vmax : 32;
             if(vlen < 1) {return false;}
-            Kokkos::TeamPolicy<Exec> probe_pol(ex, 1, 8, vlen);
+            FusedPol probe_pol(ex, 1, 8, vlen);
             probe_pol.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
             const size_t max_sh = (size_t)probe_pol.scratch_size_max(0);
             const int max_t = probe_pol.team_size_max(fused_kernel, Kokkos::ParallelForTag());
@@ -6650,7 +7133,7 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
                 return false;
             }
             const int use_t = (max_t < 8) ? max_t : 8;
-            Kokkos::TeamPolicy<Exec> pol(ex, 1, use_t, vlen);
+            FusedPol pol(ex, 1, use_t, vlen);
             pol.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
             seg_owner.launched = true;
             Kokkos::parallel_for("sidx_build_ghost_small_fused", pol, fused_kernel);
@@ -8976,6 +9459,7 @@ extern "C" int gpu_ngb_build_scratch_trim_if_idle(void)
     trimmed |= ngl_ngb_pool_trim_if_idle();
     trimmed |= ngl_shared_pool_trim_if_idle();
     trimmed |= g_sidx_ghost_pool.trim_if_idle(false);
+    trimmed |= g_sidx_radix_pool.trim_if_idle(false);
     const bool trim_scratch   = !g_ngl_scratch_pool.acquiring && !g_ngl_scratch_pool.scratch_in_use
                              && (g_ngl_scratch_pool.scratch || g_ngl_scratch_pool.counts);
     const bool trim_query     = !g_ngl_scratch_pool.acquiring && !g_ngl_scratch_pool.query_in_use
@@ -9023,6 +9507,7 @@ extern "C" void gpu_ngb_build_scratch_release(void)
     (void) ngl_ngb_pool_trim_if_idle();
     (void) ngl_shared_pool_trim_if_idle();
     (void) g_sidx_ghost_pool.trim_if_idle(true);
+    (void) g_sidx_radix_pool.trim_if_idle(true);
     ngl_scratch_pool_free_unfenced();
 }
 
@@ -9529,7 +10014,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         if(!callers_array && P_shared == P) {pending.arm_status_clear(Kokkos::DefaultExecutionSpace());}
         const bool try_fused_ghost = pending.status_pinned
             && !gizmo_gpu_default_space_is_host()
-            && src.count > 0 && src.count <= 2048
+            && src.count > 0 && src.count <= SIDX_FUSED_GHOST_MAX_SOURCE
             && pending.pin_small_meta();
         if(try_fused_ghost && sidx_try_build_ghost_small_fused_async(
                 src, radius_policy, t_now, caller_label, &pending.fresh_ghost, g_sidx_ghost_pool.d_small_meta)) {
