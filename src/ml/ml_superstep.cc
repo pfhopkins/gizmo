@@ -1649,6 +1649,20 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         ? *static_cast<const Kokkos::DefaultExecutionSpace *>(fg_exec)
         : default_exec;
 
+    MlModelLease l_pot[ML_SS_POT_SHELLS];
+    MlModelLease l_sec{};
+    MlModelLease l_tg{}, l_sg{}, l_th{};
+    auto release_companions = [&]() {
+        if(l_th.active)  {(void)ml_engine_release_lease_raw(l_th,  fg_exec);}
+        if(l_tg.active)  {(void)ml_engine_release_lease_raw(l_tg,  fg_exec);}
+        if(l_sg.active)  {(void)ml_engine_release_lease_raw(l_sg,  fg_exec);}
+        if(l_sec.active) {(void)ml_engine_release_lease_raw(l_sec, fg_exec);}
+        for(int s = ML_SS_POT_SHELLS - 1; s >= 0; s--) {
+            if(l_pot[s].active) {(void)ml_engine_release_lease_raw(l_pot[s], fg_exec);}
+        }
+    };
+
+  try {
     {
         const bool use_com_p = (c->pot_kind == 0);
         for(int d = 0; d < 3; d++) {
@@ -1722,20 +1736,12 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
     const int eff_mode = (c->mode == 1 && c->window_is_warmup_cls) ? 3 : c->mode;
     if(eff_mode == 1) {
         /* Mode 1 (Engine 1+2 3D Neural): verify & pin all 6 companion shells + secular via shared SSOT helper! */
-        MlModelLease l_pot[ML_SS_POT_SHELLS];
-        MlModelLease l_sec{};
         if(!ml_ss_verify_and_pin_6shell_bundle(lease, c->mp_state, g_ss_op_pot3d, g_ss_op_secular,
                                                fg_exec, false, l_pot, l_sec)) {
             rep.valid = 1;
             rep.veto_mask = ML_DEPLOY_VETO_LEASE;
             return true;
         }
-        auto release_companions = [&]() {
-            if(l_sec.active) {(void)ml_engine_release_lease_raw(l_sec, fg_exec);}
-            for(int s = ML_SS_POT_SHELLS - 1; s >= 0; s--) {
-                if(l_pot[s].active) {(void)ml_engine_release_lease_raw(l_pot[s], fg_exec);}
-            }
-        };
         if(n_local == 0) {
             release_companions();
             c->open_props_local.clear();
@@ -1819,13 +1825,19 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
 
         const bool split_gas_mode1 = (c->window_has_gas != 0);
         if(!split_gas_mode1) {
-            ml_ss_launch_neural_propose_kernel(
-                exec, d_in, d_out, d_ok, n_local, c->pot_kind, window_dt, r_cut_sp, F_max_p,
-                sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params,
-                c->open_anc_traj);
-            Kokkos::deep_copy(exec, h_out, d_out);
-            Kokkos::deep_copy(exec, h_ok, d_ok);
-            exec.fence();
+            try {
+                ml_ss_launch_neural_propose_kernel(
+                    exec, d_in, d_out, d_ok, n_local, c->pot_kind, window_dt, r_cut_sp, F_max_p,
+                    sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params,
+                    c->open_anc_traj);
+                Kokkos::deep_copy(exec, h_out, d_out);
+                Kokkos::deep_copy(exec, h_ok, d_ok);
+                exec.fence();
+            } catch(...) {
+                /* Fence while d_in/d_out/d_ok are still alive on stack before unwinding! */
+                try { exec.fence(); } catch(...) {}
+                throw;
+            }
         } else {
             /* Propagate non-gas members (central BH / stars) in Phi_grav via slot-0 gravity torus/secular;
              * gas members are propagated below via slot-1 Phi_eff_gas torus/secular + exact trajectory thermo! */
@@ -1838,25 +1850,31 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> dn_in("ml_ss_ng_in", nn);
                 Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> dn_out("ml_ss_ng_out", nn);
                 Kokkos::View<int *, Kokkos::DefaultExecutionSpace> dn_ok("ml_ss_ng_ok", nn);
-                auto hn_in = Kokkos::create_mirror_view(dn_in);
-                auto hn_out = Kokkos::create_mirror_view(dn_out);
-                auto hn_ok = Kokkos::create_mirror_view(dn_ok);
-                for(int q = 0; q < nn; q++) {
-                    const int k = ng_slots[(size_t)q];
-                    for(int j = 0; j < 7; j++) {hn_in(q, j) = h_in(k, j);}
-                }
-                Kokkos::deep_copy(exec, dn_in, hn_in);
-                ml_ss_launch_neural_propose_kernel(
-                    exec, dn_in, dn_out, dn_ok, nn, c->pot_kind, window_dt, r_cut_sp, F_max_p,
-                    sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params,
-                    c->open_anc_traj);
-                Kokkos::deep_copy(exec, hn_out, dn_out);
-                Kokkos::deep_copy(exec, hn_ok, dn_ok);
-                exec.fence();
-                for(int q = 0; q < nn; q++) {
-                    const int k = ng_slots[(size_t)q];
-                    for(int j = 0; j < 14; j++) {h_out(k, j) = hn_out(q, j);}
-                    h_ok(k) = hn_ok(q);
+                try {
+                    auto hn_in = Kokkos::create_mirror_view(dn_in);
+                    auto hn_out = Kokkos::create_mirror_view(dn_out);
+                    auto hn_ok = Kokkos::create_mirror_view(dn_ok);
+                    for(int q = 0; q < nn; q++) {
+                        const int k = ng_slots[(size_t)q];
+                        for(int j = 0; j < 7; j++) {hn_in(q, j) = h_in(k, j);}
+                    }
+                    Kokkos::deep_copy(exec, dn_in, hn_in);
+                    ml_ss_launch_neural_propose_kernel(
+                        exec, dn_in, dn_out, dn_ok, nn, c->pot_kind, window_dt, r_cut_sp, F_max_p,
+                        sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params,
+                        c->open_anc_traj);
+                    Kokkos::deep_copy(exec, hn_out, dn_out);
+                    Kokkos::deep_copy(exec, hn_ok, dn_ok);
+                    exec.fence();
+                    for(int q = 0; q < nn; q++) {
+                        const int k = ng_slots[(size_t)q];
+                        for(int j = 0; j < 14; j++) {h_out(k, j) = hn_out(q, j);}
+                        h_ok(k) = hn_ok(q);
+                    }
+                } catch(...) {
+                    /* Keep dn_in/dn_out/dn_ok alive through fence before unwinding! */
+                    try { exec.fence(); } catch(...) {}
+                    throw;
                 }
             }
         }
@@ -1868,15 +1886,12 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         std::vector<double> nn_gas_duc((size_t)n_local, 0.0);
         if(c->window_has_gas) {
             MlModelIdentity id_tg{}, id_sg{}, id_th{};
-            MlModelLease l_tg{}, l_sg{}, l_th{};
             const bool gas_leases_ok =
                 ml_engine_get_published_identity(g_ss_op_torus, 1, id_tg) &&
                 ml_engine_acquire_lease_pinned_raw(g_ss_op_torus, 1, fg_exec, id_tg, l_tg, false) &&
                 ml_engine_get_published_identity(g_ss_op_secular, 1, id_sg) &&
                 ml_engine_acquire_lease_pinned_raw(g_ss_op_secular, 1, fg_exec, id_sg, l_sg, false);
             if(!gas_leases_ok) {
-                if(l_tg.active) {(void)ml_engine_release_lease_raw(l_tg, fg_exec);}
-                if(l_sg.active) {(void)ml_engine_release_lease_raw(l_sg, fg_exec);}
                 release_companions();
                 rep.valid = 0;
                 rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
@@ -1926,102 +1941,105 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> dg_out("ml_ss_gas_out", ng);
                 Kokkos::View<double *[2], Kokkos::DefaultExecutionSpace> dg_gout("ml_ss_gas_gout", ng);
                 Kokkos::View<int *, Kokkos::DefaultExecutionSpace> dg_ok("ml_ss_gas_ok", ng);
-                auto hg_in   = Kokkos::create_mirror_view(dg_in);
-                auto hg_gin  = Kokkos::create_mirror_view(dg_gin);
-                auto hg_out  = Kokkos::create_mirror_view(dg_out);
-                auto hg_gout = Kokkos::create_mirror_view(dg_gout);
-                auto hg_ok   = Kokkos::create_mirror_view(dg_ok);
-                for(int g = 0; g < ng; g++) {
-                    const int k = gas_slots[(size_t)g];
-                    const int i = c->member_indices[(size_t)k];
-                    for(int j = 0; j < 7; j++) {hg_in(g, j) = h_in(k, j);}
-                    hg_gin(g, 0) = (double)CellP[i].InternalEnergy;
-                    hg_gin(g, 1) = gas_lam_loc[(size_t)g];
-                    hg_gin(g, 2) = gas_pdv_loc[(size_t)g];
-                }
-                Kokkos::deep_copy(exec, dg_in, hg_in);
-                Kokkos::deep_copy(exec, dg_gin, hg_gin);
-                /* Evaluate ss_mp_thermo_3d directly on GPU from l_th.dev_params via the validated
-                 * lean dense-MLP kernel (fail-closed if architecture check rejects). */
-                bool th_mlp_ok = true;
-                if(has_th) {
-                    th_mlp_ok = ml_ss_launch_gas_thermo_mlp_kernel(
-                        exec, dg_in, dg_gin, ng, window_dt, c->open_r_cut,
-                        c->open_v_circ_ref, c->open_u_ref, (double)All.MinEgySpec,
-                        l_th.arch, l_th.dev_params, c->open_anc_traj);
-                }
-                if(l_th.active) {(void)ml_engine_release_lease_raw(l_th, fg_exec);}
-                MlSsPot3dShells sh_gas = c->mp_gas_state;
-                sh_gas.nn_nonzero = 0;
-                sh_gas.any_nonzero = sh_gas.mp_has_quad;
-#ifdef COOL_DISK_BETA
-                const int beta_on = (All.BetaCool_Beta > 0.0) ? 1 : 0;
-                const double beta_v = (double)All.BetaCool_Beta;
-                const double u_irr  = (double)All.BetaCool_u_irr;
-#else
-                const int beta_on = 0;
-                const double beta_v = 0.0;
-                const double u_irr  = 0.0;
-#endif
-                bool vslab_ok = th_mlp_ok;
-                if(vslab_ok && sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
-                    vslab_ok = ml_ss_evolve_disk_vert_slab_host(
-                        sh_gas.vert_slab, window_dt, beta_on, beta_v, u_irr, (double)All.MinEgySpec);
-                }
-                if(!vslab_ok) {
-                    for(int g = 0; g < ng; g++) {h_ok(gas_slots[(size_t)g]) = 0;}
-                } else {
-                    /* Pass live leased `sh` (with trained ss_pot_3d residual shells whenever active)
-                     * instead of stripping nn_nonzero; companion leases remain held until after fence(). */
-                    ml_ss_launch_neural_gas_propose_kernel(
-                        exec, dg_in, dg_gin, dg_out, dg_gout, dg_ok, ng, window_dt, r_cut_sp, F_max_p,
-                        c->open_gas_sp, sh_gas, sp, sh,
-                        l_tg.arch, l_tg.dev_params, l_sg.arch, l_sg.dev_params,
-                        x_c0[0], x_c0[1], x_c0[2], v_c0[0], v_c0[1], v_c0[2], a_c0[0], a_c0[1], a_c0[2],
-                        beta_on, beta_v, u_irr, (double)All.MinEgySpec, c->open_anc_traj);
-                    Kokkos::deep_copy(exec, hg_out, dg_out);
-                    Kokkos::deep_copy(exec, hg_gout, dg_gout);
-                    Kokkos::deep_copy(exec, hg_ok, dg_ok);
-                    exec.fence();
+                try {
+                    auto hg_in   = Kokkos::create_mirror_view(dg_in);
+                    auto hg_gin  = Kokkos::create_mirror_view(dg_gin);
+                    auto hg_out  = Kokkos::create_mirror_view(dg_out);
+                    auto hg_gout = Kokkos::create_mirror_view(dg_gout);
+                    auto hg_ok   = Kokkos::create_mirror_view(dg_ok);
                     for(int g = 0; g < ng; g++) {
                         const int k = gas_slots[(size_t)g];
-                        for(int j = 0; j < 14; j++) {h_out(k, j) = hg_out(g, j);}
-                        h_ok(k) = hg_ok(g);
-                        nn_gas_u1[(size_t)k]  = hg_gout(g, 0);
-                        nn_gas_duc[(size_t)k] = hg_gout(g, 1);
+                        const int i = c->member_indices[(size_t)k];
+                        for(int j = 0; j < 7; j++) {hg_in(g, j) = h_in(k, j);}
+                        hg_gin(g, 0) = (double)CellP[i].InternalEnergy;
+                        hg_gin(g, 1) = gas_lam_loc[(size_t)g];
+                        hg_gin(g, 2) = gas_pdv_loc[(size_t)g];
                     }
-#ifdef COOLING
-                    c->open_props_ne1.assign((size_t)n_local, 0.0);
-                    {
-                        std::vector<double> u0_v((size_t)ng), ua_v((size_t)ng), r0_v((size_t)ng);
-                        std::vector<double> u1_v((size_t)ng, 0.0), duc_v((size_t)ng, 0.0), ne1_v((size_t)ng, 0.0);
+                    Kokkos::deep_copy(exec, dg_in, hg_in);
+                    Kokkos::deep_copy(exec, dg_gin, hg_gin);
+                    /* Evaluate ss_mp_thermo_3d directly on GPU from l_th.dev_params via the validated
+                     * lean dense-MLP kernel (keep l_th pinned until after exec.fence()!). */
+                    bool th_mlp_ok = true;
+                    if(has_th) {
+                        th_mlp_ok = ml_ss_launch_gas_thermo_mlp_kernel(
+                            exec, dg_in, dg_gin, ng, window_dt, c->open_r_cut,
+                            c->open_v_circ_ref, c->open_u_ref, (double)All.MinEgySpec,
+                            l_th.arch, l_th.dev_params, c->open_anc_traj);
+                    }
+                    MlSsPot3dShells sh_gas = c->mp_gas_state;
+                    sh_gas.nn_nonzero = 0;
+                    sh_gas.any_nonzero = sh_gas.mp_has_quad;
+#ifdef COOL_DISK_BETA
+                    const int beta_on = (All.BetaCool_Beta > 0.0) ? 1 : 0;
+                    const double beta_v = (double)All.BetaCool_Beta;
+                    const double u_irr  = (double)All.BetaCool_u_irr;
+#else
+                    const int beta_on = 0;
+                    const double beta_v = 0.0;
+                    const double u_irr  = 0.0;
+#endif
+                    bool vslab_ok = th_mlp_ok;
+                    if(vslab_ok && sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
+                        vslab_ok = ml_ss_evolve_disk_vert_slab_host(
+                            sh_gas.vert_slab, window_dt, beta_on, beta_v, u_irr, (double)All.MinEgySpec);
+                    }
+                    if(!vslab_ok) {
+                        exec.fence();
+                        for(int g = 0; g < ng; g++) {h_ok(gas_slots[(size_t)g]) = 0;}
+                    } else {
+                        /* Pass live leased `sh` (with trained ss_pot_3d residual shells whenever active)
+                         * instead of stripping nn_nonzero; companion leases remain held until after fence(). */
+                        ml_ss_launch_neural_gas_propose_kernel(
+                            exec, dg_in, dg_gin, dg_out, dg_gout, dg_ok, ng, window_dt, r_cut_sp, F_max_p,
+                            c->open_gas_sp, sh_gas, sp, sh,
+                            l_tg.arch, l_tg.dev_params, l_sg.arch, l_sg.dev_params,
+                            x_c0[0], x_c0[1], x_c0[2], v_c0[0], v_c0[1], v_c0[2], a_c0[0], a_c0[1], a_c0[2],
+                            beta_on, beta_v, u_irr, (double)All.MinEgySpec, c->open_anc_traj);
+                        Kokkos::deep_copy(exec, hg_out, dg_out);
+                        Kokkos::deep_copy(exec, hg_gout, dg_gout);
+                        Kokkos::deep_copy(exec, hg_ok, dg_ok);
+                        exec.fence();
                         for(int g = 0; g < ng; g++) {
                             const int k = gas_slots[(size_t)g];
-                            const int i = c->member_indices[(size_t)k];
-                            u0_v[(size_t)g] = (double)CellP[i].InternalEnergy;
-                            ua_v[(size_t)g] = nn_gas_u1[(size_t)k];
-                            const double x0 = h_in(k, 0), y0 = h_in(k, 1), z0 = h_in(k, 2);
-                            r0_v[(size_t)g] = sqrt(x0*x0 + y0*y0 + z0*z0);
+                            for(int j = 0; j < 14; j++) {h_out(k, j) = hg_out(g, j);}
+                            h_ok(k) = hg_ok(g);
+                            nn_gas_u1[(size_t)k]  = hg_gout(g, 0);
+                            nn_gas_duc[(size_t)k] = hg_gout(g, 1);
                         }
-                        if(!ss_eval_tabulated_cooling_step(c, /*use_neural=*/true, gas_slots.data(), ng,
-                                                           u0_v.data(), ua_v.data(), r0_v.data(), window_dt,
-                                                           u1_v.data(), duc_v.data(), ne1_v.data())) {
-                            for(int g = 0; g < ng; g++) {h_ok(gas_slots[(size_t)g]) = 0;}
-                        } else {
+#ifdef COOLING
+                        c->open_props_ne1.assign((size_t)n_local, 0.0);
+                        {
+                            std::vector<double> u0_v((size_t)ng), ua_v((size_t)ng), r0_v((size_t)ng);
+                            std::vector<double> u1_v((size_t)ng, 0.0), duc_v((size_t)ng, 0.0), ne1_v((size_t)ng, 0.0);
                             for(int g = 0; g < ng; g++) {
                                 const int k = gas_slots[(size_t)g];
-                                nn_gas_u1[(size_t)k]    = u1_v[(size_t)g];
-                                nn_gas_duc[(size_t)k]   = duc_v[(size_t)g];
-                                c->open_props_ne1[(size_t)k] = ne1_v[(size_t)g];
+                                const int i = c->member_indices[(size_t)k];
+                                u0_v[(size_t)g] = (double)CellP[i].InternalEnergy;
+                                ua_v[(size_t)g] = nn_gas_u1[(size_t)k];
+                                const double x0 = h_in(k, 0), y0 = h_in(k, 1), z0 = h_in(k, 2);
+                                r0_v[(size_t)g] = sqrt(x0*x0 + y0*y0 + z0*z0);
+                            }
+                            if(!ss_eval_tabulated_cooling_step(c, /*use_neural=*/true, gas_slots.data(), ng,
+                                                               u0_v.data(), ua_v.data(), r0_v.data(), window_dt,
+                                                               u1_v.data(), duc_v.data(), ne1_v.data())) {
+                                for(int g = 0; g < ng; g++) {h_ok(gas_slots[(size_t)g]) = 0;}
+                            } else {
+                                for(int g = 0; g < ng; g++) {
+                                    const int k = gas_slots[(size_t)g];
+                                    nn_gas_u1[(size_t)k]    = u1_v[(size_t)g];
+                                    nn_gas_duc[(size_t)k]   = duc_v[(size_t)g];
+                                    c->open_props_ne1[(size_t)k] = ne1_v[(size_t)g];
+                                }
                             }
                         }
-                    }
 #endif
+                    }
+                } catch(...) {
+                    /* Keep dg_* Kokkos views alive across fence before unwinding! */
+                    try { exec.fence(); } catch(...) {}
+                    throw;
                 }
             }
-            if(l_th.active) {(void)ml_engine_release_lease_raw(l_th, fg_exec);}
-            (void)ml_engine_release_lease_raw(l_tg, fg_exec);
-            (void)ml_engine_release_lease_raw(l_sg, fg_exec);
         }
         release_companions();
 
@@ -2336,6 +2354,16 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
     rep.saved_est_ms       = ms;
     rep.scratch_bytes_used = need;
     return true;
+  } catch(...) {
+    /* Confirm foreground execution space has fenced BEFORE releasing companion leases so no
+     * in-flight GPU kernel can read recycled storage; if fence fails, retain leases & let Engine 2 latch fatal! */
+    bool fence_ok = true;
+    try { exec.fence(); } catch(...) { fence_ok = false; }
+    if(fence_ok) {release_companions();}
+    rep.valid     = 0;
+    rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+    return false;
+  }
 }
 
 static bool ss_reduce_scratch_moments(void *vctx, const MlParticleKey *keys, int n_local,
@@ -2531,31 +2559,39 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     }
     const size_t n_part_u = (NumPart > 0) ? (size_t)NumPart : 0u;
     const size_t n_loc_u  = (n_local > 0) ? (size_t)n_local : 0u;
-    std::vector<uint8_t>       closing_supp_tmp(n_part_u, 0u);
+    /* Sparse O(n_local) staging: reuse pre-sized closing/cooling/inflight masks (zero whole-rank
+     * NumPart allocations or zero-fills on steady-state sparse commits, even on idle ranks!). */
+    if(c->is_closing_suppressed.size() < n_part_u) {c->is_closing_suppressed.resize(n_part_u, 0u);}
+    if(c->window_has_gas && c->is_cooling_suppressed.size() < n_part_u) {
+        c->is_cooling_suppressed.resize(n_part_u, 0u);
+    }
+    if(c->is_inflight.size() < n_part_u) {c->is_inflight.resize(n_part_u, 0u);}
     std::vector<MlParticleKey> closing_keys_tmp(keys, keys + n_loc_u);
     std::vector<int>           closing_idx_tmp;
     closing_idx_tmp.reserve(n_loc_u);
-    std::vector<uint8_t>       cooling_supp_tmp;
     std::vector<MlParticleKey> cooling_keys_tmp;
     std::vector<int>           cooling_idx_tmp;
     std::vector<int>           committed_gas_idx;
     if(c->window_has_gas) {
-        cooling_supp_tmp.assign(n_part_u, 0u);
         cooling_keys_tmp.reserve(n_loc_u);
         cooling_idx_tmp.reserve(n_loc_u);
         committed_gas_idx.reserve(n_loc_u);
     }
-    if(c->is_inflight.size() < n_part_u) {c->is_inflight.resize(n_part_u, 0u);}
     std::vector<int> staged_metal_idx;
     bool metal_prepared = false;
     if(!ss_mp_stage_metal_ledger_targets(c, c->open_ti_end, /*is_commit=*/true, staged_metal_idx, metal_prepared)) {
         return false;
     }
-    c->is_closing_suppressed.swap(closing_supp_tmp);
+    /* Clear ONLY previously touched mask entries in O(old_M_local) after all staging succeeded! */
+    for(int oi : c->closing_idx_local) {
+        if(oi >= 0 && (size_t)oi < c->is_closing_suppressed.size()) {c->is_closing_suppressed[(size_t)oi] = 0u;}
+    }
     c->closing_keys_local.swap(closing_keys_tmp);
     c->closing_idx_local.swap(closing_idx_tmp);
     if(c->window_has_gas) {
-        c->is_cooling_suppressed.swap(cooling_supp_tmp);
+        for(int oi : c->cooling_idx_local) {
+            if(oi >= 0 && (size_t)oi < c->is_cooling_suppressed.size()) {c->is_cooling_suppressed[(size_t)oi] = 0u;}
+        }
         c->cooling_keys_local.swap(cooling_keys_tmp);
         c->cooling_idx_local.swap(cooling_idx_tmp);
     }

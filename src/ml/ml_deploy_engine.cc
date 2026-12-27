@@ -146,6 +146,7 @@ struct MlDeployRegionState
     bool                   in_proposing         = false;
     bool                   proposal_completed   = false;
     bool                   exterior_published   = false;
+    bool                   local_fence_fault    = false;
     MlDeployTxnDesc        active_desc{};
     MlModelLease           active_lease{};
     const void            *active_fg_exec       = nullptr;
@@ -266,6 +267,7 @@ static void clear_txn_resources(MlDeployRegionState &r, bool already_fenced = fa
     r.in_proposing         = false;
     r.proposal_completed   = false;
     r.exterior_published   = false;
+    r.local_fence_fault    = false;
     if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
     r.active_desc          = MlDeployTxnDesc{};
     r.active_fg_exec       = nullptr;
@@ -922,15 +924,34 @@ bool ml_deploy_shadow_step_raw(MPI_Comm comm, int region_id, const MlParticleKey
 
     MlDeployProposalReport rep{};
     const SteadyClock::time_point t0 = SteadyClock::now();
+    bool fence_ok_1 = true;
     if(veto == 0ULL) {
-        const bool ok_prop = r.adapter.propose_into_scratch(
-            r.adapter.user_ctx, lease, keys, n_local, window_dt, r.policy.default_multi_step,
-            r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(), r.scratch_buf.size(),
-            rep, fg_exec_space);
+        bool ok_prop = false;
+        try {
+            ok_prop = r.adapter.propose_into_scratch(
+                r.adapter.user_ctx, lease, keys, n_local, window_dt, r.policy.default_multi_step,
+                r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(), r.scratch_buf.size(),
+                rep, fg_exec_space);
+        } catch(...) {
+            ok_prop = false;
+        }
         if(!ok_prop) {veto |= ML_DEPLOY_VETO_PROPOSAL_FAILED;}
         else {veto |= validate_proposal_report(r.policy, rep);}
+        try {
+            fence_exec_if_needed(fg_exec_space, host_sync_only);
+        } catch(...) {
+            fence_ok_1 = false;
+            veto |= ML_DEPLOY_VETO_PROPOSAL_FAILED;
+        }
     }
-    fence_exec_if_needed(fg_exec_space, host_sync_only);
+
+    int f1_loc = fence_ok_1 ? 1 : 0, f1_all = 0;
+    MPI_Allreduce(&f1_loc, &f1_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!f1_all) {
+        r.last_veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+        g_fatal_recovery_fault = true;
+        return false;
+    }
 
     uint64_t global_veto = 0ULL;
     MPI_Allreduce(&veto, &global_veto, 1, MPI_UINT64_T, MPI_BOR, comm);
@@ -949,8 +970,20 @@ bool ml_deploy_shadow_step_raw(MPI_Comm comm, int region_id, const MlParticleKey
     const double measured_ms = elapsed_ms_since(t0);
     const double eval_ms_loc = (rep.eval_ms > 0.0 && std::isfinite(rep.eval_ms))
                              ? std::max(rep.eval_ms, measured_ms) : measured_ms;
-    /* Fence fg_exec_space before releasing shadow scratch & lease so subsequent calls on another stream are safe. */
-    fence_exec_if_needed(fg_exec_space, host_sync_only);
+    /* Confirm fg_exec_space fenced cleanly before releasing shadow scratch & lease! */
+    bool fence_ok_2 = true;
+    try {
+        fence_exec_if_needed(fg_exec_space, host_sync_only);
+    } catch(...) {
+        fence_ok_2 = false;
+    }
+    int f2_loc = fence_ok_2 ? 1 : 0, f2_all = 0;
+    MPI_Allreduce(&f2_loc, &f2_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!f2_all) {
+        r.last_veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+        g_fatal_recovery_fault = true;
+        return false;
+    }
     if(lease.active) {
         if(!ml_engine_release_lease_raw(lease, host_sync_only ? nullptr : fg_exec_space)) {
             veto |= ML_DEPLOY_VETO_LEASE;
@@ -1096,13 +1129,25 @@ bool ml_deploy_propose(int region_id)
 
     MlDeployProposalReport rep{};
     const SteadyClock::time_point t0 = SteadyClock::now();
-    const bool ok_prop = r.adapter.propose_into_scratch(
-        r.adapter.user_ctx, r.active_lease,
-        r.local_keys.empty() ? nullptr : r.local_keys.data(),
-        (int)r.local_keys.size(),
-        r.active_desc.window_dt, r.active_desc.multi_step,
-        r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
-        r.scratch_buf.size(), rep, r.active_fg_exec);
+    bool ok_prop = false;
+    try {
+        ok_prop = r.adapter.propose_into_scratch(
+            r.adapter.user_ctx, r.active_lease,
+            r.local_keys.empty() ? nullptr : r.local_keys.data(),
+            (int)r.local_keys.size(),
+            r.active_desc.window_dt, r.active_desc.multi_step,
+            r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
+            r.scratch_buf.size(), rep, r.active_fg_exec);
+    } catch(...) {
+        ok_prop = false;
+    }
+    try {
+        fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+    } catch(...) {
+        r.local_fence_fault = true;
+        r.local_veto_mask  |= ML_DEPLOY_VETO_PROPOSAL_FAILED;
+        return false;
+    }
     const double measured_ms = elapsed_ms_since(t0);
 
     r.local_eval_ms      = (rep.eval_ms > 0.0 && std::isfinite(rep.eval_ms)) ? rep.eval_ms : measured_ms;
@@ -1124,12 +1169,30 @@ bool ml_deploy_propose(int region_id)
 MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t *out_global_veto_mask)
 {
     if(out_global_veto_mask) {*out_global_veto_mask = 0ULL;}
-    int fatal_loc = g_fatal_recovery_fault ? 1 : 0, fatal_any = 0;
-    MPI_Allreduce(&fatal_loc, &fatal_any, 1, MPI_INT, MPI_LOR, comm);
-    if(fatal_any) {
+    int fence_fault_loc = 0;
+    for(int i = 0; i < g_n_regions; i++) {
+        if(g_regions[i].used && g_regions[i].local_fence_fault) {fence_fault_loc = 1; break;}
+    }
+    int fatal_v[2] = {(g_fatal_recovery_fault || fence_fault_loc) ? 1 : 0, fence_fault_loc};
+    int fatal_any_v[2] = {0, 0};
+    MPI_Allreduce(fatal_v, fatal_any_v, 2, MPI_INT, MPI_LOR, comm);
+    if(fatal_any_v[0]) {
         g_fatal_recovery_fault = true;
-        discard_all_proposing_local();
-        if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROTOCOL_MISMATCH;}
+        if(fatal_any_v[1]) {
+            /* Unconfirmed foreground fence during propose: retain scratch/snap storage & leases! */
+            for(int i = 0; i < g_n_regions; i++) {
+                if(g_regions[i].used && g_regions[i].in_proposing) {
+                    g_regions[i].in_proposing       = false;
+                    g_regions[i].proposal_completed = false;
+                    g_regions[i].exterior_published = false;
+                    if(g_active_proposing_region == g_regions[i].region_id) {g_active_proposing_region = -1;}
+                }
+            }
+            if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;}
+        } else {
+            discard_all_proposing_local();
+            if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROTOCOL_MISMATCH;}
+        }
         return ML_DEPLOY_VOTE_FATAL_RECOVERY;
     }
 
@@ -1249,30 +1312,55 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
 
     /* Unanimous accept! Handle exterior proposal publication if exterior-coupled. */
     if(r.policy.exterior_mode != ML_EXTERIOR_NONE) {
-        bool pub_ok = false;
+        bool pub_ok       = false;
+        bool pub_fence_ok = true;
         try {
             pub_ok = r.adapter.publish_exterior_proposal(
                 r.adapter.user_ctx,
                 r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
                 r.scratch_bytes, r.active_fg_exec);
-            fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
         } catch(...) {
             pub_ok = false;
         }
-        r.exterior_published = true; /* Attempted on every rank -> undo every attempted publication on failure! */
-        int pub_i = pub_ok ? 1 : 0, pub_all = 0;
-        MPI_Allreduce(&pub_i, &pub_all, 1, MPI_INT, MPI_LAND, comm);
+        try {
+            fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+        } catch(...) {
+            pub_fence_ok = false;
+        }
+        r.exterior_published = true; /* Attempted on every rank -> undo only after unanimous fence confirmation! */
+        int pub_v[2] = {(pub_ok && pub_fence_ok) ? 1 : 0, pub_fence_ok ? 1 : 0};
+        int pub_all_v[2] = {0, 0};
+        MPI_Allreduce(pub_v, pub_all_v, 2, MPI_INT, MPI_LAND, comm);
+        const bool pub_all       = (pub_all_v[0] != 0);
+        const bool pub_fence_all = (pub_all_v[1] != 0);
+        if(!pub_fence_all) {
+            /* Unconfirmed publication fence: DO NOT invoke exterior undo or recycle transaction storage! */
+            r.in_proposing       = false;
+            r.proposal_completed = false;
+            r.exterior_published = false;
+            if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
+            r.econ.rejected++;
+            apply_replicated_rejection_and_cooldown(r, ML_DEPLOY_VETO_EXTERIOR_PUBLISH_FAIL, true);
+            if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_EXTERIOR_PUBLISH_FAIL;}
+            g_fatal_recovery_fault = true;
+            return ML_DEPLOY_VOTE_FATAL_RECOVERY;
+        }
         if(!pub_all) {
-            bool undo_ok = true;
+            bool undo_ok       = true;
+            bool undo_fence_ok = true;
             try {
                 if(r.adapter.rollback_exterior_proposal) {
                     undo_ok = r.adapter.rollback_exterior_proposal(r.adapter.user_ctx, r.active_fg_exec);
                 }
-                fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
             } catch(...) {
                 undo_ok = false;
             }
-            int u_i = undo_ok ? 1 : 0, u_all = 0;
+            try {
+                fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+            } catch(...) {
+                undo_fence_ok = false;
+            }
+            int u_i = (undo_ok && undo_fence_ok) ? 1 : 0, u_all = 0;
             MPI_Allreduce(&u_i, &u_all, 1, MPI_INT, MPI_LAND, comm);
             if(u_all) {
                 clear_txn_resources(r, /*already_fenced=*/true);
