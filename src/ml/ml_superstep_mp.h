@@ -117,7 +117,9 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     (defined(TRANSPORT_SUBCYCLE) && !(defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(COSMIC_RAY_FLUID)))
     f.unowned_ags_solid_sub = true;
 #endif
-#if defined(FREEZE_HYDRO) || defined(GRAVITY_ANALYTIC) || defined(HERMITE_INTEGRATION) || \
+#if defined(FREEZE_HYDRO) || defined(GRAVITY_ANALYTIC) || defined(GRAVITY_ANALYTIC_HARMONIC) || \
+    ((defined(GRAVITY_ANALYTIC_3D_KEPLER) || defined(GRAVITY_ANALYTIC_3D_CUSPQ)) && !defined(SELFGRAVITY_OFF)) || \
+    defined(HERMITE_INTEGRATION) || \
     defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(STELLAR_DILATION_LOCAL_FRAME) || \
     defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || \
     (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) || \

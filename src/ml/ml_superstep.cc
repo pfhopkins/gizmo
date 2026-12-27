@@ -389,6 +389,8 @@ struct MlSsLiveCtx
     uint64_t                 nn_async_sec1_tgen      = 0ULL;
     uint64_t                 nn_async_sec1_dtok      = 0ULL;
     std::vector<double>      nn_async_ref_pa;        /* Rank 0 only: <= 512 x 6 ref (pos,acc) for pot3d RMS gate */
+    double                   nn_async_ref_rms_before = 0.0; /* Baseline RMS on EXACT same <=512 rows */
+    double                   nn_async_ref_a2_floor   = 1.0e-30; /* Matching weight floor on same rows */
     uint64_t                 stat_prim_neural_wins   = 0ULL;
     uint64_t                 stat_prim_warmup_wins   = 0ULL;
     int                      ood_retrain_needed = 0;
@@ -953,6 +955,8 @@ void ss_record_carried_dp_indices(const std::vector<int> &indices)
 static inline bool ss_coreflow_eligible(void)
 {
 #if !defined(GIZMO_ML_STANDALONE_TEST) && !defined(PMGRID) && (NUMDIMS == 3) && \
+    !defined(GRAVITY_ANALYTIC_3D_KEPLER) && !defined(GRAVITY_ANALYTIC_3D_CUSPQ) && \
+    !defined(GRAVITY_ANALYTIC_HARMONIC) && \
     !(defined(GRAVITY_SPHERICAL_SYMMETRY) && !defined(SELFGRAVITY_OFF)) && \
     !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) && \
     !defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) && \
@@ -3112,66 +3116,86 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
         : 0.0;
 
     std::vector<double> loc_pa;
-    loc_pa.reserve((size_t)NumPart * 6u);
-    for(int i = 0; i < NumPart; i++) {
-        if(include_hydro_accel && P[i].Type != 0) {continue;}
-        /* On multi-species live N-body (e.g. 544k fine stars + coarse-softening halo DM), fit on
-         * non-gas particles sharing the core softening scale so 16x-softer DM forces do not bias
-         * the fine cusp (never exclude Type 0 gas whose ForceSoftening_KernelRadius is its hydro h!). */
-        if(!include_hydro_accel && P[i].Type != 0 && g_ss_ctx.pot_kind == 0 && eps_soft_phys > 0.0 &&
-           ForceSoftening_KernelRadius(i) > 2.0 * eps_soft_phys) {continue;}
-        double dx = P[i].Pos[0] - ctr[0];
-        double dy = P[i].Pos[1] - ctr[1];
-        double dz = P[i].Pos[2] - ctr[2];
-        const double r2_orig = dx*dx + dy*dy + dz*dz;
-        /* Never fit the central SMBH against its own zero self-gravity when recoil shifts it > 1e-5 from x_com! */
-        if(glob_has_bh && P[i].Type == 5 && r2_orig < 0.01 * r_cut * r_cut) {continue;}
-        if(r2_orig > 1.0e-10 && r2_orig <= r_cut * r_cut) {
-            double hx = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[0] : 0.0;
-            double hy = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[1] : 0.0;
-            double hz = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[2] : 0.0;
-            double gx = (double)P[i].GravAccel[0] - a_ctr[0];
-            double gy = (double)P[i].GravAccel[1] - a_ctr[1];
-            double gz = (double)P[i].GravAccel[2] - a_ctr[2];
-            if(monopole_only && disk_axis_opt != nullptr) {
-                const double zd = dx*disk_axis_opt[0] + dy*disk_axis_opt[1] + dz*disk_axis_opt[2];
-                dx -= zd * disk_axis_opt[0]; dy -= zd * disk_axis_opt[1]; dz -= zd * disk_axis_opt[2];
-                const double R2_cyl = dx*dx + dy*dy + dz*dz;
-                if(R2_cyl <= 1.0e-10) {continue;}
-                const double gzd = gx*disk_axis_opt[0] + gy*disk_axis_opt[1] + gz*disk_axis_opt[2];
-                gx -= gzd * disk_axis_opt[0]; gy -= gzd * disk_axis_opt[1]; gz -= gzd * disk_axis_opt[2];
-                const double hzd = hx*disk_axis_opt[0] + hy*disk_axis_opt[1] + hz*disk_axis_opt[2];
-                hx -= hzd * disk_axis_opt[0]; hy -= hzd * disk_axis_opt[1]; hz -= hzd * disk_axis_opt[2];
-                /* Bound static-fit radial pressure gradient to the smooth-disk enthalpy scale
-                 * |a_h,R| <= 2.5*(gamma-1)*u/R so a transient 1-cell vacuum inner-edge pressure cliff
-                 * cannot masquerade as a permanent central-mass boost (raw unclamped HydroAccel is
-                 * still used verbatim in baro_rms OOD gating!). */
-                if(include_hydro_accel && P[i].Type == 0) {
-                    const double R_cyl = sqrt(R2_cyl);
-                    const double u_loc = std::max((double)CellP[i].InternalEnergy, (double)All.MinEgySpec);
-                    const double a_p_cap = 8.0 * std::max(0.1, (double)(GAMMA_DEFAULT - 1.0)) * u_loc / R_cyl;
-                    const double h_mag = sqrt(hx*hx + hy*hy + hz*hz);
-                    if(h_mag > a_p_cap && h_mag > 1.0e-30) {
-                        const double sc = a_p_cap / h_mag;
-                        hx *= sc; hy *= sc; hz *= sc;
+    std::vector<int> rcounts, rdispls;
+    int pack_ok = 1;
+    try {
+        loc_pa.reserve((size_t)NumPart * 6u);
+        for(int i = 0; i < NumPart; i++) {
+            if(include_hydro_accel && P[i].Type != 0) {continue;}
+            /* On multi-species live N-body (e.g. 544k fine stars + coarse-softening halo DM), fit on
+             * non-gas particles sharing the core softening scale so 16x-softer DM forces do not bias
+             * the fine cusp (never exclude Type 0 gas whose ForceSoftening_KernelRadius is its hydro h!). */
+            if(!include_hydro_accel && P[i].Type != 0 && g_ss_ctx.pot_kind == 0 && eps_soft_phys > 0.0 &&
+               ForceSoftening_KernelRadius(i) > 2.0 * eps_soft_phys) {continue;}
+            double dx = P[i].Pos[0] - ctr[0];
+            double dy = P[i].Pos[1] - ctr[1];
+            double dz = P[i].Pos[2] - ctr[2];
+            const double r2_orig = dx*dx + dy*dy + dz*dz;
+            /* Never fit the central SMBH against its own zero self-gravity when recoil shifts it > 1e-5 from x_com! */
+            if(glob_has_bh && P[i].Type == 5 && r2_orig < 0.01 * r_cut * r_cut) {continue;}
+            if(r2_orig > 1.0e-10 && r2_orig <= r_cut * r_cut) {
+                double hx = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[0] : 0.0;
+                double hy = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[1] : 0.0;
+                double hz = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[2] : 0.0;
+                double gx = (double)P[i].GravAccel[0] - a_ctr[0];
+                double gy = (double)P[i].GravAccel[1] - a_ctr[1];
+                double gz = (double)P[i].GravAccel[2] - a_ctr[2];
+                if(monopole_only && disk_axis_opt != nullptr) {
+                    const double zd = dx*disk_axis_opt[0] + dy*disk_axis_opt[1] + dz*disk_axis_opt[2];
+                    dx -= zd * disk_axis_opt[0]; dy -= zd * disk_axis_opt[1]; dz -= zd * disk_axis_opt[2];
+                    const double R2_cyl = dx*dx + dy*dy + dz*dz;
+                    if(R2_cyl <= 1.0e-10) {continue;}
+                    const double gzd = gx*disk_axis_opt[0] + gy*disk_axis_opt[1] + gz*disk_axis_opt[2];
+                    gx -= gzd * disk_axis_opt[0]; gy -= gzd * disk_axis_opt[1]; gz -= gzd * disk_axis_opt[2];
+                    const double hzd = hx*disk_axis_opt[0] + hy*disk_axis_opt[1] + hz*disk_axis_opt[2];
+                    hx -= hzd * disk_axis_opt[0]; hy -= hzd * disk_axis_opt[1]; hz -= hzd * disk_axis_opt[2];
+                    /* Bound static-fit radial pressure gradient to the smooth-disk enthalpy scale
+                     * |a_h,R| <= 2.5*(gamma-1)*u/R so a transient 1-cell vacuum inner-edge pressure cliff
+                     * cannot masquerade as a permanent central-mass boost (raw unclamped HydroAccel is
+                     * still used verbatim in baro_rms OOD gating!). */
+                    if(include_hydro_accel && P[i].Type == 0) {
+                        const double R_cyl = sqrt(R2_cyl);
+                        const double u_loc = std::max((double)CellP[i].InternalEnergy, (double)All.MinEgySpec);
+                        const double a_p_cap = 8.0 * std::max(0.1, (double)(GAMMA_DEFAULT - 1.0)) * u_loc / R_cyl;
+                        const double h_mag = sqrt(hx*hx + hy*hy + hz*hz);
+                        if(h_mag > a_p_cap && h_mag > 1.0e-30) {
+                            const double sc = a_p_cap / h_mag;
+                            hx *= sc; hy *= sc; hz *= sc;
+                        }
                     }
                 }
+                const double ax = gx + hx;
+                const double ay = gy + hy;
+                const double az = gz + hz;
+                loc_pa.push_back(dx); loc_pa.push_back(dy); loc_pa.push_back(dz);
+                loc_pa.push_back(ax); loc_pa.push_back(ay); loc_pa.push_back(az);
             }
-            const double ax = gx + hx;
-            const double ay = gy + hy;
-            const double az = gz + hz;
-            loc_pa.push_back(dx); loc_pa.push_back(dy); loc_pa.push_back(dz);
-            loc_pa.push_back(ax); loc_pa.push_back(ay); loc_pa.push_back(az);
         }
+        rcounts.assign((size_t)NTask, 0);
+        rdispls.assign((size_t)NTask, 0);
+    } catch(...) {
+        pack_ok = 0;
     }
+    int pack_all = 0;
+    MPI_Allreduce(&pack_ok, &pack_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!pack_all) {all_pa_out.clear(); tot_cnt_out = 0; return false;}
+
     const int loc_cnt = (int)loc_pa.size();
-    std::vector<int> rcounts((size_t)NTask, 0), rdispls((size_t)NTask, 0);
     MPI_Gather(&loc_cnt, 1, MPI_INT, rcounts.data(), 1, MPI_INT, 0, comm);
     int tot_cnt = 0;
-    if(ThisTask == 0) {
-        for(int r = 0; r < NTask; r++) {rdispls[(size_t)r] = tot_cnt; tot_cnt += rcounts[(size_t)r];}
+    int rcv_ok = 1;
+    try {
+        if(ThisTask == 0) {
+            for(int r = 0; r < NTask; r++) {rdispls[(size_t)r] = tot_cnt; tot_cnt += rcounts[(size_t)r];}
+        }
+        all_pa_out.assign(ThisTask == 0 ? (size_t)tot_cnt : 0u, 0.0);
+    } catch(...) {
+        rcv_ok = 0;
     }
-    all_pa_out.assign(ThisTask == 0 ? (size_t)tot_cnt : 0u, 0.0);
+    int rcv_all = 0;
+    MPI_Allreduce(&rcv_ok, &rcv_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!rcv_all) {all_pa_out.clear(); tot_cnt_out = 0; return false;}
+
     MPI_Gatherv(loc_pa.empty() ? nullptr : loc_pa.data(), loc_cnt, MPI_DOUBLE,
                 all_pa_out.empty() ? nullptr : all_pa_out.data(), rcounts.data(), rdispls.data(), MPI_DOUBLE, 0, comm);
     tot_cnt_out = tot_cnt;
@@ -3191,7 +3215,9 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
     int mp_has_quad = 0;
     int axisym_z    = 0;
 
+    int fit_r0_ok = 1;
     if(ThisTask == 0 && tot_cnt >= 36) {
+        try {
         const int n_all = tot_cnt / 6;
         double r_lo_obs = 1.0e30, r_hi_obs = 0.0;
         std::vector<double> rs_all;
@@ -3524,7 +3550,13 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
                 }
             }
         }
+        } catch(...) {
+            fit_r0_ok = 0;
+        }
     }
+
+    MPI_Bcast(&fit_r0_ok, 1, MPI_INT, 0, comm);
+    if(!fit_r0_ok) {all_pa_out.clear(); tot_cnt_out = 0; return false;}
 
     MPI_Bcast(&r_min, 1, MPI_DOUBLE, 0, comm);
     MPI_Bcast(&r_max, 1, MPI_DOUBLE, 0, comm);
@@ -5035,6 +5067,8 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         uint64_t tor0_tgen_r0 = 0ULL;
         uint64_t tor0_dtok_r0 = 0ULL;
         std::vector<double> ref_pa_r0;
+        double ref_rms_before_r0 = 0.0;
+        double ref_a2_floor_r0   = 1.0e-30;
 
         if(stage1_ok && ThisTask == 0) {
             try {
@@ -5070,11 +5104,23 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                 pot_nonzero = (g_ss_ctx.pot_kind != 0 && pot3d_diag_rms > 1.0e-3) ? 1 : 0;
                 if(pot_nonzero) {
                     axisym_z = 0; mp_tmp.axisym_z = 0;
-                    const int ref_step = (n_all > 512) ? (n_all / 512) : 1;
-                    ref_pa_r0.reserve((size_t)std::min(n_all, 512) * 6u);
-                    for(int k = 0; k < n_all; k += ref_step) {
-                        for(int j = 0; j < 6; j++) {ref_pa_r0.push_back(all_pa[6*k + j]);}
+                    const int n_ref_take = std::min(n_all, 512);
+                    ref_pa_r0.reserve((size_t)n_ref_take * 6u);
+                    double ref_e2_b = 0.0;
+                    for(int j = 0; j < n_ref_take; j++) {
+                        const int k = (n_ref_take < n_all)
+                                    ? (int)((int64_t)j * (int64_t)n_all / (int64_t)n_ref_take) : j;
+                        const double x  = all_pa[6*k+0], y  = all_pa[6*k+1], z  = all_pa[6*k+2];
+                        const double ax = all_pa[6*k+3], ay = all_pa[6*k+4], az = all_pa[6*k+5];
+                        for(int c = 0; c < 6; c++) {ref_pa_r0.push_back(all_pa[6*k + c]);}
+                        double pl = 0.0, al[3] = {0, 0, 0};
+                        ml_ss_eval_learned_3d_dev(sp, mp_tmp, x, y, z, pl, al);
+                        const double rx = al[0] - ax, ry = al[1] - ay, rz = al[2] - az;
+                        const double a2 = ax*ax + ay*ay + az*az;
+                        ref_e2_b += (rx*rx + ry*ry + rz*rz) / (a2 > a2_diag_floor ? a2 : a2_diag_floor);
                     }
+                    ref_rms_before_r0 = sqrt(ref_e2_b / (double)std::max(1, n_ref_take));
+                    ref_a2_floor_r0   = a2_diag_floor;
                 }
 
                 for(int s = 0; s < ML_SS_POT_SHELLS && stage1_ok; s++) {
@@ -5385,7 +5431,11 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         g_ss_ctx.nn_async_open_gas_sp    = gas_sp_fit;
         g_ss_ctx.nn_async_mp_gas_state   = mp_gas_fit;
         g_ss_ctx.nn_async_gas_pot_valid  = gas_pot_fit_valid;
-        if(ThisTask == 0) {g_ss_ctx.nn_async_ref_pa.swap(ref_pa_r0);}
+        if(ThisTask == 0) {
+            g_ss_ctx.nn_async_ref_pa.swap(ref_pa_r0);
+            g_ss_ctx.nn_async_ref_rms_before = ref_rms_before_r0;
+            g_ss_ctx.nn_async_ref_a2_floor   = ref_a2_floor_r0;
+        }
         restore_live_fits();
 
         g_ss_ctx.nn_async_has_gas        = g_ss_ctx.has_gas_core ? 1 : 0;
@@ -5558,17 +5608,18 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                 const double p_bnd = fabs(p0_val + shell_phi_offset[s]) + g_ss_ctx.nn_async_sh_r_hi[s] * f_s;
                 if(p_bnd > phi3d_max_all) {phi3d_max_all = p_bnd;}
             }
-            /* Self-checking before/after live acceleration RMS gate: accept 3D NN residual shells
-             * ONLY if they reduce live acceleration RMS by > 25% without Lipschitz force blow-up! */
+            /* Self-checking before/after live acceleration RMS gate: evaluate both baseline and
+             * neural residual shells on the EXACT SAME <= 512 retained rows & weight floor! */
             int accept_nn = 1;
             double diag_rms_out = g_ss_ctx.nn_async_pot3d_rms;
             if(ThisTask == 0) {
                 const int n_ref = (int)(g_ss_ctx.nn_async_ref_pa.size() / 6u);
-                const double rms_before_nn = g_ss_ctx.nn_async_pot3d_rms;
-                const double f_cap_ok = std::max(10.0 * g_ss_ctx.nn_async_F_max_mp, 1.0e3);
-                if(n_ref <= 0 || f_nn_max > f_cap_ok) {
-                    accept_nn = 0;
-                    diag_rms_out = rms_before_nn;
+                const double rms_before_ref = g_ss_ctx.nn_async_ref_rms_before;
+                const double a2_fl          = g_ss_ctx.nn_async_ref_a2_floor;
+                const double f_cap_ok       = std::max(10.0 * g_ss_ctx.nn_async_F_max_mp, 1.0e3);
+                if(n_ref <= 0 || !(rms_before_ref > 0.0) || f_nn_max > f_cap_ok) {
+                    accept_nn    = 0;
+                    diag_rms_out = g_ss_ctx.nn_async_pot3d_rms;
                 } else {
                     MlSsPot3dShells sh_h = g_ss_ctx.nn_async_mp_state;
                     sh_h.arch        = l_pot[0].arch;
@@ -5590,13 +5641,14 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         double pl = 0.0, al[3];
                         ml_ss_eval_learned_3d_dev(g_ss_ctx.nn_async_open_sp, sh_h, x, y, z, pl, al);
                         const double dx = al[0] - ax, dy = al[1] - ay, dz = al[2] - az;
-                        e2 += (dx*dx + dy*dy + dz*dz) / (ax*ax + ay*ay + az*az + 1.0e-30);
+                        const double a2 = ax*ax + ay*ay + az*az;
+                        e2 += (dx*dx + dy*dy + dz*dz) / (a2 > a2_fl ? a2 : a2_fl);
                         n2 += 1.0;
                     }
                     const double rms_after_nn = sqrt(e2 / (n2 > 0.0 ? n2 : 1.0));
-                    if(!std::isfinite(rms_after_nn) || !(rms_after_nn < 0.75 * rms_before_nn)) {
+                    if(!std::isfinite(rms_after_nn) || !(rms_after_nn < 0.75 * rms_before_ref)) {
                         accept_nn    = 0;
-                        diag_rms_out = rms_before_nn;
+                        diag_rms_out = g_ss_ctx.nn_async_pot3d_rms;
                     } else {
                         diag_rms_out = rms_after_nn;
                     }
