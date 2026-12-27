@@ -227,9 +227,10 @@ static int domain_no_work_recorded = 0;
    DOMAIN_TIMEBINS=1 the recorded work only covers the steps since the previous decomposition (otherwise it is
    an exponentially decayed history), in which a gas cell that has not been active yet carries no hydro weight.
    So such a decomposition also costs its own step: one step's hydro weight for each currently active gas cell,
-   in the costs it balances on and nowhere else. The step is still recorded in the work history afterwards, as
-   usual. Under DOMAIN_TIMEBINS the weight is attributed with the cell's recorded work, to its finest recorded
-   bin or, with no history, its current one. */
+   in the costs it balances on and nowhere else (intentionally left at 1x physical step alongside the 0.1
+   gravity floor so single coarse-bin prepay steps do not spike and restart invariance requires no extra state).
+   The step is still recorded in the work history afterwards, as usual. Under DOMAIN_TIMEBINS the weight is
+   attributed with the cell's recorded work, to its finest recorded bin or, with no history, its current one. */
 static int domain_prepay_armed = 0;
 void domain_arm_step_prepay(int on) {domain_prepay_armed = on;}
 /* The costing inputs of the decomposition in progress, one record per particle (domain_cost_functions.h), gathered by
@@ -820,9 +821,9 @@ static int    g_local_leaf_counts_valid = 0;
 static const double DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR = 1.02;
 static const double DOMAIN_KEEP_OWNERS_INCUMBENT_FLOOR = 1.04;
 #if !(DOMAIN_TIMEBINS == 1)
-/* Exact dyadic decay (15/16, half-life ~10.7 decompositions) applied to per-particle work history
- * after production decompositions when DOMAIN_TIMEBINS != 1, keeping time-averaged multi-bin weights
- * exact while damping coarse-bin phase oscillation below the incumbent owner-retention band. */
+/* Dyadic decay factor (15/16, half-life ~10.7 decompositions) applied to per-particle work history
+ * after production decompositions when DOMAIN_TIMEBINS != 1, preserving an unbiased time-averaged
+ * multi-bin work rate while sharply reducing coarse-bin phase oscillation compared to hard resets. */
 static constexpr float DOMAIN_WORK_HISTORY_DECAY = 0.9375f;
 #endif
 static unsigned long long domain_keep_owners_diag_calls = 0ULL;
@@ -835,21 +836,7 @@ static unsigned long long domain_keep_owners_diag_fresh = 0ULL;
 static unsigned long long domain_keep_owners_diag_prev_kept = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_infeas = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_move15 = 0ULL;
-enum DomainKeepWinner {KeepFresh, KeepPrevKept, KeepCand1, KeepCand2, KeepCand3, KeepCand1Repair, KeepCand2Polish, KeepCand2Snap};
-static const char *domain_keep_winner_name(DomainKeepWinner w)
-{
-    switch(w)
-    {
-        case KeepPrevKept:    return "prev_kept";
-        case KeepCand1:       return "cand1";
-        case KeepCand2:       return "cand2";
-        case KeepCand3:       return "cand3";
-        case KeepCand1Repair: return "cand1_rep";
-        case KeepCand2Polish: return "cand2_pol";
-        case KeepCand2Snap:   return "cand2_snap";
-        default:              return "fresh";
-    }
-}
+enum DomainKeepWinner {KeepFresh, KeepCand1, KeepCand2, KeepCand3, KeepCand1Repair, KeepCand2Polish, KeepCand2Snap};
 static DomainKeepWinner domain_keep_owners_diag_last_winner = KeepFresh;
 static unsigned long long domain_keep_owners_diag_cand2_snap = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand1_rep = 0ULL, domain_keep_owners_diag_cand2_pol = 0ULL;
@@ -2292,12 +2279,11 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     domain_flagged_bytes_valid = 1;
     g_domain_phase_diag.total_mig_mb += (double) domain_flagged_export_bytes / 1.0e6;
     const double migrated_mb = (double) domain_flagged_export_bytes / 1.0e6;
-    const DomainKeepWinner light_winner = domain_keep_owners_diag_last_winner;
-    if(light_winner == KeepCand1) {g_domain_phase_diag.cand1_mig_mb += migrated_mb;}
-    if(light_winner == KeepCand2) {g_domain_phase_diag.cand2_mig_mb += migrated_mb;}
-    if(light_winner == KeepCand1Repair) {g_domain_phase_diag.cand1_rep_mig_mb += migrated_mb;}
-    if(light_winner == KeepCand2Polish) {g_domain_phase_diag.cand2_pol_mig_mb += migrated_mb;}
-    if(light_winner == KeepCand2Snap) {g_domain_phase_diag.cand2_snap_mig_mb += migrated_mb;}
+    if(domain_keep_owners_diag_last_winner == KeepCand1) {g_domain_phase_diag.cand1_mig_mb += migrated_mb;}
+    if(domain_keep_owners_diag_last_winner == KeepCand2) {g_domain_phase_diag.cand2_mig_mb += migrated_mb;}
+    if(domain_keep_owners_diag_last_winner == KeepCand1Repair) {g_domain_phase_diag.cand1_rep_mig_mb += migrated_mb;}
+    if(domain_keep_owners_diag_last_winner == KeepCand2Polish) {g_domain_phase_diag.cand2_pol_mig_mb += migrated_mb;}
+    if(domain_keep_owners_diag_last_winner == KeepCand2Snap) {g_domain_phase_diag.cand2_snap_mig_mb += migrated_mb;}
     domain_keep_owners_diag_last_winner = KeepFresh;
 
     /* exchange particles */
@@ -2369,9 +2355,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_domain_phase_diag.split += t_dl_split;
     const double light_post_t0 = my_second();
     t1 = my_second();
-    PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s; win=%s mig=%.1fMB keys=%.3f costs=%.3f sum=%.3f split=%.3f exch=%.3f toGo0=%lld/%d)",
+    PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s; keys=%.3f costs=%.3f sum=%.3f split=%.3f exch=%.3f toGo0=%lld/%d)",
                  timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "",
-                 domain_keep_winner_name(light_winner), migrated_mb,
                  t_dl_keys, t_dl_costs, t_dl_sum, t_dl_split, t_dl_exch, dl_togo_local, NumPart);
     cpu_charge(CPU_DOMAIN, measure_time());
 
@@ -4495,7 +4480,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     const int n_quantities = domain_keep_owners_num_quantities(&has_subcycle, &base_quantities);
     domain_keep_owners_diag_calls++;
     auto report_domain_keep_diag = [&](DomainKeepWinner winner, int prev_kept) {
-        domain_keep_owners_diag_last_winner = prev_kept ? KeepPrevKept : winner;
+        domain_keep_owners_diag_last_winner = winner;
         if(prev_kept) {domain_keep_owners_diag_prev_kept++;}
         else if(winner == KeepCand1) {domain_keep_owners_diag_cand1++;}
         else if(winner == KeepCand2) {domain_keep_owners_diag_cand2++;}

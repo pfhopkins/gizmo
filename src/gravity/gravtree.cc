@@ -457,7 +457,7 @@ void gravity_tree(void)
             /* A particle has left the extent the domain was built on.  A full decomposition re-measures
              * it, and drifts, wraps and re-lists every particle on the way.  The refinement pass is
              * suppressed: this is a recovery, not the step's merge/split. */
-            domain_Decomposition(0, 0, 0, 1);
+            domain_Decomposition(0, 0, 0, 1, /*prefer_host_rearrange=*/false, /*preserve_work_history=*/true);
             gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
             build_status = force_treebuild_gravity();
             if(build_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD) {endrun(91572);}
@@ -471,7 +471,7 @@ void gravity_tree(void)
              * ordinary build has nothing to retain.  The refinement pass is suppressed: this is a
              * recovery, not the step's merge/split, and running it here would refine twice. */
             if(ThisTask == 0) {printf("Tree build: restoring geometric particle ownership before rebuilding.\n"); fflush(stdout);}
-            domain_Decomposition_light(0, 0);
+            domain_Decomposition_light(0, 0, /*preserve_work_history=*/true);
             const int retry_status = force_treebuild_gravity();
             if(retry_status < 0)
             {
@@ -1090,7 +1090,7 @@ gravity_walk_attempt:
 #ifdef STELLAR_DILATION_LOCAL_FRAME
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
 #endif
-                    domain_Decomposition(0, 0, 0, 1);
+                    domain_Decomposition(0, 0, 0, 1, /*prefer_host_rearrange=*/false, /*preserve_work_history=*/true);
                     gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
                     repair_status = force_treebuild_gravity();
                     if(repair_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD) {endrun(91573);}

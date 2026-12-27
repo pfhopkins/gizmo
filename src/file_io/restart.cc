@@ -839,7 +839,7 @@ void restart(int modus)
     if(modus != 0 && layout_rejected_anywhere)
       {
         if(ThisTask == 0) {printf("Doing an extra domain decomposition because a restart file could not supply its domain layout\n"); fflush(stdout);}
-        domain_Decomposition(0, 0, 0, 0);
+        domain_Decomposition(0, 0, 0, 0, /*prefer_host_rearrange=*/false, /*preserve_work_history=*/true);
       }
     else if(modus != 0)
       {
