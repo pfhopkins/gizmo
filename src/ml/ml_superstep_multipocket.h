@@ -2731,12 +2731,60 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     MPI_Allreduce(&n_act, &glob_n_act, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(glob_n_act < 32) {return;}
     int loc_max_b = 0, glob_max_b = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max:loc_max_b) if(n_act >= 4096)
+#endif
     for(int k = 0; k < n_act; k++) {
         const int i = ActiveParticleList[(size_t)k];
         if(act_bin_by_p[i] > loc_max_b) {loc_max_b = act_bin_by_p[i];}
     }
     MPI_Allreduce(&loc_max_b, &glob_max_b, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(glob_max_b < 4) {return;}
+
+    /* Collect ONLY deep-hierarchy active candidates (b <= glob_max_b - 3) once in OpenMP (~0.01% of NumPart
+     * on 31.5M full steps!), eliminating 4x O(NumPart) serial scans in the multi-pocket seed loop! */
+    const int deep_b_cut = glob_max_b - 3;
+    std::vector<int> deep_act_idx;
+    if(n_act >= 4096) {
+#ifdef _OPENMP
+#pragma omp parallel
+        {
+            std::vector<int> thr_deep;
+#pragma omp for schedule(static) nowait
+            for(int k = 0; k < n_act; k++) {
+                const int i = ActiveParticleList[(size_t)k];
+                if(i >= 0 && i < NumPart && act_bin_by_p[i] <= deep_b_cut &&
+                   (P[i].Mass > 0.0) && !ml_superstep_is_inflight_member(i)) {
+                    thr_deep.push_back(i);
+                }
+            }
+            if(!thr_deep.empty()) {
+#pragma omp critical
+                deep_act_idx.insert(deep_act_idx.end(), thr_deep.begin(), thr_deep.end());
+            }
+        }
+#else
+        for(int k = 0; k < n_act; k++) {
+            const int i = ActiveParticleList[(size_t)k];
+            if(i >= 0 && i < NumPart && act_bin_by_p[i] <= deep_b_cut &&
+               (P[i].Mass > 0.0) && !ml_superstep_is_inflight_member(i)) {
+                deep_act_idx.push_back(i);
+            }
+        }
+#endif
+    } else {
+        deep_act_idx.reserve((size_t)n_act);
+        for(int k = 0; k < n_act; k++) {
+            const int i = ActiveParticleList[(size_t)k];
+            if(i >= 0 && i < NumPart && act_bin_by_p[i] <= deep_b_cut &&
+               (P[i].Mass > 0.0) && !ml_superstep_is_inflight_member(i)) {
+                deep_act_idx.push_back(i);
+            }
+        }
+    }
+    int loc_has_deep = deep_act_idx.empty() ? 0 : 1, glob_has_deep = 0;
+    MPI_Allreduce(&loc_has_deep, &glob_has_deep, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(!glob_has_deep) {return;}
 
     /* Collect all currently occupied/pinned spatial exclusion zones */
     struct ExclZone { double x[3]; double r; };
@@ -2770,11 +2818,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         double loc_seed_x[3] = {0,0,0};
         double loc_seed_h    = 0.0;
         int    loc_seed_bin  = TIMEBINS;
-        for(int k = 0; k < n_act; k++) {
-            const int i = ActiveParticleList[(size_t)k];
-            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0) || ml_superstep_is_inflight_member(i)) {continue;}
+        for(int i : deep_act_idx) {
+            if(ml_superstep_is_inflight_member(i)) {continue;}
             const int b = act_bin_by_p[i];
-            if(b > glob_max_b - 3) {continue;} /* must sit >= 3 levels below outer step! */
             double pi[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
             bool conflict = false;
             const double hi = std::max(1.0e-6, (double)P[i].Get_Particle_Size());

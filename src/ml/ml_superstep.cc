@@ -7899,17 +7899,29 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         MPI_Allreduce(&cap_loc, &cap_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(!cap_all) {return;}
     }
-    for(int k = 0; k < n_act; k++) {
-        const int i = ActiveParticleList[(size_t)k];
-        g_ss_act_bin_scratch[(size_t)i] = native_bins[k];
+    {
+        int *ab = g_ss_act_bin_scratch.data();
+        const int *al = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_act >= 4096)
+#endif
+        for(int k = 0; k < n_act; k++) {
+            ab[al[k]] = native_bins[k];
+        }
     }
     struct ActBinClearGuard {
         std::vector<int> &buf;
         int n;
         ~ActBinClearGuard() {
+            int *ab = buf.data();
+            const int *al = ActiveParticleList.data();
+            const int sz = (int)buf.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n >= 4096)
+#endif
             for(int k = 0; k < n; k++) {
-                const int idx = ActiveParticleList[(size_t)k];
-                if(idx >= 0 && (size_t)idx < buf.size()) {buf[(size_t)idx] = -1;}
+                const int idx = al[k];
+                if(idx >= 0 && idx < sz) {ab[idx] = -1;}
             }
         }
     } act_bin_guard{g_ss_act_bin_scratch, n_act};
@@ -7917,11 +7929,17 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
     if(!g_ss_ctx.window_open) {
     /* On large production runs (>65k particles), avoid 5x O(NumPart) primary-orbital discovery scans
-     * on sparse tiny-N ticks whenever the previous full/large-active scan found no primary orbital gap. */
+     * on sparse tiny-N ticks (and consecutive full steps) whenever the previous scan found no primary
+     * orbital gap (re-probe every 32 coarse full steps so evolving geometries are never locked out). */
     static bool s_prim_orb_checked = false;
     static bool s_prim_orb_elig    = true;
-    const bool prim_large_step = (All.TotNumPart <= 65536LL) || (All.NumCurrentTiStep == 0) ||
+    static int  s_prim_coarse_skip = 0;
+    const bool is_coarse_step  = (All.TotNumPart <= 65536LL) || (All.NumCurrentTiStep == 0) ||
                                  (GlobNumForceUpdate >= std::max<long long>(256LL, All.TotNumPart / 8LL));
+    const bool prim_large_step = is_coarse_step &&
+                                 (!s_prim_orb_checked || s_prim_orb_elig || (All.NumCurrentTiStep == 0) ||
+                                  (++s_prim_coarse_skip >= 32));
+    if(prim_large_step) {s_prim_coarse_skip = 0;}
     auto try_open_primary_orbital = [&]() {
     if(g_ss_ctx.pot_kind == 0) {
         if(!prim_large_step && s_prim_orb_checked && !s_prim_orb_elig) {return;}
