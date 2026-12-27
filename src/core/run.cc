@@ -1130,7 +1130,13 @@ void calculate_non_standard_physics(void)
             ml_superstep_before_discrete_event(ML_SS_EVENT_SINK_SPAWN);
 #endif
             spawn_sink_wind_feedback();
+#ifdef ML_SUPERSTEP
+            ml_superstep_before_local_rearrange();
+#endif
             rearrange_particle_sequence(0, true);
+#ifdef ML_SUPERSTEP
+            ml_superstep_after_local_rearrange();
+#endif
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
         }
 #endif

@@ -11760,6 +11760,10 @@ void ml_superstep_after_snapshot_write(void)
     g_ss_ctx.snap_cooling_supp_keys.clear();
     g_ss_ctx.snap_carried_dp_keys.clear();
     g_ss_ctx.snap_supp_stamp_valid = false;
+    /* Retire carried chord/boundary P[].dp now while rebound slots are valid: savepositions()
+     * already forces a full tree rebuild (and FoF/SUBFIND discards the tree via domain_Decomposition),
+     * so clearing P[].dp here prevents stale leftover impulses from being re-applied later! */
+    ss_clear_carried_chord_dp();
 
     if(!g_ss_ctx.snap_vel_swapped) {return;}
     const size_t n = std::min(g_ss_ctx.member_indices.size(), g_ss_ctx.snap_saved_vel.size() / 3u);
@@ -11770,6 +11774,149 @@ void ml_superstep_after_snapshot_write(void)
     }
     g_ss_ctx.snap_saved_vel.clear();
     g_ss_ctx.snap_vel_swapped = 0;
+#endif
+}
+
+void ml_superstep_before_local_rearrange(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.mode == 0) {return;}
+    g_ss_ctx.snap_carried_dp_keys.clear();
+    long long cdec0 = 0LL, crearr0 = 0LL;
+    ghost_exchange_topology_stamp(&cdec0, &crearr0);
+    g_ss_ctx.snap_supp_decomps     = cdec0;
+    g_ss_ctx.snap_supp_rearranges  = crearr0;
+    g_ss_ctx.snap_supp_stamp_valid = true;
+    int pre_loc = 1;
+    if(!g_ss_ctx.carried_dp_idx.empty() &&
+       cdec0 == g_ss_ctx.carried_dp_decomps && crearr0 == g_ss_ctx.carried_dp_rearranges) {
+        try {
+            g_ss_ctx.snap_carried_dp_keys.reserve(g_ss_ctx.carried_dp_idx.size());
+            for(int idx : g_ss_ctx.carried_dp_idx) {
+                if(idx >= 0 && idx < NumPart) {g_ss_ctx.snap_carried_dp_keys.push_back(make_particle_key(idx));}
+            }
+        } catch(...) {
+            pre_loc = 0;
+            g_ss_ctx.snap_carried_dp_keys.clear();
+        }
+    }
+    int pre_all = 0;
+    MPI_Allreduce(&pre_loc, &pre_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!pre_all) {
+        g_ss_ctx.snap_carried_dp_keys.clear();
+        g_ss_ctx.snap_supp_stamp_valid = false;
+        gizmo_request_controlled_stop(7898, "ml_superstep: failed to save carried_dp_idx keys before local rearrange",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:pre_local_rearrange");
+        endrun(7898);
+    }
+#endif
+}
+
+void ml_superstep_after_local_rearrange(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.mode == 0) {return;}
+    long long cdec = 0LL, crearr = 0LL;
+    ghost_exchange_topology_stamp(&cdec, &crearr);
+    const bool loc_chg = !g_ss_ctx.snap_supp_stamp_valid ||
+                         (cdec != g_ss_ctx.snap_supp_decomps || crearr != g_ss_ctx.snap_supp_rearranges);
+    g_ss_ctx.snap_supp_stamp_valid = false;
+    int chg_loc = loc_chg ? 1 : 0, chg_any = 0;
+    MPI_Allreduce(&chg_loc, &chg_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(!chg_any) {
+        g_ss_ctx.snap_carried_dp_keys.clear();
+        return;
+    }
+
+    if(!ml_ss_mp_coord::cf_rebind_all_after_local_rearrange()) {
+        g_ss_ctx.snap_carried_dp_keys.clear();
+        gizmo_request_controlled_stop(7898, "ml_superstep: failed to rebind CoreFlow suppression/members after local rearrange",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:cf_local_rearrange");
+        endrun(7898);
+        return;
+    }
+
+    const bool need_prim = loc_chg && (g_ss_ctx.window_open || g_ss_ctx.has_closing_supp ||
+                                       g_ss_ctx.cooling_suppressed_this_step ||
+                                       !g_ss_ctx.snap_carried_dp_keys.empty());
+    std::vector<uint8_t> inf_tmp, close_tmp, cool_tmp;
+    std::vector<int> mem_tmp, dp_tmp;
+    int ok_loc = 1;
+    if(need_prim) {
+        struct SsRearrKHash {
+            size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
+        };
+        try {
+            std::unordered_map<MlParticleKey, int, SsRearrKHash> k2p;
+            k2p.reserve((size_t)NumPart * 2u + 8u);
+            for(int i = 0; i < NumPart; i++) {k2p[make_particle_key(i)] = i;}
+            if(g_ss_ctx.window_open) {
+                inf_tmp.assign((size_t)std::max(0, NumPart), 0u);
+                mem_tmp.reserve(g_ss_ctx.member_keys.size());
+                for(const auto &k : g_ss_ctx.member_keys) {
+                    auto it = k2p.find(k);
+                    if(it == k2p.end() || it->second < 0 || it->second >= NumPart) {ok_loc = 0; break;}
+                    mem_tmp.push_back(it->second);
+                    inf_tmp[(size_t)it->second] = 1u;
+                }
+            }
+            if(ok_loc && g_ss_ctx.has_closing_supp) {
+                close_tmp.assign((size_t)std::max(0, NumPart), 0u);
+                for(const auto &k : g_ss_ctx.closing_keys_local) {
+                    auto it = k2p.find(k);
+                    if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
+                        close_tmp[(size_t)it->second] = 1u;
+                    }
+                }
+            }
+            if(ok_loc && g_ss_ctx.cooling_suppressed_this_step) {
+                cool_tmp.assign((size_t)std::max(0, NumPart), 0u);
+                for(const auto &k : g_ss_ctx.cooling_keys_local) {
+                    auto it = k2p.find(k);
+                    if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
+                        cool_tmp[(size_t)it->second] = 1u;
+                    }
+                }
+            }
+            if(ok_loc && !g_ss_ctx.snap_carried_dp_keys.empty()) {
+                dp_tmp.reserve(g_ss_ctx.snap_carried_dp_keys.size());
+                for(const auto &k : g_ss_ctx.snap_carried_dp_keys) {
+                    auto it = k2p.find(k);
+                    if(it != k2p.end() && it->second >= 0 && it->second < NumPart) {
+                        dp_tmp.push_back(it->second);
+                    }
+                }
+            }
+        } catch(...) {
+            ok_loc = 0;
+        }
+    }
+    int ok_all = 0;
+    MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!ok_all) {
+        g_ss_ctx.snap_carried_dp_keys.clear();
+        gizmo_request_controlled_stop(7898, "ml_superstep: failed to rebind Primary state after local rearrange",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:prim_local_rearrange");
+        endrun(7898);
+        return;
+    }
+    if(need_prim) {
+        if(g_ss_ctx.window_open) {
+            g_ss_ctx.member_indices.swap(mem_tmp);
+            g_ss_ctx.is_inflight.swap(inf_tmp);
+        }
+        if(g_ss_ctx.has_closing_supp) {g_ss_ctx.is_closing_suppressed.swap(close_tmp);}
+        if(g_ss_ctx.cooling_suppressed_this_step) {g_ss_ctx.is_cooling_suppressed.swap(cool_tmp);}
+        if(!g_ss_ctx.snap_carried_dp_keys.empty()) {
+            g_ss_ctx.carried_dp_idx.swap(dp_tmp);
+            g_ss_ctx.carried_dp_decomps    = cdec;
+            g_ss_ctx.carried_dp_rearranges = crearr;
+        }
+    }
+    g_ss_ctx.snap_carried_dp_keys.clear();
 #endif
 }
 

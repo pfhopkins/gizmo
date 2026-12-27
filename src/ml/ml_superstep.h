@@ -403,6 +403,8 @@ bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_
 void ml_superstep_after_domain_decomp(void);
 void ml_superstep_before_snapshot_write(void);
 void ml_superstep_after_snapshot_write(void);
+void ml_superstep_before_local_rearrange(void);
+void ml_superstep_after_local_rearrange(void);
 void ml_superstep_finalize(void);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS

@@ -5729,6 +5729,43 @@ static void cf_unstage_after_snapshot_write(void)
     }
 }
 
+/* Rebind ALL open CoreFlow pockets and armed closing/cooling/reconcile suppression masks by
+ * stable MlParticleKey after a rank-local rearrange_particle_sequence() (e.g. sink wind spawn). */
+static bool cf_rebind_all_after_local_rearrange(void)
+{
+    bool any_need = (g_cf_open_count > 0);
+    for(int r = 0; r < ML_CF_MAX_POCKETS && !any_need; r++) {
+        const CfPocketCtx &pc = g_cf_pockets[r];
+        if(pc.window_open || pc.has_opening_supp || pc.has_closing_supp ||
+           pc.has_cooling_supp || pc.pending_bndry_reconcile) {
+            any_need = true;
+        }
+    }
+    int need_loc = any_need ? 1 : 0, need_any = 0;
+    MPI_Allreduce(&need_loc, &need_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(!need_any) {return true;}
+
+    int ok_loc = 1;
+    try {
+        std::unordered_map<MlParticleKey, int, CfSnapKeyHash> k2p;
+        k2p.reserve((size_t)NumPart * 2u + 8u);
+        for(int i = 0; i < NumPart; i++) {k2p[cf_make_key(i)] = i;}
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            CfPocketCtx &pc = g_cf_pockets[r];
+            if(pc.window_open || pc.has_opening_supp || pc.has_closing_supp ||
+               pc.has_cooling_supp || pc.pending_bndry_reconcile) {
+                if(!cf_rebind_pocket_indices_by_key(pc, k2p)) {ok_loc = 0;}
+            }
+        }
+        g_cf_spatial_grid.force_rebuild = true;
+    } catch(...) {
+        ok_loc = 0;
+    }
+    int ok_all = 0;
+    MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    return (ok_all != 0);
+}
+
 /* Returns true iff any open pocket was closed or elapsed-recovered (so callers such as the
  * pre-restart hook can collectively refresh gravity & source-free hydro before serialization!).
  * When defer_mode1_to_deploy==true, leaves Engine 2 Mode 1 pockets for ml_deploy_emergency_abort_all()
