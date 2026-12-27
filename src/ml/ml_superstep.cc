@@ -173,6 +173,52 @@ struct MlParticleKeyHash
     }
 };
 
+struct MlSsPropWs
+{
+    using V7  = Kokkos::View<double *[7],  Kokkos::DefaultExecutionSpace>;
+    using V3  = Kokkos::View<double *[3],  Kokkos::DefaultExecutionSpace>;
+    using V14 = Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace>;
+    using V2  = Kokkos::View<double *[2],  Kokkos::DefaultExecutionSpace>;
+    using VI  = Kokkos::View<int *,        Kokkos::DefaultExecutionSpace>;
+
+    V7  d_in;   V14 d_out;   VI d_ok;
+    V7::HostMirror  h_in;   V14::HostMirror h_out;   VI::HostMirror h_ok;
+
+    V7  dn_in;  V14 dn_out;  VI dn_ok;
+    V7::HostMirror  hn_in;  V14::HostMirror hn_out;  VI::HostMirror hn_ok;
+
+    V7  dg_in;  V3  dg_gin;  V14 dg_out;  V2  dg_gout;  VI dg_ok;
+    V7::HostMirror  hg_in;  V3::HostMirror  hg_gin;  V14::HostMirror hg_out;
+    V2::HostMirror  hg_gout; VI::HostMirror hg_ok;
+
+    void ensure_main(int n)
+    {
+        if((int)d_in.extent(0) < n) {
+            d_in  = V7("ml_ss_prop_in", n);   h_in  = Kokkos::create_mirror_view(d_in);
+            d_out = V14("ml_ss_prop_out", n); h_out = Kokkos::create_mirror_view(d_out);
+            d_ok  = VI("ml_ss_prop_ok", n);   h_ok  = Kokkos::create_mirror_view(d_ok);
+        }
+    }
+    void ensure_ng(int n)
+    {
+        if((int)dn_in.extent(0) < n) {
+            dn_in  = V7("ml_ss_ng_in", n);   hn_in  = Kokkos::create_mirror_view(dn_in);
+            dn_out = V14("ml_ss_ng_out", n); hn_out = Kokkos::create_mirror_view(dn_out);
+            dn_ok  = VI("ml_ss_ng_ok", n);   hn_ok  = Kokkos::create_mirror_view(dn_ok);
+        }
+    }
+    void ensure_gas(int n)
+    {
+        if((int)dg_in.extent(0) < n) {
+            dg_in   = V7("ml_ss_gas_in", n);    hg_in   = Kokkos::create_mirror_view(dg_in);
+            dg_gin  = V3("ml_ss_gas_gin", n);   hg_gin  = Kokkos::create_mirror_view(dg_gin);
+            dg_out  = V14("ml_ss_gas_out", n);  hg_out  = Kokkos::create_mirror_view(dg_out);
+            dg_gout = V2("ml_ss_gas_gout", n);  hg_gout = Kokkos::create_mirror_view(dg_gout);
+            dg_ok   = VI("ml_ss_gas_ok", n);    hg_ok   = Kokkos::create_mirror_view(dg_ok);
+        }
+    }
+};
+
 struct MlSsLiveCtx
 {
     int                      mode          = 0;
@@ -421,6 +467,8 @@ struct MlSsLiveCtx
     std::vector<uint8_t>     source_mask_host;
     std::vector<double>      last_ext_core_acc; /* 3 * NumPart when Mode B active */
     std::unique_ptr<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>> d_source_mask_ptr;
+    std::unique_ptr<MlSsPropWs> prop_ws;
+    int                      prop_fence_faulted      = 0;
     int                      has_opening_supp        = 0;
     int                      has_closing_supp        = 0;
     int                      has_closing_supp_global = 0;
@@ -1663,6 +1711,14 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
     };
 
   try {
+    if(c->prop_fence_faulted) {
+        rep.valid = 0;
+        rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+        return false;
+    }
+    if(!c->prop_ws) {c->prop_ws = std::make_unique<MlSsPropWs>();}
+    MlSsPropWs &pws = *c->prop_ws;
+
     {
         const bool use_com_p = (c->pot_kind == 0);
         for(int d = 0; d < 3; d++) {
@@ -1776,12 +1832,25 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             sh.phi_offset[s] = lease.host_aux[40 + s];
         }
 
-        Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> d_in("ml_ss_nn_in", n_local);
-        Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> d_out("ml_ss_nn_out", n_local);
-        Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_ok("ml_ss_nn_ok", n_local);
-        auto h_in  = Kokkos::create_mirror_view(d_in);
-        auto h_out = Kokkos::create_mirror_view(d_out);
-        auto h_ok  = Kokkos::create_mirror_view(d_ok);
+        /* Hard gate BEFORE any async copies/launches: NEVER admit gas when gas bundle is unavailable! */
+        if(c->window_has_gas && (!c->gas_pot_valid || !c->nn_has_gas_published || !c->thermo_published)) {
+            release_companions();
+            rep.valid = 0;
+            rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+            return false;
+        }
+        for(int k = 0; k < n_local; k++) {
+            const int i = c->member_indices[(size_t)k];
+            if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {
+                release_companions();
+                rep.valid = 0;
+                rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+                return false;
+            }
+        }
+        pws.ensure_main(n_local);
+        auto &d_in  = pws.d_in;   auto &d_out = pws.d_out;  auto &d_ok  = pws.d_ok;
+        auto &h_in  = pws.h_in;   auto &h_out = pws.h_out;  auto &h_ok  = pws.h_ok;
 
         const bool use_com = (c->pot_kind == 0);
         const double x_c0[3] = {use_com ? c->open_x_com[0] : 0.0, use_com ? c->open_x_com[1] : 0.0, use_com ? c->open_x_com[2] : 0.0};
@@ -1802,42 +1871,25 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
 
         for(int k = 0; k < n_local; k++) {
             const int i = c->member_indices[(size_t)k];
-            if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {
-                release_companions();
-                rep.valid = 0;
-                rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
-                return false;
-            }
             h_in(k, 0) = P[i].Pos[0] - x_c0[0]; h_in(k, 1) = P[i].Pos[1] - x_c0[1]; h_in(k, 2) = P[i].Pos[2] - x_c0[2];
             h_in(k, 3) = P[i].Vel[0] - v_c0[0]; h_in(k, 4) = P[i].Vel[1] - v_c0[1]; h_in(k, 5) = P[i].Vel[2] - v_c0[2];
             h_in(k, 6) = (c->has_anchor_bh && keys[k] == c->anchor_bh_key) ? 1.0 : 0.0;
         }
-        Kokkos::deep_copy(exec, d_in, h_in);
         c->open_sp = sp;
-
-        /* Hard gate: NEVER admit gas through gravity-only propagation when gas bundle is unavailable (P0-4)! */
-        if(c->window_has_gas && (!c->gas_pot_valid || !c->nn_has_gas_published || !c->thermo_published)) {
-            release_companions();
-            rep.valid = 0;
-            rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
-            return false;
-        }
 
         const bool split_gas_mode1 = (c->window_has_gas != 0);
         if(!split_gas_mode1) {
-            try {
-                ml_ss_launch_neural_propose_kernel(
-                    exec, d_in, d_out, d_ok, n_local, c->pot_kind, window_dt, r_cut_sp, F_max_p,
-                    sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params,
-                    c->open_anc_traj);
-                Kokkos::deep_copy(exec, h_out, d_out);
-                Kokkos::deep_copy(exec, h_ok, d_ok);
-                exec.fence();
-            } catch(...) {
-                /* Fence while d_in/d_out/d_ok are still alive on stack before unwinding! */
-                try { exec.fence(); } catch(...) {}
-                throw;
-            }
+            Kokkos::deep_copy(exec, Kokkos::subview(d_in, std::make_pair(0, n_local), Kokkos::ALL),
+                              Kokkos::subview(h_in, std::make_pair(0, n_local), Kokkos::ALL));
+            ml_ss_launch_neural_propose_kernel(
+                exec, d_in, d_out, d_ok, n_local, c->pot_kind, window_dt, r_cut_sp, F_max_p,
+                sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params,
+                c->open_anc_traj);
+            Kokkos::deep_copy(exec, Kokkos::subview(h_out, std::make_pair(0, n_local), Kokkos::ALL),
+                              Kokkos::subview(d_out, std::make_pair(0, n_local), Kokkos::ALL));
+            Kokkos::deep_copy(exec, Kokkos::subview(h_ok, std::make_pair(0, n_local)),
+                              Kokkos::subview(d_ok, std::make_pair(0, n_local)));
+            exec.fence();
         } else {
             /* Propagate non-gas members (central BH / stars) in Phi_grav via slot-0 gravity torus/secular;
              * gas members are propagated below via slot-1 Phi_eff_gas torus/secular + exact trajectory thermo! */
@@ -1847,34 +1899,28 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             }
             if(!ng_slots.empty()) {
                 const int nn = (int)ng_slots.size();
-                Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> dn_in("ml_ss_ng_in", nn);
-                Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> dn_out("ml_ss_ng_out", nn);
-                Kokkos::View<int *, Kokkos::DefaultExecutionSpace> dn_ok("ml_ss_ng_ok", nn);
-                try {
-                    auto hn_in = Kokkos::create_mirror_view(dn_in);
-                    auto hn_out = Kokkos::create_mirror_view(dn_out);
-                    auto hn_ok = Kokkos::create_mirror_view(dn_ok);
-                    for(int q = 0; q < nn; q++) {
-                        const int k = ng_slots[(size_t)q];
-                        for(int j = 0; j < 7; j++) {hn_in(q, j) = h_in(k, j);}
-                    }
-                    Kokkos::deep_copy(exec, dn_in, hn_in);
-                    ml_ss_launch_neural_propose_kernel(
-                        exec, dn_in, dn_out, dn_ok, nn, c->pot_kind, window_dt, r_cut_sp, F_max_p,
-                        sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params,
-                        c->open_anc_traj);
-                    Kokkos::deep_copy(exec, hn_out, dn_out);
-                    Kokkos::deep_copy(exec, hn_ok, dn_ok);
-                    exec.fence();
-                    for(int q = 0; q < nn; q++) {
-                        const int k = ng_slots[(size_t)q];
-                        for(int j = 0; j < 14; j++) {h_out(k, j) = hn_out(q, j);}
-                        h_ok(k) = hn_ok(q);
-                    }
-                } catch(...) {
-                    /* Keep dn_in/dn_out/dn_ok alive through fence before unwinding! */
-                    try { exec.fence(); } catch(...) {}
-                    throw;
+                pws.ensure_ng(nn);
+                auto &dn_in = pws.dn_in; auto &dn_out = pws.dn_out; auto &dn_ok = pws.dn_ok;
+                auto &hn_in = pws.hn_in; auto &hn_out = pws.hn_out; auto &hn_ok = pws.hn_ok;
+                for(int q = 0; q < nn; q++) {
+                    const int k = ng_slots[(size_t)q];
+                    for(int j = 0; j < 7; j++) {hn_in(q, j) = h_in(k, j);}
+                }
+                Kokkos::deep_copy(exec, Kokkos::subview(dn_in, std::make_pair(0, nn), Kokkos::ALL),
+                                  Kokkos::subview(hn_in, std::make_pair(0, nn), Kokkos::ALL));
+                ml_ss_launch_neural_propose_kernel(
+                    exec, dn_in, dn_out, dn_ok, nn, c->pot_kind, window_dt, r_cut_sp, F_max_p,
+                    sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params,
+                    c->open_anc_traj);
+                Kokkos::deep_copy(exec, Kokkos::subview(hn_out, std::make_pair(0, nn), Kokkos::ALL),
+                                  Kokkos::subview(dn_out, std::make_pair(0, nn), Kokkos::ALL));
+                Kokkos::deep_copy(exec, Kokkos::subview(hn_ok, std::make_pair(0, nn)),
+                                  Kokkos::subview(dn_ok, std::make_pair(0, nn)));
+                exec.fence();
+                for(int q = 0; q < nn; q++) {
+                    const int k = ng_slots[(size_t)q];
+                    for(int j = 0; j < 14; j++) {h_out(k, j) = hn_out(q, j);}
+                    h_ok(k) = hn_ok(q);
                 }
             }
         }
@@ -1936,27 +1982,43 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
 
             if(!gas_slots.empty()) {
                 const int ng = (int)gas_slots.size();
-                Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> dg_in("ml_ss_gas_in", ng);
-                Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> dg_gin("ml_ss_gas_gin", ng);
-                Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> dg_out("ml_ss_gas_out", ng);
-                Kokkos::View<double *[2], Kokkos::DefaultExecutionSpace> dg_gout("ml_ss_gas_gout", ng);
-                Kokkos::View<int *, Kokkos::DefaultExecutionSpace> dg_ok("ml_ss_gas_ok", ng);
-                try {
-                    auto hg_in   = Kokkos::create_mirror_view(dg_in);
-                    auto hg_gin  = Kokkos::create_mirror_view(dg_gin);
-                    auto hg_out  = Kokkos::create_mirror_view(dg_out);
-                    auto hg_gout = Kokkos::create_mirror_view(dg_gout);
-                    auto hg_ok   = Kokkos::create_mirror_view(dg_ok);
-                    for(int g = 0; g < ng; g++) {
-                        const int k = gas_slots[(size_t)g];
-                        const int i = c->member_indices[(size_t)k];
-                        for(int j = 0; j < 7; j++) {hg_in(g, j) = h_in(k, j);}
-                        hg_gin(g, 0) = (double)CellP[i].InternalEnergy;
-                        hg_gin(g, 1) = gas_lam_loc[(size_t)g];
-                        hg_gin(g, 2) = gas_pdv_loc[(size_t)g];
-                    }
-                    Kokkos::deep_copy(exec, dg_in, hg_in);
-                    Kokkos::deep_copy(exec, dg_gin, hg_gin);
+                pws.ensure_gas(ng);
+                auto &dg_in = pws.dg_in; auto &dg_gin = pws.dg_gin; auto &dg_out = pws.dg_out;
+                auto &dg_gout = pws.dg_gout; auto &dg_ok = pws.dg_ok;
+                auto &hg_in = pws.hg_in; auto &hg_gin = pws.hg_gin; auto &hg_out = pws.hg_out;
+                auto &hg_gout = pws.hg_gout; auto &hg_ok = pws.hg_ok;
+                for(int g = 0; g < ng; g++) {
+                    const int k = gas_slots[(size_t)g];
+                    const int i = c->member_indices[(size_t)k];
+                    for(int j = 0; j < 7; j++) {hg_in(g, j) = h_in(k, j);}
+                    hg_gin(g, 0) = (double)CellP[i].InternalEnergy;
+                    hg_gin(g, 1) = gas_lam_loc[(size_t)g];
+                    hg_gin(g, 2) = gas_pdv_loc[(size_t)g];
+                }
+                MlSsPot3dShells sh_gas = c->mp_gas_state;
+                sh_gas.nn_nonzero = 0;
+                sh_gas.any_nonzero = sh_gas.mp_has_quad;
+#ifdef COOL_DISK_BETA
+                const int beta_on = (All.BetaCool_Beta > 0.0) ? 1 : 0;
+                const double beta_v = (double)All.BetaCool_Beta;
+                const double u_irr  = (double)All.BetaCool_u_irr;
+#else
+                const int beta_on = 0;
+                const double beta_v = 0.0;
+                const double u_irr  = 0.0;
+#endif
+                bool vslab_ok = true;
+                if(sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
+                    vslab_ok = ml_ss_evolve_disk_vert_slab_host(
+                        sh_gas.vert_slab, window_dt, beta_on, beta_v, u_irr, (double)All.MinEgySpec);
+                }
+                if(!vslab_ok) {
+                    for(int g = 0; g < ng; g++) {h_ok(gas_slots[(size_t)g]) = 0;}
+                } else {
+                    Kokkos::deep_copy(exec, Kokkos::subview(dg_in, std::make_pair(0, ng), Kokkos::ALL),
+                                      Kokkos::subview(hg_in, std::make_pair(0, ng), Kokkos::ALL));
+                    Kokkos::deep_copy(exec, Kokkos::subview(dg_gin, std::make_pair(0, ng), Kokkos::ALL),
+                                      Kokkos::subview(hg_gin, std::make_pair(0, ng), Kokkos::ALL));
                     /* Evaluate ss_mp_thermo_3d directly on GPU from l_th.dev_params via the validated
                      * lean dense-MLP kernel (keep l_th pinned until after exec.fence()!). */
                     bool th_mlp_ok = true;
@@ -1966,24 +2028,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                             c->open_v_circ_ref, c->open_u_ref, (double)All.MinEgySpec,
                             l_th.arch, l_th.dev_params, c->open_anc_traj);
                     }
-                    MlSsPot3dShells sh_gas = c->mp_gas_state;
-                    sh_gas.nn_nonzero = 0;
-                    sh_gas.any_nonzero = sh_gas.mp_has_quad;
-#ifdef COOL_DISK_BETA
-                    const int beta_on = (All.BetaCool_Beta > 0.0) ? 1 : 0;
-                    const double beta_v = (double)All.BetaCool_Beta;
-                    const double u_irr  = (double)All.BetaCool_u_irr;
-#else
-                    const int beta_on = 0;
-                    const double beta_v = 0.0;
-                    const double u_irr  = 0.0;
-#endif
-                    bool vslab_ok = th_mlp_ok;
-                    if(vslab_ok && sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
-                        vslab_ok = ml_ss_evolve_disk_vert_slab_host(
-                            sh_gas.vert_slab, window_dt, beta_on, beta_v, u_irr, (double)All.MinEgySpec);
-                    }
-                    if(!vslab_ok) {
+                    if(!th_mlp_ok) {
                         exec.fence();
                         for(int g = 0; g < ng; g++) {h_ok(gas_slots[(size_t)g]) = 0;}
                     } else {
@@ -1995,9 +2040,12 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                             l_tg.arch, l_tg.dev_params, l_sg.arch, l_sg.dev_params,
                             x_c0[0], x_c0[1], x_c0[2], v_c0[0], v_c0[1], v_c0[2], a_c0[0], a_c0[1], a_c0[2],
                             beta_on, beta_v, u_irr, (double)All.MinEgySpec, c->open_anc_traj);
-                        Kokkos::deep_copy(exec, hg_out, dg_out);
-                        Kokkos::deep_copy(exec, hg_gout, dg_gout);
-                        Kokkos::deep_copy(exec, hg_ok, dg_ok);
+                        Kokkos::deep_copy(exec, Kokkos::subview(hg_out, std::make_pair(0, ng), Kokkos::ALL),
+                                          Kokkos::subview(dg_out, std::make_pair(0, ng), Kokkos::ALL));
+                        Kokkos::deep_copy(exec, Kokkos::subview(hg_gout, std::make_pair(0, ng), Kokkos::ALL),
+                                          Kokkos::subview(dg_gout, std::make_pair(0, ng), Kokkos::ALL));
+                        Kokkos::deep_copy(exec, Kokkos::subview(hg_ok, std::make_pair(0, ng)),
+                                          Kokkos::subview(dg_ok, std::make_pair(0, ng)));
                         exec.fence();
                         for(int g = 0; g < ng; g++) {
                             const int k = gas_slots[(size_t)g];
@@ -2034,10 +2082,6 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                         }
 #endif
                     }
-                } catch(...) {
-                    /* Keep dg_* Kokkos views alive across fence before unwinding! */
-                    try { exec.fence(); } catch(...) {}
-                    throw;
                 }
             }
         }
@@ -2102,12 +2146,23 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         return true;
     }
 
-    Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> d_in("ml_ss_in", n_local);
-    Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> d_out("ml_ss_out", n_local);
-    Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_ok("ml_ss_ok", n_local);
-    auto h_in  = Kokkos::create_mirror_view(d_in);
-    auto h_out = Kokkos::create_mirror_view(d_out);
-    auto h_ok  = Kokkos::create_mirror_view(d_ok);
+    /* Validate all classical preconditions BEFORE enqueueing any async copies or launches! */
+    if(c->window_has_gas && (!c->gas_pot_valid || !c->cls_has_gas_published)) {
+        rep.valid = 0;
+        rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+        return false;
+    }
+    for(int k = 0; k < n_local; k++) {
+        const int i = c->member_indices[(size_t)k];
+        if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {
+            rep.valid = 0;
+            rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+            return false;
+        }
+    }
+    pws.ensure_main(n_local);
+    auto &d_in  = pws.d_in;   auto &d_out = pws.d_out;  auto &d_ok  = pws.d_ok;
+    auto &h_in  = pws.h_in;   auto &h_out = pws.h_out;  auto &h_ok  = pws.h_ok;
 
     const bool use_com = (c->pot_kind == 0);
     const double x_c0[3] = {use_com ? c->open_x_com[0] : 0.0, use_com ? c->open_x_com[1] : 0.0, use_com ? c->open_x_com[2] : 0.0};
@@ -2128,16 +2183,12 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
 
     for(int k = 0; k < n_local; k++) {
         const int i = c->member_indices[(size_t)k];
-        if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {
-            rep.valid = 0;
-            rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
-            return false;
-        }
         h_in(k, 0) = P[i].Pos[0] - x_c0[0]; h_in(k, 1) = P[i].Pos[1] - x_c0[1]; h_in(k, 2) = P[i].Pos[2] - x_c0[2];
         h_in(k, 3) = P[i].Vel[0] - v_c0[0]; h_in(k, 4) = P[i].Vel[1] - v_c0[1]; h_in(k, 5) = P[i].Vel[2] - v_c0[2];
         h_in(k, 6) = (c->has_anchor_bh && keys[k] == c->anchor_bh_key) ? 1.0 : 0.0;
     }
-    Kokkos::deep_copy(exec, d_in, h_in);
+    Kokkos::deep_copy(exec, Kokkos::subview(d_in, std::make_pair(0, n_local), Kokkos::ALL),
+                      Kokkos::subview(h_in, std::make_pair(0, n_local), Kokkos::ALL));
     c->open_sp = sp;
 
     MlSsPot3dShells sh_cls = c->mp_state;
@@ -2146,17 +2197,12 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
     const double kdk_fac = sqrt(2.0 * c->eta_acc * c->eps_soft_kdk);
     ml_ss_launch_propose_kernel(exec, d_in, d_out, d_ok, n_local, (eff_mode == 3) ? 2 : eff_mode, c->pot_kind, window_dt, kdk_fac, sp, sh_cls, c->open_anc_traj);
 
-    Kokkos::deep_copy(exec, h_out, d_out);
-    Kokkos::deep_copy(exec, h_ok, d_ok);
+    Kokkos::deep_copy(exec, Kokkos::subview(h_out, std::make_pair(0, n_local), Kokkos::ALL),
+                      Kokkos::subview(d_out, std::make_pair(0, n_local), Kokkos::ALL));
+    Kokkos::deep_copy(exec, Kokkos::subview(h_ok, std::make_pair(0, n_local)),
+                      Kokkos::subview(d_ok, std::make_pair(0, n_local)));
     exec.fence();
 
-    /* Mode 2 classical multiphysics control: hard gate on gas effective potential (P0-4!) + propagate
-     * gas members in Phi_eff_gas WITH exact native gravity-only COOL_DISK_BETA inside every KDK substep! */
-    if(c->window_has_gas && (!c->gas_pot_valid || !c->cls_has_gas_published)) {
-        rep.valid = 0;
-        rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
-        return false;
-    }
     std::vector<double> cls_gas_u1((size_t)n_local, 0.0);
     std::vector<double> cls_gas_duc((size_t)n_local, 0.0);
     bool cls_used_kdk_cool = false;
@@ -2168,20 +2214,30 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             if(P[i].Type == 0) {gas_slots.push_back(k);}
         }
         if(!gas_slots.empty()) {
-            const int ng = (int)gas_slots.size();
-            Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> dg_in("ml_ss_cgas_in", ng);
-            Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> dg_gin("ml_ss_cgas_gin", ng);
-            Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> dg_out("ml_ss_cgas_out", ng);
-            Kokkos::View<double *[2], Kokkos::DefaultExecutionSpace> dg_gout("ml_ss_cgas_gout", ng);
-            Kokkos::View<int *, Kokkos::DefaultExecutionSpace> dg_ok("ml_ss_cgas_ok", ng);
-            auto hg_in   = Kokkos::create_mirror_view(dg_in);
-            auto hg_gin  = Kokkos::create_mirror_view(dg_gin);
-            auto hg_out  = Kokkos::create_mirror_view(dg_out);
-            auto hg_gout = Kokkos::create_mirror_view(dg_gout);
-            auto hg_ok   = Kokkos::create_mirror_view(dg_ok);
             MlSsPot3dShells sh_gas = c->mp_gas_state;
             sh_gas.nn_nonzero = 0;
             sh_gas.any_nonzero = sh_gas.mp_has_quad;
+            if((eff_mode == 2 || eff_mode == 3) && sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
+                /* Validate opening vertical-slab parameters BEFORE any async H2D copy! */
+                bool open_ok = (sh_gas.vert_slab.n_shells > 0);
+                for(int b = 0; open_ok && b < sh_gas.vert_slab.n_shells; b++) {
+                    if(!(sh_gas.vert_slab.H0[b] > 1.0e-30) || !(sh_gas.vert_slab.om_s[b] > 1.0e-30) ||
+                       !std::isfinite(sh_gas.vert_slab.H0[b]) || !std::isfinite(sh_gas.vert_slab.vH0[b]) ||
+                       !std::isfinite(sh_gas.vert_slab.sw0_sq[b]) || !std::isfinite(sh_gas.vert_slab.u0_s[b]) ||
+                       !std::isfinite(sh_gas.vert_slab.om_s[b])) {open_ok = false;}
+                }
+                if(!open_ok) {
+                    rep.valid = 0;
+                    rep.veto_mask = ML_DEPLOY_VETO_OOD;
+                    return false;
+                }
+            }
+            const int ng = (int)gas_slots.size();
+            pws.ensure_gas(ng);
+            auto &dg_in = pws.dg_in; auto &dg_gin = pws.dg_gin; auto &dg_out = pws.dg_out;
+            auto &dg_gout = pws.dg_gout; auto &dg_ok = pws.dg_ok;
+            auto &hg_in = pws.hg_in; auto &hg_gin = pws.hg_gin; auto &hg_out = pws.hg_out;
+            auto &hg_gout = pws.hg_gout; auto &hg_ok = pws.hg_ok;
             for(int g = 0; g < ng; g++) {
                 const int k = gas_slots[(size_t)g];
                 const int i = c->member_indices[(size_t)k];
@@ -2204,8 +2260,10 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 hg_gin(g, 1) = lam_cls;
                 hg_gin(g, 2) = pdv_sc_c;
             }
-            Kokkos::deep_copy(exec, dg_in, hg_in);
-            Kokkos::deep_copy(exec, dg_gin, hg_gin);
+            Kokkos::deep_copy(exec, Kokkos::subview(dg_in, std::make_pair(0, ng), Kokkos::ALL),
+                              Kokkos::subview(hg_in, std::make_pair(0, ng), Kokkos::ALL));
+            Kokkos::deep_copy(exec, Kokkos::subview(dg_gin, std::make_pair(0, ng), Kokkos::ALL),
+                              Kokkos::subview(hg_gin, std::make_pair(0, ng), Kokkos::ALL));
 #ifdef COOL_DISK_BETA
             const int beta_on = (All.BetaCool_Beta > 0.0) ? 1 : 0;
             const double beta_v = (double)All.BetaCool_Beta;
@@ -2216,36 +2274,22 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             const double u_irr  = 0.0;
 #endif
             if(eff_mode == 2 || eff_mode == 3) {
-                /* Classical KDK integrates its own vertical slab directly from the opening shell fit
-                 * and validates finiteness/conservation via d_ok and collective projection. Validate
-                 * opening shell parameters here without calling the unused host affine fast-map. */
-                if(sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
-                    bool open_ok = (sh_gas.vert_slab.n_shells > 0);
-                    for(int b = 0; open_ok && b < sh_gas.vert_slab.n_shells; b++) {
-                        if(!(sh_gas.vert_slab.H0[b] > 1.0e-30) || !(sh_gas.vert_slab.om_s[b] > 1.0e-30) ||
-                           !std::isfinite(sh_gas.vert_slab.H0[b]) || !std::isfinite(sh_gas.vert_slab.vH0[b]) ||
-                           !std::isfinite(sh_gas.vert_slab.sw0_sq[b]) || !std::isfinite(sh_gas.vert_slab.u0_s[b]) ||
-                           !std::isfinite(sh_gas.vert_slab.om_s[b])) {open_ok = false;}
-                    }
-                    if(!open_ok) {
-                        rep.valid = 0;
-                        rep.veto_mask = ML_DEPLOY_VETO_OOD;
-                        return false;
-                    }
-                }
                 ml_ss_launch_propose_gas_kdk_kernel(
                     exec, dg_in, dg_gin, dg_out, dg_gout, dg_ok, ng, window_dt, kdk_fac,
                     c->open_gas_sp, sh_gas, sp, sh_cls,
                     x_c0[0], x_c0[1], x_c0[2], v_c0[0], v_c0[1], v_c0[2], a_c0[0], a_c0[1], a_c0[2],
                     beta_on, beta_v, u_irr, (double)All.MinEgySpec, c->open_anc_traj);
-                Kokkos::deep_copy(exec, hg_gout, dg_gout);
+                Kokkos::deep_copy(exec, Kokkos::subview(hg_gout, std::make_pair(0, ng), Kokkos::ALL),
+                                  Kokkos::subview(dg_gout, std::make_pair(0, ng), Kokkos::ALL));
                 cls_used_kdk_cool = true;
             } else {
                 ml_ss_launch_propose_kernel(exec, dg_in, dg_out, dg_ok, ng, eff_mode, c->pot_kind,
                                             window_dt, kdk_fac, c->open_gas_sp, sh_gas, c->open_anc_traj);
             }
-            Kokkos::deep_copy(exec, hg_out, dg_out);
-            Kokkos::deep_copy(exec, hg_ok, dg_ok);
+            Kokkos::deep_copy(exec, Kokkos::subview(hg_out, std::make_pair(0, ng), Kokkos::ALL),
+                              Kokkos::subview(dg_out, std::make_pair(0, ng), Kokkos::ALL));
+            Kokkos::deep_copy(exec, Kokkos::subview(hg_ok, std::make_pair(0, ng)),
+                              Kokkos::subview(dg_ok, std::make_pair(0, ng)));
             exec.fence();
             for(int g = 0; g < ng; g++) {
                 const int k = gas_slots[(size_t)g];
@@ -2355,11 +2399,16 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
     rep.scratch_bytes_used = need;
     return true;
   } catch(...) {
-    /* Confirm foreground execution space has fenced BEFORE releasing companion leases so no
-     * in-flight GPU kernel can read recycled storage; if fence fails, retain leases & let Engine 2 latch fatal! */
+    /* Persistent c->prop_ws keeps ALL host & device views alive across exception unwinding!
+     * Confirm exec.fence() BEFORE releasing companion leases; if fence fails, latch prop_fence_faulted
+     * so BOTH prop_ws views AND companion leases remain pinned until safe shutdown! */
     bool fence_ok = true;
     try { exec.fence(); } catch(...) { fence_ok = false; }
-    if(fence_ok) {release_companions();}
+    if(fence_ok) {
+        release_companions();
+    } else {
+        c->prop_fence_faulted = 1;
+    }
     rep.valid     = 0;
     rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
     return false;
@@ -2705,8 +2754,10 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     c->has_closing_supp        = (n_local > 0) ? 1 : 0;
     c->has_closing_supp_global = 1;
     c->has_opening_supp        = 0;
-    if(!c->is_opening_suppressed.empty()) {
-        std::fill(c->is_opening_suppressed.begin(), c->is_opening_suppressed.end(), 0u);
+    for(int i_o : dst_slots) {
+        if(i_o >= 0 && (size_t)i_o < c->is_opening_suppressed.size()) {
+            c->is_opening_suppressed[(size_t)i_o] = 0u;
+        }
     }
     c->window_open    = 0;
     c->pass2_assigned = 0;
@@ -6694,6 +6745,12 @@ static inline void ss_presize_act_bin_scratch(void)
     if(g_ss_ctx.is_opening_suppressed.capacity() < n_cap) {g_ss_ctx.is_opening_suppressed.reserve(n_cap);}
     if(g_ss_ctx.is_closing_suppressed.capacity() < n_cap) {g_ss_ctx.is_closing_suppressed.reserve(n_cap);}
     if(g_ss_ctx.is_cooling_suppressed.capacity() < n_cap) {g_ss_ctx.is_cooling_suppressed.reserve(n_cap);}
+    if(g_ss_ctx.source_mask_host.capacity()      < n_cap) {g_ss_ctx.source_mask_host.reserve(n_cap);}
+    if(g_ss_ctx.is_inflight.size()           < n_req) {g_ss_ctx.is_inflight.resize(n_req, 0u);}
+    if(g_ss_ctx.is_opening_suppressed.size() < n_req) {g_ss_ctx.is_opening_suppressed.resize(n_req, 0u);}
+    if(g_ss_ctx.is_closing_suppressed.size() < n_req) {g_ss_ctx.is_closing_suppressed.resize(n_req, 0u);}
+    if(g_ss_ctx.is_cooling_suppressed.size() < n_req) {g_ss_ctx.is_cooling_suppressed.resize(n_req, 0u);}
+    if(g_ss_ctx.source_mask_host.size()      < n_req) {g_ss_ctx.source_mask_host.resize(n_req, 0u);}
     if(g_ss_ctx.local_rearr_dsts.capacity() < 256u) {g_ss_ctx.local_rearr_dsts.reserve(256u);}
 }
 #endif
@@ -7178,8 +7235,10 @@ void ml_superstep_intercept_core_wakeups(void)
 void ml_superstep_end_of_step(void)
 {
     if(g_ss_ctx.cooling_suppressed_this_step) {
-        if(!g_ss_ctx.is_cooling_suppressed.empty()) {
-            std::fill(g_ss_ctx.is_cooling_suppressed.begin(), g_ss_ctx.is_cooling_suppressed.end(), 0u);
+        for(int ci : g_ss_ctx.cooling_idx_local) {
+            if(ci >= 0 && (size_t)ci < g_ss_ctx.is_cooling_suppressed.size()) {
+                g_ss_ctx.is_cooling_suppressed[(size_t)ci] = 0u;
+            }
         }
         g_ss_ctx.cooling_keys_local.clear();
         g_ss_ctx.cooling_idx_local.clear();
@@ -8095,8 +8154,10 @@ void ml_superstep_clear_closing_suppression(void)
     }
 #endif
     if(g_ss_ctx.has_closing_supp || g_ss_ctx.has_closing_supp_global) {
-        if(!g_ss_ctx.is_closing_suppressed.empty()) {
-            std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
+        for(int ci : g_ss_ctx.closing_idx_local) {
+            if(ci >= 0 && (size_t)ci < g_ss_ctx.is_closing_suppressed.size()) {
+                g_ss_ctx.is_closing_suppressed[(size_t)ci] = 0u;
+            }
         }
         g_ss_ctx.closing_keys_local.clear();
         g_ss_ctx.closing_idx_local.clear();
@@ -9791,6 +9852,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                   g_ss_ctx.member_keys.empty() ? nullptr : g_ss_ctx.member_keys.data(),
                                   (int)g_ss_ctx.member_keys.size(), dt_phys, topo_ep,
                                   fg_exec_p, false)) {
+            if(ml_deploy_has_fatal_fault()) {
+                gizmo_request_controlled_stop(7891, "ml_superstep: fatal fence/recovery fault in shadow verification",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("ml_superstep:shadow_fatal");
+                endrun(7891);
+                return;
+            }
             g_ss_ctx.stat_rejected++;
             if(ThisTask == 0 && g_ss_ctx.stat_rejected <= 6) {
                 (void)ml_deploy_get_region_status(rid, st);
@@ -10239,33 +10307,22 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
     }
 
-    /* Pre-arm host suppression/inflight masks and Mode B host+device source masks under a
-     * collective success vote BEFORE setting window_open = 1, so any single-rank allocation or
-     * upload failure rolls back cleanly at t_0 without leaving an open window half-armed! */
-    std::vector<uint8_t> open_supp_tmp;
-    std::vector<uint8_t> inflight_tmp;
-    std::vector<uint8_t> src_mask_tmp;
-    std::vector<double>  last_ext_acc_tmp;
+    /* Arm pre-sized host suppression/inflight masks and Mode B host+device source masks in O(M_local)
+     * under a collective success vote BEFORE setting window_open = 1 (zero whole-rank NumPart allocs
+     * or zero-fills on steady-state sparse opens, even on idle ranks!). */
+    const size_t n_part_u = (NumPart > 0) ? (size_t)NumPart : 0u;
     int arm_loc = 1;
     try {
-        const size_t n_part_u = (NumPart > 0) ? (size_t)NumPart : 0u;
-        open_supp_tmp.assign(n_part_u, 0u);
-        inflight_tmp.assign(n_part_u, 0u);
-        for(int i : g_ss_ctx.member_indices) {
-            if(i >= 0 && (size_t)i < n_part_u) {
-                open_supp_tmp[(size_t)i] = 1u;
-                inflight_tmp[(size_t)i]  = 1u;
-            }
-        }
+        if(g_ss_ctx.is_opening_suppressed.size() < n_part_u) {g_ss_ctx.is_opening_suppressed.resize(n_part_u, 0u);}
+        if(g_ss_ctx.is_inflight.size()           < n_part_u) {g_ss_ctx.is_inflight.resize(n_part_u, 0u);}
         if(want_modeb) {
-            src_mask_tmp.assign(n_part_u, 0u);
+            if(g_ss_ctx.source_mask_host.size()  < n_part_u) {g_ss_ctx.source_mask_host.resize(n_part_u, 0u);}
+            if(g_ss_ctx.last_ext_core_acc.size() < n_part_u * 3u) {g_ss_ctx.last_ext_core_acc.resize(n_part_u * 3u, 0.0);}
             for(int i : g_ss_ctx.member_indices) {
-                if(i >= 0 && (size_t)i < n_part_u) {src_mask_tmp[(size_t)i] = 1u;}
+                if(i >= 0 && (size_t)i < n_part_u) {g_ss_ctx.source_mask_host[(size_t)i] = 1u;}
             }
-            if(!ss_sync_modeb_mask_device_from(&g_ss_ctx, src_mask_tmp)) {
+            if(!ss_sync_modeb_mask_device_from(&g_ss_ctx, g_ss_ctx.source_mask_host)) {
                 arm_loc = 0;
-            } else {
-                last_ext_acc_tmp.assign(n_part_u * 3u, 0.0);
             }
         }
     } catch(...) {
@@ -10274,6 +10331,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     int arm_all = 0;
     MPI_Allreduce(&arm_loc, &arm_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(!arm_all) {
+        if(want_modeb) {
+            for(int i : g_ss_ctx.member_indices) {
+                if(i >= 0 && (size_t)i < g_ss_ctx.source_mask_host.size()) {g_ss_ctx.source_mask_host[(size_t)i] = 0u;}
+            }
+        }
         rollback_pre_open_t0("ml_superstep:pre_open_mask_alloc",
                              "ml_superstep: fatal recovery in t0 pre-open mask staging");
         return;
@@ -10283,6 +10345,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(g_ss_ctx.window_has_gas) {
         if(!ss_mp_open_metal_ledger(&g_ss_ctx, rid, txn_id, topo_ep, cand_ti_beg, cand_ti_end) ||
            !ss_mp_open_crosscut_pe_ledger(&g_ss_ctx, rid, txn_id, topo_ep, cand_ti_beg, cand_ti_end)) {
+            if(want_modeb) {
+                for(int i : g_ss_ctx.member_indices) {
+                    if(i >= 0 && (size_t)i < g_ss_ctx.source_mask_host.size()) {g_ss_ctx.source_mask_host[(size_t)i] = 0u;}
+                }
+            }
             rollback_pre_open_t0("ml_superstep:pre_open_ledger_alloc",
                                  "ml_superstep: fatal recovery in t0 pre-open ledger staging");
             return;
@@ -10361,14 +10428,17 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(b_cut - glob_min_in_bin > g_ss_ctx.stat_max_jump) {
         g_ss_ctx.stat_max_jump = b_cut - glob_min_in_bin;
     }
-    g_ss_ctx.is_opening_suppressed.swap(open_supp_tmp);
-    g_ss_ctx.is_inflight.swap(inflight_tmp);
+    for(int i : g_ss_ctx.member_indices) {
+        if(i >= 0 && (size_t)i < n_part_u) {
+            g_ss_ctx.is_opening_suppressed[(size_t)i] = 1u;
+            g_ss_ctx.is_inflight[(size_t)i]           = 1u;
+        }
+    }
     g_ss_ctx.stat_promoted += (uint64_t)g_ss_ctx.member_indices.size();
     g_ss_ctx.has_opening_supp = g_ss_ctx.member_indices.empty() ? 0 : 1;
 
     if(want_modeb) {
         g_ss_ctx.stat_modeb_windows++;
-        g_ss_ctx.source_mask_host.swap(src_mask_tmp);
         g_ss_modeb_active = 1;
         g_ss_ctx.just_opened_modeb = 1;
         g_ss_ctx.ledger = MlSsComRecoilLedger{};
@@ -10383,7 +10453,6 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             g_ss_ctx.v_rec_base[d] = v_com[d];
             g_ss_ctx.p_rec_tot[d]  = 0.0;
         }
-        g_ss_ctx.last_ext_core_acc.swap(last_ext_acc_tmp);
     }
     };
     if(!g_ss_drain_for_restart) {
@@ -14230,6 +14299,7 @@ void ml_superstep_finalize(void)
     ml_op_rt_finalize();
 #endif
     ml_op_core_flow_finalize();
+    if(!g_ss_ctx.prop_fence_faulted) {g_ss_ctx.prop_ws.reset();}
     g_ss_ctx.d_source_mask_ptr.reset();
     g_ss_ctx.fg_exec_ptr.reset();
 #endif

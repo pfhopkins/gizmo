@@ -390,8 +390,10 @@ static uint64_t run_collective_finalization_stages(
     const MlParticleKey *keys, int n_local,
     void *scratch_buf, size_t scratch_bytes,
     MlDeployProposalReport &rep,
-    const void *fg_exec, bool host_sync_only)
+    const void *fg_exec, bool host_sync_only,
+    bool &fence_fault_out)
 {
+    fence_fault_out = false;
     if(!r.adapter.reduce_scratch_moments &&
        !r.adapter.apply_collective_projection &&
        !r.adapter.finalize_post_metrics) {
@@ -402,11 +404,21 @@ static uint64_t run_collective_finalization_stages(
     double glob_s1[ML_DEPLOY_MAX_COLLECTIVE_DOUBLES] = {0.0};
     int n1 = 0;
     if(r.adapter.reduce_scratch_moments) {
-        bool ok1 = r.adapter.reduce_scratch_moments(
-            r.adapter.user_ctx, keys, n_local, scratch_buf, scratch_bytes,
-            loc_s1, &n1, fg_exec);
-        fence_exec_if_needed(fg_exec, host_sync_only);
-        if(!ok1 || n1 < 0 || n1 > ML_DEPLOY_MAX_COLLECTIVE_DOUBLES) {
+        bool ok1 = false;
+        bool f1_ok = true;
+        try {
+            ok1 = r.adapter.reduce_scratch_moments(
+                r.adapter.user_ctx, keys, n_local, scratch_buf, scratch_bytes,
+                loc_s1, &n1, fg_exec);
+        } catch(...) {
+            ok1 = false;
+        }
+        try {
+            fence_exec_if_needed(fg_exec, host_sync_only);
+        } catch(...) {
+            f1_ok = false;
+        }
+        if(!ok1 || !f1_ok || n1 < 0 || n1 > ML_DEPLOY_MAX_COLLECTIVE_DOUBLES) {
             ok1 = false;
             n1  = -1;
         } else {
@@ -414,10 +426,11 @@ static uint64_t run_collective_finalization_stages(
                 if(!std::isfinite(loc_s1[k])) {ok1 = false; break;}
             }
         }
-        const int chk_in[2] = {ok1 ? 1 : 0, ok1 ? n1 : -1};
-        int chk_mn[2] = {0, 0}, chk_mx[2] = {0, 0};
-        MPI_Allreduce(chk_in, chk_mn, 2, MPI_INT, MPI_MIN, comm);
-        MPI_Allreduce(chk_in, chk_mx, 2, MPI_INT, MPI_MAX, comm);
+        const int chk_in[3] = {ok1 ? 1 : 0, ok1 ? n1 : -1, f1_ok ? 1 : 0};
+        int chk_mn[3] = {0, 0, 0}, chk_mx[3] = {0, 0, 0};
+        MPI_Allreduce(chk_in, chk_mn, 3, MPI_INT, MPI_MIN, comm);
+        MPI_Allreduce(chk_in, chk_mx, 3, MPI_INT, MPI_MAX, comm);
+        if(chk_mn[2] == 0) {fence_fault_out = true; g_fatal_recovery_fault = true; return ML_DEPLOY_VETO_PROPOSAL_FAILED;}
         if(chk_mn[0] == 0) {return ML_DEPLOY_VETO_PROPOSAL_FAILED;}
         if(chk_mn[1] != chk_mx[1]) {return ML_DEPLOY_VETO_PROTOCOL_MISMATCH;}
         if(n1 > 0) {
@@ -432,11 +445,21 @@ static uint64_t run_collective_finalization_stages(
     double glob_s2[ML_DEPLOY_MAX_COLLECTIVE_DOUBLES] = {0.0};
     int n2 = 0;
     if(r.adapter.apply_collective_projection) {
-        bool ok2 = r.adapter.apply_collective_projection(
-            r.adapter.user_ctx, keys, n_local, glob_s1, n1,
-            scratch_buf, scratch_bytes, loc_s2, &n2, fg_exec);
-        fence_exec_if_needed(fg_exec, host_sync_only);
-        if(!ok2 || n2 < 0 || n2 > ML_DEPLOY_MAX_COLLECTIVE_DOUBLES) {
+        bool ok2 = false;
+        bool f2_ok = true;
+        try {
+            ok2 = r.adapter.apply_collective_projection(
+                r.adapter.user_ctx, keys, n_local, glob_s1, n1,
+                scratch_buf, scratch_bytes, loc_s2, &n2, fg_exec);
+        } catch(...) {
+            ok2 = false;
+        }
+        try {
+            fence_exec_if_needed(fg_exec, host_sync_only);
+        } catch(...) {
+            f2_ok = false;
+        }
+        if(!ok2 || !f2_ok || n2 < 0 || n2 > ML_DEPLOY_MAX_COLLECTIVE_DOUBLES) {
             ok2 = false;
             n2  = -1;
         } else {
@@ -444,10 +467,11 @@ static uint64_t run_collective_finalization_stages(
                 if(!std::isfinite(loc_s2[k])) {ok2 = false; break;}
             }
         }
-        const int chk_in[2] = {ok2 ? 1 : 0, ok2 ? n2 : -1};
-        int chk_mn[2] = {0, 0}, chk_mx[2] = {0, 0};
-        MPI_Allreduce(chk_in, chk_mn, 2, MPI_INT, MPI_MIN, comm);
-        MPI_Allreduce(chk_in, chk_mx, 2, MPI_INT, MPI_MAX, comm);
+        const int chk_in[3] = {ok2 ? 1 : 0, ok2 ? n2 : -1, f2_ok ? 1 : 0};
+        int chk_mn[3] = {0, 0, 0}, chk_mx[3] = {0, 0, 0};
+        MPI_Allreduce(chk_in, chk_mn, 3, MPI_INT, MPI_MIN, comm);
+        MPI_Allreduce(chk_in, chk_mx, 3, MPI_INT, MPI_MAX, comm);
+        if(chk_mn[2] == 0) {fence_fault_out = true; g_fatal_recovery_fault = true; return ML_DEPLOY_VETO_PROPOSAL_FAILED;}
         if(chk_mn[0] == 0) {return ML_DEPLOY_VETO_PROPOSAL_FAILED;}
         if(chk_mn[1] != chk_mx[1]) {return ML_DEPLOY_VETO_PROTOCOL_MISMATCH;}
         if(n2 > 0) {
@@ -462,10 +486,23 @@ static uint64_t run_collective_finalization_stages(
     }
 
     if(r.adapter.finalize_post_metrics) {
-        const bool ok3 = r.adapter.finalize_post_metrics(
-            r.adapter.user_ctx, keys, n_local, glob_s2, n2,
-            scratch_buf, scratch_bytes, rep, fg_exec);
-        fence_exec_if_needed(fg_exec, host_sync_only);
+        bool ok3 = false;
+        bool f3_ok = true;
+        try {
+            ok3 = r.adapter.finalize_post_metrics(
+                r.adapter.user_ctx, keys, n_local, glob_s2, n2,
+                scratch_buf, scratch_bytes, rep, fg_exec);
+        } catch(...) {
+            ok3 = false;
+        }
+        try {
+            fence_exec_if_needed(fg_exec, host_sync_only);
+        } catch(...) {
+            f3_ok = false;
+        }
+        int f3_loc = f3_ok ? 1 : 0, f3_all = 0;
+        MPI_Allreduce(&f3_loc, &f3_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!f3_all) {fence_fault_out = true; g_fatal_recovery_fault = true; return ML_DEPLOY_VETO_PROPOSAL_FAILED;}
         const uint64_t v3_loc = ok3 ? validate_proposal_report(r.policy, rep)
                                     : ML_DEPLOY_VETO_PROPOSAL_FAILED;
         uint64_t v3_glob = 0ULL;
@@ -479,43 +516,73 @@ static uint64_t run_collective_finalization_stages(
 static bool rollback_open_region_collective(MPI_Comm comm, MlDeployRegionState &r, uint64_t interrupt_mask)
 {
     const SteadyClock::time_point t0 = SteadyClock::now();
-    bool ok_loc = true;
-    try {
-        if(r.adapter.restore_snapshot) {
+    bool rest_ok       = true;
+    bool rest_fence_ok = true;
+    if(r.adapter.restore_snapshot) {
+        try {
             if(!r.adapter.restore_snapshot(r.adapter.user_ctx,
                                            r.local_keys.empty() ? nullptr : r.local_keys.data(),
                                            (int)r.local_keys.size(),
                                            r.snap_buf.empty() ? nullptr : r.snap_buf.data(),
                                            r.snap_bytes, r.active_fg_exec)) {
-                ok_loc = false;
+                rest_ok = false;
             }
+        } catch(...) {
+            rest_ok = false;
         }
+    }
+    try {
         fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
     } catch(...) {
-        ok_loc = false;
+        rest_fence_ok = false;
     }
+    int rf_loc = rest_fence_ok ? 1 : 0, rf_all = 0;
+    MPI_Allreduce(&rf_loc, &rf_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!rf_all) {
+        /* Unconfirmed restore fence: DO NOT invoke exterior undo or recycle transaction storage! */
+        const double rb_ms_loc = elapsed_ms_since(t0);
+        double rb_ms_max = 0.0;
+        MPI_Allreduce(&rb_ms_loc, &rb_ms_max, 1, MPI_DOUBLE, MPI_MAX, comm);
+        remove_open_window(r);
+        r.in_proposing       = false;
+        r.proposal_completed = false;
+        r.exterior_published = false;
+        if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
+        g_fatal_recovery_fault = true;
+        r.last_interrupt_mask = interrupt_mask;
+        r.econ.rolled_back++;
+        r.econ.total_rollback_ms += rb_ms_max;
+        apply_replicated_rejection_and_cooldown(r, interrupt_mask, true);
+        return false;
+    }
+
+    bool ext_ok       = true;
+    bool ext_fence_ok = true;
     if(r.exterior_published && r.adapter.rollback_exterior_proposal) {
         try {
             if(!r.adapter.rollback_exterior_proposal(r.adapter.user_ctx, r.active_fg_exec)) {
-                ok_loc = false;
+                ext_ok = false;
             }
+        } catch(...) {
+            ext_ok = false;
+        }
+        try {
             fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
         } catch(...) {
-            ok_loc = false;
+            ext_fence_ok = false;
         }
     }
     const double rb_ms_loc = elapsed_ms_since(t0);
     double rb_ms_max = 0.0;
     MPI_Allreduce(&rb_ms_loc, &rb_ms_max, 1, MPI_DOUBLE, MPI_MAX, comm);
-    int ok_i = ok_loc ? 1 : 0, ok_all = 0;
+    int ok_i = (rest_ok && ext_ok && ext_fence_ok) ? 1 : 0, ok_all = 0;
     MPI_Allreduce(&ok_i, &ok_all, 1, MPI_INT, MPI_LAND, comm);
 
     remove_open_window(r);
     if(ok_all) {
         clear_txn_resources(r, /*already_fenced=*/true);
     } else {
-        /* Work on active_fg_exec may not have fenced cleanly: leave snap_buf/scratch_buf/local_keys
-         * allocated (no post-vote fence or storage reuse) and latch fatal fault immediately! */
+        /* Retain snap_buf/scratch_buf/local_keys (no post-vote fence or storage reuse) & latch fatal! */
         r.in_proposing       = false;
         r.proposal_completed = false;
         r.exterior_published = false;
@@ -960,11 +1027,17 @@ bool ml_deploy_shadow_step_raw(MPI_Comm comm, int region_id, const MlParticleKey
     MPI_Allreduce(&n_loc_ll, &n_tot_ll, 1, MPI_LONG_LONG, MPI_SUM, comm);
     if(n_tot_ll <= 0LL) {global_veto |= ML_DEPLOY_VETO_EMPTY_REGION;}
 
+    bool fin_fence_fault = false;
     if(global_veto == 0ULL) {
         global_veto |= run_collective_finalization_stages(
             comm, r, keys, n_local,
             r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
-            rep.scratch_bytes_used, rep, fg_exec_space, host_sync_only);
+            rep.scratch_bytes_used, rep, fg_exec_space, host_sync_only, fin_fence_fault);
+        if(fin_fence_fault) {
+            r.last_veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
+            g_fatal_recovery_fault = true;
+            return false;
+        }
     }
 
     const double measured_ms = elapsed_ms_since(t0);
@@ -1082,12 +1155,19 @@ bool ml_deploy_begin_window_raw(int region_id, uint64_t txn_id, const MlParticle
             }
         }
         if(veto == 0ULL) {
-            r.local_keys.assign(keys, keys + n_local);
-            for(int k = 0; k < n_local; k++) {
-                if(!r.member_hash.insert(keys[k])) {
-                    veto |= ML_DEPLOY_VETO_HASH_OVERFLOW;
-                    r.member_hash.clear_fast();
-                    break;
+            try {
+                r.local_keys.assign(keys, keys + n_local);
+            } catch(...) {
+                veto |= ML_DEPLOY_VETO_CAPTURE_FAILED;
+                r.local_keys.clear();
+            }
+            if(veto == 0ULL) {
+                for(int k = 0; k < n_local; k++) {
+                    if(!r.member_hash.insert(keys[k])) {
+                        veto |= ML_DEPLOY_VETO_HASH_OVERFLOW;
+                        r.member_hash.clear_fast();
+                        break;
+                    }
                 }
             }
         }
@@ -1095,12 +1175,23 @@ bool ml_deploy_begin_window_raw(int region_id, uint64_t txn_id, const MlParticle
 
     if(veto == 0ULL) {
         size_t cap_bytes = 0;
-        const bool ok_snap = r.adapter.capture_snapshot(
-            r.adapter.user_ctx,
-            r.local_keys.empty() ? nullptr : r.local_keys.data(),
-            (int)r.local_keys.size(),
-            r.snap_buf.empty() ? nullptr : r.snap_buf.data(),
-            r.snap_buf.size(), &cap_bytes, fg_exec_space);
+        bool ok_snap = false;
+        try {
+            ok_snap = r.adapter.capture_snapshot(
+                r.adapter.user_ctx,
+                r.local_keys.empty() ? nullptr : r.local_keys.data(),
+                (int)r.local_keys.size(),
+                r.snap_buf.empty() ? nullptr : r.snap_buf.data(),
+                r.snap_buf.size(), &cap_bytes, fg_exec_space);
+        } catch(...) {
+            ok_snap = false;
+        }
+        try {
+            fence_exec_if_needed(fg_exec_space, host_sync_only);
+        } catch(...) {
+            r.local_fence_fault = true;
+            ok_snap = false;
+        }
         if(!ok_snap || cap_bytes > r.policy.max_snapshot_bytes) {
             veto |= ML_DEPLOY_VETO_CAPTURE_FAILED;
             r.snap_bytes = 0;
@@ -1111,9 +1202,11 @@ bool ml_deploy_begin_window_raw(int region_id, uint64_t txn_id, const MlParticle
 
     r.local_veto_mask = veto;
     if(veto != 0ULL) {
-        r.member_hash.clear_fast();
-        if(r.active_lease.active) {
-            (void)ml_engine_release_lease_raw(r.active_lease, host_sync_only ? nullptr : fg_exec_space);
+        if(!r.local_fence_fault) {
+            r.member_hash.clear_fast();
+            if(r.active_lease.active) {
+                (void)ml_engine_release_lease_raw(r.active_lease, host_sync_only ? nullptr : fg_exec_space);
+            }
         }
         return false;
     }
@@ -1278,13 +1371,23 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
 
     if(global_veto == 0ULL) {
         const SteadyClock::time_point t_fin = SteadyClock::now();
+        bool fin_fence_fault = false;
         global_veto |= run_collective_finalization_stages(
             comm, r,
             r.local_keys.empty() ? nullptr : r.local_keys.data(),
             (int)r.local_keys.size(),
             r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
             r.scratch_bytes, r.local_report,
-            r.active_fg_exec, r.active_host_sync);
+            r.active_fg_exec, r.active_host_sync, fin_fence_fault);
+        if(fin_fence_fault) {
+            r.in_proposing       = false;
+            r.proposal_completed = false;
+            r.exterior_published = false;
+            if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
+            g_fatal_recovery_fault = true;
+            if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;}
+            return ML_DEPLOY_VOTE_FATAL_RECOVERY;
+        }
         const double fin_ms_loc = elapsed_ms_since(t_fin);
         double fin_ms_max = 0.0;
         MPI_Allreduce(&fin_ms_loc, &fin_ms_max, 1, MPI_DOUBLE, MPI_MAX, comm);
