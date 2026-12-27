@@ -217,8 +217,7 @@ static int            *g_cf_face_off_uvm   = nullptr;
 static double         *g_cf_face_xc_uvm    = nullptr;
 static double         *g_cf_face_accum_uvm = nullptr;
 static int             g_cf_face_last_n_active = 0;
-static bool            g_cf_face_glob_armed_pass = false;
-static bool            g_cf_face_stage_ok        = false;
+static bool            g_cf_face_stage_failed  = false;
 static int             g_cf_face_slot_map[ML_CF_MAX_POCKETS] = {-1, -1, -1, -1};
 
 static inline void cf_disarm_face_track(int slot)
@@ -235,9 +234,8 @@ static inline void cf_free_face_track_uvm(void)
     if(g_cf_face_xc_uvm)    {gizmo_gpu_free_shared(g_cf_face_xc_uvm);    g_cf_face_xc_uvm    = nullptr;}
     if(g_cf_face_accum_uvm) {gizmo_gpu_free_shared(g_cf_face_accum_uvm); g_cf_face_accum_uvm = nullptr;}
 #endif
-    g_cf_face_last_n_active   = 0;
-    g_cf_face_glob_armed_pass = false;
-    g_cf_face_stage_ok        = false;
+    g_cf_face_last_n_active = 0;
+    g_cf_face_stage_failed  = false;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {g_cf_face_slots[r] = CfFaceTrackSlot{}; g_cf_face_slot_map[r] = -1;}
 }
 
@@ -284,21 +282,14 @@ static inline bool cf_lookup_face_torque_at_com(int slot, const std::vector<MlPa
 #endif
 }
 
-static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
+static inline int cf_retire_stale_and_count_armed_face_slots(int &tot_keys_out)
 {
-    v.cf_keys      = nullptr;
-    v.cf_key_off   = nullptr;
-    v.cf_xc        = nullptr;
-    v.cf_ft_accum  = nullptr;
-    v.cf_n_pockets = 0;
-    for(int d = 0; d < 3; d++) {v.cf_box_L[d] = 0.0;}
-    g_cf_face_last_n_active   = 0;
-    g_cf_face_glob_armed_pass = false;
-    g_cf_face_stage_ok        = false;
+    tot_keys_out = 0;
+    int n_act_p = 0;
 #ifndef GIZMO_ML_STANDALONE_TEST
     /* Retire any stale tracker whose measurement tick is already past and that no longer has an
-     * active window, pending boundary reconciliation, or active calibration (globally identical!). */
-    int tot_keys = 0, n_act_p = 0;
+     * active window, pending boundary reconciliation, or active calibration (globally identical
+     * across ALL MPI ranks, including Mode A ranks with zero local active rows!). */
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfFaceTrackSlot &fs = g_cf_face_slots[r];
         if(fs.armed && fs.ti_measured >= 0 && fs.ti_measured < (int64_t)All.Ti_Current &&
@@ -307,14 +298,28 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
             fs = CfFaceTrackSlot{};
         }
         if(fs.armed && !fs.keys.empty()) {
-            tot_keys += (int)fs.keys.size();
+            tot_keys_out += (int)fs.keys.size();
             n_act_p++;
         }
     }
+#endif
+    return n_act_p;
+}
+
+static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
+{
+    v.cf_keys      = nullptr;
+    v.cf_key_off   = nullptr;
+    v.cf_xc        = nullptr;
+    v.cf_ft_accum  = nullptr;
+    v.cf_n_pockets = 0;
+    for(int d = 0; d < 3; d++) {v.cf_box_L[d] = 0.0;}
+    g_cf_face_last_n_active = 0;
+    g_cf_face_stage_failed  = false;
+#ifndef GIZMO_ML_STANDALONE_TEST
+    int tot_keys = 0;
+    const int n_act_p = cf_retire_stale_and_count_armed_face_slots(tot_keys);
     if(n_act_p == 0 || tot_keys <= 0) {return;}
-    /* Globally synchronized flag: EVERY rank enters cf_harvest_crosscut_face_flux() reduction even
-     * if a rank-local UVM allocation fails below (prevents MPI deadlock & rejects measurement!). */
-    g_cf_face_glob_armed_pass = true;
     if(!g_cf_face_off_uvm) {
         g_cf_face_off_uvm = (int *)gizmo_gpu_alloc_shared((size_t)(ML_CF_MAX_POCKETS + 1) * sizeof(int), "ml_cf_face_off");
     }
@@ -330,7 +335,12 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
         g_cf_face_keys_uvm = (MlCrossCutKey *)gizmo_gpu_alloc_shared((size_t)new_cap * sizeof(MlCrossCutKey), "ml_cf_face_keys");
         if(g_cf_face_keys_uvm) {g_cf_face_keys_cap = new_cap;}
     }
-    if(!g_cf_face_keys_uvm || !g_cf_face_off_uvm || !g_cf_face_xc_uvm || !g_cf_face_accum_uvm) {return;}
+    if(!g_cf_face_keys_uvm || !g_cf_face_off_uvm || !g_cf_face_xc_uvm || !g_cf_face_accum_uvm) {
+        /* Distinct from a valid Mode A zero-row rank (which never enters populate and contributes 0):
+         * flag staging failure so the all-rank harvest reduction collectively rejects this pass! */
+        g_cf_face_stage_failed = true;
+        return;
+    }
 
     int p_out = 0, koff = 0;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
@@ -363,7 +373,6 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
     }
     g_cf_face_off_uvm[p_out] = koff;
     g_cf_face_last_n_active  = p_out;
-    g_cf_face_stage_ok       = true;
     v.cf_keys      = g_cf_face_keys_uvm;
     v.cf_key_off   = g_cf_face_off_uvm;
     v.cf_xc        = g_cf_face_xc_uvm;
@@ -389,18 +398,23 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
 static inline void cf_harvest_crosscut_face_flux(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    if(!g_cf_face_glob_armed_pass) {return;}
-    const bool ok_loc = g_cf_face_stage_ok && (g_cf_face_accum_uvm != nullptr);
-    const int  n_p    = ok_loc ? g_cf_face_last_n_active : 0;
-    g_cf_face_glob_armed_pass = false;
-    g_cf_face_stage_ok        = false;
-    g_cf_face_last_n_active   = 0;
+    /* Participation is governed strictly by globally synchronized g_cf_face_slots[] (NOT by
+     * cf_populate_crosscut_face_view()), so Mode A ranks with zero local active rows ALWAYS enter
+     * MPI_Allreduce and contribute valid zeros (while genuine UVM staging failures set
+     * g_cf_face_stage_failed=true to reject the pass collectively!). */
+    int tot_keys = 0;
+    const int n_armed_glob = cf_retire_stale_and_count_armed_face_slots(tot_keys);
+    const bool stage_failed = g_cf_face_stage_failed;
+    const int  n_p          = (!stage_failed && g_cf_face_accum_uvm != nullptr) ? g_cf_face_last_n_active : 0;
+    g_cf_face_stage_failed  = false;
+    g_cf_face_last_n_active = 0;
+    if(n_armed_glob == 0 || tot_keys <= 0) {return;}
     /* Fixed-size collective reduction keyed by canonical pocket slot r in [0, ML_CF_MAX_POCKETS),
      * plus trailing staging-failure counter so ANY rank-local alloc failure rejects cleanly! */
     double loc_ft[ML_CF_MAX_POCKETS * 6 + 1]  = {0.0};
     double glob_ft[ML_CF_MAX_POCKETS * 6 + 1] = {0.0};
-    loc_ft[ML_CF_MAX_POCKETS * 6] = ok_loc ? 0.0 : 1.0;
-    if(ok_loc) {
+    loc_ft[ML_CF_MAX_POCKETS * 6] = stage_failed ? 1.0 : 0.0;
+    if(!stage_failed && n_p > 0) {
         for(int p = 0; p < n_p; p++) {
             const int r = g_cf_face_slot_map[p];
             for(int q = 0; q < 6; q++) {

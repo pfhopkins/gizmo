@@ -5356,9 +5356,9 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     if(!ml_op_rt_init()) {return false;}
 #endif
 #ifndef GIZMO_ML_STANDALONE_TEST
-    /* Register restart-compatible ml_op_cooling_6d schema unconditionally (even in Mode 0,
-     * idempotent if begrun already registered it) so Mode 1 -> Mode 0 restarts never fail GML2
-     * before GMLD/GMLB retention; cooling execution stays strictly controlled by MLCoolingOpMode. */
+    /* Register ml_op_cooling_6d schema for active superstep runs (begrun skips
+     * ml_superstep_register_operators() in Mode 0, where Engine 1 retains dormant GML2 records
+     * on host with 0 extra device slots; standalone execution remains controlled by MLCoolingOpMode). */
     if(!ml_op_cooling_init()) {return false;}
 #endif
     if(!ml_op_core_flow_register_operators(comm)) {return false;}
