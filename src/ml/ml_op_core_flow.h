@@ -42,10 +42,16 @@ constexpr int ML_CF_KIN_IN      = 9;
 constexpr int ML_CF_KIN_H       = 16;
 constexpr int ML_CF_KIN_OUT     = 6;
 constexpr int ML_CF_TH_IN       = 10;
-constexpr int ML_CF_TH_H        = 16;
-constexpr int ML_CF_TH_OUT      = 2;
-constexpr int ML_CF_AUX_COUNT   = 32;
-constexpr int ML_CF_MAX_MEMBERS = 2048;
+constexpr int ML_CF_TH_H             = 16;
+constexpr int ML_CF_TH_OUT           = 2;
+constexpr int ML_CF_AUX_COUNT        = 32;
+constexpr int ML_CF_MAX_MEMBERS      = 2048;
+/* Shared SSOT jump & Mode 2 Heun-KDK substep budget so 1x, 2x, and 4x recovery refinements are
+ * all executable across the entire admitted <=12-bin (2^12 = 4096 local steps) CoreFlow range! */
+constexpr int ML_CF_MAX_JUMP_BINS    = 12;
+constexpr int ML_CF_MAX_KDK_BASE_SUB = (1 << ML_CF_MAX_JUMP_BINS); /* 4096 */
+constexpr int ML_CF_MAX_KDK_REF_MULT = 4;
+constexpr int ML_CF_MAX_KDK_REF_SUB  = ML_CF_MAX_KDK_BASE_SUB * ML_CF_MAX_KDK_REF_MULT; /* 16384 */
 
 /* Per-member opening multiphysics state gathered across ranks for a compact 3D pocket. */
 struct MlCfMemberState {

@@ -60,6 +60,7 @@ double ss_lookup_pre_cool_hydro_dtu(int i);
 double ss_lookup_pre_cool_hydro_dtu_raw(int i);
 double ss_lookup_pre_cool_hydro_etot_rate(int i);
 bool   ss_refresh_forces_for_cf_reconcile(void);
+void   ss_record_carried_dp_indices(const std::vector<int> &indices);
 }
 #endif
 #include "ml_superstep_multipocket.h"
@@ -828,6 +829,19 @@ bool ss_refresh_forces_for_cf_reconcile(void)
     }
 #endif
     return true;
+}
+
+void ss_record_carried_dp_indices(const std::vector<int> &indices)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(indices.empty()) {return;}
+    for(int i : indices) {
+        if(i >= 0 && i < NumPart) {g_ss_ctx.carried_dp_idx.push_back(i);}
+    }
+    ghost_exchange_topology_stamp(&g_ss_ctx.carried_dp_decomps, &g_ss_ctx.carried_dp_rearranges);
+#else
+    (void)indices;
+#endif
 }
 
 /* Shared CoreFlow eligibility predicate (gates discovery, grid rebuild, AND per-pocket mask presizing

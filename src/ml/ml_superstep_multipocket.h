@@ -2864,7 +2864,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             }
         }
 
-        int b_cut = std::min(glob_min_col_best, glob_min_in + std::min(g_ml_superstep_max_jump_param, 12));
+        int b_cut = std::min(glob_min_col_best, glob_min_in + std::min(g_ml_superstep_max_jump_param, ML_CF_MAX_JUMP_BINS));
         if(b_cut <= glob_min_in + 1) {continue;}
         const integertime ti_cap = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE)
                                  ? All.Ti_nextoutput : TIMEBASE;
@@ -3891,9 +3891,14 @@ static void cf_intercept_core_wakeups(void)
                 cf_fatal_recovery_stop("ml_superstep:cf_wk_cls", "ml_superstep core-flow: fatal classical wakeup restore");
             }
         }
+        /* Wakeup interception runs inside find_timesteps() AFTER this sync-point's closing kick
+         * and cooling have already completed, so do NOT arm stale closing/cooling suppression for
+         * the next sync-point; instead settle any pending closing boundary flux right here at the
+         * exact recovered tick All.Ti_Current before returning to timestep assignment! */
         const bool did_rec = cf_complete_elapsed_recovery_or_stop(
-            pc, "ml_superstep:cf_wk_recover", /*arm_closing=*/true, /*arm_cooling=*/true,
+            pc, "ml_superstep:cf_wk_recover", /*arm_closing=*/false, /*arm_cooling=*/false,
             /*refresh_active_list=*/false, /*force_bndry_reconcile=*/true);
+        (void)did_rec;
         /* Preserve triggering live wakeup requests (both positive hydro wakeups and negative generic wakeups) */
         for(size_t k = 0; k < pc.member_indices.size() && k < saved_wk.size(); k++) {
             const int i = pc.member_indices[k];
@@ -3907,7 +3912,7 @@ static void cf_intercept_core_wakeups(void)
                 NeedToWakeupParticles_local = 1;
             }
         }
-        cf_clear_pocket_flags(&pc, /*clear_closing=*/!did_rec, /*clear_cooling=*/!did_rec);
+        cf_clear_pocket_flags(&pc, /*clear_closing=*/true, /*clear_cooling=*/true);
         any_rb = true;
     }
     if(any_rb) {
@@ -3920,6 +3925,28 @@ static void cf_intercept_core_wakeups(void)
         gpu_step_sidx_invalidate();
         g_cf_grav_rerun_needed = 1;
 #endif
+        /* Settle any pending recovered boundary reconciliation AT THIS EXACT TICK All.Ti_Current
+         * before returning to timestep assignment -> opening kick -> drift so the trapezoid never
+         * combines the recovered interval's duration with a later tick's closing force! */
+        const int pend_b_loc = cf_has_pending_bndry_reconcile() ? 1 : 0;
+        int pend_b_any = 0;
+        MPI_Allreduce(&pend_b_loc, &pend_b_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(pend_b_any != 0) {
+            if(!ss_refresh_forces_for_cf_reconcile()) {
+                cf_fatal_recovery_stop("ml_superstep:cf_wk_bndry_reconcile",
+                                       "ml_superstep core-flow: incomplete hydro refresh before wakeup boundary reconcile");
+                return;
+            }
+            bool refresh_failed = false;
+            if(!cf_reconcile_all_pending_or_fail(refresh_failed)) {
+                cf_fatal_recovery_stop("ml_superstep:cf_wk_bndry_reconcile",
+                                       refresh_failed ?
+                                       "ml_superstep core-flow: incomplete hydro refresh after wakeup KDK reconcile" :
+                                       "ml_superstep core-flow: unresolved closing boundary reconcile on wakeup");
+                return;
+            }
+            g_cf_grav_rerun_needed = 0;
+        }
     }
 }
 
@@ -4392,7 +4419,10 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         for(int i : pc.rec_bndry_indices) {
             if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
             for(int d = 0; d < 3; d++) {
-                if(std::isfinite(pl.dv_com[d])) {P[i].Vel[d] += pl.dv_com[d];}
+                if(std::isfinite(pl.dv_com[d])) {
+                    P[i].Vel[d] += pl.dv_com[d];
+                    P[i].dp[d]  += (double)P[i].Mass * pl.dv_com[d];
+                }
             }
             if(P[i].Type == 0 && i < N_gas) {
                 for(int d = 0; d < 3; d++) {CellP[i].VelPred[d] = P[i].Vel[d];}
@@ -4406,7 +4436,10 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
             }
             modified_any = true;
         }
-        if(modified_any) {gpu_particles_arena_invalidate();}
+        if(modified_any) {
+            ss_record_carried_dp_indices(pc.rec_bndry_indices);
+            gpu_particles_arena_invalidate();
+        }
         /* Settle cohort drift budget ONCE for the final accepted (original or replacement) endpoint! */
         cf_charge_cohort_budget_once(pc.rec_bndry_budget_idx, pc.rec_bndry_pending_alpha);
         pc.pending_bndry_reconcile = false;
