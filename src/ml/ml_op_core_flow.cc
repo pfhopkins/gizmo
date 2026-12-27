@@ -2942,7 +2942,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
         }
         MlCfPocketMeta m_sg{};
         m_sg.pocket_slot = 0; m_sg.r_cut = 0.55; m_sg.G_const = 1.0; m_sg.has_gas = 1;
-        m_sg.has_bndry_collar = 1; m_sg.u_min = 1.0e-6;
+        m_sg.has_bndry_collar = 1; m_sg.has_face_torque = 1; m_sg.u_min = 1.0e-6;
         for(int i = 0; i < N_SG; i++) {
             for(int d = 0; d < 3; d++) {
                 m_sg.a_com[d] += all_sg[(size_t)i].mass * (all_sg[(size_t)i].a_grav[d] + all_sg[(size_t)i].a_hyd[d]);
