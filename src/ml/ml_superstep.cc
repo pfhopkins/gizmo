@@ -1573,16 +1573,27 @@ static void ss_clear_modeb_mask(MlSsLiveCtx *c)
     }
 }
 
+static bool ss_sync_modeb_mask_device_from(MlSsLiveCtx *c, const std::vector<uint8_t> &host_mask)
+{
+    try {
+        const size_t n = (NumPart > 0) ? (size_t)NumPart : 1u;
+        if(!c->d_source_mask_ptr || c->d_source_mask_ptr->extent(0) < n) {
+            c->d_source_mask_ptr = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>("ml_ss_src_mask", n);
+        }
+        auto h_view = Kokkos::create_mirror_view(*c->d_source_mask_ptr);
+        for(size_t i = 0; i < n; i++) {h_view(i) = (i < host_mask.size()) ? host_mask[i] : 0u;}
+        Kokkos::deep_copy(*c->d_source_mask_ptr, h_view);
+        return true;
+    } catch(...) {
+        return false;
+    }
+}
+
 static void ss_sync_modeb_mask_device(MlSsLiveCtx *c)
 {
     const size_t n = (NumPart > 0) ? (size_t)NumPart : 1u;
     if(c->source_mask_host.size() < n) {c->source_mask_host.assign(n, 0u);}
-    if(!c->d_source_mask_ptr || c->d_source_mask_ptr->extent(0) < n) {
-        c->d_source_mask_ptr = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>("ml_ss_src_mask", n);
-    }
-    auto h_view = Kokkos::create_mirror_view(*c->d_source_mask_ptr);
-    for(size_t i = 0; i < n; i++) {h_view(i) = (i < c->source_mask_host.size()) ? c->source_mask_host[i] : 0u;}
-    Kokkos::deep_copy(*c->d_source_mask_ptr, h_view);
+    (void)ss_sync_modeb_mask_device_from(c, c->source_mask_host);
 }
 
 static void ss_advance_com_ledger(MlSsLiveCtx *c, int64_t ti_now)
@@ -6679,24 +6690,61 @@ void ml_superstep_intercept_core_wakeups(void)
     if(!g_ss_ctx.window_open) {return;}
     struct WokenMember { MlParticleKey key; int flag; };
     std::vector<WokenMember> woken_local;
+    std::vector<int> woken_idx;
     int loc_core_wk = 0;
-    for(int i : g_ss_ctx.member_indices) {
-        if(i >= 0 && i < NumPart && P[i].wakeup != 0) {
+    int wk_stage_loc = 1;
+    try {
+        for(int i : g_ss_ctx.member_indices) {
+            if(i >= 0 && i < NumPart && P[i].wakeup != 0) {
 #ifndef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
-            if(P[i].Type != 0) {continue;}
+                if(P[i].Type != 0) {continue;}
 #endif
-            loc_core_wk = 1;
-            WokenMember wm{};
-            wm.key  = make_particle_key(i);
-            wm.flag = (int)P[i].wakeup;
-            woken_local.push_back(wm);
-            P[i].wakeup = 0;
-            if(WakeupDirty) {WakeupDirty[i] = 0;}
+                loc_core_wk = 1;
+                WokenMember wm{};
+                wm.key  = make_particle_key(i);
+                wm.flag = (int)P[i].wakeup;
+                woken_local.push_back(wm);
+                woken_idx.push_back(i);
+            }
         }
+    } catch(...) {
+        wk_stage_loc = 0;
+    }
+    int wk_stage_all = 0;
+    MPI_Allreduce(&wk_stage_loc, &wk_stage_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!wk_stage_all) {
+        gizmo_request_controlled_stop(7894, "ml_superstep: allocation failed staging Primary wakeups",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:wk_stage_alloc");
+        endrun(7894);
+        return;
     }
     int glob_core_wk = 0;
     MPI_Allreduce(&loc_core_wk, &glob_core_wk, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     if(!glob_core_wk) {return;}
+
+    /* Stage recovery cohort copy BEFORE clearing live wakeup flags so OOM stops cleanly intact! */
+    std::vector<MlParticleKey> wk_cohort;
+    int coh_loc = 1;
+    try {
+        wk_cohort = g_ss_ctx.member_keys;
+    } catch(...) {
+        coh_loc = 0;
+    }
+    int coh_all = 0;
+    MPI_Allreduce(&coh_loc, &coh_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!coh_all) {
+        gizmo_request_controlled_stop(7894, "ml_superstep: allocation failed staging wakeup recovery cohort",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ml_superstep:wk_coh_alloc");
+        endrun(7894);
+        return;
+    }
+
+    for(int i : woken_idx) {
+        P[i].wakeup = 0;
+        if(WakeupDirty) {WakeupDirty[i] = 0;}
+    }
 
     /* Recompute whether any non-member particle still needs wakeup on this rank */
     if(NeedToWakeupParticles_local) {
@@ -6710,7 +6758,6 @@ void ml_superstep_intercept_core_wakeups(void)
     /* Collective Path B post-kick mid-window recovery BEFORE find_timesteps() & process_wake_ups()! */
     const int was_gas_wk = g_ss_ctx.window_has_gas;
     const bool was_mb_wk = (g_ss_modeb_active != 0 || g_ss_ctx.window_is_modeb != 0);
-    const std::vector<MlParticleKey> wk_cohort = g_ss_ctx.member_keys;
     g_ss_ctx.stat_wakeup_interrupts++;
     if(!ss_prepare_recovery_anchor_traj_collective()) {
         gizmo_request_controlled_stop(7894, "ml_superstep: truncated anchor solve failed in wakeup recovery",
@@ -8601,11 +8648,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         ml_ss_mp::Stage41ConfigFlags s41_cfg = ml_ss_mp::stage41_compile_flags();
         s41_cfg.comoving   = (All.ComovingIntegrationOn != 0);
         s41_cfg.any_wakeup = (glob_any_wakeup != 0);
-        /* Enforce collisionless-domain physics flags (CBE_INTEGRATOR, BOX_SHEARING, FEWBODY, GR, etc.)
-         * unconditionally regardless of gas presence; keep gas-only flags cohort-local on glob_has_gas_in
-         * and preserve comoving pure-collisionless Mode A eligibility. */
+        /* Enforce collisionless-domain physics flags (CBE_INTEGRATOR, BOX_SHEARING, FEWBODY, GR,
+         * and non-comoving clock) unconditionally regardless of gas presence; keep gas-only flags
+         * cohort-local on glob_has_gas_in. */
         ml_ss_mp::Stage41ConfigFlags s41_coll = s41_cfg;
-        s41_coll.comoving   = false;
         s41_coll.any_wakeup = false;
         if(!ml_ss_mp::stage41_collisionless_allowed(s41_coll)) {return;}
         const bool gas_stage41_ok = (glob_has_gas_in == 0) || ml_ss_mp::stage41_admission_allowed(s41_cfg);
@@ -9350,25 +9396,26 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         return;
     }
 
-    if(g_ss_ctx.window_has_gas) {
-        auto rollback_pre_open_t0 = [&](const char *tag, const char *msg) {
+    auto rollback_pre_open_t0 = [&](const char *tag, const char *msg) {
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
-            g_ss_ctx.open_rt_res = MlRtWindowResult{};
+        g_ss_ctx.open_rt_res = MlRtWindowResult{};
 #endif
-            g_ss_ctx.open_ti_beg = (int64_t)All.Ti_Current;
-            g_ss_ctx.e2_commit_point_of_no_return = 0;
-            ml_deploy_signal_interrupt(rid, ML_DEPLOY_INT_USER);
-            uint64_t gint_rb = 0ULL;
-            const MlDeployPollOutcome po_rb = ml_deploy_poll_interrupt_or_commit(
-                MPI_COMM_WORLD, rid, txn_id, 0ULL, /*finish_window=*/false, &gint_rb);
-            abort_open_cleanup();
-            if(po_rb == ML_DEPLOY_POLL_FATAL_RECOVERY || po_rb == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
-                gizmo_request_controlled_stop(7891, msg, __FILE__, __LINE__, __FUNCTION__);
-                gizmo_exit_bad_stop_if_requested(tag);
-                return;
-            }
-            g_ss_ctx.stat_ood_vetoes++;
-        };
+        g_ss_ctx.open_ti_beg = (int64_t)All.Ti_Current;
+        g_ss_ctx.e2_commit_point_of_no_return = 0;
+        ml_deploy_signal_interrupt(rid, ML_DEPLOY_INT_USER);
+        uint64_t gint_rb = 0ULL;
+        const MlDeployPollOutcome po_rb = ml_deploy_poll_interrupt_or_commit(
+            MPI_COMM_WORLD, rid, txn_id, 0ULL, /*finish_window=*/false, &gint_rb);
+        abort_open_cleanup();
+        if(po_rb == ML_DEPLOY_POLL_FATAL_RECOVERY || po_rb == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+            gizmo_request_controlled_stop(7891, msg, __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested(tag);
+            return;
+        }
+        g_ss_ctx.stat_ood_vetoes++;
+    };
+
+    if(g_ss_ctx.window_has_gas) {
 #if defined(RADTRANSFER) && !defined(GIZMO_ML_STANDALONE_TEST)
         auto rollback_pre_open_rt = [&]() {
             rollback_pre_open_t0("ml_superstep:pre_open_rt", "ml_superstep: fatal recovery in t0 pre-open RT veto");
@@ -9749,6 +9796,46 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
     }
 
+    /* Pre-arm host suppression/inflight masks and Mode B host+device source masks under a
+     * collective success vote BEFORE setting window_open = 1, so any single-rank allocation or
+     * upload failure rolls back cleanly at t_0 without leaving an open window half-armed! */
+    std::vector<uint8_t> open_supp_tmp;
+    std::vector<uint8_t> inflight_tmp;
+    std::vector<uint8_t> src_mask_tmp;
+    std::vector<double>  last_ext_acc_tmp;
+    int arm_loc = 1;
+    try {
+        const size_t n_part_u = (NumPart > 0) ? (size_t)NumPart : 0u;
+        open_supp_tmp.assign(n_part_u, 0u);
+        inflight_tmp.assign(n_part_u, 0u);
+        for(int i : g_ss_ctx.member_indices) {
+            if(i >= 0 && (size_t)i < n_part_u) {
+                open_supp_tmp[(size_t)i] = 1u;
+                inflight_tmp[(size_t)i]  = 1u;
+            }
+        }
+        if(want_modeb) {
+            src_mask_tmp.assign(n_part_u, 0u);
+            for(int i : g_ss_ctx.member_indices) {
+                if(i >= 0 && (size_t)i < n_part_u) {src_mask_tmp[(size_t)i] = 1u;}
+            }
+            if(!ss_sync_modeb_mask_device_from(&g_ss_ctx, src_mask_tmp)) {
+                arm_loc = 0;
+            } else {
+                last_ext_acc_tmp.assign(n_part_u * 3u, 0.0);
+            }
+        }
+    } catch(...) {
+        arm_loc = 0;
+    }
+    int arm_all = 0;
+    MPI_Allreduce(&arm_loc, &arm_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!arm_all) {
+        rollback_pre_open_t0("ml_superstep:pre_open_mask_alloc",
+                             "ml_superstep: fatal recovery in t0 pre-open mask staging");
+        return;
+    }
+
     g_ss_ctx.window_open           = 1;
     ml_ss_mp_coord::cf_invalidate_shadows_overlapping_keys(g_ss_ctx.member_keys);
     g_ss_ctx.cross_cut_contact     = 0;
@@ -9827,22 +9914,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(b_cut - glob_min_in_bin > g_ss_ctx.stat_max_jump) {
         g_ss_ctx.stat_max_jump = b_cut - glob_min_in_bin;
     }
-    if((int)g_ss_ctx.is_opening_suppressed.size() < NumPart) {g_ss_ctx.is_opening_suppressed.assign((size_t)NumPart, 0u);}
-    if((int)g_ss_ctx.is_inflight.size() < NumPart) {g_ss_ctx.is_inflight.assign((size_t)NumPart, 0u);}
-    std::fill(g_ss_ctx.is_opening_suppressed.begin(), g_ss_ctx.is_opening_suppressed.end(), 0u);
-    for(int i : g_ss_ctx.member_indices) {
-        g_ss_ctx.is_opening_suppressed[(size_t)i] = 1u;
-        g_ss_ctx.is_inflight[(size_t)i]           = 1u;
-        g_ss_ctx.stat_promoted++;
-    }
+    g_ss_ctx.is_opening_suppressed.swap(open_supp_tmp);
+    g_ss_ctx.is_inflight.swap(inflight_tmp);
+    g_ss_ctx.stat_promoted += (uint64_t)g_ss_ctx.member_indices.size();
     g_ss_ctx.has_opening_supp = g_ss_ctx.member_indices.empty() ? 0 : 1;
 
     if(want_modeb) {
         g_ss_ctx.stat_modeb_windows++;
-        g_ss_ctx.source_mask_host.assign((size_t)NumPart, 0u);
-        for(int i : g_ss_ctx.member_indices) {g_ss_ctx.source_mask_host[(size_t)i] = 1u;}
+        g_ss_ctx.source_mask_host.swap(src_mask_tmp);
         g_ss_modeb_active = 1;
-        ss_sync_modeb_mask_device(&g_ss_ctx);
         g_ss_ctx.just_opened_modeb = 1;
         g_ss_ctx.ledger = MlSsComRecoilLedger{};
         g_ss_ctx.ledger.region_id   = rid;
@@ -9856,7 +9936,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             g_ss_ctx.v_rec_base[d] = v_com[d];
             g_ss_ctx.p_rec_tot[d]  = 0.0;
         }
-        g_ss_ctx.last_ext_core_acc.assign((size_t)NumPart * 3u, 0.0);
+        g_ss_ctx.last_ext_core_acc.swap(last_ext_acc_tmp);
     }
     };
     if(!g_ss_drain_for_restart) {

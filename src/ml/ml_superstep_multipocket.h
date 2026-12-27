@@ -4787,7 +4787,19 @@ static void cf_intercept_core_wakeups(void)
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.window_open) {continue;}
         int loc_wk = 0;
-        std::vector<int> saved_wk(pc.member_indices.size(), 0);
+        std::vector<int> saved_wk;
+        int wk_alloc_loc = 1;
+        try {
+            saved_wk.assign(pc.member_indices.size(), 0);
+        } catch(...) {
+            wk_alloc_loc = 0;
+        }
+        int wk_alloc_all = 0;
+        MPI_Allreduce(&wk_alloc_loc, &wk_alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!wk_alloc_all) {
+            cf_fatal_recovery_stop("ml_superstep:cf_wk_alloc",
+                                   "ml_superstep core-flow: allocation failed staging wakeup vector");
+        }
         for(size_t k = 0; k < pc.member_indices.size(); k++) {
             const int i = pc.member_indices[k];
             if(i >= 0 && i < NumPart && P[i].wakeup != 0) {

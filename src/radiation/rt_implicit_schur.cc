@@ -3071,8 +3071,10 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
     rt_copy_d2h(dv_rad.data(), ws.d_dv_rad, dv_rad.size());
     if(track_ghost) {rt_copy_d2h(ghost_dE.data(), ws.d_ghost_dE, (size_t)n_ghost_glob * (size_t)N_RT_FREQ_BINS);}
 
-    /* 6. Cut-flux consistency gate for frozen-boundary Mode B windows */
+    /* 6. Cut-flux consistency gate for frozen-boundary Mode B windows (collectively reduced so
+     * FP rounding differences across ranks can never split MPI control flow!). */
     double bndry_rel_max = 0.0;
+    int bndry_nonfin_loc = 0;
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
         double e0_ring = 0.0, e1_ring = 0.0;
         for(int i = 0; i < n_core_glob; i++) {
@@ -3080,14 +3082,25 @@ bool rt_implicit_solve_region_collective(MPI_Comm comm, uint64_t topo_epoch,
             e0_ring += e_open[(size_t)i * (size_t)N_RT_FREQ_BINS + (size_t)kf];
             e1_ring += (double)h_C[i].Rad_E_gamma[kf];
         }
+        if(!std::isfinite(e0_ring) || !std::isfinite(e1_ring)) {
+            bndry_nonfin_loc = 1;
+            continue;
+        }
         const double denom = std::max(e0_ring, 1.0e-20);
         if(e0_ring > 1.0e-20 || e1_ring > 1.0e-20) {
             const double rel = std::fabs(e1_ring - e0_ring) / denom;
-            if(rel > bndry_rel_max) {bndry_rel_max = rel;}
+            if(!std::isfinite(rel)) {bndry_nonfin_loc = 1;}
+            else if(rel > bndry_rel_max) {bndry_rel_max = rel;}
         }
     }
-    res_out.boundary_rel_change = bndry_rel_max;
-    if(is_modeb && bndry_rel_max > RT_IMP_MODEB_CUT_TOL) {return false;}
+    double bndry_rel_glob = bndry_rel_max;
+    int bndry_nonfin_glob = bndry_nonfin_loc;
+    if(comm != MPI_COMM_NULL && n_ranks > 1) {
+        MPI_Allreduce(&bndry_rel_max, &bndry_rel_glob, 1, MPI_DOUBLE, MPI_MAX, comm);
+        MPI_Allreduce(&bndry_nonfin_loc, &bndry_nonfin_glob, 1, MPI_INT, MPI_LOR, comm);
+    }
+    res_out.boundary_rel_change = (bndry_nonfin_glob != 0) ? 1.0e30 : bndry_rel_glob;
+    if(is_modeb && (bndry_nonfin_glob != 0 || bndry_rel_glob > RT_IMP_MODEB_CUT_TOL)) {return false;}
 
     /* 7a. Collectively stage and reserve all per-rank RtImplicitRegionResult buffers BEFORE
      * post-window hooks or scatter so any single-rank std::bad_alloc fails closed identically
