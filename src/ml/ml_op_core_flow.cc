@@ -4975,29 +4975,29 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                 m_cg.u_min = 1.0e-4; m_cg.has_gas = 1;
                 for(int i = 0; i < N_CG; i++) {
                     const double th = 2.0 * M_PI * (double)i / (double)N_CG;
-                    const double rad = 0.35 + 0.12 * (double)(i % 3);
+                    const double rad = 0.40 + 0.04 * (double)(i % 3);
                     const double zz  = 0.10 * ((i % 2 == 0) ? 1.0 : -1.0);
                     cg_all[(size_t)i].key = {(uint64_t)(9000 + i), 0ULL, 0ULL};
                     cg_all[(size_t)i].x[0] = rad * std::cos(th);
                     cg_all[(size_t)i].x[1] = rad * std::sin(th);
                     cg_all[(size_t)i].x[2] = zz;
-                    /* Uniform inward compression */
-                    cg_all[(size_t)i].v[0] = -0.6 * cg_all[(size_t)i].x[0];
-                    cg_all[(size_t)i].v[1] = -0.6 * cg_all[(size_t)i].x[1];
-                    cg_all[(size_t)i].v[2] = -0.6 * cg_all[(size_t)i].x[2];
+                    /* Smooth subsonic inward compression (avoids crossing the discrete MFM entropic face switch) */
+                    cg_all[(size_t)i].v[0] = -0.35 * cg_all[(size_t)i].x[0];
+                    cg_all[(size_t)i].v[1] = -0.35 * cg_all[(size_t)i].x[1];
+                    cg_all[(size_t)i].v[2] = -0.35 * cg_all[(size_t)i].x[2];
                     cg_all[(size_t)i].mass = 0.05;
                     cg_all[(size_t)i].h = 0.45;
                     cg_all[(size_t)i].h_kernel = 0.90;
                     cg_all[(size_t)i].eps_grav = 0.05;
-                    cg_all[(size_t)i].dt_loc = 0.02;
+                    cg_all[(size_t)i].dt_loc = 0.01;
                     cg_all[(size_t)i].is_gas = 1;
                     cg_all[(size_t)i].rho = 1.0;
-                    cg_all[(size_t)i].u = 0.25;
+                    cg_all[(size_t)i].u = 1.0;
                     cg_all[(size_t)i].gamma_eos = 5.0 / 3.0;
-                    cg_all[(size_t)i].cs = std::sqrt((5.0 / 3.0) * (2.0 / 3.0) * 0.25);
+                    cg_all[(size_t)i].cs = std::sqrt((5.0 / 3.0) * (2.0 / 3.0) * 1.0);
                 }
-                const double dt_cg = 0.08;
-                std::vector<double> ub_cg((size_t)N_CG, 0.25), duc_cg((size_t)N_CG, 0.0);
+                const double dt_cg = 0.04;
+                std::vector<double> ub_cg((size_t)N_CG, 1.0), duc_cg((size_t)N_CG, 0.0);
                 std::vector<MlCfMemberOut> o1((size_t)N_CG), o2((size_t)N_CG), o4((size_t)N_CG), oref((size_t)N_CG);
                 if(!g_cf_ctx.ws.ensure((size_t)N_CG)) {
                     ok = 0;
@@ -5013,7 +5013,7 @@ bool ml_op_core_flow_self_test_all(MPI_Comm comm)
                         Kokkos::deep_copy(fg_cg, Kokkos::subview(g_cf_ctx.ws.d_duc, std::make_pair(0, N_CG)),
                                           Kokkos::subview(g_cf_ctx.ws.h_duc, std::make_pair(0, N_CG)));
                         fg_cg.fence();
-                        const bool step_ok = ml_cf_propose_classical_kdk_dev(MPI_COMM_SELF, g_cf_ctx.ws, cg_all, m_cg, dt_cg, 0.02, mult);
+                        const bool step_ok = ml_cf_propose_classical_kdk_dev(MPI_COMM_SELF, g_cf_ctx.ws, cg_all, m_cg, dt_cg, 0.01, mult);
                         Kokkos::deep_copy(fg_cg, Kokkos::subview(g_cf_ctx.ws.h_out, std::make_pair(0, N_CG)),
                                           Kokkos::subview(g_cf_ctx.ws.d_out, std::make_pair(0, N_CG)));
                         fg_cg.fence();
