@@ -1396,10 +1396,26 @@ static inline bool cf_harvest_metal_exchange_cell(int i)
     return false;
 }
 
-static inline void cf_apply_harvested_metal_dy(CfPocketCtx &pc, bool update_open_states, bool clear_after)
+static inline bool cf_apply_harvested_metal_dy(CfPocketCtx &pc, bool update_open_states, bool clear_after)
 {
 #if !defined(GIZMO_ML_STANDALONE_TEST) && defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
-    if(pc.harvested_metal_dy.empty()) {return;}
+    if(pc.harvested_metal_dy.empty()) {return true;}
+    /* First validate every species balance against live restored holdings (fail closed on any
+     * nonfinite or materially negative overdraw < -1e-12 without mutating or clearing!). */
+    for(size_t k = 0; k < pc.member_indices.size(); k++) {
+        const int i = pc.member_indices[k];
+        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
+        const MlParticleKey ki = (k < pc.member_keys.size()) ? pc.member_keys[k] : cf_make_key(i);
+        auto it = pc.harvested_metal_dy.find(ki);
+        if(it == pc.harvested_metal_dy.end()) {continue;}
+        const double m_inv = 1.0 / (double)P[i].Mass;
+        for(int s = 0; s < NUM_METAL_SPECIES; s++) {
+            const double dy = it->second[(size_t)s];
+            if(dy == 0.0) {continue;}
+            const double x = (double)P[i].Metallicity[s] + dy * m_inv;
+            if(!std::isfinite(x) || x < -1.0e-12) {return false;}
+        }
+    }
     for(size_t k = 0; k < pc.member_indices.size(); k++) {
         const int i = pc.member_indices[k];
         if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
@@ -1411,16 +1427,18 @@ static inline void cf_apply_harvested_metal_dy(CfPocketCtx &pc, bool update_open
             const double dy = it->second[(size_t)s];
             if(dy == 0.0) {continue;}
             double x = (double)P[i].Metallicity[s] + dy * m_inv;
-            if(x < 0.0 && x > -1.0e-12) {x = 0.0;} /* strictly tiny FP roundoff */
-            if(x >= 0.0 && std::isfinite(x)) {P[i].Metallicity[s] = (MyFloat)x;}
+            if(x < 0.0) {x = 0.0;} /* strictly tiny FP roundoff in (-1e-12, 0) */
+            P[i].Metallicity[s] = (MyFloat)x;
         }
         if(update_open_states && k < pc.open_states.size()) {
             pc.open_states[k].Z_met = (double)P[i].Metallicity[0];
         }
     }
     if(clear_after) {pc.harvested_metal_dy.clear();}
+    return true;
 #else
     (void)pc; (void)update_open_states; (void)clear_after;
+    return true;
 #endif
 }
 
@@ -1625,7 +1643,9 @@ static bool cf_ad_restore_snapshot(void *user_ctx, const MlParticleKey *keys, in
             }
             /* Replay any native pairwise metal exchange harvested while the pocket was open
              * AFTER opening Metallicity is restored and BEFORE elapsed recovery evaluates cooling! */
-            cf_apply_harvested_metal_dy(*pc, /*update_open_states=*/true, /*clear_after=*/true);
+            if(!cf_apply_harvested_metal_dy(*pc, /*update_open_states=*/true, /*clear_after=*/true)) {
+                return false;
+            }
         }
     } else {
         pc->member_indices.clear();

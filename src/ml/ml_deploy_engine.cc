@@ -249,11 +249,13 @@ static void remove_open_window(MlDeployRegionState &r)
     }
 }
 
-static void clear_txn_resources(MlDeployRegionState &r)
+static void clear_txn_resources(MlDeployRegionState &r, bool already_fenced = false)
 {
     /* Always fence active execution space before recycling snap_buf / scratch_buf / local_keys
-     * so asynchronous GPU capture/proposal kernels can never overlap subsequent storage reuse. */
-    fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+     * unless callers have already collectively confirmed completion of all foreground work. */
+    if(!already_fenced) {
+        fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+    }
     r.member_hash.clear_fast();
     r.local_keys.clear();
     r.snap_bytes    = 0;
@@ -476,8 +478,8 @@ static bool rollback_open_region_collective(MPI_Comm comm, MlDeployRegionState &
 {
     const SteadyClock::time_point t0 = SteadyClock::now();
     bool ok_loc = true;
-    if(r.adapter.restore_snapshot) {
-        try {
+    try {
+        if(r.adapter.restore_snapshot) {
             if(!r.adapter.restore_snapshot(r.adapter.user_ctx,
                                            r.local_keys.empty() ? nullptr : r.local_keys.data(),
                                            (int)r.local_keys.size(),
@@ -485,21 +487,21 @@ static bool rollback_open_region_collective(MPI_Comm comm, MlDeployRegionState &
                                            r.snap_bytes, r.active_fg_exec)) {
                 ok_loc = false;
             }
-        } catch(...) {
-            ok_loc = false;
         }
+        fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+    } catch(...) {
+        ok_loc = false;
     }
-    fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
     if(r.exterior_published && r.adapter.rollback_exterior_proposal) {
         try {
             if(!r.adapter.rollback_exterior_proposal(r.adapter.user_ctx, r.active_fg_exec)) {
                 ok_loc = false;
             }
+            fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
         } catch(...) {
             ok_loc = false;
         }
     }
-    fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
     const double rb_ms_loc = elapsed_ms_since(t0);
     double rb_ms_max = 0.0;
     MPI_Allreduce(&rb_ms_loc, &rb_ms_max, 1, MPI_DOUBLE, MPI_MAX, comm);
@@ -507,12 +509,21 @@ static bool rollback_open_region_collective(MPI_Comm comm, MlDeployRegionState &
     MPI_Allreduce(&ok_i, &ok_all, 1, MPI_INT, MPI_LAND, comm);
 
     remove_open_window(r);
-    clear_txn_resources(r);
+    if(ok_all) {
+        clear_txn_resources(r, /*already_fenced=*/true);
+    } else {
+        /* Work on active_fg_exec may not have fenced cleanly: leave snap_buf/scratch_buf/local_keys
+         * allocated (no post-vote fence or storage reuse) and latch fatal fault immediately! */
+        r.in_proposing       = false;
+        r.proposal_completed = false;
+        r.exterior_published = false;
+        if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
+        g_fatal_recovery_fault = true;
+    }
     r.last_interrupt_mask = interrupt_mask;
     r.econ.rolled_back++;
     r.econ.total_rollback_ms += rb_ms_max;
     apply_replicated_rejection_and_cooldown(r, interrupt_mask, true);
-    if(!ok_all) {g_fatal_recovery_fault = true;}
     return ok_all != 0;
 }
 
@@ -1247,13 +1258,24 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
         MPI_Allreduce(&pub_i, &pub_all, 1, MPI_INT, MPI_LAND, comm);
         if(!pub_all) {
             bool undo_ok = true;
-            if(r.adapter.rollback_exterior_proposal) {
-                undo_ok = r.adapter.rollback_exterior_proposal(r.adapter.user_ctx, r.active_fg_exec);
+            try {
+                if(r.adapter.rollback_exterior_proposal) {
+                    undo_ok = r.adapter.rollback_exterior_proposal(r.adapter.user_ctx, r.active_fg_exec);
+                }
+                fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+            } catch(...) {
+                undo_ok = false;
             }
-            fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
             int u_i = undo_ok ? 1 : 0, u_all = 0;
             MPI_Allreduce(&u_i, &u_all, 1, MPI_INT, MPI_LAND, comm);
-            clear_txn_resources(r);
+            if(u_all) {
+                clear_txn_resources(r, /*already_fenced=*/true);
+            } else {
+                r.in_proposing       = false;
+                r.proposal_completed = false;
+                r.exterior_published = false;
+                if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
+            }
             r.econ.rejected++;
             apply_replicated_rejection_and_cooldown(r, ML_DEPLOY_VETO_EXTERIOR_PUBLISH_FAIL, !u_all);
             if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_EXTERIOR_PUBLISH_FAIL;}
@@ -1397,16 +1419,20 @@ MlDeployPollOutcome ml_deploy_poll_interrupt_or_commit(MPI_Comm comm, int region
         MPI_Allreduce(&ok_i, &ok_all, 1, MPI_INT, MPI_LAND, comm);
         if(!ok_all) {
             /* Endpoint apply failure at t_1 MUST NOT restore t_0 state or replay deferred writes:
-             * exterior universe is already at t_1. Latch fatal fault immediately! */
+             * exterior universe is already at t_1. Latch fatal fault immediately without post-vote
+             * fence or storage reuse! */
             remove_open_window(r);
-            clear_txn_resources(r);
+            r.in_proposing       = false;
+            r.proposal_completed = false;
+            r.exterior_published = false;
+            if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
             r.last_interrupt_mask = ML_DEPLOY_INT_PROTOCOL_DIVERGENCE;
             g_fatal_recovery_fault = true;
             if(out_interrupt_mask) {*out_interrupt_mask = ML_DEPLOY_INT_PROTOCOL_DIVERGENCE;}
             return ML_DEPLOY_POLL_FATAL_RECOVERY;
         }
         remove_open_window(r);
-        clear_txn_resources(r);
+        clear_txn_resources(r, /*already_fenced=*/true);
         r.last_interrupt_mask = 0ULL;
         r.econ.committed++;
         r.econ.total_saved_ms += saved_ms;
