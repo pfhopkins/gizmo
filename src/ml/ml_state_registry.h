@@ -15,6 +15,8 @@
 struct particle_data;
 struct gas_cell_data;
 struct MlParticleKey;
+struct single_star_records;
+struct globalVariables;
 
 namespace ml_state {
 
@@ -35,6 +37,18 @@ namespace ml_state {
 enum class Storage : uint8_t { Particle, Cell };
 enum class Role : uint8_t { Primary, Rebuildable, Predicted, Pending, Identity, Clock };
 enum class Scaling : uint8_t { Extensive, Intensive, Discrete };
+enum class NativeScalar : uint8_t { Opaque, Floating, SignedInteger, UnsignedInteger, Boolean };
+enum class NativeElement : uint8_t { Scalar, Vector, PackedSymmetric, Opaque, Matrix };
+
+struct NativeShape {
+    NativeScalar scalar;
+    NativeElement element;
+    size_t scalar_bytes;
+    size_t components;
+    /* Ordered C-array extents outside each element. The catalogue owns this host metadata. */
+    const size_t *extents;
+    size_t rank;
+};
 
 struct Field {
     const char *name;
@@ -47,11 +61,67 @@ struct Field {
     /* Native C-array elements; Vec3/Mat3/SymmetricTensor2 count as one element. */
     size_t element_bytes;
     size_t elements;
+    NativeShape shape;
 };
 
 /* Compile-time catalogue describing native particle and gas-cell byte ranges. */
 const Field *fields(size_t &count);
 const Field *find_field(const char *name, Storage storage);
+
+/* Identify a domain routing counter owned by the native scheduler. */
+bool is_native_work_counter(const char *name, Storage storage);
+
+/* Native catalogue layout and interpretation. Bind this once at producer
+ * registration, along with any runtime configuration and external attachments. */
+uint64_t state_catalogue_schema_identity();
+
+struct RestoreSpan {
+    size_t offset;
+    size_t bytes;
+};
+
+/* Immutable FullPhysics copy plan derived from native-owned exclusions.
+ * Device consumers upload the plan once for their configured layout. */
+const RestoreSpan *full_restore_spans(Storage storage, size_t &count);
+
+struct StellarAttachmentField {
+    const char *name;
+    const char *native_meaning;
+    NativeShape shape;
+    size_t packed_offset;
+    size_t bytes;
+};
+
+struct StellarAttachmentColumn {
+    const void *values;
+    size_t packed_offset;
+    size_t bytes;
+};
+
+struct StellarAttachmentView {
+    const uint8_t *used = nullptr;
+    size_t slots = 0;
+};
+
+/* The native stellar record macro defines field order and packed shape.
+ * Builds without the attachment return an empty catalogue. */
+const StellarAttachmentField *stellar_attachment_fields(size_t &count, size_t &packed_bytes);
+
+/* Ordered stellar producer schema. Zero denotes an absent attachment. Include
+ * this alongside the in-row layout and physical context in the model identity. */
+uint64_t stellar_attachment_schema_identity();
+
+/* CHIMES abundance column identity from the current canonical-to-native species map.
+ * Zero denotes an absent or invalid map. The producer also binds its radiation forcing
+ * and configured physical context separately. */
+uint64_t chimes_abundance_schema_identity(const globalVariables *configuration);
+
+/* Borrow column addresses within a native owner phase. The caller must resolve
+ * each full particle key and finish the device read before the phase releases its
+ * storage. Retain the gathered payload for async work. An empty view has no
+ * readable columns, including when the attachment is absent from the build. */
+bool bind_stellar_attachment_columns(const single_star_records &records, StellarAttachmentColumn *columns,
+                                     size_t column_capacity, StellarAttachmentView &view);
 
 struct OwnedArrays {
     particle_data *particles = nullptr;
@@ -109,7 +179,9 @@ struct Snapshot {
 
 bool required_bytes(size_t num_members, size_t num_gas, ByteCounts &bytes);
 
-/* Host-coherent access only. Buffer spans, workspace, and live arrays must not overlap. */
+/* Capture a rollback image at an owner phase where the particle and cell mass
+ * agree for each gas member. A failed capture leaves the payload buffers intact.
+ * Host-coherent access only. Buffers, workspace, and live arrays must not overlap. */
 bool capture(const OwnedArrays &arrays, const Members &members,
              const CaptureBuffers &buffers, const ValidationWorkspace &workspace,
              Snapshot &snapshot);

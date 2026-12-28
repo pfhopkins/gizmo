@@ -10506,7 +10506,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             break;
         }
     }
-    if(b_cut <= glob_min_in_bin) {return;}
+    if(b_cut <= glob_min_in_bin) {
+        /* If a live primary window chain just bumped into a snapshot boundary (All.Ti_Current + ts >= ti_cap),
+         * keep primary_just_closed armed across the single snapshot tick so we resume immediately after output
+         * instead of triggering exponential backoff into hundreds of wasted native steps! */
+        if(snap_in_run && prim_just_closed) {
+            g_ss_ctx.primary_just_closed = 1;
+        }
+        return;
+    }
 
     integertime ti_step_cut = GET_INTEGERTIME_FROM_TIMEBIN(b_cut);
     double dt_phys = (double)ti_step_cut * All.Timebase_interval;
@@ -11777,6 +11785,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
      * keeps Regime 2 (gate open, 0 commits / forced-veto / all-OOD) <= 0.5% ex-IO wallclock! */
     if(g_ss_ctx.pot_kind == 0 && All.NumCurrentTiStep > 0) {
         if(!g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0 &&
+           !g_ss_ctx.primary_just_closed &&
            !ml_ss_mp_coord::cf_has_any_active_calibration() && g_ss_ctx.nn_async_phase == 0) {
             int lo_b = 0, hi_b = 0;
             long long n_deep = 0LL, est_skip = 0LL;

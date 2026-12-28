@@ -7,66 +7,48 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <tuple>
 #include <vector>
 
 namespace ml_boundary {
 namespace {
 
-bool same_interval(Interval a, Interval b)
-{
-    return a.begin == b.begin && a.end == b.end;
-}
-
 bool same_window(Window a, Window b)
 {
     return a.region == b.region && a.transaction == b.transaction &&
-           a.topology == b.topology && a.schema == b.schema && same_interval(a.ticks, b.ticks);
+           a.topology == b.topology && a.schema == b.schema && a.ticks == b.ticks;
 }
 
-auto identity(const Contribution &id)
+bool same_phase(TopologyPhase left, TopologyPhase right)
 {
-    return std::tie(id.producer.id, id.producer.id_child, id.producer.id_gen, id.sequence);
+    return left.layout_epoch == right.layout_epoch && left.mutation_phase == right.mutation_phase;
 }
 
-bool same_payload(const Entry &a, const Entry &b)
+PreflightDecision check_live_owners(const MlParticleKey *keys, const OpeningRow *rows, size_t count,
+                                    ReadOwnerFn read_owner, void *context)
 {
-    return same_interval(a.ticks, b.ticks) && a.kind == b.kind && a.local == b.local &&
-           a.mechanism == b.mechanism && a.interior == b.interior && a.exterior == b.exterior;
-}
-
-bool valid_locality(Kind kind, Locality local)
-{
-    switch(kind) {
-    case Kind::InteriorSource: return local == Locality::Interior;
-    case Kind::ExteriorSource: return local == Locality::Exterior;
-    case Kind::Face:
-    case Kind::Membership:
-        return local == Locality::Interior || local == Locality::Exterior || local == Locality::Both;
+    for(size_t index = 0; index < count; ++index) {
+        const OpeningRow &opening = rows[index];
+        if(opening.row < 0 || opening.type < 0) {return PreflightDecision::Invalid;}
+        LiveOwner owner;
+        if(!read_owner(opening.row, owner, context) || !owner.alive ||
+           owner.key != keys[index] || owner.type != opening.type) {
+            return PreflightDecision::Retry;
+        }
     }
-    return false;
+    return PreflightDecision::Ready;
 }
 
-bool valid_entry(const Window &window, const Entry &entry)
+bool collect_fences(const MlParticleKey *keys, size_t count, FindFenceFn find_fence,
+                    void *context, uint32_t &regions)
 {
-    if(entry.ticks.begin < window.ticks.begin || entry.ticks.begin >= window.ticks.end ||
-       entry.ticks.end > window.ticks.end || entry.ticks.begin > entry.ticks.end ||
-       !valid_locality(entry.kind, entry.local)) {
-        return false;
+    static_assert(ML_DEPLOY_MAX_REGIONS <= std::numeric_limits<uint32_t>::digits);
+    for(size_t index = 0; index < count; ++index) {
+        const int region = find_fence(keys[index], context);
+        if(region == -1) {continue;}
+        if(region < 0 || region >= ML_DEPLOY_MAX_REGIONS) {return false;}
+        regions |= uint32_t{1} << region;
     }
-    const bool point = entry.ticks.begin == entry.ticks.end;
-    switch(entry.kind) {
-    case Kind::Face:
-        /* Allows both interval transfers (begin < end) and point-in-time applied kicks /
-         * harvested j-side exchanges (begin == end) in [window.ticks.begin, window.ticks.end). */
-        return entry.interior != entry.exterior;
-    case Kind::InteriorSource:
-    case Kind::ExteriorSource:
-        return entry.mechanism != 0;
-    case Kind::Membership:
-        return point;
-    }
-    return false;
+    return true;
 }
 
 bool valid_channels(const Channel *channels, size_t width)
@@ -99,13 +81,6 @@ bool fits_double(long double value)
 
 } // namespace
 
-Prefix classify_prefix(Interval ticks, Tick end)
-{
-    if(ticks.begin > ticks.end) {return Prefix::Recompute;}
-    if(ticks.begin >= end) {return Prefix::Excluded;}
-    return ticks.end <= end ? Prefix::Included : Prefix::Recompute;
-}
-
 bool valid_lineage(Topology change, const MlParticleKey *before, size_t before_count,
                    const MlParticleKey *after, size_t after_count,
                    const MlParticleKey *retagged_progenitor)
@@ -136,33 +111,11 @@ bool valid_lineage(Topology change, const MlParticleKey *before, size_t before_c
     return false;
 }
 
-bool counts_for_audit(const Entry &entry)
-{
-    return owns_endpoint(entry, entry.kind == Kind::ExteriorSource ? Side::Exterior : Side::Interior);
-}
-
-bool owns_endpoint(const Entry &entry, Side side)
-{
-    if(!valid_locality(entry.kind, entry.local)) {return false;}
-    switch(side) {
-    case Side::Interior: return entry.local == Locality::Interior || entry.local == Locality::Both;
-    case Side::Exterior: return entry.local == Locality::Exterior || entry.local == Locality::Both;
-    }
-    return false;
-}
-
-double signed_delta(const Entry &entry, Side side, double value)
-{
-    if(entry.kind == Kind::InteriorSource) {return side == Side::Interior ? value : 0.0;}
-    if(entry.kind == Kind::ExteriorSource) {return side == Side::Exterior ? value : 0.0;}
-    return side == Side::Interior ? value : -value;
-}
-
 bool Ledger::begin(Window window, const Channel *channels, size_t width, Storage storage)
 {
     constexpr size_t limit = std::numeric_limits<size_t>::max();
     if(phase_ != Phase::Closed || window.region < 0 || window.schema == 0 ||
-       window.ticks.begin >= window.ticks.end || window.transaction <= window_.transaction ||
+       !(window.ticks.opening() < window.ticks.closing()) || window.transaction <= window_.transaction ||
        (window_.region >= 0 && window_.region != window.region) ||
        width == 0 || width > limit / sizeof(double) ||
        storage.record_capacity > limit / sizeof(Entry) ||
@@ -215,7 +168,7 @@ bool Ledger::prepare(Window window, ValidateLocal validate, void *context)
     const auto *records = storage_.records;
     const auto *values = storage_.values;
     std::sort(order, order + count_, [records](size_t a, size_t b) {
-        return identity(records[a].id) < identity(records[b].id);
+        return contribution_less(records[a].id, records[b].id);
     });
 
     size_t unique = 0;
@@ -223,9 +176,9 @@ bool Ledger::prepare(Window window, ValidateLocal validate, void *context)
         const size_t slot = order[i];
         const size_t previous = unique ? order[unique - 1] : slot;
         const Entry &entry = records[slot];
-        if(unique && identity(entry.id) == identity(records[previous].id)) {
+        if(unique && same_contribution(entry.id, records[previous].id)) {
             const auto *current_values = values + slot * width_;
-            if(!same_payload(entry, records[previous]) ||
+            if(!same_receipt(entry, records[previous]) ||
                !std::equal(current_values, current_values + width_, values + previous * width_)) {
                 phase_ = Phase::Failed;
                 return false;
@@ -316,7 +269,6 @@ PreflightResult preflight_topology(const TopologyCandidate &candidate, TopologyP
                                    ReadOwnerFn read_owner, FindFenceFn find_fence,
                                    CheckDestinationFn check_destination, void *context)
 {
-    static_assert(ML_DEPLOY_MAX_REGIONS <= std::numeric_limits<uint32_t>::digits);
     if(!read_owner || !find_fence || !check_destination || !candidate.opening_rows ||
        !valid_lineage(candidate.change, candidate.before, candidate.before_count,
                       candidate.after, candidate.after_count, candidate.retagged_progenitor)) {
@@ -324,40 +276,38 @@ PreflightResult preflight_topology(const TopologyCandidate &candidate, TopologyP
     }
 
     uint32_t regions = 0u;
-    const auto collect_fences = [&](const MlParticleKey *keys, size_t count) {
-        for(size_t index = 0; index < count; ++index) {
-            const int region = find_fence(keys[index], context);
-            if(region == -1) {continue;}
-            if(region < 0 || region >= ML_DEPLOY_MAX_REGIONS) {return false;}
-            regions |= uint32_t{1} << region;
-        }
-        return true;
-    };
-    if(!collect_fences(candidate.before, candidate.before_count) ||
-       !collect_fences(candidate.after, candidate.after_count)) {
+    if(!collect_fences(candidate.before, candidate.before_count, find_fence, context, regions) ||
+       !collect_fences(candidate.after, candidate.after_count, find_fence, context, regions)) {
         return {PreflightDecision::Invalid, 0u};
     }
     if(regions) {return {PreflightDecision::Interrupt, regions};}
 
-    if(candidate.phase.layout_epoch != current_phase.layout_epoch ||
-       candidate.phase.mutation_phase != current_phase.mutation_phase) {
-        return {PreflightDecision::Retry, 0u};
-    }
-    for(size_t index = 0; index < candidate.before_count; ++index) {
-        const OpeningRow &opening = candidate.opening_rows[index];
-        if(opening.row < 0 || opening.type < 0) {return {PreflightDecision::Invalid, 0u};}
-        LiveOwner owner;
-        if(!read_owner(opening.row, owner, context) || !owner.alive ||
-           owner.key != candidate.before[index] || owner.type != opening.type) {
-            return {PreflightDecision::Retry, 0u};
-        }
-    }
+    if(!same_phase(candidate.phase, current_phase)) {return {PreflightDecision::Retry, 0u};}
+    const PreflightDecision owners = check_live_owners(candidate.before, candidate.opening_rows,
+                                                        candidate.before_count, read_owner, context);
+    if(owners != PreflightDecision::Ready) {return {owners, 0u};}
     for(size_t ordinal = 0; ordinal < candidate.after_count; ++ordinal) {
-        if(!check_destination(candidate, ordinal, context)) {
-            return {PreflightDecision::Retry, 0u};
-        }
+        if(!check_destination(candidate, ordinal, context)) {return {PreflightDecision::Retry, 0u};}
     }
     return {PreflightDecision::Ready, 0u};
+}
+
+PreflightResult preflight_existing_owners(TopologyPhase plan_phase, TopologyPhase current_phase,
+                                          const MlParticleKey *keys, const OpeningRow *opening_rows,
+                                          size_t count, ReadOwnerFn read_owner,
+                                          FindFenceFn find_fence, void *context)
+{
+    if(count && (!keys || !opening_rows || !read_owner || !find_fence)) {
+        return {PreflightDecision::Invalid, 0u};
+    }
+    if(!same_phase(plan_phase, current_phase)) {return {PreflightDecision::Retry, 0u};}
+    const PreflightDecision owners = check_live_owners(keys, opening_rows, count, read_owner, context);
+    if(owners != PreflightDecision::Ready) {return {owners, 0u};}
+    uint32_t regions = 0u;
+    if(!collect_fences(keys, count, find_fence, context, regions)) {
+        return {PreflightDecision::Invalid, 0u};
+    }
+    return {regions ? PreflightDecision::Interrupt : PreflightDecision::Ready, regions};
 }
 
 bool within_interface_step_ratio(double first, double second)
@@ -432,6 +382,53 @@ bool self_test_all(MPI_Comm comm)
     double energy_res = 1.0;
     if(!energy_closure(ch, sum_int, 4, energy_res) || std::fabs(energy_res) > 1.0e-14) {ok = 0;}
 
+    /* Independent endpoint payments must not be reflected or coalesced. */
+    {
+        Ledger directed;
+        const Window phased{0, 1ULL, 1ULL, 0xABCDULL, {12ULL, 12ULL, 0, 3}};
+        Entry interior = e_pt;
+        interior.kind = Kind::DirectedFace;
+        interior.local = Locality::Interior;
+        interior.id.producer = interior.interior;
+        interior.ticks = {12ULL, 12ULL, 1, 1};
+        Entry exterior = interior;
+        exterior.local = Locality::Exterior;
+        exterior.id.producer = exterior.exterior;
+        exterior.ticks = {12ULL, 12ULL, 2, 2};
+        Entry reflected = interior;
+        reflected.local = Locality::Exterior;
+        Entry both = exterior;
+        both.local = Locality::Both;
+        const double paid_inside[4] = {2., 0., 0., 0.};
+        const double directed_outside[4] = {7., 0., 0., 0.};
+        for(const Entry *invalid : {&reflected, &both}) {
+            Ledger rejected;
+            if(!rejected.begin(phased, ch, 4, st) ||
+               rejected.append(phased, *invalid, paid_inside, 4) ||
+               rejected.prepare(phased, val_ok, nullptr) || !rejected.rollback(phased)) {ok = 0;}
+        }
+        if(!directed.begin(phased, ch, 4, st) || !directed.append(phased, interior, paid_inside, 4) ||
+           !directed.append(phased, exterior, directed_outside, 4) ||
+           !directed.append(phased, exterior, directed_outside, 4) ||
+           !directed.prepare(phased, val_ok, nullptr) || directed.prepared_count() != 2) {ok = 0;}
+        double closing_inside = 0., closing_outside = 0., after_inside = 0., after_outside = 0.;
+        for(size_t i = 0; i < directed.prepared_count(); ++i) {
+            const double *amount = nullptr;
+            const Entry *entry = directed.prepared_entry(i, amount);
+            if(!entry || !amount || !counts_for_audit(*entry)) {ok = 0; continue;}
+            const double inside = signed_delta(*entry, Side::Interior, amount[0]);
+            const double outside = signed_delta(*entry, Side::Exterior, amount[0]);
+            if(classify_prefix(entry->ticks, Instant{12ULL, 2}) == Prefix::Included) {
+                closing_inside += inside;
+                closing_outside += outside;
+            }
+            after_inside += inside;
+            after_outside += outside;
+        }
+        if(closing_inside != 2. || closing_outside != 0. || after_inside != 2. || after_outside != -7. ||
+           !directed.rollback(phased)) {ok = 0;}
+    }
+
     /* 1b. Non-monotonic txn rejection, txn==0 rejection, capacity overflow -> Failed -> rollback. */
     {
         Ledger led_zero;
@@ -456,7 +453,32 @@ bool self_test_all(MPI_Comm comm)
     /* 2. Prefix classification for point events & intervals. */
     if(classify_prefix({12ULL, 12ULL}, 12ULL) != Prefix::Excluded ||
        classify_prefix({12ULL, 12ULL}, 13ULL) != Prefix::Included ||
-       classify_prefix({10ULL, 14ULL}, 12ULL) != Prefix::Recompute) {ok = 0;}
+       classify_prefix({10ULL, 14ULL}, 12ULL) != Prefix::Recompute ||
+       classify_prefix({12ULL, 12ULL, 1, 1}, Instant{12ULL, 1}) != Prefix::Excluded ||
+       classify_prefix({12ULL, 12ULL, 1, 1}, Instant{12ULL, 2}) != Prefix::Included ||
+       classify_prefix({12ULL, 12ULL, 1, 3}, Instant{12ULL, 2}) != Prefix::Recompute ||
+       classify_prefix({12ULL, 12ULL, 3, 1}, Instant{12ULL, 4}) != Prefix::Recompute) {ok = 0;}
+
+    /* 2b. Same-tick windows, the exclusive closing boundary, and stale phase metadata. */
+    {
+        Ledger phased;
+        Window phase_win{0, 1ULL, 1ULL, 0xABCDULL, {12ULL, 12ULL, 0, 3}};
+        Window empty = phase_win;
+        empty.ticks.end_phase = empty.ticks.begin_phase;
+        if(phased.begin(empty, ch, 4, st) || !phased.begin(phase_win, ch, 4, st)) {ok = 0;}
+        Entry point = e_pt;
+        point.ticks.begin_phase = point.ticks.end_phase = phase_win.ticks.end_phase;
+        if(phased.append(phase_win, point, v1, 4) || !phased.rollback(phase_win)) {ok = 0;}
+
+        ++phase_win.transaction;
+        if(!phased.begin(phase_win, ch, 4, st)) {ok = 0;}
+        Entry interval = e_pt;
+        interval.ticks.end_phase = 1;
+        if(!phased.append(phase_win, interval, v1, 4)) {ok = 0;}
+        interval.ticks.end_phase = 2;
+        if(!phased.append(phase_win, interval, v1, 4) || phased.prepare(phase_win, val_ok, nullptr) ||
+           !phased.rollback(phase_win)) {ok = 0;}
+    }
 
     /* 3. Fail-closed 64-key lineage cap (never truncate). */
     std::vector<MlParticleKey> too_many(ML_BOUNDARY_MAX_LINEAGE_KEYS + 1);
@@ -497,6 +519,28 @@ bool self_test_all(MPI_Comm comm)
     if(r_ok.decision != PreflightDecision::Ready ||
        r_int.decision != PreflightDecision::Interrupt || r_int.fenced_regions != (1u << 2) ||
        r_ret.decision != PreflightDecision::Retry) {ok = 0;}
+
+    /* 6. Existing owners, including stale phases on an empty rank. */
+    const TopologyPhase current{7ULL, 1ULL};
+    const TopologyPhase stale{8ULL, 1ULL};
+    const OpeningRow invalid_row{-1, 0};
+    const auto matches = [](PreflightResult result, PreflightDecision decision, uint32_t mask = 0u) {
+        return result.decision == decision && result.fenced_regions == mask;
+    };
+    const auto ready = preflight_existing_owners(current, current, bef, orow, 1, rd_fn, f_miss, nullptr);
+    const auto hit = preflight_existing_owners(current, current, bef, orow, 1, rd_fn, f_hit, nullptr);
+    const auto expired = preflight_existing_owners(stale, current, bef, orow, 1, rd_fn, f_hit, nullptr);
+    const auto rekeyed = preflight_existing_owners(current, current, aft, orow, 1, rd_fn, f_miss, nullptr);
+    const auto invalid = preflight_existing_owners(current, current, bef, &invalid_row, 1, rd_fn, f_miss, nullptr);
+    const auto empty = preflight_existing_owners(current, current, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+    const auto stale_empty = preflight_existing_owners(stale, current, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+    if(!matches(ready, PreflightDecision::Ready) ||
+       !matches(hit, PreflightDecision::Interrupt, 1u << 2) ||
+       !matches(expired, PreflightDecision::Retry) ||
+       !matches(rekeyed, PreflightDecision::Retry) ||
+       !matches(invalid, PreflightDecision::Invalid) ||
+       !matches(empty, PreflightDecision::Ready) ||
+       !matches(stale_empty, PreflightDecision::Retry)) {ok = 0;}
 
     int all_ok = 0;
     MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
