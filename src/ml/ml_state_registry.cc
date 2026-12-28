@@ -588,21 +588,23 @@ constexpr Field catalogue[] = {
 #if defined(COOLING) && defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS)
     C_FIELD(u_anchor, "energy per mass", Primary, Intensive, "thermal anchor"),
 #endif
-#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM) || defined(EXTERNAL_CHEMISTRY_REPORTS_H2)
+#if defined(COOL_MOLECFRAC_NONEQM) || defined(EXTERNAL_CHEMISTRY_REPORTS_H2)
     C_FIELD(MolecularMassFraction, "mass fraction", Primary, Intensive, "chemistry update"),
+#elif defined(OUTPUT_MOLECULAR_FRACTION)
+    C_FIELD(MolecularMassFraction, "mass fraction", Rebuildable, Intensive, "last cooling rate evaluation"),
+#endif
 #ifdef COOL_MOLECFRAC_NONEQM
     C_FIELD(MolecularMassFraction_perNeutralH, "fraction of neutral hydrogen in molecules", Primary, Intensive, "explicit molecular chemistry"),
 #endif
-#endif
 #if defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
-    C_FIELD(CoolingRate, "native cooling coefficient", Primary, Intensive, "cooling diagnostics"),
-    C_FIELD(HeatingRate, "native heating coefficient", Primary, Intensive, "cooling diagnostics"),
-    C_FIELD(NetHeatingRateQ, "native net heating coefficient", Primary, Intensive, "cooling diagnostics"),
-    C_FIELD(HydroHeatingRate, "native heating coefficient", Primary, Intensive, "cooling diagnostics"),
-    C_FIELD(MetalCoolingRate, "native cooling coefficient", Primary, Intensive, "cooling diagnostics"),
-    C_FIELD(PElecHeatingRate, "native heating coefficient", Primary, Intensive, "cooling diagnostics"),
+    C_FIELD(CoolingRate, "erg cm^3 s^-1", Rebuildable, Intensive, "last cooling rate evaluation"),
+    C_FIELD(HeatingRate, "erg cm^3 s^-1", Rebuildable, Intensive, "last cooling rate evaluation"),
+    C_FIELD(NetHeatingRateQ, "erg cm^3 s^-1", Rebuildable, Intensive, "last cooling rate evaluation"),
+    C_FIELD(HydroHeatingRate, "cooling-phase DtInternalEnergy / cgs hydrogen number density", Rebuildable, Intensive, "last cooling rate evaluation"),
+    C_FIELD(MetalCoolingRate, "erg cm^3 s^-1", Rebuildable, Intensive, "last cooling rate evaluation"),
+    C_FIELD(PElecHeatingRate, "erg cm^3 s^-1", Rebuildable, Intensive, "last cooling rate evaluation"),
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && defined(GALSF_ISMDUSTCHEM_HIGHTEMPDUSTCOOLING)
-    C_FIELD(DustCoolingRate, "native cooling coefficient", Primary, Intensive, "cooling diagnostics"),
+    C_FIELD(DustCoolingRate, "erg cm^3 s^-1", Rebuildable, Intensive, "last cooling rate evaluation"),
 #endif
 #endif
 #if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
