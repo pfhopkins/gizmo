@@ -13144,6 +13144,7 @@ void ml_superstep_arm_drift_after_opening_kick(void)
         ml_ss_mp_coord::cf_clear_opening_supp();
         if(touched_cf) {gpu_particles_arena_invalidate();}
     }
+    ml_ss_mp_coord::cf_clear_face_sync_bins();
     if(any_carried_dp) {
         ghost_exchange_topology_stamp(&g_ss_ctx.carried_dp_decomps, &g_ss_ctx.carried_dp_rearranges);
     }

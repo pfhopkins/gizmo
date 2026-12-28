@@ -184,6 +184,7 @@ struct CfPocketCtx {
     uint64_t stat_ev_interrupted = 0ULL;
     uint64_t stat_promoted       = 0ULL;
     int      stat_max_jump       = 0;
+    int      pending_face_sync_bin = 0; /* downward-only native sync cap for newly armed face-tracked cohort */
 };
 
 /* Cohort-keyed global energy-drift budget registry (slot-independent! Prevents a locked cohort
@@ -204,6 +205,7 @@ static uint64_t                    g_cf_next_budget_id = 1ULL;
 
 static CfPocketCtx g_cf_pockets[ML_CF_MAX_POCKETS];
 static int         g_cf_open_count              = 0;
+static int         g_cf_face_sync_count         = 0;
 #ifndef GIZMO_ML_STANDALONE_TEST
 static int         g_cf_retained_closing_global = 0;
 static bool        cf_has_any_post_decomp_suppression_global(MPI_Comm comm);
@@ -253,6 +255,12 @@ static inline void cf_disarm_face_track(int slot)
     g_cf_face_slots[slot] = CfFaceTrackSlot{};
 }
 
+static inline void cf_clear_face_sync_bins(void)
+{
+    g_cf_face_sync_count = 0;
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {g_cf_pockets[r].pending_face_sync_bin = 0;}
+}
+
 static inline void cf_free_face_track_uvm(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -263,6 +271,7 @@ static inline void cf_free_face_track_uvm(void)
 #endif
     g_cf_face_last_n_active = 0;
     g_cf_face_stage_failed  = false;
+    cf_clear_face_sync_bins();
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {g_cf_face_slots[r] = CfFaceTrackSlot{}; g_cf_face_slot_map[r] = -1;}
 }
 
@@ -3029,6 +3038,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     (void)mode; (void)act_bin_by_p; (void)n_act; (void)p0_open; (void)p0_x; (void)p0_r; (void)gas_config_ok;
     return;
 #else
+    cf_clear_face_sync_bins();
     if(mode < 1 || mode > 3 || !gas_config_ok) {return;}
     if(All.Ti_Current >= TIMEBASE) {return;}
 
@@ -4018,11 +4028,16 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.cal_open_states.swap(cal_open_tmp);
                 if(pm.has_gas && pm.has_bndry_collar) {
                     /* Arm native MFM cross-boundary face tracker alongside calibration with bounded
-                     * expiry spanning calibration + next outer sync-point (pre-reserved!). */
+                     * expiry spanning calibration + next outer sync-point (pre-reserved!), and cap
+                     * outer cohort bins down to b_cal so all members wake up together at cal_ti_end! */
                     const int b_exp_c = std::max(b_cut, glob_max_b);
                     const int64_t ti_cal_exp = std::min<int64_t>(
                         (int64_t)TIMEBASE, (int64_t)All.Ti_Current + (1LL << b_cal) + 2LL * (1LL << b_exp_c));
                     cf_arm_face_track(r, glob_keys_sorted, pm.x_com, ti_cal_exp);
+                    if(b_cal > 0 && b_cal < TIMEBINS && TimeBinActive[b_cal]) {
+                        pc.pending_face_sync_bin = b_cal;
+                        g_cf_face_sync_count++;
+                    }
                 }
                 if(!ml_op_core_flow_begin_calibration(
                        MPI_COMM_WORLD, r, pc.cal_epoch,
@@ -4138,6 +4153,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     const int64_t ti_pre_exp = std::min<int64_t>(
                         (int64_t)TIMEBASE, (int64_t)All.Ti_Current + 2LL * (1LL << b_exp_p));
                     cf_arm_face_track(r, glob_keys_sorted, pm.x_com, ti_pre_exp);
+                    /* Strictly downward-only native timestep cap on outer cohort members so the
+                     * entire armed cohort wakes up synchronized at Ti_Current + 2^b_sync with
+                     * freshly measured native MFM face torque (100% native step, zero skipping!). */
+                    const int b_sync = std::min(b_cut, glob_min_in + 3);
+                    if(b_sync > 0 && b_sync < TIMEBINS && TimeBinActive[b_sync]) {
+                        pc.pending_face_sync_bin = b_sync;
+                        g_cf_face_sync_count++;
+                    }
                 }
                 g_cf_disc_veto[5]++;
                 charge_exit_ms();
@@ -6524,8 +6547,7 @@ static bool cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
 
 static inline int cf_maybe_promote_bin(int i, int native_bin)
 {
-    (void)native_bin;
-    if(g_cf_open_count == 0 || i < 0) {return 0;}
+    if((g_cf_open_count == 0 && g_cf_face_sync_count == 0) || i < 0) {return 0;}
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         const CfPocketCtx &pc = g_cf_pockets[r];
         /* Clamp/promote EVERY in-flight member to exact pending_b_cut (prevents mid-step overwrite
@@ -6533,6 +6555,14 @@ static inline int cf_maybe_promote_bin(int i, int native_bin)
         if(pc.window_open && pc.pending_b_cut > 0 &&
            (size_t)i < pc.is_inflight.size() && pc.is_inflight[(size_t)i]) {
             return pc.pending_b_cut;
+        }
+        /* Strictly downward-only native timestep cap on a newly armed face-tracked cohort so outer
+         * cohort members take a finer native step and wake up synchronized at the next opening tick. */
+        if(!pc.window_open && pc.pending_face_sync_bin > 0 && native_bin > pc.pending_face_sync_bin &&
+           g_cf_face_slots[r].armed && !g_cf_face_slots[r].keys.empty() &&
+           std::binary_search(g_cf_face_slots[r].keys.begin(), g_cf_face_slots[r].keys.end(),
+                              cf_make_key(i), cf_key_less)) {
+            return pc.pending_face_sync_bin;
         }
     }
     return 0;
