@@ -4003,7 +4003,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     charge_exit_ms();
                     continue;
                 }
-                const int b_cal = std::min(b_cut, glob_min_in + 4);
+                const int b_cal = std::min(b_cut, glob_min_in + 3);
                 mark_bndry_for_dt((double)(1LL << b_cal) * All.Timebase_interval);
                 std::vector<MlParticleKey> cal_keys_tmp;
                 std::vector<MlCfMemberState> cal_open_tmp;
@@ -4268,6 +4268,29 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #endif
         };
         int b_try = (mode == 1 && pm.has_gas && pc.shadow_b_cap > 0) ? std::min(b_cut, pc.shadow_b_cap) : b_cut;
+        if(mode == 1 && pm.has_gas) {
+            MlDeployRegionStatus st_pre{};
+            if(ml_deploy_get_region_status(pc.region_id, st_pre)) {
+                if(st_pre.state != ML_DEPLOY_READY && pc.shadow_b_cap == 0) {
+                    /* Cap initial native-MFM shadow promotion horizon to <=16 inner substeps so
+                     * promotion finishes rapidly and unlocks super-stepping without stalling in
+                     * a 2^10-substep native shadow pass! */
+                    b_try = std::min(b_try, glob_min_in + 4);
+                } else if(st_pre.state == ML_DEPLOY_READY && pc.shadow_verified_dt > 0.0 &&
+                          prop_kin_id == pc.verified_kin_id && prop_th_id == pc.verified_th_id) {
+                    /* Stay within the already-verified shadow horizon whenever it still yields a
+                     * >=2-bin super-step jump, avoiding redundant long native re-shadow stalls! */
+                    int b_ver = b_try;
+                    while(b_ver > glob_min_in + 2 &&
+                          ((double)(1LL << b_ver) * All.Timebase_interval) > pc.shadow_verified_dt * (1.0 + 1.0e-9)) {
+                        b_ver--;
+                    }
+                    if(((double)(1LL << b_ver) * All.Timebase_interval) <= pc.shadow_verified_dt * (1.0 + 1.0e-9)) {
+                        b_try = b_ver;
+                    }
+                }
+            }
+        }
         double dt_try = dt_w;
         for(int attempt = 0; attempt < 5 && b_try >= glob_min_in + 2; attempt++) {
             dt_try = (double)(1LL << b_try) * All.Timebase_interval;
@@ -4496,6 +4519,17 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                         pc.shadow_keys_sorted = std::move(sh_keys_sorted_tmp);
                         pc.shadow_open_states = std::move(sh_states_tmp);
                         pc.shadow_m1_pred     = std::move(sh_pred_tmp);
+                        /* Keep face tracker alive through shadow_ti_end and cap outer shadow members
+                         * downward to b_cut so all shadow members wake up synchronized at shadow_ti_end! */
+                        if(pm.has_bndry_collar && g_cf_face_slots[r].armed) {
+                            if(g_cf_face_slots[r].ti_expire < pc.shadow_ti_end) {
+                                g_cf_face_slots[r].ti_expire = pc.shadow_ti_end;
+                            }
+                            if(b_cut > 0 && b_cut < TIMEBINS && TimeBinActive[b_cut]) {
+                                pc.pending_face_sync_bin = b_cut;
+                                g_cf_face_sync_count++;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -5866,7 +5900,10 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
         pc.rec_bndry_keys.clear();
         pc.rec_bndry_open_states.clear();
         if(!pc.window_open && !ml_op_core_flow_has_active_calibration(r)) {
-            cf_disarm_face_track(r);
+            /* Retain freshly measured closing-step native MFM face torque through same-tick
+             * cf_discover_and_step_pockets() (enabling back-to-back super-stepping with zero
+             * re-arming bubble), then auto-retire on the next tick if no new window opens! */
+            if(g_cf_face_slots[r].armed) {g_cf_face_slots[r].ti_expire = (int64_t)All.Ti_Current;}
         }
     }
     if(g_cf_retained_closing_global) {cf_refresh_retained_closing_global(MPI_COMM_WORLD);}
