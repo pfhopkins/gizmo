@@ -2813,15 +2813,17 @@ struct CfSpatialGrid {
         int     has_nonfinite;
     };
 
-    int         *d_cell_buf   = nullptr;
-    int          d_cell_cap   = 0;
-    DevNodeStat *d_nstat_buf  = nullptr;
+    int         *d_cell_buf      = nullptr;
+    int          d_cell_cap      = 0;
+    DevNodeStat *d_nstat_buf     = nullptr;
+    double      *d_drift_tbl_buf = nullptr;
 
     void free_device_scratch(void) noexcept
     {
 #ifndef GIZMO_ML_STANDALONE_TEST
-        if(d_cell_buf)  {gizmo_gpu_free_device(d_cell_buf);  d_cell_buf  = nullptr; d_cell_cap = 0;}
-        if(d_nstat_buf) {gizmo_gpu_free_device(d_nstat_buf); d_nstat_buf = nullptr;}
+        if(d_cell_buf)      {gizmo_gpu_free_device(d_cell_buf);      d_cell_buf      = nullptr; d_cell_cap = 0;}
+        if(d_nstat_buf)     {gizmo_gpu_free_device(d_nstat_buf);     d_nstat_buf     = nullptr;}
+        if(d_drift_tbl_buf) {gizmo_gpu_free_device(d_drift_tbl_buf); d_drift_tbl_buf = nullptr;}
 #endif
     }
 
@@ -2900,18 +2902,26 @@ struct CfSpatialGrid {
                 if(!d_nstat_buf) {
                     d_nstat_buf = (DevNodeStat *)gizmo_gpu_alloc_device((size_t)NC * sizeof(DevNodeStat), "ml_cf_grid_nstat");
                 }
-                if(d_cell_buf && d_cell_cap >= NumPart && d_nstat_buf) {
+                if(All.ComovingIntegrationOn != 0 && !d_drift_tbl_buf) {
+                    d_drift_tbl_buf = (double *)gizmo_gpu_alloc_device((size_t)DRIFT_TABLE_LENGTH * sizeof(double), "ml_cf_grid_dtbl");
+                }
+                const bool dtbl_ready = (All.ComovingIntegrationOn == 0) || (d_drift_tbl_buf != nullptr);
+                if(d_cell_buf && d_cell_cap >= NumPart && d_nstat_buf && dtbl_ready) {
                     try {
                         GIZMO_GPU_ENSURE_ALL_FRESH();
                         const Kokkos::DefaultExecutionSpace ex{};
                         const struct particle_data *kp = P;
                         const int n_p = NumPart;
-                        const double df_unit = (All.ComovingIntegrationOn == 0)
-                            ? (double)All.Timebase_interval
-                            : ((ti_now_b >= 1024)
-                                   ? (get_drift_factor(ti_now_b - 1024, ti_now_b, 0, 0) / 1024.0)
-                                   : ((ti_now_b > 0) ? (get_drift_factor(0, ti_now_b, 0, 0) / (double)ti_now_b)
-                                                     : (double)All.Timebase_interval));
+                        if(All.ComovingIntegrationOn != 0) {
+                            Kokkos::deep_copy(ex,
+                                Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_drift_tbl_buf, (size_t)DRIFT_TABLE_LENGTH),
+                                Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(DriftTable, (size_t)DRIFT_TABLE_LENGTH));
+                        }
+                        /* Exact native DriftKickTableView on device (matches cf_current_pos_wrapped bit-for-bit
+                         * for BOTH comoving and dilated inactive particles across arbitrary intervals!). */
+                        const struct DriftKickTableView d_tables = drift_kick_table_view(
+                            d_drift_tbl_buf, nullptr, DriftTable_logTimeBegin, DriftTable_logTimeMax,
+                            All.Timebase_interval, All.ComovingIntegrationOn);
                         if(any_nonper) {
                             const int per0 = (bL0 > 0.0) ? 1 : 0;
                             const int per1 = (bL1 > 0.0) ? 1 : 0;
@@ -2923,7 +2933,8 @@ struct CfSpatialGrid {
                                     double py = (double)kp[i].Pos[1];
                                     double pz = (double)kp[i].Pos[2];
                                     if(kp[i].Ti_current != ti_now_b) {
-                                        const double df_l = (double)(ti_now_b - kp[i].Ti_current) * df_unit;
+                                        const double df_l = get_drift_factor_impl(
+                                            kp[i].Ti_current, ti_now_b, timestep_dilation_factor(i, kp), &d_tables);
                                         px += (double)kp[i].Vel[0] * df_l;
                                         py += (double)kp[i].Vel[1] * df_l;
                                         pz += (double)kp[i].Vel[2] * df_l;
@@ -2997,7 +3008,8 @@ struct CfSpatialGrid {
                                 if(isfinite(a2) && a2 > l_a2) {l_a2 = a2;}
                                 double px = (double)kp[i].Pos[0], py = (double)kp[i].Pos[1], pz = (double)kp[i].Pos[2];
                                 if(kp[i].Ti_current != ti_now_b) {
-                                    const double df_l = (double)(ti_now_b - kp[i].Ti_current) * df_unit;
+                                    const double df_l = get_drift_factor_impl(
+                                        kp[i].Ti_current, ti_now_b, timestep_dilation_factor(i, kp), &d_tables);
                                     px += vx * df_l; py += vy * df_l; pz += vz * df_l;
                                 }
                                 if(bL0 > 0.0 && (px < 0.0 || px >= bL0)) {px = fmod(px, bL0); if(px < 0.0) px += bL0;}

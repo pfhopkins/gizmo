@@ -8513,24 +8513,126 @@ static inline bool ss_ensure_handles_sized(void)
 }
 
 /* Law 1 & Law 2 Zero-Refusal Cohort Identity Certification:
- *  - Lifts the SINK_WIND_SPAWN & duplicate-ID refusal (uses monotonic incarnation handles!).
- *  - Eliminates the O(NumPart log NumPart) full-rank key sort on admission!
- *  - Checks cohort-local integrity in O(M_cohort) (NEVER scans/sorts all NumPart!). */
+ *  - Lifts SINK_WIND_SPAWN & duplicate-ID compile-flag refusals while still mathematically proving
+ *    that every admitted window's downstream MlParticleKey identities (ID, ID_child, ID_gen) are
+ *    globally unique across BOTH cohort members and all non-member particles on every rank!
+ *  - Eliminates the O(NumPart log NumPart) full-rank key sort (uses O(M_glob) sorted check +
+ *    GPU-resident/OpenMP O(NumPart log M_glob) binary search ONLY when a window is opening;
+ *    0.00 ms when windows == 0!). */
 bool ss_cohort_keys_globally_unique_at_admission(MPI_Comm comm,
                                                  const std::vector<int> &loc_idx,
                                                  const std::vector<MlParticleKey> &loc_keys,
                                                  const std::vector<MlParticleKey> &glob_keys_sorted)
 {
-    (void)loc_keys;
-    (void)glob_keys_sorted;
     int bad_loc = ss_ensure_handles_sized() ? 0 : 1;
     if(!bad_loc) {
-        for(size_t k = 0; k < loc_idx.size(); k++) {
-            const int i = loc_idx[k];
-            if(i < 0 || i >= NumPart || (size_t)i >= g_ml_handles.size() || g_ml_handles[(size_t)i] == 0ULL) {
+        /* 1. Verify global sorted cohort keys are strictly unique (no intra-cohort collision). */
+        for(size_t k = 1u; k < glob_keys_sorted.size(); k++) {
+            if(!ss_key_less_ord(glob_keys_sorted[k - 1u], glob_keys_sorted[k])) {
                 bad_loc = 1;
                 break;
             }
+        }
+    }
+    if(!bad_loc) {
+        /* 2. Verify local cohort slots have valid incarnation handles and matching MlParticleKeys. */
+        if(loc_keys.size() != loc_idx.size()) {
+            bad_loc = 1;
+        } else {
+            for(size_t k = 0; k < loc_idx.size(); k++) {
+                const int i = loc_idx[k];
+                if(i < 0 || i >= NumPart || (size_t)i >= g_ml_handles.size() || g_ml_handles[(size_t)i] == 0ULL) {
+                    bad_loc = 1;
+                    break;
+                }
+                const MlParticleKey ki = make_particle_key(i);
+                if(ki.id != loc_keys[k].id || ki.id_child != loc_keys[k].id_child || ki.id_gen != loc_keys[k].id_gen) {
+                    bad_loc = 1;
+                    break;
+                }
+            }
+        }
+    }
+    if(!bad_loc && !glob_keys_sorted.empty() && NumPart > 0) {
+        /* 3. Verify NO non-member local particle shares an MlParticleKey with any cohort member
+         *    (prevents silent k2p[key] collision during remapping/membership/recovery!). */
+        std::vector<int> loc_idx_sorted = loc_idx;
+        std::sort(loc_idx_sorted.begin(), loc_idx_sorted.end());
+        const size_t ng = glob_keys_sorted.size();
+        const size_t nl = loc_idx_sorted.size();
+        const bool use_gpu_chk =
+            (!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
+             gizmo_particle_storage_device_reads_in_place() && NumPart >= 8192);
+        bool gpu_checked = false;
+        if(use_gpu_chk) {
+            MlParticleKey *d_gk = (MlParticleKey *)gizmo_gpu_alloc_device(ng * sizeof(MlParticleKey), "ml_ss_adm_gk");
+            int *d_li = (nl > 0) ? (int *)gizmo_gpu_alloc_device(nl * sizeof(int), "ml_ss_adm_li") : nullptr;
+            if(d_gk && (nl == 0 || d_li)) {
+                try {
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    const Kokkos::DefaultExecutionSpace ex{};
+                    Kokkos::deep_copy(ex,
+                        Kokkos::View<MlParticleKey*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_gk, ng),
+                        Kokkos::View<const MlParticleKey*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(glob_keys_sorted.data(), ng));
+                    if(nl > 0) {
+                        Kokkos::deep_copy(ex,
+                            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_li, nl),
+                            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_idx_sorted.data(), nl));
+                    }
+                    const struct particle_data *kp = P;
+                    const int n_p = NumPart;
+                    const int n_g = (int)ng;
+                    const int n_l = (int)nl;
+                    int dup_found = 0;
+                    Kokkos::parallel_reduce("ml_ss_adm_key_chk_gpu", Kokkos::RangePolicy<>(ex, 0, n_p),
+                        KOKKOS_LAMBDA(const int i, int &dup) {
+                            if(dup) {return;}
+                            /* Skip if i is in local cohort (binary search on sorted loc_idx). */
+                            int lo = 0, hi = n_l;
+                            while(lo < hi) {
+                                const int mid = lo + ((hi - lo) >> 1);
+                                if(d_li[mid] < i) {lo = mid + 1;} else {hi = mid;}
+                            }
+                            if(lo < n_l && d_li[lo] == i) {return;}
+                            const uint64_t kid = (uint64_t)kp[i].ID;
+                            const uint64_t kch = (uint64_t)kp[i].ID_child_number;
+                            const uint64_t kgn = (uint64_t)kp[i].ID_generation;
+                            int glo = 0, ghi = n_g;
+                            while(glo < ghi) {
+                                const int mid = glo + ((ghi - glo) >> 1);
+                                const MlParticleKey mk = d_gk[mid];
+                                const bool less = (mk.id != kid) ? (mk.id < kid)
+                                                : ((mk.id_child != kch) ? (mk.id_child < kch) : (mk.id_gen < kgn));
+                                if(less) {glo = mid + 1;} else {ghi = mid;}
+                            }
+                            if(glo < n_g && d_gk[glo].id == kid && d_gk[glo].id_child == kch && d_gk[glo].id_gen == kgn) {
+                                dup = 1;
+                            }
+                        }, Kokkos::BOr<int>(dup_found));
+                    ex.fence("ml_ss_adm_key_chk_gpu");
+                    if(dup_found) {bad_loc = 1;}
+                    gpu_checked = true;
+                } catch(...) {
+                    gpu_checked = false;
+                }
+            }
+            if(d_gk) {gizmo_gpu_free_device(d_gk);}
+            if(d_li) {gizmo_gpu_free_device(d_li);}
+        }
+        if(!gpu_checked) {
+            int dup_found = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:dup_found) if(NumPart >= 4096)
+#endif
+            for(int i = 0; i < NumPart; i++) {
+                if(dup_found) {continue;}
+                if(std::binary_search(loc_idx_sorted.begin(), loc_idx_sorted.end(), i)) {continue;}
+                const MlParticleKey ki = make_particle_key(i);
+                if(std::binary_search(glob_keys_sorted.begin(), glob_keys_sorted.end(), ki, ss_key_less_ord)) {
+                    dup_found = 1;
+                }
+            }
+            if(dup_found) {bad_loc = 1;}
         }
     }
     int bad_any = 0;

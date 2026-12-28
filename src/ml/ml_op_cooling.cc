@@ -207,6 +207,15 @@ struct MlOpCoolingCtx {
 
     /* Budgeted live (state1 -> state2) capture buffer (active ONLY during warmup/retrain on
      * host-library or extended multiphysics cooling builds -> zero extra native solver calls!) */
+    struct AuxFieldDesc {
+        size_t offset    = 0u; /* byte offset into gas_cell_data (when is_chimes == 0) */
+        int    is_float  = 0;  /* 1 = float, 0 = double */
+        int    is_chimes = 0;  /* 1 = ChimesGasVars[i].abundances[chimes_sp] */
+        int    chimes_sp = 0;
+        double scale     = 1.0;
+        double lo_bound  = -1.0e30;
+        double hi_bound  =  1.0e30;
+    };
     struct LiveCapRow {
         int    idx;
         double rho_p;
@@ -221,12 +230,20 @@ struct MlOpCoolingCtx {
         double u1;
         double ne1;
         double hi1;
-        int    unmodeled_mutated;
+        std::vector<double> aux_pre;
+        std::vector<double> aux_post;
     };
-    std::vector<LiveCapRow> live_cap_pending;
-    std::vector<uint8_t>    live_cap_pre_cell_bytes;
-    std::vector<LiveCapRow> live_cap_samples;
-    int                     live_cap_unmodeled_any = 0;
+    std::vector<LiveCapRow>   live_cap_pending;
+    std::vector<uint8_t>      live_cap_pre_cell_bytes;
+    std::vector<double>       live_cap_pre_chimes;
+    int                       live_cap_chimes_nsp = 0;
+    std::vector<LiveCapRow>   live_cap_samples;
+    std::vector<AuxFieldDesc> live_cap_aux_descs; /* Dynamically discovered mutated fields */
+    /* Published SSOT coupled-field & external-species adapter (applied alongside Engine 1 MLP!) */
+    int                       aux_active = 0;
+    std::vector<AuxFieldDesc> aux_descs;
+    std::vector<double>       aux_weights; /* n_aux * (ML_COOL_IN_DIM + 2) ridge weights */
+    int                       live_cap_backoff = 8;
 
     /* Persistent device scratch buffers for GPU standalone compaction (0 bytes in P/CellP) */
     uint8_t  *d_ood_flag     = nullptr;
@@ -1116,11 +1133,68 @@ static bool cool_is_modeled_cell_field(const char *name)
     return false;
 }
 
-/* Check via SSOT ml_state_registry whether any unmodeled gas_cell_data field mutated during
- * the native cooling solve on a live-captured cell (guarantees zero silent physics drops!). */
-static bool cool_cell_unmodeled_fields_mutated(const uint8_t *pre_bytes, const struct gas_cell_data &post_cell)
+/* Helper: read/write a scalar float/double field described by MlOpCoolingCtx::AuxFieldDesc */
+static inline double cool_read_aux_val(const uint8_t *cell_bytes, int idx,
+                                       const MlOpCoolingCtx::AuxFieldDesc &d)
+{
+    if(d.is_chimes) {
+#ifdef CHIMES
+        if(ChimesGasVars && idx >= 0 && idx < N_gas && d.chimes_sp >= 0 &&
+           d.chimes_sp < ChimesGlobalVars.totalNumberOfSpecies && ChimesGasVars[idx].abundances) {
+            return (double)ChimesGasVars[idx].abundances[d.chimes_sp];
+        }
+#endif
+        (void)idx;
+        return 0.0;
+    }
+    if(d.is_float) {
+        float v = 0.0f;
+        memcpy(&v, cell_bytes + d.offset, sizeof(float));
+        return (double)v;
+    }
+    double v = 0.0;
+    memcpy(&v, cell_bytes + d.offset, sizeof(double));
+    return v;
+}
+
+static inline void cool_write_aux_val(struct gas_cell_data &cell, int idx,
+                                      const MlOpCoolingCtx::AuxFieldDesc &d, double val)
+{
+    if(!std::isfinite(val)) {return;}
+    if(val < d.lo_bound) {val = d.lo_bound;}
+    if(val > d.hi_bound) {val = d.hi_bound;}
+    if(d.is_chimes) {
+#ifdef CHIMES
+        if(ChimesGasVars && idx >= 0 && idx < N_gas && d.chimes_sp >= 0 &&
+           d.chimes_sp < ChimesGlobalVars.totalNumberOfSpecies && ChimesGasVars[idx].abundances) {
+            ChimesGasVars[idx].abundances[d.chimes_sp] = (ChimesFloat)val;
+        }
+#endif
+        (void)idx;
+        return;
+    }
+    uint8_t *dst = reinterpret_cast<uint8_t *>(&cell) + d.offset;
+    if(d.is_float) {
+        const float vf = (float)val;
+        memcpy(dst, &vf, sizeof(float));
+    } else {
+        memcpy(dst, &val, sizeof(double));
+    }
+}
+
+/* Dynamically discover ALL evolved scalar Cell fields (via SSOT ml_state_registry) plus external
+ * CHIMES species arrays that actually mutated during native cooling (Supreme Law 1 Zero-Refusal!). */
+static void cool_discover_mutated_aux_fields(const uint8_t *pre_bytes, const struct gas_cell_data &post_cell,
+                                             const double *pre_chimes, int chimes_nsp, int idx,
+                                             std::vector<MlOpCoolingCtx::AuxFieldDesc> &descs)
 {
     const uint8_t *post_bytes = reinterpret_cast<const uint8_t *>(&post_cell);
+    auto has_desc = [&](size_t off, int is_ch, int sp) -> bool {
+        for(const auto &e : descs) {
+            if(e.is_chimes == is_ch && ((is_ch && e.chimes_sp == sp) || (!is_ch && e.offset == off))) {return true;}
+        }
+        return false;
+    };
     size_t n_fields = 0;
     const ml_state::Field *flds = ml_state::fields(n_fields);
     for(size_t f = 0; f < n_fields; f++) {
@@ -1128,19 +1202,81 @@ static bool cool_cell_unmodeled_fields_mutated(const uint8_t *pre_bytes, const s
         if(flds[f].role == ml_state::Role::Identity || flds[f].role == ml_state::Role::Clock) {continue;}
         if(ml_state::is_native_work_counter(flds[f].name, ml_state::Storage::Cell)) {continue;}
         if(cool_is_modeled_cell_field(flds[f].name)) {continue;}
-        const size_t nbytes = flds[f].element_bytes * flds[f].elements;
-        if(nbytes == 0 || flds[f].offset + nbytes > sizeof(struct gas_cell_data)) {continue;}
-        if(memcmp(pre_bytes + flds[f].offset, post_bytes + flds[f].offset, nbytes) != 0) {
-            return true;
+        if(flds[f].element_bytes != sizeof(float) && flds[f].element_bytes != sizeof(double)) {continue;}
+        const int is_f = (flds[f].element_bytes == sizeof(float)) ? 1 : 0;
+        for(size_t e = 0; e < flds[f].elements; e++) {
+            const size_t off = flds[f].offset + e * flds[f].element_bytes;
+            if(off + flds[f].element_bytes > sizeof(struct gas_cell_data)) {break;}
+            if(memcmp(pre_bytes + off, post_bytes + off, flds[f].element_bytes) != 0) {
+                if(!has_desc(off, 0, 0) && descs.size() < 256u) {
+                    MlOpCoolingCtx::AuxFieldDesc d{};
+                    d.offset    = off;
+                    d.is_float  = is_f;
+                    d.is_chimes = 0;
+                    d.chimes_sp = 0;
+                    d.scale     = 1.0;
+                    const double v0 = cool_read_aux_val(pre_bytes, idx, d);
+                    const double v1 = cool_read_aux_val(post_bytes, idx, d);
+                    d.lo_bound = (v0 >= 0.0 && v1 >= 0.0) ? 0.0 : -1.0e30;
+                    d.hi_bound = 1.0e30;
+                    descs.push_back(d);
+                }
+            }
         }
     }
 #ifdef CHIMES
-    /* External CHIMES species arrays sit outside gas_cell_data; require explicit CHIMES vector
-     * operator before skipping native CHIMES solves while keeping live capture & training active. */
-    return true;
+    if(pre_chimes && chimes_nsp > 0 && ChimesGasVars && idx >= 0 && idx < N_gas && ChimesGasVars[idx].abundances) {
+        for(int sp = 0; sp < chimes_nsp; sp++) {
+            const double v0 = pre_chimes[sp];
+            const double v1 = (double)ChimesGasVars[idx].abundances[sp];
+            if(v0 != v1 && !has_desc(0u, 1, sp) && descs.size() < 256u) {
+                MlOpCoolingCtx::AuxFieldDesc d{};
+                d.is_chimes = 1;
+                d.chimes_sp = sp;
+                d.scale     = 1.0;
+                d.lo_bound  = 0.0;
+                d.hi_bound  = 2.0;
+                descs.push_back(d);
+            }
+        }
+    }
 #else
-    return false;
+    (void)pre_chimes; (void)chimes_nsp; (void)idx;
 #endif
+}
+
+/* Solve small (D x D) symmetric positive-definite ridge system A*w = b via Cholesky/Gauss-Jordan */
+static bool cool_solve_ridge_small(int D, std::vector<double> A, std::vector<double> b, std::vector<double> &w)
+{
+    w.assign((size_t)D, 0.0);
+    for(int c = 0; c < D; c++) {
+        int piv = c;
+        double mx = fabs(A[(size_t)(c * D + c)]);
+        for(int r = c + 1; r < D; r++) {
+            const double v = fabs(A[(size_t)(r * D + c)]);
+            if(v > mx) {mx = v; piv = r;}
+        }
+        if(!(mx > 1.0e-18) || !std::isfinite(mx)) {return false;}
+        if(piv != c) {
+            for(int j = c; j < D; j++) {std::swap(A[(size_t)(c * D + j)], A[(size_t)(piv * D + j)]);}
+            std::swap(b[(size_t)c], b[(size_t)piv]);
+        }
+        const double inv = 1.0 / A[(size_t)(c * D + c)];
+        for(int j = c; j < D; j++) {A[(size_t)(c * D + j)] *= inv;}
+        b[(size_t)c] *= inv;
+        for(int r = 0; r < D; r++) {
+            if(r == c) {continue;}
+            const double f = A[(size_t)(r * D + c)];
+            if(f == 0.0) {continue;}
+            for(int j = c; j < D; j++) {A[(size_t)(r * D + j)] -= f * A[(size_t)(c * D + j)];}
+            b[(size_t)r] -= f * b[(size_t)c];
+        }
+    }
+    for(int c = 0; c < D; c++) {
+        if(!std::isfinite(b[(size_t)c])) {return false;}
+        w[(size_t)c] = b[(size_t)c];
+    }
+    return true;
 }
 
 static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epoch,
@@ -1152,20 +1288,48 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     int n_ranks = 1;
     MPI_Comm_size(comm, &n_ranks);
     const int n_loc = (int)g_cool_ctx.live_cap_samples.size();
-    int unmod_any = 0;
-    MPI_Allreduce(&g_cool_ctx.live_cap_unmodeled_any, &unmod_any, 1, MPI_INT, MPI_LOR, comm);
     int n_tot = 0;
     MPI_Allreduce(&n_loc, &n_tot, 1, MPI_INT, MPI_SUM, comm);
     if(n_tot < 32) {return false;}
-    if(unmod_any != 0) {
-        /* Live state1->state2 verification detected active mutations in coupled fields outside the
-         * scalar cooling head (e.g. CHIMES 157-species, coupled RT/CR/dust reservoirs): hold
-         * native safely with ZERO compile refusal and ZERO wallclock overhead! */
-        g_cool_ctx.train_attempts++;
-        g_cool_ctx.live_cap_samples.clear();
-        g_cool_ctx.live_cap_unmodeled_any = 0;
-        return false;
+
+    /* Collect union of dynamically discovered coupled/CHIMES aux field descriptors across ranks */
+    std::vector<uint64_t> loc_desc_packed;
+    for(const auto &d : g_cool_ctx.live_cap_aux_descs) {
+        const uint64_t key = ((uint64_t)(d.is_chimes & 1) << 63) |
+                             ((uint64_t)(d.is_float  & 1) << 62) |
+                             ((uint64_t)(d.lo_bound >= 0.0 ? 1 : 0) << 61) |
+                             (uint64_t)(d.is_chimes ? (uint64_t)d.chimes_sp : (uint64_t)d.offset);
+        loc_desc_packed.push_back(key);
     }
+    int nd_loc = (int)loc_desc_packed.size();
+    std::vector<int> dcnt((size_t)n_ranks, 0), ddisp((size_t)n_ranks, 0);
+    MPI_Allgather(&nd_loc, 1, MPI_INT, dcnt.data(), 1, MPI_INT, comm);
+    int nd_tot = 0;
+    for(int rk = 0; rk < n_ranks; rk++) {ddisp[(size_t)rk] = nd_tot; nd_tot += dcnt[(size_t)rk];}
+    std::vector<uint64_t> all_desc((size_t)std::max(1, nd_tot), 0ULL);
+    if(nd_tot > 0) {
+        MPI_Allgatherv(loc_desc_packed.empty() ? nullptr : loc_desc_packed.data(), nd_loc, MPI_UINT64_T,
+                       all_desc.data(), dcnt.data(), ddisp.data(), MPI_UINT64_T, comm);
+    }
+    std::vector<MlOpCoolingCtx::AuxFieldDesc> glob_aux;
+    if(nd_tot > 0) {
+        std::sort(all_desc.begin(), all_desc.begin() + nd_tot);
+        all_desc.erase(std::unique(all_desc.begin(), all_desc.begin() + nd_tot), all_desc.begin() + nd_tot);
+        const size_t n_u = std::min<size_t>(all_desc.size(), 256u);
+        for(size_t u = 0; u < n_u; u++) {
+            const uint64_t k = all_desc[u];
+            MlOpCoolingCtx::AuxFieldDesc d{};
+            d.is_chimes = (int)((k >> 63) & 1ULL);
+            d.is_float  = (int)((k >> 62) & 1ULL);
+            const int nonneg = (int)((k >> 61) & 1ULL);
+            const uint64_t pay = k & ((1ULL << 61) - 1ULL);
+            if(d.is_chimes) {d.chimes_sp = (int)pay; d.lo_bound = 0.0; d.hi_bound = 2.0;}
+            else            {d.offset = (size_t)pay; d.lo_bound = nonneg ? 0.0 : -1.0e30; d.hi_bound = 1.0e30;}
+            d.scale = 1.0;
+            glob_aux.push_back(d);
+        }
+    }
+    const int n_aux = (int)glob_aux.size();
 
     double loc_ref[3] = {0.0, 0.0, 0.0}, glob_ref[3] = {0.0, 0.0, 0.0};
     for(const auto &r : g_cool_ctx.live_cap_samples) {
@@ -1185,9 +1349,11 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     box.ood_box   = 1.15;
 
     std::vector<double> loc_raw;
+    std::vector<double> loc_aux_io; /* per valid sample: 2 * n_aux doubles [pre..., post...] */
     int prep_loc = 1;
     try {
         loc_raw.reserve((size_t)n_loc * (size_t)ML_COOL_REC_STRIDE);
+        if(n_aux > 0) {loc_aux_io.reserve((size_t)n_loc * (size_t)(2 * n_aux));}
         for(const auto &r : g_cool_ctx.live_cap_samples) {
             const double u_post  = std::max(box.u_min, r.u0 + r.duh);
             const double dxi     = cool_u_to_xi(r.u1, box.u_min) - cool_u_to_xi(u_post, box.u_min);
@@ -1211,12 +1377,39 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             loc_raw.push_back(std::max(0.0, std::min(1.5, r.ne1)));
             loc_raw.push_back(std::max(0.0, std::min(1.0, r.hi1)));
             loc_raw.push_back(1.0);
+            if(n_aux > 0) {
+                /* Map local captured aux indices into unified glob_aux order */
+                for(int a = 0; a < n_aux; a++) {
+                    double vp = 0.0;
+                    for(size_t j = 0; j < g_cool_ctx.live_cap_aux_descs.size() && j < r.aux_pre.size(); j++) {
+                        const auto &ld = g_cool_ctx.live_cap_aux_descs[j];
+                        if(ld.is_chimes == glob_aux[(size_t)a].is_chimes &&
+                           ((ld.is_chimes && ld.chimes_sp == glob_aux[(size_t)a].chimes_sp) ||
+                            (!ld.is_chimes && ld.offset == glob_aux[(size_t)a].offset))) {
+                            vp = r.aux_pre[j]; break;
+                        }
+                    }
+                    loc_aux_io.push_back(std::isfinite(vp) ? vp : 0.0);
+                }
+                for(int a = 0; a < n_aux; a++) {
+                    double vq = 0.0;
+                    for(size_t j = 0; j < g_cool_ctx.live_cap_aux_descs.size() && j < r.aux_post.size(); j++) {
+                        const auto &ld = g_cool_ctx.live_cap_aux_descs[j];
+                        if(ld.is_chimes == glob_aux[(size_t)a].is_chimes &&
+                           ((ld.is_chimes && ld.chimes_sp == glob_aux[(size_t)a].chimes_sp) ||
+                            (!ld.is_chimes && ld.offset == glob_aux[(size_t)a].offset))) {
+                            vq = r.aux_post[j]; break;
+                        }
+                    }
+                    loc_aux_io.push_back(std::isfinite(vq) ? vq : 0.0);
+                }
+            }
         }
     } catch(...) {prep_loc = 0;}
     int prep_all = 0;
     MPI_Allreduce(&prep_loc, &prep_all, 1, MPI_INT, MPI_LAND, comm);
     g_cool_ctx.live_cap_samples.clear();
-    g_cool_ctx.live_cap_unmodeled_any = 0;
+    g_cool_ctx.live_cap_aux_descs.clear();
     if(!prep_all) {return false;}
 
     const int loc_d = (int)loc_raw.size();
@@ -1228,13 +1421,26 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     if(n_samples < 32) {return false;}
 
     std::vector<double> all_s;
+    std::vector<double> all_aux;
     int g_ok = 1;
-    try {all_s.resize((size_t)tot_d, 0.0);} catch(...) {g_ok = 0;}
+    try {
+        all_s.resize((size_t)tot_d, 0.0);
+        if(n_aux > 0) {all_aux.resize((size_t)n_samples * (size_t)(2 * n_aux), 0.0);}
+    } catch(...) {g_ok = 0;}
     int g_all = 0;
     MPI_Allreduce(&g_ok, &g_all, 1, MPI_INT, MPI_LAND, comm);
     if(!g_all) {return false;}
     MPI_Allgatherv(loc_raw.empty() ? nullptr : loc_raw.data(), loc_d, MPI_DOUBLE,
                    all_s.data(), rcnt.data(), rdisp.data(), MPI_DOUBLE, comm);
+    if(n_aux > 0) {
+        std::vector<int> acnt((size_t)n_ranks, 0), adisp((size_t)n_ranks, 0);
+        for(int rk = 0; rk < n_ranks; rk++) {
+            acnt[(size_t)rk]  = (rcnt[(size_t)rk] / ML_COOL_REC_STRIDE) * (2 * n_aux);
+            adisp[(size_t)rk] = (rdisp[(size_t)rk] / ML_COOL_REC_STRIDE) * (2 * n_aux);
+        }
+        MPI_Allgatherv(loc_aux_io.empty() ? nullptr : loc_aux_io.data(), (int)loc_aux_io.size(), MPI_DOUBLE,
+                       all_aux.data(), acnt.data(), adisp.data(), MPI_DOUBLE, comm);
+    }
 
     double xmin[ML_COOL_IN_DIM], xmax[ML_COOL_IN_DIM];
     for(int d = 0; d < ML_COOL_IN_DIM; d++) {xmin[d] = 1.0e30; xmax[d] = -1.0e30;}
@@ -1253,6 +1459,70 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {rec[d] = (rec[d] - box.mid[d]) / box.half[d];}
     }
+
+    /* Fit & held-out validate the dynamic SSOT coupled-field / CHIMES ridge adapter on Rank 0 */
+    constexpr int AUX_FEAT_DIM = ML_COOL_IN_DIM + 2; /* [1, x_norm[0..8], y_pre/scale] */
+    std::vector<double> aux_w;
+    int aux_ok = 1;
+    if(n_aux > 0) {
+        aux_w.assign((size_t)n_aux * (size_t)AUX_FEAT_DIM, 0.0);
+        if(ThisTask == 0) {
+            for(int a = 0; a < n_aux && aux_ok; a++) {
+                double max_abs = 1.0e-12;
+                for(int s = 0; s < n_samples; s++) {
+                    const double *ar = &all_aux[(size_t)s * (size_t)(2 * n_aux)];
+                    max_abs = std::max(max_abs, std::max(fabs(ar[a]), fabs(ar[n_aux + a])));
+                }
+                glob_aux[(size_t)a].scale = max_abs;
+                std::vector<double> A((size_t)(AUX_FEAT_DIM * AUX_FEAT_DIM), 0.0);
+                std::vector<double> rhs((size_t)AUX_FEAT_DIM, 0.0);
+                for(int d = 0; d < AUX_FEAT_DIM; d++) {A[(size_t)(d * AUX_FEAT_DIM + d)] = 1.0e-3;}
+                for(int s = 0; s < n_samples; s++) {
+                    if((s % 5) == 0) {continue;} /* held-out split */
+                    const double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
+                    const double *ar  = &all_aux[(size_t)s * (size_t)(2 * n_aux)];
+                    const double y0 = ar[a] / max_abs;
+                    const double dy = (ar[n_aux + a] - ar[a]) / max_abs;
+                    double phi[AUX_FEAT_DIM];
+                    phi[0] = 1.0;
+                    for(int d = 0; d < ML_COOL_IN_DIM; d++) {phi[1 + d] = rec[d];}
+                    phi[1 + ML_COOL_IN_DIM] = y0;
+                    for(int r = 0; r < AUX_FEAT_DIM; r++) {
+                        rhs[(size_t)r] += phi[r] * dy;
+                        for(int c = 0; c < AUX_FEAT_DIM; c++) {A[(size_t)(r * AUX_FEAT_DIM + c)] += phi[r] * phi[c];}
+                    }
+                }
+                std::vector<double> wa;
+                if(!cool_solve_ridge_small(AUX_FEAT_DIM, A, rhs, wa)) {aux_ok = 0; break;}
+                double se = 0.0; int nva = 0;
+                for(int s = 0; s < n_samples; s++) {
+                    if((s % 5) != 0) {continue;}
+                    const double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
+                    const double *ar  = &all_aux[(size_t)s * (size_t)(2 * n_aux)];
+                    const double y0 = ar[a] / max_abs;
+                    const double dy = (ar[n_aux + a] - ar[a]) / max_abs;
+                    double pred = wa[0] + wa[(size_t)(1 + ML_COOL_IN_DIM)] * y0;
+                    for(int d = 0; d < ML_COOL_IN_DIM; d++) {pred += wa[(size_t)(1 + d)] * rec[d];}
+                    const double err = pred - dy;
+                    se += err * err;
+                    nva++;
+                }
+                const double rmse_a = (nva > 0) ? sqrt(se / (double)nva) : 1.0;
+                if(!std::isfinite(rmse_a) || rmse_a > std::max(0.08, 2.0 * rmse_tol)) {aux_ok = 0; break;}
+                for(int d = 0; d < AUX_FEAT_DIM; d++) {aux_w[(size_t)(a * AUX_FEAT_DIM + d)] = wa[(size_t)d];}
+            }
+        }
+        MPI_Bcast(&aux_ok, 1, MPI_INT, 0, comm);
+        if(!aux_ok) {return false;}
+        std::vector<double> scales((size_t)n_aux, 1.0);
+        if(ThisTask == 0) {for(int a = 0; a < n_aux; a++) {scales[(size_t)a] = glob_aux[(size_t)a].scale;}}
+        MPI_Bcast(scales.data(), n_aux, MPI_DOUBLE, 0, comm);
+        MPI_Bcast(aux_w.data(), n_aux * AUX_FEAT_DIM, MPI_DOUBLE, 0, comm);
+        for(int a = 0; a < n_aux; a++) {glob_aux[(size_t)a].scale = scales[(size_t)a];}
+    }
+    g_cool_ctx.aux_active  = (n_aux > 0) ? 1 : 0;
+    g_cool_ctx.aux_descs   = glob_aux;
+    g_cool_ctx.aux_weights = aux_w;
 
     int n_tr = 0, n_va = 0;
     std::vector<double> tr_recs, va_recs;
@@ -1322,7 +1592,7 @@ bool ml_op_cooling_wants_live_capture(void)
 {
     if(!kCoolUsesLiveCapture || !ml_op_cooling_standalone_enabled()) {return false;}
     if(g_cool_ctx.published_sa || g_cool_ctx.async_slot[0].pending) {return false;}
-    if(g_cool_ctx.train_attempts >= 4 || g_cool_ctx.cooldown_steps > 0) {return false;}
+    if(g_cool_ctx.cooldown_steps > 0) {return false;}
     if(All.NumCurrentTiStep < 1) {return false;}
     return (g_cool_ctx.live_cap_samples.size() < 512u);
 }
@@ -1331,6 +1601,8 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
 {
     g_cool_ctx.live_cap_pending.clear();
     g_cool_ctx.live_cap_pre_cell_bytes.clear();
+    g_cool_ctx.live_cap_pre_chimes.clear();
+    g_cool_ctx.live_cap_chimes_nsp = 0;
     if(!ml_op_cooling_wants_live_capture() || n_active <= 0) {return false;}
     std::vector<int> host_idx;
     const int *src = h_indices;
@@ -1350,9 +1622,16 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     const int n_take  = std::min(std::min(256, cap_rem), n_active);
     if(n_take <= 0) {return false;}
     const int stride = std::max(1, n_active / n_take);
+#ifdef CHIMES
+    const int nsp = std::max(0, ChimesGlobalVars.totalNumberOfSpecies);
+    g_cool_ctx.live_cap_chimes_nsp = nsp;
+#endif
     try {
         g_cool_ctx.live_cap_pending.reserve((size_t)n_take);
         g_cool_ctx.live_cap_pre_cell_bytes.reserve((size_t)n_take * sizeof(struct gas_cell_data));
+#ifdef CHIMES
+        if(nsp > 0) {g_cool_ctx.live_cap_pre_chimes.reserve((size_t)n_take * (size_t)nsp);}
+#endif
         const double u_min = std::max(1.0e-30, (double)All.MinEgySpec);
         for(int k = 0; k < n_active && (int)g_cool_ctx.live_cap_pending.size() < n_take; k += stride) {
             const int i = src[k];
@@ -1381,10 +1660,17 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
             const uint8_t *cb = reinterpret_cast<const uint8_t *>(&CellP[i]);
             g_cool_ctx.live_cap_pre_cell_bytes.insert(g_cool_ctx.live_cap_pre_cell_bytes.end(),
                                                       cb, cb + sizeof(struct gas_cell_data));
+#ifdef CHIMES
+            for(int sp = 0; sp < nsp; sp++) {
+                const double av = (ChimesGasVars && ChimesGasVars[i].abundances) ? (double)ChimesGasVars[i].abundances[sp] : 0.0;
+                g_cool_ctx.live_cap_pre_chimes.push_back(av);
+            }
+#endif
         }
     } catch(...) {
         g_cool_ctx.live_cap_pending.clear();
         g_cool_ctx.live_cap_pre_cell_bytes.clear();
+        g_cool_ctx.live_cap_pre_chimes.clear();
         return false;
     }
     return !g_cool_ctx.live_cap_pending.empty();
@@ -1394,22 +1680,38 @@ void ml_op_cooling_live_capture_end(void)
 {
     if(g_cool_ctx.live_cap_pending.empty()) {return;}
     const double u_min = std::max(1.0e-30, (double)All.MinEgySpec);
+    const int nsp = g_cool_ctx.live_cap_chimes_nsp;
     for(size_t k = 0; k < g_cool_ctx.live_cap_pending.size(); k++) {
         auto &r = g_cool_ctx.live_cap_pending[k];
         const int i = r.idx;
         if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
         const uint8_t *pre_b = &g_cool_ctx.live_cap_pre_cell_bytes[k * sizeof(struct gas_cell_data)];
-        r.unmodeled_mutated = cool_cell_unmodeled_fields_mutated(pre_b, CellP[i]) ? 1 : 0;
-        if(r.unmodeled_mutated) {g_cool_ctx.live_cap_unmodeled_any = 1;}
+        const double *pre_ch = (nsp > 0 && (k + 1u) * (size_t)nsp <= g_cool_ctx.live_cap_pre_chimes.size())
+                             ? &g_cool_ctx.live_cap_pre_chimes[k * (size_t)nsp] : nullptr;
+        cool_discover_mutated_aux_fields(pre_b, CellP[i], pre_ch, nsp, i, g_cool_ctx.live_cap_aux_descs);
         r.u1  = std::max(u_min, (double)CellP[i].InternalEnergy);
         r.ne1 = std::max(0.0, std::min(2.0, (double)CellP[i].Ne));
         r.hi1 = std::max(0.0, std::min(1.0, (double)CellP[i].HI));
+        const uint8_t *post_b = reinterpret_cast<const uint8_t *>(&CellP[i]);
+        r.aux_pre.resize(g_cool_ctx.live_cap_aux_descs.size(), 0.0);
+        r.aux_post.resize(g_cool_ctx.live_cap_aux_descs.size(), 0.0);
+        for(size_t a = 0; a < g_cool_ctx.live_cap_aux_descs.size(); a++) {
+            const auto &ad = g_cool_ctx.live_cap_aux_descs[a];
+            if(ad.is_chimes) {
+                r.aux_pre[a]  = (pre_ch && ad.chimes_sp >= 0 && ad.chimes_sp < nsp) ? pre_ch[ad.chimes_sp] : 0.0;
+                r.aux_post[a] = cool_read_aux_val(post_b, i, ad);
+            } else {
+                r.aux_pre[a]  = cool_read_aux_val(pre_b,  i, ad);
+                r.aux_post[a] = cool_read_aux_val(post_b, i, ad);
+            }
+        }
         if(std::isfinite(r.u1) && std::isfinite(r.ne1) && std::isfinite(r.hi1)) {
-            try {g_cool_ctx.live_cap_samples.push_back(r);} catch(...) {break;}
+            try {g_cool_ctx.live_cap_samples.push_back(std::move(r));} catch(...) {break;}
         }
     }
     g_cool_ctx.live_cap_pending.clear();
     g_cool_ctx.live_cap_pre_cell_bytes.clear();
+    g_cool_ctx.live_cap_pre_chimes.clear();
 }
 #endif /* COOLING */
 
@@ -1496,9 +1798,10 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
     }
 
     /* Live (state1 -> state2) path for host-library (CHIMES/Grackle/SGChem) and coupled multiphysics:
-     * trains strictly asynchronously on live transitions captured around cooling_parent_routine()! */
+     * trains strictly asynchronously on live transitions captured around cooling_parent_routine()!
+     * Uses bounded exponential cooldown (never permanently locks out training -> Supreme Law 1!). */
     if(kCoolUsesLiveCapture) {
-        if(g_cool_ctx.published_sa || g_cool_ctx.train_attempts >= 4 || g_cool_ctx.cooldown_steps > 0) {return;}
+        if(g_cool_ctx.published_sa || g_cool_ctx.cooldown_steps > 0) {return;}
         int n_cap_loc = (int)g_cool_ctx.live_cap_samples.size(), n_cap_tot = 0;
         MPI_Allreduce(&n_cap_loc, &n_cap_tot, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         if(n_cap_tot >= 64) {
@@ -1507,7 +1810,10 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
             const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
             const int64_t req_tok  = (int64_t)(++g_cool_ctx.next_pub_tok);
             if(!cool_submit_async_from_live_samples(MPI_COMM_WORLD, topo_ep, req_tok, /*rmse_tol=*/0.040)) {
-                g_cool_ctx.cooldown_steps = 16;
+                g_cool_ctx.cooldown_steps   = g_cool_ctx.live_cap_backoff;
+                g_cool_ctx.live_cap_backoff = std::min(256, g_cool_ctx.live_cap_backoff * 2);
+            } else {
+                g_cool_ctx.live_cap_backoff = 8;
             }
         }
         return;
@@ -1556,6 +1862,29 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
     if(!g_cool_ctx.published_sa || g_cool_ctx.op_id < 0) {return false;}
     /* Interleave 1 exact native step every 12th step to prevent secular drift across long runs */
     if((All.NumCurrentTiStep % 12) == 0) {return false;}
+    /* When dynamic SSOT coupled-field / CHIMES species adapter is active, apply through the host
+     * path (which updates BOTH u/Ne/HI AND every dynamically learned extra field / CHIMES species)
+     * and compact remaining OOD indices back to d_map! */
+    if(g_cool_ctx.aux_active && !g_cool_ctx.aux_descs.empty()) {
+        std::vector<int> h_idx((size_t)n_active, 0);
+        try {
+            const Kokkos::DefaultExecutionSpace ex_a{};
+            Kokkos::deep_copy(ex_a,
+                Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_idx.data(), (size_t)n_active),
+                Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_map, (size_t)n_active));
+            ex_a.fence("ml_cool_aux_d2h");
+            int n_ood_h = n_active;
+            if(!ml_op_cooling_apply_standalone_host(h_idx.data(), n_active, &n_ood_h)) {return false;}
+            if(n_ood_h > 0) {
+                Kokkos::deep_copy(ex_a,
+                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_map, (size_t)n_ood_h),
+                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_idx.data(), (size_t)n_ood_h));
+                ex_a.fence("ml_cool_aux_h2d");
+            }
+            *n_ood_out = n_ood_h;
+            return true;
+        } catch(...) {return false;}
+    }
 
     const Kokkos::DefaultExecutionSpace exec{};
 
@@ -1827,6 +2156,19 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         CellP[i].MeanMolecularWeight = (MyFloat)mu_n;
         CellP[i].HI                  = (MyFloat)nH0_n;
         CellP[i].Temperature         = (MyFloat)CellP[i].gas_temperature_from_u(unew);
+        if(g_cool_ctx.aux_active && !g_cool_ctx.aux_descs.empty()) {
+            constexpr int AUX_FEAT_DIM = ML_COOL_IN_DIM + 2;
+            const uint8_t *cb_cur = reinterpret_cast<const uint8_t *>(&CellP[i]);
+            for(size_t a = 0; a < g_cool_ctx.aux_descs.size(); a++) {
+                const auto &ad = g_cool_ctx.aux_descs[a];
+                const double v0 = cool_read_aux_val(cb_cur, i, ad);
+                const double sc = std::max(1.0e-12, ad.scale);
+                const double *wa = &g_cool_ctx.aux_weights[a * (size_t)AUX_FEAT_DIM];
+                double dy = wa[0] + wa[1 + ML_COOL_IN_DIM] * (v0 / sc);
+                for(int d = 0; d < ML_COOL_IN_DIM; d++) {dy += wa[1 + d] * xin[d];}
+                cool_write_aux_val(CellP[i], i, ad, v0 + dy * sc);
+            }
+        }
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
         CellP[i].u_anchor = (MyFloat)unew;
 #endif
@@ -2087,10 +2429,10 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
  * ============================================================================ */
 namespace {
 
-constexpr int ML_RTCHEM_IN_DIM  = 6;
+constexpr int ML_RTCHEM_IN_DIM  = 9; /* [ln(nH), ln(T), ln(k_HI), ln(dt), HII, HeII, HeIII, ln(k_HeI), ln(k_HeII)] */
 constexpr int ML_RTCHEM_H_DIM   = 24;
 constexpr int ML_RTCHEM_OUT_DIM = 3; /* [HII_1, HeII_1, HeIII_1] */
-constexpr int ML_RTCHEM_STRIDE  = ML_RTCHEM_IN_DIM + ML_RTCHEM_OUT_DIM + 1; /* 10 <= 16 */
+constexpr int ML_RTCHEM_STRIDE  = ML_RTCHEM_IN_DIM + ML_RTCHEM_OUT_DIM + 1; /* 13 <= 16 */
 
 struct MlRtChemRow {
     int    idx;
@@ -2103,7 +2445,10 @@ struct MlRtChemCtx {
     int                  published      = 0;
     int                  pending_dag    = 0;
     int                  train_attempts = 0;
+    int                  retrains       = 0;
     int                  cooldown_steps = 0;
+    int                  backoff_steps  = 8;
+    int                  audit_fail_loc = 0;
     uint64_t             tgen           = 0ULL;
     uint64_t             dag_tok        = 0ULL;
     double               mid[ML_RTCHEM_IN_DIM]{};
@@ -2112,6 +2457,7 @@ struct MlRtChemCtx {
     std::vector<MlRtChemRow> cap_pending;
     std::vector<MlRtChemRow> cap_samples;
     uint64_t             stat_tot = 0ULL, stat_ml = 0ULL, stat_ood = 0ULL;
+    long long            prev_loc_tot = 0LL, prev_loc_ood = 0LL;
 };
 static MlRtChemCtx g_rtchem_ctx{};
 
@@ -2154,14 +2500,21 @@ static bool rtchem_extract_xraw(int i, double xraw[ML_RTCHEM_IN_DIM])
 #else
     const double temp = std::max(1.0, (double)CellP[i].gas_temperature_at_u((double)CellP[i].InternalEnergyPred));
 #endif
-    double k_hi = 0.0;
+    double k_hi = 0.0, k_he1 = 0.0, k_he2 = 0.0;
 #ifndef RT_PHOTOION_MULTIFREQUENCY
     k_hi = C_LIGHT_CODE * std::max(0.0, (double)CellP[i].rt_photon_number_density(RT_FREQ_BIN_H0)) * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0];
+#ifdef RT_CHEM_PHOTOION_HE
+    k_he1 = C_LIGHT_CODE * std::max(0.0, (double)CellP[i].rt_photon_number_density(RT_FREQ_BIN_He0)) * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He0];
+    k_he2 = C_LIGHT_CODE * std::max(0.0, (double)CellP[i].rt_photon_number_density(RT_FREQ_BIN_He1)) * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He1];
+#endif
 #else
     for(int j = 0; j < N_RT_FREQ_BINS; j++) {
-        if(All.rt_ion_nu_min[j] >= 13.6) {
-            k_hi += C_LIGHT_CODE * All.rt_ion_sigma_HI[j] * std::max(0.0, (double)CellP[i].rt_photon_number_density(j));
-        }
+        const double n_ph = std::max(0.0, (double)CellP[i].rt_photon_number_density(j));
+        if(All.rt_ion_nu_min[j] >= 13.6) {k_hi  += C_LIGHT_CODE * All.rt_ion_sigma_HI[j]   * n_ph;}
+#ifdef RT_CHEM_PHOTOION_HE
+        if(All.rt_ion_nu_min[j] >= 24.6) {k_he1 += C_LIGHT_CODE * All.rt_ion_sigma_HeI[j]  * n_ph;}
+        if(All.rt_ion_nu_min[j] >= 54.4) {k_he2 += C_LIGHT_CODE * All.rt_ion_sigma_HeII[j] * n_ph;}
+#endif
     }
 #endif
     xraw[0] = log(nH);
@@ -2171,8 +2524,12 @@ static bool rtchem_extract_xraw(int i, double xraw[ML_RTCHEM_IN_DIM])
     xraw[4] = std::max(0.0, std::min(1.0, (double)CellP[i].HII));
 #ifdef RT_CHEM_PHOTOION_HE
     xraw[5] = std::max(0.0, (double)CellP[i].HeII);
+    xraw[6] = std::max(0.0, (double)CellP[i].HeIII);
+    xraw[7] = log(k_he1 + 1.0e-30);
+    xraw[8] = log(k_he2 + 1.0e-30);
 #else
-    xraw[5] = 0.0;
+    (void)k_he1; (void)k_he2;
+    xraw[5] = 0.0; xraw[6] = 0.0; xraw[7] = 0.0; xraw[8] = 0.0;
 #endif
     for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {if(!std::isfinite(xraw[d])) {return false;}}
     return true;
@@ -2216,16 +2573,15 @@ static void rtchem_reset_published(void)
 static void rtchem_finalize_and_report(void)
 {
     rtchem_reset_published();
-    if(g_rtchem_ctx.stat_tot > 0ULL) {
-        unsigned long long loc_r[3] = {g_rtchem_ctx.stat_tot, g_rtchem_ctx.stat_ml, g_rtchem_ctx.stat_ood};
-        unsigned long long glob_r[3] = {0, 0, 0};
-        MPI_Allreduce(loc_r, glob_r, 3, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        if(ThisTask == 0) {
-            const double hit = (glob_r[0] > 0ULL) ? (100.0 * (double)glob_r[1] / (double)glob_r[0]) : 0.0;
-            printf("ML_OP_RTCHEM summary: cells_tot=%llu cells_ml=%llu cells_ood=%llu ml_hit=%.1f%%\n",
-                   glob_r[0], glob_r[1], glob_r[2], hit);
-            fflush(stdout);
-        }
+    /* Unconditional collective across all ranks (prevents deadlock if a rank has 0 active gas!) */
+    unsigned long long loc_r[3] = {g_rtchem_ctx.stat_tot, g_rtchem_ctx.stat_ml, g_rtchem_ctx.stat_ood};
+    unsigned long long glob_r[3] = {0, 0, 0};
+    MPI_Allreduce(loc_r, glob_r, 3, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(ThisTask == 0 && glob_r[0] > 0ULL) {
+        const double hit = 100.0 * (double)glob_r[1] / (double)glob_r[0];
+        printf("ML_OP_RTCHEM summary: cells_tot=%llu cells_ml=%llu cells_ood=%llu ml_hit=%.1f%% retrains=%d\n",
+               glob_r[0], glob_r[1], glob_r[2], hit, g_rtchem_ctx.retrains);
+        fflush(stdout);
     }
 }
 
@@ -2233,7 +2589,27 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
 {
     (void)n_active;
     if(!ml_op_cooling_standalone_enabled()) {return;}
+    /* Collectively check previous step's global OOD rate & 12th-step native audit drift */
+    long long loc_io[3] = {g_rtchem_ctx.prev_loc_tot, g_rtchem_ctx.prev_loc_ood, (long long)g_rtchem_ctx.audit_fail_loc};
+    long long glob_io[3] = {0, 0, 0};
+    g_rtchem_ctx.prev_loc_tot   = 0;
+    g_rtchem_ctx.prev_loc_ood   = 0;
+    g_rtchem_ctx.audit_fail_loc = 0;
+    MPI_Allreduce(loc_io, glob_io, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+
     if(g_rtchem_ctx.cooldown_steps > 0) {g_rtchem_ctx.cooldown_steps--;}
+
+    if(g_rtchem_ctx.published) {
+        const bool ood_drift   = (g_rtchem_ctx.cooldown_steps == 0) &&
+                                 (glob_io[0] >= 128 && glob_io[1] * 5 > glob_io[0]);
+        const bool audit_drift = (glob_io[2] > 0);
+        if(ood_drift || audit_drift) {
+            g_rtchem_ctx.published      = 0;
+            g_rtchem_ctx.cooldown_steps = 0;
+            g_rtchem_ctx.backoff_steps  = 8;
+            g_rtchem_ctx.retrains++;
+        }
+    }
 
     if(g_rtchem_ctx.pending_dag) {
         int state = 0; /* 0=pending, 1=published, -1=failed */
@@ -2251,14 +2627,23 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                     const int nv = (int)(g_rtchem_ctx.val_recs.size() / (size_t)ML_RTCHEM_STRIDE);
                     if(cp_ok && nv >= 4) {
                         double se = 0.0;
+                        int n_comp = 1;
+#ifdef RT_CHEM_PHOTOION_HE
+                        n_comp = 3;
+#endif
                         for(int s = 0; s < nv; s++) {
                             const double *rec = &g_rtchem_ctx.val_recs[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
                             double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
                             rtchem_eval_mlp(par.data(), rec, yo);
                             const double e0 = std::max(0.0, std::min(1.0, yo[0])) - rec[ML_RTCHEM_IN_DIM + 0];
                             se += e0 * e0;
+#ifdef RT_CHEM_PHOTOION_HE
+                            const double e1 = std::max(0.0, yo[1]) - rec[ML_RTCHEM_IN_DIM + 1];
+                            const double e2 = std::max(0.0, yo[2]) - rec[ML_RTCHEM_IN_DIM + 2];
+                            se += e1 * e1 + e2 * e2;
+#endif
                         }
-                        const double rmse = sqrt(se / (double)nv);
+                        const double rmse = sqrt(se / (double)(nv * n_comp));
                         state = (std::isfinite(rmse) && rmse <= 0.02) ? 1 : -1;
                     } else {
                         state = -1;
@@ -2272,13 +2657,19 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
         if(state != 0) {
             g_rtchem_ctx.pending_dag = 0;
             g_rtchem_ctx.val_recs.clear();
-            if(state == 1) {g_rtchem_ctx.published = 1; g_rtchem_ctx.cooldown_steps = 8;}
-            else {g_rtchem_ctx.cooldown_steps = 8;}
+            if(state == 1) {
+                g_rtchem_ctx.published      = 1;
+                g_rtchem_ctx.cooldown_steps = 8;
+                g_rtchem_ctx.backoff_steps  = 8;
+            } else {
+                g_rtchem_ctx.cooldown_steps = g_rtchem_ctx.backoff_steps;
+                g_rtchem_ctx.backoff_steps  = std::min(256, g_rtchem_ctx.backoff_steps * 2);
+            }
         }
         return;
     }
 
-    if(g_rtchem_ctx.published || g_rtchem_ctx.train_attempts >= 4 || g_rtchem_ctx.cooldown_steps > 0) {return;}
+    if(g_rtchem_ctx.published || g_rtchem_ctx.cooldown_steps > 0) {return;}
     int n_loc = (int)g_rtchem_ctx.cap_samples.size(), n_tot = 0;
     MPI_Allreduce(&n_loc, &n_tot, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(n_tot < 64) {return;}
@@ -2389,7 +2780,12 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
 bool ml_op_rtchem_wants_live_capture(void)
 {
     if(!ml_op_cooling_standalone_enabled()) {return false;}
-    if(g_rtchem_ctx.published || g_rtchem_ctx.pending_dag || g_rtchem_ctx.train_attempts >= 4 || g_rtchem_ctx.cooldown_steps > 0) {return false;}
+    /* When published, capture up to 64 native audit transitions on every 12th step so measured
+     * drift retires the model and resumes async Engine 1 retraining automatically! */
+    if(g_rtchem_ctx.published) {
+        return ((All.NumCurrentTiStep % 12) == 0);
+    }
+    if(g_rtchem_ctx.pending_dag || g_rtchem_ctx.cooldown_steps > 0) {return false;}
     return (g_rtchem_ctx.cap_samples.size() < 512u);
 }
 
@@ -2397,9 +2793,11 @@ bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active)
 {
     g_rtchem_ctx.cap_pending.clear();
     if(!ml_op_rtchem_wants_live_capture() || !h_indices || n_active <= 0) {return false;}
-    const int cap_rem = std::max(0, 512 - (int)g_rtchem_ctx.cap_samples.size());
-    const int n_take  = std::min(std::min(256, cap_rem), n_active);
-    const int stride  = std::max(1, n_active / std::max(1, n_take));
+    const int n_take = g_rtchem_ctx.published
+                     ? std::min(64, n_active)
+                     : std::min(std::min(256, std::max(0, 512 - (int)g_rtchem_ctx.cap_samples.size())), n_active);
+    if(n_take <= 0) {return false;}
+    const int stride = std::max(1, n_active / std::max(1, n_take));
     try {
         g_rtchem_ctx.cap_pending.reserve((size_t)n_take);
         for(int k = 0; k < n_active && (int)g_rtchem_ctx.cap_pending.size() < n_take; k += stride) {
@@ -2413,6 +2811,55 @@ bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active)
 
 void ml_op_rtchem_live_capture_end(void)
 {
+    if(g_rtchem_ctx.cap_pending.empty()) {return;}
+    if(g_rtchem_ctx.published && g_rtchem_ctx.op_id >= 0) {
+        /* 12th-step native audit: compare published MLP against exact native post-step species! */
+        MlModelIdentity id{};
+        MlModelLease ls{};
+        std::vector<double> par;
+        bool got_p = false;
+        if(ml_engine_get_published_identity(g_rtchem_ctx.op_id, 0, id) &&
+           ml_engine_acquire_lease_pinned_raw(g_rtchem_ctx.op_id, 0, nullptr, id, ls, true)) {
+            par.assign(ls.arch.n_params, 0.0);
+            got_p = ml_engine_copy_leased_params_host(ls, par.data(), ls.arch.n_params);
+            (void)ml_engine_release_lease_raw(ls, nullptr);
+        }
+        if(got_p) {
+            double se = 0.0;
+            int n_ev = 0;
+            int n_comp = 1;
+#ifdef RT_CHEM_PHOTOION_HE
+            n_comp = 3;
+#endif
+            for(const auto &r : g_rtchem_ctx.cap_pending) {
+                const int i = r.idx;
+                if(i < 0 || i >= N_gas || P[i].Type != 0) {continue;}
+                double xin[ML_RTCHEM_IN_DIM];
+                bool in_b = true;
+                for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
+                    xin[d] = (r.xraw[d] - g_rtchem_ctx.mid[d]) / g_rtchem_ctx.half[d];
+                    if(!std::isfinite(xin[d]) || fabs(xin[d]) > 1.15) {in_b = false; break;}
+                }
+                if(!in_b) {continue;}
+                double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
+                rtchem_eval_mlp(par.data(), xin, yo);
+                const double e0 = std::max(0.0, std::min(1.0, yo[0])) - std::max(0.0, std::min(1.0, (double)CellP[i].HII));
+                se += e0 * e0;
+#ifdef RT_CHEM_PHOTOION_HE
+                const double e1 = std::max(0.0, yo[1]) - std::max(0.0, (double)CellP[i].HeII);
+                const double e2 = std::max(0.0, yo[2]) - std::max(0.0, (double)CellP[i].HeIII);
+                se += e1 * e1 + e2 * e2;
+#endif
+                n_ev++;
+            }
+            if(n_ev >= 4) {
+                const double rmse = sqrt(se / (double)(n_ev * n_comp));
+                if(!std::isfinite(rmse) || rmse > 0.04) {g_rtchem_ctx.audit_fail_loc = 1;}
+            }
+        }
+        g_rtchem_ctx.cap_pending.clear();
+        return;
+    }
     for(auto &r : g_rtchem_ctx.cap_pending) {
         const int i = r.idx;
         if(i < 0 || i >= N_gas || P[i].Type != 0) {continue;}
@@ -2477,9 +2924,11 @@ bool ml_op_rtchem_apply_standalone_host(int *h_indices, int n_active, int *n_ood
     }
     int n_ood = 0;
     for(int k = 0; k < n_active; k++) {if(is_ood[(size_t)k]) {h_indices[n_ood++] = h_indices[k];}}
-    g_rtchem_ctx.stat_tot += (uint64_t)n_active;
-    g_rtchem_ctx.stat_ood += (uint64_t)n_ood;
-    g_rtchem_ctx.stat_ml  += (uint64_t)(n_active - n_ood);
+    g_rtchem_ctx.stat_tot     += (uint64_t)n_active;
+    g_rtchem_ctx.stat_ood     += (uint64_t)n_ood;
+    g_rtchem_ctx.stat_ml      += (uint64_t)(n_active - n_ood);
+    g_rtchem_ctx.prev_loc_tot += (long long)n_active;
+    g_rtchem_ctx.prev_loc_ood += (long long)n_ood;
     *n_ood_out = n_ood;
     return true;
 }
