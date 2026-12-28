@@ -10891,6 +10891,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     bool allow_modeb = false;
     bool allow_sync_modea_gas_elig = false;
     bool has_continuous_gas_collar = false;
+    bool modeb_gap_clean           = false;
     int glob_min_ext_gas_bin_adm = TIMEBINS;
     int glob_min_in_bin = TIMEBINS, glob_min_ext_bin = TIMEBINS, glob_n_in = 0, glob_n_ext = 0;
 
@@ -11132,7 +11133,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         const bool has_clean_nongas_gap = (glob_cnts[0] >= 64 && glob_cnts[3] == 0);
         has_continuous_gas_collar       = has_clean_nongas_gap && (glob_cnts[4] > 0) && (glob_cnts[5] > 0);
         const bool has_clean_gap        = has_clean_nongas_gap;
-        const bool modeb_gap_clean      = has_clean_nongas_gap && (glob_cnts[1] == 0);
+        modeb_gap_clean                 = has_clean_nongas_gap && (glob_cnts[1] == 0);
         if(has_clean_gap) {
             /* Compact-core radius within the r <= 1.0 discovery shell: preserves R_CUT = 1.0 for
              * unit-scale cores while tightening R_CUT to 1.12 * glob_rmax_in1 (floored at 0.05)
@@ -12200,7 +12201,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             uniq_ok = false;
                         } else {
                             m_core = f_glob[0];
-                            if(g_ss_ctx.has_anchor_bh) {
+                            if(g_ss_ctx.pot_kind != 0) {
+                                /* Fixed analytic potential frame remains anchored at (0,0,0). */
+                            } else if(g_ss_ctx.has_anchor_bh) {
                                 /* Preserve BH-anchored x_com and v_com; refresh only a_com and m_other. */
                                 for(int d = 0; d < 3; d++) {
                                     a_com[d] = f_glob[7 + d] / m_core;
