@@ -3465,9 +3465,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 double glob_fs_rmax = 0.0;
                 MPI_Allreduce(loc_fs, glob_fs, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
                 MPI_Allreduce(&loc_fs_rmax, &glob_fs_rmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-                const int denom = std::min(glob_fs[2], (int)fs_cand.keys.size());
+                const int denom = std::max(glob_fs[2], (int)fs_cand.keys.size());
                 if(glob_fs[0] == (int)fs_cand.keys.size() && denom > 0 &&
-                   ((double)glob_fs[1] / (double)denom) >= 0.75 &&
+                   ((double)glob_fs[1] / (double)denom) >= 0.90 &&
                    glob_fs_rmax <= r_snap_lim) {
                     use_armed_face_cohort = true;
                     fs_snap_keys          = &fs_cand.keys;
@@ -4118,7 +4118,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     }
                 } catch(...) {ft_loc = 0;}
                 MPI_Allreduce(&ft_loc, &ft_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-                if(ft_all) {
+                const CfFaceTrackSlot &fs_cur = g_cf_face_slots[r];
+                const bool keep_bigger_armed =
+                    fs_cur.armed && fs_cur.ti_expire >= (int64_t)All.Ti_Current &&
+                    fs_cur.keys.size() > glob_keys_sorted.size() &&
+                    cf_key_overlap_frac(glob_keys_sorted, fs_cur.keys) >= 0.50;
+                if(ft_all && !keep_bigger_armed) {
                     const int b_exp_p = std::max(b_cut, glob_max_b);
                     const int64_t ti_pre_exp = std::min<int64_t>(
                         (int64_t)TIMEBASE, (int64_t)All.Ti_Current + 2LL * (1LL << b_exp_p));
