@@ -2897,10 +2897,12 @@ static double cf_compute_rms_diff_collective(const std::vector<MlCfMemberState> 
 {
     const double r_norm = std::max(1.0e-6, pm.r_cut);
     const double v_norm = std::max(1.0e-6, cf_compute_v_scale_collective(st_cmp, pm));
-    /* Combine robust per-particle L1 residuals (symmetric log-space for u and rho so isolated
-     * Mach-10 shocked cells do not explode linear L2) with exact global macroscopic integral
-     * checks (total thermal U and total kinetic K in the pocket frame). */
+    /* Combine robust per-member L1 residuals (symmetric log-space for u and rho), exact global
+     * macroscopic integral checks (total thermal U and total kinetic K in the pocket frame), AND
+     * a strict per-member global-max outlier tail guard so no single cell can silently blow up
+     * (rejects any member off by >= 0.50 r_cut in x, >= 1.50 v_norm in v, or >= e^1.60 (~5x) in u/rho). */
     double loc_s10[10] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double loc_mx4[4]  = {0.0, 0.0, 0.0, 0.0};
     const size_t n_cmp = std::min({st_cmp.size(), a_out.size(), b_out.size()});
     for(size_t k = 0; k < n_cmp; k++) {
         double dx = a_out[k].x1[0] - b_out[k].x1[0];
@@ -2910,9 +2912,13 @@ static double cf_compute_rms_diff_collective(const std::vector<MlCfMemberState> 
         const double dvx = a_out[k].v1[0] - b_out[k].v1[0];
         const double dvy = a_out[k].v1[1] - b_out[k].v1[1];
         const double dvz = a_out[k].v1[2] - b_out[k].v1[2];
-        loc_s10[0] += std::sqrt(dx*dx + dy*dy + dz*dz) / r_norm;
-        loc_s10[1] += std::sqrt(dvx*dvx + dvy*dvy + dvz*dvz) / v_norm;
+        const double kx = std::sqrt(dx*dx + dy*dy + dz*dz) / r_norm;
+        const double kv = std::sqrt(dvx*dvx + dvy*dvy + dvz*dvz) / v_norm;
+        loc_s10[0] += kx;
+        loc_s10[1] += kv;
         loc_s10[4] += 1.0;
+        if(kx > loc_mx4[0]) {loc_mx4[0] = kx;}
+        if(kv > loc_mx4[1]) {loc_mx4[1] = kv;}
         const double mk = std::max(0.0, st_cmp[k].mass);
         const double vax = a_out[k].v1[0] - pm.v_com[0], vay = a_out[k].v1[1] - pm.v_com[1], vaz = a_out[k].v1[2] - pm.v_com[2];
         const double vbx = b_out[k].v1[0] - pm.v_com[0], vby = b_out[k].v1[1] - pm.v_com[1], vbz = b_out[k].v1[2] - pm.v_com[2];
@@ -2929,10 +2935,14 @@ static double cf_compute_rms_diff_collective(const std::vector<MlCfMemberState> 
             loc_s10[5] += 1.0;
             loc_s10[8] += mk * ua;
             loc_s10[9] += mk * ub;
+            if(eu > loc_mx4[2]) {loc_mx4[2] = eu;}
+            if(er > loc_mx4[3]) {loc_mx4[3] = er;}
         }
     }
     double glob_s10[10] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double glob_mx4[4]  = {0.0, 0.0, 0.0, 0.0};
     MPI_Allreduce(loc_s10, glob_s10, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_mx4, glob_mx4,  4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     if(!(glob_s10[4] > 0.0)) {return 1.0;}
     const double ex = glob_s10[0] / glob_s10[4];
     const double ev = glob_s10[1] / glob_s10[4];
@@ -2940,7 +2950,13 @@ static double cf_compute_rms_diff_collective(const std::vector<MlCfMemberState> 
     const double er = (glob_s10[5] > 0.0) ? (glob_s10[3] / glob_s10[5]) : 0.0;
     const double eK = (glob_s10[7] > 1.0e-30) ? (std::fabs(glob_s10[6] - glob_s10[7]) / glob_s10[7]) : 0.0;
     const double eU = (glob_s10[9] > 1.0e-30) ? (std::fabs(glob_s10[8] - glob_s10[9]) / glob_s10[9]) : 0.0;
-    return std::max({ex, ev, eu, er, eK, eU});
+    const double e_tail = 0.20 * std::max({
+        glob_mx4[0] / 0.50,
+        glob_mx4[1] / 1.50,
+        glob_mx4[2] / 1.60,
+        glob_mx4[3] / 1.60
+    });
+    return std::max({ex, ev, eu, er, eK, eU, e_tail});
 }
 
 /* Invalidate any pending CoreFlow gas shadow window OR active calibration cohort whose tracked
@@ -4058,10 +4074,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(pm.G_const > 0.0) {
             while(b_cut > glob_min_in + 1) {
                 const double dt_chk = (double)(1LL << b_cut) * All.Timebase_interval;
-                /* Exact per-member worst-case kinematic displacement bound (verified against realized
-                 * proposal endpoints below so no single fast member can escape the certified sphere!). */
+                /* Per-member kinematic displacement bound with 1.5x mid-window excursion safety factor
+                 * (also checked against realized proposal endpoints below). */
                 const double dr_in_chk = std::min(0.65 * r_cut,
-                    glob_va_mem[0] * dt_chk + 0.5 * glob_va_mem[1] * dt_chk * dt_chk);
+                    1.5 * (glob_va_mem[0] * dt_chk + 0.5 * glob_va_mem[1] * dt_chk * dt_chk));
                 const double r_cert_dt = r_env_cert_open + dr_in_chk;
                 if(cf_certify_exterior_gravity_bound(pm.x_com, pm.v_com, pm.a_com, r_cert_dt,
                                                      (long long)glob_keys_sorted.size(), glob_m[0],
@@ -4477,9 +4493,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 MPI_Allreduce(&hm_loc, &hm_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
                 end_hmax_hit = (hm_any != 0);
             }
-            /* Verify exact realized per-member displacement & radius against certified exterior-gravity
-             * sphere; if any single member moved past dr_in_certified, re-certify at the exact realized
-             * envelope (guaranteeing zero fast-outlier escape!). */
+            /* Check realized per-member endpoint displacement & radius against certified exterior-gravity
+             * sphere; if any member's endpoint exceeds dr_in_certified, re-certify with 1.5x safety pad. */
             if(ok_try && !end_hmax_hit && pm.G_const > 0.0) {
                 const double dxc_t[3] = {
                     pm.v_com[0] * dt_try + 0.5 * pm.a_com[0] * dt_try * dt_try,
@@ -4502,7 +4517,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 MPI_Allreduce(loc_real, glob_real, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
                 if(glob_real[0] > dr_in_certified * (1.0 + 1.0e-6) ||
                    glob_real[1] > r_cert_certified * (1.0 + 1.0e-6)) {
-                    const double r_cert_real = std::max(r_env_cert_open, 1.01 * glob_real[1]) + glob_real[0];
+                    const double dr_real_pad = std::min(0.65 * r_cut, 1.5 * glob_real[0]);
+                    const double r_cert_real = std::max(r_env_cert_open, 1.01 * glob_real[1]) + dr_real_pad;
                     if(cf_certify_exterior_gravity_bound(pm.x_com, pm.v_com, pm.a_com, r_cert_real,
                                                          (long long)glob_keys_sorted.size(), glob_m[0],
                                                          pm.G_const, dt_try, v_char_open,
@@ -4512,7 +4528,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                                          use_armed_face_cohort ? nullptr : seed_x,
                                                          use_armed_face_cohort ? 0.0 : r_cut,
                                                          use_armed_face_cohort ? &glob_keys_sorted : nullptr,
-                                                         glob_real[0]) != CF_EXT_GRAV_OK) {
+                                                         dr_real_pad) != CF_EXT_GRAV_OK) {
                         end_hmax_hit = true;
                     }
                 }

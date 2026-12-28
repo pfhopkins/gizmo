@@ -520,6 +520,7 @@ struct MlSsLiveCtx
     uint64_t                 nn_async_tor1_dtok      = 0ULL;
     uint64_t                 nn_async_th0_tgen       = 0ULL;
     uint64_t                 nn_async_th0_dtok       = 0ULL;
+    int                      nn_async_th0_ok         = 0;
     uint64_t                 nn_async_sec0_tgen      = 0ULL;
     uint64_t                 nn_async_sec0_dtok      = 0ULL;
     uint64_t                 nn_async_sec1_tgen      = 0ULL;
@@ -2100,8 +2101,10 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             sh.phi_offset[s] = lease.host_aux[40 + s];
         }
 
-        /* Hard gate BEFORE any async copies/launches: NEVER admit gas when gas bundle is unavailable! */
-        if(c->window_has_gas && (!c->gas_pot_valid || !c->nn_has_gas_published || !c->thermo_published)) {
+        /* Hard gate BEFORE any async copies/launches: NEVER admit gas when gas orbital bundle is unavailable!
+         * Note: ss_mp_thermo_3d (c->thermo_published) is optional; when unavailable, has_th stays false
+         * below and every gas cell uses its exact classical non-barotropic rate gas_lam_loc[g]. */
+        if(c->window_has_gas && (!c->gas_pot_valid || !c->nn_has_gas_published)) {
             release_companions();
             rep.valid = 0;
             rep.veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;
@@ -4657,9 +4660,8 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
             const double inv_lam_scale = 1.0 / lam_scale;
             const double lam = ss_select_gas_hydro_rate(u0, dtu_nb_t, g_ss_ctx.open_dt_phys, dt_nat_i);
             const double lam_norm = lam * inv_lam_scale;
-            /* Exclude hard-clamped shock-spike cells (|lam_norm| >= 0.70) from smooth background
-             * conditional-mean regression so saturated shock outliers do not distort the tail gate. */
-            if(!std::isfinite(lam_norm) || fabs(lam_norm) >= 0.70) {continue;}
+            /* Keep training & holdout domain 100% identical to deployment domain (all finite cells in [-1, 1]). */
+            if(!std::isfinite(lam_norm)) {continue;}
             loc_s.push_back(std::max(-3.0, std::min(1.0, log(r / std::max(r_cut, 1.0e-6)))));
             loc_s.push_back(std::max(-2.0, std::min(2.0, vr / g_ss_ctx.open_v_circ_ref)));
             loc_s.push_back(std::max(-1.0, std::min(1.0, dz / r)));
@@ -4722,15 +4724,10 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
             mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
             for(int d = 0; d < 4; d++) {mm.in_min[d] = -4.0; mm.in_max[d] = 4.0;}
             if(n_sam < 32) {
-                const uint64_t tok = ml_engine_alloc_request_token();
-                std::vector<double> zpar(op_th.arch.n_params, 0.0);
-                if(!ml_engine_stage_publish_candidate(g_ss_op_thermo, 0, tok, pgen, topo_epoch,
-                                                      mm, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
-                    st_ok = 0;
-                } else {
-                    need_pub_zero = 1;
-                    th_tgen = pgen + 1ULL;
-                }
+                /* Too few gas samples for neural thermo fit: leave thermo unpublished so has_th stays
+                 * false and every gas cell uses its exact classical non-barotropic rate gas_lam_loc[g]. */
+                th_tgen = 0ULL;
+                th_dtok = 0ULL;
             } else {
                 const int n_take = std::min(n_sam, ML_SS_ASYNC_SAMPLE_CAP);
                 std::vector<double> recs;
@@ -4773,6 +4770,7 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
     if(n_imm_out) {*n_imm_out = need_pub_zero;}
     g_ss_ctx.nn_async_th0_tgen = th_tgen;
     g_ss_ctx.nn_async_th0_dtok = th_dtok;
+    g_ss_ctx.nn_async_th0_ok   = 0;
     return true;
 }
 
@@ -5609,7 +5607,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
     }
     if(g_ss_ctx.nn_published) {
         if(!g_ss_ctx.has_gas_core) {return true;}
-        if(g_ss_ctx.nn_has_gas_published && g_ss_ctx.gas_pot_valid && g_ss_ctx.thermo_published) {
+        if(g_ss_ctx.nn_has_gas_published && g_ss_ctx.gas_pot_valid) {
             if(g_ss_ctx.mp_gas_state.gas_disk_vert) {
                 const double *ctr_f = (g_ss_ctx.pot_kind == 0 && g_ss_ctx.has_anchor_bh)
                                     ? g_ss_ctx.open_anchor_pos0 : g_ss_ctx.open_x_com;
@@ -5737,7 +5735,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         if(!ml_engine_set_slot_owner(g_ss_op_torus, 0, 0)) {stage1_ok = 0;}
         g_ss_ctx.nn_async_tor0_tgen = 0ULL; g_ss_ctx.nn_async_tor0_dtok = 0ULL;
         g_ss_ctx.nn_async_tor1_tgen = 0ULL; g_ss_ctx.nn_async_tor1_dtok = 0ULL;
-        g_ss_ctx.nn_async_th0_tgen  = 0ULL; g_ss_ctx.nn_async_th0_dtok  = 0ULL;
+        g_ss_ctx.nn_async_th0_tgen  = 0ULL; g_ss_ctx.nn_async_th0_dtok  = 0ULL; g_ss_ctx.nn_async_th0_ok = 0;
         g_ss_ctx.nn_async_sec0_tgen = 0ULL; g_ss_ctx.nn_async_sec0_dtok = 0ULL;
         g_ss_ctx.nn_async_sec1_tgen = 0ULL; g_ss_ctx.nn_async_sec1_dtok = 0ULL;
         g_ss_ctx.nn_async_ref_pa.clear();
@@ -6177,26 +6175,30 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                 int z_ok = 1;
                 uint64_t z_tgen = 0ULL;
                 if(ThisTask == 0) {
-                    const uint64_t pgen = ss_prev_gen(op_id, slot_id);
-                    const uint64_t tok  = ml_engine_alloc_request_token();
-                    MlModelMeta mm{};
-                    mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = ood_max;
-                    mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
-                    for(int d = 0; d < in_dim; d++) {mm.in_min[d] = in_lo; mm.in_max[d] = in_hi;}
-                    std::vector<double> zpar(op_z.arch.n_params, 0.0);
-                    double zaux[ML_SS_USER_AUX_COUNT] = {0.0};
-                    if(!ml_engine_stage_publish_candidate(op_id, slot_id, tok, pgen, topo_epoch,
-                                                          mm, with_aux ? zaux : nullptr, zpar.data(),
-                                                          nullptr, nullptr, 0u, 1u)) {
+                    try {
+                        const uint64_t pgen = ss_prev_gen(op_id, slot_id);
+                        const uint64_t tok  = ml_engine_alloc_request_token();
+                        MlModelMeta mm{};
+                        mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = ood_max;
+                        mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
+                        for(int d = 0; d < in_dim; d++) {mm.in_min[d] = in_lo; mm.in_max[d] = in_hi;}
+                        std::vector<double> zpar(op_z.arch.n_params, 0.0);
+                        double zaux[ML_SS_USER_AUX_COUNT] = {0.0};
+                        if(!ml_engine_stage_publish_candidate(op_id, slot_id, tok, pgen, topo_epoch,
+                                                              mm, with_aux ? zaux : nullptr, zpar.data(),
+                                                              nullptr, nullptr, 0u, 1u)) {
+                            z_ok = 0;
+                        } else {
+                            z_tgen = pgen + 1ULL;
+                        }
+                    } catch(...) {
                         z_ok = 0;
-                    } else {
-                        z_tgen = pgen + 1ULL;
                     }
                 }
                 int z_all = 0;
                 MPI_Allreduce(&z_ok, &z_all, 1, MPI_INT, MPI_LAND, comm);
                 MPI_Bcast(&z_tgen, 1, MPI_UINT64_T, 0, comm);
-                if(z_all && ml_engine_collective_publish(comm, topo_epoch) >= 0) {
+                if(z_all && ml_engine_collective_publish(comm, topo_epoch) >= 1) {
                     tgen_ref = z_tgen;
                     dtok_ref = 0ULL;
                     return true;
@@ -6215,17 +6217,19 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                     s1_ready = 0; s1_failed = 1;
                 }
             }
-            /* ss_mp_thermo_3d is non-blocking: on noisy shock snapshots where raw per-cell
-             * scatter exceeds the holdout gate, zero-publish slot 0 (safe zero-residual
-             * fallback) so the orbital bundle is never starved. */
-            const int th_st = ss_dag_slot_progress_collective(
-                comm, g_ss_op_thermo, 0, 0, g_ss_ctx.nn_async_th0_tgen, req_tok, g_ss_ctx.nn_async_th0_dtok);
-            if(th_st == 0) {
-                s1_ready = 0;
-            } else if(th_st < 0) {
-                if(!zero_pub_slot(g_ss_op_thermo, 0, 4, -4.0, 4.0, 8.0, false,
-                                  g_ss_ctx.nn_async_th0_tgen, g_ss_ctx.nn_async_th0_dtok)) {
-                    s1_ready = 0; s1_failed = 1;
+            /* ss_mp_thermo_3d is optional: if noisy shocks fail the holdout gate, NEVER zero-publish
+             * (which would erase non-barotropic heating!). Leave nn_async_th0_ok = 0 so has_th stays
+             * false and gas cells use their exact classical per-cell rate gas_lam_loc[g]. */
+            if(g_ss_ctx.nn_async_th0_dtok != 0ULL) {
+                const int th_st = ss_dag_slot_progress_collective(
+                    comm, g_ss_op_thermo, 0, 0, g_ss_ctx.nn_async_th0_tgen, req_tok, g_ss_ctx.nn_async_th0_dtok);
+                if(th_st == 0) {
+                    s1_ready = 0;
+                } else if(th_st < 0) {
+                    g_ss_ctx.nn_async_th0_ok   = 0;
+                    g_ss_ctx.nn_async_th0_dtok = 0ULL;
+                } else {
+                    g_ss_ctx.nn_async_th0_ok = 1;
                 }
             }
 #if defined(COOLING) && !defined(RADTRANSFER)
@@ -6588,24 +6592,28 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                 int z_ok = 1;
                 uint64_t z_tgen = 0ULL;
                 if(ThisTask == 0) {
-                    const uint64_t pgen = ss_prev_gen(g_ss_op_secular, 1);
-                    const uint64_t tok  = ml_engine_alloc_request_token();
-                    MlModelMeta mmg{};
-                    mmg.valid = 1; mmg.phi_scale = 1.0; mmg.ood_max_norm = 6.0;
-                    mmg.topology_epoch = topo_epoch; mmg.ti_ref = req_tok;
-                    for(int d = 0; d < 8; d++) {mmg.in_min[d] = -1.5; mmg.in_max[d] = 1.5;}
-                    std::vector<double> zpar(op_sg.arch.n_params, 0.0);
-                    if(!ml_engine_stage_publish_candidate(g_ss_op_secular, 1, tok, pgen, topo_epoch,
-                                                          mmg, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
+                    try {
+                        const uint64_t pgen = ss_prev_gen(g_ss_op_secular, 1);
+                        const uint64_t tok  = ml_engine_alloc_request_token();
+                        MlModelMeta mmg{};
+                        mmg.valid = 1; mmg.phi_scale = 1.0; mmg.ood_max_norm = 6.0;
+                        mmg.topology_epoch = topo_epoch; mmg.ti_ref = req_tok;
+                        for(int d = 0; d < 8; d++) {mmg.in_min[d] = -1.5; mmg.in_max[d] = 1.5;}
+                        std::vector<double> zpar(op_sg.arch.n_params, 0.0);
+                        if(!ml_engine_stage_publish_candidate(g_ss_op_secular, 1, tok, pgen, topo_epoch,
+                                                              mmg, nullptr, zpar.data(), nullptr, nullptr, 0u, 1u)) {
+                            z_ok = 0;
+                        } else {
+                            z_tgen = pgen + 1ULL;
+                        }
+                    } catch(...) {
                         z_ok = 0;
-                    } else {
-                        z_tgen = pgen + 1ULL;
                     }
                 }
                 int z_all = 0;
                 MPI_Allreduce(&z_ok, &z_all, 1, MPI_INT, MPI_LAND, comm);
                 MPI_Bcast(&z_tgen, 1, MPI_UINT64_T, 0, comm);
-                if(z_all && ml_engine_collective_publish(comm, topo_epoch) >= 0) {
+                if(z_all && ml_engine_collective_publish(comm, topo_epoch) >= 1) {
                     g_ss_ctx.nn_async_sec1_tgen = z_tgen;
                     g_ss_ctx.nn_async_sec1_dtok = 0ULL;
                 } else {
@@ -6719,7 +6727,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             g_ss_ctx.open_gas_sp          = g_ss_ctx.nn_async_open_gas_sp;
             g_ss_ctx.mp_gas_state         = g_ss_ctx.nn_async_mp_gas_state;
             g_ss_ctx.gas_pot_valid        = g_ss_ctx.nn_async_gas_pot_valid;
-            g_ss_ctx.thermo_published     = 1;
+            g_ss_ctx.thermo_published     = g_ss_ctx.nn_async_th0_ok ? 1 : 0;
             g_ss_ctx.nn_has_gas_published = 1;
             if(g_ss_ctx.mp_gas_state.gas_disk_vert) {
                 const double *ctr_f = (g_ss_ctx.pot_kind == 0 && g_ss_ctx.has_anchor_bh)
