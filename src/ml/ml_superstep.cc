@@ -8404,9 +8404,11 @@ bool ml_superstep_should_vote_this_step(void)
         long long n_deep = 0LL, est_skip = 0LL;
         uint64_t sig = 0ULL;
         ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
-        if(All.NumCurrentTiStep == 0 && All.TotNumPart > 2000000LL) {
-            /* Defer discovery on Step 0 of >2M-particle runs until Step 1 populates the adaptive
-             * timebin hierarchy (preserves Step-0 opening on <=2M runs such as 544k hero_cusp_halo). */
+        if((All.NumCurrentTiStep == 0 || All.Ti_Current == 0) && All.TotNumPart > 2000000LL) {
+            /* Defer discovery while Ti_Current == 0 (including Step-0 and startup dt=0 sync passes)
+             * on >2M-particle runs so timestep.cc stays on GPU in-place until the first real step
+             * populates the adaptive timebin hierarchy (preserves Step-0 opening on <=2M runs such as
+             * 544k hero_cusp_halo). */
             g_ss_ctx.stat_gate_closed_steps++;
             return false;
         }

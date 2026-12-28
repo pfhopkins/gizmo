@@ -3210,20 +3210,20 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
 {
     (void)n_active;
     if(!ml_op_cooling_standalone_enabled()) {return;}
-    /* Collectively reduce OOD counts and 12th-step native audit error sums across all ranks. */
-    long long loc_io[3] = {g_rtchem_ctx.prev_loc_tot, g_rtchem_ctx.prev_loc_ood, g_rtchem_ctx.audit_nev_loc};
-    long long glob_io[3] = {0, 0, 0};
-    double loc_se = g_rtchem_ctx.audit_se_loc, glob_se = 0.0;
-    g_rtchem_ctx.prev_loc_tot  = 0;
-    g_rtchem_ctx.prev_loc_ood  = 0;
-    g_rtchem_ctx.audit_nev_loc = 0LL;
-    g_rtchem_ctx.audit_se_loc  = 0.0;
-    MPI_Allreduce(loc_io, glob_io, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&loc_se, &glob_se, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-
     if(g_rtchem_ctx.cooldown_steps > 0) {g_rtchem_ctx.cooldown_steps--;}
 
     if(g_rtchem_ctx.published) {
+        /* Collectively reduce OOD counts and 12th-step native audit error sums ONLY when
+         * published (synchronized across all ranks; counters are identically 0 otherwise). */
+        long long loc_io[3] = {g_rtchem_ctx.prev_loc_tot, g_rtchem_ctx.prev_loc_ood, g_rtchem_ctx.audit_nev_loc};
+        long long glob_io[3] = {0, 0, 0};
+        double loc_se = g_rtchem_ctx.audit_se_loc, glob_se = 0.0;
+        g_rtchem_ctx.prev_loc_tot  = 0;
+        g_rtchem_ctx.prev_loc_ood  = 0;
+        g_rtchem_ctx.audit_nev_loc = 0LL;
+        g_rtchem_ctx.audit_se_loc  = 0.0;
+        MPI_Allreduce(loc_io, glob_io, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_se, &glob_se, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         int n_comp = 1;
 #ifdef RT_CHEM_PHOTOION_HE
         n_comp = 3;
@@ -3244,6 +3244,9 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
     }
 
     if(g_rtchem_ctx.pending_dag) {
+        /* Poll async Engine 1 DAG completion every 16 steps (All.NumCurrentTiStep is collective)
+         * so tiny-step runs never incur per-step MPI_Bcast overhead while training runs on idle GPU. */
+        if((All.NumCurrentTiStep & 15) != 0) {return;}
         int state = 0; /* 0=pending, 1=published, -1=failed */
         if(ThisTask == 0 && g_rtchem_ctx.op_id >= 0) {
             MlDagSlotStatus st{};
