@@ -1036,6 +1036,7 @@ extern "C" int gradients_dev_pool_trim_if_idle(void)
 
 extern "C" void gradients_dev_pool_release_all(void)
 {
+    hydro_gradient_corridor_release_gate();
     g_grad_dev_pool.in_use = 0;
     if(g_grad_dev_pool.d_passer || g_grad_dev_pool.d_in || g_grad_dev_pool.d_out
 #ifdef MHD_CONSTRAINED_GRADIENT
@@ -1054,15 +1055,50 @@ extern "C" void gradients_dev_pool_release_all(void)
 struct GradDevPoolLease {
     bool held = false;
     GradDevPoolLease() = default;
-    ~GradDevPoolLease() {
+    void release() {
         if(held) {
-            g_grad_dev_pool.in_use--;
+            if(g_grad_dev_pool.in_use > 0) {g_grad_dev_pool.in_use--;}
             held = false;
         }
+    }
+    void take_from(GradDevPoolLease &other) {
+        if(&other == this) {return;}
+        release();
+        held = other.held;
+        other.held = false;
+    }
+    ~GradDevPoolLease() {
+        release();
     }
     GradDevPoolLease(const GradDevPoolLease &) = delete;
     GradDevPoolLease &operator=(const GradDevPoolLease &) = delete;
 };
+
+struct CorridorGradGateState {
+    bool valid = false;
+    bool in_place = false;
+    const nlr_external_csr *csr = nullptr;
+    int n_act = 0;
+    int gate_out[5] = {};
+    unsigned long long pool_epoch = 0;
+    uint64_t layout_gen = 0;
+    int64_t step = -1;
+    integertime ti = -1;
+    GradDevPoolLease lease;
+};
+static CorridorGradGateState g_corridor_grad_gate;
+
+void hydro_gradient_corridor_release_gate(void)
+{
+    g_corridor_grad_gate.valid = false;
+    g_corridor_grad_gate.csr = nullptr;
+    g_corridor_grad_gate.n_act = 0;
+    g_corridor_grad_gate.pool_epoch = 0;
+    g_corridor_grad_gate.layout_gen = 0;
+    g_corridor_grad_gate.step = -1;
+    g_corridor_grad_gate.ti = -1;
+    g_corridor_grad_gate.lease.release();
+}
 
 static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est, GradDevPoolLease &lease)
 {
@@ -1640,6 +1676,12 @@ void GradientsIterSpec::apply_active_writeback_device(const neighbor_loop_args& 
 
 extern "C" int  gradients_dev_pool_trim_if_idle(void) { return 0; }
 extern "C" void gradients_dev_pool_release_all(void) {}
+bool hydro_gradient_corridor_preflight(int gate_in[5]) { (void)gate_in; return false; }
+void hydro_gradient_corridor_publish_gate(const int gate_out[5], unsigned long long pool_epoch)
+{
+    (void)gate_out; (void)pool_epoch;
+}
+void hydro_gradient_corridor_release_gate(void) {}
 
 #endif /* GIZMO_GRADIENTS_GPU_PIPELINE */
 
@@ -3163,6 +3205,99 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 #endif
     }
 }
+static void grad_compute_local_gate(bool corridor_built_csr,
+                                    bool &in_place_out,
+                                    const nlr_external_csr *&corridor_csr_init_out,
+                                    int &n_act_out,
+                                    GradDevPoolLease &lease,
+                                    int gate_in[5])
+{
+    const bool in_place = (gizmo_particle_storage_device_reads_in_place() != 0);
+    const nlr_external_csr *corridor_csr_init = corridor_built_csr
+        ? nlr_corridor_compat_csr(!in_place, NlrCorridorReadSite::GradientInit) : nullptr;
+    const int n_act = (corridor_csr_init != nullptr) ? corridor_csr_init->num_active : 0;
+    int local_ready = (corridor_built_csr && corridor_csr_init != nullptr) ? 1 : 0;
+    /* On coherent CPU+GPU machines (GH200/GB200) running in host system-memory (ATS) mode,
+     * device gradient kernels would read/write host-resident P[]/CellP[] across NVLink-C2C
+     * from multiple ranks per GPU; keep those calls on local host OpenMP threads. */
+    if(gizmo_gpu_memory_is_host_coherent() && !gizmo_particle_storage_is_device_resident()) {
+        local_ready = 0;
+    }
+#ifdef EOS_ELASTIC
+    if(!in_place) { local_ready = 0; }
+#endif
+    bool staging_ok = in_place;
+    if(local_ready && n_act > 0 && !in_place) {
+        void *s0 = nullptr, *s1 = nullptr;
+        size_t sb = 0;
+        staging_ok = (gizmo_gpu_copy_staging_get_slots(&s0, &s1, &sb) != 0
+                      && sb >= sizeof(GradCompactIn) && sb >= sizeof(GradCompactOut));
+    }
+    if(local_ready && n_act > 0) {
+        const size_t d_accums_est = (size_t)n_act * sizeof(struct GasGraddata_out_);
+        if(!staging_ok || !grad_dev_pool_acquire(n_act, in_place, d_accums_est, lease)) {
+            local_ready = 0;
+        }
+    }
+    const bool resident_csr = in_place && !gizmo_gpu_memory_is_host_coherent()
+        && (n_act == 0 || (corridor_csr_init && corridor_csr_init->device
+            && corridor_csr_init->device->d_active
+            && corridor_csr_init->device->num_active == n_act
+            && corridor_csr_init->layout.generation == particle_arena::layout_stamp().generation));
+    /* Ordered device rows let admitted small batches update the host walk shadow
+     * from device indices. Empty ranks join the same readiness vote. */
+    const bool ordered_device_rows = resident_csr && (n_act == 0
+        || (corridor_csr_init->row_order != 0
+            && corridor_csr_init->device_active_indices == corridor_csr_init->device->d_active));
+    const int row_readiness = ordered_device_rows ? 2 : (resident_csr ? 1 : 0);
+    const int local_no_stop = (gizmo_controlled_stop_local_reason() == NULL) ? 1 : 0;
+#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
+    const bool local_csr_small_ok = grad_csr_small_ok(corridor_csr_init, n_act)
+        && (n_act == 0
+            || (g_grad_dev_pool.d_small_in != nullptr
+                && g_grad_dev_pool.d_small_out != nullptr
+                && g_grad_dev_pool.cap_small_in >= (size_t)n_act * sizeof(GradientsSpec::ActiveData)
+                && g_grad_dev_pool.cap_small_out >= (size_t)n_act * sizeof(struct GasGraddata_out_)));
+    const int local_small_fused = (in_place && ordered_device_rows && local_no_stop
+        && gizmo_sym_all_active_gas_eligible
+        && n_act < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS && local_csr_small_ok) ? 1 : 0;
+#else
+    const int local_small_fused = 0;
+#endif
+    in_place_out = in_place;
+    corridor_csr_init_out = corridor_csr_init;
+    n_act_out = n_act;
+    gate_in[0] = local_ready;
+    gate_in[1] = -n_act;
+    gate_in[2] = row_readiness;
+    gate_in[3] = local_no_stop;
+    gate_in[4] = local_small_fused;
+}
+
+bool hydro_gradient_corridor_preflight(int gate_in[5])
+{
+    hydro_gradient_corridor_release_gate();
+    if(gizmo_gpu_default_space_is_host()) {return false;}
+    const bool corridor_built_csr = (gizmo_hydro_corridor_external_csr(false) != nullptr);
+    grad_compute_local_gate(corridor_built_csr,
+                            g_corridor_grad_gate.in_place,
+                            g_corridor_grad_gate.csr,
+                            g_corridor_grad_gate.n_act,
+                            g_corridor_grad_gate.lease,
+                            gate_in);
+    return true;
+}
+
+void hydro_gradient_corridor_publish_gate(const int gate_out[5], unsigned long long pool_epoch)
+{
+    for(int k = 0; k < 5; ++k) {g_corridor_grad_gate.gate_out[k] = gate_out[k];}
+    g_corridor_grad_gate.pool_epoch = pool_epoch;
+    g_corridor_grad_gate.layout_gen = particle_arena::layout_stamp().generation;
+    g_corridor_grad_gate.step       = All.NumCurrentTiStep;
+    g_corridor_grad_gate.ti         = All.Ti_Current;
+    g_corridor_grad_gate.valid      = true;
+}
+
 #endif /* GIZMO_GRADIENTS_GPU_PIPELINE */
 
 void hydro_gradient_calc(void)
@@ -3277,63 +3412,46 @@ void hydro_gradient_calc(void)
        && gizmo_sym_any_active_global
        && !gizmo_gpu_default_space_is_host()
        && !gizmo_hydro_corridor_mg_step()) {
-        const bool in_place = (gizmo_particle_storage_device_reads_in_place() != 0);
-        const nlr_external_csr *corridor_csr_init = corridor_built_csr
-            ? nlr_corridor_compat_csr(!in_place, NlrCorridorReadSite::GradientInit) : nullptr;
-        const int n_act = (corridor_csr_init != nullptr) ? corridor_csr_init->num_active : 0;
-        int local_ready = (corridor_built_csr && corridor_csr_init != nullptr) ? 1 : 0;
-        /* On coherent CPU+GPU machines (GH200/GB200) running in host system-memory (ATS) mode,
-         * device gradient kernels would read/write host-resident P[]/CellP[] across NVLink-C2C
-         * from multiple ranks per GPU; keep those calls on local host OpenMP threads. */
-        if(gizmo_gpu_memory_is_host_coherent() && !gizmo_particle_storage_is_device_resident()) {
-            local_ready = 0;
-        }
-#ifdef EOS_ELASTIC
-        if(!in_place) { local_ready = 0; }
-#endif
-        bool staging_ok = in_place;
-        if(local_ready && n_act > 0 && !in_place) {
-            void *s0 = nullptr, *s1 = nullptr;
-            size_t sb = 0;
-            staging_ok = (gizmo_gpu_copy_staging_get_slots(&s0, &s1, &sb) != 0
-                          && sb >= sizeof(GradCompactIn) && sb >= sizeof(GradCompactOut));
-        }
+        bool in_place = false;
+        const nlr_external_csr *corridor_csr_init = nullptr;
+        int n_act = 0;
         GradDevPoolLease lease;
-        if(local_ready && n_act > 0) {
-            const size_t d_accums_est = (size_t)n_act * sizeof(struct GasGraddata_out_);
-            if(!staging_ok || !grad_dev_pool_acquire(n_act, in_place, d_accums_est, lease)) {
-                local_ready = 0;
+        int gate_out[5] = {};
+        /* Gate-consumption choice depends strictly on the collective g_corridor_grad_gate.valid
+         * flag published iff corridor_plan_build_for_corridor() succeeded on every rank (never
+         * branch MPI sequence on a local stamp mismatch). Verify local stamps fail-loudly. */
+        const bool use_fused_gate = g_corridor_grad_gate.valid;
+        if(use_fused_gate) {
+            in_place = g_corridor_grad_gate.in_place;
+            corridor_csr_init = g_corridor_grad_gate.csr;
+            n_act = g_corridor_grad_gate.n_act;
+            const unsigned long long stamped_epoch = g_corridor_grad_gate.pool_epoch;
+            const uint64_t stamped_layout = g_corridor_grad_gate.layout_gen;
+            const int64_t stamped_step = g_corridor_grad_gate.step;
+            const integertime stamped_ti = g_corridor_grad_gate.ti;
+            lease.take_from(g_corridor_grad_gate.lease);
+            for(int k = 0; k < 5; ++k) {gate_out[k] = g_corridor_grad_gate.gate_out[k];}
+            g_corridor_grad_gate.valid = false;
+            g_corridor_grad_gate.csr = nullptr;
+            g_corridor_grad_gate.n_act = 0;
+            const nlr_external_csr *live_csr = corridor_built_csr
+                ? nlr_corridor_compat_csr(!in_place, NlrCorridorReadSite::GradientInit) : nullptr;
+            if(!corridor_built_csr || live_csr != corridor_csr_init
+               || stamped_step != All.NumCurrentTiStep || stamped_ti != All.Ti_Current
+               || stamped_epoch != gizmo_hydro_corridor_pool_epoch()
+               || stamped_layout != particle_arena::layout_stamp().generation) {
+                gizmo_fatal_hard_exit_reviewed(7315,
+                    "hydro_gradient_calc: fused corridor gate stamp mismatch",
+                    __FILE__, __LINE__, __FUNCTION__);
             }
-        }
-        const bool resident_csr = in_place && !gizmo_gpu_memory_is_host_coherent()
-            && (n_act == 0 || (corridor_csr_init && corridor_csr_init->device
-                && corridor_csr_init->device->d_active
-                && corridor_csr_init->device->num_active == n_act
-                && corridor_csr_init->layout.generation == particle_arena::layout_stamp().generation));
-        /* Ordered device rows let admitted small batches update the host walk shadow
-         * from device indices. Empty ranks join the same readiness vote. */
-        const bool ordered_device_rows = resident_csr && (n_act == 0
-            || (corridor_csr_init->row_order != 0
-                && corridor_csr_init->device_active_indices == corridor_csr_init->device->d_active));
-        const int row_readiness = ordered_device_rows ? 2 : (resident_csr ? 1 : 0);
-        const int local_no_stop = (gizmo_controlled_stop_local_reason() == NULL) ? 1 : 0;
-#if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
-        const bool local_csr_small_ok = grad_csr_small_ok(corridor_csr_init, n_act)
-            && (n_act == 0
-                || (g_grad_dev_pool.d_small_in != nullptr
-                    && g_grad_dev_pool.d_small_out != nullptr
-                    && g_grad_dev_pool.cap_small_in >= (size_t)n_act * sizeof(GradientsSpec::ActiveData)
-                    && g_grad_dev_pool.cap_small_out >= (size_t)n_act * sizeof(struct GasGraddata_out_)));
-        const int local_small_fused = (in_place && ordered_device_rows && local_no_stop
-            && gizmo_sym_all_active_gas_eligible
-            && n_act < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS && local_csr_small_ok) ? 1 : 0;
-#else
-        const int local_small_fused = 0;
-#endif
-        int gate_in[5]  = { local_ready, -n_act, row_readiness, local_no_stop, local_small_fused };
-        int gate_out[5] = { local_ready, -n_act, row_readiness, local_no_stop, local_small_fused };
-        if(NTask > 1) {
-            MPI_Allreduce(gate_in, gate_out, 5, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        } else {
+            hydro_gradient_corridor_release_gate();
+            int gate_in[5] = {};
+            grad_compute_local_gate(corridor_built_csr, in_place, corridor_csr_init, n_act, lease, gate_in);
+            for(int k = 0; k < 5; ++k) {gate_out[k] = gate_in[k];}
+            if(NTask > 1) {
+                MPI_Allreduce(gate_in, gate_out, 5, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            }
         }
         const int all_ready = gate_out[0];
         const int max_n_act = -gate_out[1];

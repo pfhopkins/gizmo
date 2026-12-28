@@ -254,6 +254,14 @@ int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
 /* Byte size of pre_hydro_force_ghost_payload (0 when compact pre-hydro refresh is disabled). */
 size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
 
+/* Fused corridor-begin / gradient-entry readiness vote handoff.
+ * Implemented in hydro/gradients_loop.cc so ghost_corridor_plan_build() can carry
+ * hydro_gradient_calc()'s 5-int collective readiness vote in its existing MPI_Allreduce
+ * when no intervening corridor phase runs before gradients. */
+bool hydro_gradient_corridor_preflight(int gate_in[5]);
+void hydro_gradient_corridor_publish_gate(const int gate_out[5], unsigned long long pool_epoch);
+void hydro_gradient_corridor_release_gate(void);
+
 #if !defined(HYDRO_SPH) && \
     !defined(HYDRO_VOLUME_CORRECTIONS) && \
     !defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && \

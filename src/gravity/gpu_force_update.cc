@@ -166,6 +166,9 @@ static DomainHmaxPacked *g_hmax_tiny_records = nullptr;
 static DomainHmaxPacked *g_hmax_tiny_receipt = nullptr;
 static int g_hmax_tiny_count = 0;
 static bool g_hmax_tiny_ready = false;
+static int g_hmax_dev_packed_count = 0;
+static bool g_hmax_dev_packed_ready = false;
+static bool top_bounds_ensure_pin(size_t bytes);
 
 
 static char *g_top_bounds_dev = nullptr;
@@ -3076,6 +3079,8 @@ extern "C" void gpu_force_update_hmax_scratch_release(void)
     }
     g_hmax_tiny_count = 0;
     g_hmax_tiny_ready = false;
+    g_hmax_dev_packed_count = 0;
+    g_hmax_dev_packed_ready = false;
 
     if(g_hmax_domain_list_pin) {gizmo_gpu_free_pinned_host(g_hmax_domain_list_pin); g_hmax_domain_list_pin = nullptr;}
     if(g_hmax_reach_flags_pin) {gizmo_gpu_free_pinned_host(g_hmax_reach_flags_pin); g_hmax_reach_flags_pin = nullptr;}
@@ -3109,6 +3114,8 @@ extern "C" void gpu_force_update_hmax_release(void)
     DomainList = NULL;
     g_hmax_tiny_count = 0;
     g_hmax_tiny_ready = false;
+    g_hmax_dev_packed_count = 0;
+    g_hmax_dev_packed_ready = false;
     g_hmax_domain_list_dev_active = nullptr;
     g_hmax_domain_list_dev_count = 0;
     g_hmax_dev_mode_active = false;
@@ -3612,7 +3619,8 @@ hmax_tiny_pack_one(int k, const int *dlist, int base, int top_count,
     const int node = dlist[k], off = node - base;
     DomainHmaxPacked record = {};
     record.node = node;
-    record.reach_map_stale = reach_stamps && off < top_count && Kokkos::atomic_load(reach_stamps + off) == reach_stamp;
+    if(off < 0 || off >= top_count) {packed[k] = record; return;}
+    record.reach_map_stale = reach_stamps && Kokkos::atomic_load(reach_stamps + off) == reach_stamp;
     record.hmax = tree.hmax[off];
     record.divVmax = tree.divVmax[off];
     for(int t = 0; t < 6; ++t) {record.hmax_per_type[t] = tree.hmax_per_type[size_t(off) * 6 + t];}
@@ -3624,6 +3632,8 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
     hmax_tested_reach = false;
     g_hmax_tiny_count = 0;
     g_hmax_tiny_ready = false;
+    g_hmax_dev_packed_count = 0;
+    g_hmax_dev_packed_ready = false;
     g_hmax_dev_mode_active = false;
     g_hmax_domain_list_dev_active = nullptr;
     g_hmax_domain_list_dev_count = 0;
@@ -3706,6 +3716,7 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
     DriftKickTableView tiny_tables{};
     const bool tiny_current = tiny ? gpu_gravity_tree_nodes_current_at(ti_now) : false;
     bool tiny_fused = false;
+    bool dev_direct_pack = false;
 
     if(dev_scratch_mode) {
         /* Canonical-mirror discrete-HBM route: all scratch, reach stamps, and counters live
@@ -3829,6 +3840,25 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
             } catch(...) {
                 return fail_dev_runtime("gpu_force_update_hmax_local: counter zero failed",
                                         "hmax_counters_zero_recover");
+            }
+        }
+        /* Pre-fence direct pinned packing on device-addressable discrete backends:
+         * writes ONLY the actual changed top-leaf records (k < *dcount) directly into
+         * g_top_bounds_pin alongside the 3 counters, eliminating gather_reach_flags,
+         * 3 D2H copies, and the post-Allgather hmax_pack_top launch + fence.
+         * Non-device-addressable backends stay on the exact-count portable path. */
+        if constexpr (hmax_pin_dev_ok) {
+            if(!tiny && export_cap >= 1) {
+                const size_t pack_bytes = (size_t)export_cap * sizeof(DomainHmaxPacked);
+                if(pack_bytes <= GIZMO_TOP_BOUNDS_RETAIN_CAP) {
+                    if(top_bounds_ensure_pin(pack_bytes)) {
+                        dev_direct_pack = true;
+                    } else if(gizmo_controlled_stop_local_reason() != NULL) {
+                        DomainList = NULL;
+                        DomainNumChanged = 0;
+                        return 0;
+                    }
+                }
             }
         }
     } else {
@@ -4183,24 +4213,39 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
                         Kokkos::View<const int *, DevSp, Unm>(flags_dev, counter_words));
                 }
             } else if(dev_scratch_mode) {
-                if(hmax_tested_reach) {
-                    Kokkos::parallel_for("gpu_hmax_gather_reach_flags", Kokkos::RangePolicy<>(exec, 0, export_cap),
+                if(dev_direct_pack) {
+                    DomainHmaxPacked *const packed = reinterpret_cast<DomainHmaxPacked *>(g_top_bounds_pin);
+                    int *const counters_pin = g_hmax_counters_pin;
+                    const int *const dcount_dev = domain_count_dev;
+                    Kokkos::parallel_for("gpu_hmax_dev_pack", Kokkos::RangePolicy<>(exec, 0, export_cap),
                         KOKKOS_LAMBDA(const int k) {
-                            if(k >= *dcount) {return;}
-                            const int off = dlist[k] - base;
-                            reach_flags_dev[k] = (off >= 0 && off < top_count && reach_stamps[off] == reach_stamp)
-                                ? (unsigned char)1 : (unsigned char)0;
+                            if(k == 0) {
+                                for(int w = 0; w < 3; ++w) {counters_pin[2 + w] = dcount_dev[w];}
+                            }
+                            const int dc = *dcount;
+                            if(dc <= 0 || dc > export_cap || k >= dc) {return;}
+                            hmax_tiny_pack_one(k, dlist, base, top_count, tree, reach_stamps, reach_stamp, packed);
                         });
+                } else {
+                    if(hmax_tested_reach) {
+                        Kokkos::parallel_for("gpu_hmax_gather_reach_flags", Kokkos::RangePolicy<>(exec, 0, export_cap),
+                            KOKKOS_LAMBDA(const int k) {
+                                if(k >= *dcount) {return;}
+                                const int off = dlist[k] - base;
+                                reach_flags_dev[k] = (off >= 0 && off < top_count && reach_stamps[off] == reach_stamp)
+                                    ? (unsigned char)1 : (unsigned char)0;
+                            });
+                        Kokkos::deep_copy(exec,
+                            Kokkos::View<unsigned char *, PinSp, Unm>(g_hmax_reach_flags_pin, size_t(export_cap)),
+                            Kokkos::View<const unsigned char *, DevSp, Unm>(reach_flags_dev, size_t(export_cap)));
+                    }
                     Kokkos::deep_copy(exec,
-                        Kokkos::View<unsigned char *, PinSp, Unm>(g_hmax_reach_flags_pin, size_t(export_cap)),
-                        Kokkos::View<const unsigned char *, DevSp, Unm>(reach_flags_dev, size_t(export_cap)));
+                        Kokkos::View<int *, PinSp, Unm>(g_hmax_domain_list_pin, size_t(export_cap)),
+                        Kokkos::View<const int *, DevSp, Unm>(dlist, size_t(export_cap)));
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin + 2, 3u),
+                        Kokkos::View<const int *, DevSp, Unm>(domain_count_dev, 3u));
                 }
-                Kokkos::deep_copy(exec,
-                    Kokkos::View<int *, PinSp, Unm>(g_hmax_domain_list_pin, size_t(export_cap)),
-                    Kokkos::View<const int *, DevSp, Unm>(dlist, size_t(export_cap)));
-                Kokkos::deep_copy(exec,
-                    Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin + 2, 3u),
-                    Kokkos::View<const int *, DevSp, Unm>(domain_count_dev, 3u));
             }
             } /* !tiny_fused */
             OTH_CONTROL_SITE(HmaxRaiseFence);
@@ -4282,6 +4327,14 @@ int gpu_force_update_hmax_local_impl(bool allow_tiny)
             g_hmax_domain_list_pin[k] = g_hmax_tiny_receipt[k].node;
             if(hmax_tested_reach) {g_hmax_reach_flags_pin[k] = g_hmax_tiny_receipt[k].reach_map_stale;}
         }
+    } else if(dev_direct_pack) {
+        const auto *packed = reinterpret_cast<const DomainHmaxPacked *>(g_top_bounds_pin);
+        for(int k = 0; k < DomainNumChanged; ++k) {
+            g_hmax_domain_list_pin[k] = packed[k].node;
+            if(hmax_tested_reach) {g_hmax_reach_flags_pin[k] = packed[k].reach_map_stale;}
+        }
+        g_hmax_dev_packed_count = DomainNumChanged;
+        g_hmax_dev_packed_ready = true;
     }
     if(dev_scratch_mode) {
         g_hmax_dev_mode_active = true;
@@ -4313,6 +4366,8 @@ static void top_bounds_trim_oversize_unfenced(void)
         g_top_bounds_dev_cap = 0;
     }
     if(g_top_bounds_pin && g_top_bounds_pin_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
+        g_hmax_dev_packed_count = 0;
+        g_hmax_dev_packed_ready = false;
         gizmo_gpu_free_pinned_host(g_top_bounds_pin);
         g_top_bounds_pin = nullptr;
         g_top_bounds_pin_cap = 0;
@@ -4350,6 +4405,8 @@ static bool top_bounds_ensure_pin(size_t bytes)
         }
         gizmo_gpu_free_pinned_host(g_top_bounds_pin);
     }
+    g_hmax_dev_packed_count = 0;
+    g_hmax_dev_packed_ready = false;
     g_top_bounds_pin = fresh;
     g_top_bounds_pin_cap = bytes;
     return true;
@@ -4433,6 +4490,13 @@ bool gpu_hmax_pack_top_bounds(DomainHmaxPacked *host, const int *nodes, int coun
         std::copy_n(g_hmax_tiny_receipt, count, host);
         return true;
     }
+    if(g_hmax_dev_packed_ready && host && g_top_bounds_pin
+       && nodes == g_hmax_domain_list_pin && count == g_hmax_dev_packed_count) {
+        std::copy_n(reinterpret_cast<const DomainHmaxPacked *>(g_top_bounds_pin), count, host);
+        g_hmax_dev_packed_ready = false;
+        return true;
+    }
+    g_hmax_dev_packed_ready = false;
     struct HmaxUseGuard {
         int &flag;
         explicit HmaxUseGuard(int &f) : flag(f) { flag = 1; }
@@ -4794,6 +4858,7 @@ bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
 
 bool gpu_motion_pack_top_bounds(NodeMotionBound *host, int count)
 {
+    g_hmax_dev_packed_ready = false;
     if(count <= 0) {return true;}
     struct HmaxUseGuard {
         int &flag;
@@ -4848,6 +4913,7 @@ bool gpu_motion_pack_top_bounds(NodeMotionBound *host, int count)
 
 bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count)
 {
+    g_hmax_dev_packed_ready = false;
     if(count <= 0) {return true;}
     struct HmaxUseGuard {
         int &flag;

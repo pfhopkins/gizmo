@@ -1506,7 +1506,11 @@ enum {
     GHOST_CORRIDOR_ALL_GHOSTS   = 2,
     GHOST_CORRIDOR_INACTIVE_GAS = 3
 };
-int  ghost_corridor_plan_build(size_t max_rec_bytes);
+int  ghost_corridor_plan_build(size_t max_rec_bytes,
+                               const int *extra_min_in = nullptr,
+                               int *extra_min_out = nullptr,
+                               int n_extra_min = 0,
+                               bool *extra_reduced_out = nullptr);
 int  ghost_corridor_plan_is_valid(void);
 int  ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_inactive_range,
                                                   int require_active_range = 0, int require_all_range = 1);

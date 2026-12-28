@@ -384,14 +384,45 @@ static size_t corridor_plan_base_rec_bytes(void)
 #endif
 }
 
-static void corridor_plan_build_for_corridor(void)
+static void corridor_plan_build_for_corridor(bool fuse_grad_gate = false)
 {
     const size_t base_b = corridor_plan_base_rec_bytes();
     const size_t tsub_b = g_corridor_keep_for_substeps ? transport_subcycle_restore_max_bytes() : 0;
-    if(tsub_b > base_b) {
-        if(ghost_corridor_plan_build(tsub_b)) {return;}
+    int grad_in[5] = {}, grad_out[5] = {};
+    bool grad_preflight = false;
+#if !defined(HYDRO_VOLUME_CORRECTIONS) && !defined(TURB_DIFF_DYNAMIC)
+    if(fuse_grad_gate && g_corridor_mode == GizmoHydroCorridorMode::MODE_A
+       && gizmo_sym_any_active_global && !g_mg_step && !gizmo_gpu_is_host_backend()) {
+        grad_preflight = hydro_gradient_corridor_preflight(grad_in);
     }
-    (void)ghost_corridor_plan_build(base_b);
+#else
+    (void)fuse_grad_gate;
+#endif
+    bool grad_reduced = false;
+    bool built = false;
+    const int *extra_in = grad_preflight ? grad_in : nullptr;
+    int *extra_out = grad_preflight ? grad_out : nullptr;
+    const int n_extra = grad_preflight ? 5 : 0;
+    if(tsub_b > base_b) {
+        built = (ghost_corridor_plan_build(tsub_b, extra_in, extra_out, n_extra, &grad_reduced) != 0);
+        if(!built) {
+            bool base_reduced = false;
+            built = (ghost_corridor_plan_build(base_b, extra_in, extra_out, n_extra, &base_reduced) != 0);
+            grad_reduced = built && base_reduced;
+        }
+    } else {
+        built = (ghost_corridor_plan_build(base_b, extra_in, extra_out, n_extra, &grad_reduced) != 0);
+    }
+    /* Publish the fused gradient gate ONLY when the collective plan build succeeded
+     * across MPI_COMM_WORLD (proving ghost_pool_is_live() and valid plan on every rank),
+     * so downstream consumption is strictly collective across all ranks. */
+    if(grad_preflight) {
+        if(built && grad_reduced) {
+            hydro_gradient_corridor_publish_gate(grad_out, g_corridor_pool_epoch);
+        } else {
+            hydro_gradient_corridor_release_gate();
+        }
+    }
 }
 
 void gizmo_hydro_corridor_begin(void)
@@ -429,31 +460,37 @@ void gizmo_hydro_corridor_begin(void)
                                  &gizmo_sym_neighbor_list_device, need_host_neighbors, &g_corridor_unscaled_radii,
                                  g_mg_step ? nullptr : &g_corridor_deferred_rows, defer_fwd_stop);
 
-    /* Gate corridor_plan_build_for_corridor() on rank-uniform gizmo_sym_any_active_global
-     * BEFORE !ghost_pool_is_live() or publishing g_corridor_csr_valid so every rank enters the
-     * collective vote and drains any deferred forward_exchange or ngb-build stop together. */
-    if(NTask > 1 && gizmo_sym_any_active_global) {
-        corridor_plan_build_for_corridor();
+    /* Publish the corridor view locally before the collective plan build so
+     * hydro_gradient_corridor_preflight() can inspect the exact CSR and fold its
+     * 5-int readiness vote into corridor_plan_build_for_corridor()'s MPI_Allreduce.
+     * Ranks without a live ghost pool leave g_corridor_csr_valid == false and still
+     * enter the collective vote to drain any deferred stop cleanly. */
+    if(NTask == 1 || ghost_pool_is_live()) {
+        gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro",
+                                    &gizmo_sym_neighbor_list_device, gizmo_sym_num_active,
+                                    &g_corridor_unscaled_radii);
+        if(g_corridor_csr.device_active_indices) {g_corridor_csr.row_order = ++g_corridor_row_order;}
+#ifdef OTH_P0_SCOREBOARD
+        if(g_corridor_deferred_rows) {++g_corridor_native_publications;}
+#endif
+        g_corridor_csr_valid                 = true;
+        g_corridor_pool_epoch                = g_corridor_csr.pool_epoch;
     }
 
-    /* Publish the corridor's view ONLY when the runner's caller-owned-pool
-     * contract can be satisfied: at NTask>1 that requires a LIVE ghost pool
-     * (prep skips the import when no rank has active gas — then nothing is
-     * published and consumers take their fallback, which handles empty).
-     * The gizmo_sym_* globals live until gizmo_hydro_cleanup_symlist_and_
-     * ghosts() after hydro_force(), spanning all three consumers. */
-    if(NTask > 1 && !ghost_pool_is_live()) return;
+    /* Gate corridor_plan_build_for_corridor() on rank-uniform gizmo_sym_any_active_global
+     * so every rank enters the collective vote and drains any deferred forward_exchange or
+     * ngb-build stop together. */
+    if(NTask > 1 && gizmo_sym_any_active_global) {
+        corridor_plan_build_for_corridor(/*fuse_grad_gate=*/true);
+    }
 
-    /* The search gizmo_gradients_prep_symlist built (gpu_build_symmetric_neighbor_list:
-     * symmetric, gas only, the default radius policy, both radii scaled by the
-     * ghost safety factor); each consumer is checked against it. */
-    gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro", &gizmo_sym_neighbor_list_device, gizmo_sym_num_active, &g_corridor_unscaled_radii);
-    if(g_corridor_csr.device_active_indices) {g_corridor_csr.row_order = ++g_corridor_row_order;}
-#ifdef OTH_P0_SCOREBOARD
-    if(g_corridor_deferred_rows) {++g_corridor_native_publications;}
-#endif
-    g_corridor_csr_valid                 = true;
-    g_corridor_pool_epoch                = g_corridor_csr.pool_epoch;
+    /* Publish contract: at NTask>1 a usable Mode-A corridor view requires a LIVE ghost pool.
+     * Note: if any rank lacks a live ghost pool, corridor_plan_build_for_corridor() failed
+     * collectively and already released the fused gradient gate on every rank. */
+    if(NTask > 1 && !ghost_pool_is_live()) {
+        g_corridor_csr_valid = false;
+        return;
+    }
 }
 
 /* A view of the shared symmetric gas list (gizmo_sym_*) as the runner's caller-built list:
@@ -690,6 +727,7 @@ static void corridor_refresh(const char *stage, bool values_current,
      * on) happen inside the re-import itself, so no side-effect list is
      * maintained here. */
     OTH_SPLIT_FINISH();
+    hydro_gradient_corridor_release_gate();
     const double gsl_safety = gizmo_ghost_safety_factor();
     if(g_corridor_deferred_rows) {
         /* The full re-import below retains its collective query-finite
@@ -715,6 +753,7 @@ static void corridor_refresh(const char *stage, bool values_current,
 
 void gizmo_hydro_corridor_end(void)
 {
+    hydro_gradient_corridor_release_gate();
     nlr_mode_a_hbm_mirror_release();
     free(g_corridor_deferred_rows);
     g_corridor_deferred_rows = nullptr;

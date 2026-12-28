@@ -9125,8 +9125,16 @@ static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffer
         && (!recv_bytes || gx_plan_recv_acquire(wire, recv_bytes, slot, "gx_corridor_direct_recv"));
 }
 
-int ghost_corridor_plan_build(size_t max_rec_bytes)
+int ghost_corridor_plan_build(size_t max_rec_bytes,
+                              const int *extra_min_in,
+                              int *extra_min_out,
+                              int n_extra_min,
+                              bool *extra_reduced_out)
 {
+    if(extra_reduced_out) {*extra_reduced_out = false;}
+    constexpr int kMaxExtraMin = 8;
+    const int n_extra = (extra_min_in && extra_min_out && n_extra_min > 0 && n_extra_min <= kMaxExtraMin)
+        ? n_extra_min : 0;
     if(ghost_corridor_plan_is_valid() && g_corridor_plan.max_rec_bytes >= max_rec_bytes) {return 1;}
     ghost_corridor_plan_clear();
     if(NTask <= 1) {return 0;}
@@ -9150,9 +9158,12 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
                 if(local_ok) {local_ok = gx_corridor_admit_device_maps(g_corridor_plan, g_corridor_bufs, max_rec_bytes);}
             } catch(const std::bad_alloc &) {local_ok = 0;}
         }
-        int vote_in[2]  = { local_ok ? 0 : 1, local_stop };
-        int vote_out[2] = { 0, 0 };
-        MPI_Allreduce(vote_in, vote_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        long long vote_in[2 + kMaxExtraMin];
+        long long vote_out[2 + kMaxExtraMin];
+        vote_in[0] = local_ok ? 0LL : 1LL;
+        vote_in[1] = (long long)local_stop;
+        for(int k = 0; k < n_extra; ++k) {vote_in[2 + k] = -(long long)extra_min_in[k];}
+        MPI_Allreduce(vote_in, vote_out, 2 + n_extra, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
         const bool had_deferred_stop = g_ghost_forward_stop_poll_deferred;
         g_ghost_forward_stop_poll_deferred = false;
         if(vote_out[1] != 0) {
@@ -9161,6 +9172,10 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
             gizmo_exit_bad_stop_if_requested(had_deferred_stop ? "ghost_exchange:forward_exchange"
                                                                : "ghost_corridor_plan_build");
             return 0;
+        }
+        if(n_extra > 0) {
+            for(int k = 0; k < n_extra; ++k) {extra_min_out[k] = (int)(-vote_out[2 + k]);}
+            if(extra_reduced_out) {*extra_reduced_out = true;}
         }
         if(vote_out[0] != 0) {ghost_corridor_plan_clear(); return 0;}
         g_corridor_plan.valid = 1;
@@ -9346,9 +9361,12 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
         }
     }
 
-    int vote_in[2]  = { local_ok ? 0 : 1, local_stop };
-    int vote_out[2] = { 0, 0 };
-    MPI_Allreduce(vote_in, vote_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    long long vote_in[2 + kMaxExtraMin];
+    long long vote_out[2 + kMaxExtraMin];
+    vote_in[0] = local_ok ? 0LL : 1LL;
+    vote_in[1] = (long long)local_stop;
+    for(int k = 0; k < n_extra; ++k) {vote_in[2 + k] = -(long long)extra_min_in[k];}
+    MPI_Allreduce(vote_in, vote_out, 2 + n_extra, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     const bool had_deferred_stop = g_ghost_forward_stop_poll_deferred;
     g_ghost_forward_stop_poll_deferred = false;
     if(vote_out[1] != 0) {
@@ -9357,6 +9375,10 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
         gizmo_exit_bad_stop_if_requested(had_deferred_stop ? "ghost_exchange:forward_exchange"
                                                            : "ghost_corridor_plan_build");
         return 0;
+    }
+    if(n_extra > 0) {
+        for(int k = 0; k < n_extra; ++k) {extra_min_out[k] = (int)(-vote_out[2 + k]);}
+        if(extra_reduced_out) {*extra_reduced_out = true;}
     }
     if(vote_out[0] != 0) {
         ghost_corridor_plan_clear();
