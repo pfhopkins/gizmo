@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <tuple>
 #include <vector>
 
 namespace ml_boundary {
@@ -55,17 +54,6 @@ bool collect_fences(const MlParticleKey *keys, size_t count, FindFenceFn find_fe
         regions |= uint32_t{1} << region;
     }
     return true;
-}
-
-auto identity(const Contribution &id)
-{
-    return std::tie(id.producer.id, id.producer.id_child, id.producer.id_gen, id.sequence);
-}
-
-bool same_payload(const Entry &a, const Entry &b)
-{
-    return same_interval(a.ticks, b.ticks) && a.kind == b.kind && a.local == b.local &&
-           a.mechanism == b.mechanism && a.interior == b.interior && a.exterior == b.exterior;
 }
 
 bool valid_entry(const Window &window, const Entry &entry)
@@ -207,7 +195,7 @@ bool Ledger::prepare(Window window, ValidateLocal validate, void *context)
     const auto *records = storage_.records;
     const auto *values = storage_.values;
     std::sort(order, order + count_, [records](size_t a, size_t b) {
-        return identity(records[a].id) < identity(records[b].id);
+        return contribution_less(records[a].id, records[b].id);
     });
 
     size_t unique = 0;
@@ -215,9 +203,9 @@ bool Ledger::prepare(Window window, ValidateLocal validate, void *context)
         const size_t slot = order[i];
         const size_t previous = unique ? order[unique - 1] : slot;
         const Entry &entry = records[slot];
-        if(unique && identity(entry.id) == identity(records[previous].id)) {
+        if(unique && same_contribution(entry.id, records[previous].id)) {
             const auto *current_values = values + slot * width_;
-            if(!same_payload(entry, records[previous]) ||
+            if(!same_receipt(entry, records[previous]) ||
                !std::equal(current_values, current_values + width_, values + previous * width_)) {
                 phase_ = Phase::Failed;
                 return false;

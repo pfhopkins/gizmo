@@ -86,6 +86,11 @@ bool valid_lineage(Topology change, const MlParticleKey *before, size_t before_c
                    const MlParticleKey *retagged_progenitor = nullptr);
 
 namespace detail {
+KOKKOS_INLINE_FUNCTION bool same_key(const MlParticleKey &a, const MlParticleKey &b)
+{
+    return a.id == b.id && a.id_child == b.id_child && a.id_gen == b.id_gen;
+}
+
 KOKKOS_INLINE_FUNCTION bool valid_locality(Kind kind, Locality local)
 {
     switch(kind) {
@@ -98,6 +103,28 @@ KOKKOS_INLINE_FUNCTION bool valid_locality(Kind kind, Locality local)
     return false;
 }
 } // namespace detail
+
+/* Canonical contribution identity inside one transaction. */
+KOKKOS_INLINE_FUNCTION bool contribution_less(const Contribution &a, const Contribution &b)
+{
+    if(a.producer.id != b.producer.id) {return a.producer.id < b.producer.id;}
+    if(a.producer.id_child != b.producer.id_child) {return a.producer.id_child < b.producer.id_child;}
+    if(a.producer.id_gen != b.producer.id_gen) {return a.producer.id_gen < b.producer.id_gen;}
+    return a.sequence < b.sequence;
+}
+
+KOKKOS_INLINE_FUNCTION bool same_contribution(const Contribution &a, const Contribution &b)
+{
+    return a.sequence == b.sequence && detail::same_key(a.producer, b.producer);
+}
+
+/* Compare the receipt metadata of two deliveries with the same contribution identity. */
+KOKKOS_INLINE_FUNCTION bool same_receipt(const Entry &a, const Entry &b)
+{
+    return a.ticks.begin == b.ticks.begin && a.ticks.end == b.ticks.end &&
+           a.kind == b.kind && a.local == b.local && a.mechanism == b.mechanism &&
+           detail::same_key(a.interior, b.interior) && detail::same_key(a.exterior, b.exterior);
+}
 
 KOKKOS_INLINE_FUNCTION bool owns_endpoint(const Entry &entry, Side side)
 {
