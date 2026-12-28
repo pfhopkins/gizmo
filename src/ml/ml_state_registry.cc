@@ -588,9 +588,22 @@ constexpr Field catalogue[] = {
 #if defined(COOLING) && defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS)
     C_FIELD(u_anchor, "energy per mass", Primary, Intensive, "thermal anchor"),
 #endif
-#ifdef COOL_MOLECFRAC_NONEQM
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM) || defined(EXTERNAL_CHEMISTRY_REPORTS_H2)
     C_FIELD(MolecularMassFraction, "mass fraction", Primary, Intensive, "chemistry update"),
+#ifdef COOL_MOLECFRAC_NONEQM
     C_FIELD(MolecularMassFraction_perNeutralH, "fraction of neutral hydrogen in molecules", Primary, Intensive, "explicit molecular chemistry"),
+#endif
+#endif
+#if defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
+    C_FIELD(CoolingRate, "native cooling coefficient", Primary, Intensive, "cooling diagnostics"),
+    C_FIELD(HeatingRate, "native heating coefficient", Primary, Intensive, "cooling diagnostics"),
+    C_FIELD(NetHeatingRateQ, "native net heating coefficient", Primary, Intensive, "cooling diagnostics"),
+    C_FIELD(HydroHeatingRate, "native heating coefficient", Primary, Intensive, "cooling diagnostics"),
+    C_FIELD(MetalCoolingRate, "native cooling coefficient", Primary, Intensive, "cooling diagnostics"),
+    C_FIELD(PElecHeatingRate, "native heating coefficient", Primary, Intensive, "cooling diagnostics"),
+#if defined(GALSF_ISMDUSTCHEM_MODEL) && defined(GALSF_ISMDUSTCHEM_HIGHTEMPDUSTCOOLING)
+    C_FIELD(DustCoolingRate, "native cooling coefficient", Primary, Intensive, "cooling diagnostics"),
+#endif
 #endif
 #if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     C_FIELD(InternalEnergy_FromIR_Pending, "energy per mass", Pending, Intensive, "pending IR heating"),
