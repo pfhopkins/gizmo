@@ -1276,7 +1276,9 @@ void transport_subcycle_prepare_topology(void)
     g_transport_pair_starts.clear();
     if(!transport_subcycle_reuse_kept_topology())
     {
-        if(gizmo_controlled_stop_local_reason() != NULL) {return;}
+        /* Rank-uniform miss branch: drain any prior local stop collectively before
+         * entering gizmo_gradients_prep_symlist() so no rank returns early alone. */
+        gizmo_exit_bad_stop_if_requested("transport_subcycle:prepare_topology");
         const double gsl_safety = gizmo_ghost_safety_factor();
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         const double fresh_t0 = my_second();

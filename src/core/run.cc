@@ -1208,26 +1208,31 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s, double 
 /* These phases are charged to CPU_COOLINGSFR outside the cooling and SF kernels. */
 #if defined(COOLING) || defined(NUCLEAR_NETWORK) || defined(COOL_DISK_BETA) || \
     defined(CBE_INTEGRATOR_COLLISIONS) || defined(COOL_PLANET_HEATING)
-static void poll_cooling_stop_and_charge([[maybe_unused]] bool after_cooling = false)
+static void poll_cooling_stop_and_charge([[maybe_unused]] bool after_cooling = false,
+                                         bool defer_stop_poll_to_sf = false)
 {
     static long long calls = 0;
     static double stop_poll_s = 0.0;
     static double drain_s = 0.0;
     static double stop_mpi_s = 0.0;
 #ifdef COOLING
-    const bool time_poll = true;
+    const bool time_poll = !defer_stop_poll_to_sf;
 #else
-    const bool time_poll = ThisTask == 0;
+    const bool time_poll = !defer_stop_poll_to_sf && ThisTask == 0;
 #endif
 #ifdef OTH_P0_SCOREBOARD
-    OthSplitScope oth_split_scope(OTH_COOLING, after_cooling && oth_split_enabled, true);
+    OthSplitScope oth_split_scope(OTH_COOLING, after_cooling && !defer_stop_poll_to_sf && oth_split_enabled, true);
 #endif
     const double t0 = time_poll ? MPI_Wtime() : 0.0;
 #ifdef COOLING
     cooling_poll_device();
 #endif
     const double t1 = time_poll ? MPI_Wtime() : 0.0;
-    gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");
+    if(defer_stop_poll_to_sf) {
+        gizmo_stop_poll_local_drains();
+    } else {
+        gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");
+    }
 #ifdef COOLING
     cooling_scoped_finish_scatter();
 #endif
@@ -1333,6 +1338,9 @@ void calculate_non_standard_physics(void)
        the subcycle loop and all current-step cooling/chemistry below so newly injected
        photons are transported by the next sync's sub-steps rather than one step early.
        Non-subcycle builds: unchanged. */
+#if !defined(TRANSPORT_SUBCYCLE) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) \
+    || (defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) \
+        && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)))
     cpu_charge(CPU_MISC, measure_time());
 #if defined(RT_SOURCE_INJECTION) && !defined(TRANSPORT_SUBCYCLE)
     {
@@ -1354,6 +1362,12 @@ void calculate_non_standard_physics(void)
 #endif
 #endif
     gizmo_exit_bad_stop_if_requested("run:after_rt_nonflux"); cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+#else
+    /* No RT nonflux physics compiled in here: preserve local async drains without an empty
+     * collective barrier; transport_subcycle_prepare_topology() drains any prior local stop
+     * collectively (kept-path flags vote or miss-path prepare_topology poll). */
+    gizmo_stop_poll_local_drains();
+#endif
 #endif // RADTRANSFER block
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
     ghost_pool_note_parked_mutation(0, 1);
@@ -1372,15 +1386,14 @@ void calculate_non_standard_physics(void)
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
     transport_subcycle_kick(transport_sub);
-#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
-    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_kick");
-    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's sub-step */
-#endif
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     /* do_the_cooling_for_particle preserves each cell's code-units DtInternalEnergy across sub-steps
-       in a local register, avoiding per-substep host save/restore sweeps over ActiveParticleList. */
+       in a local register, avoiding per-substep host save/restore sweeps over ActiveParticleList.
+       Both rt_update_chemistry() and cooling_parent_routine() are local and skip on a pending
+       local stop, so poll_cooling_stop_and_charge(true) drains kick + cooling stops together and
+       allows transport-kick rank skew to overlap local cooling. */
     {
 #if defined(RT_CHEM_PHOTOION) && defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)
         rt_update_chemistry(); /* grackle's tables do not evolve the ionization states: advance them with each sub-step's radiation, over that sub-step, before grackle cools with them */
@@ -1397,8 +1410,16 @@ void calculate_non_standard_physics(void)
     transport_subcycle_finish_topology();
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+#if defined(COOLING) && !defined(NUCLEAR_NETWORK)
+    /* Cooling immediately follows with no intervening MPI collective and skips cleanly on any
+     * local stop; deferring the collective poll to cooling/SF lets transport-subcycle rank skew
+     * overlap local cooling while preserving local async drains. */
+    gizmo_stop_poll_local_drains();
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
+#else
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_loop");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
+#endif
 #endif
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     /* Zero DtInternalEnergy on GPU (when unsplit) and release cached per-step cooling active map. */
@@ -1431,8 +1452,18 @@ void calculate_non_standard_physics(void)
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
-    /* Keep adjacent to cooling_parent_routine(): async cool_sc_scatter drains inside this poll. */
+    /* Keep adjacent to cooling_parent_routine(): async cool_sc_scatter drains inside this poll.
+     * When star_formation_parent_routine() immediately follows with no intervening MPI phase or
+     * mass-balance checkpoint, defer the collective stop vote into SF's mandatory count Allreduce. */
+#if defined(GALSF) \
+    && !defined(COOL_DISK_BETA) && !defined(CBE_INTEGRATOR_COLLISIONS) && !defined(COOL_PLANET_HEATING) \
+    && !(defined(TRANSPORT_SUBCYCLE) && defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
+    && !(defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)) \
+    && !defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS)
+    poll_cooling_stop_and_charge(true, /*defer_stop_poll_to_sf=*/true);
+#else
     poll_cooling_stop_and_charge(true); // finish time calc for SFR+cooling
+#endif
 #endif
 #ifdef COOL_DISK_BETA
     disk_betacool_parent_routine(); // simple beta-cooling for disk problems (mutually exclusive with COOLING) //
@@ -1460,7 +1491,12 @@ void calculate_non_standard_physics(void)
 #endif
         if(flag) {rt_source_injection();}
     }
+#if defined(GALSF) && !(defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)) && !defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS)
+    gizmo_stop_poll_local_drains();
+    cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+#else
     gizmo_exit_bad_stop_if_requested("run:after_rt_source_injection"); cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+#endif
 #endif
 
 

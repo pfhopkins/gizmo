@@ -309,6 +309,7 @@ void rt_chem_gpu_buffers_release(void)
  * OpenMP tiles; small-N/CPU path runs in place with OpenMP. */
 void rt_update_chemistry(void)
 {
+    if(gizmo_controlled_stop_local_reason() != NULL) {return;}
     StepActiveDeviceView chem_active;
     const bool chem_resident = step_borrow_active_device(chem_active);
     if(!chem_resident) {step_materialize_active();}

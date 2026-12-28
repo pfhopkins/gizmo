@@ -3002,6 +3002,7 @@ static void cooling_resume_abandoned(const CoolingReentry *records, int count)
 
 void cooling_parent_routine(void)
 {
+    if(gizmo_controlled_stop_local_reason() != NULL) {return;}
     PRINT_STATUS("Cooling and Chemistry update");
 #if !defined(CHIMES)
     cooling_tables_sync_host_scalars();

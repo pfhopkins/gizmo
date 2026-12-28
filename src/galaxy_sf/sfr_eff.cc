@@ -501,7 +501,8 @@ void star_formation_parent_routine(void)
         MPI_Allreduce(MPI_IN_PLACE, counts, 5, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         if(counts[4]) {gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");}
     };
-    if(ghost_require_no_live_pool_for_layout_change("star_formation_parent_routine")) {
+    if(gizmo_controlled_stop_local_reason() != nullptr
+       || ghost_require_no_live_pool_for_layout_change("star_formation_parent_routine")) {
         long long counts[5] = {};
         reduce_counts(counts);
         return;
