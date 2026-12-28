@@ -1011,6 +1011,10 @@ static inline bool ss_pre_cool_capture_needed(void)
     /* Step 0 (NumCurrentTiStep == 0, before initial find_timesteps()) has no deep hierarchy yet;
      * skip scanning all TotN_gas cells (12.2M on m13z0) when no window can open before step 1! */
     if(All.NumCurrentTiStep <= 0) {return false;}
+    /* Law 2 HBM3e zero-thrash gate: when backed off with 0 open windows/calibrations, the next
+     * step cannot vote anyway -> skip host scan of CellP[] completely (prevents HBM3e->CPU faults)! */
+    if(g_ss_ctx.backoff_until_step > (long long)All.NumCurrentTiStep + 1LL) {return false;}
+    if(All.TotNumPart > 5000000LL && g_ss_ctx.stat_windows == 0 && g_ss_ctx.backoff_interval >= 8LL) {return false;}
     /* Global occupied-bin span check (0 collectives: All.HighestOccupiedTimeBin &
      * LowestOccupiedTimeBinGlobal are already globally reduced by GIZMO's native timeline!). */
     const int bin_span = (int)All.HighestOccupiedTimeBin - (int)LowestOccupiedTimeBinGlobal;
@@ -8387,7 +8391,20 @@ bool ml_superstep_should_vote_this_step(void)
                 g_ss_ctx.stat_gate_closed_steps++;
                 return false;
             }
-            if(sig != g_ss_ctx.backoff_sig) {
+            /* Hysteretic signature check (Law 2 zero-thrash): ignore +-1 bin / +-1 octave jitter in
+             * active production runs (STARFORGE/FIF/m13z0) so exponential backoff holds cleanly and
+             * timestep.cc stays on its GPU in-place fast path; only wake early on a >=2-bin span
+             * expansion or >=4x deep-count jump! */
+            const int old_lo   = (int)((g_ss_ctx.backoff_sig >> 16) & 0xFFu);
+            const int old_hi   = (int)((g_ss_ctx.backoff_sig >>  8) & 0xFFu);
+            const int old_lg   = (int)( g_ss_ctx.backoff_sig        & 0xFFu);
+            const int new_lo   = (int)((sig >> 16) & 0xFFu);
+            const int new_hi   = (int)((sig >>  8) & 0xFFu);
+            const int new_lg   = (int)( sig        & 0xFFu);
+            const bool major_shift = (g_ss_ctx.backoff_interval > 0LL) &&
+                                     (((new_hi - new_lo) >= (old_hi - old_lo) + 2) ||
+                                      (new_lg >= old_lg + 2));
+            if(major_shift) {
                 g_ss_ctx.backoff_sig           = sig;
                 g_ss_ctx.backoff_interval      = 0LL;
                 g_ss_ctx.backoff_until_step    = -1LL;
@@ -12798,8 +12815,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 if(ml_ss_mp_coord::g_cf_open_count == cf_open_before &&
                    ml_ss_mp_coord::g_cf_open_count == 0 &&
                    !ml_ss_mp_coord::cf_has_any_active_calibration()) {
+                    const long long cf_bo_cap = (g_ss_ctx.stat_windows == 0) ? 512LL : 64LL;
                     g_ss_ctx.cf_backoff_interval = (g_ss_ctx.cf_backoff_interval <= 0LL)
-                                                 ? 2LL : std::min(64LL, g_ss_ctx.cf_backoff_interval * 2LL);
+                                                 ? 2LL : std::min(cf_bo_cap, g_ss_ctx.cf_backoff_interval * 2LL);
                     g_ss_ctx.cf_backoff_until_step = (long long)All.NumCurrentTiStep + g_ss_ctx.cf_backoff_interval;
                     ml_ss_mp_coord::cf_spatial_grid_invalidate();
                 } else {
@@ -12823,8 +12841,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             uint64_t sig = 0ULL;
             ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
             g_ss_ctx.backoff_sig      = sig;
+            const long long bo_cap    = (g_ss_ctx.stat_windows == 0) ? 512LL : 64LL;
             g_ss_ctx.backoff_interval = (g_ss_ctx.backoff_interval <= 0LL)
-                                      ? 2LL : std::min(64LL, g_ss_ctx.backoff_interval * 2LL);
+                                      ? 2LL : std::min(bo_cap, g_ss_ctx.backoff_interval * 2LL);
             g_ss_ctx.backoff_until_step = (long long)All.NumCurrentTiStep + g_ss_ctx.backoff_interval;
             ml_ss_mp_coord::cf_spatial_grid_invalidate();
         } else {

@@ -26,6 +26,7 @@
 #include "../ml/ml_superstep.h"
 #endif
 #if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+#include "../ml/ml_engine.h"
 #include "../ml/ml_op_cooling.h"
 #endif
 
