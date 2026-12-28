@@ -2225,17 +2225,22 @@ static void ml_ss_epicyclic_ref_dev(const MlSsMonopoleSpline &sp, double a_eff,
  * Extern Compiled Solvers & GPU Launch Kernels (`src/ml/ml_op_orbital_disk.cc`)
  * ============================================================================ */
 
+/* Row-major rank-2 Kokkos device view alias so any leading-row subview [0, n) is 100% contiguous
+ * on both CUDA and CPU even when persistent workspaces hold larger high-water capacities. */
+template<int K>
+using MlSsView2D = Kokkos::View<double *[K], Kokkos::LayoutRight, Kokkos::DefaultExecutionSpace>;
+
 bool ml_ss_evolve_disk_vert_slab_host(
     MlSsDiskVertSlab &vs, double dt_w, int beta_on, double beta_v, double u_irr, double u_min);
 
 int ml_ss_choose_anchor_subgrid_collective(
     MPI_Comm comm, const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> &d_mem,
+    const MlSsView2D<9> &d_mem,
     int n_other_local, const double r0_bh[3], double m_bh, double G_const, double h_bh, double dt_w);
 
 bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     MPI_Comm comm, const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> &d_mem, /* r0[3], v0[3], mass, h_soft, is_gas */
+    const MlSsView2D<9> &d_mem, /* r0[3], v0[3], mass, h_soft, is_gas */
     int n_other_local,
     const double r0_bh[3], const double v0_bh[3], double m_bh, double h_bh,
     double G_const, double dt_w, double kdk_fac, double r_min_ref,
@@ -2249,8 +2254,8 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
 #ifndef GIZMO_ML_STANDALONE_TEST
 void ml_ss_launch_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
-    const Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> &d_out,
+    const MlSsView2D<7> &d_in,
+    const MlSsView2D<14> &d_out,
     const Kokkos::View<int *, Kokkos::DefaultExecutionSpace> &d_ok,
     int n_local, int mode_run, int pot_kind, double dt_w, double kdk_fac,
     const MlSsMonopoleSpline &sp, const MlSsPot3dShells &sh_cls,
@@ -2259,10 +2264,10 @@ void ml_ss_launch_propose_kernel(
 
 void ml_ss_launch_propose_gas_kdk_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
-    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
-    const Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> &d_out,
-    const Kokkos::View<double *[2], Kokkos::DefaultExecutionSpace> &d_gas_out,
+    const MlSsView2D<7> &d_in,
+    const MlSsView2D<3> &d_gas_in,
+    const MlSsView2D<14> &d_out,
+    const MlSsView2D<2> &d_gas_out,
     const Kokkos::View<int *, Kokkos::DefaultExecutionSpace> &d_ok,
     int n_local, double dt_w, double kdk_fac,
     const MlSsMonopoleSpline &sp_eff, const MlSsPot3dShells &sh_eff,
@@ -2289,25 +2294,25 @@ void ml_ss_launch_secular_probe_kernel(
 
 void ml_ss_launch_interior_self_grav_pot_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> &d_all,
+    const MlSsView2D<6> &d_all,
     const Kokkos::View<double *, Kokkos::DefaultExecutionSpace> &d_w_loc,
     int n_all, int loc_offset, int n_local, double G_const);
 #endif /* !GIZMO_ML_STANDALONE_TEST */
 
 bool ml_ss_launch_gas_thermo_mlp_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
-    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
+    const MlSsView2D<7> &d_in,
+    const MlSsView2D<3> &d_gas_in,
     int n_gas, double dt_w, double r_cut, double v_circ_ref, double u_ref, double u_min,
     const MlArchSpec &th_arch, const double *d_th_params,
     const MlSsAnchorTraj &anc_traj, double lam_scale = 1.0);
 
 void ml_ss_launch_neural_gas_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
-    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
-    const Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> &d_out,
-    const Kokkos::View<double *[2], Kokkos::DefaultExecutionSpace> &d_gas_out,
+    const MlSsView2D<7> &d_in,
+    const MlSsView2D<3> &d_gas_in,
+    const MlSsView2D<14> &d_out,
+    const MlSsView2D<2> &d_gas_out,
     const Kokkos::View<int *, Kokkos::DefaultExecutionSpace> &d_ok,
     int n_local, double dt_w, double r_cut, double F_max_phys,
     const MlSsMonopoleSpline &sp_eff, const MlSsPot3dShells &sh_eff,
@@ -2324,8 +2329,8 @@ void ml_ss_launch_neural_gas_propose_kernel(
 #ifndef GIZMO_ML_STANDALONE_TEST
 void ml_ss_launch_neural_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
-    const Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> &d_out,
+    const MlSsView2D<7> &d_in,
+    const MlSsView2D<14> &d_out,
     const Kokkos::View<int *, Kokkos::DefaultExecutionSpace> &d_ok,
     int n_local, int pot_kind, double dt_w, double r_cut, double F_max_phys,
     const MlSsMonopoleSpline &sp, const MlSsPot3dShells &sh,
@@ -2336,9 +2341,9 @@ void ml_ss_launch_neural_propose_kernel(
 
 void ml_ss_launch_neural_anchor_knots_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> &d_mem,
+    const MlSsView2D<9> &d_mem,
     const Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace> &d_sums,
-    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_sub_j,
+    const MlSsView2D<3> &d_sub_j,
     int M_grid,
     const Kokkos::View<int[1], Kokkos::DefaultExecutionSpace> &d_need_kdk,
     int n_other_local, double dt_w, double G_const, double h_bh,

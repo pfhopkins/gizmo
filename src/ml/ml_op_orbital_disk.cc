@@ -387,9 +387,9 @@ namespace {
 
 struct MlSsAncSolveWs
 {
-    using V6  = Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace>;
+    using V6  = MlSsView2D<6>;
     using V16 = Kokkos::View<double[16],  Kokkos::DefaultExecutionSpace>;
-    using V3  = Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace>;
+    using V3  = MlSsView2D<3>;
     using V1I = Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace>;
 
     V6  d_st, d_st_nxt;
@@ -469,7 +469,7 @@ void ml_op_orbital_disk_finalize(void)
  * (R14 P0-1: zero multi-frequency cancellation kernel at ANY L = 10..30+!). */
 int ml_ss_choose_anchor_subgrid_collective(
     MPI_Comm comm, const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> &d_mem,
+    const MlSsView2D<9> &d_mem,
     int n_other_local, const double r0_bh[3], double m_bh, double G_const, double h_bh, double dt_w)
 {
     constexpr int NSEG = ML_SS_ANC_KNOTS - 1;
@@ -529,7 +529,7 @@ int ml_ss_choose_anchor_subgrid_collective(
  * orbits!), producing exact 33 cubic-Hermite knots + 32-segment composite-trapezoid anchor work! */
 bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     MPI_Comm comm, const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> &d_mem, /* r0[3], v0[3], mass, h_soft, is_gas */
+    const MlSsView2D<9> &d_mem, /* r0[3], v0[3], mass, h_soft, is_gas */
     int n_other_local,
     const double r0_bh[3], const double v0_bh[3], double m_bh, double h_bh,
     double G_const, double dt_w, double kdk_fac, double r_min_ref,
@@ -993,8 +993,8 @@ bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
 
 void ml_ss_launch_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
-    const Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> &d_out,
+    const MlSsView2D<7> &d_in,
+    const MlSsView2D<14> &d_out,
     const Kokkos::View<int *, Kokkos::DefaultExecutionSpace> &d_ok,
     int n_local, int mode_run, int pot_kind, double dt_w, double kdk_fac,
     const MlSsMonopoleSpline &sp, const MlSsPot3dShells &sh_cls,
@@ -1126,10 +1126,10 @@ void ml_ss_launch_propose_kernel(
  * KDK substep at live propagated world-frame position & gravity-only acceleration — P1-1 + R9 P0-2!) */
 void ml_ss_launch_propose_gas_kdk_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
-    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
-    const Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> &d_out,
-    const Kokkos::View<double *[2], Kokkos::DefaultExecutionSpace> &d_gas_out,
+    const MlSsView2D<7> &d_in,
+    const MlSsView2D<3> &d_gas_in,
+    const MlSsView2D<14> &d_out,
+    const MlSsView2D<2> &d_gas_out,
     const Kokkos::View<int *, Kokkos::DefaultExecutionSpace> &d_ok,
     int n_local, double dt_w, double kdk_fac,
     const MlSsMonopoleSpline &sp_eff, const MlSsPot3dShells &sh_eff,
@@ -1838,7 +1838,7 @@ void ml_ss_launch_secular_probe_kernel(
  * using GIZMO's exact gravitational softening & pair-symmetrization rule STRICTLY over interior I! */
 void ml_ss_launch_interior_self_grav_pot_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> &d_all,
+    const MlSsView2D<6> &d_all,
     const Kokkos::View<double *, Kokkos::DefaultExecutionSpace> &d_w_loc,
     int n_all, int loc_offset, int n_local, double G_const)
 {
@@ -2834,8 +2834,8 @@ static bool ml_ss_eval_neural_gas_one_dev(
 
 bool ml_ss_launch_gas_thermo_mlp_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
-    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
+    const MlSsView2D<7> &d_in,
+    const MlSsView2D<3> &d_gas_in,
     int n_gas, double dt_w, double r_cut, double v_circ_ref, double u_ref, double u_min,
     const MlArchSpec &th_arch, const double *d_th_params,
     const MlSsAnchorTraj &anc_traj, double lam_scale)
@@ -2887,10 +2887,10 @@ bool ml_ss_launch_gas_thermo_mlp_kernel(
 
 void ml_ss_launch_neural_gas_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
-    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_gas_in,
-    const Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> &d_out,
-    const Kokkos::View<double *[2], Kokkos::DefaultExecutionSpace> &d_gas_out,
+    const MlSsView2D<7> &d_in,
+    const MlSsView2D<3> &d_gas_in,
+    const MlSsView2D<14> &d_out,
+    const MlSsView2D<2> &d_gas_out,
     const Kokkos::View<int *, Kokkos::DefaultExecutionSpace> &d_ok,
     int n_local, double dt_w, double r_cut, double F_max_phys,
     const MlSsMonopoleSpline &sp_eff, const MlSsPot3dShells &sh_eff,
@@ -2985,8 +2985,8 @@ void ml_ss_launch_neural_gas_propose_kernel(
 /* 4. Mode 1 O(1) Companion-Pinned 3D Neural Super-Stepper GPU Inference Kernel */
 void ml_ss_launch_neural_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> &d_in,
-    const Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> &d_out,
+    const MlSsView2D<7> &d_in,
+    const MlSsView2D<14> &d_out,
     const Kokkos::View<int *, Kokkos::DefaultExecutionSpace> &d_ok,
     int n_local, int pot_kind, double dt_w, double r_cut, double F_max_phys,
     const MlSsMonopoleSpline &sp, const MlSsPot3dShells &sh,
@@ -3628,9 +3628,9 @@ void ml_ss_geom_sum012_dev(double dphi, int K,
  * ml_ss_certify_stationary_anchor_knots() and routed straight to moving-anchor KDK Picard. */
 void ml_ss_launch_neural_anchor_knots_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
-    const Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> &d_mem,
+    const MlSsView2D<9> &d_mem,
     const Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace> &d_sums,
-    const Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> &d_sub_j,
+    const MlSsView2D<3> &d_sub_j,
     int M_grid,
     const Kokkos::View<int[1], Kokkos::DefaultExecutionSpace> &d_need_kdk,
     int n_other_local, double dt_w, double G_const, double h_bh,

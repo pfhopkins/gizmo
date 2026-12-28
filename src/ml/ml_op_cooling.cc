@@ -884,8 +884,7 @@ bool ml_op_cooling_standalone_compile_supported(void)
     defined(GALSF_FB_FIRE_RT_LOCALRAD) || defined(COOL_UVB_SELFSHIELD_LOCAL) || \
     defined(COSMIC_RAY_FLUID) || defined(GALSF_EFFECTIVE_EQS) || defined(GALSF_FB_TURNOFF_COOLING) || \
     defined(HYDRO_MULTIFLUID_DM) || defined(TRANSPORT_SUBCYCLE_COOLING) || defined(EOS_GENERAL) || \
-    defined(ELASTIC_STATE_DEPENDENT_STRENGTH) || defined(MAGNETIC) || \
-    defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
+    defined(ELASTIC_STATE_DEPENDENT_STRENGTH) || defined(MAGNETIC)
     return false;
 #else
     return true;
