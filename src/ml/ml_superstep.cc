@@ -507,13 +507,6 @@ struct MlSsLiveCtx
     uint64_t                   pre_cool_gen = 0ULL;
     int                        pre_cool_captured_this_step = 0;
     int                        force_pre_cool_next_step = 0;
-    /* Persistent device scratch for admission key-clash filtering (freed in ml_superstep_finalize). */
-    MlParticleKey             *d_adm_gk  = nullptr;
-    size_t                     d_adm_gk_cap = 0u;
-    int                       *d_adm_li  = nullptr;
-    size_t                     d_adm_li_cap = 0u;
-    int                       *d_adm_dup = nullptr;
-    size_t                     d_adm_dup_cap = 0u;
     /* O2/O3 Zero-Cost Neutrality & Telemetry State (Step 2c):
      * Globally identical 1-step-old timebin histogram from output_log_messages() (0 extra collectives),
      * expected-benefit hierarchy gate, coarse-signature cost-weighted backoff, & first-fire refusal mask. */
@@ -8553,100 +8546,33 @@ bool ss_find_clashing_cohort_keys_at_admission(MPI_Comm comm,
         }
     }
 
-    /* 3. Mark any cohort key that also appears on a non-member local particle. */
-    if(NumPart > 0) {
-        std::vector<int> loc_idx_sorted = loc_idx;
-        std::sort(loc_idx_sorted.begin(), loc_idx_sorted.end());
-        const size_t nl = loc_idx_sorted.size();
-        const bool use_gpu_chk =
-            (!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
-             gizmo_particle_storage_device_reads_in_place() && NumPart >= 8192);
-        bool gpu_checked = false;
-        if(use_gpu_chk) {
-            if(ng > g_ss_ctx.d_adm_gk_cap) {
-                if(g_ss_ctx.d_adm_gk)  {gizmo_gpu_free_device(g_ss_ctx.d_adm_gk);  g_ss_ctx.d_adm_gk  = nullptr;}
-                if(g_ss_ctx.d_adm_dup) {gizmo_gpu_free_device(g_ss_ctx.d_adm_dup); g_ss_ctx.d_adm_dup = nullptr;}
-                const size_t n_alloc = std::max<size_t>(ng, 4096u);
-                g_ss_ctx.d_adm_gk  = (MlParticleKey *)gizmo_gpu_alloc_device(n_alloc * sizeof(MlParticleKey), "ml_ss_adm_gk");
-                g_ss_ctx.d_adm_dup = (int *)gizmo_gpu_alloc_device(n_alloc * sizeof(int), "ml_ss_adm_dup");
-                g_ss_ctx.d_adm_gk_cap  = (g_ss_ctx.d_adm_gk && g_ss_ctx.d_adm_dup) ? n_alloc : 0u;
-                g_ss_ctx.d_adm_dup_cap = g_ss_ctx.d_adm_gk_cap;
-            }
-            if(nl > g_ss_ctx.d_adm_li_cap) {
-                if(g_ss_ctx.d_adm_li) {gizmo_gpu_free_device(g_ss_ctx.d_adm_li); g_ss_ctx.d_adm_li = nullptr;}
-                const size_t n_alloc = std::max<size_t>(nl, 4096u);
-                g_ss_ctx.d_adm_li = (int *)gizmo_gpu_alloc_device(n_alloc * sizeof(int), "ml_ss_adm_li");
-                g_ss_ctx.d_adm_li_cap = g_ss_ctx.d_adm_li ? n_alloc : 0u;
-            }
-            if(g_ss_ctx.d_adm_gk && g_ss_ctx.d_adm_dup && (nl == 0u || g_ss_ctx.d_adm_li)) {
-                try {
-                    GIZMO_GPU_ENSURE_ALL_FRESH();
-                    const Kokkos::DefaultExecutionSpace ex{};
-                    MlParticleKey *d_gk = g_ss_ctx.d_adm_gk;
-                    int *d_li           = g_ss_ctx.d_adm_li;
-                    int *d_dup          = g_ss_ctx.d_adm_dup;
-                    Kokkos::deep_copy(ex,
-                        Kokkos::View<MlParticleKey*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_gk, ng),
-                        Kokkos::View<const MlParticleKey*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(glob_keys_sorted.data(), ng));
-                    Kokkos::deep_copy(ex,
-                        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_dup, ng),
-                        Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_dup.data(), ng));
-                    if(nl > 0u) {
-                        Kokkos::deep_copy(ex,
-                            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_li, nl),
-                            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_idx_sorted.data(), nl));
-                    }
-                    const struct particle_data *kp = P;
-                    const int n_p = NumPart;
-                    const int n_g = (int)ng;
-                    const int n_l = (int)nl;
-                    Kokkos::parallel_for("ml_ss_adm_key_chk_gpu", Kokkos::RangePolicy<>(ex, 0, n_p),
-                        KOKKOS_LAMBDA(const int i) {
-                            int lo = 0, hi = n_l;
-                            while(lo < hi) {
-                                const int mid = lo + ((hi - lo) >> 1);
-                                if(d_li[mid] < i) {lo = mid + 1;} else {hi = mid;}
-                            }
-                            if(lo < n_l && d_li[lo] == i) {return;}
-                            const uint64_t kid = (uint64_t)kp[i].ID;
-                            const uint64_t kch = (uint64_t)kp[i].ID_child_number;
-                            const uint64_t kgn = (uint64_t)kp[i].ID_generation;
-                            int glo = 0, ghi = n_g;
-                            while(glo < ghi) {
-                                const int mid = glo + ((ghi - glo) >> 1);
-                                const MlParticleKey mk = d_gk[mid];
-                                const bool less = (mk.id != kid) ? (mk.id < kid)
-                                                : ((mk.id_child != kch) ? (mk.id_child < kch) : (mk.id_gen < kgn));
-                                if(less) {glo = mid + 1;} else {ghi = mid;}
-                            }
-                            if(glo < n_g && d_gk[glo].id == kid && d_gk[glo].id_child == kch && d_gk[glo].id_gen == kgn) {
-                                d_dup[glo] = 1;
-                            }
-                        });
-                    Kokkos::deep_copy(ex,
-                        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_dup.data(), ng),
-                        Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_dup, ng));
-                    ex.fence("ml_ss_adm_key_chk_gpu");
-                    gpu_checked = true;
-                } catch(...) {
-                    gpu_checked = false;
-                }
-            }
-        }
-        if(!gpu_checked) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(NumPart >= 4096)
-#endif
-            for(int i = 0; i < NumPart; i++) {
-                if(std::binary_search(loc_idx_sorted.begin(), loc_idx_sorted.end(), i)) {continue;}
-                const MlParticleKey ki = make_particle_key(i);
-                auto it = std::lower_bound(glob_keys_sorted.begin(), glob_keys_sorted.end(), ki, ss_key_less_ord);
-                if(it != glob_keys_sorted.end() && !ss_key_less_ord(ki, *it)) {
-                    const size_t pos = (size_t)(it - glob_keys_sorted.begin());
-                    loc_dup[pos] = 1;
-                }
-            }
-        }
+    /* 3. Mark any cohort key that also appears on a non-member local particle in O(M_glob log N)
+     *    using the decomposition/rearrange-cached rank_all_keys_sorted index (never scans NumPart
+     *    on small-active admission attempts; lazily built at most once per topology epoch). */
+    ss_refresh_rank_keys_sorted();
+    int idx_ok_loc = g_ss_ctx.rank_dup_scan_failed ? 0 : 1, idx_ok_all = 0;
+    MPI_Allreduce(&idx_ok_loc, &idx_ok_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!idx_ok_all) {return false;}
+
+    std::vector<MlParticleKey> loc_keys_sorted;
+    int lk_ok_loc = 1, lk_ok_all = 0;
+    try {
+        loc_keys_sorted = loc_keys;
+        std::sort(loc_keys_sorted.begin(), loc_keys_sorted.end(), ss_key_less_ord);
+    } catch(...) {lk_ok_loc = 0;}
+    MPI_Allreduce(&lk_ok_loc, &lk_ok_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!lk_ok_all) {return false;}
+
+    const auto &rk_all = g_ss_ctx.rank_all_keys_sorted;
+    for(size_t k = 0; k < ng; k++) {
+        if(k > 0u && !ss_key_less_ord(glob_keys_sorted[k - 1u], glob_keys_sorted[k])) {continue;}
+        const MlParticleKey &key = glob_keys_sorted[k];
+        const auto r_all = std::equal_range(rk_all.begin(), rk_all.end(), key, ss_key_less_ord);
+        const ptrdiff_t n_rank = r_all.second - r_all.first;
+        if(n_rank <= 0) {continue;}
+        const auto r_loc = std::equal_range(loc_keys_sorted.begin(), loc_keys_sorted.end(), key, ss_key_less_ord);
+        const ptrdiff_t n_cand_loc = r_loc.second - r_loc.first;
+        if(n_rank > n_cand_loc) {loc_dup[k] = 1;}
     }
 
     /* Propagate any match across equal adjacent entries in glob_keys_sorted before reduction. */
@@ -17244,9 +17170,6 @@ void ml_superstep_finalize(void)
         g_ss_ctx.modeb_mask_armed_idx.clear();
     }
     g_ss_ctx.fg_exec_ptr.reset();
-    if(g_ss_ctx.d_adm_gk)  {gizmo_gpu_free_device(g_ss_ctx.d_adm_gk);  g_ss_ctx.d_adm_gk  = nullptr; g_ss_ctx.d_adm_gk_cap  = 0u;}
-    if(g_ss_ctx.d_adm_li)  {gizmo_gpu_free_device(g_ss_ctx.d_adm_li);  g_ss_ctx.d_adm_li  = nullptr; g_ss_ctx.d_adm_li_cap  = 0u;}
-    if(g_ss_ctx.d_adm_dup) {gizmo_gpu_free_device(g_ss_ctx.d_adm_dup); g_ss_ctx.d_adm_dup = nullptr; g_ss_ctx.d_adm_dup_cap = 0u;}
 #else
     ml_op_core_flow_finalize();
     ml_op_orbital_disk_finalize();
