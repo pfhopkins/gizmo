@@ -1357,6 +1357,12 @@ GPU_OBJS += radiation/rt_implicit_schur.o
 INCL     += radiation/rt_implicit_schur.h
 endif
 
+# Standalone classical GPU-resident implicit full-spectrum Mimetic D^T W D CR Schur-PCG solver (zero ML dependency)
+ifneq (,$(filter CR_IMPLICIT_SCHUR ML_SUPERSTEP,$(CONFIGVARS)))
+GPU_OBJS += eos/cosmic_ray_fluid/cr_implicit_schur.o
+INCL     += eos/cosmic_ray_fluid/cr_implicit_schur.h
+endif
+
 # Device-resident asynchronous Kokkos ML engine (gated strictly on real ML flags)
 ifneq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 OBJS     += ml/ml_state_registry.o ml/ml_boundary_ledger.o
@@ -1369,7 +1375,7 @@ ifneq (,$(filter ML_SUPERSTEP,$(CONFIGVARS)))
 ifeq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 $(error ML_SUPERSTEP requires ML_NEURAL_POTENTIAL)
 endif
-GPU_OBJS += ml/ml_superstep.o ml/ml_op_orbital_disk.o ml/ml_op_core_flow.o
+GPU_OBJS += ml/ml_superstep.o ml/ml_op_orbital_disk.o ml/ml_op_core_flow.o ml/ml_mhd_substep.o ml/ml_op_cr.o
 INCL     += ml/ml_superstep.h
 endif
 
@@ -1600,6 +1606,8 @@ radiation/rt_chem.o: radiation/rt_chem.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 radiation/rt_implicit_schur.o: radiation/rt_implicit_schur.cc radiation/rt_implicit_schur.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+eos/cosmic_ray_fluid/cr_implicit_schur.o: eos/cosmic_ray_fluid/cr_implicit_schur.cc eos/cosmic_ray_fluid/cr_implicit_schur.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 turb/turb_driving.o: turb/turb_driving.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 turb/difffilter_loop.o: turb/difffilter_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
@@ -1705,7 +1713,11 @@ ml/ml_op_orbital_disk.o: ml/ml_op_orbital_disk.cc ml/ml_op_orbital_disk.h $(INCL
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_op_core_flow.o: ml/ml_op_core_flow.cc ml/ml_op_core_flow.h hydro/reimann.h hydro/reconstruct_face_states.h hydro/compute_finitevol_faces_functions.h hydro/hydro_riemann_policy.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-ml/ml_superstep.o: ml/ml_superstep.cc ml/ml_op_orbital_disk.h ml/ml_op_core_flow.h ml/ml_superstep_multipocket.h ml/ml_superstep_mp.h ml/ml_state_registry.h ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
+ml/ml_mhd_substep.o: ml/ml_mhd_substep.cc ml/ml_mhd_substep.h ml/ml_op_orbital_disk.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/ml_op_cr.o: ml/ml_op_cr.cc ml/ml_op_cr.h eos/cosmic_ray_fluid/cr_implicit_schur.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/ml_superstep.o: ml/ml_superstep.cc ml/ml_op_orbital_disk.h ml/ml_op_core_flow.h ml/ml_superstep_multipocket.h ml/ml_mhd_substep.h ml/ml_op_cr.h ml/ml_superstep_mp.h ml/ml_state_registry.h ml/ml_boundary_ledger.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_halo_surrogate.o: ml/ml_halo_surrogate.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

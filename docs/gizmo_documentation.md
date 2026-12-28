@@ -2808,6 +2808,7 @@ Flags governing the radiation pressure terms (photon momentum transfer to gas), 
 #TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS   # recompute the cosmic-ray and radiation gradients before every transport subcycle (otherwise they are held from the start of the hydro step)
 #TRANSPORT_SUBCYCLE_PER_CELL_LEVELS     # each cell takes only the transport subcycles its own (and its neighbours') transport timestep needs, instead of every cell taking all of them
 #RT_IMPLICIT_SCHUR                      # GPU-resident implicit multi-group M1 Schur-PCG transport & Strang-split coupled RT-thermo solver (requires RT_M1 + TRANSPORT_SUBCYCLE; non-comoving or comoving |H*dt|<=0.01 on compact uniform-timestep active sets <= 32768 gas cells; excludes BOX_SHEARING, COSMIC_RAY_FLUID, TWO_TEMPERATURE_PLASMA, GALSF_ISMDUSTCHEM_MODEL, NUCLEAR_NETWORK+COOLING without TRANSPORT_SUBCYCLE_COOLING, COOLING_SOLVE_IN_HOST_LIBRARY, and per-direction photoion without cooling chemistry; falls back seamlessly to native subcycling otherwise)
+#CR_IMPLICIT_SCHUR                      # GPU-resident implicit anisotropic field-aligned (k_perp=0) Mimetic D^T W D cosmic-ray Schur-PCG transport solver (single-bin or CRFLUID_EVOLVE_SPECTRUM, non-comoving or comoving |d(ln a)|<=0.01 under TRANSPORT_SUBCYCLE on uniform full-gas steps <= 32768 cells, not with RADTRANSFER, falling back seamlessly to native subcycling otherwise)
 ############################################################################################################################
 ```
 

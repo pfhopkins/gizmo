@@ -208,6 +208,13 @@ struct MlCrossCutFluxView {
     double              *pe_accum;    /* 4 doubles [dp_x, dp_y, dp_z, dE] (shared/UVM), nullptr if idle */
     double              *rad_e_accum; /* N_RT_FREQ_BINS doubles [dE_rad_band] (shared/UVM), nullptr if idle/!RT */
     int                  n_rad_bins;
+    double              *mhd_b_accum; /* 4 doubles [dVB_x, dVB_y, dVB_z, dPhi] (shared/UVM), nullptr if idle/!MAGNETIC */
+    double              *cr_e_accum;      /* N_CR_PARTICLE_BINS doubles [dE_cr_bin] (shared/UVM), nullptr if idle/!CR */
+    double              *cr_n_accum;      /* N_CR_PARTICLE_BINS doubles [dN_cr_bin] (shared/UVM), nullptr if idle/!SPECTRUM */
+    double              *cr_cell_e_accum; /* [cr_cell_cap * n_cr_bins] per-key boundary cell energy credits (UVM), optional */
+    double              *cr_cell_n_accum; /* [cr_cell_cap * n_cr_bins] per-key boundary cell number credits (UVM), optional */
+    int                  n_cr_bins;
+    int                  cr_cell_cap;
     /* CoreFlow face-resolved cross-boundary MFM force & torque accumulators (strictly 1 endpoint in pocket!) */
     const MlCrossCutKey *cf_keys;      /* concatenated sorted keys across up to 4 CoreFlow pockets (shared/UVM) */
     const int           *cf_key_off;   /* 5 ints [off_0..off_4] (shared/UVM) */
@@ -232,7 +239,7 @@ KOKKOS_INLINE_FUNCTION
 #else
 inline
 #endif
-bool ml_ss_crosscut_key_hit(const MlCrossCutKey *keys, int n_keys,
+int ml_ss_crosscut_key_find(const MlCrossCutKey *keys, int n_keys,
                             uint64_t id, uint64_t child, uint64_t gen)
 {
     int lo = 0, hi = n_keys;
@@ -242,12 +249,23 @@ bool ml_ss_crosscut_key_hit(const MlCrossCutKey *keys, int n_keys,
         if(k.id < id || (k.id == id && (k.child < child || (k.child == child && k.gen < gen)))) {
             lo = mid + 1;
         } else if(k.id == id && k.child == child && k.gen == gen) {
-            return true;
+            return mid;
         } else {
             hi = mid;
         }
     }
-    return false;
+    return -1;
+}
+
+#ifdef KOKKOS_INLINE_FUNCTION
+KOKKOS_INLINE_FUNCTION
+#else
+inline
+#endif
+bool ml_ss_crosscut_key_hit(const MlCrossCutKey *keys, int n_keys,
+                            uint64_t id, uint64_t child, uint64_t gen)
+{
+    return ml_ss_crosscut_key_find(keys, n_keys, id, child, gen) >= 0;
 }
 
 /* Precompute per-active pocket membership bitmask ONCE in load_active() so non-pocket cells
@@ -328,6 +346,8 @@ bool ml_ss_cf_face_match_one(const MlCrossCutFluxView &v, int p,
 
 bool ml_superstep_has_cooling_suppression(void);
 bool ml_superstep_is_cooling_suppressed(int i);
+bool ml_superstep_has_mg_member_fence(void);
+bool ml_superstep_is_mg_fenced_gas_cell(int i);
 void ml_superstep_note_native_betacool_dq(double dq_loc);
 void ml_superstep_harvest_metal_exchange(const int *touched, int n_touched);
 MlCrossCutFluxView ml_superstep_get_crosscut_flux_view(void);
@@ -358,6 +378,7 @@ void ml_superstep_on_particle_merge(uint64_t id_i, uint64_t ch_i, uint64_t gn_i,
 
 /* Endpoint close & intermediate Mode B sub-sync polling (Pre-Kick Tier-2 & Phase E2 close). */
 void ml_superstep_close_due_windows(void);
+void ml_superstep_on_tree_step(int tree_rebuilt);
 void ml_superstep_after_gravity_before_closing_kick(void);
 /* Exact analytic global suprema for softened gravity kernels |a_ij| <= C_kern * G * m / h^2 (SSOT). */
 static inline constexpr double ss_grav_kernel_peak_ceiling_for(int kf)

@@ -666,7 +666,7 @@ constexpr Field catalogue[] = {
     C_FIELD(DtCosmicRay_Number_in_Bin, "CR particle number per time per bin", Pending, Extensive, "transport source interval"),
     C_FIELD(Flux_Number_to_Energy_Correction_Factor, "dimensionless", Rebuildable, Intensive, "spectral bin slope"),
 #endif
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
+#if defined(TRANSPORT_SUBCYCLE) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
     C_FIELD(DtCosmicRayEnergy_StreamingLoss, "energy per time per bin", Pending, Extensive, "hydro streaming loss"),
 #endif
 #endif

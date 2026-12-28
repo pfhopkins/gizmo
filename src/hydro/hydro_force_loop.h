@@ -617,12 +617,49 @@ struct HydroForceSpec
         struct Conserved_var_Riemann Fluxes;
 #ifdef ML_SUPERSTEP
         Fluxes.rho = 0; Fluxes.p = 0; Fluxes.v[0] = Fluxes.v[1] = Fluxes.v[2] = 0;
+#ifdef MAGNETIC
+        Fluxes.B[0] = Fluxes.B[1] = Fluxes.B[2] = 0;
+#ifdef DIVBCLEANING_DEDNER
+        Fluxes.phi = 0;
+#endif
+#endif
 #if defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
         double prev_rad_e[N_RT_FREQ_BINS];
         const bool track_cc_rad = (neighbor.ml_crosscut.rad_e_accum != nullptr &&
                                    neighbor.ml_crosscut.n_rad_bins == N_RT_FREQ_BINS);
         if(track_cc_rad) {
             for(int b = 0; b < N_RT_FREQ_BINS; b++) {prev_rad_e[b] = (double)accum.Dt_Rad_E_gamma[b];}
+        }
+#endif
+#ifdef MAGNETIC
+        double prev_dtb[3] = {0.0, 0.0, 0.0};
+        const bool track_cc_mhd = (neighbor.ml_crosscut.mhd_b_accum != nullptr);
+        if(track_cc_mhd) {
+            prev_dtb[0] = (double)accum.DtB[0];
+            prev_dtb[1] = (double)accum.DtB[1];
+            prev_dtb[2] = (double)accum.DtB[2];
+        }
+#endif
+#ifdef COSMIC_RAY_FLUID
+        double prev_cr_e[N_CR_PARTICLE_BINS];
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+        double prev_cr_n[N_CR_PARTICLE_BINS];
+#endif
+        bool track_cc_cr = false;
+        if(neighbor.ml_crosscut.cr_e_accum != nullptr &&
+           neighbor.ml_crosscut.n_cr_bins == N_CR_PARTICLE_BINS) {
+            const double rjx_p = neighbor.P[neighbor.j].Pos[0] - neighbor.ml_crosscut.xc[0];
+            const double rjy_p = neighbor.P[neighbor.j].Pos[1] - neighbor.ml_crosscut.xc[1];
+            const double rjz_p = neighbor.P[neighbor.j].Pos[2] - neighbor.ml_crosscut.xc[2];
+            if(rjx_p*rjx_p + rjy_p*rjy_p + rjz_p*rjz_p <= neighbor.ml_crosscut.rb2) {
+                track_cc_cr = true;
+                for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+                    prev_cr_e[b] = (double)accum.DtCosmicRayEnergy[b];
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                    prev_cr_n[b] = (double)accum.DtCosmicRay_Number_in_Bin[b];
+#endif
+                }
+            }
         }
 #endif
 #endif
@@ -650,15 +687,40 @@ struct HydroForceSpec
 #else
             const bool any_rad = false;
 #endif
-            if(any_pe || any_rad) {
+#ifdef MAGNETIC
+            bool any_mhd = false;
+            if(track_cc_mhd) {
+                any_mhd = ((double)accum.DtB[0] != prev_dtb[0] ||
+                           (double)accum.DtB[1] != prev_dtb[1] ||
+                           (double)accum.DtB[2] != prev_dtb[2]);
+            }
+#else
+            const bool any_mhd = false;
+#endif
+#ifdef COSMIC_RAY_FLUID
+            bool any_cr = false;
+            if(track_cc_cr) {
+                for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+                    if((double)accum.DtCosmicRayEnergy[b] != prev_cr_e[b]) {any_cr = true; break;}
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                    if((double)accum.DtCosmicRay_Number_in_Bin[b] != prev_cr_n[b]) {any_cr = true; break;}
+#endif
+                }
+            }
+#else
+            const bool any_cr = false;
+#endif
+            if(any_pe || any_rad || any_mhd || any_cr) {
                 const double rjx = neighbor.P[neighbor.j].Pos[0] - neighbor.ml_crosscut.xc[0];
                 const double rjy = neighbor.P[neighbor.j].Pos[1] - neighbor.ml_crosscut.xc[1];
                 const double rjz = neighbor.P[neighbor.j].Pos[2] - neighbor.ml_crosscut.xc[2];
                 if(rjx*rjx + rjy*rjy + rjz*rjz <= neighbor.ml_crosscut.rb2) {
-                    if(ml_ss_crosscut_key_hit(neighbor.ml_crosscut.keys, neighbor.ml_crosscut.n_keys,
-                                              (uint64_t)neighbor.P[neighbor.j].ID,
-                                              (uint64_t)neighbor.P[neighbor.j].ID_child_number,
-                                              (uint64_t)neighbor.P[neighbor.j].ID_generation)) {
+                    const int hit_slot = ml_ss_crosscut_key_find(
+                        neighbor.ml_crosscut.keys, neighbor.ml_crosscut.n_keys,
+                        (uint64_t)neighbor.P[neighbor.j].ID,
+                        (uint64_t)neighbor.P[neighbor.j].ID_child_number,
+                        (uint64_t)neighbor.P[neighbor.j].ID_generation);
+                    if(hit_slot >= 0) {
                         const double dt_f = active.local.dt_hydrostep_i;
                         if(any_pe) {
                             HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.pe_accum[0], (double)(-Fluxes.v[0] * dt_f));
@@ -673,6 +735,49 @@ struct HydroForceSpec
                                 if(d_rad != 0.0 && isfinite(d_rad)) {
                                     HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.rad_e_accum[b], (double)(-d_rad * dt_f));
                                 }
+                            }
+                        }
+#endif
+#ifdef MAGNETIC
+                        if(any_mhd) {
+                            /* Capture full face DtB change (Fluxes.B + Dedner phi_normal_mean * A_vec) */
+                            for(int d_b = 0; d_b < 3; d_b++) {
+                                const double d_tb = (double)accum.DtB[d_b] - prev_dtb[d_b];
+                                if(d_tb != 0.0 && isfinite(d_tb)) {
+                                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.mhd_b_accum[d_b], (double)(-d_tb * dt_f));
+                                }
+                            }
+                        }
+#endif
+#ifdef COSMIC_RAY_FLUID
+                        if(any_cr) {
+                            const bool cell_e_ok = (neighbor.ml_crosscut.cr_cell_e_accum != nullptr &&
+                                                    hit_slot < neighbor.ml_crosscut.cr_cell_cap);
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                            const bool cell_n_ok = (neighbor.ml_crosscut.cr_cell_n_accum != nullptr &&
+                                                    hit_slot < neighbor.ml_crosscut.cr_cell_cap);
+#endif
+                            for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+                                const double d_cr = (double)accum.DtCosmicRayEnergy[b] - prev_cr_e[b];
+                                if(d_cr != 0.0 && isfinite(d_cr)) {
+                                    const double add_e = -d_cr * dt_f;
+                                    HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.cr_e_accum[b], add_e);
+                                    if(cell_e_ok) {
+                                        HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.cr_cell_e_accum[(size_t)hit_slot * (size_t)N_CR_PARTICLE_BINS + (size_t)b], add_e);
+                                    }
+                                }
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+                                const double d_cn = (double)accum.DtCosmicRay_Number_in_Bin[b] - prev_cr_n[b];
+                                if(d_cn != 0.0 && isfinite(d_cn)) {
+                                    const double add_n = -d_cn * dt_f;
+                                    if(neighbor.ml_crosscut.cr_n_accum != nullptr) {
+                                        HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.cr_n_accum[b], add_n);
+                                    }
+                                    if(cell_n_ok) {
+                                        HYDRO_ATOMIC_ADD(&neighbor.ml_crosscut.cr_cell_n_accum[(size_t)hit_slot * (size_t)N_CR_PARTICLE_BINS + (size_t)b], add_n);
+                                    }
+                                }
+#endif
                             }
                         }
 #endif

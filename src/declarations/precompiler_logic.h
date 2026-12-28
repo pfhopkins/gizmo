@@ -1688,6 +1688,12 @@
 #define RT_IMPLICIT_SCHUR_SELF_TEST
 #endif
 
+/* Strictly classical GPU-resident implicit full-spectrum Mimetic D^T W D Cosmic-Ray Schur-PCG solver
+ * + symmetric Strang-split CR cooling/losses/streaming (zero ML dependency, zero bytes added to P/CellP). */
+#if (defined(CR_IMPLICIT_SCHUR) || defined(ML_SUPERSTEP)) && defined(COSMIC_RAY_FLUID) && !defined(GIZMO_ML_STANDALONE_TEST)
+#define CR_IMPLICIT_SCHUR_CORE
+#endif
+
 /* enable radiation pressure forces unless they have been explicitly disabled */
 #if defined(RADTRANSFER) && !defined(RT_DISABLE_RAD_PRESSURE) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
 #define RT_RAD_PRESSURE_FORCES

@@ -320,7 +320,7 @@ static double chimes_heating_rate_conversion(double density_cgs)
 }
 #endif
 COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int nonfatal_probe = 0);
+COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int nonfatal_probe = 0, double dt_chem_override = -1.0);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -2375,7 +2375,7 @@ void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particl
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
         struct CoolingFinalState docooling_state;
-        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state, nonfatal_probe);
+        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state, nonfatal_probe, dtime_override);
         if(nonfatal_probe && (!(unew >= 0.0) || !isfinite(unew))) {
             if(probe_failed_out) {*probe_failed_out = 1;}
             return;
@@ -2635,6 +2635,7 @@ struct CoolingCRHeatCache {
     double coul_sum;
     /* T-independent cell invariants hoisted once per DoCooling solve (bitwise identical to per-eval computation). */
     int cell_valid;
+    double dt_chem_override;
     double T_cmb_radeff;
     double local_gammamultiplier;
 #if defined(COOL_LOW_TEMPERATURES)
@@ -2666,9 +2667,10 @@ static int g_ml_cooling_nonfatal_probe = 0;
  * Arguments are passed in code units, density is proper density.
  */
 COOLING_SOLVE_FUNCTION
-double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int nonfatal_probe)
+double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int nonfatal_probe, double dt_chem_override)
 {
     (void)nonfatal_probe;
+    (void)dt_chem_override;
     double u, du; u=0; du=0;
     if(final_state_out) { final_state_out->valid = 0; }
     if(rho <= 0 || dt == 0) {return DMAX(u,All.MinEgySpec);}
@@ -2803,6 +2805,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
     CoolingCRHeatCache cr_heat_cache = {};
+    cr_heat_cache.dt_chem_override = dt_chem_override;
     if(target >= 0) {
         cr_heat_cache.cell_valid = 1;
         cr_heat_cache.T_cmb_radeff = get_background_radiation_temperature_for_emission_corrections(target, cell);
@@ -3088,7 +3091,8 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             nullptr;
 #endif
         const double lgm_fin = (cr_heat_cache.cell_valid && target >= 0) ? cr_heat_cache.local_gammamultiplier : -1.0;
-        double temp_final = convert_u_to_temp_impl(u, rho, target, &ne_final, &nHI, &nHII, &nHeI, &nHeII, &nHeIII, &mu_final, pp, cell, &tables_view_fin, rt_sums_fin, lgm_fin);
+        const double dt_chem_fin = cr_heat_cache.dt_chem_override;
+        double temp_final = convert_u_to_temp_impl(u, rho, target, &ne_final, &nHI, &nHII, &nHeI, &nHeII, &nHeIII, &mu_final, pp, cell, &tables_view_fin, rt_sums_fin, lgm_fin, dt_chem_fin);
         *ne_eval = ne_final; /* what the caller saves, and what seeds the next step */
         cell[target].Ne = ne_final; cell[target].HI = nHI;
         cell[target].MeanMolecularWeight = mu_final; /* the composition half of the cache: it stays valid as the energy moves */
@@ -3264,7 +3268,8 @@ double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne
         nullptr;
 #endif
     const double lgm_u = have_cell_cache ? cr_cache->local_gammamultiplier : -1.0;
-    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u);
+    const double dt_chem_u = cr_cache ? cr_cache->dt_chem_override : -1.0;
+    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u, dt_chem_u);
     double Lambda = CoolingRate_cached(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, cr_cache);
     return Lambda;
 }
@@ -3355,7 +3360,8 @@ double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double 
 #else
                 nullptr;
 #endif
-            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier);
+            const double dt_chem_c = cr_cache ? cr_cache->dt_chem_override : -1.0;
+            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier, dt_chem_c);
         }
         *n_elec_eval = n_elec; /* save this value for the output cycle */
         LambdaCompton = evaluate_Compton_heating_cooling_rate(target,T,nHcgs,n_elec,shieldfac, cell); /* note this can have either sign: heating or cooling */
@@ -8868,11 +8874,13 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
                                  double *u_out, double *ne_out,
                                  double *net_cool_rate_out, double *dlnL_dlnT_out,
                                  const double *du_hydro_in,
-                                 uint8_t *probe_valid_out)
+                                 uint8_t *probe_valid_out,
+                                 double *hi_out)
 {
 #if defined(CHIMES) || defined(COOL_GRACKLE)
     (void)n_cells; (void)p_idx; (void)u_in; (void)rho_in; (void)dt_in; (void)ne_in;
-    (void)u_out; (void)ne_out; (void)net_cool_rate_out; (void)dlnL_dlnT_out; (void)du_hydro_in; (void)probe_valid_out;
+    (void)u_out; (void)ne_out; (void)net_cool_rate_out; (void)dlnL_dlnT_out; (void)du_hydro_in;
+    (void)probe_valid_out; (void)hi_out;
     return false;
 #else
     if(n_cells <= 0) {return true;}
@@ -8920,7 +8928,7 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
             CoolingShockDebit sd{};
             double unew = u0;
             if(dt_k > 0.0) {
-                unew = DoCooling(u0, rho_phys, dt_k, ne_g, &ne_eval, 0, &p_tmp, &c_tmp, sd, nullptr);
+                unew = DoCooling(u0, rho_phys, dt_k, ne_g, &ne_eval, 0, &p_tmp, &c_tmp, sd, nullptr, 1, dt_k);
             }
             if(!isfinite(unew) || !(unew > 0.0)) {
                 ok_all = 0;
@@ -8930,6 +8938,10 @@ bool ml_cooling_eval_exact_batch(int n_cells, const int *p_idx,
         }
         if(ne_out) {
             ne_out[k] = isfinite(ne_eval) ? ne_eval : ne_g;
+        }
+        if(hi_out) {
+            const double hi_val = (double)c_tmp.HI;
+            hi_out[k] = (isfinite(hi_val) && hi_val >= 0.0) ? DMIN(1.0, hi_val) : 0.0;
         }
         if(net_cool_rate_out || dlnL_dlnT_out || probe_valid_out) {
             double ne_r = ne_g;
@@ -8983,7 +8995,8 @@ void ml_cooling_refresh_cells(int n_cells, const int *p_idx)
 #endif
         double mu_g = 1.0, ne_g = DMAX(1.0e-12, (double)CellP[i].Ne);
         double nH0_g = 0.0, nHp_g = 0.0, nHe0_g = 0.0, nHep_g = 0.0, nHepp_g = 0.0;
-        const double T_cur = convert_u_to_temp(u_cur, CellP[i].Density * All.cf_a3inv, i,
+        const double T_cur = convert_u_to_temp(u_cur * UNIT_SPECEGY_IN_CGS,
+                                               CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS, i,
                                                &ne_g, &nH0_g, &nHp_g, &nHe0_g, &nHep_g, &nHepp_g,
                                                &mu_g, P, CellP);
         if(isfinite(ne_g) && ne_g >= 0.0) {CellP[i].Ne = ne_g;}
@@ -9045,6 +9058,130 @@ bool ml_cooling_step_scratch_cells(int n_cells, struct particle_data *P_sub,
     All.Transport_Subcycle_dt_fraction = saved_tsub_frac;
 #endif
     return (any_fail == 0) && !gizmo_gpu_device_has_error();
+#endif
+}
+
+double ml_cooling_uvb_gJH0(void)
+{
+#if defined(CHIMES) || defined(COOL_GRACKLE)
+    return 0.0;
+#else
+    return (double)CoolTables.gJH0;
+#endif
+}
+
+#if (defined(COOL_MOLECFRAC_NONEQM) || defined(OUTPUT_MOLECULAR_FRACTION)) && !defined(CHIMES) && !defined(COOL_GRACKLE)
+KOKKOS_INLINE_FUNCTION
+static struct CoolingFinalState ml_cooling_build_fmol_state(int i, double T_i, double ne_i, double hi_i,
+                                                            struct particle_data *kp)
+{
+    const double hi_c   = DMAX(0.0, DMIN(1.0, hi_i));
+    const double ne_c   = DMAX(0.0, DMIN(2.0, ne_i));
+    const double nHII   = DMAX(0.0, 1.0 - hi_c);
+    const double yHe    = yhelium(i, kp);
+    const double ne_He  = DMAX(0.0, ne_c - nHII);
+    const double nHeIII = DMAX(0.0, DMIN(yHe, ne_He - yHe));
+    const double nHeII  = DMAX(0.0, DMIN(yHe - nHeIII, ne_He - 2.0 * nHeIII));
+    const double nHeI   = DMAX(0.0, yHe - nHeII - nHeIII);
+    struct CoolingFinalState fs{};
+    fs.temperature = T_i;
+    fs.ne          = ne_c;
+    fs.nHI         = hi_c;
+    fs.nHII        = nHII;
+    fs.nHeI        = nHeI;
+    fs.nHeII       = nHeII;
+    fs.nHeIII      = nHeIII;
+    fs.lgm         = -1.0;
+    fs.valid       = 1;
+    return fs;
+}
+
+KOKKOS_INLINE_FUNCTION
+static void ml_cooling_update_fmol_single_cell(int i, int slot_k, const double *pre_tnh,
+                                               struct particle_data *kp, struct gas_cell_data *kc)
+{
+    const double dtime = get_particle_timestep_in_physical(i, kp);
+    if(!(dtime > 0.0) || !(kc[i].Mass > 0.0) || kp[i].Type != 0) {return;}
+    const double T_post  = (double)kc[i].Temperature;
+    const double hi_post = DMAX(0.0, DMIN(1.0, (double)kc[i].HI));
+#ifdef COOL_MOLECFRAC_NONEQM
+    /* Reproduce native Strang-split two-half-step H2 update (0.5*dt at pre-cooling state +
+     * 0.5*dt at post-cooling state, matching do_the_cooling_for_particle_dt). */
+    const double dt_half_cgs = 0.5 * dtime * UNIT_TIME_IN_CGS;
+    if(pre_tnh) {
+        const double T_pre  = pre_tnh[3 * slot_k + 0];
+        const double ne_pre = pre_tnh[3 * slot_k + 1];
+        const double hi_pre = pre_tnh[3 * slot_k + 2];
+        if(T_pre > 3.0e5 || hi_pre <= MIN_REAL_NUMBER) {
+            kc[i].MolecularMassFraction_perNeutralH = 0;
+            kc[i].MolecularMassFraction             = 0;
+        } else {
+            const struct CoolingFinalState fs_pre = ml_cooling_build_fmol_state(i, T_pre, ne_pre, hi_pre, kp);
+            update_explicit_molecular_fraction_impl(i, dt_half_cgs, kp, kc, &fs_pre);
+        }
+    }
+    if(T_post > 3.0e5 || hi_post <= MIN_REAL_NUMBER) {
+        kc[i].MolecularMassFraction_perNeutralH = 0;
+        kc[i].MolecularMassFraction             = 0;
+        return;
+    }
+    const struct CoolingFinalState fs_post =
+        ml_cooling_build_fmol_state(i, T_post, (double)kc[i].Ne, hi_post, kp);
+    update_explicit_molecular_fraction_impl(i, pre_tnh ? dt_half_cgs : (dtime * UNIT_TIME_IN_CGS), kp, kc, &fs_post);
+#else
+    (void)slot_k; (void)pre_tnh;
+    if(T_post > 3.0e5 || hi_post <= MIN_REAL_NUMBER) {
+        kc[i].MolecularMassFraction = 0;
+        return;
+    }
+    const double ne_i    = DMAX(0.0, DMIN(2.0, (double)kc[i].Ne));
+    const double nHcgs   = kc[i].nHcgs();
+    const double logT    = log10(DMAX(1.0, T_post));
+    const double lgm     = return_local_gammamultiplier(i, kc);
+    const double shield  = return_uvb_shieldfac(i, lgm * CoolTables.gJH0 / 1.0e-12, nHcgs, logT, kc);
+    kc[i].MolecularMassFraction = Get_Gas_Molecular_Mass_Fraction(
+        i, T_post, hi_post, ne_i, sqrt(DMAX(0.0, shield)) * (CoolTables.gJH0 / 2.29e-10), kp, kc);
+#endif
+}
+#endif
+
+void ml_cooling_update_fmol_accepted_dev(const void *exec_opaque, int n_active,
+                                         const int *d_map, const uint8_t *d_ood,
+                                         const double *d_pre_tnh)
+{
+#if (defined(COOL_MOLECFRAC_NONEQM) || defined(OUTPUT_MOLECULAR_FRACTION)) && !defined(CHIMES) && !defined(COOL_GRACKLE)
+    if(n_active <= 0 || !d_map || !d_ood) {return;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    const Kokkos::DefaultExecutionSpace exec = exec_opaque
+        ? *static_cast<const Kokkos::DefaultExecutionSpace *>(exec_opaque)
+        : Kokkos::DefaultExecutionSpace{};
+    struct particle_data *kp = P;
+    struct gas_cell_data *kc = CellP;
+    Kokkos::parallel_for("ml_op_cooling_fmol_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
+        KOKKOS_LAMBDA(const int k) {
+            if(d_ood[k] != 0u) {return;}
+            ml_cooling_update_fmol_single_cell(d_map[k], k, d_pre_tnh, kp, kc);
+        });
+#else
+    (void)exec_opaque; (void)n_active; (void)d_map; (void)d_ood; (void)d_pre_tnh;
+#endif
+}
+
+void ml_cooling_update_fmol_accepted_host(int n_active, const int *h_indices,
+                                          const uint8_t *is_ood,
+                                          const double *h_pre_tnh)
+{
+#if (defined(COOL_MOLECFRAC_NONEQM) || defined(OUTPUT_MOLECULAR_FRACTION)) && !defined(CHIMES) && !defined(COOL_GRACKLE)
+    if(n_active <= 0 || !h_indices || !is_ood) {return;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_active >= 64)
+#endif
+    for(int k = 0; k < n_active; k++) {
+        if(is_ood[k] != 0u) {continue;}
+        ml_cooling_update_fmol_single_cell(h_indices[k], k, h_pre_tnh, P, CellP);
+    }
+#else
+    (void)n_active; (void)h_indices; (void)is_ood; (void)h_pre_tnh;
 #endif
 }
 #endif /* ML_NEURAL_POTENTIAL && COOLING */
