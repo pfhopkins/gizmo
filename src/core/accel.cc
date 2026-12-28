@@ -73,7 +73,7 @@ void compute_grav_accelerations(void)
 
 
 
-void compute_hydro_densities_and_forces(void)
+void compute_hydro_densities_and_forces(bool allow_defer_hf_final)
 {
   if(All.TotN_gas > 0)
     {
@@ -195,7 +195,7 @@ void compute_hydro_densities_and_forces(void)
         dynamic_diff_calc(); /* This MUST be called immediately following gradient calculations */
 #endif
         double t_bench_hydro_start = my_second(); double child0_hydro = CPU_ChildCharged;
-        hydro_force();		/* adds hydrodynamical accelerations and computes du/dt  */
+        hydro_force(allow_defer_hf_final);		/* adds hydrodynamical accelerations and computes du/dt  */
         cpu_charge(CPU_HYDCOMPUTE, cpu_minus_children(timediff(t_bench_hydro_start, my_second()), child0_hydro));
         /* Hydro corridor exit: reset mode to UNSET. Any unexpected
          * gizmo_hydro_corridor_get_mode() outside the corridor span will
@@ -271,6 +271,13 @@ static void shearing_sheet_coriolis_boris(void)
 
 void compute_additional_forces_for_all_particles(void)
 {
+    /* Keep this guard synchronized with every active consumer in this function
+     * body below: when hydro_force(true) deferred hf_final_gpu into kick2, any
+     * non-empty additional-force consumer must drain hf_final_gpu first. */
+#if defined(DM_FUZZY) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(CBE_INTEGRATOR_OWN_MESH) \
+    || defined(DM_SIDM) || defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) || defined(BOX_SHEARING)
+    hydro_force_finish_final_async();
+#endif
 #if defined(DM_FUZZY)
     DMGrad_gradient_calc();
 #endif

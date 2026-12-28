@@ -99,7 +99,7 @@ struct HydroForceActiveData
 
 /* NeighborData carries the integer j plus the j-owning rank's pointers /
  * gates. hydro_accumulate_neighbor indexes P[j] / CellP[j] for ~30 fields
- * AND dereferences TimeBinActive_ptr / need_wakeup_ptr on the j-owning rank.
+ * AND checks TimeBinActive_mask / need_wakeup_ptr on the j-owning rank.
  * load_neighbor populates these from the evaluating rank's ctx (peer ctx on
  * Mode B remote, origin ctx everywhere else), so the same Spec compiles
  * cleanly for all dispatch paths. */
@@ -109,20 +109,20 @@ struct HydroForceNeighborData
     struct particle_data *P;
     struct gas_cell_data *CellP;
     struct particle_data *P_write;              /* canonical live P for atomic wakeup writes */
-    int                  *TimeBinActive_ptr;    /* evaluating ctx UVM */
-    int                  *need_wakeup_ptr;      /* evaluating ctx UVM */
+    uint64_t              TimeBinActive_mask;   /* evaluating ctx bitmask (TIMEBINS <= 64) */
+    int                  *need_wakeup_ptr;      /* evaluating ctx DeviceSpace/host int[1] */
     HydroGhostTouches ghost_touches;
     WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar */
 };
 
-/* DeviceContext extension. UVM pointers backing the per-call scratch the
- * pair body atomically writes (need_wakeup_uvm) or reads (TimeBinActive_uvm).
- * Trivially copyable — captured by value into Kokkos device lambdas
- * (static_assert in runner). */
+/* DeviceContext extension. TimeBinActive_mask is passed by value (zero HMM
+ * reads); need_wakeup_dev backs the per-call wakeup flag in DeviceSpace on GPU
+ * (or host heap on host_only). Trivially copyable — captured by value into
+ * Kokkos device lambdas (static_assert in runner). */
 struct HydroForceDeviceContext : NeighborLoopDeviceContextBase
 {
-    int  *TimeBinActive_uvm;   /* UVM int[TIMEBINS]; populate copies from host */
-    int  *need_wakeup_uvm;     /* UVM int[1]; populate inits to 0 */
+    uint64_t TimeBinActive_mask; /* bit b set iff TimeBinActive[b] != 0 */
+    int     *need_wakeup_dev;    /* DeviceSpace (or host_only) int[1] */
     HydroGhostTouches ghost_touches;
     WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar (global UVM) */
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
@@ -573,8 +573,8 @@ struct HydroForceSpec
         nb.P                  = ctx.P;
         nb.CellP              = ctx.CellP;
         nb.P_write            = (ctx.P_write != nullptr) ? ctx.P_write : ctx.P;
-        nb.TimeBinActive_ptr  = ctx.TimeBinActive_uvm;
-        nb.need_wakeup_ptr    = ctx.need_wakeup_uvm;
+        nb.TimeBinActive_mask = ctx.TimeBinActive_mask;
+        nb.need_wakeup_ptr    = ctx.need_wakeup_dev;
         nb.wakeup_dirty       = ctx.wakeup_dirty;
         nb.ghost_touches      = ctx.ghost_touches;
         return nb;
@@ -620,7 +620,7 @@ struct HydroForceSpec
             accum, kernel, Fluxes, neighbor.j,
             active.local.dt_hydrostep_i,
             neighbor.P, neighbor.CellP,
-            neighbor.TimeBinActive_ptr,
+            neighbor.TimeBinActive_mask,
             neighbor.need_wakeup_ptr,
             neighbor.wakeup_dirty, HYDRO_PAIR_HYDRO_PASS, nullptr,
             active.precomp, nullptr, neighbor.P_write, neighbor.ghost_touches);

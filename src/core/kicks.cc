@@ -135,10 +135,12 @@ void do_second_halfstep_kick(bool defer_completion)
 {
     int i; integertime ti_step, tstart=0, tend=0;
 #ifdef KETJU_REGULARIZATION
+    hydro_force_finish_final_async();
     ketju_set_end_velocities(); /* members whose step ends: the end velocity of MSTAR replaces the chord velocity they drifted with */
 #endif
 
 #if defined(CBE_INTEGRATOR_OWN_MESH)
+    hydro_force_finish_final_async();
     /* Palindromic operator split: kick1 is gravity->CBE; kick2 is CBE->gravity,
      * so the full step is G C | C G — symmetric in the gravity/CBE coupling
      * (2nd-order split instead of 1st). Run the CBE kick BEFORE BOTH gravity
@@ -168,6 +170,7 @@ void do_second_halfstep_kick(bool defer_completion)
 #ifdef PMGRID
     if(All.PM_Ti_endstep == All.Ti_Current)	/* second-half PM long-range kick — AFTER the CBE block so all of gravity (PM long-range + short-range) lands on one side of the CBE kick, keeping kick2 = C->G palindromic with kick1 G->C. */
     {
+        hydro_force_finish_final_async();
         ti_step = All.PM_Ti_endstep - All.PM_Ti_begstep;
         tstart = All.PM_Ti_begstep + ti_step / 2;
         tend = tstart + ti_step / 2;
@@ -186,6 +189,7 @@ void do_second_halfstep_kick(bool defer_completion)
 #endif
     if(!kick2_ran_gpu)
     {
+    hydro_force_finish_final_async();
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
     step_materialize_active();
 #endif

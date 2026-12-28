@@ -627,7 +627,9 @@ void spawn_sink_wind_feedback(void)
             particle_arena::fields(particle_arena::FG_GEOM)
             | particle_arena::fields(particle_arena::FG_TIMEBIN)
             | particle_arena::fields(particle_arena::FG_SINK)
-            | particle_arena::fields(particle_arena::FG_HYDRO_PRIM));
+            | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+            | particle_arena::fields(particle_arena::FG_THERM_COOL)
+            | particle_arena::fields(particle_arena::FG_RT));
     }
     Gas_split       = n_particles_split;                    // specific to the local processor //
 }

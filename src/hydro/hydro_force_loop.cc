@@ -129,19 +129,23 @@ GHOST_WRITEBACK_BUNDLE_END(hydro_force)
  *   Kokkos::finalize() via hydro_force_device_ctx_pool_release()).
  * ========================================================================== */
 
-/* Persistent tiny SharedSpace pool for TimeBinActive_uvm[TIMEBINS] + need_wakeup_uvm[1]
+/* Persistent tiny DeviceSpace + PinnedHostSpace wakeup flag for HydroForceSpec
+ * (zero SharedSpace HMM page faults; TimeBinActive is passed by-value as uint64_t),
  * plus persistent DeviceSpace active-index staging for GPU preloop/final passes
  * (released before Kokkos::finalize() via hydro_force_device_ctx_pool_release()). */
-static int *g_hf_tb_uvm  = nullptr;
-static int *g_hf_nw_uvm  = nullptr;
+static int *g_hf_nw_dev  = nullptr;
+static int *g_hf_nw_pin  = nullptr;
+static int  g_hf_nw_dev_dirty = 1;
 static int *g_hf_act_dev = nullptr;
 static int  g_hf_act_cap = 0;
 static void *g_hf_final_done = nullptr;
 static bool g_hf_final_pending = false;
+static bool g_hf_final_uses_native_act = false;
+static uint64_t g_hf_final_seq = 0;
 static bool g_hf_overlap_armed = false;
 static bool g_hf_final_overlapped_ran = false;
 static const int HF_ACT_DEV_RETAIN_CAP = 2 * 1024 * 1024; /* 8 MiB retention cap */
-static int  g_hf_last_call_had_wakeup = 1;   /* conservative default; cleared by cleanup_device_context when *need_wakeup_uvm==0 */
+static int  g_hf_last_call_had_wakeup = 1;   /* conservative default; cleared by cleanup_device_context when *g_hf_nw_pin==0 */
 
 static void hf_trim_oversized_act_dev(void)
 {
@@ -152,14 +156,45 @@ static void hf_trim_oversized_act_dev(void)
     }
 }
 
+uint64_t hydro_force_final_pending_seq(void)
+{
+    return g_hf_final_pending ? g_hf_final_seq : 0ULL;
+}
+
+void hydro_force_finish_final_async(uint64_t drained_up_to_seq)
+{
+    if(!g_hf_final_pending) {return;}
+    const bool already_drained = (drained_up_to_seq != 0ULL && drained_up_to_seq >= g_hf_final_seq);
+    bool ok = true;
+    if(!already_drained) {
+        const int q = g_hf_final_done ? gizmo_gpu_stream_event_query(g_hf_final_done) : -1;
+        if(q == 0) {
+            ok = (gizmo_gpu_stream_event_sync(g_hf_final_done) == 0);
+        } else if(q < 0) {
+            ok = false;
+        }
+    }
+    g_hf_final_pending = false;
+    g_hf_final_uses_native_act = false;
+    if(!ok) {
+        gizmo_gpu_fence_device();
+        gizmo_request_controlled_stop(90009001, "Hydro finalization event failed", __FILE__, __LINE__, __FUNCTION__);
+    } else if(!already_drained) {
+        gizmo_gpu_check_last_error("hf_final_gpu", 0, 0);
+    }
+    hf_trim_oversized_act_dev();
+}
+
 void hydro_force_device_ctx_pool_release(void)
 {
+    hydro_force_finish_final_async();
     ghost_writeback_hydro_device_release();
     gizmo_gpu_stream_event_destroy(g_hf_final_done);
     g_hf_final_done = nullptr;
     if(g_hf_act_dev) { gizmo_gpu_free_device(g_hf_act_dev); g_hf_act_dev = nullptr; g_hf_act_cap = 0; }
-    if(g_hf_nw_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hf_nw_uvm); g_hf_nw_uvm = nullptr; }
-    if(g_hf_tb_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hf_tb_uvm); g_hf_tb_uvm = nullptr; }
+    if(g_hf_nw_dev) { gizmo_gpu_free_device(g_hf_nw_dev); g_hf_nw_dev = nullptr; }
+    if(g_hf_nw_pin) { gizmo_gpu_free_pinned_host(g_hf_nw_pin); g_hf_nw_pin = nullptr; }
+    g_hf_nw_dev_dirty = 1;
 }
 
 void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
@@ -167,30 +202,40 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
 {
     /* All owned pointers null before the first request, so a failure part-way
      * leaves nothing indeterminate for cleanup_device_context to release. */
-    ctx.TimeBinActive_uvm = NULL; ctx.need_wakeup_uvm = NULL;
+    ctx.TimeBinActive_mask = hydro_pack_timebin_active_mask(TimeBinActive);
+    ctx.need_wakeup_dev = NULL;
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     ctx.ismdc_uvm = nullptr;
 #endif
     ctx.ghost_touches = ctx.host_only ? HydroGhostTouches{} : ghost_writeback_hydro_device_view();
     ctx.wakeup_dirty = wakeup_sidecar_device_view();   /* global UVM sidecar; kernel marks on wakeup */
     if(ctx.host_only) {
-        ctx.TimeBinActive_uvm = new (std::nothrow) int[TIMEBINS];
-        ctx.need_wakeup_uvm = new (std::nothrow) int[1];
+        ctx.need_wakeup_dev = new (std::nothrow) int[1];
+        if(ctx.need_wakeup_dev) { *ctx.need_wakeup_dev = 0; }
     } else {
-        if(!g_hf_tb_uvm) { g_hf_tb_uvm = (int *) gizmo_gpu_alloc_shared(TIMEBINS * sizeof(int), "hf_timebin_uvm"); }
-        if(!g_hf_nw_uvm) { g_hf_nw_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), "hf_wakeup_uvm"); }
-        ctx.TimeBinActive_uvm = g_hf_tb_uvm;
-        ctx.need_wakeup_uvm   = g_hf_nw_uvm;
+        if(!g_hf_nw_dev) {
+            g_hf_nw_dev = (int *) gizmo_gpu_alloc_device(sizeof(int), "hf_wakeup_dev");
+            g_hf_nw_dev_dirty = 1;
+        }
+        if(!g_hf_nw_pin) {
+            g_hf_nw_pin = (int *) gizmo_gpu_alloc_pinned_host(sizeof(int), "hf_wakeup_pin");
+        }
+        if(g_hf_nw_dev && g_hf_nw_pin) {
+            ctx.need_wakeup_dev = g_hf_nw_dev;
+            if(g_hf_nw_dev_dirty) {
+                const Kokkos::DefaultExecutionSpace exec;
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_dev), 0);
+            }
+        }
     }
-    if(!ctx.TimeBinActive_uvm || !ctx.need_wakeup_uvm) {
+    if(!ctx.need_wakeup_dev) {
         ctx.populate_failed = 1;
         gizmo_request_controlled_stop(7722,
-            "hydro forces: could not stage the timebin table; the forces are not computed",
+            "hydro forces: could not stage the wakeup flag; the forces are not computed",
             __FILE__, __LINE__, __FUNCTION__);
         return;
     }
-    for(int k = 0; k < TIMEBINS; k++) { ctx.TimeBinActive_uvm[k] = TimeBinActive[k]; }
-    *ctx.need_wakeup_uvm = 0;
 
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     /* Host-precompute per-active ISMDustChem passive-scalar diffusion values.
@@ -242,21 +287,35 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
         ctx.ismdc_uvm = nullptr;
     }
 #endif
-    if(ctx.need_wakeup_uvm) {
-        if(*ctx.need_wakeup_uvm) {
+    if(ctx.need_wakeup_dev) {
+        int nw_val = 0;
+        const bool clean_finish = !ctx.populate_failed && !gizmo_controlled_stop_local_reason();
+        if(ctx.host_only) {
+            nw_val = *ctx.need_wakeup_dev;
+            delete[] ctx.need_wakeup_dev;
+        } else if(g_hf_nw_pin && ctx.need_wakeup_dev == g_hf_nw_dev) {
+            try {
+                Kokkos::deep_copy(
+                    Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_pin),
+                    Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_dev));
+                nw_val = *g_hf_nw_pin;
+            } catch(...) {
+                nw_val = 1;
+                g_hf_nw_dev_dirty = 1;
+            }
+            if(nw_val != 0 || !clean_finish) {
+                g_hf_nw_dev_dirty = 1;
+            } else {
+                g_hf_nw_dev_dirty = 0;
+            }
+        }
+        if(nw_val) {
             NeedToWakeupParticles_local = 1;
             g_hf_last_call_had_wakeup = 1;
-        } else if(!ctx.populate_failed) {
+        } else if(clean_finish) {
             g_hf_last_call_had_wakeup = 0;
         }
-        if(ctx.host_only) { delete[] ctx.need_wakeup_uvm; }
-        else if(ctx.need_wakeup_uvm != g_hf_nw_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm); }
-        ctx.need_wakeup_uvm = nullptr;
-    }
-    if(ctx.TimeBinActive_uvm) {
-        if(ctx.host_only) { delete[] ctx.TimeBinActive_uvm; }
-        else if(ctx.TimeBinActive_uvm != g_hf_tb_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm); }
-        ctx.TimeBinActive_uvm = nullptr;
+        ctx.need_wakeup_dev = nullptr;
     }
 }
 
@@ -1490,17 +1549,24 @@ int hydro_force_final_gpu(void)
         hydro_force_final_one(d_act[idx], kp, kc);
     });
     device_end(phase);
-#if !defined(TURB_DRIVING) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
-    /* The next host user is after corridor cleanup. Reuse any completion
-     * already supplied by parking or releasing the CSR at that boundary. */
+#if !defined(TURB_DRIVING) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) && !defined(HYDRO_DIFFERENTIABLE)
+    /* The next host user is after corridor cleanup (or after kick2 when native
+     * step_active.ids is live and the step loop permits deferral). */
     if(borrowed || discrete_rows) {
         if(!g_hf_final_done) {g_hf_final_done = gizmo_gpu_stream_event_create();}
         g_hf_final_pending = g_hf_final_done && gizmo_gpu_stream_event_record(g_hf_final_done) == 0;
+        if(g_hf_final_pending) {
+            g_hf_final_uses_native_act = native && discrete_rows;
+            ++g_hf_final_seq;
+        }
     }
 #endif
-    if(!g_hf_final_pending) {exec.fence("hf_final_gpu");}
+    if(!g_hf_final_pending) {
+        exec.fence("hf_final_gpu");
+        g_hf_final_uses_native_act = false;
+    }
     gizmo_gpu_check_last_error("hf_final_gpu", rows, 0);
-    hf_trim_oversized_act_dev();
+    if(!g_hf_final_pending) {hf_trim_oversized_act_dev();}
     return 1;
     } catch(const std::exception &) {
         if(phase.p) {device_end(phase);}
@@ -2392,8 +2458,9 @@ size_t hydro_corridor_pre_hydro_force_payload_bytes(void)
 #endif
 }
 
-void hydro_force(void)
+void hydro_force(bool allow_defer_hf_final)
 {
+    hydro_force_finish_final_async();
     cpu_charge(CPU_MISC, measure_time());
     double t00_truestart = my_second();
     double t_preloop_start = my_second();
@@ -2509,14 +2576,11 @@ void hydro_force(void)
 #ifdef OTH_P0_SCOREBOARD
     if(ThisTask == 0 && All.NumCurrentTiStep % 100 == 0) {nlr_corridor_print_read_sites();}
 #endif
-    if(g_hf_final_pending) {
-        if(gizmo_gpu_stream_event_query(g_hf_final_done) != 1 && gizmo_gpu_stream_event_sync(g_hf_final_done) != 0) {
-            gizmo_gpu_fence_device();
-            gizmo_request_controlled_stop(90009001, "Hydro finalization event failed", __FILE__, __LINE__, __FUNCTION__);
-        }
-        g_hf_final_pending = false;
+    if(g_hf_final_pending && (!allow_defer_hf_final || !g_hf_final_uses_native_act)) {
+        hydro_force_finish_final_async();
+    } else if(!g_hf_final_pending) {
+        hf_trim_oversized_act_dev();
     }
-    hf_trim_oversized_act_dev();
 
 #ifdef OTH_P0_SCOREBOARD
     if(ThisTask == 0) {

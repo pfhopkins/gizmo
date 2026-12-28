@@ -120,7 +120,7 @@ void hydro_accumulate_neighbor(
     struct Conserved_var_Riemann &Fluxes,
     int j, double dt_hydrostep_i,
     struct particle_data *P, struct gas_cell_data *CellP,
-    int *TimeBinActive_arr, int *NeedToWakeup_flag,
+    uint64_t TimeBinActive_mask, int *NeedToWakeup_flag,
     const WakeupDirtyDeviceView &WakeupDirty_view, int substep_mode, double *substep_vsig,
     const PrecompT &precomp,
     struct transport_substep_pair_geom *substep_geom = nullptr,
@@ -128,7 +128,7 @@ void hydro_accumulate_neighbor(
     const HydroGhostTouches &ghost_touches = {})
 {
     int k;
-    if(substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY && (!TimeBinActive_arr || TimeBinActive_arr[P[j].TimeBin])) return;
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY && hydro_timebin_is_active_mask(TimeBinActive_mask, P[j].TimeBin)) return;
     if(P[j].Mass <= 0) return;
     if(CellP[j].Density <= 0) return;
 #ifdef GALSF_SUBGRID_WINDS
@@ -199,7 +199,7 @@ void hydro_accumulate_neighbor(
      * sub-step 0 is only needed for inactive neighbors j that can receive wakeups. */
     const bool substep_first_no_riemann = (substep_mode == HYDRO_PAIR_SUBSTEP_FIRST)
                                           && (substep_vsig == nullptr)
-                                          && (!TimeBinActive_arr || TimeBinActive_arr[P[j].TimeBin]);
+                                          && hydro_timebin_is_active_mask(TimeBinActive_mask, P[j].TimeBin);
 #else
     const bool substep_first_no_riemann = false;
 #endif
@@ -421,7 +421,7 @@ void hydro_accumulate_neighbor(
 #endif
                                          out,
                                          substep_first_no_riemann ? HYDRO_PAIR_SUBSTEP_LATER : substep_mode,
-                                         TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_view, P_write, ghost_touches);
+                                         TimeBinActive_mask, NeedToWakeup_flag, WakeupDirty_view, P_write, ghost_touches);
     }
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_vsig) {*substep_vsig = kernel.vsig;}
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_geom) {
@@ -837,7 +837,7 @@ void hydro_accumulate_neighbor(
 
     /* Wakeup check: if j is inactive and signal velocity exceeds threshold,
        flag it for wakeup. Uses Kokkos atomics for thread safety. */
-    if(TimeBinActive_arr && !(TimeBinActive_arr[P[j].TimeBin]))
+    if(!hydro_timebin_is_active_mask(TimeBinActive_mask, P[j].TimeBin))
     {
         if(vsig_timestep > WAKEUP * CellP[j].MaxSignalVel) {
             int wakeup_val = wakeup_flag_from_timebin(local.TimeBin);

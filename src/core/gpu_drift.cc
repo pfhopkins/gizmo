@@ -1152,7 +1152,7 @@ struct StepDriftSummary {
 struct StepDriftSummaryReducer {
     using reducer = StepDriftSummaryReducer;
     using value_type = StepDriftSummary;
-    using result_view_type = Kokkos::View<StepDriftSummary, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryUnmanaged>;
+    using result_view_type = Kokkos::View<StepDriftSummary, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
     result_view_type value;
 
     KOKKOS_INLINE_FUNCTION explicit StepDriftSummaryReducer(result_view_type v) : value(v) {}
@@ -1178,7 +1178,7 @@ struct StepTransportBounds {
 struct StepTransportBoundsReducer {
     using reducer = StepTransportBoundsReducer;
     using value_type = StepTransportBounds;
-    using result_view_type = Kokkos::View<StepTransportBounds, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryUnmanaged>;
+    using result_view_type = Kokkos::View<StepTransportBounds, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
     result_view_type value;
 
     KOKKOS_INLINE_FUNCTION explicit StepTransportBoundsReducer(result_view_type v) : value(v) {}
@@ -1188,7 +1188,8 @@ struct StepTransportBoundsReducer {
     KOKKOS_INLINE_FUNCTION result_view_type view() const {return value;}
     KOKKOS_INLINE_FUNCTION bool references_scalar() const {return false;}
 };
-StepTransportBounds *step_drift_tb_out = nullptr;
+StepTransportBounds *step_drift_tb_out_dev = nullptr;
+StepTransportBounds *step_drift_tb_out_pin = nullptr;
 #endif
 
 DriftReceipt drift_receipt{};
@@ -1296,7 +1297,8 @@ struct BinDiagnosticSums {
     }
 };
 #endif
-StepDriftSummary *step_drift_summary = nullptr;
+StepDriftSummary *step_drift_summary_dev = nullptr;
+StepDriftSummary *step_drift_summary_pin = nullptr;
 
 bool step_device_storage_accessible()
 {
@@ -1648,6 +1650,7 @@ catch(const std::exception &) {
 
 void step_release_lists()
 {
+    hydro_force_finish_final_async();
     native_active_publication_valid = false;
     current_kick.release();
     next_drift.release();
@@ -1663,9 +1666,11 @@ void step_release_lists()
     active_drifted_time = -1;
     active_drifted_step = -1;
     active_drifted_layout = {};
-    if(step_drift_summary) {gizmo_gpu_free_shared(step_drift_summary); step_drift_summary = nullptr;}
+    if(step_drift_summary_dev) {gizmo_gpu_free_device(step_drift_summary_dev); step_drift_summary_dev = nullptr;}
+    if(step_drift_summary_pin) {gizmo_gpu_free_pinned_host(step_drift_summary_pin); step_drift_summary_pin = nullptr;}
 #if defined(TRANSPORT_SUBCYCLE) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-    if(step_drift_tb_out) {gizmo_gpu_free_shared(step_drift_tb_out); step_drift_tb_out = nullptr;}
+    if(step_drift_tb_out_dev) {gizmo_gpu_free_device(step_drift_tb_out_dev); step_drift_tb_out_dev = nullptr;}
+    if(step_drift_tb_out_pin) {gizmo_gpu_free_pinned_host(step_drift_tb_out_pin); step_drift_tb_out_pin = nullptr;}
 #endif
 }
 
@@ -2482,9 +2487,16 @@ bool step_drift_candidates(integertime time)
         return true;  // an empty step allocates nothing
     }
     int *ids = next_drift.ids;
-    if(!step_drift_summary) {
-        step_drift_summary = static_cast<StepDriftSummary *>(gizmo_gpu_alloc_shared(sizeof(StepDriftSummary), "step_drift_summary"));
-        if(!step_drift_summary) {
+    if(!step_drift_summary_dev || !step_drift_summary_pin) {
+        if(!step_drift_summary_dev) {
+            step_drift_summary_dev = static_cast<StepDriftSummary *>(gizmo_gpu_alloc_device(sizeof(StepDriftSummary), "step_drift_summary_dev"));
+        }
+        if(step_drift_summary_dev && !step_drift_summary_pin) {
+            step_drift_summary_pin = static_cast<StepDriftSummary *>(gizmo_gpu_alloc_pinned_host(sizeof(StepDriftSummary), "step_drift_summary_pin"));
+        }
+        if(!step_drift_summary_dev || !step_drift_summary_pin) {
+            if(step_drift_summary_dev) {gizmo_gpu_free_device(step_drift_summary_dev); step_drift_summary_dev = nullptr;}
+            if(step_drift_summary_pin) {gizmo_gpu_free_pinned_host(step_drift_summary_pin); step_drift_summary_pin = nullptr;}
             gather_bin_members(rows, count, ids);  // a deferred collection is still owed to next_drift
             return false;
         }
@@ -2510,12 +2522,14 @@ bool step_drift_candidates(integertime time)
     auto *cell = phase.cell;
     const double x = DomainCorner[0], y = DomainCorner[1], z = DomainCorner[2], len = DomainLen;
     const auto targets = gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_SPATIAL);
-    using DriftResult = Kokkos::View<StepDriftSummary, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryUnmanaged>;
+    using DriftResult = Kokkos::View<StepDriftSummary, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
+    using DriftPinResult = Kokkos::View<StepDriftSummary, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryUnmanaged>;
 #ifdef KOKKOS_ENABLE_HIP
     using DriftPolicy = Kokkos::RangePolicy<Kokkos::LaunchBounds<64, 1>>;
 #else
     using DriftPolicy = Kokkos::RangePolicy<>;
 #endif
+    const Kokkos::DefaultExecutionSpace drift_exec;
     const int bin_rows = rows.offset[TIMEBINS];
     const auto bins = membership;
     bool compacted_tb_reduced = false;
@@ -2537,12 +2551,13 @@ bool step_drift_candidates(integertime time)
                 if(transport_dt > 0 && transport_dt < acc.min_transport) {acc.min_transport = transport_dt;}
             }
 #endif
-        }, StepDriftSummaryReducer(DriftResult(step_drift_summary)));
+        }, StepDriftSummaryReducer(DriftResult(step_drift_summary_dev)));
     } else if(bin_rows) {
         // Deferred gather over rows with deleted entries: the scan compacts the candidates in bin
         // order, exactly as gather_bin_members does, and drifts each once in its final pass.
-        StepDriftSummary *summary = step_drift_summary;
-        summary->init_identity();  // the previous drift's fence retired every device use of it
+        StepDriftSummary *summary = step_drift_summary_dev;
+        step_drift_summary_pin->init_identity();
+        Kokkos::deep_copy(drift_exec, DriftResult(step_drift_summary_dev), DriftPinResult(step_drift_summary_pin));
         Kokkos::parallel_scan("step_drift_compacted", DriftPolicy(0, bin_rows), KOKKOS_LAMBDA(int row, int &sum, bool final) {
             const int b = rows.bin(row);
             const int i = bins.entries[bins.index(b, row - rows.offset[b])];
@@ -2559,12 +2574,16 @@ bool step_drift_candidates(integertime time)
             ++sum;
         });
 #if defined(TRANSPORT_SUBCYCLE) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-        if(!step_drift_tb_out) {
-            step_drift_tb_out = static_cast<StepTransportBounds *>(
-                gizmo_gpu_alloc_shared(sizeof(StepTransportBounds), "step_drift_tb_out"));
+        if(!step_drift_tb_out_dev) {
+            step_drift_tb_out_dev = static_cast<StepTransportBounds *>(
+                gizmo_gpu_alloc_device(sizeof(StepTransportBounds), "step_drift_tb_out_dev"));
         }
-        if(step_drift_tb_out) {
-            using TbView = Kokkos::View<StepTransportBounds, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryUnmanaged>;
+        if(!step_drift_tb_out_pin) {
+            step_drift_tb_out_pin = static_cast<StepTransportBounds *>(
+                gizmo_gpu_alloc_pinned_host(sizeof(StepTransportBounds), "step_drift_tb_out_pin"));
+        }
+        if(step_drift_tb_out_dev && step_drift_tb_out_pin) {
+            using TbView = Kokkos::View<StepTransportBounds, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
             Kokkos::parallel_reduce("step_drift_compacted_tb", Kokkos::RangePolicy<>(0, count),
                 KOKKOS_LAMBDA(int k, StepTransportBounds &tb) {
                     const int i = ids[k];
@@ -2573,7 +2592,7 @@ bool step_drift_candidates(integertime time)
                     const double transport_dt = cell[i].Transport_Dt_Subcycle;
                     if(hydro_dt > tb.max_hydro) {tb.max_hydro = hydro_dt;}
                     if(transport_dt > 0 && transport_dt < tb.min_transport) {tb.min_transport = transport_dt;}
-                }, StepTransportBoundsReducer(TbView(step_drift_tb_out)));
+                }, StepTransportBoundsReducer(TbView(step_drift_tb_out_dev)));
             compacted_tb_reduced = true;
         }
 #endif
@@ -2592,7 +2611,7 @@ bool step_drift_candidates(integertime time)
                 if(transport_dt > 0 && transport_dt < acc.min_transport) {acc.min_transport = transport_dt;}
             }
 #endif
-        }, StepDriftSummaryReducer(DriftResult(step_drift_summary)));
+        }, StepDriftSummaryReducer(DriftResult(step_drift_summary_dev)));
     }
     const char *completion_site = "step_drift_candidates";
 #ifdef GIZMO_DISTRIBUTED_IMF_WITH_NATIVE_DRIFT
@@ -2611,9 +2630,17 @@ bool step_drift_candidates(integertime time)
         }
     }
 #endif
+    Kokkos::deep_copy(drift_exec, DriftPinResult(step_drift_summary_pin), DriftResult(step_drift_summary_dev));
+#if defined(TRANSPORT_SUBCYCLE) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+    if(compacted_tb_reduced && step_drift_tb_out_dev && step_drift_tb_out_pin) {
+        using TbDev = Kokkos::View<StepTransportBounds, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryUnmanaged>;
+        using TbPin = Kokkos::View<StepTransportBounds, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryUnmanaged>;
+        Kokkos::deep_copy(drift_exec, TbPin(step_drift_tb_out_pin), TbDev(step_drift_tb_out_dev));
+    }
+#endif
     const bool shadow_enqueued = host_walk_shadow_enqueue_device_indices(ids, count);
     OTH_CONTROL_SITE(StepDriftFence);
-    Kokkos::DefaultExecutionSpace().fence("step_drift_candidates");
+    drift_exec.fence("step_drift_candidates");
     const bool drift_err = gizmo_gpu_check_last_error(completion_site, count) != 0;
     if(drift_err) {
         gizmo_request_controlled_stop(7726, "resident drift or shadow publication failed",
@@ -2630,23 +2657,23 @@ bool step_drift_candidates(integertime time)
         drift_receipt.time = time;
         drift_receipt.step = All.NumCurrentTiStep;
         drift_receipt.layout = particle_arena::layout_stamp();
-        drift_receipt.zero_mass = step_drift_summary->zero_mass;
+        drift_receipt.zero_mass = step_drift_summary_pin->zero_mass;
         const bool direct_reduce = (bin_rows == count || bin_rows == 0);
         drift_receipt.tb_valid = direct_reduce || compacted_tb_reduced;
 #ifdef TRANSPORT_SUBCYCLE
         if(direct_reduce) {
-            drift_receipt.min_transport = step_drift_summary->min_transport;
-            drift_receipt.max_hydro = step_drift_summary->max_hydro;
+            drift_receipt.min_transport = step_drift_summary_pin->min_transport;
+            drift_receipt.max_hydro = step_drift_summary_pin->max_hydro;
         }
 #if !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-        else if(compacted_tb_reduced && step_drift_tb_out) {
-            drift_receipt.min_transport = step_drift_tb_out->min_transport;
-            drift_receipt.max_hydro = step_drift_tb_out->max_hydro;
+        else if(compacted_tb_reduced && step_drift_tb_out_pin) {
+            drift_receipt.min_transport = step_drift_tb_out_pin->min_transport;
+            drift_receipt.max_hydro = step_drift_tb_out_pin->max_hydro;
         }
 #endif
 #endif
     }
-    if(step_drift_summary->outside > 0) {DomainExtentOutgrownLocal = 1;}
+    if(!drift_err && step_drift_summary_pin->outside > 0) {DomainExtentOutgrownLocal = 1;}
 #ifdef GIZMO_DISTRIBUTED_IMF_WITH_NATIVE_DRIFT
     if(native_imf && !drift_err && !gizmo_controlled_stop_local_reason()) {
         distributed_imf_receipt = {time, All.NumCurrentTiStep, old_active.layout};
@@ -2685,10 +2712,12 @@ static int pending_first_kick_count = 0;
 static void *second_kick_event = nullptr;
 static bool second_kick_event_recorded = false;
 static int pending_second_kick_count = 0;
+static uint64_t pending_second_kick_hf_seq = 0;
 
 void gpu_kicks_release(void)
 {
     gpu_finish_second_halfstep_kick();
+    hydro_force_finish_final_async();
     gizmo_gpu_stream_event_destroy(first_kick_event);
     first_kick_event = nullptr;
     first_kick_event_recorded = false;
@@ -3237,7 +3266,10 @@ void gpu_finish_second_halfstep_kick(bool drained)
         Kokkos::DefaultExecutionSpace().fence("gpu_second_kick_handoff");
     }
     gizmo_gpu_check_last_error("gpu_kick_second_half", pending_second_kick_count, 0);
+    const uint64_t hf_seq = pending_second_kick_hf_seq;
     pending_second_kick_count = 0;
+    pending_second_kick_hf_seq = 0;
+    if(hf_seq != 0ULL) {hydro_force_finish_final_async(hf_seq);}
 }
 
 bool gpu_second_halfstep_kick_try_finish_if_ready(void)
@@ -3254,7 +3286,10 @@ bool gpu_second_halfstep_kick_try_finish_if_ready(void)
     if(q != 1) {return false;}
     second_kick_event_recorded = false;
     gizmo_gpu_check_last_error("gpu_kick_second_half", pending_second_kick_count, 0);
+    const uint64_t hf_seq = pending_second_kick_hf_seq;
     pending_second_kick_count = 0;
+    pending_second_kick_hf_seq = 0;
+    if(hf_seq != 0ULL) {hydro_force_finish_final_async(hf_seq);}
     return true;
 }
 
@@ -3270,7 +3305,10 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
     const bool have_device_active = !all_particles && step_borrow_active_device(active);
     if(!all_particles && !have_device_active) {step_materialize_active();}
     const int n_active = all_particles ? NumPart : have_device_active ? active.count : int(ActiveParticleList.size());
-    if(n_active == 0) {return 1;}
+    if(n_active == 0) {
+        if(mode != 0) {hydro_force_finish_final_async();}
+        return 1;
+    }
     const bool discrete_active = have_device_active && step_discrete_particle_storage();
     if(!all_particles && !discrete_active && n_active < 256) {return 0;}
     if(gizmo_particle_storage_is_host_resident()) {return 0;}
@@ -3297,6 +3335,7 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
         if(!kidx) {return 0;}
     }
 
+    const uint64_t kick_hf_seq = (mode != 0) ? hydro_force_final_pending_seq() : 0ULL;
     using namespace particle_arena;
     auto phase = device_begin(fields(FG_TIMEBIN) | fields(FG_GRAD) | fields(FG_HYDRO_ACCUM),
                               fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL) | fields(FG_RT),
@@ -3377,11 +3416,13 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
         if(!second_kick_event) {second_kick_event = gizmo_gpu_stream_event_create();}
         second_kick_event_recorded = second_kick_event && gizmo_gpu_stream_event_record(second_kick_event) == 0;
         pending_second_kick_count = n_active;
+        pending_second_kick_hf_seq = kick_hf_seq;
         return 1;
     }
     OTH_CONTROL_SITE(KickFence);
     exec.fence("gpu_kicks_done");
     gizmo_gpu_check_last_error((kmode == 0) ? "gpu_kick_first_half" : "gpu_kick_second_half", n_active, 0);
+    if(kick_hf_seq != 0ULL) {hydro_force_finish_final_async(kick_hf_seq);}
     return 1;
 #endif
 }

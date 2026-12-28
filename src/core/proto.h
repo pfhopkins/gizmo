@@ -158,7 +158,7 @@ integertime find_timesteps(void);
 #ifdef GALSF
 void compute_stellar_feedback(void);
 #endif
-void compute_hydro_densities_and_forces(void);
+void compute_hydro_densities_and_forces(bool allow_defer_hf_final = false);
 void compute_grav_accelerations(void);
 
 GIZMO_GPU_FUNCTION void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
@@ -2009,7 +2009,9 @@ void gravity_note_unshippable_import(long long n);
 long long gravity_unshippable_import_count(void);
 int gravity_incomplete_import_example(char *buf, int buflen);
 void gravity_clear_incomplete_import(void);
-void hydro_force(void);
+void hydro_force(bool allow_defer_hf_final = false);
+uint64_t hydro_force_final_pending_seq(void);
+void hydro_force_finish_final_async(uint64_t drained_up_to_seq = 0);
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
 void metal_exchange_record_touched(int i);              /* a local cell whose pair count left zero (gradients_loop.cc) */
 int metal_exchange_take_touched(const int **list);

@@ -346,6 +346,7 @@ void gizmo_drain_selfshield_async_only(void)
 void gizmo_stop_poll_local_drains(void)
 {
     gpu_finish_second_halfstep_kick();
+    hydro_force_finish_final_async();
     gizmo_drain_selfshield_async_only();
 }
 
@@ -978,10 +979,11 @@ void run(void)
         compute_transport_subcycle_count();
 #endif
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
-        compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
+        compute_hydro_densities_and_forces(/*allow_defer_hf_final=*/true);	/* densities, gradients, & hydro-accels for synchronous particles */
 #endif
         source_reach_map_build_if_due_no_discovery();	/* fallback if hydro/force_update_hmax did not run at All.Ti_Current (no-op if already built or discovery ran) */
 #ifdef DM_HEATING
+        hydro_force_finish_final_async();
         apply_dm_heating();  /* add continuous DM annihilation+decay heating into DtInternalEnergy (after hydro zeros it, before transport/cooling consumes it) */
         cpu_charge(CPU_COOLINGSFR, measure_time());
 #endif

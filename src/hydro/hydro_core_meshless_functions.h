@@ -26,6 +26,26 @@
 #include "../sidm/cbe_integrator_flux_functions.h"
 #endif
 
+static constexpr uint64_t HYDRO_TIMEBIN_ALL_ACTIVE_MASK = ~0ULL;
+
+static inline uint64_t hydro_pack_timebin_active_mask(const int *tb)
+{
+    static_assert(TIMEBINS <= 64, "TimeBinActive bitmask requires TIMEBINS <= 64");
+    if(!tb) {return HYDRO_TIMEBIN_ALL_ACTIVE_MASK;}
+    uint64_t mask = 0ULL;
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if(tb[b]) {mask |= (1ULL << b);}
+    }
+    return mask;
+}
+
+KOKKOS_INLINE_FUNCTION
+static bool hydro_timebin_is_active_mask(uint64_t mask, int bin)
+{
+    if(mask == HYDRO_TIMEBIN_ALL_ACTIVE_MASK) {return true;}
+    return (bin >= 0 && bin < TIMEBINS) && (((mask >> bin) & 1ULL) != 0ULL);
+}
+
 #ifdef GENERAL_RELATIVITY
 /* GR quantities of the neighbour j that the pair body derives once and the meshless core consumes */
 struct hydro_gr_pair_j
@@ -86,7 +106,7 @@ void hydro_core_meshless_compute_pair(
 #endif
     OutT &out,
     int substep_mode,
-    int *TimeBinActive_arr,
+    uint64_t TimeBinActive_mask,
     int *NeedToWakeup_flag,
     const WakeupDirtyDeviceView &WakeupDirty_view,
     struct particle_data *P_write = nullptr,
@@ -401,7 +421,7 @@ void hydro_core_meshless_compute_pair(
         const double neighbor_max_vsig = DMAX(CellP[j].CBE_MaxSignalVel,
                                                CellP[j].MaxSignalVel);
         cbe_out.neighbor_max_vsig = &neighbor_max_vsig;
-        cbe_out.neighbor_is_active = TimeBinActive_arr ? TimeBinActive_arr[P[j].TimeBin] : 1;
+        cbe_out.neighbor_is_active = hydro_timebin_is_active_mask(TimeBinActive_mask, P[j].TimeBin) ? 1 : 0;
         cbe_evaluate_face_core(Q_i, Q_j, recon, face, cbe_out);
 
         const double a = All.cf_atime;
