@@ -964,7 +964,6 @@ struct LetNativeDirectPack {
     std::vector<LETSubtreeHeader> headers;
     std::vector<int> chunk_prefix;
     std::vector<int> chunks;  /* pairs of exclusive peer record end and padded bytes */
-    int window_bytes = GIZMO_LET_WINDOW_BYTES;
 };
 static LetNativeDirectPack let_direct_pack;
 
@@ -2239,12 +2238,8 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             max_record = std::max(max_record, 1 + sizes.bytes[kind]);
         }
         static_assert(GIZMO_LET_WINDOW_BYTES % LET_WIRE_UNIT_BYTES == 0);
-        static_assert(GIZMO_LET_WINDOW_LARGE_BYTES % LET_WIRE_UNIT_BYTES == 0);
-        const int window_bytes = (direct && input.window_bytes > 0) ? input.window_bytes : GIZMO_LET_WINDOW_BYTES;
-        if(direct && (window_bytes < GIZMO_LET_WINDOW_BYTES || window_bytes > GIZMO_LET_WINDOW_LARGE_BYTES ||
-                      (window_bytes % LET_WIRE_UNIT_BYTES) != 0 || out->replayed)) {return 0;}
-        const int min_chunk_records = window_bytes / max_record;
-        if(direct && !min_chunk_records) {return 0;}
+        const int min_chunk_records = GIZMO_LET_WINDOW_BYTES / max_record;
+        if(direct && (!min_chunk_records || out->replayed)) {return 0;}
         auto &plan = let_direct_pack;
         if(direct) {
             /* Chunk descriptor capacities depend only on peer[p].stream.records (host-known
@@ -2334,17 +2329,17 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
                 for(int first = base; first < end;) {
                     if(chunk >= chunk_end) {Kokkos::atomic_exchange(d_failed, 1); return;}
                     int lo = end, hi = end;
-                    if(d_offsets[end] - d_offsets[first] + uint64_t(end - first) > uint64_t(window_bytes)) {
+                    if(d_offsets[end] - d_offsets[first] + uint64_t(end - first) > GIZMO_LET_WINDOW_BYTES) {
                         lo = end - first < min_chunk_records ? end : first + min_chunk_records;
                     }
                     while(lo < hi) {
                         const int mid = lo + (hi - lo + 1) / 2;
-                        if(d_offsets[mid] - d_offsets[first] + uint64_t(mid - first) <= uint64_t(window_bytes))
+                        if(d_offsets[mid] - d_offsets[first] + uint64_t(mid - first) <= GIZMO_LET_WINDOW_BYTES)
                             {lo = mid;}
                         else {hi = mid - 1;}
                     }
                     const uint64_t bytes = d_offsets[lo] - d_offsets[first] + uint64_t(lo - first);
-                    if(bytes > uint64_t(window_bytes)) {Kokkos::atomic_exchange(d_failed, 1); return;}
+                    if(bytes > GIZMO_LET_WINDOW_BYTES) {Kokkos::atomic_exchange(d_failed, 1); return;}
                     d_chunks[2 * chunk] = lo - base;
                     d_chunks[2 * chunk + 1] = int((bytes + LET_WIRE_UNIT_BYTES - 1) /
                                                   LET_WIRE_UNIT_BYTES * LET_WIRE_UNIT_BYTES);
@@ -2390,7 +2385,6 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             plan.kinds = d_kinds;
             plan.offsets = d_offsets;
             plan.failed = d_failed;
-            plan.window_bytes = window_bytes;
             buffers.keep(plan.selections, plan.kinds, plan.offsets, plan.failed, plan.device_slices
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
                          , plan.device_headers
@@ -2767,7 +2761,7 @@ int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigne
         const auto &x = slices[s];
         if(x.peer < 0 || size_t(x.peer) >= let_send_peers.size() || x.first < 0 || x.first >= x.end ||
            x.end > let_send_peers[x.peer].records || x.offset < window_end ||
-           x.bytes < x.end - x.first || x.offset > plan.window_bytes - x.bytes) {return 0;}
+           x.bytes < x.end - x.first || x.offset > GIZMO_LET_WINDOW_BYTES - x.bytes) {return 0;}
         window_end = x.offset + x.bytes;
         host_slices[s] = {plan.record_prefix[x.peer] + x.first, records, x.bytes, x.offset};
         records += x.end - x.first;

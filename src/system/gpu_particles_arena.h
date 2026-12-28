@@ -14,9 +14,6 @@ extern "C" {
 #endif
 
 enum { GIZMO_LET_WINDOW_BYTES = 64 * 1024 * 1024 };
-/* Optional larger GPU-direct slab size for LET when collective HBM admission agrees
- * (slabs 0..1 at 128 MiB; slab 2 stays 64 MiB; GIZMO_LET_WINDOW_BYTES remains 64 MiB ABI). */
-enum { GIZMO_LET_WINDOW_LARGE_BYTES = 128 * 1024 * 1024 };
 /* Fixed slabs per side: LET and ghost writeback use the ABI-stable 2-slab view
  * (GizmoLetMpiWindows); domain migration pipelines all 3 slabs (GizmoDomainMpiWindows)
  * from the same shared pool so a receiver holds one whole-slab grant per decode. */
@@ -30,7 +27,6 @@ struct GizmoDomainMpiWindows {
 };
 /* LET, ghost corridor, and domain exchange use these windows serially. Successful allocations live until GPU/MPI shutdown. */
 int gizmo_gpu_let_mpi_windows(struct GizmoLetMpiWindows *windows);
-int gizmo_gpu_let_mpi_windows_sized(struct GizmoLetMpiWindows *windows, int *window_bytes_out);
 int gizmo_gpu_let_mpi_windows_peek(struct GizmoLetMpiWindows *windows);
 int gizmo_gpu_domain_mpi_windows(struct GizmoDomainMpiWindows *windows);
 int gizmo_gpu_let_hbm_fits(size_t bytes);
