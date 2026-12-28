@@ -186,6 +186,14 @@ static void drift_particles_host_impl_(const int *idx, int n_idx, integertime ti
         }
     }
     if(any_outside) {DomainExtentOutgrownLocal = 1;}
+    if(n_idx > 0) {
+        particle_arena::note_host_write(
+            particle_arena::fields(particle_arena::FG_GEOM)
+            | particle_arena::fields(particle_arena::FG_TIMEBIN)
+            | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+            | particle_arena::fields(particle_arena::FG_THERM_COOL)
+            | particle_arena::fields(particle_arena::FG_RT));
+    }
     gpu_particles_arena_invalidate();
 }
 
@@ -699,6 +707,12 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                 if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
                 host_walk_shadow_update_device_indices(kidx, n_need);
                 gpu_drift_trim_oversized_scratch_();
+                particle_arena::note_host_write(
+                    particle_arena::fields(particle_arena::FG_GEOM)
+                    | particle_arena::fields(particle_arena::FG_TIMEBIN)
+                    | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+                    | particle_arena::fields(particle_arena::FG_THERM_COOL)
+                    | particle_arena::fields(particle_arena::FG_RT));
                 gpu_particles_arena_invalidate();
                 return drift_batch_status_();
             }
@@ -851,6 +865,12 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
         if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
         host_walk_shadow_update_device_indices(kidx, n_need);
         if(idx_owned) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx_dev);}
+        particle_arena::note_host_write(
+            particle_arena::fields(particle_arena::FG_GEOM)
+            | particle_arena::fields(particle_arena::FG_TIMEBIN)
+            | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+            | particle_arena::fields(particle_arena::FG_THERM_COOL)
+            | particle_arena::fields(particle_arena::FG_RT));
         gpu_particles_arena_invalidate();   /* P/CellP mutated in place; arena stale */
         return drift_batch_status_();
     }
@@ -925,6 +945,12 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     }
 
     host_walk_shadow_update_indices(needs_drift.data(), n_need);
+    particle_arena::note_host_write(
+        particle_arena::fields(particle_arena::FG_GEOM)
+        | particle_arena::fields(particle_arena::FG_TIMEBIN)
+        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+        | particle_arena::fields(particle_arena::FG_THERM_COOL)
+        | particle_arena::fields(particle_arena::FG_RT));
     gpu_particles_arena_invalidate();   /* host P/CellP scattered; arena stale */
     particle_staging_release(&batch);
     return drift_batch_status_();
@@ -1035,6 +1061,12 @@ int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime
     nlr_mode_b_sym_step_cache_invalidate();
     step_note_active_drifted(active_ids_dev, n_active, time1);
     gpu_drift_trim_oversized_scratch_();
+    particle_arena::note_host_write(
+        particle_arena::fields(particle_arena::FG_GEOM)
+        | particle_arena::fields(particle_arena::FG_TIMEBIN)
+        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+        | particle_arena::fields(particle_arena::FG_THERM_COOL)
+        | particle_arena::fields(particle_arena::FG_RT));
     gpu_particles_arena_invalidate();
     return 1;
 }
@@ -1899,6 +1931,7 @@ void step_timebins_host_edit()
     candidate_layout = {};
     drift_receipt = {};
     active_drifted_current = false;
+    particle_arena::note_host_write(particle_arena::fields(particle_arena::FG_TIMEBIN));
 }
 
 bool step_prepare_timestep_membership(bool &host_bins)

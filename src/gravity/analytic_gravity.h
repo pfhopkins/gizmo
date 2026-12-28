@@ -342,8 +342,9 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
     gravity_frozen_require_host();
     step_materialize_active();
     const int *act = ActiveParticleList.data();
+    int clipped_any = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#pragma omp parallel for schedule(static) reduction(|:clipped_any) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
     for(int ii = 0; ii < n_act; ii++)
     {
@@ -360,7 +361,7 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
                 double x = r/r_cut, tau = pow(All.cf_atime / 0.18437477681344028, -3.);
                 double m0 = 0.19*(pow(x,1.15)-1.)/(1.+pow(x/300.,0.8)) + (1.4e-8*tau)*(pow(x,3.)-1.);
                 if(analytic_gravity_adds_to(i, ii)) {P[i].GravAccel += dp * (-All.G * m0 / (r2*r * All.cf_a2inv));}
-                if(r > 2.*r_cut) {P[i].Mass = 0; host_walk_shadow_update_particle(i);} // clip it
+                if(r > 2.*r_cut) {P[i].Mass = 0; host_walk_shadow_update_particle(i); clipped_any = 1;} // clip it
             }
 #else
             r_cut = 0.1 / UNIT_LENGTH_IN_PC;
@@ -370,7 +371,7 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
             r_cut = 20. / UNIT_LENGTH_IN_PC;
 #endif
-            if(r > r_cut) {P[i].Mass = 0; host_walk_shadow_update_particle(i);} // clip it
+            if(r > r_cut) {P[i].Mass = 0; host_walk_shadow_update_particle(i); clipped_any = 1;} // clip it
             if(is_particle_a_special_zoom_target(i) == 0 && P[i].Mass > 0 && r > 0) // add additional Paczynski-Wiita potential corrections, if desired //
             {
                 double rG = 2.*All.G*All.Mass_of_SpecialParticle[j]/(C_LIGHT_CODE*C_LIGHT_CODE); // define gravitational radius
@@ -381,6 +382,7 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
 #endif
         }
     }
+    if(clipped_any) {particle_arena::note_host_write(particle_arena::fields(particle_arena::FG_GEOM));}
 #endif
 }
 
@@ -591,7 +593,7 @@ void apply_excision(void)
     if(step_apply_excision_nuclear_zoom_device()) {return;}
     step_materialize_active();
     /* we will excise -any- cells or particles which fall inside the force softening kernel of the central special particle */
-    int j, excised_gas = 0; double excision_radius = All.ForceSoftening[3]; // ??? type_j?
+    int j, excised_gas = 0, excised_any = 0; double excision_radius = All.ForceSoftening[3]; // ??? type_j?
     double excision_radius2 = excision_radius*excision_radius;
     for (int i : ActiveParticleList)
     {
@@ -606,9 +608,11 @@ void apply_excision(void)
                 All.Mass_Accreted_By_SpecialParticle[j] += P[i].Mass;
                 P[i].Mass = 0;
                 host_walk_shadow_update_particle(i);
+                excised_any = 1;
             }
         }
     }
+    if(excised_any) {particle_arena::note_host_write(particle_arena::fields(particle_arena::FG_GEOM));}
     if(excised_gas) {ghost_exchange_gas_eligibility_changed("apply_excision");}
 #elif defined(GENERAL_RELATIVITY)
     step_materialize_active();
@@ -618,6 +622,7 @@ void apply_excision(void)
         if(P[i].Type != 0) {continue;}
         check_boundary(i);
     }
+    if(!ActiveParticleList.empty()) {particle_arena::note_host_write(particle_arena::fields(particle_arena::FG_GEOM));}
 #else
     step_materialize_active();
     double EXCISION_MASS = 0; // mass of the excised object. Used to move the excision boundary so as to capture bound objects. If zero the excision boundary will not move
@@ -626,7 +631,7 @@ void apply_excision(void)
     double excision_radius = EXCISION_ETA * pow(EXCISION_INIT_RADIUS*EXCISION_INIT_RADIUS*EXCISION_INIT_RADIUS +
                                                 3.*sqrt(2. * All.G * EXCISION_MASS) * pow(EXCISION_INIT_RADIUS, 3./2.) * All.Time +
                                                 9./2. * All.G * EXCISION_MASS * All.Time*All.Time, 1./3.);
-    int excised_gas = 0;
+    int excised_gas = 0, excised_any = 0;
     for (int i : ActiveParticleList)
     {
         if(P[i].Type == 0)
@@ -636,9 +641,10 @@ void apply_excision(void)
             dp = -P[i].Min_xyz_to_Sink;
 #endif
             double r2 = dp.norm_sq(), r = sqrt(r2);
-            if(r < excision_radius) {if(P[i].Mass > 0) {excised_gas = 1;} P[i].Mass = 0; host_walk_shadow_update_particle(i);}
+            if(r < excision_radius) {if(P[i].Mass > 0) {excised_gas = 1;} P[i].Mass = 0; host_walk_shadow_update_particle(i); excised_any = 1;}
         }
     }
+    if(excised_any) {particle_arena::note_host_write(particle_arena::fields(particle_arena::FG_GEOM));}
     if(excised_gas) {ghost_exchange_gas_eligibility_changed("apply_excision");}
 #endif
 }

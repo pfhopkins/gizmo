@@ -3812,6 +3812,12 @@ void cooling_parent_routine(void)
 #pragma omp parallel for schedule(dynamic, eos_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_active))
 #endif
     for(int j = 0; j < N_active; j++) {cooling_finish_cell_on_host(cool_indices[j]);}
+    if(N_active > 0) {
+        particle_arena::note_host_write(
+            particle_arena::fields(particle_arena::FG_THERM_COOL)
+            | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+            | particle_arena::fields(particle_arena::FG_RT));
+    }
   } /* end CPU/GPU path selection */
   gizmo_particle_storage_note_consumer_time(cool_ran_on_gpu ? 1 : 0, timediff(t_cool_adapt0, my_second()));
 #if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
@@ -8673,6 +8679,7 @@ static int g_kick_exp_lookup_deferred = 0;
 static uint64_t *g_kick_wire_lookup = nullptr;
 static int g_kick_wire_lookup_cap = 0;
 static uint32_t g_kick_wire_lookup_gen = 0;
+static bool g_kick_wire_lut_pending = false;
 #endif
 static bool g_kick_wire_map_ready = false;
 static struct {
@@ -9042,6 +9049,11 @@ static void transport_substep_kick_release_fence_checked(const char *site)
 {
     try {
         Kokkos::fence(g_tsub_kick_release_lbl);
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+#ifndef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+        g_kick_wire_lut_pending = false;
+#endif
+#endif
     } catch(const std::exception &e) {
         try {
             Kokkos::fence(g_tsub_kick_err_recover_lbl);
@@ -9101,6 +9113,9 @@ static void transport_substep_kick_dev_free_unfenced(void)
     g_kick_dev_long_cap = 0;
     g_kick_long_ids_valid = false;
 #ifndef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+    if(g_kick_wire_lut_pending) {
+        transport_substep_kick_release_fence_checked("tsub_kick_wire_lut_free");
+    }
     if(g_kick_wire_lookup) {gizmo_gpu_free_device_unfenced(g_kick_wire_lookup);}
     g_kick_wire_lookup = nullptr;
     g_kick_wire_lookup_cap = 0;
@@ -9987,12 +10002,14 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             }
         };
         if(!soft_decline) {
+            constexpr bool kick_part_pin_ok =
+                Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
             const size_t row_arr_b = (size_t)n_rows_all * sizeof(int);
             const size_t meta_b    = (size_t)GIZMO_KICK_PART_META_INTS * sizeof(int);
             const bool need_er   = dev_check_exp && (!g_kick_dev_exp_rows || g_kick_dev_exp_rows_cap < n_rows_all);
             const bool need_ir   = dev_check_exp && (!g_kick_dev_int_rows || g_kick_dev_int_rows_cap < n_rows_all);
             const bool need_r2e  = dev_check_exp && (!g_kick_dev_row_to_exp_slot || g_kick_dev_row_to_exp_cap < n_rows_all);
-            const bool need_meta = dev_check_exp && !g_kick_dev_part_meta;
+            const bool need_meta = dev_check_exp && !kick_part_pin_ok && !g_kick_dev_part_meta;
             const bool need_cidx = need_cidx_filter && (!g_kick_dev_cidx || g_kick_dev_cidx_cap < n_rows_all);
             const size_t part_add_b = (need_er ? row_arr_b : 0)
                                     + (need_ir ? row_arr_b : 0)
@@ -10029,7 +10046,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     if(g_kick_dev_cidx) {g_kick_dev_cidx_cap = n_rows_all;}
                 }
                 if((dev_check_exp && (!g_kick_dev_exp_rows || !g_kick_dev_int_rows || !g_kick_dev_row_to_exp_slot
-                                      || !g_kick_dev_part_meta || !g_kick_host_part_meta_pin))
+                                      || (!kick_part_pin_ok && !g_kick_dev_part_meta) || !g_kick_host_part_meta_pin))
                    || (need_cidx_filter && !g_kick_dev_cidx)) {
                     soft_decline = true;
                 }
@@ -10037,6 +10054,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         }
 
         if(!soft_decline) {
+            constexpr bool kick_part_pin_ok =
+                Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
             Kokkos::DefaultExecutionSpace pexec;
             using DevInt = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
             using PinInt = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -10049,7 +10068,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 int *d_exp_out = g_kick_dev_exp_rows;
                 int *d_int_out = g_kick_dev_int_rows;
                 int *d_r2e_out = g_kick_dev_row_to_exp_slot;
-                int *d_meta    = g_kick_dev_part_meta;
+                int *d_meta    = kick_part_pin_ok ? g_kick_host_part_meta_pin : g_kick_dev_part_meta;
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 const bool have_long_meta = hydro_substep_long_row_ids_valid(n_rows_all);
                 int n_long = 0;
@@ -10066,7 +10085,11 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 }
 #endif
                 try {
-                    Kokkos::deep_copy(pexec, DevInt(d_meta, (size_t)GIZMO_KICK_PART_META_INTS), 0);
+                    if constexpr (kick_part_pin_ok) {
+                        memset(g_kick_host_part_meta_pin, 0, (size_t)GIZMO_KICK_PART_META_INTS * sizeof(int));
+                    } else {
+                        Kokkos::deep_copy(pexec, DevInt(d_meta, (size_t)GIZMO_KICK_PART_META_INTS), 0);
+                    }
                     Kokkos::parallel_scan("tsub_kick_part_dev",
                         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(pexec, 0, n_rows_all),
                         KOKKOS_LAMBDA(const int aa, int &running, const bool final) {
@@ -10125,9 +10148,11 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                             });
                     }
 #endif
-                    Kokkos::deep_copy(pexec,
-                        PinInt(g_kick_host_part_meta_pin, (size_t)GIZMO_KICK_PART_META_INTS),
-                        DevInt(d_meta, (size_t)GIZMO_KICK_PART_META_INTS));
+                    if constexpr (!kick_part_pin_ok) {
+                        Kokkos::deep_copy(pexec,
+                            PinInt(g_kick_host_part_meta_pin, (size_t)GIZMO_KICK_PART_META_INTS),
+                            DevInt(d_meta, (size_t)GIZMO_KICK_PART_META_INTS));
+                    }
                     pexec.fence("tsub_kick_part_dev_fence");
                     if(gizmo_gpu_check_last_error("tsub_kick_part_dev", n_rows_all, 0) != 0) {
                         part_err = 1;
@@ -11282,7 +11307,13 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         if(g_kick_wire_lookup_cap < lut_need && can_clear_lut) {
             const size_t bytes = (size_t)lut_need * sizeof(uint64_t);
             if(gizmo_device_has_room(bytes, 0.5)) {
-                if(g_kick_wire_lookup) {gizmo_gpu_free_device_unfenced(g_kick_wire_lookup);}
+                if(g_kick_wire_lookup) {
+                    if(g_kick_wire_lut_pending) {
+                        transport_substep_kick_release_fence_checked("tsub_kick_wire_lut_grow");
+                        g_kick_wire_lut_pending = false;
+                    }
+                    gizmo_gpu_free_device_unfenced(g_kick_wire_lookup);
+                }
                 g_kick_wire_lookup = (uint64_t *)gizmo_gpu_alloc_device(bytes, "tsub_kick_wire_lookup");
                 g_kick_wire_lookup_cap = g_kick_wire_lookup ? lut_need : 0;
                 g_kick_wire_lookup_gen = 0;
@@ -11312,9 +11343,15 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                             lut[ci] = tag_hi | (uint64_t)(uint32_t)q;
                         }
                     });
-                exec.fence("tsub_kick_build_exp_lut");
-                g_kick_wire_map_ready = (gizmo_gpu_check_last_error("tsub_kick_build_exp_lut", n_exp, 0) == 0);
+                if(transport_substep_check_launch_error_unfenced("tsub_kick_build_exp_lut", n_exp) == 0) {
+                    g_kick_wire_lut_pending = true;
+                    g_kick_wire_map_ready = true;
+                    transport_substep_async_note_pending();
+                } else {
+                    g_kick_wire_map_ready = false;
+                }
             } catch(...) {
+                transport_substep_kick_release_fence_checked("tsub_kick_build_exp_lut_err");
                 g_kick_wire_map_ready = false;
             }
         }

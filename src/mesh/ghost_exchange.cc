@@ -5731,6 +5731,7 @@ struct GhostStridePlan {
     size_t d_kick_send_bytes = 0;
     int    d_kick_send_active = 0;
     int    kick_send_dev_mode = 0;
+    int    kick_send_dev_pending = 0;
     unsigned kick_send_dev_classes = 0;
     int    kick_send_dev_count = 0;
     int    kick_send_n_class_exp = 0;
@@ -5947,12 +5948,16 @@ static size_t gx_stride_dev_flat_total_cap_bytes(void)
         + gx_plan_dev_flat_total_cap_bytes(g_parked_corridor_plan);
 }
 
+static void     *g_kick_send_done_event = nullptr;
+static bool      g_kick_send_meta_inflight = false;
+
 static int gx_stride_fence_device_safe(int &fenced)
 {
     if(fenced) {return 1;}
     try {
         gizmo_gpu_fence_device();
         fenced = 1;
+        g_kick_send_meta_inflight = false;
         ghost_plan_device_recv_fenced();
         return 1;
     } catch(...) {
@@ -5968,6 +5973,7 @@ static int gx_stride_fence_device_safe(int &fenced)
         /* Recovery fence succeeded, so the device is drained and freeing old buffers is safe;
          * still record a controlled stop and return 0 so callers abort any new device allocation. */
         fenced = 1;
+        g_kick_send_meta_inflight = false;
         ghost_plan_device_recv_fenced();
         gizmo_request_controlled_stop(90009001, "gx_stride_fence_device_safe: device fence failed",
                                       __FILE__, __LINE__, __FUNCTION__);
@@ -5984,14 +5990,20 @@ static void gx_stride_free_dev_buf(char *&buf, size_t &cap, int &fenced)
     }
 }
 
-static int gx_plan_free_kick_send(GhostStridePlan &plan, int &fenced)
+static void gx_kick_send_reset_state(GhostStridePlan &plan)
 {
     plan.d_kick_send_active = 0;
     plan.d_kick_send_bytes = 0;
     plan.kick_send_dev_mode = 0;
+    plan.kick_send_dev_pending = 0;
     plan.kick_send_dev_classes = 0;
     plan.kick_send_dev_count = 0;
     plan.kick_send_n_class_exp = 0;
+}
+
+static int gx_plan_free_kick_send(GhostStridePlan &plan, int &fenced)
+{
+    gx_kick_send_reset_state(plan);
     int clean = 1;
     if(plan.d_kick_send) {
         clean &= gx_stride_fence_device_safe(fenced);
@@ -6038,9 +6050,11 @@ static size_t gx_kick_send_dev_scratch_cap_bytes(void)
 static void gx_release_kick_send_dev_scratch(int &fenced)
 {
     if(g_d_kick_send_lut || g_d_kick_send_cnt || g_d_kick_send_off || g_d_kick_send_bin
-       || g_d_kick_send_meta || g_h_kick_send_meta_pin || g_ghost_send_home_dev_bmp) {
+       || g_d_kick_send_meta || g_h_kick_send_meta_pin || g_ghost_send_home_dev_bmp
+       || g_kick_send_meta_inflight) {
         (void)gx_stride_fence_device_safe(fenced);
     }
+    if(g_kick_send_done_event) {gizmo_gpu_stream_event_destroy(g_kick_send_done_event); g_kick_send_done_event = nullptr;}
     if(g_d_kick_send_lut) {gizmo_gpu_free_device_unfenced(g_d_kick_send_lut); g_d_kick_send_lut = nullptr; g_d_kick_send_lut_cap = 0; g_d_kick_send_lut_gen = 0;}
     if(g_d_kick_send_cnt) {gizmo_gpu_free_device_unfenced(g_d_kick_send_cnt); g_d_kick_send_cnt = nullptr; g_d_kick_send_cnt_cap = 0;}
     if(g_d_kick_send_off) {gizmo_gpu_free_device_unfenced(g_d_kick_send_off); g_d_kick_send_off = nullptr; g_d_kick_send_off_cap = 0;}
@@ -6420,8 +6434,7 @@ static void gx_plan_clear_single(GhostStridePlan &plan, GhostPlanBuffers &wire, 
                                            __FILE__, __LINE__, __FUNCTION__);
         }
     }
-    plan.d_kick_send_active = 0;
-    plan.d_kick_send_bytes = 0;
+    gx_kick_send_reset_state(plan);
     plan.valid = 0;
     plan.n_classes = 0;
     plan.device_maps = false;
@@ -7367,12 +7380,14 @@ int ghost_refresh_stride_plan_build_device(const uint64_t *d_tagged_strides, uin
                                                    n_classes, max_rec_bytes,
                                                    peers, host_send_slots, host_recv_slots);
     } else if(n_cand > 0) {
+        constexpr bool gx_pin_dev_ok =
+            Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
         auto &sc = g_stride_build_scratch;
         const size_t bound_n = 2 * ((size_t)n_cand + 1);
         const size_t count_n = 2 * (size_t)n_cand * 16;
-        if(!ensure_dev_cap(sc.d_bounds, sc.d_bounds_cap, bound_n, "gx_sb_bounds_d")
+        if((!gx_pin_dev_ok && !ensure_dev_cap(sc.d_bounds, sc.d_bounds_cap, bound_n, "gx_sb_bounds_d"))
            || !ensure_pin_cap(sc.h_bounds, sc.h_bounds_cap, bound_n, "gx_sb_bounds_h")
-           || !ensure_dev_cap(sc.d_counts, sc.d_counts_cap, count_n, "gx_sb_counts_d")
+           || (!gx_pin_dev_ok && !ensure_dev_cap(sc.d_counts, sc.d_counts_cap, count_n, "gx_sb_counts_d"))
            || !ensure_pin_cap(sc.h_counts, sc.h_counts_cap, count_n, "gx_sb_counts_h")
            || (n_s > 0 && !ensure_dev_cap(sc.d_s_cls, sc.d_s_cls_cap, (size_t)n_s, "gx_sb_scls_d"))
            || (n_r > 0 && !ensure_dev_cap(sc.d_r_cls, sc.d_r_cls_cap, (size_t)n_r, "gx_sb_rcls_d"))) {
@@ -7394,13 +7409,15 @@ int ghost_refresh_stride_plan_build_device(const uint64_t *d_tagged_strides, uin
             using PinInt = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>;
             using ScratchInt = Kokkos::View<int *, Kokkos::DefaultExecutionSpace::scratch_memory_space, Unm>;
             const Kokkos::DefaultExecutionSpace exec;
-            const int *d_bounds = sc.d_bounds;
-            int *d_counts = sc.d_counts;
+            const int *d_bounds = gx_pin_dev_ok ? sc.h_bounds : sc.d_bounds;
+            int *d_counts = gx_pin_dev_ok ? sc.h_counts : sc.d_counts;
             unsigned char *d_s_cls = sc.d_s_cls;
             unsigned char *d_r_cls = sc.d_r_cls;
             const int *d_send_home = g_ghost_send_home_dev;
             try {
-                Kokkos::deep_copy(exec, DevInt(sc.d_bounds, bound_n), PinInt(sc.h_bounds, bound_n));
+                if constexpr (!gx_pin_dev_ok) {
+                    Kokkos::deep_copy(exec, DevInt(sc.d_bounds, bound_n), PinInt(sc.h_bounds, bound_n));
+                }
                 const auto p1_pol = Kokkos::TeamPolicy<>(exec, 2 * n_cand, 128)
                     .set_scratch_size(0, Kokkos::PerTeam(ScratchInt::shmem_size(16)));
                 Kokkos::parallel_for("gx_stride_dev_hist", p1_pol,
@@ -7435,7 +7452,9 @@ int ghost_refresh_stride_plan_build_device(const uint64_t *d_tagged_strides, uin
                             d_counts[(sending ? pi : (n_cand + pi)) * 16 + tid] = s_hist(tid);
                         }
                     });
-                Kokkos::deep_copy(exec, PinInt(sc.h_counts, count_n), DevInt(sc.d_counts, count_n));
+                if constexpr (!gx_pin_dev_ok) {
+                    Kokkos::deep_copy(exec, PinInt(sc.h_counts, count_n), DevInt(sc.d_counts, count_n));
+                }
                 exec.fence("gx_stride_dev_hist_fence");
                 if(gizmo_gpu_check_last_error("gx_stride_dev_hist", n_s + n_r, 0)) {local_ok = 0;}
             } catch(...) {
@@ -9865,6 +9884,50 @@ bool ghost_refresh_stride_plan_build_kick_send(const int *cell_indices, const in
     }
 }
 
+static bool gx_kick_send_drain_inflight(void)
+{
+    if(!g_kick_send_meta_inflight) {return true;}
+    if(g_kick_send_done_event) {
+        const int st = gizmo_gpu_stream_event_query(g_kick_send_done_event);
+        if(st == 1) {
+            g_kick_send_meta_inflight = false;
+            return true;
+        }
+        if(st == 0 && gizmo_gpu_stream_event_sync(g_kick_send_done_event) == 0) {
+            g_kick_send_meta_inflight = false;
+            return true;
+        }
+    }
+    int fenced = 0;
+    return gx_stride_fence_device_safe(fenced) != 0;
+}
+
+static bool gx_kick_send_settle_pending(GhostStridePlan &plan)
+{
+    if(!gx_kick_send_drain_inflight()) {
+        gx_kick_send_reset_state(plan);
+        return false;
+    }
+    const bool ok = (gizmo_gpu_check_last_error("tsub_kick_send_dev", plan.kick_send_dev_count, 0) == 0)
+                    && (g_h_kick_send_meta_pin != nullptr)
+                    && (g_h_kick_send_meta_pin[0] == 0);
+    if(!ok) {
+        gx_kick_send_reset_state(plan);
+        return false;
+    }
+    for(int c = 0; c < plan.n_classes; ++c) {
+        if(plan.kick_send_dev_classes & (1u << c)) {
+            const int meta_base = 1 + c * 17;
+            for(int k = 0; k < plan.kick_send_n_class_exp; ++k) {
+                plan.kick_send_class_first_unchanged[c][k] =
+                    (plan.kick_send_class_exp[k] > 0) ? g_h_kick_send_meta_pin[meta_base + k] : 0;
+            }
+        }
+    }
+    plan.kick_send_dev_pending = 0;
+    return true;
+}
+
 bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, const int *d_export_rows, int count,
                                                       int n_gas, unsigned class_mask,
                                                       const int *class_exp_counts, int n_class_exp)
@@ -9875,6 +9938,7 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
        || gizmo_gpu_is_host_backend()) {
         return false;
     }
+    if(g_kick_send_meta_inflight && !gx_kick_send_drain_inflight()) {return false;}
     if((size_t)n_gas > GIZMO_KICK_SEND_LUT_MAX_ENTRIES) {return false;}
     const size_t total_retained = gx_stride_dev_flat_total_cap_bytes();
     const size_t retained_other = (total_retained >= plan.d_kick_send_cap_bytes)
@@ -9898,6 +9962,8 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
     }
     if(!eligible_classes) {return false;}
 
+    constexpr bool gx_pin_dev_ok =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
     const size_t bytes = total * sizeof(int);
     const bool reuse_dev = (plan.d_kick_send != nullptr && plan.d_kick_send_cap_bytes >= bytes);
     const int need_cnt = count + 1;
@@ -9905,7 +9971,7 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
     const bool grow_cnt  = (g_d_kick_send_cnt == nullptr || g_d_kick_send_cnt_cap < need_cnt);
     const bool grow_off  = (g_d_kick_send_off == nullptr || g_d_kick_send_off_cap < need_cnt);
     const bool grow_bin  = (max_slots > 0 && (g_d_kick_send_bin == nullptr || g_d_kick_send_bin_cap < max_slots));
-    const bool alloc_meta = (g_d_kick_send_meta == nullptr);
+    const bool alloc_meta = (!gx_pin_dev_ok && g_d_kick_send_meta == nullptr);
     const size_t lut_bytes = (size_t)n_gas * sizeof(uint64_t);
     const size_t cnt_bytes = (size_t)need_cnt * sizeof(int);
     const size_t bin_bytes = max_slots * sizeof(int);
@@ -9999,13 +10065,18 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
     int *d_cnt = g_d_kick_send_cnt;
     int *d_off = g_d_kick_send_off;
     int *d_bin = g_d_kick_send_bin;
-    int *d_meta = g_d_kick_send_meta;
-    bool gpu_ok = false;
+    int *d_meta = gx_pin_dev_ok ? g_h_kick_send_meta_pin : g_d_kick_send_meta;
+    bool gpu_submitted = false;
+    bool deferred_event_ok = false;
     try {
         if(need_zero_lut) {
             Kokkos::deep_copy(exec, DevU64(d_lut, (size_t)g_d_kick_send_lut_cap), (uint64_t)0ULL);
         }
-        Kokkos::deep_copy(exec, DevInt(d_meta, (size_t)GIZMO_KICK_SEND_META_INTS), 0);
+        if constexpr (gx_pin_dev_ok) {
+            memset(g_h_kick_send_meta_pin, 0, meta_bytes);
+        } else {
+            Kokkos::deep_copy(exec, DevInt(d_meta, (size_t)GIZMO_KICK_SEND_META_INTS), 0);
+        }
         Kokkos::parallel_for("tsub_kick_send_lut_fill", Kokkos::RangePolicy<>(exec, 0, count),
             KOKKOS_LAMBDA(const int q) {
                 const int row = d_export_rows[q];
@@ -10065,11 +10136,17 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
                     wire[pos] = k;
                 });
         }
-        Kokkos::deep_copy(exec, PinInt(g_h_kick_send_meta_pin, (size_t)GIZMO_KICK_SEND_META_INTS),
-                          DevInt(d_meta, (size_t)GIZMO_KICK_SEND_META_INTS));
-        exec.fence("tsub_kick_send_dev_fence");
-        gpu_ok = (gizmo_gpu_check_last_error("tsub_kick_send_dev", count, 0) == 0)
-                 && (g_h_kick_send_meta_pin[0] == 0);
+        if constexpr (!gx_pin_dev_ok) {
+            Kokkos::deep_copy(exec, PinInt(g_h_kick_send_meta_pin, (size_t)GIZMO_KICK_SEND_META_INTS),
+                              DevInt(d_meta, (size_t)GIZMO_KICK_SEND_META_INTS));
+        }
+        if(!g_kick_send_done_event) {g_kick_send_done_event = gizmo_gpu_stream_event_create();}
+        deferred_event_ok = (g_kick_send_done_event != nullptr
+                             && gizmo_gpu_stream_event_record(g_kick_send_done_event) == 0);
+        if(!deferred_event_ok) {
+            exec.fence("tsub_kick_send_dev_fence");
+        }
+        gpu_submitted = true;
     } catch(...) {
         try { exec.fence("tsub_kick_send_dev_recover"); }
         catch(...) {
@@ -10077,18 +10154,14 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
                 "ghost_refresh_stride_plan_build_kick_send_device: recovery fence failed",
                 __FILE__, __LINE__, __FUNCTION__);
         }
-        gpu_ok = false;
+        g_kick_send_meta_inflight = false;
+        gpu_submitted = false;
     }
 
     plan.d_kick_send = device;
     plan.d_kick_send_cap_bytes = dev_cap;
-    if(!gpu_ok) {
-        plan.d_kick_send_active = 0;
-        plan.d_kick_send_bytes = 0;
-        plan.kick_send_dev_mode = 0;
-        plan.kick_send_dev_classes = 0;
-        plan.kick_send_dev_count = 0;
-        plan.kick_send_n_class_exp = 0;
+    if(!gpu_submitted) {
+        gx_kick_send_reset_state(plan);
         return false;
     }
     plan.d_kick_send_bytes = bytes;
@@ -10100,22 +10173,21 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
     for(int c = 0; c < plan.n_classes; ++c) {
         plan.kick_send_base[c] = bases[c];
         plan.kick_send_end[c].clear();
-        if(eligible_classes & (1u << c)) {
-            const int meta_base = 1 + c * 17;
-            for(int k = 0; k < n_class_exp; ++k) {
-                plan.kick_send_class_first_unchanged[c][k] =
-                    (class_exp_counts[k] > 0) ? g_h_kick_send_meta_pin[meta_base + k] : 0;
-            }
-        }
     }
     plan.d_kick_send_active = 1;
+    plan.kick_send_dev_pending = 1;
+    g_kick_send_meta_inflight = deferred_event_ok;
+    if(!deferred_event_ok) {
+        return gx_kick_send_settle_pending(plan);
+    }
     return true;
 }
 
 bool ghost_refresh_stride_plan_kick_send(int max_class, int export_count, GhostStrideKickSend &send)
 {
-    const auto &plan = g_stride_plan;
+    auto &plan = g_stride_plan;
     if(!plan.valid || !plan.d_kick_send_active || !plan.d_kick_send || export_count < 0) {return false;}
+    if(plan.kick_send_dev_pending && !gx_kick_send_settle_pending(plan)) {return false;}
     const int c = std::min(std::max(max_class, 0), plan.n_classes - 1);
     if(plan.kick_send_dev_mode) {
         if(!(plan.kick_send_dev_classes & (1u << c)) || export_count > plan.kick_send_dev_count) {return false;}

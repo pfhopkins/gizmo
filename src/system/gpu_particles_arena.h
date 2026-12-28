@@ -359,10 +359,11 @@ private:
 };
 
 LayoutStamp layout_stamp();
-// Advisory monotonic publication stamp over declared device_begin/device_end phases,
-// HostFields::publish(), cold_stream restores, and note_host_write() sites.
-// Before any cache-invalidation consumer relies on this stamp across host-fallback paths,
-// all remaining unleased direct host writers of the requested groups must be audited/stamped.
+// Monotonic publication stamp over declared device_begin/device_end phases,
+// HostFields::publish(), cold_stream restores, and note_host_write() sites
+// (covering active-step host drift/kicks/cooling/excision/box-wrap/timebin/sink/ghost-unpack writers).
+// Cold/optional modules that write P[]/CellP[] outside HostFields::publish() should stamp note_host_write()
+// before relying on this token for cache invalidation across those paths.
 FieldPublicationStamp field_publication_stamp(FieldMask requested);
 Residency group_residency(FieldGroup group);
 int arena_lease_pool_trim_if_idle();

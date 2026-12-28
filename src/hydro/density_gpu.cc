@@ -2242,27 +2242,35 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
             } lb = {};
             lb.n = transport_subcycle_level_row_bounds(lb.row, 17, csr_rows);
             if(lb.n <= 0) {lb.n = 1; lb.row[0] = csr_rows;}
-            bool meta_ok = (g_substep_dev_long_meta != nullptr && g_substep_pin_long_meta != nullptr);
+            constexpr bool long_pin_dev_ok =
+                Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+            bool meta_ok = (g_substep_pin_long_meta != nullptr
+                            && (long_pin_dev_ok || g_substep_dev_long_meta != nullptr));
             if(!meta_ok) {
-                if(!g_substep_dev_long_meta) {
+                if(!long_pin_dev_ok && !g_substep_dev_long_meta) {
                     g_substep_dev_long_meta = (int *)gizmo_gpu_alloc_device(17 * sizeof(int), "tsub_dev_long_meta");
                 }
                 if(!g_substep_pin_long_meta) {
                     g_substep_pin_long_meta = (int *)gizmo_gpu_alloc_pinned_host(17 * sizeof(int), "tsub_pin_long_meta");
                 }
-                meta_ok = (g_substep_dev_long_meta != nullptr && g_substep_pin_long_meta != nullptr);
+                meta_ok = (g_substep_pin_long_meta != nullptr
+                           && (long_pin_dev_ok || g_substep_dev_long_meta != nullptr));
             }
             if(meta_ok) {
                 using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
                 using DevInt = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>;
                 using PinInt = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>;
                 const Kokkos::DefaultExecutionSpace exec;
-                int *d_meta = g_substep_dev_long_meta;
+                int *d_meta = long_pin_dev_ok ? g_substep_pin_long_meta : g_substep_dev_long_meta;
                 const bool one_pass = (g_substep_dev_long_ids != nullptr && g_substep_dev_long_cap >= (size_t)csr_rows);
                 int *d_long_out = one_pass ? g_substep_dev_long_ids : nullptr;
                 bool gpu_long_ok = false;
                 try {
-                    Kokkos::deep_copy(exec, DevInt(d_meta, 17), 0);
+                    if constexpr (long_pin_dev_ok) {
+                        memset(g_substep_pin_long_meta, 0, 17 * sizeof(int));
+                    } else {
+                        Kokkos::deep_copy(exec, DevInt(d_meta, 17), 0);
+                    }
                     Kokkos::parallel_scan("tsub_long_rows_scan", Kokkos::RangePolicy<>(exec, 0, csr_rows),
                         KOKKOS_LAMBDA(const int aa, int &running, const bool final) {
                             const int is_long = (d_off_long[aa + 1] - d_off_long[aa] > transport_flux_serial_degree) ? 1 : 0;
@@ -2276,7 +2284,9 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
                             }
                             running += is_long;
                         });
-                    Kokkos::deep_copy(exec, PinInt(g_substep_pin_long_meta, 17), DevInt(d_meta, 17));
+                    if constexpr (!long_pin_dev_ok) {
+                        Kokkos::deep_copy(exec, PinInt(g_substep_pin_long_meta, 17), DevInt(d_meta, 17));
+                    }
                     exec.fence("tsub_long_rows_meta_fence");
                     gpu_long_ok = !gizmo_gpu_check_last_error("tsub_long_rows_scan", csr_rows, 0);
                 } catch(...) {
@@ -4836,22 +4846,29 @@ int transport_subcycle_check_kept_alive_gpu(const int *kept, int n_kept, int &al
         const particle_data *p = arena_guard.phase.p ? arena_guard.phase.p : P;
         const Kokkos::DefaultExecutionSpace exec;
         using Device = GIZMO_KOKKOS_DEVICE_SPACE;
+        constexpr bool tsub_pin_dev_ok =
+            Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
         int *flag_dev = g_tsub_subseq_flag_dev;
         int *flag_pin = g_tsub_subseq_flag_pin;
+        int *flag_out = tsub_pin_dev_ok ? flag_pin : flag_dev;
         *flag_pin = 0;
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<int, Device, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_dev),
-                          Kokkos::View<const int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_pin));
+        if constexpr (!tsub_pin_dev_ok) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<int, Device, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_dev),
+                              Kokkos::View<const int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_pin));
+        }
         Kokkos::parallel_for("tsub_check_kept_alive", Kokkos::RangePolicy<>(exec, 0, n_kept),
             KOKKOS_LAMBDA(int a) {
                 const int i = kept[a];
                 if(i < 0 || i >= num_part || p[i].Type != 0 || !(p[i].Mass > 0)) {
-                    Kokkos::atomic_store(flag_dev, 1);
+                    Kokkos::atomic_store(flag_out, 1);
                 }
             });
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_pin),
-                          Kokkos::View<const int, Device, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_dev));
+        if constexpr (!tsub_pin_dev_ok) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_pin),
+                              Kokkos::View<const int, Device, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_dev));
+        }
         exec.fence("tsub_check_kept_alive_fence");
         if(gizmo_gpu_check_last_error("tsub_check_kept_alive", n_kept, 0)) {return -1;}
         all_alive = (*flag_pin == 0) ? 1 : 0;
@@ -4902,22 +4919,29 @@ bool transport_subcycle_check_resident_active_subseq(const int *active, int n_ac
         if(n_active == n_kept) {
             int mismatch = 0;
             if(have_flag_pool) {
+                constexpr bool tsub_pin_dev_ok =
+                    Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
                 int *flag_dev = g_tsub_subseq_flag_dev;
                 int *flag_pin = g_tsub_subseq_flag_pin;
+                int *flag_out = tsub_pin_dev_ok ? flag_pin : flag_dev;
                 *flag_pin = 0;
-                Kokkos::deep_copy(exec,
-                                  Kokkos::View<int, Device, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_dev),
-                                  Kokkos::View<const int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_pin));
+                if constexpr (!tsub_pin_dev_ok) {
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int, Device, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_dev),
+                                      Kokkos::View<const int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_pin));
+                }
                 Kokkos::parallel_for("tsub_check_kept_rows", Kokkos::RangePolicy<>(exec, 0, n_kept),
                     KOKKOS_LAMBDA(int a) {
                         const int i = active[a];
                         if(i != kept[a] || i < 0 || i >= num_part || p[i].Type != 0 || !(p[i].Mass > 0)) {
-                            Kokkos::atomic_store(flag_dev, 1);
+                            Kokkos::atomic_store(flag_out, 1);
                         }
                     });
-                Kokkos::deep_copy(exec,
-                                  Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_pin),
-                                  Kokkos::View<const int, Device, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_dev));
+                if constexpr (!tsub_pin_dev_ok) {
+                    Kokkos::deep_copy(exec,
+                                      Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_pin),
+                                      Kokkos::View<const int, Device, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(flag_dev));
+                }
                 exec.fence("tsub_check_kept_rows_fence");
                 if(gizmo_gpu_check_last_error("tsub_check_kept_rows", n_kept, 0)) {return false;}
                 mismatch = *flag_pin;
@@ -7301,17 +7325,22 @@ bool transport_level_gpu_copy_class_pair_ends(const int *row_end, int n_classes,
     for(int c = 0; c < n_classes; ++c) {re.v[c] = row_end[c];}
     auto *d_tmp = reinterpret_cast<int64_t *>(g_level_device.dt);
     auto *h_tmp = reinterpret_cast<int64_t *>(g_level_device.host_result);
+    constexpr bool tsub_pin_dev_ok =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+    int64_t *end_out = tsub_pin_dev_ok ? h_tmp : d_tmp;
     using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     try {
         Kokkos::DefaultExecutionSpace exec;
         Kokkos::parallel_for("tsub_level_class_pair_ends", Kokkos::RangePolicy<>(exec, 0, n_classes),
             KOKKOS_LAMBDA(const int c) {
                 const int r = re.v[c];
-                d_tmp[c] = (r >= 0 && r <= rows) ? offsets[r] : 0;
+                end_out[c] = (r >= 0 && r <= rows) ? offsets[r] : 0;
             });
-        Kokkos::deep_copy(exec,
-            Kokkos::View<int64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(h_tmp, (size_t)n_classes),
-            Kokkos::View<const int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_tmp, (size_t)n_classes));
+        if constexpr (!tsub_pin_dev_ok) {
+            Kokkos::deep_copy(exec,
+                Kokkos::View<int64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(h_tmp, (size_t)n_classes),
+                Kokkos::View<const int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_tmp, (size_t)n_classes));
+        }
         exec.fence("tsub_level_class_pair_ends_fence");
         if(gizmo_gpu_check_last_error("tsub_level_class_pair_ends", n_classes)) {return false;}
     } catch(...) {
@@ -7376,58 +7405,151 @@ bool transport_level_gpu_sort_rows(const int *class_counts, int classes, int *ho
         int cum = 0;
         for(int c = 0; c < classes; ++c) {cum += class_counts[c]; cre.v[c] = cum;}
     }
+    constexpr bool tsub_pin_dev_ok =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
     try {
         Kokkos::DefaultExecutionSpace exec;
-        int base = 0;
-        for(int c = 0; c < classes; c++) {
-            if(class_counts[c] == 0) {continue;}
-            const uint32_t stride = uint32_t(1) << c;
-            const bool is_last = (c == classes - 1);
-            const int start = base;
-            Kokkos::parallel_scan("tsub_level_stable_class", Kokkos::RangePolicy<>(exec, 0, rows),
-                KOKKOS_LAMBDA(int aa, int &before, bool final) {
-                    const int i = active[aa];
-                    const uint64_t tagged = (i >= 0 && i < span) ? strides[i] : 0ULL;
-                    const uint32_t st = ((uint32_t)(tagged >> 32) == stamp_gen) ? (uint32_t)tagged : 0u;
-                    if(st == 0u || (is_last ? (st < stride) : (st != stride))) {return;}
-                    if(final) {
-                        const int dst = start + before;
-                        ordered_active[dst] = i;
-                        ordered_starts[dst] = offsets[aa];
-                        degree[dst] = offsets[aa + 1] - offsets[aa];
-                    }
-                    ++before;
-                });
-            base += class_counts[c];
-        }
-        Kokkos::parallel_scan("tsub_level_sorted_offsets", Kokkos::RangePolicy<>(exec, 0, rows + 1),
-            KOKKOS_LAMBDA(int aa, int64_t &before, bool final) {
-                if(final) {ordered_offsets[aa] = before;}
-                if(aa < rows) {before += degree[aa];}
-            });
         using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-        if(copy_host) {
-            Kokkos::deep_copy(exec,
-                Kokkos::View<int64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged>(h_offsets, offset_count),
-                Kokkos::View<const int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>(ordered_offsets, offset_count));
-            Kokkos::deep_copy(exec,
-                Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged>(h_active, (size_t)rows),
-                Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>(ordered_active, (size_t)rows));
-            exec.fence("tsub_level_publish_sorted_rows");
-            if(gizmo_gpu_check_last_error("tsub_level_publish_sorted_rows", rows)) {return false;}
-        } else if(class_pair_end_out) {
-            Kokkos::parallel_for("tsub_level_sorted_class_ends", Kokkos::RangePolicy<>(exec, 0, classes),
-                KOKKOS_LAMBDA(const int c) {
-                    degree[c] = ordered_offsets[cre.v[c]];
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        const bool fused_small = (!gizmo_gpu_default_space_is_host() && rows <= 256 && !copy_host && class_pair_end_out != nullptr);
+#else
+        const bool fused_small = false;
+#endif
+        if(fused_small) {
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+            using ScratchInt = Kokkos::View<int *, Kokkos::DefaultExecutionSpace::scratch_memory_space, Unmanaged>;
+            using ScratchI64 = Kokkos::View<int64_t *, Kokkos::DefaultExecutionSpace::scratch_memory_space, Unmanaged>;
+            const size_t shmem = ScratchInt::shmem_size(256) + ScratchI64::shmem_size(256) + ScratchI64::shmem_size(257);
+            const auto pol = Kokkos::TeamPolicy<>(exec, 1, 256).set_scratch_size(0, Kokkos::PerTeam(shmem));
+            int64_t *end_out = tsub_pin_dev_ok ? h_offsets : degree;
+            Kokkos::parallel_for("tsub_level_sort_small_fused", pol,
+                KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                    ScratchInt s_cls(team.team_scratch(0), 256);
+                    ScratchI64 s_deg(team.team_scratch(0), 256);
+                    ScratchI64 s_off(team.team_scratch(0), 257);
+                    const uint32_t last_stride = uint32_t(1) << (classes - 1);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rows), [&](const int r) {
+                        const int i = active[r];
+                        const uint64_t tagged = (i >= 0 && i < span) ? strides[i] : 0ULL;
+                        const uint32_t st = ((uint32_t)(tagged >> 32) == stamp_gen) ? (uint32_t)tagged : 0u;
+                        int my_c = -1;
+                        if(st != 0u) {
+                            if(st >= last_stride) {
+                                my_c = classes - 1;
+                            } else if((st & (st - 1u)) == 0u) {
+                                int c = 0; uint32_t s = st;
+                                while(s > 1u) {s >>= 1; ++c;}
+                                my_c = c;
+                            }
+                        }
+                        s_cls(r) = my_c;
+                        s_deg(r) = 0;
+                    });
+                    team.team_barrier();
+                    for(int c = 0; c < classes; ++c) {
+                        const int start = (c > 0) ? cre.v[c - 1] : 0;
+                        if(cre.v[c] == start) {continue;}
+                        Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, rows),
+                            [&](const int r, int &before, const bool final) {
+                                if(s_cls(r) != c) {return;}
+                                if(final) {
+                                    const int dst = start + before;
+                                    if(dst < rows) {
+                                        ordered_active[dst] = active[r];
+                                        ordered_starts[dst] = offsets[r];
+                                        s_deg(dst) = offsets[r + 1] - offsets[r];
+                                    }
+                                }
+                                ++before;
+                            });
+                    }
+                    team.team_barrier();
+                    Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, rows + 1),
+                        [&](const int r, int64_t &before, const bool final) {
+                            if(final) {
+                                ordered_offsets[r] = before;
+                                s_off(r) = before;
+                            }
+                            if(r < rows) {before += s_deg(r);}
+                        });
+                    team.team_barrier();
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, classes), [&](const int c) {
+                        const int r = cre.v[c];
+                        end_out[c] = (r >= 0 && r <= rows) ? s_off(r) : 0;
+                    });
                 });
-            Kokkos::deep_copy(exec,
-                Kokkos::View<int64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged>(h_offsets, (size_t)classes),
-                Kokkos::View<const int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>(degree, (size_t)classes));
+            if constexpr (!tsub_pin_dev_ok) {
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged>(h_offsets, (size_t)classes),
+                    Kokkos::View<const int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>(degree, (size_t)classes));
+            }
             exec.fence("tsub_level_publish_sorted_ends");
             if(gizmo_gpu_check_last_error("tsub_level_publish_sorted_ends", rows)) {return false;}
+#endif
         } else {
-            exec.fence("tsub_level_publish_sorted_dev");
-            if(gizmo_gpu_check_last_error("tsub_level_publish_sorted_dev", rows)) {return false;}
+            int base = 0;
+            for(int c = 0; c < classes; c++) {
+                if(class_counts[c] == 0) {continue;}
+                const uint32_t stride = uint32_t(1) << c;
+                const bool is_last = (c == classes - 1);
+                const int start = base;
+                Kokkos::parallel_scan("tsub_level_stable_class", Kokkos::RangePolicy<>(exec, 0, rows),
+                    KOKKOS_LAMBDA(int aa, int &before, bool final) {
+                        const int i = active[aa];
+                        const uint64_t tagged = (i >= 0 && i < span) ? strides[i] : 0ULL;
+                        const uint32_t st = ((uint32_t)(tagged >> 32) == stamp_gen) ? (uint32_t)tagged : 0u;
+                        if(st == 0u || (is_last ? (st < stride) : (st != stride))) {return;}
+                        if(final) {
+                            const int dst = start + before;
+                            ordered_active[dst] = i;
+                            ordered_starts[dst] = offsets[aa];
+                            degree[dst] = offsets[aa + 1] - offsets[aa];
+                        }
+                        ++before;
+                    });
+                base += class_counts[c];
+            }
+            const bool inline_pin_ends = (!copy_host && class_pair_end_out != nullptr && tsub_pin_dev_ok);
+            if(inline_pin_ends) {
+                for(int c = 0; c < classes; ++c) {h_offsets[c] = 0;}
+            }
+            Kokkos::parallel_scan("tsub_level_sorted_offsets", Kokkos::RangePolicy<>(exec, 0, rows + 1),
+                KOKKOS_LAMBDA(int aa, int64_t &before, bool final) {
+                    if(final) {
+                        ordered_offsets[aa] = before;
+                        if(inline_pin_ends) {
+                            for(int c = 0; c < classes; ++c) {
+                                if(aa == cre.v[c]) {h_offsets[c] = before;}
+                            }
+                        }
+                    }
+                    if(aa < rows) {before += degree[aa];}
+                });
+            if(copy_host) {
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged>(h_offsets, offset_count),
+                    Kokkos::View<const int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>(ordered_offsets, offset_count));
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged>(h_active, (size_t)rows),
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>(ordered_active, (size_t)rows));
+                exec.fence("tsub_level_publish_sorted_rows");
+                if(gizmo_gpu_check_last_error("tsub_level_publish_sorted_rows", rows)) {return false;}
+            } else if(class_pair_end_out) {
+                if(!inline_pin_ends) {
+                    Kokkos::parallel_for("tsub_level_sorted_class_ends", Kokkos::RangePolicy<>(exec, 0, classes),
+                        KOKKOS_LAMBDA(const int c) {
+                            degree[c] = ordered_offsets[cre.v[c]];
+                        });
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<int64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged>(h_offsets, (size_t)classes),
+                        Kokkos::View<const int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>(degree, (size_t)classes));
+                }
+                exec.fence("tsub_level_publish_sorted_ends");
+                if(gizmo_gpu_check_last_error("tsub_level_publish_sorted_ends", rows)) {return false;}
+            } else {
+                exec.fence("tsub_level_publish_sorted_dev");
+                if(gizmo_gpu_check_last_error("tsub_level_publish_sorted_dev", rows)) {return false;}
+            }
         }
     } catch(...) {
         transport_level_gpu_error("transport level device row sort failed");

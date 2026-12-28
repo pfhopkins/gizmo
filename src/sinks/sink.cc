@@ -1043,6 +1043,12 @@ void sink_final_operations(void)
 #endif
         
     } // for(i=0; i<N_active_loc_Sink; i++)
+    if(N_active_loc_Sink > 0) {
+        particle_arena::note_host_write(
+            particle_arena::fields(particle_arena::FG_GEOM)
+            | particle_arena::fields(particle_arena::FG_SINK)
+            | particle_arena::fields(particle_arena::FG_HYDRO_PRIM));
+    }
 
 #ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
     if(!rt_norm_ids.empty()) {

@@ -97,6 +97,11 @@ void do_first_halfstep_kick(bool defer_completion)
             }
         }
     } // for(i = 0; i < NumPart; i++) //
+    particle_arena::note_host_write(
+        particle_arena::fields(particle_arena::FG_GEOM)
+        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+        | particle_arena::fields(particle_arena::FG_THERM_COOL)
+        | particle_arena::fields(particle_arena::FG_RT));
     }
     gizmo_particle_storage_note_consumer_time(kick_ran_gpu, timediff(t_kick_adapt0, my_second()));
 #if defined(CBE_INTEGRATOR_OWN_MESH)
@@ -216,6 +221,11 @@ void do_second_halfstep_kick(bool defer_completion)
             }
         }
     } // for(i = 0; i < NumPart; i++) //
+    particle_arena::note_host_write(
+        particle_arena::fields(particle_arena::FG_GEOM)
+        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+        | particle_arena::fields(particle_arena::FG_THERM_COOL)
+        | particle_arena::fields(particle_arena::FG_RT));
     }
     gizmo_particle_storage_note_consumer_time(kick2_ran_gpu, timediff(t_kick2_adapt0, my_second()));
 #if defined(CBE_INTEGRATOR_OWN_MESH)

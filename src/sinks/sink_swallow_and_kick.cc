@@ -239,6 +239,13 @@ void sink_swallow_and_kick_loop(void)
     /* Swallowed gas keeps its slot with zero mass until compaction; anything that kept the gas
        topology from before this must know (counted on the sink's rank; consumers decide collectively). */
     if(N_gas_sw > 0) {ghost_exchange_gas_eligibility_changed("sink_swallow_and_kick_loop");}
+    if((N_gas_sw | N_sink_sw | N_star_sw | N_dm_sw) != 0 || num_active > 0) {
+        particle_arena::note_host_write(
+            particle_arena::fields(particle_arena::FG_GEOM)
+            | particle_arena::fields(particle_arena::FG_SINK)
+            | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+            | particle_arena::fields(particle_arena::FG_THERM_COOL));
+    }
     /* Swallowed particles keep their slot, at zero mass and still linked in the tree, until the next rearrange or build,
        and the node moments are deliberately not refreshed for them: a refresh is an all-node pass, and swallows happen on
        the smallest steps (see the moment-refresh note in gravtree.cc). */
@@ -614,7 +621,14 @@ void spawn_sink_wind_feedback(void)
     All.TotNumPart += (long long)MPI_n_particles_split;
     All.TotN_gas   += (long long)MPI_n_particles_split;
     /* The wind spawner refreshed the donor and tree insertion parents. */
-    if(n_particles_split) {host_walk_shadow_update_or_grow_indices(nullptr, 0, NumPart + n_particles_split);}
+    if(n_particles_split) {
+        host_walk_shadow_update_or_grow_indices(nullptr, 0, NumPart + n_particles_split);
+        particle_arena::note_host_write(
+            particle_arena::fields(particle_arena::FG_GEOM)
+            | particle_arena::fields(particle_arena::FG_TIMEBIN)
+            | particle_arena::fields(particle_arena::FG_SINK)
+            | particle_arena::fields(particle_arena::FG_HYDRO_PRIM));
+    }
     Gas_split       = n_particles_split;                    // specific to the local processor //
 }
 

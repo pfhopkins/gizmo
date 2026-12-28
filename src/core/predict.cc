@@ -467,6 +467,9 @@ void do_box_wrapping(bool refresh_unchanged_shadow)
             host_walk_shadow_update_particle(i);
         }
     }
+    particle_arena::note_host_write(
+        particle_arena::fields(particle_arena::FG_GEOM)
+        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM));
 }
 #endif
 
