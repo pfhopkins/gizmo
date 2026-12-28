@@ -176,7 +176,9 @@ struct Snapshot {
 
 bool required_bytes(size_t num_members, size_t num_gas, ByteCounts &bytes);
 
-/* Host-coherent access only. Buffer spans, workspace, and live arrays must not overlap. */
+/* Capture a rollback image at an owner phase where the particle and cell mass
+ * agree for each gas member. A failed capture leaves the payload buffers intact.
+ * Host-coherent access only. Buffers, workspace, and live arrays must not overlap. */
 bool capture(const OwnedArrays &arrays, const Members &members,
              const CaptureBuffers &buffers, const ValidationWorkspace &workspace,
              Snapshot &snapshot);

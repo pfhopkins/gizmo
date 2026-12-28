@@ -844,7 +844,8 @@ bool unique_member_keys(const Members &members, size_t *entries)
 }
 
 bool validate_members(const OwnedArrays &arrays, const Members &members,
-                      const ValidationWorkspace &workspace, size_t &num_gas)
+                      const ValidationWorkspace &workspace, size_t &num_gas,
+                      bool require_mass_coherence)
 {
     num_gas = 0;
     if(members.count == 0) {return true;}
@@ -865,6 +866,7 @@ bool validate_members(const OwnedArrays &arrays, const Members &members,
         if(live_key(particle) != key) {return false;}
         if(particle.Type == 0) {
             if(!arrays.cells || size_t(row) >= arrays.cell_slots) {return false;}
+            if(require_mass_coherence && particle.Mass != arrays.cells[row].Mass) {return false;}
             ++num_gas;
         }
         if(hash_clustered) {continue;}
@@ -1074,7 +1076,7 @@ bool capture(const OwnedArrays &arrays, const Members &members,
     snapshot = {};
     size_t num_gas = 0;
     ByteCounts bytes;
-    if(!validate_members(arrays, members, workspace, num_gas) ||
+    if(!validate_members(arrays, members, workspace, num_gas, true) ||
        !required_bytes(members.count, num_gas, bytes) ||
        bytes.particles > buffers.particle_capacity || bytes.cells > buffers.cell_capacity ||
        (bytes.particles && !buffers.particles) || (bytes.cells && !buffers.cells)) {
@@ -1133,7 +1135,7 @@ bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Sn
     static_assert(field_count <= PreparedRestore::max_fields);
     size_t num_gas = 0;
     if(!valid_snapshot(snapshot) || members.count != snapshot.count ||
-       !validate_members(arrays, members, workspace, num_gas) ||
+       !validate_members(arrays, members, workspace, num_gas, false) ||
        num_gas != snapshot.gas_count || !valid_selection(fields, num_gas)) {
         return false;
     }
@@ -1285,6 +1287,11 @@ bool self_test_all(MPI_Comm comm)
     CaptureBuffers cbuf{p_buf.data(), p_buf.size(), c_buf.data(), c_buf.size()};
     ValidationWorkspace ws{ws_buf.data(), ws_buf.size()};
     Snapshot snap{};
+    c_live[0].Mass = 0.5 * p_live[0].Mass;
+    if(capture(owned, mem, cbuf, ws, snap) || snap.layout != 0 ||
+       std::any_of(p_buf.begin(), p_buf.end(), [](std::byte b) {return b != std::byte{0};}) ||
+       std::any_of(c_buf.begin(), c_buf.end(), [](std::byte b) {return b != std::byte{0};})) {ok = 0;}
+    c_live[0].Mass = p_live[0].Mass;
     if(!capture(owned, mem, cbuf, ws, snap) || snap.count != 2 || snap.gas_count != 1) {ok = 0;}
 
     const auto orig_p0_pos0 = p_live[0].Pos[0];
@@ -1339,11 +1346,13 @@ bool self_test_all(MPI_Comm comm)
     if(prepare_restore(owned, mem, snap, rf, ws, prep)) {ok = 0;}
     p_live[0].Mass = saved_m0;
 
-    /* Positive path: FullPhysics restore covers uncatalogued fields while preserving excluded native fields. */
+    /* Restore the coherent image even if the live gas mirror now differs. */
+    c_live[0].Mass = 0.5 * saved_m0;
     if(!prepare_restore(owned, mem, snap, rf, ws, prep) || !prep.apply()) {ok = 0;}
     if(p_live[0].Pos[0] != orig_p0_pos0 || p_live[0].Vel[1] != orig_p0_vel1 || p_live[2].Pos[0] != orig_p2_pos0 ||
        p_live[0].vel_of_nearest_special[0] != orig_p0_vns0 ||
-       c_live[0].InternalEnergy != orig_c0_u || c_live[0].Density != orig_c0_rho) {ok = 0;}
+       c_live[0].InternalEnergy != orig_c0_u || c_live[0].Density != orig_c0_rho ||
+       c_live[0].Mass != saved_m0 || p_live[0].Mass != saved_m0) {ok = 0;}
     if(p_live[0].dp[0] != 123.0 ||
        p_live[0].TimeBin != 22 || p_live[0].wakeup != 1 || p_live[0].GravWork != 55.0f ||
        p_live[0].MinGravWorkBin != 5 || c_live[0].HydroWorkEstimate != 99.0f ||
