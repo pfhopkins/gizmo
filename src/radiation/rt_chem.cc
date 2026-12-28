@@ -25,6 +25,9 @@
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
 #endif
+#if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+#include "../ml/ml_op_cooling.h"
+#endif
 
 
 #ifdef RT_CHEM_PHOTOION
@@ -323,8 +326,14 @@ void rt_update_chemistry(void)
     const bool ml_ss_supp = false;
 #endif
     const int n_active = (int) ActiveParticleList.size();
+#if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+    const bool ml_rtchem_on = ml_op_cooling_standalone_enabled();
+    if(ml_rtchem_on) {ml_op_rtchem_prepare_standalone_step(n_active);}
+#else
+    const bool ml_rtchem_on = false;
+#endif
     const size_t index_bytes = (size_t) n_active * sizeof(int);
-    const bool in_place = (!ml_ss_supp) && gpu_domain_takes(n_active);
+    const bool in_place = (!ml_ss_supp) && (!ml_rtchem_on) && gpu_domain_takes(n_active);
     bool in_place_done = false;
     if(in_place && gizmo_device_has_room(index_bytes, 0.5))
     {
@@ -421,6 +430,20 @@ void rt_update_chemistry(void)
     }
     int N_active = (int) chem_indices.size();
     if(N_active == 0) return;
+#if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+    bool ml_rtchem_cap_armed = false;
+    if(ml_rtchem_on && N_active > 0) {
+        int n_ood = N_active;
+        if(ml_op_rtchem_apply_standalone_host(chem_indices.data(), N_active, &n_ood)) {
+            chem_indices.resize((size_t)n_ood);
+            N_active = n_ood;
+            if(N_active == 0) {gpu_particles_arena_invalidate(); return;}
+        }
+        if(N_active > 0 && ml_op_rtchem_wants_live_capture()) {
+            ml_rtchem_cap_armed = ml_op_rtchem_live_capture_begin(chem_indices.data(), N_active);
+        }
+    }
+#endif
 
     if(!in_place_done && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active))
     {
@@ -467,6 +490,9 @@ void rt_update_chemistry(void)
                 gizmo_request_controlled_stop(7719, "in-place RT chemistry kernel failed",
                                               __FILE__, __LINE__, __FUNCTION__);
             }
+#if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+            if(ml_rtchem_cap_armed) {ml_op_rtchem_live_capture_end();}
+#endif
             return;
         }
 
@@ -559,6 +585,9 @@ void rt_update_chemistry(void)
             rt_update_chemistry_for_particle(chem_indices[j], P, CellP);
         }
     } /* end CPU/GPU path selection */
+#if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
+    if(ml_rtchem_cap_armed) {ml_op_rtchem_live_capture_end();}
+#endif
 }
 
 

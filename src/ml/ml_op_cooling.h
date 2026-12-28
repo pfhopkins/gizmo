@@ -50,11 +50,12 @@ bool ml_op_cooling_init(void);
 void ml_op_cooling_reset_published(void);
 void ml_op_cooling_finalize(void);
 
-#ifdef COOLING
-/* Standalone cooling_parent_routine() integration (0 overhead when MLCoolingOpMode == 0). */
+/* Standalone thermochemistry admission (Law 1 Zero-Refusal: ONLY off if master switch is off
+ * OR literally NO thermochemistry — neither COOLING nor RT_CHEM_PHOTOION — is compiled). */
 bool ml_op_cooling_standalone_compile_supported(void);
 bool ml_op_cooling_standalone_enabled(void);
 
+#ifdef COOLING
 /* Collective pre-step hook (MUST be called by ALL MPI ranks before any N_active == 0 early return):
  * checks previous step's global OOD rate and performs collective Engine 1 training/retraining if needed. */
 void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indices, int n_active);
@@ -66,6 +67,12 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
 /* Rank-local Host path (ZERO MPI calls): evaluates ML cooling on host active list,
  * compacts ONLY OOD cells in-place. */
 bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out);
+
+/* Budgeted live (state1 -> state2) capture around native cooling_parent_routine() for
+ * flag-/module-agnostic training (CHIMES, Grackle, SGChem, coupled RT/CR/dust/two-temp, etc.). */
+bool ml_op_cooling_wants_live_capture(void);
+bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, int n_active);
+void ml_op_cooling_live_capture_end(void);
 
 /* Non-blocking Engine 1 DAG async slot-1 training + held-out certification for Super-Stepping
  * (zero synchronous foreground training on either standalone slot 0 or super-step slot 1!). */
@@ -85,6 +92,16 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                                      const double *rho0_override_opt = nullptr,
                                      const double *ne0_override_opt = nullptr);
 #endif /* COOLING */
+
+#if defined(RT_CHEM_PHOTOION) && !defined(COOLING)
+/* Independent photoionization-only thermochemistry owner (e.g., test/iliev_test1: RT_CHEM_PHOTOION && !COOLING).
+ * Trains strictly asynchronously via Engine 1 on live (state1 -> state2) photoionization transitions. */
+void ml_op_rtchem_prepare_standalone_step(int n_active);
+bool ml_op_rtchem_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out);
+bool ml_op_rtchem_wants_live_capture(void);
+bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active);
+void ml_op_rtchem_live_capture_end(void);
+#endif /* RT_CHEM_PHOTOION && !COOLING */
 
 #endif /* ML_NEURAL_POTENTIAL */
 #endif /* GIZMO_ML_OP_COOLING_H */

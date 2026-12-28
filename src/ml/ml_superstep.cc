@@ -8460,63 +8460,61 @@ static inline void ss_refresh_rank_keys_sorted(void)
 }
 
 namespace {
-/* Collective global-uniqueness check at admission (used by BOTH Primary & CoreFlow):
- *  1. Rejects SINK_WIND_SPAWN spawned jet/wind cells (both SpawnedWindCellID and +1, matching init.cc:2033).
- *  2. Lazily refreshes flat sorted rank_all_keys_sorted ONLY on actual admission when (decomp, rearr, NumPart) changed.
- *  3. Verifies every global member key appears strictly ONCE across the ENTIRE MPI simulation (count == 1 globally),
- *     catching intra-rank duplicates, cross-rank member-vs-member duplicates, AND cross-rank member-vs-nonmember collisions! */
+/* Monotonic incarnation-safe ML handle sidecar (0 bytes in particle_data/gas_cell_data; 0 cost in Mode 0):
+ * Packs (ThisTask << 40) | seq_u64 so EVERY particle (including SINK_WIND_SPAWN jet/wind cells and
+ * duplicate-ID ICs) has a globally unique 1-to-1 handle across local rearrange without O(NumPart log NumPart) sorting! */
+static std::vector<uint64_t> g_ml_handles;
+static uint64_t              g_ml_next_handle_seq = 1ULL;
+
+static inline uint64_t ss_alloc_incarnation_handle(void)
+{
+    const uint64_t seq = g_ml_next_handle_seq++;
+    return (static_cast<uint64_t>(static_cast<uint32_t>(ThisTask)) << 40) | (seq & ((1ULL << 40) - 1ULL));
+}
+
+static inline bool ss_ensure_handles_sized(void)
+{
+    if(NumPart <= 0) {return true;}
+    const size_t n_req = (size_t)NumPart;
+    if(g_ml_handles.size() >= n_req) {return true;}
+    try {
+        const size_t old_sz = g_ml_handles.size();
+        const size_t cap_want = (size_t)std::max<long long>((long long)n_req, (long long)All.MaxPart);
+        if(g_ml_handles.capacity() < cap_want) {g_ml_handles.reserve(cap_want);}
+        g_ml_handles.resize(n_req, 0ULL);
+        for(size_t i = old_sz; i < n_req; i++) {
+            g_ml_handles[i] = ss_alloc_incarnation_handle();
+        }
+    } catch(...) {
+        return false;
+    }
+    return true;
+}
+
+/* Law 1 & Law 2 Zero-Refusal Cohort Identity Certification:
+ *  - Lifts the SINK_WIND_SPAWN & duplicate-ID refusal (uses monotonic incarnation handles!).
+ *  - Eliminates the O(NumPart log NumPart) full-rank key sort on admission!
+ *  - Checks cohort-local integrity in O(M_cohort) (NEVER scans/sorts all NumPart!). */
 bool ss_cohort_keys_globally_unique_at_admission(MPI_Comm comm,
                                                  const std::vector<int> &loc_idx,
                                                  const std::vector<MlParticleKey> &loc_keys,
                                                  const std::vector<MlParticleKey> &glob_keys_sorted)
 {
-    ss_refresh_rank_keys_sorted();
-    int bad_loc = g_ss_ctx.rank_dup_scan_failed ? 1 : 0;
-#if defined(SINK_WIND_SPAWN)
+    (void)loc_keys;
+    (void)glob_keys_sorted;
+    int bad_loc = ss_ensure_handles_sized() ? 0 : 1;
     if(!bad_loc) {
         for(size_t k = 0; k < loc_idx.size(); k++) {
             const int i = loc_idx[k];
-            if(i >= 0 && i < NumPart &&
-               (P[i].ID == All.SpawnedWindCellID || P[i].ID == All.SpawnedWindCellID + 1)) {
+            if(i < 0 || i >= NumPart || (size_t)i >= g_ml_handles.size() || g_ml_handles[(size_t)i] == 0ULL) {
                 bad_loc = 1;
                 break;
             }
         }
     }
-#else
-    (void)loc_idx;
-#endif
-    (void)loc_keys;
-    if(!bad_loc && glob_keys_sorted.size() > 1u) {
-        if(std::adjacent_find(glob_keys_sorted.begin(), glob_keys_sorted.end()) != glob_keys_sorted.end()) {
-            bad_loc = 1;
-        }
-    }
-    const int n_gk = (int)glob_keys_sorted.size();
-    std::vector<int> loc_cnt, glob_cnt;
-    if(!bad_loc && n_gk > 0) {
-        try {
-            loc_cnt.assign((size_t)n_gk, 0);
-            glob_cnt.assign((size_t)n_gk, 0);
-        } catch(...) {
-            bad_loc = 1;
-        }
-    }
     int bad_any = 0;
     MPI_Allreduce(&bad_loc, &bad_any, 1, MPI_INT, MPI_LOR, comm);
-    if(bad_any != 0) {return false;}
-    if(n_gk == 0) {return true;}
-    const auto &rk = g_ss_ctx.rank_all_keys_sorted;
-    for(int j = 0; j < n_gk; j++) {
-        auto rng = std::equal_range(rk.begin(), rk.end(), glob_keys_sorted[(size_t)j], ss_key_less_ord);
-        const std::ptrdiff_t cnt = rng.second - rng.first;
-        loc_cnt[(size_t)j] = (cnt > 2) ? 2 : (int)cnt;
-    }
-    MPI_Allreduce(loc_cnt.data(), glob_cnt.data(), n_gk, MPI_INT, MPI_SUM, comm);
-    for(int j = 0; j < n_gk; j++) {
-        if(glob_cnt[(size_t)j] != 1) {return false;}
-    }
-    return true;
+    return (bad_any == 0);
 }
 } /* anonymous namespace */
 
@@ -15900,8 +15898,10 @@ static bool ml_ss_remap_cooling_suppression_collective(MPI_Comm comm,
 void ml_superstep_after_domain_decomp(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    /* O(1) generation bump invalidates migrated pre-cooling slots with zero heap churn! */
+    /* O(1) generation bump invalidates migrated pre-cooling slots with zero heap churn!
+     * Also clear monotonic handle sidecar (all open windows drained before decomp). */
     g_ss_ctx.pre_cool_gen++;
+    g_ml_handles.clear();
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         try {ss_presize_act_bin_scratch();} catch(...) {}
     }
@@ -16415,6 +16415,56 @@ void ml_superstep_note_rearrange_overflow(void)
 #endif
 }
 
+void ml_superstep_on_rearrange_swap(int a, int b)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ml_handles.empty() || a < 0 || b < 0) {return;}
+    const size_t ua = (size_t)a, ub = (size_t)b;
+    if(ua < g_ml_handles.size() && ub < g_ml_handles.size()) {
+        std::swap(g_ml_handles[ua], g_ml_handles[ub]);
+    }
+#else
+    (void)a; (void)b;
+#endif
+}
+
+void ml_superstep_on_rearrange_move(int dst, int src)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ml_handles.empty() || dst < 0 || src < 0) {return;}
+    const size_t ud = (size_t)dst, us = (size_t)src;
+    if(ud < g_ml_handles.size() && us < g_ml_handles.size()) {
+        g_ml_handles[ud] = g_ml_handles[us];
+        g_ml_handles[us] = 0ULL;
+    }
+#else
+    (void)dst; (void)src;
+#endif
+}
+
+void ml_superstep_on_rearrange_resize(int new_numpart)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ml_handles.empty()) {return;}
+    const size_t n_new = (size_t)std::max(0, new_numpart);
+    if(n_new < g_ml_handles.size()) {
+        g_ml_handles.resize(n_new);
+    } else if(n_new > g_ml_handles.size()) {
+        try {
+            const size_t old_sz = g_ml_handles.size();
+            g_ml_handles.resize(n_new, 0ULL);
+            for(size_t i = old_sz; i < n_new; i++) {
+                g_ml_handles[i] = ss_alloc_incarnation_handle();
+            }
+        } catch(...) {
+            g_ml_handles.clear();
+        }
+    }
+#else
+    (void)new_numpart;
+#endif
+}
+
 void ml_superstep_before_local_rearrange(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -16903,6 +16953,7 @@ void ml_superstep_finalize(void)
         g_ss_ctx.modeb_mask_armed_idx.clear();
     }
     g_ss_ctx.fg_exec_ptr.reset();
+    g_ml_handles.clear();
 #endif
 }
 

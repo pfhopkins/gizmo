@@ -69,4 +69,8 @@ void   ml_cooling_update_fmol_accepted_dev(const void *exec_opaque, int n_active
 void   ml_cooling_update_fmol_accepted_host(int n_active, const int *h_indices,
                                             const uint8_t *is_ood,
                                             const double *h_pre_tnh = nullptr);
+void   ml_cooling_publish_detail_rates_accepted_dev(const void *exec_opaque, int n_active,
+                                                    const int *d_map, const uint8_t *d_ood);
+void   ml_cooling_publish_detail_rates_accepted_host(int n_active, const int *h_indices,
+                                                     const uint8_t *is_ood);
 #endif

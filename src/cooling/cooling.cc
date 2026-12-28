@@ -1059,17 +1059,17 @@ void cooling_parent_routine(void)
     const size_t n_act_all = ActiveParticleList.size();
     int N_active = 0;
     int cool_map_on_device = 0;
+#ifdef ML_NEURAL_POTENTIAL
+    /* Collective pre-step training/audit hook MUST run unconditionally (including CHIMES/Grackle/SGChem
+     * and GALSF_FB_TURNOFF_COOLING) before any rank-local bad_alloc or N_active==0 early return! */
+    if(ml_op_cooling_standalone_enabled()) {
+        ml_op_cooling_prepare_standalone_step(nullptr, nullptr, (int)n_act_all);
+    }
+#endif
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && !defined(GALSF_FB_TURNOFF_COOLING)
     std::vector<int> cool_act_host;
     const int *cool_act_src = ActiveParticleList.data();
     int n_act_dev = (int)n_act_all;
-#ifdef ML_NEURAL_POTENTIAL
-    /* Collective pre-step training/audit hook MUST run before any rank-local bad_alloc or
-     * N_active==0 early return to guarantee zero MPI deadlock (P1-1). */
-    if(ml_op_cooling_standalone_enabled()) {
-        ml_op_cooling_prepare_standalone_step(nullptr, nullptr, n_act_dev);
-    }
-#endif
 #ifdef ML_SUPERSTEP
     if(n_act_all > 0 && ml_superstep_has_cooling_suppression()) {
         cool_act_host.reserve(n_act_all);
@@ -1240,6 +1240,7 @@ void cooling_parent_routine(void)
     N_active = (int) cool_indices.size();
     } /* end !cool_map_on_device */
 #ifdef ML_NEURAL_POTENTIAL
+    bool ml_cool_live_cap_armed = false;
     if(ml_op_cooling_standalone_enabled() && N_active > 0) {
         int n_ood = N_active;
         if(cool_map_on_device) {
@@ -1251,6 +1252,12 @@ void cooling_parent_routine(void)
                 cool_indices.resize((size_t)n_ood);
                 N_active = n_ood;
             }
+        }
+        if(N_active > 0 && ml_op_cooling_wants_live_capture()) {
+            ml_cool_live_cap_armed = ml_op_cooling_live_capture_begin(
+                cool_map_on_device ? g_cool_map_buf : nullptr,
+                cool_map_on_device ? nullptr : cool_indices.data(),
+                N_active);
         }
     }
 #endif
@@ -2211,6 +2218,11 @@ void cooling_parent_routine(void)
     ml_engine_idle_window_end(ML_IDLE_PHASE_COOLING);
 #endif
   } /* end CPU/GPU path selection */
+#ifdef ML_NEURAL_POTENTIAL
+  if(ml_cool_live_cap_armed) {
+      ml_op_cooling_live_capture_end();
+  }
+#endif
   gizmo_particle_storage_note_consumer_time(cool_ran_on_gpu ? 1 : 0, timediff(t_cool_adapt0, my_second()));
 #if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
     if(!cool_map_on_device) {host_walk_shadow_update_indices(cool_indices.data(), N_active);}
@@ -9182,6 +9194,54 @@ void ml_cooling_update_fmol_accepted_host(int n_active, const int *h_indices,
     }
 #else
     (void)n_active; (void)h_indices; (void)is_ood; (void)h_pre_tnh;
+#endif
+}
+
+void ml_cooling_publish_detail_rates_accepted_dev(const void *exec_opaque, int n_active,
+                                                  const int *d_map, const uint8_t *d_ood)
+{
+#if defined(OUTPUT_COOLRATE_DETAIL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+    if(n_active <= 0 || !d_map || !d_ood) {return;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    const Kokkos::DefaultExecutionSpace exec = exec_opaque
+        ? *static_cast<const Kokkos::DefaultExecutionSpace *>(exec_opaque)
+        : Kokkos::DefaultExecutionSpace{};
+    struct particle_data *kp = P;
+    struct gas_cell_data *kc = CellP;
+    Kokkos::parallel_for("ml_op_cooling_detail_rates_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
+        KOKKOS_LAMBDA(const int k) {
+            if(d_ood[k] != 0u) {return;}
+            const int i = d_map[k];
+            if(kp[i].Type != 0 || !(kc[i].Mass > 0.0)) {return;}
+            const double u_cgs   = DMAX((double)All.MinEgySpec, (double)kc[i].InternalEnergy) * UNIT_SPECEGY_IN_CGS;
+            const double rho_cgs = (double)kc[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
+            double ne_eval = DMAX(0.0, DMIN(2.0, (double)kc[i].Ne));
+            (void)CoolingRateFromU(u_cgs, rho_cgs, ne_eval, &ne_eval, i, kp, kc);
+        });
+#else
+    (void)exec_opaque; (void)n_active; (void)d_map; (void)d_ood;
+#endif
+}
+
+void ml_cooling_publish_detail_rates_accepted_host(int n_active, const int *h_indices,
+                                                   const uint8_t *is_ood)
+{
+#if defined(OUTPUT_COOLRATE_DETAIL) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+    if(n_active <= 0 || !h_indices || !is_ood) {return;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_active >= 64)
+#endif
+    for(int k = 0; k < n_active; k++) {
+        if(is_ood[k] != 0u) {continue;}
+        const int i = h_indices[k];
+        if(P[i].Type != 0 || !(CellP[i].Mass > 0.0)) {continue;}
+        const double u_cgs   = DMAX((double)All.MinEgySpec, (double)CellP[i].InternalEnergy) * UNIT_SPECEGY_IN_CGS;
+        const double rho_cgs = (double)CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
+        double ne_eval = DMAX(0.0, DMIN(2.0, (double)CellP[i].Ne));
+        (void)CoolingRateFromU(u_cgs, rho_cgs, ne_eval, &ne_eval, i, P, CellP);
+    }
+#else
+    (void)n_active; (void)h_indices; (void)is_ood;
 #endif
 }
 #endif /* ML_NEURAL_POTENTIAL && COOLING */

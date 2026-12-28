@@ -2701,6 +2701,20 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         try {shadow_touched.push_back(slot);}
         catch(const std::bad_alloc &) {shadow_overflow = true;}
     };
+    auto note_ml_swap = [&](int a, int b) {
+#ifdef ML_SUPERSTEP
+        ml_superstep_on_rearrange_swap(a, b);
+#else
+        (void)a; (void)b;
+#endif
+    };
+    auto note_ml_move = [&](int dst, int src) {
+#ifdef ML_SUPERSTEP
+        ml_superstep_on_rearrange_move(dst, src);
+#else
+        (void)dst; (void)src;
+#endif
+    };
 
     const int orig_numpart = NumPart;
 #ifdef CHIMES
@@ -2793,6 +2807,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                         const int a = gas_bad[q], b = ng_gas[q];
                         note_shadow_write(a);
                         note_shadow_write(b);
+                        note_ml_swap(a, b);
                         if(has_wakeup) {
                             const unsigned char wa = WakeupDirty[a], wb = WakeupDirty[b];
                             WakeupDirty[a] = wb;
@@ -2830,6 +2845,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 P[i] = P[j]; /* now set the pointer equal to this new P[j] */
                 note_shadow_write(i);
                 note_shadow_write(j);
+                note_ml_swap(i, j);
                 P[j] = psave; /* now set the P[j] equal to the old, saved pointer */
                 if(WakeupDirty && WakeupDirtyValid) {
                     const unsigned char wi = WakeupDirty[i], wj = WakeupDirty[j];
@@ -2960,6 +2976,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     const int gas_last = cur_g - 1;
                     if(idx != gas_last) {
                         if(!copy_slot(idx, gas_last, 1)) {ok = false; break;}
+                        note_ml_move(idx, gas_last);
                         tree_batch.swap(idx, gas_last);
                         if(has_wakeup) {
                             const unsigned char w_gas = WakeupDirty[gas_last];
@@ -2970,6 +2987,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     const int tail = cur_n - 1;
                     if(gas_last != tail) {
                         if(!copy_slot(gas_last, tail, 0)) {ok = false; break;}
+                        note_ml_move(gas_last, tail);
                         tree_batch.swap(gas_last, tail);
                         tree_batch.remove(tail);
                         if(has_wakeup) {
@@ -2989,6 +3007,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     const int tail = cur_n - 1;
                     if(idx != tail) {
                         if(!copy_slot(idx, tail, 0)) {ok = false; break;}
+                        note_ml_move(idx, tail);
                         tree_batch.swap(idx, tail);
                         if(has_wakeup) {
                             const unsigned char w_end = WakeupDirty[tail];
@@ -3097,6 +3116,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 for(int q = 0; q < n_gas_mv; q++) {
                     const int d = gas_dst[q], s = gas_src[q];
                     note_shadow_write(d);
+                    note_ml_move(d, s);
                     force_tree_swap_attachment_slots(d, s);
                     if(has_wakeup) {
                         const unsigned char w = WakeupDirty[s];
@@ -3107,6 +3127,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 for(int q = 0; q < n_ng_mv; q++) {
                     const int d = ng_dst[q], s = ng_src[q];
                     note_shadow_write(d);
+                    note_ml_move(d, s);
                     force_tree_swap_attachment_slots(d, s);
                     if(has_wakeup) {
                         const unsigned char w = WakeupDirty[s];
@@ -3182,6 +3203,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 const int n_gas_mv = (int) gas_dst.size();
                 for(int q = 0; q < n_gas_mv; q++) {
                     note_shadow_write(gas_dst[q]);
+                    note_ml_move(gas_dst[q], gas_src[q]);
                     force_tree_swap_attachment_slots(gas_dst[q], gas_src[q]);
                 }
                 const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
@@ -3217,6 +3239,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 const int n_ng_mv = (int) ng_dst.size();
                 for(int q = 0; q < n_ng_mv; q++) {
                     note_shadow_write(ng_dst[q]);
+                    note_ml_move(ng_dst[q], ng_src[q]);
                     force_tree_swap_attachment_slots(ng_dst[q], ng_src[q]);
                 }
                 if(n_ng_mv > 0) {
@@ -3252,7 +3275,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
 
             if(is_gas)
             {
-                if(i != ngas_local - 1) {note_shadow_write(i);}
+                if(i != ngas_local - 1) {note_shadow_write(i); note_ml_move(i, ngas_local - 1);}
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
                 if(WakeupDirty && WakeupDirtyValid) {
@@ -3269,7 +3292,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 ChimesGasVars[ngas_local - 1].abundances = NULL; ChimesGasVars[ngas_local - 1].isotropic_photon_density = NULL; ChimesGasVars[ngas_local - 1].G0_parameter = NULL; ChimesGasVars[ngas_local - 1].H2_dissocJ = NULL;
 #endif
 
-                if(ngas_local != numpart_local) {note_shadow_write(ngas_local - 1);}
+                if(ngas_local != numpart_local) {note_shadow_write(ngas_local - 1); note_ml_move(ngas_local - 1, numpart_local - 1);}
                 P[ngas_local - 1] = P[numpart_local - 1]; /* redirect the final gas pointer to go to the final particle (BH) */
                 if(WakeupDirty && WakeupDirtyValid) {
                     const unsigned char w_end = WakeupDirty[numpart_local - 1];
@@ -3285,7 +3308,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             }
             else
             {
-                if(i != numpart_local - 1) {note_shadow_write(i);}
+                if(i != numpart_local - 1) {note_shadow_write(i); note_ml_move(i, numpart_local - 1);}
                 P[i] = P[numpart_local - 1]; /* re-directs pointer for this particle to pointer at final particle -- so we
                                         swap the two; note that ordering -does not- matter among the non-fluid/gas cells
                                         so its fine if this mixes up the list ordering of different particle types */
@@ -3307,6 +3330,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     if(repair_walk_links) {tree_batch.flush();}
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */
 #ifdef ML_SUPERSTEP
+    ml_superstep_on_rearrange_resize(NumPart);
     if(post_launch_gpu_err || gizmo_controlled_stop_local_reason() != NULL) {ml_superstep_note_rearrange_overflow();}
 #endif
 

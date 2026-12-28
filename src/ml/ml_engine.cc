@@ -6023,7 +6023,8 @@ static bool ml_gml2_is_known_optional_op(const char *name)
     if(!name) {return false;}
     static const char *const kOptOps[] = {
         "ss_pot_3d", "ss_torus_map", "ss_secular_3d", "ss_classical_field",
-        "ss_mp_thermo_3d", "ml_op_cooling_6d", "ml_op_rt_macro", "cf_kin_3d", "cf_thermo_3d"
+        "ss_mp_thermo_3d", "ml_op_cooling_6d", "ml_op_cooling_9d", "ml_op_rtchem",
+        "ml_op_rt_macro", "cf_kin_3d", "cf_thermo_3d"
     };
     for(const char *k : kOptOps) {
         if(strcmp(name, k) == 0) {return true;}

@@ -385,10 +385,10 @@ void begrun(void)
                                     __FILE__, __LINE__, __FUNCTION__);
     }
   ml_op_cooling_set_mode(g_ml_cooling_op_mode_param);
-#ifdef COOLING
+#if defined(COOLING) || defined(RT_CHEM_PHOTOION)
   if(g_ml_cooling_op_mode_param != 0 && !ml_op_cooling_standalone_enabled() && ThisTask == 0)
     {
-      printf("WARNING: MLCoolingOpMode=%d requested, but standalone ML cooling is unsupported for this compile/comoving configuration; running exact Native cooling.\n",
+      printf("WARNING: MLCoolingOpMode=%d requested, but standalone ML thermochemistry is disabled (no thermochemistry compiled); running exact Native.\n",
              g_ml_cooling_op_mode_param);
       fflush(stdout);
     }
