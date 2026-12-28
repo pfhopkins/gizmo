@@ -17,6 +17,9 @@
 #define HYDRO_PAIR_TYPES_H
 
 #include <type_traits>
+#ifdef __cplusplus
+#include "../system/gpu_particles_arena.h"
+#endif
 
 /* Canonical default for RT_ENHANCED_NUMERICAL_DIFFUSION (previously defaulted
  * in rt_diffusion_explicit_functions.h) so transport sub-step predicates
@@ -504,6 +507,22 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_unpack_one(
 #endif
 }
 
+#ifdef __cplusplus
+static constexpr particle_arena::FieldMask transport_restore_tier1_write_mask(void)
+{
+    using namespace particle_arena;
+    FieldMask m = fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM) | fields(FG_RT);
+#ifdef MHD_CONSTRAINED_GRADIENT
+    m |= fields(FG_GRAD);
+#endif
+#if defined(HYDRO_MULTIFLUID) || defined(MHD_NON_IDEAL) || defined(MHD_NON_IDEAL_EVOLVED_FLUX) \
+    || defined(GALSF_SUBGRID_WINDS) || !defined(RT_EVOLVE_FLUX)
+    m |= fields(FG_COLD_ALL);
+#endif
+    return m;
+}
+#endif
+
 struct transport_restore_tier2_payload {
     decltype(particle_data::NumNgb) NumNgb;
     decltype(gas_cell_data::Mass) Mass;
@@ -633,6 +652,19 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier2_unpack_one(
 #endif
 #endif
 }
+#ifdef __cplusplus
+static constexpr particle_arena::FieldMask transport_restore_tier2_write_mask(void)
+{
+    using namespace particle_arena;
+    FieldMask m = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_HYDRO_ACCUM)
+                | fields(FG_GRAD) | fields(FG_THERM_COOL);
+#if defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS) || defined(COOL_MOLECFRAC_NONEQM)
+    m |= fields(FG_COLD_ALL);
+#endif
+    return m;
+}
+#endif
+
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE */
 #endif /* !KERNEL_CRK_FACES && !EOS_ELASTIC && !HYDRO_REGULAR_GRID */
 
@@ -811,6 +843,33 @@ static KOKKOS_INLINE_FUNCTION void transport_substep_ghost_fields(struct particl
     (void)p; (void)c; (void)visit;
 }
 
+#ifdef __cplusplus
+static constexpr particle_arena::FieldMask transport_substep_generic_write_mask(void)
+{
+    using namespace particle_arena;
+    FieldMask m = 0;
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+    m |= fields(FG_THERM_COOL) | fields(FG_HYDRO_PRIM);
+#ifdef RT_SOLVER_EXPLICIT
+    m |= fields(FG_GEOM);
+#endif
+#if (defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES) && !defined(RT_CHEM_PHOTOION)) \
+    || defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS) || defined(EOS_CARRIES_YE) || defined(EOS_CARRIES_ABAR) \
+    || defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM) || defined(EXTERNAL_CHEMISTRY_REPORTS_H2) \
+    || defined(GIZMO_TRACK_ELECTRON_STATE) || defined(RT_CHEM_PHOTOION) || defined(RT_INFRARED)
+    m |= fields(FG_COLD_ALL);
+#endif
+#endif
+#if defined(COSMIC_RAY_FLUID) || defined(RT_SOLVER_EXPLICIT)
+    m |= fields(FG_RT);
+#endif
+#if defined(RT_SOLVER_EXPLICIT) && defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    m |= fields(FG_COLD_ALL);
+#endif
+    return m;
+}
+#endif
+
 static inline size_t transport_substep_ghost_record_bytes_ssot(void)
 {
     static struct particle_data p_probe;
@@ -850,6 +909,25 @@ static KOKKOS_INLINE_FUNCTION void transport_gradient_ghost_fields(struct gas_ce
 #endif
     (void)c; (void)visit;
 }
+
+#ifdef __cplusplus
+static constexpr particle_arena::FieldMask transport_gradient_write_mask(void)
+{
+    using namespace particle_arena;
+    FieldMask m = 0;
+#if defined(COSMIC_RAY_FLUID) || defined(RT_SOLVER_EXPLICIT) || (defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR))
+    m |= fields(FG_RT);
+#endif
+#if (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)) \
+    || (defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX))
+    m |= fields(FG_GRAD);
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    m |= fields(FG_COLD_ALL);
+#endif
+    return m;
+}
+#endif
 
 static inline size_t transport_gradient_ghost_record_bytes_ssot(void)
 {
@@ -1301,6 +1379,12 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_full_unpack_one(
     c.Transport_Dt_Subcycle = src.Transport_Dt_Subcycle;
 #endif
 }
+#ifdef __cplusplus
+static constexpr particle_arena::FieldMask transport_restore_full_write_mask(void)
+{
+    return particle_arena::fields(particle_arena::FG_COLD_ALL);
+}
+#endif
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL */
 
 /* Slim post-kick/source transport restore delta payload (OTH-01 + OTH-06 Wave 29):
@@ -1654,6 +1738,23 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_delta_unpack_one(
                                                is_gas, ti_current, src,
                                                TsubRestoreDeltaHostPolicy{});
 }
+#ifdef __cplusplus
+static constexpr particle_arena::FieldMask transport_restore_delta_write_mask(void)
+{
+    using namespace particle_arena;
+    FieldMask m = fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM)
+                | fields(FG_HYDRO_ACCUM) | fields(FG_THERM_COOL) | fields(FG_RT);
+#ifdef MHD_CONSTRAINED_GRADIENT
+    m |= fields(FG_GRAD);
+#endif
+#if defined(MHD_NON_IDEAL) || defined(MHD_NON_IDEAL_EVOLVED_FLUX) || defined(MHD_BATTERY) \
+    || defined(GALSF_SUBGRID_WINDS) || defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS) \
+    || defined(COOL_MOLECFRAC_NONEQM) || defined(HYDRO_MULTIFLUID)
+    m |= fields(FG_COLD_ALL);
+#endif
+    return m;
+}
+#endif
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA */
 #endif /* TRANSPORT_SUBCYCLE */
 

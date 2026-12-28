@@ -58,8 +58,17 @@ bool sink_accretion(double *out_max_unspawned_glob)
 
 #if defined(SINK_WIND_SPAWN) && !defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
     /* Fuse active-sink presence, controlled-stop vote, and Max_Unspawned_MassUnits_fromSink
-     * into one MPI_Allreduce so quiet sink steps avoid a second collective in run.cc. */
+     * into one MPI_Allreduce so quiet sink steps avoid a second collective in run.cc.
+     * Under verified downstream collective polls (TRANSPORT_SUBCYCLE/COOLING/GALSF with no
+     * intervening host-only collective), overlap any still-running second kick across this
+     * MPI_Allreduce; active-sink steps drain unconditionally right after, and quiet-sink
+     * steps drain before transport_subcycle_prepare_topology() / cooling / SF. */
+#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB && (defined(TRANSPORT_SUBCYCLE) || defined(COOLING) || defined(GALSF))
+    gizmo_drain_selfshield_async_only();
+    (void)gpu_second_halfstep_kick_try_finish_if_ready();
+#else
     gizmo_stop_poll_local_drains();
+#endif
     const double loc_sink_ctrl[3] = {
         (N_active_loc_Sink > 0) ? 1.0 : 0.0,
         (gizmo_controlled_stop_local_reason() != NULL) ? 1.0 : 0.0,
@@ -86,10 +95,16 @@ bool sink_accretion(double *out_max_unspawned_glob)
         sink_end();
         PRINT_STATUS(" ..closing sink operations");
         if(out_max_unspawned_glob) {*out_max_unspawned_glob = glob_sink_ctrl[2];}
-        return true;
+        return true; /* quiet sink stop vote done; any still-deferred second kick drains before transport/cooling/SF (or before spawn_sink_wind_feedback when glob_sink_ctrl[2] > 1) */
     }
+    gpu_finish_second_halfstep_kick();
+#else
+#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB && (defined(TRANSPORT_SUBCYCLE) || defined(COOLING) || defined(GALSF))
+    gizmo_drain_selfshield_async_only();
+    (void)gpu_second_halfstep_kick_try_finish_if_ready();
 #else
     gizmo_stop_poll_local_drains();
+#endif
     int any_active_sink_local = gizmo_controlled_stop_local_reason() ? 2 : (N_active_loc_Sink > 0);
     int any_active_sink_global = 0;
     MPI_Allreduce(&any_active_sink_local, &any_active_sink_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -115,9 +130,10 @@ bool sink_accretion(double *out_max_unspawned_glob)
 #if defined(SINK_WIND_SPAWN)
         return false; /* GALSF_FB_MECHANICAL_SNE_SPAWN still checks active star spawn in run.cc */
 #else
-        return true;  /* stop vote already polled at sink:after_start; sink_end cannot raise a stop */
+        return true;  /* quiet sink stop vote done; any still-deferred second kick drains before transport/cooling/SF */
 #endif
     }
+    gpu_finish_second_halfstep_kick();
 #endif
 
     if(N_active_loc_Sink > 0) {

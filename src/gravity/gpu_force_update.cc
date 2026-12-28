@@ -3261,7 +3261,7 @@ struct MotionBoundBatch {
 MotionBoundBatch motion_bound_batch{};
 
 void finish_motion_bound_flush(bool mirror, bool dev_mode, int top_cap, int launch_count, bool *drained,
-                               bool status_in_pin_direct = false)
+                               bool status_in_pin_direct = false, bool modeb_synced_inline = false)
 {
     static constexpr int kMotionBoundTopHeadCap = 256;
     const Kokkos::DefaultExecutionSpace exec;
@@ -3280,7 +3280,10 @@ void finish_motion_bound_flush(bool mirror, bool dev_mode, int top_cap, int laun
     exec.fence("step_raise_tree_motion");
     if(drained) {*drained = true;}
     gpu_sidx_drain_async_motion(/*already_fenced=*/true);
-    if(gizmo_gpu_check_last_error("step_raise_tree_motion", launch_count)) {return;}
+    if(gizmo_gpu_check_last_error("step_raise_tree_motion", launch_count)) {
+        if(modeb_synced_inline) {mode_b_host_tree_invalidate();}
+        return;
+    }
     const int *status_h = dev_mode ? motion_bound_pin : motion_bound_scratch;
     int *top_h = dev_mode ? (motion_bound_pin + 4) : (motion_bound_scratch + 4);
     int *changed_dev = dev_mode
@@ -3305,7 +3308,13 @@ void finish_motion_bound_flush(bool mirror, bool dev_mode, int top_cap, int laun
         if(!mirror && gpu_device_node_list_publish(changed_dev, status_h[0], All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
             for(int k = 0; k < status_h[0]; ++k) {gpu_node_dirty_claim(changed_dev[k]);}
         }
-        mode_b_host_tree_sync_nodes_from_device(changed_dev, status_h[0], mirror ? nullptr : changed_dev);
+        if(modeb_synced_inline) {
+            /* Pinned ModeBHostNode entries were written inline post-barrier inside
+             * step_raise_tree_motion_small (only enabled when !grav_host_tree_is_active()). */
+            mode_b_host_tree_note_bound_change();
+        } else {
+            mode_b_host_tree_sync_nodes_from_device(changed_dev, status_h[0], mirror ? nullptr : changed_dev);
+        }
     }
     const bool top_ovf = (status_h[2] > top_cap);
     gravity_publish_motion_leaves(top_h, IMIN(status_h[2], top_cap), status_h[0] != 0, top_ovf);
@@ -3518,6 +3527,9 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
         using SmallMember = typename SmallPol::member_type;
         using SmallScratch = Kokkos::View<int *, SmallMember::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
         int *status_pin_out = motion_bound_pin;
+        int modeb_inline_num = 0;
+        ModeBHostNode *const modeb_inline_nodes = (mirror && !grav_host_tree_is_active())
+            ? gpu_force_modeb_inline_nodes_if_ready(tree, base, modeb_inline_num) : nullptr;
         SmallPol spol(Kokkos::DefaultExecutionSpace(), 1, 256);
         spol.set_scratch_size(0, Kokkos::PerTeam(SmallScratch::shmem_size(4)));
         Kokkos::parallel_for("step_raise_tree_motion_small", spol, KOKKOS_LAMBDA(const SmallMember &team) {
@@ -3556,9 +3568,19 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
                 }
             }
             team.team_barrier();
+            if(modeb_inline_nodes && s_stat(1) == 0) {
+                const int n_ch = s_stat(0);
+                for(int kc = tid; kc < n_ch; kc += 256) {
+                    const int off = changed[kc] - base;
+                    if(off >= 0 && off < modeb_inline_num) {
+                        gpu_force_modeb_pack_mirror_node(modeb_inline_nodes[off], tree, off);
+                    }
+                }
+            }
             if(tid < 4) {status_pin_out[tid] = s_stat(tid);}
         });
-        finish_motion_bound_flush(mirror, dev_mode, eff_top_cap, launch_count, drained, /*status_in_pin_direct=*/true);
+        finish_motion_bound_flush(mirror, dev_mode, eff_top_cap, launch_count, drained,
+                                  /*status_in_pin_direct=*/true, /*modeb_synced_inline=*/(modeb_inline_nodes != nullptr));
         return true;
     }
     Kokkos::parallel_for("step_raise_tree_motion", launch_count, KOKKOS_LAMBDA(int k) {

@@ -2840,6 +2840,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                     rec->unpack(dst_slot, src);
                                 }
                             }
+                            if(staged_total > 0 && rec->write_field_mask) {particle_arena::note_host_write(rec->write_field_mask);}
                             if(piggyback_home) {host_home_written_slots += staged_total;}
                         } else {
                             local_exchange_ok = false;
@@ -2877,6 +2878,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                             rec->unpack(dst_slot, src);
                         }
                     }
+                    if(staged_total > 0 && rec->write_field_mask) {particle_arena::note_host_write(rec->write_field_mask);}
                     if(piggyback_home) {host_home_written_slots += staged_total;}
                 }
             }
@@ -8536,6 +8538,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         }
         if(rem_recv > 0 && rec->unpack_batch
            && rec->unpack_batch(rflat + host_unp_start, rbuf + (size_t)host_unp_start * rb, rem_recv, rb)) {
+            if(rec->write_field_mask) {particle_arena::note_host_write(rec->write_field_mask);}
             return 1;
         }
         if(rem_recv > 0) {
@@ -8543,6 +8546,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, rem_recv))
 #endif
             for(int k = host_unp_start; k < tot_recv; k++) {rec->unpack(rflat[k], rbuf + (size_t)k * rb);}
+            if(rec->write_field_mask) {particle_arena::note_host_write(rec->write_field_mask);}
         }
     } else {
         if(&wire == &g_corridor_bufs && gizmo_mpi_gpu_direct_enabled()) {
@@ -8645,7 +8649,10 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                 } catch(const std::bad_alloc &) {
                     direct_fb_ok = rec->unpack_batch(NULL, NULL, -1, rb);
                 }
-                if(direct_fb_ok) {return 1;}
+                if(direct_fb_ok) {
+                    if(rec->write_field_mask) {particle_arena::note_host_write(rec->write_field_mask);}
+                    return 1;
+                }
             }
         }
         if(r_off_b > 0) {
@@ -8661,6 +8668,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
 #pragma omp parallel for schedule(static) if(nr >= 256)
 #endif
                 for(int k = 0; k < nr; k++) {rec->unpack(dst_idx[k], src_p + (size_t)k * rb);}
+                if(nr > 0 && rec->write_field_mask) {particle_arena::note_host_write(rec->write_field_mask);}
                 cur_off_b += (size_t)nr * rb;
             }
         }
@@ -9708,6 +9716,7 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
             for(int k = 0; k < tot_recv; k++) {
                 rec->unpack(NumPart_before_ghost + k, h_rbuf + (size_t)k * rb);
             }
+            if(tot_recv > 0 && rec->write_field_mask) {particle_arena::note_host_write(rec->write_field_mask);}
         }
     }
 
@@ -10461,6 +10470,7 @@ int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *re
         return 1;
     }
     if(rec->unpack_batch && rec->unpack_batch(rflat, rbuf, tot_recv, rb)) {
+        if(tot_recv > 0 && rec->write_field_mask) {particle_arena::note_host_write(rec->write_field_mask);}
         finish_unpack_diag();
         return 1;
     }
@@ -10468,6 +10478,7 @@ int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *re
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, tot_recv))
 #endif
     for(int k = 0; k < tot_recv; k++) {rec->unpack(rflat[k], rbuf + (size_t)k * rb);}
+    if(tot_recv > 0 && rec->write_field_mask) {particle_arena::note_host_write(rec->write_field_mask);}
     ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
     finish_unpack_diag();
     return 1;

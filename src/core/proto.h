@@ -216,6 +216,23 @@ void gpu_step_raise_tree_bounds_begin_batch();
 void gpu_step_raise_tree_bounds_flush_batch(bool &drained);
 void gpu_finish_first_halfstep_kick(bool drained = false);
 void gpu_finish_second_halfstep_kick(bool drained = false);
+bool gpu_second_halfstep_kick_try_finish_if_ready(void);
+/* Fail-closed SSOT compile-time predicate for deferring the closing half-step kick across
+ * quiet mechanical_fb / nuclear-zoom excision / sink_accretion pre-vote into
+ * transport_subcycle / cooling / SF. Shared by run.cc and sinks/sink.cc. */
+#if !defined(HYDRO_DIFFERENTIABLE) && !defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS) \
+    && (!defined(PARTICLE_EXCISION) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)) && !defined(TURB_DRIVING) \
+    && !defined(NUCLEAR_NETWORK) && !(defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)) \
+    && !(defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)) \
+    && !defined(FOF) && !defined(SUBFIND_HBT) \
+    && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) \
+    && !defined(COOL_DISK_BETA) && !defined(CBE_INTEGRATOR_COLLISIONS) && !defined(COOL_PLANET_HEATING) \
+    && !(defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && !defined(TRANSPORT_SUBCYCLE)) \
+    && (defined(SINK_PARTICLES) || defined(TRANSPORT_SUBCYCLE) || defined(COOLING))
+#define GIZMO_DEFER_SECOND_KICK_PAST_MECHFB 1
+#else
+#define GIZMO_DEFER_SECOND_KICK_PAST_MECHFB 0
+#endif
 const int *step_active_device_ids();
 void step_reset_wakeups();
 const int *step_woken_device_ids(int *count);
@@ -1468,6 +1485,7 @@ struct ghost_compact_record {
     bool native_hydro = false;  /* On GTL, admit both device callbacks or fail the protocol. */
     bool device_direct = false; /* Opt verified device-native transport records into gx_corridor_run_direct without hydro diag accounting. */
     bool pack_writes_home_tail = false; /* pack_device writes the piggyback [owner, 0] tail at offset bytes when rb >= bytes + sizeof(int). */
+    uint32_t write_field_mask = 0; /* particle_arena::FieldMask written by host unpack() / unpack_batch() (0 = unspecified). */
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);
@@ -2094,6 +2112,7 @@ int         gizmo_collect_controlled_stop_and_max(int value);   /* the same coll
 #endif
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_stop_poll_local_drains(void);  /* drain async GPU completions that may flag a local controlled stop */
+void        gizmo_drain_selfshield_async_only(void);  /* drain async self-shielding without prematurely fencing a deferred second kick */
 bool        sync_point_global_active_gas_count(long long *out);  /* global active gas count (incl. Mass==0) from this step's sync-point bin vote */
 void        sync_point_invalidate_active_gas_receipt(void);      /* collective invalidation when particle population/order mutates after the sync-point vote */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */

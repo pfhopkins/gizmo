@@ -336,12 +336,17 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
  * a collective. If ANY rank requested a bad stop earlier in the phase, every
  * rank prints a receipt and unwinds via the clean shutdown (kokkos finalize +
  * MPI_Finalize + nonzero exit) -- never MPI_Abort. No-op return otherwise. */
-void gizmo_stop_poll_local_drains(void)
+void gizmo_drain_selfshield_async_only(void)
 {
-    gpu_finish_second_halfstep_kick();
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
     selfshield_finish_async();
 #endif
+}
+
+void gizmo_stop_poll_local_drains(void)
+{
+    gpu_finish_second_halfstep_kick();
+    gizmo_drain_selfshield_async_only();
 }
 
 void gizmo_exit_bad_stop_if_requested(const char *poll_site)
@@ -986,15 +991,15 @@ void run(void)
 #ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
         mechanical_fb_this_step_pre = mechanical_fb_this_step_pre && (All.Dt_Since_LastFBCalc_Gyr >= All.Dt_Min_Between_FBCalc_Gyr);
 #endif
-        /* Overlap closing kick with mechfb_select_active_device() on DefaultExecutionSpace
-         * whenever the device selector will admit this step's active set and mechanical
-         * feedback is not already certified globally quiet by determine_where_SNe_occur(). */
+        /* Overlap closing kick with mechfb_select_active_device() on non-quiet steps, or with
+         * sink_accretion / transport_subcycle / cooling under GIZMO_DEFER_SECOND_KICK_PAST_MECHFB. */
         const bool mechanical_fb_quiet_pre = mechanical_fb_this_step_pre && mechanical_fb_step_known_quiet();
-        const bool defer_second_kick = mechanical_fb_this_step_pre
-            && !mechanical_fb_quiet_pre
-            && (mechfb_select_active_device_will_admit(step_active_iteration_count()) != 0);
+        const bool defer_second_kick = (GIZMO_DEFER_SECOND_KICK_PAST_MECHFB != 0)
+            || (mechanical_fb_this_step_pre
+                && !mechanical_fb_quiet_pre
+                && (mechfb_select_active_device_will_admit(step_active_iteration_count()) != 0));
 #else
-        const bool defer_second_kick = false;
+        const bool defer_second_kick = (GIZMO_DEFER_SECOND_KICK_PAST_MECHFB != 0);
 #endif
         do_second_halfstep_kick(defer_second_kick);	/* this does the half-step kick at the end of the timestep */
         cpu_charge(CPU_KICKS, measure_time());
@@ -1016,7 +1021,7 @@ void run(void)
         if(mechanical_fb_this_step)
         {
             if(mechanical_fb_step_known_quiet()) {
-#if !defined(PARTICLE_EXCISION) && !defined(TURB_DRIVING) \
+#if (!defined(PARTICLE_EXCISION) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)) && !defined(TURB_DRIVING) \
     && (defined(SINK_PARTICLES) \
         || ((defined(TRANSPORT_SUBCYCLE) || defined(COOLING)) \
             && !defined(SUBFIND_HBT) \
@@ -1027,7 +1032,12 @@ void run(void)
                  * (0 launches, 0 fences, 0 mode_ar). Only enabled when no unchecked collective/neighbor-loop
                  * module intervenes before the next collective stop poll (sink_accretion / transport_subcycle /
                  * cooling-SF) in calculate_non_standard_physics. */
+#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB
+                /* Keep deferred second kick overlapping sink_accretion / transport_subcycle / cooling. */
+                gizmo_drain_selfshield_async_only();
+#else
                 gizmo_stop_poll_local_drains();
+#endif
 #else
                 gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb");
 #endif
@@ -1040,7 +1050,9 @@ void run(void)
             }
             cpu_charge(CPU_SNIIHEATING, measure_time());
         }
+#if !GIZMO_DEFER_SECOND_KICK_PAST_MECHFB
         gpu_finish_second_halfstep_kick();
+#endif
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         single_star_feedback_finish(mechanical_fb_this_step || All.TotN_gas == 0); /* deaths done or still pending, the step's rows */
 #endif
@@ -1282,6 +1294,9 @@ static void poll_cooling_stop_and_charge([[maybe_unused]] bool after_cooling = f
 
 void calculate_non_standard_physics(void)
 {
+#if !GIZMO_DEFER_SECOND_KICK_PAST_MECHFB
+    gpu_finish_second_halfstep_kick();
+#endif
 #ifdef PARTICLE_EXCISION
     apply_excision();
 #endif
@@ -1324,6 +1339,7 @@ void calculate_non_standard_physics(void)
         }
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
         {
+            gpu_finish_second_halfstep_kick();
             spawn_sink_wind_feedback();
             rearrange_particle_sequence(0, true);
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
@@ -1399,6 +1415,11 @@ void calculate_non_standard_physics(void)
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
+    /* Unconditional drain before transport_subcycle_prepare_topology() (covers both RT and
+     * non-RT CR builds where #ifdef RADTRANSFER above is absent): by this point a deferred
+     * second kick has overlapped sink_start() + sink:after_start MPI_Allreduce + sink_end(),
+     * so second_kick_event is normally already complete (0 fences). */
+    gizmo_stop_poll_local_drains();
     /* Build the topology the subcycle consumes (active list + gas ghost pool +
        shared symmetric CSR) — AFTER sink accretion / wind spawning / rearrange
        and the RT block above, so nothing mutates the particle array or the
@@ -1490,14 +1511,17 @@ void calculate_non_standard_physics(void)
 #endif
 #endif
 #ifdef COOL_DISK_BETA
+    gpu_finish_second_halfstep_kick();
     disk_betacool_parent_routine(); // simple beta-cooling for disk problems (mutually exclusive with COOLING) //
     poll_cooling_stop_and_charge(true);
 #endif
 #ifdef CBE_INTEGRATOR_COLLISIONS
+    gpu_finish_second_halfstep_kick();
     cbe_collision_parent_routine(); // operator-split intra-cell CBE collision operators (relax basis DF toward local Maxwellian, etc.) //
     poll_cooling_stop_and_charge();
 #endif
 #ifdef COOL_PLANET_HEATING
+    gpu_finish_second_halfstep_kick();
     planet_heating_parent_routine(); // radiogenic decay + accretional background heating for solid bodies //
     poll_cooling_stop_and_charge();
 #endif
@@ -1539,7 +1563,8 @@ void calculate_non_standard_physics(void)
         for (int i : ActiveParticleList){if(P[i].Type == 5 && P[i].do_gas_search_this_timestep){P[i].dt_since_last_gas_search = 0;}}
     }
 #endif
-
+    /* Fail-closed backstop: no path may leave calculate_non_standard_physics() with an unchecked second kick. */
+    gpu_finish_second_halfstep_kick();
 }
 
 

@@ -2245,6 +2245,9 @@ bool step_apply_excision_nuclear_zoom_device(void)
             Kokkos::View<const NuclearZoomExcisionResult*, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_res, 1));
         exec.fence("apply_excision_nzoom");
         ok = !gizmo_gpu_check_last_error("apply_excision_nzoom", active.count);
+        /* DefaultExecutionSpace just drained both apply_excision_nzoom and any prior
+         * deferred second half-step kick in stream order (0 extra fences). */
+        gpu_finish_second_halfstep_kick(/*drained=*/true);
     } catch(const std::exception &) {
         try {exec.fence("apply_excision_nzoom_err");}
         catch(...) {
@@ -2252,6 +2255,7 @@ bool step_apply_excision_nuclear_zoom_device(void)
                 "step_apply_excision_nuclear_zoom_device: recovery fence failed",
                 __FILE__, __LINE__, __FUNCTION__);
         }
+        gpu_finish_second_halfstep_kick(/*drained=*/true);
         ok = false;
     }
     device_end(phase);
@@ -3167,7 +3171,12 @@ void gpu_finish_first_halfstep_kick(bool drained)
     // The SIDX motion reduction may have completed the kick even when the
     // tree bounds path is a no-op. An event tests completion without waiting.
     if(!drained && first_kick_event_recorded) {
-        drained = gizmo_gpu_stream_event_query(first_kick_event) == 1;
+        const int q = gizmo_gpu_stream_event_query(first_kick_event);
+        if(q < 0) {
+            gizmo_request_controlled_stop(90001025, "gpu_kick_first_half: async event query failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        drained = (q == 1);
     }
     first_kick_event_recorded = false;
     if(!drained) {
@@ -3182,7 +3191,12 @@ void gpu_finish_second_halfstep_kick(bool drained)
 {
     if(!pending_second_kick_count) {return;}
     if(!drained && second_kick_event_recorded) {
-        drained = gizmo_gpu_stream_event_query(second_kick_event) == 1;
+        const int q = gizmo_gpu_stream_event_query(second_kick_event);
+        if(q < 0) {
+            gizmo_request_controlled_stop(90001025, "gpu_kick_second_half: async event query failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        drained = (q == 1);
     }
     second_kick_event_recorded = false;
     if(!drained) {
@@ -3191,6 +3205,24 @@ void gpu_finish_second_halfstep_kick(bool drained)
     }
     gizmo_gpu_check_last_error("gpu_kick_second_half", pending_second_kick_count, 0);
     pending_second_kick_count = 0;
+}
+
+bool gpu_second_halfstep_kick_try_finish_if_ready(void)
+{
+    if(!pending_second_kick_count) {return true;}
+    if(!second_kick_event_recorded) {return false;}
+    const int q = gizmo_gpu_stream_event_query(second_kick_event);
+    if(q < 0) {
+        second_kick_event_recorded = false;
+        gizmo_request_controlled_stop(90001025, "gpu_kick_second_half: async event query failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return false;
+    }
+    if(q != 1) {return false;}
+    second_kick_event_recorded = false;
+    gizmo_gpu_check_last_error("gpu_kick_second_half", pending_second_kick_count, 0);
+    pending_second_kick_count = 0;
+    return true;
 }
 
 int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
@@ -3309,10 +3341,8 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
         return 1;
     }
     if(defer_completion && kmode == 1 && discrete_active && shadow_d == nullptr) {
-#ifndef USE_TIMESTEP_DILATION_FOR_ZOOMS
         if(!second_kick_event) {second_kick_event = gizmo_gpu_stream_event_create();}
         second_kick_event_recorded = second_kick_event && gizmo_gpu_stream_event_record(second_kick_event) == 0;
-#endif
         pending_second_kick_count = n_active;
         return 1;
     }

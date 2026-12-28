@@ -304,6 +304,11 @@ constexpr FieldMask fields(FieldGroup group)
 
 struct LayoutStamp { std::uint64_t generation; };
 
+struct FieldPublicationStamp {
+    LayoutStamp layout;
+    std::uint64_t serial;
+};
+
 struct Slots {
     const int *ids;  // Null denotes [first, first + count).
     int first;
@@ -354,6 +359,11 @@ private:
 };
 
 LayoutStamp layout_stamp();
+// Advisory monotonic publication stamp over declared device_begin/device_end phases,
+// HostFields::publish(), cold_stream restores, and note_host_write() sites.
+// Before any cache-invalidation consumer relies on this stamp across host-fallback paths,
+// all remaining unleased direct host writers of the requested groups must be audited/stamped.
+FieldPublicationStamp field_publication_stamp(FieldMask requested);
 Residency group_residency(FieldGroup group);
 int arena_lease_pool_trim_if_idle();
 void arena_lease_pool_release();
@@ -363,6 +373,10 @@ void report_host_leases();
 // Enqueue phases on the default execution instance, from the simulation control thread.
 DevicePhase device_begin(FieldMask reads, FieldMask writes, const char *site);
 void device_end(DevicePhase &phase);
+// Release an unsubmitted device phase without recording a producer event or advancing publication serials.
+void device_cancel(DevicePhase &phase);
+// Record a rank-local host write that updated the given field groups outside HostFields::publish().
+void note_host_write(FieldMask writes);
 bool host_acquire(FieldGroup group, Slots slots, Side index_side,
                   Access access, HostUse use, const char *site, HostFields &out);
 // Readiness-only host wait for pending async device writers on the given field group(s).

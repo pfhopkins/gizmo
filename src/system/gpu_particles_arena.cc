@@ -269,11 +269,37 @@ constexpr Member members[] = {
 #ifdef RT_EVOLVE_ENERGY
     CMEMBER(FG_RT, Rad_E_gamma_Pred), CMEMBER(FG_RT, Dt_Rad_E_gamma),
 #endif
+#ifdef RT_FLUXLIMITER
+    CMEMBER(FG_RT, Rad_Flux_Limiter),
+#endif
+#ifdef RT_EVOLVE_INTENSITIES
+    CMEMBER(FG_RT, Rad_Intensity),
+    CMEMBER(FG_RT, Rad_Intensity_Pred),
+#endif
+#ifdef RT_INFRARED
+    CMEMBER(FG_RT, Radiation_Temperature),
+    CMEMBER(FG_RT, Dust_Temperature),
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX) || defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
     CMEMBER(FG_RT, Rad_Flux),
 #ifdef RT_EVOLVE_FLUX
     CMEMBER(FG_RT, Rad_Flux_Pred),
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    CMEMBER(FG_RT, CosmicRayEnergy),
+    CMEMBER(FG_RT, CosmicRayEnergyPred),
+    CMEMBER(FG_RT, CosmicRayFlux),
+    CMEMBER(FG_RT, CosmicRayFluxPred),
+    CMEMBER(FG_RT, CosmicRayDiffusionCoeff),
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    CMEMBER(FG_RT, CosmicRay_Number_in_Bin),
+    CMEMBER(FG_RT, Flux_Number_to_Energy_Correction_Factor),
+#endif
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    CMEMBER(FG_RT, CosmicRayAlfvenEnergy),
+    CMEMBER(FG_RT, CosmicRayAlfvenEnergyPred),
 #endif
 #endif
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
@@ -325,6 +351,7 @@ struct GroupState {
     bool host_writer = false, device_writer = false;
     Residency residency = Residency::DeviceCanonical;
     std::uint64_t write_seq = 0;
+    std::uint64_t pub_serial = 0;
 };
 
 constexpr int arena_event_ring_size = 16;
@@ -504,6 +531,7 @@ void record_lease_site(Lease &lease, const char *site_name, double bytes, double
 
 constexpr FieldMask all_groups = fields(FG_COLD_ALL) - 1;
 GroupState group_state[FG_COLD_ALL];
+std::uint64_t next_pub_serial = 0;
 LayoutStamp current_layout{1};
 
 FieldMask expand(FieldMask mask)
@@ -967,6 +995,10 @@ ColdResult cold_stream(Record record, int first, int count, const char *site, bo
         }
     }
     const bool ok = result == ColdResult::Streamed;
+    if(restore && (result == ColdResult::Streamed || result == ColdResult::Failed)) {
+        const std::uint64_t s = ++next_pub_serial;
+        for_groups(all_groups, [s](GroupState &state) {state.pub_serial = s;});
+    }
 #ifdef OTH_P0_SCOREBOARD
     record_cold_site(site, count, double(count) * rec, dma_bytes, restore && ok);
 #else
@@ -980,6 +1012,15 @@ ColdResult cold_stream(Record record, int first, int count, const char *site, bo
 } // namespace
 
 LayoutStamp layout_stamp() {return current_layout;}
+
+FieldPublicationStamp field_publication_stamp(FieldMask requested)
+{
+    std::uint64_t max_serial = 0;
+    for_groups(expand(requested), [&](const GroupState &state) {
+        if(state.pub_serial > max_serial) {max_serial = state.pub_serial;}
+    });
+    return {current_layout, max_serial};
+}
 
 Residency group_residency(FieldGroup group)
 {
@@ -1050,12 +1091,30 @@ void device_end(DevicePhase &phase)
         const Exec exec;
         seq = record_device_write(exec);
     }
+    const std::uint64_t pub = phase.writes ? ++next_pub_serial : 0;
     for_groups(phase.writes, [&](GroupState &state) {
         state.device_writer = false;
         if(seq) {state.write_seq = seq;}
+        if(pub) {state.pub_serial = pub;}
     });
     for_groups(phase.reads, [](GroupState &state) {--state.device_readers;});
     phase = {};
+}
+
+void device_cancel(DevicePhase &phase)
+{
+    require(phase.layout.generation == current_layout.generation, "stale particle arena device phase");
+    for_groups(phase.writes, [](GroupState &state) {state.device_writer = false;});
+    for_groups(phase.reads, [](GroupState &state) {--state.device_readers;});
+    phase = {};
+}
+
+void note_host_write(FieldMask writes)
+{
+    const FieldMask expanded = expand(writes);
+    if(!expanded) {return;}
+    const std::uint64_t pub = ++next_pub_serial;
+    for_groups(expanded, [pub](GroupState &state) {state.pub_serial = pub;});
 }
 
 bool host_acquire(FieldGroup group, Slots slots, Side index_side,
@@ -1391,10 +1450,18 @@ void HostFields::publish()
     try {
         publish_rows(*lease, rows, cell_rows, dma_bytes);
     } catch(const std::exception &) {
+        if(rows > 0) {
+            const std::uint64_t pub = ++next_pub_serial;
+            for_groups(expand(fields(lease->group)), [pub](GroupState &state) {state.pub_serial = pub;});
+        }
         wait_for_producers();
         if(lease->pool_slot >= 0) {arena_lease_pool[lease->pool_slot].in_use = false;}
         gizmo_request_controlled_stop(7726, "particle arena scatter failed", __FILE__, __LINE__, __FUNCTION__);
         return;
+    }
+    if(rows > 0) {
+        const std::uint64_t pub = ++next_pub_serial;
+        for_groups(expand(fields(lease->group)), [pub](GroupState &state) {state.pub_serial = pub;});
     }
 #ifdef OTH_P0_SCOREBOARD
     double bytes = 0.;

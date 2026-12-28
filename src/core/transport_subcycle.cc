@@ -835,7 +835,8 @@ static int transport_subcycle_reuse_kept_topology(void)
     static struct ghost_compact_record restore_delta = {
         transport_restore_delta_bytes(), transport_restore_delta_pack, transport_restore_delta_unpack,
         NULL, NULL,
-        transport_restore_delta_pack_device, transport_restore_delta_unpack_device
+        transport_restore_delta_pack_device, transport_restore_delta_unpack_device,
+        false, false, false, transport_restore_delta_write_mask()
     };
     const bool delta_cb_ok = (restore_delta.pack_device(nullptr, nullptr, 0, restore_delta.bytes) > 0
                               && restore_delta.unpack_device(nullptr, nullptr, 0, restore_delta.bytes, nullptr, -1) > 0);
@@ -844,12 +845,14 @@ static int transport_subcycle_reuse_kept_topology(void)
     static struct ghost_compact_record restore_t1 = {
         transport_restore_tier1_bytes(), transport_restore_tier1_pack, transport_restore_tier1_unpack,
         NULL, NULL,
-        transport_restore_tier1_pack_device, transport_restore_tier1_unpack_device
+        transport_restore_tier1_pack_device, transport_restore_tier1_unpack_device,
+        false, false, false, transport_restore_tier1_write_mask()
     };
     static struct ghost_compact_record restore_t2 = {
         transport_restore_tier2_bytes(), transport_restore_tier2_pack, transport_restore_tier2_unpack,
         NULL, NULL,
-        transport_restore_tier2_pack_device, transport_restore_tier2_unpack_device
+        transport_restore_tier2_pack_device, transport_restore_tier2_unpack_device,
+        false, false, false, transport_restore_tier2_write_mask()
     };
     const int sends = ghost_get_send_home_count();
     flags[has_halo] = sends > 0 || ghost_get_num_ghosts() > 0;
@@ -862,7 +865,8 @@ static int transport_subcycle_reuse_kept_topology(void)
     static struct ghost_compact_record restore_full = {
         transport_restore_full_bytes(), transport_restore_full_pack, transport_restore_full_unpack,
         NULL, NULL,
-        transport_restore_full_pack_device, transport_restore_full_unpack_device
+        transport_restore_full_pack_device, transport_restore_full_unpack_device,
+        false, false, false, transport_restore_full_write_mask()
     };
     const int sends = ghost_get_send_home_count();
     flags[has_halo] = sends > 0 || ghost_get_num_ghosts() > 0;
@@ -3411,7 +3415,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         transport_substep_ghost_unpack_batch,
         transport_substep_kick_hbm_ensure_host_export,
         transport_substep_ghost_pack_device,
-        transport_substep_ghost_unpack_device
+        transport_substep_ghost_unpack_device,
+        false, false, false, transport_substep_generic_write_mask()
     };
 #else
     static struct ghost_compact_record transport_record = {
@@ -3425,7 +3430,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         NULL,
 #endif
         transport_substep_generic_pack_device_guarded,
-        transport_substep_generic_unpack_device_guarded
+        transport_substep_generic_unpack_device_guarded,
+        false, false, false, transport_substep_generic_write_mask()
     };
 #endif
     /* Always complete any overlapped GPU-direct ghost exchange launched by the previous
@@ -3509,7 +3515,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             NULL,
             NULL,
             transport_gradient_pack_device_guarded,
-            transport_gradient_unpack_device_guarded
+            transport_gradient_unpack_device_guarded,
+            false, false, false, transport_gradient_write_mask()
         };
         if(gradient_record.bytes > 0) {
             OTH_SPLIT_SCOPE(OTH_TSUB);

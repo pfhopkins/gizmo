@@ -5608,6 +5608,26 @@ int transport_substep_check_launch_error_unfenced(const char *tag, int n)
     return tsub_check_launch_error_unfenced(tag, n);
 }
 
+/* Exception-safe particle_arena DevicePhase guard for transport unpack kernels:
+ * cancels ownership without advancing pub_serial if an exception occurs before
+ * parallel_for submission, and commits via device_end once submitted (including
+ * after recovery from a partial launch failure). */
+struct TsubUnpackDevicePhaseGuard {
+    particle_arena::DevicePhase phase{};
+    bool submitted = false;
+    TsubUnpackDevicePhaseGuard(particle_arena::FieldMask reads, particle_arena::FieldMask writes, const char *site)
+        : phase(particle_arena::device_begin(reads, writes, site)) {}
+    ~TsubUnpackDevicePhaseGuard() noexcept {
+        try {
+            if(submitted) {particle_arena::device_end(phase);}
+            else {particle_arena::device_cancel(phase);}
+        } catch(...) {
+            gizmo_request_controlled_stop(90009001, "TsubUnpackDevicePhaseGuard: arena phase close failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+};
+
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
 int transport_restore_tier1_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
@@ -5662,13 +5682,15 @@ int transport_restore_tier1_unpack_device(const int *d_slots, const char *d_buf,
     if(n == -2) {return 1;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
-    struct particle_data *P_d = P;
-    struct gas_cell_data *C_d = CellP;
+    TsubUnpackDevicePhaseGuard arena_phase(0, transport_restore_tier1_write_mask(), "tsub_restore_t1_unpack_dev");
+    struct particle_data *P_d = arena_phase.phase.p;
+    struct gas_cell_data *C_d = arena_phase.phase.cell;
     const int ntot = NumPart;
     const integertime ti_cur = All.Ti_Current;
     const auto *src_arr = reinterpret_cast<const struct transport_restore_tier1_payload *>(d_buf);
     try {
         const Kokkos::DefaultExecutionSpace exec;
+        arena_phase.submitted = true;
         Kokkos::parallel_for("tsub_restore_t1_unpack_dev", Kokkos::RangePolicy<>(exec, 0, n),
             KOKKOS_LAMBDA(const int k) {
                 const int s = d_slots[k];
@@ -5754,11 +5776,13 @@ int transport_restore_tier2_unpack_device(const int *d_slots, const char *d_buf,
     if(n == -2) {transport_subcycle_gpu_finish_setup(); return 1;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
-    struct particle_data *P_d = P;
-    struct gas_cell_data *C_d = CellP;
+    TsubUnpackDevicePhaseGuard arena_phase(0, transport_restore_tier2_write_mask(), "tsub_restore_t2_unpack_dev");
+    struct particle_data *P_d = arena_phase.phase.p;
+    struct gas_cell_data *C_d = arena_phase.phase.cell;
     const int ntot = NumPart;
     const auto *src_arr = reinterpret_cast<const struct transport_restore_tier2_payload *>(d_buf);
     try {
+        arena_phase.submitted = true;
         Kokkos::parallel_for("tsub_restore_t2_unpack_dev", Kokkos::RangePolicy<>(0, n),
             KOKKOS_LAMBDA(const int k) {
                 const int s = d_slots[k];
@@ -6057,8 +6081,9 @@ int transport_restore_full_unpack_device(const int *d_slots, const char *d_buf, 
     if(n == -2) {return 1;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
-    struct particle_data *P_d = P;
-    struct gas_cell_data *C_d = CellP;
+    TsubUnpackDevicePhaseGuard arena_phase(0, transport_restore_full_write_mask(), "tsub_restore_full_unpack_dev");
+    struct particle_data *P_d = arena_phase.phase.p;
+    struct gas_cell_data *C_d = arena_phase.phase.cell;
     const int ntot = NumPart;
     const int max_gas = All.MaxPartGas;
     const integertime ti_cur = All.Ti_Current;
@@ -6073,6 +6098,7 @@ int transport_restore_full_unpack_device(const int *d_slots, const char *d_buf, 
 #else
         const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
 #endif
+        arena_phase.submitted = true;
         Kokkos::parallel_for("tsub_restore_full_unpack_dev", policy,
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
                 const int k = team.league_rank();
@@ -6328,8 +6354,9 @@ int transport_restore_delta_unpack_device(const int *d_slots, const char *d_buf,
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
     if((reinterpret_cast<uintptr_t>(d_buf) % alignof(struct transport_restore_delta_payload)) != 0u) {return 0;}
-    struct particle_data *P_d = P;
-    struct gas_cell_data *C_d = CellP;
+    TsubUnpackDevicePhaseGuard arena_phase(0, transport_restore_delta_write_mask(), "tsub_restore_delta_unpack_dev");
+    struct particle_data *P_d = arena_phase.phase.p;
+    struct gas_cell_data *C_d = arena_phase.phase.cell;
     const int ntot = NumPart;
     const int max_gas = All.MaxPartGas;
     const integertime ti_cur = All.Ti_Current;
@@ -6344,6 +6371,7 @@ int transport_restore_delta_unpack_device(const int *d_slots, const char *d_buf,
 #else
         const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
 #endif
+        arena_phase.submitted = true;
         Kokkos::parallel_for("tsub_restore_delta_unpack_dev", policy,
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
                 const int k = team.league_rank();
@@ -6486,8 +6514,10 @@ int transport_substep_generic_ghost_unpack_device(const int *d_slots, const char
     if(n == -2) {transport_substep_async_drain("tsub_ghost_unpack_host_fb"); return 1;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
-    struct particle_data *P_d = P;
-    struct gas_cell_data *C_d = CellP;
+    TsubUnpackDevicePhaseGuard arena_phase(particle_arena::fields(particle_arena::FG_GEOM),
+                                           transport_substep_generic_write_mask(), "tsub_ghost_unpack_dev");
+    struct particle_data *P_d = arena_phase.phase.p;
+    struct gas_cell_data *C_d = arena_phase.phase.cell;
     const int ntot = NumPart;
     try {
         using Exec = Kokkos::DefaultExecutionSpace;
@@ -6497,6 +6527,7 @@ int transport_substep_generic_ghost_unpack_device(const int *d_slots, const char
 #else
         const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
 #endif
+        arena_phase.submitted = true;
         Kokkos::parallel_for("tsub_ghost_unpack_dev", policy,
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
                 const int k = team.league_rank();
@@ -6593,8 +6624,10 @@ int transport_gradient_ghost_unpack_device(const int *d_slots, const char *d_buf
     if(n == -2) {transport_substep_async_drain("tsub_grad_unpack_host_fb"); return 1;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
-    const struct particle_data *P_d = P;
-    struct gas_cell_data *C_d = CellP;
+    TsubUnpackDevicePhaseGuard arena_phase(particle_arena::fields(particle_arena::FG_GEOM),
+                                           transport_gradient_write_mask(), "tsub_grad_unpack_dev");
+    const struct particle_data *P_d = arena_phase.phase.p;
+    struct gas_cell_data *C_d = arena_phase.phase.cell;
     const int ntot = NumPart;
     try {
         using Exec = Kokkos::DefaultExecutionSpace;
@@ -6604,6 +6637,7 @@ int transport_gradient_ghost_unpack_device(const int *d_slots, const char *d_buf
 #else
         const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
 #endif
+        arena_phase.submitted = true;
         Kokkos::parallel_for("tsub_grad_unpack_dev", policy,
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
                 const int k = team.league_rank();
