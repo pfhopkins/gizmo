@@ -1575,12 +1575,14 @@ try
     const Kokkos::DefaultExecutionSpace exec;
     auto *summary = bin_rebuild_summary.ids;
     WakeupDirtyDeviceView wake{};
-#if defined(KOKKOS_ENABLE_CUDA) && defined(GIZMO_STEP_DEVICE_WAKE_SUPPORTED)
-    if(!WakeupDirtyValid && gizmo_gpu_memory_is_host_coherent() &&
-       WakeupDirty && WakeupDirtyBlock && WakeupDirtyBlockQueue) {
+#ifdef GIZMO_STEP_DEVICE_WAKE_SUPPORTED
+    const int wake_local_blocks = wakeup_sidecar_block_count(n);
+    const int wake_cap_blocks = wakeup_sidecar_block_count(All.MaxPart);
+    if(!WakeupDirtyValid && !gizmo_gpu_default_space_is_host() &&
+       WakeupDirty && WakeupDirtyBlock && WakeupDirtyBlockQueue &&
+       WakeupDirtyBlockQueueCap >= wake_local_blocks && wake_cap_blocks > 0) {
         wake = wakeup_sidecar_device_view();
-        const int blocks = wakeup_sidecar_block_count(All.MaxPart);
-        Kokkos::parallel_for("timebin_rebuild_clear_wakeup", Kokkos::RangePolicy<>(exec, 0, blocks),
+        Kokkos::parallel_for("timebin_rebuild_clear_wakeup", Kokkos::RangePolicy<>(exec, 0, wake_cap_blocks),
             KOKKOS_LAMBDA(int block) {
                 wake.blk[block] = 0;
                 if(block == 0) {wake.queue[0] = wake.queue[1] = 0;}
@@ -1701,7 +1703,7 @@ try
     bin_layout = particle_arena::layout_stamp();
     bin_membership_valid = bin_links_dirty = true;
     if(step_publish_active_impl(ranks)) {
-        if(wake.dirty && !gizmo_controlled_stop_local_reason()) {WakeupDirtyValid = 1;}
+        if(wake.dirty && !wake.queue[1] && !gizmo_controlled_stop_local_reason()) {WakeupDirtyValid = 1;}
         return true;
     }
     bin_membership_valid = bin_links_dirty = false;
@@ -2684,20 +2686,64 @@ void step_release_wakeups()
     if(wake_summary) {gizmo_gpu_free_shared(wake_summary); wake_summary = nullptr;}
 }
 
+#ifdef GIZMO_STEP_DEVICE_WAKE_SUPPORTED
+static bool step_rebuild_wakeup_sidecar_device()
+{
+    if(!WakeupDirty || !WakeupDirtyBlock || !WakeupDirtyBlockQueue) {return false;}
+    const int nlocal = NumPart;
+    const int local_blocks = wakeup_sidecar_block_count(nlocal);
+    const int capacity_blocks = wakeup_sidecar_block_count(All.MaxPart);
+    if(capacity_blocks <= 0 || WakeupDirtyBlockQueueCap < local_blocks) {return false;}
+    const auto dirty = wakeup_sidecar_device_view();
+    const Kokkos::DefaultExecutionSpace exec;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    using namespace particle_arena;
+    auto phase = device_begin(fields(FG_TIMEBIN), 0, "step_wake_rebuild_sidecar");
+    const auto *p = phase.p;
+    bool ok = false;
+    try {
+        Kokkos::parallel_for("step_wake_rebuild_clear", Kokkos::RangePolicy<>(exec, 0, capacity_blocks),
+            KOKKOS_LAMBDA(int block) {
+                dirty.blk[block] = 0;
+                if(block == 0) {dirty.queue[0] = dirty.queue[1] = 0;}
+            });
+        if(nlocal > 0) {
+            Kokkos::parallel_for("step_wake_rebuild_scan", Kokkos::RangePolicy<>(exec, 0, nlocal),
+                KOKKOS_LAMBDA(int i) {
+                    volatile int wake = p[i].wakeup;
+                    if(wake) {wakeup_sidecar_mark_device(dirty, i);}
+                    else {dirty.dirty[i] = 0;}
+                });
+        }
+        exec.fence("step_wake_rebuild_sidecar");
+        ok = !gizmo_gpu_check_last_error("step_wake_rebuild_sidecar", nlocal)
+             && !dirty.queue[1] && !gizmo_controlled_stop_local_reason();
+    } catch(...) {
+        try {exec.fence("step_wake_rebuild_sidecar_recovery");}
+        catch(...) {gizmo_fatal_fast_exit(7726, "could not drain failed device wakeup sidecar rebuild");}
+        ok = false;
+    }
+    device_end(phase);
+    if(ok) {WakeupDirtyValid = 1;}
+    return ok;
+}
+#endif
+
 bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved_out)
 {
 #ifndef GIZMO_STEP_DEVICE_WAKE_SUPPORTED
     (void)max_next_bin; (void)floor_bin; (void)offset; (void)moved_out;
     return false;
 #else
-    if(!step_device_available() || !WakeupDirtyValid || !WakeupDirtyBlockQueue || !WakeupDirtyBlock || !WakeupDirty) {return false;}
+    if(!step_device_available() || !WakeupDirtyBlockQueue || !WakeupDirtyBlock || !WakeupDirty) {return false;}
+    const bool host_bins = coherent_host_timebin_links();
+    if(!host_bins && !membership_current()) {return false;}
+    if(!WakeupDirtyValid && !step_rebuild_wakeup_sidecar_device()) {return false;}
     const auto dirty = wakeup_sidecar_device_view();
     const int blocks_count = dirty.queue[0], local_blocks = wakeup_sidecar_block_count(NumPart);
     const int capacity_blocks = wakeup_sidecar_block_count(All.MaxPart);
     if(dirty.queue[1] || blocks_count > dirty.queue_cap) {return false;}
     if(blocks_count <= 0) {return true;}
-    const bool host_bins = coherent_host_timebin_links();
-    if(!host_bins && !membership_current()) {return false;}
     const long long lane_count = (long long)blocks_count * WAKEUP_DIRTY_BLOCK_SIZE;
     if(lane_count > INT_MAX) {return false;}
     const int lanes = int(lane_count);

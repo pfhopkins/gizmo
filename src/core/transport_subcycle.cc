@@ -145,6 +145,7 @@ extern int transport_substep_kick_inplace_gpu_is_valid(void);
 #include "../mesh/ghost_writeback.h"
 #include "../domain/gpu_domain.h"
 #include "../mesh/ghost_writeback_ops.h"
+#include "../mesh/mode_b_local_walker.h"
 
 static unsigned long long g_tsub_diag_topo_calls = 0;
 static unsigned long long g_tsub_diag_topo_smooth_rounds = 0;
@@ -820,14 +821,16 @@ static int transport_subcycle_reuse_kept_topology(void)
     enum {
         rejection, eligibility_changed, has_inactive, need_full, has_halo,
         no_plan_restore, parked_clobbered, parked_inactive_dirty,
-        no_delta_active_plan, no_delta_all_plan_ro, no_t1t2_plan_ro, reuse_flag_count
+        no_delta_active_plan, no_delta_all_plan_ro, no_t1t2_plan_ro,
+        no_full_ref_plan_reuse, reuse_flag_count
     };
     unsigned int flags[reuse_flag_count] = {rejected, (unsigned int)local_elig_changed};
-    flags[parked_clobbered]      = (!parked_intact_local) ? 1u : 0u;
-    flags[parked_inactive_dirty] = (parked_inactive_dirty_local || local_elig_changed) ? 1u : 0u;
-    flags[no_delta_active_plan]  = 1u;
-    flags[no_delta_all_plan_ro]  = 1u;
-    flags[no_t1t2_plan_ro]       = 1u;
+    flags[parked_clobbered]       = (!parked_intact_local) ? 1u : 0u;
+    flags[parked_inactive_dirty]  = (parked_inactive_dirty_local || local_elig_changed) ? 1u : 0u;
+    flags[no_delta_active_plan]   = 1u;
+    flags[no_delta_all_plan_ro]   = 1u;
+    flags[no_t1t2_plan_ro]        = 1u;
+    flags[no_full_ref_plan_reuse] = 1u;
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA
     static struct ghost_compact_record restore_delta = {
         transport_restore_delta_bytes(), transport_restore_delta_pack, transport_restore_delta_unpack,
@@ -939,6 +942,23 @@ static int transport_subcycle_reuse_kept_topology(void)
     flags[no_plan_restore] = 1u;
 #endif
 #endif
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
+    /* Evaluated on EVERY parked rank regardless of local need_full/has_halo so the
+     * global MPI_BOR decision to preserve g_parked_corridor_plan across in-place
+     * ghost_refresh_values() is strictly symmetric across MPI_COMM_WORLD. */
+    if(g_kept_topology.parked && !rejected) {
+        size_t full_ref_plan_b = 64;
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+        const size_t grad_b = transport_gradient_ghost_record_bytes_ssot();
+        if(grad_b > full_ref_plan_b) {full_ref_plan_b = grad_b;}
+#endif
+        if(ghost_corridor_plan_can_restore_now(full_ref_plan_b, /*require_inactive_range=*/1,
+                                               /*require_active_range=*/1,
+                                               /*require_all_range=*/1) != 0) {
+            flags[no_full_ref_plan_reuse] = 0u;
+        }
+    }
+#endif
     if(NTask > 1) {
         const double allred_t0 = my_second();
         MPI_Allreduce(MPI_IN_PLACE, flags, reuse_flag_count, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
@@ -1015,7 +1035,15 @@ static int transport_subcycle_reuse_kept_topology(void)
                                           && !flags[no_plan_restore]
                                           && !(flags[need_full] && flags[has_halo]));
 #endif
-    ghost_corridor_plan_restore_parked(use_direct_plan_restore);
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
+    const bool defer_parked_for_full_ref = all_ok && g_kept_topology.parked
+        && (flags[need_full] && flags[has_halo]) && !flags[no_full_ref_plan_reuse];
+#else
+    const bool defer_parked_for_full_ref = false;
+#endif
+    if(!defer_parked_for_full_ref) {
+        ghost_corridor_plan_restore_parked(use_direct_plan_restore);
+    }
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     if(tdt_pre_gpu_pending) {
         const bool restore_needs_host_drain = !all_ok || !use_direct_plan_restore
@@ -1065,8 +1093,12 @@ static int transport_subcycle_reuse_kept_topology(void)
     if(all_ok && g_kept_topology.parked) {
         if(flags[need_full] && flags[has_halo]) {
             const double full_ref_t0 = my_second();
-            if(ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}
+            const int refresh_rc = ghost_refresh_values();
+            if(refresh_rc != GHOST_REFRESH_OK) {all_ok = 0;}
             else {g_tsub_inactive_grads_certified = true;}
+            if(defer_parked_for_full_ref) {
+                ghost_corridor_plan_restore_parked(refresh_rc == GHOST_REFRESH_OK);
+            }
             g_tsub_reuse_diag.full_ref += timediff(full_ref_t0, my_second());
         } else {
             const double t1_plan_t0 = my_second();
@@ -3892,15 +3924,27 @@ void transport_subcycle_kick(int transport_sub)
             g_transport_substep_flush_failed = 1;
         } else {
 #if defined(RADTRANSFER) && (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE))
-            if(n_act > 0 && !transport_require_host_rows(TransportHostRows::LevelHost)) {
-                g_transport_substep_flush_failed = 1;
-            } else {
+            if(n_act > 0 && host_walk_shadow_is_populated()) {
+                const int *d_shadow_act = nullptr;
+                if(g_transport_rows.sorted_on_device) {
+                    d_shadow_act = transport_level_gpu_sorted_active();
+                } else if(gizmo_sym_neighbor_list_device.d_active
+                          && gizmo_sym_neighbor_list_device.num_active == n_act
+                          && gizmo_sym_num_active == n_act) {
+                    d_shadow_act = gizmo_sym_neighbor_list_device.d_active;
+                }
+                if(d_shadow_act) {
+                    host_walk_shadow_update_device_indices(d_shadow_act, n_act);
+                } else if(!transport_require_host_rows(TransportHostRows::LevelHost)) {
+                    g_transport_substep_flush_failed = 1;
+                } else {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
-                for(int _a = 0; _a < n_act; _a++) {
-                    int i = gizmo_sym_active_indices[_a];
-                    if(P[i].Type == 0 && P[i].Mass > 0) {host_walk_shadow_update_particle(i);}
+                    for(int _a = 0; _a < n_act; _a++) {
+                        int i = gizmo_sym_active_indices[_a];
+                        if(P[i].Type == 0 && P[i].Mass > 0) {host_walk_shadow_update_particle(i);}
+                    }
                 }
             }
 #endif
@@ -4008,12 +4052,14 @@ void transport_subcycle_kick(int transport_sub)
                 g_transport_substep_flush_failed = 1;
             } else {
 #if defined(RADTRANSFER) && (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE))
+                if(n_act > 0 && host_walk_shadow_is_populated()) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
-                for(int _a = 0; _a < n_act; _a++) {
-                    int i = ActiveParticleList[_a];
-                    if(P[i].Type == 0 && P[i].Mass > 0) {host_walk_shadow_update_particle(i);}
+                    for(int _a = 0; _a < n_act; _a++) {
+                        int i = ActiveParticleList[_a];
+                        if(P[i].Type == 0 && P[i].Mass > 0) {host_walk_shadow_update_particle(i);}
+                    }
                 }
 #endif
             }

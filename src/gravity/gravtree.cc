@@ -486,7 +486,19 @@ void gravity_tree(void)
         gpu_gravtree_flush_pending_fence("grav_softening_rebuild");
         PRINT_STATUS("Tree construction initiated (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
         cpu_charge(CPU_MISC, measure_time());
-        step_materialize_active();
+        /* Materialize ActiveParticleList before rearrange_particle_sequence(1) only when
+         * pending creation/conversion counters can bump layout_stamp() without triggering
+         * flag_sum != 0 -> reconstruct_timebins() (avoiding stale-layout fatal 7726).
+         * Otherwise move_particles/rearrange/refresh_old_acc/force_treebuild do not need
+         * host ActiveParticleList when device active IDs are resident. */
+        bool rearrange_may_bump_layout = (Gas_split > 0);
+#ifdef GALSF
+        if(Stars_converted) {rearrange_may_bump_layout = true;}
+#endif
+#if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
+        if(Grains_promoted) {rearrange_may_bump_layout = true;}
+#endif
+        if(rearrange_may_bump_layout) {step_materialize_active();}
         move_particles(All.Ti_Current);
         rearrange_particle_sequence(1);   /* the tree is rebuilt just below */
         refresh_old_acceleration_for_tree_opening();
