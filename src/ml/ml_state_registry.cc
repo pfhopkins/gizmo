@@ -115,10 +115,11 @@ constexpr auto stellar_catalogue()
 constexpr auto stellar_fields = stellar_catalogue();
 #endif
 
-#define STATE_FIELD(type, column, member, units, category, scale, clock)                       \
-    {#member, units, Storage::column, Role::category, Scaling::scale, clock,                   \
-     offsetof(type, member), sizeof(std::remove_all_extents_t<decltype(type::member)>),         \
-     element_count<decltype(type::member)>, native_shape<decltype(type::member)>()}
+#define STATE_FIELD_TYPE(type, member) decltype(std::declval<type &>().member)
+#define STATE_FIELD(type, column, member, units, category, scale, clock)                         \
+    {#member, units, Storage::column, Role::category, Scaling::scale, clock,                     \
+     offsetof(type, member), sizeof(std::remove_all_extents_t<STATE_FIELD_TYPE(type, member)>),   \
+     element_count<STATE_FIELD_TYPE(type, member)>, native_shape<STATE_FIELD_TYPE(type, member)>()}
 #define P_FIELD(...) STATE_FIELD(particle_data, Particle, __VA_ARGS__)
 #define C_FIELD(...) STATE_FIELD(gas_cell_data, Cell, __VA_ARGS__)
 
@@ -321,6 +322,12 @@ constexpr Field catalogue[] = {
 #if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) || defined(COOLING)
     P_FIELD(GradRho, "native density gradient", Rebuildable, Intensive, "neighbor evaluation"),
 #endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+    P_FIELD(AGS_zeta, "native adaptive softening correction", Rebuildable, Intensive, "last softening correction evaluation"),
+#endif
+#ifdef RT_SOURCE_INJECTION
+    P_FIELD(KernelSum_Around_RT_Source, "dimensionless kernel weight sum", Rebuildable, Intensive, "density evaluation for radiation injection"),
+#endif
 #ifdef METALS
     P_FIELD(Metallicity, "native composition fractions and passive scalars", Primary, Intensive, "current composition"),
 #endif
@@ -428,6 +435,47 @@ constexpr Field catalogue[] = {
     C_FIELD(VolatileSpecies, "species mass fraction", Primary, Intensive, "last gas and grain exchange"),
 #endif
     C_FIELD(MaxSignalVel, "velocity", Clock, Intensive, "retained from the last native signal-speed update"),
+    C_FIELD(Gradients.Density, "native density per length", Rebuildable, Intensive, "gradient evaluation"),
+    C_FIELD(Gradients.Pressure, "native pressure per length", Rebuildable, Intensive, "gradient evaluation"),
+    C_FIELD(Gradients.Velocity, "native velocity per length", Rebuildable, Intensive, "gradient evaluation"),
+#ifdef GENERAL_RELATIVITY
+    C_FIELD(Gradients.RestMassDensity, "native rest-mass density per length", Rebuildable, Intensive, "gradient evaluation"),
+#endif
+#ifdef MAGNETIC
+    C_FIELD(Gradients.B, "native magnetic field per length", Rebuildable, Intensive, "gradient evaluation"),
+#ifdef DIVBCLEANING_DEDNER
+    C_FIELD(Gradients.Phi, "native divergence-cleaning scalar per length", Rebuildable, Intensive, "gradient evaluation"),
+#endif
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+    C_FIELD(Gradients.SoundSpeed, "native sound speed per length", Rebuildable, Intensive, "gradient evaluation"),
+#endif
+#ifdef DOGRAD_INTERNAL_ENERGY
+    C_FIELD(Gradients.InternalEnergy, "native specific energy per length", Rebuildable, Intensive, "gradient evaluation"),
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+    C_FIELD(Gradients.Metallicity, "native composition fraction per length", Rebuildable, Intensive, "gradient evaluation"),
+#endif
+#ifdef COSMIC_RAY_FLUID
+    C_FIELD(Gradients.CosmicRayPressure, "native cosmic-ray pressure per length", Rebuildable, Intensive, "gradient evaluation"),
+#endif
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+    C_FIELD(Gradients.Rad_E_gamma_ET, "native radiation closure gradient", Rebuildable, Intensive, "gradient evaluation"),
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    C_FIELD(Gradients.Rad_E_gamma_Grad, "native radiation energy gradient", Rebuildable, Intensive, "gradient evaluation"),
+    C_FIELD(Gradients.Rad_Flux_Grad, "native radiation flux gradient", Rebuildable, Intensive, "gradient evaluation"),
+#endif
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1)
+    C_FIELD(Gradients.ElectronNumberDensity, "native electron number density per length", Rebuildable, Intensive, "gradient evaluation"),
+    C_FIELD(Gradients.ElectronTemperature, "native electron temperature per length", Rebuildable, Intensive, "gradient evaluation"),
+#endif
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
+    C_FIELD(Gradients.E_battery_T2, "native battery electromotive force per length", Rebuildable, Intensive, "gradient evaluation"),
+#endif
+#ifdef TURB_DIFFUSION
+    C_FIELD(TD_DiffCoeff, "native diffusion coefficient", Rebuildable, Intensive, "last turbulent diffusion evaluation"),
+#endif
     C_FIELD(ConditionNumber, "dimensionless", Rebuildable, Intensive, "density evaluation"),
     C_FIELD(FaceClosureError, "native closure measure", Rebuildable, Intensive, "last hydro force evaluation"),
     C_FIELD(NV_T, "native moment matrix", Rebuildable, Intensive, "density evaluation"),
@@ -678,6 +726,7 @@ constexpr Field catalogue[] = {
 #undef C_FIELD
 #undef P_FIELD
 #undef STATE_FIELD
+#undef STATE_FIELD_TYPE
 
 static_assert(std::is_trivially_copyable_v<particle_data>);
 static_assert(std::is_trivially_copyable_v<gas_cell_data>);
