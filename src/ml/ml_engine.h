@@ -1635,6 +1635,9 @@ inline bool ml_engine_quiesce_slot_leases(int op_id, int slot_id,
 }
 #endif
 
+extern "C" int ml_engine_bg_stream_is_busy(void);
+extern "C" long long ml_engine_bg_stream_query_count(void);
+
 #endif /* ML_NEURAL_POTENTIAL */
 
 #endif /* GIZMO_ML_ENGINE_H */

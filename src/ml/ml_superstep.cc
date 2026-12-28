@@ -465,8 +465,9 @@ struct MlSsLiveCtx
      * Globally identical 1-step-old timebin histogram from output_log_messages() (0 extra collectives),
      * expected-benefit hierarchy gate, coarse-signature cost-weighted backoff, & first-fire refusal mask. */
     int                      glob_tb_valid = 0;
-    long long                glob_tb_count[TIMEBINS] = {0};
-    long long                glob_tb_count_gas[TIMEBINS] = {0};
+    static constexpr int     ML_SS_TB_CAP = 64;
+    long long                glob_tb_count[ML_SS_TB_CAP] = {0};
+    long long                glob_tb_count_gas[ML_SS_TB_CAP] = {0};
     uint64_t                 backoff_sig = 0ULL;
     long long                backoff_interval = 0LL;
     long long                backoff_until_step = -1LL;
@@ -7529,12 +7530,12 @@ void ml_superstep_note_global_timebin_counts(const long long *tot_count, const l
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(!tot_count || n_bins <= 0) {return;}
-    const int nb = std::min(n_bins, (int)TIMEBINS);
+    const int nb = std::min(n_bins, std::min((int)TIMEBINS, MlSsLiveCtx::ML_SS_TB_CAP));
     for(int b = 0; b < nb; b++) {
         g_ss_ctx.glob_tb_count[b]     = tot_count[b];
         g_ss_ctx.glob_tb_count_gas[b] = tot_count_gas ? tot_count_gas[b] : 0LL;
     }
-    for(int b = nb; b < TIMEBINS; b++) {
+    for(int b = nb; b < MlSsLiveCtx::ML_SS_TB_CAP; b++) {
         g_ss_ctx.glob_tb_count[b]     = 0LL;
         g_ss_ctx.glob_tb_count_gas[b] = 0LL;
     }
@@ -7556,7 +7557,8 @@ static inline void ss_eval_global_hierarchy_hint(int &min_occ_out, int &max_occ_
     int lo = TIMEBINS, hi = -1;
     long long n_deep = 0LL, est_skip = 0LL;
     if(g_ss_ctx.glob_tb_valid) {
-        for(int b = 0; b < TIMEBINS; b++) {
+        const int max_tb = std::min((int)TIMEBINS, MlSsLiveCtx::ML_SS_TB_CAP);
+        for(int b = 0; b < max_tb; b++) {
             if(g_ss_ctx.glob_tb_count[b] > 0LL) {
                 if(b < lo) {lo = b;}
                 if(b > hi) {hi = b;}
