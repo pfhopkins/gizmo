@@ -4713,7 +4713,6 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
     int st_ok = ml_engine_set_slot_owner(g_ss_op_thermo, 0, 0) ? 1 : 0;
     uint64_t th_tgen = 0ULL;
     uint64_t th_dtok = 0ULL;
-    int need_pub_zero = 0;
     if(st_ok && ThisTask == 0) {
         try {
             const int n_sam = tot_n / 6;
@@ -4766,8 +4765,7 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
     if(!st_all) {return false;}
     MPI_Bcast(&th_tgen, 1, MPI_UINT64_T, 0, comm);
     MPI_Bcast(&th_dtok, 1, MPI_UINT64_T, 0, comm);
-    MPI_Bcast(&need_pub_zero, 1, MPI_INT, 0, comm);
-    if(n_imm_out) {*n_imm_out = need_pub_zero;}
+    if(n_imm_out) {*n_imm_out = 0;}
     g_ss_ctx.nn_async_th0_tgen = th_tgen;
     g_ss_ctx.nn_async_th0_dtok = th_dtok;
     g_ss_ctx.nn_async_th0_ok   = 0;

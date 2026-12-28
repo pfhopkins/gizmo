@@ -4494,7 +4494,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 end_hmax_hit = (hm_any != 0);
             }
             /* Check realized per-member endpoint displacement & radius against certified exterior-gravity
-             * sphere; if any member's endpoint exceeds dr_in_certified, re-certify with 1.5x safety pad. */
+             * sphere; if any member's endpoint exceeds dr_in_certified, re-certify with a 1.5x safety
+             * pad capped at 0.65*r_cut while NEVER dropping below the actual realized glob_real[0]. */
             if(ok_try && !end_hmax_hit && pm.G_const > 0.0) {
                 const double dxc_t[3] = {
                     pm.v_com[0] * dt_try + 0.5 * pm.a_com[0] * dt_try * dt_try,
@@ -4517,7 +4518,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 MPI_Allreduce(loc_real, glob_real, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
                 if(glob_real[0] > dr_in_certified * (1.0 + 1.0e-6) ||
                    glob_real[1] > r_cert_certified * (1.0 + 1.0e-6)) {
-                    const double dr_real_pad = std::min(0.65 * r_cut, 1.5 * glob_real[0]);
+                    const double dr_real_pad = std::max(glob_real[0], std::min(0.65 * r_cut, 1.5 * glob_real[0]));
                     const double r_cert_real = std::max(r_env_cert_open, 1.01 * glob_real[1]) + dr_real_pad;
                     if(cf_certify_exterior_gravity_bound(pm.x_com, pm.v_com, pm.a_com, r_cert_real,
                                                          (long long)glob_keys_sorted.size(), glob_m[0],
