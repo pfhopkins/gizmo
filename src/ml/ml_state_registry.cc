@@ -914,6 +914,21 @@ const StellarAttachmentField *stellar_attachment_fields(size_t &count, size_t &p
 #endif
 }
 
+uint64_t state_catalogue_schema_identity()
+{
+    static const uint64_t id = [] {
+        uint64_t hash = layout_identity();
+        for(const Field &field : catalogue) {
+            const uint8_t attributes[] = {static_cast<uint8_t>(field.role), static_cast<uint8_t>(field.scaling)};
+            hash = ml_fnv1a64_bytes(attributes, sizeof(attributes), hash);
+            hash = ml_fnv1a64_bytes(field.native_units, std::strlen(field.native_units) + 1, hash);
+            hash = ml_fnv1a64_bytes(field.time_center, std::strlen(field.time_center) + 1, hash);
+        }
+        return hash ? hash : 1;
+    }();
+    return id;
+}
+
 uint64_t stellar_attachment_schema_identity()
 {
 #ifdef GALSF_RESOLVEDISM_RECORDS
