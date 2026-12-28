@@ -8392,24 +8392,27 @@ bool ml_superstep_should_vote_this_step(void)
         long long n_deep = 0LL, est_skip = 0LL;
         uint64_t sig = 0ULL;
         ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
+        if(All.NumCurrentTiStep == 0 && All.TotNumPart > 2000000LL) {
+            /* Defer discovery on Step 0 of >2M-particle runs until Step 1 populates the adaptive
+             * timebin hierarchy (preserves Step-0 opening on <=2M runs such as 544k hero_cusp_halo). */
+            g_ss_ctx.stat_gate_closed_steps++;
+            return false;
+        }
         if(All.NumCurrentTiStep > 0) {
             if((hi_b - lo_b) < 2 || (g_ss_ctx.glob_tb_valid && est_skip < 64LL)) {
                 g_ss_ctx.stat_gate_closed_steps++;
                 return false;
             }
-            /* Hysteretic signature check (Law 2 zero-thrash): ignore +-1 bin / +-1 octave jitter in
-             * active production runs (STARFORGE/FIF/m13z0) so exponential backoff holds cleanly and
-             * timestep.cc stays on its GPU in-place fast path; only wake early on a >=2-bin span
-             * expansion or >=4x deep-count jump! */
+            /* Hysteretic signature check (Law 2 zero-thrash): ignore +-1..3 bin jitter and startup
+             * deep-count ramps (e.g. FIF/STARFORGE steps 1..10) so exponential backoff holds cleanly
+             * and timestep.cc stays on its GPU in-place fast path; only wake early on a >=4-bin span
+             * expansion! */
             const int old_lo   = (int)((g_ss_ctx.backoff_sig >> 16) & 0xFFu);
             const int old_hi   = (int)((g_ss_ctx.backoff_sig >>  8) & 0xFFu);
-            const int old_lg   = (int)( g_ss_ctx.backoff_sig        & 0xFFu);
             const int new_lo   = (int)((sig >> 16) & 0xFFu);
             const int new_hi   = (int)((sig >>  8) & 0xFFu);
-            const int new_lg   = (int)( sig        & 0xFFu);
             const bool major_shift = (g_ss_ctx.backoff_sig != 0ULL && g_ss_ctx.backoff_interval > 0LL) &&
-                                     (((new_hi - new_lo) >= (old_hi - old_lo) + 2) ||
-                                      (new_lg >= old_lg + 2));
+                                     ((new_hi - new_lo) >= (old_hi - old_lo) + 4);
             if(major_shift) {
                 g_ss_ctx.backoff_sig           = sig;
                 g_ss_ctx.backoff_interval      = 0LL;
@@ -10852,11 +10855,79 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     } else {
         /* Live self-gravity (Rung 2 coupled cluster+halo, Rung 3 live flyby OOD, 544k halo anchor):
          * 1. Automatic core center discovery (most massive Type 5 BH if present, pinned by particle key,
-         *    else deepest gravitational potential well / highest-accel star -> exact cusp peak!) */
+         *    else deepest gravitational potential well / highest-accel star -> exact cusp peak!)
+         *    GPU-resident fast path reads P[] in-place in HBM3e on >8192-particle GPU runs (Law 2!). */
         struct { double score; int rank; } loc_anc{-1.0, ThisTask}, glob_anc{-1.0, 0};
         double loc_anc_state[11] = {0.0};
         uint64_t loc_anc_key_u64[3] = {0ULL, 0ULL, 0ULL};
         int loc_anc_is_bh = 0;
+        const bool use_gpu_prim = (!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
+                                   gizmo_particle_storage_device_reads_in_place() &&
+                                   NumPart >= 8192);
+        int *d_act_bin_tmp = nullptr;
+        struct PrimDevAbGuard {
+            int **ptr;
+            ~PrimDevAbGuard() {if(*ptr) {gizmo_gpu_free_device(*ptr); *ptr = nullptr;}}
+        } prim_ab_guard{&d_act_bin_tmp};
+        if(use_gpu_prim) {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            const Kokkos::DefaultExecutionSpace ex_p{};
+            const struct particle_data *kp = P;
+            const int n_p = NumPart;
+            Kokkos::MaxLoc<double, int>::value_type best_loc{-1.0, -1};
+            Kokkos::parallel_reduce("ml_ss_prim_anchor_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
+                KOKKOS_LAMBDA(const int i, Kokkos::MaxLoc<double, int>::value_type &mx) {
+                    double sc = -1.0;
+                    if(kp[i].Type == 5 && (double)kp[i].Mass > 0.0) {
+                        sc = 1.0e30 + (double)kp[i].Mass;
+                    } else if(kp[i].Type == 4 || kp[i].Type == 1) {
+#ifdef EVALPOTENTIAL
+                        const double pot_depth = (kp[i].Potential < 0.0) ? (-(double)kp[i].Potential) : 0.0;
+                        if(pot_depth > 0.0) {
+                            sc = (kp[i].Type == 4 ? 1.0e12 : 1.0) * pot_depth;
+                        } else
+#endif
+                        {
+                            const double ax = (double)kp[i].GravAccel[0];
+                            const double ay = (double)kp[i].GravAccel[1];
+                            const double az = (double)kp[i].GravAccel[2];
+                            sc = (kp[i].Type == 4 ? 1.0e6 : 1.0) * sqrt(ax*ax + ay*ay + az*az);
+                        }
+                    }
+                    if(sc > mx.val) {mx.val = sc; mx.loc = i;}
+                }, Kokkos::MaxLoc<double, int>(best_loc));
+            ex_p.fence("ml_ss_prim_anchor_gpu");
+            if(best_loc.loc >= 0 && best_loc.val > -1.0) {
+                const int i = best_loc.loc;
+                loc_anc.score = best_loc.val;
+                loc_anc_is_bh = (P[i].Type == 5 && P[i].Mass > 0.0) ? 1 : 0;
+                const MlParticleKey ki = make_particle_key(i);
+                loc_anc_key_u64[0] = ki.id; loc_anc_key_u64[1] = ki.id_child; loc_anc_key_u64[2] = ki.id_gen;
+                double pi_pos[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
+                if(P[i].Ti_current != All.Ti_Current) {
+                    const double df_l = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
+                    pi_pos[0] += P[i].Vel[0] * df_l; pi_pos[1] += P[i].Vel[1] * df_l; pi_pos[2] += P[i].Vel[2] * df_l;
+                }
+                for(int d = 0; d < 3; d++) {
+                    loc_anc_state[0 + d] = pi_pos[d];
+                    loc_anc_state[3 + d] = P[i].Vel[d];
+                    loc_anc_state[6 + d] = P[i].GravAccel[d]
+#ifdef PMGRID
+                                         + P[i].GravPM[d]
+#endif
+                    ;
+                }
+                loc_anc_state[9]  = (double)P[i].Mass;
+                loc_anc_state[10] = (double)ForceSoftening_KernelRadius(i);
+            }
+            d_act_bin_tmp = (int *)gizmo_gpu_alloc_device((size_t)n_p * sizeof(int), "ml_ss_prim_ab");
+            if(d_act_bin_tmp) {
+                Kokkos::deep_copy(ex_p,
+                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act_bin_tmp, (size_t)n_p),
+                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(act_bin_by_p.data(), (size_t)n_p));
+                ex_p.fence("ml_ss_prim_ab_h2d");
+            }
+        } else {
         for(int i = 0; i < NumPart; i++) {
             double sc = -1.0;
             int is_bh_i = 0;
@@ -10898,6 +10969,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 loc_anc_state[10] = (double)ForceSoftening_KernelRadius(i);
             }
         }
+        }
         MPI_Allreduce(&loc_anc, &glob_anc, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
         if(glob_anc.score <= 0.0) {return;}
         double anc_state[11] = {0.0};
@@ -10931,6 +11003,46 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         int loc_cnts[6] = {0, 0, 0, 0, 0, 0}, glob_cnts[6] = {0, 0, 0, 0, 0, 0};
         int loc_min_t1 = TIMEBINS, loc_min_t4 = TIMEBINS;
         double loc_rmax_in1 = 0.0;
+        if(use_gpu_prim && d_act_bin_tmp) {
+            const Kokkos::DefaultExecutionSpace ex_p{};
+            const struct particle_data *kp = P;
+            const int *dab = d_act_bin_tmp;
+            const int n_p = NumPart;
+            const double ax0 = anc_pos[0], ay0 = anc_pos[1], az0 = anc_pos[2];
+#ifdef BOX_PERIODIC
+            const double bX = (double)boxSize_X, bY = (double)boxSize_Y, bZ = (double)boxSize_Z;
+            const double hX = (double)boxHalf_X, hY = (double)boxHalf_Y, hZ = (double)boxHalf_Z;
+#endif
+            Kokkos::parallel_reduce("ml_ss_prim_gap_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
+                KOKKOS_LAMBDA(const int i, int &c0, int &c1, int &c2, int &c3, int &c4, int &c5,
+                                           int &mt1, int &mt4, double &rm1) {
+                    double dx = (double)kp[i].Pos[0] - ax0;
+                    double dy = (double)kp[i].Pos[1] - ay0;
+                    double dz = (double)kp[i].Pos[2] - az0;
+#ifdef BOX_PERIODIC
+                    if(dx >  hX) dx -= bX; else if(dx < -hX) dx += bX;
+                    if(dy >  hY) dy -= bY; else if(dy < -hY) dy += bY;
+                    if(dz >  hZ) dz -= bZ; else if(dz < -hZ) dz += bZ;
+#endif
+                    const double r = sqrt(dx*dx + dy*dy + dz*dz);
+                    const int b = (dab[i] >= 0) ? dab[i] : (int)kp[i].TimeBin;
+                    if(r <= 1.0) {
+                        c0++;
+                        if(r > rm1) {rm1 = r;}
+                        if(kp[i].Type == 0 && (double)kp[i].Mass > 0.0) {c5++;}
+                    } else if(r < 2.0) {
+                        c1++;
+                        if(kp[i].Type != 4 && kp[i].Type != 0) {c3++;}
+                        if(kp[i].Type == 0 && (double)kp[i].Mass > 0.0) {c4++;}
+                    } else {c2++;}
+                    if(kp[i].Type == 1 && b < mt1) {mt1 = b;}
+                    if(kp[i].Type == 4 && b < mt4) {mt4 = b;}
+                },
+                Kokkos::Sum<int>(loc_cnts[0]), Kokkos::Sum<int>(loc_cnts[1]), Kokkos::Sum<int>(loc_cnts[2]),
+                Kokkos::Sum<int>(loc_cnts[3]), Kokkos::Sum<int>(loc_cnts[4]), Kokkos::Sum<int>(loc_cnts[5]),
+                Kokkos::Min<int>(loc_min_t1),  Kokkos::Min<int>(loc_min_t4),  Kokkos::Max<double>(loc_rmax_in1));
+            ex_p.fence("ml_ss_prim_gap_gpu");
+        } else {
         for(int i = 0; i < NumPart; i++) {
             double dx = P[i].Pos[0] - anc_pos[0], dy = P[i].Pos[1] - anc_pos[1], dz = P[i].Pos[2] - anc_pos[2];
             ss_wrap_delta(dx, dy, dz);
@@ -10948,6 +11060,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             } else {loc_cnts[2]++;}
             if(P[i].Type == 1 && b < loc_min_t1) {loc_min_t1 = b;}
             if(P[i].Type == 4 && b < loc_min_t4) {loc_min_t4 = b;}
+        }
         }
         MPI_Allreduce(loc_cnts, glob_cnts, 6, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         int glob_min_t1 = TIMEBINS, glob_min_t4 = TIMEBINS;
@@ -11000,6 +11113,72 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         /* 2. Exact mass-weighted core COM (anchor-relative wrapped dx so BOX_PERIODIC never averages across edges!) */
         double loc_mom[10] = {0.0}, glob_mom[10] = {0.0};
         int loc_min_in = TIMEBINS, loc_min_ext = TIMEBINS, loc_n_in = 0, loc_n_ext = 0, loc_in_inactive = 0;
+        if(use_gpu_prim && d_act_bin_tmp) {
+            const Kokkos::DefaultExecutionSpace ex_p{};
+            const struct particle_data *kp = P;
+            const int *dab = d_act_bin_tmp;
+            const int n_p = NumPart;
+            const double ax0 = anc_pos[0], ay0 = anc_pos[1], az0 = anc_pos[2];
+            const double rcut2 = R_CUT * R_CUT;
+            const int clean_gap_i = has_clean_gap ? 1 : 0;
+#ifdef BOX_PERIODIC
+            const double bX = (double)boxSize_X, bY = (double)boxSize_Y, bZ = (double)boxSize_Z;
+            const double hX = (double)boxHalf_X, hY = (double)boxHalf_Y, hZ = (double)boxHalf_Z;
+#endif
+            Kokkos::parallel_reduce("ml_ss_prim_com_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
+                KOKKOS_LAMBDA(const int i, double &m0, double &m1, double &m2, double &m3,
+                                           double &m4, double &m5, double &m6, double &m7, double &m8, double &m9,
+                                           int &min_in, int &min_ext, int &nin, int &next, int &ninact) {
+                    double dx = (double)kp[i].Pos[0] - ax0;
+                    double dy = (double)kp[i].Pos[1] - ay0;
+                    double dz = (double)kp[i].Pos[2] - az0;
+#ifdef BOX_PERIODIC
+                    if(dx >  hX) dx -= bX; else if(dx < -hX) dx += bX;
+                    if(dy >  hY) dy -= bY; else if(dy < -hY) dy += bY;
+                    if(dz >  hZ) dz -= bZ; else if(dz < -hZ) dz += bZ;
+#endif
+                    const double r2 = dx*dx + dy*dy + dz*dz;
+                    const int b = (dab[i] >= 0) ? dab[i] : (int)kp[i].TimeBin;
+                    if(r2 <= rcut2) {
+                        const double m = (double)kp[i].Mass;
+                        m0 += m;
+                        m1 += m * dx; m2 += m * dy; m3 += m * dz;
+                        m4 += m * (double)kp[i].Vel[0]; m5 += m * (double)kp[i].Vel[1]; m6 += m * (double)kp[i].Vel[2];
+                        m7 += m * ((double)kp[i].GravAccel[0]
+#ifdef PMGRID
+                                   + (double)kp[i].GravPM[0]
+#endif
+                        );
+                        m8 += m * ((double)kp[i].GravAccel[1]
+#ifdef PMGRID
+                                   + (double)kp[i].GravPM[1]
+#endif
+                        );
+                        m9 += m * ((double)kp[i].GravAccel[2]
+#ifdef PMGRID
+                                   + (double)kp[i].GravPM[2]
+#endif
+                        );
+                        if(dab[i] >= 0) {
+                            if(b < min_in) {min_in = b;}
+                            nin++;
+                        } else if(clean_gap_i) {
+                            ninact++;
+                        } else {
+                            if(b < min_ext) {min_ext = b;}
+                        }
+                    } else {
+                        if(b < min_ext) {min_ext = b;}
+                        next++;
+                    }
+                },
+                Kokkos::Sum<double>(loc_mom[0]), Kokkos::Sum<double>(loc_mom[1]), Kokkos::Sum<double>(loc_mom[2]), Kokkos::Sum<double>(loc_mom[3]),
+                Kokkos::Sum<double>(loc_mom[4]), Kokkos::Sum<double>(loc_mom[5]), Kokkos::Sum<double>(loc_mom[6]),
+                Kokkos::Sum<double>(loc_mom[7]), Kokkos::Sum<double>(loc_mom[8]), Kokkos::Sum<double>(loc_mom[9]),
+                Kokkos::Min<int>(loc_min_in), Kokkos::Min<int>(loc_min_ext),
+                Kokkos::Sum<int>(loc_n_in), Kokkos::Sum<int>(loc_n_ext), Kokkos::Sum<int>(loc_in_inactive));
+            ex_p.fence("ml_ss_prim_com_gpu");
+        } else {
         for(int i = 0; i < NumPart; i++) {
             double dx = P[i].Pos[0] - anc_pos[0], dy = P[i].Pos[1] - anc_pos[1], dz = P[i].Pos[2] - anc_pos[2];
             ss_wrap_delta(dx, dy, dz);
@@ -11037,6 +11216,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 if(b < loc_min_ext) {loc_min_ext = b;}
                 loc_n_ext++;
             }
+        }
         }
         MPI_Allreduce(loc_mom, glob_mom, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_min_in,      &glob_min_in_bin,  1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);

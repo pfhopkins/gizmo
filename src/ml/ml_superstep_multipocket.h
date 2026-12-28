@@ -3343,9 +3343,10 @@ struct CfSpatialGrid {
             ? (std::max(1.5 * sym_core_r, sym_core_r + std::max(sym_h_in, h_node_eff)) + node_drift)
             : (rad_raw + node_drift);
         if(box_min_dist_sq(ctr, nodes[(size_t)nid].cmin, nodes[(size_t)nid].cmax) > r_chk * r_chk) {return true;}
-        /* Never run O(leaf_count) split_leaf_lazy() under a bounded sparse visit cap (max_visits > 0). */
+        /* Never run O(leaf_count) split_leaf_lazy() under a bounded sparse visit cap (max_visits > 0)
+         * or on an oversized zoom-in root cell (>131072 particles on a single CPU thread -> Law 2!). */
         if(max_visits == 0 && nodes[(size_t)nid].child_base < 0 && nodes[(size_t)nid].count > SPLIT_THR &&
-           nodes[(size_t)nid].depth < MAX_DEPTH) {
+           nodes[(size_t)nid].count <= 131072 && nodes[(size_t)nid].depth < MAX_DEPTH) {
             split_leaf_lazy(nid);
             if(use_sym_h && has_nonfinite_h) {truncated_out = true; return false;}
         }
@@ -4518,10 +4519,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         int loc_s_min_in[N_RCAND], loc_s_min_col[N_RCAND], loc_s_min_inact_b[N_RCAND];
         int64_t loc_s_min_inact_ti[N_RCAND];
         double loc_s_hcol[N_RCAND];
-        /* Bound candidate visits on sparse steps to O(N_active); if a wide r_max_allowed truncates
-         * on a dense galaxy core, adaptively zoom in (halve r_max_allowed up to 4x) to find the
-         * compact core without scanning the full halo! */
-        const int sparse_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(16384, 16 * n_act);
+        /* Bound candidate visits (even on full steps of >500k runs!) so a wide initial r_max_allowed
+         * triggers the adaptive zoom-in loop (r_max_allowed *= 0.5) in <2 ms instead of walking &
+         * splitting millions of particles on a single CPU thread (Law 2 zero-thrash!). */
+        const int sparse_visit_cap = (All.TotNumPart > 500000LL)
+            ? 65536
+            : (cf_allow_full_grid_rebuild() ? 0 : std::max(16384, 16 * n_act));
         int trunc_any = 1;
         for(int zoom = 0; zoom < 8 && trunc_any != 0 && r_max_allowed >= r_min_cand; zoom++) {
             for(int s = 0; s < N_RCAND; s++) {
