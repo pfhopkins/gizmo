@@ -12090,8 +12090,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                        MPI_COMM_WORLD, g_ss_ctx.member_indices, g_ss_ctx.member_keys,
                        glob_pk_sorted, clash_mask)) {
                     size_t w = 0u;
-                    int loc_min_drop_bin = TIMEBINS, loc_min_surv_bin = TIMEBINS;
-                    int loc_drop_gas = 0, loc_surv_gas = 0, loc_drop_unbounded = 0;
+                    int loc_min_drop_bin = TIMEBINS, loc_min_surv_bin = TIMEBINS, loc_max_surv_bin = -1;
+                    int loc_drop_gas = 0, loc_surv_gas = 0, loc_drop_unbounded = 0, loc_drop_bh = 0;
                     double loc_m_drop = 0.0, loc_drop_mh2 = 0.0, loc_min_surv_hk = 1.0e300;
                     for(size_t k = 0; k < g_ss_ctx.member_indices.size(); k++) {
                         auto it = std::lower_bound(glob_pk_sorted.begin(), glob_pk_sorted.end(),
@@ -12103,6 +12103,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                         const int bin_k = g_ss_ctx.member_native_bins[k];
                         if(is_clash) {
                             if(bin_k < loc_min_drop_bin) {loc_min_drop_bin = bin_k;}
+                            if(g_ss_ctx.has_anchor_bh &&
+                               g_ss_ctx.member_keys[k].id       == g_ss_ctx.anchor_bh_key.id &&
+                               g_ss_ctx.member_keys[k].id_child == g_ss_ctx.anchor_bh_key.id_child &&
+                               g_ss_ctx.member_keys[k].id_gen   == g_ss_ctx.anchor_bh_key.id_gen) {
+                                loc_drop_bh = 1;
+                            }
                             if(idx_k >= 0 && idx_k < NumPart) {
                                 const double mk = (double)P[idx_k].Mass;
                                 loc_m_drop += mk;
@@ -12119,6 +12125,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             continue;
                         }
                         if(bin_k < loc_min_surv_bin) {loc_min_surv_bin = bin_k;}
+                        if(bin_k > loc_max_surv_bin) {loc_max_surv_bin = bin_k;}
                         if(idx_k >= 0 && idx_k < NumPart) {
                             if(P[idx_k].Type == 0 && P[idx_k].Mass > 0.0) {loc_surv_gas = 1;}
                             const double hks = (double)ForceSoftening_KernelRadius(idx_k);
@@ -12144,18 +12151,19 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     MPI_Allreduce(&loc_rem, &glob_rem, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
                     uniq_ok = (glob_rem >= 32);
                     if(uniq_ok && glob_rem < n_tot_pk) {
-                        /* Recompute core mass, COM frame, exterior timestep ceiling, gas-contact
-                         * safety, and conservative softened gravity impulse ceiling from excluded
-                         * particles using ForceSoftening_KernelRadius() and ss_grav_kernel_peak_ceiling(),
-                         * then re-certify a synchronous Mode A window against the full exterior set. */
-                        int glob_min_drop_bin = TIMEBINS, glob_min_surv_bin = TIMEBINS;
-                        int glob_drop_gas = 0, glob_surv_gas = 0, glob_drop_unbounded = 0;
+                        /* Recompute core mass, COM frame (preserving certified BH/force-ray frame centers),
+                         * exterior timestep ceiling, gas eligibility, and conservative softened gravity
+                         * impulse ceiling from excluded particles before demoting to synchronous Mode A. */
+                        int glob_min_drop_bin = TIMEBINS, glob_min_surv_bin = TIMEBINS, glob_max_surv_bin = -1;
+                        int glob_drop_gas = 0, glob_surv_gas = 0, glob_drop_unbounded = 0, glob_drop_bh = 0;
                         double glob_m_drop = 0.0, glob_drop_mh2 = 0.0, glob_min_surv_hk = 1.0e300;
                         MPI_Allreduce(&loc_min_drop_bin,   &glob_min_drop_bin,   1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
                         MPI_Allreduce(&loc_min_surv_bin,   &glob_min_surv_bin,   1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                        MPI_Allreduce(&loc_max_surv_bin,   &glob_max_surv_bin,   1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
                         MPI_Allreduce(&loc_drop_gas,       &glob_drop_gas,       1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
                         MPI_Allreduce(&loc_surv_gas,       &glob_surv_gas,       1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
                         MPI_Allreduce(&loc_drop_unbounded, &glob_drop_unbounded, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+                        MPI_Allreduce(&loc_drop_bh,        &glob_drop_bh,        1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
                         MPI_Allreduce(&loc_m_drop,         &glob_m_drop,         1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
                         MPI_Allreduce(&loc_drop_mh2,       &glob_drop_mh2,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
                         MPI_Allreduce(&loc_min_surv_hk,    &glob_min_surv_hk,    1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
@@ -12186,17 +12194,38 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             );
                         }
                         MPI_Allreduce(f_loc, f_glob, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-                        if(!(f_glob[0] > 0.0) || (glob_drop_gas != 0 && glob_surv_gas != 0)) {
+                        if(!(f_glob[0] > 0.0) || glob_drop_bh != 0 ||
+                           (glob_drop_gas != 0 && glob_surv_gas != 0) ||
+                           (glob_surv_gas != 0 && want_modeb)) {
                             uniq_ok = false;
                         } else {
                             m_core = f_glob[0];
-                            for(int d = 0; d < 3; d++) {
-                                x_com[d] = ap[d] + f_glob[1 + d] / m_core;
-                                v_com[d] = f_glob[4 + d] / m_core;
-                                a_com[d] = f_glob[7 + d] / m_core;
-                                g_ss_ctx.open_x_com[d] = x_com[d];
-                                g_ss_ctx.open_v_com[d] = v_com[d];
-                                g_ss_ctx.open_a_com[d] = a_com[d];
+                            if(g_ss_ctx.has_anchor_bh) {
+                                /* Preserve BH-anchored x_com and v_com; refresh only a_com and m_other. */
+                                for(int d = 0; d < 3; d++) {
+                                    a_com[d] = f_glob[7 + d] / m_core;
+                                    g_ss_ctx.open_a_com[d] = a_com[d];
+                                }
+                            } else if(!modeb_gap_clean) {
+                                /* Preserve 3-iteration force-ray cusp center x_com; refresh v_com and a_com. */
+                                for(int d = 0; d < 3; d++) {
+                                    v_com[d] = f_glob[4 + d] / m_core;
+                                    a_com[d] = f_glob[7 + d] / m_core;
+                                    g_ss_ctx.open_v_com[d] = v_com[d];
+                                    g_ss_ctx.open_a_com[d] = a_com[d];
+                                }
+                            } else {
+                                for(int d = 0; d < 3; d++) {
+                                    x_com[d] = ap[d] + f_glob[1 + d] / m_core;
+                                    v_com[d] = f_glob[4 + d] / m_core;
+                                    a_com[d] = f_glob[7 + d] / m_core;
+                                }
+                                ss_wrap_pos_into_box(x_com);
+                                for(int d = 0; d < 3; d++) {
+                                    g_ss_ctx.open_x_com[d] = x_com[d];
+                                    g_ss_ctx.open_v_com[d] = v_com[d];
+                                    g_ss_ctx.open_a_com[d] = a_com[d];
+                                }
                             }
                             g_ss_ctx.open_m_core = m_core;
                             g_ss_ctx.open_anchor_m_other = g_ss_ctx.has_anchor_bh
@@ -12221,16 +12250,19 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                     : (All.Ti_Current + ts <= TIMEBASE);
                                 if(ts > 0 && fits_cap) {new_b_cut = b; break;}
                             }
-                            if(new_b_cut <= glob_min_surv_bin) {
+                            if(new_b_cut <= glob_min_surv_bin ||
+                               (want_modeb && glob_surv_gas == 0 && glob_max_surv_bin >= new_b_cut)) {
                                 uniq_ok = false;
                             } else {
                                 b_cut = new_b_cut;
                                 ti_step_cut = GET_INTEGERTIME_FROM_TIMEBIN(b_cut);
                                 double new_dt = (double)ti_step_cut * All.Timebase_interval;
+                                double dt_imp = new_dt;
                                 if(All.ComovingIntegrationOn != 0) {
                                     const integertime ti_end_try = All.Ti_Current + ti_step_cut;
                                     const double dt_dr_w = get_drift_factor_undilated(All.Ti_Current, ti_end_try);
                                     const double dt_gk_w = get_gravkick_factor(All.Ti_Current, ti_end_try, -1, 0);
+                                    dt_imp = dt_gk_w;
                                     if(!g_ss_ctx.open_cosmo.init_comoving(
                                             (double)All.Time, new_dt, dt_dr_w, dt_gk_w,
                                             [](double a_ev) -> double { return (double)hubble_function(a_ev); })) {
@@ -12242,16 +12274,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                     dt_phys = new_dt;
                                     g_ss_ctx.open_cosmo.init_noncomoving(dt_phys);
                                 }
+                                /* Analytic external-potential runs (pot_kind != 0) have no particle-particle
+                                 * self-gravity, so excluded particles exert zero mutual gravitational force. */
                                 if(uniq_ok && glob_m_drop > 0.0 && g_ss_ctx.pot_kind == 0) {
-                                    /* Conservative kernel-peak gravity acceleration ceiling over all
-                                     * excluded-surviving pairs (bounds both h_drop and h_surv softenings). */
                                     if(glob_drop_unbounded != 0 || !(glob_min_surv_hk > 0.0) || !(glob_min_surv_hk < 1.0e299)) {
                                         uniq_ok = false;
                                     } else {
                                         const double mh2_ceil = std::max(glob_drop_mh2, glob_m_drop / (glob_min_surv_hk * glob_min_surv_hk));
                                         const double a_ceil   = ss_grav_kernel_peak_ceiling() * (double)All.G * mh2_ceil;
                                         const double v_char   = std::sqrt(std::max(1.0e-12, (double)All.G * m_core / std::max(1.0e-6, R_CUT)));
-                                        const double dv_max   = a_ceil * dt_phys;
+                                        const double dv_max   = a_ceil * dt_imp;
                                         if(!std::isfinite(dv_max) || dv_max > 0.02 * v_char) {uniq_ok = false;}
                                     }
                                 }
