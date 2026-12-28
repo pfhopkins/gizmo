@@ -994,10 +994,10 @@ static inline double ss_apply_native_entropy_switch_dtu(int i, double dtu_raw,
     return std::isfinite(dtu) ? dtu : 0.0;
 }
 
-/* O(1) consumer gate for pre-cooling hydro rate capture (O6 fix):
- * returns false with ZERO host scans and ZERO MPI collectives when ML is off, no gas exists,
- * runtime config is unsupported (e.g. comoving m13z0), or no gas window/recovery/reconcile is open
- * and the global timebin hierarchy cannot open a gas super-step on this step (e.g. Step 0 / evrard). */
+/* O(1) consumer gate for pre-cooling hydro rate capture:
+ * returns false with zero host scans and zero MPI collectives when ML is off, no gas exists,
+ * or no gas window/recovery/reconcile is open and the global timebin hierarchy cannot open
+ * a gas super-step on this step. */
 static inline bool ss_pre_cool_capture_needed(void)
 {
 #ifdef GIZMO_ML_STANDALONE_TEST
@@ -12112,6 +12112,57 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     int loc_rem = (int)w, glob_rem = 0;
                     MPI_Allreduce(&loc_rem, &glob_rem, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
                     uniq_ok = (glob_rem >= 32);
+                    if(uniq_ok && glob_rem < n_tot_pk) {
+                        /* Recompute core mass and COM frame strictly from the surviving filtered cohort,
+                         * and fall back to synchronous Mode A so Mode B's all-particles-in-R_CUT
+                         * isolation invariant is never violated by excluded particles. */
+                        double f_loc[10] = {0.0}, f_glob[10] = {0.0};
+                        const double *ap = g_ss_ctx.open_anchor_pos0;
+                        for(int i : g_ss_ctx.member_indices) {
+                            if(i < 0 || i >= NumPart) {continue;}
+                            const double m = (double)P[i].Mass;
+                            double dx = P[i].Pos[0] - ap[0], dy = P[i].Pos[1] - ap[1], dz = P[i].Pos[2] - ap[2];
+                            ss_wrap_delta(dx, dy, dz);
+                            f_loc[0] += m;
+                            f_loc[1] += m * dx; f_loc[2] += m * dy; f_loc[3] += m * dz;
+                            f_loc[4] += m * P[i].Vel[0]; f_loc[5] += m * P[i].Vel[1]; f_loc[6] += m * P[i].Vel[2];
+                            f_loc[7] += m * (P[i].GravAccel[0]
+#ifdef PMGRID
+                                             + P[i].GravPM[0]
+#endif
+                            );
+                            f_loc[8] += m * (P[i].GravAccel[1]
+#ifdef PMGRID
+                                             + P[i].GravPM[1]
+#endif
+                            );
+                            f_loc[9] += m * (P[i].GravAccel[2]
+#ifdef PMGRID
+                                             + P[i].GravPM[2]
+#endif
+                            );
+                        }
+                        MPI_Allreduce(f_loc, f_glob, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                        if(!(f_glob[0] > 0.0)) {
+                            uniq_ok = false;
+                        } else {
+                            m_core = f_glob[0];
+                            for(int d = 0; d < 3; d++) {
+                                x_com[d] = ap[d] + f_glob[1 + d] / m_core;
+                                v_com[d] = f_glob[4 + d] / m_core;
+                                a_com[d] = f_glob[7 + d] / m_core;
+                                g_ss_ctx.open_x_com[d] = x_com[d];
+                                g_ss_ctx.open_v_com[d] = v_com[d];
+                                g_ss_ctx.open_a_com[d] = a_com[d];
+                            }
+                            g_ss_ctx.open_m_core = m_core;
+                            g_ss_ctx.open_anchor_m_other = g_ss_ctx.has_anchor_bh
+                                                         ? std::max(0.0, m_core - g_ss_ctx.open_anchor_mass)
+                                                         : m_core;
+                            want_modeb = false;
+                            g_ss_ctx.window_is_modeb = 0;
+                        }
+                    }
                 }
             }
         }
@@ -12147,11 +12198,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     {
         ml_ss_mp::Stage41ConfigFlags cand_s41 = ml_ss_mp::stage41_compile_flags();
         ml_ss_mp::Stage41ConfigFlags cand_coll = cand_s41;
-        cand_coll.comoving   = (All.ComovingIntegrationOn != 0);
-        cand_coll.any_wakeup = false;
+        cand_coll.comoving          = (All.ComovingIntegrationOn != 0);
+        cand_coll.comoving_dln_a_ok = (All.ComovingIntegrationOn == 0 || All.Time > 0.0);
+        cand_coll.any_wakeup        = false;
         const bool coll_ok = ml_ss_mp::stage41_collisionless_allowed(cand_coll);
-        cand_s41.comoving   = (All.ComovingIntegrationOn != 0);
-        cand_s41.any_wakeup = false;
+        cand_s41.comoving           = (All.ComovingIntegrationOn != 0);
+        cand_s41.comoving_dln_a_ok  = (All.ComovingIntegrationOn == 0 || All.Time > 0.0);
+        cand_s41.any_wakeup         = false;
         const bool gas_ok = (glob_cand_gas == 0) ||
                             (g_ss_ctx.pot_kind == 0 && ml_ss_mp::stage41_admission_allowed(cand_s41));
         if(!coll_ok || !gas_ok) {

@@ -5734,9 +5734,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                                          h_pock_soft_min, h_pock_soft_max, /*v_tol_frac=*/0.02,
                                                          ext_g_visit_cap, /*is_closing=*/false,
                                                          nullptr, 0u,
-                                                         use_armed_face_cohort ? nullptr : seed_x,
-                                                         use_armed_face_cohort ? 0.0 : r_cut,
-                                                         use_armed_face_cohort ? &glob_keys_sorted : nullptr,
+                                                         use_key_ext_excl ? nullptr : seed_x,
+                                                         use_key_ext_excl ? 0.0 : r_cut,
+                                                         use_key_ext_excl ? &glob_keys_sorted : nullptr,
                                                          dr_real_pad) != CF_EXT_GRAV_OK) {
                         end_hmax_hit = true;
                     }

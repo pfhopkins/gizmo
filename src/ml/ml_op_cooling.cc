@@ -1855,7 +1855,15 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
 static inline int cool_live_cap_per_rank_quota(void)
 {
     const int nt = (NTask > 0) ? NTask : 1;
-    return std::max(4, std::min(512, (2048 + nt - 1) / nt));
+    const int q  = (2048 / nt) + ((ThisTask < (2048 % nt)) ? 1 : 0);
+    return std::min(512, q);
+}
+
+static inline int cool_live_cap_audit_quota(void)
+{
+    const int nt = (NTask > 0) ? NTask : 1;
+    const int q  = (256 / nt) + ((ThisTask < (256 % nt)) ? 1 : 0);
+    return std::min(64, q);
 }
 
 bool ml_op_cooling_wants_live_capture(void)
@@ -1864,7 +1872,7 @@ bool ml_op_cooling_wants_live_capture(void)
     /* When published, capture up to a bounded audit quota on every 12th step so measured drift,
      * conservation violation, or newly-mutating coupled fields retire and retrain the model. */
     if(g_cool_ctx.published_sa) {
-        return ((All.NumCurrentTiStep % 12) == 0);
+        return ((All.NumCurrentTiStep % 12) == 0) && (cool_live_cap_audit_quota() > 0);
     }
     if(g_cool_ctx.async_slot[0].pending) {return false;}
     if(g_cool_ctx.cooldown_steps > 0) {return false;}
@@ -1897,7 +1905,7 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     }
     if(!src) {return false;}
     const int rk_quota = cool_live_cap_per_rank_quota();
-    const int audit_quota = std::max(2, std::min(64, (256 + std::max(1, NTask) - 1) / std::max(1, NTask)));
+    const int audit_quota = cool_live_cap_audit_quota();
     const int cap_rem = is_audit ? audit_quota : std::max(0, rk_quota - (int)g_cool_ctx.live_cap_samples.size());
     const int n_take  = std::min(std::min(256, cap_rem), n_active);
     if(n_take <= 0) {return false;}
@@ -3423,7 +3431,15 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
 static inline int rtchem_live_cap_per_rank_quota(void)
 {
     const int nt = (NTask > 0) ? NTask : 1;
-    return std::max(4, std::min(512, (2048 + nt - 1) / nt));
+    const int q  = (2048 / nt) + ((ThisTask < (2048 % nt)) ? 1 : 0);
+    return std::min(512, q);
+}
+
+static inline int rtchem_live_cap_audit_quota(void)
+{
+    const int nt = (NTask > 0) ? NTask : 1;
+    const int q  = (256 / nt) + ((ThisTask < (256 % nt)) ? 1 : 0);
+    return std::min(64, q);
 }
 
 bool ml_op_rtchem_is_published(void)
@@ -3437,7 +3453,7 @@ bool ml_op_rtchem_wants_live_capture(void)
     /* When published, capture up to a bounded audit quota on every 12th step so measured
      * drift retires the model and resumes async Engine 1 retraining automatically. */
     if(g_rtchem_ctx.published) {
-        return ((All.NumCurrentTiStep % 12) == 0);
+        return ((All.NumCurrentTiStep % 12) == 0) && (rtchem_live_cap_audit_quota() > 0);
     }
     if(g_rtchem_ctx.pending_dag || g_rtchem_ctx.cooldown_steps > 0) {return false;}
     return ((int)g_rtchem_ctx.cap_samples.size() < rtchem_live_cap_per_rank_quota());
@@ -3448,7 +3464,7 @@ bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active)
     g_rtchem_ctx.cap_pending.clear();
     if(!ml_op_rtchem_wants_live_capture() || !h_indices || n_active <= 0) {return false;}
     const int rk_quota = rtchem_live_cap_per_rank_quota();
-    const int audit_quota = std::max(2, std::min(64, (256 + std::max(1, NTask) - 1) / std::max(1, NTask)));
+    const int audit_quota = rtchem_live_cap_audit_quota();
     const int n_take = g_rtchem_ctx.published
                      ? std::min(audit_quota, n_active)
                      : std::min(std::min(256, std::max(0, rk_quota - (int)g_rtchem_ctx.cap_samples.size())), n_active);
