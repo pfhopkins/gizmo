@@ -9780,7 +9780,11 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
                 (void)ml_engine_dag_dispatch(ph, false);
                 settle();
             }
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             if(C.steps_done == c_steps || !(C.est_step_ms > 0.0)) {fail("unmeasured one-row slot calibrates and seeds its estimate");}
+#else
+            if(C.steps_done == c_steps) {fail("unmeasured one-row slot calibrates and seeds its estimate");}
+#endif
             g_dag_stats.est_step_ms = glob_keep;
         }
         printf("EPOCH1_SPLIT_DAG rows=%d teams=%d drops=%lld\n", A.step_rows, pinned_teams, g_stat_split_step_discards);

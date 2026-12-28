@@ -3465,15 +3465,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 double glob_fs_rmax = 0.0;
                 MPI_Allreduce(loc_fs, glob_fs, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
                 MPI_Allreduce(&loc_fs_rmax, &glob_fs_rmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-                const int denom = std::max(glob_fs[2], (int)fs_cand.keys.size());
+                const int denom = std::min(glob_fs[2], (int)fs_cand.keys.size());
                 if(glob_fs[0] == (int)fs_cand.keys.size() && denom > 0 &&
                    ((double)glob_fs[1] / (double)denom) >= 0.75 &&
                    glob_fs_rmax <= r_snap_lim) {
                     use_armed_face_cohort = true;
                     fs_snap_keys          = &fs_cand.keys;
-                    if(glob_fs_rmax * (1.0 + 1.0e-9) > r_cut) {
-                        r_cut = std::min(r_max_allowed, glob_fs_rmax * (1.0 + 1.0e-9));
-                    }
+                    r_cut = std::min(r_max_allowed, std::max(0.05, glob_fs_rmax * (1.0 + 1.0e-9)));
                 }
             }
         }
@@ -4010,9 +4008,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.cal_open_states.swap(cal_open_tmp);
                 if(pm.has_gas && pm.has_bndry_collar) {
                     /* Arm native MFM cross-boundary face tracker alongside calibration with bounded
-                     * expiry spanning calibration + opening alignment (pre-reserved!). */
+                     * expiry spanning calibration + next outer sync-point (pre-reserved!). */
+                    const int b_exp_c = std::max(b_cut, glob_max_b);
                     const int64_t ti_cal_exp = std::min<int64_t>(
-                        (int64_t)TIMEBASE, (int64_t)All.Ti_Current + (1LL << b_cal) + 2LL * (1LL << b_cut));
+                        (int64_t)TIMEBASE, (int64_t)All.Ti_Current + (1LL << b_cal) + 2LL * (1LL << b_exp_c));
                     cf_arm_face_track(r, glob_keys_sorted, pm.x_com, ti_cal_exp);
                 }
                 if(!ml_op_core_flow_begin_calibration(
@@ -4120,8 +4119,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 } catch(...) {ft_loc = 0;}
                 MPI_Allreduce(&ft_loc, &ft_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
                 if(ft_all) {
+                    const int b_exp_p = std::max(b_cut, glob_max_b);
                     const int64_t ti_pre_exp = std::min<int64_t>(
-                        (int64_t)TIMEBASE, (int64_t)All.Ti_Current + 2LL * (1LL << b_cut));
+                        (int64_t)TIMEBASE, (int64_t)All.Ti_Current + 2LL * (1LL << b_exp_p));
                     cf_arm_face_track(r, glob_keys_sorted, pm.x_com, ti_pre_exp);
                 }
                 g_cf_disc_veto[5]++;
