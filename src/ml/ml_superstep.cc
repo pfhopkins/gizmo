@@ -61,7 +61,7 @@
 namespace {
 double ss_lookup_pre_cool_hydro_dtu(int i);
 double ss_lookup_pre_cool_hydro_dtu_raw(int i);
-double ss_lookup_pre_cool_hydro_etot_rate(int i);
+double ss_lookup_pre_cool_hydro_etot_rate(int i, bool *hit_out = nullptr);
 bool   ss_refresh_forces_for_cf_reconcile(void);
 bool   ss_reserve_carried_dp_indices(size_t add_count);
 void   ss_record_carried_dp_indices(const std::vector<int> &indices);
@@ -478,6 +478,9 @@ struct MlSsLiveCtx
     uint64_t                 stat_pre_layout_calls = 0ULL;
     uint64_t                 stat_pre_cool_scans = 0ULL;
     uint64_t                 stat_pre_cool_skips = 0ULL;
+    uint64_t                 stat_pre_cool_misses = 0ULL;
+    int                      carried_dp_active_global = 0;
+    bool                     local_rearr_entered = false;
 
     /* Carried P[i].dp indices published when chord velocities replace P[i].Vel on window open
      * (mirrors deep_orbit.cc:5073 so reused gravity-tree node moments drift with v_chord, and
@@ -941,8 +944,6 @@ static inline double ss_apply_native_entropy_switch_dtu(int i, double dtu_raw,
     return std::isfinite(dtu) ? dtu : 0.0;
 }
 
-static inline bool ml_superstep_runtime_config_supported(void);
-
 /* O(1) consumer gate for pre-cooling hydro rate capture (O6 fix):
  * returns false with ZERO host scans and ZERO MPI collectives when ML is off, no gas exists,
  * runtime config is unsupported (e.g. comoving m13z0), or no gas window/recovery/reconcile is open
@@ -953,7 +954,10 @@ static inline bool ss_pre_cool_capture_needed(void)
     return false;
 #else
     if(g_ss_ctx.mode == 0 || All.TotN_gas <= 0) {return false;}
-    if(!ml_superstep_runtime_config_supported()) {return false;}
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
+    return false;
+#endif
+    if(All.ComovingIntegrationOn != 0) {return false;}
     if(g_ss_ctx.window_open || ml_ss_mp_coord::g_cf_open_count > 0 ||
        g_ss_ctx.pending_recovery_unmask_grav || g_ss_ctx.pending_modeb_e2_close ||
        ml_ss_mp_coord::cf_has_pending_bndry_reconcile() ||
@@ -979,6 +983,7 @@ static inline bool ss_pre_cool_capture_needed(void)
 static bool ss_capture_pre_cool_hydro_dtu(bool allow_capture = true)
 {
     if(!ss_pre_cool_capture_needed()) {
+        g_ss_ctx.pre_cool_gen++; /* P2-1: O(1) gen bump prevents stale entries surviving skipped capture */
         g_ss_ctx.stat_pre_cool_skips++;
         return true;
     }
@@ -1080,20 +1085,27 @@ double ss_lookup_pre_cool_hydro_dtu_raw(int i)
 #endif
 }
 
-double ss_lookup_pre_cool_hydro_etot_rate(int i)
+double ss_lookup_pre_cool_hydro_etot_rate(int i, bool *hit_out)
 {
+    if(hit_out) {*hit_out = false;}
     if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
     if(i < (int)g_ss_ctx.pre_cool_slots.size()) {
         const auto &sl = g_ss_ctx.pre_cool_slots[(size_t)i];
         if(sl.gen != 0ULL && sl.gen == g_ss_ctx.pre_cool_gen && std::isfinite(sl.etot_rate)) {
+            if(hit_out) {*hit_out = true;}
             return sl.etot_rate;
         }
     }
+    g_ss_ctx.stat_pre_cool_misses++;
     const double inv_a = (All.cf_atime > 1.0e-30) ? (1.0 / All.cf_atime) : 1.0;
     const double etot = ss_lookup_pre_cool_hydro_dtu_raw(i) +
         ((double)CellP[i].HydroAccel[0] * (double)CellP[i].VelPred[0] +
          (double)CellP[i].HydroAccel[1] * (double)CellP[i].VelPred[1] +
          (double)CellP[i].HydroAccel[2] * (double)CellP[i].VelPred[2]) * inv_a;
+#if !defined(COOLING) || defined(COOL_DISK_BETA)
+    /* Without COOLING overwriting DtInternalEnergy, live pre-kick values are exact. */
+    if(hit_out && std::isfinite(etot)) {*hit_out = true;}
+#endif
     return std::isfinite(etot) ? etot : 0.0;
 }
 
@@ -1211,6 +1223,7 @@ static inline void ss_clear_carried_chord_dp(void)
         }
     }
     g_ss_ctx.carried_dp_idx.clear();
+    g_ss_ctx.carried_dp_active_global = 0;
 #endif
 }
 
@@ -13674,6 +13687,7 @@ void ml_superstep_arm_drift_after_opening_kick(void)
         }
     }
     if(any_new_open) {
+        g_ss_ctx.carried_dp_active_global = 1;
         int res_ok_loc = 1;
         if(add_dp_need > 0u) {
             try {
@@ -15239,6 +15253,18 @@ void ml_superstep_before_local_rearrange(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.mode == 0) {return;}
+    /* Globally synchronized zero-overhead bypass (Claude v7 P1-3): skip unconditional MPI_Allreduce
+     * on frequent sink-wind spawns (STARFORGE/FIF) whenever no window, suppression, or carried_dp exists! */
+    const bool any_state_glob =
+        (g_ss_ctx.window_open != 0) || (ml_ss_mp_coord::g_cf_open_count > 0) ||
+        (g_ss_ctx.has_opening_supp != 0) || (g_ss_ctx.has_closing_supp_global != 0) ||
+        (g_ss_ctx.cooling_suppressed_this_step != 0) || (g_ss_ctx.carried_dp_active_global != 0) ||
+        ml_ss_mp_coord::cf_has_retained_closing_state_global();
+    if(!any_state_glob) {
+        g_ss_ctx.local_rearr_entered = false;
+        return;
+    }
+    g_ss_ctx.local_rearr_entered = true;
     g_ss_ctx.snap_carried_dp_keys.clear();
     g_ss_ctx.snap_carried_dp_old_idx.clear();
     g_ss_ctx.local_rearr_dsts.clear();
@@ -15288,6 +15314,11 @@ void ml_superstep_after_local_rearrange(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.mode == 0) {return;}
+    if(!g_ss_ctx.local_rearr_entered) {
+        g_ss_ctx.pre_cool_gen++;
+        return;
+    }
+    g_ss_ctx.local_rearr_entered = false;
     g_ss_ctx.local_rearr_recording = false;
     long long cdec = 0LL, crearr = 0LL;
     ghost_exchange_topology_stamp(&cdec, &crearr);

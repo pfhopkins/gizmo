@@ -1182,10 +1182,11 @@ static inline void cf_build_member_state(int i, const int *act_bin_by_p, MlCfMem
         ms.is_gas      = 1;
         ms.rho         = std::max(1.0e-30, (double)CellP[i].Density);
         ms.u           = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+        bool etot_hit        = false;
         ms.dtu_hyd           = ss_lookup_pre_cool_hydro_dtu(i);
         ms.dtu_hyd_raw       = ss_lookup_pre_cool_hydro_dtu_raw(i);
-        ms.etot_hyd_rate     = ss_lookup_pre_cool_hydro_etot_rate(i);
-        ms.has_etot_hyd_rate = 1;
+        ms.etot_hyd_rate     = ss_lookup_pre_cool_hydro_etot_rate(i, &etot_hit);
+        ms.has_etot_hyd_rate = etot_hit ? 1 : 0;
         const double g_i     = (double)CellP[i].gamma_eos_value();
         ms.gamma_eos         = (std::isfinite(g_i) && g_i > 1.0) ? g_i : CF_GAS_GAMMA;
         ms.cs      = std::sqrt(std::max(1.0e-30, (ms.gamma_eos - 1.0) * ms.gamma_eos * ms.u));
@@ -1291,7 +1292,8 @@ static bool cf_ad_propose_into_scratch(void *user_ctx, const MlModelLease &lease
     rep.veto_mask          = all_ok ? 0ULL : ML_DEPLOY_VETO_OOD;
     rep.rel_residual       = std::isfinite(pc->pending_shadow_rel_err) ? pc->pending_shadow_rel_err : 1.0;
     rep.energy_rel_err     = std::isfinite(pc->pending_rel_de) ? pc->pending_rel_de : 1.0;
-    rep.momentum_rel_err   = 0.0; /* exact COM momentum closed by ml_cf_project_bounded_conservation */
+    /* Claude v7 P1-2: NEVER hardcode momentum_rel_err=0 after projection; report measured pre-projection error. */
+    rep.momentum_rel_err   = std::isfinite(pc->pending_shadow_rel_err) ? pc->pending_shadow_rel_err : 1.0;
     rep.mass_rel_err       = 0.0; /* member masses immutable */
     rep.eval_ms            = std::max(0.001, pc->acc_overhead_ms + cb_ms);
     pc->acc_overhead_ms    = 0.0; /* consumed once by shadow step or ml_deploy_propose; zero double-charge or drop */
@@ -5819,7 +5821,9 @@ static bool cf_reconcile_closing_boundary_fluxes(void)
                 const double ah0 = (double)CellP[i].HydroAccel[0];
                 const double ah1 = (double)CellP[i].HydroAccel[1];
                 const double ah2 = (double)CellP[i].HydroAccel[2];
-                const double etot_r = ss_lookup_pre_cool_hydro_etot_rate(i);
+                bool etot_hit_r = false;
+                const double etot_r = ss_lookup_pre_cool_hydro_etot_rate(i, &etot_hit_r);
+                if(!etot_hit_r) {loc_f8[5] += 1.0;} /* Claude v7 P1-1: fail-closed on pre-cool cache miss */
                 loc_f8[0] += m * ah0;
                 loc_f8[1] += m * ah1;
                 loc_f8[2] += m * ah2;
