@@ -715,12 +715,77 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     try {
     TreeSoaGrowCopyList copy_list{};
     copy_list.chunk_prefix[0] = 0;
+    auto flush_copy_list = [&]() {
+        const int total_chunks = copy_list.chunk_prefix[copy_list.n];
+        if(!copy_ok || total_chunks <= 0) {
+            copy_list.n = 0;
+            copy_list.chunk_prefix[0] = 0;
+            return;
+        }
+        const TreeSoaGrowCopyList batch = copy_list;
+        copy_list.n = 0;
+        copy_list.chunk_prefix[0] = 0;
+        if(gizmo_gpu_default_space_is_host()) {
+            Kokkos::parallel_for("gpu_gravity_tree_grow_copy",
+                                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(grow_exec, 0, total_chunks),
+                                 KOKKOS_LAMBDA(const int chunk_id) {
+                int lo = 0, hi = batch.n;
+                while(lo + 1 < hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if(batch.chunk_prefix[mid] <= chunk_id) {lo = mid;} else {hi = mid;}
+                }
+                const auto &desc = batch.d[lo];
+                const size_t off = (size_t)(chunk_id - batch.chunk_prefix[lo]) * kTreeSoaGrowChunkBytes;
+                const size_t rem = (desc.bytes - off < kTreeSoaGrowChunkBytes) ? (desc.bytes - off) : kTreeSoaGrowChunkBytes;
+                memcpy(desc.dst + off, desc.src + off, rem);
+            });
+        } else {
+            using GrowTeam = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+            Kokkos::parallel_for("gpu_gravity_tree_grow_copy", GrowTeam(grow_exec, total_chunks, 256),
+                                 KOKKOS_LAMBDA(const GrowTeam::member_type &team) {
+                const int chunk_id = team.league_rank();
+                int lo = 0, hi = batch.n;
+                while(lo + 1 < hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if(batch.chunk_prefix[mid] <= chunk_id) {lo = mid;} else {hi = mid;}
+                }
+                const auto &desc = batch.d[lo];
+                const size_t off = (size_t)(chunk_id - batch.chunk_prefix[lo]) * kTreeSoaGrowChunkBytes;
+                const size_t rem = (desc.bytes - off < kTreeSoaGrowChunkBytes) ? (desc.bytes - off) : kTreeSoaGrowChunkBytes;
+                char *const dst = desc.dst + off;
+                const char *const src = desc.src + off;
+                const uintptr_t align_bits = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+                if((align_bits & 7ULL) == 0ULL) {
+                    const size_t n8 = rem >> 3;
+                    uint64_t *const d8 = reinterpret_cast<uint64_t *>(dst);
+                    const uint64_t *const s8 = reinterpret_cast<const uint64_t *>(src);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n8), [&](const size_t i) {d8[i] = s8[i];});
+                    const size_t tail0 = n8 << 3;
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rem - tail0),
+                                         [&](const size_t t) {dst[tail0 + t] = src[tail0 + t];});
+                } else if((align_bits & 3ULL) == 0ULL) {
+                    const size_t n4 = rem >> 2;
+                    uint32_t *const d4 = reinterpret_cast<uint32_t *>(dst);
+                    const uint32_t *const s4 = reinterpret_cast<const uint32_t *>(src);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n4), [&](const size_t i) {d4[i] = s4[i];});
+                    const size_t tail0 = n4 << 2;
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rem - tail0),
+                                         [&](const size_t t) {dst[tail0 + t] = src[tail0 + t];});
+                } else {
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rem), [&](const size_t i) {dst[i] = src[i];});
+                }
+            });
+        }
+    };
     auto copy_soa_bytes = [&](void *dst_p, const void *src_p, size_t nbytes) {
         if(!dst_p || !src_p || nbytes == 0 || !copy_ok) {return;}
-        if(copy_list.n >= kTreeSoaMaxGrowCopies) {copy_ok = 0; return;}
         const size_t nchunks_sz = (nbytes + kTreeSoaGrowChunkBytes - 1ULL) / kTreeSoaGrowChunkBytes;
+        if(nchunks_sz > (size_t) INT_MAX) {copy_ok = 0; return;}
+        if(copy_list.n >= kTreeSoaMaxGrowCopies ||
+           nchunks_sz > (size_t)(INT_MAX - copy_list.chunk_prefix[copy_list.n])) {
+            flush_copy_list();
+        }
         const int prev = copy_list.chunk_prefix[copy_list.n];
-        if(nchunks_sz > (size_t)(INT_MAX - prev)) {copy_ok = 0; return;}
         copy_list.d[copy_list.n] = {(char *) dst_p, (const char *) src_p, nbytes};
         copy_list.n++;
         copy_list.chunk_prefix[copy_list.n] = prev + (int) nchunks_sz;
@@ -828,60 +893,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
 #undef GIZMO_SOA_COPY_LIVE
 #undef GIZMO_SOA_COPY_LIVE_W
 
-    const int total_chunks = copy_list.chunk_prefix[copy_list.n];
-    if(copy_ok && total_chunks > 0) {
-        if(gizmo_gpu_default_space_is_host()) {
-            Kokkos::parallel_for("gpu_gravity_tree_grow_copy",
-                                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(grow_exec, 0, total_chunks),
-                                 KOKKOS_LAMBDA(const int chunk_id) {
-                int lo = 0, hi = copy_list.n;
-                while(lo + 1 < hi) {
-                    const int mid = lo + (hi - lo) / 2;
-                    if(copy_list.chunk_prefix[mid] <= chunk_id) {lo = mid;} else {hi = mid;}
-                }
-                const auto &desc = copy_list.d[lo];
-                const size_t off = (size_t)(chunk_id - copy_list.chunk_prefix[lo]) * kTreeSoaGrowChunkBytes;
-                const size_t rem = (desc.bytes - off < kTreeSoaGrowChunkBytes) ? (desc.bytes - off) : kTreeSoaGrowChunkBytes;
-                memcpy(desc.dst + off, desc.src + off, rem);
-            });
-        } else {
-            using GrowTeam = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
-            Kokkos::parallel_for("gpu_gravity_tree_grow_copy", GrowTeam(grow_exec, total_chunks, 256),
-                                 KOKKOS_LAMBDA(const GrowTeam::member_type &team) {
-                const int chunk_id = team.league_rank();
-                int lo = 0, hi = copy_list.n;
-                while(lo + 1 < hi) {
-                    const int mid = lo + (hi - lo) / 2;
-                    if(copy_list.chunk_prefix[mid] <= chunk_id) {lo = mid;} else {hi = mid;}
-                }
-                const auto &desc = copy_list.d[lo];
-                const size_t off = (size_t)(chunk_id - copy_list.chunk_prefix[lo]) * kTreeSoaGrowChunkBytes;
-                const size_t rem = (desc.bytes - off < kTreeSoaGrowChunkBytes) ? (desc.bytes - off) : kTreeSoaGrowChunkBytes;
-                char *const dst = desc.dst + off;
-                const char *const src = desc.src + off;
-                const uintptr_t align_bits = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
-                if((align_bits & 7ULL) == 0ULL) {
-                    const size_t n8 = rem >> 3;
-                    uint64_t *const d8 = reinterpret_cast<uint64_t *>(dst);
-                    const uint64_t *const s8 = reinterpret_cast<const uint64_t *>(src);
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n8), [&](const size_t i) {d8[i] = s8[i];});
-                    const size_t tail0 = n8 << 3;
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rem - tail0),
-                                         [&](const size_t t) {dst[tail0 + t] = src[tail0 + t];});
-                } else if((align_bits & 3ULL) == 0ULL) {
-                    const size_t n4 = rem >> 2;
-                    uint32_t *const d4 = reinterpret_cast<uint32_t *>(dst);
-                    const uint32_t *const s4 = reinterpret_cast<const uint32_t *>(src);
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n4), [&](const size_t i) {d4[i] = s4[i];});
-                    const size_t tail0 = n4 << 2;
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rem - tail0),
-                                         [&](const size_t t) {dst[tail0 + t] = src[tail0 + t];});
-                } else {
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rem), [&](const size_t i) {dst[i] = src[i];});
-                }
-            });
-        }
-    }
+    flush_copy_list();
 
     /* Fence async D2D copies before releasing old_soa buffers. */
     grow_exec.fence(fence_label);

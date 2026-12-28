@@ -1663,10 +1663,13 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
                 topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
                 return 3;
             }
-            /* Read counters AND tail level bounds back in ONE fenced transfer. */
+            /* Read counters AND tail level bounds back in ONE fenced transfer. Use a
+             * separate fallback staging array when pinned alloc failed so bfs_bounds_tmp[0..start_nlevels]
+             * is never overwritten with unwritten device slots. */
             int h_all[TOPO_NCOUNTERS];
+            int bfs_bounds_fb[GIZMO_GPU_MORTON_MAX_DEPTH + 6];
             int bounds_copy_ok = 1;
-            int *b_dst = g_bfs_bounds_host_pin ? g_bfs_bounds_host_pin : bfs_bounds_tmp;
+            int *b_dst = g_bfs_bounds_host_pin ? g_bfs_bounds_host_pin : bfs_bounds_fb;
             const int b_count = GIZMO_GPU_MORTON_MAX_DEPTH + 6;
             try {
                 if(g_bfs_bounds_host_pin) {
