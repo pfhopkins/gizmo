@@ -61,8 +61,8 @@ bool valid_entry(const Window &window, const Entry &entry)
     const bool point = start == end;
     switch(entry.kind) {
     case Kind::Face:
-        /* Allows both interval transfers (begin < end) and point-in-time applied kicks /
-         * harvested j-side exchanges (begin == end) in [window.ticks.begin, window.ticks.end). */
+        /* Allows finite transfers and applied points. A point must occur at or after the
+         * opening instant and before the closing instant of the window. */
         return entry.interior != entry.exterior;
     case Kind::InteriorSource:
     case Kind::ExteriorSource:
@@ -433,6 +433,27 @@ bool self_test_all(MPI_Comm comm)
        classify_prefix({12ULL, 12ULL, 1, 1}, Instant{12ULL, 2}) != Prefix::Included ||
        classify_prefix({12ULL, 12ULL, 1, 3}, Instant{12ULL, 2}) != Prefix::Recompute ||
        classify_prefix({12ULL, 12ULL, 3, 1}, Instant{12ULL, 4}) != Prefix::Recompute) {ok = 0;}
+
+    /* 2b. Same-tick windows, the exclusive closing boundary, and stale phase metadata. */
+    {
+        Ledger phased;
+        Window phase_win{0, 1ULL, 1ULL, 0xABCDULL, {12ULL, 12ULL, 0, 3}};
+        Window empty = phase_win;
+        empty.ticks.end_phase = empty.ticks.begin_phase;
+        if(phased.begin(empty, ch, 4, st) || !phased.begin(phase_win, ch, 4, st)) {ok = 0;}
+        Entry point = e_pt;
+        point.ticks.begin_phase = point.ticks.end_phase = phase_win.ticks.end_phase;
+        if(phased.append(phase_win, point, v1, 4) || !phased.rollback(phase_win)) {ok = 0;}
+
+        ++phase_win.transaction;
+        if(!phased.begin(phase_win, ch, 4, st)) {ok = 0;}
+        Entry interval = e_pt;
+        interval.ticks.end_phase = 1;
+        if(!phased.append(phase_win, interval, v1, 4)) {ok = 0;}
+        interval.ticks.end_phase = 2;
+        if(!phased.append(phase_win, interval, v1, 4) || phased.prepare(phase_win, val_ok, nullptr) ||
+           !phased.rollback(phase_win)) {ok = 0;}
+    }
 
     /* 3. Fail-closed 64-key lineage cap (never truncate). */
     std::vector<MlParticleKey> too_many(ML_BOUNDARY_MAX_LINEAGE_KEYS + 1);

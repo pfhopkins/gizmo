@@ -21,7 +21,9 @@ using Tick = uint64_t;
 
 struct Instant {
     Tick tick = 0;
-    /* An ordinal on the native dependency chain, scoped to this transaction. */
+    /* All ranks in the transaction use the same native operation order for phases.
+     * Receipt arrival order and the TopologyPhase stamp are independent of this ordinal.
+     * Phase zero is the start of a tick and the cutoff used by integer-only callers. */
     uint32_t phase = 0;
 
     KOKKOS_INLINE_FUNCTION bool operator<(const Instant &other) const
@@ -67,7 +69,8 @@ struct Channel {
 
 struct Contribution {
     MlParticleKey producer{};
-    /* Stable within the transaction, including substep and native contribution slot. */
+    /* Stable within the transaction and including substep, native phase and
+     * contribution slot. Separate contributions from one producer use distinct sequences. */
     uint64_t sequence = 0;
 };
 
