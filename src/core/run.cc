@@ -197,6 +197,7 @@ struct SyncPointLogReceipt {
     long long step = -1;
     integertime tick = -1;
     long long tot_n_gas = -1;
+    long long tot_num_part = -1;
     std::array<char, TIMEBINS> active_bins{};
     TimebinLogHistogram local{};
     TimebinLogHistogram global{};
@@ -249,6 +250,7 @@ void reduce_sync_point_bins(StepControlReduction &values)
     receipt.step = All.NumCurrentTiStep;
     receipt.tick = All.Ti_Current;
     receipt.tot_n_gas = (long long)All.TotN_gas;
+    receipt.tot_num_part = (long long)All.TotNumPart;
     for(int b = 0; b < TIMEBINS; ++b) {receipt.active_bins[b] = TimeBinActive[b] ? 1 : 0;}
     receipt.local = read_timebin_log_histogram();
     SyncPointBinVote vote{values, receipt.local};
@@ -272,6 +274,27 @@ bool sync_point_global_active_gas_count(long long *out)
     for(int b = 0; b < TIMEBINS; ++b) {
         if((TimeBinActive[b] ? 1 : 0) != receipt.active_bins[b]) {return false;}
         if(receipt.active_bins[b]) {total += receipt.global[b + TIMEBINS];}
+    }
+    *out = total;
+    return true;
+}
+
+bool sync_point_global_active_nongas_count(long long *out)
+{
+    if(!out) {return false;}
+    const auto &receipt = sync_point_log_receipt;
+    if(receipt.step != All.NumCurrentTiStep || receipt.tick != All.Ti_Current
+       || receipt.tot_n_gas != (long long)All.TotN_gas
+       || receipt.tot_num_part != (long long)All.TotNumPart) {
+        return false;
+    }
+    long long total = 0;
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if((TimeBinActive[b] ? 1 : 0) != receipt.active_bins[b]) {return false;}
+        if(receipt.active_bins[b]) {
+            if(receipt.global[b] < receipt.global[b + TIMEBINS]) {return false;}
+            total += receipt.global[b] - receipt.global[b + TIMEBINS];
+        }
     }
     *out = total;
     return true;
@@ -1044,6 +1067,9 @@ void run(void)
                 gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb");
 #endif
             } else {
+#if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN) && defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+                sink_note_wind_spawn_possible();
+#endif
                 const bool mfb_stop_polled = mechanical_fb_calc_toplevel();
                 gpu_finish_second_halfstep_kick();
                 if(!mfb_stop_polled) {
@@ -1336,6 +1362,7 @@ void calculate_non_standard_physics(void)
                 gizmo_exit_bad_stop_if_requested("run:after_sinks");
             }
             if(Max_Unspawned_MassUnits_fromSink_global <= 1) {
+                sink_note_wind_spawn_checked_quiet();
                 sink_stop_polled = true;
             }
         }
@@ -1345,6 +1372,7 @@ void calculate_non_standard_physics(void)
             spawn_sink_wind_feedback();
             rearrange_particle_sequence(0, true);
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
+            sink_note_wind_spawn_checked_quiet();
             sink_stop_polled = false;
         }
 #endif

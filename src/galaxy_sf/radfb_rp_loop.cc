@@ -709,6 +709,12 @@ static void radfb_rp_write_momwinds_log(const double glob_pre[4], int ran_runner
                  mom_supply, mom_coupled, avg_v, avg_taufac);
 }
 
+void radfb_rp_write_zero_step_log(void)
+{
+    const double zero_pre[4] = {0.0, 0.0, 0.0, 0.0};
+    radfb_rp_write_momwinds_log(zero_pre, /*ran_runner=*/0);
+}
+
 bool radiation_pressure_winds_consolidated(void)
 {
     /* Build the gated active list with per-source LocalIn. Mirrors legacy

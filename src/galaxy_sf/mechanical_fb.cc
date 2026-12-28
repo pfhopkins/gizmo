@@ -74,6 +74,20 @@ void determine_where_SNe_occur(void)
 {
     g_mechfb_quiet_receipt = {-1, -1, false};
     if(All.Time<=0) return;
+#if !(defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)) && !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE))
+    /* Gas particles (Type == 0) are never SNe/mechanical-FB event candidates. When this
+     * step's rank-uniform sync-point receipt proves zero active non-gas particles globally,
+     * stamp the quiet receipt and skip device/host event scans and the 8-double Allreduce.
+     * Kept disabled under GALSF_RESOLVEDISM_STELLAR_TABLES where single_star_deaths_reduce()
+     * drains pending deaths independently of active non-gas count. */
+    {
+        long long active_nongas_glob = -1;
+        if(sync_point_global_active_nongas_count(&active_nongas_glob) && active_nongas_glob == 0) {
+            g_mechfb_quiet_receipt = {All.NumCurrentTiStep, All.Ti_Current, true};
+            return;
+        }
+    }
+#endif
     double mpi_npossible,mpi_nhosttotal,mpi_ntotal,mpi_ptotal,mpi_dtmean,mpi_rmean;
     /* every particle's events depend only on that particle (its random numbers are keyed on the particle and the
        timestep), so they are drawn on the device over the step's active particles where it can (mechfb_loop.cc),

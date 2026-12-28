@@ -1206,6 +1206,10 @@ double INLINE_FUNC hubble_function_external(double a);
 #endif
 
 bool sink_accretion(double *out_max_unspawned_glob);
+#if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN)
+void sink_note_wind_spawn_possible(void);
+void sink_note_wind_spawn_checked_quiet(void);
+#endif
 #ifdef SINK_WIND_SPAWN
 void get_random_orthonormal_basis(int i, uint64_t site_salt, uint64_t event, Vec3<double>& nx, Vec3<double>& ny, Vec3<double>& nz);
 void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& veldir, Vec3<double>& dpdir);
@@ -1904,6 +1908,7 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double* pv
 
 #if defined(GALSF_FB_FIRE_RT_LOCALRP)
 bool radiation_pressure_winds_consolidated(void);
+void radfb_rp_write_zero_step_log(void);
 #endif
 #ifdef GALSF_RESOLVEDISM_RADPRESSURE
 void stella_radiation_pressure(void);
@@ -2116,6 +2121,7 @@ int         gizmo_poll_controlled_stop(void);   /* collect + return global code;
 void        gizmo_stop_poll_local_drains(void);  /* drain async GPU completions that may flag a local controlled stop */
 void        gizmo_drain_selfshield_async_only(void);  /* drain async self-shielding without prematurely fencing a deferred second kick */
 bool        sync_point_global_active_gas_count(long long *out);  /* global active gas count (incl. Mass==0) from this step's sync-point bin vote */
+bool        sync_point_global_active_nongas_count(long long *out); /* global active non-gas count from this step's sync-point bin vote */
 void        sync_point_invalidate_active_gas_receipt(void);      /* collective invalidation when particle population/order mutates after the sync-point vote */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
 [[noreturn]] void gizmo_clean_exit(int status);  /* collective clean teardown (AMG + Kokkos + MPI_Finalize) then exit(status) */

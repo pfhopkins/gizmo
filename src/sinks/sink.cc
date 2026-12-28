@@ -36,6 +36,16 @@
 #ifdef SINK_PARTICLES // top-level flag [needs to be here to prevent compiler breaking when this is not active] //
 
 
+#ifdef SINK_WIND_SPAWN
+/* Rank-uniform conservative flag: true until a collective reduction confirms no rank holds
+ * Max_Unspawned_MassUnits_fromSink > 1.0 (or spawn_sink_wind_feedback resets it to 0).
+ * Flipped back to true whenever any sink step is active or mechanical_fb runs under
+ * GALSF_FB_MECHANICAL_SNE_SPAWN. */
+static bool g_sink_unspawned_gt1_possible = true;
+void sink_note_wind_spawn_possible(void) { g_sink_unspawned_gt1_possible = true; }
+void sink_note_wind_spawn_checked_quiet(void) { g_sink_unspawned_gt1_possible = false; }
+#endif
+
 /*  This is the parent routine for the sink (black hole, star, planet, etc) physics modules.
  *  It is called in calculate_non_standard_physics in run.c.
  *  Returns true when the post-sink stop poll (and, under SINK_WIND_SPAWN without
@@ -54,6 +64,59 @@ bool sink_accretion(double *out_max_unspawned_glob)
 #ifdef SINK_WIND_SPAWN
     sink_spawn_ready_reset();
 #endif
+    /* Zero-nongas active-step control-plane bypass: sinks are exclusively Type 5.
+     * When this step's rank-uniform sync-point receipt proves zero active non-gas
+     * particles globally (and no unspawned wind mass > 1 can be pending), skip
+     * sink_start() and the sink:after_start Allreduce while preserving active-bin
+     * zeroing and the exact untouched 4-double MPI_Reduce in sink_write_summary_log(). */
+    {
+        long long active_nongas_glob = -1;
+        const bool wind_spawn_clear =
+#ifdef SINK_WIND_SPAWN
+            !g_sink_unspawned_gt1_possible
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && defined(GALSF_FB_MECHANICAL)
+            && mechanical_fb_step_known_quiet()
+#endif
+#else
+            true
+#endif
+            ;
+        if(wind_spawn_clear && sync_point_global_active_nongas_count(&active_nongas_glob)
+           && active_nongas_glob == 0) {
+            for(int bin = 0; bin < TIMEBINS; bin++) {
+                if(TimeBinActive[bin]) {
+                    TimeBin_Sink_mass[bin] = 0;
+                    TimeBin_Sink_dynamicalmass[bin] = 0;
+                    TimeBin_Sink_Mdot[bin] = 0;
+                    TimeBin_Sink_Medd[bin] = 0;
+                }
+            }
+            sink_write_summary_log();
+            PRINT_STATUS(" ..closing sink operations");
+            /* Return true (deferring stop poll to the next verified collective in
+             * calculate_non_standard_physics) ONLY when no unchecked collective module
+             * (on-the-fly FoF, SUBFIND_HBT, photoionization_per_direction, non-subcycled
+             * RT source injection) intervenes before transport_subcycle / cooling / SF. */
+#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB \
+    && (defined(TRANSPORT_SUBCYCLE) || defined(COOLING) || defined(GALSF)) \
+    && !defined(SUBFIND_HBT) \
+    && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) \
+    && !(defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && !defined(TRANSPORT_SUBCYCLE))
+            const bool fof_due_now =
+#if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
+                (All.Time >= All.TimeNextOnTheFlyFoF);
+#else
+                false;
+#endif
+            if(!fof_due_now) {
+                gizmo_drain_selfshield_async_only();
+                (void)gpu_second_halfstep_kick_try_finish_if_ready();
+                return true;
+            }
+#endif
+            return false;
+        }
+    }
     sink_start();              /* allocates and cleans SinkTempInfo struct */
 
 #if defined(SINK_WIND_SPAWN) && !defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
@@ -82,6 +145,7 @@ bool sink_accretion(double *out_max_unspawned_glob)
     }
     if(glob_sink_ctrl[0] <= 0.0)
     {
+        g_sink_unspawned_gt1_possible = (glob_sink_ctrl[2] > 1.0);
         for(int bin = 0; bin < TIMEBINS; bin++)
         {
             if(TimeBinActive[bin])
@@ -97,6 +161,7 @@ bool sink_accretion(double *out_max_unspawned_glob)
         if(out_max_unspawned_glob) {*out_max_unspawned_glob = glob_sink_ctrl[2];}
         return true; /* quiet sink stop vote done; any still-deferred second kick drains before transport/cooling/SF (or before spawn_sink_wind_feedback when glob_sink_ctrl[2] > 1) */
     }
+    g_sink_unspawned_gt1_possible = true;
     gpu_finish_second_halfstep_kick();
 #else
 #if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB && (defined(TRANSPORT_SUBCYCLE) || defined(COOLING) || defined(GALSF))
@@ -133,6 +198,9 @@ bool sink_accretion(double *out_max_unspawned_glob)
         return true;  /* quiet sink stop vote done; any still-deferred second kick drains before transport/cooling/SF */
 #endif
     }
+#ifdef SINK_WIND_SPAWN
+    g_sink_unspawned_gt1_possible = true;
+#endif
     gpu_finish_second_halfstep_kick();
 #endif
 

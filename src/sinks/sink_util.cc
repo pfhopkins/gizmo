@@ -194,8 +194,9 @@ int sink_tempinfo_index(int i, const char *caller)
 }
 
 
-/* function for freeing temp BH data struc needed for feedback routines*/
-void sink_end(void)
+/* Collective 4-double summary reduction + FdSinks logging/flushing. Preserves exact
+ * MPI_Reduce summation order and output cadence. */
+void sink_write_summary_log(void)
 {
 #ifndef OUTPUT_ADDITIONAL_RUNINFO
     if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin)
@@ -249,6 +250,12 @@ void sink_end(void)
 #endif
 #endif
     }
+}
+
+/* function for freeing temp BH data struc needed for feedback routines*/
+void sink_end(void)
+{
+    sink_write_summary_log();
     if(sink_cohort_lookup) {
         myfree(sink_cohort_lookup);
         sink_cohort_lookup = nullptr;

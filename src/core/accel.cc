@@ -315,16 +315,40 @@ void compute_additional_forces_for_all_particles(void)
 void compute_stellar_feedback(void)
 {
     cpu_charge(CPU_MISC, measure_time());
-    particle_arena::wait_host_ready(
-        particle_arena::fields(particle_arena::FG_STELLAR)
-        | particle_arena::fields(particle_arena::FG_GRAD)
-        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM),
-        "compute_stellar_feedback");
 #ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
     if(All.Dt_Since_LastFBCalc_Gyr > All.Dt_Min_Between_FBCalc_Gyr) {All.Dt_Since_LastFBCalc_Gyr = 0;}
     All.Dt_Since_LastFBCalc_Gyr += All.TimeStep / All.cf_hubble_a * UNIT_TIME_IN_GYR; // augment by timestep
     if(All.Dt_Since_LastFBCalc_Gyr < All.Dt_Min_Between_FBCalc_Gyr) {return;}
 #endif
+    /* Every local feedback routine below (thermal_fb_calc, HII_heating_singledomain,
+     * radiation_pressure_winds_consolidated, stella_radiation_pressure) requires active
+     * non-gas sources (Type != 0). When this step's rank-uniform sync-point receipt proves
+     * zero active non-gas particles globally, skip the host acquire and all four collectives
+     * while preserving exact log/flush semantics. Downstream gizmo_hydro_corridor_begin()
+     * immediately polls stops and manages its own field-group residency. */
+#if !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+    {
+        long long active_nongas_glob = -1;
+        if(sync_point_global_active_nongas_count(&active_nongas_glob) && active_nongas_glob == 0) {
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) && !defined(RT_CHEM_PHOTOION)
+            if(ThisTask == 0 && All.Time > 0 && All.HIIRegion_fLum_Coupled > 0
+               && All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {
+                fflush(FdHIIHeating);
+            }
+#endif
+#ifdef GALSF_FB_FIRE_RT_LOCALRP
+            radfb_rp_write_zero_step_log();
+#endif
+            cpu_charge(CPU_MISC, measure_time());
+            return;
+        }
+    }
+#endif
+    particle_arena::wait_host_ready(
+        particle_arena::fields(particle_arena::FG_STELLAR)
+        | particle_arena::fields(particle_arena::FG_GRAD)
+        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM),
+        "compute_stellar_feedback");
 
     /* mechanical feedback is coupled after the closing half-kick instead (run.cc), under the same cadence decision made here */
 

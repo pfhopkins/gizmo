@@ -37,6 +37,12 @@
 /* routine that evaluates whether a FB event occurs in a given particle, in a given timestep */
 void determine_where_addthermalFB_events_occur(void)
 {
+    {
+        long long active_nongas_glob = -1;
+        if(sync_point_global_active_nongas_count(&active_nongas_glob) && active_nongas_glob == 0) {
+            return;
+        }
+    }
     step_materialize_active();
     double check = 0;
     for (int i : ActiveParticleList)
