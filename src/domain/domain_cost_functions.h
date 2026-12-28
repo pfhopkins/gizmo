@@ -147,6 +147,19 @@ DOMAIN_COST_FUNCTION double domain_subcycle_freq_scale(int tb, int ref_bin)
     return domain_gas_freq_scale(tb, ref_bin);
 }
 
+/* Scale-invariant high-frequency stride-tier threshold for s>0 transport subcycling:
+ * isolates cells active on >= ~half of all substeps (stride <= 2; meaningful when TRANSPORT_SUBCYCLE >= 4)
+ * so domain balance separates stride=1 hotspots from stride=15 tails without extra particle record bytes. */
+DOMAIN_COST_FUNCTION double domain_subcycle_hifreq_threshold(void)
+{
+    return (TRANSPORT_SUBCYCLE >= 4) ? (0.45 * (double)(TRANSPORT_SUBCYCLE - 1)) : 1.0e30;
+}
+
+DOMAIN_COST_FUNCTION double domain_subcycle_hifreq_raw_work_from_raw(double raw_w)
+{
+    return (TRANSPORT_SUBCYCLE >= 4 && raw_w >= domain_subcycle_hifreq_threshold()) ? raw_w : 0.0;
+}
+
 /* Unified time-invariant s>0 transport subcycle work predicate shared by host and device totals/leaf sums. */
 DOMAIN_COST_FUNCTION double domain_subcycle_work_core(int i, struct particle_data *pp, struct gas_cell_data *cp,
                                                       int ref_bin)

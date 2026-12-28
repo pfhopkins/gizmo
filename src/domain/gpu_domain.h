@@ -4,8 +4,10 @@
 #define GIZMO_GPU_DOMAIN_H
 
 constexpr int GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES = 256 * 1024 * 1024;
-constexpr int DOMAIN_MAX_SUBCYCLE_BANDS = 4;
-constexpr int DOMAIN_MAX_COOLING_BANDS = 2;
+constexpr int DOMAIN_MAX_SUBCYCLE_TOTAL_BANDS = 4;
+constexpr int DOMAIN_MAX_SUBCYCLE_HIFREQ_BANDS = 2;
+constexpr int DOMAIN_MAX_SUBCYCLE_BANDS = DOMAIN_MAX_SUBCYCLE_TOTAL_BANDS + DOMAIN_MAX_SUBCYCLE_HIFREQ_BANDS;
+constexpr int DOMAIN_MAX_COOLING_BANDS = 4;
 #if defined(COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(SGCHEM_ACTS_ON_GAS) && !(DOMAIN_TIMEBINS == 1)
 #define DOMAIN_COOLING_WORK_BALANCED 1
 #endif
@@ -23,6 +25,7 @@ struct GpuDomainCostTotals {
     double subcycle_total;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)
     double subcycle_raw_by_bin[TIMEBINS];
+    double subcycle_hifreq_raw_by_bin[TIMEBINS];
 #endif
 #ifdef DOMAIN_COOLING_WORK_BALANCED
     double cooling_raw_by_bin[TIMEBINS];
@@ -49,7 +52,9 @@ struct GpuDomainSumCostParams {
     double subcycle_norm_factor;
     int subcycle_ref_bin;
     int n_sub_bands;
+    int n_sub_total_bands;
     const signed char *sub_band_for_bin;
+    const signed char *sub_hi_band_for_bin;
     int add_subcycle_to_work;
     double cooling_norm_factor;
     int cooling_ref_bin;
@@ -60,6 +65,16 @@ struct GpuDomainSumCostParams {
     const int *last_k_for_bin;
 };
 int gpu_domain_sumcost_fits(int n, int n_topnodes, int n_topleaves, int ntb, int n_sub_bands, int n_cool_bands);
+int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params);
+int gpu_domain_sumcost_reduce_to_segments(int n_topleaves, int n_segments,
+                                          const int *seg_start, const int *seg_end,
+                                          int n_sub_bands, int n_cool_bands,
+                                          double *seg_out);
+int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *params,
+                                       float *local_work_out, float *local_work_gas_out,
+                                       float *local_work_sub_out, float *local_work_cool_out,
+                                       int *local_count_out, int *local_count_gas_out,
+                                       float *bin_grav_out, float *bin_hydro_out);
 int gpu_domain_sumcost_leaves(const struct GpuDomainSumCostParams *params,
                               float *local_work_out, float *local_work_gas_out,
                               float *local_work_sub_out, float *local_work_cool_out,
