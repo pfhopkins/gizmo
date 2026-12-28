@@ -328,7 +328,10 @@ void rt_update_chemistry(void)
     const int n_active = (int) ActiveParticleList.size();
 #if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
     const bool ml_rtchem_on = ml_op_cooling_standalone_enabled();
-    if(ml_rtchem_on) {ml_op_rtchem_prepare_standalone_step(n_active);}
+    if(ml_rtchem_on) {
+        ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_COOLING);
+        ml_op_rtchem_prepare_standalone_step(n_active);
+    }
 #else
     const bool ml_rtchem_on = false;
 #endif

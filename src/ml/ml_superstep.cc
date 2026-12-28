@@ -16907,6 +16907,7 @@ void ml_superstep_finalize(void)
         g_ss_ctx.modeb_mask_armed_idx.clear();
     }
     g_ss_ctx.fg_exec_ptr.reset();
+    g_ml_handles.clear();
 #else
     ml_op_core_flow_finalize();
     ml_op_orbital_disk_finalize();
@@ -16932,7 +16933,6 @@ void ml_superstep_finalize(void)
         g_ss_ctx.modeb_mask_armed_idx.clear();
     }
     g_ss_ctx.fg_exec_ptr.reset();
-    g_ml_handles.clear();
 #endif
 }
 
