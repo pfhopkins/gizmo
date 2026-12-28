@@ -12,6 +12,9 @@
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
 #include "../core/timestep_control.h"
+#ifdef COOLING
+#include "../cooling/cooling.h"
+#endif
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 #include "single_star_imf.h"
 #include "single_star_sf_event.h"
@@ -503,6 +506,9 @@ void star_formation_parent_routine(void)
     };
     if(gizmo_controlled_stop_local_reason() != nullptr
        || ghost_require_no_live_pool_for_layout_change("star_formation_parent_routine")) {
+#ifdef COOLING
+        cooling_scoped_finish_scatter();
+#endif
         long long counts[5] = {};
         reduce_counts(counts);
         return;
@@ -887,21 +893,29 @@ void star_formation_parent_routine(void)
     const bool gpu_eval_done = gizmo_gpu_sfr_evaluate_active(sf_resident ? NULL : ActiveParticleList.data(), n_sf_act, bits,
                                                            &gpu_eval_sum_sm, TimeBinSfr, &gpu_eval_cands, &gpu_eval_ncands);
     split.gpu_eval_s += elapsed();
+#ifdef COOLING
+    /* Stream-ordered drain of deferred cooling scatter: on GPU SF steps this query sees
+     * completion with 0 fences while checking async scatter errors before host SF mutations. */
+    cooling_scoped_finish_scatter();
+#endif
     if(gpu_eval_done)
     {
         if(measure_split) {split.gpu_eval_calls++;}
         const double create_before = create_s;
-        sum_sm += gpu_eval_sum_sm;
-        if(gpu_eval_ncands > 0 && gpu_eval_cands != NULL)
+        if(gizmo_controlled_stop_local_reason() == nullptr)
         {
-            if(gpu_eval_ncands > 1)
+            sum_sm += gpu_eval_sum_sm;
+            if(gpu_eval_ncands > 0 && gpu_eval_cands != NULL)
             {
-                std::sort(gpu_eval_cands, gpu_eval_cands + gpu_eval_ncands,
-                          [](const GpuSfrFormCand &a, const GpuSfrFormCand &b) { return a.order < b.order; });
-            }
-            for(int c = 0; c < gpu_eval_ncands; c++)
-            {
-                (void) execute_star_formation(gpu_eval_cands[c].i, gpu_eval_cands[c].n_gen, gpu_eval_cands[c].mass_of_star);
+                if(gpu_eval_ncands > 1)
+                {
+                    std::sort(gpu_eval_cands, gpu_eval_cands + gpu_eval_ncands,
+                              [](const GpuSfrFormCand &a, const GpuSfrFormCand &b) { return a.order < b.order; });
+                }
+                for(int c = 0; c < gpu_eval_ncands; c++)
+                {
+                    (void) execute_star_formation(gpu_eval_cands[c].i, gpu_eval_cands[c].n_gen, gpu_eval_cands[c].mass_of_star);
+                }
             }
         }
         free(gpu_eval_cands);
@@ -909,12 +923,15 @@ void star_formation_parent_routine(void)
     }
 #else
     constexpr bool gpu_eval_done = false;
+#ifdef COOLING
+    cooling_scoped_finish_scatter();
+#endif
 #endif
 
     int *gpu_sf_cands = NULL;
     const int *sf_list_data = NULL;
     size_t sf_list_size = 0;
-    if(!gpu_eval_done)
+    if(!gpu_eval_done && gizmo_controlled_stop_local_reason() == nullptr)
     {
     bool used_gpu_sf_filter = false;
 #if !defined(GALSF_SUBGRID_WINDS)

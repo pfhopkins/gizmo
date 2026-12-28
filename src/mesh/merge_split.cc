@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <unordered_set>
+#include <unordered_map>
 #include "../system/eigen_symmetric.h"
 
 #include "../declarations/allvars.h"
@@ -16,6 +17,7 @@
 #include "../core/proto.h"
 #include "../galaxy_sf/single_star_record.h"
 #include "../declarations/gpu_rng.h"
+#include "merge_split_functions.h"
 #include "ghost_writeback.h"   /* ghost_get_num_local/num_ghosts */
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
@@ -125,58 +127,23 @@ static inline double merge_kinetic_dissipation_fraction(int i, int j)
     when particles fall below some minimum mass threshold */
 int does_particle_need_to_be_merged(int i)
 {
-    if(P[i].Mass <= 0) {return 0;}
-#ifdef PREVENT_PARTICLE_MERGE
-    /* no merging, splitting still allowed (PREVENT_PARTICLE_MERGE_SPLIT disables both): the
-       diffusion-free, finest-resolution reference case. */
-    return 0;
-#endif
-#ifdef GALSF_RESOLVEDISM_RECORDS
-    if(P[i].Type == 4 && P[i].StarIdx > 0) {return 0;} /* an IMF-sampled star is one physical star, never merged */
-#endif
-#ifdef PREVENT_PARTICLE_MERGE_SPLIT
-    return 0;
-#else
-#ifdef GRAIN_RDI_TESTPROBLEM
-    return 0;
-#endif
+    auto starcluster_hook = [](int idx, struct particle_data *kp) -> int {
+        (void)idx; (void)kp;
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
-    if(P[i].Type==4) {return evaluate_starstar_merger_for_starcluster_eligibility(i);}
+        return evaluate_starstar_merger_for_starcluster_eligibility(idx);
+#else
+        return 0;
 #endif
-#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-    if(P[i].Type>0) {return 0;} // don't allow merging of collisionless particles [only splitting, in these runs]
-    if(is_particle_a_special_zoom_target(i)) {return 0;}
-#endif
+    };
+    auto wind_promo_hook = [](int idx, const struct particle_data *kp, const struct gas_cell_data *kc) -> int {
+        (void)idx; (void)kp; (void)kc;
 #ifdef SINK_WIND_SPAWN
-    if(P[i].ID==All.SpawnedWindCellID && P[i].Type==0)
-    {
-        if(P[i].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(i)*target_mass_renormalization_factor_for_mergesplit(i,0)) {return 1;}
-    }
+        return (kp[idx].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(idx) * target_mass_renormalization_factor_for_mergesplit_core(idx, 0, kp, kc)) ? 1 : 0;
+#else
+        return 0;
 #endif
-#ifdef PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT
-    if(P[i].Type==0)
-    {
-        double lambda_J = CellP[i].fast_MHD_wavespeed() * sqrt(M_PI / (All.G * CellP[i].Density * All.cf_a3inv));
-        if((lambda_J > 4. * PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT * P[i].Get_Particle_Size()*All.cf_atime) && (P[i].Mass < All.MaxMassForParticleSplit)) {return 1;} // de-refine
-    }
-#endif
-#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
-    if(P[i].Type>0) {return 0;} // don't allow merging of collisionless particles [only splitting, in these runs]
-    if(P[i].Type==0) {
-        double rmin_pc = 700.;
-#if defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
-        rmin_pc = 10.;
-#endif
-#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES)
-        rmin_pc = 0;
-#endif
-        if(P[i].Type==0) {if(P[i].Get_Particle_Size()*All.cf_atime*UNIT_LENGTH_IN_PC < rmin_pc) {return 0;}} // if too high-res spatially, this equiv to size for m=7000 msun for nH=1e-3, dont let de-refine
-    }
-#endif
-    if((P[i].Type>0) && (P[i].Mass > 0.5*All.MinMassForParticleMerger*target_mass_renormalization_factor_for_mergesplit(i,0))) {return 0;}
-    if(P[i].Mass <= (All.MinMassForParticleMerger*target_mass_renormalization_factor_for_mergesplit(i,0))) {return 1;}
-    return 0;
-#endif
+    };
+    return does_particle_need_to_be_merged_core(i, P, CellP, starcluster_hook, wind_promo_hook);
 }
 
 
@@ -184,172 +151,13 @@ int does_particle_need_to_be_merged(int i)
     when particles become too massive, but it could also be done when KernelRadius gets very large, densities are high, etc */
 int does_particle_need_to_be_split(int i)
 {
-    if(P[i].Type != 0) {return 0;} // default behavior: only gas particles split //
-#ifdef PREVENT_PARTICLE_MERGE_SPLIT
-    return 0;
-#else
-#ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
-    if(P[i].Type==4) {return 0;}
-#endif
-    if(P[i].Mass >= (All.MaxMassForParticleSplit*target_mass_renormalization_factor_for_mergesplit(i,1))) {return 1;}
-#ifdef PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT
-    if(P[i].Type == 0)
-    {
-        double lambda_J = CellP[i].fast_MHD_wavespeed() * sqrt(M_PI / (All.G * CellP[i].Density * All.cf_a3inv));
-        if((lambda_J < PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT * P[i].Get_Particle_Size()*All.cf_atime) && (P[i].Mass > 2*All.MinMassForParticleMerger)) {return 1;} // refine
-    }
-#endif
-    return 0;
-#endif
+    return does_particle_need_to_be_split_core(i, P, CellP);
 }
 
 /*! A multiplicative factor that determines the target mass of a particle for the (de)refinement routines; split_key tells you if this is for a split (1) or merge (0) */
 double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
 {
-    double ref_factor=1.0;
-#if defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
-    ref_factor = 1; // need to determine appropriate desired refinement criterion, if resolution is not strictly pre-defined //
-#endif
-    
-#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
-    if(P[i].Type==0)
-    {
-        double dt_to_ramp_refinement = 0.00001;
-        dt_to_ramp_refinement = 1.e-6; // testing [for specific time chosen, hard-coded but change as needed]
-        double minimum_refinement_mass_in_solar = 0.003; // aims at 0.01 effective
-        
-        double mcrit_0=1.*(4000.), m_ref_mJ = 0.003;
-#if !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2)
-        double T_eff = 1.23 * (5./3.-1.) * U_TO_TEMP_UNITS * CellP[i].InternalEnergyPred, nH_cgs = CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS, MJ = 9.e6 * pow( 1 + T_eff/1.e4, 1.5) / sqrt(1.e-12 + nH_cgs);
-        if(All.ComovingIntegrationOn) {MJ *= pow(1. + (100.*COSMIC_BARYON_DENSITY_CGS) / (CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_CGS), 3);}
-        m_ref_mJ = 0.001 * MJ;
-#endif
-        int j; double r2=0,r2min=MAX_REAL_NUMBER;
-        for(j=0;j<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;j++)
-        {
-            r2 = (P[i].Pos - All.SpecialParticle_Position_ForRefinement[j]).norm_sq() * All.cf_atime * All.cf_atime;
-            if(r2<r2min) {r2min=r2;}
-        }
-        r2 = r2min; // want minimum distance to nearest refinement center
-        
-        double rbh = sqrt(r2) * UNIT_LENGTH_IN_PC/1000.;
-        double r_pc = rbh*1000., r0, f0=1;
-#if !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2)
-        if(rbh > 1.e-10 && isfinite(rbh) && rbh < 1.e10)
-        {
-            double mc=1.e10, m_r1=DMIN(mcrit_0, 7.e3), m_r2=10.*m_r1, m_r3=10.*m_r2, r1=1., r2=10., r3=20.;
-            if(rbh<r1) {mc=m_r1;} else {if(rbh<r2) {mc=m_r1*exp(log(m_r2/m_r1)*log(rbh/r1)/log(r2/r1));} else
-            {if(rbh<r3) {mc=m_r2*exp(log(m_r3/m_r2)*log(rbh/r2)/log(r3/r2));} else {mc=m_r3*pow(rbh/r3,3);}}}
-            m_ref_mJ = DMIN(m_ref_mJ , mc);
-        }
-        double target_slope=1.2;
-        double slope=0; slope = target_slope * (1. - exp(-(All.Time - All.TimeBegin) / dt_to_ramp_refinement)); // gradually ramp up refinement from snapshot
-
-        double t_00 = All.TimeBegin;
-#if(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=1)
-        t_00 = 0.1843705; // testing [for specific time chosen, hard-coded but change as needed]
-#endif
-        double dtau = (All.Time - t_00) / dt_to_ramp_refinement, dtdelay=0.1, tfinal=1.;
-        if(dtau < dtdelay) {slope=0;} else {slope=target_slope * (1. - exp(- ((dtau-dtdelay) / (tfinal - dtdelay)) ));} // alt model
-
-        if(dtau < dtdelay) {slope=0;} else {if(dtau>tfinal) {slope=target_slope;} else {slope = target_slope * (dtau-dtdelay) / (tfinal - dtdelay);}}
-        r0=1000.; if(r_pc<r0) {f0 *= pow(r_pc/r0,slope);}
-        if(dtau < 2.*dtdelay) {slope*=0;} else if(dtau < 3.*dtdelay) {slope*=(dtau-2.*dtdelay)/dtdelay;}
-        r0=100.; if(r_pc<r0) {f0 *= pow(r_pc/r0,slope);}
-        if(dtau < 4.*dtdelay) {slope*=0;} else if(dtau < 5.*dtdelay) {slope*=(dtau-4.*dtdelay)/dtdelay;}
-        r0=10.; if(r_pc<r0) {f0 *= pow(r_pc/r0,slope);}
-        if(dtau < 6.*dtdelay) {slope*=0;} else if(dtau < 7.*dtdelay) {slope*=(dtau-6.*dtdelay)/dtdelay;}
-        r0=1.; if(r_pc<r0) {f0 *= pow(r_pc/r0,slope);}
-#else
-        (void)dt_to_ramp_refinement;
-#endif
-        
-#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2) /* simpler refinement for even smaller-scale simulations */
-        mcrit_0 = m_ref_mJ = 0.003; minimum_refinement_mass_in_solar = 4.e-8; f0 = 1; // 'baseline' resolution & maximum resolution target
-#if !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=3)
-        r0 = 0.01; if(r_pc < r0) {f0 *= pow(r_pc/r0 , 2);} // simple additional refinement criterion vs radius interior to inner radius
-        f0 = DMAX(pow(r_pc / r0, 4) , 1.e-4); // alternate, steeper falloff
-#endif
-#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=3)
-#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=4)
-        mcrit_0 = m_ref_mJ = 0.009; f0 = 1; r0 = 0.3; if(r_pc > r0) {f0 *= pow(r_pc/r0 , 1.5);}
-#endif
-        f0 = 1;
-        r0 = 0.3; if(r_pc > r0) {f0 = pow(r_pc/r0 , 1.5);}
-        double r0p=r0; r0 = 200.; if(r_pc > r0) {f0 = pow(r0/r0p , 1.5) * pow(r_pc/r0 , 0.75);}
-        r0 = 0.1; if(r_pc < r0) {f0 *= pow(r_pc/r0 , 1);}
-        r0 = 0.01; if(r_pc < r0) {f0 *= pow(r_pc/r0 , 2);}
-        r0 = 0.0033; if(r_pc < r0) {f0 *= pow(r_pc/r0 , 2);}
-        f0 = DMAX(f0, 1.e-4);
-        double f0minfac = 30.;
-        r0 = 0.001; if(r_pc < r0) {f0minfac *= pow(r_pc/r0 , 2);}
-#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES < 4)
-        f0minfac = DMAX(f0minfac , 0.005); // may need to be further lowered later
-        minimum_refinement_mass_in_solar = 1.e-9;
-        f0 = DMIN(DMAX(1.,f0), f0minfac*f0);
-#else
-        f0minfac = DMAX(f0minfac , 0.015); // may need to be further lowered later
-        f0 = DMIN(DMAX(DMAX(1.,f0),1./m_ref_mJ), f0minfac*f0);
-#endif
-#endif
-#endif
-
-        double M_target = f0 * DMAX( mcrit_0, m_ref_mJ ) / UNIT_MASS_IN_SOLAR;
-        double M_min_absolute = minimum_refinement_mass_in_solar / UNIT_MASS_IN_SOLAR; // arbitrarily set minimum mass for refinement at any level
-        double normal_median_mass = All.MaxMassForParticleSplit / 3.;
-#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
-        ref_factor = DMAX(M_min_absolute / normal_median_mass, DMIN( M_target / normal_median_mass , 0.1/(normal_median_mass*UNIT_MASS_IN_SOLAR)));
-#else
-        ref_factor = DMAX(M_min_absolute / normal_median_mass, DMIN( M_target / normal_median_mass , 1));
-#endif
-        return ref_factor;
-    }
-#endif
-    
-#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
-    if(P[i].Type==0)
-    {
-        double mcrit_0=1.*(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT), T_eff = 1.23 * (5./3.-1.) * U_TO_TEMP_UNITS * CellP[i].InternalEnergyPred, nH_cgs = CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS;
-        double T_min_jeans = 1.e4; // dont use values below this for thermal jeans mass in refinement criterion
-#if defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
-        T_min_jeans = 0.; // allow as cold as needed
-#endif
-        double MJ = 9.e6 * pow( (T_eff + T_min_jeans)/1.e4, 1.5) / sqrt(1.e-12 + nH_cgs); // Jeans mass (in solar), but modified with lower limit for temperature so we refine all cool gas equally, lower limit for numerical convenience for density
-        if(All.ComovingIntegrationOn) {MJ *= pow(1. + (100.*COSMIC_BARYON_DENSITY_CGS) / (CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_CGS), 3);} // ensure that only cells much denser than cosmic mean are eligible for refinement. use 100x so even cells outside Rvir are potentially eligible
-        // to check against hot gas in high-density ISM getting worse than a certain resolution level, we want to check that we don't down-grade the spatial resolution too much
-        double m_ref_mJ = 0.001 * MJ;
-#if defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
-        m_ref_mJ = 0.01 * MJ; // since using real thermal jeans, fully-cold, don't need to be as aggressive here
-#endif
-#if defined(SINK_CALC_DISTANCES)
-        double rbh = P[i].Min_Distance_to_Sink * All.cf_atime; // distance to nearest BH
-        if(rbh > 1.e-10 && isfinite(rbh) && rbh < 1.e10)
-        {
-            double r1=1., r2=10., r3=20.; // boundaries for different distance-based refinement thresholds, in physical kpc
-#if defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
-            r1=0.1; r2=1.; r3=10.; // need to be customized for the problem, here refining more so smaller zone size
-#endif
-            double mc=1.e10, m_r1=DMIN(mcrit_0, 7.e3), m_r2=10.*m_r1, m_r3=10.*m_r2; r1/=UNIT_LENGTH_IN_KPC; r2/=UNIT_LENGTH_IN_KPC; r3/=UNIT_LENGTH_IN_KPC;
-            if(rbh<r1) {mc=m_r1;} else {if(rbh<r2) {mc=m_r1*exp(log(m_r2/m_r1)*log(rbh/r1)/log(r2/r1));} else
-                {if(rbh<r3) {mc=m_r2*exp(log(m_r3/m_r2)*log(rbh/r2)/log(r3/r2));} else {mc=m_r3*pow(rbh/r3,3);}}}
-            
-            m_ref_mJ = DMIN(m_ref_mJ , mc);
-        }
-#endif
-        double M_target = DMAX( mcrit_0, m_ref_mJ ) / UNIT_MASS_IN_SOLAR; // enforce minimum refinement to 7000 Msun, and convert to code units, compare to 0.001xJeans mass, which is designed to target desired levels
-        double normal_median_mass = All.MaxMassForParticleSplit / 3.; // code median mass from ICs
-        ref_factor = DMAX(1.e-30, DMIN( M_target / normal_median_mass , 1)); // this shouldn't get larger than unity since that would exceed the normal maximum mass
-        return ref_factor; // return it
-    }
-#endif
-    
-/*!
- #if defined(SINK_CALC_DISTANCES) && !defined(GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-    ref_factor = DMIN(1.,sqrt(P[i].Min_Distance_to_Sink + 0.0001)); // this is an example of the kind of routine you could use to scale resolution with BH distance //
-#endif
- */
-
-    return ref_factor;
+    return target_mass_renormalization_factor_for_mergesplit_core(i, split_key, P, CellP);
 }
 
 
@@ -365,17 +173,21 @@ void merge_and_split_particles(void)
 {
     if(ghost_require_no_live_pool_for_layout_change("merge_and_split_particles")) {return;}
     struct flags_merg_split {
-        int flag; // 0 for nothing, -1 for clipping, 1 for merging, 2 for splitting, and 3 marked as merged
-        int target_index;
-        double target_share; // GR merge: the fraction of the volume of the merged cell inherited by its target (-1 if not computed)
-    } *Ptmp;
+        int flag = 0; // 0 for nothing, -1 for clipping, 1 for merging, 2 for splitting, and 3 marked as merged
+        int target_index = -1;
+        double target_share = -1.0; // GR merge: the fraction of the volume of the merged cell inherited by its target (-1 if not computed)
+    };
+    std::unordered_map<int, flags_merg_split> ms_flags;
+    auto ms_flag_of = [&](int idx) -> int {
+        auto it = ms_flags.find(idx);
+        return (it != ms_flags.end()) ? it->second.flag : 0;
+    };
 
     int target_for_merger,dummy=0,numngb_inbox,startnode,i,j,n; double threshold_val;
     int n_particles_merged,n_particles_split,n_particles_gas_split;
     long long MPI_n_particles_merged,MPI_n_particles_split,MPI_n_particles_gas_split;   /* summed over ranks */
     (void)dummy; (void)numngb_inbox; (void)startnode; (void)n; /* may go unused on modern path */
     Gas_split=0; n_particles_merged=0; n_particles_split=0; n_particles_gas_split=0; MPI_n_particles_merged=0; MPI_n_particles_split=0; MPI_n_particles_gas_split=0;
-    Ptmp = NULL;
 
     /* Indices flagged for a merge or a split, appended in the order the candidate
      * loop below visits them. The apply loop walks this instead of every local
@@ -430,33 +242,46 @@ void merge_and_split_particles(void)
         star_merger_search_radius *= STARCLUSTER_MERGER_MAX_SEPARATION_IN_SOFTENINGS * (1. + 1.e-6);   /* slack: the pair test, not the search, decides the boundary */
 #endif
 
-        int gpu_has_cand = 1;
-        const int skip_host_scan = (NumPart <= 0) || (gizmo_gpu_merge_split_has_any_candidate(&gpu_has_cand) && gpu_has_cand == 0) || (gizmo_controlled_stop_local_reason() != NULL);
+        int *gpu_cand_buf = NULL;
+        int gpu_cand_n = 0;
+        const int stop_pending = (gizmo_controlled_stop_local_reason() != NULL);
+        const int gpu_compacted = (!stop_pending && NumPart > 0)
+                                  ? gizmo_gpu_merge_split_collect_candidates(&gpu_cand_buf, &gpu_cand_n)
+                                  : 0;
+        const int skip_host_scan = (NumPart <= 0) || stop_pending || (gpu_compacted && gpu_cand_n == 0);
         if(!skip_host_scan) {
+            std::vector<int> ms_active_host;
+            const int *scan_ids = NULL;
+            int ms_num_active = 0;
+            if(gpu_compacted) {
+                scan_ids = gpu_cand_buf;
+                ms_num_active = gpu_cand_n;
+            } else {
+                /* Only an active element can be a candidate, so the candidates come from the active timebins'
+                 * lists, which are intact here (this runs before the re-sequencing), not from a scan of every
+                 * local element. The visit order is grouped by timebin; that changes which of several possible
+                 * partners is claimed first, which carries no meaning here. */
+                step_collect_active_bin_members(ms_active_host);
+                scan_ids = ms_active_host.data();
+                ms_num_active = (int) ms_active_host.size();
+            }
 #ifdef _OPENMP
-        int ms_nthreads = omp_get_max_threads();
+            int ms_nthreads = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, ms_num_active) ? omp_get_max_threads() : 1;
 #else
-        int ms_nthreads = 1;
+            int ms_nthreads = 1;
 #endif
-        if (ms_nthreads < 1) {ms_nthreads = 1;}
-        std::vector<std::vector<int> > ms_idx_thread((size_t)ms_nthreads);
-        std::vector<std::vector<double> > ms_rad_thread((size_t)ms_nthreads);
-        std::vector<std::vector<unsigned char> > ms_kind_thread((size_t)ms_nthreads);
-        /* Only an active element can be a candidate, so the candidates come from the active timebins'
-         * lists, which are intact here (this runs before the re-sequencing), not from a scan of every
-         * local element. The visit order is grouped by timebin; that changes which of several possible
-         * partners is claimed first, which carries no meaning here. */
-        std::vector<int> ms_active;
-        step_collect_active_bin_members(ms_active);
-        const int ms_num_active = (int) ms_active.size();
-        /* One chunk per thread, sized explicitly: with a chunk size given, chunks go to
-         * threads in order of thread number, so each thread takes one contiguous block
-         * of the list. */
-        const int ms_chunk = (ms_num_active > 0) ? (ms_num_active + ms_nthreads - 1) / ms_nthreads : 1;   /* a schedule chunk must be positive, also on a rank with no actives */
-#pragma omp parallel
+            if (ms_nthreads < 1) {ms_nthreads = 1;}
+            std::vector<std::vector<int> > ms_idx_thread((size_t)ms_nthreads);
+            std::vector<std::vector<double> > ms_rad_thread((size_t)ms_nthreads);
+            std::vector<std::vector<unsigned char> > ms_kind_thread((size_t)ms_nthreads);
+            /* One chunk per thread, sized explicitly: with a chunk size given, chunks go to
+             * threads in order of thread number, so each thread takes one contiguous block
+             * of the list. */
+            const int ms_chunk = (ms_num_active > 0) ? (ms_num_active + ms_nthreads - 1) / ms_nthreads : 1;   /* a schedule chunk must be positive, also on a rank with no actives */
+#pragma omp parallel if(ms_nthreads > 1)
     {
 #ifdef _OPENMP
-        const int tid = omp_get_thread_num();
+        const int tid = (ms_nthreads > 1) ? omp_get_thread_num() : 0;
 #else
         const int tid = 0;
 #endif
@@ -465,7 +290,7 @@ void merge_and_split_particles(void)
         std::vector<unsigned char> ms_kind_priv;
 #pragma omp for schedule(static, ms_chunk)
         for (int ia = 0; ia < ms_num_active; ia++) {
-            const int ip = ms_active[ia];
+            const int ip = scan_ids[ia];
             if (P[ip].Mass <= 0) continue;
 #if defined(GALSF)
             if (!((P[ip].Type==0)||(P[ip].Type==4))) continue;
@@ -505,48 +330,23 @@ void merge_and_split_particles(void)
         ms_rad_thread[tid].swap(ms_rad_priv);
         ms_kind_thread[tid].swap(ms_kind_priv);
     }
-        /* Concatenating in thread order restores the order of the list the scan walked. */
-        for (int t = 0; t < ms_nthreads; t++) {
-            ms_src_idx.insert(ms_src_idx.end(), ms_idx_thread[t].begin(), ms_idx_thread[t].end());
-            ms_src_radii.insert(ms_src_radii.end(), ms_rad_thread[t].begin(), ms_rad_thread[t].end());
-            ms_src_kind.insert(ms_src_kind.end(), ms_kind_thread[t].begin(), ms_kind_thread[t].end());
-        }
+            /* Concatenating in thread order restores the order of the list the scan walked. */
+            for (int t = 0; t < ms_nthreads; t++) {
+                ms_src_idx.insert(ms_src_idx.end(), ms_idx_thread[t].begin(), ms_idx_thread[t].end());
+                ms_src_radii.insert(ms_src_radii.end(), ms_rad_thread[t].begin(), ms_rad_thread[t].end());
+                ms_src_kind.insert(ms_src_kind.end(), ms_kind_thread[t].begin(), ms_kind_thread[t].end());
+            }
         } /* !skip_host_scan */
+        if (gpu_cand_buf) {free(gpu_cand_buf); gpu_cand_buf = NULL;}
 
         int num_src = (int)ms_src_idx.size();
         if (num_src > 0) {
-            Ptmp = (struct flags_merg_split *) mymalloc("Ptmp", NumPart * sizeof(struct flags_merg_split));
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-            for (i = 0; i < NumPart; i++) {
-                Ptmp[i].flag = 0;
-                Ptmp[i].target_index = -1;
-                Ptmp[i].target_share = -1;
-            }
+            ms_flags.reserve((size_t)num_src * 4u + 16u);
         }
         ms_flagged.reserve((size_t)num_src);
         ms_split_nearest_distance.reserve((size_t)num_src);
-        gpu_neighbor_list_t gnl = {};
-        std::vector<int> gnl_neighbors_host;
         int local_count = ghost_get_num_local();
         if (local_count <= 0) local_count = NumPart;
-        if (num_src > 0) {
-            int num_all = local_count + ghost_get_num_ghosts();
-            if (num_all <= 0) num_all = NumPart;
-            gpu_particles_arena_acquire(num_all, P, CellP);
-            struct particle_data *P_gpu = gpu_particles_arena_P();
-            gpu_ngb_list_build(P_gpu, num_all,
-                               ms_src_idx.data(), num_src,
-                               NGB_SEARCH_ONEWAY, merge_split_types_mask,
-                               &gnl, NULL, 1.0, ms_src_radii.data(), NULL, "msplit");
-            /* gnl.neighbors is DEVICE_SPACE; host loop below indexes it. */
-            if (gnl.total_pairs > 0) {
-                gnl_neighbors_host.resize((size_t)gnl.total_pairs);
-                gpu_ngb_copy_neighbors_to_host(&gnl, gnl_neighbors_host.data());
-            }
-        }
-        const int *gnl_neighbors = gnl_neighbors_host.empty() ? NULL : gnl_neighbors_host.data();
 
         /* merged positions claimed so far in this pass (primary-box image, exact coordinates): two merges of equal masses on a regular
            lattice can share a centre of mass (e.g. across the two diagonals of a lattice square) and would leave two cells at one point.
@@ -565,226 +365,393 @@ void merge_and_split_particles(void)
                 return h;
             }
         };
-        std::unordered_set<std::array<double,3>, MergePosHash> merged_positions_this_pass;
-        if (num_src > 16) {merged_positions_this_pass.reserve((size_t)num_src / 4 + 16);}
-        for (int aa = 0; aa < num_src; aa++) {
-            i = ms_src_idx[aa];
-            /* A particle already claimed as somebody's merge target must not also
-             * merge or split away itself in the same pass: its mass is about to
-             * change, and whoever claimed it chose it on the mass it has now.
-             * Testing this once here also avoids evaluating either criterion for a
-             * particle that cannot act on the answer. */
-            if (Ptmp[i].flag != 0) {continue;}
-            int64_t nl_start = gnl.offsets[aa], nl_end = gnl.offsets[aa+1];
 
-            if (ms_src_kind[aa] == 1) {
-                target_for_merger = -1;
-                threshold_val = MAX_REAL_NUMBER;
-                /* The list holds candidates, not only neighbours: the merge target and the ambient
-                   average are taken over the source's own kernel, the radius the list was built with. */
-                const double h_src = ms_src_radii[aa];
-                auto in_source_kernel = [&](int j_c) {
-                    return gx_pair_accept_wrap_and_test((double)P[i].Pos[0] - P[j_c].Pos[0], (double)P[i].Pos[1] - P[j_c].Pos[1],
-                                                        (double)P[i].Pos[2] - P[j_c].Pos[2], h_src, 0.0, NGB_SEARCH_ONEWAY);};
+        auto run_arbitration = [&](const auto &get_row_neighbors,
+                                   std::vector<double> *out_gas_merge_pos,
+                                   std::vector<double> *out_star_merge_pos) {
+            ms_flags.clear();
+            ms_flagged.clear();
+            ms_split_nearest_distance.clear();
+            if (out_gas_merge_pos) {out_gas_merge_pos->clear();}
+            if (out_star_merge_pos) {out_star_merge_pos->clear();}
+            std::unordered_set<std::array<double,3>, MergePosHash> merged_positions_this_pass;
+            if (num_src > 16) {merged_positions_this_pass.reserve((size_t)num_src / 4 + 16);}
+            for (int aa = 0; aa < num_src; aa++) {
+                i = ms_src_idx[aa];
+                /* A particle already claimed as somebody's merge target must not also
+                 * merge or split away itself in the same pass: its mass is about to
+                 * change, and whoever claimed it chose it on the mass it has now.
+                 * Testing this once here also avoids evaluating either criterion for a
+                 * particle that cannot act on the answer. */
+                if (ms_flag_of(i) != 0) {continue;}
+                const int *gnl_neighbors = NULL;
+                int64_t nl_start = 0, nl_end = 0;
+                get_row_neighbors(aa, gnl_neighbors, nl_start, nl_end);
+
+                if (ms_src_kind[aa] == 1) {
+                    target_for_merger = -1;
+                    threshold_val = MAX_REAL_NUMBER;
+                    /* The list holds candidates, not only neighbours: the merge target and the ambient
+                       average are taken over the source's own kernel, the radius the list was built with. */
+                    const double h_src = ms_src_radii[aa];
+                    auto in_source_kernel = [&](int j_c) {
+                        return gx_pair_accept_wrap_and_test((double)P[i].Pos[0] - P[j_c].Pos[0], (double)P[i].Pos[1] - P[j_c].Pos[1],
+                                                            (double)P[i].Pos[2] - P[j_c].Pos[2], h_src, 0.0, NGB_SEARCH_ONEWAY);};
 #ifdef SINK_WIND_SPAWN
-                const int is_spawned_i = (P[i].ID==All.SpawnedWindCellID && P[i].Type==0);
+                    const int is_spawned_i = (P[i].ID==All.SpawnedWindCellID && P[i].Type==0);
 #ifdef BUILD_SPAWN_AMBIENT_RETIREMENT
-                /* Judge retirement against the bulk flow the cell is joining rather than against
-                   whichever single neighbour happens to be picked as the merge target. Spawned cells are
-                   excluded from the average: a jet cell among jet cells is still resolving the outflow. */
-                Vec3<double> v_ambient = {0,0,0}; double m_ambient=0, cs_ambient=0, lnu_ambient=0;
-                const bool apply_ambient_i = apply_spawn_ambient_retirement(i);
-                if (apply_ambient_i) {
-                    for (int64_t na = nl_start; na < nl_end; na++) {
-                        int j_amb = gnl_neighbors[na];
-                        if ((j_amb < 0) || (j_amb == i) || (j_amb >= local_count)) {continue;}
-                        if (!in_source_kernel(j_amb)) {continue;}
-                        if ((P[j_amb].Type != 0) || (P[j_amb].Mass <= 0)) {continue;}
-                        if (P[j_amb].ID == All.SpawnedWindCellID) {continue;} /* ambient means non-spawned gas */
+                    /* Judge retirement against the bulk flow the cell is joining rather than against
+                       whichever single neighbour happens to be picked as the merge target. Spawned cells are
+                       excluded from the average: a jet cell among jet cells is still resolving the outflow. */
+                    Vec3<double> v_ambient = {0,0,0}; double m_ambient=0, cs_ambient=0, lnu_ambient=0;
+                    const bool apply_ambient_i = apply_spawn_ambient_retirement(i);
+                    if (apply_ambient_i) {
+                        for (int64_t na = nl_start; na < nl_end; na++) {
+                            int j_amb = gnl_neighbors[na];
+                            if ((j_amb < 0) || (j_amb == i) || (j_amb >= local_count)) {continue;}
+                            if (!in_source_kernel(j_amb)) {continue;}
+                            if ((P[j_amb].Type != 0) || (P[j_amb].Mass <= 0)) {continue;}
+                            if (P[j_amb].ID == All.SpawnedWindCellID) {continue;} /* ambient means non-spawned gas */
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-                        if (is_type4_spawned_ejecta(i)) {
+                            if (is_type4_spawned_ejecta(i)) {
 #ifdef HYDRO_MULTIFLUID
-                            if (!same_lagrangian_fluid_id(P[i].FluidType, P[j_amb].FluidType)) {continue;}
+                                if (!same_lagrangian_fluid_id(P[i].FluidType, P[j_amb].FluidType)) {continue;}
 #endif
 #if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
-                            if (CellP[i].CompositionType != CellP[j_amb].CompositionType) {continue;}
+                                if (CellP[i].CompositionType != CellP[j_amb].CompositionType) {continue;}
 #endif
+                            }
+#endif
+                            double w = P[j_amb].Mass;
+                            for (int kv = 0; kv < 3; kv++) {v_ambient[kv] += w * P[j_amb].Vel[kv];}
+                            cs_ambient += w * CellP[j_amb].effective_soundspeed();
+                            lnu_ambient += w * log(DMAX(CellP[j_amb].InternalEnergyPred, MIN_REAL_NUMBER));
+                            m_ambient += w;
                         }
-#endif
-                        double w = P[j_amb].Mass;
-                        for (int kv = 0; kv < 3; kv++) {v_ambient[kv] += w * P[j_amb].Vel[kv];}
-                        cs_ambient += w * CellP[j_amb].effective_soundspeed();
-                        lnu_ambient += w * log(DMAX(CellP[j_amb].InternalEnergyPred, MIN_REAL_NUMBER));
-                        m_ambient += w;
+                        if (m_ambient > 0) {for (int kv = 0; kv < 3; kv++) {v_ambient[kv] /= m_ambient;} cs_ambient /= m_ambient; lnu_ambient /= m_ambient;}
                     }
-                    if (m_ambient > 0) {for (int kv = 0; kv < 3; kv++) {v_ambient[kv] /= m_ambient;} cs_ambient /= m_ambient; lnu_ambient /= m_ambient;}
-                }
 #endif
 #endif
-                for (int64_t nn = nl_start; nn < nl_end; nn++) {
-                    j = gnl_neighbors[nn];
-                    if (j >= local_count) continue; /* skip ghosts (local-only merge) */
-                    if (!in_source_kernel(j)) continue;
-                    if (P[j].Type != P[i].Type) continue;
-                    double m_eff = P[j].Mass; int do_allow_merger = 0;
-                    if ((P[j].Mass >= P[i].Mass) && (P[i].Mass+P[j].Mass < All.MaxMassForParticleSplit)) {do_allow_merger = 1;}
+                    for (int64_t nn = nl_start; nn < nl_end; nn++) {
+                        j = gnl_neighbors[nn];
+                        if (j >= local_count) continue; /* skip ghosts (local-only merge) */
+                        if (!in_source_kernel(j)) continue;
+                        if (P[j].Type != P[i].Type) continue;
+                        double m_eff = P[j].Mass; int do_allow_merger = 0;
+                        if ((P[j].Mass >= P[i].Mass) && (P[i].Mass+P[j].Mass < All.MaxMassForParticleSplit)) {do_allow_merger = 1;}
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
-                    if (P[i].Type==4 && P[j].Type==4) {m_eff=evaluate_starstar_merger_for_starcluster_particle_pair(i,j); if(m_eff<=0) {do_allow_merger=0;} else {do_allow_merger=1;}}
+                        if (P[i].Type==4 && P[j].Type==4) {m_eff=evaluate_starstar_merger_for_starcluster_particle_pair(i,j); if(m_eff<=0) {do_allow_merger=0;} else {do_allow_merger=1;}}
 #endif
 #ifdef SINK_WIND_SPAWN
-                    if (is_spawned_i) {
-                        if (P[i].Mass>=MASS_THRESHOLD_FOR_WINDPROMO(i)) {
-                            if ((P[j].ID != All.SpawnedWindCellID) || (P[j].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(j))) {do_allow_merger *= 1;} else {do_allow_merger = 0;}
-                        } else if (do_allow_merger) {
-                            Vec3<MyDouble> dvel_tmp = P[i].Vel - P[j].Vel; double v2_tmp = dvel_tmp.norm_sq();
-                            Vec3<double> dpos_tmp = P[i].Pos - P[j].Pos; nearest_xyz(dpos_tmp,-1); /* the image the neighbour was accepted at: a pair across a periodic face would otherwise test the far image */
-                            double vr_tmp = dot(dvel_tmp, dpos_tmp);
-                            if (vr_tmp > 0) {do_allow_merger = 0;}
-                            if (v2_tmp > 0) {v2_tmp=sqrt(v2_tmp*All.cf_a2inv);} else {v2_tmp=0;}
-                            if (v2_tmp > DMIN(CellP[i].effective_soundspeed(),CellP[j].effective_soundspeed())) {do_allow_merger = 0;}
+                        if (is_spawned_i) {
+                            if (P[i].Mass>=MASS_THRESHOLD_FOR_WINDPROMO(i)) {
+                                if ((P[j].ID != All.SpawnedWindCellID) || (P[j].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(j))) {do_allow_merger *= 1;} else {do_allow_merger = 0;}
+                            } else if (do_allow_merger) {
+                                Vec3<MyDouble> dvel_tmp = P[i].Vel - P[j].Vel; double v2_tmp = dvel_tmp.norm_sq();
+                                Vec3<double> dpos_tmp = P[i].Pos - P[j].Pos; nearest_xyz(dpos_tmp,-1); /* the image the neighbour was accepted at: a pair across a periodic face would otherwise test the far image */
+                                double vr_tmp = dot(dvel_tmp, dpos_tmp);
+                                if (vr_tmp > 0) {do_allow_merger = 0;}
+                                if (v2_tmp > 0) {v2_tmp=sqrt(v2_tmp*All.cf_a2inv);} else {v2_tmp=0;}
+                                if (v2_tmp > DMIN(CellP[i].effective_soundspeed(),CellP[j].effective_soundspeed())) {do_allow_merger = 0;}
 #if !defined(SINK_RIAF_SUBEDDINGTON_MODEL) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-                            if (P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
+                                if (P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
 #if !defined(SINGLE_STAR_FB_JETS) && !defined(SINGLE_STAR_FB_WINDS)
-                            if ((v2_tmp > 0.25*All.Sink_outflow_velocity) && (v2_tmp > 0.9*CellP[j].effective_soundspeed())) {do_allow_merger=0;}
+                                if ((v2_tmp > 0.25*All.Sink_outflow_velocity) && (v2_tmp > 0.9*CellP[j].effective_soundspeed())) {do_allow_merger=0;}
 #endif
 #endif
+                            }
                         }
-                    }
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
-                    if (P[i].Type==0 && P[j].Type==0) {
-                        if ((P[j].Mass >= P[i].Mass) && (P[i].Mass+P[j].Mass < All.MaxMassForParticleSplit)) {
-                            double dti = get_particle_timestep_in_physical(i, P), dtj=get_particle_timestep_in_physical(j, P);
-                            double dt0 = 1.e-7;
-                            if (dti<dt0 || dtj<dt0) {do_allow_merger = 1;}
-                        }}
+                        if (P[i].Type==0 && P[j].Type==0) {
+                            if ((P[j].Mass >= P[i].Mass) && (P[i].Mass+P[j].Mass < All.MaxMassForParticleSplit)) {
+                                double dti = get_particle_timestep_in_physical(i, P), dtj=get_particle_timestep_in_physical(j, P);
+                                double dt0 = 1.e-7;
+                                if (dti<dt0 || dtj<dt0) {do_allow_merger = 1;}
+                            }}
 #endif
-                    if (P[j].ID==All.SpawnedWindCellID && P[j].Type==0) {m_eff *= 1.0e10;}
+                        if (P[j].ID==All.SpawnedWindCellID && P[j].Type==0) {m_eff *= 1.0e10;}
 #ifdef SINK_SPAWN_NO_MERGE
-                    /* never merge a spawned cell, in either direction: holds the spawned population fixed so
-                       merged and unmerged outflows can be compared directly. */
-                    if (is_spawned_i || (P[j].ID==All.SpawnedWindCellID && P[j].Type==0)) {do_allow_merger = 0;}
+                        /* never merge a spawned cell, in either direction: holds the spawned population fixed so
+                           merged and unmerged outflows can be compared directly. */
+                        if (is_spawned_i || (P[j].ID==All.SpawnedWindCellID && P[j].Type==0)) {do_allow_merger = 0;}
 #endif
 #ifdef BUILD_SPAWN_AMBIENT_RETIREMENT
-                    /* Retire a spawned cell only once it has actually joined the ambient medium, rather
-                       than as soon as its velocity relative to one neighbour drops below that neighbour's
-                       sound speed. The target must be normal gas, and the cell must be subsonic with
-                       respect to the ambient bulk flow AND thermally equilibrated with it. Subsonic alone
-                       is not enough: a contact discontinuity is in pressure equilibrium with no velocity
-                       jump, so outflow material sitting at the contact passes every kinematic test while
-                       remaining a distinct phase. The thermal test compares specific internal energy and
-                       not an entropic function, which is only a state function for a single-gamma ideal
-                       gas; here gamma varies with composition and temperature. */
-                    if (apply_ambient_i && do_allow_merger) {
-                        if (P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
-                        else if (!(m_ambient > 0)) {do_allow_merger = 0;} /* still buried inside the outflow */
-                        else {
-                            Vec3<double> dv_amb; for (int kv = 0; kv < 3; kv++) {dv_amb[kv] = P[i].Vel[kv] - v_ambient[kv];}
-                            if (dv_amb.norm()*sqrt(All.cf_a2inv) > cs_ambient) {do_allow_merger = 0;}
-                            else if (fabs(log(DMAX(CellP[i].InternalEnergyPred, MIN_REAL_NUMBER)) - lnu_ambient) > SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST) {do_allow_merger = 0;}
+                        /* Retire a spawned cell only once it has actually joined the ambient medium, rather
+                           than as soon as its velocity relative to one neighbour drops below that neighbour's
+                           sound speed. The target must be normal gas, and the cell must be subsonic with
+                           respect to the ambient bulk flow AND thermally equilibrated with it. Subsonic alone
+                           is not enough: a contact discontinuity is in pressure equilibrium with no velocity
+                           jump, so outflow material sitting at the contact passes every kinematic test while
+                           remaining a distinct phase. The thermal test compares specific internal energy and
+                           not an entropic function, which is only a state function for a single-gamma ideal
+                           gas; here gamma varies with composition and temperature. */
+                        if (apply_ambient_i && do_allow_merger) {
+                            if (P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
+                            else if (!(m_ambient > 0)) {do_allow_merger = 0;} /* still buried inside the outflow */
+                            else {
+                                Vec3<double> dv_amb; for (int kv = 0; kv < 3; kv++) {dv_amb[kv] = P[i].Vel[kv] - v_ambient[kv];}
+                                if (dv_amb.norm()*sqrt(All.cf_a2inv) > cs_ambient) {do_allow_merger = 0;}
+                                else if (fabs(log(DMAX(CellP[i].InternalEnergyPred, MIN_REAL_NUMBER)) - lnu_ambient) > SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST) {do_allow_merger = 0;}
+                            }
                         }
-                    }
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-                    /* Retire Type-4 ejecta as a source so its own ambient test cannot be bypassed. */
-                    if (is_type4_spawned_ejecta(j) && apply_spawn_ambient_retirement(j)) {do_allow_merger = 0;}
+                        /* Retire Type-4 ejecta as a source so its own ambient test cannot be bypassed. */
+                        if (is_type4_spawned_ejecta(j) && apply_spawn_ambient_retirement(j)) {do_allow_merger = 0;}
 #endif
 #endif
 #ifdef BUILD_SPAWN_KINETIC_RETIREMENT
-                    /* Do not retire a spawned cell into a target if that would convert the majority of the
-                       energy involved from kinetic into heat, which cooling then radiates: such a merge is
-                       an artificial unresolved shock, and vetoing it lets the solver follow the shock.
-                       Deliberately confined to spawned cells. De-refinement elsewhere is a resolution
-                       policy, and applying a kinematic veto to it would suppress de-refinement wherever
-                       these feedback modules happen to be compiled in. */
-                    if (do_allow_merger && P[j].Type == 0 && P[j].Mass > 0) {
-                        bool check_kinetic = apply_spawn_kinetic_retirement(i);
+                        /* Do not retire a spawned cell into a target if that would convert the majority of the
+                           energy involved from kinetic into heat, which cooling then radiates: such a merge is
+                           an artificial unresolved shock, and vetoing it lets the solver follow the shock.
+                           Deliberately confined to spawned cells. De-refinement elsewhere is a resolution
+                           policy, and applying a kinematic veto to it would suppress de-refinement wherever
+                           these feedback modules happen to be compiled in. */
+                        if (do_allow_merger && P[j].Type == 0 && P[j].Mass > 0) {
+                            bool check_kinetic = apply_spawn_kinetic_retirement(i);
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-                        check_kinetic = check_kinetic || (is_type4_spawned_ejecta(j) && apply_spawn_kinetic_retirement(j));
+                            check_kinetic = check_kinetic || (is_type4_spawned_ejecta(j) && apply_spawn_kinetic_retirement(j));
 #endif
-                        if (check_kinetic && merge_kinetic_dissipation_fraction(i,j) > MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION) {do_allow_merger = 0;}
-                    }
+                            if (check_kinetic && merge_kinetic_dissipation_fraction(i,j) > MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION) {do_allow_merger = 0;}
+                        }
 #endif
 #endif
 #if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
-                    if (do_allow_merger && (P[i].Type==0)) { /* no merger across an excised hole: the merged cell would sit at the pair's centre of mass */
-                        Vec3<double> dp_ij = P[i].Pos - P[j].Pos; nearest_xyz(dp_ij);
-                        if (gr_pair_crosses_excised_hole(P[i].Pos, P[i].KernelRadius, dp_ij, P[j].KernelRadius)) {do_allow_merger = 0;}
-                    }
+                        if (do_allow_merger && (P[i].Type==0)) { /* no merger across an excised hole: the merged cell would sit at the pair's centre of mass */
+                            Vec3<double> dp_ij = P[i].Pos - P[j].Pos; nearest_xyz(dp_ij);
+                            if (gr_pair_crosses_excised_hole(P[i].Pos, P[i].KernelRadius, dp_ij, P[j].KernelRadius)) {do_allow_merger = 0;}
+                        }
 #endif
-                    if ((j<0)||(j==i)||(P[j].Type!=P[i].Type)||(P[j].Mass<=0)||(Ptmp[j].flag!=0)||(m_eff>=threshold_val)) {do_allow_merger=0;}
+                        if ((j<0)||(j==i)||(P[j].Type!=P[i].Type)||(P[j].Mass<=0)||(ms_flag_of(j)!=0)||(m_eff>=threshold_val)) {do_allow_merger=0;}
 #ifdef GALSF_RESOLVEDISM_RECORDS
-                    if ((j>=0) && (P[j].Type==4) && (P[j].StarIdx>0)) {do_allow_merger=0;} /* nor the target of a merger */
+                        if ((j>=0) && (P[j].Type==4) && (P[j].StarIdx>0)) {do_allow_merger=0;} /* nor the target of a merger */
 #endif
 #ifdef HYDRO_MULTIFLUID
-                    if (do_allow_merger && !same_lagrangian_fluid_id(P[i].FluidType, P[j].FluidType)) {do_allow_merger = 0;}
+                        if (do_allow_merger && !same_lagrangian_fluid_id(P[i].FluidType, P[j].FluidType)) {do_allow_merger = 0;}
 #endif
 #if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
-                    if (do_allow_merger && (P[i].Type == 0) && (CellP[i].CompositionType != CellP[j].CompositionType)) {do_allow_merger = 0;} /* never merge two materials (gas into a solid, iron into rock) */
+                        if (do_allow_merger && (P[i].Type == 0) && (CellP[i].CompositionType != CellP[j].CompositionType)) {do_allow_merger = 0;} /* never merge two materials (gas into a solid, iron into rock) */
 #endif
-                    if (do_allow_merger) {threshold_val=m_eff; target_for_merger=j;}
-                }
-                if (target_for_merger >= 0) {
-                    Vec3<MyDouble> pos_merged = merged_position(i, target_for_merger);
-                    box_wrap_position_to_primary_image(pos_merged);
-                    int lands_on_a_cell = 0; /* a cell already at that point lies within i's kernel, so in its neighbour list */
-                    for (int64_t nn = nl_start; nn < nl_end && !lands_on_a_cell; nn++) {
-                        int k = gnl_neighbors[nn];
-                        if ((k < 0) || (k >= local_count) || (k == i) || (k == target_for_merger) || !(P[k].Mass > 0)) continue;
-                        Vec3<double> dk = P[k].Pos - pos_merged; nearest_xyz(dk,-1);
-                        if (dk.norm_sq() == 0) {lands_on_a_cell = 1;}
+                        if (do_allow_merger) {threshold_val=m_eff; target_for_merger=j;}
                     }
-                    if (lands_on_a_cell) {continue;}
-                    if (!merged_positions_this_pass.insert({(double)pos_merged[0], (double)pos_merged[1], (double)pos_merged[2]}).second) {continue;}
-                    Ptmp[i].flag = 1; Ptmp[target_for_merger].flag = 3; Ptmp[i].target_index = target_for_merger;
-                    ms_flagged.push_back(i);
-#ifdef GENERAL_RELATIVITY
-                    if (P[i].Type == 0) {
-                        /* the share w of the volume of i that its target inherits, to lowest order the partition of unity at x_i without i:
-                           w = W(x_i - x_j, h_i) / sum_{k != i} W(x_i - x_k, h_i) over the gas neighbours of i, including those on other tasks,
-                           with the target at the merged position (the centre of mass, |x_i - x_new| = |x_i - x_j| m_j/(m_i + m_j)) */
-                        double hinv, hinv3, hinv4, wsum = 0, wtar = 0; kernel_hinv(h_src, &hinv, &hinv3, &hinv4);
-                        for (int64_t nw = nl_start; nw < nl_end; nw++) {
-                            int k_w = gnl_neighbors[nw];
-                            if ((k_w < 0) || (k_w == i) || (P[k_w].Type != 0) || (P[k_w].Mass <= 0)) {continue;}
-                            Vec3<double> dp_w = P[i].Pos - P[k_w].Pos; nearest_xyz(dp_w);
-                            double r_w = dp_w.norm(), wk = 0, dwk = 0;
-                            if (k_w == target_for_merger) {r_w *= P[k_w].Mass/(P[i].Mass + P[k_w].Mass);}
-                            if (r_w >= h_src) {continue;}
-                            kernel_main(r_w*hinv, hinv3, hinv4, &wk, &dwk, -1);
-                            wsum += wk; if (k_w == target_for_merger) {wtar = wk;}
+                    if (target_for_merger >= 0) {
+                        Vec3<MyDouble> pos_merged = merged_position(i, target_for_merger);
+                        box_wrap_position_to_primary_image(pos_merged);
+                        int lands_on_a_cell = 0; /* a cell already at that point lies within i's kernel, so in its neighbour list */
+                        for (int64_t nn = nl_start; nn < nl_end && !lands_on_a_cell; nn++) {
+                            int k = gnl_neighbors[nn];
+                            if ((k < 0) || (k >= local_count) || (k == i) || (k == target_for_merger) || !(P[k].Mass > 0)) continue;
+                            Vec3<double> dk = P[k].Pos - pos_merged; nearest_xyz(dk,-1);
+                            if (dk.norm_sq() == 0) {lands_on_a_cell = 1;}
                         }
-                        if (wsum > 0) {Ptmp[i].target_share = wtar/wsum;}
-                    }
+                        if (lands_on_a_cell) {continue;}
+                        if (!merged_positions_this_pass.insert({(double)pos_merged[0], (double)pos_merged[1], (double)pos_merged[2]}).second) {continue;}
+                        auto &fi = ms_flags[i];
+                        fi.flag = 1; fi.target_index = target_for_merger;
+                        ms_flags[target_for_merger].flag = 3;
+                        ms_flagged.push_back(i);
+                        if (out_gas_merge_pos && P[i].Type == 0) {
+                            out_gas_merge_pos->push_back((double)pos_merged[0]);
+                            out_gas_merge_pos->push_back((double)pos_merged[1]);
+                            out_gas_merge_pos->push_back((double)pos_merged[2]);
+                        } else if (out_star_merge_pos && P[i].Type == 4) {
+                            out_star_merge_pos->push_back((double)pos_merged[0]);
+                            out_star_merge_pos->push_back((double)pos_merged[1]);
+                            out_star_merge_pos->push_back((double)pos_merged[2]);
+                        }
+#ifdef GENERAL_RELATIVITY
+                        if (P[i].Type == 0) {
+                            /* the share w of the volume of i that its target inherits, to lowest order the partition of unity at x_i without i:
+                               w = W(x_i - x_j, h_i) / sum_{k != i} W(x_i - x_k, h_i) over the gas neighbours of i, including those on other tasks,
+                               with the target at the merged position (the centre of mass, |x_i - x_new| = |x_i - x_j| m_j/(m_i + m_j)) */
+                            double hinv, hinv3, hinv4, wsum = 0, wtar = 0; kernel_hinv(h_src, &hinv, &hinv3, &hinv4);
+                            for (int64_t nw = nl_start; nw < nl_end; nw++) {
+                                int k_w = gnl_neighbors[nw];
+                                if ((k_w < 0) || (k_w == i) || (P[k_w].Type != 0) || (P[k_w].Mass <= 0)) {continue;}
+                                Vec3<double> dp_w = P[i].Pos - P[k_w].Pos; nearest_xyz(dp_w);
+                                double r_w = dp_w.norm(), wk = 0, dwk = 0;
+                                if (k_w == target_for_merger) {r_w *= P[k_w].Mass/(P[i].Mass + P[k_w].Mass);}
+                                if (r_w >= h_src) {continue;}
+                                kernel_main(r_w*hinv, hinv3, hinv4, &wk, &dwk, -1);
+                                wsum += wk; if (k_w == target_for_merger) {wtar = wk;}
+                            }
+                            if (wsum > 0) {ms_flags[i].target_share = wtar/wsum;}
+                        }
 #endif
-                    ms_split_nearest_distance.push_back(0); /* kept aligned with ms_flagged; read only for splits */
+                        ms_split_nearest_distance.push_back(0); /* kept aligned with ms_flagged; read only for splits */
+                    }
+                }
+                else if (ms_src_kind[aa] == 2) {
+                    /* a cell without a valid density has no volume to divide: it is not split on this step */
+                    if ((P[i].Type == 0) && !((CellP[i].Density > 0) && isfinite(CellP[i].Density))) {continue;}
+                    /* The daughters are placed within a fraction of the distance to the nearest neighbour, so that
+                       distance is taken over every neighbour in the list, including ones that are themselves about to
+                       split or merge. It is recorded now, before any cell is moved by the merges and splits applied
+                       below. With no neighbour at all, or one at exactly the same position, the cell is not split
+                       on this step. */
+                    threshold_val = MAX_REAL_NUMBER;
+                    for (int64_t nn = nl_start; nn < nl_end; nn++) {
+                        j = gnl_neighbors[nn];
+                        if ((j < 0) || (j >= local_count) || (j == i) || (P[j].Type != P[i].Type) || !(P[j].Mass > 0)) continue;
+                        Vec3<double> dp = P[i].Pos - P[j].Pos;
+                        nearest_xyz(dp);
+                        double r2 = dp.norm_sq();
+                        if (r2 < threshold_val) {threshold_val = r2;}
+                    }
+                    if ((threshold_val < MAX_REAL_NUMBER) && (threshold_val > 0)) {
+                        ms_flags[i].flag = 2;
+                        ms_flagged.push_back(i);
+                        ms_split_nearest_distance.push_back(sqrt(threshold_val));
+                    }
                 }
             }
-            else if (ms_src_kind[aa] == 2) {
-                /* a cell without a valid density has no volume to divide: it is not split on this step */
-                if ((P[i].Type == 0) && !((CellP[i].Density > 0) && isfinite(CellP[i].Density))) {continue;}
-                /* The daughters are placed within a fraction of the distance to the nearest neighbour, so that
-                   distance is taken over every neighbour in the list, including ones that are themselves about to
-                   split or merge. It is recorded now, before any cell is moved by the merges and splits applied
-                   below. With no neighbour at all, or one at exactly the same position, the cell is not split
-                   on this step. */
-                threshold_val = MAX_REAL_NUMBER;
-                for (int64_t nn = nl_start; nn < nl_end; nn++) {
-                    j = gnl_neighbors[nn];
-                    if ((j < 0) || (j >= local_count) || (j == i) || (P[j].Type != P[i].Type) || !(P[j].Mass > 0)) continue;
-                    Vec3<double> dp = P[i].Pos - P[j].Pos;
-                    nearest_xyz(dp);
-                    double r2 = dp.norm_sq();
-                    if (r2 < threshold_val) {threshold_val = r2;}
-                }
-                if ((threshold_val < MAX_REAL_NUMBER) && (threshold_val > 0)) {
-                    Ptmp[i].flag = 2;
-                    ms_flagged.push_back(i);
-                    ms_split_nearest_distance.push_back(sqrt(threshold_val));
-                }
-            }
-        }
+        };
 
         if (num_src > 0) {
-            gpu_ngb_list_free(&gnl);
+            int num_all = local_count + ghost_get_num_ghosts();
+            if (num_all <= 0) num_all = NumPart;
+            gpu_particles_arena_acquire(num_all, P, CellP);
+            struct particle_data *P_gpu = gpu_particles_arena_P();
+
+            std::vector<int> gas_src_idx, star_src_idx;
+            std::vector<double> gas_src_radii, star_src_radii;
+            std::vector<int> src_sub_slot((size_t)num_src, -1);
+            std::vector<unsigned char> src_is_gas((size_t)num_src, 0);
+            for (int aa = 0; aa < num_src; aa++) {
+                if (P[ms_src_idx[aa]].Type == 0) {
+                    src_is_gas[aa] = 1;
+                    src_sub_slot[aa] = (int)gas_src_idx.size();
+                    gas_src_idx.push_back(ms_src_idx[aa]);
+                    gas_src_radii.push_back(ms_src_radii[aa]);
+                } else {
+                    src_sub_slot[aa] = (int)star_src_idx.size();
+                    star_src_idx.push_back(ms_src_idx[aa]);
+                    star_src_radii.push_back(ms_src_radii[aa]);
+                }
+            }
+
+            gpu_spatial_index_t *sidx = gpu_step_sidx_ptr();
+            const bool can_reuse_gas_sidx = (sidx != NULL && sidx->owned.valid
+                                             && sidx->cache_tbm == (1 << 0)
+                                             && sidx->cache_radius_policy == MODE_B_RADIUS_DEFAULT);
+            bool need_combined_query = !(can_reuse_gas_sidx && !gas_src_idx.empty());
+
+            if (!need_combined_query) {
+                gpu_neighbor_list_t gnl_gas = {};
+                std::vector<int> gnl_gas_neighbors_host;
+                std::vector<int64_t> gnl_gas_offsets_host;
+                gpu_ngb_list_build(P_gpu, num_all,
+                                   gas_src_idx.data(), (int)gas_src_idx.size(),
+                                   NGB_SEARCH_ONEWAY, (1 << 0),
+                                   &gnl_gas, sidx, 1.0, gas_src_radii.data(), NULL, "msplit",
+                                   1.0, MODE_B_RADIUS_DEFAULT);
+                if (gnl_gas.offsets != NULL) {
+                    gnl_gas_offsets_host.assign(gnl_gas.offsets, gnl_gas.offsets + gas_src_idx.size() + 1);
+                } else {
+                    gnl_gas_offsets_host.assign(gas_src_idx.size() + 1, 0);
+                }
+                if (gnl_gas.total_pairs > 0 && gnl_gas.neighbors != NULL) {
+                    gnl_gas_neighbors_host.resize((size_t)gnl_gas.total_pairs);
+                    gpu_ngb_copy_neighbors_to_host(&gnl_gas, gnl_gas_neighbors_host.data());
+                }
+                gpu_ngb_list_free(&gnl_gas);
+
+                std::vector<int> gnl_star_neighbors_host;
+                std::vector<int64_t> gnl_star_offsets_host;
+                if (!star_src_idx.empty() && gizmo_controlled_stop_local_reason() == NULL) {
+                    /* Release gas SIDX before building temporary star-only SIDX so HBM never holds two indexes. */
+                    gpu_step_sidx_invalidate_full();
+                    gpu_neighbor_list_t gnl_star = {};
+                    gpu_ngb_list_build(P_gpu, num_all,
+                                       star_src_idx.data(), (int)star_src_idx.size(),
+                                       NGB_SEARCH_ONEWAY, (1 << 4),
+                                       &gnl_star, NULL, 1.0, star_src_radii.data(), NULL, "msplit_star",
+                                       1.0, MODE_B_RADIUS_DEFAULT);
+                    if (gnl_star.offsets != NULL) {
+                        gnl_star_offsets_host.assign(gnl_star.offsets, gnl_star.offsets + star_src_idx.size() + 1);
+                    } else {
+                        gnl_star_offsets_host.assign(star_src_idx.size() + 1, 0);
+                    }
+                    if (gnl_star.total_pairs > 0 && gnl_star.neighbors != NULL) {
+                        gnl_star_neighbors_host.resize((size_t)gnl_star.total_pairs);
+                        gpu_ngb_copy_neighbors_to_host(&gnl_star, gnl_star_neighbors_host.data());
+                    }
+                    gpu_ngb_list_free(&gnl_star);
+                } else if (!star_src_idx.empty()) {
+                    gnl_star_offsets_host.assign(star_src_idx.size() + 1, 0);
+                }
+
+                if (gizmo_controlled_stop_local_reason() == NULL) {
+                    const int *gas_nb = gnl_gas_neighbors_host.empty() ? NULL : gnl_gas_neighbors_host.data();
+                    const int *star_nb = gnl_star_neighbors_host.empty() ? NULL : gnl_star_neighbors_host.data();
+                    std::vector<double> gas_merge_pos;
+                    std::vector<double> star_merge_pos;
+                    run_arbitration([&](int aa, const int *&nb, int64_t &start, int64_t &end) {
+                        const int slot = src_sub_slot[aa];
+                        if (src_is_gas[aa]) {
+                            nb = gas_nb;
+                            start = gnl_gas_offsets_host[slot];
+                            end = gnl_gas_offsets_host[slot + 1];
+                        } else {
+                            nb = star_nb;
+                            start = gnl_star_offsets_host[slot];
+                            end = gnl_star_offsets_host[slot + 1];
+                        }
+                    }, &gas_merge_pos, &star_merge_pos);
+
+#if defined(GALSF)
+                    /* Preserve exact cross-type lands_on_a_cell safeguard for BOTH accepted gas merges
+                     * (against Type-4 stars) AND accepted star merges (against Type-0 gas cells). */
+                    if (!gas_merge_pos.empty()) {
+                        int any_star_overlap = 1;
+                        const int checked_on_gpu = gizmo_gpu_check_positions_overlap_type(
+                            gas_merge_pos.data(), (int)(gas_merge_pos.size() / 3), local_count, 4, &any_star_overlap);
+                        if (!checked_on_gpu || any_star_overlap) {
+                            need_combined_query = true;
+                        }
+                    }
+                    if (!need_combined_query && !star_merge_pos.empty()) {
+                        int any_gas_overlap = 1;
+                        const int checked_on_gpu = gizmo_gpu_check_positions_overlap_type(
+                            star_merge_pos.data(), (int)(star_merge_pos.size() / 3), local_count, 0, &any_gas_overlap);
+                        if (!checked_on_gpu || any_gas_overlap) {
+                            need_combined_query = true;
+                        }
+                    }
+#endif
+                }
+            }
+
+            if (need_combined_query) {
+                /* Discard unverified split-pass flags unconditionally before fallback (or stop exit). */
+                ms_flags.clear();
+                ms_flagged.clear();
+                ms_split_nearest_distance.clear();
+            }
+            if (need_combined_query && gizmo_controlled_stop_local_reason() == NULL) {
+                /* Release kept gas SIDX before building a temporary uncached index (peak HBM bound). */
+                gpu_step_sidx_invalidate_full();
+                gpu_neighbor_list_t gnl = {};
+                std::vector<int> gnl_neighbors_host;
+                gpu_ngb_list_build(P_gpu, num_all,
+                                   ms_src_idx.data(), num_src,
+                                   NGB_SEARCH_ONEWAY, merge_split_types_mask,
+                                   &gnl, NULL, 1.0, ms_src_radii.data(), NULL, "msplit",
+                                   1.0, MODE_B_RADIUS_DEFAULT);
+                /* gnl.neighbors is DEVICE_SPACE; host loop below indexes it. */
+                if (gnl.total_pairs > 0 && gnl.neighbors != NULL) {
+                    gnl_neighbors_host.resize((size_t)gnl.total_pairs);
+                    gpu_ngb_copy_neighbors_to_host(&gnl, gnl_neighbors_host.data());
+                }
+                if (gnl.offsets != NULL && gizmo_controlled_stop_local_reason() == NULL) {
+                    const int *gnl_neighbors = gnl_neighbors_host.empty() ? NULL : gnl_neighbors_host.data();
+                    run_arbitration([&](int aa, const int *&nb, int64_t &start, int64_t &end) {
+                        nb = gnl_neighbors;
+                        start = gnl.offsets[aa];
+                        end = gnl.offsets[aa + 1];
+                    }, NULL, NULL);
+                }
+                gpu_ngb_list_free(&gnl);
+            }
             gpu_particles_arena_invalidate();
         }
     }
@@ -809,15 +776,18 @@ void merge_and_split_particles(void)
     int failed_splits = 0; /* record failed splits to output warning message */
     for (size_t aa_apply = 0; aa_apply < ms_flagged.size(); aa_apply++) {
         i = ms_flagged[aa_apply];
-        if (Ptmp[i].flag == 1) { // merge this particle
-            const int j_merge = Ptmp[i].target_index;
-            int did_merge = merge_particles_ij(i, j_merge, Ptmp[i].target_share);
+        auto it_f = ms_flags.find(i);
+        if (it_f == ms_flags.end()) {continue;}
+        const auto &fi = it_f->second;
+        if (fi.flag == 1) { // merge this particle
+            const int j_merge = fi.target_index;
+            int did_merge = merge_particles_ij(i, j_merge, fi.target_share);
             /* Even a rejected merge can normalize a nonpositive mass to zero. */
             note_shadow_change(i);
             note_shadow_change(j_merge);
             if(did_merge == 1) {n_particles_merged++;}
         }
-        if (Ptmp[i].flag == 2) {
+        if (fi.flag == 2) {
             int did_split = split_particle_i(i, n_particles_split, ms_split_nearest_distance[aa_apply]);
             if(did_split == 1) {note_shadow_change(i); n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
         }
@@ -835,7 +805,6 @@ void merge_and_split_particles(void)
         host_walk_shadow_update_or_grow_indices(shadow_touched.data(), (int)shadow_touched.size(),
                                                 NumPart + n_particles_split);
     }
-    if(Ptmp) {myfree(Ptmp);}
     gizmo_exit_bad_stop_if_requested("merge_and_split:boxwrap");
     
     {
@@ -3139,22 +3108,7 @@ int evaluate_starstar_merger_for_starcluster_eligibility(int i)
 /* subroutine to check if too little time has passed since the last merge-split, in which case we won't allow it again */
 int check_if_sufficient_mergesplit_time_has_passed(int i)
 {
-    double N_timesteps_fac = 300.; // require > N timesteps before next merge/split, default was 100, but can be more aggressive - something between 10-100 works well in practice [definitely shorter than 10 can cause problems]
-#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 2) || defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
-    N_timesteps_fac = 30.;
-#endif
-    if(P[i].Time_Of_Last_MergeSplit <= All.TimeBegin) /* spread initial timing out over a broader range so it doesn't all happen at once after the startup: one fixed delay per element, drawn from its identity alone so it is the same at every check */
-    {
-        static constexpr uint64_t STARTUP_DELAY_RNG_SALT = gizmo_loop_rng_salt("initial_merge_split_delay");
-        N_timesteps_fac *= 10. * gizmo_gpu_rand_double(gizmo_rng_particle_identity_key(P[i]), gizmo_rng_event_counter(STARTUP_DELAY_RNG_SALT, 0, 0));
-    }
-    double dtime_code = All.Time - P[i].Time_Of_Last_MergeSplit; // time [in code units] since last merge/split
-    double dt_incodescale = (get_particle_timestep_in_physical(i, P) * All.cf_hubble_a) * All.cf_atime; // timestep converted appropriately to code units [physical if non-comoving, else scale factor]
-    if(dtime_code < N_timesteps_fac*dt_incodescale) {return 0;} // not enough time passed, prohibit
-#if !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-    if(All.ComovingIntegrationOn) {if(dtime_code < 1.e-8) {return 0;}} // also enforce an absolute time limit (don't use for nuclear zooms since absolute timesteps can become arbitrarily short
-#endif
-    return 1; // otherwise, if no check so far to reject, allow this merge/split
+    return check_if_sufficient_mergesplit_time_has_passed_core(i, P);
 }
 #endif
 

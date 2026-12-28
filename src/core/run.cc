@@ -1232,10 +1232,10 @@ static void poll_cooling_stop_and_charge([[maybe_unused]] bool after_cooling = f
         gizmo_stop_poll_local_drains();
     } else {
         gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");
-    }
 #ifdef COOLING
-    cooling_scoped_finish_scatter();
+        cooling_scoped_finish_scatter();
 #endif
+    }
     const double t2 = time_poll ? MPI_Wtime() : 0.0;
     OTH_SPLIT_FINISH();
     if(time_poll) {

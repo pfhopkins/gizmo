@@ -36,6 +36,8 @@
 #include <stdint.h>
 #include <cfloat>
 #include <climits>
+#include <algorithm>
+#include <array>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -53,6 +55,7 @@
 #endif
 #include "../core/timestep_functions.h"
 #undef GIZMO_TIMESTEP_WAKE_DEVICE
+#include "../mesh/merge_split_functions.h"
 #if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)
 #define GIZMO_DISTRIBUTED_IMF_WITH_NATIVE_DRIFT
 #define GIZMO_DISTRIBUTED_IMF_DEVICE_TU
@@ -3944,109 +3947,220 @@ int gizmo_gpu_do_box_wrapping(void)
 #endif
 }
 
-struct MergeSplitActiveBins {
-    unsigned char active[TIMEBINS];
+struct MergeSplitOverlapBatch {
+    double p[64][3];
+    int n;
 };
 
-int gizmo_gpu_merge_split_has_any_candidate(int *out_has_cand)
+int gizmo_gpu_merge_split_collect_candidates(int **out_cands, int *out_n_cands)
 {
-    if(!out_has_cand) {return 0;}
+    if(!out_cands || !out_n_cands) {return 0;}
+    *out_cands = NULL;
+    *out_n_cands = 0;
 #ifdef PREVENT_PARTICLE_MERGE_SPLIT
-    *out_has_cand = 0;
     return 1;
-#elif !defined(PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT) && \
-      !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && \
-      !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
-    if(NumPart <= 0) {*out_has_cand = 0; return 1;}
+#else
+    if(NumPart <= 0) {return 1;}
     if(!P || (N_gas > 0 && !CellP)) {return 0;}
     if(gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()) {return 0;}
-    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, NumPart)) {return 0;}
-
-    MergeSplitActiveBins ab = {};
-    int any_active_bin = 0;
-    for(int b = 0; b < TIMEBINS; b++) {
-        ab.active[b] = TimeBinActive[b] ? 1u : 0u;
-        if(ab.active[b]) {any_active_bin = 1;}
-    }
-    if(!any_active_bin) {*out_has_cand = 0; return 1;}
+    if(!(bin_membership_valid && bin_links_dirty) || !membership_current()) {return 0;}
+    const int count = bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];
+    if(count <= 0) {return 1;}
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, count)) {return 0;}
+    if(!bin_rebuild_ids.reserve(count, "ms_active_gather")) {return 0;}
+    const size_t cand_bytes = size_t(count) * sizeof(int);
+    if(!gizmo_device_has_room(cand_bytes, 0.5)) {return 0;}
+    int *d_cands = static_cast<int *>(gizmo_gpu_alloc_device(cand_bytes, "ms_cand_ids"));
+    if(!d_cands) {return 0;}
 
     const Kokkos::DefaultExecutionSpace exec;
-    const struct particle_data *kp = P;
+    struct particle_data *kp = P;
     const struct gas_cell_data *kc = CellP;
     const int n_gas_loc = N_gas;
-    const double min_mass = All.MinMassForParticleMerger;
-    const double max_mass = All.MaxMassForParticleSplit;
-#ifdef SINK_WIND_SPAWN
-    const MyIDType spawn_id = All.SpawnedWindCellID;
-#endif
-    int has_cand = 0;
+    const int num_part_loc = NumPart;
+    int n_cand = 0;
     bool ok = false;
     bool launched = false;
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
         launched = true;
-        Kokkos::parallel_reduce("gpu_merge_split_cand_scan", Kokkos::RangePolicy<>(exec, 0, NumPart),
-            KOKKOS_LAMBDA(const int i, int &lmax) {
-                const int tb = kp[i].TimeBin;
-                if(tb < 0 || tb >= TIMEBINS || !ab.active[tb]) {return;}
-                const double m = kp[i].Mass;
-                if(m <= 0) {return;}
-                const int type = kp[i].Type;
-#if defined(GALSF)
-                if(type != 0 && type != 4) {return;}
-#else
-                if(type != 0) {return;}
-#endif
-                if(kp[i].KernelRadius <= 0) {return;}
-                if(type == 0 && i < n_gas_loc && kc != NULL && kc[i].recent_refinement_flag == 1) {return;}
-                int cand = 0;
-#if !defined(PREVENT_PARTICLE_MERGE) && !defined(GRAIN_RDI_TESTPROBLEM)
-#ifdef GALSF_RESOLVEDISM_RECORDS
-                const int star_no_merge = (type == 4 && kp[i].StarIdx > 0) ? 1 : 0;
-#else
-                const int star_no_merge = 0;
-#endif
-                if(!star_no_merge) {
-#ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
-                    if(type == 4) {cand = 1;}
-                    else
-#endif
-                    {
-#ifdef SINK_WIND_SPAWN
-                        if(type == 0 && kp[i].ID == spawn_id) {cand = 1;}
-#endif
-                        if(type > 0) {
-                            if(!(m > 0.5 * min_mass) && (m <= min_mass)) {cand = 1;}
-                        } else {
-                            if(m <= min_mass) {cand = 1;}
-                        }
-                    }
-                }
-#endif
-                if(type == 0 && m >= max_mass) {cand = 1;}
-                if(cand && lmax < 1) {lmax = 1;}
-            }, Kokkos::Max<int>(has_cand));
-        if(!gizmo_gpu_check_last_error("gpu_merge_split_cand_scan", NumPart, 0)) {
+        gather_bin_members(bin_ranges(bin_sizes, TimeBinActive), count, bin_rebuild_ids.ids);
+        const int *active_ids = bin_rebuild_ids.ids;
+        Kokkos::parallel_scan("gpu_merge_split_collect_cands", Kokkos::RangePolicy<>(exec, 0, count),
+            KOKKOS_LAMBDA(const int k, int &running_pos, const bool final_pass) {
+                const int ip = active_ids[k];
+                const int take = (ip >= 0 && ip < num_part_loc)
+                                 ? merge_split_candidate_eligible_core(ip, kp, kc, n_gas_loc)
+                                 : 0;
+                if(final_pass && take) {d_cands[running_pos] = ip;}
+                running_pos += take;
+            }, n_cand);
+        exec.fence("gpu_merge_split_collect_cands");
+        if(!gizmo_gpu_check_last_error("gpu_merge_split_collect_cands", count, 0)
+           && n_cand >= 0 && n_cand <= count) {
             ok = true;
         }
     } catch(const std::exception &) {
         try {
-            exec.fence("gpu_merge_split_cand_scan_err");
+            exec.fence("gpu_merge_split_collect_cands_err");
         } catch(const std::exception &) {
             if(launched) {
                 gizmo_fatal_hard_exit_reviewed(90001014,
-                    "gizmo_gpu_merge_split_has_any_candidate: recovery fence failed with reads in flight",
+                    "gizmo_gpu_merge_split_collect_candidates: recovery fence failed with reads in flight",
                     __FILE__, __LINE__, __FUNCTION__);
             }
         }
         ok = false;
     }
-    if(!ok) {return 0;}
-    *out_has_cand = (has_cand > 0) ? 1 : 0;
-    return 1;
-#else
-    return 0;
+    if(ok && n_cand > 0) {
+        int *h_cands = static_cast<int *>(malloc(size_t(n_cand) * sizeof(int)));
+        if(!h_cands) {
+            ok = false;
+        } else if(!gizmo_gpu_copy_from_device_staged(h_cands, d_cands, size_t(n_cand) * sizeof(int))) {
+            free(h_cands);
+            ok = false;
+        } else {
+            *out_cands = h_cands;
+            *out_n_cands = n_cand;
+        }
+    }
+    gizmo_gpu_free_device(d_cands);
+    return ok ? 1 : 0;
 #endif
+}
+
+int gizmo_gpu_check_positions_overlap_type(const double *pos_xyz, int n_pos, int local_count,
+                                           int target_type, int *out_any_overlap)
+{
+    if(!out_any_overlap) {return 0;}
+    if(n_pos <= 0 || local_count <= 0) {*out_any_overlap = 0; return 1;}
+    if(!pos_xyz || !P) {return 0;}
+    if(gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()) {return 0;}
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, local_count)) {return 0;}
+
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct particle_data *kp = P;
+    const integertime ti_now = All.Ti_Current;
+    int any_hit = 0;
+    bool ok = false;
+    bool launched = false;
+
+    if(n_pos <= 64) {
+        MergeSplitOverlapBatch batch = {};
+        batch.n = n_pos;
+        for(int m = 0; m < n_pos; m++) {
+            batch.p[m][0] = pos_xyz[3 * m + 0];
+            batch.p[m][1] = pos_xyz[3 * m + 1];
+            batch.p[m][2] = pos_xyz[3 * m + 2];
+        }
+        try {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            launched = true;
+            Kokkos::parallel_reduce("gpu_ms_overlap_type", Kokkos::RangePolicy<>(exec, 0, local_count),
+                KOKKOS_LAMBDA(const int k, int &lmax) {
+                    if(lmax > 0) {return;}
+                    if(kp[k].Type != target_type || !(kp[k].Mass > 0)) {return;}
+                    if(kp[k].Ti_current != ti_now) {lmax = 1; return;}
+                    const Vec3<MyDouble> pos_k = kp[k].Pos;
+                    for(int m = 0; m < batch.n; m++) {
+                        Vec3<double> dk = { (double)pos_k[0] - batch.p[m][0],
+                                            (double)pos_k[1] - batch.p[m][1],
+                                            (double)pos_k[2] - batch.p[m][2] };
+                        nearest_xyz(dk, -1);
+                        if(dk.norm_sq() == 0) {lmax = 1; return;}
+                    }
+                }, Kokkos::Max<int>(any_hit));
+            if(!gizmo_gpu_check_last_error("gpu_ms_overlap_type", local_count, 0)) {
+                ok = true;
+            }
+        } catch(const std::exception &) {
+            try {
+                exec.fence("gpu_ms_overlap_type_err");
+            } catch(const std::exception &) {
+                if(launched) {
+                    gizmo_fatal_hard_exit_reviewed(90001016,
+                        "gizmo_gpu_check_positions_overlap_type: recovery fence failed with reads in flight",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
+            ok = false;
+        }
+    } else {
+#if defined(BOX_SHEARING)
+        return 0; /* shearing periodic images use combined fallback when n_pos > 64 */
+#else
+        /* Single-pass O(N_local * log(n_pos)) check for large merge batches: sort primary-box
+         * canonicalized coordinates on host, upload once, and binary-search on device (1 launch, 1 fence). */
+        std::vector<std::array<double, 3>> sorted_pos;
+        sorted_pos.resize(static_cast<size_t>(n_pos));
+        for(int m = 0; m < n_pos; m++) {
+            for(int d = 0; d < 3; d++) {
+                const double v = pos_xyz[3 * m + d];
+                sorted_pos[size_t(m)][size_t(d)] = (v == 0.0) ? 0.0 : v;
+            }
+        }
+        std::sort(sorted_pos.begin(), sorted_pos.end());
+        const size_t pos_bytes = size_t(n_pos) * 3u * sizeof(double);
+        if(!gizmo_device_has_room(pos_bytes, 0.5)) {return 0;}
+        double *d_pos = static_cast<double *>(gizmo_gpu_alloc_device(pos_bytes, "ms_overlap_pos"));
+        if(!d_pos) {return 0;}
+        if(!gizmo_gpu_copy_to_device_staged(d_pos, sorted_pos.data(), pos_bytes)) {
+            gizmo_gpu_free_device(d_pos);
+            return 0;
+        }
+        try {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            launched = true;
+            const double *kpos = d_pos;
+            const int n_sorted = n_pos;
+            Kokkos::parallel_reduce("gpu_ms_overlap_type_bsearch", Kokkos::RangePolicy<>(exec, 0, local_count),
+                KOKKOS_LAMBDA(const int k, int &lmax) {
+                    if(lmax > 0) {return;}
+                    if(kp[k].Type != target_type || !(kp[k].Mass > 0)) {return;}
+                    if(kp[k].Ti_current != ti_now) {lmax = 1; return;}
+                    Vec3<MyDouble> pos_k = kp[k].Pos;
+                    box_wrap_position_to_primary_image(pos_k);
+                    const double qx = ((double)pos_k[0] == 0.0) ? 0.0 : (double)pos_k[0];
+                    const double qy = ((double)pos_k[1] == 0.0) ? 0.0 : (double)pos_k[1];
+                    const double qz = ((double)pos_k[2] == 0.0) ? 0.0 : (double)pos_k[2];
+                    int lo = 0, hi = n_sorted;
+                    while(lo < hi) {
+                        const int mid = lo + ((hi - lo) >> 1);
+                        const double mx = kpos[3 * mid + 0];
+                        const double my = kpos[3 * mid + 1];
+                        const double mz = kpos[3 * mid + 2];
+                        int cmp = 0;
+                        if(mx < qx) {cmp = -1;}
+                        else if(mx > qx) {cmp = 1;}
+                        else if(my < qy) {cmp = -1;}
+                        else if(my > qy) {cmp = 1;}
+                        else if(mz < qz) {cmp = -1;}
+                        else if(mz > qz) {cmp = 1;}
+                        if(cmp == 0) {lmax = 1; return;}
+                        if(cmp < 0) {lo = mid + 1;} else {hi = mid;}
+                    }
+                }, Kokkos::Max<int>(any_hit));
+            if(!gizmo_gpu_check_last_error("gpu_ms_overlap_type_bsearch", local_count, 0)) {
+                ok = true;
+            }
+        } catch(const std::exception &) {
+            try {
+                exec.fence("gpu_ms_overlap_type_bsearch_err");
+            } catch(const std::exception &) {
+                if(launched) {
+                    gizmo_fatal_hard_exit_reviewed(90001016,
+                        "gizmo_gpu_check_positions_overlap_type: recovery fence failed with reads in flight",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
+            ok = false;
+        }
+        gizmo_gpu_free_device(d_pos);
+#endif
+    }
+    if(!ok) {return 0;}
+    *out_any_overlap = any_hit;
+    return 1;
 }
 
 int gizmo_gpu_merge_split_max_star_softening(double *out_max_eps)

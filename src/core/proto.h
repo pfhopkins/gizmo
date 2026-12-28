@@ -939,7 +939,9 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
 int gpu_drift_check_device_error(const char *tag, int n);
 int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime time1);
 int gizmo_gpu_do_box_wrapping(void);
-int gizmo_gpu_merge_split_has_any_candidate(int *out_has_cand);
+int gizmo_gpu_merge_split_collect_candidates(int **out_cands, int *out_n_cands);
+int gizmo_gpu_check_positions_overlap_type(const double *pos_xyz, int n_pos, int local_count,
+                                           int target_type, int *out_any_overlap);
 int gizmo_gpu_merge_split_max_star_softening(double *out_max_eps);
 void gpu_drift_workspace_release(void);
 void gpu_force_update_release(void);
