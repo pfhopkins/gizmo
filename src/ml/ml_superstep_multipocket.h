@@ -3415,7 +3415,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             if(glob_s_act[s] < 32 || glob_s_act[s] > ML_CF_MAX_MEMBERS || glob_s_inact[s] > 0) {continue;}
             const int b_col = (glob_s_min_col[s] < TIMEBINS) ? glob_s_min_col[s] : glob_max_b;
             const int jmp   = b_col - glob_s_min_in[s];
-            if(jmp > best_jump) {best_jump = jmp; best_s = s;}
+            const bool better = (jmp > best_jump) ||
+                (best_s >= 0 && jmp == best_jump &&
+                 (glob_s_min_col[s] > glob_s_min_col[best_s] ||
+                  (glob_s_min_col[s] == glob_s_min_col[best_s] && glob_s_act[s] > glob_s_act[best_s])));
+            if(better) {best_jump = jmp; best_s = s;}
         }
         if(best_s < 0) {
             g_cf_disc_veto[2]++;
@@ -3440,7 +3444,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             int fs_ready_all = 0;
             MPI_Allreduce(&fs_ready_loc, &fs_ready_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             if(fs_ready_all) {
-                const double r_snap_lim = std::min(r_max_allowed * (1.0 - 1.0e-6), 1.35 * r_cut);
+                const double r_snap_lim = r_max_allowed * (1.0 - 1.0e-6);
                 int loc_fs[3] = {0, 0, 0}; /* [0]=n_fs_act_in_lim, [1]=n_overlap_rcut, [2]=n_act_in_rcut */
                 double loc_fs_rmax = 0.0;
                 for(int ka = 0; ka < n_act; ka++) {
@@ -3465,9 +3469,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 double glob_fs_rmax = 0.0;
                 MPI_Allreduce(loc_fs, glob_fs, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
                 MPI_Allreduce(&loc_fs_rmax, &glob_fs_rmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-                const int denom = std::max(glob_fs[2], (int)fs_cand.keys.size());
-                if(glob_fs[0] == (int)fs_cand.keys.size() && denom > 0 &&
-                   ((double)glob_fs[1] / (double)denom) >= 0.90 &&
+                /* Adopt an already-measured cohort when 100% of its members are active inside r_max_allowed
+                 * and either it matches the discovered sphere (>=90% symmetric) OR it cleanly encloses >=75%
+                 * of the discovered inner sphere (never shrinking a full core down to a smaller sub-core!). */
+                const int denom_sym = std::max(glob_fs[2], (int)fs_cand.keys.size());
+                const bool sym_match = (denom_sym > 0) && (((double)glob_fs[1] / (double)denom_sym) >= 0.90) &&
+                                       (glob_fs_rmax <= std::min(r_snap_lim, 1.35 * r_cut));
+                const bool superset_match = (glob_fs[2] > 0) && ((int)fs_cand.keys.size() >= glob_fs[2]) &&
+                                            (((double)glob_fs[1] / (double)glob_fs[2]) >= 0.75);
+                if(glob_fs[0] == (int)fs_cand.keys.size() && (sym_match || superset_match) &&
                    glob_fs_rmax <= r_snap_lim) {
                     use_armed_face_cohort = true;
                     fs_snap_keys          = &fs_cand.keys;
