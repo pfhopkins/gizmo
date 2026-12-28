@@ -51,28 +51,6 @@ bool collect_fences(const MlParticleKey *keys, size_t count, FindFenceFn find_fe
     return true;
 }
 
-bool valid_entry(const Window &window, const Entry &entry)
-{
-    const Instant start = entry.ticks.opening(), end = entry.ticks.closing();
-    if(start < window.ticks.opening() || !(start < window.ticks.closing()) ||
-       window.ticks.closing() < end || end < start || !detail::valid_locality(entry.kind, entry.local)) {
-        return false;
-    }
-    const bool point = start == end;
-    switch(entry.kind) {
-    case Kind::Face:
-        /* Allows finite transfers and applied points. A point must occur at or after the
-         * opening instant and before the closing instant of the window. */
-        return entry.interior != entry.exterior;
-    case Kind::InteriorSource:
-    case Kind::ExteriorSource:
-        return entry.mechanism != 0;
-    case Kind::Membership:
-        return point;
-    }
-    return false;
-}
-
 bool valid_channels(const Channel *channels, size_t width)
 {
     if(!channels || width == 0) {return false;}

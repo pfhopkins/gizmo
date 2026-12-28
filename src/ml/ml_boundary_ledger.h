@@ -139,6 +139,27 @@ KOKKOS_INLINE_FUNCTION bool valid_locality(Kind kind, Locality local)
 }
 } // namespace detail
 
+/* A staged entry must fit the agreed window and name the native endpoints of
+ * its operation. The producer separately authenticates ownership and payload. */
+KOKKOS_INLINE_FUNCTION bool valid_entry(const Window &window, const Entry &entry)
+{
+    const Instant start = entry.ticks.opening(), end = entry.ticks.closing();
+    if(start < window.ticks.opening() || !(start < window.ticks.closing()) ||
+       window.ticks.closing() < end || end < start || !detail::valid_locality(entry.kind, entry.local)) {
+        return false;
+    }
+    switch(entry.kind) {
+    case Kind::Face:
+        return !detail::same_key(entry.interior, entry.exterior);
+    case Kind::InteriorSource:
+    case Kind::ExteriorSource:
+        return entry.mechanism != 0;
+    case Kind::Membership:
+        return start == end;
+    }
+    return false;
+}
+
 /* Canonical contribution identity inside one transaction. */
 KOKKOS_INLINE_FUNCTION bool contribution_less(const Contribution &a, const Contribution &b)
 {
