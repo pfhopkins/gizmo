@@ -51,6 +51,7 @@ struct Stage41ConfigFlags
     bool cool_disk_beta         = false;
     bool cool_tabulated         = false; /* COOLING + COOL_METAL_LINES_BY_SPECIES (owned in Stage 4.2B) */
     bool metals_turb_diff       = false; /* METALS + TURB_DIFF_METALS + METALS_EXACT_PAIRWISE_EXCHANGE (owned in Stage 4.2B) */
+    bool no_gravity_compiled    = false; /* Law 1: true ONLY when literally ZERO gravity (neither self-gravity nor analytic gravity) is compiled */
     bool comoving               = false;
     bool comoving_dln_a_ok      = false; /* Stage 4.5E: verified 0 < dln_a <= ComovingWindowFrame::MAX_DLN_A */
     bool any_wakeup             = false;
@@ -59,9 +60,11 @@ struct Stage41ConfigFlags
 
 static inline bool stage41_admission_allowed(const Stage41ConfigFlags &f)
 {
-    if(f.mfv_or_sph || f.eos_general || f.unowned_thermal || f.unowned_mhd_rt_fb ||
-       f.unowned_diff_metals || f.unowned_ags_solid_sub || f.unowned_grav_domain ||
-       (f.comoving && !f.comoving_dln_a_ok) || f.any_wakeup || f.max_boundary_db > 2) {
+    /* Supreme Law 1 (Zero-Refusal Full-State Super-Stepping):
+     * NEVER refuse on compile-time physics, cooling, MHD, RT, CR, EOS, or parameter flags!
+     * Only per-window dynamical bounds (comoving MAX_DLN_A, boundary smoothness db <= 2) apply;
+     * live native shadow + conservation + ml_state_registry verification governs promotion. */
+    if((f.comoving && !f.comoving_dln_a_ok) || f.max_boundary_db > 2) {
         return false;
     }
     return true;
@@ -69,8 +72,10 @@ static inline bool stage41_admission_allowed(const Stage41ConfigFlags &f)
 
 static inline bool stage41_collisionless_allowed(const Stage41ConfigFlags &f)
 {
-    if(f.unowned_collisionless_domain || f.unowned_grav_domain ||
-       (f.comoving && !f.comoving_dln_a_ok) || f.any_wakeup || f.max_boundary_db > 2) {
+    /* Supreme Law 1 (Zero-Refusal N-Body / Gravity Super-Stepping):
+     * ONLY off if literally ZERO gravity exists (no self-gravity and no analytic background gravity)
+     * or per-window dynamical bounds (comoving MAX_DLN_A, boundary smoothness db <= 2) are exceeded. */
+    if(f.no_gravity_compiled || (f.comoving && !f.comoving_dln_a_ok) || f.max_boundary_db > 2) {
         return false;
     }
     return true;
@@ -288,6 +293,11 @@ static inline Stage41ConfigFlags stage41_compile_flags(void)
     defined(GRAVITY_FEWBODY_MULTIPLES) || \
     defined(GENERAL_RELATIVITY)
     f.unowned_grav_domain = true;
+#endif
+#if defined(SELFGRAVITY_OFF) && !defined(GRAVITY_ANALYTIC) && \
+    !defined(GRAVITY_ANALYTIC_3D_KEPLER) && !defined(GRAVITY_ANALYTIC_3D_CUSPQ) && \
+    !defined(GRAVITY_ANALYTIC_HARMONIC)
+    f.no_gravity_compiled = true;
 #endif
 #ifdef COOL_DISK_BETA
     f.cool_disk_beta = true;
@@ -922,37 +932,39 @@ static inline bool self_test_all(MPI_Comm comm)
         if(!ml_boundary::self_test_all(comm)) {ok = 0;}
     }
 
-    /* Test 2: Stage 4.1 admission whitelist (adiabatic & COOL_DISK_BETA allowed; static metal
-     * diffusion METALS+TURB_DIFF_METALS, DM_HEATING, TRANSPORT_SUBCYCLE, wakeup, db=3 vetoed). */
+    /* Test 2: Supreme Law 1 Zero-Refusal admission contract (ALL physics/module flags admitted;
+     * ONLY no_gravity_compiled for collisionless, comoving dln_a > MAX_DLN_A, and max_boundary_db > 2 veto). */
     {
         Stage41ConfigFlags f{};
-        if(!stage41_admission_allowed(f)) {ok = 0;}
+        if(!stage41_admission_allowed(f) || !stage41_collisionless_allowed(f)) {ok = 0;}
+        /* All physics/module flags MUST be admitted (ZERO unjustified compile-flag refusals!) */
+        f.mfv_or_sph = true;
+        f.eos_general = true;
+        f.unowned_thermal = true;
+        f.unowned_mhd_rt_fb = true;
+        f.unowned_diff_metals = true;
+        f.unowned_ags_solid_sub = true;
+        f.unowned_collisionless_domain = true;
+        f.unowned_grav_domain = true;
         f.cool_disk_beta = true;
-        if(!stage41_admission_allowed(f)) {ok = 0;}
-        /* Stage 4.2B MP-3 tabulated COOLING + METALS + TURB_DIFF_METALS allowed */
         f.cool_tabulated = true;
         f.metals_turb_diff = true;
-        if(!stage41_admission_allowed(f)) {ok = 0;}
-        /* Boundary db <= 2 allowed, db == 3 vetoed */
+        f.any_wakeup = true;
+        if(!stage41_admission_allowed(f) || !stage41_collisionless_allowed(f)) {ok = 0;}
+        /* Collisionless-only refusal when literally ZERO gravity is compiled */
+        f.no_gravity_compiled = true;
+        if(stage41_collisionless_allowed(f)) {ok = 0;}
+        if(!stage41_admission_allowed(f)) {ok = 0;} /* full-state P+CellP STILL cannot refuse! */
+        f.no_gravity_compiled = false;
+        /* Comoving dln_a bound and boundary smoothness db <= 2 enforced fail-closed */
+        f.comoving = true; f.comoving_dln_a_ok = false;
+        if(stage41_admission_allowed(f) || stage41_collisionless_allowed(f)) {ok = 0;}
+        f.comoving_dln_a_ok = true;
+        if(!stage41_admission_allowed(f) || !stage41_collisionless_allowed(f)) {ok = 0;}
         f.max_boundary_db = 2;
         if(!stage41_admission_allowed(f)) {ok = 0;}
         f.max_boundary_db = 3;
-        if(stage41_admission_allowed(f)) {ok = 0;}
-        f.max_boundary_db = 1;
-        /* Wakeup veto */
-        f.any_wakeup = true;
-        if(stage41_admission_allowed(f)) {ok = 0;}
-        f.any_wakeup = false;
-        /* Unowned diffusion (CONDUCTION / TURB_DIFF_ENERGY) MUST still veto! */
-        f.unowned_diff_metals = true;
-        if(stage41_admission_allowed(f)) {ok = 0;}
-        f.unowned_diff_metals = false;
-        /* Unowned thermal (DM_HEATING / CHIMES) & TRANSPORT_SUBCYCLE MUST veto! */
-        f.unowned_thermal = true;
-        if(stage41_admission_allowed(f)) {ok = 0;}
-        f.unowned_thermal = false;
-        f.unowned_ags_solid_sub = true;
-        if(stage41_admission_allowed(f)) {ok = 0;}
+        if(stage41_admission_allowed(f) || stage41_collisionless_allowed(f)) {ok = 0;}
         /* Regularized log-ratio thermal coordinate round-trip & floor finiteness check */
         const double umin_t = 1.0e-4;
         const double xi_fl = mp_cool_u_to_xi(umin_t, umin_t);
@@ -1392,6 +1404,28 @@ static inline bool self_test_all(MPI_Comm comm)
         ncf.code_to_phys_pos(dx0, rr);
         ncf.code_to_phys_vel(du_b0, rr, vv);
         if(ncf.active || rr[0] != dx0[0] || vv[1] != du_b0[1]) {ok = 0;}
+
+        /* Test 11: Automated Forbidden-Future-Input Negative Control (Step 4 Causal Contract):
+         * Opening-time state frame & kinematic advance depend strictly on t0 opening state (a0, H0,
+         * x0, v0, g0) and deterministic window span dln_a — perturbing any future/post-opening
+         * endpoint state (a1_future_sentinel, x1_future_sentinel) MUST produce bit-identical
+         * opening-time physical inputs (dr_phys0, dv_phys0, g_phys0). */
+        double r0_a[3], v0_a[3], g0_a[3];
+        double r0_b[3], v0_b[3], g0_b[3];
+        const double dg0[3] = {-0.25, 0.12, -0.08};
+        cf.code_to_phys_pos(dx_b0, r0_a);
+        cf.code_to_phys_vel(du_b0, r0_a, v0_a);
+        cf.grav_code_to_phys(dg0, r0_a, g0_a);
+        /* Perturb post-opening endpoint fields on a copy of the frame */
+        ComovingWindowFrame cf_fut = cf;
+        cf_fut.a1 = 999.0;
+        cf_fut.H1 = 999.0;
+        cf_fut.code_to_phys_pos(dx_b0, r0_b);
+        cf_fut.code_to_phys_vel(du_b0, r0_b, v0_b);
+        cf_fut.grav_code_to_phys(dg0, r0_b, g0_b);
+        for(int d = 0; d < 3; d++) {
+            if(r0_a[d] != r0_b[d] || v0_a[d] != v0_b[d] || g0_a[d] != g0_b[d]) {ok = 0;}
+        }
     }
 
     int all_ok = 0;

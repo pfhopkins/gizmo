@@ -1233,15 +1233,14 @@ void ss_record_carried_dp_indices(const std::vector<int> &indices)
  * allocation; supports compact-pocket PMGRID r_cut <= 0.05*r_s and ComovingWindowFrame dln_a <= 0.005). */
 static inline bool ss_coreflow_eligible(void)
 {
-#if !defined(GIZMO_ML_STANDALONE_TEST) && (NUMDIMS == 3) && \
-    !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC) && !defined(PMGRID))
+#if !defined(GIZMO_ML_STANDALONE_TEST) && (NUMDIMS == 3)
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
        g_ss_ctx.pot_kind == 0 && (All.ComovingIntegrationOn == 0 || All.Time > 0.0)) {
         ml_ss_mp::Stage41ConfigFlags cf_s41 = ml_ss_mp::stage41_compile_flags();
         cf_s41.comoving          = (All.ComovingIntegrationOn != 0);
         cf_s41.comoving_dln_a_ok = (All.ComovingIntegrationOn == 0 || All.Time > 0.0);
         cf_s41.any_wakeup        = false;
-        return ml_ss_mp::stage41_collisionless_allowed(cf_s41);
+        return ml_ss_mp::stage41_admission_allowed(cf_s41);
     }
 #endif
     return false;
@@ -8333,13 +8332,9 @@ static inline bool ml_superstep_runtime_config_supported(void)
 #ifdef GIZMO_ML_STANDALONE_TEST
     return false;
 #else
-#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
-    ss_log_refusal_once("ml_superstep", "STELLAR_DILATION_COMPILE_FLAG", 0);
-    return false;
-#endif
+    /* Supreme Law 1: NEVER refuse on compile-time physics/dilation flags!
+     * Per-member dilation clocks are checked dynamically at cohort admission via timestep_dilation_factor(). */
     if(g_ss_ctx.pot_kind == 0) {
-        /* Step 3 (Law 1): admit comoving (ComovingIntegrationOn != 0) gas & collisionless windows
-         * whenever All.Time > 0.0 (bounded fail-closed by ComovingWindowFrame::MAX_DLN_A). */
         if(All.ComovingIntegrationOn != 0 && !(All.Time > 0.0)) {return false;}
     }
     return true;
@@ -10672,13 +10667,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(g_ss_ctx.mode == 0 || g_ss_ctx.region_id < 0) {return;}
     if(!ml_superstep_runtime_config_supported()) {return;}
     if(g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count >= ML_CF_MAX_POCKETS) {return;}
-#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
-    (void)native_bins; (void)n_act;
-    return;
-#endif
-    /* Note: host-library cooling (COOLING_SOLVE_IN_HOST_LIBRARY) is enforced cohort-aware via
-     * stage41_admission_allowed() on gas pockets (primary glob_any_gas and CoreFlow pm.has_gas),
-     * so pure collisionless N-body pockets remain eligible while gas stays on native RT+cooling. */
+    /* Supreme Law 1: per-member timestep_dilation_factor() guards dilated stars; no compile-flag refusal! */
     /* Strict O(1) tiny-N fast-return (ZERO NumPart scans, ZERO MPI collectives on tiny-N fallback steps!):
      * GlobNumForceUpdate is already globally synchronized in make_list_of_active_particles(). */
     const long long vote_min_act = ss_coreflow_eligible() ? 32LL : (g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL);
@@ -11287,22 +11276,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         g_ss_ctx.open_v_shock_cap  = (All.ComovingIntegrationOn != 0 && All.Time > 0.0)
                                    ? (glob_v_shock / (double)All.Time) : glob_v_shock;
 
-#if !defined(PERIODIC) && !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) && \
-    !defined(PMGRID) && !defined(GRAVITY_ANALYTIC) && !defined(HERMITE_INTEGRATION) && \
-    !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && \
-    !defined(COSMIC_RAYS) && !defined(TURB_DRIVING) && !defined(CBE_INTEGRATOR) && \
-    !defined(STELLAR_DILATION_LOCAL_FRAME) && \
-    !defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(FREEZE_HYDRO) && \
-    !(defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) && \
-    !defined(SPECIAL_BOUNDARY_CONDITIONS) && !defined(BOX_SHEARING) && \
-    !defined(GRAVITY_FEWBODY_MULTIPLES) && !defined(GENERAL_RELATIVITY)
+        /* Supreme Law 1: Mode B admission governed by runtime dynamical/conservation safety
+         * (far-field gap, softening, dilation, comoving frame) — ZERO compile-flag refusal list! */
         allow_modeb = (modeb_gap_clean || (has_continuous_gas_collar && glob_has_gas_in)) &&
                       far_field_ok && (glob_n_ext > 0) &&
-                      (All.ComovingIntegrationOn == 0) && gas_stage41_ok &&
+                      (All.ComovingIntegrationOn == 0 || All.Time > 0.0) && gas_stage41_ok &&
                       (glob_bad_soft == 0) && (glob_bad_dil == 0);
-#else
-        allow_modeb = false;
-#endif
         allow_sync_modea_gas_elig =
             has_clean_gap && !has_continuous_gas_collar && far_field_ok &&
             gas_stage41_ok && (glob_bad_soft == 0) && (glob_bad_dil == 0);

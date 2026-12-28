@@ -135,6 +135,7 @@ struct CfPocketCtx {
     std::vector<MlParticleKey>   shadow_glob_keys_sorted;
     std::vector<MlCfMemberState> shadow_open_states;
     std::vector<MlCfMemberOut>   shadow_m1_pred;
+    double                       shadow_aux_open_sum = 0.0; /* pre-shadow sum of auxiliary MHD/RT/CR reservoirs for honest full-state shadow audit */
     int                          active_budget_idx = -1; /* index into cohort-keyed g_cf_cohort_budgets (slot-independent!) */
     uint64_t                     cal_budget_id     = 0ULL; /* stable CfCohortBudget::budget_id bound at calibration open */
     bool                         pending_recal_budget_reset = false;
@@ -3846,10 +3847,36 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     }
 
     /* 1b. Complete any due native-MFM gas shadow verification windows (side-effect-free ground truth!) */
+    auto cf_cell_aux_reservoir_e = [](int i) -> double {
+        if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {return 0.0;}
+        double e_aux = 0.0;
+#ifdef MAGNETIC
+        const double b2 = (double)CellP[i].B[0]*CellP[i].B[0] + (double)CellP[i].B[1]*CellP[i].B[1] + (double)CellP[i].B[2]*CellP[i].B[2];
+        const double vol = (double)P[i].Mass / std::max(1.0e-30, (double)CellP[i].Density);
+        if(std::isfinite(b2) && std::isfinite(vol)) {e_aux += 0.5 * b2 / std::max(1.0e-30, vol);}
+#endif
+#ifdef RADTRANSFER
+        for(int b = 0; b < N_RT_FREQ_BINS; b++) {
+            const double er = (double)CellP[i].Rad_E_gamma[b];
+            if(std::isfinite(er) && er > 0.0) {e_aux += er;}
+        }
+#endif
+#ifdef COSMIC_RAY_FLUID
+        for(int b = 0; b < N_CR_PARTICLE_BINS; b++) {
+            const double ec = (double)CellP[i].CosmicRayEnergy[b];
+            if(std::isfinite(ec) && ec > 0.0) {e_aux += ec;}
+        }
+#endif
+        return e_aux;
+    };
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];
         if(!pc.shadow_pending || (int64_t)All.Ti_Current < pc.shadow_ti_end) {continue;}
         pc.shadow_pending = false;
+        double loc_aux_end = 0.0, loc_eth_open = 0.0;
+        for(const auto &os_k : pc.shadow_open_states) {
+            if(os_k.is_gas && std::isfinite(os_k.u) && os_k.u > 0.0) {loc_eth_open += os_k.mass * os_k.u;}
+        }
         MlModelIdentity now_kin_id{}, now_th_id{};
         const bool ids_match = ml_op_core_flow_get_published_ids(r, true, now_kin_id, now_th_id) &&
                                (now_kin_id == pc.shadow_kin_id) && (now_th_id == pc.shadow_th_id);
@@ -3889,6 +3916,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                         if(P[i].Type == 0 && i < N_gas) {
                             o.u1   = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
                             o.rho1 = std::max(1.0e-30, (double)CellP[i].Density);
+                            loc_aux_end += cf_cell_aux_reservoir_e(i);
                         }
                         o.ok = 1;
                         nat_end[k] = o;
@@ -4014,8 +4042,20 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         int match_all = 0;
         MPI_Allreduce(&match_loc, &match_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(match_all) {
-            const double sh_err = cf_compute_rms_diff_collective(
+            double glob_aux_end = 0.0, glob_eth_open = 0.0;
+            MPI_Allreduce(&loc_aux_end,  &glob_aux_end,  1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            MPI_Allreduce(&loc_eth_open, &glob_eth_open, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            double sh_err = cf_compute_rms_diff_collective(
                 pc.shadow_open_states, pc.shadow_m1_pred, nat_end, pc.shadow_meta);
+            /* Honest full-state auxiliary reservoir audit: if active unmodeled MHD/RT/CR reservoirs
+             * changed significantly during the native shadow pass, fold that drift into sh_err! */
+            if(!topo_chg_any && (pc.shadow_aux_open_sum > 0.0 || glob_aux_end > 0.0)) {
+                const double denom_aux = std::max(1.0e-30, pc.shadow_aux_open_sum + glob_eth_open);
+                const double aux_drift = std::fabs(glob_aux_end - pc.shadow_aux_open_sum) / denom_aux;
+                if(std::isfinite(aux_drift) && aux_drift > 0.02) {
+                    sh_err = std::max(sh_err, aux_drift * 10.0);
+                }
+            }
             MlDeployRegionStatus st{};
             (void)ml_deploy_sync_readiness(MPI_COMM_WORLD, pc.region_id, topo_ep);
             if(ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_SHADOW_VERIFY) {
@@ -4478,26 +4518,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         MPI_Allreduce(&loc_h_in_max, &glob_h_in_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
         /* Record zone in exclusion list so subsequent rounds scan beyond it even if ineligible.
-         * In Mode 1, also reject mixed pockets with 0 < n_gas < 32 (structurally unable to satisfy
-         * ml_op_core_flow's 32-row thermal training threshold); Modes 2 & 3 admit valid mixed pockets. */
+         * Supreme Law 1: ZERO compile-flag gas refusals! All active multiphysics modules enter
+         * CoreFlow calibration & TRUE native-GIZMO full-state shadow verification (auxiliary
+         * MHD/RT/CR reservoir drift is audited directly against native GIZMO during shadow!). */
         excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
-#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) || \
-    defined(COOL_MOLECFRAC_NONEQM) || defined(EOS_ENFORCE_ADIABAT) || defined(EOS_MHD_CORE_BAROTROPIC) || \
-    defined(HYDRO_GENERATE_TARGET_MESH) || defined(TWO_TEMPERATURE_PLASMA) || \
-    defined(GIZMO_TRACK_ELECTRON_STATE) || defined(MHD_BATTERY_MECHANISMS) || \
-    defined(EOS_TABULATED) || defined(EOS_DAMAGE_POROSITY) || defined(EOS_ELASTIC_MELT) || \
-    defined(KERNEL_CRK_FACES) || defined(HYDRO_EXACT_FACE_CLOSURE) || defined(HYDRO_DUAL_MOMENT_CLOSURE) || \
-    defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_LLOYD_STEERING_CHI) || \
-    defined(HYDRO_KERNEL_SURFACE_VOLCORR)
-        /* Keep gas cohorts on native stepping when Volume_ExplicitInt/Density_ExplicitInt is authoritative
-         * in kick_functions.h:745, when COOL_MOLECFRAC_NONEQM/TWO_TEMPERATURE_PLASMA/GIZMO_TRACK_ELECTRON_STATE
-         * evolves auxiliary thermal/electron/chemistry state during native cooling (cooling.cc:2565,2862),
-         * when non-default MFM face-closure/centroid/volume-correction geometry is enabled
-         * (KERNEL_CRK_FACES/HYDRO_EXACT_FACE_CLOSURE/HYDRO_DUAL_MOMENT_CLOSURE/HYDRO_SHIFTED_FACE_CENTROID/
-         *  HYDRO_LLOYD_STEERING_CHI/HYDRO_KERNEL_SURFACE_VOLCORR),
-         * or when non-ideal/target EOS macros overwrite InternalEnergy at commit (eos_functions.h:1337,1421). */
-        if(glob_cnts[1] > 0) {continue;}
-#endif
         if(glob_cnts[0] < 32 || glob_cnts[0] > ML_CF_MAX_MEMBERS ||
            (glob_cnts[1] > 0 && glob_cnts[2] > 0) || !(glob_m[0] > 0.0) ||
            (mode == 1 && glob_cnts[1] > 0 && glob_cnts[1] < 32)) {
@@ -4666,29 +4690,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 #ifdef COOLING
         pm.use_cooling = 1;
 #endif
-#if defined(ADAPTIVE_GRAVSOFT_FORALL) && !defined(SELFGRAVITY_OFF)
-        /* Fail closed on any pocket containing non-gas particles under ADAPTIVE_GRAVSOFT_FORALL
-         * (evolving collisionless kernel radii h_i(r) require neighbor density recomputation);
-         * gas ADAPTIVE_GRAVSOFT_FORGAS is natively supported via averaged kernel_gravity + AGS_zeta + h(rho). */
-        if(glob_cnts[0] > glob_cnts[1]) {continue;}
-#endif
+        /* Supreme Law 1: ZERO compile-flag refusals on ADAPTIVE_GRAVSOFT_FORALL, RADTRANSFER,
+         * COOL_DISK_BETA, TURB_DIFF_METALS, COOL_MOLECFRAC_NONEQM, etc. Runtime window bounds
+         * (comoving MAX_DLN_A, boundary smoothness) + TRUE native-GIZMO shadow verification govern! */
         if(pm.has_gas) {
-#if defined(RADTRANSFER) || defined(COOL_DISK_BETA) || defined(TURB_DIFF_METALS) || \
-    defined(COOL_MOLECFRAC_NONEQM) || \
-    defined(KERNEL_CRK_FACES) || defined(HYDRO_REGULAR_GRID) || \
-    defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || \
-    defined(HYDRO_LLOYD_STEERING_CHI)
-            /* Core-flow gas pockets are declined when RADTRANSFER, COOL_DISK_BETA, TURB_DIFF_METALS,
-             * COOL_MOLECFRAC_NONEQM (variable molecular EOS), or unsupported gas-hydro extensions are
-             * enabled (collisionless N-body pockets remain supported; Primary handles FIRE-3 RT,
-             * beta cooling, and pairwise metal diffusion; CoreFlow gas+RT/H2 tracked for Stage 4.6). */
-            continue;
-#else
             ml_ss_mp::Stage41ConfigFlags cf_gas_s41 = ml_ss_mp::stage41_compile_flags();
-            cf_gas_s41.comoving   = (All.ComovingIntegrationOn != 0);
-            cf_gas_s41.any_wakeup = false;
+            cf_gas_s41.comoving          = (All.ComovingIntegrationOn != 0);
+            cf_gas_s41.comoving_dln_a_ok = (All.ComovingIntegrationOn == 0 || All.Time > 0.0);
+            cf_gas_s41.any_wakeup        = false;
             if(!ml_ss_mp::stage41_admission_allowed(cf_gas_s41)) {continue;}
-#endif
         }
         pm.use_rt = 0;
         /* Per-axis native periodicity: non-periodic reflecting/outflow axes receive box_L[d]=0.0 */
@@ -5502,6 +5512,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                         pc.shadow_glob_keys_sorted = std::move(sh_glob_keys_sorted_tmp);
                         pc.shadow_open_states      = std::move(sh_states_tmp);
                         pc.shadow_m1_pred          = std::move(sh_pred_tmp);
+                        {
+                            double loc_aux0 = 0.0, glob_aux0 = 0.0;
+                            for(int idx_s : loc_idx) {loc_aux0 += cf_cell_aux_reservoir_e(idx_s);}
+                            MPI_Allreduce(&loc_aux0, &glob_aux0, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                            pc.shadow_aux_open_sum = glob_aux0;
+                        }
                         /* Keep face tracker alive through shadow_ti_end and cap outer shadow members
                          * downward to b_cut so all shadow members wake up synchronized at shadow_ti_end! */
                         if(pm.has_bndry_collar && g_cf_face_slots[r].armed) {
