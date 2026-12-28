@@ -74,7 +74,7 @@ struct Contribution {
     uint64_t sequence = 0;
 };
 
-enum class Kind : uint8_t { Face, InteriorSource, ExteriorSource, Membership };
+enum class Kind : uint8_t { Face, InteriorSource, ExteriorSource, Membership, DirectedFace };
 enum class Side : uint8_t { Interior, Exterior };
 enum class Locality : uint8_t { Interior, Exterior, Both };
 enum class Topology : uint8_t { Split, Merge, RetaggedMerge, SideCrossing };
@@ -131,6 +131,7 @@ KOKKOS_INLINE_FUNCTION bool valid_locality(Kind kind, Locality local)
     switch(kind) {
     case Kind::InteriorSource: return local == Locality::Interior;
     case Kind::ExteriorSource: return local == Locality::Exterior;
+    case Kind::DirectedFace: return local == Locality::Interior || local == Locality::Exterior;
     case Kind::Face:
     case Kind::Membership:
         return local == Locality::Interior || local == Locality::Exterior || local == Locality::Both;
@@ -151,6 +152,9 @@ KOKKOS_INLINE_FUNCTION bool valid_entry(const Window &window, const Entry &entry
     switch(entry.kind) {
     case Kind::Face:
         return !detail::same_key(entry.interior, entry.exterior);
+    case Kind::DirectedFace:
+        return !detail::same_key(entry.interior, entry.exterior) &&
+               detail::same_key(entry.id.producer, entry.local == Locality::Interior ? entry.interior : entry.exterior);
     case Kind::InteriorSource:
     case Kind::ExteriorSource:
         return entry.mechanism != 0;
@@ -192,9 +196,11 @@ KOKKOS_INLINE_FUNCTION bool owns_endpoint(const Entry &entry, Side side)
     return false;
 }
 
-/* Exchange totals count once on the interior owner; sources count on their single owner. */
+/* A shared exchange counts on the interior owner. A directed payment or a
+ * source counts on the side whose native state it actually changes. */
 KOKKOS_INLINE_FUNCTION bool counts_for_audit(const Entry &entry)
 {
+    if(entry.kind == Kind::DirectedFace) {return detail::valid_locality(entry.kind, entry.local);}
     return owns_endpoint(entry, entry.kind == Kind::ExteriorSource ? Side::Exterior : Side::Interior);
 }
 
@@ -202,6 +208,7 @@ KOKKOS_INLINE_FUNCTION double signed_delta(const Entry &entry, Side side, double
 {
     if(entry.kind == Kind::InteriorSource) {return side == Side::Interior ? value : 0.0;}
     if(entry.kind == Kind::ExteriorSource) {return side == Side::Exterior ? value : 0.0;}
+    if(entry.kind == Kind::DirectedFace && !owns_endpoint(entry, side)) {return 0.0;}
     return side == Side::Interior ? value : -value;
 }
 
@@ -217,8 +224,10 @@ public:
     bool begin(Window window, const Channel *channels, size_t width, Storage storage);
     /* Exchange/membership vectors are signed positive towards the interior;
      * source vectors are signed positive for a gain on their named side.
-     * Kind::Face supports both interval exchanges and point-in-time applied kicks or
-     * harvested j-side deposits. Point equality and containment include native phases. */
+     * Kind::Face records a shared amount with opposite endpoint signs.
+     * Kind::DirectedFace records one endpoint's native update over an interval or
+     * at an application instant. A payment on the other endpoint is a separate
+     * contribution with its own clock and amount. */
     bool append(Window window, const Entry &entry, const double *values, size_t count);
     using ValidateLocal = bool (*)(const Entry &, const double *, size_t, void *) noexcept;
     bool prepare(Window window, ValidateLocal validate, void *context);

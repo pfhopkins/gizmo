@@ -382,6 +382,53 @@ bool self_test_all(MPI_Comm comm)
     double energy_res = 1.0;
     if(!energy_closure(ch, sum_int, 4, energy_res) || std::fabs(energy_res) > 1.0e-14) {ok = 0;}
 
+    /* Independent endpoint payments must not be reflected or coalesced. */
+    {
+        Ledger directed;
+        const Window phased{0, 1ULL, 1ULL, 0xABCDULL, {12ULL, 12ULL, 0, 3}};
+        Entry interior = e_pt;
+        interior.kind = Kind::DirectedFace;
+        interior.local = Locality::Interior;
+        interior.id.producer = interior.interior;
+        interior.ticks = {12ULL, 12ULL, 1, 1};
+        Entry exterior = interior;
+        exterior.local = Locality::Exterior;
+        exterior.id.producer = exterior.exterior;
+        exterior.ticks = {12ULL, 12ULL, 2, 2};
+        Entry reflected = interior;
+        reflected.local = Locality::Exterior;
+        Entry both = exterior;
+        both.local = Locality::Both;
+        const double paid_inside[4] = {2., 0., 0., 0.};
+        const double directed_outside[4] = {7., 0., 0., 0.};
+        for(const Entry *invalid : {&reflected, &both}) {
+            Ledger rejected;
+            if(!rejected.begin(phased, ch, 4, st) ||
+               rejected.append(phased, *invalid, paid_inside, 4) ||
+               rejected.prepare(phased, val_ok, nullptr) || !rejected.rollback(phased)) {ok = 0;}
+        }
+        if(!directed.begin(phased, ch, 4, st) || !directed.append(phased, interior, paid_inside, 4) ||
+           !directed.append(phased, exterior, directed_outside, 4) ||
+           !directed.append(phased, exterior, directed_outside, 4) ||
+           !directed.prepare(phased, val_ok, nullptr) || directed.prepared_count() != 2) {ok = 0;}
+        double closing_inside = 0., closing_outside = 0., after_inside = 0., after_outside = 0.;
+        for(size_t i = 0; i < directed.prepared_count(); ++i) {
+            const double *amount = nullptr;
+            const Entry *entry = directed.prepared_entry(i, amount);
+            if(!entry || !amount || !counts_for_audit(*entry)) {ok = 0; continue;}
+            const double inside = signed_delta(*entry, Side::Interior, amount[0]);
+            const double outside = signed_delta(*entry, Side::Exterior, amount[0]);
+            if(classify_prefix(entry->ticks, Instant{12ULL, 2}) == Prefix::Included) {
+                closing_inside += inside;
+                closing_outside += outside;
+            }
+            after_inside += inside;
+            after_outside += outside;
+        }
+        if(closing_inside != 2. || closing_outside != 0. || after_inside != 2. || after_outside != -7. ||
+           !directed.rollback(phased)) {ok = 0;}
+    }
+
     /* 1b. Non-monotonic txn rejection, txn==0 rejection, capacity overflow -> Failed -> rollback. */
     {
         Ledger led_zero;
