@@ -938,6 +938,33 @@ uint64_t stellar_attachment_schema_identity()
 #endif
 }
 
+uint64_t chimes_abundance_schema_identity(const globalVariables *configuration)
+{
+#ifdef CHIMES
+    if(!configuration) {return 0;}
+    const auto &species = configuration->speciesIndices;
+    constexpr size_t canonical_count = std::extent_v<decltype(configuration->speciesIndices)>;
+    const int active = configuration->totalNumberOfSpecies;
+    if(active <= 0 || static_cast<size_t>(active) > canonical_count) {return 0;}
+    std::array<bool, canonical_count> occupied{};
+    int count = 0;
+    for(const int index : species) {
+        if(index == -1) {continue;}
+        if(index < 0 || index >= active || occupied[index]) {return 0;}
+        occupied[index] = true;
+        ++count;
+    }
+    if(count != active) {return 0;}
+    const size_t layout[] = {canonical_count, static_cast<size_t>(active), sizeof(ChimesFloat)};
+    const uint64_t schema = ml_fnv1a64_bytes(layout, sizeof(layout));
+    const uint64_t identity = ml_fnv1a64_bytes(species, sizeof(species), schema);
+    return identity ? identity : 1;
+#else
+    (void)configuration;
+    return 0;
+#endif
+}
+
 bool bind_stellar_attachment_columns(const single_star_records &records, StellarAttachmentColumn *columns,
                                      size_t column_capacity, StellarAttachmentView &view)
 {

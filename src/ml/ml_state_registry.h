@@ -16,6 +16,7 @@ struct particle_data;
 struct gas_cell_data;
 struct MlParticleKey;
 struct single_star_records;
+struct globalVariables;
 
 namespace ml_state {
 
@@ -102,6 +103,11 @@ const StellarAttachmentField *stellar_attachment_fields(size_t &count, size_t &p
 /* Ordered stellar producer schema. Zero denotes an absent attachment. Include
  * this alongside the in-row layout and physical context in the model identity. */
 uint64_t stellar_attachment_schema_identity();
+
+/* CHIMES abundance column identity from the current canonical-to-native species map.
+ * Zero denotes an absent or invalid map. The producer also binds its radiation forcing
+ * and configured physical context separately. */
+uint64_t chimes_abundance_schema_identity(const globalVariables *configuration);
 
 /* Borrow column addresses within a native owner phase. The caller must resolve
  * each full particle key and finish the device read before the phase releases its
