@@ -324,11 +324,7 @@ COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, dou
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt
-#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
-    , int nonfatal_probe = 0, int *probe_failed_out = nullptr
-#endif
-);
+COOLING_NOINLINE_FUNCTION static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt, int nonfatal_probe = 0, int *probe_failed_out = nullptr);
 /* Functions moved to cooling_functions.h for cross-TU GPU callability:
    find_abundances_and_rates, convert_u_to_temp, convert_temp_to_u,
    return_local_gammamultiplier, return_uvb_shieldfac, ThermalProperties.
@@ -2233,6 +2229,8 @@ void cooling_parent_routine(void)
 COOLING_SOLVE_FUNCTION
 void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particle_data *pp, struct gas_cell_data *cell, int nonfatal_probe = 0, int *probe_failed_out = nullptr)
 {
+    (void)nonfatal_probe;
+    (void)probe_failed_out;
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     cell[i].CRShockCoolingPayment = 0.;
 #endif
@@ -2292,11 +2290,7 @@ void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particl
         }
 #endif
 #ifdef COOL_MOLECFRAC_NONEQM
-        update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, nullptr
-#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
-            , nonfatal_probe, probe_failed_out
-#endif
-        ); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+        update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, nullptr, nonfatal_probe, probe_failed_out); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
 #if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
         if(nonfatal_probe && probe_failed_out && *probe_failed_out) {return;}
 #endif
@@ -2581,11 +2575,7 @@ void do_the_cooling_for_particle_dt(int i, double dtime_override, struct particl
                  && docooling_state.temperature > 0.0
                  && isfinite(docooling_state.temperature))
                 ? &docooling_state : nullptr;
-            update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt
-#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
-                , nonfatal_probe, probe_failed_out
-#endif
-            ); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
+            update_explicit_molecular_fraction_impl(i, 0.5*dtime*UNIT_TIME_IN_CGS, pp, cell, fs_opt, nonfatal_probe, probe_failed_out); // if we're doing the H2 explicitly with this particular model, we update it in two half-steps before and after the main cooling step
         }
 #endif
         
@@ -4428,12 +4418,10 @@ static KOKKOS_INLINE_FUNCTION double cooling_log_interp_pos(double f0, double a,
 
 /* subroutine to update the molecular fraction using our implicit solver for a simple --single-species-- network (just H2) */
 COOLING_NOINLINE_FUNCTION
-static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt
-#if defined(RT_IMPLICIT_SCHUR_CORE) || defined(ML_NEURAL_POTENTIAL)
-    , int nonfatal_probe, int *probe_failed_out
-#endif
-)
+static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingFinalState *final_state_opt, int nonfatal_probe, int *probe_failed_out)
 {
+    (void)nonfatal_probe;
+    (void)probe_failed_out;
     if(dtime_cgs <= 0) {return;}
 #ifdef COOL_MOLECFRAC_NONEQM
     // first define a number of environmental variables that are fixed over this update step
@@ -5350,6 +5338,9 @@ void gizmo_kokkos_finalize(void)
     gpu_ngb_build_scratch_release();
 #ifdef TURB_DRIVING
     turb_driving_gpu_release();
+#endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+    gizmo_pseudospectral_release();
 #endif
     gpu_gravity_tree_release();
     gpu_leaf_mirror_release();
@@ -9112,14 +9103,14 @@ bool rt_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_su
                     if(isfinite(ti_d) && ti_d >= 1.0 && ti_d < (double)TIMEBASE) {
                         d_P_sub[i].dt_step = (integertime)(ti_d + 0.5);
                     } else {
-                        d_fail_flag[0] = 1;
+                        Kokkos::atomic_store(&d_fail_flag[0], 1);
                         return;
                     }
                 }
                 int cell_fail = 0;
                 do_the_cooling_for_particle_dt(i, d_dt_phys[i], d_P_sub, d_C_sub, probe_flag, &cell_fail);
                 d_P_sub[i].dt_step = saved_dt_step;
-                if(cell_fail) {d_fail_flag[0] = 1;}
+                if(cell_fail) {Kokkos::atomic_store(&d_fail_flag[0], 1);}
             });
         Kokkos::deep_copy(hf, df);
     } catch(...) {

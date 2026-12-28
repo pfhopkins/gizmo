@@ -715,6 +715,17 @@ void face_closure_projection_calc(void)
         }
     }
 
+    /* Nothing reads the private list once its edges are compacted: free it here rather than after the
+     * solve. It sits on the mymalloc stack above the corridor's own list, so a corridor rebuild during
+     * the solve (a ghost refresh that falls closed to the full path frees and reallocates that list)
+     * would otherwise stop in myfree's ordering check before the pinned-epoch retry below could run. */
+    if(!reuse_all) {
+        gpu_ngb_list_free(&private_dev);
+        free_neighbor_list(&private_list);
+        offsets = NULL;
+        neighbors = NULL;
+    }
+
 #ifdef HYDRO_FACE_CLOSURE_PROFILE
     const double t_after_edge = MPI_Wtime();
     t_edge_build = t_after_edge - t_after_pre;
@@ -1254,7 +1265,6 @@ void face_closure_projection_calc(void)
         }
     }
     if(need_retry) {
-        if(!reuse_all) { gpu_ngb_list_free(&private_dev); free_neighbor_list(&private_list); }
         for(int i = 0; i < N_gas; i++) {
             if(P[i].Type == 0) {
                 for(int k = 0; k < 3; k++) CellP[i].FaceClosurePhi[k] = warm_phi_init[3 * i + k];
@@ -2252,7 +2262,6 @@ void face_closure_projection_calc(void)
         } /* if(!need_retry) after fc_cg1_warm */
     }
     if(need_retry) {
-        if(!reuse_all) { gpu_ngb_list_free(&private_dev); free_neighbor_list(&private_list); }
         for(int i = 0; i < N_gas; i++) {
             if(P[i].Type == 0) {
                 for(int k = 0; k < 3; k++) CellP[i].FaceClosurePhi[k] = warm_phi_init[3 * i + k];
@@ -2351,7 +2360,6 @@ void face_closure_projection_calc(void)
         }
     }
     if(need_retry) {
-        if(!reuse_all) { gpu_ngb_list_free(&private_dev); free_neighbor_list(&private_list); }
         if(attempt == 1) {
             if(ThisTask == 0) { printf("FACE_CLOSURE ERROR: corridor ghost pool epoch changed repeatedly during m0 projection\n"); fflush(stdout); }
             endrun(90002904);
@@ -2372,7 +2380,6 @@ void face_closure_projection_calc(void)
         t_lam_solve += MPI_Wtime() - tgl2;
 #endif
         if(gizmo_hydro_corridor_pool_epoch() != pool_epoch0 || ghost_provenance_epoch() != ghost_epoch0) {
-            if(!reuse_all) { gpu_ngb_list_free(&private_dev); free_neighbor_list(&private_list); }
 #ifdef HYDRO_DUAL_MOMENT_CLOSURE
             for(int i = 0; i < N_gas; i++) {
                 if(P[i].Type == 0) {
@@ -2451,10 +2458,6 @@ void face_closure_projection_calc(void)
         }
     }
 
-    if(!reuse_all) {
-        gpu_ngb_list_free(&private_dev);
-        free_neighbor_list(&private_list);
-    }
 #ifdef HYDRO_FACE_CLOSURE_PROFILE
     const double t_after_diag_inner = MPI_Wtime();
     t_diag = t_after_diag_inner - t_diag_start;

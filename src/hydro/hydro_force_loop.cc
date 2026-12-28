@@ -86,6 +86,9 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(hydro_force)
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     GHOST_WRITEBACK_GAS_ADD_VEC3(dHydroMomentum)
     GHOST_WRITEBACK_GAS_ADD(dHydroEnergy)
+#ifdef METALS
+    GHOST_WRITEBACK_GAS_ADD_ARRAY(dMetalMass, NUM_METAL_SPECIES)
+#endif
 #endif
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
@@ -280,6 +283,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
                     kc[j].dHydroMomentum = {};
                     kc[j].dHydroEnergy   = 0;
+#ifdef METALS
+                    for(int k = 0; k < NUM_METAL_SPECIES; k++) {kc[j].dMetalMass[k] = 0;}
+#endif
 #endif
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
@@ -310,6 +316,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
                 CellP[j].dHydroMomentum = {};
                 CellP[j].dHydroEnergy   = 0;
+#ifdef METALS
+                for(int k = 0; k < NUM_METAL_SPECIES; k++) {CellP[j].dMetalMass[k] = 0;}
+#endif
 #endif
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
@@ -468,6 +477,9 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     CellP[i].dHydroMomentum += out->dHydroMomentum;
     CellP[i].dHydroEnergy   += out->dHydroEnergy;
+#ifdef METALS
+    for(k = 0; k < NUM_METAL_SPECIES; k++) { CellP[i].dMetalMass[k] += out->dMetalMass[k]; }
+#endif
 #endif
 #endif
     /* MaxSignalVel — legacy seeded `out.MaxSignalVel = kernel.sound_i`
@@ -671,6 +683,9 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         kc[i].dHydroMomentum += out.dHydroMomentum;
         kc[i].dHydroEnergy   += out.dHydroEnergy;
+#ifdef METALS
+        for(int k = 0; k < NUM_METAL_SPECIES; k++) { kc[i].dMetalMass[k] += out.dMetalMass[k]; }
+#endif
 #endif
 #endif
         {
@@ -1201,6 +1216,9 @@ int hydro_force_final_gpu(void)
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             kc[i].dHydroMomentum = {};
             kc[i].dHydroEnergy = 0;
+#ifdef METALS
+            for(int k = 0; k < NUM_METAL_SPECIES; k++) { kc[i].dMetalMass[k] = 0; }
+#endif
 #endif
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME

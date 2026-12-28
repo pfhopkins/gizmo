@@ -81,6 +81,13 @@ static void compute_hydro_densities_and_forces_impl(bool run_discrete_sources, b
   if(All.TotN_gas > 0)
     {
         PRINT_STATUS("Start hydrodynamics computation...");
+#ifdef HYDRO_PSEUDOSPECTRAL
+        double t_bench_ps_start = my_second(); double child0_ps = CPU_ChildCharged;
+        gizmo_pseudospectral_hydro_forces();
+        cpu_charge(CPU_HYDCOMPUTE, cpu_minus_children(timediff(t_bench_ps_start, my_second()), child0_ps));
+        compute_additional_forces_for_all_particles();
+        PRINT_STATUS(" ..pseudospectral hydro computation done.");
+#else
 #ifdef ML_SUPERSTEP
 #if defined(GALSF) && (defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || \
     defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_RESOLVEDISM_RADPRESSURE))
@@ -237,6 +244,7 @@ static void compute_hydro_densities_and_forces_impl(bool run_discrete_sources, b
             compute_additional_forces_for_all_particles(); /* other accelerations that need to be computed are done here */
         }
         PRINT_STATUS(" ..hydro force computation done.");
+#endif /* HYDRO_PSEUDOSPECTRAL */
 
     } else {
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE

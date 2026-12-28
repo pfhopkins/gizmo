@@ -43,6 +43,9 @@
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+#include "../radiation/rt_implicit_schur.h"
+#endif
 
 
 /*! \file run.c
@@ -133,6 +136,12 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 [[noreturn]] void gizmo_clean_exit(int status)
 {
     mg_free_kept_amg_hierarchy(0);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    swept_volume_limiter_free();    /* Kokkos shared space: before Kokkos is finalised */
+#endif
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+    rt_implicit_schur_finalize();   /* Kokkos device workspace: before Kokkos is finalised */
+#endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
     single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
 #endif
@@ -502,6 +511,9 @@ void run(void)
         gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
         HermiteOnlyFlag = 0;
 #endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+        gizmo_pseudospectral_before_first_kick();	/* snapshot pre-kick velocities so mid-step snapshots do not start from a full-step half-kick */
+#endif
 #ifdef ML_SUPERSTEP
         ml_superstep_before_opening_kick();
 #endif
@@ -574,6 +586,10 @@ void run(void)
         ml_superstep_close_due_windows();
 #endif
         cpu_charge(CPU_DRIFT, measure_time());
+#ifdef HYDRO_PSEUDOSPECTRAL
+        gizmo_pseudospectral_advance_to_ti(All.Ti_Current);	/* advance spectral Euler state before tree/gravity so self-gravity sees rho(t_1) */
+        cpu_charge(CPU_HYDCOMPUTE, measure_time());
+#endif
         {   /* new sync point: the gas SIDX is kept across the drift (every walk
              * reads it at the time of the search); the all-types SIDX is
              * released. domain_decomp boundary below triggers the full rebuild
@@ -605,6 +621,12 @@ void run(void)
            global, so folding this in here rather than testing it below costs nothing and keeps one
            flag, reduced once, as the single statement of whether a tree is wanted this step. */
         if(GlobNumForceUpdate > All.TreeRebuild_ActiveFraction * All.TotNumPart) {TreeReconstructFlag_local = 1;}
+#if defined(HYDRO_PSEUDOSPECTRAL) && !defined(SELFGRAVITY_OFF)
+        /* The spectral advance above changed every gas cell's mass; a reused tree would keep node masses
+           from before it, so the gravity tree is rebuilt every step (with synchronous timesteps every
+           particle is active, and the default TreeRebuild_ActiveFraction rebuilds it every step anyway). */
+        TreeReconstructFlag_local = 1;
+#endif
         /* Pick up a rebuild raised since the local copy was taken above. The drift/output in between
            can discard the tree (group finding on a snapshot does), and the reduce below overwrites
            the flag with that older copy, which would leave the reuse branch updating a tree that is
@@ -1516,7 +1538,20 @@ void find_next_sync_point_and_drift(void)
          * legacy compute_potential() (gravity/potential.cc) and
          * OUTPUT_RECOMPUTE_POTENTIAL flag are retired. */
         gizmo_full_drift_to(All.Ti_Current); /* lazy-drift sync: snapshot writes all-particle predicted state */
+#ifdef HYDRO_PSEUDOSPECTRAL
+        const int ps_midstep_snap = (All.Ti_Current < ti_next_kick_global);
+        if(ps_midstep_snap) {
+            gizmo_pseudospectral_prepare_midstep_snapshot(All.Ti_Current, ti_next_kick_global);
+        } else {
+            gizmo_pseudospectral_advance_to_ti(All.Ti_Current); /* advance RK4 pseudospectral state to exact step-end snapshot time */
+        }
+#endif
         savepositions(All.SnapshotFileCount++);	/* write snapshot file */
+#ifdef HYDRO_PSEUDOSPECTRAL
+        if(ps_midstep_snap) {
+            gizmo_pseudospectral_restore_after_midstep_snapshot();
+        }
+#endif
         All.Ti_nextoutput = find_next_outputtime(All.Ti_nextoutput + 1);
     }
 

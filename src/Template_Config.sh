@@ -52,6 +52,10 @@
 #HYDRO_MESHLESS_FINITE_MASS     # solve hydro using the mesh-free Lagrangian (fixed-mass) finite-volume Godunov method
 #HYDRO_MESHLESS_FINITE_VOLUME   # solve hydro using the mesh-free (quasi-Lagrangian) finite-volume Godunov method (control mesh motion with HYDRO_FIX_MESH_MOTION)
 #HYDRO_REGULAR_GRID             # solve hydro equations on a regular (recti-linear) Cartesian mesh (grid) with a MUSCL-Hancock finite-volume Godunov method
+#HYDRO_PSEUDOSPECTRAL           # replicated small-box periodic Cartesian ideal-gas compressible (or incompressible) Euler solver via C++17/Kokkos Fourier pseudospectral RK4 (each rank holds and advances the full global grid; guarded by a startup memory check)
+#HYDRO_PSEUDOSPECTRAL_SPLIT=1   # convective split form for HYDRO_PSEUDOSPECTRAL: 1=Kennedy & Gruber (2008) skew-symmetric energy/momentum-consistent split (default), 0=direct conservative Fourier flux divergence
+#HYDRO_PSEUDOSPECTRAL_FILTER=1  # spectral mode filter for HYDRO_PSEUDOSPECTRAL: 1=smooth 36th-order Hou & Li (2007) exponential filter (default), 2=sharp Orszag 2/3-rule dealiasing, 3=both Hou-Li + 2/3-rule, 0=unfiltered (Nyquist-zeroed)
+#HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE # evolve incompressible Euler in Leray-projected rotational form u_t = P[u x omega] with exact spectral Poisson pressure recovery
 ## -----------------------------------------------------------------------------------------------------
 # --------------------------------------- Options to explicitly control the mesh motion (for use with the MFV or grid solvers): only set for non-standard behavior
 #HYDRO_FIX_MESH_MOTION=0        # mesh with arbitrarily-defined mesh-generating velocities: (0=non-moving, 1=fixed-v [set in ICs] cartesian, 2=fixed-v [ICs] cylindrical, 3=fixed-v [ICs] spherical, 4=analytic function, 5=smoothed-Lagrangian, 6=glass-generating, 7=fully-Lagrangian)
@@ -533,7 +537,7 @@
 #TRANSPORT_SUBCYCLE_COOLING             # also subcycle cooling within the transport subcycle loop (otherwise cooling runs once per hydro step)
 #TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS   # recompute the cosmic-ray and radiation gradients before every transport subcycle (otherwise they are held from the start of the hydro step)
 #TRANSPORT_SUBCYCLE_PER_CELL_LEVELS     # each cell takes only the transport subcycles its own (and its neighbours') transport timestep needs, instead of every cell taking all of them
-#RT_IMPLICIT_SCHUR                      # GPU-resident implicit multi-group M1 Schur-PCG transport & Strang-split coupled RT-thermo solver (compact active sets <= 32768 gas cells under TRANSPORT_SUBCYCLE, falling back seamlessly to native subcycling on larger or mixed-timestep steps)
+#RT_IMPLICIT_SCHUR                      # GPU-resident implicit multi-group M1 Schur-PCG transport & Strang-split coupled RT-thermo solver (requires RT_M1 + TRANSPORT_SUBCYCLE; non-comoving or comoving |H*dt|<=0.01 on compact uniform-timestep active sets <= 32768 gas cells; excludes BOX_SHEARING, COSMIC_RAY_FLUID, TWO_TEMPERATURE_PLASMA, GALSF_ISMDUSTCHEM_MODEL, NUCLEAR_NETWORK+COOLING without TRANSPORT_SUBCYCLE_COOLING, COOLING_SOLVE_IN_HOST_LIBRARY, and per-direction photoion without cooling chemistry; falls back seamlessly to native subcycling otherwise)
 ####################################################################################################
 
 
@@ -750,6 +754,8 @@
 #PARTICLE_EXCISION                        # enable dynamical excision (remove particles within some radius)
 #MERGE_SPLIT_HARDCODE_MAX_MASS=(1.0e-6)   # manually set maximum mass for particle merge-split operations (in code units): useful for snapshot restarts and other special circumstances
 #MERGE_SPLIT_HARDCODE_MIN_MASS=(1.0e-7)   # manually set minimum mass for particle merge-split operations (in code units): useful for snapshot restarts and other special circumstances
+#MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION=(0.5) # gas cells split to keep their size (Mass/Density)^(1/3) below about this value (physical, in code length units), on top of all other merge/split criteria. with FIRE_BHS: only within 100 kpc of the most massive black hole, if >1e5 Msun. experimental
+#MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS       # cosmological periodic zoom-ins (BOX_PERIODIC + PMGRID + PM_PLACEHIGHRESREGION, enabled by default under FIRE_PHYSICS_DEFAULTS=3; set =0 to disable): loudly clip ultra-diffuse (rho < 0.01*rho_b,mean) gas cells at z < 5 that have escaped far outside (> max(0.15*BoxSize, 0.5*L_hr)) the high-res PM region so stray/blown-out gas cannot bloat the domain bounding box. Never fires on uniform boxes (requires L_hr < 0.55*BoxSize).
 #MHD_CONSERVE_B_ON_REFINEMENT             # redefine B after density step after a refinement/de-refinement operation so as to exactly conserve "B" between the steps, as compared to conserving the code "VB" between the steps [the default conserved integrated quantity]
 # --------------------
 # ----- Radiation-Hydrodynamics Special Options for Test Problems + Disabled or Other Special Features
@@ -814,29 +820,14 @@
 #DOMAIN_MAX_REQUESTED_TOPLEAVES=131072      # most top-tree leaves the automatic choice may ask for in total, summed over all ranks. Every rank holds the whole top tree, so its memory and build cost follow this total, which the default segment count makes grow with the particle count. Acts only on very large problems (around a billion particles and up) and, through the per-rank leaf floor, above 8192 ranks; achieved leaves can exceed the request several-fold because refinement splits eight ways. See the FAQ "Running Very Large Problems on Many Tasks".
 #DOMAIN_TOPTREE_REFINEMENT_SCALE=1          # scale how finely the top tree is refined, relative to the number of domain segments it has to fill. Values below 1 are clamped away, since a top tree with fewer leaves than segments cannot be assigned. The effect on run time is much weaker than DOMAIN_SEGMENTS_SCALE.
 #DOMAIN_NO_LIGHTWEIGHT_REPARTITION          # force a full domain decomposition every time one is triggered. By default the code instead rebalances the load while reusing the existing top-level tree whenever a full decomposition was not actually required, which is much cheaper. Only set this if a run needs the top tree rebuilt every time.
-####################################################################################################
-
-
-
-
-####################################################################################################-
-####################################################################################################-
-##-
-##- LEGACY CODE & PARTIALLY-IMPLEMENTED FEATURES: BEWARE EVERYTHING BELOW THIS LINE !
-##-
-####################################################################################################-
-####################################################################################################-
-
-####################################################################################################-
-#-------------------------------- misc dev flags needing to be incorporated here (in testing)
+# --------------------
+# ----- Experimental GIZMO-ML On-The-Fly Neural Operators & Super-Stepping
 #ML_NEURAL_POTENTIAL                        # (experimental, 0 bytes added to particle_data; compiles standalone for Engine 1 idle-GPU training or paired with GRAVITY_DEEP_ORBIT) enables the device-resident asynchronous Kokkos ML training engine (low-priority secondary stream, bounded DAG quanta, non-blocking GizmoGpuEvent polling, and exact analytic grad/Hess autodiff) inside src/ml/ml_engine.{h,cc}.
-#ML_SUPERSTEP                               # (experimental, 0 bytes added to particle_data; requires ML_NEURAL_POTENTIAL) enables the standalone Engine 1 + Engine 2 deep-hierarchy super-stepping adapter (src/ml/ml_superstep.{h,cc}) supporting runtime MLSuperstepMode (0=Native, 1=Engine 1+2 Neural, 2=Classical KDK, 3=Classical Fast Map) and MLSuperstepMaxJumpBins (default 25; general 3D CoreFlow pockets clamp jumps to 12 bins = 4096 local steps).
-#GRAVITY_ANALYTIC_3D_KEPLER                 # (test problem only) exact fixed 3D Kepler point-mass SMBH external potential (GM=1, eps=0) centered at origin.
-#GRAVITY_ANALYTIC_3D_CUSPQ                  # (test problem only) fixed non-Keplerian 3D external potential: softened SMBH (GM=1, eps=1e-3) + Hernquist cusp (GM=0.5, a=0.25) + 5% oblate quadrupole (alpha=0.05, rq=5e-3).
+#ML_SUPERSTEP                               # (experimental, 0 bytes added to particle_data; requires ML_NEURAL_POTENTIAL) enables the standalone Engine 1 + Engine 2 deep-hierarchy super-stepping adapter (src/ml/ml_superstep.{h,cc}) supporting runtime MLSuperstepMode (0=Native, 1=Engine 1+2 Neural, 2=Classical KDK, 3=Classical Fast Map) and MLSuperstepMaxJumpBins (default 25).
 #ML_ENGINE_IDLE_SMOKE_TEST                  # (diagnostic/verification only; requires ML_NEURAL_POTENTIAL) registers two zero-deployment local-only smoke operators to benchmark and validate Engine 1 idle-GPU dispatch without writing to P[]/CellP[]. Controlled at run time via parameter MLSmokeMode (0=idle baseline, 1=active guarded [default], 2=forced-interference positive control).
 #GRAVITY_NBODY_ACCELERATION                 # (experimental, 0 bytes added to particle_data) convenience wrapper enabling classical N-body accelerators GRAVITY_SHARED_FIELD_PATCHES + GRAVITY_SFP_SPARSE_POISSON + GRAVITY_DEEP_ORBIT (all remain individually selectable; does NOT enable ML_NEURAL_POTENTIAL; GRAVITY_FEWBODY_MULTIPLES stays opt-in). See docs/ml_nbody_acceleration.md.
-#GRAVITY_SHARED_FIELD_PATCHES               # (experimental, 0 bytes added to particle_data, requires COMPUTE_TIDAL_TENSOR_IN_GRAVTREE e.g. OUTPUT_TIDAL_TENSOR or ADAPTIVE_TREEFORCE_UPDATE) classical quartic spatial gravitational field patch accelerator for dense softening-overlapping clusters (cube width 0.20*h_soft, >=24 active particles/cube, 10 exact anchors + 2 holdout validation). See docs/ml_nbody_acceleration.md.
-#GRAVITY_SFP_SPARSE_POISSON                 # (experimental, opt-in, requires GRAVITY_SHARED_FIELD_PATCHES) classical sparse Poisson-aware smooth spatial patch accelerator + curl-free B-spline/spherical-harmonic halo surrogate for large collisionless steps (d_nn > h_soft, octree clump veto, 19-coeff fit from 24 training + 8 holdout Huber anchors). See docs/ml_nbody_acceleration.md.
-#GRAVITY_DEEP_ORBIT                         # (experimental, 0 bytes added to particle_data) classical multi-center fitted-potential deep-rung orbit sub-integrator for collisionless particles (Types 1..4). Collapses deep-rung tiny-step global sync-points by fitting 16-knot radial-spline (with fitted inner power-law slope) + traceless-tide potentials around discovered density peaks, pre-validating per-member acceleration residuals before promotion, KDK-sub-integrating on Kokkos::DefaultExecutionSpace, and publishing chord momentum deltas to P[i].dp. Do NOT use for rotating bars / secular bar-torque studies. See docs/ml_nbody_acceleration.md.
-#GRAVITY_FEWBODY_MULTIPLES                  # (experimental, opt-in, 0 bytes added to particle_data, non-cosmological, requires HERMITE_INTEGRATION with Type-5 bit 32) deterministic adaptive time-symmetric 4th-order Hermite PECEC few-body sub-integrator for Type-5 sink multiples (N=2..16: hard binaries, hierarchical triples, quadruples, compact clusters). Distributed across MPI ranks with end-of-window energy/work conservation gate, mid-window mass-mutation early close, periodic frame-shift sync, device Hermite exclusion parity, and IO_HERMITE_SYNC support. See docs/ml_nbody_acceleration.md.
-####################################################################################################-
+#GRAVITY_SHARED_FIELD_PATCHES               # (experimental, 0 bytes added to particle_data, requires COMPUTE_TIDAL_TENSOR_IN_GRAVTREE e.g. OUTPUT_TIDAL_TENSOR or ADAPTIVE_TREEFORCE_UPDATE) classical quartic spatial gravitational field patch accelerator for dense softening-overlapping clusters. See docs/ml_nbody_acceleration.md.
+#GRAVITY_SFP_SPARSE_POISSON                 # (experimental, opt-in, requires GRAVITY_SHARED_FIELD_PATCHES) classical sparse Poisson-aware smooth spatial patch accelerator + curl-free B-spline/spherical-harmonic halo surrogate for large collisionless steps. See docs/ml_nbody_acceleration.md.
+#GRAVITY_DEEP_ORBIT                         # (experimental, 0 bytes added to particle_data) classical multi-center fitted-potential deep-rung orbit sub-integrator for collisionless particles (Types 1..4). See docs/ml_nbody_acceleration.md.
+#GRAVITY_FEWBODY_MULTIPLES                  # (experimental, opt-in, 0 bytes added to particle_data, non-cosmological, requires HERMITE_INTEGRATION with Type-5 bit 32) deterministic adaptive time-symmetric 4th-order Hermite PECEC few-body sub-integrator for Type-5 sink multiples. See docs/ml_nbody_acceleration.md.
+####################################################################################################

@@ -777,6 +777,9 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     c.dHydroMomentum = {};
     c.dHydroEnergy   = 0;
+#ifdef METALS
+    for(int k = 0; k < NUM_METAL_SPECIES; k++) {c.dMetalMass[k] = 0;}
+#endif
 #endif
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1)

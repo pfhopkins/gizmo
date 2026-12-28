@@ -47,7 +47,7 @@ void   SetZeroIonization(void);
 #if defined(COOLING) && defined(RT_IMPLICIT_SCHUR_CORE)
 bool   rt_cooling_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
                                          struct gas_cell_data *d_C_sub, const double *d_dt_phys,
-                                         int *d_fail_flag, bool allow_nonfatal_probe = true);
+                                         int *d_fail_flag, bool allow_nonfatal_probe = false);
 #endif
 
 #if defined(ML_NEURAL_POTENTIAL) && defined(COOLING)

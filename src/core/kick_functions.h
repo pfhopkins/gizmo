@@ -227,11 +227,13 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                       const struct DriftKickTableView *tables,
                       const struct EosTableView *eos_tables,
                       bool regular_closing_kick = false,
+                      unsigned long long *swept_volume_limiter_counts_ptr = NULL,
                       bool skip_grav_kick = false,
                       bool skip_hydro_kick = false)
 {
     (void)tcurrent;
     (void)regular_closing_kick;
+    (void)swept_volume_limiter_counts_ptr;
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if(CBE_INTEGRATOR_RAD_DOES_TYPE(pp[i].Type)) {
@@ -287,6 +289,9 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             cell[i].dMass = 0;
             cell[i].dHydroMomentum = {};
             cell[i].dHydroEnergy = 0;
+#ifdef METALS
+            for(int k_z = 0; k_z < NUM_METAL_SPECIES; k_z++) {cell[i].dMetalMass[k_z] = 0;}
+#endif
         }
         else
 #endif
@@ -302,6 +307,9 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                                     || (cell[i].dHydroMomentum[1] != 0)
                                     || (cell[i].dHydroMomentum[2] != 0)
                                     || (cell[i].dHydroEnergy != 0);
+#ifdef METALS
+            for(int k_z = 0; k_z < NUM_METAL_SPECIES; k_z++) {if(cell[i].dMetalMass[k_z] != 0) {has_cons_flux = 1;}}
+#endif
             if(has_cons_flux)
             {
                 double m_upd = cell[i].MassTrue, u_upd = cell[i].InternalEnergy, rho_upd = cell[i].Density;
@@ -331,6 +339,16 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                 cell[i].dMass = 0;
                 cell[i].dHydroMomentum = {};
                 cell[i].dHydroEnergy = 0;
+#ifdef METALS
+                /* metal mass of the cell plus what crossed its faces, over the new mass: exactly conservative, and a uniform
+                   metallicity stays uniform to round-off (the metal and mass increments carry the same weights) */
+                for(int k_z = 0; k_z < NUM_METAL_SPECIES; k_z++) {
+                    double z_upd = ((double)pp[i].Metallicity[k_z] * (double)cell[i].MassTrue + (double)cell[i].dMetalMass[k_z]) / m_upd;
+                    if(!(z_upd >= 0)) {z_upd = 0;} /* round-off below zero (an outflow-limited cell); never expected otherwise */
+                    pp[i].Metallicity[k_z] = (MyFloat)z_upd;
+                    cell[i].dMetalMass[k_z] = 0;
+                }
+#endif
 
                 cell[i].MassTrue = m_upd;
                 pp[i].Mass       = m_upd;
@@ -390,7 +408,10 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         }
         const double v_old = cell[i].Volume_ExplicitInt;
         double v_kicked = v_old + dv_kick;
-        if(v_kicked <= 0.1 * v_old) {v_kicked = v_old * exp(DMAX(-2.0, dv_kick / v_old));}
+        if(v_kicked <= 0.1 * v_old) {
+            v_kicked = v_old * exp(DMAX(-2.0, dv_kick / v_old)); /* limits this cell only, not its partners: changes the total volume */
+            swept_volume_limiter_count(swept_volume_limiter_counts_ptr, SWEPT_VOLUME_LIMITER_KICK_DECREMENT);
+        }
         cell[i].Volume_ExplicitInt = v_kicked;
         if(!timebin_active[pp[i].TimeBin]) {
             cell[i].Volume_Pred = v_kicked;
@@ -714,11 +735,11 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         {
             do_kick_for_extra_physics_impl(i, tstart, tend, dt_entr, pp, cell);
 
-#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE || defined(HYDRO_PSEUDOSPECTRAL)
             if(mode == 0)
             {
                 /* Keep VelPred in sync with post-opening-gravity-kick Vel for
-                 * Strang-split gravity + MUSCL-Hancock hydro. */
+                 * Strang-split gravity + MUSCL-Hancock hydro (or the spectral RK step). */
                 cell[i].VelPred = pp[i].Vel;
             }
 #endif

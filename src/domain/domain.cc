@@ -488,14 +488,36 @@ void domain_init_timebin_costs(void)
     sumup_large_ints(TIMEBINS, TimeBinCountGas, tot_count_gas);
 
     /* Always include the highest occupied timebin: the work recorded on its steps is as real as the
-       work on the steps of the bin that happens to be active at this decomposition */
+       work on the steps of the bin that happens to be active at this decomposition.
+       Lower timebins (and independently their gas/hydro cost) are balanced only when their
+       cumulative active count is large enough that indivisible DOMAIN_COST_REFINE_MIN_COUNT
+       leaves stay below LIGHT_REPARTITION_LEAF_SHARE_LIMIT / NTask. Otherwise a handful of
+       active particles in a deep bin pins one leaf's normalized share near 1.0, blinding the
+       minimax swap optimizer on all coarser bins and pinning domain_leaf_share_after_full so
+       lightweight repartition can never give way to a full top-tree rebuild. */
+    long long cum_count[TIMEBINS], cum_count_gas[TIMEBINS];
+    long long run_count = 0, run_count_gas = 0;
+    for(int b = 0; b < TIMEBINS; b++)
+    {
+        /* Use scalar running accumulators rather than ((b > 0) ? cum_count[b - 1] : 0):
+           nvc++ 26.9 (-tp neoverse-v2) misses the loop-carried dependence across the
+           ternary and SVE-vectorizes the prefix sum across lanes, reading uninitialized
+           stack memory and diverging across ranks. */
+        run_count        += tot_count[b];
+        run_count_gas    += tot_count_gas[b];
+        cum_count[b]     = run_count;
+        cum_count_gas[b] = run_count_gas;
+    }
+    const long long min_active_to_balance = (long long) ceil(((double) DOMAIN_COST_REFINE_MIN_COUNT / LIGHT_REPARTITION_LEAF_SHARE_LIMIT) * (double) NTask);
+
     ListOfTimeBinsToBeBalanced[0] = All.HighestOccupiedTimeBin;
     NumTimeBinsToBeBalanced = 1;
 
-    /* Add all lower timebins that have particles */
+    /* Add lower occupied timebins that have enough cumulative active particles to balance across ranks */
     for(int i = All.HighestOccupiedTimeBin - 1; i >= 0; i--)
     {
-        if(tot_count[i] > 0 || tot_count_gas[i] > 0)
+        if((tot_count[i] > 0 || tot_count_gas[i] > 0) &&
+           (cum_count[i] >= min_active_to_balance || cum_count_gas[i] >= min_active_to_balance))
         {
             ListOfTimeBinsToBeBalanced[NumTimeBinsToBeBalanced] = i;
             NumTimeBinsToBeBalanced++;
@@ -608,11 +630,18 @@ void domain_init_timebin_costs(void)
     }
 
     /* Normalization: each timebin's total cost normalizes to ~1, so all timebins
-       contribute equally to the composite cost used for tree splitting */
+       contribute equally to the composite cost used for tree splitting. For lower
+       bins (n > 0), only normalize the gravity or hydro component if its own
+       cumulative active count clears min_active_to_balance (e.g. a gas-poor core
+       with thousands of active stars/DM but 2 active gas cells still balances
+       gravity without letting those 2 gas cells pin the hydro minimax share to 1). */
     for(int n = 0; n < NumTimeBinsToBeBalanced; n++)
     {
-        GravCostNormFactors[n] = (GravCostPerListedTimeBin[n] > 0) ? 1.0 / GravCostPerListedTimeBin[n] : 0.0;
-        HydroCostNormFactors[n] = (HydroCostPerListedTimeBin[n] > 0) ? 1.0 / HydroCostPerListedTimeBin[n] : 0.0;
+        const int b = ListOfTimeBinsToBeBalanced[n];
+        const int ok_grav  = (n == 0) || (cum_count[b]     >= min_active_to_balance);
+        const int ok_hydro = (n == 0) || (cum_count_gas[b] >= min_active_to_balance);
+        GravCostNormFactors[n]  = (ok_grav  && GravCostPerListedTimeBin[n]  > 0) ? 1.0 / GravCostPerListedTimeBin[n]  : 0.0;
+        HydroCostNormFactors[n] = (ok_hydro && HydroCostPerListedTimeBin[n] > 0) ? 1.0 / HydroCostPerListedTimeBin[n] : 0.0;
     }
 
     /* Load normalization */

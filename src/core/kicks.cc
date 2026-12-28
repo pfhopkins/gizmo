@@ -380,6 +380,11 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 {
     struct DriftKickTableView tables = drift_kick_table_view_host();
     struct EosTableView eos_tables = eos_tables_view();
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    unsigned long long *sv_counts = swept_volume_limiter_counts();
+#else
+    unsigned long long *sv_counts = NULL;
+#endif
     bool skip_grav_kick = false;
     bool skip_hydro_kick = false;
 #ifdef GRAVITY_DEEP_ORBIT
@@ -394,7 +399,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
     if(ml_superstep_is_kick_suppressed(i, mode)) {skip_grav_kick = true;}
     if(ml_superstep_is_hydro_kick_suppressed(i, mode)) {skip_hydro_kick = true;}
 #endif
-    do_the_kick_impl(i, tstart, tend, tcurrent, mode, P, CellP, TimeBinActive, &tables, &eos_tables, regular_closing_kick, skip_grav_kick, skip_hydro_kick);
+    do_the_kick_impl(i, tstart, tend, tcurrent, mode, P, CellP, TimeBinActive, &tables, &eos_tables, regular_closing_kick, sv_counts, skip_grav_kick, skip_hydro_kick);
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     host_walk_shadow_update_particle(i);
 #endif

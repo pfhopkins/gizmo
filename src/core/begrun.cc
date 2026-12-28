@@ -32,6 +32,10 @@ static int g_ml_smoke_mode_param = 1;
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 #include "../galaxy_sf/single_star_imf.h"
 #endif
+#ifdef HYDRO_REGULAR_GRID
+#include "../system/gpu_particles_arena.h"  /* gpu_particles_arena_invalidate */
+#include "../mesh/gpu_neighbor_list.h"      /* gizmo_mark_kernel_radius_dirty_range */
+#endif
 
 
 /*! \file begrun.c
@@ -178,6 +182,10 @@ void begrun(void)
    * mymalloc_init) may have failed on >=1 rank. Catch before anything touches
    * the arena; return drains to main()'s post-begrun finalize. */
   if(gizmo_poll_controlled_stop()) return;
+
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+  (void) swept_volume_limiter_counts(); /* allocate the limiter counters here, on one thread: the kicks that count into them run inside OpenMP loops */
+#endif
 
 #ifdef GR_TABULATED_COSMOLOGY
 #ifdef GR_TABULATED_COSMOLOGY_W
@@ -834,15 +842,27 @@ void begrun(void)
        * the way in and would otherwise look as though they had been applied. */
       report_parameters_a_restart_cannot_change(&all);
 
-#ifdef HYDRO_REGULAR_GRID
+#if defined(HYDRO_REGULAR_GRID) && !defined(HYDRO_PSEUDOSPECTRAL) /* the pseudospectral grid is restored with All */
       /* Refresh grid spacing, cell volume, and compact kernel radius from the
        * restored lattice so changing HYDRO_REGULAR_GRID_LIMITER across a binary
        * restart never leaves a stale RegularGridKernelRadius or P[].KernelRadius. */
       init_regular_grid_geometry();
 #if HYDRO_REGULAR_GRID_STATIC
       if(All.RegularGridKernelRadius > 0.0) {
+          int rg_radius_changed = 0;
           for(int i_rg = 0; i_rg < N_gas; i_rg++) {
-              if(P[i_rg].Type == 0) { P[i_rg].KernelRadius = (MyFloat)All.RegularGridKernelRadius; }
+              if(P[i_rg].Type == 0 && P[i_rg].KernelRadius != (MyFloat)All.RegularGridKernelRadius) {
+                  P[i_rg].KernelRadius = (MyFloat)All.RegularGridKernelRadius; rg_radius_changed = 1;
+              }
+          }
+          /* the restart brought back the tree, whose node radii (hmax) hold the old kernel radii, and restart() has already put the
+             particles on the device: when a radius changed, tell the neighbour indexes, drop the device copy, and rebuild the tree
+             (with its node radii) on the first step. A restart that changes nothing does none of this. */
+          MPI_Allreduce(MPI_IN_PLACE, &rg_radius_changed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+          if(rg_radius_changed) {
+              gizmo_mark_kernel_radius_dirty_range(0, N_gas);
+              gpu_particles_arena_invalidate();
+              TreeReconstructFlag = 1;
           }
       }
 #endif
@@ -4569,6 +4589,9 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
       All.Timebase_interval *= 2.0;
       ti_end /= 2;
       All.Ti_Current /= 2;
+#ifdef HYDRO_PSEUDOSPECTRAL
+      All.Pseudospectral_Ti_Current /= 2;
+#endif
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
       All.Ti_Photoion /= 2;
       for(i = 0; i < N_gas; i++) {CellP[i].PhotoionizedUntil = CellP[i].PhotoionizedUntil / 2 + (CellP[i].PhotoionizedUntil & 1);} /* rounded up: a valid mark stays valid */

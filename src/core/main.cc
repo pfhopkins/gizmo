@@ -281,6 +281,9 @@ int main(int argc, char **argv)
 
   mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
   gizmo_kokkos_drain_device();    /* guarded device drain before releasing accelerator/ML pools */
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+  swept_volume_limiter_free();    /* Kokkos shared space: before Kokkos is finalised */
+#endif
 #ifdef GRAVITY_SHARED_FIELD_PATCHES
   ml_sfp_finalize();
 #endif

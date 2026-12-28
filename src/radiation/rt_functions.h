@@ -2643,7 +2643,7 @@ double rt_update_driftkick_and_ir_kappa_ebar(int i, double dt_entr, struct parti
 /* ========================================================================
  * rt_apply_radpressure_work_cell — SSOT per-cell radiation pressure force
  * and radiation-gas PdV work terms (shared verbatim between
- * hydro_toplevel.cc and ml_op_rt.cc; host external emitted by rt_utilities.cc).
+ * hydro_toplevel.cc and rt_implicit_schur.cc; host external emitted by rt_utilities.cc).
  * ======================================================================== */
 KOKKOS_INLINE_FUNCTION
 void rt_apply_radpressure_work_cell(int i, double dt_rt, struct particle_data *pp, struct gas_cell_data *cell)
