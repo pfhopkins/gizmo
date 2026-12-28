@@ -2760,11 +2760,18 @@ static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const
             const double da_dip  = 2.0 * G_const * mj * (dr_j + dr_in) / (d_raw_min * d_raw_min * d_raw_min);
             loc_sum[1] += std::min(da_tri, da_dip);
         } else {
-            /* Inside softening support: NEVER apply Newtonian 2*G*m/h^3! Under AGS, veto any
-             * non-negligible perturber entering softening support; otherwise bound with exact
-             * compiled kernel slope (2*kernel_gravity(0,1,1,1)) capped by 2*c_peak*G*m/h_eff^2. */
-            const double h_eff = std::max(1.0e-6 * r_cut,
-                (h_pock_soft_min > 0.0) ? std::min(h_sj, h_pock_soft_min) : h_sj);
+            /* Inside softening support: NEVER apply Newtonian 2*G*m/h^3!
+             * For GIZMO's symmetrized pairwise softening 0.5*(F(r,h_i)+F(r,h_j)):
+             *  - If d_raw_min > h_pock_soft_max, exterior particle j NEVER enters any pocket
+             *    member's softening sphere h_i (only its own large ambient h_sj overlaps!), so
+             *    both the Newtonian h_i half (1/d_raw_min^2) and the softened h_j + AGS zeta_j
+             *    half (1/h_sj^2) are rigorously bounded by h_eff = min(d_raw_min, h_sj).
+             *  - If d_raw_min <= h_pock_soft_max, j can enter h_i, so bound conservatively with
+             *    h_eff = min(h_sj, h_pock_soft_min). */
+            const double h_bound = (d_raw_min > h_pock_soft_max)
+                                 ? std::min(d_raw_min, h_sj)
+                                 : ((h_pock_soft_min > 0.0) ? std::min(h_sj, h_pock_soft_min) : h_sj);
+            const double h_eff = std::max(1.0e-6 * r_cut, h_bound);
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
             if((c_kern_peak * G_const * mj / (h_eff * h_eff)) * dt_w > 0.005 * v_char) {
                 pen_loc = 1;
@@ -2890,7 +2897,10 @@ static double cf_compute_rms_diff_collective(const std::vector<MlCfMemberState> 
 {
     const double r_norm = std::max(1.0e-6, pm.r_cut);
     const double v_norm = std::max(1.0e-6, cf_compute_v_scale_collective(st_cmp, pm));
-    double loc_s6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    /* Combine robust per-particle L1 residuals (symmetric log-space for u and rho so isolated
+     * Mach-10 shocked cells do not explode linear L2) with exact global macroscopic integral
+     * checks (total thermal U and total kinetic K in the pocket frame). */
+    double loc_s10[10] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     const size_t n_cmp = std::min({st_cmp.size(), a_out.size(), b_out.size()});
     for(size_t k = 0; k < n_cmp; k++) {
         double dx = a_out[k].x1[0] - b_out[k].x1[0];
@@ -2900,27 +2910,37 @@ static double cf_compute_rms_diff_collective(const std::vector<MlCfMemberState> 
         const double dvx = a_out[k].v1[0] - b_out[k].v1[0];
         const double dvy = a_out[k].v1[1] - b_out[k].v1[1];
         const double dvz = a_out[k].v1[2] - b_out[k].v1[2];
-        loc_s6[0] += (dx*dx + dy*dy + dz*dz) / (r_norm * r_norm);
-        loc_s6[1] += (dvx*dvx + dvy*dvy + dvz*dvz) / (v_norm * v_norm);
-        loc_s6[4] += 1.0;
+        loc_s10[0] += std::sqrt(dx*dx + dy*dy + dz*dz) / r_norm;
+        loc_s10[1] += std::sqrt(dvx*dvx + dvy*dvy + dvz*dvz) / v_norm;
+        loc_s10[4] += 1.0;
+        const double mk = std::max(0.0, st_cmp[k].mass);
+        const double vax = a_out[k].v1[0] - pm.v_com[0], vay = a_out[k].v1[1] - pm.v_com[1], vaz = a_out[k].v1[2] - pm.v_com[2];
+        const double vbx = b_out[k].v1[0] - pm.v_com[0], vby = b_out[k].v1[1] - pm.v_com[1], vbz = b_out[k].v1[2] - pm.v_com[2];
+        loc_s10[6] += 0.5 * mk * (vax*vax + vay*vay + vaz*vaz);
+        loc_s10[7] += 0.5 * mk * (vbx*vbx + vby*vby + vbz*vbz);
         if(st_cmp[k].is_gas) {
-            const double u_ref = std::max(pm.u_min, b_out[k].u1);
-            const double eu = (a_out[k].u1 - b_out[k].u1) / u_ref;
-            const double er = std::log(std::max(1.0e-30, a_out[k].rho1) /
-                                       std::max(1.0e-30, b_out[k].rho1));
-            loc_s6[2] += eu * eu;
-            loc_s6[3] += er * er;
-            loc_s6[5] += 1.0;
+            const double ua = std::max(pm.u_min, a_out[k].u1);
+            const double ub = std::max(pm.u_min, b_out[k].u1);
+            const double eu = std::fabs(std::log(ua / ub));
+            const double er = std::fabs(std::log(std::max(1.0e-30, a_out[k].rho1) /
+                                                 std::max(1.0e-30, b_out[k].rho1)));
+            loc_s10[2] += eu;
+            loc_s10[3] += er;
+            loc_s10[5] += 1.0;
+            loc_s10[8] += mk * ua;
+            loc_s10[9] += mk * ub;
         }
     }
-    double glob_s6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    MPI_Allreduce(loc_s6, glob_s6, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    if(!(glob_s6[4] > 0.0)) {return 1.0;}
-    const double ex = std::sqrt(glob_s6[0] / glob_s6[4]);
-    const double ev = std::sqrt(glob_s6[1] / glob_s6[4]);
-    const double eu = (glob_s6[5] > 0.0) ? std::sqrt(glob_s6[2] / glob_s6[5]) : 0.0;
-    const double er = (glob_s6[5] > 0.0) ? std::sqrt(glob_s6[3] / glob_s6[5]) : 0.0;
-    return std::max({ex, ev, eu, er});
+    double glob_s10[10] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_s10, glob_s10, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    if(!(glob_s10[4] > 0.0)) {return 1.0;}
+    const double ex = glob_s10[0] / glob_s10[4];
+    const double ev = glob_s10[1] / glob_s10[4];
+    const double eu = (glob_s10[5] > 0.0) ? (glob_s10[2] / glob_s10[5]) : 0.0;
+    const double er = (glob_s10[5] > 0.0) ? (glob_s10[3] / glob_s10[5]) : 0.0;
+    const double eK = (glob_s10[7] > 1.0e-30) ? (std::fabs(glob_s10[6] - glob_s10[7]) / glob_s10[7]) : 0.0;
+    const double eU = (glob_s10[9] > 1.0e-30) ? (std::fabs(glob_s10[8] - glob_s10[9]) / glob_s10[9]) : 0.0;
+    return std::max({ex, ev, eu, er, eK, eU});
 }
 
 /* Invalidate any pending CoreFlow gas shadow window OR active calibration cohort whose tracked
