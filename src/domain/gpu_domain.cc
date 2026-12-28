@@ -77,14 +77,31 @@ static DdBuf g_small;   /* per-destination counts, move lists */
 static DdBuf g_pack;    /* staged export records (non-direct sends) */
 static DdBuf g_xkeys;   /* direct exchange: send keys (export order), then received keys */
 static DdBuf g_xdesc;   /* direct exchange: per-round send/recv slice tables and word prefixes */
-static DdBuf g_hist;    /* device leaf histograms (OTH-05 GPU sumCost) */
+static DdBuf g_hist;    /* device leaf histograms (GPU sumCost) */
 struct GpuDomainHistState {
     bool valid = false;
     int n = 0;
     int ntl = 0;
     int nsub = 0;
+    int nsub_tot = 0;
     int ncool = 0;
     int ntb = 0;
+    int prepay = 0;
+    int grnr = -1;
+    uint64_t active_timebin_mask = 0ULL;
+    double inv_grav_total = 0.0;
+    double inv_hydro_total = 0.0;
+    double stellar_prior_scale = 0.0;
+    double subcycle_norm_factor = 0.0;
+    int subcycle_ref_bin = -1;
+    int add_subcycle_to_work = 0;
+    double cooling_norm_factor = 0.0;
+    int cooling_ref_bin = -1;
+    int add_cooling_to_work = 0;
+    signed char sub_map[TIMEBINS] = {};
+    signed char sub_hi_map[TIMEBINS] = {};
+    signed char cool_map[TIMEBINS] = {};
+    signed char last_k[TIMEBINS] = {};
     size_t n_dbl_slots = 0;
     size_t flt_off = 0;
     size_t cnt_off = 0;
@@ -1403,8 +1420,29 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
     g_hist_state.n = n;
     g_hist_state.ntl = ntl;
     g_hist_state.nsub = nsub;
+    g_hist_state.nsub_tot = nsub_tot;
     g_hist_state.ncool = ncool;
     g_hist_state.ntb = ntb;
+    g_hist_state.prepay = prepay;
+    g_hist_state.grnr = grnr;
+    g_hist_state.active_timebin_mask = active_mask;
+    g_hist_state.inv_grav_total = inv_grav;
+    g_hist_state.inv_hydro_total = inv_hydro;
+    g_hist_state.stellar_prior_scale = stellar_scale;
+    g_hist_state.subcycle_norm_factor = sub_norm;
+    g_hist_state.subcycle_ref_bin = sub_ref_bin;
+    g_hist_state.add_subcycle_to_work = add_sub_to_work;
+    g_hist_state.cooling_norm_factor = cool_norm;
+    g_hist_state.cooling_ref_bin = cool_ref_bin;
+    g_hist_state.add_cooling_to_work = add_cool_to_work;
+    memcpy(g_hist_state.sub_map,    sb_map.map,    sizeof(g_hist_state.sub_map));
+    memcpy(g_hist_state.sub_hi_map, sb_hi_map.map, sizeof(g_hist_state.sub_hi_map));
+    memcpy(g_hist_state.cool_map,   cb_map.map,    sizeof(g_hist_state.cool_map));
+#if (DOMAIN_TIMEBINS == 1)
+    memcpy(g_hist_state.last_k, lk.map, sizeof(g_hist_state.last_k));
+#else
+    memset(g_hist_state.last_k, 0, sizeof(g_hist_state.last_k));
+#endif
     g_hist_state.n_dbl_slots = n_dbl_slots;
     g_hist_state.flt_off = flt_off;
     g_hist_state.cnt_off = cnt_off;
@@ -1547,8 +1585,46 @@ int gpu_domain_sumcost_leaves_copy_d2h(const struct GpuDomainSumCostParams *para
     const int ntb = 0;
     (void) bin_grav_out; (void) bin_hydro_out;
 #endif
+    const int nsub_tot = (nsub > 1)
+        ? ((params->n_sub_total_bands > 0 && params->n_sub_total_bands <= nsub) ? params->n_sub_total_bands : nsub)
+        : nsub;
+    const int nsub_hi = (nsub > 1) ? (nsub - nsub_tot) : 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    const int add_sub_req = params->add_subcycle_to_work;
+#else
+    const int add_sub_req = 0;
+#endif
+#ifdef DOMAIN_COOLING_WORK_BALANCED
+    const int add_cool_req = params->add_cooling_to_work;
+#else
+    const int add_cool_req = 0;
+#endif
     if(g_hist_state.n != params->n || g_hist_state.ntl != ntl || g_hist_state.nsub != nsub ||
-       g_hist_state.ncool != ncool || g_hist_state.ntb != ntb) {return 0;}
+       g_hist_state.nsub_tot != nsub_tot || g_hist_state.ncool != ncool || g_hist_state.ntb != ntb ||
+       g_hist_state.prepay != params->prepay || g_hist_state.grnr != params->grnr ||
+       g_hist_state.active_timebin_mask != params->active_timebin_mask ||
+       g_hist_state.inv_grav_total != params->inv_grav_total ||
+       g_hist_state.inv_hydro_total != params->inv_hydro_total ||
+       g_hist_state.stellar_prior_scale != params->stellar_prior_scale ||
+       g_hist_state.subcycle_norm_factor != params->subcycle_norm_factor ||
+       g_hist_state.subcycle_ref_bin != params->subcycle_ref_bin ||
+       g_hist_state.add_subcycle_to_work != add_sub_req ||
+       g_hist_state.cooling_norm_factor != params->cooling_norm_factor ||
+       g_hist_state.cooling_ref_bin != params->cooling_ref_bin ||
+       g_hist_state.add_cooling_to_work != add_cool_req) {return 0;}
+    if(nsub > 1) {
+        if(!params->sub_band_for_bin || memcmp(g_hist_state.sub_map, params->sub_band_for_bin, TIMEBINS) != 0) {return 0;}
+        if(nsub_hi > 0 && (!params->sub_hi_band_for_bin || memcmp(g_hist_state.sub_hi_map, params->sub_hi_band_for_bin, TIMEBINS) != 0)) {return 0;}
+    }
+    if(ncool > 0) {
+        if(!params->cool_band_for_bin || memcmp(g_hist_state.cool_map, params->cool_band_for_bin, TIMEBINS) != 0) {return 0;}
+    }
+#if (DOMAIN_TIMEBINS == 1)
+    if(!params->last_k_for_bin) {return 0;}
+    for(int b = 0; b < TIMEBINS; b++) {
+        if(g_hist_state.last_k[b] != (signed char) params->last_k_for_bin[b]) {return 0;}
+    }
+#endif
 
     char *d_hist_raw = static_cast<char *>(g_hist.p);
     const double *d_dbl = reinterpret_cast<const double *>(d_hist_raw);

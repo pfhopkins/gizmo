@@ -1052,6 +1052,7 @@ static void domain_init_subcycle_work_total(void)
         {
             NumSubcycleHiBands = 0;
             for(int b = 0; b < TIMEBINS; b++) {SubcycleHiBandForBin[b] = -1;}
+            if(NumSubcycleTotalBands == 1) {SubcycleBandNormFactor[0] = SubcycleWorkNormFactor;}
             if(persist_hyst) {g_prev_sub_hi_active = 0; g_prev_sub_hi_band_mask = 0ULL;}
         }
     }
@@ -2214,14 +2215,85 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 
 
 /*! Lightweight domain repartition: reuses the existing top-tree structure and Peano-Hilbert keys,
- *  only recomputing particle costs, re-splitting, and exchanging particles that changed domain.
- *  Skips: key computation, sorting, top-tree building/combining, and PH reorder.
- *  This is O(N) instead of O(N log N) and avoids expensive MPI tree combination. */
+ *  recomputing particle costs, re-splitting, and exchanging particles that changed domain, while
+ *  preserving periodic local Peano-Hilbert reordering on the MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS cadence.
+ *  Skips top-tree building/combining and avoids expensive MPI tree combination. */
 /*! do_particle_mergesplit_key carries the same meaning as in domain_Decomposition: whether this call
     is also the step's refinement pass.  It is 0 when the repartition is being used only to restore
     geometric particle ownership -- a tree rebuild whose particles have drifted into top-leaves owned
     by other tasks needs their ownership back, but must not refine the fluid a second time in the
     same step. */
+/* Single-source-of-truth builder for GPU leaf-costing parameters shared by the segment cand1-first
+ * fast path and domain_sumCost_impl(), guaranteeing identical kernel inputs across fast-path and fallback. */
+static void domain_fill_gpu_sumcost_params(struct GpuDomainSumCostParams &sp,
+                                           int nsub_alloc, int add_sub_to_wk,
+                                           int ncool_alloc, int add_cool_to_wk,
+                                           int ntb, const int *last_k_for_bin)
+{
+    sp = {};
+    sp.n = NumPart;
+    sp.n_topnodes = NTopnodes;
+    sp.n_topleaves = NTopleaves;
+    sp.prepay = g_domain_gpu_light_prepay;
+#ifdef SUBFIND
+    sp.grnr = GrNr;
+#else
+    sp.grnr = -1;
+#endif
+    sp.active_timebin_mask = g_domain_gpu_light_active_mask;
+    sp.inv_grav_total = g_domain_gpu_light_inv_grav;
+    sp.inv_hydro_total = g_domain_gpu_light_inv_hydro;
+    sp.stellar_prior_scale = domain_stellar_prior_scale;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    sp.subcycle_norm_factor = SubcycleWorkNormFactor;
+    sp.subcycle_ref_bin = SubcycleWorkRefBin;
+    sp.n_sub_bands = nsub_alloc;
+#if !(DOMAIN_TIMEBINS == 1)
+    sp.n_sub_total_bands = (nsub_alloc > 1) ? NumSubcycleTotalBands : nsub_alloc;
+    sp.sub_band_for_bin = (nsub_alloc > 1) ? SubcycleBandForBin : NULL;
+    sp.sub_hi_band_for_bin = (nsub_alloc > 1 && NumSubcycleHiBands > 0) ? SubcycleHiBandForBin : NULL;
+    sp.add_subcycle_to_work = add_sub_to_wk;
+#else
+    (void) add_sub_to_wk;
+    sp.n_sub_total_bands = nsub_alloc;
+    sp.sub_band_for_bin = NULL;
+    sp.sub_hi_band_for_bin = NULL;
+    sp.add_subcycle_to_work = 0;
+#endif
+#else
+    (void) nsub_alloc; (void) add_sub_to_wk;
+    sp.subcycle_norm_factor = 0.0;
+    sp.subcycle_ref_bin = -1;
+    sp.n_sub_bands = 0;
+    sp.n_sub_total_bands = 0;
+    sp.sub_band_for_bin = NULL;
+    sp.sub_hi_band_for_bin = NULL;
+    sp.add_subcycle_to_work = 0;
+#endif
+#ifdef DOMAIN_COOLING_WORK_BALANCED
+    sp.cooling_norm_factor = (ncool_alloc > 0) ? CoolingWorkNormFactor : 0.0;
+    sp.cooling_ref_bin = GasWorkRefBin;
+    sp.n_cool_bands = ncool_alloc;
+    sp.cool_band_for_bin = (ncool_alloc > 0) ? CoolingBandForBin : NULL;
+    sp.add_cooling_to_work = add_cool_to_wk;
+#else
+    (void) ncool_alloc; (void) add_cool_to_wk;
+    sp.cooling_norm_factor = 0.0;
+    sp.cooling_ref_bin = -1;
+    sp.n_cool_bands = 0;
+    sp.cool_band_for_bin = NULL;
+    sp.add_cooling_to_work = 0;
+#endif
+#if (DOMAIN_TIMEBINS == 1)
+    sp.ntb = ntb;
+    sp.last_k_for_bin = last_k_for_bin;
+#else
+    (void) ntb; (void) last_k_for_bin;
+    sp.ntb = 0;
+    sp.last_k_for_bin = NULL;
+#endif
+}
+
 void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_key, bool preserve_work_history)
 {
     /* fall back to full decomposition if persistent state is not available, or if
@@ -2574,13 +2646,16 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     int kept_owners = 0;
     int fast_cand1_accepted = 0;
     int gpu_leaves_dev_ok = 0;
+    domain_keep_owners_diag_last_winner = KeepFresh;
+    g_domain_keep_last_prev_kept = 0;
 
 #if !(DOMAIN_TIMEBINS == 1)
-    /* OTH-05 segment-granularity cand1-first fast path: accumulate leaf histograms on device once,
-     * reduce leaves -> segments on device (~112 KB D2H + 1 tiny Allreduce), prove give_way_to_full==0
-     * via conservative segment upper bound (0.99 * 4.0 / NTask), and accept cand1 immediately when
-     * feasible, memory-safe, and byte-bounded (<= 2% total bytes moved). Any decline reuses the
-     * already-populated device leaf histograms in domain_sumCost_impl() with ZERO second particle walk. */
+    /* Segment-granularity cand1-first fast path: accumulate leaf histograms on device once,
+     * reduce leaves -> segments on device (n_segments * n_q doubles D2H + 1 Allreduce), prove
+     * give_way_to_full==0 via conservative segment upper bound (0.99 * 4.0 / NTask), and accept
+     * cand1 immediately when feasible, memory-safe, and byte-bounded (<= 2% total bytes moved).
+     * Any decline reuses the already-populated device leaf histograms in domain_sumCost_impl()
+     * with zero second particle walk. */
     {
         int fast_eligible = (NTask > 1 && !UseAllParticles && !domain_no_work_recorded
                              && NTopleaves > 0 && n_segments_light > 0 && g_domain_gpu_light_cost_active) ? 1 : 0;
@@ -2648,32 +2723,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
             const int ncool_fast = 0;
             const int add_cool_fast = 0;
 #endif
-            struct GpuDomainSumCostParams sp = {};
-            sp.n = NumPart;
-            sp.n_topnodes = NTopnodes;
-            sp.n_topleaves = NTopleaves;
-            sp.prepay = g_domain_gpu_light_prepay;
-            sp.grnr = -1;
-            sp.active_timebin_mask = g_domain_gpu_light_active_mask;
-            sp.inv_grav_total = g_domain_gpu_light_inv_grav;
-            sp.inv_hydro_total = g_domain_gpu_light_inv_hydro;
-            sp.stellar_prior_scale = domain_stellar_prior_scale;
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-            sp.subcycle_norm_factor = SubcycleWorkNormFactor;
-            sp.subcycle_ref_bin = SubcycleWorkRefBin;
-            sp.n_sub_bands = nsub_fast;
-            sp.n_sub_total_bands = (nsub_fast > 1) ? NumSubcycleTotalBands : nsub_fast;
-            sp.sub_band_for_bin = (nsub_fast > 1) ? SubcycleBandForBin : NULL;
-            sp.sub_hi_band_for_bin = (nsub_fast > 1 && NumSubcycleHiBands > 0) ? SubcycleHiBandForBin : NULL;
-            sp.add_subcycle_to_work = add_sub_fast;
-#endif
-#ifdef DOMAIN_COOLING_WORK_BALANCED
-            sp.cooling_norm_factor = (ncool_fast > 0) ? CoolingWorkNormFactor : 0.0;
-            sp.cooling_ref_bin = GasWorkRefBin;
-            sp.n_cool_bands = ncool_fast;
-            sp.cool_band_for_bin = (ncool_fast > 0) ? CoolingBandForBin : NULL;
-            sp.add_cooling_to_work = add_cool_fast;
-#endif
+            struct GpuDomainSumCostParams sp;
+            domain_fill_gpu_sumcost_params(sp, nsub_fast, add_sub_fast, ncool_fast, add_cool_fast, 0, NULL);
             const int n_q_raw = 4 + nsub_fast + ncool_fast;
             std::vector<double> seg_raw;
             int seg_gpu_ok = 0;
@@ -2758,10 +2809,11 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 const int n_q_fast = 4 + has_sub_fast + has_cool_fast;
                 int fast_solve_ok = 1;
                 std::vector<double> fast_seg_tbl, fast_bound, fast_roundoff, fast_prev_bytes;
-                std::vector<int> fast_cand1_owner;
+                std::vector<int> fast_cand1_owner, per_task_inst;
                 double fast_c1_solve_s = 0.0;
                 try
                 {
+                    per_task_inst.assign((size_t) NTask, 0);
                     fast_seg_tbl.resize((size_t) n_segments_light * (size_t) n_q_fast, 0.0);
                     for(int s = 0; s < n_segments_light; s++)
                     {
@@ -2874,7 +2926,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 
                 if(fast_cand1_accepted)
                 {
-                    std::vector<int> per_task_inst((size_t) NTask, 0);
+                    std::fill(per_task_inst.begin(), per_task_inst.end(), 0);
                     for(int t = 0; t < NTask; t++)
                     {
                         list_load[t] = 0; list_loadgas[t] = 0;
@@ -2904,6 +2956,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 
                     g_domain_particle_leaf_n = NumPart;
                     g_domain_particle_leaf_on_device = 1;
+                    g_local_leaf_counts_valid = 0;
                     g_domain_phase_diag.gpu_sumcost_ok++;
                     g_domain_phase_diag.fast_cand1_ok++;
                     g_domain_phase_diag.sumcost += t_dl_sum;
@@ -2912,13 +2965,6 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                         g_domain_phase_diag.split_c1 += timediff(fast_c1_t0, my_second());
                         g_domain_phase_diag.split_c1_solve += fast_c1_solve_s;
                     }
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-                    g_subcycle_bands_filled = nsub_fast;
-                    g_subcycle_total_bands_filled = (nsub_fast > 1) ? NumSubcycleTotalBands : 1;
-#endif
-#ifdef DOMAIN_COOLING_WORK_BALANCED
-                    g_cooling_bands_filled = ncool_fast;
-#endif
                     domain_keep_owners_diag_calls++;
                     domain_keep_owners_diag_cand1++;
                     domain_keep_owners_diag_last_winner = KeepCand1;
@@ -11274,12 +11320,13 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
                 const double raw_s_ = dp_subcycle_raw_work(n); \
                 if(raw_s_ > 0.0) { \
                     const int sb_ = (int) SubcycleBandForBin[tb_]; \
-                    if(sb_ >= 0 && sb_ < NumSubcycleTotalBands) {wsub[(size_t) sb_ * (size_t)(stride) + (size_t)(no)] += (float) raw_s_;} \
+                    if(sb_ >= 0 && sb_ < NumSubcycleTotalBands && sb_ < nsub_alloc) {wsub[(size_t) sb_ * (size_t)(stride) + (size_t)(no)] += (float) raw_s_;} \
                     if(NumSubcycleHiBands > 0) { \
                         const double raw_shi_ = domain_subcycle_hifreq_raw_work_from_raw(raw_s_); \
                         if(raw_shi_ > 0.0) { \
                             const int sb_hi_ = (int) SubcycleHiBandForBin[tb_]; \
-                            if(sb_hi_ >= 0 && sb_hi_ < NumSubcycleHiBands) {wsub[(size_t)(NumSubcycleTotalBands + sb_hi_) * (size_t)(stride) + (size_t)(no)] += (float) raw_shi_;} \
+                            const int hi_slot_ = NumSubcycleTotalBands + sb_hi_; \
+                            if(sb_hi_ >= 0 && sb_hi_ < NumSubcycleHiBands && hi_slot_ < nsub_alloc) {wsub[(size_t) hi_slot_ * (size_t)(stride) + (size_t)(no)] += (float) raw_shi_;} \
                         } \
                     } \
                     if(add_to_wk) {wk[no] += (float)(SubcycleWorkNormFactor * raw_s_ * domain_subcycle_freq_scale(tb_, SubcycleWorkRefBin));} \
@@ -11342,63 +11389,11 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
   int gpu_sumcost_ran = 0;
   if(g_domain_gpu_light_cost_active && topNodes == NULL && NTopleaves > 0 && !domain_no_work_recorded)
   {
-      struct GpuDomainSumCostParams sp = {};
-      sp.n = NumPart;
-      sp.n_topnodes = NTopnodes;
-      sp.n_topleaves = NTopleaves;
-      sp.prepay = g_domain_gpu_light_prepay;
-#ifdef SUBFIND
-      sp.grnr = GrNr;
-#else
-      sp.grnr = -1;
-#endif
-      sp.active_timebin_mask = g_domain_gpu_light_active_mask;
-      sp.inv_grav_total = g_domain_gpu_light_inv_grav;
-      sp.inv_hydro_total = g_domain_gpu_light_inv_hydro;
-      sp.stellar_prior_scale = domain_stellar_prior_scale;
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-      sp.subcycle_norm_factor = SubcycleWorkNormFactor;
-      sp.subcycle_ref_bin = SubcycleWorkRefBin;
-      sp.n_sub_bands = nsub_alloc;
-#if !(DOMAIN_TIMEBINS == 1)
-      sp.n_sub_total_bands = (nsub_alloc > 1) ? NumSubcycleTotalBands : nsub_alloc;
-      sp.sub_band_for_bin = (nsub_alloc > 1) ? SubcycleBandForBin : NULL;
-      sp.sub_hi_band_for_bin = (nsub_alloc > 1 && NumSubcycleHiBands > 0) ? SubcycleHiBandForBin : NULL;
-      sp.add_subcycle_to_work = add_sub_to_wk;
-#else
-      sp.n_sub_total_bands = nsub_alloc;
-      sp.sub_band_for_bin = NULL;
-      sp.sub_hi_band_for_bin = NULL;
-      sp.add_subcycle_to_work = 0;
-#endif
-#else
-      sp.subcycle_norm_factor = 0.0;
-      sp.subcycle_ref_bin = -1;
-      sp.n_sub_bands = 0;
-      sp.n_sub_total_bands = 0;
-      sp.sub_band_for_bin = NULL;
-      sp.sub_hi_band_for_bin = NULL;
-      sp.add_subcycle_to_work = 0;
-#endif
-#ifdef DOMAIN_COOLING_WORK_BALANCED
-      sp.cooling_norm_factor = (ncool_alloc > 0) ? CoolingWorkNormFactor : 0.0;
-      sp.cooling_ref_bin = GasWorkRefBin;
-      sp.n_cool_bands = ncool_alloc;
-      sp.cool_band_for_bin = (ncool_alloc > 0) ? CoolingBandForBin : NULL;
-      sp.add_cooling_to_work = add_cool_to_wk;
-#else
-      sp.cooling_norm_factor = 0.0;
-      sp.cooling_ref_bin = -1;
-      sp.n_cool_bands = 0;
-      sp.cool_band_for_bin = NULL;
-      sp.add_cooling_to_work = 0;
-#endif
+      struct GpuDomainSumCostParams sp;
 #if (DOMAIN_TIMEBINS == 1)
-      sp.ntb = ntb;
-      sp.last_k_for_bin = last_k_for_bin;
+      domain_fill_gpu_sumcost_params(sp, nsub_alloc, add_sub_to_wk, ncool_alloc, add_cool_to_wk, ntb, last_k_for_bin);
 #else
-      sp.ntb = 0;
-      sp.last_k_for_bin = NULL;
+      domain_fill_gpu_sumcost_params(sp, nsub_alloc, add_sub_to_wk, ncool_alloc, add_cool_to_wk, 0, NULL);
 #endif
       if(reuse_device_hist)
       {
