@@ -847,6 +847,7 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                     const bool check_joint_eres =
                         ((int)as.val_eres_recs.size() == n_v_tot * 7 && as.box.has_eres_bound != 0);
                     double max_joint_rel_err = 0.0;
+                    int n_joint_va = 0;
                     for(int q = 0; q < n_v_tot; q++) {
                         const double *rec = &as.val_recs[(size_t)(ML_COOL_REC_STRIDE * q)];
                         double yo[ML_COOL_OUT_DIM] = {0.0, 0.0, 0.0}, aa[ML_MAX_WIDTH], ab[ML_MAX_WIDTH];
@@ -865,7 +866,9 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                                 const double *er = &as.val_eres_recs[(size_t)(7 * q)];
                                 const double m_q = er[0], u0_q = er[1], duh_q = er[2], u1_true = er[3];
                                 const double ep_pre = er[4], ep_post = er[5], ep_pred = er[6];
-                                if(m_q > 0.0) {
+                                if(m_q > 0.0 && std::isfinite(m_q) && std::isfinite(u0_q) &&
+                                   std::isfinite(duh_q) && std::isfinite(u1_true) &&
+                                   std::isfinite(ep_pre) && std::isfinite(ep_post) && std::isfinite(ep_pred)) {
                                     const double u_post_q = std::max(as.box.u_min, u0_q + duh_q);
                                     const double xi1_pred = cool_u_to_xi(u_post_q, as.box.u_min) + yo[0];
                                     const double u1_pred  = cool_xi_to_u(xi1_pred, as.box.u_min);
@@ -876,12 +879,14 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                                         const double jrel = fabs(dE_pred - dE_true) / E_scale;
                                         if(!std::isfinite(jrel)) {acc_ok = 0; break;}
                                         if(jrel > max_joint_rel_err) {max_joint_rel_err = jrel;}
+                                        n_joint_va++;
                                     }
                                 }
                             }
                         } else {acc_ok = 0; break;}
                     }
-                    if(check_joint_eres && (!std::isfinite(max_joint_rel_err) || max_joint_rel_err > 0.02)) {
+                    if(as.box.has_eres_bound != 0 &&
+                       (!check_joint_eres || n_joint_va < 4 || !std::isfinite(max_joint_rel_err) || max_joint_rel_err > 0.02)) {
                         acc_ok = 0;
                     }
                     rmse_val = (n_v > 0) ? sqrt(sq_err / (double)n_v) : 1.0;
@@ -1670,7 +1675,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             if(aux_ok && has_eres) {
                 has_eres_bcast = 1;
                 double max_eres_rel = 0.0;
-                int n_tr_joint = 0;
+                int n_tr_joint = 0, n_va_joint = 0;
                 for(int s = 0; s < n_samples; s++) {
                     const double *ar  = &all_aux[(size_t)s * (size_t)(3 * n_aux)];
                     const double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
@@ -1700,6 +1705,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                             va_eres_recs.push_back(sum_e_pre);
                             va_eres_recs.push_back(sum_e_post);
                             va_eres_recs.push_back(sum_e_pred);
+                            n_va_joint++;
                             const double sum_E_mag = m_s * (u0_s + u1_s) + fabs(sum_e_pre) + fabs(sum_e_post);
                             if(sum_E_mag > 1.0e-30) {
                                 const double rel_dE = fabs(sum_e_pred - sum_e_post) / sum_E_mag;
@@ -1719,7 +1725,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                         }
                     }
                 }
-                if(!std::isfinite(max_eres_rel) || max_eres_rel > 0.02 || n_tr_joint < 16) {aux_ok = 0;}
+                if(!std::isfinite(max_eres_rel) || max_eres_rel > 0.02 || n_tr_joint < 16 || n_va_joint < 4) {aux_ok = 0;}
             }
         }
         MPI_Bcast(&aux_ok, 1, MPI_INT, 0, comm);

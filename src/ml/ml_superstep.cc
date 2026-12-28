@@ -507,6 +507,7 @@ struct MlSsLiveCtx
     uint64_t                   pre_cool_gen = 0ULL;
     int                        pre_cool_captured_this_step = 0;
     int                        force_pre_cool_next_step = 0;
+    int                        key_index_armed = 0;
     /* O2/O3 Zero-Cost Neutrality & Telemetry State (Step 2c):
      * Globally identical 1-step-old timebin histogram from output_log_messages() (0 extra collectives),
      * expected-benefit hierarchy gate, coarse-signature cost-weighted backoff, & first-fire refusal mask. */
@@ -8464,6 +8465,16 @@ static inline bool ss_key_less_ord(const MlParticleKey &a, const MlParticleKey &
     return a.id_gen < b.id_gen;
 }
 
+static inline bool ss_rank_keys_cache_valid(void)
+{
+    long long cur_dec = 0LL, cur_rearr = 0LL;
+    ghost_exchange_topology_stamp(&cur_dec, &cur_rearr);
+    return (cur_dec == g_ss_ctx.rank_dup_decomps &&
+            cur_rearr == g_ss_ctx.rank_dup_rearrs &&
+            NumPart == g_ss_ctx.rank_dup_numpart &&
+            !g_ss_ctx.rank_dup_scan_failed);
+}
+
 static inline void ss_refresh_rank_keys_sorted(void)
 {
     long long cur_dec = 0LL, cur_rearr = 0LL;
@@ -8546,13 +8557,20 @@ bool ss_find_clashing_cohort_keys_at_admission(MPI_Comm comm,
         }
     }
 
-    /* 3. Mark any cohort key that also appears on a non-member local particle in O(M_glob log N)
-     *    using the decomposition/rearrange-cached rank_all_keys_sorted index (never scans NumPart
-     *    on small-active admission attempts; lazily built at most once per topology epoch). */
-    ss_refresh_rank_keys_sorted();
-    int idx_ok_loc = g_ss_ctx.rank_dup_scan_failed ? 0 : 1, idx_ok_all = 0;
-    MPI_Allreduce(&idx_ok_loc, &idx_ok_all, 1, MPI_INT, MPI_LAND, comm);
-    if(!idx_ok_all) {return false;}
+    /* 3. Query the decomposition/rearrangement-maintained rank_all_keys_sorted cache in
+     *    O(M_glob log N). Never perform an O(N log N) full-rank scan on small-active steps:
+     *    if the cache is not yet built on any rank, arm lifecycle maintenance and only build
+     *    inline on all-active steps (GlobNumForceUpdate >= All.TotNumPart). */
+    int cache_ok_loc = ss_rank_keys_cache_valid() ? 1 : 0, cache_ok_all = 0;
+    MPI_Allreduce(&cache_ok_loc, &cache_ok_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!cache_ok_all) {
+        g_ss_ctx.key_index_armed = 1;
+        if(GlobNumForceUpdate < All.TotNumPart) {return false;}
+        ss_refresh_rank_keys_sorted();
+        int idx_ok_loc = ss_rank_keys_cache_valid() ? 1 : 0, idx_ok_all = 0;
+        MPI_Allreduce(&idx_ok_loc, &idx_ok_all, 1, MPI_INT, MPI_LAND, comm);
+        if(!idx_ok_all) {return false;}
+    }
 
     std::vector<MlParticleKey> loc_keys_sorted;
     int lk_ok_loc = 1, lk_ok_all = 0;
@@ -16196,6 +16214,9 @@ void ml_superstep_after_domain_decomp(void)
     g_ss_ctx.pre_cool_captured_this_step = 0;
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         try {ss_presize_act_bin_scratch();} catch(...) {}
+        if(g_ss_ctx.stat_windows > 0 || g_ss_ctx.key_index_armed || All.TotNumPart <= 1000000LL) {
+            ss_refresh_rank_keys_sorted();
+        }
     }
 
     /* Refresh core-flow per-pocket masks & spatial index during this existing full-particle domain-decomp
@@ -16990,6 +17011,10 @@ void ml_superstep_after_local_rearrange(void)
     g_ss_ctx.local_rearr_dsts.clear();
     g_ss_ctx.snap_carried_dp_keys.clear();
     g_ss_ctx.snap_carried_dp_old_idx.clear();
+    if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
+       (g_ss_ctx.stat_windows > 0 || g_ss_ctx.key_index_armed || All.TotNumPart <= 1000000LL)) {
+        ss_refresh_rank_keys_sorted();
+    }
 #endif
 }
 
