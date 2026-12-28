@@ -451,9 +451,18 @@ struct MlSsLiveCtx
     double                   rec_x_c_s[3]         = {0.0, 0.0, 0.0};
     double                   rec_v_c_s[3]         = {0.0, 0.0, 0.0};
     std::vector<double>      rec_du_cool_local;
-    std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu;
-    std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_dtu_raw;
-    std::unordered_map<MlParticleKey, double, MlParticleKeyHash> cached_hydro_etot_rate;
+    struct MlPreCoolSlot {
+        uint64_t gen       = 0ULL;
+        double   dtu       = 0.0;
+        double   dtu_raw   = 0.0;
+        double   etot_rate = 0.0;
+    };
+    /* Lazily allocated 32 B/gas-slot generation-stamped pre-cooling hydro cache (0 B & 0 scans
+     * when no gas super-step consumer can exist; O(1) gen bump on invalidate, zero hash maps!). */
+    std::vector<MlPreCoolSlot> pre_cool_slots;
+    uint64_t                   pre_cool_gen = 0ULL;
+    uint64_t                   stat_pre_cool_scans = 0ULL;
+    uint64_t                   stat_pre_cool_skips = 0ULL;
 
     /* Carried P[i].dp indices published when chord velocities replace P[i].Vel on window open
      * (mirrors deep_orbit.cc:5073 so reused gravity-tree node moments drift with v_chord, and
@@ -917,59 +926,93 @@ static inline double ss_apply_native_entropy_switch_dtu(int i, double dtu_raw,
     return std::isfinite(dtu) ? dtu : 0.0;
 }
 
+static inline bool ml_superstep_runtime_config_supported(void);
+
+/* O(1) consumer gate for pre-cooling hydro rate capture (O6 fix):
+ * returns false with ZERO host scans and ZERO MPI collectives when ML is off, no gas exists,
+ * runtime config is unsupported (e.g. comoving m13z0), or no gas window/recovery/reconcile is open
+ * and the global timebin hierarchy cannot open a gas super-step on this step (e.g. Step 0 / evrard). */
+static inline bool ss_pre_cool_capture_needed(void)
+{
+#ifdef GIZMO_ML_STANDALONE_TEST
+    return false;
+#else
+    if(g_ss_ctx.mode == 0 || All.TotN_gas <= 0) {return false;}
+    if(!ml_superstep_runtime_config_supported()) {return false;}
+    if(g_ss_ctx.window_open || ml_ss_mp_coord::g_cf_open_count > 0 ||
+       g_ss_ctx.pending_recovery_unmask_grav || g_ss_ctx.pending_modeb_e2_close ||
+       ml_ss_mp_coord::cf_has_pending_bndry_reconcile() ||
+       ml_ss_mp_coord::cf_has_any_active_calibration()) {
+        return true;
+    }
+    /* Step 0 (NumCurrentTiStep == 0, before initial find_timesteps()) has no deep hierarchy yet;
+     * skip scanning all TotN_gas cells (12.2M on m13z0) when no window can open before step 1! */
+    if(All.NumCurrentTiStep <= 0) {return false;}
+    /* Global occupied-bin span check (0 collectives: All.HighestOccupiedTimeBin &
+     * LowestOccupiedTimeBinGlobal are already globally reduced by GIZMO's native timeline!). */
+    const int bin_span = (int)All.HighestOccupiedTimeBin - (int)LowestOccupiedTimeBinGlobal;
+    if(bin_span < 2) {return false;}
+    return true;
+#endif
+}
+
 /* Capture pre-cooling hydro DtInternalEnergy for active gas cells BEFORE cooling_parent_routine()
- * (or disk_betacool_parent_routine()) overwrites/zeroes CellP[i].DtInternalEnergy (O(1) bounded
- * migration-aware hash map, 0 bytes on CellP[] — P1-1/P1-2!).
- * Collectively votes on hash-map allocation success across MPI_COMM_WORLD; clears all three caches
- * on every rank and returns false if any rank hits std::bad_alloc. */
+ * (or disk_betacool_parent_routine()) overwrites/zeroes CellP[i].DtInternalEnergy.
+ * Strictly consumer-gated (0 scans, 0 bytes, 0 collectives when idle/refused/shallow-hierarchy!)
+ * and backed by a flat 32 B/gas-slot generation-stamped cache (0 hash-map inserts, 0 steady-state
+ * MPI_Allreduce calls once sized!). */
 static bool ss_capture_pre_cool_hydro_dtu(bool allow_capture = true)
 {
-    if(g_ss_ctx.mode == 0 || All.TotN_gas <= 0) {return true;}
-    int cap_ok_loc = 1;
-    if(allow_capture) {
-        const int n_act = (int)ActiveParticleList.size();
-        if(n_act > 0) {
-            try {
-                const size_t cap_max = (size_t)std::max(1024, 2 * std::max(1, NumPart));
-                if(g_ss_ctx.cached_hydro_dtu.size() > cap_max) {
-                    g_ss_ctx.cached_hydro_dtu.clear();
-                    g_ss_ctx.cached_hydro_dtu_raw.clear();
-                    g_ss_ctx.cached_hydro_etot_rate.clear();
-                }
-                const double inv_a = (All.cf_atime > 1.0e-30) ? (1.0 / All.cf_atime) : 1.0;
-                for(int a = 0; a < n_act; a++) {
-                    const int i = ActiveParticleList[(size_t)a];
-                    if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
-                    const MlParticleKey key = make_particle_key(i);
-                    const double dtu_raw = std::isfinite((double)CellP[i].DtInternalEnergy)
-                                               ? (double)CellP[i].DtInternalEnergy : 0.0;
-                    const double ga[3] = {(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
-                    const double dtu = ss_apply_native_entropy_switch_dtu(
-                        i, dtu_raw, ga, (double)P[i].Particle_DivVel,
-                        (double)CellP[i].InternalEnergy, (double)CellP[i].Pressure,
-                        (double)CellP[i].Density, (double)CellP[i].Gamma, (double)CellP[i].InternalEnergyPred);
-                    /* Reconstruct exact pre-conversion conserved lab-frame MFM total-energy flux rate per unit mass
-                     * matching src/hydro/hydro_toplevel.cc:227 (VelPred / cf_atime) BEFORE cooling or kick! */
-                    const double etot_rate = dtu_raw +
-                        ((double)CellP[i].HydroAccel[0] * (double)CellP[i].VelPred[0] +
-                         (double)CellP[i].HydroAccel[1] * (double)CellP[i].VelPred[1] +
-                         (double)CellP[i].HydroAccel[2] * (double)CellP[i].VelPred[2]) * inv_a;
-                    g_ss_ctx.cached_hydro_dtu[key]       = dtu;
-                    g_ss_ctx.cached_hydro_dtu_raw[key]   = dtu_raw;
-                    g_ss_ctx.cached_hydro_etot_rate[key] = std::isfinite(etot_rate) ? etot_rate : dtu_raw;
-                }
-            } catch(...) {
-                cap_ok_loc = 0;
-            }
+    if(!ss_pre_cool_capture_needed()) {
+        g_ss_ctx.stat_pre_cool_skips++;
+        return true;
+    }
+    if(!allow_capture) {
+        /* Invalidate previous-step entries in O(1) without touching memory or calling MPI. */
+        g_ss_ctx.pre_cool_gen++;
+        return true;
+    }
+    const int n_gas_req = (N_gas > 0) ? N_gas : 0;
+    const int need_grow_loc = ((int)g_ss_ctx.pre_cool_slots.size() < n_gas_req) ? 1 : 0;
+    if(need_grow_loc) {
+        try {
+            const size_t new_cap = (size_t)std::max(n_gas_req, std::max(1024, (int)All.MaxPartGas));
+            g_ss_ctx.pre_cool_slots.resize(new_cap);
+        } catch(...) {
+            /* Fail-closed rank-local invalidation (safe PdV/live fallback, zero asymmetric MPI stop!). */
+            g_ss_ctx.pre_cool_slots.clear();
+            g_ss_ctx.pre_cool_gen++;
+            return true;
         }
     }
-    int cap_ok_all = 0;
-    MPI_Allreduce(&cap_ok_loc, &cap_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    if(!cap_ok_all) {
-        g_ss_ctx.cached_hydro_dtu.clear();
-        g_ss_ctx.cached_hydro_dtu_raw.clear();
-        g_ss_ctx.cached_hydro_etot_rate.clear();
-        return false;
+    const uint64_t g_now = ++g_ss_ctx.pre_cool_gen;
+    const int n_act = (int)ActiveParticleList.size();
+    if(n_act > 0 && !g_ss_ctx.pre_cool_slots.empty()) {
+        g_ss_ctx.stat_pre_cool_scans++;
+        const double inv_a = (All.cf_atime > 1.0e-30) ? (1.0 / All.cf_atime) : 1.0;
+        const int cap_slots = (int)g_ss_ctx.pre_cool_slots.size();
+        for(int a = 0; a < n_act; a++) {
+            const int i = ActiveParticleList[(size_t)a];
+            if(i < 0 || i >= NumPart || i >= cap_slots || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+            const double dtu_raw = std::isfinite((double)CellP[i].DtInternalEnergy)
+                                       ? (double)CellP[i].DtInternalEnergy : 0.0;
+            const double ga[3] = {(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
+            const double dtu = ss_apply_native_entropy_switch_dtu(
+                i, dtu_raw, ga, (double)P[i].Particle_DivVel,
+                (double)CellP[i].InternalEnergy, (double)CellP[i].Pressure,
+                (double)CellP[i].Density, (double)CellP[i].Gamma, (double)CellP[i].InternalEnergyPred);
+            /* Reconstruct exact pre-conversion conserved lab-frame MFM total-energy flux rate per unit mass
+             * matching src/hydro/hydro_toplevel.cc:227 (VelPred / cf_atime) BEFORE cooling or kick! */
+            const double etot_rate = dtu_raw +
+                ((double)CellP[i].HydroAccel[0] * (double)CellP[i].VelPred[0] +
+                 (double)CellP[i].HydroAccel[1] * (double)CellP[i].VelPred[1] +
+                 (double)CellP[i].HydroAccel[2] * (double)CellP[i].VelPred[2]) * inv_a;
+            auto &sl = g_ss_ctx.pre_cool_slots[(size_t)i];
+            sl.gen       = g_now;
+            sl.dtu       = dtu;
+            sl.dtu_raw   = dtu_raw;
+            sl.etot_rate = std::isfinite(etot_rate) ? etot_rate : dtu_raw;
+        }
     }
     return true;
 }
@@ -977,12 +1020,10 @@ static bool ss_capture_pre_cool_hydro_dtu(bool allow_capture = true)
 double ss_lookup_pre_cool_hydro_dtu(int i)
 {
     if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
-    /* Check cached pre-cooling code-unit hydro DtInternalEnergy FIRST (general COOLING overwrites
-     * CellP[i].DtInternalEnergy with CGS rates during cooling_parent_routine()!). */
-    if(!g_ss_ctx.cached_hydro_dtu.empty()) {
-        auto it = g_ss_ctx.cached_hydro_dtu.find(make_particle_key(i));
-        if(it != g_ss_ctx.cached_hydro_dtu.end() && std::isfinite(it->second)) {
-            return it->second;
+    if(i < (int)g_ss_ctx.pre_cool_slots.size()) {
+        const auto &sl = g_ss_ctx.pre_cool_slots[(size_t)i];
+        if(sl.gen != 0ULL && sl.gen == g_ss_ctx.pre_cool_gen && std::isfinite(sl.dtu)) {
+            return sl.dtu;
         }
     }
 #if defined(COOLING) && !defined(COOL_DISK_BETA)
@@ -1010,10 +1051,10 @@ double ss_lookup_pre_cool_hydro_dtu(int i)
 double ss_lookup_pre_cool_hydro_dtu_raw(int i)
 {
     if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
-    if(!g_ss_ctx.cached_hydro_dtu_raw.empty()) {
-        auto it = g_ss_ctx.cached_hydro_dtu_raw.find(make_particle_key(i));
-        if(it != g_ss_ctx.cached_hydro_dtu_raw.end() && std::isfinite(it->second)) {
-            return it->second;
+    if(i < (int)g_ss_ctx.pre_cool_slots.size()) {
+        const auto &sl = g_ss_ctx.pre_cool_slots[(size_t)i];
+        if(sl.gen != 0ULL && sl.gen == g_ss_ctx.pre_cool_gen && std::isfinite(sl.dtu_raw)) {
+            return sl.dtu_raw;
         }
     }
 #if defined(COOLING) && !defined(COOL_DISK_BETA)
@@ -1027,10 +1068,10 @@ double ss_lookup_pre_cool_hydro_dtu_raw(int i)
 double ss_lookup_pre_cool_hydro_etot_rate(int i)
 {
     if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
-    if(!g_ss_ctx.cached_hydro_etot_rate.empty()) {
-        auto it = g_ss_ctx.cached_hydro_etot_rate.find(make_particle_key(i));
-        if(it != g_ss_ctx.cached_hydro_etot_rate.end() && std::isfinite(it->second)) {
-            return it->second;
+    if(i < (int)g_ss_ctx.pre_cool_slots.size()) {
+        const auto &sl = g_ss_ctx.pre_cool_slots[(size_t)i];
+        if(sl.gen != 0ULL && sl.gen == g_ss_ctx.pre_cool_gen && std::isfinite(sl.etot_rate)) {
+            return sl.etot_rate;
         }
     }
     const double inv_a = (All.cf_atime > 1.0e-30) ? (1.0 / All.cf_atime) : 1.0;
@@ -14481,10 +14522,8 @@ static bool ml_ss_remap_cooling_suppression_collective(MPI_Comm comm,
 void ml_superstep_after_domain_decomp(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    /* Migration-aware bounded pre-cooling cache cleanup (P1-2) & full-particle scratch presize */
-    g_ss_ctx.cached_hydro_dtu.clear();
-    g_ss_ctx.cached_hydro_dtu_raw.clear();
-    g_ss_ctx.cached_hydro_etot_rate.clear();
+    /* O(1) generation bump invalidates migrated pre-cooling slots with zero heap churn! */
+    g_ss_ctx.pre_cool_gen++;
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         try {ss_presize_act_bin_scratch();} catch(...) {}
     }
@@ -15064,6 +15103,7 @@ void ml_superstep_after_local_rearrange(void)
         g_ss_ctx.snap_carried_dp_old_idx.clear();
         return;
     }
+    if(loc_chg) {g_ss_ctx.pre_cool_gen++;}
 
     if(!ml_ss_mp_coord::cf_rebind_all_after_local_rearrange(loc_chg, orig_np,
                                                             g_ss_ctx.local_rearr_dsts, rearr_overflow)) {
