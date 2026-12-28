@@ -2369,7 +2369,9 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     }
                     bool rslots_ok = false;
                     if(contig_ok) {
-                        rslots_ok = (gizmo_gpu_fill_iota(d_recv_slots, staged_total, slot_base, /*fence=*/!piggyback_home) != 0);
+                        /* Only same-stream device unpack/home kernels read d_recv_slots;
+                         * host fallback computes slot_base + dst_h directly. */
+                        rslots_ok = (gizmo_gpu_fill_iota(d_recv_slots, staged_total, slot_base, /*fence=*/false) != 0);
                     } else if(piggyback_home && !recv_target_slots && NTask <= (1 << 16)) {
                         try {
                             std::vector<GxSlotSlice> slices;

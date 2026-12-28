@@ -1842,6 +1842,13 @@ static bool hydro_substep_later_dense_work(int rows, long long total_rows, int s
 }
 #endif
 
+#if defined(TSUB_RT_GPU_PIPELINE_ELIGIBLE) && !defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM)
+static_assert(false, "TSUB_RT_GPU_PIPELINE_ELIGIBLE requires HYDRO_PAIR_SUBSTEP_CACHED_GEOM");
+#endif
+#if defined(TSUB_RT_GPU_PIPELINE_ELIGIBLE) && !defined(TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM)
+static_assert(false, "TSUB_RT_GPU_PIPELINE_ELIGIBLE requires TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM");
+#endif
+
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
 enum class FirstCompact { disabled, sparse, dense };
 
@@ -1853,6 +1860,23 @@ static FirstCompact hydro_substep_first_compact(int rows, int64_t pairs, int n_s
     }
     const bool pools_ready = hydro_substep_cells_pool_ready(n_slots)
         && g_substep_dev_geom_cells && g_substep_dev_geom_cap >= n_slots;
+#ifdef TSUB_RT_GPU_PIPELINE_ELIGIBLE
+    /* On discrete HBM, keep every active RT rank (warm or cold pool, any substep count)
+     * in first-compact mode when headroom permits so small/single-round ranks never set
+     * flags[need_full] and force all peers out of compact restore_delta into a full ghost refresh. */
+    if(gizmo_particle_storage_device_reads_in_place()
+       && !gizmo_gpu_memory_is_host_coherent()) {
+        const size_t cells_need = hydro_substep_cells_pool_ready(n_slots)
+            ? 0 : (size_t)n_slots * sizeof(struct transport_substep_cell_compact);
+        const size_t geom_need = (g_substep_dev_geom_cells && g_substep_dev_geom_cap >= n_slots)
+            ? 0 : (size_t)n_slots * sizeof(struct transport_substep_cell_geom);
+        if(pools_ready || gizmo_device_has_room(cells_need + geom_need, 0.5)) {
+            return hydro_substep_first_sparse_eligible(rows, gas_slots)
+                ? FirstCompact::sparse : FirstCompact::dense;
+        }
+        return FirstCompact::disabled;
+    }
+#endif
     // Cold allocation covers every slot. With warm pools a dense pack only visits gas and ghosts.
     const int span = pools_ready ? gas_slots : n_slots;
     const bool enough_rows = rows >= 2048 || transport_substep_resident_work(rows, substeps);

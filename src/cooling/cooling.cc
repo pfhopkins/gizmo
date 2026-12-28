@@ -2586,6 +2586,13 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     const Kokkos::DefaultExecutionSpace exec;
     const auto eos = eos_tables_view();
     (void) eos;
+#if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
+    /* Compute once before gather and reuse through scatter so gather D2H, scatter
+     * sync, and host shadow update stay consistent across the entire solve. */
+    const bool need_shadow_sync = (host_walk_shadow_is_populated() != 0);
+#else
+    const bool need_shadow_sync = false;
+#endif
     int n_elig = 0;
     /* The count and the gathered prefix can share one fence. Only the CPU
      * solver needs the exact count. A larger-than-expected list reuses the
@@ -2605,9 +2612,11 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
         Kokkos::deep_copy(exec, PinP(g_cool_sc.h_p, (size_t)rows), DevP(d_p, (size_t)rows));
         Kokkos::deep_copy(exec, PinC(g_cool_sc.h_c, (size_t)rows), DevC(d_c, (size_t)rows));
 #if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
-        using DevIds = Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        using PinIds = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        Kokkos::deep_copy(exec, PinIds(g_cool_sc.h_ids, (size_t)rows), DevIds(ids, (size_t)rows));
+        if(need_shadow_sync) {
+            using DevIds = Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using PinIds = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            Kokkos::deep_copy(exec, PinIds(g_cool_sc.h_ids, (size_t)rows), DevIds(ids, (size_t)rows));
+        }
 #endif
     };
 
@@ -2692,9 +2701,11 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
                 Kokkos::deep_copy(exec, PinP(g_cool_sc.h_p, (size_t)reserve_rows), DevP(d_p, (size_t)reserve_rows));
                 Kokkos::deep_copy(exec, PinC(g_cool_sc.h_c, (size_t)reserve_rows), DevC(d_c, (size_t)reserve_rows));
 #if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
-                using DevIds = Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-                using PinIds = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-                Kokkos::deep_copy(exec, PinIds(g_cool_sc.h_ids, (size_t)reserve_rows), DevIds(packed_ids, (size_t)reserve_rows));
+                if(need_shadow_sync) {
+                    using DevIds = Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                    using PinIds = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                    Kokkos::deep_copy(exec, PinIds(g_cool_sc.h_ids, (size_t)reserve_rows), DevIds(packed_ids, (size_t)reserve_rows));
+                }
 #endif
                 exec.fence("cool_sc_gather");
                 g_cool_sc.scatter_pending = false;
@@ -2883,30 +2894,37 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
                     kp[i] = d_p[j];
                     kc[i] = d_c[j];
                 });
-#if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
-            exec.fence("cool_sc_scatter");
-            g_cool_sc.scatter_pending = false;
-            (void) gizmo_gpu_check_last_error("cool_sc_scatter", n_elig);
-#else
-            char sc_err[256];
-            if(!peek_gpu_launch_error("cool_sc_scatter", sc_err, sizeof(sc_err), nullptr)) {
-                try { exec.fence("cool_sc_scatter_err"); } catch(...) {}
-                gizmo_request_controlled_stop(90009001, sc_err, __FILE__, __LINE__, __FUNCTION__);
-            } else {
-                if(!g_cool_sc.scatter_event_ready) {
-                    g_cool_sc.scatter_event_ready = (g_cool_sc.scatter_event.create() == 0);
+            if(need_shadow_sync) {
+                exec.fence("cool_sc_scatter");
+                g_cool_sc.scatter_pending = false;
+                g_cool_sc.scatter_n = 0;
+                if(gizmo_gpu_check_last_error("cool_sc_scatter", n_elig, 0) != 0) {
+                    gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: scatter failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
                 }
-                if(g_cool_sc.scatter_event_ready && g_cool_sc.scatter_event.record(exec) == 0) {
-                    g_cool_sc.scatter_pending = true;
-                    g_cool_sc.scatter_n = n_elig;
+            } else {
+                char sc_err[256];
+                if(!peek_gpu_launch_error("cool_sc_scatter", sc_err, sizeof(sc_err), nullptr)) {
+                    try { exec.fence("cool_sc_scatter_err"); } catch(...) {}
+                    gizmo_request_controlled_stop(90009001, sc_err, __FILE__, __LINE__, __FUNCTION__);
                 } else {
-                    exec.fence("cool_sc_scatter");
-                    g_cool_sc.scatter_pending = false;
-                    g_cool_sc.scatter_n = 0;
-                    (void) gizmo_gpu_check_last_error("cool_sc_scatter", n_elig);
+                    if(!g_cool_sc.scatter_event_ready) {
+                        g_cool_sc.scatter_event_ready = (g_cool_sc.scatter_event.create() == 0);
+                    }
+                    if(g_cool_sc.scatter_event_ready && g_cool_sc.scatter_event.record(exec) == 0) {
+                        g_cool_sc.scatter_pending = true;
+                        g_cool_sc.scatter_n = n_elig;
+                    } else {
+                        exec.fence("cool_sc_scatter");
+                        g_cool_sc.scatter_pending = false;
+                        g_cool_sc.scatter_n = 0;
+                        if(gizmo_gpu_check_last_error("cool_sc_scatter", n_elig, 0) != 0) {
+                            gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: scatter failed",
+                                                          __FILE__, __LINE__, __FUNCTION__);
+                        }
+                    }
                 }
             }
-#endif
         } catch(const std::exception &) {
             try { exec.fence("cool_sc_scatter_rec"); }
             catch(...) {
@@ -2926,7 +2944,9 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     cool_rank_totals.pre_cool_s_cum     += timediff(cool_step_start, enter);
     gizmo_particle_storage_note_consumer_time(0, timediff(t0, t5));
 #if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
-    host_walk_shadow_update_indices(g_cool_sc.h_ids, n_elig);
+    if(need_shadow_sync && gizmo_controlled_stop_local_reason() == nullptr) {
+        host_walk_shadow_update_indices(g_cool_sc.h_ids, n_elig);
+    }
 #endif
 
     g_cool_sc.calls++;
@@ -7926,7 +7946,7 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
 #endif
         const bool kick_needs_host_shadow =
 #if defined(RADTRANSFER) && (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE))
-            true;
+            (host_walk_shadow_is_populated() != 0);
 #else
             false;
 #endif
@@ -7951,6 +7971,9 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
     }
     return 1;
 }
+#endif
+#if defined(TSUB_RT_GPU_PIPELINE_ELIGIBLE) && !defined(TRANSPORT_SUBSTEP_KICK_INPLACE_GPU)
+static_assert(false, "TSUB_RT_GPU_PIPELINE_ELIGIBLE requires TRANSPORT_SUBSTEP_KICK_INPLACE_GPU");
 #endif
 
 void transport_subcycle_inplace_kick_gpu_buffers_release(void)

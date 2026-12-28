@@ -3900,8 +3900,11 @@ void transport_subcycle_kick(int transport_sub)
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
-#ifdef COSMIC_RAY_FLUID
+#if defined(COSMIC_RAY_FLUID)
     const int kick_gpu_mode = 1; /* keep CR kick on GPU across stride substeps to avoid XNACK bounce */
+#elif defined(TSUB_RT_GPU_PIPELINE_ELIGIBLE)
+    const int kick_gpu_mode = (gizmo_particle_storage_device_reads_in_place()
+                               && !gizmo_gpu_memory_is_host_coherent()) ? 1 : 0;
 #else
     const int kick_gpu_mode = 0; /* preserve original GPUParticleLoopOffloadMinCount threshold for RT-only */
 #endif
@@ -4028,8 +4031,11 @@ void transport_subcycle_kick(int transport_sub)
     step_materialize_active();
     const int n_act = (int)ActiveParticleList.size();
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
-#ifdef COSMIC_RAY_FLUID
+#if defined(COSMIC_RAY_FLUID)
     const int kick_gpu_mode = 1;
+#elif defined(TSUB_RT_GPU_PIPELINE_ELIGIBLE)
+    const int kick_gpu_mode = (gizmo_particle_storage_device_reads_in_place()
+                               && !gizmo_gpu_memory_is_host_coherent()) ? 1 : 0;
 #else
     const int kick_gpu_mode = 0;
 #endif

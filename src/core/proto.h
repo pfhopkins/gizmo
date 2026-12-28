@@ -993,6 +993,24 @@ void transport_substep_geom_pool_release_all(void);
 #define TSUB_CR_GPU_PIPELINE_ELIGIBLE 1
 #endif
 
+/* Single-source-of-truth gate for the RT-only GPU transport substep pipeline
+ * (first-compact HBM, cached pair geometry, and in-place GPU kick). Mirrors
+ * hydro_pair_types.h:24-58,296 (where RT_ENHANCED_NUMERICAL_DIFFUSION is always
+ * defaulted on) and is verified via static_assert in density_gpu.cc and cooling.cc. */
+#if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) \
+    && defined(RADTRANSFER) && !defined(COSMIC_RAY_FLUID) \
+    && !defined(GENERAL_RELATIVITY) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) \
+    && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) \
+    && !defined(CBE_INTEGRATOR_RADIATION) && !defined(CBE_INTEGRATOR_ON_GAS_MESH) \
+    && !defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(GALSF_ISMDUSTCHEM_MODEL) \
+    && !defined(CHIMES) && !defined(COOL_GRACKLE) \
+    && !defined(RT_EVOLVE_INTENSITIES) \
+    && (!defined(RT_SOLVER_EXPLICIT) \
+        || (defined(RT_EVOLVE_ENERGY) && defined(RT_EVOLVE_FLUX) && !defined(RT_M1_SECONDORDER))) \
+    && !defined(KERNEL_CRK_FACES) && !defined(EOS_ELASTIC) && !defined(HYDRO_REGULAR_GRID)
+#define TSUB_RT_GPU_PIPELINE_ELIGIBLE 1
+#endif
+
 /* Lower the compact/per-bin HBM cutoff when resident storage + repeated substeps amortize
  * setup: RT cached-geometry overlapped pipeline, or full zero-spill CR bin-parallel GPU
  * pipeline (async CR ghost overlap remains [BLOCKED_ON: OTH-07]). */
@@ -1018,12 +1036,13 @@ static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs, int n_
     (void)n_rows; (void)n_pairs; (void)n_substeps;
     return 0;
 #else
-#if defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE)
+#if defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE) || defined(TSUB_RT_GPU_PIPELINE_ELIGIBLE)
     /* On discrete HBM (OTH-01), P[]/CellP[] and the symmetric CSR are already GPU-resident.
-     * Keep all active CR transport substeps (flux, gradients, kick, ghost pack/unpack, wakeup)
-     * on the device rather than bouncing tiny/small steps back to CPU OpenMP XNACK reads or
-     * creating rank-local GPU-vs-CPU divergence across peers. Dedicated predicate here leaves
-     * transport_substep_resident_work() amortization thresholds (compact/overlap) untouched. */
+     * Keep all active CR/RT transport substeps (flux, gradients, kick, ghost pack/unpack,
+     * wakeup) on the device rather than bouncing tiny/small steps back to CPU OpenMP XNACK
+     * reads or creating rank-local GPU-vs-CPU divergence (e.g., poisoning all ranks into
+     * full ghost refresh). Dedicated predicate here leaves transport_substep_resident_work()
+     * amortization thresholds (compact/overlap) untouched. */
     if(n_rows > 0 && gizmo_particle_storage_device_reads_in_place()
        && !gizmo_gpu_memory_is_host_coherent()) {
         return 0;
