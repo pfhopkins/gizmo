@@ -47,27 +47,41 @@
 #include <cstddef>
 #include <cstring>
 
-/* Rank-local timing statistics are only consumed by host logging. Preserve
- * their order and storage in All for binary restarts. Compare every other
- * byte, including TimeLimitCPU between the two timing regions. */
+/* Host-only timing statistics and bookkeeping counters never read by device
+ * kernels (`BunchSize`, `TotNumOfForces`, `NumForcesSinceLastTreeBuild`,
+ * `CPU_TimeBin*`, `CPU_Sum`). Preserve their exact order and storage in All for
+ * binary restarts; compare every other byte, including TimeLimitCPU. */
 static inline bool gizmo_all_mirror_equal(const global_data_all_processes &a,
                                          const global_data_all_processes &b)
 {
     using AllType = global_data_all_processes;
-    constexpr std::size_t counts = offsetof(AllType, CPU_TimeBinCountMeasurements);
-    constexpr std::size_t counts_end = counts + sizeof(a.CPU_TimeBinCountMeasurements);
-    constexpr std::size_t measurements = offsetof(AllType, CPU_TimeBinMeasurements);
-    constexpr std::size_t measurements_end = measurements + sizeof(a.CPU_TimeBinMeasurements);
-    constexpr std::size_t sum = offsetof(AllType, CPU_Sum);
-    constexpr std::size_t sum_end = sum + sizeof(a.CPU_Sum);
-    static_assert(counts_end <= measurements && measurements_end <= sum &&
-                  sum_end <= sizeof(AllType), "All timing fields must be in declaration order");
+    struct ByteRange { std::size_t begin; std::size_t end; };
+    constexpr ByteRange skip[] = {
+        { offsetof(AllType, BunchSize),
+          offsetof(AllType, BunchSize) + sizeof(a.BunchSize) },
+        { offsetof(AllType, TotNumOfForces),
+          offsetof(AllType, TotNumOfForces) + sizeof(a.TotNumOfForces) },
+        { offsetof(AllType, NumForcesSinceLastTreeBuild),
+          offsetof(AllType, NumForcesSinceLastTreeBuild) + sizeof(a.NumForcesSinceLastTreeBuild) },
+        { offsetof(AllType, CPU_TimeBinCountMeasurements),
+          offsetof(AllType, CPU_TimeBinCountMeasurements) + sizeof(a.CPU_TimeBinCountMeasurements) },
+        { offsetof(AllType, CPU_TimeBinMeasurements),
+          offsetof(AllType, CPU_TimeBinMeasurements) + sizeof(a.CPU_TimeBinMeasurements) },
+        { offsetof(AllType, CPU_Sum),
+          offsetof(AllType, CPU_Sum) + sizeof(a.CPU_Sum) }
+    };
+    static_assert(skip[0].end <= skip[1].begin && skip[1].end <= skip[2].begin &&
+                  skip[2].end <= skip[3].begin && skip[3].end <= skip[4].begin &&
+                  skip[4].end <= skip[5].begin && skip[5].end <= sizeof(AllType),
+                  "Skipped host-only All fields must be in non-overlapping declaration order");
     const auto *x = reinterpret_cast<const unsigned char *>(&a);
     const auto *y = reinterpret_cast<const unsigned char *>(&b);
-    return std::memcmp(x, y, counts) == 0 &&
-           std::memcmp(x + counts_end, y + counts_end, measurements - counts_end) == 0 &&
-           std::memcmp(x + measurements_end, y + measurements_end, sum - measurements_end) == 0 &&
-           std::memcmp(x + sum_end, y + sum_end, sizeof(AllType) - sum_end) == 0;
+    std::size_t pos = 0;
+    for(const auto &r : skip) {
+        if(r.begin > pos && std::memcmp(x + pos, y + pos, r.begin - pos) != 0) {return false;}
+        pos = r.end;
+    }
+    return pos >= sizeof(AllType) || std::memcmp(x + pos, y + pos, sizeof(AllType) - pos) == 0;
 }
 
 
@@ -87,6 +101,8 @@ extern struct global_data_all_processes All;
 #ifdef __cplusplus
 extern "C" {
 #endif
+void gizmo_gpu_all_mirror_register_raw_stream(void *stream);
+void gizmo_gpu_all_mirror_unregister_raw_stream(void *stream);
 /* Central registry entry point. Defined in cooling/cooling.cc using a
  * Meyer's-singleton vector so static-init-order across TUs is safe.
  * Registers a pure-host per-TU symbol resolver callback (NO GPU runtime call

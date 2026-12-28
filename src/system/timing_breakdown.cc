@@ -281,8 +281,11 @@ void timing_breakdown_register(void)
     tb_active = 1;
 }
 
+extern void gizmo_gpu_all_mirror_register_instance(const Kokkos::DefaultExecutionSpace &space);
+
 void timing_breakdown_register_instance(const Kokkos::DefaultExecutionSpace &space)
 {
+    gizmo_gpu_all_mirror_register_instance(space);
     std::lock_guard<std::mutex> guard(tb_mutex);
     const uint32_t devid = KT::device_id(space);
     for(size_t k = 0; k < tb_instances.size(); k++) {if(tb_instances[k].devid == devid) {return;}}
@@ -554,6 +557,10 @@ OTH_MPI(Waitsome, P2P, true, MPI_COMM_NULL, (int n, MR *q, int *m, int *i, MS *s
 
 #else  /* OUTPUT_TIMING_BREAKDOWN */
 
-void timing_breakdown_register_instance(const Kokkos::DefaultExecutionSpace &) {}
+extern void gizmo_gpu_all_mirror_register_instance(const Kokkos::DefaultExecutionSpace &space);
+void timing_breakdown_register_instance(const Kokkos::DefaultExecutionSpace &space)
+{
+    gizmo_gpu_all_mirror_register_instance(space);
+}
 
 #endif /* OUTPUT_TIMING_BREAKDOWN */

@@ -7387,8 +7387,41 @@ extern "C" void gizmo_register_all_device_resolver(gizmo_all_device_addr_fn_t re
     reg.push_back(resolver);
 }
 
+static constexpr int kAllPinnedRingSlots = 4;
 static struct global_data_all_processes *g_all_device_hbm = nullptr;
-static struct global_data_all_processes *g_all_pinned_host = nullptr;
+static struct global_data_all_processes *g_all_pinned_ring[kAllPinnedRingSlots] = {};
+static GizmoGpuEvent g_all_ring_event[kAllPinnedRingSlots] = {};
+static bool   g_all_ring_event_ready[kAllPinnedRingSlots] = {};
+static bool   g_all_ring_pending[kAllPinnedRingSlots] = {};
+static int    g_all_ring_cursor = 0;
+static GizmoGpuEvent g_all_war_event = {};
+static bool   g_all_war_event_ready = false;
+static std::vector<Kokkos::DefaultExecutionSpace> g_all_side_instances;
+static std::vector<void *> g_all_side_raw_streams;
+static std::vector<void *> g_all_side_scratch;
+static int g_all_last_bcast_slot = -1;
+
+static void gizmo_gpu_all_mirror_order_new_stream(void *sp)
+{
+    if(!sp || g_all_last_bcast_slot < 0) {return;}
+    const int s = g_all_last_bcast_slot;
+    if(!g_all_ring_pending[s] || !g_all_ring_event_ready[s]) {return;}
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+    if(hipStreamWaitEvent(reinterpret_cast<hipStream_t>(sp), g_all_ring_event[s].event, 0) != hipSuccess) {
+        (void) hipGetLastError();
+        Kokkos::DefaultExecutionSpace().fence("gizmo_gpu_sync_all_reg_fallback");
+        for(int k = 0; k < kAllPinnedRingSlots; ++k) {g_all_ring_pending[k] = false;}
+        g_all_last_bcast_slot = -1;
+    }
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+    if(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(sp), g_all_ring_event[s].event, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        Kokkos::DefaultExecutionSpace().fence("gizmo_gpu_sync_all_reg_fallback");
+        for(int k = 0; k < kAllPinnedRingSlots; ++k) {g_all_ring_pending[k] = false;}
+        g_all_last_bcast_slot = -1;
+    }
+#endif
+}
 static void **g_all_dst_ptrs_dev = nullptr;
 static void **g_all_dst_ptrs_pinned = nullptr;
 static size_t g_all_dst_ptrs_cap = 0;
@@ -7397,7 +7430,63 @@ static size_t g_all_resolved_reg_count = 0;
 static int    g_all_bound_device = -1;
 static int    g_all_has_synced = 0;
 static struct global_data_all_processes g_all_last_synced;
+
+static void *gizmo_gpu_all_space_stream_ptr(const Kokkos::DefaultExecutionSpace &space)
+{
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+    return reinterpret_cast<void *>(space.hip_stream());
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+    return reinterpret_cast<void *>(space.cuda_stream());
+#else
+    (void) space;
+    return nullptr;
 #endif
+}
+#endif
+
+void gizmo_gpu_all_mirror_register_instance(const Kokkos::DefaultExecutionSpace &space)
+{
+#if defined(GIZMO_GPU_COMPILER)
+    void *s = gizmo_gpu_all_space_stream_ptr(space);
+    if(!s) {return;}
+    for(const auto &inst : g_all_side_instances) {
+        if(gizmo_gpu_all_space_stream_ptr(inst) == s) {return;}
+    }
+    g_all_side_instances.push_back(space);
+    gizmo_gpu_all_mirror_order_new_stream(s);
+#else
+    (void) space;
+#endif
+}
+
+extern "C" void gizmo_gpu_all_mirror_register_raw_stream(void *stream)
+{
+#if defined(GIZMO_GPU_COMPILER)
+    if(!stream) {return;}
+    for(void *existing : g_all_side_raw_streams) {
+        if(existing == stream) {return;}
+    }
+    g_all_side_raw_streams.push_back(stream);
+    gizmo_gpu_all_mirror_order_new_stream(stream);
+#else
+    (void) stream;
+#endif
+}
+
+extern "C" void gizmo_gpu_all_mirror_unregister_raw_stream(void *stream)
+{
+#if defined(GIZMO_GPU_COMPILER)
+    if(!stream) {return;}
+    for(size_t i = 0; i < g_all_side_raw_streams.size(); ++i) {
+        if(g_all_side_raw_streams[i] == stream) {
+            g_all_side_raw_streams.erase(g_all_side_raw_streams.begin() + (ptrdiff_t) i);
+            return;
+        }
+    }
+#else
+    (void) stream;
+#endif
+}
 
 void gizmo_gpu_all_mirror_release(void)
 {
@@ -7409,6 +7498,25 @@ void gizmo_gpu_all_mirror_release(void)
         (void) cudaSetDevice(g_all_bound_device);
 #endif
     }
+    for(int s = 0; s < kAllPinnedRingSlots; ++s) {
+        if(g_all_ring_pending[s] && g_all_ring_event_ready[s]) {
+            (void) g_all_ring_event[s].synchronize();
+        }
+        g_all_ring_pending[s] = false;
+        if(g_all_ring_event_ready[s]) {
+            g_all_ring_event[s].destroy();
+            g_all_ring_event_ready[s] = false;
+        }
+    }
+    if(g_all_war_event_ready) {
+        g_all_war_event.destroy();
+        g_all_war_event_ready = false;
+    }
+    g_all_side_instances.clear();
+    g_all_side_raw_streams.clear();
+    g_all_side_scratch.clear();
+    g_all_ring_cursor = 0;
+    g_all_last_bcast_slot = -1;
     if(g_all_device_hbm) {
 #if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
         (void) hipFree(g_all_device_hbm);
@@ -7440,15 +7548,17 @@ void gizmo_gpu_all_mirror_release(void)
 #endif
         g_all_dst_ptrs_pinned = nullptr;
     }
-    if(g_all_pinned_host) {
+    for(int s = 0; s < kAllPinnedRingSlots; ++s) {
+        if(g_all_pinned_ring[s]) {
 #if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
-        (void) hipHostFree(g_all_pinned_host);
-        (void) hipGetLastError();
+            (void) hipHostFree(g_all_pinned_ring[s]);
+            (void) hipGetLastError();
 #elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
-        (void) cudaFreeHost(g_all_pinned_host);
-        (void) cudaGetLastError();
+            (void) cudaFreeHost(g_all_pinned_ring[s]);
+            (void) cudaGetLastError();
 #endif
-        g_all_pinned_host = nullptr;
+            g_all_pinned_ring[s] = nullptr;
+        }
     }
     g_all_resolved_ptrs.clear();
     g_all_resolved_reg_count = 0;
@@ -7460,7 +7570,10 @@ void gizmo_gpu_all_mirror_release(void)
 /* Central host->device sync. Resolves per-TU pure-HBM AllDeviceMirror symbols
    after Kokkos device selection, stages host All via one single H2D copy, and
    broadcasts at HBM bandwidth to all registered TUs whenever All bytes or the
-   registry changed. On host-only Kokkos backends this is a no-op. */
+   registry changed. On steady-state updates (!need_resolve), uses a bounded
+   pinned host ring + GPU-side WAR/RAW stream events against registered non-default
+   streams so default-stream callers pay zero host fences. On host-only Kokkos
+   backends this is a no-op. */
 void gizmo_gpu_sync_all(void) {
 #if defined(GIZMO_GPU_COMPILER)
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
@@ -7472,8 +7585,6 @@ void gizmo_gpu_sync_all(void) {
     }
 
     Kokkos::DefaultExecutionSpace exec;
-    exec.fence("gizmo_gpu_sync_all");
-
     int cur_dev = 0;
 #if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
     if(hipGetDevice(&cur_dev) != hipSuccess) {
@@ -7488,27 +7599,142 @@ void gizmo_gpu_sync_all(void) {
         gizmo_fatal_hard_exit_reviewed(914502, "gizmo_gpu_sync_all: active GPU device changed after AllDeviceMirror resolution", __FILE__, __LINE__, __FUNCTION__);
     }
 
+    const int slot = g_all_ring_cursor;
+    const bool ring_slot_ok = (!need_resolve && g_all_pinned_ring[slot] != nullptr);
+    bool async_path = ring_slot_ok;
+    if(async_path && !g_all_ring_event_ready[slot]) {
+        g_all_ring_event_ready[slot] = (g_all_ring_event[slot].create() == 0);
+        if(!g_all_ring_event_ready[slot]) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+            (void) hipGetLastError();
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+            (void) cudaGetLastError();
+#endif
+            async_path = false;
+        }
+    }
+
+    /* Gather all distinct live non-default side streams for WAR (before overwrite) and RAW (after bcast). */
+    void *exec_stream_ptr = gizmo_gpu_all_space_stream_ptr(exec);
+    g_all_side_scratch.clear();
+    auto add_side = [&](void *sp) {
+        if(!sp || sp == exec_stream_ptr) {return;}
+        for(void *existing : g_all_side_scratch) {if(existing == sp) {return;}}
+        g_all_side_scratch.push_back(sp);
+    };
+    for(const auto &inst : g_all_side_instances) {add_side(gizmo_gpu_all_space_stream_ptr(inst));}
+    for(void *sp : g_all_side_raw_streams) {add_side(sp);}
+    const size_t n_side = g_all_side_scratch.size();
+    if(async_path && n_side > 0 && !g_all_war_event_ready) {
+        g_all_war_event_ready = (g_all_war_event.create() == 0);
+        if(!g_all_war_event_ready) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+            (void) hipGetLastError();
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+            (void) cudaGetLastError();
+#endif
+            async_path = false;
+        }
+    }
+
+    if(!async_path) {
+        exec.fence("gizmo_gpu_sync_all");
+        for(int s = 0; s < kAllPinnedRingSlots; ++s) {g_all_ring_pending[s] = false;}
+        g_all_last_bcast_slot = -1;
+        for(size_t k = 0; k < n_side; ++k) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+            (void) hipStreamSynchronize(reinterpret_cast<hipStream_t>(g_all_side_scratch[k]));
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+            (void) cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(g_all_side_scratch[k]));
+#endif
+        }
+    } else {
+        /* Non-blocking fault check on the most recent async broadcast (catches faults within 1 sync). */
+        if(g_all_last_bcast_slot >= 0 && g_all_ring_pending[g_all_last_bcast_slot]
+           && g_all_ring_event_ready[g_all_last_bcast_slot]) {
+            const int q_prev = g_all_ring_event[g_all_last_bcast_slot].query();
+            if(q_prev == GIZMO_GPU_EVENT_ERROR) {
+                gizmo_fatal_hard_exit_reviewed(914508, "gizmo_gpu_sync_all: prior async HBM broadcast faulted", __FILE__, __LINE__, __FUNCTION__);
+            }
+            if(q_prev == GIZMO_GPU_EVENT_COMPLETE) {
+                g_all_ring_pending[g_all_last_bcast_slot] = false;
+                g_all_last_bcast_slot = -1;
+            }
+        }
+        /* Bounded ring wrap check: ensure prior H2D+bcast reading g_all_pinned_ring[slot] finished. */
+        if(g_all_ring_pending[slot]) {
+            const int q = g_all_ring_event[slot].query();
+            if(q == GIZMO_GPU_EVENT_ERROR) {
+                gizmo_fatal_hard_exit_reviewed(914508, "gizmo_gpu_sync_all: prior async HBM broadcast faulted", __FILE__, __LINE__, __FUNCTION__);
+            }
+            if(q != GIZMO_GPU_EVENT_COMPLETE) {
+                if(g_all_ring_event[slot].synchronize() != 0) {
+                    gizmo_fatal_hard_exit_reviewed(914508, "gizmo_gpu_sync_all: ring slot event sync failed", __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
+            g_all_ring_pending[slot] = false;
+            if(g_all_last_bcast_slot == slot) {g_all_last_bcast_slot = -1;}
+        }
+        /* WAR dependency: wait (GPU-only, zero host fence) for any live side-stream readers of image N
+         * before overwriting shared g_all_device_hbm and per-TU AllDeviceMirror symbols with image N+1. */
+        for(size_t k = 0; k < n_side; ++k) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+            const hipStream_t ss = reinterpret_cast<hipStream_t>(g_all_side_scratch[k]);
+            if(hipEventRecord(g_all_war_event.event, ss) != hipSuccess
+               || hipStreamWaitEvent(exec.hip_stream(), g_all_war_event.event, 0) != hipSuccess) {
+                (void) hipGetLastError();
+                async_path = false;
+                break;
+            }
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+            const cudaStream_t ss = reinterpret_cast<cudaStream_t>(g_all_side_scratch[k]);
+            if(cudaEventRecord(g_all_war_event.event, ss) != cudaSuccess
+               || cudaStreamWaitEvent(exec.cuda_stream(), g_all_war_event.event, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                async_path = false;
+                break;
+            }
+#endif
+        }
+        if(!async_path) {
+            exec.fence("gizmo_gpu_sync_all");
+            for(int s = 0; s < kAllPinnedRingSlots; ++s) {g_all_ring_pending[s] = false;}
+            g_all_last_bcast_slot = -1;
+            for(size_t k = 0; k < n_side; ++k) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+                (void) hipStreamSynchronize(reinterpret_cast<hipStream_t>(g_all_side_scratch[k]));
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+                (void) cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(g_all_side_scratch[k]));
+#endif
+            }
+        }
+    }
+
     if(g_all_device_hbm == nullptr) {
         void *dev_buf = nullptr;
 #if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
         if(hipMalloc(&dev_buf, sizeof(*host_all)) != hipSuccess || !dev_buf) {
             gizmo_fatal_hard_exit_reviewed(914503, "gizmo_gpu_sync_all: hipMalloc failed for HBM All staging buffer", __FILE__, __LINE__, __FUNCTION__);
         }
-        void *pin_buf = nullptr;
-        if(hipHostMalloc(&pin_buf, sizeof(*host_all), hipHostMallocDefault) == hipSuccess && pin_buf) {
-            g_all_pinned_host = static_cast<struct global_data_all_processes *>(pin_buf);
-        } else {
-            (void) hipGetLastError();
+        for(int s = 0; s < kAllPinnedRingSlots; ++s) {
+            void *pin_buf = nullptr;
+            if(hipHostMalloc(&pin_buf, sizeof(*host_all), hipHostMallocDefault) == hipSuccess && pin_buf) {
+                g_all_pinned_ring[s] = static_cast<struct global_data_all_processes *>(pin_buf);
+            } else {
+                (void) hipGetLastError();
+            }
         }
 #elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
         if(cudaMalloc(&dev_buf, sizeof(*host_all)) != cudaSuccess || !dev_buf) {
             gizmo_fatal_hard_exit_reviewed(914503, "gizmo_gpu_sync_all: cudaMalloc failed for HBM All staging buffer", __FILE__, __LINE__, __FUNCTION__);
         }
-        void *pin_buf = nullptr;
-        if(cudaMallocHost(&pin_buf, sizeof(*host_all)) == cudaSuccess && pin_buf) {
-            g_all_pinned_host = static_cast<struct global_data_all_processes *>(pin_buf);
-        } else {
-            (void) cudaGetLastError();
+        for(int s = 0; s < kAllPinnedRingSlots; ++s) {
+            void *pin_buf = nullptr;
+            if(cudaMallocHost(&pin_buf, sizeof(*host_all)) == cudaSuccess && pin_buf) {
+                g_all_pinned_ring[s] = static_cast<struct global_data_all_processes *>(pin_buf);
+            } else {
+                (void) cudaGetLastError();
+            }
         }
 #endif
         g_all_device_hbm = static_cast<struct global_data_all_processes *>(dev_buf);
@@ -7595,10 +7821,11 @@ void gizmo_gpu_sync_all(void) {
 
     /* Stage host All via one single H2D copy whenever All changed. */
     if(need_copy) {
+        struct global_data_all_processes *pin_slot = g_all_pinned_ring[slot];
         const void *src = host_all;
-        if(g_all_pinned_host) {
-            memcpy(g_all_pinned_host, host_all, sizeof(*host_all));
-            src = g_all_pinned_host;
+        if(pin_slot) {
+            memcpy(pin_slot, host_all, sizeof(*host_all));
+            src = pin_slot;
         }
 #if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
         if(hipMemcpyAsync(g_all_device_hbm, src, sizeof(*host_all), hipMemcpyHostToDevice, exec.hip_stream()) != hipSuccess) {
@@ -7642,9 +7869,50 @@ void gizmo_gpu_sync_all(void) {
                 });
         }
     }
-    exec.fence("gizmo_gpu_sync_all_done");
-    if(gizmo_gpu_check_last_error("gizmo_all_mirror_bcast", (long long) n_dst, -1) != 0) {
-        gizmo_fatal_hard_exit_reviewed(914508, "gizmo_gpu_sync_all: HBM broadcast kernel failed", __FILE__, __LINE__, __FUNCTION__);
+
+    if(async_path) {
+        if(gizmo_gpu_check_launch_error("gizmo_all_mirror_bcast", (long long) n_dst) != 0) {
+            gizmo_fatal_hard_exit_reviewed(914508, "gizmo_gpu_sync_all: HBM broadcast kernel launch failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+        bool tracked = (g_all_ring_event[slot].record(exec) == 0);
+        if(tracked) {
+            /* RAW dependency: order all live side-stream readers strictly after broadcast image N+1. */
+            for(size_t k = 0; k < n_side; ++k) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+                if(hipStreamWaitEvent(reinterpret_cast<hipStream_t>(g_all_side_scratch[k]), g_all_ring_event[slot].event, 0) != hipSuccess) {
+                    (void) hipGetLastError();
+                    tracked = false;
+                    break;
+                }
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+                if(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(g_all_side_scratch[k]), g_all_ring_event[slot].event, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    tracked = false;
+                    break;
+                }
+#endif
+            }
+        }
+        if(tracked) {
+            g_all_ring_pending[slot] = true;
+            g_all_last_bcast_slot = slot;
+            g_all_ring_cursor = (slot + 1) % kAllPinnedRingSlots;
+        } else {
+            /* Post-submission tracking fallback: drain submitted work and verify zero GPU errors
+             * before releasing the ring slot or advancing g_all_last_synced. */
+            exec.fence("gizmo_gpu_sync_all_ev_fallback");
+            for(int s = 0; s < kAllPinnedRingSlots; ++s) {g_all_ring_pending[s] = false;}
+            g_all_last_bcast_slot = -1;
+            if(gizmo_gpu_check_last_error("gizmo_all_mirror_bcast", (long long) n_dst, -1) != 0) {
+                gizmo_fatal_hard_exit_reviewed(914508, "gizmo_gpu_sync_all: HBM broadcast kernel failed", __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+    } else {
+        exec.fence("gizmo_gpu_sync_all_done");
+        g_all_last_bcast_slot = -1;
+        if(gizmo_gpu_check_last_error("gizmo_all_mirror_bcast", (long long) n_dst, -1) != 0) {
+            gizmo_fatal_hard_exit_reviewed(914508, "gizmo_gpu_sync_all: HBM broadcast kernel failed", __FILE__, __LINE__, __FUNCTION__);
+        }
     }
     if(need_copy) {
         memcpy(&g_all_last_synced, host_all, sizeof(*host_all));

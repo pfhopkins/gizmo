@@ -2503,10 +2503,12 @@ static int let_trim_encode_pipeline()
     auto *slices = p->slices;
 #ifdef KOKKOS_ENABLE_HIP
     const auto stream = p->ex.hip_stream();
+    gizmo_gpu_all_mirror_unregister_raw_stream(reinterpret_cast<void *>(stream));
     delete p;
     (void) hipStreamDestroy(stream);
 #else
     const auto stream = p->ex.cuda_stream();
+    gizmo_gpu_all_mirror_unregister_raw_stream(reinterpret_cast<void *>(stream));
     delete p;
     (void) cudaStreamDestroy(stream);
 #endif
@@ -2571,6 +2573,7 @@ bool gpu_let_encode_pipeline_open(GpuLetEncodePipeline **pipeline)
                 }
             }
             if(!let_encode_pipeline_cache) {let_encode_pipeline_cache = p;}
+            gizmo_gpu_all_mirror_register_raw_stream(reinterpret_cast<void *>(stream));
             *pipeline = p;
             return true;
         } catch(...) {
@@ -2600,10 +2603,12 @@ void gpu_let_encode_pipeline_close(GpuLetEncodePipeline *pipeline)
     auto *slices = pipeline->slices;
 #ifdef KOKKOS_ENABLE_HIP
     const auto stream = pipeline->ex.hip_stream();
+    gizmo_gpu_all_mirror_unregister_raw_stream(reinterpret_cast<void *>(stream));
     delete pipeline;
     (void) hipStreamDestroy(stream);
 #else
     const auto stream = pipeline->ex.cuda_stream();
+    gizmo_gpu_all_mirror_unregister_raw_stream(reinterpret_cast<void *>(stream));
     delete pipeline;
     (void) cudaStreamDestroy(stream);
 #endif
