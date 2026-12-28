@@ -414,7 +414,7 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
     (1) cosmological periodic run with valid OmegaBaryon, Hubble, BoxSize;
     (2) z < 5 (All.Time > 1/6);
     (3) high-res PM region spans < 0.55 * BoxSize (true zoom-in, not a uniform box);
-    (4) periodic minimum-image distance outside the high-res cube > max(0.15 * BoxSize, 0.5 * L_hr);
+    (4) periodic minimum-image distance outside the high-res cube > max(0.025 * BoxSize, 0.5 * L_hr);
     (5) comoving density < 0.01 * rho_b,mean (strictly sub-IGM vacuum wisps);
     (6) with SINK_PARTICLES, physical distance > 1000 kpc from the most massive sink > 1e5 Msun.
     Clipped cells have Mass zeroed for deletion by rearrange_particle_sequence() immediately after, and every clip
@@ -475,7 +475,7 @@ static void clip_zoom_escaped_gas(void)
     /* Require a genuine zoom-in sub-volume (< 55% of periodic box) so uniform boxes never trigger */
     if(!(L_hr > 0.0 && L_hr < 0.55 * All.BoxSize)) {return;}
 
-    const double d_out_min = DMAX(0.15 * All.BoxSize, 0.5 * L_hr);
+    const double d_out_min = DMAX(0.025 * All.BoxSize, 0.5 * L_hr);
     const double d_out_min2 = d_out_min * d_out_min;
     const double rho_b_mean = All.OmegaBaryon * (3.0 * All.Hubble_H0_CodeUnits * All.Hubble_H0_CodeUnits) / (8.0 * M_PI * All.G);
     const double rho_clip_max = 0.01 * rho_b_mean;
