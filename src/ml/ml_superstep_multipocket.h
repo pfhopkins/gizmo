@@ -115,6 +115,7 @@ struct CfPocketCtx {
     MlCfPocketMeta               shadow_meta{};
     std::vector<MlParticleKey>   shadow_keys;
     std::vector<MlParticleKey>   shadow_keys_sorted;
+    std::vector<MlParticleKey>   shadow_glob_keys_sorted;
     std::vector<MlCfMemberState> shadow_open_states;
     std::vector<MlCfMemberOut>   shadow_m1_pred;
     int                          active_budget_idx = -1; /* index into cohort-keyed g_cf_cohort_budgets (slot-independent!) */
@@ -2944,7 +2945,7 @@ static void cf_invalidate_shadows_overlapping_keys(const std::vector<MlParticleK
         for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
             if(r == skip_slot) {continue;}
             if(g_cf_pockets[r].shadow_pending) {
-                const auto &sks = g_cf_pockets[r].shadow_keys_sorted;
+                const auto &sks = g_cf_pockets[r].shadow_glob_keys_sorted;
                 for(const auto &k : cand_keys) {
                     if(std::binary_search(sks.begin(), sks.end(), k, cf_key_less)) {ov_loc[r] = 1; break;}
                 }
@@ -2964,6 +2965,7 @@ static void cf_invalidate_shadows_overlapping_keys(const std::vector<MlParticleK
             pc.shadow_pending = false;
             pc.shadow_keys.clear();
             pc.shadow_keys_sorted.clear();
+            pc.shadow_glob_keys_sorted.clear();
             pc.shadow_open_states.clear();
             pc.shadow_m1_pred.clear();
         }
@@ -2993,7 +2995,7 @@ static void cf_invalidate_shadows_overlapping_sorted_keys(const std::vector<MlPa
         for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
             if(r == skip_slot) {continue;}
             if(g_cf_pockets[r].shadow_pending) {
-                for(const auto &sk : g_cf_pockets[r].shadow_keys) {
+                for(const auto &sk : g_cf_pockets[r].shadow_glob_keys_sorted) {
                     if(std::binary_search(glob_sorted_keys.begin(), glob_sorted_keys.end(), sk, cf_key_less)) {
                         ov_loc[r] = 1; break;
                     }
@@ -3015,6 +3017,7 @@ static void cf_invalidate_shadows_overlapping_sorted_keys(const std::vector<MlPa
             pc.shadow_pending = false;
             pc.shadow_keys.clear();
             pc.shadow_keys_sorted.clear();
+            pc.shadow_glob_keys_sorted.clear();
             pc.shadow_open_states.clear();
             pc.shadow_m1_pred.clear();
         }
@@ -3187,41 +3190,146 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         const bool ids_match = ml_op_core_flow_get_published_ids(r, true, now_kin_id, now_th_id) &&
                                (now_kin_id == pc.shadow_kin_id) && (now_th_id == pc.shadow_th_id);
         const bool exact_ep = ((int64_t)All.Ti_Current == pc.shadow_ti_end) &&
-                              (topo_ep == pc.shadow_topo_ep) &&
                               (pc.cal_epoch == pc.shadow_cal_epoch) &&
                               ids_match;
-        int match_loc = exact_ep ? 1 : 0;
+        const int exact_loc = exact_ep ? 1 : 0;
+        const int topo_chg_loc = (topo_ep != pc.shadow_topo_ep) ? 1 : 0;
+        int exact_all = 0, topo_chg_any = 0;
+        MPI_Allreduce(&exact_loc, &exact_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        MPI_Allreduce(&topo_chg_loc, &topo_chg_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        int match_loc = (exact_all != 0) ? 1 : 0;
         std::vector<MlCfMemberOut> nat_end;
-        if(match_loc) {
+        if(exact_all != 0) {
             struct KHash {
                 size_t operator()(const MlParticleKey &k) const noexcept {return (size_t)ml_deploy_hash_particle_key(k);}
             };
-            try {
-                nat_end.resize(pc.shadow_keys.size());
-                std::unordered_map<MlParticleKey, int, KHash> key_to_p;
-                key_to_p.reserve((size_t)n_act * 2u + 8u);
-                for(int k = 0; k < n_act; k++) {
-                    const int i = ActiveParticleList[(size_t)k];
-                    if(i >= 0 && i < NumPart) {key_to_p[cf_make_key(i)] = i;}
-                }
-                for(size_t k = 0; k < pc.shadow_keys.size(); k++) {
-                    auto it = key_to_p.find(pc.shadow_keys[k]);
-                    if(it == key_to_p.end()) {match_loc = 0; break;}
-                    const int i = it->second;
-                    double pos_i[3];
-                    cf_current_pos(i, pos_i);
-                    MlCfMemberOut o{};
-                    for(int d = 0; d < 3; d++) {o.x1[d] = pos_i[d]; o.v1[d] = (double)P[i].Vel[d];}
-                    if(P[i].Type == 0 && i < N_gas) {
-                        o.u1   = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
-                        o.rho1 = std::max(1.0e-30, (double)CellP[i].Density);
+            int n_ranks_sh = 1;
+            MPI_Comm_size(MPI_COMM_WORLD, &n_ranks_sh);
+            if(!topo_chg_any || n_ranks_sh <= 1) {
+                try {
+                    nat_end.resize(pc.shadow_keys.size());
+                    std::unordered_map<MlParticleKey, int, KHash> key_to_p;
+                    key_to_p.reserve((size_t)n_act * 2u + 8u);
+                    for(int k = 0; k < n_act; k++) {
+                        const int i = ActiveParticleList[(size_t)k];
+                        if(i >= 0 && i < NumPart) {key_to_p[cf_make_key(i)] = i;}
                     }
-                    o.ok = 1;
-                    nat_end[k] = o;
+                    for(size_t k = 0; k < pc.shadow_keys.size(); k++) {
+                        auto it = key_to_p.find(pc.shadow_keys[k]);
+                        if(it == key_to_p.end()) {match_loc = 0; break;}
+                        const int i = it->second;
+                        double pos_i[3];
+                        cf_current_pos(i, pos_i);
+                        MlCfMemberOut o{};
+                        for(int d = 0; d < 3; d++) {o.x1[d] = pos_i[d]; o.v1[d] = (double)P[i].Vel[d];}
+                        if(P[i].Type == 0 && i < N_gas) {
+                            o.u1   = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+                            o.rho1 = std::max(1.0e-30, (double)CellP[i].Density);
+                        }
+                        o.ok = 1;
+                        nat_end[k] = o;
+                    }
+                } catch(...) {
+                    match_loc = 0;
+                    nat_end.clear();
                 }
-            } catch(...) {
-                match_loc = 0;
-                nat_end.clear();
+            } else {
+                /* Topology-invariant migration-safe shadow completion across MPI ranks:
+                 * gather the bounded (<=2048) active shadow members by MlParticleKey so
+                 * domain_Decomp() during a native-MFM shadow pass never discards verification. */
+                struct ShadowGatherRec {
+                    MlParticleKey key{};
+                    MlCfMemberOut out{};
+                };
+                static_assert(std::is_trivially_copyable<ShadowGatherRec>::value,
+                              "ShadowGatherRec must be trivially copyable for MPI_BYTE Allgatherv");
+                std::vector<ShadowGatherRec> send_rec;
+                int prep_loc = (!pc.shadow_glob_keys_sorted.empty() &&
+                                pc.shadow_glob_keys_sorted.size() <= 2048u) ? 1 : 0;
+                if(prep_loc) {
+                    try {
+                        for(int k = 0; k < n_act; k++) {
+                            const int i = ActiveParticleList[(size_t)k];
+                            if(i < 0 || i >= NumPart) {continue;}
+                            const MlParticleKey mk = cf_make_key(i);
+                            if(!std::binary_search(pc.shadow_glob_keys_sorted.begin(),
+                                                   pc.shadow_glob_keys_sorted.end(), mk, cf_key_less)) {continue;}
+                            double pos_i[3];
+                            cf_current_pos(i, pos_i);
+                            ShadowGatherRec rec{};
+                            rec.key = mk;
+                            for(int d = 0; d < 3; d++) {rec.out.x1[d] = pos_i[d]; rec.out.v1[d] = (double)P[i].Vel[d];}
+                            if(P[i].Type == 0 && i < N_gas) {
+                                rec.out.u1   = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+                                rec.out.rho1 = std::max(1.0e-30, (double)CellP[i].Density);
+                            }
+                            rec.out.ok = 1;
+                            send_rec.push_back(rec);
+                            if(send_rec.size() > 2048u) {prep_loc = 0; break;}
+                        }
+                    } catch(...) {
+                        prep_loc = 0;
+                        send_rec.clear();
+                    }
+                }
+                int prep_all = 0;
+                MPI_Allreduce(&prep_loc, &prep_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                if(!prep_all) {
+                    match_loc = 0;
+                } else {
+                    std::vector<int> rcnt, bcnt, bdisp;
+                    std::vector<ShadowGatherRec> recv_rec;
+                    int loc_cnt = (int)send_rec.size();
+                    int g_alloc_loc = 1, g_alloc_all = 0;
+                    try {
+                        rcnt.assign((size_t)n_ranks_sh, 0);
+                        bcnt.assign((size_t)n_ranks_sh, 0);
+                        bdisp.assign((size_t)n_ranks_sh, 0);
+                    } catch(...) {g_alloc_loc = 0;}
+                    MPI_Allreduce(&g_alloc_loc, &g_alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                    if(!g_alloc_all) {
+                        match_loc = 0;
+                    } else {
+                        MPI_Allgather(&loc_cnt, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+                        int tot_cnt = 0;
+                        for(int rk = 0; rk < n_ranks_sh; rk++) {
+                            bcnt[(size_t)rk]  = rcnt[(size_t)rk] * (int)sizeof(ShadowGatherRec);
+                            bdisp[(size_t)rk] = tot_cnt * (int)sizeof(ShadowGatherRec);
+                            tot_cnt += rcnt[(size_t)rk];
+                        }
+                        int r_ok_loc = (tot_cnt == (int)pc.shadow_glob_keys_sorted.size() && tot_cnt <= 2048) ? 1 : 0;
+                        if(r_ok_loc) {
+                            try {recv_rec.resize((size_t)tot_cnt);} catch(...) {r_ok_loc = 0;}
+                        }
+                        int r_ok_all = 0;
+                        MPI_Allreduce(&r_ok_loc, &r_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                        if(!r_ok_all) {
+                            match_loc = 0;
+                        } else {
+                            MPI_Allgatherv(send_rec.data(), loc_cnt * (int)sizeof(ShadowGatherRec), MPI_BYTE,
+                                           recv_rec.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+                            try {
+                                std::unordered_map<MlParticleKey, MlCfMemberOut, KHash> key_to_out;
+                                key_to_out.reserve((size_t)tot_cnt * 2u + 8u);
+                                for(const auto &rec : recv_rec) {
+                                    auto ins = key_to_out.emplace(rec.key, rec.out);
+                                    if(!ins.second) {match_loc = 0; break;}
+                                }
+                                if(match_loc) {
+                                    nat_end.resize(pc.shadow_keys.size());
+                                    for(size_t k = 0; k < pc.shadow_keys.size(); k++) {
+                                        auto it = key_to_out.find(pc.shadow_keys[k]);
+                                        if(it == key_to_out.end()) {match_loc = 0; break;}
+                                        nat_end[k] = it->second;
+                                    }
+                                }
+                            } catch(...) {
+                                match_loc = 0;
+                                nat_end.clear();
+                            }
+                        }
+                    }
+                }
             }
         }
         int match_all = 0;
@@ -3270,6 +3378,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         pc.shadow_keys.clear();
         pc.shadow_keys_sorted.clear();
+        pc.shadow_glob_keys_sorted.clear();
         pc.shadow_open_states.clear();
         pc.shadow_m1_pred.clear();
     }
@@ -3987,6 +4096,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 pc.cal_budget_id              = 0ULL;
                 pc.shadow_b_cap               = 0;
                 pc.shadow_pending             = false;
+                pc.shadow_keys.clear();
+                pc.shadow_keys_sorted.clear();
+                pc.shadow_glob_keys_sorted.clear();
+                pc.shadow_open_states.clear();
+                pc.shadow_m1_pred.clear();
                 pc.cal_cohort_keys.swap(ck_chg_tmp);
                 pm.cal_epoch                  = pc.cal_epoch;
                 cf_disarm_face_track(r);
@@ -4488,37 +4602,39 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     (ml_deploy_get_region_status(pc.region_id, st) && st.state == ML_DEPLOY_READY &&
                      pc.open_dt_phys > pc.shadow_verified_dt * (1.0 + 1.0e-9));
                 if(need_nat_shadow) {
-                    std::vector<MlParticleKey> sh_keys_tmp, sh_keys_sorted_tmp;
+                    std::vector<MlParticleKey> sh_keys_tmp, sh_keys_sorted_tmp, sh_glob_keys_sorted_tmp;
                     std::vector<MlCfMemberState> sh_states_tmp;
                     std::vector<MlCfMemberOut> sh_pred_tmp;
                     int sh_alloc_loc = 1;
                     try {
-                        sh_keys_tmp        = loc_keys;
-                        sh_keys_sorted_tmp = loc_keys;
+                        sh_keys_tmp             = loc_keys;
+                        sh_keys_sorted_tmp      = loc_keys;
                         std::sort(sh_keys_sorted_tmp.begin(), sh_keys_sorted_tmp.end(), cf_key_less);
-                        sh_states_tmp = loc_states;
-                        sh_pred_tmp   = pc.proposed_out;
+                        sh_glob_keys_sorted_tmp = glob_keys_sorted;
+                        sh_states_tmp           = loc_states;
+                        sh_pred_tmp             = pc.proposed_out;
                     } catch(...) {
                         sh_alloc_loc = 0;
                     }
                     int sh_alloc_all = 0;
                     MPI_Allreduce(&sh_alloc_loc, &sh_alloc_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
                     if(sh_alloc_all) {
-                        pc.shadow_pending     = true;
-                        pc.shadow_ti_beg      = (int64_t)All.Ti_Current;
-                        pc.shadow_ti_end      = (int64_t)All.Ti_Current + (1LL << b_cut);
-                        pc.shadow_b_cut       = b_cut;
-                        pc.shadow_cal_epoch   = pc.cal_epoch;
-                        pc.shadow_topo_ep     = topo_ep;
-                        pc.shadow_kin_id      = prop_kin_id;
-                        pc.shadow_th_id       = prop_th_id;
-                        pc.shadow_dt          = dt_w;
-                        pc.shadow_rel_de      = accepted_rel_de;
-                        pc.shadow_meta        = pm;
-                        pc.shadow_keys        = std::move(sh_keys_tmp);
-                        pc.shadow_keys_sorted = std::move(sh_keys_sorted_tmp);
-                        pc.shadow_open_states = std::move(sh_states_tmp);
-                        pc.shadow_m1_pred     = std::move(sh_pred_tmp);
+                        pc.shadow_pending          = true;
+                        pc.shadow_ti_beg           = (int64_t)All.Ti_Current;
+                        pc.shadow_ti_end           = (int64_t)All.Ti_Current + (1LL << b_cut);
+                        pc.shadow_b_cut            = b_cut;
+                        pc.shadow_cal_epoch        = pc.cal_epoch;
+                        pc.shadow_topo_ep          = topo_ep;
+                        pc.shadow_kin_id           = prop_kin_id;
+                        pc.shadow_th_id            = prop_th_id;
+                        pc.shadow_dt               = dt_w;
+                        pc.shadow_rel_de           = accepted_rel_de;
+                        pc.shadow_meta             = pm;
+                        pc.shadow_keys             = std::move(sh_keys_tmp);
+                        pc.shadow_keys_sorted      = std::move(sh_keys_sorted_tmp);
+                        pc.shadow_glob_keys_sorted = std::move(sh_glob_keys_sorted_tmp);
+                        pc.shadow_open_states      = std::move(sh_states_tmp);
+                        pc.shadow_m1_pred          = std::move(sh_pred_tmp);
                         /* Keep face tracker alive through shadow_ti_end and cap outer shadow members
                          * downward to b_cut so all shadow members wake up synchronized at shadow_ti_end! */
                         if(pm.has_bndry_collar && g_cf_face_slots[r].armed) {
@@ -6518,15 +6634,19 @@ static bool cf_drain_all_on_topology_or_snapshot(uint64_t next_topo_epoch, bool 
                                                  bool defer_mode1_to_deploy = false)
 {
     (void)next_topo_epoch;
-    /* Clear any pending side-effect-free native-MFM gas shadow windows on drain so restarts
-     * and topology changes never carry stale pre-migration shadow buffers. */
-    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
-        if(g_cf_pockets[r].shadow_pending) {
-            g_cf_pockets[r].shadow_pending = false;
-            g_cf_pockets[r].shadow_keys.clear();
-            g_cf_pockets[r].shadow_keys_sorted.clear();
-            g_cf_pockets[r].shadow_open_states.clear();
-            g_cf_pockets[r].shadow_m1_pred.clear();
+    /* Clear any pending side-effect-free native-MFM gas shadow windows ONLY on restart/snapshot
+     * drain (!is_topo), NOT on ordinary domain_Decomp() (is_topo==true), since gas shadows hold
+     * zero live particle mutations and resolve migrated members by MlParticleKey at shadow_ti_end. */
+    if(!is_topo) {
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
+            if(g_cf_pockets[r].shadow_pending) {
+                g_cf_pockets[r].shadow_pending = false;
+                g_cf_pockets[r].shadow_keys.clear();
+                g_cf_pockets[r].shadow_keys_sorted.clear();
+                g_cf_pockets[r].shadow_glob_keys_sorted.clear();
+                g_cf_pockets[r].shadow_open_states.clear();
+                g_cf_pockets[r].shadow_m1_pred.clear();
+            }
         }
     }
     if(g_cf_open_count == 0) {return false;}
