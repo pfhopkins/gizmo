@@ -107,6 +107,7 @@ std::vector<float> g_widen_allowed, g_growth_allowed;   /* per top leaf: motion 
 std::vector<unsigned char> g_stale;                      /* per top leaf */
 int g_stale_count = 0;                                   /* count of stale leaves on this rank (atomic) */
 long g_build_hmax_gen = -1;                              /* force_hmax_refresh_generation() when current map was built */
+long g_tree_hmax_gen = -1;                               /* force_hmax_refresh_generation() at the last source_reach_map_build() */
 int g_b_dirty = 0;                                       /* 1 if g_b_local changed since last g_B_all sync (rank-uniform) */
 int g_unused_mapped_trees = 0;                           /* consecutive mapped trees with zero symmetric discoveries (rank-uniform) */
 constexpr long long SRM_STALE_REFRESH_INV_FRAC = 20;     /* defensive refresh at >= 5% stale top leaves (if built pre-density) */
@@ -554,6 +555,42 @@ struct SrmDeviceCandidates {
             }
             at = (near && u < 0) ? dst.next_rel : dst.sib_rel;
         }
+        return n;
+    }
+
+    /* Subtree-bounded serial walk for a single node `start_node`, stopping before
+     * `stop_sib` (= top[start_node].sib_rel). Returns hits in [0, max_hits],
+     * max_hits + 1 if wide threshold exceeded, or -1 on topology/budget error. */
+    KOKKOS_INLINE_FUNCTION int walk_subtree(int t, int start_node, int stop_sib,
+                                            int max_hits, int visit_budget, int *visits_out) const
+    {
+        const double reach = max_test[t];
+        if(reach < 0 || start_node < 0 || start_node >= ntop) {
+            if(visits_out) {*visits_out = 0;}
+            return (reach < 0) ? 0 : -1;
+        }
+        const TopTreeWalkNode &src = top[leaves[t].node];
+        int at = start_node, n = 0, visits = 0;
+        while(at >= 0 && at != stop_sib) {
+            if(at >= ntop || ++visits > visit_budget) {
+                if(visits_out) {*visits_out = visits;}
+                return -1;
+            }
+            const TopTreeWalkNode &dst = top[at];
+            const double half = (double) dst.half_enclose + src.half_len;
+            const bool near = map_overlap(dst.center[0] - src.center[0], dst.center[1] - src.center[1],
+                                          dst.center[2] - src.center[2], half, half, half, reach);
+            const int u = dst.leaf;
+            if(near && u >= 0 && leaves[u].owner != own_rank) {
+                if(n == max_hits) {
+                    if(visits_out) {*visits_out = visits;}
+                    return n + 1;
+                }
+                ++n;
+            }
+            at = (near && u < 0) ? dst.next_rel : dst.sib_rel;
+        }
+        if(visits_out) {*visits_out = visits;}
         return n;
     }
 };
@@ -1142,7 +1179,7 @@ struct SrmDeviceListTiming {
 unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> &send_offsets,
                                std::vector<int> &aborted_ids, const SourceReachEntry *&device_outgoing,
                                double deadline, const TopTreeWalkNode *resident_top, long long &n_pairs,
-                               SrmDeviceListTiming &timing, bool cache_admitted)
+                               SrmDeviceListTiming &timing, bool cache_admitted, bool allow_seed)
 {
     double part_start = MPI_Wtime();
     if(!srm_device_build_available()) {return SRM_DEC_UNAVAILABLE;}
@@ -1165,8 +1202,9 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
     SrmBuildBuffer<SrmBuildLeaf> leaves;
     SrmBuildBuffer<SrmDeviceMember> member;
     SrmBuildBuffer<double> max_test;
-    SrmBuildBuffer<int> leaf_counts, leaf_offsets, wide_flags, status, rank_counts, merge_order, own_leaves;
+    SrmBuildBuffer<int> leaf_counts, leaf_offsets, wide_flags, leaf_visits, status, rank_counts, merge_order, own_leaves;
     SrmBuildBuffer<unsigned long long> spec_ctrl;
+    SrmBuildBuffer<uint64_t> subtasks, pairs_compact;
     SrmWideBounds wide_bounds;
     SrmWideScratch wide_scratch;
     SrmBuildBuffer<uint64_t> pairs;
@@ -1181,8 +1219,8 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         if((!resident_top && !top.reserve(ntop, "srm_top")) || !leaves.reserve(nl, "srm_leaves") ||
            !member.reserve(np, "srm_members") || !max_test.reserve(nl, "srm_max_test") ||
            !leaf_counts.reserve(nl, "srm_leaf_counts") || !leaf_offsets.reserve(nl, "srm_leaf_offsets") ||
-           !wide_flags.reserve(nl, "srm_wide_flags") || !status.reserve(1, "srm_status") ||
-           !rank_counts.reserve(nranks, "srm_rank_counts")) {return decline();}
+           !wide_flags.reserve(nl, "srm_wide_flags") || !leaf_visits.reserve(nl, "srm_leaf_visits") ||
+           !status.reserve(1, "srm_status") || !rank_counts.reserve(nranks, "srm_rank_counts")) {return decline();}
         std::vector<SrmBuildLeaf> leaf_host(nl);
         for(int t = 0; t < nl; ++t) {
             const int off = DomainNodeIndex[t] - All.TreeNodeIndexBase;
@@ -1198,9 +1236,9 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         for(int t = 0; reuse && t < nl; ++t) {
             reuse = cache.leaves[t].node == leaf_host[t].node && cache.leaves[t].owner == leaf_host[t].owner;
         }
-        // A same-tick refresh is only considered for a substantial active
-        // population. Once its one-shot check is consumed, keep no new seed.
-        const bool may_seed = g_tree_ti == tick && All.TotNumPart > 0
+        // A same-tick refresh is only possible when force_update_hmax() has not yet
+        // run since source_reach_map_build() (allow_seed). Once consumed, keep no seed.
+        const bool may_seed = allow_seed && g_tree_ti == tick && All.TotNumPart > 0
             && (long long) GlobNumForceUpdate * SRM_STALE_REFRESH_ACTIVE_INV_FRAC >= (long long) All.TotNumPart;
         timing.seed_offered = may_seed;
         const bool capture = (reuse || may_seed) && cache.fits(np, ntop, reuse ? cache.n_entries : 0)
@@ -1226,6 +1264,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         auto *d_counts = leaf_counts.data;
         auto *d_offsets = leaf_offsets.data;
         auto *d_wide = wide_flags.data;
+        auto *d_visits = leaf_visits.data;
         auto *d_rank_counts = rank_counts.data;
         auto *covered = g_covered;
         const auto *pp = P;
@@ -1321,10 +1360,11 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
            !gizmo_gpu_copy_to_device_staged(own_leaves.data, own_leaf_host.data(), (size_t) n_own * sizeof(int)))) {
             return decline();
         }
-        if(!spec_ctrl.reserve(3, "srm_spec_ctrl")) {return decline();}
+        if(!spec_ctrl.reserve(4, "srm_spec_ctrl")) {return decline();}
         Kokkos::deep_copy(exec, SrmBuildView<int>(d_counts, nl), 0);
         Kokkos::deep_copy(exec, SrmBuildView<int>(d_wide, nl), 0);
-        Kokkos::deep_copy(exec, SrmBuildView<unsigned long long>(spec_ctrl.data, 3), 0ULL);
+        Kokkos::deep_copy(exec, SrmBuildView<int>(d_visits, nl), 0);
+        Kokkos::deep_copy(exec, SrmBuildView<unsigned long long>(spec_ctrl.data, 4), 0ULL);
 
         /* Reserve speculative pairs buffer ONCE before Pass 1, admitting its sort workspace
          * up front so the 1-pass fast path never frees/reallocates pairs after Pass 1.
@@ -1348,17 +1388,24 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
 #else
         constexpr int SRM_WALK_TEAM_SIZE = 1;
 #endif
-        constexpr int SRM_WALK_STK_CAP = 512;
+        constexpr int SRM_WALK_STK_CAP = 1024;
         constexpr int SRM_WALK_SCRATCH_INTS = SRM_WALK_STK_CAP + 3 * 64 + 16;
+        constexpr size_t SRM_SUBTASK_CAP = 262144ULL;
         const int walk_team_size = gizmo_gpu_default_space_is_host() ? 1 : SRM_WALK_TEAM_SIZE;
+        size_t subtask_cap = 0;
+        if(n_own > 0 && walk_team_size > 1 && subtasks.reserve(SRM_SUBTASK_CAP, "srm_walk_subtasks")) {
+            subtask_cap = SRM_SUBTASK_CAP;
+        }
         using WalkTeam = Kokkos::TeamPolicy<SrmExec>;
         using WalkScratch = Kokkos::View<int *, typename SrmExec::scratch_memory_space, Kokkos::MemoryUnmanaged>;
 
         if(n_own > 0) {
             const int *d_own = own_leaves.data;
             uint64_t *d_pairs_spec = (spec_cap > 0) ? pairs.data : nullptr;
+            uint64_t *d_subtasks = (subtask_cap > 0) ? subtasks.data : nullptr;
             unsigned long long *d_ctrl = spec_ctrl.data;
             const size_t spec_cap_l = spec_cap;
+            const size_t subtask_cap_l = subtask_cap;
             const auto walk_policy = WalkTeam(exec, n_own, walk_team_size)
                 .set_scratch_size(0, Kokkos::PerTeam(WalkScratch::shmem_size(SRM_WALK_SCRATCH_INTS)));
             Kokkos::parallel_for("srm_count_candidates", walk_policy,
@@ -1395,11 +1442,45 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                     meta[4] = 0;  /* wide */
                     meta[5] = 0;  /* error */
                     meta[6] = -1; /* g_off (or -1 if overflow/disabled) */
-                    meta[7] = 0;  /* b_hits */
+                    meta[7] = 0;  /* spilled flag (1 if spilled to Stage 2) */
                     meta[8] = 0;  /* packed scan total */
+                    meta[9] = -1; /* subtask reservation offset */
                 });
                 team.team_barrier();
-                while(meta[0] > 0 && !meta[3] && !meta[4] && !meta[5]) {
+                while(meta[0] > 0 && !meta[3] && !meta[4] && !meta[5] && !meta[7]) {
+                    /* Adaptive Stage-1 split: shatter heavy leaves (visits >= 64, stack >= 32)
+                     * into independent Stage-2 subtasks using a bounded CAS reservation so
+                     * rejected reservations never inflate d_ctrl[3] or leave unwritten slots. */
+                    if(d_subtasks && meta[2] >= 64 && meta[0] >= 32) {
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                            const unsigned long long want = (unsigned long long) meta[0];
+                            unsigned long long cur = Kokkos::atomic_load(&d_ctrl[3]);
+                            while(cur <= subtask_cap_l && want <= subtask_cap_l - cur) {
+                                const unsigned long long prev =
+                                    Kokkos::atomic_compare_exchange(&d_ctrl[3], cur, cur + want);
+                                if(prev == cur) {
+                                    meta[9] = (int) cur;
+                                    meta[7] = 1;
+                                    break;
+                                }
+                                cur = prev;
+                            }
+                        });
+                        team.team_barrier();
+                        if(meta[7]) {
+                            const int n_sp = meta[0];
+                            const int s_off = meta[9];
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_sp), [&](int idx) {
+                                d_subtasks[s_off + idx] = (uint64_t(uint32_t(t)) << 32) | uint64_t(uint32_t(stk[idx]));
+                            });
+                            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                                d_counts[t] = meta[1];
+                                d_visits[t] = meta[2];
+                            });
+                            team.team_barrier();
+                            break;
+                        }
+                    }
                     const int top = meta[0];
                     const int max_pop = (SRM_WALK_STK_CAP - top) / 7;
                     const int pop_cap = max_pop >= 1 ? max_pop : 1;
@@ -1481,7 +1562,6 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                             }
                         }
                         meta[6] = g_off;
-                        meta[7] = b_hits;
                     });
                     team.team_barrier();
                     if(meta[3] || meta[4] || meta[5]) {break;}
@@ -1504,40 +1584,244 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                     });
                     team.team_barrier();
                 }
-                Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                    int count = meta[1];
-                    if(meta[5]) {
-                        count = -1;
-                    } else if(meta[4]) {
-                        count = SRM_DEVICE_WIDE_LEAF_CANDS + 1;
-                    } else if(meta[3]) {
-                        Kokkos::atomic_exchange(&d_ctrl[2], 1ULL);
-                        count = walk.walk(t, nullptr);
-                    }
-                    if(count < 0 || (count > 0 && (counts[t] <= 0 || starts[t] < 0 || starts[t] > np - counts[t]))) {
-                        Kokkos::atomic_exchange(d_error, 1);
-                    } else if(count > SRM_DEVICE_WIDE_LEAF_CANDS) {
-                        d_wide[t] = 1;
-                    } else {
-                        d_counts[t] = count;
-                    }
-                });
+                if(!meta[7]) {
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                        int count = meta[1];
+                        if(meta[5]) {
+                            count = -1;
+                        } else if(meta[4]) {
+                            count = SRM_DEVICE_WIDE_LEAF_CANDS + 1;
+                        } else if(meta[3]) {
+                            Kokkos::atomic_exchange(&d_ctrl[2], 1ULL);
+                            count = walk.walk(t, nullptr);
+                        }
+                        if(count < 0) {
+                            Kokkos::atomic_exchange(d_error, 1);
+                        } else if(count > SRM_DEVICE_WIDE_LEAF_CANDS) {
+                            d_wide[t] = 1;
+                        } else {
+                            d_counts[t] = count;
+                        }
+                    });
+                }
             });
+            /* Check if Stage 1 spilled heavy-leaf subtrees into Stage 2. */
+            if(subtask_cap > 0) {
+                unsigned long long n_sub_ull = 0ULL;
+                if(!complete("srm_count_candidates", n_own) ||
+                   !gizmo_gpu_copy_from_device_staged(&n_sub_ull, d_ctrl + 3, sizeof(n_sub_ull))) {return decline();}
+                if(n_sub_ull > subtask_cap) {return decline();}
+                if(n_sub_ull > 0ULL) {
+                    const int n_sub = (int) n_sub_ull;
+                    const auto sub_policy = WalkTeam(exec, n_sub, walk_team_size)
+                        .set_scratch_size(0, Kokkos::PerTeam(WalkScratch::shmem_size(SRM_WALK_SCRATCH_INTS)));
+                    Kokkos::parallel_for("srm_count_candidates_subtasks", sub_policy,
+                                         KOKKOS_LAMBDA(const WalkTeam::member_type &team) {
+                        const uint64_t task = d_subtasks[team.league_rank()];
+                        const int t = (int)(task >> 32);
+                        const int start_node = (int)(task & 0xFFFFFFFFULL);
+                        const double reach = walk.max_test[t];
+                        if(reach < 0.0) {return;}
+                        const WalkScratch sh(team.team_scratch(0), SRM_WALK_SCRATCH_INTS);
+                        int *stk          = sh.data();
+                        int *lane_hits    = stk + SRM_WALK_STK_CAP;
+                        uint32_t *packed  = reinterpret_cast<uint32_t *>(lane_hits + 64);
+                        int *lane_node    = reinterpret_cast<int *>(packed + 64);
+                        int *meta         = lane_node + 64;
+                        const TopTreeWalkNode &src = walk.top[walk.leaves[t].node];
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                            stk[0] = start_node;
+                            meta[0] = 1;  /* top */
+                            meta[1] = 0;  /* unused (counts accumulated atomically per batch) */
+                            meta[2] = 0;  /* visits before overflow */
+                            meta[3] = 0;  /* stack overflow */
+                            meta[4] = (Kokkos::atomic_load(&d_wide[t]) != 0) ? 1 : 0; /* wide */
+                            meta[5] = 0;  /* error */
+                            meta[6] = -1; /* g_off */
+                            meta[7] = 0;
+                            meta[8] = 0;  /* packed scan total */
+                        });
+                        team.team_barrier();
+                        while(meta[0] > 0 && !meta[3] && !meta[4] && !meta[5]) {
+                            const int top = meta[0];
+                            const int max_pop = (SRM_WALK_STK_CAP - top) / 7;
+                            const int pop_cap = max_pop >= 1 ? max_pop : 1;
+                            const int wcap = top < walk_team_size ? top : walk_team_size;
+                            const int batch = wcap < pop_cap ? wcap : pop_cap;
+                            const int base = top - batch;
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, walk_team_size), [&](int lane) {
+                                lane_hits[lane] = -1;
+                                lane_node[lane] = -1;
+                                uint32_t word = 0u;
+                                if(lane < batch) {
+                                    const int at = stk[base + lane];
+                                    if(at < 0 || at >= walk.ntop) {
+                                        word = (1u << 20);
+                                    } else {
+                                        const TopTreeWalkNode &dst = walk.top[at];
+                                        const double half = (double) dst.half_enclose + src.half_len;
+                                        const bool near = map_overlap(dst.center[0] - src.center[0], dst.center[1] - src.center[1],
+                                                                      dst.center[2] - src.center[2], half, half, half, reach);
+                                        if(near) {
+                                            const int u = dst.leaf;
+                                            if(u >= 0) {
+                                                if(walk.leaves[u].owner != walk.own_rank) {
+                                                    lane_hits[lane] = u;
+                                                    word = (1u << 12);
+                                                }
+                                            } else {
+                                                int nch = 0;
+                                                int c = dst.next_rel;
+                                                const int sib = dst.sib_rel;
+                                                while(c >= 0 && c != sib) {
+                                                    if(c >= walk.ntop || nch >= 16) {nch = -1; break;}
+                                                    ++nch;
+                                                    c = walk.top[c].sib_rel;
+                                                }
+                                                if(nch < 0) {
+                                                    word = (1u << 20);
+                                                } else if(nch > 0) {
+                                                    lane_node[lane] = at;
+                                                    word = (uint32_t) nch;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                packed[lane] = word;
+                            });
+                            team.team_barrier();
+                            Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, walk_team_size),
+                                                  [&](const int lane, uint32_t &upd, const bool final) {
+                                const uint32_t v = packed[lane];
+                                if(final) {
+                                    packed[lane] = upd;
+                                    if(lane == walk_team_size - 1) {meta[8] = (int)(upd + v);}
+                                }
+                                upd += v;
+                            });
+                            team.team_barrier();
+                            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                                if(Kokkos::atomic_load(&d_wide[t]) != 0) {meta[4] = 1; return;}
+                                const uint32_t tot = (uint32_t) meta[8];
+                                const int b_ch   = (int)(tot & 0xFFFu);
+                                const int b_hits = (int)((tot >> 12) & 0xFFu);
+                                const int b_err  = (int)((tot >> 20) & 0xFFu);
+                                if(b_err > 0) {meta[5] = 1; return;}
+                                if(base + b_ch > SRM_WALK_STK_CAP) {meta[3] = 1; return;}
+                                const int prev_v = Kokkos::atomic_fetch_add(&d_visits[t], batch);
+                                if(prev_v + batch > walk.ntop) {meta[5] = 1; return;}
+                                if(b_hits > 0) {
+                                    const int prev_c = Kokkos::atomic_fetch_add(&d_counts[t], b_hits);
+                                    if(prev_c + b_hits > SRM_DEVICE_WIDE_LEAF_CANDS) {
+                                        Kokkos::atomic_exchange(&d_wide[t], 1);
+                                        meta[4] = 1;
+                                        return;
+                                    }
+                                }
+                                meta[0] = base + b_ch;
+                                int g_off = -1;
+                                if(b_hits > 0 && d_pairs_spec) {
+                                    const unsigned long long cur = Kokkos::atomic_fetch_add(&d_ctrl[0], (unsigned long long) b_hits);
+                                    if(cur <= spec_cap_l && (unsigned long long) b_hits <= spec_cap_l - cur) {
+                                        g_off = (int) cur;
+                                    } else {
+                                        Kokkos::atomic_exchange(&d_ctrl[1], 1ULL);
+                                    }
+                                }
+                                meta[6] = g_off;
+                            });
+                            team.team_barrier();
+                            if(meta[3] || meta[4] || meta[5]) {break;}
+                            const int g_off = meta[6];
+                            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, walk_team_size), [&](int lane) {
+                                if(lane >= batch) {return;}
+                                const uint32_t off = packed[lane];
+                                if(lane_hits[lane] >= 0 && g_off >= 0) {
+                                    const int hit_off = (int)((off >> 12) & 0xFFu);
+                                    d_pairs_spec[g_off + hit_off] = walk.key(t, lane_hits[lane]);
+                                }
+                                if(lane_node[lane] >= 0) {
+                                    int dst_pos = base + (int)(off & 0xFFFu);
+                                    const int at = lane_node[lane];
+                                    const int sib = walk.top[at].sib_rel;
+                                    for(int c = walk.top[at].next_rel; c >= 0 && c != sib; c = walk.top[c].sib_rel) {
+                                        stk[dst_pos++] = c;
+                                    }
+                                }
+                            });
+                            team.team_barrier();
+                        }
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                            if(meta[5]) {
+                                Kokkos::atomic_exchange(d_error, 1);
+                            } else if(meta[3] && Kokkos::atomic_load(&d_wide[t]) == 0) {
+                                /* Remaining stack entries stk[0..meta[0]-1] are disjoint unvisited
+                                 * subtrees (the overflow batch aborted before touching d_counts/d_visits).
+                                 * Walk each subtree serially bounded by top[node].sib_rel. */
+                                Kokkos::atomic_exchange(&d_ctrl[2], 1ULL);
+                                const int rem_n = meta[0];
+                                int extra_hits = 0, extra_visits = 0;
+                                bool sub_err = false, sub_wide = false;
+                                for(int s = 0; s < rem_n && !sub_err && !sub_wide; ++s) {
+                                    const int nd = stk[s];
+                                    if(nd < 0 || nd >= walk.ntop) {sub_err = true; break;}
+                                    const int stop_sib = walk.top[nd].sib_rel;
+                                    int sv = 0;
+                                    const int sh_c = walk.walk_subtree(t, nd, stop_sib,
+                                        SRM_DEVICE_WIDE_LEAF_CANDS - extra_hits,
+                                        walk.ntop - extra_visits, &sv);
+                                    extra_visits += sv;
+                                    if(sh_c < 0) {sub_err = true;}
+                                    else if(extra_hits + sh_c > SRM_DEVICE_WIDE_LEAF_CANDS) {sub_wide = true;}
+                                    else {extra_hits += sh_c;}
+                                }
+                                if(sub_err) {
+                                    Kokkos::atomic_exchange(d_error, 1);
+                                } else {
+                                    const int prev_v = Kokkos::atomic_fetch_add(&d_visits[t], extra_visits);
+                                    if(prev_v + extra_visits > walk.ntop) {
+                                        Kokkos::atomic_exchange(d_error, 1);
+                                    } else if(sub_wide) {
+                                        Kokkos::atomic_exchange(&d_wide[t], 1);
+                                    } else if(extra_hits > 0) {
+                                        const int prev_c = Kokkos::atomic_fetch_add(&d_counts[t], extra_hits);
+                                        if(prev_c + extra_hits > SRM_DEVICE_WIDE_LEAF_CANDS) {
+                                            Kokkos::atomic_exchange(&d_wide[t], 1);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
+            }
         }
         // Each field fits in the scan total: both the leaf and destination
-        // indices use 21 bits. Fuse the wide-leaf tally with the normal scan.
+        // indices use 21 bits. Fuse wide-leaf normalization (zeroing partial
+        // wide counts so srm_write_candidates never overruns) and member range
+        // validation with the normal scan.
         constexpr long long wide_unit = 1LL << (2 * SRM_DEVICE_KEY_BITS);
         long long candidate_totals = 0;
         Kokkos::parallel_scan("srm_scan_candidates", SrmRange(exec, 0, nl),
                               KOKKOS_LAMBDA(int t, long long &sum, bool final) {
-            if(final) {d_offsets[t] = (sum & (wide_unit - 1)) <= INT_MAX ? (int) (sum & (wide_unit - 1)) : 0;}
-            sum += d_counts[t] + d_wide[t] * wide_unit;
+            const int is_wide = d_wide[t] != 0 ? 1 : 0;
+            const int cnt = is_wide ? 0 : d_counts[t];
+            if(final) {
+                if(is_wide) {
+                    d_counts[t] = 0;
+                } else if(cnt > 0 && (counts[t] <= 0 || starts[t] < 0 || starts[t] > np - counts[t])) {
+                    Kokkos::atomic_exchange(d_error, 1);
+                }
+                d_offsets[t] = (sum & (wide_unit - 1)) <= INT_MAX ? (int) (sum & (wide_unit - 1)) : 0;
+            }
+            sum += (long long) cnt + (long long) is_wide * wide_unit;
         }, candidate_totals);
         const int n_wide = candidate_totals / wide_unit;
         n_pairs = candidate_totals & (wide_unit - 1);
         const int n_normal = n_pairs <= INT_MAX ? (int) n_pairs : 0;
         int error = 0;
-        unsigned long long h_ctrl[3] = {0, 0, 0};
+        unsigned long long h_ctrl[4] = {0, 0, 0, 0};
         if(!complete("srm_count_candidates", n_own > 0 ? n_own : nl) ||
            !gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error)) ||
            !gizmo_gpu_copy_from_device_staged(h_ctrl, spec_ctrl.data, sizeof(h_ctrl)) || error) {return decline();}
@@ -1552,12 +1836,39 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             device_outgoing = nullptr;
             return 0;
         }
-        const bool fast_pairs_ready = (n_normal > 0 && spec_cap > 0 && n_wide == 0 &&
-                                       h_ctrl[1] == 0ULL && h_ctrl[2] == 0ULL &&
-                                       h_ctrl[0] == (unsigned long long) n_normal &&
-                                       (size_t) n_normal <= pairs.capacity);
+        bool fast_pairs_ready = (n_normal > 0 && spec_cap > 0 && n_wide == 0 &&
+                                 h_ctrl[1] == 0ULL && h_ctrl[2] == 0ULL &&
+                                 h_ctrl[0] == (unsigned long long) n_normal &&
+                                 (size_t) n_normal <= pairs.capacity);
         const bool pairs_already_admitted = (n_normal > 0 && spec_cap >= (size_t) n_normal &&
                                              (size_t) n_normal <= pairs.capacity);
+        /* When n_wide > 0 and speculative pairs never overflowed or fell back serially,
+         * filter out partial wide-leaf entries via 1-pass bounded parallel_scan instead of
+         * discarding all speculative pairs and re-running the 2nd top-tree walk. */
+        if(!fast_pairs_ready && n_normal > 0 && n_wide > 0 && spec_cap > 0 &&
+           h_ctrl[1] == 0ULL && h_ctrl[2] == 0ULL &&
+           h_ctrl[0] >= (unsigned long long) n_normal &&
+           h_ctrl[0] <= (unsigned long long) pairs.capacity &&
+           h_ctrl[0] <= (unsigned long long) INT_MAX &&
+           pairs_compact.reserve((size_t) n_normal, "srm_pairs_compact")) {
+            const int n_spec = (int) h_ctrl[0];
+            const uint64_t *d_spec_in = pairs.data;
+            uint64_t *d_comp_out = pairs_compact.data;
+            int n_compacted = 0;
+            Kokkos::parallel_scan("srm_compact_spec_pairs", SrmRange(exec, 0, n_spec),
+                KOKKOS_LAMBDA(int i, int &sum, bool final) {
+                    const uint64_t k = d_spec_in[i];
+                    const int src_leaf = srm_device_source(k);
+                    if(src_leaf < 0 || src_leaf >= nl || d_wide[src_leaf] != 0) {return;}
+                    if(final && sum < n_normal) {d_comp_out[sum] = k;}
+                    ++sum;
+                }, n_compacted);
+            if(complete("srm_compact_spec_pairs", n_spec) && n_compacted == n_normal) {
+                Kokkos::deep_copy(exec, SrmBuildView<uint64_t>(pairs.data, (size_t) n_normal),
+                                  SrmBuildView<const uint64_t>(d_comp_out, (size_t) n_normal));
+                fast_pairs_ready = true;
+            }
+        }
         /* Each reserve checks current HBM headroom. When pairs + sort workspace were already
          * admitted before Pass 1 (fast path OR slow path with n_normal <= spec_cap), reuse
          * pairs without releasing/reallocating. */
@@ -1574,7 +1885,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             if(!fast_pairs_ready) {
                 if(walk_team_size == 1 || n_own == 0) {
                     Kokkos::parallel_for("srm_write_candidates", SrmRange(exec, 0, nl), KOKKOS_LAMBDA(int t) {
-                        if(d_counts[t] > 0) {walk.walk(t, d_pairs + d_offsets[t]);}
+                        if(!d_wide[t] && d_counts[t] > 0) {walk.walk(t, d_pairs + d_offsets[t]);}
                     });
                 } else {
                     const int *d_own = own_leaves.data;
@@ -1583,7 +1894,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                     Kokkos::parallel_for("srm_write_candidates", write_policy,
                                          KOKKOS_LAMBDA(const WalkTeam::member_type &team) {
                         const int t = d_own[team.league_rank()];
-                        if(d_counts[t] <= 0) {return;}
+                        if(d_wide[t] || d_counts[t] <= 0) {return;}
                         const double reach = walk.max_test[t];
                         if(reach < 0.0) {return;}
                         const WalkScratch sh(team.team_scratch(0), SRM_WALK_SCRATCH_INTS);
@@ -1730,22 +2041,31 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             using TileScratch = Kokkos::View<float *[12][SRM_DEVICE_TILE], Kokkos::LayoutRight,
                                              typename SrmExec::scratch_memory_space,
                                              Kokkos::MemoryUnmanaged>;
+            using TileLoScratch = Kokkos::View<int *, typename SrmExec::scratch_memory_space,
+                                               Kokkos::MemoryUnmanaged>;
             const auto tile_policy = TileTeam(exec, (int) n_teams_ll, team_size)
-                                     .set_scratch_size(0, Kokkos::PerTeam(TileScratch::shmem_size(tiles_per_team)));
+                                     .set_scratch_size(0, Kokkos::PerTeam(
+                                         TileScratch::shmem_size(tiles_per_team) +
+                                         TileLoScratch::shmem_size(tiles_per_team)));
             Kokkos::parallel_for("srm_tile_envelopes", tile_policy, KOKKOS_LAMBDA(const TileTeam::member_type &team) {
                 const TileScratch tile(team.team_scratch(0), tiles_per_team);
+                const TileLoScratch tile_lo(team.team_scratch(0), tiles_per_team);
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, team_lanes), [&](int tid) {
                     const int h = tid / SRM_DEVICE_TILE;
                     const int lane = tid - h * SRM_DEVICE_TILE;
                     for(int d = 0; d < 3; ++d) {tile(h, d, lane) = INFINITY; tile(h, d + 3, lane) = -INFINITY;}
                     for(int k = 0; k < 6; ++k) {tile(h, k + 6, lane) = -1.0f;}
                     const long long ti_idx = (long long) team.league_rank() * tiles_per_team + h;
-                    if(ti_idx >= n_tiles) {return;}
+                    if(ti_idx >= n_tiles) {
+                        if(lane == 0) {tile_lo(h) = -1;}
+                        return;
+                    }
                     int lo = 0, hi = n_normal;
                     while(lo + 1 < hi) {
                         const int mid = lo + (hi - lo) / 2;
                         if(d_tiles[mid] <= ti_idx) {lo = mid;} else {hi = mid;}
                     }
+                    if(lane == 0) {tile_lo(h) = lo;}
                     const auto &e = d_bounds[lo];
                     const int t = e.t_leaf, u = e.u_leaf;
                     const auto &src = walk.top[walk.leaves[t].node], &dst = walk.top[walk.leaves[u].node];
@@ -1781,13 +2101,8 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
                     team.team_barrier();
                 }
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(team, tiles_per_team), [&](int h) {
-                    const long long ti_idx = (long long) team.league_rank() * tiles_per_team + h;
-                    if(ti_idx >= n_tiles || tile(h, 0, 0) > tile(h, 3, 0)) {return;}
-                    int lo = 0, hi = n_normal;
-                    while(lo + 1 < hi) {
-                        const int mid = lo + (hi - lo) / 2;
-                        if(d_tiles[mid] <= ti_idx) {lo = mid;} else {hi = mid;}
-                    }
+                    const int lo = tile_lo(h);
+                    if(lo < 0 || tile(h, 0, 0) > tile(h, 3, 0)) {return;}
                     auto &e = d_bounds[lo];
                     for(int d = 0; d < 3; ++d) {
                         Kokkos::atomic_min(&e.lo[d], tile(h, d, 0));
@@ -2841,7 +3156,7 @@ void build_failed(int vote, double t_call, unsigned dec_mask = 0)
 inline long long vote_us(double t) {return (t > 0) ? (long long) (t * 1.0e6) : 0;}
 
 /* Build the map now at All.Ti_Current (collective; caller already verified g_wanted). */
-void build_now(int usable, bool try_contributions = false)
+void build_now(int usable, bool try_contributions = false, bool allow_seed = false)
 {
     /* Retain only addresses that may be registered in an MPI IPC cache. */
     struct UnexposedWireCleanup {
@@ -3043,7 +3358,7 @@ void build_now(int usable, bool try_contributions = false)
             const double deadline = g_off_vol_censored ? t_wall0 + DMAX(4.0 * g_tb_local, 5.0) : -1.0;
             local_decline = srm_device_build_lists(send_counts, send_offsets, aborted_ids,
                                                    device_outgoing, deadline, top_resident ? device_top.walk : nullptr,
-                                                   local_pairs, device_timing, all_admission[1] != 0);
+                                                   local_pairs, device_timing, all_admission[1] != 0, allow_seed);
         } catch(const std::bad_alloc &) {}
         t_device_attempt = MPI_Wtime() - t_lists_start;
     }
@@ -3493,6 +3808,7 @@ void source_reach_map_invalidate(void)
     g_build_gen++;
     g_split_prep_cache.valid = 0;
     g_tree_ti = -1;
+    g_tree_hmax_gen = -1;
     g_t_tree0 = MPI_Wtime();
 }
 
@@ -3592,6 +3908,7 @@ void source_reach_map_build(int usable)
         g_last_tree_gen = tree_gen;
     }
     g_tree_ti = All.Ti_Current; g_tree_usable = usable;
+    g_tree_hmax_gen = force_hmax_refresh_generation();
     if(!g_wanted || g_srm_contributions.tick != All.Ti_Current) {g_srm_contributions.release();}
     /* Defer the map build until the first SYMMETRIC discovery (or end of hydro at this
      * All.Ti_Current): density() is ONEWAY and force_update_hmax() updates KernelRadius
@@ -3612,7 +3929,10 @@ void source_reach_map_build_if_due(void)
     if(!g_valid) {
         const double t_srm = my_second();
         const double child0_srm = CPU_ChildCharged;
-        build_now(g_tree_usable);
+        /* Only seed the same-tick contribution cache if force_update_hmax() has not yet
+         * run since source_reach_map_build() (e.g. a pre-density SYMMETRIC loop). */
+        const bool allow_seed = (force_hmax_refresh_generation() == g_tree_hmax_gen);
+        build_now(g_tree_usable, /*try_contributions=*/false, allow_seed);
         cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_srm, my_second()), child0_srm));
         return;
     }

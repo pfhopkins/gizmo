@@ -211,7 +211,14 @@ static int gpu_gravity_tree_seed_host_ensure_(int n)
 #endif
 #endif
 
-static void *tree_soa_alloc(size_t bytes)
+static void tree_soa_prefetch_sync(void)
+{
+#if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_DEVICE
+    Kokkos::DefaultExecutionSpace().fence("tree_soa_prefetch_sync");
+#endif
+}
+
+static void *tree_soa_alloc(size_t bytes, bool sync_stream = true)
 {
     /* The mirror is about half the shared-space bytes a tree build releases, so it takes
      * the same treatment as the node arrays: its length is recorded here and used to
@@ -223,15 +230,19 @@ static void *tree_soa_alloc(size_t bytes)
     /* before anything touches it, so the first write already lands where the policy wants */
     gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_STORAGE_PLACEMENT, "Gravity tree mirror");
 #if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_DEVICE
-    /* Map the full allocation on the execution stream and synchronize before the first SoA write. */
+    /* Map the full allocation on the execution stream; callers allocating multiple slabs
+     * pass sync_stream=false and call tree_soa_prefetch_sync() once after all slabs succeed. */
 #if defined(__HIPCC__) && defined(KOKKOS_ENABLE_HIP)
     int device;
     const hipStream_t stream = Kokkos::DefaultExecutionSpace().hip_stream();
     if(hipGetDevice(&device) != hipSuccess ||
-       hipMemPrefetchAsync(ptr, bytes, device, stream) != hipSuccess ||
-       hipStreamSynchronize(stream) != hipSuccess)
+       hipMemPrefetchAsync(ptr, bytes, device, stream) != hipSuccess)
     {
         (void) hipGetLastError();
+    }
+    else if(sync_stream)
+    {
+        tree_soa_prefetch_sync();
     }
 #elif defined(__CUDACC__) && defined(KOKKOS_ENABLE_CUDA)
     int device;
@@ -248,9 +259,14 @@ static void *tree_soa_alloc(size_t bytes)
 #else
         const auto status = cudaMemPrefetchAsync(ptr, bytes, device, stream);
 #endif
-        if(status != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {(void) cudaGetLastError();}
+        if(status != cudaSuccess) {(void) cudaGetLastError();}
+        else if(sync_stream) {tree_soa_prefetch_sync();}
     }
+#else
+    (void) sync_stream;
 #endif
+#else
+    (void) sync_stream;
 #endif
     return ptr;
 }
@@ -437,18 +453,20 @@ static int alloc_arrays_(int n, int quiet = 0, int *suns_cap_out = NULL,
     }
 
     const bool adopt_build = keep_build_slab && keep_suns_cap == suns_cap && keep_build_bytes == b_bytes;
-    soa_walk_slab_    = tree_soa_alloc(w_bytes);
-    soa_build_slab_   = soa_walk_slab_ ? (adopt_build ? keep_build_slab : tree_soa_alloc(b_bytes)) : NULL;
+    soa_walk_slab_    = tree_soa_alloc(w_bytes, /*sync_stream=*/false);
+    soa_build_slab_   = soa_walk_slab_ ? (adopt_build ? keep_build_slab : tree_soa_alloc(b_bytes, /*sync_stream=*/false)) : NULL;
     if(soa_build_slab_) {soa_build_bytes_ = b_bytes;}
     if(adopted_out && soa_build_slab_ && adopt_build) {*adopted_out = 1;}
-    soa_foreign_slab_ = (soa_walk_slab_ && soa_build_slab_ && f_bytes > 0) ? tree_soa_alloc(f_bytes) : NULL;
+    soa_foreign_slab_ = (soa_walk_slab_ && soa_build_slab_ && f_bytes > 0) ? tree_soa_alloc(f_bytes, /*sync_stream=*/false) : NULL;
     if(!soa_walk_slab_ || !soa_build_slab_ || (f_bytes > 0 && !soa_foreign_slab_)) {
+        tree_soa_prefetch_sync();
         if(!quiet) {
             printf("gpu_gravity_tree: 3-slab kokkos_malloc failed for n=%d foreign=%d (walk=%zu build=%zu foreign=%zu)\n",
                    n, foreign_cap, w_bytes, b_bytes, f_bytes);
         }
         return 0;
     }
+    tree_soa_prefetch_sync();
     tree_soa_layout_(n, suns_cap, foreign_cap, NULL, NULL, NULL, &soa_, soa_walk_slab_, soa_build_slab_, soa_foreign_slab_);
     return 1;
 }
@@ -569,6 +587,15 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
  * pending kicks) depends only on MaxNodes, so it is adopted in place -- no allocation, copy, migration
  * or release -- whenever the local capacity is unchanged.
  * Returns 1 on success, 0 on failure. */
+struct TreeSoaGrowCopyDesc { char *dst; const char *src; size_t bytes; };
+static constexpr int kTreeSoaMaxGrowCopies = 80;
+static constexpr size_t kTreeSoaGrowChunkBytes = 65536ULL;
+struct TreeSoaGrowCopyList {
+    TreeSoaGrowCopyDesc d[kTreeSoaMaxGrowCopies];
+    int chunk_prefix[kTreeSoaMaxGrowCopies + 1];
+    int n;
+};
+
 extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int local_live, int quiet)
 {
     const int need_suns = tree_soa_suns_cap_for(min_nodes);
@@ -680,18 +707,23 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         return 0;
     }
 
-    /* Async device-to-device copy over HBM/SharedSpace so grow_foreign runs at GPU
-     * memory bandwidth instead of serial CPU XGMI memcpy, with one fence before freeing old_soa.
-     * Any copy/fence exception rolls back cleanly to old_soa so callers reach the collective
-     * grow-status reduction; a failed recovery fence exits fail-fast per gizmo_fatal.h. */
+    /* Single fused alignment-safe device copy kernel replacing ~45 separate hipMemcpyAsync calls
+     * across live SoA ranges, with one fence before freeing old_soa. Max live descriptors <= 67
+     * (bounded by kTreeSoaMaxGrowCopies = 80; POD fits comfortably under 4 KiB CUDA/HIP kernarg limits). */
     Kokkos::DefaultExecutionSpace grow_exec;
     int copy_ok = 1;
     try {
+    TreeSoaGrowCopyList copy_list{};
+    copy_list.chunk_prefix[0] = 0;
     auto copy_soa_bytes = [&](void *dst_p, const void *src_p, size_t nbytes) {
-        if(!dst_p || !src_p || nbytes == 0) {return;}
-        Kokkos::View<char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv((char *) dst_p, nbytes);
-        Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> sv((const char *) src_p, nbytes);
-        Kokkos::deep_copy(grow_exec, dv, sv);
+        if(!dst_p || !src_p || nbytes == 0 || !copy_ok) {return;}
+        if(copy_list.n >= kTreeSoaMaxGrowCopies) {copy_ok = 0; return;}
+        const size_t nchunks_sz = (nbytes + kTreeSoaGrowChunkBytes - 1ULL) / kTreeSoaGrowChunkBytes;
+        const int prev = copy_list.chunk_prefix[copy_list.n];
+        if(nchunks_sz > (size_t)(INT_MAX - prev)) {copy_ok = 0; return;}
+        copy_list.d[copy_list.n] = {(char *) dst_p, (const char *) src_p, nbytes};
+        copy_list.n++;
+        copy_list.chunk_prefix[copy_list.n] = prev + (int) nchunks_sz;
     };
     /* GIZMO_SOA_COPY copies the first `count` elements (local-only fields; an adopted slab B is skipped
      * since source and destination are the same memory); GIZMO_SOA_COPY_LIVE copies the two live node
@@ -795,6 +827,61 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
 #undef GIZMO_SOA_COPY
 #undef GIZMO_SOA_COPY_LIVE
 #undef GIZMO_SOA_COPY_LIVE_W
+
+    const int total_chunks = copy_list.chunk_prefix[copy_list.n];
+    if(copy_ok && total_chunks > 0) {
+        if(gizmo_gpu_default_space_is_host()) {
+            Kokkos::parallel_for("gpu_gravity_tree_grow_copy",
+                                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(grow_exec, 0, total_chunks),
+                                 KOKKOS_LAMBDA(const int chunk_id) {
+                int lo = 0, hi = copy_list.n;
+                while(lo + 1 < hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if(copy_list.chunk_prefix[mid] <= chunk_id) {lo = mid;} else {hi = mid;}
+                }
+                const auto &desc = copy_list.d[lo];
+                const size_t off = (size_t)(chunk_id - copy_list.chunk_prefix[lo]) * kTreeSoaGrowChunkBytes;
+                const size_t rem = (desc.bytes - off < kTreeSoaGrowChunkBytes) ? (desc.bytes - off) : kTreeSoaGrowChunkBytes;
+                memcpy(desc.dst + off, desc.src + off, rem);
+            });
+        } else {
+            using GrowTeam = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
+            Kokkos::parallel_for("gpu_gravity_tree_grow_copy", GrowTeam(grow_exec, total_chunks, 256),
+                                 KOKKOS_LAMBDA(const GrowTeam::member_type &team) {
+                const int chunk_id = team.league_rank();
+                int lo = 0, hi = copy_list.n;
+                while(lo + 1 < hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if(copy_list.chunk_prefix[mid] <= chunk_id) {lo = mid;} else {hi = mid;}
+                }
+                const auto &desc = copy_list.d[lo];
+                const size_t off = (size_t)(chunk_id - copy_list.chunk_prefix[lo]) * kTreeSoaGrowChunkBytes;
+                const size_t rem = (desc.bytes - off < kTreeSoaGrowChunkBytes) ? (desc.bytes - off) : kTreeSoaGrowChunkBytes;
+                char *const dst = desc.dst + off;
+                const char *const src = desc.src + off;
+                const uintptr_t align_bits = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+                if((align_bits & 7ULL) == 0ULL) {
+                    const size_t n8 = rem >> 3;
+                    uint64_t *const d8 = reinterpret_cast<uint64_t *>(dst);
+                    const uint64_t *const s8 = reinterpret_cast<const uint64_t *>(src);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n8), [&](const size_t i) {d8[i] = s8[i];});
+                    const size_t tail0 = n8 << 3;
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rem - tail0),
+                                         [&](const size_t t) {dst[tail0 + t] = src[tail0 + t];});
+                } else if((align_bits & 3ULL) == 0ULL) {
+                    const size_t n4 = rem >> 2;
+                    uint32_t *const d4 = reinterpret_cast<uint32_t *>(dst);
+                    const uint32_t *const s4 = reinterpret_cast<const uint32_t *>(src);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n4), [&](const size_t i) {d4[i] = s4[i];});
+                    const size_t tail0 = n4 << 2;
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rem - tail0),
+                                         [&](const size_t t) {dst[tail0 + t] = src[tail0 + t];});
+                } else {
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rem), [&](const size_t i) {dst[i] = src[i];});
+                }
+            });
+        }
+    }
 
     /* Fence async D2D copies before releasing old_soa buffers. */
     grow_exec.fence(fence_label);

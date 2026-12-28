@@ -280,6 +280,42 @@ struct GpuLetSource {
         return LET_WIRE_KIND_FULL;
     }
 
+    KOKKOS_INLINE_FUNCTION int classify_plain_leaf_fast(const GpuLetSelection &selection) const
+    {
+        /* Fast O(1) classifier for synthesized non-emitting single-particle leaves
+         * (source < 0, aux < 0, nextnode == LET_WIRE_EXIT), matching materialize() +
+         * let_wire_classify_leaf_ex() bit-for-bit across all Config.sh flags, float/double
+         * MyFloat, and -0.0/underflow corners. Returns -1 to fall back to full materialize(). */
+        if(selection.source >= 0 || selection.aux >= 0 || selection.nextnode != LET_WIRE_EXIT) {return -1;}
+        const int p = ~selection.source;
+        if(!is_particle(p)) {return -1;}
+        const int type = particles[p].Type;
+        if(type < 0 || type >= 6 || type == 5) {return -1;}
+#ifdef SINK_CALC_DISTANCES
+        if(type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {return -1;}
+#endif
+#ifdef RT_USE_GRAVTREE
+        if(((1 << type) & (RT_SOURCES)) != 0) {return -1;}
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+        if(type == 4) {return -1;}
+#endif
+        /* Mirror moment_accum_apply (0 + (MyFloat)(m*x)) / m vs let_leaf_derived_fields
+         * ((m*c) / m) unconditionally so -0.0 and float-MyFloat 1-ULP corners stay bit-exact. */
+        const double m_d = particles[p].GravitatingMass();
+        const MyFloat m = (MyFloat) m_d;
+        if(m > (MyFloat) 0) {
+            for(int d = 0; d < 3; ++d) {
+                const double x_d = (double) particles[p].Pos[d];
+                const MyFloat c = (MyFloat) x_d;
+                const MyFloat s_acc = ((MyFloat) 0 + (MyFloat)(m_d * x_d)) / m;
+                const MyFloat s_ref = (m * c) / m;
+                if(!let_bytes_equal(&s_acc, &s_ref, sizeof(MyFloat))) {return -1;}
+            }
+        }
+        return LET_WIRE_KIND_LEAF_PLAIN;
+    }
+
     KOKKOS_INLINE_FUNCTION int classify(const LETNodeWire &wire) const
     {
         Vec3<MyFloat> raw_v = {};

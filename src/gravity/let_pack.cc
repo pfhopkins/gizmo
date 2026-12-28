@@ -4782,7 +4782,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
                                GpuLetPackOutput *output, unsigned char **send, LETSubtreeHeader **headers,
                                int *records, int *units, int *header_count, size_t *payload_bytes,
                                std::vector<long long> *open_history, long long *wire_bytes, bool direct = false, bool refreshed = false,
-                               const int *device_weights = nullptr)
+                               const int *device_weights = nullptr, int window_bytes = GIZMO_LET_WINDOW_BYTES)
 {
     const double begin = my_second();
     const int n_own = (int) own_topleaves.size();
@@ -5006,6 +5006,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
     std::copy_n(g_let_open.periodic_half, 3, input.periodic_half);
     input.cover_half_limit = g_let_open.cover_half_limit;
     input.first_step = g_let_open.is_first_step; input.bounds_enabled = g_let_open.cover_bounds_enabled;
+    input.window_bytes = window_bytes;
     double build_s = timediff(begin, my_second());
     double cover_gpu_s = 0;
     force_exchange_pseudodata_progress();
@@ -5702,7 +5703,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     LETSubtreeHeader **send_headers, const int *send_header_counts, const int *recv_header_counts,
     const int *recv_records, const int *slot_prefix, long long foreign_needed, bool &capacity_refused,
     const int *sc, const int *rc, const int *const *send_chunks,
-    const GizmoLetMpiWindows *device_aliases)
+    const GizmoLetMpiWindows *device_aliases, int window_bytes)
 {
     const auto &device_windows = device_aliases ? *device_aliases : windows;
     struct Chunk {int end, bytes;};
@@ -5770,7 +5771,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         for(int c = 0; c < rc[p]; ++c) {
             const auto &chunk = chunk_recv[ro[p] + c];
             if(chunk.end <= end || chunk.end > recv_records[p] || chunk.bytes < chunk.end - end ||
-               chunk.bytes > GIZMO_LET_WINDOW_BYTES || chunk.bytes % LET_WIRE_UNIT_BYTES) {failed = 1;}
+               chunk.bytes > window_bytes || chunk.bytes % LET_WIRE_UNIT_BYTES) {failed = 1;}
             end = chunk.end;
         }
         if(end != recv_records[p] || (p == ThisTask && end)) {failed = 1;}
@@ -5798,7 +5799,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             if(p >= NTask) {continue;}
             const int sb = sent[p] < sc[p] ? chunk_send[so[p] + sent[p]].bytes : 0;
             const int rb = received[p] < rc[p] ? chunk_recv[ro[p] + received[p]].bytes : 0;
-            if(sb > GIZMO_LET_WINDOW_BYTES - out_bytes || rb > GIZMO_LET_WINDOW_BYTES - in_bytes) {break;}
+            if(sb > window_bytes - out_bytes || rb > window_bytes - in_bytes) {break;}
             out_bytes += sb; in_bytes += rb;
         }
         return end;
@@ -5995,7 +5996,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
                             if(p >= NTask) {continue;}
                             const int sb = all_sb[(size_t)r * (size_t)stride + (size_t)(e - 1)];
                             const int rb = all_sb[(size_t)p * (size_t)stride + (size_t)(e - 1)];
-                            if(sb > GIZMO_LET_WINDOW_BYTES - out_b || rb > GIZMO_LET_WINDOW_BYTES - in_b) {break;}
+                            if(sb > window_bytes - out_b || rb > window_bytes - in_b) {break;}
                             out_b += sb; in_b += rb;
                         }
                         if(e < global_end) {global_end = e;}
@@ -6364,7 +6365,8 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                                    int *all_soa_gpu_out = NULL,
                                    long long invalid_count = 0, int invalid_first = -1,
                                    const GizmoLetMpiWindows *direct = nullptr, bool *capacity_refused = nullptr,
-                                   const GizmoLetMpiWindows *device_aliases = nullptr)
+                                   const GizmoLetMpiWindows *device_aliases = nullptr,
+                                   int direct_window_bytes = GIZMO_LET_WINDOW_BYTES)
 {
     /* A previous lazy import belongs to the old exchange/tree.  Its foreign slots
      * are about to be reused, so invalidate the token without materializing it. */
@@ -6693,7 +6695,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         return let_exchange_direct(*direct, send_hdr_per_rank, send_hdr_counts, recv_hdr_counts,
                                    recv_counts_int, slot_prefix, foreign_needed, *capacity_refused,
                                    s_send_chunk_counts.data(), s_recv_chunk_counts.data(), s_send_chunks.data(),
-                                   device_aliases);
+                                   device_aliases, direct_window_bytes);
     }
     const bool p2p_meta_ok_all = (pre_payload[2] == 0);
 
@@ -9388,6 +9390,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     GizmoLetMpiWindows pinned_device_aliases = {};
     bool pinned_transport = false;
     int direct = 0;  /* windowed device encoder and installer */
+    int direct_window_bytes = GIZMO_LET_WINDOW_BYTES;
     struct PinnedWindows {
         GizmoLetMpiWindows windows = {};
         void release() {
@@ -9400,12 +9403,16 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
 #ifndef LET_GPU_VERIFY_BITWISE
     if(try_window) {
         const bool has_work = n_own > 0 && n_cover_dest > 0;
+        int local_window_bytes = GIZMO_LET_WINDOW_BYTES;
+        const int direct_win_ok = (try_direct && gizmo_gpu_let_mpi_windows_sized(&direct_windows, &local_window_bytes)) ? 1 : 0;
         int admission[] = {
             !g_let_pack_oom && (!has_work || (n_workers > 0 && gpu_let_pack_native_available())),
-            try_direct && gizmo_gpu_let_mpi_windows(&direct_windows)
+            direct_win_ok,
+            direct_win_ok ? local_window_bytes : GIZMO_LET_WINDOW_BYTES
         };
-        MPI_Allreduce(MPI_IN_PLACE, admission, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, admission, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         direct = admission[0];
+        direct_window_bytes = admission[1] ? admission[2] : GIZMO_LET_WINDOW_BYTES;
         if(direct && !admission[1]) {
             pinned.windows.send[0] = static_cast<unsigned char *>(
                 gizmo_gpu_alloc_pinned_host(GIZMO_LET_WINDOW_BYTES, "let_wire_send"));
@@ -9416,6 +9423,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
             if(direct) {
                 direct_windows = pinned.windows;
                 pinned_transport = true;
+                direct_window_bytes = GIZMO_LET_WINDOW_BYTES;
             } else {
                 pinned.release();
             }
@@ -9441,7 +9449,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
                 native_rc = let_try_pack_native(n_workers, n_cover_dest, split_all, all_payloads, own_topleaves,
                     heavy_dests, source_root, &native_output, send_per_rank, send_hdr_per_rank, send_count,
                     send_units, send_hdr_count, send_payload_bytes, &open_tests_this_build, &native_wire_bytes,
-                    true, refreshed, device_weights.empty() ? nullptr : device_weights.data());
+                    true, refreshed, device_weights.empty() ? nullptr : device_weights.data(), direct_window_bytes);
             }
             int vstats[4] = {
                 native_rc < 0 ? 2 :
@@ -9987,7 +9995,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
                        send_hdr_per_rank, send_hdr_count, foreign_needed_out, &all_soa_gpu,
                        native_rc < 0 ? (long long) native_output.invalid_count : 0, native_output.invalid,
                        direct ? &direct_windows : nullptr, &direct_capacity_refused,
-                       pinned_transport ? &pinned_device_aliases : nullptr);
+                       pinned_transport ? &pinned_device_aliases : nullptr, direct_window_bytes);
     if(!direct_capacity_refused) {
         g_let_setup_split[0] += setup.payload_s;
         g_let_setup_split[1] += setup.metadata_s;
