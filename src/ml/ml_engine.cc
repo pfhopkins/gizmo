@@ -97,14 +97,28 @@ static MlBgStreamHolder  g_bg_stream;
 static ExecSpace        *g_train_space = nullptr;
 static std::atomic<uint64_t>  g_bg_stream_launch_gen{0ULL};
 static std::atomic<uint64_t>  g_bg_stream_idle_gen{0ULL};
+static std::atomic<int>       g_bg_stream_submitting{0};
 static std::atomic<long long> g_stat_bg_stream_queries{0LL};
+
+/* RAII submit guard: holds g_bg_stream_submitting > 0 across an entire async submission
+ * sequence so no concurrent poll can advance idle_gen before all H2D/kernel/event ops are
+ * enqueued, then publishes a new launch_gen on release (Codex O1 serialization fix). */
+struct MlBgSubmitGuard {
+    MlBgSubmitGuard() noexcept  { g_bg_stream_submitting.fetch_add(1, std::memory_order_acq_rel); }
+    ~MlBgSubmitGuard() noexcept {
+        g_bg_stream_launch_gen.fetch_add(1ULL, std::memory_order_release);
+        g_bg_stream_submitting.fetch_sub(1, std::memory_order_release);
+    }
+    MlBgSubmitGuard(const MlBgSubmitGuard &) = delete;
+    MlBgSubmitGuard &operator=(const MlBgSubmitGuard &) = delete;
+};
 
 /* Single launch accessor: bumps atomic launch generation BEFORE any async work/copy/event is
  * enqueued onto the background stream so ml_engine_bg_stream_is_busy() costs 0 cudaStreamQuery
  * calls whenever the background stream is idle (O1 fix, race-free acquire/release). */
 static inline ExecSpace &ml_bg_space_for_launch(void)
 {
-    g_bg_stream_launch_gen.fetch_add(1ULL, std::memory_order_release);
+    g_bg_stream_launch_gen.fetch_add(1ULL, std::memory_order_acq_rel);
     return *g_train_space;
 }
 static bool              g_bg_stream_quarantined = false;
@@ -529,6 +543,7 @@ void ml_engine_release_device_pools(void)
         g_dag_has_work = 0;
         g_bg_stream_launch_gen.store(0ULL, std::memory_order_release);
         g_bg_stream_idle_gen.store(0ULL, std::memory_order_release);
+        g_bg_stream_submitting.store(0, std::memory_order_release);
     }
 
     if(g_inited) {
@@ -552,12 +567,14 @@ void ml_engine_release_device_pools(void)
     ml_engine_drain_deferred_frees_safe();
 }
 
-extern "C" int ml_engine_bg_stream_is_busy(void)
+/* Raw non-blocking stream completion check (ignores quarantine latch so quarantine recovery can
+ * prove true hardware stream completion; still uses zero-query idle fast-path when unquarantined). */
+static int ml_engine_bg_stream_raw_is_busy(void)
 {
-    if(g_bg_stream_quarantined) {return 1;}
     if(!g_stream_inited || !g_train_space) {return 0;}
+    if(g_bg_stream_submitting.load(std::memory_order_acquire) > 0) {return 1;}
     const uint64_t gen = g_bg_stream_launch_gen.load(std::memory_order_acquire);
-    if(gen == g_bg_stream_idle_gen.load(std::memory_order_acquire)) {return 0;}
+    if(!g_bg_stream_quarantined && gen == g_bg_stream_idle_gen.load(std::memory_order_acquire)) {return 0;}
     g_stat_bg_stream_queries.fetch_add(1LL, std::memory_order_relaxed);
     if(g_bg_stream.query_is_idle()) {
         uint64_t prev = g_bg_stream_idle_gen.load(std::memory_order_relaxed);
@@ -566,6 +583,12 @@ extern "C" int ml_engine_bg_stream_is_busy(void)
         return 0;
     }
     return 1;
+}
+
+extern "C" int ml_engine_bg_stream_is_busy(void)
+{
+    if(g_bg_stream_quarantined) {return 1;}
+    return ml_engine_bg_stream_raw_is_busy();
 }
 
 extern "C" long long ml_engine_bg_stream_query_count(void)
@@ -1081,8 +1104,13 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
     }
     if(keep_adam && g_cand_opt_kind[slot_id] != opt_kind) {keep_adam = false;}
 
+    /* Unconditionally mark background stream submission independent of optional start-event creation
+     * (fixes Codex P0 where missing g_start_event_created skipped ml_bg_space_for_launch()). */
+    MlBgSubmitGuard bg_submit_guard;
+    ExecSpace &bg_exec = ml_bg_space_for_launch();
+
     /* Record start event BEFORE H2D sample upload so elapsed_seconds covers full GPU job (Codex P1-3). */
-    g_start_event_recorded = (g_start_event_created && g_train_start_event.record(ml_bg_space_for_launch()) == 0);
+    g_start_event_recorded = (g_start_event_created && g_train_start_event.record(bg_exec) == 0);
 
     /* Async H2D copy of immutable samples into persistent device ring
      * (skipped when continuing the exact same chunked idle task already resident on device!). */
@@ -3240,6 +3268,7 @@ bool ml_engine_stage_trained_candidate(int op_id, int slot_id,
         return false;
     }
     const int p_off = gslot * ML_MAX_ONLINE_PARAMS;
+    MlBgSubmitGuard bg_submit_guard;
     const ExecSpace &exec = ml_bg_space_for_launch();
     Kokkos::deep_copy(exec, g_gen_h_stage_params.h_sub((int)spec.arch.n_params),
                       g_gen_d_work_params.d_range(p_off, p_off + (int)spec.arch.n_params));
@@ -4676,9 +4705,10 @@ bool ml_engine_dag_cancel(int op_id, int slot_id, uint64_t max_token)
 
 bool ml_engine_dag_poll(void)
 {
-    /* Unified quarantine recovery: non-blocking stream query proves completion (zero host fences!). */
+    /* Unified quarantine recovery: raw non-blocking stream query proves hardware completion
+     * (MUST NOT call allocator-facing ml_engine_bg_stream_is_busy() which returns 1 while quarantined!). */
     if(g_bg_stream_quarantined) {
-        if(!g_train_space || ml_engine_bg_stream_is_busy()) {
+        if(!g_train_space || ml_engine_bg_stream_raw_is_busy()) {
             return false; /* still busy or unconfirmable: retain stream & slot ownership */
         }
         const int q_gs  = g_bg_quarantine_gslot;
@@ -5081,7 +5111,6 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         return true;
     }
 
-    const ExecSpace &exec = ml_bg_space_for_launch();
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     const bool sync_now = is_explicit;
     /* Zero lazy event creation inside dispatch: completion event is a startup requirement. */
@@ -5089,6 +5118,8 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 #else
     const bool sync_now = true;
 #endif
+    MlBgSubmitGuard bg_submit_guard;
+    const ExecSpace &exec = ml_bg_space_for_launch();
 
     auto record_tail_ev = [&](const ExecSpace &e) -> bool {
         if(!g_dag_end_ev_created) {return false;}

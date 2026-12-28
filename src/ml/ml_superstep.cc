@@ -512,6 +512,7 @@ struct MlSsLiveCtx
     int                      cls_warmup_region_id    = -1;
     int                      active_window_region_id = -1;
     int                      window_is_warmup_cls    = 0;
+    int                      primary_just_closed     = 0; /* globally agreed: set on commit, cleared on next vote */
     /* Async Engine 1 DAG state for Primary orbital bundle (ZERO blocking foreground training!) */
     int                      nn_async_phase          = 0; /* 0=idle, 1=stage1(pot3d+torus+thermo+cool), 2=stage2(secular) */
     int64_t                  nn_async_epoch          = 0; /* Monotonic token bound into MlModelMeta::ti_ref */
@@ -1214,6 +1215,9 @@ static inline bool ss_coreflow_eligible(void)
 static inline void ss_clear_carried_chord_dp(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    /* Clear global active flag unconditionally on ALL ranks (even ranks with 0 local carried rows)
+     * so ml_superstep_before_local_rearrange() stays rank-agreed across MPI_COMM_WORLD (Codex P0). */
+    g_ss_ctx.carried_dp_active_global = 0;
     if(g_ss_ctx.carried_dp_idx.empty()) {return;}
     long long d_now = -1, r_now = -1;
     ghost_exchange_topology_stamp(&d_now, &r_now);
@@ -1223,7 +1227,6 @@ static inline void ss_clear_carried_chord_dp(void)
         }
     }
     g_ss_ctx.carried_dp_idx.clear();
-    g_ss_ctx.carried_dp_active_global = 0;
 #endif
 }
 
@@ -2896,9 +2899,14 @@ static bool ss_apply_collective_projection(void *vctx, const MlParticleKey *keys
         const double inv_m = 1.0 / m_ref;
         const double dx_sh[3] = {dR_other[0] * inv_m, dR_other[1] * inv_m, dR_other[2] * inv_m};
         const double dv_sh[3] = {dP_other[0] * inv_m, dP_other[1] * inv_m, dP_other[2] * inv_m};
+        MlSsPot3dShells sh_proj = c->mp_state;
+        sh_proj.nn_nonzero  = 0;
+        sh_proj.any_nonzero = sh_proj.mp_has_quad;
         for(int k = 0; k < n_local; k++) {
             const int i = dst[k].p_idx;
             if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
+            const double r1_pre[3] = {dst[k].x1[0] - c->open_prop_xc1[0], dst[k].x1[1] - c->open_prop_xc1[1], dst[k].x1[2] - c->open_prop_xc1[2]};
+            const double v1_pre[3] = {dst[k].v1[0] - c->open_prop_vc1[0], dst[k].v1[1] - c->open_prop_vc1[1], dst[k].v1[2] - c->open_prop_vc1[2]};
             for(int d = 0; d < 3; d++) {
                 dst[k].x1[d] -= dx_sh[d];
                 dst[k].v1[d] -= dv_sh[d];
@@ -2915,7 +2923,17 @@ static bool ss_apply_collective_projection(void *vctx, const MlParticleKey *keys
             dst[k].L1[0] = r1_c[1]*v1_c[2] - r1_c[2]*v1_c[1];
             dst[k].L1[1] = r1_c[2]*v1_c[0] - r1_c[0]*v1_c[2];
             dst[k].L1[2] = r1_c[0]*v1_c[1] - r1_c[1]*v1_c[0];
+            /* Recompute post-projection specific energy dst[k].E1 so conservation audit checks the
+             * actual published post-projection state (Codex P0). */
+            double phi_pre = 0.0, phi_post = 0.0, a_tmp[3] = {0.0, 0.0, 0.0};
+            ml_ss_eval_learned_3d_dev(c->open_sp, sh_proj, r1_pre[0], r1_pre[1], r1_pre[2], phi_pre, a_tmp);
+            ml_ss_eval_learned_3d_dev(c->open_sp, sh_proj, r1_c[0],   r1_c[1],   r1_c[2],   phi_post, a_tmp);
+            const double ke_pre  = 0.5 * (v1_pre[0]*v1_pre[0] + v1_pre[1]*v1_pre[1] + v1_pre[2]*v1_pre[2]);
+            const double ke_post = 0.5 * (v1_c[0]*v1_c[0]     + v1_c[1]*v1_c[1]     + v1_c[2]*v1_c[2]);
+            dst[k].E1 += (ke_post - ke_pre) + (phi_post - phi_pre);
+            if(!std::isfinite(dst[k].E1)) {return false;}
             if(k < (int)c->open_props_local.size()) {
+                c->open_props_local[(size_t)k].E1 = dst[k].E1;
                 for(int d = 0; d < 3; d++) {c->open_props_local[(size_t)k].L1[d] = dst[k].L1[d];}
             }
         }
@@ -3189,8 +3207,9 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
             c->is_opening_suppressed[(size_t)i_o] = 0u;
         }
     }
-    c->window_open    = 0;
-    c->pass2_assigned = 0;
+    c->window_open         = 0;
+    c->primary_just_closed = 1;
+    c->pass2_assigned      = 0;
     c->open_txn_id    = 0ULL;
     c->e2_commit_point_of_no_return = 0;
     /* P0-1: Keep cooling tally strictly rank-local inside ss_apply_scratch() (ZERO MPI collectives
@@ -6989,6 +7008,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             MlModelIdentity id_t_chk{}, id_s_chk{};
             MlModelLease l_t_chk{}, l_s_chk{}, l_p_chk[ML_SS_POT_SHELLS]{};
             int ep_ok_loc = 1;
+            double ep_loc_m6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
             try {
                 if(!ml_engine_get_published_identity(g_ss_op_torus, 0, id_t_chk) ||
                    !ml_engine_acquire_lease_pinned_raw(g_ss_op_torus, 0, fg_exec, id_t_chk, l_t_chk, false) ||
@@ -7069,33 +7089,38 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                         }
                     }
                 }
-                double glob_m4[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-                MPI_Allreduce(loc_m4, glob_m4, 5, MPI_DOUBLE, MPI_SUM, comm);
-                if(glob_m4[4] > 0.0 && glob_m4[1] > 1.0e-30 && glob_m4[3] > 1.0e-30) {
-                    const double r_err = fabs(sqrt(glob_m4[0] / glob_m4[4]) - sqrt(glob_m4[1] / glob_m4[4])) /
-                                         sqrt(glob_m4[1] / glob_m4[4]);
-                    const double v_err = fabs(sqrt(glob_m4[2] / glob_m4[4]) - sqrt(glob_m4[3] / glob_m4[4])) /
-                                         sqrt(glob_m4[3] / glob_m4[4]);
-                    if(!std::isfinite(r_err) || !std::isfinite(v_err) || r_err > 0.05 || v_err > 0.05) {
-                        ep_ok_loc = 0;
-                        if(ThisTask == 0) {
-                            printf("ML_SUPERSTEP NN_ENDPOINT_AUDIT_VETO r_rms_err=%.4f v_rms_err=%.4f (>0.05) ti=%lld\n",
-                                   r_err, v_err, (long long)All.Ti_Current);
-                            fflush(stdout);
-                        }
-                    }
-                }
+                for(int j = 0; j < 5; j++) {ep_loc_m6[j] = loc_m4[j];}
             } catch(...) {
                 ep_ok_loc = 0;
+                for(int j = 0; j < 5; j++) {ep_loc_m6[j] = 0.0;}
             }
             if(l_s_chk.active) {(void)ml_engine_release_lease_raw(l_s_chk, fg_exec);}
             if(l_t_chk.active) {(void)ml_engine_release_lease_raw(l_t_chk, fg_exec);}
             for(int s = ML_SS_POT_SHELLS - 1; s >= 0; s--) {
                 if(l_p_chk[s].active) {(void)ml_engine_release_lease_raw(l_p_chk[s], fg_exec);}
             }
-            int ep_ok_all = 0;
-            MPI_Allreduce(&ep_ok_loc, &ep_ok_all, 1, MPI_INT, MPI_LAND, comm);
-            if(!ep_ok_all) {
+            /* Single unconditional collective outside try/catch (eliminates exception collective mismatch)
+             * and fail closed if zero valid pairs were evaluated (Codex P0). */
+            ep_loc_m6[5] = (double)ep_ok_loc;
+            double ep_glob_m6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            MPI_Allreduce(ep_loc_m6, ep_glob_m6, 6, MPI_DOUBLE, MPI_SUM, comm);
+            bool ep_pass = (ep_glob_m6[5] > (double)NTask - 0.5) &&
+                           (ep_glob_m6[4] > 0.0) && (ep_glob_m6[1] > 1.0e-30) && (ep_glob_m6[3] > 1.0e-30);
+            if(ep_pass) {
+                const double r_err = fabs(sqrt(ep_glob_m6[0] / ep_glob_m6[4]) - sqrt(ep_glob_m6[1] / ep_glob_m6[4])) /
+                                     sqrt(ep_glob_m6[1] / ep_glob_m6[4]);
+                const double v_err = fabs(sqrt(ep_glob_m6[2] / ep_glob_m6[4]) - sqrt(ep_glob_m6[3] / ep_glob_m6[4])) /
+                                     sqrt(ep_glob_m6[3] / ep_glob_m6[4]);
+                if(!std::isfinite(r_err) || !std::isfinite(v_err) || r_err > 0.05 || v_err > 0.05) {
+                    ep_pass = false;
+                    if(ThisTask == 0) {
+                        printf("ML_SUPERSTEP NN_ENDPOINT_AUDIT_VETO r_rms_err=%.4f v_rms_err=%.4f (>0.05) ti=%lld\n",
+                               r_err, v_err, (long long)All.Ti_Current);
+                        fflush(stdout);
+                    }
+                }
+            }
+            if(!ep_pass) {
                 ss_cancel_primary_async_dag();
                 return false;
             }
@@ -7614,6 +7639,10 @@ bool ml_superstep_should_vote_this_step(void)
         return false;
     }
     if(ml_ss_mp_coord::cf_has_any_active_calibration()) {
+        g_ss_ctx.stat_gate_open_steps++;
+        return true;
+    }
+    if(g_ss_ctx.primary_just_closed) {
         g_ss_ctx.stat_gate_open_steps++;
         return true;
     }
@@ -9824,8 +9853,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
      * arrays during existing full-particle phases (step 0, >=25% active, or post-domain-decomp),
      * and gate CoreFlow mask allocation + readiness strictly on ss_coreflow_eligible() so
      * primary-only runs allocate zero CoreFlow masks and never block on them. */
+    const bool prim_just_closed = (g_ss_ctx.primary_just_closed != 0);
+    g_ss_ctx.primary_just_closed = 0;
     const bool cf_elig_masks = ss_coreflow_eligible();
-    if(ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {
+    if(ml_ss_mp_coord::cf_allow_full_grid_rebuild() || prim_just_closed) {
         int cap_loc = 1;
         try {
             ss_presize_act_bin_scratch();
@@ -9863,8 +9894,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     auto try_open_primary_orbital = [&]() {
     if(g_ss_ctx.pot_kind == 0) {
         /* Defer live self-gravity whole-domain NumPart discovery strictly to existing full/large-active
-         * phases (step 0 or >=25% active) so sparse tiny-N steps NEVER scan NumPart! */
-        if(!ml_ss_mp_coord::cf_allow_full_grid_rebuild()) {return;}
+         * phases (step 0 or >=25% active), EXCEPT immediately after committing a primary window so
+         * back-to-back super-step windows chain seamlessly without falling into native odd-interval steps! */
+        if(!ml_ss_mp_coord::cf_allow_full_grid_rebuild() && !prim_just_closed) {return;}
         const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL;
         if(GlobNumForceUpdate < min_act_gate) {return;}
     }
@@ -15253,11 +15285,11 @@ void ml_superstep_before_local_rearrange(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.mode == 0) {return;}
-    /* Globally synchronized zero-overhead bypass (Claude v7 P1-3): skip unconditional MPI_Allreduce
-     * on frequent sink-wind spawns (STARFORGE/FIF) whenever no window, suppression, or carried_dp exists! */
+    /* Globally synchronized zero-overhead bypass (Claude v7 P1-3 + Codex P0 rank-agreement fix):
+     * every term here is strictly rank-agreed across MPI_COMM_WORLD (never rank-local has_opening_supp!). */
     const bool any_state_glob =
         (g_ss_ctx.window_open != 0) || (ml_ss_mp_coord::g_cf_open_count > 0) ||
-        (g_ss_ctx.has_opening_supp != 0) || (g_ss_ctx.has_closing_supp_global != 0) ||
+        (g_ss_ctx.has_closing_supp_global != 0) ||
         (g_ss_ctx.cooling_suppressed_this_step != 0) || (g_ss_ctx.carried_dp_active_global != 0) ||
         ml_ss_mp_coord::cf_has_retained_closing_state_global();
     if(!any_state_glob) {
