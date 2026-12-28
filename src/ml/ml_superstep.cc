@@ -12090,13 +12090,27 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                        MPI_COMM_WORLD, g_ss_ctx.member_indices, g_ss_ctx.member_keys,
                        glob_pk_sorted, clash_mask)) {
                     size_t w = 0u;
+                    int loc_min_drop_bin = TIMEBINS, loc_min_surv_bin = TIMEBINS;
+                    int loc_drop_gas = 0, loc_surv_gas = 0;
+                    double loc_m_drop = 0.0;
                     for(size_t k = 0; k < g_ss_ctx.member_indices.size(); k++) {
                         auto it = std::lower_bound(glob_pk_sorted.begin(), glob_pk_sorted.end(),
                                                    g_ss_ctx.member_keys[k], ss_key_less_ord);
                         const bool is_clash = (it == glob_pk_sorted.end() ||
                                                ss_key_less_ord(g_ss_ctx.member_keys[k], *it) ||
                                                clash_mask[(size_t)(it - glob_pk_sorted.begin())] != 0u);
-                        if(is_clash) {continue;}
+                        const int idx_k = g_ss_ctx.member_indices[k];
+                        const int bin_k = g_ss_ctx.member_native_bins[k];
+                        if(is_clash) {
+                            if(bin_k < loc_min_drop_bin) {loc_min_drop_bin = bin_k;}
+                            if(idx_k >= 0 && idx_k < NumPart) {
+                                loc_m_drop += (double)P[idx_k].Mass;
+                                if(P[idx_k].Type == 0 && P[idx_k].Mass > 0.0) {loc_drop_gas = 1;}
+                            }
+                            continue;
+                        }
+                        if(bin_k < loc_min_surv_bin) {loc_min_surv_bin = bin_k;}
+                        if(idx_k >= 0 && idx_k < NumPart && P[idx_k].Type == 0 && P[idx_k].Mass > 0.0) {loc_surv_gas = 1;}
                         if(w != k) {
                             g_ss_ctx.member_indices[w]          = g_ss_ctx.member_indices[k];
                             g_ss_ctx.member_native_bins[w]      = g_ss_ctx.member_native_bins[k];
@@ -12113,9 +12127,17 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     MPI_Allreduce(&loc_rem, &glob_rem, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
                     uniq_ok = (glob_rem >= 32);
                     if(uniq_ok && glob_rem < n_tot_pk) {
-                        /* Recompute core mass and COM frame strictly from the surviving filtered cohort,
-                         * and fall back to synchronous Mode A so Mode B's all-particles-in-R_CUT
-                         * isolation invariant is never violated by excluded particles. */
+                        /* Recompute core mass, COM frame, exterior timestep ceiling, gas-contact
+                         * safety, and worst-case softened gravity impulse from excluded particles,
+                         * then re-certify a synchronous Mode A window against the full exterior set. */
+                        int glob_min_drop_bin = TIMEBINS, glob_min_surv_bin = TIMEBINS;
+                        int glob_drop_gas = 0, glob_surv_gas = 0;
+                        double glob_m_drop = 0.0;
+                        MPI_Allreduce(&loc_min_drop_bin, &glob_min_drop_bin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                        MPI_Allreduce(&loc_min_surv_bin, &glob_min_surv_bin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                        MPI_Allreduce(&loc_drop_gas,     &glob_drop_gas,     1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+                        MPI_Allreduce(&loc_surv_gas,     &glob_surv_gas,     1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+                        MPI_Allreduce(&loc_m_drop,       &glob_m_drop,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
                         double f_loc[10] = {0.0}, f_glob[10] = {0.0};
                         const double *ap = g_ss_ctx.open_anchor_pos0;
                         for(int i : g_ss_ctx.member_indices) {
@@ -12143,7 +12165,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             );
                         }
                         MPI_Allreduce(f_loc, f_glob, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-                        if(!(f_glob[0] > 0.0)) {
+                        if(!(f_glob[0] > 0.0) || (glob_drop_gas != 0 && glob_surv_gas != 0)) {
                             uniq_ok = false;
                         } else {
                             m_core = f_glob[0];
@@ -12159,8 +12181,58 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             g_ss_ctx.open_anchor_m_other = g_ss_ctx.has_anchor_bh
                                                          ? std::max(0.0, m_core - g_ss_ctx.open_anchor_mass)
                                                          : m_core;
-                            want_modeb = false;
-                            g_ss_ctx.window_is_modeb = 0;
+                            const int glob_min_ext_eff = std::min(glob_min_ext_bin, glob_min_drop_bin);
+                            const int max_sync_bin = std::min(
+                                glob_min_ext_eff,
+                                std::min(TIMEBINS - 1, glob_min_surv_bin + g_ml_superstep_max_jump_param));
+                            int new_b_cut = -1;
+                            for(int b = std::min(b_cut, max_sync_bin); b > glob_min_surv_bin; b--) {
+                                if(!TimeBinActive[b]) {continue;}
+                                const integertime ts = GET_INTEGERTIME_FROM_TIMEBIN(b);
+                                const double dt_try = (double)ts * All.Timebase_interval;
+                                if(All.MaxSizeTimestep > 0.0 && dt_try > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
+                                if(All.ComovingIntegrationOn != 0 && dt_try > ml_ss_mp::ComovingWindowFrame::MAX_DLN_A) {continue;}
+                                const double dt_phys_try = (All.ComovingIntegrationOn != 0 && All.cf_hubble_a > 0.0)
+                                                         ? (dt_try / (double)All.cf_hubble_a) : dt_try;
+                                if(dt_phys_try > dt_subhyd_cap) {continue;}
+                                const bool fits_cap = has_hard_cap
+                                    ? (All.Ti_Current + ts <= ti_cap_eff && (!snap_in_run || All.Ti_Current + ts < ti_cap))
+                                    : (All.Ti_Current + ts <= TIMEBASE);
+                                if(ts > 0 && fits_cap) {new_b_cut = b; break;}
+                            }
+                            if(new_b_cut <= glob_min_surv_bin) {
+                                uniq_ok = false;
+                            } else {
+                                b_cut = new_b_cut;
+                                ti_step_cut = GET_INTEGERTIME_FROM_TIMEBIN(b_cut);
+                                double new_dt = (double)ti_step_cut * All.Timebase_interval;
+                                if(All.ComovingIntegrationOn != 0) {
+                                    const integertime ti_end_try = All.Ti_Current + ti_step_cut;
+                                    const double dt_dr_w = get_drift_factor_undilated(All.Ti_Current, ti_end_try);
+                                    const double dt_gk_w = get_gravkick_factor(All.Ti_Current, ti_end_try, -1, 0);
+                                    if(!g_ss_ctx.open_cosmo.init_comoving(
+                                            (double)All.Time, new_dt, dt_dr_w, dt_gk_w,
+                                            [](double a_ev) -> double { return (double)hubble_function(a_ev); })) {
+                                        uniq_ok = false;
+                                    } else {
+                                        dt_phys = g_ss_ctx.open_cosmo.dt_phys;
+                                    }
+                                } else {
+                                    dt_phys = new_dt;
+                                    g_ss_ctx.open_cosmo.init_noncomoving(dt_phys);
+                                }
+                                if(uniq_ok && glob_m_drop > 0.0 && g_ss_ctx.pot_kind == 0) {
+                                    /* Worst-case softened impulse bound from excluded particles inside R_CUT. */
+                                    const double eps_eff = std::max(1.0e-6, eps_core);
+                                    const double v_char  = std::sqrt(std::max(1.0e-12, (double)All.G * m_core / std::max(1.0e-6, R_CUT)));
+                                    const double dv_max  = ((double)All.G * glob_m_drop / (eps_eff * eps_eff)) * dt_phys;
+                                    if(!std::isfinite(dv_max) || dv_max > 0.02 * v_char) {uniq_ok = false;}
+                                }
+                                if(uniq_ok) {
+                                    want_modeb = false;
+                                    g_ss_ctx.window_is_modeb = 0;
+                                }
+                            }
                         }
                     }
                 }
