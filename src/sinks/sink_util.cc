@@ -8,6 +8,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <algorithm>
+#include <cstddef>
+#include <vector>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../core/timestep_control.h"
@@ -297,6 +299,40 @@ double evaluate_sink_cosmicray_efficiency(double mdot, double mass, long pindex)
 void sink_properties_loop(void) /* Note, normalize_temp_info_struct is now done at the end of sink_environment_loop(), so that final quantities are available for the second environment loop if needed */
 {
     int i, n; double dt;
+#if defined(SINK_CALC_LOCAL_ANGLEWEIGHTS) && !defined(SINK_FOLLOW_ACCRETED_ANGMOM)
+    bool gradrho_leased = false;
+    if(N_active_loc_Sink > 0) {
+        std::vector<int> sink_ids((size_t)N_active_loc_Sink);
+        for(int s = 0; s < N_active_loc_Sink; ++s) {sink_ids[(size_t)s] = (int)SinkTempInfo[s].index;}
+        particle_arena::HostFields grad_lease;
+        const particle_arena::Slots slots{sink_ids.data(), 0, N_active_loc_Sink, particle_arena::layout_stamp()};
+        if(particle_arena::host_acquire(particle_arena::FG_GRAD, slots, particle_arena::Side::Host,
+                                        particle_arena::Access::ReadWrite, particle_arena::HostUse::Module,
+                                        "sink_long_range_rp_gradrho", grad_lease)) {
+            particle_arena::Column col = grad_lease.edit(particle_arena::Record::Particle,
+                                                         offsetof(struct particle_data, GradRho));
+            if(col.data != nullptr) {
+                for(int s = 0; s < N_active_loc_Sink; ++s) {
+                    Vec3<MyFloat> gr{0, 0, 1};
+                    if(SinkTempInfo[s].Mgas_in_Kernel > 0) {
+                        const double fac = SinkTempInfo[s].Jgas_in_Kernel.norm_sq();
+                        if(fac > 0) {gr = SinkTempInfo[s].Jgas_in_Kernel * (1. / sqrt(fac));}
+                    }
+                    memcpy(col.data + (size_t)s * col.stride, &gr, sizeof(gr));
+                }
+                grad_lease.publish();
+                /* Complete any async discrete-device scatter before the OpenMP loop below writes
+                 * adjacent P[n] fields and before host gravity-tree source fills read P[n].GradRho.
+                 * Fast no-op on UVM-coherent builds where publish() writes synchronously on host. */
+                particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_GRAD),
+                                                "sink_long_range_rp_gradrho_publish");
+                gradrho_leased = true;
+            } else {
+                grad_lease.discard();
+            }
+        }
+    }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) private(n, dt) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, N_active_loc_Sink))
 #endif
@@ -311,7 +347,11 @@ void sink_properties_loop(void) /* Note, normalize_temp_info_struct is now done 
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
         P[n].Sink_Mdot_ROI=0;
 #endif
+#if defined(SINK_CALC_LOCAL_ANGLEWEIGHTS) && !defined(SINK_FOLLOW_ACCRETED_ANGMOM)
+        if(!gradrho_leased) {set_sink_long_range_rp(i, n);}
+#else
         set_sink_long_range_rp(i, n);
+#endif
         set_sink_mdot(i, n, dt);
         set_sink_drag(i, n, dt);
         set_sink_new_mass(i, n, dt);

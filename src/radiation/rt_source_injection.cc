@@ -11,10 +11,10 @@
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
 #ifdef RT_SOURCE_INJECTION
+#include "../system/gpu_particles_arena.h"
 #include "rt_source_injection_local_in.h"
 #include "rt_source_injection_loop_api.h"
 #if defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && defined(RT_EVOLVE_FLUX)
-#include "../system/gpu_particles_arena.h"
 #include "../mesh/ghost_writeback.h"   /* ghost_get_num_local for owner-only slab predicate */
 #endif
 #endif
@@ -176,6 +176,12 @@ void rt_source_injection(void)
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
     cbe_rad_source_packet_normalize();
 #endif
+    /* rt_source_injection_isactive and rt_source_injection_fill_local read
+     * DensityAroundParticle/GradRho (FG_GRAD) and KernelSum_Around_RT_Source (FG_HYDRO_PRIM). */
+    particle_arena::wait_host_ready(
+        particle_arena::fields(particle_arena::FG_GRAD)
+        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM),
+        "rt_source_injection");
 
     /* Build LOCAL active source list + per-source LocalIn pack on host.
      * rt_source_injection_fill_local clears P[i].Sink_accreted_photon_energy

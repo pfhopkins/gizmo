@@ -142,6 +142,9 @@ constexpr Member members[] = {
 #endif
     CMEMBER(FG_GRAD, Gradients),
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+    PMEMBER(FG_GRAD, DensityAroundParticle),
+#endif
+#if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) || defined(COOLING)
     PMEMBER(FG_GRAD, GradRho),
 #endif
 #ifdef MAGNETIC
@@ -199,6 +202,9 @@ constexpr Member members[] = {
 #ifdef SINK_PARTICLES
     PMEMBER(FG_SINK, Sink_Mass), PMEMBER(FG_SINK, Sink_Formation_Mass), PMEMBER(FG_SINK, Sink_Mdot),
     PMEMBER(FG_SINK, SwallowID), PMEMBER(FG_SINK, IndexMapToTempStruc), PMEMBER(FG_TIMEBIN, Sink_TimeBinGasNeighbor),
+#ifdef SINGLE_STAR_TIMESTEPPING
+    PMEMBER(FG_TIMEBIN, Sink_dr_to_NearestGasNeighbor),
+#endif
 #ifdef SINK_WIND_SPAWN
     PMEMBER(FG_SINK, unspawned_wind_mass),
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
@@ -1195,26 +1201,63 @@ bool host_acquire(FieldGroup group, Slots slots, Side index_side,
                 if(lease->values(size_t(row) * lease->stride)) {++lease->cell_rows;}
             }
         } else {
-            const std::uint32_t epoch = next_unique_epoch(nlocal);
-            int unique_count = 0;
-            for(int row = 0; row < slots.count; ++row) {
-                const int i = lease->ids(row);
-                if(i < 0 || i >= nlocal) {release_pool_on_error(); return false;}
-                if(arena_unique_stamp[size_t(i)] == epoch) {
-                    if(access == Access::ReadWrite) {release_pool_on_error(); return false;}
-                } else {
-                    arena_unique_stamp[size_t(i)] = epoch;
-                    ++unique_count;
+            /* Small-slot O(k log k) fast path avoids resizing/zeroing O(nlocal) arena_unique_stamp
+             * on tiny steps after arena_lease_pool_trim_if_idle() releases stamps above 65536. */
+            const bool small_slot_dedup = (slots.count <= 4096)
+                                          && (size_t(slots.count) * 16u < size_t(nlocal));
+            if(small_slot_dedup) {
+                struct SlotRow { int id; int row; };
+                SlotRow stack_sr[64];
+                std::vector<SlotRow> heap_sr;
+                SlotRow *sr = stack_sr;
+                if(slots.count > 64) {
+                    heap_sr.resize(size_t(slots.count));
+                    sr = heap_sr.data();
                 }
-            }
-            lease->unique_rows = unique_count;
-            gather(*lease);
-            const std::uint32_t cell_epoch = next_unique_epoch(nlocal);
-            for(int row = 0; row < slots.count; ++row) {
-                const int i = lease->ids(row);
-                if(lease->values(size_t(row) * lease->stride) && arena_unique_stamp[size_t(i)] != cell_epoch) {
-                    arena_unique_stamp[size_t(i)] = cell_epoch;
-                    ++lease->cell_rows;
+                for(int row = 0; row < slots.count; ++row) {
+                    const int i = lease->ids(row);
+                    if(i < 0 || i >= nlocal) {release_pool_on_error(); return false;}
+                    sr[row] = {i, row};
+                }
+                std::sort(sr, sr + slots.count, [](const SlotRow &a, const SlotRow &b) {
+                    return (a.id < b.id) || (a.id == b.id && a.row < b.row);
+                });
+                int unique_count = 0;
+                for(int k = 0; k < slots.count; ++k) {
+                    if(k > 0 && sr[k].id == sr[k - 1].id) {
+                        if(access == Access::ReadWrite) {release_pool_on_error(); return false;}
+                    } else {
+                        ++unique_count;
+                    }
+                }
+                lease->unique_rows = unique_count;
+                gather(*lease);
+                for(int k = 0; k < slots.count; ++k) {
+                    if(k > 0 && sr[k].id == sr[k - 1].id) {continue;}
+                    if(lease->values(size_t(sr[k].row) * lease->stride)) {++lease->cell_rows;}
+                }
+            } else {
+                const std::uint32_t epoch = next_unique_epoch(nlocal);
+                int unique_count = 0;
+                for(int row = 0; row < slots.count; ++row) {
+                    const int i = lease->ids(row);
+                    if(i < 0 || i >= nlocal) {release_pool_on_error(); return false;}
+                    if(arena_unique_stamp[size_t(i)] == epoch) {
+                        if(access == Access::ReadWrite) {release_pool_on_error(); return false;}
+                    } else {
+                        arena_unique_stamp[size_t(i)] = epoch;
+                        ++unique_count;
+                    }
+                }
+                lease->unique_rows = unique_count;
+                gather(*lease);
+                const std::uint32_t cell_epoch = next_unique_epoch(nlocal);
+                for(int row = 0; row < slots.count; ++row) {
+                    const int i = lease->ids(row);
+                    if(lease->values(size_t(row) * lease->stride) && arena_unique_stamp[size_t(i)] != cell_epoch) {
+                        arena_unique_stamp[size_t(i)] = cell_epoch;
+                        ++lease->cell_rows;
+                    }
                 }
             }
         }

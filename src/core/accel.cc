@@ -308,7 +308,11 @@ void compute_additional_forces_for_all_particles(void)
 void compute_stellar_feedback(void)
 {
     cpu_charge(CPU_MISC, measure_time());
-    particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_STELLAR), "compute_stellar_feedback");
+    particle_arena::wait_host_ready(
+        particle_arena::fields(particle_arena::FG_STELLAR)
+        | particle_arena::fields(particle_arena::FG_GRAD)
+        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM),
+        "compute_stellar_feedback");
 #ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
     if(All.Dt_Since_LastFBCalc_Gyr > All.Dt_Min_Between_FBCalc_Gyr) {All.Dt_Since_LastFBCalc_Gyr = 0;}
     All.Dt_Since_LastFBCalc_Gyr += All.TimeStep / All.cf_hubble_a * UNIT_TIME_IN_GYR; // augment by timestep

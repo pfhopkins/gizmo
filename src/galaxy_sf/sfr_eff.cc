@@ -11,6 +11,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../core/timestep_control.h"
 #ifdef COOLING
 #include "../cooling/cooling.h"
@@ -907,6 +908,7 @@ void star_formation_parent_routine(void)
             sum_sm += gpu_eval_sum_sm;
             if(gpu_eval_ncands > 0 && gpu_eval_cands != NULL)
             {
+                particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_GRAD), "star_formation_execute");
                 if(gpu_eval_ncands > 1)
                 {
                     std::sort(gpu_eval_cands, gpu_eval_cands + gpu_eval_ncands,
@@ -949,6 +951,10 @@ void star_formation_parent_routine(void)
         step_materialize_active();
         sf_list_data = ActiveParticleList.data();
         sf_list_size = ActiveParticleList.size();
+    }
+    if(sf_list_size > 0) {
+        /* Host star formation reads GradRho and initializes DensityAroundParticle on new stars (FG_GRAD). */
+        particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_GRAD), "star_formation_host");
     }
 
 #if defined(_OPENMP) && !defined(GALSF_EFFECTIVE_EQS) && !defined(COOL_GRACKLE) && !defined(GALSF_SUBGRID_WINDS)

@@ -1623,6 +1623,9 @@ void fof_make_sink_particles(void)
   PRINT_STATUS("Making %d new sink particle particles", ntot);
   All.TotSinks += ntot;
 
+  if(nimport > 0) {
+      particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_GRAD), "fof_make_sink_particles");
+  }
   for(n = 0; n < nimport; n++)
     {
 #if (SINK_SEED_FROM_FOF==0)

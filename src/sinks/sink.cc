@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <cstddef>
+#include <vector>
 #include "../declarations/allvars.h"
 #include "../declarations/gpu_rng.h"
 #include "../core/proto.h"
@@ -117,6 +119,16 @@ bool sink_accretion(double *out_max_unspawned_glob)
 #endif
     }
 #endif
+
+    if(N_active_loc_Sink > 0) {
+        /* Ensure mixed-type density outputs (DensityAroundParticle/GradRho, KernelSum_Around_RT_Source,
+         * Sink_TimeBinGasNeighbor/Sink_dr_to_NearestGasNeighbor) from any async device writer are host-ready. */
+        particle_arena::wait_host_ready(
+            particle_arena::fields(particle_arena::FG_GRAD)
+            | particle_arena::fields(particle_arena::FG_HYDRO_PRIM)
+            | particle_arena::fields(particle_arena::FG_TIMEBIN),
+            "sink_accretion");
+    }
 
 #if defined(SINK_GRAVCAPTURE_NONGAS)
     static bool s_swallow_id_clean = false;
@@ -702,7 +714,8 @@ void set_sink_long_range_rp(int i, int n) /* pre-set quantities needed for long-
     P[n].GradRho = {0, 0, 1};
     if(SinkTempInfo[i].Mgas_in_Kernel > 0) {
         double fac = SinkTempInfo[i].Jgas_in_Kernel.norm_sq();
-        if(fac>0) {P[n].GradRho = SinkTempInfo[i].Jgas_in_Kernel * (1./sqrt(fac));}}}
+        if(fac>0) {P[n].GradRho = SinkTempInfo[i].Jgas_in_Kernel * (1./sqrt(fac));}
+    }
         /* now, the P[n].GradRho[k] field for the BH holds the orientation of the UNIT angular momentum vector
          NOTE it is important that HARD-WIRED into the code, this sink calculation comes after the density calculation
          but before the forcetree update and walk; otherwise, this won't be used correctly there */
@@ -767,6 +780,15 @@ void sink_final_operations(void)
 #endif
 
     for(n = 0; n < TIMEBINS; n++) {if(TimeBinActive[n]) {TimeBin_Sink_mass[n] = 0; TimeBin_Sink_dynamicalmass[n] = 0; TimeBin_Sink_Mdot[n] = 0; TimeBin_Sink_Medd[n] = 0;}}
+
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    std::vector<int> rt_norm_ids;
+    std::vector<MyFloat> rt_norm_vals;
+    if(N_active_loc_Sink > 0) {
+        rt_norm_ids.reserve((size_t)N_active_loc_Sink);
+        rt_norm_vals.reserve((size_t)N_active_loc_Sink);
+    }
+#endif
 
     for(i=0; i<N_active_loc_Sink; i++)
     {
@@ -955,7 +977,8 @@ void sink_final_operations(void)
 #endif
 
 #ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
-        P[n].KernelSum_Around_RT_Source = SinkTempInfo[i].Sink_angle_weighted_kernel_sum;
+        rt_norm_ids.push_back(n);
+        rt_norm_vals.push_back((MyFloat)SinkTempInfo[i].Sink_angle_weighted_kernel_sum);
 #endif            
 
         /* dump the results to the 'sink_details' files */
@@ -1004,6 +1027,34 @@ void sink_final_operations(void)
 #endif
         
     } // for(i=0; i<N_active_loc_Sink; i++)
+
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    if(!rt_norm_ids.empty()) {
+        bool published = false;
+        particle_arena::HostFields rt_lease;
+        const particle_arena::Slots slots{rt_norm_ids.data(), 0, (int)rt_norm_ids.size(), particle_arena::layout_stamp()};
+        if(particle_arena::host_acquire(particle_arena::FG_HYDRO_PRIM, slots, particle_arena::Side::Host,
+                                        particle_arena::Access::ReadWrite, particle_arena::HostUse::Module,
+                                        "sink_rt_angleweight_norm", rt_lease)) {
+            particle_arena::Column col = rt_lease.edit(particle_arena::Record::Particle,
+                                                       offsetof(struct particle_data, KernelSum_Around_RT_Source));
+            if(col.data != nullptr) {
+                for(size_t s = 0; s < rt_norm_ids.size(); ++s) {
+                    memcpy(col.data + s * col.stride, &rt_norm_vals[s], sizeof(MyFloat));
+                }
+                rt_lease.publish();
+                published = true;
+            } else {
+                rt_lease.discard();
+            }
+        }
+        if(!published) {
+            for(size_t s = 0; s < rt_norm_ids.size(); ++s) {
+                P[rt_norm_ids[s]].KernelSum_Around_RT_Source = rt_norm_vals[s];
+            }
+        }
+    }
+#endif
 
 }
 

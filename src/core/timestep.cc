@@ -12,6 +12,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
 #include "../gravity/ags_functions.h"
@@ -311,6 +312,14 @@ integertime find_timesteps(void)
     {
         step_materialize_active();
         const long n_steps = (long)ActiveParticleList.size();
+        if(n_steps > 0) {
+            /* Host timestep_raw_step reads DensityAroundParticle (FG_GRAD) and
+             * Sink_TimeBinGasNeighbor/Sink_dr_to_NearestGasNeighbor (FG_TIMEBIN). */
+            particle_arena::wait_host_ready(
+                particle_arena::fields(particle_arena::FG_GRAD)
+                | particle_arena::fields(particle_arena::FG_TIMEBIN),
+                "find_timesteps_host");
+        }
         OTH_HOST_ACQ_SITE(TimestepHost, n_steps > 0);
         const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
         const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);

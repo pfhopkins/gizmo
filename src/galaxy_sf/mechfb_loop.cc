@@ -2000,6 +2000,10 @@ void mechfb_run_iterative(int *active_list, int num_active,
                           int n_gas,
                           const int *active_modes, int num_active_modes) {
     GIZMO_GPU_ENSURE_ALL_FRESH();
+    if (num_active > 0) {
+        /* mech_fb_local_fill reads P[i].DensityAroundParticle (FG_GRAD). */
+        particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_GRAD), "mechfb_local_fill");
+    }
 
     MechFBSpec::Aux aux;
     mechfb_populate_aux_initial(aux, LocalGasMechFBInfoTemp, n_gas,
