@@ -68,23 +68,11 @@ bool same_payload(const Entry &a, const Entry &b)
            a.mechanism == b.mechanism && a.interior == b.interior && a.exterior == b.exterior;
 }
 
-bool valid_locality(Kind kind, Locality local)
-{
-    switch(kind) {
-    case Kind::InteriorSource: return local == Locality::Interior;
-    case Kind::ExteriorSource: return local == Locality::Exterior;
-    case Kind::Face:
-    case Kind::Membership:
-        return local == Locality::Interior || local == Locality::Exterior || local == Locality::Both;
-    }
-    return false;
-}
-
 bool valid_entry(const Window &window, const Entry &entry)
 {
     if(entry.ticks.begin < window.ticks.begin || entry.ticks.begin >= window.ticks.end ||
        entry.ticks.end > window.ticks.end || entry.ticks.begin > entry.ticks.end ||
-       !valid_locality(entry.kind, entry.local)) {
+       !detail::valid_locality(entry.kind, entry.local)) {
         return false;
     }
     const bool point = entry.ticks.begin == entry.ticks.end;
@@ -132,13 +120,6 @@ bool fits_double(long double value)
 
 } // namespace
 
-Prefix classify_prefix(Interval ticks, Tick end)
-{
-    if(ticks.begin > ticks.end) {return Prefix::Recompute;}
-    if(ticks.begin >= end) {return Prefix::Excluded;}
-    return ticks.end <= end ? Prefix::Included : Prefix::Recompute;
-}
-
 bool valid_lineage(Topology change, const MlParticleKey *before, size_t before_count,
                    const MlParticleKey *after, size_t after_count,
                    const MlParticleKey *retagged_progenitor)
@@ -167,28 +148,6 @@ bool valid_lineage(Topology change, const MlParticleKey *before, size_t before_c
         return before_count == 1 && after_count == 1 && before[0] == after[0];
     }
     return false;
-}
-
-bool counts_for_audit(const Entry &entry)
-{
-    return owns_endpoint(entry, entry.kind == Kind::ExteriorSource ? Side::Exterior : Side::Interior);
-}
-
-bool owns_endpoint(const Entry &entry, Side side)
-{
-    if(!valid_locality(entry.kind, entry.local)) {return false;}
-    switch(side) {
-    case Side::Interior: return entry.local == Locality::Interior || entry.local == Locality::Both;
-    case Side::Exterior: return entry.local == Locality::Exterior || entry.local == Locality::Both;
-    }
-    return false;
-}
-
-double signed_delta(const Entry &entry, Side side, double value)
-{
-    if(entry.kind == Kind::InteriorSource) {return side == Side::Interior ? value : 0.0;}
-    if(entry.kind == Kind::ExteriorSource) {return side == Side::Exterior ? value : 0.0;}
-    return side == Side::Interior ? value : -value;
 }
 
 bool Ledger::begin(Window window, const Channel *channels, size_t width, Storage storage)

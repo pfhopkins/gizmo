@@ -1,6 +1,9 @@
 #ifndef GIZMO_ML_BOUNDARY_LEDGER_H
 #define GIZMO_ML_BOUNDARY_LEDGER_H
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include <Kokkos_Macros.hpp>
+#endif
 #include "ml_deploy_engine.h"
 
 #ifdef ML_NEURAL_POTENTIAL
@@ -69,7 +72,12 @@ struct Storage {
 enum class Prefix : uint8_t { Included, Excluded, Recompute };
 
 /* Point event at tick == end belongs to the next interval (start-inclusive, end-exclusive). */
-Prefix classify_prefix(Interval ticks, Tick end);
+KOKKOS_INLINE_FUNCTION Prefix classify_prefix(Interval ticks, Tick end)
+{
+    if(ticks.begin > ticks.end) {return Prefix::Recompute;}
+    if(ticks.begin >= end) {return Prefix::Excluded;}
+    return ticks.end <= end ? Prefix::Included : Prefix::Recompute;
+}
 
 /* Retagged merge requires the adapter's verified pre-mutation survivor key.
  * Enforces a fail-closed cap of ML_BOUNDARY_MAX_LINEAGE_KEYS per topology event. */
@@ -77,10 +85,42 @@ bool valid_lineage(Topology change, const MlParticleKey *before, size_t before_c
                    const MlParticleKey *after, size_t after_count,
                    const MlParticleKey *retagged_progenitor = nullptr);
 
+namespace detail {
+KOKKOS_INLINE_FUNCTION bool valid_locality(Kind kind, Locality local)
+{
+    switch(kind) {
+    case Kind::InteriorSource: return local == Locality::Interior;
+    case Kind::ExteriorSource: return local == Locality::Exterior;
+    case Kind::Face:
+    case Kind::Membership:
+        return local == Locality::Interior || local == Locality::Exterior || local == Locality::Both;
+    }
+    return false;
+}
+} // namespace detail
+
+KOKKOS_INLINE_FUNCTION bool owns_endpoint(const Entry &entry, Side side)
+{
+    if(!detail::valid_locality(entry.kind, entry.local)) {return false;}
+    switch(side) {
+    case Side::Interior: return entry.local == Locality::Interior || entry.local == Locality::Both;
+    case Side::Exterior: return entry.local == Locality::Exterior || entry.local == Locality::Both;
+    }
+    return false;
+}
+
 /* Exchange totals count once on the interior owner; sources count on their single owner. */
-bool counts_for_audit(const Entry &entry);
-bool owns_endpoint(const Entry &entry, Side side);
-double signed_delta(const Entry &entry, Side side, double value);
+KOKKOS_INLINE_FUNCTION bool counts_for_audit(const Entry &entry)
+{
+    return owns_endpoint(entry, entry.kind == Kind::ExteriorSource ? Side::Exterior : Side::Interior);
+}
+
+KOKKOS_INLINE_FUNCTION double signed_delta(const Entry &entry, Side side, double value)
+{
+    if(entry.kind == Kind::InteriorSource) {return side == Side::Interior ? value : 0.0;}
+    if(entry.kind == Kind::ExteriorSource) {return side == Side::Exterior ? value : 0.0;}
+    return side == Side::Interior ? value : -value;
+}
 
 class Ledger {
 public:
