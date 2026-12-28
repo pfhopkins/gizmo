@@ -324,8 +324,10 @@ void compute_stellar_feedback(void)
      * radiation_pressure_winds_consolidated, stella_radiation_pressure) requires active
      * non-gas sources (Type != 0). When this step's rank-uniform sync-point receipt proves
      * zero active non-gas particles globally, skip the host acquire and all four collectives
-     * while preserving exact log/flush semantics. Downstream gizmo_hydro_corridor_begin()
-     * immediately polls stops and manages its own field-group residency. */
+     * while preserving exact log/flush semantics. Downstream corridor / hydro loops manage
+     * their own field-group residency and collective stop polls. Excluded when live RT grain
+     * injection/opacity routines ran between accel:after_hmax and here (so any stop they
+     * raised is still drained before entering the corridor). */
 #if !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
     {
         long long active_nongas_glob = -1;

@@ -1048,15 +1048,12 @@ void run(void)
             if(mechanical_fb_step_known_quiet()) {
 #if (!defined(PARTICLE_EXCISION) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)) && !defined(TURB_DRIVING) \
     && (defined(SINK_PARTICLES) \
-        || ((defined(TRANSPORT_SUBCYCLE) || defined(COOLING)) \
-            && !defined(SUBFIND_HBT) \
-            && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) \
-            && !(defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && !defined(TRANSPORT_SUBCYCLE)) \
+        || (GIZMO_POST_SINK_COLLECTIVE_STOP_POLL_GUARANTEED \
             && !(defined(FOF) && defined(GALSF_SUBGRID_WINDS))))
                 /* Certified globally quiet by determine_where_SNe_occur(): skip mechanical_fb_calc_toplevel
                  * (0 launches, 0 fences, 0 mode_ar). Only enabled when no unchecked collective/neighbor-loop
-                 * module intervenes before the next collective stop poll (sink_accretion / transport_subcycle /
-                 * cooling-SF) in calculate_non_standard_physics. */
+                 * module intervenes before the next collective stop poll (sink_accretion, or a downstream
+                 * transport_subcycle / cooling / SF collective when sink_accretion defers polling). */
 #if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB
                 /* Keep deferred second kick overlapping sink_accretion / transport_subcycle / cooling. */
                 gizmo_drain_selfshield_async_only();

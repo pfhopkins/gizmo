@@ -60,7 +60,9 @@ struct MechFBQuietReceipt {
 };
 static MechFBQuietReceipt g_mechfb_quiet_receipt{};
 
-/* Rank-uniform quiet-step certificate stamped by determine_where_SNe_occur()'s collective.
+/* Rank-uniform quiet-step certificate stamped by determine_where_SNe_occur() either from
+ * its 8-double collective or directly when the sync-point receipt proves zero active
+ * non-gas particles globally (pending stops are then caught at the next collective poll).
  * Deliberately does NOT inspect any rank-local stop flag so all ranks take identical control flow.
  * Not stamped under GALSF_RESOLVEDISM_STELLAR_TABLES (safe default: quiet skip stays disabled). */
 bool mechanical_fb_step_known_quiet(void)
@@ -84,6 +86,9 @@ void determine_where_SNe_occur(void)
         long long active_nongas_glob = -1;
         if(sync_point_global_active_nongas_count(&active_nongas_glob) && active_nongas_glob == 0) {
             g_mechfb_quiet_receipt = {All.NumCurrentTiStep, All.Ti_Current, true};
+            if(ThisTask == 0 && All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {
+                fflush(FdSNeFBLogFile);
+            }
             return;
         }
     }

@@ -49,8 +49,10 @@ void sink_note_wind_spawn_checked_quiet(void) { g_sink_unspawned_gt1_possible = 
 /*  This is the parent routine for the sink (black hole, star, planet, etc) physics modules.
  *  It is called in calculate_non_standard_physics in run.c.
  *  Returns true when the post-sink stop poll (and, under SINK_WIND_SPAWN without
- *  GALSF_FB_MECHANICAL_SNE_SPAWN, the global Max_Unspawned_MassUnits_fromSink reduction)
- *  has already been performed collectively, so run.cc can skip redundant collectives. */
+ *  GALSF_FB_MECHANICAL_SNE_SPAWN, the global Max_Unspawned_MassUnits_fromSink check) has
+ *  either been performed collectively or is provably deferred to a guaranteed downstream
+ *  collective stop poll (GIZMO_POST_SINK_COLLECTIVE_STOP_POLL_GUARANTEED, with no FoF due),
+ *  so run.cc can skip redundant collectives. */
 bool sink_accretion(double *out_max_unspawned_glob)
 {
     if(out_max_unspawned_glob) {*out_max_unspawned_glob = 0.0;}
@@ -64,11 +66,10 @@ bool sink_accretion(double *out_max_unspawned_glob)
 #ifdef SINK_WIND_SPAWN
     sink_spawn_ready_reset();
 #endif
-    /* Zero-nongas active-step control-plane bypass: sinks are exclusively Type 5.
-     * When this step's rank-uniform sync-point receipt proves zero active non-gas
-     * particles globally (and no unspawned wind mass > 1 can be pending), skip
-     * sink_start() and the sink:after_start Allreduce while preserving active-bin
-     * zeroing and the exact untouched 4-double MPI_Reduce in sink_write_summary_log(). */
+    /* Sinks are exclusively Type 5. When this step's rank-uniform sync-point receipt proves
+     * no non-gas particle is active globally (and no unspawned wind mass > 1 can be pending),
+     * skip sink_start() and the sink:after_start Allreduce while preserving active-bin zeroing
+     * and the exact untouched 4-double MPI_Reduce in sink_write_summary_log(). */
     {
         long long active_nongas_glob = -1;
         const bool wind_spawn_clear =
@@ -83,6 +84,7 @@ bool sink_accretion(double *out_max_unspawned_glob)
             ;
         if(wind_spawn_clear && sync_point_global_active_nongas_count(&active_nongas_glob)
            && active_nongas_glob == 0) {
+            N_active_loc_Sink = 0;
             for(int bin = 0; bin < TIMEBINS; bin++) {
                 if(TimeBinActive[bin]) {
                     TimeBin_Sink_mass[bin] = 0;
@@ -93,15 +95,10 @@ bool sink_accretion(double *out_max_unspawned_glob)
             }
             sink_write_summary_log();
             PRINT_STATUS(" ..closing sink operations");
-            /* Return true (deferring stop poll to the next verified collective in
-             * calculate_non_standard_physics) ONLY when no unchecked collective module
-             * (on-the-fly FoF, SUBFIND_HBT, photoionization_per_direction, non-subcycled
-             * RT source injection) intervenes before transport_subcycle / cooling / SF. */
-#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB \
-    && (defined(TRANSPORT_SUBCYCLE) || defined(COOLING) || defined(GALSF)) \
-    && !defined(SUBFIND_HBT) \
-    && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) \
-    && !(defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && !defined(TRANSPORT_SUBCYCLE))
+            /* Return true (deferring stop poll to the next guaranteed collective in
+             * calculate_non_standard_physics) ONLY under the shared macro guard and
+             * when no on-the-fly FoF is due on this step. */
+#if GIZMO_DEFER_SECOND_KICK_PAST_MECHFB && GIZMO_POST_SINK_COLLECTIVE_STOP_POLL_GUARANTEED
             const bool fof_due_now =
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
                 (All.Time >= All.TimeNextOnTheFlyFoF);

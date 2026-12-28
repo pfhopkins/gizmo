@@ -261,6 +261,8 @@ void sink_end(void)
         sink_cohort_lookup = nullptr;
     }
     myfree(SinkTempInfo);
+    SinkTempInfo = nullptr;
+    N_active_loc_Sink = 0;
 }
 
 

@@ -1210,6 +1210,17 @@ bool sink_accretion(double *out_max_unspawned_glob);
 void sink_note_wind_spawn_possible(void);
 void sink_note_wind_spawn_checked_quiet(void);
 #endif
+/* Single source of truth for whether calculate_non_standard_physics() guarantees a
+ * collective stop poll after sink_accretion() with no unchecked intervening collective
+ * or neighbor-loop module (callers additionally check on-the-fly FoF when FOF is enabled). */
+#if (defined(TRANSPORT_SUBCYCLE) || defined(COOLING) || defined(GALSF)) \
+    && !defined(SUBFIND_HBT) \
+    && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) \
+    && !(defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && !defined(TRANSPORT_SUBCYCLE))
+#define GIZMO_POST_SINK_COLLECTIVE_STOP_POLL_GUARANTEED 1
+#else
+#define GIZMO_POST_SINK_COLLECTIVE_STOP_POLL_GUARANTEED 0
+#endif
 #ifdef SINK_WIND_SPAWN
 void get_random_orthonormal_basis(int i, uint64_t site_salt, uint64_t event, Vec3<double>& nx, Vec3<double>& ny, Vec3<double>& nz);
 void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& veldir, Vec3<double>& dpdir);
