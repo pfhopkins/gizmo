@@ -5115,11 +5115,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             size_t n_clash_glob = 0u;
             for(uint8_t cm : clash_mask) {if(cm != 0u) {n_clash_glob++;}}
             if(n_clash_glob > 0u) {
-                if(use_armed_face_cohort) {
-                    /* Armed face-capture cohort must match its pre-captured face set 1-to-1. */
-                    charge_exit_ms();
-                    continue;
-                }
+                /* Disarm pre-captured face cohort when clashing particles are excluded so the
+                 * filtered unique cohort uses standard collar boundary handling instead of refusing. */
+                if(use_armed_face_cohort) {use_armed_face_cohort = false;}
                 size_t w = 0u;
                 for(size_t k = 0; k < loc_idx.size(); k++) {
                     auto it = std::lower_bound(glob_keys_sorted.begin(), glob_keys_sorted.end(), loc_keys[k], cf_key_less);

@@ -1464,6 +1464,20 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     box.ref_atime = (double)All.cf_atime;
     box.ood_box   = 1.15;
 
+    /* Precompute global-to-local aux index once per batch (O(n_aux * nd_loc) once instead of per sample). */
+    std::vector<int> g2l((size_t)std::max(0, n_aux), -1);
+    for(int a = 0; a < n_aux; a++) {
+        for(size_t j = 0; j < g_cool_ctx.live_cap_aux_descs.size(); j++) {
+            const auto &ld = g_cool_ctx.live_cap_aux_descs[j];
+            if(ld.is_chimes == glob_aux[(size_t)a].is_chimes &&
+               ((ld.is_chimes && ld.chimes_sp == glob_aux[(size_t)a].chimes_sp) ||
+                (!ld.is_chimes && ld.offset == glob_aux[(size_t)a].offset))) {
+                g2l[(size_t)a] = (int)j;
+                break;
+            }
+        }
+    }
+
     std::vector<double> loc_raw;
     std::vector<double> loc_aux_io;   /* per valid sample: 3 * n_aux doubles [pre..., post..., valid...] */
     std::vector<double> loc_meta_io;  /* per valid sample (when n_aux > 0): 4 doubles [mass, u0, duh, u1] */
@@ -1474,6 +1488,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             loc_aux_io.reserve((size_t)n_loc * (size_t)(3 * n_aux));
             loc_meta_io.reserve((size_t)n_loc * 4u);
         }
+        std::vector<double> r_pre((size_t)std::max(0, n_aux), 0.0);
+        std::vector<double> r_post((size_t)std::max(0, n_aux), 0.0);
+        std::vector<double> r_val((size_t)std::max(0, n_aux), 0.0);
         for(const auto &r : g_cool_ctx.live_cap_samples) {
             const double u_post  = std::max(box.u_min, r.u0 + r.duh);
             const double dxi     = cool_u_to_xi(r.u1, box.u_min) - cool_u_to_xi(u_post, box.u_min);
@@ -1502,20 +1519,16 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 loc_meta_io.push_back(r.u0);
                 loc_meta_io.push_back(r.duh);
                 loc_meta_io.push_back(r.u1);
-                std::vector<double> r_pre((size_t)n_aux, 0.0), r_post((size_t)n_aux, 0.0), r_val((size_t)n_aux, 0.0);
                 for(int a = 0; a < n_aux; a++) {
-                    for(size_t j = 0; j < g_cool_ctx.live_cap_aux_descs.size() && j < r.aux_pre.size() && j < r.aux_post.size(); j++) {
-                        const auto &ld = g_cool_ctx.live_cap_aux_descs[j];
-                        if(ld.is_chimes == glob_aux[(size_t)a].is_chimes &&
-                           ((ld.is_chimes && ld.chimes_sp == glob_aux[(size_t)a].chimes_sp) ||
-                            (!ld.is_chimes && ld.offset == glob_aux[(size_t)a].offset))) {
-                            const bool has_v = (j < r.aux_valid.size()) ? (r.aux_valid[j] != 0u) : true;
-                            if(has_v && std::isfinite(r.aux_pre[j]) && std::isfinite(r.aux_post[j])) {
-                                r_pre[(size_t)a]  = r.aux_pre[j];
-                                r_post[(size_t)a] = r.aux_post[j];
-                                r_val[(size_t)a]  = 1.0;
-                            }
-                            break;
+                    r_pre[(size_t)a] = 0.0; r_post[(size_t)a] = 0.0; r_val[(size_t)a] = 0.0;
+                    const int ji = g2l[(size_t)a];
+                    if(ji >= 0 && (size_t)ji < r.aux_pre.size() && (size_t)ji < r.aux_post.size()) {
+                        const size_t j = (size_t)ji;
+                        const bool has_v = (j < r.aux_valid.size()) ? (r.aux_valid[j] != 0u) : true;
+                        if(has_v && std::isfinite(r.aux_pre[j]) && std::isfinite(r.aux_post[j])) {
+                            r_pre[(size_t)a]  = r.aux_pre[j];
+                            r_post[(size_t)a] = r.aux_post[j];
+                            r_val[(size_t)a]  = 1.0;
                         }
                     }
                 }
@@ -1534,11 +1547,17 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     g_cool_ctx.live_cap_aux_truncated = 0;
     if(!prep_all) {return false;}
 
+    /* Gather bounded sample arrays to Rank 0 ONLY (MPI_Gatherv instead of MPI_Allgatherv)
+     * so non-root ranks allocate zero global training buffers even at thousands of ranks. */
     const int loc_d = (int)loc_raw.size();
-    std::vector<int> rcnt((size_t)n_ranks, 0), rdisp((size_t)n_ranks, 0);
-    MPI_Allgather(&loc_d, 1, MPI_INT, rcnt.data(), 1, MPI_INT, comm);
+    std::vector<int> rcnt, rdisp;
+    if(ThisTask == 0) {rcnt.assign((size_t)n_ranks, 0); rdisp.assign((size_t)n_ranks, 0);}
+    MPI_Gather(&loc_d, 1, MPI_INT, ThisTask == 0 ? rcnt.data() : nullptr, 1, MPI_INT, 0, comm);
     int tot_d = 0;
-    for(int rk = 0; rk < n_ranks; rk++) {rdisp[(size_t)rk] = tot_d; tot_d += rcnt[(size_t)rk];}
+    if(ThisTask == 0) {
+        for(int rk = 0; rk < n_ranks; rk++) {rdisp[(size_t)rk] = tot_d; tot_d += rcnt[(size_t)rk];}
+    }
+    MPI_Bcast(&tot_d, 1, MPI_INT, 0, comm);
     const int n_samples = tot_d / ML_COOL_REC_STRIDE;
     if(n_samples < 32) {return false;}
 
@@ -1546,52 +1565,66 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     std::vector<double> all_aux;
     std::vector<double> all_meta;
     int g_ok = 1;
-    try {
-        all_s.resize((size_t)tot_d, 0.0);
-        if(n_aux > 0) {
-            all_aux.resize((size_t)n_samples * (size_t)(3 * n_aux), 0.0);
-            all_meta.resize((size_t)n_samples * 4u, 0.0);
-        }
-    } catch(...) {g_ok = 0;}
-    int g_all = 0;
-    MPI_Allreduce(&g_ok, &g_all, 1, MPI_INT, MPI_LAND, comm);
-    if(!g_all) {return false;}
-    MPI_Allgatherv(loc_raw.empty() ? nullptr : loc_raw.data(), loc_d, MPI_DOUBLE,
-                   all_s.data(), rcnt.data(), rdisp.data(), MPI_DOUBLE, comm);
+    if(ThisTask == 0) {
+        try {
+            all_s.resize((size_t)tot_d, 0.0);
+            if(n_aux > 0) {
+                all_aux.resize((size_t)n_samples * (size_t)(3 * n_aux), 0.0);
+                all_meta.resize((size_t)n_samples * 4u, 0.0);
+            }
+        } catch(...) {g_ok = 0;}
+    }
+    MPI_Bcast(&g_ok, 1, MPI_INT, 0, comm);
+    if(!g_ok) {return false;}
+    MPI_Gatherv(loc_raw.empty() ? nullptr : loc_raw.data(), loc_d, MPI_DOUBLE,
+                ThisTask == 0 ? all_s.data() : nullptr,
+                ThisTask == 0 ? rcnt.data() : nullptr,
+                ThisTask == 0 ? rdisp.data() : nullptr, MPI_DOUBLE, 0, comm);
     if(n_aux > 0) {
-        std::vector<int> acnt((size_t)n_ranks, 0), adisp((size_t)n_ranks, 0);
-        std::vector<int> mcnt((size_t)n_ranks, 0), mdisp((size_t)n_ranks, 0);
-        for(int rk = 0; rk < n_ranks; rk++) {
-            const int ns_rk = rcnt[(size_t)rk] / ML_COOL_REC_STRIDE;
-            const int nd_rk = rdisp[(size_t)rk] / ML_COOL_REC_STRIDE;
-            acnt[(size_t)rk]  = ns_rk * (3 * n_aux);
-            adisp[(size_t)rk] = nd_rk * (3 * n_aux);
-            mcnt[(size_t)rk]  = ns_rk * 4;
-            mdisp[(size_t)rk] = nd_rk * 4;
+        std::vector<int> acnt, adisp, mcnt, mdisp;
+        if(ThisTask == 0) {
+            acnt.assign((size_t)n_ranks, 0); adisp.assign((size_t)n_ranks, 0);
+            mcnt.assign((size_t)n_ranks, 0); mdisp.assign((size_t)n_ranks, 0);
+            for(int rk = 0; rk < n_ranks; rk++) {
+                const int ns_rk = rcnt[(size_t)rk] / ML_COOL_REC_STRIDE;
+                const int nd_rk = rdisp[(size_t)rk] / ML_COOL_REC_STRIDE;
+                acnt[(size_t)rk]  = ns_rk * (3 * n_aux);
+                adisp[(size_t)rk] = nd_rk * (3 * n_aux);
+                mcnt[(size_t)rk]  = ns_rk * 4;
+                mdisp[(size_t)rk] = nd_rk * 4;
+            }
         }
-        MPI_Allgatherv(loc_aux_io.empty() ? nullptr : loc_aux_io.data(), (int)loc_aux_io.size(), MPI_DOUBLE,
-                       all_aux.data(), acnt.data(), adisp.data(), MPI_DOUBLE, comm);
-        MPI_Allgatherv(loc_meta_io.empty() ? nullptr : loc_meta_io.data(), (int)loc_meta_io.size(), MPI_DOUBLE,
-                       all_meta.data(), mcnt.data(), mdisp.data(), MPI_DOUBLE, comm);
+        MPI_Gatherv(loc_aux_io.empty() ? nullptr : loc_aux_io.data(), (int)loc_aux_io.size(), MPI_DOUBLE,
+                    ThisTask == 0 ? all_aux.data() : nullptr,
+                    ThisTask == 0 ? acnt.data() : nullptr,
+                    ThisTask == 0 ? adisp.data() : nullptr, MPI_DOUBLE, 0, comm);
+        MPI_Gatherv(loc_meta_io.empty() ? nullptr : loc_meta_io.data(), (int)loc_meta_io.size(), MPI_DOUBLE,
+                    ThisTask == 0 ? all_meta.data() : nullptr,
+                    ThisTask == 0 ? mcnt.data() : nullptr,
+                    ThisTask == 0 ? mdisp.data() : nullptr, MPI_DOUBLE, 0, comm);
     }
 
-    double xmin[ML_COOL_IN_DIM], xmax[ML_COOL_IN_DIM];
-    for(int d = 0; d < ML_COOL_IN_DIM; d++) {xmin[d] = 1.0e30; xmax[d] = -1.0e30;}
-    for(int s = 0; s < n_samples; s++) {
-        const double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
+    if(ThisTask == 0) {
+        double xmin[ML_COOL_IN_DIM], xmax[ML_COOL_IN_DIM];
+        for(int d = 0; d < ML_COOL_IN_DIM; d++) {xmin[d] = 1.0e30; xmax[d] = -1.0e30;}
+        for(int s = 0; s < n_samples; s++) {
+            const double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
+            for(int d = 0; d < ML_COOL_IN_DIM; d++) {
+                if(rec[d] < xmin[d]) {xmin[d] = rec[d];}
+                if(rec[d] > xmax[d]) {xmax[d] = rec[d];}
+            }
+        }
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {
-            if(rec[d] < xmin[d]) {xmin[d] = rec[d];}
-            if(rec[d] > xmax[d]) {xmax[d] = rec[d];}
+            box.mid[d]  = 0.5 * (xmin[d] + xmax[d]);
+            box.half[d] = std::max(0.25, 0.5 * (xmax[d] - xmin[d]));
+        }
+        for(int s = 0; s < n_samples; s++) {
+            double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
+            for(int d = 0; d < ML_COOL_IN_DIM; d++) {rec[d] = (rec[d] - box.mid[d]) / box.half[d];}
         }
     }
-    for(int d = 0; d < ML_COOL_IN_DIM; d++) {
-        box.mid[d]  = 0.5 * (xmin[d] + xmax[d]);
-        box.half[d] = std::max(0.25, 0.5 * (xmax[d] - xmin[d]));
-    }
-    for(int s = 0; s < n_samples; s++) {
-        double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
-        for(int d = 0; d < ML_COOL_IN_DIM; d++) {rec[d] = (rec[d] - box.mid[d]) / box.half[d];}
-    }
+    MPI_Bcast(box.mid,  ML_COOL_IN_DIM, MPI_DOUBLE, 0, comm);
+    MPI_Bcast(box.half, ML_COOL_IN_DIM, MPI_DOUBLE, 0, comm);
 
     /* Fit & held-out validate the dynamic SSOT coupled-field / CHIMES ridge adapter on Rank 0.
      * Strictly uses observed valid rows (valid > 0.5) and enforces both scale-normalized RMSE
@@ -1697,7 +1730,13 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                         sum_e_pred += v_pred;
                     }
                     if((s % 5) == 0) {
-                        if(all_eres_v) {
+                        const double sum_E_mag = m_s * (u0_s + u1_s) + fabs(sum_e_pre) + fabs(sum_e_post);
+                        const bool joint_va_valid =
+                            all_eres_v && std::isfinite(m_s) && std::isfinite(u0_s) &&
+                            std::isfinite(duh_s) && std::isfinite(u1_s) &&
+                            std::isfinite(sum_e_pre) && std::isfinite(sum_e_post) &&
+                            std::isfinite(sum_e_pred) && (sum_E_mag > 1.0e-30);
+                        if(joint_va_valid) {
                             va_eres_recs.push_back(m_s);
                             va_eres_recs.push_back(u0_s);
                             va_eres_recs.push_back(duh_s);
@@ -1706,11 +1745,8 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                             va_eres_recs.push_back(sum_e_post);
                             va_eres_recs.push_back(sum_e_pred);
                             n_va_joint++;
-                            const double sum_E_mag = m_s * (u0_s + u1_s) + fabs(sum_e_pre) + fabs(sum_e_post);
-                            if(sum_E_mag > 1.0e-30) {
-                                const double rel_dE = fabs(sum_e_pred - sum_e_post) / sum_E_mag;
-                                if(rel_dE > max_eres_rel) {max_eres_rel = rel_dE;}
-                            }
+                            const double rel_dE = fabs(sum_e_pred - sum_e_post) / sum_E_mag;
+                            if(rel_dE > max_eres_rel) {max_eres_rel = rel_dE;}
                         } else {
                             for(int z = 0; z < 7; z++) {va_eres_recs.push_back(0.0);}
                         }
@@ -1816,10 +1852,16 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     return true;
 }
 
+static inline int cool_live_cap_per_rank_quota(void)
+{
+    const int nt = (NTask > 0) ? NTask : 1;
+    return std::max(4, std::min(512, (2048 + nt - 1) / nt));
+}
+
 bool ml_op_cooling_wants_live_capture(void)
 {
     if(!kCoolUsesLiveCapture || !ml_op_cooling_standalone_enabled()) {return false;}
-    /* When published, capture up to 64 native audit cells on every 12th step so measured drift,
+    /* When published, capture up to a bounded audit quota on every 12th step so measured drift,
      * conservation violation, or newly-mutating coupled fields retire and retrain the model. */
     if(g_cool_ctx.published_sa) {
         return ((All.NumCurrentTiStep % 12) == 0);
@@ -1827,7 +1869,7 @@ bool ml_op_cooling_wants_live_capture(void)
     if(g_cool_ctx.async_slot[0].pending) {return false;}
     if(g_cool_ctx.cooldown_steps > 0) {return false;}
     if(All.NumCurrentTiStep < 1) {return false;}
-    return (g_cool_ctx.live_cap_samples.size() < 512u);
+    return ((int)g_cool_ctx.live_cap_samples.size() < cool_live_cap_per_rank_quota());
 }
 
 bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, int n_active)
@@ -1854,7 +1896,9 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
         } catch(...) {return false;}
     }
     if(!src) {return false;}
-    const int cap_rem = is_audit ? 64 : std::max(0, 512 - (int)g_cool_ctx.live_cap_samples.size());
+    const int rk_quota = cool_live_cap_per_rank_quota();
+    const int audit_quota = std::max(2, std::min(64, (256 + std::max(1, NTask) - 1) / std::max(1, NTask)));
+    const int cap_rem = is_audit ? audit_quota : std::max(0, rk_quota - (int)g_cool_ctx.live_cap_samples.size());
     const int n_take  = std::min(std::min(256, cap_rem), n_active);
     if(n_take <= 0) {return false;}
     const int stride = std::max(1, n_active / n_take);
@@ -3274,34 +3318,51 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
     g_rtchem_ctx.cap_samples.clear();
     if(!p_all) {return;}
 
+    /* Gather bounded sample arrays to Rank 0 ONLY (MPI_Gatherv instead of MPI_Allgatherv). */
     const int ld = (int)loc_raw.size();
-    std::vector<int> rcnt((size_t)n_ranks, 0), rdisp((size_t)n_ranks, 0);
-    MPI_Allgather(&ld, 1, MPI_INT, rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    std::vector<int> rcnt, rdisp;
+    if(ThisTask == 0) {rcnt.assign((size_t)n_ranks, 0); rdisp.assign((size_t)n_ranks, 0);}
+    MPI_Gather(&ld, 1, MPI_INT, ThisTask == 0 ? rcnt.data() : nullptr, 1, MPI_INT, 0, MPI_COMM_WORLD);
     int td = 0;
-    for(int rk = 0; rk < n_ranks; rk++) {rdisp[(size_t)rk] = td; td += rcnt[(size_t)rk];}
+    if(ThisTask == 0) {
+        for(int rk = 0; rk < n_ranks; rk++) {rdisp[(size_t)rk] = td; td += rcnt[(size_t)rk];}
+    }
+    MPI_Bcast(&td, 1, MPI_INT, 0, MPI_COMM_WORLD);
     const int ns = td / ML_RTCHEM_STRIDE;
     if(ns < 32) {return;}
-    std::vector<double> all_s((size_t)td, 0.0);
-    MPI_Allgatherv(loc_raw.empty() ? nullptr : loc_raw.data(), ld, MPI_DOUBLE,
-                   all_s.data(), rcnt.data(), rdisp.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+    std::vector<double> all_s;
+    int g_ok = 1;
+    if(ThisTask == 0) {
+        try {all_s.resize((size_t)td, 0.0);} catch(...) {g_ok = 0;}
+    }
+    MPI_Bcast(&g_ok, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if(!g_ok) {return;}
+    MPI_Gatherv(loc_raw.empty() ? nullptr : loc_raw.data(), ld, MPI_DOUBLE,
+                ThisTask == 0 ? all_s.data() : nullptr,
+                ThisTask == 0 ? rcnt.data() : nullptr,
+                ThisTask == 0 ? rdisp.data() : nullptr, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
-    double xmin[ML_RTCHEM_IN_DIM], xmax[ML_RTCHEM_IN_DIM];
-    for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {xmin[d] = 1.0e30; xmax[d] = -1.0e30;}
-    for(int s = 0; s < ns; s++) {
-        const double *rec = &all_s[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
+    if(ThisTask == 0) {
+        double xmin[ML_RTCHEM_IN_DIM], xmax[ML_RTCHEM_IN_DIM];
+        for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {xmin[d] = 1.0e30; xmax[d] = -1.0e30;}
+        for(int s = 0; s < ns; s++) {
+            const double *rec = &all_s[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
+            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
+                if(rec[d] < xmin[d]) {xmin[d] = rec[d];}
+                if(rec[d] > xmax[d]) {xmax[d] = rec[d];}
+            }
+        }
         for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
-            if(rec[d] < xmin[d]) {xmin[d] = rec[d];}
-            if(rec[d] > xmax[d]) {xmax[d] = rec[d];}
+            g_rtchem_ctx.mid[d]  = 0.5 * (xmin[d] + xmax[d]);
+            g_rtchem_ctx.half[d] = std::max(0.25, 0.5 * (xmax[d] - xmin[d]));
+        }
+        for(int s = 0; s < ns; s++) {
+            double *rec = &all_s[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
+            for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {rec[d] = (rec[d] - g_rtchem_ctx.mid[d]) / g_rtchem_ctx.half[d];}
         }
     }
-    for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
-        g_rtchem_ctx.mid[d]  = 0.5 * (xmin[d] + xmax[d]);
-        g_rtchem_ctx.half[d] = std::max(0.25, 0.5 * (xmax[d] - xmin[d]));
-    }
-    for(int s = 0; s < ns; s++) {
-        double *rec = &all_s[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
-        for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {rec[d] = (rec[d] - g_rtchem_ctx.mid[d]) / g_rtchem_ctx.half[d];}
-    }
+    MPI_Bcast(g_rtchem_ctx.mid,  ML_RTCHEM_IN_DIM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(g_rtchem_ctx.half, ML_RTCHEM_IN_DIM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
     std::vector<double> tr_recs, va_recs;
     int n_tr = 0, n_va = 0;
@@ -3359,25 +3420,38 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
     }
 }
 
+static inline int rtchem_live_cap_per_rank_quota(void)
+{
+    const int nt = (NTask > 0) ? NTask : 1;
+    return std::max(4, std::min(512, (2048 + nt - 1) / nt));
+}
+
+bool ml_op_rtchem_is_published(void)
+{
+    return (g_rtchem_ctx.published != 0);
+}
+
 bool ml_op_rtchem_wants_live_capture(void)
 {
     if(!ml_op_cooling_standalone_enabled()) {return false;}
-    /* When published, capture up to 64 native audit transitions on every 12th step so measured
-     * drift retires the model and resumes async Engine 1 retraining automatically! */
+    /* When published, capture up to a bounded audit quota on every 12th step so measured
+     * drift retires the model and resumes async Engine 1 retraining automatically. */
     if(g_rtchem_ctx.published) {
         return ((All.NumCurrentTiStep % 12) == 0);
     }
     if(g_rtchem_ctx.pending_dag || g_rtchem_ctx.cooldown_steps > 0) {return false;}
-    return (g_rtchem_ctx.cap_samples.size() < 512u);
+    return ((int)g_rtchem_ctx.cap_samples.size() < rtchem_live_cap_per_rank_quota());
 }
 
 bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active)
 {
     g_rtchem_ctx.cap_pending.clear();
     if(!ml_op_rtchem_wants_live_capture() || !h_indices || n_active <= 0) {return false;}
+    const int rk_quota = rtchem_live_cap_per_rank_quota();
+    const int audit_quota = std::max(2, std::min(64, (256 + std::max(1, NTask) - 1) / std::max(1, NTask)));
     const int n_take = g_rtchem_ctx.published
-                     ? std::min(64, n_active)
-                     : std::min(std::min(256, std::max(0, 512 - (int)g_rtchem_ctx.cap_samples.size())), n_active);
+                     ? std::min(audit_quota, n_active)
+                     : std::min(std::min(256, std::max(0, rk_quota - (int)g_rtchem_ctx.cap_samples.size())), n_active);
     if(n_take <= 0) {return false;}
     const int stride = std::max(1, n_active / std::max(1, n_take));
     try {
@@ -3486,19 +3560,28 @@ bool ml_op_rtchem_apply_standalone_host(int *h_indices, int n_active, int *n_ood
         double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
         rtchem_eval_mlp(par.data(), xin, yo);
         if(!std::isfinite(yo[0]) || yo[0] < -0.05 || yo[0] > 1.05) {is_ood[(size_t)k] = 1u; continue;}
-        const double nHII = std::max(0.0, std::min(1.0, yo[0]));
-        CellP[i].HII = (MyFloat)nHII;
-        CellP[i].HI  = (MyFloat)(1.0 - nHII);
 #ifdef RT_CHEM_PHOTOION_HE
-        const double y_fac  = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+        const double y_fac = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+        if(!std::isfinite(yo[1]) || !std::isfinite(yo[2]) ||
+           yo[1] < -0.05 || yo[1] > y_fac + 0.05 ||
+           yo[2] < -0.05 || yo[2] > y_fac + 0.05 ||
+           (yo[1] + yo[2]) > y_fac + 0.08) {
+            is_ood[(size_t)k] = 1u; continue;
+        }
+        const double nHII   = std::max(0.0, std::min(1.0, yo[0]));
         const double nHeII  = std::max(0.0, std::min(y_fac, yo[1]));
         const double nHeIII = std::max(0.0, std::min(y_fac - nHeII, yo[2]));
+        CellP[i].HII   = (MyFloat)nHII;
+        CellP[i].HI    = (MyFloat)(1.0 - nHII);
         CellP[i].HeII  = (MyFloat)nHeII;
         CellP[i].HeIII = (MyFloat)nHeIII;
         CellP[i].HeI   = (MyFloat)std::max(0.0, y_fac - nHeII - nHeIII);
         CellP[i].Ne    = (MyFloat)(nHII + nHeII + 2.0 * nHeIII);
 #else
-        CellP[i].Ne    = (MyFloat)nHII;
+        const double nHII = std::max(0.0, std::min(1.0, yo[0]));
+        CellP[i].HII = (MyFloat)nHII;
+        CellP[i].HI  = (MyFloat)(1.0 - nHII);
+        CellP[i].Ne  = (MyFloat)nHII;
 #endif
         is_ood[(size_t)k] = 0u;
     }

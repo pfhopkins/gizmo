@@ -97,6 +97,7 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
 /* Independent photoionization-only thermochemistry owner (e.g., test/iliev_test1: RT_CHEM_PHOTOION && !COOLING).
  * Trains strictly asynchronously via Engine 1 on live (state1 -> state2) photoionization transitions. */
 void ml_op_rtchem_prepare_standalone_step(int n_active);
+bool ml_op_rtchem_is_published(void);
 bool ml_op_rtchem_apply_standalone_host(int *h_indices, int n_active, int *n_ood_out);
 bool ml_op_rtchem_wants_live_capture(void);
 bool ml_op_rtchem_live_capture_begin(const int *h_indices, int n_active);

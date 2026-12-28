@@ -329,15 +329,17 @@ void rt_update_chemistry(void)
     const int n_active = (int) ActiveParticleList.size();
 #if defined(ML_NEURAL_POTENTIAL) && !defined(COOLING)
     const bool ml_rtchem_on = ml_op_cooling_standalone_enabled();
+    bool ml_rtchem_needs_host = false;
     if(ml_rtchem_on) {
         ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_COOLING);
         ml_op_rtchem_prepare_standalone_step(n_active);
+        ml_rtchem_needs_host = ml_op_rtchem_is_published() || ml_op_rtchem_wants_live_capture();
     }
 #else
-    const bool ml_rtchem_on = false;
+    const bool ml_rtchem_needs_host = false;
 #endif
     const size_t index_bytes = (size_t) n_active * sizeof(int);
-    const bool in_place = (!ml_ss_supp) && (!ml_rtchem_on) && gpu_domain_takes(n_active);
+    const bool in_place = (!ml_ss_supp) && (!ml_rtchem_needs_host) && gpu_domain_takes(n_active);
     bool in_place_done = false;
     if(in_place && gizmo_device_has_room(index_bytes, 0.5))
     {

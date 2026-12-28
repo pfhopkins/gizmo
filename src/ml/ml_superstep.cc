@@ -1007,17 +1007,16 @@ static inline bool ss_pre_cool_capture_needed(void)
 #if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
     return false;
 #endif
-    if(All.ComovingIntegrationOn != 0) {return false;}
     if(g_ss_ctx.window_open || ml_ss_mp_coord::g_cf_open_count > 0 ||
        g_ss_ctx.pending_recovery_unmask_grav || g_ss_ctx.pending_modeb_e2_close ||
        ml_ss_mp_coord::cf_has_pending_bndry_reconcile() ||
        ml_ss_mp_coord::cf_has_any_active_calibration()) {
         return true;
     }
-    /* Step 0 (NumCurrentTiStep == 0, before initial find_timesteps()) has no deep hierarchy yet;
-     * skip scanning all TotN_gas cells (12.2M on m13z0) when no window can open before step 1! */
-    if(All.NumCurrentTiStep <= 0) {return false;}
     if(g_ss_ctx.force_pre_cool_next_step) {return true;}
+    /* Step 0 (before initial find_timesteps()) has no deep hierarchy yet;
+     * skip scanning all TotN_gas cells when no window can open before step 1. */
+    if(All.NumCurrentTiStep <= 0) {return false;}
     /* Skip host CellP scan on backed-off or large all-active GPU steps when no gas window is open;
      * if a gas candidate later requests admission on a skipped step, opening is deferred by 1 step
      * and force_pre_cool_next_step triggers an exact pre-cooling snapshot first. */
@@ -11085,7 +11084,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     double dx = (double)kp[i].Pos[0] - ax0;
                     double dy = (double)kp[i].Pos[1] - ay0;
                     double dz = (double)kp[i].Pos[2] - az0;
-                    NEAREST_XYZ(dx, dy, dz, 1);
+                    NEAREST_XYZ(dx, dy, dz, -1);
                     const double r = sqrt(dx*dx + dy*dy + dz*dz);
                     const int b = (dab[i] >= 0) ? dab[i] : (int)kp[i].TimeBin;
                     if(r <= 1.0) {
@@ -11190,7 +11189,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     double dx = (double)kp[i].Pos[0] - ax0;
                     double dy = (double)kp[i].Pos[1] - ay0;
                     double dz = (double)kp[i].Pos[2] - az0;
-                    NEAREST_XYZ(dx, dy, dz, 1);
+                    NEAREST_XYZ(dx, dy, dz, -1);
                     const double r2 = dx*dx + dy*dy + dz*dz;
                     const int b = (dab[i] >= 0) ? dab[i] : (int)kp[i].TimeBin;
                     if(r2 <= rcut2) {
@@ -12090,7 +12089,6 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 if(ss_find_clashing_cohort_keys_at_admission(
                        MPI_COMM_WORLD, g_ss_ctx.member_indices, g_ss_ctx.member_keys,
                        glob_pk_sorted, clash_mask)) {
-                    int loc_dropped_gas = 0;
                     size_t w = 0u;
                     for(size_t k = 0; k < g_ss_ctx.member_indices.size(); k++) {
                         auto it = std::lower_bound(glob_pk_sorted.begin(), glob_pk_sorted.end(),
@@ -12098,11 +12096,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                         const bool is_clash = (it == glob_pk_sorted.end() ||
                                                ss_key_less_ord(g_ss_ctx.member_keys[k], *it) ||
                                                clash_mask[(size_t)(it - glob_pk_sorted.begin())] != 0u);
-                        if(is_clash) {
-                            const int idx_c = g_ss_ctx.member_indices[k];
-                            if(idx_c >= 0 && idx_c < NumPart && P[idx_c].Type == 0) {loc_dropped_gas = 1;}
-                            continue;
-                        }
+                        if(is_clash) {continue;}
                         if(w != k) {
                             g_ss_ctx.member_indices[w]          = g_ss_ctx.member_indices[k];
                             g_ss_ctx.member_native_bins[w]      = g_ss_ctx.member_native_bins[k];
@@ -12115,10 +12109,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     g_ss_ctx.member_native_bins.resize(w);
                     g_ss_ctx.member_native_dt_steps.resize(w);
                     g_ss_ctx.member_keys.resize(w);
-                    int loc_rem = (int)w, glob_rem = 0, glob_dropped_gas = 0;
+                    int loc_rem = (int)w, glob_rem = 0;
                     MPI_Allreduce(&loc_rem, &glob_rem, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-                    MPI_Allreduce(&loc_dropped_gas, &glob_dropped_gas, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
-                    uniq_ok = (glob_rem >= 32) && !(g_ss_ctx.window_is_modeb != 0 && glob_dropped_gas != 0);
+                    uniq_ok = (glob_rem >= 32);
                 }
             }
         }
@@ -16795,6 +16788,10 @@ void ml_superstep_after_local_rearrange(void)
     if(g_ss_ctx.mode == 0) {return;}
     if(!g_ss_ctx.local_rearr_entered) {
         g_ss_ctx.pre_cool_gen++;
+        if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 &&
+           (g_ss_ctx.stat_windows > 0 || g_ss_ctx.key_index_armed || All.TotNumPart <= 1000000LL)) {
+            ss_refresh_rank_keys_sorted();
+        }
         return;
     }
     g_ss_ctx.local_rearr_entered = false;
