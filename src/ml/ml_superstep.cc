@@ -64,13 +64,16 @@ namespace {
 double ss_lookup_pre_cool_hydro_dtu(int i);
 double ss_lookup_pre_cool_hydro_dtu_raw(int i);
 double ss_lookup_pre_cool_hydro_etot_rate(int i, bool *hit_out = nullptr);
+bool   ss_pre_cool_was_captured_this_step(void);
+void   ss_request_pre_cool_next_step(void);
 bool   ss_refresh_forces_for_cf_reconcile(void);
 bool   ss_reserve_carried_dp_indices(size_t add_count);
 void   ss_record_carried_dp_indices(const std::vector<int> &indices);
-bool   ss_cohort_keys_globally_unique_at_admission(MPI_Comm comm,
-                                                   const std::vector<int> &loc_idx,
-                                                   const std::vector<MlParticleKey> &loc_keys,
-                                                   const std::vector<MlParticleKey> &glob_keys_sorted);
+bool   ss_find_clashing_cohort_keys_at_admission(MPI_Comm comm,
+                                                 const std::vector<int> &loc_idx,
+                                                 const std::vector<MlParticleKey> &loc_keys,
+                                                 const std::vector<MlParticleKey> &glob_keys_sorted,
+                                                 std::vector<uint8_t> &glob_is_clash_out);
 }
 #endif
 #ifdef ML_SUPERSTEP
@@ -502,6 +505,15 @@ struct MlSsLiveCtx
      * when no gas super-step consumer can exist; O(1) gen bump on invalidate, zero hash maps!). */
     std::vector<MlPreCoolSlot> pre_cool_slots;
     uint64_t                   pre_cool_gen = 0ULL;
+    int                        pre_cool_captured_this_step = 0;
+    int                        force_pre_cool_next_step = 0;
+    /* Persistent device scratch for admission key-clash filtering (freed in ml_superstep_finalize). */
+    MlParticleKey             *d_adm_gk  = nullptr;
+    size_t                     d_adm_gk_cap = 0u;
+    int                       *d_adm_li  = nullptr;
+    size_t                     d_adm_li_cap = 0u;
+    int                       *d_adm_dup = nullptr;
+    size_t                     d_adm_dup_cap = 0u;
     /* O2/O3 Zero-Cost Neutrality & Telemetry State (Step 2c):
      * Globally identical 1-step-old timebin histogram from output_log_messages() (0 extra collectives),
      * expected-benefit hierarchy gate, coarse-signature cost-weighted backoff, & first-fire refusal mask. */
@@ -1011,38 +1023,35 @@ static inline bool ss_pre_cool_capture_needed(void)
     /* Step 0 (NumCurrentTiStep == 0, before initial find_timesteps()) has no deep hierarchy yet;
      * skip scanning all TotN_gas cells (12.2M on m13z0) when no window can open before step 1! */
     if(All.NumCurrentTiStep <= 0) {return false;}
-    /* Law 2 HBM3e zero-thrash gate: when backed off with 0 open windows/calibrations, the next
-     * step cannot vote anyway -> skip host scan of CellP[] completely (prevents HBM3e->CPU faults)!
-     * On GPU device-resident runs, also skip scanning millions of coarse-bin CellP[] entries on
-     * full-box steps (>65536 active) when no pocket/calibration is open (deep pockets are <=16384
-     * cells, and ss_lookup_pre_cool_hydro_dtu has a clean physical PdV fallback on first open). */
+    if(g_ss_ctx.force_pre_cool_next_step) {return true;}
+    /* Skip host CellP scan on backed-off or large all-active GPU steps when no gas window is open;
+     * if a gas candidate later requests admission on a skipped step, opening is deferred by 1 step
+     * and force_pre_cool_next_step triggers an exact pre-cooling snapshot first. */
     if(g_ss_ctx.backoff_until_step > (long long)All.NumCurrentTiStep + 1LL) {return false;}
     if(All.TotNumPart > 5000000LL && g_ss_ctx.stat_windows == 0 && g_ss_ctx.backoff_interval >= 8LL) {return false;}
     if(!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
        gizmo_particle_storage_device_reads_in_place() &&
        ActiveParticleList.size() > 65536u) {return false;}
     /* Global occupied-bin span check (0 collectives: All.HighestOccupiedTimeBin &
-     * LowestOccupiedTimeBinGlobal are already globally reduced by GIZMO's native timeline!). */
+     * LowestOccupiedTimeBinGlobal are already globally reduced by GIZMO's native timeline). */
     const int bin_span = (int)All.HighestOccupiedTimeBin - (int)LowestOccupiedTimeBinGlobal;
     if(bin_span < 2) {return false;}
     return true;
 #endif
 }
 
-/* Capture pre-cooling hydro DtInternalEnergy for active gas cells BEFORE cooling_parent_routine()
- * (or disk_betacool_parent_routine()) overwrites/zeroes CellP[i].DtInternalEnergy.
- * Strictly consumer-gated (0 scans, 0 bytes, 0 collectives when idle/refused/shallow-hierarchy!)
- * and backed by a flat 32 B/gas-slot generation-stamped cache (0 hash-map inserts, 0 steady-state
- * MPI_Allreduce calls once sized!). */
+/* Capture pre-cooling hydro DtInternalEnergy for active gas cells before cooling_parent_routine()
+ * overwrites or zeroes CellP[i].DtInternalEnergy. */
 static bool ss_capture_pre_cool_hydro_dtu(bool allow_capture = true)
 {
+    g_ss_ctx.pre_cool_captured_this_step = 0;
     if(!ss_pre_cool_capture_needed()) {
-        g_ss_ctx.pre_cool_gen++; /* P2-1: O(1) gen bump prevents stale entries surviving skipped capture */
+        g_ss_ctx.pre_cool_gen++;
         g_ss_ctx.stat_pre_cool_skips++;
         return true;
     }
+    g_ss_ctx.force_pre_cool_next_step = 0;
     if(!allow_capture) {
-        /* Invalidate previous-step entries in O(1) without touching memory or calling MPI. */
         g_ss_ctx.pre_cool_gen++;
         return true;
     }
@@ -1053,7 +1062,6 @@ static bool ss_capture_pre_cool_hydro_dtu(bool allow_capture = true)
             const size_t new_cap = (size_t)std::max(n_gas_req, std::max(1024, (int)All.MaxPartGas));
             g_ss_ctx.pre_cool_slots.resize(new_cap);
         } catch(...) {
-            /* Fail-closed rank-local invalidation (safe PdV/live fallback, zero asymmetric MPI stop!). */
             g_ss_ctx.pre_cool_slots.clear();
             g_ss_ctx.pre_cool_gen++;
             return true;
@@ -1089,7 +1097,18 @@ static bool ss_capture_pre_cool_hydro_dtu(bool allow_capture = true)
             sl.etot_rate = std::isfinite(etot_rate) ? etot_rate : dtu_raw;
         }
     }
+    g_ss_ctx.pre_cool_captured_this_step = 1;
     return true;
+}
+
+bool ss_pre_cool_was_captured_this_step(void)
+{
+    return (g_ss_ctx.pre_cool_captured_this_step != 0);
+}
+
+void ss_request_pre_cool_next_step(void)
+{
+    g_ss_ctx.force_pre_cool_next_step = 1;
 }
 
 double ss_lookup_pre_cool_hydro_dtu(int i)
@@ -8481,100 +8500,98 @@ static inline void ss_refresh_rank_keys_sorted(void)
 }
 
 namespace {
-/* Monotonic incarnation-safe ML handle sidecar (0 bytes in particle_data/gas_cell_data; 0 cost in Mode 0):
- * Packs (ThisTask << 40) | seq_u64 so EVERY particle (including SINK_WIND_SPAWN jet/wind cells and
- * duplicate-ID ICs) has a globally unique 1-to-1 handle across local rearrange without O(NumPart log NumPart) sorting! */
-static std::vector<uint64_t> g_ml_handles;
-static uint64_t              g_ml_next_handle_seq = 1ULL;
-
-static inline uint64_t ss_alloc_incarnation_handle(void)
+/* Identify every MlParticleKey in glob_keys_sorted that collides either intra-cohort or with any
+ * non-member particle on any rank. Callers exclude only the clashing particles from the candidate
+ * cohort instead of refusing the entire pocket when a subset of particles share IDs.
+ * Reuses persistent device scratch buffers on g_ss_ctx (freed in ml_superstep_finalize). */
+bool ss_find_clashing_cohort_keys_at_admission(MPI_Comm comm,
+                                               const std::vector<int> &loc_idx,
+                                               const std::vector<MlParticleKey> &loc_keys,
+                                               const std::vector<MlParticleKey> &glob_keys_sorted,
+                                               std::vector<uint8_t> &glob_is_clash_out)
 {
-    const uint64_t seq = g_ml_next_handle_seq++;
-    return (static_cast<uint64_t>(static_cast<uint32_t>(ThisTask)) << 40) | (seq & ((1ULL << 40) - 1ULL));
-}
-
-static inline bool ss_ensure_handles_sized(void)
-{
-    if(NumPart <= 0) {return true;}
-    const size_t n_req = (size_t)NumPart;
-    if(g_ml_handles.size() >= n_req) {return true;}
+    const size_t ng = glob_keys_sorted.size();
+    glob_is_clash_out.clear();
+    int prep_loc = 1;
+    std::vector<int> loc_dup;
+    std::vector<int> glob_dup;
     try {
-        const size_t old_sz = g_ml_handles.size();
-        const size_t cap_want = (size_t)std::max<long long>((long long)n_req, (long long)All.MaxPart);
-        if(g_ml_handles.capacity() < cap_want) {g_ml_handles.reserve(cap_want);}
-        g_ml_handles.resize(n_req, 0ULL);
-        for(size_t i = old_sz; i < n_req; i++) {
-            g_ml_handles[i] = ss_alloc_incarnation_handle();
-        }
-    } catch(...) {
-        return false;
-    }
-    return true;
-}
+        loc_dup.assign(ng, 0);
+        glob_dup.assign(ng, 0);
+        glob_is_clash_out.assign(ng, 0u);
+    } catch(...) {prep_loc = 0;}
+    int prep_all = 0;
+    MPI_Allreduce(&prep_loc, &prep_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!prep_all) {return false;}
+    if(ng == 0u) {return true;}
 
-/* Law 1 & Law 2 Zero-Refusal Cohort Identity Certification:
- *  - Lifts SINK_WIND_SPAWN & duplicate-ID compile-flag refusals while still mathematically proving
- *    that every admitted window's downstream MlParticleKey identities (ID, ID_child, ID_gen) are
- *    globally unique across BOTH cohort members and all non-member particles on every rank!
- *  - Eliminates the O(NumPart log NumPart) full-rank key sort (uses O(M_glob) sorted check +
- *    GPU-resident/OpenMP O(NumPart log M_glob) binary search ONLY when a window is opening;
- *    0.00 ms when windows == 0!). */
-bool ss_cohort_keys_globally_unique_at_admission(MPI_Comm comm,
-                                                 const std::vector<int> &loc_idx,
-                                                 const std::vector<MlParticleKey> &loc_keys,
-                                                 const std::vector<MlParticleKey> &glob_keys_sorted)
-{
-    int bad_loc = ss_ensure_handles_sized() ? 0 : 1;
-    if(!bad_loc) {
-        /* 1. Verify global sorted cohort keys are strictly unique (no intra-cohort collision). */
-        for(size_t k = 1u; k < glob_keys_sorted.size(); k++) {
-            if(!ss_key_less_ord(glob_keys_sorted[k - 1u], glob_keys_sorted[k])) {
-                bad_loc = 1;
-                break;
-            }
+    /* 1. Mark intra-cohort duplicate keys (both copies of any equal adjacent pair). */
+    for(size_t k = 1u; k < ng; k++) {
+        if(!ss_key_less_ord(glob_keys_sorted[k - 1u], glob_keys_sorted[k])) {
+            loc_dup[k - 1u] = 1;
+            loc_dup[k]      = 1;
         }
     }
-    if(!bad_loc) {
-        /* 2. Verify local cohort slots have valid incarnation handles and matching MlParticleKeys. */
-        if(loc_keys.size() != loc_idx.size()) {
-            bad_loc = 1;
-        } else {
-            for(size_t k = 0; k < loc_idx.size(); k++) {
-                const int i = loc_idx[k];
-                if(i < 0 || i >= NumPart || (size_t)i >= g_ml_handles.size() || g_ml_handles[(size_t)i] == 0ULL) {
-                    bad_loc = 1;
-                    break;
-                }
+
+    /* 2. Verify local slots match loc_keys; mark any mismatching key as clashing. */
+    if(loc_keys.size() != loc_idx.size()) {
+        std::fill(loc_dup.begin(), loc_dup.end(), 1);
+    } else {
+        for(size_t k = 0; k < loc_idx.size(); k++) {
+            const int i = loc_idx[k];
+            bool ok = (i >= 0 && i < NumPart);
+            if(ok) {
                 const MlParticleKey ki = make_particle_key(i);
-                if(ki.id != loc_keys[k].id || ki.id_child != loc_keys[k].id_child || ki.id_gen != loc_keys[k].id_gen) {
-                    bad_loc = 1;
-                    break;
+                ok = (ki.id == loc_keys[k].id && ki.id_child == loc_keys[k].id_child && ki.id_gen == loc_keys[k].id_gen);
+            }
+            if(!ok) {
+                auto it = std::lower_bound(glob_keys_sorted.begin(), glob_keys_sorted.end(), loc_keys[k], ss_key_less_ord);
+                if(it != glob_keys_sorted.end() && !ss_key_less_ord(loc_keys[k], *it)) {
+                    loc_dup[(size_t)(it - glob_keys_sorted.begin())] = 1;
                 }
             }
         }
     }
-    if(!bad_loc && !glob_keys_sorted.empty() && NumPart > 0) {
-        /* 3. Verify NO non-member local particle shares an MlParticleKey with any cohort member
-         *    (prevents silent k2p[key] collision during remapping/membership/recovery!). */
+
+    /* 3. Mark any cohort key that also appears on a non-member local particle. */
+    if(NumPart > 0) {
         std::vector<int> loc_idx_sorted = loc_idx;
         std::sort(loc_idx_sorted.begin(), loc_idx_sorted.end());
-        const size_t ng = glob_keys_sorted.size();
         const size_t nl = loc_idx_sorted.size();
         const bool use_gpu_chk =
             (!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
              gizmo_particle_storage_device_reads_in_place() && NumPart >= 8192);
         bool gpu_checked = false;
         if(use_gpu_chk) {
-            MlParticleKey *d_gk = (MlParticleKey *)gizmo_gpu_alloc_device(ng * sizeof(MlParticleKey), "ml_ss_adm_gk");
-            int *d_li = (nl > 0) ? (int *)gizmo_gpu_alloc_device(nl * sizeof(int), "ml_ss_adm_li") : nullptr;
-            if(d_gk && (nl == 0 || d_li)) {
+            if(ng > g_ss_ctx.d_adm_gk_cap) {
+                if(g_ss_ctx.d_adm_gk)  {gizmo_gpu_free_device(g_ss_ctx.d_adm_gk);  g_ss_ctx.d_adm_gk  = nullptr;}
+                if(g_ss_ctx.d_adm_dup) {gizmo_gpu_free_device(g_ss_ctx.d_adm_dup); g_ss_ctx.d_adm_dup = nullptr;}
+                const size_t n_alloc = std::max<size_t>(ng, 4096u);
+                g_ss_ctx.d_adm_gk  = (MlParticleKey *)gizmo_gpu_alloc_device(n_alloc * sizeof(MlParticleKey), "ml_ss_adm_gk");
+                g_ss_ctx.d_adm_dup = (int *)gizmo_gpu_alloc_device(n_alloc * sizeof(int), "ml_ss_adm_dup");
+                g_ss_ctx.d_adm_gk_cap  = (g_ss_ctx.d_adm_gk && g_ss_ctx.d_adm_dup) ? n_alloc : 0u;
+                g_ss_ctx.d_adm_dup_cap = g_ss_ctx.d_adm_gk_cap;
+            }
+            if(nl > g_ss_ctx.d_adm_li_cap) {
+                if(g_ss_ctx.d_adm_li) {gizmo_gpu_free_device(g_ss_ctx.d_adm_li); g_ss_ctx.d_adm_li = nullptr;}
+                const size_t n_alloc = std::max<size_t>(nl, 4096u);
+                g_ss_ctx.d_adm_li = (int *)gizmo_gpu_alloc_device(n_alloc * sizeof(int), "ml_ss_adm_li");
+                g_ss_ctx.d_adm_li_cap = g_ss_ctx.d_adm_li ? n_alloc : 0u;
+            }
+            if(g_ss_ctx.d_adm_gk && g_ss_ctx.d_adm_dup && (nl == 0u || g_ss_ctx.d_adm_li)) {
                 try {
                     GIZMO_GPU_ENSURE_ALL_FRESH();
                     const Kokkos::DefaultExecutionSpace ex{};
+                    MlParticleKey *d_gk = g_ss_ctx.d_adm_gk;
+                    int *d_li           = g_ss_ctx.d_adm_li;
+                    int *d_dup          = g_ss_ctx.d_adm_dup;
                     Kokkos::deep_copy(ex,
                         Kokkos::View<MlParticleKey*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_gk, ng),
                         Kokkos::View<const MlParticleKey*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(glob_keys_sorted.data(), ng));
-                    if(nl > 0) {
+                    Kokkos::deep_copy(ex,
+                        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_dup, ng),
+                        Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_dup.data(), ng));
+                    if(nl > 0u) {
                         Kokkos::deep_copy(ex,
                             Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_li, nl),
                             Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_idx_sorted.data(), nl));
@@ -8583,11 +8600,8 @@ bool ss_cohort_keys_globally_unique_at_admission(MPI_Comm comm,
                     const int n_p = NumPart;
                     const int n_g = (int)ng;
                     const int n_l = (int)nl;
-                    int dup_found = 0;
-                    Kokkos::parallel_reduce("ml_ss_adm_key_chk_gpu", Kokkos::RangePolicy<>(ex, 0, n_p),
-                        KOKKOS_LAMBDA(const int i, int &dup) {
-                            if(dup) {return;}
-                            /* Skip if i is in local cohort (binary search on sorted loc_idx). */
+                    Kokkos::parallel_for("ml_ss_adm_key_chk_gpu", Kokkos::RangePolicy<>(ex, 0, n_p),
+                        KOKKOS_LAMBDA(const int i) {
                             int lo = 0, hi = n_l;
                             while(lo < hi) {
                                 const int mid = lo + ((hi - lo) >> 1);
@@ -8606,38 +8620,48 @@ bool ss_cohort_keys_globally_unique_at_admission(MPI_Comm comm,
                                 if(less) {glo = mid + 1;} else {ghi = mid;}
                             }
                             if(glo < n_g && d_gk[glo].id == kid && d_gk[glo].id_child == kch && d_gk[glo].id_gen == kgn) {
-                                dup = 1;
+                                d_dup[glo] = 1;
                             }
-                        }, Kokkos::BOr<int>(dup_found));
+                        });
+                    Kokkos::deep_copy(ex,
+                        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(loc_dup.data(), ng),
+                        Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_dup, ng));
                     ex.fence("ml_ss_adm_key_chk_gpu");
-                    if(dup_found) {bad_loc = 1;}
                     gpu_checked = true;
                 } catch(...) {
                     gpu_checked = false;
                 }
             }
-            if(d_gk) {gizmo_gpu_free_device(d_gk);}
-            if(d_li) {gizmo_gpu_free_device(d_li);}
         }
         if(!gpu_checked) {
-            int dup_found = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:dup_found) if(NumPart >= 4096)
+#pragma omp parallel for schedule(static) if(NumPart >= 4096)
 #endif
             for(int i = 0; i < NumPart; i++) {
-                if(dup_found) {continue;}
                 if(std::binary_search(loc_idx_sorted.begin(), loc_idx_sorted.end(), i)) {continue;}
                 const MlParticleKey ki = make_particle_key(i);
-                if(std::binary_search(glob_keys_sorted.begin(), glob_keys_sorted.end(), ki, ss_key_less_ord)) {
-                    dup_found = 1;
+                auto it = std::lower_bound(glob_keys_sorted.begin(), glob_keys_sorted.end(), ki, ss_key_less_ord);
+                if(it != glob_keys_sorted.end() && !ss_key_less_ord(ki, *it)) {
+                    const size_t pos = (size_t)(it - glob_keys_sorted.begin());
+                    loc_dup[pos] = 1;
                 }
             }
-            if(dup_found) {bad_loc = 1;}
         }
     }
-    int bad_any = 0;
-    MPI_Allreduce(&bad_loc, &bad_any, 1, MPI_INT, MPI_LOR, comm);
-    return (bad_any == 0);
+
+    /* Propagate any match across equal adjacent entries in glob_keys_sorted before reduction. */
+    for(size_t k = 1u; k < ng; k++) {
+        if(!ss_key_less_ord(glob_keys_sorted[k - 1u], glob_keys_sorted[k])) {
+            const int v = (loc_dup[k - 1u] | loc_dup[k]);
+            loc_dup[k - 1u] = v;
+            loc_dup[k]      = v;
+        }
+    }
+    MPI_Allreduce(loc_dup.data(), glob_dup.data(), (int)ng, MPI_INT, MPI_LOR, comm);
+    for(size_t k = 0; k < ng; k++) {
+        glob_is_clash_out[k] = (glob_dup[k] != 0) ? 1u : 0u;
+    }
+    return true;
 }
 } /* anonymous namespace */
 
@@ -11111,21 +11135,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             const int *dab = d_act_bin_tmp;
             const int n_p = NumPart;
             const double ax0 = anc_pos[0], ay0 = anc_pos[1], az0 = anc_pos[2];
-#ifdef BOX_PERIODIC
-            const double bX = (double)boxSize_X, bY = (double)boxSize_Y, bZ = (double)boxSize_Z;
-            const double hX = (double)boxHalf_X, hY = (double)boxHalf_Y, hZ = (double)boxHalf_Z;
-#endif
             Kokkos::parallel_reduce("ml_ss_prim_gap_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
                 KOKKOS_LAMBDA(const int i, int &c0, int &c1, int &c2, int &c3, int &c4, int &c5,
                                            int &mt1, int &mt4, double &rm1) {
                     double dx = (double)kp[i].Pos[0] - ax0;
                     double dy = (double)kp[i].Pos[1] - ay0;
                     double dz = (double)kp[i].Pos[2] - az0;
-#ifdef BOX_PERIODIC
-                    if(dx >  hX) dx -= bX; else if(dx < -hX) dx += bX;
-                    if(dy >  hY) dy -= bY; else if(dy < -hY) dy += bY;
-                    if(dz >  hZ) dz -= bZ; else if(dz < -hZ) dz += bZ;
-#endif
+                    NEAREST_XYZ(dx, dy, dz, 1);
                     const double r = sqrt(dx*dx + dy*dy + dz*dz);
                     const int b = (dab[i] >= 0) ? dab[i] : (int)kp[i].TimeBin;
                     if(r <= 1.0) {
@@ -11223,10 +11239,6 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             const double ax0 = anc_pos[0], ay0 = anc_pos[1], az0 = anc_pos[2];
             const double rcut2 = R_CUT * R_CUT;
             const int clean_gap_i = has_clean_gap ? 1 : 0;
-#ifdef BOX_PERIODIC
-            const double bX = (double)boxSize_X, bY = (double)boxSize_Y, bZ = (double)boxSize_Z;
-            const double hX = (double)boxHalf_X, hY = (double)boxHalf_Y, hZ = (double)boxHalf_Z;
-#endif
             Kokkos::parallel_reduce("ml_ss_prim_com_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
                 KOKKOS_LAMBDA(const int i, double &m0, double &m1, double &m2, double &m3,
                                            double &m4, double &m5, double &m6, double &m7, double &m8, double &m9,
@@ -11234,11 +11246,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     double dx = (double)kp[i].Pos[0] - ax0;
                     double dy = (double)kp[i].Pos[1] - ay0;
                     double dz = (double)kp[i].Pos[2] - az0;
-#ifdef BOX_PERIODIC
-                    if(dx >  hX) dx -= bX; else if(dx < -hX) dx += bX;
-                    if(dy >  hY) dy -= bY; else if(dy < -hY) dy += bY;
-                    if(dz >  hZ) dz -= bZ; else if(dz < -hZ) dz += bZ;
-#endif
+                    NEAREST_XYZ(dx, dy, dz, 1);
                     const double r2 = dx*dx + dy*dy + dz*dz;
                     const int b = (dab[i] >= 0) ? dab[i] : (int)kp[i].TimeBin;
                     if(r2 <= rcut2) {
@@ -12134,8 +12142,40 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 MPI_Allgatherv(g_ss_ctx.member_keys.data(), n_loc_pk * (int)sizeof(MlParticleKey), MPI_BYTE,
                                glob_pk_sorted.data(), bcnt.data(), bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
                 std::sort(glob_pk_sorted.begin(), glob_pk_sorted.end(), ss_key_less_ord);
-                uniq_ok = ss_cohort_keys_globally_unique_at_admission(
-                    MPI_COMM_WORLD, g_ss_ctx.member_indices, g_ss_ctx.member_keys, glob_pk_sorted);
+                std::vector<uint8_t> clash_mask;
+                if(ss_find_clashing_cohort_keys_at_admission(
+                       MPI_COMM_WORLD, g_ss_ctx.member_indices, g_ss_ctx.member_keys,
+                       glob_pk_sorted, clash_mask)) {
+                    int loc_dropped_gas = 0;
+                    size_t w = 0u;
+                    for(size_t k = 0; k < g_ss_ctx.member_indices.size(); k++) {
+                        auto it = std::lower_bound(glob_pk_sorted.begin(), glob_pk_sorted.end(),
+                                                   g_ss_ctx.member_keys[k], ss_key_less_ord);
+                        const bool is_clash = (it == glob_pk_sorted.end() ||
+                                               ss_key_less_ord(g_ss_ctx.member_keys[k], *it) ||
+                                               clash_mask[(size_t)(it - glob_pk_sorted.begin())] != 0u);
+                        if(is_clash) {
+                            const int idx_c = g_ss_ctx.member_indices[k];
+                            if(idx_c >= 0 && idx_c < NumPart && P[idx_c].Type == 0) {loc_dropped_gas = 1;}
+                            continue;
+                        }
+                        if(w != k) {
+                            g_ss_ctx.member_indices[w]          = g_ss_ctx.member_indices[k];
+                            g_ss_ctx.member_native_bins[w]      = g_ss_ctx.member_native_bins[k];
+                            g_ss_ctx.member_native_dt_steps[w]  = g_ss_ctx.member_native_dt_steps[k];
+                            g_ss_ctx.member_keys[w]             = g_ss_ctx.member_keys[k];
+                        }
+                        w++;
+                    }
+                    g_ss_ctx.member_indices.resize(w);
+                    g_ss_ctx.member_native_bins.resize(w);
+                    g_ss_ctx.member_native_dt_steps.resize(w);
+                    g_ss_ctx.member_keys.resize(w);
+                    int loc_rem = (int)w, glob_rem = 0, glob_dropped_gas = 0;
+                    MPI_Allreduce(&loc_rem, &glob_rem, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+                    MPI_Allreduce(&loc_dropped_gas, &glob_dropped_gas, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+                    uniq_ok = (glob_rem >= 32) && !(g_ss_ctx.window_is_modeb != 0 && glob_dropped_gas != 0);
+                }
             }
         }
         if(!uniq_ok) {
@@ -12148,15 +12188,25 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
     }
 
-    /* Derive candidate gas state collectively from the EXACT resolved member cohort BEFORE
-     * training, shadow verification, and proposal (P0-5!), and clear cleanly on every rejection!
-     * Fixed-potential primary path (pot_kind != 0) is strictly collisionless; live-gravity gas
-     * cohorts must satisfy full Stage 4.1 admission (incl. COOLING_SOLVE_IN_HOST_LIBRARY / RT). */
     int loc_cand_gas = 0, glob_cand_gas = 0;
     for(int i : g_ss_ctx.member_indices) {
         if(i >= 0 && i < NumPart && P[i].Type == 0 && P[i].Mass > 0.0) {loc_cand_gas = 1; break;}
     }
     MPI_Allreduce(&loc_cand_gas, &glob_cand_gas, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(glob_cand_gas != 0) {
+        int loc_pc = g_ss_ctx.pre_cool_captured_this_step ? 1 : 0, glob_pc = 0;
+        MPI_Allreduce(&loc_pc, &glob_pc, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!glob_pc) {
+            /* Delay gas window opening by 1 step so the next step captures exact pre-cooling
+             * hydro heating rates (including shock/viscous heating) before admission. */
+            g_ss_ctx.force_pre_cool_next_step = 1;
+            g_ss_ctx.member_indices.clear();
+            g_ss_ctx.member_native_bins.clear();
+            g_ss_ctx.member_native_dt_steps.clear();
+            g_ss_ctx.member_keys.clear();
+            return;
+        }
+    }
     {
         ml_ss_mp::Stage41ConfigFlags cand_s41 = ml_ss_mp::stage41_compile_flags();
         ml_ss_mp::Stage41ConfigFlags cand_coll = cand_s41;
@@ -16215,10 +16265,9 @@ static bool ml_ss_remap_cooling_suppression_collective(MPI_Comm comm,
 void ml_superstep_after_domain_decomp(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    /* O(1) generation bump invalidates migrated pre-cooling slots with zero heap churn!
-     * Also clear monotonic handle sidecar (all open windows drained before decomp). */
+    /* O(1) generation bump invalidates migrated pre-cooling slots with zero heap churn. */
     g_ss_ctx.pre_cool_gen++;
-    g_ml_handles.clear();
+    g_ss_ctx.pre_cool_captured_this_step = 0;
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         try {ss_presize_act_bin_scratch();} catch(...) {}
     }
@@ -16732,56 +16781,6 @@ void ml_superstep_note_rearrange_overflow(void)
 #endif
 }
 
-void ml_superstep_on_rearrange_swap(int a, int b)
-{
-#ifndef GIZMO_ML_STANDALONE_TEST
-    if(g_ml_handles.empty() || a < 0 || b < 0) {return;}
-    const size_t ua = (size_t)a, ub = (size_t)b;
-    if(ua < g_ml_handles.size() && ub < g_ml_handles.size()) {
-        std::swap(g_ml_handles[ua], g_ml_handles[ub]);
-    }
-#else
-    (void)a; (void)b;
-#endif
-}
-
-void ml_superstep_on_rearrange_move(int dst, int src)
-{
-#ifndef GIZMO_ML_STANDALONE_TEST
-    if(g_ml_handles.empty() || dst < 0 || src < 0) {return;}
-    const size_t ud = (size_t)dst, us = (size_t)src;
-    if(ud < g_ml_handles.size() && us < g_ml_handles.size()) {
-        g_ml_handles[ud] = g_ml_handles[us];
-        g_ml_handles[us] = 0ULL;
-    }
-#else
-    (void)dst; (void)src;
-#endif
-}
-
-void ml_superstep_on_rearrange_resize(int new_numpart)
-{
-#ifndef GIZMO_ML_STANDALONE_TEST
-    if(g_ml_handles.empty()) {return;}
-    const size_t n_new = (size_t)std::max(0, new_numpart);
-    if(n_new < g_ml_handles.size()) {
-        g_ml_handles.resize(n_new);
-    } else if(n_new > g_ml_handles.size()) {
-        try {
-            const size_t old_sz = g_ml_handles.size();
-            g_ml_handles.resize(n_new, 0ULL);
-            for(size_t i = old_sz; i < n_new; i++) {
-                g_ml_handles[i] = ss_alloc_incarnation_handle();
-            }
-        } catch(...) {
-            g_ml_handles.clear();
-        }
-    }
-#else
-    (void)new_numpart;
-#endif
-}
-
 void ml_superstep_before_local_rearrange(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -17245,7 +17244,9 @@ void ml_superstep_finalize(void)
         g_ss_ctx.modeb_mask_armed_idx.clear();
     }
     g_ss_ctx.fg_exec_ptr.reset();
-    g_ml_handles.clear();
+    if(g_ss_ctx.d_adm_gk)  {gizmo_gpu_free_device(g_ss_ctx.d_adm_gk);  g_ss_ctx.d_adm_gk  = nullptr; g_ss_ctx.d_adm_gk_cap  = 0u;}
+    if(g_ss_ctx.d_adm_li)  {gizmo_gpu_free_device(g_ss_ctx.d_adm_li);  g_ss_ctx.d_adm_li  = nullptr; g_ss_ctx.d_adm_li_cap  = 0u;}
+    if(g_ss_ctx.d_adm_dup) {gizmo_gpu_free_device(g_ss_ctx.d_adm_dup); g_ss_ctx.d_adm_dup = nullptr; g_ss_ctx.d_adm_dup_cap = 0u;}
 #else
     ml_op_core_flow_finalize();
     ml_op_orbital_disk_finalize();
