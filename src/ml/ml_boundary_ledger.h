@@ -19,9 +19,35 @@ constexpr size_t ML_BOUNDARY_MAX_LINEAGE_KEYS = 64;
 /* Caller names accepted integration boundaries in one ordered integer clock. */
 using Tick = uint64_t;
 
+struct Instant {
+    Tick tick = 0;
+    /* An ordinal on the native dependency chain, scoped to this transaction. */
+    uint32_t phase = 0;
+
+    KOKKOS_INLINE_FUNCTION bool operator<(const Instant &other) const
+    {
+        return tick < other.tick || (tick == other.tick && phase < other.phase);
+    }
+
+    KOKKOS_INLINE_FUNCTION bool operator==(const Instant &other) const
+    {
+        return tick == other.tick && phase == other.phase;
+    }
+};
+
 struct Interval {
     Tick begin = 0;
     Tick end = 0;
+    uint32_t begin_phase = 0;
+    uint32_t end_phase = 0;
+
+    KOKKOS_INLINE_FUNCTION Instant opening() const {return {begin, begin_phase};}
+    KOKKOS_INLINE_FUNCTION Instant closing() const {return {end, end_phase};}
+
+    KOKKOS_INLINE_FUNCTION bool operator==(const Interval &other) const
+    {
+        return opening() == other.opening() && closing() == other.closing();
+    }
 };
 
 struct Window {
@@ -71,12 +97,18 @@ struct Storage {
 
 enum class Prefix : uint8_t { Included, Excluded, Recompute };
 
-/* Point event at tick == end belongs to the next interval (start-inclusive, end-exclusive). */
-KOKKOS_INLINE_FUNCTION Prefix classify_prefix(Interval ticks, Tick end)
+/* A point at the cutoff belongs to the next interval. A native phase can split one tick. */
+KOKKOS_INLINE_FUNCTION Prefix classify_prefix(Interval ticks, Instant cutoff)
 {
-    if(ticks.begin > ticks.end) {return Prefix::Recompute;}
-    if(ticks.begin >= end) {return Prefix::Excluded;}
-    return ticks.end <= end ? Prefix::Included : Prefix::Recompute;
+    const Instant start = ticks.opening(), end = ticks.closing();
+    if(end < start) {return Prefix::Recompute;}
+    if(!(start < cutoff)) {return Prefix::Excluded;}
+    return cutoff < end ? Prefix::Recompute : Prefix::Included;
+}
+
+KOKKOS_INLINE_FUNCTION Prefix classify_prefix(Interval ticks, Tick cutoff)
+{
+    return classify_prefix(ticks, Instant{cutoff, 0});
 }
 
 /* Retagged merge requires the adapter's verified pre-mutation survivor key.
@@ -121,7 +153,7 @@ KOKKOS_INLINE_FUNCTION bool same_contribution(const Contribution &a, const Contr
 /* Compare the receipt metadata of two deliveries with the same contribution identity. */
 KOKKOS_INLINE_FUNCTION bool same_receipt(const Entry &a, const Entry &b)
 {
-    return a.ticks.begin == b.ticks.begin && a.ticks.end == b.ticks.end &&
+    return a.ticks == b.ticks &&
            a.kind == b.kind && a.local == b.local && a.mechanism == b.mechanism &&
            detail::same_key(a.interior, b.interior) && detail::same_key(a.exterior, b.exterior);
 }
@@ -161,8 +193,8 @@ public:
     bool begin(Window window, const Channel *channels, size_t width, Storage storage);
     /* Exchange/membership vectors are signed positive towards the interior;
      * source vectors are signed positive for a gain on their named side.
-     * Kind::Face supports both interval exchanges (begin < end) and point-in-time
-     * applied kicks / harvested j-side deposits (begin == end in [win.begin, win.end)). */
+     * Kind::Face supports both interval exchanges and point-in-time applied kicks or
+     * harvested j-side deposits. Point equality and containment include native phases. */
     bool append(Window window, const Entry &entry, const double *values, size_t count);
     using ValidateLocal = bool (*)(const Entry &, const double *, size_t, void *) noexcept;
     bool prepare(Window window, ValidateLocal validate, void *context);

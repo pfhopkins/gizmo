@@ -12,15 +12,10 @@
 namespace ml_boundary {
 namespace {
 
-bool same_interval(Interval a, Interval b)
-{
-    return a.begin == b.begin && a.end == b.end;
-}
-
 bool same_window(Window a, Window b)
 {
     return a.region == b.region && a.transaction == b.transaction &&
-           a.topology == b.topology && a.schema == b.schema && same_interval(a.ticks, b.ticks);
+           a.topology == b.topology && a.schema == b.schema && a.ticks == b.ticks;
 }
 
 bool same_phase(TopologyPhase left, TopologyPhase right)
@@ -58,12 +53,12 @@ bool collect_fences(const MlParticleKey *keys, size_t count, FindFenceFn find_fe
 
 bool valid_entry(const Window &window, const Entry &entry)
 {
-    if(entry.ticks.begin < window.ticks.begin || entry.ticks.begin >= window.ticks.end ||
-       entry.ticks.end > window.ticks.end || entry.ticks.begin > entry.ticks.end ||
-       !detail::valid_locality(entry.kind, entry.local)) {
+    const Instant start = entry.ticks.opening(), end = entry.ticks.closing();
+    if(start < window.ticks.opening() || !(start < window.ticks.closing()) ||
+       window.ticks.closing() < end || end < start || !detail::valid_locality(entry.kind, entry.local)) {
         return false;
     }
-    const bool point = entry.ticks.begin == entry.ticks.end;
+    const bool point = start == end;
     switch(entry.kind) {
     case Kind::Face:
         /* Allows both interval transfers (begin < end) and point-in-time applied kicks /
@@ -142,7 +137,7 @@ bool Ledger::begin(Window window, const Channel *channels, size_t width, Storage
 {
     constexpr size_t limit = std::numeric_limits<size_t>::max();
     if(phase_ != Phase::Closed || window.region < 0 || window.schema == 0 ||
-       window.ticks.begin >= window.ticks.end || window.transaction <= window_.transaction ||
+       !(window.ticks.opening() < window.ticks.closing()) || window.transaction <= window_.transaction ||
        (window_.region >= 0 && window_.region != window.region) ||
        width == 0 || width > limit / sizeof(double) ||
        storage.record_capacity > limit / sizeof(Entry) ||
@@ -433,7 +428,11 @@ bool self_test_all(MPI_Comm comm)
     /* 2. Prefix classification for point events & intervals. */
     if(classify_prefix({12ULL, 12ULL}, 12ULL) != Prefix::Excluded ||
        classify_prefix({12ULL, 12ULL}, 13ULL) != Prefix::Included ||
-       classify_prefix({10ULL, 14ULL}, 12ULL) != Prefix::Recompute) {ok = 0;}
+       classify_prefix({10ULL, 14ULL}, 12ULL) != Prefix::Recompute ||
+       classify_prefix({12ULL, 12ULL, 1, 1}, Instant{12ULL, 1}) != Prefix::Excluded ||
+       classify_prefix({12ULL, 12ULL, 1, 1}, Instant{12ULL, 2}) != Prefix::Included ||
+       classify_prefix({12ULL, 12ULL, 1, 3}, Instant{12ULL, 2}) != Prefix::Recompute ||
+       classify_prefix({12ULL, 12ULL, 3, 1}, Instant{12ULL, 4}) != Prefix::Recompute) {ok = 0;}
 
     /* 3. Fail-closed 64-key lineage cap (never truncate). */
     std::vector<MlParticleKey> too_many(ML_BOUNDARY_MAX_LINEAGE_KEYS + 1);
