@@ -95,6 +95,18 @@ static bool              g_stream_inited = false;
 static bool              g_train_space_dedicated = false;
 static MlBgStreamHolder  g_bg_stream;
 static ExecSpace        *g_train_space = nullptr;
+static std::atomic<uint64_t>  g_bg_stream_launch_gen{0ULL};
+static std::atomic<uint64_t>  g_bg_stream_idle_gen{0ULL};
+static std::atomic<long long> g_stat_bg_stream_queries{0LL};
+
+/* Single launch accessor: bumps atomic launch generation BEFORE any async work/copy/event is
+ * enqueued onto the background stream so ml_engine_bg_stream_is_busy() costs 0 cudaStreamQuery
+ * calls whenever the background stream is idle (O1 fix, race-free acquire/release). */
+static inline ExecSpace &ml_bg_space_for_launch(void)
+{
+    g_bg_stream_launch_gen.fetch_add(1ULL, std::memory_order_release);
+    return *g_train_space;
+}
 static bool              g_bg_stream_quarantined = false;
 static int               g_bg_quarantine_gslot = -1;
 static int               g_bg_quarantine_stage = -1;
@@ -428,14 +440,15 @@ void ml_engine_init(void)
         h_leg_arch(0) = la;
     }
     if(g_train_space) {
-        Kokkos::deep_copy(*g_train_space, g_dev_models, h_models);
-        Kokkos::deep_copy(*g_train_space, g_dev_published, h_pub);
-        Kokkos::deep_copy(*g_train_space, g_dev_leg_arch, h_leg_arch);
-        Kokkos::deep_copy(*g_train_space, g_dev_adam_m, 0.0);
-        Kokkos::deep_copy(*g_train_space, g_dev_adam_v, 0.0);
-        Kokkos::deep_copy(*g_train_space, g_dev_adam_t, 0);
-        Kokkos::deep_copy(*g_train_space, g_dev_holdout, g_host_holdout);
-        g_train_space->fence(); /* fences only secondary stream, never primary! */
+        ExecSpace &bg = ml_bg_space_for_launch();
+        Kokkos::deep_copy(bg, g_dev_models, h_models);
+        Kokkos::deep_copy(bg, g_dev_published, h_pub);
+        Kokkos::deep_copy(bg, g_dev_leg_arch, h_leg_arch);
+        Kokkos::deep_copy(bg, g_dev_adam_m, 0.0);
+        Kokkos::deep_copy(bg, g_dev_adam_v, 0.0);
+        Kokkos::deep_copy(bg, g_dev_adam_t, 0);
+        Kokkos::deep_copy(bg, g_dev_holdout, g_host_holdout);
+        bg.fence(); /* fences only secondary stream, never primary! */
     } else {
         Kokkos::deep_copy(g_dev_models, h_models);
         Kokkos::deep_copy(g_dev_published, h_pub);
@@ -514,6 +527,8 @@ void ml_engine_release_device_pools(void)
         g_bg_quarantine_gslot = -1;
         g_bg_quarantine_stage = -1;
         g_dag_has_work = 0;
+        g_bg_stream_launch_gen.store(0ULL, std::memory_order_release);
+        g_bg_stream_idle_gen.store(0ULL, std::memory_order_release);
     }
 
     if(g_inited) {
@@ -541,7 +556,21 @@ extern "C" int ml_engine_bg_stream_is_busy(void)
 {
     if(g_bg_stream_quarantined) {return 1;}
     if(!g_stream_inited || !g_train_space) {return 0;}
-    return g_bg_stream.query_is_idle() ? 0 : 1;
+    const uint64_t gen = g_bg_stream_launch_gen.load(std::memory_order_acquire);
+    if(gen == g_bg_stream_idle_gen.load(std::memory_order_acquire)) {return 0;}
+    g_stat_bg_stream_queries.fetch_add(1LL, std::memory_order_relaxed);
+    if(g_bg_stream.query_is_idle()) {
+        uint64_t prev = g_bg_stream_idle_gen.load(std::memory_order_relaxed);
+        while(prev < gen && !g_bg_stream_idle_gen.compare_exchange_weak(
+                  prev, gen, std::memory_order_release, std::memory_order_relaxed)) {}
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" long long ml_engine_bg_stream_query_count(void)
+{
+    return g_stat_bg_stream_queries.load(std::memory_order_relaxed);
 }
 
 namespace { void ml_dag_print_op_summary_rank0(void); }
@@ -920,9 +949,10 @@ bool ml_engine_poll_and_publish(void)
         auto sub_pub  = Kokkos::subview(g_dev_published, slot);
         auto sub_host = Kokkos::subview(g_host_models_mirror, slot);
         if(g_train_space) {
-            Kokkos::deep_copy(*g_train_space, sub_pub, sub_dev);
-            Kokkos::deep_copy(*g_train_space, sub_host, sub_dev);
-            g_train_space->fence(); /* fences only the already-complete training stream, never primary! */
+            ExecSpace &bg = ml_bg_space_for_launch();
+            Kokkos::deep_copy(bg, sub_pub, sub_dev);
+            Kokkos::deep_copy(bg, sub_host, sub_dev);
+            bg.fence(); /* fences only the already-complete training stream, never primary! */
         } else {
             Kokkos::deep_copy(sub_pub, sub_dev);
             Kokkos::deep_copy(sub_host, sub_dev);
@@ -1052,7 +1082,7 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
     if(keep_adam && g_cand_opt_kind[slot_id] != opt_kind) {keep_adam = false;}
 
     /* Record start event BEFORE H2D sample upload so elapsed_seconds covers full GPU job (Codex P1-3). */
-    g_start_event_recorded = (g_start_event_created && g_train_start_event.record(*g_train_space) == 0);
+    g_start_event_recorded = (g_start_event_created && g_train_start_event.record(ml_bg_space_for_launch()) == 0);
 
     /* Async H2D copy of immutable samples into persistent device ring
      * (skipped when continuing the exact same chunked idle task already resident on device!). */
@@ -1362,13 +1392,14 @@ bool ml_engine_load_state(FILE *fd)
     }
     for(const auto &kv : pots) {g_host_models_mirror(kv.first) = kv.second;}
     if(g_train_space) {
-        Kokkos::deep_copy(*g_train_space, g_dev_published, g_host_models_mirror);
+        ExecSpace &bg = ml_bg_space_for_launch();
+        Kokkos::deep_copy(bg, g_dev_published, g_host_models_mirror);
         for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
-            Kokkos::deep_copy(*g_train_space,
+            Kokkos::deep_copy(bg,
                               Kokkos::subview(g_dev_models, s, g_active_buf[s]),
                               Kokkos::subview(g_host_models_mirror, s));
         }
-        g_train_space->fence();
+        bg.fence();
     } else {
         Kokkos::deep_copy(g_dev_published, g_host_models_mirror);
         for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
@@ -1398,9 +1429,10 @@ void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &mod
     auto sub_pub  = Kokkos::subview(g_dev_published, slot_id);
     auto sub_dev  = Kokkos::subview(g_dev_models, slot_id, g_active_buf[slot_id]);
     if(g_train_space) {
-        Kokkos::deep_copy(*g_train_space, sub_pub, sub_host);
-        Kokkos::deep_copy(*g_train_space, sub_dev, sub_host);
-        g_train_space->fence();
+        ExecSpace &bg = ml_bg_space_for_launch();
+        Kokkos::deep_copy(bg, sub_pub, sub_host);
+        Kokkos::deep_copy(bg, sub_dev, sub_host);
+        bg.fence();
     } else {
         Kokkos::deep_copy(sub_pub, sub_host);
         Kokkos::deep_copy(sub_dev, sub_host);
@@ -2353,7 +2385,7 @@ bool ml_engine_alloc_generic_pools(void)
             if(op < n_ops && ml_engine_get_operator_spec(op, sp)) {g_gen_h_stage_arch.h(op) = sp.arch;}
             else {g_gen_h_stage_arch.h(op) = MlArchSpec{};}
         }
-        Kokkos::deep_copy(*g_train_space, g_gen_d_op_arch.d, g_gen_h_stage_arch.h);
+        Kokkos::deep_copy(ml_bg_space_for_launch(), g_gen_d_op_arch.d, g_gen_h_stage_arch.h);
         g_train_space->fence();
 
         /* Preserve any already-staged collect_records / g_staged_candidates / owner_rank on cold-start alloc! */
@@ -2540,7 +2572,7 @@ static bool ml_engine_freeze_samples_impl(int op_id, int slot_id, const void *pr
         if(!st.prod_ev_created) {st.prod_ev_created = (st.prod_ev.create() == 0);}
         if(!st.prod_ev_created || st.prod_ev.record(*pexec) != 0) {return false;}
         if(st.prod_ev.synchronize() != 0) {return false;}
-        if(ml_stream_wait_event(*g_train_space, st.prod_ev) != 0) {return false;}
+        if(ml_stream_wait_event(ml_bg_space_for_launch(), st.prod_ev) != 0) {return false;}
     }
 
     /* 1. Deterministic sort by (sort_key, content_hash(record)) BEFORE truncating at ML_MAX_SAMPLES_PER_SLICE
@@ -2712,7 +2744,7 @@ static bool ml_engine_freeze_samples_impl(int op_id, int slot_id, const void *pr
     const int idx_base0    = (gslot * 2 + 0) * ML_MAX_SAMPLES_PER_SLICE;
     const int idx_base1    = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE;
     const ExecSpace fg_sync_exec;
-    const ExecSpace &exec  = sync_now ? fg_sync_exec : *g_train_space;
+    const ExecSpace &exec  = sync_now ? fg_sync_exec : ml_bg_space_for_launch();
     Kokkos::deep_copy(exec, g_gen_d_samples.d_range(sample_base0, sample_base0 + N * stride),
                       h_dbl.h_sub(N * stride));
     Kokkos::deep_copy(exec, g_gen_d_samples.d_range(sample_base1, sample_base1 + N * stride),
@@ -3208,7 +3240,7 @@ bool ml_engine_stage_trained_candidate(int op_id, int slot_id,
         return false;
     }
     const int p_off = gslot * ML_MAX_ONLINE_PARAMS;
-    const ExecSpace &exec = *g_train_space;
+    const ExecSpace &exec = ml_bg_space_for_launch();
     Kokkos::deep_copy(exec, g_gen_h_stage_params.h_sub((int)spec.arch.n_params),
                       g_gen_d_work_params.d_range(p_off, p_off + (int)spec.arch.n_params));
     exec.fence();
@@ -3725,14 +3757,16 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
         std::vector<double> h_rd(sp0.arch.n_params, 0.0);
         const int p_off = (l_chk.global_slot * ML_SLOT_BUFFERS + l_chk.buf_idx) * ML_MAX_EXPORT_PARAMS;
         Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_view(h_rd.data(), sp0.arch.n_params);
-        Kokkos::deep_copy(*g_train_space, h_view, g_gen_d_pub_params.d_range(p_off, p_off + (int)sp0.arch.n_params));
-        g_train_space->fence();
+        ExecSpace &bg = ml_bg_space_for_launch();
+        Kokkos::deep_copy(bg, h_view, g_gen_d_pub_params.d_range(p_off, p_off + (int)sp0.arch.n_params));
+        bg.fence();
         for(uint32_t i = 0; i < sp0.arch.n_params; i++) {
             if(fabs(h_rd[i] - p0[i]) > 1e-15) {ok = 0; break;}
         }
         if(my_rank == 0 && ok) {
             const int o_off = l_chk.global_slot * ML_MAX_ONLINE_PARAMS;
-            Kokkos::deep_copy(*g_train_space, h_view, g_gen_d_pub_m.d_range(o_off, o_off + (int)sp0.arch.n_params));
+            ExecSpace &bg = ml_bg_space_for_launch();
+            Kokkos::deep_copy(bg, h_view, g_gen_d_pub_m.d_range(o_off, o_off + (int)sp0.arch.n_params));
             g_train_space->fence();
             for(uint32_t i = 0; i < sp0.arch.n_params; i++) {
                 if(fabs(h_rd[i] - m0[i]) > 1e-15) {ok = 0; break;}
@@ -4644,7 +4678,7 @@ bool ml_engine_dag_poll(void)
 {
     /* Unified quarantine recovery: non-blocking stream query proves completion (zero host fences!). */
     if(g_bg_stream_quarantined) {
-        if(!g_train_space || !g_bg_stream.query_is_idle()) {
+        if(!g_train_space || ml_engine_bg_stream_is_busy()) {
             return false; /* still busy or unconfirmable: retain stream & slot ownership */
         }
         const int q_gs  = g_bg_quarantine_gslot;
@@ -5047,7 +5081,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         return true;
     }
 
-    const ExecSpace &exec = *g_train_space;
+    const ExecSpace &exec = ml_bg_space_for_launch();
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     const bool sync_now = is_explicit;
     /* Zero lazy event creation inside dispatch: completion event is a startup requirement. */
@@ -8326,7 +8360,7 @@ static double ml_smoke_final_test_mse(int which, int op_id)
     std::vector<double> hp_v((size_t)n_p, 0.0);
     Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hp(hp_v.data(), n_p);
     const int po = ml_local_priv_params_off(gslot, snap);
-    Kokkos::deep_copy(*g_train_space, hp, g_gen_d_pub_params.d_range(po, po + n_p));
+    Kokkos::deep_copy(ml_bg_space_for_launch(), hp, g_gen_d_pub_params.d_range(po, po + n_p));
     g_train_space->fence();
     return ml_smoke_test_mse(which, sp.arch, hp_v.data());
 }

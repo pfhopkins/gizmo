@@ -461,8 +461,23 @@ struct MlSsLiveCtx
      * when no gas super-step consumer can exist; O(1) gen bump on invalidate, zero hash maps!). */
     std::vector<MlPreCoolSlot> pre_cool_slots;
     uint64_t                   pre_cool_gen = 0ULL;
-    uint64_t                   stat_pre_cool_scans = 0ULL;
-    uint64_t                   stat_pre_cool_skips = 0ULL;
+    /* O2/O3 Zero-Cost Neutrality & Telemetry State (Step 2c):
+     * Globally identical 1-step-old timebin histogram from output_log_messages() (0 extra collectives),
+     * expected-benefit hierarchy gate, coarse-signature cost-weighted backoff, & first-fire refusal mask. */
+    int                      glob_tb_valid = 0;
+    long long                glob_tb_count[TIMEBINS] = {0};
+    long long                glob_tb_count_gas[TIMEBINS] = {0};
+    uint64_t                 backoff_sig = 0ULL;
+    long long                backoff_interval = 0LL;
+    long long                backoff_until_step = -1LL;
+    long long                cf_backoff_interval = 0LL;
+    long long                cf_backoff_until_step = -1LL;
+    uint64_t                 refusal_logged_mask = 0ULL;
+    uint64_t                 stat_gate_closed_steps = 0ULL;
+    uint64_t                 stat_gate_open_steps = 0ULL;
+    uint64_t                 stat_pre_layout_calls = 0ULL;
+    uint64_t                 stat_pre_cool_scans = 0ULL;
+    uint64_t                 stat_pre_cool_skips = 0ULL;
 
     /* Carried P[i].dp indices published when chord velocities replace P[i].Vel on window open
      * (mirrors deep_orbit.cc:5073 so reused gravity-tree node moments drift with v_chord, and
@@ -3180,6 +3195,8 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     }
     c->stat_e_work_tot += c->e_work_tot;
     c->stat_committed++;
+    c->backoff_interval   = 0LL;
+    c->backoff_until_step = -1LL;
     c->active_window_region_id = -1;
     c->window_is_warmup_cls    = 0;
     return true;
@@ -7451,18 +7468,110 @@ bool ml_superstep_force_fresh_grav_walk(void)
     return g_ss_ctx.force_fresh_walk != 0;
 }
 
+extern "C" long long ml_engine_bg_stream_query_count(void);
+
+static inline void ss_log_refusal_once(const char *op, const char *reason, int bit_idx)
+{
+    if(bit_idx < 0 || bit_idx >= 64) {return;}
+    const uint64_t bit = (1ULL << bit_idx);
+    if((g_ss_ctx.refusal_logged_mask & bit) != 0ULL) {return;}
+    g_ss_ctx.refusal_logged_mask |= bit;
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(ThisTask == 0) {
+        printf("ML_REFUSAL_FIRST: op=%s reason=%s ti=%lld step=%lld\n",
+               op, reason, (long long)All.Ti_Current, (long long)All.NumCurrentTiStep);
+        fflush(stdout);
+    }
+#else
+    (void)op; (void)reason;
+#endif
+}
+
+void ml_superstep_note_global_timebin_counts(const long long *tot_count, const long long *tot_count_gas, int n_bins)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(!tot_count || n_bins <= 0) {return;}
+    const int nb = std::min(n_bins, (int)TIMEBINS);
+    for(int b = 0; b < nb; b++) {
+        g_ss_ctx.glob_tb_count[b]     = tot_count[b];
+        g_ss_ctx.glob_tb_count_gas[b] = tot_count_gas ? tot_count_gas[b] : 0LL;
+    }
+    for(int b = nb; b < TIMEBINS; b++) {
+        g_ss_ctx.glob_tb_count[b]     = 0LL;
+        g_ss_ctx.glob_tb_count_gas[b] = 0LL;
+    }
+    g_ss_ctx.glob_tb_valid = 1;
+#else
+    (void)tot_count; (void)tot_count_gas; (void)n_bins;
+#endif
+}
+
+/* Compute globally identical (0-collective) hierarchy signature and expected skipped particle-steps
+ * from the 1-step-old output_log_messages() histogram (or native Highest/LowestOccupiedTimeBin). */
+static inline void ss_eval_global_hierarchy_hint(int &min_occ_out, int &max_occ_out,
+                                                 long long &n_deep_out, long long &est_skip_out,
+                                                 uint64_t &coarse_sig_out)
+{
+#ifdef GIZMO_ML_STANDALONE_TEST
+    min_occ_out = 0; max_occ_out = 0; n_deep_out = 0; est_skip_out = 0; coarse_sig_out = 0ULL;
+#else
+    int lo = TIMEBINS, hi = -1;
+    long long n_deep = 0LL, est_skip = 0LL;
+    if(g_ss_ctx.glob_tb_valid) {
+        for(int b = 0; b < TIMEBINS; b++) {
+            if(g_ss_ctx.glob_tb_count[b] > 0LL) {
+                if(b < lo) {lo = b;}
+                if(b > hi) {hi = b;}
+            }
+        }
+        if(hi >= lo && (hi - lo) >= 2) {
+            const int cut_b = hi - 1;
+            const int max_j = std::min(20, g_ml_superstep_max_jump_param);
+            for(int b = lo; b <= hi - 2; b++) {
+                const long long cnt = g_ss_ctx.glob_tb_count[b];
+                if(cnt <= 0LL) {continue;}
+                n_deep += cnt;
+                const int dj = std::min(max_j, cut_b - b);
+                const long long mul = (1LL << dj);
+                if(cnt > (1LL << 40) / mul) {est_skip = (1LL << 40);}
+                else {est_skip += cnt * mul;}
+            }
+        }
+    } else {
+        lo = LowestOccupiedTimeBinGlobal;
+        hi = All.HighestOccupiedTimeBin;
+        if(hi >= lo && (hi - lo) >= 2) {
+            n_deep   = 64LL;
+            est_skip = 256LL;
+        }
+    }
+    if(lo > hi) {lo = 0; hi = 0;}
+    int lg_deep = 0;
+    for(long long v = n_deep; v > 1LL; v >>= 1) {lg_deep++;}
+    min_occ_out    = lo;
+    max_occ_out    = hi;
+    n_deep_out     = n_deep;
+    est_skip_out   = est_skip;
+    coarse_sig_out = ((uint64_t)(lo & 0xFF) << 16) | ((uint64_t)(hi & 0xFF) << 8) | (uint64_t)(lg_deep & 0xFF);
+#endif
+}
+
 static inline bool ml_superstep_runtime_config_supported(void)
 {
 #ifdef GIZMO_ML_STANDALONE_TEST
     return false;
 #else
 #if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
+    ss_log_refusal_once("ml_superstep", "STELLAR_DILATION_COMPILE_FLAG", 0);
     return false;
 #endif
     /* Primary & CoreFlow orbital maps currently integrate physical time dt = ticks * Timebase_interval;
      * keep cosmological comoving runs (ComovingIntegrationOn != 0, where ticks are d ln a) on native
-     * integration until cosmological drift/kick equations are owned and verified. */
-    if(All.ComovingIntegrationOn != 0) {return false;}
+     * integration until Step 3 lifts comoving/PM/periodic! */
+    if(All.ComovingIntegrationOn != 0) {
+        ss_log_refusal_once("ml_superstep", "ComovingIntegrationOn!=0 (scheduled Step 3)", 1);
+        return false;
+    }
     return true;
 #endif
 }
@@ -7473,13 +7582,54 @@ bool ml_superstep_should_vote_this_step(void)
     return false;
 #else
     if(g_ss_ctx.mode < 1 || g_ss_ctx.mode > 3 || g_ss_ctx.region_id < 0) {return false;}
-    if(!ml_superstep_runtime_config_supported()) {return false;}
-    if(g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count >= ML_CF_MAX_POCKETS) {return false;}
-    if(All.Ti_Current >= TIMEBASE) {return false;}
+    if(!ml_superstep_runtime_config_supported()) {
+        g_ss_ctx.stat_gate_closed_steps++;
+        return false;
+    }
+    if(g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count >= ML_CF_MAX_POCKETS) {
+        g_ss_ctx.stat_gate_closed_steps++;
+        return false;
+    }
+    if(All.Ti_Current >= TIMEBASE) {
+        g_ss_ctx.stat_gate_closed_steps++;
+        return false;
+    }
     const integertime ti_cap = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE)
                              ? All.Ti_nextoutput : TIMEBASE;
-    if(ti_cap <= All.Ti_Current) {return false;}
-    if(ml_ss_mp_coord::cf_has_any_active_calibration()) {return true;}
+    if(ti_cap <= All.Ti_Current) {
+        g_ss_ctx.stat_gate_closed_steps++;
+        return false;
+    }
+    if(ml_ss_mp_coord::cf_has_any_active_calibration()) {
+        g_ss_ctx.stat_gate_open_steps++;
+        return true;
+    }
+    /* Globally synchronized O(1) expected-benefit hierarchy gate + coarse-signature cost-weighted backoff
+     * (0 extra collectives!): skips voting, pre_timestep_layout, and CfSpatialGrid completely on
+     * shallow-hierarchy runs (e.g. evrard, span <= 1) and backed-off non-committing syncs so native
+     * GPU in-place timestep assignment stays 100% enabled! */
+    if(g_ss_ctx.pot_kind == 0 && !g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0) {
+        int lo_b = 0, hi_b = 0;
+        long long n_deep = 0LL, est_skip = 0LL;
+        uint64_t sig = 0ULL;
+        ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
+        if(All.NumCurrentTiStep > 0) {
+            if((hi_b - lo_b) < 2 || (g_ss_ctx.glob_tb_valid && est_skip < 64LL)) {
+                g_ss_ctx.stat_gate_closed_steps++;
+                return false;
+            }
+            if(sig != g_ss_ctx.backoff_sig) {
+                g_ss_ctx.backoff_sig           = sig;
+                g_ss_ctx.backoff_interval      = 0LL;
+                g_ss_ctx.backoff_until_step    = -1LL;
+                g_ss_ctx.cf_backoff_interval   = 0LL;
+                g_ss_ctx.cf_backoff_until_step = -1LL;
+            } else if(g_ss_ctx.backoff_until_step > (long long)All.NumCurrentTiStep) {
+                g_ss_ctx.stat_gate_closed_steps++;
+                return false;
+            }
+        }
+    }
     /* Globally synchronized O(1) tiny-N gate BEFORE timestep.cc allocates/copies step_bin_arr:
      * use 32+ threshold only when CoreFlow is eligible; keep primary-only threshold (256/2048)
      * when CoreFlow cannot run so primary-only configs avoid unnecessary voting collectives. */
@@ -7488,7 +7638,11 @@ bool ml_superstep_should_vote_this_step(void)
                                         : (ss_coreflow_eligible()
                                                ? 32LL
                                                : (g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL));
-    if(GlobNumForceUpdate < outer_min_act) {return false;}
+    if(GlobNumForceUpdate < outer_min_act) {
+        g_ss_ctx.stat_gate_closed_steps++;
+        return false;
+    }
+    g_ss_ctx.stat_gate_open_steps++;
     return true;
 #endif
 }
@@ -7639,6 +7793,7 @@ void ml_superstep_pre_timestep_layout(void)
     if(!ml_superstep_runtime_config_supported()) {return;}
     const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL;
     if(GlobNumForceUpdate < min_act_gate) {return;}
+    g_ss_ctx.stat_pre_layout_calls++;
     /* Complete any pending local layout BEFORE find_timesteps() Pass 1 collects candidates so
      * ActiveParticleList, step_bin_arr, and P[] remain 100% immutable across Pass 1 -> Vote -> Pass 2.
      * Reduce layout-change flag globally across ranks so reconstruct_timebins() is never rank-divergent! */
@@ -8123,9 +8278,15 @@ void ml_superstep_end_of_step(void)
     }
 #ifndef GIZMO_ML_STANDALONE_TEST
     ml_ss_mp_coord::cf_clear_cooling_supp();
-    ml_ss_mp_coord::cf_spatial_grid_relink_end_of_step();
-    if(g_ss_ctx.mode == 1) {
-        ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
+    if(ml_ss_mp_coord::g_cf_open_count > 0 || ml_ss_mp_coord::cf_has_any_active_calibration()) {
+        ml_ss_mp_coord::cf_spatial_grid_relink_end_of_step();
+    } else {
+        ml_ss_mp_coord::cf_spatial_grid_invalidate();
+    }
+    if(g_ss_ctx.mode == 1 && ml_superstep_runtime_config_supported()) {
+        if(g_ss_ctx.nn_async_phase != 0 || ml_ss_mp_coord::cf_has_any_active_calibration()) {
+            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
+        }
         /* Advance Stage-1 -> Stage-2 -> Published as soon as all active Primary DAG slots settle,
          * avoiding multi-step idle bubbles between Stage-1 completion and the next window open. */
         if(!g_ss_ctx.window_open && g_ss_ctx.fg_exec_ptr &&
@@ -11539,12 +11700,49 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
      * (shared ss_coreflow_eligible() predicate: !PMGRID, NUMDIMS==3, pot_kind==0, non-comoving). */
     if(ss_coreflow_eligible()) {
         if(!g_ss_drain_for_restart && ml_ss_mp_coord::g_cf_open_count < ML_CF_MAX_POCKETS) {
-            /* Discovery owns the single per-step spatial-grid sync. */
-            ml_ss_mp_coord::cf_discover_and_step_pockets(
-                g_ss_ctx.mode, act_bin_by_p.data(), n_act,
-                g_ss_ctx.window_open != 0, g_ss_ctx.open_x_com, g_ss_ctx.open_r_cut, true);
+            const bool cf_due = (ml_ss_mp_coord::g_cf_open_count > 0) ||
+                                ml_ss_mp_coord::cf_has_any_active_calibration() ||
+                                (g_ss_ctx.cf_backoff_until_step <= (long long)All.NumCurrentTiStep);
+            if(cf_due) {
+                const int cf_open_before = ml_ss_mp_coord::g_cf_open_count;
+                /* Discovery owns the single per-step spatial-grid sync. */
+                ml_ss_mp_coord::cf_discover_and_step_pockets(
+                    g_ss_ctx.mode, act_bin_by_p.data(), n_act,
+                    g_ss_ctx.window_open != 0, g_ss_ctx.open_x_com, g_ss_ctx.open_r_cut, true);
+                if(ml_ss_mp_coord::g_cf_open_count == cf_open_before &&
+                   ml_ss_mp_coord::g_cf_open_count == 0 &&
+                   !ml_ss_mp_coord::cf_has_any_active_calibration()) {
+                    g_ss_ctx.cf_backoff_interval = (g_ss_ctx.cf_backoff_interval <= 0LL)
+                                                 ? 2LL : std::min(64LL, g_ss_ctx.cf_backoff_interval * 2LL);
+                    g_ss_ctx.cf_backoff_until_step = (long long)All.NumCurrentTiStep + g_ss_ctx.cf_backoff_interval;
+                    ml_ss_mp_coord::cf_spatial_grid_invalidate();
+                } else {
+                    g_ss_ctx.cf_backoff_interval   = 0LL;
+                    g_ss_ctx.cf_backoff_until_step = -1LL;
+                }
+            }
         } else {
             ml_ss_mp_coord::cf_spatial_grid_sync_active(n_act);
+        }
+    }
+
+    /* Coarse-signature cost-weighted backoff for Primary+CoreFlow voting when 0 windows open:
+     * keeps Regime 2 (gate open, 0 commits / forced-veto / all-OOD) <= 0.5% ex-IO wallclock! */
+    if(g_ss_ctx.pot_kind == 0 && All.NumCurrentTiStep > 0) {
+        if(!g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0 &&
+           !ml_ss_mp_coord::cf_has_any_active_calibration() && g_ss_ctx.nn_async_phase == 0) {
+            int lo_b = 0, hi_b = 0;
+            long long n_deep = 0LL, est_skip = 0LL;
+            uint64_t sig = 0ULL;
+            ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
+            g_ss_ctx.backoff_sig      = sig;
+            g_ss_ctx.backoff_interval = (g_ss_ctx.backoff_interval <= 0LL)
+                                      ? 2LL : std::min(64LL, g_ss_ctx.backoff_interval * 2LL);
+            g_ss_ctx.backoff_until_step = (long long)All.NumCurrentTiStep + g_ss_ctx.backoff_interval;
+            ml_ss_mp_coord::cf_spatial_grid_invalidate();
+        } else {
+            g_ss_ctx.backoff_interval   = 0LL;
+            g_ss_ctx.backoff_until_step = -1LL;
         }
     }
 #endif
@@ -14532,9 +14730,12 @@ void ml_superstep_after_domain_decomp(void)
      * phase ONLY when CoreFlow is eligible (zero 16-byte/particle allocation in PMGRID/primary-only runs!)
      * AND remap any armed core-flow closing/cooling masks BEFORE the primary recovery branch can return! */
     int cf_mask_ok_loc = 1;
-    if(ss_coreflow_eligible()) {
+    if(ss_coreflow_eligible() &&
+       (ml_ss_mp_coord::g_cf_open_count > 0 || ml_ss_mp_coord::cf_has_any_active_calibration())) {
         if(!ml_ss_mp_coord::cf_presize_pocket_masks()) {cf_mask_ok_loc = 0;}
         if(cf_mask_ok_loc) {(void)ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();}
+    } else if(ss_coreflow_eligible()) {
+        ml_ss_mp_coord::cf_spatial_grid_invalidate();
     }
     if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3) {
         const bool cf_has_supp = ml_ss_mp_coord::cf_has_any_post_decomp_suppression_global(MPI_COMM_WORLD);
@@ -15339,7 +15540,8 @@ void ml_superstep_finalize(void)
                    "tier2_int=%llu tier1_ho=%llu ood_veto=%llu retrains=%llu "
                    "promoted_parts=%llu max_jump_bins=%d baro_rms=%.4f disk_kz=%.4f vert_slab=%d q_cool=%.6e q_cool_rec=%.6e q_cool_nat=%.6e e_work=%.6e "
                    "metal_harv=%llu pe_harv=%llu pe_dp=%.3e pe_dE=%.3e rad_harv=%llu ev_bypass=%llu ev_int=%llu wk_int=%llu ti_veto=%llu "
-                   "train_maxrank_ms=%.2f propose_maxrank_ms=%.2f prim_nn_wins=%llu prim_wu_wins=%llu\n",
+                   "train_maxrank_ms=%.2f propose_maxrank_ms=%.2f prim_nn_wins=%llu prim_wu_wins=%llu "
+                   "gate_closed=%llu gate_open=%llu pre_cool_scans=%llu pre_cool_skips=%llu pre_layout=%llu bg_queries=%lld\n",
                    g_ss_ctx.mode, g_ss_ctx.pot_kind,
                    (unsigned long long)g_ss_ctx.stat_windows,
                    (unsigned long long)g_ss_ctx.stat_modeb_windows,
@@ -15361,7 +15563,13 @@ void ml_superstep_finalize(void)
                    (unsigned long long)g_ss_ctx.stat_cool_ti_vetoes,
                    max_train_ms, max_prop_ms,
                    (unsigned long long)g_ss_ctx.stat_prim_neural_wins,
-                   (unsigned long long)g_ss_ctx.stat_prim_warmup_wins);
+                   (unsigned long long)g_ss_ctx.stat_prim_warmup_wins,
+                   (unsigned long long)g_ss_ctx.stat_gate_closed_steps,
+                   (unsigned long long)g_ss_ctx.stat_gate_open_steps,
+                   (unsigned long long)g_ss_ctx.stat_pre_cool_scans,
+                   (unsigned long long)g_ss_ctx.stat_pre_cool_skips,
+                   (unsigned long long)g_ss_ctx.stat_pre_layout_calls,
+                   ml_engine_bg_stream_query_count());
             unsigned long long cf_win = 0, cf_com = 0, cf_rej = 0, cf_evb = 0, cf_evi = 0;
             int cf_max_j = 0;
             for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {

@@ -2881,6 +2881,11 @@ static void cf_spatial_grid_relink_end_of_step(void)
     g_cf_spatial_grid.relink_end_of_step();
 }
 
+static void cf_spatial_grid_invalidate(void)
+{
+    g_cf_spatial_grid.invalidate();
+}
+
 static inline bool cf_has_open_gas_pocket(void)
 {
     if(g_cf_open_count == 0) {return false;}

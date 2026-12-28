@@ -1885,6 +1885,8 @@ static std::vector<std::pair<void *, size_t>> g_device_deferred_frees; /* unfenc
 static std::vector<std::pair<void *, SharedIssuedMeta>> g_shared_deferred_frees; /* unfenced SharedSpace frees deferred while ML bg stream busy */
 static size_t g_device_deferred_bytes = 0;
 static size_t g_device_reserved_deferral_cap = 0; /* per-quantum reserved deferral cap pinned at dispatch admission (<= rank_hbm/4) */
+static std::atomic<int> g_device_deferred_any{0};
+static std::atomic<int> g_device_reserved_cap_any{0};
 static int g_device_ml_hooks_registered = 0;
 #endif
 static int    g_device_cache_closed = 0;   /* after the release at teardown: pass through */
@@ -2055,7 +2057,7 @@ static size_t g_hr_snap_tot_b    = 0;
 static size_t g_hr_snap_rank_hbm = 0;
 static size_t g_hr_snap_issued_b = 0;
 static int    g_hr_snap_valid    = 0;
-static int    g_hr_snap_age      = 0; /* step-boundary drains since the snapshot was taken */
+static std::atomic<int> g_hr_snap_age{0}; /* step-boundary drains since the snapshot was taken */
 
 static size_t device_issued_bytes_locked(void)
 {
@@ -2073,7 +2075,7 @@ static void device_headroom_snapshot_refresh(void)
     g_hr_snap_tot_b    = tot_b;
     g_hr_snap_rank_hbm = rank_hbm;
     g_hr_snap_issued_b = device_issued_bytes_locked();
-    g_hr_snap_age      = 0;
+    g_hr_snap_age.store(0, std::memory_order_release);
 }
 
 /* Routine (age-based) snapshot refreshes run on a small helper thread: the driver's free-memory query
@@ -2117,7 +2119,7 @@ static void device_headroom_refresh_worker(int dev)
         g_hr_snap_tot_b    = tot_b;
         g_hr_snap_rank_hbm = rank_hbm;
         g_hr_snap_issued_b = issued_before;
-        g_hr_snap_age      = 0;
+        g_hr_snap_age.store(0, std::memory_order_release);
     }
 }
 /* Post a routine retake to the helper; false if it cannot run (the caller then retakes synchronously). */
@@ -2161,7 +2163,8 @@ static bool device_headroom_values(size_t *free_b, size_t *tot_b, size_t *rank_h
         bool age_only = false;
         {
             std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-            age_only = g_hr_snap_valid && g_hr_snap_age >= HR_SNAP_MAX_AGE_STEPS;
+            const int hr_age = g_hr_snap_age.load(std::memory_order_acquire);
+            age_only = g_hr_snap_valid && hr_age >= HR_SNAP_MAX_AGE_STEPS;
             stale = !g_hr_snap_valid;
             if(!stale || pass > 0) {
                 if(!g_hr_snap_valid) {return false;}
@@ -2172,7 +2175,7 @@ static bool device_headroom_values(size_t *free_b, size_t *tot_b, size_t *rank_h
                 *tot_b    = g_hr_snap_tot_b;
                 *rank_hbm = g_hr_snap_rank_hbm;
                 /* tight regime: decide on a snapshot taken this step (synchronously) */
-                stale = (pass == 0 && g_hr_snap_age > 0 && *free_b < g_hr_snap_tot_b / 3u);
+                stale = (pass == 0 && hr_age > 0 && *free_b < g_hr_snap_tot_b / 3u);
                 if(!stale) {
                     /* routine retake off the critical path; synchronous only if the helper cannot run */
                     if(!age_only || device_headroom_request_refresh()) {return true;}
@@ -2196,6 +2199,7 @@ static bool device_try_defer_free_locked(void *ptr, size_t blk_bytes,
     try {
         g_device_deferred_frees.push_back(std::make_pair(ptr, blk_bytes));
         g_device_deferred_bytes += blk_bytes;
+        g_device_deferred_any.store(1, std::memory_order_release);
         return true;
     } catch(const std::bad_alloc &) {
         return false;
@@ -2215,6 +2219,7 @@ static bool device_try_defer_shared_free_locked(void *ptr, const SharedIssuedMet
     try {
         g_shared_deferred_frees.push_back(std::make_pair(ptr, meta));
         g_device_deferred_bytes += blk_bytes;
+        g_device_deferred_any.store(1, std::memory_order_release);
         return true;
     } catch(const std::bad_alloc &) {
         return false;
@@ -2322,7 +2327,9 @@ static int device_cache_drain_any(void)
             local_shared_deferred.swap(g_shared_deferred_frees);
             g_device_deferred_bytes = 0;
         }
+        g_device_deferred_any.store(0, std::memory_order_release);
         g_device_reserved_deferral_cap = 0;
+        g_device_reserved_cap_any.store(0, std::memory_order_release);
         g_hr_snap_valid = 0; /* after a pressure drain the next headroom check retakes the device snapshot */
 #endif
     }
@@ -2347,10 +2354,15 @@ static int device_cache_drain_any(void)
 extern "C" void gizmo_gpu_device_deferred_drain_if_idle(void)
 {
 #if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
-    {
-        /* the snapshot ages at every step boundary, including ones where background work is still running */
-        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-        if(g_hr_snap_age < HR_SNAP_MAX_AGE_STEPS) {g_hr_snap_age++;}
+    /* Age the headroom snapshot atomically at every step boundary (including steps where bg work runs)
+     * without taking g_device_cache_mutex on the zero-deferral fast path (O1 fix). */
+    int cur_age = g_hr_snap_age.load(std::memory_order_relaxed);
+    while(cur_age < HR_SNAP_MAX_AGE_STEPS &&
+          !g_hr_snap_age.compare_exchange_weak(cur_age, cur_age + 1,
+                                               std::memory_order_release, std::memory_order_relaxed)) {}
+    if(!g_device_deferred_any.load(std::memory_order_acquire) &&
+       !g_device_reserved_cap_any.load(std::memory_order_acquire)) {
+        return;
     }
     if(ml_engine_bg_stream_is_busy()) {return;}
     std::vector<std::pair<void *, size_t>> local_deferred;
@@ -2358,10 +2370,15 @@ extern "C" void gizmo_gpu_device_deferred_drain_if_idle(void)
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         g_device_reserved_deferral_cap = 0;
-        if(g_device_deferred_frees.empty() && g_shared_deferred_frees.empty()) {return;}
+        g_device_reserved_cap_any.store(0, std::memory_order_release);
+        if(g_device_deferred_frees.empty() && g_shared_deferred_frees.empty()) {
+            g_device_deferred_any.store(0, std::memory_order_release);
+            return;
+        }
         local_deferred.swap(g_device_deferred_frees);
         local_shared_deferred.swap(g_shared_deferred_frees);
         g_device_deferred_bytes = 0;
+        g_device_deferred_any.store(0, std::memory_order_release);
     }
     for(const auto &entry : local_deferred) {
         if(entry.first) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(entry.first);}
@@ -2481,6 +2498,7 @@ extern "C" int gizmo_gpu_device_has_deferral_headroom(void)
     }
     /* Refresh reservation to the current live-verified cap (never retain a stale higher cap). */
     g_device_reserved_deferral_cap = reserved_cap;
+    g_device_reserved_cap_any.store(reserved_cap > 0u ? 1 : 0, std::memory_order_release);
     return 1;
 #else
     return 1;

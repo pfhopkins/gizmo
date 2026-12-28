@@ -1840,6 +1840,9 @@ void output_log_messages(void)
 
   sumup_large_ints(TIMEBINS, TimeBinCount, tot_count);
   sumup_large_ints(TIMEBINS, TimeBinCountGas, tot_count_gas);
+#ifdef ML_SUPERSTEP
+  ml_superstep_note_global_timebin_counts(tot_count, tot_count_gas, TIMEBINS);
+#endif
 
 #if defined(IO_SUPPRESS_TIMEBIN_STDOUT)
     if((ThisTask == 0) && (All.HighestActiveTimeBin>=(TIMEBINS-IO_SUPPRESS_TIMEBIN_STDOUT)))
