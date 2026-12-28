@@ -53,8 +53,26 @@ int addFB_evaluate_active_check(int i, int fb_loop_iteration)
 }
 
 
+struct MechFBQuietReceipt {
+    long long step = -1;
+    integertime tick = -1;
+    bool quiet = false;
+};
+static MechFBQuietReceipt g_mechfb_quiet_receipt{};
+
+/* Rank-uniform quiet-step certificate stamped by determine_where_SNe_occur()'s collective.
+ * Deliberately does NOT inspect any rank-local stop flag so all ranks take identical control flow.
+ * Not stamped under GALSF_RESOLVEDISM_STELLAR_TABLES (safe default: quiet skip stays disabled). */
+bool mechanical_fb_step_known_quiet(void)
+{
+    return g_mechfb_quiet_receipt.quiet
+        && g_mechfb_quiet_receipt.step == All.NumCurrentTiStep
+        && g_mechfb_quiet_receipt.tick == All.Ti_Current;
+}
+
 void determine_where_SNe_occur(void)
 {
+    g_mechfb_quiet_receipt = {-1, -1, false};
     if(All.Time<=0) return;
     double mpi_npossible,mpi_nhosttotal,mpi_ntotal,mpi_ptotal,mpi_dtmean,mpi_rmean;
     /* every particle's events depend only on that particle (its random numbers are keyed on the particle and the
@@ -64,8 +82,10 @@ void determine_where_SNe_occur(void)
        loc_fb_diag = {dtmean, rmean, ptotal, nhosttotal, ntotal, npossible} */
     double loc_fb_diag[6] = {0,0,0,0,0,0};
     long bad_age_bins = 0;
-    if(!mechfb_eventrates_device(loc_fb_diag, &bad_age_bins))
+    int loc_any_event = 1;
+    if(!mechfb_eventrates_device(loc_fb_diag, &bad_age_bins, &loc_any_event))
     {
+        loc_any_event = 0;
         int *gpu_ev_cands = NULL;
         int gpu_n_ev_cands = 0;
         const bool used_gpu_ev_filter =
@@ -87,7 +107,7 @@ void determine_where_SNe_occur(void)
         const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act);
 #ifdef _OPENMP
         const int sn_chunk = gizmo_omp_particle_chunk((long long) n_act);
-#pragma omp parallel for schedule(dynamic, sn_chunk) if(threaded) reduction(+:npossible,nhosttotal,ntotal,ptotal,dtmean,rmean,bad_age_bins)
+#pragma omp parallel for schedule(dynamic, sn_chunk) if(threaded) reduction(+:npossible,nhosttotal,ntotal,ptotal,dtmean,rmean,bad_age_bins) reduction(|:loc_any_event)
 #endif
         for(long k = 0; k < n_act; k++)
         {
@@ -104,6 +124,7 @@ void determine_where_SNe_occur(void)
             if(!mechfb_event_candidate_core(i, P)) {continue;}
             double d[6] = {0,0,0,0,0,0};
             bad_age_bins += mechfb_draw_events_core(i, P, d);
+            loc_any_event |= mechfb_has_any_event_core(i, P);
             dtmean += d[0]; rmean += d[1]; ptotal += d[2]; nhosttotal += d[3]; ntotal += d[4]; npossible += d[5];
         } // for each active particle //
         free(gpu_ev_cands);
@@ -120,10 +141,12 @@ void determine_where_SNe_occur(void)
     double glob_fb_diag[6] = {};
     single_star_deaths_reduce(loc_fb_diag, glob_fb_diag);
 #else
-    double loc_fb_red[7] = {loc_fb_diag[0], loc_fb_diag[1], loc_fb_diag[2], loc_fb_diag[3], loc_fb_diag[4], loc_fb_diag[5],
-                            gizmo_controlled_stop_local_reason() ? 1.0 : 0.0};
-    double glob_fb_red[7] = {0,0,0,0,0,0,0};
-    MPI_Allreduce(loc_fb_red, glob_fb_red, 7, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    double loc_fb_red[8] = {loc_fb_diag[0], loc_fb_diag[1], loc_fb_diag[2], loc_fb_diag[3], loc_fb_diag[4], loc_fb_diag[5],
+                            gizmo_controlled_stop_local_reason() ? 1.0 : 0.0,
+                            (loc_any_event != 0) ? 1.0 : 0.0};
+    double glob_fb_red[8] = {0,0,0,0,0,0,0,0};
+    MPI_Allreduce(loc_fb_red, glob_fb_red, 8, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    g_mechfb_quiet_receipt = {All.NumCurrentTiStep, All.Ti_Current, (glob_fb_red[6] == 0.0 && glob_fb_red[7] == 0.0)};
     if(glob_fb_red[6] > 0) {gizmo_exit_bad_stop_if_requested("mechfb:after_event_draws");}
     const double *glob_fb_diag = glob_fb_red;
 #endif

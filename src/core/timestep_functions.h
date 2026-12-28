@@ -61,6 +61,24 @@ double get_particle_timestep_in_physical(int i, struct particle_data *pp)
     return pp[i].integertime_step() * unit_integertime_in_physical(i, pp);
 }
 
+#ifdef DIVBCLEANING_DEDNER
+/* Single-source Dedner fastest wave speed & decay rate per gas cell (used by host timestep.cc and device gpu_drift.cc). */
+KOKKOS_INLINE_FUNCTION
+void dedner_cell_wavespeed_core(int i, const struct particle_data *kp, const struct gas_cell_data *kc,
+                                double fac_magnetic_pressure, double *vsig0_out, double *decay0_out)
+{
+    const double vsig2 = 0.5 * fabs(kc[i].MaxSignalVel); // in v_phys units
+    double vA2_for_vsig = 0; // the magnetic term needs a density to divide by; a cell without one contributes only its sound speed, rather than an infinity that this max-reduction would then spread to every rank
+    if(kc[i].Density > 0) {vA2_for_vsig = fac_magnetic_pressure * kc[i].Bfield().norm_sq() / kc[i].Density;}
+    const double cs = kc[i].effective_soundspeed();
+    const double vsig1 = sqrt(cs * cs + vA2_for_vsig);
+    const double vsig0 = DMAX(vsig1, vsig2);
+    const double hsig0 = kp[i].Get_Particle_Size() * All.cf_atime; // physical unit
+    *vsig0_out = vsig0;
+    *decay0_out = vsig0 / hsig0;
+}
+#endif
+
 /* the interval over which a star's feedback events are drawn (host and device: mechanical-feedback event rates) */
 KOKKOS_INLINE_FUNCTION
 double get_particle_feedback_timestep_in_physical(int i, struct particle_data *pp)

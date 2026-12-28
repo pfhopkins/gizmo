@@ -2047,10 +2047,12 @@ namespace mechfb_eventrate_detail {
 struct EventSums {
     double diag[6];
     long bad_age_bins;
-    KOKKOS_INLINE_FUNCTION EventSums() : diag{0, 0, 0, 0, 0, 0}, bad_age_bins(0) {}
+    int any_event;
+    KOKKOS_INLINE_FUNCTION EventSums() : diag{0, 0, 0, 0, 0, 0}, bad_age_bins(0), any_event(0) {}
     KOKKOS_INLINE_FUNCTION EventSums &operator+=(const EventSums &o) {
         for (int q = 0; q < 6; ++q) {diag[q] += o.diag[q];}
         bad_age_bins += o.bad_age_bins;
+        any_event |= o.any_event;
         return *this;
     }
 };
@@ -2109,11 +2111,13 @@ template <> struct reduction_identity<mechfb_eventrate_detail::SelectSummary> {
 };
 }
 
-int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
+int mechfb_eventrates_device(double diag[6], long *bad_age_bins, int *any_event_out)
 {
+    if (any_event_out) {*any_event_out = 1;}
     if (!gizmo_controlled_stop_local_reason() && step_active_nongas_count_est() == 0) {
         for (int q = 0; q < 6; ++q) {diag[q] = 0.0;}
         if (bad_age_bins) {*bad_age_bins = 0;}
+        if (any_event_out) {*any_event_out = 0;}
         return 1;
     }
 #if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED)
@@ -2122,7 +2126,10 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
     StepActiveDeviceView step_active;
     const bool native = step_borrow_active_device(step_active);
     const int n_act = native ? step_active.count : (int) ActiveParticleList.size();
-    if (n_act <= 0) {return 1;}  /* no active particle: nothing to clear or draw, the sums stay zero */
+    if (n_act <= 0) {
+        if (any_event_out) {*any_event_out = 0;}
+        return 1;
+    }  /* no active particle: nothing to clear or draw, the sums stay zero */
     /* Discrete device-resident storage stays on device for n_act >= 1024; tiny-N steps
      * (<1024) stay on the fast host scan to avoid ~20k launches / ~28k fences on quiet steps. */
     const bool allow_discrete = native
@@ -2162,6 +2169,7 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
                 double d[6] = {0, 0, 0, 0, 0, 0};
                 acc.bad_age_bins += mechfb_draw_events_core(i, kp, d);
                 for (int q = 0; q < 6; ++q) {acc.diag[q] += d[q];}
+                acc.any_event |= mechfb_has_any_event_core(i, kp);
             }, Kokkos::Sum<EventSums>(sums));
         } else {
             int *d_cand = s_scratch.candidates;
@@ -2186,9 +2194,11 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
             Kokkos::parallel_reduce("mechfb_event_draws", Kokkos::RangePolicy<>(exec, 0, n_act),
                                     KOKKOS_LAMBDA(const int k, EventSums &acc) {
                 if (k >= d_count[0]) {return;}
+                const int idx = d_cand[k];
                 double d[6] = {0, 0, 0, 0, 0, 0};
-                acc.bad_age_bins += mechfb_draw_events_core(d_cand[k], kp, d);
+                acc.bad_age_bins += mechfb_draw_events_core(idx, kp, d);
                 for (int q = 0; q < 6; ++q) {acc.diag[q] += d[q];}
+                acc.any_event |= mechfb_has_any_event_core(idx, kp);
             }, Kokkos::Sum<EventSums>(sums));
         }
         ok = !gizmo_gpu_check_last_error("mechfb_event_draws", n_act, 0);
@@ -2211,9 +2221,10 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
     }
     for (int q = 0; q < 6; ++q) {diag[q] = sums.diag[q];}
     *bad_age_bins = sums.bad_age_bins;
+    if (any_event_out) {*any_event_out = (sums.any_event != 0) ? 1 : 0;}
     return 1;
 #else
-    (void) diag; (void) bad_age_bins;
+    (void) diag; (void) bad_age_bins; (void) any_event_out;
     return 0;
 #endif
 }

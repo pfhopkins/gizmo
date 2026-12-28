@@ -633,7 +633,9 @@ void merge_and_split_particles(void)
             const bool can_reuse_gas_sidx = (sidx != NULL && sidx->owned.valid
                                              && sidx->cache_tbm == (1 << 0)
                                              && sidx->cache_radius_policy == MODE_B_RADIUS_DEFAULT);
-            bool need_combined_query = !(can_reuse_gas_sidx && !gas_src_idx.empty());
+            /* Reuse standing gas SIDX only on gas-only candidate passes (100% of CAAR, gas-only M13);
+             * mixed gas+star passes take a single combined build instead of two separate builds. */
+            bool need_combined_query = !(can_reuse_gas_sidx && !gas_src_idx.empty() && star_src_idx.empty());
 
             if (!need_combined_query) {
                 gpu_neighbor_list_t gnl_gas = {};

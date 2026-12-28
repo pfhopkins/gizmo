@@ -1169,7 +1169,7 @@ double INLINE_FUNC dGfak(double a);
 double INLINE_FUNC hubble_function_external(double a);
 #endif
 
-void sink_accretion(void);
+bool sink_accretion(double *out_max_unspawned_glob);
 #ifdef SINK_WIND_SPAWN
 void get_random_orthonormal_basis(int i, uint64_t site_salt, uint64_t event, Vec3<double>& nx, Vec3<double>& ny, Vec3<double>& nz);
 void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& veldir, Vec3<double>& dpdir);
@@ -1261,6 +1261,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
                          integertime min_step, integertime max_step);
 TimestepBinEntry host_timestep_proposal(int i, integertime min_step, integertime max_step);
 bool gpu_timestep_zoom_minmax(int count, integertime *ti_min_out, integertime *ti_max_out);
+int gizmo_gpu_dedner_fastest_wavespeed(double *out_fastwavespeed, double *out_fastwavedecay);
 /* Compact inputs for host hmax updates on a lazily drifted tree. */
 struct GpuHmaxParticle {
     double radius, scalar_radius, growth;
@@ -1837,6 +1838,7 @@ void selfshield_finish_async(void);
 
 #ifdef GALSF_FB_MECHANICAL
 void determine_where_SNe_occur(void);
+bool mechanical_fb_step_known_quiet(void);
 int  mechfb_select_active_device_will_admit(int n_act);
 bool mechanical_fb_calc_toplevel(void);
 void verify_and_assign_local_mechfb_integrals(void);
@@ -1864,7 +1866,7 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double* pv
 #endif
 
 #if defined(GALSF_FB_FIRE_RT_LOCALRP)
-void radiation_pressure_winds_consolidated(void);
+bool radiation_pressure_winds_consolidated(void);
 #endif
 #ifdef GALSF_RESOLVEDISM_RADPRESSURE
 void stella_radiation_pressure(void);

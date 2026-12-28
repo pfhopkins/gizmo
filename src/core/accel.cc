@@ -342,8 +342,10 @@ void compute_stellar_feedback(void)
 #endif
 
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
-    radiation_pressure_winds_consolidated(); /* local radiation pressure */
-    gizmo_exit_bad_stop_if_requested("accel:after_local_rp"); cpu_charge(CPU_LOCALWIND, measure_time()); /* collect timings and reset clock for next timing */
+    if(!radiation_pressure_winds_consolidated()) {
+        gizmo_exit_bad_stop_if_requested("accel:after_local_rp");
+    }
+    cpu_charge(CPU_LOCALWIND, measure_time()); /* collect timings and reset clock for next timing */
 #endif
 #ifdef GALSF_RESOLVEDISM_RADPRESSURE
     stella_radiation_pressure(); /* radiation pressure on dust of single stars */

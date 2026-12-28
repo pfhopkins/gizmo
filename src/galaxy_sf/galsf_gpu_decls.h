@@ -47,9 +47,10 @@ void mechfb_run_iterative(int *active_list, int num_active,
                           int num_active_modes = 0);
 /* determine_where_SNe_occur's event draws over this step's active particles, on the device. Returns 1 when the
  * device did them (diag = this rank's {dtmean, rmean, ptotal, nhosttotal, ntotal, npossible} sums, *bad_age_bins =
- * stars whose age had no age-tracer bin) or the run is stopping; 0 when nothing was changed and the caller must
- * draw them on the host (CPU backend, host-resident particles, a model with host-only rates, or no device memory). */
-int  mechfb_eventrates_device(double diag[6], long *bad_age_bins);
+ * stars whose age had no age-tracer bin, *any_event_out = 1 if any active non-gas particle has a non-zero event count)
+ * or the run is stopping; 0 when nothing was changed and the caller must draw them on the host (CPU backend,
+ * host-resident particles, a model with host-only rates, or no device memory). */
+int  mechfb_eventrates_device(double diag[6], long *bad_age_bins, int *any_event_out);
 /* Device-side non-gas candidate filter for determine_where_SNe_occur when event draws stay on host.
  * Returns 1 on success (caller frees *selected_out via free()), 0 to fall back to host scan. */
 int  mechfb_filter_event_candidates_device(int **selected_out, int *num_selected_out);

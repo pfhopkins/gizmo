@@ -35,10 +35,14 @@
 
 
 /*  This is the parent routine for the sink (black hole, star, planet, etc) physics modules.
- *  It is called in calculate_non_standard_physics in run.c */
-void sink_accretion(void)
+ *  It is called in calculate_non_standard_physics in run.c.
+ *  Returns true when the post-sink stop poll (and, under SINK_WIND_SPAWN without
+ *  GALSF_FB_MECHANICAL_SNE_SPAWN, the global Max_Unspawned_MassUnits_fromSink reduction)
+ *  has already been performed collectively, so run.cc can skip redundant collectives. */
+bool sink_accretion(double *out_max_unspawned_glob)
 {
-    if(All.TimeStep == 0.) return; /* no evolution */
+    if(out_max_unspawned_glob) {*out_max_unspawned_glob = 0.0;}
+    if(All.TimeStep == 0.) return false; /* no evolution */
     PRINT_STATUS("Sink operations begin...");
     /* D1/S-SYNC defense-in-depth: force ghost reset at pipeline entry on every
      * step (no-op when no pool is live) so each sink GPU loop's import/cleanup
@@ -50,10 +54,44 @@ void sink_accretion(void)
 #endif
     sink_start();              /* allocates and cleans SinkTempInfo struct */
 
+#if defined(SINK_WIND_SPAWN) && !defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+    /* Fuse active-sink presence, controlled-stop vote, and Max_Unspawned_MassUnits_fromSink
+     * into one MPI_Allreduce so quiet sink steps avoid a second collective in run.cc. */
+    gizmo_stop_poll_local_drains();
+    const double loc_sink_ctrl[3] = {
+        (N_active_loc_Sink > 0) ? 1.0 : 0.0,
+        (gizmo_controlled_stop_local_reason() != NULL) ? 1.0 : 0.0,
+        Max_Unspawned_MassUnits_fromSink
+    };
+    double glob_sink_ctrl[3] = {0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_sink_ctrl, glob_sink_ctrl, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    if(glob_sink_ctrl[1] > 0.0) {
+        gizmo_exit_bad_stop_if_requested("sink:after_start");
+        return true;
+    }
+    if(glob_sink_ctrl[0] <= 0.0)
+    {
+        for(int bin = 0; bin < TIMEBINS; bin++)
+        {
+            if(TimeBinActive[bin])
+            {
+                TimeBin_Sink_mass[bin] = 0;
+                TimeBin_Sink_dynamicalmass[bin] = 0;
+                TimeBin_Sink_Mdot[bin] = 0;
+                TimeBin_Sink_Medd[bin] = 0;
+            }
+        }
+        sink_end();
+        PRINT_STATUS(" ..closing sink operations");
+        if(out_max_unspawned_glob) {*out_max_unspawned_glob = glob_sink_ctrl[2];}
+        return true;
+    }
+#else
+    gizmo_stop_poll_local_drains();
     int any_active_sink_local = gizmo_controlled_stop_local_reason() ? 2 : (N_active_loc_Sink > 0);
     int any_active_sink_global = 0;
     MPI_Allreduce(&any_active_sink_local, &any_active_sink_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(any_active_sink_global == 2) {gizmo_exit_bad_stop_if_requested("sink:after_start"); return;}
+    if(any_active_sink_global == 2) {gizmo_exit_bad_stop_if_requested("sink:after_start"); return true;}
     if(!any_active_sink_global)
     {
         /* No rank has an active sink this step: keep active-bin summary totals
@@ -72,8 +110,13 @@ void sink_accretion(void)
         }
         sink_end();
         PRINT_STATUS(" ..closing sink operations");
-        return;
+#if defined(SINK_WIND_SPAWN)
+        return false; /* GALSF_FB_MECHANICAL_SNE_SPAWN still checks active star spawn in run.cc */
+#else
+        return true;  /* stop vote already polled at sink:after_start; sink_end cannot raise a stop */
+#endif
     }
+#endif
 
 #if defined(SINK_GRAVCAPTURE_NONGAS)
     static bool s_swallow_id_clean = false;
@@ -179,6 +222,7 @@ void sink_accretion(void)
         }
     }
 #endif
+    return false;
 }
 
 

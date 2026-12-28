@@ -27,6 +27,64 @@
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
 #endif
 
+#ifdef DIVBCLEANING_DEDNER
+static void dedner_host_fastest_wavespeed(double *fastwavespeed_out, double *fastwavedecay_out);
+#endif
+
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+/* Fused 5*K-double commutative reduction for nuclear-zoom special-particle state:
+ * [0..3K-1]: xyz (MAX), [3K..4K-1]: special_particle_mass (MAX), [4K..5K-1]: accreted_mass (SUM).
+ * Single contiguous MPI_Datatype (count=1) prevents MPI from splitting a record across callbacks. */
+struct NuclearZoomReduction {
+    MPI_Datatype type = MPI_DATATYPE_NULL;
+    MPI_Op op = MPI_OP_NULL;
+};
+static void nuclear_zoom_reduce_op(void *in, void *inout, int *len, MPI_Datatype *)
+{
+    constexpr int K = SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;
+    constexpr int N = 5 * K;
+    const double *src = static_cast<const double *>(in);
+    double *dst = static_cast<double *>(inout);
+    for(int r = 0; r < *len; ++r, src += N, dst += N) {
+        for(int j = 0; j < 4 * K; ++j) {
+            if(src[j] > dst[j]) {dst[j] = src[j];}
+        }
+        for(int j = 4 * K; j < 5 * K; ++j) {
+            dst[j] += src[j];
+        }
+    }
+}
+static int nuclear_zoom_reduction_release(MPI_Comm, int, void *value, void *)
+{
+    auto &r = *static_cast<NuclearZoomReduction *>(value);
+    const int op_rc = MPI_Op_free(&r.op);
+    const int ty_rc = MPI_Type_free(&r.type);
+    return op_rc == MPI_SUCCESS ? ty_rc : op_rc;
+}
+static void nuclear_zoom_allreduce(const double *loc_buf, double *glob_buf)
+{
+    static NuclearZoomReduction reduction;
+    static const bool registered = [] {
+        int initialized = 0, finalized = 0;
+        MPI_Initialized(&initialized);
+        MPI_Finalized(&finalized);
+        int key = MPI_KEYVAL_INVALID;
+        return initialized && !finalized &&
+               MPI_Type_contiguous(5 * SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM, MPI_DOUBLE, &reduction.type) == MPI_SUCCESS &&
+               MPI_Type_commit(&reduction.type) == MPI_SUCCESS &&
+               MPI_Op_create(nuclear_zoom_reduce_op, 1, &reduction.op) == MPI_SUCCESS &&
+               MPI_Comm_create_keyval(MPI_COMM_NULL_COPY_FN, nuclear_zoom_reduction_release, &key, nullptr) == MPI_SUCCESS &&
+               MPI_Comm_set_attr(MPI_COMM_SELF, key, &reduction) == MPI_SUCCESS &&
+               MPI_Comm_free_keyval(&key) == MPI_SUCCESS;
+    }();
+    if(!registered || reduction.op == MPI_OP_NULL) {
+        gizmo_fatal_hard_exit_reviewed(90002005, "nuclear-zoom reduction outside its MPI lifetime or registration failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    MPI_Allreduce(loc_buf, glob_buf, 1, reduction.type, reduction.op, MPI_COMM_WORLD);
+}
+#endif
+
 /*! \file timestep.c
  *  routines for assigning new timesteps
  */
@@ -154,34 +212,16 @@ integertime find_timesteps(void)
     {
         double fastwavespeed = 0.0;
         double fastwavedecay = 0.0;
-        double fac_magnetic_pressure = 1. / All.cf_atime;
-#ifdef _OPENMP
-        const int wave_chunk = gizmo_omp_particle_chunk((long long) NumPart);
-#pragma omp parallel for schedule(dynamic, wave_chunk) reduction(max:fastwavespeed,fastwavedecay)
-#endif
-        for(i=0;i<NumPart;i++)
-        {
-            if(P[i].Type==0)
-            {
-                double vsig2 = 0.5  * fabs(CellP[i].MaxSignalVel); // in v_phys units //
-                double vA2_for_vsig = 0; // the magnetic term needs a density to divide by; a cell without one contributes only its sound speed, rather than an infinity that this max-reduction would then spread to every rank
-                if(CellP[i].Density > 0) {vA2_for_vsig = fac_magnetic_pressure * CellP[i].Bfield().norm_sq() / CellP[i].Density;}
-                double vsig1 = sqrt( CellP[i].effective_soundspeed()*CellP[i].effective_soundspeed() + vA2_for_vsig );
-                double vsig0 = DMAX(vsig1,vsig2);
-
-                if(vsig0 > fastwavespeed) fastwavespeed = vsig0; // physical unit
-                double hsig0 = P[i].Get_Particle_Size() * All.cf_atime; // physical unit
-                if(vsig0/hsig0 > fastwavedecay) fastwavedecay = vsig0 / hsig0; // physical unit
-            }
+        if(!gizmo_gpu_dedner_fastest_wavespeed(&fastwavespeed, &fastwavedecay)) {
+            dedner_host_fastest_wavespeed(&fastwavespeed, &fastwavedecay);
         }
         /* if desired, can just do this by domain; otherwise we use an MPI call over all domains to collect */
-        double fastwavespeed_max_glob=fastwavespeed;
-        MPI_Allreduce(&fastwavespeed, &fastwavespeed_max_glob, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        double fastwavedecay_max_glob=fastwavedecay;
-        MPI_Allreduce(&fastwavedecay, &fastwavedecay_max_glob, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        double loc_wave[2] = {fastwavespeed, fastwavedecay};
+        double glob_wave[2] = {fastwavespeed, fastwavedecay};
+        MPI_Allreduce(loc_wave, glob_wave, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         /* now set the variables */
-        All.FastestWaveSpeed = fastwavespeed_max_glob;
-        All.FastestWaveDecay = fastwavedecay_max_glob;
+        All.FastestWaveSpeed = glob_wave[0];
+        All.FastestWaveDecay = glob_wave[1];
     }
 #endif
 
@@ -357,21 +397,40 @@ integertime find_timesteps(void)
     }
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
-    MPI_Allreduce(xyz_local, xyz_global, 3*SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD); // broadcast the new position of the special particle
-    double mass_to_sum_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM],  mass_to_sum_global[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM]={0}; // define mass variables for passing
-    int k; for(k=0;k<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;k++) {mass_to_sum_local[k] = All.Mass_Accreted_By_SpecialParticle[k];}
-    MPI_Allreduce(mass_to_sum_local, mass_to_sum_global, SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD); // broadcast the mass update of the special particle
-    for(k=0;k<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;k++)
     {
-        if(xyz_global[k][0] > -1.e10) { // this indicates that the special particle was active on one task
-            All.SpecialParticle_Position_ForRefinement[k] = {xyz_global[k][0], xyz_global[k][1], xyz_global[k][2]}; // variable was updated, update global variable as needed
-            if(special_particle_active_with_this_index[k]>=0) {P[special_particle_active_with_this_index[k]].Mass += mass_to_sum_global[k]; host_walk_shadow_update_particle(special_particle_active_with_this_index[k]); special_particle_mass_local[k] += mass_to_sum_global[k];} // the special particle lives here with this id, so we can update it with this mass
-            All.Mass_Accreted_By_SpecialParticle[k] = 0; // reset this variable on all processors because we have added it now to the special particle, to conserve mass properly
+        constexpr int K = SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;
+        double loc_zoom[5 * K];
+        double glob_zoom[5 * K];
+        for(int k = 0; k < K; k++) {
+            loc_zoom[3 * k + 0] = xyz_local[k][0];
+            loc_zoom[3 * k + 1] = xyz_local[k][1];
+            loc_zoom[3 * k + 2] = xyz_local[k][2];
+            loc_zoom[3 * K + k] = special_particle_mass_local[k];
+            loc_zoom[4 * K + k] = All.Mass_Accreted_By_SpecialParticle[k];
+        }
+        nuclear_zoom_allreduce(loc_zoom, glob_zoom);
+        for(int k = 0; k < K; k++) {
+            xyz_global[k][0] = glob_zoom[3 * k + 0];
+            xyz_global[k][1] = glob_zoom[3 * k + 1];
+            xyz_global[k][2] = glob_zoom[3 * k + 2];
+            const double mass_to_sum_global_k = glob_zoom[4 * K + k];
+            double mass_global_k = glob_zoom[3 * K + k];
+            if(xyz_global[k][0] > -1.e10) { // this indicates that the special particle was active on one task
+                All.SpecialParticle_Position_ForRefinement[k] = {xyz_global[k][0], xyz_global[k][1], xyz_global[k][2]};
+                if(special_particle_active_with_this_index[k] >= 0) {
+                    P[special_particle_active_with_this_index[k]].Mass += mass_to_sum_global_k;
+                    host_walk_shadow_update_particle(special_particle_active_with_this_index[k]);
+                    special_particle_mass_local[k] += mass_to_sum_global_k;
+                }
+                All.Mass_Accreted_By_SpecialParticle[k] = 0;
+                mass_global_k += mass_to_sum_global_k;
+            }
+            special_particle_mass_global[k] = mass_global_k;
+            if(special_particle_mass_global[k] > 0) {
+                All.Mass_of_SpecialParticle[k] = special_particle_mass_global[k];
+            }
         }
     }
-    MPI_Allreduce(special_particle_mass_local, special_particle_mass_global, SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD); // broadcast the mass of the special particle
-    for(k=0;k<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;k++) {if(special_particle_mass_global[k] > 0) {All.Mass_of_SpecialParticle[k] = special_particle_mass_global[k];}} // update the mass of the special particle for everyone to use
-    // ???
 #endif
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
@@ -1112,6 +1171,32 @@ void calc_shearing_box_pos_offset(void) /* function that calculates the shear-of
 #define GIZMO_TIMESTEP_ASSIGN_HOST
 #include "timestep_functions.h"
 #undef GIZMO_TIMESTEP_ASSIGN_HOST
+
+#ifdef DIVBCLEANING_DEDNER
+static void dedner_host_fastest_wavespeed(double *fastwavespeed_out, double *fastwavedecay_out)
+{
+    double fastwavespeed = 0.0;
+    double fastwavedecay = 0.0;
+    const double fac_magnetic_pressure = 1. / All.cf_atime;
+    const int n_gas = N_gas;
+#ifdef _OPENMP
+    const int wave_chunk = gizmo_omp_particle_chunk((long long) n_gas);
+#pragma omp parallel for schedule(dynamic, wave_chunk) reduction(max:fastwavespeed,fastwavedecay)
+#endif
+    for(int i = 0; i < n_gas; i++)
+    {
+        if(P[i].Type == 0)
+        {
+            double vsig0 = 0.0, decay0 = 0.0;
+            dedner_cell_wavespeed_core(i, P, CellP, fac_magnetic_pressure, &vsig0, &decay0);
+            if(vsig0 > fastwavespeed) {fastwavespeed = vsig0;}
+            if(decay0 > fastwavedecay) {fastwavedecay = decay0;}
+        }
+    }
+    *fastwavespeed_out = fastwavespeed;
+    *fastwavedecay_out = fastwavedecay;
+}
+#endif
 
 static inline void resolve_step_and_bin(int ii, integertime raw_step,
                                         integertime *ti_out, int *bin_out,

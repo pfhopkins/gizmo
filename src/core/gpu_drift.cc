@@ -4209,3 +4209,69 @@ int gizmo_gpu_merge_split_max_star_softening(double *out_max_eps)
     return 0;
 #endif
 }
+
+int gizmo_gpu_dedner_fastest_wavespeed(double *out_fastwavespeed, double *out_fastwavedecay)
+{
+    if(!out_fastwavespeed || !out_fastwavedecay) {return 0;}
+#ifdef DIVBCLEANING_DEDNER
+    if(N_gas <= 0) {
+        *out_fastwavespeed = 0.0;
+        *out_fastwavedecay = 0.0;
+        return 1;
+    }
+    if(!P || !CellP) {return 0;}
+    if(gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()) {return 0;}
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas)) {return 0;}
+
+    const double fac_magnetic_pressure = 1. / All.cf_atime;
+    const int n_gas = N_gas;
+    const Kokkos::DefaultExecutionSpace exec;
+    using namespace particle_arena;
+    FieldMask reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM)
+                    | fields(FG_HYDRO_ACCUM) | fields(FG_THERM_COOL);
+#if defined(HYDRO_PRESSURE_SPH) || defined(COOL_MOLECFRAC_NONEQM) || defined(GENERAL_RELATIVITY)
+    reads |= fields(FG_COLD_ALL);
+#endif
+    DevicePhase phase = device_begin(reads, 0, "dedner_wavespeed");
+    const struct particle_data *kp = phase.p;
+    const struct gas_cell_data *kc = phase.cell;
+    double max_vsig = 0.0;
+    double max_decay = 0.0;
+    bool ok = false;
+    bool launched = false;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        launched = true;
+        Kokkos::parallel_reduce("gpu_dedner_wavespeed", Kokkos::RangePolicy<>(exec, 0, n_gas),
+            KOKKOS_LAMBDA(const int i, double &l_vsig, double &l_decay) {
+                if(kp[i].Type == 0) {
+                    double vsig0 = 0.0, decay0 = 0.0;
+                    dedner_cell_wavespeed_core(i, kp, kc, fac_magnetic_pressure, &vsig0, &decay0);
+                    if(vsig0 > l_vsig) {l_vsig = vsig0;}
+                    if(decay0 > l_decay) {l_decay = decay0;}
+                }
+            }, Kokkos::Max<double>(max_vsig), Kokkos::Max<double>(max_decay));
+        if(!gizmo_gpu_check_last_error("gpu_dedner_wavespeed", n_gas, 0)) {
+            ok = true;
+        }
+    } catch(const std::exception &) {
+        try {
+            exec.fence("gpu_dedner_wavespeed_err");
+        } catch(const std::exception &) {
+            if(launched) {
+                gizmo_fatal_hard_exit_reviewed(90001017,
+                    "gizmo_gpu_dedner_fastest_wavespeed: recovery fence failed with reads in flight",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        ok = false;
+    }
+    device_end(phase);
+    if(!ok) {return 0;}
+    *out_fastwavespeed = (max_vsig > 0.0) ? max_vsig : 0.0;
+    *out_fastwavedecay = (max_decay > 0.0) ? max_decay : 0.0;
+    return 1;
+#else
+    return 0;
+#endif
+}

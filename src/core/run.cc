@@ -987,8 +987,11 @@ void run(void)
         mechanical_fb_this_step_pre = mechanical_fb_this_step_pre && (All.Dt_Since_LastFBCalc_Gyr >= All.Dt_Min_Between_FBCalc_Gyr);
 #endif
         /* Overlap closing kick with mechfb_select_active_device() on DefaultExecutionSpace
-         * whenever the device selector will admit this step's active set. */
+         * whenever the device selector will admit this step's active set and mechanical
+         * feedback is not already certified globally quiet by determine_where_SNe_occur(). */
+        const bool mechanical_fb_quiet_pre = mechanical_fb_this_step_pre && mechanical_fb_step_known_quiet();
         const bool defer_second_kick = mechanical_fb_this_step_pre
+            && !mechanical_fb_quiet_pre
             && (mechfb_select_active_device_will_admit(step_active_iteration_count()) != 0);
 #else
         const bool defer_second_kick = false;
@@ -1012,10 +1015,28 @@ void run(void)
         LEDGER_STEP("pre_mech_feedback");
         if(mechanical_fb_this_step)
         {
-            const bool mfb_stop_polled = mechanical_fb_calc_toplevel();
-            gpu_finish_second_halfstep_kick();
-            if(!mfb_stop_polled) {
+            if(mechanical_fb_step_known_quiet()) {
+#if !defined(PARTICLE_EXCISION) && !defined(TURB_DRIVING) \
+    && (defined(SINK_PARTICLES) \
+        || ((defined(TRANSPORT_SUBCYCLE) || defined(COOLING)) \
+            && !defined(SUBFIND_HBT) \
+            && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) \
+            && !(defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && !defined(TRANSPORT_SUBCYCLE)) \
+            && !(defined(FOF) && defined(GALSF_SUBGRID_WINDS))))
+                /* Certified globally quiet by determine_where_SNe_occur(): skip mechanical_fb_calc_toplevel
+                 * (0 launches, 0 fences, 0 mode_ar). Only enabled when no unchecked collective/neighbor-loop
+                 * module intervenes before the next collective stop poll (sink_accretion / transport_subcycle /
+                 * cooling-SF) in calculate_non_standard_physics. */
+                gizmo_stop_poll_local_drains();
+#else
                 gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb");
+#endif
+            } else {
+                const bool mfb_stop_polled = mechanical_fb_calc_toplevel();
+                gpu_finish_second_halfstep_kick();
+                if(!mfb_stop_polled) {
+                    gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb");
+                }
             }
             cpu_charge(CPU_SNIIHEATING, measure_time());
         }
@@ -1277,33 +1298,36 @@ void calculate_non_standard_physics(void)
     if(All.Dt_Since_LastFBCalc_Gyr >= All.Dt_Min_Between_FBCalc_Gyr)
 #endif
     {
-        sink_accretion();
-        bool sink_stop_polled = false;
+        double Max_Unspawned_MassUnits_fromSink_global = 0.0;
+        bool sink_stop_polled = sink_accretion(&Max_Unspawned_MassUnits_fromSink_global);
 #ifdef SINK_WIND_SPAWN
+        if(!sink_stop_polled)
+        {
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-        step_materialize_active();
-        for(int i : ActiveParticleList) {
-            if(fire_sn_spawn_ready(i)) {Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.); break;}
-        }
+            step_materialize_active();
+            for(int i : ActiveParticleList) {
+                if(fire_sn_spawn_ready(i)) {Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.); break;}
+            }
 #endif
-        gizmo_stop_poll_local_drains();
-        double sink_red_loc[2] = {Max_Unspawned_MassUnits_fromSink,
-                                  gizmo_controlled_stop_local_reason() != NULL ? 1.0 : 0.0};
-        double sink_red_glob[2] = {0.0, 0.0};
-        MPI_Allreduce(sink_red_loc, sink_red_glob, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        double Max_Unspawned_MassUnits_fromSink_global = sink_red_glob[0];
-        if(sink_red_glob[1] > 0.0) {
-            gizmo_exit_bad_stop_if_requested("run:after_sinks");
+            gizmo_stop_poll_local_drains();
+            double sink_red_loc[2] = {Max_Unspawned_MassUnits_fromSink,
+                                      gizmo_controlled_stop_local_reason() != NULL ? 1.0 : 0.0};
+            double sink_red_glob[2] = {0.0, 0.0};
+            MPI_Allreduce(sink_red_loc, sink_red_glob, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            Max_Unspawned_MassUnits_fromSink_global = sink_red_glob[0];
+            if(sink_red_glob[1] > 0.0) {
+                gizmo_exit_bad_stop_if_requested("run:after_sinks");
+            }
+            if(Max_Unspawned_MassUnits_fromSink_global <= 1) {
+                sink_stop_polled = true;
+            }
         }
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
         {
             spawn_sink_wind_feedback();
             rearrange_particle_sequence(0, true);
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
-        }
-        else
-        {
-            sink_stop_polled = true;
+            sink_stop_polled = false;
         }
 #endif
         if(!sink_stop_polled) {

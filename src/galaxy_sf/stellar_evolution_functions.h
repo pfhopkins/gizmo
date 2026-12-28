@@ -556,6 +556,25 @@ MECHFB_EVENTRATE_FUNCTION int mechfb_draw_events_core(long i, struct particle_da
     diag[0] += dt;
     return bad_age_bin;
 }
+
+/* Superset predicate of addFB_evaluate_active_check: returns 1 if particle i has any
+ * non-zero mechanical-feedback event count this step (so returning 0 for all active
+ * particles across all ranks certifies mechanical_fb_calc_toplevel has zero work). */
+MECHFB_EVENTRATE_FUNCTION int mechfb_has_any_event_core(long i, const struct particle_data *pp)
+{
+    if(pp[i].Type <= 1) {return 0;}
+    if(pp[i].SNe_ThisTimeStep > 0) {return 1;}
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
+    if(pp[i].MassReturn_ThisTimeStep > 0) {return 1;}
+#ifdef GALSF_FB_FIRE_RPROCESS
+    if(pp[i].RProcessEvent_ThisTimeStep > 0) {return 1;}
+#endif
+#ifdef GALSF_FB_FIRE_AGE_TRACERS
+    if(pp[i].AgeDeposition_ThisTimeStep > 0) {return 1;}
+#endif
+#endif
+    return 0;
+}
 #endif /* GALSF_FB_MECHANICAL */
 #endif /* (GALSF_FB_MECHANICAL || GALSF_FB_THERMAL) && MECHFB_EVENTRATES_TU */
 

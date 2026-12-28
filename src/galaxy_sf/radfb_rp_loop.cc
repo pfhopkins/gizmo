@@ -709,7 +709,7 @@ static void radfb_rp_write_momwinds_log(const double glob_pre[4], int ran_runner
                  mom_supply, mom_coupled, avg_v, avg_taufac);
 }
 
-void radiation_pressure_winds_consolidated(void)
+bool radiation_pressure_winds_consolidated(void)
 {
     /* Build the gated active list with per-source LocalIn. Mirrors legacy
      * radfb_local_gpu.cc:162-182 (deterministic stochastic gate; only firing
@@ -831,15 +831,18 @@ void radiation_pressure_winds_consolidated(void)
     }
     const int num_active = (int)active_src.size();
 
-    /* Collective-symmetry + pre-work log sums in one Allreduce: every rank
-     * agrees on global firing count (exact in IEEE-754 double up to 2^53).
-     * Short-circuit ONLY if globally zero firing sources, skipping both the
-     * runner and the post-work diagnostic Reduce (post-work totals are 0). */
-    const double loc_pre[4] = {radfb_rp_log_n_checked, (double) num_active,
-                               radfb_rp_log_sum_radius, radfb_rp_log_mom_supply};
-    double glob_pre[4] = {0.0, 0.0, 0.0, 0.0};
-    MPI_Allreduce(loc_pre, glob_pre, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    if (glob_pre[1] <= 0.0) {radfb_rp_write_momwinds_log(glob_pre, /*ran_runner=*/0); return;}
+    /* Collective-symmetry + pre-work log sums + stop vote in one Allreduce:
+     * every rank agrees on global stop and firing count (exact in IEEE-754 double
+     * up to 2^53). Short-circuit ONLY if stopping or globally zero firing sources,
+     * returning true so accel.cc skips the redundant accel:after_local_rp poll. */
+    gizmo_stop_poll_local_drains();
+    const double loc_pre[5] = {radfb_rp_log_n_checked, (double) num_active,
+                               radfb_rp_log_sum_radius, radfb_rp_log_mom_supply,
+                               (gizmo_controlled_stop_local_reason() != NULL) ? 1.0 : 0.0};
+    double glob_pre[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_pre, glob_pre, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    if (glob_pre[4] > 0.0) {gizmo_exit_bad_stop_if_requested("accel:after_local_rp"); return true;}
+    if (glob_pre[1] <= 0.0) {radfb_rp_write_momwinds_log(glob_pre, /*ran_runner=*/0); return true;}
 
     /* Aux carries non-owning pointers to the toplevel-owned active arrays.
      * iter_index is set by reset_per_iter_device_context on every iter.
@@ -874,12 +877,7 @@ void radiation_pressure_winds_consolidated(void)
     run_neighbor_loop_iterative<RadFBRPSpec>(args);
 
     radfb_rp_write_momwinds_log(glob_pre, /*ran_runner=*/1);
-
-    /* host_locals + active_src are stack-local std::vectors; their lifetime
-     * extends through the runner call. apply_active_writeback reads
-     * accum.jet_momentum_used per active (post-runner internal pass) and
-     * mutates P_host[i].NewStar_Momentum_For_JetFeedback — reads no host
-     * buffer. */
+    return false;
 }
 
 #else  /* !GALSF_FB_FIRE_RT_LOCALRP */
