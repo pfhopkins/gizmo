@@ -1012,9 +1012,15 @@ static inline bool ss_pre_cool_capture_needed(void)
      * skip scanning all TotN_gas cells (12.2M on m13z0) when no window can open before step 1! */
     if(All.NumCurrentTiStep <= 0) {return false;}
     /* Law 2 HBM3e zero-thrash gate: when backed off with 0 open windows/calibrations, the next
-     * step cannot vote anyway -> skip host scan of CellP[] completely (prevents HBM3e->CPU faults)! */
+     * step cannot vote anyway -> skip host scan of CellP[] completely (prevents HBM3e->CPU faults)!
+     * On GPU device-resident runs, also skip scanning millions of coarse-bin CellP[] entries on
+     * full-box steps (>65536 active) when no pocket/calibration is open (deep pockets are <=16384
+     * cells, and ss_lookup_pre_cool_hydro_dtu has a clean physical PdV fallback on first open). */
     if(g_ss_ctx.backoff_until_step > (long long)All.NumCurrentTiStep + 1LL) {return false;}
     if(All.TotNumPart > 5000000LL && g_ss_ctx.stat_windows == 0 && g_ss_ctx.backoff_interval >= 8LL) {return false;}
+    if(!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
+       gizmo_particle_storage_device_reads_in_place() &&
+       ActiveParticleList.size() > 65536u) {return false;}
     /* Global occupied-bin span check (0 collectives: All.HighestOccupiedTimeBin &
      * LowestOccupiedTimeBinGlobal are already globally reduced by GIZMO's native timeline!). */
     const int bin_span = (int)All.HighestOccupiedTimeBin - (int)LowestOccupiedTimeBinGlobal;
@@ -8401,7 +8407,7 @@ bool ml_superstep_should_vote_this_step(void)
             const int new_lo   = (int)((sig >> 16) & 0xFFu);
             const int new_hi   = (int)((sig >>  8) & 0xFFu);
             const int new_lg   = (int)( sig        & 0xFFu);
-            const bool major_shift = (g_ss_ctx.backoff_interval > 0LL) &&
+            const bool major_shift = (g_ss_ctx.backoff_sig != 0ULL && g_ss_ctx.backoff_interval > 0LL) &&
                                      (((new_hi - new_lo) >= (old_hi - old_lo) + 2) ||
                                       (new_lg >= old_lg + 2));
             if(major_shift) {
@@ -8577,6 +8583,20 @@ void ml_superstep_pre_timestep_layout(void)
     if(!ml_superstep_runtime_config_supported()) {return;}
     const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL;
     if(GlobNumForceUpdate < min_act_gate) {return;}
+    /* Law 2 HBM3e zero-thrash gate: run.cc already flushes rearrange_particle_sequence() after
+     * particle creation/conversion phases. Never force redundant move_particles() + host-scanning
+     * rearrange_particle_sequence(1) (which also calls gravity_last_ninter_invalidate() and evicts
+     * GB200 HBM3e P[] pages!) unless a rank actually has pending splits/conversions! */
+    int loc_pending_layout = (Gas_split > 0) ? 1 : 0;
+#ifdef GALSF
+    if(Stars_converted != 0) {loc_pending_layout = 1;}
+#endif
+#if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
+    if(Grains_promoted != 0) {loc_pending_layout = 1;}
+#endif
+    int glob_pending_layout = 0;
+    MPI_Allreduce(&loc_pending_layout, &glob_pending_layout, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(!glob_pending_layout) {return;}
     g_ss_ctx.stat_pre_layout_calls++;
     /* Complete any pending local layout BEFORE find_timesteps() Pass 1 collects candidates so
      * ActiveParticleList, step_bin_arr, and P[] remain 100% immutable across Pass 1 -> Vote -> Pass 2.
@@ -10723,7 +10743,22 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                        (!cf_elig_masks || ml_ss_mp_coord::cf_pocket_masks_ready())) ? 1 : 0;
         int cap_all = 0;
         MPI_Allreduce(&cap_loc, &cap_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-        if(!cap_all) {return;}
+        if(!cap_all) {
+            if(g_ss_ctx.pot_kind == 0 && !g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0 &&
+               !ml_ss_mp_coord::cf_has_any_active_calibration()) {
+                int lo_b = 0, hi_b = 0;
+                long long n_deep = 0LL, est_skip = 0LL;
+                uint64_t sig = 0ULL;
+                ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
+                g_ss_ctx.backoff_sig      = sig;
+                const long long bo_cap    = (g_ss_ctx.stat_windows == 0) ? 512LL : 64LL;
+                const long long bo_init   = (All.TotNumPart > 5000000LL && g_ss_ctx.stat_windows == 0) ? 4LL : 2LL;
+                g_ss_ctx.backoff_interval = (g_ss_ctx.backoff_interval <= 0LL)
+                                          ? bo_init : std::min(bo_cap, g_ss_ctx.backoff_interval * 2LL);
+                g_ss_ctx.backoff_until_step = (long long)All.NumCurrentTiStep + g_ss_ctx.backoff_interval;
+            }
+            return;
+        }
     }
     {
         int *ab = g_ss_act_bin_scratch.data();
@@ -12815,9 +12850,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 if(ml_ss_mp_coord::g_cf_open_count == cf_open_before &&
                    ml_ss_mp_coord::g_cf_open_count == 0 &&
                    !ml_ss_mp_coord::cf_has_any_active_calibration()) {
-                    const long long cf_bo_cap = (g_ss_ctx.stat_windows == 0) ? 512LL : 64LL;
+                    const long long cf_bo_cap  = (g_ss_ctx.stat_windows == 0) ? 512LL : 64LL;
+                    const long long cf_bo_init = (All.TotNumPart > 5000000LL && g_ss_ctx.stat_windows == 0) ? 4LL : 2LL;
                     g_ss_ctx.cf_backoff_interval = (g_ss_ctx.cf_backoff_interval <= 0LL)
-                                                 ? 2LL : std::min(cf_bo_cap, g_ss_ctx.cf_backoff_interval * 2LL);
+                                                 ? cf_bo_init : std::min(cf_bo_cap, g_ss_ctx.cf_backoff_interval * 2LL);
                     g_ss_ctx.cf_backoff_until_step = (long long)All.NumCurrentTiStep + g_ss_ctx.cf_backoff_interval;
                     ml_ss_mp_coord::cf_spatial_grid_invalidate();
                 } else {
@@ -12832,7 +12868,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
     /* Coarse-signature cost-weighted backoff for Primary+CoreFlow voting when 0 windows open:
      * keeps Regime 2 (gate open, 0 commits / forced-veto / all-OOD) <= 0.5% ex-IO wallclock! */
-    if(g_ss_ctx.pot_kind == 0 && All.NumCurrentTiStep > 0) {
+    if(g_ss_ctx.pot_kind == 0 && (All.NumCurrentTiStep > 0 || All.TotNumPart > 5000000LL)) {
         if(!g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0 &&
            !g_ss_ctx.primary_just_closed &&
            !ml_ss_mp_coord::cf_has_any_active_calibration() && g_ss_ctx.nn_async_phase == 0) {
@@ -12842,8 +12878,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
             g_ss_ctx.backoff_sig      = sig;
             const long long bo_cap    = (g_ss_ctx.stat_windows == 0) ? 512LL : 64LL;
+            const long long bo_init   = (All.TotNumPart > 5000000LL && g_ss_ctx.stat_windows == 0) ? 4LL : 2LL;
             g_ss_ctx.backoff_interval = (g_ss_ctx.backoff_interval <= 0LL)
-                                      ? 2LL : std::min(bo_cap, g_ss_ctx.backoff_interval * 2LL);
+                                      ? bo_init : std::min(bo_cap, g_ss_ctx.backoff_interval * 2LL);
             g_ss_ctx.backoff_until_step = (long long)All.NumCurrentTiStep + g_ss_ctx.backoff_interval;
             ml_ss_mp_coord::cf_spatial_grid_invalidate();
         } else {

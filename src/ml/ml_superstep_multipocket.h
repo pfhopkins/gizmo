@@ -303,6 +303,8 @@ static inline void cf_clear_face_sync_bins(void)
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {g_cf_pockets[r].pending_face_sync_bin = 0;}
 }
 
+static inline void cf_free_grid_dev_scratch(void);
+
 static inline void cf_free_face_track_uvm(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -310,6 +312,7 @@ static inline void cf_free_face_track_uvm(void)
     if(g_cf_face_off_uvm)   {gizmo_gpu_free_shared(g_cf_face_off_uvm);   g_cf_face_off_uvm   = nullptr;}
     if(g_cf_face_xc_uvm)    {gizmo_gpu_free_shared(g_cf_face_xc_uvm);    g_cf_face_xc_uvm    = nullptr;}
     if(g_cf_face_accum_uvm) {gizmo_gpu_free_shared(g_cf_face_accum_uvm); g_cf_face_accum_uvm = nullptr;}
+    cf_free_grid_dev_scratch();
 #endif
     g_cf_face_last_n_active = 0;
     g_cf_face_stage_failed  = false;
@@ -2801,6 +2804,47 @@ struct CfSpatialGrid {
         last_sync_step = cur_step;
     }
 
+    struct DevNodeStat {
+        double  v2_max;
+        double  h_gas_max;
+        double  divv_gas_max;
+        int64_t ti_min_gas;
+        int     has_gas;
+        int     has_nonfinite;
+    };
+
+    int         *d_cell_buf   = nullptr;
+    int          d_cell_cap   = 0;
+    DevNodeStat *d_nstat_buf  = nullptr;
+
+    void free_device_scratch(void) noexcept
+    {
+#ifndef GIZMO_ML_STANDALONE_TEST
+        if(d_cell_buf)  {gizmo_gpu_free_device(d_cell_buf);  d_cell_buf  = nullptr; d_cell_cap = 0;}
+        if(d_nstat_buf) {gizmo_gpu_free_device(d_nstat_buf); d_nstat_buf = nullptr;}
+#endif
+    }
+
+    static KOKKOS_INLINE_FUNCTION void atomic_max_d(double *addr, double val)
+    {
+        double old = *addr;
+        while(val > old) {
+            double prev = Kokkos::atomic_compare_exchange(addr, old, val);
+            if(prev == old) {return;}
+            old = prev;
+        }
+    }
+
+    static KOKKOS_INLINE_FUNCTION void atomic_min_i64(int64_t *addr, int64_t val)
+    {
+        int64_t old = *addr;
+        while(val < old) {
+            int64_t prev = Kokkos::atomic_compare_exchange(addr, old, val);
+            if(prev == old) {return;}
+            old = prev;
+        }
+    }
+
     bool sync_active(uint64_t topo_ep, int n_act, bool allow_full_rebuild)
     {
         const long long cur_step = (long long)All.NumCurrentTiStep;
@@ -2835,6 +2879,207 @@ struct CfSpatialGrid {
             if(NumPart <= 0) {return true;}
             double lo[3] = {1.0e30, 1.0e30, 1.0e30}, hi[3] = {-1.0e30, -1.0e30, -1.0e30};
             const bool any_nonper = !cf_axis_is_periodic(0) || !cf_axis_is_periodic(1) || !cf_axis_is_periodic(2);
+            const double bL0 = cf_periodic_box_len(0), bL1 = cf_periodic_box_len(1), bL2 = cf_periodic_box_len(2);
+            const integertime ti_now_b = All.Ti_Current;
+#ifndef GIZMO_ML_STANDALONE_TEST
+            /* Law 2 GPU-resident HBM3e zero-thrash path: read P[] strictly in-place on GPU so
+             * large production runs (23.8M STARFORGE, 35.7M FIF, 31.5M m13z0, 12.4M FIRE-big)
+             * NEVER migrate gigabytes of P[] from HBM3e to CPU DRAM during spatial-grid rebuilds! */
+            bool gpu_done = false;
+            if(!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
+               gizmo_particle_storage_device_reads_in_place() &&
+               NumPart >= 8192)
+            {
+                if(NumPart > d_cell_cap) {
+                    int *nb = (int *)gizmo_gpu_alloc_device((size_t)NumPart * sizeof(int), "ml_cf_grid_cell");
+                    if(nb) {
+                        if(d_cell_buf) {gizmo_gpu_free_device(d_cell_buf);}
+                        d_cell_buf = nb; d_cell_cap = NumPart;
+                    }
+                }
+                if(!d_nstat_buf) {
+                    d_nstat_buf = (DevNodeStat *)gizmo_gpu_alloc_device((size_t)NC * sizeof(DevNodeStat), "ml_cf_grid_nstat");
+                }
+                if(d_cell_buf && d_cell_cap >= NumPart && d_nstat_buf) {
+                    try {
+                        GIZMO_GPU_ENSURE_ALL_FRESH();
+                        const Kokkos::DefaultExecutionSpace ex{};
+                        const struct particle_data *kp = P;
+                        const int n_p = NumPart;
+                        const double df_unit = (All.ComovingIntegrationOn == 0)
+                            ? (double)All.Timebase_interval
+                            : ((ti_now_b >= 1024)
+                                   ? (get_drift_factor(ti_now_b - 1024, ti_now_b, 0, 0) / 1024.0)
+                                   : ((ti_now_b > 0) ? (get_drift_factor(0, ti_now_b, 0, 0) / (double)ti_now_b)
+                                                     : (double)All.Timebase_interval));
+                        if(any_nonper) {
+                            const int per0 = (bL0 > 0.0) ? 1 : 0;
+                            const int per1 = (bL1 > 0.0) ? 1 : 0;
+                            const int per2 = (bL2 > 0.0) ? 1 : 0;
+                            Kokkos::parallel_reduce("ml_cf_grid_bbox_gpu", Kokkos::RangePolicy<>(ex, 0, n_p),
+                                KOKKOS_LAMBDA(const int i, double &l0, double &l1, double &l2,
+                                                           double &h0, double &h1, double &h2) {
+                                    double px = (double)kp[i].Pos[0];
+                                    double py = (double)kp[i].Pos[1];
+                                    double pz = (double)kp[i].Pos[2];
+                                    if(kp[i].Ti_current != ti_now_b) {
+                                        const double df_l = (double)(ti_now_b - kp[i].Ti_current) * df_unit;
+                                        px += (double)kp[i].Vel[0] * df_l;
+                                        py += (double)kp[i].Vel[1] * df_l;
+                                        pz += (double)kp[i].Vel[2] * df_l;
+                                    }
+                                    if(!per0 && isfinite(px)) {if(px < l0) l0 = px; if(px > h0) h0 = px;}
+                                    if(!per1 && isfinite(py)) {if(py < l1) l1 = py; if(py > h1) h1 = py;}
+                                    if(!per2 && isfinite(pz)) {if(pz < l2) l2 = pz; if(pz > h2) h2 = pz;}
+                                },
+                                Kokkos::Min<double>(lo[0]), Kokkos::Min<double>(lo[1]), Kokkos::Min<double>(lo[2]),
+                                Kokkos::Max<double>(hi[0]), Kokkos::Max<double>(hi[1]), Kokkos::Max<double>(hi[2]));
+                            ex.fence("ml_cf_grid_bbox");
+                        }
+                        double cw[3] = {1.0, 1.0, 1.0};
+                        cell_w_min = 1.0e30;
+                        for(int d = 0; d < 3; d++) {
+                            const double bL = cf_periodic_box_len(d);
+                            if(bL > 0.0) {
+                                gmin[d]  = 0.0;
+                                inv_w[d] = (double)G / std::max(1.0e-12, bL);
+                            } else {
+                                const double span = std::max(1.0e-6, hi[d] - lo[d]);
+                                gmin[d]  = lo[d] - 0.05 * span;
+                                inv_w[d] = (double)G / (1.10 * span);
+                            }
+                            cw[d] = 1.0 / inv_w[d];
+                            if(cw[d] < cell_w_min) {cell_w_min = cw[d];}
+                        }
+                        for(int iz = 0; iz < G; iz++) {
+                            for(int iy = 0; iy < G; iy++) {
+                                for(int ix = 0; ix < G; ix++) {
+                                    Node &nd = nodes[(size_t)((iz * G + iy) * G + ix)];
+                                    nd.cmin[0] = gmin[0] + (double)ix * cw[0]; nd.cmax[0] = nd.cmin[0] + cw[0];
+                                    nd.cmin[1] = gmin[1] + (double)iy * cw[1]; nd.cmax[1] = nd.cmin[1] + cw[1];
+                                    nd.cmin[2] = gmin[2] + (double)iz * cw[2]; nd.cmax[2] = nd.cmin[2] + cw[2];
+                                    nd.inv_w[0] = (double)SUB_G / cw[0];
+                                    nd.inv_w[1] = (double)SUB_G / cw[1];
+                                    nd.inv_w[2] = (double)SUB_G / cw[2];
+                                    nd.parent = -1; nd.child_base = -1; nd.head = -1; nd.count = 0; nd.depth = 0;
+                                    nd.h_gas_max = 0.0; nd.divv_gas_max = 0.0; nd.ti_min_gas = -1; nd.v_max = 0.0; nd.has_gas = false;
+                                }
+                            }
+                        }
+                        DevNodeStat *d_ns = d_nstat_buf;
+                        int *d_c = d_cell_buf;
+                        const int64_t ti_init_max = (int64_t)ti_now_b;
+                        Kokkos::parallel_for("ml_cf_grid_init_ns", Kokkos::RangePolicy<>(ex, 0, NC),
+                            KOKKOS_LAMBDA(const int c) {
+                                d_ns[c].v2_max        = 0.0;
+                                d_ns[c].h_gas_max     = 0.0;
+                                d_ns[c].divv_gas_max  = 0.0;
+                                d_ns[c].ti_min_gas    = ti_init_max;
+                                d_ns[c].has_gas       = 0;
+                                d_ns[c].has_nonfinite = 0;
+                            });
+                        double v2_max = 0.0, a2_max = 0.0, m_sum = 0.0, h_gmax = 0.0, dv_gmax = 0.0;
+                        int64_t ti_gmin = ti_init_max;
+                        int hg_any = 0, nf_any = 0;
+                        const double gm0 = gmin[0], gm1 = gmin[1], gm2 = gmin[2];
+                        const double iw0 = inv_w[0], iw1 = inv_w[1], iw2 = inv_w[2];
+                        Kokkos::parallel_reduce("ml_cf_grid_build_gpu", Kokkos::RangePolicy<>(ex, 0, n_p),
+                            KOKKOS_LAMBDA(const int i, double &l_v2, double &l_a2, double &l_m,
+                                                       double &l_h, double &l_dv, int64_t &l_ti,
+                                                       int &l_hg, int &l_nf) {
+                                const double mi = (double)kp[i].Mass;
+                                if(isfinite(mi) && mi > 0.0) {l_m += mi;}
+                                const double vx = (double)kp[i].Vel[0], vy = (double)kp[i].Vel[1], vz = (double)kp[i].Vel[2];
+                                const double v2 = vx*vx + vy*vy + vz*vz;
+                                if(isfinite(v2) && v2 > l_v2) {l_v2 = v2;}
+                                const double ax = (double)kp[i].GravAccel[0], ay = (double)kp[i].GravAccel[1], az = (double)kp[i].GravAccel[2];
+                                const double a2 = ax*ax + ay*ay + az*az;
+                                if(isfinite(a2) && a2 > l_a2) {l_a2 = a2;}
+                                double px = (double)kp[i].Pos[0], py = (double)kp[i].Pos[1], pz = (double)kp[i].Pos[2];
+                                if(kp[i].Ti_current != ti_now_b) {
+                                    const double df_l = (double)(ti_now_b - kp[i].Ti_current) * df_unit;
+                                    px += vx * df_l; py += vy * df_l; pz += vz * df_l;
+                                }
+                                if(bL0 > 0.0 && (px < 0.0 || px >= bL0)) {px = fmod(px, bL0); if(px < 0.0) px += bL0;}
+                                if(bL1 > 0.0 && (py < 0.0 || py >= bL1)) {py = fmod(py, bL1); if(py < 0.0) py += bL1;}
+                                if(bL2 > 0.0 && (pz < 0.0 || pz >= bL2)) {pz = fmod(pz, bL2); if(pz < 0.0) pz += bL2;}
+                                int ix = isfinite(px) ? (int)floor((px - gm0) * iw0) : 0;
+                                int iy = isfinite(py) ? (int)floor((py - gm1) * iw1) : 0;
+                                int iz = isfinite(pz) ? (int)floor((pz - gm2) * iw2) : 0;
+                                if(ix < 0) ix = 0; else if(ix >= G) ix = G - 1;
+                                if(iy < 0) iy = 0; else if(iy >= G) iy = G - 1;
+                                if(iz < 0) iz = 0; else if(iz >= G) iz = G - 1;
+                                const int c = (iz * G + iy) * G + ix;
+                                d_c[i] = c;
+                                if(isfinite(v2) && v2 > d_ns[c].v2_max) {atomic_max_d(&d_ns[c].v2_max, v2);}
+                                if(kp[i].Type == 0) {
+                                    l_hg = 1;
+                                    if(!d_ns[c].has_gas) {d_ns[c].has_gas = 1;}
+                                    const double hk = (double)kp[i].KernelRadius;
+                                    const double raw_dv = (double)kp[i].Particle_DivVel;
+                                    if(!isfinite(hk) || !isfinite(raw_dv)) {
+                                        l_nf = 1;
+                                        d_ns[c].has_nonfinite = 1;
+                                    }
+                                    if(isfinite(hk)) {
+                                        if(hk > l_h) {l_h = hk;}
+                                        if(hk > d_ns[c].h_gas_max) {atomic_max_d(&d_ns[c].h_gas_max, hk);}
+                                    }
+                                    if(isfinite(raw_dv)) {
+                                        if(raw_dv > l_dv) {l_dv = raw_dv;}
+                                        if(raw_dv > d_ns[c].divv_gas_max) {atomic_max_d(&d_ns[c].divv_gas_max, raw_dv);}
+                                    }
+                                    const int64_t tic = (int64_t)kp[i].Ti_current;
+                                    if(tic < l_ti) {l_ti = tic;}
+                                    if(tic < d_ns[c].ti_min_gas) {atomic_min_i64(&d_ns[c].ti_min_gas, tic);}
+                                }
+                            },
+                            Kokkos::Max<double>(v2_max), Kokkos::Max<double>(a2_max), Kokkos::Sum<double>(m_sum),
+                            Kokkos::Max<double>(h_gmax), Kokkos::Max<double>(dv_gmax), Kokkos::Min<int64_t>(ti_gmin),
+                            Kokkos::BOr<int>(hg_any), Kokkos::BOr<int>(nf_any));
+                        std::vector<DevNodeStat> h_ns((size_t)NC);
+                        Kokkos::deep_copy(ex,
+                            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(cell.data(), (size_t)n_p),
+                            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_c, (size_t)n_p));
+                        Kokkos::deep_copy(ex,
+                            Kokkos::View<DevNodeStat*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_ns.data(), (size_t)NC),
+                            Kokkos::View<const DevNodeStat*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ns, (size_t)NC));
+                        ex.fence("ml_cf_grid_d2h");
+                        for(int c = 0; c < NC; c++) {
+                            Node &nd = nodes[(size_t)c];
+                            nd.v_max        = std::sqrt(std::max(0.0, h_ns[(size_t)c].v2_max));
+                            nd.has_gas      = (h_ns[(size_t)c].has_gas != 0);
+                            nd.h_gas_max    = h_ns[(size_t)c].h_gas_max;
+                            nd.divv_gas_max = h_ns[(size_t)c].divv_gas_max;
+                            nd.ti_min_gas   = nd.has_gas ? h_ns[(size_t)c].ti_min_gas : -1;
+                        }
+                        /* Link prev/next strictly from the contiguous host int cell[] array (ZERO host reads of P[]!) */
+                        for(int i = 0; i < n_p; i++) {
+                            const int c = cell[(size_t)i];
+                            Node &nd = nodes[(size_t)c];
+                            const int h = nd.head;
+                            next[(size_t)i] = h;
+                            prev[(size_t)i] = -1;
+                            if(h >= 0) {prev[(size_t)h] = i;}
+                            nd.head = i;
+                            nd.count++;
+                        }
+                        has_gas_loc      = (hg_any != 0);
+                        has_nonfinite_h  = (nf_any != 0);
+                        v_max_loc        = std::sqrt(std::max(0.0, v2_max));
+                        a_max_loc        = std::sqrt(std::max(0.0, a2_max));
+                        m_tot_loc        = m_sum;
+                        h_gas_max_loc    = h_gmax;
+                        divv_gas_max_loc = dv_gmax;
+                        ti_min_gas_loc   = has_gas_loc ? ti_gmin : -1;
+                        gpu_done = true;
+                    } catch(...) {
+                        gpu_done = false;
+                    }
+                }
+            }
+            if(gpu_done) {return true;}
+#endif
             if(any_nonper) {
                 for(int i = 0; i < NumPart; i++) {
                     double pos_c[3];
@@ -2883,10 +3128,8 @@ struct CfSpatialGrid {
             double h_gmax = 0.0;
             double dv_gmax = 0.0;
             int64_t ti_gmin = (int64_t)All.Ti_Current;
-            const double bL0 = cf_periodic_box_len(0), bL1 = cf_periodic_box_len(1), bL2 = cf_periodic_box_len(2);
             const double gm0 = gmin[0], gm1 = gmin[1], gm2 = gmin[2];
             const double iw0 = inv_w[0], iw1 = inv_w[1], iw2 = inv_w[2];
-            const integertime ti_now_b = All.Ti_Current;
             /* OpenMP-parallel pass computes root cell, v2_max, h_gmax, divv_gmax, and ti_gmin across all CPU cores */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(max:v2_max, h_gmax, dv_gmax) reduction(min:ti_gmin) if(NumPart >= 4096)
@@ -3233,6 +3476,11 @@ struct CfSpatialGrid {
 };
 
 static CfSpatialGrid g_cf_spatial_grid;
+
+static inline void cf_free_grid_dev_scratch(void)
+{
+    g_cf_spatial_grid.free_device_scratch();
+}
 
 static inline bool cf_allow_full_grid_rebuild(void)
 {
