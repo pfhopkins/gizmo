@@ -4358,19 +4358,27 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     MPI_Allreduce(&n_act, &glob_n_act, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(glob_n_act < 32) {return;}
     int loc_max_b = 0, glob_max_b = 0;
+    int loc_min_b = TIMEBINS, glob_min_b = TIMEBINS;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(max:loc_max_b) if(n_act >= 4096)
+#pragma omp parallel for schedule(static) reduction(max:loc_max_b) reduction(min:loc_min_b) if(n_act >= 4096)
 #endif
     for(int k = 0; k < n_act; k++) {
         const int i = ActiveParticleList[(size_t)k];
-        if(act_bin_by_p[i] > loc_max_b) {loc_max_b = act_bin_by_p[i];}
+        const int bi = act_bin_by_p[i];
+        if(bi > loc_max_b) {loc_max_b = bi;}
+        if(bi >= 0 && bi < loc_min_b) {loc_min_b = bi;}
     }
     MPI_Allreduce(&loc_max_b, &glob_max_b, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(glob_max_b < 4) {return;}
+    MPI_Allreduce(&loc_min_b, &glob_min_b, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(glob_max_b < 4 || glob_min_b >= TIMEBINS) {return;}
 
-    /* Collect ONLY deep-hierarchy active candidates (b <= glob_max_b - 3) once in OpenMP (~0.01% of NumPart
-     * on 31.5M full steps!), eliminating 4x O(NumPart) serial scans in the multi-pocket seed loop! */
-    const int deep_b_cut = glob_max_b - 3;
+    /* Collect ONLY deep-hierarchy active candidates once in OpenMP. On >500k multi-level zooms
+     * (e.g. 35.7M FIF spanning bins 41..59 where 24.4M cells have b<=56), focus strictly on the
+     * deepest 4 occupied levels (b <= min(glob_max_b-3, glob_min_b+3), ~3k cells instead of 24.4M!)
+     * so seed discovery never scans millions of coarse particles on the CPU host (Law 2!). */
+    const int deep_b_cut = (All.TotNumPart > 500000LL)
+        ? std::min(glob_max_b - 3, glob_min_b + 3)
+        : (glob_max_b - 3);
     std::vector<int> deep_act_idx;
     if(n_act >= 4096) {
 #ifdef _OPENMP
@@ -4523,10 +4531,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * triggers the adaptive zoom-in loop (r_max_allowed *= 0.5) in <2 ms instead of walking &
          * splitting millions of particles on a single CPU thread (Law 2 zero-thrash!). */
         const int sparse_visit_cap = (All.TotNumPart > 500000LL)
-            ? 65536
+            ? 16384
             : (cf_allow_full_grid_rebuild() ? 0 : std::max(16384, 16 * n_act));
+        const int max_zooms = (All.TotNumPart > 500000LL) ? 4 : 8;
         int trunc_any = 1;
-        for(int zoom = 0; zoom < 8 && trunc_any != 0 && r_max_allowed >= r_min_cand; zoom++) {
+        for(int zoom = 0; zoom < max_zooms && trunc_any != 0 && r_max_allowed >= r_min_cand; zoom++) {
             for(int s = 0; s < N_RCAND; s++) {
                 const double frac = (double)s / (double)(N_RCAND - 1);
                 r_cands[s] = r_min_cand * std::pow(std::max(1.0, r_max_allowed / r_min_cand), frac);
@@ -4577,6 +4586,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             g_cf_disc_rej_trunc++;
             cf_record_reject_cooldown(seed_x, std::max(0.05, r_min_cand), loc_seed_bin);
             excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, std::max(0.05, r_min_cand)});
+            if(All.TotNumPart > 5000000LL) {break;}
             continue;
         }
         int glob_s_act[N_RCAND] = {0}, glob_s_inact[N_RCAND] = {0}, glob_s_gas[N_RCAND] = {0}, glob_s_inact_inf[N_RCAND] = {0};
