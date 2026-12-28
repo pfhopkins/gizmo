@@ -68,6 +68,9 @@ struct Field {
 const Field *fields(size_t &count);
 const Field *find_field(const char *name, Storage storage);
 
+/* Identify a domain routing counter owned by the native scheduler. */
+bool is_native_work_counter(const char *name, Storage storage);
+
 /* Native catalogue layout and interpretation. Bind this once at producer
  * registration, along with any runtime configuration and external attachments. */
 uint64_t state_catalogue_schema_identity();

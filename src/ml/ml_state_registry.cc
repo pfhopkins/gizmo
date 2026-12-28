@@ -126,10 +126,13 @@ constexpr auto stellar_fields = stellar_catalogue();
 struct ByteRange {
     size_t begin;
     size_t end;
+    const char *work_counter_name = nullptr;
 };
 
 #define EXCL_RANGE(type, member) \
     ByteRange{offsetof(type, member), offsetof(type, member) + sizeof(decltype(type::member))}
+#define WORK_RANGE(type, member) \
+    ByteRange{offsetof(type, member), offsetof(type, member) + sizeof(decltype(type::member)), #member}
 
 /* Explicit native-owned particle_data exclusion ranges preserved across FullPhysics restore:
  *  - Identity & scheduler ownership (ID, ID_child_number, ID_generation, Type, TimeBin, wakeup)
@@ -187,11 +190,11 @@ constexpr ByteRange particle_exclusions_raw[] = {
     EXCL_RANGE(particle_data, submark),
     EXCL_RANGE(particle_data, origindex),
 #endif
-    EXCL_RANGE(particle_data, GravWork),
-    EXCL_RANGE(particle_data, MinGravWorkBin),
+    WORK_RANGE(particle_data, GravWork),
+    WORK_RANGE(particle_data, MinGravWorkBin),
 #if defined(GALSF) && !defined(CHIMES)
-    EXCL_RANGE(particle_data, MinExtraWorkBin),
-    EXCL_RANGE(particle_data, ExtraWorkEstimate),
+    WORK_RANGE(particle_data, MinExtraWorkBin),
+    WORK_RANGE(particle_data, ExtraWorkEstimate),
 #endif
     EXCL_RANGE(particle_data, wakeup),
 #ifdef KETJU_REGULARIZATION
@@ -204,14 +207,15 @@ constexpr ByteRange particle_exclusions_raw[] = {
  *  - Live domain load-balance counters (HydroWorkEstimate, MinHydroWorkBin)
  *  - External neighbor-pass pair counter (MetalExchangeNumPairs) */
 constexpr ByteRange cell_exclusions_raw[] = {
-    EXCL_RANGE(gas_cell_data, HydroWorkEstimate),
-    EXCL_RANGE(gas_cell_data, MinHydroWorkBin),
+    WORK_RANGE(gas_cell_data, HydroWorkEstimate),
+    WORK_RANGE(gas_cell_data, MinHydroWorkBin),
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     EXCL_RANGE(gas_cell_data, MetalExchangeNumPairs),
 #endif
 };
 
 #undef EXCL_RANGE
+#undef WORK_RANGE
 
 template<size_t N>
 constexpr bool valid_exclusions(const ByteRange (&ranges)[N], size_t row_size)
@@ -763,10 +767,16 @@ uint64_t layout_identity()
             sizeof(particle_data), sizeof(gas_cell_data), wakeup_offset,
             particle_exclusions.size(), cell_exclusions.size()};
         uint64_t h = ml_fnv1a64_bytes(sizes, sizeof(sizes));
-        h = ml_fnv1a64_bytes(particle_exclusions.data(),
-                             particle_exclusions.size() * sizeof(ByteRange), h);
-        h = ml_fnv1a64_bytes(cell_exclusions.data(),
-                             cell_exclusions.size() * sizeof(ByteRange), h);
+        /* Preserve the original begin/end byte sequence for saved layouts.
+         * Work-counter names are query metadata and their addresses vary by rank. */
+        const auto hash_exclusions = [&h](const auto &ranges) {
+            for(const auto &range : ranges) {
+                const size_t bounds[] = {range.begin, range.end};
+                h = ml_fnv1a64_bytes(bounds, sizeof(bounds), h);
+            }
+        };
+        hash_exclusions(particle_exclusions);
+        hash_exclusions(cell_exclusions);
         for(const Field &field : catalogue) {
             h = ml_fnv1a64_bytes(field.name, std::strlen(field.name) + 1, h);
             const size_t extent[] = {
@@ -936,6 +946,20 @@ const Field *find_field(const char *name, Storage storage)
         }
     }
     return nullptr;
+}
+
+bool is_native_work_counter(const char *name, Storage storage)
+{
+    if(!name) {return false;}
+    const auto contains = [name](const auto &ranges) {
+        for(const auto &range : ranges) {
+            if(range.work_counter_name && std::strcmp(range.work_counter_name, name) == 0) {return true;}
+        }
+        return false;
+    };
+    if(storage == Storage::Particle) {return contains(particle_exclusions);}
+    if(storage == Storage::Cell) {return contains(cell_exclusions);}
+    return false;
 }
 
 const RestoreSpan *full_restore_spans(Storage storage, size_t &count)
@@ -1234,6 +1258,14 @@ bool self_test_all(MPI_Comm comm)
        !find_field("NV_T", Storage::Cell) ||
        !find_field("NumNgb", Storage::Particle) ||
        !find_field("DrkernNgbFactor", Storage::Particle)) {
+        ok = 0;
+    }
+    if(!is_native_work_counter("GravWork", Storage::Particle) ||
+       !is_native_work_counter("HydroWorkEstimate", Storage::Cell) ||
+       is_native_work_counter("GravWork", Storage::Cell) ||
+       is_native_work_counter("dp", Storage::Particle) ||
+       is_native_work_counter("InternalEnergy", Storage::Cell) ||
+       is_native_work_counter(nullptr, Storage::Particle)) {
         ok = 0;
     }
 
