@@ -16,6 +16,7 @@
 void transport_subcycle_exchange_fluxes(int transport_sub);  /* recompute the RT + CR transport rates for sub-step transport_sub */
 void transport_subcycle_kick(int transport_sub);
 void transport_subcycle_prepare_topology(void); /* build active list + ghost pool + shared CSR just before the subcycle loop (run.cc) */
+void transport_subcycle_setup_poll(const char *poll_site); /* collective stop poll fused with sub-step cache admission vote (run.cc) */
 extern "C" void tsub_hbm_mirror_invalidate(void);
 extern "C" void tsub_hbm_mirror_mark_dirty(int index);
 extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *indices, int count);

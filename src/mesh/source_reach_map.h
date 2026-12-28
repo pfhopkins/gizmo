@@ -55,6 +55,8 @@ SourceReachCoverage source_reach_map_coverage();
  * build). Charges any build/collective time to CPU_TREEBUILD via cpu_charge_child so every caller attributes map work
  * uniformly. Collective; rank-uniform. */
 void source_reach_map_build_if_due(void);
+/* True (rank-uniform) iff source_reach_map_build_if_due() has a deferred build or post-hmax stale refresh pending. */
+int  source_reach_map_build_is_due(void);
 /* End-of-hydro fallback variant: invokes source_reach_map_build_if_due() unless the current tree is unmapped and has
  * already recorded discoveries (!g_map_this_tree && g_n_tree > 0), so a final discovery that just enabled g_wanted
  * does not trigger a speculative map build right before tree close with zero mapped discoveries. Collective; rank-uniform. */

@@ -3600,6 +3600,12 @@ void source_reach_map_build(int usable)
     release_all();
 }
 
+int source_reach_map_build_is_due(void)
+{
+    return (g_wanted && g_tree_ti == All.Ti_Current
+            && (!g_valid || force_hmax_refresh_generation() != g_build_hmax_gen)) ? 1 : 0;
+}
+
 void source_reach_map_build_if_due(void)
 {
     if(!g_wanted || g_tree_ti != All.Ti_Current) {return;}   /* rank-uniform */

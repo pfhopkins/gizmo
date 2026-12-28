@@ -2493,7 +2493,11 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 int pack_rc = -1;
                 bool pack_fenced_recover = false;
                 try {
-                    if(piggyback_home) {gx_wire_home_tail_write(d_sbuf, d_send_slots, staged, rb, home_off, sender_locals);}
+                    const bool inline_tail_in_pack = piggyback_home && rec->pack_writes_home_tail
+                        && (rb >= home_off + sizeof(int));
+                    if(piggyback_home && !inline_tail_in_pack) {
+                        gx_wire_home_tail_write(d_sbuf, d_send_slots, staged, rb, home_off, sender_locals);
+                    }
                     const GxPackFenceDeferScope defer_fence(defer_fwd_pack_fence);
                     pack_rc = rec->pack_device(d_send_slots, d_sbuf, staged, rb);
                 } catch(...) {
@@ -3156,9 +3160,13 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
  * rank that met it. */
 enum { GX_WALK_EXPORT_OK = 0, GX_WALK_EXPORT_UNAVAILABLE = 1, GX_WALK_EXPORT_ALLOC_FAIL = 2,
        GX_WALK_EXPORT_RECEIVER_FAIL = 3 };
+static constexpr int GX_FUSED_CTRL_MAX_TASKS = 256;
+
 struct gx_walk_export_result {
     int *device_send_slots;
     int status;   /* a GX_WALK_EXPORT_* value, uniform across ranks */
+    bool has_fused_recv_count;
+    int fused_recv_count[GX_FUSED_CTRL_MAX_TASKS];
 };
 
 // The GPU receiver uses this dense slot map on large receives. The host
@@ -3252,24 +3260,29 @@ static void gx_walk_export_discover(
      * above 1 previously had to fall back to broadcast. */
     const double walker_j_reach_scale = spec->j_radius_scale * spec->safety_factor;
     /* (a) tree availability — collective all-or-none (a rank-local skip would deadlock the
-     * envelope Alltoallv below / the caller's compare Allreduce).  The fused count header the
-     * exchange's first collective needs is provisioned here and its failure rides in the same
-     * vote, so no rank can fail to reach that Alltoall alone (persistent: O(1) once sized). */
-    int hdr_ok = 1;
-    try {
-        g_gx_corridor_scratch.env_hdr_s.resize(2 * (size_t)NTask);
-        g_gx_corridor_scratch.env_hdr_r.resize(2 * (size_t)NTask);
-    } catch(const std::bad_alloc &) {
-        hdr_ok = 0;
+     * envelope Alltoallv below / the caller's compare Allreduce).  When no source-reach map
+     * build or stale-refresh is due and NTask <= GX_FUSED_CTRL_MAX_TASKS, fold tree/scratch
+     * availability directly into the envelope-header Alltoall using a fixed stack buffer. */
+    const bool fold_ok_all = (NTask > 1 && NTask <= GX_FUSED_CTRL_MAX_TASKS
+                              && (search_mode == NGB_SEARCH_ONEWAY || !source_reach_map_build_is_due()));
+    const bool tree_ok_local = (All.TreeNodeIndexBase > 0 && Nodes != NULL && Nextnode != NULL);
+    if(!fold_ok_all) {
+        int hdr_ok = 1;
+        try {
+            g_gx_corridor_scratch.env_hdr_s.resize(2 * (size_t)NTask);
+            g_gx_corridor_scratch.env_hdr_r.resize(2 * (size_t)NTask);
+        } catch(const std::bad_alloc &) {
+            hdr_ok = 0;
+        }
+        int ok_local[2] = {tree_ok_local ? 1 : 0, hdr_ok};
+        int ok_all[2] = {0, 0};
+        MPI_Allreduce(ok_local, ok_all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(!ok_all[0]) { if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE; return; }
+        if(!ok_all[1]) { if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
+        if(search_mode != NGB_SEARCH_ONEWAY) {source_reach_map_build_if_due();}   /* collective; rank-uniform condition */
     }
-    int ok_local[2] = {(All.TreeNodeIndexBase > 0 && Nodes != NULL && Nextnode != NULL) ? 1 : 0, hdr_ok};
-    int ok_all[2] = {0, 0};
-    MPI_Allreduce(ok_local, ok_all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!ok_all[0]) { if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE; return; }
-    if(!ok_all[1]) { if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
-    if(search_mode != NGB_SEARCH_ONEWAY) {source_reach_map_build_if_due();}   /* collective; rank-uniform condition */
     g_gx_corridor_diag.walk_pro += MPI_Wtime() - walk_pro_t0;
-    const double gate_t0 = MPI_Wtime();   /* this discovery's own time, from the common start the vote above gives */
+    const double gate_t0 = MPI_Wtime();   /* this discovery's own time */
     /* Cold-call probe: with no map yet and one buildable now, bound BOTH the sender walk
      * (before payload alloc/Alltoallv) and the receiver walk by the map's estimated cost.
      * Any rank exceeding probe_budget stops its walk and votes through the collective gate
@@ -3291,11 +3304,11 @@ static void gx_walk_export_discover(
      * Persistent thread-local scratch avoids 2*nthr*NTask (~14,336 at 1024 ranks) std::vector
      * heap alloc/free churn on every corridor call (including zero-query calls). */
     const double diag_sender_t0 = MPI_Wtime();
-    int walk_alloc_ok = 1;
+    int walk_alloc_ok = tree_ok_local ? 1 : 0;
     const ModeBTopleafMap *map_ptr = nullptr;
     const SourceReachSplitPrep *split_prep_ptr = nullptr;
     try {
-        if(n_local_queries > 0) {map_ptr = &mode_b_topleaf_map_current();}
+        if(walk_alloc_ok && n_local_queries > 0) {map_ptr = &mode_b_topleaf_map_current();}
     } catch(const std::bad_alloc &) {
         walk_alloc_ok = 0;
     }
@@ -3374,10 +3387,10 @@ static void gx_walk_export_discover(
     const bool discrete_hbm_sender = gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
     const bool vol_probe_armed = allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now();
-    const bool srm_gpu_ready = (search_mode == NGB_SEARCH_SYMMETRIC)
+    const bool srm_gpu_ready = walk_alloc_ok && (search_mode == NGB_SEARCH_SYMMETRIC)
         && source_reach_map_is_valid_for_gpu_sender(supply_mask, walker_j_reach_scale);
-    const bool srm_work_ok = gx_sender_admit_discrete_hbm_sym(n_local_queries, supply_mask, walker_j_reach_scale);
-    const bool flat_sym_ok = !vol_probe_armed && (search_mode == NGB_SEARCH_SYMMETRIC)
+    const bool srm_work_ok = walk_alloc_ok && gx_sender_admit_discrete_hbm_sym(n_local_queries, supply_mask, walker_j_reach_scale);
+    const bool flat_sym_ok = walk_alloc_ok && !vol_probe_armed && (search_mode == NGB_SEARCH_SYMMETRIC)
         && gx_sender_admit_flat_sym(n_local_queries);
     const bool try_gpu_sender = walk_alloc_ok && map_ptr && probe_budget <= 0.0 &&
         ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0
@@ -3664,10 +3677,10 @@ static void gx_walk_export_discover(
     const double env_prep_t0 = MPI_Wtime();
     const bool direct_device_send = device_sender_done
         && (!device_has_fallback || hybrid_direct_ok);
-    /* Keep two int words per peer. The second word is zero on scratch failure,
-     * negative for the ordinary agreement, and max_peer_send + 1 when the
-     * sender and receive capacity have both been secured. */
-    const int a_ok_local = (walk_alloc_ok && sc && sd && rc && rd) ? 1 : 0;
+    /* Keep two int words per peer. The second word is -2 on unavailable tree,
+     * zero on scratch failure, -1 for the ordinary agreement, and max_peer_send + 1
+     * when the sender and receive capacity have both been secured. */
+    const int a_ok_local = (tree_ok_local && walk_alloc_ok && sc && sd && rc && rd) ? 1 : 0;
     /* Per-peer counts are bounded by this rank's query set, but the prefix sums and
      * totals are not: the typed Alltoallv below consumes int displacements, so a value
      * past INT_MAX cannot be represented and would wrap into a NEGATIVE displacement,
@@ -3697,7 +3710,7 @@ static void gx_walk_export_discover(
             else {tot_s_pre_ok = false;}
         }
     }
-    int env_admission = a_ok_local ? -1 : 0;
+    int env_admission = !tree_ok_local ? -2 : (a_ok_local ? -1 : 0);
     if(a_ok_local && envelope_direct && env_range_ok && !probe_stopped
        && probe_budget <= 0.0 && !vol_probe_armed && sc[ThisTask] == 0) {
         const int max_peer_send = *std::max_element(sc, sc + NTask);
@@ -3729,18 +3742,23 @@ static void gx_walk_export_discover(
     }
     bool agreed_envelope_window = true;
     {
-        std::vector<int> &hs = scratch.env_hdr_s, &hr = scratch.env_hdr_r;   /* sized at admission (a) */
+        int stack_hs[2 * GX_FUSED_CTRL_MAX_TASKS];
+        int stack_hr[2 * GX_FUSED_CTRL_MAX_TASKS];
+        int *hs = fold_ok_all ? stack_hs : scratch.env_hdr_s.data();
+        int *hr = fold_ok_all ? stack_hr : scratch.env_hdr_r.data();
         for(int t = 0; t < NTask; t++) {
             hs[2 * (size_t)t] = a_ok_local ? sc[t] : 0;
             hs[2 * (size_t)t + 1] = env_admission;
         }
         OTH_SPLIT_START();   /* the sender walk and send buffers are ready */
-        MPI_Alltoall(hs.data(), 2, MPI_INT, hr.data(), 2, MPI_INT, MPI_COMM_WORLD);
+        MPI_Alltoall(hs, 2, MPI_INT, hr, 2, MPI_INT, MPI_COMM_WORLD);
+        int tree_ok_all = 1;
         int a_ok_all = 1;
         long long recv_bound = 0;
         for(int t = 0; t < NTask; t++) {
             const int admission = hr[2 * (size_t)t + 1];
-            a_ok_all &= admission != 0;
+            if(admission == -2) {tree_ok_all = 0;}
+            if(admission == 0 || admission == -2) {a_ok_all = 0;}
             agreed_envelope_window &= admission > 0;
             if(admission > 0) {recv_bound += admission - 1;}
         }
@@ -3748,11 +3766,11 @@ static void gx_walk_export_discover(
          * rank receives the same maxima. An inconclusive bound uses the exact
          * rank-local range/probe/allocation vote below. */
         agreed_envelope_window &= recv_bound <= (long long)window_envelopes;
-        if(!a_ok_all) {
+        if(!tree_ok_all || !a_ok_all) {
             gx_clear_and_trim_sender_scratch();
             gx_device_sender_result_release(&device_sender_result);
             scratch.trim_if_large();
-            if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL;
+            if(res) res->status = !tree_ok_all ? GX_WALK_EXPORT_UNAVAILABLE : GX_WALK_EXPORT_ALLOC_FAIL;
             return;
         }
         for(int t = 0; t < NTask; t++) {rc[t] = hr[2 * (size_t)t];}
@@ -4214,12 +4232,36 @@ static void gx_walk_export_discover(
      * the count and payload exchanges that follow. */
     /* the same vote carries the source-reach map gate's timings (its decision is taken from the result, on every rank) */
     constexpr int sent_vote = 1 + SOURCE_REACH_GATE_NVOTE, received_vote = sent_vote + 1;
-    long long gate_vote[received_vote + 1], gate_all[received_vote + 1];
+    constexpr int gate_words = received_vote + 1;
+    long long gate_vote[gate_words], gate_all[gate_words];
     gate_vote[0] = (long long) receiver_ok;
     source_reach_map_gate_fill(gate_vote + 1, MPI_Wtime() - gate_t0, probe_stopped, (long long) n_local_queries);
     gate_vote[sent_vote] = -tot_s;
     gate_vote[received_vote] = -tot_r;
-    MPI_Allreduce(gate_vote, gate_all, received_vote + 1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+    const bool fuse_post_recv = (NTask > 1 && NTask <= GX_FUSED_CTRL_MAX_TASKS && res != nullptr);
+    if(fuse_post_recv) {
+        constexpr int kFusedStride = 1 + gate_words;
+        long long fsend[kFusedStride * GX_FUSED_CTRL_MAX_TASKS];
+        long long frecv[kFusedStride * GX_FUSED_CTRL_MAX_TASKS];
+        for(int t = 0; t < NTask; ++t) {
+            long long *row = fsend + (size_t)t * kFusedStride;
+            row[0] = (receiver_ok && send_set && send_set->count) ? (long long)send_set->count[t] : 0LL;
+            for(int k = 0; k < gate_words; ++k) {row[1 + k] = gate_vote[k];}
+        }
+        MPI_Alltoall(fsend, kFusedStride, MPI_LONG_LONG, frecv, kFusedStride, MPI_LONG_LONG, MPI_COMM_WORLD);
+        for(int k = 0; k < gate_words; ++k) {gate_all[k] = frecv[1 + k];}
+        for(int r = 1; r < NTask; ++r) {
+            const long long *row = frecv + (size_t)r * kFusedStride;
+            for(int k = 0; k < gate_words; ++k) {
+                if(row[1 + k] < gate_all[k]) {gate_all[k] = row[1 + k];}
+            }
+        }
+        for(int r = 0; r < NTask; ++r) {
+            res->fused_recv_count[r] = (int)frecv[(size_t)r * kFusedStride + 0];
+        }
+    } else {
+        MPI_Allreduce(gate_vote, gate_all, gate_words, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+    }
     const int receiver_ok_all = (int) gate_all[0];
     source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
     if(receiver_ok_all && search_mode == NGB_SEARCH_SYMMETRIC && gate_all[1 + SOURCE_REACH_GATE_STOPPED] == 0) {
@@ -4245,7 +4287,10 @@ static void gx_walk_export_discover(
         if(res) res->status = GX_WALK_EXPORT_RECEIVER_FAIL;
         return;
     }
-    if(res) res->status = GX_WALK_EXPORT_OK;
+    if(res) {
+        res->has_fused_recv_count = fuse_post_recv;
+        res->status = GX_WALK_EXPORT_OK;
+    }
 }
 
 /* Non-finite test that survives fast-math (isnan/isfinite may fold to false under
@@ -4521,7 +4566,11 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     int *send_count = scratch.rd_sc.data(); int *recv_count = scratch.rd_rc.data();
     int *send_disp = scratch.rd_sd.data(); int *recv_disp = scratch.rd_rd.data();
     for(int t = 0; t < NTask; t++) { send_count[t] = send_set->count[t]; recv_count[t] = 0; }
-    MPI_Alltoall(send_count, 1, MPI_INT, recv_count, 1, MPI_INT, MPI_COMM_WORLD);
+    if(walk_export_res.has_fused_recv_count) {
+        memcpy(recv_count, walk_export_res.fused_recv_count, (size_t)NTask * sizeof(int));
+    } else {
+        MPI_Alltoall(send_count, 1, MPI_INT, recv_count, 1, MPI_INT, MPI_COMM_WORLD);
+    }
     /* CHECKED int64 totals + prefix displacements (same rationale as the tile
      * impl). Request-driven is the last-resort Mode-A discovery — there is NO
      * further fallback — so both a representation overflow and a particle-slot
@@ -6493,6 +6542,55 @@ void ghost_corridor_plan_restore_parked(bool matching_layout)
         g_corridor_plan.layout = particle_arena::layout_stamp();
     }
     gx_corridor_plan_discard_parked();
+}
+
+int ghost_corridor_plan_can_restore_now(size_t rec_bytes, int require_inactive_range,
+                                        int require_active_range, int require_all_range)
+{
+    if(rec_bytes == 0 || gizmo_controlled_stop_local_reason() != nullptr) {return 0;}
+    if(g_restored_send_slots_ti != All.Ti_Current) {return 0;}
+    if(!gizmo_mpi_gpu_direct_enabled() || !gizmo_particle_storage_device_reads_in_place()
+       || gizmo_gpu_is_host_backend()) {return 0;}
+    const GhostStridePlan &p = g_parked_corridor_plan;
+    if(!p.valid || !p.device_maps || p.built_ti != All.Ti_Current
+       || p.layout.generation != particle_arena::layout_stamp().generation
+       || p.max_rec_bytes < rec_bytes) {return 0;}
+    const size_t n_peers = p.peers.size();
+    auto check_range = [&](int r, int &max_ns, int &max_nr) -> bool {
+        if(!p.flat_built[r] || !p.dev_flat_built[r]) {return false;}
+        if(p.send_peer_off[r].size() != n_peers + 1 || p.recv_peer_off[r].size() != n_peers + 1) {return false;}
+        const int ns = p.send_peer_off[r].back();
+        const int nr = p.recv_peer_off[r].back();
+        if(ns < 0 || nr < 0) {return false;}
+        if(ns > 0 && !p.d_send_flat[r]) {return false;}
+        if(nr > 0 && !p.d_recv_flat[r]) {return false;}
+        if((size_t)ns > SIZE_MAX / rec_bytes || (size_t)nr > SIZE_MAX / rec_bytes) {return false;}
+        if(ns > max_ns) {max_ns = ns;}
+        if(nr > max_nr) {max_nr = nr;}
+        return true;
+    };
+    int max_ns = 0, max_nr = 0;
+    if(require_all_range && !check_range(GHOST_CORRIDOR_ALL_GHOSTS, max_ns, max_nr)) {return 0;}
+    if(require_inactive_range && !check_range(GHOST_CORRIDOR_INACTIVE_GAS, max_ns, max_nr)) {return 0;}
+    if(require_active_range && !check_range(GHOST_CORRIDOR_ACTIVE_GAS, max_ns, max_nr)) {return 0;}
+    if(g_corridor_bufs.reqs.size() < 2 * n_peers + 1 || g_corridor_bufs.statuses.size() < 2 * n_peers + 1) {return 0;}
+    if(max_ns > 0 && (!g_corridor_bufs.d_send_buf || g_corridor_bufs.d_send_cap < (size_t)max_ns * rec_bytes)) {return 0;}
+    if(max_nr > 0) {
+        const size_t need_r = (size_t)max_nr * rec_bytes;
+        /* Both receive slots must be idle so gx_plan_recv_acquire() cannot encounter
+         * a failing event poll/wait on an unrelated busy slot. */
+        if(g_corridor_bufs.recv[0].in_use || g_corridor_bufs.recv[1].in_use) {return 0;}
+        bool have_slot = false;
+        for(int i = 0; i < 2; ++i) {
+            if(g_corridor_bufs.recv[i].buf && g_corridor_bufs.recv[i].cap >= need_r
+               && g_corridor_bufs.recv[i].reader_done != nullptr) {
+                have_slot = true;
+                break;
+            }
+        }
+        if(!have_slot) {return 0;}
+    }
+    return 1;
 }
 
 int ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_inactive_range,

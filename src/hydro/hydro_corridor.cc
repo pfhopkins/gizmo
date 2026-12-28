@@ -239,6 +239,8 @@ static const ghost_compact_record corridor_import_record = {
     NULL, NULL,
     corridor_import_pack_device,
     corridor_import_unpack_device,
+    true,
+    false,
     true
 };
 

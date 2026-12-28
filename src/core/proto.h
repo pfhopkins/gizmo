@@ -1445,6 +1445,7 @@ struct ghost_compact_record {
     int (*unpack_device)(const int *d_slots, const char *d_buf, int n, size_t rb, const int *h_slots, int class_id);
     bool native_hydro = false;  /* On GTL, admit both device callbacks or fail the protocol. */
     bool device_direct = false; /* Opt verified device-native transport records into gx_corridor_run_direct without hydro diag accounting. */
+    bool pack_writes_home_tail = false; /* pack_device writes the piggyback [owner, 0] tail at offset bytes when rb >= bytes + sizeof(int). */
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);
@@ -1514,6 +1515,8 @@ int  ghost_corridor_plan_build(size_t max_rec_bytes,
 int  ghost_corridor_plan_is_valid(void);
 int  ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_inactive_range,
                                                   int require_active_range = 0, int require_all_range = 1);
+int  ghost_corridor_plan_can_restore_now(size_t rec_bytes, int require_inactive_range,
+                                         int require_active_range = 0, int require_all_range = 1);
 int  ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_id);
 int  ghost_corridor_plan_run_restore(const struct ghost_compact_record *rec, int range_id,
                                      int pool_intact = 0);

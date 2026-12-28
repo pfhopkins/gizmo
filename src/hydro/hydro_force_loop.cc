@@ -1706,13 +1706,25 @@ int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t r
 #else
         const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
 #endif
+        const size_t home_off = sizeof(struct corridor_import_payload);
+        const bool write_home_tail = (rb >= home_off + sizeof(int));
+        const bool pad_home_tail = (rb >= home_off + 2 * sizeof(int));
         Kokkos::parallel_for("corridor_import_pack_dev", policy,
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
                 const int k = team.league_rank();
-                auto *dst = reinterpret_cast<struct corridor_import_payload *>(d_buf + (size_t)k * rb);
+                char *rec_buf = d_buf + (size_t)k * rb;
+                auto *dst = reinterpret_cast<struct corridor_import_payload *>(rec_buf);
                 const int s = d_slots[k];
                 /* Zero record cooperatively for deterministic wire padding (exact parity with host). */
                 hf_team_zero_bytes(team, dst, sizeof(*dst));
+                if(write_home_tail && team.team_rank() == 0) {
+                    const int owner = (s >= 0 && s < ntot) ? s : INT_MIN;
+                    memcpy(rec_buf + home_off, &owner, sizeof(int));
+                    if(pad_home_tail) {
+                        const int zero = 0;
+                        memcpy(rec_buf + home_off + sizeof(int), &zero, sizeof(int));
+                    }
+                }
                 if(s < 0 || s >= ntot) { return; }
                 team.team_barrier();
                 const struct particle_data &p = P_d[s];
