@@ -1164,15 +1164,15 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             const double mean_x1 = st_sum_x1[sb] * inv_n;
                             const double var_x1  = st_sq_x1[sb] * inv_n - mean_x1 * mean_x1;
                             const double cov_ex1 = st_sum_ex1[sb] * inv_n - mean_e * mean_x1;
-                            const double slope_u = (var_x1 > 1.0e-4) ? fabs(cov_ex1 / var_x1) : 0.0;
+                            const bool slope_ok  = (st_nv[sb] >= 2 && var_x1 > 1.0e-4 && fabs(cov_ex1 / var_x1) <= 0.004);
                             const double ru_tol_st = std::min(as.rmse_tol, 0.25 * rms_dxi + 0.0025);
                             const double mu_tol_st = std::min(0.003, 0.05 * rms_dxi + 0.0005);
                             const double rne = sqrt(st_sq_ne[sb] * inv_n);
                             const double rhi = sqrt(st_sq_hi[sb] * inv_n);
                             const double ne_tol_st = as.box.hi_log_mode ? 0.015 : 0.06;
                             const double hi_tol_st = as.box.hi_log_mode ? 0.080 : 0.05;
-                            const bool dense_ok  = (st_nv[sb] >= min_st_n && ru <= ru_tol_st && mu <= mu_tol_st && slope_u <= 0.004 && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= 0.45);
-                            const bool sparse_ok = (st_nv[sb] < min_st_n && ru <= ru_tol_st && mu <= mu_tol_st && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= ru_tol_st && rmse_val <= as.rmse_tol);
+                            const bool dense_ok  = (st_nv[sb] >= min_st_n && slope_ok && ru <= ru_tol_st && mu <= mu_tol_st && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= 0.45);
+                            const bool sparse_ok = (st_nv[sb] < min_st_n && slope_ok && ru <= ru_tol_st && mu <= mu_tol_st && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= ru_tol_st && rmse_val <= as.rmse_tol);
                             if(dense_ok || sparse_ok) {
                                 cert_mask |= (uint16_t)(1u << sb);
                                 n_cert_strata++;
