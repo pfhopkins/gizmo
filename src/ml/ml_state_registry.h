@@ -373,7 +373,8 @@ enum class DeviceRegionStage : uint8_t { Empty, Capture, Prepare, Apply };
 enum DeviceRegionFault : uint64_t {
     DeviceBadRow = 1, DeviceDuplicateRow = 2, DeviceDuplicateToken = 4,
     DeviceOwnerChanged = 8, DeviceTypeChanged = 16, DeviceKeyChanged = 32,
-    DeviceMassMismatch = 64, DeviceRetired = 128, DeviceControlChanged = 256
+    DeviceMassMismatch = 64, // reserved ABI bit; unequal native P/Cell masses are valid state
+    DeviceRetired = 128, DeviceControlChanged = 256
 };
 struct DeviceRegionStatus {
     uint64_t generation = 0, faults = 0;

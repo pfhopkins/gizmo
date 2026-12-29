@@ -13,6 +13,10 @@
 #include <new>
 #include <vector>
 
+// Same reviewed hard-stop API declared in core/proto.h; avoid importing native
+// allvars/layout headers into this standalone GPU-portable library TU.
+[[noreturn]] void gizmo_fatal_hard_exit_reviewed(int, const char *, const char *, int, const char *);
+
 namespace ml_boundary {
 namespace {
 
@@ -368,14 +372,32 @@ OwnerStatus OwnerLedger::check_authority(bool payload) const
                                            n.cells, n.cell_stride, n.cell_slots) ||
        !native_exchange_current(authority_.exchange)) {return OwnerStatus::AuthorityChanged;}
     const auto &exchange = authority_.exchange.expected;
-    if(exchange.topology != window_.topology || exchange.schema != window_.schema) {return OwnerStatus::Invalid;}
-    if(!payload) {return OwnerStatus::Ready;}
+    OwnerStatus malformed = (exchange.topology != window_.topology || exchange.schema != window_.schema)
+        ? OwnerStatus::Invalid : OwnerStatus::Ready;
+    if(payload && malformed != OwnerStatus::Ready) {
+        const auto claims = check_authority(false);
+        return claims == OwnerStatus::AuthorityChanged ? claims : malformed;
+    }
     for(size_t segment = 0; segment < authority_.exchange.segment_count; ++segment) {
         const auto source = authority_.exchange.segments[segment];
-        const auto segment_status = validate_owner_segment(authority_.local, source, window_);
-        if(segment_status != OwnerStatus::Ready) {return segment_status;}
+        if(payload) {
+            const auto segment_status = validate_owner_segment(authority_.local, source, window_);
+            if(segment_status != OwnerStatus::Ready) {
+                if(segment_status == OwnerStatus::AuthorityChanged) {return segment_status;}
+                // One failure-only pass, never a successful-path extra scan.
+                // The false path accumulates malformed receipts and cannot
+                // recurse, so later safely reachable claims still dominate.
+                const auto claims = check_authority(false);
+                return claims == OwnerStatus::AuthorityChanged ? claims : segment_status;
+            }
+        }
         const auto &s = source.expected;
         for(size_t r = 0; r < s.count.records; ++r) {
+            if(!payload) {
+                const auto claims = validate_owner_claims(authority_.local, source, r);
+                if(claims == OwnerStatus::AuthorityChanged) {return claims;}
+                if(claims != OwnerStatus::Ready) {malformed = claims;}
+            }
             const auto &entry = s.records[r];
             auto bound = [&](const OwnerEndpoint &owner) {
                 if(!owner.local) {return true;} // accepted native transport, not local ghost authority
@@ -383,13 +405,16 @@ OwnerStatus OwnerLedger::check_authority(bool payload) const
                     authority_.binding->row(owner.binding_member) == owner.row &&
                     authority_.binding->token(owner.binding_member) == owner.token;
             };
-            if(!bound(entry.producer)) {return OwnerStatus::AuthorityChanged;}
+            if(owner_endpoint_wellformed(entry.producer) && !bound(entry.producer)) {return OwnerStatus::AuthorityChanged;}
+            if(entry.affected_begin > s.count.affected || entry.affected_count > s.count.affected-entry.affected_begin ||
+               (entry.affected_count && !s.affected)) {malformed = OwnerStatus::Invalid; continue;}
             for(size_t i = 0; i < entry.affected_count; ++i) {
-                if(!bound(s.affected[entry.affected_begin + i])) {return OwnerStatus::AuthorityChanged;}
+                const auto &owner = s.affected[entry.affected_begin + i];
+                if(owner_endpoint_wellformed(owner) && !bound(owner)) {return OwnerStatus::AuthorityChanged;}
             }
         }
     }
-    return OwnerStatus::Ready;
+    return malformed;
 }
 
 OwnerStatus OwnerLedger::begin(Window window, HostOwnerAuthority host, OwnerLedgerStorage storage)
@@ -555,7 +580,11 @@ OwnerStatus prepare_owner_ledger_device(ml_state::DeviceExecutionRef execution, 
         if(bad) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete));}
     });
     Kokkos::parallel_for("ml_boundary_record_index", Policy(exec, 0, records), KOKKOS_LAMBDA(size_t i) {
-        if(Kokkos::atomic_fetch_add(&status->fault, uint32_t(0))) {return;}
+        // A prior payload fault must not hide another record's stale owner.
+        // Reauthenticate directory storage before even reading its offsets.
+        if(!ml_state::device_native_current(local) || !native_exchange_control_current(exchange)) {
+            Kokkos::atomic_exchange(&status->fault, uint32_t(OwnerStatus::AuthorityChanged)); return;
+        }
         size_t lo = 0, hi = exchange.segment_count;
         while(lo < hi) {
             const size_t mid = lo + (hi-lo)/2;
@@ -563,23 +592,36 @@ OwnerStatus prepare_owner_ledger_device(ml_state::DeviceExecutionRef execution, 
         }
         if(!lo) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete)); return;}
         const size_t segment = lo-1;
+        if(!native_exchange_segment_current(exchange, segment)) {
+            Kokkos::atomic_exchange(&status->fault, uint32_t(OwnerStatus::AuthorityChanged)); return;
+        }
         const auto &s = exchange.segments[segment].expected;
         const size_t ordinal = i-s.record_offset;
         if(ordinal >= s.count.records) {
             Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete)); return;
         }
-        const auto result = validate_owner_receipt(local, exchange.segments[segment], ordinal, window);
+        const auto result = Kokkos::atomic_fetch_add(&status->fault, uint32_t(0))
+            ? validate_owner_claims(local, exchange.segments[segment], ordinal)
+            : validate_owner_receipt(local, exchange.segments[segment], ordinal, window);
         if(result != OwnerStatus::Ready) {
-            Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(result)); return;
+            if(result == OwnerStatus::AuthorityChanged) {Kokkos::atomic_exchange(&status->fault, uint32_t(result));}
+            else {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(result));}
+            return;
         }
+        if(Kokkos::atomic_fetch_add(&status->fault, uint32_t(0))) {return;}
         if(!owner_record_prefix(s, ordinal)) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete)); return;}
         storage.order[i] = {segment, ordinal};
     });
     using TeamPolicy = Kokkos::TeamPolicy<Exec>;
-    Kokkos::parallel_for("ml_boundary_argument_spans", TeamPolicy(exec, exchange.segment_count, Kokkos::AUTO),
+    // Only the backend's league index is int; receipt/directory capacity is
+    // size_t. Chunk that primitive rather than imposing a configuration cap.
+    const size_t league_limit = size_t(std::numeric_limits<int>::max());
+    for(size_t first = 0; first < exchange.segment_count;) {
+        const size_t chunk = std::min(exchange.segment_count-first, league_limit);
+        Kokkos::parallel_for("ml_boundary_argument_spans", TeamPolicy(exec, int(chunk), Kokkos::AUTO),
         KOKKOS_LAMBDA(const TeamPolicy::member_type &team) {
             if(Kokkos::atomic_fetch_add(&status->fault, uint32_t(0))) {return;}
-            const auto &s = exchange.segments[team.league_rank()].expected;
+            const auto &s = exchange.segments[first+size_t(team.league_rank())].expected;
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, s.count.clocks), [&](const size_t i) {
                 const bool bad = !owner_clock_prefix(s, i);
                 if(bad) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete));}
@@ -589,6 +631,8 @@ OwnerStatus prepare_owner_ledger_device(ml_state::DeviceExecutionRef execution, 
                 if(bad) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete));}
             });
         });
+        first += chunk;
+    }
     Kokkos::parallel_for("ml_boundary_receipt_deduplicate", Policy(exec, 0, records), KOKKOS_LAMBDA(size_t i) {
         if(Kokkos::atomic_fetch_add(&status->fault, uint32_t(0))) {return;}
         const auto index = storage.order[i];
@@ -908,7 +952,11 @@ OwnerStatus OwnerDeviceWorkspace::shutdown_drain()
             return workspace->fail(OwnerStatus::IntegrityFault, generation_);
         }
     } else if(workspace->last.fault) {observed = OwnerStatus(workspace->last.fault);}
-    if(observed == OwnerStatus::IntegrityFault) {return observed;}
+    // A bad status/generation after a proven successful completion is an
+    // integrity fault, but no queue is still using these buffers. Release
+    // those quiescent resources and preserve the diagnostic status. Only
+    // genuine queue/event failures set poisoned and quarantine allocations.
+    if(workspace->poisoned) {return OwnerStatus::IntegrityFault;}
     const bool discarded_success = observed == OwnerStatus::Invalid && !workspace->last.fault;
     const auto freed = release();
     if(freed != OwnerStatus::Ready) {return freed;}
@@ -921,6 +969,13 @@ OwnerStatus OwnerDeviceWorkspace::release()
     auto *workspace = static_cast<OwnerWorkspaceImpl *>(impl_);
     if(!workspace) {return OwnerStatus::Ready;}
     if(workspace->poisoned) {return OwnerStatus::IntegrityFault;}
+    if(Kokkos::is_finalized()) {
+        // No View destruction/cudaFree after backend teardown. This is caller
+        // lifetime misuse, not learned OOD or a recoverable device resource miss.
+        gizmo_fatal_hard_exit_reviewed(90009007,
+            "REVIEWED_HARD_MID_PROTOCOL: boundary workspace must release before Kokkos::finalize; no GPU storage freed",
+            __FILE__, __LINE__, __func__);
+    }
     if(workspace->inflight || workspace->pins) {return OwnerStatus::Busy;}
     delete workspace; impl_ = nullptr; return OwnerStatus::Ready;
 }

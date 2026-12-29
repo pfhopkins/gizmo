@@ -1618,7 +1618,7 @@ void region_prefix(DeviceRegionImpl &region, size_t count)
         if(i == count - 1) {status().gas_count = input(i);}
     });
 }
-template<class Team> KOKKOS_INLINE_FUNCTION
+template<bool Aligned = false, class Team> KOKKOS_INLINE_FUNCTION
 void region_copy_words(const Team &team, unsigned char *destination, const unsigned char *source, size_t bytes)
 {
     // memcpy into a local word is valid for arbitrary native span/row alignment
@@ -1626,13 +1626,35 @@ void region_copy_words(const Team &team, unsigned char *destination, const unsig
     const size_t words = bytes / sizeof(uint64_t);
     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, words), [&](size_t word) {
         uint64_t value;
-        memcpy(&value, source + word * sizeof(value), sizeof(value));
-        memcpy(destination + word * sizeof(value), &value, sizeof(value));
+        const void *read = source + word * sizeof(value);
+        void *write = destination + word * sizeof(value);
+        if constexpr(Aligned) {
+            // Both byte pointers are checked for 8-byte alignment before entry;
+            // no uint64_t alias of native memory is formed.
+#if defined(__GNUC__) || defined(__clang__) || defined(__CUDACC__) || defined(__HIP__)
+            read = __builtin_assume_aligned(read, sizeof(uint64_t));
+            write = __builtin_assume_aligned(write, sizeof(uint64_t));
+#endif
+        }
+        memcpy(&value, read, sizeof(value));
+        memcpy(write, &value, sizeof(value));
     });
     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, bytes % sizeof(uint64_t)), [&](size_t tail) {
         const size_t byte = words * sizeof(uint64_t) + tail;
         destination[byte] = source[byte];
     });
+}
+template<class Row, class Team> KOKKOS_INLINE_FUNCTION
+void region_copy_native_row(const Team &team, unsigned char *destination, const unsigned char *source)
+{
+    if constexpr(alignof(Row) >= sizeof(uint64_t) && sizeof(Row) % sizeof(uint64_t) == 0) {
+        // Kokkos allocations are aligned, but check actual byte-image/native
+        // bases too: a different backend allocation must remain a valid fallback.
+        if((reinterpret_cast<uintptr_t>(destination) | reinterpret_cast<uintptr_t>(source)) % sizeof(uint64_t) == 0) {
+            region_copy_words<true>(team, destination, source, sizeof(Row)); return;
+        }
+    }
+    region_copy_words(team, destination, source, sizeof(Row));
 }
 template<bool Cell, size_t Index> constexpr RestoreSpan region_native_span()
 {
@@ -1643,6 +1665,16 @@ template<bool Cell, size_t Index, class Team> KOKKOS_INLINE_FUNCTION
 void region_copy_native_span(const Team &team, unsigned char *destination, const unsigned char *source)
 {
     constexpr RestoreSpan span = region_native_span<Cell, Index>();
+    using Row = std::conditional_t<Cell, gas_cell_data, particle_data>;
+    if constexpr(alignof(Row) >= sizeof(uint64_t) && sizeof(Row) % sizeof(uint64_t) == 0) {
+        if((reinterpret_cast<uintptr_t>(destination) | reinterpret_cast<uintptr_t>(source)) % sizeof(uint64_t) == 0) {
+            constexpr size_t padding = (sizeof(uint64_t) - span.offset % sizeof(uint64_t)) % sizeof(uint64_t);
+            constexpr size_t head = span.bytes < padding ? span.bytes : padding;
+            region_copy_words(team, destination + span.offset, source + span.offset, head);
+            region_copy_words<true>(team, destination + span.offset + head, source + span.offset + head, span.bytes - head);
+            return;
+        }
+    }
     region_copy_words(team, destination + span.offset, source + span.offset, span.bytes);
 }
 template<bool Cell, class Team, size_t... Index> KOKKOS_INLINE_FUNCTION
@@ -1670,7 +1702,7 @@ void copy_region(DeviceRegionImpl &region, DeviceNativeView native, bool restori
         // CPU backends copy complete rows/spans directly, rather than spending
         // a nested team dispatch on each native byte.
         Kokkos::parallel_for("registry native row copies", RegionRange(region.exec, 0, region.count), KOKKOS_LAMBDA(size_t member) {
-            if(restoring ? !go() : status().faults != 0) {return;}
+            if(restoring ? !go() : Kokkos::atomic_load(&status().faults) != 0) {return;}
             if(!restoring && !region_current(native)) {region_fault(status.data(), DeviceControlChanged); return;}
             const size_t row = restoring ? rows(member) : scheduler(member).row;
             auto *live = reinterpret_cast<unsigned char *>(native.expected.particles + row);
@@ -1691,20 +1723,20 @@ void copy_region(DeviceRegionImpl &region, DeviceNativeView native, bool restori
     using Team = Kokkos::TeamPolicy<RegionExec>::member_type;
     region_teams(region, restoring ? "registry native restore spans" : "registry detached row capture", region.count,
         KOKKOS_LAMBDA(const Team &team, size_t member) {
-            if(restoring ? !go() : status().faults != 0) {return;}
+            if(restoring ? !go() : Kokkos::atomic_load(&status().faults) != 0) {return;}
             if(!restoring && !region_current(native)) {if(team.team_rank() == 0) {region_fault(status.data(), DeviceControlChanged);} return;}
             const size_t row = restoring ? rows(member) : scheduler(member).row;
             auto *live_particle = reinterpret_cast<unsigned char *>(native.expected.particles + row);
             auto *saved_particle = particles.data() + member * sizeof(particle_data);
             if(restoring) {region_copy_native_spans<false>(team, live_particle, saved_particle,
                 std::make_index_sequence<particle_restore_plan.count>{});}
-            else {region_copy_words(team, saved_particle, live_particle, sizeof(particle_data));}
+            else {region_copy_native_row<particle_data>(team, saved_particle, live_particle);}
             if(scheduler(member).type == 0) {
                 auto *live_cell = reinterpret_cast<unsigned char *>(native.expected.cells + row);
                 auto *saved_cell = cells.data() + scheduler(member).cell_index * sizeof(gas_cell_data);
                 if(restoring) {region_copy_native_spans<true>(team, live_cell, saved_cell,
                     std::make_index_sequence<cell_restore_plan.count>{});}
-                else {region_copy_words(team, saved_cell, live_cell, sizeof(gas_cell_data));}
+                else {region_copy_native_row<gas_cell_data>(team, saved_cell, live_cell);}
             }
         });
 }

@@ -485,33 +485,56 @@ GIZMO_ML_BOUNDARY_INLINE bool native_exchange_current(NativeExchangeView v)
     }
     return true;
 }
-GIZMO_ML_BOUNDARY_INLINE bool owner_endpoint_current(ml_state::DeviceNativeView local, const OwnerEndpoint &owner)
+GIZMO_ML_BOUNDARY_INLINE bool owner_endpoint_wellformed(const OwnerEndpoint &owner)
 {
     if(!owner.token.incarnation || !owner.token.serial) {return false;}
+    return !owner.local || (owner.claim.handle && owner.claim.version &&
+        owner.claim.token.incarnation && owner.claim.token.serial);
+}
+GIZMO_ML_BOUNDARY_INLINE bool owner_claim_current(ml_state::DeviceNativeView local, const OwnerEndpoint &owner)
+{
     if(!owner.local) {return true;} // ONLY valid inside an authenticated accepted native receipt
     ml_state::DeviceOwnerClaim current{};
     return ml_state::device_native_claim(local, owner.row, current) && current.handle == owner.claim.handle &&
         current.version == owner.claim.version && ml_state::device_token_equal(current.token, owner.token) &&
         ml_state::device_token_equal(current.token, owner.claim.token);
 }
+// Safe authority-only walk: controls and the affected span precede every
+// endpoint read. No duration/value/clock payload is needed for this recheck.
+GIZMO_ML_BOUNDARY_INLINE OwnerStatus validate_owner_claims(ml_state::DeviceNativeView local,
+    NativeReceiptView source, size_t ordinal)
+{
+    if(!ml_state::device_native_current(local) || !native_receipt_current(source)) {return OwnerStatus::AuthorityChanged;}
+    const auto &s = source.expected;
+    if(ordinal >= s.count.records || !s.records) {return OwnerStatus::Invalid;}
+    const auto &r = s.records[ordinal];
+    OwnerStatus malformed = OwnerStatus::Ready;
+    if(!owner_endpoint_wellformed(r.producer)) {malformed = OwnerStatus::Invalid;}
+    else if(!owner_claim_current(local, r.producer)) {return OwnerStatus::AuthorityChanged;}
+    if(r.affected_begin > s.count.affected || r.affected_count > s.count.affected-r.affected_begin ||
+       (r.affected_count && !s.affected)) {return OwnerStatus::Invalid;}
+    for(size_t i = 0; i < r.affected_count; ++i) {
+        const auto &owner = s.affected[r.affected_begin+i];
+        if(!owner_endpoint_wellformed(owner)) {malformed = OwnerStatus::Invalid;}
+        else if(!owner_claim_current(local, owner)) {return OwnerStatus::AuthorityChanged;}
+    }
+    return malformed;
+}
 // A native caller launches these pure checks on admitted device staging storage;
 // they do not allocate, enqueue, synchronize, communicate or publish native state.
 GIZMO_ML_BOUNDARY_INLINE OwnerStatus validate_owner_receipt(ml_state::DeviceNativeView local,
     NativeReceiptView source, size_t ordinal, const Window &window)
 {
-    if(!ml_state::device_native_current(local) || !native_receipt_current(source)) {return OwnerStatus::AuthorityChanged;}
+    const auto claims = validate_owner_claims(local, source, ordinal);
+    if(claims != OwnerStatus::Ready) {return claims;}
     const auto &s = source.expected;
     if(ordinal >= s.count.records || !s.records) {return OwnerStatus::Invalid;}
     const OwnerReceipt &r = s.records[ordinal];
     if(r.application.opening() < window.ticks.opening() || !(r.application.opening() < window.ticks.closing()) ||
        window.ticks.closing() < r.application.closing() || r.application.closing() < r.application.opening() ||
-       !r.invocation || !r.mechanism || r.native_phase != s.phase || !owner_endpoint_current(local, r.producer) ||
-       r.affected_begin > s.count.affected || r.affected_count > s.count.affected - r.affected_begin ||
+       !r.invocation || !r.mechanism || r.native_phase != s.phase ||
        r.measure_begin > s.count.measures || r.measure_count > s.count.measures - r.measure_begin ||
        r.value_begin > s.count.values || r.value_count > s.count.values - r.value_begin) {return OwnerStatus::Invalid;}
-    for(size_t i = 0; i < r.affected_count; ++i) {
-        if(!s.affected || !owner_endpoint_current(local, s.affected[r.affected_begin + i])) {return OwnerStatus::AuthorityChanged;}
-    }
     for(size_t i = 0; i < r.measure_count; ++i) {
         if(!s.measures) {return OwnerStatus::Invalid;}
         const auto &m = s.measures[r.measure_begin + i];
@@ -702,12 +725,15 @@ struct DeviceOwnerSource { DeviceOwnerRead read = nullptr; void *context = nullp
 class OwnerDeviceWorkspace {
 public:
     OwnerDeviceWorkspace() = default;
-    // No implicit wait. Destruction while inflight/pinned is API misuse.
+    // Destruction/release/re-reserve are startup/idle/shutdown operations ONLY:
+    // device/pinned allocator frees may synchronize even quiescent storage.
+    // No wait for in-flight work. Destruction while inflight/pinned is misuse.
     // Engine2 abandon keeps this object AND external native phase/residency
     // leases alive through cancel/poll and every consumer pin's completion.
     ~OwnerDeviceWorkspace();
     OwnerDeviceWorkspace(const OwnerDeviceWorkspace &) = delete;
     OwnerDeviceWorkspace &operator=(const OwnerDeviceWorkspace &) = delete;
+    // Explicit startup/idle resource preparation; never inside a live step.
     OwnerStatus reserve(ml_state::DeviceExecutionRef, DeviceOwnerSource, size_t capacity);
     template<class Exec> OwnerStatus reserve(const Exec &exec, DeviceOwnerSource source, size_t capacity)
     {return reserve(ml_state::device_execution_ref(exec), source, capacity);}
@@ -715,7 +741,8 @@ public:
     OwnerStatus poll(OwnerDeviceStatus &);       // event query + preallocated tiny pinned status
     OwnerStatus retain(uint64_t generation);   // only ready generation, prevents overwrite/release
     // Caller must supply an event CREATED and RECORDED after the last consumer
-    // read on its actual execution instance (an unrecorded event is no proof).
+    // read on its actual execution instance. This is a caller obligation:
+    // the native event API cannot distinguish created-but-unrecorded events.
     // Pending/Invalid leaves the reader pin held; caller-event errors do not
     // poison healthy workspace storage. External native leases stay alive.
     OwnerStatus release_pin(const GizmoGpuEvent &native_reader_completed);
@@ -728,7 +755,8 @@ public:
     // Kokkos::finalize. May wait on the owned event; never waits for reader
     // pins. Normal Engine2 cancellation must use nonblocking cancel/poll.
     OwnerStatus shutdown_drain();
-    // Release before Kokkos::finalize. Busy while inflight/pinned; genuine own
+    // Release at startup/idle/shutdown, before Kokkos::finalize (frees may
+    // synchronize). Busy while inflight/pinned; genuine own
     // queue errors return IntegrityFault and quarantine allocations until exit.
     // Growing reserve holds old+new storage concurrently during reservation.
     OwnerStatus release();
