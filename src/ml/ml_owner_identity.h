@@ -76,6 +76,9 @@ public:
     Status retire(Handle handle);
     Status set_ancestry(Handle handle, Ancestry ancestry);
     bool lookup(Handle handle, Record &record) const;
+    // Read-only projection under the native phase fence; missing owners return
+    // an empty record/version. The portable Record wire layout is unchanged.
+    bool lookup(Handle handle, Record &record, std::uint64_t &version) const;
     Scope scope() const { return scope_; }
     std::size_t size() const { return size_; }
     std::size_t capacity() const { return entries_.size(); }

@@ -19,6 +19,7 @@ struct gas_cell_data;
 struct MlParticleKey;
 struct single_star_records;
 struct globalVariables;
+struct GizmoGpuEvent;
 
 namespace ml_state {
 
@@ -260,6 +261,200 @@ private:
 bool prepare_restore(const OwnedArrays &arrays, const Members &members,
                      const Snapshot &snapshot, const RestoreFields &fields,
                      const ValidationWorkspace &workspace, PreparedRestore &prepared);
+
+/* Device residency and owner attachment are published by the native producer.
+ * This module never infers them from a managed pointer or requested tokens.
+ * The independent control allocation remains alive while any reader is pinned;
+ * revoke before mutation, wait for native readers, then replace/free storage. */
+struct DeviceOwnerSlot {
+    ml_owner::Handle handle = 0;
+    ml_owner::Token token{};
+    uint64_t version = 0; // zero is not live; handle zero is an empty hash slot
+};
+struct DeviceNativeControl {
+    particle_data *particles = nullptr;
+    gas_cell_data *cells = nullptr;
+    size_t particle_stride = 0, cell_stride = 0, num_owned = 0, cell_slots = 0;
+    const unsigned char *marker_base = nullptr;
+    size_t marker_stride = 0;
+    const DeviceOwnerSlot *owner_slots = nullptr;
+    size_t owner_capacity = 0; // native power-of-two open-addressed handle table
+    uint64_t layout_epoch = 0, phase = 0, placement_epoch = 0, owner_epoch = 0;
+    uint64_t layout_fingerprint = 0, schema = 0, source_identity = 0;
+    uint32_t flags = 0;
+};
+// Resident means backend-local placement pinned against migration/replacement
+// through native completion. CPU producers attest stable CPU-accessible native
+// storage (ordinary host memory is valid); CUDA/HIP producers attest a genuine
+// native HBM residency lease, not just an accessible/managed pointer. Placement
+// unavailability is resource preparation, never a physics/configuration veto.
+constexpr uint32_t device_native_ready = 1, device_native_resident = 2;
+struct DeviceNativeView {
+    const DeviceNativeControl *control = nullptr; // independent DEVICE control
+    DeviceNativeControl expected{};              // authenticated publication
+};
+struct DeviceOwnerClaim { ml_owner::Handle handle = 0; ml_owner::Token token{}; uint64_t version = 0; };
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define GIZMO_ML_STATE_DEVICE_INLINE __host__ __device__ inline
+#else
+#define GIZMO_ML_STATE_DEVICE_INLINE inline
+#endif
+GIZMO_ML_STATE_DEVICE_INLINE bool device_token_equal(ml_owner::Token a, ml_owner::Token b)
+{ return a.incarnation == b.incarnation && a.issuer == b.issuer && a.serial == b.serial; }
+GIZMO_ML_STATE_DEVICE_INLINE uint64_t device_owner_hash(uint64_t value)
+{
+    value ^= value >> 30; value *= UINT64_C(0xbf58476d1ce4e5b9);
+    value ^= value >> 27; value *= UINT64_C(0x94d049bb133111eb);
+    return value ^ (value >> 31);
+}
+GIZMO_ML_STATE_DEVICE_INLINE bool device_native_current(DeviceNativeView view)
+{
+    if(!view.control) {return false;}
+    const DeviceNativeControl &a = *view.control, &b = view.expected;
+    return (a.flags & (device_native_ready | device_native_resident)) ==
+               (device_native_ready | device_native_resident) &&
+        a.layout_epoch == b.layout_epoch && a.phase == b.phase && a.placement_epoch == b.placement_epoch &&
+        a.owner_epoch == b.owner_epoch && a.layout_fingerprint == b.layout_fingerprint &&
+        a.schema == b.schema && a.source_identity == b.source_identity &&
+        a.particles == b.particles && a.cells == b.cells && a.particle_stride == b.particle_stride &&
+        a.cell_stride == b.cell_stride && a.num_owned == b.num_owned && a.cell_slots == b.cell_slots &&
+        a.marker_base == b.marker_base && a.marker_stride == b.marker_stride &&
+        a.owner_slots == b.owner_slots && a.owner_capacity == b.owner_capacity;
+}
+GIZMO_ML_STATE_DEVICE_INLINE bool device_native_claim(DeviceNativeView view, size_t row, DeviceOwnerClaim &claim)
+{
+    claim = {};
+    if(!device_native_current(view)) {return false;} // BEFORE native addresses
+    const DeviceNativeControl &native = view.expected;
+    const size_t limit = size_t(-1);
+    if(row >= native.num_owned || !native.marker_base || native.marker_stride < sizeof(ml_owner::Handle) ||
+       row > (limit - sizeof(ml_owner::Handle)) / native.marker_stride || !native.owner_slots ||
+       !native.owner_capacity || (native.owner_capacity & (native.owner_capacity - 1))) {return false;}
+    ml_owner::Handle handle = 0;
+    auto *bytes = reinterpret_cast<unsigned char *>(&handle);
+    for(size_t i = 0; i < sizeof(handle); ++i) {bytes[i] = native.marker_base[row * native.marker_stride + i];}
+    if(!handle) {return false;}
+    size_t slot = device_owner_hash(handle) & (native.owner_capacity - 1);
+    for(size_t visited = 0; visited < native.owner_capacity; ++visited) {
+        const DeviceOwnerSlot &owner = native.owner_slots[slot];
+        if(!owner.handle) {return false;}
+        if(owner.handle == handle) {
+            if(!owner.version || !owner.token.incarnation || !owner.token.serial) {return false;}
+            claim = {handle, owner.token, owner.version};
+            return true;
+        }
+        slot = (slot + 1) & (native.owner_capacity - 1);
+    }
+    return false;
+}
+#undef GIZMO_ML_STATE_DEVICE_INLINE
+
+// Native callback authenticates its independently owned host phase/residency
+// publication BEFORE returning device pointers; no native rows are read on host.
+using DeviceNativeReadFn = bool (*)(void *, DeviceNativeView &) noexcept;
+struct DeviceNativeSource { DeviceNativeReadFn read = nullptr; void *context = nullptr; };
+struct DeviceField {
+    size_t offset = 0, bytes = 0, scalar_bytes = 0, components = 0, rank = 0, extent_start = 0;
+    Storage storage = Storage::Particle;
+    NativeScalar scalar = NativeScalar::Opaque;
+    NativeElement element = NativeElement::Opaque;
+};
+struct DeviceLayoutWitness {
+    size_t particle_bytes = 0, particle_alignment = 0, cell_bytes = 0, cell_alignment = 0;
+    uint64_t fingerprint = 0, schema = 0, source_identity = 0;
+    const DeviceField *fields = nullptr; size_t field_count = 0;
+    const size_t *extents = nullptr; size_t extent_count = 0;
+};
+// Library witness is build metadata, NOT an independent producer registration.
+DeviceLayoutWitness device_region_layout();
+enum class DeviceRegionCode : uint8_t { Ready, Pending, Busy, NeedsPreparation, Invalid, Stale, IntegrityFault, Exhausted };
+enum class DeviceRegionStage : uint8_t { Empty, Capture, Prepare, Apply };
+enum DeviceRegionFault : uint64_t {
+    DeviceBadRow = 1, DeviceDuplicateRow = 2, DeviceDuplicateToken = 4,
+    DeviceOwnerChanged = 8, DeviceTypeChanged = 16, DeviceKeyChanged = 32,
+    DeviceMassMismatch = 64, DeviceRetired = 128, DeviceControlChanged = 256
+};
+struct DeviceRegionStatus {
+    uint64_t generation = 0, faults = 0;
+    size_t members = 0, gas_count = 0;
+    DeviceRegionStage stage = DeviceRegionStage::Empty;
+};
+struct DeviceSchedulerRow {
+    size_t row = 0, cell_index = size_t(-1);
+    int64_t type = 0, time_bin = 0, wakeup = 0, ti_begstep = 0, ti_current = 0, dt_step = 0;
+    double assigned_dilation = 1;
+};
+struct DeviceRegionImage {
+    const unsigned char *particles = nullptr, *cells = nullptr;
+    const ml_owner::Token *tokens = nullptr;
+    const DeviceSchedulerRow *scheduler = nullptr;
+    const DeviceField *fields = nullptr; const size_t *extents = nullptr;
+    size_t count = 0, gas_count = 0, field_count = 0, extent_count = 0;
+    uint64_t generation = 0, schema = 0, source_identity = 0;
+};
+struct DeviceMemberRequest { const size_t *rows = nullptr; const MlParticleKey *keys = nullptr; size_t count = 0; };
+template<class Exec> inline const unsigned char device_execution_type = 0;
+struct DeviceExecutionRef { const void *instance = nullptr; const void *type = nullptr; };
+template<class Exec> DeviceExecutionRef device_execution_ref(const Exec &exec)
+{ return {&exec, &device_execution_type<Exec>}; }
+class DeviceRestorePlan;
+class DeviceRegionSnapshot {
+public:
+    DeviceRegionSnapshot() = default;
+    ~DeviceRegionSnapshot(); // release only after native completion and all consumers
+    DeviceRegionSnapshot(const DeviceRegionSnapshot &) = delete;
+    DeviceRegionSnapshot &operator=(const DeviceRegionSnapshot &) = delete;
+    // Explicit startup/idle resource preparation, including its completion fence.
+    // Growth preserves the old reservation on failure, so budget old+new peak
+    // storage; callers may explicitly release an unpinned image before growing.
+    DeviceRegionCode reserve(DeviceExecutionRef, DeviceNativeSource, size_t capacity, const DeviceLayoutWitness &);
+    template<class Exec> DeviceRegionCode reserve(const Exec &exec, DeviceNativeSource source, size_t capacity,
+                                                  const DeviceLayoutWitness &witness)
+    {return reserve(device_execution_ref(exec), source, capacity, witness);}
+    DeviceRegionCode poll(DeviceRegionStatus &);
+    DeviceRegionCode release();
+    // DEVICE bytes, never a host Snapshot. Returns empty unless retain_image()
+    // has established an observation pin. That pin covers every external reader
+    // until release_image receives its recorded native completion event.
+    DeviceRegionImage image() const;
+    DeviceRegionCode retain_image();
+    DeviceRegionCode release_image(const GizmoGpuEvent &native_reader_completed);
+private:
+    void *impl_ = nullptr;
+    friend class DeviceRestorePlan;
+    friend DeviceRegionCode capture_device(DeviceExecutionRef, DeviceMemberRequest, DeviceRegionSnapshot &);
+    friend DeviceRegionCode prepare_restore_device(DeviceExecutionRef, DeviceMemberRequest, DeviceRegionSnapshot &, DeviceRestorePlan &);
+    friend DeviceRegionCode restore_device(DeviceExecutionRef, DeviceRestorePlan &, uint64_t, bool);
+};
+class DeviceRestorePlan {
+public:
+    DeviceRestorePlan() = default;
+    ~DeviceRestorePlan();
+    DeviceRestorePlan(const DeviceRestorePlan &) = delete;
+    DeviceRestorePlan &operator=(const DeviceRestorePlan &) = delete;
+    uint64_t generation() const {return generation_;}
+    const size_t *target_rows() const; // device-only current row map, pinned through cancellation
+    DeviceRegionCode cancel(); // Busy until its native completion has been observed
+private:
+    DeviceRegionSnapshot *snapshot_ = nullptr;
+    uint64_t generation_ = 0;
+    friend DeviceRegionCode prepare_restore_device(DeviceExecutionRef, DeviceMemberRequest, DeviceRegionSnapshot &, DeviceRestorePlan &);
+    friend DeviceRegionCode restore_device(DeviceExecutionRef, DeviceRestorePlan &, uint64_t, bool);
+};
+DeviceRegionCode capture_device(DeviceExecutionRef, DeviceMemberRequest, DeviceRegionSnapshot &);
+DeviceRegionCode prepare_restore_device(DeviceExecutionRef, DeviceMemberRequest, DeviceRegionSnapshot &, DeviceRestorePlan &);
+// Successful EXISTING global vote for this exact plan generation; no write is
+// queued before this call. Caller holds the native phase/per-token write pin
+// through apply completion AND native GPU scheduler reconciliation from sidecar.
+DeviceRegionCode restore_device(DeviceExecutionRef, DeviceRestorePlan &, uint64_t voted_generation, bool global_yes);
+template<class Exec> DeviceRegionCode capture_device(const Exec &exec, DeviceMemberRequest members, DeviceRegionSnapshot &snapshot)
+{return capture_device(device_execution_ref(exec), members, snapshot);}
+template<class Exec> DeviceRegionCode prepare_restore_device(const Exec &exec, DeviceMemberRequest members,
+                                                            DeviceRegionSnapshot &snapshot, DeviceRestorePlan &plan)
+{return prepare_restore_device(device_execution_ref(exec), members, snapshot, plan);}
+template<class Exec> DeviceRegionCode restore_device(const Exec &exec, DeviceRestorePlan &plan, uint64_t generation, bool yes)
+{return restore_device(device_execution_ref(exec), plan, generation, yes);}
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool self_test_all(MPI_Comm comm);

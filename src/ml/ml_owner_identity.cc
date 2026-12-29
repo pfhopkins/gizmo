@@ -150,6 +150,16 @@ bool Table::lookup(Handle handle, Record &record) const
     record = entries_[i].record;
     return true;
 }
+bool Table::lookup(Handle handle, Record &record, std::uint64_t &version) const
+{
+    record = {};
+    version = 0;
+    const auto i = find_handle(handle);
+    if(i == absent) { return false; }
+    record = entries_[i].record;
+    version = entries_[i].version;
+    return true;
+}
 Status Table::export_owner(Handle handle, Record &record) const
 {
     return lookup(handle, record) ? Status::Ready : Status::Missing;
