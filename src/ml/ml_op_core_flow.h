@@ -37,7 +37,7 @@
 #include "ml_engine.h"
 #include "ml_deploy_engine.h"
 
-constexpr int ML_CF_MAX_POCKETS = 4;
+constexpr int ML_CF_MAX_POCKETS = 16;
 constexpr int ML_CF_KIN_IN      = 9;
 constexpr int ML_CF_KIN_H       = 16;
 constexpr int ML_CF_KIN_OUT     = 6;
@@ -277,6 +277,7 @@ struct MlCfPocketMeta {
     int      has_bndry_collar = 0; /* 1 iff exterior gas collar exists (embedded pocket); 0 iff vacuum-isolated */
     int      has_face_torque  = 0; /* 1 iff native MFM face-resolved exterior torque tau_bndry_face was measured */
     double   tau_bndry_face[3]= {0.0, 0.0, 0.0}; /* exact face-resolved exterior MFM torque around x_com (0 internal faces!) */
+    int      has_hermite_sinks = 0; /* 1 iff compact sink/few-body pocket uses 4th-order Hermite sub-cycling */
     int      use_cooling      = 0;
     int      use_rt        = 0;
 };

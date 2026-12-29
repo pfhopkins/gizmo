@@ -4364,7 +4364,9 @@ static void ml_dag_finish_inflight_stage(void)
                 const double capped_obs = std::min(per_step, std::max(0.15, 2.5 * g_dag_stats.est_step_ms));
                 g_dag_stats.est_step_ms = 0.80 * g_dag_stats.est_step_ms + 0.20 * capped_obs;
                 if(ds.est_step_ms <= 0.0) {
-                    ds.est_step_ms = per_step;
+                    /* Clamp first timed observation so a single low-priority preemption or JIT spike
+                     * cannot seed ds.est_step_ms way above real cost and starve future idle windows. */
+                    ds.est_step_ms = std::min(per_step, std::max(0.08, 2.5 * g_dag_stats.est_step_ms));
                 } else {
                     const double cap_slot = std::min(per_step, std::max(0.15, 2.5 * ds.est_step_ms));
                     ds.est_step_ms = 0.80 * ds.est_step_ms + 0.20 * cap_slot;
@@ -4922,7 +4924,7 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
                 whole = true;
             }
             if(!whole && !multi_blk) {
-                if(slot_meas && fixed_ms + est_step > std::max(ML_ENGINE_HARD_QUANTUM_CAP_MS, launch_hard_ms)) {
+                if(slot_meas && launch_hard_ms >= 0.05 && fixed_ms + est_step > launch_hard_ms) {
                     res.mutates_cost_refusals = true;
                 }
                 return res;

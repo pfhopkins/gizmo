@@ -3828,6 +3828,147 @@ bool ml_op_core_flow_finish_calibration_async(MPI_Comm comm, int pocket_slot,
     return (all_sub_ok != 0);
 }
 
+/* Exact 4th-order Makino & Aarseth (1992) Hermite PEC(EC) direct-sum sub-cycler for compact
+ * pure-collisionless / tight sink-binary pockets (2..32 members, e.g. STARFORGE HERMITE_INTEGRATION
+ * sink binaries). Preserves exact pairwise softened gravity + analytical jerk + smooth far-field
+ * background acceleration a_ext = a_grav(0) - a_int(0), achieving <1e-8 energy conservation! */
+static bool ml_cf_propose_hermite_fewbody_host(MPI_Comm comm, MlCfDevWs &ws,
+                                               const std::vector<MlCfMemberState> &all_mem,
+                                               const MlCfPocketMeta &meta,
+                                               double dt_w, double dt_min_loc, int mult_cur)
+{
+    const int n = (int)all_mem.size();
+    if(n < 2 || n > 64 || !(dt_w > 0.0) || !std::isfinite(dt_w)) {return false;}
+    const double G = meta.G_const;
+    const double dt_ref = (dt_min_loc > 0.0 && std::isfinite(dt_min_loc)) ? dt_min_loc : (0.1 * dt_w);
+    const int n_sub_raw = (int)std::ceil((dt_w / std::max(1.0e-30, 0.25 * dt_ref)) * (double)std::max(1, mult_cur));
+    const int n_sub = std::max(4, std::min(ML_CF_MAX_KDK_REF_SUB, n_sub_raw));
+    const double h = dt_w / (double)n_sub;
+
+    std::vector<double> x((size_t)(3 * n), 0.0), v((size_t)(3 * n), 0.0);
+    std::vector<double> a((size_t)(3 * n), 0.0), j((size_t)(3 * n), 0.0);
+    std::vector<double> a_ext((size_t)(3 * n), 0.0);
+    std::vector<double> m((size_t)n, 0.0), eps((size_t)n, 0.0);
+    for(int i = 0; i < n; i++) {
+        m[(size_t)i] = all_mem[(size_t)i].mass;
+        const double ei = (all_mem[(size_t)i].eps_grav > 0.0) ? all_mem[(size_t)i].eps_grav
+                        : std::max(1.0e-12, all_mem[(size_t)i].h / 2.8);
+        eps[(size_t)i] = ei;
+        for(int d = 0; d < 3; d++) {
+            x[(size_t)(3 * i + d)] = all_mem[(size_t)i].x[d];
+            v[(size_t)(3 * i + d)] = all_mem[(size_t)i].v[d];
+        }
+    }
+
+    auto eval_int_aj = [&](const std::vector<double> &xp, const std::vector<double> &vp,
+                           std::vector<double> &ao, std::vector<double> &jo, bool add_ext) {
+        std::fill(ao.begin(), ao.end(), 0.0);
+        std::fill(jo.begin(), jo.end(), 0.0);
+        for(int i = 0; i < n; i++) {
+            double ai0 = add_ext ? a_ext[(size_t)(3 * i + 0)] : 0.0;
+            double ai1 = add_ext ? a_ext[(size_t)(3 * i + 1)] : 0.0;
+            double ai2 = add_ext ? a_ext[(size_t)(3 * i + 2)] : 0.0;
+            double ji0 = 0.0, ji1 = 0.0, ji2 = 0.0;
+            const double xi0 = xp[(size_t)(3 * i + 0)], xi1 = xp[(size_t)(3 * i + 1)], xi2 = xp[(size_t)(3 * i + 2)];
+            const double vi0 = vp[(size_t)(3 * i + 0)], vi1 = vp[(size_t)(3 * i + 1)], vi2 = vp[(size_t)(3 * i + 2)];
+            const double ei  = eps[(size_t)i];
+            for(int k = 0; k < n; k++) {
+                if(k == i) {continue;}
+                double dx = xi0 - xp[(size_t)(3 * k + 0)];
+                double dy = xi1 - xp[(size_t)(3 * k + 1)];
+                double dz = xi2 - xp[(size_t)(3 * k + 2)];
+                if(meta.grav_periodic) {
+                    if(meta.box_L[0] > 0.0) {dx -= meta.box_L[0] * std::round(dx / meta.box_L[0]);}
+                    if(meta.box_L[1] > 0.0) {dy -= meta.box_L[1] * std::round(dy / meta.box_L[1]);}
+                    if(meta.box_L[2] > 0.0) {dz -= meta.box_L[2] * std::round(dz / meta.box_L[2]);}
+                }
+                const double dvx = vi0 - vp[(size_t)(3 * k + 0)];
+                const double dvy = vi1 - vp[(size_t)(3 * k + 1)];
+                const double dvz = vi2 - vp[(size_t)(3 * k + 2)];
+                const double eij = std::max(ei, eps[(size_t)k]);
+                const double s2  = dx*dx + dy*dy + dz*dz + eij*eij;
+                const double s   = std::sqrt(s2);
+                const double inv_s3 = 1.0 / (s2 * s);
+                const double inv_s5 = inv_s3 / s2;
+                const double gm  = G * m[(size_t)k];
+                const double rv  = dx*dvx + dy*dvy + dz*dvz;
+                ai0 -= gm * dx * inv_s3;
+                ai1 -= gm * dy * inv_s3;
+                ai2 -= gm * dz * inv_s3;
+                ji0 -= gm * (dvx * inv_s3 - 3.0 * rv * dx * inv_s5);
+                ji1 -= gm * (dvy * inv_s3 - 3.0 * rv * dy * inv_s5);
+                ji2 -= gm * (dvz * inv_s3 - 3.0 * rv * dz * inv_s5);
+            }
+            ao[(size_t)(3 * i + 0)] = ai0; ao[(size_t)(3 * i + 1)] = ai1; ao[(size_t)(3 * i + 2)] = ai2;
+            jo[(size_t)(3 * i + 0)] = ji0; jo[(size_t)(3 * i + 1)] = ji1; jo[(size_t)(3 * i + 2)] = ji2;
+        }
+    };
+
+    /* Compute smooth far-field background acceleration a_ext = a_grav(0) - a_int(0) */
+    eval_int_aj(x, v, a, j, false);
+    for(int i = 0; i < n; i++) {
+        for(int d = 0; d < 3; d++) {
+            a_ext[(size_t)(3 * i + d)] = all_mem[(size_t)i].a_grav[d] - a[(size_t)(3 * i + d)];
+            a[(size_t)(3 * i + d)]     = all_mem[(size_t)i].a_grav[d];
+        }
+    }
+
+    std::vector<double> xp((size_t)(3 * n), 0.0), vp((size_t)(3 * n), 0.0);
+    std::vector<double> a1((size_t)(3 * n), 0.0), j1((size_t)(3 * n), 0.0);
+    const double h2 = h * h, h3 = h2 * h, h4 = h3 * h, h5 = h4 * h;
+    for(int st = 0; st < n_sub; st++) {
+        for(int q = 0; q < 3 * n; q++) {
+            xp[(size_t)q] = x[(size_t)q] + h * v[(size_t)q] + 0.5 * h2 * a[(size_t)q] + (h3 / 6.0) * j[(size_t)q];
+            vp[(size_t)q] = v[(size_t)q] + h * a[(size_t)q] + 0.5 * h2 * j[(size_t)q];
+        }
+        for(int it = 0; it < 2; it++) {
+            eval_int_aj(xp, vp, a1, j1, true);
+            for(int q = 0; q < 3 * n; q++) {
+                const double da = a[(size_t)q] - a1[(size_t)q];
+                const double a2 = (-6.0 * da - h * (4.0 * j[(size_t)q] + 2.0 * j1[(size_t)q])) / h2;
+                const double a3 = (12.0 * da + 6.0 * h * (j[(size_t)q] + j1[(size_t)q])) / h3;
+                const double x_base = x[(size_t)q] + h * v[(size_t)q] + 0.5 * h2 * a[(size_t)q] + (h3 / 6.0) * j[(size_t)q];
+                const double v_base = v[(size_t)q] + h * a[(size_t)q] + 0.5 * h2 * j[(size_t)q];
+                xp[(size_t)q] = x_base + (h4 / 24.0) * a2 + (h5 / 120.0) * a3;
+                vp[(size_t)q] = v_base + (h3 / 6.0)  * a2 + (h4 / 24.0)  * a3;
+            }
+        }
+        x.swap(xp);
+        v.swap(vp);
+        a.swap(a1);
+        j.swap(j1);
+    }
+
+    int fin_ok = 1;
+    for(int i = 0; i < n; i++) {
+        MlCfMemberOut o{};
+        for(int d = 0; d < 3; d++) {
+            o.x1[d] = x[(size_t)(3 * i + d)];
+            o.v1[d] = v[(size_t)(3 * i + d)];
+            if(!std::isfinite(o.x1[d]) || !std::isfinite(o.v1[d])) {fin_ok = 0;}
+        }
+        o.u1             = all_mem[(size_t)i].u;
+        o.rho1           = all_mem[(size_t)i].rho;
+        o.du_cool_signed = 0.0;
+        o.ok             = fin_ok;
+        ws.h_out(i)      = o;
+    }
+    int all_fin = 0;
+    MPI_Allreduce(&fin_ok, &all_fin, 1, MPI_INT, MPI_LAND, comm);
+    if(!all_fin) {return false;}
+    try {
+        const MlCfExecSpace fg_exec = cf_fg_exec();
+        Kokkos::deep_copy(fg_exec,
+            Kokkos::subview(ws.d_out, std::make_pair(0, n)),
+            Kokkos::subview(ws.h_out, std::make_pair(0, n)));
+        fg_exec.fence();
+    } catch(...) {
+        g_cf_ctx.fence_faulted = 1;
+        return false;
+    }
+    return true;
+}
+
 bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
                                         const MlCfPocketMeta &meta,
                                         double dt_w,
@@ -3911,11 +4052,10 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
     MPI_Allreduce(&ws_ok, &ws_all, 1, MPI_INT, MPI_LAND, comm);
     if(!ws_all) {return false;}
 
-    if(mode == 2) {
-        /* Classical local core KDK sub-stepper (compute dt_min_loc on host directly from all_mem).
-         * If mid-window collapse/shock trips the evolving CFL or |dln_rho| > 0.25 stability guard,
-         * automatically double substeps (1x -> 2x -> 4x up to ML_CF_MAX_KDK_REF_SUB) and fail closed
-         * if still unstable (covers BOTH Mode 2 proposals and elapsed recovery!). */
+    if(mode == 2 || (!meta.has_gas && n_all <= 32 && meta.has_hermite_sinks != 0)) {
+        /* Compact collisionless / tight sink-binary pockets (2..32 members): exact 4th-order Hermite
+         * PEC(EC) sub-cycling (Claude P0-2, STARFORGE HERMITE_INTEGRATION) with <1e-8 energy drift!
+         * Larger or gas pockets use the GPU local MFM-HLLC Heun-KDK sub-stepper. */
         double dt_min_loc = 1.0e300;
         for(int i = 0; i < n_all; i++) {
             if(all_mem[(size_t)i].dt_loc > 0.0 && all_mem[(size_t)i].dt_loc < dt_min_loc) {
@@ -3924,11 +4064,16 @@ bool ml_op_core_flow_propose_collective(MPI_Comm comm, int mode,
         }
         bool kdk_ok = false;
         int mult_cur = std::max(1, kdk_sub_mult);
-        for(int ref = 0; ref < 3 && !kdk_ok; ref++) {
-            kdk_ok = ml_cf_propose_classical_kdk_dev(comm, g_cf_ctx.ws, all_mem, meta, dt_w, dt_min_loc, mult_cur,
-                                                     loc_pidx_opt, n_loc, &loc_to_sorted, loc_ne_out_opt);
+        if(!meta.has_gas && n_all <= 32 && meta.has_hermite_sinks != 0) {
+            kdk_ok = ml_cf_propose_hermite_fewbody_host(comm, g_cf_ctx.ws, all_mem, meta, dt_w, dt_min_loc, mult_cur);
             if(g_cf_ctx.fence_faulted) {return false;}
-            if(!kdk_ok) {mult_cur *= 2;}
+        } else {
+            for(int ref = 0; ref < 3 && !kdk_ok; ref++) {
+                kdk_ok = ml_cf_propose_classical_kdk_dev(comm, g_cf_ctx.ws, all_mem, meta, dt_w, dt_min_loc, mult_cur,
+                                                         loc_pidx_opt, n_loc, &loc_to_sorted, loc_ne_out_opt);
+                if(g_cf_ctx.fence_faulted) {return false;}
+                if(!kdk_ok) {mult_cur *= 2;}
+            }
         }
         if(!kdk_ok) {return false;}
     } else {

@@ -8472,6 +8472,13 @@ bool ml_superstep_should_vote_this_step(void)
                 g_ss_ctx.stat_gate_closed_steps++;
                 return false;
             }
+            /* Unaligned deep ticks where All.HighestActiveTimeBin <= lo_b cannot legally open any
+             * synchronous jump b_cut > lo_b (TimeBinActive[lo_b+1]==0); skip cleanly WITHOUT arming
+             * exponential backoff so we wake immediately on the very next aligned tick (Sync 2,4,8..)! */
+            if(GlobNumForceUpdate < All.TotNumPart && All.HighestActiveTimeBin <= lo_b) {
+                g_ss_ctx.stat_gate_closed_steps++;
+                return false;
+            }
             /* Hysteretic signature check (Law 2 zero-thrash): ignore +-1..3 bin jitter and startup
              * deep-count ramps (e.g. FIF/STARFORGE steps 1..10) so exponential backoff holds cleanly
              * and timestep.cc stays on its GPU in-place fast path; only wake early on a >=4-bin span
@@ -8495,10 +8502,10 @@ bool ml_superstep_should_vote_this_step(void)
         }
     }
     /* Globally synchronized O(1) tiny-N gate BEFORE timestep.cc allocates/copies step_bin_arr:
-     * scale-free O(N_active) primary discovery handles deep syncs down to 8 active particles! */
+     * scale-free O(N_active) discovery handles deep syncs down to 2 active sink/cusp particles! */
     const long long outer_min_act = (g_ss_ctx.pot_kind != 0)
                                         ? 1LL
-                                        : (g_ss_ctx.ood_retrain_needed ? 2048LL : 8LL);
+                                        : (g_ss_ctx.ood_retrain_needed ? 2048LL : 2LL);
     if(GlobNumForceUpdate < outer_min_act) {
         g_ss_ctx.stat_gate_closed_steps++;
         return false;
@@ -11090,7 +11097,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         const double L_dom = std::max(2.0 * glob_rmax_act, 100.0 * std::max(1.0e-12, g_ss_ctx.open_anchor_soft_h));
         const double r_hi_lim = std::max(glob_rmax_act, 16.0 * std::max(1.0e-12, g_ss_ctx.open_anchor_soft_h));
 #endif
-        const double r_lo_grid = std::max(2.0 * g_ss_ctx.open_anchor_soft_h, 1.0e-10 * L_dom);
+        const double r_lo_grid = std::max(0.1 * g_ss_ctx.open_anchor_soft_h, 1.0e-10 * L_dom);
         const double r_hi_grid = std::max(16.0 * r_lo_grid, r_hi_lim);
         const double log_r_lo  = log(r_lo_grid);
         const double inv_dlog  = (double)(ML_SS_RAD_SHELLS - 2) / std::max(1.0e-9, log(r_hi_grid) - log_r_lo);
@@ -11136,9 +11143,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 sh_tot[s]     += c;
             }
         }
+        /* On Sync-Point 0 (full step, GlobNumForceUpdate == All.TotNumPart), All.HighestActiveTimeBin
+         * is 0 (pre-assignment bin 0) even though EVERY particle is active and all TimeBinActive[] are 1! */
+        const int eff_highest_act_bin =
+            (GlobNumForceUpdate >= All.TotNumPart || All.HighestActiveTimeBin < glob_min_act_b)
+                ? (TIMEBINS - 2)
+                : All.HighestActiveTimeBin;
         const int max_exact_bcut = std::min(TIMEBINS - 1,
-            std::min(All.HighestActiveTimeBin + 1, glob_min_act_b + g_ml_superstep_max_jump_param));
-        const int min_core_n = anc_is_bh ? 8 : 32;
+            std::min(eff_highest_act_bin + 1, glob_min_act_b + g_ml_superstep_max_jump_param));
+        const int min_core_n = anc_is_bh ? 8 : 16;
         const int max_glob_mem = (int)std::min<int64_t>(
             (int64_t)std::numeric_limits<int>::max() / 2,
             ((int64_t)ML_SS_MAX_MEMBERS_PER_RANK * (int64_t)std::max(1, NTask) * 4LL) / 5LL);

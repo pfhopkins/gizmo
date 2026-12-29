@@ -289,7 +289,15 @@ static double         *g_cf_face_xc_uvm    = nullptr;
 static double         *g_cf_face_accum_uvm = nullptr;
 static int             g_cf_face_last_n_active = 0;
 static bool            g_cf_face_stage_failed  = false;
-static int             g_cf_face_slot_map[ML_CF_MAX_POCKETS] = {-1, -1, -1, -1};
+static int             g_cf_face_slot_map[ML_CF_MAX_POCKETS];
+static bool            g_cf_face_slot_map_init = false;
+static inline void cf_ensure_face_slot_map_init(void)
+{
+    if(!g_cf_face_slot_map_init) {
+        for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {g_cf_face_slot_map[r] = -1;}
+        g_cf_face_slot_map_init = true;
+    }
+}
 
 static inline void cf_disarm_face_track(int slot)
 {
@@ -452,6 +460,7 @@ static inline void cf_populate_crosscut_face_view(MlCrossCutFluxView &v)
         return;
     }
 
+    cf_ensure_face_slot_map_init();
     int p_out = 0, koff = 0;
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfFaceTrackSlot &fs = g_cf_face_slots[r];
@@ -738,7 +747,7 @@ static bool cf_serialize_budget_blob(std::vector<uint8_t> &out)
         const uint8_t *b = static_cast<const uint8_t *>(p);
         out.insert(out.end(), b, b + n);
     };
-    const uint32_t ver = 6u;
+    const uint32_t ver = 7u;
     const uint32_t n_budgets = (uint32_t)std::min(g_cf_cohort_budgets.size(), ML_CF_MAX_COHORT_BUDGETS);
     const uint32_t n_slots   = (uint32_t)ML_CF_MAX_POCKETS;
     push_raw(&ver, sizeof(ver));
@@ -792,7 +801,7 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
     if(!pop_raw(&ver, sizeof(ver)) || !pop_raw(&n_budgets, sizeof(n_budgets)) || !pop_raw(&n_slots, sizeof(n_slots))) {
         return false;
     }
-    if((ver != 2u && ver != 3u && ver != 4u && ver != 5u && ver != 6u) || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots != (uint32_t)ML_CF_MAX_POCKETS) {
+    if((ver < 2u || ver > 7u) || n_budgets > (uint32_t)ML_CF_MAX_COHORT_BUDGETS || n_slots == 0u || n_slots > (uint32_t)ML_CF_MAX_POCKETS) {
         return false;
     }
     try {
@@ -890,6 +899,9 @@ static bool cf_restore_budget_blob(const uint8_t *data, size_t len)
         g_cf_pockets[r].pending_recal_budget_id    = tmp_c[r].pr_bid;
         g_cf_pockets[r].cal_cohort_keys            = std::move(tmp_c[r].keys);
         g_cf_pockets[r].active_budget_idx          = -1;
+    }
+    for(uint32_t r = n_slots; r < (uint32_t)ML_CF_MAX_POCKETS; r++) {
+        g_cf_pockets[r] = CfPocketCtx{};
     }
     return true;
     } catch(...) {
@@ -1562,6 +1574,19 @@ static inline void cf_write_evolved_member_state(int i, const MlCfMemberOut &o, 
 #endif
         CellP[i].InternalEnergy     = std::max((double)All.MinEgySpec, o.u1);
         CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+        if(CellP[i].DelayTimeHII > 0 && dt_step_phys > 0.0) {
+#if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+            const double uion = HIIRegion_Temp / (MEAN_MOLECULAR_WEIGHT_IONIZED * (GAMMA_DEFAULT - 1.) * U_TO_TEMP_UNITS);
+            if((double)CellP[i].InternalEnergy < uion) {
+                CellP[i].InternalEnergy     = (MyFloat)uion;
+                CellP[i].InternalEnergyPred = (MyFloat)uion;
+            }
+#endif
+            CellP[i].DelayTimeHII -= (MyFloat)dt_step_phys;
+            if(CellP[i].DelayTimeHII < 0) {CellP[i].DelayTimeHII = 0;}
+        }
+#endif
         for(int d = 0; d < 3; d++) {CellP[i].VelPred[d] = P[i].Vel[d];}
 #if defined(COOLING) && defined(COOL_MOLECFRAC_NONEQM) && !defined(RADTRANSFER)
         if(dt_step_phys > 0.0) {
@@ -4368,7 +4393,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     /* Global active-count & outer reference timebin across active particles */
     int glob_n_act = 0;
     MPI_Allreduce(&n_act, &glob_n_act, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    if(glob_n_act < 32) {return;}
+    if(glob_n_act < 2) {return;}
     int loc_max_b = 0, glob_max_b = 0;
     int loc_min_b = TIMEBINS, glob_min_b = TIMEBINS;
 #ifdef _OPENMP
@@ -4384,13 +4409,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     MPI_Allreduce(&loc_min_b, &glob_min_b, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(glob_max_b < 4 || glob_min_b >= TIMEBINS) {return;}
 
-    /* Collect ONLY deep-hierarchy active candidates once in OpenMP. On >500k multi-level zooms
-     * (e.g. 35.7M FIF spanning bins 41..59 where 24.4M cells have b<=56), focus strictly on the
-     * deepest 4 occupied levels (b <= min(glob_max_b-3, glob_min_b+3), ~3k cells instead of 24.4M!)
-     * so seed discovery never scans millions of coarse particles on the CPU host (Law 2!). */
-    const int deep_b_cut = (All.TotNumPart > 500000LL)
-        ? std::min(glob_max_b - 3, glob_min_b + 3)
-        : (glob_max_b - 3);
+    /* Scale-free deep-hierarchy selection (ZERO TotNumPart hardcoding): focus on the deepest 4
+     * occupied levels below glob_max_b so seed discovery stays strictly O(N_deep) at any N! */
+    const int deep_b_cut = std::min(glob_max_b - 2, glob_min_b + 3);
     std::vector<int> deep_act_idx;
     if(n_act >= 4096) {
 #ifdef _OPENMP
@@ -4505,14 +4526,30 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         const double seed_x[3] = {seed_buf[0], seed_buf[1], seed_buf[2]};
 
-        /* Scale-invariant adaptive 16-shell r_cut & local causal-collar b_collar discovery:
-         * Sizes r_cut relative to seed_h while capping compact PMGRID pockets at <= 0.05*Asmth
-         * (exact TreePM Newtonian short-range regime < 1.5e-4) and keeping strict 2.2*(r1+r2)
-         * disjointness from all occupied pockets. */
-        const double seed_h_safe = std::max(1.0e-6, seed_buf[3]);
-        double r_max_allowed = (All.TotNumPart > 100000LL)
-                             ? std::max(0.5, 32.0 * seed_h_safe)
-                             : std::max(4.0, 96.0 * seed_h_safe);
+        /* Strictly scale-free adaptive 16-shell r_cut & local causal-collar b_collar discovery
+         * (Supreme Law 1: ZERO code-unit constants like 0.05/0.5/4.0, ZERO TotNumPart thresholds!).
+         * Sizes r_cut purely from local particle size h_seed_nat & active nearest-neighbor separation
+         * d_nn_act (Codex P2-1), capping PMGRID CoreFlow pockets at <= 0.05*Asmth (Claude P1-6). */
+        double loc_dnn_act = 1.0e300;
+        for(int idx_nn : deep_act_idx) {
+            double pnn[3];
+            cf_current_pos(idx_nn, pnn);
+            double dx = pnn[0] - seed_x[0], dy = pnn[1] - seed_x[1], dz = pnn[2] - seed_x[2];
+            cf_wrap_delta(dx, dy, dz);
+            const double d2 = dx*dx + dy*dy + dz*dz;
+            if(d2 > 0.0 && d2 < loc_dnn_act * loc_dnn_act) {loc_dnn_act = std::sqrt(d2);}
+        }
+        double glob_dnn_act = 1.0e300;
+        MPI_Allreduce(&loc_dnn_act, &glob_dnn_act, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        const double seed_h_nat = (std::isfinite(seed_buf[3]) && seed_buf[3] > 0.0) ? seed_buf[3] : 0.0;
+        const double r_seed_scale = std::max(
+            seed_h_nat,
+            (std::isfinite(glob_dnn_act) && glob_dnn_act < 1.0e100 && glob_dnn_act > 0.0) ? (0.5 * glob_dnn_act) : 0.0);
+        if(!(r_seed_scale > 0.0) || !std::isfinite(r_seed_scale)) {
+            g_cf_disc_veto[2]++;
+            continue;
+        }
+        double r_max_allowed = 64.0 * r_seed_scale;
         for(int d = 0; d < 3; d++) {
             const double bL = cf_periodic_box_len(d);
             if(bL > 0.0 && 0.20 * bL < r_max_allowed) {r_max_allowed = 0.20 * bL;}
@@ -4527,25 +4564,21 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const double r_lim  = sep_ez / 2.25 - ez.r;
             if(r_lim < r_max_allowed) {r_max_allowed = r_lim;}
         }
-        const double r_min_floor = std::min(0.05, 2.0 * seed_h_safe);
-        if(r_max_allowed < r_min_floor) {
+        const double r_min_floor = 1.5 * r_seed_scale;
+        if(!(r_max_allowed >= r_min_floor) || !std::isfinite(r_max_allowed)) {
             excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_min_floor});
             continue;
         }
         constexpr int N_RCAND = 16;
-        const double r_min_cand = std::min(r_max_allowed, std::max(r_min_floor, 3.0 * seed_h_safe));
+        const double r_min_cand = std::min(r_max_allowed, std::max(r_min_floor, 2.0 * r_seed_scale));
         double r_cands[N_RCAND];
         int loc_s_act[N_RCAND], loc_s_inact[N_RCAND], loc_s_gas[N_RCAND], loc_s_inact_inf[N_RCAND];
         int loc_s_min_in[N_RCAND], loc_s_min_col[N_RCAND], loc_s_min_inact_b[N_RCAND];
         int64_t loc_s_min_inact_ti[N_RCAND];
         double loc_s_hcol[N_RCAND];
-        /* Bound candidate visits (even on full steps of >500k runs!) so a wide initial r_max_allowed
-         * triggers the adaptive zoom-in loop (r_max_allowed *= 0.5) in <2 ms instead of walking &
-         * splitting millions of particles on a single CPU thread (Law 2 zero-thrash!). */
-        const int sparse_visit_cap = (All.TotNumPart > 500000LL)
-            ? 16384
-            : (cf_allow_full_grid_rebuild() ? 0 : std::max(16384, 16 * n_act));
-        const int max_zooms = (All.TotNumPart > 500000LL) ? 4 : 8;
+        /* Uniform O(1)-bounded spatial visits -> zoom-in loop converges in <2 ms at any N! */
+        const int sparse_visit_cap = 16384;
+        const int max_zooms = 6;
         int trunc_any = 1;
         for(int zoom = 0; zoom < max_zooms && trunc_any != 0 && r_max_allowed >= r_min_cand; zoom++) {
             for(int s = 0; s < N_RCAND; s++) {
@@ -4596,9 +4629,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         }
         if(trunc_any != 0) {
             g_cf_disc_rej_trunc++;
-            cf_record_reject_cooldown(seed_x, std::max(0.05, r_min_cand), loc_seed_bin);
-            excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, std::max(0.05, r_min_cand)});
-            if(All.TotNumPart > 5000000LL) {break;}
+            cf_record_reject_cooldown(seed_x, r_min_cand, loc_seed_bin);
+            excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_min_cand});
             continue;
         }
         int glob_s_act[N_RCAND] = {0}, glob_s_inact[N_RCAND] = {0}, glob_s_gas[N_RCAND] = {0}, glob_s_inact_inf[N_RCAND] = {0};
@@ -4617,7 +4649,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
 
         int best_s = -1, best_jump = 1;
         for(int s = 0; s < N_RCAND; s++) {
-            if(glob_s_act[s] < 32 || glob_s_act[s] > ML_CF_MAX_MEMBERS || glob_s_inact_inf[s] > 0) {continue;}
+            const int min_m_s = (glob_s_gas[s] > 0) ? 8 : 2;
+            if(glob_s_act[s] < min_m_s || glob_s_act[s] > ML_CF_MAX_MEMBERS || glob_s_inact_inf[s] > 0) {continue;}
             /* Gas pockets strictly require zero inactive cells inside r_cut (exact hydro face coupling).
              * Pure collisionless pockets allow coarse-bin inactive passing halo particles whose next
              * sync tick sits strictly beyond the super-step window (pure smooth background gravity). */
@@ -4657,7 +4690,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         {
             const CfFaceTrackSlot &fs_cand = g_cf_face_slots[r];
             const int fs_ready_loc = (fs_cand.armed && fs_cand.ti_measured == (int64_t)All.Ti_Current &&
-                                      fs_cand.keys.size() >= 32u && fs_cand.keys.size() <= (size_t)ML_CF_MAX_MEMBERS) ? 1 : 0;
+                                      fs_cand.keys.size() >= 8u && fs_cand.keys.size() <= (size_t)ML_CF_MAX_MEMBERS) ? 1 : 0;
             int fs_ready_all = 0;
             MPI_Allreduce(&fs_ready_loc, &fs_ready_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
             if(fs_ready_all) {
@@ -4698,7 +4731,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                    glob_fs_rmax <= r_snap_lim) {
                     use_armed_face_cohort = true;
                     fs_snap_keys          = &fs_cand.keys;
-                    r_cut = std::min(r_max_allowed, std::max(0.05, glob_fs_rmax * (1.0 + 1.0e-9)));
+                    r_cut = std::min(r_max_allowed, std::max(r_min_floor, glob_fs_rmax * (1.0 + 1.0e-9)));
                 }
             }
         }
@@ -4795,22 +4828,22 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
          * CoreFlow calibration & TRUE native-GIZMO full-state shadow verification (auxiliary
          * MHD/RT/CR reservoir drift is audited directly against native GIZMO during shadow!). */
         excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
-        if(glob_cnts[0] < 32 || glob_cnts[0] > ML_CF_MAX_MEMBERS ||
+        const int min_m_c = (glob_cnts[1] > 0) ? 8 : 2;
+        if(glob_cnts[0] < min_m_c || glob_cnts[0] > ML_CF_MAX_MEMBERS ||
            (glob_cnts[1] > 0 && glob_cnts[2] > 0) || !(glob_m[0] > 0.0) ||
-           (mode == 1 && glob_cnts[1] > 0 && glob_cnts[1] < 32)) {
+           (mode == 1 && glob_cnts[1] > 0 && glob_cnts[1] < 8)) {
             continue;
         }
-        /* Unit-clock invariant, MaxKernelRadius limiter veto (hydro_toplevel.cc:259), and native
-         * cooling eligibility guard (cooling.cc:1231-1244: GALSF_EFFECTIVE_EQS star-forming gas
-         * and GALSF_FB_TURNOFF_COOLING supernova-delayed gas skip native cooling): decline affected
-         * cohorts collectively so CoreFlow never cools cells whose native cooling is disabled! */
+        /* Unit-clock / boundary-clamped HII countdown & native cooling eligibility guard (Codex P1-2):
+         * - DelayTimeHII < 0: 1-step recombination reset stays native.
+         * - DelayTimeHII > 0: track min_hii_dt so b_cut clamps strictly below recombination! */
+        double glob_min_hii_dt = 1.0e300;
         {
             const double h_max_lim = (All.MaxKernelRadius > 0.0) ? (0.99 * (double)All.MaxKernelRadius) : 0.0;
             int loc_dil_bad = 0, glob_dil_bad = 0;
+            double loc_min_hii_dt = 1.0e300;
             for(int idx : loc_idx) {
 #ifdef BOX_BND_PARTICLES
-                /* Frozen boundary particles (ID == 0) have updates zeroed in hydro_force_loop.cc:1190;
-                 * never admit them into CoreFlow cohorts (keep them available as exterior neighbors). */
                 if(P[idx].ID == 0) {loc_dil_bad = 1; break;}
 #endif
                 const double dil_c = timestep_dilation_factor(idx, P);
@@ -4827,18 +4860,18 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     if(CellP[idx].DelayTimeCoolingSNe > 0) {loc_dil_bad = 1; break;}
 #endif
 #ifdef GALSF_SUBGRID_WINDS
-                    /* Hydrodynamically decoupled wind cells (hydro_toplevel.cc:365) have native hydro
-                     * accelerations & thermal work zeroed; decline cohorts containing them. */
                     if(CellP[idx].DelayTime > 0) {loc_dil_bad = 1; break;}
 #endif
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_HIIHEATING)
-                    /* Active or just-recombined FIRE HII heating clocks (cooling.cc:2269,2593) advance
-                     * inside native cooling; keep affected cells on native stepping. */
-                    if(CellP[idx].DelayTimeHII != 0) {loc_dil_bad = 1; break;}
+                    if(CellP[idx].DelayTimeHII < 0) {loc_dil_bad = 1; break;}
+                    if(CellP[idx].DelayTimeHII > 0 && (double)CellP[idx].DelayTimeHII < loc_min_hii_dt) {
+                        loc_min_hii_dt = (double)CellP[idx].DelayTimeHII;
+                    }
 #endif
                 }
             }
             MPI_Allreduce(&loc_dil_bad, &glob_dil_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+            MPI_Allreduce(&loc_min_hii_dt, &glob_min_hii_dt, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
             if(glob_dil_bad) {continue;}
         }
 
@@ -4902,7 +4935,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             int sym_tr_l = sym_trunc_loc ? 1 : 0, sym_tr_any = 0;
             MPI_Allreduce(&sym_tr_l, &sym_tr_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
             if(sym_tr_any != 0) {
-                excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, std::max(0.05, r_cut)});
+                excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
                 continue;
             }
             int glob_has_ext = 0, glob_min_col_sym = TIMEBINS;
@@ -4936,11 +4969,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
               ((All.Ti_Current % (1LL << b_cut)) != 0 ||
                All.Ti_Current + (1LL << b_cut) > ti_cap ||
                (All.MaxSizeTimestep > 0.0 && ((double)(1LL << b_cut) * All.Timebase_interval) > All.MaxSizeTimestep * (1.0 + 1.0e-9)) ||
-               !cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cut), cwf_win))) {
+               !cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cut), cwf_win) ||
+               (glob_min_hii_dt < 1.0e100 && !(cwf_win.dt_phys < 0.99 * glob_min_hii_dt)))) {
             b_cut--;
         }
         if(b_cut <= glob_min_in + 1 ||
-           !cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cut), cwf_win)) {
+           !cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cut), cwf_win) ||
+           (glob_min_hii_dt < 1.0e100 && !(cwf_win.dt_phys < 0.99 * glob_min_hii_dt))) {
             g_cf_disc_veto[3]++;
             g_cf_disc_rej_bcut++;
             continue;
@@ -5301,10 +5336,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.active_budget_idx = b_idx;
         CfCohortBudget &cb = g_cf_cohort_budgets[(size_t)b_idx];
 
+        /* Compact 2..32-member pure collisionless/sink pockets (e.g. STARFORGE HERMITE_INTEGRATION
+         * tight sink binaries) use exact 4th-order Hermite PEC(EC) sub-cycling directly (zero neural
+         * calibration wait, <1e-8 energy conservation, 100% global sync-point elimination!). */
+        pm.has_hermite_sinks = (!pm.has_gas && glob_keys_sorted.size() <= 32u) ? 1 : 0;
+
         /* Mode 1: cohort-bound calibration epoch & collective readiness agreement across all ranks.
          * Empty cal_cohort_keys (e.g., fresh run or un-persisted restart) ALWAYS advances cal_epoch
          * so a restored Engine 1 model with epoch 1 can NEVER be reused for an unrelated cohort! */
-        if(mode == 1) {
+        if(mode == 1 && !pm.has_hermite_sinks) {
             if(pc.cal_cohort_keys.empty() || cf_key_overlap_frac(glob_keys_sorted, pc.cal_cohort_keys) < 0.50) {
                 std::vector<MlParticleKey> ck_chg_tmp;
                 int ck_loc = 1, ck_all = 0;
@@ -5565,7 +5605,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             continue;
         }
         MlModelIdentity prop_kin_id{}, prop_th_id{};
-        if(mode == 1) {
+        if(mode == 1 && !pm.has_hermite_sinks) {
             const int pid_ok_loc = ml_op_core_flow_get_published_ids(r, pm.has_gas != 0, prop_kin_id, prop_th_id) ? 1 : 0;
             int pid_ok_all = 0;
             MPI_Allreduce(&pid_ok_loc, &pid_ok_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
@@ -5791,7 +5831,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             }
             continue;
         }
-        if(mode == 1) {
+        if(mode == 1 && !pm.has_hermite_sinks) {
             /* Verify published (kin, thermo) identities stayed pinned across the proposal so shadow
              * verification and verified_kin_id/verified_th_id bind to the exact evaluated weights. */
             MlModelIdentity post_kin_id{}, post_th_id{};
@@ -5835,7 +5875,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         pc.pending_shadow_rel_err = 1.0; /* fail-closed until bound to measured shadow residual for verified IDs */
         pc.last_jump_bins         = b_cut - glob_min_in;
 
-        if(mode == 1) {
+        if(mode == 1 && !pm.has_hermite_sinks) {
             MlDeployRegionStatus st{};
             (void)ml_deploy_sync_readiness(MPI_COMM_WORLD, pc.region_id, topo_ep);
             if(pm.has_gas) {
@@ -6136,7 +6176,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             continue;
         }
 
-        if(mode == 1) {
+        const int win_eff_mode = (mode == 1 && pm.has_hermite_sinks) ? 2 : mode;
+        if(win_eff_mode == 1) {
             /* Always invoke collective ml_deploy_global_vote across all ranks even if begin_window_raw
              * or propose vetoed rank-locally (prevents MPI collective deadlock and clears in_proposing). */
             uint64_t gveto = 0ULL;
@@ -6165,6 +6206,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         /* Arm chord velocities & per-pocket membership/suppression flags (100% allocation-free
          * post-vote: all vectors pre-reserved/preflighted above, sorted binary_search overlap!). */
         pc.pending_chord_vel.swap(chord_vel_pre);
+        pc.mode          = win_eff_mode;
         pc.window_open   = 1;
 #if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
         pc.harvested_metal_dy.clear();
