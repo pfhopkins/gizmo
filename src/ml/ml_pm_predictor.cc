@@ -1478,16 +1478,26 @@ static bool pm_run_synced_tidal_audit(double sig_tidal, bool use_gpu, double &ti
 
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
     /* Exact frozen walk-candidacy mask mapped through ActiveParticleList (zero clock heuristics). */
-    std::vector<unsigned char> h_walked((size_t)std::max(1, n_p), 0u);
-    const int n_act_frz = (int)ActiveParticleList.size();
-    for(int ii = 0; ii < n_act_frz; ii++) {
-        const int idx = ActiveParticleList[ii];
-        if(idx >= 0 && idx < n_p && gravity_treeforce_candidate_frozen(ii)) {
-            h_walked[(size_t)idx] = 1u;
+    std::vector<unsigned char> h_walked;
+    bool host_walked_ok = false;
+    try {
+        h_walked.assign((size_t)std::max(1, n_p), 0u);
+        host_walked_ok = true;
+    } catch(const std::bad_alloc &) {
+        h_walked.clear();
+        host_walked_ok = false;
+    }
+    if(host_walked_ok) {
+        const int n_act_frz = (int)ActiveParticleList.size();
+        for(int ii = 0; ii < n_act_frz; ii++) {
+            const int idx = ActiveParticleList[ii];
+            if(idx >= 0 && idx < n_p && gravity_treeforce_candidate_frozen(ii)) {
+                h_walked[(size_t)idx] = 1u;
+            }
         }
     }
     bool gpu_walked_ok = false;
-    if(n_p > 0 && use_gpu) {
+    if(host_walked_ok && n_p > 0 && use_gpu) {
         if((size_t)n_p > g_pm.d_walked_cap) {
             if(g_pm.d_walked) {gizmo_gpu_free_device(g_pm.d_walked); g_pm.d_walked = nullptr; g_pm.d_walked_cap = 0u;}
             const size_t ncap = std::max((size_t)n_p, (size_t)1024u);
@@ -1555,7 +1565,7 @@ static bool pm_run_synced_tidal_audit(double sig_tidal, bool use_gpu, double &ti
             const double dt4 = (double)g_pm.h_pred[(size_t)i].t[4] - (double)P[i].tidal_tensorpsPM[0][2];
             const double dt5 = (double)g_pm.h_pred[(size_t)i].t[5] - (double)P[i].tidal_tensorpsPM[1][2];
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-            const bool fresh_tot = (h_walked[(size_t)i] != 0u);
+            const bool fresh_tot = (host_walked_ok && h_walked[(size_t)i] != 0u);
 #else
             const int tb = (int)P[i].TimeBin;
             const bool fresh_tot = (tb >= 0 && tb < TIMEBINS && tb < 64 && (((active_bins_mask >> tb) & 1ULL) != 0ULL));
