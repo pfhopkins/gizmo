@@ -165,6 +165,7 @@ struct PmCtx {
 
     /* Pre-evaluated prediction state for FREE window-end or shadow audit */
     bool          audit_pending      = false;
+    bool          audit_eval_failed  = false;
     bool          audit_is_shadow    = false;
     double        audit_dtau         = 0.0;
     double        audit_disp_p99     = 0.0;
@@ -556,10 +557,11 @@ static void pm_reset_all_anchors_internal(void)
     g_pm.cert_k_pm       = 1;
     g_pm.live_k          = 0;
     g_pm.live_wins_at_k  = 0;
-    g_pm.sh_active       = false;
-    g_pm.sh_k            = 0;
-    g_pm.audit_pending   = false;
-    g_pm.audit_is_shadow = false;
+    g_pm.sh_active         = false;
+    g_pm.sh_k              = 0;
+    g_pm.audit_pending     = false;
+    g_pm.audit_eval_failed = false;
+    g_pm.audit_is_shadow   = false;
 }
 
 static void pm_poll_engine1_publish(void)
@@ -650,6 +652,14 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
                     rnf++;
                     return;
                 }
+#ifdef EVALPOTENTIAL
+                if(!isfinite((double)kp[i].PM_Pot_Anchor) || !isfinite((double)kp[i].PM_Pot_Rate)) {rnf++; return;}
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+                for(int q = 0; q < 6; q++) {
+                    if(!isfinite((double)kp[i].tidal_PM_Anchor[q]) || !isfinite((double)kp[i].tidal_PM_Rate[q])) {rnf++; return;}
+                }
+#endif
                 rx += m * dx; ry += m * dy; rz += m * dz;
                 if(kp[i].PM_AnchorState < 2u) {rmu += m; rnu++;}
             },
@@ -672,6 +682,21 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
                 loc_stats[6] += 1.0;
                 continue;
             }
+#ifdef EVALPOTENTIAL
+            if(!std::isfinite((double)P[i].PM_Pot_Anchor) || !std::isfinite((double)P[i].PM_Pot_Rate)) {
+                loc_stats[6] += 1.0;
+                continue;
+            }
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+            {
+                bool bad_t = false;
+                for(int q = 0; q < 6; q++) {
+                    if(!std::isfinite((double)P[i].tidal_PM_Anchor[q]) || !std::isfinite((double)P[i].tidal_PM_Rate[q])) {bad_t = true; break;}
+                }
+                if(bad_t) {loc_stats[6] += 1.0; continue;}
+            }
+#endif
             loc_stats[1] += m * dx; loc_stats[2] += m * dy; loc_stats[3] += m * dz;
             if(P[i].PM_AnchorState < 2u) {loc_stats[4] += m; loc_stats[5] += 1.0;}
         }
@@ -812,18 +837,21 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
                     }
 #endif
                 }
-                if(!isfinite(ap[0]) || !isfinite(ap[1]) || !isfinite(ap[2])) {rbo++;}
-                if(m > 0.0) {r0 += m * ap[0]; r1 += m * ap[1]; r2 += m * ap[2]; rm += m;}
-
-                /* ALWAYS stage into scratch d_pred; commit to P[] ONLY after ALL collective guards pass! (Codex P0-1) */
+                /* ALWAYS stage into scratch d_pred; validate ALL compiled float outputs before commit! (Codex P0-1, P1-2) */
                 PmPredRec pr{};
                 pr.a[0] = (float)ap[0]; pr.a[1] = (float)ap[1]; pr.a[2] = (float)ap[2];
+                if(!isfinite(pr.a[0]) || !isfinite(pr.a[1]) || !isfinite(pr.a[2])) {rbo++;}
 #ifdef EVALPOTENTIAL
                 pr.phi = (float)phip;
+                if(!isfinite(pr.phi)) {rbo++;}
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-                for(int q = 0; q < 6; q++) {pr.t[q] = (float)tp[q];}
+                for(int q = 0; q < 6; q++) {
+                    pr.t[q] = (float)tp[q];
+                    if(!isfinite(pr.t[q])) {rbo++;}
+                }
 #endif
+                if(m > 0.0) {r0 += m * (double)pr.a[0]; r1 += m * (double)pr.a[1]; r2 += m * (double)pr.a[2]; rm += m;}
                 d_pr[i] = pr;
             },
             Kokkos::Sum<double>(fn0), Kokkos::Sum<double>(fn1), Kokkos::Sum<double>(fn2),
@@ -905,17 +933,21 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
                 }
 #endif
             }
-            if(!std::isfinite(ap[0]) || !std::isfinite(ap[1]) || !std::isfinite(ap[2])) {loc_bad_out++;}
-            if(m > 0.0) {loc_fnet[0] += m * ap[0]; loc_fnet[1] += m * ap[1]; loc_fnet[2] += m * ap[2]; loc_fnet[3] += m;}
-            /* ALWAYS stage into scratch h_pred; commit to P[] ONLY after ALL collective guards pass! (Codex P0-1) */
+            /* ALWAYS stage into scratch h_pred; validate ALL compiled float outputs before commit! (Codex P0-1, P1-2) */
             PmPredRec pr{};
             pr.a[0] = (float)ap[0]; pr.a[1] = (float)ap[1]; pr.a[2] = (float)ap[2];
+            if(!std::isfinite(pr.a[0]) || !std::isfinite(pr.a[1]) || !std::isfinite(pr.a[2])) {loc_bad_out++;}
 #ifdef EVALPOTENTIAL
             pr.phi = (float)phip;
+            if(!std::isfinite(pr.phi)) {loc_bad_out++;}
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-            for(int q = 0; q < 6; q++) {pr.t[q] = (float)tp[q];}
+            for(int q = 0; q < 6; q++) {
+                pr.t[q] = (float)tp[q];
+                if(!std::isfinite(pr.t[q])) {loc_bad_out++;}
+            }
 #endif
+            if(m > 0.0) {loc_fnet[0] += m * (double)pr.a[0]; loc_fnet[1] += m * (double)pr.a[1]; loc_fnet[2] += m * (double)pr.a[2]; loc_fnet[3] += m;}
             g_pm.h_pred[(size_t)i] = pr;
         }
     }
@@ -1708,8 +1740,9 @@ bool ml_pm_before_native(void)
     if(!g_pm.inited) {(void)ml_pm_init();}
     const auto t0 = std::chrono::steady_clock::now();
     g_pm.n_calls_total++;
-    g_pm.audit_pending   = false;
-    g_pm.audit_is_shadow = false;
+    g_pm.audit_pending     = false;
+    g_pm.audit_eval_failed = false;
+    g_pm.audit_is_shadow   = false;
 
     pm_poll_engine1_publish();
 
@@ -1746,10 +1779,11 @@ bool ml_pm_before_native(void)
         double disp_p99 = 0.0;
         const bool eval_ok = pm_evaluate_all(/*write_to_P=*/false, use_nn, g_pm.sh_params, g_pm.sh_y_scale, dtau,
                                              /*enforce_live_cert_bounds=*/false, disp_p99);
-        g_pm.audit_pending   = eval_ok;
-        g_pm.audit_is_shadow = true;
-        g_pm.audit_dtau      = dtau;
-        g_pm.audit_disp_p99  = disp_p99;
+        g_pm.audit_pending     = eval_ok;
+        g_pm.audit_eval_failed = !eval_ok;
+        g_pm.audit_is_shadow   = true;
+        g_pm.audit_dtau        = dtau;
+        g_pm.audit_disp_p99    = disp_p99;
         if(!eval_ok) {g_pm.sh_all_pass = false;}
         g_pm.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return false; /* shadow ALWAYS runs exact native PM */
@@ -1778,10 +1812,11 @@ bool ml_pm_before_native(void)
             double disp_p99 = 0.0;
             const bool eval_ok = pm_evaluate_all(/*write_to_P=*/false, need_nn, g_pm.cert_params, g_pm.cert_y_scale, dtau,
                                                  /*enforce_live_cert_bounds=*/false, disp_p99);
-            g_pm.audit_pending   = eval_ok;
-            g_pm.audit_is_shadow = false;
-            g_pm.audit_dtau      = dtau;
-            g_pm.audit_disp_p99  = disp_p99;
+            g_pm.audit_pending     = eval_ok;
+            g_pm.audit_eval_failed = !eval_ok;
+            g_pm.audit_is_shadow   = false;
+            g_pm.audit_dtau        = dtau;
+            g_pm.audit_disp_p99    = disp_p99;
         }
     } else if(g_pm.cooldown_calls <= 0) {
         /* Not certified yet (or certificate invalidated): start full-window shadow certification at K_cand = 2 */
@@ -1798,10 +1833,11 @@ bool ml_pm_before_native(void)
         double disp_p99 = 0.0;
         const bool eval_ok = pm_evaluate_all(/*write_to_P=*/false, have_latest_nn, g_pm.sh_params, g_pm.sh_y_scale, dtau,
                                              /*enforce_live_cert_bounds=*/false, disp_p99);
-        g_pm.audit_pending   = eval_ok;
-        g_pm.audit_is_shadow = true;
-        g_pm.audit_dtau      = dtau;
-        g_pm.audit_disp_p99  = disp_p99;
+        g_pm.audit_pending     = eval_ok;
+        g_pm.audit_eval_failed = !eval_ok;
+        g_pm.audit_is_shadow   = true;
+        g_pm.audit_dtau        = dtau;
+        g_pm.audit_disp_p99    = disp_p99;
         if(!eval_ok) {g_pm.sh_all_pass = false;}
     }
 
@@ -1941,13 +1977,30 @@ void ml_pm_after_native(void)
                 }
             }
         }
+    } else if(g_pm.audit_eval_failed) {
+        /* Explicit failure transition when pre-native evaluation failed on shadow or window-end tick (Codex R2 P1-1) */
+        g_pm.n_audit_fail++;
+        if(g_pm.audit_is_shadow) {
+            g_pm.sh_active   = false;
+            g_pm.sh_k        = 0;
+            g_pm.sh_all_pass = false;
+            if(!g_pm.cert_valid) {g_pm.cooldown_calls = 4;}
+        } else {
+            g_pm.live_k          = 0;
+            g_pm.live_wins_at_k  = 0;
+            g_pm.cert_valid      = false;
+            g_pm.cert_k_pm       = (g_pm.cert_k_pm > 2) ? (g_pm.cert_k_pm / 2) : 1;
+            g_pm.cooldown_calls  = 4;
+        }
+        pm_refresh_anchors_from_native(tau_now);
     } else {
         /* Plain native anchor acquisition call */
         pm_refresh_anchors_from_native(tau_now);
     }
 
-    g_pm.audit_pending   = false;
-    g_pm.audit_is_shadow = false;
+    g_pm.audit_pending     = false;
+    g_pm.audit_eval_failed = false;
+    g_pm.audit_is_shadow   = false;
     g_pm.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
