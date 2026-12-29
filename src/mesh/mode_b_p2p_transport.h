@@ -64,6 +64,7 @@
 #include <cstddef>
 #include <type_traits>
 #include <utility>
+#include <new>
 
 #include "../declarations/allvars.h"   /* ThisTask, NTask */
 
@@ -102,6 +103,9 @@ public:
      * group cannot exceed one sender bunch. false when every peer has been consumed. */
     bool select_group(size_t budget_bytes, size_t query_bytes, size_t reply_bytes,
                       std::vector<int>& group_peers);
+
+    /* Remaining incoming groups in the current counts exchange, after selection. */
+    bool has_more_incoming_groups() const;
 
     /* Receive the selected group's queries: dst[i] gets recv_counts[group_peers[i]]
      * queries from group_peers[i], in send order. Returns when all have arrived. */
@@ -281,6 +285,7 @@ class ModeBBoundedExchange {
 
 public:
     bool has_payload() const {return core.has_payload();}
+    bool has_more_incoming_groups() const {return core.has_more_incoming_groups();}
 
     std::vector<int>& sent_counts = core.sent_counts;
     std::vector<int>& recv_counts = core.recv_counts;
@@ -370,6 +375,19 @@ public:
             group_dst_scratch[i] = group_queries[i].data();
         }
         core.receive_group(group_peers, group_dst_scratch.data(), sizeof(TQuery), dt_query_recv_wait);
+        return true;
+    }
+
+    /* Complete C++ metadata admission before a native answer mutates canonical
+     * particles. Each peer occurs at most once in the original round. */
+    bool prepare_native_reply_group(size_t peers)
+    {
+        const size_t nt = (size_t)(NTask > 0 ? NTask : 1);
+        if(peers > nt || held_reply_bufs.size() > nt - peers || core.reserve(NTask) != 0) {return false;}
+        try {
+            group_src_scratch.reserve(peers);
+            held_reply_bufs.reserve(held_reply_bufs.size() + peers);
+        } catch(const std::bad_alloc&) {return false;}
         return true;
     }
 

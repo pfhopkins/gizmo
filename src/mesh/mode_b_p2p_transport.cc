@@ -157,6 +157,14 @@ bool BoundedPeerExchangeCore::select_group(size_t budget_bytes, size_t query_byt
     return !group_peers.empty();
 }
 
+bool BoundedPeerExchangeCore::has_more_incoming_groups() const
+{
+    for(int peer = next_peer; peer < NTask; ++peer) {
+        if(peer != ThisTask && recv_counts[peer] > 0) {return true;}
+    }
+    return false;
+}
+
 void BoundedPeerExchangeCore::receive_group(const std::vector<int>& group_peers, void *const *dst,
                                             size_t query_bytes, double *dt_query_recv_wait)
 {

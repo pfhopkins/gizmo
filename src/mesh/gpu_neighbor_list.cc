@@ -9008,6 +9008,184 @@ static int ngb_slice_trim_keep_pred(int j, int first_ex, const struct particle_d
                                         R, h_j, smode_t) ? 1 : 0;
 }
 
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+struct NglSmallTrim {
+    static constexpr int max_rows = 128;
+    int nrows;
+    const int64_t *offsets;
+    const int *neighbors;
+    int64_t pair_capacity;
+    int64_t *kept;
+    int *spare;
+    int64_t spare_capacity;
+    const struct particle_data *particles;
+    const int *active;
+    const double *radii;
+    const double *positions;
+    double radius_factor;
+    int search_mode;
+    int type_mask;
+    mode_b_radius_policy_t radius_policy;
+    double jscale;
+    int first_ex;
+    bool raw_radius;
+    const int *slice_meta;
+    const int *status;
+    const int *ghost_meta;
+    const int *drift_count;
+    int *drift_count_pinned;
+    int64_t *offsets_pinned;
+
+    KOKKOS_INLINE_FUNCTION
+    bool ready() const {
+        return (!slice_meta || slice_meta[0] != 0)
+            && !(status && (status[0] || status[1]))
+            && !(ghost_meta && (ghost_meta[0] || ghost_meta[1]));
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    void query(int row, double &radius, double &x, double &y, double &z) const {
+        if(radii && positions) {
+            radius = radii[row] * radius_factor;
+            x = positions[row*3+0]; y = positions[row*3+1]; z = positions[row*3+2];
+        } else {
+            const auto &particle = particles[active[row]];
+            radius = (raw_radius ? (double)particle.KernelRadius
+                       : nlr_particle_symmetric_radius(particle, radius_policy)) * radius_factor;
+            x = (double)particle.Pos[0]; y = (double)particle.Pos[1]; z = (double)particle.Pos[2];
+        }
+    }
+};
+
+static int s_ngl_small_trim_waves = -1;
+
+/* One team owns every prefix and output span, preserving row and neighbor order. */
+static bool ngl_trim_small(const Kokkos::DefaultExecutionSpace &exec,
+                           const NglSmallTrim &trim, const char *label)
+{
+    if(trim.nrows <= 0 || trim.nrows > NglSmallTrim::max_rows) {return false;}
+#if defined(KOKKOS_ENABLE_HIP)
+    constexpr int kTrimWaves = 8;
+    constexpr int kTrimVlen = 64;
+#else
+    constexpr int kTrimWaves = 16;
+    constexpr int kTrimVlen = 32;
+#endif
+    constexpr int kFusedSliceTrimMaxRows = NglSmallTrim::max_rows;
+    using FusedTrimPol = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<512, 1>>;
+    using FusedTrimMember = typename FusedTrimPol::member_type;
+    using NglScratchI64 = Kokkos::View<int64_t *, Kokkos::DefaultExecutionSpace::scratch_memory_space,
+                                    Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    constexpr bool slice_pin_dev_ok = Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace,
+                                                               GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+    const size_t fused_trim_sh = NglScratchI64::shmem_size(kFusedSliceTrimMaxRows + 1);
+    const int na_t = trim.nrows;
+    const auto *old_off = trim.offsets;
+    const auto *old_ngb = trim.neighbors;
+    auto *d_kept = trim.kept;
+    auto *new_ngb = trim.spare;
+    const int64_t spare_cap = trim.spare_capacity;
+    const auto *P_dev = trim.particles;
+    const int tbm_t = trim.type_mask, smode_t = trim.search_mode, first_ex = trim.first_ex;
+    const auto pol_t = trim.radius_policy;
+    const double jscale_t = trim.jscale;
+    const int *d_cnt_in = trim.drift_count;
+    int *d_cnt_pin_out = trim.drift_count_pinned;
+    auto *trim_off_pin_v = trim.offsets_pinned;
+    const auto fused_trim_fn = KOKKOS_LAMBDA(const FusedTrimMember &team) {
+        NglScratchI64 s_kept(team.team_scratch(0), kFusedSliceTrimMaxRows + 1);
+        const int64_t np = old_off[na_t];
+        const bool ok_run = trim.ready() && (np > 0) && (np <= trim.pair_capacity);
+        if(ok_run) {
+            for(int aa = team.team_rank(); aa < na_t; aa += team.team_size()) {
+                const int64_t lo = old_off[aa];
+                const int len = (int)(old_off[aa + 1] - lo);
+                double R, qx, qy, qz;
+                trim.query(aa, R, qx, qy, qz);
+                int kept_cnt = 0;
+                Kokkos::parallel_reduce(Kokkos::ThreadVectorRange(team, len),
+                    [&](const int s, int &l_cnt) {
+                        const int j = old_ngb[lo + s];
+                        l_cnt += ngb_slice_trim_keep_pred(j, first_ex, P_dev, tbm_t,
+                                                          smode_t, pol_t, jscale_t,
+                                                          qx, qy, qz, R);
+                    }, kept_cnt);
+                Kokkos::single(Kokkos::PerThread(team), [&]() {s_kept(aa) = (int64_t)kept_cnt;});
+            }
+        }
+        team.team_barrier();
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            int64_t cur = 0;
+            for(int aa = 0; aa < na_t; ++aa) {
+                const int64_t c = ok_run ? s_kept(aa) : 0;
+                s_kept(aa) = cur;
+                cur += c;
+            }
+            s_kept(na_t) = ok_run ? cur : 0;
+            if constexpr (slice_pin_dev_ok) {
+                if(d_cnt_in && d_cnt_pin_out) {
+                    d_cnt_pin_out[0] = d_cnt_in[0];
+                    d_cnt_pin_out[1] = d_cnt_in[1];
+                }
+            }
+        });
+        team.team_barrier();
+        for(int aa = team.team_rank(); aa <= na_t; aa += team.team_size()) {
+            Kokkos::single(Kokkos::PerThread(team), [&]() {
+                const int64_t off_v = s_kept(aa);
+                d_kept[aa] = off_v;
+                if constexpr (slice_pin_dev_ok) {if(trim_off_pin_v) {trim_off_pin_v[aa] = off_v;}}
+            });
+        }
+        const int64_t nt_val = s_kept(na_t);
+        if(ok_run && nt_val > 0 && nt_val < np && nt_val <= spare_cap) {
+            for(int aa = team.team_rank(); aa < na_t; aa += team.team_size()) {
+                const int64_t dst = s_kept(aa);
+                const int kept_aa = (int)(s_kept(aa + 1) - dst);
+                if(kept_aa <= 0) {continue;}
+                const int64_t lo = old_off[aa];
+                const int len = (int)(old_off[aa + 1] - lo);
+                if(kept_aa == len) {
+                    Kokkos::parallel_for(Kokkos::ThreadVectorRange(team, len),
+                        [&](const int s) {new_ngb[dst + (int64_t)s] = old_ngb[lo + s];});
+                    continue;
+                }
+                double R, qx, qy, qz;
+                trim.query(aa, R, qx, qy, qz);
+                (void)ngl_vector_ballot_compact(team, len, kTrimVlen, 0,
+                    [&](const int s) {
+                        const int j = old_ngb[lo + s];
+                        const int ok = ngb_slice_trim_keep_pred(j, first_ex, P_dev, tbm_t,
+                                                                smode_t, pol_t, jscale_t,
+                                                                qx, qy, qz, R);
+                        return ok ? j : -1;
+                    },
+                    [&](const int j, const int pos) {
+                        new_ngb[dst + (int64_t)pos] = j;
+                    });
+            }
+        }
+    };
+    int use_waves = s_ngl_small_trim_waves;
+    if(use_waves < 0) {
+        try {
+            FusedTrimPol policy(exec, 1, kTrimWaves, kTrimVlen);
+            if((size_t)policy.scratch_size_max(0) >= fused_trim_sh) {
+                policy.set_scratch_size(0, Kokkos::PerTeam(fused_trim_sh));
+                const int max_team = policy.team_size_max(fused_trim_fn, Kokkos::ParallelForTag());
+                use_waves = (max_team >= kTrimWaves) ? kTrimWaves : (max_team >= 4 ? max_team : 0);
+            } else {use_waves = 0;}
+        } catch(...) {use_waves = 0;}
+        s_ngl_small_trim_waves = use_waves;
+    }
+    if(use_waves < 4) {return false;}
+    FusedTrimPol policy(exec, 1, use_waves, kTrimVlen);
+    policy.set_scratch_size(0, Kokkos::PerTeam(fused_trim_sh));
+    Kokkos::parallel_for(label, policy, fused_trim_fn);
+    return true;
+}
+#endif
+
 /* Direct small-ghost slice scan for ngl_build_impl() (Wave 93W):
  * Scans contiguous chunk slice_idx in [0, ghost_S) of [ghost_base, ghost_base + n_ghost_src)
  * directly from device-resident P[]/CellP[] without a 1-CU ghost bitonic sort + BVH build.
@@ -11554,9 +11732,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                             ? std::min(gnl->pair_capacity, kSliceChainCapPairs) : 0;
                         bool can_slice_chain = false;
                         bool want_slice_keep = false;
-#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-                        static int s_fused_slice_trim_waves = -1;
-#endif
 #ifndef GHOST_WRITE_DETECTOR
                         if(!inline_exact_trim && recycle_csr && gnl->neighbors && gnl->pair_capacity >= 64
                            && need_trim_sl && !callers_array && P_shared == P
@@ -11588,7 +11763,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                     if(post_b > add_b) {pre_ok = (gizmo_device_has_room(post_b, 0.25) != 0);}
                                 }
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-                                const bool skip_keep_for_fused = (num_active <= 128) && (s_fused_slice_trim_waves != 0);
+                                const bool skip_keep_for_fused = (num_active <= NglSmallTrim::max_rows) && (s_ngl_small_trim_waves != 0);
 #else
                                 const bool skip_keep_for_fused = false;
 #endif
@@ -11826,116 +12001,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
 
                                     bool fused_slice_trim_launched = false;
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-                                    constexpr int kFusedSliceTrimMaxRows = 128;
-                                    if(na_t <= kFusedSliceTrimMaxRows) {
-#if defined(KOKKOS_ENABLE_HIP)
-                                        constexpr int kTrimWaves = 8;
-                                        constexpr int kTrimVlen  = 64;
-#else
-                                        constexpr int kTrimWaves = 16;
-                                        constexpr int kTrimVlen  = 32;
-#endif
-                                        using FusedTrimPol = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<512, 1>>;
-                                        using FusedTrimMember = typename FusedTrimPol::member_type;
-                                        const size_t fused_trim_sh = NglScratchI64::shmem_size(kFusedSliceTrimMaxRows + 1);
-                                        const auto fused_trim_fn = KOKKOS_LAMBDA(const FusedTrimMember &team) {
-                                            NglScratchI64 s_kept(team.team_scratch(0), kFusedSliceTrimMaxRows + 1);
-                                            const int64_t np = old_off[na_t];
-                                            const bool ok_run = (d_slice_meta[0] != 0) && (np > 0) && (np <= chain_pcap);
-                                            if(ok_run) {
-                                                for(int aa = team.team_rank(); aa < na_t; aa += team.team_size()) {
-                                                    const int64_t lo = old_off[aa];
-                                                    const int len = (int)(old_off[aa + 1] - lo);
-                                                    const double R = radii_t[aa] * rfac_t;
-                                                    const double qx = src_pos_t[aa*3+0], qy = src_pos_t[aa*3+1], qz = src_pos_t[aa*3+2];
-                                                    int kept_cnt = 0;
-                                                    Kokkos::parallel_reduce(Kokkos::ThreadVectorRange(team, len),
-                                                        [&](const int s, int &l_cnt) {
-                                                            const int j = old_ngb[lo + s];
-                                                            l_cnt += ngb_slice_trim_keep_pred(j, first_ex, P_dev, tbm_t,
-                                                                                              smode_t, pol_t, jscale_t,
-                                                                                              qx, qy, qz, R);
-                                                        }, kept_cnt);
-                                                    Kokkos::single(Kokkos::PerThread(team), [&]() {s_kept(aa) = (int64_t)kept_cnt;});
-                                                }
-                                            }
-                                            team.team_barrier();
-                                            Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                                                int64_t cur = 0;
-                                                for(int aa = 0; aa < na_t; ++aa) {
-                                                    const int64_t c = ok_run ? s_kept(aa) : 0;
-                                                    s_kept(aa) = cur;
-                                                    cur += c;
-                                                }
-                                                s_kept(na_t) = ok_run ? cur : 0;
-                                                if constexpr (slice_pin_dev_ok) {
-                                                    if(d_cnt_in && d_cnt_pin_out) {
-                                                        d_cnt_pin_out[0] = d_cnt_in[0];
-                                                        d_cnt_pin_out[1] = d_cnt_in[1];
-                                                    }
-                                                }
-                                            });
-                                            team.team_barrier();
-                                            for(int aa = team.team_rank(); aa <= na_t; aa += team.team_size()) {
-                                                Kokkos::single(Kokkos::PerThread(team), [&]() {
-                                                    const int64_t off_v = s_kept(aa);
-                                                    d_kept[aa] = off_v;
-                                                    if constexpr (slice_pin_dev_ok) {trim_off_pin_v[aa] = off_v;}
-                                                });
-                                            }
-                                            const int64_t nt_val = s_kept(na_t);
-                                            if(ok_run && nt_val > 0 && nt_val < np && nt_val <= spare_cap) {
-                                                for(int aa = team.team_rank(); aa < na_t; aa += team.team_size()) {
-                                                    const int64_t dst = s_kept(aa);
-                                                    const int kept_aa = (int)(s_kept(aa + 1) - dst);
-                                                    if(kept_aa <= 0) {continue;}
-                                                    const int64_t lo = old_off[aa];
-                                                    const int len = (int)(old_off[aa + 1] - lo);
-                                                    if(kept_aa == len) {
-                                                        Kokkos::parallel_for(Kokkos::ThreadVectorRange(team, len),
-                                                            [&](const int s) {new_ngb[dst + (int64_t)s] = old_ngb[lo + s];});
-                                                        continue;
-                                                    }
-                                                    const double R = radii_t[aa] * rfac_t;
-                                                    const double qx = src_pos_t[aa*3+0], qy = src_pos_t[aa*3+1], qz = src_pos_t[aa*3+2];
-                                                    (void)ngl_vector_ballot_compact(team, len, kTrimVlen, 0,
-                                                        [&](const int s) {
-                                                            const int j = old_ngb[lo + s];
-                                                            const int ok = ngb_slice_trim_keep_pred(j, first_ex, P_dev, tbm_t,
-                                                                                                    smode_t, pol_t, jscale_t,
-                                                                                                    qx, qy, qz, R);
-                                                            return ok ? j : -1;
-                                                        },
-                                                        [&](const int j, const int pos) {
-                                                            new_ngb[dst + (int64_t)pos] = j;
-                                                        });
-                                                }
-                                            }
-                                        };
-                                        int use_waves = s_fused_slice_trim_waves;
-                                        if(use_waves < 0) {
-                                            try {
-                                                FusedTrimPol ppol(slice_exec, 1, kTrimWaves, kTrimVlen);
-                                                if((size_t)ppol.scratch_size_max(0) >= fused_trim_sh) {
-                                                    ppol.set_scratch_size(0, Kokkos::PerTeam(fused_trim_sh));
-                                                    const int mt = ppol.team_size_max(fused_trim_fn, Kokkos::ParallelForTag());
-                                                    use_waves = (mt >= kTrimWaves) ? kTrimWaves : (mt >= 4 ? mt : 0);
-                                                } else {
-                                                    use_waves = 0;
-                                                }
-                                                s_fused_slice_trim_waves = use_waves;
-                                            } catch(...) {
-                                                use_waves = 0;
-                                                s_fused_slice_trim_waves = 0;
-                                            }
-                                        }
-                                        if(use_waves >= 4) {
-                                            FusedTrimPol tpol(slice_exec, 1, use_waves, kTrimVlen);
-                                            tpol.set_scratch_size(0, Kokkos::PerTeam(fused_trim_sh));
-                                            Kokkos::parallel_for("ngb_slice_trim_fused_small", tpol, fused_trim_fn);
-                                            fused_slice_trim_launched = true;
-                                        }
-                                    }
+                                    const NglSmallTrim trim{
+                                        na_t, old_off, old_ngb, chain_pcap, d_kept, new_ngb, spare_cap,
+                                        P_dev, d_act_t, radii_t, src_pos_t, rfac_t, smode_t, tbm_t,
+                                        pol_t, jscale_t, first_ex, false, d_slice_meta, nullptr, nullptr,
+                                        d_cnt_in, d_cnt_pin_out, trim_off_pin_v};
+                                    fused_slice_trim_launched = ngl_trim_small(slice_exec, trim, "ngb_slice_trim_fused_small");
 #endif
                                     if(!fused_slice_trim_launched) {
                                     Kokkos::parallel_for("ngb_slice_trim_count", Kokkos::TeamPolicy<>(slice_exec, league_t, rows_t, lanes_t),
@@ -12552,7 +12623,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 const size_t post_b = calc_chain_add();
                 if(post_b > add_b) {preflight_ok = (gizmo_device_has_room(post_b, 0.25) != 0);}
             }
-            const size_t keep_add_b = preflight_ok ? calc_chain_keep_add() : 0u;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+            const bool skip_keep_for_fused = (num_active <= NglSmallTrim::max_rows) && (s_ngl_small_trim_waves != 0);
+#else
+            const bool skip_keep_for_fused = false;
+#endif
+            const size_t keep_add_b = (preflight_ok && !skip_keep_for_fused) ? calc_chain_keep_add() : 0u;
             const bool want_chain_keep = preflight_ok && keep_add_b > 0
                 && ngl_optional_device_fits_no_trim(calc_chain_add() + keep_add_b, 0.25);
             /* Re-verify warm drift tags after potential reclaim during preflight. */
@@ -12734,6 +12810,21 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                             const double jscale_t = j_kernel_radius_scale;
                             const int first_ex = walk_ghosts ? ghost_base : num_total;
 
+                            constexpr bool chain_pin_dev_ok =
+                                Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+                            const bool chain_direct_pin = chain_pin_dev_ok && (num_active > 0);
+                            const int *const d_cnt_in = (chain_drift_launched && chain_direct_pin) ? pool.drift_cnt : nullptr;
+                            int *const d_cnt_pin_out = (chain_drift_launched && chain_direct_pin) ? pool.drift_cnt_pin : nullptr;
+                            bool fused_trim_launched = false;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+                            const NglSmallTrim trim{
+                                na_t, old_off, old_ngb, pcap, d_kept, new_ngb, spare_cap,
+                                P_dev, d_act_t, radii_t, src_pos_t, rfac_t, smode_t, tbm_t,
+                                pol_t, jscale_t, first_ex, raw_query_kernel_radius, nullptr, status_chk, gmeta_chk,
+                                d_cnt_in, d_cnt_pin_out, nullptr};
+                            fused_trim_launched = ngl_trim_small(exec, trim, "ngb_trim_fused_small");
+#endif
+                            if(!fused_trim_launched) {
                             if(lanes_t > 1) {
                                 const int league_t = (num_active + rows_t - 1) / rows_t;
                                 Kokkos::parallel_for("ngb_trim_count_team", Kokkos::TeamPolicy<>(exec, league_t, rows_t, lanes_t),
@@ -12827,11 +12918,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                             /* Async scan: writes d_kept[0..na_t] (tail = new_total) without host scalar fence.
                              * On discrete GPUs with direct pinned access (when num_active > 0), also copy the
                              * 2-int drift_cnt scalar on the single terminal thread to save an 8-byte DMA launch. */
-                            constexpr bool chain_pin_dev_ok =
-                                Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
-                            const bool chain_direct_pin = chain_pin_dev_ok && (num_active > 0);
-                            const int *const d_cnt_in = (chain_drift_launched && chain_direct_pin) ? pool.drift_cnt : nullptr;
-                            int *const d_cnt_pin_out = (chain_drift_launched && chain_direct_pin) ? pool.drift_cnt_pin : nullptr;
                             Kokkos::parallel_scan("ngb_trim_scan_async", Kokkos::RangePolicy<>(exec, 0, num_active),
                                 KOKKOS_LAMBDA(int aa, int64_t &update, const bool final) {
                                     const int64_t np = old_off[na_t];
@@ -12944,6 +13030,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                             if(ok) {new_ngb[w++] = j;}
                                         }
                                     });
+                            }
                             }
                             /* Stage ALL readbacks (trimmed offsets+tail, status, ghost meta, drift counts)
                              * ahead of ONE SINGLE end-of-build fence. */

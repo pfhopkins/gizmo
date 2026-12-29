@@ -1292,11 +1292,63 @@ struct ModeBDeviceEvalPool {
 
 static ModeBDeviceEvalPool g_mode_b_eval_pool;
 
+enum class ModeBRowStorage : uint8_t { Missing, HostRows, DeviceRows };
+
+struct ModeBNativePairRow {
+    int offset = 0;
+    int length = 0;
+    int cache_offset = -1;
+    ModeBRowStorage storage = ModeBRowStorage::HostRows;
+    ModeBDeviceQuery filter_query{};
+};
+
+struct ModeBNativePairRows {
+    const ModeBNativePairRow *rows = nullptr;
+    const int *staged_ids = nullptr;
+    int *retained_ids = nullptr;
+    unsigned char *retained_keep = nullptr;
+    unsigned int type_mask = 0;
+    int search_mode = MODE_B_SEARCH_ONEWAY;
+    mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT;
+    double jscale = 1.0;
+
+    KOKKOS_INLINE_FUNCTION
+    int candidate(int row, int entry) const {
+        const auto &span = rows[row];
+        return span.storage == ModeBRowStorage::DeviceRows
+            ? retained_ids[span.offset + entry] : staged_ids[span.offset + entry];
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    bool accept(int row, int entry, int particle, const struct particle_data *particles) const {
+        const auto &span = rows[row];
+        if(span.storage == ModeBRowStorage::DeviceRows) {return retained_keep[span.offset + entry] != 0;}
+        const auto &neighbor = particles[particle];
+        const int type = neighbor.Type;
+        bool keep = type >= 0 && type < 32 && (type_mask & (1u << type)) && neighbor.Mass > 0;
+        if(keep) {
+            const double reach = search_mode == MODE_B_SEARCH_SYMMETRIC
+                ? nlr_particle_symmetric_radius(neighbor, radius_policy) * jscale : 0.0;
+            keep = gx_pair_accept_wrap_and_test((double)neighbor.Pos[0] - span.filter_query.pos[0],
+                                                (double)neighbor.Pos[1] - span.filter_query.pos[1],
+                                                (double)neighbor.Pos[2] - span.filter_query.pos[2],
+                                                span.filter_query.h_search, reach, search_mode) != 0;
+        }
+        if(span.cache_offset >= 0) {
+            retained_ids[span.cache_offset + entry] = particle;
+            retained_keep[span.cache_offset + entry] = (unsigned char)keep;
+        }
+        return keep;
+    }
+};
+
+struct ModeBNoNativeRows {};
+
 /* Shared Mode-B flat-scratch device pair-eval kernel dispatcher used by both
  * evaluate_pairs_mode_b_device (CheckHeader=false) and evaluate_pairs_mode_b_device_fused
  * (CheckHeader=true, which aborts cleanly before dereferencing d_off/d_cands if the
  * preceding async filter/drift kernels recorded a sentinel header error). */
-template <typename Spec, typename DeviceCtx, bool CheckHeader>
+template <typename Spec, typename DeviceCtx, bool CheckHeader, bool NativeRows = false>
 static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& exec,
                                           DeviceCtx dctx,
                                           const typename Spec::ActiveData *d_active_ptr,
@@ -1307,7 +1359,8 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                                           const int *d_hdr_ptr,
                                           size_t n_raw_v,
                                           int N,
-                                          const typename Spec::CallScalars& cs)
+                                          const typename Spec::CallScalars& cs,
+                                          std::conditional_t<NativeRows, ModeBNativePairRows, ModeBNoNativeRows> native = {})
 {
     using Exec         = Kokkos::DefaultExecutionSpace;
     using ActiveData   = typename Spec::ActiveData;
@@ -1316,7 +1369,7 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
     using ScatterData  = typename Spec::ScatterData;
     constexpr bool use_row_serial =
         (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
-        (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
+        (!NativeRows && nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
     dctx.host_only = 0;
     const struct GxMotionTargetSet targets = gx_motion_target_view();
     if constexpr (use_row_serial) {
@@ -1328,7 +1381,8 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
 #else
         using ModeBSerialPol = Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>>;
 #endif
-        const char *label = CheckHeader ? "modeb_pair_fused_serial" : "modeb_pair_flat_serial";
+        const char *label = NativeRows ? "modeb_pair_native_serial"
+            : (CheckHeader ? "modeb_pair_fused_serial" : "modeb_pair_flat_serial");
         Kokkos::parallel_for(label, ModeBSerialPol(exec, 0, N),
             KOKKOS_LAMBDA(const int aa) {
                 if constexpr (CheckHeader) {
@@ -1348,9 +1402,15 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                     Spec::bind_active_to_eval_context(dctx, a);
                 }
                 ScatterData scatter{};
-                const int lo = d_off_ptr[aa], hi = d_off_ptr[aa + 1];
+                int lo, hi;
+                if constexpr (NativeRows) {lo = 0; hi = native.rows[aa].length;}
+                else {lo = d_off_ptr[aa]; hi = d_off_ptr[aa + 1];}
                 for(int k = lo; k < hi; k++) {
-                    const int j = d_cands_ptr[k];
+                    int j;
+                    if constexpr (NativeRows) {
+                        j = native.candidate(aa, (int)k);
+                        if(!native.accept(aa, (int)k, j, dctx.P)) {continue;}
+                    } else {j = d_cands_ptr[k];}
                     if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {
                         gx_motion_target_mark(targets, j);
                     }
@@ -1369,7 +1429,8 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
 #else
         using ModeBTeamPolicy = Kokkos::TeamPolicy<Exec>;
 #endif
-        const char *label = CheckHeader ? "modeb_pair_fused_team" : "modeb_pair_flat_team";
+        const char *label = NativeRows ? "modeb_pair_native_team"
+            : (CheckHeader ? "modeb_pair_fused_team" : "modeb_pair_flat_team");
         ModeBTeamPolicy policy(exec, N, 32);
         Kokkos::parallel_for(label, policy,
             KOKKOS_LAMBDA(const typename ModeBTeamPolicy::member_type& team) {
@@ -1390,11 +1451,17 @@ static void launch_modeb_pair_eval_kernel(const Kokkos::DefaultExecutionSpace& e
                     Spec::bind_active_to_eval_context(dctx, a);
                 }
                 ScatterData scatter{};
-                const long long lo = (long long)d_off_ptr[aa], hi = (long long)d_off_ptr[aa + 1];
+                long long lo, hi;
+                if constexpr (NativeRows) {lo = 0; hi = native.rows[aa].length;}
+                else {lo = (long long)d_off_ptr[aa]; hi = (long long)d_off_ptr[aa + 1];}
                 auto eval_lane = [&](AccumData &local) {
                     Spec::zero_accum(local);
                     for(long long k = lo + (long long)lane; k < hi; k += 32LL) {
-                        const int j = d_cands_ptr[k];
+                        int j;
+                        if constexpr (NativeRows) {
+                            j = native.candidate(aa, (int)k);
+                            if(!native.accept(aa, (int)k, j, dctx.P)) {continue;}
+                        } else {j = d_cands_ptr[k];}
                         if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {
                             gx_motion_target_mark(targets, j);
                         }
@@ -1541,7 +1608,7 @@ static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
  *    immediately run Spec::after_iter_device for iter_index and loop iter_index+1..max_iters-1
  *    directly on HBM d_off/d_cands with exact NlrModeBFixedIterCache::is_hit semantics,
  *    eliminating host XNACK reads of P[]/CellP[] across all Newton-Raphson iterations. */
-template <typename Spec, typename DeviceCtx>
+template <typename Spec, typename DeviceCtx, bool NativeRows = false>
 static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecutionSpace& exec,
                                                       DeviceCtx dctx,
                                                       const typename Spec::ActiveData *d_active_ptr,
@@ -1566,7 +1633,8 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
                                                       int this_task,
                                                       integertime ti_current,
                                                       bool envelope_mode,
-                                                      bool check_pos)
+                                                      bool check_pos,
+                                                      std::conditional_t<NativeRows, ModeBNativePairRows, ModeBNoNativeRows> native = {})
 {
     using Exec         = Kokkos::DefaultExecutionSpace;
     using ActiveData   = typename Spec::ActiveData;
@@ -1582,13 +1650,16 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
 #else
     using ModeBLocalEpochPol = Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>>;
 #endif
-    Kokkos::parallel_for("modeb_pair_fused_local_epoch", ModeBLocalEpochPol(exec, 0, N),
+    const char *label = NativeRows ? "modeb_pair_native_local_epoch" : "modeb_pair_fused_local_epoch";
+    Kokkos::parallel_for(label, ModeBLocalEpochPol(exec, 0, N),
         KOKKOS_LAMBDA(const int aa) {
-            const int n_st  = d_hdr_ptr[0];
-            const int n_out = d_hdr_ptr[1];
-            const int oob   = d_hdr_ptr[3];
-            if(oob != 0 || n_st < 0 || (size_t)n_st > n_raw_v || n_out < 0 || (size_t)n_out > n_raw_v) {
-                return;
+            if constexpr (!NativeRows) {
+                const int n_st  = d_hdr_ptr[0];
+                const int n_out = d_hdr_ptr[1];
+                const int oob   = d_hdr_ptr[3];
+                if(oob != 0 || n_st < 0 || (size_t)n_st > n_raw_v || n_out < 0 || (size_t)n_out > n_raw_v) {
+                    return;
+                }
             }
             AccumData local;
             Spec::zero_accum(local);
@@ -1597,9 +1668,15 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
                 Spec::bind_active_to_eval_context(dctx, a);
             }
             ScatterData scatter{};
-            const int lo = d_off_ptr[aa], hi = d_off_ptr[aa + 1];
+            int lo, hi;
+            if constexpr (NativeRows) {lo = 0; hi = native.rows[aa].length;}
+            else {lo = d_off_ptr[aa]; hi = d_off_ptr[aa + 1];}
             for(int k = lo; k < hi; k++) {
-                const int j = d_cands_ptr[k];
+                int j;
+                if constexpr (NativeRows) {
+                    j = native.candidate(aa, k);
+                    if(!native.accept(aa, k, j, dctx.P)) {continue;}
+                } else {j = d_cands_ptr[k];}
                 IdentitySidecar id{};
                 NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
                 Spec::pair_kernel(a, nb, local, scatter, cs);
@@ -1684,7 +1761,13 @@ static void launch_modeb_pair_eval_local_epoch_kernel(const Kokkos::DefaultExecu
                     Spec::bind_active_to_eval_context(dctx, a_it);
                 }
                 for(int k = lo; k < hi; k++) {
-                    const int j = d_cands_ptr[k];
+                    int j;
+                    if constexpr (NativeRows) {
+                        j = native.candidate(aa, k);
+                        // The descriptor's ORIGINAL envelope stays immutable: never
+                        // narrow a retained keep mask to this Newton iteration's h.
+                        if(!native.accept(aa, k, j, dctx.P)) {continue;}
+                    } else {j = d_cands_ptr[k];}
                     IdentitySidecar id{};
                     NeighborData nb = Spec::load_neighbor(dctx, j, id, a_it);
                     Spec::pair_kernel(a_it, nb, local, scatter_it, cs);
@@ -2061,8 +2144,504 @@ struct ModeBNeighborCacheSnapshot {
     uint32_t epoch = 0;
 };
 
+struct ModeBNativeRowBuffer {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> ids;
+    Kokkos::View<unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE> keep;
+#endif
+    size_t used = 0;
+
+    size_t capacity_bytes() const {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        return ids.extent(0) * sizeof(int) + keep.extent(0) * sizeof(unsigned char);
+#else
+        return 0;
+#endif
+    }
+};
+
+struct ModeBNativeRows {
+    std::vector<ModeBNativeRowBuffer> buffers;
+    size_t regions = 0;
+    integertime ti_current = -1;
+    particle_arena::LayoutStamp layout{};
+    bool in_use = false;
+    bool queued = false;
+
+    bool prepare_regions() {
+        if(!in_use || queued || regions == 0) {return false;}
+        if(buffers.size() == regions) {return true;}
+        try {buffers.resize(regions);}
+        catch(const std::bad_alloc&) {return false;}
+        return true;
+    }
+
+    size_t capacity_bytes() const {
+        size_t bytes = 0;
+        for(const auto &buffer : buffers) {bytes += buffer.capacity_bytes();}
+        return bytes;
+    }
+};
+
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
 namespace {
+static bool mode_b_native_rows_reserve(ModeBNativeRows &owner, ModeBNativeRowBuffer &buffer,
+                                       size_t needed, size_t max_bytes)
+{
+    if(!owner.in_use || owner.queued) {return false;}
+    const size_t max_ids = max_bytes / (sizeof(int) + sizeof(unsigned char));
+    if(needed > max_ids) {return false;}
+    const size_t old_capacity = std::min(buffer.ids.extent(0), buffer.keep.extent(0));
+    if(old_capacity >= needed) {return buffer.capacity_bytes() <= max_bytes;}
+    size_t capacity = std::max(needed, old_capacity + old_capacity / 2u);
+    if(capacity > max_ids) {capacity = max_ids;}
+    const size_t bytes = capacity * (sizeof(int) + sizeof(unsigned char));
+    if(!gizmo_device_has_room(bytes, 0.5)) {return false;}
+    const Kokkos::DefaultExecutionSpace exec;
+    decltype(buffer.ids) ids;
+    decltype(buffer.keep) keep;
+    try {
+        ids = decltype(buffer.ids)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_native_ids"), capacity);
+        keep = decltype(buffer.keep)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_native_keep"), capacity);
+        if(buffer.used > 0) {
+            using Traits = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+            using Ids = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Traits>;
+            using Keep = Kokkos::View<unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Traits>;
+            Kokkos::deep_copy(exec, Ids(ids.data(), buffer.used), Ids(buffer.ids.data(), buffer.used));
+            Kokkos::deep_copy(exec, Keep(keep.data(), buffer.used), Keep(buffer.keep.data(), buffer.used));
+            exec.fence("modeb_native_rows_grow");
+            if(gizmo_gpu_check_last_error("modeb_native_rows_grow", 0, 0) != 0) {
+                gizmo_fatal_hard_exit_reviewed(7791, "native Mode B row growth failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        buffer.ids = std::move(ids);
+        buffer.keep = std::move(keep);
+        return true;
+    } catch(...) {
+        try {exec.fence("modeb_native_rows_grow_recover");}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native Mode B row growth drain failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(gizmo_gpu_check_last_error("modeb_native_rows_grow_recover", 0, 0) != 0) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native Mode B row growth left a device error",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return false;
+    }
+}
+
+/* Shared retained staging for one original peer group and deferred self work. */
+struct ModeBNativeBatchArena {
+    ModeBNativeRows &owner;
+    void *device = nullptr;
+    void *pinned = nullptr;
+    size_t device_bytes = 0;
+    size_t pinned_bytes = 0;
+    bool device_from_pool = false;
+    bool pinned_from_pool = false;
+    bool queued = false;
+
+    explicit ModeBNativeBatchArena(ModeBNativeRows &rows) : owner(rows) {}
+    ModeBNativeBatchArena(const ModeBNativeBatchArena&) = delete;
+    ModeBNativeBatchArena& operator=(const ModeBNativeBatchArena&) = delete;
+
+    void release() {
+        if(queued) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native Mode B batch released before its reply was ready",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(device) {
+            if(device_from_pool) {g_mode_b_eval_pool.in_use = false;}
+            else {gizmo_gpu_free_device(device);}
+        }
+        if(pinned) {
+            if(pinned_from_pool) {g_mode_b_eval_pool.h_pin_in_use = false;}
+            else {gizmo_gpu_free_pinned_host(pinned);}
+        }
+        device = pinned = nullptr;
+        device_bytes = pinned_bytes = 0;
+        device_from_pool = pinned_from_pool = false;
+    }
+
+    ~ModeBNativeBatchArena() {release();}
+
+    bool reserve(size_t needed_device, size_t needed_pinned) {
+        release();
+        if(!owner.in_use || owner.queued || needed_device == 0 || needed_pinned == 0 ||
+           needed_pinned > needed_device || needed_device > ModeBDeviceEvalPool::kRetainCapBytes ||
+           needed_pinned > ModeBDeviceEvalPool::kRetainPinCapBytes ||
+           g_mode_b_eval_pool.in_use || g_mode_b_eval_pool.h_pin_in_use) {return false;}
+        const bool grow = !g_mode_b_eval_pool.buf || needed_device > g_mode_b_eval_pool.cap;
+        if(grow && !gizmo_device_has_room(needed_device, 0.5)) {return false;}
+        device = g_mode_b_eval_pool.acquire(needed_device, device_from_pool);
+        if(!device || !device_from_pool) {release(); return false;}
+        g_mode_b_eval_pool.in_use = true;
+        pinned = g_mode_b_eval_pool.acquire_pinned(needed_pinned, pinned_from_pool);
+        if(!pinned || !pinned_from_pool) {release(); return false;}
+        g_mode_b_eval_pool.h_pin_in_use = true;
+        device_bytes = needed_device;
+        pinned_bytes = needed_pinned;
+        return true;
+    }
+
+    void enqueue_inputs(size_t bytes) {
+        if(!device || !pinned || queued || !owner.in_use || owner.queued || bytes > pinned_bytes ||
+           owner.ti_current != All.Ti_Current ||
+           owner.layout.generation != particle_arena::layout_stamp().generation) {
+            gizmo_fatal_hard_exit_reviewed(7791, "invalid native Mode B batch input span",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        queued = owner.queued = true;
+        using Traits = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        using DeviceBytes = Kokkos::View<unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Traits>;
+        using PinnedBytes = Kokkos::View<const unsigned char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Traits>;
+        try {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(),
+                              DeviceBytes(static_cast<unsigned char*>(device), bytes),
+                              PinnedBytes(static_cast<const unsigned char*>(pinned), bytes));
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native Mode B batch input submission failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+
+    void enqueue_outputs(size_t offset, size_t bytes) {
+        if(!queued || offset > pinned_bytes || bytes > pinned_bytes - offset) {
+            gizmo_fatal_hard_exit_reviewed(7791, "invalid native Mode B batch output span",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        using Traits = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        using DeviceBytes = Kokkos::View<const unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Traits>;
+        using PinnedBytes = Kokkos::View<unsigned char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Traits>;
+        try {
+            Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(),
+                              PinnedBytes(static_cast<unsigned char*>(pinned) + offset, bytes),
+                              DeviceBytes(static_cast<const unsigned char*>(device) + offset, bytes));
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native Mode B batch output submission failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+
+    void complete(int queries) {
+        if(!queued) {return;}
+        try {Kokkos::DefaultExecutionSpace().fence("modeb_native_batch_done");}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native Mode B batch completion failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(gizmo_gpu_check_last_error("modeb_native_batch", queries, 0) != 0 ||
+           gpu_drift_check_device_error("modeb_native_batch_drift", queries) != 0) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native Mode B batch kernel failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        queued = owner.queued = false;
+    }
+};
+
+struct ModeBNativeBatchStatus { int outside; int advanced; };
+
+template<typename Spec>
+struct ModeBNativeBatchRole {
+    using ActiveData = typename Spec::ActiveData;
+    using AccumData = typename Spec::AccumData;
+    using IterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
+    static constexpr bool row_serial =
+        nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial;
+
+    const ActiveData *actives = nullptr;
+    const std::vector<ModeBNativePairRow> *rows = nullptr;
+    const std::vector<int> *staged_ids = nullptr;
+    const std::vector<int> *drift_ids = nullptr;
+    ModeBNativeRowBuffer *retained = nullptr;
+    size_t active_offset = 0, row_offset = 0, ids_offset = 0, drift_offset = 0;
+    size_t accum_offset = 0, status_offset = 0, scratch_offset = 0;
+    size_t edge_count = 0;
+    ModeBFusedLocalEpochKernelIO<Spec> *epoch_io = nullptr;
+    bool run_epoch = false;
+    size_t epoch_pidx = 0, epoch_cslot = 0, epoch_interior = 0;
+    size_t epoch_cached_r = 0, epoch_cached_pos = 0;
+    size_t epoch_radii = 0, epoch_scratch = 0, epoch_next = 0, epoch_done = 0, epoch_stop = 0;
+
+    int count() const {return rows ? (int)rows->size() : 0;}
+
+    static bool append(size_t &cursor, size_t &offset, size_t count, size_t stride, size_t cap) {
+        if(stride == 0 || count > cap / stride) {return false;}
+        const size_t bytes = count * stride;
+        if(cursor > cap || bytes > cap - cursor) {return false;}
+        offset = cursor;
+        cursor = ModeBDeviceEvalPool::align256(cursor + bytes);
+        return cursor <= cap;
+    }
+
+    bool layout_inputs(size_t &cursor) {
+        if(!rows || rows->empty()) {return true;}
+        if(rows->size() > (size_t)INT_MAX || !actives || !staged_ids || !drift_ids ||
+           staged_ids->size() > (size_t)INT_MAX || drift_ids->size() > (size_t)INT_MAX) {return false;}
+        const int local_count = ghost_get_num_local();
+        int previous = -1;
+        for(const int index : *drift_ids) {
+            if(index < 0 || index >= local_count || index <= previous) {return false;}
+            previous = index;
+        }
+        for(const int index : *staged_ids) {
+            if(index < 0 || index >= local_count) {return false;}
+        }
+        edge_count = 0;
+        for(const auto &row : *rows) {
+            if(row.offset < 0 || row.length < 0 ||
+               (size_t)row.length > (size_t)INT_MAX - edge_count) {return false;}
+            const size_t offset = (size_t)row.offset, length = (size_t)row.length;
+            if(row.storage == ModeBRowStorage::DeviceRows) {
+                if(!retained || offset > retained->used || length > retained->used - offset ||
+                   retained->used > retained->ids.extent(0) || retained->used > retained->keep.extent(0)) {return false;}
+            } else if(row.storage == ModeBRowStorage::HostRows) {
+                if(offset > staged_ids->size() || length > staged_ids->size() - offset) {return false;}
+            } else {return false;}
+            if(row.cache_offset >= 0) {
+                const size_t destination = (size_t)row.cache_offset;
+                if(!retained || destination > retained->ids.extent(0) ||
+                   length > retained->ids.extent(0) - destination ||
+                   destination > retained->keep.extent(0) ||
+                   length > retained->keep.extent(0) - destination) {return false;}
+            }
+            edge_count += length;
+        }
+        if(edge_count == 0 && !drift_ids->empty()) {return false;}
+        run_epoch = false;
+        if(epoch_io) {
+            if constexpr (!nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {return false;}
+            if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
+                static_assert(std::is_trivially_copyable_v<IterScratch>, "native local epoch requires transferable scratch");
+            }
+            if(!epoch_io->particle_idx || !epoch_io->call_slot || !epoch_io->is_interior ||
+               !epoch_io->cached_radius || (epoch_io->check_pos && !epoch_io->cached_pos) ||
+               !epoch_io->radii || !epoch_io->scratch || !epoch_io->next_iter || !epoch_io->done) {return false;}
+            for(size_t k = 0; k < rows->size(); ++k) {
+                if(epoch_io->particle_idx[k] < 0 || epoch_io->particle_idx[k] >= local_count ||
+                   epoch_io->call_slot[k] < 0) {return false;}
+                run_epoch = run_epoch || epoch_io->is_interior[k] != 0;
+            }
+        }
+        constexpr size_t cap = ModeBDeviceEvalPool::kRetainPinCapBytes;
+        if(!(append(cursor, active_offset, rows->size(), sizeof(ActiveData), cap)
+            && append(cursor, row_offset, rows->size(), sizeof(ModeBNativePairRow), cap)
+            && append(cursor, ids_offset, staged_ids->size(), sizeof(int), cap)
+            && append(cursor, drift_offset, drift_ids->size(), sizeof(int), cap))) {return false;}
+        if(!run_epoch) {return true;}
+        return append(cursor, epoch_pidx, rows->size(), sizeof(int), cap)
+            && append(cursor, epoch_cslot, rows->size(), sizeof(int), cap)
+            && append(cursor, epoch_interior, rows->size(), sizeof(unsigned char), cap)
+            && append(cursor, epoch_cached_r, rows->size(), sizeof(double), cap)
+            && (!epoch_io->check_pos || append(cursor, epoch_cached_pos, rows->size(), 3u * sizeof(double), cap));
+    }
+
+    bool layout_outputs(size_t &cursor) {
+        if(count() == 0) {return true;}
+        constexpr size_t cap = ModeBDeviceEvalPool::kRetainPinCapBytes;
+        if(!append(cursor, accum_offset, rows->size(), sizeof(AccumData), cap) ||
+           !append(cursor, status_offset, 1u, sizeof(ModeBNativeBatchStatus), cap)) {return false;}
+        if(!run_epoch) {return true;}
+        return append(cursor, epoch_radii, rows->size(), sizeof(double), cap)
+            && append(cursor, epoch_scratch, rows->size(), sizeof(IterScratch), cap)
+            && append(cursor, epoch_next, rows->size(), sizeof(int), cap)
+            && append(cursor, epoch_done, rows->size(), sizeof(unsigned char), cap)
+            && append(cursor, epoch_stop, 1u, sizeof(unsigned long long), cap);
+    }
+
+    bool layout_scratch(size_t &cursor) {
+        if(count() == 0 || row_serial || run_epoch) {return true;}
+        return append(cursor, scratch_offset, rows->size(), 32u * sizeof(AccumData),
+                      ModeBDeviceEvalPool::kRetainCapBytes);
+    }
+
+    void pack(ModeBNativeBatchArena &arena) const {
+        if(count() == 0) {return;}
+        auto *base = static_cast<unsigned char*>(arena.pinned);
+        memcpy(base + active_offset, actives, rows->size() * sizeof(ActiveData));
+        memcpy(base + row_offset, rows->data(), rows->size() * sizeof(ModeBNativePairRow));
+        if(!staged_ids->empty()) {memcpy(base + ids_offset, staged_ids->data(), staged_ids->size() * sizeof(int));}
+        if(!drift_ids->empty()) {memcpy(base + drift_offset, drift_ids->data(), drift_ids->size() * sizeof(int));}
+        if(edge_count == 0) {
+            AccumData zero;
+            Spec::zero_accum(zero);
+            for(size_t row = 0; row < rows->size(); ++row) {
+                memcpy(base + accum_offset + row * sizeof(AccumData), &zero, sizeof(zero));
+            }
+        }
+        if(run_epoch) {
+            memcpy(base + epoch_pidx, epoch_io->particle_idx, rows->size() * sizeof(int));
+            memcpy(base + epoch_cslot, epoch_io->call_slot, rows->size() * sizeof(int));
+            memcpy(base + epoch_interior, epoch_io->is_interior, rows->size() * sizeof(unsigned char));
+            memcpy(base + epoch_cached_r, epoch_io->cached_radius, rows->size() * sizeof(double));
+            if(epoch_io->check_pos) {
+                memcpy(base + epoch_cached_pos, epoch_io->cached_pos, rows->size() * 3u * sizeof(double));
+            }
+            memcpy(base + epoch_radii, epoch_io->radii, rows->size() * sizeof(double));
+            memcpy(base + epoch_scratch, epoch_io->scratch, rows->size() * sizeof(IterScratch));
+            /* Both numerical inputs and initial output identities travel in the
+             * existing ONE H2D prefix. No memset/after_iter kernel is added. */
+            memcpy(base + epoch_next, epoch_io->next_iter, rows->size() * sizeof(int));
+            memset(base + epoch_done, 0, rows->size() * sizeof(unsigned char));
+            const unsigned long long stop = 0;
+            memcpy(base + epoch_stop, &stop, sizeof(stop));
+        }
+        const ModeBNativeBatchStatus zero{0, 0};
+        memcpy(base + status_offset, &zero, sizeof(zero));
+    }
+
+    void enqueue(const typename Spec::DeviceContext &ctx, const typename Spec::CallScalars &cs,
+                  unsigned int type_mask, mode_b_radius_policy_t radius_policy, double jscale,
+                  ModeBNativeBatchArena &arena) const {
+        if(count() == 0 || edge_count == 0) {return;}
+        if(!arena.queued) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native Mode B evaluation preceded input submission",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        auto *base = static_cast<unsigned char*>(arena.device);
+        auto *status = reinterpret_cast<ModeBNativeBatchStatus*>(base + status_offset);
+        try {
+            if(!drift_ids->empty()) {
+                const int result = drift_particles_device_unique_async(
+                    reinterpret_cast<const int*>(base + drift_offset), (int)drift_ids->size(),
+                    arena.owner.ti_current, &status->outside, true, nullptr, true, 0, &status->advanced);
+                if(result != 0) {
+                    gizmo_fatal_hard_exit_reviewed(7791, "native Mode B canonical drift was refused after submission",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
+            ModeBNativePairRows native;
+            native.rows = reinterpret_cast<const ModeBNativePairRow*>(base + row_offset);
+            native.staged_ids = reinterpret_cast<const int*>(base + ids_offset);
+            native.retained_ids = retained ? retained->ids.data() : nullptr;
+            native.retained_keep = retained ? retained->keep.data() : nullptr;
+            native.type_mask = type_mask;
+            native.search_mode = Spec::search_mode;
+            native.radius_policy = radius_policy;
+            native.jscale = jscale;
+            if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
+                if(run_epoch) {
+                    launch_modeb_pair_eval_local_epoch_kernel<Spec, typename Spec::DeviceContext, true>(
+                        Kokkos::DefaultExecutionSpace(), ctx,
+                        reinterpret_cast<const ActiveData*>(base + active_offset), nullptr, nullptr,
+                        reinterpret_cast<AccumData*>(base + accum_offset), nullptr, 0u, count(), cs,
+                        reinterpret_cast<const int*>(base + epoch_pidx),
+                        reinterpret_cast<const int*>(base + epoch_cslot),
+                        reinterpret_cast<const unsigned char*>(base + epoch_interior),
+                        reinterpret_cast<const double*>(base + epoch_cached_r),
+                        epoch_io->check_pos ? reinterpret_cast<const double*>(base + epoch_cached_pos) : nullptr,
+                        reinterpret_cast<double*>(base + epoch_radii),
+                        reinterpret_cast<IterScratch*>(base + epoch_scratch),
+                        reinterpret_cast<int*>(base + epoch_next),
+                        reinterpret_cast<unsigned char*>(base + epoch_done),
+                        reinterpret_cast<unsigned long long*>(base + epoch_stop),
+                        epoch_io->iter_index, epoch_io->this_task, epoch_io->ti_current,
+                        epoch_io->envelope_mode, epoch_io->check_pos, native);
+                    return;
+                }
+            }
+            AccumData *scratch = row_serial ? nullptr : reinterpret_cast<AccumData*>(base + scratch_offset);
+            launch_modeb_pair_eval_kernel<Spec, typename Spec::DeviceContext, false, true>(
+                Kokkos::DefaultExecutionSpace(), ctx, reinterpret_cast<const ActiveData*>(base + active_offset),
+                nullptr, nullptr, reinterpret_cast<AccumData*>(base + accum_offset), scratch,
+                nullptr, 0u, count(), cs, native);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native Mode B evaluation failed after submission",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+
+    void results(const ModeBNativeBatchArena &arena, AccumData *out) const {
+        if(count() == 0) {return;}
+        const auto *base = static_cast<const unsigned char*>(arena.pinned);
+        ModeBNativeBatchStatus status;
+        memcpy(&status, base + status_offset, sizeof(status));
+        if((status.outside != 0 && status.outside != 1) ||
+           (status.advanced != 0 && status.advanced != 1) || arena.queued || !out) {
+            gizmo_fatal_hard_exit_reviewed(7791, "invalid native Mode B completion status",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(status.outside) {DomainExtentOutgrownLocal = 1;}
+        if(status.advanced) {
+            gpu_particles_arena_invalidate();
+#if BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
+            gizmo_note_device_geometry_write();
+#endif
+            host_walk_shadow_mark_dirty_epoch();
+        }
+        memcpy(out, base + accum_offset, rows->size() * sizeof(AccumData));
+        if(run_epoch) {
+            memcpy(epoch_io->radii, base + epoch_radii, rows->size() * sizeof(double));
+            memcpy(epoch_io->scratch, base + epoch_scratch, rows->size() * sizeof(IterScratch));
+            memcpy(epoch_io->next_iter, base + epoch_next, rows->size() * sizeof(int));
+            memcpy(epoch_io->done, base + epoch_done, rows->size() * sizeof(unsigned char));
+            unsigned long long packed;
+            memcpy(&packed, base + epoch_stop, sizeof(packed));
+            epoch_io->stop_code = static_cast<int>(packed >> 32);
+            epoch_io->stop_particle = epoch_io->stop_code > 0
+                ? static_cast<int>(static_cast<unsigned int>(packed & 0xffffffffULL)) : -1;
+        }
+    }
+};
+
+/* All refusals precede the first submission. Both roles borrow only this
+ * arena's pinned snapshots while GPU work is live, and retire together before
+ * the original final peer reply is sent. */
+template<typename Spec, typename Progress>
+static bool mode_b_native_evaluate_roles(
+    ModeBNativeRows &owner, ModeBNativeBatchRole<Spec> &peer,
+    ModeBNativeBatchRole<Spec> &self,
+    const typename Spec::DeviceContext &ctx, const typename Spec::CallScalars &cs,
+    unsigned int type_mask, mode_b_radius_policy_t policy, double jscale,
+    typename Spec::AccumData *peer_out, typename Spec::AccumData *self_out,
+    Progress &&progress)
+{
+    if(!owner.in_use || owner.queued || owner.ti_current != All.Ti_Current ||
+       owner.layout.generation != particle_arena::layout_stamp().generation ||
+       ctx.P != P || !nlr_spec_mode_b_device_eval_allowed<Spec>(ctx) ||
+       (peer.count() && !peer_out) || (self.count() && !self_out) ||
+       peer.count() > INT_MAX - self.count()) {return false;}
+    size_t cursor = 0;
+    if(!peer.layout_inputs(cursor) || !self.layout_inputs(cursor)) {return false;}
+    if(peer.edge_count == 0 && self.edge_count == 0) {
+        for(int row = 0; row < peer.count(); ++row) {Spec::zero_accum(peer_out[row]);}
+        for(int row = 0; row < self.count(); ++row) {Spec::zero_accum(self_out[row]);}
+        for(auto *role : {&peer, &self}) {
+            if(role->epoch_io && role->count() > 0) {
+                memset(role->epoch_io->done, 0, (size_t)role->count() * sizeof(unsigned char));
+                role->epoch_io->stop_code = 0; role->epoch_io->stop_particle = -1;
+            }
+        }
+        progress();
+        return true;
+    }
+    const size_t output_offset = cursor;
+    if(!peer.layout_outputs(cursor) || !self.layout_outputs(cursor)) {return false;}
+    const size_t pinned_bytes = cursor;
+    if(!peer.layout_scratch(cursor) || !self.layout_scratch(cursor)) {return false;}
+    if(((peer.drift_ids && !peer.drift_ids->empty()) ||
+        (self.drift_ids && !self.drift_ids->empty())) && gpu_drift_prepare_unique_async() != 0) {return false;}
+    ModeBNativeBatchArena arena(owner);
+    if(!arena.reserve(cursor, pinned_bytes)) {return false;}
+    /* Initialize alignment gaps too: one H2D also carries empty-role identities
+     * and both status words, rather than adding separate memset kernels. */
+    memset(arena.pinned, 0, pinned_bytes);
+    peer.pack(arena);
+    self.pack(arena);
+    arena.enqueue_inputs(pinned_bytes);
+    peer.enqueue(ctx, cs, type_mask, policy, jscale, arena);
+    self.enqueue(ctx, cs, type_mask, policy, jscale, arena);
+    arena.enqueue_outputs(output_offset, pinned_bytes - output_offset);
+    progress();
+    arena.complete(peer.count() + self.count());
+    peer.results(arena, peer_out);
+    self.results(arena, self_out);
+    return true;
+}
+
 struct ModeBNeighborIndexCache {
     struct HashSlot {
         uint32_t epoch;
@@ -2170,6 +2749,7 @@ struct ModeBNeighborEntries {
     Kokkos::View<Entry*, GIZMO_KOKKOS_PINNED_HOST_SPACE> pinned;
     Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> indices;
     Kokkos::View<Entry*, GIZMO_KOKKOS_DEVICE_SPACE> dev_entries;
+    ModeBNativeRows native;
     bool device_in_use = false;
 
     template<typename Spec, typename DeviceCtx>
@@ -2231,11 +2811,65 @@ struct ModeBNeighborEntries {
 template<typename Entry>
 ModeBNeighborEntries<Entry> mode_b_neighbor_entries;
 
+template<typename Spec, bool Eligible = nlr_mode_b_cache_eligible<Spec> &&
+                                       nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> &&
+                                       nlr_local_epochs<Spec>::value &&
+                                       std::is_same_v<typename Spec::ScatterData, NoScatter>>
+struct ModeBNativeRowsLease {
+    ModeBNativeRows *owner = nullptr;
+    explicit ModeBNativeRowsLease(bool, size_t) {}
+};
+
+template<typename Spec>
+struct ModeBNativeRowsLease<Spec, true> {
+    using Entry = typename Spec::ModeBCacheEntry;
+    ModeBNativeRows *owner = nullptr;
+
+    explicit ModeBNativeRowsLease(bool enabled, size_t regions) {
+        if(!enabled || !gizmo_particle_storage_device_reads_in_place() ||
+           gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_default_space_is_host() ||
+           All.GPUDriftOffloadMinCount == INT_MAX) {return;}
+#ifdef _OPENMP
+        if(omp_in_parallel() || omp_get_level() != 0) {return;}
+#endif
+        auto &entries = mode_b_neighbor_entries<Entry>;
+        if(entries.native.in_use) {return;}
+        owner = &entries.native;
+        owner->regions = regions;
+        owner->ti_current = All.Ti_Current;
+        owner->layout = particle_arena::layout_stamp();
+        owner->in_use = true;
+    }
+
+    ModeBNativeRowsLease(const ModeBNativeRowsLease&) = delete;
+    ModeBNativeRowsLease& operator=(const ModeBNativeRowsLease&) = delete;
+
+    ~ModeBNativeRowsLease() {
+        if(!owner) {return;}
+        if(owner->queued) {
+            try {Kokkos::DefaultExecutionSpace().fence("modeb_native_rows_drain");}
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(7791, "native Mode B row drain failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            if(gizmo_gpu_check_last_error("modeb_native_rows_drain", 0, 0) != 0) {
+                gizmo_fatal_hard_exit_reviewed(7791, "native Mode B row producer failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            owner->queued = false;
+        }
+        for(auto &buffer : owner->buffers) {buffer.used = 0;}
+        owner->regions = 0;
+        owner->in_use = false;
+    }
+};
+
 template<typename Spec>
 void release_mode_b_neighbor_entries()
 {
     if constexpr (NlrHasModeBCacheEntry<Spec>::value) {
-        mode_b_neighbor_entries<typename Spec::ModeBCacheEntry> = {};
+        auto &entries = mode_b_neighbor_entries<typename Spec::ModeBCacheEntry>;
+        if(!entries.native.in_use) {entries = {};}
     }
 }
 
@@ -2244,10 +2878,13 @@ int nlr_trim_mode_b_cache_for()
 {
     if constexpr (NlrHasModeBCacheEntry<Spec>::value) {
         auto& entries = mode_b_neighbor_entries<typename Spec::ModeBCacheEntry>;
-        if(!entries.device_in_use && (entries.indices.extent(0) > 0 || entries.dev_entries.extent(0) > 0)) {
+        if(!entries.device_in_use && !entries.native.in_use &&
+           (entries.indices.extent(0) > 0 || entries.dev_entries.extent(0) > 0 ||
+            entries.native.capacity_bytes() > 0)) {
             Kokkos::fence("nlr_mode_b_neighbor_cache_trim");
             entries.indices = {};
             entries.dev_entries = {};
+            std::vector<ModeBNativeRowBuffer>().swap(entries.native.buffers);
             return 1;
         }
     }
@@ -2839,12 +3476,15 @@ struct NlrModeBPeerIterCache {
         size_t   off      = 0;
         double   h_cached = 0.0;
         double   pos[3]   = {0.0, 0.0, 0.0};
+        ModeBRowStorage storage = ModeBRowStorage::HostRows;
     };
     std::vector<Entry> table;
     std::vector<int>   cand_data;
     uint32_t           cur_gen   = 1;
     size_t             n_entries = 0;
     bool               cand_full = false;
+    ModeBNativeRows *native_owner = nullptr;
+    size_t native_region = 0;
 
     void reset_generation() {
         cur_gen++;
@@ -2866,17 +3506,19 @@ struct NlrModeBPeerIterCache {
     }
 
     size_t capacity_bytes() const {
-        return table.capacity() * sizeof(Entry) + cand_data.capacity() * sizeof(int);
+        const size_t native_bytes = native_owner && native_region < native_owner->buffers.size()
+            ? native_owner->buffers[native_region].capacity_bytes() : 0;
+        return table.capacity() * sizeof(Entry) + cand_data.capacity() * sizeof(int) + native_bytes;
     }
 
-    const Entry *find(const Key &key) const {
+    const Entry *find(const Key &key, ModeBRowStorage storage = ModeBRowStorage::HostRows) const {
         if(table.empty() || !key.valid()) return nullptr;
         const size_t mask = table.size() - 1u;
         size_t idx = hash_key(key, mask);
         for(size_t step = 0; step < table.size(); step++) {
             const Entry &e = table[idx];
             if(e.gen != cur_gen) return nullptr;
-            if(e.key == key) return &e;
+            if(e.key == key) return e.storage == storage ? &e : nullptr;
             idx = (idx + 1u) & mask;
         }
         return nullptr;
@@ -2891,6 +3533,11 @@ struct NlrModeBPeerIterCache {
             new_sz <<= 1;
         }
         if(new_sz * sizeof(Entry) > kMaxTableBytes) return false;
+        const size_t native_bytes = native_owner && native_region < native_owner->buffers.size()
+            ? native_owner->buffers[native_region].capacity_bytes() : 0;
+        const size_t cand_bytes = cand_data.capacity() * sizeof(int);
+        if(native_bytes > kMaxBytes || cand_bytes > kMaxBytes - native_bytes ||
+           new_sz * sizeof(Entry) > kMaxBytes - native_bytes - cand_bytes) {return false;}
         std::vector<Entry> nt(new_sz);
         const size_t mask = new_sz - 1u;
         for(const Entry &e : table) {
@@ -2908,8 +3555,13 @@ struct NlrModeBPeerIterCache {
         if(!ensure_table_capacity(1u)) return false;
         const size_t cnt_u = (size_t)cands_cnt;
         const size_t need_cands = cand_data.size() + cnt_u;
-        const size_t max_ints = kMaxCandBytes / sizeof(int);
-        if(need_cands > max_ints) return false;
+        const size_t native_bytes = native_owner && native_region < native_owner->buffers.size()
+            ? native_owner->buffers[native_region].capacity_bytes() : 0;
+        const size_t table_bytes = table.capacity() * sizeof(Entry);
+        if(native_bytes > kMaxBytes || table_bytes > kMaxBytes - native_bytes) {return false;}
+        const size_t max_ints = std::min(kMaxCandBytes,
+            kMaxBytes - native_bytes - table_bytes) / sizeof(int);
+        if(need_cands > max_ints || cand_data.capacity() > max_ints) return false;
         if(need_cands > cand_data.capacity()) {
             if(cand_full) return false;
             size_t new_cap = cand_data.capacity() ? cand_data.capacity() * 2u : 1024u;
@@ -2949,6 +3601,229 @@ struct NlrModeBPeerIterCache {
         return upsert_span(key, h_val, pos, cands.data(), (int)cands.size());
     }
 };
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+/* Prepared before either numerical role is submitted. cand_data remains the
+ * conserved HOST shadow: DeviceRows offsets name the SAME positions in ids/keep.
+ * Unpublished suffixes are rolled back on admission refusal. */
+template<typename Spec>
+struct ModeBPeerNativePrepared {
+    using ActiveData = typename Spec::ActiveData;
+    NlrModeBPeerIterCache *cache = nullptr;
+    ModeBNativeRowBuffer *buffer = nullptr;
+    size_t old_candidates = 0, end = 0;
+    bool committed = false;
+    const std::vector<ActiveData> *actives = nullptr;
+    const std::vector<NlrModeBPeerIterCache::Key> *keys = nullptr;
+    std::vector<ModeBNativePairRow> &rows;
+    std::vector<int> &staged_ids, &drift_ids;
+
+    ModeBPeerNativePrepared(std::vector<ModeBNativePairRow> &r,
+                           std::vector<int> &s, std::vector<int> &d)
+        : rows(r), staged_ids(s), drift_ids(d) {}
+    ModeBPeerNativePrepared(const ModeBPeerNativePrepared&) = delete;
+    ModeBPeerNativePrepared& operator=(const ModeBPeerNativePrepared&) = delete;
+    ~ModeBPeerNativePrepared() {rollback();}
+    void rollback() noexcept {
+        /* Call explicitly BEFORE legacy fallback can append its own HostRows.
+         * Caller keeps this object through evaluate_roles' completion; no other
+         * append to the same cache may interleave an uncommitted transaction. */
+        if(cache && !committed) {
+            if(!cache->native_owner || cache->native_owner->queued) {
+                gizmo_fatal_hard_exit_reviewed(7791, "native peer rollback while work is queued",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            if(cache->cand_data.size() < old_candidates) {
+                gizmo_fatal_hard_exit_reviewed(7791, "native peer rollback lost its shadow",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            cache->cand_data.resize(old_candidates);
+        }
+        cache = nullptr;
+        buffer = nullptr;
+    }
+    ModeBNativeBatchRole<Spec> role() {
+        ModeBNativeBatchRole<Spec> result;
+        result.actives = actives ? actives->data() : nullptr;
+        result.rows = &rows;
+        result.staged_ids = &staged_ids;
+        result.drift_ids = &drift_ids;
+        result.retained = buffer;
+        return result;
+    }
+    void commit() noexcept {
+        /* Call ONLY after evaluate_roles returned true and adopted its results.
+         * All table/storage capacity was reserved before numerical submission. */
+        if(!cache || !buffer || !cache->native_owner || !cache->native_owner->in_use ||
+           cache->native_owner->queued || cache->native_owner->ti_current != All.Ti_Current ||
+           cache->native_owner->layout.generation != particle_arena::layout_stamp().generation) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native peer commit without completion",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        for(size_t k = 0; k < rows.size(); ++k) {
+            if(rows[k].cache_offset < 0) {continue;}
+            NlrModeBPeerIterCache::Entry entry;
+            entry.key = (*keys)[k]; entry.gen = cache->cur_gen;
+            entry.off = (size_t)rows[k].cache_offset; entry.cnt = rows[k].length;
+            entry.h_cached = (double)(*actives)[k].h_search;
+            for(int d = 0; d < 3; ++d) {entry.pos[d] = (double)(*actives)[k].pos[d];}
+            entry.storage = ModeBRowStorage::DeviceRows;
+            const size_t mask = cache->table.size() - 1u;
+            size_t index = NlrModeBPeerIterCache::hash_key(entry.key, mask);
+            size_t probes = 0;
+            while(cache->table[index].gen == cache->cur_gen &&
+                  cache->table[index].key != entry.key && probes < cache->table.size()) {
+                index = (index + 1u) & mask;
+                ++probes;
+            }
+            if(probes == cache->table.size()) {
+                gizmo_fatal_hard_exit_reviewed(7791, "native peer preflight table exhausted",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            if(cache->table[index].gen != cache->cur_gen) {++cache->n_entries;}
+            cache->table[index] = entry; /* duplicate keys: original row order, last wins */
+        }
+        buffer->used = end;
+        committed = true;
+    }
+};
+
+template<typename Spec>
+static bool mode_b_native_prepare_peer(
+    NlrModeBPeerIterCache &cache,
+    const std::vector<typename Spec::ActiveData> &actives,
+    const std::vector<int> &nodelist, const std::vector<int> &nnodes,
+    const std::vector<NlrModeBPeerIterCache::Key> &keys,
+    unsigned int type_mask, bool populate, bool exact_match,
+    ModeBPeerNativePrepared<Spec> &prepared)
+{
+    const size_t count = actives.size();
+    ModeBNativeRows *owner = cache.native_owner;
+    if(prepared.cache || !owner || !owner->in_use || owner->queued ||
+       owner->ti_current != All.Ti_Current ||
+       owner->layout.generation != particle_arena::layout_stamp().generation ||
+       count > (size_t)INT_MAX || keys.size() != count || nnodes.size() != count ||
+       count > SIZE_MAX / NODELISTLENGTH || nodelist.size() != count * NODELISTLENGTH) {return false;}
+    /* Receiving-only ranks can have self N==0: they must initialize their own
+     * call regions here rather than relying on the self preparation path. */
+    if(!owner->prepare_regions() || cache.native_region >= owner->buffers.size()) {return false;}
+    auto &buffer = owner->buffers[cache.native_region];
+    if(buffer.used > buffer.ids.extent(0) || buffer.used > buffer.keep.extent(0)) {return false;}
+    const size_t old_candidates = cache.cand_data.size();
+    const size_t append_start = std::max(old_candidates, buffer.used);
+    if(append_start > (size_t)INT_MAX) {return false;}
+    try {
+        prepared.actives = &actives; /* caller-retained frozen true incoming h */
+        prepared.keys = &keys;
+        prepared.rows.assign(count, ModeBNativePairRow{});
+        prepared.staged_ids.clear(); prepared.drift_ids.clear();
+        std::vector<int> missing, missing_nodes, missing_counts;
+        std::vector<typename Spec::ActiveData> missing_actives;
+        missing.reserve(count); missing_actives.reserve(count); missing_counts.reserve(count);
+        missing_nodes.reserve(count * NODELISTLENGTH);
+        for(size_t k = 0; k < count; ++k) {
+            const auto &active = actives[k];
+            const auto *entry = cache.find(keys[k], ModeBRowStorage::DeviceRows);
+            const double h = (double)active.h_search;
+            if(entry && entry->cnt >= 0 && entry->off <= buffer.used &&
+               (size_t)entry->cnt <= buffer.used - entry->off &&
+               entry->off <= old_candidates && (size_t)entry->cnt <= old_candidates - entry->off &&
+               (double)active.pos[0] == entry->pos[0] &&
+               (double)active.pos[1] == entry->pos[1] &&
+               (double)active.pos[2] == entry->pos[2] && h > 0.0 &&
+               (exact_match ? h == entry->h_cached : h <= entry->h_cached)) {
+                auto &row = prepared.rows[k];
+                row.storage = ModeBRowStorage::DeviceRows;
+                row.offset = (int)entry->off; row.length = entry->cnt;
+                row.cache_offset = -1; /* hit mask is immutable and is NEVER narrowed */
+                continue;
+            }
+            missing.push_back((int)k);
+            missing_actives.push_back(active);
+            missing_counts.push_back(nnodes[k]);
+            missing_nodes.insert(missing_nodes.end(), nodelist.begin() + k * NODELISTLENGTH,
+                                 nodelist.begin() + (k + 1u) * NODELISTLENGTH);
+        }
+        std::vector<std::vector<int>> candidates;
+        /* ORIGINAL accepted host collector, not raw leaf enumeration. */
+        if(!missing.empty()) {
+            collect_candidates_for_remote_queries<Spec>(missing_actives, missing_nodes,
+                missing_counts, type_mask, DispatchPath::ModeB_HostWalker, candidates);
+        }
+        size_t end = append_start, pending_count = 0;
+        const int local_count = ghost_get_num_local();
+        for(size_t mi = 0; mi < missing.size(); ++mi) {
+            const size_t k = (size_t)missing[mi];
+            const auto &ids = candidates[mi];
+            constexpr size_t stage_limit = ModeBDeviceEvalPool::kRetainPinCapBytes / sizeof(int);
+            if(prepared.staged_ids.size() > stage_limit ||
+               ids.size() > stage_limit - prepared.staged_ids.size() ||
+               ids.size() > (size_t)INT_MAX - prepared.staged_ids.size()) {return false;}
+            auto &row = prepared.rows[k];
+            row.storage = ModeBRowStorage::HostRows;
+            row.offset = (int)prepared.staged_ids.size(); row.length = (int)ids.size();
+            row.filter_query = {{(double)actives[k].pos[0], (double)actives[k].pos[1],
+                                 (double)actives[k].pos[2]}, (double)actives[k].h_search};
+            for(const int id : ids) {
+                if(id < 0 || id >= local_count) {return false;}
+            }
+            prepared.staged_ids.insert(prepared.staged_ids.end(), ids.begin(), ids.end());
+            prepared.drift_ids.insert(prepared.drift_ids.end(), ids.begin(), ids.end());
+            if(populate && keys[k].valid() && (double)actives[k].h_search > 0.0) {
+                if(ids.size() > (size_t)INT_MAX - end) {return false;}
+                row.cache_offset = (int)end;
+                ++pending_count;
+                end += ids.size();
+            }
+        }
+        std::sort(prepared.drift_ids.begin(), prepared.drift_ids.end());
+        prepared.drift_ids.erase(std::unique(prepared.drift_ids.begin(), prepared.drift_ids.end()),
+                                 prepared.drift_ids.end());
+        /* Actual allocated HOST table/candidates + GPU 5B per retained ID.
+         * All reserves and possible rehashes precede the first numerical enqueue. */
+        if(pending_count > 0) {
+            if(!cache.ensure_table_capacity(pending_count)) {return false;}
+            if(end > NlrModeBPeerIterCache::kMaxCandBytes / sizeof(int)) {return false;}
+            const size_t table_bytes = cache.table.capacity() * sizeof(NlrModeBPeerIterCache::Entry);
+            const size_t existing_gpu = buffer.capacity_bytes();
+            if(table_bytes > NlrModeBPeerIterCache::kMaxBytes ||
+               existing_gpu > NlrModeBPeerIterCache::kMaxBytes - table_bytes) {return false;}
+            const size_t host_budget = NlrModeBPeerIterCache::kMaxBytes - table_bytes - existing_gpu;
+            if(end > host_budget / sizeof(int)) {return false;}
+            if(end > cache.cand_data.capacity()) {
+                std::vector<int> grown;
+                grown.reserve(end);
+                if(grown.capacity() > host_budget / sizeof(int)) {return false;}
+                grown.insert(grown.end(), cache.cand_data.begin(), cache.cand_data.end());
+                cache.cand_data.swap(grown);
+            }
+            const size_t host_bytes = cache.cand_data.capacity() * sizeof(int);
+            if(table_bytes > NlrModeBPeerIterCache::kMaxBytes ||
+               host_bytes > NlrModeBPeerIterCache::kMaxBytes - table_bytes) {return false;}
+            const size_t gpu_budget = NlrModeBPeerIterCache::kMaxBytes - table_bytes - host_bytes;
+            if(!mode_b_native_rows_reserve(*owner, buffer, end, gpu_budget)) {return false;}
+            if(cache.capacity_bytes() > NlrModeBPeerIterCache::kMaxBytes) {return false;}
+        }
+        prepared.cache = &cache;
+        prepared.buffer = &buffer;
+        prepared.old_candidates = old_candidates;
+        prepared.end = pending_count == 0 ? buffer.used : end;
+        if(pending_count > 0) {
+            cache.cand_data.resize(end); /* reserved, int: no throwing work below */
+            for(size_t mi = 0; mi < missing.size(); ++mi) {
+                const auto &row = prepared.rows[(size_t)missing[mi]];
+                if(row.cache_offset >= 0 && row.length > 0) {
+                    memcpy(cache.cand_data.data() + row.cache_offset,
+                           prepared.staged_ids.data() + row.offset, (size_t)row.length * sizeof(int));
+                }
+            }
+        }
+        return true;
+    } catch(const std::bad_alloc&) {
+        return false;
+    }
+}
+#endif
 
 template <typename Spec>
 struct NlrPeerAnswerHostWalk {
@@ -3342,7 +4217,7 @@ struct NlrModeBFixedIterCache {
     bool envelope_mode = false;
     int  num_slots     = 0;
     int  n_cached_slots = 0;
-    std::vector<uint8_t>           slot_cached;
+    std::vector<ModeBRowStorage>    slot_cached;
     std::vector<double>            cached_radius;
     std::vector<double>            cached_pos_x;
     std::vector<double>            cached_pos_y;
@@ -3356,6 +4231,8 @@ struct NlrModeBFixedIterCache {
     std::vector<int>               csr_nodes;
     size_t                         fixed_cap_bytes = 0;
     size_t                         used_bytes = 0;
+    ModeBNativeRows                *native_owner = nullptr;
+    size_t                         native_region = 0;
 
     static size_t per_slot_bytes(bool with_pos) {
         return sizeof(uint8_t) + (with_pos ? 4u : 1u) * sizeof(double) + sizeof(size_t) + 3u * sizeof(int);
@@ -3368,7 +4245,9 @@ struct NlrModeBFixedIterCache {
     }
 
     size_t total_capacity_bytes() const {
-        return fixed_cap_bytes + data_capacity_bytes();
+        const size_t native_bytes = native_owner && native_region < native_owner->buffers.size()
+            ? native_owner->buffers[native_region].capacity_bytes() : 0;
+        return fixed_cap_bytes + data_capacity_bytes() + native_bytes;
     }
 
     void release() {
@@ -3379,7 +4258,7 @@ struct NlrModeBFixedIterCache {
         n_cached_slots = 0;
         fixed_cap_bytes = 0;
         used_bytes  = 0;
-        std::vector<uint8_t>().swap(slot_cached);
+        std::vector<ModeBRowStorage>().swap(slot_cached);
         std::vector<double>().swap(cached_radius);
         std::vector<double>().swap(cached_pos_x);
         std::vector<double>().swap(cached_pos_y);
@@ -3402,7 +4281,7 @@ struct NlrModeBFixedIterCache {
         if(meta_bytes >= kMaxBytes) {return;}
         num_slots = n_slots;
         n_cached_slots = 0;
-        slot_cached.assign((size_t)n_slots, 0);
+        slot_cached.assign((size_t)n_slots, ModeBRowStorage::Missing);
         cached_radius.assign((size_t)n_slots, 0.0);
         if(check_pos) {
             cached_pos_x.assign((size_t)n_slots, 0.0);
@@ -3455,7 +4334,7 @@ struct NlrModeBFixedIterCache {
         csr_nodes.clear();
         const size_t n_u = (size_t)n_slots;
         if(slot_cached.capacity() < n_u || (slot_cached.capacity() > n_u * 2u && slot_cached.capacity() * psb > (2u << 20))) {
-            std::vector<uint8_t>().swap(slot_cached);
+            std::vector<ModeBRowStorage>().swap(slot_cached);
             std::vector<double>().swap(cached_radius);
             std::vector<double>().swap(cached_pos_x);
             std::vector<double>().swap(cached_pos_y);
@@ -3476,7 +4355,7 @@ struct NlrModeBFixedIterCache {
             rec_off.reserve(n_u);
             rec_cnt.reserve(n_u);
         }
-        slot_cached.assign(n_u, 0);
+        slot_cached.assign(n_u, ModeBRowStorage::Missing);
         cached_radius.assign(n_u, 0.0);
         if(with_pos) {
             cached_pos_x.assign(n_u, 0.0);
@@ -3515,8 +4394,9 @@ struct NlrModeBFixedIterCache {
         used_bytes = fixed_cap_bytes;
     }
 
-    bool is_hit(int slot, double radius, const double *pos = nullptr) const {
-        if(slot < 0 || slot >= num_slots || !slot_cached[(size_t)slot]) {
+    bool is_hit(int slot, double radius, const double *pos = nullptr,
+                ModeBRowStorage storage = ModeBRowStorage::HostRows) const {
+        if(slot < 0 || slot >= num_slots || slot_cached[(size_t)slot] != storage) {
             return false;
         }
         if(envelope_mode) {
@@ -3535,6 +4415,243 @@ struct NlrModeBFixedIterCache {
         return true;
     }
 };
+
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+/* Cold refusal adapter only. Every shadow ID was canonically drifted before
+ * DeviceRows publication. A matching call/layout/position is mandatory. */
+static bool mode_b_native_self_host_row(NlrModeBFixedIterCache &cache, int slot,
+    const double pos[3], unsigned mask, int search_mode,
+    mode_b_radius_policy_t policy, double jscale)
+{
+    auto *owner = cache.native_owner;
+    if(!owner || !owner->in_use || owner->queued || owner->ti_current != All.Ti_Current ||
+       owner->layout.generation != particle_arena::layout_stamp().generation ||
+       slot < 0 || slot >= cache.num_slots || !cache.check_pos || !pos ||
+       cache.cached_pos_x[slot] != pos[0] || cache.cached_pos_y[slot] != pos[1] ||
+       cache.cached_pos_z[slot] != pos[2]) {return false;}
+    if(cache.slot_cached[slot] == ModeBRowStorage::HostRows) {return true;}
+    if(cache.slot_cached[slot] != ModeBRowStorage::DeviceRows) {return false;}
+    const size_t off = cache.cand_off[slot];
+    const int count = cache.cand_cnt[slot];
+    if(count < 0 || off > cache.cand_data.size() ||
+       (size_t)count > cache.cand_data.size() - off) {return false;}
+    const int local = ghost_get_num_local();
+    for(int k = 0; k < count; ++k) {
+        const int j = cache.cand_data[off + (size_t)k];
+        if(j < 0 || j >= local) {return false;}
+    }
+    const size_t kept = mode_b_filter_candidates_post_drift_slice(pos,
+        cache.cached_radius[slot], mask, search_mode, policy, jscale,
+        count ? cache.cand_data.data() + off : nullptr, (size_t)count);
+    cache.cand_cnt[slot] = (int)kept;
+    cache.slot_cached[slot] = ModeBRowStorage::HostRows; // publish last
+    return true;
+}
+
+/* Grow-only retained-cap admission. A rejected allocation never replaces v;
+ * temporary growth memory is additional and subject to normal allocator limits. */
+template<class T>
+static bool mode_b_native_self_reserve(std::vector<T> &v, size_t need, size_t limit)
+{
+    if(v.capacity() >= need) {return v.capacity() <= limit / sizeof(T);}
+    if(need > limit / sizeof(T)) {return false;}
+    std::vector<T> next;
+    next.reserve(need);
+    if(next.capacity() > limit / sizeof(T)) {return false;}
+    next.insert(next.end(), v.begin(), v.end());
+    v.swap(next);
+    return true;
+}
+
+struct ModeBNativeSelfTransaction {
+    struct Pending {int slot; size_t off; int count, rec_off, rec_count; double h, pos[3];};
+    NlrModeBFixedIterCache *cache = nullptr;
+    ModeBNativeRowBuffer *buffer = nullptr;
+    std::vector<Pending> pending; // O(active), call-local metadata, no new pool
+    size_t old_ids = 0, old_recs = 0, old_nodes = 0, end_ids = 0;
+    bool ready = false;
+    ModeBNativeSelfTransaction() = default;
+    ModeBNativeSelfTransaction(const ModeBNativeSelfTransaction&) = delete;
+    ModeBNativeSelfTransaction& operator=(const ModeBNativeSelfTransaction&) = delete;
+    void rollback() noexcept {
+        if(!cache) {return;}
+        if(cache->native_owner->queued) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native self transaction abandoned in flight",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        cache->cand_data.resize(old_ids); cache->csr_recs.resize(old_recs);
+        cache->csr_nodes.resize(old_nodes); cache->used_bytes = cache->total_capacity_bytes();
+        cache = nullptr; buffer = nullptr; ready = false; pending.clear();
+    }
+    ~ModeBNativeSelfTransaction() {rollback();}
+    void commit() noexcept {
+        if(!ready || !cache || !buffer || cache->native_owner->queued ||
+           cache->native_owner->ti_current != All.Ti_Current ||
+           cache->native_owner->layout.generation != particle_arena::layout_stamp().generation) {
+            gizmo_fatal_hard_exit_reviewed(7791, "native self cache commit before completion",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        for(const auto &p : pending) {
+            if(cache->slot_cached[p.slot] == ModeBRowStorage::Missing) {++cache->n_cached_slots;}
+            cache->cand_off[p.slot] = p.off; cache->cand_cnt[p.slot] = p.count;
+            cache->rec_off[p.slot] = p.rec_off; cache->rec_cnt[p.slot] = p.rec_count;
+            cache->cached_radius[p.slot] = p.h;
+            if(cache->check_pos) {
+                cache->cached_pos_x[p.slot] = p.pos[0]; cache->cached_pos_y[p.slot] = p.pos[1];
+                cache->cached_pos_z[p.slot] = p.pos[2];
+            }
+            /* Exact empty interiors need no device predicate/mask and retain
+             * legal stock CPU local epochs when the whole frame has no edges. */
+            cache->slot_cached[p.slot] = p.count == 0 && p.rec_count == 0
+                ? ModeBRowStorage::HostRows : ModeBRowStorage::DeviceRows; // publish last
+        }
+        buffer->used = end_ids;
+        cache->used_bytes = cache->total_capacity_bytes();
+        cache = nullptr; buffer = nullptr; ready = false; pending.clear();
+    }
+};
+
+/* Invoke after ORIGINAL conservative self walk, before any submission. aa_miss
+ * uses -1 for a validated HostRows OR DeviceRows hit; caller still owns original
+ * miss/export maps. miss_span(mi) returns the original accepted pre-drift span.
+ * Never call commit unless evaluate_roles returned true and completed its fence.
+ * On false, materialize DeviceRows via host_row, rescan HostRows-only and take
+ * stock route; no native descriptor or changed aa_miss may reach stock getters. */
+template<class Spec, class MissSpan>
+static bool mode_b_native_self_prepare(NlrModeBFixedIterCache &cache,
+    const typename Spec::ActiveData *actives, int n, const int *slots,
+    const std::vector<int> &aa_miss, const std::vector<double> *miss_radii,
+    const std::vector<int> &source_rec_off, const std::vector<NlrFusedExportRec> &source_recs,
+    const std::vector<int> &source_nodes, bool populate_cache, MissSpan miss_span,
+    std::vector<ModeBNativePairRow> &rows, std::vector<int> &staged,
+    std::vector<int> &drift, ModeBNativeBatchRole<Spec> &role,
+    ModeBNativeSelfTransaction &txn)
+{
+    if(txn.cache || n <= 0 || !actives || !slots || aa_miss.size() != (size_t)n) {return false;}
+    role = {};
+    if((size_t)n > ModeBDeviceEvalPool::kRetainPinCapBytes /
+       (sizeof(typename Spec::ActiveData) + sizeof(ModeBNativePairRow) + sizeof(typename Spec::AccumData))) {return false;}
+    auto *owner = cache.native_owner;
+    if(!owner || !owner->in_use || owner->queued || owner->ti_current != All.Ti_Current ||
+       owner->layout.generation != particle_arena::layout_stamp().generation ||
+       !owner->prepare_regions() || cache.native_region >= owner->buffers.size()) {return false;}
+    auto &buffer = owner->buffers[cache.native_region];
+    if(buffer.used > cache.cand_data.size()) {return false;} // integer shadow must cover every native row
+    struct CapacityReceipt {
+        NlrModeBFixedIterCache &cache;
+        ~CapacityReceipt() {cache.used_bytes = cache.total_capacity_bytes();}
+    } capacity_receipt{cache};
+    try {
+        rows.assign((size_t)n, ModeBNativePairRow{}); staged.clear(); drift.clear();
+        txn.pending.clear(); txn.pending.reserve((size_t)n);
+        size_t end_ids = cache.cand_data.size(), add_recs = 0, add_nodes = 0;
+        const int local = ghost_get_num_local();
+        for(int aa = 0; aa < n; ++aa) {
+            auto &row = rows[(size_t)aa]; const int slot = slots[aa], mi = aa_miss[(size_t)aa];
+            if(slot < 0 || slot >= cache.num_slots) {return false;}
+            const double pos[3] = {(double)actives[aa].pos[0], (double)actives[aa].pos[1], (double)actives[aa].pos[2]};
+            if(mi >= 0 && miss_radii && (size_t)mi >= miss_radii->size()) {return false;}
+            double h = mi >= 0 && miss_radii ? (*miss_radii)[(size_t)mi] : (double)actives[aa].h_search;
+            for(int d = 0; d < 3; ++d) {row.filter_query.pos[d] = pos[d];}
+            row.filter_query.h_search = h;
+            const int *ids = nullptr; int count = 0;
+            if(mi < 0) {
+                const auto tag = cache.slot_cached[(size_t)slot];
+                if(!cache.is_hit(slot, (double)actives[aa].h_search, pos, tag) ||
+                   (tag != ModeBRowStorage::HostRows && tag != ModeBRowStorage::DeviceRows)) {return false;}
+                const size_t off = cache.cand_off[(size_t)slot]; count = cache.cand_cnt[(size_t)slot];
+                if(count < 0 || off > cache.cand_data.size() || (size_t)count > cache.cand_data.size() - off) {return false;}
+                if(tag == ModeBRowStorage::DeviceRows) {
+                    if(off > buffer.used || (size_t)count > buffer.used - off || off > (size_t)INT_MAX) {return false;}
+                    row.storage = tag; row.offset = (int)off; row.length = count; continue;
+                }
+                ids = count ? cache.cand_data.data() + off : nullptr;
+                h = cache.cached_radius[(size_t)slot];
+                row.filter_query.h_search = h;
+            } else {
+                if(miss_radii && (size_t)mi >= miss_radii->size()) {return false;}
+                const auto span = miss_span(mi); ids = span.first; count = span.second;
+            }
+            if(count < 0 || (count && !ids) || staged.size() > (size_t)INT_MAX - (size_t)count ||
+               (size_t)count > ModeBDeviceEvalPool::kRetainPinCapBytes/sizeof(int) ||
+               staged.size() > ModeBDeviceEvalPool::kRetainPinCapBytes/sizeof(int) - (size_t)count) {return false;}
+            for(int k = 0; k < count; ++k) {if(ids[k] < 0 || ids[k] >= local) {return false;}}
+            row.offset = (int)staged.size(); row.length = count;
+            if(count) {staged.insert(staged.end(), ids, ids + count);}
+            if(mi >= 0 && count) {drift.insert(drift.end(), ids, ids + count);}
+            if(!populate_cache) {continue;}
+            if(end_ids > (size_t)INT_MAX - (size_t)count) {return false;}
+            int r0, r1;
+            if(mi < 0) {
+                r0 = cache.rec_off[(size_t)slot]; const int nr = cache.rec_cnt[(size_t)slot];
+                if(r0 < 0 || nr < 0 || r0 > INT_MAX - nr) {return false;}
+                r1 = r0 + nr;
+            } else {
+                if((size_t)mi + 1u >= source_rec_off.size()) {return false;}
+                r0 = source_rec_off[(size_t)mi]; r1 = source_rec_off[(size_t)mi + 1u];
+            }
+            const auto &records = mi < 0 ? cache.csr_recs : source_recs;
+            const auto &node_ids = mi < 0 ? cache.csr_nodes : source_nodes;
+            if(r0 < 0 || r1 < r0 || (size_t)r1 > records.size()) {return false;}
+            size_t nodes = 0;
+            for(int r = r0; r < r1; ++r) {
+                const auto &rec = records[(size_t)r];
+                if(rec.node_off < 0 || rec.n_nodes < 0 || (size_t)rec.node_off > node_ids.size() ||
+                   (size_t)rec.n_nodes > node_ids.size() - (size_t)rec.node_off) {return false;}
+                nodes += (size_t)rec.n_nodes;
+            }
+            if(nodes > (size_t)INT_MAX || cache.csr_recs.size() + add_recs > (size_t)INT_MAX - (size_t)(r1-r0) ||
+               cache.csr_nodes.size() + add_nodes > (size_t)INT_MAX - nodes) {return false;}
+            row.cache_offset = (int)end_ids;
+            txn.pending.push_back({slot, end_ids, count, (int)(cache.csr_recs.size()+add_recs), r1-r0,
+                                   h, {pos[0], pos[1], pos[2]}});
+            end_ids += (size_t)count; add_recs += (size_t)(r1-r0); add_nodes += nodes;
+        }
+        std::sort(txn.pending.begin(), txn.pending.end(), [](const auto &x, const auto &y) {return x.slot < y.slot;});
+        for(size_t k = 1; k < txn.pending.size(); ++k) {
+            if(txn.pending[k-1].slot == txn.pending[k].slot) {return false;}
+        }
+        std::sort(drift.begin(), drift.end()); drift.erase(std::unique(drift.begin(), drift.end()), drift.end());
+        if(drift.size() > (size_t)INT_MAX) {return false;}
+        const size_t cap = NlrModeBFixedIterCache::kMaxBytes;
+        auto room_for = [&](size_t old_bytes) {
+            const size_t total = cache.total_capacity_bytes();
+            return total <= cap && old_bytes <= total ? cap - total + old_bytes : size_t(0);
+        };
+        if(!mode_b_native_self_reserve(cache.cand_data, end_ids, room_for(cache.cand_data.capacity()*sizeof(int))) ||
+           !mode_b_native_self_reserve(cache.csr_recs, cache.csr_recs.size()+add_recs, room_for(cache.csr_recs.capacity()*sizeof(NlrFusedExportRec))) ||
+           !mode_b_native_self_reserve(cache.csr_nodes, cache.csr_nodes.size()+add_nodes, room_for(cache.csr_nodes.capacity()*sizeof(int))) ||
+           !mode_b_native_rows_reserve(*owner, buffer, end_ids, room_for(buffer.capacity_bytes())) ||
+           cache.total_capacity_bytes() > cap) {return false;}
+        txn.cache = &cache; txn.buffer = &buffer; txn.old_ids = cache.cand_data.size();
+        txn.old_recs = cache.csr_recs.size(); txn.old_nodes = cache.csr_nodes.size(); txn.end_ids = end_ids;
+        cache.cand_data.resize(end_ids);
+        // No allocation follows these reserves; all appended destinations are disjoint.
+        for(int aa = 0; aa < n; ++aa) {
+            const auto &row = rows[(size_t)aa]; if(row.cache_offset < 0) {continue;}
+            const int mi = aa_miss[(size_t)aa];
+            if(row.length) {memcpy(cache.cand_data.data() + row.cache_offset, staged.data() + row.offset, (size_t)row.length*sizeof(int));}
+            const int slot = slots[aa];
+            const int r0 = mi < 0 ? cache.rec_off[(size_t)slot] : source_rec_off[(size_t)mi];
+            const int r1 = mi < 0 ? r0 + cache.rec_cnt[(size_t)slot] : source_rec_off[(size_t)mi+1u];
+            for(int r = r0; r < r1; ++r) {
+                // Index old prefixes after reserves. No retained vector references,
+                // and no self-range vector::insert when promoting a HostRows hit.
+                auto rec = mi < 0 ? cache.csr_recs[(size_t)r] : source_recs[(size_t)r];
+                const int from = rec.node_off; rec.node_off = (int)cache.csr_nodes.size();
+                for(int k = 0; k < rec.n_nodes; ++k) {
+                    const int node = mi < 0 ? cache.csr_nodes[(size_t)from+(size_t)k]
+                                           : source_nodes[(size_t)from+(size_t)k];
+                    cache.csr_nodes.push_back(node);
+                }
+                cache.csr_recs.push_back(rec);
+            }
+        }
+        role.actives = actives; role.rows = &rows; role.staged_ids = &staged; role.drift_ids = &drift; role.retained = &buffer;
+        txn.ready = true; cache.used_bytes = cache.total_capacity_bytes(); return true;
+    } catch(const std::bad_alloc&) {txn.rollback(); return false;}
+}
+#endif
 
 /* Cross-call Mode-B symmetric neighborhood cache shared across same-step
  * sink passes (SinkEnv1 -> SinkEnv2 -> SinkFeed -> SinkSwk) and hydro corridor
@@ -3749,6 +4866,12 @@ struct ModeBRemoteWorkspace {
     std::vector<int> peer_nodelist_flat;
     std::vector<int> peer_nnodes;
     std::vector<NlrModeBPeerIterCache::Key> peer_cache_keys;
+    std::vector<ModeBNativePairRow> self_native_rows;
+    std::vector<int> self_native_staged_ids;
+    std::vector<int> self_native_drift_ids;
+    std::vector<ModeBNativePairRow> peer_native_rows;
+    std::vector<int> peer_native_staged_ids;
+    std::vector<int> peer_native_drift_ids;
 
     size_t bulk_capacity_bytes() const {
         size_t b = 0;
@@ -3776,6 +4899,12 @@ struct ModeBRemoteWorkspace {
         b += peer_nodelist_flat.capacity() * sizeof(int);
         b += peer_nnodes.capacity() * sizeof(int);
         b += peer_cache_keys.capacity() * sizeof(NlrModeBPeerIterCache::Key);
+        b += self_native_rows.capacity() * sizeof(ModeBNativePairRow);
+        b += self_native_staged_ids.capacity() * sizeof(int);
+        b += self_native_drift_ids.capacity() * sizeof(int);
+        b += peer_native_rows.capacity() * sizeof(ModeBNativePairRow);
+        b += peer_native_staged_ids.capacity() * sizeof(int);
+        b += peer_native_drift_ids.capacity() * sizeof(int);
         return b;
     }
 
@@ -3817,6 +4946,12 @@ struct ModeBRemoteWorkspace {
         peer_nodelist_flat.clear();
         peer_nnodes.clear();
         peer_cache_keys.clear();
+        self_native_rows.clear();
+        self_native_staged_ids.clear();
+        self_native_drift_ids.clear();
+        peer_native_rows.clear();
+        peer_native_staged_ids.clear();
+        peer_native_drift_ids.clear();
     }
 
     /* Bulk non-tsink capacities are checked every release; per-thread/per-rank tsink
@@ -3846,6 +4981,12 @@ struct ModeBRemoteWorkspace {
         std::vector<int>().swap(peer_nodelist_flat);
         std::vector<int>().swap(peer_nnodes);
         std::vector<NlrModeBPeerIterCache::Key>().swap(peer_cache_keys);
+        std::vector<ModeBNativePairRow>().swap(self_native_rows);
+        std::vector<int>().swap(self_native_staged_ids);
+        std::vector<int>().swap(self_native_drift_ids);
+        std::vector<ModeBNativePairRow>().swap(peer_native_rows);
+        std::vector<int>().swap(peer_native_staged_ids);
+        std::vector<int>().swap(peer_native_drift_ids);
         if(capacity_bytes() > kMaxRetainedBytes) {
             release();
         }
@@ -3878,6 +5019,12 @@ struct ModeBRemoteWorkspace {
         std::vector<int>().swap(peer_nodelist_flat);
         std::vector<int>().swap(peer_nnodes);
         std::vector<NlrModeBPeerIterCache::Key>().swap(peer_cache_keys);
+        std::vector<ModeBNativePairRow>().swap(self_native_rows);
+        std::vector<int>().swap(self_native_staged_ids);
+        std::vector<int>().swap(self_native_drift_ids);
+        std::vector<ModeBNativePairRow>().swap(peer_native_rows);
+        std::vector<int>().swap(peer_native_staged_ids);
+        std::vector<int>().swap(peer_native_drift_ids);
     }
 };
 
@@ -3992,6 +5139,16 @@ static void mode_b_remote_evaluate_into_buffer(
 
     const bool use_cache = (iter_cache != nullptr && subgroup_slots != nullptr && iter_cache->num_slots > 0);
     const bool use_envelope = (use_cache && iter_cache->envelope_mode && nlr_spec_modeb_envelope_iter_cache_v<Spec>);
+    bool native_self_admit = false;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> && nlr_local_epochs<Spec>::value) {
+        native_self_admit = use_envelope && iter_cache->native_owner &&
+            iter_cache->native_owner->in_use && !iter_cache->native_owner->queued &&
+            iter_cache->native_owner->ti_current == All.Ti_Current &&
+            iter_cache->native_owner->layout.generation == particle_arena::layout_stamp().generation &&
+            ctx.P == P && nlr_spec_mode_b_device_eval_allowed<Spec>(ctx);
+    }
+#endif
     std::vector<int> &aa_miss_idx = ws.aa_miss_idx;
     std::vector<int> &miss_to_aa = ws.miss_to_aa;
     int n_miss = N;
@@ -4014,7 +5171,9 @@ static void mode_b_remote_evaluate_into_buffer(
                     pos_q[2] = (double)args.P[i].Pos[2];
                 }
             }
-            if(!iter_cache->is_hit(slot, h_q, iter_cache->check_pos ? pos_q : nullptr)) {
+            const bool native_hit = native_self_admit &&
+                iter_cache->is_hit(slot, h_q, iter_cache->check_pos ? pos_q : nullptr, ModeBRowStorage::DeviceRows);
+            if(!native_hit && !iter_cache->is_hit(slot, h_q, iter_cache->check_pos ? pos_q : nullptr)) {
                 aa_miss_idx[aa] = (int)miss_to_aa.size();
                 miss_to_aa.push_back(aa);
             }
@@ -4266,7 +5425,158 @@ static void mode_b_remote_evaluate_into_buffer(
     using XReply = ReplyEnvelope;
     ModeBBoundedExchange<Envelope, XReply> xch;
 
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    ModeBNativeBatchRole<Spec> self_native_role;
+    ModeBNativeSelfTransaction self_native_transaction;
+    bool self_native_ready = false;
+    using NativeIterScratch = typename nlr_spec_iter_scratch_or_dummy<Spec>::type;
+    std::vector<int> native_le_pidx, native_le_cslot, native_le_next;
+    std::vector<unsigned char> native_le_interior, native_le_done;
+    std::vector<double> native_le_cached_r, native_le_cached_pos, native_le_radii;
+    std::vector<NativeIterScratch> native_le_scratch;
+    ModeBFusedLocalEpochKernelIO<Spec> native_le_io;
+    auto publish_native_local_epoch = [&]() {
+        if(self_native_role.epoch_io == nullptr) {return;}
+        bool any = false;
+        for(int aa = 0; aa < N; ++aa) {
+            if(!native_le_done[(size_t)aa]) {continue;} // consumed, not necessarily converged
+            const int slot = subgroup_slots[aa];
+            local_epoch_state->done[(size_t)slot] = (unsigned char)1u;
+            local_epoch_state->next_iter[(size_t)slot] = native_le_next[(size_t)aa];
+            local_epoch_state->slot_radii[slot] = native_le_radii[(size_t)aa];
+            local_epoch_state->slot_scratch[slot] = native_le_scratch[(size_t)aa];
+            any = true;
+        }
+        if(any) {local_epoch_state->any_done = true;}
+        if(native_le_io.stop_code > local_epoch_state->stop_code) {
+            local_epoch_state->stop_code = native_le_io.stop_code;
+            local_epoch_state->stop_particle = native_le_io.stop_particle;
+        }
+    };
+    /* A refused native frame may still have valid DeviceRows cache hits.
+     * Convert only those completed rows at their ORIGINAL cached radius;
+     * stock CPU getters must never interpret conservative IDs as exact rows. */
+    auto restore_self_host_hits = [&]() {
+        if(!native_self_admit) {return;}
+        for(int aa = 0; aa < N; ++aa) {
+            if(aa_miss_idx[(size_t)aa] >= 0) {continue;}
+            const int slot = subgroup_slots[aa];
+            if(iter_cache->slot_cached[(size_t)slot] != ModeBRowStorage::DeviceRows) {continue;}
+            const double pos[3] = {(double)actives[aa].pos[0], (double)actives[aa].pos[1],
+                                   (double)actives[aa].pos[2]};
+            if(!mode_b_native_self_host_row(*iter_cache, slot, pos, neighbor_type_mask,
+                    Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale)) {
+                gizmo_fatal_hard_exit_reviewed(7791, "native self cache lost its completed host shadow",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+    };
+    if constexpr (nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> && nlr_local_epochs<Spec>::value) {
+        if(native_self_admit && N > 0 && !try_fused_self && (n_miss == 0 || use_flat_self_cands)) {
+            self_native_ready = mode_b_native_self_prepare<Spec>(*iter_cache, actives, N,
+                subgroup_slots, aa_miss_idx, use_envelope ? &miss_walk_radii : nullptr,
+                csr_rec_off, csr_recs, csr_nodes, populate_cache,
+                [&](int mi) -> std::pair<const int*, int> {
+                    const auto &ref = flat_self_refs[(size_t)mi];
+                    return {ref.len ? flat_self_cands[(size_t)ref.tid].data() + ref.off : nullptr, ref.len};
+                }, ws.self_native_rows, ws.self_native_staged_ids, ws.self_native_drift_ids,
+                self_native_role, self_native_transaction);
+        }
+    }
+    if constexpr (nlr_spec_modeb_fused_local_epoch_eligible_v<Spec>) {
+        if(self_native_ready) {
+            bool any_interior = false, any_edges = false;
+            for(int aa = 0; aa < N; ++aa) {
+                const int mi = aa_miss_idx[(size_t)aa], slot = subgroup_slots[aa];
+                const bool interior = mi < 0 ? iter_cache->rec_cnt[(size_t)slot] == 0
+                    : csr_rec_off[(size_t)mi + 1u] == csr_rec_off[(size_t)mi];
+                any_interior = any_interior || interior;
+                any_edges = any_edges || ws.self_native_rows[(size_t)aa].length > 0;
+            }
+            /* Whole zero-edge frames stay kernel-free and commit exact empty
+             * interiors as HostRows for the existing CPU local-epoch loop. */
+            if(any_interior && any_edges) {
+                if(!local_epoch_state || !args.active_list || !args.active_call_slot ||
+                   !local_epoch_state->slot_radii || !local_epoch_state->slot_scratch ||
+                   local_epoch_state->num_slots < 1) {self_native_ready = false;}
+                else try {
+                    native_le_pidx.resize((size_t)N); native_le_cslot.resize((size_t)N);
+                    native_le_interior.resize((size_t)N); native_le_cached_r.resize((size_t)N);
+                    if(iter_cache->check_pos) {native_le_cached_pos.resize((size_t)N * 3u);}
+                    native_le_radii.resize((size_t)N); native_le_scratch.resize((size_t)N);
+                    native_le_next.assign((size_t)N, -1); native_le_done.assign((size_t)N, (unsigned char)0u);
+                    /* SlotState storage is allocated before either role can submit. */
+                    if((int)local_epoch_state->done.size() < local_epoch_state->num_slots) {
+                        local_epoch_state->done.resize((size_t)local_epoch_state->num_slots, (unsigned char)0u);
+                    }
+                    if((int)local_epoch_state->next_iter.size() < local_epoch_state->num_slots) {
+                        local_epoch_state->next_iter.resize((size_t)local_epoch_state->num_slots, -1);
+                    }
+                    for(int aa = 0; aa < N; ++aa) {
+                        const int mi = aa_miss_idx[(size_t)aa], slot = subgroup_slots[aa];
+                        if(slot < 0 || slot >= local_epoch_state->num_slots) {
+                            self_native_ready = false; break;
+                        }
+                        native_le_pidx[(size_t)aa] = args.active_list[aa];
+                        native_le_cslot[(size_t)aa] = args.active_call_slot[aa];
+                        native_le_interior[(size_t)aa] = mi < 0
+                            ? (unsigned char)(iter_cache->rec_cnt[(size_t)slot] == 0)
+                            : (unsigned char)(csr_rec_off[(size_t)mi + 1u] == csr_rec_off[(size_t)mi]);
+                        native_le_cached_r[(size_t)aa] = mi < 0 ? iter_cache->cached_radius[(size_t)slot]
+                            : (use_envelope ? miss_walk_radii[(size_t)mi] : (double)actives[aa].h_search);
+                        for(int d = 0; iter_cache->check_pos && d < 3; ++d) {
+                            native_le_cached_pos[(size_t)aa * 3u + (size_t)d] = mi < 0
+                                ? (d == 0 ? iter_cache->cached_pos_x[(size_t)slot]
+                                   : d == 1 ? iter_cache->cached_pos_y[(size_t)slot]
+                                            : iter_cache->cached_pos_z[(size_t)slot])
+                                : (double)actives[aa].pos[d];
+                        }
+                        native_le_radii[(size_t)aa] = local_epoch_state->slot_radii[slot];
+                        native_le_scratch[(size_t)aa] = local_epoch_state->slot_scratch[slot];
+                    }
+                    if(self_native_ready) {
+                        native_le_io.particle_idx = native_le_pidx.data();
+                        native_le_io.call_slot = native_le_cslot.data();
+                        native_le_io.is_interior = native_le_interior.data();
+                        native_le_io.cached_radius = native_le_cached_r.data();
+                        native_le_io.cached_pos = iter_cache->check_pos ? native_le_cached_pos.data() : nullptr;
+                        native_le_io.radii = native_le_radii.data(); native_le_io.scratch = native_le_scratch.data();
+                        native_le_io.next_iter = native_le_next.data(); native_le_io.done = native_le_done.data();
+                        native_le_io.iter_index = local_epoch_state->iter_index;
+                        native_le_io.this_task = local_epoch_state->this_task;
+                        native_le_io.ti_current = local_epoch_state->ti_current;
+                        native_le_io.envelope_mode = use_envelope; native_le_io.check_pos = iter_cache->check_pos;
+                        self_native_role.epoch_io = &native_le_io;
+                    }
+                } catch(const std::bad_alloc&) {self_native_ready = false;}
+            }
+        }
+    }
+    if(!self_native_ready) {
+        self_native_transaction.rollback();
+        restore_self_host_hits();
+    }
+#endif
+
     auto run_self_drift_cache_eval = [&](ModeBBoundedExchange<Envelope, XReply> *progress_xch) {
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+        if constexpr (nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> && nlr_local_epochs<Spec>::value) {
+            if(self_native_ready) {
+                ModeBNativeBatchRole<Spec> no_peer;
+                if(mode_b_native_evaluate_roles<Spec>(*iter_cache->native_owner, no_peer, self_native_role,
+                       ctx, cs, neighbor_type_mask, nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
+                       nullptr, accums_out, [&]() {if(progress_xch) {progress_xch->progress();}})) {
+                    self_native_transaction.commit();
+                    publish_native_local_epoch();
+                    self_native_ready = false;
+                    return;
+                }
+                self_native_transaction.rollback();
+                self_native_ready = false;
+                restore_self_host_hits();
+            }
+        }
+#endif
         bool gpu_fused_self_eval_done = false;
         bool gpu_fused_have_filtered_for_cache = false;
         std::vector<unsigned char> le_done_miss;
@@ -4578,7 +5888,7 @@ static void mode_b_remote_evaluate_into_buffer(
                 const int aa = miss_to_aa[mi];
                 const int slot = subgroup_slots[aa];
                 if(slot < 0 || slot >= iter_cache->num_slots) continue;
-                if(!use_envelope && iter_cache->slot_cached[(size_t)slot]) continue;
+                if(!use_envelope && iter_cache->slot_cached[(size_t)slot] != ModeBRowStorage::Missing) continue;
                 const size_t nc = use_flat_self_cands ? (size_t)flat_self_refs[mi].len : cand_self_tree[mi].size();
                 const size_t nr = (nt > 1) ? (size_t)(csr_rec_off[mi + 1] - csr_rec_off[mi]) : 0;
                 size_t nn = 0;
@@ -4671,8 +5981,8 @@ static void mode_b_remote_evaluate_into_buffer(
                             iter_cache->cached_pos_z[(size_t)slot] = (double)args.P[i].Pos[2];
                         }
                     }
-                    if(!iter_cache->slot_cached[(size_t)slot]) { ++iter_cache->n_cached_slots; }
-                    iter_cache->slot_cached[(size_t)slot]   = 1;
+                    if(iter_cache->slot_cached[(size_t)slot] == ModeBRowStorage::Missing) { ++iter_cache->n_cached_slots; }
+                    iter_cache->slot_cached[(size_t)slot]   = ModeBRowStorage::HostRows;
                     aa_miss_idx[aa] = -1;
                 }
                 const size_t logical_bytes = iter_cache->fixed_cap_bytes +
@@ -4927,19 +6237,58 @@ static void mode_b_remote_evaluate_into_buffer(
 
             const int K = (int)peer_actives.size();
             std::vector<AccumData> peer_replies(K);
-            NlrPeerAnswerHostWalk<Spec>::answer(ctx, cs, peer_actives,
+            /* Allocate the original wire reply slots BEFORE any native drift.
+             * No allocation refusal may strand the final peer after submission. */
+            std::vector<std::vector<XReply>> replies_for_group(group_peers.size());
+            for(size_t gi = 0; gi < group_peers.size(); gi++) {
+                replies_for_group[gi].assign(group_queries[gi].size(), XReply{});
+            }
+            bool native_peer_done = false;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+            if constexpr (nlr_spec_modeb_fused_filter_eval_eligible_v<Spec> && nlr_local_epochs<Spec>::value) {
+                if(use_peer_cache && peer_cache->native_owner && ctx.P == P &&
+                   xch.prepare_native_reply_group(group_peers.size()) &&
+                   nlr_spec_mode_b_device_eval_allowed<Spec>(ctx)) {
+                    ModeBPeerNativePrepared<Spec> transaction(ws.peer_native_rows,
+                        ws.peer_native_staged_ids, ws.peer_native_drift_ids);
+                    if(mode_b_native_prepare_peer<Spec>(*peer_cache, peer_actives,
+                           peer_nodelist_flat, peer_nnodes, peer_cache_keys, neighbor_type_mask,
+                           peer_cache_populate, kSymPeerCache || kFixedIterPeerCache, transaction)) {
+                        auto peer_role = transaction.role();
+                        ModeBNativeBatchRole<Spec> no_self;
+                        const bool join_self = defer_self_eval && !self_eval_done && self_native_ready &&
+                            !xch.has_more_incoming_groups() &&
+                            peer_cache->native_owner == iter_cache->native_owner;
+                        auto &self_role = join_self ? self_native_role : no_self;
+                        native_peer_done = mode_b_native_evaluate_roles<Spec>(*peer_cache->native_owner,
+                            peer_role, self_role, ctx, cs, neighbor_type_mask,
+                            nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
+                            peer_replies.data(), join_self ? accums_out : nullptr, [&]() {xch.progress();});
+                        if(native_peer_done) {
+                            transaction.commit();
+                            if(join_self) {
+                                self_native_transaction.commit();
+                                publish_native_local_epoch();
+                                self_native_ready = false;
+                                self_eval_done = true;
+                            }
+                        }
+                    }
+                    /* Must precede the legacy answer, which may append to this
+                     * same cache. A late suffix rollback would erase its rows. */
+                    if(!native_peer_done) {transaction.rollback();}
+                }
+            }
+#endif
+            if(!native_peer_done) {NlrPeerAnswerHostWalk<Spec>::answer(ctx, cs, peer_actives,
                                                 peer_nodelist_flat, peer_nnodes,
                                                 neighbor_type_mask,
                                                 peer_replies,
                                                 use_peer_cache ? peer_cache : nullptr,
                                                 use_peer_cache ? &peer_cache_keys : nullptr,
                                                 peer_cache_populate,
-                                                kSymPeerCache || kFixedIterPeerCache, retain);
+                                                kSymPeerCache || kFixedIterPeerCache, retain);}
             {
-                std::vector<std::vector<XReply>> replies_for_group(group_peers.size());
-                for(size_t gi = 0; gi < group_peers.size(); gi++) {
-                    replies_for_group[gi].assign(group_queries[gi].size(), XReply{});
-                }
                 for(int k = 0; k < K; k++) {
                     const Provenance& pv = peer_provenance[k];
                     XReply& re = replies_for_group[pv.source_gidx][pv.source_qi];
@@ -7120,7 +8469,10 @@ static void run_mode_a(neighbor_loop_args& args, const double *radii, const NlrO
                 bool edge_packed = false;
 #if defined(KOKKOS_ENABLE_HIP)
                 if constexpr (nlr_mode_a_edge_pack_v<Spec>) {
-                    if(n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
+                    const bool native_hydro_rows = std::is_same_v<Spec, HydroForceSpec>
+                        && use_device_writeback && gnl_borrowed
+                        && !gizmo_gpu_memory_is_host_coherent();
+                    if(!native_hydro_rows && n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
                         int64_t chunk_base_edge = 0;
                         int64_t chunk_edges = gnl.total_pairs;
                         bool bounds_ok = true;
@@ -13328,7 +14680,7 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
             for (int mi = 0; mi < n_miss; mi++) {
                 const int slot = subgroup_slots[miss_to_aa[mi]];
                 if (slot < 0 || slot >= iter_cache->num_slots) continue;
-                if (!use_envelope && iter_cache->slot_cached[(size_t)slot]) continue;
+                if (!use_envelope && iter_cache->slot_cached[(size_t)slot] != ModeBRowStorage::Missing) continue;
                 const size_t need = cand_modeB[mi].size() * sizeof(int);
                 if (need <= budget_rem) {
                     budget_rem -= need;
@@ -13362,8 +14714,8 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
                         iter_cache->cached_pos_y[(size_t)slot] = (double)sub.P[i].Pos[1];
                         iter_cache->cached_pos_z[(size_t)slot] = (double)sub.P[i].Pos[2];
                     }
-                    if (!iter_cache->slot_cached[(size_t)slot]) { ++iter_cache->n_cached_slots; }
-                    iter_cache->slot_cached[(size_t)slot] = 1;
+                    if (iter_cache->slot_cached[(size_t)slot] == ModeBRowStorage::Missing) { ++iter_cache->n_cached_slots; }
+                    iter_cache->slot_cached[(size_t)slot] = ModeBRowStorage::HostRows;
                     aa_miss_idx[k] = -1;
                 }
                 const size_t cap_bytes = iter_cache->total_capacity_bytes();
@@ -14471,7 +15823,7 @@ static int nlr_mode_b_advance_local_slot(NlrIterDriver<Spec>& drv,
     double &radius = drv.radii_uvm[sg][slot];
     auto &accum = drv.accum_uvm[sg][slot];
     int iter = drv.iter_index + 1;
-    if(slot >= cache.num_slots || !cache.slot_cached[slot] || cache.rec_cnt[slot] != 0 ||
+    if(slot >= cache.num_slots || cache.slot_cached[slot] != ModeBRowStorage::HostRows || cache.rec_cnt[slot] != 0 ||
        drv.args.P[i].Ti_current != All.Ti_Current) {return iter;}
     for(; iter < Spec::max_iters; iter++) {
         const auto a = Spec::load_active(drv.ctx, call_slot, i, radius, drv.cs);
@@ -15003,6 +16355,11 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
     }
 
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    ModeBNativeRowsLease<Spec> native_rows_lease(NTask > 1 && path != DispatchPath::ModeA_GPU_NGL,
+                                                (size_t)args.num_subgroups * 2u);
+#endif
+
     NlrSplitPhase admit_split(g_nlr_split.admit_s, ThisTask == 0 && tried_mode_d_admit, admit_t0);
     const bool measure_mode_d = (ThisTask == 0 && path == DispatchPath::ModeD_DeviceFused);
     const bool measure_admit = (ThisTask == 0 && tried_mode_d_admit);
@@ -15167,6 +16524,16 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     if constexpr (nlr_spec_modeb_envelope_iter_cache_v<Spec> || nlr_spec_modeb_fixed_iter_peer_cache_v<Spec>) {
         if (NTask > 1) {mode_b_peer_caches.resize(args.num_subgroups);}
     }
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    for(size_t sg = 0; sg < mode_b_iter_caches.size(); ++sg) {
+        mode_b_iter_caches[sg].native_owner = native_rows_lease.owner;
+        mode_b_iter_caches[sg].native_region = sg * 2u;
+    }
+    for(size_t sg = 0; sg < mode_b_peer_caches.size(); ++sg) {
+        mode_b_peer_caches[sg].native_owner = native_rows_lease.owner;
+        mode_b_peer_caches[sg].native_region = sg * 2u + 1u;
+    }
+#endif
 
     constexpr bool local_epochs = nlr_local_epochs<Spec>::value;
     if constexpr (local_epochs) {

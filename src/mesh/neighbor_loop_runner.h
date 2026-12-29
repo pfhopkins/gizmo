@@ -316,6 +316,9 @@ enum class SidxCacheKind : int {
  *                     scatter. Threaded eval is bit-identical (per-active
  *                     candidate order is fixed). Requires uses_ghost_writeback
  *                     == false.
+ *                     This describes host evaluation across rows. Native GPU
+ *                     rows use ModeAPairAssignment below and its whole-accumulator
+ *                     reduction, with the same numerical validation as Mode A.
  *   EpsilonAtomic   — pair_kernel scatters to j via atomic ops. Threaded eval
  *                     reorders the same atomic updates -> ulp-class
  *                     nondeterminism (the class Mode-A Kokkos kernels already
