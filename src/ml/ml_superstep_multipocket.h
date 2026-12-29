@@ -4984,9 +4984,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     for(int s = 0; s < N_RCAND; s++) {
                         const double rc = d_rc[s];
                         if(r_i <= rc) {
-                            if(kp[i].Type == 0) {Kokkos::atomic_add(&d_sh[s].n_gas, 1);}
                             if(is_act) {
                                 Kokkos::atomic_add(&d_sh[s].n_act, 1);
+                                if(kp[i].Type == 0) {Kokkos::atomic_add(&d_sh[s].n_gas, 1);}
                                 if(b < d_sh[s].min_in) {Kokkos::atomic_min(&d_sh[s].min_in, b);}
                             } else {
                                 Kokkos::atomic_add(&d_sh[s].n_inact, 1);
@@ -5047,9 +5047,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     ? ((int64_t)P[i].Ti_begstep + (int64_t)P[i].integertime_step()) : (int64_t)TIMEBASE;
                 for(int s = 0; s < N_RCAND; s++) {
                     if(r_i <= r_cands[s]) {
-                        if(P[i].Type == 0) {loc_s_gas[s]++;}
                         if(is_act) {
                             loc_s_act[s]++;
+                            if(P[i].Type == 0) {loc_s_gas[s]++;}
                             if(b < loc_s_min_in[s]) {loc_s_min_in[s] = b;}
                         } else {
                             loc_s_inact[s]++;

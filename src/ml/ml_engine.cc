@@ -289,7 +289,7 @@ static double g_phase_t0[ML_IDLE_N_PHASES] = {0};
 static bool   g_phase_open[ML_IDLE_N_PHASES] = {false};
 static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
 static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
-static double g_phase_cap_ms[ML_IDLE_N_PHASES] = {0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10};
+static double g_phase_cap_ms[ML_IDLE_N_PHASES] = {0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25};
 static int    g_phase_clean_streak[ML_IDLE_N_PHASES] = {0};
 static double g_est_fixed_ms = 0.08; /* conservative H2D + holdout/publish overhead */
 static double g_est_step_ms  = 0.04; /* conservative per-Adam-step cost on 16 SMs */
@@ -5098,6 +5098,21 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         phase_id, check_budget, force_interfere, is_explicit, cold_phase_or_est,
         half_avail_ms, q_budget_ms, q_hard_ms, bg_teams, adms, any_ready_unfiltered);
     if(check_budget && !needs_idle_check) {
+        /* Apply refusal counters even on fast-exit so a single noisy GPU latency spike
+         * (e.g. RestartFlag=1 warm-up) resets est_step_ms after 64 refusals instead of
+         * permanently deadlocking training for 66,000+ idle windows! */
+        for(int s = 0; s < g_gen_slots_alloc; s++) {
+            const MlDagSlotAdmission &adm = adms[s];
+            if(!adm.ready || adm.can_launch) {continue;}
+            MlDagSlot &cand = g_dag_slots[s];
+            if(adm.mutates_cost_refusals && ++cand.cost_refusals >= 64) {
+                cand.est_step_ms   = -1.0;
+                cand.est_row_ms    = -1.0;
+                cand.cost_refusals = 0;
+            }
+            if(adm.mutates_owner_refusals) {ml_dag_owner_refused(cand, s);}
+            if(adm.mutates_freeze_defers)  {cand.freeze_defers++;}
+        }
         if(any_ready_unfiltered) {g_stat_budget_skips++;}
         return false;
     }

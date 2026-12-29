@@ -3230,10 +3230,10 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                     d_ood[k] = 4u; return;
                 }
             }
-            double unew  = cool_xi_to_u(xi1, norm.u_min);
-            double ne1   = DMAX(0.0, DMIN(1.5, yout[1]));
-            double nH0_n = DMAX(0.0, DMIN(1.0, yout[2]));
             const double yh_n  = yhelium(i, kp);
+            double unew  = cool_xi_to_u(xi1, norm.u_min);
+            double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, yout[1]));
+            double nH0_n = DMAX(0.0, DMIN(1.0, yout[2]));
             /* Physical species closure check: standard cooling tracks total neutral H (HI+H2), so
              * 1 <= ne + nHI <= 1 + 2*yHe; CHIMES tracks atomic HI separately and validates via
              * check_constraint_equations(), so only upper bound applies under CHIMES. */
@@ -3550,10 +3550,10 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
                 is_ood[(size_t)k] = 4u; continue;
             }
         }
-        double unew  = cool_xi_to_u(xi1, norm.u_min);
-        double ne1   = DMAX(0.0, DMIN(1.5, yout[1]));
-        double nH0_n = DMAX(0.0, DMIN(1.0, yout[2]));
         const double yh_n  = yhelium(i, P);
+        double unew  = cool_xi_to_u(xi1, norm.u_min);
+        double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, yout[1]));
+        double nH0_n = DMAX(0.0, DMIN(1.0, yout[2]));
         const double sum_sp = ne1 + nH0_n;
 #ifdef CHIMES
         const double sum_sp_lo = 0.0;
