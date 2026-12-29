@@ -493,13 +493,18 @@ let_exchange_status_t let_run_exchange(long long *foreign_needed_out, int native
 int let_patch_shortfalls(long long *nodes_added_global_out, long long *roots_patched_global_out);
 
 /*! Notify the LET patch provenance tracker that local particle slots in the standing
- *  tree were swapped or removed (MAINTAIN_TREE_IN_REARRANGE):
- *  - let_note_particle_slots_rearranged(): global invalidation (used on removals/deletions
- *    that may accompany cross-bucket mass transfer, or when Father[] is unavailable).
- *  - let_note_particle_slot_rearranged(slot, parent_node): per-slot + pre-swap parent
- *    invalidation for mass-conserving swaps (negative parent_node is ignored). */
+ *  tree were swapped, removed, or participated in a discrete mass-transfer event:
+ *  - let_note_particle_slots_rearranged(): global invalidation (used on MFV removals,
+ *    total-destruction feedback, or when Father[] is unavailable).
+ *  - let_note_particle_slot_rearranged(slot, parent_node): per-slot + parent invalidation.
+ *  - let_note_particle_slot_dirty_from_father(slot): per-slot + Father[slot] invalidation
+ *    with fail-closed global invalidation if Father is null or out of range.
+ *  - let_note_moments_refreshed(): invalidate shortfall patching after force_refresh_node_moments()
+ *    updates local aggregate masses without re-exporting LET. */
 void let_note_particle_slots_rearranged(void);
 void let_note_particle_slot_rearranged(int slot, int parent_node);
+void let_note_particle_slot_dirty_from_father(int slot);
+void let_note_moments_refreshed(void);
 
 /*! LET completeness finalizer.  Call from force_treebuild() after
  *  gpu_scatter_pseudo_to_soa(): redirects provably-empty unredirected foreign

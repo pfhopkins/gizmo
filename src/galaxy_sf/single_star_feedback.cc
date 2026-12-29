@@ -9,6 +9,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../declarations/gpu_rng.h"
+#include "../gravity/let_data.h"
 #include "single_star_record.h"
 #include "stellar_evolution_tables.h"
 
@@ -408,7 +409,7 @@ void single_star_feedback_finish(int loop_ran)
         const double x[6] = {removed, gone ? 0 : M_now, (removed > 0) ? ev.E : 0., z, M_now - ev.M_rem, (double)SingleStars.no_deposit_count[s]};
         const int done = (ev.remnant_type == REM_WD && !type_ia) ? SINGLE_STAR_EVENT_AGB_DONE : SINGLE_STAR_EVENT_SN_DONE;
         if(!single_star_row(i, s, type_ia ? 5 : done, ev.remnant_type, ev.M_death, x)) {continue;} /* no row: the state stays, the run stops */
-        if(gone) {P[i].Mass = 0; host_walk_shadow_update_particle(i);} /* pair instability, Type Ia: nothing is left */
+        if(gone) {P[i].Mass = 0; host_walk_shadow_update_particle(i); let_note_particle_slots_rearranged();} /* pair instability, Type Ia: nothing is left */
         SingleStars.event_bits[s] = done; SingleStars.M_at_SN_trigger[s] = 0; SingleStars.no_deposit_count[s] = 0;
         P[i].SNe_ThisTimeStep = 0; P[i].MassReturn_ThisTimeStep = 0;
     }

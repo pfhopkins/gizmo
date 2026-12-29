@@ -5249,10 +5249,16 @@ static constexpr size_t LET_REARRANGE_DIRTY_CAP = 65536;
 static std::unordered_set<int> g_let_rearranged_slots;
 static std::unordered_set<int> g_let_rearranged_parents;
 static bool g_let_rearrange_overflow = false;
+static bool g_let_moments_refreshed_since_export = false;
 
 extern "C" void let_note_particle_slots_rearranged(void)
 {
     g_let_rearrange_overflow = true;
+}
+
+extern "C" void let_note_moments_refreshed(void)
+{
+    g_let_moments_refreshed_since_export = true;
 }
 
 extern "C" void let_note_particle_slot_rearranged(int slot, int parent_node)
@@ -5273,6 +5279,23 @@ extern "C" void let_note_particle_slot_rearranged(int slot, int parent_node)
     {
         g_let_rearrange_overflow = true;
     }
+}
+
+extern "C" void let_note_particle_slot_dirty_from_father(int slot)
+{
+    if(g_let_rearrange_overflow) {return;}
+    if(!Father || slot < 0 || slot >= All.TreeParticleSlots)
+    {
+        g_let_rearrange_overflow = true;
+        return;
+    }
+    const int pno = Father[slot];
+    if(pno < All.TreeNodeIndexBase || pno >= All.TreeNodeIndexBase + MaxNodes)
+    {
+        g_let_rearrange_overflow = true;
+        return;
+    }
+    let_note_particle_slot_rearranged(slot, pno);
 }
 
 /* Records one parallel decode task takes at a time. */
@@ -5811,9 +5834,63 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     const auto multiple_chunks = [](int count) {return count > 1;};
     const int has_multi_chunk = (std::any_of(sc, sc + NTask, multiple_chunks) ||
                                  std::any_of(rc, rc + NTask, multiple_chunks)) ? 1 : 0;
+
+    /* Pre-allocate lane[1], encode pipeline, and flat bounded LPT schedule scratch BEFORE
+     * the single admission collective so zero heap allocations occur after collective agreement
+     * (eliminates the separate pipe_vote and gather_ok MPI_Allreduce barriers per build). */
+    GpuLetEncodePipeline *encoder = nullptr;
+    struct EncodePipelineGuard {
+        GpuLetEncodePipeline *&p;
+        ~EncodePipelineGuard() { if(p) { gpu_let_encode_pipeline_close(p); p = nullptr; } }
+    } encoder_guard{encoder};
+    int serial_local = 1;
+    int precomp_alloc_ok = 0;
+    const int stride = (n_steps > 1) ? (n_steps - 1) : 0;
+    const int max_lpt_bins = (stride > 0) ? std::min(stride, 64) : 0;
+    std::vector<MPI_Status> recv_statuses;
+    std::vector<int> my_sb, all_sb;
+    std::vector<int> sched_steps, sched_round_off;
+    std::vector<int> lpt_order, lpt_peak, lpt_bin_of, lpt_bin_cnt, lpt_bin_peak, lpt_bin_out, lpt_bin_in;
+    if(!failed && !link_no_room && !device_aliases && n_steps > 1) {
+        const size_t extra_per_rank = 2 * (sizeof(GizmoLetWindowSlice) + sizeof(MPI_Request));
+        if(size_t(NTask) <= 16 * 1024 * 1024 / extra_per_rank) {
+            try {
+                lane[1].reserve(NTask);
+                serial_local = !gpu_let_encode_pipeline_open(&encoder);
+            } catch(const std::bad_alloc &) {
+                serial_local = 1;
+            }
+        }
+        if(!serial_local && !has_multi_chunk && NTask <= 1024 && stride > 0) {
+            try {
+                recv_statuses.resize((size_t)NTask);
+                my_sb.assign((size_t)stride, 0);
+                all_sb.resize((size_t)NTask * (size_t)stride);
+                sched_steps.resize((size_t)stride);
+                sched_round_off.resize((size_t)n_steps + 1);
+                lpt_order.resize((size_t)stride);
+                lpt_peak.resize((size_t)stride);
+                lpt_bin_of.resize((size_t)stride);
+                lpt_bin_cnt.resize((size_t)max_lpt_bins);
+                lpt_bin_peak.resize((size_t)max_lpt_bins);
+                lpt_bin_out.resize((size_t)max_lpt_bins * (size_t)NTask);
+                lpt_bin_in.resize((size_t)max_lpt_bins * (size_t)NTask);
+                for(int s = 1; s < n_steps; ++s) {
+                    const int p = ThisTask ^ s;
+                    if(p < NTask && sc[p] > 0) {my_sb[(size_t)(s - 1)] = chunk_send[so[p]].bytes;}
+                }
+                precomp_alloc_ok = 1;
+            } catch(const std::bad_alloc &) {
+                precomp_alloc_ok = 0;
+            }
+        }
+    }
+    const int can_precompute_local = (!serial_local && !has_multi_chunk && NTask <= 1024
+                                      && n_steps > 1 && precomp_alloc_ok) ? 1 : 0;
     int admission[] = {failed && !link_no_room, link_no_room, -first_end,
-                       first_end < n_steps || has_multi_chunk, has_multi_chunk};
-    MPI_Allreduce(MPI_IN_PLACE, admission, 5, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                       first_end < n_steps || has_multi_chunk, has_multi_chunk,
+                       serial_local, !can_precompute_local};
+    MPI_Allreduce(MPI_IN_PLACE, admission, 7, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(admission[1]) {capacity_refused = true; return LET_PACK_OOM;}
     if(admission[0]) {return LET_UNPACK_INTERNAL;}
 
@@ -5821,6 +5898,27 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     auto failure_status = [&](int code) {
         if(code == install_oom) {capacity_refused = true; return LET_PACK_OOM;}
         return LET_UNPACK_INTERNAL;
+    };
+    auto prepare_steps = [&](Window &win, const int *steps_ptr, int n_s, int step_tag, int end_tag) {
+        win.step = step_tag;
+        win.end = end_tag;
+        win.send.clear(); win.recv.clear();
+        win.out_bytes = win.in_bytes = 0;
+        for(int idx = 0; idx < n_s; ++idx) {
+            const int s = steps_ptr[idx];
+            const int p = ThisTask ^ s;
+            if(p >= NTask) {continue;}
+            auto append = [p](auto &slices, const auto &chunks, int &c, int n, int off, int &bytes) {
+                if(c == n) {return;}
+                const int first = c ? chunks[off + c - 1].end : 0;
+                const auto &chunk = chunks[off + c];
+                slices.push_back({p, first, chunk.end, chunk.bytes, bytes});
+                bytes += chunk.bytes;
+                ++c;
+            };
+            append(win.send, chunk_send, sent[p], sc[p], so[p], win.out_bytes);
+            append(win.recv, chunk_recv, received[p], rc[p], ro[p], win.in_bytes);
+        }
     };
     auto prepare = [&](Window &win, int step, int end) {
         win.step = step;
@@ -5940,72 +6038,125 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
 
     int step = 1, end = -admission[2], status = 0;
     if(step < n_steps && end == step) {return LET_UNPACK_INTERNAL;}
-    GpuLetEncodePipeline *encoder = nullptr;
-    int serial = 1;
-    std::vector<std::pair<int, int>> precomputed_sched;
-    std::vector<MPI_Status> recv_statuses;
-    if(admission[3] && !device_aliases) {
-        const size_t extra_per_rank = 2 * (sizeof(GizmoLetWindowSlice) + sizeof(MPI_Request));
-        if(size_t(NTask) <= 16 * 1024 * 1024 / extra_per_rank) {
-            try {
-                lane[1].reserve(NTask);
-                serial = !gpu_let_encode_pipeline_open(&encoder);
-            } catch(const std::bad_alloc &) {}
+    const int serial = (!admission[3] || device_aliases || admission[5] != 0) ? 1 : 0;
+    const int can_precompute = (!serial && admission[4] == 0 && admission[6] == 0) ? 1 : 0;
+    int precomp_rounds = 0;
+    if(serial) {
+        gpu_let_encode_pipeline_close(encoder);
+        encoder = nullptr;
+    } else if(can_precompute) {
+        /* OTH-03: precompute a deterministic LPT-balanced XOR-matching round schedule
+         * in one MPI_Allgather (zero post-admission heap allocations; every step s in
+         * [1, n_steps-1] is an independent symmetric 1-factor matching p = r ^ s). */
+        const double credit_begin = my_second();
+        MPI_Allgather(my_sb.data(), stride, MPI_INT, all_sb.data(), stride, MPI_INT, MPI_COMM_WORLD);
+        credit_s += timediff(credit_begin, my_second());
+
+        for(int s = 1; s < n_steps; ++s) {
+            int peak = 0;
+            for(int r = 0; r < NTask; ++r) {
+                const int p = r ^ s;
+                if(p >= NTask) {continue;}
+                const int sb = all_sb[(size_t)r * (size_t)stride + (size_t)(s - 1)];
+                const int rb = all_sb[(size_t)p * (size_t)stride + (size_t)(s - 1)];
+                if(sb > peak) {peak = sb;}
+                if(rb > peak) {peak = rb;}
+            }
+            lpt_peak[(size_t)(s - 1)] = peak;
+            lpt_order[(size_t)(s - 1)] = s;
         }
-        /* OTH-03: when every peer has at most 1 chunk and NTask <= 1024, precompute the
-         * exact global XOR window schedule in one small MPI_Allgather (eliminating all
-         * per-round MPI_Allreduce credit_vote barriers and enabling send/install overlap). */
-        int can_precompute = (!serial && !admission[4] && NTask <= 1024 && n_steps > 1) ? 1 : 0;
-        int pipe_vote[2] = {serial, !can_precompute};
-        MPI_Allreduce(MPI_IN_PLACE, pipe_vote, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        serial = pipe_vote[0];
-        can_precompute = (!serial && pipe_vote[1] == 0) ? 1 : 0;
-        if(serial) {
-            gpu_let_encode_pipeline_close(encoder);
-            encoder = nullptr;
-        } else if(can_precompute) {
-            const int stride = n_steps - 1;
-            int gather_ok = 1;
-            std::vector<int> my_sb, all_sb;
-            try {
-                precomputed_sched.reserve((size_t)n_steps);
-                recv_statuses.resize(NTask);
-                my_sb.assign((size_t)stride, 0);
-                all_sb.resize((size_t)NTask * (size_t)stride);
-                for(int s = 1; s < n_steps; ++s) {
-                    const int p = ThisTask ^ s;
-                    if(p < NTask && sc[p] > 0) {my_sb[(size_t)(s - 1)] = chunk_send[so[p]].bytes;}
-                }
-            } catch(const std::bad_alloc &) {
-                precomputed_sched.clear();
-                gather_ok = 0;
-            }
-            MPI_Allreduce(MPI_IN_PLACE, &gather_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-            if(gather_ok) {
-                const double credit_begin = my_second();
-                MPI_Allgather(my_sb.data(), stride, MPI_INT, all_sb.data(), stride, MPI_INT, MPI_COMM_WORLD);
-                credit_s += timediff(credit_begin, my_second());
-                int cur = 1;
-                while(cur < n_steps) {
-                    int global_end = n_steps;
-                    for(int r = 0; r < NTask; ++r) {
-                        int out_b = 0, in_b = 0, e = cur;
-                        for(; e < global_end; ++e) {
-                            const int p = r ^ e;
-                            if(p >= NTask) {continue;}
-                            const int sb = all_sb[(size_t)r * (size_t)stride + (size_t)(e - 1)];
-                            const int rb = all_sb[(size_t)p * (size_t)stride + (size_t)(e - 1)];
-                            if(sb > GIZMO_LET_WINDOW_BYTES - out_b || rb > GIZMO_LET_WINDOW_BYTES - in_b) {break;}
-                            out_b += sb; in_b += rb;
-                        }
-                        if(e < global_end) {global_end = e;}
-                        if(global_end == cur) {break;}
+        std::sort(lpt_order.begin(), lpt_order.end(), [&](int a, int b) {
+            const int pa = lpt_peak[(size_t)(a - 1)], pb = lpt_peak[(size_t)(b - 1)];
+            return (pa != pb) ? (pa > pb) : (a < b);
+        });
+        int n_bins = 0;
+        bool lpt_ok = true;
+        for(int idx = 0; idx < stride; ++idx) {
+            const int s = lpt_order[(size_t)idx];
+            if(lpt_peak[(size_t)(s - 1)] > GIZMO_LET_WINDOW_BYTES) {lpt_ok = false; break;}
+            int best_b = -1;
+            int best_peak = INT_MAX;
+            for(int b = 0; b < n_bins; ++b) {
+                int cand_peak = lpt_bin_peak[(size_t)b];
+                bool fits = true;
+                const size_t boff = (size_t)b * (size_t)NTask;
+                for(int r = 0; r < NTask; ++r) {
+                    const int p = r ^ s;
+                    if(p >= NTask) {continue;}
+                    const int sb = all_sb[(size_t)r * (size_t)stride + (size_t)(s - 1)];
+                    const int rb = all_sb[(size_t)p * (size_t)stride + (size_t)(s - 1)];
+                    if(sb > GIZMO_LET_WINDOW_BYTES - lpt_bin_out[boff + (size_t)r] ||
+                       rb > GIZMO_LET_WINDOW_BYTES - lpt_bin_in[boff + (size_t)r]) {
+                        fits = false;
+                        break;
                     }
-                    if(global_end <= cur) {precomputed_sched.clear(); break;}
-                    precomputed_sched.push_back({cur, global_end});
-                    cur = global_end;
+                    const int no = lpt_bin_out[boff + (size_t)r] + sb;
+                    const int ni = lpt_bin_in[boff + (size_t)r] + rb;
+                    if(no > cand_peak) {cand_peak = no;}
+                    if(ni > cand_peak) {cand_peak = ni;}
+                }
+                if(fits && cand_peak < best_peak) {
+                    best_peak = cand_peak;
+                    best_b = b;
                 }
             }
+            if(best_b < 0) {
+                if(n_bins >= max_lpt_bins) {lpt_ok = false; break;}
+                best_b = n_bins++;
+                const size_t boff = (size_t)best_b * (size_t)NTask;
+                std::fill(lpt_bin_out.begin() + (ptrdiff_t)boff, lpt_bin_out.begin() + (ptrdiff_t)(boff + (size_t)NTask), 0);
+                std::fill(lpt_bin_in.begin() + (ptrdiff_t)boff, lpt_bin_in.begin() + (ptrdiff_t)(boff + (size_t)NTask), 0);
+                lpt_bin_cnt[(size_t)best_b] = 0;
+                lpt_bin_peak[(size_t)best_b] = 0;
+                best_peak = lpt_peak[(size_t)(s - 1)];
+            }
+            const size_t boff = (size_t)best_b * (size_t)NTask;
+            for(int r = 0; r < NTask; ++r) {
+                const int p = r ^ s;
+                if(p >= NTask) {continue;}
+                lpt_bin_out[boff + (size_t)r] += all_sb[(size_t)r * (size_t)stride + (size_t)(s - 1)];
+                lpt_bin_in[boff + (size_t)r]  += all_sb[(size_t)p * (size_t)stride + (size_t)(s - 1)];
+            }
+            lpt_bin_peak[(size_t)best_b] = best_peak;
+            lpt_bin_of[(size_t)(s - 1)] = best_b;
+            lpt_bin_cnt[(size_t)best_b] += 1;
+        }
+        if(lpt_ok && n_bins >= 2) {
+            sched_round_off[0] = 0;
+            for(int b = 0; b < n_bins; ++b) {
+                sched_round_off[(size_t)(b + 1)] = sched_round_off[(size_t)b] + lpt_bin_cnt[(size_t)b];
+                lpt_bin_cnt[(size_t)b] = sched_round_off[(size_t)b];
+            }
+            for(int s = 1; s < n_steps; ++s) {
+                const int b = lpt_bin_of[(size_t)(s - 1)];
+                sched_steps[(size_t)(lpt_bin_cnt[(size_t)b]++)] = s;
+            }
+            precomp_rounds = n_bins;
+        } else {
+            /* Deterministic contiguous-prefix fallback using the same pre-allocated flat buffers. */
+            int cur = 1, r_idx = 0, w_pos = 0;
+            sched_round_off[0] = 0;
+            while(cur < n_steps) {
+                int global_end = n_steps;
+                for(int r = 0; r < NTask; ++r) {
+                    int out_b = 0, in_b = 0, e = cur;
+                    for(; e < global_end; ++e) {
+                        const int p = r ^ e;
+                        if(p >= NTask) {continue;}
+                        const int sb = all_sb[(size_t)r * (size_t)stride + (size_t)(e - 1)];
+                        const int rb = all_sb[(size_t)p * (size_t)stride + (size_t)(e - 1)];
+                        if(sb > GIZMO_LET_WINDOW_BYTES - out_b || rb > GIZMO_LET_WINDOW_BYTES - in_b) {break;}
+                        out_b += sb; in_b += rb;
+                    }
+                    if(e < global_end) {global_end = e;}
+                    if(global_end == cur) {break;}
+                }
+                if(global_end <= cur) {r_idx = 0; break;}
+                for(int s = cur; s < global_end; ++s) {sched_steps[(size_t)(w_pos++)] = s;}
+                sched_round_off[(size_t)(++r_idx)] = w_pos;
+                cur = global_end;
+            }
+            precomp_rounds = r_idx;
         }
     }
     if(serial) {
@@ -6035,7 +6186,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         }
         if(gizmo_controlled_stop_local_reason()) {status = install_internal;}
         MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    } else if(precomputed_sched.size() >= 2) {
+    } else if(precomp_rounds >= 2) {
         /* Each peer occurs once in this schedule. Independent windows can
          * post sends and install in readiness order into fixed foreign slots. */
         enum class SendState {Queued, Encoding, Posted, Done};
@@ -6048,14 +6199,15 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         GpuLetInstallPipeline *installer = nullptr;
         int encoding = -1, installing = -1;
         int next_round = 0;
-        const int n_rounds = (int) precomputed_sched.size();
+        const int n_rounds = precomp_rounds;
         double encode_s = 0, install_begin = 0;
 
         auto refill = [&](int w) {
             if(next_round == n_rounds) {return;}
             auto &p = progress[w];
-            const auto &span = precomputed_sched[next_round];
-            prepare(lane[w], span.first, span.second);
+            const int r_lo = sched_round_off[(size_t)next_round];
+            const int r_hi = sched_round_off[(size_t)(next_round + 1)];
+            prepare_steps(lane[w], sched_steps.data() + r_lo, r_hi - r_lo, r_lo, r_hi);
             p = {};
             p.round = next_round++;
             p.recv_begin = my_second();
@@ -6481,38 +6633,17 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
      * retryable case and only this one: force_treebuild raises the ceiling and rebuilds, which
      * genuinely fixes it.  It is a rank-local question whose answer is reduced before any rank
      * returns, since a rank that left on its own would strand the others in a later collective. */
+    static std::vector<int> s_slot_prefix;
+    int slot_alloc_ok = 1;
+    try {s_slot_prefix.resize((size_t) NTask);} catch(const std::bad_alloc &) {slot_alloc_ok = 0;}
     const int direct_device_only = (direct && gpu_gravity_tree_host_aos_stale()
                                     && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent()) ? 1 : 0;
     long long foreign_needed = (long long) Numforeignnodes + total_recv;
     if(foreign_needed_out) *foreign_needed_out = foreign_needed;
-    long long foreign_vote_local[3] = {
-        (foreign_needed > (long long) MaxForeignNodes) ? 1 : 0,
-        force_tree_foreign_needs_physical_grow_mode(foreign_needed, direct_device_only),
-        foreign_needed
-    };
-    long long foreign_vote_any[3] = {0, 0, 0};
-    MPI_Allreduce(foreign_vote_local, foreign_vote_any, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-    if(foreign_vote_any[0])
+    const long long needs_grow_local = force_tree_foreign_needs_physical_grow_mode(foreign_needed, direct_device_only);
+    int pre_sidecar_bad = 0;
+    if(direct && needs_grow_local == 0 && foreign_needed > 0 && AllocatedForeignNodes > 0)
     {
-        return LET_OVERFLOW_RETRYABLE;
-    }
-
-    /* Second, is the memory there?  Every rank asks -- one importing nothing asks for nothing --
-     * and the answers are reduced, because what follows is collective and because a rank whose
-     * tree cannot hold the import must not begin installing into it.  Unlike the ceiling this is
-     * not retryable: the ceiling can be raised, node memory cannot, so it joins the hard-failure
-     * statuses the caller already drains. */
-    /* force_tree_grow_foreign_storage reserves geometric + patch headroom when it fits,
-     * proactively piggybacks tight ranks when foreign_vote_any[1] is set (0 extra barriers),
-     * and falls back silently to exact foreign_needed under memory pressure. */
-    const double grow_begin = my_second();
-    force_tree_set_sync_grow_hint(foreign_vote_any[2]);
-    force_tree_set_device_only_foreign_grow(direct_device_only);
-    int grow_failed_local = (force_tree_grow_foreign_storage(foreign_needed, foreign_vote_any[1] != 0) != 0) ? 1 : 0;
-    if(!grow_failed_local && foreign_needed > 0 && AllocatedForeignNodes > 0)
-    {
-        /* Every foreign slot with storage must have its leaf identity on both sides before anything is installed: the
-           install and its mirror copy skip a missing sidecar silently, and the device walk then reads garbage tags. */
         const struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
         const int host_ok = direct_device_only
                             || (Nodes_base && ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft
@@ -6527,69 +6658,34 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                    host_ok ? "the GPU node mirror lacks room for them" : "the host lacks their foreign-leaf sidecar", host_ok,
                    mirror ? mirror->foreign_leaf_cap : -1, gpu_gravity_tree_capacity(), MaxNodes + AllocatedForeignNodes);
             fflush(stdout);
-            grow_failed_local = 1;
+            pre_sidecar_bad = 1;
         }
     }
-#ifdef LET_FOREIGN_LEAF_IDS
-    if(!grow_failed_local && let_foreign_leaf_id_reserve(AllocatedForeignNodes) != 0)
+    long long foreign_vote_local[5] = {
+        (foreign_needed > (long long) MaxForeignNodes) ? 1 : 0,
+        needs_grow_local,
+        foreign_needed,
+        slot_alloc_ok ? 0 : 1,
+        pre_sidecar_bad ? 1 : 0
+    };
+    long long foreign_vote_any[5] = {0, 0, 0, 0, 0};
+    MPI_Allreduce(foreign_vote_local, foreign_vote_any, 5, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    if(foreign_vote_any[0])
     {
-        if((long long) AllocatedForeignNodes == foreign_needed
-           || let_foreign_leaf_id_reserve((int) foreign_needed) != 0)
-        {
-            printf("LET install: rank %d could not allocate the foreign-leaf ID sidecar for %lld slots. Stopping.\n",
-                   ThisTask, foreign_needed);
-            fflush(stdout);
-            grow_failed_local = 1;
-        }
+        return LET_OVERFLOW_RETRYABLE;
     }
-#endif
-    /* Where a sender's nodes land is a prefix sum over the receive counts, so each sender's slots
-     * follow from the counts alone rather than from how many senders have been installed already.
-     * Senders can therefore arrive in any order -- including the round order below -- and every
-     * foreign node still occupies the same slot, which keeps the walk order, and so the order the
-     * gravity sum is accumulated in, exactly as it is without rounds. */
-    static std::vector<int> s_slot_prefix;
-    int slot_alloc_ok = 1;
-    if(!grow_failed_local)
-    {
-        try {s_slot_prefix.resize((size_t) NTask);} catch(const std::bad_alloc &) {slot_alloc_ok = 0;}
-    }
-    /* The flattened buffers live in the Base arena, a fixed reservation this exchange cannot grow,
-     * so on a large run the whole exchange does not fit at once and has to go out in rounds.
-     *
-     * Rounds are groups of consecutive steps of the exchange pattern already used elsewhere in the
-     * code (pm_periodic, pm_nonperiodic): at step g a rank trades with the rank whose index differs
-     * from its own in exactly the bits of g.  Two properties make that the right pattern here.  It
-     * is SYMMETRIC -- at each step a rank sends to and receives from the SAME partner -- so a round's
-     * receive volume is as predictable to a rank as its send volume, from counts it already has; a
-     * rank can therefore size a round against BOTH sides before anything is exchanged.  And it pairs
-     * every two ranks exactly once, so walking every step ships everything.
-     *
-     * A round covers a range of steps that is the SAME on every rank.  How many steps fit differs
-     * per rank and differs with position in the walk, so the count is reduced to the smallest any
-     * rank can take, each round, and every rank then takes that many.  Partners with nothing to
-     * trade contribute zero counts and no copy, but must NOT be stepped over: skipping a step on one
-     * rank and not on another would leave the two disagreeing about which partners a round covers.
-     *
-     * With room the whole walk is one round, which is one exchange over every partner -- what this
-     * did before rounds existed.  Under pressure the rounds shorten, in the limit to a single pair,
-     * whose cost is one partner's traffic no matter how large the run's total. */
+
+    const double grow_begin = my_second();
+    int p2p_meta_ok_local = 1;
+    int pre_payload_p2p_bad = 0;
     const size_t unit_sz = LET_WIRE_UNIT_BYTES;   /* the encoded streams travel in whole units */
     const size_t hdr_sz  = sizeof(struct LETSubtreeHeader);
-
     int pattern_bits = 0;
     while((1 << pattern_bits) < NTask) pattern_bits++;
     const int n_steps = (1 << pattern_bits);   /* steps 1..n_steps-1 cover every pair once */
-
-    /* Spend at most half of what is free on one round, so the round buffers cannot crowd out the
-     * scratch the install path still needs while they are held -- and no more units than an int offset
-     * can count in either direction. */
     long long round_budget = (long long) FreeBytes / 2;
     if(round_budget > (long long) INT_MAX * (long long) unit_sz) round_budget = (long long) INT_MAX * (long long) unit_sz;
     if(round_budget < 1) round_budget = 1;
-
-    /* Bytes this rank allocates for one step: full 4-buffer fallback vs 2-buffer direct P2P
-     * (direct P2P sends directly from per-rank buffers without flat_send or flat_hdr_send). */
     auto step_bytes_fb = [&](int step) -> long long {
         int peer = ThisTask ^ step;
         if(peer >= NTask || peer == ThisTask) return 0;
@@ -6604,64 +6700,107 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         return (long long) recv_units_int[peer] * (long long) unit_sz
              + (long long) recv_hdr_counts[peer] * (long long) hdr_sz;
     };
-
-    /* Validate direct-P2P metadata before computing admissible prefixes. */
-    int p2p_meta_ok_local = !grow_failed_local && slot_alloc_ok;
-    for(int s = 1; !direct && s < n_steps && p2p_meta_ok_local; s++)
-    {
-        const int peer = ThisTask ^ s;
-        if(peer >= NTask || peer == ThisTask) continue;
-        if(recv_units_int[peer] > 0)
-        {
-            const uint64_t rstream = (uint64_t) recv_units_int[peer] * (uint64_t) unit_sz;
-            const uint64_t rk = (recv_counts_int[peer] > 0) ? (uint64_t) recv_counts_int[peer] : 0ULL;
-            if(rk == 0 || rk > rstream) {p2p_meta_ok_local = 0; break;}
-        }
-        if(send_units_int[peer] > 0)
-        {
-            const uint64_t sstream = (uint64_t) send_units_int[peer] * (uint64_t) unit_sz;
-            const uint64_t sk = (send_count_per_rank[peer] > 0) ? (uint64_t) send_count_per_rank[peer] : 0ULL;
-            if(sk == 0 || sk > sstream || !send_buf_per_rank[peer]) {p2p_meta_ok_local = 0; break;}
-            if(send_kinds_per_rank && send_kinds_per_rank[peer])
-            {
-                if(!send_payload_bytes_per_rank || send_payload_bytes_per_rank[peer] != (size_t)(sstream - sk))
-                    {p2p_meta_ok_local = 0; break;}
-            }
-        }
-        if(send_hdr_counts[peer] > 0 && !send_hdr_per_rank[peer]) {p2p_meta_ok_local = 0; break;}
-    }
-    /* Allocate offsets for both exchanges (in stream units for the encoded streams and in headers
-     * for the headers, NOT bytes), then flat_send / flat_recv for both data streams. All
-     * temporaries are freed in strict reverse order at the end of this function.
-     *
-     * Element units (instead of MPI_BYTE) are required for scaling: MPI_Alltoallv's count/displ
-     * arguments are int*, so byte-based counts overflow once a round's payload exceeds 2.1 GB
-     * (fire_m11i at 12.4M particles on 2 ranks already passed that).  Counting in LET_WIRE_UNIT_BYTES
-     * units moves the limit to ~137 GB per round and direction, and the round budget above keeps
-     * every round inside it. */
     static std::vector<int> s_send_offsets, s_recv_offsets, s_send_hdr_offsets, s_recv_hdr_offsets;
     static std::vector<int> s_round_send_units, s_round_recv_units, s_round_send_hdr_counts;
     static std::vector<int> s_round_recv_hdr_counts, s_round_recv_records;
-    int off_alloc_ok = 1;
-    if(!direct && !grow_failed_local && slot_alloc_ok) try
+#ifndef LET_FOREIGN_LEAF_IDS
+    const bool steady_direct_no_grow = (direct && foreign_vote_any[1] == 0);
+#else
+    const bool steady_direct_no_grow = false;
+#endif
+    if(steady_direct_no_grow)
     {
-        s_send_offsets.resize((size_t) NTask); s_recv_offsets.resize((size_t) NTask);
-        s_send_hdr_offsets.resize((size_t) NTask); s_recv_hdr_offsets.resize((size_t) NTask);
-        s_round_send_units.resize((size_t) NTask); s_round_recv_units.resize((size_t) NTask);
-        s_round_send_hdr_counts.resize((size_t) NTask); s_round_recv_hdr_counts.resize((size_t) NTask);
-        s_round_recv_records.resize((size_t) NTask);
+        g_let_grow_s = timediff(grow_begin, my_second());
+        g_let_pregrow_s += g_let_grow_s;
+        if(foreign_vote_any[4]) {return LET_FOREIGN_STORAGE_SHORT;}
+        if(foreign_vote_any[3]) {return LET_PACK_OOM;}
     }
-    catch(const std::bad_alloc &)
+    else
     {
-        off_alloc_ok = 0;
+        /* force_tree_grow_foreign_storage reserves geometric + patch headroom when it fits,
+         * proactively piggybacks tight ranks when foreign_vote_any[1] is set (0 extra barriers),
+         * and falls back silently to exact foreign_needed under memory pressure. */
+        force_tree_set_sync_grow_hint(foreign_vote_any[2]);
+        force_tree_set_device_only_foreign_grow(direct_device_only);
+        int grow_failed_local = (force_tree_grow_foreign_storage(foreign_needed, foreign_vote_any[1] != 0) != 0) ? 1 : 0;
+        if(!grow_failed_local && foreign_needed > 0 && AllocatedForeignNodes > 0)
+        {
+            const struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
+            const int host_ok = direct_device_only
+                                || (Nodes_base && ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft
+                                    && force_tree_host_foreign_slots() >= AllocatedForeignNodes);
+            const int mirror_ok = (!mirror || !mirror->center)
+                                  || (mirror->foreign_leaf_tag && mirror->foreign_leaf_cap >= AllocatedForeignNodes
+                                      && gpu_gravity_tree_capacity() >= MaxNodes + AllocatedForeignNodes);
+            if(!host_ok || !mirror_ok)
+            {
+                printf("LET install: rank %d has %d foreign slots of storage but %s "
+                       "(host sidecar %d, mirror sidecar %d, mirror nodes %d of %d needed). Stopping.\n", ThisTask, AllocatedForeignNodes,
+                       host_ok ? "the GPU node mirror lacks room for them" : "the host lacks their foreign-leaf sidecar", host_ok,
+                       mirror ? mirror->foreign_leaf_cap : -1, gpu_gravity_tree_capacity(), MaxNodes + AllocatedForeignNodes);
+                fflush(stdout);
+                grow_failed_local = 1;
+            }
+        }
+#ifdef LET_FOREIGN_LEAF_IDS
+        if(!grow_failed_local && let_foreign_leaf_id_reserve(AllocatedForeignNodes) != 0)
+        {
+            if((long long) AllocatedForeignNodes == foreign_needed
+               || let_foreign_leaf_id_reserve((int) foreign_needed) != 0)
+            {
+                printf("LET install: rank %d could not allocate the foreign-leaf ID sidecar for %lld slots. Stopping.\n",
+                       ThisTask, foreign_needed);
+                fflush(stdout);
+                grow_failed_local = 1;
+            }
+        }
+#endif
+        p2p_meta_ok_local = !grow_failed_local && slot_alloc_ok;
+        for(int s = 1; !direct && s < n_steps && p2p_meta_ok_local; s++)
+        {
+            const int peer = ThisTask ^ s;
+            if(peer >= NTask || peer == ThisTask) continue;
+            if(recv_units_int[peer] > 0)
+            {
+                const uint64_t rstream = (uint64_t) recv_units_int[peer] * (uint64_t) unit_sz;
+                const uint64_t rk = (recv_counts_int[peer] > 0) ? (uint64_t) recv_counts_int[peer] : 0ULL;
+                if(rk == 0 || rk > rstream) {p2p_meta_ok_local = 0; break;}
+            }
+            if(send_units_int[peer] > 0)
+            {
+                const uint64_t sstream = (uint64_t) send_units_int[peer] * (uint64_t) unit_sz;
+                const uint64_t sk = (send_count_per_rank[peer] > 0) ? (uint64_t) send_count_per_rank[peer] : 0ULL;
+                if(sk == 0 || sk > sstream || !send_buf_per_rank[peer]) {p2p_meta_ok_local = 0; break;}
+                if(send_kinds_per_rank && send_kinds_per_rank[peer])
+                {
+                    if(!send_payload_bytes_per_rank || send_payload_bytes_per_rank[peer] != (size_t)(sstream - sk))
+                        {p2p_meta_ok_local = 0; break;}
+                }
+            }
+            if(send_hdr_counts[peer] > 0 && !send_hdr_per_rank[peer]) {p2p_meta_ok_local = 0; break;}
+        }
+        int off_alloc_ok = 1;
+        if(!direct && !grow_failed_local && slot_alloc_ok) try
+        {
+            s_send_offsets.resize((size_t) NTask); s_recv_offsets.resize((size_t) NTask);
+            s_send_hdr_offsets.resize((size_t) NTask); s_recv_hdr_offsets.resize((size_t) NTask);
+            s_round_send_units.resize((size_t) NTask); s_round_recv_units.resize((size_t) NTask);
+            s_round_send_hdr_counts.resize((size_t) NTask); s_round_recv_hdr_counts.resize((size_t) NTask);
+            s_round_recv_records.resize((size_t) NTask);
+        }
+        catch(const std::bad_alloc &)
+        {
+            off_alloc_ok = 0;
+        }
+        int pre_payload[] = {grow_failed_local, !slot_alloc_ok, !p2p_meta_ok_local, !off_alloc_ok};
+        MPI_Allreduce(MPI_IN_PLACE, pre_payload, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        pre_payload_p2p_bad = pre_payload[2];
+        g_let_grow_s = timediff(grow_begin, my_second());
+        if(direct) {g_let_pregrow_s += g_let_grow_s;}
+        if(pre_payload[0]) {return LET_FOREIGN_STORAGE_SHORT;}
+        OTH_B0_SAVED(pre_payload[1] ? 1 : 3);
+        if(pre_payload[1] || pre_payload[3]) {return LET_PACK_OOM;}
     }
-    int pre_payload[] = {grow_failed_local, !slot_alloc_ok, !p2p_meta_ok_local, !off_alloc_ok};
-    MPI_Allreduce(MPI_IN_PLACE, pre_payload, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    g_let_grow_s = timediff(grow_begin, my_second());
-    if(direct) {g_let_pregrow_s += g_let_grow_s;}
-    if(pre_payload[0]) {return LET_FOREIGN_STORAGE_SHORT;}
-    OTH_B0_SAVED(pre_payload[1] ? 1 : 3);
-    if(pre_payload[1] || pre_payload[3]) {return LET_PACK_OOM;}
     int *slot_prefix = s_slot_prefix.data();
     {
         int acc = Numforeignnodes;
@@ -6695,7 +6834,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                                    s_send_chunk_counts.data(), s_recv_chunk_counts.data(), s_send_chunks.data(),
                                    device_aliases);
     }
-    const bool p2p_meta_ok_all = (pre_payload[2] == 0);
+    const bool p2p_meta_ok_all = (pre_payload_p2p_bad == 0);
 
     /* The heaviest single pair, over the WHOLE walk rather than however far the rounds got.  It is
      * the floor on how short a round can be made, so it is what says whether pairing can still keep
@@ -9174,6 +9313,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         else {g_let_rearranged_parents.clear();}
     }
     g_let_rearrange_overflow = false;
+    g_let_moments_refreshed_since_export = false;
 
     /* Reset foreign count -- fresh LET each tree-build cycle */
     Numforeignnodes = 0;
@@ -10333,15 +10473,25 @@ static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableVi
 
 static int let_patch_emit_internal_child_from_record(int c, const struct NODE &nd, const struct extNODE &ex,
                                                      const struct DriftKickTableView &tables,
-                                                     std::vector<struct LETNodeWire> &out)
+                                                     std::vector<struct LETNodeWire> &out,
+                                                     unsigned int *decline_mask_out = nullptr)
 {
     if(c < All.TreeNodeIndexBase || c >= All.TreeNodeIndexBase + MaxNodes) {return 0;}
     if(!(nd.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
     {
-        if(g_let_rearrange_overflow || g_let_rearranged_parents.count(c) != 0) {return 0;}
+        if(g_let_rearrange_overflow || g_let_moments_refreshed_since_export || g_let_rearranged_parents.count(c) != 0)
+        {
+            if(decline_mask_out) {*decline_mask_out |= (1u << 5);}
+            return 0;
+        }
         const int p = nd.u.d.nextnode;
         if(p >= 0 && p < All.TreeParticleSlots && p != nd.u.d.sibling && Father[p] == c)
         {
+            if(g_let_rearranged_slots.count(p) != 0)
+            {
+                if(decline_mask_out) {*decline_mask_out |= (1u << 5);}
+                return 0;
+            }
             return let_patch_emit_particle_wire(p, tables, out);
         }
         return 0;
@@ -10378,10 +10528,12 @@ static int let_patch_emit_internal_child_from_record(int c, const struct NODE &n
     return 1;
 }
 
-static int let_patch_emit_internal_child(int c, const struct DriftKickTableView &tables, std::vector<struct LETNodeWire> &out)
+static int let_patch_emit_internal_child(int c, const struct DriftKickTableView &tables,
+                                         std::vector<struct LETNodeWire> &out,
+                                         unsigned int *decline_mask_out = nullptr)
 {
     if(c < All.TreeNodeIndexBase || c >= All.TreeNodeIndexBase + MaxNodes) {return 0;}
-    return let_patch_emit_internal_child_from_record(c, Nodes[c], Extnodes[c], tables, out);
+    return let_patch_emit_internal_child_from_record(c, Nodes[c], Extnodes[c], tables, out, decline_mask_out);
 }
 
 static bool let_require_host_aos_scoped(const char *operation, bool need_local)
@@ -10653,6 +10805,10 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
             for(int q = 0; q < req_rtot && sender_ok; q++)
             {
                 const struct LETPatchRequest &req = req_rbuf[(size_t) q];
+                if(g_let_moments_refreshed_since_export)
+                {
+                    sender_ok = 0; decline_mask |= (1u << 5); break;
+                }
                 int pno = -1;
                 if(!req.is_topleaf && req.remote_id < 0)
                 {
@@ -10730,6 +10886,10 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
         {
             for(int q = 0; q < req_rcnt[(size_t) r] && sender_ok; q++)
             {
+                if(g_let_moments_refreshed_since_export)
+                {
+                    sender_ok = 0; decline_mask |= (1u << 5); break;
+                }
                 const struct LETPatchRequest &req = req_rbuf[(size_t)(req_rdis[(size_t) r] + q)];
                 auto &wvec = reply_wires[(size_t) r];
                 const int base_off = (int) wvec.size();
@@ -10839,15 +10999,20 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                                     }
                                     cit = soa_children.emplace(child, std::make_pair(tmp_nd, tmp_ex)).first;
                                 }
-                                if(!let_patch_emit_internal_child_from_record(child, cit->second.first, cit->second.second, patch_tables, sub))
+                                unsigned int child_mask = 0;
+                                if(!let_patch_emit_internal_child_from_record(child, cit->second.first, cit->second.second, patch_tables, sub, &child_mask))
                                 {
-                                    sender_ok = 0; decline_mask |= (1u << 6); break;
+                                    sender_ok = 0; decline_mask |= (child_mask ? child_mask : (1u << 6)); break;
                                 }
                                 child = cit->second.first.u.d.sibling;
                             }
                             else
                             {
-                                if(!let_patch_emit_internal_child(child, patch_tables, sub)) {sender_ok = 0; decline_mask |= (1u << 6); break;}
+                                unsigned int child_mask = 0;
+                                if(!let_patch_emit_internal_child(child, patch_tables, sub, &child_mask))
+                                {
+                                    sender_ok = 0; decline_mask |= (child_mask ? child_mask : (1u << 6)); break;
+                                }
                                 child = Nodes[child].u.d.sibling;
                             }
                         }

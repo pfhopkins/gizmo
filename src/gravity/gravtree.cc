@@ -578,6 +578,7 @@ void gravity_tree(void)
             gpu_gravtree_flush_pending_fence("grav_softening_moments");
             cpu_charge(CPU_MISC, measure_time());
             force_refresh_node_moments();
+            let_note_moments_refreshed();
             gizmo_exit_bad_stop_if_requested("gravtree:after_refresh_moments"); /* drain refresh bad-stop before any gravity walk */
             cpu_charge(CPU_TREEBUILD, measure_time());
             TreeMomentsStaleFlag = 0;

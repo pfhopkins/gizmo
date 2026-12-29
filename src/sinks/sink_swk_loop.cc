@@ -40,6 +40,7 @@
 #include "../core/proto.h"
 #include "../mesh/kernel.h"               /* MUST precede sink_swk_loop.h */
 #include "../mesh/ghost_writeback.h"
+#include "../gravity/let_data.h"
 #include "sink_swk_loop.h"
 
 #ifdef SINK_PARTICLES
@@ -466,6 +467,7 @@ static void apply_fn(void *vctx, const void *in_delta)
     int idx = d->home_index;
     P[idx].Mass += d->dMass;
     if(P[idx].Mass < 0 || P[idx].Mass != P[idx].Mass) P[idx].Mass = 0;
+    if(d->dMass != 0) {let_note_particle_slot_dirty_from_father(idx);}
     for(int k = 0; k < 3; k++) {
         P[idx].Vel[k] += d->dVel[k];
         P[idx].dp[k]  += d->ddp[k];

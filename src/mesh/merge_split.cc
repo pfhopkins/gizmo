@@ -1336,6 +1336,8 @@ int merge_particles_ij(int i, int j, double target_share)
         /* finally zero out the particle mass so it will be deleted */
         P[i].Mass = 0;
         P[j].Mass = mtot;
+        let_note_particle_slot_dirty_from_father(i);
+        let_note_particle_slot_dirty_from_father(j);
         /* (no CellP writes here: this branch is explicitly non-gas; CellP[] is sized All.MaxPartGas and indexing it for non-gas slots is OOB) */
         /* momentum shift for passing to tree (so we know how to move it) */
         P[i].dp += P[i].Vel * P[i].Mass - p_old_i;
@@ -1871,6 +1873,8 @@ int merge_particles_ij(int i, int j, double target_share)
 #endif
     P[i].Mass = 0; CellP[i].Mass = P[i].Mass;
     P[j].Mass = mtot; CellP[j].Mass = P[j].Mass;
+    let_note_particle_slot_dirty_from_father(i);
+    let_note_particle_slot_dirty_from_father(j);
     /* momentum shift for passing to tree (so we know how to move it) */
     P[i].dp += P[i].Vel * P[i].Mass - p_old_i;
     P[j].dp += P[j].Vel * P[j].Mass - p_old_j;
@@ -2012,9 +2016,14 @@ struct TreeRearrangeBatch {
             if(failed) {return;}
         }
         source_reach_map_clear_slot(r);
-        /* Removals can follow cross-bucket mass transfer (merges / sink accretion), so decline
-         * globally to preserve exact gravitating-mass conservation on receivers. */
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        /* MFV continuously exchanges mass across all gas cells via dMass; stay fail-closed globally. */
         let_note_particle_slots_rearranged();
+#else
+        /* Scope removal invalidation to this slot & parent; all discrete mass-transfer recipients
+         * (merges, sink swallowing/accretion, wind spawning) also mark their own slot & parent dirty. */
+        let_note_particle_slot_dirty_from_father(r);
+#endif
         const int ir = ensure_slot(r);
         const int repl = slots[ir].next_cur;
         const int n = (int) slots.size();

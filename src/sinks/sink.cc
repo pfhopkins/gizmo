@@ -11,6 +11,7 @@
 #include "../mesh/gpu_neighbor_list.h"   /* gizmo_mark_position_dirty_indices */
 #include "../mesh/kernel.h"
 #include "../gravity/gravtree_force_kernel.h"   /* shared angleweight SSOT (grav_sink_fb_angleweight) */
+#include "../gravity/let_data.h"                 /* let_note_particle_slot_dirty_from_father */
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
 #include "../system/gpu_particles_arena.h"   /* note_module_scan */
@@ -930,6 +931,7 @@ void sink_final_operations(void)
             P[n].B += SinkTempInfo[i].accreted_B;
 #endif
             P[n].Mass += SinkTempInfo[i].accreted_Mass; if(P[n].Type==0) {CellP[n].Mass = P[n].Mass;}
+            if(SinkTempInfo[i].accreted_Mass != 0) {let_note_particle_slot_dirty_from_father(n);}
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
             P[n].Sink_AccretionDeficit += SinkTempInfo[i].Sink_AccretionDeficit;
 #endif

@@ -165,7 +165,7 @@ void force_finish_kick_nodes(const struct DomainKickPacked *rec_loc = nullptr, b
 constexpr int FORCE_UPDATE_DEVICE_DEFAULT = 8192;
 int force_update_tree_wave65a_storage(void);
 bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous = nullptr);
-void gpu_force_update_diag(bool on_gpu, bool legacy_gpu, bool host_lazy_refusal);
+void gpu_force_update_diag(bool on_gpu, bool legacy_gpu, bool host_lazy_refusal, bool empty_local = false);
 
 #ifdef __cplusplus
 extern "C" {

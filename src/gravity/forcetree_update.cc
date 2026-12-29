@@ -442,7 +442,7 @@ void force_update_tree(void)
         PRINT_STATUS(" ..Tree has been updated dynamically");
     }
     mode_b_tree_note_bound_change();
-    gpu_force_update_diag(on_gpu, !wave65a && on_gpu, device_candidate && host_lazy && n_kicks > 0);
+    gpu_force_update_diag(on_gpu, !wave65a && on_gpu, device_candidate && host_lazy && n_kicks > 0, n_kicks == 0);
 }
 
 
