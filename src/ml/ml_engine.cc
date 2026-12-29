@@ -5063,8 +5063,8 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     /* Budget-filtered candidate selection with phase-adaptive self-regulating quantum cap:
      * starts conservatively at 0.10 / 0.20 ms until >= 8 measured windows prove sustained idle
      * duration (p10) on CPU/MPI wait phases, and halves immediately on any measured overrun. */
-    constexpr double ML_ENGINE_TARGET_QUANTUM_MS   = 0.10;
-    constexpr double ML_ENGINE_HARD_QUANTUM_CAP_MS = 0.20;
+    constexpr double ML_ENGINE_TARGET_QUANTUM_MS   = 0.25;
+    constexpr double ML_ENGINE_HARD_QUANTUM_CAP_MS = 0.50;
     const bool check_budget = (!ignore_budget && !is_explicit);
     const bool phase_valid  = (phase_id >= 0 && phase_id < ML_IDLE_N_PHASES);
     const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 6);

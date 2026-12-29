@@ -3525,6 +3525,7 @@ static CfSpatialGrid g_cf_spatial_grid;
 struct CfDevShellStat {
     int     n_act;
     int     n_inact;
+    int     n_inact_gas;
     int     n_gas;
     int     n_inact_inf;
     int     min_in;
@@ -3610,7 +3611,7 @@ struct CfGpuDiscScratch {
         if(!d_sh)       {d_sh       = (CfDevShellStat *)gizmo_gpu_alloc_device((size_t)N_RCAND_MAX * sizeof(CfDevShellStat), "ml_cf_gdisc_sh");}
         if(!d_rcands)   {d_rcands   = (double *)        gizmo_gpu_alloc_device((size_t)N_RCAND_MAX * sizeof(double),         "ml_cf_gdisc_rc");}
         if(!d_cand_idx) {d_cand_idx = (int *)           gizmo_gpu_alloc_device((size_t)CAND_IDX_CAP * sizeof(int),           "ml_cf_gdisc_ci");}
-        if(!d_cand_cnt) {d_cand_cnt = (int *)           gizmo_gpu_alloc_device(2u * sizeof(int),                             "ml_cf_gdisc_cc");}
+        if(!d_cand_cnt) {d_cand_cnt = (int *)           gizmo_gpu_alloc_device(3u * sizeof(int),                             "ml_cf_gdisc_cc");}
         if(!d_sh || !d_rcands || !d_cand_idx || !d_cand_cnt) {return false;}
 
         std::vector<int> h_act_idx, h_act_bin, h_inf_idx;
@@ -4917,7 +4918,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         constexpr int N_RCAND = 16;
         const double r_min_cand = std::min(r_max_allowed, std::max(r_min_floor, 2.0 * r_seed_scale));
         double r_cands[N_RCAND];
-        int loc_s_act[N_RCAND], loc_s_inact[N_RCAND], loc_s_gas[N_RCAND], loc_s_inact_inf[N_RCAND];
+        int loc_s_act[N_RCAND], loc_s_inact[N_RCAND], loc_s_inact_gas[N_RCAND], loc_s_gas[N_RCAND], loc_s_inact_inf[N_RCAND];
         int loc_s_min_in[N_RCAND], loc_s_min_col[N_RCAND], loc_s_min_inact_b[N_RCAND];
         int64_t loc_s_min_inact_ti[N_RCAND];
         double loc_s_hcol[N_RCAND];
@@ -4933,7 +4934,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             const Kokkos::DefaultExecutionSpace ex{};
             CfDevShellStat h_sh[N_RCAND];
             for(int s = 0; s < N_RCAND; s++) {
-                h_sh[s].n_act = 0; h_sh[s].n_inact = 0; h_sh[s].n_gas = 0; h_sh[s].n_inact_inf = 0;
+                h_sh[s].n_act = 0; h_sh[s].n_inact = 0; h_sh[s].n_inact_gas = 0; h_sh[s].n_gas = 0; h_sh[s].n_inact_inf = 0;
                 h_sh[s].min_in = TIMEBINS; h_sh[s].min_col = TIMEBINS; h_sh[s].min_inact_b = TIMEBINS;
                 h_sh[s].min_inact_ti = (int64_t)TIMEBASE;
                 h_sh[s].hcol = 0.0;
@@ -4989,6 +4990,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                 if(b < d_sh[s].min_in) {Kokkos::atomic_min(&d_sh[s].min_in, b);}
                             } else {
                                 Kokkos::atomic_add(&d_sh[s].n_inact, 1);
+                                if(kp[i].Type == 0) {Kokkos::atomic_add(&d_sh[s].n_inact_gas, 1);}
                                 if(is_inf) {Kokkos::atomic_add(&d_sh[s].n_inact_inf, 1);}
                                 if(b < d_sh[s].min_inact_b) {Kokkos::atomic_min(&d_sh[s].min_inact_b, b);}
                                 if(ti_next_i < d_sh[s].min_inact_ti) {CfSpatialGrid::atomic_min_i64(&d_sh[s].min_inact_ti, ti_next_i);}
@@ -5008,6 +5010,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             for(int s = 0; s < N_RCAND; s++) {
                 loc_s_act[s]          = h_sh[s].n_act;
                 loc_s_inact[s]        = h_sh[s].n_inact;
+                loc_s_inact_gas[s]    = h_sh[s].n_inact_gas;
                 loc_s_gas[s]          = h_sh[s].n_gas;
                 loc_s_inact_inf[s]    = h_sh[s].n_inact_inf;
                 loc_s_min_in[s]       = h_sh[s].min_in;
@@ -5022,7 +5025,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             for(int s = 0; s < N_RCAND; s++) {
                 const double frac = (double)s / (double)(N_RCAND - 1);
                 r_cands[s] = r_min_cand * std::pow(std::max(1.0, r_max_allowed / r_min_cand), frac);
-                loc_s_act[s] = 0; loc_s_inact[s] = 0; loc_s_gas[s] = 0; loc_s_inact_inf[s] = 0;
+                loc_s_act[s] = 0; loc_s_inact[s] = 0; loc_s_inact_gas[s] = 0; loc_s_gas[s] = 0; loc_s_inact_inf[s] = 0;
                 loc_s_min_in[s] = TIMEBINS; loc_s_min_col[s] = TIMEBINS; loc_s_min_inact_b[s] = TIMEBINS;
                 loc_s_min_inact_ti[s] = (int64_t)TIMEBASE;
                 loc_s_hcol[s] = 0.0;
@@ -5050,6 +5053,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                             if(b < loc_s_min_in[s]) {loc_s_min_in[s] = b;}
                         } else {
                             loc_s_inact[s]++;
+                            if(P[i].Type == 0) {loc_s_inact_gas[s]++;}
                             if(is_inf) {loc_s_inact_inf[s]++;}
                             if(b < loc_s_min_inact_b[s]) {loc_s_min_inact_b[s] = b;}
                             if(ti_next_i < loc_s_min_inact_ti[s]) {loc_s_min_inact_ti[s] = ti_next_i;}
@@ -5071,12 +5075,13 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_min_cand});
             continue;
         }
-        int glob_s_act[N_RCAND] = {0}, glob_s_inact[N_RCAND] = {0}, glob_s_gas[N_RCAND] = {0}, glob_s_inact_inf[N_RCAND] = {0};
+        int glob_s_act[N_RCAND] = {0}, glob_s_inact[N_RCAND] = {0}, glob_s_inact_gas[N_RCAND] = {0}, glob_s_gas[N_RCAND] = {0}, glob_s_inact_inf[N_RCAND] = {0};
         int glob_s_min_in[N_RCAND], glob_s_min_col[N_RCAND], glob_s_min_inact_b[N_RCAND];
         int64_t glob_s_min_inact_ti[N_RCAND];
         double glob_s_hcol[N_RCAND] = {0.0};
         MPI_Allreduce(loc_s_act,          glob_s_act,          N_RCAND, MPI_INT,     MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(loc_s_inact,        glob_s_inact,        N_RCAND, MPI_INT,     MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_s_inact_gas,    glob_s_inact_gas,    N_RCAND, MPI_INT,     MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(loc_s_gas,          glob_s_gas,          N_RCAND, MPI_INT,     MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(loc_s_inact_inf,    glob_s_inact_inf,    N_RCAND, MPI_INT,     MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(loc_s_min_in,       glob_s_min_in,       N_RCAND, MPI_INT,     MPI_MIN, MPI_COMM_WORLD);
@@ -5089,10 +5094,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         for(int s = 0; s < N_RCAND; s++) {
             const int min_m_s = (glob_s_gas[s] > 0) ? 8 : 2;
             if(glob_s_act[s] < min_m_s || glob_s_act[s] > ML_CF_MAX_MEMBERS || glob_s_inact_inf[s] > 0) {continue;}
-            /* Gas pockets strictly require zero inactive cells inside r_cut (exact hydro face coupling).
-             * Pure collisionless pockets allow coarse-bin inactive passing halo particles whose next
-             * sync tick sits strictly beyond the super-step window (pure smooth background gravity). */
-            if(glob_s_gas[s] > 0 && glob_s_inact[s] > 0) {continue;}
+            /* Gas pockets strictly require zero inactive GAS cells inside r_cut (exact hydro face coupling).
+             * Coarse-bin inactive passing DM/star particles inside r_cut have zero hydro contact and are
+             * strictly bounded via b_col <= min_inact_b, ti_end <= min_inact_ti, and ext-gravity certification! */
+            if(glob_s_gas[s] > 0 && glob_s_inact_gas[s] > 0) {continue;}
             int b_col = (glob_s_min_col[s] < TIMEBINS) ? glob_s_min_col[s] : glob_max_b;
             if(glob_s_inact[s] > 0 && glob_s_min_inact_b[s] < b_col) {b_col = glob_s_min_inact_b[s];}
             const int jmp = b_col - glob_s_min_in[s];
@@ -5104,6 +5109,15 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             if(better) {best_jump = jmp; best_s = s;}
         }
         if(best_s < 0) {
+            if(ThisTask == 0 && g_cf_disc_rej_cand < 3ULL) {
+                printf("ML_CF_MULTIPOCKET cand_diag: step=%d seed_b=%d max_b=%d r=[%.3e..%.3e] "
+                       "s0(a=%d ig=%d ia=%d g=%d mi=%d mc=%d) s7(a=%d ig=%d ia=%d g=%d mi=%d mc=%d) s15(a=%d ig=%d ia=%d g=%d mi=%d mc=%d)\n",
+                       All.NumCurrentTiStep, loc_seed_bin, glob_max_b, r_min_cand, r_max_allowed,
+                       glob_s_act[0], glob_s_inact_gas[0], glob_s_inact[0], glob_s_gas[0], glob_s_min_in[0], glob_s_min_col[0],
+                       glob_s_act[7], glob_s_inact_gas[7], glob_s_inact[7], glob_s_gas[7], glob_s_min_in[7], glob_s_min_col[7],
+                       glob_s_act[15], glob_s_inact_gas[15], glob_s_inact[15], glob_s_gas[15], glob_s_min_in[15], glob_s_min_col[15]);
+                fflush(stdout);
+            }
             g_cf_disc_veto[2]++;
             g_cf_disc_rej_cand++;
             cf_record_reject_cooldown(seed_x, r_min_cand, loc_seed_bin);
@@ -5179,7 +5193,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         std::vector<int> loc_idx;
         int loc_idx_ok = 1;
         double loc_m[13] = {0.0}, glob_m[13] = {0.0}; /* [0..9] + [10..12]=pure gravity COM accel (incl. GravPM) */
-        int loc_cnts[3] = {0, 0, 0}, glob_cnts[3] = {0, 0, 0}; /* [n_in, n_gas, n_inact] */
+        int loc_cnts[4] = {0, 0, 0, 0}, glob_cnts[4] = {0, 0, 0, 0}; /* [n_in, n_gas, n_inact, n_inact_gas] */
         int loc_min_in = TIMEBINS;
         double loc_h_in_max = 0.0;
         try {
@@ -5228,10 +5242,10 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
             } else if(gpu_disc_ready) {
                 const Kokkos::DefaultExecutionSpace ex{};
-                int h_cnt[2] = {0, 0};
+                int h_cnt[3] = {0, 0, 0};
                 Kokkos::deep_copy(ex,
-                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_cf_gpu_disc.d_cand_cnt, 2u),
-                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_cnt, 2u));
+                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_cf_gpu_disc.d_cand_cnt, 3u),
+                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_cnt, 3u));
                 const struct particle_data *kp = P;
                 const int32_t *d_pf = g_cf_gpu_disc.d_pflags;
                 int *d_ci = g_cf_gpu_disc.d_cand_idx;
@@ -5266,14 +5280,16 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                 if(pos < c_cap) {d_ci[pos] = i;}
                             } else {
                                 Kokkos::atomic_add(&d_cc[1], 1);
+                                if(kp[i].Type == 0) {Kokkos::atomic_add(&d_cc[2], 1);}
                             }
                         }
                     });
                 Kokkos::deep_copy(ex,
-                    Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_cnt, 2u),
-                    Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_cf_gpu_disc.d_cand_cnt, 2u));
+                    Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_cnt, 3u),
+                    Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_cf_gpu_disc.d_cand_cnt, 3u));
                 ex.fence("ml_cf_disc_gather_cnt");
                 loc_cnts[2] += h_cnt[1];
+                loc_cnts[3] += h_cnt[2];
                 if(h_cnt[0] > c_cap) {
                     loc_idx_ok = 0;
                 } else if(h_cnt[0] > 0) {
@@ -5304,6 +5320,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                             accum_member(i, dx, dy, dz, b);
                         } else {
                             loc_cnts[2]++;
+                            if(P[i].Type == 0) {loc_cnts[3]++;}
                         }
                     }
                 });
@@ -5319,7 +5336,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             continue;
         }
         MPI_Allreduce(loc_m, glob_m, 13, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(loc_cnts, glob_cnts, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_cnts, glob_cnts, 4, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         int glob_min_in = TIMEBINS;
         MPI_Allreduce(&loc_min_in, &glob_min_in, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         double glob_h_in_max = 0.0;
@@ -5332,7 +5349,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         excl.push_back({{seed_x[0], seed_x[1], seed_x[2]}, r_cut});
         const int min_m_c = (glob_cnts[1] > 0) ? 8 : 2;
         if(glob_cnts[0] < min_m_c || glob_cnts[0] > ML_CF_MAX_MEMBERS ||
-           (glob_cnts[1] > 0 && glob_cnts[2] > 0) || !(glob_m[0] > 0.0) ||
+           (glob_cnts[1] > 0 && glob_cnts[3] > 0) || !(glob_m[0] > 0.0) ||
            (mode == 1 && glob_cnts[1] > 0 && glob_cnts[1] < 8)) {
             continue;
         }
@@ -5850,8 +5867,14 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         const int ext_g_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act);
         double dr_in_certified = 0.65 * r_cut;
         double r_cert_certified = r_env_cert_open + dr_in_certified;
-        const bool use_key_ext_excl = (use_armed_face_cohort || has_filtered_clash);
+        const bool use_key_ext_excl = (use_armed_face_cohort || has_filtered_clash || glob_cnts[2] > 0);
+        const bool use_tmp_mask_excl = use_key_ext_excl && (!pc.is_inflight.empty() && pc.is_inflight.size() >= (size_t)NumPart);
+        auto set_tmp_excl_mask = [&](uint8_t v) {
+            if(!use_tmp_mask_excl) {return;}
+            for(int idx : loc_idx) {if(idx >= 0 && idx < (int)pc.is_inflight.size()) {pc.is_inflight[(size_t)idx] = v;}}
+        };
         if(pm.G_const > 0.0) {
+            set_tmp_excl_mask(1u);
             while(b_cut > glob_min_in + 1) {
                 const double dt_chk = (double)(1LL << b_cut) * All.Timebase_interval;
                 /* Per-member kinematic displacement bound with 1.5x mid-window excursion safety factor
@@ -5864,10 +5887,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                                                      pm.G_const, dt_chk, v_char_open,
                                                      h_pock_soft_min, h_pock_soft_max, /*v_tol_frac=*/0.02,
                                                      ext_g_visit_cap, /*is_closing=*/false,
-                                                     nullptr, 0u,
+                                                     use_tmp_mask_excl ? pc.is_inflight.data() : nullptr,
+                                                     use_tmp_mask_excl ? pc.is_inflight.size() : 0u,
                                                      use_key_ext_excl ? nullptr : seed_x,
                                                      use_key_ext_excl ? 0.0 : r_cut,
-                                                     use_key_ext_excl ? &glob_keys_sorted : nullptr,
+                                                     (use_key_ext_excl && !use_tmp_mask_excl) ? &glob_keys_sorted : nullptr,
                                                      dr_in_chk) == CF_EXT_GRAV_OK) {
                     dr_in_certified  = dr_in_chk;
                     r_cert_certified = r_cert_dt;
@@ -5875,6 +5899,7 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
                 b_cut--;
             }
+            set_tmp_excl_mask(0u);
             if(b_cut <= glob_min_in + 1 ||
                !cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cut), cwf_win)) {
                 g_cf_disc_veto[4]++; charge_exit_ms(); continue;
@@ -6325,16 +6350,21 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                    glob_real[1] > r_cert_certified * (1.0 + 1.0e-6)) {
                     const double dr_real_pad = std::max(glob_real[0], std::min(0.65 * r_cut, 1.5 * glob_real[0]));
                     const double r_cert_real = std::max(r_env_cert_open, 1.01 * glob_real[1]) + dr_real_pad;
-                    if(cf_certify_exterior_gravity_bound(pm.x_com, pm.v_com, pm.a_com, r_cert_real,
-                                                         (long long)glob_keys_sorted.size(), glob_m[0],
-                                                         pm.G_const, dt_try, v_char_open,
-                                                         h_pock_soft_min, h_pock_soft_max, /*v_tol_frac=*/0.02,
-                                                         ext_g_visit_cap, /*is_closing=*/false,
-                                                         nullptr, 0u,
-                                                         use_key_ext_excl ? nullptr : seed_x,
-                                                         use_key_ext_excl ? 0.0 : r_cut,
-                                                         use_key_ext_excl ? &glob_keys_sorted : nullptr,
-                                                         dr_real_pad) != CF_EXT_GRAV_OK) {
+                    set_tmp_excl_mask(1u);
+                    const CfExtGravCert real_ext_c = cf_certify_exterior_gravity_bound(
+                        pm.x_com, pm.v_com, pm.a_com, r_cert_real,
+                        (long long)glob_keys_sorted.size(), glob_m[0],
+                        pm.G_const, dt_try, v_char_open,
+                        h_pock_soft_min, h_pock_soft_max, /*v_tol_frac=*/0.02,
+                        ext_g_visit_cap, /*is_closing=*/false,
+                        use_tmp_mask_excl ? pc.is_inflight.data() : nullptr,
+                        use_tmp_mask_excl ? pc.is_inflight.size() : 0u,
+                        use_key_ext_excl ? nullptr : seed_x,
+                        use_key_ext_excl ? 0.0 : r_cut,
+                        (use_key_ext_excl && !use_tmp_mask_excl) ? &glob_keys_sorted : nullptr,
+                        dr_real_pad);
+                    set_tmp_excl_mask(0u);
+                    if(real_ext_c != CF_EXT_GRAV_OK) {
                         end_hmax_hit = true;
                     }
                 }

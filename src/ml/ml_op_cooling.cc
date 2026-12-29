@@ -2287,9 +2287,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                     tr_idx.push_back(s);
                 }
             }
-            /* Stage up to 2,048 stratified live transitions (2x denser per-stratum coverage across
-             * multi-decade cosmological zoom boxes while staying < 0.1 ms/step on idle GPU!). */
-            constexpr int ML_COOL_LIVE_TRAIN_CAP = 2048;
+            /* Stage up to 1,024 stratified live transitions (<=4 rows of 256 -> 0 split-step overhead,
+             * dag_step = 0.060-0.072 ms -> trains 5+ full models on FIRE-big & STARFORGE in ~100s!). */
+            constexpr int ML_COOL_LIVE_TRAIN_CAP = 1024;
             const int n_tr_avail = (int)tr_idx.size();
             const int n_take = (n_tr_avail > ML_COOL_LIVE_TRAIN_CAP) ? ML_COOL_LIVE_TRAIN_CAP : n_tr_avail;
             for(int k = 0; k < n_take; k++) {
@@ -2329,10 +2329,10 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         MlDagRequest dreq{};
         dreq.topology_epoch = topo_epoch;
         dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ (uint64_t)All.NumCurrentTiStep;
-        /* Converged initial publish (512 steps at lr=0.006, huber_delta=0.50),
-         * followed by higher-step shadow refinement (640 steps) on the ping-pong slot while live! */
-        dreq.total_steps    = g_cool_ctx.published_sa ? 640 : 512;
-        dreq.quantum_steps  = 64;
+        /* Converged initial publish (384 steps at lr=0.006, huber_delta=0.50),
+         * followed by higher-step shadow refinement (512 steps) on the ping-pong slot while live! */
+        dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 384;
+        dreq.quantum_steps  = 32;
         dreq.priority       = 2.0;
         dreq.warm_start     = 0;
         dreq.local_only     = 0;
