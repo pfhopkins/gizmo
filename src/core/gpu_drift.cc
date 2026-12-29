@@ -433,7 +433,7 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
 int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integertime time1,
                                         int *outside_flag_dev, bool mark_dirty_spatial,
                                         const int *count_dev, bool defer_shadow_dirty,
-                                        int launch_hint)
+                                        int launch_hint, int *advanced_flag_dev)
 {
     if(n_idx <= 0) {return 0;}
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
@@ -489,6 +489,7 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
                     const int i = idx_dev[k];
                     if(i < 0 || kp[i].Ti_current == time1) {continue;}
                     drift_particle_impl<true>(i, time1, kp, kc, &tables, &eos_tables);
+                    if(advanced_flag_dev) {Kokkos::atomic_store(advanced_flag_dev, 1);}
                     if(do_dirty) {gpu_dirty_mark_device(dirty_targets, i);}
                     if(outside_flag_dev && position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {
                         Kokkos::atomic_store(outside_flag_dev, 1);
@@ -522,7 +523,7 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
         return -1;
     }
 #else
-    (void)idx_dev; (void)time1; (void)outside_flag_dev; (void)mark_dirty_spatial; (void)count_dev; (void)defer_shadow_dirty; (void)launch_hint;
+    (void)idx_dev; (void)time1; (void)outside_flag_dev; (void)mark_dirty_spatial; (void)count_dev; (void)defer_shadow_dirty; (void)launch_hint; (void)advanced_flag_dev;
     return -1;
 #endif
 }
