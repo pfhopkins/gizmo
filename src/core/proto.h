@@ -1165,13 +1165,28 @@ int domain_topleaf_of_key(peanokey key);                /* top leaf of TopNodes 
 int domain_topleaf_of_position(const double pos[3]);   /* top leaf whose key range holds pos */
 int domain_collect_owned_topleaves(int *out, int cap); /* sorted local owned top-leaf indices */
 peanokey domain_peano_key(int i);                     /* Peano key of particle i: the ONLY host route from a position to a key */
+enum MlTsUncovLimiter : uint8_t {
+    ML_TS_LIM_NONE           = 0, /* purely gravity/tidal/stellar-AGS covered */
+    ML_TS_LIM_NONGRAV_ACC    = 1, /* HydroAccel/TurbAccel/Rad_Accel/CBE accel */
+    ML_TS_LIM_GAS_COURANT    = 2, /* gas MaxSignalVel CFL / Dedner / CBE */
+    ML_TS_LIM_GAS_DIVV       = 3, /* gas 1.5/|divVel| */
+    ML_TS_LIM_DIFFUSION      = 4, /* conduction/MHD_NON_IDEAL/viscosity/turb_diff/RKL2/battery */
+    ML_TS_LIM_RAD_CR         = 5, /* RADTRANSFER/COSMIC_RAY_FLUID/PHOTOION/NUCLEAR */
+    ML_TS_LIM_AGS_SIDM_FUZZY = 6, /* AGS CFL / DM_SIDM / DM_FUZZY / drag/grains/PIC / tidal_soft */
+    ML_TS_LIM_STELLAR_EVOL   = 7, /* stellar age / MaxStellarTimestep / stellar dilation */
+    ML_TS_LIM_SINK_BINARY    = 8, /* SINGLE_STAR_TIMESTEPPING / SINK_PARTICLES */
+    ML_TS_LIM_GLOBAL_CAP     = 9, /* MaxSizeTimestep / dt_disp / MinSize / TIMEBASE / zoom / Tier-B / fallback */
+    ML_TS_LIM_COUNT          = 10
+};
 struct TimestepBinEntry {integertime ti; int bin; int flags;};
-struct TimestepChangeEvent {int idx; int binold; int bin; int type; int host_fallback; double sfr;};
+struct TimestepChangeEvent {int idx; int binold; int bin; int type; int host_fallback; int act_k; double sfr;};
 bool gpu_timestep_assignment_takes(long count);
-bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving = 0.0);
+bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving = 0.0,
+                         double *h_uncov_out = nullptr, uint8_t *h_uncov_id_out = nullptr);
 bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_turb_driving,
                                  TimestepChangeEvent **events_out, int *n_events_out,
-                                 int *flags_out);
+                                 int *flags_out,
+                                 double *d_uncov_out = nullptr, uint8_t *d_uncov_id_out = nullptr);
 bool gpu_timestep_zoom_minmax(int count, integertime *ti_min_out, integertime *ti_max_out);
 /* Compact inputs for host hmax updates on a lazily drifted tree. */
 struct GpuHmaxParticle {
@@ -1751,7 +1766,8 @@ void ewald_init(void);
 double ewald_psi(double x[3]);
 double ewald_pot_corr(double dx, double dy, double dz);
 integertime find_next_outputtime(integertime time);
-integertime get_timestep(int p, double *a, int flag);
+integertime get_timestep(int p, double *a, int flag,
+                         double *out_dt_uncov = nullptr, uint8_t *out_uncov_id = nullptr);
 double diffusion_timestep_prefactor(void);
 double gas_courant_dt(int p, double L_particle);
 #ifdef COSMIC_RAY_FLUID

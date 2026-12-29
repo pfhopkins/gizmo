@@ -805,11 +805,14 @@ bool gpu_timestep_assignment_takes(long count)
 #endif
 }
 
-bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving)
+bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving,
+                         double *h_uncov_out, uint8_t *h_uncov_id_out)
 {
 #if defined(GIZMO_TIMESTEP_DEVICE_SUPPORTED) && !defined(SUPER_TIMESTEP_DIFFUSION)
     const size_t bytes = (size_t) count * sizeof(TimestepBinEntry);
-    if(!gizmo_device_has_room(bytes + (size_t) count * sizeof(int), 0.5)) {return false;}
+    const bool want_uncov = (h_uncov_out != nullptr && h_uncov_id_out != nullptr);
+    const size_t uncov_b = want_uncov ? ((size_t) count * (sizeof(double) + sizeof(uint8_t))) : 0u;
+    if(!gizmo_device_has_room(bytes + (size_t) count * sizeof(int) + uncov_b, 0.5)) {return false;}
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
     } catch(const std::exception &) {
@@ -819,8 +822,15 @@ bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacem
     if(!active) {return false;}
     DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "timestep_bins"), gpu_force_update_safe_free_device);
     if(!output) {return false;}
+    DeviceBuffer d_uncov_buf(want_uncov ? gizmo_gpu_alloc_device((size_t)count * sizeof(double), "timestep_uncov") : nullptr,
+                             gpu_force_update_safe_free_device);
+    DeviceBuffer d_uid_buf((want_uncov && d_uncov_buf) ? gizmo_gpu_alloc_device((size_t)count * sizeof(uint8_t), "timestep_uid") : nullptr,
+                           gpu_force_update_safe_free_device);
+    if(want_uncov && !d_uid_buf) {return false;}
     const int *indices = static_cast<const int *>(active.get());
     auto *bins_out = static_cast<TimestepBinEntry *>(output.get());
+    double *d_uncov = want_uncov ? static_cast<double *>(d_uncov_buf.get()) : nullptr;
+    uint8_t *d_uid  = want_uncov ? static_cast<uint8_t *>(d_uid_buf.get()) : nullptr;
     static_assert(TIMEBINS <= 64, "active time bins must fit the device mask");
     ActiveBins active_bins{0};
     for(int bin = 0; bin < TIMEBINS; ++bin) {
@@ -833,6 +843,7 @@ bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacem
     try {
         Kokkos::parallel_for("gpu_timestep_assign", count, KOKKOS_LAMBDA(int j) {
             const int i = indices[j];
+            if(d_uncov) {d_uncov[j] = 0.0; d_uid[j] = (uint8_t)ML_TS_LIM_GLOBAL_CAP;}
             /* These particles need the host-only anchor or sink limits. */
             bool uses_host_physics = false;
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
@@ -846,13 +857,17 @@ bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacem
 #endif
             if(uses_host_physics) {bins_out[j] = {-1, 0, 0}; return;}
             double aphys;
-            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell, active_bins.mask);
+            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell, active_bins.mask,
+                                                      d_uncov ? &d_uncov[j] : nullptr,
+                                                      d_uid   ? &d_uid[j]   : nullptr);
             bins_out[j] = raw < 0 ? TimestepBinEntry{-1, 0, 0}
                                   : timestep_resolve_bin(raw, pp[i].TimeBin, now, active_bins);
         });
         Kokkos::fence("gpu_timestep_assign");
         assigned = !gizmo_gpu_check_last_error("gpu_timestep_assign", count)
-                   && gizmo_gpu_copy_from_device_staged(steps, bins_out, bytes);
+                   && gizmo_gpu_copy_from_device_staged(steps, bins_out, bytes)
+                   && (!want_uncov || (gizmo_gpu_copy_from_device_staged(h_uncov_out, d_uncov, (size_t)count * sizeof(double))
+                                    && gizmo_gpu_copy_from_device_staged(h_uncov_id_out, d_uid, (size_t)count * sizeof(uint8_t))));
     } catch(...) {
         scan_recover("gpu_timestep_assign");
     }
@@ -864,11 +879,13 @@ bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacem
         for(int j = 0; j < count; ++j) {
             const particle_data &p = P[ActiveParticleList[j]];
             steps[j] = {p.dt_step, p.TimeBin, 0};
+            if(want_uncov) {h_uncov_out[j] = 0.0; h_uncov_id_out[j] = (uint8_t)ML_TS_LIM_GLOBAL_CAP;}
         }
     }
     return true;
 #else
     (void) steps; (void) count; (void) dt_displacement; (void) dt_turb_driving;
+    (void) h_uncov_out; (void) h_uncov_id_out;
     return false;
 #endif
 }
@@ -879,7 +896,8 @@ bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacem
  * physics (sinks, young stars, nuclear-zoom targets), avoiding O(N_active) host-fabric sweeps. */
 bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_turb_driving,
                                  TimestepChangeEvent **events_out, int *n_events_out,
-                                 int *flags_out)
+                                 int *flags_out,
+                                 double *d_uncov_out, uint8_t *d_uncov_id_out)
 {
     if(events_out)   {*events_out = nullptr;}
     if(n_events_out) {*n_events_out = 0;}
@@ -916,6 +934,8 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
     TimestepChangeEvent *d_out = static_cast<TimestepChangeEvent *>(d_out_buf.get());
     unsigned char *d_need      = static_cast<unsigned char *>(d_need_buf.get());
     int *d_meta                = static_cast<int *>(d_meta_buf.get());
+    double *d_uncov            = (d_uncov_out && d_uncov_id_out) ? d_uncov_out : nullptr;
+    uint8_t *d_uid             = (d_uncov_out && d_uncov_id_out) ? d_uncov_id_out : nullptr;
     particle_data *pp = P;
     gas_cell_data *cell = CellP;
     const integertime now = All.Ti_Current;
@@ -936,6 +956,7 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
         Kokkos::parallel_for("gpu_timestep_assign_inplace", Kokkos::RangePolicy<>(exec, 0, count),
                              KOKKOS_LAMBDA(const int j) {
             const int i = indices[j];
+            if(d_uncov) {d_uncov[j] = 0.0; d_uid[j] = (uint8_t)ML_TS_LIM_GLOBAL_CAP;}
             bool uses_host_physics = false;
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
             uses_host_physics |= (pp[i].Type == 3);
@@ -948,7 +969,7 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
 #endif
             if(uses_host_physics) {
                 d_need[j] = 1;
-                d_tmp[j] = {i, -1, -1, 0, 1, 0.0};
+                d_tmp[j] = {i, -1, -1, 0, 1, j, 0.0};
                 return;
             }
             if(pp[i].Type == 0) {
@@ -968,10 +989,12 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
 #ifdef SUPER_TIMESTEP_DIFFUSION
                                                       , super_denoms
 #endif
+                                                      , d_uncov ? &d_uncov[j] : nullptr
+                                                      , d_uid   ? &d_uid[j]   : nullptr
                                                       );
             if(raw < 0) {
                 d_need[j] = 1;
-                d_tmp[j] = {i, -1, -1, 0, 2, 0.0};
+                d_tmp[j] = {i, -1, -1, 0, 2, j, 0.0};
                 return;
             }
             const int binold = (int) pp[i].TimeBin;
@@ -986,7 +1009,7 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
                 if(pp[i].Type == 0) {sfr_val = (double) cell[i].Sfr;}
 #endif
                 d_need[j] = 1;
-                d_tmp[j] = {i, binold, e.bin, (int) pp[i].Type, 0, sfr_val};
+                d_tmp[j] = {i, binold, e.bin, (int) pp[i].Type, 0, j, sfr_val};
             } else {
                 d_need[j] = 0;
             }
@@ -1036,6 +1059,7 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
     return true;
 #else
     (void) count; (void) dt_displacement; (void) dt_turb_driving;
+    (void) d_uncov_out; (void) d_uncov_id_out;
     return false;
 #endif
 }

@@ -17855,6 +17855,296 @@ void ml_superstep_note_native_betacool_dq(double dq_loc)
 #endif
 }
 
+/* ============================================================================
+ * Stage 4A Phase-1 Fail-Closed Diagnostic Limiter Census (Zero Mutations)
+ * Measures per-bin active particle-steps, gas fraction, +1/+2/+4 bin kinematic
+ * promotion eligibility, and exact 10-bucket uncovered limiter breakdown.
+ * ============================================================================ */
+namespace {
+constexpr int S4A_CENSUS_COLS = 16; /* [0]=tot, [1]=el+1, [2]=el+2, [3]=el+4, [4]=gas, [5]=tierb, [6..15]=lim[0..9] */
+struct S4aCensusState {
+    uint64_t  h_hist[TIMEBINS][S4A_CENSUS_COLS];
+    uint64_t *d_hist      = nullptr;
+    double   *d_uncov     = nullptr;
+    uint8_t  *d_uid       = nullptr;
+    int      *d_act       = nullptr;
+    size_t    d_cap       = 0u;
+    int      *d_fb_k      = nullptr;
+    double   *d_fb_u      = nullptr;
+    uint8_t  *d_fb_id     = nullptr;
+    size_t    d_fb_cap    = 0u;
+    long long n_steps_rec = 0LL;
+    bool      has_dev     = false;
+};
+static S4aCensusState g_s4a_census{};
+
+static void s4a_census_free_dev(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_s4a_census.d_hist)  {gizmo_gpu_free_device(g_s4a_census.d_hist);  g_s4a_census.d_hist  = nullptr;}
+    if(g_s4a_census.d_uncov) {gizmo_gpu_free_device(g_s4a_census.d_uncov); g_s4a_census.d_uncov = nullptr;}
+    if(g_s4a_census.d_uid)   {gizmo_gpu_free_device(g_s4a_census.d_uid);   g_s4a_census.d_uid   = nullptr;}
+    if(g_s4a_census.d_act)   {gizmo_gpu_free_device(g_s4a_census.d_act);   g_s4a_census.d_act   = nullptr;}
+    g_s4a_census.d_cap = 0u;
+    if(g_s4a_census.d_fb_k)  {gizmo_gpu_free_device(g_s4a_census.d_fb_k);  g_s4a_census.d_fb_k  = nullptr;}
+    if(g_s4a_census.d_fb_u)  {gizmo_gpu_free_device(g_s4a_census.d_fb_u);  g_s4a_census.d_fb_u  = nullptr;}
+    if(g_s4a_census.d_fb_id) {gizmo_gpu_free_device(g_s4a_census.d_fb_id); g_s4a_census.d_fb_id = nullptr;}
+    g_s4a_census.d_fb_cap = 0u;
+    g_s4a_census.has_dev = false;
+#endif
+}
+
+static void s4a_census_finalize_and_report(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    uint64_t loc_hist[TIMEBINS][S4A_CENSUS_COLS];
+    memcpy(loc_hist, g_s4a_census.h_hist, sizeof(loc_hist));
+    if(g_s4a_census.has_dev && g_s4a_census.d_hist) {
+        uint64_t dev_hist[TIMEBINS][S4A_CENSUS_COLS];
+        memset(dev_hist, 0, sizeof(dev_hist));
+        if(gizmo_gpu_copy_from_device_staged(dev_hist, g_s4a_census.d_hist, sizeof(dev_hist))) {
+            for(int b = 0; b < TIMEBINS; b++) {
+                for(int c = 0; c < S4A_CENSUS_COLS; c++) {loc_hist[b][c] += dev_hist[b][c];}
+            }
+        }
+    }
+    s4a_census_free_dev();
+    unsigned long long loc_u[TIMEBINS * S4A_CENSUS_COLS], glob_u[TIMEBINS * S4A_CENSUS_COLS];
+    for(int b = 0; b < TIMEBINS; b++) {
+        for(int c = 0; c < S4A_CENSUS_COLS; c++) {
+            loc_u[b * S4A_CENSUS_COLS + c] = (unsigned long long)loc_hist[b][c];
+        }
+    }
+    MPI_Allreduce(loc_u, glob_u, TIMEBINS * S4A_CENSUS_COLS, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(ThisTask == 0 && g_ss_ctx.mode == 1) {
+        unsigned long long grand_tot = 0ULL;
+        for(int b = 0; b < TIMEBINS; b++) {grand_tot += glob_u[b * S4A_CENSUS_COLS + 0];}
+        if(grand_tot > 0ULL) {
+            printf("ML_S4A_CENSUS summary (Phase-1 fail-closed, 0 mutations): grand_active_partsteps=%llu\n", grand_tot);
+            printf("ML_S4A_CENSUS bin |      partsteps |  gas%% | el+1%% | el+2%% | el+4%% | tierb%% | "
+                   "NONGR  COUR  DIVV  DIFF RADCR   AGS  STAR  SINK  GLOB\n");
+            for(int b = 0; b < TIMEBINS; b++) {
+                const unsigned long long *row = &glob_u[b * S4A_CENSUS_COLS];
+                if(row[0] == 0ULL) {continue;}
+                const double inv = 100.0 / (double)row[0];
+                printf("ML_S4A_CENSUS %3d | %14llu | %5.1f | %5.1f | %5.1f | %5.1f | %6.1f | "
+                       "%5.1f %5.1f %5.1f %5.1f %5.1f %5.1f %5.1f %5.1f %5.1f\n",
+                       b, row[0],
+                       row[4] * inv, row[1] * inv, row[2] * inv, row[3] * inv, row[5] * inv,
+                       row[6 + ML_TS_LIM_NONGRAV_ACC] * inv,
+                       row[6 + ML_TS_LIM_GAS_COURANT] * inv,
+                       row[6 + ML_TS_LIM_GAS_DIVV] * inv,
+                       row[6 + ML_TS_LIM_DIFFUSION] * inv,
+                       row[6 + ML_TS_LIM_RAD_CR] * inv,
+                       row[6 + ML_TS_LIM_AGS_SIDM_FUZZY] * inv,
+                       row[6 + ML_TS_LIM_STELLAR_EVOL] * inv,
+                       row[6 + ML_TS_LIM_SINK_BINARY] * inv,
+                       row[6 + ML_TS_LIM_GLOBAL_CAP] * inv);
+            }
+            fflush(stdout);
+        }
+    }
+#endif
+}
+} /* anonymous namespace */
+
+bool ml_superstep_s4a_census_enabled(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    return (g_ss_ctx.mode == 1);
+#else
+    return false;
+#endif
+}
+
+bool ml_superstep_s4a_census_acquire_dev_bufs(int n_steps, double **d_uncov_out, uint8_t **d_uid_out)
+{
+    if(d_uncov_out) {*d_uncov_out = nullptr;}
+    if(d_uid_out)   {*d_uid_out   = nullptr;}
+#if !defined(GIZMO_ML_STANDALONE_TEST) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
+    if(g_ss_ctx.mode != 1 || n_steps <= 0 || !d_uncov_out || !d_uid_out) {return false;}
+    if(!g_s4a_census.d_hist) {
+        const size_t hb = (size_t)TIMEBINS * (size_t)S4A_CENSUS_COLS * sizeof(uint64_t);
+        if(!gizmo_device_has_room(hb, 0.5)) {return false;}
+        g_s4a_census.d_hist = static_cast<uint64_t *>(gizmo_gpu_alloc_device(hb, "s4a_census_hist"));
+        if(!g_s4a_census.d_hist) {return false;}
+        const Kokkos::DefaultExecutionSpace ex;
+        Kokkos::deep_copy(ex,
+            Kokkos::View<uint64_t*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                g_s4a_census.d_hist, (size_t)TIMEBINS * (size_t)S4A_CENSUS_COLS), (uint64_t)0);
+        ex.fence("s4a_census_hist_zero");
+        g_s4a_census.has_dev = true;
+    }
+    if((size_t)n_steps > g_s4a_census.d_cap) {
+        const size_t new_cap = std::max((size_t)n_steps, g_s4a_census.d_cap + g_s4a_census.d_cap / 2u);
+        const size_t need_b  = new_cap * (sizeof(double) + sizeof(uint8_t) + sizeof(int));
+        if(!gizmo_device_has_room(need_b, 0.5)) {return false;}
+        if(g_s4a_census.d_uncov) {gizmo_gpu_free_device(g_s4a_census.d_uncov); g_s4a_census.d_uncov = nullptr;}
+        if(g_s4a_census.d_uid)   {gizmo_gpu_free_device(g_s4a_census.d_uid);   g_s4a_census.d_uid   = nullptr;}
+        if(g_s4a_census.d_act)   {gizmo_gpu_free_device(g_s4a_census.d_act);   g_s4a_census.d_act   = nullptr;}
+        g_s4a_census.d_cap = 0u;
+        double  *nu = static_cast<double *>(gizmo_gpu_alloc_device(new_cap * sizeof(double), "s4a_census_u"));
+        uint8_t *ni = nu ? static_cast<uint8_t *>(gizmo_gpu_alloc_device(new_cap * sizeof(uint8_t), "s4a_census_id")) : nullptr;
+        int     *na = ni ? static_cast<int *>(gizmo_gpu_alloc_device(new_cap * sizeof(int), "s4a_census_act")) : nullptr;
+        if(!na) {
+            if(nu) {gizmo_gpu_free_device(nu);}
+            if(ni) {gizmo_gpu_free_device(ni);}
+            return false;
+        }
+        g_s4a_census.d_uncov = nu;
+        g_s4a_census.d_uid   = ni;
+        g_s4a_census.d_act   = na;
+        g_s4a_census.d_cap   = new_cap;
+    }
+    *d_uncov_out = g_s4a_census.d_uncov;
+    *d_uid_out   = g_s4a_census.d_uid;
+    return true;
+#else
+    (void)n_steps;
+    return false;
+#endif
+}
+
+void ml_superstep_s4a_patch_dev_fallbacks(int n_fb, const int *h_act_k, const double *h_uncov, const uint8_t *h_uid)
+{
+#if !defined(GIZMO_ML_STANDALONE_TEST) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
+    if(g_ss_ctx.mode != 1 || n_fb <= 0 || !h_act_k || !h_uncov || !h_uid ||
+       !g_s4a_census.d_uncov || !g_s4a_census.d_uid) {return;}
+    if((size_t)n_fb > g_s4a_census.d_fb_cap) {
+        const size_t nc = (size_t)n_fb;
+        const size_t nb = nc * (sizeof(int) + sizeof(double) + sizeof(uint8_t));
+        if(!gizmo_device_has_room(nb, 0.5)) {return;}
+        if(g_s4a_census.d_fb_k)  {gizmo_gpu_free_device(g_s4a_census.d_fb_k);  g_s4a_census.d_fb_k  = nullptr;}
+        if(g_s4a_census.d_fb_u)  {gizmo_gpu_free_device(g_s4a_census.d_fb_u);  g_s4a_census.d_fb_u  = nullptr;}
+        if(g_s4a_census.d_fb_id) {gizmo_gpu_free_device(g_s4a_census.d_fb_id); g_s4a_census.d_fb_id = nullptr;}
+        g_s4a_census.d_fb_cap = 0u;
+        int     *nk = static_cast<int *>(gizmo_gpu_alloc_device(nc * sizeof(int), "s4a_fb_k"));
+        double  *nu = nk ? static_cast<double *>(gizmo_gpu_alloc_device(nc * sizeof(double), "s4a_fb_u")) : nullptr;
+        uint8_t *ni = nu ? static_cast<uint8_t *>(gizmo_gpu_alloc_device(nc * sizeof(uint8_t), "s4a_fb_id")) : nullptr;
+        if(!ni) {
+            if(nk) {gizmo_gpu_free_device(nk);}
+            if(nu) {gizmo_gpu_free_device(nu);}
+            return;
+        }
+        g_s4a_census.d_fb_k   = nk;
+        g_s4a_census.d_fb_u   = nu;
+        g_s4a_census.d_fb_id  = ni;
+        g_s4a_census.d_fb_cap = nc;
+    }
+    if(!gizmo_gpu_copy_to_device_staged(g_s4a_census.d_fb_k,  h_act_k, (size_t)n_fb * sizeof(int)) ||
+       !gizmo_gpu_copy_to_device_staged(g_s4a_census.d_fb_u,  h_uncov, (size_t)n_fb * sizeof(double)) ||
+       !gizmo_gpu_copy_to_device_staged(g_s4a_census.d_fb_id, h_uid,   (size_t)n_fb * sizeof(uint8_t))) {return;}
+    const int     *fk = g_s4a_census.d_fb_k;
+    const double  *fu = g_s4a_census.d_fb_u;
+    const uint8_t *fi = g_s4a_census.d_fb_id;
+    double        *du = g_s4a_census.d_uncov;
+    uint8_t       *di = g_s4a_census.d_uid;
+    const int     cap = (int)g_s4a_census.d_cap;
+    const Kokkos::DefaultExecutionSpace ex;
+    Kokkos::parallel_for("s4a_census_patch_fb", Kokkos::RangePolicy<>(ex, 0, n_fb),
+        KOKKOS_LAMBDA(const int m) {
+            const int k = fk[m];
+            if(k >= 0 && k < cap) {du[k] = fu[m]; di[k] = fi[m];}
+        });
+    ex.fence("s4a_census_patch_fb_done");
+#else
+    (void)n_fb; (void)h_act_k; (void)h_uncov; (void)h_uid;
+#endif
+}
+
+void ml_superstep_s4a_record_census(int n_steps, bool on_device,
+                                    const double *d_uncov, const uint8_t *d_uid,
+                                    const double *h_uncov, const uint8_t *h_uid)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.mode != 1 || n_steps <= 0) {return;}
+    g_s4a_census.n_steps_rec++;
+    const double tb_int = All.Timebase_interval;
+    const int n_p = NumPart;
+    const int n_g = N_gas;
+    const particle_data *kp = P;
+    const gas_cell_data *kc = CellP;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    if(on_device && d_uncov && d_uid && g_s4a_census.d_hist && g_s4a_census.d_act &&
+       (size_t)n_steps <= g_s4a_census.d_cap &&
+       gizmo_gpu_copy_to_device_staged(g_s4a_census.d_act, ActiveParticleList.data(), (size_t)n_steps * sizeof(int))) {
+        const int *da = g_s4a_census.d_act;
+        uint64_t *dh  = g_s4a_census.d_hist;
+        const Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("s4a_census_accum_gpu", Kokkos::RangePolicy<>(ex, 0, n_steps),
+            KOKKOS_LAMBDA(const int k) {
+                const int i = da[k];
+                if(i < 0 || i >= n_p) {return;}
+                const int b = (int)kp[i].TimeBin;
+                if(b < 0 || b >= TIMEBINS) {return;}
+                uint64_t *row = dh + (size_t)b * (size_t)S4A_CENSUS_COLS;
+                Kokkos::atomic_inc(&row[0]);
+                const int is_gas = (kp[i].Type == 0) ? 1 : 0;
+                if(is_gas) {Kokkos::atomic_inc(&row[4]);}
+                bool tierb = !((double)kp[i].Mass > 0.0) || (kp[i].wakeup != 0);
+#ifdef GALSF
+                if(is_gas && i < n_g && (double)kc[i].Sfr > 0.0) {tierb = true;}
+#endif
+#ifdef SINK_THERMALFEEDBACK
+                if(is_gas && i < n_g && (double)kc[i].Injected_Sink_Energy != 0.0) {tierb = true;}
+#endif
+#ifdef SINK_PARTICLES
+                if(kp[i].SwallowID != 0) {tierb = true;}
+#endif
+                if(tierb) {Kokkos::atomic_inc(&row[5]);}
+                const double dt_u = tierb ? 0.0 : d_uncov[k];
+                const uint8_t uid = tierb ? (uint8_t)ML_TS_LIM_GLOBAL_CAP
+                                          : ((d_uid[k] < (uint8_t)ML_TS_LIM_COUNT) ? d_uid[k] : (uint8_t)ML_TS_LIM_GLOBAL_CAP);
+                const bool el1 = (b + 1 < TIMEBINS) && ((double)GET_INTEGERTIME_FROM_TIMEBIN(b + 1) * tb_int <= dt_u);
+                const bool el2 = (b + 2 < TIMEBINS) && ((double)GET_INTEGERTIME_FROM_TIMEBIN(b + 2) * tb_int <= dt_u);
+                const bool el4 = (b + 4 < TIMEBINS) && ((double)GET_INTEGERTIME_FROM_TIMEBIN(b + 4) * tb_int <= dt_u);
+                if(el1) {Kokkos::atomic_inc(&row[1]);}
+                if(el2) {Kokkos::atomic_inc(&row[2]);}
+                if(el4) {Kokkos::atomic_inc(&row[3]);}
+                if(!el1) {Kokkos::atomic_inc(&row[6 + (int)uid]);}
+            });
+        ex.fence("s4a_census_accum_gpu_done");
+        return;
+    }
+#endif
+    (void)on_device; (void)d_uncov; (void)d_uid;
+    if(!h_uncov || !h_uid) {return;}
+    for(int k = 0; k < n_steps; k++) {
+        const int i = ActiveParticleList[(size_t)k];
+        if(i < 0 || i >= n_p) {continue;}
+        const int b = (int)kp[i].TimeBin;
+        if(b < 0 || b >= TIMEBINS) {continue;}
+        uint64_t *row = g_s4a_census.h_hist[b];
+        row[0]++;
+        const int is_gas = (kp[i].Type == 0) ? 1 : 0;
+        if(is_gas) {row[4]++;}
+        bool tierb = !((double)kp[i].Mass > 0.0) || (kp[i].wakeup != 0);
+#ifdef GALSF
+        if(is_gas && i < n_g && (double)kc[i].Sfr > 0.0) {tierb = true;}
+#endif
+#ifdef SINK_THERMALFEEDBACK
+        if(is_gas && i < n_g && (double)kc[i].Injected_Sink_Energy != 0.0) {tierb = true;}
+#endif
+#ifdef SINK_PARTICLES
+        if(kp[i].SwallowID != 0) {tierb = true;}
+#endif
+        if(tierb) {row[5]++;}
+        const double dt_u = tierb ? 0.0 : h_uncov[k];
+        const uint8_t uid = tierb ? (uint8_t)ML_TS_LIM_GLOBAL_CAP
+                                  : ((h_uid[k] < (uint8_t)ML_TS_LIM_COUNT) ? h_uid[k] : (uint8_t)ML_TS_LIM_GLOBAL_CAP);
+        const bool el1 = (b + 1 < TIMEBINS) && ((double)GET_INTEGERTIME_FROM_TIMEBIN(b + 1) * tb_int <= dt_u);
+        const bool el2 = (b + 2 < TIMEBINS) && ((double)GET_INTEGERTIME_FROM_TIMEBIN(b + 2) * tb_int <= dt_u);
+        const bool el4 = (b + 4 < TIMEBINS) && ((double)GET_INTEGERTIME_FROM_TIMEBIN(b + 4) * tb_int <= dt_u);
+        if(el1) {row[1]++;}
+        if(el2) {row[2]++;}
+        if(el4) {row[3]++;}
+        if(!el1) {row[6 + (int)uid]++;}
+    }
+#else
+    (void)n_steps; (void)on_device; (void)d_uncov; (void)d_uid; (void)h_uncov; (void)h_uid;
+#endif
+}
+
 void ml_superstep_finalize(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -17864,6 +18154,7 @@ void ml_superstep_finalize(void)
     if(g_ss_ctx.d_prim_act_idx) {gizmo_gpu_free_device(g_ss_ctx.d_prim_act_idx); g_ss_ctx.d_prim_act_idx = nullptr;}
     if(g_ss_ctx.d_prim_act_val) {gizmo_gpu_free_device(g_ss_ctx.d_prim_act_val); g_ss_ctx.d_prim_act_val = nullptr;}
     g_ss_ctx.d_prim_act_n_cap = 0u;
+    s4a_census_finalize_and_report();
     ml_dist_live::ml_dist_live_finalize_and_report();
     double loc_q3[3] = {g_ss_ctx.stat_q_cool_loc, g_ss_ctx.stat_q_cool_rec_loc, g_ss_ctx.stat_q_cool_nat_loc};
     double glob_q3[3] = {0.0, 0.0, 0.0};

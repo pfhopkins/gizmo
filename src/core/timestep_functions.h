@@ -1672,6 +1672,21 @@ static inline SuperTimestepDenoms make_super_timestep_denoms(void)
 }
 #endif
 
+/* Stage 4A fail-closed uncovered-headroom capture macros:
+ * - Zero overhead and bit-identical native dt when out_dt_uncov == nullptr.
+ * - TS_RECORD_UNCOVERED never touches native dt; only lowers dt_uncov_loc & tracks dominant limiter ID.
+ * - TS_LIMIT_UNCOVERED applies native DMIN(dt, cand) AND unconditionally records cand into dt_uncov_loc.
+ * - TS_OVERWRITE_UNCOVERED records an overwrite/multiplier result into dt_uncov_loc.
+ * - TS_LIMIT_ML_COVERED marks the audited gravity/tidal/stellar-AGS allowlist (never clamps dt_uncov_loc). */
+#define TS_RECORD_UNCOVERED(uncov_loc, uncov_id, cand, lim_id) \
+    do { if(out_dt_uncov != nullptr) { const double _r_c = (cand); if(_r_c < (uncov_loc)) { (uncov_loc) = _r_c; (uncov_id) = (uint8_t)(lim_id); } } } while(0)
+#define TS_LIMIT_UNCOVERED(dt_var, uncov_loc, uncov_id, cand, lim_id) \
+    do { const double _l_c = (cand); if(_l_c < (dt_var)) { (dt_var) = _l_c; } TS_RECORD_UNCOVERED((uncov_loc), (uncov_id), _l_c, (lim_id)); } while(0)
+#define TS_OVERWRITE_UNCOVERED(dt_var, uncov_loc, uncov_id, new_dt, lim_id) \
+    do { (dt_var) = (new_dt); TS_RECORD_UNCOVERED((uncov_loc), (uncov_id), (dt_var), (lim_id)); } while(0)
+#define TS_LIMIT_ML_COVERED(dt_var, cand) \
+    do { const double _m_c = (cand); if(_m_c < (dt_var)) { (dt_var) = _m_c; } } while(0)
+
 static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys, int flag,
                                       double dt_displacement, double dt_turb_driving,
                                       particle_data *pp, gas_cell_data *cell
@@ -1681,6 +1696,7 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
                                       , SuperTimestepDenoms super_denoms
 #endif
 #endif
+                                      , double *out_dt_uncov = nullptr, uint8_t *out_uncov_id = nullptr
                                       )
 {
 #if defined(__clang__)
@@ -1690,6 +1706,13 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
 #ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
     (void) active_bins_mask;
 #endif
+    /* Fail-closed entry initialization (Claude P1-A): any early return or host fallback leaves 0.0. */
+    if(out_dt_uncov != nullptr) {*out_dt_uncov = 0.0;}
+    if(out_uncov_id != nullptr) {*out_uncov_id = (uint8_t)ML_TS_LIM_GLOBAL_CAP;}
+    double dt_uncov_loc = MAX_REAL_NUMBER;
+    uint8_t dt_uncov_id = (uint8_t)ML_TS_LIM_NONE;
+    double a_nongrav_mag = 0.0;
+    bool grav_zeroed = false;
     double ax, ay, az, ac, csnd = 0, dt = All.MaxSizeTimestep, dt_courant = 0, dt_divv = 0;
     integertime ti_step; int k; k=0;
 #if defined(SUPER_TIMESTEP_DIFFUSION) && defined(GIZMO_TIMESTEP_ASSIGN_DEVICE)
@@ -1772,23 +1795,33 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
 #if defined(RT_USE_GRAVTREE) && !defined(SINGLE_STAR_FB_RT_HEATING)
         if(pp[p].Type>0) // strictly this is better for accuracy, but not necessary
 #endif
-        ax = ay = az = 0.0; // we're getting our gravitational timestep criterion from the tidal tensor, but still want to do the accel criterion for other forces
+        {ax = ay = az = 0.0; grav_zeroed = true;} // we're getting our gravitational timestep criterion from the tidal tensor, but still want to do the accel criterion for other forces
 #endif
 
+        double ang_x = 0.0, ang_y = 0.0, ang_z = 0.0;
         if(pp[p].Type == 0)
         {
             ax += cell[p].HydroAccel[0];
             ay += cell[p].HydroAccel[1];
             az += cell[p].HydroAccel[2];
+            ang_x += cell[p].HydroAccel[0];
+            ang_y += cell[p].HydroAccel[1];
+            ang_z += cell[p].HydroAccel[2];
 #ifdef TURB_DRIVING
             ax += cell[p].TurbAccel[0];
             ay += cell[p].TurbAccel[1];
             az += cell[p].TurbAccel[2];
+            ang_x += cell[p].TurbAccel[0];
+            ang_y += cell[p].TurbAccel[1];
+            ang_z += cell[p].TurbAccel[2];
 #endif
 #ifdef RT_RAD_PRESSURE_OUTPUT
             ax += cell[p].Rad_Accel[0];
             ay += cell[p].Rad_Accel[1];
             az += cell[p].Rad_Accel[2];
+            ang_x += cell[p].Rad_Accel[0];
+            ang_y += cell[p].Rad_Accel[1];
+            ang_z += cell[p].Rad_Accel[2];
 #endif
         }
 
@@ -1798,8 +1831,10 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
              * reduces to the hydro acceleration when all bases are identical isotropic Gaussians */
             double a_cbe[3]; cbe_particle_moment_accel(p, a_cbe);
             ax += a_cbe[0]; ay += a_cbe[1]; az += a_cbe[2];
+            ang_x += a_cbe[0]; ang_y += a_cbe[1]; ang_z += a_cbe[2];
         }
 #endif
+        a_nongrav_mag = sqrt(ang_x * ang_x + ang_y * ang_y + ang_z * ang_z);
 
         ac = sqrt(ax * ax + ay * ay + az * az);	/* this is now the physical acceleration */
         *aphys = ac;
@@ -1823,7 +1858,15 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
     if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(pp[p].Type)) {h_for_accel_dt = KERNEL_CORE_SIZE * Get_Particle_Size_AGS_P(p, pp);} /* AGS particle size, not force-softening, like gas */
 #endif
     if(h_for_accel_dt <= 0) {h_for_accel_dt = pp[p].Get_Particle_Size() * All.cf_atime;} /* a particle without a force softening (e.g. grains without gravity, or an element whose type changed this step before its softening was refreshed) uses the inter-particle spacing as the characteristic length scale */
-    dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * h_for_accel_dt / ac);}
+    dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * h_for_accel_dt / ac); /* ML-COVERED combined grav+nongrav accel */
+    if(a_nongrav_mag > 0.0) {
+        TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id,
+                            sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * h_for_accel_dt / a_nongrav_mag),
+                            ML_TS_LIM_NONGRAV_ACC);
+    }
+    if(grav_zeroed && a_nongrav_mag > 0.0) {
+        TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, dt, ML_TS_LIM_NONGRAV_ACC);
+    }}
 
 #if (defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)) && defined(GALSF) && defined(GALSF_FB_MECHANICAL)
     if(is_galsf_stellar_candidate_type(pp[p].Type, All.ComovingIntegrationOn) && (pp[p].Mass>0))
@@ -1834,7 +1877,12 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
 #ifdef ADAPTIVE_GRAVSOFT_FORALL
             ags_h = DMIN(DMAX(pp[p].AGS_KernelRadius , DMAX(pp[p].KernelRadius, h_min)) , DMAX(100.*h_min, 10.*pp[p].AGS_KernelRadius));
 #endif
-            dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime  * KERNEL_CORE_SIZE * ags_h / ac);
+            dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime  * KERNEL_CORE_SIZE * ags_h / ac); /* ML-COVERED stellar AGS grav criterion (Claude P1-C) */
+            if(a_nongrav_mag > 0.0) {
+                TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id,
+                                    sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * KERNEL_CORE_SIZE * ags_h / a_nongrav_mag),
+                                    ML_TS_LIM_NONGRAV_ACC);
+            }
         }
     }
 #endif
@@ -1848,7 +1896,7 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
         pp[p].tidal_tensor_mag_prev = tidal_mag;
     }
     double dt_tidalsoft = All.CourantFac * NUMDIMS * DMAX(DMAX(get_particle_timestep_in_physical(p, pp), dt), All.MinSizeTimestep) / (pp[p].tidal_tensor_frac_change + MIN_REAL_NUMBER);
-    if(((1 << pp[p].Type) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)) && (pp[p].tidal_tensor_mag_prev>0 && All.Time>All.TimeBegin)) {dt = DMIN(dt, dt_tidalsoft);} // use as a timestep criterion for tidal-ags-active particles
+    if(((1 << pp[p].Type) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)) && (pp[p].tidal_tensor_mag_prev>0 && All.Time>All.TimeBegin)) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_tidalsoft, ML_TS_LIM_AGS_SIDM_FUZZY);} // use as a timestep criterion for tidal-ags-active particles
     {
         double tt2 = pp[p].tidal_tensorps.frobenius_norm_sq();
         double tracett = pp[p].tidal_tensorps.trace(); /* compute numbers needed below */
@@ -1902,7 +1950,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     if(pp[p].SuperTimestepFlag>=2) {dt_tidal = (TIDAL_TIMESTEP_PREFAC) * sqrt(2*All.ErrTolIntAccuracy) * pp[p].COM_dt_tidal;} // the binary's centre-of-mass tidal step replaces the one above, so it takes the same factor
 #endif
-    dt=DMIN(dt,dt_tidal);
+    TS_LIMIT_ML_COVERED(dt, dt_tidal);
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+    if(pp[p].SuperTimestepFlag>=2) {TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, dt_tidal, ML_TS_LIM_SINK_BINARY);}
+#endif
 #endif
 
 #ifdef SINGLE_STAR_TIMESTEPPING // this ensures that binaries advance in lock-step, which gives superior conservation
@@ -1929,13 +1980,13 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 	        } else {pp[p].SuperTimestepFlag = 0;}  // we still have to take a proper short N-body integration timestep due to a third body whose approach requires careful integration, so no super timestepping is possible
 	    }
 #endif
-        dt = DMIN(dt, dt_2body);
+        TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_2body, ML_TS_LIM_SINK_BINARY);
 #ifdef HERMITE_INTEGRATION
-        if(eligible_for_hermite(p, pp)) dt *= 1.4; // gives 10^-6 energy error per orbit for a 0.9 eccentricity binary
+        if(eligible_for_hermite(p, pp)) {TS_OVERWRITE_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt * 1.4, ML_TS_LIM_SINK_BINARY);} // gives 10^-6 energy error per orbit for a 0.9 eccentricity binary
 #endif
     }
 #if defined(SINGLE_STAR_FB_TIMESTEPLIMIT) && !defined(SELFGRAVITY_OFF)
-    if(pp[p].Type == 0) {dt = DMIN(dt, 0.5 * All.CourantFac * DMIN(pp[p].Min_Sink_FeedbackTime, pp[p].Min_Sink_Approach_Time));}
+    if(pp[p].Type == 0) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, 0.5 * All.CourantFac * DMIN(pp[p].Min_Sink_FeedbackTime, pp[p].Min_Sink_Approach_Time), ML_TS_LIM_SINK_BINARY);}
 #endif
 #endif // SINGLE_STAR_TIMESTEPPING
 
@@ -1969,7 +2020,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     {
         /* make sure smoothing length of non-gas particles doesn't change too much in one timestep */
         double dt_divv = 0.1 / (MIN_REAL_NUMBER + All.cf_a2inv*fabs(pp[p].Particle_DivVel)); // with new integration accuracy in gravtree, we may not need to be super-conservative here. old code used pre-factor 0.25 here, see if we can get away with the larger value which is standard for gas below
-        if(dt_divv < dt) {dt = dt_divv;}
+        TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_divv, ML_TS_LIM_AGS_SIDM_FUZZY);
         double dt_cour = 2. * All.CourantFac * (Get_Particle_Size_AGS_P(p, pp)*All.cf_atime) / (MIN_REAL_NUMBER + 0.5*pp[p].AGS_vsig); // can be generous here, really the signal velocity isn't that important in the collisionless case, but it is important with some of the physics above //
 #if defined(CBE_INTEGRATOR_OWN_MESH)
 #if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
@@ -1991,11 +2042,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                 if(!(m_b > 0)) continue;
                 const double m_eff = DMAX(m_b, All.CBEMassEffFloor * pp[p].Mass);
                 const double rate_m = DMAX(fabs(pp[p].CBE_basis_out_rate_dt[b][0]), fabs(pp[p].CBE_basis_moments_dt[b][0]));
-                if(rate_m > MIN_REAL_NUMBER) {double dt_m = 0.1 * m_eff / rate_m; if(dt_m < dt) {dt = dt_m;}}
+                if(rate_m > MIN_REAL_NUMBER) {double dt_m = 0.1 * m_eff / rate_m; TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_m, ML_TS_LIM_AGS_SIDM_FUZZY);}
             }
         }
 #endif
-        if(dt_cour < dt) {dt = dt_cour;}
+        TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_cour, ML_TS_LIM_AGS_SIDM_FUZZY);
     }
 #endif
 
@@ -2006,9 +2057,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         /* fuzzy DM admits longitudinal waves with group velocity =(hbar/m_dm)*k, so need a courant criterion, but because of scaling with k (like diffusion), timestep is quadratic in resolution */
         double L_particle_ags_x = Get_Particle_Size_AGS_P(p, pp) * All.cf_atime;
         double dt_cour_ags_fuzzy = 0.25 * (L_particle_ags_x*L_particle_ags_x) / All.ScalarField_hbar_over_mass; // wavespeed of resolve-able waves
-        if(dt_cour_ags_fuzzy < dt) {dt = dt_cour_ags_fuzzy;}
+        TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_cour_ags_fuzzy, ML_TS_LIM_AGS_SIDM_FUZZY);
         dt_cour_ags_fuzzy = 0.25 * L_particle_ags_x / sqrt(MIN_REAL_NUMBER + (10./9.)*pp[p].AGS_Numerical_QuantumPotential/pp[p].Mass); // wavespeed based on 'stored' sub-grid energy [can get comparable]
-        if(dt_cour_ags_fuzzy < dt) {dt = dt_cour_ags_fuzzy;}
+        TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_cour_ags_fuzzy, ML_TS_LIM_AGS_SIDM_FUZZY);
     }
 #endif
 
@@ -2045,10 +2096,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             dt_courant = pic_mhd_gyro_courant_dt(dt_courant, charge_to_mass_ratio_dimensionless, B2, beta2, lorentz_units);
         }
 #endif
-        if(dt_courant < dt) dt = dt_courant;
+        TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_courant, ML_TS_LIM_AGS_SIDM_FUZZY);
     }
 #ifdef GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION
-    if(pp[p].Type>-1) {double dt_inj = 0.1 * pp[p].KernelRadius / C_LIGHT_CODE_REDUCED; if(pp[p].Type==4) {dt_inj*=0.25;} if(dt_inj < dt) {dt = dt_inj;}}
+    if(pp[p].Type>-1) {double dt_inj = 0.1 * pp[p].KernelRadius / C_LIGHT_CODE_REDUCED; if(pp[p].Type==4) {dt_inj*=0.25;} TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_inj, ML_TS_LIM_RAD_CR);}
 #endif
 #endif
 
@@ -2082,7 +2133,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                 }
             }
 #endif
-            if(dt_courant < dt) dt = dt_courant;
+            TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_courant, ML_TS_LIM_GAS_COURANT);
 #ifdef GENERAL_RELATIVITY
             {
                 /* (the C/C++ GR code also limited the change of the conserved energy tau per step to 10% of tau: removed, since with the Courant limit
@@ -2104,7 +2155,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                    Not applied to test particles (GR_TEST_PARTICLE: geodesics, no hydro; their u is a placeholder) */
 #ifndef GR_TEST_PARTICLE
                 if((ac > MIN_REAL_NUMBER) && (cell[p].InternalEnergy > 0) && (cell[p].InversionKeptU == 0))
-                    {dt = DMIN(dt, sqrt(2.*GR_TIMESTEP_ENERGY_FRAC*cell[p].InternalEnergy/(hstar*Wl*Wl*Wl))/ac);}
+                    {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, sqrt(2.*GR_TIMESTEP_ENERGY_FRAC*cell[p].InternalEnergy/(hstar*Wl*Wl*Wl))/ac, ML_TS_LIM_GAS_COURANT);}
 #endif
             }
 #endif
@@ -2112,7 +2163,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             if(solid_material_is_elastic(cell[p].CompositionType) && cell[p].ElasticFiniteVolumeTimestep > 0) /* the solids' finite-volume step limit (constants.h) */
             {
                 double dt_finite_volume = ELASTIC_FINITE_VOLUME_COURANT * cell[p].ElasticFiniteVolumeTimestep;
-                if(dt_finite_volume < dt) {dt = dt_finite_volume;}
+                TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_finite_volume, ML_TS_LIM_GAS_COURANT);
             }
 #endif
 
@@ -2133,7 +2184,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                 const double p_thermal = cell[p].Pressure * All.cf_a3inv;
                 const double dt_battery = eta_battery * sqrt(b_sq + eps_battery * p_thermal)
                                           / cell[p].DtB_battery_magnitude;
-                if(dt_battery < dt) {dt = dt_battery;}
+                TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_battery, ML_TS_LIM_DIFFUSION);
             }
 #endif
 
@@ -2157,9 +2208,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef SUPER_TIMESTEP_DIFFUSION
                 if(dt_conduction < dt_superstep_explicit) dt_superstep_explicit = dt_conduction; // explicit time-step
                 double dt_advective = dt_conduction * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + L_cond_inv))*All.cf_atime / L_cond);
-                if(dt_advective < dt) dt = dt_advective; // 'advective' timestep: needed to limit super-stepping
+                TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_advective, ML_TS_LIM_DIFFUSION); // 'advective' timestep: needed to limit super-stepping
 #else
-                if(dt_conduction < dt) dt = dt_conduction; // normal explicit time-step
+                TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_conduction, ML_TS_LIM_DIFFUSION); // normal explicit time-step
 #endif
             }
 #endif
@@ -2197,14 +2248,14 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                     double eta_OA = fabs(cell[p].Eta_MHD_OhmicResistivity_Coeff) + fabs(cell[p].Eta_MHD_AmbiPolarDiffusion_Coeff), eta_H = cell[p].Eta_MHD_HallEffect_Coeff;
                     double relax_exponent = MHD_NON_IDEAL_REDUCED_C_CODE * MHD_NON_IDEAL_REDUCED_C_CODE * dt_conduction * eta_OA / (MIN_REAL_NUMBER + eta_OA*eta_OA + eta_H*eta_H);
                     if((dt_conduction > dt_nonideal) && (relax_exponent >= 10.)) {dt_nonideal = dt_conduction;}
-                    if(dt_nonideal < dt) {dt = dt_nonideal;}
+                    TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_nonideal, ML_TS_LIM_DIFFUSION);
                 }
 #elif defined(SUPER_TIMESTEP_DIFFUSION)
                 if(dt_conduction < dt_superstep_explicit) dt_superstep_explicit = dt_conduction; // explicit time-step
                 double dt_advective = dt_conduction * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + L_cond_inv))*All.cf_atime / L_cond);
-                if(dt_advective < dt) dt = dt_advective; // 'advective' timestep: needed to limit super-stepping
+                TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_advective, ML_TS_LIM_DIFFUSION); // 'advective' timestep: needed to limit super-stepping
 #else
-                if(dt_conduction < dt) dt = dt_conduction; // normal explicit time-step
+                TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_conduction, ML_TS_LIM_DIFFUSION); // normal explicit time-step
 #endif
             }
 #endif
@@ -2229,12 +2280,14 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                     dt_conduction = L_cr_weak * coeff_inv; /* streaming allows weaker timestep criterion because it's really an advection equation */
                     explicit_timestep_on = 0;
 #endif
+                    bool cr_has_real_limit = true;
 #ifdef GALSF
                     /* for multi-physics problems, we will use a more aggressive timestep criterion
                      based on whether or not the cosmic ray physics are relevant for what we are modeling */
                     if((cell[p].CosmicRayEnergy[k_CRegy]==0)||(cell[p].DtCosmicRayEnergy[k_CRegy]==0))
                     {
                         dt_conduction = 10. * dt;
+                        cr_has_real_limit = false;
                     } else {
                         double delta_cr = dt_conduction*fabs(cell[p].DtCosmicRayEnergy[k_CRegy]);
                         double dL_cr = CRPressureGradScaleLength / (L_particle*All.cf_atime);
@@ -2253,9 +2306,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                         if(dt_prefac_diffusion > 1) {dt_conduction *= 0.5;}
                         if(dt_conduction < dt_superstep_explicit) dt_superstep_explicit = dt_conduction; // explicit time-step
                         double dt_advective = dt_conduction * DMAX(1 , DMAX(L_cr_strong,L_cr_weak)/L_cr_strong);
-                        if(dt_advective < dt) dt = dt_advective; // 'advective' timestep: needed to limit super-stepping
+                        if(cr_has_real_limit) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_advective, ML_TS_LIM_RAD_CR);}
+                        else if(dt_advective < dt) {dt = dt_advective;}
                     } else {
-                        if(dt_conduction < dt) dt = dt_conduction; // this is an advective timestep and super-stepping doesn't apply
+                        if(cr_has_real_limit) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_conduction, ML_TS_LIM_RAD_CR);}
+                        else if(dt_conduction < dt) {dt = dt_conduction;}
                     }
 #else
                     double cr_m1_speed = CRFLUID_REDUCED_C_CODE(k_CRegy); // pull for use below
@@ -2265,18 +2320,20 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                         {
                             double dt_courant_CR = cosmic_ray_transport_dt_impl(p, k_CRegy, L_particle, pp, cell);
                             dt_conduction = dt_courant_CR; // per TK, strictly enforce this timestep //
-                        } else {dt_conduction=10.*dt;}
+                            cr_has_real_limit = true;
+                        } else {dt_conduction=10.*dt; cr_has_real_limit = false;}
                     } else {
                         double dt_courant_CR = cosmic_ray_courant_dt_impl(L_particle, cr_m1_speed);
                         dt_conduction = dt_courant_CR; // per TK, strictly enforce this timestep //
+                        cr_has_real_limit = true;
                     }
-                    if(dt_conduction < dt) {
+                    if(cr_has_real_limit) {
 #ifdef TRANSPORT_SUBCYCLE
-                        cell[p].Transport_Dt_Subcycle = DMIN(cell[p].Transport_Dt_Subcycle, dt_conduction);
+                        if(dt_conduction < dt) {cell[p].Transport_Dt_Subcycle = DMIN(cell[p].Transport_Dt_Subcycle, dt_conduction);}
                         double dt_max_hydro = TRANSPORT_SUBCYCLE * dt_conduction;
-                        if(dt_max_hydro < dt) {dt = dt_max_hydro;}
+                        TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_max_hydro, ML_TS_LIM_RAD_CR);
 #else
-                        dt = dt_conduction; // normal explicit time-step
+                        TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_conduction, ML_TS_LIM_RAD_CR);
 #endif
                     }
 #endif
@@ -2311,9 +2368,15 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                     cell[p].Transport_Dt_Subcycle = DMIN(cell[p].Transport_Dt_Subcycle, dt_rad);
                     /* limit hydro dt so the subcycle cap is never exceeded, while allowing subcycling speedup */
                     double dt_max_hydro = (TRANSPORT_SUBCYCLE - 0.5) * dt_rad; /* -0.5 safety margin for rounding */
-                    if(dt_max_hydro < dt) {dt = dt_max_hydro;}
+                    TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_max_hydro, ML_TS_LIM_RAD_CR);
 #else
-                    dt = dt_rad; // set the actual radiation timestep!
+                    TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_rad, ML_TS_LIM_RAD_CR); // set the actual radiation timestep!
+#endif
+                } else if(dt_rad < 1.e8 * dt) {
+#ifdef TRANSPORT_SUBCYCLE
+                    TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, (TRANSPORT_SUBCYCLE - 0.5) * dt_rad, ML_TS_LIM_RAD_CR);
+#else
+                    TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, dt_rad, ML_TS_LIM_RAD_CR);
 #endif
                 }
             }
@@ -2340,15 +2403,15 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef SUPER_TIMESTEP_DIFFUSION
                 if(dt_viscosity < dt_superstep_explicit) dt_superstep_explicit = dt_viscosity; // explicit time-step
                 double dt_advective = dt_viscosity * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + dv_mag))*All.cf_atime / L_visc);
-                if(dt_advective < dt) dt = dt_advective; // 'advective' timestep: needed to limit super-stepping
+                TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_advective, ML_TS_LIM_DIFFUSION); // 'advective' timestep: needed to limit super-stepping
 #else
-                if(dt_viscosity < dt) dt = dt_viscosity; // normal explicit time-step
+                TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_viscosity, ML_TS_LIM_DIFFUSION); // normal explicit time-step
 #endif
             }
 #endif
 
 #if defined(GRAIN_BACKREACTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
-            if(6.*pp[p].Grain_AccelTimeMin < dt) {dt = 6.*pp[p].Grain_AccelTimeMin;}
+            TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, 6.*pp[p].Grain_AccelTimeMin, ML_TS_LIM_AGS_SIDM_FUZZY);
 #endif
 
 
@@ -2359,7 +2422,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                 for(k_species=0;k_species<NUM_METAL_SPECIES;k_species++)
                 {
                     double dt_tdiff = L_tdiff*L_tdiff / (1.0e-33 + cell[p].TD_DiffCoeff); // here, we use DIFFUSIVITIES, so there is no extra density power in the equation //
-                    if(dt_tdiff < dt) dt = dt_tdiff; // normal explicit time-step
+                    TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_tdiff, ML_TS_LIM_DIFFUSION); // normal explicit time-step
                 }
 #endif
             }
@@ -2374,7 +2437,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             double vsig1 =  sqrt( cell[p].effective_soundspeed()*cell[p].effective_soundspeed() + vA2_for_vsig );
 
             dt_courant = 0.8 * All.CourantFac * (All.cf_atime*L_particle) / vsig1; // 2.0 factor may be added (PFH) //
-            if(dt_courant < dt) {dt = dt_courant;}
+            TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_courant, ML_TS_LIM_GAS_COURANT);
 #endif
 
             /* make sure that the velocity divergence does not imply a too large change of density or kernel length in the step */
@@ -2383,7 +2446,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             if(divVel != 0)
             {
                 dt_divv = 1.5 / fabs(All.cf_a2inv * divVel);
-                if(dt_divv < dt) {dt = dt_divv;}
+                TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_divv, ML_TS_LIM_GAS_DIVV);
             }
 #else
             (void)dt_divv;
@@ -2392,13 +2455,17 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 
 #if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)
                 /* gas cannot step larger than major updates to turbulent driving routine */
-                if (dt_turb_driving > 0 && dt > dt_turb_driving) {dt = dt_turb_driving;}
+                if (dt_turb_driving > 0) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_turb_driving, ML_TS_LIM_GLOBAL_CAP);}
 #endif
 
 
 #ifdef SUPER_TIMESTEP_DIFFUSION
             /* now use the timestep information above to limit the super-stepping timestep */
             {
+                const int super_j_before = cell[p].Super_Timestep_j;
+                if(dt_superstep_explicit < 1.e8 * dt) {
+                    TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, dt_superstep_explicit, ML_TS_LIM_DIFFUSION);
+                }
                 const int N_substeps = SuperTimestepDenoms::N_SUBSTEPS; /*!< number of sub-steps per super-timestep for super-timestepping algorithm */
 #ifndef GIZMO_TIMESTEP_ASSIGN_DEVICE
                 static const SuperTimestepDenoms super_denoms = make_super_timestep_denoms();
@@ -2461,6 +2528,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                     }
                 }
                 if(dt < dt_touse) {dt = dt_touse;} // set the actual timestep [now that we've appropriately checked everything above] //
+                if(super_j_before > 0 || cell[p].Super_Timestep_j > 0) {
+                    TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, 0.0, ML_TS_LIM_DIFFUSION);
+                }
             }
 #endif
 
@@ -2471,9 +2541,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                significant fraction of the internal energy (> 10%), to improve operator-split accuracy. */
             if(cell[p].NuclearEnergyGenerationRate != 0 && cell[p].InternalEnergy > 0) {
                 double de_last = fabs(cell[p].NuclearEnergyGenerationRate) * dt; /* approx energy change at current dt */
-                if(de_last > 0.5 * cell[p].InternalEnergy) { /* would change u by >50% */
-                    double dt_nuclear = 0.5 * cell[p].InternalEnergy / fabs(cell[p].NuclearEnergyGenerationRate);
-                    if(dt_nuclear > 0 && dt_nuclear < dt) dt = dt_nuclear;
+                double dt_nuclear = 0.5 * cell[p].InternalEnergy / fabs(cell[p].NuclearEnergyGenerationRate);
+                if(dt_nuclear > 0) {
+                    TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, dt_nuclear, ML_TS_LIM_RAD_CR);
+                    if(de_last > 0.5 * cell[p].InternalEnergy && dt_nuclear < dt) {dt = dt_nuclear;}
                 }
             }
 #endif
@@ -2481,7 +2552,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         } // closes if(pp[p].Type == 0) [gas particle check] //
 
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION /* the solve of this step precedes the assignment, so its marks are above Ti_Current */
-    if(pp[p].Type == 0 && All.PhotoionMaxTimestep > 0) {if(cell[p].PhotoionizedUntil > All.Ti_Current) {dt = DMIN(dt, All.PhotoionMaxTimestep / UNIT_TIME_IN_YR);}}
+    if(pp[p].Type == 0 && All.PhotoionMaxTimestep > 0) {if(cell[p].PhotoionizedUntil > All.Ti_Current) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, All.PhotoionMaxTimestep / UNIT_TIME_IN_YR, ML_TS_LIM_RAD_CR);}}
 #endif
 
 
@@ -2489,7 +2560,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     /* Reduce time-step if this particle got interaction probabilities > 0.2 during the last time-step */
     if((1 << pp[p].Type) & (DM_SIDM))
     {
-        if(pp[p].dtime_sidm > 0) {if(pp[p].dtime_sidm < dt) {dt = pp[p].dtime_sidm;}}
+        if(pp[p].dtime_sidm > 0) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, pp[p].dtime_sidm, ML_TS_LIM_AGS_SIDM_FUZZY);}
         if(dt > 0)
         {
             double p_target = 0.2; // desired maximum probability per timestep
@@ -2500,7 +2571,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #else
             double p_dt = prob_of_interaction(pp[p].Mass, pp[p].Mass, 0., pp[p].AGS_KernelRadius, pp[p].AGS_KernelRadius, dV, dt); // probability of interacting with another DM particle well within kernel, assuming same mass, H, and V~signalvel, for current timestep dt
 #endif
-            if(p_dt > p_target) {dt *= p_target / p_dt;}
+            if(p_dt > p_target) {
+                TS_OVERWRITE_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt * (p_target / p_dt), ML_TS_LIM_AGS_SIDM_FUZZY);
+            } else if(out_dt_uncov != nullptr && p_dt > 0.0) {
+                TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, dt * (p_target / p_dt), ML_TS_LIM_AGS_SIDM_FUZZY);
+            }
         }
     }
 #endif
@@ -2538,7 +2613,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         /* Stellar evolution and feedback run on the undilated physical clock. */
         dt_stellar_evol *= timestep_dilation_factor(p, pp);
 #endif
-        if(dt_stellar_evol>0) {if(dt_stellar_evol<dt) {dt = dt_stellar_evol;}}
+        if(dt_stellar_evol>0) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_stellar_evol, ML_TS_LIM_STELLAR_EVOL);}
     }
 #endif
 #if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
@@ -2548,7 +2623,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         dt_star *= timestep_dilation_factor(p, pp);
 #endif
 #ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
-        if(dt > dt_star) { /* the star's state is in its record, which this kernel does not hold: replay on the host */
+        if(dt > dt_star || (out_dt_uncov != nullptr && dt_uncov_loc > dt_star)) { /* the star's state is in its record, which this kernel does not hold: replay on the host */
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
             pp[p].TimestepDilationFactor = old_dilation;
 #endif
@@ -2558,7 +2633,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             return -1;
         }
 #else
-        if(dt > dt_star && single_star_is_alive(p)) {dt = dt_star;}
+        if((dt > dt_star || (out_dt_uncov != nullptr && dt_uncov_loc > dt_star)) && single_star_is_alive(p)) {
+            TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_star, ML_TS_LIM_STELLAR_EVOL);
+        }
 #endif
     }
 #endif
@@ -2568,7 +2645,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     if(is_particle_a_special_zoom_target(p))
     {
         double dt_special_max = 1000./UNIT_TIME_IN_YR; // set a maximum physical timestep to prevent this centering from jumping
-        if(dt > dt_special_max) {dt = dt_special_max;}
+        TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_special_max, ML_TS_LIM_GLOBAL_CAP);
     }
 #endif
 
@@ -2603,11 +2680,14 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
         if(dt_accr > dt_evol) {dt_accr=dt_evol;}
 #endif
-        if(dt_accr > 0 && dt_accr < dt) {dt = dt_accr;}
+        if(dt_accr > 0) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_accr, ML_TS_LIM_SINK_BINARY);}
 
         double dt_ngbs = 4.1 * get_physical_timestep_from_timebin(pp[p].Sink_TimeBinGasNeighbor, p, pp); /* standard wakeup-type threshold: use this by default here, unless dynamical interaction important (e.g. back-rx term from oscillation of sink c-o-m, which is important for single-sink sims */
         if(dt_ngbs > 0) {dt_ngbs = DMAX(dt_ngbs, All.MinSizeTimestep);} /* neighbours on steps below the floor only exist while a snapshot restart ramps everything up from its smallest step (IO_GRADUAL_SNAPSHOT_RESTART); that ramp, not this limiter, holds the sink's step down then */
-        if(dt > dt_ngbs && dt_ngbs > 0) {dt = 1.01 * dt_ngbs; }
+        if(dt_ngbs > 0) {
+            if(dt > dt_ngbs) {dt = 1.01 * dt_ngbs;}
+            TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, 1.01 * dt_ngbs, ML_TS_LIM_SINK_BINARY);
+        }
 
 #if defined(SINGLE_STAR_TIMESTEPPING)
 	    if(pp[p].DensityAroundParticle > 0)
@@ -2621,7 +2701,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             eps = DMAX(eps, KERNEL_CORE_SIZE*pp[p].AGS_KernelRadius);
 #endif
             double dt_ff = sqrt(2*All.ErrTolIntAccuracy * pow(eps*All.cf_atime,3) / (All.G * pp[p].Mass)); // fraction of the freefall time of the nearest gas particle from rest
-            if(dt > dt_ff && dt_ff > 0) {dt = 1.01 * dt_ff;}
+            if(dt_ff > 0) {
+                if(dt > dt_ff) {dt = 1.01 * dt_ff;}
+                TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, 1.01 * dt_ff, ML_TS_LIM_SINK_BINARY);
+            }
 
             double L_particle = pp[p].Get_Particle_Size();
             double vsig = pp[p].Sink_SurroundingGasVel;
@@ -2629,7 +2712,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             vsig += pp[p].MaxFeedbackVel;
 #endif
             double dt_cour_sink = All.CourantFac * (L_particle*All.cf_atime) / vsig;
-            if(dt > dt_cour_sink && dt_cour_sink > 0 && isfinite(dt_cour_sink)) {dt = 1.01 * dt_cour_sink;}
+            if(dt_cour_sink > 0 && isfinite(dt_cour_sink)) {
+                if(dt > dt_cour_sink) {dt = 1.01 * dt_cour_sink;}
+                TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, 1.01 * dt_cour_sink, ML_TS_LIM_SINK_BINARY);
+            }
         }
         double t_sink_born = pp[p].StellarAge;
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
@@ -2638,7 +2724,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         if(t_sink_born == All.Time)
         {   // want a brand new sink to be on the lowest occupied timebin
             double dt_min =  get_physical_timestep_from_timebin(LowestOccupiedTimeBinGlobal, p, pp); /* over all tasks: this task's own lowest bin would tie the step to the domain decomposition */
-            if(dt > dt_min && dt_min > 0) dt = 1.01 * dt_min;
+            if(dt_min > 0) {
+                if(dt > dt_min) {dt = 1.01 * dt_min;}
+                TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, 1.01 * dt_min, ML_TS_LIM_SINK_BINARY);
+            }
         }
 #endif // SINGLE_STAR_TIMESTEPPING
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
@@ -2647,7 +2736,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             double mdot_spawn = single_star_wind_mdot(p,1); // also (re)decides the star's wind_mode
             if((mdot_spawn > 0) && (pp[p].wind_mode == 1)) { // one wind cell per step at most; when the winds are injected continuously instead, there is no wind cell to pace
                 double dm_spawn = target_mass_for_wind_spawning(p), dt_spawn = dm_spawn / mdot_spawn;
-                if(dt > dt_spawn && dt_spawn > 0) {dt = 1.01 * dt_spawn;}
+                if(dt_spawn > 0) {
+                    if(dt > dt_spawn) {dt = 1.01 * dt_spawn;}
+                    TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, 1.01 * dt_spawn, ML_TS_LIM_SINK_BINARY);
+                }
             }}
 #endif
 #ifdef SINGLE_STAR_FB_SNE
@@ -2657,27 +2749,30 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             eps = DMAX(eps, pp[p].SinkRadius);
 #endif
             double t_clear=eps/single_star_SN_velocity(p);
-            if(t_clear > 0 && dt > 0) {dt=DMIN(dt, DMAX(0.5*t_clear, 1.01*All.MinSizeTimestep));}; // time needed spawned wind particles to clear the sink so that we don't spawn on top of them (leading to progressively smaller timesteps from each spawn until crashing the code)
+            if(t_clear > 0 && dt > 0) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, DMAX(0.5*t_clear, 1.01*All.MinSizeTimestep), ML_TS_LIM_SINK_BINARY);}; // time needed spawned wind particles to clear the sink so that we don't spawn on top of them (leading to progressively smaller timesteps from each spawn until crashing the code)
         }
 #endif
 #endif
     } // if(pp[p].Type == 5)
 
 #if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) /* KYSu: here for de-bugging jet injection model right now */
-    if((pp[p].Type==5) || (pp[p].Type==0 && pp[p].ID==All.SpawnedWindCellID && cell[p].IniDen<0)) {if(dt>All.Sink_spawn_injectionradius/All.Sink_outflow_velocity && All.Sink_spawn_injectionradius>0 && All.Sink_outflow_velocity>0) {dt=All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;}}
+    if((pp[p].Type==5) || (pp[p].Type==0 && pp[p].ID==All.SpawnedWindCellID && cell[p].IniDen<0)) {if(All.Sink_spawn_injectionradius>0 && All.Sink_outflow_velocity>0) {TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, All.Sink_spawn_injectionradius/All.Sink_outflow_velocity, ML_TS_LIM_SINK_BINARY);}}
 #endif
 #endif // SINK_PARTICLES
 
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
-    if(CBE_INTEGRATOR_RAD_DOES_TYPE(pp[p].Type))
-        dt = All.CourantFac * KERNEL_CORE_SIZE * Get_Particle_Size_AGS_P(p, pp) * All.cf_atime
-             / (2.0 * C_LIGHT_CODE_REDUCED);
+    if(CBE_INTEGRATOR_RAD_DOES_TYPE(pp[p].Type)) {
+        TS_OVERWRITE_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id,
+            All.CourantFac * KERNEL_CORE_SIZE * Get_Particle_Size_AGS_P(p, pp) * All.cf_atime / (2.0 * C_LIGHT_CODE_REDUCED),
+            ML_TS_LIM_RAD_CR);
+    }
 #endif
 
 
 
     /* convert the physical timestep to dloga if needed. Note: If comoving integration has not been selected, All.cf_hubble_a=1. */
     dt *= All.cf_hubble_a;
+    if(out_dt_uncov != nullptr && dt_uncov_loc < 0.5 * MAX_REAL_NUMBER) {dt_uncov_loc *= All.cf_hubble_a;}
 
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
     if(pp[p].Type == 5) {
@@ -2688,15 +2783,17 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             const double min_ticks = 2. * All.Timebase_interval * timestep_dilation_factor(p, pp);
             const double min_step = 1.01 * DMAX(All.MinSizeTimestep, min_ticks);
             if(packet_mass > 0.) {
-                dt = DMIN(dt, DMAX(min_step, (packet_mass / wind_mdot) * All.cf_hubble_a));
+                TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, DMAX(min_step, (packet_mass / wind_mdot) * All.cf_hubble_a), ML_TS_LIM_SINK_BINARY);
             }
         }
     }
 #endif
 
     if(dt >= All.MaxSizeTimestep) {dt = All.MaxSizeTimestep;}
+    TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, All.MaxSizeTimestep, ML_TS_LIM_GLOBAL_CAP);
 
     if(dt >= dt_displacement) {dt = dt_displacement;}
+    TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, dt_displacement, ML_TS_LIM_GLOBAL_CAP);
 
     double dt_min_policy = All.MinSizeTimestep;
 #ifdef STELLAR_DILATION_LOCAL_FRAME
@@ -2711,9 +2808,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         const double h = KERNEL_CORE_SIZE * ForceSoftening_KernelRadius_P(p, pp);
         if(external_accel > 0. && h > 0.) {
             const double dt_external = sqrt(2. * All.ErrTolIntAccuracy * All.cf_atime * h / (external_accel * All.cf_a2inv));
-            dt = DMIN(dt, dt_external * All.cf_hubble_a * stellar_dilation);
+            TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, dt_external * All.cf_hubble_a * stellar_dilation, ML_TS_LIM_STELLAR_EVOL);
         }
-        dt = DMIN(dt, stellar_dilation * DMIN(All.MaxSizeTimestep, dt_displacement));
+        TS_LIMIT_UNCOVERED(dt, dt_uncov_loc, dt_uncov_id, stellar_dilation * DMIN(All.MaxSizeTimestep, dt_displacement), ML_TS_LIM_STELLAR_EVOL);
         dt_min_policy *= stellar_dilation;
     }
 #endif
@@ -2777,6 +2874,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         }
 #endif
         dt = dt_min_policy;
+        TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, 0.0, ML_TS_LIM_GLOBAL_CAP); /* fail-closed below MinSizeTimestep */
 #endif
     }
 
@@ -2812,10 +2910,22 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
          * floor below) so the caller's get_timestep_bin() stays in range. This is a
          * continuation sentinel for a dying run, NOT a recovered/physical timestep. */
         ti_step = 2;
+        TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id, 0.0, ML_TS_LIM_GLOBAL_CAP);
 #endif
     }
 
+    if(out_dt_uncov != nullptr) {
+        const double u_tl = (dt_uncov_loc < 0.5 * MAX_REAL_NUMBER && dilation_fac > 0.0)
+                          ? (dt_uncov_loc / dilation_fac) : MAX_REAL_NUMBER;
+        *out_dt_uncov = (isfinite(u_tl) && u_tl > 0.0) ? u_tl : 0.0;
+    }
+    if(out_uncov_id != nullptr) {*out_uncov_id = dt_uncov_id;}
     return ti_step;
 }
+
+#undef TS_RECORD_UNCOVERED
+#undef TS_LIMIT_UNCOVERED
+#undef TS_OVERWRITE_UNCOVERED
+#undef TS_LIMIT_ML_COVERED
 
 #endif /* timestep assignment */

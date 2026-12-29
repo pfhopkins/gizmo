@@ -232,18 +232,26 @@ void find_timesteps(void)
 #else
         0.0;
 #endif
-    auto compute_raw_step = [&](int idx) -> integertime {
+    auto compute_raw_step = [&](int idx, double *out_u = nullptr, uint8_t *out_uid = nullptr) -> integertime {
 #ifdef FORCE_EQUAL_TIMESTEPS
         (void)idx;
+        if(out_u)   {*out_u   = 0.0;}
+        if(out_uid) {*out_uid = (uint8_t)ML_TS_LIM_GLOBAL_CAP;}
         return ti_min_glob;  /* note that the dilation factor is already applied to ti_min_glob above - re-applying here would double-count it */
 #else
         double aphys_loc;
-        integertime ts_loc = get_timestep(idx, &aphys_loc, 0);
+        integertime ts_loc = get_timestep(idx, &aphys_loc, 0, out_u, out_uid);
 #if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-        if(ts_loc < 0) {ts_loc = ti_min_glob;}
+        if(ts_loc < 0) {
+            ts_loc = ti_min_glob;
+            if(out_u)   {*out_u   = 0.0;}
+            if(out_uid) {*out_uid = (uint8_t)ML_TS_LIM_GLOBAL_CAP;}
+        }
         if(is_particle_a_special_zoom_target(idx)) {
             if(ts_loc > ti_min_glob) {ts_loc = ti_min_glob;}
             if(ts_loc > ti_max_glob) {ts_loc = ti_max_glob;}
+            if(out_u)   {*out_u   = 0.0;}
+            if(out_uid) {*out_uid = (uint8_t)ML_TS_LIM_GLOBAL_CAP;}
         }
 #endif
         return ts_loc;
@@ -256,6 +264,14 @@ void find_timesteps(void)
     bool allow_inplace = true;
 #ifdef ML_SUPERSTEP
     if(ml_ss_two_pass) {allow_inplace = false;}
+    const bool s4a_census_on = ml_superstep_s4a_census_enabled() && (n_steps > 0) && (n_steps <= (long)INT_MAX);
+    double  *s4a_d_uncov = nullptr;
+    uint8_t *s4a_d_uid   = nullptr;
+    std::vector<double>  s4a_h_uncov;
+    std::vector<uint8_t> s4a_h_uid;
+    if(s4a_census_on && allow_inplace && try_device) {
+        (void)ml_superstep_s4a_census_acquire_dev_bufs((int)n_steps, &s4a_d_uncov, &s4a_d_uid);
+    }
 #endif
 #ifdef GRAVITY_DEEP_ORBIT
     allow_inplace = false;
@@ -265,7 +281,11 @@ void find_timesteps(void)
 #endif
     const bool assigned_inplace = allow_inplace && try_device && (n_steps <= (long)INT_MAX) &&
         gpu_timestep_assign_inplace((int) n_steps, dt_displacement, dt_turb_drv,
-                                    &gpu_events, &gpu_n_events, &gpu_flags);
+                                    &gpu_events, &gpu_n_events, &gpu_flags
+#ifdef ML_SUPERSTEP
+                                    , s4a_d_uncov, s4a_d_uid
+#endif
+                                    );
 
     if(assigned_inplace)
     {
@@ -275,12 +295,29 @@ void find_timesteps(void)
          * never serialize on the host CPU before the linked-list timebin update. */
         std::vector<int> fb_pos;
         std::vector<integertime> fb_raw;
+#ifdef ML_SUPERSTEP
+        std::vector<int>     fb_act_k;
+        std::vector<double>  fb_uncov;
+        std::vector<uint8_t> fb_uid;
+        const bool track_fb_u = (s4a_d_uncov != nullptr && s4a_d_uid != nullptr);
+#endif
         for(int ev_k = 0; ev_k < gpu_n_events; ev_k++) {
             if(gpu_events[ev_k].host_fallback != 0) {fb_pos.push_back(ev_k);}
         }
         const int n_fb = (int) fb_pos.size();
         if(n_fb > 0) {
             fb_raw.resize((size_t) n_fb);
+#ifdef ML_SUPERSTEP
+            if(track_fb_u) {
+                try {
+                    fb_act_k.resize((size_t)n_fb, -1);
+                    fb_uncov.resize((size_t)n_fb, 0.0);
+                    fb_uid.resize((size_t)n_fb, (uint8_t)ML_TS_LIM_GLOBAL_CAP);
+                } catch(...) {
+                    fb_act_k.clear(); fb_uncov.clear(); fb_uid.clear();
+                }
+            }
+#endif
             const bool fb_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_fb);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(fb_threaded)
@@ -288,8 +325,21 @@ void find_timesteps(void)
             for(int k = 0; k < n_fb; k++) {
                 const TimestepChangeEvent &ev = gpu_events[fb_pos[k]];
                 if(ev.host_fallback == 1) {domain_record_step_work(ev.idx);}
-                fb_raw[k] = compute_raw_step(ev.idx);
+#ifdef ML_SUPERSTEP
+                if(!fb_act_k.empty()) {
+                    fb_act_k[k] = ev.act_k;
+                    fb_raw[k] = compute_raw_step(ev.idx, &fb_uncov[k], &fb_uid[k]);
+                } else
+#endif
+                {
+                    fb_raw[k] = compute_raw_step(ev.idx);
+                }
             }
+#ifdef ML_SUPERSTEP
+            if(!fb_act_k.empty()) {
+                ml_superstep_s4a_patch_dev_fallbacks(n_fb, fb_act_k.data(), fb_uncov.data(), fb_uid.data());
+            }
+#endif
         }
         int fb_cursor = 0;
         for(int ev_k = 0; ev_k < gpu_n_events; ev_k++)
@@ -418,8 +468,23 @@ void find_timesteps(void)
             use_fused_parallel = false;
         }
     }
+#ifdef ML_SUPERSTEP
+    if(s4a_census_on) {
+        try {
+            s4a_h_uncov.assign((size_t)n_steps, 0.0);
+            s4a_h_uid.assign((size_t)n_steps, (uint8_t)ML_TS_LIM_GLOBAL_CAP);
+        } catch(...) {
+            s4a_h_uncov.clear(); s4a_h_uid.clear();
+        }
+    }
+#endif
     const bool assigned_on_device = use_fused_parallel && try_device &&
-        gpu_timestep_assign(step_bin_arr.data(), (int) n_steps, dt_displacement, dt_turb_drv);
+        gpu_timestep_assign(step_bin_arr.data(), (int) n_steps, dt_displacement, dt_turb_drv
+#ifdef ML_SUPERSTEP
+                            , s4a_h_uncov.empty() ? nullptr : s4a_h_uncov.data(),
+                              s4a_h_uid.empty()   ? nullptr : s4a_h_uid.data()
+#endif
+                            );
     if(use_fused_parallel)
     {
         const int *act = ActiveParticleList.data();
@@ -439,7 +504,12 @@ void find_timesteps(void)
               }
             else
               {
-                const integertime ts_k = compute_raw_step(ii);
+                const integertime ts_k = compute_raw_step(ii
+#ifdef ML_SUPERSTEP
+                    , s4a_h_uncov.empty() ? nullptr : &s4a_h_uncov[(size_t)k],
+                      s4a_h_uid.empty()   ? nullptr : &s4a_h_uid[(size_t)k]
+#endif
+                );
                 resolve_step_and_bin(ii, ts_k, &step.ti, &step.bin, &any_ti_step_one, &any_past_timeline_end);
               }
         }
@@ -483,7 +553,12 @@ void find_timesteps(void)
             binold = P[i].TimeBin;
         } else {
             if(!records_threaded) {domain_record_step_work(i);}   /* this step's work, before the timebin below changes */
-            ti_step = compute_raw_step(i);
+            ti_step = compute_raw_step(i
+#ifdef ML_SUPERSTEP
+                , s4a_h_uncov.empty() ? nullptr : &s4a_h_uncov[(size_t)k_act],
+                  s4a_h_uid.empty()   ? nullptr : &s4a_h_uid[(size_t)k_act]
+#endif
+            );
             int hit_one = 0, hit_end = 0;
             resolve_step_and_bin(i, ti_step, &ti_step, &bin, &hit_one, &hit_end);
             binold = P[i].TimeBin;
@@ -530,6 +605,15 @@ void find_timesteps(void)
                 while(ti_min > ti_step) {ti_min >>= 1;}
                 ti_step = ti_min;
                 bin = get_timestep_bin(ti_step);
+#ifdef ML_SUPERSTEP
+                if(!s4a_h_uncov.empty()) {
+                    const double u_tb = (double)ti_step * All.Timebase_interval;
+                    if(u_tb < s4a_h_uncov[(size_t)k_act]) {
+                        s4a_h_uncov[(size_t)k_act] = u_tb;
+                        s4a_h_uid[(size_t)k_act]   = (uint8_t)ML_TS_LIM_GLOBAL_CAP;
+                    }
+                }
+#endif
             }
         }
 
@@ -635,6 +719,15 @@ void find_timesteps(void)
         if(All.Ti_Current == TIMEBASE) {ti_step = 0;} /* we here finish the last timestep. */
         All.PM_Ti_begstep = All.PM_Ti_endstep;
         All.PM_Ti_endstep = All.PM_Ti_begstep + ti_step;
+    }
+#endif
+
+#ifdef ML_SUPERSTEP
+    if(s4a_census_on) {
+        ml_superstep_s4a_record_census((int)n_steps, assigned_inplace,
+                                       s4a_d_uncov, s4a_d_uid,
+                                       s4a_h_uncov.empty() ? nullptr : s4a_h_uncov.data(),
+                                       s4a_h_uid.empty()   ? nullptr : s4a_h_uid.data());
     }
 #endif
 
@@ -1397,7 +1490,8 @@ double radiation_transport_dt(int p, double dt, double size, double csnd, double
 }
 #endif
 
-integertime get_timestep(int p, double *aphys, int flag)
+integertime get_timestep(int p, double *aphys, int flag,
+                         double *out_dt_uncov, uint8_t *out_uncov_id)
 {
     const double dt_turb_drv =
 #if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)
@@ -1405,7 +1499,8 @@ integertime get_timestep(int p, double *aphys, int flag)
 #else
         0.0;
 #endif
-    return timestep_raw_step(p, aphys, flag, dt_displacement, dt_turb_drv, P, CellP);
+    return timestep_raw_step(p, aphys, flag, dt_displacement, dt_turb_drv, P, CellP,
+                             out_dt_uncov, out_uncov_id);
 }
 
 
