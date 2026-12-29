@@ -6512,7 +6512,7 @@ struct transport_field_team_unpacker {
 /* Generic device-side compact ghost pack/unpack directly against canonical HBM P[]/CellP[]
  * (eliminates host NVLink-C2C random scatter/gather of 4+ KB CellP structs during subcycle
  * ghost refreshes under TRANSPORT_SUBCYCLE_COOLING / CR / generic RT configs). */
-int transport_substep_generic_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
+static int transport_substep_generic_ghost_pack_device_impl(const int *d_slots, char *d_buf, int n, size_t rb, bool unfenced)
 {
     const size_t expected_rb = transport_substep_ghost_record_bytes_ssot();
     if(expected_rb == 0 || rb != expected_rb
@@ -6546,7 +6546,9 @@ int transport_substep_generic_ghost_pack_device(const int *d_slots, char *d_buf,
                 transport_field_team_packer<Kokkos::TeamPolicy<Exec>::member_type> packer{team, dst};
                 transport_substep_ghost_fields(P_d[s], C_d[s], packer);
             });
-        if(ghost_pack_fence_deferred()) {
+        if(unfenced) {
+            if(tsub_check_launch_error_unfenced("tsub_ghost_pack_dev", n)) {return -1;}
+        } else if(ghost_pack_fence_deferred()) {
             if(tsub_check_launch_error_unfenced("tsub_ghost_pack_dev", n)) {return -1;}
             ghost_pack_note_deferred_launch(transport_subcycle_pack_finish_deferred, n);
         } else {
@@ -6567,6 +6569,16 @@ int transport_substep_generic_ghost_pack_device(const int *d_slots, char *d_buf,
         return -1;
     }
     return 1;
+}
+
+int transport_substep_generic_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    return transport_substep_generic_ghost_pack_device_impl(d_slots, d_buf, n, rb, /*unfenced=*/false);
+}
+
+int transport_substep_generic_ghost_pack_device_enqueue(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    return transport_substep_generic_ghost_pack_device_impl(d_slots, d_buf, n, rb, /*unfenced=*/true);
 }
 
 int transport_substep_generic_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,

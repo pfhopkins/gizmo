@@ -6113,16 +6113,17 @@ static int gx_plan_recv_slot_wait(GhostPlanBuffers::RecvSlot &slot)
     return 1;
 }
 
-static int gx_plan_recv_slot_poll(GhostPlanBuffers::RecvSlot &slot)
+static int gx_plan_recv_slot_poll(GhostPlanBuffers::RecvSlot &slot, bool allow_wait = true)
 {
-    if(!slot.in_use || !slot.reader_done) {return 1;}
+    if(!slot.in_use) {return 1;}
+    if(!slot.reader_done) {return allow_wait ? 1 : 0;}
     const int status = gizmo_gpu_stream_event_query(slot.reader_done);
     if(status == 1) {
         slot.in_use = 0;
         return 1;
     }
-    if(status < 0) {return gx_plan_recv_slot_wait(slot);}
-    return 1;
+    if(status < 0) {return allow_wait ? gx_plan_recv_slot_wait(slot) : 0;}
+    return allow_wait ? 1 : 0;
 }
 
 static int gx_plan_recv_acquire(GhostPlanBuffers &wire, size_t need, int &slot_idx, const char *label)
@@ -6594,9 +6595,10 @@ int ghost_corridor_plan_can_restore_now(size_t rec_bytes, int require_inactive_r
     if(max_ns > 0 && (!g_corridor_bufs.d_send_buf || g_corridor_bufs.d_send_cap < (size_t)max_ns * rec_bytes)) {return 0;}
     if(max_nr > 0) {
         const size_t need_r = (size_t)max_nr * rec_bytes;
-        /* Both receive slots must be idle so gx_plan_recv_acquire() cannot encounter
-         * a failing event poll/wait on an unrelated busy slot. */
-        if(g_corridor_bufs.recv[0].in_use || g_corridor_bufs.recv[1].in_use) {return 0;}
+        /* Poll non-blocking first so completed async receive slots do not falsely decline
+         * readiness; keep rejection on pending or query-error slots without blocking. */
+        if(!gx_plan_recv_slot_poll(g_corridor_bufs.recv[0], /*allow_wait=*/false)
+           || !gx_plan_recv_slot_poll(g_corridor_bufs.recv[1], /*allow_wait=*/false)) {return 0;}
         bool have_slot = false;
         for(int i = 0; i < 2; ++i) {
             if(g_corridor_bufs.recv[i].buf && g_corridor_bufs.recv[i].cap >= need_r

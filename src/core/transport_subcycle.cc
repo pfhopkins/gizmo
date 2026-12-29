@@ -134,7 +134,8 @@ extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 extern void transport_substep_kick_hbm_ensure_host_export(void);
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
 extern int transport_substep_kick_inplace_gpu_prepare(const int *, int, int, int can_borrow_dev_csr = 0);
-extern int transport_subcycle_kick_inplace_gpu(int, double, struct transport_level_rows, int, int);
+extern int transport_subcycle_kick_inplace_gpu(int, double, struct transport_level_rows, int, int,
+                                               int async_next_class = -1, size_t async_rb = 0);
 extern void transport_substep_kick_inplace_gpu_invalidate(void);
 extern int transport_substep_kick_inplace_gpu_is_valid(void);
 #endif
@@ -4034,7 +4035,24 @@ void transport_subcycle_kick(int transport_sub)
     if(!was_hbm_active && (transport_sub == 0 || !transport_substep_kick_inplace_gpu_is_valid())) {
         (void)transport_substep_kick_inplace_gpu_prepare(gizmo_sym_active_indices, gizmo_sym_num_active, kick_backend, /*can_borrow_dev_csr=*/1);
     }
-    if(!was_hbm_active && transport_subcycle_kick_inplace_gpu(n_act, sub_frac, levels_now, 1, kick_backend)) {
+    int inplace_async_class = -1;
+    size_t inplace_async_rb = 0;
+#if defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER) && !defined(COOLING_OPERATOR_SPLIT) \
+    && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_INJECTION_AT_SHOCKS) \
+    && (N_CR_PARTICLE_BINS >= 4) && !defined(RT_SOLVER_EXPLICIT) \
+    && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+    if(!is_last && NTask > 1 && g_level_ghost_strides_valid
+       && ghost_provenance_epoch() == g_level_ghost_epoch
+       && !g_substep_run_on_host && !g_substep_kick_run_on_host) {
+        const size_t cr_rb = transport_substep_ghost_record_bytes();
+        if(cr_rb > 0) {
+            inplace_async_class = transport_level_stride_class_for_round(transport_sub);
+            inplace_async_rb = cr_rb;
+        }
+    }
+#endif
+    if(!was_hbm_active && transport_subcycle_kick_inplace_gpu(n_act, sub_frac, levels_now, 1, kick_backend,
+                                                              inplace_async_class, inplace_async_rb)) {
         if(is_last) {
             /* Single fence drains deferred flux+kick kernels, checks GPU errors, and releases CSR/borrowed pointer. */
             transport_substep_cache_release();
