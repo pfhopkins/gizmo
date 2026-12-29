@@ -285,6 +285,7 @@ struct MlOpCoolingCtx {
         double z0;
         double dt;
         double ne0;
+        double hi0;
         double duh;
         double f_umag;
         double f_uv;
@@ -526,9 +527,9 @@ static bool cool_build_samples_collective(MPI_Comm comm,
     int n_tasks_tr = 1;
     MPI_Comm_size(comm, &n_tasks_tr);
     std::vector<int> base_idx;
-    std::vector<double> base_u0, base_rho_code, base_ne0, base_z, base_dt, base_duh;
+    std::vector<double> base_u0, base_rho_code, base_ne0, base_hi0, base_z, base_dt, base_duh;
     std::vector<double> base_dt_mid, base_dt_eq;
-    std::vector<double> mid_u, mid_ne, eq_u, eq_ne;
+    std::vector<double> mid_u, mid_ne, mid_hi, eq_u, eq_ne, eq_hi;
     int pre_ok = 1;
     try {
         std::vector<int> t_bins[5];
@@ -556,6 +557,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
             const double u0 = std::max(u_min, (double)CellP[i].InternalEnergy);
             const double rho_c = std::max(1.0e-30, (double)CellP[i].Density);
             const double ne0 = std::max(0.0, std::min(2.0, (double)CellP[i].Ne));
+            const double hi0 = std::max(0.0, std::min(1.0, (double)CellP[i].HI));
 #ifdef METALS
             const double z0 = std::max(0.0, (double)P[i].Metallicity[0]);
 #else
@@ -567,6 +569,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
             base_u0.push_back(u0);
             base_rho_code.push_back(rho_c);
             base_ne0.push_back(ne0);
+            base_hi0.push_back(hi0);
             base_z.push_back(z0);
             base_dt.push_back(dt_i);
             base_duh.push_back(duh);
@@ -577,15 +580,17 @@ static bool cool_build_samples_collective(MPI_Comm comm,
         const int nb_loc = (int)base_idx.size();
         mid_u.assign((size_t)nb_loc, 0.0);
         mid_ne.assign((size_t)nb_loc, 0.0);
+        mid_hi.assign((size_t)nb_loc, 0.0);
         eq_u.assign((size_t)nb_loc, 0.0);
         eq_ne.assign((size_t)nb_loc, 0.0);
+        eq_hi.assign((size_t)nb_loc, 0.0);
         if(nb_loc > 0) {
             if(!ml_cooling_eval_exact_batch(nb_loc, base_idx.data(), base_u0.data(), base_rho_code.data(),
                                             base_dt_mid.data(), base_ne0.data(), mid_u.data(), mid_ne.data(),
-                                            nullptr, nullptr, nullptr) ||
+                                            nullptr, nullptr, nullptr, nullptr, mid_hi.data()) ||
                !ml_cooling_eval_exact_batch(nb_loc, base_idx.data(), mid_u.data(), base_rho_code.data(),
                                             base_dt_eq.data(), mid_ne.data(), eq_u.data(), eq_ne.data(),
-                                            nullptr, nullptr, nullptr)) {
+                                            nullptr, nullptr, nullptr, nullptr, eq_hi.data())) {
                 pre_ok = 0;
             }
         }
@@ -601,7 +606,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
      * {0.75x, 1x, 1.5x} density x {0.5x, 1.25x} dt perturbations; Strang super-step mode (slot 1)
      * keeps wider {0.5x, 1x, 6x} compression x {0.25x, 0.5x} dt coverage. */
     std::vector<int> s_idx;
-    std::vector<double> s_u0, s_rho_code, s_dt, s_ne0, s_z, s_duh;
+    std::vector<double> s_u0, s_rho_code, s_dt, s_ne0, s_hi0, s_z, s_duh;
     std::vector<double> s_u1, s_ne1, s_hi1;
     int eval_ok = 1;
     try {
@@ -613,6 +618,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
             for(int stage = 0; stage < 3; stage++) {
                 const double u_st  = (stage == 0) ? base_u0[(size_t)q] : ((stage == 1) ? mid_u[(size_t)q] : eq_u[(size_t)q]);
                 const double ne_st = (stage == 0) ? base_ne0[(size_t)q] : ((stage == 1) ? mid_ne[(size_t)q] : eq_ne[(size_t)q]);
+                const double hi_st = (stage == 0) ? base_hi0[(size_t)q] : ((stage == 1) ? mid_hi[(size_t)q] : eq_hi[(size_t)q]);
                 for(int rm = 0; rm < 3; rm++) {
                     for(int h = 0; h < 2; h++) {
                         const double dt_s  = h_mult[h] * base_dt[(size_t)q];
@@ -627,6 +633,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
                         s_rho_code.push_back(base_rho_code[(size_t)q] * rho_mult[rm]);
                         s_dt.push_back(dt_s);
                         s_ne0.push_back(ne_st);
+                        s_hi0.push_back(hi_st);
                         s_z.push_back(base_z[(size_t)q]);
                         s_duh.push_back(duh_s);
                     }
@@ -685,8 +692,8 @@ static bool cool_build_samples_collective(MPI_Comm comm,
             r.x[9]  = cool_feat_fmol(i_cell, CellP);
             r.x[10] = cool_feat_is_hii(i_cell, CellP);
             r.y0    = xi1 - xi_post;
-            r.ne1   = std::max(0.0, std::min(1.5, s_ne1[(size_t)k]));
-            r.hi1   = std::max(0.0, std::min(1.0, s_hi1[(size_t)k]));
+            r.ne1   = std::max(0.0, std::min(1.5, s_ne1[(size_t)k])) - s_ne0[(size_t)k];
+            r.hi1   = std::max(0.0, std::min(1.0, s_hi1[(size_t)k])) - s_hi0[(size_t)k];
             bool fin = std::isfinite(r.y0) && std::isfinite(r.ne1) && std::isfinite(r.hi1) && fabs(r.y0) < 20.0;
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {if(!std::isfinite(r.x[d])) {fin = false;}}
             if(!fin) {continue;}
@@ -1313,8 +1320,9 @@ static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
             ne0v.push_back(ne0);
             duhv.push_back(duh);
             u1_ml.push_back(cool_xi_to_u(xi1, norm.u_min));
-            ne1_ml.push_back(DMAX(0.0, DMIN(1.5, yout[1])));
-            hi1_ml.push_back(DMAX(0.0, DMIN(1.0, yout[2])));
+            const double hi0_c = DMAX(0.0, DMIN(1.0, (double)CellP[i].HI));
+            ne1_ml.push_back(DMAX(0.0, DMIN(1.5, ne0 + yout[1])));
+            hi1_ml.push_back(DMAX(0.0, DMIN(1.0, hi0_c + yout[2])));
         }
         const int n_chk = (int)idx.size();
         if(n_chk > 0) {
@@ -1873,8 +1881,8 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {loc_raw.push_back(xraw[d]);}
             for(int a = 0; a < ML_COOL_NN_AUX_MAX; a++) {loc_raw.push_back(0.0);}
             loc_raw.push_back(dxi);
-            loc_raw.push_back(std::max(0.0, std::min(1.5, r.ne1)));
-            loc_raw.push_back(std::max(0.0, std::min(1.0, r.hi1)));
+            loc_raw.push_back(std::max(0.0, std::min(1.5, r.ne1)) - r.ne0);
+            loc_raw.push_back(std::max(0.0, std::min(1.0, r.hi1)) - r.hi0);
             for(int a = 0; a < ML_COOL_NN_AUX_MAX; a++) {loc_raw.push_back(0.0);}
             loc_raw.push_back(1.0);
             if(n_aux > 0) {
@@ -2514,6 +2522,7 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
 #endif
                 row.dt     = dtime;
                 row.ne0    = std::max(0.0, std::min(2.0, (double)CellP[i].Ne));
+                row.hi0    = std::max(0.0, std::min(1.0, (double)CellP[i].HI));
                 row.duh    = cool_compute_unsplit_du_hydro(i, P, CellP, dtime);
                 row.f_umag = cool_feat_log_umag(i, CellP);
                 row.f_uv   = cool_feat_log_radflux_uv(i, CellP);
@@ -2614,8 +2623,8 @@ void ml_op_cooling_live_capture_end(void)
                 const double true_dxi = cool_u_to_xi(std::max(norm.u_min, (double)CellP[i].InternalEnergy), norm.u_min)
                                       - cool_u_to_xi(u_post, norm.u_min);
                 const double eu  = yout[0] - true_dxi;
-                const double ene = std::max(0.0, std::min(1.5, yout[1])) - (double)CellP[i].Ne;
-                const double ehi = std::max(0.0, std::min(1.0, yout[2])) - (double)CellP[i].HI;
+                const double ene = std::max(0.0, std::min(1.5, r.ne0 + yout[1])) - (double)CellP[i].Ne;
+                const double ehi = std::max(0.0, std::min(1.0, r.hi0 + yout[2])) - (double)CellP[i].HI;
                 se_u += eu * eu; se_ne += ene * ene; se_hi += ehi * ehi;
                 n_eval++;
                 g_cool_ctx.live_cap_audit_bin_se[sb][0] += eu * eu;
@@ -3244,9 +3253,10 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                 }
             }
             const double yh_n  = yhelium(i, kp);
+            const double hi0_d = DMAX(0.0, DMIN(1.0, (double)kc[i].HI));
             double unew  = cool_xi_to_u(xi1, norm.u_min);
-            double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, yout[1]));
-            double nH0_n = DMAX(0.0, DMIN(1.0, yout[2]));
+            double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, ne0 + yout[1]));
+            double nH0_n = DMAX(0.0, DMIN(1.0, hi0_d + yout[2]));
             /* Physical species closure check: standard cooling tracks total neutral H (HI+H2), so
              * 1 <= ne + nHI <= 1 + 2*yHe; CHIMES tracks atomic HI separately and validates via
              * check_constraint_equations(), so only upper bound applies under CHIMES. */
@@ -3564,9 +3574,10 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
             }
         }
         const double yh_n  = yhelium(i, P);
+        const double hi0_h = DMAX(0.0, DMIN(1.0, (double)CellP[i].HI));
         double unew  = cool_xi_to_u(xi1, norm.u_min);
-        double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, yout[1]));
-        double nH0_n = DMAX(0.0, DMIN(1.0, yout[2]));
+        double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, ne0 + yout[1]));
+        double nH0_n = DMAX(0.0, DMIN(1.0, hi0_h + yout[2]));
         const double sum_sp = ne1 + nH0_n;
 #ifdef CHIMES
         const double sum_sp_lo = 0.0;
@@ -3966,7 +3977,7 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                 const double u_cooled = cool_xi_to_u(xi1, u_min);
                 dq_cool[(size_t)g] += (u_cooled - u_half[(size_t)g]);
                 u_cur[(size_t)g]    = std::max(u_min, u_cooled * f_pdv_half[(size_t)g]);
-                ne_cur[(size_t)g]   = std::max(0.0, std::min(1.5, yout[1]));
+                ne_cur[(size_t)g]   = std::max(0.0, std::min(1.5, ne_cur[(size_t)g] + yout[1]));
             }
         } else {
             std::fill(is_ood.begin(), is_ood.end(), 1u);

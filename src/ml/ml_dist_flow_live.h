@@ -38,9 +38,10 @@
 
 namespace ml_dist_live {
 
-constexpr int ML_DL_MAX_JMP       = 6;      /* jmp = 1..6 (2x..64x deep-sync collapse!) */
+constexpr int ML_DL_MAX_JMP       = 8;      /* jmp = 1..8 (2x..256x deep-sync collapse!) */
+constexpr int ML_DL_OP_SLOTS      = 6;      /* Engine 1 slots (keeps total <= ML_MAX_SLOTS_TOTAL=104) */
 constexpr int ML_DL_SAMPLE_CAP    = 256;    /* max sampled members/rank for shadow audit */
-constexpr int ML_DL_AUDIT_CADENCE = 10;     /* forward native shadow audit every 10 live windows */
+constexpr int ML_DL_AUDIT_CADENCE = 12;     /* forward native shadow audit every 12 live windows */
 constexpr int ML_DL_MAX_RANK_MEM  = 131072; /* bounded per-rank HBM3e scratch (~12 MiB) */
 
 /* Stage 3B-v2: 18 scale-free Galilean-invariant multi-scale features -> 48 -> 48 -> 6
@@ -412,7 +413,7 @@ static inline void dl_init_if_needed(void)
     }
     MlOperatorSpec sp{};
     std::snprintf(sp.name, sizeof(sp.name), "%s", "dist_kin_live");
-    sp.n_slots = ML_DL_MAX_JMP;
+    sp.n_slots = ML_DL_OP_SLOTS;
     sp.sample_stride = ML_DL_KIN_STRIDE;
     sp.topology_invariant = 1;
     sp.arch.in_dim = ML_DL_KIN_IN;
@@ -443,7 +444,7 @@ static inline void dl_init_if_needed(void)
     g_dl_ctx.op_kin_id = ml_engine_register_operator(sp, false);
     if(g_dl_ctx.op_kin_id >= 0) {
         /* Uniform owner_rank = 0 across ALL MPI ranks (mandatory for ml_registry_owner_digest_matches) */
-        for(int s = 0; s < ML_DL_MAX_JMP; s++) {
+        for(int s = 0; s < ML_DL_OP_SLOTS; s++) {
             (void)ml_engine_set_slot_owner(g_dl_ctx.op_kin_id, s, 0);
         }
     }
@@ -595,7 +596,7 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
         const bool next_ml_ready = (!next_js.last_had_ml && next_js.train_sub > 0);
         const bool want_climb = (g_dl_ctx.cur_jmp < ML_DL_MAX_JMP &&
                                  g_dl_ctx.probe_cooldown <= 0 &&
-                                 g_dl_ctx.wins_since_audit >= 3 &&
+                                 g_dl_ctx.wins_since_audit >= 2 &&
                                  !g_dl_ctx.shadow.active &&
                                  (next_js.audit_fail < 2 || next_ml_ready));
         if(need_periodic_audit && !g_dl_ctx.shadow.active) {
@@ -763,7 +764,7 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
             sh.r_scale      = r_sc;
             sh.samples.clear();
             g_dl_ctx.wins_since_audit = 0;
-            if(chosen_jmp > g_dl_ctx.cur_jmp) {g_dl_ctx.probe_cooldown = 16;}
+            if(chosen_jmp > g_dl_ctx.cur_jmp) {g_dl_ctx.probe_cooldown = 4;}
         }
         g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
         return false;
@@ -832,8 +833,9 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
         std::vector<double> h_par;
         bool use_ml = false;
         if(s_idx >= 0 && s_idx < ML_DL_MAX_JMP && g_dl_ctx.jmps[s_idx].use_ml_res && g_dl_ctx.op_kin_id >= 0) {
+            const int eng_slot = std::min(s_idx, ML_DL_OP_SLOTS - 1);
             MlModelLease lease{};
-            if(ml_engine_acquire_lease(g_dl_ctx.op_kin_id, s_idx, 0ULL, lease, /*host_sync_only=*/true)) {
+            if(ml_engine_acquire_lease(g_dl_ctx.op_kin_id, eng_slot, 0ULL, lease, /*host_sync_only=*/true)) {
                 h_par.assign(lease.arch.n_params, 0.0);
                 use_ml = ml_engine_copy_leased_params_host(lease, h_par.data(), lease.arch.n_params);
                 (void)ml_engine_release_lease_raw(lease, nullptr);
@@ -1283,8 +1285,9 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
     std::vector<double> cpar;
     bool has_ml = false;
     if(g_dl_ctx.op_kin_id >= 0) {
+        const int eng_slot = std::min(s_idx, ML_DL_OP_SLOTS - 1);
         MlModelLease lease{};
-        if(ml_engine_acquire_lease(g_dl_ctx.op_kin_id, s_idx, 0ULL, lease, /*host_sync_only=*/true)) {
+        if(ml_engine_acquire_lease(g_dl_ctx.op_kin_id, eng_slot, 0ULL, lease, /*host_sync_only=*/true)) {
             cpar.assign(lease.arch.n_params, 0.0);
             has_ml = ml_engine_copy_leased_params_host(lease, cpar.data(), lease.arch.n_params);
             (void)ml_engine_release_lease_raw(lease, nullptr);
@@ -1446,10 +1449,24 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
         }
     }
 
-    /* Submit ONE Engine 1 idle-GPU job on Rank 0 (priority 1.5 < ml_op_cooling 6.0 -> never starves cooling!) */
+    /* Submit ONE Engine 1 idle-GPU job on Rank 0 ONLY when no dist_kin_live slot has pending work
+     * (prevents self-preemption where re-submitting restarted in-flight jobs at step 80/128 -> done=0!),
+     * at priority 0.5 << ml_op_cooling 6.0 and quantum_steps=2 so every tiny idle window fits! */
     int glob_tr = 0;
     MPI_Allreduce(&js.train_n_rows, &glob_tr, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    if(g_dl_ctx.op_kin_id >= 0 && glob_tr >= 64 && js.train_sub < 6) {
+    int any_dl_busy = 0;
+    if(ThisTask == 0 && g_dl_ctx.op_kin_id >= 0) {
+        for(int ss = 0; ss < ML_DL_OP_SLOTS; ss++) {
+            MlDagSlotStatus st{};
+            if(ml_engine_dag_get_slot_status(g_dl_ctx.op_kin_id, ss, st) && ml_dag_slot_has_pending_work(st)) {
+                any_dl_busy = 1;
+                break;
+            }
+        }
+    }
+    MPI_Bcast(&any_dl_busy, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if(g_dl_ctx.op_kin_id >= 0 && !any_dl_busy && glob_tr >= 64 && js.train_sub < 6) {
+        const int eng_slot = std::min(s_idx, ML_DL_OP_SLOTS - 1);
         int n_ranks = 1;
         MPI_Comm_size(MPI_COMM_WORLD, &n_ranks);
         const int loc_d = (int)js.train_rows.size();
@@ -1470,19 +1487,19 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
             if(n_all >= 64) {
                 std::vector<uint64_t> skeys((size_t)n_all);
                 for(int q = 0; q < n_all; q++) {skeys[(size_t)q] = (uint64_t)q + 1ULL;}
-                if(ml_engine_stage_samples_host(g_dl_ctx.op_kin_id, s_idx, all_tr.data(),
+                if(ml_engine_stage_samples_host(g_dl_ctx.op_kin_id, eng_slot, all_tr.data(),
                                                 skeys.data(), nullptr, n_all, false)) {
                     MlDagRequest req{};
                     req.topology_epoch = topo_ep;
                     req.split_seed     = 0x3b1000ULL + (uint64_t)(s_idx * 100 + js.train_sub);
                     req.total_steps    = 128;
-                    req.quantum_steps  = 4;
-                    req.priority       = 1.5;
+                    req.quantum_steps  = 2;
+                    req.priority       = 0.5;
                     req.warm_start     = (js.train_sub > 0) ? 1 : 0;
                     req.local_only     = 0;
                     req.meta.valid     = 1;
                     for(int d = 0; d < ML_DL_KIN_IN; d++) {req.meta.in_min[d] = -2.0; req.meta.in_max[d] = 2.0;}
-                    if(ml_engine_dag_submit(g_dl_ctx.op_kin_id, s_idx, req) != 0ULL) {sub_ok = 1;}
+                    if(ml_engine_dag_submit(g_dl_ctx.op_kin_id, eng_slot, req) != 0ULL) {sub_ok = 1;}
                 }
             }
         }
