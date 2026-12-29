@@ -1546,7 +1546,7 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                     req.topology_epoch = topo_ep;
                     req.split_seed     = 0x3b1000ULL + (uint64_t)(s_idx * 100 + js.train_sub);
                     req.total_steps    = 128;
-                    req.quantum_steps  = 2;
+                    req.quantum_steps  = 16;
                     req.priority       = 2.0;
                     req.warm_start     = (js.train_sub > 0) ? 1 : 0;
                     req.local_only     = 0;

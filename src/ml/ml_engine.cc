@@ -420,7 +420,7 @@ static inline double ml_phase_max_cap_ms(int phase_id)
         return 1.00;
     }
     if(phase_id == ML_IDLE_PHASE_DOMAIN) {
-        return 0.25;
+        return 0.50;
     }
     return 0.10;
 }
@@ -755,9 +755,9 @@ void ml_engine_idle_window_end(int phase_id)
             } else {
                 g_phase_clean_streak[phase_id]++;
                 const double max_cap = ml_phase_max_cap_ms(phase_id);
-                if(g_phase_dur_cnt[phase_id] >= 6 && max_cap > 0.10 && g_phase_clean_streak[phase_id] >= 3) {
+                if(g_phase_dur_cnt[phase_id] >= 3 && max_cap > 0.10 && g_phase_clean_streak[phase_id] >= 2) {
                     const double p10_allow = 0.25 * ml_phase_p10_ms(phase_id);
-                    const double grown = std::min(max_cap, std::max(0.20, 1.50 * g_phase_cap_ms[phase_id]));
+                    const double grown = std::min(max_cap, std::max(0.25, 2.00 * g_phase_cap_ms[phase_id]));
                     if(p10_allow > g_phase_cap_ms[phase_id]) {
                         g_phase_cap_ms[phase_id] = std::min(grown, p10_allow);
                     }
@@ -4908,7 +4908,7 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
              * slot's measured per-row cost (launch overhead included), plus a reserve for the optimizer
              * update on the chunk that ends the step. A slot refused on cost 64 times in a row drops its
              * estimates and recalibrates. Steps of one block keep the whole-step rules. */
-            constexpr double ML_ENGINE_MAX_SINGLE_LAUNCH_MS = 0.50;
+            constexpr double ML_ENGINE_MAX_SINGLE_LAUNCH_MS = 1.00;
             const double launch_budget_ms = std::min(q_budget_ms, ML_ENGINE_MAX_SINGLE_LAUNCH_MS);
             const double launch_hard_ms   = std::min(q_hard_ms,   ML_ENGINE_MAX_SINGLE_LAUNCH_MS);
             const double fixed_ms  = g_dag_stats.est_fixed_ms;
@@ -5078,7 +5078,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     constexpr double ML_ENGINE_HARD_QUANTUM_CAP_MS = 0.25;
     const bool check_budget = (!ignore_budget && !is_explicit);
     const bool phase_valid  = (phase_id >= 0 && phase_id < ML_IDLE_N_PHASES);
-    const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 6);
+    const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 3);
     const double raw_avail_ms  = check_budget ? (phase_warm ? ml_phase_p10_ms(phase_id) : ml_phase_p25_ms(phase_id)) : 1.0e30;
     const double half_avail_ms = check_budget ? (0.50 * raw_avail_ms) : 1.0e30;
     const bool lp_preempt = g_bg_stream.low_priority_active;

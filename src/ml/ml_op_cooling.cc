@@ -40,7 +40,7 @@ constexpr int    ML_COOL_NN_AUX_MAX = 8;  /* Up to 8 dynamically discovered coup
 constexpr int    ML_COOL_OUT_DIM    = 3;  /* [dxi, ne1, hi1] */
 constexpr int    ML_COOL_TOT_IN     = ML_COOL_IN_DIM + ML_COOL_NN_AUX_MAX;   /* 19 */
 constexpr int    ML_COOL_TOT_OUT    = ML_COOL_OUT_DIM + ML_COOL_NN_AUX_MAX;  /* 11 */
-constexpr int    ML_COOL_H_DIM      = 26; /* 19->26->26->11 = 1,503 params -> 24 KB 2*W fits 8-lane coop-warp (256 GPU workers, 0 split steps!) */
+constexpr int    ML_COOL_H_DIM      = 44; /* 19->44->44->11 = 3,355 params -> L2-backed 8-lane coop-warp (256 GPU workers, 0 split steps!) */
 constexpr int    ML_COOL_REC_STRIDE = ML_COOL_TOT_IN + ML_COOL_TOT_OUT + 1;  /* 31 <= ML_MAX_ONLINE_SAMPLE_STRIDE (32) */
 constexpr int    ML_COOL_STRATA_N   = 16; /* 4 (log rho) x 4 (xi) joint support & per-stratum certification grid */
 
@@ -885,7 +885,7 @@ static bool cool_submit_async_slot_impl(MPI_Comm comm, int slot_id, uint64_t top
                 /* Converged initial publish (384 steps at lr=0.006, huber_delta=0.50),
          * followed by higher-step shadow refinement (512 steps) on the ping-pong slot while live! */
         dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 384;
-                dreq.quantum_steps  = 4;
+                dreq.quantum_steps  = 16;
                 dreq.priority       = 6.0;
                 dreq.warm_start     = 0;
                 dreq.local_only     = 0;
@@ -1404,7 +1404,7 @@ bool ml_op_cooling_init(void)
     /* Coarse non-divergence pre-gate in Engine 1; strict per-stratum physical holdout certification
      * (rmse <= 0.045, max <= 0.30, ne <= 0.06, hi <= 0.05, nn_aux & joint_dE <= 0.03) runs in
      * cool_poll_certify_slot_impl() so 1 outlier stratum never discards 15 accurate strata! */
-    op.gate               = {0.50, 2.50, 8.0, 0.1, 0.05};
+    op.gate               = {1.00, 3.00, 10.0, 0.1, 0.05};
     g_cool_ctx.op_id      = ml_engine_register_operator(op, false);
     return (g_cool_ctx.op_id >= 0);
 #else
@@ -2340,7 +2340,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         /* Converged initial publish (384 steps at lr=0.006, huber_delta=0.50),
          * followed by higher-step shadow refinement (512 steps) on the ping-pong slot while live! */
         dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 384;
-        dreq.quantum_steps  = 4;
+        dreq.quantum_steps  = 16;
         dreq.priority       = 6.0;
         dreq.warm_start     = 0;
         dreq.local_only     = 0;
@@ -4404,7 +4404,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
         dreq.topology_epoch = topo_ep;
         dreq.split_seed     = 0x20261229ULL ^ (uint64_t)All.NumCurrentTiStep;
         dreq.total_steps    = 384;
-        dreq.quantum_steps  = 4;
+        dreq.quantum_steps  = 16;
         dreq.priority       = 6.0;
         dreq.warm_start     = 0;
         dreq.local_only     = 0;
