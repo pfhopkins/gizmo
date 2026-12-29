@@ -75,7 +75,7 @@ constexpr double ML_PM_HIST_LMIN = -13.815510557964274; /* log(1e-6) */
 constexpr double ML_PM_HIST_LMAX =   2.302585092994046; /* log(10.0) */
 constexpr int ML_PM_SAMPLE_CAP   = 512;
 
-/* Audit gates (Stage 4B-PM v2: strict bulk + 99.9% tail + work + net-force + potential + tidal) */
+/* Audit gates (strict bulk + 99.9% tail + work + net-force + potential + tidal) */
 constexpr double ML_PM_GATE_P95_RMS     = 0.01;
 constexpr double ML_PM_GATE_P99_RMS     = 0.03;
 constexpr double ML_PM_GATE_P999_RMS    = 0.06;
@@ -1363,7 +1363,14 @@ static bool pm_run_full_audit(PmAuditMetrics &am)
                 const double dt3 = (double)d_pr[i].t[3] - (double)kp[i].tidal_tensorpsPM[0][1];
                 const double dt4 = (double)d_pr[i].t[4] - (double)kp[i].tidal_tensorpsPM[0][2];
                 const double dt5 = (double)d_pr[i].t[5] - (double)kp[i].tidal_tensorpsPM[1][2];
-                const double et = sqrt(dt0*dt0 + dt1*dt1 + dt2*dt2 + 2.0*(dt3*dt3 + dt4*dt4 + dt5*dt5)) / sig_t_eff;
+                /* Normalize PM tidal error by max(sig_t_PM, |tidal_tensorps_total|) since tidal_tensorpsPM
+                 * adds directly to tidal_tensorps (gravtree.cc:1190): protects PM-dominated IGM while
+                 * measuring true total-tidal accuracy inside tree-dominated collapsed halos. */
+                const double tt0 = (double)kp[i].tidal_tensorps[0][0], tt1 = (double)kp[i].tidal_tensorps[1][1], tt2 = (double)kp[i].tidal_tensorps[2][2];
+                const double tt3 = (double)kp[i].tidal_tensorps[0][1], tt4 = (double)kp[i].tidal_tensorps[0][2], tt5 = (double)kp[i].tidal_tensorps[1][2];
+                const double t_tot_f = sqrt(tt0*tt0 + tt1*tt1 + tt2*tt2 + 2.0*(tt3*tt3 + tt4*tt4 + tt5*tt5));
+                const double t_den   = (t_tot_f > sig_t_eff) ? t_tot_f : sig_t_eff;
+                const double et = sqrt(dt0*dt0 + dt1*dt1 + dt2*dt2 + 2.0*(dt3*dt3 + dt4*dt4 + dt5*dt5)) / t_den;
                 Kokkos::atomic_inc(&dh4[pm_hist_bin(et)]);
                 if(et > rmt) {rmt = et;}
 #endif
@@ -1414,7 +1421,11 @@ static bool pm_run_full_audit(PmAuditMetrics &am)
             const double dt3 = (double)g_pm.h_pred[(size_t)i].t[3] - (double)P[i].tidal_tensorpsPM[0][1];
             const double dt4 = (double)g_pm.h_pred[(size_t)i].t[4] - (double)P[i].tidal_tensorpsPM[0][2];
             const double dt5 = (double)g_pm.h_pred[(size_t)i].t[5] - (double)P[i].tidal_tensorpsPM[1][2];
-            const double et = sqrt(dt0*dt0 + dt1*dt1 + dt2*dt2 + 2.0*(dt3*dt3 + dt4*dt4 + dt5*dt5)) / sig_t_eff;
+            const double tt0 = (double)P[i].tidal_tensorps[0][0], tt1 = (double)P[i].tidal_tensorps[1][1], tt2 = (double)P[i].tidal_tensorps[2][2];
+            const double tt3 = (double)P[i].tidal_tensorps[0][1], tt4 = (double)P[i].tidal_tensorps[0][2], tt5 = (double)P[i].tidal_tensorps[1][2];
+            const double t_tot_f = sqrt(tt0*tt0 + tt1*tt1 + tt2*tt2 + 2.0*(tt3*tt3 + tt4*tt4 + tt5*tt5));
+            const double t_den   = (t_tot_f > sig_t_eff) ? t_tot_f : sig_t_eff;
+            const double et = sqrt(dt0*dt0 + dt1*dt1 + dt2*dt2 + 2.0*(dt3*dt3 + dt4*dt4 + dt5*dt5)) / t_den;
             loc_h[3 * ML_PM_HIST_BINS + pm_hist_bin(et)]++;
             if(et > loc_max[2]) {loc_max[2] = et;}
 #endif
@@ -2019,7 +2030,8 @@ void ml_pm_after_native(void)
                 /* Upgrade to a newly published neural generation ONLY on initial classical->neural transition,
                  * during a K climb, or when errors approach a gate — never burn shadow solves re-auditing at
                  * the same K when already passing far below every gate! */
-                const bool want_climb    = (g_pm.live_wins_at_k >= g_pm.climb_backoff && g_pm.cert_k_pm < ML_PM_MAX_K && g_pm.cooldown_calls <= 0);
+                const int min_wins_climb = (g_pm.cert_k_pm >= 8) ? std::max(2, g_pm.climb_backoff) : g_pm.climb_backoff;
+                const bool want_climb    = (g_pm.live_wins_at_k >= min_wins_climb && g_pm.cert_k_pm < ML_PM_MAX_K && g_pm.cooldown_calls <= 0);
                 const bool new_gen_ready = (g_pm.mode == 3 && has_lat && lat_gen != g_pm.cert_gen &&
                                             (g_pm.cert_gen == 0ULL || want_climb || approaching_gate));
                 if(new_gen_ready || want_climb) {
