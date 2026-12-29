@@ -668,6 +668,11 @@ struct MlSsLiveCtx
     int                      snap_vel_swapped      = 0;
     std::vector<double>      snap_saved_vel;
     bool                     snap_supp_stamp_valid = false;
+    int                     *d_prim_act_bin        = nullptr;
+    size_t                   d_prim_act_bin_cap    = 0u;
+    int                     *d_prim_act_idx        = nullptr;
+    int                     *d_prim_act_val        = nullptr;
+    size_t                   d_prim_act_n_cap      = 0u;
     long long                snap_supp_decomps     = 0LL;
     long long                snap_supp_rearranges  = 0LL;
     std::vector<MlParticleKey> snap_closing_supp_keys;
@@ -11478,26 +11483,77 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
 
         /* 3. Fused GPU/host COM + far-field + dilation + secondary-BH pass over NumPart
-         *    (runs ONLY after O(N_active) discovery certified a valid scale-free (R_CUT, b_cut)!). */
+         *    using ONE persistent O(N_active)-scattered device active-bin map (ZERO per-step
+         *    32 MiB cudaMalloc/H2D/cudaFree storms on 31.5M+ production runs!). */
         const bool use_gpu_prim = (!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
                                    gizmo_particle_storage_device_reads_in_place() &&
                                    NumPart >= 8192);
         int *d_act_bin_tmp = nullptr;
-        struct PrimDevAbGuard {
-            int **ptr;
-            ~PrimDevAbGuard() {if(*ptr) {gizmo_gpu_free_device(*ptr); *ptr = nullptr;}}
-        } prim_ab_guard{&d_act_bin_tmp};
+        int n_act_scat = 0;
         if(use_gpu_prim) {
             GIZMO_GPU_ENSURE_ALL_FRESH();
             const Kokkos::DefaultExecutionSpace ex_p{};
-            d_act_bin_tmp = (int *)gizmo_gpu_alloc_device((size_t)NumPart * sizeof(int), "ml_ss_prim_ab");
-            if(d_act_bin_tmp) {
-                Kokkos::deep_copy(ex_p,
-                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act_bin_tmp, (size_t)NumPart),
-                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(act_bin_by_p.data(), (size_t)NumPart));
-                ex_p.fence("ml_ss_prim_ab_h2d");
+            if((size_t)NumPart > g_ss_ctx.d_prim_act_bin_cap || !g_ss_ctx.d_prim_act_bin) {
+                if(g_ss_ctx.d_prim_act_bin) {gizmo_gpu_free_device(g_ss_ctx.d_prim_act_bin); g_ss_ctx.d_prim_act_bin = nullptr; g_ss_ctx.d_prim_act_bin_cap = 0u;}
+                const size_t new_cap = (size_t)std::max(NumPart, (int)All.MaxPart);
+                g_ss_ctx.d_prim_act_bin = (int *)gizmo_gpu_alloc_device(new_cap * sizeof(int), "ml_ss_prim_ab");
+                if(g_ss_ctx.d_prim_act_bin) {
+                    g_ss_ctx.d_prim_act_bin_cap = new_cap;
+                    int *db = g_ss_ctx.d_prim_act_bin;
+                    Kokkos::parallel_for("ml_ss_prim_ab_init", Kokkos::RangePolicy<>(ex_p, 0, (int)new_cap),
+                        KOKKOS_LAMBDA(const int i) {db[i] = -1;});
+                }
+            }
+            if(g_ss_ctx.d_prim_act_bin) {
+                d_act_bin_tmp = g_ss_ctx.d_prim_act_bin;
+                n_act_scat = std::min(n_act, (int)ActiveParticleList.size());
+                if(n_act_scat > 0) {
+                    if((size_t)n_act_scat > g_ss_ctx.d_prim_act_n_cap || !g_ss_ctx.d_prim_act_idx || !g_ss_ctx.d_prim_act_val) {
+                        if(g_ss_ctx.d_prim_act_idx) {gizmo_gpu_free_device(g_ss_ctx.d_prim_act_idx); g_ss_ctx.d_prim_act_idx = nullptr;}
+                        if(g_ss_ctx.d_prim_act_val) {gizmo_gpu_free_device(g_ss_ctx.d_prim_act_val); g_ss_ctx.d_prim_act_val = nullptr;}
+                        g_ss_ctx.d_prim_act_n_cap = 0u;
+                        const size_t ncap = std::max<size_t>((size_t)n_act_scat, 4096u);
+                        g_ss_ctx.d_prim_act_idx = (int *)gizmo_gpu_alloc_device(ncap * sizeof(int), "ml_ss_prim_ai");
+                        g_ss_ctx.d_prim_act_val = (int *)gizmo_gpu_alloc_device(ncap * sizeof(int), "ml_ss_prim_av");
+                        if(g_ss_ctx.d_prim_act_idx && g_ss_ctx.d_prim_act_val) {g_ss_ctx.d_prim_act_n_cap = ncap;}
+                    }
+                    if(g_ss_ctx.d_prim_act_idx && g_ss_ctx.d_prim_act_val) {
+                        Kokkos::deep_copy(ex_p,
+                            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_ss_ctx.d_prim_act_idx, (size_t)n_act_scat),
+                            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t)n_act_scat));
+                        Kokkos::deep_copy(ex_p,
+                            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_ss_ctx.d_prim_act_val, (size_t)n_act_scat),
+                            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(native_bins, (size_t)n_act_scat));
+                        int *db = d_act_bin_tmp;
+                        const int *di = g_ss_ctx.d_prim_act_idx;
+                        const int *dv = g_ss_ctx.d_prim_act_val;
+                        const int np_lim = (int)g_ss_ctx.d_prim_act_bin_cap;
+                        Kokkos::parallel_for("ml_ss_prim_ab_set", Kokkos::RangePolicy<>(ex_p, 0, n_act_scat),
+                            KOKKOS_LAMBDA(const int k) {
+                                const int idx = di[k];
+                                if(idx >= 0 && idx < np_lim) {db[idx] = dv[k];}
+                            });
+                    } else {
+                        d_act_bin_tmp = nullptr;
+                        n_act_scat = 0;
+                    }
+                }
             }
         }
+        struct PrimDevAbClearGuard {
+            int *db; const int *di; int n; int np_lim;
+            ~PrimDevAbClearGuard() {
+                if(db && di && n > 0) {
+                    const Kokkos::DefaultExecutionSpace ex_c{};
+                    int *b = db; const int *idx_a = di; const int lim = np_lim;
+                    Kokkos::parallel_for("ml_ss_prim_ab_clr", Kokkos::RangePolicy<>(ex_c, 0, n),
+                        KOKKOS_LAMBDA(const int k) {
+                            const int idx = idx_a[k];
+                            if(idx >= 0 && idx < lim) {b[idx] = -1;}
+                        });
+                }
+            }
+        } prim_ab_guard{d_act_bin_tmp, g_ss_ctx.d_prim_act_idx, n_act_scat, (int)g_ss_ctx.d_prim_act_bin_cap};
 
         double loc_mom[10] = {0.0}, glob_mom[10] = {0.0};
         int loc_min_in = TIMEBINS, loc_min_ext = TIMEBINS, loc_n_in = 0, loc_n_ext = 0, loc_in_inactive = 0;
@@ -17764,6 +17820,10 @@ void ml_superstep_finalize(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.finalized_once) {return;}
     g_ss_ctx.finalized_once = 1;
+    if(g_ss_ctx.d_prim_act_bin) {gizmo_gpu_free_device(g_ss_ctx.d_prim_act_bin); g_ss_ctx.d_prim_act_bin = nullptr; g_ss_ctx.d_prim_act_bin_cap = 0u;}
+    if(g_ss_ctx.d_prim_act_idx) {gizmo_gpu_free_device(g_ss_ctx.d_prim_act_idx); g_ss_ctx.d_prim_act_idx = nullptr;}
+    if(g_ss_ctx.d_prim_act_val) {gizmo_gpu_free_device(g_ss_ctx.d_prim_act_val); g_ss_ctx.d_prim_act_val = nullptr;}
+    g_ss_ctx.d_prim_act_n_cap = 0u;
     ml_dist_audit::ml_dist_audit_finalize_and_report();
     double loc_q3[3] = {g_ss_ctx.stat_q_cool_loc, g_ss_ctx.stat_q_cool_rec_loc, g_ss_ctx.stat_q_cool_nat_loc};
     double glob_q3[3] = {0.0, 0.0, 0.0};

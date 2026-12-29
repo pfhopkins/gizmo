@@ -5809,6 +5809,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 const double fg_c0[3] = {glob_m[10] / glob_m[0], glob_m[11] / glob_m[0], glob_m[12] / glob_m[0]};
                 for(int d = 0; d < 3; d++) {
                     x_c0_code[d] = fx_c0[d];
+                    v_c0_code[d] = fv_c0[d];
+                    g_c0_code[d] = fg_c0[d];
                     pm.x_com[d]  = fx_c0[d];
                     pm.v_com[d]  = fv_c0[d];
                     pm.a_com[d]  = glob_m[7 + d] / glob_m[0];
@@ -5876,7 +5878,17 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         MPI_Allreduce(&loc_renv,   &r_env_open,      1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(loc_va_mem,  glob_va_mem,      2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if(!(h_pock_soft_min < 1.0e29)) {h_pock_soft_min = 0.0;}
-        /* Conservative bounding sphere about certification center pm.x_com enclosing ALL members
+        /* Convert physical-frame pocket bounds into comoving code units matching P[j].Pos and
+         * ForceSoftening_KernelRadius_P when cwf_win.active (OPEN & CLOSE MUST check the exact
+         * same real galaxy center x_c0_code, NEVER relative pm.x_com=(0,0,0)!). */
+        const double inv_a0_open = cwf_win.active ? (1.0 / std::max(1.0e-12, cwf_win.a0)) : 1.0;
+        const double *xc_cert_open = cwf_win.active ? x_c0_code : pm.x_com;
+        const double *vc_cert_open = cwf_win.active ? v_c0_code : pm.v_com;
+        const double *ac_cert_open = cwf_win.active ? g_c0_code : pm.a_com;
+        h_pock_soft_min *= inv_a0_open;
+        h_pock_soft_max *= inv_a0_open;
+        r_env_open      *= inv_a0_open;
+        /* Conservative bounding sphere about certification center xc_cert_open enclosing ALL members
          * (including asymmetric pockets whose COM is offset from seed_x) plus 1% FP slack! */
         const double r_env_cert_open = std::max(r_cut, 1.01 * r_env_open);
         const int ext_g_visit_cap = cf_allow_full_grid_rebuild() ? 0 : std::max(4096, 16 * n_act);
@@ -5903,11 +5915,11 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
                 const double dt_chk = cwf_chk.dt_phys;
                 /* Per-member kinematic displacement bound with 1.5x mid-window excursion safety factor
-                 * (also checked against realized proposal endpoints below). */
+                 * (in code units matching r_cut and P[j].Pos). */
                 const double dr_in_chk = std::min(0.65 * r_cut,
-                    1.5 * (glob_va_mem[0] * dt_chk + 0.5 * glob_va_mem[1] * dt_chk * dt_chk));
+                    1.5 * (glob_va_mem[0] * dt_chk + 0.5 * glob_va_mem[1] * dt_chk * dt_chk) * inv_a0_open);
                 const double r_cert_dt = r_env_cert_open + dr_in_chk;
-                if(cf_certify_exterior_gravity_bound(pm.x_com, pm.v_com, pm.a_com, r_cert_dt,
+                if(cf_certify_exterior_gravity_bound(xc_cert_open, vc_cert_open, ac_cert_open, r_cert_dt,
                                                      (long long)glob_keys_sorted.size(), glob_m[0],
                                                      pm.G_const, dt_chk, v_char_open,
                                                      h_pock_soft_min, h_pock_soft_max, /*v_tol_frac=*/0.02,
@@ -6371,13 +6383,16 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                 }
                 double glob_real[2] = {0.0, 0.0};
                 MPI_Allreduce(loc_real, glob_real, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-                if(glob_real[0] > dr_in_certified * (1.0 + 1.0e-6) ||
-                   glob_real[1] > r_cert_certified * (1.0 + 1.0e-6)) {
-                    const double dr_real_pad = std::max(glob_real[0], std::min(0.65 * r_cut, 1.5 * glob_real[0]));
-                    const double r_cert_real = std::max(r_env_cert_open, 1.01 * glob_real[1]) + dr_real_pad;
+                const double inv_a1_try = cwf_try.active ? (1.0 / std::max(1.0e-12, cwf_try.a1)) : 1.0;
+                const double real_dr_code = glob_real[0] * inv_a1_try;
+                const double real_r1_code = glob_real[1] * inv_a1_try;
+                if(real_dr_code > dr_in_certified * (1.0 + 1.0e-6) ||
+                   real_r1_code > r_cert_certified * (1.0 + 1.0e-6)) {
+                    const double dr_real_pad = std::max(real_dr_code, std::min(0.65 * r_cut, 1.5 * real_dr_code));
+                    const double r_cert_real = std::max(r_env_cert_open, 1.01 * real_r1_code) + dr_real_pad;
                     set_tmp_excl_mask(1u);
                     const CfExtGravCert real_ext_c = cf_certify_exterior_gravity_bound(
-                        pm.x_com, pm.v_com, pm.a_com, r_cert_real,
+                        xc_cert_open, vc_cert_open, ac_cert_open, r_cert_real,
                         (long long)glob_keys_sorted.size(), glob_m[0],
                         pm.G_const, dt_try, v_char_open,
                         h_pock_soft_min, h_pock_soft_max, /*v_tol_frac=*/0.02,
