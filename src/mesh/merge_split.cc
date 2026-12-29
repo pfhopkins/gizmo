@@ -644,7 +644,6 @@ void merge_and_split_particles(void)
      * particle: only a flagged index does any work there, and the flags can only be
      * set on candidates. */
     std::vector<int> ms_flagged;
-    std::vector<double> ms_split_nearest_distance; /* per ms_flagged entry: distance to the nearest neighbour when a split was flagged */
 
     /* Modern path: prebuilt CSR neighbor list. Merges and splits rearrange local particles, so no ghost
      * pool is live here and the list holds local particles only: a neighbour owned by another task is
@@ -748,6 +747,8 @@ void merge_and_split_particles(void)
             if (P[ip].Type == 0 && CellP[ip].recent_refinement_flag == 1) continue;
 #if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
             if (check_if_sufficient_mergesplit_time_has_passed(ip) == 0) continue;
+#elif defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION)
+            if (P[ip].Type == 0 && check_if_sufficient_mergesplit_time_has_passed(ip) == 0) continue; /* the cooldown paces gas refinement; other types keep their own rules */
 #endif
 #endif
             const int want_merge = does_particle_need_to_be_merged(ip);
@@ -788,7 +789,6 @@ void merge_and_split_particles(void)
             }
         }
         ms_flagged.reserve((size_t)num_src);
-        ms_split_nearest_distance.reserve((size_t)num_src);
         gpu_neighbor_list_t gnl = {};
         std::vector<int> gnl_neighbors_host;
         int local_count = ghost_get_num_local();
@@ -1112,30 +1112,21 @@ void merge_and_split_particles(void)
                         if (wsum > 0) {Ptmp[i].target_share = wtar/wsum;}
                     }
 #endif
-                    ms_split_nearest_distance.push_back(0); /* kept aligned with ms_flagged; read only for splits */
                 }
             }
             else if (ms_src_kind[aa] == 2) {
                 /* a cell without a valid density has no volume to divide: it is not split on this step */
                 if ((P[i].Type == 0) && !((CellP[i].Density > 0) && isfinite(CellP[i].Density))) {continue;}
-                /* The daughters are placed within a fraction of the distance to the nearest neighbour, so that
-                   distance is taken over every neighbour in the list, including ones that are themselves about to
-                   split or merge. It is recorded now, before any cell is moved by the merges and splits applied
-                   below. With no neighbour at all, or one at exactly the same position, the cell is not split
-                   on this step. */
-                threshold_val = MAX_REAL_NUMBER;
-                for (int64_t nn = nl_start; nn < nl_end; nn++) {
+                /* a cell with no neighbour of its own type in its list has no local geometry to split along: it is not split on this step */
+                int has_neighbor = 0;
+                for (int64_t nn = nl_start; nn < nl_end && !has_neighbor; nn++) {
                     j = gnl_neighbors[nn];
                     if ((j < 0) || (j >= local_count) || (j == i) || (P[j].Type != P[i].Type) || !(P[j].Mass > 0)) continue;
-                    Vec3<double> dp = P[i].Pos - P[j].Pos;
-                    nearest_xyz(dp);
-                    double r2 = dp.norm_sq();
-                    if (r2 < threshold_val) {threshold_val = r2;}
+                    has_neighbor = 1;
                 }
-                if ((threshold_val < MAX_REAL_NUMBER) && (threshold_val > 0)) {
+                if (has_neighbor) {
                     Ptmp[i].flag = 2;
                     ms_flagged.push_back(i);
-                    ms_split_nearest_distance.push_back(sqrt(threshold_val));
                 }
             }
         }
@@ -1175,7 +1166,7 @@ void merge_and_split_particles(void)
             if(did_merge == 1) {n_particles_merged++;}
         }
         if (Ptmp[i].flag == 2) {
-            int did_split = split_particle_i(i, n_particles_split, ms_split_nearest_distance[aa_apply]);
+            int did_split = split_particle_i(i, n_particles_split);
             if(did_split == 1) {note_shadow_change(i); n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
         }
     }
@@ -1232,7 +1223,7 @@ static int UnmetSplitDemand = 0;
 int gizmo_get_unmet_split_demand(void) {return UnmetSplitDemand;}
 void gizmo_reset_unmet_split_demand(void) {UnmetSplitDemand = 0;}
 
-int split_particle_i(int i, int n_particles_split, double r_near)
+int split_particle_i(int i, int n_particles_split)
 {
     if(ghost_require_no_live_pool_for_layout_change("split_particle_i")) {return 0;}
     double mass_of_new_particle;
@@ -1266,9 +1257,7 @@ int split_particle_i(int i, int n_particles_split, double r_near)
        while maintaining a glass-like configuration. dimension-general: 0.397*dx_eff in 3D, 0.354 in 2D, 0.25 in 1D */
     double dx_eff = P[i].Get_Particle_Size(), dx_h = KERNEL_CORE_SIZE * P[i].KernelRadius;
     dx_eff = DMAX(DMIN(dx_eff, 3.*dx_h), 0.1*dx_h); // clamp to reasonable range relative to kernel radius
-    dx_h = r_near; dx_eff = DMAX(DMIN(dx_eff, 3.*dx_h), 0.1*dx_h); // clamp to reasonable range relative to nearest-neighbor distance
     double d_r = pow(0.5, (NUMDIMS + 1.) / (double)NUMDIMS) * dx_eff; // 2^{-(NDIMS+1)/NDIMS} * dx_eff
-    d_r = DMIN(d_r, 0.4 * r_near); // keep displacement well within nearest-neighbor distance
     /*
     double r_near = sqrt(r2_nearest);
     double rkern = P[i].Get_Particle_Size();
@@ -1584,7 +1573,7 @@ int split_particle_i(int i, int n_particles_split, double r_near)
        the two half-kicks of that step disagreeing about its physical length. Each picks up its own
        factor at the next timestep assignment. */
 
-#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION)
     P[i].Time_Of_Last_MergeSplit = All.Time; P[j].Time_Of_Last_MergeSplit = All.Time;
 #endif
     
@@ -2201,7 +2190,7 @@ int merge_particles_ij(int i, int j, double target_share)
     }
 #endif
 
-#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION)
     P[i].Time_Of_Last_MergeSplit = All.Time; P[j].Time_Of_Last_MergeSplit = All.Time;
 #endif
     
@@ -3404,12 +3393,12 @@ int evaluate_starstar_merger_for_starcluster_eligibility(int i)
 
 
 
-#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION)
 /* subroutine to check if too little time has passed since the last merge-split, in which case we won't allow it again */
 int check_if_sufficient_mergesplit_time_has_passed(int i)
 {
     double N_timesteps_fac = 300.; // require > N timesteps before next merge/split, default was 100, but can be more aggressive - something between 10-100 works well in practice [definitely shorter than 10 can cause problems]
-#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 2) || defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
+#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 2) || defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || (defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM))
     N_timesteps_fac = 30.;
 #endif
     if(P[i].Time_Of_Last_MergeSplit <= All.TimeBegin) /* spread initial timing out over a broader range so it doesn't all happen at once after the startup: one fixed delay per element, drawn from its identity alone so it is the same at every check */

@@ -69,15 +69,17 @@ void merge_and_split_particles(void);
 int does_particle_need_to_be_merged(int i);
 int does_particle_need_to_be_split(int i);
 double target_mass_renormalization_factor_for_mergesplit(int i, int split_key);
-#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION)
 int check_if_sufficient_mergesplit_time_has_passed(int i);
+#endif
+#if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
 int is_particle_a_special_zoom_target(int i);
 #endif
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
 void update_tag_anchor_refinement_center(void);
 #endif
 int merge_particles_ij(int i, int j, double target_share = -1);
-int split_particle_i(int i, int n_particles_split, double r_near);
+int split_particle_i(int i, int n_particles_split);
 #ifdef GALSF /* star-forming builds: child numbers unique within an ID however many children, checked at start-up */
 void assign_child_identity(int i, int j);
 void report_child_identity_top_bit(void);

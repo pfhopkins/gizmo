@@ -617,6 +617,13 @@ void find_dt_displacement_constraint(double hfac /*!<  should be  a^2*H(a)  */ )
         MPI_Allreduce(mnm, mean_mass, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         sumup_large_ints(6, count, count_sum);
         if(mean_mass[0] > 0) {v_sum[0] /= mean_mass[0];} /* for gas use a weighted average to deal with extreme cell-mass difference situations */
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+        /* the max-resolution region deliberately makes gas cells far lighter than the rest (near-vacuum inside the region is
+           refined to the target cell size, so masses there are arbitrarily small while their number stays bounded by the region's
+           volume over dx_max^3). The lightest cell then no longer measures the mean inter-particle spacing that this global limit
+           is about, and would hold every particle to its spacing: use the mean gas cell mass as the floor, as for stars and sinks */
+        if(count_sum[0] > 0) {min_mass[0] = DMAX(min_mass[0], mean_mass[0] / (double)count_sum[0]);}
+#endif
 
 #ifdef GALSF
         /* add star and gas particles together to treat them on equal footing, using the original gas particle spacing. */
