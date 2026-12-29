@@ -187,6 +187,24 @@ KOKKOS_INLINE_FUNCTION static int density_compute_nvt_and_closure(
     return 1;
 }
 
+/* 1 when the neighbours lie so far to one side of the cell (see STENCIL_ONE_SIDEDNESS_MAX) that its matrix
+ * gradients and faces cannot be trusted; from the kernel sums sum W (which includes the cell's own W(0), removed
+ * here), sum W dx and sum W dx dx^T of the density pass. */
+KOKKOS_INLINE_FUNCTION static int density_stencil_is_one_sided(
+    double h, double sum_w, const SymmetricTensor2<MyDouble> &raw_NV_T, const Vec3<MyDouble> &face_weights)
+{
+    double hinv, hinv3, hinv4, w_self, dw_self;
+    kernel_hinv(h, &hinv, &hinv3, &hinv4);
+    kernel_main(0.0, hinv3, hinv4, &w_self, &dw_self, -1);
+    const double sum_w_neighbors = sum_w - w_self;
+    if (!(sum_w_neighbors > 0)) { return 0; }
+    const double second_moment = sum_w_neighbors * ((double)raw_NV_T[0][0] + (double)raw_NV_T[1][1] + (double)raw_NV_T[2][2]);
+    if (!(second_moment > 0)) { return 0; }
+    double first_moment_sq = 0.0;
+    for (int k = 0; k < 3; ++k) { first_moment_sq += (double)face_weights[k] * (double)face_weights[k]; }
+    return (first_moment_sq > STENCIL_ONE_SIDEDNESS_MAX * STENCIL_ONE_SIDEDNESS_MAX * second_moment) ? 1 : 0;
+}
+
 /* Forward decl — defined in hydro/density_loop.cc. */
 int density_isactive(int i);
 
@@ -878,9 +896,10 @@ struct DensitySpec {
         if (ptype == 0) {
             if (!scratch.cn_initialized) {
                 const double stored_cn = (double)CellP[i].ConditionNumber;
-                // The spawn marker selects a fallback face, and carries no information about neighbor quality.
-                const double cn_prev = (stored_cn == CONDITION_NUMBER_SPAWN_PENDING &&
-                                        CellP[i].recent_refinement_flag == 1) ? ConditionNumber : stored_cn;
+                // The spawn and one-sided-stencil markers select a fallback face and carry no information about
+                // neighbor quality, so they must not widen the neighbor search.
+                const double cn_prev = ((stored_cn == CONDITION_NUMBER_SPAWN_PENDING && CellP[i].recent_refinement_flag == 1) ||
+                                        stored_cn >= CONDITION_NUMBER_ONE_SIDED_STENCIL) ? ConditionNumber : stored_cn;
                 const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
                 if ((iter == 0) && (ConditionNumber > cn_prev) && (cn_prev > 0)) {
                     double ncorr_a = 1.0, cn_a = cn_prev;

@@ -889,6 +889,9 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
             kc[i].FaceClosureError = (MyFloat)face_closure_val;
 #endif
         }
+        if (density_stencil_is_one_sided(h, (double)accum.Ngb, accum.NV_T, accum.NV_T_face_weights)) {
+            kc[i].ConditionNumber = (MyFloat)CONDITION_NUMBER_ONE_SIDED_STENCIL;
+        }
 #ifdef HYDRO_KERNEL_SURFACE_VOLCORR
         const double face_in[3] = { (double)accum.NV_T_face_weights[0],
                                     (double)accum.NV_T_face_weights[1],
@@ -1761,6 +1764,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
                 CellP[i].FaceClosureError = (MyFloat)face_closure_val;
 #endif
+            }
+            if (density_stencil_is_one_sided(h, (double)accum.Ngb, accum.NV_T, accum.NV_T_face_weights)) {
+                CellP[i].ConditionNumber = (MyFloat)CONDITION_NUMBER_ONE_SIDED_STENCIL;
             }
 #ifdef HYDRO_KERNEL_SURFACE_VOLCORR
             const double face_in[3] = { (double)accum.NV_T_face_weights[0],
