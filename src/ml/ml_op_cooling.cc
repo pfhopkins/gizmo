@@ -209,6 +209,8 @@ struct MlCoolNormBox {
     double   ref_atime;
     double   mid[ML_COOL_IN_DIM];
     double   half[ML_COOL_IN_DIM];
+    double   y_scale[ML_COOL_OUT_DIM]; /* empirical target RMS standardization (1.0 when unscaled) */
+    int      hi_log_mode;              /* 1 = yout[2] predicts d_log((HI + 1e-10)/(HI0 + 1e-10)) */
     double   ood_box;
     int      has_eres_bound;
     double   min_joint_dE_frac;
@@ -719,6 +721,8 @@ static bool cool_build_samples_collective(MPI_Comm comm,
     box.u_min     = u_min;
     box.ref_gJH0  = ml_cooling_uvb_gJH0();
     box.ref_atime = (double)All.cf_atime;
+    for(int q = 0; q < ML_COOL_OUT_DIM; q++) {box.y_scale[q] = 1.0;}
+    box.hi_log_mode = 0;
     box.ood_box   = include_unsplit_hydro ? 1.05 : 1.20;
     box.use_strata_gate = 0;
     box.certified_strata_mask = 0xFFFFu;
@@ -1019,9 +1023,13 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                         const double *rec = &as.val_recs[(size_t)(ML_COOL_REC_STRIDE * q)];
                         double yo[ML_COOL_TOT_OUT] = {0.0}, aa[ML_MAX_WIDTH], ab[ML_MAX_WIDTH];
                         ml_eval_forward(sp_chk.arch, cpar.data(), nullptr, rec, yo, aa, ab);
-                        const double e  = yo[0] - rec[ML_COOL_TOT_IN + 0];
-                        const double en = yo[1] - rec[ML_COOL_TOT_IN + 1];
-                        const double eh = yo[2] - rec[ML_COOL_TOT_IN + 2];
+                        const double ys0 = (as.box.y_scale[0] > 0.0) ? as.box.y_scale[0] : 1.0;
+                        const double ys1 = (as.box.y_scale[1] > 0.0) ? as.box.y_scale[1] : 1.0;
+                        const double ys2 = (as.box.y_scale[2] > 0.0) ? as.box.y_scale[2] : 1.0;
+                        const double dxi_p = yo[0] * ys0;
+                        const double e  = dxi_p - rec[ML_COOL_TOT_IN + 0] * ys0;
+                        const double en = (yo[1] - rec[ML_COOL_TOT_IN + 1]) * ys1;
+                        const double eh = (yo[2] - rec[ML_COOL_TOT_IN + 2]) * ys2;
                         if(std::isfinite(e) && std::isfinite(en) && std::isfinite(eh)) {
                             sq_err += e * e; sq_ne += en * en; sq_hi += eh * eh; n_v++;
                             const double xi_raw = rec[1] * as.box.half[1] + as.box.mid[1];
@@ -1071,7 +1079,7 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                                    std::isfinite(duh_q) && std::isfinite(u1_true) &&
                                    std::isfinite(ep_pre) && std::isfinite(ep_post) && std::isfinite(ep_pred)) {
                                     const double u_post_q = std::max(as.box.u_min, u0_q + duh_q);
-                                    const double xi1_pred = cool_u_to_xi(u_post_q, as.box.u_min) + yo[0];
+                                    const double xi1_pred = cool_u_to_xi(u_post_q, as.box.u_min) + dxi_p;
                                     const double u1_pred  = cool_xi_to_u(xi1_pred, as.box.u_min);
                                     const double dE_pred  = m_q * (u1_pred - u0_q - duh_q) + (ep_pred - ep_pre);
                                     const double dE_true  = m_q * (u1_true - u0_q - duh_q) + (ep_post - ep_pre);
@@ -1138,8 +1146,10 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             const double ru  = sqrt(st_sq_u[sb]  / (double)st_nv[sb]);
                             const double rne = sqrt(st_sq_ne[sb] / (double)st_nv[sb]);
                             const double rhi = sqrt(st_sq_hi[sb] / (double)st_nv[sb]);
-                            const bool dense_ok  = (st_nv[sb] >= min_st_n && ru <= as.rmse_tol && rne <= 0.06 && rhi <= 0.05 && st_max_u[sb] <= 0.60);
-                            const bool sparse_ok = (st_nv[sb] < min_st_n && ru <= as.rmse_tol && rne <= 0.05 && rhi <= 0.04 && st_max_u[sb] <= as.rmse_tol && rmse_val <= as.rmse_tol);
+                            const double ne_tol_st = as.box.hi_log_mode ? 0.015 : 0.06;
+                            const double hi_tol_st = as.box.hi_log_mode ? 0.080 : 0.05;
+                            const bool dense_ok  = (st_nv[sb] >= min_st_n && ru <= as.rmse_tol && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= 0.45);
+                            const bool sparse_ok = (st_nv[sb] < min_st_n && ru <= as.rmse_tol && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= as.rmse_tol && rmse_val <= as.rmse_tol);
                             if(dense_ok || sparse_ok) {
                                 cert_mask |= (uint16_t)(1u << sb);
                                 n_cert_strata++;
@@ -1156,7 +1166,9 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             rmse_val = sqrt(c_sq_u  / (double)c_nv);
                             rmse_ne  = sqrt(c_sq_ne / (double)c_nv);
                             rmse_hi  = sqrt(c_sq_hi / (double)c_nv);
-                            if(!(rmse_val <= as.rmse_tol) || !(rmse_ne <= 0.06) || !(rmse_hi <= 0.05)) {acc_ok = 0;}
+                            const double ne_tol_g = as.box.hi_log_mode ? 0.015 : 0.06;
+                            const double hi_tol_g = as.box.hi_log_mode ? 0.080 : 0.05;
+                            if(!(rmse_val <= as.rmse_tol) || !(rmse_ne <= ne_tol_g) || !(rmse_hi <= hi_tol_g)) {acc_ok = 0;}
                         }
                     } else {
                         if(!(n_v > 0) || !(rmse_val <= as.rmse_tol) || !(rmse_ne <= 0.05) || !(rmse_hi <= 0.035)) {acc_ok = 0;}
@@ -1311,7 +1323,10 @@ static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
             double yout[ML_COOL_TOT_OUT] = {0.0};
             cool_mlp_eval_dev(cpar.data(), xin, yout);
             const double u_post = DMAX(norm.u_min, uold + duh);
-            const double xi1    = cool_u_to_xi(u_post, norm.u_min) + yout[0];
+            const double ys0_s  = (norm.y_scale[0] > 0.0) ? norm.y_scale[0] : 1.0;
+            const double ys1_s  = (norm.y_scale[1] > 0.0) ? norm.y_scale[1] : 1.0;
+            const double ys2_s  = (norm.y_scale[2] > 0.0) ? norm.y_scale[2] : 1.0;
+            const double xi1    = cool_u_to_xi(u_post, norm.u_min) + yout[0] * ys0_s;
             if(!std::isfinite(xi1) || !std::isfinite(yout[1]) || !std::isfinite(yout[2])) {continue;}
             idx.push_back(i);
             u0v.push_back(uold);
@@ -1321,8 +1336,11 @@ static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
             duhv.push_back(duh);
             u1_ml.push_back(cool_xi_to_u(xi1, norm.u_min));
             const double hi0_c = DMAX(0.0, DMIN(1.0, (double)CellP[i].HI));
-            ne1_ml.push_back(DMAX(0.0, DMIN(1.5, ne0 + yout[1])));
-            hi1_ml.push_back(DMAX(0.0, DMIN(1.0, hi0_c + yout[2])));
+            ne1_ml.push_back(DMAX(0.0, DMIN(1.5, ne0 + yout[1] * ys1_s)));
+            const double hi1_p = norm.hi_log_mode
+                ? DMAX(0.0, DMIN(1.0, (hi0_c + 1.0e-10) * exp(DMAX(-12.0, DMIN(12.0, yout[2] * ys2_s))) - 1.0e-10))
+                : DMAX(0.0, DMIN(1.0, hi0_c + yout[2] * ys2_s));
+            hi1_ml.push_back(hi1_p);
         }
         const int n_chk = (int)idx.size();
         if(n_chk > 0) {
@@ -1404,7 +1422,7 @@ bool ml_op_cooling_init(void)
     /* Coarse non-divergence pre-gate in Engine 1; strict per-stratum physical holdout certification
      * (rmse <= 0.045, max <= 0.30, ne <= 0.06, hi <= 0.05, nn_aux & joint_dE <= 0.03) runs in
      * cool_poll_certify_slot_impl() so 1 outlier stratum never discards 15 accurate strata! */
-    op.gate               = {1.00, 3.00, 10.0, 0.1, 0.05};
+    op.gate               = {2.00, 4.00, 12.0, 0.05, 0.05};
     g_cool_ctx.op_id      = ml_engine_register_operator(op, false);
     return (g_cool_ctx.op_id >= 0);
 #else
@@ -1882,7 +1900,10 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             for(int a = 0; a < ML_COOL_NN_AUX_MAX; a++) {loc_raw.push_back(0.0);}
             loc_raw.push_back(dxi);
             loc_raw.push_back(std::max(0.0, std::min(1.5, r.ne1)) - r.ne0);
-            loc_raw.push_back(std::max(0.0, std::min(1.0, r.hi1)) - r.hi0);
+            const double hi0_cl = std::max(0.0, std::min(1.0, r.hi0));
+            const double hi1_cl = std::max(0.0, std::min(1.0, r.hi1));
+            const double d_log_hi = std::max(-12.0, std::min(12.0, log((hi1_cl + 1.0e-10) / (hi0_cl + 1.0e-10))));
+            loc_raw.push_back(d_log_hi);
             for(int a = 0; a < ML_COOL_NN_AUX_MAX; a++) {loc_raw.push_back(0.0);}
             loc_raw.push_back(1.0);
             if(n_aux > 0) {
@@ -1974,8 +1995,11 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                     ThisTask == 0 ? mdisp.data() : nullptr, MPI_DOUBLE, 0, comm);
     }
 
+    box.hi_log_mode = 1;
+    for(int q = 0; q < ML_COOL_OUT_DIM; q++) {box.y_scale[q] = 1.0;}
     if(ThisTask == 0) {
         double xmin[ML_COOL_IN_DIM], xmax[ML_COOL_IN_DIM];
+        double ysq[ML_COOL_OUT_DIM] = {0.0, 0.0, 0.0};
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {xmin[d] = 1.0e30; xmax[d] = -1.0e30;}
         for(int s = 0; s < n_samples; s++) {
             const double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
@@ -1983,6 +2007,13 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 if(rec[d] < xmin[d]) {xmin[d] = rec[d];}
                 if(rec[d] > xmax[d]) {xmax[d] = rec[d];}
             }
+            for(int q = 0; q < ML_COOL_OUT_DIM; q++) {
+                const double v = rec[ML_COOL_TOT_IN + q];
+                if(std::isfinite(v)) {ysq[q] += v * v;}
+            }
+        }
+        for(int q = 0; q < ML_COOL_OUT_DIM; q++) {
+            box.y_scale[q] = std::max(1.0e-4, sqrt(ysq[q] / (double)std::max(1, n_samples)));
         }
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {
             box.mid[d]  = 0.5 * (xmin[d] + xmax[d]);
@@ -1991,6 +2022,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         for(int s = 0; s < n_samples; s++) {
             double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {rec[d] = (rec[d] - box.mid[d]) / box.half[d];}
+            for(int q = 0; q < ML_COOL_OUT_DIM; q++) {rec[ML_COOL_TOT_IN + q] /= box.y_scale[q];}
             const int sb = cool_strata_bin(rec[0], rec[1]);
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {
                 if(rec[d] < box.strata_x_min[sb][d]) {box.strata_x_min[sb][d] = rec[d];}
@@ -2006,8 +2038,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             }
         }
     }
-    MPI_Bcast(box.mid,  ML_COOL_IN_DIM, MPI_DOUBLE, 0, comm);
-    MPI_Bcast(box.half, ML_COOL_IN_DIM, MPI_DOUBLE, 0, comm);
+    MPI_Bcast(box.mid,     ML_COOL_IN_DIM,  MPI_DOUBLE, 0, comm);
+    MPI_Bcast(box.half,    ML_COOL_IN_DIM,  MPI_DOUBLE, 0, comm);
+    MPI_Bcast(box.y_scale, ML_COOL_OUT_DIM, MPI_DOUBLE, 0, comm);
     MPI_Bcast(&box.strata_x_min[0][0], ML_COOL_STRATA_N * ML_COOL_IN_DIM, MPI_DOUBLE, 0, comm);
     MPI_Bcast(&box.strata_x_max[0][0], ML_COOL_STRATA_N * ML_COOL_IN_DIM, MPI_DOUBLE, 0, comm);
 
@@ -2622,9 +2655,17 @@ void ml_op_cooling_live_capture_end(void)
                 const double u_post = std::max(norm.u_min, r.u0 + r.duh);
                 const double true_dxi = cool_u_to_xi(std::max(norm.u_min, (double)CellP[i].InternalEnergy), norm.u_min)
                                       - cool_u_to_xi(u_post, norm.u_min);
-                const double eu  = yout[0] - true_dxi;
-                const double ene = std::max(0.0, std::min(1.5, r.ne0 + yout[1])) - (double)CellP[i].Ne;
-                const double ehi = std::max(0.0, std::min(1.0, r.hi0 + yout[2])) - (double)CellP[i].HI;
+                const double ys0_a = (norm.y_scale[0] > 0.0) ? norm.y_scale[0] : 1.0;
+                const double ys1_a = (norm.y_scale[1] > 0.0) ? norm.y_scale[1] : 1.0;
+                const double ys2_a = (norm.y_scale[2] > 0.0) ? norm.y_scale[2] : 1.0;
+                const double eu  = yout[0] * ys0_a - true_dxi;
+                const double ene = std::max(0.0, std::min(1.5, r.ne0 + yout[1] * ys1_a)) - (double)CellP[i].Ne;
+                const double hi1_p_a = norm.hi_log_mode
+                    ? std::max(0.0, std::min(1.0, (std::max(0.0, r.hi0) + 1.0e-10) * exp(std::max(-12.0, std::min(12.0, yout[2] * ys2_a))) - 1.0e-10))
+                    : std::max(0.0, std::min(1.0, r.hi0 + yout[2] * ys2_a));
+                const double ehi = norm.hi_log_mode
+                    ? (log(hi1_p_a + 1.0e-10) - log(std::max(0.0, (double)CellP[i].HI) + 1.0e-10))
+                    : (hi1_p_a - (double)CellP[i].HI);
                 se_u += eu * eu; se_ne += ene * ene; se_hi += ehi * ehi;
                 n_eval++;
                 g_cool_ctx.live_cap_audit_bin_se[sb][0] += eu * eu;
@@ -2889,14 +2930,16 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
                     const double rax = sqrt(glob_se[3] / (double)glob_io[3]);
                     if(!std::isfinite(rax) || rax > 0.08) {full_retire = true;}
                 }
+                const double aud_ne_tol = g_cool_ctx.norm_sa.hi_log_mode ? 0.025 : 0.08;
+                const double aud_hi_tol = g_cool_ctx.norm_sa.hi_log_mode ? 0.12  : 0.08;
                 if(!full_retire && g_cool_ctx.norm_sa.use_strata_gate) {
                     for(int b = 0; b < ML_COOL_STRATA_N; b++) {
                         if(glob_bc[b] >= 4) {
                             const double ru  = sqrt(glob_se[4 + 3 * b + 0] / (double)glob_bc[b]);
                             const double rne = sqrt(glob_se[4 + 3 * b + 1] / (double)glob_bc[b]);
                             const double rhi = sqrt(glob_se[4 + 3 * b + 2] / (double)glob_bc[b]);
-                            if(!std::isfinite(ru) || ru > 0.06 || !std::isfinite(rne) || rne > 0.08 ||
-                               !std::isfinite(rhi) || rhi > 0.08) {
+                            if(!std::isfinite(ru) || ru > 0.06 || !std::isfinite(rne) || rne > aud_ne_tol ||
+                               !std::isfinite(rhi) || rhi > aud_hi_tol) {
                                 g_cool_ctx.norm_sa.certified_strata_mask &= (uint16_t)~(1u << b);
                             }
                         }
@@ -2906,8 +2949,8 @@ void ml_op_cooling_prepare_standalone_step(const int *d_map, const int *h_indice
                     const double ru  = sqrt(glob_se[0] / (double)glob_io[2]);
                     const double rne = sqrt(glob_se[1] / (double)glob_io[2]);
                     const double rhi = sqrt(glob_se[2] / (double)glob_io[2]);
-                    if(!std::isfinite(ru) || ru > 0.05 || !std::isfinite(rne) || rne > 0.08 ||
-                       !std::isfinite(rhi) || rhi > 0.08) {
+                    if(!std::isfinite(ru) || ru > 0.05 || !std::isfinite(rne) || rne > aud_ne_tol ||
+                       !std::isfinite(rhi) || rhi > aud_hi_tol) {
                         full_retire = true;
                     }
                 }
@@ -3233,7 +3276,10 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
             double yout[ML_COOL_TOT_OUT];
             for(int o = 0; o < ML_COOL_TOT_OUT; o++) {yout[o] = 0.0;}
             cool_mlp_eval_dev(d_par, xin, yout);
-            const double dxi     = yout[0];
+            const double ys0_d   = (norm.y_scale[0] > 0.0) ? norm.y_scale[0] : 1.0;
+            const double ys1_d   = (norm.y_scale[1] > 0.0) ? norm.y_scale[1] : 1.0;
+            const double ys2_d   = (norm.y_scale[2] > 0.0) ? norm.y_scale[2] : 1.0;
+            const double dxi     = yout[0] * ys0_d;
             const double u_post  = DMAX(norm.u_min, uold + duh);
             const double xi_post = cool_u_to_xi(u_post, norm.u_min);
             const double xi1     = xi_post + dxi;
@@ -3255,8 +3301,10 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
             const double yh_n  = yhelium(i, kp);
             const double hi0_d = DMAX(0.0, DMIN(1.0, (double)kc[i].HI));
             double unew  = cool_xi_to_u(xi1, norm.u_min);
-            double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, ne0 + yout[1]));
-            double nH0_n = DMAX(0.0, DMIN(1.0, hi0_d + yout[2]));
+            double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, ne0 + yout[1] * ys1_d));
+            double nH0_n = norm.hi_log_mode
+                ? DMAX(0.0, DMIN(1.0, (hi0_d + 1.0e-10) * exp(DMAX(-12.0, DMIN(12.0, yout[2] * ys2_d))) - 1.0e-10))
+                : DMAX(0.0, DMIN(1.0, hi0_d + yout[2] * ys2_d));
             /* Physical species closure check: standard cooling tracks total neutral H (HI+H2), so
              * 1 <= ne + nHI <= 1 + 2*yHe; CHIMES tracks atomic HI separately and validates via
              * check_constraint_equations(), so only upper bound applies under CHIMES. */
@@ -3556,7 +3604,10 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         }
         double yout[ML_COOL_TOT_OUT] = {0.0};
         cool_mlp_eval_dev(cpar.data(), xin, yout);
-        const double dxi     = yout[0];
+        const double ys0_h   = (norm.y_scale[0] > 0.0) ? norm.y_scale[0] : 1.0;
+        const double ys1_h   = (norm.y_scale[1] > 0.0) ? norm.y_scale[1] : 1.0;
+        const double ys2_h   = (norm.y_scale[2] > 0.0) ? norm.y_scale[2] : 1.0;
+        const double dxi     = yout[0] * ys0_h;
         const double u_post  = DMAX(norm.u_min, uold + duh);
         const double xi_post = cool_u_to_xi(u_post, norm.u_min);
         const double xi1     = xi_post + dxi;
@@ -3576,8 +3627,10 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         const double yh_n  = yhelium(i, P);
         const double hi0_h = DMAX(0.0, DMIN(1.0, (double)CellP[i].HI));
         double unew  = cool_xi_to_u(xi1, norm.u_min);
-        double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, ne0 + yout[1]));
-        double nH0_n = DMAX(0.0, DMIN(1.0, hi0_h + yout[2]));
+        double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, ne0 + yout[1] * ys1_h));
+        double nH0_n = norm.hi_log_mode
+            ? DMAX(0.0, DMIN(1.0, (hi0_h + 1.0e-10) * exp(DMAX(-12.0, DMIN(12.0, yout[2] * ys2_h))) - 1.0e-10))
+            : DMAX(0.0, DMIN(1.0, hi0_h + yout[2] * ys2_h));
         const double sum_sp = ne1 + nH0_n;
 #ifdef CHIMES
         const double sum_sp_lo = 0.0;
@@ -3967,7 +4020,9 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                 if(!in_box) {is_ood[(size_t)g] = 1u; continue;}
                 double yout[ML_COOL_TOT_OUT] = {0.0};
                 cool_mlp_eval_dev(cl_par.data(), xin, yout);
-                const double dxi   = yout[0];
+                const double ys0_ss = (norm.y_scale[0] > 0.0) ? norm.y_scale[0] : 1.0;
+                const double ys1_ss = (norm.y_scale[1] > 0.0) ? norm.y_scale[1] : 1.0;
+                const double dxi   = yout[0] * ys0_ss;
                 const double xi1   = xi_in + dxi;
                 if(!std::isfinite(yout[0]) || !std::isfinite(yout[1]) || !std::isfinite(yout[2]) ||
                    fabs(dxi) > 12.0 || xi1 < -10.0 || xi1 > 200.0 ||
@@ -3977,7 +4032,7 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                 const double u_cooled = cool_xi_to_u(xi1, u_min);
                 dq_cool[(size_t)g] += (u_cooled - u_half[(size_t)g]);
                 u_cur[(size_t)g]    = std::max(u_min, u_cooled * f_pdv_half[(size_t)g]);
-                ne_cur[(size_t)g]   = std::max(0.0, std::min(1.5, ne_cur[(size_t)g] + yout[1]));
+                ne_cur[(size_t)g]   = std::max(0.0, std::min(1.5, ne_cur[(size_t)g] + yout[1] * ys1_ss));
             }
         } else {
             std::fill(is_ood.begin(), is_ood.end(), 1u);

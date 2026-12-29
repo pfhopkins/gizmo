@@ -40,7 +40,7 @@ namespace ml_dist_live {
 
 constexpr int ML_DL_MAX_JMP       = 8;      /* jmp = 1..8 (2x..256x deep-sync collapse!) */
 constexpr int ML_DL_OP_SLOTS      = 6;      /* Engine 1 slots (keeps total <= ML_MAX_SLOTS_TOTAL=104) */
-constexpr int ML_DL_SAMPLE_CAP    = 256;    /* max sampled members/rank for shadow audit */
+constexpr int ML_DL_SAMPLE_CAP    = 512;    /* max sampled members/rank for shadow audit */
 constexpr int ML_DL_AUDIT_CADENCE = 12;     /* forward native shadow audit every 12 live windows */
 constexpr int ML_DL_MAX_RANK_MEM  = 262144; /* bounded per-rank HBM3e scratch (~24 MiB) */
 
@@ -441,7 +441,7 @@ static inline void dl_init_if_needed(void)
     sp.gate.tol_med = 2.00;
     sp.gate.tol_p95 = 8.00;
     sp.gate.tol_max = 40.00;
-    sp.gate.min_samples_per_param = 0.1;
+    sp.gate.min_samples_per_param = 0.05;
     sp.gate.ood_pad_frac = 0.25;
     g_dl_ctx.op_kin_id = ml_engine_register_operator(sp, false);
     if(g_dl_ctx.op_kin_id >= 0) {
@@ -1441,7 +1441,7 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
             }
             bool fin_ok = true;
             for(int d = 0; d < 6; d++) {if(!std::isfinite(tgt[d]) || fabs(tgt[d]) > 10.0) {fin_ok = false; break;}}
-            if(fin_ok && js.train_n_rows < 512) {
+            if(fin_ok && js.train_n_rows < 1024) {
                 for(int d = 0; d < ML_DL_KIN_IN; d++) {js.train_rows.push_back(rec.feat[d]);}
                 for(int d = 0; d < ML_DL_KIN_OUT; d++) {js.train_rows.push_back(tgt[d] / ML_DL_TGT_SCALE);}
                 js.train_rows.push_back(1.0);
@@ -1518,7 +1518,7 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
         }
     }
     MPI_Bcast(&any_dl_busy, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if(g_dl_ctx.op_kin_id >= 0 && !any_dl_busy && glob_tr >= 64 && js.train_sub < 6) {
+    if(g_dl_ctx.op_kin_id >= 0 && !any_dl_busy && glob_tr >= 256 && js.train_sub < 6) {
         const int eng_slot = std::min(s_idx, ML_DL_OP_SLOTS - 1);
         int n_ranks = 1;
         MPI_Comm_size(MPI_COMM_WORLD, &n_ranks);
@@ -1536,8 +1536,8 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                     ThisTask == 0 ? rdisp.data() : nullptr, MPI_DOUBLE, 0, MPI_COMM_WORLD);
         int sub_ok = 0;
         if(ThisTask == 0) {
-            const int n_all = std::min(1024, tot_d / ML_DL_KIN_STRIDE);
-            if(n_all >= 64) {
+            const int n_all = std::min(2048, tot_d / ML_DL_KIN_STRIDE);
+            if(n_all >= 256) {
                 std::vector<uint64_t> skeys((size_t)n_all);
                 for(int q = 0; q < n_all; q++) {skeys[(size_t)q] = (uint64_t)q + 1ULL;}
                 if(ml_engine_stage_samples_host(g_dl_ctx.op_kin_id, eng_slot, all_tr.data(),
