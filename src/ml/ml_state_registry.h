@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mpi.h>
+#include "ml_owner_identity.h"
 
 struct particle_data;
 struct gas_cell_data;
@@ -135,6 +136,9 @@ struct Members {
     const MlParticleKey *keys = nullptr;
     const int *rows = nullptr;
     size_t count = 0;
+    /* Optional independently authenticated native owner binding. Distinct
+     * physical owners may share the same scientific key on this path. */
+    const ml_owner::Binding *ownership = nullptr;
 };
 
 struct ByteCounts {
@@ -148,6 +152,8 @@ struct CaptureBuffers {
     size_t particle_capacity = 0;
     void *cells = nullptr;
     size_t cell_capacity = 0;
+    ml_owner::Token *owner_tokens = nullptr;
+    size_t owner_capacity = 0; // entries, used only with Members::ownership
 };
 
 struct ValidationWorkspace {
@@ -175,13 +181,18 @@ struct Snapshot {
     size_t count = 0;
     size_t gas_count = 0;
     uint64_t layout = 0;
+    const ml_owner::Token *owner_tokens = nullptr;
+    bool owner_bound = false;
 };
 
 bool required_bytes(size_t num_members, size_t num_gas, ByteCounts &bytes);
 
 /* Capture a rollback image at an owner phase where the particle and cell mass
  * agree for each gas member. A failed capture leaves the payload buffers intact.
- * Host-coherent access only. Buffers, workspace, and live arrays must not overlap. */
+ * Host-coherent access only. Buffers, workspace, token metadata and live arrays
+ * must not overlap. Keep the captured payload and optional owner tokens immutable
+ * until every prepared restore has finished. An owner binding authenticates the
+ * actual native P/Cell storage as well as the private ordered member rows. */
 bool capture(const OwnedArrays &arrays, const Members &members,
              const CaptureBuffers &buffers, const ValidationWorkspace &workspace,
              Snapshot &snapshot);
@@ -199,7 +210,10 @@ public:
     PreparedRestore(const PreparedRestore &) = delete;
     PreparedRestore &operator=(const PreparedRestore &) = delete;
 
-    /* One-shot apply. Caller reconciles scheduler sidecars and device coherence. */
+    /* One-shot apply. Caller reconciles scheduler sidecars and device coherence.
+     * Owner-bound plans retain an immutable Binding/stamp through apply; the
+     * Table, native adapter context and Binding must remain alive. Existing
+     * Engine 2 phase and per-token write fences protect vote through publication. */
     bool apply();
 
 private:
@@ -210,6 +224,9 @@ private:
     static constexpr size_t max_fields = 256;
     OwnedArrays arrays_{};
     const int *rows_ = nullptr;
+    const ml_owner::Binding *ownership_ = nullptr;
+    uint64_t ownership_stamp_ = 0;
+    size_t required_cell_slots_ = 0;
     Snapshot snapshot_{};
     std::array<uint16_t, max_fields> fields_{};
     size_t field_count_ = 0;

@@ -1,0 +1,169 @@
+#ifndef GIZMO_ML_OWNER_IDENTITY_H
+#define GIZMO_ML_OWNER_IDENTITY_H
+
+#ifndef GIZMO_ML_STANDALONE_TEST
+#include "../GIZMO_config.h"
+#endif
+
+#ifdef ML_NEURAL_POTENTIAL
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace ml_owner {
+using Handle = std::uint64_t; // rank-local attachment; zero means absent, never a raw scientific ID
+using Ancestry = std::uint64_t; // opaque native history handle, not holdout certification
+struct Token {
+    std::uint64_t incarnation = 0, issuer = 0, serial = 0;
+    constexpr bool operator==(const Token &other) const noexcept
+    { return incarnation == other.incarnation && issuer == other.issuer && serial == other.serial; }
+    constexpr bool operator!=(const Token &other) const noexcept { return !(*this == other); }
+};
+struct Record { Token token{}; Ancestry ancestry = 0; };
+struct Scope {
+    std::uint64_t incarnation = 0, issuer = 0;
+    // Highest previously issued serial, including retired/exported records.
+    std::uint64_t serial_watermark = 0;
+    // Highest rank-local handle ever published in this native marker storage.
+    // Preserve across table recreation/restart, or explicitly clear ALL old
+    // markers under the startup/native fence before starting from zero.
+    Handle handle_watermark = 0;
+};
+enum class Status { Ready, Resource, Invalid, Missing, Duplicate, Exhausted, Stale };
+// Native producer advances these without wrap; equality is authority only while
+// the independent producer and its existing phase fence enforce that contract.
+struct Epoch {
+    std::uint64_t layout = 0, phase = 0;
+    constexpr bool operator==(const Epoch &other) const noexcept { return layout == other.layout && phase == other.phase; }
+};
+struct NativeSnapshot {
+    const unsigned char *marker_base = nullptr;
+    std::size_t marker_stride = 0, owned_rows = 0; // ghosts/import caches MUST be excluded
+    Epoch epoch{};
+    // Actual independently authenticated native P/CellP storage, not substituted
+    // arrays carrying equal labels. Null defaults support module-only fixtures;
+    // production registry authentication requires the real storage identities.
+    const void *particle_base = nullptr;
+    std::size_t particle_stride = 0;
+    const void *cell_base = nullptr;
+    std::size_t cell_stride = 0, cell_slots = 0;
+};
+// Trusted adapter MUST authenticate expected epoch against independent live storage
+// BEFORE accessing native arrays or returning their addresses. No cached P pointer
+// may be dereferenced on mismatch. It publishes only fully aligned/coherent owned
+// P+CellP, and the existing native phase fence protects the entire check/apply.
+using SnapshotFn = bool (*)(void *, Epoch expected, NativeSnapshot &) noexcept;
+struct NativeView { SnapshotFn snapshot = nullptr; void *context = nullptr; Epoch expected{}; };
+
+class Binding;
+class Table {
+public:
+    Table() = default;
+    Table(const Table &) = delete;
+    Table &operator=(const Table &) = delete;
+    Table(Table &&) = delete;
+    Table &operator=(Table &&) = delete;
+    // Establish once, after the caller proves communicator issuer uniqueness and
+    // durable serial/handle watermarks. This module does not create a global namespace.
+    Status initialize(Scope scope);
+    // Explicit startup/idle-only preparation; may allocate but preserves bindings
+    // and owner identity. Calls are externally serialized by the native phase fence.
+    // Other operations below never allocate.
+    Status reserve(std::size_t capacity);
+    Status mint(Ancestry ancestry, Handle &handle, Record &record);
+    Status import_owner(Record record, Handle &handle);
+    Status export_owner(Handle handle, Record &record) const;
+    Status retire(Handle handle);
+    Status set_ancestry(Handle handle, Ancestry ancestry);
+    bool lookup(Handle handle, Record &record) const;
+    Scope scope() const { return scope_; }
+    std::size_t size() const { return size_; }
+    std::size_t capacity() const { return entries_.size(); }
+
+    /* Producer obligations (NOT wired by this standalone module):
+     * - Publish a minted handle into independently owned native marker storage;
+     *   byte permutations carry that marker. Clone/new child MUST mint a new token;
+     *   survivors retain tokens. Ghost copies never enroll or become writable.
+     * - Revoke external phase BEFORE native overwrite/reallocation/reorder/event;
+     *   quiesce existing device readers using native fences; prohibit new binding
+     *   until the entire operation and host/device marker publication finish.
+     *   Native mutations always proceed; Resource/Exhausted revoke dependent ML
+     *   authority and leave native evolution enabled, never block or allocate.
+     * - Export sparse Record in EXISTING native transport order. Import after
+     *   native transport succeeds, patch received markers to destination handles
+     *   before publication, retire source at native ownership handoff. Imports
+     *   require actual current native ownership receipts, never replayed exports. No new ack
+     *   or MPI protocol. Raw copied rank-local handles are not portable authority.
+     * - Raw restart persists scope/serial/handle watermarks, sparse Record and native attachment
+     *   ordering before optional redistribution; imported local-issuer serials
+     *   raise the watermark. A fork must use an independent incarnation if old
+     *   token references survive outside it. Missing raw/snapshot metadata requires
+     *   dependent-model scope invalidation and a fresh independently named table.
+     *   Recreating a table preserves the local handle watermark even under a new
+     *   incarnation, unless the producer clears every old marker before publication.
+     *   Ancestry remains opaque; Engine 1/2 owns real statistical exclusions.
+     */
+private:
+    struct Entry { Handle handle = 0; Record record{}; std::uint64_t version = 0; bool live = false; };
+    std::vector<Entry> entries_;
+    std::vector<std::size_t> handles_, tokens_, free_;
+    std::size_t size_ = 0, free_count_ = 0;
+    Scope scope_{};
+    Handle handle_watermark_ = 0;
+    std::uint64_t version_watermark_ = 0;
+    bool initialized_ = false;
+    std::size_t find_handle(Handle) const;
+    std::size_t find_token(Token) const;
+    Status insert(Record, Handle &);
+    friend class Binding;
+};
+
+class Binding {
+public:
+    Binding() = default;
+    Binding(const Binding &) = delete;
+    Binding &operator=(const Binding &) = delete;
+    Binding(Binding &&) = delete;
+    Binding &operator=(Binding &&) = delete;
+    // Table and native-view context must outlive this binding and every consumer.
+    // Their addresses remain stable. External Engine 2 supplies exclusive per-token
+    // write fences; identity validation alone is NOT transaction mutual exclusion.
+    // Explicit idle preparation; all three operations change stamp, including
+    // failed preparation/reset, so an old PreparedRestore never follows a new plan.
+    Status reserve(std::size_t count);
+    Status prepare(const Table &, NativeView, const std::size_t *rows, std::size_t count);
+    void reset();
+    bool valid() const; // authenticates live external epoch BEFORE every marker read
+    bool valid_for_cell_slots(std::size_t minimum) const;
+    // Binds caller arrays to retained trusted storage identities and CURRENT
+    // authenticated native extents. Unrelated appends within unchanged storage
+    // do not revoke existing member authority.
+    bool matches_storage(const void *particle_base, std::size_t particle_stride,
+                         std::size_t owned_rows, const void *cell_base,
+                         std::size_t cell_stride, std::size_t cell_slots) const;
+    std::uint64_t stamp() const { return stamp_; }
+    std::size_t count() const { return count_; }
+    std::size_t row(std::size_t i) const; // immutable private copy; out of range -> SIZE_MAX
+    Token token(std::size_t i) const; // out of range -> invalid zero token
+    using ApplyFn = void (*)(std::size_t row, std::size_t member, void *) noexcept;
+    // Repeatable utility, NOT a one-shot registry transaction/commit object.
+    // Validates ALL rows/tokens before first callback. Callback and native adapter
+    // obey the existing external phase fence; callback must not mutate identity,
+    // initiate native events, throw, or release the fence between writes.
+    Status apply(ApplyFn, void *) const;
+private:
+    bool validate(NativeSnapshot &) const;
+    struct Member { std::size_t row = 0; Handle handle = 0; Token token{}; std::uint64_t version = 0; };
+    struct Seen { std::uint64_t stamp = 0; std::size_t member = 0; };
+    std::vector<Member> members_;
+    std::vector<Seen> seen_rows_, seen_tokens_;
+    const Table *table_ = nullptr;
+    NativeView view_{};
+    NativeSnapshot prepared_native_{}; // address/shape equality only; never read through this cache
+    std::size_t count_ = 0;
+    std::uint64_t stamp_ = 0;
+    bool exhausted_ = false, prepared_ = false;
+};
+} // namespace ml_owner
+#endif
+#endif

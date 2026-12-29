@@ -873,19 +873,25 @@ bool validate_members(const OwnedArrays &arrays, const Members &members,
                       bool require_mass_coherence)
 {
     num_gas = 0;
+    if(members.ownership && (members.ownership->count() != members.count ||
+       !members.ownership->matches_storage(arrays.particles, sizeof(particle_data), arrays.num_owned,
+                                          arrays.cells, sizeof(gas_cell_data), arrays.cell_slots))) {
+        return false;
+    }
     if(members.count == 0) {return true;}
     ByteCounts bytes;
     if(!required_bytes(members.count, 0, bytes) || !arrays.particles || !members.keys ||
-       !members.rows || !workspace.entries || workspace.capacity < bytes.validation_entries) {
+       !members.rows || (!members.ownership &&
+       (!workspace.entries || workspace.capacity < bytes.validation_entries))) {
         return false;
     }
-
     const size_t slots = bytes.validation_entries;
-    std::fill_n(workspace.entries, slots, size_t{0});
+    if(!members.ownership) {std::fill_n(workspace.entries, slots, size_t{0});}
     bool hash_clustered = false;
     for(size_t k = 0; k < members.count; ++k) {
         const int row = members.rows[k];
         if(row < 0 || size_t(row) >= arrays.num_owned) {return false;}
+        if(members.ownership && members.ownership->row(k) != size_t(row)) {return false;}
         const particle_data &particle = arrays.particles[row];
         const MlParticleKey &key = members.keys[k];
         if(live_key(particle) != key) {return false;}
@@ -894,7 +900,7 @@ bool validate_members(const OwnedArrays &arrays, const Members &members,
             if(require_mass_coherence && particle.Mass != arrays.cells[row].Mass) {return false;}
             ++num_gas;
         }
-        if(hash_clustered) {continue;}
+        if(members.ownership || hash_clustered) {continue;}
         size_t slot = ml_deploy_hash_particle_key(key) % slots;
         bool inserted = false;
         for(int probe = 0; probe < ML_DEPLOY_MAX_PROBE; ++probe) {
@@ -919,7 +925,8 @@ bool valid_snapshot(const Snapshot &snapshot)
            required_bytes(snapshot.count, snapshot.gas_count, bytes) &&
            snapshot.bytes.particles == bytes.particles && snapshot.bytes.cells == bytes.cells &&
            snapshot.bytes.validation_entries == bytes.validation_entries &&
-           (bytes.particles == 0 || snapshot.particles) && (bytes.cells == 0 || snapshot.cells);
+           (bytes.particles == 0 || snapshot.particles) && (bytes.cells == 0 || snapshot.cells) &&
+           (!snapshot.owner_bound || !snapshot.count || snapshot.owner_tokens);
 }
 
 bool valid_selection(const RestoreFields &selection, size_t num_gas)
@@ -1118,7 +1125,8 @@ bool capture(const OwnedArrays &arrays, const Members &members,
     if(!validate_members(arrays, members, workspace, num_gas, true) ||
        !required_bytes(members.count, num_gas, bytes) ||
        bytes.particles > buffers.particle_capacity || bytes.cells > buffers.cell_capacity ||
-       (bytes.particles && !buffers.particles) || (bytes.cells && !buffers.cells)) {
+       (bytes.particles && !buffers.particles) || (bytes.cells && !buffers.cells) ||
+       (members.ownership && members.count && (!buffers.owner_tokens || buffers.owner_capacity < members.count))) {
         return false;
     }
 
@@ -1127,6 +1135,7 @@ bool capture(const OwnedArrays &arrays, const Members &members,
     for(size_t k = 0; k < members.count; ++k) {
         const int row = members.rows[k];
         const particle_data &p = arrays.particles[row];
+        if(members.ownership) {buffers.owner_tokens[k] = members.ownership->token(k);}
         std::memcpy(particle_bytes, &p, sizeof(p));
         particle_bytes += sizeof(p);
         if(p.Type == 0) {
@@ -1135,6 +1144,8 @@ bool capture(const OwnedArrays &arrays, const Members &members,
         }
     }
     snapshot = {buffers.particles, buffers.cells, bytes, members.count, num_gas, layout_identity()};
+    snapshot.owner_bound = members.ownership != nullptr;
+    snapshot.owner_tokens = snapshot.owner_bound ? buffers.owner_tokens : nullptr;
     return true;
 }
 
@@ -1174,15 +1185,18 @@ bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Sn
     static_assert(field_count <= PreparedRestore::max_fields);
     size_t num_gas = 0;
     if(!valid_snapshot(snapshot) || members.count != snapshot.count ||
+       snapshot.owner_bound != (members.ownership != nullptr) ||
        !validate_members(arrays, members, workspace, num_gas, false) ||
        num_gas != snapshot.gas_count || !valid_selection(fields, num_gas)) {
         return false;
     }
 
     const bool restore_cells = fields.cells == CellRestore::Physics;
+    size_t required_cell_slots = 0;
     const auto *cursor = static_cast<const std::byte *>(snapshot.particles);
     const auto *cell = static_cast<const std::byte *>(snapshot.cells);
     for(size_t k = 0; k < members.count; ++k) {
+        if(snapshot.owner_bound && snapshot.owner_tokens[k] != members.ownership->token(k)) {return false;}
         const particle_data &live_p = arrays.particles[members.rows[k]];
         const auto type = read_field<decltype(particle_data::Type)>(
             cursor, offsetof(particle_data, Type));
@@ -1196,6 +1210,7 @@ bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Sn
             return false;
         }
         if(restore_cells && type == 0) {
+            required_cell_slots = std::max(required_cell_slots, size_t(members.rows[k]) + 1);
             const auto gas_mass = read_field<decltype(gas_cell_data::Mass)>(
                 cell, offsetof(gas_cell_data, Mass));
             if(cap_mass != gas_mass) {return false;}
@@ -1205,6 +1220,9 @@ bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Sn
     }
     prepared.arrays_ = arrays;
     prepared.rows_ = members.rows;
+    prepared.ownership_ = members.ownership;
+    prepared.ownership_stamp_ = members.ownership ? members.ownership->stamp() : 0;
+    prepared.required_cell_slots_ = required_cell_slots;
     prepared.snapshot_ = snapshot;
     prepared.particle_mode_ = fields.particle_mode;
     for(size_t f = 0; f < fields.particle_count; ++f) {
@@ -1221,6 +1239,9 @@ void PreparedRestore::clear()
     ready_ = false;
     arrays_ = {};
     rows_ = nullptr;
+    ownership_ = nullptr;
+    ownership_stamp_ = 0;
+    required_cell_slots_ = 0;
     snapshot_ = {};
     field_count_ = 0;
     particle_mode_ = ParticleRestore::FullPhysics;
@@ -1230,10 +1251,15 @@ void PreparedRestore::clear()
 bool PreparedRestore::apply()
 {
     if(!ready_) {return false;}
+    if(ownership_ && (ownership_->stamp() != ownership_stamp_ ||
+       !ownership_->valid_for_cell_slots(required_cell_slots_))) {
+        clear();
+        return false;
+    }
     const auto *particle_bytes = static_cast<const std::byte *>(snapshot_.particles);
     const auto *cell_bytes = static_cast<const std::byte *>(snapshot_.cells);
     for(size_t k = 0; k < snapshot_.count; ++k) {
-        const int row = rows_[k];
+        const size_t row = ownership_ ? ownership_->row(k) : size_t(rows_[k]);
         auto &particle = arrays_.particles[row];
         auto *target = reinterpret_cast<std::byte *>(&particle);
         if(particle_mode_ == ParticleRestore::FullPhysics) {
