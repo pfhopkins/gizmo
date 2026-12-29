@@ -11174,6 +11174,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             if(P[i].Type == 0) {loc_gas_sh[s]++;} else {loc_nongas_sh[s]++;}
             if(r > loc_sh_rmax[s]) {loc_sh_rmax[s] = r;}
         }
+        int loc_sh_cum[ML_SS_RAD_SHELLS] = {0}, max_rank_sh_cum[ML_SS_RAD_SHELLS] = {0};
+        {
+            int c_loc = 0;
+            for(int s = 0; s < ML_SS_RAD_SHELLS; s++) {
+                for(int b = 0; b < TIMEBINS; b++) {c_loc += loc_hist[s * TIMEBINS + b];}
+                loc_sh_cum[s] = c_loc;
+            }
+        }
+        MPI_Allreduce(loc_sh_cum,    max_rank_sh_cum,ML_SS_RAD_SHELLS,            MPI_INT,    MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(loc_hist,      glob_hist,      ML_SS_RAD_SHELLS * TIMEBINS, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(loc_gas_sh,    glob_gas_sh,    ML_SS_RAD_SHELLS,            MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(loc_nongas_sh, glob_nongas_sh, ML_SS_RAD_SHELLS,            MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
@@ -11201,9 +11210,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         const int max_exact_bcut = std::min(TIMEBINS - 1,
             std::min(eff_highest_act_bin + 1, glob_min_act_b + g_ml_superstep_max_jump_param));
         const int min_core_n = anc_is_bh ? 8 : 16;
+        const int max_rank_mem = (ML_SS_MAX_MEMBERS_PER_RANK * 3) / 4;
         const int max_glob_mem = (int)std::min<int64_t>(
             (int64_t)std::numeric_limits<int>::max() / 2,
-            ((int64_t)ML_SS_MAX_MEMBERS_PER_RANK * (int64_t)std::max(1, NTask) * 4LL) / 5LL);
+            ((int64_t)ML_SS_MAX_MEMBERS_PER_RANK * (int64_t)std::max(1, NTask) * 3LL) / 5LL);
 
         /* First check for a TRUE physical vacuum radial gap (ONLY on full-domain steps where EVERY
          * particle is active so empty shells cannot be masked by inactive coarse-bin halo particles,
@@ -11259,11 +11269,21 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             int pref_by_bin[TIMEBINS] = {0};
             int pref_gas = 0;
             double pref_rmax = 0.0;
+            /* Under periodic PMGRID without a vacuum gap, primary Mode A only admits collisionless
+             * cores (gas pockets are handled by multi-pocket CoreFlow), so skip shells with pref_gas > 0
+             * rather than selecting a gas-containing shell that immediately vetoes at admission! */
+#if defined(BOX_PERIODIC) && defined(PMGRID)
+            const bool prim_pm_coll_only = true;
+#else
+            const bool prim_pm_coll_only = false;
+#endif
             for(int s = 0; s < ML_SS_RAD_SHELLS - 1; s++) {
                 for(int b = 0; b < TIMEBINS; b++) {pref_by_bin[b] += glob_hist[s * TIMEBINS + b];}
                 pref_gas += glob_gas_sh[s];
                 if(glob_sh_rmax[s] > pref_rmax) {pref_rmax = glob_sh_rmax[s];}
                 if(!(pref_rmax > 0.0)) {continue;}
+                if(prim_pm_coll_only && pref_gas > 0) {break;}
+                if(max_rank_sh_cum[s] > max_rank_mem) {break;}
                 int n_in_deep = 0, n_ext_deep = 0;
                 for(int b = glob_min_act_b; b < max_exact_bcut; b++) {
                     n_in_deep  += pref_by_bin[b];

@@ -4009,17 +4009,36 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
     long long dc = 0, rr = 0;
     ghost_exchange_topology_stamp(&dc, &rr);
     const uint64_t topo_ep = ml_engine_pack_topology_epoch(dc, rr);
-    const bool allow_full = cf_allow_full_grid_rebuild();
+    /* Allow ONE lazy GPU-resident spatial grid build per topology epoch (rate-limited to >=16 steps)
+     * when large full steps stay on gpu_timestep_assign_inplace() (~30 ms on GPU, zero host P[] touch!),
+     * eliminating permanent veto[0] on FIRE-big, forgedinfire, m13, and mature STARFORGE! */
+    static uint64_t  s_cf_last_gpu_reb_topo = ~0ULL;
+    static long long s_cf_last_gpu_reb_step = -1000LL;
+    const bool gpu_lazy_reb =
+        (!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
+         gizmo_particle_storage_device_reads_in_place() &&
+         ((topo_ep != s_cf_last_gpu_reb_topo) ||
+          ((long long)All.NumCurrentTiStep >= s_cf_last_gpu_reb_step + 16LL)));
+    const bool allow_full = cf_allow_full_grid_rebuild() || gpu_lazy_reb;
     bool grid_ready_loc = false;
+    int did_reb_loc = 0;
     try {
         if(allow_full) {cf_presize_pocket_masks();}
+        const bool was_valid = g_cf_spatial_grid.is_valid_for_query(topo_ep);
         grid_ready_loc = g_cf_spatial_grid.sync_active(topo_ep, n_act, allow_full);
+        if(!was_valid && grid_ready_loc && gpu_lazy_reb) {did_reb_loc = 1;}
     } catch(...) {
         g_cf_spatial_grid.invalidate();
         grid_ready_loc = false;
     }
-    int gr_loc = grid_ready_loc ? 1 : 0, gr_all = 0;
-    MPI_Allreduce(&gr_loc, &gr_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    int gr_pair_loc[2] = {grid_ready_loc ? 1 : 0, did_reb_loc};
+    int gr_all = 0, any_reb = 0;
+    MPI_Allreduce(&gr_pair_loc[0], &gr_all,  1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    MPI_Allreduce(&gr_pair_loc[1], &any_reb, 1, MPI_INT, MPI_LOR,  MPI_COMM_WORLD);
+    if(any_reb) {
+        s_cf_last_gpu_reb_topo = topo_ep;
+        s_cf_last_gpu_reb_step = (long long)All.NumCurrentTiStep;
+    }
 
     for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
         CfPocketCtx &pc = g_cf_pockets[r];

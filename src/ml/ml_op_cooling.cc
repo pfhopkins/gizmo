@@ -1164,6 +1164,22 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                            slot_id, n_v, rmse_val, max_bin_rmse, rmse_ne, rmse_hi,
                            n_nn_aux, worst_nn_aux_rmse, worst_nn_aux_rel, (unsigned)nn_aux_mask,
                            as.rmse_tol, n_cert_strata, (unsigned)cert_mask, acc_ok);
+                    if(!acc_ok && as.box.use_strata_gate) {
+                        int b_best = -1; double ru_best = 1.0e9;
+                        for(int sb = 0; sb < ML_COOL_STRATA_N; sb++) {
+                            if(st_nv[sb] >= 4) {
+                                const double ru = sqrt(st_sq_u[sb] / (double)st_nv[sb]);
+                                if(ru < ru_best) {ru_best = ru; b_best = sb;}
+                            }
+                        }
+                        if(b_best >= 0) {
+                            printf("ML_OP_COOLING cert_diag: best_st=%d nv=%d ru=%.4f max_u=%.4f rne=%.4f rhi=%.4f jmax=%.4f aux_ok=%d\n",
+                                   b_best, st_nv[b_best], ru_best, st_max_u[b_best],
+                                   sqrt(st_sq_ne[b_best] / (double)st_nv[b_best]),
+                                   sqrt(st_sq_hi[b_best] / (double)st_nv[b_best]),
+                                   st_joint_max[b_best], (nn_aux_mask & (uint16_t)(1u << b_best)) ? 1 : 0);
+                        }
+                    }
                     fflush(stdout);
                 } else {acc_ok = 0;}
             } else {acc_ok = 0;}
@@ -3197,8 +3213,11 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
             const double u_post  = DMAX(norm.u_min, uold + duh);
             const double xi_post = cool_u_to_xi(u_post, norm.u_min);
             const double xi1     = xi_post + dxi;
+            /* Scale-free xi1 validity: when All.MinEgySpec == 0 -> u_min = 1e-30, physical gas
+             * has xi = log(u / u_min) ~ 60..90 (never hardcode xi1 <= 25.0!). */
             if(!isfinite(yout[0]) || !isfinite(yout[1]) || !isfinite(yout[2]) ||
-               fabs(dxi) > 12.0 || xi1 < -10.0 || xi1 > 25.0) {
+               fabs(dxi) > 12.0 || xi1 < -10.0 || xi1 > 200.0 ||
+               fabs(xi1 - norm.mid[1]) > 2.5 * norm.half[1] + 8.0) {
                 d_ood[k] = 6u; return;
             }
             if(norm.use_strata_gate) {
@@ -3517,7 +3536,8 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         const double xi_post = cool_u_to_xi(u_post, norm.u_min);
         const double xi1     = xi_post + dxi;
         if(!std::isfinite(yout[0]) || !std::isfinite(yout[1]) || !std::isfinite(yout[2]) ||
-           fabs(dxi) > 12.0 || xi1 < -10.0 || xi1 > 25.0) {
+           fabs(dxi) > 12.0 || xi1 < -10.0 || xi1 > 200.0 ||
+           fabs(xi1 - norm.mid[1]) > 2.5 * norm.half[1] + 8.0) {
             is_ood[(size_t)k] = 6u; continue;
         }
         if(norm.use_strata_gate) {
