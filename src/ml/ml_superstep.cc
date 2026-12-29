@@ -93,7 +93,7 @@ int g_ml_superstep_max_jump_param = ML_SS_MAX_JUMP_DEF;
 namespace {
 
 #ifndef GIZMO_ML_STANDALONE_TEST
-constexpr uint32_t ML_SS_MAX_MEMBERS_PER_RANK = 65536u;
+constexpr uint32_t ML_SS_MAX_MEMBERS_PER_RANK = 131072u;
 #endif
 
 /* P1-3 & P2-1: Bounded exact self-gravity audit cohort cap.
@@ -4304,28 +4304,90 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
                                    const double *disk_axis_opt = nullptr)
 {
     if(g_ss_ctx.mode == 1) {ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);}
+    const double a0_fit  = g_ss_ctx.open_cosmo.active ? g_ss_ctx.open_cosmo.a0 : 1.0;
+    const double r_cut_p = r_cut * a0_fit;
+    const double r_eps_sq = std::max(1.0e-30, 1.0e-12 * r_cut_p * r_cut_p);
+    const bool use_gpu_fit = (!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
+                              gizmo_particle_storage_device_reads_in_place() &&
+                              NumPart >= 32768);
     int loc_has_bh = 0;
-    for(int i = 0; i < NumPart; i++) {
-        const double dx = P[i].Pos[0] - ctr[0];
-        const double dy = P[i].Pos[1] - ctr[1];
-        const double dz = P[i].Pos[2] - ctr[2];
-        const double r2 = dx*dx + dy*dy + dz*dz;
-        if(r2 <= r_cut * r_cut && P[i].Type == 5 && P[i].Mass > 0.0) {loc_has_bh = 1; break;}
+    std::vector<int> fit_cand_idx;
+    int cand_fit_ok = 1;
+    if(use_gpu_fit) {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        const Kokkos::DefaultExecutionSpace ex_f{};
+        const struct particle_data *kp = P;
+        const int n_p = NumPart;
+        const double cx = ctr[0], cy = ctr[1], cz = ctr[2];
+        const double rc2 = r_cut * r_cut;
+        uint8_t *d_in = (uint8_t *)gizmo_gpu_alloc_device((size_t)n_p * sizeof(uint8_t), "ml_ss_fit_in");
+        int     *d_ix = nullptr;
+        int n_in_loc = 0;
+        if(d_in) {
+            Kokkos::parallel_reduce("ml_ss_fit_mark", Kokkos::RangePolicy<>(ex_f, 0, n_p),
+                KOKKOS_LAMBDA(const int i, int &bh_f, int &cnt) {
+                    double dx = (double)kp[i].Pos[0] - cx;
+                    double dy = (double)kp[i].Pos[1] - cy;
+                    double dz = (double)kp[i].Pos[2] - cz;
+                    NEAREST_XYZ(dx, dy, dz, -1);
+                    const double r2 = dx*dx + dy*dy + dz*dz;
+                    if(r2 <= rc2) {
+                        d_in[i] = 1u;
+                        cnt++;
+                        if(kp[i].Type == 5 && (double)kp[i].Mass > 0.0) {bh_f = 1;}
+                    } else {
+                        d_in[i] = 0u;
+                    }
+                }, Kokkos::Max<int>(loc_has_bh), Kokkos::Sum<int>(n_in_loc));
+            if(n_in_loc > 0) {
+                d_ix = (int *)gizmo_gpu_alloc_device((size_t)n_in_loc * sizeof(int), "ml_ss_fit_ix");
+                if(d_ix) {
+                    int n_sc = 0;
+                    Kokkos::parallel_scan("ml_ss_fit_scan", Kokkos::RangePolicy<>(ex_f, 0, n_p),
+                        KOKKOS_LAMBDA(const int i, int &upd, const bool final_pass) {
+                            const int m = (d_in[i] != 0u) ? 1 : 0;
+                            if(final_pass && m) {d_ix[upd] = i;}
+                            upd += m;
+                        }, n_sc);
+                    try {
+                        fit_cand_idx.resize((size_t)n_in_loc);
+                        Kokkos::deep_copy(ex_f,
+                            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(fit_cand_idx.data(), (size_t)n_in_loc),
+                            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_ix, (size_t)n_in_loc));
+                        ex_f.fence("ml_ss_fit_d2h");
+                    } catch(...) {cand_fit_ok = 0;}
+                    gizmo_gpu_free_device(d_ix);
+                } else {cand_fit_ok = 0;}
+            }
+            gizmo_gpu_free_device(d_in);
+        } else {cand_fit_ok = 0;}
+    } else {
+        for(int i = 0; i < NumPart; i++) {
+            double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+            ss_wrap_delta(dx, dy, dz);
+            const double r2 = dx*dx + dy*dy + dz*dz;
+            if(r2 <= r_cut * r_cut) {
+                if(P[i].Type == 5 && P[i].Mass > 0.0) {loc_has_bh = 1;}
+                try {fit_cand_idx.push_back(i);} catch(...) {cand_fit_ok = 0; break;}
+            }
+        }
     }
+    int cand_fit_all = 0;
+    MPI_Allreduce(&cand_fit_ok, &cand_fit_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!cand_fit_all) {all_pa_out.clear(); tot_cnt_out = 0; return false;}
     int glob_has_bh = 0;
     MPI_Allreduce(&loc_has_bh, &glob_has_bh, 1, MPI_INT, MPI_LOR, comm);
     const double eps_soft_phys = (g_ss_ctx.pot_kind == 0)
-        ? (double)(KERNEL_CORE_SIZE * (glob_has_bh ? All.ForceSoftening[5] : All.ForceSoftening[4]))
+        ? ((g_ss_ctx.open_anchor_soft_h > 0.0) ? g_ss_ctx.open_anchor_soft_h
+           : (double)(KERNEL_CORE_SIZE * (glob_has_bh ? All.ForceSoftening[5] : All.ForceSoftening[4])))
         : 0.0;
 
     std::vector<double> loc_pa;
     std::vector<int> rcounts, rdispls;
     int pack_ok = 1;
     try {
-        loc_pa.reserve((size_t)NumPart * 6u);
-        const double a0_fit = g_ss_ctx.open_cosmo.active ? g_ss_ctx.open_cosmo.a0 : 1.0;
-        const double r_cut_p = r_cut * a0_fit;
-        for(int i = 0; i < NumPart; i++) {
+        loc_pa.reserve(fit_cand_idx.size() * 6u);
+        for(int i : fit_cand_idx) {
             if(include_hydro_accel && P[i].Type != 0) {continue;}
             if(!include_hydro_accel && P[i].Type != 0 && g_ss_ctx.pot_kind == 0 && eps_soft_phys > 0.0 &&
                ForceSoftening_KernelRadius(i) > 2.0 * eps_soft_phys) {continue;}
@@ -4336,7 +4398,7 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
             double dx = drp[0], dy = drp[1], dz = drp[2];
             const double r2_orig = dx*dx + dy*dy + dz*dz;
             if(glob_has_bh && P[i].Type == 5 && r2_orig < 0.01 * r_cut_p * r_cut_p) {continue;}
-            if(r2_orig > 1.0e-10 && r2_orig <= r_cut_p * r_cut_p) {
+            if(r2_orig > r_eps_sq && r2_orig <= r_cut_p * r_cut_p) {
                 double hx = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[0] : 0.0;
                 double hy = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[1] : 0.0;
                 double hz = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[2] : 0.0;
@@ -8404,16 +8466,8 @@ bool ml_superstep_should_vote_this_step(void)
         long long n_deep = 0LL, est_skip = 0LL;
         uint64_t sig = 0ULL;
         ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
-        if((All.NumCurrentTiStep == 0 || All.Ti_Current == 0) && All.TotNumPart > 2000000LL) {
-            /* Defer discovery while Ti_Current == 0 (including Step-0 and startup dt=0 sync passes)
-             * on >2M-particle runs so timestep.cc stays on GPU in-place until the first real step
-             * populates the adaptive timebin hierarchy (preserves Step-0 opening on <=2M runs such as
-             * 544k hero_cusp_halo). */
-            g_ss_ctx.stat_gate_closed_steps++;
-            return false;
-        }
         if(All.NumCurrentTiStep > 0) {
-            if((hi_b - lo_b) < 2 || (g_ss_ctx.glob_tb_valid && est_skip < 64LL)) {
+            if((hi_b - lo_b) < 2 || (g_ss_ctx.glob_tb_valid && est_skip < 16LL)) {
                 g_ss_ctx.stat_gate_closed_steps++;
                 return false;
             }
@@ -8440,13 +8494,10 @@ bool ml_superstep_should_vote_this_step(void)
         }
     }
     /* Globally synchronized O(1) tiny-N gate BEFORE timestep.cc allocates/copies step_bin_arr:
-     * use 32+ threshold only when CoreFlow is eligible; keep primary-only threshold (256/2048)
-     * when CoreFlow cannot run so primary-only configs avoid unnecessary voting collectives. */
+     * scale-free O(N_active) primary discovery handles deep syncs down to 8 active particles! */
     const long long outer_min_act = (g_ss_ctx.pot_kind != 0)
                                         ? 1LL
-                                        : (ss_coreflow_eligible()
-                                               ? 32LL
-                                               : (g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL));
+                                        : (g_ss_ctx.ood_retrain_needed ? 2048LL : 8LL);
     if(GlobNumForceUpdate < outer_min_act) {
         g_ss_ctx.stat_gate_closed_steps++;
         return false;
@@ -10877,11 +10928,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(prim_large_step) {s_prim_coarse_skip = 0;}
     auto try_open_primary_orbital = [&]() {
     if(g_ss_ctx.pot_kind == 0) {
-        /* Defer live self-gravity whole-domain NumPart discovery strictly to existing full/large-active
-         * phases (step 0 or >=25% active), EXCEPT immediately after committing a primary window so
-         * back-to-back super-step windows chain seamlessly without falling into native odd-interval steps! */
-        if(!ml_ss_mp_coord::cf_allow_full_grid_rebuild() && !prim_just_closed) {return;}
-        const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL;
+        /* Scale-free O(N_active) primary discovery (Wave 2A): runs cheaply on ANY sync tick with
+         * >= 8 active particles (ZERO NumPart scans on non-admissible ticks!) so cosmological cusps
+         * and multi-scale halos open on Step 0 AND every deep sync tick without waiting for a full step! */
+        const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 8LL;
         if(GlobNumForceUpdate < min_act_gate) {return;}
     }
 
@@ -10925,97 +10975,55 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         MPI_Allreduce(&loc_min_ext_bin, &glob_min_ext_bin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_n_in,        &glob_n_in,        1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     } else {
-        /* Live self-gravity (Rung 2 coupled cluster+halo, Rung 3 live flyby OOD, 544k halo anchor):
-         * 1. Automatic core center discovery (most massive Type 5 BH if present, pinned by particle key,
-         *    else deepest gravitational potential well / highest-accel star -> exact cusp peak!)
-         *    GPU-resident fast path reads P[] in-place in HBM3e on >8192-particle GPU runs (Law 2!). */
+        /* Wave 2A Scale-Free O(N_active) Primary Discovery (Supreme Law 1 — ZERO hardcoded radii/types!):
+         * 1. Type-agnostic anchor discovery over ActiveParticleList (O(N_active)):
+         *    find glob_min_act_bin across all active particles with Mass > 0; among active particles
+         *    within [glob_min_act_bin, glob_min_act_bin + 1], pick the deepest gravitational anchor
+         *    (BH/sink mass if present in deepest bins, else deepest Potential / highest |GravAccel|). */
+        auto current_pos_i = [&](int idx, double out[3]) {
+            out[0] = P[idx].Pos[0]; out[1] = P[idx].Pos[1]; out[2] = P[idx].Pos[2];
+            if(P[idx].Ti_current != All.Ti_Current) {
+                const double df_l = get_drift_factor(P[idx].Ti_current, All.Ti_Current, idx, 0);
+                out[0] += P[idx].Vel[0] * df_l; out[1] += P[idx].Vel[1] * df_l; out[2] += P[idx].Vel[2] * df_l;
+            }
+        };
+
+        int loc_min_act_b = TIMEBINS, glob_min_act_b = TIMEBINS;
+        for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
+            const int i = ActiveParticleList[(size_t)k];
+            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+            const int b = native_bins[k];
+            if(b >= 0 && b < loc_min_act_b) {loc_min_act_b = b;}
+        }
+        MPI_Allreduce(&loc_min_act_b, &glob_min_act_b, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(glob_min_act_b >= TIMEBINS - 1) {return;}
+
         struct { double score; int rank; } loc_anc{-1.0, ThisTask}, glob_anc{-1.0, 0};
         double loc_anc_state[11] = {0.0};
         uint64_t loc_anc_key_u64[3] = {0ULL, 0ULL, 0ULL};
         int loc_anc_is_bh = 0;
-        const bool use_gpu_prim = (!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
-                                   gizmo_particle_storage_device_reads_in_place() &&
-                                   NumPart >= 8192);
-        int *d_act_bin_tmp = nullptr;
-        struct PrimDevAbGuard {
-            int **ptr;
-            ~PrimDevAbGuard() {if(*ptr) {gizmo_gpu_free_device(*ptr); *ptr = nullptr;}}
-        } prim_ab_guard{&d_act_bin_tmp};
-        if(use_gpu_prim) {
-            GIZMO_GPU_ENSURE_ALL_FRESH();
-            const Kokkos::DefaultExecutionSpace ex_p{};
-            const struct particle_data *kp = P;
-            const int n_p = NumPart;
-            Kokkos::MaxLoc<double, int>::value_type best_loc{-1.0, -1};
-            Kokkos::parallel_reduce("ml_ss_prim_anchor_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
-                KOKKOS_LAMBDA(const int i, Kokkos::MaxLoc<double, int>::value_type &mx) {
-                    double sc = -1.0;
-                    if(kp[i].Type == 5 && (double)kp[i].Mass > 0.0) {
-                        sc = 1.0e30 + (double)kp[i].Mass;
-                    } else if(kp[i].Type == 4 || kp[i].Type == 1) {
-#ifdef EVALPOTENTIAL
-                        const double pot_depth = (kp[i].Potential < 0.0) ? (-(double)kp[i].Potential) : 0.0;
-                        if(pot_depth > 0.0) {
-                            sc = (kp[i].Type == 4 ? 1.0e12 : 1.0) * pot_depth;
-                        } else
-#endif
-                        {
-                            const double ax = (double)kp[i].GravAccel[0];
-                            const double ay = (double)kp[i].GravAccel[1];
-                            const double az = (double)kp[i].GravAccel[2];
-                            sc = (kp[i].Type == 4 ? 1.0e6 : 1.0) * sqrt(ax*ax + ay*ay + az*az);
-                        }
-                    }
-                    if(sc > mx.val) {mx.val = sc; mx.loc = i;}
-                }, Kokkos::MaxLoc<double, int>(best_loc));
-            ex_p.fence("ml_ss_prim_anchor_gpu");
-            if(best_loc.loc >= 0 && best_loc.val > -1.0) {
-                const int i = best_loc.loc;
-                loc_anc.score = best_loc.val;
-                loc_anc_is_bh = (P[i].Type == 5 && P[i].Mass > 0.0) ? 1 : 0;
-                const MlParticleKey ki = make_particle_key(i);
-                loc_anc_key_u64[0] = ki.id; loc_anc_key_u64[1] = ki.id_child; loc_anc_key_u64[2] = ki.id_gen;
-                double pi_pos[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
-                if(P[i].Ti_current != All.Ti_Current) {
-                    const double df_l = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
-                    pi_pos[0] += P[i].Vel[0] * df_l; pi_pos[1] += P[i].Vel[1] * df_l; pi_pos[2] += P[i].Vel[2] * df_l;
-                }
-                for(int d = 0; d < 3; d++) {
-                    loc_anc_state[0 + d] = pi_pos[d];
-                    loc_anc_state[3 + d] = P[i].Vel[d];
-                    loc_anc_state[6 + d] = P[i].GravAccel[d]
-#ifdef PMGRID
-                                         + P[i].GravPM[d]
-#endif
-                    ;
-                }
-                loc_anc_state[9]  = (double)P[i].Mass;
-                loc_anc_state[10] = (double)ForceSoftening_KernelRadius(i);
-            }
-            d_act_bin_tmp = (int *)gizmo_gpu_alloc_device((size_t)n_p * sizeof(int), "ml_ss_prim_ab");
-            if(d_act_bin_tmp) {
-                Kokkos::deep_copy(ex_p,
-                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act_bin_tmp, (size_t)n_p),
-                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(act_bin_by_p.data(), (size_t)n_p));
-                ex_p.fence("ml_ss_prim_ab_h2d");
-            }
-        } else {
-        for(int i = 0; i < NumPart; i++) {
+        for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
+            const int i = ActiveParticleList[(size_t)k];
+            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+            const int b = native_bins[k];
+            if(b > glob_min_act_b + 1) {continue;}
             double sc = -1.0;
             int is_bh_i = 0;
-            if(P[i].Type == 5 && P[i].Mass > 0.0) {
+            if(P[i].Type == 5) {
                 sc = 1.0e30 + (double)P[i].Mass;
                 is_bh_i = 1;
-            } else if(P[i].Type == 4 || P[i].Type == 1) {
+            } else {
 #ifdef EVALPOTENTIAL
-                const double pot_depth = (P[i].Potential < 0.0) ? (-P[i].Potential) : 0.0;
+                const double pot_depth = (P[i].Potential < 0.0) ? (-(double)P[i].Potential) : 0.0;
                 if(pot_depth > 0.0) {
-                    sc = (P[i].Type == 4 ? 1.0e12 : 1.0) * pot_depth;
+                    sc = pot_depth;
                 } else
 #endif
                 {
-                    const double a2 = P[i].GravAccel[0]*P[i].GravAccel[0] + P[i].GravAccel[1]*P[i].GravAccel[1] + P[i].GravAccel[2]*P[i].GravAccel[2];
-                    sc = (P[i].Type == 4 ? 1.0e6 : 1.0) * sqrt(a2);
+                    const double ax = (double)P[i].GravAccel[0];
+                    const double ay = (double)P[i].GravAccel[1];
+                    const double az = (double)P[i].GravAccel[2];
+                    sc = sqrt(ax*ax + ay*ay + az*az);
                 }
             }
             if(sc > loc_anc.score) {
@@ -11023,11 +11031,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 loc_anc_is_bh = is_bh_i;
                 const MlParticleKey ki = make_particle_key(i);
                 loc_anc_key_u64[0] = ki.id; loc_anc_key_u64[1] = ki.id_child; loc_anc_key_u64[2] = ki.id_gen;
-                double pi_pos[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
-                if(P[i].Ti_current != All.Ti_Current) {
-                    const double df_l = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
-                    pi_pos[0] += P[i].Vel[0] * df_l; pi_pos[1] += P[i].Vel[1] * df_l; pi_pos[2] += P[i].Vel[2] * df_l;
-                }
+                double pi_pos[3];
+                current_pos_i(i, pi_pos);
                 for(int d = 0; d < 3; d++) {
                     loc_anc_state[0 + d] = pi_pos[d];
                     loc_anc_state[3 + d] = P[i].Vel[d];
@@ -11040,7 +11045,6 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 loc_anc_state[9]  = (double)P[i].Mass;
                 loc_anc_state[10] = (double)ForceSoftening_KernelRadius(i);
             }
-        }
         }
         MPI_Allreduce(&loc_anc, &glob_anc, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
         if(glob_anc.score <= 0.0) {return;}
@@ -11058,123 +11062,191 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             g_ss_ctx.open_anchor_vel0[d] = anc_state[3 + d];
         }
         g_ss_ctx.open_anchor_mass   = anc_is_bh ? anc_state[9]  : 0.0;
-        g_ss_ctx.open_anchor_soft_h = anc_is_bh ? anc_state[10] : 0.0;
+        g_ss_ctx.open_anchor_soft_h = std::max(0.0, anc_state[10]);
         const double anc_pos[3] = {anc_state[0], anc_state[1], anc_state[2]};
 
-        auto current_pos_i = [&](int idx, double out[3]) {
-            out[0] = P[idx].Pos[0]; out[1] = P[idx].Pos[1]; out[2] = P[idx].Pos[2];
-            if(P[idx].Ti_current != All.Ti_Current) {
-                const double df_l = get_drift_factor(P[idx].Ti_current, All.Ti_Current, idx, 0);
-                out[0] += P[idx].Vel[0] * df_l; out[1] += P[idx].Vel[1] * df_l; out[2] += P[idx].Vel[2] * df_l;
-            }
-        };
-
-        /* Detect radial gap around R_CUT=1.0 (Rung 2/3 & Stage 4.1) vs continuous gas collar
-         * (Stage 4.2B: non-gas gap clean in (1, 2) with continuous gas disk across R_CUT=1.0)
-         * vs continuous collisionless cusp (544k anchor). */
-        int loc_cnts[6] = {0, 0, 0, 0, 0, 0}, glob_cnts[6] = {0, 0, 0, 0, 0, 0};
-        int loc_min_t1 = TIMEBINS, loc_min_t4 = TIMEBINS;
-        double loc_rmax_in1 = 0.0;
-        if(use_gpu_prim && d_act_bin_tmp) {
-            const Kokkos::DefaultExecutionSpace ex_p{};
-            const struct particle_data *kp = P;
-            const int *dab = d_act_bin_tmp;
-            const int n_p = NumPart;
-            const double ax0 = anc_pos[0], ay0 = anc_pos[1], az0 = anc_pos[2];
-            Kokkos::parallel_reduce("ml_ss_prim_gap_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
-                KOKKOS_LAMBDA(const int i, int &c0, int &c1, int &c2, int &c3, int &c4, int &c5,
-                                           int &mt1, int &mt4, double &rm1) {
-                    double dx = (double)kp[i].Pos[0] - ax0;
-                    double dy = (double)kp[i].Pos[1] - ay0;
-                    double dz = (double)kp[i].Pos[2] - az0;
-                    NEAREST_XYZ(dx, dy, dz, -1);
-                    const double r = sqrt(dx*dx + dy*dy + dz*dz);
-                    const int b = (dab[i] >= 0) ? dab[i] : (int)kp[i].TimeBin;
-                    if(r <= 1.0) {
-                        c0++;
-                        if(r > rm1) {rm1 = r;}
-                        if(kp[i].Type == 0 && (double)kp[i].Mass > 0.0) {c5++;}
-                    } else if(r < 2.0) {
-                        c1++;
-                        if(kp[i].Type != 4 && kp[i].Type != 0) {c3++;}
-                        if(kp[i].Type == 0 && (double)kp[i].Mass > 0.0) {c4++;}
-                    } else {c2++;}
-                    if(kp[i].Type == 1 && b < mt1) {mt1 = b;}
-                    if(kp[i].Type == 4 && b < mt4) {mt4 = b;}
-                },
-                Kokkos::Sum<int>(loc_cnts[0]), Kokkos::Sum<int>(loc_cnts[1]), Kokkos::Sum<int>(loc_cnts[2]),
-                Kokkos::Sum<int>(loc_cnts[3]), Kokkos::Sum<int>(loc_cnts[4]), Kokkos::Sum<int>(loc_cnts[5]),
-                Kokkos::Min<int>(loc_min_t1),  Kokkos::Min<int>(loc_min_t4),  Kokkos::Max<double>(loc_rmax_in1));
-            ex_p.fence("ml_ss_prim_gap_gpu");
-        } else {
-        for(int i = 0; i < NumPart; i++) {
-            double dx = P[i].Pos[0] - anc_pos[0], dy = P[i].Pos[1] - anc_pos[1], dz = P[i].Pos[2] - anc_pos[2];
+        /* 2. Exact O(N_active) 48 x TIMEBINS log-radial shell-by-timebin discovery (Claude P1-2 + Codex P1-3):
+         *    Because EVERY particle with TimeBin <= All.HighestActiveTimeBin is active on this tick,
+         *    counts for all b < b_cut <= All.HighestActiveTimeBin + 1 are EXACT with ZERO NumPart scan! */
+        constexpr int ML_SS_RAD_SHELLS = 48;
+        double loc_rmax_act = 0.0;
+        for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
+            const int i = ActiveParticleList[(size_t)k];
+            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+            double pi_pos[3];
+            current_pos_i(i, pi_pos);
+            double dx = pi_pos[0] - anc_pos[0], dy = pi_pos[1] - anc_pos[1], dz = pi_pos[2] - anc_pos[2];
             ss_wrap_delta(dx, dy, dz);
             const double r = sqrt(dx*dx + dy*dy + dz*dz);
-            const int b = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
-            if(r <= 1.0) {
-                loc_cnts[0]++;
-                if(r > loc_rmax_in1) {loc_rmax_in1 = r;}
-                if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_cnts[5]++;}
+            if(r > loc_rmax_act) {loc_rmax_act = r;}
+        }
+        double glob_rmax_act = 0.0;
+        MPI_Allreduce(&loc_rmax_act, &glob_rmax_act, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+#ifdef BOX_PERIODIC
+        const double L_dom = std::min((double)boxSize_X, std::min((double)boxSize_Y, (double)boxSize_Z));
+        const double r_hi_lim = 0.04 * L_dom;
+#else
+        const double L_dom = std::max(2.0 * glob_rmax_act, 100.0 * std::max(1.0e-12, g_ss_ctx.open_anchor_soft_h));
+        const double r_hi_lim = std::max(glob_rmax_act, 16.0 * std::max(1.0e-12, g_ss_ctx.open_anchor_soft_h));
+#endif
+        const double r_lo_grid = std::max(2.0 * g_ss_ctx.open_anchor_soft_h, 1.0e-10 * L_dom);
+        const double r_hi_grid = std::max(16.0 * r_lo_grid, r_hi_lim);
+        const double log_r_lo  = log(r_lo_grid);
+        const double inv_dlog  = (double)(ML_SS_RAD_SHELLS - 2) / std::max(1.0e-9, log(r_hi_grid) - log_r_lo);
+
+        int loc_hist[ML_SS_RAD_SHELLS * TIMEBINS] = {0};
+        int glob_hist[ML_SS_RAD_SHELLS * TIMEBINS] = {0};
+        int loc_gas_sh[ML_SS_RAD_SHELLS] = {0}, glob_gas_sh[ML_SS_RAD_SHELLS] = {0};
+        int loc_nongas_sh[ML_SS_RAD_SHELLS] = {0}, glob_nongas_sh[ML_SS_RAD_SHELLS] = {0};
+        double loc_sh_rmax[ML_SS_RAD_SHELLS] = {0.0}, glob_sh_rmax[ML_SS_RAD_SHELLS] = {0.0};
+        for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
+            const int i = ActiveParticleList[(size_t)k];
+            if(i < 0 || i >= NumPart || !(P[i].Mass > 0.0)) {continue;}
+            const int b = native_bins[k];
+            if(b < 0 || b >= TIMEBINS) {continue;}
+            double pi_pos[3];
+            current_pos_i(i, pi_pos);
+            double dx = pi_pos[0] - anc_pos[0], dy = pi_pos[1] - anc_pos[1], dz = pi_pos[2] - anc_pos[2];
+            ss_wrap_delta(dx, dy, dz);
+            const double r = sqrt(dx*dx + dy*dy + dz*dz);
+            int s = 0;
+            if(r <= r_lo_grid) {s = 0;}
+            else if(r >= r_hi_grid) {s = ML_SS_RAD_SHELLS - 1;}
+            else {
+                s = 1 + (int)floor((log(r) - log_r_lo) * inv_dlog);
+                if(s < 1) {s = 1;} else if(s > ML_SS_RAD_SHELLS - 2) {s = ML_SS_RAD_SHELLS - 2;}
             }
-            else if(r < 2.0) {
-                loc_cnts[1]++;
-                if(P[i].Type != 4 && P[i].Type != 0) {loc_cnts[3]++;}
-                if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_cnts[4]++;}
-            } else {loc_cnts[2]++;}
-            if(P[i].Type == 1 && b < loc_min_t1) {loc_min_t1 = b;}
-            if(P[i].Type == 4 && b < loc_min_t4) {loc_min_t4 = b;}
+            loc_hist[s * TIMEBINS + b]++;
+            if(P[i].Type == 0) {loc_gas_sh[s]++;} else {loc_nongas_sh[s]++;}
+            if(r > loc_sh_rmax[s]) {loc_sh_rmax[s] = r;}
         }
+        MPI_Allreduce(loc_hist,      glob_hist,      ML_SS_RAD_SHELLS * TIMEBINS, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_gas_sh,    glob_gas_sh,    ML_SS_RAD_SHELLS,            MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_nongas_sh, glob_nongas_sh, ML_SS_RAD_SHELLS,            MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_sh_rmax,   glob_sh_rmax,   ML_SS_RAD_SHELLS,            MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+        /* Prefix sums over shells s=0..47 and exact bin-by-shell totals */
+        int tot_by_bin[TIMEBINS] = {0};
+        int sh_tot[ML_SS_RAD_SHELLS] = {0};
+        for(int s = 0; s < ML_SS_RAD_SHELLS; s++) {
+            for(int b = 0; b < TIMEBINS; b++) {
+                const int c = glob_hist[s * TIMEBINS + b];
+                tot_by_bin[b] += c;
+                sh_tot[s]     += c;
+            }
         }
-        MPI_Allreduce(loc_cnts, glob_cnts, 6, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        int glob_min_t1 = TIMEBINS, glob_min_t4 = TIMEBINS;
-        double glob_rmax_in1 = 0.0;
-        MPI_Allreduce(&loc_min_t1,   &glob_min_t1,   1, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_min_t4,   &glob_min_t4,   1, MPI_INT,    MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_rmax_in1, &glob_rmax_in1, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        const bool has_clean_nongas_gap = (glob_cnts[0] >= 64 && glob_cnts[3] == 0);
-        has_continuous_gas_collar       = has_clean_nongas_gap && (glob_cnts[4] > 0) && (glob_cnts[5] > 0);
-        const bool has_clean_gap        = has_clean_nongas_gap;
-        modeb_gap_clean                 = has_clean_nongas_gap && (glob_cnts[1] == 0);
-        if(has_clean_gap) {
-            /* Compact-core radius within the r <= 1.0 discovery shell: preserves R_CUT = 1.0 for
-             * unit-scale cores while tightening R_CUT to 1.12 * glob_rmax_in1 (floored at 0.05)
-             * for sub-unit compact cores (e.g. pc-scale nuclear disks in kpc galactic boxes). */
-            R_CUT = has_continuous_gas_collar ? 1.0 : std::min(1.0, std::max(0.05, 1.12 * glob_rmax_in1));
-        } else if(glob_min_t1 < TIMEBINS && glob_min_t4 < glob_min_t1) {
-            /* Continuous cusp (e.g. 544k halo): size R_CUT to enclose the deep-bin core (b < glob_min_t1)! */
-            double loc_rmax_deep = 0.25;
-            for(int i = 0; i < NumPart; i++) {
-                const int b = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
-                if(b < glob_min_t1) {
-                    double dx = P[i].Pos[0] - anc_pos[0], dy = P[i].Pos[1] - anc_pos[1], dz = P[i].Pos[2] - anc_pos[2];
-                    ss_wrap_delta(dx, dy, dz);
-                    const double r = sqrt(dx*dx + dy*dy + dz*dz);
-                    if(r > loc_rmax_deep && r < 4.0) {loc_rmax_deep = r;}
+        const int max_exact_bcut = std::min(TIMEBINS - 1,
+            std::min(All.HighestActiveTimeBin + 1, glob_min_act_b + g_ml_superstep_max_jump_param));
+        const int min_core_n = anc_is_bh ? 8 : 32;
+        const int max_glob_mem = (int)std::min<int64_t>(
+            (int64_t)std::numeric_limits<int>::max() / 2,
+            ((int64_t)ML_SS_MAX_MEMBERS_PER_RANK * (int64_t)std::max(1, NTask) * 4LL) / 5LL);
+
+        /* First check for a true scale-free empty radial gap (at least 2 consecutive empty shells
+         * outside a compact core of >= 64 active particles -> Rung 2/3 & Stage 4.1 clean Mode B!). */
+        int gap_shell = -1;
+        bool gap_has_collar = false, gap_full_empty = false;
+        double cum_rmax = 0.0;
+        int cum_tot = 0, cum_gas = 0;
+        for(int s = 0; s < ML_SS_RAD_SHELLS - 3; s++) {
+            cum_tot += sh_tot[s];
+            cum_gas += glob_gas_sh[s];
+            if(glob_sh_rmax[s] > cum_rmax) {cum_rmax = glob_sh_rmax[s];}
+            if(cum_tot < 64) {continue;}
+            const bool nongas_empty = (glob_nongas_sh[s + 1] == 0 && glob_nongas_sh[s + 2] == 0);
+            const bool all_empty    = (sh_tot[s + 1] == 0 && sh_tot[s + 2] == 0);
+            if(nongas_empty && (cum_tot < GlobNumForceUpdate)) {
+                gap_shell      = s;
+                gap_full_empty = all_empty;
+                gap_has_collar = (!all_empty) && (cum_gas > 0) && ((glob_gas_sh[s + 1] + glob_gas_sh[s + 2]) > 0);
+                break;
+            }
+        }
+
+        bool found_cut = false;
+        double chosen_r_cut = 0.0;
+        bool has_clean_gap = false;
+        if(gap_shell >= 0 && cum_rmax > 0.0) {
+            has_clean_gap             = true;
+            has_continuous_gas_collar = gap_has_collar;
+            modeb_gap_clean           = gap_full_empty;
+            chosen_r_cut              = 1.05 * cum_rmax;
+            found_cut                 = true;
+        } else {
+            /* Scale-free continuous cusp / cosmological halo Synchronous Mode A search:
+             * pick (S*, b_cut*) maximizing removed sync points (1 << (b_cut - b_min)) - 1 subject to
+             * ZERO exterior particles with b < b_cut (n_ext_deep == 0) and member count within budget! */
+            int64_t best_score = -1;
+            int best_s = -1;
+            double best_rmax_s = 0.0;
+            int pref_by_bin[TIMEBINS] = {0};
+            int pref_gas = 0;
+            double pref_rmax = 0.0;
+            for(int s = 0; s < ML_SS_RAD_SHELLS - 1; s++) {
+                for(int b = 0; b < TIMEBINS; b++) {pref_by_bin[b] += glob_hist[s * TIMEBINS + b];}
+                pref_gas += glob_gas_sh[s];
+                if(glob_sh_rmax[s] > pref_rmax) {pref_rmax = glob_sh_rmax[s];}
+                if(!(pref_rmax > 0.0)) {continue;}
+                int n_in_deep = 0, n_ext_deep = 0;
+                for(int b = glob_min_act_b; b < max_exact_bcut; b++) {
+                    n_in_deep  += pref_by_bin[b];
+                    n_ext_deep += (tot_by_bin[b] - pref_by_bin[b]);
+                    const int bc = b + 1;
+                    if(n_ext_deep > 0) {break;} /* Larger b_cut also has exterior deep particles */
+                    if(n_in_deep < min_core_n || n_in_deep > max_glob_mem) {continue;}
+                    if(!TimeBinActive[bc]) {continue;}
+                    const int dj = std::min(20, bc - glob_min_act_b);
+                    /* Maximize removed sync points; strongly prefer pure collisionless core if equal
+                     * and prefer tighter enclosing radius (smaller n_in_deep) at identical jump! */
+                    const int64_t syncs_saved = (1LL << dj) - 1LL;
+                    const int64_t sc_cand = syncs_saved * 100000000LL
+                                          + ((pref_gas == 0) ? 10000000LL : 0LL)
+                                          - (int64_t)n_in_deep;
+                    if(sc_cand > best_score) {
+                        best_score  = sc_cand;
+                        best_s      = s;
+                        best_rmax_s = pref_rmax;
+                    }
                 }
             }
-            double glob_rmax_deep = 0.25;
-            MPI_Allreduce(&loc_rmax_deep, &glob_rmax_deep, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-            R_CUT = std::min(3.5, std::max(0.25, 1.05 * glob_rmax_deep));
-        } else {
-            R_CUT = 0.25;
+            if(best_s >= 0 && best_rmax_s > 0.0) {
+                chosen_r_cut = 1.02 * best_rmax_s;
+                found_cut    = true;
+            }
         }
+        if(!found_cut || !(chosen_r_cut > 0.0) || !std::isfinite(chosen_r_cut)) {return;}
+        R_CUT = chosen_r_cut;
 #ifdef BOX_PERIODIC
-        /* Under periodic BCs, require the core anchor and its entire 12*R_CUT far-field envelope
-         * to sit strictly inside [12*R_CUT, boxSize_d - 12*R_CUT] on all 3 axes so neither the core
-         * nor any near-cut neighbor can straddle a periodic box face. */
         {
-            const double margin = 12.0 * R_CUT;
             const double Lbox[3] = {(double)boxSize_X, (double)boxSize_Y, (double)boxSize_Z};
             for(int d = 0; d < 3; d++) {
-                if(!(Lbox[d] > 2.0 * margin) || anc_pos[d] < margin || anc_pos[d] > Lbox[d] - margin) {
-                    return;
-                }
+                if(!(Lbox[d] > 4.0 * R_CUT)) {return;}
             }
         }
 #endif
 
-        /* 2. Exact mass-weighted core COM (anchor-relative wrapped dx so BOX_PERIODIC never averages across edges!) */
+        /* 3. Fused GPU/host COM + far-field + dilation + secondary-BH pass over NumPart
+         *    (runs ONLY after O(N_active) discovery certified a valid scale-free (R_CUT, b_cut)!). */
+        const bool use_gpu_prim = (!std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value &&
+                                   gizmo_particle_storage_device_reads_in_place() &&
+                                   NumPart >= 8192);
+        int *d_act_bin_tmp = nullptr;
+        struct PrimDevAbGuard {
+            int **ptr;
+            ~PrimDevAbGuard() {if(*ptr) {gizmo_gpu_free_device(*ptr); *ptr = nullptr;}}
+        } prim_ab_guard{&d_act_bin_tmp};
+        if(use_gpu_prim) {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            const Kokkos::DefaultExecutionSpace ex_p{};
+            d_act_bin_tmp = (int *)gizmo_gpu_alloc_device((size_t)NumPart * sizeof(int), "ml_ss_prim_ab");
+            if(d_act_bin_tmp) {
+                Kokkos::deep_copy(ex_p,
+                    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act_bin_tmp, (size_t)NumPart),
+                    Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(act_bin_by_p.data(), (size_t)NumPart));
+                ex_p.fence("ml_ss_prim_ab_h2d");
+            }
+        }
+
         double loc_mom[10] = {0.0}, glob_mom[10] = {0.0};
         int loc_min_in = TIMEBINS, loc_min_ext = TIMEBINS, loc_n_in = 0, loc_n_ext = 0, loc_in_inactive = 0;
         if(use_gpu_prim && d_act_bin_tmp) {
@@ -11281,7 +11353,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         MPI_Allreduce(&loc_n_ext,       &glob_n_ext,       1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         int glob_in_inactive = 0;
         MPI_Allreduce(&loc_in_inactive, &glob_in_inactive, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        if(!(glob_mom[0] > 0.0) || glob_n_in < 32 || (has_clean_gap && glob_in_inactive > 0)) {return;}
+        if(!(glob_mom[0] > 0.0) || glob_n_in < min_core_n || (has_clean_gap && glob_in_inactive > 0)) {return;}
 
         m_core = glob_mom[0];
         g_ss_ctx.open_anchor_n_other = anc_is_bh ? std::max(0, glob_n_in - 1) : glob_n_in;
@@ -11292,32 +11364,22 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             a_com[d] = glob_mom[7 + d] / m_core;
         }
         ss_wrap_pos_into_box(x_com);
-        /* When a central SMBH (Type 5) exists and the cluster is slightly offset from COM (e.g. post-flyby
-         * tidal distortion in Mode A), anchor the internal potential frame to the SMBH so -M_c/r stays exact!
-         * On a continuous cusp without BH (e.g. 544k), anchor to the inner cusp COM (r <= 0.25) so outer DM noise
-         * does not shift the cusp center. */
         if(!modeb_gap_clean) {
             if(anc_is_bh) {
-                /* Keep mass-weighted core COM acceleration a_com (where internal forces cancel by Newton's
-                 * 3rd law!) — NEVER subtract single-particle SMBH Brownian jitter P[bh].GravAccel! */
                 for(int d = 0; d < 3; d++) {
                     x_com[d] = anc_state[0 + d];
                     v_com[d] = anc_state[3 + d];
                 }
             } else {
-                /* Continuous cusp without central BH (e.g. hero_cusp_halo_500k):
-                 * 1. Keep exact full-core Newton-3rd-law COM velocity & acceleration (v_com, a_com
-                 *    summed over r <= R_CUT, where internal forces cancel identically!). NEVER overwrite
-                 *    a_com with an asymmetric r <= 0.25 sub-sphere average (which causes Brownian cusp
-                 *    heating and 6x radial expansion across consecutive windows!).
-                 * 2. Refine cusp potential center x_com via 3-iteration Huber-reweighted 3x3 force-ray
-                 *    intersection (min sum w_i ||(I - a_hat a_hat^T)(c - x_i)||^2, exact symmetric 3x3
-                 *    determinant guard), collapsing single-particle potential-peak jitter to < 1e-4. */
-                const double r_ray_max = std::min(0.35, 0.5 * R_CUT);
+                /* Scale-free O(N_active) 3-iteration Huber-reweighted 3x3 force-ray cusp refinement
+                 * (ZERO hardcoded 0.35 radius, ZERO NumPart host scan!). */
+                const double r_ray_max = 0.5 * R_CUT;
+                const double r_ray_eps2 = std::max(1.0e-30, 1.0e-12 * r_ray_max * r_ray_max);
                 double loc_a2_sum = 0.0;
                 int loc_a2_cnt = 0;
-                for(int i = 0; i < NumPart; i++) {
-                    if(P[i].Type == 0 || !(P[i].Mass > 0.0)) {continue;}
+                for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
+                    const int i = ActiveParticleList[(size_t)k];
+                    if(i < 0 || i >= NumPart || P[i].Type == 0 || !(P[i].Mass > 0.0)) {continue;}
                     double dx = P[i].Pos[0] - anc_pos[0], dy = P[i].Pos[1] - anc_pos[1], dz = P[i].Pos[2] - anc_pos[2];
                     ss_wrap_delta(dx, dy, dz);
                     if(dx*dx + dy*dy + dz*dz <= r_ray_max * r_ray_max) {
@@ -11335,13 +11397,14 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     const double a_ray_min = 0.15 * sqrt(glob_as[0] / glob_as[1]);
                     double h_del = 0.25 * r_ray_max;
                     for(int rit = 0; rit < 3; rit++) {
-                        double loc_sys[11] = {0.0}; /* A[6 symmetric], b[3], dperp_sum, cnt */
-                        for(int i = 0; i < NumPart; i++) {
-                            if(P[i].Type == 0 || !(P[i].Mass > 0.0)) {continue;}
+                        double loc_sys[11] = {0.0};
+                        for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
+                            const int i = ActiveParticleList[(size_t)k];
+                            if(i < 0 || i >= NumPart || P[i].Type == 0 || !(P[i].Mass > 0.0)) {continue;}
                             double dx = P[i].Pos[0] - c_cur[0], dy = P[i].Pos[1] - c_cur[1], dz = P[i].Pos[2] - c_cur[2];
                             ss_wrap_delta(dx, dy, dz);
                             const double r2 = dx*dx + dy*dy + dz*dz;
-                            if(r2 < 1.0e-12 || r2 > r_ray_max * r_ray_max) {continue;}
+                            if(r2 < r_ray_eps2 || r2 > r_ray_max * r_ray_max) {continue;}
                             const double ax = (double)P[i].GravAccel[0] - a_com[0];
                             const double ay = (double)P[i].GravAccel[1] - a_com[1];
                             const double az = (double)P[i].GravAccel[2] - a_com[2];
@@ -11393,13 +11456,65 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 ss_wrap_pos_into_box(x_com);
             }
         }
-        eps_core = std::max(1.0e-3 * R_CUT, (double)(KERNEL_CORE_SIZE * All.ForceSoftening[4]));
+        eps_core = std::max(1.0e-3 * R_CUT, (double)(KERNEL_CORE_SIZE * g_ss_ctx.open_anchor_soft_h));
         g_mono_cut = All.G * m_core / (R_CUT * R_CUT);
 
-        /* 3. Far-field envelope, aggregate tide, secondary-BH/gas safety, dilation-clock envelope,
-         *    & unconditional exterior softening acceleration ceiling (v15 §2.5)! */
+        /* 4. Far-field envelope, aggregate tide, secondary-BH/gas safety, dilation-clock envelope,
+         *    & unconditional exterior softening acceleration ceiling (GPU-resident on >8192 GPU runs!). */
         double loc_min_d = 1.0e30, loc_tide = 0.0, loc_m_ext = 0.0, loc_a_ext_sum = 0.0;
-        int loc_any_gas = 0, loc_bad_soft = 0, loc_bad_dil = 0, loc_heavy_sec_bh = 0;
+        int loc_any_gas = 0, loc_has_gas_in_fast = 0, loc_bad_soft = 0, loc_bad_dil = 0, loc_heavy_sec_bh = 0;
+        if(use_gpu_prim) {
+            const Kokkos::DefaultExecutionSpace ex_p{};
+            const struct particle_data *kp = P;
+            const int n_p = NumPart;
+            const double xc0 = x_com[0], xc1 = x_com[1], xc2 = x_com[2];
+            const double r_c = R_CUT, m_c = m_core, G_val = (double)All.G;
+            const double c_kern = ss_grav_kernel_peak_ceiling();
+            const int has_anc_bh_i = g_ss_ctx.has_anchor_bh ? 1 : 0;
+            const uint64_t anc_id = g_ss_ctx.anchor_bh_key.id;
+            const uint64_t anc_ch = g_ss_ctx.anchor_bh_key.id_child;
+            const uint64_t anc_gn = g_ss_ctx.anchor_bh_key.id_gen;
+            const int collar_i = has_continuous_gas_collar ? 1 : 0;
+            Kokkos::parallel_reduce("ml_ss_prim_far_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
+                KOKKOS_LAMBDA(const int i, double &min_d, double &tide, double &m_ex, double &a_ex,
+                                           int &any_g, int &in_g, int &bad_s, int &bad_d, int &hsec_bh) {
+                    const double mi = (double)kp[i].Mass;
+                    if(kp[i].Type == 0 && mi > 0.0) {any_g = 1;}
+                    const double dil_i = timestep_dilation_factor(i, kp);
+                    double dx = (double)kp[i].Pos[0] - xc0;
+                    double dy = (double)kp[i].Pos[1] - xc1;
+                    double dz = (double)kp[i].Pos[2] - xc2;
+                    NEAREST_XYZ(dx, dy, dz, -1);
+                    const double r = sqrt(dx*dx + dy*dy + dz*dz);
+                    if(r <= r_c) {
+                        if(kp[i].Type == 0 && mi > 0.0) {in_g = 1;}
+                        if(fabs(dil_i - 1.0) > 1.0e-12 || !isfinite(dil_i)) {bad_d = 1;}
+                        if(kp[i].Type == 5 && mi >= 0.05 * m_c) {
+                            const bool is_anc = (has_anc_bh_i != 0 &&
+                                                 (uint64_t)kp[i].ID == anc_id &&
+                                                 (uint64_t)kp[i].ID_child_number == anc_ch &&
+                                                 (uint64_t)kp[i].ID_generation == anc_gn);
+                            if(!is_anc) {hsec_bh = 1;}
+                        }
+                    } else {
+                        if(!(dil_i > 0.0 && dil_i <= 1.0 + 1.0e-12 && isfinite(dil_i))) {bad_d = 1;}
+                        const bool is_col = (collar_i != 0 && kp[i].Type == 0);
+                        if(!is_col && (kp[i].Type != 4 || mi >= 1.0e-3 * m_c) && r < min_d) {min_d = r;}
+                        if(r > 1.0e-12) {tide += 2.0 * G_val * mi * r_c / (r * r * r);}
+                        if(mi > 0.0) {
+                            m_ex += mi;
+                            const double hi = ForceSoftening_KernelRadius_P(i, kp);
+                            if(!(hi > 1.0e-12 && isfinite(hi))) {bad_s = 1;}
+                            else {a_ex += c_kern * G_val * mi / (hi * hi);}
+                        }
+                    }
+                },
+                Kokkos::Min<double>(loc_min_d), Kokkos::Sum<double>(loc_tide),
+                Kokkos::Sum<double>(loc_m_ext), Kokkos::Sum<double>(loc_a_ext_sum),
+                Kokkos::Max<int>(loc_any_gas), Kokkos::Max<int>(loc_has_gas_in_fast),
+                Kokkos::Max<int>(loc_bad_soft), Kokkos::Max<int>(loc_bad_dil), Kokkos::Max<int>(loc_heavy_sec_bh));
+            ex_p.fence("ml_ss_prim_far_gpu");
+        } else {
         for(int i = 0; i < NumPart; i++) {
             if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_any_gas = 1;}
             const double dil_i = timestep_dilation_factor(i, P);
@@ -11409,6 +11524,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             ss_wrap_delta(dx, dy, dz);
             const double r = sqrt(dx*dx + dy*dy + dz*dz);
             if(r <= R_CUT) {
+                if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_has_gas_in_fast = 1;}
                 /* Core region must run on the undilated zoom clock (dil == 1.0). */
                 if(fabs(dil_i - 1.0) > 1.0e-12 || !std::isfinite(dil_i)) {loc_bad_dil = 1;}
                 if(P[i].Type == 5 && (double)P[i].Mass >= 0.05 * m_core &&
@@ -11434,13 +11550,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 }
             }
         }
+        }
         double glob_m_ext = 0.0, glob_a_ext_sum = 0.0;
-        int glob_any_gas = 0, glob_bad_soft = 0, glob_bad_dil = 0, glob_heavy_sec_bh = 0;
+        int glob_any_gas = 0, glob_has_gas_in_fast = 0, glob_bad_soft = 0, glob_bad_dil = 0, glob_heavy_sec_bh = 0;
         MPI_Allreduce(&loc_min_d,        &min_d_ext,        1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_tide,         &a_tide_tot,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_m_ext,        &glob_m_ext,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_a_ext_sum,    &glob_a_ext_sum,   1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_any_gas,      &glob_any_gas,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_has_gas_in_fast, &glob_has_gas_in_fast, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_bad_soft,     &glob_bad_soft,    1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_bad_dil,      &glob_bad_dil,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_heavy_sec_bh, &glob_heavy_sec_bh,1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
@@ -11496,7 +11614,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         int loc_has_gas_in = 0, loc_any_wakeup = (NeedToWakeupParticles != 0) ? 1 : 0;
         double loc_h_core_max = 0.0, loc_h_ext_max = 0.0, loc_gamma_h_core = 0.0, loc_gamma_h_ext = 0.0, loc_v_shock = 0.0;
         int loc_min_ext_gbin = TIMEBINS;
-        if(glob_any_gas) {
+        if(glob_any_gas && glob_has_gas_in_fast) {
             for(int i = 0; i < NumPart; i++) {
                 if(P[i].Mass <= 0.0) {continue;}
                 double pi_pos[3];
@@ -11685,7 +11803,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
      * - Continuous gas collar (Stage 4.2B): 4x interface step ratio via ml_boundary::within_interface_step_ratio(),
      *   boundary core skin-staleness bound (|v_r|*dt/h <= 0.5, |div_v|*dt <= 0.5), zero pre-window
      *   Dyield/MetalExchangeNumPairs on core gas, and Balbus thermal-instability gate! */
-    if(All.TotN_gas > 0 && g_ss_ctx.pot_kind == 0) {
+    if(g_ss_ctx.has_gas_core && g_ss_ctx.pot_kind == 0) {
         int loc_min_ext_gas_bin = TIMEBINS, glob_min_ext_gas_bin = TIMEBINS;
         for(int i = 0; i < NumPart; i++) {
             if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
@@ -12152,7 +12270,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     g_ss_ctx.member_keys.resize(w);
                     int loc_rem = (int)w, glob_rem = 0;
                     MPI_Allreduce(&loc_rem, &glob_rem, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-                    uniq_ok = (glob_rem >= 32);
+                    uniq_ok = (glob_rem >= (g_ss_ctx.has_anchor_bh ? 8 : 32));
                     if(uniq_ok && glob_rem < n_tot_pk) {
                         /* Recompute core mass, COM frame (preserving certified BH/force-ray frame centers),
                          * exterior timestep ceiling, gas eligibility, and conservative softened gravity
