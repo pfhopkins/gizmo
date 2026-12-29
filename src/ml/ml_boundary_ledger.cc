@@ -1,3 +1,5 @@
+#include <Kokkos_Core.hpp>
+#include "../declarations/gpu_dispatch_templates.h"
 #include "ml_boundary_ledger.h"
 
 #ifdef ML_NEURAL_POTENTIAL
@@ -6,7 +8,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <new>
 #include <vector>
 
 namespace ml_boundary {
@@ -329,6 +333,546 @@ bool within_interface_step_ratio(double first, double second)
     const uint64_t lo_mantissa = (smaller & (hidden_bit - 1)) | (lo_exp ? hidden_bit : 0);
     const uint64_t hi_mantissa = (larger & (hidden_bit - 1)) | (hi_exp ? hidden_bit : 0);
     return (hi_mantissa << shift) <= (lo_mantissa << 2);
+}
+
+namespace {
+bool owner_contribution_less(const OwnerReceipt &a, const OwnerReceipt &b)
+{
+    const auto x = a.producer.token, y = b.producer.token;
+    if(x.incarnation != y.incarnation) {return x.incarnation < y.incarnation;}
+    if(x.issuer != y.issuer) {return x.issuer < y.issuer;}
+    if(x.serial != y.serial) {return x.serial < y.serial;}
+    if(a.invocation != b.invocation) {return a.invocation < b.invocation;}
+    if(a.contribution != b.contribution) {return a.contribution < b.contribution;}
+    if(a.native_phase != b.native_phase) {return a.native_phase < b.native_phase;}
+    return a.mechanism < b.mechanism;
+}
+
+}
+
+OwnerStatus OwnerLedger::check_authority(bool payload) const
+{
+    ml_state::DeviceNativeView live{};
+    NativeExchangeView exchange_view{};
+    if(!host_source_.read || !host_source_.read(host_source_.context, live, exchange_view) ||
+       live.control != authority_.local.control || exchange_view.control != authority_.exchange.control) {
+        return OwnerStatus::AuthorityChanged;
+    }
+    // Control before all payload access, INCLUDING empty transactions.
+    if(!ml_state::device_native_current(authority_.local) || !authority_.binding ||
+       authority_.binding->stamp() != authority_.binding_stamp || !authority_.binding->valid()) {
+        return OwnerStatus::AuthorityChanged;
+    }
+    const auto &n = authority_.local.expected;
+    if(!authority_.binding->matches_storage(n.particles, n.particle_stride, n.num_owned,
+                                           n.cells, n.cell_stride, n.cell_slots) ||
+       !native_exchange_current(authority_.exchange)) {return OwnerStatus::AuthorityChanged;}
+    const auto &exchange = authority_.exchange.expected;
+    if(exchange.topology != window_.topology || exchange.schema != window_.schema) {return OwnerStatus::Invalid;}
+    if(!payload) {return OwnerStatus::Ready;}
+    for(size_t segment = 0; segment < authority_.exchange.segment_count; ++segment) {
+        const auto source = authority_.exchange.segments[segment];
+        const auto segment_status = validate_owner_segment(authority_.local, source, window_);
+        if(segment_status != OwnerStatus::Ready) {return segment_status;}
+        const auto &s = source.expected;
+        for(size_t r = 0; r < s.count.records; ++r) {
+            const auto &entry = s.records[r];
+            auto bound = [&](const OwnerEndpoint &owner) {
+                if(!owner.local) {return true;} // accepted native transport, not local ghost authority
+                return owner.binding_member < authority_.binding->count() &&
+                    authority_.binding->row(owner.binding_member) == owner.row &&
+                    authority_.binding->token(owner.binding_member) == owner.token;
+            };
+            if(!bound(entry.producer)) {return OwnerStatus::AuthorityChanged;}
+            for(size_t i = 0; i < entry.affected_count; ++i) {
+                if(!bound(s.affected[entry.affected_begin + i])) {return OwnerStatus::AuthorityChanged;}
+            }
+        }
+    }
+    return OwnerStatus::Ready;
+}
+
+OwnerStatus OwnerLedger::begin(Window window, HostOwnerAuthority host, OwnerLedgerStorage storage)
+{
+    if(phase_ != Phase::Closed) {return OwnerStatus::Busy;}
+    if(window.region < 0 || !window.schema || window.transaction <= window_.transaction ||
+       !(window.ticks.opening() < window.ticks.closing()) ||
+       (window_.region >= 0 && window.region != window_.region) ||
+       storage.capacity > size_t(-1) / sizeof(OwnerReceiptIndex) || (storage.capacity && !storage.order)) {
+        return OwnerStatus::Invalid;
+    }
+    // Preserve transaction high-water only after a valid authenticated begin.
+    OwnerAuthority authority{};
+    if(!host.read || !host.read(host.context, authority.local, authority.exchange)) {return OwnerStatus::AuthorityChanged;}
+    authority.binding = host.binding; authority.binding_stamp = host.binding_stamp;
+    const Window previous = window_;
+    host_source_ = host;
+    window_ = window; authority_ = authority; storage_ = storage; count_ = 0;
+    const auto auth = check_authority(true);
+    if(auth != OwnerStatus::Ready) {window_ = previous; authority_ = {}; storage_ = {}; return auth;}
+    for(size_t segment = 0; segment < authority_.exchange.segment_count; ++segment) {
+        const size_t records = authority_.exchange.segments[segment].expected.count.records;
+        if(records > storage_.capacity - count_) {
+            window_ = previous; authority_ = {}; storage_ = {}; count_ = 0;
+            return OwnerStatus::NeedsPreparation;
+        }
+        for(size_t ordinal = 0; ordinal < records; ++ordinal) {storage_.order[count_++] = {segment, ordinal};}
+    }
+    phase_ = Phase::Open;
+    return OwnerStatus::Ready;
+}
+
+OwnerStatus OwnerLedger::prepare(Validate validate, void *context)
+{
+    if(phase_ != Phase::Open) {return OwnerStatus::Invalid;}
+    const auto auth = check_authority(true);
+    if(auth != OwnerStatus::Ready) {phase_ = Phase::Failed; return auth;}
+    if(count_ && !validate) {phase_ = Phase::Failed; return OwnerStatus::Invalid;}
+    phase_ = Phase::Preparing;
+    auto source = [&](OwnerReceiptIndex i) -> const NativeReceiptControl & {
+        return authority_.exchange.segments[i.segment].expected;
+    };
+    if(count_) {
+        std::sort(storage_.order, storage_.order + count_, [&](OwnerReceiptIndex a, OwnerReceiptIndex b) {
+            return owner_contribution_less(source(a).records[a.ordinal], source(b).records[b.ordinal]);
+        });
+    }
+    size_t unique = 0;
+    for(size_t i = 0; i < count_; ++i) {
+        const auto index = storage_.order[i];
+        const auto &s = source(index);
+        const auto &entry = s.records[index.ordinal];
+        if(unique) {
+            const auto previous = storage_.order[unique - 1];
+            const auto &p = source(previous);
+            const auto &prior = p.records[previous.ordinal];
+            if(!owner_contribution_less(entry, prior) && !owner_contribution_less(prior, entry)) {
+                if(!owner_receipt_equal(entry, s, prior, p)) {phase_ = Phase::Failed; return OwnerStatus::ConflictingReceipt;}
+                continue;
+            }
+        }
+        storage_.order[unique++] = index;
+    }
+    count_ = unique;
+    for(size_t i = 0; i < count_; ++i) {
+        const auto index = storage_.order[i];
+        const auto &s = source(index);
+        if(!validate(s.records[index.ordinal], s, context)) {phase_ = Phase::Failed; return OwnerStatus::PhysicsRejected;}
+    }
+    const auto after = check_authority(true);
+    phase_ = after == OwnerStatus::Ready ? Phase::Prepared : Phase::Failed;
+    return after;
+}
+
+OwnerStatus OwnerLedger::validate_authority() const
+{
+    if(phase_ != Phase::Prepared) {return OwnerStatus::Invalid;}
+    return check_authority(true);
+}
+size_t OwnerLedger::prepared_count() const
+{ return phase_ == Phase::Prepared || phase_ == Phase::Publishing ? count_ : 0; }
+const OwnerReceipt *OwnerLedger::prepared_entry(size_t ordinal, const NativeReceiptControl *&source) const
+{
+    source = nullptr;
+    // Prepared scope remains phase-pinned across iteration; explicit full
+    // validate_authority() precedes the native vote/landing, not every row.
+    if(ordinal >= prepared_count()) {return nullptr;}
+    const auto index = storage_.order[ordinal];
+    source = &authority_.exchange.segments[index.segment].expected;
+    return source->records + index.ordinal;
+}
+OwnerStatus OwnerLedger::commit(bool existing_global_decision, Publish publish, void *context)
+{
+    if(phase_ != Phase::Prepared || !existing_global_decision || (count_ && !publish)) {return OwnerStatus::Invalid;}
+    if(check_authority(true) != OwnerStatus::Ready) {phase_ = Phase::Failed; return OwnerStatus::IntegrityFault;}
+    phase_ = Phase::Publishing;
+    if(publish) {publish(*this, context);}
+    phase_ = Phase::Closed; authority_ = {}; storage_ = {}; count_ = 0;
+    return OwnerStatus::Ready;
+}
+OwnerStatus OwnerLedger::release()
+{
+    if(phase_ == Phase::Preparing || phase_ == Phase::Publishing) {return OwnerStatus::Busy;}
+    phase_ = Phase::Closed; authority_ = {}; storage_ = {}; count_ = 0;
+    return OwnerStatus::Ready;
+}
+
+OwnerStatus prepare_owner_ledger_device(ml_state::DeviceExecutionRef execution, Window window,
+    ml_state::DeviceNativeView local, NativeExchangeView exchange, size_t records,
+    OwnerDeviceStorage storage, uint64_t generation)
+{
+    using Exec = Kokkos::DefaultExecutionSpace;
+    using Policy = Kokkos::RangePolicy<Exec, Kokkos::IndexType<size_t>>;
+    if(!execution.instance || execution.type != &ml_state::device_execution_type<Exec> || !generation ||
+       window.region < 0 || !window.transaction || !window.schema ||
+       !(window.ticks.opening() < window.ticks.closing())) {return OwnerStatus::Invalid;}
+    if(!storage.status || records > storage.record_capacity || records > size_t(-1)/2 ||
+       (records && (!storage.order || !storage.unique)) || !storage.hash) {return OwnerStatus::NeedsPreparation;}
+    size_t active_hash = 2;
+    while(active_hash < 2 * records) {
+        if(active_hash > size_t(-1)/2) {return OwnerStatus::NeedsPreparation;}
+        active_hash *= 2;
+    }
+    if(active_hash > storage.hash_capacity || records > size_t(-1)/sizeof(OwnerReceiptIndex) ||
+       active_hash > size_t(-1)/sizeof(size_t)) {return OwnerStatus::NeedsPreparation;}
+    const auto &exec = *static_cast<const Exec *>(execution.instance);
+    auto *status = storage.status;
+    // Independent native controls and canonical directory BEFORE any payload.
+    Kokkos::parallel_for("ml_boundary_control", Policy(exec, 0, 1), KOKKOS_LAMBDA(size_t) {
+        status->generation = generation; status->records = records; status->unique_records = 0;
+        status->complete = 0; status->fault = 0;
+        if(!ml_state::device_native_current(local) || !native_exchange_control_current(exchange)) {
+            status->fault = uint32_t(OwnerStatus::AuthorityChanged);
+        } else if(exchange.expected.total_records != records || exchange.expected.topology != window.topology ||
+                  exchange.expected.schema != window.schema) {status->fault = uint32_t(OwnerStatus::Incomplete);}
+    });
+    Kokkos::parallel_for("ml_boundary_hash_clear", Policy(exec, 0, active_hash), KOKKOS_LAMBDA(size_t i) {
+        storage.hash[i] = 0;
+    });
+    Kokkos::parallel_for("ml_boundary_unique_clear", Policy(exec, 0, records), KOKKOS_LAMBDA(size_t i) {
+        storage.unique[i] = 0;
+    });
+    // Segment metadata only: never serialize its complete receipt payload on
+    // one GPU thread. Each record validates its own prefix and payload below.
+    Kokkos::parallel_for("ml_boundary_segment_validate", Policy(exec, 0, exchange.segment_count), KOKKOS_LAMBDA(size_t i) {
+        if(Kokkos::atomic_fetch_add(&status->fault, uint32_t(0))) {return;}
+        if(!native_exchange_segment_current(exchange, i)) {
+            Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::AuthorityChanged)); return;
+        }
+        const auto &s = exchange.segments[i].expected;
+        const bool bad = !owner_segment_tail(s);
+        if(bad) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete));}
+    });
+    Kokkos::parallel_for("ml_boundary_record_index", Policy(exec, 0, records), KOKKOS_LAMBDA(size_t i) {
+        if(Kokkos::atomic_fetch_add(&status->fault, uint32_t(0))) {return;}
+        size_t lo = 0, hi = exchange.segment_count;
+        while(lo < hi) {
+            const size_t mid = lo + (hi-lo)/2;
+            if(exchange.segments[mid].expected.record_offset <= i) {lo = mid+1;} else {hi = mid;}
+        }
+        if(!lo) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete)); return;}
+        const size_t segment = lo-1;
+        const auto &s = exchange.segments[segment].expected;
+        const size_t ordinal = i-s.record_offset;
+        if(ordinal >= s.count.records) {
+            Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete)); return;
+        }
+        const auto result = validate_owner_receipt(local, exchange.segments[segment], ordinal, window);
+        if(result != OwnerStatus::Ready) {
+            Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(result)); return;
+        }
+        const auto &r = s.records[ordinal];
+        if(!owner_record_prefix(s, ordinal)) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete)); return;}
+        storage.order[i] = {segment, ordinal};
+    });
+    using TeamPolicy = Kokkos::TeamPolicy<Exec>;
+    Kokkos::parallel_for("ml_boundary_argument_spans", TeamPolicy(exec, exchange.segment_count, Kokkos::AUTO),
+        KOKKOS_LAMBDA(const TeamPolicy::member_type &team) {
+            if(Kokkos::atomic_fetch_add(&status->fault, uint32_t(0))) {return;}
+            const auto &s = exchange.segments[team.league_rank()].expected;
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, s.count.clocks), [&](const size_t i) {
+                const bool bad = !owner_clock_prefix(s, i);
+                if(bad) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete));}
+            });
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, s.count.measures), [&](const size_t i) {
+                const bool bad = !owner_argument_prefix(s, i);
+                if(bad) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete));}
+            });
+        });
+    Kokkos::parallel_for("ml_boundary_receipt_deduplicate", Policy(exec, 0, records), KOKKOS_LAMBDA(size_t i) {
+        if(Kokkos::atomic_fetch_add(&status->fault, uint32_t(0))) {return;}
+        const auto index = storage.order[i];
+        const auto &s = exchange.segments[index.segment].expected;
+        const auto &r = s.records[index.ordinal];
+        size_t slot = owner_receipt_hash(r) & (active_hash-1);
+        for(size_t visited = 0; visited < active_hash; ++visited) {
+            const size_t prior = Kokkos::atomic_compare_exchange(storage.hash+slot, size_t(0), i+1);
+            if(!prior) {return;}
+            const auto previous = storage.order[prior-1];
+            const auto &p = exchange.segments[previous.segment].expected;
+            const auto &q = p.records[previous.ordinal];
+            if(owner_contribution_equal(r, q)) {
+                if(!owner_receipt_equal(r, s, q, p)) {
+                    Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::ConflictingReceipt));
+                }
+                // Deterministic representative: earliest canonical native
+                // segment/ordinal, independent of GPU thread arrival order.
+                Kokkos::atomic_min(storage.hash+slot, i+1);
+                return;
+            }
+            slot = (slot+1) & (active_hash-1);
+        }
+        Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::IntegrityFault));
+    });
+    Kokkos::parallel_for("ml_boundary_unique_mark", Policy(exec, 0, records), KOKKOS_LAMBDA(size_t i) {
+        if(Kokkos::atomic_fetch_add(&status->fault, uint32_t(0))) {return;}
+        const auto index = storage.order[i];
+        const auto &r = exchange.segments[index.segment].expected.records[index.ordinal];
+        size_t slot = owner_receipt_hash(r) & (active_hash-1);
+        for(size_t visited = 0; visited < active_hash; ++visited) {
+            const size_t prior = storage.hash[slot];
+            if(!prior) {break;}
+            const auto previous = storage.order[prior-1];
+            const auto &q = exchange.segments[previous.segment].expected.records[previous.ordinal];
+            if(owner_contribution_equal(r, q)) {
+                if(prior == i+1) {storage.unique[i] = 1; Kokkos::atomic_increment(&status->unique_records);}
+                return;
+            }
+            slot = (slot+1) & (active_hash-1);
+        }
+        Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::IntegrityFault));
+    });
+    Kokkos::parallel_for("ml_boundary_segment_recheck", Policy(exec, 0, exchange.segment_count), KOKKOS_LAMBDA(size_t i) {
+        if(!native_exchange_segment_current(exchange, i)) {
+            Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::AuthorityChanged));
+        }
+    });
+    Kokkos::parallel_for("ml_boundary_seal_validation", Policy(exec, 0, 1), KOKKOS_LAMBDA(size_t) {
+        if(!ml_state::device_native_current(local) || !native_exchange_control_current(exchange)) {
+            if(!status->fault) {status->fault = uint32_t(OwnerStatus::AuthorityChanged);}
+        }
+        status->complete = 1;
+    });
+    return OwnerStatus::Pending;
+}
+
+namespace {
+using OwnerExec = Kokkos::DefaultExecutionSpace;
+using OwnerMemory = OwnerExec::memory_space;
+template<class T> using OwnerBuffer = Kokkos::View<T *, OwnerMemory>;
+#if defined(KOKKOS_ENABLE_CUDA)
+using OwnerPinnedMemory = Kokkos::CudaHostPinnedSpace;
+#elif defined(KOKKOS_ENABLE_HIP)
+using OwnerPinnedMemory = Kokkos::HIPHostPinnedSpace;
+#else
+using OwnerPinnedMemory = Kokkos::HostSpace;
+#endif
+// Compare authenticated HOST metadata only. Never dereference a DEVICE control
+// from the host, including when checking whether a source publication changed.
+bool same_owner_publication(ml_state::DeviceNativeView a, ml_state::DeviceNativeView b)
+{
+    const auto &x = a.expected, &y = b.expected;
+    return a.control == b.control && x.particles == y.particles && x.cells == y.cells &&
+        x.particle_stride == y.particle_stride && x.cell_stride == y.cell_stride &&
+        x.num_owned == y.num_owned && x.cell_slots == y.cell_slots && x.marker_base == y.marker_base &&
+        x.marker_stride == y.marker_stride && x.owner_slots == y.owner_slots && x.owner_capacity == y.owner_capacity &&
+        x.layout_epoch == y.layout_epoch && x.phase == y.phase && x.placement_epoch == y.placement_epoch &&
+        x.owner_epoch == y.owner_epoch && x.layout_fingerprint == y.layout_fingerprint && x.schema == y.schema &&
+        x.source_identity == y.source_identity && x.flags == y.flags;
+}
+bool same_exchange_publication(NativeExchangeView a, NativeExchangeView b)
+{
+    const auto &x = a.expected, &y = b.expected;
+    return a.control == b.control && a.segments == b.segments && a.segment_count == b.segment_count &&
+        x.scope == y.scope && x.exchange == y.exchange && x.topology == y.topology && x.phase == y.phase &&
+        x.schema == y.schema && x.publication == y.publication && x.peers == y.peers && x.callbacks == y.callbacks &&
+        x.expected_counts == y.expected_counts && x.expected_source_ranks == y.expected_source_ranks &&
+        x.segments == y.segments && x.segment_count == y.segment_count && x.total_records == y.total_records &&
+        x.complete == y.complete;
+}
+struct OwnerWorkspaceImpl {
+    OwnerExec exec;
+    DeviceOwnerSource source{};
+    ml_state::DeviceNativeView native{};
+    NativeExchangeView exchange{};
+    uint64_t source_identity = 0;
+    size_t capacity = 0, hash_capacity = 0, pins = 0;
+    bool inflight = false, ready = false, poisoned = false, event_created = false;
+    OwnerDeviceStatus last{};
+    OwnerBuffer<OwnerReceiptIndex> order;
+    OwnerBuffer<size_t> hash;
+    OwnerBuffer<unsigned char> unique;
+    Kokkos::View<OwnerDeviceStatus, OwnerMemory> status;
+    Kokkos::View<OwnerDeviceStatus, OwnerPinnedMemory> host_status;
+    GizmoGpuEvent completion;
+    explicit OwnerWorkspaceImpl(const OwnerExec &execution) : exec(execution) {}
+    ~OwnerWorkspaceImpl() {if(event_created) {completion.destroy();}}
+    OwnerDeviceStorage storage() const
+    {return {order.data(), hash.data(), unique.data(), status.data(), capacity, hash_capacity};}
+    bool read(ml_state::DeviceNativeView &n, NativeExchangeView &e) const
+    {
+        return source.read && source.read(source.context, n, e) && n.control && e.control &&
+            n.expected.source_identity && n.expected.source_identity == source_identity &&
+            (n.expected.flags & (ml_state::device_native_ready | ml_state::device_native_resident)) ==
+                (ml_state::device_native_ready | ml_state::device_native_resident);
+    }
+    bool current() const
+    {
+        ml_state::DeviceNativeView n{}; NativeExchangeView e{};
+        return read(n, e) && same_owner_publication(n, native) && same_exchange_publication(e, exchange);
+    }
+    OwnerStatus fail(OwnerStatus reason, uint64_t generation)
+    {
+        ready = false; last = {}; last.generation = generation;
+        last.fault = uint32_t(reason); last.complete = 1;
+        return reason;
+    }
+};
+}
+
+OwnerDeviceWorkspace::~OwnerDeviceWorkspace()
+{
+    // Ordinary destruction while a caller still owns a reader is API misuse.
+    // A genuine failed GPU queue is different: deliberately quarantine its
+    // retained execution/event/buffers rather than free possibly live storage.
+    if(release() == OwnerStatus::Busy) {std::terminate();}
+}
+OwnerStatus OwnerDeviceWorkspace::reserve(ml_state::DeviceExecutionRef reference, DeviceOwnerSource source, size_t capacity)
+{
+    if(!reference.instance || reference.type != &ml_state::device_execution_type<OwnerExec> || !source.read) {
+        return OwnerStatus::Invalid;
+    }
+    auto *previous = static_cast<OwnerWorkspaceImpl *>(impl_);
+    if(previous && previous->poisoned) {return OwnerStatus::IntegrityFault;}
+    if(previous && (previous->inflight || previous->pins)) {return OwnerStatus::Busy;}
+    if(capacity > size_t(-1)/2 || capacity > size_t(-1)/sizeof(OwnerReceiptIndex)) {return OwnerStatus::NeedsPreparation;}
+    size_t hash_capacity = 2;
+    while(hash_capacity < 2 * capacity) {
+        if(hash_capacity > size_t(-1)/2) {return OwnerStatus::NeedsPreparation;}
+        hash_capacity *= 2;
+    }
+    if(hash_capacity > size_t(-1)/sizeof(size_t)) {return OwnerStatus::NeedsPreparation;}
+    OwnerWorkspaceImpl *next = nullptr;
+    try {
+        next = new OwnerWorkspaceImpl(*static_cast<const OwnerExec *>(reference.instance));
+        next->source = source; next->capacity = capacity; next->hash_capacity = hash_capacity;
+        ml_state::DeviceNativeView native{}; NativeExchangeView exchange{};
+        if(!source.read(source.context, native, exchange) || !native.control || !exchange.control ||
+           !native.expected.source_identity) {delete next; return OwnerStatus::AuthorityChanged;}
+        next->source_identity = native.expected.source_identity;
+        if(!next->read(native, exchange)) {delete next; return OwnerStatus::AuthorityChanged;}
+        // Explicit reservation is the only allocation path. These views need
+        // no initial values: every active element is written by prepare.
+        next->order = OwnerBuffer<OwnerReceiptIndex>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_boundary_order"), capacity);
+        next->hash = OwnerBuffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_boundary_hash"), hash_capacity);
+        next->unique = OwnerBuffer<unsigned char>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_boundary_unique"), capacity);
+        next->status = decltype(next->status)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_boundary_status"));
+        next->host_status = decltype(next->host_status)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_boundary_host_status"));
+        if(next->completion.create()) {delete next; return OwnerStatus::IntegrityFault;}
+        next->event_created = true;
+        next->fail(OwnerStatus::Invalid, generation_);
+    } catch(...) {delete next; return OwnerStatus::NeedsPreparation;}
+    // Warm the exact dispatch (including its TeamPolicy/TeamThreadRange
+    // primitive) on this retained execution instance during explicit reserve.
+    // The detached exchange has no control/payload: every reader returns at
+    // its authority guard. One team still exercises backend team scratch setup.
+    // This startup/idle reservation fence never occurs in prepare/poll.
+    try {
+        NativeExchangeView detached{}; detached.segment_count = 1;
+        const Window warm_window{0, 1, 1, 1, {0, 1}};
+        const auto warm = prepare_owner_ledger_device(next->exec, warm_window, {}, detached,
+            0, next->storage(), 1);
+        if(warm != OwnerStatus::Pending) {
+            delete next; return warm;
+        }
+        next->exec.fence("ml_boundary_reserve_warm");
+    } catch(...) {
+        // Startup submission may also fail after queueing work; preserve all
+        // resources exactly as for a failed foreground completion event.
+        next->poisoned = true; next->inflight = true;
+        next->fail(OwnerStatus::IntegrityFault, generation_);
+        delete previous; impl_ = next; return OwnerStatus::IntegrityFault;
+    }
+    delete previous; impl_ = next;
+    return OwnerStatus::Ready;
+}
+OwnerStatus OwnerDeviceWorkspace::prepare(Window window, size_t records)
+{
+    auto *workspace = static_cast<OwnerWorkspaceImpl *>(impl_);
+    if(!workspace) {return OwnerStatus::NeedsPreparation;}
+    if(workspace->poisoned) {return OwnerStatus::IntegrityFault;}
+    if(workspace->inflight || workspace->pins) {return OwnerStatus::Busy;}
+    if(generation_ == UINT64_MAX) {return workspace->fail(OwnerStatus::IntegrityFault, generation_);}
+    ++generation_;
+    workspace->fail(OwnerStatus::Invalid, generation_); // failed attempts invalidate any earlier image
+    ml_state::DeviceNativeView native{}; NativeExchangeView exchange{};
+    if(!workspace->read(native, exchange)) {return workspace->fail(OwnerStatus::AuthorityChanged, generation_);}
+    workspace->native = native; workspace->exchange = exchange;
+    try {
+        const auto result = prepare_owner_ledger_device(workspace->exec, window, native, exchange,
+            records, workspace->storage(), generation_);
+        if(result != OwnerStatus::Pending) {return workspace->fail(result, generation_);}
+        workspace->inflight = true;
+        Kokkos::deep_copy(workspace->exec, workspace->host_status, workspace->status);
+        if(workspace->completion.record(workspace->exec)) {
+            workspace->poisoned = true; return workspace->fail(OwnerStatus::IntegrityFault, generation_);
+        }
+    } catch(...) {
+        // A queue exception may follow partially submitted work. Its storage
+        // cannot be reclaimed or reused without trustworthy completion.
+        workspace->inflight = true; workspace->poisoned = true;
+        return workspace->fail(OwnerStatus::IntegrityFault, generation_);
+    }
+    return OwnerStatus::Pending;
+}
+OwnerStatus OwnerDeviceWorkspace::poll(OwnerDeviceStatus &status)
+{
+    status = {};
+    auto *workspace = static_cast<OwnerWorkspaceImpl *>(impl_);
+    if(!workspace) {return OwnerStatus::NeedsPreparation;}
+    if(workspace->poisoned) {status = workspace->last; return OwnerStatus::IntegrityFault;}
+    if(workspace->inflight) {
+        const auto result = workspace->completion.query();
+        if(result == GIZMO_GPU_EVENT_NOT_READY) {return OwnerStatus::Pending;}
+        if(result != GIZMO_GPU_EVENT_COMPLETE) {
+            workspace->poisoned = true; workspace->fail(OwnerStatus::IntegrityFault, generation_);
+            status = workspace->last; return OwnerStatus::IntegrityFault;
+        }
+        workspace->inflight = false;
+        workspace->last = workspace->host_status();
+        if(!workspace->last.complete || workspace->last.generation != generation_) {
+            workspace->fail(OwnerStatus::IntegrityFault, generation_);
+        } else if(!workspace->current()) {workspace->fail(OwnerStatus::AuthorityChanged, generation_);}
+        workspace->ready = workspace->last.complete && !workspace->last.fault;
+    } else if(workspace->ready && !workspace->current()) {workspace->fail(OwnerStatus::AuthorityChanged, generation_);}
+    status = workspace->last;
+    return status.fault ? OwnerStatus(status.fault) : (workspace->ready ? OwnerStatus::Ready : OwnerStatus::Invalid);
+}
+OwnerStatus OwnerDeviceWorkspace::retain(uint64_t generation)
+{
+    auto *workspace = static_cast<OwnerWorkspaceImpl *>(impl_);
+    if(!workspace) {return OwnerStatus::NeedsPreparation;}
+    if(workspace->poisoned) {return OwnerStatus::IntegrityFault;}
+    if(workspace->inflight) {return OwnerStatus::Busy;}
+    if(!workspace->ready || generation != generation_ || generation != workspace->last.generation) {return OwnerStatus::Invalid;}
+    if(!workspace->current()) {return workspace->fail(OwnerStatus::AuthorityChanged, generation_);}
+    if(workspace->pins == size_t(-1)) {return OwnerStatus::Busy;}
+    ++workspace->pins; return OwnerStatus::Ready;
+}
+OwnerStatus OwnerDeviceWorkspace::release_pin(const GizmoGpuEvent &completed)
+{
+    auto *workspace = static_cast<OwnerWorkspaceImpl *>(impl_);
+    if(!workspace || !workspace->pins) {return OwnerStatus::Invalid;}
+    if(workspace->poisoned) {return OwnerStatus::IntegrityFault;}
+    const auto result = completed.query();
+    if(result == GIZMO_GPU_EVENT_NOT_READY) {return OwnerStatus::Pending;}
+    if(result != GIZMO_GPU_EVENT_COMPLETE) {
+        workspace->poisoned = true; return workspace->fail(OwnerStatus::IntegrityFault, generation_);
+    }
+    --workspace->pins; return OwnerStatus::Ready;
+}
+OwnerDeviceStorage OwnerDeviceWorkspace::image(uint64_t generation) const
+{
+    const auto *workspace = static_cast<const OwnerWorkspaceImpl *>(impl_);
+    if(!workspace || workspace->poisoned || workspace->inflight || !workspace->ready || !workspace->pins ||
+       generation != generation_ || generation != workspace->last.generation || !workspace->current()) {return {};}
+    return workspace->storage();
+}
+OwnerStatus OwnerDeviceWorkspace::cancel()
+{
+    auto *workspace = static_cast<OwnerWorkspaceImpl *>(impl_);
+    if(!workspace) {return OwnerStatus::Ready;}
+    if(workspace->poisoned) {return OwnerStatus::IntegrityFault;}
+    if(workspace->inflight || workspace->pins) {return OwnerStatus::Busy;}
+    workspace->fail(OwnerStatus::Invalid, generation_); return OwnerStatus::Ready;
+}
+OwnerStatus OwnerDeviceWorkspace::release()
+{
+    auto *workspace = static_cast<OwnerWorkspaceImpl *>(impl_);
+    if(!workspace) {return OwnerStatus::Ready;}
+    if(workspace->poisoned) {return OwnerStatus::IntegrityFault;}
+    if(workspace->inflight || workspace->pins) {return OwnerStatus::Busy;}
+    delete workspace; impl_ = nullptr; return OwnerStatus::Ready;
 }
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS

@@ -5,6 +5,7 @@
 #include <Kokkos_Macros.hpp>
 #endif
 #include "ml_deploy_engine.h"
+#include "ml_state_registry.h"
 
 #ifdef ML_NEURAL_POTENTIAL
 
@@ -312,6 +313,448 @@ PreflightResult preflight_existing_owners(TopologyPhase plan_phase, TopologyPhas
 /* Bit-exact IEEE-754 binary64 check that two positive finite physical timesteps satisfy
  * max(first, second) <= 4 * min(first, second), immune to flush-to-zero on subnormals. */
 bool within_interface_step_ratio(double first, double second);
+
+/* Physical-owner native receipt path. Legacy Ledger remains a separate type:
+ * scientific-label entries cannot silently enter this transaction. All views
+ * below are immutable, preprepared native-owned storage in ONE memory space.
+ * Host OwnerLedger is a reference path; GPU tasks use the inline validators on
+ * resident staging views. Never pass device pointers to the host methods. */
+enum class OwnerStatus : uint8_t { Ready, Pending, NeedsPreparation, Invalid, AuthorityChanged,
+    Incomplete, ConflictingReceipt, PhysicsRejected, Busy, IntegrityFault };
+struct OwnerEndpoint {
+    ml_owner::Token token{};
+    ml_state::DeviceOwnerClaim claim{};
+    size_t row = size_t(-1), binding_member = size_t(-1);
+    bool local = false; // current owned endpoint, never an imported ghost
+};
+struct OwnerMeasure {
+    ml_owner::Token owner{};
+    uint64_t invocation = 0, convention = 0, context = 0;
+    Interval application{};
+    double duration = 0;
+    size_t assigned_clock = size_t(-1);
+    bool requires_assigned_clock = false;
+    // Native convention chooses its actual argument representation. One is the
+    // existing native double duration above; other schemas retain typed bytes.
+    uint64_t argument_schema = 1;
+    size_t argument_begin = 0, argument_bytes = 0;
+};
+struct OwnerClockPayload {
+    ml_owner::Token owner{};
+    uint64_t schema = 0;
+    size_t begin = 0, bytes = 0;
+};
+struct OwnerReceipt {
+    OwnerEndpoint producer{};
+    uint64_t invocation = 0, contribution = 0, mechanism = 0, native_phase = 0;
+    Interval application{};
+    size_t affected_begin = 0, affected_count = 0;
+    size_t measure_begin = 0, measure_count = 0;
+    size_t value_begin = 0, value_count = 0;
+    size_t child_count = 0; // native sealed lifecycle disposition, no lineage cap
+    size_t child_begin = 0; // canonical native prefix, no serial sum at prepare
+};
+struct NativeSegmentCount {
+    size_t records = 0, affected = 0, measures = 0, values = 0, clocks = 0, children = 0;
+};
+struct NativeReceiptControl {
+    uint64_t scope = 0, exchange = 0, topology = 0, phase = 0, schema = 0, publication = 0;
+    int source_rank = -1;
+    size_t peer = 0, callback = 0;
+    size_t record_offset = 0; // canonical exchange-wide packed ordinal
+    bool outgoing = false, complete = false;
+    const OwnerReceipt *records = nullptr;
+    const OwnerEndpoint *affected = nullptr;
+    const OwnerMeasure *measures = nullptr;
+    const double *values = nullptr;
+    const OwnerClockPayload *clocks = nullptr;
+    const unsigned char *clock_bytes = nullptr, *argument_bytes = nullptr;
+    size_t clock_byte_count = 0, argument_byte_count = 0;
+    NativeSegmentCount count{};
+};
+struct NativeReceiptView {
+    const NativeReceiptControl *control = nullptr; // independent live native control
+    NativeReceiptControl expected{}; // native accepted publication, not wire data
+};
+struct NativeExchangeControl {
+    uint64_t scope = 0, exchange = 0, topology = 0, phase = 0, schema = 0, publication = 0;
+    size_t peers = 0, callbacks = 0;
+    // Canonical [incoming/outgoing][callback][peer], INCLUDING zero segments.
+    const NativeSegmentCount *expected_counts = nullptr;
+    const int *expected_source_ranks = nullptr; // actual native route, not peer-slot index
+    const NativeReceiptView *segments = nullptr; // canonical accepted directory
+    size_t segment_count = 0;
+    size_t total_records = 0;
+    bool complete = false;
+};
+struct NativeExchangeView {
+    const NativeExchangeControl *control = nullptr;
+    NativeExchangeControl expected{};
+    const NativeReceiptView *segments = nullptr;
+    size_t segment_count = 0;
+};
+struct OwnerAuthority {
+    ml_state::DeviceNativeView local{};
+    NativeExchangeView exchange{};
+    // Host reference binding, checked independently of native control/claims.
+    // GPU producer uses the same native claim projection and phase fence.
+    const ml_owner::Binding *binding = nullptr;
+    uint64_t binding_stamp = 0;
+};
+// Explicit HOST-only native publisher. It authenticates current host placement
+// before returning any addresses. No conversion from device staging is implicit.
+// Physics/model callbacks cannot serve as this native memory-space authority.
+using HostAuthorityRead = bool (*)(void *, ml_state::DeviceNativeView &, NativeExchangeView &) noexcept;
+struct HostOwnerAuthority {
+    HostAuthorityRead read = nullptr;
+    void *context = nullptr;
+    const ml_owner::Binding *binding = nullptr;
+    uint64_t binding_stamp = 0;
+};
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define GIZMO_ML_BOUNDARY_INLINE __host__ __device__ inline
+#else
+#define GIZMO_ML_BOUNDARY_INLINE inline
+#endif
+GIZMO_ML_BOUNDARY_INLINE bool same_native_count(NativeSegmentCount a, NativeSegmentCount b)
+{
+    return a.records == b.records && a.affected == b.affected && a.measures == b.measures &&
+           a.values == b.values && a.clocks == b.clocks && a.children == b.children;
+}
+GIZMO_ML_BOUNDARY_INLINE bool native_receipt_current(NativeReceiptView v)
+{
+    if(!v.control) {return false;}
+    const auto &a = *v.control, &b = v.expected;
+    return a.complete && a.scope && a.publication && a.scope == b.scope && a.exchange == b.exchange &&
+        a.topology == b.topology && a.phase == b.phase && a.schema == b.schema && a.publication == b.publication &&
+        a.source_rank == b.source_rank && a.peer == b.peer && a.callback == b.callback && a.outgoing == b.outgoing &&
+        a.record_offset == b.record_offset &&
+        a.records == b.records && a.affected == b.affected && a.measures == b.measures && a.values == b.values &&
+        a.clocks == b.clocks && a.clock_bytes == b.clock_bytes && a.argument_bytes == b.argument_bytes &&
+        a.clock_byte_count == b.clock_byte_count && a.argument_byte_count == b.argument_byte_count &&
+        same_native_count(a.count, b.count);
+}
+// Control validation MUST finish before reading segment counts or payloads.
+GIZMO_ML_BOUNDARY_INLINE bool native_exchange_control_current(NativeExchangeView v)
+{
+    if(!v.control) {return false;}
+    const auto &a = *v.control, &b = v.expected;
+    if(!a.complete || !a.scope || !a.publication || a.scope != b.scope || a.exchange != b.exchange ||
+       a.topology != b.topology || a.phase != b.phase || a.schema != b.schema || a.publication != b.publication ||
+       a.peers != b.peers || a.callbacks != b.callbacks || a.expected_counts != b.expected_counts ||
+       a.expected_source_ranks != b.expected_source_ranks || a.total_records != b.total_records ||
+       a.segments != b.segments || a.segment_count != b.segment_count ||
+       !a.peers || !a.callbacks || a.peers > size_t(-1) / 2 / a.callbacks) {return false;}
+    const size_t count = 2 * a.peers * a.callbacks;
+    if(v.segment_count != count || a.segment_count != count || v.segments != a.segments || !v.segments ||
+       !a.expected_counts || !a.expected_source_ranks) {return false;}
+    return true;
+}
+// One canonical directory entry per GPU lane; no serial peer scan in the
+// control/seal kernel. Adjacent offsets prove the complete packed partition.
+GIZMO_ML_BOUNDARY_INLINE bool native_exchange_segment_current(NativeExchangeView v, size_t i)
+{
+    if(!native_exchange_control_current(v) || i >= v.segment_count) {return false;}
+    const auto &a = v.expected;
+        const auto &s = v.segments[i];
+        if(!native_receipt_current(s)) {return false;}
+        const auto &p = s.expected;
+        const size_t records = i ? v.segments[i-1].expected.record_offset + v.segments[i-1].expected.count.records : 0;
+        if(i && records < v.segments[i-1].expected.record_offset) {return false;}
+        if(p.scope != a.scope || p.exchange != a.exchange || p.topology != a.topology || p.phase != a.phase ||
+           p.schema != a.schema || p.source_rank < 0 || p.source_rank != a.expected_source_ranks[i] ||
+           p.record_offset != records || p.count.records > size_t(-1) - records ||
+           p.peer != i % a.peers || p.callback != (i / a.peers) % a.callbacks ||
+           p.outgoing != (i >= a.peers * a.callbacks) ||
+           !same_native_count(p.count, a.expected_counts[i]) ||
+           p.count.records > size_t(-1)/sizeof(OwnerReceipt) || p.count.affected > size_t(-1)/sizeof(OwnerEndpoint) ||
+           p.count.measures > size_t(-1)/sizeof(OwnerMeasure) || p.count.values > size_t(-1)/sizeof(double) ||
+           p.count.clocks > size_t(-1)/sizeof(OwnerClockPayload) ||
+           (p.count.records && !p.records) || (p.count.affected && !p.affected) ||
+           (p.count.measures && !p.measures) || (p.count.values && !p.values) ||
+           (p.count.clocks && !p.clocks) || (p.clock_byte_count && !p.clock_bytes) ||
+           (p.argument_byte_count && !p.argument_bytes)) {return false;}
+    return i + 1 != v.segment_count || records + p.count.records == a.total_records;
+}
+GIZMO_ML_BOUNDARY_INLINE bool native_exchange_current(NativeExchangeView v)
+{
+    if(!native_exchange_control_current(v)) {return false;}
+    for(size_t i = 0; i < v.segment_count; ++i) {
+        if(!native_exchange_segment_current(v, i)) {return false;}
+    }
+    return true;
+}
+GIZMO_ML_BOUNDARY_INLINE bool owner_endpoint_current(ml_state::DeviceNativeView local, const OwnerEndpoint &owner)
+{
+    if(!owner.token.incarnation || !owner.token.serial) {return false;}
+    if(!owner.local) {return true;} // ONLY valid inside an authenticated accepted native receipt
+    ml_state::DeviceOwnerClaim current{};
+    return ml_state::device_native_claim(local, owner.row, current) && current.handle == owner.claim.handle &&
+        current.version == owner.claim.version && ml_state::device_token_equal(current.token, owner.token) &&
+        ml_state::device_token_equal(current.token, owner.claim.token);
+}
+// A native caller launches these pure checks on admitted device staging storage;
+// they do not allocate, enqueue, synchronize, communicate or publish native state.
+GIZMO_ML_BOUNDARY_INLINE OwnerStatus validate_owner_receipt(ml_state::DeviceNativeView local,
+    NativeReceiptView source, size_t ordinal, const Window &window)
+{
+    if(!ml_state::device_native_current(local) || !native_receipt_current(source)) {return OwnerStatus::AuthorityChanged;}
+    const auto &s = source.expected;
+    if(ordinal >= s.count.records || !s.records) {return OwnerStatus::Invalid;}
+    const OwnerReceipt &r = s.records[ordinal];
+    if(r.application.opening() < window.ticks.opening() || !(r.application.opening() < window.ticks.closing()) ||
+       window.ticks.closing() < r.application.closing() || r.application.closing() < r.application.opening() ||
+       !r.invocation || !r.mechanism || r.native_phase != s.phase || !owner_endpoint_current(local, r.producer) ||
+       r.affected_begin > s.count.affected || r.affected_count > s.count.affected - r.affected_begin ||
+       r.measure_begin > s.count.measures || r.measure_count > s.count.measures - r.measure_begin ||
+       r.value_begin > s.count.values || r.value_count > s.count.values - r.value_begin) {return OwnerStatus::Invalid;}
+    for(size_t i = 0; i < r.affected_count; ++i) {
+        if(!s.affected || !owner_endpoint_current(local, s.affected[r.affected_begin + i])) {return OwnerStatus::AuthorityChanged;}
+    }
+    for(size_t i = 0; i < r.measure_count; ++i) {
+        if(!s.measures) {return OwnerStatus::Invalid;}
+        const auto &m = s.measures[r.measure_begin + i];
+        // Actual native argument is authenticated by accepted storage. Do not
+        // reconstruct cooling overrides/accumulated intervals from final ticks.
+        if(!m.owner.incarnation || !m.owner.serial || m.invocation != r.invocation || !m.convention || !m.context ||
+           !(m.application == r.application) || !(m.duration >= 0) || m.duration > 1.7976931348623157e308 ||
+           (m.requires_assigned_clock && m.assigned_clock == size_t(-1)) ||
+           (m.assigned_clock != size_t(-1) && m.assigned_clock >= s.count.clocks)) {return OwnerStatus::Invalid;}
+        bool owner_seen = ml_state::device_token_equal(m.owner, r.producer.token);
+        for(size_t j = 0; j < r.affected_count && !owner_seen; ++j) {
+            owner_seen = ml_state::device_token_equal(m.owner, s.affected[r.affected_begin + j].token);
+        }
+        if(!owner_seen || !m.argument_schema || (m.argument_schema == 1 && m.argument_bytes)) {return OwnerStatus::Invalid;}
+        if(m.argument_schema != 1 && (!m.argument_bytes || !s.argument_bytes ||
+           m.argument_begin > s.argument_byte_count || m.argument_bytes > s.argument_byte_count - m.argument_begin)) {
+            return OwnerStatus::Invalid;
+        }
+        if(m.assigned_clock != size_t(-1)) {
+            if(!s.clocks) {return OwnerStatus::Invalid;}
+            const auto &clock = s.clocks[m.assigned_clock];
+            if(!clock.schema || !clock.bytes || !s.clock_bytes || !ml_state::device_token_equal(clock.owner, m.owner) ||
+               clock.begin > s.clock_byte_count || clock.bytes > s.clock_byte_count - clock.begin) {return OwnerStatus::Invalid;}
+        }
+    }
+    for(size_t i = 0; i < r.value_count; ++i) {
+        if(!s.values) {return OwnerStatus::Invalid;}
+        const double x = s.values[r.value_begin + i];
+        if(!(x <= 1.7976931348623157e308 && x >= -1.7976931348623157e308)) {return OwnerStatus::Invalid;}
+    }
+    return OwnerStatus::Ready;
+}
+GIZMO_ML_BOUNDARY_INLINE bool owner_record_prefix(const NativeReceiptControl &s, size_t i)
+{
+    if(!s.records || i >= s.count.records) {return false;}
+    const auto &r = s.records[i];
+    if(r.affected_begin > s.count.affected || r.affected_count > s.count.affected-r.affected_begin ||
+       r.measure_begin > s.count.measures || r.measure_count > s.count.measures-r.measure_begin ||
+       r.value_begin > s.count.values || r.value_count > s.count.values-r.value_begin ||
+       r.child_begin > s.count.children || r.child_count > s.count.children-r.child_begin) {return false;}
+    if(!i) {
+        if(r.affected_begin || r.measure_begin || r.value_begin || r.child_begin) {return false;}
+    } else {
+        const auto &p = s.records[i-1];
+        if(p.affected_begin > s.count.affected || p.affected_count > s.count.affected-p.affected_begin ||
+           p.measure_begin > s.count.measures || p.measure_count > s.count.measures-p.measure_begin ||
+           p.value_begin > s.count.values || p.value_count > s.count.values-p.value_begin ||
+           p.child_begin > s.count.children || p.child_count > s.count.children-p.child_begin ||
+           r.affected_begin != p.affected_begin+p.affected_count || r.measure_begin != p.measure_begin+p.measure_count ||
+           r.value_begin != p.value_begin+p.value_count || r.child_begin != p.child_begin+p.child_count) {return false;}
+    }
+    return i+1 != s.count.records || (r.affected_begin+r.affected_count == s.count.affected &&
+        r.measure_begin+r.measure_count == s.count.measures && r.value_begin+r.value_count == s.count.values &&
+        r.child_begin+r.child_count == s.count.children);
+}
+GIZMO_ML_BOUNDARY_INLINE bool owner_clock_prefix(const NativeReceiptControl &s, size_t i)
+{
+    if(!s.clocks || i >= s.count.clocks || !s.clock_bytes) {return false;}
+    const auto &c = s.clocks[i];
+    if(!c.schema || !c.owner.incarnation || !c.owner.serial || !c.bytes || c.begin > s.clock_byte_count ||
+       c.bytes > s.clock_byte_count-c.begin) {return false;}
+    if(!i) {if(c.begin) {return false;}}
+    else {
+        const auto &p = s.clocks[i-1];
+        if(p.begin > s.clock_byte_count || p.bytes > s.clock_byte_count-p.begin || c.begin != p.begin+p.bytes) {return false;}
+    }
+    return i+1 != s.count.clocks || c.begin+c.bytes == s.clock_byte_count;
+}
+GIZMO_ML_BOUNDARY_INLINE bool owner_argument_prefix(const NativeReceiptControl &s, size_t i)
+{
+    if(!s.measures || i >= s.count.measures) {return false;}
+    const auto &m = s.measures[i];
+    if(m.argument_begin > s.argument_byte_count || m.argument_bytes > s.argument_byte_count-m.argument_begin) {return false;}
+    if(!i) {if(m.argument_begin) {return false;}}
+    else {
+        const auto &p = s.measures[i-1];
+        if(p.argument_begin > s.argument_byte_count || p.argument_bytes > s.argument_byte_count-p.argument_begin ||
+           m.argument_begin != p.argument_begin+p.argument_bytes) {return false;}
+    }
+    return i+1 != s.count.measures || m.argument_begin+m.argument_bytes == s.argument_byte_count;
+}
+GIZMO_ML_BOUNDARY_INLINE bool owner_segment_tail(const NativeReceiptControl &s)
+{
+    if((!s.count.clocks && s.clock_byte_count) || (!s.count.measures && s.argument_byte_count)) {return false;}
+    if(!s.count.records) {
+        return !s.count.affected && !s.count.measures && !s.count.values && !s.count.children &&
+               !s.count.clocks && !s.clock_byte_count && !s.argument_byte_count;
+    }
+    return owner_record_prefix(s, s.count.records-1);
+}
+GIZMO_ML_BOUNDARY_INLINE OwnerStatus validate_owner_segment(ml_state::DeviceNativeView local,
+    NativeReceiptView source, const Window &window)
+{
+    if(!ml_state::device_native_current(local) || !native_receipt_current(source)) {return OwnerStatus::AuthorityChanged;}
+    const auto &s = source.expected;
+    if((s.count.records && !s.records) || (s.count.clocks && !s.clocks)) {return OwnerStatus::Invalid;}
+    if(!owner_segment_tail(s)) {return OwnerStatus::Incomplete;}
+    for(size_t i = 0; i < s.count.records; ++i) {
+        const auto status = validate_owner_receipt(local, source, i, window);
+        if(status != OwnerStatus::Ready) {return status;}
+        if(!owner_record_prefix(s, i)) {return OwnerStatus::Incomplete;}
+    }
+    for(size_t i = 0; i < s.count.clocks; ++i) {
+        if(!owner_clock_prefix(s, i)) {return OwnerStatus::Incomplete;}
+    }
+    for(size_t i = 0; i < s.count.measures; ++i) {
+        if(!owner_argument_prefix(s, i)) {return OwnerStatus::Incomplete;}
+    }
+    return OwnerStatus::Ready;
+}
+GIZMO_ML_BOUNDARY_INLINE bool owner_contribution_equal(const OwnerReceipt &a, const OwnerReceipt &b)
+{
+    return ml_state::device_token_equal(a.producer.token, b.producer.token) && a.invocation == b.invocation &&
+        a.contribution == b.contribution && a.mechanism == b.mechanism && a.native_phase == b.native_phase;
+}
+GIZMO_ML_BOUNDARY_INLINE bool owner_bytes_equal(const void *a, const void *b, size_t count)
+{
+    const auto *x = static_cast<const unsigned char *>(a), *y = static_cast<const unsigned char *>(b);
+    for(size_t i = 0; i < count; ++i) {if(x[i] != y[i]) {return false;}}
+    return true;
+}
+GIZMO_ML_BOUNDARY_INLINE bool owner_receipt_equal(const OwnerReceipt &a, const NativeReceiptControl &sa,
+                                                 const OwnerReceipt &b, const NativeReceiptControl &sb)
+{
+    if(!owner_contribution_equal(a, b) || !(a.application == b.application) || a.affected_count != b.affected_count ||
+       a.measure_count != b.measure_count || a.value_count != b.value_count || a.child_count != b.child_count) {return false;}
+    for(size_t i = 0; i < a.affected_count; ++i) {
+        if(!ml_state::device_token_equal(sa.affected[a.affected_begin+i].token, sb.affected[b.affected_begin+i].token)) {return false;}
+    }
+    for(size_t i = 0; i < a.measure_count; ++i) {
+        const auto &x = sa.measures[a.measure_begin+i], &y = sb.measures[b.measure_begin+i];
+        if(!ml_state::device_token_equal(x.owner, y.owner) || x.invocation != y.invocation || x.convention != y.convention ||
+           x.context != y.context || !(x.application == y.application) || !owner_bytes_equal(&x.duration, &y.duration, sizeof(double)) ||
+           x.argument_schema != y.argument_schema || x.argument_bytes != y.argument_bytes ||
+           x.requires_assigned_clock != y.requires_assigned_clock ||
+           (x.assigned_clock == size_t(-1)) != (y.assigned_clock == size_t(-1))) {return false;}
+        if(x.argument_schema != 1 && !owner_bytes_equal(sa.argument_bytes+x.argument_begin,
+                                                      sb.argument_bytes+y.argument_begin, x.argument_bytes)) {return false;}
+        if(x.assigned_clock != size_t(-1)) {
+            const auto &cx = sa.clocks[x.assigned_clock], &cy = sb.clocks[y.assigned_clock];
+            if(cx.schema != cy.schema || cx.bytes != cy.bytes || !ml_state::device_token_equal(cx.owner, cy.owner) ||
+               !owner_bytes_equal(sa.clock_bytes+cx.begin, sb.clock_bytes+cy.begin, cx.bytes)) {return false;}
+        }
+    }
+    return !a.value_count || owner_bytes_equal(sa.values+a.value_begin, sb.values+b.value_begin, a.value_count*sizeof(double));
+}
+GIZMO_ML_BOUNDARY_INLINE uint64_t owner_receipt_hash(const OwnerReceipt &r)
+{
+    uint64_t h = ml_state::device_owner_hash(r.producer.token.incarnation);
+    const uint64_t values[] = {r.producer.token.issuer, r.producer.token.serial, r.invocation,
+                              r.contribution, r.mechanism, r.native_phase};
+    for(size_t i = 0; i < 6; ++i) {h = ml_state::device_owner_hash(h ^ values[i]);}
+    return h;
+}
+#undef GIZMO_ML_BOUNDARY_INLINE
+
+struct OwnerReceiptIndex { size_t segment = 0, ordinal = 0; };
+struct OwnerDeviceStatus {
+    uint64_t generation = 0;
+    uint32_t fault = 0, complete = 0;
+    size_t records = 0, unique_records = 0;
+};
+struct OwnerDeviceStorage {
+    OwnerReceiptIndex *order = nullptr;
+    size_t *hash = nullptr;
+    unsigned char *unique = nullptr;
+    OwnerDeviceStatus *status = nullptr;
+    size_t record_capacity = 0, hash_capacity = 0;
+};
+// Asynchronous authority/completeness/full-payload deduplication in native
+// canonical segment/record order. Caller preallocates disjoint DEVICE buffers;
+// clears only an active hash prefix proportional to records. No allocation,
+// MPI, fence or native write. Status must complete through existing event and
+// tiny-status handoff BEFORE existing Engine 2 readiness/landing interrupt BOR.
+// Reinvoke with a fresh generation at landing, under the short native phase pin.
+// Storage and execution instance stay exclusive/alive through event completion.
+OwnerStatus prepare_owner_ledger_device(ml_state::DeviceExecutionRef, Window,
+    ml_state::DeviceNativeView, NativeExchangeView, size_t records, OwnerDeviceStorage, uint64_t generation);
+template<class Exec> OwnerStatus prepare_owner_ledger_device(const Exec &exec, Window window,
+    ml_state::DeviceNativeView local, NativeExchangeView exchange, size_t records,
+    OwnerDeviceStorage storage, uint64_t generation)
+{ return prepare_owner_ledger_device(ml_state::device_execution_ref(exec), window, local, exchange, records, storage, generation); }
+// Native HOST metadata publisher authenticates phase and device placement before
+// returning DEVICE views. Native controls/payload remain pinned externally until
+// preparation completes and every retained consumer has released its pin.
+using DeviceOwnerRead = bool (*)(void *, ml_state::DeviceNativeView &, NativeExchangeView &) noexcept;
+struct DeviceOwnerSource { DeviceOwnerRead read = nullptr; void *context = nullptr; };
+class OwnerDeviceWorkspace {
+public:
+    OwnerDeviceWorkspace() = default;
+    ~OwnerDeviceWorkspace();
+    OwnerDeviceWorkspace(const OwnerDeviceWorkspace &) = delete;
+    OwnerDeviceWorkspace &operator=(const OwnerDeviceWorkspace &) = delete;
+    OwnerStatus reserve(ml_state::DeviceExecutionRef, DeviceOwnerSource, size_t capacity);
+    template<class Exec> OwnerStatus reserve(const Exec &exec, DeviceOwnerSource source, size_t capacity)
+    {return reserve(ml_state::device_execution_ref(exec), source, capacity);}
+    OwnerStatus prepare(Window, size_t records); // retained execution instance, no allocation/fence
+    OwnerStatus poll(OwnerDeviceStatus &);       // event query + preallocated tiny pinned status
+    OwnerStatus retain(uint64_t generation);   // only ready generation, prevents overwrite/release
+    OwnerStatus release_pin(const GizmoGpuEvent &native_reader_completed);
+    OwnerDeviceStorage image(uint64_t generation) const; // DEVICE pointers only while pinned
+    OwnerStatus cancel();
+    OwnerStatus release(); // Busy while inflight/pinned; poisoned storage quarantined, IntegrityFault
+private:
+    void *impl_ = nullptr;
+    uint64_t generation_ = 0; // survives release/reserve; never recycle a public generation
+};
+struct OwnerLedgerStorage {
+    OwnerReceiptIndex *order = nullptr;
+    size_t capacity = 0;
+};
+/* No allocations or native writes. Source arrays, control objects, bindings and
+ * native short phase pins outlive begin/prepare/landing/commit/release. Native
+ * transport publisher and Engine 2 landing-before-BOR wiring are NOT installed
+ * by this library. Integrity/authority statuses never imply learned OOD. */
+class OwnerLedger {
+public:
+    OwnerLedger() = default;
+    OwnerLedger(const OwnerLedger &) = delete;
+    OwnerLedger &operator=(const OwnerLedger &) = delete;
+    OwnerStatus begin(Window, HostOwnerAuthority, OwnerLedgerStorage);
+    using Validate = bool (*)(const OwnerReceipt &, const NativeReceiptControl &, void *) noexcept;
+    OwnerStatus prepare(Validate, void *);
+    // Call freshly BEFORE the existing Engine 2 landing interrupt BOR. Empty
+    // ranks still authenticate all incoming/outgoing zero/count dispositions.
+    OwnerStatus validate_authority() const;
+    size_t prepared_count() const;
+    const OwnerReceipt *prepared_entry(size_t, const NativeReceiptControl *&) const;
+    using Publish = void (*)(const OwnerLedger &, void *) noexcept;
+    // Existing Engine 2 successful global decision required; this is NOT a vote.
+    // A stale check here after the global yes is an integrity fault, not rollback.
+    OwnerStatus commit(bool existing_global_decision, Publish, void *);
+    OwnerStatus release();
+private:
+    enum class Phase : uint8_t { Closed, Open, Preparing, Prepared, Publishing, Failed };
+    OwnerStatus check_authority(bool payload) const;
+    Window window_{};
+    OwnerAuthority authority_{};
+    HostOwnerAuthority host_source_{};
+    OwnerLedgerStorage storage_{};
+    size_t count_ = 0;
+    Phase phase_ = Phase::Closed;
+};
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool self_test_all(MPI_Comm comm);
