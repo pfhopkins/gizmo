@@ -611,13 +611,14 @@ GIZMO_ML_SCHEMA_INLINE ErrorValidation validation_merge(ErrorValidation a,ErrorV
     if(b.count>UINT64_MAX-a.count) {return {a.count,a.faults|b.faults|StatsOverflow};}
     return {a.count+b.count,a.faults|b.faults};
 }
-GIZMO_ML_SCHEMA_INLINE Count merge_bound(const double *source,Count begin,Count end,double value,bool upper)
+template<class T,class Less>
+GIZMO_ML_SCHEMA_INLINE Count merge_bound(const T *source,Count begin,Count end,T value,bool upper,Less less)
 {
     // Binary rank requires at most the integer index bit width, independent of
     // run length. No lane serially scans a whole sorted run.
     for(unsigned bit=0;bit<8*sizeof(Count) && begin<end;++bit) {
         const Count middle=begin+(end-begin)/2;
-        const bool advance=upper ? !(value<source[middle]) : source[middle]<value;
+        const bool advance=upper ? !less(value,source[middle]) : less(source[middle],value);
         if(advance) {begin=middle+1;} else {end=middle;}
     }
     return begin;
@@ -626,8 +627,9 @@ GIZMO_ML_SCHEMA_INLINE Count merge_bound(const double *source,Count begin,Count 
 // source prefix was validated/sanitized and its width-sized runs are sorted.
 // Stable ties: left elements use lower_bound(right), right use upper_bound(left),
 // yielding unique destinations even for identical values. Scratch writes only.
-GIZMO_ML_SCHEMA_INLINE StatisticsFaults merge_rank_tile(const double *source,double *destination,
-    Count count,Count width,Tile indices)
+template<class T,class Less>
+GIZMO_ML_SCHEMA_INLINE StatisticsFaults merge_rank_tile(const T *source,T *destination,
+    Count count,Count width,Tile indices,Less less)
 {
     if(!valid_tile(indices,count) || !width || width>=count ||
        (indices.begin!=indices.end && (!source || !destination || source==destination))) {return StatsBadTile;}
@@ -639,13 +641,21 @@ GIZMO_ML_SCHEMA_INLINE StatisticsFaults merge_rank_tile(const double *source,dou
         const Count right=count-middle<width ? count-middle : width;
         const Count end=middle+right;
         const bool first=i<middle;
-        const Count rank=first ? merge_bound(source,middle,end,source[i],false)-middle :
-                                 merge_bound(source,base,middle,source[i],true)-base;
+        const Count rank=first ? merge_bound(source,middle,end,source[i],false,less)-middle :
+                                 merge_bound(source,base,middle,source[i],true,less)-base;
         const Count index=base+(first ? i-base : i-middle)+rank;
         destination[index]=source[i];
     }
     return 0;
 }
+struct DoubleLess {
+    GIZMO_ML_SCHEMA_INLINE bool operator()(double a,double b) const {return a<b;}
+};
+GIZMO_ML_SCHEMA_INLINE Count merge_bound(const double *source,Count begin,Count end,double value,bool upper)
+{return merge_bound(source,begin,end,value,upper,DoubleLess{});}
+GIZMO_ML_SCHEMA_INLINE StatisticsFaults merge_rank_tile(const double *source,double *destination,
+    Count count,Count width,Tile indices)
+{return merge_rank_tile(source,destination,count,width,indices,DoubleLess{});}
 struct SortCursor { Count count=0, width=1, next=0; bool first_buffer=true, finished=false; };
 GIZMO_ML_SCHEMA_INLINE SortCursor begin_sort(Count count)
 {return {count,1,0,true,count<=1};}
