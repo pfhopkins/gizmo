@@ -949,6 +949,7 @@ void drift_particle(int i, integertime time1);
    entries leftward and preserves their order. */
 int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                           int *out_drifted = NULL, int *out_n_drifted = NULL);
+int gpu_drift_prepare_unique_async(void);
 int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integertime time1,
                                         int *outside_flag_dev, bool mark_dirty_spatial = false,
                                         const int *count_dev = NULL, bool defer_shadow_dirty = false,

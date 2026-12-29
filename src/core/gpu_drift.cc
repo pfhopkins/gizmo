@@ -424,6 +424,25 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
 }
 #endif
 
+/* Preflight the TU-static drift/gravkick table mirror before a caller enqueues
+ * frame H2D / drift kernels (no kernel launch, no particle acquire, stop_on_oom=false).
+ * Returns: 0 when ready (or non-comoving), -1 on prelaunch refusal / OOM. */
+int gpu_drift_prepare_unique_async(void)
+{
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    constexpr bool shared_accessible =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
+    if(!shared_accessible || !gizmo_particle_storage_device_reads_in_place()
+       || gizmo_gpu_default_space_is_host() || All.GPUDriftOffloadMinCount == INT_MAX) {
+        return -1;
+    }
+    struct DriftKickTableView tables;
+    return (drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables, /*stop_on_oom=*/false) == 0) ? 0 : -1;
+#else
+    return -1;
+#endif
+}
+
 /* Stream-ordered device-only drift for an already-deduplicated device index list
  * (e.g. gx_device_receiver_walk's or ngb_collect_behind_gpu's behind candidates).
  * Zero H2D copy, zero compaction scan, zero trailing fence; optional indirect
