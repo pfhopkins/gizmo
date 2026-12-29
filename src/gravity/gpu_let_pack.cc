@@ -2001,13 +2001,10 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             /* Otherwise keep exact capacity unchanged (never round below exact need bound). */
         }
         while(capacity && !buffers.can_fit(size_t(capacity) * sizeof(GpuLetTask))) {
-            /* Fine-grained 7/8 backoff rounded to task_gran (8 MiB) prevents binary
-             * halving from overshooting below peak frontier demand (e.g. 8.39M -> 4.19M
-             * when 4.31M tasks are needed) while preserving exact buffers.can_fit budget. */
-            int next_cap = int((size_t(capacity) * 7) / 8);
-            next_cap = (next_cap / task_gran) * task_gran;
-            if(next_cap >= capacity) {next_cap = capacity - task_gran;}
-            capacity = (next_cap > 0) ? next_cap : 0;
+            /* Step down by exact task_gran (8 MiB, <=32 O(1) budget checks) so backoff
+             * lands on the largest fitting task_gran multiple instead of halving past
+             * peak frontier demand (e.g. 8.39M -> 4.19M when 4.31M tasks are needed). */
+            capacity = ((capacity - 1) / task_gran) * task_gran;
         }
         if(!capacity) {out->decline = GpuLetDeclineHbmCap; return 0;}
         auto *d_tasks = buffers.alloc<GpuLetTask>(capacity, "let_native_tasks");
