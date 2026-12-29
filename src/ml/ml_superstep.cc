@@ -79,6 +79,7 @@ bool   ss_find_clashing_cohort_keys_at_admission(MPI_Comm comm,
 #endif
 #ifdef ML_SUPERSTEP
 #include "ml_superstep_multipocket.h"
+#include "ml_dist_flow_audit.h"
 #endif
 
 int g_ml_superstep_mode_param     = 0;
@@ -4371,7 +4372,7 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
                     } else {
                         d_in[i] = 0u;
                     }
-                }, Kokkos::Max<int>(loc_has_bh), Kokkos::Sum<int>(n_in_loc));
+                }, Kokkos::BOr<int>(loc_has_bh), Kokkos::Sum<int>(n_in_loc));
             if(n_in_loc > 0) {
                 d_ix = (int *)gizmo_gpu_alloc_device((size_t)n_in_loc * sizeof(int), "ml_ss_fit_ix");
                 if(d_ix) {
@@ -11556,6 +11557,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 Kokkos::Min<int>(loc_min_in), Kokkos::Min<int>(loc_min_ext),
                 Kokkos::Sum<int>(loc_n_in), Kokkos::Sum<int>(loc_n_ext), Kokkos::Sum<int>(loc_in_inactive));
             ex_p.fence("ml_ss_prim_com_gpu");
+            if(loc_min_in  > TIMEBINS) {loc_min_in  = TIMEBINS;}
+            if(loc_min_ext > TIMEBINS) {loc_min_ext = TIMEBINS;}
         } else {
         for(int i = 0; i < NumPart; i++) {
             double dx = P[i].Pos[0] - anc_pos[0], dy = P[i].Pos[1] - anc_pos[1], dz = P[i].Pos[2] - anc_pos[2];
@@ -11756,9 +11759,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 },
                 Kokkos::Min<double>(loc_min_d), Kokkos::Sum<double>(loc_tide),
                 Kokkos::Sum<double>(loc_m_ext), Kokkos::Sum<double>(loc_a_ext_sum),
-                Kokkos::Max<int>(loc_any_gas), Kokkos::Max<int>(loc_has_gas_in_fast),
-                Kokkos::Max<int>(loc_bad_soft), Kokkos::Max<int>(loc_bad_dil), Kokkos::Sum<int>(loc_heavy_bh_cnt));
+                Kokkos::BOr<int>(loc_any_gas), Kokkos::BOr<int>(loc_has_gas_in_fast),
+                Kokkos::BOr<int>(loc_bad_soft), Kokkos::BOr<int>(loc_bad_dil), Kokkos::Sum<int>(loc_heavy_bh_cnt));
             ex_p.fence("ml_ss_prim_far_gpu");
+            if(loc_min_d > 1.0e30) {loc_min_d = 1.0e30;}
         } else {
         for(int i = 0; i < NumPart; i++) {
             if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_any_gas = 1;}
@@ -11867,6 +11871,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 const double vc0 = v_com[0], vc1 = v_com[1], vc2 = v_com[2];
                 const double r_c = R_CUT;
                 const int n_gas_loc = N_gas;
+                int loc_any_wakeup_gpu = 0;
                 Kokkos::parallel_reduce("ml_ss_prim_gas_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
                     KOKKOS_LAMBDA(const int i, int &hg_in, int &any_wk, int &min_egb,
                                                double &hc_max, double &he_max, double &ghc, double &ghe, double &vsh) {
@@ -11909,12 +11914,19 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             if(vs_j > vsh) {vsh = vs_j;}
                         }
                     },
-                    Kokkos::Max<int>(loc_has_gas_in), Kokkos::Max<int>(loc_any_wakeup),
+                    Kokkos::BOr<int>(loc_has_gas_in), Kokkos::BOr<int>(loc_any_wakeup_gpu),
                     Kokkos::Min<int>(loc_min_ext_gbin),
                     Kokkos::Max<double>(loc_h_core_max), Kokkos::Max<double>(loc_h_ext_max),
                     Kokkos::Max<double>(loc_gamma_h_core), Kokkos::Max<double>(loc_gamma_h_ext),
                     Kokkos::Max<double>(loc_v_shock));
                 ex_p.fence("ml_ss_prim_gas_gpu");
+                if(loc_any_wakeup_gpu) {loc_any_wakeup = 1;}
+                if(loc_min_ext_gbin > TIMEBINS) {loc_min_ext_gbin = TIMEBINS;}
+                if(loc_h_core_max   < 0.0) {loc_h_core_max   = 0.0;}
+                if(loc_h_ext_max    < 0.0) {loc_h_ext_max    = 0.0;}
+                if(loc_gamma_h_core < 0.0) {loc_gamma_h_core = 0.0;}
+                if(loc_gamma_h_ext  < 0.0) {loc_gamma_h_ext  = 0.0;}
+                if(loc_v_shock      < 0.0) {loc_v_shock      = 0.0;}
             } else {
             for(int i = 0; i < NumPart; i++) {
                 if(P[i].Mass <= 0.0) {continue;}
@@ -12147,6 +12159,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     }
                 }, Kokkos::Min<int>(loc_min_ext_gas_bin));
             ex_g.fence("ml_ss_gadm_extb_gpu");
+            if(loc_min_ext_gas_bin > TIMEBINS) {loc_min_ext_gas_bin = TIMEBINS;}
         } else {
         for(int i = 0; i < NumPart; i++) {
             if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
@@ -12222,7 +12235,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                             const int dbin = (b_i > bc_v) ? (b_i - bc_v) : (bc_v - b_i);
                             if((r <= r_bnd_j && dbin > 2) || (r <= r_iso)) {bad_f = 1;}
                         }
-                    }, Kokkos::Max<int>(loc_gas_adm_bad));
+                    }, Kokkos::BOr<int>(loc_gas_adm_bad));
                 ex_g.fence("ml_ss_gadm_iso_gpu");
             } else {
             for(int i = 0; i < NumPart; i++) {
@@ -12659,7 +12672,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     g_ss_ctx.member_keys.resize(w);
                     int loc_rem = (int)w, glob_rem = 0;
                     MPI_Allreduce(&loc_rem, &glob_rem, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-                    uniq_ok = (glob_rem >= (g_ss_ctx.has_anchor_bh ? 8 : 32));
+                    uniq_ok = (glob_rem >= (g_ss_ctx.has_anchor_bh ? 8 : 16));
                     if(uniq_ok && glob_rem < n_tot_pk) {
                         /* Recompute core mass, COM frame (preserving certified BH/force-ray frame centers),
                          * exterior timestep ceiling, gas eligibility, and conservative softened gravity
@@ -13821,7 +13834,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                    !ml_ss_mp_coord::cf_has_any_active_calibration()) {
                     const bool cf_has_hist = (g_ss_ctx.stat_windows > 0 || ml_ss_mp_coord::cf_total_windows() > 0ULL);
                     const bool cf_gpu_fast = ml_ss_mp_coord::cf_gpu_disc_can_run_local();
-                    const long long cf_bo_cap  = cf_has_hist ? 16LL : (cf_gpu_fast ? 64LL : 512LL);
+                    const long long cf_bo_cap  = cf_has_hist ? 64LL : (cf_gpu_fast ? 128LL : 512LL);
                     const long long cf_bo_init = (All.TotNumPart > 5000000LL && !cf_has_hist) ? 4LL : 2LL;
                     g_ss_ctx.cf_backoff_interval = (g_ss_ctx.cf_backoff_interval <= 0LL)
                                                  ? cf_bo_init : std::min(cf_bo_cap, g_ss_ctx.cf_backoff_interval * 2LL);
@@ -13849,7 +13862,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
             g_ss_ctx.backoff_sig      = sig;
             const bool any_win_hist   = (g_ss_ctx.stat_windows > 0 || ml_ss_mp_coord::cf_total_windows() > 0ULL);
-            const long long bo_cap    = any_win_hist ? 16LL : (ml_ss_mp_coord::cf_gpu_disc_can_run_local() ? 64LL : 512LL);
+            const long long bo_cap    = any_win_hist ? 64LL : (ml_ss_mp_coord::cf_gpu_disc_can_run_local() ? 128LL : 512LL);
             const long long bo_init   = (All.TotNumPart > 5000000LL && !any_win_hist) ? 4LL : 2LL;
             g_ss_ctx.backoff_interval = (g_ss_ctx.backoff_interval <= 0LL)
                                       ? bo_init : std::min(bo_cap, g_ss_ctx.backoff_interval * 2LL);
@@ -15310,6 +15323,7 @@ void ml_superstep_capture_pre_cool_hydro(void)
 void ml_superstep_before_closing_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    ml_dist_audit::ml_dist_audit_before_closing_kick(g_ss_ctx.mode, g_ss_ctx.window_active != 0);
     /* If a core-flow pocket was interrupted & recovered after the native gravity pass (pre-hydro
      * local FB, pre/post-density contact, or core wakeup), run a fresh collective gravity walk
      * AND any deferred native hydro rerun BEFORE do_second_halfstep_kick() so no exterior particle
@@ -15828,6 +15842,7 @@ int ml_superstep_maybe_promote_bin(int i, int native_bin)
 void ml_superstep_arm_drift_after_opening_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    ml_dist_audit::ml_dist_audit_after_opening_kick(g_ss_ctx.mode, g_ss_ctx.window_active != 0);
     /* Collectively pre-reserve carried_dp_idx capacity for ALL newly opening CoreFlow + Primary
      * cohorts BEFORE mutating any P[].dp or P[].Vel so opening-kick bookkeeping is 100% noexcept! */
     bool any_new_open = false;
@@ -17748,6 +17763,7 @@ void ml_superstep_finalize(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.finalized_once) {return;}
     g_ss_ctx.finalized_once = 1;
+    ml_dist_audit::ml_dist_audit_finalize_and_report();
     double loc_q3[3] = {g_ss_ctx.stat_q_cool_loc, g_ss_ctx.stat_q_cool_rec_loc, g_ss_ctx.stat_q_cool_nat_loc};
     double glob_q3[3] = {0.0, 0.0, 0.0};
     MPI_Allreduce(loc_q3, glob_q3, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);

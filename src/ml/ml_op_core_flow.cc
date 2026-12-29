@@ -2538,9 +2538,8 @@ static bool ml_cf_propose_classical_kdk_dev(MPI_Comm comm, MlCfDevWs &ws,
             });
         Kokkos::parallel_reduce("ml_cf_kdk_fail_chk", Kokkos::RangePolicy<MlCfExecSpace>(fg_exec, 0, n_all),
             KOKKOS_LAMBDA(const int i, int &mx) {
-                const int f = (d_fail(i) != 0) ? 1 : 0;
-                if(f > mx) {mx = f;}
-            }, Kokkos::Max<int>(loc_any_fail));
+                if(d_fail(i) != 0) {mx = 1;}
+            }, Kokkos::BOr<int>(loc_any_fail));
     } catch(...) {
         pack_launch_ok = 0;
         loc_any_fail   = 1;

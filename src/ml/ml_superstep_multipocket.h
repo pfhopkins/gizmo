@@ -5495,6 +5495,9 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
                     }, Kokkos::BOr<int>(loc_has_ext), Kokkos::Max<double>(loc_hcol_exact),
                        Kokkos::Min<int>(loc_min_col_sym), Kokkos::Max<double>(v2_ext_max));
                 ex.fence("ml_cf_disc_sym_gpu_done");
+                if(loc_hcol_exact  < 0.0)      {loc_hcol_exact  = 0.0;}
+                if(loc_min_col_sym > TIMEBINS) {loc_min_col_sym = TIMEBINS;}
+                if(v2_ext_max      < 0.0)      {v2_ext_max      = 0.0;}
                 if(v2_ext_max > loc_v2[1]) {loc_v2[1] = v2_ext_max;}
                 sym_trunc_loc = false;
             } else if(use_armed_face_cohort) {
@@ -5882,7 +5885,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         if(pm.G_const > 0.0) {
             set_tmp_excl_mask(1u);
             while(b_cut > glob_min_in + 1) {
-                const double dt_chk = (double)(1LL << b_cut) * All.Timebase_interval;
+                ml_ss_mp::ComovingWindowFrame cwf_chk{};
+                if(!cf_build_window_frame((int64_t)All.Ti_Current, (int64_t)All.Ti_Current + (1LL << b_cut), cwf_chk)) {
+                    b_cut--;
+                    continue;
+                }
+                const double dt_chk = cwf_chk.dt_phys;
                 /* Per-member kinematic displacement bound with 1.5x mid-window excursion safety factor
                  * (also checked against realized proposal endpoints below). */
                 const double dr_in_chk = std::min(0.65 * r_cut,
