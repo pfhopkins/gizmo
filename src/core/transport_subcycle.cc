@@ -627,9 +627,8 @@ int transport_subcycle_keep_topology(void)
     ghost_exchange_topology_stamp(&g_kept_topology.identity_epoch, &g_kept_topology.eligibility_epoch);
     g_kept_topology.geometry_epoch = gizmo_sym_geometry_epoch();
     g_kept_topology.time = All.Ti_Current;
-    /* A remote sink swallow can zero an owned cell without updating its
-     * eligibility epoch. It can only remove gas rows. Empty selections are
-     * still provable when the builder found no ineligible active gas. */
+    /* Sink swallows now notify eligibility_epoch on every rank (including remote gas owners
+     * via MPI_Allreduce and apply_fn); grain backreaction remains guarded until audited. */
     const bool eligibility_proven = gizmo_sym_all_active_gas_eligible;
     if(dev.num_active == gizmo_sym_num_active && (gizmo_sym_num_active == 0 || dev.d_active)) {
         g_kept_native_rows.kept_d_active = dev.d_active;
@@ -639,7 +638,7 @@ int transport_subcycle_keep_topology(void)
     } else {
         g_kept_native_rows = {};
     }
-#if defined(SINK_PARTICLES) || (defined(GRAIN_FLUID) && defined(GRAIN_BACKREACTION))
+#if defined(GRAIN_FLUID) && defined(GRAIN_BACKREACTION)
     if(eligibility_proven && gizmo_sym_num_active == 0) {
 #else
     if(eligibility_proven) {
@@ -697,7 +696,7 @@ static int transport_subcycle_reuse_kept_topology(void)
         && native_kept.tree == force_treebuild_generation() && native_kept.hmax == force_hmax_refresh_generation()
         && device_csr.num_active == gizmo_sym_num_active
         && native_kept.kept_d_active == device_csr.d_active && native_kept.kept_count == gizmo_sym_num_active;
-#if defined(SINK_PARTICLES) || (defined(GRAIN_FLUID) && defined(GRAIN_BACKREACTION))
+#if defined(GRAIN_FLUID) && defined(GRAIN_BACKREACTION)
     const bool checked_native_noscan = native_stamp_matches && gizmo_sym_num_active == 0;
 #else
     const bool checked_native_noscan = native_stamp_matches;
@@ -889,10 +888,16 @@ static int transport_subcycle_reuse_kept_topology(void)
     }
     if(g_kept_topology.parked && !rejected && parked_intact_local
        && !(flags[need_full] && flags[has_halo]) && delta_cb_ok) {
-        if(ghost_corridor_plan_can_restore_now(restore_delta.bytes,
-                                               /*require_inactive_range=*/0,
-                                               /*require_active_range=*/0,
-                                               /*require_all_range=*/1) != 0) {
+        const int ok_all = flags[parked_inactive_dirty]
+            ? ghost_corridor_plan_preflight_parked_restore(restore_delta.bytes,
+                                                           /*require_inactive_range=*/0,
+                                                           /*require_active_range=*/0,
+                                                           /*require_all_range=*/1)
+            : ghost_corridor_plan_can_restore_now(restore_delta.bytes,
+                                                  /*require_inactive_range=*/0,
+                                                  /*require_active_range=*/0,
+                                                  /*require_all_range=*/1);
+        if(ok_all != 0) {
             flags[no_delta_all_plan_ro] = 0u;
         }
     }
@@ -1297,6 +1302,7 @@ static int transport_subcycle_reuse_kept_topology(void)
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 static void transport_level_assign(void);   /* per-cell sub-step levels: below */
 #endif
+static int g_tsub_setup_stop_polled = 0;    /* strictly rank-uniform flag set inside transport_level_assign() */
 void transport_subcycle_prepare_topology(void)
 {
     transport_substep_kick_init_causal_trace();
@@ -1307,6 +1313,7 @@ void transport_subcycle_prepare_topology(void)
     g_substep_ghosts_compact_only = 0;
     g_tsub_inactive_grads_certified = false;
     g_substep_cache_acquired_for_step = 0;
+    g_tsub_setup_stop_polled = 0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     g_tsub_tdt_precomputed_in_restore = 0;
 #endif
@@ -2068,9 +2075,13 @@ static void transport_substep_cache_finalize_multi(const SubstepCacheLocalAttemp
  * pair-cache admission vote(s) into a single StepControlReduction Allreduce. */
 void transport_subcycle_setup_poll(const char *poll_site)
 {
+    const int already_polled = g_tsub_setup_stop_polled;
+    g_tsub_setup_stop_polled = 0;
     gizmo_stop_poll_local_drains();
     if(All.Transport_Subcycle_N <= 1) {
-        gizmo_exit_bad_stop_if_requested(poll_site);
+        if(!already_polled) {
+            gizmo_exit_bad_stop_if_requested(poll_site);
+        }
         return;
     }
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
@@ -2817,14 +2828,29 @@ static void transport_level_assign(void)
     int touched_oom = 0;
     try {g_level_touched_rows.resize((size_t)n_rows);}
     catch(const std::bad_alloc &) {touched_oom = 1;}
-    int need_in[4] = {
+    /* When All.Transport_Subcycle_N <= 1, complete setup finish & local drains BEFORE
+     * the collective reduction so that when n_sub <= 1 and every rank defers one-round
+     * host rows, zero failing operations occur before transport_subcycle_setup_poll()
+     * and the skip is strictly rank-uniform across all ranks. On n_sub > 1 steps, keep
+     * setup finish overlapped after the Allreduce. */
+    if(All.Transport_Subcycle_N <= 1) {
+        transport_subcycle_gpu_finish_setup();
+        gizmo_stop_poll_local_drains();
+    }
+    const bool can_defer_one_round_host_rows = (keep_gpu_csr && gizmo_gpu_is_host_backend() == 0
+        && gizmo_particle_storage_device_reads_in_place()
+        && (n_rows == 0
+            || (g_transport_rows.reserved
+                && transport_row_lease_matches(gizmo_sym_neighbor_list_device, g_transport_rows.order))));
+    int need_in[5] = {
         need_max_local,
-        need_failed || gizmo_controlled_stop_local_reason() != nullptr,
+        (need_failed || gizmo_controlled_stop_local_reason() != nullptr) ? 1 : 0,
         touched_oom,
-        (n_rows > 0 && need_min_local > 0 && need_min_local < INT_MAX) ? -need_min_local : INT_MIN
+        (n_rows > 0 && need_min_local > 0 && need_min_local < INT_MAX) ? -need_min_local : INT_MIN,
+        can_defer_one_round_host_rows ? 0 : 1
     };
-    int need_out[4] = {1, 0, 0, INT_MIN};
-    MPI_Allreduce(need_in, need_out, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    int need_out[5] = {1, 0, 0, INT_MIN, 0};
+    MPI_Allreduce(need_in, need_out, 5, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(need_out[1]) {
         g_level_touched_rows.clear();
         transport_level_gpu_end(nullptr, 0);
@@ -2842,12 +2868,7 @@ static void transport_level_assign(void)
         /* W62/W66A one-round residency: keep immutable native device CSR rows resident
          * without eager D2H when the single round runs on the device; any host fallback
          * consumer acquires host IDs lazily once before reading them. */
-        const bool defer_one_round_host_rows = (n_sub <= 1 && !need_out[2]
-            && keep_gpu_csr && gizmo_gpu_is_host_backend() == 0
-            && gizmo_particle_storage_device_reads_in_place()
-            && (n_rows == 0
-                || (g_transport_rows.reserved
-                    && transport_row_lease_matches(gizmo_sym_neighbor_list_device, g_transport_rows.order))));
+        const bool defer_one_round_host_rows = (n_sub <= 1 && !need_out[2] && can_defer_one_round_host_rows);
         if(!defer_one_round_host_rows) {
             (void)transport_require_host_rows(TransportHostRows::LevelHost);
         }
@@ -2859,6 +2880,11 @@ static void transport_level_assign(void)
             }
         }
         transport_level_gpu_end(keep_gpu_csr ? (transport_device_csr_neighbors() ? transport_device_csr_neighbors() : gizmo_sym_neighbor_list.neighbors) : nullptr, n_pairs);
+        if(n_sub <= 1 && need_out[1] == 0 && need_out[2] == 0 && need_out[4] == 0) {
+            /* Strictly rank-uniform: setup_finish, local drains, and stop vote completed
+             * cleanly before the Allreduce and no rank touched host rows or stride_pending. */
+            g_tsub_setup_stop_polled = 1;
+        }
         if(need_out[2] && n_sub > 1 && ThisTask == 0) {
             printf("Transport sub-step levels: touched-row scratch OOM; every cell takes every sub-step this step\n");
         }

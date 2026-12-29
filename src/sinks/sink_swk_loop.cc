@@ -465,8 +465,12 @@ static void apply_fn(void *vctx, const void *in_delta)
     (void)vctx;
     const SinkSwkDelta *d = static_cast<const SinkSwkDelta*>(in_delta);
     int idx = d->home_index;
+    const double old_mass = P[idx].Mass;
     P[idx].Mass += d->dMass;
     if(P[idx].Mass < 0 || P[idx].Mass != P[idx].Mass) P[idx].Mass = 0;
+    if(P[idx].Type == 0 && old_mass > 0 && P[idx].Mass <= 0) {
+        ghost_exchange_gas_eligibility_changed("sink_swk_apply_fn");
+    }
     if(d->dMass != 0) {let_note_particle_slot_dirty_from_father(idx);}
     for(int k = 0; k < 3; k++) {
         P[idx].Vel[k] += d->dVel[k];

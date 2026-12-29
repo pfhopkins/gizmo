@@ -233,7 +233,7 @@ void sink_swallow_and_kick_loop(void)
     args.aux         = &aux;
     run_neighbor_loop<SinkSwkSpec>(args);
 
-    /* physics: caller scatter + MPI_Reduce of swallow counters */
+    /* physics: caller scatter + MPI_Allreduce of swallow counters */
     int N_gas_sw = 0, N_sink_sw = 0, N_star_sw = 0, N_dm_sw = 0;
     sink_swk_scatter(active_list, num_active, per_active_accum,
                      &N_gas_sw, &N_sink_sw, &N_star_sw, &N_dm_sw);
@@ -253,8 +253,13 @@ void sink_swallow_and_kick_loop(void)
 
     int loc_sw[4] = {N_gas_sw, N_sink_sw, N_star_sw, N_dm_sw};
     int tot_sw[4] = {0, 0, 0, 0};
-    MPI_Reduce(loc_sw, tot_sw, 4, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_sw, tot_sw, 4, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     int Ntot_gas = tot_sw[0], Ntot_sink = tot_sw[1], Ntot_star = tot_sw[2], Ntot_dm = tot_sw[3];
+    /* Ensure every rank (including remote gas owners whose cells were swallowed by a
+     * non-local sink) bumps eligibility_epoch whenever any gas cell was swallowed. */
+    if(Ntot_gas > 0 && N_gas_sw == 0) {
+        ghost_exchange_gas_eligibility_changed("sink_swallow_and_kick_loop_remote");
+    }
     if(ThisTask == 0 && (Ntot_gas || Ntot_sink || Ntot_star || Ntot_dm)) {
         printf("Accretion done: swallowed %d gas, %d star, %d dm, and %d sink particles\n",
                Ntot_gas, Ntot_star, Ntot_dm, Ntot_sink);
