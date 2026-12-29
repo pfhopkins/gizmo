@@ -21,6 +21,10 @@
 #include <utility>
 #include <vector>
 
+// Native nontrimming, rank-local memory admission (core/proto.h). Avoid that
+// umbrella header's unrelated gravity/cooling/HDF5 declarations in this GPU TU.
+int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes);
+
 namespace ml_state {
 namespace {
 
@@ -892,8 +896,7 @@ bool unique_member_keys(const Members &members, size_t *entries)
 }
 
 bool validate_members(const OwnedArrays &arrays, const Members &members,
-                      const ValidationWorkspace &workspace, size_t &num_gas,
-                      bool require_mass_coherence)
+                      const ValidationWorkspace &workspace, size_t &num_gas)
 {
     num_gas = 0;
     if(members.ownership && (members.ownership->count() != members.count ||
@@ -920,7 +923,6 @@ bool validate_members(const OwnedArrays &arrays, const Members &members,
         if(live_key(particle) != key) {return false;}
         if(particle.Type == 0) {
             if(!arrays.cells || size_t(row) >= arrays.cell_slots) {return false;}
-            if(require_mass_coherence && particle.Mass != arrays.cells[row].Mass) {return false;}
             ++num_gas;
         }
         if(members.ownership || hash_clustered) {continue;}
@@ -1123,7 +1125,7 @@ bool capture(const OwnedArrays &arrays, const Members &members,
     snapshot = {};
     size_t num_gas = 0;
     ByteCounts bytes;
-    if(!validate_members(arrays, members, workspace, num_gas, true) ||
+    if(!validate_members(arrays, members, workspace, num_gas) ||
        !required_bytes(members.count, num_gas, bytes) ||
        bytes.particles > buffers.particle_capacity || bytes.cells > buffers.cell_capacity ||
        (bytes.particles && !buffers.particles) || (bytes.cells && !buffers.cells) ||
@@ -1253,7 +1255,7 @@ bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Sn
     if(!valid_snapshot(snapshot) || members.count != snapshot.count ||
        snapshot.owner_bound != (members.ownership != nullptr) ||
        !prepared.prepare_selection(fields, snapshot.gas_count) ||
-       !validate_members(arrays, members, workspace, num_gas, false) ||
+       !validate_members(arrays, members, workspace, num_gas) ||
        num_gas != snapshot.gas_count) {
         return false;
     }
@@ -1261,7 +1263,6 @@ bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Sn
     const bool restore_cells = fields.cells == CellRestore::Physics;
     size_t required_cell_slots = 0;
     const auto *cursor = static_cast<const std::byte *>(snapshot.particles);
-    const auto *cell = static_cast<const std::byte *>(snapshot.cells);
     for(size_t k = 0; k < members.count; ++k) {
         if(snapshot.owner_bound && snapshot.owner_tokens[k] != members.ownership->token(k)) {return false;}
         const particle_data &live_p = arrays.particles[members.rows[k]];
@@ -1278,10 +1279,6 @@ bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Sn
         }
         if(restore_cells && type == 0) {
             required_cell_slots = std::max(required_cell_slots, size_t(members.rows[k]) + 1);
-            const auto gas_mass = read_field<decltype(gas_cell_data::Mass)>(
-                cell, offsetof(gas_cell_data, Mass));
-            if(cap_mass != gas_mass) {return false;}
-            cell += sizeof(gas_cell_data);
         }
         cursor += sizeof(particle_data);
     }
@@ -1415,7 +1412,8 @@ struct DeviceRegionImpl {
     DeviceNativeView target{};
     DeviceRegionStatus last{}, capture_summary{};
     DeviceRegionCode host_failure = DeviceRegionCode::Ready;
-    RegionBuffer<unsigned char> particle_image, cell_image, particle_mask, cell_mask, valid;
+    RegionBuffer<unsigned char> particle_image, cell_image, valid;
+    DeviceRegionMemory memory{};
     RegionBuffer<size_t> prefix_a, prefix_b, scan_totals, scan_outputs, row_hash, token_hash, target_rows;
     RegionBuffer<ml_owner::Token> tokens;
     RegionBuffer<MlParticleKey> keys;
@@ -1469,6 +1467,21 @@ DeviceRegionCode finish_region(DeviceRegionImpl &region)
             __FILE__, __LINE__, __func__);
     }
     return DeviceRegionCode::Pending;
+}
+// Lifetime is marked BEFORE the first possible submission. Any exception after
+// entering the queue is an integrity failure; never fence/free a partial queue.
+template<class Function> DeviceRegionCode enqueue_region(DeviceRegionImpl &region, Function submit)
+{
+    region.inflight = true;
+    region.host_failure = DeviceRegionCode::Ready;
+    try {submit(); return finish_region(region);}
+    catch(...) {
+        region.poisoned = true;
+        gizmo_fatal_hard_exit_reviewed(90009007,
+            "REVIEWED_HARD_MID_PROTOCOL: registry partial enqueue has live device storage",
+            __FILE__, __LINE__, __func__);
+    }
+    return DeviceRegionCode::IntegrityFault; // reviewed fatal is nonreturning
 }
 KOKKOS_INLINE_FUNCTION void region_fault(DeviceRegionStatus *status, uint64_t fault)
 {Kokkos::atomic_fetch_or(&status->faults, fault);}
@@ -1605,14 +1618,76 @@ void region_prefix(DeviceRegionImpl &region, size_t count)
         if(i == count - 1) {status().gas_count = input(i);}
     });
 }
+template<class Team> KOKKOS_INLINE_FUNCTION
+void region_copy_words(const Team &team, unsigned char *destination, const unsigned char *source, size_t bytes)
+{
+    // memcpy into a local word is valid for arbitrary native span/row alignment
+    // and object representation. No typed alias into native bytes is formed.
+    const size_t words = bytes / sizeof(uint64_t);
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, words), [&](size_t word) {
+        uint64_t value;
+        memcpy(&value, source + word * sizeof(value), sizeof(value));
+        memcpy(destination + word * sizeof(value), &value, sizeof(value));
+    });
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, bytes % sizeof(uint64_t)), [&](size_t tail) {
+        const size_t byte = words * sizeof(uint64_t) + tail;
+        destination[byte] = source[byte];
+    });
+}
+template<bool Cell, size_t Index> constexpr RestoreSpan region_native_span()
+{
+    if constexpr(Cell) {return cell_restore_plan.spans[Index];}
+    else {return particle_restore_plan.spans[Index];}
+}
+template<bool Cell, size_t Index, class Team> KOKKOS_INLINE_FUNCTION
+void region_copy_native_span(const Team &team, unsigned char *destination, const unsigned char *source)
+{
+    constexpr RestoreSpan span = region_native_span<Cell, Index>();
+    region_copy_words(team, destination + span.offset, source + span.offset, span.bytes);
+}
+template<bool Cell, class Team, size_t... Index> KOKKOS_INLINE_FUNCTION
+void region_copy_native_spans(const Team &team, unsigned char *destination, const unsigned char *source,
+                              std::index_sequence<Index...>)
+{(region_copy_native_span<Cell, Index>(team, destination, source), ...);}
+template<bool Cell, size_t Index> KOKKOS_INLINE_FUNCTION
+void region_copy_serial_span(unsigned char *destination, const unsigned char *source)
+{
+    constexpr RestoreSpan span = region_native_span<Cell, Index>();
+    memcpy(destination + span.offset, source + span.offset, span.bytes);
+}
+template<bool Cell, size_t... Index> KOKKOS_INLINE_FUNCTION
+void region_copy_serial_spans(unsigned char *destination, const unsigned char *source, std::index_sequence<Index...>)
+{(region_copy_serial_span<Cell, Index>(destination, source), ...);}
+
 void copy_region(DeviceRegionImpl &region, DeviceNativeView native, bool restoring)
 {
     const auto particles = region.particle_image, cells = region.cell_image;
     const auto scheduler = region.scheduler;
     const auto rows = region.target_rows;
-    const auto particle_mask = region.particle_mask, cell_mask = region.cell_mask;
     const auto status = region.status;
     const auto go = region.go;
+    if constexpr(std::is_same_v<RegionMemory, Kokkos::HostSpace>) {
+        // CPU backends copy complete rows/spans directly, rather than spending
+        // a nested team dispatch on each native byte.
+        Kokkos::parallel_for("registry native row copies", RegionRange(region.exec, 0, region.count), KOKKOS_LAMBDA(size_t member) {
+            if(restoring ? !go() : status().faults != 0) {return;}
+            if(!restoring && !region_current(native)) {region_fault(status.data(), DeviceControlChanged); return;}
+            const size_t row = restoring ? rows(member) : scheduler(member).row;
+            auto *live = reinterpret_cast<unsigned char *>(native.expected.particles + row);
+            auto *saved = particles.data() + member * sizeof(particle_data);
+            if(restoring) {
+                region_copy_serial_spans<false>(live, saved, std::make_index_sequence<particle_restore_plan.count>{});
+            } else {memcpy(saved, live, sizeof(particle_data));}
+            if(scheduler(member).type == 0) {
+                live = reinterpret_cast<unsigned char *>(native.expected.cells + row);
+                saved = cells.data() + scheduler(member).cell_index * sizeof(gas_cell_data);
+                if(restoring) {
+                    region_copy_serial_spans<true>(live, saved, std::make_index_sequence<cell_restore_plan.count>{});
+                } else {memcpy(saved, live, sizeof(gas_cell_data));}
+            }
+        });
+        return;
+    }
     using Team = Kokkos::TeamPolicy<RegionExec>::member_type;
     region_teams(region, restoring ? "registry native restore spans" : "registry detached row capture", region.count,
         KOKKOS_LAMBDA(const Team &team, size_t member) {
@@ -1621,17 +1696,15 @@ void copy_region(DeviceRegionImpl &region, DeviceNativeView native, bool restori
             const size_t row = restoring ? rows(member) : scheduler(member).row;
             auto *live_particle = reinterpret_cast<unsigned char *>(native.expected.particles + row);
             auto *saved_particle = particles.data() + member * sizeof(particle_data);
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, sizeof(particle_data)), [&](size_t byte) {
-                if(restoring) {if(particle_mask(byte)) {live_particle[byte] = saved_particle[byte];}}
-                else {saved_particle[byte] = live_particle[byte];}
-            });
+            if(restoring) {region_copy_native_spans<false>(team, live_particle, saved_particle,
+                std::make_index_sequence<particle_restore_plan.count>{});}
+            else {region_copy_words(team, saved_particle, live_particle, sizeof(particle_data));}
             if(scheduler(member).type == 0) {
                 auto *live_cell = reinterpret_cast<unsigned char *>(native.expected.cells + row);
                 auto *saved_cell = cells.data() + scheduler(member).cell_index * sizeof(gas_cell_data);
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, sizeof(gas_cell_data)), [&](size_t byte) {
-                    if(restoring) {if(cell_mask(byte)) {live_cell[byte] = saved_cell[byte];}}
-                    else {saved_cell[byte] = live_cell[byte];}
-                });
+                if(restoring) {region_copy_native_spans<true>(team, live_cell, saved_cell,
+                    std::make_index_sequence<cell_restore_plan.count>{});}
+                else {region_copy_words(team, saved_cell, live_cell, sizeof(gas_cell_data));}
             }
         });
 }
@@ -1644,7 +1717,7 @@ void validate_region_targets(DeviceRegionImpl &region, DeviceNativeView native, 
     const auto tokens = region.tokens;
     const auto keys = region.keys;
     const auto scheduler = region.scheduler;
-    const auto particles = region.particle_image, cells = region.cell_image;
+    const auto particles = region.particle_image;
     const auto status = region.status;
     Kokkos::parallel_for("registry authenticate restore owners", RegionRange(region.exec, 0, region.count), KOKKOS_LAMBDA(size_t i) {
         if(freeze) {valid(i) = 0; rows(i) = request.rows[i];}
@@ -1673,9 +1746,6 @@ void validate_region_targets(DeviceRegionImpl &region, DeviceNativeView native, 
             if(!native.expected.cells || row >= native.expected.cell_slots || scheduler(i).cell_index >= status().gas_count) {
                 region_fault(status.data(), DeviceBadRow); return;
             }
-            const auto gas_mass = region_read<decltype(gas_cell_data::Mass)>(
-                cells.data() + scheduler(i).cell_index * sizeof(gas_cell_data), offsetof(gas_cell_data, Mass));
-            if(mass != gas_mass) {region_fault(status.data(), DeviceMassMismatch); return;}
         }
         if(freeze) {claims(i) = claim; valid(i) = 1;}
     });
@@ -1700,6 +1770,43 @@ DeviceLayoutWitness device_region_layout()
     return witness;
 }
 
+bool device_region_memory(size_t capacity, DeviceRegionMemory &out)
+{
+    out = {};
+    DeviceRegionMemory next;
+    next.capacity = capacity;
+    next.hash_slots = region_hash_capacity(capacity);
+    next.scan_slots = region_scan_capacity(capacity);
+    if(!next.hash_slots) {return false;}
+    const auto add = [](size_t &sum, size_t count, size_t bytes) {
+        if(bytes && count > (size_t(-1) - sum) / bytes) {return false;}
+        sum += count * bytes; return true;
+    };
+    const auto layout = device_region_layout();
+    if(!add(next.images, capacity, sizeof(particle_data)) || !add(next.images, capacity, sizeof(gas_cell_data)) ||
+       !add(next.members, capacity, sizeof(unsigned char)) || !add(next.members, capacity, 3 * sizeof(size_t)) ||
+       !add(next.members, capacity, sizeof(ml_owner::Token)) || !add(next.members, capacity, sizeof(MlParticleKey)) ||
+       !add(next.members, capacity, sizeof(DeviceSchedulerRow)) || !add(next.members, capacity, 2 * sizeof(DeviceOwnerClaim)) ||
+       !add(next.hashes, next.hash_slots, 2 * sizeof(size_t)) ||
+       !add(next.scans, next.scan_slots, 2 * sizeof(size_t)) ||
+       !add(next.metadata, layout.field_count, sizeof(DeviceField)) ||
+       !add(next.metadata, layout.extent_count, sizeof(size_t))) {return false;}
+    for(size_t bytes : {next.images, next.members, next.hashes, next.scans, next.metadata,
+                       sizeof(DeviceRegionStatus), sizeof(unsigned int)}) {
+        if(!add(next.backend_bytes, 1, bytes)) {return false;}
+    }
+    next.pinned_bytes = sizeof(DeviceRegionStatus);
+    next.host_control_bytes = sizeof(DeviceRegionImpl);
+    // Mirrors remain alive through the explicit startup completion fence.
+    if constexpr(!std::is_same_v<RegionMemory, Kokkos::HostSpace>) {next.staging_bytes = next.metadata;}
+    out = next; return true;
+}
+DeviceRegionMemory DeviceRegionSnapshot::memory() const
+{
+    const auto *region = static_cast<const DeviceRegionImpl *>(impl_);
+    return region ? region->memory : DeviceRegionMemory{};
+}
+
 DeviceRegionCode DeviceRegionSnapshot::reserve(DeviceExecutionRef execution, DeviceNativeSource source,
                                               size_t capacity, const DeviceLayoutWitness &witness)
 {
@@ -1721,26 +1828,37 @@ DeviceRegionCode DeviceRegionSnapshot::reserve(DeviceExecutionRef execution, Dev
            a.storage != b.storage || a.scalar != b.scalar || a.element != b.element) {return DeviceRegionCode::Invalid;}
     }
     for(size_t i = 0; i < expected.extent_count; ++i) {if(witness.extents[i] != expected.extents[i]) {return DeviceRegionCode::Invalid;}}
-    const size_t hash_capacity = region_hash_capacity(capacity), scan_capacity = region_scan_capacity(capacity);
-    if(!hash_capacity || capacity > size_t(-1) / sizeof(particle_data) ||
-       capacity > size_t(-1) / sizeof(gas_cell_data) || capacity > size_t(-1) / sizeof(DeviceSchedulerRow) ||
-       hash_capacity > size_t(-1) / sizeof(size_t) || scan_capacity > size_t(-1) / sizeof(size_t)) {return DeviceRegionCode::NeedsPreparation;}
+    DeviceRegionMemory memory;
+    if(!device_region_memory(capacity, memory)) {return DeviceRegionCode::NeedsPreparation;}
+    const size_t hash_capacity = memory.hash_slots, scan_capacity = memory.scan_slots;
+    size_t host_bytes = memory.host_control_bytes;
+    const auto add_host = [&](size_t bytes) {
+        if(bytes > size_t(-1) - host_bytes) {return false;}
+        host_bytes += bytes; return true;
+    };
+    if(!add_host(memory.pinned_bytes) || !add_host(memory.staging_bytes)) {return DeviceRegionCode::NeedsPreparation;}
+    size_t dev_bytes = memory.backend_bytes;
+    if constexpr(std::is_same_v<RegionMemory, Kokkos::HostSpace>) {
+        if(!add_host(memory.backend_bytes)) {return DeviceRegionCode::NeedsPreparation;}
+        dev_bytes = 0;
+    }
+    // Old storage is still live and already reduces actual free headroom. This
+    // rank-local native SSOT never trims classical caches or invokes MPI.
+    if(!gizmo_tree_speculative_grow_fits(host_bytes, dev_bytes)) {return DeviceRegionCode::NeedsPreparation;}
     DeviceRegionImpl *next = nullptr;
-    RegionBuffer<unsigned char>::HostMirror host_particle_mask, host_cell_mask;
     RegionBuffer<DeviceField>::HostMirror host_fields;
     RegionBuffer<size_t>::HostMirror host_extents;
     try {
         next = new DeviceRegionImpl(*instance);
         next->source = source; next->layout = expected; next->layout.source_identity = witness.source_identity;
         next->capacity = capacity;
+        next->memory = memory;
         DeviceNativeView native;
         const auto auth = authenticate(*next, native);
         if(auth != DeviceRegionCode::Ready) {delete next; return auth;}
         const auto allocation = Kokkos::view_alloc(next->exec, Kokkos::WithoutInitializing, "registry prepared region");
         next->particle_image = RegionBuffer<unsigned char>(allocation, capacity * sizeof(particle_data));
         next->cell_image = RegionBuffer<unsigned char>(allocation, capacity * sizeof(gas_cell_data));
-        next->particle_mask = RegionBuffer<unsigned char>(allocation, sizeof(particle_data));
-        next->cell_mask = RegionBuffer<unsigned char>(allocation, sizeof(gas_cell_data));
         next->valid = RegionBuffer<unsigned char>(allocation, capacity);
         next->prefix_a = RegionBuffer<size_t>(allocation, capacity);
         next->prefix_b = RegionBuffer<size_t>(allocation, capacity);
@@ -1759,18 +1877,6 @@ DeviceRegionCode DeviceRegionSnapshot::reserve(DeviceExecutionRef execution, Dev
         next->status = RegionStatus(allocation);
         next->go = Kokkos::View<unsigned int, RegionMemory>(allocation);
         next->host_status = PinnedRegionStatus(Kokkos::view_alloc(Kokkos::WithoutInitializing, "registry pinned region status"));
-        host_particle_mask = Kokkos::create_mirror_view(next->particle_mask);
-        host_cell_mask = Kokkos::create_mirror_view(next->cell_mask);
-        const auto fill_mask = [&](Storage storage, const auto &host) {
-            for(size_t i = 0; i < host.extent(0); ++i) {host(i) = 0;}
-            size_t count = 0; const auto *spans = full_restore_spans(storage, count);
-            for(size_t i = 0; i < count; ++i) {
-                for(size_t byte = spans[i].offset; byte < spans[i].offset + spans[i].bytes; ++byte) {host(byte) = 1;}
-            }
-        };
-        fill_mask(Storage::Particle, host_particle_mask); fill_mask(Storage::Cell, host_cell_mask);
-        Kokkos::deep_copy(next->exec, next->particle_mask, host_particle_mask);
-        Kokkos::deep_copy(next->exec, next->cell_mask, host_cell_mask);
         host_fields = Kokkos::create_mirror_view(next->fields);
         host_extents = Kokkos::create_mirror_view(next->extents);
         for(size_t i = 0; i < expected.field_count; ++i) {host_fields(i) = expected.fields[i];}
@@ -1917,6 +2023,7 @@ DeviceRegionCode capture_device(DeviceExecutionRef execution, DeviceMemberReques
         region->host_failure = auth;
         return auth;
     }
+    return enqueue_region(*region, [&] {
     begin_region(*region, DeviceRegionStage::Capture, generation, request.count);
     const auto scheduler = region->scheduler;
     const auto valid = region->valid;
@@ -1938,9 +2045,6 @@ DeviceRegionCode capture_device(DeviceExecutionRef execution, DeviceMemberReques
         if(particle.Type == 0 && (!native.expected.cells || row >= native.expected.cell_slots)) {
             region_fault(status.data(), DeviceBadRow); return;
         }
-        if(particle.Type == 0 && particle.Mass != native.expected.cells[row].Mass) {
-            region_fault(status.data(), DeviceMassMismatch); return;
-        }
         DeviceSchedulerRow captured;
         captured.row = row; captured.type = particle.Type; captured.time_bin = particle.TimeBin;
         captured.wakeup = particle.wakeup; captured.ti_begstep = particle.Ti_begstep;
@@ -1958,7 +2062,7 @@ DeviceRegionCode capture_device(DeviceExecutionRef execution, DeviceMemberReques
     Kokkos::parallel_for("registry capture phase finish", RegionRange(region->exec, 0, 1), KOKKOS_LAMBDA(size_t) {
         if(!region_current(native)) {region_fault(final_status.data(), DeviceControlChanged);}
     });
-    return finish_region(*region);
+    });
 }
 DeviceRegionCode prepare_restore_device(DeviceExecutionRef execution, DeviceMemberRequest request,
                                        DeviceRegionSnapshot &snapshot, DeviceRestorePlan &plan)
@@ -1981,10 +2085,11 @@ DeviceRegionCode prepare_restore_device(DeviceExecutionRef execution, DeviceMemb
     region->leased = true; region->prepared = false; region->target = native;
     region->last = {plan.generation_, 0, request.count, region->capture_summary.gas_count, DeviceRegionStage::Prepare};
     if(!request.count) {region->prepared = true; return DeviceRegionCode::Ready;}
-    begin_region(*region, DeviceRegionStage::Prepare, plan.generation_, request.count, region->capture_summary.gas_count);
-    validate_region_targets(*region, native, request, true);
-    duplicate_regions(*region, request.count, true);
-    return finish_region(*region);
+    return enqueue_region(*region, [&] {
+        begin_region(*region, DeviceRegionStage::Prepare, plan.generation_, request.count, region->capture_summary.gas_count);
+        validate_region_targets(*region, native, request, true);
+        duplicate_regions(*region, request.count, true);
+    });
 }
 DeviceRegionCode restore_device(DeviceExecutionRef execution, DeviceRestorePlan &plan, uint64_t voted_generation, bool global_yes)
 {
@@ -2007,6 +2112,7 @@ DeviceRegionCode restore_device(DeviceExecutionRef execution, DeviceRestorePlan 
     // Reuse the exact prepared publication; a new native epoch is never silently
     // substituted after the global vote. A post-vote broken pin is integrity.
     const auto native = region->target;
+    return enqueue_region(*region, [&] {
     begin_region(*region, DeviceRegionStage::Apply, plan.generation_, region->count, region->capture_summary.gas_count);
     validate_region_targets(*region, native, {}, false);
     const auto go = region->go;
@@ -2016,9 +2122,15 @@ DeviceRegionCode restore_device(DeviceExecutionRef execution, DeviceRestorePlan 
         go() = status().faults == 0 ? 1 : 0;
     });
     copy_region(*region, native, true);
+    Kokkos::parallel_for("registry native copy completion", RegionRange(region->exec, 0, 1), KOKKOS_LAMBDA(size_t) {
+        // Ordered after ALL copy work on this instance. The phase pin remains
+        // mandatory: any post-vote fault is joint integrity failure, not OOD.
+        if(!region_current(native)) {region_fault(status.data(), DeviceControlChanged);}
+        status().applied = go() != 0;
+    });
     // Enqueue success is NOT apply success. Engine 2 must consume this pinned
     // final status after native completion and before its EXISTING outcome vote.
-    return finish_region(*region);
+    });
 }
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
@@ -2098,12 +2210,10 @@ bool self_test_all(MPI_Comm comm)
     CaptureBuffers cbuf{p_buf.data(), p_buf.size(), c_buf.data(), c_buf.size()};
     ValidationWorkspace ws{ws_buf.data(), ws_buf.size()};
     Snapshot snap{};
+    // Native partial accretion can publish these distinct positive fields.
     c_live[0].Mass = 0.5 * p_live[0].Mass;
-    if(capture(owned, mem, cbuf, ws, snap) || snap.layout != 0 ||
-       std::any_of(p_buf.begin(), p_buf.end(), [](std::byte b) {return b != std::byte{0};}) ||
-       std::any_of(c_buf.begin(), c_buf.end(), [](std::byte b) {return b != std::byte{0};})) {ok = 0;}
-    c_live[0].Mass = p_live[0].Mass;
     if(!capture(owned, mem, cbuf, ws, snap) || snap.count != 2 || snap.gas_count != 1) {ok = 0;}
+    const auto orig_c0_mass = c_live[0].Mass;
 
     const auto orig_p0_pos0 = p_live[0].Pos[0];
     const auto orig_p0_vel1 = p_live[0].Vel[1];
@@ -2157,13 +2267,13 @@ bool self_test_all(MPI_Comm comm)
     if(prepare_restore(owned, mem, snap, rf, ws, prep)) {ok = 0;}
     p_live[0].Mass = saved_m0;
 
-    /* Restore the coherent image even if the live gas mirror now differs. */
-    c_live[0].Mass = 0.5 * saved_m0;
+    /* Restore each native mass independently, never repair their difference. */
+    c_live[0].Mass = 0.75 * saved_m0;
     if(!prepare_restore(owned, mem, snap, rf, ws, prep) || !prep.apply()) {ok = 0;}
     if(p_live[0].Pos[0] != orig_p0_pos0 || p_live[0].Vel[1] != orig_p0_vel1 || p_live[2].Pos[0] != orig_p2_pos0 ||
        p_live[0].vel_of_nearest_special[0] != orig_p0_vns0 ||
        c_live[0].InternalEnergy != orig_c0_u || c_live[0].Density != orig_c0_rho ||
-       c_live[0].Mass != saved_m0 || p_live[0].Mass != saved_m0) {ok = 0;}
+       c_live[0].Mass != orig_c0_mass || p_live[0].Mass != saved_m0) {ok = 0;}
     if(p_live[0].dp[0] != 123.0 ||
        p_live[0].TimeBin != 22 || p_live[0].wakeup != 1 || p_live[0].GravWork != 55.0f ||
        p_live[0].MinGravWorkBin != 5 || c_live[0].HydroWorkEstimate != 99.0f ||

@@ -379,7 +379,28 @@ struct DeviceRegionStatus {
     uint64_t generation = 0, faults = 0;
     size_t members = 0, gas_count = 0;
     DeviceRegionStage stage = DeviceRegionStage::Empty;
+    // Diagnostic completion, never permission for a rank-local post-vote decline.
+    // Any Apply fault still requires the joint integrity-stop path.
+    bool applied = false;
 };
+// Exact requested buffer payload; allocator headers/alignment, native producer
+// markers/projections, external attachments and shared host catalogue are extra.
+// Growing retains the old reservation until the new one is fully prepared.
+// For N members, H=next_power_of_two(max(2,2N)), S=sum of the successive
+// ceil-divisions of N by the native scan tile (256), including the final 1:
+// images=N*(sizeof(P)+sizeof(Cell)); members=N*(1+3*sizeof(size_t)+
+// sizeof(Token)+sizeof(MlParticleKey)+sizeof(DeviceSchedulerRow)+
+// 2*sizeof(DeviceOwnerClaim)); hashes=2H*sizeof(size_t); scans=2S*sizeof(size_t).
+// metadata is the actual field/extent payload; backend adds status and go.
+// CPU backend bytes consume host headroom; GPU backend bytes consume device
+// headroom. Pinned status/control and temporary metadata mirrors consume host
+// headroom. Old+new reservation is the growth peak (plus new staging bytes).
+struct DeviceRegionMemory {
+    size_t capacity = 0, hash_slots = 0, scan_slots = 0;
+    size_t images = 0, members = 0, hashes = 0, scans = 0, metadata = 0;
+    size_t backend_bytes = 0, pinned_bytes = 0, host_control_bytes = 0, staging_bytes = 0;
+};
+bool device_region_memory(size_t capacity, DeviceRegionMemory &); // startup/idle sizing; overflow returns false
 struct DeviceSchedulerRow {
     size_t row = 0, cell_index = size_t(-1);
     int64_t type = 0, time_bin = 0, wakeup = 0, ti_begstep = 0, ti_current = 0, dt_step = 0;
@@ -408,11 +429,14 @@ public:
     // Explicit startup/idle resource preparation, including its completion fence.
     // Growth preserves the old reservation on failure, so budget old+new peak
     // storage; callers may explicitly release an unpinned image before growing.
+    // Native speculative-grow admission checks actual free memory without
+    // evicting classical caches; failure is a preparation gap, no physics veto.
     DeviceRegionCode reserve(DeviceExecutionRef, DeviceNativeSource, size_t capacity, const DeviceLayoutWitness &);
     template<class Exec> DeviceRegionCode reserve(const Exec &exec, DeviceNativeSource source, size_t capacity,
                                                   const DeviceLayoutWitness &witness)
     {return reserve(device_execution_ref(exec), source, capacity, witness);}
     DeviceRegionCode poll(DeviceRegionStatus &);
+    DeviceRegionMemory memory() const;
     DeviceRegionCode release();
     // DEVICE bytes, never a host Snapshot. Returns empty unless retain_image()
     // has established an observation pin. That pin covers every external reader
