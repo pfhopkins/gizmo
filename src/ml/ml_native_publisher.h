@@ -6,12 +6,14 @@
 #ifdef ML_NEURAL_POTENTIAL
 namespace ml_native {
 
-enum class Code : uint8_t { Ready, Pending, Busy, NeedsPreparation, Invalid, Stale, IntegrityFault, Exhausted };
-enum class Operation : uint8_t { Empty, Publish, Revoke, Permute, ReleaseLease };
+enum class Code : uint8_t { Ready, Pending, Busy, NeedsPreparation, Invalid, Stale, IntegrityFault, Exhausted, DeferredRelease };
+enum class Operation : uint8_t { Empty, Publish, Revoke, Permute, ReleaseLease, Grow };
 struct Status {
     uint64_t generation = 0;
     uint32_t fault = 0, complete = 0;
     Operation operation = Operation::Empty;
+    uint64_t covered_revoke = 0; // Grow attests this exact preceding own Revoke
+    size_t live_owners = 0; // validated occupied lookup count on Grow only
 };
 
 // Native allocator/layout owner, not an ML sample caller, supplies this read.
@@ -52,6 +54,13 @@ struct Memory {
     // Requested element bytes; allocator bookkeeping is excluded. A growing
     // reservation must separately charge old and new backing concurrently.
     size_t host_table_bytes = 0;
+    // Live resource accounting excludes ephemeral startup images. Quarantine is
+    // a subset of totals, never an additional allocation to add to them.
+    size_t pending_backend_bytes = 0, pending_pinned_bytes = 0;
+    size_t retired_backend_bytes = 0, retired_pinned_bytes = 0;
+    size_t total_backend_bytes = 0, total_pinned_bytes = 0;
+    size_t quarantined_backend_bytes = 0, quarantined_pinned_bytes = 0;
+    size_t table_growth_peak_bytes = 0;
 };
 bool reservation_memory(size_t capacity, size_t initial_owners, Memory &) noexcept;
 
@@ -150,10 +159,24 @@ public:
     // Native allocation owner attests row order was preserved: source/owned/
     // layout unchanged, storage generation strictly advances, backing may move.
     Code accept_storage_preserving_rows();
+    // Explicit host-serialized allocation phase, after begin_mutation and before
+    // the native resize's existing foreground fence. Real Engine1 idle gates
+    // allocation. May chain only behind this publisher's own Revoke. No imports
+    // or new owners are admitted; the accepted capacity changes only on accept.
+    Code prepare_capacity_growth(size_t native_target_capacity);
+    // Nonblocking completion observation + view swaps at a recovered native
+    // boundary. After resize, storage acceptance is still required; unchanged
+    // native backing permits capacity-only acceptance. Retains old allocations.
+    Code accept_capacity_growth();
+    // Explicit idle/shutdown-only frees. No frees on accept or failure paths.
+    Code reclaim_capacity_storage();
+    uint64_t revoke_generation() const noexcept;
     Memory memory() const noexcept;
     const ml_owner::Table *owners() const noexcept; // issuer records, NOT a host row projection
     Code shutdown_drain(); // explicit foreground-ended operation, before Kokkos finalize
-    Code release(); // startup/idle/shutdown only: allocator frees may synchronize
+    // Startup/idle/shutdown only. DeferredRelease retains backing while Engine1
+    // is busy; retry at idle. Destruction retains it without freeing or waiting.
+    Code release();
 private:
     void *impl_ = nullptr;
     uint64_t generation_ = 0, lease_watermark_ = 0;
@@ -223,7 +246,7 @@ private:
     NativeAuthority authority_;
     Registration registration_{};
     State state_ = State::Cold;
-    std::uint64_t permit_ = 0, publication_generation_ = 0;
+    std::uint64_t permit_ = 0, publication_generation_ = 0, mutation_generation_ = 0;
     bool storage_revoke_pending_ = false;
     bool current(std::uint64_t) const noexcept;
     bool cardinality_current() const noexcept;
