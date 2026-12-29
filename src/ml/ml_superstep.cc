@@ -527,6 +527,7 @@ struct MlSsLiveCtx
     uint64_t                 stat_pre_cool_scans = 0ULL;
     uint64_t                 stat_pre_cool_skips = 0ULL;
     uint64_t                 stat_pre_cool_misses = 0ULL;
+    uint64_t                 stat_prim_rej[6] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL}; /* nocut, inact, bh2, bcut, cosmo, s41 */
     int                      carried_dp_active_global = 0;
     bool                     local_rearr_entered = false;
 
@@ -11142,24 +11143,38 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             (int64_t)std::numeric_limits<int>::max() / 2,
             ((int64_t)ML_SS_MAX_MEMBERS_PER_RANK * (int64_t)std::max(1, NTask) * 4LL) / 5LL);
 
-        /* First check for a true scale-free empty radial gap (at least 2 consecutive empty shells
-         * outside a compact core of >= 64 active particles -> Rung 2/3 & Stage 4.1 clean Mode B!). */
+        /* First check for a TRUE physical vacuum radial gap (ONLY on full-domain steps where EVERY
+         * particle is active so empty shells cannot be masked by inactive coarse-bin halo particles,
+         * requiring >= 4 consecutive empty shells AND next occupied shell radius >= 11 * cum_rmax!).
+         * Continuous cusps (m13z0_adiab, hero_cusp_halo_500k) NEVER falsely trigger has_clean_gap! */
         int gap_shell = -1;
         bool gap_has_collar = false, gap_full_empty = false;
         double cum_rmax = 0.0;
         int cum_tot = 0, cum_gas = 0;
-        for(int s = 0; s < ML_SS_RAD_SHELLS - 3; s++) {
-            cum_tot += sh_tot[s];
-            cum_gas += glob_gas_sh[s];
-            if(glob_sh_rmax[s] > cum_rmax) {cum_rmax = glob_sh_rmax[s];}
-            if(cum_tot < 64) {continue;}
-            const bool nongas_empty = (glob_nongas_sh[s + 1] == 0 && glob_nongas_sh[s + 2] == 0);
-            const bool all_empty    = (sh_tot[s + 1] == 0 && sh_tot[s + 2] == 0);
-            if(nongas_empty && (cum_tot < GlobNumForceUpdate)) {
-                gap_shell      = s;
-                gap_full_empty = all_empty;
-                gap_has_collar = (!all_empty) && (cum_gas > 0) && ((glob_gas_sh[s + 1] + glob_gas_sh[s + 2]) > 0);
-                break;
+        if(GlobNumForceUpdate == All.TotNumPart) {
+            for(int s = 0; s < ML_SS_RAD_SHELLS - 5; s++) {
+                cum_tot += sh_tot[s];
+                cum_gas += glob_gas_sh[s];
+                if(glob_sh_rmax[s] > cum_rmax) {cum_rmax = glob_sh_rmax[s];}
+                if(cum_tot < 64 || !(cum_rmax > 0.0)) {continue;}
+                const bool nongas_empty = (glob_nongas_sh[s + 1] == 0 && glob_nongas_sh[s + 2] == 0 &&
+                                           glob_nongas_sh[s + 3] == 0 && glob_nongas_sh[s + 4] == 0);
+                const bool all_empty    = (sh_tot[s + 1] == 0 && sh_tot[s + 2] == 0 &&
+                                           sh_tot[s + 3] == 0 && sh_tot[s + 4] == 0);
+                if(nongas_empty && (cum_tot < GlobNumForceUpdate)) {
+                    /* Verify true >= 11*R_CUT far-field separation to next occupied non-gas shell */
+                    int next_ng = s + 5;
+                    while(next_ng < ML_SS_RAD_SHELLS && glob_nongas_sh[next_ng] == 0) {next_ng++;}
+                    const double r_next_lo = (next_ng >= ML_SS_RAD_SHELLS)
+                                           ? (100.0 * cum_rmax)
+                                           : exp(log_r_lo + (double)(next_ng - 1) / inv_dlog);
+                    if(r_next_lo >= 11.5 * cum_rmax) {
+                        gap_shell      = s;
+                        gap_full_empty = all_empty;
+                        gap_has_collar = (!all_empty) && (cum_gas > 0) && ((glob_gas_sh[s + 1] + glob_gas_sh[s + 2]) > 0);
+                        break;
+                    }
+                }
             }
         }
 
@@ -11214,13 +11229,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 found_cut    = true;
             }
         }
-        if(!found_cut || !(chosen_r_cut > 0.0) || !std::isfinite(chosen_r_cut)) {return;}
+        if(!found_cut || !(chosen_r_cut > 0.0) || !std::isfinite(chosen_r_cut)) {
+            g_ss_ctx.stat_prim_rej[0]++;
+            return;
+        }
         R_CUT = chosen_r_cut;
 #ifdef BOX_PERIODIC
         {
             const double Lbox[3] = {(double)boxSize_X, (double)boxSize_Y, (double)boxSize_Z};
             for(int d = 0; d < 3; d++) {
-                if(!(Lbox[d] > 4.0 * R_CUT)) {return;}
+                if(!(Lbox[d] > 4.0 * R_CUT)) {g_ss_ctx.stat_prim_rej[0]++; return;}
             }
         }
 #endif
@@ -11353,7 +11371,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         MPI_Allreduce(&loc_n_ext,       &glob_n_ext,       1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         int glob_in_inactive = 0;
         MPI_Allreduce(&loc_in_inactive, &glob_in_inactive, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        if(!(glob_mom[0] > 0.0) || glob_n_in < min_core_n || (has_clean_gap && glob_in_inactive > 0)) {return;}
+        if(!(glob_mom[0] > 0.0) || glob_n_in < min_core_n || (has_clean_gap && glob_in_inactive > 0)) {
+            g_ss_ctx.stat_prim_rej[1]++;
+            return;
+        }
 
         m_core = glob_mom[0];
         g_ss_ctx.open_anchor_n_other = anc_is_bh ? std::max(0, glob_n_in - 1) : glob_n_in;
@@ -11462,7 +11483,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         /* 4. Far-field envelope, aggregate tide, secondary-BH/gas safety, dilation-clock envelope,
          *    & unconditional exterior softening acceleration ceiling (GPU-resident on >8192 GPU runs!). */
         double loc_min_d = 1.0e30, loc_tide = 0.0, loc_m_ext = 0.0, loc_a_ext_sum = 0.0;
-        int loc_any_gas = 0, loc_has_gas_in_fast = 0, loc_bad_soft = 0, loc_bad_dil = 0, loc_heavy_sec_bh = 0;
+        int loc_any_gas = 0, loc_has_gas_in_fast = 0, loc_bad_soft = 0, loc_bad_dil = 0, loc_heavy_bh_cnt = 0;
         if(use_gpu_prim) {
             const Kokkos::DefaultExecutionSpace ex_p{};
             const struct particle_data *kp = P;
@@ -11470,14 +11491,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             const double xc0 = x_com[0], xc1 = x_com[1], xc2 = x_com[2];
             const double r_c = R_CUT, m_c = m_core, G_val = (double)All.G;
             const double c_kern = ss_grav_kernel_peak_ceiling();
-            const int has_anc_bh_i = g_ss_ctx.has_anchor_bh ? 1 : 0;
-            const uint64_t anc_id = g_ss_ctx.anchor_bh_key.id;
-            const uint64_t anc_ch = g_ss_ctx.anchor_bh_key.id_child;
-            const uint64_t anc_gn = g_ss_ctx.anchor_bh_key.id_gen;
             const int collar_i = has_continuous_gas_collar ? 1 : 0;
             Kokkos::parallel_reduce("ml_ss_prim_far_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
                 KOKKOS_LAMBDA(const int i, double &min_d, double &tide, double &m_ex, double &a_ex,
-                                           int &any_g, int &in_g, int &bad_s, int &bad_d, int &hsec_bh) {
+                                           int &any_g, int &in_g, int &bad_s, int &bad_d, int &hbh_cnt) {
                     const double mi = (double)kp[i].Mass;
                     if(kp[i].Type == 0 && mi > 0.0) {any_g = 1;}
                     const double dil_i = timestep_dilation_factor(i, kp);
@@ -11489,13 +11506,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     if(r <= r_c) {
                         if(kp[i].Type == 0 && mi > 0.0) {in_g = 1;}
                         if(fabs(dil_i - 1.0) > 1.0e-12 || !isfinite(dil_i)) {bad_d = 1;}
-                        if(kp[i].Type == 5 && mi >= 0.05 * m_c) {
-                            const bool is_anc = (has_anc_bh_i != 0 &&
-                                                 (uint64_t)kp[i].ID == anc_id &&
-                                                 (uint64_t)kp[i].ID_child_number == anc_ch &&
-                                                 (uint64_t)kp[i].ID_generation == anc_gn);
-                            if(!is_anc) {hsec_bh = 1;}
-                        }
+                        if(kp[i].Type == 5 && mi >= 0.05 * m_c) {hbh_cnt++;}
                     } else {
                         if(!(dil_i > 0.0 && dil_i <= 1.0 + 1.0e-12 && isfinite(dil_i))) {bad_d = 1;}
                         const bool is_col = (collar_i != 0 && kp[i].Type == 0);
@@ -11512,7 +11523,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 Kokkos::Min<double>(loc_min_d), Kokkos::Sum<double>(loc_tide),
                 Kokkos::Sum<double>(loc_m_ext), Kokkos::Sum<double>(loc_a_ext_sum),
                 Kokkos::Max<int>(loc_any_gas), Kokkos::Max<int>(loc_has_gas_in_fast),
-                Kokkos::Max<int>(loc_bad_soft), Kokkos::Max<int>(loc_bad_dil), Kokkos::Max<int>(loc_heavy_sec_bh));
+                Kokkos::Max<int>(loc_bad_soft), Kokkos::Max<int>(loc_bad_dil), Kokkos::Sum<int>(loc_heavy_bh_cnt));
             ex_p.fence("ml_ss_prim_far_gpu");
         } else {
         for(int i = 0; i < NumPart; i++) {
@@ -11527,10 +11538,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_has_gas_in_fast = 1;}
                 /* Core region must run on the undilated zoom clock (dil == 1.0). */
                 if(fabs(dil_i - 1.0) > 1.0e-12 || !std::isfinite(dil_i)) {loc_bad_dil = 1;}
-                if(P[i].Type == 5 && (double)P[i].Mass >= 0.05 * m_core &&
-                   (!g_ss_ctx.has_anchor_bh || make_particle_key(i) != g_ss_ctx.anchor_bh_key)) {
-                    loc_heavy_sec_bh = 1;
-                }
+                if(P[i].Type == 5 && (double)P[i].Mass >= 0.05 * m_core) {loc_heavy_bh_cnt++;}
             } else {
                 /* Exterior particles in USE_TIMESTEP_DILATION_FOR_ZOOMS may have dil_i in (0, 1]. */
                 if(!(dil_i > 0.0 && dil_i <= 1.0 + 1.0e-12 && std::isfinite(dil_i))) {loc_bad_dil = 1;}
@@ -11552,7 +11560,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
         }
         double glob_m_ext = 0.0, glob_a_ext_sum = 0.0;
-        int glob_any_gas = 0, glob_has_gas_in_fast = 0, glob_bad_soft = 0, glob_bad_dil = 0, glob_heavy_sec_bh = 0;
+        int glob_any_gas = 0, glob_has_gas_in_fast = 0, glob_bad_soft = 0, glob_bad_dil = 0, glob_heavy_bh_cnt = 0;
         MPI_Allreduce(&loc_min_d,        &min_d_ext,        1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_tide,         &a_tide_tot,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_m_ext,        &glob_m_ext,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -11561,9 +11569,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         MPI_Allreduce(&loc_has_gas_in_fast, &glob_has_gas_in_fast, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_bad_soft,     &glob_bad_soft,    1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_bad_dil,      &glob_bad_dil,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_heavy_sec_bh, &glob_heavy_sec_bh,1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
-        /* Veto cleanly if a comparable secondary massive BH sits inside the core (breaks single-center potential). */
-        if(glob_heavy_sec_bh) {g_ss_ctx.stat_ood_vetoes++; return;}
+        MPI_Allreduce(&loc_heavy_bh_cnt, &glob_heavy_bh_cnt,1, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
+        /* Only veto when >= 2 comparable massive BHs occupy the core (true binary SMBH breaks single-center potential). */
+        if(glob_heavy_bh_cnt >= 2) {g_ss_ctx.stat_ood_vetoes++; g_ss_ctx.stat_prim_rej[2]++; return;}
 
         /* Unconditional exterior acceleration ceiling via exact triangle-inequality sum over
          * exterior softened forces (sum_j 4*G*m_j/h_j^2, C_kern=4.0) plus core monopole outside R_cut. */
@@ -11672,7 +11680,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         s41_cfg.any_wakeup        = (glob_any_wakeup != 0);
         ml_ss_mp::Stage41ConfigFlags s41_coll = s41_cfg;
         s41_coll.any_wakeup = false;
-        if(!ml_ss_mp::stage41_collisionless_allowed(s41_coll)) {return;}
+        if(!ml_ss_mp::stage41_collisionless_allowed(s41_coll)) {g_ss_ctx.stat_prim_rej[5]++; return;}
         const bool gas_stage41_ok = (glob_has_gas_in == 0) || ml_ss_mp::stage41_admission_allowed(s41_cfg);
         g_ss_ctx.has_gas_core      = glob_has_gas_in;
         g_ss_ctx.open_h_core_max   = glob_h_core_max;
@@ -11691,7 +11699,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         allow_sync_modea_gas_elig =
             has_clean_gap && !has_continuous_gas_collar && far_field_ok &&
             gas_stage41_ok && (glob_bad_soft == 0) && (glob_bad_dil == 0);
-        if(glob_has_gas_in && !gas_stage41_ok) {return;}
+        if(glob_has_gas_in && !gas_stage41_ok) {g_ss_ctx.stat_prim_rej[5]++; return;}
     }
 
     if(glob_n_in <= 0 || glob_min_in_bin >= TIMEBINS - 1) {return;}
@@ -11777,6 +11785,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         if(snap_in_run && prim_just_closed) {
             g_ss_ctx.primary_just_closed = 1;
         }
+        g_ss_ctx.stat_prim_rej[3]++;
         return;
     }
 
@@ -11790,6 +11799,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         if(!g_ss_ctx.open_cosmo.init_comoving(
                 (double)All.Time, dln_a_win, dt_dr_w, dt_gk_w,
                 [](double a_ev) -> double { return (double)hubble_function(a_ev); })) {
+            g_ss_ctx.stat_prim_rej[4]++;
             return;
         }
         dt_phys = g_ss_ctx.open_cosmo.dt_phys;
@@ -17359,7 +17369,8 @@ void ml_superstep_finalize(void)
                    "promoted_parts=%llu max_jump_bins=%d baro_rms=%.4f disk_kz=%.4f vert_slab=%d q_cool=%.6e q_cool_rec=%.6e q_cool_nat=%.6e e_work=%.6e "
                    "metal_harv=%llu pe_harv=%llu pe_dp=%.3e pe_dE=%.3e rad_harv=%llu ev_bypass=%llu ev_int=%llu wk_int=%llu ti_veto=%llu "
                    "train_maxrank_ms=%.2f propose_maxrank_ms=%.2f prim_nn_wins=%llu prim_wu_wins=%llu "
-                   "gate_closed=%llu gate_open=%llu pre_cool_scans=%llu pre_cool_skips=%llu pre_layout=%llu bg_queries=%lld\n",
+                   "gate_closed=%llu gate_open=%llu pre_cool_scans=%llu pre_cool_skips=%llu pre_layout=%llu bg_queries=%lld "
+                   "prim_rej(nocut=%llu inact=%llu bh2=%llu bcut=%llu cosmo=%llu s41=%llu)\n",
                    g_ss_ctx.mode, g_ss_ctx.pot_kind,
                    (unsigned long long)g_ss_ctx.stat_windows,
                    (unsigned long long)g_ss_ctx.stat_modeb_windows,
@@ -17387,7 +17398,13 @@ void ml_superstep_finalize(void)
                    (unsigned long long)g_ss_ctx.stat_pre_cool_scans,
                    (unsigned long long)g_ss_ctx.stat_pre_cool_skips,
                    (unsigned long long)g_ss_ctx.stat_pre_layout_calls,
-                   ml_engine_bg_stream_query_count());
+                   ml_engine_bg_stream_query_count(),
+                   (unsigned long long)g_ss_ctx.stat_prim_rej[0],
+                   (unsigned long long)g_ss_ctx.stat_prim_rej[1],
+                   (unsigned long long)g_ss_ctx.stat_prim_rej[2],
+                   (unsigned long long)g_ss_ctx.stat_prim_rej[3],
+                   (unsigned long long)g_ss_ctx.stat_prim_rej[4],
+                   (unsigned long long)g_ss_ctx.stat_prim_rej[5]);
             unsigned long long cf_win = 0, cf_com = 0, cf_rej = 0, cf_evb = 0, cf_evi = 0;
             int cf_max_j = 0;
             for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {
