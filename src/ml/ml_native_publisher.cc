@@ -404,7 +404,7 @@ Code Publisher::poll(Status &out)
             impl->revoke_completed = !impl->last.fault;
             if(impl->last.fault) {impl->fail_aggregate();}
         } else if(impl->last.operation == Operation::Permute) {
-            impl->map_failed = impl->last.fault != 0;
+            impl->map_failed = impl->map_failed || impl->last.fault != 0; // durable source closure survives queued completion
             impl->permutation_completed = !impl->last.fault;
             // A staged map follows this publisher's revoke on the same queue.
             impl->revoke_completed = !impl->last.fault;
@@ -473,6 +473,12 @@ Code Publisher::begin_mutation()
     if(impl->poisoned) {return Code::IntegrityFault;}
     impl->mutation_requested = true;
     impl->closing = true; // existing lease remains usable for native recovery
+    if(impl->inflight && impl->last.operation == Operation::ReleaseLease) {
+        // The native foreground drain may have completed this release before
+        // its consumer observed host status. One query clears that bookkeeping.
+        Status status{}; const auto released = poll(status);
+        if(released != Code::Ready && released != Code::Pending) {return released;}
+    }
     if(impl->aggregate_open) {return Code::Busy;}
     if(impl->lease) {return Code::Busy;}
     if(impl->inflight) {
@@ -504,9 +510,10 @@ Code Publisher::begin_host_permutation(ml_state::DeviceExecutionRef reference, s
     impl->mutation_requested = true;
     impl->closing = true;
     if(impl->aggregate_open) {return Code::Busy;}
-    if(impl->lease || (impl->inflight && impl->last.operation != Operation::Revoke)) {return Code::Busy;}
     if(impl->map_failed) {return Code::Invalid;}
     if(!impl->binding_valid || impl->permutation_pending) {return Code::NeedsPreparation;}
+    // begin_mutation observes a completed ReleaseLease once before checking
+    // lease/inflight state, including release progress observed by consumers.
     const auto begun = begin_mutation();
     if(begun != Code::Ready && begun != Code::Pending) {return begun;}
     impl->aggregate_open = true; impl->aggregate_failed = false;
@@ -678,6 +685,19 @@ Code Publisher::accept_storage_preserving_rows()
     return Code::Ready;
 }
 
+Code Publisher::close_source() noexcept
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::Ready;}
+    impl->closing = true; impl->mutation_requested = true; impl->published = false;
+    impl->binding_valid = false; impl->map_failed = true;
+    impl->aggregate_open = false; impl->aggregate_failed = true;
+    // Never overwrite/free pinned buffers or alter own inflight/lease state.
+    // Queued Publish completion keeps closing via mutation_requested; map_failed
+    // prevents all later publication. Existing raw readers require native drain.
+    return impl->poisoned ? Code::IntegrityFault : Code::Ready;
+}
+
 Memory Publisher::memory() const noexcept
 {const auto *impl = static_cast<const Impl *>(impl_); return impl ? impl->bytes : Memory{};}
 const ml_owner::Table *Publisher::owners() const noexcept
@@ -714,6 +734,195 @@ Code Publisher::shutdown_drain()
 }
 Publisher::~Publisher()
 {if(release() == Code::Busy) {lifetime_fault("REVIEWED_HARD_MID_PROTOCOL: native publisher destroyed while a native reader or event remains live");}}
+
+NativeObserver::NativeObserver(Publisher &p, const ml_state::DeviceExecutionRef &e, NativeAuthority a) noexcept
+    : publisher_(&p), execution_(e), authority_(a) {}
+bool NativeObserver::current(std::uint64_t ticket) const noexcept
+{return ticket && authority_.permit_current && authority_.permit_current(authority_.context,ticket);}
+bool NativeObserver::cardinality_current() const noexcept
+{
+    Storage actual{};
+    return registration_.read && registration_.read(registration_.context,actual) &&
+        actual.owned == publisher_->memory().owners;
+}
+Code NativeObserver::fault() noexcept
+{publisher_->close_source(); state_ = State::Fault; return Code::IntegrityFault;}
+Code NativeObserver::reject_change(Code reason) noexcept
+{
+    if(publisher_->owners()) {publisher_->close_source(); state_ = State::Fault;}
+    return reason;
+}
+Code NativeObserver::settle_before_begin()
+{
+    if(state_ == State::Publish || state_ == State::Map || state_ == State::StorageAwait || state_ == State::PhaseAwait) {
+        const auto code = poll();
+        if(code != Code::Ready && code != Code::Stale) {return reject_change(code);}
+    }
+    return Code::Ready;
+}
+Code NativeObserver::reconcile() noexcept
+{
+    // Missing native attachment receipt, not OOD/config rejection. Retain Table
+    // and issuer facts. Only a future accepted native attachment operation can
+    // reconcile this state; release/remint is NOT a repair protocol.
+    publisher_->close_source(); state_ = State::Reconcile; return Code::NeedsPreparation;
+}
+Code NativeObserver::bootstrap(std::uint64_t ticket, const Registration &registration,
+                               const ml_owner::Scope &scope, std::size_t capacity)
+{
+    if(state_ != State::Cold || publisher_->owners()) {return Code::Busy;}
+    if(!current(ticket) || !authority_.owned_rows_initialized ||
+       !authority_.owned_rows_initialized(authority_.context,ticket)) {return Code::NeedsPreparation;}
+    const auto code = publisher_->reserve(execution_,registration,scope,capacity);
+    if(code != Code::Ready) {
+        if(code == Code::IntegrityFault) {state_ = State::Fault;}
+        return code;
+    }
+    registration_ = registration; permit_ = ticket; state_ = State::Changed;
+    return Code::Ready;
+}
+Code NativeObserver::storage_begin(std::uint64_t ticket)
+{
+    if(state_ == State::Reconcile) {return Code::NeedsPreparation;}
+    const auto settled = settle_before_begin(); if(settled != Code::Ready) {return settled;}
+    if(state_ != State::Cold && state_ != State::Idle && state_ != State::Changed) {return reject_change(Code::Busy);}
+    if(state_ == State::Cold && publisher_->owners()) {return reject_change(Code::Busy);}
+    if(!current(ticket) || !authority_.record_change) {return reject_change(Code::NeedsPreparation);}
+    if(state_ == State::Cold) {permit_ = ticket; state_ = State::ColdStorage; return Code::Ready;}
+    if(!cardinality_current()) {return reconcile();}
+    const auto code = publisher_->begin_mutation();
+    if(code == Code::Busy) {return fault();} // contradicts actual recovered/no-lease permit
+    if(code != Code::Ready && code != Code::Pending) {return reject_change(code);}
+    permit_ = ticket; storage_revoke_pending_ = code == Code::Pending; state_ = State::Storage;
+    return code;
+}
+Code NativeObserver::accept_storage()
+{
+    if(storage_revoke_pending_) {
+        Status status{}; const auto code = publisher_->poll(status); // ONE query, no wait
+        if(code == Code::Pending) {state_ = State::StorageAwait; return code;}
+        if(code != Code::Ready || status.operation != Operation::Revoke || !status.complete || status.fault) {return fault();}
+        storage_revoke_pending_ = false;
+    }
+    if(!cardinality_current()) {return reconcile();}
+    const auto code = publisher_->accept_storage_preserving_rows();
+    if(code != Code::Ready) {return fault();}
+    state_ = State::Changed; return Code::Ready;
+}
+Code NativeObserver::storage_end(bool success)
+{
+    if(state_ != State::Storage && state_ != State::ColdStorage) {return reject_change(Code::Invalid);}
+    const bool cold = state_ == State::ColdStorage;
+    if(cold && publisher_->owners()) {return fault();}
+    if(!current(permit_) || !authority_.record_change(authority_.context,permit_,NativeChange::Storage,success)) {return fault();}
+    if(!success) {return fault();}
+    if(cold) {state_ = State::Cold; return Code::Ready;}
+    return accept_storage(); // current native resize already ran its existing fence
+}
+Code NativeObserver::phase_begin(std::uint64_t ticket)
+{
+    if(state_ == State::Reconcile) {return Code::NeedsPreparation;}
+    const auto settled = settle_before_begin(); if(settled != Code::Ready) {return settled;}
+    if(state_ != State::Idle && state_ != State::Changed) {return reject_change(Code::Busy);}
+    if(!current(ticket)) {return reject_change(Code::NeedsPreparation);}
+    if(!cardinality_current()) {return reconcile();}
+    const auto code = publisher_->begin_mutation();
+    if(code == Code::Busy) {return fault();}
+    if(code != Code::Ready && code != Code::Pending) {return reject_change(code);}
+    permit_ = ticket; state_ = code == Code::Pending ? State::PhaseAwait : State::PhaseWrite;
+    return code;
+}
+Code NativeObserver::phase_end(std::uint64_t ticket)
+{
+    if(state_ != State::PhaseWrite) {return reject_change(Code::Invalid);}
+    if(!current(ticket)) {return reject_change(Code::NeedsPreparation);}
+    if(!cardinality_current()) {return reconcile();}
+    permit_ = ticket; state_ = State::Changed; return Code::Ready;
+}
+Code NativeObserver::peano_begin(std::uint64_t ticket, std::size_t expected_blocks)
+{
+    if(state_ == State::Reconcile) {return Code::NeedsPreparation;}
+    const auto settled = settle_before_begin(); if(settled != Code::Ready) {return settled;}
+    if(state_ != State::Cold && state_ != State::Idle && state_ != State::Changed) {return reject_change(Code::Busy);}
+    if(!expected_blocks || !current(ticket) || !authority_.record_change) {return reject_change(Code::NeedsPreparation);}
+    if(state_ == State::Cold) {
+        if(publisher_->owners()) {return reject_change(Code::Busy);}
+        permit_ = ticket; state_ = State::ColdPeano; return Code::Ready;
+    }
+    if(!cardinality_current()) {return reconcile();}
+    const auto code = publisher_->begin_host_permutation(execution_,expected_blocks);
+    if(code == Code::Busy) {return fault();}
+    if(code != Code::Ready && code != Code::Pending) {return reject_change(code);}
+    permit_ = ticket; state_ = State::Peano; return Code::Ready;
+}
+Code NativeObserver::peano_block(const void *mp, std::size_t stride, std::size_t offset,
+                                std::size_t first, std::size_t count)
+{
+    if(!current(permit_)) {return fault();}
+    if(state_ == State::ColdPeano) {return publisher_->owners() ? fault() : Code::Ready;}
+    if(state_ != State::Peano) {return reject_change(Code::Invalid);}
+    if(!count) {
+        const auto code = publisher_->stage_host_permutation({nullptr,0,sizeof(int),0,first,0,Index::SignedInt,MapSpace::Host});
+        return code == Code::Ready ? code : fault();
+    }
+    if(!mp || stride < sizeof(int) || offset > stride-sizeof(int) ||
+       count > std::numeric_limits<std::size_t>::max()/stride) {return fault();}
+    const auto code = publisher_->stage_host_permutation({mp,count*stride,stride,offset,first,count,Index::SignedInt,MapSpace::Host});
+    return code == Code::Ready ? code : fault();
+}
+Code NativeObserver::peano_end(bool success)
+{
+    if(state_ != State::Peano && state_ != State::ColdPeano) {return reject_change(Code::Invalid);}
+    const bool cold = state_ == State::ColdPeano;
+    if(cold && publisher_->owners()) {return fault();}
+    if(!current(permit_) || !authority_.record_change(authority_.context,permit_,NativeChange::Layout,success)) {return fault();}
+    if(!success) {return fault();}
+    if(cold) {state_ = State::Cold; return Code::Ready;}
+    if(!cardinality_current()) {return reconcile();}
+    const auto code = publisher_->seal_host_permutation();
+    if(code != Code::Pending) {return fault();}
+    state_ = State::Map; return code;
+}
+Code NativeObserver::poll()
+{
+    if(state_ == State::Reconcile) {return Code::NeedsPreparation;}
+    if(state_ == State::StorageAwait) {return current(permit_) ? accept_storage() : fault();}
+    if(state_ == State::PhaseAwait) {
+        Status status{}; const auto code = publisher_->poll(status);
+        if(code == Code::Pending) {return code;}
+        if(code != Code::Ready || status.operation != Operation::Revoke || !status.complete || status.fault || !current(permit_)) {return fault();}
+        state_ = State::PhaseWrite; return Code::Ready;
+    }
+    if(state_ != State::Map && state_ != State::Publish) {return Code::Invalid;}
+    Status status{}; const auto code = publisher_->poll(status);
+    if(code == Code::Pending) {return code;}
+    if(state_ == State::Publish && code == Code::Stale) {state_ = State::Idle; return code;}
+    if(code != Code::Ready) {return fault();}
+    const bool publication_seen = state_ == State::Publish &&
+        ((status.operation == Operation::Publish && status.generation == publication_generation_) ||
+         (status.operation == Operation::ReleaseLease && status.generation > publication_generation_));
+    if((state_ == State::Map ? status.operation != Operation::Permute : !publication_seen) ||
+       !status.complete || status.fault) {return fault();}
+    if(state_ == State::Map) {
+        if(!current(permit_)) {return fault();}
+        if(!cardinality_current()) {return reconcile();}
+        if(publisher_->accept_permutation() != Code::Ready) {return fault();}
+        state_ = State::Changed;
+    } else {state_ = State::Idle;} // completed Publish does not consume an old quiescence permit
+    return Code::Ready;
+}
+Code NativeObserver::publish_readable(std::uint64_t ticket)
+{
+    if(state_ == State::Reconcile) {return Code::NeedsPreparation;}
+    if(state_ != State::Changed && state_ != State::Idle) {return Code::Busy;}
+    if(!current(ticket)) {return Code::NeedsPreparation;}
+    if(!cardinality_current()) {return reconcile();}
+    const auto code = publisher_->publish();
+    if(code == Code::Pending) {
+        permit_ = ticket; publication_generation_ = publisher_->issued_generation(); state_ = State::Publish;
+    }
+    return code; // actual native source supplies the completed phase, never this adapter
+}
 
 } // namespace ml_native
 #endif

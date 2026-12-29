@@ -115,9 +115,16 @@ public:
     // Closes admission persistently; existing leases remain valid for recovery.
     // Busy requires retrying begin_mutation after recovery/other queued work;
     // poll of that other operation does not grant native mutation permission.
-    // Pending means a genuine revoke is queued; poll it before native writes.
+    // Pending queues genuine revoke; generic callers observe it before writes.
+    // Current native resize orders it at its existing foreground fence before
+    // P/Cell migration; NativeObserver observes that completion at storage_end.
     // Ready means revocation already completed at this quiescent boundary.
     Code begin_mutation();
+    // Sticky host-side admission/source closure after a protocol failure. No
+    // queue/free/wait; retain live events/leases for native recovery/shutdown.
+    Code close_source() noexcept;
+    // Monotonic queue identity; observation of completion still requires poll.
+    uint64_t issued_generation() const noexcept {return generation_;}
     Code permute(Permutation); // gather + validate bijection + all-or-zero marker commit
     // Trusted native entry at an ALREADY recovered/quiescent default-foreground
     // boundary. No current lease may remain. Ready/Pending means admission is
@@ -159,6 +166,72 @@ private:
     Code enqueue_permutation(Permutation, bool staged);
     bool read_lease(const Lease &, ml_state::DeviceNativeView &) const noexcept;
     friend class Lease;
+};
+
+enum class NativeChange : std::uint8_t { Storage, Layout };
+struct NativeAuthority {
+    void *context = nullptr;
+    // Native owner verifies actual admission/retained mutation-window authority,
+    // covered foreground readers and exact execution instance at this call.
+    // A begin boundary's existing default-foreground drain also covers queued
+    // reader-release metadata; the observer may retire it with one query.
+    // Publication may take a fresh permit; completion never reuses an old
+    // point-in-time quiescence attestation.
+    bool (*permit_current)(void *, std::uint64_t) noexcept = nullptr;
+    // Additional startup authority: actual IC/native-restart owned rows are
+    // initialized and this new ownership scope may mint tokens exactly once.
+    bool (*owned_rows_initialized)(void *, std::uint64_t) noexcept = nullptr;
+    // Native owner records actual live bases/capacities and advances only its
+    // corresponding native generation. NEVER marks a readable GPU phase here.
+    // False native_success records partial native failure without accepting it.
+    bool (*record_change)(void *, std::uint64_t, NativeChange, bool native_success) noexcept = nullptr;
+};
+// Order-preserving allocation/resize, bijective reordering and readable-phase
+// adapter only. An ownership exchange may replace every owner at equal count:
+// cardinality checks do NOT authenticate it. Native domain/creation/restart
+// wiring requires the actual attachment receipts before this source can serve
+// that lifecycle; no release/remint repair or production caller is installed.
+class NativeObserver {
+public:
+    // All referenced objects and authority context outlive this adapter and
+    // Publisher consumers. Descriptor and Registration are copied by value;
+    // their underlying Exec and runtime contexts remain caller-owned/live.
+    NativeObserver(Publisher &, const ml_state::DeviceExecutionRef &, NativeAuthority) noexcept;
+    NativeObserver(const NativeObserver &) = delete;
+    NativeObserver &operator=(const NativeObserver &) = delete;
+    Code bootstrap(std::uint64_t permit, const Registration &, const ml_owner::Scope &, std::size_t capacity);
+    // Pending permits entry ONLY into current synchronous native resize whose
+    // existing default-foreground fence precedes actual P/Cell migration. It
+    // never authorizes arbitrary writes/free behind an unobserved revoke.
+    Code storage_begin(std::uint64_t permit);
+    Code storage_end(bool native_success);
+    // Normal phase producer: NO native updates until Ready, or Pending then
+    // poll Ready at the existing progress/drain boundary. No spin/fence here.
+    Code phase_begin(std::uint64_t permit);
+    Code phase_end(std::uint64_t fresh_boundary_permit);
+    Code peano_begin(std::uint64_t permit, std::size_t expected_blocks);
+    Code peano_block(const void *mp, std::size_t stride, std::size_t index_offset,
+                     std::size_t first, std::size_t count);
+    Code peano_end(bool native_success); // one aggregate; no poll between blocks
+    Code poll(); // nonblocking; at existing native completion boundaries only
+    Code publish_readable(std::uint64_t permit); // source supplies actual completed phase
+private:
+    enum class State : std::uint8_t { Cold, ColdStorage, ColdPeano, Idle, Changed,
+        Storage, StorageAwait, PhaseAwait, PhaseWrite, Peano, Map, Publish, Reconcile, Fault };
+    Publisher *publisher_;
+    ml_state::DeviceExecutionRef execution_{};
+    NativeAuthority authority_;
+    Registration registration_{};
+    State state_ = State::Cold;
+    std::uint64_t permit_ = 0, publication_generation_ = 0;
+    bool storage_revoke_pending_ = false;
+    bool current(std::uint64_t) const noexcept;
+    bool cardinality_current() const noexcept;
+    Code accept_storage();
+    Code reconcile() noexcept;
+    Code fault() noexcept;
+    Code reject_change(Code) noexcept;
+    Code settle_before_begin();
 };
 
 } // namespace ml_native
