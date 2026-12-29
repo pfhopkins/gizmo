@@ -29,9 +29,7 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
 #include "../ml/ml_op_cooling.h"
-#ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_pm_predictor.h"
-#endif
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"

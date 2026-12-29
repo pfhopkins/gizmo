@@ -1600,11 +1600,6 @@ int split_particle_i(int i, int n_particles_split, double r_near)
                 P[j].tidal_PM_Anchor[q] = P[i].tidal_PM_Anchor[q];
                 P[j].tidal_PM_Rate[q]   = P[i].tidal_PM_Rate[q];
             }
-            const double dta_x = (double)P[i].tidal_PM_Anchor[0]*dx + (double)P[i].tidal_PM_Anchor[3]*dy + (double)P[i].tidal_PM_Anchor[4]*dz;
-            const double dta_y = (double)P[i].tidal_PM_Anchor[3]*dx + (double)P[i].tidal_PM_Anchor[1]*dy + (double)P[i].tidal_PM_Anchor[5]*dz;
-            const double dta_z = (double)P[i].tidal_PM_Anchor[4]*dx + (double)P[i].tidal_PM_Anchor[5]*dy + (double)P[i].tidal_PM_Anchor[2]*dz;
-            P[i].GravPM_Anchor[0] += (float)dta_x; P[i].GravPM_Anchor[1] += (float)dta_y; P[i].GravPM_Anchor[2] += (float)dta_z;
-            P[j].GravPM_Anchor[0] -= (float)dta_x; P[j].GravPM_Anchor[1] -= (float)dta_y; P[j].GravPM_Anchor[2] -= (float)dta_z;
 #endif
             ml_pm_note_split_inherited(2);
         } else {

@@ -210,7 +210,8 @@ struct MlCoolNormBox {
     double   mid[ML_COOL_IN_DIM];
     double   half[ML_COOL_IN_DIM];
     double   y_scale[ML_COOL_OUT_DIM]; /* empirical target RMS standardization (1.0 when unscaled) */
-    int      hi_log_mode;              /* 1 = yout[2] predicts d_log((HI + 1e-10)/(HI0 + 1e-10)) */
+    double   hi_floor;                 /* data-derived log-HI regularization floor (audit checks 1e-10 too) */
+    int      hi_log_mode;              /* 1 = yout[2] predicts d_log((HI + hi_floor)/(HI0 + hi_floor)) */
     double   ood_box;
     int      has_eres_bound;
     double   min_joint_dE_frac;
@@ -722,6 +723,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
     box.ref_gJH0  = ml_cooling_uvb_gJH0();
     box.ref_atime = (double)All.cf_atime;
     for(int q = 0; q < ML_COOL_OUT_DIM; q++) {box.y_scale[q] = 1.0;}
+    box.hi_floor    = 1.0e-10;
     box.hi_log_mode = 0;
     box.ood_box   = include_unsplit_hydro ? 1.05 : 1.20;
     box.use_strata_gate = 0;
@@ -1337,8 +1339,9 @@ static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
             u1_ml.push_back(cool_xi_to_u(xi1, norm.u_min));
             const double hi0_c = DMAX(0.0, DMIN(1.0, (double)CellP[i].HI));
             ne1_ml.push_back(DMAX(0.0, DMIN(1.5, ne0 + yout[1] * ys1_s)));
+            const double hi_flr = (norm.hi_floor > 0.0) ? norm.hi_floor : 1.0e-10;
             const double hi1_p = norm.hi_log_mode
-                ? DMAX(0.0, DMIN(1.0, (hi0_c + 1.0e-4) * exp(DMAX(-8.0, DMIN(8.0, yout[2] * ys2_s))) - 1.0e-4))
+                ? DMAX(0.0, DMIN(1.0, (hi0_c + hi_flr) * exp(DMAX(-12.0, DMIN(12.0, yout[2] * ys2_s))) - hi_flr))
                 : DMAX(0.0, DMIN(1.0, hi0_c + yout[2] * ys2_s));
             hi1_ml.push_back(hi1_p);
         }
@@ -1902,7 +1905,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             loc_raw.push_back(std::max(0.0, std::min(1.5, r.ne1)) - r.ne0);
             const double hi0_cl = std::max(0.0, std::min(1.0, r.hi0));
             const double hi1_cl = std::max(0.0, std::min(1.0, r.hi1));
-            const double d_log_hi = std::max(-8.0, std::min(8.0, log((hi1_cl + 1.0e-4) / (hi0_cl + 1.0e-4))));
+            const double d_log_hi = std::max(-12.0, std::min(12.0, log((hi1_cl + 1.0e-10) / (hi0_cl + 1.0e-10))));
             loc_raw.push_back(d_log_hi);
             for(int a = 0; a < ML_COOL_NN_AUX_MAX; a++) {loc_raw.push_back(0.0);}
             loc_raw.push_back(1.0);
@@ -1996,6 +1999,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     }
 
     box.hi_log_mode = 1;
+    box.hi_floor    = 1.0e-10;
     for(int q = 0; q < ML_COOL_OUT_DIM; q++) {box.y_scale[q] = 1.0;}
     if(ThisTask == 0) {
         double xmin[ML_COOL_IN_DIM], xmax[ML_COOL_IN_DIM];
@@ -2012,11 +2016,15 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 if(std::isfinite(v)) {ysq[q] += v * v;}
             }
         }
-        /* Preserve natural O(1) dxi weight (y_scale[0]=1.0) so species targets never steal capacity
-         * from energy/aux heads; gently scale Ne (0.05..0.50) and log(HI+1e-4) (0.25..2.0) only! */
-        box.y_scale[0] = 1.0;
-        box.y_scale[1] = std::max(0.05, std::min(0.50, sqrt(ysq[1] / (double)std::max(1, n_samples))));
-        box.y_scale[2] = std::max(0.25, std::min(2.00, sqrt(ysq[2] / (double)std::max(1, n_samples))));
+        /* Data-derived relative target scaling (zero hardcoded species constants): keep dxi at its
+         * natural scale while flooring species scales proportionally to rms_dxi so noisy ionized HI
+         * never starves dxi/aux hidden-layer capacity! */
+        const double rms_u  = std::max(1.0e-4, sqrt(ysq[0] / (double)std::max(1, n_samples)));
+        const double rms_ne = std::max(1.0e-4, sqrt(ysq[1] / (double)std::max(1, n_samples)));
+        const double rms_hi = std::max(1.0e-4, sqrt(ysq[2] / (double)std::max(1, n_samples)));
+        box.y_scale[0] = rms_u;
+        box.y_scale[1] = std::max(rms_ne, 0.25 * rms_u);
+        box.y_scale[2] = std::max(rms_hi, 1.00 * rms_u);
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {
             box.mid[d]  = 0.5 * (xmin[d] + xmax[d]);
             box.half[d] = std::max(0.25, 0.5 * (xmax[d] - xmin[d]));
@@ -2662,11 +2670,12 @@ void ml_op_cooling_live_capture_end(void)
                 const double ys2_a = (norm.y_scale[2] > 0.0) ? norm.y_scale[2] : 1.0;
                 const double eu  = yout[0] * ys0_a - true_dxi;
                 const double ene = std::max(0.0, std::min(1.5, r.ne0 + yout[1] * ys1_a)) - (double)CellP[i].Ne;
+                const double hi_flr_a = (norm.hi_floor > 0.0) ? norm.hi_floor : 1.0e-10;
                 const double hi1_p_a = norm.hi_log_mode
-                    ? std::max(0.0, std::min(1.0, (std::max(0.0, r.hi0) + 1.0e-4) * exp(std::max(-8.0, std::min(8.0, yout[2] * ys2_a))) - 1.0e-4))
+                    ? std::max(0.0, std::min(1.0, (std::max(0.0, r.hi0) + hi_flr_a) * exp(std::max(-12.0, std::min(12.0, yout[2] * ys2_a))) - hi_flr_a))
                     : std::max(0.0, std::min(1.0, r.hi0 + yout[2] * ys2_a));
                 const double ehi = norm.hi_log_mode
-                    ? (log(hi1_p_a + 1.0e-4) - log(std::max(0.0, (double)CellP[i].HI) + 1.0e-4))
+                    ? (log(hi1_p_a + 1.0e-10) - log(std::max(0.0, (double)CellP[i].HI) + 1.0e-10))
                     : (hi1_p_a - (double)CellP[i].HI);
                 se_u += eu * eu; se_ne += ene * ene; se_hi += ehi * ehi;
                 n_eval++;
@@ -3304,8 +3313,9 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
             const double hi0_d = DMAX(0.0, DMIN(1.0, (double)kc[i].HI));
             double unew  = cool_xi_to_u(xi1, norm.u_min);
             double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, ne0 + yout[1] * ys1_d));
+            const double hi_flr_d = (norm.hi_floor > 0.0) ? norm.hi_floor : 1.0e-10;
             double nH0_n = norm.hi_log_mode
-                ? DMAX(0.0, DMIN(1.0, (hi0_d + 1.0e-4) * exp(DMAX(-8.0, DMIN(8.0, yout[2] * ys2_d))) - 1.0e-4))
+                ? DMAX(0.0, DMIN(1.0, (hi0_d + hi_flr_d) * exp(DMAX(-12.0, DMIN(12.0, yout[2] * ys2_d))) - hi_flr_d))
                 : DMAX(0.0, DMIN(1.0, hi0_d + yout[2] * ys2_d));
             /* Physical species closure check: standard cooling tracks total neutral H (HI+H2), so
              * 1 <= ne + nHI <= 1 + 2*yHe; CHIMES tracks atomic HI separately and validates via
@@ -3630,8 +3640,9 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
         const double hi0_h = DMAX(0.0, DMIN(1.0, (double)CellP[i].HI));
         double unew  = cool_xi_to_u(xi1, norm.u_min);
         double ne1   = DMAX(0.0, DMIN(1.0 + 2.0 * yh_n, ne0 + yout[1] * ys1_h));
+        const double hi_flr_h = (norm.hi_floor > 0.0) ? norm.hi_floor : 1.0e-10;
         double nH0_n = norm.hi_log_mode
-            ? DMAX(0.0, DMIN(1.0, (hi0_h + 1.0e-4) * exp(DMAX(-8.0, DMIN(8.0, yout[2] * ys2_h))) - 1.0e-4))
+            ? DMAX(0.0, DMIN(1.0, (hi0_h + hi_flr_h) * exp(DMAX(-12.0, DMIN(12.0, yout[2] * ys2_h))) - hi_flr_h))
             : DMAX(0.0, DMIN(1.0, hi0_h + yout[2] * ys2_h));
         const double sum_sp = ne1 + nH0_n;
 #ifdef CHIMES

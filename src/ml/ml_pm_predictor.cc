@@ -32,7 +32,13 @@ int g_ml_pm_mode_param = 0;
 
 void ml_pm_set_mode(int mode)
 {
-    if(mode < 0 || mode > 4) {mode = 0;}
+    if(mode < 0 || mode > 4) {
+        if(ThisTask == 0) {
+            printf("WARNING: invalid MLPmMode=%d (expected 0..4); clamping to 0 (Native PM gravity).\n", mode);
+            fflush(stdout);
+        }
+        mode = 0;
+    }
     g_ml_pm_mode_param = mode;
 }
 
@@ -147,12 +153,14 @@ struct PmCtx {
     double        cert_y_scale[ML_PM_OUT_DIM] = {};
     std::vector<double> cert_params;
 
-    /* Live window tracking */
+/* Live window tracking */
     int           live_k             = 0; /* 0..cert_k_pm-1 skips since anchor */
     int           live_wins_at_k     = 0;
+    int           climb_backoff      = 1; /* exponential backoff (in passing windows) after failed K climb */
 
     /* Full-window interior shadow certification state (immutable frozen snapshot) */
     bool          sh_active          = false;
+    bool          sh_is_climb        = false;
     int           sh_target_k        = 2;
     int           sh_k               = 0;
     bool          sh_all_pass        = true;
@@ -173,14 +181,11 @@ struct PmCtx {
     double        audit_sig_phi_eff  = 1.0;
     double        audit_sig_t_eff    = 1.0;
 
-    /* Training reservoir (Rank-local until collective submit) */
+    /* Rolling training reservoir (unlimited retrains over run lifetime, gated only on !busy) */
     std::vector<double> train_rows;
     int                 train_n_rows = 0;
     long long           train_sub    = 0;
-    double              pub_y_scale[ML_PM_OUT_DIM] = {};
-    uint64_t            pub_y_scale_gen = 0ULL;
-    double              pending_y_scale[ML_PM_OUT_DIM] = {};
-    uint64_t            pending_job_id = 0ULL;
+    double              last_sub_y_scale[ML_PM_OUT_DIM] = {};
 
     /* Reusable GPU buffers (never shrunk mid-run -> zero churn) */
     PmPredRec    *d_pred             = nullptr;
@@ -552,12 +557,14 @@ static void pm_reset_all_anchors_internal(void)
             }
         }
     }
-    g_pm.anchor_level    = 0;
-    g_pm.cert_valid      = false;
-    g_pm.cert_k_pm       = 1;
-    g_pm.live_k          = 0;
-    g_pm.live_wins_at_k  = 0;
+    g_pm.anchor_level      = 0;
+    g_pm.cert_valid        = false;
+    g_pm.cert_k_pm         = 1;
+    g_pm.live_k            = 0;
+    g_pm.live_wins_at_k    = 0;
+    g_pm.climb_backoff     = 1;
     g_pm.sh_active         = false;
+    g_pm.sh_is_climb       = false;
     g_pm.sh_k              = 0;
     g_pm.audit_pending     = false;
     g_pm.audit_eval_failed = false;
@@ -575,45 +582,42 @@ static void pm_poll_engine1_publish(void)
         ghost_exchange_topology_stamp(&dc, &rr);
         (void)ml_engine_collective_publish(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(dc, rr));
     }
-    MlModelLease lease{};
-    if(ml_engine_acquire_lease(g_pm.op_id, 0, 0ULL, lease, /*host_sync_only=*/true)) {
-        const uint64_t g_now = lease.generation;
-        (void)ml_engine_release_lease_raw(lease, nullptr);
-        if(g_now != g_pm.pub_y_scale_gen && g_now > 0ULL) {
-            for(int q = 0; q < ML_PM_OUT_DIM; q++) {
-                g_pm.pub_y_scale[q] = (g_pm.pending_y_scale[q] > 0.0) ? g_pm.pending_y_scale[q] : 1.0;
-            }
-            g_pm.pub_y_scale_gen = g_now;
-        }
-    }
 }
 
-/* Acquire currently usable neural weights for target_gen (0 = latest published or none) */
-static bool pm_load_neural_params(uint64_t required_gen, std::vector<double> &cpar,
+/* Acquire currently published neural weights + atomically-bound y_scale from lease.meta,
+ * verifying collective rank agreement on generation via MPI_Allreduce (MIN == MAX). */
+static bool pm_load_neural_params(std::vector<double> &cpar,
                                   double y_scale_out[ML_PM_OUT_DIM], uint64_t &got_gen)
 {
     got_gen = 0ULL;
     for(int q = 0; q < ML_PM_OUT_DIM; q++) {y_scale_out[q] = 1.0;}
     if(g_pm.op_id < 0 || g_pm.mode != 3) {return false;}
+    uint64_t loc_gen = 0ULL;
+    bool loc_ok = false;
     MlModelLease lease{};
-    if(!ml_engine_acquire_lease(g_pm.op_id, 0, 0ULL, lease, /*host_sync_only=*/true)) {return false;}
-    const uint64_t lg = lease.generation;
-    bool ok = false;
-    if(required_gen == 0ULL || lg == required_gen) {
+    if(ml_engine_acquire_lease(g_pm.op_id, 0, 0ULL, lease, /*host_sync_only=*/true)) {
         cpar.assign(lease.arch.n_params, 0.0);
-        ok = ml_engine_copy_leased_params_host(lease, cpar.data(), lease.arch.n_params);
-        if(ok) {
-            got_gen = lg;
+        if(ml_engine_copy_leased_params_host(lease, cpar.data(), lease.arch.n_params)) {
+            loc_gen = lease.generation;
             for(int q = 0; q < ML_PM_OUT_DIM; q++) {
-                const double ys = (required_gen != 0ULL && required_gen == g_pm.cert_gen && g_pm.cert_y_scale[q] > 0.0)
-                                ? g_pm.cert_y_scale[q]
-                                : ((g_pm.pub_y_scale[q] > 0.0) ? g_pm.pub_y_scale[q] : 1.0);
-                y_scale_out[q] = ys;
+                const double ys = lease.meta.in_min[ML_PM_IN_DIM + q];
+                y_scale_out[q] = (std::isfinite(ys) && ys > 0.0) ? ys : 1.0;
             }
+            loc_ok = (loc_gen > 0ULL);
         }
+        (void)ml_engine_release_lease_raw(lease, nullptr);
     }
-    (void)ml_engine_release_lease_raw(lease, nullptr);
-    return ok;
+    unsigned long long l_val = loc_ok ? (unsigned long long)loc_gen : 0ULL;
+    unsigned long long g_min = 0ULL, g_max = 0ULL;
+    MPI_Allreduce(&l_val, &g_min, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&l_val, &g_max, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    if(g_min == 0ULL || g_min != g_max) {
+        cpar.clear();
+        got_gen = 0ULL;
+        return false;
+    }
+    got_gen = (uint64_t)g_min;
+    return true;
 }
 
 /* Evaluate predictor across all 0..NumPart-1 particles.
@@ -629,20 +633,21 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
     const bool use_gpu = pm_use_gpu();
     const int pred_mode = g_pm.mode; /* 1=Reuse, 2=LinearJerk, 3=Neural4BPM */
 
-    /* Step 1: Collective bulk drift + unready mass fraction + finite input check */
-    double loc_stats[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; /* m_tot, mdx[3], m_unready, n_unready, nonfin */
+    /* Step 1: Collective bulk drift + state-0 strict check + state-1 mass fraction + finite input check */
+    double loc_stats[8] = {0.0}; /* m_tot, mdx[3], m_state1, n_unready, nonfin, n_state0 */
     if(n_p > 0 && use_gpu) {
         GIZMO_GPU_ENSURE_ALL_FRESH();
         const Kokkos::DefaultExecutionSpace ex{};
         const struct particle_data *kp = P;
         double m_t = 0.0, md0 = 0.0, md1 = 0.0, md2 = 0.0, m_un = 0.0;
-        long long n_un = 0, n_nf = 0;
+        long long n_un = 0, n_nf = 0, n_s0 = 0;
         Kokkos::parallel_reduce("ml_pm_pre_stats", Kokkos::RangePolicy<>(ex, 0, n_p),
             KOKKOS_LAMBDA(const int i, double &rm, double &rx, double &ry, double &rz,
-                          double &rmu, long long &rnu, long long &rnf) {
+                          double &rmu, long long &rnu, long long &rnf, long long &rs0) {
                 const double m = (double)kp[i].Mass;
                 if(!(m > 0.0)) {return;}
                 rm += m;
+                if(kp[i].PM_AnchorState == 0u) {rs0++; rnu++; return;}
                 const double dx = (double)kp[i].PM_Disp_Anchor[0];
                 const double dy = (double)kp[i].PM_Disp_Anchor[1];
                 const double dz = (double)kp[i].PM_Disp_Anchor[2];
@@ -665,14 +670,15 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
             },
             Kokkos::Sum<double>(m_t), Kokkos::Sum<double>(md0), Kokkos::Sum<double>(md1),
             Kokkos::Sum<double>(md2), Kokkos::Sum<double>(m_un),
-            Kokkos::Sum<long long>(n_un), Kokkos::Sum<long long>(n_nf));
+            Kokkos::Sum<long long>(n_un), Kokkos::Sum<long long>(n_nf), Kokkos::Sum<long long>(n_s0));
         loc_stats[0] = m_t; loc_stats[1] = md0; loc_stats[2] = md1; loc_stats[3] = md2;
-        loc_stats[4] = m_un; loc_stats[5] = (double)n_un; loc_stats[6] = (double)n_nf;
+        loc_stats[4] = m_un; loc_stats[5] = (double)n_un; loc_stats[6] = (double)n_nf; loc_stats[7] = (double)n_s0;
     } else if(n_p > 0) {
         for(int i = 0; i < n_p; i++) {
             const double m = (double)P[i].Mass;
             if(!(m > 0.0)) {continue;}
             loc_stats[0] += m;
+            if(P[i].PM_AnchorState == 0u) {loc_stats[7] += 1.0; loc_stats[5] += 1.0; continue;}
             const double dx = (double)P[i].PM_Disp_Anchor[0];
             const double dy = (double)P[i].PM_Disp_Anchor[1];
             const double dz = (double)P[i].PM_Disp_Anchor[2];
@@ -702,8 +708,8 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
         }
     }
 
-    double glob_stats[7] = {0.0};
-    MPI_Allreduce(loc_stats, glob_stats, 7, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    double glob_stats[8] = {0.0};
+    MPI_Allreduce(loc_stats, glob_stats, 8, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     const double m_tot_g    = glob_stats[0];
     const double unready_mf = (m_tot_g > 0.0) ? (glob_stats[4] / m_tot_g) : 0.0;
     g_pm.last_unready_mfrac = unready_mf;
@@ -714,10 +720,14 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
         (m_tot_g > 0.0) ? (glob_stats[3] / m_tot_g) : 0.0
     };
 
-    /* Collective allocation & nonperiodic bounds & unready mass-fraction guard */
+    /* Collective allocation, nonperiodic bounds, strict state-0 check (no particle may receive zero force),
+     * and state-1 unready mass-fraction guard. */
     int bad_pre = 0;
     if(glob_stats[6] > 0.5 || !std::isfinite(dtau) || dtau < 0.0) {bad_pre = 1;}
-    if(unready_mf > ML_PM_UNREADY_MFRAC) {bad_pre = 1; g_pm.n_fallback_unready++;}
+    if(glob_stats[7] > 0.5 || unready_mf > ML_PM_UNREADY_MFRAC) {
+        bad_pre = 1;
+        if(write_to_P) {g_pm.n_fallback_unready++;}
+    }
     if(write_to_P && !pm_check_nonperiodic_bounds_all()) {bad_pre = 1; g_pm.n_fallback_bounds++;}
     if(use_gpu) {
         if(!pm_ensure_gpu_bufs((size_t)std::max(1, n_p), std::max<size_t>(1u, cpar.size()))) {bad_pre = 1;}
@@ -1478,7 +1488,7 @@ static void pm_capture_and_submit_training(double dtau)
     const double sig_t_eff   = std::max(g_pm.sig_tidal_anchor, 1.0e-30);
     const double dtau_prev_v = (g_pm.dtau_prev > 1.0e-30) ? g_pm.dtau_prev : dtau;
 
-    if(n_p > 0 && g_pm.train_n_rows < 2048) {
+    if(n_p > 0 && g_pm.train_n_rows < ML_ENGINE_MAX_SAMPLES) {
         const int stride = std::max(1, n_p / ML_PM_SAMPLE_CAP);
         const int n_pick = std::min(ML_PM_SAMPLE_CAP, (n_p + stride - 1) / stride);
         const int off    = (stride > 1) ? (int)(((uint64_t)g_pm.n_calls_total * 1315423911ULL + (uint64_t)ThisTask * 2654435761ULL) % (uint64_t)stride) : 0;
@@ -1585,7 +1595,7 @@ static void pm_capture_and_submit_training(double dtau)
             }
         }
         for(const PmSampleRec &s : hsamp) {
-            if(!s.valid || g_pm.train_n_rows >= 2048) {continue;}
+            if(!s.valid || g_pm.train_n_rows >= ML_ENGINE_MAX_SAMPLES) {continue;}
             double tgt[ML_PM_OUT_DIM];
             tgt[0] = s.base_a[0]; tgt[1] = s.base_a[1]; tgt[2] = s.base_a[2];
 #ifdef EVALPOTENTIAL
@@ -1613,7 +1623,7 @@ static void pm_capture_and_submit_training(double dtau)
         if(ml_engine_dag_get_slot_status(g_pm.op_id, 0, st) && ml_dag_slot_has_pending_work(st)) {busy = 1;}
     }
     MPI_Bcast(&busy, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if(!busy && glob_tr >= 512 && g_pm.train_sub < 8) {
+    if(!busy && glob_tr >= 512) {
         int n_ranks = 1;
         MPI_Comm_size(MPI_COMM_WORLD, &n_ranks);
         const int loc_d = (int)g_pm.train_rows.size();
@@ -1632,15 +1642,20 @@ static void pm_capture_and_submit_training(double dtau)
         for(int q = 0; q < ML_PM_OUT_DIM; q++) {ysc[q] = 1.0;}
         int sub_ok = 0;
         if(ThisTask == 0) {
-            const int n_all = std::min(2048, tot_d / ML_PM_REC_STRIDE);
+            const int n_all = std::min((int)ML_ENGINE_MAX_SAMPLES, tot_d / ML_PM_REC_STRIDE);
             if(n_all >= 512) {
                 double ysq[ML_PM_OUT_DIM] = {0.0};
                 for(int s = 0; s < n_all; s++) {
                     const double *r = &all_tr[(size_t)s * (size_t)ML_PM_REC_STRIDE];
                     for(int q = 0; q < ML_PM_OUT_DIM; q++) {ysq[q] += r[ML_PM_IN_DIM + q] * r[ML_PM_IN_DIM + q];}
                 }
+                bool scale_shifted = (g_pm.train_sub == 0);
                 for(int q = 0; q < ML_PM_OUT_DIM; q++) {
                     ysc[q] = std::max(1.0e-5, sqrt(ysq[q] / (double)n_all));
+                    if(g_pm.last_sub_y_scale[q] > 0.0 &&
+                       fabs(ysc[q] - g_pm.last_sub_y_scale[q]) > 0.20 * g_pm.last_sub_y_scale[q]) {
+                        scale_shifted = true;
+                    }
                 }
                 for(int s = 0; s < n_all; s++) {
                     double *r = &all_tr[(size_t)s * (size_t)ML_PM_REC_STRIDE];
@@ -1657,19 +1672,20 @@ static void pm_capture_and_submit_training(double dtau)
                     req.total_steps    = 128;
                     req.quantum_steps  = 16;
                     req.priority       = 4.0;
-                    req.warm_start     = (g_pm.train_sub > 0) ? 1 : 0;
+                    req.warm_start     = (!scale_shifted && g_pm.train_sub > 0) ? 1 : 0;
                     req.local_only     = 0;
                     req.meta.valid     = 1;
                     for(int d = 0; d < ML_PM_IN_DIM; d++) {req.meta.in_min[d] = -2.0; req.meta.in_max[d] = 2.0;}
-                    g_pm.pending_job_id = ml_engine_dag_submit(g_pm.op_id, 0, req);
-                    if(g_pm.pending_job_id != 0ULL) {sub_ok = 1;}
+                    /* Carry exact y_scale atomically with the published generation inside req.meta! */
+                    for(int q = 0; q < ML_PM_OUT_DIM; q++) {req.meta.in_min[ML_PM_IN_DIM + q] = ysc[q];}
+                    if(ml_engine_dag_submit(g_pm.op_id, 0, req) != 0ULL) {sub_ok = 1;}
                 }
             }
         }
         MPI_Bcast(&sub_ok, 1, MPI_INT, 0, MPI_COMM_WORLD);
         MPI_Bcast(ysc, ML_PM_OUT_DIM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
         if(sub_ok) {
-            for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.pending_y_scale[q] = ysc[q];}
+            for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.last_sub_y_scale[q] = ysc[q];}
             g_pm.train_sub++;
             g_pm.train_rows.clear();
             g_pm.train_n_rows = 0;
@@ -1686,8 +1702,8 @@ bool ml_pm_init(void)
     g_pm.mode   = g_ml_pm_mode_param;
     for(int q = 0; q < ML_PM_OUT_DIM; q++) {
         g_pm.cert_y_scale[q] = 1.0;
-        g_pm.pub_y_scale[q]  = 1.0;
-        g_pm.pending_y_scale[q] = 1.0;
+        g_pm.sh_y_scale[q]   = 1.0;
+        g_pm.last_sub_y_scale[q] = 1.0;
     }
     if(ThisTask == 0 && g_pm.mode != 0) {
         printf("ML_PM_PREDICTOR init: mode=%d out_dim=%d(pot=%d,tidal=%d) sizeof(particle_data)=%zu\n",
@@ -1774,18 +1790,16 @@ bool ml_pm_before_native(void)
         return false;
     }
 
-    /* Check if a new Engine 1 generation published -> requires shadow recertification before use */
+    /* Check collectively if a new Engine 1 generation published */
     uint64_t latest_gen = 0ULL;
     std::vector<double> cpar_latest;
     double ysc_latest[ML_PM_OUT_DIM];
-    const bool have_latest_nn = pm_load_neural_params(0ULL, cpar_latest, ysc_latest, latest_gen);
+    const bool have_latest_nn = pm_load_neural_params(cpar_latest, ysc_latest, latest_gen);
 
-    /* Case A: Active full-window interior shadow certification (k = 1..sh_target_k)
-     * Uses IMMUTABLE frozen (sh_gen, sh_params, sh_y_scale) captured at shadow start (Codex P1-2)! */
+    /* Case A: Active full-window interior shadow certification (k = 1..sh_target_k) */
     if(g_pm.sh_active) {
         const bool use_nn = (g_pm.sh_gen != 0ULL && !g_pm.sh_params.empty());
         if(g_pm.sh_gen != 0ULL && g_pm.sh_params.empty()) {
-            /* Should never happen; abort shadow cleanly rather than substituting classical */
             g_pm.sh_active   = false;
             g_pm.sh_all_pass = false;
             g_pm.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1801,15 +1815,14 @@ bool ml_pm_before_native(void)
         g_pm.audit_disp_p99    = disp_p99;
         if(!eval_ok) {g_pm.sh_all_pass = false;}
         g_pm.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        return false; /* shadow ALWAYS runs exact native PM */
+        return false;
     }
 
-    /* Case B: Certified live deployment — uses IMMUTABLE pinned (cert_gen, cert_params, cert_y_scale) (Codex P1-3) */
+    /* Case B: Certified live deployment using immutable pinned (cert_gen, cert_params, cert_y_scale) */
     if(g_pm.cert_valid && g_pm.cert_k_pm >= 2 && cur_geom == g_pm.cert_geom &&
        (g_pm.cert_gen == 0ULL || !g_pm.cert_params.empty())) {
         const bool need_nn = (g_pm.cert_gen != 0ULL);
         if(g_pm.live_k < g_pm.cert_k_pm - 1) {
-            /* Live skip tick k = 1 .. K_pm - 1 */
             double disp_p99 = 0.0;
             const bool skip_ok = pm_evaluate_all(/*write_to_P=*/true, need_nn, g_pm.cert_params, g_pm.cert_y_scale, dtau,
                                                  /*enforce_live_cert_bounds=*/true, disp_p99);
@@ -1817,13 +1830,28 @@ bool ml_pm_before_native(void)
                 g_pm.live_k++;
                 g_pm.n_live_skips++;
                 g_pm.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                return true; /* SKIP NATIVE PM FFTs! */
+                return true;
             }
-            /* Collective fallback on live guard -> re-anchor natively and step down */
-            g_pm.live_k = 0;
-            if(g_pm.cert_k_pm > 2) {g_pm.cert_k_pm /= 2;} else {g_pm.cert_valid = false; g_pm.cert_k_pm = 1;}
+            /* Consistent recovery: invalidate certificate and require fresh shadow recertification at stepped-down K */
+            const int next_k = (g_pm.cert_k_pm > 2) ? (g_pm.cert_k_pm / 2) : 1;
+            g_pm.live_k         = 0;
+            g_pm.live_wins_at_k = 0;
+            g_pm.cert_valid     = false;
+            g_pm.cert_k_pm      = next_k;
+            g_pm.cooldown_calls = (next_k <= 1) ? 4 : 0;
+            if(next_k >= 2) {
+                g_pm.sh_active       = true;
+                g_pm.sh_is_climb     = false;
+                g_pm.sh_target_k     = next_k;
+                g_pm.sh_k            = 0;
+                g_pm.sh_all_pass     = true;
+                g_pm.sh_gen          = g_pm.cert_gen;
+                g_pm.sh_params       = g_pm.cert_params;
+                for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.sh_y_scale[q] = g_pm.cert_y_scale[q];}
+                g_pm.sh_dtau_max     = 0.0;
+                g_pm.sh_disp_p99_max = 0.0;
+            }
         } else {
-            /* Window-end re-anchor tick k = K_pm -> FREE 100% audit! */
             double disp_p99 = 0.0;
             const bool eval_ok = pm_evaluate_all(/*write_to_P=*/false, need_nn, g_pm.cert_params, g_pm.cert_y_scale, dtau,
                                                  /*enforce_live_cert_bounds=*/false, disp_p99);
@@ -1834,9 +1862,9 @@ bool ml_pm_before_native(void)
             g_pm.audit_disp_p99    = disp_p99;
         }
     } else if(g_pm.cooldown_calls <= 0) {
-        /* Not certified yet (or certificate invalidated): start full-window shadow certification at K_cand = 2 */
         g_pm.cert_valid      = false;
         g_pm.sh_active       = true;
+        g_pm.sh_is_climb     = false;
         g_pm.sh_target_k     = 2;
         g_pm.sh_k            = 0;
         g_pm.sh_all_pass     = true;
@@ -1912,6 +1940,7 @@ void ml_pm_after_native(void)
                     for(int q = 0; q < ML_PM_OUT_DIM; q++) {g_pm.cert_y_scale[q] = g_pm.sh_y_scale[q];}
                     g_pm.live_k         = 0;
                     g_pm.live_wins_at_k = 0;
+                    g_pm.climb_backoff  = 1;
                     if(ThisTask == 0) {
                         printf("ML_PM_PREDICTOR CERT_PASS: mode=%d K_pm=%d gen=%llu p95=%.4f p99=%.4f weak_p99=%.4f max=%.4f disp_p99=%.4e\n",
                                g_pm.mode, g_pm.cert_k_pm, (unsigned long long)g_pm.cert_gen,
@@ -1925,15 +1954,19 @@ void ml_pm_after_native(void)
                                (unsigned long long)g_pm.sh_gen, p95, p99, wp99, emax);
                         fflush(stdout);
                     }
-                    /* If probing a higher K_cand while already certified at lower K, stay at lower K; else cooldown */
+                    if(g_pm.sh_is_climb && g_pm.cert_valid) {
+                        /* Exponentially back off K-climb attempts so the ladder settles cleanly */
+                        g_pm.live_wins_at_k = 0;
+                        g_pm.climb_backoff  = std::min(32, g_pm.climb_backoff * 2);
+                    }
                     if(!g_pm.cert_valid) {g_pm.cooldown_calls = 4;}
                 }
-                g_pm.sh_active = false;
-                g_pm.sh_k      = 0;
+                g_pm.sh_active   = false;
+                g_pm.sh_is_climb = false;
+                g_pm.sh_k        = 0;
                 pm_refresh_anchors_from_native(tau_now);
             } else {
-                /* Mid-shadow interior tick (sh_k < sh_target_k): KEEP anchors frozen so next tick
-                 * tests the exact interior trajectory from the SAME frozen anchor! */
+                /* Mid-shadow interior tick (sh_k < sh_target_k): KEEP anchors frozen */
             }
         } else {
             /* Live window-end FREE 100% audit (k = K_pm) */
@@ -1942,15 +1975,15 @@ void ml_pm_after_native(void)
             if(pass) {
                 g_pm.live_wins_at_k++;
                 pm_refresh_anchors_from_native(tau_now);
-                /* Climb K_pm ladder (2 -> 4 -> 8) OR shadow-recertify when a newer Engine 1 generation publishes */
                 uint64_t lat_gen = 0ULL;
                 std::vector<double> tmp_p;
                 double tmp_y[ML_PM_OUT_DIM];
-                const bool has_lat = pm_load_neural_params(0ULL, tmp_p, tmp_y, lat_gen);
+                const bool has_lat = pm_load_neural_params(tmp_p, tmp_y, lat_gen);
                 const bool new_gen_ready = (g_pm.mode == 3 && has_lat && lat_gen != g_pm.cert_gen);
-                const bool want_climb    = (g_pm.live_wins_at_k >= 1 && g_pm.cert_k_pm < ML_PM_MAX_K && g_pm.cooldown_calls <= 0);
+                const bool want_climb    = (g_pm.live_wins_at_k >= g_pm.climb_backoff && g_pm.cert_k_pm < ML_PM_MAX_K && g_pm.cooldown_calls <= 0);
                 if(new_gen_ready || want_climb) {
                     g_pm.sh_active       = true;
+                    g_pm.sh_is_climb     = want_climb;
                     g_pm.sh_target_k     = want_climb ? std::min(ML_PM_MAX_K, g_pm.cert_k_pm * 2) : g_pm.cert_k_pm;
                     g_pm.sh_k            = 0;
                     g_pm.sh_all_pass     = true;
@@ -1967,7 +2000,6 @@ void ml_pm_after_native(void)
                     g_pm.sh_disp_p99_max = 0.0;
                 }
             } else {
-                /* Collective immediate step-down + require shadow recertification (Codex R8 P1-1) */
                 if(ThisTask == 0) {
                     printf("ML_PM_PREDICTOR WINDOW_AUDIT_FAIL: mode=%d K_pm=%d gen=%llu p95=%.4f p99=%.4f weak_p99=%.4f max=%.4f -> step-down\n",
                            g_pm.mode, g_pm.cert_k_pm, (unsigned long long)g_pm.cert_gen, p95, p99, wp99, emax);
@@ -1977,10 +2009,12 @@ void ml_pm_after_native(void)
                 g_pm.cert_valid      = false;
                 g_pm.cert_k_pm       = next_k;
                 g_pm.live_wins_at_k  = 0;
+                g_pm.climb_backoff   = std::min(32, g_pm.climb_backoff * 2);
                 g_pm.cooldown_calls  = (next_k <= 1) ? 4 : 0;
                 pm_refresh_anchors_from_native(tau_now);
                 if(next_k >= 2) {
                     g_pm.sh_active       = true;
+                    g_pm.sh_is_climb     = false;
                     g_pm.sh_target_k     = next_k;
                     g_pm.sh_k            = 0;
                     g_pm.sh_all_pass     = true;
@@ -1993,10 +2027,14 @@ void ml_pm_after_native(void)
             }
         }
     } else if(g_pm.audit_eval_failed) {
-        /* Explicit failure transition when pre-native evaluation failed on shadow or window-end tick (Codex R2 P1-1) */
         g_pm.n_audit_fail++;
         if(g_pm.audit_is_shadow) {
+            if(g_pm.sh_is_climb && g_pm.cert_valid) {
+                g_pm.live_wins_at_k = 0;
+                g_pm.climb_backoff  = std::min(32, g_pm.climb_backoff * 2);
+            }
             g_pm.sh_active   = false;
+            g_pm.sh_is_climb = false;
             g_pm.sh_k        = 0;
             g_pm.sh_all_pass = false;
             if(!g_pm.cert_valid) {g_pm.cooldown_calls = 4;}
@@ -2051,7 +2089,14 @@ void ml_pm_finalize(void)
 
 #else /* !PMGRID */
 
-bool ml_pm_init(void) {return true;}
+bool ml_pm_init(void)
+{
+    if(g_ml_pm_mode_param != 0 && ThisTask == 0) {
+        printf("WARNING: MLPmMode=%d requested, but PMGRID is not compiled; PM predictor disabled.\n", g_ml_pm_mode_param);
+        fflush(stdout);
+    }
+    return true;
+}
 void ml_pm_reset_anchors_after_init(void) {}
 void ml_pm_note_split_inherited(long long) {}
 void ml_pm_finalize(void) {}
