@@ -289,7 +289,7 @@ static double g_phase_t0[ML_IDLE_N_PHASES] = {0};
 static bool   g_phase_open[ML_IDLE_N_PHASES] = {false};
 static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
 static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
-static double g_phase_cap_ms[ML_IDLE_N_PHASES] = {0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25};
+static double g_phase_cap_ms[ML_IDLE_N_PHASES] = {0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10};
 static int    g_phase_clean_streak[ML_IDLE_N_PHASES] = {0};
 static double g_est_fixed_ms = 0.08; /* conservative H2D + holdout/publish overhead */
 static double g_est_step_ms  = 0.04; /* conservative per-Adam-step cost on 16 SMs */
@@ -4360,15 +4360,16 @@ static void ml_dag_finish_inflight_stage(void)
                 const int nst = std::max(1, n_steps_done);
                 const double per_step = std::max(0.002, (gpu_ms - g_dag_stats.est_fixed_ms) / (double)nst);
                 /* Clamp single-sample preemption / cold-clock spikes so a low-priority yield to a
-                 * foreground kernel cannot poison est_step_ms and permanently starve future quanta. */
-                const double capped_obs = std::min(per_step, std::max(0.15, 2.5 * g_dag_stats.est_step_ms));
+                 * foreground kernel cannot ratchet est_step_ms exponentially and starve future quanta. */
+                const double lp_ceil    = g_bg_stream.low_priority_active ? 0.35 : 2.0;
+                const double capped_obs = std::min(lp_ceil, std::min(per_step, std::max(0.15, 2.5 * g_dag_stats.est_step_ms)));
                 g_dag_stats.est_step_ms = 0.80 * g_dag_stats.est_step_ms + 0.20 * capped_obs;
                 if(ds.est_step_ms <= 0.0) {
                     /* Clamp first timed observation so a single low-priority preemption or JIT spike
                      * cannot seed ds.est_step_ms way above real cost and starve future idle windows. */
-                    ds.est_step_ms = std::min(per_step, std::max(0.08, 2.5 * g_dag_stats.est_step_ms));
+                    ds.est_step_ms = std::min(lp_ceil, std::min(per_step, std::max(0.08, 2.5 * g_dag_stats.est_step_ms)));
                 } else {
-                    const double cap_slot = std::min(per_step, std::max(0.15, 2.5 * ds.est_step_ms));
+                    const double cap_slot = std::min(lp_ceil, std::min(per_step, std::max(0.15, 2.5 * ds.est_step_ms)));
                     ds.est_step_ms = 0.80 * ds.est_step_ms + 0.20 * cap_slot;
                 }
             } else if(ds.rows_done + chunk_rows < ds.step_rows) {
@@ -5063,8 +5064,8 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     /* Budget-filtered candidate selection with phase-adaptive self-regulating quantum cap:
      * starts conservatively at 0.10 / 0.20 ms until >= 8 measured windows prove sustained idle
      * duration (p10) on CPU/MPI wait phases, and halves immediately on any measured overrun. */
-    constexpr double ML_ENGINE_TARGET_QUANTUM_MS   = 0.25;
-    constexpr double ML_ENGINE_HARD_QUANTUM_CAP_MS = 0.50;
+    constexpr double ML_ENGINE_TARGET_QUANTUM_MS   = 0.10;
+    constexpr double ML_ENGINE_HARD_QUANTUM_CAP_MS = 0.25;
     const bool check_budget = (!ignore_budget && !is_explicit);
     const bool phase_valid  = (phase_id >= 0 && phase_id < ML_IDLE_N_PHASES);
     const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 6);
@@ -5109,6 +5110,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                 cand.est_step_ms   = -1.0;
                 cand.est_row_ms    = -1.0;
                 cand.cost_refusals = 0;
+                if(g_dag_stats.est_step_ms > 0.08) {g_dag_stats.est_step_ms = 0.05;}
             }
             if(adm.mutates_owner_refusals) {ml_dag_owner_refused(cand, s);}
             if(adm.mutates_freeze_defers)  {cand.freeze_defers++;}
@@ -5154,6 +5156,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                 cand.est_step_ms   = -1.0;
                 cand.est_row_ms    = -1.0;
                 cand.cost_refusals = 0;
+                if(g_dag_stats.est_step_ms > 0.08) {g_dag_stats.est_step_ms = 0.05;}
             }
             if(adm.mutates_owner_refusals) {ml_dag_owner_refused(cand, s);}
             if(adm.mutates_freeze_defers)  {cand.freeze_defers++;}
