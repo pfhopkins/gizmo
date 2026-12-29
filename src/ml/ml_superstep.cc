@@ -79,7 +79,7 @@ bool   ss_find_clashing_cohort_keys_at_admission(MPI_Comm comm,
 #endif
 #ifdef ML_SUPERSTEP
 #include "ml_superstep_multipocket.h"
-#include "ml_dist_flow_audit.h"
+#include "ml_dist_flow_live.h"
 #endif
 
 int g_ml_superstep_mode_param     = 0;
@@ -8118,7 +8118,7 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     if(!ml_op_cooling_init()) {return false;}
 #endif
     if(!ml_op_core_flow_register_operators(comm)) {return false;}
-    ml_dist_audit::da_init_if_needed();
+    ml_dist_live::dl_init_if_needed();
     return (g_ss_op_pot3d >= 0 && g_ss_op_torus >= 0 &&
             g_ss_op_secular >= 0 && g_ss_op_classical >= 0 &&
             g_ss_op_thermo >= 0);
@@ -8894,7 +8894,8 @@ static bool g_ss_drain_for_restart = false;
 
 bool ml_superstep_is_window_open(void)
 {
-    return (g_ss_ctx.window_open != 0) || (ml_ss_mp_coord::g_cf_open_count > 0);
+    return (g_ss_ctx.window_open != 0) || (ml_ss_mp_coord::g_cf_open_count > 0) ||
+           ml_dist_live::ml_dist_live_is_window_open();
 }
 
 bool ml_superstep_is_primary_window_open(void)
@@ -11039,7 +11040,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     /* Strict O(1) tiny-N fast-return (ZERO NumPart scans, ZERO MPI collectives on tiny-N fallback steps!):
      * GlobNumForceUpdate is already globally synchronized in make_list_of_active_particles(). */
     const long long vote_min_act = ss_coreflow_eligible() ? 32LL : (g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL);
-    if(g_ss_ctx.pot_kind == 0 && GlobNumForceUpdate < vote_min_act && !ml_ss_mp_coord::cf_has_any_active_calibration()) {return;}
+    if(g_ss_ctx.pot_kind == 0 && GlobNumForceUpdate < vote_min_act && !ml_ss_mp_coord::cf_has_any_active_calibration()) {
+        if(!g_ss_drain_for_restart && !g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0) {
+            (void)ml_dist_live::ml_dist_live_prepare_and_vote(g_ss_ctx.mode, native_bins, n_act);
+        }
+        return;
+    }
 
     int bad_loc = (n_act < 0) ? 1 : 0, bad_any = 0;
     MPI_Allreduce(&bad_loc, &bad_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
@@ -11138,9 +11144,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(prim_large_step) {s_prim_coarse_skip = 0;}
     auto try_open_primary_orbital = [&]() {
     if(g_ss_ctx.pot_kind == 0) {
-        /* Scale-free O(N_active) primary discovery (Wave 2A): runs cheaply on ANY sync tick with
-         * >= 8 active particles (ZERO NumPart scans on non-admissible ticks!) so cosmological cusps
-         * and multi-scale halos open on Step 0 AND every deep sync tick without waiting for a full step! */
+        /* Law 2 O(N_active) scaling guard: on large (>1M) production runs, sparse tiny-N ticks
+         * (< 1.5% active) NEVER run primary orbital's O(NumPart) sweeps + host HMM reads; they
+         * route directly to Stage 3B-v1 (ML_DIST_FLOW_LIVE, 100% GPU HBM3e O(N_active) 0.04 ms/step)! */
+        if(All.TotNumPart > 1000000LL && GlobNumForceUpdate < All.TotNumPart / 64LL) {return;}
         const long long min_act_gate = g_ss_ctx.ood_retrain_needed ? 2048LL : 8LL;
         if(GlobNumForceUpdate < min_act_gate) {return;}
     }
@@ -13908,6 +13915,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
     }
 #endif
+    if(!g_ss_drain_for_restart && !g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0) {
+        (void)ml_dist_live::ml_dist_live_prepare_and_vote(g_ss_ctx.mode, native_bins, n_act);
+    }
     /* Coarse-signature cost-weighted backoff for Primary+CoreFlow voting when 0 windows open:
      * keeps Regime 2 (gate open, 0 commits / forced-veto / all-OOD) <= 0.5% ex-IO wallclock! */
     if(g_ss_ctx.pot_kind == 0 && (All.NumCurrentTiStep > 0 || All.TotNumPart > 5000000LL)) {
@@ -15381,7 +15391,7 @@ void ml_superstep_capture_pre_cool_hydro(void)
 void ml_superstep_before_closing_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    ml_dist_audit::ml_dist_audit_before_closing_kick(g_ss_ctx.mode, g_ss_ctx.window_open != 0);
+    ml_dist_live::ml_dist_live_before_closing_kick(g_ss_ctx.mode, g_ss_ctx.window_open != 0);
     /* If a core-flow pocket was interrupted & recovered after the native gravity pass (pre-hydro
      * local FB, pre/post-density contact, or core wakeup), run a fresh collective gravity walk
      * AND any deferred native hydro rerun BEFORE do_second_halfstep_kick() so no exterior particle
@@ -15894,13 +15904,14 @@ int ml_superstep_maybe_promote_bin(int i, int native_bin)
         }
     }
     const int cf_b = ml_ss_mp_coord::cf_maybe_promote_bin(i, native_bin);
-    return (cf_b > 0) ? cf_b : 0;
+    if(cf_b > 0) {return cf_b;}
+    return ml_dist_live::ml_dist_live_maybe_promote_bin(i, native_bin);
 }
 
 void ml_superstep_arm_drift_after_opening_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    ml_dist_audit::ml_dist_audit_after_opening_kick(g_ss_ctx.mode, g_ss_ctx.window_open != 0);
+    ml_dist_live::ml_dist_live_arm_drift_after_opening_kick(g_ss_ctx.mode, g_ss_ctx.window_open != 0);
     /* Collectively pre-reserve carried_dp_idx capacity for ALL newly opening CoreFlow + Primary
      * cohorts BEFORE mutating any P[].dp or P[].Vel so opening-kick bookkeeping is 100% noexcept! */
     bool any_new_open = false;
@@ -16052,6 +16063,7 @@ void ml_superstep_close_due_windows(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.mode == 1) {ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);}
+    ml_dist_live::ml_dist_live_close_due_windows(g_ss_ctx.mode);
     ml_ss_mp_coord::cf_close_due_windows();
     if(!g_ss_ctx.window_open) {return;}
     if((int64_t)All.Ti_Current < g_ss_ctx.open_ti_end) {return;}
@@ -17825,7 +17837,7 @@ void ml_superstep_finalize(void)
     if(g_ss_ctx.d_prim_act_idx) {gizmo_gpu_free_device(g_ss_ctx.d_prim_act_idx); g_ss_ctx.d_prim_act_idx = nullptr;}
     if(g_ss_ctx.d_prim_act_val) {gizmo_gpu_free_device(g_ss_ctx.d_prim_act_val); g_ss_ctx.d_prim_act_val = nullptr;}
     g_ss_ctx.d_prim_act_n_cap = 0u;
-    ml_dist_audit::ml_dist_audit_finalize_and_report();
+    ml_dist_live::ml_dist_live_finalize_and_report();
     double loc_q3[3] = {g_ss_ctx.stat_q_cool_loc, g_ss_ctx.stat_q_cool_rec_loc, g_ss_ctx.stat_q_cool_nat_loc};
     double glob_q3[3] = {0.0, 0.0, 0.0};
     MPI_Allreduce(loc_q3, glob_q3, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);

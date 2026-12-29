@@ -879,7 +879,7 @@ static bool cool_submit_async_slot_impl(MPI_Comm comm, int slot_id, uint64_t top
          * followed by higher-step shadow refinement (512 steps) on the ping-pong slot while live! */
         dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 384;
                 dreq.quantum_steps  = 32;
-                dreq.priority       = 2.0;
+                dreq.priority       = 6.0;
                 dreq.warm_start     = 0;
                 dreq.local_only     = 0;
                 dreq.n_aux          = 0u;
@@ -2333,7 +2333,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
          * followed by higher-step shadow refinement (512 steps) on the ping-pong slot while live! */
         dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 384;
         dreq.quantum_steps  = 32;
-        dreq.priority       = 2.0;
+        dreq.priority       = 6.0;
         dreq.warm_start     = 0;
         dreq.local_only     = 0;
         dreq.n_aux          = 0u;
@@ -4394,7 +4394,7 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
         dreq.split_seed     = 0x20261229ULL ^ (uint64_t)All.NumCurrentTiStep;
         dreq.total_steps    = 384;
         dreq.quantum_steps  = 32;
-        dreq.priority       = 2.0;
+        dreq.priority       = 6.0;
         dreq.warm_start     = 0;
         dreq.local_only     = 0;
         dreq.n_aux          = 0u;
