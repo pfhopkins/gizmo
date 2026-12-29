@@ -8474,7 +8474,6 @@ struct transport_substep_kick_dyn_tile {
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(RT_INFRARED)
     uint16_t kick_excess_evals[kick_tile_rows];
     uint8_t  kick_sub_count[kick_tile_rows];
-    uint8_t  kick_work_pad[kick_tile_rows];
 #endif
 };
 

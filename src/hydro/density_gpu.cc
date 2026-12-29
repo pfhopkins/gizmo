@@ -7275,6 +7275,7 @@ struct TransportLevelSchedReducerDev {
         dst.kmin = init_kmin;
         dst.unsorted = 0;
     }
+    KOKKOS_INLINE_FUNCTION value_type &reference() const {return *d_view.data();}
     KOKKOS_INLINE_FUNCTION result_view_type view() const {return d_view;}
 };
 

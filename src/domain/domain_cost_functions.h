@@ -65,7 +65,7 @@ struct domain_particle_record
     float grav_work;            /*!< P[].GravWork */
     float extra_work;           /*!< P[].ExtraWorkEstimate (GALSF without CHIMES, else 0) */
     float hydro_work;           /*!< CellP[].HydroWorkEstimate (gas only, else 0) */
-    float subcycle_work;        /*!< domain_subcycle_raw_work_core (gas with TRANSPORT_SUBCYCLE_CELL_LEVELS, else 0) */
+    float subcycle_work;        /*!< magnitude = domain_subcycle_raw_work_core; negative sign flags hifreq base >= threshold (0 if non-gas/inactive) */
     short type;                 /*!< P[].Type, flag bits included */
     signed char timebin;        /*!< P[].TimeBin (TIMEBINS <= 127) */
     unsigned char cool_bucket;  /*!< CellP[].CoolingEvalBucket (gas only, else 0xFF) */
@@ -131,32 +131,41 @@ DOMAIN_COST_FUNCTION int domain_transport_subcycle_need_core(int i, struct parti
     return transport_subcycle_need(dt_i, cp[i].Transport_Dt_Subcycle, TRANSPORT_SUBCYCLE);
 }
 
-/* Unweighted per-step s>0 transport subcycle work for gas cell i: persistent EMA of smoothed
+/* Unweighted base s>0 transport subcycle count for gas cell i: persistent EMA of smoothed
  * (n_eff - 1) stored in CellP[i].LastSubcycleWork when set (!= 0xFF), else snapshot (n_need - 1). */
-DOMAIN_COST_FUNCTION double domain_subcycle_raw_work_core(int i, struct particle_data *pp, struct gas_cell_data *cp)
+DOMAIN_COST_FUNCTION double domain_subcycle_base_raw_work_core(int i, struct particle_data *pp, struct gas_cell_data *cp)
 {
     if(pp[i].Type != 0) {return 0.0;}
     const unsigned char last = cp[i].LastSubcycleWork;
-    double w = 0.0;
-    if(last != (unsigned char) 0xFF) {
-        w = (double) last;
-    } else {
-        const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
-        w = (n_need > 1) ? (double)(n_need - 1) : 0.0;
-    }
+    if(last != (unsigned char) 0xFF) {return (double) last;}
+    const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
+    return (n_need > 1) ? (double)(n_need - 1) : 0.0;
+}
+
+/* Smooth conservative multiplier in [1.0, 3.0] from persistent CellP[i].KickStiffnessHint
+ * (EMA of 4x mean excess RT dust-solve evals per s>0 substep) so illuminated stiff RT clumps
+ * split across ranks without over-correcting SIMT wavefront cost or perturbing hifreq classification. */
+DOMAIN_COST_FUNCTION double domain_subcycle_stiff_mult_core(int i, struct gas_cell_data *cp)
+{
 #ifdef RT_INFRARED
-    if(w > 0.0) {
-        const unsigned char kh = cp[i].KickStiffnessHint;
-        if(kh != (unsigned char) 0xFF && kh > 0) {
-            /* kh stores EMA of 4x mean excess dust-solve evals per s>0 substep in [0, 254].
-             * Apply a smooth, conservative multiplier in [1.0, 3.0] so illuminated stiff RT clumps
-             * split across ranks without over-correcting SIMT wavefront cost. */
-            const double extra = (double) kh * (1.0 / 64.0);
-            w *= (1.0 + ((extra < 2.0) ? extra : 2.0));
-        }
+    const unsigned char kh = cp[i].KickStiffnessHint;
+    if(kh != (unsigned char) 0xFF && kh > 0) {
+        const double extra = (double) kh * (1.0 / 64.0);
+        return 1.0 + ((extra < 2.0) ? extra : 2.0);
     }
+#else
+    (void) i; (void) cp;
 #endif
-    return w;
+    return 1.0;
+}
+
+/* Per-step s>0 transport subcycle raw work for gas cell i: base (n_eff - 1) scaled by the
+ * conservative RT kick stiffness multiplier when RT_INFRARED is active. */
+DOMAIN_COST_FUNCTION double domain_subcycle_raw_work_core(int i, struct particle_data *pp, struct gas_cell_data *cp)
+{
+    const double base = domain_subcycle_base_raw_work_core(i, pp, cp);
+    if(base <= 0.0) {return 0.0;}
+    return base * domain_subcycle_stiff_mult_core(i, cp);
 }
 
 DOMAIN_COST_FUNCTION double domain_subcycle_freq_scale(int tb, int ref_bin)
@@ -166,15 +175,22 @@ DOMAIN_COST_FUNCTION double domain_subcycle_freq_scale(int tb, int ref_bin)
 
 /* Scale-invariant high-frequency stride-tier threshold for s>0 transport subcycling:
  * isolates cells active on >= ~half of all substeps (stride <= 2; meaningful when TRANSPORT_SUBCYCLE >= 4)
- * so domain balance separates stride=1 hotspots from stride=15 tails without extra particle record bytes. */
+ * classified strictly on unmultiplied base (n_eff - 1) so stiff low-frequency cells stay out of hifreq. */
 DOMAIN_COST_FUNCTION double domain_subcycle_hifreq_threshold(void)
 {
     return (TRANSPORT_SUBCYCLE >= 4) ? (0.45 * (double)(TRANSPORT_SUBCYCLE - 1)) : 1.0e30;
 }
 
-DOMAIN_COST_FUNCTION double domain_subcycle_hifreq_raw_work_from_raw(double raw_w)
+DOMAIN_COST_FUNCTION double domain_subcycle_hifreq_raw_work_from_base(double base_w, double raw_w)
 {
-    return (TRANSPORT_SUBCYCLE >= 4 && raw_w >= domain_subcycle_hifreq_threshold()) ? raw_w : 0.0;
+    return (TRANSPORT_SUBCYCLE >= 4 && base_w >= domain_subcycle_hifreq_threshold()) ? raw_w : 0.0;
+}
+
+DOMAIN_COST_FUNCTION double domain_subcycle_hifreq_raw_work_core(int i, struct particle_data *pp, struct gas_cell_data *cp)
+{
+    const double base = domain_subcycle_base_raw_work_core(i, pp, cp);
+    if(base <= 0.0) {return 0.0;}
+    return domain_subcycle_hifreq_raw_work_from_base(base, base * domain_subcycle_stiff_mult_core(i, cp));
 }
 
 /* Unified time-invariant s>0 transport subcycle work predicate shared by host and device totals/leaf sums. */
@@ -237,7 +253,14 @@ DOMAIN_COST_FUNCTION void domain_particle_record_fill(struct domain_particle_rec
     r->min_hydro_bin = is_gas ? cp[i].MinHydroWorkBin : (signed char) -1;
     r->gas_weight    = is_gas ? domain_gas_work_weight_core(i, pp, cp) : 0.0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    r->subcycle_work = is_gas ? (float) domain_subcycle_raw_work_core(i, pp, cp) : 0.0f;
+    if(is_gas) {
+        const double base_w = domain_subcycle_base_raw_work_core(i, pp, cp);
+        const float raw_w = (base_w > 0.0) ? (float)(base_w * domain_subcycle_stiff_mult_core(i, cp)) : 0.0f;
+        const bool is_hi = (raw_w > 0.0f && TRANSPORT_SUBCYCLE >= 4 && base_w >= domain_subcycle_hifreq_threshold());
+        r->subcycle_work = is_hi ? -raw_w : raw_w;
+    } else {
+        r->subcycle_work = 0.0f;
+    }
 #else
     r->subcycle_work = 0.0f;
 #endif

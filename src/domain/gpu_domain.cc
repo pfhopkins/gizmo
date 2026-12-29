@@ -753,10 +753,11 @@ int gpu_domain_cost_totals(int n, int prepay, int grnr, uint64_t active_timebin_
                     const int tb = (int) pp[i].TimeBin;
                     if(tb < 0 || tb >= TIMEBINS) {continue;}
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && !(DOMAIN_TIMEBINS == 1)
-                    const double rw = domain_subcycle_raw_work_core(i, pp, cp);
-                    if(rw > 0.0) {
+                    const double base_w = domain_subcycle_base_raw_work_core(i, pp, cp);
+                    if(base_w > 0.0) {
+                        const double rw = base_w * domain_subcycle_stiff_mult_core(i, cp);
                         Kokkos::atomic_add(&s_bin(tb), rw);
-                        const double rhi = domain_subcycle_hifreq_raw_work_from_raw(rw);
+                        const double rhi = domain_subcycle_hifreq_raw_work_from_base(base_w, rw);
                         if(rhi > 0.0) {Kokkos::atomic_add(&s_bin(TIMEBINS + tb), rhi);}
                     }
 #endif
@@ -1158,12 +1159,13 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
                             if(d_work_sub && type == 0 && sub_norm > 0.0) {
                                 if(sub_multi) {
-                                    const double raw_s = domain_subcycle_raw_work_core(p, pp, cp);
-                                    if(raw_s > 0.0) {
+                                    const double base_s = domain_subcycle_base_raw_work_core(p, pp, cp);
+                                    if(base_s > 0.0) {
+                                        const double raw_s = base_s * domain_subcycle_stiff_mult_core(p, cp);
                                         sub_w = raw_s;
                                         sb = sb_map.lookup(tb, nsub_tot);
                                         if(nsub_hi > 0) {
-                                            const double raw_shi = domain_subcycle_hifreq_raw_work_from_raw(raw_s);
+                                            const double raw_shi = domain_subcycle_hifreq_raw_work_from_base(base_s, raw_s);
                                             if(raw_shi > 0.0) {
                                                 sub_hi_w = raw_shi;
                                                 sb_hi = sb_hi_map.lookup(tb, nsub_hi);
@@ -1365,12 +1367,13 @@ int gpu_domain_sumcost_leaves_device(const struct GpuDomainSumCostParams *params
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
                 if(d_work_sub && type == 0 && sub_norm > 0.0) {
                     if(sub_multi) {
-                        const double raw_s = domain_subcycle_raw_work_core(p, pp, cp);
-                        if(raw_s > 0.0) {
+                        const double base_s = domain_subcycle_base_raw_work_core(p, pp, cp);
+                        if(base_s > 0.0) {
+                            const double raw_s = base_s * domain_subcycle_stiff_mult_core(p, cp);
                             const int sb = sb_map.lookup(tb, nsub_tot);
                             if(sb >= 0) {Kokkos::atomic_add(&d_work_sub[(size_t) sb * (size_t) ntl + (size_t) leaf], raw_s);}
                             if(nsub_hi > 0) {
-                                const double raw_shi = domain_subcycle_hifreq_raw_work_from_raw(raw_s);
+                                const double raw_shi = domain_subcycle_hifreq_raw_work_from_base(base_s, raw_s);
                                 if(raw_shi > 0.0) {
                                     const int sb_hi = sb_hi_map.lookup(tb, nsub_hi);
                                     if(sb_hi >= 0) {Kokkos::atomic_add(&d_work_sub[(size_t)(nsub_tot + sb_hi) * (size_t) ntl + (size_t) leaf], raw_shi);}

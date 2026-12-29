@@ -3074,7 +3074,7 @@ static void transport_level_assign(void)
     const bool ghosts_already_on_host = (g_level_host_ghosts_dirty.exchange(0, std::memory_order_relaxed) != 0);
     bool device_schedule_only = false;
     if(fused_min_done) {
-        if(n_rows > 0 && gpu_levels) {
+        if(gpu_levels) {
             device_schedule_only = true;
             g_level_host_strides_populated = 0;
             g_level_touched_rows.clear();

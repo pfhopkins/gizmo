@@ -279,7 +279,8 @@ static inline double dp_cooling_raw_work(int i) {return (dp_type(i) == 0) ? doma
 static inline int dp_cooling_hinted(int i) {return (dp_type(i) == 0) ? domain_cooling_hinted_core(dp_cool_bucket(i)) : 0;}
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-static inline double dp_subcycle_raw_work(int i) {return g_dprec ? (double) g_dprec[i].subcycle_work : domain_subcycle_raw_work_core(i, P, CellP);}
+static inline double dp_subcycle_raw_work(int i) {return g_dprec ? fabs((double) g_dprec[i].subcycle_work) : domain_subcycle_raw_work_core(i, P, CellP);}
+static inline double dp_subcycle_hifreq_raw_work(int i) {return g_dprec ? ((g_dprec[i].subcycle_work < 0.0f) ? -(double) g_dprec[i].subcycle_work : 0.0) : domain_subcycle_hifreq_raw_work_core(i, P, CellP);}
 #endif
 #ifdef SUBFIND
 /* left out of a SUBFIND group decomposition */
@@ -977,7 +978,7 @@ static void domain_init_subcycle_work_total(void)
                     if(w > 0.0)
                     {
                         my_raw[tb] += w;
-                        const double whi = domain_subcycle_hifreq_raw_work_from_raw(w);
+                        const double whi = dp_subcycle_hifreq_raw_work(i);
                         if(whi > 0.0) {my_hi_raw[tb] += whi;}
                     }
                 }
@@ -1008,7 +1009,7 @@ static void domain_init_subcycle_work_total(void)
                 if(w > 0.0)
                 {
                     local_raw[tb] += w;
-                    const double whi = domain_subcycle_hifreq_raw_work_from_raw(w);
+                    const double whi = dp_subcycle_hifreq_raw_work(i);
                     if(whi > 0.0) {local_hi_raw[tb] += whi;}
                 }
             }
@@ -11341,7 +11342,7 @@ static void domain_sumCost_impl(int skip_walk_toptree, int reuse_device_hist)
                     const int sb_ = (int) SubcycleBandForBin[tb_]; \
                     if(sb_ >= 0 && sb_ < NumSubcycleTotalBands && sb_ < nsub_alloc) {wsub[(size_t) sb_ * (size_t)(stride) + (size_t)(no)] += (float) raw_s_;} \
                     if(NumSubcycleHiBands > 0) { \
-                        const double raw_shi_ = domain_subcycle_hifreq_raw_work_from_raw(raw_s_); \
+                        const double raw_shi_ = dp_subcycle_hifreq_raw_work(n); \
                         if(raw_shi_ > 0.0) { \
                             const int sb_hi_ = (int) SubcycleHiBandForBin[tb_]; \
                             const int hi_slot_ = NumSubcycleTotalBands + sb_hi_; \
