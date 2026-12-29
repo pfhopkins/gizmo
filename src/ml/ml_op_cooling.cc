@@ -4394,18 +4394,22 @@ static void rtchem_ingest_captured_rows(void)
                 if(!std::isfinite(dz0) || fabs(dz0) > nb.max_abs_dlogit[0]) {continue;}
                 const double p0 = rtchem_sigmoid(r.xraw[4] + dz0);
                 const double e0 = p0 - r.y1[0];
-                se += e0 * e0;
+                double row_se = e0 * e0;
 #ifdef RT_CHEM_PHOTOION_HE
                 const double dz1 = nb.y_scale[1] * yo[1];
                 const double dz2 = nb.y_scale[2] * yo[2];
                 if(!std::isfinite(dz1) || !std::isfinite(dz2) ||
                    fabs(dz1) > nb.max_abs_dlogit[1] || fabs(dz2) > nb.max_abs_dlogit[2]) {continue;}
-                const double p1 = rtchem_sigmoid(r.xraw[5] + dz1);
-                const double p2 = rtchem_sigmoid(r.xraw[6] + dz2);
+                const double f1_raw = rtchem_sigmoid(r.xraw[5] + dz1);
+                const double f2_raw = rtchem_sigmoid(r.xraw[6] + dz2);
+                if(!std::isfinite(f1_raw) || !std::isfinite(f2_raw) || (f1_raw + f2_raw) > 1.05) {continue;}
+                const double p1 = std::max(0.0, std::min(1.0, f1_raw));
+                const double p2 = std::max(0.0, std::min(1.0 - p1, f2_raw));
                 const double e1 = p1 - r.y1[1];
                 const double e2 = p2 - r.y1[2];
-                se += e1 * e1 + e2 * e2;
+                row_se += e1 * e1 + e2 * e2;
 #endif
+                se += row_se;
                 n_ev++;
             }
             g_rtchem_ctx.audit_se_loc  += se;
@@ -4566,7 +4570,6 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                         bool all_comp_ok = true;
                         for(int c = 0; c < n_comp; c++) {
                             double se = 0.0, sdf2 = 0.0, sum_e = 0.0, max_e = 0.0;
-                            double sum_f1 = 0.0, sum_f12 = 0.0, sum_ef1 = 0.0;
                             for(int s = 0; s < nv; s++) {
                                 const double *rec = &g_rtchem_ctx.val_recs[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
                                 double yo[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
@@ -4574,33 +4577,163 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                 const double z0  = rec[4 + c] * nb.half[4 + c] + nb.mid[4 + c];
                                 const double dz  = nb.y_scale[c] * yo[c];
                                 if(!std::isfinite(dz) || fabs(dz) > nb.max_abs_dlogit[c]) {all_comp_ok = false; break;}
-                                const double fp  = rtchem_sigmoid(z0 + dz);
+                                double fp = rtchem_sigmoid(z0 + dz);
+#ifdef RT_CHEM_PHOTOION_HE
+                                if(c == 2) {
+                                    const double z0_1 = rec[5] * nb.half[5] + nb.mid[5];
+                                    const double dz_1 = nb.y_scale[1] * yo[1];
+                                    if(!std::isfinite(dz_1) || fabs(dz_1) > nb.max_abs_dlogit[1]) {all_comp_ok = false; break;}
+                                    const double f1_p = rtchem_sigmoid(z0_1 + dz_1);
+                                    if((f1_p + fp) > 1.05) {all_comp_ok = false; break;}
+                                    fp = std::max(0.0, std::min(1.0 - std::max(0.0, std::min(1.0, f1_p)), fp));
+                                }
+#endif
                                 const double ft  = rec[ML_RTCHEM_IN_DIM + c]; /* physical y1 stored in val_recs */
                                 const double f0  = g_rtchem_ctx.val_x0_lin[(size_t)s * (size_t)ML_RTCHEM_OUT_DIM + (size_t)c];
                                 const double err = fp - ft;
                                 const double df  = ft - f0;
-                                se      += err * err;
-                                sdf2    += df * df;
-                                sum_e   += err;
-                                sum_f1  += ft;
-                                sum_f12 += ft * ft;
-                                sum_ef1 += err * ft;
+                                se    += err * err;
+                                sdf2  += df * df;
+                                sum_e += err;
                                 if(fabs(err) > max_e) {max_e = fabs(err);}
                             }
                             if(!all_comp_ok) {break;}
-                            const double rmse   = sqrt(se / (double)nv);
-                            const double rms_df = sqrt(sdf2 / (double)nv);
-                            const double mean_e = sum_e / (double)nv;
-                            const double mu_f1  = sum_f1 / (double)nv;
-                            const double var_f1 = std::max(0.0, (sum_f12 / (double)nv) - mu_f1 * mu_f1);
-                            const double cov_ef = (sum_ef1 / (double)nv) - mean_e * mu_f1;
+                            const double rmse     = sqrt(se / (double)nv);
+                            const double rms_df   = sqrt(sdf2 / (double)nv);
+                            const double mean_e   = sum_e / (double)nv;
                             const double rmse_lim = std::min(0.012, 0.25 * rms_df + 0.0025);
                             const double bias_lim = std::min(0.0025, 0.05 * rms_df + 0.0005);
-                            const bool slope_ok   = (var_f1 <= 1.0e-4) || (fabs(cov_ef / var_f1) <= 0.005);
                             if(!std::isfinite(rmse) || rmse > rmse_lim || max_e > 0.08 ||
-                               fabs(mean_e) > bias_lim || !slope_ok) {
+                               fabs(mean_e) > bias_lim) {
                                 all_comp_ok = false;
                                 break;
+                            }
+                        }
+                        /* 8-step repeated-map rollout stability check against exact native semi-implicit
+                         * photoionization update using deployed decode/closure (no low-variance bypass!). */
+                        if(all_comp_ok) {
+                            const double fac_cgs = UNIT_TIME_IN_CGS / (UNIT_LENGTH_IN_CGS * UNIT_LENGTH_IN_CGS * UNIT_LENGTH_IN_CGS);
+#ifdef RT_CHEM_PHOTOION_HE
+                            const double y_fac_he = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+#endif
+                            double roll_se = 0.0, roll_max = 0.0;
+                            long long roll_cnt = 0LL;
+                            const int n_roll_rows = std::min(nv, 128);
+                            const int r_stride    = std::max(1, nv / std::max(1, n_roll_rows));
+                            for(int s = 0; s < nv && all_comp_ok; s += r_stride) {
+                                const double *rec = &g_rtchem_ctx.val_recs[(size_t)s * (size_t)ML_RTCHEM_STRIDE];
+                                double xraw_r[ML_RTCHEM_IN_DIM];
+                                for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
+                                    xraw_r[d] = rec[d] * nb.half[d] + nb.mid[d];
+                                }
+                                const double nH    = exp(xraw_r[0]);
+                                const double temp  = std::max(1.0, exp(xraw_r[1]));
+                                const double k_hi  = std::max(0.0, exp(xraw_r[2]) - 1.0e-30);
+                                const double dtime = std::max(0.0, exp(xraw_r[3]) - 1.0e-30);
+                                const double gamma_HI  = 5.85e-11 * sqrt(temp) * exp(-157809.1 / temp) / (1.0 + sqrt(temp / 1.0e5)) * fac_cgs;
+                                const double alpha_HII = 2.59e-13 * pow(temp / 1.0e4, -0.7) * fac_cgs;
+#ifdef RT_CHEM_PHOTOION_HE
+                                const double k_he1      = std::max(0.0, exp(xraw_r[7]) - 1.0e-30);
+                                const double k_he2      = std::max(0.0, exp(xraw_r[8]) - 1.0e-30);
+                                const double gamma_HeI  = 2.38e-11 * sqrt(temp) * exp(-285335.4 / temp) / (1.0 + sqrt(temp / 1.0e5)) * fac_cgs;
+                                const double gamma_HeII = 5.68e-12 * sqrt(temp) * exp(-631515.0 / temp) / (1.0 + sqrt(temp / 1.0e5)) * fac_cgs;
+                                const double alpha_HeII = 1.5e-10 * pow(temp, -0.6353) * fac_cgs;
+                                const double alpha_HeIII = 3.36e-10 / sqrt(temp) * pow(temp / 1.0e3, -0.2) / (1.0 + pow(temp / 1.0e6, 0.7)) * fac_cgs;
+#endif
+                                double f_ml[ML_RTCHEM_OUT_DIM], f_nat[ML_RTCHEM_OUT_DIM];
+                                for(int c = 0; c < ML_RTCHEM_OUT_DIM; c++) {
+                                    f_ml[c] = f_nat[c] = g_rtchem_ctx.val_x0_lin[(size_t)s * (size_t)ML_RTCHEM_OUT_DIM + (size_t)c];
+                                }
+                                double ne_nat = f_nat[0];
+#ifdef RT_CHEM_PHOTOION_HE
+                                ne_nat += y_fac_he * (f_nat[1] + 2.0 * f_nat[2]);
+#endif
+                                for(int step = 0; step < 8; step++) {
+                                    /* Exact native semi-implicit step (matching src/radiation/rt_chem.cc:80-165) */
+                                    const double A_n = dtime * gamma_HI * nH * ne_nat;
+                                    const double B_n = dtime * k_hi;
+                                    const double C_n = dtime * alpha_HII * nH * ne_nat;
+                                    f_nat[0] = std::max(0.0, std::min(1.0, (f_nat[0] + B_n + A_n) / (1.0 + B_n + C_n + A_n)));
+                                    ne_nat = f_nat[0];
+#ifdef RT_CHEM_PHOTOION_HE
+                                    ne_nat += y_fac_he * (f_nat[1] + 2.0 * f_nat[2]);
+                                    const double D_n = dtime * gamma_HeII * nH * ne_nat;
+                                    const double E_n = dtime * alpha_HeIII * nH * ne_nat;
+                                    const double F_n = dtime * gamma_HeI * nH * ne_nat;
+                                    const double J_n = dtime * alpha_HeII * nH * ne_nat;
+#ifndef RT_PHOTOION_MULTIFREQUENCY
+                                    const double G_n = 0.0, L_n = 0.0;
+#else
+                                    const double G_n = dtime * k_he1, L_n = dtime * k_he2;
+#endif
+                                    double nh2 = (f_nat[1] + G_n + F_n - ((G_n + F_n - E_n) / (1.0 + E_n)) * f_nat[2]) /
+                                                 (1.0 + G_n + F_n + D_n + J_n + ((G_n + F_n - E_n) / (1.0 + E_n)) * (D_n + L_n));
+                                    nh2 = std::max(0.0, std::min(1.0, nh2));
+                                    double nh3 = std::max(0.0, std::min(1.0 - nh2, (f_nat[2] + (D_n + L_n) * nh2) / (1.0 + E_n)));
+                                    f_nat[1] = nh2;
+                                    f_nat[2] = nh3;
+                                    ne_nat   = f_nat[0] + y_fac_he * (f_nat[1] + 2.0 * f_nat[2]);
+#endif
+                                    /* Deployed ML step with exact OOD box & decode/closure */
+                                    xraw_r[4] = rtchem_logit(f_ml[0]);
+#ifdef RT_CHEM_PHOTOION_HE
+                                    xraw_r[5] = rtchem_logit(f_ml[1]);
+                                    xraw_r[6] = rtchem_logit(f_ml[2]);
+#endif
+                                    double xin_r[ML_RTCHEM_IN_DIM];
+                                    bool in_box = true;
+                                    for(int d = 0; d < ML_RTCHEM_IN_DIM; d++) {
+                                        xin_r[d] = (xraw_r[d] - nb.mid[d]) / nb.half[d];
+                                        if(!std::isfinite(xin_r[d]) || fabs(xin_r[d]) > 1.15) {in_box = false; break;}
+                                    }
+                                    if(!in_box) {
+                                        /* Deployed operator falls back to native when state exits OOD box */
+                                        for(int c = 0; c < n_comp; c++) {f_ml[c] = f_nat[c];}
+                                        continue;
+                                    }
+                                    double yo_r[ML_RTCHEM_OUT_DIM] = {0.0, 0.0, 0.0};
+                                    rtchem_eval_mlp_impl(par.data(), xin_r, yo_r);
+                                    const double dz0 = nb.y_scale[0] * yo_r[0];
+                                    if(!std::isfinite(dz0) || fabs(dz0) > nb.max_abs_dlogit[0]) {
+                                        for(int c = 0; c < n_comp; c++) {f_ml[c] = f_nat[c];}
+                                        continue;
+                                    }
+                                    const double m0 = rtchem_sigmoid(xraw_r[4] + dz0);
+#ifdef RT_CHEM_PHOTOION_HE
+                                    const double dz1 = nb.y_scale[1] * yo_r[1];
+                                    const double dz2 = nb.y_scale[2] * yo_r[2];
+                                    if(!std::isfinite(dz1) || !std::isfinite(dz2) ||
+                                       fabs(dz1) > nb.max_abs_dlogit[1] || fabs(dz2) > nb.max_abs_dlogit[2]) {
+                                        for(int c = 0; c < n_comp; c++) {f_ml[c] = f_nat[c];}
+                                        continue;
+                                    }
+                                    const double m1_raw = rtchem_sigmoid(xraw_r[5] + dz1);
+                                    const double m2_raw = rtchem_sigmoid(xraw_r[6] + dz2);
+                                    if(!std::isfinite(m1_raw) || !std::isfinite(m2_raw) || (m1_raw + m2_raw) > 1.05) {
+                                        for(int c = 0; c < n_comp; c++) {f_ml[c] = f_nat[c];}
+                                        continue;
+                                    }
+                                    f_ml[0] = m0;
+                                    f_ml[1] = std::max(0.0, std::min(1.0, m1_raw));
+                                    f_ml[2] = std::max(0.0, std::min(1.0 - f_ml[1], m2_raw));
+#else
+                                    f_ml[0] = m0;
+#endif
+                                    for(int c = 0; c < n_comp; c++) {
+                                        const double e_r = fabs(f_ml[c] - f_nat[c]);
+                                        roll_se += e_r * e_r;
+                                        if(e_r > roll_max) {roll_max = e_r;}
+                                        roll_cnt++;
+                                    }
+                                }
+                            }
+                            if(roll_cnt < 8) {
+                                all_comp_ok = false;
+                            } else {
+                                const double roll_rmse = sqrt(roll_se / (double)roll_cnt);
+                                if(!std::isfinite(roll_rmse) || roll_rmse > 0.025 || roll_max > 0.10) {
+                                    all_comp_ok = false;
+                                }
                             }
                         }
                         state = all_comp_ok ? 1 : -1;
