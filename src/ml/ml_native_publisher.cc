@@ -27,6 +27,13 @@ using Pinned = Kokkos::HIPHostPinnedSpace;
 #else
 using Pinned = Kokkos::HostSpace;
 #endif
+using MarkerSpace = Pinned;
+using Markers = Kokkos::View<ml_owner::Handle *, MarkerSpace>;
+using HostHandles = Kokkos::View<ml_owner::Handle *, Kokkos::HostSpace>;
+using HostSeen = Kokkos::View<size_t *, Kokkos::HostSpace>;
+static_assert(sizeof(ml_owner::Handle) == 8);
+static_assert(Kokkos::SpaceAccessibility<Kokkos::HostSpace, MarkerSpace>::accessible);
+static_assert(Kokkos::SpaceAccessibility<Exec, MarkerSpace>::accessible);
 constexpr bool host_backend = std::is_same_v<Device, Kokkos::HostSpace>;
 
 bool add(size_t &a, size_t b) noexcept
@@ -127,19 +134,23 @@ bool valid_map(const Permutation &map, size_t owned) noexcept
     return true;
 }
 struct Resources {
-    Buffer<ml_owner::Handle> markers, gathered;
+    Markers markers;
+    Buffer<ml_owner::Handle> gathered;
     Buffer<size_t> indices, seen;
+    HostHandles host_gathered;
+    HostSeen host_seen;
     Buffer<ml_state::DeviceOwnerSlot> lookup;
     Kokkos::View<size_t *, Pinned> host_indices;
     Memory bytes{};
 };
 // Exact allocated element extents, including a partially allocated successor.
-void resource_bytes(const Resources &r, size_t &backend, size_t &pinned) noexcept
+void resource_bytes(const Resources &r, size_t &backend, size_t &pinned, size_t &host_map) noexcept
 {
-    backend = r.markers.span()*sizeof(ml_owner::Handle) + r.gathered.span()*sizeof(ml_owner::Handle)
+    backend = r.gathered.span()*sizeof(ml_owner::Handle)
         + r.indices.span()*sizeof(size_t) + r.seen.span()*sizeof(size_t)
         + r.lookup.span()*sizeof(ml_state::DeviceOwnerSlot);
-    pinned = r.host_indices.span()*sizeof(size_t);
+    pinned = r.host_indices.span()*sizeof(size_t) + r.markers.span()*sizeof(ml_owner::Handle);
+    host_map = r.host_gathered.span()*sizeof(ml_owner::Handle) + r.host_seen.span()*sizeof(size_t);
 }
 auto growth_range(const Exec &exec, size_t count)
 {
@@ -157,7 +168,9 @@ struct GrowthClear {
     KOKKOS_INLINE_FUNCTION void operator()(size_t i) const {lookup(i) = {};}
 };
 struct GrowthRows {
-    Buffer<ml_owner::Handle> old_markers, markers;
+    // Device execution reads and writes pinned Handles: 16 logical bytes per
+    // owned row, charged as remote coherent traffic rather than HBM traffic.
+    Markers old_markers, markers;
     Buffer<size_t> indices, seen;
     size_t owned;
     KOKKOS_INLINE_FUNCTION void operator()(size_t i) const
@@ -214,8 +227,11 @@ struct Impl {
     Storage marker_binding{};
     Memory bytes{};
     ml_owner::Table table;
-    Buffer<ml_owner::Handle> markers, gathered;
+    Markers markers;
+    Buffer<ml_owner::Handle> gathered;
     Buffer<size_t> indices, seen;
+    HostHandles host_gathered;
+    HostSeen host_seen;
     Buffer<ml_state::DeviceOwnerSlot> lookup;
     Kokkos::View<ml_state::DeviceNativeControl, Device> control;
     Kokkos::View<ml_state::DeviceNativeControl, Pinned> host_control;
@@ -240,6 +256,8 @@ struct Impl {
     // Completion receipts survive host-only publication rejections. last is
     // diagnostic status and cannot authenticate a previously completed queue.
     bool revoke_completed = false, permutation_completed = false;
+    bool host_map_applied = false;
+    uint64_t host_map_revoke = 0;
     size_t aggregate_prefix = 0, aggregate_blocks = 0, aggregate_expected_blocks = 0;
     explicit Impl(const Exec &instance) : exec(instance) {}
     ~Impl() {if(event_created) {completion.destroy();}}
@@ -295,13 +313,13 @@ bool reservation_memory(size_t capacity, size_t initial_owners, Memory &out) noe
        !add(next.map_bytes, indices) || !add(next.map_bytes, seen) ||
        !product(next.lookup_slots, sizeof(ml_state::DeviceOwnerSlot), next.lookup_bytes)) {return false;}
     next.control_status_bytes = sizeof(ml_state::DeviceNativeControl)+sizeof(Status);
-    next.backend_bytes = next.marker_bytes;
+    next.backend_bytes = 0;
     if(!add(next.backend_bytes, next.map_bytes) || !add(next.backend_bytes, next.lookup_bytes) ||
        !add(next.backend_bytes, next.control_status_bytes)) {return false;}
     next.pinned_bytes = next.control_status_bytes;
-    if(!add(next.pinned_bytes, indices)) {return false;}
-    next.startup_staging_bytes = next.marker_bytes;
-    if(!add(next.startup_staging_bytes, next.lookup_bytes)) {return false;}
+    if(!add(next.pinned_bytes, indices) || !add(next.pinned_bytes, next.marker_bytes) ||
+       !add(next.host_map_bytes, gathered) || !add(next.host_map_bytes, seen)) {return false;}
+    next.startup_staging_bytes = next.lookup_bytes;
     next.host_control_bytes = sizeof(Impl);
     if(!ml_owner::Table::reservation_bytes(capacity, next.host_table_bytes)) {return false;}
     out = next; return true;
@@ -328,7 +346,7 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
     if(!reservation_memory(capacity, native.owned, bytes)) {return Code::NeedsPreparation;}
     size_t host = bytes.host_control_bytes, device = bytes.backend_bytes;
     if(!add(host, bytes.pinned_bytes) || !add(host, bytes.startup_staging_bytes) ||
-       !add(host, bytes.host_table_bytes)) {return Code::NeedsPreparation;}
+       !add(host, bytes.host_table_bytes) || !add(host, bytes.host_map_bytes)) {return Code::NeedsPreparation;}
     if constexpr(host_backend) {if(!add(host, device)) {return Code::NeedsPreparation;} device = 0;}
     if(!gizmo_tree_speculative_grow_fits(host, device)) {return Code::NeedsPreparation;}
     Impl *next = nullptr;
@@ -337,17 +355,18 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
         if(next->table.initialize(scope) != ml_owner::Status::Ready ||
            next->table.reserve(capacity) != ml_owner::Status::Ready) {delete next; return Code::NeedsPreparation;}
         next->table_allocated_bytes = bytes.host_table_bytes;
-        next->markers = Buffer<ml_owner::Handle>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_markers"), capacity);
+        next->markers = Markers(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_markers"), capacity);
         next->gathered = Buffer<ml_owner::Handle>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_gathered"), capacity);
         next->indices = Buffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_indices"), capacity);
         next->seen = Buffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_seen"), capacity);
+        next->host_gathered = HostHandles(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlnh_gath"), capacity);
+        next->host_seen = HostSeen(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlnh_seen"), capacity);
         next->lookup = Buffer<ml_state::DeviceOwnerSlot>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_lookup"), bytes.lookup_slots);
         next->control = decltype(next->control)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_control"));
         next->host_control = decltype(next->host_control)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_control"));
         next->status = decltype(next->status)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_status"));
         next->host_status = decltype(next->host_status)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_status"));
         next->host_indices = decltype(next->host_indices)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_host_indices"), capacity);
-        Kokkos::View<ml_owner::Handle *, Kokkos::HostSpace> markers("ml_native_initial_markers", capacity);
         Kokkos::View<ml_state::DeviceOwnerSlot *, Kokkos::HostSpace> lookup("ml_native_initial_lookup", bytes.lookup_slots);
         for(size_t row = 0; row < native.owned; ++row) {
             ml_owner::Handle handle = 0; ml_owner::Record record{}; uint64_t version = 0;
@@ -359,13 +378,12 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
             handle_watermark_ = std::max(handle_watermark_, issued.handle_watermark);
             if(minted != ml_owner::Status::Ready ||
                !next->table.lookup(handle, record, version)) {delete next; return Code::Exhausted;}
-            markers(row) = handle;
+            next->markers(row) = handle;
             size_t slot = ml_state::device_owner_hash(handle) & (bytes.lookup_slots-1);
             while(lookup(slot).handle) {slot = (slot+1) & (bytes.lookup_slots-1);}
             lookup(slot) = {handle, record.token, version};
         }
         next->host_control() = {};
-        Kokkos::deep_copy(next->exec, next->markers, markers);
         Kokkos::deep_copy(next->exec, next->lookup, lookup);
         Kokkos::deep_copy(next->exec, next->control, next->host_control);
         // Reservation is the only allocation/warmup/fence path. No native rows
@@ -675,6 +693,44 @@ Code Publisher::seal_host_permutation()
     else {impl->fail_aggregate();}
     return submitted;
 }
+Code Publisher::seal_native_host_permutation(uint64_t expected_revoke)
+{
+    auto *impl = static_cast<Impl *>(impl_);
+    if(!impl) {return Code::NeedsPreparation;}
+    if(impl->poisoned) {return Code::IntegrityFault;}
+    // Never alter last or pinned status/control: the own Revoke may still be
+    // using those disjoint buffers. Native authority excludes payload readers.
+    if(!impl->aggregate_open || impl->host_map_applied) {return Code::Invalid;}
+    const bool chain_revoke = impl->inflight && impl->last.operation == Operation::Revoke &&
+        impl->last.generation == expected_revoke;
+    if(impl->lease || impl->successor_present || (impl->inflight && !chain_revoke)) {return Code::Busy;}
+    if(!expected_revoke || expected_revoke != impl->revoke_generation ||
+       !impl->closing || impl->published || impl->map_failed || !impl->binding_valid ||
+       impl->permutation_pending || (!chain_revoke && (!impl->mutating || !impl->revoke_completed)) ||
+       impl->aggregate_failed || impl->aggregate_prefix != impl->native.owned ||
+       impl->aggregate_blocks != impl->aggregate_expected_blocks) {return impl->fail_aggregate();}
+    Storage native{};
+    if(!impl->read(native) || !same_marker_binding(native, impl->marker_binding)) {return impl->fail_aggregate();}
+    const size_t owned = native.owned;
+    for(size_t row = 0; row < owned; ++row) {impl->host_seen(row) = 0;}
+    for(size_t row = 0; row < owned; ++row) {
+        const size_t source = impl->host_indices(row);
+        if(source >= owned || impl->host_seen(source)) {return impl->fail_aggregate();}
+        const auto handle = impl->markers(source);
+        if(!handle) {return impl->fail_aggregate();}
+        impl->host_seen(source) = 1;
+        impl->host_gathered(row) = handle;
+    }
+    Storage current{};
+    if(!impl->read(current) || !same_marker_binding(current, native)) {return impl->fail_aggregate();}
+    // Validation is complete. Close aggregate admission and invalidate the old
+    // binding before any canonical write, making application strictly one-shot.
+    impl->aggregate_open = false; impl->binding_valid = false;
+    impl->permutation_pending = true; impl->permutation_completed = false;
+    impl->host_map_applied = true; impl->host_map_revoke = expected_revoke;
+    for(size_t row = 0; row < owned; ++row) {impl->markers(row) = impl->host_gathered(row);}
+    return Code::Ready;
+}
 Code Publisher::permute(Permutation map)
 {return enqueue_permutation(map, false);}
 namespace {
@@ -705,7 +761,8 @@ Code enqueue_native_permutation(Impl *impl, Permutation map, bool staged, uint64
     ++watermark; impl->inflight = true; impl->mutating = true;
     impl->last = {watermark, 0, 0, Operation::Permute};
     const auto status = impl->status;
-    const auto markers = impl->markers, gathered = impl->gathered;
+    const auto markers = impl->markers;
+    const auto gathered = impl->gathered;
     const auto seen = impl->seen, indices = impl->indices;
     const auto lookup = impl->lookup;
     const auto first = map.first, count = map.count, slots = impl->bytes.lookup_slots;
@@ -766,8 +823,11 @@ Code Publisher::accept_permutation()
     if(impl->poisoned) {return Code::IntegrityFault;}
     if(impl->inflight || impl->lease || impl->aggregate_open) {return Code::Busy;}
     if(impl->map_failed) {return Code::Invalid;}
+    const bool completed_map = impl->host_map_applied
+        ? impl->host_map_revoke == impl->revoke_generation
+        : impl->permutation_completed;
     if(!impl->closing || !impl->mutating || impl->published || impl->binding_valid ||
-       !impl->permutation_pending || !impl->permutation_completed || !impl->revoke_completed) {
+       !impl->permutation_pending || !completed_map || !impl->revoke_completed) {
         return Code::NeedsPreparation;
     }
     Storage native{};
@@ -777,6 +837,7 @@ Code Publisher::accept_permutation()
     impl->marker_binding = native; impl->native = native;
     impl->binding_valid = true; impl->permutation_pending = false;
     impl->permutation_completed = false;
+    impl->host_map_applied = false; impl->host_map_revoke = 0;
     return Code::Ready;
 }
 
@@ -814,6 +875,7 @@ Code Publisher::prepare_capacity_growth(size_t capacity)
     // Existing allocations are already deducted from physical headroom. Price
     // only new backing here; retain old+new separately as the Table peak.
     size_t host = next.pinned_bytes, device = next.backend_bytes;
+    if(!add(host, next.host_map_bytes)) {return Code::NeedsPreparation;}
     if(table_grows && (!add(peak_table, next.host_table_bytes) ||
                        !add(host, next.host_table_bytes))) {return Code::NeedsPreparation;}
     if constexpr(host_backend) {if(!add(host, device)) {return Code::NeedsPreparation;} device = 0;}
@@ -823,10 +885,12 @@ Code Publisher::prepare_capacity_growth(size_t capacity)
     impl->closing = true; impl->published = false;
     auto &r = impl->successor;
     try {
-        r.markers = Buffer<ml_owner::Handle>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_mark"), capacity);
+        r.markers = Markers(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_mark"), capacity);
         r.gathered = Buffer<ml_owner::Handle>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_gath"), capacity);
         r.indices = Buffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_idx"), capacity);
         r.seen = Buffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_seen"), capacity);
+        r.host_gathered = HostHandles(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlnh_gath"), capacity);
+        r.host_seen = HostSeen(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlnh_seen"), capacity);
         r.lookup = Buffer<ml_state::DeviceOwnerSlot>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_lookup"), next.lookup_slots);
         r.host_indices = decltype(r.host_indices)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "mlng_hostidx"), capacity);
         impl->table_growth_peak_bytes = peak_table;
@@ -893,6 +957,7 @@ Code Publisher::accept_capacity_growth()
     using std::swap;
     swap(impl->markers, r.markers); swap(impl->gathered, r.gathered);
     swap(impl->indices, r.indices); swap(impl->seen, r.seen);
+    swap(impl->host_gathered, r.host_gathered); swap(impl->host_seen, r.host_seen);
     swap(impl->lookup, r.lookup); swap(impl->host_indices, r.host_indices);
     impl->bytes = r.bytes;
     impl->bytes.control_status_bytes = old.control_status_bytes;
@@ -966,16 +1031,19 @@ Memory Publisher::memory() const noexcept
     Memory out = impl->bytes;
     out.startup_staging_bytes = 0; // startup images are no longer allocated
     out.host_table_bytes = impl->table_allocated_bytes;
-    resource_bytes(impl->successor, out.pending_backend_bytes, out.pending_pinned_bytes);
-    resource_bytes(impl->retired, out.retired_backend_bytes, out.retired_pinned_bytes);
+    resource_bytes(impl->successor, out.pending_backend_bytes, out.pending_pinned_bytes, out.pending_host_map_bytes);
+    resource_bytes(impl->retired, out.retired_backend_bytes, out.retired_pinned_bytes, out.retired_host_map_bytes);
     out.total_backend_bytes = out.backend_bytes + out.pending_backend_bytes + out.retired_backend_bytes;
     out.total_pinned_bytes = out.pinned_bytes + out.pending_pinned_bytes + out.retired_pinned_bytes;
+    out.total_host_map_bytes = out.host_map_bytes + out.pending_host_map_bytes + out.retired_host_map_bytes;
     if(impl->poisoned) {
         out.quarantined_backend_bytes = out.total_backend_bytes;
         out.quarantined_pinned_bytes = out.total_pinned_bytes;
+        out.quarantined_host_map_bytes = out.total_host_map_bytes;
     } else if(impl->growth_failed) {
         out.quarantined_backend_bytes = out.pending_backend_bytes;
         out.quarantined_pinned_bytes = out.pending_pinned_bytes;
+        out.quarantined_host_map_bytes = out.pending_host_map_bytes;
     }
     out.table_growth_peak_bytes = impl->table_growth_peak_bytes;
     return out;
@@ -1038,7 +1106,8 @@ Code NativeObserver::reject_change(Code reason) noexcept
 }
 Code NativeObserver::settle_before_begin()
 {
-    if(state_ == State::Publish || state_ == State::Map || state_ == State::StorageAwait || state_ == State::PhaseAwait) {
+    if(state_ == State::Publish || state_ == State::Map || state_ == State::StorageAwait ||
+       state_ == State::PhaseAwait || state_ == State::HostAwait) {
         const auto code = poll();
         if(code != Code::Ready && code != Code::Stale) {return reject_change(code);}
     }
@@ -1143,6 +1212,7 @@ Code NativeObserver::peano_begin(std::uint64_t ticket, std::size_t expected_bloc
     const auto code = publisher_->begin_host_permutation(execution_,expected_blocks);
     if(code == Code::Busy) {return fault();}
     if(code != Code::Ready && code != Code::Pending) {return reject_change(code);}
+    mutation_generation_ = publisher_->revoke_generation();
     permit_ = ticket; state_ = State::Peano; return Code::Ready;
 }
 Code NativeObserver::peano_block(const void *mp, std::size_t stride, std::size_t offset,
@@ -1160,15 +1230,40 @@ Code NativeObserver::peano_block(const void *mp, std::size_t stride, std::size_t
     const auto code = publisher_->stage_host_permutation({mp,count*stride,stride,offset,first,count,Index::SignedInt,MapSpace::Host});
     return code == Code::Ready ? code : fault();
 }
+Code NativeObserver::peano_apply_host_map()
+{
+    if(!current(permit_)) {return fault();}
+    if(state_ == State::ColdPeano) {return publisher_->owners() ? fault() : Code::Ready;}
+    if(state_ != State::Peano) {return reject_change(Code::Invalid);}
+    if(!cardinality_current()) {return reconcile();}
+    const auto code = publisher_->seal_native_host_permutation(mutation_generation_);
+    if(code != Code::Ready) {return fault();}
+    state_ = State::HostApplied; return Code::Ready;
+}
+Code NativeObserver::accept_host_peano()
+{
+    if(!current(permit_)) {return fault();}
+    if(!cardinality_current()) {return reconcile();}
+    auto accepted = publisher_->accept_permutation();
+    if(accepted == Code::Busy) {
+        Status status{}; const auto code = publisher_->poll(status);
+        if(code == Code::Pending) {state_ = State::HostAwait; return code;}
+        if(code != Code::Ready || !mutation_receipt(status, mutation_generation_)) {return fault();}
+        accepted = publisher_->accept_permutation();
+    }
+    if(accepted != Code::Ready) {return fault();}
+    state_ = State::Changed; return Code::Ready;
+}
 Code NativeObserver::peano_end(bool success)
 {
-    if(state_ != State::Peano && state_ != State::ColdPeano) {return reject_change(Code::Invalid);}
+    if(state_ != State::Peano && state_ != State::ColdPeano && state_ != State::HostApplied) {return reject_change(Code::Invalid);}
     const bool cold = state_ == State::ColdPeano;
     if(cold && publisher_->owners()) {return fault();}
     if(!current(permit_) || !authority_.record_change(authority_.context,permit_,NativeChange::Layout,success)) {return fault();}
     if(!success) {return fault();}
     if(cold) {state_ = State::Cold; return Code::Ready;}
     if(!cardinality_current()) {return reconcile();}
+    if(state_ == State::HostApplied) {return accept_host_peano();}
     const auto code = publisher_->seal_host_permutation();
     if(code != Code::Pending) {return fault();}
     state_ = State::Map; return code;
@@ -1176,6 +1271,7 @@ Code NativeObserver::peano_end(bool success)
 Code NativeObserver::poll()
 {
     if(state_ == State::Reconcile) {return Code::NeedsPreparation;}
+    if(state_ == State::HostAwait) {return accept_host_peano();}
     if(state_ == State::StorageAwait) {return current(permit_) ? accept_storage() : fault();}
     if(state_ == State::PhaseAwait) {
         Status status{}; const auto code = publisher_->poll(status);

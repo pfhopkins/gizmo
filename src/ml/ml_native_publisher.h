@@ -61,6 +61,9 @@ struct Memory {
     size_t total_backend_bytes = 0, total_pinned_bytes = 0;
     size_t quarantined_backend_bytes = 0, quarantined_pinned_bytes = 0;
     size_t table_growth_peak_bytes = 0;
+    size_t host_map_bytes = 0, pending_host_map_bytes = 0;
+    size_t retired_host_map_bytes = 0, total_host_map_bytes = 0;
+    size_t quarantined_host_map_bytes = 0;
 };
 bool reservation_memory(size_t capacity, size_t initial_owners, Memory &) noexcept;
 
@@ -187,8 +190,10 @@ private:
     ml_owner::Handle handle_watermark_ = 0;
     Code release_lease(Lease &);
     Code enqueue_permutation(Permutation, bool staged);
+    Code seal_native_host_permutation(uint64_t expected_revoke);
     bool read_lease(const Lease &, ml_state::DeviceNativeView &) const noexcept;
     friend class Lease;
+    friend class NativeObserver;
 };
 
 enum class NativeChange : std::uint8_t { Storage, Layout };
@@ -235,12 +240,16 @@ public:
     Code peano_begin(std::uint64_t permit, std::size_t expected_blocks);
     Code peano_block(const void *mp, std::size_t stride, std::size_t index_offset,
                      std::size_t first, std::size_t count);
+    // Apply the completed native map before coincidence repair. No queue/event/
+    // fence or Table probes; peano_end records the actual native outcome later.
+    Code peano_apply_host_map();
     Code peano_end(bool native_success); // one aggregate; no poll between blocks
     Code poll(); // nonblocking; at existing native completion boundaries only
     Code publish_readable(std::uint64_t permit); // source supplies actual completed phase
 private:
     enum class State : std::uint8_t { Cold, ColdStorage, ColdPeano, Idle, Changed,
-        Storage, StorageAwait, PhaseAwait, PhaseWrite, Peano, Map, Publish, Reconcile, Fault };
+        Storage, StorageAwait, PhaseAwait, PhaseWrite, Peano, HostApplied, HostAwait,
+        Map, Publish, Reconcile, Fault };
     Publisher *publisher_;
     ml_state::DeviceExecutionRef execution_{};
     NativeAuthority authority_;
@@ -251,6 +260,7 @@ private:
     bool current(std::uint64_t) const noexcept;
     bool cardinality_current() const noexcept;
     Code accept_storage();
+    Code accept_host_peano();
     Code reconcile() noexcept;
     Code fault() noexcept;
     Code reject_change(Code) noexcept;
