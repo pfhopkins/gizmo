@@ -44,11 +44,11 @@ constexpr int ML_DL_SAMPLE_CAP    = 256;    /* max sampled members/rank for shad
 constexpr int ML_DL_AUDIT_CADENCE = 12;     /* forward native shadow audit every 12 live windows */
 constexpr int ML_DL_MAX_RANK_MEM  = 262144; /* bounded per-rank HBM3e scratch (~24 MiB) */
 
-/* Stage 3B-v2.2: 18 scale-free Galilean-invariant multi-scale features -> 32 -> 32 -> 6
- * (1,862 params => 2*w_bytes = 29,792 B < 45,056 B Engine 1 cooperative-warp smem budget!
- * Runs at active_lanes=8 (~70 us single whole-step launch, 0 split-step drops, done>=1 fast!).) */
+/* Stage 3B-v2.3: 18 scale-free Galilean-invariant multi-scale features -> 48 -> 48 -> 6
+ * (3,558 params <= 4,096 ML_MAX_ONLINE_PARAMS, 0 extra HBM; uses Engine 1's L2-backed
+ * cooperative-warp path at active_lanes=8 -> ~50 us single whole-step launch, 0 split drops!) */
 constexpr int ML_DL_KIN_IN        = 18;
-constexpr int ML_DL_KIN_H         = 32;
+constexpr int ML_DL_KIN_H         = 48;
 constexpr int ML_DL_KIN_OUT       = 6;
 constexpr int ML_DL_KIN_STRIDE    = ML_DL_KIN_IN + ML_DL_KIN_OUT + 1; /* 25 <= 32 */
 constexpr double ML_DL_TGT_SCALE  = 0.05;
@@ -125,6 +125,7 @@ struct DlJmpState {
     long long live_promoted  = 0;
     long long train_sub      = 0;
     int       last_had_ml    = 0;
+    int       wins_since_audit = 0; /* per-jmp live windows since THIS jmp last audited */
     std::vector<double> train_rows;
     int       train_n_rows   = 0;
 };
@@ -149,7 +150,7 @@ struct DlCtx {
     bool      inited             = false;
     int       op_kin_id          = -1;
     int       cur_jmp            = 0; /* highest currently certified jmp (0 = none yet, 1..ML_DL_MAX_JMP) */
-    int       wins_since_audit   = 0;
+    int       tot_wins_since_climb = 0;
     int       probe_cooldown     = 0;
 
     /* Live super-step window state (at most one active window at a time) */
@@ -592,14 +593,20 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
     bool want_live = false;
     int  target_jmp = 1;
     if(g_dl_ctx.cur_jmp >= 1) {
-        const bool need_periodic_audit = (g_dl_ctx.wins_since_audit >= ML_DL_AUDIT_CADENCE);
-        const DlJmpState &next_js = g_dl_ctx.jmps[g_dl_ctx.cur_jmp];
-        const bool next_ml_ready = (!next_js.last_had_ml && next_js.train_sub > 0);
-        const bool want_climb = (g_dl_ctx.cur_jmp < ML_DL_MAX_JMP &&
+        /* Per-jmp periodic audit cadence: ONLY audit cur_jmp after cur_jmp ITSELF has executed
+         * ML_DL_AUDIT_CADENCE live windows (fixes bug where jmp=1..4 windows incremented one global
+         * counter and hijacked every aligned jmp=6/7 tick into 13 back-to-back audits / 0 live wins!). */
+        const DlJmpState &cur_js = g_dl_ctx.jmps[g_dl_ctx.cur_jmp - 1];
+        const bool need_periodic_audit = (cur_js.wins_since_audit >= ML_DL_AUDIT_CADENCE);
+        const bool can_climb_idx = (g_dl_ctx.cur_jmp < ML_DL_MAX_JMP);
+        const bool next_ml_ready = can_climb_idx &&
+                                   (!g_dl_ctx.jmps[g_dl_ctx.cur_jmp].last_had_ml &&
+                                     g_dl_ctx.jmps[g_dl_ctx.cur_jmp].train_sub > 0);
+        const bool want_climb = (can_climb_idx &&
                                  g_dl_ctx.probe_cooldown <= 0 &&
-                                 g_dl_ctx.wins_since_audit >= 2 &&
+                                 g_dl_ctx.tot_wins_since_climb >= 2 &&
                                  !g_dl_ctx.shadow.active &&
-                                 (next_js.audit_fail < 2 || next_ml_ready));
+                                 (g_dl_ctx.jmps[g_dl_ctx.cur_jmp].audit_fail < 2 || next_ml_ready));
         if(need_periodic_audit && !g_dl_ctx.shadow.active) {
             want_live  = false;
             target_jmp = g_dl_ctx.cur_jmp;
@@ -626,7 +633,7 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
     }
 #endif
     int chosen_jmp = 0, b_cut = -1;
-    const bool was_climb_probe = (!want_live && g_dl_ctx.cur_jmp >= 1 && target_jmp > g_dl_ctx.cur_jmp);
+    const bool was_audit_or_climb = (!want_live && g_dl_ctx.cur_jmp >= 1);
     const int jmp_lo = want_live ? 1 : target_jmp;
     for(int j = target_jmp; j >= jmp_lo; j--) {
         const int bc = b_min_occ + j;
@@ -644,8 +651,8 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
         b_cut      = bc;
         break;
     }
-    /* If a climb probe for cur_jmp+1 isn't aligned on this tick, fall back to LIVE cur_jmp so we don't waste the tick! */
-    if(chosen_jmp <= 0 && was_climb_probe) {
+    /* If a climb probe or periodic audit for cur_jmp(+1) isn't aligned on this tick, fall back to LIVE <= cur_jmp! */
+    if(chosen_jmp <= 0 && was_audit_or_climb) {
         want_live = true;
         for(int j = g_dl_ctx.cur_jmp; j >= 1; j--) {
             const int bc = b_min_occ + j;
@@ -807,7 +814,8 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
             sh.v_scale      = v_sc;
             sh.r_scale      = r_sc;
             sh.samples.clear();
-            g_dl_ctx.wins_since_audit = 0;
+            g_dl_ctx.jmps[chosen_jmp - 1].wins_since_audit = 0;
+            g_dl_ctx.tot_wins_since_climb = 0;
             if(chosen_jmp > g_dl_ctx.cur_jmp) {g_dl_ctx.probe_cooldown = 4;}
         }
         g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
@@ -852,7 +860,8 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
     g_dl_ctx.win_v_scale    = v_sc;
     g_dl_ctx.win_r_scale    = r_sc;
     g_dl_ctx.win_glob_omega = sum_om_chk;
-    g_dl_ctx.wins_since_audit++;
+    g_dl_ctx.jmps[chosen_jmp - 1].wins_since_audit++;
+    g_dl_ctx.tot_wins_since_climb++;
     if(g_dl_ctx.probe_cooldown > 0) {g_dl_ctx.probe_cooldown--;}
 
     g_dl_ctx.overhead_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_clk).count();
@@ -1536,9 +1545,9 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                     MlDagRequest req{};
                     req.topology_epoch = topo_ep;
                     req.split_seed     = 0x3b1000ULL + (uint64_t)(s_idx * 100 + js.train_sub);
-                    req.total_steps    = 256;
+                    req.total_steps    = 128;
                     req.quantum_steps  = 2;
-                    req.priority       = 4.0;
+                    req.priority       = 2.0;
                     req.warm_start     = (js.train_sub > 0) ? 1 : 0;
                     req.local_only     = 0;
                     req.meta.valid     = 1;
