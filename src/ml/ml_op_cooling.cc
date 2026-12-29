@@ -4609,51 +4609,34 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                 break;
                             }
                         }
-                        /* 8-step repeated-map rollout stability check against exact native semi-implicit
-                         * photoionization update using deployed OOD fallback & decode/closure (no low-variance bypass!). */
+                        /* 8-step repeated-map rollout stability check against the single-source native
+                         * semi-implicit photoionization helper rt_chem_semi_implicit_step() (proto.h),
+                         * using deployed OOD fallback & decode/closure (no low-variance bypass!). */
                         if(all_comp_ok) {
-                            const double fac_cgs = UNIT_TIME_IN_CGS / (UNIT_LENGTH_IN_CGS * UNIT_LENGTH_IN_CGS * UNIT_LENGTH_IN_CGS);
 #ifdef RT_CHEM_PHOTOION_HE
                             const double y_fac_he = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+                            const double inv_y_he = (y_fac_he > 1.0e-30) ? (1.0 / y_fac_he) : 0.0;
 #endif
-                            /* Exact native semi-implicit update matching src/radiation/rt_chem.cc:80-168 */
-                            auto rtchem_native_step_ref = [&](double f[ML_RTCHEM_OUT_DIM], double nH, double temp,
-                                                              double k_hi, double k_he1, double k_he2, double dtime) -> bool {
-                                (void)k_he1; (void)k_he2;
-                                const double gamma_HI  = 5.85e-11 * sqrt(temp) * exp(-157809.1 / temp) / (1.0 + sqrt(temp / 1.0e5)) * fac_cgs;
-                                const double alpha_HII = 2.59e-13 * pow(temp / 1.0e4, -0.7) * fac_cgs;
-                                double ne_loc = f[0];
+                            auto run_native_ssot = [&](double f[ML_RTCHEM_OUT_DIM], double nH, double temp,
+                                                       double k_hi, double k_he1, double k_he2, double dtime) -> bool {
+                                double io_h2  = f[0];
 #ifdef RT_CHEM_PHOTOION_HE
-                                ne_loc += y_fac_he * (f[1] + 2.0 * f[2]);
-#endif
-                                const double A_n = dtime * gamma_HI * nH * ne_loc;
-                                const double B_n = dtime * k_hi;
-                                const double C_n = dtime * alpha_HII * nH * ne_loc;
-                                const double nhii = (f[0] + B_n + A_n) / (1.0 + B_n + C_n + A_n);
-                                if(!std::isfinite(nhii) || nhii < 0.0 || nhii > 1.0) {return false;}
-                                f[0] = nhii;
-#ifdef RT_CHEM_PHOTOION_HE
-                                const double gamma_HeI   = 2.38e-11 * sqrt(temp) * exp(-285335.4 / temp) / (1.0 + sqrt(temp / 1.0e5)) * fac_cgs;
-                                const double gamma_HeII  = 5.68e-12 * sqrt(temp) * exp(-631515.0 / temp) / (1.0 + sqrt(temp / 1.0e5)) * fac_cgs;
-                                const double alpha_HeII  = 1.5e-10 * pow(temp, -0.6353) * fac_cgs;
-                                const double alpha_HeIII = 3.36e-10 / sqrt(temp) * pow(temp / 1.0e3, -0.2) / (1.0 + pow(temp / 1.0e6, 0.7)) * fac_cgs;
-                                ne_loc = f[0] + y_fac_he * (f[1] + 2.0 * f[2]);
-                                const double D_n = dtime * gamma_HeII * nH * ne_loc;
-                                const double E_n = dtime * alpha_HeIII * nH * ne_loc;
-                                const double F_n = dtime * gamma_HeI * nH * ne_loc;
-                                const double J_n = dtime * alpha_HeII * nH * ne_loc;
-#ifndef RT_PHOTOION_MULTIFREQUENCY
-                                const double G_n = 0.0, L_n = 0.0;
+                                double io_he2 = f[1] * y_fac_he;
+                                double io_he3 = f[2] * y_fac_he;
+                                double io_ne  = io_h2 + io_he2 + 2.0 * io_he3;
 #else
-                                const double G_n = dtime * k_he1, L_n = dtime * k_he2;
+                                double io_he2 = 0.0, io_he3 = 0.0;
+                                double io_ne  = io_h2;
 #endif
-                                const double nh2 = (f[1] + G_n + F_n - ((G_n + F_n - E_n) / (1.0 + E_n)) * f[2]) /
-                                                   (1.0 + G_n + F_n + D_n + J_n + ((G_n + F_n - E_n) / (1.0 + E_n)) * (D_n + L_n));
-                                if(!std::isfinite(nh2) || nh2 < 0.0 || nh2 > 1.0) {return false;}
-                                const double nh3 = (f[2] + (D_n + L_n) * nh2) / (1.0 + E_n);
-                                if(!std::isfinite(nh3) || nh3 < 0.0 || nh3 > 1.0) {return false;}
-                                f[1] = nh2;
-                                f[2] = nh3;
+                                double bad_v = 0.0;
+                                if(rt_chem_semi_implicit_step(nH, temp, k_hi, k_he1, k_he2, dtime,
+                                                              io_h2, io_he2, io_he3, io_ne, bad_v) != 0) {
+                                    return false;
+                                }
+                                f[0] = io_h2;
+#ifdef RT_CHEM_PHOTOION_HE
+                                f[1] = io_he2 * inv_y_he;
+                                f[2] = io_he3 * inv_y_he;
 #endif
                                 return true;
                             };
@@ -4683,7 +4666,10 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                     f_ml[c] = f_nat[c] = g_rtchem_ctx.val_x0_lin[(size_t)s * (size_t)ML_RTCHEM_OUT_DIM + (size_t)c];
                                 }
                                 for(int step = 0; step < 8; step++) {
-                                    if(!rtchem_native_step_ref(f_nat, nH, temp, k_hi, k_he1, k_he2, dtime)) {break;}
+                                    if(!run_native_ssot(f_nat, nH, temp, k_hi, k_he1, k_he2, dtime)) {
+                                        all_comp_ok = false;
+                                        break;
+                                    }
                                     /* Deployed ML step: on OOD/invalid, advance native fallback from f_ml (NEVER reset to f_nat!) */
                                     xraw_r[4] = rtchem_logit(f_ml[0]);
 #ifdef RT_CHEM_PHOTOION_HE
@@ -4729,8 +4715,8 @@ void ml_op_rtchem_prepare_standalone_step(int n_active)
                                     if(ml_ok) {
                                         ml_step_cnt++;
                                     } else {
-                                        /* Advance exact native update from current f_ml state (preserves accumulated error!) */
-                                        if(!rtchem_native_step_ref(f_ml, nH, temp, k_hi, k_he1, k_he2, dtime)) {
+                                        /* Advance exact SSOT native update from current f_ml state */
+                                        if(!run_native_ssot(f_ml, nH, temp, k_hi, k_he1, k_he2, dtime)) {
                                             all_comp_ok = false;
                                             break;
                                         }

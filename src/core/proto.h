@@ -2086,6 +2086,62 @@ GIZMO_GPU_FUNCTION double rt_irband_egydensity_in_band(int i, double E_lower, do
 #ifdef RT_CHEM_PHOTOION
 /* rt_return_photon_number_density is now cell[i].rt_photon_number_density(k) */
 GIZMO_GPU_FUNCTION double rt_photoion_chem_return_temperature(int i, double internal_energy, struct particle_data *pp, struct gas_cell_data *cell);
+/* Single-source semi-implicit photoionization update shared by rt_update_chemistry_for_particle_dt()
+ * and ml_op_rtchem rollout certification. io_HeII/io_HeIII are physical abundances (scaled by y_fac).
+ * Returns 0 on success, 1/2/3 on invalid nHII/nHeII/nHeIII (stored in out_bad_val). */
+GIZMO_GPU_FUNCTION static inline int rt_chem_semi_implicit_step(
+    double nH, double temp, double k_HI, double k_HeI, double k_HeII, double dtime,
+    double &io_HII, double &io_HeII, double &io_HeIII, double &io_Ne, double &out_bad_val)
+{
+    const double fac = UNIT_TIME_IN_CGS / (UNIT_LENGTH_IN_CGS * UNIT_LENGTH_IN_CGS * UNIT_LENGTH_IN_CGS);
+    const double gamma_HI = 5.85e-11 * sqrt(temp) * exp(-157809.1 / temp) / (1.0 + sqrt(temp / 1e5)) * fac;
+    const double alpha_HII = 2.59e-13 * pow(temp / 1e4, -0.7) * fac;
+    const double A  = dtime * gamma_HI  * nH * io_Ne;
+    const double B  = dtime * k_HI;
+    const double CC = dtime * alpha_HII * nH * io_Ne;
+    double nHII = io_HII + B + A;
+    nHII /= 1.0 + B + CC + A;
+    if(nHII < 0 || nHII > 1 || isnan(nHII)) {out_bad_val = nHII; return 1;}
+    io_Ne  = nHII;
+    io_HII = nHII;
+#ifdef RT_CHEM_PHOTOION_HE
+    const double gamma_HeI   = 2.38e-11 * sqrt(temp) * exp(-285335.4 / temp) / (1.0 + sqrt(temp / 1e5)) * fac;
+    const double gamma_HeII  = 5.68e-12 * sqrt(temp) * exp(-631515 / temp)   / (1.0 + sqrt(temp / 1e5)) * fac;
+    const double alpha_HeII  = 1.5e-10 * pow(temp, -0.6353) * fac;
+    const double alpha_HeIII = 3.36e-10 / sqrt(temp) * pow(temp / 1e3, -0.2) / (1.0 + pow(temp / 1e6, 0.7)) * fac;
+    io_Ne += io_HeII + 2.0 * io_HeIII;
+    const double D = dtime * gamma_HeII  * nH * io_Ne;
+    const double E = dtime * alpha_HeIII * nH * io_Ne;
+    const double F = dtime * gamma_HeI   * nH * io_Ne;
+    const double J = dtime * alpha_HeII  * nH * io_Ne;
+#ifndef RT_PHOTOION_MULTIFREQUENCY
+    const double G = 0.0;
+    const double L = 0.0;
+    (void)k_HeI; (void)k_HeII;
+#else
+    const double G = dtime * k_HeI;
+    const double L = dtime * k_HeII;
+#endif
+    const double y_fac = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+    double nHeII  = io_HeII  / y_fac;
+    double nHeIII = io_HeIII / y_fac;
+    nHeII = nHeII + G + F - ((G + F - E) / (1.0 + E)) * nHeIII;
+    nHeII /= 1.0 + G + F + D + J + ((G + F - E) / (1.0 + E)) * (D + L);
+    if(nHeII < 0 || nHeII > 1 || isnan(nHeII)) {out_bad_val = nHeII; return 2;}
+    nHeIII = nHeIII + (D + L) * nHeII;
+    nHeIII /= 1.0 + E;
+    if(nHeIII < 0 || nHeIII > 1 || isnan(nHeIII)) {out_bad_val = nHeIII; return 3;}
+    nHeII  *= y_fac;
+    nHeIII *= y_fac;
+    io_Ne    = io_HII + nHeII + 2.0 * nHeIII;
+    io_HeII  = nHeII;
+    io_HeIII = nHeIII;
+#else
+    (void)k_HeI; (void)k_HeII; (void)io_HeII; (void)io_HeIII;
+#endif
+    out_bad_val = 0.0;
+    return 0;
+}
 void rt_update_chemistry(void);
 void rt_get_sigma(void);
 void rt_write_chemistry_stats(void);

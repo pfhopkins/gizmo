@@ -59,19 +59,12 @@ void rt_update_chemistry_for_particle_dt(int i, double dtime_override, struct pa
 #endif
     if(dtime <= 0 || cell[i].Mass <= 0) return;
 
-    double fac = UNIT_TIME_IN_CGS / (UNIT_LENGTH_IN_CGS*UNIT_LENGTH_IN_CGS*UNIT_LENGTH_IN_CGS);
     double c_light_codeunits = C_LIGHT_CODE;
     double rho = cell[i].Density * All.cf_a3inv;
     double nH = HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS * UNIT_MASS_IN_CGS;
     double temp = rt_photoion_chem_return_temperature(i, cell[i].InternalEnergyPred, pp, cell);
 
-    /* collisional ionization rate */
-    double gamma_HI = 5.85e-11 * sqrt(temp) * exp(-157809.1 / temp) / (1.0 + sqrt(temp / 1e5)) * fac;
-    /* alpha_B recombination coefficient */
-    double alpha_HII = 2.59e-13 * pow(temp / 1e4, -0.7) * fac;
-
-    double A, B, CC, nHII;
-
+    double k_HI = 0.0, k_HeI = 0.0, k_HeII = 0.0;
 #ifndef RT_PHOTOION_MULTIFREQUENCY
     /* single-frequency: use single ionization bin */
     double n_photons_vol = cell[i].rt_photon_number_density(RT_FREQ_BIN_H0);
@@ -82,15 +75,9 @@ void rt_update_chemistry_for_particle_dt(int i, double dtime_override, struct pa
         endrun(111);
         return;
     }
-    A = dtime * gamma_HI * nH * cell[i].Ne;
-    B = dtime * c_light_codeunits * n_photons_vol * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0];
-    CC = dtime * alpha_HII * nH * cell[i].Ne;
+    k_HI = c_light_codeunits * n_photons_vol * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0];
 #else
     /* multi-frequency: sum photo-ionization rates over all frequency bins */
-    double k_HI = 0.0;
-#ifdef RT_CHEM_PHOTOION_HE
-    double k_HeI = 0.0, k_HeII = 0.0;
-#endif
     for(int j = 0; j < N_RT_FREQ_BINS; j++)
     {
         double n_photons_vol = cell[i].rt_photon_number_density(j);
@@ -100,70 +87,36 @@ void rt_update_chemistry_for_particle_dt(int i, double dtime_override, struct pa
         if(All.rt_ion_nu_min[j] >= 54.4) {k_HeII += c_light_codeunits * All.rt_ion_sigma_HeII[j] * n_photons_vol;}
 #endif
     }
-    A = dtime * gamma_HI * nH * cell[i].Ne;
-    B = dtime * k_HI;
-    CC = dtime * alpha_HII * nH * cell[i].Ne;
 #endif
 
-    /* semi-implicit scheme for hydrogen ionization */
-    nHII = cell[i].HII + B + A;
-    nHII /= 1.0 + B + CC + A;
-    if(nHII < 0 || nHII > 1 || isnan(nHII))
-    {
-        printf("ERROR nHII %g\n", nHII);
-        endrun(333);
-        return;
-    }
-    cell[i].Ne = nHII;
-    cell[i].HII = nHII;
-    cell[i].HI = 1.0 - nHII;
-
+    double io_HII   = cell[i].HII;
+    double io_Ne    = cell[i].Ne;
 #ifdef RT_CHEM_PHOTOION_HE
-    /* collisional ionization rate */
-    double gamma_HeI = 2.38e-11 * sqrt(temp) * exp(-285335.4 / temp) / (1.0 + sqrt(temp / 1e5)) * fac;
-    double gamma_HeII = 5.68e-12 * sqrt(temp) * exp(-631515 / temp) / (1.0 + sqrt(temp / 1e5)) * fac;
-    /* alpha_B recombination coefficient */
-    double alpha_HeII = 1.5e-10 * pow(temp, -0.6353) * fac;
-    double alpha_HeIII = 3.36e-10 / sqrt(temp) * pow(temp / 1e3, -0.2) / (1.0 + pow(temp / 1e6, 0.7)) * fac;
-    cell[i].Ne += cell[i].HeII + 2.0 * cell[i].HeIII;
-
-    double D = dtime * gamma_HeII * nH * cell[i].Ne;
-    double E = dtime * alpha_HeIII * nH * cell[i].Ne;
-    double F = dtime * gamma_HeI * nH * cell[i].Ne;
-    double J = dtime * alpha_HeII * nH * cell[i].Ne;
-#ifndef RT_PHOTOION_MULTIFREQUENCY
-    double G = 0.0;
-    double L = 0.0;
+    double io_HeII  = cell[i].HeII;
+    double io_HeIII = cell[i].HeIII;
 #else
-    double G = dtime * k_HeI;
-    double L = dtime * k_HeII;
+    double io_HeII  = 0.0;
+    double io_HeIII = 0.0;
 #endif
-    double y_fac = (1.0-HYDROGEN_MASSFRAC)/4.0/HYDROGEN_MASSFRAC;
-
-    double nHeII = cell[i].HeII / y_fac;
-    double nHeIII = cell[i].HeIII / y_fac;
-    nHeII = nHeII + G + F - ((G + F - E) / (1.0 + E)) * nHeIII;
-    nHeII /= 1.0 + G + F + D + J + ((G + F - E) / (1.0 + E)) * (D + L);
-    if(nHeII < 0 || nHeII > 1 || isnan(nHeII))
+    double bad_val = 0.0;
+    const int rc = rt_chem_semi_implicit_step(nH, temp, k_HI, k_HeI, k_HeII, dtime,
+                                              io_HII, io_HeII, io_HeIII, io_Ne, bad_val);
+    if(rc != 0)
     {
-        printf("ERROR nHeII %g\n", nHeII);
+        if(rc == 1)      {printf("ERROR nHII %g\n", bad_val);}
+        else if(rc == 2) {printf("ERROR nHeII %g\n", bad_val);}
+        else             {printf("ERROR nHeIII %g\n", bad_val);}
         endrun(333);
         return;
     }
-    nHeIII = nHeIII + (D + L) * nHeII;
-    nHeIII /= 1.0 + E;
-    if(nHeIII < 0 || nHeIII > 1 || isnan(nHeIII))
-    {
-        printf("ERROR nHeIII %g\n", nHeIII);
-        endrun(333);
-        return;
-    }
-    nHeII *= y_fac;
-    nHeIII *= y_fac;
-    cell[i].Ne = cell[i].HII + nHeII + 2.0 * nHeIII;
-    cell[i].HeII = nHeII;
-    cell[i].HeIII = nHeIII;
-    cell[i].HeI = y_fac - cell[i].HeII - cell[i].HeIII;
+    cell[i].Ne  = io_Ne;
+    cell[i].HII = io_HII;
+    cell[i].HI  = 1.0 - io_HII;
+#ifdef RT_CHEM_PHOTOION_HE
+    const double y_fac = (1.0 - HYDROGEN_MASSFRAC) / 4.0 / HYDROGEN_MASSFRAC;
+    cell[i].HeII  = io_HeII;
+    cell[i].HeIII = io_HeIII;
+    cell[i].HeI   = y_fac - cell[i].HeII - cell[i].HeIII;
     if(cell[i].HeI < 0) {cell[i].HeI = 0.0;}
     if(cell[i].HeI > y_fac) {cell[i].HeI = y_fac;}
 #endif
