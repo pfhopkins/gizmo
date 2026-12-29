@@ -5877,7 +5877,12 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
         double dr_in_certified = 0.65 * r_cut;
         double r_cert_certified = r_env_cert_open + dr_in_certified;
         const bool use_key_ext_excl = true;
-        const bool use_tmp_mask_excl = use_key_ext_excl && (!pc.is_inflight.empty() && pc.is_inflight.size() >= (size_t)NumPart);
+        if(use_key_ext_excl && pc.is_inflight.size() < (size_t)NumPart) {
+            try {pc.is_inflight.assign((size_t)NumPart, 0u);} catch(...) {}
+        }
+        int mask_ok_l = (pc.is_inflight.size() >= (size_t)NumPart) ? 1 : 0, mask_ok_a = 0;
+        MPI_Allreduce(&mask_ok_l, &mask_ok_a, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        const bool use_tmp_mask_excl = use_key_ext_excl && (mask_ok_a != 0);
         auto set_tmp_excl_mask = [&](uint8_t v) {
             if(!use_tmp_mask_excl) {return;}
             for(int idx : loc_idx) {if(idx >= 0 && idx < (int)pc.is_inflight.size()) {pc.is_inflight[(size_t)idx] = v;}}

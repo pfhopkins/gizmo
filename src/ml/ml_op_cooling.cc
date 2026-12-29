@@ -2449,7 +2449,7 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     const bool is_bg_enrich = (!g_cool_ctx.published_sa) &&
                               (g_cool_ctx.async_slot[0].pending || g_cool_ctx.async_slot[2].pending || g_cool_ctx.cooldown_steps > 0);
     const int cap_rem = is_audit ? audit_quota
-                      : (is_ood_enrich ? 64
+                      : (is_ood_enrich ? ((n_active >= 100000) ? 256 : 64)
                          : (is_bg_enrich ? ((n_active > 10000) ? 256 : 64)
                             : (((int)g_cool_ctx.live_cap_samples.size() < rk_quota)
                                ? (rk_quota - (int)g_cool_ctx.live_cap_samples.size())
@@ -2719,8 +2719,9 @@ void ml_op_cooling_live_capture_end(void)
                 if(g_cool_ctx.cap_grid_init) {
                     const double r_span = std::max(1.0e-3, g_cool_ctx.cap_rho_hi - g_cool_ctx.cap_rho_lo);
                     const double x_span = std::max(1.0e-3, g_cool_ctx.cap_xi_hi  - g_cool_ctx.cap_xi_lo);
-                    int best_cnt = -1;
-                    for(int probe = 0; probe < 8; probe++) {
+                    const double ldt_new = log(std::max(1.0e-30, r.dt));
+                    int best_score = -1;
+                    for(int probe = 0; probe < 16; probe++) {
                         const size_t cand = (g_cool_ctx.live_cap_res_cursor + (size_t)probe * 17u) % n_cur;
                         const auto &cr = g_cool_ctx.live_cap_samples[cand];
                         int ir = (int)floor(4.0 * (log(std::max(1.0e-30, cr.rho_p)) - g_cool_ctx.cap_rho_lo) / r_span);
@@ -2728,8 +2729,14 @@ void ml_op_cooling_live_capture_end(void)
                         if(ir < 0) {ir = 0;} else if(ir > 3) {ir = 3;}
                         if(iu < 0) {iu = 0;} else if(iu > 3) {iu = 3;}
                         const int cb = (ir << 2) | iu;
-                        if(g_cool_ctx.cap_bin_cnt[cb] > best_cnt) {
-                            best_cnt = g_cool_ctx.cap_bin_cnt[cb];
+                        /* Scale-free dt-octave preservation: strongly prefer evicting a sample from
+                         * the same dt octave (|d log dt| < 0.7) so deep small-dt steps never overwrite
+                         * coarse-dt global-step samples in the stratified reservoir! */
+                        const double dldt = fabs(log(std::max(1.0e-30, cr.dt)) - ldt_new);
+                        const int same_dt_bonus = (dldt < 0.7) ? 100000 : 0;
+                        const int score = same_dt_bonus + g_cool_ctx.cap_bin_cnt[cb];
+                        if(score > best_score) {
+                            best_score = score;
                             vic = cand;
                         }
                     }

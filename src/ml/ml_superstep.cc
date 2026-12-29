@@ -8113,6 +8113,7 @@ bool ml_superstep_register_operators(MPI_Comm comm)
     if(!ml_op_cooling_init()) {return false;}
 #endif
     if(!ml_op_core_flow_register_operators(comm)) {return false;}
+    ml_dist_audit::da_init_if_needed();
     return (g_ss_op_pot3d >= 0 && g_ss_op_torus >= 0 &&
             g_ss_op_secular >= 0 && g_ss_op_classical >= 0 &&
             g_ss_op_thermo >= 0);
