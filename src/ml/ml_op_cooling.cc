@@ -59,7 +59,9 @@ double cool_xi_to_u(double xi, double u_min)
 {
     const double u_fl = (u_min > 1.0e-30 && isfinite(u_min)) ? u_min : 1.0e-30;
     if(!isfinite(xi)) {return u_fl;}
-    const double xi_c = (xi < -20.0) ? -20.0 : ((xi > 40.0) ? 40.0 : xi);
+    /* Scale-free upper clamp: when All.MinEgySpec == 0 -> u_fl = 1e-30, physical gas has
+     * xi = log(u / u_fl) ~ 60..95 (clamping at 40.0 silently crushed u to 2.3e-13!). */
+    const double xi_c = (xi < -20.0) ? -20.0 : ((xi > 250.0) ? 250.0 : xi);
     const double u    = u_fl * (exp(xi_c) + 1.0 - ML_COOL_XI_EPS);
     return (isfinite(u) && u > u_fl) ? u : u_fl;
 }
@@ -1272,7 +1274,7 @@ static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
             const double uold  = DMAX(norm.u_min, (double)CellP[i].InternalEnergy);
             const double rho_p = (double)CellP[i].Density * All.cf_a3inv;
             const double duh   = cool_compute_unsplit_du_hydro(i, P, CellP, dtime);
-            if(!(rho_p > 0.0) || !std::isfinite(duh) || fabs(duh) > 2.0 * uold) {continue;}
+            if(!(rho_p > 0.0) || !std::isfinite(duh) || fabs(duh) > 10.0 * uold) {continue;}
 #ifdef METALS
             const double z0 = DMAX(0.0, (double)P[i].Metallicity[0]);
 #else
@@ -2285,9 +2287,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                     tr_idx.push_back(s);
                 }
             }
-            /* Stage up to 1,024 stratified live transitions (~820 train -> ceil(820/256)=4 rows <= ML_TRAIN_SMALL_STEP_ROWS ->
-             * ZERO split-step overhead, ~0.055 ms/step, 384 steps complete in ~48 idle quanta!). */
-            constexpr int ML_COOL_LIVE_TRAIN_CAP = 1024;
+            /* Stage up to 2,048 stratified live transitions (2x denser per-stratum coverage across
+             * multi-decade cosmological zoom boxes while staying < 0.1 ms/step on idle GPU!). */
+            constexpr int ML_COOL_LIVE_TRAIN_CAP = 2048;
             const int n_tr_avail = (int)tr_idx.size();
             const int n_take = (n_tr_avail > ML_COOL_LIVE_TRAIN_CAP) ? ML_COOL_LIVE_TRAIN_CAP : n_tr_avail;
             for(int k = 0; k < n_take; k++) {
@@ -2327,10 +2329,10 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         MlDagRequest dreq{};
         dreq.topology_epoch = topo_epoch;
         dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ (uint64_t)All.NumCurrentTiStep;
-        /* Converged initial publish (384 steps at lr=0.006, huber_delta=0.50),
-         * followed by higher-step shadow refinement (512 steps) on the ping-pong slot while live! */
-        dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 384;
-        dreq.quantum_steps  = 32;
+        /* Converged initial publish (512 steps at lr=0.006, huber_delta=0.50),
+         * followed by higher-step shadow refinement (640 steps) on the ping-pong slot while live! */
+        dreq.total_steps    = g_cool_ctx.published_sa ? 640 : 512;
+        dreq.quantum_steps  = 64;
         dreq.priority       = 2.0;
         dreq.warm_start     = 0;
         dreq.local_only     = 0;
@@ -3944,7 +3946,8 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                 const double dxi   = yout[0];
                 const double xi1   = xi_in + dxi;
                 if(!std::isfinite(yout[0]) || !std::isfinite(yout[1]) || !std::isfinite(yout[2]) ||
-                   fabs(dxi) > 12.0 || xi1 < -10.0 || xi1 > 25.0) {
+                   fabs(dxi) > 12.0 || xi1 < -10.0 || xi1 > 200.0 ||
+                   fabs(xi1 - norm.mid[1]) > 2.5 * norm.half[1] + 8.0) {
                     is_ood[(size_t)g] = 1u; continue;
                 }
                 const double u_cooled = cool_xi_to_u(xi1, u_min);

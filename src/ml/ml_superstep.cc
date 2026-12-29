@@ -9337,8 +9337,15 @@ void ml_superstep_end_of_step(void)
         if(!ml_ss_mp_coord::cf_gpu_disc_can_run_local()) {
             ml_ss_mp_coord::cf_spatial_grid_relink_end_of_step();
         }
-    } else if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 && ss_coreflow_eligible() &&
-              !ml_ss_mp_coord::cf_gpu_disc_can_run_local()) {
+    } else if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 && ss_coreflow_eligible()) {
+        if(ml_ss_mp_coord::cf_gpu_disc_can_run_local()) {
+            /* GPU CoreFlow runs discovery directly in HBM3e (zero CfSpatialGrid rebuild!),
+             * but still pre-sizes lightweight scratch & pocket masks once per topology epoch! */
+            if((int)g_ss_act_bin_scratch.size() < NumPart || !ml_ss_mp_coord::cf_pocket_masks_ready()) {
+                try {ss_presize_act_bin_scratch();} catch(...) {}
+                (void)ml_ss_mp_coord::cf_presize_pocket_masks();
+            }
+        } else {
         /* CPU-only lazy CfSpatialGrid keep-alive (GPU runs execute CoreFlow discovery directly in HBM3e!). */
         if(GlobNumForceUpdate <= 65536LL) {
             if(!ml_ss_mp_coord::g_cf_spatial_grid.force_rebuild &&
@@ -9364,6 +9371,7 @@ void ml_superstep_end_of_step(void)
             }
         } else {
             ml_ss_mp_coord::cf_spatial_grid_invalidate();
+        }
         }
     } else {
         ml_ss_mp_coord::cf_spatial_grid_invalidate();
@@ -10919,7 +10927,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     const bool prim_just_closed = (g_ss_ctx.primary_just_closed != 0);
     g_ss_ctx.primary_just_closed = 0;
     const bool cf_elig_masks = ss_coreflow_eligible();
-    if(ml_ss_mp_coord::cf_allow_full_grid_rebuild() || prim_just_closed) {
+    int gpu_presize_need_loc = (cf_elig_masks && ml_ss_mp_coord::cf_gpu_disc_can_run_local() &&
+                                ((int)g_ss_act_bin_scratch.size() < NumPart || !ml_ss_mp_coord::cf_pocket_masks_ready())) ? 1 : 0;
+    int gpu_presize_need_any = 0;
+    MPI_Allreduce(&gpu_presize_need_loc, &gpu_presize_need_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(ml_ss_mp_coord::cf_allow_full_grid_rebuild() || prim_just_closed || gpu_presize_need_any != 0) {
         int cap_loc = 1;
         try {
             ss_presize_act_bin_scratch();
