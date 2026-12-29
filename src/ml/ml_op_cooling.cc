@@ -3436,6 +3436,8 @@ static bool rtchem_extract_xraw(int i, double xraw[ML_RTCHEM_IN_DIM])
     return true;
 }
 
+} /* anonymous namespace */
+
 static bool rtchem_init_op(void)
 {
     if(g_rtchem_ctx.op_id >= 0) {return true;}
@@ -3458,8 +3460,6 @@ static bool rtchem_init_op(void)
     g_rtchem_ctx.op_id    = ml_engine_register_operator(op, false);
     return (g_rtchem_ctx.op_id >= 0);
 }
-
-} /* anonymous namespace */
 
 static void rtchem_reset_published(void)
 {
