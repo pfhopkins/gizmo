@@ -997,6 +997,7 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                     double bin_sq[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
                     int    bin_nv[5] = {0, 0, 0, 0, 0};
                     double st_sq_u[ML_COOL_STRATA_N] = {0.0};
+                    double st_sum_u[ML_COOL_STRATA_N] = {0.0};
                     double st_sq_ne[ML_COOL_STRATA_N] = {0.0};
                     double st_sq_hi[ML_COOL_STRATA_N] = {0.0};
                     double st_max_u[ML_COOL_STRATA_N] = {0.0};
@@ -1041,6 +1042,7 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             bin_nv[tb]++;
                             const int sb = cool_strata_bin(rec[0], rec[1]);
                             st_sq_u[sb]  += e * e;
+                            st_sum_u[sb] += e;
                             st_sq_ne[sb] += en * en;
                             st_sq_hi[sb] += eh * eh;
                             if(fabs(e) > st_max_u[sb]) {st_max_u[sb] = fabs(e);}
@@ -1146,12 +1148,13 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             if(!(aux_mask & (uint16_t)(1u << sb))) {continue;}
                             if(st_nv[sb] < 1) {continue;}
                             const double ru  = sqrt(st_sq_u[sb]  / (double)st_nv[sb]);
+                            const double mu  = fabs(st_sum_u[sb] / (double)st_nv[sb]);
                             const double rne = sqrt(st_sq_ne[sb] / (double)st_nv[sb]);
                             const double rhi = sqrt(st_sq_hi[sb] / (double)st_nv[sb]);
                             const double ne_tol_st = as.box.hi_log_mode ? 0.015 : 0.06;
                             const double hi_tol_st = as.box.hi_log_mode ? 0.080 : 0.05;
-                            const bool dense_ok  = (st_nv[sb] >= min_st_n && ru <= as.rmse_tol && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= 0.45);
-                            const bool sparse_ok = (st_nv[sb] < min_st_n && ru <= as.rmse_tol && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= as.rmse_tol && rmse_val <= as.rmse_tol);
+                            const bool dense_ok  = (st_nv[sb] >= min_st_n && ru <= as.rmse_tol && mu <= 0.006 && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= 0.45);
+                            const bool sparse_ok = (st_nv[sb] < min_st_n && ru <= as.rmse_tol && mu <= 0.006 && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= as.rmse_tol && rmse_val <= as.rmse_tol);
                             if(dense_ok || sparse_ok) {
                                 cert_mask |= (uint16_t)(1u << sb);
                                 n_cert_strata++;
@@ -4220,8 +4223,9 @@ static bool rtchem_init_op(void)
     op.arch.layers[2]     = {ML_LAYER_DENSE, ML_RTCHEM_H_DIM,  ML_RTCHEM_OUT_DIM, ML_ACT_LINEAR, 0, 0, 0, 0};
     op.loss               = {ML_LOSS_HUBER_ABS, 0.01, 0.0, 1.0, 0.0};
     op.opt                = {ML_OPT_ADAM, 0.005, 0.0, 10.0};
-    op.gate               = {0.05, 0.15, 0.80, 0.1, 0.05};
+    op.gate               = {0.05, 0.15, 0.80, 0.05, 0.05};
     g_rtchem_ctx.op_id    = ml_engine_register_operator(op, false);
+    if(g_rtchem_ctx.op_id >= 0) {(void)ml_engine_set_slot_owner(g_rtchem_ctx.op_id, 0, 0);}
     return (g_rtchem_ctx.op_id >= 0);
 }
 

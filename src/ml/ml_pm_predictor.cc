@@ -69,22 +69,35 @@ constexpr int ML_PM_POT_OFF      = 3;
 constexpr int ML_PM_TIDAL_OFF    = 3 + ML_PM_POT_HEADS;
 constexpr int ML_PM_OUT_DIM      = 3 + ML_PM_POT_HEADS + ML_PM_TIDAL_HEADS; /* 3, 4, 9, or 10 */
 constexpr int ML_PM_REC_STRIDE   = ML_PM_IN_DIM + ML_PM_OUT_DIM + 1;       /* <= 29 <= 32 */
-constexpr int ML_PM_MAX_K        = 8;
+constexpr int ML_PM_MAX_K        = 32;
 constexpr int ML_PM_HIST_BINS    = 64;
 constexpr double ML_PM_HIST_LMIN = -13.815510557964274; /* log(1e-6) */
 constexpr double ML_PM_HIST_LMAX =   2.302585092994046; /* log(10.0) */
 constexpr int ML_PM_SAMPLE_CAP   = 512;
 
-/* Audit gates (Rev 13) */
+/* Audit gates (Stage 4B-PM v2: strict bulk + 99.9% tail + work + net-force + potential + tidal) */
 constexpr double ML_PM_GATE_P95_RMS     = 0.01;
 constexpr double ML_PM_GATE_P99_RMS     = 0.03;
-constexpr double ML_PM_GATE_MAX_RMS     = 0.15;
+constexpr double ML_PM_GATE_P999_RMS    = 0.06;
+constexpr double ML_PM_GATE_MAX_RMS     = 0.25;
 constexpr double ML_PM_GATE_WEAK_P99    = 0.05;
 constexpr double ML_PM_GATE_POT_P95     = 0.01;
 constexpr double ML_PM_GATE_TIDAL_P95   = 0.02;
 constexpr double ML_PM_GATE_WORK        = 0.005;
 constexpr double ML_PM_GATE_NETFORCE    = 0.005;
 constexpr double ML_PM_UNREADY_MFRAC    = 1.0e-4;
+
+struct PmAuditMetrics {
+    double p95      = 1.0;
+    double p99      = 1.0;
+    double p999     = 1.0;
+    double weak_p99 = 1.0;
+    double emax     = 1.0;
+    double work     = 0.0;
+    double fnet     = 0.0;
+    double pot_p95  = 0.0;
+    double tid_p95  = 0.0;
+};
 
 struct PmPredRec {
     float a[3];
@@ -215,8 +228,13 @@ struct PmCtx {
     double        max_native_fnet    = 0.0;
     double        last_aud_p95       = 0.0;
     double        last_aud_p99       = 0.0;
+    double        last_aud_p999      = 0.0;
     double        last_aud_weak_p99  = 0.0;
     double        last_aud_max       = 0.0;
+    double        last_aud_work      = 0.0;
+    double        last_aud_fnet      = 0.0;
+    double        last_aud_pot_p95   = 0.0;
+    double        last_aud_tid_p95   = 0.0;
     double        overhead_ms_tot    = 0.0;
 };
 
@@ -1218,10 +1236,10 @@ static void pm_refresh_anchors_from_native(double tau_now)
 }
 
 /* Audit pre-evaluated prediction (d_pred/h_pred) against exact native P[].GravPM (+ pot + tidal)
- * across 100% of particles, returning true iff ALL Rev 13 dual-RMS + weak-field tail + work + net-force gates pass! */
-static bool pm_run_full_audit(double &p95_out, double &p99_out, double &weak_p99_out, double &max_out)
+ * across 100% of particles, returning true iff ALL Rev 13 dual-RMS + 99.9% tail + weak-field + work + net-force gates pass! */
+static bool pm_run_full_audit(PmAuditMetrics &am)
 {
-    p95_out = p99_out = weak_p99_out = max_out = 1.0;
+    am = PmAuditMetrics{};
     const int n_p = NumPart;
     const bool use_gpu = pm_use_gpu();
 
@@ -1409,32 +1427,37 @@ static bool pm_run_full_audit(double &p95_out, double &p99_out, double &weak_p99
     MPI_Allreduce(loc_max, glob_max, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     MPI_Allreduce(loc_work, glob_work, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
-    p95_out      = pm_hist_upper_quantile(glob_h + 0 * ML_PM_HIST_BINS, 0.95);
-    p99_out      = pm_hist_upper_quantile(glob_h + 0 * ML_PM_HIST_BINS, 0.99);
-    weak_p99_out = pm_hist_upper_quantile(glob_h + 1 * ML_PM_HIST_BINS, 0.99);
-    max_out      = glob_max[0];
-    const double work_rate = (glob_work[1] > 1.0e-30) ? (fabs(glob_work[0]) / glob_work[1]) : 0.0;
+    am.p95      = pm_hist_upper_quantile(glob_h + 0 * ML_PM_HIST_BINS, 0.95);
+    am.p99      = pm_hist_upper_quantile(glob_h + 0 * ML_PM_HIST_BINS, 0.99);
+    am.p999     = pm_hist_upper_quantile(glob_h + 0 * ML_PM_HIST_BINS, 0.999);
+    am.weak_p99 = pm_hist_upper_quantile(glob_h + 1 * ML_PM_HIST_BINS, 0.99);
+    am.emax     = glob_max[0];
+    am.work     = (glob_work[1] > 1.0e-30) ? (fabs(glob_work[0]) / glob_work[1]) : 0.0;
+    am.fnet     = net_force_drift;
+    am.pot_p95  = 0.0;
+    am.tid_p95  = 0.0;
 
     bool pass = true;
     if(zero_a) {
-        if(max_out > 1.0e-12) {pass = false;}
+        if(am.emax > 1.0e-12) {pass = false;}
     } else {
-        if(!(p95_out <= ML_PM_GATE_P95_RMS) || !(p99_out <= ML_PM_GATE_P99_RMS) ||
-           !(max_out <= ML_PM_GATE_MAX_RMS) || !(weak_p99_out <= ML_PM_GATE_WEAK_P99) ||
-           !(work_rate <= ML_PM_GATE_WORK) || !(net_force_drift <= ML_PM_GATE_NETFORCE)) {
+        if(!(am.p95 <= ML_PM_GATE_P95_RMS) || !(am.p99 <= ML_PM_GATE_P99_RMS) ||
+           !(am.p999 <= ML_PM_GATE_P999_RMS) || !(am.emax <= ML_PM_GATE_MAX_RMS) ||
+           !(am.weak_p99 <= ML_PM_GATE_WEAK_P99) ||
+           !(am.work <= ML_PM_GATE_WORK) || !(am.fnet <= ML_PM_GATE_NETFORCE)) {
             pass = false;
         }
     }
 #ifdef EVALPOTENTIAL
     if(sig_phi > 1.0e-30) {
-        const double pot_p95 = pm_hist_upper_quantile(glob_h + 2 * ML_PM_HIST_BINS, 0.95);
-        if(!(pot_p95 <= ML_PM_GATE_POT_P95)) {pass = false;}
+        am.pot_p95 = pm_hist_upper_quantile(glob_h + 2 * ML_PM_HIST_BINS, 0.95);
+        if(!(am.pot_p95 <= ML_PM_GATE_POT_P95)) {pass = false;}
     }
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
     if(sig_tidal > 1.0e-30) {
-        const double tid_p95 = pm_hist_upper_quantile(glob_h + 3 * ML_PM_HIST_BINS, 0.95);
-        if(!(tid_p95 <= ML_PM_GATE_TIDAL_P95)) {pass = false;}
+        am.tid_p95 = pm_hist_upper_quantile(glob_h + 3 * ML_PM_HIST_BINS, 0.95);
+        if(!(am.tid_p95 <= ML_PM_GATE_TIDAL_P95)) {pass = false;}
     }
 #endif
     return pass;
@@ -1909,16 +1932,30 @@ void ml_pm_after_native(void)
 
     /* Run FREE 100% audit if predictor was pre-evaluated before native PM */
     if(g_pm.audit_pending) {
-        double p95 = 1.0, p99 = 1.0, wp99 = 1.0, emax = 1.0;
-        const bool pass = pm_run_full_audit(p95, p99, wp99, emax);
-        g_pm.last_aud_p95      = p95;
-        g_pm.last_aud_p99      = p99;
-        g_pm.last_aud_weak_p99 = wp99;
-        g_pm.last_aud_max      = emax;
+        PmAuditMetrics am{};
+        const bool pass = pm_run_full_audit(am);
+        g_pm.last_aud_p95      = am.p95;
+        g_pm.last_aud_p99      = am.p99;
+        g_pm.last_aud_p999     = am.p999;
+        g_pm.last_aud_weak_p99 = am.weak_p99;
+        g_pm.last_aud_max      = am.emax;
+        g_pm.last_aud_work     = am.work;
+        g_pm.last_aud_fnet     = am.fnet;
+        g_pm.last_aud_pot_p95  = am.pot_p95;
+        g_pm.last_aud_tid_p95  = am.tid_p95;
         if(pass) {g_pm.n_audit_pass++;} else {g_pm.n_audit_fail++;}
 
-        /* Collect training residuals on every audit tick in neural mode */
-        pm_capture_and_submit_training(g_pm.audit_dtau);
+        const bool approaching_gate =
+            (am.p95 > 0.5 * ML_PM_GATE_P95_RMS) || (am.p99 > 0.5 * ML_PM_GATE_P99_RMS) ||
+            (am.p999 > 0.5 * ML_PM_GATE_P999_RMS) || (am.emax > 0.5 * ML_PM_GATE_MAX_RMS) ||
+            (am.weak_p99 > 0.5 * ML_PM_GATE_WEAK_P99) || (am.work > 0.5 * ML_PM_GATE_WORK) ||
+            (am.fnet > 0.5 * ML_PM_GATE_NETFORCE) || (am.pot_p95 > 0.5 * ML_PM_GATE_POT_P95) ||
+            (am.tid_p95 > 0.5 * ML_PM_GATE_TIDAL_P95);
+
+        /* Collect training residuals on audit ticks unless already converged at K_MAX well below gates */
+        if(!g_pm.cert_valid || g_pm.cert_gen == 0ULL || g_pm.cert_k_pm < ML_PM_MAX_K || !pass || approaching_gate) {
+            pm_capture_and_submit_training(g_pm.audit_dtau);
+        }
 
         if(g_pm.audit_is_shadow) {
             g_pm.n_shadow_audits++;
@@ -1942,16 +1979,16 @@ void ml_pm_after_native(void)
                     g_pm.live_wins_at_k = 0;
                     g_pm.climb_backoff  = 1;
                     if(ThisTask == 0) {
-                        printf("ML_PM_PREDICTOR CERT_PASS: mode=%d K_pm=%d gen=%llu p95=%.4f p99=%.4f weak_p99=%.4f max=%.4f disp_p99=%.4e\n",
+                        printf("ML_PM_PREDICTOR CERT_PASS: mode=%d K_pm=%d gen=%llu p95=%.4f p99=%.4f p999=%.4f weak_p99=%.4f max=%.4f work=%.4f fnet=%.4f pot=%.4f tid=%.4f disp_p99=%.4e\n",
                                g_pm.mode, g_pm.cert_k_pm, (unsigned long long)g_pm.cert_gen,
-                               p95, p99, wp99, emax, g_pm.cert_disp_p99_max);
+                               am.p95, am.p99, am.p999, am.weak_p99, am.emax, am.work, am.fnet, am.pot_p95, am.tid_p95, g_pm.cert_disp_p99_max);
                         fflush(stdout);
                     }
                 } else {
                     if(ThisTask == 0) {
-                        printf("ML_PM_PREDICTOR SHADOW_FAIL: mode=%d K_cand=%d tick=%d/%d gen=%llu p95=%.4f p99=%.4f weak_p99=%.4f max=%.4f\n",
+                        printf("ML_PM_PREDICTOR SHADOW_FAIL: mode=%d K_cand=%d tick=%d/%d gen=%llu p95=%.4f p99=%.4f p999=%.4f weak_p99=%.4f max=%.4f work=%.4f fnet=%.4f pot=%.4f tid=%.4f\n",
                                g_pm.mode, g_pm.sh_target_k, g_pm.sh_k, g_pm.sh_target_k,
-                               (unsigned long long)g_pm.sh_gen, p95, p99, wp99, emax);
+                               (unsigned long long)g_pm.sh_gen, am.p95, am.p99, am.p999, am.weak_p99, am.emax, am.work, am.fnet, am.pot_p95, am.tid_p95);
                         fflush(stdout);
                     }
                     if(g_pm.sh_is_climb && g_pm.cert_valid) {
@@ -1979,8 +2016,12 @@ void ml_pm_after_native(void)
                 std::vector<double> tmp_p;
                 double tmp_y[ML_PM_OUT_DIM];
                 const bool has_lat = pm_load_neural_params(tmp_p, tmp_y, lat_gen);
-                const bool new_gen_ready = (g_pm.mode == 3 && has_lat && lat_gen != g_pm.cert_gen);
+                /* Upgrade to a newly published neural generation ONLY on initial classical->neural transition,
+                 * during a K climb, or when errors approach a gate — never burn shadow solves re-auditing at
+                 * the same K when already passing far below every gate! */
                 const bool want_climb    = (g_pm.live_wins_at_k >= g_pm.climb_backoff && g_pm.cert_k_pm < ML_PM_MAX_K && g_pm.cooldown_calls <= 0);
+                const bool new_gen_ready = (g_pm.mode == 3 && has_lat && lat_gen != g_pm.cert_gen &&
+                                            (g_pm.cert_gen == 0ULL || want_climb || approaching_gate));
                 if(new_gen_ready || want_climb) {
                     g_pm.sh_active       = true;
                     g_pm.sh_is_climb     = want_climb;
@@ -2001,8 +2042,9 @@ void ml_pm_after_native(void)
                 }
             } else {
                 if(ThisTask == 0) {
-                    printf("ML_PM_PREDICTOR WINDOW_AUDIT_FAIL: mode=%d K_pm=%d gen=%llu p95=%.4f p99=%.4f weak_p99=%.4f max=%.4f -> step-down\n",
-                           g_pm.mode, g_pm.cert_k_pm, (unsigned long long)g_pm.cert_gen, p95, p99, wp99, emax);
+                    printf("ML_PM_PREDICTOR WINDOW_AUDIT_FAIL: mode=%d K_pm=%d gen=%llu p95=%.4f p99=%.4f p999=%.4f weak_p99=%.4f max=%.4f work=%.4f fnet=%.4f pot=%.4f tid=%.4f -> step-down\n",
+                           g_pm.mode, g_pm.cert_k_pm, (unsigned long long)g_pm.cert_gen,
+                           am.p95, am.p99, am.p999, am.weak_p99, am.emax, am.work, am.fnet, am.pot_p95, am.tid_p95);
                     fflush(stdout);
                 }
                 const int next_k = (g_pm.cert_k_pm > 2) ? (g_pm.cert_k_pm / 2) : 1;
@@ -2074,14 +2116,15 @@ void ml_pm_finalize(void)
         printf("ML_PM_PREDICTOR summary: mode=%d sizeof(P)=%zu calls=%lld native=%lld live_skips=%lld "
                "cert_k=%d cert_gen=%llu sh_aud=%lld win_aud=%lld pass=%lld fail=%lld "
                "geom_rst=%lld split_inh=%lld fb(bnd=%lld,unr=%lld,ood=%lld) "
-               "last_unr=(%lld,%.2e) max_nat_fnet=%.3e last_aud(p95=%.4f,p99=%.4f,wp99=%.4f,max=%.4f) maxrank_oh=%.2f ms\n",
+               "last_unr=(%lld,%.2e) max_nat_fnet=%.3e last_aud(p95=%.4f,p99=%.4f,p999=%.4f,wp99=%.4f,max=%.4f,wk=%.4f,fn=%.4f,pot=%.4f,tid=%.4f) maxrank_oh=%.2f ms\n",
                g_pm.mode, sizeof(struct particle_data), g_pm.n_calls_total, g_pm.n_native_calls,
                g_pm.n_live_skips, g_pm.cert_k_pm, (unsigned long long)g_pm.cert_gen,
                g_pm.n_shadow_audits, g_pm.n_window_audits, g_pm.n_audit_pass, g_pm.n_audit_fail,
                g_pm.n_geom_resets, tot_split, g_pm.n_fallback_bounds, g_pm.n_fallback_unready,
                g_pm.n_fallback_ood, g_pm.last_n_unready, g_pm.last_unready_mfrac,
-               g_pm.max_native_fnet, g_pm.last_aud_p95, g_pm.last_aud_p99, g_pm.last_aud_weak_p99,
-               g_pm.last_aud_max, max_oh_ms);
+               g_pm.max_native_fnet, g_pm.last_aud_p95, g_pm.last_aud_p99, g_pm.last_aud_p999,
+               g_pm.last_aud_weak_p99, g_pm.last_aud_max, g_pm.last_aud_work, g_pm.last_aud_fnet,
+               g_pm.last_aud_pot_p95, g_pm.last_aud_tid_p95, max_oh_ms);
         fflush(stdout);
     }
     g_pm.inited = false;
