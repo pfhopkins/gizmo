@@ -147,6 +147,9 @@ struct StepActiveDeviceView;
 bool gravity_treeforce_candidate_frozen_matches_active(const StepActiveDeviceView &view);
 /* True iff a device-resident frozen receipt is live for `view` (or !ADAPTIVE_TREEFORCE_UPDATE). */
 bool gpu_gravtree_has_resident_frozen(const StepActiveDeviceView &view);
+/* Begin/end per-call device-resident gravity active-list receipt. */
+void gpu_gravtree_begin_active_receipt(const StepActiveDeviceView &view);
+void gpu_gravtree_end_active_receipt(void);
 /* Pin/unpin live active receipt against mid-call HBM trims while device-only snapshots are sole truth. */
 void gpu_gravtree_pin_active_receipt(bool pin);
 /* Borrow device-resident TreeforceCandidateFrozen retained across gravity_tree() -> selfshield. */

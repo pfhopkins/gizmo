@@ -160,8 +160,6 @@ static void gravity_walk_workspace_free(void)
  *  whose walk measured nothing new this rewrites the identical value.
  */
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-void gpu_gravtree_begin_active_receipt(const StepActiveDeviceView &view);
-void gpu_gravtree_end_active_receipt();
 
 /*! The one needs_new_treeforce() answer for this gravity_tree() call, indexed by position in
  *  ActiveParticleList.  Frozen before any walk runs, because the walk writes the fields that
