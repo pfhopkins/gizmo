@@ -106,7 +106,8 @@ extern const int *transport_level_gpu_sorted_active(void);
 extern bool transport_level_gpu_copy_sorted_host(int, int *, int64_t *, int64_t *);
 extern bool transport_level_gpu_copy_class_pair_ends(const int *, int, int64_t *);
 extern void transport_level_gpu_record_last_subcycle_work(int n_sub, int sentinel, int n_gas, bool uniform_all = false);
-extern int transport_level_gpu_smooth(int *, const int *, int *, bool, bool);
+extern int transport_level_gpu_smooth(int *, const int *, int *, bool, bool,
+                                      int = 0, int = 0, struct TransportLevelScheduleSummary * = nullptr, int * = nullptr);
 extern void transport_level_gpu_end(const int *, int64_t);
 extern bool transport_level_gpu_sort_rows(const int *, int, int *, int64_t *, int64_t *,
                                           int64_t *class_pair_end_out = nullptr);
@@ -2926,6 +2927,9 @@ static void transport_level_assign(void)
     const int uniform_stride_val = stride_from_need(need_max);
     const bool globally_uniform_stride = (uniform_stride_val == stride_from_need(need_min_global));
     int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
+    bool fused_min_done = false;
+    TransportLevelScheduleSummary dev_sched = {};
+    int fused_min_out[2 + TRANSPORT_LEVEL_MAX_CLASSES] = {};
     if(globally_uniform_stride && strides_ok) {
         /* Every active cell on every rank shares the exact same initial stride (and inactive
          * neighbors carry stride 0), so 2:1 smoothing is an exact mathematical no-op. */
@@ -2935,6 +2939,7 @@ static void transport_level_assign(void)
     for(int pass = 0; pass < 32 && strides_ok; pass++) {
         g_tsub_diag_topo_smooth_rounds++;
         int changed = 0;
+        int fused_sched_valid = 0;
         const int stride_len = (int)g_level_slot_stride.size();
         const int *stride_ro = g_level_slot_stride.data();
         int *stride_rw = g_level_slot_stride.data();
@@ -2944,7 +2949,8 @@ static void transport_level_assign(void)
         if(gpu_levels) {
             const bool import_host_gh = (g_level_host_ghosts_dirty.exchange(0, std::memory_order_relaxed) != 0);
             const double smooth_gpu_start = my_second();
-            (void)transport_level_gpu_smooth(stride_rw, nullptr, &changed, import_host_gh, /*export_host_sends=*/false);
+            (void)transport_level_gpu_smooth(stride_rw, nullptr, &changed, import_host_gh, /*export_host_sends=*/false,
+                                             n_classes, sentinel, &dev_sched, &fused_sched_valid);
             g_tsub_topo_diag.smooth_gpu += timediff(smooth_gpu_start, my_second());
         } else if(gizmo_controlled_stop_local_reason() != NULL || (n_rows > 0 && !ngb_p)) {
             /* Deferred fallback stop: skip host CSR dereference and let smooth_in[1] drain collectively. */
@@ -2991,9 +2997,54 @@ static void transport_level_assign(void)
             }
         }
         const double smooth_mpi_start = my_second();
-        int smooth_in[2] = {changed, gizmo_controlled_stop_local_reason() != nullptr};
-        int smooth_out[2] = {};
-        MPI_Allreduce(smooth_in, smooth_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        const int local_stop = (gizmo_controlled_stop_local_reason() != nullptr) ? 1 : 0;
+        const bool can_fuse =
+#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
+            false;
+#else
+            (!local_stop && !changed && (n_rows == 0 || (gpu_levels && fused_sched_valid)));
+#endif
+        int smooth_in[5 + TRANSPORT_LEVEL_MAX_CLASSES];
+        int smooth_out[5 + TRANSPORT_LEVEL_MAX_CLASSES];
+        smooth_in[0] = changed;
+        smooth_in[1] = local_stop;
+        smooth_in[2] = -sentinel;
+        smooth_in[3] = 0;
+        smooth_in[4] = can_fuse ? 0 : 1;
+        for(int c = 0; c < n_classes; ++c) {smooth_in[5 + c] = 0;}
+        if(can_fuse) {
+            int kmin_cand = sentinel;
+            int sort_ok_cand = 1;
+            int cand_counts[TRANSPORT_LEVEL_MAX_CLASSES] = {0};
+            if(n_rows > 0) {
+                kmin_cand = dev_sched.k_min_local;
+                unsigned int cmask = 0;
+                for(int c = 0; c < n_classes; ++c) {
+                    cand_counts[c] = dev_sched.class_counts[c];
+                    if(cand_counts[c] > 0) {cmask |= 1u << c;}
+                }
+                if((cmask & (cmask - 1u)) != 0u && dev_sched.is_unsorted != 0) {
+                    const bool sort_device_only = gpu_levels && keep_gpu_csr && !gizmo_sym_active_indices;
+                    if(!sort_device_only) {
+                        try {
+                            g_level_row_order.resize((size_t)n_rows);
+                            g_level_old_offsets.resize((size_t)n_rows + 1);
+                            g_transport_pair_starts.resize((size_t)n_rows);
+                        } catch(const std::bad_alloc &) {sort_ok_cand = 0;}
+                    }
+                }
+            }
+            smooth_in[2] = -kmin_cand;
+            smooth_in[3] = -(sort_ok_cand ? 1 : 0);
+            int cum = 0;
+            for(int c = 0; c < n_classes; ++c) {
+                cum += cand_counts[c];
+                const bool overlap = cum >= TSUB_OVERLAP_MIN_ROWS_PER_RANK
+                    || (n_rows < 2048 && transport_substep_resident_work(cum, All.Transport_Subcycle_N));
+                smooth_in[5 + c] = overlap ? 1 : 0;
+            }
+        }
+        MPI_Allreduce(smooth_in, smooth_out, 5 + n_classes, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(smooth_out[1]) {
             free(next_stride);
             g_level_gpu_active_host = 0;
@@ -3002,7 +3053,17 @@ static void transport_level_assign(void)
             transport_level_clear_strides();
             return;
         }
-        if(!smooth_out[0]) {converged = 1; g_tsub_topo_diag.smooth_mpi += timediff(smooth_mpi_start, my_second()); break;}
+        if(!smooth_out[0]) {
+            converged = 1;
+            if(smooth_out[4] == 0) {
+                fused_min_done = true;
+                fused_min_out[0] = -smooth_out[2];
+                fused_min_out[1] = -smooth_out[3];
+                for(int c = 0; c < n_classes; ++c) {fused_min_out[2 + c] = smooth_out[5 + c] ? -1 : 0;}
+            }
+            g_tsub_topo_diag.smooth_mpi += timediff(smooth_mpi_start, my_second());
+            break;
+        }
         strides_ok = transport_level_ghost_send(&stride_record);
         transport_level_fit_slots();
         g_tsub_topo_diag.smooth_mpi += timediff(smooth_mpi_start, my_second());
@@ -3012,8 +3073,16 @@ static void transport_level_assign(void)
     int stride_download_ok = 1;
     const bool ghosts_already_on_host = (g_level_host_ghosts_dirty.exchange(0, std::memory_order_relaxed) != 0);
     bool device_schedule_only = false;
-    TransportLevelScheduleSummary dev_sched = {};
-    if(gpu_levels && strides_ok && converged && !ghosts_already_on_host) {
+    if(fused_min_done) {
+        if(n_rows > 0 && gpu_levels) {
+            device_schedule_only = true;
+            g_level_host_strides_populated = 0;
+            g_level_touched_rows.clear();
+            g_level_ghost_begin = g_level_ghost_end = 0;
+        } else {
+            g_level_touched_rows.clear();
+        }
+    } else if(gpu_levels && strides_ok && converged && !ghosts_already_on_host) {
         stride_download_ok = transport_level_gpu_summarize_schedule(n_classes, sentinel, &dev_sched);
         if(stride_download_ok) {
             device_schedule_only = true;
@@ -3077,7 +3146,7 @@ static void transport_level_assign(void)
                 if(class_counts[c] > 0) {class_mask |= 1u << c;}
             }
             rows_sorted = (dev_sched.is_unsorted == 0);
-        } else {
+        } else if(!fused_min_done) {
 #ifdef _OPENMP
         if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_rows_now)) {
 #pragma omp parallel
@@ -3115,7 +3184,7 @@ static void transport_level_assign(void)
         }
         rows_sorted = transport_level_rows_already_sorted(n_rows_now);
         }
-        if((class_mask & (class_mask - 1u)) != 0u && !rows_sorted) {
+        if(!fused_min_done && (class_mask & (class_mask - 1u)) != 0u && !rows_sorted) {
 #if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
             /* The external gradient consumer still accepts a contiguous CSR. */
             keep_gpu_csr = false;
@@ -3154,23 +3223,27 @@ static void transport_level_assign(void)
     /* Piggyback per-class overlap eligibility onto the existing MPI_MIN collective.
      * The lowered cutoff applies to resident multi-round work. Every rank uses the
      * same class mask, including ranks that end up taking the synchronous fallback. */
-    int min_in[2 + TRANSPORT_LEVEL_MAX_CLASSES];
     int min_out[2 + TRANSPORT_LEVEL_MAX_CLASSES];
-    min_in[0] = k_min_local;
-    min_in[1] = gizmo_controlled_stop_local_reason() ? -1 : sort_alloc_ok;
-    {
-        int cum = 0;
-        for(int c = 0; c < n_classes; c++) {
-            cum += class_counts[c];
-            const bool overlap = cum >= TSUB_OVERLAP_MIN_ROWS_PER_RANK
-                || (n_rows_now < 2048 && transport_substep_resident_work(cum, All.Transport_Subcycle_N));
-            min_in[2 + c] = overlap ? -1 : 0;
+    if(fused_min_done) {
+        for(int c = 0; c < 2 + n_classes; ++c) {min_out[c] = fused_min_out[c];}
+    } else {
+        int min_in[2 + TRANSPORT_LEVEL_MAX_CLASSES];
+        min_in[0] = k_min_local;
+        min_in[1] = gizmo_controlled_stop_local_reason() ? -1 : sort_alloc_ok;
+        {
+            int cum = 0;
+            for(int c = 0; c < n_classes; c++) {
+                cum += class_counts[c];
+                const bool overlap = cum >= TSUB_OVERLAP_MIN_ROWS_PER_RANK
+                    || (n_rows_now < 2048 && transport_substep_resident_work(cum, All.Transport_Subcycle_N));
+                min_in[2 + c] = overlap ? -1 : 0;
+            }
         }
+        min_out[0] = sentinel;
+        min_out[1] = 1;
+        for(int c = 0; c < n_classes; c++) {min_out[2 + c] = 0;}
+        MPI_Allreduce(min_in, min_out, 2 + n_classes, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     }
-    min_out[0] = sentinel;
-    min_out[1] = 1;
-    for(int c = 0; c < n_classes; c++) {min_out[2 + c] = 0;}
-    MPI_Allreduce(min_in, min_out, 2 + n_classes, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     const int all_sort_ok = min_out[1];
     if(all_sort_ok < 0) {
         transport_level_gpu_end(nullptr, 0);

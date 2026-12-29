@@ -59,6 +59,9 @@ void grain_promotion_parent_routine(void)
         CellP[i].CoolingEvalBucket = (unsigned char) 0xFF;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         CellP[i].LastSubcycleWork = (unsigned char) 0xFF;
+#ifdef RT_INFRARED
+        CellP[i].KickStiffnessHint = (unsigned char) 0xFF;
+#endif
 #endif
         force_tree_note_type_presence(i);  /* the element's type is final here, so tell the standing
                                             * tree before anything walks it looking for that type */

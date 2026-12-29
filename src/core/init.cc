@@ -208,6 +208,9 @@ void init(void)
         CellP[i].CoolingEvalBucket = (unsigned char) 0xFF;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         CellP[i].LastSubcycleWork = (unsigned char) 0xFF;
+#ifdef RT_INFRARED
+        CellP[i].KickStiffnessHint = (unsigned char) 0xFF;
+#endif
 #endif
     }
 

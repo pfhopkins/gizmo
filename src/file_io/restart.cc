@@ -882,6 +882,9 @@ static bool restart_read_rows(void *context, std::byte *rows, int first_row, int
             cells[k].CoolingEvalBucket = (unsigned char) 0xFF;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             cells[k].LastSubcycleWork = (unsigned char) 0xFF;
+#ifdef RT_INFRARED
+            cells[k].KickStiffnessHint = (unsigned char) 0xFF;
+#endif
 #endif
         }
     }
@@ -913,6 +916,9 @@ static bool restart_records(particle_arena::Record record, int count, int modus)
                       CellP[k].CoolingEvalBucket = (unsigned char) 0xFF;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
                       CellP[k].LastSubcycleWork = (unsigned char) 0xFF;
+#ifdef RT_INFRARED
+                      CellP[k].KickStiffnessHint = (unsigned char) 0xFF;
+#endif
 #endif
                   }
               }

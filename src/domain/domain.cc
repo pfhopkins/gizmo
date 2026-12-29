@@ -758,6 +758,7 @@ void domain_init_timebin_costs(void)
 
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) || defined(DOMAIN_COOLING_WORK_BALANCED)
 static int GasWorkRefBin = -1;
+static long long GasTimeBinCountGlobal[TIMEBINS];
 
 /* Select the coarsest populated gas timebin (>= 1% of global gas, fallback largest non-empty)
  * as the scale-invariant frequency reference bin shared by subcycle and cooling balancing. */
@@ -766,7 +767,10 @@ static int domain_select_gas_ref_bin(void)
     long long tot_count_gas[TIMEBINS];
     sumup_large_ints(TIMEBINS, TimeBinCountGas, tot_count_gas);
     long long tot_gas = 0;
-    for(int b = 0; b < TIMEBINS; b++) {tot_gas += tot_count_gas[b];}
+    for(int b = 0; b < TIMEBINS; b++) {
+        GasTimeBinCountGlobal[b] = tot_count_gas[b];
+        tot_gas += tot_count_gas[b];
+    }
     if(tot_gas <= 0) {return -1;}
     int ref_bin = -1;
     int max_nonempty = -1;
@@ -783,9 +787,10 @@ static int domain_select_gas_ref_bin(void)
 
 #if !(DOMAIN_TIMEBINS == 1)
 static constexpr double GAS_BAND_ENTER_RAW_SHARE = 0.08;
-static constexpr double GAS_BAND_ENTER_WTD_SHARE = 0.12;
+static constexpr double GAS_BAND_ENTER_WTD_SHARE = 0.06;
 static constexpr double GAS_BAND_STAY_RAW_SHARE  = 0.04;
-static constexpr double GAS_BAND_STAY_WTD_SHARE  = 0.06;
+static constexpr double GAS_BAND_STAY_WTD_SHARE  = 0.03;
+static constexpr long long GAS_BAND_MIN_FINE_CELLS_PER_RANK = 64LL;
 
 /* Shared hysteresis-gated cumulative timebin band selector for gas-side work quantities.
  * When raw_single_band is true, even the 1-band fallback normalizes raw all-gas work so
@@ -824,9 +829,13 @@ static void domain_select_cumulative_bands(const double glob_raw[TIMEBINS], int 
     int cands[TIMEBINS];
     double cand_share[TIMEBINS];
     int m = 0;
+    const long long min_fine_cells = GAS_BAND_MIN_FINE_CELLS_PER_RANK * (long long)(NTask > 0 ? NTask : 1);
     for(int b = 0; b < TIMEBINS; b++)
     {
         if(glob_raw[b] <= 0.0) {continue;}
+        /* Granularity guard on both enter and stay: fine bins (< ref_bin) with too few
+         * gas cells per rank create indivisible top-leaf floors and thrash cand1. */
+        if(ref_bin >= 0 && b < ref_bin && GasTimeBinCountGlobal[b] < min_fine_cells) {continue;}
         const double r_sh = glob_raw[b] / tot_raw;
         const double w_sh = wtd[b] / tot_wtd;
         const bool was_active = (b < 64) && (((*prev_mask >> b) & 1ULL) != 0ULL);
@@ -6484,7 +6493,12 @@ void domain_clear_work_history(int i)
 {
     domain_clear_work_history_core(i, P, CellP);
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    if(P[i].Type == 0) {CellP[i].LastSubcycleWork = (unsigned char) 0xFF;}
+    if(P[i].Type == 0) {
+        CellP[i].LastSubcycleWork = (unsigned char) 0xFF;
+#ifdef RT_INFRARED
+        CellP[i].KickStiffnessHint = (unsigned char) 0xFF;
+#endif
+    }
 #endif
 }
 
@@ -6547,6 +6561,11 @@ void domain_merge_work_history(int i, int j)
         const unsigned char li = CellP[i].LastSubcycleWork;
         const unsigned char lj = CellP[j].LastSubcycleWork;
         if(li != (unsigned char) 0xFF && (lj == (unsigned char) 0xFF || li > lj)) {CellP[j].LastSubcycleWork = li;}
+#ifdef RT_INFRARED
+        const unsigned char ki = CellP[i].KickStiffnessHint;
+        const unsigned char kj = CellP[j].KickStiffnessHint;
+        if(ki != (unsigned char) 0xFF && (kj == (unsigned char) 0xFF || ki > kj)) {CellP[j].KickStiffnessHint = ki;}
+#endif
 #endif
     }
 }

@@ -7249,6 +7249,35 @@ struct TransportLevelScheduleSummary {
     int is_unsorted;
 };
 
+struct TransportLevelSchedVal {
+    int cnt[16];
+    int kmin;
+    int unsorted;
+};
+static_assert(sizeof(TransportLevelSchedVal) == 18 * sizeof(int)
+              && alignof(TransportLevelSchedVal) == alignof(int),
+              "TransportLevelSchedVal must match 18 contiguous ints in halo/host_result");
+
+struct TransportLevelSchedReducerDev {
+    using reducer = TransportLevelSchedReducerDev;
+    using value_type = TransportLevelSchedVal;
+    using result_view_type = Kokkos::View<value_type, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    result_view_type d_view;
+    int init_kmin;
+    KOKKOS_INLINE_FUNCTION TransportLevelSchedReducerDev(value_type *ptr, int s) : d_view(ptr), init_kmin(s) {}
+    KOKKOS_INLINE_FUNCTION void join(value_type &dst, const value_type &src) const {
+        for(int c = 0; c < 16; ++c) {dst.cnt[c] += src.cnt[c];}
+        if(src.kmin < dst.kmin) {dst.kmin = src.kmin;}
+        dst.unsorted |= src.unsorted;
+    }
+    KOKKOS_INLINE_FUNCTION void init(value_type &dst) const {
+        for(int c = 0; c < 16; ++c) {dst.cnt[c] = 0;}
+        dst.kmin = init_kmin;
+        dst.unsorted = 0;
+    }
+    KOKKOS_INLINE_FUNCTION result_view_type view() const {return d_view;}
+};
+
 int transport_level_gpu_summarize_schedule(int n_classes, int sentinel,
                                            struct TransportLevelScheduleSummary *out)
 {
@@ -8015,8 +8044,12 @@ void transport_level_gpu_record_last_subcycle_work(int n_sub, int sentinel, int 
 }
 
 int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *changed,
-                               bool import_host_ghosts, bool export_host_sends)
+                               bool import_host_ghosts, bool export_host_sends,
+                               int sched_n_classes = 0, int sched_sentinel = 0,
+                               struct TransportLevelScheduleSummary *sched_out = nullptr,
+                               int *sched_valid_out = nullptr)
 {
+    if(sched_valid_out) {*sched_valid_out = 0;}
     const int rows = g_level_device.rows, ng = g_level_device.ghosts, gb = g_level_device.ghost_base;
     const int sends = g_level_device.sends;
     const int *active = g_level_device.active, *neighbors = g_level_device.neighbors;
@@ -8028,6 +8061,9 @@ int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *ch
         ? g_substep_level_stride : g_substep_level_stride_alt;
     const uint64_t stamp = g_level_device.stamp;
     const int span = g_level_device.slots;
+    const bool want_fused_sched = (!export_host_sends && sched_out != nullptr
+                                   && sched_n_classes > 0 && sched_n_classes <= 16
+                                   && sched_sentinel > 0 && rows > 0 && halo != nullptr && host != nullptr);
     using Host = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using Device = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using DeviceScalar = Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -8084,11 +8120,39 @@ int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *ch
                     const uint64_t tagged = (j >= 0 && j < span) ? strides[j] : 0;
                     halo[q + 1] = (tagged >> 32) == (stamp >> 32) ? (uint32_t)tagged : 0;
                 });
+        } else if(want_fused_sched) {
+            /* Compute schedule summary asynchronously into device halo[1..18] so the
+             * existing boundary D2H + fence returns both the change vote and summary. */
+            const uint32_t stamp_gen = (uint32_t)(stamp >> 32);
+            auto *d_sched = reinterpret_cast<TransportLevelSchedVal *>(halo + 1);
+            TransportLevelSchedReducerDev dev_reducer(d_sched, sched_sentinel);
+            Kokkos::parallel_reduce("tsub_level_sched_summary_fused", Kokkos::RangePolicy<>(exec, 0, rows),
+                KOKKOS_LAMBDA(const int aa, TransportLevelSchedVal &v) {
+                    if(*flags != 0) {return;}
+                    const int i = active[aa];
+                    const uint64_t tc = (i >= 0 && i < span) ? strides[i] : 0ULL;
+                    const int ks = ((uint32_t)(tc >> 32) == stamp_gen) ? (int)(uint32_t)tc : 0;
+                    if(ks < v.kmin) {v.kmin = ks;}
+                    int cu = 0, s = ks;
+                    while(s > 1) {s >>= 1; ++cu;}
+                    const int cc = (cu < sched_n_classes) ? cu : (sched_n_classes - 1);
+                    v.cnt[cc] += 1;
+                    if(aa > 0) {
+                        const int ip = active[aa - 1];
+                        const uint64_t tp = (ip >= 0 && ip < span) ? strides[ip] : 0ULL;
+                        const int kp = ((uint32_t)(tp >> 32) == stamp_gen) ? (int)(uint32_t)tp : 0;
+                        int cpu = 0, sp = kp;
+                        while(sp > 1) {sp >>= 1; ++cpu;}
+                        if(cu < cpu) {v.unsorted = 1;}
+                    }
+                }, dev_reducer);
         }
-        /* flags and halo are device-resident scratch. Put the scalar vote after
-         * the optional boundary values and perform one contiguous pinned D2H. */
+        /* flags and halo are device-resident scratch. Put the scalar vote before
+         * the optional boundary values or fused summary and perform one contiguous pinned D2H. */
         Kokkos::deep_copy(exec, Device(halo, 1), Device(flags, 1));
-        const size_t host_result_count = export_host_sends ? (size_t)sends + 1 : 1;
+        const size_t host_result_count = export_host_sends
+            ? (size_t)sends + 1
+            : (want_fused_sched ? (size_t)(1 + 18) : (size_t)1);
         Kokkos::deep_copy(exec, Host(host, host_result_count), Device(halo, host_result_count));
         exec.fence("tsub_level_smooth_boundary");
         g_level_device.stride_pending = false;
@@ -8099,6 +8163,15 @@ int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *ch
     if(export_host_sends && *changed) {
         for(int q = 0; q < sends; q++) {
             if(send_slots[q] >= 0 && send_slots[q] < span) {host_strides[send_slots[q]] = host[q + 1];}
+        }
+    } else if(want_fused_sched && !(*changed)) {
+        TransportLevelSchedVal res{};
+        memcpy(&res, host + 1, sizeof(res));
+        if(res.kmin > 0) {
+            for(int c = 0; c < 16; ++c) {sched_out->class_counts[c] = (c < sched_n_classes) ? res.cnt[c] : 0;}
+            sched_out->k_min_local = res.kmin;
+            sched_out->is_unsorted = res.unsorted;
+            if(sched_valid_out) {*sched_valid_out = 1;}
         }
     }
     return 1;

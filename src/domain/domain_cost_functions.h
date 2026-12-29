@@ -65,7 +65,7 @@ struct domain_particle_record
     float grav_work;            /*!< P[].GravWork */
     float extra_work;           /*!< P[].ExtraWorkEstimate (GALSF without CHIMES, else 0) */
     float hydro_work;           /*!< CellP[].HydroWorkEstimate (gas only, else 0) */
-    int subcycle_work;          /*!< domain_subcycle_raw_work_core (gas with TRANSPORT_SUBCYCLE_CELL_LEVELS, else 0) */
+    float subcycle_work;        /*!< domain_subcycle_raw_work_core (gas with TRANSPORT_SUBCYCLE_CELL_LEVELS, else 0) */
     short type;                 /*!< P[].Type, flag bits included */
     signed char timebin;        /*!< P[].TimeBin (TIMEBINS <= 127) */
     unsigned char cool_bucket;  /*!< CellP[].CoolingEvalBucket (gas only, else 0xFF) */
@@ -137,9 +137,26 @@ DOMAIN_COST_FUNCTION double domain_subcycle_raw_work_core(int i, struct particle
 {
     if(pp[i].Type != 0) {return 0.0;}
     const unsigned char last = cp[i].LastSubcycleWork;
-    if(last != (unsigned char) 0xFF) {return (double) last;}
-    const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
-    return (n_need > 1) ? (double)(n_need - 1) : 0.0;
+    double w = 0.0;
+    if(last != (unsigned char) 0xFF) {
+        w = (double) last;
+    } else {
+        const int n_need = domain_transport_subcycle_need_core(i, pp, cp);
+        w = (n_need > 1) ? (double)(n_need - 1) : 0.0;
+    }
+#ifdef RT_INFRARED
+    if(w > 0.0) {
+        const unsigned char kh = cp[i].KickStiffnessHint;
+        if(kh != (unsigned char) 0xFF && kh > 0) {
+            /* kh stores EMA of 4x mean excess dust-solve evals per s>0 substep in [0, 254].
+             * Apply a smooth, conservative multiplier in [1.0, 3.0] so illuminated stiff RT clumps
+             * split across ranks without over-correcting SIMT wavefront cost. */
+            const double extra = (double) kh * (1.0 / 64.0);
+            w *= (1.0 + ((extra < 2.0) ? extra : 2.0));
+        }
+    }
+#endif
+    return w;
 }
 
 DOMAIN_COST_FUNCTION double domain_subcycle_freq_scale(int tb, int ref_bin)
@@ -220,9 +237,9 @@ DOMAIN_COST_FUNCTION void domain_particle_record_fill(struct domain_particle_rec
     r->min_hydro_bin = is_gas ? cp[i].MinHydroWorkBin : (signed char) -1;
     r->gas_weight    = is_gas ? domain_gas_work_weight_core(i, pp, cp) : 0.0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    r->subcycle_work = is_gas ? (int) domain_subcycle_raw_work_core(i, pp, cp) : 0;
+    r->subcycle_work = is_gas ? (float) domain_subcycle_raw_work_core(i, pp, cp) : 0.0f;
 #else
-    r->subcycle_work = 0;
+    r->subcycle_work = 0.0f;
 #endif
 #ifdef SUBFIND
     r->skip = (grnr >= 0 && pp[i].GrNr != grnr) ? 1 : 0;

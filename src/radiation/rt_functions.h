@@ -723,15 +723,23 @@ double dust_dEdt_from_context_pure(double T, double Tdust, double dust_absorptio
  * (zero P/CellP reads). Delegates root-finding to rt_eqm_dust_temp_solve_impl(). */
 static KOKKOS_INLINE_FUNCTION
 double rt_eqm_dust_temp_from_context_pure(int i_id, double T, double dust_absorption_rate,
-                                          double Tdust_prev, const struct dust_dEdt_context &dedt_ctx)
+                                          double Tdust_prev, const struct dust_dEdt_context &dedt_ctx,
+                                          int *n_evals_out = nullptr)
 {
     const double Tdust_guess = DMIN(DMAX(Tdust_prev, 1.), MAX_DUST_TEMP);
-    if(T == 0) {return Tdust_guess;}
+    if(T == 0) {
+        if(n_evals_out) {*n_evals_out = 0;}
+        return Tdust_guess;
+    }
     const double fdustmet_init = rt_ir_fdust_vs_solar_pure(Tdust_guess);
+    int n_evals = 1;
     const double dEdt_guess = dust_dEdt_from_context_pure(T, Tdust_guess, dust_absorption_rate, fdustmet_init, dedt_ctx);
-    return rt_eqm_dust_temp_solve_impl(i_id, T, Tdust_guess, dEdt_guess, [&](double td) {
+    const double Tdust_res = rt_eqm_dust_temp_solve_impl(i_id, T, Tdust_guess, dEdt_guess, [&](double td) {
+        ++n_evals;
         return dust_dEdt_from_context_pure(T, td, dust_absorption_rate, fdustmet_init, dedt_ctx);
     });
+    if(n_evals_out) {*n_evals_out = n_evals;}
+    return Tdust_res;
 }
 #endif /* COOLING */
 #endif /* RT_INFRARED && !RT_OPACITY_FROM_EXPLICIT_GRAINS && !GALSF_ISMDUSTCHEM_MODEL */

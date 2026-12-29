@@ -7324,12 +7324,6 @@ int ghost_refresh_stride_plan_build_device(const uint64_t *d_tagged_strides, uin
             dev_admit = 0;
         }
     }
-    int all_dev_admit = 0;
-    {
-        OTH_SPLIT_SCOPE(OTH_TSUB);
-        MPI_Allreduce(&dev_admit, &all_dev_admit, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    }
-    if(!all_dev_admit) {return -1;}
 
     const GxMpiBufferUse wire_use;
     g_stride_build_scratch_busy = true;
@@ -7337,7 +7331,9 @@ int ghost_refresh_stride_plan_build_device(const uint64_t *d_tagged_strides, uin
         ~ScratchBusyGuard() {g_stride_build_scratch_busy = false;}
     } busy_guard;
 
-    int local_ok = 1;
+    /* Fold dev_admit directly into the existing local_ok MIN collective (zero early returns
+     * before MPI_Allreduce(&local_ok, &all_ok)) to remove a standalone Allreduce per step. */
+    int local_ok = dev_admit;
     std::vector<GhostStridePeer> peers;
     std::vector<int> send_peer_off[16], recv_peer_off[16];
     std::vector<int> host_send_slots, host_recv_slots;
@@ -7375,7 +7371,9 @@ int ghost_refresh_stride_plan_build_device(const uint64_t *d_tagged_strides, uin
         return true;
     };
 
-    if(use_host_local) {
+    if(!local_ok) {
+        /* Admission failed locally: skip device/host work and join the local_ok MIN vote below. */
+    } else if(use_host_local) {
         local_ok = gx_stride_plan_build_host_local(h_slot_stride, h_slot_stride_len,
                                                    n_classes, max_rec_bytes,
                                                    peers, host_send_slots, host_recv_slots);
@@ -9928,6 +9926,17 @@ static bool gx_kick_send_settle_pending(GhostStridePlan &plan)
     return true;
 }
 
+struct GxKickSendMultiDesc {
+    int m_count;
+    int count;
+    int stride;
+    int slot_off[17];
+    int c_id[16];
+    const int *d_slots[16];
+    int *row_end[16];
+    int *wire[16];
+};
+
 bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, const int *d_export_rows, int count,
                                                       int n_gas, unsigned class_mask,
                                                       const int *class_exp_counts, int n_class_exp)
@@ -9946,35 +9955,44 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
     if(retained_other >= GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return false;}
     size_t remaining = (GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES - retained_other) / sizeof(int);
     size_t total = 0;
-    size_t max_slots = 0;
+    size_t total_slots = 0;
     unsigned eligible_classes = 0;
     size_t bases[16] = {};
+    int m_count = 0;
+    int m_cid[16] = {};
+    int m_slots[16] = {};
     for(int c = 0; c < plan.n_classes; ++c) {
         if(!(class_mask & (1u << c)) || !plan.flat_built[c] || !plan.dev_flat_built[c]) {continue;}
         const size_t slots = plan.send_peer_off[c].empty() ? 0 : (size_t)plan.send_peer_off[c].back();
         if(slots > 0 && !plan.d_send_flat[c]) {continue;}
         if((size_t)count > remaining || slots > remaining - (size_t)count) {return false;}
+        if(total_slots > (size_t)INT_MAX - slots) {return false;}
         bases[c] = total;
         total += (size_t)count + slots;
         remaining -= (size_t)count + slots;
-        if(slots > max_slots) {max_slots = slots;}
+        m_cid[m_count] = c;
+        m_slots[m_count] = (int)slots;
+        ++m_count;
+        total_slots += slots;
         eligible_classes |= 1u << c;
     }
-    if(!eligible_classes) {return false;}
+    if(!eligible_classes || m_count <= 0) {return false;}
 
     constexpr bool gx_pin_dev_ok =
         Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
     const size_t bytes = total * sizeof(int);
     const bool reuse_dev = (plan.d_kick_send != nullptr && plan.d_kick_send_cap_bytes >= bytes);
-    const int need_cnt = count + 1;
+    const size_t stride_sz = (size_t)count + 1;
+    if((size_t)m_count > (size_t)INT_MAX / stride_sz) {return false;}
+    const int need_cnt = (int)((size_t)m_count * stride_sz);
     const bool grow_lut  = (g_d_kick_send_lut == nullptr || g_d_kick_send_lut_cap < n_gas);
     const bool grow_cnt  = (g_d_kick_send_cnt == nullptr || g_d_kick_send_cnt_cap < need_cnt);
     const bool grow_off  = (g_d_kick_send_off == nullptr || g_d_kick_send_off_cap < need_cnt);
-    const bool grow_bin  = (max_slots > 0 && (g_d_kick_send_bin == nullptr || g_d_kick_send_bin_cap < max_slots));
+    const bool grow_bin  = (total_slots > 0 && (g_d_kick_send_bin == nullptr || g_d_kick_send_bin_cap < total_slots));
     const bool alloc_meta = (!gx_pin_dev_ok && g_d_kick_send_meta == nullptr);
     const size_t lut_bytes = (size_t)n_gas * sizeof(uint64_t);
     const size_t cnt_bytes = (size_t)need_cnt * sizeof(int);
-    const size_t bin_bytes = max_slots * sizeof(int);
+    const size_t bin_bytes = total_slots * sizeof(int);
     const size_t meta_bytes = (size_t)GIZMO_KICK_SEND_META_INTS * sizeof(int);
     const size_t add_dev_bytes = (reuse_dev ? 0 : bytes)
                                + (grow_lut ? lut_bytes : 0)
@@ -10025,7 +10043,7 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
         }
         g_d_kick_send_bin = (int *)gizmo_gpu_alloc_device(bin_bytes, "tsub_kick_send_bin_d");
         if(!g_d_kick_send_bin) {return false;}
-        g_d_kick_send_bin_cap = max_slots;
+        g_d_kick_send_bin_cap = total_slots;
     }
     if(alloc_meta) {
         g_d_kick_send_meta = (int *)gizmo_gpu_alloc_device(meta_bytes, "tsub_kick_send_meta_d");
@@ -10056,6 +10074,21 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
     } exp_bounds = {};
     exp_bounds.n = n_class_exp;
     for(int k = 0; k < n_class_exp; ++k) {exp_bounds.cnt[k] = class_exp_counts[k];}
+
+    GxKickSendMultiDesc desc = {};
+    desc.m_count = m_count;
+    desc.count = count;
+    desc.stride = count + 1;
+    desc.slot_off[0] = 0;
+    for(int m = 0; m < m_count; ++m) {
+        const int c = m_cid[m];
+        desc.c_id[m] = c;
+        desc.slot_off[m + 1] = desc.slot_off[m] + m_slots[m];
+        desc.d_slots[m] = (m_slots[m] > 0) ? plan.d_send_flat[c] : nullptr;
+        desc.row_end[m] = device + bases[c];
+        desc.wire[m] = desc.row_end[m] + count;
+    }
+    const int tot_slots_i = desc.slot_off[m_count];
 
     using DevInt  = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using PinInt  = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -10090,50 +10123,55 @@ bool ghost_refresh_stride_plan_build_kick_send_device(const int *d_cell_idx, con
                     Kokkos::atomic_store(&d_meta[0], 1);
                 }
             });
-        for(int c = 0; c < plan.n_classes; ++c) {
-            if(!(eligible_classes & (1u << c))) {continue;}
-            const int n_slots = plan.send_peer_off[c].empty() ? 0 : plan.send_peer_off[c].back();
-            int *row_end = device + bases[c];
-            int *wire = row_end + count;
-            if(n_slots <= 0) {
-                Kokkos::deep_copy(exec, DevInt(row_end, (size_t)count), 0);
-                continue;
-            }
-            const int *d_slots = plan.d_send_flat[c];
-            Kokkos::deep_copy(exec, DevInt(d_cnt, (size_t)(count + 1)), 0);
-            Kokkos::parallel_for("tsub_kick_send_hist", Kokkos::RangePolicy<>(exec, 0, n_slots),
-                KOKKOS_LAMBDA(const int k) {
-                    const int s = d_slots[k];
-                    int q = count;
+        /* Flattened multi-class histogram, segmented prefix scan (host-known segment bases
+         * desc.slot_off[m], since every slot increments one bin incl. sentinel q == count),
+         * and scatter across all M eligible classes in 4 total RangePolicy launches. */
+        Kokkos::deep_copy(exec, DevInt(d_cnt, (size_t)need_cnt), 0);
+        if(tot_slots_i > 0) {
+            Kokkos::parallel_for("tsub_kick_send_hist_multi", Kokkos::RangePolicy<>(exec, 0, tot_slots_i),
+                KOKKOS_LAMBDA(const int gidx) {
+                    int m = 0;
+                    while(m + 1 < desc.m_count && gidx >= desc.slot_off[m + 1]) {++m;}
+                    const int k = gidx - desc.slot_off[m];
+                    const int s = desc.d_slots[m][k];
+                    int q = desc.count;
                     if(s >= 0 && s < n_gas) {
                         const uint64_t entry = d_lut[s];
                         if((uint32_t)(entry >> 32) == lut_gen) {q = (int)(uint32_t)entry;}
                     }
-                    d_bin[k] = q;
-                    Kokkos::atomic_inc(&d_cnt[q]);
+                    d_bin[gidx] = q;
+                    Kokkos::atomic_inc(&d_cnt[m * desc.stride + q]);
                 });
-            const int meta_base = 1 + c * 17;
-            Kokkos::parallel_scan("tsub_kick_send_scan", Kokkos::RangePolicy<>(exec, 0, count + 1),
-                KOKKOS_LAMBDA(const int q, int &running, const bool final) {
-                    const int c_val = d_cnt[q];
-                    if(final) {
-                        d_off[q] = running;
-                        if(q < count) {
-                            const int end_val = running + c_val;
-                            row_end[q] = end_val;
-                            for(int bk = 0; bk < exp_bounds.n; ++bk) {
-                                if(exp_bounds.cnt[bk] == q + 1) {
-                                    d_meta[meta_base + bk] = end_val;
-                                }
+        }
+        Kokkos::parallel_scan("tsub_kick_send_scan_multi", Kokkos::RangePolicy<>(exec, 0, need_cnt),
+            KOKKOS_LAMBDA(const int idx, int &running, const bool final) {
+                const int c_val = d_cnt[idx];
+                if(final) {
+                    const int m = idx / desc.stride;
+                    const int q = idx - m * desc.stride;
+                    const int local_off = running - desc.slot_off[m];
+                    d_off[idx] = local_off;
+                    if(q < desc.count) {
+                        const int end_val = local_off + c_val;
+                        desc.row_end[m][q] = end_val;
+                        const int meta_base = 1 + desc.c_id[m] * 17;
+                        for(int bk = 0; bk < exp_bounds.n; ++bk) {
+                            if(exp_bounds.cnt[bk] == q + 1) {
+                                d_meta[meta_base + bk] = end_val;
                             }
                         }
                     }
-                    running += c_val;
-                });
-            Kokkos::parallel_for("tsub_kick_send_scatter", Kokkos::RangePolicy<>(exec, 0, n_slots),
-                KOKKOS_LAMBDA(const int k) {
-                    const int pos = Kokkos::atomic_fetch_add(&d_off[d_bin[k]], 1);
-                    wire[pos] = k;
+                }
+                running += c_val;
+            });
+        if(tot_slots_i > 0) {
+            Kokkos::parallel_for("tsub_kick_send_scatter_multi", Kokkos::RangePolicy<>(exec, 0, tot_slots_i),
+                KOKKOS_LAMBDA(const int gidx) {
+                    int m = 0;
+                    while(m + 1 < desc.m_count && gidx >= desc.slot_off[m + 1]) {++m;}
+                    const int k = gidx - desc.slot_off[m];
+                    const int pos = Kokkos::atomic_fetch_add(&d_off[m * desc.stride + d_bin[gidx]], 1);
+                    desc.wire[m][pos] = k;
                 });
         }
         if constexpr (!gx_pin_dev_ok) {

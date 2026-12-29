@@ -103,6 +103,9 @@ extern struct gas_cell_data
     unsigned char CoolingEvalBucket; /*!< persistent 16-bucket LPT cooling stiffness hint (0xFF = unhinted; scheduling only, zero physics effect); shares 8-byte alignment block with HydroWorkEstimate/MinHydroWorkBin/LastSubcycleWork */
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     unsigned char LastSubcycleWork;  /*!< persistent EMA of smoothed (n_eff - 1) in [0, 254], 0xFF = unset (falls back to n_need - 1); load-balance hint only, zero physics effect, preserved across domain decompositions */
+#ifdef RT_INFRARED
+    unsigned char KickStiffnessHint; /*!< persistent EMA of 4x mean excess RT dust-solve evals per s>0 substep in [0, 254], 0xFF = unhinted; load-balance hint only, zero physics effect, preserved across domain decompositions; fits free alignment padding byte on !GALSF_FB_MECHANICAL_SNE_SPAWN */
+#endif
 #endif
 
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
