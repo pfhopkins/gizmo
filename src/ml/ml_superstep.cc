@@ -13692,7 +13692,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 if(ml_ss_mp_coord::g_cf_open_count == cf_open_before &&
                    ml_ss_mp_coord::g_cf_open_count == 0 &&
                    !ml_ss_mp_coord::cf_has_any_active_calibration()) {
-                    const bool cf_has_hist = (g_ss_ctx.stat_windows > 0 || ml_ss_mp_coord::g_cf_stat_windows > 0);
+                    const bool cf_has_hist = (g_ss_ctx.stat_windows > 0 || ml_ss_mp_coord::cf_total_windows() > 0ULL);
                     const bool cf_gpu_fast = ml_ss_mp_coord::cf_gpu_disc_can_run_local();
                     const long long cf_bo_cap  = cf_has_hist ? 16LL : (cf_gpu_fast ? 64LL : 512LL);
                     const long long cf_bo_init = (All.TotNumPart > 5000000LL && !cf_has_hist) ? 4LL : 2LL;
@@ -13721,7 +13721,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             uint64_t sig = 0ULL;
             ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
             g_ss_ctx.backoff_sig      = sig;
-            const bool any_win_hist   = (g_ss_ctx.stat_windows > 0 || ml_ss_mp_coord::g_cf_stat_windows > 0);
+            const bool any_win_hist   = (g_ss_ctx.stat_windows > 0 || ml_ss_mp_coord::cf_total_windows() > 0ULL);
             const long long bo_cap    = any_win_hist ? 16LL : (ml_ss_mp_coord::cf_gpu_disc_can_run_local() ? 64LL : 512LL);
             const long long bo_init   = (All.TotNumPart > 5000000LL && !any_win_hist) ? 4LL : 2LL;
             g_ss_ctx.backoff_interval = (g_ss_ctx.backoff_interval <= 0LL)

@@ -239,6 +239,12 @@ static inline bool cf_has_retained_closing_state_global(void)
 }
 #endif
 static int         g_cf_max_concurrent       = 0;
+static inline uint64_t cf_total_windows(void)
+{
+    uint64_t tot = 0ULL;
+    for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {tot += g_cf_pockets[r].stat_windows;}
+    return tot;
+}
 static int         g_cf_density_rerun_needed = 0;
 static int         g_cf_grav_rerun_needed    = 0;
 static double      g_cf_discovery_overhead_ms = 0.0;
