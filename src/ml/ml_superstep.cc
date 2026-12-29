@@ -15323,7 +15323,7 @@ void ml_superstep_capture_pre_cool_hydro(void)
 void ml_superstep_before_closing_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    ml_dist_audit::ml_dist_audit_before_closing_kick(g_ss_ctx.mode, g_ss_ctx.window_active != 0);
+    ml_dist_audit::ml_dist_audit_before_closing_kick(g_ss_ctx.mode, g_ss_ctx.window_open != 0);
     /* If a core-flow pocket was interrupted & recovered after the native gravity pass (pre-hydro
      * local FB, pre/post-density contact, or core wakeup), run a fresh collective gravity walk
      * AND any deferred native hydro rerun BEFORE do_second_halfstep_kick() so no exterior particle
@@ -15842,7 +15842,7 @@ int ml_superstep_maybe_promote_bin(int i, int native_bin)
 void ml_superstep_arm_drift_after_opening_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    ml_dist_audit::ml_dist_audit_after_opening_kick(g_ss_ctx.mode, g_ss_ctx.window_active != 0);
+    ml_dist_audit::ml_dist_audit_after_opening_kick(g_ss_ctx.mode, g_ss_ctx.window_open != 0);
     /* Collectively pre-reserve carried_dp_idx capacity for ALL newly opening CoreFlow + Primary
      * cohorts BEFORE mutating any P[].dp or P[].Vel so opening-kick bookkeeping is 100% noexcept! */
     bool any_new_open = false;

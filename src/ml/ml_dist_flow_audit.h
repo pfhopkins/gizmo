@@ -201,13 +201,13 @@ static inline void da_init_if_needed(void)
     sp.arch.val_target_dim = ML_DA_KIN_OUT;
     sp.arch.grad_target_dim = 0;
     sp.arch.n_layers = 3;
-    sp.arch.head_kind = ML_HEAD_DIRECT;
-    sp.arch.phys_xform = ML_XFORM_IDENTITY;
+    sp.arch.head_kind = ML_HEAD_VECTOR;
     sp.arch.layers[0] = {ML_LAYER_DENSE, ML_DA_KIN_IN, ML_DA_KIN_H,  ML_ACT_TANH,   0u, 0u, 0u, 0u};
     sp.arch.layers[1] = {ML_LAYER_DENSE, ML_DA_KIN_H,  ML_DA_KIN_H,  ML_ACT_TANH,   0u, 0u, 0u, 0u};
     sp.arch.layers[2] = {ML_LAYER_DENSE, ML_DA_KIN_H,  ML_DA_KIN_OUT, ML_ACT_LINEAR, 0u, 0u, 0u, 0u};
-    sp.loss.loss_kind = ML_LOSS_HUBER;
+    sp.loss.loss_kind = ML_LOSS_HUBER_ABS;
     sp.loss.huber_delta = 0.25;
+    sp.loss.rel_floor = 0.1;
     sp.loss.val_weight = 1.0;
     sp.loss.grad_weight = 0.0;
     sp.opt.opt_kind = ML_OPT_ADAM;
