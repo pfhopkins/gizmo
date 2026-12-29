@@ -1030,7 +1030,7 @@ static void domain_init_subcycle_work_total(void)
 #else
     const bool persist_hyst = true;
 #endif
-    /* Stride-tier hysteresis: enter when high-frequency (stride <= 2) cells represent [10%, 90%]
+    /* Stride-tier hysteresis: enter when high-frequency (stride == 1) cells represent [10%, 90%]
      * of total s>0 subcycle work, stay active over [5%, 95%] to prevent boundary thrash. */
     const bool was_hi_active = persist_hyst && (g_prev_sub_hi_active != 0);
     const bool hi_active = (TRANSPORT_SUBCYCLE >= 4) && (tot_raw_sum > 0.0) &&

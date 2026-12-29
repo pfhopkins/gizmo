@@ -7277,6 +7277,9 @@ struct TransportLevelSchedReducerDev {
     }
     KOKKOS_INLINE_FUNCTION value_type &reference() const {return *d_view.data();}
     KOKKOS_INLINE_FUNCTION result_view_type view() const {return d_view;}
+    /* Inform Kokkos 4.6+ parallel_reduce_needs_fence() that reduction output lands
+     * in a device View rather than a host scalar, avoiding a spurious implicit fence. */
+    KOKKOS_INLINE_FUNCTION bool references_scalar() const {return false;}
 };
 
 int transport_level_gpu_summarize_schedule(int n_classes, int sentinel,

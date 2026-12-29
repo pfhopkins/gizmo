@@ -2928,12 +2928,27 @@ static void transport_level_assign(void)
     const bool globally_uniform_stride = (uniform_stride_val == stride_from_need(need_min_global));
     int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
     bool fused_min_done = false;
+    bool uniform_host_sched = false;
     TransportLevelScheduleSummary dev_sched = {};
     int fused_min_out[2 + TRANSPORT_LEVEL_MAX_CLASSES] = {};
     if(globally_uniform_stride && strides_ok) {
         /* Every active cell on every rank shares the exact same initial stride (and inactive
-         * neighbors carry stride 0), so 2:1 smoothing is an exact mathematical no-op. */
+         * neighbors carry stride 0), so 2:1 smoothing is an exact mathematical no-op.
+         * Populate dev_sched directly on host in O(1) without launching a GPU reduction/fence. */
         converged = 1;
+        if(gpu_levels && n_classes > 0 && n_classes <= TRANSPORT_LEVEL_MAX_CLASSES) {
+            for(int c = 0; c < TRANSPORT_LEVEL_MAX_CLASSES; ++c) {dev_sched.class_counts[c] = 0;}
+            dev_sched.is_unsorted = 0;
+            if(n_rows > 0) {
+                dev_sched.k_min_local = (uniform_stride_val < sentinel) ? uniform_stride_val : sentinel;
+                int cls = 0;
+                for(int s = uniform_stride_val; s > 1 && cls + 1 < n_classes; s >>= 1) {++cls;}
+                dev_sched.class_counts[cls] = n_rows;
+            } else {
+                dev_sched.k_min_local = sentinel;
+            }
+            uniform_host_sched = true;
+        }
     } else {
     int *next_stride = (!gpu_levels && n_rows > 0) ? (int *)malloc((size_t)n_rows * sizeof(int)) : NULL;
     for(int pass = 0; pass < 32 && strides_ok; pass++) {
@@ -3083,7 +3098,8 @@ static void transport_level_assign(void)
             g_level_touched_rows.clear();
         }
     } else if(gpu_levels && strides_ok && converged && !ghosts_already_on_host) {
-        stride_download_ok = transport_level_gpu_summarize_schedule(n_classes, sentinel, &dev_sched);
+        stride_download_ok = uniform_host_sched
+            ? 1 : transport_level_gpu_summarize_schedule(n_classes, sentinel, &dev_sched);
         if(stride_download_ok) {
             device_schedule_only = true;
             g_level_host_strides_populated = 0;

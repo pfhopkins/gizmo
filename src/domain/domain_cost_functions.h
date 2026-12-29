@@ -174,11 +174,13 @@ DOMAIN_COST_FUNCTION double domain_subcycle_freq_scale(int tb, int ref_bin)
 }
 
 /* Scale-invariant high-frequency stride-tier threshold for s>0 transport subcycling:
- * isolates cells active on >= ~half of all substeps (stride <= 2; meaningful when TRANSPORT_SUBCYCLE >= 4)
- * classified strictly on unmultiplied base (n_eff - 1) so stiff low-frequency cells stay out of hifreq. */
+ * isolates strictly stride==1 cells (base = TRANSPORT_SUBCYCLE - 1) from stride >= 2
+ * (base <= (TRANSPORT_SUBCYCLE - 1) / 2; meaningful when TRANSPORT_SUBCYCLE >= 4),
+ * classified strictly on unmultiplied base (n_eff - 1) so stiff low-frequency cells
+ * stay out of hifreq and stride=1 vs stride=2 ranks are balanced independently. */
 DOMAIN_COST_FUNCTION double domain_subcycle_hifreq_threshold(void)
 {
-    return (TRANSPORT_SUBCYCLE >= 4) ? (0.45 * (double)(TRANSPORT_SUBCYCLE - 1)) : 1.0e30;
+    return (TRANSPORT_SUBCYCLE >= 4) ? (0.70 * (double)(TRANSPORT_SUBCYCLE - 1)) : 1.0e30;
 }
 
 DOMAIN_COST_FUNCTION double domain_subcycle_hifreq_raw_work_from_base(double base_w, double raw_w)

@@ -6314,6 +6314,11 @@ void selfshield_local_incident_uv_flux(void)
     }
 
     selfshield_finish_async();
+    particle_arena::wait_host_ready(
+        particle_arena::fields(particle_arena::FG_GEOM) | particle_arena::fields(particle_arena::FG_GRAD)
+        | particle_arena::fields(particle_arena::FG_HYDRO_PRIM) | particle_arena::fields(particle_arena::FG_THERM_COOL)
+        | particle_arena::fields(particle_arena::FG_RT),
+        "selfshield_uv_flux_host");
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
     gravity_frozen_require_host();
 #endif

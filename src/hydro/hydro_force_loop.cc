@@ -136,6 +136,8 @@ GHOST_WRITEBACK_BUNDLE_END(hydro_force)
 static int *g_hf_nw_dev  = nullptr;
 static int *g_hf_nw_pin  = nullptr;
 static int  g_hf_nw_dev_dirty = 1;
+static bool g_hf_nw_readback_deferred = false;
+static bool g_hf_nw_deferred_clean_finish = false;
 static int *g_hf_act_dev = nullptr;
 static int  g_hf_act_cap = 0;
 static void *g_hf_final_done = nullptr;
@@ -146,6 +148,37 @@ static bool g_hf_overlap_armed = false;
 static bool g_hf_final_overlapped_ran = false;
 static const int HF_ACT_DEV_RETAIN_CAP = 2 * 1024 * 1024; /* 8 MiB retention cap */
 static int  g_hf_last_call_had_wakeup = 1;   /* conservative default; cleared by cleanup_device_context when *g_hf_nw_pin==0 */
+
+static void hf_settle_need_wakeup(int nw_val, bool clean_finish)
+{
+    g_hf_nw_dev_dirty = (nw_val != 0 || !clean_finish) ? 1 : 0;
+    if(nw_val) {
+        NeedToWakeupParticles_local = 1;
+        g_hf_last_call_had_wakeup = 1;
+    } else if(clean_finish) {
+        g_hf_last_call_had_wakeup = 0;
+    }
+    g_hf_nw_readback_deferred = false;
+    g_hf_nw_deferred_clean_finish = false;
+}
+
+static void hf_flush_deferred_need_wakeup(void)
+{
+    if(!g_hf_nw_readback_deferred) {return;}
+    int nw_val = 1;
+    const bool clean_finish = g_hf_nw_deferred_clean_finish && !gizmo_controlled_stop_local_reason();
+    if(g_hf_nw_pin && g_hf_nw_dev) {
+        try {
+            Kokkos::deep_copy(
+                Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_pin),
+                Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_dev));
+            nw_val = *g_hf_nw_pin;
+        } catch(...) {
+            nw_val = 1;
+        }
+    }
+    hf_settle_need_wakeup(nw_val, clean_finish);
+}
 
 static void hf_trim_oversized_act_dev(void)
 {
@@ -187,6 +220,7 @@ void hydro_force_finish_final_async(uint64_t drained_up_to_seq)
 
 void hydro_force_device_ctx_pool_release(void)
 {
+    hf_flush_deferred_need_wakeup();
     hydro_force_finish_final_async();
     ghost_writeback_hydro_device_release();
     gizmo_gpu_stream_event_destroy(g_hf_final_done);
@@ -200,6 +234,7 @@ void hydro_force_device_ctx_pool_release(void)
 void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
                                               DeviceContext& ctx)
 {
+    hf_flush_deferred_need_wakeup();
     /* All owned pointers null before the first request, so a failure part-way
      * leaves nothing indeterminate for cleanup_device_context to release. */
     ctx.TimeBinActive_mask = hydro_pack_timebin_active_mask(TimeBinActive);
@@ -294,6 +329,21 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
             nw_val = *ctx.need_wakeup_dev;
             delete[] ctx.need_wakeup_dev;
         } else if(g_hf_nw_pin && ctx.need_wakeup_dev == g_hf_nw_dev) {
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+            /* Under MFV (mass_callback == true), hydro_reverse_extract_small runs
+             * unconditionally on every NTask > 1 step, so folding the 4-byte
+             * g_hf_nw_dev readback into pin_meta[4] eliminates one full GPU fence
+             * with zero extra kernel launches. On non-MFV builds (mass_callback == false),
+             * nw == 0 steps skip hydro_reverse_extract_small completely, so keep the
+             * cheap 4-byte deep_copy directly here. */
+            if(gizmo_mpi_gpu_direct_enabled() != 0 && clean_finish && NTask > 1
+               && ghost_writeback_hydro_device_is_active()) {
+                g_hf_nw_readback_deferred = true;
+                g_hf_nw_deferred_clean_finish = clean_finish;
+                ctx.need_wakeup_dev = nullptr;
+                return;
+            }
+#endif
             try {
                 Kokkos::deep_copy(
                     Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_hf_nw_pin),
@@ -455,10 +505,20 @@ void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                           const NeighborLoopPlan& /*plan*/)
 {
     if(hf_uses_native_reverse()) {
+        const int *d_nw = g_hf_nw_readback_deferred ? g_hf_nw_dev : nullptr;
+        int nw_out = 1;
+        const bool clean_finish = g_hf_nw_deferred_clean_finish;
         if(g_hf_overlap_armed) {
-            ghost_writeback_hydro_device_end(g_hf_last_call_had_wakeup != 0, hf_overlap_final_r1_callback, nullptr);
+            ghost_writeback_hydro_device_end(g_hf_last_call_had_wakeup != 0,
+                                             hf_overlap_final_r1_callback, nullptr,
+                                             d_nw, d_nw ? &nw_out : nullptr);
         } else {
-            ghost_writeback_hydro_device_end(g_hf_last_call_had_wakeup != 0);
+            ghost_writeback_hydro_device_end(g_hf_last_call_had_wakeup != 0,
+                                             nullptr, nullptr,
+                                             d_nw, d_nw ? &nw_out : nullptr);
+        }
+        if(d_nw) {
+            hf_settle_need_wakeup(nw_out, clean_finish && !gizmo_controlled_stop_local_reason());
         }
         return;
     }
@@ -1091,6 +1151,7 @@ static KOKKOS_INLINE_FUNCTION void hydro_force_preloop_one(int i, particle_data 
 
 void hydro_force_preloop_host()
 {
+    particle_arena::wait_host_ready(hf_reads | hf_pair_writes, "hf_preloop_host");
     step_materialize_active();
     OTH_HOST_ACQ_IF(!ActiveParticleList.empty());
     OTH_HOT_DEP_IF(!ActiveParticleList.empty());
@@ -2517,6 +2578,7 @@ void hydro_force(bool allow_defer_hf_final)
             g_hf_overlap_armed = (HF_OVERLAP_FINAL_WITH_REVERSE_SUPPORTED != 0);
         }
         ~HfOverlapGuard() {
+            hf_flush_deferred_need_wakeup();
             g_hf_overlap_armed = false;
             g_hf_final_overlapped_ran = false;
         }

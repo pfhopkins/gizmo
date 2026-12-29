@@ -155,23 +155,27 @@ double gpu_get_ags_zeta(const struct particle_data *Pp, int p)
  * (the Kokkos lambda runs on host threads).  Plain `static long long` here built on Mac but failed the
  * Vista nvcc compile (#20096-D: address of a host variable in device code). */
 #define GPU_GRAV_SHORTFALL_CAP 512
+#define GPU_GRAV_SHORTFALL_HT_CAP 1024
+static_assert((GPU_GRAV_SHORTFALL_HT_CAP & (GPU_GRAV_SHORTFALL_HT_CAP - 1)) == 0
+              && GPU_GRAV_SHORTFALL_HT_CAP >= GPU_GRAV_SHORTFALL_CAP,
+              "GPU_GRAV_SHORTFALL_HT_CAP must be a power of 2 >= GPU_GRAV_SHORTFALL_CAP");
 #if defined(GIZMO_GPU_COMPILER)
 static __managed__ long long g_inv_fterm_aggregate = 0;   /* predicate-OPEN foreign terminal, NOT a leaf -> illegal */
 static __managed__ long long g_unship_aggregate = 0;      /* ... of which the sender could never have shipped */
-static __managed__ int g_shortfall_nodes[GPU_GRAV_SHORTFALL_CAP];
+static __managed__ int g_shortfall_nodes[GPU_GRAV_SHORTFALL_HT_CAP];
 static __managed__ int g_shortfall_count = 0;
 #else
 static long long g_inv_fterm_aggregate = 0;
 static long long g_unship_aggregate = 0;
-static int g_shortfall_nodes[GPU_GRAV_SHORTFALL_CAP];
+static int g_shortfall_nodes[GPU_GRAV_SHORTFALL_HT_CAP];
 static int g_shortfall_count = 0;
 #endif
 
 static KOKKOS_INLINE_FUNCTION void gpu_grav_record_shortfall_node(int no)
 {
     if(no < 0) {return;}
-    unsigned int slot = ((unsigned int) no * 2654435761u) & (GPU_GRAV_SHORTFALL_CAP - 1);
-    for(int probe = 0; probe < GPU_GRAV_SHORTFALL_CAP; probe++) {
+    unsigned int slot = ((unsigned int) no * 2654435761u) & (GPU_GRAV_SHORTFALL_HT_CAP - 1);
+    for(int probe = 0; probe < GPU_GRAV_SHORTFALL_HT_CAP; probe++) {
         const int cur = Kokkos::atomic_load(&g_shortfall_nodes[slot]);
         if(cur == no) {return;}
         if(cur == -1) {
@@ -179,7 +183,7 @@ static KOKKOS_INLINE_FUNCTION void gpu_grav_record_shortfall_node(int no)
             if(prev == -1) {Kokkos::atomic_inc(&g_shortfall_count); return;}
             if(prev == no) {return;}
         }
-        slot = (slot + 1u) & (GPU_GRAV_SHORTFALL_CAP - 1);
+        slot = (slot + 1u) & (GPU_GRAV_SHORTFALL_HT_CAP - 1);
     }
     Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
 }
@@ -189,7 +193,7 @@ static void gpu_grav_reset_shortfall_nodes(void)
     g_inv_fterm_aggregate = 0;
     g_unship_aggregate = 0;
     g_shortfall_count = 0;
-    for(int s = 0; s < GPU_GRAV_SHORTFALL_CAP; s++) {g_shortfall_nodes[s] = -1;}
+    for(int s = 0; s < GPU_GRAV_SHORTFALL_HT_CAP; s++) {g_shortfall_nodes[s] = -1;}
 }
 
 static void gpu_grav_flush_shortfall_nodes(void)
@@ -199,11 +203,16 @@ static void gpu_grav_flush_shortfall_nodes(void)
     if(g_shortfall_count > 0) {
         int compacted[GPU_GRAV_SHORTFALL_CAP];
         int n_rec = 0;
-        for(int s = 0; s < GPU_GRAV_SHORTFALL_CAP; s++) {
+        int total_found = 0;
+        for(int s = 0; s < GPU_GRAV_SHORTFALL_HT_CAP; s++) {
             const int v = g_shortfall_nodes[s];
-            if(v >= 0) {compacted[n_rec++] = v;}
+            if(v >= 0) {
+                ++total_found;
+                if(n_rec < GPU_GRAV_SHORTFALL_CAP) {compacted[n_rec++] = v;}
+            }
         }
-        gravity_note_incomplete_import_nodes(compacted, n_rec, (g_shortfall_count > GPU_GRAV_SHORTFALL_CAP) ? 1 : 0);
+        const int overflow = (g_shortfall_count > GPU_GRAV_SHORTFALL_CAP || total_found > GPU_GRAV_SHORTFALL_CAP) ? 1 : 0;
+        gravity_note_incomplete_import_nodes(compacted, n_rec, overflow);
     }
 }
 
@@ -3774,13 +3783,12 @@ struct GpuGravPacketWalk {
 #endif
     static constexpr bool compact = gpu_backend && Policy::team_evaluates
                                     && Policy::packet_size <= 8 && Policy::sums_in_scratch;
-    static constexpr int PEND_SF_CAP = 8;
     using MaskWord = std::conditional_t<compact, unsigned char, device_packet_mask_word_t>;
     using Open = std::conditional_t<compact, gpu_grav_member_inputs_t, gpu_grav_open_inputs_t>;
     template <int FrontierPerLane>
     static constexpr auto compact_plan_for = gpu_grav_packet_scratch_plan<MaskWord>(
         Policy::packet_size, 1, GRAV_COOP_TEAM, GRAV_COOP_TEAM * FrontierPerLane,
-        GRAV_COOP_CHUNK, Policy::local_stack, true, true, true, PEND_SF_CAP);
+        GRAV_COOP_CHUNK, Policy::local_stack, true, true, true, 0);
     static constexpr auto compact_plan = compact_plan_for<GRAV_COOP_FRONTIER_PER_LANE>;
 #if defined(KOKKOS_ENABLE_CUDA)
     static constexpr auto compact_wide_plan = compact_plan_for<GRAV_COOP_CUDA_FRONTIER_PER_LANE>;
@@ -3880,8 +3888,7 @@ struct GpuGravPacketWalk {
                                      device_packet_item_t *local, MaskWord *lmasks,
                                      const Open *open,
                                      device_packet_item_t *frontier, MaskWord *fmasks,
-                                     int *records, MaskWord *rmasks, int *ctr,
-                                     int *pend_sf, int &n_pend_sf, int &pend_sf_ovf) const
+                                     int *records, MaskWord *rmasks, int *ctr) const
     {
         const auto trav = device_traversal();
         const int W = trav.mask_words;
@@ -3921,14 +3928,10 @@ struct GpuGravPacketWalk {
                                  n_note, n_unship, has_trunc) == GRAV_PACKET_STEP_YIELD) {break;}
             if(n_note)   {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE], n_note);}
             if(n_unship) {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE], n_unship);}
-            if(has_trunc && !pend_sf_ovf) {
-                int seen = 0;
-                for(int s = 0; s < n_pend_sf; s++) {if(pend_sf[s] == no) {seen = 1; break;}}
-                if(!seen) {
-                    if(n_pend_sf < PEND_SF_CAP) {pend_sf[n_pend_sf++] = no;}
-                    else {pend_sf_ovf = 1;}
-                }
-            }
+            /* Shortfall node ids carry pure set semantics (idempotent deduplicated repair
+             * targets across failed packets and replays); record directly into the global
+             * hash table so >8 distinct shortfalls in one walker never force a false overflow. */
+            if(has_trunc) {gpu_grav_record_shortfall_node(no);}
             if(!device_packet_mask_any(open_mask, W)) {no = nd.sibling; continue;}
             /* the packet descends for the openers; the others re-join at the node's sibling */
             if(!trav.descend(nd.nextnode, nd.sibling, no, exit, mask, open_mask, local_head, local_count, local, lmasks,
@@ -4042,17 +4045,11 @@ struct GpuGravPacketWalk {
         for(int m = 0; m < width; m++) {if(open_at(open, m).alive) {device_packet_mask_set(mask, m);}}
         int item_live = (t == 0) ? device_packet_mask_any(mask, W) : 0;   /* a packet of massless targets walks nothing */
         int local_head = 0, local_count = 0;
-        int private_shortfalls[compact ? 1 : PEND_SF_CAP];
-        int *pend_sf = private_shortfalls;
-        if constexpr (compact) {
-            pend_sf = (int *) (local_scratch + plan.shortfalls) + t * PEND_SF_CAP;
-        }
-        int n_pend_sf = 0, pend_sf_ovf = 0;
 
         while(1)
         {
             if(is_walker) {
-                walk(no, exit, mask, item_live, accept_mask, open_mask, local_head, local_count, local, lmasks, open, frontier, fmasks, records, rmasks, ctr, pend_sf, n_pend_sf, pend_sf_ovf);
+                walk(no, exit, mask, item_live, accept_mask, open_mask, local_head, local_count, local, lmasks, open, frontier, fmasks, records, rmasks, ctr);
                 if(item_live || local_count > 0) {trav.ctr_add(&ctr[DEVICE_PACKET_CTR_WORKING], 1);}
             }
             /* the round boundary: the team meets, the frontier is compacted, the done verdict taken */
@@ -4169,8 +4166,6 @@ struct GpuGravPacketWalk {
                 }
             }
         }
-        if(pend_sf_ovf) {Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);}
-        else {for(int s = 0; s < n_pend_sf; s++) {gpu_grav_record_shortfall_node(pend_sf[s]);}}
         if(serves && sub_lane == 0) {
 #ifdef GIZMO_GRAV_S3_LEASE_ENABLED
             if constexpr (IsS3) {
@@ -4526,7 +4521,6 @@ static constexpr int GRAV_PBFS_RCAP         = GRAV_PBFS_COMPACT_LDS ? 1536 : 204
 static constexpr int GRAV_PBFS_FLUSH_THRESH = GRAV_PBFS_COMPACT_LDS ? 768  : 1024;
 static constexpr int GRAV_PBFS_MAX_HOPS     = 1024;
 static constexpr int GRAV_PBFS_MAX_ITERS    = 65536;
-static constexpr int GRAV_PBFS_PEND_SF_CAP  = 64;
 static constexpr int GRAV_PBFS_SPLIT_MAX_SLOTS = 128;
 static constexpr int GRAV_PBFS_SPLIT_MAX_CANDS = 64;
 static constexpr int GRAV_PBFS_SPLIT_MAX_PREFIX_TILES = 6;
@@ -4587,9 +4581,6 @@ struct gpu_grav_pbfs_split_slot_t {
     int broken;
     int note_inc;
     int note_unship;
-    int sf_cnt;
-    int sf_ovf;
-    int pend_sf[GRAV_PBFS_PEND_SF_CAP];
 };
 
 static gpu_grav_pbfs_split_slot_t *g_pbfs_split_slots  = nullptr;
@@ -4713,14 +4704,11 @@ enum {
     GRAV_PBFS_CTR_BROKEN,
     GRAV_PBFS_CTR_NOTE_INC,
     GRAV_PBFS_CTR_NOTE_UNSHIP,
-    GRAV_PBFS_CTR_SF_ANY,
-    GRAV_PBFS_CTR_SF_CNT,
-    GRAV_PBFS_CTR_SF_OVF,
     GRAV_PBFS_CTR_COUNT
 };
 
 struct gpu_grav_pbfs_scratch_plan_t {
-    size_t stack, rec, scan_rec, scan_nxt, ctr, pend_sf, m_in, ws_bcast, bytes;
+    size_t stack, rec, scan_rec, scan_nxt, ctr, m_in, ws_bcast, bytes;
 };
 
 template <int TeamSize, bool UseWs = false>
@@ -4737,7 +4725,6 @@ static constexpr gpu_grav_pbfs_scratch_plan_t gpu_grav_pbfs_scratch_plan(void)
     p.scan_rec = layout.take((size_t) TeamSize * sizeof(int), alignof(int));
     p.scan_nxt = layout.take((size_t) TeamSize * sizeof(int), alignof(int));
     p.ctr      = layout.take((size_t) GRAV_PBFS_CTR_COUNT * sizeof(int), alignof(int));
-    p.pend_sf  = layout.take((size_t) GRAV_PBFS_PEND_SF_CAP * sizeof(int), alignof(int));
     p.m_in     = layout.take(sizeof(gpu_grav_member_inputs_t), alignof(gpu_grav_member_inputs_t));
     const size_t fold_bytes = 32ULL * sizeof(gpu_grav_member_sums_t);
     size_t base_bytes = (layout.bytes > fold_bytes) ? layout.bytes : fold_bytes;
@@ -4766,7 +4753,6 @@ struct GpuGravPbfsWalk {
         kPlanScanRec = plan.scan_rec,
         kPlanScanNxt = plan.scan_nxt,
         kPlanCtr     = plan.ctr,
-        kPlanPendSf  = plan.pend_sf,
         kPlanMIn     = plan.m_in,
         kPlanWsBcast = plan.ws_bcast
     };
@@ -4816,22 +4802,13 @@ struct GpuGravPbfsWalk {
             if(d_failed) {d_failed[p] = any_broken ? 4 : 1;}
             return 1;
         }
-        int tot_inc = 0, tot_unship = 0, any_sf_ovf = 0;
+        int tot_inc = 0, tot_unship = 0;
         for(int gg = 0; gg < split_k; ++gg) {
             const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
             tot_inc    += sgg.note_inc;
             tot_unship += sgg.note_unship;
-            if(sgg.sf_ovf) {any_sf_ovf = 1;}
         }
         gpu_grav_note_commit(tot_inc, tot_unship);
-        if(any_sf_ovf) {
-            Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
-        } else {
-            for(int gg = 0; gg < split_k; ++gg) {
-                const gpu_grav_pbfs_split_slot_t &sgg = d_split_slots[p * split_k + gg];
-                for(int s = 0; s < sgg.sf_cnt; ++s) {gpu_grav_record_shortfall_node(sgg.pend_sf[s]);}
-            }
-        }
         return 0;
     }
 
@@ -4869,7 +4846,6 @@ struct GpuGravPbfsWalk {
         int *scan_rec = (int *) (scratch + kPlanScanRec);
         int *scan_nxt = (int *) (scratch + kPlanScanNxt);
         int *ctr      = (int *) (scratch + kPlanCtr);
-        int *pend_sf  = (int *) (scratch + kPlanPendSf);
         gpu_grav_member_inputs_t *m_in = (gpu_grav_member_inputs_t *) (scratch + kPlanMIn);
         int *ws_bcast = kUseWs ? (int *) (scratch + kPlanWsBcast) : nullptr;
 
@@ -5130,7 +5106,6 @@ struct GpuGravPbfsWalk {
                     int my_rec = 0, my_nxt = 0;
                     int my_fail = 0;
                     my_action = 0; my_no = -1; my_next = -1; my_sib = -1;
-                    int my_sf = -1;
                     if(t < n_pop) {
                         const int no = stack[pop_base + t];
                         if(no < 0 || (no >= treeParticleSlots && no < treeBase)) {
@@ -5162,11 +5137,9 @@ struct GpuGravPbfsWalk {
                                         if(note != GPU_GRAV_NOTE_NONE) {
                                             Kokkos::atomic_inc(&ctr[GRAV_PBFS_CTR_NOTE_INC]);
                                             if(note == GPU_GRAV_NOTE_UNSHIPPABLE) {Kokkos::atomic_inc(&ctr[GRAV_PBFS_CTR_NOTE_UNSHIP]);}
-                                            if(note == GPU_GRAV_NOTE_TRUNCATED) {
-                                                my_sf = no;
-#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
-                                                Kokkos::atomic_store(&ctr[GRAV_PBFS_CTR_SF_ANY], 1);
-#endif
+                                            if(note == GPU_GRAV_NOTE_TRUNCATED && (!MultiWg || split_done || g == 0)) {
+                                                /* Shortfall ids are pure idempotent repair set members. */
+                                                gpu_grav_record_shortfall_node(no);
                                             }
                                         }
                                         if(pred == GRAV_OPEN_NODE) {
@@ -5219,7 +5192,6 @@ struct GpuGravPbfsWalk {
                         }
                     }
 
-                    int any_sf = 0;
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
                     {
                         const int kWarp  = warpSize;
@@ -5240,15 +5212,13 @@ struct GpuGravPbfsWalk {
                         }
 #if defined(__HIP_DEVICE_COMPILE__)
                         const bool w_fail = (__ballot(my_fail != 0) != 0ULL);
-                        const bool w_sf   = (__ballot(my_sf >= 0) != 0ULL);
 #else
                         const bool w_fail = (__ballot_sync(0xffffffffu, my_fail != 0) != 0u);
-                        const bool w_sf   = (__ballot_sync(0xffffffffu, my_sf >= 0) != 0u);
 #endif
                         if(lane == kWarp - 1) {
                             scan_rec[wid] = wr;
                             scan_nxt[wid] = wn;
-                            scan_nxt[kWaves + wid] = (w_fail ? 1 : 0) | (w_sf ? 2 : 0);
+                            scan_nxt[kWaves + wid] = w_fail ? 1 : 0;
                         }
                         team.team_barrier();
                         int base_r = 0, base_n = 0, tot_r = 0, tot_n = 0, flg_or = 0;
@@ -5261,7 +5231,6 @@ struct GpuGravPbfsWalk {
                             tot_n += sn;
                         }
                         failed = (flg_or & 1);
-                        any_sf = (flg_or & 2);
                         tile_rec_tot = tot_r;
                         tile_nxt_tot = tot_n;
                         rec_off = base_r + wr - my_rec;
@@ -5273,7 +5242,6 @@ struct GpuGravPbfsWalk {
                     scan_nxt[t] = my_nxt;
                     team.team_barrier();
                     failed = ctr[GRAV_PBFS_CTR_FAIL];
-                    any_sf = ctr[GRAV_PBFS_CTR_SF_ANY];
                     team.team_barrier();
                     if(failed) {break;}
 
@@ -5291,39 +5259,6 @@ struct GpuGravPbfsWalk {
                     nxt_off = (t > 0) ? scan_nxt[t - 1] : 0;
                     team.team_barrier();
 #endif
-
-                    /* Rare shortfall deduplication (zero cost on normal tiles where any_sf == 0). */
-                    if(any_sf) {
-#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
-                        /* Ensure all waves finished reading scan_rec[0..kWaves) before reusing scan_rec[t]. */
-                        team.team_barrier();
-#endif
-                        scan_rec[t] = my_sf;
-                        team.team_barrier();
-                        if(t == 0) {
-                            for(int k = 0; k < TeamSize; ++k) {
-                                const int sf = scan_rec[k];
-                                if(sf < 0) {continue;}
-                                bool seen = false;
-                                const int nsf = ctr[GRAV_PBFS_CTR_SF_CNT];
-                                for(int j = 0; j < nsf; ++j) {
-                                    if(pend_sf[j] == sf) {seen = true; break;}
-                                }
-                                if(!seen) {
-                                    if(nsf < GRAV_PBFS_PEND_SF_CAP) {
-                                        pend_sf[nsf] = sf;
-                                        ctr[GRAV_PBFS_CTR_SF_CNT] = nsf + 1;
-                                    } else {
-                                        ctr[GRAV_PBFS_CTR_SF_OVF] = 1;
-                                    }
-                                }
-                            }
-#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
-                            ctr[GRAV_PBFS_CTR_SF_ANY] = 0;
-#endif
-                        }
-                        team.team_barrier();
-                    }
 
                     /* Uniform capacity gate BEFORE writing anything to stack[] or rec[].
                      * All lanes evaluate identical registers (top, n_pop, tile_*_tot). */
@@ -5381,8 +5316,6 @@ struct GpuGravPbfsWalk {
                                 if(g > 0) {
                                     ctr[GRAV_PBFS_CTR_NOTE_INC] = 0;
                                     ctr[GRAV_PBFS_CTR_NOTE_UNSHIP] = 0;
-                                    ctr[GRAV_PBFS_CTR_SF_CNT] = 0;
-                                    ctr[GRAV_PBFS_CTR_SF_OVF] = 0;
                                 }
                             }
                             top = (top > g) ? ((top - 1 - g) / split_k + 1) : 0;
@@ -5505,16 +5438,10 @@ struct GpuGravPbfsWalk {
             }
             if(t == 0) {
                 gpu_grav_note_commit(ctr[GRAV_PBFS_CTR_NOTE_INC], ctr[GRAV_PBFS_CTR_NOTE_UNSHIP]);
-                if(ctr[GRAV_PBFS_CTR_SF_OVF]) {
-                    Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
-                } else {
-                    const int nsf = ctr[GRAV_PBFS_CTR_SF_CNT];
-                    for(int s = 0; s < nsf; ++s) {gpu_grav_record_shortfall_node(pend_sf[s]);}
-                }
             }
             team.team_barrier();
         } else {
-            /* Copy ctr/pend_sf metadata out of LDS BEFORE overlaying partials at offset 0. */
+            /* Copy ctr metadata out of LDS BEFORE overlaying partials at offset 0. */
             if(t == 0) {
                 gpu_grav_pbfs_split_slot_t &sl = d_split_slots[p * split_k + g];
                 if(failed) {
@@ -5523,8 +5450,6 @@ struct GpuGravPbfsWalk {
                     sl.broken      = ctr[GRAV_PBFS_CTR_BROKEN];
                     sl.note_inc    = 0;
                     sl.note_unship = 0;
-                    sl.sf_cnt      = 0;
-                    sl.sf_ovf      = 0;
                 } else {
                     sl.fail        = 0;
                     sl.fail_reason = 0;
@@ -5532,15 +5457,9 @@ struct GpuGravPbfsWalk {
                     if(g > 0 && !split_done) {
                         sl.note_inc    = 0;
                         sl.note_unship = 0;
-                        sl.sf_cnt      = 0;
-                        sl.sf_ovf      = 0;
                     } else {
                         sl.note_inc    = ctr[GRAV_PBFS_CTR_NOTE_INC];
                         sl.note_unship = ctr[GRAV_PBFS_CTR_NOTE_UNSHIP];
-                        const int nsf  = ctr[GRAV_PBFS_CTR_SF_CNT];
-                        sl.sf_cnt      = nsf;
-                        sl.sf_ovf      = ctr[GRAV_PBFS_CTR_SF_OVF];
-                        for(int s = 0; s < nsf; ++s) {sl.pend_sf[s] = pend_sf[s];}
                     }
                 }
             }

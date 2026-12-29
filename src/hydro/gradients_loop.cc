@@ -117,7 +117,7 @@ constexpr FieldMask gradient_writes = fields(FG_GRAD)
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
     | fields(FG_HYDRO_PRIM)
 #endif
-#ifdef RADTRANSFER
+#if defined(RADTRANSFER) || (defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED))
     | fields(FG_RT)
 #endif
     ;
@@ -943,7 +943,7 @@ static_assert(std::is_trivially_copyable<GradCompactOut>::value, "GradCompactOut
     && !defined(CBE_INTEGRATOR_ON_GAS_MESH) \
     && !defined(TURB_DIFF_DYNAMIC)
 #define GIZMO_GRAD_SMALL_FUSED_SUPPORTED 1
-static constexpr int GIZMO_GRAD_SMALL_FUSED_MAX_ROWS = 256;
+static constexpr int GIZMO_GRAD_SMALL_FUSED_MAX_ROWS = 1024;
 #else
 #define GIZMO_GRAD_SMALL_FUSED_SUPPORTED 0
 #endif
@@ -1166,7 +1166,7 @@ static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est,
     }
 
 #if GIZMO_GRAD_SMALL_FUSED_SUPPORTED
-    /* Best-effort tiny fixed-cap scratch (<=256 rows) for single-kernel fused
+    /* Best-effort small fixed-cap scratch (<=1024 rows) for single-kernel fused
      * ordered_small_rows gradients; failure simply declines small_fused cleanly. */
     if(in_place && n_act < GIZMO_GRAD_SMALL_FUSED_MAX_ROWS
        && (g_grad_dev_pool.d_small_in == nullptr || g_grad_dev_pool.d_small_out == nullptr)) {
@@ -2049,6 +2049,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                                              GradDevPoolLease & /*lease*/,
                                              const std::vector<int> &zero_mass_gas,
                                              bool skip_initial_stop_poll,
+                                             bool all_ordered_rows,
                                              bool all_small_fused,
                                              bool *shadow_updated_inline_out)
 {
@@ -2669,7 +2670,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             if(in_place) {
                 d_act = select_device_rows(gizmo_hydro_corridor_external_csr(false));
             }
-            gizmo_exit_bad_stop_if_requested("gradients:mhd_cg_gpu_row_staging");
+            if(!all_small_fused) {
+                gizmo_exit_bad_stop_if_requested("gradients:mhd_cg_gpu_row_staging");
+            }
         }
 #endif /* MHD_CONSTRAINED_GRADIENT */
     } /* end grad_iter loop */
@@ -3079,7 +3082,42 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 #endif
                 (void)phase_p; (void)d_in; (void)d_out;
             });
-            Kokkos::fence("grad_gpu_finalize");
+#if !defined(GIZMO_GPU_ARENA_DEBUG) \
+    && !defined(TURB_DIFF_DYNAMIC) \
+    && !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4) \
+    && (!defined(COSMIC_RAY_FLUID) || defined(CRFLUID_EVOLVE_SCATTERINGWAVES) || defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED))
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+            StepActiveDeviceView shadow_dev_chk;
+            const bool shadow_defer_ok = (shadow_d == nullptr)
+                && (!host_walk_shadow_is_populated()
+                    || (all_ordered_rows && step_borrow_active_device(shadow_dev_chk)));
+#else
+            (void)all_ordered_rows;
+            const bool shadow_defer_ok = true;
+#endif
+            const bool defer_finalize_fence = in_place && zero_mass_gas.empty()
+                && !gizmo_gpu_memory_is_host_coherent()
+                && !gizmo_hydro_corridor_mg_step()
+                && gizmo_controlled_stop_local_reason() == NULL
+                && shadow_defer_ok;
+#else
+            (void)all_ordered_rows;
+            const bool defer_finalize_fence = false;
+#endif
+            if(defer_finalize_fence) {
+                if(gizmo_gpu_check_launch_error("grad_gpu_finalize", n_act)) {
+                    try { Kokkos::fence("grad_gpu_finalize_launch_err"); }
+                    catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003,
+                            "hydro_gradient_calc_gpu_pipeline: finalize launch-error drain failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: finalize kernel launch failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+            } else {
+                Kokkos::fence("grad_gpu_finalize");
+            }
             cg_fence_deferred = false;
         } catch(const std::exception &) {
             if(cg_fence_deferred) {
@@ -3563,7 +3601,8 @@ void hydro_gradient_calc(void)
                 }
                 bool shadow_updated_inline = false;
                 hydro_gradient_calc_gpu_pipeline(corridor_csr_init, n_act, in_place, lease, zero_mass_gas,
-                                                 skip_initial_stop_poll, all_small_fused, &shadow_updated_inline);
+                                                 skip_initial_stop_poll, all_ordered_rows, all_small_fused,
+                                                 &shadow_updated_inline);
 #ifdef OTH_P0_SCOREBOARD
                 int device_shadow_rows = 0;
 #endif

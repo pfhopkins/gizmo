@@ -302,6 +302,11 @@ void ghost_writeback_hydro_device_begin() try
                                    __FILE__, __LINE__, __FUNCTION__);
 }
 
+bool ghost_writeback_hydro_device_is_active(void)
+{
+    return hydro_reverse.active;
+}
+
 HydroGhostTouches ghost_writeback_hydro_device_view()
 {
     const auto &wire = hydro_reverse;
@@ -987,13 +992,22 @@ static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &s
 
 void ghost_writeback_hydro_device_end(bool extract_wakeups,
                                       void (*on_r1_posted)(void *),
-                                      void *on_r1_ctx) try
+                                      void *on_r1_ctx,
+                                      const int *d_need_wakeup,
+                                      int *need_wakeup_out) try
 {
     auto &wire = hydro_reverse;
     hydro_reverse_require(wire.active, "hydro reverse exchange was not opened");
     wire.active = false;
     ghost_write_detector_register_writeback();
-    if(NTask <= 1) {return;}
+    if(NTask <= 1) {
+        if(d_need_wakeup && need_wakeup_out) {
+            int nw_val = 1;
+            if(!gizmo_gpu_copy_from_device_staged(&nw_val, d_need_wakeup, sizeof(int))) {nw_val = 1;}
+            *need_wakeup_out = nw_val;
+        }
+        return;
+    }
 #ifdef OTH_P0_SCOREBOARD
     const double t_enter = (ThisTask == 0) ? MPI_Wtime() : 0.0;
 #endif
@@ -1020,6 +1034,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
     bool phase_open = false;
     bool ns_fast_packed = false;
     bool used_small_extract = false;
+    bool need_wakeup_read = false;
     auto close_phase = [&]() {
         if(phase_open) {
             particle_arena::device_end(phase);
@@ -1028,14 +1043,14 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
     };
 
 #if (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
-    if(can_pin_small && n_ghost && (extract_wakeups || mass_callback)) {
+    if(can_pin_small && n_ghost && (extract_wakeups || mass_callback || d_need_wakeup != nullptr)) {
         hydro_reverse_require(wire.epoch == ghost_provenance_epoch(),
                               "hydro reverse provenance epoch mismatch");
         bool small_extract_ready = true;
         try {
-            if(wire.pin_meta.extent(0) < 4) {
+            if(wire.pin_meta.extent(0) < 5) {
                 wire.pin_meta = decltype(wire.pin_meta)(
-                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_meta"), 4);
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_meta"), 5);
             }
             if(wire.pin_send_g.extent(0) < (size_t)(2 * hydro_reverse_small_max)) {
                 wire.pin_send_g = decltype(wire.pin_send_g)(
@@ -1055,7 +1070,8 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
         phase_open = true;
         const auto *p = phase.p;
         [[maybe_unused]] const auto *cell = phase.cell;
-        const bool wakeups = extract_wakeups;
+        const bool host_extract_wakeups = extract_wakeups;
+        const int *d_nw = d_need_wakeup;
         const unsigned int generation = wire.generation;
         const unsigned int *seen = wire.seen.data();
         const int *touched = wire.touched.data();
@@ -1068,7 +1084,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
         bool small_launched = false;
         try {
         using ScratchInt = Kokkos::View<int *, HydroReverseExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        const size_t shmem = ScratchInt::shmem_size(hydro_reverse_small_max) * 3 + ScratchInt::shmem_size(2);
+        const size_t shmem = ScratchInt::shmem_size(hydro_reverse_small_max) * 3 + ScratchInt::shmem_size(3);
         const auto policy = Kokkos::TeamPolicy<HydroReverseExec>(exec, 1, 256)
                                 .set_scratch_size(0, Kokkos::PerTeam(shmem));
         Kokkos::parallel_for("hydro_reverse_extract_small", policy,
@@ -1076,16 +1092,25 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
                 ScratchInt s_g(team.team_scratch(0), hydro_reverse_small_max);
                 ScratchInt s_p0(team.team_scratch(0), hydro_reverse_small_max);
                 ScratchInt s_p1(team.team_scratch(0), hydro_reverse_small_max);
-                ScratchInt s_n(team.team_scratch(0), 2);
+                ScratchInt s_n(team.team_scratch(0), 3);
                 const int tid = team.team_rank();
-                if(tid == 0) {s_n(0) = *d_counter; s_n(1) = 0;}
+                if(tid == 0) {
+                    const int nw_loc = d_nw ? ((*d_nw != 0) ? 1 : 0) : (host_extract_wakeups ? 1 : 0);
+                    s_n(0) = *d_counter;
+                    s_n(1) = 0;
+                    s_n(2) = nw_loc;
+                    /* Write pin_meta[4] unconditionally BEFORE any early return so host always reads
+                     * the exact device wakeup flag regardless of status (0/1/2/3). */
+                    pin_meta[4] = nw_loc;
+                }
                 team.team_barrier();
                 const int ns_loc = s_n(0);
+                const bool wakeups = (s_n(2) != 0);
                 if(ns_loc < 0 || ns_loc > n_ghost) {
                     if(tid == 0) {pin_meta[0] = ns_loc; pin_meta[1] = 0; pin_meta[2] = 0; pin_meta[3] = 3;}
                     return;
                 }
-                if(ns_loc == 0) {
+                if(ns_loc == 0 || (!wakeups && !mass_callback)) {
                     if(tid == 0) {pin_meta[0] = 0; pin_meta[1] = 0; pin_meta[2] = 0; pin_meta[3] = 0;}
                     return;
                 }
@@ -1205,6 +1230,12 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
         if(small_launched) {
             hydro_reverse_require(gizmo_gpu_check_last_error("hydro_reverse_extract_small", 1, 0) == 0,
                                   "hydro reverse small extract failed");
+            if(d_need_wakeup) {
+                const int nw_val = wire.pin_meta[4];
+                if(need_wakeup_out) {*need_wakeup_out = nw_val;}
+                extract_wakeups = (nw_val != 0);
+                need_wakeup_read = true;
+            }
             const int status = wire.pin_meta[3];
             n_seen = wire.pin_meta[0];
             hydro_reverse_require(status != 3 && n_seen >= 0 && n_seen <= n_ghost,
@@ -1225,6 +1256,14 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups,
         }
     }
 #endif
+
+    if(d_need_wakeup && !need_wakeup_read) {
+        int nw_val = 1;
+        if(!gizmo_gpu_copy_from_device_staged(&nw_val, d_need_wakeup, sizeof(int))) {nw_val = 1;}
+        if(need_wakeup_out) {*need_wakeup_out = nw_val;}
+        extract_wakeups = (nw_val != 0);
+        need_wakeup_read = true;
+    }
 
     if(!used_small_extract && n_ghost && (extract_wakeups || mass_callback)) {
         hydro_reverse_require(wire.epoch == ghost_provenance_epoch()
