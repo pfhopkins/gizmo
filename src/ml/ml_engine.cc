@@ -412,17 +412,17 @@ static double ml_phase_p10_ms(int phase_id)
 
 static inline double ml_phase_max_cap_ms(int phase_id)
 {
-    /* Strictly CPU/MPI wait phases may scale up to 4.0 ms (2.0 ms per indivisible launch) once
-     * >= 4 measured windows prove sustained idle headroom; DOMAIN runs foreground GPU kernels
-     * so it stays bounded at 0.50 ms; short GPU-adjacent phases stay bounded at 0.20 ms. */
+    /* Strictly CPU/MPI wait phases may scale up to 1.0 ms (0.5 ms per indivisible launch) once
+     * >= 6 measured windows prove sustained idle headroom; DOMAIN runs foreground GPU kernels
+     * so it stays bounded at 0.25 ms; short GPU-adjacent phases stay locked at 0.10 ms. */
     if(phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_NLR_WAIT ||
        phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
-        return 4.00;
+        return 1.00;
     }
     if(phase_id == ML_IDLE_PHASE_DOMAIN) {
-        return 0.50;
+        return 0.25;
     }
-    return 0.20;
+    return 0.10;
 }
 
 } /* anonymous namespace */
@@ -755,9 +755,9 @@ void ml_engine_idle_window_end(int phase_id)
             } else {
                 g_phase_clean_streak[phase_id]++;
                 const double max_cap = ml_phase_max_cap_ms(phase_id);
-                if(g_phase_dur_cnt[phase_id] >= 4 && max_cap > 0.10 && g_phase_clean_streak[phase_id] >= 2) {
-                    const double p10_allow = 0.35 * ml_phase_p10_ms(phase_id);
-                    const double grown = std::min(max_cap, std::max(0.25, 2.00 * g_phase_cap_ms[phase_id]));
+                if(g_phase_dur_cnt[phase_id] >= 6 && max_cap > 0.10 && g_phase_clean_streak[phase_id] >= 3) {
+                    const double p10_allow = 0.25 * ml_phase_p10_ms(phase_id);
+                    const double grown = std::min(max_cap, std::max(0.20, 1.50 * g_phase_cap_ms[phase_id]));
                     if(p10_allow > g_phase_cap_ms[phase_id]) {
                         g_phase_cap_ms[phase_id] = std::min(grown, p10_allow);
                     }
@@ -4895,7 +4895,7 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
              * slot's measured per-row cost (launch overhead included), plus a reserve for the optimizer
              * update on the chunk that ends the step. A slot refused on cost 64 times in a row drops its
              * estimates and recalibrates. Steps of one block keep the whole-step rules. */
-            constexpr double ML_ENGINE_MAX_SINGLE_LAUNCH_MS = 2.00;
+            constexpr double ML_ENGINE_MAX_SINGLE_LAUNCH_MS = 0.50;
             const double launch_budget_ms = std::min(q_budget_ms, ML_ENGINE_MAX_SINGLE_LAUNCH_MS);
             const double launch_hard_ms   = std::min(q_hard_ms,   ML_ENGINE_MAX_SINGLE_LAUNCH_MS);
             const double fixed_ms  = g_dag_stats.est_fixed_ms;
@@ -5065,14 +5065,14 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     constexpr double ML_ENGINE_HARD_QUANTUM_CAP_MS = 0.20;
     const bool check_budget = (!ignore_budget && !is_explicit);
     const bool phase_valid  = (phase_id >= 0 && phase_id < ML_IDLE_N_PHASES);
-    const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 4);
+    const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 6);
     const double raw_avail_ms  = check_budget ? (phase_warm ? ml_phase_p10_ms(phase_id) : ml_phase_p25_ms(phase_id)) : 1.0e30;
     const double half_avail_ms = check_budget ? (0.50 * raw_avail_ms) : 1.0e30;
     const double phase_cap     = (phase_warm && phase_valid) ? std::max(ML_ENGINE_TARGET_QUANTUM_MS, g_phase_cap_ms[phase_id])
                                                              : ML_ENGINE_TARGET_QUANTUM_MS;
-    const double q_budget_ms   = check_budget ? std::min(phase_cap, phase_warm ? (0.35 * raw_avail_ms) : half_avail_ms) : 1.0e30;
+    const double q_budget_ms   = check_budget ? std::min(phase_cap, phase_warm ? (0.25 * raw_avail_ms) : half_avail_ms) : 1.0e30;
     const double q_hard_cap    = std::max(ML_ENGINE_HARD_QUANTUM_CAP_MS, 1.50 * phase_cap);
-    const double q_hard_ms     = check_budget ? std::min(q_hard_cap, phase_warm ? (0.45 * raw_avail_ms) : half_avail_ms) : 1.0e30;
+    const double q_hard_ms     = check_budget ? std::min(q_hard_cap, phase_warm ? (0.35 * raw_avail_ms) : half_avail_ms) : 1.0e30;
     const bool cold_phase_or_est = check_budget &&
         ((phase_valid && g_phase_dur_cnt[phase_id] < 4) ||
          g_stage_gpu_lat[ML_DAG_TRAIN_QUANTUM].count < 1);

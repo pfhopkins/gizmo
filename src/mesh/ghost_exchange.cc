@@ -1514,10 +1514,13 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 recv_rec = (char *) mymalloc("gx_fwd_rR", (size_t) (staged_total > 0 ? staged_total : 1) * rb);
             }
 
-            gizmo_mpi_alltoallv_p2p((gpu_direct_elig && use_dev_send) ? (const void *)d_sbuf : (const void *)send_rec,
-                                    round_send_count, round_send_disp,
-                                    (gpu_direct_elig && use_dev_recv) ? (void *)d_rbuf : (void *)recv_rec,
-                                    round_recv_count, staged_disp, rb, MPI_COMM_WORLD);
+            {
+                ML_GHOST_IDLE_WAIT_SCOPE();
+                gizmo_mpi_alltoallv_p2p((gpu_direct_elig && use_dev_send) ? (const void *)d_sbuf : (const void *)send_rec,
+                                        round_send_count, round_send_disp,
+                                        (gpu_direct_elig && use_dev_recv) ? (void *)d_rbuf : (void *)recv_rec,
+                                        round_recv_count, staged_disp, rb, MPI_COMM_WORLD);
+            }
 
             if(piggyback_home && recv_rec && staged_total > 0) {
 #ifdef _OPENMP
@@ -1695,10 +1698,14 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
            to dst_CellP would dereference out of bounds -- and no gas ghost can exist
            if no gas exists anywhere. */
         if(!recv_staged) {
-            gizmo_mpi_alltoallv_p2p(send_P, round_send_count, round_send_disp,
-                                    dst_P, round_recv_count, round_recv_disp,
-                                    sizeof(struct particle_data), MPI_COMM_WORLD);
+            {
+                ML_GHOST_IDLE_WAIT_SCOPE();
+                gizmo_mpi_alltoallv_p2p(send_P, round_send_count, round_send_disp,
+                                        dst_P, round_recv_count, round_recv_disp,
+                                        sizeof(struct particle_data), MPI_COMM_WORLD);
+            }
             if(All.TotN_gas > 0) {
+                ML_GHOST_IDLE_WAIT_SCOPE();
                 gizmo_mpi_alltoallv_p2p(send_CellP, round_send_count, round_send_disp,
                                         dst_CellP, round_recv_count, round_recv_disp,
                                         sizeof(struct gas_cell_data), MPI_COMM_WORLD);
@@ -1713,10 +1720,14 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 staged_slots * sizeof(struct particle_data));
             struct gas_cell_data *recv_CellP = recv_cellp ? (struct gas_cell_data *) mymalloc("gx_fwd_rC",
                 staged_slots * sizeof(struct gas_cell_data)) : NULL;
-            gizmo_mpi_alltoallv_p2p(send_P, round_send_count, round_send_disp,
-                                    recv_P, round_recv_count, staged_disp,
-                                    sizeof(struct particle_data), MPI_COMM_WORLD);
+            {
+                ML_GHOST_IDLE_WAIT_SCOPE();
+                gizmo_mpi_alltoallv_p2p(send_P, round_send_count, round_send_disp,
+                                        recv_P, round_recv_count, staged_disp,
+                                        sizeof(struct particle_data), MPI_COMM_WORLD);
+            }
             if(recv_cellp) {
+                ML_GHOST_IDLE_WAIT_SCOPE();
                 gizmo_mpi_alltoallv_p2p(send_CellP, round_send_count, round_send_disp,
                                         recv_CellP, round_recv_count, staged_disp,
                                         sizeof(struct gas_cell_data), MPI_COMM_WORLD);
@@ -2112,8 +2123,11 @@ static void gx_walk_export_discover(
         }
     }
     gx_clear_and_trim_sender_scratch();
-    gizmo_mpi_alltoallv_p2p(sendbuf, sc, sd, recv, rc, rd,
-                            sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
+    {
+        ML_GHOST_IDLE_WAIT_SCOPE();
+        gizmo_mpi_alltoallv_p2p(sendbuf, sc, sd, recv, rc, rd,
+                                sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
+    }
     free(sendbuf); free(sc); free(sd);
 
     /* (d) RECEIVER: bounded resume-walk from the exported NodeList -> SSOT accept -> send set.
@@ -2773,6 +2787,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
 
     /* Home-index exchange (skipped when already piggybacked on host-only compact import) + provenance maps. */
     if(!piggyback_import_home) {
+        ML_GHOST_IDLE_WAIT_SCOPE();
         gizmo_mpi_alltoallv_p2p(send_home_idx, send_count, send_disp,
                                 recv_home_idx, recv_count, recv_disp,
                                 sizeof(int), MPI_COMM_WORLD);
