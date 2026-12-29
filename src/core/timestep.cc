@@ -729,6 +729,10 @@ void find_timesteps(void)
                                        s4a_h_uncov.empty() ? nullptr : s4a_h_uncov.data(),
                                        s4a_h_uid.empty()   ? nullptr : s4a_h_uid.data());
     }
+    /* Stage 4A Phase-2: single unconditional post-assign selective promotion vote
+     * (after BOTH assigned_inplace and host paths + PM_Ti_endstep update, before process_wake_ups). */
+    ml_superstep_post_assign_dist_vote((int)n_steps, assigned_inplace, dt_displacement,
+                                       s4a_d_uncov, s4a_h_uncov.empty() ? nullptr : s4a_h_uncov.data());
 #endif
 
     process_wake_ups();
@@ -1143,6 +1147,12 @@ void process_wake_ups(void)
 		NumForceUpdate++;
 		n++;
 		WokenParticles.push_back(idx_p);
+#ifdef ML_SUPERSTEP
+		/* Stage 4A Phase-2: O(1) abort hook AFTER drift_particle() and BEFORE do_the_kick().
+		 * Because Stage 4A never overrides P[p].Vel at t_0, native KDK rollback/completion
+		 * on the promoted schedule executes bit-identically with zero replay code. */
+		ml_superstep_on_dist_live_wakeup(idx_p);
+#endif
 
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		/* The old step kicked this particle only to its midpoint, so that is where its velocity and

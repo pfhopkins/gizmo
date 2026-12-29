@@ -429,13 +429,16 @@ void ml_superstep_after_local_rearrange(void);
 void ml_superstep_note_rearrange_dst(int slot);
 void ml_superstep_note_rearrange_overflow(void);
 void ml_superstep_note_global_timebin_counts(const long long *tot_count, const long long *tot_count_gas, int n_bins);
-/* Fail-closed diagnostic limiter census (zero TimeBin/P[] mutations). */
+/* Fail-closed diagnostic limiter census + Stage 4A Phase-2 post-assign selective promotion. */
 bool ml_superstep_s4a_census_enabled(void);
 bool ml_superstep_s4a_census_acquire_dev_bufs(int n_steps, double **d_uncov_out, uint8_t **d_uid_out);
 void ml_superstep_s4a_patch_dev_fallbacks(int n_fb, const int *h_act_k, const double *h_uncov, const uint8_t *h_uid);
 void ml_superstep_s4a_record_census(int n_steps, bool on_device,
                                     const double *d_uncov, const uint8_t *d_uid,
                                     const double *h_uncov, const uint8_t *h_uid);
+void ml_superstep_post_assign_dist_vote(int n_steps, bool on_device, double dt_displacement,
+                                        const double *d_uncov, const double *h_uncov);
+void ml_superstep_on_dist_live_wakeup(int i);
 void ml_superstep_finalize(void);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS

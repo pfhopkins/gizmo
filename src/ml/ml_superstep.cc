@@ -36,6 +36,8 @@
 #endif
 #include "ml_op_cooling.h"
 #include "ml_op_rt.h"
+#include "deep_orbit.h"
+#include "../gravity/fewbody_multiples.h"
 #include "../mesh/kernel.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "../system/gpu_particles_arena.h"
@@ -8508,7 +8510,7 @@ bool ml_superstep_should_vote_this_step(void)
         g_ss_ctx.stat_gate_open_steps++;
         return true;
     }
-    if(g_ss_ctx.primary_just_closed || ml_dist_live::ml_dist_live_just_closed()) {
+    if(g_ss_ctx.primary_just_closed) {
         g_ss_ctx.stat_gate_open_steps++;
         return true;
     }
@@ -8549,8 +8551,7 @@ bool ml_superstep_should_vote_this_step(void)
                 g_ss_ctx.backoff_until_step    = -1LL;
                 g_ss_ctx.cf_backoff_interval   = 0LL;
                 g_ss_ctx.cf_backoff_until_step = -1LL;
-            } else if(g_ss_ctx.backoff_until_step > (long long)All.NumCurrentTiStep &&
-                      !(g_ss_ctx.mode == 1 && ml_dist_live::ml_dist_live_wants_vote())) {
+            } else if(g_ss_ctx.backoff_until_step > (long long)All.NumCurrentTiStep) {
                 g_ss_ctx.stat_gate_closed_steps++;
                 return false;
             }
@@ -11045,29 +11046,14 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     if(g_ss_ctx.mode == 0 || g_ss_ctx.region_id < 0) {return;}
     if(!ml_superstep_runtime_config_supported()) {return;}
     if(g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count >= ML_CF_MAX_POCKETS) {return;}
-    /* Supreme Law 1: per-member timestep_dilation_factor() guards dilated stars; no compile-flag refusal! */
-    /* On large (>1M) GPU production sparse deep ticks, invoke Stage 3B-v1 (ML_DIST_FLOW_LIVE,
-     * 100% GPU HBM3e O(N_active) 0.04 ms/step) BEFORE CoreFlow spatial-grid discovery so deep
-     * adaptive hierarchies collapse immediately with zero 4.5s CoreFlow calibration overhead! */
-    if(g_ss_ctx.mode == 1 && g_ss_ctx.pot_kind == 0 && All.TotNumPart > 1000000LL &&
-       GlobNumForceUpdate <= 524288LL && !g_ss_drain_for_restart &&
-       !g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0) {
-        if(ml_dist_live::ml_dist_live_prepare_and_vote(g_ss_ctx.mode, native_bins, n_act)) {
-            return;
-        }
-        /* Even when Stage 3B-v1 opened a shadow audit or is certified, skip slow CoreFlow backoff! */
-        if(ml_dist_live::ml_dist_live_has_active_shadow() || ml_dist_live::ml_dist_live_wants_vote()) {
-            return;
-        }
-    }
+    /* Supreme Law 1: per-member timestep_dilation_factor() guards dilated stars; no compile-flag refusal!
+     * Stage 4A Phase-2: ml_dist_live runs strictly post-assign in ml_superstep_post_assign_dist_vote()
+     * so gpu_timestep_assign_inplace() stays 100% enabled with zero hardcoded active-count caps! */
 
     /* Strict O(1) tiny-N fast-return (ZERO NumPart scans, ZERO MPI collectives on tiny-N fallback steps!):
      * GlobNumForceUpdate is already globally synchronized in make_list_of_active_particles(). */
     const long long vote_min_act = ss_coreflow_eligible() ? 32LL : (g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL);
     if(g_ss_ctx.pot_kind == 0 && GlobNumForceUpdate < vote_min_act && !ml_ss_mp_coord::cf_has_any_active_calibration()) {
-        if(!g_ss_drain_for_restart && !g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0) {
-            (void)ml_dist_live::ml_dist_live_prepare_and_vote(g_ss_ctx.mode, native_bins, n_act);
-        }
         return;
     }
 
@@ -13939,16 +13925,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
     }
 #endif
-    if(!g_ss_drain_for_restart && !g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0) {
-        (void)ml_dist_live::ml_dist_live_prepare_and_vote(g_ss_ctx.mode, native_bins, n_act);
-    }
     /* Coarse-signature cost-weighted backoff for Primary+CoreFlow voting when 0 windows open:
      * keeps Regime 2 (gate open, 0 commits / forced-veto / all-OOD) <= 0.5% ex-IO wallclock! */
     if(g_ss_ctx.pot_kind == 0 && (All.NumCurrentTiStep > 0 || All.TotNumPart > 5000000LL)) {
         if(!g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0 &&
-           !ml_dist_live::ml_dist_live_is_window_open() &&
-           !ml_dist_live::ml_dist_live_has_active_shadow() &&
-           !ml_dist_live::ml_dist_live_wants_vote() &&
            !g_ss_ctx.primary_just_closed &&
            !ml_ss_mp_coord::cf_has_any_active_calibration() && g_ss_ctx.nn_async_phase == 0) {
             int lo_b = 0, hi_b = 0;
@@ -15932,7 +15912,7 @@ int ml_superstep_maybe_promote_bin(int i, int native_bin)
     }
     const int cf_b = ml_ss_mp_coord::cf_maybe_promote_bin(i, native_bin);
     if(cf_b > 0) {return cf_b;}
-    return ml_dist_live::ml_dist_live_maybe_promote_bin(i, native_bin);
+    return 0;
 }
 
 void ml_superstep_arm_drift_after_opening_kick(void)
@@ -16413,6 +16393,7 @@ void ml_superstep_before_discrete_event(int event_kind)
 void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    ml_dist_live::ml_dist_live_before_rearrange_or_decomp();
     ss_clear_carried_chord_dp(/*force_clear=*/true);
     ml_ss_mp_coord::cf_drain_all_on_topology_or_snapshot(next_topo_epoch, /*is_topo=*/true);
     const bool mp_pre_grav_b1 = (g_ss_ctx.window_open != 0 && g_ss_ctx.window_is_modeb != 0 &&
@@ -17027,6 +17008,7 @@ static bool ml_ss_remap_cooling_suppression_collective(MPI_Comm comm,
 void ml_superstep_after_domain_decomp(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    ml_dist_live::ml_dist_live_after_domain_decomp();
     /* O(1) generation bump invalidates migrated pre-cooling slots with zero heap churn. */
     g_ss_ctx.pre_cool_gen++;
     g_ss_ctx.pre_cool_captured_this_step = 0;
@@ -17556,8 +17538,10 @@ void ml_superstep_before_local_rearrange(void)
     if(g_ss_ctx.mode == 0) {return;}
     /* Globally synchronized zero-overhead bypass (Claude v7 P1-3 + Codex P0 rank-agreement fix):
      * every term here is strictly rank-agreed across MPI_COMM_WORLD (never rank-local has_opening_supp!). */
+    ml_dist_live::ml_dist_live_before_rearrange_or_decomp();
     const bool any_state_glob =
         (g_ss_ctx.window_open != 0) || (ml_ss_mp_coord::g_cf_open_count > 0) ||
+        ml_dist_live::ml_dist_live_is_window_open() ||
         (g_ss_ctx.has_closing_supp_global != 0) ||
         (g_ss_ctx.cooling_suppressed_this_step != 0) || (g_ss_ctx.carried_dp_active_global != 0) ||
         ml_ss_mp_coord::cf_has_retained_closing_state_global();
@@ -17642,6 +17626,7 @@ void ml_superstep_after_local_rearrange(void)
         return;
     }
     if(loc_chg) {g_ss_ctx.pre_cool_gen++;}
+    if(loc_chg) {ml_dist_live::ml_dist_live_after_local_rearrange();}
 
     if(!ml_ss_mp_coord::cf_rebind_all_after_local_rearrange(loc_chg, orig_np,
                                                             g_ss_ctx.local_rearr_dsts, rearr_overflow)) {
@@ -18143,6 +18128,30 @@ void ml_superstep_s4a_record_census(int n_steps, bool on_device,
     }
 #else
     (void)n_steps; (void)on_device; (void)d_uncov; (void)d_uid; (void)h_uncov; (void)h_uid;
+#endif
+}
+
+void ml_superstep_post_assign_dist_vote(int n_steps, bool on_device, double dt_displacement,
+                                        const double *d_uncov, const double *h_uncov)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.mode != 1 || g_ss_ctx.pot_kind != 0 || g_ss_ctx.region_id < 0) {return;}
+    if(!ml_superstep_runtime_config_supported()) {return;}
+    (void)ml_dist_live::ml_dist_live_post_assign_vote(
+        g_ss_ctx.mode, g_ss_ctx.window_open != 0, ml_ss_mp_coord::g_cf_open_count > 0,
+        g_ss_drain_for_restart, n_steps, on_device, dt_displacement, d_uncov, h_uncov);
+#else
+    (void)n_steps; (void)on_device; (void)dt_displacement; (void)d_uncov; (void)h_uncov;
+#endif
+}
+
+void ml_superstep_on_dist_live_wakeup(int i)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.mode != 1) {return;}
+    ml_dist_live::ml_dist_live_on_wakeup(i);
+#else
+    (void)i;
 #endif
 }
 
