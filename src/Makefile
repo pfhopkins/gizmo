@@ -1711,6 +1711,8 @@ ml/ml_boundary_ledger.o: ml/ml_boundary_ledger.cc ml/ml_boundary_ledger.h ml/ml_
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_native_publisher.o: ml/ml_native_publisher.cc ml/ml_native_publisher.h ml/ml_state_registry.h ml/ml_owner_identity.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/ml_engine_freeze.o: ml/ml_engine_freeze.cc ml/ml_engine_freeze.h ml/ml_engine_schema.h ml/ml_owner_identity.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_op_cooling.o: ml/ml_op_cooling.cc ml/ml_op_cooling.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_op_rt.o: ml/ml_op_rt.cc ml/ml_op_rt.h $(INCL) $(CONFIG) compile_time_info.cc
