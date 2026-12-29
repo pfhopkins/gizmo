@@ -17897,6 +17897,7 @@ static void s4a_census_free_dev(void)
 static void s4a_census_finalize_and_report(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.mode != 1) {s4a_census_free_dev(); return;}
     uint64_t loc_hist[TIMEBINS][S4A_CENSUS_COLS];
     memcpy(loc_hist, g_s4a_census.h_hist, sizeof(loc_hist));
     if(g_s4a_census.has_dev && g_s4a_census.d_hist) {
