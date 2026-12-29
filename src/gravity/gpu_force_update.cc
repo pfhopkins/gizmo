@@ -368,6 +368,8 @@ static long kick_children_generation = -1;
 static unsigned int kick_claim_epoch = 0;
 static ForceKickClaims *kick_claims_host = nullptr;
 static constexpr int kRemoteTreeFusedLimit = 2048;
+static constexpr int kDirectSendPinLimit = 2048;
+static constexpr int kModeBInlineLimit = 2048;
 static constexpr int kRemoteTreeReceiptMinLimit = 16384;
 static constexpr int kRemoteTreeReceiptMaxLimit = 262144;
 static char *remote_tree_input_pin = nullptr;
@@ -639,7 +641,7 @@ static ForceKickModeB force_kick_modeb_prepare(int n, bool drift, bool zero_coun
 {
     if(!mode_b_host_tree_has_pinned_nodes() || n == 0) {return {};}
     try {
-        if(allow_inline && mirror && n <= kRemoteTreeFusedLimit) {
+        if(allow_inline && mirror && n <= kModeBInlineLimit) {
             int inline_num = 0;
             ModeBHostNode *const inline_nodes = gpu_force_modeb_inline_nodes_if_ready(*mirror, base, inline_num);
             if(inline_nodes) {
@@ -1449,7 +1451,7 @@ static bool force_update_tree_wave65a(const StepActiveDeviceView *previous, bool
         /* Restrict direct zero-copy PCIe writes to small send counts (<=2048); above that,
          * write contiguously to HBM and issue one coalesced async deep_copy D2H. */
         const bool direct_send_pin = kick_pin_dev_ok && !gizmo_gpu_memory_is_host_coherent()
-            && kick_send_host != nullptr && send_copy_count <= kRemoteTreeFusedLimit;
+            && kick_send_host != nullptr && send_copy_count <= kDirectSendPinLimit;
         DomainKickPacked *const send = direct_send_pin ? kick_send_host : kick_send.data;
         canonical_apply_started = true;
         const int apply_count = std::max(node_limit, nactive);

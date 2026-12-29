@@ -1219,7 +1219,7 @@ template<class T> static void let_native_read(const LetExSpace &ex, T *to, const
 template<class T>
 static T *let_native_read_staged(const LetExSpace &ex, LetMetaPinCursor &pin, T *fallback_dst, const T *from, size_t n)
 {
-    if(!n) {return fallback_dst;}
+    if(!n) {return nullptr;}
     T *buf = pin.alloc<T>(n);
     if(buf) {
         Kokkos::deep_copy(ex, Kokkos::View<T *, LetPinned, LetUnmanaged>(buf, n),
@@ -1299,12 +1299,8 @@ static void let_build_device_source_ranges(const LetExSpace &ex, const GpuLetPac
         };
         if(in.ntop <= 4096 && depth <= 12) {
             /* Single-workgroup fused tree reduction across all depth+1 levels
-             * (backend-safe team size: 256 on GPU, AUTO on CPU/OpenMP). */
-#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-            Kokkos::TeamPolicy<LetExSpace> team_pol(ex, 1, 256);
-#else
+             * (portable Kokkos::AUTO team size across HIP, CUDA, and CPU OpenMP). */
             Kokkos::TeamPolicy<LetExSpace> team_pol(ex, 1, Kokkos::AUTO);
-#endif
             Kokkos::parallel_for("let_source_ranges_fused", team_pol,
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<LetExSpace>::member_type &team) {
                     for(int level = depth; level >= 0; --level) {
@@ -2001,10 +1997,9 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             /* Otherwise keep exact capacity unchanged (never round below exact need bound). */
         }
         while(capacity && !buffers.can_fit(size_t(capacity) * sizeof(GpuLetTask))) {
-            /* Step down by exact task_gran (8 MiB, <=32 O(1) budget checks) so backoff
-             * lands on the largest fitting task_gran multiple instead of halving past
-             * peak frontier demand (e.g. 8.39M -> 4.19M when 4.31M tasks are needed). */
-            capacity = ((capacity - 1) / task_gran) * task_gran;
+            /* Step down by exact task_gran (8 MiB) above task_gran, then halve below
+             * task_gran so tight-memory builds still find a sub-granularity fit. */
+            capacity = (capacity > task_gran) ? (((capacity - 1) / task_gran) * task_gran) : (capacity / 2);
         }
         if(!capacity) {out->decline = GpuLetDeclineHbmCap; return 0;}
         auto *d_tasks = buffers.alloc<GpuLetTask>(capacity, "let_native_tasks");

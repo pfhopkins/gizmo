@@ -5846,7 +5846,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     int serial_local = 1;
     int precomp_alloc_ok = 0;
     const int stride = (n_steps > 1) ? (n_steps - 1) : 0;
-    const int max_lpt_bins = (stride > 0) ? std::min(stride, 64) : 0;
+    const int max_lpt_bins = (stride > 0) ? std::min(stride, (NTask <= 256) ? 32 : 16) : 0;
     std::vector<MPI_Status> recv_statuses;
     std::vector<int> my_sb, all_sb;
     std::vector<int> sched_steps, sched_round_off;
@@ -6345,6 +6345,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         while(!test(1, &final_vote, MPI_STATUSES_IGNORE)) {force_exchange_pseudodata_progress();}
         credit_s += timediff(final_vote_begin, my_second());
         gpu_let_encode_pipeline_close(encoder);
+        encoder = nullptr;
         g_let_pipe_windows += rounds;
         g_let_pipe_encode_s += encode_s;
         g_let_pipe_wait_s += wait_s;
@@ -6426,6 +6427,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             w = other;
         }
         gpu_let_encode_pipeline_close(encoder);
+        encoder = nullptr;
         g_let_pipe_windows += rounds;
         // Encode counts only exposed host enqueue and fence time.
         g_let_pipe_encode_s += encode_s;
