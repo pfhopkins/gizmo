@@ -69,6 +69,7 @@ void   ss_request_pre_cool_next_step(void);
 bool   ss_refresh_forces_for_cf_reconcile(void);
 bool   ss_reserve_carried_dp_indices(size_t add_count);
 void   ss_record_carried_dp_indices(const std::vector<int> &indices);
+void   ss_append_primary_inflight_indices(std::vector<int> &out);
 bool   ss_find_clashing_cohort_keys_at_admission(MPI_Comm comm,
                                                  const std::vector<int> &loc_idx,
                                                  const std::vector<MlParticleKey> &loc_keys,
@@ -652,6 +653,8 @@ struct MlSsLiveCtx
     uint64_t                 stat_tier2_interrupts = 0;
     uint64_t                 stat_tier1_handoffs   = 0;
     uint64_t                 stat_ood_vetoes       = 0;
+    uint64_t                 stat_ood_reason[8]    = {0}; /* 0=bh2,1=gadm,2=ti,3=gmod,4=t1,5=uniq,6=s41,7=ev/other */
+    uint64_t                 last_uniq_fail_topo   = ~0ULL;
     uint64_t                 stat_retrains         = 0;
     int                      stat_max_jump         = 0;
     double                   stat_train_ms         = 0.0;
@@ -8800,6 +8803,16 @@ bool ml_superstep_is_inflight_member(int i)
     return ml_ss_mp_coord::cf_is_inflight_member(i);
 }
 
+namespace {
+void ss_append_primary_inflight_indices(std::vector<int> &out)
+{
+    if(!g_ss_ctx.window_open) {return;}
+    for(int idx : g_ss_ctx.member_indices) {
+        if(idx >= 0 && idx < NumPart) {out.push_back(idx);}
+    }
+}
+}
+
 bool ml_superstep_has_kick_suppression(int mode)
 {
     const bool p0 = (mode == 0) ? (g_ss_ctx.has_opening_supp != 0) : (g_ss_ctx.has_closing_supp != 0);
@@ -9321,12 +9334,12 @@ void ml_superstep_end_of_step(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     ml_ss_mp_coord::cf_clear_cooling_supp();
     if(ml_ss_mp_coord::g_cf_open_count > 0 || ml_ss_mp_coord::cf_has_any_active_calibration()) {
-        ml_ss_mp_coord::cf_spatial_grid_relink_end_of_step();
-    } else if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 && ss_coreflow_eligible()) {
-        /* Build GPU CfSpatialGrid ONCE lazily at end of a large/full step (when Pos/Vel/KernelRadius
-         * are already finalized!) and keep it alive via O(N_active) relink (<0.01 ms) across all
-         * subsequent deep-bin steps (<=65536 active) instead of throwing it away at step 0!
-         * Branch strictly on globally synchronized GlobNumForceUpdate first so collectives match. */
+        if(!ml_ss_mp_coord::cf_gpu_disc_can_run_local()) {
+            ml_ss_mp_coord::cf_spatial_grid_relink_end_of_step();
+        }
+    } else if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 && ss_coreflow_eligible() &&
+              !ml_ss_mp_coord::cf_gpu_disc_can_run_local()) {
+        /* CPU-only lazy CfSpatialGrid keep-alive (GPU runs execute CoreFlow discovery directly in HBM3e!). */
         if(GlobNumForceUpdate <= 65536LL) {
             if(!ml_ss_mp_coord::g_cf_spatial_grid.force_rebuild &&
                ml_ss_mp_coord::g_cf_spatial_grid.built_n == NumPart) {
@@ -11143,7 +11156,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         const double L_dom = std::max(2.0 * glob_rmax_act, 100.0 * std::max(1.0e-12, g_ss_ctx.open_anchor_soft_h));
         const double r_hi_lim = std::max(glob_rmax_act, 16.0 * std::max(1.0e-12, g_ss_ctx.open_anchor_soft_h));
 #endif
-        const double r_lo_grid = std::max(0.1 * g_ss_ctx.open_anchor_soft_h, 1.0e-10 * L_dom);
+        const double r_lo_grid = std::max(2.0 * g_ss_ctx.open_anchor_soft_h, 1.0e-10 * L_dom);
         const double r_hi_grid = std::max(16.0 * r_lo_grid, r_hi_lim);
         const double log_r_lo  = log(r_lo_grid);
         const double inv_dlog  = (double)(ML_SS_RAD_SHELLS - 2) / std::max(1.0e-9, log(r_hi_grid) - log_r_lo);
@@ -11665,7 +11678,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         MPI_Allreduce(&loc_bad_dil,      &glob_bad_dil,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_heavy_bh_cnt, &glob_heavy_bh_cnt,1, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
         /* Only veto when >= 2 comparable massive BHs occupy the core (true binary SMBH breaks single-center potential). */
-        if(glob_heavy_bh_cnt >= 2) {g_ss_ctx.stat_ood_vetoes++; g_ss_ctx.stat_prim_rej[2]++; return;}
+        if(glob_heavy_bh_cnt >= 2) {g_ss_ctx.stat_ood_vetoes++; g_ss_ctx.stat_ood_reason[0]++; g_ss_ctx.stat_prim_rej[2]++; return;}
 
         /* Unconditional exterior acceleration ceiling via exact triangle-inequality sum over
          * exterior softened forces (sum_j 4*G*m_j/h_j^2, C_kern=4.0) plus core monopole outside R_cut. */
@@ -11974,10 +11987,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         }
         MPI_Allreduce(&loc_gas_adm_bad, &glob_gas_adm_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
-        if(glob_gas_adm_bad) {g_ss_ctx.stat_ood_vetoes++; return;}
+        if(glob_gas_adm_bad) {g_ss_ctx.stat_ood_vetoes++; g_ss_ctx.stat_ood_reason[1]++; return;}
 #ifdef COOLING
         if(!ss_mp_check_thermal_instability_gate(MPI_COMM_WORLD, x_com, R_CUT, dt_phys)) {
             g_ss_ctx.stat_ood_vetoes++;
+            g_ss_ctx.stat_ood_reason[2]++;
             return;
         }
 #endif
@@ -11995,6 +12009,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         allow_sync_modea_gas_elig && (b_cut <= glob_min_ext_bin);
     if(g_ss_ctx.has_gas_core && !want_modeb && !allow_sync_modea_gas) {
         g_ss_ctx.stat_ood_vetoes++;
+        g_ss_ctx.stat_ood_reason[3]++;
         return;
     }
 
@@ -12205,6 +12220,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             /* For gas windows, NEVER fall back to un-paired Gas Mode A (P0-2): veto cleanly at admission! */
             if(g_ss_ctx.has_gas_core) {
                 g_ss_ctx.stat_ood_vetoes++;
+                g_ss_ctx.stat_ood_reason[4]++;
                 return;
             }
             /* Collisionless Mode B Tier-1 fallback to synchronous Mode A (b_cut <= glob_min_ext_bin) */
@@ -12219,6 +12235,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
             if(b_cut_a <= glob_min_in_bin) {
                 g_ss_ctx.stat_ood_vetoes++;
+                g_ss_ctx.stat_ood_reason[4]++;
                 return;
             }
             want_modeb  = false;
@@ -12279,6 +12296,20 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
      * (SINK_WIND_SPAWN SpawnedWindCellID/+1, intra-rank duplicates, cross-rank member duplicates,
      * AND cross-rank member-vs-nonmember collisions) so keyed restore/rebind is strictly 1-to-1. */
     {
+        /* Law 2 fast-skip: if key-uniqueness already failed on this exact topology epoch on a large
+         * run (>1M particles), avoid repeating the O(NumPart log NumPart) host key sort every step! */
+        long long dc_u = 0LL, rr_u = 0LL;
+        ghost_exchange_topology_stamp(&dc_u, &rr_u);
+        const uint64_t topo_u = ml_engine_pack_topology_epoch(dc_u, rr_u);
+        if(All.TotNumPart > 1048576LL && g_ss_ctx.last_uniq_fail_topo == topo_u) {
+            g_ss_ctx.member_indices.clear();
+            g_ss_ctx.member_native_bins.clear();
+            g_ss_ctx.member_native_dt_steps.clear();
+            g_ss_ctx.member_keys.clear();
+            g_ss_ctx.stat_ood_vetoes++;
+            g_ss_ctx.stat_ood_reason[5]++;
+            return;
+        }
         int n_ranks_p = 1;
         MPI_Comm_size(MPI_COMM_WORLD, &n_ranks_p);
         const int n_loc_pk = (int)g_ss_ctx.member_keys.size();
@@ -12525,11 +12556,13 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         }
         if(!uniq_ok) {
+            g_ss_ctx.last_uniq_fail_topo = topo_u;
             g_ss_ctx.member_indices.clear();
             g_ss_ctx.member_native_bins.clear();
             g_ss_ctx.member_native_dt_steps.clear();
             g_ss_ctx.member_keys.clear();
             g_ss_ctx.stat_ood_vetoes++;
+            g_ss_ctx.stat_ood_reason[5]++;
             return;
         }
     }
@@ -12570,6 +12603,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             g_ss_ctx.window_has_gas            = 0;
             g_ss_ctx.window_continuous_gas_cut = 0;
             g_ss_ctx.stat_ood_vetoes++;
+            g_ss_ctx.stat_ood_reason[6]++;
             return;
         }
     }
@@ -12646,6 +12680,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             g_ss_ctx.window_has_gas  = 0;
             g_ss_ctx.window_continuous_gas_cut = 0;
             g_ss_ctx.stat_ood_vetoes++;
+            g_ss_ctx.stat_ood_reason[7]++;
             return;
         }
     }
@@ -17467,7 +17502,8 @@ void ml_superstep_finalize(void)
                    "metal_harv=%llu pe_harv=%llu pe_dp=%.3e pe_dE=%.3e rad_harv=%llu ev_bypass=%llu ev_int=%llu wk_int=%llu ti_veto=%llu "
                    "train_maxrank_ms=%.2f propose_maxrank_ms=%.2f prim_nn_wins=%llu prim_wu_wins=%llu "
                    "gate_closed=%llu gate_open=%llu pre_cool_scans=%llu pre_cool_skips=%llu pre_layout=%llu bg_queries=%lld "
-                   "prim_rej(nocut=%llu inact=%llu bh2=%llu bcut=%llu cosmo=%llu s41=%llu)\n",
+                   "prim_rej(nocut=%llu inact=%llu bh2=%llu bcut=%llu cosmo=%llu s41=%llu) "
+                   "ood_r(%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu)\n",
                    g_ss_ctx.mode, g_ss_ctx.pot_kind,
                    (unsigned long long)g_ss_ctx.stat_windows,
                    (unsigned long long)g_ss_ctx.stat_modeb_windows,
@@ -17501,7 +17537,15 @@ void ml_superstep_finalize(void)
                    (unsigned long long)g_ss_ctx.stat_prim_rej[2],
                    (unsigned long long)g_ss_ctx.stat_prim_rej[3],
                    (unsigned long long)g_ss_ctx.stat_prim_rej[4],
-                   (unsigned long long)g_ss_ctx.stat_prim_rej[5]);
+                   (unsigned long long)g_ss_ctx.stat_prim_rej[5],
+                   (unsigned long long)g_ss_ctx.stat_ood_reason[0],
+                   (unsigned long long)g_ss_ctx.stat_ood_reason[1],
+                   (unsigned long long)g_ss_ctx.stat_ood_reason[2],
+                   (unsigned long long)g_ss_ctx.stat_ood_reason[3],
+                   (unsigned long long)g_ss_ctx.stat_ood_reason[4],
+                   (unsigned long long)g_ss_ctx.stat_ood_reason[5],
+                   (unsigned long long)g_ss_ctx.stat_ood_reason[6],
+                   (unsigned long long)g_ss_ctx.stat_ood_reason[7]);
             unsigned long long cf_win = 0, cf_com = 0, cf_rej = 0, cf_evb = 0, cf_evi = 0;
             int cf_max_j = 0;
             for(int r = 0; r < ML_CF_MAX_POCKETS; r++) {

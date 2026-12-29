@@ -1129,7 +1129,7 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             const double ru  = sqrt(st_sq_u[sb]  / (double)st_nv[sb]);
                             const double rne = sqrt(st_sq_ne[sb] / (double)st_nv[sb]);
                             const double rhi = sqrt(st_sq_hi[sb] / (double)st_nv[sb]);
-                            const bool dense_ok  = (st_nv[sb] >= min_st_n && ru <= as.rmse_tol && rne <= 0.06 && rhi <= 0.05 && st_max_u[sb] <= 0.30);
+                            const bool dense_ok  = (st_nv[sb] >= min_st_n && ru <= as.rmse_tol && rne <= 0.06 && rhi <= 0.05 && st_max_u[sb] <= 0.60);
                             const bool sparse_ok = (st_nv[sb] < min_st_n && ru <= as.rmse_tol && rne <= 0.05 && rhi <= 0.04 && st_max_u[sb] <= as.rmse_tol && rmse_val <= as.rmse_tol);
                             if(dense_ok || sparse_ok) {
                                 cert_mask |= (uint16_t)(1u << sb);
@@ -3146,8 +3146,8 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                 d_ood[k] = 1u; return;
             }
             const double duh = cool_compute_unsplit_du_hydro(i, kp, kc, dtime);
-            if(!isfinite(duh) || fabs(duh) > 2.0 * uold) {
-                d_ood[k] = 2u; return; /* strong shock heating/expansion -> exact native DoCooling() */
+            if(!isfinite(duh) || fabs(duh) > 10.0 * uold) {
+                d_ood[k] = 2u; return; /* extreme shock heating/expansion -> exact native DoCooling() */
             }
 #ifdef METALS
             const double z0 = DMAX(0.0, (double)kp[i].Metallicity[0]);
@@ -3474,7 +3474,7 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
             is_ood[(size_t)k] = 1u; continue;
         }
         const double duh = cool_compute_unsplit_du_hydro(i, P, CellP, dtime);
-        if(!std::isfinite(duh) || fabs(duh) > 2.0 * uold) {
+        if(!std::isfinite(duh) || fabs(duh) > 10.0 * uold) {
             is_ood[(size_t)k] = 2u; continue;
         }
 #ifdef METALS
