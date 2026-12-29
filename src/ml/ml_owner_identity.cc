@@ -2,6 +2,7 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -34,6 +35,21 @@ void add_index(std::vector<std::size_t> &index, std::uint64_t key, std::size_t e
     while(index[slot] != absent) { slot = (slot + 1) & (index.size() - 1); }
     index[slot] = entry;
 }
+struct ByteRange { std::uintptr_t begin = 0, end = 0; };
+template<class T> bool byte_range(const T *pointer, std::size_t count, ByteRange &range) noexcept
+{
+    range = {};
+    if(!count) { return true; }
+    const auto base = reinterpret_cast<std::uintptr_t>(pointer);
+    const auto limit = std::numeric_limits<std::uintptr_t>::max();
+    if(!pointer || base % alignof(T) || count > limit / sizeof(T)) { return false; }
+    const auto bytes = count * sizeof(T);
+    if(base > limit - bytes) { return false; }
+    range = {base, base + bytes};
+    return true;
+}
+bool overlaps(ByteRange a, ByteRange b) noexcept
+{ return a.begin < b.end && b.begin < a.end; }
 bool snapshot(NativeView view, NativeSnapshot &out)
 {
     if(!view.snapshot || view.expected.layout == 0 ||
@@ -76,6 +92,110 @@ bool Table::reservation_bytes(std::size_t capacity, std::size_t &bytes) noexcept
     if(indices > limit - rows) {return false;}
     bytes = rows + indices;
     return true;
+}
+
+bool Table::transfer_scratch_size(std::size_t exports, std::size_t imports,
+    std::size_t &ordinal_slots, std::size_t &result_slots,
+    std::size_t &ordinal_bytes, std::size_t &result_bytes) noexcept
+{
+    ordinal_slots = result_slots = ordinal_bytes = result_bytes = 0;
+    const auto count = std::max(exports, imports);
+    if(!count) { return true; }
+    const auto buckets = index_size(count);
+    const auto limit = std::numeric_limits<std::size_t>::max();
+    if(!buckets || buckets > limit / sizeof(std::size_t) ||
+       imports > limit / sizeof(TransferImportResult)) { return false; }
+    ordinal_slots = buckets;
+    result_slots = imports;
+    ordinal_bytes = buckets * sizeof(std::size_t);
+    result_bytes = imports * sizeof(TransferImportResult);
+    return true;
+}
+
+Status Table::apply_native_transfer(const TransferExport *exports, std::size_t export_count,
+    const Record *imports, std::size_t import_count,
+    TransferImportResult *outputs, std::size_t output_slots, TransferScratch scratch) noexcept
+{
+    if(!initialized_) { return Status::Invalid; }
+    if(!export_count && !import_count) { return Status::Ready; }
+    std::size_t buckets, results, ordinal_bytes, result_bytes;
+    if(!transfer_scratch_size(export_count, import_count, buckets, results,
+                              ordinal_bytes, result_bytes)) { return Status::Resource; }
+    if(output_slots < import_count || scratch.ordinal_slots < buckets ||
+       scratch.result_slots < results) { return Status::Resource; }
+
+    // Validate even offset aliases before the first scratch write. Include vector
+    // slack: no caller buffer may borrow any allocation owned by this Table.
+    ByteRange ranges[10];
+    if(!byte_range(exports, export_count, ranges[0]) ||
+       !byte_range(imports, import_count, ranges[1]) ||
+       !byte_range(outputs, import_count, ranges[2]) ||
+       !byte_range(scratch.ordinals, buckets, ranges[3]) ||
+       !byte_range(scratch.results, results, ranges[4]) ||
+       !byte_range(this, std::size_t{1}, ranges[5]) ||
+       !byte_range(entries_.data(), entries_.capacity(), ranges[6]) ||
+       !byte_range(handles_.data(), handles_.capacity(), ranges[7]) ||
+       !byte_range(tokens_.data(), tokens_.capacity(), ranges[8]) ||
+       !byte_range(free_.data(), free_.capacity(), ranges[9])) { return Status::Invalid; }
+    for(std::size_t i = 0; i < 10; ++i) {
+        for(std::size_t j = 0; j < i; ++j) {
+            if(overlaps(ranges[i], ranges[j])) { return Status::Invalid; }
+        }
+    }
+    if(export_count > size_) { return Status::Missing; }
+    if(export_count > absent - free_count_ || import_count > free_count_ + export_count) {
+        return Status::Resource;
+    }
+    if(import_count > last || import_count > last - handle_watermark_ ||
+       import_count > last - version_watermark_) { return Status::Exhausted; }
+
+    std::fill_n(scratch.ordinals, buckets, absent);
+    for(std::size_t j = 0; j < export_count; ++j) {
+        const auto &claim = exports[j];
+        const auto i = find_handle(claim.handle);
+        if(i == absent) { return Status::Missing; }
+        const auto &entry = entries_[i];
+        if(entry.record.token != claim.record.token || entry.record.ancestry != claim.record.ancestry ||
+           entry.version != claim.version) { return Status::Stale; }
+        auto slot = hash(claim.handle) & (buckets - 1);
+        std::size_t probes = 0;
+        for(; probes < buckets; ++probes, slot = (slot + 1) & (buckets - 1)) {
+            const auto prior = scratch.ordinals[slot];
+            if(prior == absent) { scratch.ordinals[slot] = j; break; }
+            if(exports[prior].handle == claim.handle) { return Status::Duplicate; }
+        }
+        if(probes == buckets) { return Status::Resource; }
+    }
+    std::fill_n(scratch.ordinals, buckets, absent);
+    for(std::size_t j = 0; j < import_count; ++j) {
+        const auto token = imports[j].token;
+        if(!real(token)) { return Status::Invalid; }
+        // A current local owner cannot be reimported, even when exported here.
+        if(find_token(token) != absent) { return Status::Duplicate; }
+        auto slot = hash(token) & (buckets - 1);
+        std::size_t probes = 0;
+        for(; probes < buckets; ++probes, slot = (slot + 1) & (buckets - 1)) {
+            const auto prior = scratch.ordinals[slot];
+            if(prior == absent) { scratch.ordinals[slot] = j; break; }
+            if(imports[prior].token == token) { return Status::Duplicate; }
+        }
+        if(probes == buckets) { return Status::Resource; }
+    }
+
+    // No ordinary failure remains under exclusive native serialization. Reuse the
+    // SSOT erase/insert operations; an invariant violation must not return a prefix.
+    for(std::size_t j = 0; j < export_count; ++j) {
+        if(retire(exports[j].handle) != Status::Ready) { std::terminate(); }
+    }
+    for(std::size_t j = 0; j < import_count; ++j) {
+        Handle handle = 0;
+        if(insert(imports[j], handle) != Status::Ready) { std::terminate(); }
+        const auto i = find_handle(handle);
+        if(i == absent) { std::terminate(); }
+        scratch.results[j] = {handle, entries_[i].version};
+    }
+    for(std::size_t j = 0; j < import_count; ++j) { outputs[j] = scratch.results[j]; }
+    return Status::Ready;
 }
 
 Status Table::reserve(std::size_t capacity)

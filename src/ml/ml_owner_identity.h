@@ -20,6 +20,14 @@ struct Token {
     constexpr bool operator!=(const Token &other) const noexcept { return !(*this == other); }
 };
 struct Record { Token token{}; Ancestry ancestry = 0; };
+struct TransferExport { Handle handle = 0; Record record{}; std::uint64_t version = 0; };
+struct TransferImportResult { Handle handle = 0; std::uint64_t version = 0; };
+struct TransferScratch {
+    std::size_t *ordinals = nullptr;
+    std::size_t ordinal_slots = 0;
+    TransferImportResult *results = nullptr;
+    std::size_t result_slots = 0;
+};
 struct Scope {
     std::uint64_t incarnation = 0, issuer = 0;
     // Highest previously issued serial, including retired/exported records.
@@ -73,6 +81,21 @@ public:
     // Requested element storage for a fresh reservation, excluding vector
     // headers/allocator bookkeeping. Growth must budget old and new together.
     static bool reservation_bytes(std::size_t capacity, std::size_t &bytes) noexcept;
+    // Checked requested scratch storage; allocation and old/new peak accounting
+    // belong to the caller's startup/idle reservation lifecycle.
+    static bool transfer_scratch_size(std::size_t exports, std::size_t imports,
+        std::size_t &ordinal_slots, std::size_t &result_slots,
+        std::size_t &ordinal_bytes, std::size_t &result_bytes) noexcept;
+    // Exclusive, non-suspending native phase only. Inputs are immutable and history
+    // references already translated locally; native handoff authority is external.
+    // All used buffers must be mutually disjoint and outside this Table's storage.
+    // Returned failures preserve Table/highwaters/outputs; scratch may change.
+    // Ready publishes exact destination-local versions in import order. An impossible
+    // failure after mutation begins terminates rather than returning partial state.
+    Status apply_native_transfer(const TransferExport *exports, std::size_t export_count,
+        const Record *imports, std::size_t import_count,
+        TransferImportResult *outputs, std::size_t output_slots,
+        TransferScratch scratch) noexcept;
     Status mint(Ancestry ancestry, Handle &handle, Record &record);
     Status import_owner(Record record, Handle &handle);
     Status export_owner(Handle handle, Record &record) const;

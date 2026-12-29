@@ -192,7 +192,7 @@ bool reservation_memory(size_t capacity, size_t initial_owners, Memory &out) noe
     out = {};
     if(initial_owners > capacity) {return false;}
     Memory next{}; next.capacity = capacity; next.owners = initial_owners;
-    next.lookup_slots = lookup_size(initial_owners);
+    next.lookup_slots = lookup_size(capacity);
     if(!next.lookup_slots || !product(capacity, sizeof(ml_owner::Handle), next.marker_bytes)) {return false;}
     size_t gathered = 0, indices = 0, seen = 0;
     if(!product(capacity, sizeof(ml_owner::Handle), gathered) || !product(capacity, sizeof(size_t), indices) ||
@@ -208,7 +208,7 @@ bool reservation_memory(size_t capacity, size_t initial_owners, Memory &out) noe
     next.startup_staging_bytes = next.marker_bytes;
     if(!add(next.startup_staging_bytes, next.lookup_bytes)) {return false;}
     next.host_control_bytes = sizeof(Impl);
-    if(!ml_owner::Table::reservation_bytes(initial_owners, next.host_table_bytes)) {return false;}
+    if(!ml_owner::Table::reservation_bytes(capacity, next.host_table_bytes)) {return false;}
     out = next; return true;
 }
 
@@ -239,7 +239,7 @@ Code Publisher::reserve(ml_state::DeviceExecutionRef reference, Registration reg
     try {
         next = new Impl(*instance); next->registration = registration; next->native = native; next->bytes = bytes;
         if(next->table.initialize(scope) != ml_owner::Status::Ready ||
-           next->table.reserve(native.owned) != ml_owner::Status::Ready) {delete next; return Code::NeedsPreparation;}
+           next->table.reserve(capacity) != ml_owner::Status::Ready) {delete next; return Code::NeedsPreparation;}
         next->markers = Buffer<ml_owner::Handle>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_markers"), capacity);
         next->gathered = Buffer<ml_owner::Handle>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_gathered"), capacity);
         next->indices = Buffer<size_t>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_native_indices"), capacity);
