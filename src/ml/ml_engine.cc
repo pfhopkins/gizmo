@@ -174,6 +174,7 @@ struct MlSmokeHostTimer {
 };
 #endif
 static long long g_phase_completions[ML_IDLE_N_PHASES] = {0};
+static int       g_dag_inflight_gslot = -1;
 static int       g_dag_inflight_phase = -1;
 
 struct MlStageLatTracker {
@@ -4098,7 +4099,6 @@ struct MlDagSlot
 
 static MlDagSlot     g_dag_slots[ML_MAX_SLOTS_TOTAL];
 static uint64_t      g_dag_next_token = 1ULL;
-static int           g_dag_inflight_gslot = -1;
 static int           g_dag_inflight_stage = -1;
 static int           g_dag_inflight_steps = 0;
 static int           g_dag_inflight_val_nhold = 0;

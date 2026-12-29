@@ -9110,7 +9110,8 @@ static struct CoolingFinalState ml_cooling_build_fmol_state(int i, double T_i, d
 
 KOKKOS_INLINE_FUNCTION
 static void ml_cooling_update_fmol_single_cell(int i, int slot_k, const double *pre_tnh,
-                                               struct particle_data *kp, struct gas_cell_data *kc)
+                                               struct particle_data *kp, struct gas_cell_data *kc,
+                                               const struct EosTableView *eos_tab)
 {
     const double dtime = get_particle_timestep_in_physical(i, kp);
     if(!(dtime > 0.0) || !(kc[i].Mass > 0.0) || kp[i].Type != 0) {return;}
@@ -9163,8 +9164,7 @@ static void ml_cooling_update_fmol_single_cell(int i, int slot_k, const double *
     if(isfinite(mu_mol) && mu_mol > 0.1 && mu_mol < 10.0) {
         kc[i].MeanMolecularWeight = (MyFloat)mu_mol;
         kc[i].Temperature         = (MyFloat)kc[i].gas_temperature_from_u((double)kc[i].InternalEnergy);
-        const struct EosTableView eos_tab = eos_tables_view();
-        set_eos_pressure_impl(i, kp, kc, &eos_tab);
+        set_eos_pressure_impl(i, kp, kc, eos_tab);
     }
 }
 #endif
@@ -9179,12 +9179,13 @@ void ml_cooling_update_fmol_accepted_dev(const void *exec_opaque, int n_active,
     const Kokkos::DefaultExecutionSpace exec = exec_opaque
         ? *static_cast<const Kokkos::DefaultExecutionSpace *>(exec_opaque)
         : Kokkos::DefaultExecutionSpace{};
+    const struct EosTableView eos_tab = eos_tables_view();
     struct particle_data *kp = P;
     struct gas_cell_data *kc = CellP;
     Kokkos::parallel_for("ml_op_cooling_fmol_gpu", Kokkos::RangePolicy<>(exec, 0, n_active),
         KOKKOS_LAMBDA(const int k) {
             if(d_ood[k] != 0u) {return;}
-            ml_cooling_update_fmol_single_cell(d_map[k], k, d_pre_tnh, kp, kc);
+            ml_cooling_update_fmol_single_cell(d_map[k], k, d_pre_tnh, kp, kc, &eos_tab);
         });
 #else
     (void)exec_opaque; (void)n_active; (void)d_map; (void)d_ood; (void)d_pre_tnh;
@@ -9197,12 +9198,13 @@ void ml_cooling_update_fmol_accepted_host(int n_active, const int *h_indices,
 {
 #if (defined(COOL_MOLECFRAC_NONEQM) || defined(OUTPUT_MOLECULAR_FRACTION)) && !defined(CHIMES) && !defined(COOL_GRACKLE)
     if(n_active <= 0 || !h_indices || !is_ood) {return;}
+    const struct EosTableView eos_tab = eos_tables_view();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(n_active >= 64)
 #endif
     for(int k = 0; k < n_active; k++) {
         if(is_ood[k] != 0u) {continue;}
-        ml_cooling_update_fmol_single_cell(h_indices[k], k, h_pre_tnh, P, CellP);
+        ml_cooling_update_fmol_single_cell(h_indices[k], k, h_pre_tnh, P, CellP, &eos_tab);
     }
 #else
     (void)n_active; (void)h_indices; (void)is_ood; (void)h_pre_tnh;
