@@ -998,6 +998,10 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                     int    bin_nv[5] = {0, 0, 0, 0, 0};
                     double st_sq_u[ML_COOL_STRATA_N] = {0.0};
                     double st_sum_u[ML_COOL_STRATA_N] = {0.0};
+                    double st_sq_dxi[ML_COOL_STRATA_N] = {0.0};
+                    double st_sum_x1[ML_COOL_STRATA_N] = {0.0};
+                    double st_sq_x1[ML_COOL_STRATA_N] = {0.0};
+                    double st_sum_ex1[ML_COOL_STRATA_N] = {0.0};
                     double st_sq_ne[ML_COOL_STRATA_N] = {0.0};
                     double st_sq_hi[ML_COOL_STRATA_N] = {0.0};
                     double st_max_u[ML_COOL_STRATA_N] = {0.0};
@@ -1029,8 +1033,9 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                         const double ys0 = (as.box.y_scale[0] > 0.0) ? as.box.y_scale[0] : 1.0;
                         const double ys1 = (as.box.y_scale[1] > 0.0) ? as.box.y_scale[1] : 1.0;
                         const double ys2 = (as.box.y_scale[2] > 0.0) ? as.box.y_scale[2] : 1.0;
+                        const double dxi_t = rec[ML_COOL_TOT_IN + 0] * ys0;
                         const double dxi_p = yo[0] * ys0;
-                        const double e  = dxi_p - rec[ML_COOL_TOT_IN + 0] * ys0;
+                        const double e  = dxi_p - dxi_t;
                         const double en = (yo[1] - rec[ML_COOL_TOT_IN + 1]) * ys1;
                         const double eh = (yo[2] - rec[ML_COOL_TOT_IN + 2]) * ys2;
                         if(std::isfinite(e) && std::isfinite(en) && std::isfinite(eh)) {
@@ -1041,10 +1046,14 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             bin_sq[tb] += e * e;
                             bin_nv[tb]++;
                             const int sb = cool_strata_bin(rec[0], rec[1]);
-                            st_sq_u[sb]  += e * e;
-                            st_sum_u[sb] += e;
-                            st_sq_ne[sb] += en * en;
-                            st_sq_hi[sb] += eh * eh;
+                            st_sq_u[sb]    += e * e;
+                            st_sum_u[sb]   += e;
+                            st_sq_dxi[sb]  += dxi_t * dxi_t;
+                            st_sum_x1[sb]  += rec[1];
+                            st_sq_x1[sb]   += rec[1] * rec[1];
+                            st_sum_ex1[sb] += e * rec[1];
+                            st_sq_ne[sb]   += en * en;
+                            st_sq_hi[sb]   += eh * eh;
                             if(fabs(e) > st_max_u[sb]) {st_max_u[sb] = fabs(e);}
                             st_nv[sb]++;
                             double nn_eres_pred_sum = 0.0;
@@ -1147,14 +1156,23 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                         for(int sb = 0; sb < ML_COOL_STRATA_N; sb++) {
                             if(!(aux_mask & (uint16_t)(1u << sb))) {continue;}
                             if(st_nv[sb] < 1) {continue;}
-                            const double ru  = sqrt(st_sq_u[sb]  / (double)st_nv[sb]);
-                            const double mu  = fabs(st_sum_u[sb] / (double)st_nv[sb]);
-                            const double rne = sqrt(st_sq_ne[sb] / (double)st_nv[sb]);
-                            const double rhi = sqrt(st_sq_hi[sb] / (double)st_nv[sb]);
+                            const double inv_n = 1.0 / (double)st_nv[sb];
+                            const double ru  = sqrt(st_sq_u[sb] * inv_n);
+                            const double mean_e = st_sum_u[sb] * inv_n;
+                            const double mu  = fabs(mean_e);
+                            const double rms_dxi = sqrt(st_sq_dxi[sb] * inv_n);
+                            const double mean_x1 = st_sum_x1[sb] * inv_n;
+                            const double var_x1  = st_sq_x1[sb] * inv_n - mean_x1 * mean_x1;
+                            const double cov_ex1 = st_sum_ex1[sb] * inv_n - mean_e * mean_x1;
+                            const double slope_u = (var_x1 > 1.0e-4) ? fabs(cov_ex1 / var_x1) : 0.0;
+                            const double ru_tol_st = std::min(as.rmse_tol, 0.25 * rms_dxi + 0.0025);
+                            const double mu_tol_st = std::min(0.003, 0.05 * rms_dxi + 0.0005);
+                            const double rne = sqrt(st_sq_ne[sb] * inv_n);
+                            const double rhi = sqrt(st_sq_hi[sb] * inv_n);
                             const double ne_tol_st = as.box.hi_log_mode ? 0.015 : 0.06;
                             const double hi_tol_st = as.box.hi_log_mode ? 0.080 : 0.05;
-                            const bool dense_ok  = (st_nv[sb] >= min_st_n && ru <= as.rmse_tol && mu <= 0.006 && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= 0.45);
-                            const bool sparse_ok = (st_nv[sb] < min_st_n && ru <= as.rmse_tol && mu <= 0.006 && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= as.rmse_tol && rmse_val <= as.rmse_tol);
+                            const bool dense_ok  = (st_nv[sb] >= min_st_n && ru <= ru_tol_st && mu <= mu_tol_st && slope_u <= 0.004 && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= 0.45);
+                            const bool sparse_ok = (st_nv[sb] < min_st_n && ru <= ru_tol_st && mu <= mu_tol_st && rne <= ne_tol_st && rhi <= hi_tol_st && st_max_u[sb] <= ru_tol_st && rmse_val <= as.rmse_tol);
                             if(dense_ok || sparse_ok) {
                                 cert_mask |= (uint16_t)(1u << sb);
                                 n_cert_strata++;

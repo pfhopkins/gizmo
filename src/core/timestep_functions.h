@@ -1708,7 +1708,7 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
 #ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
     (void) active_bins_mask;
 #endif
-    /* Fail-closed entry initialization (Claude P1-A): any early return or host fallback leaves 0.0. */
+    /* Fail-closed entry initialization: any early return or host fallback leaves 0.0. */
     if(out_dt_uncov != nullptr) {*out_dt_uncov = 0.0;}
     if(out_uncov_id != nullptr) {*out_uncov_id = (uint8_t)ML_TS_LIM_GLOBAL_CAP;}
     double dt_uncov_loc = MAX_REAL_NUMBER;
@@ -1885,7 +1885,7 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
 #ifdef ADAPTIVE_GRAVSOFT_FORALL
             ags_h = DMIN(DMAX(pp[p].AGS_KernelRadius , DMAX(pp[p].KernelRadius, h_min)) , DMAX(100.*h_min, 10.*pp[p].AGS_KernelRadius));
 #endif
-            dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime  * KERNEL_CORE_SIZE * ags_h / ac); /* ML-COVERED stellar AGS grav criterion (Claude P1-C) */
+            dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime  * KERNEL_CORE_SIZE * ags_h / ac); /* ML-covered stellar AGS gravitational criterion */
             if(a_nongrav_mag > 0.0) {
                 TS_RECORD_UNCOVERED(dt_uncov_loc, dt_uncov_id,
                                     sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * KERNEL_CORE_SIZE * ags_h / a_nongrav_mag),

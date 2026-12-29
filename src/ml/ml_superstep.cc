@@ -17856,7 +17856,7 @@ void ml_superstep_note_native_betacool_dq(double dq_loc)
 }
 
 /* ============================================================================
- * Stage 4A Phase-1 Fail-Closed Diagnostic Limiter Census (Zero Mutations)
+ * Fail-Closed Diagnostic Limiter Census (Zero Mutations)
  * Measures per-bin active particle-steps, gas fraction, +1/+2/+4 bin kinematic
  * promotion eligibility, and exact 10-bucket uncovered limiter breakdown.
  * ============================================================================ */
