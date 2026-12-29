@@ -222,6 +222,46 @@ static void pm_nonperiodic_gather_from_slab(fftw_real *dst, const fftw_real *gri
   for(int k = 0; k < n; k++) {dst[k] = grid[globalindex[k] - base];}
 }
 
+/*! Side-effect-free bounds check for ML Stage 4B-PM: returns 1 iff all required particles
+ *  lie within [Xmintot, Xmaxtot] and 8*NumPart <= INT_MAX across all ranks (no printf/controlled stop). */
+int pm_nonperiodic_bounds_ok_for_ml(int grnr)
+{
+  int idx_overflow = (NumPart < 0 || (long long) NumPart > (long long) (INT_MAX / 8)) ? 1 : 0;
+  int any_idx_overflow = 0;
+  MPI_Allreduce(&idx_overflow, &any_idx_overflow, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  if(any_idx_overflow) {return 0;}
+
+  long flag = 0;
+  int first_bad = INT_MAX;
+  if(!gpu_pm_check_bounds(grnr, &flag, &first_bad))
+    {
+      flag = 0;
+      const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:flag) if(threaded)
+#endif
+      for(int i = 0; i < NumPart; i++)
+        {
+#ifdef PM_PLACEHIGHRESREGION
+          if(grnr == 0 || (grnr == 1 && pmforce_is_particle_high_res(P[i].Type, P[i].Pos)))
+#endif
+          {
+            for(int j = 0; j < 3; j++)
+              {
+                if(P[i].Pos[j] < All.Xmintot[grnr][j] || P[i].Pos[j] > All.Xmaxtot[grnr][j])
+                  {
+                    flag++;
+                    break;
+                  }
+              }
+          }
+        }
+    }
+  long flagsum = 0;
+  MPI_Allreduce(&flag, &flagsum, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
+  return (flagsum == 0) ? 1 : 0;
+}
+
 /*! Parallel bounds check that every required local particle lies within [Xmintot, Xmaxtot].
  *  Prints the lowest-index offending particle deterministically and returns 1 if any rank fails. */
 static int pm_nonperiodic_check_bounds(int grnr)

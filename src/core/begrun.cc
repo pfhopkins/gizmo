@@ -21,6 +21,9 @@
 #include "../ml/ml_engine.h"
 #include "../ml/ml_deploy_engine.h"
 #include "../ml/ml_op_cooling.h"
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_pm_predictor.h"
+#endif
 #endif
 #ifdef ML_SUPERSTEP
 #include "../ml/ml_superstep.h"
@@ -385,6 +388,12 @@ void begrun(void)
                                     __FILE__, __LINE__, __FUNCTION__);
     }
   ml_op_cooling_set_mode(g_ml_cooling_op_mode_param);
+  ml_pm_set_mode(g_ml_pm_mode_param);
+  if(g_ml_pm_mode_param != 0 && !ml_pm_init())
+    {
+      gizmo_request_controlled_stop(7888, "begrun: failed to register ML_PM_PREDICTOR operator",
+                                    __FILE__, __LINE__, __FUNCTION__);
+    }
 #if !defined(COOLING) && !defined(RT_CHEM_PHOTOION)
   if(g_ml_cooling_op_mode_param != 0 && ThisTask == 0)
     {
@@ -883,6 +892,9 @@ void begrun(void)
 
 #ifdef PMGRID
   long_range_init_regionsize();
+#ifdef ML_NEURAL_POTENTIAL
+  ml_pm_reset_anchors_after_init();
+#endif
 #endif
   reconstruct_timebins();
   {   /* the first timesteps of a run come before its first sync point: start the lowest occupied bin from the particles as read */
@@ -2036,6 +2048,9 @@ void read_parameter_file(char *fname)
 #ifdef ML_NEURAL_POTENTIAL
       strcpy(tag[nt], "MLCoolingOpMode");
       addr[nt] = &g_ml_cooling_op_mode_param;
+      id[nt++] = INT;
+      strcpy(tag[nt], "MLPmMode");
+      addr[nt] = &g_ml_pm_mode_param;
       id[nt++] = INT;
 #endif
 #ifdef ML_SUPERSTEP
@@ -3811,6 +3826,7 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef ML_NEURAL_POTENTIAL
                 if(strcmp("MLCoolingOpMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to Native GIZMO cooling (=%d; 0=Native, 1=Engine 1 on-the-fly thermochemistry) \n",tag[i],alternate_tag[i],g_ml_cooling_op_mode_param); continue;}
+                if(strcmp("MLPmMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to Native GIZMO PM gravity (=%d; 0=Native, 1=Reuse, 2=LinearJerk, 3=Neural4BPM, 4=IdleProbe) \n",tag[i],alternate_tag[i],g_ml_pm_mode_param); continue;}
 #endif
 #ifdef ML_SUPERSTEP
                 if(strcmp("MLSuperstepMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to Native GIZMO (=%d; 0=Native, 1=Neural, 2=Classical KDK, 3=Classical Fast Map) \n",tag[i],alternate_tag[i],g_ml_superstep_mode_param); continue;}
@@ -4101,6 +4117,7 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef ML_NEURAL_POTENTIAL
     MPI_Bcast(&g_ml_cooling_op_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&g_ml_pm_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
 #endif
 #ifdef ML_SUPERSTEP
     MPI_Bcast(&g_ml_superstep_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);

@@ -18,6 +18,10 @@
 #include "../declarations/gpu_rng.h"
 #include "ghost_writeback.h"   /* ghost_get_num_local/num_ghosts */
 #include "../core/wakeup_sidecar.h"
+#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
+#include "../ml/ml_pm_predictor.h"
+#include "../gravity/pm_highres_region.h"
+#endif
 #include "../mesh/kernel.h"
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
 /* update_ISMDustChemEvo_bin_number_and_slope + get_ISMDustChemEvo_bin_mass are
@@ -1570,6 +1574,47 @@ int split_particle_i(int i, int n_particles_split, double r_near)
      but it is important that the periodicity of the box be accounted for in relative positions and that we correct for this before allowing
      any other operations on the particles */
     P[i].Pos[0] += dx; P[j].Pos[0] -= dx; P[i].Pos[1] += dy; P[j].Pos[1] -= dy; P[i].Pos[2] += dz; P[j].Pos[2] -= dz;
+#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
+    {
+        double rs_pm = (All.Asmth[0] > 1.0e-30) ? (double)All.Asmth[0] : 1.0e-30;
+#ifdef PM_PLACEHIGHRESREGION
+        if((pmforce_is_particle_high_res(P[i].Type, P[i].Pos) || pmforce_is_particle_high_res(P[j].Type, P[j].Pos)) &&
+           All.Asmth[1] > 1.0e-30 && (double)All.Asmth[1] < rs_pm) {
+            rs_pm = (double)All.Asmth[1];
+        }
+#endif
+        const double d_split = sqrt(dx*dx + dy*dy + dz*dz);
+        if(d_split <= 1.0e-2 * rs_pm && P[i].PM_AnchorState != 0u) {
+            P[j].PM_AnchorState = P[i].PM_AnchorState;
+            P[j].GravPM_Anchor  = P[i].GravPM_Anchor;
+            P[j].GravPM_Jerk    = P[i].GravPM_Jerk;
+            P[j].PM_Disp_Anchor = P[i].PM_Disp_Anchor;
+            P[i].PM_Disp_Anchor[0] += dx; P[i].PM_Disp_Anchor[1] += dy; P[i].PM_Disp_Anchor[2] += dz;
+            P[j].PM_Disp_Anchor[0] -= dx; P[j].PM_Disp_Anchor[1] -= dy; P[j].PM_Disp_Anchor[2] -= dz;
+#ifdef EVALPOTENTIAL
+            P[j].PM_Pot_Anchor = P[i].PM_Pot_Anchor;
+            P[j].PM_Pot_Rate   = P[i].PM_Pot_Rate;
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+            for(int q = 0; q < 6; q++) {
+                P[j].tidal_PM_Anchor[q] = P[i].tidal_PM_Anchor[q];
+                P[j].tidal_PM_Rate[q]   = P[i].tidal_PM_Rate[q];
+            }
+            const double dta_x = (double)P[i].tidal_PM_Anchor[0]*dx + (double)P[i].tidal_PM_Anchor[3]*dy + (double)P[i].tidal_PM_Anchor[4]*dz;
+            const double dta_y = (double)P[i].tidal_PM_Anchor[3]*dx + (double)P[i].tidal_PM_Anchor[1]*dy + (double)P[i].tidal_PM_Anchor[5]*dz;
+            const double dta_z = (double)P[i].tidal_PM_Anchor[4]*dx + (double)P[i].tidal_PM_Anchor[5]*dy + (double)P[i].tidal_PM_Anchor[2]*dz;
+            P[i].GravPM_Anchor[0] += (float)dta_x; P[i].GravPM_Anchor[1] += (float)dta_y; P[i].GravPM_Anchor[2] += (float)dta_z;
+            P[j].GravPM_Anchor[0] -= (float)dta_x; P[j].GravPM_Anchor[1] -= (float)dta_y; P[j].GravPM_Anchor[2] -= (float)dta_z;
+#endif
+            ml_pm_note_split_inherited(2);
+        } else {
+            P[i].PM_AnchorState = 0u;
+            P[j].PM_AnchorState = 0u;
+            P[i].PM_Disp_Anchor = {};
+            P[j].PM_Disp_Anchor = {};
+        }
+    }
+#endif
     gizmo_mark_position_dirty_indices(&i, 1);   /* the parent moved in place; the daughter is not in the tree until its next build */
 #ifdef GENERAL_RELATIVITY
     if(P[i].Type == 0)
@@ -1706,6 +1751,23 @@ int merge_particles_ij(int i, int j, double target_share)
 #endif
 #ifdef PMGRID
         P[j].GravPM = P[j].GravPM * wt_j + P[i].GravPM * wt_i; // force-conserving //
+#ifdef ML_NEURAL_POTENTIAL
+        P[j].GravPM_Anchor  = P[j].GravPM_Anchor * (float)wt_j + P[i].GravPM_Anchor * (float)wt_i;
+        P[j].GravPM_Jerk    = P[j].GravPM_Jerk   * (float)wt_j + P[i].GravPM_Jerk   * (float)wt_i;
+        P[j].PM_Disp_Anchor = P[j].PM_Disp_Anchor * wt_j + P[i].PM_Disp_Anchor * wt_i;
+#ifdef EVALPOTENTIAL
+        P[j].PM_Pot_Anchor  = P[j].PM_Pot_Anchor * (float)wt_j + P[i].PM_Pot_Anchor * (float)wt_i;
+        P[j].PM_Pot_Rate    = P[j].PM_Pot_Rate   * (float)wt_j + P[i].PM_Pot_Rate   * (float)wt_i;
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+        for(int q = 0; q < 6; q++) {
+            P[j].tidal_PM_Anchor[q] = P[j].tidal_PM_Anchor[q] * (float)wt_j + P[i].tidal_PM_Anchor[q] * (float)wt_i;
+            P[j].tidal_PM_Rate[q]   = P[j].tidal_PM_Rate[q]   * (float)wt_j + P[i].tidal_PM_Rate[q]   * (float)wt_i;
+        }
+#endif
+        P[j].PM_AnchorState = (P[i].PM_AnchorState < P[j].PM_AnchorState) ? P[i].PM_AnchorState : P[j].PM_AnchorState;
+        ml_pm_note_split_inherited(1);
+#endif
 #endif
         P[j].KernelRadius = pow(pow(P[j].KernelRadius,NUMDIMS)+pow(P[i].KernelRadius,NUMDIMS),1.0/NUMDIMS); // volume-conserving to leading order //
         gizmo_mark_kernel_radius_dirty_indices(&j, 1); /* survivor h changed: mark h-dirty across all caches */
@@ -1943,6 +2005,23 @@ int merge_particles_ij(int i, int j, double target_share)
 #endif
 #ifdef PMGRID
     if(!i_rates_already_applied) {P[j].GravPM = P[j].GravPM * wt_j + P[i].GravPM * wt_i;} // force-conserving (as GravAccel above) //
+#ifdef ML_NEURAL_POTENTIAL
+    P[j].GravPM_Anchor  = P[j].GravPM_Anchor * (float)wt_j + P[i].GravPM_Anchor * (float)wt_i;
+    P[j].GravPM_Jerk    = P[j].GravPM_Jerk   * (float)wt_j + P[i].GravPM_Jerk   * (float)wt_i;
+    P[j].PM_Disp_Anchor = P[j].PM_Disp_Anchor * wt_j + P[i].PM_Disp_Anchor * wt_i;
+#ifdef EVALPOTENTIAL
+    P[j].PM_Pot_Anchor  = P[j].PM_Pot_Anchor * (float)wt_j + P[i].PM_Pot_Anchor * (float)wt_i;
+    P[j].PM_Pot_Rate    = P[j].PM_Pot_Rate   * (float)wt_j + P[i].PM_Pot_Rate   * (float)wt_i;
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    for(int q = 0; q < 6; q++) {
+        P[j].tidal_PM_Anchor[q] = P[j].tidal_PM_Anchor[q] * (float)wt_j + P[i].tidal_PM_Anchor[q] * (float)wt_i;
+        P[j].tidal_PM_Rate[q]   = P[j].tidal_PM_Rate[q]   * (float)wt_j + P[i].tidal_PM_Rate[q]   * (float)wt_i;
+    }
+#endif
+    P[j].PM_AnchorState = (P[i].PM_AnchorState < P[j].PM_AnchorState) ? P[i].PM_AnchorState : P[j].PM_AnchorState;
+    ml_pm_note_split_inherited(1);
+#endif
 #endif
 #ifdef GENERAL_RELATIVITY
     set_metric_coefficients(pos_new, &(CellP[j].gr)); /* the metric at the merged position */

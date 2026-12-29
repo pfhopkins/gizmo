@@ -911,6 +911,17 @@ struct particle_motion_in_arrays {
     KOKKOS_INLINE_FUNCTION decltype(particle_data::Pos)  &pos()  const {return pp[i].Pos;}
     KOKKOS_INLINE_FUNCTION decltype(particle_data::Vel)  &vel()  const {return pp[i].Vel;}
     KOKKOS_INLINE_FUNCTION decltype(particle_data::Mass) &mass() const {return pp[i].Mass;}
+    KOKKOS_INLINE_FUNCTION void add_pm_disp(const Vec3<double> &dpos) const {
+#if defined(ML_NEURAL_POTENTIAL) && defined(PMGRID)
+        if(pp[i].PM_AnchorState != 0u) {
+            pp[i].PM_Disp_Anchor[0] += dpos[0];
+            pp[i].PM_Disp_Anchor[1] += dpos[1];
+            pp[i].PM_Disp_Anchor[2] += dpos[2];
+        }
+#else
+        (void)dpos;
+#endif
+    }
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     KOKKOS_INLINE_FUNCTION decltype(gas_cell_data::ParticleVel) &mesh_vel() const {return cell[i].ParticleVel;}
 #endif
@@ -976,6 +987,7 @@ struct particle_motion_prediction {
     KOKKOS_INLINE_FUNCTION decltype(particle_data::Pos)  &pos()  {return pos_;}
     KOKKOS_INLINE_FUNCTION decltype(particle_data::Vel)  &vel()  {return vel_;}
     KOKKOS_INLINE_FUNCTION decltype(particle_data::Mass) &mass() {return mass_;}
+    KOKKOS_INLINE_FUNCTION void add_pm_disp(const Vec3<double> &) const {}
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     KOKKOS_INLINE_FUNCTION decltype(gas_cell_data::ParticleVel) &mesh_vel() {return mesh_vel_;}
 #endif
@@ -1030,7 +1042,7 @@ void advect_mesh_point_body(Motion &a, double dt)
         const double vt = v_t.norm();
         const double r_new = r + v_r * dt;
         Vec3<double> e_r_new = e_r, e_t_new = {};
-        if(r_new <= 0) {a.pos() += v * dt; return;}    /* carried through the axis in one step: the turn is undefined, so advance straight */
+        if(r_new <= 0) {const Vec3<double> d_step = v * dt; a.add_pm_disp(d_step); a.pos() += d_step; return;}    /* carried through the axis in one step: the turn is undefined, so advance straight */
         if(vt > 0)
         {
             /* The angle is the tangential distance over the radius the point ends up at, so the
@@ -1050,13 +1062,21 @@ void advect_mesh_point_body(Motion &a, double dt)
         a.mesh_vel() = v;
     }
     else {dp += v * dt;}                      // a point at the centre has no direction to turn
+    {
+        const Vec3<double> d_curv = (dp - dp_offset) - a.pos();
+        a.add_pm_disp(d_curv);
+    }
     a.pos() = dp - dp_offset;                 // back to the simulation frame
     return;
 #endif // ok done with cylindrical/spherical coordinates
 
 
     // ok anything else ('normal' coordinates), does down here
-    a.pos() += a.mesh_vel() * dt; // for standard grid velocities, this is trivial //
+    {
+        const Vec3<double> d_mfv = a.mesh_vel() * dt;
+        a.add_pm_disp(d_mfv);
+        a.pos() += d_mfv; // for standard grid velocities, this is trivial //
+    }
     return;
 }
 
@@ -1206,9 +1226,12 @@ void particle_position_step(Motion &a, double dt_drift, Vec3<double> &fewbody_ki
         /* The orbit integration reads the binary's stored state, so the centre-of-mass velocity does too. */
         Vec3<double> fewbody_drift_dx = {};
         const Vec3<double> COM_Vel = super_timestepped_sink_com_velocity(a.i, a.particles()); //center of mass velocity
-        a.pos() += COM_Vel * dt_drift; //center of mass drift
+        const Vec3<double> com_dx = COM_Vel * dt_drift;
+        a.add_pm_disp(com_dx);
+        a.pos() += com_dx; //center of mass drift
         odeint_super_timestep(a.i, dt_drift, fewbody_kick_dv, fewbody_drift_dx, Motion::fewbody_mode, a.particles()); // do_fewbody_drift
         a.fewbody_use_com_acceleration(); //Overwrite the acceleration with center of mass value
+        a.add_pm_disp(fewbody_drift_dx);
         a.pos() += fewbody_drift_dx; //Keplerian evolution
         a.vel() += fewbody_kick_dv; //move on binary.orbit
     }
@@ -1222,8 +1245,18 @@ void particle_position_step(Motion &a, double dt_drift, Vec3<double> &fewbody_ki
     if(a.stored().Type==0) {advect_mesh_point_body(a, dt_drift);}
     else
 #endif
-    {a.pos() += drift_straight_displacement(a.i, a.particles(), a.cell, dt_drift);}
+    {
+        const Vec3<double> d_str = drift_straight_displacement(a.i, a.particles(), a.cell, dt_drift);
+        a.add_pm_disp(d_str);
+        a.pos() += d_str;
+    }
 #endif // FREEZE_HYDRO clause
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(FREEZE_HYDRO)
+    {
+        const double dil_pm = timestep_dilation_factor(a.i, a.particles());
+        if(dil_pm < 1.) {a.add_pm_disp(a.stored().vel_of_nearest_special * (dt_drift * (1./dil_pm - 1.)));}
+    }
+#endif
     drift_position_finish(a.i, a.particles(), dt_drift, a.pos());   /* unused dimensions, dilation add-back */
 }
 

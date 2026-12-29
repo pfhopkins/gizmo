@@ -1973,6 +1973,9 @@ void pm_init_periodic(void);
 struct GpuPmMesh;
 int gpu_pm_region_extent(double xmin[2][3], double xmax[2][3]);
 int gpu_pm_check_bounds(int grnr, long *count, int *first);
+#if defined(PMGRID) && (!defined(BOX_PERIODIC) || defined(PM_PLACEHIGHRESREGION))
+int pm_nonperiodic_bounds_ok_for_ml(int grnr);
+#endif
 GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components);
 int gpu_pm_mesh_count(const GpuPmMesh *mesh);
 void gpu_pm_mesh_export(const GpuPmMesh *mesh, void *indices, size_t index_bytes, void *density,

@@ -1056,6 +1056,10 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         P[j].NumNgb=cbrt(All.DesNumNgb); // this gets cube rooted at the end of the density loop, so take cbrt here
 #ifdef PMGRID
         P[j].GravPM = {};
+#ifdef ML_NEURAL_POTENTIAL
+        P[j].PM_AnchorState = 0u;
+        P[j].PM_Disp_Anchor = {};
+#endif
 #endif
 #ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
         CellP[j].MaxKineticEnergyNgb = 0;
