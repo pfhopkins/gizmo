@@ -970,7 +970,8 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
         }
     }
 
-    /* Exact operator-specific net-force projection on scratch: ONLY single-mesh (!PM_PLACEHIGHRESREGION)! */
+    /* Exact operator-specific net-force projection on scratch: ONLY single-mesh (!PM_PLACEHIGHRESREGION)!
+     * Compute projected values in double and re-check finite float representation collectively before commit! */
 #ifndef PM_PLACEHIGHRESREGION
     {
         double glob_fnet[4] = {0.0, 0.0, 0.0, 0.0};
@@ -979,19 +980,33 @@ static bool pm_evaluate_all(bool write_to_P, bool use_neural, const std::vector<
             const double c0 = glob_fnet[0] / glob_fnet[3];
             const double c1 = glob_fnet[1] / glob_fnet[3];
             const double c2 = glob_fnet[2] / glob_fnet[3];
-            if(n_p > 0 && use_gpu) {
+            long long loc_proj_bad = (!std::isfinite(c0) || !std::isfinite(c1) || !std::isfinite(c2)) ? 1 : 0;
+            if(loc_proj_bad == 0 && n_p > 0 && use_gpu) {
                 const Kokkos::DefaultExecutionSpace ex{};
                 PmPredRec *d_pr = g_pm.d_pred;
-                Kokkos::parallel_for("ml_pm_proj_buf", Kokkos::RangePolicy<>(ex, 0, n_p),
-                    KOKKOS_LAMBDA(const int i) {
-                        d_pr[i].a[0] -= (float)c0; d_pr[i].a[1] -= (float)c1; d_pr[i].a[2] -= (float)c2;
-                    });
+                long long nb = 0;
+                Kokkos::parallel_reduce("ml_pm_proj_buf", Kokkos::RangePolicy<>(ex, 0, n_p),
+                    KOKKOS_LAMBDA(const int i, long long &rbad) {
+                        const float p0 = (float)((double)d_pr[i].a[0] - c0);
+                        const float p1 = (float)((double)d_pr[i].a[1] - c1);
+                        const float p2 = (float)((double)d_pr[i].a[2] - c2);
+                        if(!isfinite(p0) || !isfinite(p1) || !isfinite(p2)) {rbad++; return;}
+                        d_pr[i].a[0] = p0; d_pr[i].a[1] = p1; d_pr[i].a[2] = p2;
+                    }, Kokkos::Sum<long long>(nb));
                 ex.fence("ml_pm_proj_done");
-            } else if(n_p > 0) {
+                loc_proj_bad = nb;
+            } else if(loc_proj_bad == 0 && n_p > 0) {
                 for(int i = 0; i < n_p; i++) {
-                    g_pm.h_pred[(size_t)i].a[0] -= (float)c0; g_pm.h_pred[(size_t)i].a[1] -= (float)c1; g_pm.h_pred[(size_t)i].a[2] -= (float)c2;
+                    const float p0 = (float)((double)g_pm.h_pred[(size_t)i].a[0] - c0);
+                    const float p1 = (float)((double)g_pm.h_pred[(size_t)i].a[1] - c1);
+                    const float p2 = (float)((double)g_pm.h_pred[(size_t)i].a[2] - c2);
+                    if(!std::isfinite(p0) || !std::isfinite(p1) || !std::isfinite(p2)) {loc_proj_bad++; continue;}
+                    g_pm.h_pred[(size_t)i].a[0] = p0; g_pm.h_pred[(size_t)i].a[1] = p1; g_pm.h_pred[(size_t)i].a[2] = p2;
                 }
             }
+            long long glob_proj_bad = 0;
+            MPI_Allreduce(&loc_proj_bad, &glob_proj_bad, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            if(glob_proj_bad > 0) {return false;}
         }
     }
 #endif

@@ -2,7 +2,7 @@
  * GIZMO-ML Stage 4B-PM: Schema-Complete Audited Long-Range PM Predictor
  * (`src/ml/ml_pm_predictor.h`)
  *
- * Implements Stage 4B-PM Rev 13 (0 P0 across Claude + Codex critiques):
+ * Audited long-range PM predictor for GIZMO (`#ifdef PMGRID`):
  *   - Hooked at src/gravity/longrange.cc:129 (covers periodic, non-periodic,
  *     PM_PLACEHIGHRESREGION, EVALPOTENTIAL, COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)
  *   - Exact cumulative unwrapped displacement PM_Disp_Anchor[3] via Motion adapter
