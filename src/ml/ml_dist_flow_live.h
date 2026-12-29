@@ -135,6 +135,7 @@ struct DlCtx {
     bool      win_open           = false;
     bool      win_armed          = false;
     bool      win_used_ml        = false;
+    bool      just_closed_win    = false;
     int       win_jmp            = 0;
     int       win_b_cut          = 0;
     int64_t   win_ti_beg         = 0;
@@ -239,6 +240,61 @@ static void dl_eval_mlp(const double *p, const double xin[ML_DL_KIN_IN], double 
     }
 }
 
+KOKKOS_INLINE_FUNCTION
+static void dl_featurize(const double v[3], const double a[3], double h_len, double cs0, double divv0,
+                         int is_gas, double gk_w, double dt_phys, double v_sc, double r_sc, double jmp_f,
+                         double e1[3], double e2[3], double e3[3], double feat[ML_DL_KIN_IN])
+{
+    dl_build_orthonormal_frame(v, a, e1, e2, e3);
+    const double vn = sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    const double an = sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+    const double a_par  = a[0]*e1[0] + a[1]*e1[1] + a[2]*e1[2];
+    const double a_perp = a[0]*e2[0] + a[1]*e2[1] + a[2]*e2[2];
+    const double hr = (h_len / r_sc > 1.0e-6) ? (h_len / r_sc) : 1.0e-6;
+    feat[0] = tanh(vn / v_sc);
+    feat[1] = tanh(an * gk_w / v_sc);
+    feat[2] = tanh(a_par * gk_w / v_sc);
+    feat[3] = tanh(a_perp * gk_w / v_sc);
+    feat[4] = tanh(0.25 * log(2.0 * jmp_f + 1.0));
+    feat[5] = tanh(0.25 * log(hr));
+    feat[6] = is_gas ? 1.0 : -1.0;
+    feat[7] = tanh(cs0 / v_sc);
+    feat[8] = tanh(divv0 * dt_phys);
+    feat[9] = jmp_f;
+}
+
+static constexpr int ML_DL_HIST_BINS = 64;
+static constexpr double ML_DL_HIST_LOG_MIN = -13.815510557964274; /* log(1e-6) */
+static constexpr double ML_DL_HIST_LOG_MAX =   2.302585092994046; /* log(10.0) */
+
+static inline void dl_hist_add(int h[ML_DL_HIST_BINS], double val)
+{
+    if(!std::isfinite(val)) {h[ML_DL_HIST_BINS - 1]++; return;}
+    if(val <= 1.0e-6) {h[0]++; return;}
+    if(val >= 10.0)   {h[ML_DL_HIST_BINS - 1]++; return;}
+    const double t = (log(val) - ML_DL_HIST_LOG_MIN) / (ML_DL_HIST_LOG_MAX - ML_DL_HIST_LOG_MIN);
+    int b = (int)floor(t * (double)(ML_DL_HIST_BINS - 1));
+    if(b < 0) {b = 0;} else if(b >= ML_DL_HIST_BINS) {b = ML_DL_HIST_BINS - 1;}
+    h[b]++;
+}
+
+static inline double dl_hist_quantile(const int h[ML_DL_HIST_BINS], double q)
+{
+    long long tot = 0;
+    for(int b = 0; b < ML_DL_HIST_BINS; b++) {tot += h[b];}
+    if(tot <= 0) {return 1.0;}
+    const long long target = std::max<long long>(1, (long long)ceil(q * (double)tot));
+    long long acc = 0;
+    for(int b = 0; b < ML_DL_HIST_BINS; b++) {
+        acc += h[b];
+        if(acc >= target) {
+            const double lf = ML_DL_HIST_LOG_MIN + ((double)(b + 1) / (double)ML_DL_HIST_BINS) * (ML_DL_HIST_LOG_MAX - ML_DL_HIST_LOG_MIN);
+            return exp(lf);
+        }
+    }
+    return 10.0;
+}
+
 static inline double dl_quantile(std::vector<double> &v, double q)
 {
     if(v.empty()) {return 1.0;}
@@ -295,6 +351,22 @@ static inline void dl_init_if_needed(void)
 static inline bool ml_dist_live_is_window_open(void)
 {
     return g_dl_ctx.win_open;
+}
+
+static inline bool ml_dist_live_just_closed(void)
+{
+    return g_dl_ctx.just_closed_win;
+}
+
+static inline bool ml_dist_live_has_active_shadow(void)
+{
+    return g_dl_ctx.shadow.active;
+}
+
+static inline bool ml_dist_live_wants_vote(void)
+{
+    return (g_dl_ctx.win_open || g_dl_ctx.just_closed_win || g_dl_ctx.cur_jmp >= 1 ||
+            g_dl_ctx.shadow.active || g_dl_ctx.stat_shadow_audits < 2);
 }
 
 static inline int ml_dist_live_maybe_promote_bin(int i, int native_bin)
@@ -384,18 +456,19 @@ static inline bool dl_ensure_mem_pods(size_t n_mem)
  * Returns true if a LIVE Stage 3B-v1 window was opened & voted YES at t_0. */
 static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_bins, int n_act)
 {
-    if(ss_mode != 1 || All.NumCurrentTiStep <= 0 || g_dl_ctx.win_open || !native_bins) {return false;}
+    g_dl_ctx.just_closed_win = false;
+    if(ss_mode != 1 || All.NumCurrentTiStep <= 0 || g_dl_ctx.win_open) {return false;}
     const auto t0_clk = std::chrono::steady_clock::now();
     dl_init_if_needed();
 
-    int bad_l = (n_act < 0) ? 1 : 0, bad_a = 0;
+    int bad_l = (n_act < 0 || (n_act > 0 && !native_bins)) ? 1 : 0, bad_a = 0;
     MPI_Allreduce(&bad_l, &bad_a, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
     if(bad_a) {return false;}
 
     /* Compute EXACT post-Pass-1 global timebin histogram (inactive TimeBinCount + active native_bins) */
     long long loc_tb[TIMEBINS] = {0}, glob_tb[TIMEBINS] = {0};
     for(int b = All.HighestActiveTimeBin + 1; b < TIMEBINS; b++) {loc_tb[b] = (long long)TimeBinCount[b];}
-    const int n_act_eff = std::min(n_act, (int)ActiveParticleList.size());
+    const int n_act_eff = (native_bins && n_act > 0) ? std::min(n_act, (int)ActiveParticleList.size()) : 0;
     for(int k = 0; k < n_act_eff; k++) {
         const int b = native_bins[k];
         if(b > 0 && b < TIMEBINS) {loc_tb[b]++;}
@@ -448,7 +521,6 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
     }
 #endif
     int chosen_jmp = 0, b_cut = -1;
-    long long glob_om = 0;
     const bool was_climb_probe = (!want_live && g_dl_ctx.cur_jmp >= 1 && target_jmp > g_dl_ctx.cur_jmp);
     const int jmp_lo = want_live ? 1 : target_jmp;
     for(int j = target_jmp; j >= jmp_lo; j--) {
@@ -465,7 +537,6 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
         if(want_live && !g_dl_ctx.jmps[j - 1].certified) {continue;}
         chosen_jmp = j;
         b_cut      = bc;
-        glob_om    = nom;
         break;
     }
     /* If a climb probe for cur_jmp+1 isn't aligned on this tick, fall back to LIVE cur_jmp so we don't waste the tick! */
@@ -484,7 +555,6 @@ static inline bool ml_dist_live_prepare_and_vote(int ss_mode, const int *native_
             if(nom < 1LL || !g_dl_ctx.jmps[j - 1].certified) {continue;}
             chosen_jmp = j;
             b_cut      = bc;
-            glob_om    = nom;
             break;
         }
     }
@@ -735,22 +805,9 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                         const double h_len = (hk > 1.0e-12) ? hk : 1.0e-12;
                         const double cs0 = (kp[i].Type == 0 && i < n_g) ? (double)kc[i].effective_soundspeed() : 0.0;
                         const double divv0 = (kp[i].Type == 0 && i < n_g) ? (double)kp[i].Particle_DivVel : 0.0;
-                        dl_build_orthonormal_frame(v0, a0, e1, e2, e3);
-                        const double vn = sqrt(v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2]);
-                        const double an = sqrt(a0[0]*a0[0] + a0[1]*a0[1] + a0[2]*a0[2]);
-                        const double a_par = a0[0]*e1[0] + a0[1]*e1[1] + a0[2]*e1[2];
-                        const double a_perp = a0[0]*e2[0] + a0[1]*e2[1] + a0[2]*e2[2];
                         double xin[ML_DL_KIN_IN];
-                        xin[0] = tanh(vn / v_sc);
-                        xin[1] = tanh(an * gk_w / v_sc);
-                        xin[2] = tanh(a_par * gk_w / v_sc);
-                        xin[3] = tanh(a_perp * gk_w / v_sc);
-                        xin[4] = tanh(0.25 * log(2.0 * jmp_f + 1.0));
-                        xin[5] = tanh(0.25 * log((h_len / r_sc > 1.0e-6) ? (h_len / r_sc) : 1.0e-6));
-                        xin[6] = (kp[i].Type == 0) ? 1.0 : -1.0;
-                        xin[7] = tanh(cs0 / v_sc);
-                        xin[8] = tanh(divv0 * dt_p);
-                        xin[9] = jmp_f;
+                        dl_featurize(v0, a0, h_len, cs0, divv0, (kp[i].Type == 0) ? 1 : 0,
+                                     gk_w, dt_p, v_sc, r_sc, jmp_f, e1, e2, e3, xin);
                         double pr[ML_DL_KIN_OUT];
                         dl_eval_mlp(dpar, xin, pr);
                         double dx_loc[3], dv_loc[3];
@@ -802,18 +859,9 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                     const double h_len = (hk > 1.0e-12) ? hk : 1.0e-12;
                     const double cs0 = (P[i].Type == 0 && i < N_gas) ? (double)CellP[i].effective_soundspeed() : 0.0;
                     const double divv0 = (P[i].Type == 0 && i < N_gas) ? (double)P[i].Particle_DivVel : 0.0;
-                    dl_build_orthonormal_frame(v0, a0, e1, e2, e3);
-                    const double vn = sqrt(v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2]);
-                    const double an = sqrt(a0[0]*a0[0] + a0[1]*a0[1] + a0[2]*a0[2]);
-                    const double a_par = a0[0]*e1[0] + a0[1]*e1[1] + a0[2]*e1[2];
-                    const double a_perp = a0[0]*e2[0] + a0[1]*e2[1] + a0[2]*e2[2];
                     double xin[ML_DL_KIN_IN];
-                    xin[0] = tanh(vn / v_sc); xin[1] = tanh(an * gk_w / v_sc);
-                    xin[2] = tanh(a_par * gk_w / v_sc); xin[3] = tanh(a_perp * gk_w / v_sc);
-                    xin[4] = tanh(0.25 * log(2.0 * jmp_f + 1.0));
-                    xin[5] = tanh(0.25 * log(std::max(1.0e-6, h_len / r_sc)));
-                    xin[6] = (P[i].Type == 0) ? 1.0 : -1.0;
-                    xin[7] = tanh(cs0 / v_sc); xin[8] = tanh(divv0 * dt_p); xin[9] = jmp_f;
+                    dl_featurize(v0, a0, h_len, cs0, divv0, (P[i].Type == 0) ? 1 : 0,
+                                 gk_w, dt_p, v_sc, r_sc, jmp_f, e1, e2, e3, xin);
                     double pr[ML_DL_KIN_OUT];
                     dl_eval_mlp(h_par.data(), xin, pr);
                     double dx_loc[3], dv_loc[3];
@@ -911,18 +959,19 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                     const double tb_int = (double)All.Timebase_interval;
                     const double cf_hub = (All.ComovingIntegrationOn != 0 && All.cf_hubble_a > 0.0) ? (double)All.cf_hubble_a : 1.0;
                     const double gk_per_dt = (sh.dt_phys > 0.0) ? (sh.gk_w / sh.dt_phys) : 1.0;
+                    const int rand_off = (stride > 1) ? (int)((uint64_t)(ti_now ^ ((int64_t)ThisTask * 2654435761LL)) % (uint64_t)stride) : 0;
                     int n_sel = 0;
                     Kokkos::parallel_scan("ml_dl_sh_scan", Kokkos::RangePolicy<>(ex, 0, n_act),
                         KOKKOS_LAMBDA(const int k, int &upd, const bool final_pass) {
                             const int i = da[k];
-                            const int ok = (i >= 0 && i < n_p && ((double)kp[i].Mass > 0.0) && (int)kp[i].TimeBin < bc) ? 1 : 0;
-                            if(final_pass && ok && (upd % stride) == 0) {
-                                const int pos = upd / stride;
+                            volatile int ok = (i >= 0 && i < n_p && ((double)kp[i].Mass > 0.0) && (int)kp[i].TimeBin < bc) ? 1 : 0;
+                            if(final_pass && ok != 0 && ((upd + rand_off) % stride) == 0) {
+                                const int pos = (upd + rand_off) / stride;
                                 if(pos < ML_DL_SAMPLE_CAP) {d_pick[pos] = i;}
                             }
                             upd += ok;
                         }, n_sel);
-                    const int n_got = std::min(ML_DL_SAMPLE_CAP, (n_sel + stride - 1) / stride);
+                    const int n_got = std::min(ML_DL_SAMPLE_CAP, (n_sel + rand_off + stride - 1) / stride);
                     if(n_got > 0) {
                         Kokkos::parallel_for("ml_dl_sh_pack", Kokkos::RangePolicy<>(ex, 0, n_got),
                             KOKKOS_LAMBDA(const int q) {
@@ -979,21 +1028,9 @@ static inline void ml_dist_live_arm_drift_after_opening_kick(int ss_mode, bool p
                 rec.vh_kdk[d] = o.v0[d] + 0.5 * (sh.gk_w - o.gk_loc) * o.a0[d];
             }
             rec.h_len = o.h_len; rec.dt_loc = o.dt_loc; rec.u0 = o.u0;
-            dl_build_orthonormal_frame(rec.vh_kdk, rec.a0, rec.e1, rec.e2, rec.e3);
-            const double vn = sqrt(rec.vh_kdk[0]*rec.vh_kdk[0] + rec.vh_kdk[1]*rec.vh_kdk[1] + rec.vh_kdk[2]*rec.vh_kdk[2]);
-            const double an = sqrt(rec.a0[0]*rec.a0[0] + rec.a0[1]*rec.a0[1] + rec.a0[2]*rec.a0[2]);
-            const double a_par  = rec.a0[0]*rec.e1[0] + rec.a0[1]*rec.e1[1] + rec.a0[2]*rec.e1[2];
-            const double a_perp = rec.a0[0]*rec.e2[0] + rec.a0[1]*rec.e2[1] + rec.a0[2]*rec.e2[2];
-            rec.feat[0] = tanh(vn / sh.v_scale);
-            rec.feat[1] = tanh(an * sh.gk_w / sh.v_scale);
-            rec.feat[2] = tanh(a_par * sh.gk_w / sh.v_scale);
-            rec.feat[3] = tanh(a_perp * sh.gk_w / sh.v_scale);
-            rec.feat[4] = tanh(0.25 * log(2.0 * jmp_f + 1.0));
-            rec.feat[5] = tanh(0.25 * log(std::max(1.0e-6, rec.h_len / sh.r_scale)));
-            rec.feat[6] = (rec.ptype == 0) ? 1.0 : -1.0;
-            rec.feat[7] = tanh(o.cs0 / sh.v_scale);
-            rec.feat[8] = tanh(o.divv0 * sh.dt_phys);
-            rec.feat[9] = jmp_f;
+            dl_featurize(rec.vh_kdk, rec.a0, rec.h_len, o.cs0, o.divv0, (rec.ptype == 0) ? 1 : 0,
+                         sh.gk_w, sh.dt_phys, sh.v_scale, sh.r_scale, jmp_f,
+                         rec.e1, rec.e2, rec.e3, rec.feat);
             sh.samples.push_back(rec);
         }
     }
@@ -1062,9 +1099,10 @@ static inline void ml_dist_live_close_due_windows(int ss_mode)
         if(idx >= 0 && (size_t)idx < g_dl_ctx.is_member.size()) {g_dl_ctx.is_member[(size_t)idx] = 0u;}
     }
     g_dl_ctx.win_mem_idx.clear();
-    g_dl_ctx.win_open    = false;
-    g_dl_ctx.win_armed   = false;
-    g_dl_ctx.win_used_ml = false;
+    g_dl_ctx.win_open        = false;
+    g_dl_ctx.win_armed       = false;
+    g_dl_ctx.win_used_ml     = false;
+    g_dl_ctx.just_closed_win = true;
 
     g_dl_ctx.stat_live_wins++;
     g_dl_ctx.stat_live_promoted += g_dl_ctx.win_glob_omega;
@@ -1224,18 +1262,22 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
     }
     sh.samples.clear();
 
-    /* Collectively reduce p95 holdout accuracy across ranks (conservative max of per-rank p95s) */
+    /* Collectively merge rank-invariant global 64-bin log-spaced error histograms via MPI_SUM */
     int loc_n_b = (int)loc_ex_b.size(), glob_n_b = 0;
     MPI_Allreduce(&loc_n_b, &glob_n_b, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(glob_n_b >= 1) {
-        double loc_p95[4] = {
-            loc_ex_b.empty() ? 0.0 : dl_quantile(loc_ex_b, 0.95),
-            loc_ev_b.empty() ? 0.0 : dl_quantile(loc_ev_b, 0.95),
-            loc_ex_m.empty() ? 0.0 : dl_quantile(loc_ex_m, 0.95),
-            loc_ev_m.empty() ? 0.0 : dl_quantile(loc_ev_m, 0.95)
+        int loc_h[4 * ML_DL_HIST_BINS] = {0}, glob_h[4 * ML_DL_HIST_BINS] = {0};
+        for(double v : loc_ex_b) {dl_hist_add(loc_h + 0 * ML_DL_HIST_BINS, v);}
+        for(double v : loc_ev_b) {dl_hist_add(loc_h + 1 * ML_DL_HIST_BINS, v);}
+        for(double v : loc_ex_m) {dl_hist_add(loc_h + 2 * ML_DL_HIST_BINS, v);}
+        for(double v : loc_ev_m) {dl_hist_add(loc_h + 3 * ML_DL_HIST_BINS, v);}
+        MPI_Allreduce(loc_h, glob_h, 4 * ML_DL_HIST_BINS, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        const double glob_p95[4] = {
+            dl_hist_quantile(glob_h + 0 * ML_DL_HIST_BINS, 0.95),
+            dl_hist_quantile(glob_h + 1 * ML_DL_HIST_BINS, 0.95),
+            dl_hist_quantile(glob_h + 2 * ML_DL_HIST_BINS, 0.95),
+            dl_hist_quantile(glob_h + 3 * ML_DL_HIST_BINS, 0.95)
         };
-        double glob_p95[4] = {0.0, 0.0, 0.0, 0.0};
-        MPI_Allreduce(loc_p95, glob_p95, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         int has_ml_l = (has_ml && !loc_ex_m.empty()) ? 1 : 0, has_ml_any = 0;
         MPI_Allreduce(&has_ml_l, &has_ml_any, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
 
@@ -1299,7 +1341,7 @@ static inline void ml_dist_live_before_closing_kick(int ss_mode, bool primary_wi
                     req.topology_epoch = topo_ep;
                     req.split_seed     = 0x3b1000ULL + (uint64_t)(s_idx * 100 + js.train_sub);
                     req.total_steps    = 128;
-                    req.quantum_steps  = 16;
+                    req.quantum_steps  = 4;
                     req.priority       = 1.5;
                     req.warm_start     = (js.train_sub > 0) ? 1 : 0;
                     req.local_only     = 0;
