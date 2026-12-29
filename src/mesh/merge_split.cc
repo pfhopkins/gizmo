@@ -120,27 +120,56 @@ static inline double merge_kinetic_dissipation_fraction(int i, int j)
 
 
 #ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
-#ifdef FIRE_BHS
-/*! Galaxy simulations with black holes: the maximum cell size is enforced only around a chosen center, or gas expanding into the vacuum outside the high-resolution
-    region is refined without limit. The center is the most massive black hole above some minimum mass (none: nothing is enforced). To use a different region, change
-    only the two values and the routine here (e.g. All.SpecialParticle_Position_ForRefinement holds the position of a 'special' particle, if those are used). */
+/* where the maximum cell size is enforced (MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION_CENTER): within MAX_RESOLUTION_REGION_RADIUS_IN_KPC of
+   0: every black hole above MAX_RESOLUTION_REGION_MIN_SINK_MASS_IN_SOLAR (the union of their spheres; none: nothing is enforced),
+   1: the black hole at the deepest gravitational potential, 2: the gas, type-1, star or sink particle at the deepest gravitational potential
+   (no black holes needed); both rank the potential each particle last had evaluated, so they follow a change of the deepest well with that lag.
+   Without the flag: 0 with FIRE_BHS, otherwise everywhere. A region keeps gas expanding into the vacuum outside a zoom-in from being refined
+   without limit. To use another region, change only the values and set_max_resolution_region below. */
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION_CENTER
+#define MAX_RESOLUTION_REGION_MODE (MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION_CENTER)
+#elif defined(FIRE_BHS)
+#define MAX_RESOLUTION_REGION_MODE (0)
+#else
+#define MAX_RESOLUTION_REGION_MODE (-1)
+#endif
+#if (MAX_RESOLUTION_REGION_MODE >= 0)
 #define MAX_RESOLUTION_REGION_RADIUS_IN_KPC (100.)          /* physical */
 #define MAX_RESOLUTION_REGION_MIN_SINK_MASS_IN_SOLAR (1.e5)
-static int MaxResolutionRegion_IsSet = 0;
-static Vec3<double> MaxResolutionRegion_Center;
-static void set_max_resolution_region(void) /* called by all tasks at the start of each merge/split pass */
+static std::vector<double> MaxResolutionRegion_Centers; /* 3 coordinates per centre, the same on every task */
+/* called by all tasks at the start of each merge/split pass, inside the domain decomposition (itself a pass over every particle); positions are
+   predicted to the current time, since a particle not active on this step was last drifted at its own last step */
+static void set_max_resolution_region(void)
 {
-    struct {double mass; int task;} local = {MAX_RESOLUTION_REGION_MIN_SINK_MASS_IN_SOLAR / UNIT_MASS_IN_SOLAR, -1}, global;
-    double center[3] = {0,0,0};
+    std::vector<double> local;
+    auto push_predicted_position = [&local](int i) {
+        const double drift = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
+        for(int k = 0; k < 3; k++) {local.push_back((double)P[i].Pos[k] + drift * (double)P[i].Vel[k]);}
+    };
+#if (MAX_RESOLUTION_REGION_MODE == 0)
     for(int i = 0; i < NumPart; i++)
     {
-        if((P[i].Type != 5) || !(P[i].Mass > 0) || !(P[i].Sink_Mass > local.mass)) {continue;}
-        local.mass = P[i].Sink_Mass; local.task = ThisTask; for(int k = 0; k < 3; k++) {center[k] = P[i].Pos[k];}
+        if((P[i].Type == 5) && (P[i].Mass > 0) && (P[i].Sink_Mass > MAX_RESOLUTION_REGION_MIN_SINK_MASS_IN_SOLAR / UNIT_MASS_IN_SOLAR)) {push_predicted_position(i);}
     }
-    if(local.task < 0) {local.mass = -1; local.task = ThisTask;} /* none on this task */
-    MPI_Allreduce(&local, &global, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
-    MPI_Bcast(center, 3, MPI_DOUBLE, global.task, MPI_COMM_WORLD);
-    MaxResolutionRegion_IsSet = (global.mass > 0); MaxResolutionRegion_Center = {center[0], center[1], center[2]};
+#else
+    struct {double phi; int task;} best = {MAX_REAL_NUMBER, ThisTask}, global; int i_best = -1;
+    for(int i = 0; i < NumPart; i++)
+    {
+#if (MAX_RESOLUTION_REGION_MODE == 1)
+        if(P[i].Type != 5) {continue;}
+#else
+        if((P[i].Type == 2) || (P[i].Type == 3)) {continue;} /* the coarse particles of a zoom-in sit in deep potentials of their own far outside it */
+#endif
+        if((P[i].Mass > 0) && (P[i].Potential < best.phi)) {best.phi = P[i].Potential; i_best = i;}
+    }
+    MPI_Allreduce(&best, &global, 1, MPI_DOUBLE_INT, MPI_MINLOC, MPI_COMM_WORLD);
+    if((global.phi < MAX_REAL_NUMBER) && (ThisTask == global.task) && (i_best >= 0)) {push_predicted_position(i_best);}
+#endif
+    int n_local = (int)local.size(); std::vector<int> counts(NTask), offsets(NTask);
+    MPI_Allgather(&n_local, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int n_total = 0; for(int t = 0; t < NTask; t++) {offsets[t] = n_total; n_total += counts[t];}
+    MaxResolutionRegion_Centers.resize((size_t)n_total);
+    if(n_total > 0) {MPI_Allgatherv(local.data(), n_local, MPI_DOUBLE, MaxResolutionRegion_Centers.data(), counts.data(), offsets.data(), MPI_DOUBLE, MPI_COMM_WORLD);} /* n_total is the same on every task */
 }
 #endif
 
@@ -150,10 +179,15 @@ static int mass_exceeds_spatial_resolution_limit(int i, double mass, double tole
 {
     if((P[i].Type != 0) || !(CellP[i].Density > 0)) {return 0;}
     double dx_max = (MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) / All.cf_atime; // density is co-moving, so convert the physical size to co-moving
-#ifdef FIRE_BHS
-    if(!MaxResolutionRegion_IsSet) {return 0;}
-    Vec3<double> dp = {P[i].Pos[0] - MaxResolutionRegion_Center[0], P[i].Pos[1] - MaxResolutionRegion_Center[1], P[i].Pos[2] - MaxResolutionRegion_Center[2]}; nearest_xyz(dp);
-    double r = dp.norm() * All.cf_atime * UNIT_LENGTH_IN_KPC / MAX_RESOLUTION_REGION_RADIUS_IN_KPC;
+#if (MAX_RESOLUTION_REGION_MODE >= 0)
+    if(MaxResolutionRegion_Centers.empty()) {return 0;}
+    double r2_min = MAX_REAL_NUMBER; /* to the nearest centre */
+    for(size_t c = 0; c + 2 < MaxResolutionRegion_Centers.size(); c += 3)
+    {
+        Vec3<double> dp = {P[i].Pos[0] - MaxResolutionRegion_Centers[c], P[i].Pos[1] - MaxResolutionRegion_Centers[c+1], P[i].Pos[2] - MaxResolutionRegion_Centers[c+2]}; nearest_xyz(dp);
+        r2_min = DMIN(r2_min, dp.norm_sq());
+    }
+    double r = sqrt(r2_min) * All.cf_atime * UNIT_LENGTH_IN_KPC / MAX_RESOLUTION_REGION_RADIUS_IN_KPC;
     if(r > 1) {dx_max *= pow(r, 4);} // steep ramp, so the limit quickly becomes irrelevant outside of the region
 #endif
     return (mass >= tolerance * CellP[i].Density * pow(dx_max, NUMDIMS)) ? 1 : 0;
@@ -623,7 +657,7 @@ void merge_and_split_particles(void)
 #if MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_ACTIVE
     clip_zoom_escaped_gas();
 #endif
-#if defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) && defined(FIRE_BHS)
+#if defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) && (MAX_RESOLUTION_REGION_MODE >= 0)
     set_max_resolution_region();
 #endif
     struct flags_merg_split {
