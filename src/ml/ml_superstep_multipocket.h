@@ -3834,7 +3834,7 @@ static CfExtGravCert cf_certify_exterior_gravity_bound(const double xc[3], const
                         const double a_rel = sqrt(arx*arx + ary*ary + arz*arz);
                         const double dr_j  = v_rel * dt_w + 0.5 * a_rel * dt_w * dt_w;
                         const double r_min_j = r_j - dr_j;
-                        const double h_fs = (double)kp[j].ForceSoftening;
+                        const double h_fs = (double)ForceSoftening_KernelRadius_P(j, kp);
                         const double h_sj = (h_fs > 1.0e-6 * r_cut) ? h_fs : (1.0e-6 * r_cut);
                         if(r_min_j <= 1.25 * r_cut && (G_const * mj / r_cut_sq_eff) * dt_w > 0.005 * v_char) {
                             l_pen = 1;

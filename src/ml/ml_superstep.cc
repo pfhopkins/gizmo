@@ -530,6 +530,7 @@ struct MlSsLiveCtx
     uint64_t                 stat_pre_cool_misses = 0ULL;
     uint64_t                 stat_prim_rej[6] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL}; /* nocut, inact, bh2, bcut, cosmo, s41 */
     int                      carried_dp_active_global = 0;
+    int                      last_commit_need_tree_rebuild = 1;
     bool                     local_rearr_entered = false;
 
     /* Carried P[i].dp indices published when chord velocities replace P[i].Vel on window open
@@ -3593,11 +3594,33 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     }
 
     const bool use_proj = (c->open_props_projected != 0 && (int)c->open_props_local.size() == n_local);
+    const bool coll_modea_inc = (!was_modeb && !c->window_has_gas);
+    int need_tree_rb_loc = coll_modea_inc ? 0 : 1;
     for(int k = 0; k < n_local; k++) {
         const int i = dst_slots[(size_t)k];
+        const double old_pos[3] = {(double)P[i].Pos[0], (double)P[i].Pos[1], (double)P[i].Pos[2]};
+        const double old_vel[3] = {(double)P[i].Vel[0], (double)P[i].Vel[1], (double)P[i].Vel[2]};
+        const double new_pos[3] = {src[k].x1[0] + dx_rec[0], src[k].x1[1] + dx_rec[1], src[k].x1[2] + dx_rec[2]};
+        const double new_vel[3] = {
+            use_proj ? c->open_props_local[(size_t)k].v1[0] : (src[k].v1[0] + dv_rec[0]),
+            use_proj ? c->open_props_local[(size_t)k].v1[1] : (src[k].v1[1] + dv_rec[1]),
+            use_proj ? c->open_props_local[(size_t)k].v1[2] : (src[k].v1[2] + dv_rec[2])
+        };
+        if(coll_modea_inc) {
+            const double hi = std::max(1.0e-12, (double)ForceSoftening_KernelRadius(i));
+            const double dpx = new_pos[0] - old_pos[0];
+            const double dpy = new_pos[1] - old_pos[1];
+            const double dpz = new_pos[2] - old_pos[2];
+            const double derr = sqrt(dpx*dpx + dpy*dpy + dpz*dpz);
+            if(!std::isfinite(derr) || derr > 1.0e-4 * hi) {need_tree_rb_loc = 1;}
+            const double mi = (double)P[i].Mass;
+            for(int d = 0; d < 3; d++) {
+                P[i].dp[d] += mi * (new_vel[d] - old_vel[d]);
+            }
+        }
         for(int d = 0; d < 3; d++) {
-            P[i].Pos[d] = src[k].x1[d] + dx_rec[d];
-            P[i].Vel[d] = use_proj ? c->open_props_local[(size_t)k].v1[d] : (src[k].v1[d] + dv_rec[d]);
+            P[i].Pos[d] = new_pos[d];
+            P[i].Vel[d] = new_vel[d];
         }
         if(src[k].is_gas && P[i].Type == 0) {
             const double u_use = (k < (int)c->open_props_local.size()) ? c->open_props_local[(size_t)k].u1 : src[k].u1;
@@ -3656,6 +3679,12 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
         c->closing_idx_local.push_back(i);
         c->is_inflight[(size_t)i] = 0u;
     }
+    if(coll_modea_inc && n_local > 0 && need_tree_rb_loc == 0) {
+        ss_record_carried_dp_indices(dst_slots);
+        c->carried_dp_active_global = 1;
+        gizmo_motion_bound_raise(dst_slots.data(), n_local);
+    }
+    c->last_commit_need_tree_rebuild = need_tree_rb_loc;
     /* Stage 4.2B: commit pre-validated cross-cut metal ledger (live P[].Metallicity already holds net
      * harvested inventory from each collar pass; zero allocations and zero double-application!). */
     ss_mp_apply_staged_metal_ledger(c, staged_metal_idx, metal_prepared, /*is_commit=*/true);
@@ -11695,6 +11724,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             const double r_c = R_CUT, m_c = m_core, G_val = (double)All.G;
             const double c_kern = ss_grav_kernel_peak_ceiling();
             const int collar_i = has_continuous_gas_collar ? 1 : 0;
+            const int clean_gap_i = has_clean_gap ? 1 : 0;
+            const int *dab = d_act_bin_tmp;
             Kokkos::parallel_reduce("ml_ss_prim_far_gpu", Kokkos::RangePolicy<>(ex_p, 0, n_p),
                 KOKKOS_LAMBDA(const int i, double &min_d, double &tide, double &m_ex, double &a_ex,
                                            int &any_g, int &in_g, int &bad_s, int &bad_d, int &hbh_cnt) {
@@ -11707,7 +11738,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     NEAREST_XYZ(dx, dy, dz, -1);
                     const double r = sqrt(dx*dx + dy*dy + dz*dz);
                     if(r <= r_c) {
-                        if(kp[i].Type == 0 && mi > 0.0) {in_g = 1;}
+                        if(kp[i].Type == 0 && mi > 0.0 && (clean_gap_i != 0 || (dab != nullptr && dab[i] >= 0))) {in_g = 1;}
                         if(fabs(dil_i - 1.0) > 1.0e-12 || !isfinite(dil_i)) {bad_d = 1;}
                         if(kp[i].Type == 5 && mi >= 0.05 * m_c) {hbh_cnt++;}
                     } else {
@@ -13661,8 +13692,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 if(ml_ss_mp_coord::g_cf_open_count == cf_open_before &&
                    ml_ss_mp_coord::g_cf_open_count == 0 &&
                    !ml_ss_mp_coord::cf_has_any_active_calibration()) {
-                    const long long cf_bo_cap  = (g_ss_ctx.stat_windows == 0) ? 512LL : 64LL;
-                    const long long cf_bo_init = (All.TotNumPart > 5000000LL && g_ss_ctx.stat_windows == 0) ? 4LL : 2LL;
+                    const bool cf_has_hist = (g_ss_ctx.stat_windows > 0 || ml_ss_mp_coord::g_cf_stat_windows > 0);
+                    const bool cf_gpu_fast = ml_ss_mp_coord::cf_gpu_disc_can_run_local();
+                    const long long cf_bo_cap  = cf_has_hist ? 16LL : (cf_gpu_fast ? 64LL : 512LL);
+                    const long long cf_bo_init = (All.TotNumPart > 5000000LL && !cf_has_hist) ? 4LL : 2LL;
                     g_ss_ctx.cf_backoff_interval = (g_ss_ctx.cf_backoff_interval <= 0LL)
                                                  ? cf_bo_init : std::min(cf_bo_cap, g_ss_ctx.cf_backoff_interval * 2LL);
                     g_ss_ctx.cf_backoff_until_step = (long long)All.NumCurrentTiStep + g_ss_ctx.cf_backoff_interval;
@@ -13688,8 +13721,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             uint64_t sig = 0ULL;
             ss_eval_global_hierarchy_hint(lo_b, hi_b, n_deep, est_skip, sig);
             g_ss_ctx.backoff_sig      = sig;
-            const long long bo_cap    = (g_ss_ctx.stat_windows == 0) ? 512LL : 64LL;
-            const long long bo_init   = (All.TotNumPart > 5000000LL && g_ss_ctx.stat_windows == 0) ? 4LL : 2LL;
+            const bool any_win_hist   = (g_ss_ctx.stat_windows > 0 || ml_ss_mp_coord::g_cf_stat_windows > 0);
+            const long long bo_cap    = any_win_hist ? 16LL : (ml_ss_mp_coord::cf_gpu_disc_can_run_local() ? 64LL : 512LL);
+            const long long bo_init   = (All.TotNumPart > 5000000LL && !any_win_hist) ? 4LL : 2LL;
             g_ss_ctx.backoff_interval = (g_ss_ctx.backoff_interval <= 0LL)
                                       ? bo_init : std::min(bo_cap, g_ss_ctx.backoff_interval * 2LL);
             g_ss_ctx.backoff_until_step = (long long)All.NumCurrentTiStep + g_ss_ctx.backoff_interval;
@@ -15888,6 +15922,9 @@ void ml_superstep_close_due_windows(void)
         /* Infeasible negative cross-cut radiation credit: signal clean rollback before polling! */
         ml_deploy_signal_interrupt(ss_open_region_id(), ML_DEPLOY_INT_USER);
     }
+    const bool pre_was_modeb = (g_ss_ctx.window_is_modeb != 0);
+    const bool pre_was_gas   = (g_ss_ctx.window_has_gas != 0);
+    g_ss_ctx.last_commit_need_tree_rebuild = 1;
     uint64_t gint = 0ULL;
     const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
         MPI_COMM_WORLD, ss_open_region_id(), g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/true, &gint);
@@ -15898,11 +15935,18 @@ void ml_superstep_close_due_windows(void)
         return;
     }
     if(po == ML_DEPLOY_POLL_COMMITTED) {
-        mg_note_gas_slots_changed();
-        mg_free_kept_amg_hierarchy(1);
+        int rb_loc = (pre_was_modeb || pre_was_gas || g_ss_ctx.last_commit_need_tree_rebuild != 0) ? 1 : 0;
+        int rb_all = 0;
+        MPI_Allreduce(&rb_loc, &rb_all, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+        if(pre_was_gas) {
+            mg_note_gas_slots_changed();
+            mg_free_kept_amg_hierarchy(1);
+        }
 #ifndef SELFGRAVITY_OFF
-        TreeReconstructFlag = 1;
-        gpu_step_sidx_invalidate();
+        if(rb_all != 0) {
+            TreeReconstructFlag = 1;
+            gpu_step_sidx_invalidate();
+        }
 #endif
     }
 #endif

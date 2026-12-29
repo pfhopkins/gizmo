@@ -5071,11 +5071,14 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 6);
     const double raw_avail_ms  = check_budget ? (phase_warm ? ml_phase_p10_ms(phase_id) : ml_phase_p25_ms(phase_id)) : 1.0e30;
     const double half_avail_ms = check_budget ? (0.50 * raw_avail_ms) : 1.0e30;
-    const double phase_cap     = (phase_warm && phase_valid) ? std::max(ML_ENGINE_TARGET_QUANTUM_MS, g_phase_cap_ms[phase_id])
-                                                             : ML_ENGINE_TARGET_QUANTUM_MS;
-    const double q_budget_ms   = check_budget ? std::min(phase_cap, phase_warm ? (0.25 * raw_avail_ms) : half_avail_ms) : 1.0e30;
+    const bool lp_preempt = g_bg_stream.low_priority_active;
+    const double avail_frac = lp_preempt ? 0.50 : 0.25;
+    const double hard_frac  = lp_preempt ? 0.65 : 0.35;
+    const double phase_cap  = (phase_warm && phase_valid) ? std::max(ML_ENGINE_TARGET_QUANTUM_MS, g_phase_cap_ms[phase_id])
+                                                          : ML_ENGINE_TARGET_QUANTUM_MS;
+    const double q_budget_ms   = check_budget ? std::min(phase_cap, phase_warm ? (avail_frac * raw_avail_ms) : half_avail_ms) : 1.0e30;
     const double q_hard_cap    = std::max(ML_ENGINE_HARD_QUANTUM_CAP_MS, 1.50 * phase_cap);
-    const double q_hard_ms     = check_budget ? std::min(q_hard_cap, phase_warm ? (0.35 * raw_avail_ms) : half_avail_ms) : 1.0e30;
+    const double q_hard_ms     = check_budget ? std::min(q_hard_cap, phase_warm ? (hard_frac * raw_avail_ms) : half_avail_ms) : 1.0e30;
     const bool cold_phase_or_est = check_budget &&
         ((phase_valid && g_phase_dur_cnt[phase_id] < 4) ||
          g_stage_gpu_lat[ML_DAG_TRAIN_QUANTUM].count < 1);

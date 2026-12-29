@@ -2420,6 +2420,12 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     g_cool_ctx.live_cap_audit_mode = 0;
     g_cool_ctx.live_cap_ood_mode   = 0;
     if(!ml_op_cooling_wants_live_capture() || n_active <= 0) {return false;}
+    /* While initial training slot 0 is already queued/training, capture on coarse/large steps
+     * (n_active >= 4096) or every 16th tiny step instead of copying on every 16-cell sync point! */
+    if(!g_cool_ctx.published_sa && g_cool_ctx.async_slot[0].pending &&
+       n_active < 4096 && ((All.NumCurrentTiStep & 15) != 0)) {
+        return false;
+    }
     const bool is_audit = (g_cool_ctx.published_sa != 0) && ((All.NumCurrentTiStep % 12) == 0);
     const bool is_ood_enrich = (g_cool_ctx.published_sa != 0) && !is_audit;
     g_cool_ctx.live_cap_audit_mode = is_audit ? 1 : 0;
