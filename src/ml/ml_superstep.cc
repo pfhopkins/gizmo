@@ -11015,6 +11015,17 @@ static bool ss_prepare_recovery_anchor_traj_collective(void)
 }
 #endif
 
+static void ss_clear_prim_dev_act_bin(int *db, const int *di, int n, int np_lim)
+{
+    if(!db || !di || n <= 0) {return;}
+    const Kokkos::DefaultExecutionSpace ex_c{};
+    Kokkos::parallel_for("ml_ss_prim_ab_clr", Kokkos::RangePolicy<>(ex_c, 0, n),
+        KOKKOS_LAMBDA(const int k) {
+            const int idx = di[k];
+            if(idx >= 0 && idx < np_lim) {db[idx] = -1;}
+        });
+}
+
 void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 {
 #ifdef GIZMO_ML_STANDALONE_TEST
@@ -11542,17 +11553,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
         struct PrimDevAbClearGuard {
             int *db; const int *di; int n; int np_lim;
-            ~PrimDevAbClearGuard() {
-                if(db && di && n > 0) {
-                    const Kokkos::DefaultExecutionSpace ex_c{};
-                    int *b = db; const int *idx_a = di; const int lim = np_lim;
-                    Kokkos::parallel_for("ml_ss_prim_ab_clr", Kokkos::RangePolicy<>(ex_c, 0, n),
-                        KOKKOS_LAMBDA(const int k) {
-                            const int idx = idx_a[k];
-                            if(idx >= 0 && idx < lim) {b[idx] = -1;}
-                        });
-                }
-            }
+            ~PrimDevAbClearGuard() {ss_clear_prim_dev_act_bin(db, di, n, np_lim);}
         } prim_ab_guard{d_act_bin_tmp, g_ss_ctx.d_prim_act_idx, n_act_scat, (int)g_ss_ctx.d_prim_act_bin_cap};
 
         double loc_mom[10] = {0.0}, glob_mom[10] = {0.0};

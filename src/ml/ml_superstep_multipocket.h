@@ -5621,8 +5621,8 @@ static void cf_discover_and_step_pockets(int mode, const int *act_bin_by_p, int 
             seed_x[1] + glob_m[2] / glob_m[0],
             seed_x[2] + glob_m[3] / glob_m[0]
         };
-        const double v_c0_code[3] = {v_com_pre[0], v_com_pre[1], v_com_pre[2]};
-        const double g_c0_code[3] = {glob_m[10] / glob_m[0], glob_m[11] / glob_m[0], glob_m[12] / glob_m[0]};
+        double v_c0_code[3] = {v_com_pre[0], v_com_pre[1], v_com_pre[2]};
+        double g_c0_code[3] = {glob_m[10] / glob_m[0], glob_m[11] / glob_m[0], glob_m[12] / glob_m[0]};
         for(int d = 0; d < 3; d++) {
             pm.x_com[d] = x_c0_code[d];
             pm.v_com[d] = v_c0_code[d];
