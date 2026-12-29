@@ -367,9 +367,8 @@ static size_t kick_send_host_cap = 0;
 static long kick_children_generation = -1;
 static unsigned int kick_claim_epoch = 0;
 static ForceKickClaims *kick_claims_host = nullptr;
-static constexpr int kRemoteTreeFusedLimit = 2048;
+static constexpr int kRemoteTreeFusedLimit = 256;
 static constexpr int kDirectSendPinLimit = 2048;
-static constexpr int kModeBInlineLimit = 2048;
 static constexpr int kRemoteTreeReceiptMinLimit = 16384;
 static constexpr int kRemoteTreeReceiptMaxLimit = 262144;
 static char *remote_tree_input_pin = nullptr;
@@ -570,7 +569,7 @@ static void force_kick_copy_receipt(const Kokkos::DefaultExecutionSpace &exec,
 
 using FusedReceiptTeamPolicy = Kokkos::TeamPolicy<Kokkos::LaunchBounds<128, 1>>;
 static constexpr int kFusedReceiptTeamSize = 128;
-static constexpr int kFusedLocalKickMaxActive = 512;
+static constexpr int kFusedLocalKickMaxActive = 128;
 static constexpr int kFusedLocalHmaxMaxActive = 256;
 
 KOKKOS_INLINE_FUNCTION static ForceKickClaims
@@ -641,7 +640,7 @@ static ForceKickModeB force_kick_modeb_prepare(int n, bool drift, bool zero_coun
 {
     if(!mode_b_host_tree_has_pinned_nodes() || n == 0) {return {};}
     try {
-        if(allow_inline && mirror && n <= kModeBInlineLimit) {
+        if(allow_inline && mirror) {
             int inline_num = 0;
             ModeBHostNode *const inline_nodes = gpu_force_modeb_inline_nodes_if_ready(*mirror, base, inline_num);
             if(inline_nodes) {
