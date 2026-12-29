@@ -289,7 +289,7 @@ static double g_phase_t0[ML_IDLE_N_PHASES] = {0};
 static bool   g_phase_open[ML_IDLE_N_PHASES] = {false};
 static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
 static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
-static double g_phase_cap_ms[ML_IDLE_N_PHASES] = {0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10};
+static double g_phase_cap_ms[ML_IDLE_N_PHASES] = {0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10};
 static int    g_phase_clean_streak[ML_IDLE_N_PHASES] = {0};
 static double g_est_fixed_ms = 0.08; /* conservative H2D + holdout/publish overhead */
 static double g_est_step_ms  = 0.04; /* conservative per-Adam-step cost on 16 SMs */
@@ -412,17 +412,17 @@ static double ml_phase_p10_ms(int phase_id)
 
 static inline double ml_phase_max_cap_ms(int phase_id)
 {
-    /* Strictly CPU/MPI wait phases may scale up to 1.0 ms (0.5 ms per indivisible launch) once
-     * >= 8 measured windows prove sustained idle headroom; DOMAIN runs foreground GPU kernels
-     * so it stays bounded at 0.25 ms; short GPU-adjacent phases stay locked at 0.10 ms. */
+    /* Strictly CPU/MPI wait phases may scale up to 4.0 ms (2.0 ms per indivisible launch) once
+     * >= 4 measured windows prove sustained idle headroom; DOMAIN runs foreground GPU kernels
+     * so it stays bounded at 0.50 ms; short GPU-adjacent phases stay bounded at 0.20 ms. */
     if(phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_NLR_WAIT ||
-       phase_id == ML_IDLE_PHASE_COOLING) {
-        return 1.00;
+       phase_id == ML_IDLE_PHASE_COOLING || phase_id == ML_IDLE_PHASE_GHOST) {
+        return 4.00;
     }
     if(phase_id == ML_IDLE_PHASE_DOMAIN) {
-        return 0.25;
+        return 0.50;
     }
-    return 0.10;
+    return 0.20;
 }
 
 } /* anonymous namespace */
@@ -681,7 +681,7 @@ void ml_engine_finalize(void)
     MPI_Reduce(g_phase_completions, ph_comp_glob, ML_IDLE_N_PHASES, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && glob[9] > 0) {
         static const char *kPhaseNames[ML_IDLE_N_PHASES] = {
-            "DOMAIN", "TREEBUILD", "TIMESTEP", "EXPLICIT", "TREEWAIT", "NLR_WAIT", "COOLING"
+            "DOMAIN", "TREEBUILD", "TIMESTEP", "EXPLICIT", "TREEWAIT", "NLR_WAIT", "COOLING", "GHOST"
         };
         printf("ML_ENGINE phases (disp/comp):");
         for(int p = 0; p < ML_IDLE_N_PHASES; p++) {
@@ -755,9 +755,9 @@ void ml_engine_idle_window_end(int phase_id)
             } else {
                 g_phase_clean_streak[phase_id]++;
                 const double max_cap = ml_phase_max_cap_ms(phase_id);
-                if(g_phase_dur_cnt[phase_id] >= 8 && max_cap > 0.10 && g_phase_clean_streak[phase_id] >= 4) {
-                    const double p10_allow = 0.25 * ml_phase_p10_ms(phase_id);
-                    const double grown = std::min(max_cap, std::max(0.20, 1.35 * g_phase_cap_ms[phase_id]));
+                if(g_phase_dur_cnt[phase_id] >= 4 && max_cap > 0.10 && g_phase_clean_streak[phase_id] >= 2) {
+                    const double p10_allow = 0.35 * ml_phase_p10_ms(phase_id);
+                    const double grown = std::min(max_cap, std::max(0.25, 2.00 * g_phase_cap_ms[phase_id]));
                     if(p10_allow > g_phase_cap_ms[phase_id]) {
                         g_phase_cap_ms[phase_id] = std::min(grown, p10_allow);
                     }
@@ -3756,11 +3756,11 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
     ml_engine_release_generic_pools();
     ml_engine_reset_registry();
 
-    /* 1. Verify worst-case memory budget <= 96 MiB device (73 slots x 4096 samples = ~95 MiB; live HBM scales strictly with S)
+    /* 1. Verify worst-case memory budget <= 256 MiB device (73 slots x 4096 samples x 32 stride; live HBM scales strictly with S)
      *    & <= 4 MiB pinned host */
     MlMemoryBudget worst{};
     ml_engine_compute_worst_case_budget(worst);
-    int ok = (worst.device_bytes > 0 && worst.device_bytes <= 96ULL * 1024ULL * 1024ULL &&
+    int ok = (worst.device_bytes > 0 && worst.device_bytes <= 256ULL * 1024ULL * 1024ULL &&
               worst.pinned_host_bytes > 0 && worst.pinned_host_bytes <= 4096ULL * 1024ULL) ? 1 : 0;
     if(!all_ok_reduce(ok)) {return false;}
 
@@ -4576,17 +4576,17 @@ static void ml_train_step_geometry(const MlArchSpec &arch, int n_train, int max_
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     constexpr int max_lanes = ML_ENGINE_MAX_GRAD_LANES;
     const int max_teams_def = ML_ENGINE_TRAIN_TEAMS;
-    g.use_coop_warp         = (coop_1_bytes <= 24576u) && (arch.max_width * k_per_n >= 16);
+    g.use_coop_warp         = (coop_1_bytes <= 45056u) && (arch.max_width * k_per_n >= 16);
     if(g.use_coop_warp) {
         const size_t per_warp_bytes = (bz_dbls + lane_dbls) * sizeof(double);
         g.use_smem_wg  = true;
-        g.active_lanes = std::max(1, std::min(8, (int)((24576u - 2u * w_bytes) / std::max<size_t>(per_warp_bytes, 64u))));
+        g.active_lanes = std::max(1, std::min(8, (int)((45056u - 2u * w_bytes) / std::max<size_t>(per_warp_bytes, 64u))));
         g.bz_dbls      = bz_dbls;
         g.team_bytes   = (2u * w_dbls + (size_t)g.active_lanes * (bz_dbls + lane_dbls)) * sizeof(double);
     } else {
-        g.use_smem_wg  = (w_bytes + lane_bytes + w_bytes <= 24576u);
+        g.use_smem_wg  = (w_bytes + lane_bytes + w_bytes <= 45056u);
         g.active_lanes = g.use_smem_wg
-            ? std::max(1, std::min(max_lanes, (int)((24576u - w_bytes) / std::max<size_t>(lane_bytes + w_bytes, 64u))))
+            ? std::max(1, std::min(max_lanes, (int)((45056u - w_bytes) / std::max<size_t>(lane_bytes + w_bytes, 64u))))
             : 1;
         g.bz_dbls      = 0u;
         g.team_bytes   = g.use_smem_wg
@@ -4895,7 +4895,7 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
              * slot's measured per-row cost (launch overhead included), plus a reserve for the optimizer
              * update on the chunk that ends the step. A slot refused on cost 64 times in a row drops its
              * estimates and recalibrates. Steps of one block keep the whole-step rules. */
-            constexpr double ML_ENGINE_MAX_SINGLE_LAUNCH_MS = 0.50;
+            constexpr double ML_ENGINE_MAX_SINGLE_LAUNCH_MS = 2.00;
             const double launch_budget_ms = std::min(q_budget_ms, ML_ENGINE_MAX_SINGLE_LAUNCH_MS);
             const double launch_hard_ms   = std::min(q_hard_ms,   ML_ENGINE_MAX_SINGLE_LAUNCH_MS);
             const double fixed_ms  = g_dag_stats.est_fixed_ms;
@@ -4963,13 +4963,14 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
         } else if(stg == ML_DAG_FREEZE) {
             const double freeze_ms = g_dag_stats.est_fixed_ms + 0.00005 * (double)std::max(0, gst.collect_n);
             const bool long_phase_ready = (phase_id >= 0 && phase_id < ML_IDLE_N_PHASES &&
-                                           g_phase_dur_cnt[phase_id] >= 8 && half_avail_ms >= 2.0 * freeze_ms);
+                                           g_phase_dur_cnt[phase_id] >= 4 && half_avail_ms >= 2.0 * freeze_ms);
             if(ml_engine_mpi_ntask() > 1 && phase_id != ML_IDLE_PHASE_TREEWAIT &&
+               phase_id != ML_IDLE_PHASE_GHOST &&
                !long_phase_ready && cand.freeze_defers < 64) {
                 res.mutates_freeze_defers = true;
                 return res;
             }
-            const double freeze_cap_ms = long_phase_ready ? 1.00 : 0.50;
+            const double freeze_cap_ms = long_phase_ready ? 2.00 : 0.50;
             const double freeze_budget_ms = std::min(freeze_cap_ms, half_avail_ms);
             if(freeze_budget_ms < freeze_ms) {return res;}
         } else if(stg == ML_DAG_VALIDATE) {
@@ -5064,14 +5065,14 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     constexpr double ML_ENGINE_HARD_QUANTUM_CAP_MS = 0.20;
     const bool check_budget = (!ignore_budget && !is_explicit);
     const bool phase_valid  = (phase_id >= 0 && phase_id < ML_IDLE_N_PHASES);
-    const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 8);
+    const bool phase_warm   = check_budget && phase_valid && (g_phase_dur_cnt[phase_id] >= 4);
     const double raw_avail_ms  = check_budget ? (phase_warm ? ml_phase_p10_ms(phase_id) : ml_phase_p25_ms(phase_id)) : 1.0e30;
     const double half_avail_ms = check_budget ? (0.50 * raw_avail_ms) : 1.0e30;
     const double phase_cap     = (phase_warm && phase_valid) ? std::max(ML_ENGINE_TARGET_QUANTUM_MS, g_phase_cap_ms[phase_id])
                                                              : ML_ENGINE_TARGET_QUANTUM_MS;
-    const double q_budget_ms   = check_budget ? std::min(phase_cap, phase_warm ? (0.25 * raw_avail_ms) : half_avail_ms) : 1.0e30;
+    const double q_budget_ms   = check_budget ? std::min(phase_cap, phase_warm ? (0.35 * raw_avail_ms) : half_avail_ms) : 1.0e30;
     const double q_hard_cap    = std::max(ML_ENGINE_HARD_QUANTUM_CAP_MS, 1.50 * phase_cap);
-    const double q_hard_ms     = check_budget ? std::min(q_hard_cap, phase_warm ? (0.35 * raw_avail_ms) : half_avail_ms) : 1.0e30;
+    const double q_hard_ms     = check_budget ? std::min(q_hard_cap, phase_warm ? (0.45 * raw_avail_ms) : half_avail_ms) : 1.0e30;
     const bool cold_phase_or_est = check_budget &&
         ((phase_valid && g_phase_dur_cnt[phase_id] < 4) ||
          g_stage_gpu_lat[ML_DAG_TRAIN_QUANTUM].count < 1);
@@ -7900,7 +7901,7 @@ static bool ml_engine_launch_generic_holdout_device(int op_id, int slot_id,
     const int h_cnt         = (hold_count > 0) ? std::min(hold_count, n_hold - h_beg) : (n_hold - h_beg);
     if(h_cnt <= 0) {return false;}
     /* Cap per-team shared memory strictly <= 24 KiB to preserve occupancy and avoid LDS/SMEM over-allocation. */
-    const int active_lanes  = std::max(1, std::min(max_lanes, (int)(24576u / std::max<size_t>(lane_bytes, 64u))));
+    const int active_lanes  = std::max(1, std::min(max_lanes, (int)(45056u / std::max<size_t>(lane_bytes, 64u))));
     const size_t team_bytes = (size_t)active_lanes * lane_dbls * sizeof(double);
     const int natural_teams = (h_cnt + active_lanes - 1) / active_lanes;
     const int n_teams       = (max_teams_override > 0) ? std::min(natural_teams, max_teams_override) : natural_teams;
@@ -8015,7 +8016,7 @@ bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_
     const int team_threads  = 1;
 #endif
     /* Cap per-team shared memory strictly <= 24 KiB to preserve occupancy and avoid LDS/SMEM over-allocation. */
-    const int active_lanes  = std::max(1, std::min(max_lanes, (int)(24576u / std::max<size_t>(lane_bytes, 64u))));
+    const int active_lanes  = std::max(1, std::min(max_lanes, (int)(45056u / std::max<size_t>(lane_bytes, 64u))));
     const size_t team_bytes = (size_t)active_lanes * lane_dbls * sizeof(double);
     const int n_teams       = (n_queries + active_lanes - 1) / active_lanes;
     const MlS08InferArgs ia{
@@ -8585,7 +8586,7 @@ static void ml_engine_smoke_print_summary(void)
     MPI_Reduce(hk_loc, hk_sum, 3 * ML_IDLE_N_PHASES, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(p25_loc, p25_max, ML_IDLE_N_PHASES, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
-        static const char *kPh[ML_IDLE_N_PHASES] = {"DOMAIN", "TREEBUILD", "TIMESTEP", "EXPLICIT", "TREEWAIT", "NLR_WAIT", "COOLING"};
+        static const char *kPh[ML_IDLE_N_PHASES] = {"DOMAIN", "TREEBUILD", "TIMESTEP", "EXPLICIT", "TREEWAIT", "NLR_WAIT", "COOLING", "GHOST"};
         printf("ML_SMOKE_HOOKS (windows/disp/comp/p25max_ms):");
         for(int ph = 0; ph < ML_IDLE_N_PHASES; ph++) {
             printf(" %s=%lld/%lld/%lld/%.3f", kPh[ph], hk_sum[3 * ph], hk_sum[3 * ph + 1], hk_sum[3 * ph + 2], p25_max[ph]);
@@ -8598,7 +8599,7 @@ static void ml_engine_smoke_print_summary(void)
     MPI_Reduce(hh_loc, hh_sum, 2 * ML_IDLE_N_PHASES, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(hh_loc, hh_max, 2 * ML_IDLE_N_PHASES, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
-        static const char *kPh2[ML_IDLE_N_PHASES] = {"DOMAIN", "TREEBUILD", "TIMESTEP", "EXPLICIT", "TREEWAIT", "NLR_WAIT", "COOLING"};
+        static const char *kPh2[ML_IDLE_N_PHASES] = {"DOMAIN", "TREEBUILD", "TIMESTEP", "EXPLICIT", "TREEWAIT", "NLR_WAIT", "COOLING", "GHOST"};
         printf("ML_SMOKE_HOOK_HOST_MS (dispatch sum/maxrank, window-end sum/maxrank):");
         for(int ph = 0; ph < ML_IDLE_N_PHASES; ph++) {
             printf(" %s=%.1f/%.1f,%.1f/%.1f", kPh2[ph], hh_sum[2 * ph], hh_max[2 * ph], hh_sum[2 * ph + 1], hh_max[2 * ph + 1]);

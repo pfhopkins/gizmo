@@ -38,6 +38,19 @@
 #include "../core/proto.h"
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_alltoallv_typed.h"
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_engine.h"
+struct MlGhostIdleScope {
+    MlGhostIdleScope() {
+        ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_GHOST);
+        ml_engine_idle_window_begin(ML_IDLE_PHASE_GHOST);
+    }
+    ~MlGhostIdleScope() { ml_engine_idle_window_end(ML_IDLE_PHASE_GHOST); }
+};
+#define ML_GHOST_IDLE_WAIT_SCOPE() MlGhostIdleScope _ml_ghost_idle_scope_
+#else
+#define ML_GHOST_IDLE_WAIT_SCOPE() ((void)0)
+#endif
 #include "gpu_neighbor_list.h" /* gpu_sidx_ghost_pool_cleanup */
 #include "sfc_tiles.h"           /* build_sfc_supply_pool, sfc_tile_t, tile_bvh_node_t */
 #include "neighbor_list.h"       /* NGB_SEARCH_ONEWAY, NGB_SEARCH_SYMMETRIC */
@@ -4490,7 +4503,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
             }
         }
         /* Complete the exchange and require an exact byte count before unpacking. */
-        if(n_req > 0) {MPI_Waitall(n_req, reqs, statuses);}
+        if(n_req > 0) {ML_GHOST_IDLE_WAIT_SCOPE(); MPI_Waitall(n_req, reqs, statuses);}
         bool peer_aborted = false;
         for(int p = 0, r = 0; p < n_peers && r < n_recv_req; p++) {
             const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
@@ -4633,7 +4646,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
                 s_off_b += (size_t)ns * rb;
             }
         }
-        if(n_req > 0) {MPI_Waitall(n_req, reqs, statuses);}
+        if(n_req > 0) {ML_GHOST_IDLE_WAIT_SCOPE(); MPI_Waitall(n_req, reqs, statuses);}
         bool peer_aborted = false;
         for(int r = 0; r < n_recv_req; r++) {
             int got_bytes = 0;
@@ -5063,7 +5076,7 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
             }
         }
     }
-    if(n_req > 0) {MPI_Waitall(n_req, reqs.data(), statuses.data());}
+    if(n_req > 0) {ML_GHOST_IDLE_WAIT_SCOPE(); MPI_Waitall(n_req, reqs.data(), statuses.data());}
 
     bool peer_aborted = false;
     for(int r = 0; r < n_recv_req; r++) {
@@ -5240,7 +5253,7 @@ int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *re
 
     MPI_Request *reqs     = g_stride_plan.reqs.data();
     MPI_Status  *statuses = g_stride_plan.statuses.data();
-    if(n_req > 0) {MPI_Waitall(n_req, reqs, statuses);}
+    if(n_req > 0) {ML_GHOST_IDLE_WAIT_SCOPE(); MPI_Waitall(n_req, reqs, statuses);}
     bool peer_aborted = false;
     const auto &roff = g_stride_plan.recv_peer_off[c_idx];
     for(size_t p = 0, r = 0; p + 1 < roff.size() && r < (size_t)n_recv_req; p++) {

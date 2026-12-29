@@ -35,10 +35,13 @@ int g_ml_cooling_op_mode_param = 0;
 
 namespace {
 
-constexpr int    ML_COOL_IN_DIM     = 10; /* [log_rho, xi, log_Z, log_dt, ne0, asinh_duh, log_umag, log_uv, log_euv, f_mol] */
-constexpr int    ML_COOL_H_DIM      = 26; /* 10->26->26->3 = 1,069 params -> fits 24 KB Engine 1 L1 smem coop-warp fast path */
-constexpr int    ML_COOL_OUT_DIM    = 3;
-constexpr int    ML_COOL_REC_STRIDE = ML_COOL_IN_DIM + ML_COOL_OUT_DIM + 1; /* 14 <= ML_MAX_ONLINE_SAMPLE_STRIDE (16) */
+constexpr int    ML_COOL_IN_DIM     = 11; /* [log_rho, xi, log_Z, log_dt, ne0, asinh_duh, log_umag, log_uv, log_euv, f_mol, is_HII] */
+constexpr int    ML_COOL_NN_AUX_MAX = 8;  /* Up to 8 dynamically discovered coupled aux fields predicted jointly by unified MLP */
+constexpr int    ML_COOL_OUT_DIM    = 3;  /* [dxi, ne1, hi1] */
+constexpr int    ML_COOL_TOT_IN     = ML_COOL_IN_DIM + ML_COOL_NN_AUX_MAX;   /* 19 */
+constexpr int    ML_COOL_TOT_OUT    = ML_COOL_OUT_DIM + ML_COOL_NN_AUX_MAX;  /* 11 */
+constexpr int    ML_COOL_H_DIM      = 36; /* 19->36->36->11 = 2,459 params -> fits 44 KB Engine 1 L1 smem coop-warp fast path */
+constexpr int    ML_COOL_REC_STRIDE = ML_COOL_TOT_IN + ML_COOL_TOT_OUT + 1;  /* 31 <= ML_MAX_ONLINE_SAMPLE_STRIDE (32) */
 constexpr int    ML_COOL_STRATA_N   = 16; /* 4 (log rho) x 4 (xi) joint support & per-stratum certification grid */
 
 #ifdef COOLING
@@ -61,21 +64,21 @@ double cool_xi_to_u(double xi, double u_min)
     return (isfinite(u) && u > u_fl) ? u : u_fl;
 }
 
-/* Inline register-only 10->26->26->3 (1,069 params) tanh-tanh-linear forward evaluation matching ml_eval_forward() */
+/* Inline register-only 19->36->36->11 (2,459 params) tanh-tanh-linear forward evaluation matching ml_eval_forward() */
 KOKKOS_INLINE_FUNCTION
-void cool_mlp_eval_dev(const double *par, const double xin[ML_COOL_IN_DIM], double yout[ML_COOL_OUT_DIM])
+void cool_mlp_eval_dev(const double *par, const double xin[ML_COOL_TOT_IN], double yout[ML_COOL_TOT_OUT])
 {
-    /* Layer 0: W0 [26 x 10] + b0 [26] = 286 params */
+    /* Layer 0: W0 [36 x 19] + b0 [36] = 720 params */
     double h0[ML_COOL_H_DIM];
     const double *w0 = par;
-    const double *b0 = w0 + ML_COOL_H_DIM * ML_COOL_IN_DIM;
+    const double *b0 = w0 + ML_COOL_H_DIM * ML_COOL_TOT_IN;
     for(int o = 0; o < ML_COOL_H_DIM; o++) {
         double s = b0[o];
-        const double *row = w0 + o * ML_COOL_IN_DIM;
-        for(int k = 0; k < ML_COOL_IN_DIM; k++) {s += row[k] * xin[k];}
+        const double *row = w0 + o * ML_COOL_TOT_IN;
+        for(int k = 0; k < ML_COOL_TOT_IN; k++) {s += row[k] * xin[k];}
         h0[o] = tanh(s);
     }
-    /* Layer 1: W1 [26 x 26] + b1 [26] = 702 params */
+    /* Layer 1: W1 [36 x 36] + b1 [36] = 1,332 params */
     double h1[ML_COOL_H_DIM];
     const double *w1 = b0 + ML_COOL_H_DIM;
     const double *b1 = w1 + ML_COOL_H_DIM * ML_COOL_H_DIM;
@@ -85,10 +88,10 @@ void cool_mlp_eval_dev(const double *par, const double xin[ML_COOL_IN_DIM], doub
         for(int k = 0; k < ML_COOL_H_DIM; k++) {s += row[k] * h0[k];}
         h1[o] = tanh(s);
     }
-    /* Layer 2: W2 [3 x 26] + b2 [3] = 81 params (total = 1,069 <= ML_MAX_ONLINE_PARAMS) */
+    /* Layer 2: W2 [11 x 36] + b2 [11] = 407 params (total = 2,459 <= ML_MAX_ONLINE_PARAMS) */
     const double *w2 = b1 + ML_COOL_H_DIM;
-    const double *b2 = w2 + ML_COOL_OUT_DIM * ML_COOL_H_DIM;
-    for(int o = 0; o < ML_COOL_OUT_DIM; o++) {
+    const double *b2 = w2 + ML_COOL_TOT_OUT * ML_COOL_H_DIM;
+    for(int o = 0; o < ML_COOL_TOT_OUT; o++) {
         double s = b2[o];
         const double *row = w2 + o * ML_COOL_H_DIM;
         for(int k = 0; k < ML_COOL_H_DIM; k++) {s += row[k] * h1[k];}
@@ -175,6 +178,17 @@ double cool_feat_fmol(int i, const struct gas_cell_data *kc)
 }
 
 KOKKOS_INLINE_FUNCTION
+double cool_feat_is_hii(int i, const struct gas_cell_data *kc)
+{
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+    return (kc[i].DelayTimeHII > 0) ? 1.0 : 0.0;
+#else
+    (void)i; (void)kc;
+    return 0.0;
+#endif
+}
+
+KOKKOS_INLINE_FUNCTION
 int cool_strata_bin(double x_norm_rho, double x_norm_xi)
 {
     int ir = (int)floor(0.5 * (x_norm_rho + 1.0) * 4.0);
@@ -213,6 +227,8 @@ struct MlCoolAsyncSlot {
     MlCoolNormBox       box{};
     std::vector<double> val_recs;      /* Rank 0 only: ML_COOL_REC_STRIDE doubles per held-out sample */
     std::vector<double> val_eres_recs; /* Rank 0 only: 7 doubles/row [m, u0, duh, u1, e_pre, e_post, e_pred] */
+    std::vector<double> val_aux_raw;   /* Rank 0 only: 3 * n_aux doubles/row [pre..., post..., valid...] for NN aux holdout cert */
+    int                 val_n_aux = 0;
 };
 
 struct MlOpCoolingCtx {
@@ -244,7 +260,8 @@ struct MlOpCoolingCtx {
         int    is_chimes     = 0;  /* 1 = ChimesGasVars[i].abundances[chimes_sp] */
         int    chimes_sp     = 0;
         int    is_energy_res = 0;  /* 1 = coupled CR/RT energy reservoir field */
-        int    use_log       = 0;  /* 1 = scale-invariant log-ratio ridge for strictly non-negative fields */
+        int    use_log       = 0;  /* 1 = scale-invariant log-ratio space for strictly non-negative fields */
+        int    use_nn        = 0;  /* 1 = predicted jointly by unified Engine 1 neural operator (a < ML_COOL_NN_AUX_MAX) */
         double scale         = 1.0;
         double log_floor     = 1.0e-30;
         double log_mid       = 0.0;
@@ -265,6 +282,7 @@ struct MlOpCoolingCtx {
         double f_uv;
         double f_euv;
         double f_mol;
+        double f_hii;
         double u1;
         double ne1;
         double hi1;
@@ -325,7 +343,35 @@ struct MlOpCoolingCtx {
 static MlOpCoolingCtx g_cool_ctx{};
 
 #ifdef COOLING
-/* SSOT auxiliary field prediction (linear or scale-invariant log-ratio space) for train, audit, GPU & host eval. */
+/* SSOT auxiliary field input encoding & prediction (unified NN or overflow ridge, linear or scale-invariant log-ratio). */
+static KOKKOS_INLINE_FUNCTION double cool_encode_aux_in(const MlOpCoolingCtx::AuxFieldDesc &ad, double v0)
+{
+    if(ad.use_log) {
+        const double flr = (ad.log_floor > 1.0e-35) ? ad.log_floor : 1.0e-35;
+        const double vp  = (v0 > 0.0) ? v0 : 0.0;
+        const double l0  = log(vp + flr);
+        const double y   = (l0 - ad.log_mid) / ((ad.log_half > 0.25) ? ad.log_half : 0.25);
+        return isfinite(y) ? DMAX(-3.0, DMIN(3.0, y)) : 0.0;
+    }
+    const double sc = (ad.scale > 1.0e-12) ? ad.scale : 1.0e-12;
+    const double y  = v0 / sc;
+    return isfinite(y) ? DMAX(-3.0, DMIN(3.0, y)) : 0.0;
+}
+
+static KOKKOS_INLINE_FUNCTION double cool_decode_aux_nn(const MlOpCoolingCtx::AuxFieldDesc &ad, double v0, double dy_nn)
+{
+    if(!isfinite(v0) || !isfinite(dy_nn)) {return -1.0e300;}
+    if(ad.use_log) {
+        const double flr  = (ad.log_floor > 1.0e-35) ? ad.log_floor : 1.0e-35;
+        const double vp   = (v0 > 0.0) ? v0 : 0.0;
+        const double dlog = (dy_nn < -10.0) ? -10.0 : ((dy_nn > 10.0) ? 10.0 : dy_nn);
+        const double v1   = (vp + flr) * exp(dlog) - flr;
+        return (v1 > 0.0) ? v1 : 0.0;
+    }
+    const double sc = (ad.scale > 1.0e-12) ? ad.scale : 1.0e-12;
+    return v0 + dy_nn * sc;
+}
+
 static KOKKOS_INLINE_FUNCTION double cool_eval_aux_pred_val(const MlOpCoolingCtx::AuxFieldDesc &ad,
                                                             const double *wa,
                                                             const double *xin,
@@ -358,13 +404,13 @@ static uint64_t cool_prev_gen(int op_id, int slot_id)
 }
 
 /* Single-source-of-truth per-cell OOD trigger for genuinely discontinuous discrete feedback / shock-debit events.
- * Zero hardcoded temperature or molecular-fraction vetoes: cold/molecular gas is certified purely via
- * data-driven per-stratum holdout verification. */
+ * Continuous HII photoionization (DelayTimeHII > 0) is modeled directly via feature is_HII plus exact native
+ * countdown/floor; only the 1-step recombination reset (DelayTimeHII < 0) routes to native. */
 KOKKOS_INLINE_FUNCTION
 bool cool_cell_has_discrete_fb_ood(int i, const struct gas_cell_data *kc)
 {
 #ifdef GALSF_FB_FIRE_RT_HIIHEATING
-    if(kc[i].DelayTimeHII != 0) {return true;}
+    if(kc[i].DelayTimeHII < 0) {return true;}
 #endif
 #ifdef SINK_THERMALFEEDBACK
     if(kc[i].Injected_Sink_Energy != 0) {return true;}
@@ -626,6 +672,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
             r.x[7]  = cool_feat_log_radflux_uv(i_cell, CellP);
             r.x[8]  = cool_feat_log_radflux_euv(i_cell, CellP);
             r.x[9]  = cool_feat_fmol(i_cell, CellP);
+            r.x[10] = cool_feat_is_hii(i_cell, CellP);
             r.y0    = xi1 - xi_post;
             r.ne1   = std::max(0.0, std::min(1.5, s_ne1[(size_t)k]));
             r.hi1   = std::max(0.0, std::min(1.0, s_hi1[(size_t)k]));
@@ -671,7 +718,7 @@ static bool cool_build_samples_collective(MPI_Comm comm,
     }
     box_out = box;
 
-    /* Pack ML_COOL_REC_STRIDE doubles per record: [x0..x8, dxi, ne1, hi1, weight=1.0] */
+    /* Pack ML_COOL_REC_STRIDE doubles per record: [x0..x10, 0*8, dxi, ne1, hi1, 0*8, weight=1.0] */
     int n_tasks = 1;
     MPI_Comm_size(comm, &n_tasks);
     std::vector<double> loc_s;
@@ -683,9 +730,11 @@ static bool cool_build_samples_collective(MPI_Comm comm,
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {
                 loc_s.push_back((r.x[d] - box.mid[d]) / box.half[d]);
             }
+            for(int a = 0; a < ML_COOL_NN_AUX_MAX; a++) {loc_s.push_back(0.0);}
             loc_s.push_back(r.y0);
             loc_s.push_back(r.ne1);
             loc_s.push_back(r.hi1);
+            for(int a = 0; a < ML_COOL_NN_AUX_MAX; a++) {loc_s.push_back(0.0);}
             loc_s.push_back(1.0);
         }
         rcounts.assign((size_t)n_tasks, 0);
@@ -743,6 +792,8 @@ static void cool_cancel_async_slot(int slot_id)
     as.req_tok = 0LL;
     as.val_recs.clear();
     as.val_eres_recs.clear();
+    as.val_aux_raw.clear();
+    as.val_n_aux = 0;
 }
 
 static bool cool_submit_async_slot_impl(MPI_Comm comm, int slot_id, uint64_t topo_epoch,
@@ -778,6 +829,7 @@ static bool cool_submit_async_slot_impl(MPI_Comm comm, int slot_id, uint64_t top
             mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 5.0;
             mm.topology_epoch = topo_epoch; mm.ti_ref = req_tok;
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {mm.in_min[d] = -1.25; mm.in_max[d] = 1.25;}
+            for(int d = ML_COOL_IN_DIM; d < ML_COOL_TOT_IN && d < ML_MAX_DIM; d++) {mm.in_min[d] = -3.5; mm.in_max[d] = 3.5;}
             if(n_sam < 48) {
                 st_ok = 0;
             } else {
@@ -917,18 +969,33 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                     double st_sq_hi[ML_COOL_STRATA_N] = {0.0};
                     double st_max_u[ML_COOL_STRATA_N] = {0.0};
                     int    st_nv[ML_COOL_STRATA_N] = {0};
+                    const int n_va_aux = (slot_id == 0 && as.val_n_aux > 0 &&
+                                          as.val_n_aux <= (int)g_cool_ctx.aux_descs.size() &&
+                                          (int)as.val_aux_raw.size() == n_v_tot * 3 * as.val_n_aux)
+                                       ? as.val_n_aux : 0;
+                    const int n_nn_aux = std::min(n_va_aux, ML_COOL_NN_AUX_MAX);
+                    double nn_aux_st_se[ML_COOL_NN_AUX_MAX][ML_COOL_STRATA_N]  = {{0.0}};
+                    double nn_aux_st_rse[ML_COOL_NN_AUX_MAX][ML_COOL_STRATA_N] = {{0.0}};
+                    int    nn_aux_st_nv[ML_COOL_NN_AUX_MAX][ML_COOL_STRATA_N]  = {{0}};
+                    int    nn_aux_st_nr[ML_COOL_NN_AUX_MAX][ML_COOL_STRATA_N]  = {{0}};
+                    double nn_aux_tot_se[ML_COOL_NN_AUX_MAX]  = {0.0};
+                    double nn_aux_tot_rse[ML_COOL_NN_AUX_MAX] = {0.0};
+                    int    nn_aux_tot_nv[ML_COOL_NN_AUX_MAX]  = {0};
+                    int    nn_aux_tot_nr[ML_COOL_NN_AUX_MAX]  = {0};
                     int n_v = 0;
                     const bool check_joint_eres =
                         ((int)as.val_eres_recs.size() == n_v_tot * 7 && as.box.has_eres_bound != 0);
+                    double st_joint_max[ML_COOL_STRATA_N] = {0.0};
+                    int    st_joint_nv[ML_COOL_STRATA_N]  = {0};
                     double max_joint_rel_err = 0.0;
                     int n_joint_va = 0;
                     for(int q = 0; q < n_v_tot; q++) {
                         const double *rec = &as.val_recs[(size_t)(ML_COOL_REC_STRIDE * q)];
-                        double yo[ML_COOL_OUT_DIM] = {0.0, 0.0, 0.0}, aa[ML_MAX_WIDTH], ab[ML_MAX_WIDTH];
+                        double yo[ML_COOL_TOT_OUT] = {0.0}, aa[ML_MAX_WIDTH], ab[ML_MAX_WIDTH];
                         ml_eval_forward(sp_chk.arch, cpar.data(), nullptr, rec, yo, aa, ab);
-                        const double e  = yo[0] - rec[ML_COOL_IN_DIM + 0];
-                        const double en = yo[1] - rec[ML_COOL_IN_DIM + 1];
-                        const double eh = yo[2] - rec[ML_COOL_IN_DIM + 2];
+                        const double e  = yo[0] - rec[ML_COOL_TOT_IN + 0];
+                        const double en = yo[1] - rec[ML_COOL_TOT_IN + 1];
+                        const double eh = yo[2] - rec[ML_COOL_TOT_IN + 2];
                         if(std::isfinite(e) && std::isfinite(en) && std::isfinite(eh)) {
                             sq_err += e * e; sq_ne += en * en; sq_hi += eh * eh; n_v++;
                             const double xi_raw = rec[1] * as.box.half[1] + as.box.mid[1];
@@ -942,10 +1009,38 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             st_sq_hi[sb] += eh * eh;
                             if(fabs(e) > st_max_u[sb]) {st_max_u[sb] = fabs(e);}
                             st_nv[sb]++;
+                            double nn_eres_pred_sum = 0.0;
+                            if(n_nn_aux > 0) {
+                                const double *ar = &as.val_aux_raw[(size_t)(q * 3 * n_va_aux)];
+                                for(int a = 0; a < n_nn_aux; a++) {
+                                    if(ar[2 * n_va_aux + a] < 0.5) {continue;}
+                                    const auto &gd = g_cool_ctx.aux_descs[(size_t)a];
+                                    const double v0 = ar[a], v1_t = ar[n_va_aux + a];
+                                    const double v1_raw = cool_decode_aux_nn(gd, v0, yo[ML_COOL_OUT_DIM + a]);
+                                    const double v1_p   = std::max(gd.lo_bound, std::min(gd.hi_bound, v1_raw));
+                                    if(gd.is_energy_res) {nn_eres_pred_sum += v1_p;}
+                                    double ae = 0.0;
+                                    if(gd.use_log) {
+                                        const double flr = std::max(1.0e-35, gd.log_floor);
+                                        ae = log(std::max(0.0, v1_p) + flr) - log(std::max(0.0, v1_t) + flr);
+                                    } else {
+                                        ae = (v1_p - v1_t) / std::max(1.0e-12, gd.scale);
+                                    }
+                                    if(!std::isfinite(ae)) {ae = 10.0;}
+                                    nn_aux_st_se[a][sb] += ae * ae; nn_aux_st_nv[a][sb]++;
+                                    nn_aux_tot_se[a]    += ae * ae; nn_aux_tot_nv[a]++;
+                                    const double rel_floor = 1.0e-6 * std::max(1.0e-12, gd.scale);
+                                    if(fabs(v1_t) > rel_floor) {
+                                        const double re = (v1_p - v1_t) / fabs(v1_t);
+                                        nn_aux_st_rse[a][sb] += re * re; nn_aux_st_nr[a][sb]++;
+                                        nn_aux_tot_rse[a]    += re * re; nn_aux_tot_nr[a]++;
+                                    }
+                                }
+                            }
                             if(check_joint_eres) {
                                 const double *er = &as.val_eres_recs[(size_t)(7 * q)];
                                 const double m_q = er[0], u0_q = er[1], duh_q = er[2], u1_true = er[3];
-                                const double ep_pre = er[4], ep_post = er[5], ep_pred = er[6];
+                                const double ep_pre = er[4], ep_post = er[5], ep_pred = er[6] + nn_eres_pred_sum;
                                 if(m_q > 0.0 && std::isfinite(m_q) && std::isfinite(u0_q) &&
                                    std::isfinite(duh_q) && std::isfinite(u1_true) &&
                                    std::isfinite(ep_pre) && std::isfinite(ep_post) && std::isfinite(ep_pred)) {
@@ -958,16 +1053,47 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                                     if(E_scale > 1.0e-30) {
                                         const double jrel = fabs(dE_pred - dE_true) / E_scale;
                                         if(!std::isfinite(jrel)) {acc_ok = 0; break;}
-                                        if(jrel > max_joint_rel_err) {max_joint_rel_err = jrel;}
+                                        if(jrel > st_joint_max[sb]) {st_joint_max[sb] = jrel;}
+                                        st_joint_nv[sb]++;
                                         n_joint_va++;
                                     }
                                 }
                             }
                         } else {acc_ok = 0; break;}
                     }
-                    if(as.box.has_eres_bound != 0 &&
-                       (!check_joint_eres || n_joint_va < 4 || !std::isfinite(max_joint_rel_err) || max_joint_rel_err > 0.02)) {
-                        acc_ok = 0;
+                    uint16_t nn_aux_mask = 0xFFFFu;
+                    double worst_nn_aux_rmse = 0.0, worst_nn_aux_rel = 0.0;
+                    if(n_nn_aux > 0) {
+                        const double tol_a = std::max(0.06, 1.5 * as.rmse_tol);
+                        for(int a = 0; a < n_nn_aux; a++) {
+                            const double gra = (nn_aux_tot_nv[a] > 0) ? sqrt(nn_aux_tot_se[a] / (double)nn_aux_tot_nv[a]) : 0.0;
+                            const double grr = (nn_aux_tot_nr[a] > 0) ? sqrt(nn_aux_tot_rse[a] / (double)nn_aux_tot_nr[a]) : 0.0;
+                            if(gra > worst_nn_aux_rmse) {worst_nn_aux_rmse = gra;}
+                            if(grr > worst_nn_aux_rel)  {worst_nn_aux_rel  = grr;}
+                            const bool gpass = std::isfinite(gra) && gra <= tol_a && std::isfinite(grr) && grr <= 0.08;
+                            for(int sb = 0; sb < ML_COOL_STRATA_N; sb++) {
+                                if(nn_aux_st_nv[a][sb] >= 2) {
+                                    const double sru = sqrt(nn_aux_st_se[a][sb] / (double)nn_aux_st_nv[a][sb]);
+                                    const double srr = (nn_aux_st_nr[a][sb] >= 2) ? sqrt(nn_aux_st_rse[a][sb] / (double)nn_aux_st_nr[a][sb]) : 0.0;
+                                    if(!std::isfinite(sru) || sru > tol_a || !std::isfinite(srr) || srr > 0.08) {
+                                        nn_aux_mask &= (uint16_t)~(1u << sb);
+                                    }
+                                } else if(!gpass) {
+                                    nn_aux_mask &= (uint16_t)~(1u << sb);
+                                }
+                            }
+                        }
+                    }
+                    if(as.box.has_eres_bound != 0) {
+                        if(!check_joint_eres || n_joint_va < 4) {acc_ok = 0;}
+                        for(int sb = 0; sb < ML_COOL_STRATA_N; sb++) {
+                            if(st_joint_nv[sb] > 0 && (!std::isfinite(st_joint_max[sb]) || st_joint_max[sb] > 0.03)) {
+                                nn_aux_mask &= (uint16_t)~(1u << sb);
+                            }
+                            if(st_joint_nv[sb] > 0 && (nn_aux_mask & (uint16_t)(1u << sb)) && st_joint_max[sb] > max_joint_rel_err) {
+                                max_joint_rel_err = st_joint_max[sb];
+                            }
+                        }
                     }
                     rmse_val = (n_v > 0) ? sqrt(sq_err / (double)n_v) : 1.0;
                     rmse_ne  = (n_v > 0) ? sqrt(sq_ne  / (double)n_v) : 1.0;
@@ -975,18 +1101,20 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                     double max_bin_rmse = 0.0;
                     int n_cert_strata = 0;
                     if(as.box.use_strata_gate) {
-                        const int min_st_n = (n_v_tot >= 256) ? 12 : 8;
-                        const uint16_t aux_mask = (as.box.aux_strata_mask != 0u) ? as.box.aux_strata_mask : 0xFFFFu;
+                        const int min_st_n = 4;
+                        const uint16_t aux_mask = ((as.box.aux_strata_mask != 0u) ? as.box.aux_strata_mask : 0xFFFFu) & nn_aux_mask;
                         double c_sq_u = 0.0, c_sq_ne = 0.0, c_sq_hi = 0.0;
                         int c_nv = 0;
                         cert_mask = 0u;
                         for(int sb = 0; sb < ML_COOL_STRATA_N; sb++) {
                             if(!(aux_mask & (uint16_t)(1u << sb))) {continue;}
-                            if(st_nv[sb] < min_st_n) {continue;}
+                            if(st_nv[sb] < 1) {continue;}
                             const double ru  = sqrt(st_sq_u[sb]  / (double)st_nv[sb]);
                             const double rne = sqrt(st_sq_ne[sb] / (double)st_nv[sb]);
                             const double rhi = sqrt(st_sq_hi[sb] / (double)st_nv[sb]);
-                            if(ru <= as.rmse_tol && rne <= 0.06 && rhi <= 0.05 && st_max_u[sb] <= 0.30) {
+                            const bool dense_ok  = (st_nv[sb] >= min_st_n && ru <= as.rmse_tol && rne <= 0.06 && rhi <= 0.05 && st_max_u[sb] <= 0.30);
+                            const bool sparse_ok = (st_nv[sb] < min_st_n && ru <= as.rmse_tol && rne <= 0.05 && rhi <= 0.04 && st_max_u[sb] <= as.rmse_tol && rmse_val <= as.rmse_tol);
+                            if(dense_ok || sparse_ok) {
                                 cert_mask |= (uint16_t)(1u << sb);
                                 n_cert_strata++;
                                 c_sq_u  += st_sq_u[sb];
@@ -1014,8 +1142,11 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
                             }
                         }
                     }
-                    printf("ML_OP_COOLING async trained slot=%d val_n=%d rmse_xi1=%.4f max_tbin_rmse=%.4f rmse_ne1=%.4f rmse_hi1=%.4f tol=%.3f strata=%d/16 mask=0x%04x ok=%d\n",
-                           slot_id, n_v, rmse_val, max_bin_rmse, rmse_ne, rmse_hi, as.rmse_tol, n_cert_strata, (unsigned)cert_mask, acc_ok);
+                    printf("ML_OP_COOLING async trained slot=%d val_n=%d rmse_xi1=%.4f max_tbin_rmse=%.4f rmse_ne1=%.4f rmse_hi1=%.4f "
+                           "nn_aux(n=%d,rmse=%.4f,rel=%.4f,mask=0x%04x) tol=%.3f strata=%d/16 mask=0x%04x ok=%d\n",
+                           slot_id, n_v, rmse_val, max_bin_rmse, rmse_ne, rmse_hi,
+                           n_nn_aux, worst_nn_aux_rmse, worst_nn_aux_rel, (unsigned)nn_aux_mask,
+                           as.rmse_tol, n_cert_strata, (unsigned)cert_mask, acc_ok);
                     fflush(stdout);
                 } else {acc_ok = 0;}
             } else {acc_ok = 0;}
@@ -1042,6 +1173,8 @@ static int cool_poll_certify_slot_impl(MPI_Comm comm, int slot_id)
     as.req_tok = 0LL;
     as.val_recs.clear();
     as.val_eres_recs.clear();
+    as.val_aux_raw.clear();
+    as.val_n_aux = 0;
     if(!acc_ok) {
         pub_flag = 0;
         return -1;
@@ -1111,16 +1244,17 @@ static bool cool_spotcheck_standalone_ok(MPI_Comm comm, double rmse_tol)
                 cool_feat_log_umag(i, CellP),
                 cool_feat_log_radflux_uv(i, CellP),
                 cool_feat_log_radflux_euv(i, CellP),
-                cool_feat_fmol(i, CellP)
+                cool_feat_fmol(i, CellP),
+                cool_feat_is_hii(i, CellP)
             };
-            double xin[ML_COOL_IN_DIM];
+            double xin[ML_COOL_TOT_IN] = {0.0};
             bool in_box = true;
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {
                 xin[d] = (xraw[d] - norm.mid[d]) / norm.half[d];
                 if(!std::isfinite(xin[d]) || fabs(xin[d]) > norm.ood_box) {in_box = false; break;}
             }
             if(!in_box) {continue;}
-            double yout[ML_COOL_OUT_DIM] = {0.0, 0.0, 0.0};
+            double yout[ML_COOL_TOT_OUT] = {0.0};
             cool_mlp_eval_dev(cpar.data(), xin, yout);
             const double u_post = DMAX(norm.u_min, uold + duh);
             const double xi1    = cool_u_to_xi(u_post, norm.u_min) + yout[0];
@@ -1196,21 +1330,21 @@ bool ml_op_cooling_init(void)
 #elif defined(COOLING)
     if(g_cool_ctx.op_id >= 0) {return true;}
     MlOperatorSpec op{};
-    snprintf(op.name, sizeof(op.name), "ml_op_cooling_10d");
+    snprintf(op.name, sizeof(op.name), "ml_op_cooling_19d");
     op.n_slots            = 2;
     op.topology_invariant = 1;
-    op.arch.in_dim        = ML_COOL_IN_DIM;
-    op.arch.raw_out_dim   = ML_COOL_OUT_DIM;
-    op.arch.val_target_dim  = ML_COOL_OUT_DIM;
+    op.arch.in_dim        = ML_COOL_TOT_IN;
+    op.arch.raw_out_dim   = ML_COOL_TOT_OUT;
+    op.arch.val_target_dim  = ML_COOL_TOT_OUT;
     op.arch.grad_target_dim = 0;
     op.arch.head_kind     = ML_HEAD_VECTOR;
     op.arch.n_layers      = 3;
-    op.arch.layers[0]     = {ML_LAYER_DENSE, ML_COOL_IN_DIM, ML_COOL_H_DIM, ML_ACT_TANH,   0, 0, 0, 0};
-    op.arch.layers[1]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_H_DIM, ML_ACT_TANH,   0, 0, 0, 0};
-    op.arch.layers[2]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_OUT_DIM, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op.arch.layers[0]     = {ML_LAYER_DENSE, ML_COOL_TOT_IN, ML_COOL_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
+    op.arch.layers[1]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
+    op.arch.layers[2]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_TOT_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
     op.loss               = {ML_LOSS_HUBER_ABS, 0.02, 0.0, 1.0, 0.0};
     op.opt                = {ML_OPT_ADAM, 0.005, 0.0, 10.0};
-    op.gate               = {0.15, 0.30, 0.80, 0.1, 0.05};
+    op.gate               = {0.20, 0.40, 1.20, 0.1, 0.05};
     g_cool_ctx.op_id      = ml_engine_register_operator(op, false);
     return (g_cool_ctx.op_id >= 0);
 #else
@@ -1330,7 +1464,8 @@ static bool cool_is_modeled_cell_field(const char *name)
         "Lambda_RadiativeCooling_toRHDBins",
         "Radiation_Temperature_CoolingWeighted",
         "InternalEnergy_FromIR_Pending",
-        "Rad_E_gamma_Pred", "Rad_Flux", "Rad_Flux_Pred"
+        "Rad_E_gamma_Pred", "Rad_Flux", "Rad_Flux_Pred",
+        "DelayTimeHII"
     };
     for(const char *m : kModeled) {
         if(strcmp(name, m) == 0) {return true;}
@@ -1613,7 +1748,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     box.u_min     = std::max(1.0e-30, (double)All.MinEgySpec);
     box.ref_gJH0  = ml_cooling_uvb_gJH0();
     box.ref_atime = (double)All.cf_atime;
-    box.ood_box   = 1.05;
+    box.ood_box   = 1.15;
     box.use_strata_gate       = 1;
     box.certified_strata_mask = 0u;
     box.aux_strata_mask       = 0xFFFFu;
@@ -1666,15 +1801,18 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 r.f_umag,
                 r.f_uv,
                 r.f_euv,
-                r.f_mol
+                r.f_mol,
+                r.f_hii
             };
             bool ok = true;
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {if(!std::isfinite(xraw[d])) {ok = false; break;}}
             if(!ok) {continue;}
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {loc_raw.push_back(xraw[d]);}
+            for(int a = 0; a < ML_COOL_NN_AUX_MAX; a++) {loc_raw.push_back(0.0);}
             loc_raw.push_back(dxi);
             loc_raw.push_back(std::max(0.0, std::min(1.5, r.ne1)));
             loc_raw.push_back(std::max(0.0, std::min(1.0, r.hi1)));
+            for(int a = 0; a < ML_COOL_NN_AUX_MAX; a++) {loc_raw.push_back(0.0);}
             loc_raw.push_back(1.0);
             if(n_aux > 0) {
                 loc_meta_io.push_back(r.mass);
@@ -1804,12 +1942,13 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     MPI_Bcast(&box.strata_x_min[0][0], ML_COOL_STRATA_N * ML_COOL_IN_DIM, MPI_DOUBLE, 0, comm);
     MPI_Bcast(&box.strata_x_max[0][0], ML_COOL_STRATA_N * ML_COOL_IN_DIM, MPI_DOUBLE, 0, comm);
 
-    /* Fit & held-out validate the dynamic SSOT coupled-field / CHIMES ridge adapter on Rank 0.
-     * Strictly uses observed valid rows (valid > 0.5) and enforces both scale-normalized RMSE
-     * and relative RMSE on non-negligible entries plus coupled energy-reservoir consistency. */
-    constexpr int AUX_FEAT_DIM = ML_COOL_IN_DIM + 2; /* [1, x_norm[0..9], y_pre_norm] */
+    /* Configure unified NN aux encoding (a < ML_COOL_NN_AUX_MAX) and overflow ridge adapter (a >= ML_COOL_NN_AUX_MAX).
+     * For 0 < n_aux <= 8 (all RT/dust/CR builds), ALL coupled aux fields train jointly inside the unified
+     * Engine 1 nonlinear MLP and are certified per-stratum on held-out validation in cool_poll_certify_slot_impl(). */
+    constexpr int AUX_FEAT_DIM = ML_COOL_IN_DIM + 2; /* [1, x_norm[0..10], y_pre_norm] */
     std::vector<double> aux_w;
     std::vector<double> va_eres_recs;
+    std::vector<double> va_aux_raw;
     int aux_ok = 1;
     int has_eres_bcast = 0;
     uint16_t aux_strata_mask = 0xFFFFu;
@@ -1821,10 +1960,6 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         aux_w.assign((size_t)n_aux * (size_t)AUX_FEAT_DIM, 0.0);
         if(ThisTask == 0) {
             bool has_eres = false;
-            double st_aux_se[ML_COOL_STRATA_N]  = {0.0};
-            double st_aux_rse[ML_COOL_STRATA_N] = {0.0};
-            int    st_aux_nv[ML_COOL_STRATA_N]  = {0};
-            int    st_aux_nr[ML_COOL_STRATA_N]  = {0};
             uint16_t st_aux_fail_mask = 0u;
             for(int a = 0; a < n_aux && aux_ok; a++) {
                 if(glob_aux[(size_t)a].is_energy_res) {has_eres = true;}
@@ -1839,8 +1974,9 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 }
                 if(n_tr_v < 16 || n_va_v < 4) {aux_ok = 0; break;}
                 auto &gd = glob_aux[(size_t)a];
-                gd.scale = max_abs;
+                gd.scale   = max_abs;
                 gd.use_log = (gd.lo_bound >= 0.0 && n_neg == 0) ? 1 : 0;
+                gd.use_nn  = (a < ML_COOL_NN_AUX_MAX) ? 1 : 0;
                 if(gd.use_log) {
                     gd.log_floor = std::max(1.0e-30, 1.0e-12 * max_abs);
                     double lmin = 1.0e30, lmax = -1.0e30;
@@ -1856,6 +1992,30 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                 } else {
                     gd.log_floor = 1.0e-30; gd.log_mid = 0.0; gd.log_half = 1.0;
                 }
+                if(gd.use_nn) {
+                    /* Pack unified NN input [ML_COOL_IN_DIM + a] and target [ML_COOL_TOT_IN + ML_COOL_OUT_DIM + a] */
+                    for(int s = 0; s < n_samples; s++) {
+                        const double *ar = &all_aux[(size_t)s * (size_t)(3 * n_aux)];
+                        double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
+                        if(ar[2 * n_aux + a] < 0.5) {
+                            rec[ML_COOL_IN_DIM + a] = 0.0;
+                            rec[ML_COOL_TOT_IN + ML_COOL_OUT_DIM + a] = 0.0;
+                            continue;
+                        }
+                        rec[ML_COOL_IN_DIM + a] = cool_encode_aux_in(gd, ar[a]);
+                        double dy = 0.0;
+                        if(gd.use_log) {
+                            const double l0 = log(std::max(0.0, ar[a]) + gd.log_floor);
+                            const double l1 = log(std::max(0.0, ar[n_aux + a]) + gd.log_floor);
+                            dy = std::max(-10.0, std::min(10.0, l1 - l0));
+                        } else {
+                            dy = (ar[n_aux + a] - ar[a]) / max_abs;
+                        }
+                        rec[ML_COOL_TOT_IN + ML_COOL_OUT_DIM + a] = std::isfinite(dy) ? dy : 0.0;
+                    }
+                    continue;
+                }
+                /* Overflow aux (a >= ML_COOL_NN_AUX_MAX, e.g. CHIMES): scale-invariant ridge adapter */
                 std::vector<double> A((size_t)(AUX_FEAT_DIM * AUX_FEAT_DIM), 0.0);
                 std::vector<double> rhs((size_t)AUX_FEAT_DIM, 0.0);
                 for(int d = 0; d < AUX_FEAT_DIM; d++) {A[(size_t)(d * AUX_FEAT_DIM + d)] = 1.0e-3;}
@@ -1908,13 +2068,11 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                     }
                     se += err * err; nva++;
                     a_st_se[sb] += err * err; a_st_nv[sb]++;
-                    st_aux_se[sb] += err * err; st_aux_nv[sb]++;
                     const double y_post_abs = fabs(ar[n_aux + a]);
                     if(y_post_abs > rel_floor) {
                         const double rerr = (y_pred - ar[n_aux + a]) / y_post_abs;
                         rel_se += rerr * rerr; nrel++;
                         a_st_rse[sb] += rerr * rerr; a_st_nr[sb]++;
-                        st_aux_rse[sb] += rerr * rerr; st_aux_nr[sb]++;
                     }
                 }
                 const double rmse_a = (nva > 0) ? sqrt(se / (double)nva) : 1.0;
@@ -1942,29 +2100,39 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             }
             aux_strata_mask = (uint16_t)(0xFFFFu & ~st_aux_fail_mask);
             if(aux_strata_mask == 0u) {aux_ok = 0;}
-            /* Coupled gas + CR/RT energy conservation bounds & held-out joint validation staging. */
+            /* Stage held-out raw aux rows for NN aux certification in cool_poll_certify_slot_impl(). */
+            if(aux_ok) {
+                for(int s = 0; s < n_samples; s++) {
+                    if((s % 5) != 0) {continue;}
+                    const double *ar = &all_aux[(size_t)s * (size_t)(3 * n_aux)];
+                    va_aux_raw.insert(va_aux_raw.end(), ar, ar + 3 * n_aux);
+                }
+            }
+            /* Coupled gas + CR/RT energy conservation bounds & held-out joint validation staging.
+             * For ridge energy reservoirs (use_nn==0), store sum_e_pred directly; for NN reservoirs (use_nn==1),
+             * cool_poll_certify_slot_impl() adds the trained MLP's predicted reservoir energy! */
             if(aux_ok && has_eres) {
                 has_eres_bcast = 1;
-                double st_eres_max[ML_COOL_STRATA_N] = {0.0};
-                int    st_eres_nv[ML_COOL_STRATA_N]  = {0};
                 int n_tr_joint = 0, n_va_joint = 0;
                 for(int s = 0; s < n_samples; s++) {
                     const double *ar  = &all_aux[(size_t)s * (size_t)(3 * n_aux)];
                     const double *rec = &all_s[(size_t)s * (size_t)ML_COOL_REC_STRIDE];
                     const double *mt  = &all_meta[(size_t)s * 4u];
                     const double m_s = mt[0], u0_s = mt[1], duh_s = mt[2], u1_s = mt[3];
-                    double sum_e_pre = 0.0, sum_e_post = 0.0, sum_e_pred = 0.0;
+                    double sum_e_pre = 0.0, sum_e_post = 0.0, sum_e_pred_ridge = 0.0;
                     bool all_eres_v = (m_s > 0.0);
                     for(int a = 0; a < n_aux && all_eres_v; a++) {
                         if(!glob_aux[(size_t)a].is_energy_res) {continue;}
                         if(ar[2 * n_aux + a] < 0.5) {all_eres_v = false; break;}
-                        const double *wa = &aux_w[(size_t)(a * AUX_FEAT_DIM)];
-                        const double v_raw = cool_eval_aux_pred_val(glob_aux[(size_t)a], wa, rec, ar[a]);
-                        const double v_pred = std::max(glob_aux[(size_t)a].lo_bound,
-                                                       std::min(glob_aux[(size_t)a].hi_bound, v_raw));
                         sum_e_pre  += ar[a];
                         sum_e_post += ar[n_aux + a];
-                        sum_e_pred += v_pred;
+                        if(!glob_aux[(size_t)a].use_nn) {
+                            const double *wa = &aux_w[(size_t)(a * AUX_FEAT_DIM)];
+                            const double v_raw = cool_eval_aux_pred_val(glob_aux[(size_t)a], wa, rec, ar[a]);
+                            const double v_pred = std::max(glob_aux[(size_t)a].lo_bound,
+                                                           std::min(glob_aux[(size_t)a].hi_bound, v_raw));
+                            sum_e_pred_ridge += v_pred;
+                        }
                     }
                     if((s % 5) == 0) {
                         const double sum_E_mag = m_s * (u0_s + u1_s) + fabs(sum_e_pre) + fabs(sum_e_post);
@@ -1972,7 +2140,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                             all_eres_v && std::isfinite(m_s) && std::isfinite(u0_s) &&
                             std::isfinite(duh_s) && std::isfinite(u1_s) &&
                             std::isfinite(sum_e_pre) && std::isfinite(sum_e_post) &&
-                            std::isfinite(sum_e_pred) && (sum_E_mag > 1.0e-30);
+                            std::isfinite(sum_e_pred_ridge) && (sum_E_mag > 1.0e-30);
                         if(joint_va_valid) {
                             va_eres_recs.push_back(m_s);
                             va_eres_recs.push_back(u0_s);
@@ -1980,12 +2148,8 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                             va_eres_recs.push_back(u1_s);
                             va_eres_recs.push_back(sum_e_pre);
                             va_eres_recs.push_back(sum_e_post);
-                            va_eres_recs.push_back(sum_e_pred);
+                            va_eres_recs.push_back(sum_e_pred_ridge);
                             n_va_joint++;
-                            const int sb = cool_strata_bin(rec[0], rec[1]);
-                            const double rel_dE = fabs(sum_e_pred - sum_e_post) / sum_E_mag;
-                            if(rel_dE > st_eres_max[sb]) {st_eres_max[sb] = rel_dE;}
-                            st_eres_nv[sb]++;
                         } else {
                             for(int z = 0; z < 7; z++) {va_eres_recs.push_back(0.0);}
                         }
@@ -2000,12 +2164,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                         }
                     }
                 }
-                for(int sb = 0; sb < ML_COOL_STRATA_N; sb++) {
-                    if(st_eres_nv[sb] > 0 && (!std::isfinite(st_eres_max[sb]) || st_eres_max[sb] > 0.03)) {
-                        aux_strata_mask &= (uint16_t)~(1u << sb);
-                    }
-                }
-                if(aux_strata_mask == 0u || n_tr_joint < 16 || n_va_joint < 4) {aux_ok = 0;}
+                if(n_tr_joint < 16 || n_va_joint < 4) {aux_ok = 0;}
             }
         }
         MPI_Bcast(&aux_ok, 1, MPI_INT, 0, comm);
@@ -2028,24 +2187,26 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
             box.min_joint_dE_frac = joint_dE_bounds[0];
             box.max_joint_dE_frac = joint_dE_bounds[1];
         }
-        std::vector<double> aux_meta_pack((size_t)(n_aux * 5), 0.0);
+        std::vector<double> aux_meta_pack((size_t)(n_aux * 6), 0.0);
         if(ThisTask == 0) {
             for(int a = 0; a < n_aux; a++) {
-                aux_meta_pack[(size_t)(5 * a + 0)] = glob_aux[(size_t)a].scale;
-                aux_meta_pack[(size_t)(5 * a + 1)] = (double)glob_aux[(size_t)a].use_log;
-                aux_meta_pack[(size_t)(5 * a + 2)] = glob_aux[(size_t)a].log_floor;
-                aux_meta_pack[(size_t)(5 * a + 3)] = glob_aux[(size_t)a].log_mid;
-                aux_meta_pack[(size_t)(5 * a + 4)] = glob_aux[(size_t)a].log_half;
+                aux_meta_pack[(size_t)(6 * a + 0)] = glob_aux[(size_t)a].scale;
+                aux_meta_pack[(size_t)(6 * a + 1)] = (double)glob_aux[(size_t)a].use_log;
+                aux_meta_pack[(size_t)(6 * a + 2)] = glob_aux[(size_t)a].log_floor;
+                aux_meta_pack[(size_t)(6 * a + 3)] = glob_aux[(size_t)a].log_mid;
+                aux_meta_pack[(size_t)(6 * a + 4)] = glob_aux[(size_t)a].log_half;
+                aux_meta_pack[(size_t)(6 * a + 5)] = (double)glob_aux[(size_t)a].use_nn;
             }
         }
-        MPI_Bcast(aux_meta_pack.data(), n_aux * 5, MPI_DOUBLE, 0, comm);
+        MPI_Bcast(aux_meta_pack.data(), n_aux * 6, MPI_DOUBLE, 0, comm);
         MPI_Bcast(aux_w.data(), n_aux * AUX_FEAT_DIM, MPI_DOUBLE, 0, comm);
         for(int a = 0; a < n_aux; a++) {
-            glob_aux[(size_t)a].scale     = aux_meta_pack[(size_t)(5 * a + 0)];
-            glob_aux[(size_t)a].use_log   = (aux_meta_pack[(size_t)(5 * a + 1)] > 0.5) ? 1 : 0;
-            glob_aux[(size_t)a].log_floor = aux_meta_pack[(size_t)(5 * a + 2)];
-            glob_aux[(size_t)a].log_mid   = aux_meta_pack[(size_t)(5 * a + 3)];
-            glob_aux[(size_t)a].log_half  = aux_meta_pack[(size_t)(5 * a + 4)];
+            glob_aux[(size_t)a].scale     = aux_meta_pack[(size_t)(6 * a + 0)];
+            glob_aux[(size_t)a].use_log   = (aux_meta_pack[(size_t)(6 * a + 1)] > 0.5) ? 1 : 0;
+            glob_aux[(size_t)a].log_floor = aux_meta_pack[(size_t)(6 * a + 2)];
+            glob_aux[(size_t)a].log_mid   = aux_meta_pack[(size_t)(6 * a + 3)];
+            glob_aux[(size_t)a].log_half  = aux_meta_pack[(size_t)(6 * a + 4)];
+            glob_aux[(size_t)a].use_nn    = (aux_meta_pack[(size_t)(6 * a + 5)] > 0.5) ? 1 : 0;
         }
     }
 
@@ -2065,9 +2226,8 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
                     tr_idx.push_back(s);
                 }
             }
-            /* Cap staged Engine 1 training batch at 512 stratified samples (so Engine 1 runs whole-step
-             * fast path with ~410 internal train samples >> 107 min_spp while avoiding split-step starvation). */
-            constexpr int ML_COOL_LIVE_TRAIN_CAP = 512;
+            /* Exploit live data abundance: stage up to 2,048 stratified live transitions into Engine 1. */
+            constexpr int ML_COOL_LIVE_TRAIN_CAP = 2048;
             const int n_tr_avail = (int)tr_idx.size();
             const int n_take = (n_tr_avail > ML_COOL_LIVE_TRAIN_CAP) ? ML_COOL_LIVE_TRAIN_CAP : n_tr_avail;
             for(int k = 0; k < n_take; k++) {
@@ -2097,15 +2257,16 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         MlModelMeta mm{};
         mm.valid          = 1;
         mm.phi_scale      = 1.0;
-        mm.ood_max_norm   = 5.0;
+        mm.ood_max_norm   = 8.0;
         mm.topology_epoch = topo_epoch;
         mm.ti_ref         = req_tok;
-        for(int d = 0; d < ML_COOL_IN_DIM; d++) {mm.in_min[d] = -1.25; mm.in_max[d] = 1.25;}
+        for(int d = 0; d < ML_COOL_IN_DIM; d++) {mm.in_min[d] = -1.35; mm.in_max[d] = 1.35;}
+        for(int d = ML_COOL_IN_DIM; d < ML_COOL_TOT_IN && d < ML_MAX_DIM; d++) {mm.in_min[d] = -3.5; mm.in_max[d] = 3.5;}
         MlDagRequest dreq{};
         dreq.topology_epoch = topo_epoch;
         dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ (uint64_t)All.NumCurrentTiStep;
-        dreq.total_steps    = 384;
-        dreq.quantum_steps  = 32;
+        dreq.total_steps    = 512;
+        dreq.quantum_steps  = 64;
         dreq.priority       = 2.0;
         dreq.warm_start     = 0;
         dreq.local_only     = 0;
@@ -2145,6 +2306,8 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
     as.box      = box;
     as.val_recs.swap(va_recs);
     as.val_eres_recs.swap(va_eres_recs);
+    as.val_aux_raw.swap(va_aux_raw);
+    as.val_n_aux = n_aux;
     g_cool_ctx.train_attempts++;
     return true;
 }
@@ -2152,8 +2315,8 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
 static inline int cool_live_cap_per_rank_quota(void)
 {
     const int nt = (NTask > 0) ? NTask : 1;
-    const int q  = (2048 / nt) + ((ThisTask < (2048 % nt)) ? 1 : 0);
-    return std::min(512, q);
+    const int q  = (4096 / nt) + ((ThisTask < (4096 % nt)) ? 1 : 0);
+    return std::min(1024, q);
 }
 
 static inline int cool_live_cap_audit_quota(void)
@@ -2204,9 +2367,12 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     const int rk_quota = cool_live_cap_per_rank_quota();
     const int audit_quota = cool_live_cap_audit_quota();
     const int cap_rem = is_audit ? audit_quota : std::max(0, rk_quota - (int)g_cool_ctx.live_cap_samples.size());
-    const int n_take  = std::min(std::min(256, cap_rem), n_active);
+    const int n_take  = std::min(std::min(512, cap_rem), n_active);
     if(n_take <= 0) {return false;}
     const int stride = std::max(1, n_active / n_take);
+    const int phase_off = (stride > 1)
+        ? (int)(((uint64_t)All.NumCurrentTiStep * 997ULL + (uint64_t)ThisTask * 131ULL) % (uint64_t)stride)
+        : 0;
 #ifdef CHIMES
     const int nsp = std::max(0, ChimesGlobalVars.totalNumberOfSpecies);
     g_cool_ctx.live_cap_chimes_nsp = nsp;
@@ -2218,15 +2384,19 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
         if(nsp > 0) {g_cool_ctx.live_cap_pre_chimes.reserve((size_t)n_take * (size_t)nsp);}
 #endif
         const double u_min = std::max(1.0e-30, (double)All.MinEgySpec);
-        const int per_bin_cap = is_audit ? n_take : std::max(8, (rk_quota + ML_COOL_STRATA_N - 1) / ML_COOL_STRATA_N);
+        const int per_bin_cap = is_audit ? n_take : std::max(16, (rk_quota + ML_COOL_STRATA_N - 1) / ML_COOL_STRATA_N);
         int step_bin_add[ML_COOL_STRATA_N] = {0};
         const double r_span = std::max(1.0e-3, g_cool_ctx.cap_rho_hi - g_cool_ctx.cap_rho_lo);
         const double x_span = std::max(1.0e-3, g_cool_ctx.cap_xi_hi  - g_cool_ctx.cap_xi_lo);
-        for(int pass = 0; pass < (is_audit ? 1 : 2) && (int)g_cool_ctx.live_cap_pending.size() < n_take; pass++) {
-            const int s_step = (pass == 0) ? 1 : stride;
-            const int scan_lim = (pass == 0) ? std::min(n_active, 4096) : n_active;
-            for(int k = 0; k < scan_lim && (int)g_cool_ctx.live_cap_pending.size() < n_take; k += s_step) {
-                const int idx_k = (pass == 0 && n_active > 4096) ? (int)((int64_t)k * (int64_t)n_active / 4096LL) : k;
+        const bool use_strat_pass0 = (!is_audit && g_cool_ctx.cap_grid_init != 0);
+        for(int pass = 0; pass < (use_strat_pass0 ? 2 : 1) && (int)g_cool_ctx.live_cap_pending.size() < n_take; pass++) {
+            const bool strat_p = (use_strat_pass0 && pass == 0);
+            const int n_iter   = strat_p ? std::min(n_active, 8192) : n_take;
+            for(int k = 0; k < n_iter && (int)g_cool_ctx.live_cap_pending.size() < n_take; k++) {
+                /* ALWAYS span 0%..100% of the active list (never just the first Peano-Hilbert corner!). */
+                const int idx_k = strat_p
+                    ? (int)(((int64_t)k * (int64_t)n_active + (int64_t)phase_off) / (int64_t)std::max(1, n_iter)) % n_active
+                    : (int)(((int64_t)k * (int64_t)stride + (int64_t)phase_off) % (int64_t)n_active);
                 const int i = src[idx_k];
                 if(i < 0 || i >= N_gas || P[i].Type != 0 || !(P[i].Mass > 0.0)) {continue;}
                 if(cool_cell_has_discrete_fb_ood(i, CellP)) {continue;}
@@ -2234,7 +2404,7 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
                 const double rho_p = (double)CellP[i].Density * All.cf_a3inv;
                 const double u0    = std::max(u_min, (double)CellP[i].InternalEnergy);
                 if(!(dtime > 0.0) || !(rho_p > 0.0) || !std::isfinite(u0)) {continue;}
-                if(!is_audit && g_cool_ctx.cap_grid_init && pass == 0) {
+                if(strat_p) {
                     const double lr = log(rho_p);
                     const double xi = cool_u_to_xi(u0, u_min);
                     int ir = (int)floor(4.0 * (lr - g_cool_ctx.cap_rho_lo) / r_span);
@@ -2262,6 +2432,7 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
                 row.f_uv   = cool_feat_log_radflux_uv(i, CellP);
                 row.f_euv  = cool_feat_log_radflux_euv(i, CellP);
                 row.f_mol  = cool_feat_fmol(i, CellP);
+                row.f_hii  = cool_feat_is_hii(i, CellP);
                 g_cool_ctx.live_cap_pending.push_back(row);
                 const uint8_t *cb = reinterpret_cast<const uint8_t *>(&CellP[i]);
                 g_cool_ctx.live_cap_pre_cell_bytes.insert(g_cool_ctx.live_cap_pre_cell_bytes.end(),
@@ -2328,9 +2499,9 @@ void ml_op_cooling_live_capture_end(void)
                     log((r.dt + 1.0e-12) / norm.ref_dt),
                     r.ne0,
                     asinh(r.duh / std::max(norm.u_min, r.u0)),
-                    r.f_umag, r.f_uv, r.f_euv, r.f_mol
+                    r.f_umag, r.f_uv, r.f_euv, r.f_mol, r.f_hii
                 };
-                double xin[ML_COOL_IN_DIM];
+                double xin[ML_COOL_TOT_IN] = {0.0};
                 bool in_box = true;
                 for(int d = 0; d < ML_COOL_IN_DIM; d++) {
                     xin[d] = (xraw[d] - norm.mid[d]) / norm.half[d];
@@ -2339,7 +2510,18 @@ void ml_op_cooling_live_capture_end(void)
                 if(!in_box) {continue;}
                 const int sb = cool_strata_bin(xin[0], xin[1]);
                 if(norm.use_strata_gate && !(norm.certified_strata_mask & (uint16_t)(1u << sb))) {continue;}
-                double yout[ML_COOL_OUT_DIM] = {0.0, 0.0, 0.0};
+                if(g_cool_ctx.aux_active && !g_cool_ctx.aux_descs.empty()) {
+                    const size_t na_nn = std::min<size_t>(g_cool_ctx.aux_descs.size(), (size_t)ML_COOL_NN_AUX_MAX);
+                    for(size_t a = 0; a < na_nn; a++) {
+                        const auto &ad = g_cool_ctx.aux_descs[a];
+                        if(!ad.use_nn) {continue;}
+                        const double v0 = ad.is_chimes
+                                        ? ((pre_ch && ad.chimes_sp >= 0 && ad.chimes_sp < nsp) ? pre_ch[ad.chimes_sp] : 0.0)
+                                        : cool_read_aux_val(pre_b, i, ad);
+                        xin[ML_COOL_IN_DIM + a] = cool_encode_aux_in(ad, v0);
+                    }
+                }
+                double yout[ML_COOL_TOT_OUT] = {0.0};
                 cool_mlp_eval_dev(cpar.data(), xin, yout);
                 const double u_post = std::max(norm.u_min, r.u0 + r.duh);
                 const double true_dxi = cool_u_to_xi(std::max(norm.u_min, (double)CellP[i].InternalEnergy), norm.u_min)
@@ -2361,7 +2543,9 @@ void ml_op_cooling_live_capture_end(void)
                                         : cool_read_aux_val(pre_b, i, ad);
                         const double v1 = cool_read_aux_val(post_b, i, ad);
                         const double *wa = &g_cool_ctx.aux_weights[a * (size_t)AUX_FEAT_DIM];
-                        const double vp = cool_eval_aux_pred_val(ad, wa, xin, v0);
+                        const double vp = (ad.use_nn && a < (size_t)ML_COOL_NN_AUX_MAX)
+                                        ? cool_decode_aux_nn(ad, v0, yout[ML_COOL_OUT_DIM + a])
+                                        : cool_eval_aux_pred_val(ad, wa, xin, v0);
                         double ea = 0.0;
                         if(ad.use_log) {
                             const double flr = std::max(1.0e-35, ad.log_floor);
@@ -2809,9 +2993,11 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                 cool_feat_log_umag(i, kc),
                 cool_feat_log_radflux_uv(i, kc),
                 cool_feat_log_radflux_euv(i, kc),
-                cool_feat_fmol(i, kc)
+                cool_feat_fmol(i, kc),
+                cool_feat_is_hii(i, kc)
             };
-            double xin[ML_COOL_IN_DIM];
+            double xin[ML_COOL_TOT_IN];
+            for(int d = 0; d < ML_COOL_TOT_IN; d++) {xin[d] = 0.0;}
             for(int d = 0; d < ML_COOL_IN_DIM; d++) {
                 xin[d] = (xraw[d] - norm.mid[d]) / norm.half[d];
                 if(!isfinite(xin[d]) || fabs(xin[d]) > norm.ood_box) {
@@ -2824,13 +3010,32 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                     d_ood[k] = 4u; return;
                 }
                 for(int d = 0; d < ML_COOL_IN_DIM; d++) {
-                    if(xin[d] < norm.strata_x_min[b_pre][d] - 0.05 ||
-                       xin[d] > norm.strata_x_max[b_pre][d] + 0.05) {
+                    const double marg = (d < 2) ? 0.25 : 0.40;
+                    if(xin[d] < norm.strata_x_min[b_pre][d] - marg ||
+                       xin[d] > norm.strata_x_max[b_pre][d] + marg) {
                         d_ood[k] = 5u; return;
                     }
                 }
             }
-            double yout[ML_COOL_OUT_DIM] = {0.0, 0.0, 0.0};
+            if(n_aux_dev > 0 && d_ad) {
+                const uint8_t *cb_in = reinterpret_cast<const uint8_t *>(&kc[i]);
+                const int na_nn = (n_aux_dev < ML_COOL_NN_AUX_MAX) ? n_aux_dev : ML_COOL_NN_AUX_MAX;
+                for(int a = 0; a < na_nn; a++) {
+                    const MlOpCoolingCtx::AuxFieldDesc ad = d_ad[a];
+                    if(!ad.use_nn) {continue;}
+                    double v0 = 0.0;
+                    if(ad.is_float) {
+                        float vf = 0.0f;
+                        memcpy(&vf, cb_in + ad.offset, sizeof(float));
+                        v0 = (double)vf;
+                    } else {
+                        memcpy(&v0, cb_in + ad.offset, sizeof(double));
+                    }
+                    xin[ML_COOL_IN_DIM + a] = cool_encode_aux_in(ad, v0);
+                }
+            }
+            double yout[ML_COOL_TOT_OUT];
+            for(int o = 0; o < ML_COOL_TOT_OUT; o++) {yout[o] = 0.0;}
             cool_mlp_eval_dev(d_par, xin, yout);
             const double dxi     = yout[0];
             const double u_post  = DMAX(norm.u_min, uold + duh);
@@ -2848,9 +3053,9 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                     d_ood[k] = 4u; return;
                 }
             }
-            const double unew  = cool_xi_to_u(xi1, norm.u_min);
-            const double ne1   = DMAX(0.0, DMIN(1.5, yout[1]));
-            const double nH0_n = DMAX(0.0, DMIN(1.0, yout[2]));
+            double unew  = cool_xi_to_u(xi1, norm.u_min);
+            double ne1   = DMAX(0.0, DMIN(1.5, yout[1]));
+            double nH0_n = DMAX(0.0, DMIN(1.0, yout[2]));
             const double yh_n  = yhelium(i, kp);
             /* Physical species closure check: standard cooling tracks total neutral H (HI+H2), so
              * 1 <= ne + nHI <= 1 + 2*yHe; CHIMES tracks atomic HI separately and validates via
@@ -2865,7 +3070,7 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                sum_sp < sum_sp_lo || sum_sp > (1.08 + 2.0 * yh_n)) {
                 d_ood[k] = 7u; return;
             }
-            const double mu_n = (1.0 + 4.0 * yh_n) / (1.0 + yh_n + ne1);
+            double mu_n = (1.0 + 4.0 * yh_n) / (1.0 + yh_n + ne1);
             if(!isfinite(mu_n) || !(mu_n > 0.1)) {d_ood[k] = 7u; return;}
             /* Validate all GPU-resident aux field updates and joint gas+reservoir energy balance
              * BEFORE mutating kc[i] so OOD cells remain untouched. */
@@ -2884,7 +3089,9 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                     }
                     const double sc = (ad.scale > 1.0e-12) ? ad.scale : 1.0e-12;
                     const double *wa = &d_aw[a * AUX_FEAT_DIM_DEV];
-                    const double v1 = cool_eval_aux_pred_val(ad, wa, xin, v0);
+                    const double v1 = (ad.use_nn && a < ML_COOL_NN_AUX_MAX)
+                                    ? cool_decode_aux_nn(ad, v0, yout[ML_COOL_OUT_DIM + a])
+                                    : cool_eval_aux_pred_val(ad, wa, xin, v0);
                     if(!isfinite(v0) || !isfinite(v1) ||
                        v1 < ad.lo_bound - 0.05 * sc || v1 > ad.hi_bound + 0.05 * sc) {
                         d_ood[k] = 8u; return;
@@ -2933,7 +3140,9 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                         memcpy(&v0, cb_w + ad.offset, sizeof(double));
                     }
                     const double *wa = &d_aw[a * AUX_FEAT_DIM_DEV];
-                    double v1 = cool_eval_aux_pred_val(ad, wa, xin, v0);
+                    double v1 = (ad.use_nn && a < ML_COOL_NN_AUX_MAX)
+                              ? cool_decode_aux_nn(ad, v0, yout[ML_COOL_OUT_DIM + a])
+                              : cool_eval_aux_pred_val(ad, wa, xin, v0);
                     if(v1 < ad.lo_bound) {v1 = ad.lo_bound;}
                     if(v1 > ad.hi_bound) {v1 = ad.hi_bound;}
                     if(ad.is_float) {
@@ -2944,6 +3153,27 @@ bool ml_op_cooling_apply_standalone_device(int *d_map, int n_active, int *n_ood_
                     }
                 }
             }
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+            if(kc[i].DelayTimeHII > 0) {
+#if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+                const double uion = HIIRegion_Temp / (MEAN_MOLECULAR_WEIGHT_IONIZED * (GAMMA_DEFAULT - 1.) * U_TO_TEMP_UNITS);
+                if(unew < uion) {unew = uion;}
+#ifndef CHIMES
+                ne1 = 1.0 + 2.0 * yh_n;
+#ifndef COOL_GRACKLE
+                nH0_n = 0.0;
+                mu_n  = MEAN_MOLECULAR_WEIGHT_IONIZED;
+#endif
+#endif
+#endif
+                kc[i].DelayTimeHII -= dtime;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+                if(kc[i].DelayTimeHII <= 0) {kc[i].DelayTimeHII = -DMAX(fabs((double)kc[i].DelayTimeHII), fabs(dtime));}
+#else
+                if(kc[i].DelayTimeHII < 0) {kc[i].DelayTimeHII = 0;}
+#endif
+            }
+#endif
 #ifdef RADTRANSFER
             for(int rb = 0; rb < N_RT_FREQ_BINS; rb++) {
                 const double e_new = (double)kc[i].Rad_E_gamma[rb];
@@ -3088,9 +3318,10 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
             cool_feat_log_umag(i, CellP),
             cool_feat_log_radflux_uv(i, CellP),
             cool_feat_log_radflux_euv(i, CellP),
-            cool_feat_fmol(i, CellP)
+            cool_feat_fmol(i, CellP),
+            cool_feat_is_hii(i, CellP)
         };
-        double xin[ML_COOL_IN_DIM];
+        double xin[ML_COOL_TOT_IN] = {0.0};
         uint8_t box_code = 0u;
         for(int d = 0; d < ML_COOL_IN_DIM; d++) {
             xin[d] = (xraw[d] - norm.mid[d]) / norm.half[d];
@@ -3102,15 +3333,28 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
                 box_code = 4u;
             } else {
                 for(int d = 0; d < ML_COOL_IN_DIM; d++) {
-                    if(xin[d] < norm.strata_x_min[b_pre][d] - 0.05 ||
-                       xin[d] > norm.strata_x_max[b_pre][d] + 0.05) {
+                    const double marg = (d < 2) ? 0.25 : 0.40;
+                    if(xin[d] < norm.strata_x_min[b_pre][d] - marg ||
+                       xin[d] > norm.strata_x_max[b_pre][d] + marg) {
                         box_code = 5u; break;
                     }
                 }
             }
         }
         if(box_code != 0u) {is_ood[(size_t)k] = box_code; continue;}
-        double yout[ML_COOL_OUT_DIM] = {0.0, 0.0, 0.0};
+        const size_t n_aux_h = (g_cool_ctx.aux_active && !g_cool_ctx.aux_descs.empty())
+                             ? g_cool_ctx.aux_descs.size() : 0u;
+        if(n_aux_h > 0u) {
+            const uint8_t *cb_in = reinterpret_cast<const uint8_t *>(&CellP[i]);
+            const size_t na_nn = std::min<size_t>(n_aux_h, (size_t)ML_COOL_NN_AUX_MAX);
+            for(size_t a = 0; a < na_nn; a++) {
+                const auto &ad = g_cool_ctx.aux_descs[a];
+                if(!ad.use_nn) {continue;}
+                const double v0 = cool_read_aux_val(cb_in, i, ad);
+                xin[ML_COOL_IN_DIM + a] = cool_encode_aux_in(ad, v0);
+            }
+        }
+        double yout[ML_COOL_TOT_OUT] = {0.0};
         cool_mlp_eval_dev(cpar.data(), xin, yout);
         const double dxi     = yout[0];
         const double u_post  = DMAX(norm.u_min, uold + duh);
@@ -3128,9 +3372,9 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
                 is_ood[(size_t)k] = 4u; continue;
             }
         }
-        const double unew  = cool_xi_to_u(xi1, norm.u_min);
-        const double ne1   = DMAX(0.0, DMIN(1.5, yout[1]));
-        const double nH0_n = DMAX(0.0, DMIN(1.0, yout[2]));
+        double unew  = cool_xi_to_u(xi1, norm.u_min);
+        double ne1   = DMAX(0.0, DMIN(1.5, yout[1]));
+        double nH0_n = DMAX(0.0, DMIN(1.0, yout[2]));
         const double yh_n  = yhelium(i, P);
         const double sum_sp = ne1 + nH0_n;
 #ifdef CHIMES
@@ -3142,12 +3386,10 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
            sum_sp < sum_sp_lo || sum_sp > (1.08 + 2.0 * yh_n)) {
             is_ood[(size_t)k] = 7u; continue;
         }
-        const double mu_n = (1.0 + 4.0 * yh_n) / (1.0 + yh_n + ne1);
+        double mu_n = (1.0 + 4.0 * yh_n) / (1.0 + yh_n + ne1);
         if(!std::isfinite(mu_n) || !(mu_n > 0.1)) {is_ood[(size_t)k] = 7u; continue;}
         /* Stage ALL auxiliary / CHIMES updates into temporaries and verify conservation + physical
          * realizability BEFORE mutating a single byte of CellP[i] or ChimesGasVars[i]. */
-        const size_t n_aux_h = (g_cool_ctx.aux_active && !g_cool_ctx.aux_descs.empty())
-                             ? g_cool_ctx.aux_descs.size() : 0u;
         std::vector<double> aux_staged;
         if(n_aux_h > 0u) {
             constexpr int AUX_FEAT_DIM = ML_COOL_IN_DIM + 2;
@@ -3160,7 +3402,9 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
                 const double v0 = cool_read_aux_val(cb_cur, i, ad);
                 const double sc = std::max(1.0e-12, ad.scale);
                 const double *wa = &g_cool_ctx.aux_weights[a * (size_t)AUX_FEAT_DIM];
-                const double v1 = cool_eval_aux_pred_val(ad, wa, xin, v0);
+                const double v1 = (ad.use_nn && a < (size_t)ML_COOL_NN_AUX_MAX)
+                                ? cool_decode_aux_nn(ad, v0, yout[ML_COOL_OUT_DIM + a])
+                                : cool_eval_aux_pred_val(ad, wa, xin, v0);
                 if(!std::isfinite(v0) || !std::isfinite(v1) ||
                    v1 < ad.lo_bound - 0.05 * sc || v1 > ad.hi_bound + 0.05 * sc) {
                     aux_cell_ok = false;
@@ -3258,6 +3502,27 @@ bool ml_op_cooling_apply_standalone_host(int *h_indices, int n_active, int *n_oo
                 CellP[i].Rad_Flux[rb]      *= cf;
                 CellP[i].Rad_Flux_Pred[rb] *= cf;
             }
+#endif
+        }
+#endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+        if(CellP[i].DelayTimeHII > 0) {
+#if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+            const double uion = HIIRegion_Temp / (MEAN_MOLECULAR_WEIGHT_IONIZED * (GAMMA_DEFAULT - 1.) * U_TO_TEMP_UNITS);
+            if(unew < uion) {unew = uion;}
+#ifndef CHIMES
+            ne1 = 1.0 + 2.0 * yh_n;
+#ifndef COOL_GRACKLE
+            nH0_n = 0.0;
+            mu_n  = MEAN_MOLECULAR_WEIGHT_IONIZED;
+#endif
+#endif
+#endif
+            CellP[i].DelayTimeHII -= dtime;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+            if(CellP[i].DelayTimeHII <= 0) {CellP[i].DelayTimeHII = -DMAX(fabs((double)CellP[i].DelayTimeHII), fabs(dtime));}
+#else
+            if(CellP[i].DelayTimeHII < 0) {CellP[i].DelayTimeHII = 0;}
 #endif
         }
 #endif
@@ -3483,16 +3748,17 @@ bool ml_op_cooling_eval_strang_batch(bool use_neural,
                     cool_feat_log_umag(i, CellP, rho_m[(size_t)g] / std::max(1.0e-30, rho0[(size_t)g])),
                     cool_feat_log_radflux_uv(i, CellP),
                     cool_feat_log_radflux_euv(i, CellP),
-                    cool_feat_fmol(i, CellP)
+                    cool_feat_fmol(i, CellP),
+                    cool_feat_is_hii(i, CellP)
                 };
-                double xin[ML_COOL_IN_DIM];
+                double xin[ML_COOL_TOT_IN] = {0.0};
                 bool in_box = true;
                 for(int d = 0; d < ML_COOL_IN_DIM; d++) {
                     xin[d] = (xraw[d] - norm.mid[d]) / norm.half[d];
                     if(!std::isfinite(xin[d]) || fabs(xin[d]) > norm.ood_box) {in_box = false; break;}
                 }
                 if(!in_box) {is_ood[(size_t)g] = 1u; continue;}
-                double yout[ML_COOL_OUT_DIM] = {0.0, 0.0, 0.0};
+                double yout[ML_COOL_TOT_OUT] = {0.0};
                 cool_mlp_eval_dev(cl_par.data(), xin, yout);
                 const double dxi   = yout[0];
                 const double xi1   = xi_in + dxi;

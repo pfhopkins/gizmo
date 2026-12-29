@@ -275,7 +275,8 @@ enum MlIdlePhase : int {
     ML_IDLE_PHASE_TREEWAIT  = 4,
     ML_IDLE_PHASE_NLR_WAIT  = 5,
     ML_IDLE_PHASE_COOLING   = 6,
-    ML_IDLE_N_PHASES        = 7
+    ML_IDLE_PHASE_GHOST     = 7,   /* pure MPI wait corridors in ghost_exchange.cc */
+    ML_IDLE_N_PHASES        = 8
 };
 
 /* Host-only duration brackets around idle-GPU phases (pure host timestamps, zero GPU fence).
@@ -351,12 +352,12 @@ constexpr int ML_MAX_SLOTS_PER_OP        = 16;
 constexpr int ML_MAX_SLOTS_TOTAL         = 73; /* 48 Deep Orbit + 2 Smoke + 12 Superstep + 8 CoreFlow + 2 Cooling + 1 RT = 73 (95.12 MiB <= 96 MiB HBM) */
 constexpr int ML_MAX_LAYERS              = 8;
 constexpr int ML_MAX_WIDTH               = 64;
-constexpr int ML_MAX_ONLINE_WIDTH        = 32;
+constexpr int ML_MAX_ONLINE_WIDTH        = 64;
 constexpr int ML_MAX_DIM                 = 32;
-constexpr int ML_MAX_ONLINE_PARAMS       = 1536;
-constexpr int ML_MAX_EXPORT_PARAMS       = 4096;
+constexpr int ML_MAX_ONLINE_PARAMS       = 4096;
+constexpr int ML_MAX_EXPORT_PARAMS       = 8192;
 constexpr int ML_MAX_AUX_PER_MODEL       = 128;
-constexpr int ML_MAX_ONLINE_SAMPLE_STRIDE = 16;
+constexpr int ML_MAX_ONLINE_SAMPLE_STRIDE = 32;
 
 enum MlLayerKind : int {
     ML_LAYER_DENSE       = 0, /* y = act(W * x + b) */
