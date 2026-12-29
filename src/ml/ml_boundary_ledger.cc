@@ -434,7 +434,10 @@ OwnerStatus OwnerLedger::prepare(Validate validate, void *context)
     };
     if(count_) {
         std::sort(storage_.order, storage_.order + count_, [&](OwnerReceiptIndex a, OwnerReceiptIndex b) {
-            return owner_contribution_less(source(a).records[a.ordinal], source(b).records[b.ordinal]);
+            const auto &x = source(a).records[a.ordinal], &y = source(b).records[b.ordinal];
+            if(owner_contribution_less(x, y)) {return true;}
+            if(owner_contribution_less(y, x)) {return false;}
+            return a.segment != b.segment ? a.segment < b.segment : a.ordinal < b.ordinal;
         });
     }
     size_t unique = 0;
@@ -447,7 +450,11 @@ OwnerStatus OwnerLedger::prepare(Validate validate, void *context)
             const auto &p = source(previous);
             const auto &prior = p.records[previous.ordinal];
             if(!owner_contribution_less(entry, prior) && !owner_contribution_less(prior, entry)) {
-                if(!owner_receipt_equal(entry, s, prior, p)) {phase_ = Phase::Failed; return OwnerStatus::ConflictingReceipt;}
+                if(!owner_receipt_equal(entry, s, prior, p)) {
+                    const auto current = check_authority(false);
+                    phase_ = Phase::Failed;
+                    return current == OwnerStatus::Ready ? OwnerStatus::ConflictingReceipt : current;
+                }
                 continue;
             }
         }
@@ -457,7 +464,11 @@ OwnerStatus OwnerLedger::prepare(Validate validate, void *context)
     for(size_t i = 0; i < count_; ++i) {
         const auto index = storage_.order[i];
         const auto &s = source(index);
-        if(!validate(s.records[index.ordinal], s, context)) {phase_ = Phase::Failed; return OwnerStatus::PhysicsRejected;}
+        if(!validate(s.records[index.ordinal], s, context)) {
+            const auto current = check_authority(false);
+            phase_ = Phase::Failed;
+            return current == OwnerStatus::Ready ? OwnerStatus::PhysicsRejected : current;
+        }
     }
     const auto after = check_authority(true);
     phase_ = after == OwnerStatus::Ready ? Phase::Prepared : Phase::Failed;
@@ -561,7 +572,6 @@ OwnerStatus prepare_owner_ledger_device(ml_state::DeviceExecutionRef execution, 
         if(result != OwnerStatus::Ready) {
             Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(result)); return;
         }
-        const auto &r = s.records[ordinal];
         if(!owner_record_prefix(s, ordinal)) {Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::Incomplete)); return;}
         storage.order[i] = {segment, ordinal};
     });
@@ -624,12 +634,12 @@ OwnerStatus prepare_owner_ledger_device(ml_state::DeviceExecutionRef execution, 
     });
     Kokkos::parallel_for("ml_boundary_segment_recheck", Policy(exec, 0, exchange.segment_count), KOKKOS_LAMBDA(size_t i) {
         if(!native_exchange_segment_current(exchange, i)) {
-            Kokkos::atomic_compare_exchange(&status->fault, uint32_t(0), uint32_t(OwnerStatus::AuthorityChanged));
+            Kokkos::atomic_exchange(&status->fault, uint32_t(OwnerStatus::AuthorityChanged));
         }
     });
     Kokkos::parallel_for("ml_boundary_seal_validation", Policy(exec, 0, 1), KOKKOS_LAMBDA(size_t) {
         if(!ml_state::device_native_current(local) || !native_exchange_control_current(exchange)) {
-            if(!status->fault) {status->fault = uint32_t(OwnerStatus::AuthorityChanged);}
+            Kokkos::atomic_exchange(&status->fault, uint32_t(OwnerStatus::AuthorityChanged));
         }
         status->complete = 1;
     });
@@ -677,7 +687,7 @@ struct OwnerWorkspaceImpl {
     NativeExchangeView exchange{};
     uint64_t source_identity = 0;
     size_t capacity = 0, hash_capacity = 0, pins = 0;
-    bool inflight = false, ready = false, poisoned = false, event_created = false;
+    bool inflight = false, ready = false, poisoned = false, event_created = false, abandoned = false;
     OwnerDeviceStatus last{};
     OwnerBuffer<OwnerReceiptIndex> order;
     OwnerBuffer<size_t> hash;
@@ -784,6 +794,7 @@ OwnerStatus OwnerDeviceWorkspace::prepare(Window window, size_t records)
     if(workspace->inflight || workspace->pins) {return OwnerStatus::Busy;}
     if(generation_ == UINT64_MAX) {return workspace->fail(OwnerStatus::IntegrityFault, generation_);}
     ++generation_;
+    workspace->abandoned = false;
     workspace->fail(OwnerStatus::Invalid, generation_); // failed attempts invalidate any earlier image
     ml_state::DeviceNativeView native{}; NativeExchangeView exchange{};
     if(!workspace->read(native, exchange)) {return workspace->fail(OwnerStatus::AuthorityChanged, generation_);}
@@ -823,7 +834,7 @@ OwnerStatus OwnerDeviceWorkspace::poll(OwnerDeviceStatus &status)
         if(!workspace->last.complete || workspace->last.generation != generation_) {
             workspace->fail(OwnerStatus::IntegrityFault, generation_);
         } else if(!workspace->current()) {workspace->fail(OwnerStatus::AuthorityChanged, generation_);}
-        workspace->ready = workspace->last.complete && !workspace->last.fault;
+        workspace->ready = !workspace->abandoned && workspace->last.complete && !workspace->last.fault;
     } else if(workspace->ready && !workspace->current()) {workspace->fail(OwnerStatus::AuthorityChanged, generation_);}
     status = workspace->last;
     return status.fault ? OwnerStatus(status.fault) : (workspace->ready ? OwnerStatus::Ready : OwnerStatus::Invalid);
@@ -847,7 +858,9 @@ OwnerStatus OwnerDeviceWorkspace::release_pin(const GizmoGpuEvent &completed)
     const auto result = completed.query();
     if(result == GIZMO_GPU_EVENT_NOT_READY) {return OwnerStatus::Pending;}
     if(result != GIZMO_GPU_EVENT_COMPLETE) {
-        workspace->poisoned = true; return workspace->fail(OwnerStatus::IntegrityFault, generation_);
+        // This is a caller-owned reader event, not evidence that the owned
+        // workspace queue failed. Keep the pin until a valid recorded event.
+        return OwnerStatus::Invalid;
     }
     --workspace->pins; return OwnerStatus::Ready;
 }
@@ -863,8 +876,45 @@ OwnerStatus OwnerDeviceWorkspace::cancel()
     auto *workspace = static_cast<OwnerWorkspaceImpl *>(impl_);
     if(!workspace) {return OwnerStatus::Ready;}
     if(workspace->poisoned) {return OwnerStatus::IntegrityFault;}
-    if(workspace->inflight || workspace->pins) {return OwnerStatus::Busy;}
-    workspace->fail(OwnerStatus::Invalid, generation_); return OwnerStatus::Ready;
+    workspace->abandoned = true; workspace->ready = false;
+    if(workspace->inflight) {return OwnerStatus::Pending;}
+    return workspace->pins ? OwnerStatus::Busy : OwnerStatus::Ready;
+}
+OwnerStatus OwnerDeviceWorkspace::shutdown_drain()
+{
+    auto *workspace = static_cast<OwnerWorkspaceImpl *>(impl_);
+    if(!workspace) {return OwnerStatus::Ready;}
+    if(workspace->poisoned) {return OwnerStatus::IntegrityFault;}
+    if(workspace->pins) {return OwnerStatus::Busy;}
+    if(!Kokkos::is_initialized() || Kokkos::is_finalized()) {return OwnerStatus::Invalid;}
+    (void)cancel();
+    OwnerStatus observed = OwnerStatus::Invalid;
+    if(workspace->inflight) {
+        // The only recurring API allowed to wait: caller has explicitly ended
+        // foreground activity but still owns native source/phase leases.
+        try {
+            if(workspace->completion.synchronize()) {
+                workspace->poisoned = true;
+                return workspace->fail(OwnerStatus::IntegrityFault, generation_);
+            }
+        } catch(...) {
+            workspace->poisoned = true;
+            return workspace->fail(OwnerStatus::IntegrityFault, generation_);
+        }
+        OwnerDeviceStatus status{};
+        observed = poll(status);
+        if(observed == OwnerStatus::Pending) {
+            workspace->poisoned = true;
+            return workspace->fail(OwnerStatus::IntegrityFault, generation_);
+        }
+    } else if(workspace->last.fault) {observed = OwnerStatus(workspace->last.fault);}
+    if(observed == OwnerStatus::IntegrityFault) {return observed;}
+    const bool discarded_success = observed == OwnerStatus::Invalid && !workspace->last.fault;
+    const auto freed = release();
+    if(freed != OwnerStatus::Ready) {return freed;}
+    // Cancellation's expected discarded-image Invalid is not a shutdown
+    // failure; actual authority/payload faults remain observable to the caller.
+    return discarded_success ? OwnerStatus::Ready : observed;
 }
 OwnerStatus OwnerDeviceWorkspace::release()
 {

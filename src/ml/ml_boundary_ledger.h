@@ -702,6 +702,9 @@ struct DeviceOwnerSource { DeviceOwnerRead read = nullptr; void *context = nullp
 class OwnerDeviceWorkspace {
 public:
     OwnerDeviceWorkspace() = default;
+    // No implicit wait. Destruction while inflight/pinned is API misuse.
+    // Engine2 abandon keeps this object AND external native phase/residency
+    // leases alive through cancel/poll and every consumer pin's completion.
     ~OwnerDeviceWorkspace();
     OwnerDeviceWorkspace(const OwnerDeviceWorkspace &) = delete;
     OwnerDeviceWorkspace &operator=(const OwnerDeviceWorkspace &) = delete;
@@ -711,10 +714,24 @@ public:
     OwnerStatus prepare(Window, size_t records); // retained execution instance, no allocation/fence
     OwnerStatus poll(OwnerDeviceStatus &);       // event query + preallocated tiny pinned status
     OwnerStatus retain(uint64_t generation);   // only ready generation, prevents overwrite/release
+    // Caller must supply an event CREATED and RECORDED after the last consumer
+    // read on its actual execution instance (an unrecorded event is no proof).
+    // Pending/Invalid leaves the reader pin held; caller-event errors do not
+    // poison healthy workspace storage. External native leases stay alive.
     OwnerStatus release_pin(const GizmoGpuEvent &native_reader_completed);
     OwnerDeviceStorage image(uint64_t generation) const; // DEVICE pointers only while pinned
+    // Immediately discard eligibility of the image, without stopping queued
+    // readers: Pending while owned work runs, Busy while consumer pins remain.
+    // Continue poll until completion before releasing external native leases.
     OwnerStatus cancel();
-    OwnerStatus release(); // Busy while inflight/pinned; poisoned storage quarantined, IntegrityFault
+    // EXPLICIT shutdown only, after foreground work has ended and BEFORE
+    // Kokkos::finalize. May wait on the owned event; never waits for reader
+    // pins. Normal Engine2 cancellation must use nonblocking cancel/poll.
+    OwnerStatus shutdown_drain();
+    // Release before Kokkos::finalize. Busy while inflight/pinned; genuine own
+    // queue errors return IntegrityFault and quarantine allocations until exit.
+    // Growing reserve holds old+new storage concurrently during reservation.
+    OwnerStatus release();
 private:
     void *impl_ = nullptr;
     uint64_t generation_ = 0; // survives release/reserve; never recycle a public generation
