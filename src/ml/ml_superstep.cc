@@ -11050,7 +11050,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
      * 100% GPU HBM3e O(N_active) 0.04 ms/step) BEFORE CoreFlow spatial-grid discovery so deep
      * adaptive hierarchies collapse immediately with zero 4.5s CoreFlow calibration overhead! */
     if(g_ss_ctx.mode == 1 && g_ss_ctx.pot_kind == 0 && All.TotNumPart > 1000000LL &&
-       GlobNumForceUpdate <= 65536LL && !g_ss_drain_for_restart &&
+       GlobNumForceUpdate <= 524288LL && !g_ss_drain_for_restart &&
        !g_ss_ctx.window_open && ml_ss_mp_coord::g_cf_open_count == 0) {
         if(ml_dist_live::ml_dist_live_prepare_and_vote(g_ss_ctx.mode, native_bins, n_act)) {
             return;
