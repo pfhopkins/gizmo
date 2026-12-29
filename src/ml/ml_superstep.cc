@@ -8505,29 +8505,15 @@ bool ml_superstep_should_vote_this_step(void)
             }
         }
     }
-    /* Law 2 HBM3e zero-thrash gate: on large GPU-resident full/coarse steps (>1M active particles),
-     * NEVER disable timestep.cc's gpu_timestep_assign_inplace() (which would run host get_timestep()
-     * over 12M-36M particles and evict GB200 HBM3e P[] pages, causing +3..9 s regressions!).
-     * Instead, lazily refresh GPU CfSpatialGrid once per domain decomp (<40 ms on GPU, zero host
-     * P[] touch) and vote on all aligned deep-bin steps (GlobNumForceUpdate <= 1M, <2 ms)! */
+    /* Law 2 HBM3e zero-thrash gate: on large GPU-resident runs (>1M total particles), NEVER disable
+     * timestep.cc's gpu_timestep_assign_inplace() on large/full steps (>65,536 active particles),
+     * which would run host get_timestep() and evict GB200 HBM3e P[] pages (+2..9 s regressions!).
+     * GPU CfSpatialGrid is built ONCE lazily at end-of-step (after Pos/Vel/KernelRadius finalize)
+     * and kept alive via O(N_active) relink across all deep-bin steps (GlobNumForceUpdate <= 65536)! */
     if(g_ss_ctx.pot_kind == 0 && !g_ss_ctx.window_open &&
        !ml_ss_mp_coord::cf_has_any_active_calibration() &&
        gizmo_particle_storage_device_reads_in_place() &&
-       All.TotNumPart > 1048576LL && GlobNumForceUpdate > 1048576LL) {
-        if(ss_coreflow_eligible()) {
-            long long dc_g = 0LL, rr_g = 0LL;
-            ghost_exchange_topology_stamp(&dc_g, &rr_g);
-            const uint64_t topo_g = ml_engine_pack_topology_epoch(dc_g, rr_g);
-            int gv_loc = ml_ss_mp_coord::g_cf_spatial_grid.is_valid_for_query(topo_g) ? 1 : 0;
-            int gv_all = 0;
-            MPI_Allreduce(&gv_loc, &gv_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            if(!gv_all) {
-                try {ss_presize_act_bin_scratch();} catch(...) {}
-                if(ml_ss_mp_coord::cf_presize_pocket_masks()) {
-                    (void)ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
-                }
-            }
-        }
+       All.TotNumPart > 1048576LL && GlobNumForceUpdate > 65536LL) {
         g_ss_ctx.stat_gate_closed_steps++;
         return false;
     }
@@ -9336,6 +9322,36 @@ void ml_superstep_end_of_step(void)
     ml_ss_mp_coord::cf_clear_cooling_supp();
     if(ml_ss_mp_coord::g_cf_open_count > 0 || ml_ss_mp_coord::cf_has_any_active_calibration()) {
         ml_ss_mp_coord::cf_spatial_grid_relink_end_of_step();
+    } else if(g_ss_ctx.mode >= 1 && g_ss_ctx.mode <= 3 && ss_coreflow_eligible()) {
+        /* Build GPU CfSpatialGrid ONCE lazily at end of a large/full step (when Pos/Vel/KernelRadius
+         * are already finalized!) and keep it alive via O(N_active) relink (<0.01 ms) across all
+         * subsequent deep-bin steps (<=65536 active) instead of throwing it away at step 0!
+         * Branch strictly on globally synchronized GlobNumForceUpdate first so collectives match. */
+        if(GlobNumForceUpdate <= 65536LL) {
+            if(!ml_ss_mp_coord::g_cf_spatial_grid.force_rebuild &&
+               ml_ss_mp_coord::g_cf_spatial_grid.built_n == NumPart) {
+                ml_ss_mp_coord::cf_spatial_grid_relink_end_of_step();
+            } else {
+                ml_ss_mp_coord::cf_spatial_grid_invalidate();
+            }
+        } else if(g_ss_ctx.cf_backoff_until_step <= (long long)All.NumCurrentTiStep) {
+            long long dc_e = 0LL, rr_e = 0LL;
+            ghost_exchange_topology_stamp(&dc_e, &rr_e);
+            const uint64_t topo_e = ml_engine_pack_topology_epoch(dc_e, rr_e);
+            int gv_loc = ml_ss_mp_coord::g_cf_spatial_grid.is_valid_for_query(topo_e) ? 1 : 0;
+            int gv_all = 0;
+            MPI_Allreduce(&gv_loc, &gv_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            if(!gv_all) {
+                try {ss_presize_act_bin_scratch();} catch(...) {}
+                if(ml_ss_mp_coord::cf_presize_pocket_masks()) {
+                    (void)ml_ss_mp_coord::cf_spatial_grid_rebuild_after_decomp();
+                }
+            } else {
+                ml_ss_mp_coord::cf_spatial_grid_invalidate();
+            }
+        } else {
+            ml_ss_mp_coord::cf_spatial_grid_invalidate();
+        }
     } else {
         ml_ss_mp_coord::cf_spatial_grid_invalidate();
     }

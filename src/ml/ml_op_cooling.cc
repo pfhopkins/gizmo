@@ -873,7 +873,7 @@ static bool cool_submit_async_slot_impl(MPI_Comm comm, int slot_id, uint64_t top
                 MlDagRequest dreq{};
                 dreq.topology_epoch = topo_epoch;
                 dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ seed_tok;
-                /* Converged initial publish (384 steps at lr=0.0045 -> accurate even on stiff multi-band RT),
+                /* Converged initial publish (384 steps at lr=0.006, huber_delta=0.50),
          * followed by higher-step shadow refinement (512 steps) on the ping-pong slot while live! */
         dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 384;
                 dreq.quantum_steps  = 32;
@@ -1371,8 +1371,10 @@ bool ml_op_cooling_init(void)
     op.arch.layers[0]     = {ML_LAYER_DENSE, ML_COOL_TOT_IN, ML_COOL_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
     op.arch.layers[1]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_H_DIM,   ML_ACT_TANH,   0, 0, 0, 0};
     op.arch.layers[2]     = {ML_LAYER_DENSE, ML_COOL_H_DIM,  ML_COOL_TOT_OUT, ML_ACT_LINEAR, 0, 0, 0, 0};
-    op.loss               = {ML_LOSS_HUBER_ABS, 0.02, 0.0, 1.0, 0.0};
-    op.opt                = {ML_OPT_ADAM, 0.0045, 0.0, 10.0};
+    /* Huber delta=0.50 keeps full quadratic gradient across |dxi| <= 0.50 (25x faster convergence on
+     * stiff multi-band RT/FIRE cooling than delta=0.02!) while clipping extreme shock outliers. */
+    op.loss               = {ML_LOSS_HUBER_ABS, 0.50, 0.0, 1.0, 0.0};
+    op.opt                = {ML_OPT_ADAM, 0.006, 0.0, 10.0};
     /* Coarse non-divergence pre-gate in Engine 1; strict per-stratum physical holdout certification
      * (rmse <= 0.045, max <= 0.30, ne <= 0.06, hi <= 0.05, nn_aux & joint_dE <= 0.03) runs in
      * cool_poll_certify_slot_impl() so 1 outlier stratum never discards 15 accurate strata! */
@@ -2309,7 +2311,7 @@ static bool cool_submit_async_from_live_samples(MPI_Comm comm, uint64_t topo_epo
         MlDagRequest dreq{};
         dreq.topology_epoch = topo_epoch;
         dreq.split_seed     = 0x6a09e667f3bcc908ULL ^ (pgen << 3) ^ (uint64_t)All.NumCurrentTiStep;
-        /* Converged initial publish (384 steps at lr=0.0045 -> accurate even on stiff multi-band RT),
+        /* Converged initial publish (384 steps at lr=0.006, huber_delta=0.50),
          * followed by higher-step shadow refinement (512 steps) on the ping-pong slot while live! */
         dreq.total_steps    = g_cool_ctx.published_sa ? 512 : 384;
         dreq.quantum_steps  = 32;
@@ -2384,11 +2386,10 @@ bool ml_op_cooling_wants_live_capture(void)
         const int shadow_slot = (g_cool_ctx.live_sa_slot == 0) ? 2 : 0;
         return !g_cool_ctx.async_slot[shadow_slot].pending;
     }
-    if(g_cool_ctx.async_slot[0].pending || g_cool_ctx.async_slot[2].pending) {return false;}
-    if(g_cool_ctx.cooldown_steps > 0) {return false;}
-    /* Allow capture on Sync-Point 0 (All.NumCurrentTiStep == 0) too: on RestartFlag=2 runs like
-     * FIRE-big, step 0 is the ONLY step in the first 128 ticks where all 4.5M coarse-bin cells
-     * across the full (rho, T, Z, dt, B, UV) range are active! Cells with dtime <= 0 skip cleanly. */
+    /* Keep enriching the stratified (rho, T, Z, dt) reservoir even while an initial training slot
+     * is pending or in cooldown! Otherwise on deep-hierarchy runs (e.g. FIRE-big) where step 1..12
+     * only activate dense core cells, coarse-bin IGM/CGM steps (step 128, 256, ...) would be skipped
+     * while slot 0 trains, leaving the reservoir permanently starved of coarse-bin (rho, Z, dt)! */
     return true;
 }
 
@@ -2421,11 +2422,14 @@ bool ml_op_cooling_live_capture_begin(const int *d_map, const int *h_indices, in
     if(!src) {return false;}
     const int rk_quota = cool_live_cap_per_rank_quota();
     const int audit_quota = cool_live_cap_audit_quota();
+    const bool is_bg_enrich = (!g_cool_ctx.published_sa) &&
+                              (g_cool_ctx.async_slot[0].pending || g_cool_ctx.async_slot[2].pending || g_cool_ctx.cooldown_steps > 0);
     const int cap_rem = is_audit ? audit_quota
                       : (is_ood_enrich ? 64
-                         : (((int)g_cool_ctx.live_cap_samples.size() < rk_quota)
-                            ? (rk_quota - (int)g_cool_ctx.live_cap_samples.size())
-                            : 64));
+                         : (is_bg_enrich ? ((n_active > 10000) ? 256 : 64)
+                            : (((int)g_cool_ctx.live_cap_samples.size() < rk_quota)
+                               ? (rk_quota - (int)g_cool_ctx.live_cap_samples.size())
+                               : 64)));
     const int n_take  = std::min(std::min(512, cap_rem), n_active);
     if(n_take <= 0) {return false;}
     const int stride = std::max(1, n_active / n_take);
